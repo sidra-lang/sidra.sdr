@@ -37095,7 +37095,11 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/effects_pr2.sh
 PASS=$((PASS + 1))
 
-# 136. Multi-CGU & Single-CGU LLVM symbol isolation (POSIX/libc/runtime shadowing & @export coexistence)
+# 136. Algebraic Effects x C FFI (`cFnPtrTyped` / `sys.ffi.fnPtrTyped` / `extern` pure boundary)
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/effects_cfnptr.sh
+PASS=$((PASS + 1))
+
+# 137. Multi-CGU & Single-CGU LLVM symbol isolation (POSIX/libc/runtime shadowing & @export coexistence)
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/cgu_symbol_isolation.sh
 PASS=$((PASS + 1))
 

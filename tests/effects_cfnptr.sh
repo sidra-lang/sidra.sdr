@@ -1,0 +1,486 @@
+#!/bin/sh
+# Algebraic Effects x C FFI (`cFnPtrTyped` / `sys.ffi.fnPtrTyped` / `extern` / `extern ptr`) regression suite:
+# - Positive: omitted-effect `GCHandle (() -> Void)` trampolines (objc / juxu pattern) in both pure
+#   programs and effectful programs (`keepEffs == true`), explicit `KEff`-polymorphic trampolines
+#   (including dual specialization: pure C ABI symbol + evidence-passing Sidra call), pure functions
+#   that handle effects internally, calls from inside effectful functions, globals, and poly wrappers.
+# - Negative: concrete L1/L2 effects, open effect rows with concrete effects, attempting to annotate
+#   or pass effectful closures through `CFnPtr`, rigid enclosing `KEff` variables, genuine `KStar`
+#   value-type polymorphism (standalone, mixed with `KEff`, and parameterized effects), and `extern`
+#   / `extern init` / `extern ptr` effect boundaries.
+# - Compiler invariants: declaration order independence, `SIDRA_JOBS=1` vs `4`, and multi-module `.sdri` cache.
+set -eu
+
+SIDRA_BIN="${SIDRA_BIN:-./build/sidra2}"
+SIDRA_RUNTIME="${SIDRA_RUNTIME:-./build/libsidra_runtime.a}"
+UNAME_S="$(uname -s)"
+IS_WIN=0
+if [ "${OS:-}" = "Windows_NT" ] || case "$UNAME_S" in MINGW*|MSYS*|CYGWIN*) true ;; *) false ;; esac; then
+    IS_WIN=1
+fi
+EXE_EXT="${EXE_EXT:-}"
+if [ "$IS_WIN" = "1" ] && [ -z "$EXE_EXT" ]; then
+    EXE_EXT=".exe"
+fi
+ABS_SIDRA_BIN="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RUNTIME="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_effects_cfnptr.XXXXXX")"
+if [ "$IS_WIN" = "1" ] && command -v cygpath >/dev/null 2>&1; then
+    TMP_DIR="$(cygpath -m "$TMP_DIR")"
+    ABS_SIDRA_BIN="$(cygpath -m "$ABS_SIDRA_BIN")"
+    ABS_RUNTIME="$(cygpath -m "$ABS_RUNTIME")"
+fi
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+PASS=0
+
+assert_eq() {
+    name="$1"
+    expected="$(printf '%s' "$2" | tr -d '\r')"
+    actual="$(printf '%s' "$3" | tr -d '\r')"
+    if [ "$expected" != "$actual" ]; then
+        echo "FAIL [$name]:" >&2
+        echo "  expected: $expected" >&2
+        echo "  actual:   $actual" >&2
+        exit 1
+    fi
+    echo "PASS [$name]"
+    PASS=$((PASS + 1))
+}
+
+expect_check_err() {
+    name="$1"
+    file="$2"
+    pattern="$3"
+    set +e
+    out="$("$ABS_SIDRA_BIN" check --no-project --no-cache "$file" 2>&1)"
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ]; then
+        echo "FAIL [$name]: expected error matching '$pattern', but succeeded" >&2
+        exit 1
+    fi
+    if ! printf '%s\n' "$out" | grep -Eq "$pattern"; then
+        echo "FAIL [$name]: error did not match '$pattern': $out" >&2
+        exit 1
+    fi
+    echo "PASS [$name]"
+    PASS=$((PASS + 1))
+}
+
+run_native() {
+    name="$1"
+    file="$2"
+    expected="$3"
+    bin="$TMP_DIR/$name$EXE_EXT"
+    "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$file" -o "$bin"
+    out="$("$bin")"
+    assert_eq "$name" "$expected" "$out"
+}
+
+# ============================================================================
+# 1. Positive: Pure program with `GCHandle (() -> Void)` trampolines (objc/juxu pattern)
+# ============================================================================
+cat > "$TMP_DIR/p01_pure_tramp.sdr" <<'EOF'
+use sys.ffi.{fnPtrTyped, fnPtrRaw}
+use sys.gc.{pin, deref, unpin, raw}
+use std.str.intToStr
+
+extern ptr def invoke_tramp0_typed(fp: CFnPtr (GCHandle (() -> Void) -> Void), h: GCHandle (() -> Void)): Void
+extern ptr def invoke_tramp1_raw(fp: Ptr, h: Int64, x: Int64): Void
+
+def __tramp0(h: GCHandle (() -> Void)): Void = {
+    let f = deref(h);
+    f()
+}
+
+def __tramp1I64(h: GCHandle (Int64 -> Void), a0: Int64): Void = {
+    let f = deref(h);
+    f(a0)
+}
+
+def main(): Void = {
+    let acc = cell 0;
+    let h0 = pin(() -> acc <- @acc + 10);
+    invoke_tramp0_typed(fnPtrTyped(__tramp0), h0);
+    unpin(h0);
+    let h1 = pin((x: Int64) -> acc <- @acc + x);
+    invoke_tramp1_raw(fnPtrRaw(fnPtrTyped(__tramp1I64)), raw(h1), 32);
+    unpin(h1);
+    printLn(intToStr(@acc))
+}
+EOF
+run_native "p01_pure_tramp" "$TMP_DIR/p01_pure_tramp.sdr" "42"
+
+# ============================================================================
+# 2. Positive: Effectful program (`keepEffs == true`) with omitted-effect & explicit KEff
+#    trampolines, dual specialization, handled-internal callback, call inside effectful fn,
+#    global init, and polymorphic wrapper
+# ============================================================================
+cat > "$TMP_DIR/p02_effects_tramp.sdr" <<'EOF'
+use sys.ffi.{fnPtrTyped, fnPtrRaw}
+use sys.gc.{pin, deref, unpin, raw}
+use std.str.intToStr
+
+effect Ask {
+    def ask(): Int
+}
+
+effect Fail {
+    def fail(code: Int): Never
+}
+
+extern ptr def invoke_tramp0_typed(fp: CFnPtr (GCHandle (() -> Void) -> Void), h: GCHandle (() -> Void)): Void
+extern ptr def invoke_expl_typed(fp: CFnPtr (GCHandle (() -> Int) -> Int), h: GCHandle (() -> Int)): Int
+extern ptr def invoke_direct_typed(fp: CFnPtr ((() -> Int) -> Int), f: () -> Int): Int
+extern ptr def invoke_int_cb(fp: CFnPtr (Int -> Int), x: Int): Int
+extern ptr def invoke_raw0(fp: Ptr, h: Int64): Void
+
+def __tramp0(h: GCHandle (() -> Void)): Void = {
+    let f = deref(h);
+    f()
+}
+
+def explTramp(h: GCHandle (() -> Int / e)): Int / e = {
+    let f = deref(h);
+    f()
+}
+
+def explDirect(f: () -> Int / e): Int / e = f()
+
+def handledCb(x: Int): Int =
+    match (Ask.ask() + x) {
+        effect Ask.ask() -> resume(40),
+    }
+
+def handledAbortCb(x: Int): Int =
+    match (if (x < 0) Fail.fail(99) else x * 2) {
+        effect Fail.fail(code) -> code,
+    }
+
+// Calling fnPtrTyped from inside an effectful function must still produce a pure CFnPtr
+def getTrampInsideEffect(): CFnPtr (GCHandle (() -> Void) -> Void) / Ask = {
+    let _ = Ask.ask();
+    fnPtrTyped(__tramp0)
+}
+
+// Global initializer & polymorphic wrapper referencing an effect-polymorphic trampoline
+def gTrampRaw: Ptr = fnPtrRaw(fnPtrTyped(__tramp0))
+
+def wrapPoly(x: a): (a, Ptr) = (x, fnPtrRaw(fnPtrTyped(__tramp0)))
+
+def main(): Void = {
+    let acc = cell 0;
+    // 1) Pure C callback via omitted-effect trampoline (specialized to pure / {})
+    let h0 = pin(() -> acc <- @acc + 10);
+    invoke_tramp0_typed(fnPtrTyped(__tramp0), h0);
+    unpin(h0);
+
+    // 2) Global & polymorphic wrapper raw C callback
+    let h1 = pin(() -> acc <- @acc + 5);
+    invoke_raw0(gTrampRaw, raw(h1));
+    let (_, wp) = wrapPoly(1);
+    invoke_raw0(wp, raw(h1));
+    unpin(h1);
+
+    // 3) Explicit KEff trampoline & dual specialization: pure C ABI call + effectful Sidra direct call in same program!
+    let hp = pin(() -> 7);
+    let pureRes = invoke_expl_typed(fnPtrTyped(explTramp), hp);
+    unpin(hp);
+
+    let directPure = invoke_direct_typed(fnPtrTyped(explDirect), () -> 11);
+    let effRes = match explDirect(() -> Ask.ask() + 3) {
+        effect Ask.ask() -> resume(100),
+    };
+
+    // 4) Pure callbacks that handle L1/L2 effects internally
+    let hAsk = invoke_int_cb(fnPtrTyped(handledCb), 2);
+    let hFail = invoke_int_cb(fnPtrTyped(handledAbortCb), 0 - 1);
+
+    // 5) CFnPtr obtained inside an effectful function
+    let fpInEff = match getTrampInsideEffect() {
+        effect Ask.ask() -> resume(1),
+    };
+    let h2 = pin(() -> acc <- @acc + 1);
+    invoke_tramp0_typed(fpInEff, h2);
+    unpin(h2);
+
+    // acc = 10 + 5 + 5 + 1 = 21; pureRes = 7; directPure = 11; effRes = 103; hAsk = 42; hFail = 99 => sum = 283
+    printLn(intToStr(@acc + pureRes + directPure + effRes + hAsk + hFail))
+}
+EOF
+run_native "p02_effects_tramp" "$TMP_DIR/p02_effects_tramp.sdr" "283"
+
+# Also verify emitted LLVM IR has zero evidence parameters on the C callback trampolines
+"$ABS_SIDRA_BIN" build --no-project --no-cache -e "$TMP_DIR/p02_effects_tramp.sdr" -o "$TMP_DIR/p02_effects_tramp.ll"
+if grep -E 'define .*@"?__sdr_cb_.*__tramp0' "$TMP_DIR/p02_effects_tramp.ll" | grep -q 'i64.*ptr'; then
+    echo "FAIL [p02_ir_zero_evidence]: C callback trampoline took extra pointer/evidence argument" >&2
+    exit 1
+fi
+echo "PASS [p02_ir_zero_evidence]"
+PASS=$((PASS + 1))
+
+# ============================================================================
+# 3. Positive: Order independence (swapped trampoline order & unordered effect row in extern ptr)
+# ============================================================================
+cat > "$TMP_DIR/p03_order_indep.sdr" <<'EOF'
+use sys.ffi.fnPtrTyped
+use sys.gc.{pin, deref, unpin}
+use std.str.intToStr
+
+effect Log { def log(n: Int): Void }
+effect Ask { def ask(): Int }
+
+extern ptr def invoke_tramp_b(fp: CFnPtr (GCHandle (() -> Void) -> Void), h: GCHandle (() -> Void)): Void
+extern ptr def invoke_tramp_a(fp: CFnPtr (GCHandle (() -> Void) -> Void), h: GCHandle (() -> Void)): Void
+extern ptr def invoke_handled_pair(fp: CFnPtr ((() -> Int / {Ask, Log}) -> Int), f: () -> Int / {Log, Ask}): Int
+
+def __trampB(h: GCHandle (() -> Void)): Void = {
+    let f = deref(h);
+    f()
+}
+
+def __trampA(h: GCHandle (() -> Void)): Void = {
+    let f = deref(h);
+    f()
+}
+
+def handlePair(f: () -> Int / {Ask, Log}): Int =
+    match f() {
+        effect Ask.ask() -> resume(12),
+        effect Log.log(_) -> resume(()),
+    }
+
+def main(): Void = {
+    let c = cell 0;
+    let hb = pin(() -> c <- @c + 10);
+    let ha = pin(() -> c <- @c + 20);
+    invoke_tramp_b(fnPtrTyped(__trampB), hb);
+    invoke_tramp_a(fnPtrTyped(__trampA), ha);
+    unpin(hb);
+    unpin(ha);
+    let p = invoke_handled_pair(fnPtrTyped(handlePair), () -> { Log.log(1); Ask.ask() });
+    printLn(intToStr(@c + p))
+}
+EOF
+run_native "p03_order_indep" "$TMP_DIR/p03_order_indep.sdr" "42"
+
+# ============================================================================
+# 4. Negative checks: effects, rigid KEff, type smuggling, KStar polymorphism, extern boundaries
+# ============================================================================
+
+# 4a. Concrete Layer 1 effect function passed to fnPtrTyped
+cat > "$TMP_DIR/n01_concrete_l1.sdr" <<'EOF'
+use sys.ffi.fnPtrTyped
+effect Ask { def ask(): Int }
+def effFn(): Void / Ask = { let _ = Ask.ask(); () }
+def main(): Void = { let _ = fnPtrTyped(effFn); () }
+EOF
+expect_check_err "n01_concrete_l1" "$TMP_DIR/n01_concrete_l1.sdr" "error\[effect\].*cFnPtrTyped requires a pure function"
+
+# 4b. Concrete Layer 2 abortive (`Never`) effect function passed to fnPtrTyped
+cat > "$TMP_DIR/n02_concrete_l2.sdr" <<'EOF'
+use sys.ffi.fnPtrTyped
+effect Fail { def fail(code: Int): Never }
+def abortFn(): Void / Fail = Fail.fail(1)
+def main(): Void = { let _ = fnPtrTyped(abortFn); () }
+EOF
+expect_check_err "n02_concrete_l2" "$TMP_DIR/n02_concrete_l2.sdr" "error\[effect\].*cFnPtrTyped requires a pure function"
+
+# 4c. Open effect row containing a concrete effect
+cat > "$TMP_DIR/n03_open_concrete.sdr" <<'EOF'
+use sys.ffi.fnPtrTyped
+effect Ask { def ask(): Int }
+def openBad(f: () -> Void / e): Void / {Ask | e} = { let _ = Ask.ask(); f() }
+def main(): Void = { let _ = fnPtrTyped(openBad); () }
+EOF
+expect_check_err "n03_open_concrete" "$TMP_DIR/n03_open_concrete.sdr" "error\[effect\].*cFnPtrTyped requires a pure function"
+
+# 4d. Attempting to type-annotate fnPtrTyped(tramp) with an effectful CFnPtr signature
+cat > "$TMP_DIR/n04_smuggle_cfnptr.sdr" <<'EOF'
+use sys.ffi.fnPtrTyped
+use sys.gc.deref
+effect Ask { def ask(): Int }
+def __tramp(h: GCHandle (() -> Void)): Void = { let f = deref(h); f() }
+def main(): Void = {
+    let _fp: CFnPtr (GCHandle (() -> Void / Ask) -> Void / Ask) = fnPtrTyped(__tramp);
+    ()
+}
+EOF
+expect_check_err "n04_smuggle_cfnptr" "$TMP_DIR/n04_smuggle_cfnptr.sdr" "error\[(type|effect)\]"
+
+# 4e. Attempting to type-annotate fnPtrTyped(tramp) with an effectful outer arrow
+cat > "$TMP_DIR/n05_smuggle_outer.sdr" <<'EOF'
+use sys.ffi.fnPtrTyped
+use sys.gc.deref
+effect Ask { def ask(): Int }
+def __tramp(h: GCHandle (() -> Void)): Void = { let f = deref(h); f() }
+def main(): Void = {
+    let _fp: CFnPtr (GCHandle (() -> Void) -> Void / Ask) = fnPtrTyped(__tramp);
+    ()
+}
+EOF
+expect_check_err "n05_smuggle_outer" "$TMP_DIR/n05_smuggle_outer.sdr" "error\[(type|effect)\]"
+
+# 4f. Attempting to return CFnPtr carrying a rigid enclosing KEff variable (or instantiate it at Ask)
+cat > "$TMP_DIR/n06a_rigid_eff.sdr" <<'EOF'
+use sys.ffi.fnPtrTyped
+use sys.gc.deref
+def __tramp(h: GCHandle (() -> Void)): Void = { let f = deref(h); f() }
+def (Eq a) => badCaller(x: a): CFnPtr (GCHandle (() -> Void / e) -> Void / e) / e = {
+    let _ = x == x;
+    fnPtrTyped(__tramp)
+}
+def main(): Void = ()
+EOF
+expect_check_err "n06a_rigid_eff" "$TMP_DIR/n06a_rigid_eff.sdr" "error\[(type|effect)\]"
+
+cat > "$TMP_DIR/n06b_inst_eff.sdr" <<'EOF'
+use sys.ffi.fnPtrTyped
+use sys.gc.deref
+effect Ask { def ask(): Int }
+def __tramp(h: GCHandle (() -> Void)): Void = { let f = deref(h); f() }
+def badCaller(): CFnPtr (GCHandle (() -> Void / e) -> Void / e) / e = fnPtrTyped(__tramp)
+def main(): Void = {
+    let _fp: CFnPtr (GCHandle (() -> Void / Ask) -> Void / Ask) = match badCaller() { effect Ask.ask() -> resume(1) };
+    ()
+}
+EOF
+expect_check_err "n06b_inst_eff" "$TMP_DIR/n06b_inst_eff.sdr" "error\[(type|effect)\]"
+
+# 4g. Attempting to pass an effectful closure into a typed CFnPtr trampoline call
+cat > "$TMP_DIR/n07_pass_eff_closure.sdr" <<'EOF'
+use sys.ffi.fnPtrTyped
+use sys.gc.{pin, deref}
+effect Ask { def ask(): Int }
+extern ptr def call_t(fp: CFnPtr (GCHandle (() -> Void) -> Void), h: GCHandle (() -> Void)): Void
+def __tramp(h: GCHandle (() -> Void)): Void = { let f = deref(h); f() }
+def bad(): Void / Ask = call_t(fnPtrTyped(__tramp), pin(() -> { let _ = Ask.ask(); () }))
+def main(): Void = ()
+EOF
+expect_check_err "n07_pass_eff_closure" "$TMP_DIR/n07_pass_eff_closure.sdr" "error\[(type|effect)\]"
+
+# 4h. True KStar value-type polymorphism must still be rejected
+cat > "$TMP_DIR/n08_value_poly.sdr" <<'EOF'
+use sys.ffi.fnPtrTyped
+def polyId(x: a): a = x
+def main(): Void = { let _ = fnPtrTyped(polyId); () }
+EOF
+expect_check_err "n08_value_poly" "$TMP_DIR/n08_value_poly.sdr" "error\[type\].*monomorphic"
+
+# 4i. Mixed KStar + KEff polymorphism must still be rejected
+cat > "$TMP_DIR/n09_mixed_poly.sdr" <<'EOF'
+use sys.ffi.fnPtrTyped
+use sys.gc.deref
+def polyTramp(h: GCHandle (a -> Void), x: a): Void = { let f = deref(h); f(x) }
+def main(): Void = { let _ = fnPtrTyped(polyTramp); () }
+EOF
+expect_check_err "n09_mixed_poly" "$TMP_DIR/n09_mixed_poly.sdr" "error\[type\].*monomorphic"
+
+# 4j. Parameterized effect with KStar type parameter must be rejected
+cat > "$TMP_DIR/n10_param_eff_kstar.sdr" <<'EOF'
+use sys.ffi.fnPtrTyped
+effect ParamEff a { def emit(x: a): Void }
+def polyParamEff(f: () -> Void / ParamEff a): Void / ParamEff a = f()
+def main(): Void = { let _ = fnPtrTyped(polyParamEff); () }
+EOF
+expect_check_err "n10_param_eff_kstar" "$TMP_DIR/n10_param_eff_kstar.sdr" "error\[(type|effect)\]"
+
+# 4k. `extern` export performing an unhandled effect must be rejected
+cat > "$TMP_DIR/n11_extern_export_eff.sdr" <<'EOF'
+effect Ask { def ask(): Int }
+extern def bad_exp(): Void = { let _ = Ask.ask(); () }
+def main(): Void = ()
+EOF
+expect_check_err "n11_extern_export_eff" "$TMP_DIR/n11_extern_export_eff.sdr" "error\[effect\]"
+
+# 4l. `extern init` performing an unhandled effect must be rejected
+cat > "$TMP_DIR/n12_extern_init_eff.sdr" <<'EOF'
+effect Ask { def ask(): Int }
+extern init def bad_init(): Void = { let _ = Ask.ask(); () }
+def main(): Void = ()
+EOF
+expect_check_err "n12_extern_init_eff" "$TMP_DIR/n12_extern_init_eff.sdr" "error\[effect\]"
+
+# 4m. `extern` import with effect row must be rejected
+cat > "$TMP_DIR/n13_extern_import_eff.sdr" <<'EOF'
+effect Ask { def ask(): Int }
+extern "c_bad" def c_bad(): Void / Ask
+def main(): Void = ()
+EOF
+expect_check_err "n13_extern_import_eff" "$TMP_DIR/n13_extern_import_eff.sdr" "error\[(syntax|effect)\]"
+
+# 4n. `extern ptr` with effectful CFnPtr must be rejected
+cat > "$TMP_DIR/n14_extern_ptr_eff.sdr" <<'EOF'
+effect Ask { def ask(): Int }
+extern ptr def bad_ep(fp: CFnPtr (() -> Void / Ask)): Void
+def main(): Void = ()
+EOF
+expect_check_err "n14_extern_ptr_eff" "$TMP_DIR/n14_extern_ptr_eff.sdr" "error\[effect\].*'extern ptr' declaration"
+
+# 4o. `extern ptr` CFnPtr inner arrow effect mismatch must be rejected
+cat > "$TMP_DIR/n15_extern_ptr_inner_mismatch.sdr" <<'EOF'
+effect Ask { def ask(): Int }
+extern ptr def bad_ep2(fp: CFnPtr ((() -> Void / Ask) -> Void), f: () -> Void): Void
+def main(): Void = ()
+EOF
+expect_check_err "n15_extern_ptr_inner_mismatch" "$TMP_DIR/n15_extern_ptr_inner_mismatch.sdr" "error\[type\].*does not match"
+
+# ============================================================================
+# 5. Compiler Invariant: Multi-module `.sdri` cache & `SIDRA_JOBS=1` vs `SIDRA_JOBS=4`
+# ============================================================================
+PKG_DIR="$TMP_DIR/multi_mod_pkg"
+mkdir -p "$PKG_DIR/src"
+cat > "$PKG_DIR/sidra.toml" <<'EOF'
+[package]
+name = "eff_cfnptr_pkg"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$PKG_DIR/src/tramp.sdr" <<'EOF'
+use sys.ffi.{fnPtrTyped, fnPtrRaw}
+use sys.gc.{pin, deref, unpin, raw}
+use std.str.intToStr
+
+extern ptr def invoke_raw0(fp: Ptr, h: Int64): Void
+
+pub def __pkgTramp0(h: GCHandle (() -> Void)): Void = {
+    let f = deref(h);
+    f()
+}
+
+pub def callViaTramp(cb: () -> Void): Void = {
+    let h = pin(cb);
+    invoke_raw0(fnPtrRaw(fnPtrTyped(__pkgTramp0)), raw(h));
+    unpin(h)
+}
+EOF
+cat > "$PKG_DIR/src/main.sdr" <<'EOF'
+use tramp.{__pkgTramp0, callViaTramp}
+use sys.ffi.fnPtrTyped
+use sys.gc.{pin, unpin}
+use std.str.intToStr
+
+effect Ask { def ask(): Int }
+
+extern ptr def invoke_typed0(fp: CFnPtr (GCHandle (() -> Void) -> Void), h: GCHandle (() -> Void)): Void
+
+def main(): Void = {
+    let acc = cell 0;
+    callViaTramp(() -> acc <- @acc + 20);
+    let h = pin(() -> acc <- @acc + 22);
+    invoke_typed0(fnPtrTyped(__pkgTramp0), h);
+    unpin(h);
+    let k = match Ask.ask() { effect Ask.ask() -> resume(0) };
+    printLn(intToStr(@acc + k))
+}
+EOF
+
+(cd "$PKG_DIR" && SIDRA_JOBS=1 "$ABS_SIDRA_BIN" check >/dev/null)
+(cd "$PKG_DIR" && SIDRA_JOBS=4 "$ABS_SIDRA_BIN" check >/dev/null)
+(cd "$PKG_DIR" && SIDRA_JOBS=1 "$ABS_SIDRA_BIN" build --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/pkg_j1$EXE_EXT")
+(cd "$PKG_DIR" && SIDRA_JOBS=4 "$ABS_SIDRA_BIN" build --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/pkg_j4$EXE_EXT")
+assert_eq "inv_pkg_jobs1" "42" "$("$TMP_DIR/pkg_j1$EXE_EXT")"
+assert_eq "inv_pkg_jobs4" "42" "$("$TMP_DIR/pkg_j4$EXE_EXT")"
+
+echo "PASS [effects_cfnptr]: all $PASS algebraic effects x cFnPtrTyped checks passed!"
