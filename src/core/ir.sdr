@@ -1,13 +1,14 @@
 // Core IR Data Types, Substitution Helpers, and Contract Term Builders (`core.ir`)
 
-use std.control.{Foldable, forEach, any, all}
+use std.control.{Foldable, forEach, foldl, any, all}
 use std.option.{Option, Some, None, mapOption}
-use std.list.{listAppend, listLen, listMap}
+use std.list.{listAppend, listLen, listMap, listRev}
 use std.vec.{Vec}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapRemove, mapContains}
 use std.str.{intToStr, strStartsWith, strJoin}
 use ast.{
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
+    tyEffEmpty, mkEffCons, isEffEmptyType, isEffVarName, composeTypes,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     ConstraintSpec, schemeBody, listContainsStr, addUniqueStr, assocLookup, forEachZip, typesEqual,
     Lit, LitInt, LitInt32, LitInt64, LitFloat, LitFloat32, LitStr, LitUnit,
@@ -20,7 +21,7 @@ use ast.{
     Span, Plate, eachChild, anyChild, mapChildren, anyNode, transform
 }
 use infer.{
-    VariantInfo, AdtInfo, ConceptInfo, InstanceInfo,
+    VariantInfo, AdtInfo, ConceptInfo, InstanceInfo, EffectInfo,
     mangleType, applyExplicitSubst
 }
 use diag.{diagGetFile, diagSpanLineCol}
@@ -213,7 +214,7 @@ pub def isTypeConcrete(ty: Type): Bool = match ty {
     TyFresh(_) -> false,
     TyComp(b, a) -> isTypeConcrete(b) && isTypeConcrete(a),
     TyTuple(es) -> isTypeListConcrete(es),
-    TyArr(m, _, ps, r) -> isTypeConcrete(m) && isTypeListConcrete(ps) && isTypeConcrete(r),
+    TyArr(m, eff, ps, r) -> isTypeConcrete(m) && isTypeConcrete(eff) && isTypeListConcrete(ps) && isTypeConcrete(r),
 }
 
 pub def isBuiltinOpPrimitive(ty: Type): Bool = match ty {
@@ -259,11 +260,89 @@ pub def isBuiltinUnOpPrimitive(uop: UnOp, opTy: Type): Bool = match uop {
     UnNot -> typesEqual(opTy, TyCon("Bool")),
 }
 
+def insertSortedEffCore(
+    entries: List (String, List Type),
+    effId: String,
+    targs: List Type
+): List (String, List Type) = match entries {
+    Nil -> [(effId, targs)],
+    Cons((k, ts), rest) ->
+        if (effId == k) entries
+        else if (effId < k) Cons((effId, targs), entries)
+        else Cons((k, ts), insertSortedEffCore(rest, effId, targs)),
+}
+
+def unrollEffAtomCore(ty: Type): (String, List Type) = {
+    let (hOpt, args) = adtHeadAndArgs(ty);
+    match hOpt {
+        Some(nm) -> (nm, args),
+        None -> ("", Nil),
+    }
+}
+
+def unrollEffRowCoreRec(
+    ty: Type,
+    entries: Cell (List (String, List Type)),
+    tailOut: Cell (Option Type)
+): Void = match ty {
+    TyVoid -> (),
+    TyCon(n) if (n == "$EffEmpty") -> (),
+    TyComp(TyComp(TyCon(c), head), tail) if (c == "$EffCons") -> {
+        unrollEffRowCoreRec(head, entries, tailOut);
+        unrollEffRowCoreRec(tail, entries, tailOut)
+    },
+    TyVar(_) -> tailOut <- Some(ty),
+    TyFresh(_) -> tailOut <- Some(ty),
+    _ -> {
+        let (en, ts) = unrollEffAtomCore(ty);
+        if (en != "" && en != "$EffEmpty") {
+            entries <- insertSortedEffCore(@entries, en, ts)
+        }
+    },
+}
+
+pub def unrollEffRowCore(ty: Type): (List (String, List Type), Option Type) =
+    if (isEffEmptyType(ty)) (Nil, None)
+    else {
+        let entries: Cell (List (String, List Type)) = cell Nil;
+        let tailOut: Cell (Option Type) = cell None;
+        unrollEffRowCoreRec(ty, entries, tailOut);
+        (@entries, @tailOut)
+    }
+
+pub def mkCanonicalEffRowCore(entries: List (String, List Type), tailOpt: Option Type): Type = {
+    let sorted = cell Nil;
+    forEach(entries, entry -> {
+        let (en, ts) = entry;
+        sorted <- insertSortedEffCore(@sorted, en, ts)
+    });
+    match (@sorted, tailOpt) {
+        (Nil, None) -> tyEffEmpty(),
+        (Nil, Some(t)) -> t,
+        (Cons((en, ts), Nil), None) -> composeTypes(Cons(TyCon(en), ts)),
+        (es, _) -> {
+            let initTail = match tailOpt { Some(t) -> t, None -> tyEffEmpty() };
+            foldl(listRev(es), initTail, (acc, entry) -> {
+                let (en, ts) = entry;
+                mkEffCons(composeTypes(Cons(TyCon(en), ts)), acc)
+            })
+        },
+    }
+}
+
+pub def canonicalizeEffRowCore(ty: Type): Type =
+    if (isEffEmptyType(ty)) tyEffEmpty()
+    else {
+        let (es, tOpt) = unrollEffRowCore(ty);
+        mkCanonicalEffRowCore(es, tOpt)
+    }
+
 pub def defaultPhantomType(ty: Type): Type =
     transform(ty, t -> match t {
-        TyVar(_) -> TyVoid,
+        TyVar(v) -> if (isEffVarName(v)) tyEffEmpty() else TyVoid,
         TyFresh(_) -> TyVoid,
-        TyArr(_, _, ps, r) -> TyArr(TyVoid, TyVoid, ps, r),
+        TyArr(_, eff, ps, r) ->
+            TyArr(TyVoid, if (isEffEmptyType(eff)) TyVoid else canonicalizeEffRowCore(eff), ps, r),
         _ -> t,
     })
 
@@ -275,17 +354,56 @@ def extractTypeArgsAcc(ty: Type, acc: List Type): List Type = match ty {
 pub def extractTypeArgs(ty: Type): List Type =
     extractTypeArgsAcc(ty, Nil)
 
+pub def unifyEffRowsInto(patEff: Type, concEff: Type, sub: Map String Type): Void =
+    if (isEffEmptyType(patEff) && isEffEmptyType(concEff)) ()
+    else match patEff {
+        TyVar(nm) ->
+            if (!mapContains(sub, nm)) {
+                mapInsert(sub, nm, canonicalizeEffRowCore(concEff))
+            },
+        _ -> {
+            let (pEntries, pTailOpt) = unrollEffRowCore(patEff);
+            let (cEntries, cTailOpt) = unrollEffRowCore(concEff);
+            let matchedIds: Map String Bool = mapNew();
+            forEach(pEntries, pe -> {
+                let (pen, pts) = pe;
+                forEach(cEntries, ce -> {
+                    let (cen, cts) = ce;
+                    if (cen == pen) {
+                        mapInsert(matchedIds, pen, true);
+                        if (listLen(pts) == listLen(cts)) {
+                            forEachZip(pts, cts, (x, y) -> unifyTypesInto(x, y, sub))
+                        }
+                    }
+                })
+            });
+            match pTailOpt {
+                Some(TyVar(nm)) if (!mapContains(sub, nm)) -> {
+                    let remRev: Cell (List (String, List Type)) = cell Nil;
+                    forEach(cEntries, ce -> {
+                        let (cen, cts) = ce;
+                        if (!mapContains(matchedIds, cen)) remRev <- Cons((cen, cts), @remRev)
+                    });
+                    mapInsert(sub, nm, mkCanonicalEffRowCore(listRev(@remRev), cTailOpt))
+                },
+                _ -> (),
+            }
+        },
+    }
+
 pub def unifyTypesInto(pat: Type, concrete: Type, sub: Map String Type): Void = match (pat, concrete) {
     (TyVar(nm), _) ->
         if (mapContains(sub, nm)) ()
         else mapInsert(sub, nm, concrete),
-    (TyArr(_, _, ps1, r1), TyArr(_, _, ps2, r2)) ->
+    (TyArr(_, ef1, ps1, r1), TyArr(_, ef2, ps2, r2)) ->
         if (listLen(ps1) == listLen(ps2)) {
+            unifyEffRowsInto(ef1, ef2, sub);
             forEachZip(ps1, ps2, (x, y) -> unifyTypesInto(x, y, sub));
             unifyTypesInto(r1, r2, sub)
         } else (),
     (TyTuple(es1), TyTuple(es2)) ->
         if (listLen(es1) == listLen(es2)) forEachZip(es1, es2, (x, y) -> unifyTypesInto(x, y, sub)) else (),
+    (TyComp(TyComp(TyCon("$EffCons"), _), _), _) -> unifyEffRowsInto(pat, concrete, sub),
     (TyComp(b1, a1), TyComp(b2, a2)) -> {
         unifyTypesInto(b1, b2, sub);
         unifyTypesInto(a1, a2, sub)
@@ -367,6 +485,7 @@ pub data KCtx {
     kSyms: SymTable,
     kInstanceByConcept: Map Int (List InstanceInfo),
     kConceptMethods: Map String (String, Int),
+    kEffectReg: Map String EffectInfo,
     kContractMode: ContractMode,
     kVerifiedFns: Map String Bool,
     kOrigFnNames: Map String String,

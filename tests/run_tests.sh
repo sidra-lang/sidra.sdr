@@ -37088,5 +37088,9 @@ PASS=$((PASS + 1))
 SIDRA_BIN="$SIDRA_BIN" sh tests/effects_pr1a.sh
 PASS=$((PASS + 1))
 
+# 134. Algebraic Effects PR 1b (Layer 1 Evidence Passing across 4 targets, mangleType, 5 invariants)
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/effects_pr1b.sh
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

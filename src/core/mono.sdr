@@ -8,7 +8,7 @@ use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys, mapLen}
 use std.str.{intToStr, strStartsWith, strJoin}
 use std.bytes.{bytesWithCap, bytesPushByte, bytesToString}
 use ast.{
-    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, isModeVarName, freshSlotName, isLabelTypeName, extractLabelTypeName,
+    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, isModeVarName, isEffVarName, tyEffEmpty, isEffEmptyType, freshSlotName, isLabelTypeName, extractLabelTypeName,
     Scheme, ScmMono, ScmPolyConstrained,
     ConstraintSpec, FunDep, schemeBody, schemeTypeParams, schemeConstraints,
     listContainsStr, sortUniqueStrings, typesEqual, assocLookup, forEachZip,
@@ -35,7 +35,7 @@ use core.ir.{
     FunDef, withFunBody, GlobalValDef,
     Instantiation, mkInst,
     isTypeConcrete, isTypeListConcrete, isBuiltinBinOpPrimitive, isBuiltinUnOpPrimitive,
-    defaultPhantomType, unifyTypesInto,
+    defaultPhantomType, unifyTypesInto, unifyEffRowsInto, canonicalizeEffRowCore, typeHeadName,
     applySchemeSubst, sanitizePhantomTerm,
     ContractKeep,
     KCtx, kInstancesForConcept
@@ -203,9 +203,40 @@ def resolveFunDepsInSubst(ctx: KCtx, cs: List ConstraintSpec, sub: Map String Ty
     },
 }
 
-def resolvePolyFnCall(
+def isEffRowLike(ctx: KCtx, t: Type): Bool =
+    isEffEmptyType(t)
+    || match t {
+        TyComp(TyComp(TyCon("$EffCons"), _), _) -> true,
+        _ -> match typeHeadName(t) {
+            Some(h) -> mapContains(ctx.kEffectReg, h),
+            None -> false,
+        },
+    }
+
+def typesEqualIgnoringEff(ctx: KCtx, a: Type, b: Type): Bool =
+    if (isEffRowLike(ctx, a) && isEffRowLike(ctx, b)) true
+    else match (a, b) {
+        (TyArr(_, _, ps1, r1), TyArr(_, _, ps2, r2)) ->
+            listLen(ps1) == listLen(ps2)
+            && typesEqualIgnoringEff(ctx, r1, r2)
+            && typeListsEqualIgnoringEff(ctx, ps1, ps2),
+        (TyComp(b1, a1), TyComp(b2, a2)) ->
+            typesEqualIgnoringEff(ctx, b1, b2) && typesEqualIgnoringEff(ctx, a1, a2),
+        (TyTuple(es1), TyTuple(es2)) ->
+            listLen(es1) == listLen(es2) && typeListsEqualIgnoringEff(ctx, es1, es2),
+        _ -> typesEqual(a, b),
+    }
+
+def typeListsEqualIgnoringEff(ctx: KCtx, xs: List Type, ys: List Type): Bool = match (xs, ys) {
+    (Nil, Nil) -> true,
+    (Cons(x, xr), Cons(y, yr)) -> typesEqualIgnoringEff(ctx, x, y) && typeListsEqualIgnoringEff(ctx, xr, yr),
+    _ -> false,
+}
+
+def resolvePolyFnCallWithHint(
     ctx: KCtx,
     fnName: String,
+    calleeHintTyOpt: Option Type,
     concreteFnTy: Type
 ): Option (String, Scheme, Instantiation) =
     mapGet(ctx.kGlobalFns, fnName) >>= (fdef) ->
@@ -214,6 +245,27 @@ def resolvePolyFnCall(
         tparams -> {
             let sub: Map String Type = mapNew();
             unifyTypesInto(schemeBody(fdef.fnScm), concreteFnTy, sub);
+            // When effects are active, refine effect-row bindings (and value-skeleton-identical
+            // function types) from the typechecker's instantiated `ScmMono` callee type so
+            // effect-subtyping joins/meets (e.g. `pickSecond(pureFn, effFn)`) get the exact
+            // polarity-solved row without ever overwriting concrete value types with `TyVoid`.
+            if (mapLen(ctx.kEffectReg) > 0) {
+                forEach(calleeHintTyOpt, hintTy ->
+                    if (isTypeConcrete(hintTy)) {
+                        let hintSub: Map String Type = mapNew();
+                        unifyTypesInto(schemeBody(fdef.fnScm), hintTy, hintSub);
+                        forEach(tparams, tp ->
+                            forEach(mapGet(hintSub, tp), hv ->
+                                match mapGet(sub, tp) {
+                                    None -> mapInsert(sub, tp, hv),
+                                    Some(cv) ->
+                                        if (typesEqualIgnoringEff(ctx, cv, hv)) mapInsert(sub, tp, hv),
+                                }
+                            )
+                        )
+                    }
+                )
+            };
             resolveFunDepsInSubst(ctx, schemeConstraints(fdef.fnScm), sub);
             mapOption(collectSubstArgs(tparams, sub), (targs) -> {
                 let inst = mkInst(fnName, targs);
@@ -222,6 +274,13 @@ def resolvePolyFnCall(
             })
         },
     }
+
+def resolvePolyFnCall(
+    ctx: KCtx,
+    fnName: String,
+    concreteFnTy: Type
+): Option (String, Scheme, Instantiation) =
+    resolvePolyFnCallWithHint(ctx, fnName, None, concreteFnTy)
 
 def monoBoundPush(bound: Map String Int, name: String): Void =
     match mapGet(bound, name) {
@@ -300,7 +359,7 @@ def canonicalWrapTypeKey(ty: Type): String = match ty {
     TyFresh(slot) -> "X" + encodeCanonicalHexStr(freshSlotName(slot)),
     TyComp(b, a) -> "A_" + canonicalWrapTypeKey(b) + canonicalWrapTypeKey(a),
     TyTuple(es) -> "T" + intToStr(listLen(es)) + "_" + canonicalWrapTypeKeyList(es),
-    TyArr(m, _, ps, r) -> "F" + intToStr(listLen(ps)) + "_" + canonicalWrapTypeKey(m) + canonicalWrapTypeKeyList(ps) + canonicalWrapTypeKey(r),
+    TyArr(m, eff, ps, r) -> "F" + intToStr(listLen(ps)) + "_" + canonicalWrapTypeKey(m) + (if (isEffEmptyType(eff)) "" else "Q_" + canonicalWrapTypeKey(canonicalizeEffRowCore(eff))) + canonicalWrapTypeKeyList(ps) + canonicalWrapTypeKey(r),
 }
 
 def tryLowerKnownLabelCall(
@@ -606,8 +665,16 @@ def rewriteCallsInTermBoundMap(ctx: KCtx, tm: TaggedTerm, bound: Map String Int,
                     match conceptAttempt {
                         Some(rewritten) -> rewritten,
                         None -> {
-                            let concreteFnTy = TyArr(TyVoid, TyVoid, argTys, retTy);
-                            match resolvePolyFnCall(ctx, fnName, concreteFnTy) {
+                            let hintTyOpt = match calleeDecl.vscm {
+                                ScmMono(ht) -> Some(ht),
+                                _ -> None,
+                            };
+                            let callEff = match schemeBody(calleeDecl.vscm) {
+                                TyArr(_, ef, _, _) -> ef,
+                                _ -> TyVoid,
+                            };
+                            let concreteFnTy = TyArr(TyVoid, callEff, argTys, retTy);
+                            match resolvePolyFnCallWithHint(ctx, fnName, hintTyOpt, concreteFnTy) {
                                 Some((mangled, specScm, inst)) -> {
                                     mapInsert(ctx.kTopDirect, mangled, mangled);
                                     discovered <- Cons(inst, @discovered);
@@ -741,8 +808,9 @@ def rewriteOrdBinOp(
 }
 
 def typesEqualIgnoreModeMono(a: Type, b: Type): Bool = match (a, b) {
-    (TyArr(_, _, ps1, r1), TyArr(_, _, ps2, r2)) ->
+    (TyArr(_, e1, ps1, r1), TyArr(_, e2, ps2, r2)) ->
         listLen(ps1) == listLen(ps2)
+        && ((isEffEmptyType(e1) && isEffEmptyType(e2)) || typesEqualIgnoreModeMono(canonicalizeEffRowCore(e1), canonicalizeEffRowCore(e2)))
         && typesEqualIgnoreModeMono(r1, r2)
         && typeListsEqualIgnoreModeMono(ps1, ps2),
     (TyComp(b1, a1), TyComp(b2, a2)) -> typesEqualIgnoreModeMono(b1, b2) && typesEqualIgnoreModeMono(a1, a2),
@@ -827,7 +895,11 @@ def buildSpecializedFunDef(orig: FunDef, newName: String, sub: Map String Type, 
     let sub2: Map String Type = mapNew();
     forEach(mapKeys(sub), k -> forEach(mapGet(sub, k), v -> mapInsert(sub2, k, v)));
     match specTy {
-        TyArr(_, _, specParamTys, specRetTy) -> {
+        TyArr(_, specEff, specParamTys, specRetTy) -> {
+            match schemeBody(orig.fnScm) {
+                TyArr(_, origEff, _, _) -> unifyEffRowsInto(origEff, specEff, sub2),
+                _ -> (),
+            };
             forEachZip(orig.fnParams, specParamTys, (p: VarDecl, sp) -> unifyTypesInto(schemeBody(p.vscm), sp, sub2));
             unifyTypesInto(schemeBody(orig.fnBody.tscm), specRetTy, sub2)
         },
@@ -1011,9 +1083,12 @@ def unifySeedTypes(t1: Type, t2: Type, sub: List (String, Type)): Option (List (
             Some(sub1) -> unifySeedTypes(a1, a2, sub1),
             None -> None,
         },
-        (TyArr(m1, _, ps1, r1), TyArr(m2, _, ps2, r2)) -> match unifySeedTypes(m1, m2, sub) {
-            Some(sub1) -> match unifySeedTypeList(ps1, ps2, sub1) {
-                Some(sub2) -> unifySeedTypes(r1, r2, sub2),
+        (TyArr(m1, e1, ps1, r1), TyArr(m2, e2, ps2, r2)) -> match unifySeedTypes(m1, m2, sub) {
+            Some(sub1) -> match unifySeedTypes(if (isEffEmptyType(e1)) tyEffEmpty() else e1, if (isEffEmptyType(e2)) tyEffEmpty() else e2, sub1) {
+                Some(sub2) -> match unifySeedTypeList(ps1, ps2, sub2) {
+                    Some(sub3) -> unifySeedTypes(r1, r2, sub3),
+                    None -> None,
+                },
                 None -> None,
             },
             None -> None,
@@ -1040,8 +1115,8 @@ def isBuiltinIntSeedConcept(cname: String): Bool =
     || cname == "Send" || cname == "NoScoped" || cname == "$builtin.Cap"
 
 def bindUnboundSeedVarsDefault(ty: Type, sub: List (String, Type)): List (String, Type) = match resolveSeedType(sub, ty) {
-    TyVar(v) -> Cons((v, if (isModeVarName(v)) TyVoid else TyCon("Int")), sub),
-    TyArr(m, _, ps, r) -> bindUnboundSeedVarsDefaultList(ps, bindUnboundSeedVarsDefault(r, bindUnboundSeedVarsDefault(m, sub))),
+    TyVar(v) -> Cons((v, if (isModeVarName(v)) TyVoid else if (isEffVarName(v)) tyEffEmpty() else TyCon("Int")), sub),
+    TyArr(m, eff, ps, r) -> bindUnboundSeedVarsDefaultList(ps, bindUnboundSeedVarsDefault(r, bindUnboundSeedVarsDefault(eff, bindUnboundSeedVarsDefault(m, sub)))),
     TyTuple(ts) -> bindUnboundSeedVarsDefaultList(ts, sub),
     TyComp(b, a) -> bindUnboundSeedVarsDefault(a, bindUnboundSeedVarsDefault(b, sub)),
     _ -> sub,
@@ -1145,7 +1220,7 @@ def canSeedPolySchemeWithInt(ctx: KCtx, scm: Scheme): (Bool, List Type) = {
         Nil -> (false, Nil),
         _ -> {
             let sub: Map String Type = mapNew();
-            forEach(tps, tv -> mapInsert(sub, tv, if (isModeVarName(tv)) TyVoid else TyCon("Int")));
+            forEach(tps, tv -> mapInsert(sub, tv, if (isModeVarName(tv)) TyVoid else if (isEffVarName(tv)) tyEffEmpty() else TyCon("Int")));
             // Allow fundeps to refine any dependent output type params from `Int` inputs!
             let cs = schemeConstraints(scm);
             let hasMultiParamConcept = any(cs, (c0: ConstraintSpec) -> match mapGet(ctx.kConceptReg, c0.conceptName) {
@@ -1233,7 +1308,7 @@ pub def mangleFvTypes(fvTys: List (String, Type)): String =
     strJoin(listMap(fvTys, entry -> { let (k, t) = entry; k + "=" + mangleArrSig(t) }), ",")
 
 pub def mangleArrSig(ty: Type): String = match ty {
-    TyArr(_, _, ps, r) -> "(" + strJoin(listMap(ps, mangleArrSig), ",") + ")->" + mangleArrSig(r),
+    TyArr(_, eff, ps, r) -> "(" + strJoin(listMap(ps, mangleArrSig), ",") + ")->" + mangleArrSig(r) + (if (isEffEmptyType(eff)) "" else "/" + mangleType(eff)),
     TyTuple(es) -> "T(" + strJoin(listMap(es, mangleArrSig), ",") + ")",
     TyComp(b, a) -> mangleArrSig(b) + "<" + mangleArrSig(a) + ">",
     other -> mangleType(other),
@@ -1242,7 +1317,7 @@ pub def mangleArrSig(ty: Type): String = match ty {
 def collectTyVarsInto(ty: Type, outRev: Cell (List String)): Void = match ty {
     TyVar(nm) -> if (!listContainsStr(@outRev, nm)) outRev <- Cons(nm, @outRev),
     TyTuple(es) -> forEach(es, e -> collectTyVarsInto(e, outRev)),
-    TyArr(_, _, ps, r) -> { forEach(ps, p -> collectTyVarsInto(p, outRev)); collectTyVarsInto(r, outRev) },
+    TyArr(_, eff, ps, r) -> { collectTyVarsInto(eff, outRev); forEach(ps, p -> collectTyVarsInto(p, outRev)); collectTyVarsInto(r, outRev) },
     TyComp(b, a) -> { collectTyVarsInto(b, outRev); collectTyVarsInto(a, outRev) },
     _ -> (),
 }
@@ -1744,7 +1819,7 @@ def monoMaxRecDepth(): Int = 128
 def monoMaxTypeNodes(): Int = 2048
 def monoMaxTotalSpecs(): Int = 65536
 
-def typeNodeSizeBounded(ty: Type, limit: Int): Int =
+pub def typeNodeSizeBounded(ty: Type, limit: Int): Int =
     if (limit <= 0) 1
     else match ty {
         TyComp(b, a) -> {
@@ -1753,13 +1828,17 @@ def typeNodeSizeBounded(ty: Type, limit: Int): Int =
             else 1 + lb + typeNodeSizeBounded(a, limit - 1 - lb)
         },
         TyTuple(es) -> 1 + typeListNodeSizeBounded(es, limit - 1),
-        TyArr(m, _, ps, r) -> {
+        TyArr(m, eff, ps, r) -> {
             let lm = typeNodeSizeBounded(m, limit - 1);
             if (lm >= limit) limit
             else {
-                let lp = typeListNodeSizeBounded(ps, limit - 1 - lm);
-                if (1 + lm + lp >= limit) limit
-                else 1 + lm + lp + typeNodeSizeBounded(r, limit - 1 - lm - lp)
+                let le = typeNodeSizeBounded(eff, limit - 1 - lm);
+                if (1 + lm + le >= limit) limit
+                else {
+                    let lp = typeListNodeSizeBounded(ps, limit - 1 - lm - le);
+                    if (1 + lm + le + lp >= limit) limit
+                    else 1 + lm + le + lp + typeNodeSizeBounded(r, limit - 1 - lm - le - lp)
+                }
             }
         },
         _ -> 1,
