@@ -3290,38 +3290,43 @@ for expect in '=> "repl-proj-ok" : String' "=> 3 : Int" "=> 30 : Int" "let c : C
         exit 1
     fi
 done
-# Self-check shared tests/lib_test.sh `assert_eq` CR/LF handling (pin both IS_WIN & SIDRA_TEST_STRIP_CRLF):
+# Self-check shared tests/lib_test.sh `assert_eq` CR/LF handling (pin both IS_WIN & SIDRA_TEST_STRIP_CRLF;
+# use sentinel `x` so MSYS2/Git Bash command substitution never strips trailing CR/CRLF before assert_eq):
 # - POSIX default: exact byte comparison (rejects interior CR and trailing CR)
 # - Windows / opt-in CRLF: strips at most one trailing CR per line, preserves all LF & interior/extra CRs
-if sh -c '. tests/lib_test.sh; IS_WIN=0; SIDRA_TEST_STRIP_CRLF=0; assert_eq cr_posix "42" "$(printf "4\r2")"' >/dev/null 2>&1; then
+if sh -c '. tests/lib_test.sh; IS_WIN=0; SIDRA_TEST_STRIP_CRLF=0; _a="$(printf "4\r2x")"; _a="${_a%x}"; assert_eq cr_posix "42" "$_a"' >/dev/null 2>&1; then
     echo "FAIL [lib_test_cr_posix]: assert_eq unexpectedly accepted interior CR on POSIX" >&2
     exit 1
 fi
-if sh -c '. tests/lib_test.sh; IS_WIN=0; SIDRA_TEST_STRIP_CRLF=0; assert_eq cr_posix_eol "42" "$(printf "42\r")"' >/dev/null 2>&1; then
+if sh -c '. tests/lib_test.sh; IS_WIN=0; SIDRA_TEST_STRIP_CRLF=0; _a="$(printf "42\rx")"; _a="${_a%x}"; assert_eq cr_posix_eol "42" "$_a"' >/dev/null 2>&1; then
     echo "FAIL [lib_test_cr_posix_eol]: assert_eq unexpectedly stripped trailing CR on POSIX" >&2
     exit 1
 fi
-if sh -c '. tests/lib_test.sh; IS_WIN=1; SIDRA_TEST_STRIP_CRLF=0; assert_eq cr_win_mid "42" "$(printf "4\r2")"' >/dev/null 2>&1; then
+if sh -c '. tests/lib_test.sh; IS_WIN=1; SIDRA_TEST_STRIP_CRLF=0; _a="$(printf "4\r2x")"; _a="${_a%x}"; assert_eq cr_win_mid "42" "$_a"' >/dev/null 2>&1; then
     echo "FAIL [lib_test_cr_win_mid]: assert_eq unexpectedly accepted interior CR on Windows" >&2
     exit 1
 fi
-if ! sh -c '. tests/lib_test.sh; IS_WIN=1; SIDRA_TEST_STRIP_CRLF=0; assert_eq cr_win_eol "$(printf "a\nb")" "$(printf "a\r\nb\r")"' >/dev/null 2>&1; then
+if ! sh -c '. tests/lib_test.sh; IS_WIN=1; SIDRA_TEST_STRIP_CRLF=0; _e="$(printf "a\nbx")"; _e="${_e%x}"; _a="$(printf "a\r\nb\rx")"; _a="${_a%x}"; assert_eq cr_win_eol "$_e" "$_a"' >/dev/null 2>&1; then
     echo "FAIL [lib_test_cr_win_eol]: assert_eq failed to normalize CRLF line endings on Windows" >&2
     exit 1
 fi
-if sh -c '. tests/lib_test.sh; IS_WIN=1; SIDRA_TEST_STRIP_CRLF=0; assert_eq cr_win_blank "$(printf "A\r\n\r\n")" "$(printf "A\r\n")"' >/dev/null 2>&1; then
+if sh -c '. tests/lib_test.sh; IS_WIN=1; SIDRA_TEST_STRIP_CRLF=0; _a="$(printf "A\r\n\r\nx")"; _a="${_a%x}"; _b="$(printf "A\r\nx")"; _b="${_b%x}"; assert_eq cr_win_blank "$_a" "$_b"' >/dev/null 2>&1; then
     echo "FAIL [lib_test_cr_win_blank]: assert_eq unexpectedly swallowed trailing blank line under Windows CRLF normalization" >&2
     exit 1
 fi
-if sh -c '. tests/lib_test.sh; IS_WIN=0; SIDRA_TEST_STRIP_CRLF=1; assert_eq cr_optin_blank "$(printf "A\r\n\r\n")" "$(printf "A\r\n")"' >/dev/null 2>&1; then
+if sh -c '. tests/lib_test.sh; IS_WIN=1; SIDRA_TEST_STRIP_CRLF=0; _c="$(printf "A\r\n\rx")"; _c="${_c%x}"; _d="$(printf "A\rx")"; _d="${_d%x}"; assert_eq cr_win_blank_cap "$_c" "$_d"' >/dev/null 2>&1; then
+    echo "FAIL [lib_test_cr_win_blank_cap]: assert_eq unexpectedly swallowed captured trailing blank line under Windows CRLF normalization" >&2
+    exit 1
+fi
+if sh -c '. tests/lib_test.sh; IS_WIN=0; SIDRA_TEST_STRIP_CRLF=1; _c="$(printf "A\r\n\rx")"; _c="${_c%x}"; _d="$(printf "A\rx")"; _d="${_d%x}"; assert_eq cr_optin_blank "$_c" "$_d"' >/dev/null 2>&1; then
     echo "FAIL [lib_test_cr_optin_blank]: assert_eq unexpectedly swallowed trailing blank line under opt-in CRLF normalization" >&2
     exit 1
 fi
-if ! sh -c '. tests/lib_test.sh; IS_WIN=1; SIDRA_TEST_STRIP_CRLF=0; assert_eq cr_win_blank_eq "$(printf "A\r\n\r\n")" "$(printf "A\r\n\r\n")"' >/dev/null 2>&1; then
+if ! sh -c '. tests/lib_test.sh; IS_WIN=1; SIDRA_TEST_STRIP_CRLF=0; _a="$(printf "A\r\n\r\nx")"; _a="${_a%x}"; _b="$(printf "A\n\nx")"; _b="${_b%x}"; assert_eq cr_win_blank_eq "$_a" "$_b"' >/dev/null 2>&1; then
     echo "FAIL [lib_test_cr_win_blank_eq]: assert_eq failed on equal trailing blank lines under CRLF normalization" >&2
     exit 1
 fi
-if sh -c '. tests/lib_test.sh; IS_WIN=1; SIDRA_TEST_STRIP_CRLF=0; assert_eq cr_win_double_cr "A" "$(printf "A\r\r")"' >/dev/null 2>&1; then
+if sh -c '. tests/lib_test.sh; IS_WIN=1; SIDRA_TEST_STRIP_CRLF=0; _a="$(printf "A\r\rx")"; _a="${_a%x}"; assert_eq cr_win_double_cr "A" "$_a"' >/dev/null 2>&1; then
     echo "FAIL [lib_test_cr_win_double_cr]: assert_eq stripped more than one trailing CR" >&2
     exit 1
 fi

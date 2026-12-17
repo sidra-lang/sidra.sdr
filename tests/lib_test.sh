@@ -64,9 +64,10 @@ trap 'if [ -n "${SIDRA_TEST_CLEANUP:-}" ]; then eval "$SIDRA_TEST_CLEANUP"; fi; 
 PASS=0
 
 _lt_strip_crlf() {
-    _lt_cr="$(printf '\r')"
-    _lt_nl="$(printf '\n_')"
-    _lt_nl="${_lt_nl%_}"
+    _lt_cr="$(printf '\rx')"
+    _lt_cr="${_lt_cr%x}"
+    _lt_nl="$(printf '\nx')"
+    _lt_nl="${_lt_nl%x}"
     _lt_norm="$(printf '%s\nx\n' "$1" | sed "s/${_lt_cr}\$//")"
     _lt_norm="${_lt_norm%"${_lt_nl}x"}"
 }
