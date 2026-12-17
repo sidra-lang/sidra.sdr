@@ -272,7 +272,7 @@ def main(): Void = {
 }
 EOF
 
-"$ABS_SIDRA_BIN" -O2 --dump-core "$TMP_DIR/adversarial.sdrcore" -o "$TMP_DIR/adversarial$EXE_EXT" "$TMP_DIR/adversarial.sdr"
+"$ABS_SIDRA_BIN" -O2 -o "$TMP_DIR/adversarial$EXE_EXT" "$TMP_DIR/adversarial.sdr"
 ADV_OUT="$("$TMP_DIR/adversarial$EXE_EXT")"
 ADV_EXP="f:1|f:2|f:3|g:2|g:4|g:6|
 10,20,30,len=6
@@ -515,7 +515,7 @@ def main(): Void = {
 }
 EOF
 
-FUSION_STATS_OUT="$(SIDRA_FUSION_STATS=1 "$ABS_SIDRA_BIN" -O2 --dump-core "$TMP_DIR/fusion_ok.sdrcore" -e -o "$TMP_DIR/fusion_ok.ll" "$TMP_DIR/fusion_ok.sdr" 2>&1)"
+FUSION_STATS_OUT="$(SIDRA_FUSION_STATS=1 "$ABS_SIDRA_BIN" -O2 -e -o "$TMP_DIR/fusion_ok.ll" "$TMP_DIR/fusion_ok.sdr" 2>&1)"
 if ! printf '%s\n' "$FUSION_STATS_OUT" | grep -q '\[sidra-fusion\]'; then
     echo "FAIL [p8_1_fusion_stats]: expected [sidra-fusion] stats output, got: $FUSION_STATS_OUT" >&2
     exit 1
@@ -568,10 +568,11 @@ if [ "$FOK_OUT" != "$FOK_EXP" ]; then
 fi
 echo "PASS [p8_1_fusion_ok_native]: all fused pipeline results match"
 
+"$ABS_SIDRA_BIN" -O2 -e --dump-core "$TMP_DIR/fusion_ok.sdrcore" -o "$TMP_DIR/fusion_ok_core.ll" "$TMP_DIR/fusion_ok.sdr"
 if [ -x "./formal/.lake/build/bin/sidra-check" ]; then
     ./formal/.lake/build/bin/sidra-check "$TMP_DIR/fusion_ok.sdrcore"
     ./formal/.lake/build/bin/sidra-check "$TMP_DIR/adversarial.sdrcore" 2>/dev/null || {
-        "$ABS_SIDRA_BIN" -O2 --dump-core "$TMP_DIR/adversarial.sdrcore" -o "$TMP_DIR/adversarial_chk$EXE_EXT" "$TMP_DIR/adversarial.sdr"
+        "$ABS_SIDRA_BIN" -O2 -e --dump-core "$TMP_DIR/adversarial.sdrcore" -o "$TMP_DIR/adversarial_chk.ll" "$TMP_DIR/adversarial.sdr"
         ./formal/.lake/build/bin/sidra-check "$TMP_DIR/adversarial.sdrcore"
     }
     echo "PASS [p8_1_lean4_core_check]: Lean 4 sidra-check verified fused & adversarial Core IR"

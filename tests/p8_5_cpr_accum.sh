@@ -568,7 +568,7 @@ def main(): Void = {
 }
 EOF
 
-OK_STATS="$(SIDRA_CPR_ACCUM_STATS=1 "$ABS_SIDRA_BIN" -O2 --no-cache --dump-core "$TMP_DIR/cpr_accum_ok.sdrcore" -e -o "$TMP_DIR/cpr_accum_ok.ll" "$TMP_DIR/cpr_accum_ok.sdr" 2>&1)"
+OK_STATS="$(SIDRA_CPR_ACCUM_STATS=1 "$ABS_SIDRA_BIN" -O2 --no-cache -e -o "$TMP_DIR/cpr_accum_ok.ll" "$TMP_DIR/cpr_accum_ok.sdr" 2>&1)"
 if ! printf '%s\n' "$OK_STATS" | grep -q '\[sidra-cpr-accum\]'; then
     echo "FAIL [p8_5_stats]: expected [sidra-cpr-accum] line, got: $OK_STATS" >&2
     exit 1
@@ -623,6 +623,7 @@ cpr=8751024872"
 assert_eq "p8_5_ok_native" "$OK_EXP" "$OK_OUT"
 echo "PASS [p8_5_ok_native]: 200k deep-list stack safety, wrapping widths & zero-alloc CPR verified"
 
+"$ABS_SIDRA_BIN" -O2 --no-cache -e --dump-core "$TMP_DIR/cpr_accum_ok.sdrcore" -o "$TMP_DIR/cpr_accum_ok_core.ll" "$TMP_DIR/cpr_accum_ok.sdr"
 if [ -x "./formal/.lake/build/bin/sidra-check" ]; then
     ./formal/.lake/build/bin/sidra-check "$TMP_DIR/adversarial.sdrcore"
     ./formal/.lake/build/bin/sidra-check "$TMP_DIR/cpr_accum_ok.sdrcore"

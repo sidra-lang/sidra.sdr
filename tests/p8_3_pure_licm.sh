@@ -232,7 +232,7 @@ def main(): Void = {
 EOF
 
 STATS_ERR="$TMP_DIR/pos_stats.err"
-SIDRA_LICM_STATS=1 "$ABS_SIDRA_BIN" --dump-core "$TMP_DIR/p83_positive.sdrcore" -e -O2 -o "$TMP_DIR/p83_positive.ll" "$TMP_DIR/p83_positive.sdr" 2>"$STATS_ERR"
+SIDRA_LICM_STATS=1 "$ABS_SIDRA_BIN" -e -O2 -o "$TMP_DIR/p83_positive.ll" "$TMP_DIR/p83_positive.sdr" 2>"$STATS_ERR"
 verify_ir "$TMP_DIR/p83_positive.ll"
 
 "$PYTHON" - "$STATS_ERR" "$TMP_DIR/p83_positive.ll" << 'PYEOF'
@@ -314,6 +314,7 @@ if command -v z3 >/dev/null 2>&1; then
     assert_eq "p83_verified_opt" "v:26" "$("$TMP_DIR/p83_vopt$EXE_EXT")"
 fi
 
+"$ABS_SIDRA_BIN" -e --dump-core "$TMP_DIR/p83_positive.sdrcore" -O2 -o "$TMP_DIR/p83_pos_core.ll" "$TMP_DIR/p83_positive.sdr"
 if [ -x "./formal/.lake/build/bin/sidra-check" ]; then
     if [ -f "$TMP_DIR/p83_vopt.sdrcore" ]; then
         ./formal/.lake/build/bin/sidra-check "$TMP_DIR/p83_vopt.sdrcore"

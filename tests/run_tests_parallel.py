@@ -257,8 +257,6 @@ def main():
             title = item[1].lower()
             body = item[2]
             w = len(body)
-            if _is_verify_section(body):
-                w += 100000
             seen = set()
             for line in body:
                 for rel in ext_test_re.findall(line):
@@ -290,7 +288,10 @@ def main():
                 w += 4000
             return w
 
-        parallel_sections.sort(key=_est_weight, reverse=True)
+        parallel_sections.sort(
+            key=lambda item: (_is_verify_section(item[2]), _est_weight(item)),
+            reverse=True,
+        )
 
         shard_spec = (os.environ.get("SIDRA_TEST_SHARD") or "").strip()
         if shard_spec:
@@ -308,7 +309,8 @@ def main():
                 )
                 sys.exit(1)
             if shard_total > 1:
-                # Greedy LPT bin-packing across shards using the same section weights.
+                # Greedy LPT bin-packing across shards using realistic section weights.
+                # Verify (`# 47`) is still sorted first within whichever shard owns it.
                 bucket_loads = [0] * shard_total
                 buckets = [[] for _ in range(shard_total)]
                 for item in parallel_sections:
@@ -316,13 +318,8 @@ def main():
                     buckets[b].append(item)
                     bucket_loads[b] += _est_weight(item)
                 parallel_sections = buckets[shard_idx - 1]
-                # Keep serial sections on shard 1 only so nothing runs twice.
-                if shard_idx != 1:
-                    serial_sections = []
                 print(
-                    f"Shard {shard_idx}/{shard_total}: selected {len(parallel_sections)} parallel"
-                    + (f" + {len(serial_sections)} serial" if serial_sections else "")
-                    + " test section(s)."
+                    f"Shard {shard_idx}/{shard_total}: selected {len(parallel_sections)} test section(s)."
                 )
                 sys.stdout.flush()
 
