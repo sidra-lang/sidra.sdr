@@ -3,75 +3,13 @@
 # Directional capability flow `flow(actual, expected)` + ADT parameter variance.
 set -eu
 
-SIDRA_BIN="${SIDRA_BIN:-./build/sidra2}"
-SIDRA_RUNTIME="${SIDRA_RUNTIME:-./build/libsidra_runtime.a}"
-case "$SIDRA_BIN" in
-    /*) ;;
-    *) SIDRA_BIN="$PWD/$SIDRA_BIN" ;;
-esac
-case "$SIDRA_RUNTIME" in
-    /*) ;;
-    *) SIDRA_RUNTIME="$PWD/$SIDRA_RUNTIME" ;;
-esac
-EXE_EXT="${EXE_EXT:-}"
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_auto_concept_step2.XXXXXX")"
-trap 'rm -rf "$TMP_DIR"' EXIT
+SIDRA_TEST_PREFIX="sidra_auto_concept_step2"
+. "$(dirname "$0")/lib_test.sh"
 
-PASS=0
-
-assert_eq() {
-    local name="$1"
-    local expected="$2"
-    local actual="$3"
-    if [ "$expected" != "$actual" ]; then
-        echo "FAIL [$name]: expected '$expected', got '$actual'" >&2
-        exit 1
-    fi
-    PASS=$((PASS + 1))
-}
-
-assert_check_ok_jobs() {
-    local name="$1"
-    local file="$2"
-    local jobs="$3"
-    if ! SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache "$file" >/dev/null 2>&1; then
-        echo "FAIL [$name jobs=$jobs]: expected check to succeed for $file" >&2
-        SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache "$file" >&2 || true
-        exit 1
-    fi
-    PASS=$((PASS + 1))
-}
-
+# Step 2 tests always verify SIDRA_JOBS=1 and SIDRA_JOBS=4 parity by default.
 assert_check_ok() {
     assert_check_ok_jobs "$1" "$2" 1
     assert_check_ok_jobs "$1" "$2" 4
-}
-
-assert_check_err_jobs() {
-    local name="$1"
-    local file="$2"
-    local expected="$3"
-    local jobs="$4"
-    set +e
-    local out
-    out="$(SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache "$file" 2>&1)"
-    local rc=$?
-    set -e
-    if [ "$rc" -eq 0 ]; then
-        echo "FAIL [$name jobs=$jobs]: expected check to fail, got OK" >&2
-        exit 1
-    fi
-    if ! printf '%s\n' "$out" | grep -q "$expected"; then
-        echo "FAIL [$name jobs=$jobs]: expected error matching '$expected', got:" >&2
-        printf '%s\n' "$out" >&2
-        exit 1
-    fi
-    if printf '%s\n' "$out" | grep -q "at byte "; then
-        echo "FAIL [$name jobs=$jobs]: raw 'at byte N' leaked in diagnostic:" >&2
-        printf '%s\n' "$out" >&2
-        exit 1
-    fi
-    PASS=$((PASS + 1))
 }
 
 assert_check_err() {

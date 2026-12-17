@@ -2,49 +2,11 @@
 # Targeted regression tests for P7.1 Frontend Hotspots
 set -eu
 
-CC="${CC:-clang}"
-SIDRA_BIN="${SIDRA_BIN:-./build/sidra2}"
-SIDRA_RUNTIME="${SIDRA_RUNTIME:-./build/libsidra_runtime.a}"
-ABS_SIDRA_BIN="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
-if [ -f "$SIDRA_RUNTIME" ]; then
-    SIDRA_RUNTIME="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
-fi
-EXE_EXT="${EXE_EXT:-}"
-export SIDRA_RUNTIME
-
-UNAME_S="$(uname -s)"
-IS_WIN=0
-if [ "${OS:-}" = "Windows_NT" ] || case "$UNAME_S" in MINGW*|MSYS*|CYGWIN*) true ;; *) false ;; esac; then
-    IS_WIN=1
-    EXE_EXT="${EXE_EXT:-.exe}"
-elif [ "$UNAME_S" = "Darwin" ]; then
-    export MACOSX_DEPLOYMENT_TARGET=14.0
-fi
-
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_p7_1_tests.XXXXXX")"
 WIN_DRV_A=""
 WIN_DRV_B=""
-if [ "$IS_WIN" = "1" ] && command -v cygpath >/dev/null 2>&1; then
-    TMP_DIR="$(cygpath -m "$TMP_DIR")"
-fi
-trap 'for d in "${WIN_DRV_A:-}" "${WIN_DRV_B:-}"; do if [ -n "$d" ]; then subst "$d" /D >/dev/null 2>&1 || true; fi; done; rm -rf "$TMP_DIR"' EXIT
-
-PASS=0
-
-assert_eq() {
-    name="$1"
-    expected="$2"
-    actual="$3"
-    if [ "$IS_WIN" = "1" ]; then
-        actual="$(printf '%s' "$actual" | tr -d '\r')"
-    fi
-    if [ "$expected" != "$actual" ]; then
-        echo "FAIL [$name]: expected '$expected', got '$actual'" >&2
-        exit 1
-    fi
-    echo "PASS [$name]: $actual"
-    PASS=$((PASS + 1))
-}
+SIDRA_TEST_PREFIX="sidra_p7_1_tests"
+SIDRA_TEST_CLEANUP='for d in "${WIN_DRV_A:-}" "${WIN_DRV_B:-}"; do if [ -n "$d" ]; then subst "$d" /D >/dev/null 2>&1 || true; fi; done'
+. "$(dirname "$0")/lib_test.sh"
 
 assert_check_fails() {
     name="$1"

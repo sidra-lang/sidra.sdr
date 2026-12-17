@@ -205,45 +205,78 @@ def main():
         filter_pat = (os.environ.get("SIDRA_TEST_FILTER") or "").strip().lower()
         parallel_sections = []
         serial_sections = []
+        matched_count = 0
+        skipped_count = 0
         for idx, (title, body) in enumerate(sections):
             if filter_pat and filter_pat not in title.lower():
                 continue
+            matched_count += 1
             if any("test_verify.py" in line for line in body):
                 if not skip_verify:
                     serial_sections.append((idx, title, body))
+                else:
+                    skipped_count += 1
             else:
                 parallel_sections.append((idx, title, body))
 
+        if filter_pat and not parallel_sections and not serial_sections:
+            if matched_count == 0:
+                sys.stderr.write(f"FAIL [SIDRA_TEST_FILTER]: pattern '{filter_pat}' matched 0 test sections.\n")
+            else:
+                sys.stderr.write(
+                    f"FAIL [SIDRA_TEST_FILTER]: pattern '{filter_pat}' matched {matched_count} test section(s), "
+                    f"but all {skipped_count} were skipped (e.g. SIDRA_SKIP_VERIFY=1).\n"
+                )
+            sys.exit(1)
+
         # Longest Processing Time first to minimize tail latency.
-        # Weight external Python test suites & known heavy compile-loop sections heavily
-        # so they start immediately instead of at the tail on 3-4 core CI runners.
+        # Weight sections by both inline line count and any referenced external
+        # tests/*.{sh,py,sdr} suite sizes so heavy external wrappers start first
+        # instead of stalling at the tail on 4-8 core runners.
+        ext_test_re = re.compile(r"\b(tests/[A-Za-z0-9_.-]+\.(?:sh|py|sdr))\b")
+        file_lines_cache = {}
+
+        def _file_lines(rel_path: str) -> int:
+            if rel_path not in file_lines_cache:
+                full = os.path.join(repo_root, rel_path)
+                try:
+                    with open(full, "rb") as f:
+                        file_lines_cache[rel_path] = sum(1 for _ in f)
+                except OSError:
+                    file_lines_cache[rel_path] = 0
+            return file_lines_cache[rel_path]
+
         def _est_weight(item):
             title = item[1].lower()
             body = item[2]
             w = len(body)
-            if any("test_lsp.py" in l or "test_diff_fuzz.py" in l or "test_watch.py" in l for l in body):
-                w += 5000
-            if (
-                "script mode" in title
-                or "script cache" in title
-                or "built-in language server" in title
-                or "core ir interpreter" in title
-                or "parser parsec" in title
-                or "parser` compatibility" in title
-                or "legacy unencoded" in title
-                or "literal-backslash" in title
-                or "win64 c abi" in title
-                or "blocking capture" in title
-                or "wave 1b" in title
-                or "d1 irrefutable" in title
-                or "d2 generic decode" in title
-                or "d3 sys.net" in title
-                or "file watcher" in title
-                or "incremental multi-cgu" in title
-                or "wasm-gc" in title
-                or "static documentation" in title
+            seen = set()
+            for line in body:
+                for rel in ext_test_re.findall(line):
+                    if rel in seen:
+                        continue
+                    seen.add(rel)
+                    n = _file_lines(rel)
+                    if rel.endswith(".py"):
+                        w += n * 3 + 2000
+                    elif rel.endswith(".sh"):
+                        w += n * 3
+                    else:
+                        w += n
+            if any(
+                k in title
+                for k in (
+                    "build cache coverage",
+                    "ctfe & .rodata",
+                    "fiber phase 2",
+                    "trmc",
+                    "sys.poll",
+                    "wasm-gc",
+                    "incremental multi-cgu",
+                    "static documentation",
+                )
             ):
-                w += 3000
+                w += 4000
             return w
 
         parallel_sections.sort(key=_est_weight, reverse=True)

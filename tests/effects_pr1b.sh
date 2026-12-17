@@ -12,42 +12,8 @@
 #   cross-mode consistency (including `verify` pure-only enforcement).
 set -eu
 
-SIDRA_BIN="${SIDRA_BIN:-./build/sidra2}"
-SIDRA_RUNTIME="${SIDRA_RUNTIME:-./build/libsidra_runtime.a}"
-UNAME_S="$(uname -s)"
-IS_WIN=0
-if [ "${OS:-}" = "Windows_NT" ] || case "$UNAME_S" in MINGW*|MSYS*|CYGWIN*) true ;; *) false ;; esac; then
-    IS_WIN=1
-fi
-EXE_EXT="${EXE_EXT:-}"
-if [ "$IS_WIN" = "1" ] && [ -z "$EXE_EXT" ]; then
-    EXE_EXT=".exe"
-fi
-ABS_SIDRA_BIN="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
-ABS_RUNTIME="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_effects_pr1b.XXXXXX")"
-if [ "$IS_WIN" = "1" ] && command -v cygpath >/dev/null 2>&1; then
-    TMP_DIR="$(cygpath -m "$TMP_DIR")"
-    ABS_SIDRA_BIN="$(cygpath -m "$ABS_SIDRA_BIN")"
-    ABS_RUNTIME="$(cygpath -m "$ABS_RUNTIME")"
-fi
-trap 'rm -rf "$TMP_DIR"' EXIT
-
-PASS=0
-
-assert_eq() {
-    name="$1"
-    expected="$(printf '%s' "$2" | tr -d '\r')"
-    actual="$(printf '%s' "$3" | tr -d '\r')"
-    if [ "$expected" != "$actual" ]; then
-        echo "FAIL [$name]:" >&2
-        echo "  expected: $expected" >&2
-        echo "  actual:   $actual" >&2
-        exit 1
-    fi
-    echo "PASS [$name]"
-    PASS=$((PASS + 1))
-}
+SIDRA_TEST_PREFIX="sidra_effects_pr1b"
+. "$(dirname "$0")/lib_test.sh"
 
 expect_build_err() {
     name="$1"
@@ -67,23 +33,6 @@ expect_build_err() {
     fi
     echo "PASS [$name]"
     PASS=$((PASS + 1))
-}
-
-run_wgc() {
-    wasm_path="$1"
-    mjs_path="$2"
-    wgc_dir="$(dirname "$mjs_path")"
-    wasm_base="$(basename "$wasm_path")"
-    mjs_base="$(basename "$mjs_path")"
-    runner="$wgc_dir/run_wgc_$$.mjs"
-    cat > "$runner" << EOF
-import { readFileSync } from "node:fs";
-import { instantiate } from "./$mjs_base";
-const wasmBytes = readFileSync(new URL("./$wasm_base", import.meta.url));
-await instantiate(wasmBytes);
-EOF
-    node "$runner"
-    rm -f "$runner"
 }
 
 # ============================================================================

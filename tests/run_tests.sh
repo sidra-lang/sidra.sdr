@@ -275,7 +275,7 @@ EOF
 "$SIDRA_BIN" -o "$TMP_DIR/t5_conc" "$TMP_DIR/t5_conc.sdr"
 assert_eq "concurrency_task_chan_actor" "42|100|15" "$("$TMP_DIR/t5_conc")"
 
-# 6. Negative Compile-Time Check: Non-exhaustive Pattern Match Rejected
+# 6. Negative Compile-Time Checks: Exhaustiveness, Kind Mismatch & Missing Superclass
 cat > "$TMP_DIR/t6_bad.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 def bad(x: Option Int): Int = match x {
@@ -288,6 +288,42 @@ if "$SIDRA_BIN" -o "$TMP_DIR/t6_bad" "$TMP_DIR/t6_bad.sdr" >/dev/null 2>&1; then
     exit 1
 fi
 echo "PASS [non_exhaustive_rejected]: rejected non-exhaustive match"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t8_bad_kind.sdr" << 'EOF'
+concept Functor f {
+    def fmap(g: a -> b, fa: f a): f b
+}
+instance Functor Int {
+    def fmap(g, x) = x
+}
+def main() = ()
+EOF
+if "$SIDRA_BIN" -o "$TMP_DIR/t8_bad_kind" "$TMP_DIR/t8_bad_kind.sdr" >/dev/null 2>&1; then
+    echo "FAIL [kind_mismatch_rejected]: compiler unexpectedly accepted Functor Int" >&2
+    exit 1
+fi
+echo "PASS [kind_mismatch_rejected]: rejected kind mismatch (Functor Int)"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t8_bad_super.sdr" << 'EOF'
+concept Functor f {
+    def fmap(g: a -> b, fa: f a): f b
+}
+concept Monad m : Functor m {
+    def pure(x: a): m a
+}
+data Box a { MkBox(a) }
+instance Monad Box {
+    def pure(x) = MkBox(x)
+}
+def main() = ()
+EOF
+if "$SIDRA_BIN" -o "$TMP_DIR/t8_bad_super" "$TMP_DIR/t8_bad_super.sdr" >/dev/null 2>&1; then
+    echo "FAIL [missing_superclass_rejected]: compiler unexpectedly accepted Monad Box without Functor Box" >&2
+    exit 1
+fi
+echo "PASS [missing_superclass_rejected]: rejected missing superclass instance"
 PASS=$((PASS + 1))
 
 # 7. `std.codec`: First-class Decoder Pipelines, `Encode` + `:=`, Tagged ADTs & Path Errors
@@ -572,44 +608,7 @@ EOF
 "$SIDRA_BIN" -o "$TMP_DIR/t10_mtl" "$TMP_DIR/t10_mtl.sdr"
 assert_eq "hkt_superclasses_fundeps_mtl" "16|30|15|7" "$("$TMP_DIR/t10_mtl")"
 
-# 11. Negative Compile-Time Checks: Kind Mismatch & Missing Superclass Instance
-cat > "$TMP_DIR/t8_bad_kind.sdr" << 'EOF'
-concept Functor f {
-    def fmap(g: a -> b, fa: f a): f b
-}
-instance Functor Int {
-    def fmap(g, x) = x
-}
-def main() = ()
-EOF
-if "$SIDRA_BIN" -o "$TMP_DIR/t8_bad_kind" "$TMP_DIR/t8_bad_kind.sdr" >/dev/null 2>&1; then
-    echo "FAIL [kind_mismatch_rejected]: compiler unexpectedly accepted Functor Int" >&2
-    exit 1
-fi
-echo "PASS [kind_mismatch_rejected]: rejected kind mismatch (Functor Int)"
-PASS=$((PASS + 1))
-
-cat > "$TMP_DIR/t8_bad_super.sdr" << 'EOF'
-concept Functor f {
-    def fmap(g: a -> b, fa: f a): f b
-}
-concept Monad m : Functor m {
-    def pure(x: a): m a
-}
-data Box a { MkBox(a) }
-instance Monad Box {
-    def pure(x) = MkBox(x)
-}
-def main() = ()
-EOF
-if "$SIDRA_BIN" -o "$TMP_DIR/t8_bad_super" "$TMP_DIR/t8_bad_super.sdr" >/dev/null 2>&1; then
-    echo "FAIL [missing_superclass_rejected]: compiler unexpectedly accepted Monad Box without Functor Box" >&2
-    exit 1
-fi
-echo "PASS [missing_superclass_rejected]: rejected missing superclass instance"
-PASS=$((PASS + 1))
-
-# 12. Retired `wasm32` target & flag diagnostics (`--target wasm32`, `--slim-runtime`, `[target.wasm32]`, `slim_runtime`)
+# 12. Retired `wasm32` target & removed legacy flag diagnostics (`--target wasm32`, `--slim-runtime`, `[target.wasm32]`, `slim_runtime`, `-L`/`--lib-path`)
 cat > "$TMP_DIR/t12_retire.sdr" << 'EOF'
 def main(): Void = ()
 EOF
@@ -712,6 +711,20 @@ EOF
     fi
 done
 echo "PASS [wasm32_retired_diagnostics]: --target wasm32, --slim-runtime, [target.wasm32] & slim_runtime rejected cleanly"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t15_removed_lib.sdr" << 'EOF'
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" -L "$TMP_DIR" check "$TMP_DIR/t15_removed_lib.sdr" >/dev/null 2>&1; then
+    echo "FAIL [removed_lib_path_short]: expected -L to be rejected" >&2
+    exit 1
+fi
+if "$SIDRA_BIN" --lib-path "$TMP_DIR" check "$TMP_DIR/t15_removed_lib.sdr" >/dev/null 2>&1; then
+    echo "FAIL [removed_lib_path_long]: expected --lib-path to be rejected" >&2
+    exit 1
+fi
+echo "PASS [removed_lib_path_rejected]: -L and --lib-path rejected cleanly"
 PASS=$((PASS + 1))
 
 # 13. Mode-Polymorphic `Send` Closures & Implicit Mode-Lifted ADTs (Positive + 8 Negative Soundness Checks)
@@ -1015,21 +1028,6 @@ def main() = {
 EOF
 "$SIDRA_BIN" -o "$TMP_DIR/t14_gc_gen" "$TMP_DIR/t14_gc_gen.sdr"
 assert_eq "generational_gc_write_barrier_and_reclaim" "4096|y-39900|y-39900|87780|gen-ok" "$(SIDRA_GC_HEAP_WORDS=32768 "$TMP_DIR/t14_gc_gen")"
-
-# 15. Removed legacy `-L` / `--lib-path` flags must be rejected with clear guidance (use `sidra.toml` or `--pkg`)
-cat > "$TMP_DIR/t15_removed_lib.sdr" << 'EOF'
-def main(): Void = ()
-EOF
-if "$SIDRA_BIN" -L "$TMP_DIR" check "$TMP_DIR/t15_removed_lib.sdr" >/dev/null 2>&1; then
-    echo "FAIL [removed_lib_path_short]: expected -L to be rejected" >&2
-    exit 1
-fi
-if "$SIDRA_BIN" --lib-path "$TMP_DIR" check "$TMP_DIR/t15_removed_lib.sdr" >/dev/null 2>&1; then
-    echo "FAIL [removed_lib_path_long]: expected --lib-path to be rejected" >&2
-    exit 1
-fi
-echo "PASS [removed_lib_path_rejected]: -L and --lib-path rejected cleanly"
-PASS=$((PASS + 1))
 
 # 16. Standard library `std.sha256` (NIST FIPS 180-4 vectors) & external `toml` v1.0 + `std.codec` roundtrip
 cat > "$TMP_DIR/t16_sha256.sdr" << 'EOF'
@@ -2888,7 +2886,7 @@ if [ "$OUT_S3" != "v2:42:--after-edit" ]; then
 fi
 
 # 32b: `sidra eval` inline snippet with args
-OUT_EVAL="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'use sys.env.argAt; let x = "ok"; printLn(x + ":" + argAt(1))' hello)"
+OUT_EVAL="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --no-project --runtime "$SIDRA_RUNTIME" 'use sys.env.argAt; let x = "ok"; printLn(x + ":" + argAt(1))' hello)"
 if [ "$OUT_EVAL" != "ok:hello" ]; then
     echo "FAIL [sidra_eval]: expected 'ok:hello', got '$OUT_EVAL'" >&2
     exit 1
@@ -2951,7 +2949,7 @@ fi
 
 # Explicit `def main(): Int` sets process exit code
 set +e
-HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'def main(): Int = 7'
+HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --no-project --runtime "$SIDRA_RUNTIME" 'def main(): Int = 7'
 RC_MAIN_INT=$?
 set -e
 if [ "$RC_MAIN_INT" -ne 7 ]; then
@@ -2960,12 +2958,12 @@ if [ "$RC_MAIN_INT" -ne 7 ]; then
 fi
 
 # 32e: `sidra run -` and `sidra eval -` reading from stdin with args + `--dev`/`--no-cache`
-OUT_RUN_STDIN="$(printf 'use sys.env.argAt\nprintLn("run:" + argAt(1))\n' | HOME="$SCRIPT_HOME" "$SIDRA_BIN" run --runtime "$SIDRA_RUNTIME" - stdinarg)"
+OUT_RUN_STDIN="$(printf 'use sys.env.argAt\nprintLn("run:" + argAt(1))\n' | HOME="$SCRIPT_HOME" "$SIDRA_BIN" run --no-project --runtime "$SIDRA_RUNTIME" - stdinarg)"
 if [ "$OUT_RUN_STDIN" != "run:stdinarg" ]; then
     echo "FAIL [run_stdin]: expected 'run:stdinarg', got '$OUT_RUN_STDIN'" >&2
     exit 1
 fi
-OUT_EVAL_STDIN="$(printf 'use sys.env.argAt\nprintLn("eval:" + argAt(1))\n' | HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --dev --no-cache --runtime "$SIDRA_RUNTIME" - evalarg)"
+OUT_EVAL_STDIN="$(printf 'use sys.env.argAt\nprintLn("eval:" + argAt(1))\n' | HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --no-project --dev --no-cache --runtime "$SIDRA_RUNTIME" - evalarg)"
 if [ "$OUT_EVAL_STDIN" != "eval:evalarg" ]; then
     echo "FAIL [eval_stdin]: expected 'eval:evalarg', got '$OUT_EVAL_STDIN'" >&2
     exit 1
@@ -3016,15 +3014,50 @@ if [ "$RC_NO_PROJ" -eq 0 ]; then
     echo "FAIL [eval_no_project]: expected --no-project to isolate eval from enclosing sidra.toml" >&2
     exit 1
 fi
+# Project-context stdin (`run -`, `eval -`) & REPL auto-attach local sidra.toml + path deps without remote fetch
+OUT_PROJ_RUN_STDIN="$(cd "$T32_PROJ" && printf 'use sys.env.argAt\nuse t32proj.projVal\nprintLn(projVal() + ":" + argAt(1))\n' | HOME="$SCRIPT_HOME" "$ABS_SIDRA_32" run --runtime "$ABS_RT_32" - stdinarg)"
+if [ "$OUT_PROJ_RUN_STDIN" != "from-proj+from-dep:stdinarg" ]; then
+    echo "FAIL [run_stdin_proj_auto]: expected 'from-proj+from-dep:stdinarg', got '$OUT_PROJ_RUN_STDIN'" >&2
+    exit 1
+fi
+set +e
+(cd "$T32_PROJ" && printf 'use t32proj.projVal\nprintLn(projVal())\n' | HOME="$SCRIPT_HOME" "$ABS_SIDRA_32" run --no-project --runtime "$ABS_RT_32" - >/dev/null 2>&1)
+RC_RUN_STDIN_NOPROJ=$?
+set -e
+if [ "$RC_RUN_STDIN_NOPROJ" -eq 0 ]; then
+    echo "FAIL [run_stdin_no_project]: expected --no-project to isolate run - from enclosing sidra.toml" >&2
+    exit 1
+fi
+OUT_PROJ_EVAL_STDIN="$(cd "$T32_PROJ" && printf 'use sys.env.argAt\nuse t32proj.projVal\nprintLn(projVal() + ":" + argAt(1))\n' | HOME="$SCRIPT_HOME" "$ABS_SIDRA_32" eval --dev --no-cache --runtime "$ABS_RT_32" - stdinarg)"
+if [ "$OUT_PROJ_EVAL_STDIN" != "from-proj+from-dep:stdinarg" ]; then
+    echo "FAIL [eval_stdin_proj_auto]: expected 'from-proj+from-dep:stdinarg', got '$OUT_PROJ_EVAL_STDIN'" >&2
+    exit 1
+fi
+set +e
+(cd "$T32_PROJ" && printf 'use t32proj.projVal\nprintLn(projVal())\n' | HOME="$SCRIPT_HOME" "$ABS_SIDRA_32" eval --no-project --dev --no-cache --runtime "$ABS_RT_32" - >/dev/null 2>&1)
+RC_EVAL_STDIN_NOPROJ=$?
+set -e
+if [ "$RC_EVAL_STDIN_NOPROJ" -eq 0 ]; then
+    echo "FAIL [eval_stdin_no_project]: expected --no-project to isolate eval - from enclosing sidra.toml" >&2
+    exit 1
+fi
+OUT_PROJ_REPL="$(cd "$T32_PROJ" && printf 'use t32proj.projVal\nprojVal()\n:q\n' | HOME="$SCRIPT_HOME" "$ABS_SIDRA_32" repl 2>/dev/null)"
+if ! printf '%s' "$OUT_PROJ_REPL" | grep -Fq '=> "from-proj+from-dep" : String'; then
+    echo "FAIL [repl_proj_auto]: expected '=> \"from-proj+from-dep\" : String' in:\n$OUT_PROJ_REPL" >&2
+    exit 1
+fi
+OUT_NOPROJ_REPL="$(cd "$T32_PROJ" && printf 'use t32proj.projVal\nprojVal()\n:q\n' | HOME="$SCRIPT_HOME" "$ABS_SIDRA_32" repl --no-project 2>&1)"
+if printf '%s' "$OUT_NOPROJ_REPL" | grep -Fq 'from-proj+from-dep' || ! printf '%s' "$OUT_NOPROJ_REPL" | grep -Eq 'error|Unknown|not found|Cannot'; then
+    echo "FAIL [repl_no_project]: expected import error without project value, got:\n$OUT_NOPROJ_REPL" >&2
+    exit 1
+fi
 
-# 321. Script cache eviction (`SIDRA_SCRIPT_CACHE_MAX`) & buffered I/O
-SCRIPT_HOME="$TMP_DIR/script_home"
-mkdir -p "$SCRIPT_HOME"
+# 32g: Script cache eviction (`SIDRA_SCRIPT_CACHE_MAX`) & buffered I/O
 EVICT_HOME="$TMP_DIR/evict_home"
 mkdir -p "$EVICT_HOME/.sidra/cache/p/fake_pkg"
 printf 'keep' > "$EVICT_HOME/.sidra/cache/p/fake_pkg/marker.txt"
 for k in 1 2 3 4 5 6; do
-    HOME="$EVICT_HOME" SIDRA_SCRIPT_CACHE_MAX=4 "$SIDRA_BIN" eval --dev --native --runtime "$SIDRA_RUNTIME" "printLn(\"k$k\")" >/dev/null
+    HOME="$EVICT_HOME" SIDRA_SCRIPT_CACHE_MAX=4 "$SIDRA_BIN" eval --no-project --dev --native --runtime "$SIDRA_RUNTIME" "printLn(\"k$k\")" >/dev/null
 done
 EVICT_CNT=$(find "$EVICT_HOME/.sidra/cache/scripts" -maxdepth 1 -type f -name 'e_*' ! -name '*.deps' | wc -l | tr -d ' ')
 if [ "$EVICT_CNT" -gt 4 ]; then
@@ -3059,49 +3092,45 @@ if [ "$OUT_BUF_IO" != "$EXP_BUF_IO" ]; then
     exit 1
 fi
 
-# 322. Script Mode Astra Round 1 regressions & JS exit/error parity
-SCRIPT_HOME="$TMP_DIR/script_home"
-mkdir -p "$SCRIPT_HOME"
-OUT_OPT_TRY="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'let a = Some(1)?; printLn("opt-ok")')"
+# 32i: Script Mode Astra Round 1 regressions, max=1 eviction, concurrency readLine, NUL-before-CR, & JS exit/error parity
+OUT_OPT_TRY="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --no-project --runtime "$SIDRA_RUNTIME" 'let a = Some(1)?; printLn("opt-ok")')"
 if [ "$OUT_OPT_TRY" != "opt-ok" ]; then
     echo "FAIL [astra_opt_try]: expected 'opt-ok', got '$OUT_OPT_TRY'" >&2
     exit 1
 fi
-OUT_OK_SHADOW="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'use std.str.parseInt; let Ok = (v: Void) -> 3; let a = parseInt("1")?; printLn("shadow-ok")')"
+OUT_OK_SHADOW="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --no-project --runtime "$SIDRA_RUNTIME" 'use std.str.parseInt; let Ok = (v: Void) -> 3; let a = parseInt("1")?; printLn("shadow-ok")')"
 if [ "$OUT_OK_SHADOW" != "shadow-ok" ]; then
     echo "FAIL [astra_ok_shadow]: expected 'shadow-ok', got '$OUT_OK_SHADOW'" >&2
     exit 1
 fi
 set +e
-OUT_VAR_ERR="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'use std.str.parseInt; let a = parseInt("1")?; let e: Result Int String = Err("var-boom"); e' 2>&1)"
+OUT_VAR_ERR="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --no-project --runtime "$SIDRA_RUNTIME" 'use std.str.parseInt; let a = parseInt("1")?; let e: Result Int String = Err("var-boom"); e' 2>&1)"
 RC_VAR_ERR=$?
 set -e
 if [ "$RC_VAR_ERR" -eq 0 ] || ! printf '%s' "$OUT_VAR_ERR" | grep -q 'error: var-boom'; then
     echo "FAIL [astra_trailing_err_var]: expected rc!=0 + 'error: var-boom', got rc=$RC_VAR_ERR out='$OUT_VAR_ERR'" >&2
     exit 1
 fi
-OUT_PHANTOM_TRY="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'let a = Ok(1)?; printLn("phantom-ok")')"
+OUT_PHANTOM_TRY="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --no-project --runtime "$SIDRA_RUNTIME" 'let a = Ok(1)?; printLn("phantom-ok")')"
 if [ "$OUT_PHANTOM_TRY" != "phantom-ok" ]; then
     echo "FAIL [astra_phantom_err_try]: expected 'phantom-ok', got '$OUT_PHANTOM_TRY'" >&2
     exit 1
 fi
-# 326. Script cache max=1 eviction (`SIDRA_SCRIPT_CACHE_MAX=1 --dev --native`)
+# 32j: Script cache max=1 eviction (`SIDRA_SCRIPT_CACHE_MAX=1 --dev --native`)
 MAX1_HOME="$TMP_DIR/max1_home"
-OUT_MAX1_A="$(HOME="$MAX1_HOME" SIDRA_SCRIPT_CACHE_MAX=1 "$SIDRA_BIN" eval --dev --native --runtime "$SIDRA_RUNTIME" 'printLn("m1a")')"
-OUT_MAX1_B="$(HOME="$MAX1_HOME" SIDRA_SCRIPT_CACHE_MAX=1 "$SIDRA_BIN" eval --dev --native --runtime "$SIDRA_RUNTIME" 'printLn("m1b")')"
+OUT_MAX1_A="$(HOME="$MAX1_HOME" SIDRA_SCRIPT_CACHE_MAX=1 "$SIDRA_BIN" eval --no-project --dev --native --runtime "$SIDRA_RUNTIME" 'printLn("m1a")')"
+OUT_MAX1_B="$(HOME="$MAX1_HOME" SIDRA_SCRIPT_CACHE_MAX=1 "$SIDRA_BIN" eval --no-project --dev --native --runtime "$SIDRA_RUNTIME" 'printLn("m1b")')"
 if [ "$OUT_MAX1_A" != "m1a" ] || [ "$OUT_MAX1_B" != "m1b" ]; then
     echo "FAIL [astra_cache_max1]: expected 'm1a'/'m1b', got '$OUT_MAX1_A'/'$OUT_MAX1_B'" >&2
     exit 1
 fi
-# 325. Script Mode concurrency readLine, NUL-before-CR, & JS exit/error parity
-SCRIPT_HOME="$TMP_DIR/script_home_325"
-mkdir -p "$SCRIPT_HOME"
-OUT_SEND_RL="$(printf 'from-bg\n' | HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'use sys.io.readLine; use std.task.{spawn, await}; let t = spawn(() -> readLine()); match await(t) { Some(s) -> printLn(s), None -> printLn("NONE") }')"
+# 32k: Script Mode concurrency readLine, NUL-before-CR, & JS exit/error parity
+OUT_SEND_RL="$(printf 'from-bg\n' | HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --no-project --runtime "$SIDRA_RUNTIME" 'use sys.io.readLine; use std.task.{spawn, await}; let t = spawn(() -> readLine()); match await(t) { Some(s) -> printLn(s), None -> printLn("NONE") }')"
 if [ "$OUT_SEND_RL" != "from-bg" ]; then
     echo "FAIL [astra_send_readline]: expected 'from-bg', got '$OUT_SEND_RL'" >&2
     exit 1
 fi
-OUT_NUL_CR="$("$PYTHON" -c 'import sys; sys.stdout.buffer.write(b"a\r\x00b\n")' | HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'use sys.io.readLine; use std.str.intToStr; match readLine() { Some(s) -> printLn(intToStr(strLen(s)) + ":" + intToStr(strByteAt(s, 0)) + "," + intToStr(strByteAt(s, 1)) + "," + intToStr(strByteAt(s, 2)) + "," + intToStr(strByteAt(s, 3))), None -> printLn("NONE") }')"
+OUT_NUL_CR="$("$PYTHON" -c 'import sys; sys.stdout.buffer.write(b"a\r\x00b\n")' | HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --no-project --runtime "$SIDRA_RUNTIME" 'use sys.io.readLine; use std.str.intToStr; match readLine() { Some(s) -> printLn(intToStr(strLen(s)) + ":" + intToStr(strByteAt(s, 0)) + "," + intToStr(strByteAt(s, 1)) + "," + intToStr(strByteAt(s, 2)) + "," + intToStr(strByteAt(s, 3))), None -> printLn("NONE") }')"
 if [ "$OUT_NUL_CR" != "4:97,13,0,98" ]; then
     echo "FAIL [astra_nul_before_cr]: expected '4:97,13,0,98', got '$OUT_NUL_CR'" >&2
     exit 1
@@ -3132,9 +3161,7 @@ EOF
         exit 1
     fi
 fi
-# 324. Script cache C-header tracking & explicit iOS target ABI regressions
-SCRIPT_HOME="$TMP_DIR/script_home"
-mkdir -p "$SCRIPT_HOME"
+# 32l: Script cache C-header tracking & explicit iOS target ABI regressions
 ABS_SIDRA_322="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
 ABS_RT_322="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 mkdir -p "$TMP_DIR/t322_optinc/src"
@@ -3201,30 +3228,30 @@ esac
 # 323. Core IR interpreter `sidra eval` auto-print & stateful `sidra repl`
 SCRIPT_HOME="$TMP_DIR/script_home"
 mkdir -p "$SCRIPT_HOME"
-OUT_EVAL_EXPR="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval '1 + 2')"
+OUT_EVAL_EXPR="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --no-project '1 + 2')"
 if [ "$OUT_EVAL_EXPR" != "3" ]; then
     echo "FAIL [m2_eval_autoprint]: expected '3', got '$OUT_EVAL_EXPR'" >&2
     exit 1
 fi
-OUT_EVAL_ADT="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval 'data Pt { x: Int, y: Int }; Pt { x: 3, y: 4 }')"
+OUT_EVAL_ADT="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --no-project 'data Pt { x: Int, y: Int }; Pt { x: 3, y: 4 }')"
 if [ "$OUT_EVAL_ADT" != "Pt { x: 3, y: 4 }" ]; then
     echo "FAIL [m2_eval_adt_print]: expected 'Pt { x: 3, y: 4 }', got '$OUT_EVAL_ADT'" >&2
     exit 1
 fi
-OUT_EVAL_LIST="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval 'Some([1, 2, 3])')"
+OUT_EVAL_LIST="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --no-project 'Some([1, 2, 3])')"
 if [ "$OUT_EVAL_LIST" != "Some([1, 2, 3])" ]; then
     echo "FAIL [m2_eval_list_print]: expected 'Some([1, 2, 3])', got '$OUT_EVAL_LIST'" >&2
     exit 1
 fi
-OUT_EVAL_I32="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval 'let a = intToI32(42); let b = i32ToInt(a); let c = i64ToI32(i32ToI64(a)); let d = floatToI32(i32ToFloat(c) + 0.5); (b, i32ToInt(d))')"
+OUT_EVAL_I32="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --no-project 'let a = intToI32(42); let b = i32ToInt(a); let c = i64ToI32(i32ToI64(a)); let d = floatToI32(i32ToFloat(c) + 0.5); (b, i32ToInt(d))')"
 if [ "$OUT_EVAL_I32" != "(42, 42)" ]; then
     echo "FAIL [m2_eval_i32_whitelist]: expected '(42, 42)', got '$OUT_EVAL_I32'" >&2
     exit 1
 fi
 I32_EDGE_CODE='use std.str.intToStr
 let c = cell intToI32(2147483647); let ovf = @c + intToI32(1); let ushr = intToI32(-1) >>> 1; let shl = intToI32(1) << 32; let negMin = -ovf; let divMin = ovf / intToI32(-1); let remMin = ovf % intToI32(-1); printLn((if (ovf < intToI32(0)) "1" else "0") + "|" + intToStr(i32ToInt(ushr)) + "|" + intToStr(i32ToInt(shl)) + "|" + intToStr(i32ToInt(negMin)) + "|" + intToStr(i32ToInt(divMin)) + "|" + intToStr(i32ToInt(remMin)))'
-OUT_EVAL_I32_INTERP="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval "$I32_EDGE_CODE")"
-OUT_EVAL_I32_NATIVE="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --native "$I32_EDGE_CODE")"
+OUT_EVAL_I32_INTERP="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --no-project "$I32_EDGE_CODE")"
+OUT_EVAL_I32_NATIVE="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --no-project --native "$I32_EDGE_CODE")"
 if [ "$OUT_EVAL_I32_INTERP" != "1|2147483647|1|-2147483648|-2147483648|0" ] || [ "$OUT_EVAL_I32_INTERP" != "$OUT_EVAL_I32_NATIVE" ]; then
     echo "FAIL [m2_eval_i32_semantics]: interp='$OUT_EVAL_I32_INTERP' native='$OUT_EVAL_I32_NATIVE'" >&2
     exit 1
@@ -3245,13 +3272,64 @@ if [ "$OUT_USER_SIMD" != "ok" ]; then
     echo "FAIL [user_simd_adt_not_vector]: expected 'ok', got '$OUT_USER_SIMD'" >&2
     exit 1
 fi
-OUT_REPL="$(printf '1 + 2\nit * 10\nlet c = cellNew(0)\ncellSet(c, 99)\ncellGet(c)\ndata Box { val: Int }\nBox { val: 7 }\ndef sq(n: Int): Int = n * n\nsq(6)\ndef sq(n: Int): Int = n * n * n\nsq(3)\n{\n  let a = 10;\n  a + 5\n}\n:t [1, 2, 3]\n:i Box\n:env\nunknown_sym_should_fail\ncellGet(c)\n:reset\n:q\n' | HOME="$SCRIPT_HOME" "$SIDRA_BIN" repl 2>/dev/null)"
-for expect in "=> 3 : Int" "=> 30 : Int" "let c : Cell Int = Cell(0)" "=> 99 : Int" "=> Box { val: 7 } : Box" "=> 36 : Int" "=> 27 : Int" "=> 15 : Int" "[1, 2, 3] : List Int" "data Box" "Session reset."; do
+# Run REPL inside a local zero-remote-dep project so project-context startup & imports are covered without GitHub fetches
+REPL_PROJ="$TMP_DIR/repl_proj"
+mkdir -p "$REPL_PROJ/src"
+cat > "$REPL_PROJ/sidra.toml" << 'EOF'
+name = "replproj"
+version = "0.1.0"
+EOF
+cat > "$REPL_PROJ/src/replproj.sdr" << 'EOF'
+pub def projTag(): String = "repl-proj-ok"
+EOF
+ABS_SIDRA_323="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+OUT_REPL="$(cd "$REPL_PROJ" && printf 'use replproj.projTag\nprojTag()\n1 + 2\nit * 10\nlet c = cellNew(0)\ncellSet(c, 99)\ncellGet(c)\ndata Box { val: Int }\nBox { val: 7 }\ndef sq(n: Int): Int = n * n\nsq(6)\ndef sq(n: Int): Int = n * n * n\nsq(3)\n{\n  let a = 10;\n  a + 5\n}\n:t [1, 2, 3]\n:i Box\n:env\nunknown_sym_should_fail\ncellGet(c)\n:reset\n:q\n' | HOME="$SCRIPT_HOME" "$ABS_SIDRA_323" repl 2>/dev/null)"
+for expect in '=> "repl-proj-ok" : String' "=> 3 : Int" "=> 30 : Int" "let c : Cell Int = Cell(0)" "=> 99 : Int" "=> Box { val: 7 } : Box" "=> 36 : Int" "=> 27 : Int" "=> 15 : Int" "[1, 2, 3] : List Int" "data Box" "Session reset."; do
     if ! printf '%s' "$OUT_REPL" | grep -Fq "$expect"; then
         echo "FAIL [m2_repl]: missing expected output '$expect' in:\n$OUT_REPL" >&2
         exit 1
     fi
 done
+# Self-check shared tests/lib_test.sh `assert_eq` CR/LF handling (pin both IS_WIN & SIDRA_TEST_STRIP_CRLF;
+# use sentinel `x` so MSYS2/Git Bash command substitution never strips trailing CR/CRLF before assert_eq):
+# - POSIX default: exact byte comparison (rejects interior CR and trailing CR)
+# - Windows / opt-in CRLF: strips at most one trailing CR per line, preserves all LF & interior/extra CRs
+if sh -c '. tests/lib_test.sh; IS_WIN=0; SIDRA_TEST_STRIP_CRLF=0; _a="$(printf "4\r2x")"; _a="${_a%x}"; assert_eq cr_posix "42" "$_a"' >/dev/null 2>&1; then
+    echo "FAIL [lib_test_cr_posix]: assert_eq unexpectedly accepted interior CR on POSIX" >&2
+    exit 1
+fi
+if sh -c '. tests/lib_test.sh; IS_WIN=0; SIDRA_TEST_STRIP_CRLF=0; _a="$(printf "42\rx")"; _a="${_a%x}"; assert_eq cr_posix_eol "42" "$_a"' >/dev/null 2>&1; then
+    echo "FAIL [lib_test_cr_posix_eol]: assert_eq unexpectedly stripped trailing CR on POSIX" >&2
+    exit 1
+fi
+if sh -c '. tests/lib_test.sh; IS_WIN=1; SIDRA_TEST_STRIP_CRLF=0; _a="$(printf "4\r2x")"; _a="${_a%x}"; assert_eq cr_win_mid "42" "$_a"' >/dev/null 2>&1; then
+    echo "FAIL [lib_test_cr_win_mid]: assert_eq unexpectedly accepted interior CR on Windows" >&2
+    exit 1
+fi
+if ! sh -c '. tests/lib_test.sh; IS_WIN=1; SIDRA_TEST_STRIP_CRLF=0; _e="$(printf "a\nbx")"; _e="${_e%x}"; _a="$(printf "a\r\nb\rx")"; _a="${_a%x}"; assert_eq cr_win_eol "$_e" "$_a"' >/dev/null 2>&1; then
+    echo "FAIL [lib_test_cr_win_eol]: assert_eq failed to normalize CRLF line endings on Windows" >&2
+    exit 1
+fi
+if sh -c '. tests/lib_test.sh; IS_WIN=1; SIDRA_TEST_STRIP_CRLF=0; _a="$(printf "A\r\n\r\nx")"; _a="${_a%x}"; _b="$(printf "A\r\nx")"; _b="${_b%x}"; assert_eq cr_win_blank "$_a" "$_b"' >/dev/null 2>&1; then
+    echo "FAIL [lib_test_cr_win_blank]: assert_eq unexpectedly swallowed trailing blank line under Windows CRLF normalization" >&2
+    exit 1
+fi
+if sh -c '. tests/lib_test.sh; IS_WIN=1; SIDRA_TEST_STRIP_CRLF=0; _c="$(printf "A\r\n\rx")"; _c="${_c%x}"; _d="$(printf "A\rx")"; _d="${_d%x}"; assert_eq cr_win_blank_cap "$_c" "$_d"' >/dev/null 2>&1; then
+    echo "FAIL [lib_test_cr_win_blank_cap]: assert_eq unexpectedly swallowed captured trailing blank line under Windows CRLF normalization" >&2
+    exit 1
+fi
+if sh -c '. tests/lib_test.sh; IS_WIN=0; SIDRA_TEST_STRIP_CRLF=1; _c="$(printf "A\r\n\rx")"; _c="${_c%x}"; _d="$(printf "A\rx")"; _d="${_d%x}"; assert_eq cr_optin_blank "$_c" "$_d"' >/dev/null 2>&1; then
+    echo "FAIL [lib_test_cr_optin_blank]: assert_eq unexpectedly swallowed trailing blank line under opt-in CRLF normalization" >&2
+    exit 1
+fi
+if ! sh -c '. tests/lib_test.sh; IS_WIN=1; SIDRA_TEST_STRIP_CRLF=0; _a="$(printf "A\r\n\r\nx")"; _a="${_a%x}"; _b="$(printf "A\n\nx")"; _b="${_b%x}"; assert_eq cr_win_blank_eq "$_a" "$_b"' >/dev/null 2>&1; then
+    echo "FAIL [lib_test_cr_win_blank_eq]: assert_eq failed on equal trailing blank lines under CRLF normalization" >&2
+    exit 1
+fi
+if sh -c '. tests/lib_test.sh; IS_WIN=1; SIDRA_TEST_STRIP_CRLF=0; _a="$(printf "A\r\rx")"; _a="${_a%x}"; assert_eq cr_win_double_cr "A" "$_a"' >/dev/null 2>&1; then
+    echo "FAIL [lib_test_cr_win_double_cr]: assert_eq stripped more than one trailing CR" >&2
+    exit 1
+fi
 # Verify REPL handles desugared cell/@/<- both directly and via imported modules
 mkdir -p "$TMP_DIR/repl_cell_mod"
 cat > "$TMP_DIR/repl_cell_mod/cellhelper.sdr" << 'EOF'
@@ -4116,7 +4194,7 @@ if "$SIDRA_BIN" check "$TMP_DIR/t34b_array_hint.sdr" >/dev/null 2>&1 || ! echo "
 fi
 
 # Astra Round 1 regression checks:
-# 1. Nested GCHandle, gcPin(()), gcPin(ptrNull()), atomic gcTryDeref, nested CFnPtr extern ptr,
+# (34b-1) Nested GCHandle, gcPin(()), gcPin(ptrNull()), atomic gcTryDeref, nested CFnPtr extern ptr,
 #    boxed >64B transparent newtype export, & generic Wrap Float CStruct HFA
 cat > "$TMP_DIR/t34b_r2_reg.sdr" << 'EOF'
 use std.option.{Option, Some, None}
@@ -4225,7 +4303,7 @@ if "$SIDRA_BIN" --target wasm-gc "$TMP_DIR/t34b_wgc_handle.sdr" -o "$TMP_DIR/t34
 fi
 
 # Astra Round 2 regressions:
-# 1. gcPin used as a first-class function value must retain NoScoped
+# (34b-r2-1) gcPin used as a first-class function value must retain NoScoped
 cat > "$TMP_DIR/t34b_gcpin_fnval.sdr" << 'EOF'
 def main(): Void = withAlloca(16, (sp) -> { let f = gcPin; let h = f(sp); gcUnpin(h) })
 EOF
@@ -4234,7 +4312,7 @@ if "$SIDRA_BIN" check "$TMP_DIR/t34b_gcpin_fnval.sdr" >/dev/null 2>&1; then
     exit 1
 fi
 
-# 2. Boxed >64B newtype inside extern data must be rejected at frontend
+# (34b-r2-2) Boxed >64B newtype inside extern data must be rejected at frontend
 cat > "$TMP_DIR/t34b_boxed_cstruct_field.sdr" << 'EOF'
 extern data Big9 { a0: Int64, a1: Int64, a2: Int64, a3: Int64, a4: Int64, a5: Int64, a6: Int64, a7: Int64, a8: Int64 }
 data WrapBig(Big9)
@@ -4246,7 +4324,7 @@ if "$SIDRA_BIN" check "$TMP_DIR/t34b_boxed_cstruct_field.sdr" >/dev/null 2>&1; t
     exit 1
 fi
 
-# 3. Real C round-trip through ordinary WrapBig constructor (fields 1..9 must come back 1..9, not shifted by ADT tag)
+# (34b-r2-3) Real C round-trip through ordinary WrapBig constructor (fields 1..9 must come back 1..9, not shifted by ADT tag)
 cat > "$TMP_DIR/t34b_wrapbig_rt.sdr" << 'EOF'
 extern data Big9 { a0: Int64, a1: Int64, a2: Int64, a3: Int64, a4: Int64, a5: Int64, a6: Int64, a7: Int64, a8: Int64 }
 data WrapBig(Big9)
@@ -5683,7 +5761,7 @@ fi
 echo "PASS [sidra_bench]: polymorphic __blackBox, standalone/project modes, line-aligned diagnostics, & --json error contract verified"
 PASS=$((PASS + 1))
 
-# 38. `sidra fmt`: Canonical formatter, comment preservation, full syntax, idempotency, `--check` & project scan
+# 380. `sidra fmt`: Canonical formatter, comment preservation, full syntax, idempotency, `--check` & project scan
 FMT_DIR="$TMP_DIR/t38_fmt"
 mkdir -p "$FMT_DIR/src/sub"
 cat > "$FMT_DIR/sidra.toml" << 'EOF'
@@ -7643,7 +7721,7 @@ SIDRA_HOME="$TMP_DIR/ghome_exit" SIDRA_RUNTIME="$ABS_RT_42" "$ABS_SIDRA_42" run 
 RC_SCRIPT_HOT=$?
 SIDRA_HOME="$TMP_DIR/ghome_exit" SIDRA_RUNTIME="$ABS_RT_42" "$ABS_SIDRA_42" run -g "$TMP_DIR/t42_exit7.sdr"
 RC_SCRIPT_DBG=$?
-SIDRA_HOME="$TMP_DIR/ghome_exit" SIDRA_RUNTIME="$ABS_RT_42" "$ABS_SIDRA_42" eval 'use sys.proc.exit; exit(7)'
+SIDRA_HOME="$TMP_DIR/ghome_exit" SIDRA_RUNTIME="$ABS_RT_42" "$ABS_SIDRA_42" eval --no-project 'use sys.proc.exit; exit(7)'
 RC_EVAL_7=$?
 mkdir -p "$TMP_DIR/proj_exit7/src"
 cat > "$TMP_DIR/proj_exit7/sidra.toml" << 'EOF'
@@ -10795,7 +10873,28 @@ assert_eq "scanned_region_concurrent_collections" "SCANNED_REGION_OK" \
     "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_THREADS=4 "$TMP_DIR/scanned_region$EXE_EXT")"
 
 # The FFI-free scanned region probe has the same result on native, JS, and WasmGC.
-REGION_PORTABLE=tests/scanned_region_portable.sdr
+REGION_PORTABLE="$TMP_DIR/scanned_region_portable.sdr"
+cat > "$REGION_PORTABLE" << 'EOF'
+use std.str.intToStr
+
+data Tree a { Empty, Branch(a, Tree a, Tree a) }
+
+def build(depth: Int): Tree String =
+    if (depth <= 0) Empty else
+        Branch("node-" + intToStr(depth), build(depth - 1), build(depth - 2))
+
+def width(tree: Tree String): Int = match tree {
+    Empty -> 0,
+    Branch(text, left, right) -> strLen(text) + width(left) + width(right),
+}
+
+pub def portableRegionScore(depth: Int): Int = {
+    let tree = build(depth);
+    width(tree) + 1
+}
+
+def main(): Void = putNumber(portableRegionScore(7))
+EOF
 "$SIDRA_BIN" -e -o "$TMP_DIR/portable_region.ll" "$REGION_PORTABLE"
 if ! grep -q 'call ptr @sdr_region_scanned_alloc' "$TMP_DIR/portable_region.ll"; then
     echo "FAIL [portable_region_native]: expected a scanned region allocation" >&2
@@ -33352,7 +33451,7 @@ fi
 echo "PASS [ergonomics_update_from_forin]: Record Update (..base), ? Auto From, and for..in / break / continue verified across native/eval/js/wasm-gc/contracts/fmt/repl"
 PASS=$((PASS + 1))
 
-# 101. P7.1 Frontend Hotspots Regression Suite
+# 1011. P7.1 Frontend Hotspots Regression Suite
 PARSEC_PKG_SRC="$PARSEC_PKG_SRC" SIDRA_BIN="$SIDRA_BIN" EXE_EXT="$EXE_EXT" sh tests/p7_1_frontend_hotspots.sh
 PASS=$((PASS + 1))
 
@@ -34753,7 +34852,7 @@ assert_eq "wave4_net_ptr_offset_and_fs_dir_err" "DIR_ERR|WR_OK:PEEK_OK:RECV_OK" 
 echo "PASS [wave4_net_ptr_offset_and_fs_dir_err]: sys.net ptrOffset loopback & sys.fs.readFile error handling verified"
 PASS=$((PASS + 1))
 
-# 101. P0 + P1: termMentionsFreeVar shadowing, shallow-dispatch HOF specialization, and no-escape stack closures
+# 1181. P0 + P1: termMentionsFreeVar shadowing, shallow-dispatch HOF specialization, and no-escape stack closures
 T101_DIR="$TMP_DIR/t101_plate_zero_cost"
 mkdir -p "$T101_DIR"
 "$SIDRA_BIN" check --no-cache --src-root src --pkg "parsec=$PARSEC_PKG_SRC" tests/term_mentions_free_var.sdr > "$T101_DIR/tmfv_check.out" 2>&1
@@ -34859,9 +34958,9 @@ check_portable() {
     fi
 }
 for opt in -O0 -O2; do
-    check_portable f32_conversions "f32 checked" "$opt"
     for mode in check erase; do
-        check_portable list_nth 'none
+        check_portable portable_stdlib 'f32 checked
+none
 none
 79999
 0
