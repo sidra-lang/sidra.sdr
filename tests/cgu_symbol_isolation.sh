@@ -140,11 +140,25 @@ for label, ir in [("dev", dev_ir), ("o2", o2_ir)]:
 PYEOF
 
 # (1c) Build & execute in --dev (jobs=1 and jobs=4), -O2 multi-CGU (jobs=1 and jobs=4), and --single-cgu -O2
-(cd "$PROJ1" && SIDRA_JOBS=1 "$ABS_SIDRA_BIN" build --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/posix_dev_j1$EXE_EXT")
-(cd "$PROJ1" && SIDRA_JOBS=4 "$ABS_SIDRA_BIN" build --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/posix_dev_j4$EXE_EXT")
-(cd "$PROJ1" && SIDRA_JOBS=1 "$ABS_SIDRA_BIN" build -O2 --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/posix_o2_j1$EXE_EXT")
-(cd "$PROJ1" && SIDRA_JOBS=4 "$ABS_SIDRA_BIN" build -O2 --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/posix_o2_j4$EXE_EXT")
-(cd "$PROJ1" && "$ABS_SIDRA_BIN" build --single-cgu -O2 --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/posix_single$EXE_EXT")
+# Assert via SIDRA_CACHE_STATS=1 that multi-CGU builds actually emit >1 CGU while --single-cgu emits 1.
+STATS_DEV_J1="$(cd "$PROJ1" && SIDRA_CACHE_STATS=1 SIDRA_JOBS=1 "$ABS_SIDRA_BIN" build --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/posix_dev_j1$EXE_EXT" 2>&1)"
+STATS_DEV_J4="$(cd "$PROJ1" && SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_BIN" build --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/posix_dev_j4$EXE_EXT" 2>&1)"
+STATS_O2_J1="$(cd "$PROJ1" && SIDRA_CACHE_STATS=1 SIDRA_JOBS=1 "$ABS_SIDRA_BIN" build -O2 --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/posix_o2_j1$EXE_EXT" 2>&1)"
+STATS_O2_J4="$(cd "$PROJ1" && SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA_BIN" build -O2 --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/posix_o2_j4$EXE_EXT" 2>&1)"
+STATS_SINGLE="$(cd "$PROJ1" && SIDRA_CACHE_STATS=1 "$ABS_SIDRA_BIN" build --single-cgu -O2 --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/posix_single$EXE_EXT" 2>&1)"
+
+"$PYTHON" - "$STATS_DEV_J1" "$STATS_DEV_J4" "$STATS_O2_J1" "$STATS_O2_J4" "$STATS_SINGLE" << 'PYEOF'
+import re, sys
+def extract_cgu_total(label, txt):
+    m = re.search(r'\[sidra-cache\]\s+cgu_total=(\d+)', txt)
+    assert m, f"{label}: missing [sidra-cache] cgu_total line in:\n{txt}"
+    return int(m.group(1))
+for label, txt in zip(["dev_j1", "dev_j4", "o2_j1", "o2_j4"], sys.argv[1:5]):
+    n = extract_cgu_total(label, txt)
+    assert n > 1, f"{label}: expected multi-CGU (cgu_total > 1), got cgu_total={n}"
+n_single = extract_cgu_total("single_o2", sys.argv[5])
+assert n_single == 1, f"single_o2: expected cgu_total == 1, got {n_single}"
+PYEOF
 
 IO_FILE="$TMP_DIR/io_probe.txt"
 assert_eq "cgu_sym_iso_dev_j1" "$EXPECTED_1" "$(SIDRA_SYM_ISO_PROBE=probe-value-42 "$TMP_DIR/posix_dev_j1$EXE_EXT" "$IO_FILE")"
@@ -152,14 +166,14 @@ assert_eq "cgu_sym_iso_dev_j4" "$EXPECTED_1" "$(SIDRA_SYM_ISO_PROBE=probe-value-
 assert_eq "cgu_sym_iso_o2_j1" "$EXPECTED_1" "$(SIDRA_SYM_ISO_PROBE=probe-value-42 "$TMP_DIR/posix_o2_j1$EXE_EXT" "$IO_FILE")"
 assert_eq "cgu_sym_iso_o2_j4" "$EXPECTED_1" "$(SIDRA_SYM_ISO_PROBE=probe-value-42 "$TMP_DIR/posix_o2_j4$EXE_EXT" "$IO_FILE")"
 assert_eq "cgu_sym_iso_single_o2" "$EXPECTED_1" "$(SIDRA_SYM_ISO_PROBE=probe-value-42 "$TMP_DIR/posix_single$EXE_EXT" "$IO_FILE")"
-echo "PASS [cgu_sym_iso_posix_shadow]: --dev (j1/j4), -O2 multi-CGU (j1/j4), and --single-cgu -O2 zero-SIGSEGV parity ($EXPECTED_1)"
+echo "PASS [cgu_sym_iso_posix_shadow]: --dev (j1/j4), -O2 multi-CGU (j1/j4, cgu_total>1), and --single-cgu -O2 zero-SIGSEGV parity ($EXPECTED_1)"
 PASS=$((PASS + 1))
 
 # ---------------------------------------------------------------------------
 # 2. Incremental `--dev` CGU cache hit & dirty-bucket rebuild with POSIX-named fns
 # ---------------------------------------------------------------------------
 CACHE_DEV="$TMP_DIR/dev_cache"
-(cd "$PROJ1" && SIDRA_CACHE_DIR="$CACHE_DEV" "$ABS_SIDRA_BIN" build --dev --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/posix_inc_1$EXE_EXT")
+STATS_INC1="$(cd "$PROJ1" && SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$CACHE_DEV" "$ABS_SIDRA_BIN" build --dev --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/posix_inc_1$EXE_EXT" 2>&1)"
 assert_eq "cgu_sym_iso_inc_cold" "$EXPECTED_1" "$(SIDRA_SYM_ISO_PROBE=probe-value-42 "$TMP_DIR/posix_inc_1$EXE_EXT" "$IO_FILE")"
 
 # Edit helper.sdr body (`bump` changes from x*2+1 to x*2+101 => total +100 => 305)
@@ -167,9 +181,16 @@ cat > "$PROJ1/src/helper.sdr" << 'EOF'
 pub def bump(x: Int): Int = x * 2 + 101
 pub def tagStr(s: String): String = "[" + s + "]"
 EOF
-(cd "$PROJ1" && SIDRA_CACHE_DIR="$CACHE_DEV" "$ABS_SIDRA_BIN" build --dev --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/posix_inc_2$EXE_EXT")
+STATS_INC2="$(cd "$PROJ1" && SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$CACHE_DEV" "$ABS_SIDRA_BIN" build --dev --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/posix_inc_2$EXE_EXT" 2>&1)"
+"$PYTHON" - "$STATS_INC1" "$STATS_INC2" << 'PYEOF'
+import re, sys
+m1 = re.search(r'\[sidra-cache\]\s+cgu_total=(\d+)', sys.argv[1])
+assert m1 and int(m1.group(1)) > 1, f"cold inc build expected multi-CGU: {sys.argv[1]}"
+m2 = re.search(r'\[sidra-cache\]\s+cgu_total=(\d+)\s+cgu_hit=(\d+)', sys.argv[2])
+assert m2 and int(m2.group(1)) > 1 and int(m2.group(2)) >= 1, f"warm inc build expected multi-CGU cache hit: {sys.argv[2]}"
+PYEOF
 assert_eq "cgu_sym_iso_inc_warm" "305:1:1" "$(SIDRA_SYM_ISO_PROBE=probe-value-42 "$TMP_DIR/posix_inc_2$EXE_EXT" "$IO_FILE")"
-echo "PASS [cgu_sym_iso_dev_cache]: incremental --dev CGU rebuild preserved symbol isolation (305:1:1)"
+echo "PASS [cgu_sym_iso_dev_cache]: incremental --dev multi-CGU rebuild preserved symbol isolation (305:1:1)"
 PASS=$((PASS + 1))
 
 # ---------------------------------------------------------------------------
@@ -251,7 +272,8 @@ EOF
 
 "$CC" $HOST_CC_TARGET -O2 -c "$TMP_DIR/host_driver.c" -o "$TMP_DIR/host_driver.o"
 
-# Build as staticlib in BOTH -O2 and --dev (multi-CGU!) with `--export cliExported`
+# Build as staticlib (.a archives emit via the single-IR archive path) in BOTH -O2 and --dev
+# with `--export cliExported`, then verify symbol tables and C host calls.
 (cd "$PROJ2" && "$ABS_SIDRA_BIN" build --no-main -O2 --no-cache --export cliExported -e -o "$TMP_DIR/export_coexist.ll")
 verify_ir "$TMP_DIR/export_coexist.ll"
 "$PYTHON" - "$TMP_DIR/export_coexist.ll" << 'PYEOF'
@@ -333,6 +355,234 @@ for p in sys.argv[1:]:
     assert re.search(r'^define internal [^\n]*@"__sdr_fn\$0\$foo"\(', ir, re.M), f"{p}: missing @\"__sdr_fn$0$foo\""
 PYEOF
 echo "PASS [cgu_sym_iso_exports_and_order]: @export, --export, extern coexistence & __sdr_fn_* fallback order-independence verified"
+PASS=$((PASS + 1))
+
+# Also verify `@export`, `extern` coexistence, and `__sdr_fn_foo` fallback in true multi-CGU executables (`cgu_total > 1`)
+PROJ2_EXE="$TMP_DIR/export_coexist_mcgu"
+mkdir -p "$PROJ2_EXE/src"
+cat > "$PROJ2_EXE/sidra.toml" << 'EOF'
+name = "export_coexist_mcgu"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[target.native]
+c_sources = ["src/native_double.c"]
+EOF
+cat > "$PROJ2_EXE/src/native_double.c" << 'EOF'
+#include <stdint.h>
+int64_t c_double_mcgu(int64_t x) { return x * 2; }
+EOF
+cat > "$PROJ2_EXE/src/extra.sdr" << 'EOF'
+pub def helperA(x: Int): Int = if (x <= 0) 3 else 1 + helperA(x - 1)
+pub def helperB(x: Int): Int = if (x <= 0) 0 else 2 + helperB(x - 1)
+pub def helperC(x: Int): Int = helperA(x) + helperB(x)
+pub def helperD(x: Int): Int = helperC(x) + 1
+pub def pad1(n: Int): Int = if (n <= 0) 1 else 1 + pad1(n - 1)
+pub def pad2(n: Int): Int = if (n <= 0) 2 else 1 + pad2(n - 1)
+pub def pad3(n: Int): Int = if (n <= 0) 3 else 1 + pad3(n - 1)
+pub def pad4(n: Int): Int = if (n <= 0) 4 else 1 + pad4(n - 1)
+pub def pad5(n: Int): Int = if (n <= 0) 5 else 1 + pad5(n - 1)
+pub def pad6(n: Int): Int = if (n <= 0) 6 else 1 + pad6(n - 1)
+pub def pad7(n: Int): Int = if (n <= 0) 7 else 1 + pad7(n - 1)
+pub def pad8(n: Int): Int = if (n <= 0) 8 else 1 + pad8(n - 1)
+EOF
+cat > "$PROJ2_EXE/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use extra.{helperA, helperB, helperC, helperD, pad1, pad2, pad3, pad4, pad5, pad6, pad7, pad8}
+
+def write(s: String): Int =
+    if (strLen(s) <= 0) 0 else 1 + write(strSlice(s, 1, strLen(s)))
+
+def strlen(n: Int): Int =
+    if (n <= 0) 0 else 10 + strlen(n - 1)
+
+def c_double_mcgu(n: Int): Int =
+    if (n <= 0) 999 else 1 + c_double_mcgu(n - 1)
+
+extern "c_double_mcgu" def extDouble(x: Int): Int
+extern "strlen" def extStrlen(s: String): Int
+
+def foo(n: Int): Int =
+    if (n <= 0) 10 else 1 + foo(n - 1)
+
+pub extern "__sdr_fn_foo" def barExport(x: Int): Int = foo(x) + 5
+pub extern "sdr_mcgu_api" def exportedApi(x: Int): Int =
+    write("abcd") + strlen(2) + extDouble(x) + extStrlen("hello!") + helperD(1) + c_double_mcgu(1)
+
+def main(): Void = {
+    let a = exportedApi(5);
+    let b = barExport(3);
+    let c = helperA(4) + helperB(4) + helperC(0)
+        + pad1(1) + pad2(1) + pad3(1) + pad4(1) + pad5(1) + pad6(1) + pad7(1) + pad8(1);
+    printLn(intToStr(a) + ":" + intToStr(b) + ":" + intToStr(c))
+}
+EOF
+STATS_MCGU_DEV="$(cd "$PROJ2_EXE" && SIDRA_CACHE_STATS=1 "$ABS_SIDRA_BIN" build --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/coexist_mcgu_dev$EXE_EXT" 2>&1)"
+STATS_MCGU_O2="$(cd "$PROJ2_EXE" && SIDRA_CACHE_STATS=1 "$ABS_SIDRA_BIN" build -O2 --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/coexist_mcgu_o2$EXE_EXT" 2>&1)"
+"$PYTHON" - "$STATS_MCGU_DEV" "$STATS_MCGU_O2" << 'PYEOF'
+import re, sys
+for label, txt in [("coexist_mcgu_dev", sys.argv[1]), ("coexist_mcgu_o2", sys.argv[2])]:
+    m = re.search(r'\[sidra-cache\]\s+cgu_total=(\d+)', txt)
+    assert m and int(m.group(1)) > 1, f"{label}: expected multi-CGU (cgu_total > 1), got:\n{txt}"
+PYEOF
+# pad1(1)..pad8(1) = 2+3+4+5+6+7+8+9 = 44; helperA(4)=7, helperB(4)=8, helperC(0)=3 => 18 + 44 = 62
+assert_eq "cgu_sym_iso_coexist_mcgu_dev" "1047:18:62" "$("$TMP_DIR/coexist_mcgu_dev$EXE_EXT")"
+assert_eq "cgu_sym_iso_coexist_mcgu_o2" "1047:18:62" "$("$TMP_DIR/coexist_mcgu_o2$EXE_EXT")"
+echo "PASS [cgu_sym_iso_coexist_mcgu]: multi-CGU (cgu_total>1) --dev & -O2 export/extern/__sdr_fn_* fallback verified (1047:18:62)"
+PASS=$((PASS + 1))
+
+# ---------------------------------------------------------------------------
+# 4. Freestanding `__rtGlobal` / `__rtTls` storage symbol coexistence & fallback
+# ---------------------------------------------------------------------------
+FS_DIR="$TMP_DIR/freestanding_rt_syms"
+mkdir -p "$FS_DIR"
+
+# (4a) `__rtGlobal("__sdr_fn_foo")` coexisting with internal `def foo`
+cat > "$FS_DIR/rt_global_pref.sdr" << 'EOF'
+def foo(n: Int): Int = if (n <= 0) 1 else 1 + foo(n - 1)
+pub extern "fs_api_global" def api(n: Int): Int = {
+    let g: Cell Int = __rtGlobal("__sdr_fn_foo");
+    g <- @g + 10;
+    foo(n) + @g
+}
+EOF
+
+"$ABS_SIDRA_BIN" build --no-cache --freestanding --single-cgu --no-project -O2 -c "$FS_DIR/rt_global_pref.sdr" -o "$FS_DIR/rt_global_pref_o2.o"
+"$ABS_SIDRA_BIN" build --no-cache --freestanding --dev --no-project -c "$FS_DIR/rt_global_pref.sdr" -o "$FS_DIR/rt_global_pref_dev.o"
+"$ABS_SIDRA_BIN" --freestanding --no-project -O2 -e "$FS_DIR/rt_global_pref.sdr" -o "$FS_DIR/rt_global_pref.ll"
+verify_ir "$FS_DIR/rt_global_pref.ll"
+"$PYTHON" - "$FS_DIR/rt_global_pref.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+assert '@__sdr_fn_foo = global i64 zeroinitializer' in ir, f"missing __rtGlobal @__sdr_fn_foo:\n{ir}"
+assert re.search(r'^define internal [^\n]*@"__sdr_fn\$0\$foo"\(', ir, re.M), f"expected fallback @\"__sdr_fn$0$foo\":\n{ir}"
+PYEOF
+
+# (4b) `__rtTls("__sdr_fn_foo")` coexisting with internal `def foo`
+cat > "$FS_DIR/rt_tls_pref.sdr" << 'EOF'
+def foo(n: Int): Int = if (n <= 0) 2 else 1 + foo(n - 1)
+pub extern "fs_api_tls" def api(n: Int): Int = {
+    let t: Cell Int = __rtTls("__sdr_fn_foo");
+    t <- @t + 20;
+    foo(n) + @t
+}
+EOF
+
+"$ABS_SIDRA_BIN" build --no-cache --freestanding --single-cgu --no-project -O2 -c "$FS_DIR/rt_tls_pref.sdr" -o "$FS_DIR/rt_tls_pref_o2.o"
+"$ABS_SIDRA_BIN" build --no-cache --freestanding --dev --no-project -c "$FS_DIR/rt_tls_pref.sdr" -o "$FS_DIR/rt_tls_pref_dev.o"
+"$ABS_SIDRA_BIN" --freestanding --no-project -O2 -e "$FS_DIR/rt_tls_pref.sdr" -o "$FS_DIR/rt_tls_pref.ll"
+verify_ir "$FS_DIR/rt_tls_pref.ll"
+"$PYTHON" - "$FS_DIR/rt_tls_pref.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+assert '@__sdr_fn_foo = thread_local global i64 zeroinitializer' in ir, f"missing __rtTls @__sdr_fn_foo:\n{ir}"
+assert re.search(r'^define internal [^\n]*@"__sdr_fn\$0\$foo"\(', ir, re.M), f"expected fallback @\"__sdr_fn$0$foo\":\n{ir}"
+PYEOF
+
+# (4c) Chained occupation: `pub extern "__sdr_fn_foo"` + `__rtTls("__sdr_fn$0$foo")` + `__rtGlobal("__sdr_fn$1$foo")`
+#      forces internal `def foo` to skip to `@"__sdr_fn$2$foo"` (order-independent)
+cat > "$FS_DIR/rt_chain_a.sdr" << 'EOF'
+def foo(n: Int): Int = if (n <= 0) 3 else 1 + foo(n - 1)
+pub extern "__sdr_fn_foo" def expFoo(n: Int): Int = {
+    let t: Cell Int = __rtTls("__sdr_fn$0$foo");
+    let g: Cell Int = __rtGlobal("__sdr_fn$1$foo");
+    t <- @t + 4;
+    g <- @g + 7;
+    foo(n) + @t + @g
+}
+EOF
+cat > "$FS_DIR/rt_chain_b.sdr" << 'EOF'
+pub extern "__sdr_fn_foo" def expFoo(n: Int): Int = {
+    let t: Cell Int = __rtTls("__sdr_fn$0$foo");
+    let g: Cell Int = __rtGlobal("__sdr_fn$1$foo");
+    t <- @t + 4;
+    g <- @g + 7;
+    foo(n) + @t + @g
+}
+def foo(n: Int): Int = if (n <= 0) 3 else 1 + foo(n - 1)
+EOF
+
+"$ABS_SIDRA_BIN" build --no-cache --freestanding --single-cgu --no-project -O2 -c "$FS_DIR/rt_chain_a.sdr" -o "$FS_DIR/rt_chain_o2.o"
+"$ABS_SIDRA_BIN" build --no-cache --freestanding --dev --no-project -c "$FS_DIR/rt_chain_a.sdr" -o "$FS_DIR/rt_chain_dev.o"
+"$ABS_SIDRA_BIN" --freestanding --no-project -O2 -e "$FS_DIR/rt_chain_a.sdr" -o "$FS_DIR/rt_chain_a.ll"
+"$ABS_SIDRA_BIN" --freestanding --no-project -O2 -e "$FS_DIR/rt_chain_b.sdr" -o "$FS_DIR/rt_chain_b.ll"
+verify_ir "$FS_DIR/rt_chain_a.ll"
+verify_ir "$FS_DIR/rt_chain_b.ll"
+"$PYTHON" - "$FS_DIR/rt_chain_a.ll" "$FS_DIR/rt_chain_b.ll" << 'PYEOF'
+import re, sys
+for p in sys.argv[1:]:
+    ir = open(p, encoding="utf-8").read()
+    assert re.search(r'^define i64 @__sdr_fn_foo\(i64 %carg0\)', ir, re.M), f"{p}: missing C export @__sdr_fn_foo:\n{ir}"
+    assert '@"__sdr_fn$0$foo" = thread_local global i64 zeroinitializer' in ir, f"{p}: missing __rtTls __sdr_fn$0$foo:\n{ir}"
+    assert '@"__sdr_fn$1$foo" = global i64 zeroinitializer' in ir, f"{p}: missing __rtGlobal __sdr_fn$1$foo:\n{ir}"
+    assert re.search(r'^define internal [^\n]*@"__sdr_fn\$2\$foo"\(', ir, re.M), f"{p}: expected fallback @\"__sdr_fn$2$foo\":\n{ir}"
+PYEOF
+
+# Link and execute the freestanding objects with a minimal C harness to verify runtime semantics
+cat > "$FS_DIR/fs_driver_g.c" << 'EOF'
+#include <stdio.h>
+#include <stdint.h>
+extern int64_t fs_api_global(int64_t n);
+int main(void) {
+    int64_t a = fs_api_global(3); // (3+1) + 10 = 14
+    int64_t b = fs_api_global(3); // (3+1) + 20 = 24
+    printf("%lld:%lld\n", (long long)a, (long long)b);
+    return 0;
+}
+EOF
+cat > "$FS_DIR/fs_driver_t.c" << 'EOF'
+#include <stdio.h>
+#include <stdint.h>
+extern int64_t fs_api_tls(int64_t n);
+int main(void) {
+    int64_t a = fs_api_tls(3); // (3+2) + 20 = 25
+    int64_t b = fs_api_tls(3); // (3+2) + 40 = 45
+    printf("%lld:%lld\n", (long long)a, (long long)b);
+    return 0;
+}
+EOF
+cat > "$FS_DIR/fs_driver_c.c" << 'EOF'
+#include <stdio.h>
+#include <stdint.h>
+extern int64_t __sdr_fn_foo(int64_t n);
+int main(void) {
+    int64_t a = __sdr_fn_foo(2); // (2+3) + 4 + 7 = 16
+    int64_t b = __sdr_fn_foo(2); // (2+3) + 8 + 14 = 27
+    printf("%lld:%lld\n", (long long)a, (long long)b);
+    return 0;
+}
+EOF
+"$CC" $HOST_CC_TARGET -O2 "$FS_DIR/fs_driver_g.c" "$FS_DIR/rt_global_pref_o2.o" -o "$FS_DIR/fs_g_o2$EXE_EXT"
+"$CC" $HOST_CC_TARGET -O2 "$FS_DIR/fs_driver_g.c" "$FS_DIR/rt_global_pref_dev.o" -o "$FS_DIR/fs_g_dev$EXE_EXT"
+"$CC" $HOST_CC_TARGET -O2 "$FS_DIR/fs_driver_t.c" "$FS_DIR/rt_tls_pref_o2.o" -o "$FS_DIR/fs_t_o2$EXE_EXT"
+"$CC" $HOST_CC_TARGET -O2 "$FS_DIR/fs_driver_t.c" "$FS_DIR/rt_tls_pref_dev.o" -o "$FS_DIR/fs_t_dev$EXE_EXT"
+"$CC" $HOST_CC_TARGET -O2 "$FS_DIR/fs_driver_c.c" "$FS_DIR/rt_chain_o2.o" -o "$FS_DIR/fs_c_o2$EXE_EXT"
+"$CC" $HOST_CC_TARGET -O2 "$FS_DIR/fs_driver_c.c" "$FS_DIR/rt_chain_dev.o" -o "$FS_DIR/fs_c_dev$EXE_EXT"
+
+assert_eq "cgu_sym_iso_fs_global_o2" "14:24" "$("$FS_DIR/fs_g_o2$EXE_EXT")"
+assert_eq "cgu_sym_iso_fs_global_dev" "14:24" "$("$FS_DIR/fs_g_dev$EXE_EXT")"
+assert_eq "cgu_sym_iso_fs_tls_o2" "25:45" "$("$FS_DIR/fs_t_o2$EXE_EXT")"
+assert_eq "cgu_sym_iso_fs_tls_dev" "25:45" "$("$FS_DIR/fs_t_dev$EXE_EXT")"
+assert_eq "cgu_sym_iso_fs_chain_o2" "16:27" "$("$FS_DIR/fs_c_o2$EXE_EXT")"
+assert_eq "cgu_sym_iso_fs_chain_dev" "16:27" "$("$FS_DIR/fs_c_dev$EXE_EXT")"
+
+# (4d) Genuine runtime symbol conflicts remain cleanly diagnosed
+cat > "$FS_DIR/rt_neg_export_conflict.sdr" << 'EOF'
+pub extern "__sdr_fn_foo" def expFoo(n: Int): Int = {
+    let g: Cell Int = __rtGlobal("__sdr_fn_foo");
+    @g + n
+}
+EOF
+set +e
+FS_NEG1="$("$ABS_SIDRA_BIN" --freestanding --no-project -O2 -e "$FS_DIR/rt_neg_export_conflict.sdr" -o "$FS_DIR/rt_neg1.ll" 2>&1)"
+FS_NEG1_RC=$?
+set -e
+if [ "$FS_NEG1_RC" -eq 0 ] || ! printf '%s' "$FS_NEG1" | grep -q "conflicting declaration for runtime symbol"; then
+    echo "FAIL [cgu_sym_iso_fs_neg_export]: expected runtime symbol conflict error, got rc=$FS_NEG1_RC: $FS_NEG1" >&2
+    exit 1
+fi
+
+echo "PASS [cgu_sym_iso_freestanding_rt_syms]: __rtGlobal/__rtTls preferred & chained fallback coexistence + real-conflict diagnostics verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS CGU symbol isolation tests passed!"
