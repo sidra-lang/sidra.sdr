@@ -16,14 +16,14 @@ use ast.{
     Span,
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
     tyEffEmpty, mkEffCons, isEffEmptyType, isEffVarName,
-    composeTypes, ftvOrdered, listContainsStr, addUniqueStr,
+    composeTypes, ftvOrdered, listContainsStr, addUniqueStr, typesEqual,
     prettySymbolName, prettyType, formatEffRowBody,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     schemeBody,
     VarDecl, Pattern, MatchArm, EffectArm, EffectOpDecl,
-    Form, Expr, ExVar, ExApply, ExAbs, ExLet, ExMatch, ExHandle, ExContract,
+    Form, Expr, ExVar, ExApply, ExAbs, ExLet, ExFor, ExMatch, ExHandle, ExContract,
     Item, ItEffect, Def,
-    patBoundNames, eachChild
+    patBoundNames, patBindsName, eachChild, anyChild
 }
 use diag.{formatSpanDiag, formatSpanDiagHint}
 use infer.unify.{
@@ -195,8 +195,17 @@ pub def inferPass2bEffects(
                         )?;
                         let fullName = d.ident + "." + op.eopName;
                         let modeVar = ".$m_eop";
-                        let fnTy = TyArr(TyVar(modeVar), effAtom, expParamTys, expRetTy);
-                        let opScm = ScmPoly(Cons(modeVar, tparams), fnTy);
+                        let opScm =
+                            if (typesEqual(expRetTy, TyCon("Never"))) {
+                                // `Never`-returning effect ops get HM polymorphic return `forall r. ... -> r / Eff`
+                                // (same as `panic`), keeping zero bottom-type subtyping pollution in `unifyTypes`.
+                                let retVar = ".$r_never";
+                                let fnTy = TyArr(TyVar(modeVar), effAtom, expParamTys, TyVar(retVar));
+                                ScmPoly(Cons(modeVar, Cons(retVar, tparams)), fnTy)
+                            } else {
+                                let fnTy = TyArr(TyVar(modeVar), effAtom, expParamTys, expRetTy);
+                                ScmPoly(Cons(modeVar, tparams), fnTy)
+                            };
                         mapInsert(baseMap, fullName, opScm);
                         opInfosRev <- Cons(EffectOpInfo {
                             eoiName: op.eopName,
@@ -1036,6 +1045,42 @@ pub def solveDefEffConstraints(
     }
 }
 
+pub def formMentionsFreeResume(f: Form): Bool = match f.node {
+    ExVar(nm) -> nm == "resume",
+    ExAbs(ps, _, _, bd) ->
+        if (any(ps, (p: VarDecl) -> p.vname == "resume")) false
+        else formMentionsFreeResume(bd),
+    ExLet(vd, val, body) ->
+        formMentionsFreeResume(val)
+        || (if (vd.vname == "resume") false else formMentionsFreeResume(body)),
+    ExFor(pat, iter, body, stopOpt) ->
+        formMentionsFreeResume(iter)
+        || (if (patBindsName(pat, "resume")) false
+            else formMentionsFreeResume(body) || match stopOpt { Some(s) -> formMentionsFreeResume(s), None -> false }),
+    ExMatch(scrut, arms) ->
+        formMentionsFreeResume(scrut)
+        || any(arms, (a: MatchArm) ->
+            if (patBindsName(a.pat, "resume")) false
+            else (match a.guard { Some(g) -> formMentionsFreeResume(g), None -> false }) || formMentionsFreeResume(a.body)
+        ),
+    ExHandle(scrut, valArms, effArms) ->
+        formMentionsFreeResume(scrut)
+        || any(valArms, (a: MatchArm) ->
+            if (patBindsName(a.pat, "resume")) false
+            else (match a.guard { Some(g) -> formMentionsFreeResume(g), None -> false }) || formMentionsFreeResume(a.body)
+        )
+        || any(effArms, (ea: EffectArm) ->
+            // Inside an inner effect arm without `, k`, `resume` is shadowed by the inner handler.
+            match ea.eaContVar {
+                None -> false,
+                Some(k) ->
+                    if (k == "resume" || any(ea.eaArgPats, p -> patBindsName(p, "resume"))) false
+                    else (match ea.eaGuard { Some(g) -> formMentionsFreeResume(g), None -> false }) || formMentionsFreeResume(ea.eaBody),
+            }
+        ),
+    _ -> anyChild(f, formMentionsFreeResume),
+}
+
 // ============================================================================
 // `match expr { pat -> ..., effect Op(args)[, k] -> ... }` (`ExHandle`) Typing
 // ============================================================================
@@ -1195,17 +1240,44 @@ pub def inferHandleExpr(
             Ok(())
         })?;
         let armEnv0 = envExtendManyAt(env, listRev(@allBindsRev), @ctx.lamDepth);
-        let armEnv = match ea.eaContVar {
-            None -> {
-                let resumeTy = TyArr(TyCon("$Cap"), outerEff, [instRetTy], resTy);
-                envExtendAt(armEnv0, "resume", ScmMono(resumeTy), @ctx.lamDepth)
-            },
-            Some(kName) -> {
-                // 3-parameter `Resume a r e` enforces outer effect row soundness
-                let kTy = TyComp(TyComp(TyComp(TyCon("Resume"), instRetTy), resTy), outerEff);
-                envExtendAt(armEnv0, kName, ScmMono(kTy), @ctx.lamDepth)
-            },
-        };
+        let isNeverOp = typesEqual(opInfo.eoiRetTy, TyCon("Never"));
+        let armEnvRes: Result TypeEnv String =
+            if (isNeverOp) {
+                match ea.eaContVar {
+                    Some(_) -> Err(formatSpanDiag(
+                        "effect",
+                        ea.eaPos,
+                        "operation '" + prettySymbolName(einfo.eiName) + "." + opInfo.eoiName + "' returns 'Never' and cannot bind continuation ', k'"
+                    )),
+                    None -> {
+                        let argShadowsResume = any(ea.eaArgPats, p -> patBindsName(p, "resume"));
+                        let usesResume =
+                            !argShadowsResume
+                            && ((match ea.eaGuard { Some(g) -> formMentionsFreeResume(g), None -> false })
+                                || formMentionsFreeResume(ea.eaBody));
+                        if (usesResume) {
+                            Err(formatSpanDiag(
+                                "effect",
+                                ea.eaPos,
+                                "operation '" + prettySymbolName(einfo.eiName) + "." + opInfo.eoiName + "' returns 'Never' and cannot call 'resume'"
+                            ))
+                        } else Ok(armEnv0)
+                    },
+                }
+            } else {
+                Ok(match ea.eaContVar {
+                    None -> {
+                        let resumeTy = TyArr(TyCon("$Cap"), outerEff, [instRetTy], resTy);
+                        envExtendAt(armEnv0, "resume", ScmMono(resumeTy), @ctx.lamDepth)
+                    },
+                    Some(kName) -> {
+                        // 3-parameter `Resume a r e` enforces outer effect row soundness
+                        let kTy = TyComp(TyComp(TyComp(TyCon("Resume"), instRetTy), resTy), outerEff);
+                        envExtendAt(armEnv0, kName, ScmMono(kTy), @ctx.lamDepth)
+                    },
+                })
+            };
+        let armEnv = armEnvRes?;
         let infGuard = match ea.eaGuard {
             None -> None,
             Some(g) -> {
