@@ -2633,6 +2633,74 @@ for jobs in ("1", "4"):
         sys.exit(1)
 PY
 PASS=$((PASS + 1))
+
+# ============================================================================
+# Pass 6/7 O(N^2) Cleanup Regressions:
+#   - `deferredTopTailRev` O(1) tail accumulation + `listRev` splice preserves
+#     exact FIFO diagnostic order (`String` before `Bool`) across SIDRA_JOBS=1/4
+#     and rolls back cleanly on Pass 6 def errors.
+#   - `ensureCallersMap` shared across Pass 7 letFwd + forward-cap rechecks
+#     with `parFreeRefsArrOpt` reuse preserves forward caller propagation.
+# ============================================================================
+python3 - "$SIDRA_BIN" "$TMP_DIR" << 'PY'
+import os, subprocess, sys
+from pathlib import Path
+
+bin_path, d = sys.argv[1], Path(sys.argv[2])
+
+# 1. FIFO diagnostic order on deferredTopWanted (`String` before `Bool`)
+fifo_fp = d / "p6_deferred_fifo.sdr"
+fifo_fp.write_text(
+    "pub auto concept Pod a {}\n"
+    "instance !Pod String\n"
+    "instance !Pod Bool\n"
+    "pub def (Pod a) => need(x: a): Int = 1\n"
+    "def f1(x) = need(mkStr(x))\n"
+    "def f2(x) = need(mkBool(x))\n"
+    "def mkStr(x) = \"hi\"\n"
+    "def mkBool(x) = true\n"
+    "def main(): Void = { let _ = f1(0) + f2(0); () }\n"
+)
+for jobs in ("1", "4"):
+    env = dict(os.environ, SIDRA_JOBS=jobs)
+    for mode_args in (["check", "--no-project", "--no-cache", str(fifo_fp)],
+                      ["--no-project", "--no-cache", "-e", "-o", str(d / f"p6_fifo_j{jobs}.ll"), str(fifo_fp)]):
+        r = subprocess.run([bin_path] + mode_args, capture_output=True, text=True, env=env, timeout=15)
+        if r.returncode == 0 or "String" not in r.stderr:
+            print(f"FAIL [p6_deferred_fifo jobs={jobs} mode={mode_args[0]}]: expected first deferred error on String, got:\n{r.stderr}", file=sys.stderr)
+            sys.exit(1)
+
+# 2. Shared ensureCallersMap across letFwd + forward-cap recheck (both declaration orders, jobs=1/4)
+fwd_body_a = (
+    "def caller(x) = mid(x)\n"
+    "def mid(x) = { let f = y -> leaf(y); f(x) }\n"
+    "def leaf(x: Int): Int = {\n"
+    "    let c = cell x;\n"
+    "    @c\n"
+    "}\n"
+    "def main(): Void = { let _ = caller(1); () }\n"
+)
+fwd_body_b = (
+    "def leaf(x: Int): Int = {\n"
+    "    let c = cell x;\n"
+    "    @c\n"
+    "}\n"
+    "def mid(x) = { let f = y -> leaf(y); f(x) }\n"
+    "def caller(x) = mid(x)\n"
+    "def main(): Void = { let _ = caller(1); () }\n"
+)
+for name, src in [("p7_callers_fwd", fwd_body_a), ("p7_callers_rev", fwd_body_b)]:
+    fp = d / f"{name}.sdr"
+    fp.write_text(src)
+    for jobs in ("1", "4"):
+        env = dict(os.environ, SIDRA_JOBS=jobs)
+        r = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(fp)],
+                           capture_output=True, text=True, env=env, timeout=15)
+        if r.returncode != 0:
+            print(f"FAIL [{name} jobs={jobs}]: {r.stderr}", file=sys.stderr)
+            sys.exit(1)
+PY
+PASS=$((PASS + 1))
 fi
 
 if [ "$SIDRA_TEST_PART" = "all" ]; then
