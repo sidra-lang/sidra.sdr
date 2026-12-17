@@ -104,8 +104,17 @@ def main() -> int:
     parser.add_argument("--work-dir", type=Path, default=Path("eco_work"))
     args = parser.parse_args()
 
-    raw = os.environ.get(args.env_var, "[]")
-    targets: list[dict[str, Any]] = json.loads(raw)
+    if args.env_var not in os.environ:
+        print(f"FAIL: required ecosystem target env var '{args.env_var}' is not set.", file=sys.stderr)
+        return 1
+    try:
+        targets: list[dict[str, Any]] = json.loads(os.environ[args.env_var])
+    except json.JSONDecodeError as exc:
+        print(f"FAIL: invalid JSON in '{args.env_var}': {exc}", file=sys.stderr)
+        return 1
+    if not isinstance(targets, list) or not targets:
+        print(f"FAIL: '{args.env_var}' must be a non-empty JSON list of ecosystem targets.", file=sys.stderr)
+        return 1
     args.result_dir.mkdir(parents=True, exist_ok=True)
     args.work_dir.mkdir(parents=True, exist_ok=True)
 

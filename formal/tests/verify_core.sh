@@ -13,7 +13,18 @@ CHECKER_BIN="${CHECKER_BIN:-./formal/.lake/build/bin/sidra-check}"
 export SIDRA_RUNTIME
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_formal_verify.XXXXXX")"
-trap 'rm -rf "$TMP_DIR"' EXIT
+SELF_HOSTED_PID=""
+cleanup() {
+    rc=$?
+    if [ -n "$SELF_HOSTED_PID" ]; then
+        kill "$SELF_HOSTED_PID" 2>/dev/null || true
+        wait "$SELF_HOSTED_PID" 2>/dev/null || true
+        SELF_HOSTED_PID=""
+    fi
+    rm -rf "$TMP_DIR"
+    exit "$rc"
+}
+trap cleanup EXIT
 
 # 0. Static anti-bypass guardrail: core/dump.sdr MUST NOT silently pre-filter escFnStackVars
 if grep -qE 'checkStackVarInCoreDump|onlyDirectCellOpsDump' src/core/dump.sdr; then
@@ -30,8 +41,14 @@ echo "PASS [anti_bypass_guardrails]: raw unfiltered stack-allocs & fail-closed i
 # in the background so it overlaps cleanly with Steps 1-10 on multi-core runners.
 SELF_HOSTED_LOG="$TMP_DIR/self_hosted_compiler.log"
 (
-    "$SIDRA_BIN" --src-root . --dump-core "$TMP_DIR/compiler.sdrcore" -e -o "$TMP_DIR/compiler.ll" src/sidra.sdr
-    "$CHECKER_BIN" "$TMP_DIR/compiler.sdrcore"
+    child=""
+    trap 'if [ -n "$child" ]; then kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi; exit 143' TERM INT
+    "$SIDRA_BIN" --src-root . --dump-core "$TMP_DIR/compiler.sdrcore" -e -o "$TMP_DIR/compiler.ll" src/sidra.sdr &
+    child=$!
+    wait "$child" || exit $?
+    "$CHECKER_BIN" "$TMP_DIR/compiler.sdrcore" &
+    child=$!
+    wait "$child" || exit $?
 ) >"$SELF_HOSTED_LOG" 2>&1 &
 SELF_HOSTED_PID=$!
 
@@ -942,9 +959,12 @@ echo "PASS [e2e_suite_translation_validation]: all $E2E_COUNT positive E2E langu
 
 # 11. Full Self-Hosting Compiler Translation Validation (started in background at top of script):
 #     Dump and mechanically verify the entire ~20,000-line self-hosted Sidra compiler (`src/sidra.sdr`)!
-if ! wait "$SELF_HOSTED_PID"; then
+sh_rc=0
+wait "$SELF_HOSTED_PID" || sh_rc=$?
+SELF_HOSTED_PID=""
+if [ "$sh_rc" -ne 0 ]; then
     cat "$SELF_HOSTED_LOG" >&2
-    exit 1
+    exit "$sh_rc"
 fi
 cat "$SELF_HOSTED_LOG"
 echo "PASS [self_hosted_compiler_verified]: entire src/sidra.sdr compiler verified by Lean 4 sidra-check"
