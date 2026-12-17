@@ -412,4 +412,122 @@ assert_eq "p1_3_ext_rel_target" "RUN:EXT_SHARED|" "$(collect_runs "$OUT")"
 OUT="$(cd "$PROJ5_EXT" && "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" ../shared/)"
 assert_eq "p1_3_ext_rel_dir" "RUN:EXT_SHARED|" "$(collect_runs "$OUT")"
 
+# ---------------------------------------------------------------------------
+# 6. R2 P1-1: Ancestor directory containment uses realpath absolute prefix
+#    (`../` and parent abs path include in-project + sibling, exclude outside)
+# ---------------------------------------------------------------------------
+R2_ANC_ROOT="$TMP_DIR/r2_anc"
+R2_TEAM="$R2_ANC_ROOT/team"
+R2_PKG="$R2_TEAM/pkg"
+mkdir -p "$R2_PKG/tests" "$R2_TEAM/shared" "$R2_ANC_ROOT/other"
+cat > "$R2_PKG/sidra.toml" << 'EOF'
+name = "r2_anc"
+version = "0.1.0"
+tests = ["tests/broken.sdr", "../shared/pass.sdr", "../../other/far.sdr"]
+EOF
+cat > "$R2_PKG/tests/broken.sdr" << 'EOF'
+def main( = @@@ BROKEN_ANC_INNER
+EOF
+cat > "$R2_TEAM/shared/pass.sdr" << 'EOF'
+def main(): Void = printLn("RUN:ANC_NEAR")
+EOF
+cat > "$R2_ANC_ROOT/other/far.sdr" << 'EOF'
+def main(): Void = printLn("RUN:ANC_FAR")
+EOF
+
+for anc_arg in "../" ".." "$R2_TEAM"; do
+    for jobs in 1 4; do
+        set +e
+        R2A_OUT="$(cd "$R2_PKG" && SIDRA_JOBS=$jobs "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" "$anc_arg" 2>&1)"
+        R2A_RC=$?
+        set -e
+        if [ "$R2A_RC" -eq 0 ]; then
+            echo "FAIL [r2_p1_1_anc_broken_${anc_arg}_j${jobs}]: expected failure on tests/broken.sdr, got rc=0 out=$R2A_OUT" >&2
+            exit 1
+        fi
+        PASS=$((PASS + 1))
+    done
+done
+echo "PASS [r2_p1_1_anc_detects_inner_broken]: ../, .., and parent abs path all catch tests/broken.sdr"
+
+cat > "$R2_PKG/tests/broken.sdr" << 'EOF'
+def main(): Void = printLn("RUN:ANC_INNER")
+EOF
+for jobs in 1 4; do
+    OUT="$(cd "$R2_PKG" && SIDRA_JOBS=$jobs "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" ../)"
+    assert_eq "r2_p1_1_anc_dotdot_slash_j${jobs}" "RUN:ANC_INNER|RUN:ANC_NEAR|" "$(collect_runs "$OUT")"
+    OUT="$(cd "$R2_PKG" && SIDRA_JOBS=$jobs "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" "$R2_TEAM")"
+    assert_eq "r2_p1_1_anc_abs_parent_j${jobs}" "RUN:ANC_INNER|RUN:ANC_NEAR|" "$(collect_runs "$OUT")"
+done
+
+# Single in-project test still matched by `sidra test ..`
+R2_ONLY="$R2_TEAM/only_inner"
+mkdir -p "$R2_ONLY/tests"
+cat > "$R2_ONLY/sidra.toml" << 'EOF'
+name = "r2_only_inner"
+version = "0.1.0"
+tests = ["tests/inner.sdr"]
+EOF
+cat > "$R2_ONLY/tests/inner.sdr" << 'EOF'
+def main(): Void = printLn("RUN:ONLY_INNER")
+EOF
+OUT="$(cd "$R2_ONLY" && "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" ..)"
+assert_eq "r2_p1_1_only_inner_dotdot" "RUN:ONLY_INNER|" "$(collect_runs "$OUT")"
+
+# ---------------------------------------------------------------------------
+# 7. R2 P1-2: OS realpath resolves symlinks before `..` and preserves CWD
+#    priority for directory symlinks (POSIX)
+# ---------------------------------------------------------------------------
+if [ "$IS_WIN" != "1" ]; then
+    R2_SYM="$TMP_DIR/r2_symlink"
+    mkdir -p "$R2_SYM/src" "$R2_SYM/tests/a/deep" "$R2_SYM/tests/b"
+    cat > "$R2_SYM/sidra.toml" << 'EOF'
+name = "r2_symlink"
+version = "0.1.0"
+tests = ["tests/one.sdr", "tests/a/one.sdr", "tests/b/two.sdr"]
+EOF
+    cat > "$R2_SYM/tests/one.sdr" << 'EOF'
+def main(): Void = printLn("RUN:SYM_ROOT_ONE")
+EOF
+    cat > "$R2_SYM/tests/a/one.sdr" << 'EOF'
+def main( = @@@ BROKEN_SYM_A_ONE
+EOF
+    cat > "$R2_SYM/tests/b/two.sdr" << 'EOF'
+def main(): Void = printLn("RUN:SYM_B_TWO")
+EOF
+    ln -s a/deep "$R2_SYM/tests/hop"
+    ln -s ../tests/a "$R2_SYM/src/tests"
+
+    for hop_arg in "./tests/hop/../one.sdr" "tests/hop/../one.sdr"; do
+        for jobs in 1 4; do
+            set +e
+            R2S_OUT="$(cd "$R2_SYM" && SIDRA_JOBS=$jobs "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" "$hop_arg" 2>&1)"
+            R2S_RC=$?
+            set -e
+            if [ "$R2S_RC" -eq 0 ]; then
+                echo "FAIL [r2_p1_2_hop_broken_${hop_arg}_j${jobs}]: expected failure on tests/a/one.sdr, got rc=0 out=$R2S_OUT" >&2
+                exit 1
+            fi
+            PASS=$((PASS + 1))
+        done
+    done
+    echo "PASS [r2_p1_2_hop_detects_real_target]: tests/hop/../one.sdr resolves to tests/a/one.sdr"
+
+    cat > "$R2_SYM/tests/a/one.sdr" << 'EOF'
+def main(): Void = printLn("RUN:SYM_A_ONE")
+EOF
+    for jobs in 1 4; do
+        OUT="$(cd "$R2_SYM" && SIDRA_JOBS=$jobs "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" ./tests/hop/../one.sdr)"
+        assert_eq "r2_p1_2_hop_dot_slash_j${jobs}" "RUN:SYM_A_ONE|" "$(collect_runs "$OUT")"
+        OUT="$(cd "$R2_SYM" && SIDRA_JOBS=$jobs "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" tests/hop/../one.sdr)"
+        assert_eq "r2_p1_2_hop_rel_j${jobs}" "RUN:SYM_A_ONE|" "$(collect_runs "$OUT")"
+        OUT="$(cd "$R2_SYM/src" && SIDRA_JOBS=$jobs "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" ./tests/)"
+        assert_eq "r2_p1_2_dir_sym_anchored_j${jobs}" "RUN:SYM_A_ONE|" "$(collect_runs "$OUT")"
+        OUT="$(cd "$R2_SYM/src" && SIDRA_JOBS=$jobs "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" tests/)"
+        assert_eq "r2_p1_2_dir_sym_cwd_priority_j${jobs}" "RUN:SYM_A_ONE|" "$(collect_runs "$OUT")"
+        OUT="$(cd "$R2_SYM/src" && SIDRA_JOBS=$jobs "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" tests)"
+        assert_eq "r2_p1_2_dir_sym_cwd_no_slash_j${jobs}" "RUN:SYM_A_ONE|" "$(collect_runs "$OUT")"
+    done
+fi
+
 echo "PASS [sidra_test_filter_args]: all $PASS test filter/target checks passed"
