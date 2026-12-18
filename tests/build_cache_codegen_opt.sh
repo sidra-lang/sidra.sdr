@@ -302,8 +302,8 @@ EOF
     "$PYTHON" - "$TMP_DIR/lt_gep.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
-assert re.search(r'^\s+call void @llvm\.lifetime\.start\.p0\(i64 \d+, ptr %', ir, re.M), "expected actual call to @llvm.lifetime.start.p0 in IR"
-assert re.search(r'^\s+call void @llvm\.lifetime\.end\.p0\(i64 \d+, ptr %', ir, re.M), "expected actual call to @llvm.lifetime.end.p0 in IR"
+assert re.search(r'^\s*call void @llvm\.lifetime\.start\.p0\(i64 \d+, ptr %', ir, re.M), "expected actual call to @llvm.lifetime.start.p0 in IR"
+assert re.search(r'^\s*call void @llvm\.lifetime\.end\.p0\(i64 \d+, ptr %', ir, re.M), "expected actual call to @llvm.lifetime.end.p0 in IR"
 assert "getelementptr i8, ptr " in ir, "expected raw ptrOffset/ptrRead/ptrWrite to emit non-inbounds getelementptr"
 assert "getelementptr inbounds " in ir, "expected normal GEP to emit getelementptr inbounds"
 PYEOF

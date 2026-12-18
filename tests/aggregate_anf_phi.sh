@@ -72,8 +72,8 @@ assert_eq anf_phi_optimized "$expected" "$("$TMP_DIR/run$EXE_EXT")"
 "$PYTHON" - <<'PY'
 import re
 ir = open("j1.ll").read()
-assert not re.search(r" = phi i8 (?:\[ 0, %[^\]]+ \], )+\[ 0, %[^\]]+ \]", ir), "redundant Void phi"
-assert any(" = phi i64 " in line and "[ 11," in line and "[ 22," in line
+assert not re.search(r"=\s*phi i8 (?:\[ 0, %[^\]]+ \], )+\[ 0, %[^\]]+ \]", ir), "redundant Void phi"
+assert any(re.search(r"=\s*phi i64 ", line) and "[ 11," in line and "[ 22," in line
            for line in ir.splitlines()), "missing distinct result merge"
 PY
 # A body-only edit should reuse the table module, then reverse the tag order.
