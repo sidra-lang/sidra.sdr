@@ -1,19 +1,33 @@
 // Bundle inputs and outputs are trees. Include membership, empty directories,
 // file identity (including ctime for permission changes), and binary content.
 // Never follow symlinks or read non-regular files as cache dependencies.
-use std.control.forEach
+use std.control.{forEach, any}
+use std.list.listLen
 use std.bytes.{bytesNew, bytesPushStr, bytesToString}
 use std.map.{Map, mapNew, mapContains, mapInsert}
-use std.str.{strStartsWith, strEndsWith, strIndexOfByte, strSplitChar, strContains}
+use std.str.{strStartsWith, strEndsWith, strIndexOfByte}
 use std.option.{Option, Some, None}
 use std.result.{Ok, Err}
-use std.path.{pathJoin, pathDirname}
-use sys.fs.{readDir, readFile, fileExists, isDir}
-use host_ffi.{hostLstatKind, hostFileIdentity}
+use std.path.pathJoin
+use sys.fs.{readDir, readFile, fileExists}
+use host_ffi.{hostLstatKind, hostLstatMeta, hostFileIdentity}
 use fast_hash.{fhNew, fhUpdateStr, fhUpdateInt, fhFinishHex, isBadLineField, statCachedFileHash128Binary}
 use ast.sortUniqueStrings
 
-pub def bundleTreeFingerprint(paths: List String, prefix: String): Option String = {
+pub def bundleTreeFingerprint(paths: List String, prefix: String): Option String =
+    treeFingerprint(paths, prefix, Nil)
+
+// Search roots can overlap and may contain arbitrary non-header files.
+// Include every name (even extensionless includes), with one shared budget.
+// Exclude only the independently verified output and the cache's own writes.
+pub def headerTreeFingerprint(roots: List String, excluded: List String): Option String =
+    treeFingerprint(sortUniqueStrings(roots), "", excluded)
+
+def treeFingerprint(paths: List String, prefix: String, excluded: List String): Option String = {
+    let bounded = match excluded { Nil -> false, _ -> true };
+    let seen: Map String Bool = mapNew();
+    let entries = cell 4096;
+    let bytesLeft = cell (128 * 1024 * 1024);
     let h = fhNew();
     let pending = cell paths;
     let running = cell true;
@@ -21,15 +35,23 @@ pub def bundleTreeFingerprint(paths: List String, prefix: String): Option String
     while (@running && @valid) {
         match @pending {
             Nil -> running <- false,
+            Cons(p, rest) if (bounded && (mapContains(seen, p) || any(excluded, x -> x == p))) -> pending <- rest,
             Cons(p, rest) -> {
                 pending <- rest;
                 let actual = if (prefix == "") p else pathJoin(prefix, p);
-                let kind = hostLstatKind(actual);
+                let (kind, size, _) = hostLstatMeta(actual);
+                if (bounded) {
+                    mapInsert(seen, p, true);
+                    entries <- @entries - 1;
+                    if (kind == 1) bytesLeft <- @bytesLeft - size
+                };
                 fhUpdateStr(h, p);
                 fhUpdateInt(h, kind);
-                if (kind == 2) {
+                if (bounded && (@entries < 0 || @bytesLeft < 0 || (kind == 1 && size < 0))) valid <- false
+                else if (kind == 2) {
                     match readDir(actual) {
                         Err(_) -> valid <- false,
+                        Ok(names) if (bounded && listLen(names) > @entries) -> valid <- false,
                         Ok(names) -> forEach(sortUniqueStrings(names), name ->
                             pending <- Cons(pathJoin(p, name), @pending)
                         ),
@@ -93,108 +115,4 @@ pub def appleLinkInputs(path: String): Option String = match readFile(path) {
         };
         if (@valid && @complete) Some(bytesToString(out)) else None
     },
-}
-
-// -MD only names selected files. -dI gives us Clang's expanded include
-// spellings and line markers, and -v supplies the effective search roots.
-// Record absent candidates with the same N records as the project loader.
-// Do not try to predict which header wins or parse C source ourselves.
-pub def recordHeaderProbes(
-    source: String, verbose: String, expanded: String,
-    seen: Map String Bool, out: std.bytes.Bytes
-): Bool = {
-    let dirs: Cell (List String) = cell Nil;
-    let frameworks: Cell (List String) = cell Nil;
-    let scanning = cell false;
-    let complete = cell false;
-    // -MD may list headers that were only probed (e.g. via __has_include).
-    // Inspect directives in actual user inputs, including the main file.
-    // Every depfile path still gets its file identity checked by the driver.
-    let tracked = (p: String) -> match readFile(p) {
-        Ok(text) -> !strContains(text, "__has_include") && !strContains(text, ".incbin"),
-        Err(_) -> false,
-    };
-    let valid = cell (tracked(source));
-    let probe = (path: String) -> {
-        if (!mapContains(seen, path)) {
-            mapInsert(seen, path, true);
-            if (isBadLineField(path)) valid <- false
-            else if (!fileExists(path)) bytesPushStr(out, "N\t" + path + "\n")
-            else if (isDir(path)) valid <- false
-        }
-    };
-    let ignored = "ignoring nonexistent directory \"";
-    let fw = " (framework directory)";
-    forEach(strSplitChar(verbose, '\n'), line -> {
-        if (line == "#include <...> search starts here:") scanning <- true
-        else if (@scanning && line == "End of search list.") {
-            scanning <- false;
-            complete <- true
-        } else if (@scanning) {
-            if (!strStartsWith(line, " /")) valid <- false
-            else if (strEndsWith(line, fw)) frameworks <- Cons(strSlice(line, 1, strLen(line) - strLen(fw)), @frameworks)
-            else dirs <- Cons(strSlice(line, 1, strLen(line)), @dirs)
-        } else if (strStartsWith(line, ignored) && strEndsWith(line, "\"")) {
-            probe(strSlice(line, strLen(ignored), strLen(line) - 1))
-        }
-    });
-    // Only enter/return markers (flags 1/2) change the physical include
-    // stack. A #line directive changes the diagnostic filename only.
-    let sourceDir = cell (pathDirname(source));
-    let parents: Cell (List String) = cell Nil;
-    let marker = " /* clang -E -dI */";
-    let i = cell 0;
-    let n = strLen(expanded);
-    while (@valid && @i < n) {
-        let end = match strIndexOfByte(expanded, 10, @i) { Some(e) -> e, None -> n };
-        if (strByteAt(expanded, @i) == 35) {
-            let line = strSlice(expanded, @i, end);
-            if (strStartsWith(line, "# ")) {
-                match strIndexOfByte(line, 34, 2) {
-                    Some(q) -> match strIndexOfByte(line, 34, q + 1) {
-                        Some(r) -> {
-                            let flags = strSlice(line, r + 1, strLen(line));
-                            if (strContains(line, "\\")) valid <- false
-                            else if (strStartsWith(flags, " 1")) {
-                                parents <- Cons(@sourceDir, @parents);
-                                let file = strSlice(line, q + 1, r);
-                                sourceDir <- pathDirname(file);
-                                // Clang marks system header entries with flag 3, even
-                                // for a versioned Xcode or a relocated SDK.
-                                if (!strStartsWith(flags, " 1 3") && file != "<built-in>" && file != "<command line>"
-                                    && !tracked(file)) valid <- false
-                            } else if (strStartsWith(flags, " 2")) match @parents {
-                                Cons(dir, rest) -> { sourceDir <- dir; parents <- rest },
-                                Nil -> valid <- false,
-                            }
-                        },
-                        None -> valid <- false,
-                    },
-                    None -> valid <- false,
-                }
-            } else if (strStartsWith(line, "#include") || strStartsWith(line, "#import ")) {
-                let stop = strLen(line) - strLen(marker) - 1;
-                match strIndexOfByte(line, 32, 0) {
-                    Some(k) if (k + 2 < stop && strEndsWith(line, marker)) -> {
-                        let name = strSlice(line, k + 2, stop);
-                        if (!strStartsWith(name, "/")) {
-                            if (strByteAt(line, k + 1) == 34) probe(pathJoin(@sourceDir, name));
-                            forEach(@dirs, d -> probe(pathJoin(d, name)));
-                            forEach(strIndexOfByte(name, 47, 0), j -> {
-                                let base = strSlice(name, 0, j) + ".framework/";
-                                let sub = strSlice(name, j + 1, strLen(name));
-                                forEach(@frameworks, d -> {
-                                    probe(pathJoin(d, base + "Headers/" + sub));
-                                    probe(pathJoin(d, base + "PrivateHeaders/" + sub))
-                                })
-                            })
-                        }
-                    },
-                    _ -> valid <- false,
-                }
-            }
-        };
-        i <- end + 1
-    };
-    @complete && @valid && n > 0 && match @parents { Nil -> true, _ -> false }
 }

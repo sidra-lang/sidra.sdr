@@ -33,8 +33,8 @@ use json.{stringify as jsonStringify, parse as jsonParse}
 use sys.env.{argCount, argAt, getEnv, hostOs, hostArch, exePath}
 use sys.fs.{readFile, writeFile, removeFile, removeDirAll, fileExists, mkdirAll, isDir, readDir, withMmap, Mmap, mmapLen, mmapByteAt, fileSize, renameFile}
 use sys.gc.{pin, unpin, setThresholds as gcSetThresholds}
-use host_ffi.{hostLstatKind, hostFileIdentity, hostFileMtimeMsOrNeg, hostTouchFile, writeFileAtomicQuiet, hostFlockOpen, hostFlockClose}
-use cache_store.bundle.{bundleTreeFingerprint, appleLinkInputs, recordHeaderProbes}
+use host_ffi.{hostRealpath, hostLstatKind, hostFileIdentity, hostFileMtimeMsOrNeg, hostTouchFile, writeFileAtomicQuiet, hostFlockOpen, hostFlockClose}
+use cache_store.bundle.{bundleTreeFingerprint, appleLinkInputs, headerTreeFingerprint}
 use cache_store.{
     shardedPath, shardedCguObjPath, compilerFingerprintForExe, compilerGenIdForFp,
     genCguDir, genProjDepsDir, genSdrbuildDir, genSdriDir, genSdrmetaDir, sharedNativeDir,
@@ -4834,11 +4834,16 @@ def emitNativeExecutableFromCoreProg(
 // A bundle receipt binds the complete tree produced by this invocation to
 // the existing source/negative-probe manifest. Named identities may depend
 // on keychain state, certificate selection and a timestamp service.
+data AppleReceipt {
+    key: String, path: String,
+    systemRoots: List String, excluded: List String,
+}
+
 def appleProjectKey(
     target: String, entry: String, root: PkgSpec, pkgs: List PkgSpec,
     tc: TargetCfg, ab: AppleBundleCfg, lay: AppleBundleLayout,
-    arch: String, opt: String, debug: Bool, single: Bool
-): Option String = {
+    arch: String, opt: String, debug: Bool, single: Bool, cache: String
+): Option AppleReceipt = {
     let sign = match ab.abCodesign { Some(s) -> s, None -> "-" };
     let sdk = if (lay.ablIsMacos) "macosx" else if (target == "ios-app") "iphoneos" else "iphonesimulator";
     let xcode = "/Applications/Xcode.app/Contents/Developer";
@@ -4853,7 +4858,7 @@ def appleProjectKey(
     if (tc.tcRspUnverified || isBadLineField(lay.ablBinPath)
         || (lay.ablIsMacos && cc != "/usr/bin/clang" && cc != "/usr/bin/cc")
         || (sign != "-" && sign != "" && sign != "none")
-        || !appleFlagsTracked(tc.tcCFlags, tc.tcLinkFlags)) None
+        || !appleFlagsTracked(tc.tcLinkFlags)) None
     else {
         let sdkPath = lookup(["--show-sdk-path"]);
         let clang = lookup(["--find", "clang"]);
@@ -4861,7 +4866,7 @@ def appleProjectKey(
             resolveCompilerBin("codesign"), resolveCompilerBin("cp"), resolveCompilerBin("xcrun"), cc,
             resolveCompilerBin("strip"), resolveCompilerBin("dsymutil")];
         let b = bytesNew();
-        pushLenStrList(b, ["apple-v1", target, arch, opt, entry, absPath(entry), absPath(lay.ablBundlePath),
+        pushLenStrList(b, ["apple-v2", target, arch, opt, entry, absPath(entry), absPath(lay.ablBundlePath),
             scriptCompilerFingerprint(lay.ablRtArchive), serializeProjGraphForKey(root, pkgs, tc),
             lay.ablCompilePrefix, lay.ablBundleId, lay.ablBundleName, lay.ablVersion, lay.ablMinOs, sign, @gContractMode]);
         forEach([lay.ablIsExt, ab.abLsuiElement, single, debug, @gStrip, tc.tcStrip, @gGcVerify, isFreestandingMode()],
@@ -4887,19 +4892,47 @@ def appleProjectKey(
             }))
         ));
         if (!@valid) None else match bundleTreeFingerprint(Cons(lay.ablRtArchive, listAppend(tc.tcRspDeps, @inputs)), "") {
-            Some(tree) -> { pushLenStr(b, tree); Some(fastHash128Hex(bytesToString(b))) },
+            Some(tree) -> {
+                // The macOS driver can use the CLT SDK alongside Xcode's clang.
+                let clt = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk";
+                let sdkDirs = if (lay.ablIsMacos && isDir(clt)) [absPath(clt), absPath(sdkPath)] else [absPath(sdkPath)];
+                let systemRoots = Cons(pathDirname(pathDirname(absPath(clang))), sdkDirs);
+                pushLenStrList(b, systemRoots);
+                pushLenStr(b, tree);
+                let key = fastHash128Hex(bytesToString(b));
+                let dir = genProjDepsDir(cache, activeGenId());
+                let path = shardedPath(dir, key, "p_" + strSlice(key, 0, 24) + ".deps");
+                Some(AppleReceipt { key, path, systemRoots, excluded: [
+                    absPath(lay.ablBundlePath), absPath(path), absPath(pathJoin(cache, "stat_v1.idx"))
+                ] })
+            },
             None -> None,
         }
     }
 }
 
 // Unknown driver flags can supply files, search paths, or additional commands.
-def appleFlagsTracked(cflags: List String, links: List String): Bool =
+def appleFlagsTracked(links: List String): Bool =
     all(["CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "LIBRARY_PATH",
          "CCC_OVERRIDE_OPTIONS", "DYLD_FRAMEWORK_PATH", "DYLD_LIBRARY_PATH"], k -> envOrEmpty(k) == "")
-    && all(cflags, f -> strStartsWith(f, "-O") || strStartsWith(f, "-march=") || strStartsWith(f, "-D")
-        || strStartsWith(f, "-Wno-") || f == "-fobjc-arc" || f == "-fno-objc-arc")
     && appleSystemLinks(links)
+
+// pkg has already expanded response files and resolved package-relative paths.
+def appleSearchFlags(flags: List String, add: String -> Bool): Bool = match flags {
+    Nil -> true,
+    Cons(f, rest) -> match findMap(["-iquote", "-isystem", "-I"], prefix ->
+        if (strStartsWith(f, prefix)) Some(strSlice(f, strLen(prefix), strLen(f))) else None
+    ) {
+        Some("") -> match rest {
+            Cons(dir, more) -> add(dir) && appleSearchFlags(more, add),
+            Nil -> false,
+        },
+        Some(dir) -> add(dir) && appleSearchFlags(rest, add),
+        None -> (strStartsWith(f, "-O") || strStartsWith(f, "-march=") || strStartsWith(f, "-D")
+            || strStartsWith(f, "-Wno-") || f == "-fobjc-arc" || f == "-fno-objc-arc")
+            && appleSearchFlags(rest, add),
+    },
+}
 
 def appleSystemLinks(flags: List String): Bool = match flags {
     Nil -> true,
@@ -4909,35 +4942,53 @@ def appleSystemLinks(flags: List String): Bool = match flags {
     _ -> false,
 }
 
-// Ask the actual compiler for each translation unit's includes, including
-// system headers. Validate selected headers and absent search candidates
-// on the warm path without rerunning the preprocessor.
-def appleNativeInputs(lay: AppleBundleLayout, tc: TargetCfg, opt: String, debug: Bool, work: String): Option String = {
+// Clang alone resolves the translation unit. A depfile validates selected
+// files, but only a snapshot of the search directories covers new names.
+def appleNativeInputs(lay: AppleBundleLayout, tc: TargetCfg, opt: String, debug: Bool, receipt: AppleReceipt): Option String = {
     let out = bytesNew();
     let seen: Map String Bool = mapNew();
-    let expanded = pathJoin(work, "includes.i");
-    let probes: Map String Bool = mapNew();
-    let ok = all(tc.tcCSources, src -> {
+    let dirs: Map String Bool = mapNew();
+    let systemPath = (p: String) -> any(receipt.systemRoots, d -> p == d || strStartsWith(p, d + "/"));
+    let addDir = (dir: String) -> {
+        if (!strStartsWith(dir, "/") || isBadLineField(dir)) false
+        else if (mapContains(seen, dir)) true
+        else {
+            mapInsert(seen, dir, true);
+            match hostLstatKind(dir) {
+                0 -> { bytesPushStr(out, "N\t" + dir + "\n"); true },
+                2 -> match hostRealpath(dir) {
+                    Some(real) if (!isBadLineField(real)) -> {
+                        // A search path can be retargeted while its old tree still exists.
+                        bytesPushStr(out, "R\t" + real + "\t" + dir + "\n");
+                        if (!systemPath(real)) mapInsert(dirs, real, true);
+                        true
+                    },
+                    _ -> false,
+                },
+                _ -> false,
+            }
+        }
+    };
+    let ok = appleSearchFlags(tc.tcCFlags, addDir)
+        && (!lay.ablIsMacos || addDir("/usr/local/include"))
+        && all(tc.tcCSources, src -> {
         let cmd = lay.ablCompilePrefix + (if (lay.ablIsExt) " -fapplication-extension" else "")
             + " " + optFlagForLevel(opt) + (if (debug) " -g" else "") + " -pthread"
-            + shellQuoteArgs(tc.tcCFlags) + " -Werror=date-time -v -E -dI -MD -MF - -MT sidra -o " + shellQuote(expanded) + " " + shellQuote(src);
-        match procRun(command("/bin/sh", ["-c", cmd])) {
+            + shellQuoteArgs(tc.tcCFlags) + " -Werror=date-time -E -MD -MF - -MT sidra -o /dev/null " + shellQuote(src);
+        addDir(pathDirname(src)) && match procRun(command("/bin/sh", ["-c", cmd])) {
             Ok(r) -> match r.status {
                 Exited(0) -> match parseMakeDepfile(r.stdout) {
                     Nil -> false,
-                    paths -> match readFile(expanded) {
-                        Err(_) -> false,
-                        Ok(text) -> recordHeaderProbes(src, r.stderr, text, probes, out),
-                    } && all(paths, path ->
+                    paths -> all(paths, path ->
                         if (mapContains(seen, path)) true
                         else if (isBadLineField(path)) false
-                        else match hostFileIdentity(path) {
-                            None -> false,
-                            Some(id) -> {
+                        else match (hostFileIdentity(path), hostRealpath(path)) {
+                            (Some(id), Some(real)) -> {
                                 mapInsert(seen, path, true);
                                 bytesPushStr(out, "I\t" + id + "\t" + path + "\n");
-                                true
+                                systemPath(real) || addDir(pathDirname(path))
                             },
+                            _ -> false,
                         }
                     ),
                 },
@@ -4946,18 +4997,25 @@ def appleNativeInputs(lay: AppleBundleLayout, tc: TargetCfg, opt: String, debug:
             Err(_) -> false,
         }
     });
-    if (ok) Some(bytesToString(out)) else None
+    let roots = sortUniqueStrings(vecToList(mapKeys(dirs)));
+    if (!ok) None else match roots {
+        Nil -> Some(bytesToString(out)),
+        _ -> match headerTreeFingerprint(roots, receipt.excluded) {
+            Some(h) -> Some(bytesToString(out) + "D\t" + h + "\t" + strJoin(roots, "\t") + "\n"),
+            None -> None,
+        },
+    }
 }
 
-def appleReceiptHit(path: String, key: String, lay: AppleBundleLayout): Bool =
-    match readFile(path) {
+def appleReceiptHit(receipt: AppleReceipt, lay: AppleBundleLayout): Bool =
+    match readFile(receipt.path) {
         Err(_) -> false,
         Ok(raw) -> match strIndexOfByte(raw, 10, 0) {
             Some(i) if (i == 32) -> {
                 let body = strSlice(raw, i + 1, strLen(raw));
                 match bundleTreeFingerprint([pathBasename(lay.ablBundlePath)], pathDirname(lay.ablBundlePath)) {
                     Some(tree) -> fastHash128Hex(tree + body) == strSlice(raw, 0, i)
-                        && verifyProjectDepsContent(body, key, lay.ablBinPath, Nil),
+                        && verifyProjectDepsContent(body, receipt.key, lay.ablBinPath, Nil, receipt.excluded),
                     None -> false,
                 }
             },
@@ -5036,7 +5094,7 @@ def emitAppleBundleFromCoreProg(
     ab: AppleBundleCfg,
     lay: AppleBundleLayout,
     snapshot: Cell (Option (String, String)),
-    record: Bool,
+    receipt: Option AppleReceipt,
     cacheDir: String,
     optLevel: String,
     optDebug: Bool,
@@ -5052,6 +5110,13 @@ def emitAppleBundleFromCoreProg(
             maybePrintCacheStats(cguCount, cguHit, cguMiss, 0, 0, optLevel);
             let parent = pathDirname(lay.ablBundlePath);
             if (parent != "") mkdirAll(parent)?;
+            let native = match receipt {
+                Some(rc) -> match mkdirAll(pathDirname(rc.path)) {
+                    Ok(()) -> appleNativeInputs(lay, tc, optLevel, optDebug, rc),
+                    Err(_) -> None,
+                },
+                None -> None,
+            };
             let tmp = procRun(command("/usr/bin/mktemp", ["-d", pathJoin(absPath(parent), ".sidra.XXXXXXXX")]))?;
             let work = trimAsciiSpaces(tmp.stdout);
             if (match tmp.status { Exited(0) -> false, _ -> true } || work == "" || !isDir(work)) Err("Could not stage Apple bundle")
@@ -5064,7 +5129,6 @@ def emitAppleBundleFromCoreProg(
                         ablContentsDir: underStage(lay.ablContentsDir) };
                     mkdirAll(pathDirname(staged.ablBinPath))?;
                     mkdirAll(staged.ablResDir)?;
-                    let native = if (record) appleNativeInputs(lay, tc, optLevel, optDebug, work) else None;
                     let info = match native { Some(_) -> pathJoin(work, "link.inputs"), None -> "" };
                     let _ = finalizeAppleBundle(staged, tc, ab, cguObjs, " " + optFlag, optDebug, info)?;
                     // Bind the receipt to this writer's own output before publication.
@@ -5582,17 +5646,10 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
         withMaybeBuildCacheReadLock(!noCache, effCache, () -> {
             if (!noCache) statCacheInit(effCache);
             let lay = prepareAppleBundleLayout(target, ab, pkgName, pkgVersion, outOpt, rtOpt)?;
-            let projectKey = () -> appleProjectKey(target, entryFile, rootSpec, extSpecs, tc, ab, lay, arch, effOpt, debugInfo, singleCgu);
+            let projectKey = () -> appleProjectKey(target, entryFile, rootSpec, extSpecs, tc, ab, lay, arch, effOpt, debugInfo, singleCgu, effCache);
             // Verified optimization must invoke the requested solver on every build.
             let receipt = if (noCache || @gVerifiedOpt || match dumpCoreOpt { None -> false, Some(_) -> true }) None
-                else match projectKey() {
-                    None -> None,
-                    Some(key) -> {
-                        ensureActiveBuildCacheGen(effCache);
-                        let dir = genProjDepsDir(effCache, activeGenId());
-                        Some((key, shardedPath(dir, key, "p_" + strSlice(key, 0, 24) + ".deps")))
-                    },
-                };
+                else { ensureActiveBuildCacheGen(effCache); projectKey() };
             let build = () -> {
                 let (lowered, _, _) = lowerWithPkgSpecsToOptCoreCached(
                     entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt,
@@ -5602,15 +5659,15 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
                 let snapshot: Cell (Option (String, String)) = cell None;
                 let dst = emitAppleBundleFromCoreProg(
                     target, lowered, arch, tc.tcExports, noMainFlag, tc.tcBootSymbol, singleCgu,
-                    tc, ab, lay, snapshot, match receipt { Some(_) -> true, None -> false }, effCache, effOpt, debugInfo, noCache
+                    tc, ab, lay, snapshot, receipt, effCache, effOpt, debugInfo, noCache
                 )?;
                 match receipt {
-                    Some((key, path)) if (projectKey() == Some(key)) ->
-                        match (@snapshot, projectDepsContent(key, lay.ablBinPath, tc, Nil, Nil)) {
+                    Some(rc) if (match projectKey() { Some(now) -> rc.key == now.key, None -> false }) ->
+                        match (@snapshot, projectDepsContent(rc.key, lay.ablBinPath, tc, Nil, Nil)) {
                             (Some((tree, nativeDeps)), Some(deps)) -> {
                                 let body = deps + nativeDeps;
-                                if (verifyProjectDepsContent(body, key, lay.ablBinPath, Nil))
-                                    writeFileAtomicQuiet(path, fastHash128Hex(tree + body) + "\n" + body)
+                                if (verifyProjectDepsContent(body, rc.key, lay.ablBinPath, Nil, rc.excluded))
+                                    writeFileAtomicQuiet(rc.path, fastHash128Hex(tree + body) + "\n" + body)
                             },
                             _ -> (),
                         },
@@ -5619,8 +5676,8 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
                 Ok(dst)
             };
             let res = match receipt {
-                Some((key, path)) if (appleReceiptHit(path, key, lay)) -> {
-                    lazyTouchCacheFile(path);
+                Some(rc) if (appleReceiptHit(rc, lay)) -> {
+                    lazyTouchCacheFile(rc.path);
                     if (envOrEmpty("SIDRA_CACHE_STATS") == "1") eprintLn("[sidra-cache] project_hit=1 target=" + target);
                     Ok(lay.ablBundlePath)
                 },
@@ -5799,10 +5856,10 @@ def verifyProjectDepsWithOutputs(
     expectedOutputPaths: List String
 ): Bool = match readFile(depsPath) {
     Err(_) -> false,
-    Ok(content) -> verifyProjectDepsContent(content, expectedProjKey, outBin, expectedOutputPaths),
+    Ok(content) -> verifyProjectDepsContent(content, expectedProjKey, outBin, expectedOutputPaths, Nil),
 }
 
-def verifyProjectDepsContent(content: String, expectedProjKey: String, outBin: String, expectedOutputPaths: List String): Bool = {
+def verifyProjectDepsContent(content: String, expectedProjKey: String, outBin: String, expectedOutputPaths: List String, excluded: List String): Bool = {
         let expectedStamp = formatProjectOutStamp(expectedProjKey, outBin);
         match strSplitChar(content, '\n') {
             Cons(firstLine, restLines) ->
@@ -5811,7 +5868,17 @@ def verifyProjectDepsContent(content: String, expectedProjKey: String, outBin: S
                     let seenOutputs: Map String Bool = mapNew();
                     let linesOk = all(restLines, line ->
                         if (strLen(line) == 0) true
-                        else if (strStartsWith(line, "I\t")) {
+                        else if (strStartsWith(line, "R\t")) {
+                            match strSplitChar(line, '\t') {
+                                Cons(_, Cons(real, Cons(dir, Nil))) -> hostLstatKind(dir) == 2 && hostRealpath(dir) == Some(real),
+                                _ -> false,
+                            }
+                        } else if (strStartsWith(line, "D\t")) {
+                            match (excluded, strSplitChar(line, '\t')) {
+                                (Cons(_, _), Cons(_, Cons(h, roots))) -> headerTreeFingerprint(roots, excluded) == Some(h),
+                                _ -> false,
+                            }
+                        } else if (strStartsWith(line, "I\t")) {
                             match strIndexOfByte(line, 9, 2) {
                                 Some(j) -> hostFileIdentity(strSlice(line, j + 1, strLen(line))) == Some(strSlice(line, 2, j)),
                                 None -> false,

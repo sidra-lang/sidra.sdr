@@ -228,16 +228,103 @@ try:
     (root / "helper.c").write_text('#include <stdio.h>\nlong long myDigits(void) { return 6; }\n')
     run(*probe)
     run(*probe, hit=True)
-    (nested / "outer.h").write_text('#if __has_include("opt.h")\n#endif\n')
-    (root / "helper.c").write_text('#include "nested/outer.h"\nlong long myDigits(void) { return 6; }\n')
+    # Diagnostic system-header status propagates through quoted includes.
+    # Optional lookups must still observe changes to the local directory.
+    (root / "helper.c").write_text('#include "nested/vendor.h"\nlong long myDigits(void) {return VALUE;}\n')
+    (nested / "vendor.h").write_text('#pragma clang system_header\n#include "impl.h"\n')
+    (nested / "impl.h").write_text(
+        '#if __has_include("config.h")\n#include "config.h"\n#else\n#define VALUE 6\n#endif\n')
     run(*probe)
+    run(*probe, jobs=1, hit=True)
+    assert subprocess.run([exe]).returncode == 6
+    config = nested / "config.h"
+    config.write_text("#define VALUE 37\n")
     run(*probe)
+    assert subprocess.run([exe]).returncode == 37
+    run(*probe, jobs=1, hit=True)
+    run(*probe, "--no-cache")
+    assert subprocess.run([exe]).returncode == 37
+    config.unlink()
+    run(*probe)
+    assert subprocess.run([exe]).returncode == 6
+    run(*probe, hit=True)
 finally:
     if saved_sdk is None:
         del os.environ["SDKROOT"]
     else:
         os.environ["SDKROOT"] = saved_sdk
 print("PASS [bundle_system_headers]")
+
+# Keep these directories outside the source tree so that only a recorded
+# search root or a depfile-discovered header can make the changes visible.
+external = root.parent / "outside"
+deep = external / "detail"
+deep.mkdir(parents=True)
+helper = root / "helper.c"
+helper.write_text('#if __has_include("detail/settings")\n#include "detail/settings"\n'
+                  '#else\n#define VALUE 6\n#endif\nlong long myDigits(void) {return VALUE;}\n')
+original = manifest.read_text()
+settings = deep / "settings"
+for flags in ('"-I", "../outside"', '"-iquote../outside"', '"-isystem", "../outside"'):
+    manifest.write_text(original + f'c_flags = [{flags}]\n')
+    run(*probe)
+    run(*probe, hit=True)
+    settings.write_text("#define VALUE 37\n")
+    run(*probe)
+    assert subprocess.run([exe]).returncode == 37
+    run(*probe, jobs=1, hit=True)
+    stamp = settings.stat()
+    settings.write_text("#define VALUE 38\n")
+    os.utime(settings, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    run(*probe)
+    assert subprocess.run([exe]).returncode == 38
+    other = settings.rename(deep / "other")
+    run(*probe)
+    assert subprocess.run([exe]).returncode == 6
+    run(*probe, hit=True)
+    other.unlink()
+    run(*probe)
+
+# Changing a parent alias can leave every previously hashed file intact.
+alternate = root.parent / "alternate"
+(alternate / "detail").mkdir(parents=True)
+(alternate / "detail" / "settings").write_text("#define VALUE 35\n")
+alias = root.parent / "alias"
+alias.symlink_to(external)
+manifest.write_text(original + 'c_flags = ["-I../alias/detail"]\n')
+helper.write_text(helper.read_text().replace("detail/settings", "settings"))
+run(*probe)
+run(*probe, hit=True)
+assert subprocess.run([exe]).returncode == 6
+alias.unlink()
+alias.symlink_to(alternate)
+run(*probe)
+assert subprocess.run([exe]).returncode == 35
+alias.unlink()
+
+manifest.write_text(original)
+helper.write_text('#include "../outside/vendor.h"\nlong long myDigits(void) {return VALUE;}\n')
+(external / "vendor.h").write_text('#pragma clang system_header\n#include "detail/impl.h"\n')
+(deep / "impl.h").write_bytes((nested / "impl.h").read_bytes())
+run(*probe)
+run(*probe, hit=True)
+(deep / "config.h").write_text("#define VALUE 41\n")
+run(*probe)
+assert subprocess.run([exe]).returncode == 41
+run(*probe, hit=True)
+
+# A link or a tree above the snapshot budget must disable whole-bundle reuse.
+settings.symlink_to(deep / "config.h")
+run(*probe)
+run(*probe)
+settings.unlink()
+with settings.open("wb") as f:
+    f.truncate(129 * 1024 * 1024)
+run(*probe)
+run(*probe)
+settings.unlink()
+helper.write_text("long long myDigits(void) {return 6;}\n")
+print("PASS [bundle_header_snapshot]")
 
 # --verified-opt must solve on every build even with the same solver path.
 main.write_text("""verified def reqDiv(x: Int, d: Int): Int
