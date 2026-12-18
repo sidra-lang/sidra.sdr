@@ -41,7 +41,7 @@ use core.ir.{
     ContractErase, ContractCheck, ContractKeep,
     KCtx, typeHeadName, adtHeadAndArgs, extractTypeArgs, unrollEffRowCore, mkContractCheckTerm, mkDecreasesCheckTerm, isSimpleTerm, isUnitLitTerm
 }
-use core.effects.arm.{ArmClass, AcL1, AcL2, classifyAndRewriteEffectArm, findEscapingLoopCtrl}
+use core.effects.arm.{ArmClass, AcL1, AcL2, AcL3, classifyAndRewriteEffectArm, findEscapingLoopCtrl, buildL3OpHandlerForm}
 
 pub def kUnique(ctx: KCtx): Int = {
     let n = @ctx.kCount + 1;
@@ -2585,9 +2585,10 @@ acc <- TaggedTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) 
             let slotVarName = ".eff_slot_" + intToStr(kUnique(ctx));
             let (handledList, _) = unrollEffRowCore(handledRow);
 
-            // Pass A: classify & rewrite every effect arm (determines Layer 1 vs Layer 2 per effect)
+            // Pass A: classify & rewrite every effect arm (determines Layer 1 vs Layer 2 vs Layer 3)
             let handlerHasL2 = cell false;
-            let effSpecsRev: Cell (List (String, Type, Bool, List (List Type, Type, List (EffectArm, Form)))) = cell Nil;
+            let handlerHasL3 = cell false;
+            let effSpecsRev: Cell (List (String, Type, Bool, List (List Type, Type, List (EffectArm, ArmClass)))) = cell Nil;
             forEach(handledList, entry -> {
                 let (effId, effTargs) = entry;
                 let effAtomTy = composeTypes(Cons(TyCon(effId), effTargs));
@@ -2596,23 +2597,27 @@ acc <- TaggedTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) 
                     Some(einfo) -> {
                         let sub = buildPairMap(einfo.eiTypeParams, effTargs);
                         let effHasL2 = cell false;
-                        let opSpecsRev: Cell (List (List Type, Type, List (EffectArm, Form))) = cell Nil;
+                        let opSpecsRev: Cell (List (List Type, Type, List (EffectArm, ArmClass))) = cell Nil;
                         forEach(einfo.eiOps, (opInfo: EffectOpInfo) -> {
                             let instParamTys = listMap(opInfo.eoiParamTys, t -> applyExplicitSubst(t, sub));
                             let instRetTy = applyExplicitSubst(opInfo.eoiRetTy, sub);
                             let isNeverOp = typesEqual(opInfo.eoiRetTy, TyCon("Never"));
                             if (isNeverOp) effHasL2 <- true;
                             let opArms = listFilter(effArms, (ea: EffectArm) -> ea.eaEffName == effId && ea.eaOpName == opInfo.eoiName);
-                            let rwRev: Cell (List (EffectArm, Form)) = cell Nil;
+                            let rwRev: Cell (List (EffectArm, ArmClass)) = cell Nil;
                             forEach(opArms, (ea: EffectArm) ->
                                 match classifyAndRewriteEffectArm(
                                     ea, instRetTy, matchResTy, outerEff, panicShadowed, isNeverOp,
                                     slotVarName, pidVarName, slotTy
                                 ) {
-                                    Ok(AcL1(sf)) -> rwRev <- Cons((ea, sf), @rwRev),
+                                    Ok(AcL1(sf)) -> rwRev <- Cons((ea, AcL1(sf)), @rwRev),
                                     Ok(AcL2(rf)) -> {
                                         effHasL2 <- true;
-                                        rwRev <- Cons((ea, rf), @rwRev)
+                                        rwRev <- Cons((ea, AcL2(rf)), @rwRev)
+                                    },
+                                    Ok(AcL3) -> {
+                                        handlerHasL3 <- true;
+                                        rwRev <- Cons((ea, AcL3), @rwRev)
                                     },
                                     Err(emsg) -> match @ctx.kErr {
                                         None -> ctx.kErr <- Some(emsg),
@@ -2628,8 +2633,154 @@ acc <- TaggedTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) 
                 }
             });
 
+            let isL3 = @handlerHasL3;
+            let isL2 = !isL3 && @handlerHasL2;
+            let isSimpleArm = (ea: EffectArm) ->
+                (match ea.eaGuard { None -> true, Some(_) -> false })
+                && all(ea.eaArgPats, p -> match p { PatVar(_, _) -> true, PatWild -> true, _ -> false });
+            let lowerL12OpBody = (instParamTys: List Type, instRetTy: Type, rwForms: List (EffectArm, Form)) -> match rwForms {
+                Cons((ea0, body0), Nil) if (isSimpleArm(ea0)) -> {
+                    let pDeclsRev: Cell (List VarDecl) = cell Nil;
+                    let wi = cell 0;
+                    forEachZip(ea0.eaArgPats, instParamTys, (pat, pty) -> {
+                        let i = @wi;
+                        wi <- i + 1;
+                        let pnm = match pat {
+                            PatVar(vn, _) -> vn,
+                            _ -> "$ea_w" + intToStr(i),
+                        };
+                        pDeclsRev <- Cons(VarDecl { vname: pnm, vscm: ScmMono(pty) }, @pDeclsRev)
+                    });
+                    (listRev(@pDeclsRev), body0, ea0.eaPos)
+                },
+                _ -> {
+                    let pDeclsRev: Cell (List VarDecl) = cell Nil;
+                    let pVarsRev: Cell (List Form) = cell Nil;
+                    let pi = cell 0;
+                    forEach(instParamTys, pty -> {
+                        let i = @pi;
+                        pi <- i + 1;
+                        let pnm = "$ea_p" + intToStr(i);
+                        pDeclsRev <- Cons(VarDecl { vname: pnm, vscm: ScmMono(pty) }, @pDeclsRev);
+                        pVarsRev <- Cons(Form { pos: form.pos, ty: ScmMono(pty), annot: None, node: ExVar(pnm) }, @pVarsRev)
+                    });
+                    let synthPs = listRev(@pDeclsRev);
+                    let synthVars = listRev(@pVarsRev);
+                    let matchScrut = match synthVars {
+                        Nil -> Form { pos: form.pos, ty: ScmMono(TyVoid), annot: None, node: ExLit(LitUnit) },
+                        Cons(v0, Nil) -> v0,
+                        vs -> Form { pos: form.pos, ty: ScmMono(TyTuple(instParamTys)), annot: None, node: ExTuple(vs) },
+                    };
+                    let mArms = listMap(rwForms, pair -> {
+                        let (ea, sbody) = pair;
+                        let mpat = match ea.eaArgPats {
+                            Nil -> PatWild,
+                            Cons(p0, Nil) -> p0,
+                            ps -> PatTuple(ps),
+                        };
+                        MatchArm { pat: mpat, guard: ea.eaGuard, body: sbody }
+                    });
+                    let mForm = Form { pos: form.pos, ty: ScmMono(instRetTy), annot: None, node: ExMatch(matchScrut, mArms) };
+                    (synthPs, mForm, form.pos)
+                },
+            };
+
+            if (isL3) {
+                let evTermsRev: Cell (List TaggedTerm) = cell Nil;
+                let handledAtomTysRev: Cell (List Type) = cell Nil;
+                forEach(listRev(@effSpecsRev), espec -> {
+                    let (effId, effAtomTy, _, opSpecs) = espec;
+                    handledAtomTysRev <- Cons(effAtomTy, @handledAtomTysRev);
+                    let opTermsRev: Cell (List TaggedTerm) = cell Nil;
+                    let opTermTysRev: Cell (List Type) = cell Nil;
+                    forEach(opSpecs, ospec -> {
+                        let (instParamTys, instRetTy, rwArms) = ospec;
+                        let allL1 = all(rwArms, pair -> match pair { (_, AcL1(_)) -> true, _ -> false });
+                        if (allL1) {
+                            let rwForms = listMap(rwArms, pair -> {
+                                let (ea, cls) = pair;
+                                let sf = match cls { AcL1(f) -> f, _ -> ea.eaBody };
+                                (ea, sf)
+                            });
+                            let opFnTy = TyArr(TyVoid, outerEff, instParamTys, instRetTy);
+                            let (lamParams, lamBodyForm, lamPos) = lowerL12OpBody(instParamTys, instRetTy, rwForms);
+                            let opClsId = makeClsName(ctx, "eff_op");
+                            let (lps, fvs, lbd) = transLambda(ctx, lamParams, lamBodyForm, true);
+                            let (cName, cFvs) = defineFn(ctx, opClsId, lamPos, ScmMono(opFnTy), lps, fvs, lbd);
+                            let opClsTm = TaggedTerm {
+                                tspan: lamPos, tscm: ScmMono(opFnTy),
+                                tnode: mkClosureRefNode(ctx, lamPos, ScmMono(opFnTy), cName, cFvs),
+                            };
+                            let wrapScm = ScmMono(TyArr(TyVoid, TyVoid, [opFnTy], opFnTy));
+                            let wrapTm = TaggedTerm {
+                                tspan: lamPos, tscm: ScmMono(opFnTy),
+                                tnode: TmApplyDir(VarDecl { vname: "$eff$l3_op_l1", vscm: wrapScm }, [opClsTm]),
+                            };
+                            opTermsRev <- Cons(wrapTm, @opTermsRev);
+                            opTermTysRev <- Cons(opFnTy, @opTermTysRev)
+                        } else {
+                            let kParamName = "$ea_k_" + intToStr(kUnique(ctx));
+                            let iresName = "$ea_ires_" + intToStr(kUnique(ctx));
+                            let kTy = TyComp(TyComp(TyComp(TyCon("Resume"), instRetTy), matchResTy), outerEff);
+                            let opHandlerTy = TyArr(TyVoid, outerEff, listAppend(instParamTys, [kTy]), matchResTy);
+                            let (lamParams, lamBodyForm) = buildL3OpHandlerForm(
+                                form.pos, instParamTys, instRetTy, matchResTy, outerEff, rwArms, kParamName, iresName
+                            );
+                            let opClsId = makeClsName(ctx, "eff_op_l3");
+                            let (lps, fvs, lbd) = transLambda(ctx, lamParams, lamBodyForm, true);
+                            let (cName, cFvs) = defineFn(ctx, opClsId, form.pos, ScmMono(opHandlerTy), lps, fvs, lbd);
+                            let opClsTm = TaggedTerm {
+                                tspan: form.pos, tscm: ScmMono(opHandlerTy),
+                                tnode: mkClosureRefNode(ctx, form.pos, ScmMono(opHandlerTy), cName, cFvs),
+                            };
+                            let wrapScm = ScmMono(TyArr(TyVoid, TyVoid, [opHandlerTy], opHandlerTy));
+                            let wrapTm = TaggedTerm {
+                                tspan: form.pos, tscm: ScmMono(opHandlerTy),
+                                tnode: TmApplyDir(VarDecl { vname: "$eff$l3_op_suspend", vscm: wrapScm }, [opClsTm]),
+                            };
+                            opTermsRev <- Cons(wrapTm, @opTermsRev);
+                            opTermTysRev <- Cons(opHandlerTy, @opTermTysRev)
+                        }
+                    });
+                    let mkScm = ScmMono(TyArr(TyVoid, outerEff, listRev(@opTermTysRev), effAtomTy));
+                    let evTm = TaggedTerm {
+                        tspan: form.pos, tscm: ScmMono(effAtomTy),
+                        tnode: TmApplyDir(VarDecl { vname: "$eff$mk_l3$" + effId, vscm: mkScm }, listRev(@opTermsRev)),
+                    };
+                    evTermsRev <- Cons(evTm, @evTermsRev)
+                });
+                let scrutThunkTy = TyArr(TyVoid, innerEff, Nil, scrutTy);
+                let sClsId = makeClsName(ctx, "eff_scrut");
+                let (slps, sfvs, slbd) = transLambda(ctx, Nil, scrut, true);
+                let (scName, scFvs) = defineFn(ctx, sClsId, scrut.pos, ScmMono(scrutThunkTy), slps, sfvs, slbd);
+                let scrutThunkTm = TaggedTerm {
+                    tspan: scrut.pos, tscm: ScmMono(scrutThunkTy),
+                    tnode: mkClosureRefNode(ctx, scrut.pos, ScmMono(scrutThunkTy), scName, scFvs),
+                };
+                let valParamName = ".eff_val_" + intToStr(kUnique(ctx));
+                let valParamVar = Form { pos: form.pos, ty: ScmMono(scrutTy), annot: None, node: ExVar(valParamName) };
+                let valBodyForm = match valArms {
+                    Nil -> valParamVar,
+                    _ -> Form { pos: form.pos, ty: tform, annot: None, node: ExMatch(valParamVar, valArms) },
+                };
+                let valHandlerTy = TyArr(TyVoid, outerEff, [scrutTy], matchResTy);
+                let vClsId = makeClsName(ctx, "eff_val_l3");
+                let (vlps, vfvs, vlbd) = transLambda(ctx, [VarDecl { vname: valParamName, vscm: ScmMono(scrutTy) }], valBodyForm, true);
+                let (vcName, vcFvs) = defineFn(ctx, vClsId, form.pos, ScmMono(valHandlerTy), vlps, vfvs, vlbd);
+                let valHandlerTm = TaggedTerm {
+                    tspan: form.pos, tscm: ScmMono(valHandlerTy),
+                    tnode: mkClosureRefNode(ctx, form.pos, ScmMono(valHandlerTy), vcName, vcFvs),
+                };
+                let handleL3Scm = ScmMono(TyArr(TyVoid, outerEff, Cons(scrutThunkTy, Cons(valHandlerTy, listRev(@handledAtomTysRev))), matchResTy));
+                TaggedTerm {
+                    tspan: form.pos, tscm: tform,
+                    tnode: TmApplyDir(
+                        VarDecl { vname: "$eff$handle_l3", vscm: handleL3Scm },
+                        Cons(scrutThunkTm, Cons(valHandlerTm, listRev(@evTermsRev)))
+                    ),
+                }
+            } else {
             // Pass B: lower op closures (binding `.eff_pid_*` & `.eff_slot_*` when Layer 2 is active)
-            let isL2 = @handlerHasL2;
             let savedEnv = @ctx.kLocalEnv;
             let savedDirect = @ctx.kLocalDirect;
             let savedPoly = @ctx.kPolyLifted;
@@ -2653,55 +2804,12 @@ acc <- TaggedTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) 
                     let (instParamTys, instRetTy, rwArms) = ospec;
                     let opFnTy = TyArr(TyVoid, outerEff, instParamTys, instRetTy);
                     opFnTysRev <- Cons(opFnTy, @opFnTysRev);
-                    let isSimpleArm = (ea: EffectArm) ->
-                        (match ea.eaGuard { None -> true, Some(_) -> false })
-                        && all(ea.eaArgPats, p -> match p { PatVar(_, _) -> true, PatWild -> true, _ -> false });
-                    let (lamParams, lamBodyForm, lamPos) = match rwArms {
-                        Cons((ea0, body0), Nil) if (isSimpleArm(ea0)) -> {
-                            let pDeclsRev: Cell (List VarDecl) = cell Nil;
-                            let wi = cell 0;
-                            forEachZip(ea0.eaArgPats, instParamTys, (pat, pty) -> {
-                                let i = @wi;
-                                wi <- i + 1;
-                                let pnm = match pat {
-                                    PatVar(vn, _) -> vn,
-                                    _ -> "$ea_w" + intToStr(i),
-                                };
-                                pDeclsRev <- Cons(VarDecl { vname: pnm, vscm: ScmMono(pty) }, @pDeclsRev)
-                            });
-                            (listRev(@pDeclsRev), body0, ea0.eaPos)
-                        },
-                        _ -> {
-                            let pDeclsRev: Cell (List VarDecl) = cell Nil;
-                            let pVarsRev: Cell (List Form) = cell Nil;
-                            let pi = cell 0;
-                            forEach(instParamTys, pty -> {
-                                let i = @pi;
-                                pi <- i + 1;
-                                let pnm = "$ea_p" + intToStr(i);
-                                pDeclsRev <- Cons(VarDecl { vname: pnm, vscm: ScmMono(pty) }, @pDeclsRev);
-                                pVarsRev <- Cons(Form { pos: form.pos, ty: ScmMono(pty), annot: None, node: ExVar(pnm) }, @pVarsRev)
-                            });
-                            let synthPs = listRev(@pDeclsRev);
-                            let synthVars = listRev(@pVarsRev);
-                            let matchScrut = match synthVars {
-                                Nil -> Form { pos: form.pos, ty: ScmMono(TyVoid), annot: None, node: ExLit(LitUnit) },
-                                Cons(v0, Nil) -> v0,
-                                vs -> Form { pos: form.pos, ty: ScmMono(TyTuple(instParamTys)), annot: None, node: ExTuple(vs) },
-                            };
-                            let mArms = listMap(rwArms, pair -> {
-                                let (ea, sbody) = pair;
-                                let mpat = match ea.eaArgPats {
-                                    Nil -> PatWild,
-                                    Cons(p0, Nil) -> p0,
-                                    ps -> PatTuple(ps),
-                                };
-                                MatchArm { pat: mpat, guard: ea.eaGuard, body: sbody }
-                            });
-                            let mForm = Form { pos: form.pos, ty: ScmMono(instRetTy), annot: None, node: ExMatch(matchScrut, mArms) };
-                            (synthPs, mForm, form.pos)
-                        },
-                    };
+                    let rwForms = listMap(rwArms, pair -> {
+                        let (ea, cls) = pair;
+                        let bodyF = match cls { AcL1(sf) -> sf, AcL2(rf) -> rf, AcL3 -> ea.eaBody };
+                        (ea, bodyF)
+                    });
+                    let (lamParams, lamBodyForm, lamPos) = lowerL12OpBody(instParamTys, instRetTy, rwForms);
                     let opClsId = makeClsName(ctx, "eff_op");
                     let (lps, fvs, lbd) = transLambda(ctx, lamParams, lamBodyForm, true);
                     let (cName, cFvs) = defineFn(ctx, opClsId, lamPos, ScmMono(opFnTy), lps, fvs, lbd);
@@ -2804,6 +2912,7 @@ acc <- TaggedTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) 
                         }
                     ),
                 }
+            }
             }
         },
 

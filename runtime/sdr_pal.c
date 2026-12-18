@@ -1454,6 +1454,15 @@ void sdr_fiber_ctx_destroy(void *ctx_raw)
 #endif
 }
 
+void sdr_fiber_ctx_copy_meta(void *dst_raw, const void *src_raw)
+{
+    sdr_fiber_ctx_t *dst = (sdr_fiber_ctx_t *)dst_raw;
+    const sdr_fiber_ctx_t *src = (const sdr_fiber_ctx_t *)src_raw;
+    dst->stack_bottom = src->stack_bottom;
+    dst->stack_size = src->stack_size;
+    dst->tsan_fiber = src->tsan_fiber;
+}
+
 SDR_NO_SANITIZE_STACK void sdr_fiber_switch(void *from_raw, void *to_raw, int32_t from_exiting)
 {
     sdr_fiber_ctx_t *from = (sdr_fiber_ctx_t *)from_raw;

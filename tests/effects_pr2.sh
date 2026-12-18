@@ -72,6 +72,23 @@ run_all_5_modes() {
     fi
 }
 
+run_native_only() {
+    prefix="$1"
+    src="$2"
+    expected="$3"
+
+    out="$("$ABS_SIDRA_BIN" eval --no-project --no-cache - < "$src")"
+    assert_eq "${prefix}_eval" "$expected" "$out"
+
+    "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$src" -o "$TMP_DIR/${prefix}_o2$EXE_EXT"
+    out="$("$TMP_DIR/${prefix}_o2$EXE_EXT")"
+    assert_eq "${prefix}_native_o2" "$expected" "$out"
+
+    "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" --dev "$src" -o "$TMP_DIR/${prefix}_dev$EXE_EXT"
+    out="$("$TMP_DIR/${prefix}_dev$EXE_EXT")"
+    assert_eq "${prefix}_native_dev" "$expected" "$out"
+}
+
 # ============================================================================
 # 1. Core Layer 2 Parity: Fail/Never, Conditional Resume/Abort, Nested Bubbling,
 #    Re-Entrant PromptDepth, HOF Callback, Defer LIFO & Loops
@@ -463,28 +480,28 @@ EOF
 expect_err_cmd "t04b_never_k" "check" "$TMP_DIR/t04b_never_k.sdr" "error\[effect\].*Never.*, k"
 
 cat > "$TMP_DIR/t04c_l3_nontail.sdr" << 'EOF'
+use std.str.intToStr
 effect Ask { def ask(): Int }
-def main(): Int = match Ask.ask() { effect Ask.ask() -> 1 + resume(2) }
+def main(): Void = printLn(intToStr(match Ask.ask() { effect Ask.ask() -> 1 + resume(2) }))
 EOF
-expect_err_cmd "t04c_l3_nontail" "build" "$TMP_DIR/t04c_l3_nontail.sdr" "error\[unsupported\].*Layer 3"
-
-cat > "$TMP_DIR/t04d_l3_multi_resume.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def main(): Int = match Ask.ask() { effect Ask.ask() -> { let _ = resume(1); resume(2) } }
-EOF
-expect_err_cmd "t04d_l3_multi_resume" "build" "$TMP_DIR/t04d_l3_multi_resume.sdr" "error\[unsupported\].*Layer 3"
+run_native_only "t04c_l3_nontail_native" "$TMP_DIR/t04c_l3_nontail.sdr" "3"
 
 cat > "$TMP_DIR/t04e_l3_defer_resume.sdr" << 'EOF'
 effect Ask { def ask(): Int }
-def main(): Int = match Ask.ask() { effect Ask.ask() -> { defer { () }; resume(1) } }
+def main(): Void = {
+    let _ = match ({ printLn("s"); Ask.ask() }) { effect Ask.ask() -> { defer { printLn("d") }; resume(1) } };
+    ()
+}
 EOF
-expect_err_cmd "t04e_l3_defer_resume" "build" "$TMP_DIR/t04e_l3_defer_resume.sdr" "error\[unsupported\].*Layer 3"
+run_native_only "t04e_l3_defer_resume_native" "$TMP_DIR/t04e_l3_defer_resume.sdr" "s
+d"
 
 cat > "$TMP_DIR/t04f_l3_explicit_k.sdr" << 'EOF'
+use std.str.intToStr
 effect Yield { def yield(x: Int): Void }
-def main(): Int = match { Yield.yield(1); 0 } { effect Yield.yield(_), k -> resume(k, ()) }
+def main(): Void = printLn(intToStr(match { Yield.yield(1); 7 } { effect Yield.yield(_), k -> resume(k, ()) }))
 EOF
-expect_err_cmd "t04f_l3_explicit_k" "build" "$TMP_DIR/t04f_l3_explicit_k.sdr" "error\[unsupported\].*Layer 3"
+run_native_only "t04f_l3_explicit_k_native" "$TMP_DIR/t04f_l3_explicit_k.sdr" "7"
 
 cat > "$TMP_DIR/t04g_escape_break.sdr" << 'EOF'
 effect Fail { def fail(): Never }
@@ -847,8 +864,9 @@ def main(): Void = {
 EOF
 run_all_5_modes "t11_nested_mixed" "$TMP_DIR/t11_nested_mixed.sdr" "111/7||111/7||ok:111|I;O;/aborted|I;O;A;"
 
-# P1-3 negative: nested handler with inner Layer 3 non-tail resume must still be rejected
+# P1-3: nested handler with inner Layer 3 non-tail resume now executes on native (PR 3)
 cat > "$TMP_DIR/t11_nested_inner_l3.sdr" << 'EOF'
+use std.str.intToStr
 effect Outer { def ask(x: Int): Int }
 effect Inner { def get(y: Int): Int }
 def main(): Void = {
@@ -859,10 +877,9 @@ def main(): Void = {
             effect Inner.get(y) -> if (y < 0) 7 else 1 + resume(y),
         },
     };
-    let _ = r;
-    ()
+    printLn(intToStr(r))
 }
 EOF
-expect_err_cmd "t11_nested_inner_l3_rejected" "build" "$TMP_DIR/t11_nested_inner_l3.sdr" "error\[unsupported\]"
+run_native_only "t11_nested_inner_l3_native" "$TMP_DIR/t11_nested_inner_l3.sdr" "112"
 
 echo "All $PASS PR 2 Algebraic Effects tests passed!"

@@ -27387,7 +27387,7 @@ int main(void) {
     void *pg = calloc(1, sizeof(gc_page_t));
     void *ch = calloc(1, sizeof(gc_chunk_t));
     void *nu = calloc(1, 9216);
-    void *th = calloc(1, 2144);
+    void *th = calloc(1, 2152);
     void *pk = calloc(1, 4112);
     void *sl = calloc(1, 16408);
     void *sb = calloc(1, 528);
@@ -27412,7 +27412,7 @@ int main(void) {
     assert(out[13] == 8248);
     assert(out[14] == 8504);
     assert(out[15] == 8524);
-    assert(out[16] == 2144);
+    assert(out[16] == 2152);
     assert(out[17] == 8);
     assert(out[18] == 504);
     assert(out[19] == 640);
@@ -37394,6 +37394,10 @@ PASS=$((PASS + 1))
 
 # 139. Three-tier sharded build cache governance (2-hex sharding, compiler generations, Idle TTL + lazy touch, Tier-3 backstop, legacy flat GC & concurrency)
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/cache_governance.sh
+PASS=$((PASS + 1))
+
+# 140. Algebraic Effects PR 3 (Layer 3 Native Fiber Resume/discontinue, Option A $ev$heap$, GC safety, 5 invariants)
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/effects_pr3.sh
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"

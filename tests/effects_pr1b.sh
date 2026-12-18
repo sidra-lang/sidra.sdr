@@ -35,6 +35,15 @@ expect_build_err() {
     PASS=$((PASS + 1))
 }
 
+run_native_and_check() {
+    name="$1"
+    file="$2"
+    expected="$3"
+    "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$file" -o "$TMP_DIR/${name}_o2$EXE_EXT"
+    out="$("$TMP_DIR/${name}_o2$EXE_EXT")"
+    assert_eq "$name" "$expected" "$out"
+}
+
 # ============================================================================
 # 1. Core 4-Target End-to-End Parity (Clock, State, Log, HOF, Coercions, Defer)
 # ============================================================================
@@ -314,41 +323,56 @@ echo "PASS [t03_ir_state_stack_closures]"
 PASS=$((PASS + 1))
 
 # ============================================================================
-# 4. Layer 3 Fail-Closed Boundary Diagnostics
+# 4. Layer 3 Native Compilation & Non-Native Target Boundary Diagnostics
 # ============================================================================
 
 cat > "$TMP_DIR/t04b_l3_explicit_k.sdr" << 'EOF'
+use std.str.intToStr
 effect Yield { def yield(x: Int): Void }
-def main(): Int = match { Yield.yield(1); 0 } { effect Yield.yield(_), k -> resume(k, ()) }
+def main(): Void = printLn(intToStr(match { Yield.yield(1); 42 } { effect Yield.yield(_), k -> resume(k, ()) }))
 EOF
-expect_build_err "t04b_l3_explicit_k_diag" "$TMP_DIR/t04b_l3_explicit_k.sdr" "error\[unsupported\].*Layer 3"
+run_native_and_check "t04b_l3_explicit_k_native" "$TMP_DIR/t04b_l3_explicit_k.sdr" "42"
 
 cat > "$TMP_DIR/t04c_l3_nontail.sdr" << 'EOF'
+use std.str.intToStr
 effect Clock { def nowMs(): Int }
-def main(): Int = match Clock.nowMs() { effect Clock.nowMs() -> 1 + resume(10) }
+def main(): Void = printLn(intToStr(match Clock.nowMs() { effect Clock.nowMs() -> 1 + resume(10) }))
 EOF
-expect_build_err "t04c_l3_nontail_diag" "$TMP_DIR/t04c_l3_nontail.sdr" "error\[unsupported\].*Layer 3"
+run_native_and_check "t04c_l3_nontail_native" "$TMP_DIR/t04c_l3_nontail.sdr" "11"
 
 cat > "$TMP_DIR/t04d_l3_cond_nontail.sdr" << 'EOF'
+use std.str.intToStr
 effect Clock { def nowMs(): Int }
-def main(): Int = match Clock.nowMs() { effect Clock.nowMs() -> if (true) 1 + resume(10) else 0 }
+def main(): Void = printLn(intToStr(match Clock.nowMs() { effect Clock.nowMs() -> if (true) 1 + resume(10) else 0 }))
 EOF
-expect_build_err "t04d_l3_cond_nontail_diag" "$TMP_DIR/t04d_l3_cond_nontail.sdr" "error\[unsupported\].*Layer 3"
+run_native_and_check "t04d_l3_cond_nontail_native" "$TMP_DIR/t04d_l3_cond_nontail.sdr" "11"
 
 cat > "$TMP_DIR/t04e_l3_double_resume.sdr" << 'EOF'
 effect Clock { def nowMs(): Int }
 def main(): Int = match Clock.nowMs() { effect Clock.nowMs() -> { let _ = resume(1); resume(2) } }
 EOF
-expect_build_err "t04e_l3_double_resume_diag" "$TMP_DIR/t04e_l3_double_resume.sdr" "error\[unsupported\].*Layer 3"
+set +e
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$TMP_DIR/t04e_l3_double_resume.sdr" -o "$TMP_DIR/t04e_bin$EXE_EXT" >/dev/null 2>&1
+b_rc=$?
+err_out="$("$TMP_DIR/t04e_bin$EXE_EXT" 2>&1)"
+r_rc=$?
+set -e
+if [ "$b_rc" -ne 0 ] || [ "$r_rc" -eq 0 ] || ! printf '%s\n' "$err_out" | grep -q "continuation already resumed"; then
+    echo "FAIL [t04e_l3_double_resume_panic]: expected one-shot runtime panic, b_rc=$b_rc r_rc=$r_rc out=$err_out" >&2
+    exit 1
+fi
+echo "PASS [t04e_l3_double_resume_panic]"
+PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/t04f_l3_guard_resume.sdr" << 'EOF'
+use std.str.intToStr
 effect Clock { def nowMs(): Int }
-def main(): Int = match Clock.nowMs() {
-    effect Clock.nowMs() if ({ let _ = resume(1); true }) -> resume(2),
-    effect Clock.nowMs() -> resume(3),
-}
+def main(): Void = printLn(intToStr(match Clock.nowMs() {
+    effect Clock.nowMs() if (resume(1) > 0) -> 77,
+    effect Clock.nowMs() -> 0,
+}))
 EOF
-expect_build_err "t04f_l3_guard_resume_diag" "$TMP_DIR/t04f_l3_guard_resume.sdr" "error\[unsupported\].*Layer 3"
+run_native_and_check "t04f_l3_guard_resume_native" "$TMP_DIR/t04f_l3_guard_resume.sdr" "77"
 
 # ============================================================================
 # 5. Compiler Invariant 1: Order Independence (Decls, Rows, Arms -> Identical Output & IR)
@@ -595,13 +619,15 @@ expect_build_err "t04i_continue_arm_diag" "$TMP_DIR/t04i_continue_arm.sdr" "erro
 cat > "$TMP_DIR/t04j_defer_arm.sdr" << 'EOF'
 effect Ask { def ask(): Int }
 def main(): Void = {
-    let _ = match Ask.ask() {
-        effect Ask.ask() -> { defer { printLn("late") }; resume(1) },
+    let _ = match ({ printLn("scrut"); Ask.ask() }) {
+        effect Ask.ask() -> { defer { printLn("late") }; let v = resume(1); printLn("mid"); v },
     };
     ()
 }
 EOF
-expect_build_err "t04j_l3_defer_arm_diag" "$TMP_DIR/t04j_defer_arm.sdr" "error\[unsupported\].*Layer 3"
+run_native_and_check "t04j_l3_defer_arm_native" "$TMP_DIR/t04j_defer_arm.sdr" "scrut
+mid
+late"
 
 cat > "$TMP_DIR/t04k_shadow_panic.sdr" << 'EOF'
 use std.str.intToStr

@@ -8,19 +8,20 @@
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listRev, listMap}
+use std.list.{listRev, listAppend, listMap}
+use std.str.intToStr
 use std.control.{forEach, any}
 use ast.{
     Span,
-    Type, TyVoid, TyCon, TyArr,
+    Type, TyVoid, TyCon, TyArr, TyTuple, TyComp,
     ScmMono,
     LitUnit,
-    MatchArm, EffectArm, patBindsName,
+    VarDecl, Pattern, PatWild, PatTuple, MatchArm, EffectArm, patBindsName,
     Form,
-    ExLit, ExVar, ExBlock, ExApply,
+    ExLit, ExVar, ExTuple, ExBlock, ExApply,
     ExAbs, ExLet, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExDefer,
     ExMatch, ExHandle,
-    eachChild
+    eachChild, mapChildren
 }
 use infer.effects.formMentionsFreeResume
 use diag.{formatSpanDiag, formatSpanDiagHint}
@@ -45,7 +46,7 @@ pub def findEscapingLoopCtrl(f: Form): Option (Span, String) = match f.node {
     },
 }
 
-pub data ArmClass { AcL1(Form), AcL2(Form) }
+pub data ArmClass { AcL1(Form), AcL2(Form), AcL3 }
 
 data ArmCtx {
     ArmCtx {
@@ -304,6 +305,65 @@ def rewriteNestedHandleInArm(
     }
 }
 
+def rewriteFreeResumeVar(f: Form, repl: String): Form = match f.node {
+    ExVar(nm) if (nm == "resume") -> Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExVar(repl) },
+    ExAbs(ps, rt, ef, bd) ->
+        if (any(ps, (p: VarDecl) -> p.vname == "resume")) f
+        else Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExAbs(ps, rt, ef, rewriteFreeResumeVar(bd, repl)) },
+    ExLet(vd, val, body) -> {
+        let nv = rewriteFreeResumeVar(val, repl);
+        let nb = if (vd.vname == "resume") body else rewriteFreeResumeVar(body, repl);
+        Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExLet(vd, nv, nb) }
+    },
+    ExFor(pat, iter, body, stopOpt) -> {
+        let ni = rewriteFreeResumeVar(iter, repl);
+        if (patBindsName(pat, "resume")) {
+            Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExFor(pat, ni, body, stopOpt) }
+        } else {
+            let nb = rewriteFreeResumeVar(body, repl);
+            let ns = match stopOpt { Some(s) -> Some(rewriteFreeResumeVar(s, repl)), None -> None };
+            Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExFor(pat, ni, nb, ns) }
+        }
+    },
+    ExMatch(scrut, arms) -> {
+        let ns = rewriteFreeResumeVar(scrut, repl);
+        let narms = listMap(arms, (a: MatchArm) ->
+            if (patBindsName(a.pat, "resume")) a
+            else MatchArm {
+                pat: a.pat,
+                guard: match a.guard { Some(g) -> Some(rewriteFreeResumeVar(g, repl)), None -> None },
+                body: rewriteFreeResumeVar(a.body, repl),
+            }
+        );
+        Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExMatch(ns, narms) }
+    },
+    ExHandle(scrut, valArms, effArms) -> {
+        let ns = rewriteFreeResumeVar(scrut, repl);
+        let nValArms = listMap(valArms, (a: MatchArm) ->
+            if (patBindsName(a.pat, "resume")) a
+            else MatchArm {
+                pat: a.pat,
+                guard: match a.guard { Some(g) -> Some(rewriteFreeResumeVar(g, repl)), None -> None },
+                body: rewriteFreeResumeVar(a.body, repl),
+            }
+        );
+        let nEffArms = listMap(effArms, (ea: EffectArm) -> match ea.eaContVar {
+            None -> ea,
+            Some(k) ->
+                if (k == "resume" || any(ea.eaArgPats, p -> patBindsName(p, "resume"))) ea
+                else EffectArm {
+                    eaEffName: ea.eaEffName, eaOpName: ea.eaOpName, eaArgPats: ea.eaArgPats,
+                    eaContVar: ea.eaContVar,
+                    eaGuard: match ea.eaGuard { Some(g) -> Some(rewriteFreeResumeVar(g, repl)), None -> None },
+                    eaBody: rewriteFreeResumeVar(ea.eaBody, repl),
+                    eaPos: ea.eaPos,
+                },
+        });
+        Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExHandle(ns, nValArms, nEffArms) }
+    },
+    _ -> mapChildren(f, ch -> rewriteFreeResumeVar(ch, repl)),
+}
+
 pub def classifyAndRewriteEffectArm(
     ea: EffectArm,
     opRetTy: Type,
@@ -315,44 +375,163 @@ pub def classifyAndRewriteEffectArm(
     pidVar: String,
     slotTy: Type
 ): Result ArmClass String =
-    match ea.eaContVar {
-        Some(_) ->
-            if (isNeverOp) Err(formatSpanDiag("effect", ea.eaPos, "operation '" + ea.eaEffName + "." + ea.eaOpName + "' returns 'Never' and cannot bind continuation ', k'"))
-            else Err(formatSpanDiag("unsupported", ea.eaPos, "effect handler arm with explicit continuation ', k' (Layer 3) is not yet supported (scheduled for PR 3)")),
-        None ->
-            match (match ea.eaGuard { Some(g) -> findEscapingLoopCtrl(g), None -> None }) {
-                Some((sp, kw)) -> Err(formatSpanDiagHint("unsupported", sp, "'" + kw + "' cannot cross an effect handler arm boundary", "move '" + kw + "' into a value arm or outside the 'match ... effect' expression")),
-                None -> match findEscapingLoopCtrl(ea.eaBody) {
-                    Some((sp, kw)) -> Err(formatSpanDiagHint("unsupported", sp, "'" + kw + "' cannot cross an effect handler arm boundary", "move '" + kw + "' into a value arm or outside the 'match ... effect' expression")),
-                    None -> {
-                        let argShadowsResume = any(ea.eaArgPats, p -> patBindsName(p, "resume"));
-                        let guardUsesResume = !argShadowsResume && match ea.eaGuard { Some(g) -> formMentionsFreeResume(g), None -> false };
-                        if (guardUsesResume) {
-                            Err(formatSpanDiag("unsupported", ea.eaPos, "using 'resume' in an effect arm guard (Layer 3) is not yet supported (scheduled for PR 3)"))
-                        } else {
-                            let ac = ArmCtx {
-                                acOpRetTy: opRetTy, acMatchResTy: matchResTy, acOuterEff: outerEff,
-                                acSlotVar: slotVar, acPidVar: pidVar, acSlotTy: slotTy,
-                            };
-                            if (argShadowsResume) Ok(AcL2(wrapAbortForm(ac, ea.eaBody)))
-                            else {
-                                let armPanicSh = panicShadowed || any(ea.eaArgPats, p -> patBindsName(p, "panic"));
-                                match rewriteArmRec(ac, ea.eaBody, armPanicSh, true) {
-                                    ArResume(sf) ->
-                                        if (isNeverOp) Err(formatSpanDiag("effect", ea.eaPos, "operation returning 'Never' cannot call 'resume'"))
-                                        else Ok(AcL1(sf)),
-                                    ArDiverge(df) ->
-                                        if (isNeverOp) Ok(AcL2(wrapAbortForm(ac, df)))
-                                        else Ok(AcL1(retypeArmForm(df, opRetTy))),
-                                    ArAbort(af) -> Ok(AcL2(wrapAbortForm(ac, af))),
-                                    ArMixed(mf) ->
-                                        if (isNeverOp) Err(formatSpanDiag("effect", ea.eaPos, "operation returning 'Never' cannot call 'resume'"))
-                                        else Ok(AcL2(mf)),
-                                    ArLayer3(sp, msg) -> Err(formatSpanDiag("unsupported", sp, msg)),
-                                }
+    match (match ea.eaGuard { Some(g) -> findEscapingLoopCtrl(g), None -> None }) {
+        Some((sp, kw)) -> Err(formatSpanDiagHint("unsupported", sp, "'" + kw + "' cannot cross an effect handler arm boundary", "move '" + kw + "' into a value arm or outside the 'match ... effect' expression")),
+        None -> match findEscapingLoopCtrl(ea.eaBody) {
+            Some((sp, kw)) -> Err(formatSpanDiagHint("unsupported", sp, "'" + kw + "' cannot cross an effect handler arm boundary", "move '" + kw + "' into a value arm or outside the 'match ... effect' expression")),
+            None -> match ea.eaContVar {
+                Some(_) ->
+                    if (isNeverOp) Err(formatSpanDiag("effect", ea.eaPos, "operation '" + ea.eaEffName + "." + ea.eaOpName + "' returns 'Never' and cannot bind continuation ', k'"))
+                    else Ok(AcL3),
+                None -> {
+                    let argShadowsResume = any(ea.eaArgPats, p -> patBindsName(p, "resume"));
+                    let guardUsesResume = !argShadowsResume && match ea.eaGuard { Some(g) -> formMentionsFreeResume(g), None -> false };
+                    if (guardUsesResume) {
+                        if (isNeverOp) Err(formatSpanDiag("effect", ea.eaPos, "operation returning 'Never' cannot call 'resume'"))
+                        else Ok(AcL3)
+                    } else {
+                        let ac = ArmCtx {
+                            acOpRetTy: opRetTy, acMatchResTy: matchResTy, acOuterEff: outerEff,
+                            acSlotVar: slotVar, acPidVar: pidVar, acSlotTy: slotTy,
+                        };
+                        if (argShadowsResume) Ok(AcL2(wrapAbortForm(ac, ea.eaBody)))
+                        else {
+                            let armPanicSh = panicShadowed || any(ea.eaArgPats, p -> patBindsName(p, "panic"));
+                            match rewriteArmRec(ac, ea.eaBody, armPanicSh, true) {
+                                ArResume(sf) ->
+                                    if (isNeverOp) Err(formatSpanDiag("effect", ea.eaPos, "operation returning 'Never' cannot call 'resume'"))
+                                    else Ok(AcL1(sf)),
+                                ArDiverge(df) ->
+                                    if (isNeverOp) Ok(AcL2(wrapAbortForm(ac, df)))
+                                    else Ok(AcL1(retypeArmForm(df, opRetTy))),
+                                ArAbort(af) -> Ok(AcL2(wrapAbortForm(ac, af))),
+                                ArMixed(mf) ->
+                                    if (isNeverOp) Err(formatSpanDiag("effect", ea.eaPos, "operation returning 'Never' cannot call 'resume'"))
+                                    else Ok(AcL2(mf)),
+                                ArLayer3(_, _) ->
+                                    if (isNeverOp) Err(formatSpanDiag("effect", ea.eaPos, "operation returning 'Never' cannot call 'resume'"))
+                                    else Ok(AcL3),
                             }
                         }
-                    },
+                    }
                 },
             },
+        },
     }
+
+pub def buildL3OpHandlerForm(
+    pos: Span,
+    instParamTys: List Type,
+    instRetTy: Type,
+    matchResTy: Type,
+    outerEff: Type,
+    rwArms: List (EffectArm, ArmClass),
+    kParamName: String,
+    iresName: String
+): (List VarDecl, Form) = {
+    let kTy = TyComp(TyComp(TyComp(TyCon("Resume"), instRetTy), matchResTy), outerEff);
+    let kVarForm = Form { pos: pos, ty: ScmMono(kTy), annot: None, node: ExVar(kParamName) };
+    let resumeBuiltinTy = TyArr(TyVoid, outerEff, [kTy, instRetTy], matchResTy);
+    let discBuiltinTy = TyArr(TyVoid, outerEff, [kTy], TyVoid);
+    let tryDiscBuiltinTy = TyArr(TyVoid, outerEff, [kTy], TyCon("Bool"));
+    let mkSynthResume = (vf: Form) -> Form {
+        pos: vf.pos, ty: ScmMono(matchResTy), annot: None,
+        node: ExApply(Form { pos: vf.pos, ty: ScmMono(resumeBuiltinTy), annot: None, node: ExVar("$eff$resume") }, [kVarForm, vf]),
+    };
+    let mkSynthDisc = (sp: Span) -> Form {
+        pos: sp, ty: ScmMono(TyVoid), annot: None,
+        node: ExApply(Form { pos: sp, ty: ScmMono(discBuiltinTy), annot: None, node: ExVar("$eff$discontinue") }, [kVarForm]),
+    };
+    let mkSynthTryDiscVoid = (sp: Span) -> Form {
+        pos: sp, ty: ScmMono(TyVoid), annot: None,
+        node: ExBlock([
+            Form {
+                pos: sp, ty: ScmMono(TyCon("Bool")), annot: None,
+                node: ExApply(Form { pos: sp, ty: ScmMono(tryDiscBuiltinTy), annot: None, node: ExVar("$eff$try_discontinue") }, [kVarForm]),
+            },
+            Form { pos: sp, ty: ScmMono(TyVoid), annot: None, node: ExLit(LitUnit) },
+        ]),
+    };
+
+    let pDeclsRev: Cell (List VarDecl) = cell Nil;
+    let pVarsRev: Cell (List Form) = cell Nil;
+    let pi = cell 0;
+    forEach(instParamTys, pty -> {
+        let i = @pi;
+        pi <- i + 1;
+        let pnm = "$ea_p" + intToStr(i);
+        pDeclsRev <- Cons(VarDecl { vname: pnm, vscm: ScmMono(pty) }, @pDeclsRev);
+        pVarsRev <- Cons(Form { pos: pos, ty: ScmMono(pty), annot: None, node: ExVar(pnm) }, @pVarsRev)
+    });
+    let synthPs = listAppend(listRev(@pDeclsRev), [VarDecl { vname: kParamName, vscm: ScmMono(kTy) }]);
+    let synthVars = listRev(@pVarsRev);
+    let matchScrut = match synthVars {
+        Nil -> Form { pos: pos, ty: ScmMono(TyVoid), annot: None, node: ExLit(LitUnit) },
+        Cons(v0, Nil) -> v0,
+        vs -> Form { pos: pos, ty: ScmMono(TyTuple(instParamTys)), annot: None, node: ExTuple(vs) },
+    };
+
+    let needsIres = cell false;
+    let mArms = listMap(rwArms, pair -> {
+        let (ea, cls) = pair;
+        let mpat = match ea.eaArgPats {
+            Nil -> PatWild,
+            Cons(p0, Nil) -> p0,
+            ps -> PatTuple(ps),
+        };
+        match ea.eaContVar {
+            Some(kName) -> {
+                let bindK = (f: Form) -> Form {
+                    pos: f.pos, ty: f.ty, annot: None,
+                    node: ExLet(VarDecl { vname: kName, vscm: ScmMono(kTy) }, kVarForm, f),
+                };
+                MatchArm {
+                    pat: mpat,
+                    guard: match ea.eaGuard { Some(g) -> Some(bindK(g)), None -> None },
+                    body: bindK(ea.eaBody),
+                }
+            },
+            None -> {
+                let argShadowsResume = any(ea.eaArgPats, p -> patBindsName(p, "resume"));
+                match cls {
+                    AcL1(sf) -> MatchArm {
+                        pat: mpat,
+                        guard: ea.eaGuard,
+                        body: mkSynthResume(sf),
+                    },
+                    AcL2(_) if (argShadowsResume || !formMentionsFreeResume(ea.eaBody)) -> MatchArm {
+                        pat: mpat,
+                        guard: ea.eaGuard,
+                        body: Form { pos: ea.eaPos, ty: ScmMono(matchResTy), annot: None, node: ExBlock([mkSynthDisc(ea.eaPos), ea.eaBody]) },
+                    },
+                    _ -> {
+                        if (!argShadowsResume) needsIres <- true;
+                        let nGuard = match ea.eaGuard {
+                            Some(g) -> Some(if (argShadowsResume) g else rewriteFreeResumeVar(g, iresName)),
+                            None -> None,
+                        };
+                        let nBody0 = if (argShadowsResume) ea.eaBody else rewriteFreeResumeVar(ea.eaBody, iresName);
+                        let nBody = Form {
+                            pos: ea.eaPos, ty: ScmMono(matchResTy), annot: None,
+                            node: ExDefer(mkSynthTryDiscVoid(ea.eaPos), nBody0),
+                        };
+                        MatchArm { pat: mpat, guard: nGuard, body: nBody }
+                    },
+                }
+            },
+        }
+    });
+    let mForm = Form { pos: pos, ty: ScmMono(matchResTy), annot: None, node: ExMatch(matchScrut, mArms) };
+    let finalForm =
+        if (@needsIres) {
+            let iresTy = TyArr(TyVoid, outerEff, [instRetTy], matchResTy);
+            let rvNm = "$eff$rv";
+            let rvForm = Form { pos: pos, ty: ScmMono(instRetTy), annot: None, node: ExVar(rvNm) };
+            let iresLam = Form {
+                pos: pos, ty: ScmMono(iresTy), annot: None,
+                node: ExAbs([VarDecl { vname: rvNm, vscm: ScmMono(instRetTy) }], Some(matchResTy), Some(outerEff), mkSynthResume(rvForm)),
+            };
+            Form { pos: pos, ty: ScmMono(matchResTy), annot: None, node: ExLet(VarDecl { vname: iresName, vscm: ScmMono(iresTy) }, iresLam, mForm) }
+        } else mForm;
+    (synthPs, finalForm)
+}
