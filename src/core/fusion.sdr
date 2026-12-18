@@ -37,7 +37,7 @@ use core.{
     TmLet, TmLit, TmMakeCls, TmMakeData, TmMatch, TmTuple, TmUn, TmVar, TmWhile,
     withFunBody, allocFreshCoreBinder, coreCloneTerm, isShadowedBuiltin, isTypeConcrete,
     listNthTerm, lookupInlineEnv, inlineParamsMatchArgs, typeBlocksOpt, termCallsFn,
-    coreBuildReservedSyms, wrapCoreLets, listElemTypeOpt
+    coreBuildReservedSyms, wrapCoreLets, listElemTypeOpt, isVarTermNamed
 }
 
 // ============================================================================
@@ -49,6 +49,7 @@ data FusStdOp {
     FusListFilter,
     FusListLen,
     FusListRev,
+    FusListAppend,
     FusListFold,
     FusListAny,
     FusListAll,
@@ -219,6 +220,7 @@ def fusClassifyStdlibRaw(fctx: FusCtx, fnName: String): Option FusStdOp =
                         else if (strStartsWith(fnName, "std.list.listFilter_")) Some(FusListFilter)
                         else if (strStartsWith(fnName, "std.list.listLen_")) Some(FusListLen)
                         else if (strStartsWith(fnName, "std.list.listRev_")) Some(FusListRev)
+                        else if (strStartsWith(fnName, "std.list.listAppend_")) Some(FusListAppend)
                         else if (strStartsWith(fnName, "std.list.listFold_")) Some(FusListFold)
                         else if (strStartsWith(fnName, "std.list.listAny_")) Some(FusListAny)
                         else if (strStartsWith(fnName, "std.list.listAll_")) Some(FusListAll)
@@ -895,7 +897,7 @@ def fusProducerIsPureImmutable(fctx: FusCtx, tm: TaggedTerm, fenv: FusEnv): Bool
     _ -> false,
 }
 
-def fusIsFusableConsumerOp(op: FusStdOp): Bool = match op {
+def fusIsFusableConsumerOp(fctx: FusCtx, op: FusStdOp, producer: TaggedTerm): Bool = match op {
     FusListForEach -> true,
     FusListFold -> true,
     FusListAny -> true,
@@ -905,6 +907,14 @@ def fusIsFusableConsumerOp(op: FusStdOp): Bool = match op {
     FusListMap -> true,
     FusListFilter -> true,
     FusListRev -> true,
+    // Avoid speculative ANF sinking of unrelated producers into append.
+    FusListAppend -> match producer.tnode {
+        TmApplyDir(vd, _) -> match fusClassifyStdlibOp(fctx, vd.vname) {
+            Some(FusListRev) -> true,
+            _ -> false,
+        },
+        _ -> false,
+    },
     FusVecToList -> true,
     FusVecLen -> true,
     FusVecForEach -> true,
@@ -2058,6 +2068,45 @@ def fusTryFuseVecMapFilter(
 // Top-Level Call & `let` Fusion Dispatch
 // ============================================================================
 
+// append(reverse(xs), ys) = revLoop(xs, ys). Follow the actual monomorphic
+// wrapper edge, never reconstruct a symbol or duplicate the list traversal.
+// Only the immutable spine walk moves past ys. Both argument expressions
+// still run exactly once, xs first, even when they share mutable captures.
+def fusRevWorker(wrapper: FunDef): Option VarDecl = match (wrapper.fnParams, wrapper.fnBody.tnode) {
+    (Cons(p, Nil), TmApplyDir(loop, Cons(arg, Cons(seed, Nil)))) if (isVarTermNamed(arg, p.vname)) ->
+        match seed.tnode {
+            TmMakeData("List", 0, Nil, _, _) -> Some(loop),
+            _ -> None,
+        },
+    _ -> None,
+}
+
+def fusTryRevAppend(
+    fctx: FusCtx, sp: Span, resTy: Type, append: VarDecl, left: TaggedTerm, ys: TaggedTerm
+): Option TaggedTerm = match left.tnode {
+    TmApplyDir(rev, Cons(xs, Nil)) -> {
+        let revOrigin = mapGet(fctx.fuOrigins, rev.vname)?;
+        let appendOrigin = mapGet(fctx.fuOrigins, append.vname)?;
+        if (revOrigin != "std.list.listRev" || appendOrigin != "std.list.listAppend"
+            || mapContains(fctx.fuSkipFns, rev.vname) || mapContains(fctx.fuSkipFns, append.vname)) None
+        else {
+            let wrapper = mapGet(fctx.fuFns, rev.vname)?;
+            let loop = fusRevWorker(wrapper)?;
+            let origin = mapGet(fctx.fuOrigins, loop.vname)?;
+            let worker = mapGet(fctx.fuFns, loop.vname)?;
+            let args = [xs, ys];
+            if (origin == "std.list.revLoop" && !mapContains(fctx.fuSkipFns, loop.vname)
+                && fusIsBuiltinStdlibFile(worker, "std.list", "std/list.sdr")
+                && inlineParamsMatchArgs(worker.fnParams, args)
+                && typesEqual(schemeBody(worker.fnBody.tscm), resTy)) {
+                fctx.fuStats.fsListRev <- @fctx.fuStats.fsListRev + 1;
+                Some(fusMkTerm(sp, resTy, TmApplyDir(loop, args)))
+            } else None
+        }
+    },
+    _ -> None,
+}
+
 def fusTryFuseCall(
     fctx: FusCtx,
     callerName: String,
@@ -2069,6 +2118,8 @@ def fusTryFuseCall(
 ): Option TaggedTerm =
     if (typeBlocksOpt(resTy)) None
     else match (fusClassifyStdlibOp(fctx, vd.vname), args) {
+        (Some(FusListAppend), Cons(left, Cons(ys, Nil))) ->
+            fusTryRevAppend(fctx, sp, resTy, vd, left, ys),
         (Some(FusListForEach), Cons(xsTm, Cons(cbTm, Nil))) ->
             match fusExtractStream(fctx, xsTm, fenv) {
                 Some(stream) -> fusTryFuseForEach(fctx, sp, stream, cbTm, false, fenv),
@@ -2254,7 +2305,7 @@ def fusTrySinkSingleUseInBody(
     fenv: FusEnv
 ): Option TaggedTerm = match body.tnode {
     TmApplyDir(cvd, cargs) -> match (fusClassifyStdlibOp(fctx, cvd.vname), cargs) {
-        (Some(op), Cons(arg0, restArgs)) if (fusIsFusableConsumerOp(op)) ->
+        (Some(op), Cons(arg0, restArgs)) if (fusIsFusableConsumerOp(fctx, op, prodExpr)) ->
             match arg0.tnode {
                 TmVar(vn) if (vn == targetVar && all(restArgs, a -> fusCountVarUses(a, targetVar) == 0)) ->
                     Some(TaggedTerm { tspan: body.tspan, tscm: body.tscm, tnode: TmApplyDir(cvd, Cons(prodExpr, restArgs)) }),
