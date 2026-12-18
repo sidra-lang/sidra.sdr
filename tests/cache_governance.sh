@@ -1,0 +1,427 @@
+#!/bin/sh
+set -eu
+
+SIDRA_BIN="${SIDRA_BIN:-build/sidra2}"
+SIDRA_RUNTIME="${SIDRA_RUNTIME:-build/libsidra_runtime.a}"
+PYTHON="${PYTHON:-python3}"
+EXE_EXT="${EXE_EXT:-}"
+
+"$PYTHON" - "$SIDRA_BIN" "$SIDRA_RUNTIME" "$EXE_EXT" << 'PYEOF'
+import concurrent.futures
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sidra_bin = Path(sys.argv[1]).resolve()
+sidra_rt = Path(sys.argv[2]).resolve()
+exe_ext = sys.argv[3]
+
+def run_cmd(cmd, cwd=None, env=None, check=True):
+    r = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
+    if check and r.returncode != 0:
+        raise AssertionError(
+            f"Command failed (rc={r.returncode}): {cmd}\n"
+            f"--- stdout ---\n{r.stdout}\n--- stderr ---\n{r.stderr}"
+        )
+    return r
+
+def make_env(home_dir: Path, cache_dir: Path = None, extra=None):
+    env = dict(os.environ)
+    env["SIDRA_HOME"] = str(home_dir)
+    env["SIDRA_NO_COLOR"] = "1"
+    if cache_dir is not None:
+        env["SIDRA_CACHE_DIR"] = str(cache_dir)
+    else:
+        env.pop("SIDRA_CACHE_DIR", None)
+    if extra:
+        env.update(extra)
+    return env
+
+def create_project(root: Path, with_c_helper: bool = False):
+    (root / "src").mkdir(parents=True, exist_ok=True)
+    toml = (
+        'name = "cg_demo"\n'
+        'version = "0.1.0"\n'
+        'entry = "src/main.sdr"\n'
+    )
+    if with_c_helper:
+        (root / "csrc").mkdir(parents=True, exist_ok=True)
+        (root / "csrc" / "helper.c").write_text(
+            "long long cg_c_add(long long a, long long b) { return a + b; }\n",
+            encoding="utf-8",
+        )
+        toml += '\n[target.native]\nc_sources = ["csrc/helper.c"]\n'
+    (root / "sidra.toml").write_text(toml, encoding="utf-8")
+    (root / "src" / "math_util.sdr").write_text(
+        "pub def scale(x: Int): Int = x * 3 + 1\n",
+        encoding="utf-8",
+    )
+    if with_c_helper:
+        main_src = (
+            "use std.str.intToStr\n"
+            "use math_util.scale\n"
+            'extern "cg_c_add" def cgCAdd(a: Int, b: Int): Int\n'
+            "def main(): Void = printLn(intToStr(cgCAdd(scale(10), 11)))\n"
+        )
+    else:
+        main_src = (
+            "use std.str.intToStr\n"
+            "use math_util.scale\n"
+            "def main(): Void = printLn(intToStr(scale(10) + 11))\n"
+        )
+    (root / "src" / "main.sdr").write_text(main_src, encoding="utf-8")
+
+SHARD_RE = re.compile(r"^[0-9a-f]{2}$")
+GEN_RE = re.compile(r"^g_[0-9a-f]{16}$")
+
+with tempfile.TemporaryDirectory(prefix="sidra_cache_gov_") as tmp_s:
+    tmp = Path(tmp_s).resolve()
+    proj = tmp / "proj"
+    create_project(proj, with_c_helper=True)
+
+    # ------------------------------------------------------------------
+    # 1. 2-hex sharding layout, generation isolation, warm hits & unified single-file root
+    # ------------------------------------------------------------------
+    home1 = tmp / "home1"
+    cache1 = tmp / "cache1"
+    bin1 = tmp / f"app1{exe_ext}"
+    env1 = make_env(home1, cache1, {"SIDRA_CACHE_STATS": "1", "SIDRA_CACHE_NO_AUTO_GC": "1"})
+
+    # Cold check + cold build (--dev populates sdri, devcgu, sdrbuild, cgu, deps, native)
+    run_cmd([str(sidra_bin), "check"], cwd=proj, env=env1)
+    r_cold = run_cmd([str(sidra_bin), "build", "--dev", "--runtime", str(sidra_rt), "-o", str(bin1)], cwd=proj, env=env1)
+    r_exec = run_cmd([str(bin1)], cwd=proj, env=env1)
+    assert r_exec.stdout.strip() == "42", f"unexpected output: {r_exec.stdout!r}"
+
+    # Verify generation directory structure & 2-hex sharding invariants
+    gen_parent = cache1 / "gen"
+    assert gen_parent.is_dir(), f"missing gen dir at {gen_parent}"
+    gen_dirs = [p for p in gen_parent.iterdir() if p.is_dir() and GEN_RE.match(p.name)]
+    assert len(gen_dirs) == 1, f"expected 1 generation dir, got {gen_dirs}"
+    g0 = gen_dirs[0]
+    assert (g0 / ".meta").is_file(), "missing .meta in generation dir"
+    assert (g0 / ".heartbeat").is_file(), "missing .heartbeat in generation dir"
+    assert (cache1 / "stat_v1.idx").is_file(), "missing stat_v1.idx at build cache root"
+
+    sharded_roots = [
+        g0 / "cgu",
+        g0 / "proj" / "deps",
+        g0 / "proj" / "sdrbuild",
+        g0 / "proj" / "sdri",
+        g0 / "proj" / "sdrmeta",
+        cache1 / "native",
+    ]
+    for sr in sharded_roots:
+        assert sr.is_dir(), f"expected sharded root {sr}"
+        top_files = [p for p in sr.iterdir() if p.is_file()]
+        assert not top_files, f"unexpected flat files directly in {sr}: {top_files}"
+        shard_dirs = [p for p in sr.iterdir() if p.is_dir()]
+        assert shard_dirs, f"expected at least one 2-hex shard dir in {sr}"
+        for sd in shard_dirs:
+            assert SHARD_RE.match(sd.name), f"non-2-hex shard dir in {sr}: {sd.name}"
+            for f in sd.iterdir():
+                assert f.is_file(), f"unexpected nested dir in shard {sd}: {f}"
+
+    # Verify warm check hit + warm project build hit + warm native hit
+    r_warm_chk = run_cmd([str(sidra_bin), "check"], cwd=proj, env=env1)
+    assert "check=hit" in r_warm_chk.stderr, f"expected check=hit, got: {r_warm_chk.stderr}"
+    r_warm_bld = run_cmd([str(sidra_bin), "build", "--dev", "--runtime", str(sidra_rt), "-o", str(bin1)], cwd=proj, env=env1)
+    assert "project_hit=1" in r_warm_bld.stderr, f"expected project_hit=1, got: {r_warm_bld.stderr}"
+
+    # Delete output binary only -> dev_fast_hit=1 + native_hit=1
+    bin1.unlink()
+    r_relink = run_cmd([str(sidra_bin), "build", "--dev", "--runtime", str(sidra_rt), "-o", str(bin1)], cwd=proj, env=env1)
+    assert "dev_fast_hit=1" in r_relink.stderr and "native_hit=1" in r_relink.stderr, (
+        f"expected dev_fast_hit=1 and native_hit=1, got: {r_relink.stderr}"
+    )
+
+    # Single-file compilation must respect SIDRA_CACHE_DIR (no pollution of SIDRA_HOME/cache/cgu)
+    single_src = tmp / "single.sdr"
+    single_src.write_text('def main(): Void = printLn("single-ok")\n', encoding="utf-8")
+    single_bin = tmp / f"single{exe_ext}"
+    run_cmd([str(sidra_bin), "--runtime", str(sidra_rt), "-o", str(single_bin), str(single_src)], cwd=tmp, env=env1)
+    assert run_cmd([str(single_bin)], env=env1).stdout.strip() == "single-ok"
+    assert not (home1 / "cache" / "cgu").exists(), "single-file compile polluted SIDRA_HOME/cache/cgu!"
+    assert not (home1 / "cache" / "proj").exists(), "single-file compile polluted SIDRA_HOME/cache/proj!"
+
+    # --no-cache must create ZERO files in a fresh SIDRA_CACHE_DIR
+    nocache_dir = tmp / "nocache_dir"
+    nc_bin = tmp / f"nc_app{exe_ext}"
+    run_cmd(
+        [str(sidra_bin), "build", "--dev", "--no-cache", "--runtime", str(sidra_rt), "-o", str(nc_bin)],
+        cwd=proj,
+        env=make_env(home1, nocache_dir),
+    )
+    assert not nocache_dir.exists() or not any(nocache_dir.rglob("*")), (
+        f"--no-cache polluted SIDRA_CACHE_DIR: {list(nocache_dir.rglob('*'))}"
+    )
+
+    # ------------------------------------------------------------------
+    # 2. Tier 1: Compiler Generation Isolation, Status, Dead Pruning & Installed Protection
+    # ------------------------------------------------------------------
+    home_gen = tmp / "home_gen"
+    (home_gen / "bin").mkdir(parents=True, exist_ok=True)
+    bin_installed = home_gen / "bin" / f"sidra{exe_ext}"
+    bin_wt_a = tmp / "wt_a" / f"sidra{exe_ext}"
+    bin_wt_b = tmp / "wt_b" / f"sidra{exe_ext}"
+    bin_wt_c = tmp / "wt_c" / f"sidra{exe_ext}"
+    bin_wt_a.parent.mkdir(parents=True, exist_ok=True)
+    bin_wt_b.parent.mkdir(parents=True, exist_ok=True)
+    bin_wt_c.parent.mkdir(parents=True, exist_ok=True)
+    for dst in (bin_installed, bin_wt_a, bin_wt_b, bin_wt_c):
+        shutil.copy2(sidra_bin, dst)
+
+    env_g = make_env(home_gen, None, {"SIDRA_CACHE_NO_AUTO_GC": "1"})
+    for b in (bin_installed, bin_wt_a, bin_wt_b, bin_wt_c):
+        run_cmd([str(b), "check"], cwd=proj, env=env_g)
+
+    gen_root = home_gen / "cache" / "build" / "gen"
+    all_gens = sorted(p for p in gen_root.iterdir() if p.is_dir() and GEN_RE.match(p.name))
+    assert len(all_gens) == 4, f"expected 4 distinct compiler generations, got {len(all_gens)}"
+
+    # Map each exe path to its generation dir
+    exe_to_gen = {}
+    for gd in all_gens:
+        meta_txt = (gd / ".meta").read_text(encoding="utf-8")
+        for ln in meta_txt.splitlines():
+            if ln.startswith("exe\t"):
+                exe_to_gen[Path(ln.split("\t", 1)[1]).resolve()] = gd
+    assert len(exe_to_gen) == 4, f"expected 4 mapped gens, got {exe_to_gen}"
+
+    # Verify status shows [current], [live,installed], [live]
+    st_out = run_cmd([str(bin_wt_c), "cache", "status"], env=env_g).stdout
+    assert "[current]" in st_out and "[live,installed]" in st_out and "[live]" in st_out, (
+        f"unexpected status output:\n{st_out}"
+    )
+
+    # Delete wt_a binary -> its generation becomes provably [dead]
+    bin_wt_a.unlink()
+    st_dead = run_cmd([str(bin_wt_c), "cache", "status"], env=env_g).stdout
+    assert "1 dead" in st_dead and "[dead]" in st_dead, f"expected 1 dead gen in status:\n{st_dead}"
+
+    # Dry-run GC reports tier-1 reclamation without removing wt_a's generation
+    gc_dry = run_cmd([str(bin_wt_c), "cache", "gc", "--dry-run"], env=env_g).stdout
+    assert "Would reclaim" in gc_dry and "tier-1 (generations): 1 gen(s)" in gc_dry, (
+        f"unexpected dry-run output:\n{gc_dry}"
+    )
+    assert exe_to_gen[bin_wt_a.resolve()].exists(), "--dry-run must not delete dead generation"
+
+    # Real GC with --keep-gens 1 prunes dead wt_a AND excess non-installed wt_b,
+    # while ALWAYS preserving [current] (wt_c) AND [live,installed] (home_gen/bin/sidra)!
+    # Ensure wt_b heartbeat is older than wt_c so wt_b is the excess one.
+    old_ts = time.time() - 7200
+    os.utime(exe_to_gen[bin_wt_b.resolve()] / ".heartbeat", (old_ts, old_ts))
+    gc_real = run_cmd([str(bin_wt_c), "cache", "gc", "--keep-gens", "1"], env=env_g).stdout
+    assert "tier-1 (generations): 2 gen(s)" in gc_real, f"expected 2 pruned gens, got:\n{gc_real}"
+    assert not exe_to_gen[bin_wt_a.resolve()].exists(), "dead wt_a gen should be pruned"
+    assert not exe_to_gen[bin_wt_b.resolve()].exists(), "excess wt_b gen should be pruned under --keep-gens 1"
+    assert exe_to_gen[bin_wt_c.resolve()].exists(), "current wt_c gen must be preserved"
+    assert exe_to_gen[bin_installed.resolve()].exists(), "installed $SIDRA_HOME/bin/sidra gen must be protected!"
+
+    # Overwriting installed binary (simulating `make install`) marks old installed gen dead;
+    # auto-GC respects grace window when grace > age, and prunes when grace == 0.
+    old_inst_gen = exe_to_gen[bin_installed.resolve()]
+    with open(bin_installed, "ab") as fh:
+        fh.write(b"\x00")
+    st_superseded = run_cmd([str(bin_wt_c), "cache", "status"], env=env_g).stdout
+    assert "[dead]" in st_superseded, f"superseded installed gen must become [dead]:\n{st_superseded}"
+
+    # Auto-GC with 600s grace must NOT delete recently-used dead gen
+    run_cmd(
+        [str(bin_wt_c), "check"],
+        cwd=proj,
+        env=make_env(home_gen, None, {
+            "SIDRA_CACHE_GC_INTERVAL_SECS": "0",
+            "SIDRA_CACHE_GEN_GRACE_SECS": "600",
+        }),
+    )
+    assert old_inst_gen.exists(), "auto-GC violated in-flight grace window for dead generation"
+
+    # Auto-GC with grace=0 automatically reclaims superseded dead generation
+    run_cmd(
+        [str(bin_wt_c), "check"],
+        cwd=proj,
+        env=make_env(home_gen, None, {
+            "SIDRA_CACHE_GC_INTERVAL_SECS": "0",
+            "SIDRA_CACHE_GEN_GRACE_SECS": "0",
+        }),
+    )
+    assert not old_inst_gen.exists(), "auto-GC failed to reclaim superseded dead generation after grace window"
+
+    # ------------------------------------------------------------------
+    # 3. Tier 2: Throttled Lazy Touch (Zero Write on Hot Hit) + Idle TTL Decay
+    # ------------------------------------------------------------------
+    chk_files = list((g0 / "proj" / "sdrmeta").rglob("chk_*.sdrmeta"))
+    assert len(chk_files) == 1, f"expected 1 chk_*.sdrmeta file, got {chk_files}"
+    chk_f = chk_files[0]
+
+    # Set mtime to 2 hours ago (< 1 day throttle) -> hot hit must NOT touch mtime!
+    two_h_ago = int(time.time()) - 7200
+    os.utime(chk_f, (two_h_ago, two_h_ago))
+    mt_before_hot = chk_f.stat().st_mtime
+    r_hot = run_cmd(
+        [str(sidra_bin), "check"],
+        cwd=proj,
+        env=make_env(home1, cache1, {
+            "SIDRA_CACHE_STATS": "1",
+            "SIDRA_CACHE_NO_AUTO_GC": "1",
+            "SIDRA_CACHE_TOUCH_INTERVAL_SECS": "86400",
+        }),
+    )
+    assert "check=hit" in r_hot.stderr, f"expected check=hit, got: {r_hot.stderr}"
+    mt_after_hot = chk_f.stat().st_mtime
+    assert abs(mt_after_hot - mt_before_hot) < 1.0, (
+        f"hot hit unexpectedly modified mtime ({mt_before_hot} -> {mt_after_hot}) within throttle window!"
+    )
+
+    # Set mtime to 2 days ago (> 1 day throttle, < 14 day TTL) -> hit MUST lazy-touch mtime to ~now!
+    two_d_ago = int(time.time()) - 2 * 86400
+    os.utime(chk_f, (two_d_ago, two_d_ago))
+    r_lazy = run_cmd(
+        [str(sidra_bin), "check"],
+        cwd=proj,
+        env=make_env(home1, cache1, {
+            "SIDRA_CACHE_STATS": "1",
+            "SIDRA_CACHE_NO_AUTO_GC": "1",
+            "SIDRA_CACHE_TOUCH_INTERVAL_SECS": "86400",
+        }),
+    )
+    assert "check=hit" in r_lazy.stderr
+    assert chk_f.stat().st_mtime > time.time() - 60, (
+        f"lazy touch did not refresh mtime after >1d idle: {chk_f.stat().st_mtime}"
+    )
+
+    # Plant an idle 20-day-old cache file in a 2-hex shard -> 14d TTL expires it while keeping active chk_f!
+    stale_shard = g0 / "cgu" / "ff"
+    stale_shard.mkdir(parents=True, exist_ok=True)
+    stale_file = stale_shard / "cgu_ffffffffffffffffffffffff.o"
+    stale_file.write_bytes(b"X" * 4096)
+    twenty_d_ago = int(time.time()) - 20 * 86400
+    os.utime(stale_file, (twenty_d_ago, twenty_d_ago))
+
+    r_ttl = run_cmd([str(sidra_bin), "cache", "gc", "--max-age", "14d"], env=env1).stdout
+    assert not stale_file.exists(), "20-day idle file should be expired by 14d TTL"
+    assert chk_f.exists(), "freshly lazy-touched active file must survive 14d TTL"
+    assert "tier-2 (idle TTL):" in r_ttl, f"expected tier-2 summary in output:\n{r_ttl}"
+
+    # ------------------------------------------------------------------
+    # 4. Tier 3: High-Watermark Safety Backstop (Oldest-First Eviction)
+    # ------------------------------------------------------------------
+    t3_dir = g0 / "cgu" / "aa"
+    t3_dir.mkdir(parents=True, exist_ok=True)
+    now_s = int(time.time())
+    t3_files = []
+    for idx in range(6):
+        p = t3_dir / f"cgu_aa000000000000000000000{idx}.o"
+        p.write_bytes(b"Z" * (400 * 1024))  # 400 KiB each => 2.4 MiB total
+        mt = now_s - (6 - idx) * 300
+        os.utime(p, (mt, mt))
+        t3_files.append(p)
+
+    # Cap at 1 MB -> target 75% (768 KiB) => oldest files evicted, newest survives!
+    r_t3 = run_cmd([str(sidra_bin), "cache", "gc", "--max-mb", "1"], env=env1).stdout
+    assert "tier-3 (watermark/disk):" in r_t3, f"expected tier-3 trigger in output:\n{r_t3}"
+    assert not t3_files[0].exists(), "oldest file should be evicted by Tier-3 watermark"
+    assert t3_files[-1].exists(), "newest file should survive Tier-3 watermark"
+
+    # ------------------------------------------------------------------
+    # 5. Safe Legacy Pre-Sharding Flat Reclamation (Zero Collateral Damage)
+    # ------------------------------------------------------------------
+    home_leg = tmp / "home_leg"
+    leg_cache = home_leg / "cache"
+    leg_build = leg_cache / "build"
+    (leg_build / "cgu").mkdir(parents=True, exist_ok=True)
+    (leg_build / "proj" / "sdrbuild").mkdir(parents=True, exist_ok=True)
+    (leg_build / "proj" / "sdri").mkdir(parents=True, exist_ok=True)
+    (leg_build / "proj" / "sdrmeta").mkdir(parents=True, exist_ok=True)
+    (leg_build / "native").mkdir(parents=True, exist_ok=True)
+    (leg_cache / "cgu").mkdir(parents=True, exist_ok=True)
+    (leg_cache / "proj" / "sdrbuild").mkdir(parents=True, exist_ok=True)
+    (leg_cache / "p" / "demo_pkg").mkdir(parents=True, exist_ok=True)
+
+    # Allowlisted legacy flat files (MUST be reclaimed)
+    leg_reclaim = [
+        leg_build / "cgu" / "cgu_0123456789abcdef01234567.o",
+        leg_build / "cgu" / "cgu_s_0123456789abcdef01234567.ref",
+        leg_build / "proj" / "p_0123456789abcdef01234567.deps",
+        leg_build / "proj" / "sdrbuild" / "bpkg_0123456789abcdef01234567.sdrbuild",
+        leg_build / "proj" / "sdri" / "sdri_0123456789abcdef01234567.sdri",
+        leg_build / "proj" / "sdrmeta" / "chk_0123456789abcdef01234567.sdrmeta",
+        leg_build / "native" / "nat_0123456789abcdef01234567.o",
+        leg_cache / "cgu" / "cgu_fedcba9876543210fedcba98.o",
+        leg_cache / "proj" / "sdrbuild" / "bmod_fedcba9876543210fedcba98.sdrbuild",
+    ]
+    for lf in leg_reclaim:
+        lf.write_bytes(b"LEGACY_DATA" * 128)
+
+    # Protected non-cache files (MUST NEVER be deleted!)
+    user_file = leg_build / "cgu" / "user_notes.txt"
+    user_file.write_text("do not delete me\n", encoding="utf-8")
+    pkg_file = leg_cache / "p" / "demo_pkg" / "lib.sdr"
+    pkg_file.write_text("pub def keep(): Int = 1\n", encoding="utf-8")
+    sym_target = tmp / "outside_target.txt"
+    sym_target.write_text("outside\n", encoding="utf-8")
+    sym_link = leg_cache / "cgu" / "cgu_aaaaaaaaaaaaaaaaaaaaaaaa.o"
+    has_symlink = False
+    if os.name != "nt":
+        sym_link.symlink_to(sym_target)
+        has_symlink = True
+
+    env_leg = make_env(home_leg, None, {"SIDRA_CACHE_NO_AUTO_GC": "1"})
+    st_leg = run_cmd([str(sidra_bin), "cache", "status"], env=env_leg).stdout
+    assert "legacy (pre-sharding flat): 9 files" in st_leg, f"unexpected legacy status:\n{st_leg}"
+
+    gc_leg = run_cmd([str(sidra_bin), "cache", "gc"], env=env_leg).stdout
+    assert "legacy (flat cache): 9 file(s)" in gc_leg, f"unexpected legacy gc output:\n{gc_leg}"
+    for lf in leg_reclaim:
+        assert not lf.exists(), f"legacy cache file was not reclaimed: {lf}"
+    assert user_file.exists() and user_file.read_text(encoding="utf-8") == "do not delete me\n", (
+        "sidra cache gc deleted an unrelated user file!"
+    )
+    assert pkg_file.exists(), "sidra cache gc deleted a downloaded package in cache/p/!"
+    if has_symlink:
+        assert sym_link.is_symlink() and sym_target.exists(), "sidra cache gc must never unlink or follow symlinks!"
+
+    # ------------------------------------------------------------------
+    # 6. Concurrency Safety (4 Parallel Builds + Concurrent Auto-GC Lock Contention)
+    # ------------------------------------------------------------------
+    conc_home = tmp / "conc_home"
+    conc_cache = tmp / "conc_cache"
+    conc_env = make_env(conc_home, conc_cache, {
+        "SIDRA_CACHE_GC_INTERVAL_SECS": "0",
+        "SIDRA_CACHE_GEN_GRACE_SECS": "600",
+    })
+    def worker(wid: int):
+        out_b = tmp / f"conc_bin_{wid}{exe_ext}"
+        run_cmd(
+            [str(sidra_bin), "build", "--dev", "--runtime", str(sidra_rt), "-o", str(out_b)],
+            cwd=proj,
+            env=conc_env,
+        )
+        return run_cmd([str(out_b)], env=conc_env).stdout.strip()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(worker, range(4)))
+    assert results == ["42", "42", "42", "42"], f"parallel build mismatch: {results}"
+    assert not (conc_cache / ".gc_lock").exists(), "stale .gc_lock left behind after concurrent auto-GC"
+    leftover_tmps = [p for p in conc_cache.rglob("*") if ".sdr_tmp_" in p.name or ".tmp." in p.name]
+    assert not leftover_tmps, f"leftover temp files after parallel builds: {leftover_tmps}"
+
+    # ------------------------------------------------------------------
+    # 7. `sidra cache clean` Backwards Compatibility (Preserves cache/p unless --all)
+    # ------------------------------------------------------------------
+    run_cmd([str(sidra_bin), "check"], cwd=proj, env=env_leg)
+    r_cln = run_cmd([str(sidra_bin), "cache", "clean"], env=env_leg).stdout
+    assert "Cleaned " in r_cln, f"unexpected clean output: {r_cln}"
+    assert pkg_file.exists(), "default cache clean must preserve cache/p/"
+    assert not (leg_build / "gen").exists(), "default cache clean must remove build/gen"
+    run_cmd([str(sidra_bin), "cache", "clean", "--all"], env=env_leg)
+    assert not pkg_file.exists(), "cache clean --all must remove cache/p/"
+
+print("PASS [cache_governance]: 2-hex sharding, Tier-1 generations/installed protection, Tier-2 lazy-touch/TTL, Tier-3 backstop, safe legacy flat GC, concurrency & cache clean verified")
+PYEOF

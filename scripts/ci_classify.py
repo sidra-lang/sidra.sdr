@@ -55,7 +55,7 @@ SANITIZER_RE = re.compile(
 
 SMT_RE = re.compile(
     r"^(?:"
-    r"src/(?:verify\.sdr|verify/|smt\.sdr|core\.sdr|core/|infer\.sdr|infer/|lexer\.sdr|parser\.sdr|ast\.sdr|builtins\.sdr|call_graph\.sdr|diag\.sdr|doctest\.sdr|sidra\.sdr|loader\.sdr|pkg\.sdr|host_ffi\.sdr|sdri_cache\.sdr|build_cache\.sdr|cache_bin\.sdr|stdlib_bundle\.sdr|unique_container\.sdr|scope_region\.sdr)"
+    r"src/(?:verify\.sdr|verify/|smt\.sdr|core\.sdr|core/|infer\.sdr|infer/|lexer\.sdr|parser\.sdr|ast\.sdr|builtins\.sdr|call_graph\.sdr|diag\.sdr|doctest\.sdr|sidra\.sdr|loader\.sdr|pkg\.sdr|host_ffi\.sdr|sdri_cache\.sdr|build_cache\.sdr|cache_bin\.sdr|cache_store\.sdr|stdlib_bundle\.sdr|unique_container\.sdr|scope_region\.sdr)"
     r"|runtime/src/"
     r"|stdlib/"
     r"|tests/test_verify\.py$"
@@ -69,7 +69,7 @@ WINDOWS_RE = re.compile(
     r"^(?:"
     r"runtime/"
     r"|tests/"
-    r"|src/(?:codegen\.sdr|codegen/|sidra\.sdr|pkg\.sdr|host_ffi\.sdr|loader\.sdr|sdri_cache\.sdr|build_cache\.sdr|dev_cgu_cache\.sdr|cache_bin\.sdr)"
+    r"|src/(?:codegen\.sdr|codegen/|sidra\.sdr|pkg\.sdr|host_ffi\.sdr|loader\.sdr|sdri_cache\.sdr|build_cache\.sdr|dev_cgu_cache\.sdr|cache_bin\.sdr|cache_store\.sdr)"
     r"|stdlib/sys/"
     r"|Makefile$"
     r"|scripts/package_release\.sh$"

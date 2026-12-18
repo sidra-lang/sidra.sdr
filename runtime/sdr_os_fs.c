@@ -75,24 +75,29 @@ int32_t sdr_os_stat(const char *path, int32_t mode, sdr_os_stat_t *out)
             if (wlen == 3u && wp[1] == L':') break;
             wp[--wlen] = L'\0';
         }
-        DWORD attrs = GetFileAttributesW(wp);
+        WIN32_FILE_ATTRIBUTE_DATA fad;
+        BOOL ok = GetFileAttributesExW(wp, GetFileExInfoStandard, &fad);
         free(wp);
-        if (attrs == INVALID_FILE_ATTRIBUTES) {
+        if (!ok) {
             DWORD err = GetLastError();
             if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) out->kind = 0;
             else out->kind = -1;
             return -1;
         }
+        DWORD attrs = fad.dwFileAttributes;
         if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
             out->kind = (attrs & FILE_ATTRIBUTE_DIRECTORY) ? 4 : 3;
             return 0;
         }
         if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
             out->kind = 2;
+            out->mtime_ms = sdr_filetime_to_unix_ms(fad.ftLastWriteTime);
             return 0;
         }
         out->kind = 1;
         out->is_reg = 1;
+        out->size = (int64_t)(((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow);
+        out->mtime_ms = sdr_filetime_to_unix_ms(fad.ftLastWriteTime);
         return 0;
     }
 
@@ -725,6 +730,18 @@ int32_t sdr_sys_touch_file(const char *path)
     return ok;
 }
 
+int64_t sdr_sys_disk_free_bytes(const char *path)
+{
+    if (path == NULL || path[0] == '\0') return -1;
+    wchar_t *wpath = sdr_utf8_to_wide(path);
+    if (wpath == NULL) return -1;
+    ULARGE_INTEGER avail;
+    BOOL ok = GetDiskFreeSpaceExW(wpath, &avail, NULL, NULL);
+    free(wpath);
+    if (!ok) return -1;
+    return (avail.QuadPart > (ULONGLONG)INT64_MAX) ? INT64_MAX : (int64_t)avail.QuadPart;
+}
+
 /* ---- Dynamic Library Loading (`sys.ffi`) ---- */
 
 void *sdr_dlopen(const char *path)
@@ -803,6 +820,7 @@ int32_t sdr_dlclose(void *handle)
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
 #include <unistd.h>
 #if defined(__APPLE__)
@@ -830,6 +848,19 @@ int32_t sdr_os_stat(const char *path, int32_t mode, sdr_os_stat_t *out)
         else if (S_ISDIR(st.st_mode)) out->kind = 2;
         else out->kind = 1;
         out->is_reg = S_ISREG(st.st_mode) ? 1 : 0;
+        out->size = out->is_reg ? (int64_t)st.st_size : -1;
+        int64_t lm_sec = (int64_t)st.st_mtime;
+        int64_t lm_nsec = 0;
+#if defined(__APPLE__)
+        lm_sec = (int64_t)st.st_mtimespec.tv_sec;
+        lm_nsec = (int64_t)st.st_mtimespec.tv_nsec;
+#elif defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200809L
+        lm_sec = (int64_t)st.st_mtim.tv_sec;
+        lm_nsec = (int64_t)st.st_mtim.tv_nsec;
+#endif
+        out->mtime_sec = lm_sec;
+        out->mtime_nsec = lm_nsec;
+        out->mtime_ms = lm_sec * 1000LL + lm_nsec / 1000000LL;
         return 0;
     }
 
@@ -1186,6 +1217,18 @@ int32_t sdr_sys_touch_file(const char *path)
     return utimensat(AT_FDCWD, path, NULL, 0) == 0 ? 0 : -1;
 }
 
+int64_t sdr_sys_disk_free_bytes(const char *path)
+{
+    if (path == NULL || path[0] == '\0') return -1;
+    struct statvfs st;
+    if (statvfs(path, &st) != 0) return -1;
+    uint64_t fr = (st.f_frsize > 0) ? (uint64_t)st.f_frsize : (uint64_t)st.f_bsize;
+    if (fr == 0) return -1;
+    uint64_t avail = (uint64_t)st.f_bavail;
+    if (avail > (uint64_t)INT64_MAX / fr) return INT64_MAX;
+    return (int64_t)(avail * fr);
+}
+
 /* ---- Dynamic Library Loading (`sys.ffi`) ---- */
 
 void *sdr_dlopen(const char *path)
@@ -1209,3 +1252,16 @@ int32_t sdr_dlclose(void *handle)
 }
 
 #endif /* !defined(_WIN32) */
+
+/* Single-syscall lstat returning kind (0=missing, 1=file, 2=dir, 3=symlink, 4=dir-symlink, -1=err)
+ * and populating out_pair[0] = size, out_pair[1] = mtime_ms without following symlinks. */
+int32_t sdr_sys_lstat_meta(const char *path, int64_t *out_pair)
+{
+    sdr_os_stat_t st;
+    int32_t rc = sdr_os_stat(path, 0, &st);
+    if (out_pair != NULL) {
+        out_pair[0] = (rc == 0) ? st.size : -1;
+        out_pair[1] = (rc == 0) ? st.mtime_ms : -1;
+    }
+    return st.kind;
+}
