@@ -163,6 +163,9 @@ for lvl in range(11, -1, -1):
 # Dummy file matching a linker `-install_name` value so we verify resolveRelativePathFlags doesn't rewrite it
 (d / "libdummy.dylib").write_text("dummy", encoding="utf-8")
 
+# Package-relative payload file for linker options (P1-1 regression: must still be resolved vs baseDir)
+(d / "blob.bin").write_text("blob", encoding="utf-8")
+
 # POSIX colon-containing relative response file
 if not is_win:
     (d / "a:local.rsp").write_text("-DCOLON_RSP=55\n", encoding="utf-8")
@@ -291,8 +294,39 @@ def main(): Void = {
     let okResolveRel =
         strJoin(resolved, "|") == ("-install_name|libdummy.dylib|-I|" + pathJoin(dir, "sub") + "|-DRSP_A=1|-DMSG=hello world");
 
+    // 12. P1-1: path-valued option values are still resolved against `baseDir` (only name-valued /
+    //     `@rpath`-style values are verbatim), both bare and behind `-Xlinker`.
+    let bin = pathJoin(dir, "blob.bin");
+    let resolvedPaths = resolvePkgTargetFlags(dir, [
+        "-sectcreate", "__DATA", "__blob", "blob.bin",
+        "-Xlinker", "-sectcreate", "-Xlinker", "__DATA", "-Xlinker", "__blob2", "-Xlinker", "blob.bin",
+        "-force_load", "blob.bin", "-T", "blob.bin", "-Xlinker", "-exported_symbols_list", "-Xlinker", "blob.bin",
+        "-rpath", "@loader_path", "-install_name", "blob.bin"
+    ]);
+    let okResolvePaths =
+        strJoin(resolvedPaths, "|") == (
+            "-sectcreate|__DATA|__blob|" + bin
+            + "|-Xlinker|-sectcreate|-Xlinker|__DATA|-Xlinker|__blob2|-Xlinker|" + bin
+            + "|-force_load|" + bin + "|-T|" + bin
+            + "|-Xlinker|-exported_symbols_list|-Xlinker|" + bin
+            + "|-rpath|@loader_path|-install_name|blob.bin"
+        );
+
+    // 13. P2-2: `-Wl,@file` fails closed exactly like `-Xlinker @file`; `-Wl,-rpath,@x` stays an option value.
+    let okWlRspFailClosed =
+        isNoneOpt(expandRspFlags(dir, ["-Wl,@rpath/flags.rsp"]))
+        && isNoneOpt(expandRspFlags(dir, ["-Wl,-rpath,@loader_path,@rpath/flags.rsp"]))
+        && checkFlags(expandRspFlags(dir, ["-Wl,-rpath,@loader_path", "-Wl,-install_name,@rpath/flags.rsp"]),
+            "-Wl,-rpath,@loader_path|-Wl,-install_name,@rpath/flags.rsp", 0);
+
+    // 14. P2-3: a non-`-Xlinker` token after `-Xlinker <opt>` clears the pending linker value arity,
+    //     so a later standalone `-Xlinker @file` is still detected (fail closed).
+    let okXLinkerPendingCleared =
+        isNoneOpt(expandRspFlags(dir, ["-Xlinker", "-rpath", "-DX=1", "-Xlinker", "@rpath/flags.rsp"]));
+
     let allOk =
-        okPosixAbs && okWinAbs && okHostAbs && okRpathRsp && okLinkerPos
+        okResolvePaths && okWlRspFailClosed && okXLinkerPendingCleared
+        && okPosixAbs && okWinAbs && okHostAbs && okRpathRsp && okLinkerPos
         && okOptValWins && okXLinkerRspFailClosed && okSplitOpt && okNested
         && okDiamond && okBomb && okCycles && okColonPosix && okResolveRel;
 
@@ -311,6 +345,9 @@ def main(): Void = {
         + (if (okCycles) "1" else "0")
         + (if (okColonPosix) "1" else "0")
         + (if (okResolveRel) "1" else "0")
+        + (if (okResolvePaths) "1" else "0")
+        + (if (okWlRspFailClosed) "1" else "0")
+        + (if (okXLinkerPendingCleared) "1" else "0")
         + (if (allOk) ":OK" else ":FAIL")
     )
 }
@@ -321,7 +358,7 @@ EOF
     --runtime "$ABS_SIDRA_RUNTIME" \
     -o "$TMP_DIR/t1_rsp_unit$EXE_EXT" "$TMP_DIR/t1_rsp_unit.sdr"
 T1_OUT="$("$TMP_DIR/t1_rsp_unit$EXE_EXT" "$T1_DIR")"
-assert_eq "t1_unit_matrix" "11111111111111:OK" "$T1_OUT"
+assert_eq "t1_unit_matrix" "11111111111111111:OK" "$T1_OUT"
 
 # ---------------------------------------------------------------------------
 # T2: End-to-end `sidra build` & `sidra run` (script mode) cache invalidation
@@ -629,5 +666,59 @@ assert_contains "$T5_OUT_1" "PASS_T5" "t5_harness_jobs1"
 
 T5_OUT_4="$(cd "$T5_PROJ" && SIDRA_JOBS=4 XDG_CACHE_HOME="$T5_XDG" SIDRA_CACHE_DIR="$T5_CACHE" "$ABS_SIDRA_BIN" test --runtime "$ABS_SIDRA_RUNTIME" 2>&1)"
 assert_contains "$T5_OUT_4" "PASS_T5" "t5_harness_jobs4"
+
+# ---------------------------------------------------------------------------
+# T6: P1-1 regression — a *dependency* package's `link_flags` that carry package-relative file
+#     operands (`-sectcreate ... blob.bin`, `-Xlinker <opt> -Xlinker file`) must still resolve
+#     against the dependency's own directory when built from an unrelated app directory.
+# ---------------------------------------------------------------------------
+if [ "$IS_WIN" != "1" ]; then
+    T6_ROOT="$TMP_DIR/t6_dep_relpath"
+    T6_CACHE="$TMP_DIR/t6_cache"
+    T6_XDG="$TMP_DIR/t6_xdg"
+    mkdir -p "$T6_ROOT/dep/src" "$T6_ROOT/app/src" "$T6_CACHE" "$T6_XDG"
+
+    if [ "$(uname -s)" = "Darwin" ]; then
+        T6_DEP_LINK='["-sectcreate", "__DATA", "__blob", "blob.bin", "-Xlinker", "-sectcreate", "-Xlinker", "__DATA", "-Xlinker", "__blob2", "-Xlinker", "blob.bin"]'
+    else
+        T6_DEP_LINK='["-Xlinker", "--version-script", "-Xlinker", "exports.map"]'
+        printf '{ global: *; };\n' > "$T6_ROOT/dep/exports.map"
+    fi
+    printf 'blob-payload' > "$T6_ROOT/dep/blob.bin"
+
+    cat > "$T6_ROOT/dep/sidra.toml" << EOF
+[package]
+name = "t6dep"
+version = "0.1.0"
+
+[target.native]
+c_sources = ["helper.c"]
+link_flags = $T6_DEP_LINK
+EOF
+    cat > "$T6_ROOT/dep/helper.c" << 'EOF'
+#include <stdint.h>
+int64_t t6_dep_val(void) { return 7; }
+EOF
+    cat > "$T6_ROOT/dep/src/lib.sdr" << 'EOF'
+extern "t6_dep_val" def c_dep_val(): Int
+pub def depVal(): Int = c_dep_val()
+EOF
+    cat > "$T6_ROOT/app/sidra.toml" << 'EOF'
+[package]
+name = "t6app"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[deps]
+t6dep = { path = "../dep" }
+EOF
+    cat > "$T6_ROOT/app/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use t6dep.lib.depVal
+def main(): Void = printLn("V=" + intToStr(depVal()))
+EOF
+    T6_OUT="$(cd "$T6_ROOT/app" && XDG_CACHE_HOME="$T6_XDG" SIDRA_CACHE_DIR="$T6_CACHE" "$ABS_SIDRA_BIN" build --dev --runtime "$ABS_SIDRA_RUNTIME" 2>&1)" || { printf '%s\n' "$T6_OUT" >&2; fail "t6_dep_relpath_build: build failed"; }
+    assert_eq "t6_dep_relpath_run" "V=7" "$("$T6_ROOT/app/build/t6app$EXE_EXT")"
+fi
 
 echo "PASS [rsp_expander_ssot]: SSOT @response.rsp expander, semantic-position linker args vs @rpath/flags.rsp, OS-aware isAbsFlagPath (@a:local.rsp), nested/DAG/cycle guards, harness & build/script cache invalidation verified"

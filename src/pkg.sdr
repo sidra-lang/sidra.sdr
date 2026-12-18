@@ -3634,8 +3634,26 @@ pub def isAbsFlagPathForOs(isWin: Bool, p: String): Bool =
 pub def isAbsFlagPath(p: String): Bool =
     isAbsFlagPathForOs(hostOs() == "windows", p)
 
-def isLinkerOptionTakingArg(f: String): Bool =
+/// Linker options whose value is an install/search *name* (never a filesystem path to resolve and
+/// never a response file). Single source of truth shared by the `@response.rsp` expander, the
+/// relative-path resolver, and `scanFingerprintLinkFlags` in `sidra.sdr`.
+pub def isLinkerNameValueOption(f: String): Bool =
     f == "-rpath" || f == "-install_name" || f == "-dylib_install_name"
+
+/// `-Wl,-rpath,X` / `-Wl,-install_name,X` / `-Wl,-dylib_install_name,X` (exactly one name value).
+pub def isWlNameValueFlag(fl: String): Bool =
+    strStartsWith(fl, "-Wl,") && match strSplitChar(strSlice(fl, 4, strLen(fl)), ',') {
+        Cons(o, Cons(_, Nil)) -> isLinkerNameValueOption(o),
+        _ -> false,
+    }
+
+def isLinkerRspRef(a: String): Bool = strStartsWith(a, "@") && strLen(a) > 1
+
+// NOTE: the arity tables below answer ONE question only — "which argument positions hold an option
+// value, so a leading `@` there is NOT a response-file reference". They deliberately say nothing
+// about path resolution; see `isVerbatimValueOption` for that orthogonal decision.
+def isLinkerOptionTakingArg(f: String): Bool =
+    isLinkerNameValueOption(f)
     || f == "-rpath-link" || f == "--rpath" || f == "--rpath-link"
     || f == "-soname" || f == "--soname" || f == "-h"
     || f == "-L" || f == "-l" || f == "-F"
@@ -3677,19 +3695,22 @@ def driverOptionValueArity(f: String): Int = {
     else 0
 }
 
+/// Options whose (single) value is never a package-relative filesystem path, so
+/// `resolveRelativePathFlags` must pass it through untouched. Every other option value (e.g.
+/// `-sectcreate seg sect FILE`, `-force_load FILE`, `-T script`, `-include-pch FILE`, or the value
+/// after `-Xlinker`) keeps the generic "relative file under `baseDir` => join" rule, matching `main`.
+def isVerbatimValueOption(f: String): Bool =
+    f == "-MF" || f == "-MT" || f == "-MQ" || f == "-MJ" || f == "-o" || f == "-D" || f == "-U"
+    || f == "-l" || f == "-u" || f == "-e" || f == "-m" || f == "-std"
+    || f == "-framework" || f == "-weak_framework" || f == "-x" || f == "-target" || f == "-arch" || f == "-isysroot"
+    || isLinkerNameValueOption(f)
+
 def resolveJoinedPathFlag(baseDir: String, f: String, pref: String): Option String =
     if (strStartsWith(f, pref) && strLen(f) > strLen(pref)) {
         let arg = expandFlagEnvPrefix(strSlice(f, strLen(pref), strLen(f)));
         if (!isAbsFlagPath(arg) && !strStartsWith(arg, "=")) Some(pref + pathJoin(baseDir, arg))
         else Some(pref + arg)
     } else None
-
-def takeVerbatimN(projDir: String, n: Int, rest: List String): List String =
-    if (n <= 0) resolveRelativePathFlags(projDir, rest)
-    else match rest {
-        Cons(arg, r2) -> Cons(arg, takeVerbatimN(projDir, n - 1, r2)),
-        Nil -> Nil,
-    }
 
 def resolveRelativePathFlags(projDir: String, flags: List String): List String = match flags {
     Nil -> Nil,
@@ -3713,10 +3734,11 @@ def resolveRelativePathFlags(projDir: String, flags: List String): List String =
                 },
                 Nil -> [f],
             }
-        } else if (f == "-Xlinker") {
-            Cons(f, takeVerbatimN(projDir, 1, r))
-        } else if (driverOptionValueArity(f) > 0) {
-            Cons(f, takeVerbatimN(projDir, driverOptionValueArity(f), r))
+        } else if (isVerbatimValueOption(f)) {
+            match r {
+                Cons(arg, r2) -> Cons(f, Cons(arg, resolveRelativePathFlags(projDir, r2))),
+                Nil -> [f],
+            }
         } else {
             let joined = findMap(["-isystem", "-iquote", "-idirafter", "-I", "-L", "-F"], pref ->
                 resolveJoinedPathFlag(projDir, f, pref)
@@ -3736,6 +3758,16 @@ def resolveRelativePathFlags(projDir: String, flags: List String): List String =
         },
 }
 
+/// True when a `-Wl,a,b,c` comma list contains a standalone `@file` (i.e. not in an option-value
+/// position such as `-Wl,-rpath,@loader_path`). Mirrors the `-Xlinker` handling in `expandRspFlagsRec`.
+def wlArgsHaveRspRef(parts: List String, pending: Int): Bool = match parts {
+    Nil -> false,
+    Cons(a, r) ->
+        if (pending > 0) wlArgsHaveRspRef(r, pending - 1)
+        else if (isLinkerRspRef(a)) true
+        else wlArgsHaveRspRef(r, linkerOptionValueArity(a)),
+}
+
 def expandRspFlagsRec(
     baseDir: String,
     flags: List String,
@@ -3752,12 +3784,17 @@ def expandRspFlagsRec(
                 Nil -> (),
                 Cons(f, r) -> {
                     cur <- r;
+                    // A pending `-Xlinker <opt>` value is only valid if the very next token is another
+                    // `-Xlinker`; any other token ends the linker-argument run.
+                    if (!@st.resExpectXLinker && f != "-Xlinker") {
+                        st.resLinkerPendingArgs <- 0
+                    };
                     if (@st.resExpectXLinker) {
                         st.resExpectXLinker <- false;
                         if (@st.resLinkerPendingArgs > 0) {
                             st.resLinkerPendingArgs <- @st.resLinkerPendingArgs - 1;
                             st.resOutRev <- Cons(f, @st.resOutRev)
-                        } else if (strStartsWith(f, "@") && strLen(f) > 1) {
+                        } else if (isLinkerRspRef(f)) {
                             // Standalone `-Xlinker @file` is a linker-level response file (not an option value);
                             // fail closed so build caches never ignore untracked linker response files.
                             ok <- false
@@ -3774,7 +3811,10 @@ def expandRspFlagsRec(
                     } else if (driverOptionValueArity(f) > 0) {
                         st.resPendingOptArgs <- driverOptionValueArity(f);
                         st.resOutRev <- Cons(f, @st.resOutRev)
-                    } else if (strStartsWith(f, "@") && strLen(f) > 1) {
+                    } else if (strStartsWith(f, "-Wl,") && wlArgsHaveRspRef(strSplitChar(strSlice(f, 4, strLen(f)), ','), 0)) {
+                        // `-Wl,@file` is the same linker-level response file as `-Xlinker @file`: fail closed.
+                        ok <- false
+                    } else if (isLinkerRspRef(f)) {
                         let rel = expandFlagEnvPrefix(strSlice(f, 1, strLen(f)));
                         let p = if (isAbsFlagPath(rel)) rel else pathJoin(baseDir, rel);
                         let canonP = absPath(p);
@@ -3809,6 +3849,12 @@ def expandRspFlagsRec(
 /// Distinguishes option-value arguments (e.g. `-rpath @loader_path`, `-install_name @rpath/lib.dylib`,
 /// `-Xlinker -rpath -Xlinker @loader_path`) from standalone `@response.rsp` files strictly by
 /// semantic argument position rather than filename prefix blacklists.
+///
+/// Deliberately conservative vs. clang/gcc (which expand any existing `@x` regardless of position and
+/// keep it verbatim when missing): option-value positions are never expanded, and a standalone `@x`
+/// that cannot be read makes the whole expansion `None` ("unverified"), so caches stay safe.
+/// Standalone `-Xlinker @f` / `-Wl,@f` are also fail-closed. The expansion budget (256 files, depth 64)
+/// is shared across diamond DAGs (no memoisation), so very large legal DAGs degrade to "unverified".
 pub def expandRspFlags(baseDir: String, flags: List String): Option ExpandedFlags = {
     let st = RspExpandState {
         resOutRev: cell Nil,
