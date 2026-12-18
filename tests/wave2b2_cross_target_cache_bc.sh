@@ -265,62 +265,55 @@ assert_eq "w2b2_opt_dev_iso" "$EXPECTED_OUT" "$("$OUT_DEV")"
 assert_eq "w2b2_opt_dbg_iso" "$EXPECTED_OUT" "$("$OUT_DBG")"
 
 # ------------------------------------------------------------------------------
-# 3. Parallel .bc & .o byte-for-byte equivalence (SIDRA_JOBS=1 vs SIDRA_JOBS=4)
+# 3. Single-module .bc & parallel multi-CGU .o byte-for-byte determinism (SIDRA_JOBS=1 vs 4)
 # ------------------------------------------------------------------------------
-BC_CACHE_1="$TMP_DIR/bc_cache_j1"
-BC_CACHE_4="$TMP_DIR/bc_cache_j4"
-BC_DIR_1="$TMP_DIR/bc_out_j1"
-BC_DIR_4="$TMP_DIR/bc_out_j4"
-mkdir -p "$BC_CACHE_1" "$BC_CACHE_4"
-
-(cd "$APP" && SIDRA_JOBS=1 SIDRA_CACHE_DIR="$BC_CACHE_1" "$SIDRA_BIN" build --emit-bc -o "$BC_DIR_1")
-(cd "$APP" && SIDRA_JOBS=4 SIDRA_CACHE_DIR="$BC_CACHE_4" "$SIDRA_BIN" build --emit-bc -o "$BC_DIR_4")
-# Also verify single-module -c -o *.bc and --emit-bc -o *.bc
 (cd "$APP" && SIDRA_CACHE_DIR="$CACHE" "$SIDRA_BIN" build -c -o "$TMP_DIR/single_c.bc")
 (cd "$APP" && SIDRA_CACHE_DIR="$CACHE" "$SIDRA_BIN" build --emit-bc -o "$TMP_DIR/single_eb.bc")
 
-"$PYTHON" - "$BC_DIR_1" "$BC_DIR_4" "$TMP_DIR/single_c.bc" "$TMP_DIR/single_eb.bc" "$TMP_DIR/kernel_fs.bc" << 'PYEOF'
-import glob, hashlib, os, sys
+"$PYTHON" - "$TMP_DIR/single_c.bc" "$TMP_DIR/single_eb.bc" "$TMP_DIR/kernel_fs.bc" << 'PYEOF'
+import sys
 
-d1, d4, sc, seb, kfs = sys.argv[1:6]
-f1 = sorted(os.path.basename(p) for p in glob.glob(os.path.join(d1, "*.bc")))
-f4 = sorted(os.path.basename(p) for p in glob.glob(os.path.join(d4, "*.bc")))
-assert len(f1) > 1, f"expected multi-CGU .bc files (>1), got {f1}"
-assert f1 == f4, f"J=1 vs J=4 .bc file list mismatch: {f1} != {f4}"
-
+sc, seb, kfs = sys.argv[1:4]
 def is_llvm_bitcode(data):
-    # Raw LLVM bitcode magic ('BC\xc0\xde') or Darwin bitcode wrapper (0x0b17c0de LE)
     return data[:4] in (b"BC\xc0\xde", b"\xde\xc0\x17\x0b")
-
-for fn in f1:
-    b1 = open(os.path.join(d1, fn), "rb").read()
-    b4 = open(os.path.join(d4, fn), "rb").read()
-    assert is_llvm_bitcode(b1), f"{fn}: invalid bitcode magic {b1[:4]!r}"
-    assert b1 == b4, f"{fn}: J=1 ({hashlib.sha256(b1).hexdigest()[:16]}) != J=4 ({hashlib.sha256(b4).hexdigest()[:16]})"
 
 b_sc = open(sc, "rb").read()
 b_seb = open(seb, "rb").read()
 b_kfs = open(kfs, "rb").read()
 assert is_llvm_bitcode(b_sc) and is_llvm_bitcode(b_seb) and is_llvm_bitcode(b_kfs), "single .bc magic mismatch"
-assert b_sc == b_seb, f"-c -o single.bc != --emit-bc -o single.bc"
+assert b_sc == b_seb, "-c -o single.bc != --emit-bc -o single.bc"
 PYEOF
 
-# Verify clang actually compiles emitted .bc files back into valid object code!
-FIRST_BC="$(ls "$BC_DIR_4"/*.bc | head -n 1)"
-if command -v clang >/dev/null 2>&1; then
-    clang -Wno-override-module -c "$FIRST_BC" -o "$TMP_DIR/from_bc.o"
-else
-    ${CC:-clang} -Wno-override-module -c "$FIRST_BC" -o "$TMP_DIR/from_bc.o"
-fi
-echo "PASS [w2b2_parallel_bc_determinism]: SIDRA_JOBS=1 vs SIDRA_JOBS=4 multi-CGU .bc byte-identical & clang-valid"
-PASS=$((PASS + 1))
+CTOR_CC_EXTRA=""
+case "$(uname -s)" in
+    Darwin) CTOR_CC_EXTRA="-pthread" ;;
+    Linux)  CTOR_CC_EXTRA="-pthread -lm" ;;
+    *)      CTOR_CC_EXTRA="-lws2_32 -lbcrypt -ladvapi32" ;;
+esac
+BC_CLANG="clang"
+if ! command -v clang >/dev/null 2>&1; then BC_CLANG="${CC:-clang}"; fi
+$BC_CLANG -Wno-override-module "$TMP_DIR/single_eb.bc" "$SIDRA_RUNTIME" $CTOR_CC_EXTRA -o "$TMP_DIR/from_single_bc$EXE_EXT"
+assert_eq "w2b2_single_bc_link_run" "$EXPECTED_OUT" "$("$TMP_DIR/from_single_bc$EXE_EXT")"
 
-# Also verify SIDRA_JOBS=1 vs SIDRA_JOBS=4 native executable parity
+# Verify SIDRA_JOBS=1 vs SIDRA_JOBS=4 multi-CGU .o byte-for-byte determinism & runtime parity
+OBJ_CACHE_1="$TMP_DIR/oj1"
+OBJ_CACHE_4="$TMP_DIR/oj4"
 BIN_J1="$TMP_DIR/w2b2_j1$EXE_EXT"
 BIN_J4="$TMP_DIR/w2b2_j4$EXE_EXT"
-(cd "$APP" && SIDRA_JOBS=1 SIDRA_CACHE_DIR="$TMP_DIR/oj1" "$SIDRA_BIN" build --release --runtime "$SIDRA_RUNTIME" -o "$BIN_J1")
-(cd "$APP" && SIDRA_JOBS=4 SIDRA_CACHE_DIR="$TMP_DIR/oj4" "$SIDRA_BIN" build --release --runtime "$SIDRA_RUNTIME" -o "$BIN_J4")
+(cd "$APP" && SIDRA_JOBS=1 SIDRA_CACHE_DIR="$OBJ_CACHE_1" "$SIDRA_BIN" build --release --runtime "$SIDRA_RUNTIME" -o "$BIN_J1")
+(cd "$APP" && SIDRA_JOBS=4 SIDRA_CACHE_DIR="$OBJ_CACHE_4" "$SIDRA_BIN" build --release --runtime "$SIDRA_RUNTIME" -o "$BIN_J4")
 assert_eq "w2b2_jobs1_vs_jobs4_run" "$("$BIN_J1")" "$("$BIN_J4")"
+"$PYTHON" - "$OBJ_CACHE_1" "$OBJ_CACHE_4" << 'PYEOF'
+import glob, hashlib, os, sys
+
+c1, c4 = sys.argv[1:3]
+m1 = {os.path.basename(p): hashlib.sha256(open(p, "rb").read()).hexdigest() for p in glob.glob(c1 + "/**/cgu_*.o", recursive=True)}
+m4 = {os.path.basename(p): hashlib.sha256(open(p, "rb").read()).hexdigest() for p in glob.glob(c4 + "/**/cgu_*.o", recursive=True)}
+assert len(m1) > 1, f"expected multi-CGU cached .o files (>1), got {len(m1)}"
+assert m1 == m4, f"SIDRA_JOBS=1 vs SIDRA_JOBS=4 CGU .o mismatch: {len(m1)} vs {len(m4)}"
+PYEOF
+echo "PASS [w2b2_parallel_cgu_determinism]: SIDRA_JOBS=1 vs SIDRA_JOBS=4 multi-CGU .o byte-identical & single .bc clang-valid"
+PASS=$((PASS + 1))
 
 # ------------------------------------------------------------------------------
 # 4. Concurrent multi-process shared-cache safety (4 parallel procs on cold cache)
@@ -331,7 +324,7 @@ mkdir -p "$CONC_CACHE"
 P1=$!
 (cd "$APP" && SIDRA_CACHE_DIR="$CONC_CACHE" "$SIDRA_BIN" build --target js -o "$TMP_DIR/conc.mjs") &
 P2=$!
-(cd "$APP" && SIDRA_CACHE_DIR="$CONC_CACHE" "$SIDRA_BIN" build --emit-bc -o "$TMP_DIR/conc_bc") &
+(cd "$APP" && SIDRA_CACHE_DIR="$CONC_CACHE" "$SIDRA_BIN" build --emit-bc -o "$TMP_DIR/conc.bc") &
 P3=$!
 (cd "$APP" && SIDRA_CACHE_DIR="$CONC_CACHE" "$SIDRA_BIN" check >/dev/null) &
 P4=$!
@@ -344,14 +337,15 @@ if [ "$RC1" -ne 0 ] || [ "$RC2" -ne 0 ] || [ "$RC3" -ne 0 ] || [ "$RC4" -ne 0 ];
     exit 1
 fi
 assert_eq "w2b2_concurrent_cache_run" "$EXPECTED_OUT" "$("$TMP_DIR/conc_nat$EXE_EXT")"
-if [ ! -s "$TMP_DIR/conc.mjs" ] || ! ls "$TMP_DIR/conc_bc"/*.bc >/dev/null 2>&1; then
+if [ ! -s "$TMP_DIR/conc.mjs" ] || [ ! -s "$TMP_DIR/conc.bc" ]; then
     echo "FAIL [w2b2_concurrent_cache_outputs]: missing concurrent js or bc artifacts" >&2
     exit 1
 fi
 
 # ------------------------------------------------------------------------------
-# 4b. P1-1: Multi-CGU static archive demand-linking runs `extern init` via C host
-#     referencing ONLY `--export entry` (zero runtime globals, no manual __sidra_init)
+# 4b. P1-1 & P1-C: Multi-CGU static archive demand-linking runs `extern init`
+#     via C host referencing ONLY `--export entry` (zero runtime globals, no manual
+#     __sidra_init) AND avoids collision with explicit `extern "__sdr_boot_ctors_anchor"`
 # ------------------------------------------------------------------------------
 CTOR_PROJ="$TMP_DIR/ctor_proj"
 mkdir -p "$CTOR_PROJ/src"
@@ -380,92 +374,98 @@ extern int64_t entry(int64_t, void *);
 int main(void) { printf("%d %lld\n", ready, (long long)entry(22, NULL)); return 0; }
 EOF
 
-CTOR_CC_EXTRA=""
-case "$(uname -s)" in
-    Darwin) CTOR_CC_EXTRA="-pthread" ;;
-    Linux)  CTOR_CC_EXTRA="-pthread -lm" ;;
-    *)      CTOR_CC_EXTRA="-lws2_32 -lbcrypt -ladvapi32" ;;
-esac
 for mode in dev release; do
     CTOR_ARC="$TMP_DIR/ctor_${mode}.a"
     CTOR_BIN="$TMP_DIR/ctor_${mode}$EXE_EXT"
-    (cd "$CTOR_PROJ" && SIDRA_CACHE_DIR="$CACHE" "$SIDRA_BIN" build --no-main --export entry --"$mode" --runtime "$SIDRA_RUNTIME" -o "$CTOR_ARC")
+    CTOR_LOG="$(cd "$CTOR_PROJ" && SIDRA_CACHE_DIR="$CACHE" SIDRA_CACHE_STATS=1 "$SIDRA_BIN" build --no-main --export entry --"$mode" --runtime "$SIDRA_RUNTIME" -o "$CTOR_ARC" 2>&1)"
+    "$PYTHON" - "$CTOR_LOG" "$mode" << 'PYEOF'
+import re, sys
+log, mode = sys.argv[1:3]
+m = re.search(r"cgu_total=(\d+)", log)
+assert m and int(m.group(1)) > 1, f"ctor_{mode}: expected multi-CGU cgu_total>1, got:\n{log}"
+PYEOF
     ${CC:-clang} "$CTOR_PROJ/host.c" "$CTOR_ARC" $CTOR_CC_EXTRA -o "$CTOR_BIN"
     assert_eq "w2b2_p1_1_archive_ctor_${mode}" "1 42" "$("$CTOR_BIN")"
 done
 
-# ------------------------------------------------------------------------------
-# 4c. P1-2: In-place `--emit-bc` dir reuse prunes stale shards, preserves user files,
-#     links cleanly after module deletion, and preserves valid outputs on failed build
-# ------------------------------------------------------------------------------
-BC_REUSE_APP="$TMP_DIR/bc_reuse_app"
-BC_REUSE_OUT="$TMP_DIR/bc_reuse_out"
-cp -R "$APP" "$BC_REUSE_APP"
-mkdir -p "$BC_REUSE_OUT"
-printf 'keep-me\n' > "$BC_REUSE_OUT/user_note.txt"
-printf 'not-compiler-bc\n' > "$BC_REUSE_OUT/user_extra.bc"
+# P1-C: Explicit user `extern "__sdr_boot_ctors_anchor"` export AND import must never collide with anchor
+CTOR_COL_EXP="$TMP_DIR/ctor_col_exp"
+cp -R "$CTOR_PROJ" "$CTOR_COL_EXP"
+cat >> "$CTOR_COL_EXP/src/main.sdr" << 'EOF'
+pub extern "__sdr_boot_ctors_anchor" def extraAnchor(x: Int): Int = x + 1
+EOF
+cat > "$CTOR_COL_EXP/host_col.c" << 'EOF'
+#include <stdio.h>
+#include <stdint.h>
+static int ready = 0;
+void mark_ready(void) { ready++; }
+extern int64_t entry(int64_t, void *);
+extern int64_t __sdr_boot_ctors_anchor(int64_t);
+int main(void) { printf("%d %lld %lld\n", ready, (long long)entry(22, NULL), (long long)__sdr_boot_ctors_anchor(9)); return 0; }
+EOF
+for mode in dev release; do
+    COL_ARC="$TMP_DIR/ctor_colexp_${mode}.a"
+    COL_BIN="$TMP_DIR/ctor_colexp_${mode}$EXE_EXT"
+    (cd "$CTOR_COL_EXP" && SIDRA_CACHE_DIR="$CACHE" "$SIDRA_BIN" build --no-main --export entry --"$mode" --runtime "$SIDRA_RUNTIME" -o "$COL_ARC")
+    ${CC:-clang} "$CTOR_COL_EXP/host_col.c" "$COL_ARC" $CTOR_CC_EXTRA -o "$COL_BIN"
+    assert_eq "w2b2_p1_c_anchor_export_collision_${mode}" "1 42 10" "$("$COL_BIN")"
+done
 
-(cd "$BC_REUSE_APP" && SIDRA_CACHE_DIR="$CACHE" "$SIDRA_BIN" build --emit-bc --dev -o "$BC_REUSE_OUT")
-# Repeat warm rebuild in-place and ensure zero leftover .tmp.* staging files
-(cd "$BC_REUSE_APP" && SIDRA_CACHE_DIR="$CACHE" "$SIDRA_BIN" build --emit-bc --dev -o "$BC_REUSE_OUT")
-if ls "$BC_REUSE_OUT"/*.tmp.* >/dev/null 2>&1; then
-    echo "FAIL [w2b2_p1_2_tmp_leak]: leftover .tmp.* files after warm --emit-bc rebuild" >&2
-    ls -la "$BC_REUSE_OUT" >&2
-    exit 1
-fi
-BC_CNT_1="$(ls "$BC_REUSE_OUT"/*.bc | wc -l | tr -d ' ')"
+CTOR_COL_IMP="$TMP_DIR/ctor_col_imp"
+cp -R "$CTOR_PROJ" "$CTOR_COL_IMP"
+cat > "$CTOR_COL_IMP/src/main.sdr" << 'EOF'
+use other.f20
+extern "__sdr_boot_ctors_anchor" def markReady(): Void
+extern init(100) def initialize(): Void = markReady()
+pub def entry(x: Int): Int = f20(x)
+EOF
+cat > "$CTOR_COL_IMP/host_imp.c" << 'EOF'
+#include <stdio.h>
+#include <stdint.h>
+static int ready = 0;
+void __sdr_boot_ctors_anchor(void) { ready++; }
+extern int64_t entry(int64_t, void *);
+int main(void) { printf("%d %lld\n", ready, (long long)entry(22, NULL)); return 0; }
+EOF
+(cd "$CTOR_COL_IMP" && SIDRA_CACHE_DIR="$CACHE" "$SIDRA_BIN" build --no-main --export entry --dev --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/ctor_colimp.a")
+${CC:-clang} "$CTOR_COL_IMP/host_imp.c" "$TMP_DIR/ctor_colimp.a" $CTOR_CC_EXTRA -o "$TMP_DIR/ctor_colimp$EXE_EXT"
+assert_eq "w2b2_p1_c_anchor_import_collision" "1 42" "$("$TMP_DIR/ctor_colimp$EXE_EXT")"
 
-# Remove m0 import & call -> CGU count drops and shard indices shift
-"$PYTHON" - "$BC_REUSE_APP/src/main.sdr" << 'PYEOF'
-import sys
-p = sys.argv[1]
-s = open(p, "r", encoding="utf-8").read()
-s = s.replace("use m0.compute_0\n", "").replace("compute_0(k) + ", "")
-open(p, "w", encoding="utf-8").write(s)
+# ------------------------------------------------------------------------------
+# 4c. P1-B: Output-to-cache inode independence (mutating user outputs in-place
+#     never modifies any cached artifact in SIDRA_CACHE_DIR)
+# ------------------------------------------------------------------------------
+IND_CACHE="$TMP_DIR/ind_cache"
+mkdir -p "$IND_CACHE"
+(cd "$APP" && SIDRA_CACHE_DIR="$IND_CACHE" "$SIDRA_BIN" build --emit-bc --dev -o "$TMP_DIR/ind1.bc")
+(cd "$APP" && SIDRA_CACHE_DIR="$IND_CACHE" "$SIDRA_BIN" build -c --dev -o "$TMP_DIR/ind1.o")
+(cd "$APP" && SIDRA_CACHE_DIR="$IND_CACHE" "$SIDRA_BIN" build --no-main --dev --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/ind1.a")
+"$PYTHON" - "$IND_CACHE" "$TMP_DIR/ind1.bc" "$TMP_DIR/ind1.o" "$TMP_DIR/ind1.a" << 'PYEOF'
+import os, sys
+cache_dir = sys.argv[1]
+outs = sys.argv[2:]
+cache_inodes = set()
+for root, _, files in os.walk(cache_dir):
+    for fn in files:
+        st = os.stat(os.path.join(root, fn))
+        cache_inodes.add((st.st_dev, st.st_ino))
+for out in outs:
+    st = os.stat(out)
+    assert (st.st_dev, st.st_ino) not in cache_inodes, f"output '{out}' shares inode with cache!"
 PYEOF
-(cd "$BC_REUSE_APP" && SIDRA_CACHE_DIR="$CACHE" "$SIDRA_BIN" build --emit-bc --dev -o "$BC_REUSE_OUT")
-if ls "$BC_REUSE_OUT"/*.tmp.* >/dev/null 2>&1; then
-    echo "FAIL [w2b2_p1_2_tmp_leak_edit]: leftover .tmp.* files after edited --emit-bc rebuild" >&2
-    ls -la "$BC_REUSE_OUT" >&2
-    exit 1
-fi
-BC_CNT_2="$(ls "$BC_REUSE_OUT"/*.bc | wc -l | tr -d ' ')"
-if [ "$BC_CNT_2" -ge "$BC_CNT_1" ]; then
-    echo "FAIL [w2b2_p1_2_bc_prune]: expected shard count to decrease after deleting m0 ($BC_CNT_1 -> $BC_CNT_2)" >&2
-    exit 1
-fi
-if [ ! -f "$BC_REUSE_OUT/user_note.txt" ] || [ ! -f "$BC_REUSE_OUT/user_extra.bc" ]; then
-    echo "FAIL [w2b2_p1_2_user_files]: unrelated user files in --emit-bc dir were deleted" >&2
-    exit 1
-fi
-# Link ALL compiler-emitted `.bc` shards (excluding user_extra.bc) and verify clean link + run
-BC_LINK_LIST="$(ls "$BC_REUSE_OUT"/[0-9]*_*.bc)"
-BC_CLANG="clang"
-if ! command -v clang >/dev/null 2>&1; then BC_CLANG="${CC:-clang}"; fi
-$BC_CLANG -Wno-override-module $BC_LINK_LIST "$SIDRA_RUNTIME" $CTOR_CC_EXTRA -o "$TMP_DIR/bc_reused_bin$EXE_EXT"
-BC_REUSED_RUN="$("$TMP_DIR/bc_reused_bin$EXE_EXT")"
-echo "$BC_REUSED_RUN" | grep -q '^W2B2:[0-9]*:13$' || {
-    echo "FAIL [w2b2_p1_2_reused_link_run]: unexpected output '$BC_REUSED_RUN'" >&2
-    exit 1
-}
-# Failed rebuild must leave previously emitted `.bc` shards intact
-printf '\nthis is invalid sidra syntax @@@\n' >> "$BC_REUSE_APP/src/main.sdr"
-set +e
-(cd "$BC_REUSE_APP" && SIDRA_CACHE_DIR="$CACHE" "$SIDRA_BIN" build --emit-bc --dev -o "$BC_REUSE_OUT" >/dev/null 2>&1)
-BC_FAIL_RC=$?
-set -e
-if [ "$BC_FAIL_RC" -eq 0 ]; then
-    echo "FAIL [w2b2_p1_2_fail_rc]: broken source unexpectedly succeeded" >&2
-    exit 1
-fi
-BC_CNT_AFTER_FAIL="$(ls "$BC_REUSE_OUT"/*.bc | wc -l | tr -d ' ')"
-assert_eq "w2b2_p1_2_preserve_on_fail" "$BC_CNT_2" "$BC_CNT_AFTER_FAIL"
-echo "PASS [w2b2_p1_2_bc_dir_reuse]: stale shards pruned ($BC_CNT_1->$BC_CNT_2), user files preserved, linked cleanly ($BC_REUSED_RUN)"
-PASS=$((PASS + 1))
+# Overwrite outputs in-place and confirm subsequent builds to fresh paths remain uncorrupted
+printf 'corrupted-user-edit' > "$TMP_DIR/ind1.bc"
+printf 'corrupted-user-edit' > "$TMP_DIR/ind1.o"
+printf 'corrupted-user-edit' > "$TMP_DIR/ind1.a"
+(cd "$APP" && SIDRA_CACHE_DIR="$IND_CACHE" "$SIDRA_BIN" build --emit-bc --dev -o "$TMP_DIR/ind2.bc")
+(cd "$APP" && SIDRA_CACHE_DIR="$IND_CACHE" "$SIDRA_BIN" build --release --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/ind2_bin$EXE_EXT")
+$BC_CLANG -Wno-override-module "$TMP_DIR/ind2.bc" "$SIDRA_RUNTIME" $CTOR_CC_EXTRA -o "$TMP_DIR/ind2_bc_bin$EXE_EXT"
+assert_eq "w2b2_p1_b_indep_bin" "$EXPECTED_OUT" "$("$TMP_DIR/ind2_bin$EXE_EXT")"
+assert_eq "w2b2_p1_b_indep_bc" "$EXPECTED_OUT" "$("$TMP_DIR/ind2_bc_bin$EXE_EXT")"
 
 # ------------------------------------------------------------------------------
-# 4d. P1-3: `--emit-bc --single-cgu` emits true LLVM bitcode for any `-o` name
-#     (no suffix, `.bc`, `.o`) in BOTH project and standalone `--no-project` modes
+# 4d. P1-3: `--emit-bc` & `--emit-bc --single-cgu` emit true LLVM bitcode for any
+#     `-o` name (no suffix, `.bc`, `.o`) in BOTH project and standalone modes
 # ------------------------------------------------------------------------------
 SINGLE_BC_PROJ="$TMP_DIR/single_bc_proj"
 mkdir -p "$SINGLE_BC_PROJ/src"
@@ -496,7 +496,11 @@ assert data in (b"BC\xc0\xde", b"\xde\xc0\x17\x0b"), f"{lbl}: '{p}' is not LLVM 
 PYEOF
     done
 done
-echo "PASS [w2b2_p1_3_single_cgu_bc]: project & standalone --emit-bc --single-cgu emit bitcode for test/test.bc/test.o"
+# Also verify project default `--emit-bc` without `-o` writes build/smallbc.bc as valid bitcode
+(cd "$SINGLE_BC_PROJ" && SIDRA_CACHE_DIR="$CACHE" "$SIDRA_BIN" build --emit-bc)
+$BC_CLANG -Wno-override-module "$SINGLE_BC_PROJ/build/smallbc.bc" "$SIDRA_RUNTIME" $CTOR_CC_EXTRA -o "$TMP_DIR/smallbc_run$EXE_EXT"
+assert_eq "w2b2_p1_3_single_bc_run" "ok" "$("$TMP_DIR/smallbc_run$EXE_EXT")"
+echo "PASS [w2b2_p1_3_single_cgu_bc]: project & standalone --emit-bc emit valid bitcode for test/test.bc/test.o/default"
 PASS=$((PASS + 1))
 
 # ------------------------------------------------------------------------------
@@ -523,9 +527,21 @@ import os, sys
 a, b = sys.argv[1:3]
 sa = os.stat(a)
 os.utime(b, ns=(sa.st_atime_ns, sa.st_mtime_ns))
+assert os.stat(a).st_mtime_ns == os.stat(b).st_mtime_ns
+assert open(a, "rb").read() != open(b, "rb").read()
 PYEOF
-# Requesting `--export red` MUST detect content mismatch and rebuild `red`, never returning stale `blu`!
-(cd "$ARC_SWAP" && SIDRA_CACHE_DIR="$CACHE" "$SIDRA_BIN" build --dev --no-main --export red --runtime "$SIDRA_RUNTIME" -o "$ARC_SWAP/lib.a")
+# Requesting `--export red` MUST detect content mismatch (no project_hit=1) and rebuild `red`,
+# then a clean repeat MUST hit project_hit=1!
+LOG_SWAP_REBUILD="$(cd "$ARC_SWAP" && SIDRA_CACHE_DIR="$CACHE" SIDRA_CACHE_STATS=1 "$SIDRA_BIN" build --dev --no-main --export red --runtime "$SIDRA_RUNTIME" -o "$ARC_SWAP/lib.a" 2>&1)"
+LOG_SWAP_WARM="$(cd "$ARC_SWAP" && SIDRA_CACHE_DIR="$CACHE" SIDRA_CACHE_STATS=1 "$SIDRA_BIN" build --dev --no-main --export red --runtime "$SIDRA_RUNTIME" -o "$ARC_SWAP/lib.a" 2>&1)"
+if printf '%s\n' "$LOG_SWAP_REBUILD" | grep -q 'project_hit=1'; then
+    echo "FAIL [w2b2_p1_4_no_false_hit]: unexpectedly hit project_hit=1 after content swap:\n$LOG_SWAP_REBUILD" >&2
+    exit 1
+fi
+if ! printf '%s\n' "$LOG_SWAP_WARM" | grep -q 'project_hit=1'; then
+    echo "FAIL [w2b2_p1_4_warm_hit]: expected project_hit=1 on repeat after rebuild:\n$LOG_SWAP_WARM" >&2
+    exit 1
+fi
 cat > "$ARC_SWAP/check_red.c" << 'EOF'
 #include <stdio.h>
 #include <stdint.h>
