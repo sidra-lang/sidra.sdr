@@ -820,6 +820,70 @@ def g(): Int = match f() {
             rn_res = request("textDocument/rename", {"textDocument": {"uri": uri}, "position": p, "newName": "readVal"}).get("result")
             assert edit_keys(rn_res) == exp_locs, f"order={idx} {label} rename: {rn_res} vs {exp_locs}"
 
+    # 11. P1-3 R2 regression: continuation binder shares the exact same name as effect op (`effect B.read(), read -> resume(read, 2)`)
+    cont_same_txt = """effect A { def read(): Int }
+effect B { def read(): Int }
+def f(): Int / {A, B} = A.read() + B.read()
+def g(): Int = match f() {
+    effect A.read() -> resume(1),
+    effect B.read(), read -> resume(read, 2),
+}
+"""
+    send({
+        "jsonrpc": "2.0", "method": "textDocument/didChange",
+        "params": {"textDocument": {"uri": uri, "version": 30}, "contentChanges": [{"text": cont_same_txt}]},
+    })
+    exp_op_b = sorted([
+        tok_key(cont_same_txt, "effect B { def read(): Int }", len("effect B { def "), 4),
+        tok_key(cont_same_txt, "B.read()", 2, 4),
+        tok_key(cont_same_txt, "effect B.read(),", len("effect B."), 4),
+    ])
+    exp_cont = sorted([
+        tok_key(cont_same_txt, ", read ->", 2, 4),
+        tok_key(cont_same_txt, "resume(read, 2)", len("resume("), 4),
+    ])
+    cont_decl_line = cont_same_txt[:cont_same_txt.index(", read ->")].count("\n")
+    cont_decl_col = tok_key(cont_same_txt, ", read ->", 2, 4)[1]
+
+    def apply_edits(txt, ren_res):
+        lines = txt.splitlines(keepends=True)
+        offsets = [0]
+        for ln in lines:
+            offsets.append(offsets[-1] + len(ln))
+        edits = sorted(
+            ((ren_res or {}).get("changes") or {}).get(uri) or [],
+            key=lambda e: (e["range"]["start"]["line"], e["range"]["start"]["character"]),
+            reverse=True,
+        )
+        out = txt
+        for e in edits:
+            s = offsets[e["range"]["start"]["line"]] + e["range"]["start"]["character"]
+            t = offsets[e["range"]["end"]["line"]] + e["range"]["end"]["character"]
+            out = out[:s] + e["newText"] + out[t:]
+        return out
+
+    for label, needle, offset, exp_line, exp_col, exp_locs, new_nm in [
+        ("call_B", "B.read()", 3, 1, None, exp_op_b, "readVal"),
+        ("arm_B", "effect B.read(),", len("effect B.") + 1, 1, None, exp_op_b, "readVal"),
+        ("cont_decl", ", read ->", 3, cont_decl_line, cont_decl_col, exp_cont, "kCont"),
+        ("cont_use", "resume(read, 2)", len("resume(") + 1, cont_decl_line, cont_decl_col, exp_cont, "kCont"),
+    ]:
+        p = pos_of(cont_same_txt, needle, offset)
+        d_res = request("textDocument/definition", {"textDocument": {"uri": uri}, "position": p}).get("result") or {}
+        if label != "cont_decl":
+            assert d_res.get("range", {}).get("start", {}).get("line") == exp_line, f"{label} def: {d_res}"
+            if exp_col is not None:
+                assert d_res.get("range", {}).get("start", {}).get("character") == exp_col, f"{label} def col: {d_res}"
+        rf_res = request("textDocument/references", {"textDocument": {"uri": uri}, "position": p, "context": {"includeDeclaration": True}}).get("result") or []
+        assert sorted(loc_key(x) for x in rf_res) == exp_locs, f"{label} refs: {rf_res} vs {exp_locs}"
+        rn_res = request("textDocument/rename", {"textDocument": {"uri": uri}, "position": p, "newName": new_nm}).get("result")
+        assert edit_keys(rn_res) == exp_locs, f"{label} rename: {rn_res} vs {exp_locs}"
+        renamed_path = os.path.join(proj_dir, f"renamed_{label}.sdr")
+        with open(renamed_path, "w", encoding="utf-8") as rf:
+            rf.write(apply_edits(cont_same_txt, rn_res))
+        chk = subprocess.run([sidra_bin, "check", "--no-project", "--no-cache", renamed_path], capture_output=True, text=True)
+        assert chk.returncode == 0, f"{label} renamed file failed sidra check: {chk.stdout}{chk.stderr}"
+
     request("shutdown")
     send({"jsonrpc": "2.0", "method": "exit"})
     proc.wait(timeout=10)
