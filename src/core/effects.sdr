@@ -52,12 +52,12 @@ use core.ir.{
 }
 use core.effects.ev.{
     EffPassCtx,
-    epNextId, effNeedsAbort, effRowNeedsAbort, effNeedsCps, effRowNeedsCps,
-    mkTm, mkVarTm, mkIntTm, mkBoolTm, mkUnitTm, mkEffResTy, mkCpsContTy,
+    epNextId, effNeedsAbort, effRowNeedsAbort, effNeedsCps, effRowNeedsCps, arrNeedsCps, typeMentionsResumeInAdtReg,
+    mkTm, mkVarTm, mkIntTm, mkBoolTm, mkUnitTm, mkEffResTy, mkCpsStepTy, mkCpsContTy,
     ensureEffResAdt, ensureEffSlotAdt, mkEffOkTm, mkEffAbortTm,
     mkCellNewTm, mkCellGetTm, mkCellSetTm,
     ensureWrapped, curDepthTerm, isTrivialCoreTerm,
-    ensureEffRecAdt, effRowEvRecTypes,
+    ensureEffRecAdt, ensureEffResumeAdt, effRowEvRecTypes,
     eraseEffType, eraseAbortClsType, eraseMaybeAbortSlotTy, eraseEffScheme, eraseEffTypeList,
     needsEffCoercion, listNthTypeOrVoid, buildWildcardPatWithVarEff,
     setEffErr, lookupEvVar, registerSynthFn, coerceErasedTerm
@@ -69,7 +69,7 @@ use core.effects.fiber.{
 use core.effects.cps.{
     CpsRes, CrDirect, CrCps,
     alphaRenameShadowedLocals,
-    mkCpsNextPidTm, bindHandlerOpOuterEvsCps, finalizeCpsRes,
+    mkCpsNextPidTm, bindHandlerOpOuterEvsCps, finalizeCpsRes, runCpsStepToDirect,
     lowerHandleL1Cps, lowerHandleL2RunCps, lowerHandleL3Cps, transformTermCps
 }
 
@@ -253,8 +253,8 @@ def buildHandlerEvRecords(
             forEachZip(opTerms, pureOpTys, (opTm: TaggedTerm, pureOpTy: Type) -> {
                 let (opLowered, _) = transformTermEff(ep, opTm, evEnv, depthTmOpt, None);
                 let opRawTy = schemeBody(opTm.tscm);
-                let opOuterEff = match opRawTy { TyArr(_, ef, _, _) -> ef, _ -> tyEffEmpty() };
-                let opIsCps = effRowNeedsCps(ep, opOuterEff);
+                let (opOuterEff, opPs) = match opRawTy { TyArr(_, ef, ps, _) -> (ef, ps), _ -> (tyEffEmpty(), Nil) };
+                let opIsCps = arrNeedsCps(ep, opOuterEff, opPs);
                 let opIsAb = termIsAbortCls(ep, opTm) || effRowNeedsAbort(ep, opOuterEff);
                 let adapted =
                     if (effIsCps || opIsCps) bindHandlerOpOuterEvsCps(ep, opLowered, opRawTy, pureOpTy, evEnv, effIsCps, opIsCps, effIsAb, opIsAb)
@@ -629,9 +629,16 @@ def transformTermEff(
             bindEffListRec(ep, sp, allItems, Nil, erasedTy, vals -> match vals {
                 Cons(cVal, nArgs) -> {
                     let evArgs = listMap(effRowEvRecTypes(ep, calleeEff), entry -> { let (eid, _, ety) = entry; mkVarTm(sp, ety, lookupEvVar(ep, sp, evEnv, eid)) });
+                    let callCps = arrNeedsCps(ep, calleeEff, paramTys);
                     let callAb = effRowNeedsAbort(ep, calleeEff);
-                    let fullArgs = if (callAb) listAppend(listAppend(nArgs, evArgs), [curDepthTerm(sp, depthTmOpt)]) else listAppend(nArgs, evArgs);
-                    (mkTm(sp, if (callAb) mkEffResTy(erasedTy) else erasedTy, TmApplyCls(cVal, fullArgs)), callAb)
+                    if (callCps) {
+                        (runCpsStepToDirect(ep, sp, erasedTy, callAb, kDone ->
+                            mkTm(sp, mkCpsStepTy(), TmApplyCls(cVal, listAppend(listAppend(nArgs, evArgs), [curDepthTerm(sp, depthTmOpt), kDone])))
+                        ), callAb)
+                    } else {
+                        let fullArgs = if (callAb) listAppend(listAppend(nArgs, evArgs), [curDepthTerm(sp, depthTmOpt)]) else listAppend(nArgs, evArgs);
+                        (mkTm(sp, if (callAb) mkEffResTy(erasedTy) else erasedTy, TmApplyCls(cVal, fullArgs)), callAb)
+                    }
                 },
                 Nil -> (mkTm(sp, erasedTy, TmApplyCls(nCallee, Nil)), false),
             })
@@ -709,7 +716,6 @@ def transformTermEff(
                             match lowerHandleL3Cps(
                                 ep, sp, vd, scrutThunk, valHandler, evMkTerms, evEnv, depthTmOpt,
                                 (t, expOpt) -> transformTermEff(ep, t, evEnv, depthTmOpt, expOpt),
-                                (t, ee, dOpt, expOpt) -> transformTermEff(ep, t, ee, dOpt, expOpt),
                                 t -> termIsAbortCls(ep, t)
                             ) {
                                 CrDirect(tm, w) -> (tm, w),
@@ -728,11 +734,38 @@ def transformTermEff(
             } else if (vd.vname == "$eff$resume" || (vd.vname == "resume" && !mapContains(ep.epOrigFns, "resume") && !mapContains(ep.epCtx.kExterns, "resume"))) {
                 match args {
                     Cons(kArg, Cons(valArg, Nil)) ->
-                        lowerResumeCallEff(
-                            ep, sp, kArg, valArg, erasedTy, evEnv, depthTmOpt,
-                            (t, expOpt) -> transformTermEff(ep, t, evEnv, depthTmOpt, expOpt),
-                            (t, w, vt, rt, k) -> bindEffSingle(ep, sp, t, w, vt, rt, k)
-                        ),
+                        if (ep.epUseCps) {
+                            match schemeBody(kArg.tscm) {
+                                TyComp(TyComp(TyComp(TyCon("Resume"), argRawTy), resRawTy), effRow) -> {
+                                    let (resAdt, resFnTy, _) = ensureEffResumeAdt(ep, argRawTy, resRawTy, effRow);
+                                    let (nk, kw) = transformTermEff(ep, kArg, evEnv, depthTmOpt, None);
+                                    let (nv, vw) = transformTermEff(ep, valArg, evEnv, depthTmOpt, Some(argRawTy));
+                                    let erasedArgTy = eraseEffType(ep, argRawTy);
+                                    let callAb = effRowNeedsAbort(ep, effRow);
+                                    bindEffSingle(ep, sp, nk, kw, TyCon(resAdt), erasedTy, kVal ->
+                                        bindEffSingle(ep, sp, nv, vw, erasedArgTy, erasedTy, vVal -> {
+                                            let evArgs = listMap(effRowEvRecTypes(ep, effRow), entry -> { let (eid, _, ety) = entry; mkVarTm(sp, ety, lookupEvVar(ep, sp, evEnv, eid)) });
+                                            let rfNm = "$eff$krf$" + intToStr(epNextId(ep));
+                                            (runCpsStepToDirect(ep, sp, erasedTy, callAb, kDone ->
+                                                mkTm(sp, mkCpsStepTy(), TmMatch(kVal, [
+                                                    CoreArm {
+                                                        caPat: PatCtor(resAdt, [PatVar(rfNm, sp), PatWild]), caGuard: None,
+                                                        caBody: mkTm(sp, mkCpsStepTy(), TmApplyCls(mkVarTm(sp, resFnTy, rfNm), listAppend(Cons(vVal, evArgs), [curDepthTerm(sp, depthTmOpt), kDone]))),
+                                                    },
+                                                ]))
+                                            ), callAb)
+                                        })
+                                    )
+                                },
+                                _ -> (mkUnitTm(sp), false),
+                            }
+                        } else {
+                            lowerResumeCallEff(
+                                ep, sp, kArg, valArg, erasedTy, evEnv, depthTmOpt,
+                                (t, expOpt) -> transformTermEff(ep, t, evEnv, depthTmOpt, expOpt),
+                                (t, w, vt, rt, k) -> bindEffSingle(ep, sp, t, w, vt, rt, k)
+                            )
+                        },
                     _ -> (mkUnitTm(sp), false),
                 }
             } else if (vd.vname == "$eff$discontinue" || (vd.vname == "discontinue" && !mapContains(ep.epOrigFns, "discontinue") && !mapContains(ep.epCtx.kExterns, "discontinue"))) {
@@ -759,8 +792,8 @@ def transformTermEff(
                 forEach(args, (a: TaggedTerm) -> match a.tnode {
                     TmLit(LitStr(targetName)) ->
                         forEach(mapGet(ep.epOrigFns, targetName), (tfd: FunDef) -> {
-                            let tEff = match schemeBody(tfd.fnScm) { TyArr(_, ef, _, _) -> ef, _ -> tyEffEmpty() };
-                            if (!isEffEmptyType(tEff) || effRowNeedsAbort(ep, tEff) || mapContains(ep.epAbortClsSet, targetName)) {
+                            let (tEff, tPs) = match schemeBody(tfd.fnScm) { TyArr(_, ef, ps, _) -> (ef, ps), _ -> (tyEffEmpty(), Nil) };
+                            if (!isEffEmptyType(tEff) || effRowNeedsAbort(ep, tEff) || arrNeedsCps(ep, tEff, tPs) || mapContains(ep.epAbortClsSet, targetName)) {
                                 setEffErr(ep, sp, "effect", "cFnPtrTyped target '" + targetName + "' must be pure (/ {}) with zero evidence parameters")
                             }
                         }),
@@ -830,15 +863,29 @@ def transformTermEff(
                     })
                 },
                 None -> {
+                    let isKnownFn = mapContains(ep.epOrigFns, vd.vname);
                     let calleeRawTy = match mapGet(ep.epOrigFns, vd.vname) { Some(fd) -> schemeBody(fd.fnScm), None -> schemeBody(vd.vscm) };
                     let (calleeEff, paramTys) = match calleeRawTy { TyArr(_, ef, ps, _) -> (ef, ps), _ -> (tyEffEmpty(), Nil) };
                     let argItems = transformArgListWithExpected(ep, args, paramTys, evEnv, depthTmOpt);
+                    let callCps = isKnownFn && arrNeedsCps(ep, calleeEff, paramTys);
                     let callAb = effRowNeedsAbort(ep, calleeEff);
+                    let nVdTy =
+                        if (isKnownFn) eraseEffType(ep, calleeRawTy)
+                        else match calleeRawTy {
+                            TyArr(m, _, ps, r) -> TyArr(m, TyVoid, eraseEffTypeList(ep, ps), eraseEffType(ep, r)),
+                            _ -> eraseEffType(ep, calleeRawTy),
+                        };
                     bindEffListRec(ep, sp, argItems, Nil, erasedTy, nArgs -> {
                         let evArgs = listMap(effRowEvRecTypes(ep, calleeEff), entry -> { let (eid, _, ety) = entry; mkVarTm(sp, ety, lookupEvVar(ep, sp, evEnv, eid)) });
-                        let fullArgs = if (callAb) listAppend(listAppend(nArgs, evArgs), [curDepthTerm(sp, depthTmOpt)]) else listAppend(nArgs, evArgs);
-                        let nVd = VarDecl { vname: vd.vname, vscm: ScmMono(eraseEffType(ep, calleeRawTy)) };
-                        (mkTm(sp, if (callAb) mkEffResTy(erasedTy) else erasedTy, TmApplyDir(nVd, fullArgs)), callAb)
+                        let nVd = VarDecl { vname: vd.vname, vscm: ScmMono(nVdTy) };
+                        if (callCps) {
+                            (runCpsStepToDirect(ep, sp, erasedTy, callAb, kDone ->
+                                mkTm(sp, mkCpsStepTy(), TmApplyDir(nVd, listAppend(listAppend(nArgs, evArgs), [curDepthTerm(sp, depthTmOpt), kDone])))
+                            ), callAb)
+                        } else {
+                            let fullArgs = if (callAb) listAppend(listAppend(nArgs, evArgs), [curDepthTerm(sp, depthTmOpt)]) else listAppend(nArgs, evArgs);
+                            (mkTm(sp, if (callAb) mkEffResTy(erasedTy) else erasedTy, TmApplyDir(nVd, fullArgs)), callAb)
+                        }
                     })
                 },
             },
@@ -853,6 +900,8 @@ def transformTermEff(
 
 def scanTermAbortInfo(
     tm: TaggedTerm,
+    useCps: Bool,
+    adtReg: Map String AdtInfo,
     abortEffs: Map String Bool,
     l3Effs: Map String Bool,
     depsRev: Cell (List (Type, String)),
@@ -894,12 +943,16 @@ def scanTermAbortInfo(
                         let effId = unwrapOr(typeHeadName(schemeBody(evMk.tscm)), "");
                         if (effId != "") {
                             mapInsert(abortEffs, effId, true);
+                            if (useCps && typeMentionsResumeInAdtReg(adtReg, schemeBody(evMk.tscm))) mapInsert(l3Effs, effId, true);
                             if (!isEffEmptyType(outerEff)) depsRev <- Cons((outerEff, effId), @depsRev)
                         }
                     },
                     TmApplyDir(mkVd, _) if (strStartsWith(mkVd.vname, "$eff$mk$")) -> {
                         let effId = unwrapOr(typeHeadName(schemeBody(evMk.tscm)), "");
-                        if (effId != "" && !isEffEmptyType(outerEff)) depsRev <- Cons((outerEff, effId), @depsRev)
+                        if (effId != "") {
+                            if (useCps && typeMentionsResumeInAdtReg(adtReg, schemeBody(evMk.tscm))) mapInsert(l3Effs, effId, true);
+                            if (!isEffEmptyType(outerEff)) depsRev <- Cons((outerEff, effId), @depsRev)
+                        }
                     },
                     _ -> (),
                 })
@@ -907,7 +960,7 @@ def scanTermAbortInfo(
         },
         _ -> (),
     };
-    eachChild(tm, c -> scanTermAbortInfo(c, abortEffs, l3Effs, depsRev, slotThunksRev, slotUsersRev, hasAbortOut))
+    eachChild(tm, c -> scanTermAbortInfo(c, useCps, adtReg, abortEffs, l3Effs, depsRev, slotThunksRev, slotUsersRev, hasAbortOut))
 }
 
 pub def lowerEffectsInCore(
@@ -946,6 +999,7 @@ pub def lowerEffectsInCoreMode(
                     idx <- i + 1;
                     let isNever = typesEqual(op.eoiRetTy, TyCon("Never"));
                     if (isNever) mapInsert(abortEffs, effId, true);
+                    if (useCps && any(op.eoiParamTys, pt -> typeMentionsResumeInAdtReg(ctx.kAdtReg, pt))) mapInsert(l3Effs, effId, true);
                     mapInsert(opLookup, op.eoiFullName, (effId, i, total, isNever))
                 })
             })
@@ -959,7 +1013,7 @@ pub def lowerEffectsInCoreMode(
             forEach(mapGet(fns, fnm), (fd: FunDef) -> {
                 let hasAb = cell false;
                 let sUsers: Cell (List String) = cell Nil;
-                scanTermAbortInfo(fd.fnBody, abortEffs, l3Effs, depsRev, slotThunksRev, sUsers, hasAb);
+                scanTermAbortInfo(fd.fnBody, useCps, ctx.kAdtReg, abortEffs, l3Effs, depsRev, slotThunksRev, sUsers, hasAb);
                 if (@hasAb) mapInsert(abortClsSet, fnm, true);
                 forEach(@sUsers, sn -> fnSlotUsersRev <- Cons((fnm, sn), @fnSlotUsersRev))
             })
@@ -967,7 +1021,7 @@ pub def lowerEffectsInCoreMode(
         forEach(globals, (g: GlobalValDef) -> {
             let dummy = cell false;
             let sUsers: Cell (List String) = cell Nil;
-            scanTermAbortInfo(g.gvInit, abortEffs, l3Effs, depsRev, slotThunksRev, sUsers, dummy)
+            scanTermAbortInfo(g.gvInit, useCps, ctx.kAdtReg, abortEffs, l3Effs, depsRev, slotThunksRev, sUsers, dummy)
         });
         let slotThunks = listRev(@slotThunksRev);
         let fnSlotUsers = listRev(@fnSlotUsersRev);
@@ -1031,9 +1085,9 @@ pub def lowerEffectsInCoreMode(
             forEach(mapGet(fns, fnm), (fd: FunDef) -> {
                 ep.epCurrentFn <- fnm;
                 let fnRawTy = schemeBody(fd.fnScm);
-                let (fnEff, fnRetRawOpt) = match fnRawTy { TyArr(_, ef, _, r) -> (ef, Some(r)), _ -> (tyEffEmpty(), None) };
+                let (fnEff, fnParamRawTys, fnRetRawOpt) = match fnRawTy { TyArr(_, ef, ps, r) -> (ef, ps, Some(r)), _ -> (tyEffEmpty(), Nil, None) };
                 let isAbortCls = mapContains(ep.epAbortClsSet, fnm);
-                let fnCps = effRowNeedsCps(ep, fnEff);
+                let fnCps = arrNeedsCps(ep, fnEff, fnParamRawTys);
                 let fnAb = effRowNeedsAbort(ep, fnEff) || isAbortCls;
                 let evEnvRev: Cell (List (String, String)) = cell Nil;
                 let evParamsRev: Cell (List VarDecl) = cell Nil;
@@ -1067,7 +1121,6 @@ pub def lowerEffectsInCoreMode(
                         let cpsRes = transformTermCps(
                             ep, renamedBody, evEnv, depthTmOpt, fnRetRawOpt, locNames,
                             (t, expOpt) -> transformTermEff(ep, t, evEnv, depthTmOpt, expOpt),
-                            (t, ee, dOpt, expOpt) -> transformTermEff(ep, t, ee, dOpt, expOpt),
                             t -> termIsAbortCls(ep, t)
                         );
                         (fParams, finalizeCpsRes(ep, fd.fnSpan, cpsRes, erasedRetTy, mkVarTm(fd.fnSpan, kTy, kNm)))

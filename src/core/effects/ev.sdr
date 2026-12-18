@@ -77,6 +77,42 @@ pub def effNeedsCps(ep: EffPassCtx, effId: String): Bool =
 pub def effRowNeedsCps(ep: EffPassCtx, effRow: Type): Bool =
     ep.epUseCps && effRowHasLayer3(ep, effRow)
 
+def typeMentionsResumeInAdtsRec(adtReg: Map String AdtInfo, ty: Type, visited: Map String Bool): Bool = match ty {
+    TyCon("Resume") -> true,
+    TyCon(n) ->
+        if (mapContains(visited, n)) false
+        else match mapGet(adtReg, n) {
+            Some(ai) -> {
+                mapInsert(visited, n, true);
+                any(ai.variants, (vi: VariantInfo) -> any(vi.fieldTypes, ft -> typeMentionsResumeInAdtsRec(adtReg, ft, visited)))
+            },
+            None -> false,
+        },
+    TyTuple(es) -> any(es, e -> typeMentionsResumeInAdtsRec(adtReg, e, visited)),
+    TyArr(_, _, ps, r) ->
+        any(ps, p -> typeMentionsResumeInAdtsRec(adtReg, p, visited))
+        || typeMentionsResumeInAdtsRec(adtReg, r, visited),
+    TyComp(b, a) ->
+        typeMentionsResumeInAdtsRec(adtReg, b, visited)
+        || typeMentionsResumeInAdtsRec(adtReg, a, visited),
+    _ -> false,
+}
+
+pub def typeMentionsResumeInAdtReg(adtReg: Map String AdtInfo, ty: Type): Bool =
+    typeMentionsResumeInAdtsRec(adtReg, ty, mapNew())
+
+pub def typeMentionsResumeInAdts(ep: EffPassCtx, ty: Type): Bool =
+    typeMentionsResumeInAdtReg(ep.epCtx.kAdtReg, ty)
+
+// Unified CPS calling-convention predicate: a function type uses CPS iff
+// `ep.epUseCps` is enabled AND either its effect row touches a Layer 3 effect
+// OR any parameter type mentions `Resume` (directly or through a container/ADT).
+// This makes every L3 handler arm, `let f = resume` alias, generic `applyK`,
+// and higher-order `Resume` combinator natively CPS with zero syntax whitelisting,
+// while leaving pure / L1 / L2 programs and non-`Resume` functions 100% direct.
+pub def arrNeedsCps(ep: EffPassCtx, eff: Type, ps: List Type): Bool =
+    ep.epUseCps && (effRowNeedsCps(ep, eff) || any(ps, p -> typeMentionsResumeInAdts(ep, p)))
+
 pub def effNeedsAbort(ep: EffPassCtx, effId: String): Bool = mapContains(ep.epAbortEffs, effId)
 
 pub def effRowNeedsAbort(ep: EffPassCtx, effRow: Type): Bool =
@@ -238,32 +274,6 @@ pub def effRowEvRecTypes(ep: EffPassCtx, effRow: Type): List (String, String, Ty
         })
     }
 
-pub def effResumeHasStepField(ep: EffPassCtx, effRow: Type): Bool =
-    ep.epUseCps && !effRowNeedsCps(ep, effRow)
-
-pub def mkResumeStepFnTy(ep: EffPassCtx, argTy: Type, resTy: Type, effRow: Type): Type = {
-    ensureEffCpsStepAdt(ep);
-    let erasedArg = eraseEffType(ep, argTy);
-    let erasedRes = eraseEffType(ep, resTy);
-    let evTys = listMap(effRowEvRecTypes(ep, effRow), entry -> { let (_, _, ety) = entry; ety });
-    let isAb = effRowNeedsAbort(ep, effRow);
-    if (isAb) ensureEffResAdt(ep);
-    let outerRetTy = if (isAb) mkEffResTy(erasedRes) else erasedRes;
-    let doneKTy = TyArr(TyVoid, TyVoid, [outerRetTy], mkCpsStepTy());
-    let tailTys = if (isAb) [TyCon("Int"), doneKTy] else [doneKTy];
-    TyArr(TyVoid, TyVoid, Cons(erasedArg, listAppend(evTys, tailTys)), mkCpsStepTy())
-}
-
-pub def mkResumeFieldPat(ep: EffPassCtx, effRow: Type, resAdt: String, fieldIdx: Int, varName: String, sp: Span): Pattern =
-    if (effResumeHasStepField(ep, effRow)) {
-        if (fieldIdx == 0) PatCtor(resAdt, [PatVar(varName, sp), PatWild, PatWild])
-        else if (fieldIdx == 1) PatCtor(resAdt, [PatWild, PatVar(varName, sp), PatWild])
-        else PatCtor(resAdt, [PatWild, PatWild, PatVar(varName, sp)])
-    } else {
-        if (fieldIdx == 0) PatCtor(resAdt, [PatVar(varName, sp), PatWild])
-        else PatCtor(resAdt, [PatWild, PatVar(varName, sp)])
-    }
-
 pub def ensureEffResumeAdt(ep: EffPassCtx, argTy: Type, resTy: Type, effRow: Type): (String, Type, Type) = {
     let key = mangleType(TyComp(TyComp(TyComp(TyCon("Resume"), argTy), resTy), canonicalizeEffRowCore(effRow)));
     match mapGet(ep.epResumeAdts, key) {
@@ -272,19 +282,21 @@ pub def ensureEffResumeAdt(ep: EffPassCtx, argTy: Type, resTy: Type, effRow: Typ
             let adtName = "$EffResume$" + key;
             // Insert placeholder before recursive erasure in case `argTy`/`resTy` references `Resume`
             mapInsert(ep.epResumeAdts, key, (adtName, TyVoid, TyVoid));
-            let resFnTy = eraseEffType(ep, TyArr(TyVoid, effRow, [argTy], resTy));
+            let resFnTy =
+                if (ep.epUseCps) {
+                    ensureEffResAdt(ep);
+                    ensureEffCpsStepAdt(ep);
+                    let ea = eraseEffType(ep, argTy);
+                    let er = eraseEffType(ep, resTy);
+                    let evTys = listMap(effRowEvRecTypes(ep, effRow), entry -> { let (_, _, ety) = entry; ety });
+                    TyArr(TyVoid, TyVoid, Cons(ea, listAppend(evTys, [TyCon("Int"), mkCpsContTy(er)])), mkCpsStepTy())
+                } else eraseEffType(ep, TyArr(TyVoid, effRow, [argTy], resTy));
             let discFnTy = eraseEffType(ep, TyArr(TyVoid, effRow, Nil, TyCon("Bool")));
-            let (fTys, fNames) =
-                if (effResumeHasStepField(ep, effRow)) {
-                    let stepFnTy = mkResumeStepFnTy(ep, argTy, resTy, effRow);
-                    ([resFnTy, discFnTy, stepFnTy], Some(["resumeFn", "tryDiscFn", "resumeStepFn"]))
-                } else {
-                    ([resFnTy, discFnTy], Some(["resumeFn", "tryDiscFn"]))
-                };
+            let fTys = [resFnTy, discFnTy];
             let ctorScm = ScmMono(TyArr(TyVoid, TyVoid, fTys, TyCon(adtName)));
             let vinfo = VariantInfo {
                 vname: adtName, tag: 0,
-                fieldNames: fNames,
+                fieldNames: Some(["resumeFn", "tryDiscFn"]),
                 fieldTypes: fTys, ctorScm: ctorScm,
             };
             mapInsert(ep.epCtx.kAdtReg, adtName, AdtInfo { adtName: adtName, typeParams: Nil, variants: [vinfo], isCStruct: false, isOpaque: false });
@@ -305,11 +317,12 @@ pub def eraseEffType(ep: EffPassCtx, ty: Type): Type = match ty {
     TyArr(m, eff, ps, r) -> {
         let eps = listMap(ps, p -> eraseEffType(ep, p));
         let er = eraseEffType(ep, r);
-        if (isEffEmptyType(eff)) TyArr(m, TyVoid, eps, er)
+        let isCps = arrNeedsCps(ep, eff, ps);
+        if (!isCps && isEffEmptyType(eff)) TyArr(m, TyVoid, eps, er)
         else {
             let evTys = listMap(effRowEvRecTypes(ep, eff), entry -> { let (_, _, ety) = entry; ety });
             let withEvs = listAppend(eps, evTys);
-            if (effRowNeedsCps(ep, eff)) {
+            if (isCps) {
                 ensureEffResAdt(ep);
                 ensureEffCpsStepAdt(ep);
                 TyArr(m, TyVoid, listAppend(withEvs, [TyCon("Int"), mkCpsContTy(er)]), mkCpsStepTy())
@@ -330,7 +343,7 @@ pub def eraseAbortClsType(ep: EffPassCtx, ty: Type): Type = match ty {
         let eps = listMap(ps, p -> eraseEffType(ep, p));
         let er = eraseEffType(ep, r);
         let evTys = listMap(effRowEvRecTypes(ep, eff), entry -> { let (_, _, ety) = entry; ety });
-        if (effRowNeedsCps(ep, eff)) {
+        if (arrNeedsCps(ep, eff, ps)) {
             ensureEffCpsStepAdt(ep);
             TyArr(m, TyVoid, listAppend(listAppend(eps, evTys), [TyCon("Int"), mkCpsContTy(er)]), mkCpsStepTy())
         } else {
@@ -414,6 +427,138 @@ def effCoerceMaxTypeNodes(): Int = 512
 pub def coerceErasedTerm(ep: EffPassCtx, tm: TaggedTerm, srcTy: Type, dstTy: Type): TaggedTerm =
     coerceErasedTermRec(ep, tm, srcTy, dstTy, 0, None)
 
+def coerceArrowTerm(
+    ep: EffPassCtx,
+    tm: TaggedTerm,
+    erasedSrc: Type,
+    erasedDst: Type,
+    e1: Type,
+    ps1: List Type,
+    r1: Type,
+    srcCps: Bool,
+    e2: Type,
+    ps2: List Type,
+    r2: Type,
+    dstCps: Bool,
+    depth: Int,
+    rootAdtOpt: Option String
+): TaggedTerm = {
+    let sp = tm.tspan;
+    let srcAb = effRowNeedsAbort(ep, e1);
+    let dstAb = effRowNeedsAbort(ep, e2);
+    let (fnVarName, wrapLet) = match tm.tnode { TmVar(vn) -> (vn, false), _ -> ("$eff$cf$" + intToStr(epNextId(ep)), true) };
+    let clsFnName = @ep.epCurrentFn + ".inner.closure.eff_coerce" + intToStr(epNextId(ep));
+    let pDeclsRev: Cell (List VarDecl) = cell Nil;
+    let callArgsRev: Cell (List TaggedTerm) = cell Nil;
+    let pi = cell 0;
+    forEachZip(ps1, ps2, (p1, p2) -> {
+        let i = @pi;
+        pi <- i + 1;
+        let pnm = "$eff$cp" + intToStr(i);
+        let ep2 = eraseEffType(ep, p2);
+        pDeclsRev <- Cons(VarDecl { vname: pnm, vscm: ScmMono(ep2) }, @pDeclsRev);
+        callArgsRev <- Cons(coerceErasedTermRec(ep, mkVarTm(sp, ep2, pnm), p2, p1, depth + 1, rootAdtOpt), @callArgsRev)
+    });
+    let evEnv2Rev: Cell (List (String, String)) = cell Nil;
+    let evDeclsRev: Cell (List VarDecl) = cell Nil;
+    forEach(effRowEvRecTypes(ep, e2), entry -> {
+        let (eid, _, ety) = entry;
+        let evNm = "$eff$cev$" + intToStr(epNextId(ep));
+        evEnv2Rev <- Cons((eid, evNm), @evEnv2Rev);
+        evDeclsRev <- Cons(VarDecl { vname: evNm, vscm: ScmMono(ety) }, @evDeclsRev)
+    });
+    let depthParamNm = "$eff$cd$" + intToStr(epNextId(ep));
+    let kParamNm = "$eff$ck$" + intToStr(epNextId(ep));
+    let evEnv2 = listRev(@evEnv2Rev);
+    let evCallArgs0 = listMap(effRowEvRecTypes(ep, e1), entry -> {
+        let (eid, _, ety) = entry;
+        mkVarTm(sp, ety, lookupEvVar(ep, sp, evEnv2, eid))
+    });
+    let er1 = eraseEffType(ep, r1);
+    let er2 = eraseEffType(ep, r2);
+    let kParamTy = mkCpsContTy(er2);
+    let coercedBody =
+        if (dstCps) {
+            let kVar = mkVarTm(sp, kParamTy, kParamNm);
+            if (srcCps) {
+                if (!needsEffCoercion(r1, r2)) {
+                    let evCallArgs = listAppend(evCallArgs0, [mkVarTm(sp, TyCon("Int"), depthParamNm), kVar]);
+                    mkTm(sp, mkCpsStepTy(), TmApplyCls(mkVarTm(sp, erasedSrc, fnVarName), listAppend(listRev(@callArgsRev), evCallArgs)))
+                } else {
+                    let cResNm = "$eff$cr$" + intToStr(epNextId(ep));
+                    let okV = "$eff$cok$" + intToStr(epNextId(ep));
+                    let pidV = "$eff$cpid$" + intToStr(epNextId(ep));
+                    let coercedOk = coerceErasedTermRec(ep, mkVarTm(sp, er1, okV), r1, r2, depth + 1, rootAdtOpt);
+                    let ckBody = mkTm(sp, mkCpsStepTy(), TmMatch(mkVarTm(sp, mkEffResTy(er1), cResNm), [
+                        CoreArm { caPat: PatCtor("$EffOk", [PatVar(okV, sp)]), caGuard: None, caBody: mkTm(sp, mkCpsStepTy(), TmApplyCls(kVar, [mkEffOkTm(ep, sp, coercedOk, er2)])) },
+                        CoreArm { caPat: PatCtor("$EffAbort", [PatVar(pidV, sp)]), caGuard: None, caBody: mkTm(sp, mkCpsStepTy(), TmApplyCls(kVar, [mkEffAbortTm(ep, sp, mkVarTm(sp, TyCon("Int"), pidV), er2)])) },
+                    ]));
+                    let ckTy = mkCpsContTy(er1);
+                    let ckFnName = @ep.epCurrentFn + ".inner.closure.eff_ccoercek" + intToStr(epNextId(ep));
+                    registerSynthFn(ep, FunDef {
+                        fnName: ckFnName, fnSpan: sp, fnScm: ScmMono(ckTy),
+                        fnParams: [VarDecl { vname: cResNm, vscm: ScmMono(mkEffResTy(er1)) }],
+                        fnFvs: [VarDecl { vname: kParamNm, vscm: ScmMono(kParamTy) }],
+                        fnBody: ckBody,
+                    }, true);
+                    let ckTmp = "$eff$ckc$" + intToStr(epNextId(ep));
+                    let evCallArgs = listAppend(evCallArgs0, [mkVarTm(sp, TyCon("Int"), depthParamNm), mkVarTm(sp, ckTy, ckTmp)]);
+                    mkTm(sp, mkCpsStepTy(), TmMakeCls(
+                        VarDecl { vname: ckTmp, vscm: ScmMono(ckTy) },
+                        ClosureSpec { clsEntry: ckFnName, clsFvs: [kParamNm] },
+                        mkTm(sp, mkCpsStepTy(), TmApplyCls(mkVarTm(sp, erasedSrc, fnVarName), listAppend(listRev(@callArgsRev), evCallArgs)))
+                    ))
+                }
+            } else {
+                let evCallArgs = if (srcAb) listAppend(evCallArgs0, [mkVarTm(sp, TyCon("Int"), depthParamNm)]) else evCallArgs0;
+                let rawCall = mkTm(sp, if (srcAb) mkEffResTy(er1) else er1, TmApplyCls(mkVarTm(sp, erasedSrc, fnVarName), listAppend(listRev(@callArgsRev), evCallArgs)));
+                if (!srcAb) {
+                    let coercedVal = coerceErasedTermRec(ep, rawCall, r1, r2, depth + 1, rootAdtOpt);
+                    mkTm(sp, mkCpsStepTy(), TmApplyCls(kVar, [mkEffOkTm(ep, sp, coercedVal, er2)]))
+                } else {
+                    let okV = "$eff$cok$" + intToStr(epNextId(ep));
+                    let pidV = "$eff$cpid$" + intToStr(epNextId(ep));
+                    let coercedOk = coerceErasedTermRec(ep, mkVarTm(sp, er1, okV), r1, r2, depth + 1, rootAdtOpt);
+                    mkTm(sp, mkCpsStepTy(), TmMatch(rawCall, [
+                        CoreArm { caPat: PatCtor("$EffOk", [PatVar(okV, sp)]), caGuard: None, caBody: mkTm(sp, mkCpsStepTy(), TmApplyCls(kVar, [mkEffOkTm(ep, sp, coercedOk, er2)])) },
+                        CoreArm { caPat: PatCtor("$EffAbort", [PatVar(pidV, sp)]), caGuard: None, caBody: mkTm(sp, mkCpsStepTy(), TmApplyCls(kVar, [mkEffAbortTm(ep, sp, mkVarTm(sp, TyCon("Int"), pidV), er2)])) },
+                    ]))
+                }
+            }
+        } else {
+            let evCallArgs = if (srcAb) listAppend(evCallArgs0, [mkVarTm(sp, TyCon("Int"), depthParamNm)]) else evCallArgs0;
+            let rawCall = mkTm(sp, if (srcAb) mkEffResTy(er1) else er1, TmApplyCls(mkVarTm(sp, erasedSrc, fnVarName), listAppend(listRev(@callArgsRev), evCallArgs)));
+            if (!srcAb && !dstAb) coerceErasedTermRec(ep, rawCall, r1, r2, depth + 1, rootAdtOpt)
+            else if (!srcAb && dstAb) mkEffOkTm(ep, sp, coerceErasedTermRec(ep, rawCall, r1, r2, depth + 1, rootAdtOpt), er2)
+            else if (!needsEffCoercion(r1, r2)) rawCall
+            else {
+                let okV = "$eff$cok$" + intToStr(epNextId(ep));
+                let pidV = "$eff$cpid$" + intToStr(epNextId(ep));
+                let coercedOk = coerceErasedTermRec(ep, mkVarTm(sp, er1, okV), r1, r2, depth + 1, rootAdtOpt);
+                mkTm(sp, mkEffResTy(er2), TmMatch(rawCall, [
+                    CoreArm { caPat: PatCtor("$EffOk", [PatVar(okV, sp)]), caGuard: None, caBody: mkEffOkTm(ep, sp, coercedOk, er2) },
+                    CoreArm { caPat: PatCtor("$EffAbort", [PatVar(pidV, sp)]), caGuard: None, caBody: mkEffAbortTm(ep, sp, mkVarTm(sp, TyCon("Int"), pidV), er2) },
+                ]))
+            }
+        };
+    let allParams0 = listAppend(listRev(@pDeclsRev), listRev(@evDeclsRev));
+    let allParams =
+        if (dstCps) listAppend(allParams0, [VarDecl { vname: depthParamNm, vscm: ScmMono(TyCon("Int")) }, VarDecl { vname: kParamNm, vscm: ScmMono(kParamTy) }])
+        else if (dstAb) listAppend(allParams0, [VarDecl { vname: depthParamNm, vscm: ScmMono(TyCon("Int")) }])
+        else allParams0;
+    registerSynthFn(ep, FunDef {
+        fnName: clsFnName, fnSpan: sp, fnScm: ScmMono(erasedDst),
+        fnParams: allParams, fnFvs: [VarDecl { vname: fnVarName, vscm: ScmMono(erasedSrc) }], fnBody: coercedBody,
+    }, true);
+    let tmpCls = "$eff$cc$" + intToStr(epNextId(ep));
+    let mkCls = mkTm(sp, erasedDst, TmMakeCls(
+        VarDecl { vname: tmpCls, vscm: ScmMono(erasedDst) },
+        ClosureSpec { clsEntry: clsFnName, clsFvs: [fnVarName] },
+        mkVarTm(sp, erasedDst, tmpCls)
+    ));
+    if (wrapLet) mkTm(sp, erasedDst, TmLet(VarDecl { vname: fnVarName, vscm: ScmMono(erasedSrc) }, tm, mkCls)) else mkCls
+}
+
 def coerceErasedTermRec(
     ep: EffPassCtx,
     tm: TaggedTerm,
@@ -427,124 +572,13 @@ def coerceErasedTermRec(
         let sp = tm.tspan;
         let erasedDst = eraseEffType(ep, dstTy);
         match (srcTy, dstTy) {
-            (TyArr(_, e1, ps1, r1), TyArr(_, e2, ps2, r2)) if (listLen(ps1) == listLen(ps2)) -> {
-                let erasedSrc = eraseEffType(ep, srcTy);
-                let srcCps = effRowNeedsCps(ep, e1);
-                let dstCps = effRowNeedsCps(ep, e2);
-                let srcAb = effRowNeedsAbort(ep, e1);
-                let dstAb = effRowNeedsAbort(ep, e2);
-                let (fnVarName, wrapLet) = match tm.tnode { TmVar(vn) -> (vn, false), _ -> ("$eff$cf$" + intToStr(epNextId(ep)), true) };
-                let clsFnName = @ep.epCurrentFn + ".inner.closure.eff_coerce" + intToStr(epNextId(ep));
-                let pDeclsRev: Cell (List VarDecl) = cell Nil;
-                let callArgsRev: Cell (List TaggedTerm) = cell Nil;
-                let pi = cell 0;
-                forEachZip(ps1, ps2, (p1, p2) -> {
-                    let i = @pi;
-                    pi <- i + 1;
-                    let pnm = "$eff$cp" + intToStr(i);
-                    let ep2 = eraseEffType(ep, p2);
-                    pDeclsRev <- Cons(VarDecl { vname: pnm, vscm: ScmMono(ep2) }, @pDeclsRev);
-                    callArgsRev <- Cons(coerceErasedTermRec(ep, mkVarTm(sp, ep2, pnm), p2, p1, depth + 1, rootAdtOpt), @callArgsRev)
-                });
-                let evEnv2Rev: Cell (List (String, String)) = cell Nil;
-                let evDeclsRev: Cell (List VarDecl) = cell Nil;
-                forEach(effRowEvRecTypes(ep, e2), entry -> {
-                    let (eid, _, ety) = entry;
-                    let evNm = "$eff$cev$" + intToStr(epNextId(ep));
-                    evEnv2Rev <- Cons((eid, evNm), @evEnv2Rev);
-                    evDeclsRev <- Cons(VarDecl { vname: evNm, vscm: ScmMono(ety) }, @evDeclsRev)
-                });
-                let depthParamNm = "$eff$cd$" + intToStr(epNextId(ep));
-                let kParamNm = "$eff$ck$" + intToStr(epNextId(ep));
-                let evEnv2 = listRev(@evEnv2Rev);
-                let evCallArgs0 = listMap(effRowEvRecTypes(ep, e1), entry -> {
-                    let (eid, _, ety) = entry;
-                    mkVarTm(sp, ety, lookupEvVar(ep, sp, evEnv2, eid))
-                });
-                let er1 = eraseEffType(ep, r1);
-                let er2 = eraseEffType(ep, r2);
-                let kParamTy = mkCpsContTy(er2);
-                let coercedBody =
-                    if (dstCps) {
-                        let kVar = mkVarTm(sp, kParamTy, kParamNm);
-                        if (srcCps) {
-                            if (!needsEffCoercion(r1, r2)) {
-                                let evCallArgs = listAppend(evCallArgs0, [mkVarTm(sp, TyCon("Int"), depthParamNm), kVar]);
-                                mkTm(sp, mkCpsStepTy(), TmApplyCls(mkVarTm(sp, erasedSrc, fnVarName), listAppend(listRev(@callArgsRev), evCallArgs)))
-                            } else {
-                                let cResNm = "$eff$cr$" + intToStr(epNextId(ep));
-                                let okV = "$eff$cok$" + intToStr(epNextId(ep));
-                                let pidV = "$eff$cpid$" + intToStr(epNextId(ep));
-                                let coercedOk = coerceErasedTermRec(ep, mkVarTm(sp, er1, okV), r1, r2, depth + 1, rootAdtOpt);
-                                let ckBody = mkTm(sp, mkCpsStepTy(), TmMatch(mkVarTm(sp, mkEffResTy(er1), cResNm), [
-                                    CoreArm { caPat: PatCtor("$EffOk", [PatVar(okV, sp)]), caGuard: None, caBody: mkTm(sp, mkCpsStepTy(), TmApplyCls(kVar, [mkEffOkTm(ep, sp, coercedOk, er2)])) },
-                                    CoreArm { caPat: PatCtor("$EffAbort", [PatVar(pidV, sp)]), caGuard: None, caBody: mkTm(sp, mkCpsStepTy(), TmApplyCls(kVar, [mkEffAbortTm(ep, sp, mkVarTm(sp, TyCon("Int"), pidV), er2)])) },
-                                ]));
-                                let ckTy = mkCpsContTy(er1);
-                                let ckFnName = @ep.epCurrentFn + ".inner.closure.eff_ccoercek" + intToStr(epNextId(ep));
-                                registerSynthFn(ep, FunDef {
-                                    fnName: ckFnName, fnSpan: sp, fnScm: ScmMono(ckTy),
-                                    fnParams: [VarDecl { vname: cResNm, vscm: ScmMono(mkEffResTy(er1)) }],
-                                    fnFvs: [VarDecl { vname: kParamNm, vscm: ScmMono(kParamTy) }],
-                                    fnBody: ckBody,
-                                }, true);
-                                let ckTmp = "$eff$ckc$" + intToStr(epNextId(ep));
-                                let evCallArgs = listAppend(evCallArgs0, [mkVarTm(sp, TyCon("Int"), depthParamNm), mkVarTm(sp, ckTy, ckTmp)]);
-                                mkTm(sp, mkCpsStepTy(), TmMakeCls(
-                                    VarDecl { vname: ckTmp, vscm: ScmMono(ckTy) },
-                                    ClosureSpec { clsEntry: ckFnName, clsFvs: [kParamNm] },
-                                    mkTm(sp, mkCpsStepTy(), TmApplyCls(mkVarTm(sp, erasedSrc, fnVarName), listAppend(listRev(@callArgsRev), evCallArgs)))
-                                ))
-                            }
-                        } else {
-                            let evCallArgs = if (srcAb) listAppend(evCallArgs0, [mkVarTm(sp, TyCon("Int"), depthParamNm)]) else evCallArgs0;
-                            let rawCall = mkTm(sp, if (srcAb) mkEffResTy(er1) else er1, TmApplyCls(mkVarTm(sp, erasedSrc, fnVarName), listAppend(listRev(@callArgsRev), evCallArgs)));
-                            if (!srcAb) {
-                                let coercedVal = coerceErasedTermRec(ep, rawCall, r1, r2, depth + 1, rootAdtOpt);
-                                mkTm(sp, mkCpsStepTy(), TmApplyCls(kVar, [mkEffOkTm(ep, sp, coercedVal, er2)]))
-                            } else {
-                                let okV = "$eff$cok$" + intToStr(epNextId(ep));
-                                let pidV = "$eff$cpid$" + intToStr(epNextId(ep));
-                                let coercedOk = coerceErasedTermRec(ep, mkVarTm(sp, er1, okV), r1, r2, depth + 1, rootAdtOpt);
-                                mkTm(sp, mkCpsStepTy(), TmMatch(rawCall, [
-                                    CoreArm { caPat: PatCtor("$EffOk", [PatVar(okV, sp)]), caGuard: None, caBody: mkTm(sp, mkCpsStepTy(), TmApplyCls(kVar, [mkEffOkTm(ep, sp, coercedOk, er2)])) },
-                                    CoreArm { caPat: PatCtor("$EffAbort", [PatVar(pidV, sp)]), caGuard: None, caBody: mkTm(sp, mkCpsStepTy(), TmApplyCls(kVar, [mkEffAbortTm(ep, sp, mkVarTm(sp, TyCon("Int"), pidV), er2)])) },
-                                ]))
-                            }
-                        }
-                    } else {
-                        let evCallArgs = if (srcAb) listAppend(evCallArgs0, [mkVarTm(sp, TyCon("Int"), depthParamNm)]) else evCallArgs0;
-                        let rawCall = mkTm(sp, if (srcAb) mkEffResTy(er1) else er1, TmApplyCls(mkVarTm(sp, erasedSrc, fnVarName), listAppend(listRev(@callArgsRev), evCallArgs)));
-                        if (!srcAb && !dstAb) coerceErasedTermRec(ep, rawCall, r1, r2, depth + 1, rootAdtOpt)
-                        else if (!srcAb && dstAb) mkEffOkTm(ep, sp, coerceErasedTermRec(ep, rawCall, r1, r2, depth + 1, rootAdtOpt), er2)
-                        else if (!needsEffCoercion(r1, r2)) rawCall
-                        else {
-                            let okV = "$eff$cok$" + intToStr(epNextId(ep));
-                            let pidV = "$eff$cpid$" + intToStr(epNextId(ep));
-                            let coercedOk = coerceErasedTermRec(ep, mkVarTm(sp, er1, okV), r1, r2, depth + 1, rootAdtOpt);
-                            mkTm(sp, mkEffResTy(er2), TmMatch(rawCall, [
-                                CoreArm { caPat: PatCtor("$EffOk", [PatVar(okV, sp)]), caGuard: None, caBody: mkEffOkTm(ep, sp, coercedOk, er2) },
-                                CoreArm { caPat: PatCtor("$EffAbort", [PatVar(pidV, sp)]), caGuard: None, caBody: mkEffAbortTm(ep, sp, mkVarTm(sp, TyCon("Int"), pidV), er2) },
-                            ]))
-                        }
-                    };
-                let allParams0 = listAppend(listRev(@pDeclsRev), listRev(@evDeclsRev));
-                let allParams =
-                    if (dstCps) listAppend(allParams0, [VarDecl { vname: depthParamNm, vscm: ScmMono(TyCon("Int")) }, VarDecl { vname: kParamNm, vscm: ScmMono(kParamTy) }])
-                    else if (dstAb) listAppend(allParams0, [VarDecl { vname: depthParamNm, vscm: ScmMono(TyCon("Int")) }])
-                    else allParams0;
-                registerSynthFn(ep, FunDef {
-                    fnName: clsFnName, fnSpan: sp, fnScm: ScmMono(erasedDst),
-                    fnParams: allParams, fnFvs: [VarDecl { vname: fnVarName, vscm: ScmMono(erasedSrc) }], fnBody: coercedBody,
-                }, true);
-                let tmpCls = "$eff$cc$" + intToStr(epNextId(ep));
-                let mkCls = mkTm(sp, erasedDst, TmMakeCls(
-                    VarDecl { vname: tmpCls, vscm: ScmMono(erasedDst) },
-                    ClosureSpec { clsEntry: clsFnName, clsFvs: [fnVarName] },
-                    mkVarTm(sp, erasedDst, tmpCls)
-                ));
-                if (wrapLet) mkTm(sp, erasedDst, TmLet(VarDecl { vname: fnVarName, vscm: ScmMono(erasedSrc) }, tm, mkCls)) else mkCls
-            },
+            (TyArr(_, e1, ps1, r1), TyArr(_, e2, ps2, r2)) if (listLen(ps1) == listLen(ps2)) ->
+                coerceArrowTerm(
+                    ep, tm, eraseEffType(ep, srcTy), erasedDst,
+                    e1, ps1, r1, arrNeedsCps(ep, e1, ps1),
+                    e2, ps2, r2, arrNeedsCps(ep, e2, ps2),
+                    depth, rootAdtOpt
+                ),
             (TyTuple(ts1), TyTuple(ts2)) if (listLen(ts1) == listLen(ts2)) -> {
                 let patsRev: Cell (List Pattern) = cell Nil;
                 let elemsRev: Cell (List TaggedTerm) = cell Nil;
@@ -561,14 +595,12 @@ def coerceErasedTermRec(
             (TyComp(TyComp(TyComp(TyCon("Resume"), a1), r1), e1), TyComp(TyComp(TyComp(TyCon("Resume"), a2), r2), e2)) -> {
                 let (srcAdt, srcResFnTy, srcDiscFnTy) = ensureEffResumeAdt(ep, a1, r1, e1);
                 let (dstAdt, dstResFnTy, dstDiscFnTy) = ensureEffResumeAdt(ep, a2, r2, e2);
-                let srcHasStep = effResumeHasStepField(ep, e1);
-                let dstHasStep = effResumeHasStepField(ep, e2);
                 let rfNm = "$eff$rrf$" + intToStr(epNextId(ep));
                 let dfNm = "$eff$rdf$" + intToStr(epNextId(ep));
-                let sfNm = "$eff$rsf$" + intToStr(epNextId(ep));
-                let newRf = coerceErasedTermRec(
-                    ep, mkVarTm(sp, srcResFnTy, rfNm),
-                    TyArr(TyVoid, e1, [a1], r1), TyArr(TyVoid, e2, [a2], r2),
+                let newRf = coerceArrowTerm(
+                    ep, mkVarTm(sp, srcResFnTy, rfNm), srcResFnTy, dstResFnTy,
+                    e1, [a1], r1, ep.epUseCps || effRowNeedsCps(ep, e1),
+                    e2, [a2], r2, ep.epUseCps || effRowNeedsCps(ep, e2),
                     depth + 1, rootAdtOpt
                 );
                 let newDf = coerceErasedTermRec(
@@ -576,105 +608,10 @@ def coerceErasedTermRec(
                     TyArr(TyVoid, e1, Nil, TyCon("Bool")), TyArr(TyVoid, e2, Nil, TyCon("Bool")),
                     depth + 1, rootAdtOpt
                 );
-                let srcPat =
-                    if (srcHasStep) PatCtor(srcAdt, [PatVar(rfNm, sp), PatVar(dfNm, sp), PatVar(sfNm, sp)])
-                    else PatCtor(srcAdt, [PatVar(rfNm, sp), PatVar(dfNm, sp)]);
-                let bodyTm =
-                    if (!dstHasStep) {
-                        mkTm(sp, TyCon(dstAdt), TmMakeData(dstAdt, 0, [newRf, newDf], [dstResFnTy, dstDiscFnTy], Nil))
-                    } else {
-                        let dstStepFnTy = mkResumeStepFnTy(ep, a2, r2, e2);
-                        let srcStepFnTy = if (srcHasStep) mkResumeStepFnTy(ep, a1, r1, e1) else TyVoid;
-                        let stepTy = mkCpsStepTy();
-                        let ea2 = eraseEffType(ep, a2);
-                        let er1 = eraseEffType(ep, r1);
-                        let er2 = eraseEffType(ep, r2);
-                        let srcAb = effRowNeedsAbort(ep, e1);
-                        let dstAb = effRowNeedsAbort(ep, e2);
-                        let srcRetTy = if (srcAb) mkEffResTy(er1) else er1;
-                        let dstRetTy = if (dstAb) mkEffResTy(er2) else er2;
-                        let dstDoneKTy = TyArr(TyVoid, TyVoid, [dstRetTy], stepTy);
-                        let srcDoneKTy = TyArr(TyVoid, TyVoid, [srcRetTy], stepTy);
-                        let aParamNm = "$eff$rsa$" + intToStr(epNextId(ep));
-                        let dParamNm = "$eff$rsd$" + intToStr(epNextId(ep));
-                        let dkParamNm = "$eff$rsdk$" + intToStr(epNextId(ep));
-                        let dstEvMap: Map String (String, Type) = mapNew();
-                        let evDeclsRev: Cell (List VarDecl) = cell Nil;
-                        forEach(effRowEvRecTypes(ep, e2), entry -> {
-                            let (eid, _, ety) = entry;
-                            let evn = "$eff$rse$" + intToStr(epNextId(ep));
-                            mapInsert(dstEvMap, eid, (evn, ety));
-                            evDeclsRev <- Cons(VarDecl { vname: evn, vscm: ScmMono(ety) }, @evDeclsRev)
-                        });
-                        let srcEvArgs = listMap(effRowEvRecTypes(ep, e1), entry -> {
-                            let (eid, _, ety) = entry;
-                            match mapGet(dstEvMap, eid) {
-                                Some((evn, _)) -> mkVarTm(sp, ety, evn),
-                                None -> mkUnitTm(sp),
-                            }
-                        });
-                        let coercedArg = coerceErasedTermRec(ep, mkVarTm(sp, ea2, aParamNm), a2, a1, depth + 1, rootAdtOpt);
-                        let dk2Var = mkVarTm(sp, dstDoneKTy, dkParamNm);
-                        let (wrapBody, wrapFvs, wrapFvNames) =
-                            if (srcHasStep) {
-                                let sameRet = (srcAb == dstAb) && !needsEffCoercion(r1, r2);
-                                let callSf = (dk1Tm: TaggedTerm) -> {
-                                    let sfTail = if (srcAb) [mkVarTm(sp, TyCon("Int"), dParamNm), dk1Tm] else [dk1Tm];
-                                    mkTm(sp, stepTy, TmApplyCls(mkVarTm(sp, srcStepFnTy, sfNm), Cons(coercedArg, listAppend(srcEvArgs, sfTail))))
-                                };
-                                let b =
-                                    if (sameRet) callSf(dk2Var)
-                                    else {
-                                        let r1Nm = "$eff$rsr$" + intToStr(epNextId(ep));
-                                        let r1Var = mkVarTm(sp, srcRetTy, r1Nm);
-                                        let convR =
-                                            if (!srcAb && !dstAb) coerceErasedTermRec(ep, r1Var, r1, r2, depth + 1, rootAdtOpt)
-                                            else if (!srcAb && dstAb) mkEffOkTm(ep, sp, coerceErasedTermRec(ep, r1Var, r1, r2, depth + 1, rootAdtOpt), er2)
-                                            else {
-                                                let okV = "$eff$rsok$" + intToStr(epNextId(ep));
-                                                let pidV = "$eff$rspid$" + intToStr(epNextId(ep));
-                                                let cOk = coerceErasedTermRec(ep, mkVarTm(sp, er1, okV), r1, r2, depth + 1, rootAdtOpt);
-                                                mkTm(sp, dstRetTy, TmMatch(r1Var, [
-                                                    CoreArm { caPat: PatCtor("$EffOk", [PatVar(okV, sp)]), caGuard: None, caBody: mkEffOkTm(ep, sp, cOk, er2) },
-                                                    CoreArm { caPat: PatCtor("$EffAbort", [PatVar(pidV, sp)]), caGuard: None, caBody: mkEffAbortTm(ep, sp, mkVarTm(sp, TyCon("Int"), pidV), er2) },
-                                                ]))
-                                            };
-                                        let dk1FnNm = @ep.epCurrentFn + ".inner.closure.eff_rsdk" + intToStr(epNextId(ep));
-                                        registerSynthFn(ep, FunDef {
-                                            fnName: dk1FnNm, fnSpan: sp, fnScm: ScmMono(srcDoneKTy),
-                                            fnParams: [VarDecl { vname: r1Nm, vscm: ScmMono(srcRetTy) }],
-                                            fnFvs: [VarDecl { vname: dkParamNm, vscm: ScmMono(dstDoneKTy) }],
-                                            fnBody: mkTm(sp, stepTy, TmApplyCls(dk2Var, [convR])),
-                                        }, true);
-                                        let dk1Tmp = "$eff$rsdk1$" + intToStr(epNextId(ep));
-                                        mkTm(sp, stepTy, TmMakeCls(
-                                            VarDecl { vname: dk1Tmp, vscm: ScmMono(srcDoneKTy) },
-                                            ClosureSpec { clsEntry: dk1FnNm, clsFvs: [dkParamNm] },
-                                            callSf(mkVarTm(sp, srcDoneKTy, dk1Tmp))
-                                        ))
-                                    };
-                                (b, [VarDecl { vname: sfNm, vscm: ScmMono(srcStepFnTy) }], [sfNm])
-                            } else {
-                                // Unreachable when `e1 ⊆ e2` and `!effRowNeedsCps(e2)`, safe fallback
-                                (mkTm(sp, stepTy, TmApplyCls(dk2Var, [mkUnitTm(sp)])), Nil, Nil)
-                            };
-                        let tailParams = if (dstAb) [VarDecl { vname: dParamNm, vscm: ScmMono(TyCon("Int")) }, VarDecl { vname: dkParamNm, vscm: ScmMono(dstDoneKTy) }] else [VarDecl { vname: dkParamNm, vscm: ScmMono(dstDoneKTy) }];
-                        let wsFnNm = @ep.epCurrentFn + ".inner.closure.eff_rstep" + intToStr(epNextId(ep));
-                        registerSynthFn(ep, FunDef {
-                            fnName: wsFnNm, fnSpan: sp, fnScm: ScmMono(dstStepFnTy),
-                            fnParams: Cons(VarDecl { vname: aParamNm, vscm: ScmMono(ea2) }, listAppend(listRev(@evDeclsRev), tailParams)),
-                            fnFvs: wrapFvs, fnBody: wrapBody,
-                        }, true);
-                        let wsTmp = "$eff$rws$" + intToStr(epNextId(ep));
-                        let newSf = mkTm(sp, dstStepFnTy, TmMakeCls(
-                            VarDecl { vname: wsTmp, vscm: ScmMono(dstStepFnTy) },
-                            ClosureSpec { clsEntry: wsFnNm, clsFvs: wrapFvNames },
-                            mkVarTm(sp, dstStepFnTy, wsTmp)
-                        ));
-                        mkTm(sp, TyCon(dstAdt), TmMakeData(dstAdt, 0, [newRf, newDf, newSf], [dstResFnTy, dstDiscFnTy, dstStepFnTy], Nil))
-                    };
                 mkTm(sp, TyCon(dstAdt), TmMatch(tm, [CoreArm {
-                    caPat: srcPat, caGuard: None, caBody: bodyTm,
+                    caPat: PatCtor(srcAdt, [PatVar(rfNm, sp), PatVar(dfNm, sp)]),
+                    caGuard: None,
+                    caBody: mkTm(sp, TyCon(dstAdt), TmMakeData(dstAdt, 0, [newRf, newDf], [dstResFnTy, dstDiscFnTy], Nil)),
                 }]))
             },
             _ -> match (typeHeadName(srcTy), typeHeadName(dstTy)) {

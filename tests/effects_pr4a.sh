@@ -599,14 +599,14 @@ def main(): Void = {
 EOF
 run_all_5_modes "t04_pure_l1_l2" "$TMP_DIR/t04_pure_l1_l2.sdr" "45"
 # Positive control + negative assertion on Core IR (both JS and WasmGC targets)
-"$ABS_SIDRA_BIN" build --no-project --no-cache --target js -O2 --dump-core "$TMP_DIR/t04_pos_js.core" "$TMP_DIR/t01_core_l3_cps.sdr" -o "$TMP_DIR/t04_pos_js.mjs"
-if ! grep -Fq '$EffCpsStep' "$TMP_DIR/t04_pos_js.core" || ! grep -Fq '$eff$cps$' "$TMP_DIR/t04_pos_js.core"; then
-    echo "FAIL [t04_zero_cps_pos_control]: positive control L3 Core IR must contain CPS symbols" >&2
-    exit 1
-fi
 for tgt in js wasm-gc; do
     ext="mjs"
     if [ "$tgt" = "wasm-gc" ]; then ext="wasm"; fi
+    "$ABS_SIDRA_BIN" build --no-project --no-cache --target "$tgt" -O2 --dump-core "$TMP_DIR/t04_pos_${tgt}.core" "$TMP_DIR/t01_core_l3_cps.sdr" -o "$TMP_DIR/t04_pos_${tgt}.${ext}"
+    if ! grep -Fq '$EffCpsStep' "$TMP_DIR/t04_pos_${tgt}.core" || ! grep -Fq '$eff$cps$' "$TMP_DIR/t04_pos_${tgt}.core"; then
+        echo "FAIL [t04_zero_cps_pos_control_${tgt}]: positive control L3 Core IR must contain CPS symbols" >&2
+        exit 1
+    fi
     "$ABS_SIDRA_BIN" build --no-project --no-cache --target "$tgt" -O2 --dump-core "$TMP_DIR/t04_neg_${tgt}.core" "$TMP_DIR/t04_pure_l1_l2.sdr" -o "$TMP_DIR/t04_neg_${tgt}.${ext}"
     if grep -Fq '$EffCpsStep' "$TMP_DIR/t04_neg_${tgt}.core" || grep -Fq '$eff$cps$' "$TMP_DIR/t04_neg_${tgt}.core" || grep -Fq '$CpsSuspend' "$TMP_DIR/t04_neg_${tgt}.core"; then
         echo "FAIL [t04_zero_cps_overhead_${tgt}]: unexpected CPS symbols in pure L1/L2 Core IR" >&2
@@ -742,6 +742,121 @@ def main(): Void = {
 }
 EOF
 run_all_5_modes "t04b_p1_3_trampoline_3000" "$TMP_DIR/t04b_p1_3_trampoline_3000.sdr" "3000:3000"
+
+# P1-3 (Round 2 unified CPS calling convention): O(1)-stack 3,000-yield tail-resume across
+# L2-guarded `match` (true / false / abort), `let f = resume` alias, generic `applyK`,
+# ADT-wrapped `Resume`, and non-tail `resume` + LIFO `defer` cleanup — zero syntax whitelisting.
+cat > "$TMP_DIR/t04b_p1_3_unified_tail_cps.sdr" << 'EOF'
+use std.str.intToStr
+effect Yield { def send(x: Int): Void }
+effect YieldInt { def ask(x: Int): Int }
+effect Fail { def fail(msg: String): Never }
+
+data Job { Job(Resume Void Int {}) }
+
+def positive(x: Int): Bool / Fail = if (x < 0) Fail.fail("neg") else x >= 0
+def checkStop(x: Int): Bool / Fail = if (x == 3) false else x >= 0
+def checkAbort(x: Int): Bool / Fail = if (x == 3) Fail.fail("boom") else x >= 0
+def checkGuard(x: Int): Bool / Fail = if (x == 99) Fail.fail("boom") else x > 0
+
+def applyK(k: Resume a r e, v: a): r / e = resume(k, v)
+def runJob(j: Job): Int = match j { Job(k) -> resume(k, ()) }
+
+def runYieldLoop(limit: Int): Int / Yield = {
+    let n = cell 0;
+    while (@n < limit) {
+        Yield.send(@n);
+        n <- @n + 1
+    };
+    @n
+}
+
+def main(): Void = {
+    // 1. L2 Fail-guarded `match` (true branch, 3,000 yields)
+    let rGuardTrue = match (match runYieldLoop(3000) {
+        v -> v,
+        effect Yield.send(x), k -> match x {
+            n if (positive(n)) -> resume(k, ()),
+            _ -> { discontinue(k); -7 },
+        },
+    }) {
+        v -> v,
+        effect Fail.fail(_) -> -1,
+    };
+    // 2. L2 Fail-guarded `match` (false branch at x == 3 -> -7)
+    let rGuardFalse = match (match runYieldLoop(3000) {
+        v -> v,
+        effect Yield.send(x), k -> match x {
+            n if (checkStop(n)) -> resume(k, ()),
+            _ -> { discontinue(k); -7 },
+        },
+    }) {
+        v -> v,
+        effect Fail.fail(_) -> -1,
+    };
+    // 3. L2 Fail-guarded `match` (guard aborts Fail at x == 3 -> -1)
+    let rGuardAbort = match (match runYieldLoop(3000) {
+        v -> v,
+        effect Yield.send(x), k -> match x {
+            n if (checkAbort(n)) -> resume(k, ()),
+            _ -> { discontinue(k); -7 },
+        },
+    }) {
+        v -> v,
+        effect Fail.fail(_) -> -1,
+    };
+    // 4. First-class `let f = resume` alias (3,000 yields)
+    let rAlias = match runYieldLoop(3000) {
+        v -> v,
+        effect Yield.send(_), k -> { let f = resume; f(k, ()) },
+    };
+    // 5. Generic higher-order `applyK` forwarding (3,000 yields)
+    let rHelper = match runYieldLoop(3000) {
+        v -> v,
+        effect Yield.send(_), k -> applyK(k, ()),
+    };
+    // 6. ADT-wrapped `Resume` forwarding (3,000 yields)
+    let rAdt = match runYieldLoop(3000) {
+        v -> v,
+        effect Yield.send(_), k -> runJob(Job(k)),
+    };
+    // 7. Non-tail `resume` + LIFO `defer` cleanup inside L2-guarded `match`
+    let log = cell "";
+    let rNonTail = match (match {
+        defer { log <- @log + "D1:" };
+        let a = YieldInt.ask(1);
+        defer { log <- @log + "D2:" };
+        let b = YieldInt.ask(2);
+        a + b
+    } {
+        v -> v * 10,
+        effect YieldInt.ask(x), k -> match x {
+            n if (checkGuard(n)) -> {
+                defer { log <- @log + "H" + intToStr(n) + ":" };
+                n + resume(k, n * 3)
+            },
+            _ -> -7,
+        },
+    }) {
+        v -> v,
+        effect Fail.fail(_) -> -1,
+    };
+    printLn(
+        intToStr(rGuardTrue) + ":" + intToStr(rGuardFalse) + ":" + intToStr(rGuardAbort)
+        + ":" + intToStr(rAlias) + ":" + intToStr(rHelper) + ":" + intToStr(rAdt)
+        + ":" + intToStr(rNonTail) + "|" + @log
+    )
+}
+EOF
+run_all_5_modes "t04b_p1_3_unified_tail_cps" "$TMP_DIR/t04b_p1_3_unified_tail_cps.sdr" "3000:-7:-1:3000:3000:3000:93|D2:D1:H2:H1:"
+
+repl_tail_out="$(printf ':load %s\nmain()\n:quit\n' "$TMP_DIR/t04b_p1_3_unified_tail_cps.sdr" | "$ABS_SIDRA_BIN" repl --no-project 2>&1)"
+if ! printf '%s\n' "$repl_tail_out" | grep -Fq "3000:-7:-1:3000:3000:3000:93|D2:D1:H2:H1:"; then
+    echo "FAIL [t04b_p1_3_unified_tail_cps_repl]: unexpected REPL output: $repl_tail_out" >&2
+    exit 1
+fi
+echo "PASS [t04b_p1_3_unified_tail_cps_repl]"
+PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/t04b_p1_3_nested_3000.sdr" << 'EOF'
 use std.str.intToStr
@@ -1023,16 +1138,20 @@ def main(): Void = {
     printLn(strJoin(listMap(listRev(@ys), intToStr), ",") + "|" + intToStr(@st))
 }
 EOF
-(cd "$TMP_DIR/inv4" && SIDRA_JOBS=1 "$ABS_SIDRA_BIN" check --no-cache >/dev/null)
-(cd "$TMP_DIR/inv4" && SIDRA_JOBS=4 "$ABS_SIDRA_BIN" check --no-cache >/dev/null)
-(cd "$TMP_DIR/inv4" && SIDRA_JOBS=4 "$ABS_SIDRA_BIN" check >/dev/null)
-(cd "$TMP_DIR/inv4" && SIDRA_JOBS=4 "$ABS_SIDRA_BIN" check >/dev/null)
-(cd "$TMP_DIR/inv4" && "$ABS_SIDRA_BIN" build --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/inv4_nat$EXE_EXT")
+(cd "$TMP_DIR/inv4" && SIDRA_CACHE_DIR="$TMP_DIR/inv4_cache" SIDRA_JOBS=1 "$ABS_SIDRA_BIN" check --no-cache >/dev/null)
+(cd "$TMP_DIR/inv4" && SIDRA_CACHE_DIR="$TMP_DIR/inv4_cache" SIDRA_JOBS=4 "$ABS_SIDRA_BIN" check --no-cache >/dev/null)
+inv4_miss="$(cd "$TMP_DIR/inv4" && SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$TMP_DIR/inv4_cache" SIDRA_JOBS=4 "$ABS_SIDRA_BIN" check 2>&1)"
+inv4_hit="$(cd "$TMP_DIR/inv4" && SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$TMP_DIR/inv4_cache" SIDRA_JOBS=4 "$ABS_SIDRA_BIN" check 2>&1)"
+if ! printf '%s\n' "$inv4_miss" | grep -Fq "check=miss" || ! printf '%s\n' "$inv4_hit" | grep -Fq "check=hit"; then
+    echo "FAIL [t08d_inv4_cache_stats_warm]: expected check=miss then check=hit (miss=$inv4_miss, hit=$inv4_hit)" >&2
+    exit 1
+fi
+(cd "$TMP_DIR/inv4" && SIDRA_CACHE_DIR="$TMP_DIR/inv4_cache" "$ABS_SIDRA_BIN" build --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/inv4_nat$EXE_EXT")
 assert_eq "t08d_inv4_native" "16,18|8" "$("$TMP_DIR/inv4_nat$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    (cd "$TMP_DIR/inv4" && "$ABS_SIDRA_BIN" build --target js -O2 -o "$TMP_DIR/inv4_js.mjs")
+    (cd "$TMP_DIR/inv4" && SIDRA_CACHE_DIR="$TMP_DIR/inv4_cache" "$ABS_SIDRA_BIN" build --target js -O2 -o "$TMP_DIR/inv4_js.mjs")
     assert_eq "t08d_inv4_js" "16,18|8" "$(node "$TMP_DIR/inv4_js.mjs")"
-    (cd "$TMP_DIR/inv4" && "$ABS_SIDRA_BIN" build --target wasm-gc -O2 -o "$TMP_DIR/inv4_wgc.wasm")
+    (cd "$TMP_DIR/inv4" && SIDRA_CACHE_DIR="$TMP_DIR/inv4_cache" "$ABS_SIDRA_BIN" build --target wasm-gc -O2 -o "$TMP_DIR/inv4_wgc.wasm")
     assert_eq "t08d_inv4_wgc" "16,18|8" "$(run_wgc "$TMP_DIR/inv4_wgc.wasm" "$TMP_DIR/inv4_wgc.mjs")"
 fi
 # Dirty entry module after warm `.sdri` cache (worker stays cached via `.sdri`)
@@ -1053,13 +1172,19 @@ def main(): Void = {
     printLn(strJoin(listMap(listRev(@ys), intToStr), ",") + "|" + intToStr(@st))
 }
 EOF
-(cd "$TMP_DIR/inv4" && SIDRA_JOBS=4 "$ABS_SIDRA_BIN" check >/dev/null)
-(cd "$TMP_DIR/inv4" && "$ABS_SIDRA_BIN" build --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/inv4_nat2$EXE_EXT")
+inv4_sdri="$(cd "$TMP_DIR/inv4" && SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$TMP_DIR/inv4_cache" SIDRA_JOBS=4 "$ABS_SIDRA_BIN" check 2>&1)"
+if ! printf '%s\n' "$inv4_sdri" | grep -Fq "check=sdri_hit"; then
+    echo "FAIL [t08d_inv4_cache_stats_sdri]: expected check=sdri_hit on dirty entry module (out=$inv4_sdri)" >&2
+    exit 1
+fi
+echo "PASS [t08d_inv4_cache_stats]"
+PASS=$((PASS + 1))
+(cd "$TMP_DIR/inv4" && SIDRA_CACHE_DIR="$TMP_DIR/inv4_cache" "$ABS_SIDRA_BIN" build --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/inv4_nat2$EXE_EXT")
 assert_eq "t08d_inv4_dirty_native" "18,20|10" "$("$TMP_DIR/inv4_nat2$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    (cd "$TMP_DIR/inv4" && "$ABS_SIDRA_BIN" build --target js -O2 -o "$TMP_DIR/inv4_js2.mjs")
+    (cd "$TMP_DIR/inv4" && SIDRA_CACHE_DIR="$TMP_DIR/inv4_cache" "$ABS_SIDRA_BIN" build --target js -O2 -o "$TMP_DIR/inv4_js2.mjs")
     assert_eq "t08d_inv4_dirty_js" "18,20|10" "$(node "$TMP_DIR/inv4_js2.mjs")"
-    (cd "$TMP_DIR/inv4" && "$ABS_SIDRA_BIN" build --target wasm-gc -O2 -o "$TMP_DIR/inv4_wgc2.wasm")
+    (cd "$TMP_DIR/inv4" && SIDRA_CACHE_DIR="$TMP_DIR/inv4_cache" "$ABS_SIDRA_BIN" build --target wasm-gc -O2 -o "$TMP_DIR/inv4_wgc2.wasm")
     assert_eq "t08d_inv4_dirty_wgc" "18,20|10" "$(run_wgc "$TMP_DIR/inv4_wgc2.wasm" "$TMP_DIR/inv4_wgc2.mjs")"
 fi
 

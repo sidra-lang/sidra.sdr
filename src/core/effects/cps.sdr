@@ -47,14 +47,14 @@ use core.ir.{
 }
 use core.effects.ev.{
     EffPassCtx,
-    epNextId, effNeedsAbort, effRowNeedsAbort, effNeedsCps, effRowNeedsCps,
+    epNextId, effNeedsAbort, effRowNeedsAbort, effNeedsCps, effRowNeedsCps, arrNeedsCps,
     mkTm, mkVarTm, mkIntTm, mkBoolTm, mkUnitTm,
     mkEffResTy, mkCpsStepTy, mkCpsContTy, mkCpsThunkTy, mkCpsAroundTy, mkCpsDeliverTy,
     ensureEffResAdt, ensureEffSlotAdt, ensureEffCpsStepAdt,
     mkEffOkTm, mkEffAbortTm,
     mkCellNewTm, mkCellGetTm, mkCellSetTm,
     ensureWrapped, curDepthTerm, isTrivialCoreTerm,
-    ensureEffRecAdt, ensureEffResumeAdt, effResumeHasStepField, mkResumeStepFnTy, mkResumeFieldPat, effRowEvRecTypes,
+    ensureEffRecAdt, ensureEffResumeAdt, effRowEvRecTypes,
     eraseEffType, eraseAbortClsType, eraseMaybeAbortSlotTy, eraseEffTypeList,
     needsEffCoercion, listNthTypeOrVoid, buildWildcardPatWithVarEff,
     setEffErr, lookupEvVar, registerSynthFn, coerceErasedTerm
@@ -522,6 +522,87 @@ pub def finalizeCpsRes(ep: EffPassCtx, sp: Span, res: CpsRes, erasedValTy: Type,
     CrCps(emit) -> emit(kTm),
 }
 
+// Drain a `$EffCpsStep`-returning CPS computation to a direct value (`erasedValTy` when
+// `!wrapAbort`, `$EffRes erasedValTy` when `wrapAbort`). Used both at the direct-outer
+// boundary of `$eff$handle_l3` and when direct-style code invokes a CPS function (e.g.
+// a `Resume`-accepting helper or direct `resume(k, v)`).
+pub def runCpsStepToDirect(
+    ep: EffPassCtx,
+    sp: Span,
+    erasedValTy: Type,
+    wrapAbort: Bool,
+    buildStep: TaggedTerm -> TaggedTerm
+): TaggedTerm = {
+    ensureCpsRuntime(ep);
+    ensureEffResAdt(ep);
+    ensureEffSlotAdt(ep);
+    let stepTy = mkCpsStepTy();
+    let kTy = mkCpsContTy(erasedValTy);
+    let outTy = if (wrapAbort) mkEffResTy(erasedValTy) else erasedValTy;
+    let resSlotElemTy = TyComp(TyCon("$EffSlot"), outTy);
+    let resSlotTy = TyComp(TyCon("Cell"), resSlotElemTy);
+    let resSlotNm = "$eff$c3rs$" + intToStr(epNextId(ep));
+    let resArgNm = "$eff$c3ra$" + intToStr(epNextId(ep));
+    let okNm = "$eff$c3ok$" + intToStr(epNextId(ep));
+    let dkFnName = @ep.epCurrentFn + ".inner.closure.eff_cps_rdk" + intToStr(epNextId(ep));
+    let dkBody =
+        if (wrapAbort) {
+            mkTm(sp, stepTy, TmBlock([
+                mkCellSetTm(sp, mkVarTm(sp, resSlotTy, resSlotNm), resSlotElemTy, mkSlotFullTm(ep, sp, mkVarTm(sp, outTy, resArgNm), outTy)),
+                mkCpsDoneTm(ep, sp),
+            ]))
+        } else {
+            mkTm(sp, stepTy, TmMatch(mkVarTm(sp, mkEffResTy(erasedValTy), resArgNm), [
+                CoreArm {
+                    caPat: PatCtor("$EffOk", [PatVar(okNm, sp)]), caGuard: None,
+                    caBody: mkTm(sp, stepTy, TmBlock([
+                        mkCellSetTm(sp, mkVarTm(sp, resSlotTy, resSlotNm), resSlotElemTy, mkSlotFullTm(ep, sp, mkVarTm(sp, erasedValTy, okNm), erasedValTy)),
+                        mkCpsDoneTm(ep, sp),
+                    ])),
+                },
+                CoreArm {
+                    caPat: PatCtor("$EffAbort", [PatWild]), caGuard: None,
+                    caBody: mkCpsPanicTm(sp, stepTy, "Sidra runtime error: unhandled abort in Layer 3 effect handler"),
+                },
+            ]))
+        };
+    registerSynthFn(ep, FunDef {
+        fnName: dkFnName, fnSpan: sp, fnScm: ScmMono(kTy),
+        fnParams: [VarDecl { vname: resArgNm, vscm: ScmMono(mkEffResTy(erasedValTy)) }],
+        fnFvs: [VarDecl { vname: resSlotNm, vscm: ScmMono(resSlotTy) }],
+        fnBody: dkBody,
+    }, true);
+    let dkTmp = "$eff$c3dkc$" + intToStr(epNextId(ep));
+    let outBindNm = "$eff$c3ro$" + intToStr(epNextId(ep));
+    let drainedNm = "$eff$c3dr$" + intToStr(epNextId(ep));
+    let runAndExtract = mkTm(sp, outTy, TmLet(
+        VarDecl { vname: drainedNm, vscm: ScmMono(stepTy) },
+        mkCpsDrainTm(ep, sp, buildStep(mkVarTm(sp, kTy, dkTmp))),
+        mkTm(sp, outTy, TmMatch(mkVarTm(sp, stepTy, drainedNm), [
+            CoreArm {
+                caPat: PatCtor("$CpsSuspend", [PatWild, PatWild]), caGuard: None,
+                caBody: mkCpsPanicTm(sp, outTy, "Sidra runtime error: effect handler prompt already exited"),
+            },
+            CoreArm {
+                caPat: PatWild, caGuard: None,
+                caBody: mkTm(sp, outTy, TmMatch(mkCellGetTm(sp, mkVarTm(sp, resSlotTy, resSlotNm), resSlotElemTy), [
+                    CoreArm { caPat: PatCtor("$EffSlotFull", [PatVar(outBindNm, sp)]), caGuard: None, caBody: mkVarTm(sp, outTy, outBindNm) },
+                    CoreArm { caPat: PatCtor("$EffSlotEmpty", Nil), caGuard: None, caBody: mkCpsPanicTm(sp, outTy, "Sidra internal error: missing result in CPS effect handler") },
+                ])),
+            },
+        ]))
+    ));
+    mkTm(sp, outTy, TmLet(
+        VarDecl { vname: resSlotNm, vscm: ScmMono(resSlotTy) },
+        mkCellNewTm(sp, mkSlotEmptyTm(ep, sp, outTy), resSlotElemTy),
+        mkTm(sp, outTy, TmMakeCls(
+            VarDecl { vname: dkTmp, vscm: ScmMono(kTy) },
+            ClosureSpec { clsEntry: dkFnName, clsFvs: [resSlotNm] },
+            runAndExtract
+        ))
+    ))
+}
+
 // ============================================================================
 // Handler Op Evidence Adapter (CPS Target)
 // ============================================================================
@@ -591,6 +672,11 @@ pub def bindHandlerOpOuterEvsCps(
                         let resArg = if (opIsAbort) rawCall else mkEffOkTm(ep, sp, rawCall, erOrigR);
                         mkTm(sp, mkCpsStepTy(), TmApplyCls(mkVarTm(sp, kTy, kNm), [resArg]))
                     }
+                } else if (opIsCps) {
+                    let dTm = if (effIsAbort) mkVarTm(sp, TyCon("Int"), depthNm) else mkIntTm(sp, 0);
+                    runCpsStepToDirect(ep, sp, erOrigR, effIsAbort, kDone ->
+                        mkTm(sp, mkCpsStepTy(), TmApplyCls(mkVarTm(sp, erasedOpTy, opVarName), listAppend(baseArgs, [dTm, kDone])))
+                    )
                 } else {
                     let callArgs = if (opIsAbort) listAppend(baseArgs, [mkVarTm(sp, TyCon("Int"), depthNm)]) else baseArgs;
                     let rawCall = mkTm(sp, if (opIsAbort) mkEffResTy(erOrigR) else erOrigR, TmApplyCls(mkVarTm(sp, erasedOpTy, opVarName), callArgs));
@@ -801,155 +887,6 @@ pub def lowerHandleL2RunCps(
 }
 
 // ============================================================================
-// Tail-Resume Rewriter for Direct-Outer L3 Handler Arms (`!outerCps`)
-// ============================================================================
-// Rewrites syntactic tail positions (`TmBlock`, `TmLet`, `TmMakeCls`, `TmIf`,
-// `TmMatch`) of a Layer 3 handler arm (`!outerCps`) into `$EffCpsStep`-returning
-// form so tail `resume(k, v)` invokes `k.resumeStepFn(..., doneK)` and bounces
-// through `$CpsMore` in O(1) stack depth on JS, `interp.sdr`, and WasmGC, while
-// non-tail `resume` / `defer` / arbitrary expressions delegate directly to
-// `transformInEnvCb` and pass their result to `doneK`.
-
-def lowerArmTailToStep(
-    ep: EffPassCtx,
-    tm: TaggedTerm,
-    armEvEnv: List (String, String),
-    armDepthOpt: Option TaggedTerm,
-    outerAb: Bool,
-    erasedMatchResTy: Type,
-    matchResRawTy: Type,
-    outerRetTy: Type,
-    doneKVar: TaggedTerm,
-    transformInEnvCb: (TaggedTerm, List (String, String), Option TaggedTerm, Option Type) -> (TaggedTerm, Bool)
-): TaggedTerm = {
-    let sp = tm.tspan;
-    let stepTy = mkCpsStepTy();
-    let emitDirect = (t0: TaggedTerm) -> {
-        let (nt, tw) = transformInEnvCb(t0, armEvEnv, armDepthOpt, Some(matchResRawTy));
-        let finVal = if (outerAb) ensureWrapped(ep, nt, tw, erasedMatchResTy) else nt;
-        mkTm(t0.tspan, stepTy, TmApplyCls(doneKVar, [finVal]))
-    };
-    let bindAbStep = (sp0: Span, vTm: TaggedTerm, vW: Bool, vTy: Type, onOk: TaggedTerm -> TaggedTerm) ->
-        if (!vW) onOk(vTm)
-        else {
-            let okNm = "$eff$tsok$" + intToStr(epNextId(ep));
-            let pidNm = "$eff$tspid$" + intToStr(epNextId(ep));
-            mkTm(sp0, stepTy, TmMatch(vTm, [
-                CoreArm { caPat: PatCtor("$EffOk", [PatVar(okNm, sp0)]), caGuard: None, caBody: onOk(mkVarTm(sp0, vTy, okNm)) },
-                CoreArm {
-                    caPat: PatCtor("$EffAbort", [PatVar(pidNm, sp0)]), caGuard: None,
-                    caBody: mkTm(sp0, stepTy, TmApplyCls(doneKVar, [mkEffAbortTm(ep, sp0, mkVarTm(sp0, TyCon("Int"), pidNm), erasedMatchResTy)])),
-                },
-            ]))
-        };
-    match tm.tnode {
-        TmApplyDir(vd, Cons(kArg, Cons(valArg, Nil)))
-            if (vd.vname == "$eff$resume"
-                || (vd.vname == "resume" && !mapContains(ep.epOrigFns, "resume") && !mapContains(ep.epCtx.kExterns, "resume"))) ->
-            match extractResumeArgsCps(schemeBody(kArg.tscm)) {
-                Some((argRawTy, resRawTy, effRow))
-                    if (effResumeHasStepField(ep, effRow)
-                        && effRowNeedsAbort(ep, effRow) == outerAb
-                        && typesEqual(eraseEffType(ep, resRawTy), erasedMatchResTy)) -> {
-                    let (resAdt, _, _) = ensureEffResumeAdt(ep, argRawTy, resRawTy, effRow);
-                    let stepFnTy = mkResumeStepFnTy(ep, argRawTy, resRawTy, effRow);
-                    let (nk, kw) = transformInEnvCb(kArg, armEvEnv, armDepthOpt, None);
-                    let (nv, vw) = transformInEnvCb(valArg, armEvEnv, armDepthOpt, Some(argRawTy));
-                    let erasedArgTy = eraseEffType(ep, argRawTy);
-                    let callAb = effRowNeedsAbort(ep, effRow);
-                    bindAbStep(sp, nk, kw, TyCon(resAdt), kVal ->
-                        bindAbStep(sp, nv, vw, erasedArgTy, vVal -> {
-                            let evArgs = listMap(effRowEvRecTypes(ep, effRow), entry -> {
-                                let (eid, _, ety) = entry;
-                                mkVarTm(sp, ety, lookupEvVar(ep, sp, armEvEnv, eid))
-                            });
-                            let tailArgs = if (callAb) [curDepthTerm(sp, armDepthOpt), doneKVar] else [doneKVar];
-                            let sfNm = "$eff$ksf$" + intToStr(epNextId(ep));
-                            mkTm(sp, stepTy, TmMatch(kVal, [
-                                CoreArm {
-                                    caPat: mkResumeFieldPat(ep, effRow, resAdt, 2, sfNm, sp), caGuard: None,
-                                    caBody: mkTm(sp, stepTy, TmApplyCls(mkVarTm(sp, stepFnTy, sfNm), Cons(vVal, listAppend(evArgs, tailArgs)))),
-                                },
-                            ]))
-                        })
-                    )
-                },
-                _ -> emitDirect(tm),
-            },
-        TmBlock(es) -> match es {
-            Nil -> emitDirect(tm),
-            Cons(last, Nil) -> lowerArmTailToStep(ep, last, armEvEnv, armDepthOpt, outerAb, erasedMatchResTy, matchResRawTy, outerRetTy, doneKVar, transformInEnvCb),
-            Cons(hd, tl) -> {
-                let (nhd, hdW) = transformInEnvCb(hd, armEvEnv, armDepthOpt, None);
-                let restTm = lowerArmTailToStep(ep, TaggedTerm { tspan: sp, tscm: tm.tscm, tnode: TmBlock(tl) }, armEvEnv, armDepthOpt, outerAb, erasedMatchResTy, matchResRawTy, outerRetTy, doneKVar, transformInEnvCb);
-                if (!hdW) mkTm(sp, stepTy, TmBlock([nhd, restTm]))
-                else {
-                    let pidNm = "$eff$tsbp$" + intToStr(epNextId(ep));
-                    mkTm(sp, stepTy, TmMatch(nhd, [
-                        CoreArm { caPat: PatCtor("$EffOk", [PatWild]), caGuard: None, caBody: restTm },
-                        CoreArm {
-                            caPat: PatCtor("$EffAbort", [PatVar(pidNm, sp)]), caGuard: None,
-                            caBody: mkTm(sp, stepTy, TmApplyCls(doneKVar, [mkEffAbortTm(ep, sp, mkVarTm(sp, TyCon("Int"), pidNm), erasedMatchResTy)])),
-                        },
-                    ]))
-                }
-            },
-        },
-        TmLet(lvd, lval, lbody) if (!mapContains(ep.epAbortSlots, lvd.vname)) -> {
-            let vdRawTy = schemeBody(lvd.vscm);
-            let (nval, valW) = transformInEnvCb(lval, armEvEnv, armDepthOpt, Some(vdRawTy));
-            let nbody = lowerArmTailToStep(ep, lbody, armEvEnv, armDepthOpt, outerAb, erasedMatchResTy, matchResRawTy, outerRetTy, doneKVar, transformInEnvCb);
-            let vdErasedTy = eraseEffType(ep, vdRawTy);
-            if (!valW) {
-                mkTm(sp, stepTy, TmLet(VarDecl { vname: lvd.vname, vscm: ScmMono(vdErasedTy) }, nval, nbody))
-            } else {
-                let pidNm = "$eff$tslp$" + intToStr(epNextId(ep));
-                mkTm(sp, stepTy, TmMatch(nval, [
-                    CoreArm { caPat: PatCtor("$EffOk", [PatVar(lvd.vname, sp)]), caGuard: None, caBody: nbody },
-                    CoreArm {
-                        caPat: PatCtor("$EffAbort", [PatVar(pidNm, sp)]), caGuard: None,
-                        caBody: mkTm(sp, stepTy, TmApplyCls(doneKVar, [mkEffAbortTm(ep, sp, mkVarTm(sp, TyCon("Int"), pidNm), erasedMatchResTy)])),
-                    },
-                ]))
-            }
-        },
-        TmMakeCls(cvd, cls, cbody) -> {
-            let clsTy =
-                if (mapContains(ep.epAbortClsSet, cls.clsEntry)) eraseAbortClsType(ep, schemeBody(cvd.vscm))
-                else eraseEffType(ep, schemeBody(cvd.vscm));
-            let nbody = lowerArmTailToStep(ep, cbody, armEvEnv, armDepthOpt, outerAb, erasedMatchResTy, matchResRawTy, outerRetTy, doneKVar, transformInEnvCb);
-            mkTm(sp, stepTy, TmMakeCls(VarDecl { vname: cvd.vname, vscm: ScmMono(clsTy) }, cls, nbody))
-        },
-        TmIf(c, t, e) -> {
-            let (nc, cw) = transformInEnvCb(c, armEvEnv, armDepthOpt, None);
-            let nt = lowerArmTailToStep(ep, t, armEvEnv, armDepthOpt, outerAb, erasedMatchResTy, matchResRawTy, outerRetTy, doneKVar, transformInEnvCb);
-            let ne = lowerArmTailToStep(ep, e, armEvEnv, armDepthOpt, outerAb, erasedMatchResTy, matchResRawTy, outerRetTy, doneKVar, transformInEnvCb);
-            bindAbStep(sp, nc, cw, TyCon("Bool"), cVal -> mkTm(sp, stepTy, TmIf(cVal, nt, ne)))
-        },
-        TmMatch(s, arms) -> {
-            let gResults = listMap(arms, (a: CoreArm) -> match a.caGuard {
-                Some(g) -> Some(transformInEnvCb(g, armEvEnv, armDepthOpt, None)),
-                None -> None,
-            });
-            let anyGuardAb = any(gResults, go -> match go { Some((_, true)) -> true, _ -> false });
-            if (anyGuardAb) emitDirect(tm)
-            else {
-                let (ns, sw) = transformInEnvCb(s, armEvEnv, armDepthOpt, None);
-                let sTy = eraseEffType(ep, schemeBody(s.tscm));
-                let narmsRev: Cell (List CoreArm) = cell Nil;
-                forEachZip(arms, gResults, (a: CoreArm, gOpt: Option (TaggedTerm, Bool)) -> {
-                    let ng = match gOpt { Some((gt, _)) -> Some(gt), None -> None };
-                    let nb = lowerArmTailToStep(ep, a.caBody, armEvEnv, armDepthOpt, outerAb, erasedMatchResTy, matchResRawTy, outerRetTy, doneKVar, transformInEnvCb);
-                    narmsRev <- Cons(CoreArm { caPat: a.caPat, caGuard: ng, caBody: nb }, @narmsRev)
-                });
-                bindAbStep(sp, ns, sw, sTy, sVal -> mkTm(sp, stepTy, TmMatch(sVal, listRev(@narmsRev))))
-            }
-        },
-        _ -> emitDirect(tm),
-    }
-}
-
-// ============================================================================
 // Layer 3 Selective CPS Handler Lowering (`$eff$handle_l3`)
 // ============================================================================
 
@@ -963,7 +900,6 @@ pub def lowerHandleL3Cps(
     evEnv: List (String, String),
     depthTmOpt: Option TaggedTerm,
     transformDirectCb: (TaggedTerm, Option Type) -> (TaggedTerm, Bool),
-    transformInEnvCb: (TaggedTerm, List (String, String), Option TaggedTerm, Option Type) -> (TaggedTerm, Bool),
     termIsAbortClsCb: TaggedTerm -> Bool
 ): CpsRes = {
     ensureCpsRuntime(ep);
@@ -989,20 +925,8 @@ pub def lowerHandleL3Cps(
     let deliverTy = mkCpsDeliverTy();
     let cellIntTy = TyComp(TyCon("Cell"), intTy);
     let outerKTy = mkCpsContTy(erasedMatchResTy);
-    let outerRetTy =
-        if (outerCps) stepTy
-        else if (outerAb) mkEffResTy(erasedMatchResTy)
-        else erasedMatchResTy;
-    // When `!outerCps`, `loopFn`, `armThunk`, and `opStepH` all return `$EffCpsStep` and pass
-    // their final `outerRetTy` to `doneK: outerRetTy -> $EffCpsStep` so suspend/dispatch/tail-resume
-    // cycles run in O(1) stack inside `$eff$cps$drain` across JS, `interp.sdr`, and WasmGC.
-    let doneKTy = TyArr(TyVoid, TyVoid, [outerRetTy], stepTy);
     let outerEvRecTys = listMap(effRowEvRecTypes(ep, outerEff), entry -> { let (_, _, ety) = entry; ety });
-    let armThunkTailTys =
-        if (outerCps) [intTy, outerKTy]
-        else if (outerAb) [intTy, doneKTy]
-        else [doneKTy];
-    let armThunkTy = TyArr(TyVoid, TyVoid, listAppend(outerEvRecTys, armThunkTailTys), stepTy);
+    let armThunkTy = TyArr(TyVoid, TyVoid, listAppend(outerEvRecTys, [intTy, outerKTy]), stepTy);
     let valSlotElemTy = TyComp(TyCon("$EffSlot"), erasedScrutTy);
     let valSlotTy = TyComp(TyCon("Cell"), valSlotElemTy);
     let opSlotElemTy = TyComp(TyCon("$EffSlot"), armThunkTy);
@@ -1010,6 +934,7 @@ pub def lowerHandleL3Cps(
 
     let (valHLowered, _) = transformDirectCb(valHandler, None);
     let valHErasedTy = schemeBody(valHLowered.tscm);
+    let valHCps = arrNeedsCps(ep, outerEff, [scrutRawTy]);
     let valHVarNm = "$eff$c3vh$" + intToStr(epNextId(ep));
     let pidVarNm = "$eff$c3pid$" + intToStr(epNextId(ep));
     // Per-activation 3-state cell (`0 = exited`, `1 = active`, `2 = unwinding`), eliminating
@@ -1018,44 +943,8 @@ pub def lowerHandleL3Cps(
     let valSlotVarNm = "$eff$c3vs$" + intToStr(epNextId(ep));
     let opSlotVarNm = "$eff$c3os$" + intToStr(epNextId(ep));
 
-    // Helper: run a `$EffCpsStep`-returning computation that finishes via `doneK(res)` to an `outerRetTy`
-    let runToOuterRet = (sp0: Span, buildStep: TaggedTerm -> TaggedTerm) -> {
-        let resSlotElemTy = TyComp(TyCon("$EffSlot"), outerRetTy);
-        let resSlotTy = TyComp(TyCon("Cell"), resSlotElemTy);
-        let resSlotNm = "$eff$c3rs$" + intToStr(epNextId(ep));
-        let resValNm = "$eff$c3rv$" + intToStr(epNextId(ep));
-        let dkFnName = @ep.epCurrentFn + ".inner.closure.eff_cps_rdk" + intToStr(epNextId(ep));
-        registerSynthFn(ep, FunDef {
-            fnName: dkFnName, fnSpan: sp0, fnScm: ScmMono(doneKTy),
-            fnParams: [VarDecl { vname: resValNm, vscm: ScmMono(outerRetTy) }],
-            fnFvs: [VarDecl { vname: resSlotNm, vscm: ScmMono(resSlotTy) }],
-            fnBody: mkTm(sp0, stepTy, TmBlock([
-                mkCellSetTm(sp0, mkVarTm(sp0, resSlotTy, resSlotNm), resSlotElemTy, mkSlotFullTm(ep, sp0, mkVarTm(sp0, outerRetTy, resValNm), outerRetTy)),
-                mkCpsDoneTm(ep, sp0),
-            ])),
-        }, true);
-        let dkTmp = "$eff$c3dkc$" + intToStr(epNextId(ep));
-        let outBindNm = "$eff$c3ro$" + intToStr(epNextId(ep));
-        let runAndExtract = mkTm(sp0, outerRetTy, TmBlock([
-            mkCpsDrainTm(ep, sp0, buildStep(mkVarTm(sp0, doneKTy, dkTmp))),
-            mkTm(sp0, outerRetTy, TmMatch(mkCellGetTm(sp0, mkVarTm(sp0, resSlotTy, resSlotNm), resSlotElemTy), [
-                CoreArm { caPat: PatCtor("$EffSlotFull", [PatVar(outBindNm, sp0)]), caGuard: None, caBody: mkVarTm(sp0, outerRetTy, outBindNm) },
-                CoreArm { caPat: PatCtor("$EffSlotEmpty", Nil), caGuard: None, caBody: mkCpsPanicTm(sp0, outerRetTy, "Sidra internal error: missing result in CPS effect handler") },
-            ])),
-        ]));
-        mkTm(sp0, outerRetTy, TmLet(
-            VarDecl { vname: resSlotNm, vscm: ScmMono(resSlotTy) },
-            mkCellNewTm(sp0, mkSlotEmptyTm(ep, sp0, outerRetTy), resSlotElemTy),
-            mkTm(sp0, outerRetTy, TmMakeCls(
-                VarDecl { vname: dkTmp, vscm: ScmMono(doneKTy) },
-                ClosureSpec { clsEntry: dkFnName, clsFvs: [resSlotNm] },
-                runAndExtract
-            ))
-        ))
-    };
-
-    // 1. Synthesize top-level direct `handleLoop` function (ALWAYS returning `$EffCpsStep`!):
-    //    `$eff$cps$loop$N(valH, pid, alive, valSlot, opSlot, rawStep, outerEvs..., [outerDepth], outerK/doneK): $EffCpsStep`
+    // 1. Synthesize top-level direct `handleLoop` function (ALWAYS CPS returning `$EffCpsStep`):
+    //    `$eff$cps$loop$N(valH, pid, alive, valSlot, opSlot, rawStep, outerEvs..., depth, outerK): $EffCpsStep`
     let loopFnName = "$eff$cps$loop$" + intToStr(epNextId(ep));
     let lValH = "$lvh";
     let lPid = "$lpid";
@@ -1066,14 +955,8 @@ pub def lowerHandleL3Cps(
     let (lEvDecls, lEvVars, _) = mkOuterEvParamsCps(ep, outerEff, "$eff$clev$");
     let lDepthNm = "$eff$cld$" + intToStr(epNextId(ep));
     let lKNm = "$eff$clk$" + intToStr(epNextId(ep));
-    let lTailDecls =
-        if (outerCps) [VarDecl { vname: lDepthNm, vscm: ScmMono(intTy) }, VarDecl { vname: lKNm, vscm: ScmMono(outerKTy) }]
-        else if (outerAb) [VarDecl { vname: lDepthNm, vscm: ScmMono(intTy) }, VarDecl { vname: lKNm, vscm: ScmMono(doneKTy) }]
-        else [VarDecl { vname: lKNm, vscm: ScmMono(doneKTy) }];
-    let lTailArgs =
-        if (outerCps) [mkVarTm(sp, intTy, lDepthNm), mkVarTm(sp, outerKTy, lKNm)]
-        else if (outerAb) [mkVarTm(sp, intTy, lDepthNm), mkVarTm(sp, doneKTy, lKNm)]
-        else [mkVarTm(sp, doneKTy, lKNm)];
+    let lTailDecls = [VarDecl { vname: lDepthNm, vscm: ScmMono(intTy) }, VarDecl { vname: lKNm, vscm: ScmMono(outerKTy) }];
+    let lTailArgs = [mkVarTm(sp, intTy, lDepthNm), mkVarTm(sp, outerKTy, lKNm)];
     let loopBaseDecls = [
         VarDecl { vname: lValH, vscm: ScmMono(valHErasedTy) },
         VarDecl { vname: lPid, vscm: ScmMono(intTy) },
@@ -1092,14 +975,17 @@ pub def lowerHandleL3Cps(
     let tPidNm = "$eff$ctpid$" + intToStr(epNextId(ep));
     let delivNm = "$eff$cdel$" + intToStr(epNextId(ep));
 
-    let valHCallArgs =
-        if (outerCps) listAppend(Cons(mkVarTm(sp, erasedScrutTy, vBindNm), lEvVars), lTailArgs)
-        else if (outerAb) listAppend(Cons(mkVarTm(sp, erasedScrutTy, vBindNm), lEvVars), [mkVarTm(sp, intTy, lDepthNm)])
-        else Cons(mkVarTm(sp, erasedScrutTy, vBindNm), lEvVars);
-    let valHCallTm = mkTm(sp, outerRetTy, TmApplyCls(mkVarTm(sp, valHErasedTy, lValH), valHCallArgs));
     let doneFinishTm =
-        if (outerCps) valHCallTm
-        else mkTm(sp, stepTy, TmApplyCls(mkVarTm(sp, doneKTy, lKNm), [valHCallTm]));
+        if (valHCps) {
+            mkTm(sp, stepTy, TmApplyCls(mkVarTm(sp, valHErasedTy, lValH), listAppend(Cons(mkVarTm(sp, erasedScrutTy, vBindNm), lEvVars), lTailArgs)))
+        } else {
+            let valHCallArgs =
+                if (outerAb) listAppend(Cons(mkVarTm(sp, erasedScrutTy, vBindNm), lEvVars), [mkVarTm(sp, intTy, lDepthNm)])
+                else Cons(mkVarTm(sp, erasedScrutTy, vBindNm), lEvVars);
+            let valHRetTy = if (outerAb) mkEffResTy(erasedMatchResTy) else erasedMatchResTy;
+            let valHCallTm = mkTm(sp, valHRetTy, TmApplyCls(mkVarTm(sp, valHErasedTy, lValH), valHCallArgs));
+            mkTm(sp, stepTy, TmApplyCls(mkVarTm(sp, outerKTy, lKNm), [ensureWrapped(ep, valHCallTm, outerAb, erasedMatchResTy)]))
+        };
     let doneArmBody = mkTm(sp, stepTy, TmMatch(mkCellGetTm(sp, mkVarTm(sp, valSlotTy, lValSlot), valSlotElemTy), [
         CoreArm {
             caPat: PatCtor("$EffSlotFull", [PatVar(vBindNm, sp)]), caGuard: None,
@@ -1114,10 +1000,7 @@ pub def lowerHandleL3Cps(
         },
     ]));
 
-    let abArmBody =
-        if (outerCps) mkTm(sp, stepTy, TmApplyCls(mkVarTm(sp, outerKTy, lKNm), [mkEffAbortTm(ep, sp, mkVarTm(sp, intTy, abPidNm), erasedMatchResTy)]))
-        else if (outerAb) mkTm(sp, stepTy, TmApplyCls(mkVarTm(sp, doneKTy, lKNm), [mkEffAbortTm(ep, sp, mkVarTm(sp, intTy, abPidNm), erasedMatchResTy)]))
-        else mkCpsPanicTm(sp, stepTy, "Sidra runtime error: unhandled abort in Layer 3 effect handler");
+    let abArmBody = mkTm(sp, stepTy, TmApplyCls(mkVarTm(sp, outerKTy, lKNm), [mkEffAbortTm(ep, sp, mkVarTm(sp, intTy, abPidNm), erasedMatchResTy)]));
 
     // Trampoline arm dispatch via `$CpsMore(() -> armThunk(lEvVars..., lTailArgs...))` so
     // suspend -> arm -> tail-resume cycles never grow the call stack on JS or `interp.sdr`.
@@ -1298,8 +1181,8 @@ pub def lowerHandleL3Cps(
                 TmApplyDir(wVd, Cons(opInnerTm, Nil)) if (wVd.vname == "$eff$l3_op_l1") -> {
                     let (opLowered, _) = transformDirectCb(opInnerTm, None);
                     let opRawTy = schemeBody(opInnerTm.tscm);
-                    let opOuterEff = match opRawTy { TyArr(_, ef, _, _) -> ef, _ -> tyEffEmpty() };
-                    let opIsCps = effRowNeedsCps(ep, opOuterEff);
+                    let (opOuterEff, opPs) = match opRawTy { TyArr(_, ef, ps, _) -> (ef, ps), _ -> (tyEffEmpty(), Nil) };
+                    let opIsCps = arrNeedsCps(ep, opOuterEff, opPs);
                     let opIsAb = termIsAbortClsCb(opInnerTm) || effRowNeedsAbort(ep, opOuterEff);
                     boundOpsRev <- Cons(
                         bindHandlerOpOuterEvsCps(ep, opLowered, opRawTy, pureOpTy, evEnv, effIsCps, opIsCps, effIsAb, opIsAb),
@@ -1308,55 +1191,11 @@ pub def lowerHandleL3Cps(
                 },
                 TmApplyDir(wVd, Cons(opHandlerTm, Nil)) if (wVd.vname == "$eff$l3_op_suspend") -> {
                     let opHRawTy = schemeBody(opHandlerTm.tscm);
-                    // When `!outerCps`, synthesize a `$EffCpsStep`-returning step clone of the
-                    // handler arm closure so tail `resume(k, v)` bounces via `$CpsMore` in O(1) stack.
-                    let (opHLowered, opHErasedTy, opHReturnsStep) =
-                        if (outerCps) {
-                            let (ol, _) = transformDirectCb(opHandlerTm, None);
-                            (ol, schemeBody(ol.tscm), true)
-                        } else {
-                            match opHandlerTm.tnode {
-                                TmMakeCls(_, cls, _) -> match mapGet(ep.epOrigFns, cls.clsEntry) {
-                                    Some(origFd) -> {
-                                        let erasedOrigParams = listMap(origFd.fnParams, (p: VarDecl) -> VarDecl { vname: p.vname, vscm: ScmMono(eraseEffType(ep, schemeBody(p.vscm))) });
-                                        let erasedOrigFvs = listMap(origFd.fnFvs, (fv: VarDecl) -> VarDecl { vname: fv.vname, vscm: ScmMono(eraseMaybeAbortSlotTy(ep, fv.vname, schemeBody(fv.vscm))) });
-                                        let (sEvDecls, _, sEvEnv) = mkOuterEvParamsCps(ep, outerEff, "$eff$csev$");
-                                        let sDepthNm = "$eff$csd$" + intToStr(epNextId(ep));
-                                        let sDoneKNm = "$eff$csdk$" + intToStr(epNextId(ep));
-                                        let (sDepthDecls, sDepthOpt) =
-                                            if (outerAb) ([VarDecl { vname: sDepthNm, vscm: ScmMono(intTy) }], Some(mkVarTm(sp, intTy, sDepthNm)))
-                                            else (Nil, None);
-                                        let sParams = listAppend(erasedOrigParams, listAppend(sEvDecls, listAppend(sDepthDecls, [VarDecl { vname: sDoneKNm, vscm: ScmMono(doneKTy) }])));
-                                        let sFnTy = TyArr(TyVoid, TyVoid, listMap(sParams, (p: VarDecl) -> schemeBody(p.vscm)), stepTy);
-                                        let sBody = lowerArmTailToStep(
-                                            ep, origFd.fnBody, sEvEnv, sDepthOpt, outerAb,
-                                            erasedMatchResTy, matchResRawTy, outerRetTy,
-                                            mkVarTm(sp, doneKTy, sDoneKNm), transformInEnvCb
-                                        );
-                                        let sFnName = @ep.epCurrentFn + ".inner.closure.eff_cps_ohstep" + intToStr(epNextId(ep));
-                                        registerSynthFn(ep, FunDef {
-                                            fnName: sFnName, fnSpan: origFd.fnSpan, fnScm: ScmMono(sFnTy),
-                                            fnParams: sParams, fnFvs: erasedOrigFvs, fnBody: sBody,
-                                        }, true);
-                                        let sTmp = "$eff$csoh$" + intToStr(epNextId(ep));
-                                        let sClsTm = mkTm(sp, sFnTy, TmMakeCls(
-                                            VarDecl { vname: sTmp, vscm: ScmMono(sFnTy) },
-                                            ClosureSpec { clsEntry: sFnName, clsFvs: cls.clsFvs },
-                                            mkVarTm(sp, sFnTy, sTmp)
-                                        ));
-                                        (sClsTm, sFnTy, true)
-                                    },
-                                    None -> {
-                                        let (ol, _) = transformDirectCb(opHandlerTm, None);
-                                        (ol, schemeBody(ol.tscm), false)
-                                    },
-                                },
-                                _ -> {
-                                    let (ol, _) = transformDirectCb(opHandlerTm, None);
-                                    (ol, schemeBody(ol.tscm), false)
-                                },
-                            }
-                        };
+                    // Because `opHandlerTm` takes `k: Resume ...`, `arrNeedsCps` uniformly compiles
+                    // every L3 handler arm into CPS `(opArgs..., kVal, outerEvs..., depth, k) -> $EffCpsStep`
+                    // regardless of `outerCps` (zero syntax whitelisting, O(1) stack on every tail resume).
+                    let (opHLowered, _) = transformDirectCb(opHandlerTm, None);
+                    let opHErasedTy = schemeBody(opHLowered.tscm);
                     let opHVarNm = "$eff$c3oh$" + intToStr(epNextId(ep));
                     opHandlerLetsRev <- Cons((VarDecl { vname: opHVarNm, vscm: ScmMono(opHErasedTy) }, opHLowered), @opHandlerLetsRev);
 
@@ -1401,20 +1240,14 @@ pub def lowerHandleL3Cps(
                     let arParam = "$eff$ar$" + intToStr(epNextId(ep));
                     let stCellNm = "$eff$kst$" + intToStr(epNextId(ep));
 
-                    // 2a. Synthesize step-returning resume closure (`resStepFn` when `!outerCps`, `resumeFn` when `outerCps`).
+                    // 2a. Synthesize CPS `resumeFn(rVal, outerEvs..., depth, outerK): $EffCpsStep`.
                     //     Marks `stCell <- 1` eagerly and bounces `{ alive <- 1; loopFn(..., around(false, rTh), ...) }`
                     //     via `$CpsMore` for O(1) stack depth.
                     let (rEvDecls, rEvVars, _) = mkOuterEvParamsCps(ep, outerEff, "$eff$crev$");
                     let rDepthNm = "$eff$crd$" + intToStr(epNextId(ep));
                     let rKNm = "$eff$crk$" + intToStr(epNextId(ep));
-                    let rTailDecls =
-                        if (outerCps) [VarDecl { vname: rDepthNm, vscm: ScmMono(intTy) }, VarDecl { vname: rKNm, vscm: ScmMono(outerKTy) }]
-                        else if (outerAb) [VarDecl { vname: rDepthNm, vscm: ScmMono(intTy) }, VarDecl { vname: rKNm, vscm: ScmMono(doneKTy) }]
-                        else [VarDecl { vname: rKNm, vscm: ScmMono(doneKTy) }];
-                    let rTailArgs =
-                        if (outerCps) [mkVarTm(sp, intTy, rDepthNm), mkVarTm(sp, outerKTy, rKNm)]
-                        else if (outerAb) [mkVarTm(sp, intTy, rDepthNm), mkVarTm(sp, doneKTy, rKNm)]
-                        else [mkVarTm(sp, doneKTy, rKNm)];
+                    let rTailDecls = [VarDecl { vname: rDepthNm, vscm: ScmMono(intTy) }, VarDecl { vname: rKNm, vscm: ScmMono(outerKTy) }];
+                    let rTailArgs = [mkVarTm(sp, intTy, rDepthNm), mkVarTm(sp, outerKTy, rKNm)];
                     let rValNm = "$eff$crv$" + intToStr(epNextId(ep));
 
                     // Thunk `() -> rawK($EffOk(rVal))`
@@ -1475,8 +1308,7 @@ pub def lowerHandleL3Cps(
                             )),
                         ]))
                     ));
-                    let rStepFnTy = if (outerCps) resFnTy else mkResumeStepFnTy(ep, opRetRawTy, matchResRawTy, outerEff);
-                    let rStepFnName = @ep.epCurrentFn + ".inner.closure.eff_cps_res" + intToStr(epNextId(ep));
+                    let rFnName = @ep.epCurrentFn + ".inner.closure.eff_cps_res" + intToStr(epNextId(ep));
                     let rFnFvs = [
                         VarDecl { vname: stCellNm, vscm: ScmMono(cellIntTy) },
                         VarDecl { vname: rawKParam, vscm: ScmMono(rawKTy) },
@@ -1488,33 +1320,10 @@ pub def lowerHandleL3Cps(
                         VarDecl { vname: opSlotVarNm, vscm: ScmMono(opSlotTy) },
                     ];
                     registerSynthFn(ep, FunDef {
-                        fnName: rStepFnName, fnSpan: sp, fnScm: ScmMono(rStepFnTy),
+                        fnName: rFnName, fnSpan: sp, fnScm: ScmMono(resFnTy),
                         fnParams: Cons(VarDecl { vname: rValNm, vscm: ScmMono(erasedOpRetTy) }, listAppend(rEvDecls, rTailDecls)),
                         fnFvs: rFnFvs, fnBody: rStepBody,
                     }, true);
-
-                    // Direct wrapper `resumeFn(v, evs..., [depth])` when `!outerCps` (delegates to `drain(resStepFn(...))`)
-                    let rDirectFnName =
-                        if (outerCps) rStepFnName
-                        else {
-                            let (rdEvDecls, rdEvVars, _) = mkOuterEvParamsCps(ep, outerEff, "$eff$crdev$");
-                            let rdDepthNm = "$eff$crdd$" + intToStr(epNextId(ep));
-                            let rdValNm = "$eff$crdv$" + intToStr(epNextId(ep));
-                            let rdStepParamNm = "$eff$crdsf$" + intToStr(epNextId(ep));
-                            let rdTailDecls = if (outerAb) [VarDecl { vname: rdDepthNm, vscm: ScmMono(intTy) }] else Nil;
-                            let rdBody = runToOuterRet(sp, dkTm -> {
-                                let sfTail = if (outerAb) [mkVarTm(sp, intTy, rdDepthNm), dkTm] else [dkTm];
-                                mkTm(sp, stepTy, TmApplyCls(mkVarTm(sp, rStepFnTy, rdStepParamNm), Cons(mkVarTm(sp, erasedOpRetTy, rdValNm), listAppend(rdEvVars, sfTail))))
-                            });
-                            let fnNm = @ep.epCurrentFn + ".inner.closure.eff_cps_resd" + intToStr(epNextId(ep));
-                            registerSynthFn(ep, FunDef {
-                                fnName: fnNm, fnSpan: sp, fnScm: ScmMono(resFnTy),
-                                fnParams: Cons(VarDecl { vname: rdValNm, vscm: ScmMono(erasedOpRetTy) }, listAppend(rdEvDecls, rdTailDecls)),
-                                fnFvs: [VarDecl { vname: rdStepParamNm, vscm: ScmMono(rStepFnTy) }],
-                                fnBody: rdBody,
-                            }, true);
-                            fnNm
-                        };
 
                     // 2b. Synthesize `tryDiscFn(dEvs..., [dDepth], [dK])` with per-activation `alive = 2` (zero global unwind counter!)
                     let (dEvDecls, _, _) = mkOuterEvParamsCps(ep, outerEff, "$eff$cdev$");
@@ -1598,33 +1407,17 @@ pub def lowerHandleL3Cps(
                         fnBody: dFnBody,
                     }, true);
 
-                    // 2c. Synthesize `armThunk(aEvs..., [aDepth], aK/aDoneK): $EffCpsStep` closing over `[opHVar, kVal, ...opArgs]`
+                    // 2c. Synthesize `armThunk(aEvs..., aDepth, aK): $EffCpsStep` closing over `[opHVar, kVal, ...opArgs]`
                     let (aEvDecls, aEvVars, _) = mkOuterEvParamsCps(ep, outerEff, "$eff$caev$");
                     let aDepthNm = "$eff$cad$" + intToStr(epNextId(ep));
                     let aKNm = "$eff$cak$" + intToStr(epNextId(ep));
-                    let aTailDecls =
-                        if (outerCps) [VarDecl { vname: aDepthNm, vscm: ScmMono(intTy) }, VarDecl { vname: aKNm, vscm: ScmMono(outerKTy) }]
-                        else if (outerAb) [VarDecl { vname: aDepthNm, vscm: ScmMono(intTy) }, VarDecl { vname: aKNm, vscm: ScmMono(doneKTy) }]
-                        else [VarDecl { vname: aKNm, vscm: ScmMono(doneKTy) }];
-                    let aTailArgs =
-                        if (outerCps) [mkVarTm(sp, intTy, aDepthNm), mkVarTm(sp, outerKTy, aKNm)]
-                        else if (outerAb) [mkVarTm(sp, intTy, aDepthNm), mkVarTm(sp, doneKTy, aKNm)]
-                        else [mkVarTm(sp, doneKTy, aKNm)];
+                    let aTailDecls = [VarDecl { vname: aDepthNm, vscm: ScmMono(intTy) }, VarDecl { vname: aKNm, vscm: ScmMono(outerKTy) }];
+                    let aTailArgs = [mkVarTm(sp, intTy, aDepthNm), mkVarTm(sp, outerKTy, aKNm)];
                     let kValNm = "$eff$ckval$" + intToStr(epNextId(ep));
-                    let armThunkBody =
-                        if (opHReturnsStep) {
-                            mkTm(sp, stepTy, TmApplyCls(
-                                mkVarTm(sp, opHErasedTy, opHVarNm),
-                                listAppend(listAppend(opArgVars, [mkVarTm(sp, TyCon(resAdtName), kValNm)]), listAppend(aEvVars, aTailArgs))
-                            ))
-                        } else {
-                            let directTail = if (outerAb) [mkVarTm(sp, intTy, aDepthNm)] else Nil;
-                            let resVal = mkTm(sp, outerRetTy, TmApplyCls(
-                                mkVarTm(sp, opHErasedTy, opHVarNm),
-                                listAppend(listAppend(opArgVars, [mkVarTm(sp, TyCon(resAdtName), kValNm)]), listAppend(aEvVars, directTail))
-                            ));
-                            mkTm(sp, stepTy, TmApplyCls(mkVarTm(sp, doneKTy, aKNm), [resVal]))
-                        };
+                    let armThunkBody = mkTm(sp, stepTy, TmApplyCls(
+                        mkVarTm(sp, opHErasedTy, opHVarNm),
+                        listAppend(listAppend(opArgVars, [mkVarTm(sp, TyCon(resAdtName), kValNm)]), listAppend(aEvVars, aTailArgs))
+                    ));
                     let armThunkFnName = @ep.epCurrentFn + ".inner.closure.eff_cps_arm" + intToStr(epNextId(ep));
                     registerSynthFn(ep, FunDef {
                         fnName: armThunkFnName, fnSpan: sp, fnScm: ScmMono(armThunkTy),
@@ -1638,43 +1431,21 @@ pub def lowerHandleL3Cps(
 
                     // 2d. Synthesize `deliver(around)` storing `Some(armThunk)` into `opSlot`
                     let rClsTmp = "$eff$crcls$" + intToStr(epNextId(ep));
-                    let rStepClsTmp = "$eff$crscls$" + intToStr(epNextId(ep));
                     let dClsTmp = "$eff$cdcls$" + intToStr(epNextId(ep));
                     let armClsTmp = "$eff$cat$" + intToStr(epNextId(ep));
-                    let kValBuild =
-                        if (outerCps) {
-                            mkTm(sp, TyCon(resAdtName), TmMakeCls(
-                                VarDecl { vname: rClsTmp, vscm: ScmMono(resFnTy) },
-                                ClosureSpec { clsEntry: rStepFnName, clsFvs: [stCellNm, rawKParam, arParam, valHVarNm, pidVarNm, aliveVarNm, valSlotVarNm, opSlotVarNm] },
-                                mkTm(sp, TyCon(resAdtName), TmMakeCls(
-                                    VarDecl { vname: dClsTmp, vscm: ScmMono(discFnTy) },
-                                    ClosureSpec { clsEntry: dFnName, clsFvs: [stCellNm, rawKParam, arParam, aliveVarNm] },
-                                    mkTm(sp, TyCon(resAdtName), TmMakeData(
-                                        resAdtName, 0,
-                                        [mkVarTm(sp, resFnTy, rClsTmp), mkVarTm(sp, discFnTy, dClsTmp)],
-                                        [resFnTy, discFnTy], Nil
-                                    ))
-                                ))
+                    let kValBuild = mkTm(sp, TyCon(resAdtName), TmMakeCls(
+                        VarDecl { vname: rClsTmp, vscm: ScmMono(resFnTy) },
+                        ClosureSpec { clsEntry: rFnName, clsFvs: [stCellNm, rawKParam, arParam, valHVarNm, pidVarNm, aliveVarNm, valSlotVarNm, opSlotVarNm] },
+                        mkTm(sp, TyCon(resAdtName), TmMakeCls(
+                            VarDecl { vname: dClsTmp, vscm: ScmMono(discFnTy) },
+                            ClosureSpec { clsEntry: dFnName, clsFvs: [stCellNm, rawKParam, arParam, aliveVarNm] },
+                            mkTm(sp, TyCon(resAdtName), TmMakeData(
+                                resAdtName, 0,
+                                [mkVarTm(sp, resFnTy, rClsTmp), mkVarTm(sp, discFnTy, dClsTmp)],
+                                [resFnTy, discFnTy], Nil
                             ))
-                        } else {
-                            mkTm(sp, TyCon(resAdtName), TmMakeCls(
-                                VarDecl { vname: rStepClsTmp, vscm: ScmMono(rStepFnTy) },
-                                ClosureSpec { clsEntry: rStepFnName, clsFvs: [stCellNm, rawKParam, arParam, valHVarNm, pidVarNm, aliveVarNm, valSlotVarNm, opSlotVarNm] },
-                                mkTm(sp, TyCon(resAdtName), TmMakeCls(
-                                    VarDecl { vname: rClsTmp, vscm: ScmMono(resFnTy) },
-                                    ClosureSpec { clsEntry: rDirectFnName, clsFvs: [rStepClsTmp] },
-                                    mkTm(sp, TyCon(resAdtName), TmMakeCls(
-                                        VarDecl { vname: dClsTmp, vscm: ScmMono(discFnTy) },
-                                        ClosureSpec { clsEntry: dFnName, clsFvs: [stCellNm, rawKParam, arParam, aliveVarNm] },
-                                        mkTm(sp, TyCon(resAdtName), TmMakeData(
-                                            resAdtName, 0,
-                                            [mkVarTm(sp, resFnTy, rClsTmp), mkVarTm(sp, discFnTy, dClsTmp), mkVarTm(sp, rStepFnTy, rStepClsTmp)],
-                                            [resFnTy, discFnTy, rStepFnTy], Nil
-                                        ))
-                                    ))
-                                ))
-                            ))
-                        };
+                        ))
+                    ));
                     let delivBody = mkTm(sp, TyVoid, TmLet(
                         VarDecl { vname: stCellNm, vscm: ScmMono(cellIntTy) },
                         mkCellNewTm(sp, mkIntTm(sp, 0), intTy),
@@ -1877,10 +1648,9 @@ pub def lowerHandleL3Cps(
     if (outerCps) {
         CrCps(kTm -> buildFullStep([curDepthTerm(sp, depthTmOpt), kTm]))
     } else {
-        CrDirect(runToOuterRet(sp, dkTm -> {
-            let tail = if (outerAb) [curDepthTerm(sp, depthTmOpt), dkTm] else [dkTm];
-            buildFullStep(tail)
-        }), outerAb)
+        CrDirect(runCpsStepToDirect(ep, sp, erasedMatchResTy, outerAb, kDone ->
+            buildFullStep([curDepthTerm(sp, depthTmOpt), kDone])
+        ), outerAb)
     }
 }
 
@@ -1975,17 +1745,16 @@ def transformArgListCps(
     depthTmOpt: Option TaggedTerm,
     inScopeLocals: List String,
     directCb: (TaggedTerm, Option Type) -> (TaggedTerm, Bool),
-    transformInEnvCb: (TaggedTerm, List (String, String), Option TaggedTerm, Option Type) -> (TaggedTerm, Bool),
     termIsAbortClsCb: TaggedTerm -> Bool
 ): List (CpsRes, Type) = match (args, expTys) {
     (Nil, _) -> Nil,
     (Cons(a, ar), Cons(et, etr)) -> {
-        let ra = transformTermCps(ep, a, evEnv, depthTmOpt, Some(et), inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb);
-        Cons((ra, eraseEffType(ep, et)), transformArgListCps(ep, ar, etr, evEnv, depthTmOpt, inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb))
+        let ra = transformTermCps(ep, a, evEnv, depthTmOpt, Some(et), inScopeLocals, directCb, termIsAbortClsCb);
+        Cons((ra, eraseEffType(ep, et)), transformArgListCps(ep, ar, etr, evEnv, depthTmOpt, inScopeLocals, directCb, termIsAbortClsCb))
     },
     (Cons(a, ar), Nil) -> {
-        let ra = transformTermCps(ep, a, evEnv, depthTmOpt, None, inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb);
-        Cons((ra, eraseEffType(ep, schemeBody(a.tscm))), transformArgListCps(ep, ar, Nil, evEnv, depthTmOpt, inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb))
+        let ra = transformTermCps(ep, a, evEnv, depthTmOpt, None, inScopeLocals, directCb, termIsAbortClsCb);
+        Cons((ra, eraseEffType(ep, schemeBody(a.tscm))), transformArgListCps(ep, ar, Nil, evEnv, depthTmOpt, inScopeLocals, directCb, termIsAbortClsCb))
     },
 }
 
@@ -1999,14 +1768,13 @@ def transformBlockCps(
     lastExpOpt: Option Type,
     inScopeLocals: List String,
     directCb: (TaggedTerm, Option Type) -> (TaggedTerm, Bool),
-    transformInEnvCb: (TaggedTerm, List (String, String), Option TaggedTerm, Option Type) -> (TaggedTerm, Bool),
     termIsAbortClsCb: TaggedTerm -> Bool
 ): CpsRes = match es {
     Nil -> CrDirect(mkUnitTm(sp), false),
-    Cons(last, Nil) -> transformTermCps(ep, last, evEnv, depthTmOpt, lastExpOpt, inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb),
+    Cons(last, Nil) -> transformTermCps(ep, last, evEnv, depthTmOpt, lastExpOpt, inScopeLocals, directCb, termIsAbortClsCb),
     Cons(hd, tl) -> {
-        let hdRes = transformTermCps(ep, hd, evEnv, depthTmOpt, None, inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb);
-        let tlRes = transformBlockCps(ep, sp, tl, evEnv, depthTmOpt, resErasedTy, lastExpOpt, inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb);
+        let hdRes = transformTermCps(ep, hd, evEnv, depthTmOpt, None, inScopeLocals, directCb, termIsAbortClsCb);
+        let tlRes = transformBlockCps(ep, sp, tl, evEnv, depthTmOpt, resErasedTy, lastExpOpt, inScopeLocals, directCb, termIsAbortClsCb);
         match (hdRes, tlRes) {
             (CrDirect(nhd, false), CrDirect(ntl, tlW)) -> {
                 let flatEs = match ntl.tnode { TmBlock(rs) -> Cons(nhd, rs), _ -> [nhd, ntl] };
@@ -2247,7 +2015,6 @@ def lowerMatchCps(
     depthTmOpt: Option TaggedTerm,
     inScopeLocals: List String,
     directCb: (TaggedTerm, Option Type) -> (TaggedTerm, Bool),
-    transformInEnvCb: (TaggedTerm, List (String, String), Option TaggedTerm, Option Type) -> (TaggedTerm, Bool),
     termIsAbortClsCb: TaggedTerm -> Bool
 ): CpsRes = {
     let armDataRev: Cell (List (Pattern, Option CpsRes, CpsRes, List String)) = cell Nil;
@@ -2259,7 +2026,7 @@ def lowerMatchCps(
         let armLocs = patBoundNames(a.caPat, inScopeLocals);
         let gOpt = match a.caGuard {
             Some(g) -> {
-                let gr = transformTermCps(ep, g, evEnv, depthTmOpt, None, armLocs, directCb, transformInEnvCb, termIsAbortClsCb);
+                let gr = transformTermCps(ep, g, evEnv, depthTmOpt, None, armLocs, directCb, termIsAbortClsCb);
                 match gr {
                     CrDirect(_, true) -> anyGuardW <- true,
                     CrCps(_) -> anyGuardCps <- true,
@@ -2269,7 +2036,7 @@ def lowerMatchCps(
             },
             None -> None,
         };
-        let br = transformTermCps(ep, a.caBody, evEnv, depthTmOpt, Some(rawTy), armLocs, directCb, transformInEnvCb, termIsAbortClsCb);
+        let br = transformTermCps(ep, a.caBody, evEnv, depthTmOpt, Some(rawTy), armLocs, directCb, termIsAbortClsCb);
         match br {
             CrDirect(_, true) -> anyArmW <- true,
             CrCps(_) -> anyArmCps <- true,
@@ -2463,8 +2230,8 @@ def buildHandlerEvRecordsCps(
             forEachZip(opTerms, pureOpTys, (opTm: TaggedTerm, pureOpTy: Type) -> {
                 let (opLowered, _) = directCb(opTm, None);
                 let opRawTy = schemeBody(opTm.tscm);
-                let opOuterEff = match opRawTy { TyArr(_, ef, _, _) -> ef, _ -> tyEffEmpty() };
-                let opIsCps = effRowNeedsCps(ep, opOuterEff);
+                let (opOuterEff, opPs) = match opRawTy { TyArr(_, ef, ps, _) -> (ef, ps), _ -> (tyEffEmpty(), Nil) };
+                let opIsCps = arrNeedsCps(ep, opOuterEff, opPs);
                 let opIsAb = termIsAbortClsCb(opTm) || effRowNeedsAbort(ep, opOuterEff);
                 boundOpsRev <- Cons(
                     bindHandlerOpOuterEvsCps(ep, opLowered, opRawTy, pureOpTy, evEnv, effIsCps, opIsCps, effIsAb, opIsAb),
@@ -2489,7 +2256,6 @@ pub def transformTermCps(
     expectedRawOpt: Option Type,
     inScopeLocals: List String,
     directCb: (TaggedTerm, Option Type) -> (TaggedTerm, Bool),
-    transformInEnvCb: (TaggedTerm, List (String, String), Option TaggedTerm, Option Type) -> (TaggedTerm, Bool),
     termIsAbortClsCb: TaggedTerm -> Bool
 ): CpsRes = {
     let sp = tm.tspan;
@@ -2502,28 +2268,28 @@ pub def transformTermCps(
         TmGlobalVar(v) -> CrDirect(mkTm(sp, erasedTy, TmGlobalVar(v)), false),
         TmTuple(es) -> {
             let elemExpTys = match rawTy { TyTuple(ts) -> ts, _ -> Nil };
-            let items = transformArgListCps(ep, es, elemExpTys, evEnv, depthTmOpt, inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb);
+            let items = transformArgListCps(ep, es, elemExpTys, evEnv, depthTmOpt, inScopeLocals, directCb, termIsAbortClsCb);
             bindCpsListRec(ep, sp, items, Nil, erasedTy, inScopeLocals, (nes, _) -> CrDirect(mkTm(sp, erasedTy, TmTuple(nes)), false))
         },
-        TmBlock(Cons(last, Nil)) -> match transformTermCps(ep, last, evEnv, depthTmOpt, Some(rawTy), inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb) {
+        TmBlock(Cons(last, Nil)) -> match transformTermCps(ep, last, evEnv, depthTmOpt, Some(rawTy), inScopeLocals, directCb, termIsAbortClsCb) {
             CrDirect(nl, w) -> CrDirect(mkTm(sp, schemeBody(nl.tscm), TmBlock([nl])), w),
             CrCps(emit) -> CrCps(emit),
         },
-        TmBlock(es) -> transformBlockCps(ep, sp, es, evEnv, depthTmOpt, erasedTy, Some(rawTy), inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb),
+        TmBlock(es) -> transformBlockCps(ep, sp, es, evEnv, depthTmOpt, erasedTy, Some(rawTy), inScopeLocals, directCb, termIsAbortClsCb),
         TmMakeCls(vd, cls, body) ->
             if (mapContains(ep.epAbortClsSet, cls.clsEntry)) {
                 let abClsTy = eraseAbortClsType(ep, schemeBody(vd.vscm));
                 let nvd = VarDecl { vname: vd.vname, vscm: ScmMono(abClsTy) };
                 match body.tnode {
                     TmVar(bv) if (bv == vd.vname) -> CrDirect(mkTm(sp, abClsTy, TmMakeCls(nvd, cls, mkVarTm(body.tspan, abClsTy, bv))), false),
-                    _ -> match transformTermCps(ep, body, evEnv, depthTmOpt, Some(rawTy), Cons(vd.vname, inScopeLocals), directCb, transformInEnvCb, termIsAbortClsCb) {
+                    _ -> match transformTermCps(ep, body, evEnv, depthTmOpt, Some(rawTy), Cons(vd.vname, inScopeLocals), directCb, termIsAbortClsCb) {
                         CrDirect(nb, bw) -> CrDirect(mkTm(sp, if (bw) mkEffResTy(erasedTy) else erasedTy, TmMakeCls(nvd, cls, nb)), bw),
                         CrCps(emitB) -> CrCps(kTm -> mkTm(sp, stepTy, TmMakeCls(nvd, cls, emitB(kTm)))),
                     },
                 }
             } else {
                 let nvd = VarDecl { vname: vd.vname, vscm: ScmMono(eraseEffType(ep, schemeBody(vd.vscm))) };
-                match transformTermCps(ep, body, evEnv, depthTmOpt, Some(rawTy), Cons(vd.vname, inScopeLocals), directCb, transformInEnvCb, termIsAbortClsCb) {
+                match transformTermCps(ep, body, evEnv, depthTmOpt, Some(rawTy), Cons(vd.vname, inScopeLocals), directCb, termIsAbortClsCb) {
                     CrDirect(nb, bw) -> CrDirect(mkTm(sp, if (bw) mkEffResTy(erasedTy) else erasedTy, TmMakeCls(nvd, cls, nb)), bw),
                     CrCps(emitB) -> CrCps(kTm -> mkTm(sp, stepTy, TmMakeCls(nvd, cls, emitB(kTm)))),
                 }
@@ -2541,9 +2307,9 @@ pub def transformTermCps(
                     let thunkTy = match abSlotTy { TyComp(TyCon("Cell"), TyComp(TyCon("$EffSlot"), thTy)) -> thTy, _ -> TyVoid };
                     let slotElemTy = TyComp(TyCon("$EffSlot"), thunkTy);
                     CrDirect(mkCellNewTm(val.tspan, mkSlotEmptyTm(ep, val.tspan, thunkTy), slotElemTy), false)
-                } else transformTermCps(ep, val, evEnv, depthTmOpt, Some(vdRawTy), inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb);
+                } else transformTermCps(ep, val, evEnv, depthTmOpt, Some(vdRawTy), inScopeLocals, directCb, termIsAbortClsCb);
             let bodyLocs = Cons(vd.vname, inScopeLocals);
-            let bodyRes = transformTermCps(ep, body, evEnv, depthTmOpt, Some(rawTy), bodyLocs, directCb, transformInEnvCb, termIsAbortClsCb);
+            let bodyRes = transformTermCps(ep, body, evEnv, depthTmOpt, Some(rawTy), bodyLocs, directCb, termIsAbortClsCb);
             let vdErasedTy = eraseMaybeAbortSlotTy(ep, vd.vname, vdRawTy);
             let nvd = VarDecl { vname: vd.vname, vscm: ScmMono(vdErasedTy) };
             match (valRes, bodyRes) {
@@ -2582,10 +2348,10 @@ pub def transformTermCps(
             }
         },
         TmIf(c, t, e) -> {
-            let cRes = transformTermCps(ep, c, evEnv, depthTmOpt, None, inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb);
+            let cRes = transformTermCps(ep, c, evEnv, depthTmOpt, None, inScopeLocals, directCb, termIsAbortClsCb);
             bindCpsSingle(ep, sp, cRes, TyCon("Bool"), erasedTy, inScopeLocals, (cVal, nextLocs) -> {
-                let tRes = transformTermCps(ep, t, evEnv, depthTmOpt, Some(rawTy), nextLocs, directCb, transformInEnvCb, termIsAbortClsCb);
-                let eRes = transformTermCps(ep, e, evEnv, depthTmOpt, Some(rawTy), nextLocs, directCb, transformInEnvCb, termIsAbortClsCb);
+                let tRes = transformTermCps(ep, t, evEnv, depthTmOpt, Some(rawTy), nextLocs, directCb, termIsAbortClsCb);
+                let eRes = transformTermCps(ep, e, evEnv, depthTmOpt, Some(rawTy), nextLocs, directCb, termIsAbortClsCb);
                 match (tRes, eRes) {
                     (CrDirect(nt, false), CrDirect(ne, false)) -> CrDirect(mkTm(sp, erasedTy, TmIf(cVal, nt, ne)), false),
                     (CrDirect(nt, tw), CrDirect(ne, ew)) ->
@@ -2597,14 +2363,14 @@ pub def transformTermCps(
             })
         },
         TmWhile(c, b) -> {
-            let cRes = transformTermCps(ep, c, evEnv, depthTmOpt, None, inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb);
-            let bRes = transformTermCps(ep, b, evEnv, depthTmOpt, None, inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb);
+            let cRes = transformTermCps(ep, c, evEnv, depthTmOpt, None, inScopeLocals, directCb, termIsAbortClsCb);
+            let bRes = transformTermCps(ep, b, evEnv, depthTmOpt, None, inScopeLocals, directCb, termIsAbortClsCb);
             lowerWhileCps(ep, sp, cRes, bRes, inScopeLocals)
         },
         TmBin(op, l, r) -> match op {
             OpAnd -> {
-                let lRes = transformTermCps(ep, l, evEnv, depthTmOpt, None, inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb);
-                let rRes = transformTermCps(ep, r, evEnv, depthTmOpt, None, inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb);
+                let lRes = transformTermCps(ep, l, evEnv, depthTmOpt, None, inScopeLocals, directCb, termIsAbortClsCb);
+                let rRes = transformTermCps(ep, r, evEnv, depthTmOpt, None, inScopeLocals, directCb, termIsAbortClsCb);
                 match (lRes, rRes) {
                     (CrDirect(nl, false), CrDirect(nr, false)) -> CrDirect(mkTm(sp, erasedTy, TmBin(op, nl, nr)), false),
                     _ -> bindCpsSingle(ep, sp, lRes, TyCon("Bool"), TyCon("Bool"), inScopeLocals, (lVal, _) -> match rRes {
@@ -2618,8 +2384,8 @@ pub def transformTermCps(
                 }
             },
             OpOr -> {
-                let lRes = transformTermCps(ep, l, evEnv, depthTmOpt, None, inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb);
-                let rRes = transformTermCps(ep, r, evEnv, depthTmOpt, None, inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb);
+                let lRes = transformTermCps(ep, l, evEnv, depthTmOpt, None, inScopeLocals, directCb, termIsAbortClsCb);
+                let rRes = transformTermCps(ep, r, evEnv, depthTmOpt, None, inScopeLocals, directCb, termIsAbortClsCb);
                 match (lRes, rRes) {
                     (CrDirect(nl, false), CrDirect(nr, false)) -> CrDirect(mkTm(sp, erasedTy, TmBin(op, nl, nr)), false),
                     _ -> bindCpsSingle(ep, sp, lRes, TyCon("Bool"), TyCon("Bool"), inScopeLocals, (lVal, _) -> match rRes {
@@ -2633,7 +2399,7 @@ pub def transformTermCps(
                 }
             },
             _ -> {
-                let items = transformArgListCps(ep, [l, r], Nil, evEnv, depthTmOpt, inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb);
+                let items = transformArgListCps(ep, [l, r], Nil, evEnv, depthTmOpt, inScopeLocals, directCb, termIsAbortClsCb);
                 bindCpsListRec(ep, sp, items, Nil, erasedTy, inScopeLocals, (vals, _) -> match vals {
                     Cons(nl, Cons(nr, Nil)) -> CrDirect(mkTm(sp, erasedTy, TmBin(op, nl, nr)), false),
                     _ -> CrDirect(mkTm(sp, erasedTy, TmBin(op, l, r)), false),
@@ -2641,21 +2407,21 @@ pub def transformTermCps(
             },
         },
         TmUn(op, a) -> {
-            let aRes = transformTermCps(ep, a, evEnv, depthTmOpt, None, inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb);
+            let aRes = transformTermCps(ep, a, evEnv, depthTmOpt, None, inScopeLocals, directCb, termIsAbortClsCb);
             bindCpsSingle(ep, sp, aRes, eraseEffType(ep, schemeBody(a.tscm)), erasedTy, inScopeLocals, (aVal, _) ->
                 CrDirect(mkTm(sp, erasedTy, TmUn(op, aVal)), false)
             )
         },
         TmGetTag(s) -> {
-            let sRes = transformTermCps(ep, s, evEnv, depthTmOpt, None, inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb);
+            let sRes = transformTermCps(ep, s, evEnv, depthTmOpt, None, inScopeLocals, directCb, termIsAbortClsCb);
             bindCpsSingle(ep, sp, sRes, eraseEffType(ep, schemeBody(s.tscm)), erasedTy, inScopeLocals, (sVal, _) ->
                 CrDirect(mkTm(sp, erasedTy, TmGetTag(sVal)), false)
             )
         },
         TmMatch(s, arms) -> {
-            let sRes = transformTermCps(ep, s, evEnv, depthTmOpt, None, inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb);
+            let sRes = transformTermCps(ep, s, evEnv, depthTmOpt, None, inScopeLocals, directCb, termIsAbortClsCb);
             bindCpsSingle(ep, sp, sRes, eraseEffType(ep, schemeBody(s.tscm)), erasedTy, inScopeLocals, (sVal, nextLocs) ->
-                lowerMatchCps(ep, sp, sVal, arms, rawTy, erasedTy, evEnv, depthTmOpt, nextLocs, directCb, transformInEnvCb, termIsAbortClsCb)
+                lowerMatchCps(ep, sp, sVal, arms, rawTy, erasedTy, evEnv, depthTmOpt, nextLocs, directCb, termIsAbortClsCb)
             )
         },
         TmMakeData(tn, tg, fs, ftys, targs) -> {
@@ -2668,7 +2434,7 @@ pub def transformTermCps(
                 },
                 None -> ftys,
             };
-            let items = transformArgListCps(ep, fs, expFtys, evEnv, depthTmOpt, inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb);
+            let items = transformArgListCps(ep, fs, expFtys, evEnv, depthTmOpt, inScopeLocals, directCb, termIsAbortClsCb);
             let eFtys = eraseEffTypeList(ep, expFtys);
             let eTargs = eraseEffTypeList(ep, targs);
             bindCpsListRec(ep, sp, items, Nil, erasedTy, inScopeLocals, (nfs, _) ->
@@ -2678,12 +2444,12 @@ pub def transformTermCps(
         TmApplyCls(calleeTm, args) -> {
             let calleeRawTy = schemeBody(calleeTm.tscm);
             let (calleeEff, paramTys) = match calleeRawTy { TyArr(_, ef, ps, _) -> (ef, ps), _ -> (tyEffEmpty(), Nil) };
-            let cRes = transformTermCps(ep, calleeTm, evEnv, depthTmOpt, None, inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb);
-            let allItems = Cons((cRes, eraseEffType(ep, calleeRawTy)), transformArgListCps(ep, args, paramTys, evEnv, depthTmOpt, inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb));
+            let cRes = transformTermCps(ep, calleeTm, evEnv, depthTmOpt, None, inScopeLocals, directCb, termIsAbortClsCb);
+            let allItems = Cons((cRes, eraseEffType(ep, calleeRawTy)), transformArgListCps(ep, args, paramTys, evEnv, depthTmOpt, inScopeLocals, directCb, termIsAbortClsCb));
             bindCpsListRec(ep, sp, allItems, Nil, erasedTy, inScopeLocals, (vals, _) -> match vals {
                 Cons(cVal, nArgs) -> {
                     let evArgs = listMap(effRowEvRecTypes(ep, calleeEff), entry -> { let (eid, _, ety) = entry; mkVarTm(sp, ety, lookupEvVar(ep, sp, evEnv, eid)) });
-                    let callCps = effRowNeedsCps(ep, calleeEff);
+                    let callCps = arrNeedsCps(ep, calleeEff, paramTys);
                     let callAb = effRowNeedsAbort(ep, calleeEff);
                     if (callCps) {
                         CrCps(kTm -> mkTm(sp, stepTy, TmApplyCls(cVal, listAppend(listAppend(nArgs, evArgs), [curDepthTerm(sp, depthTmOpt), kTm]))))
@@ -2699,8 +2465,8 @@ pub def transformTermCps(
             if (vd.vname == "$eff$defer") {
                 match args {
                     Cons(tCleanup, Cons(tBody, Nil)) -> {
-                        let bRes = transformTermCps(ep, tBody, evEnv, depthTmOpt, Some(rawTy), inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb);
-                        let cRes = transformTermCps(ep, tCleanup, evEnv, depthTmOpt, None, inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb);
+                        let bRes = transformTermCps(ep, tBody, evEnv, depthTmOpt, Some(rawTy), inScopeLocals, directCb, termIsAbortClsCb);
+                        let cRes = transformTermCps(ep, tCleanup, evEnv, depthTmOpt, None, inScopeLocals, directCb, termIsAbortClsCb);
                         lowerDeferCps(ep, sp, bRes, cRes, erasedTy, inScopeLocals)
                     },
                     _ -> CrDirect(mkUnitTm(sp), false),
@@ -2785,7 +2551,7 @@ pub def transformTermCps(
             } else if (vd.vname == "$eff$handle_l3") {
                 match args {
                     Cons(scrutThunk, Cons(valHandler, evMkTerms)) ->
-                        lowerHandleL3Cps(ep, sp, vd, scrutThunk, valHandler, evMkTerms, evEnv, depthTmOpt, directCb, transformInEnvCb, termIsAbortClsCb),
+                        lowerHandleL3Cps(ep, sp, vd, scrutThunk, valHandler, evMkTerms, evEnv, depthTmOpt, directCb, termIsAbortClsCb),
                     _ -> CrDirect(mkUnitTm(sp), false),
                 }
             } else if (vd.vname == "$eff$handle") {
@@ -2809,33 +2575,20 @@ pub def transformTermCps(
                     Cons(kArg, Cons(valArg, Nil)) -> match extractResumeArgsCps(schemeBody(kArg.tscm)) {
                         Some((argRawTy, resRawTy, effRow)) -> {
                             let (resAdt, resFnTy, _) = ensureEffResumeAdt(ep, argRawTy, resRawTy, effRow);
-                            let kRes = transformTermCps(ep, kArg, evEnv, depthTmOpt, None, inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb);
-                            let vRes = transformTermCps(ep, valArg, evEnv, depthTmOpt, Some(argRawTy), inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb);
+                            let kRes = transformTermCps(ep, kArg, evEnv, depthTmOpt, None, inScopeLocals, directCb, termIsAbortClsCb);
+                            let vRes = transformTermCps(ep, valArg, evEnv, depthTmOpt, Some(argRawTy), inScopeLocals, directCb, termIsAbortClsCb);
                             let erasedArgTy = eraseEffType(ep, argRawTy);
-                            let callCps = effRowNeedsCps(ep, effRow);
-                            let callAb = effRowNeedsAbort(ep, effRow);
                             bindCpsSingle(ep, sp, kRes, TyCon(resAdt), erasedTy, inScopeLocals, (kVal, locs1) ->
                                 bindCpsSingle(ep, sp, vRes, erasedArgTy, erasedTy, locs1, (vVal, _) -> {
                                     let evArgs = listMap(effRowEvRecTypes(ep, effRow), entry -> { let (eid, _, ety) = entry; mkVarTm(sp, ety, lookupEvVar(ep, sp, evEnv, eid)) });
                                     let baseArgs = Cons(vVal, evArgs);
                                     let rfNm = "$eff$krf$" + intToStr(epNextId(ep));
-                                    if (callCps) {
-                                        CrCps(kTm -> mkTm(sp, stepTy, TmMatch(kVal, [
-                                            CoreArm {
-                                                caPat: mkResumeFieldPat(ep, effRow, resAdt, 0, rfNm, sp), caGuard: None,
-                                                caBody: mkTm(sp, stepTy, TmApplyCls(mkVarTm(sp, resFnTy, rfNm), listAppend(baseArgs, [curDepthTerm(sp, depthTmOpt), kTm]))),
-                                            },
-                                        ])))
-                                    } else {
-                                        let fullArgs = if (callAb) listAppend(baseArgs, [curDepthTerm(sp, depthTmOpt)]) else baseArgs;
-                                        let callResTy = if (callAb) mkEffResTy(erasedTy) else erasedTy;
-                                        CrDirect(mkTm(sp, callResTy, TmMatch(kVal, [
-                                            CoreArm {
-                                                caPat: mkResumeFieldPat(ep, effRow, resAdt, 0, rfNm, sp), caGuard: None,
-                                                caBody: mkTm(sp, callResTy, TmApplyCls(mkVarTm(sp, resFnTy, rfNm), fullArgs)),
-                                            },
-                                        ])), callAb)
-                                    }
+                                    CrCps(kTm -> mkTm(sp, stepTy, TmMatch(kVal, [
+                                        CoreArm {
+                                            caPat: PatCtor(resAdt, [PatVar(rfNm, sp), PatWild]), caGuard: None,
+                                            caBody: mkTm(sp, stepTy, TmApplyCls(mkVarTm(sp, resFnTy, rfNm), listAppend(baseArgs, [curDepthTerm(sp, depthTmOpt), kTm]))),
+                                        },
+                                    ])))
                                 })
                             )
                         },
@@ -2848,7 +2601,7 @@ pub def transformTermCps(
                     Cons(kArg, Nil) -> match extractResumeArgsCps(schemeBody(kArg.tscm)) {
                         Some((argRawTy, resRawTy, effRow)) -> {
                             let (resAdt, _, discFnTy) = ensureEffResumeAdt(ep, argRawTy, resRawTy, effRow);
-                            let kRes = transformTermCps(ep, kArg, evEnv, depthTmOpt, None, inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb);
+                            let kRes = transformTermCps(ep, kArg, evEnv, depthTmOpt, None, inScopeLocals, directCb, termIsAbortClsCb);
                             let boolTy = TyCon("Bool");
                             let callCps = effRowNeedsCps(ep, effRow);
                             let callAb = effRowNeedsAbort(ep, effRow);
@@ -2858,7 +2611,7 @@ pub def transformTermCps(
                                 if (callCps) {
                                     CrCps(kTm -> mkTm(sp, stepTy, TmMatch(kVal, [
                                         CoreArm {
-                                            caPat: mkResumeFieldPat(ep, effRow, resAdt, 1, dfNm, sp), caGuard: None,
+                                            caPat: PatCtor(resAdt, [PatWild, PatVar(dfNm, sp)]), caGuard: None,
                                             caBody: mkTm(sp, stepTy, TmApplyCls(mkVarTm(sp, discFnTy, dfNm), listAppend(evArgs, [curDepthTerm(sp, depthTmOpt), kTm]))),
                                         },
                                     ])))
@@ -2867,7 +2620,7 @@ pub def transformTermCps(
                                     let callRetTy = if (callAb) mkEffResTy(boolTy) else boolTy;
                                     CrDirect(mkTm(sp, callRetTy, TmMatch(kVal, [
                                         CoreArm {
-                                            caPat: mkResumeFieldPat(ep, effRow, resAdt, 1, dfNm, sp), caGuard: None,
+                                            caPat: PatCtor(resAdt, [PatWild, PatVar(dfNm, sp)]), caGuard: None,
                                             caBody: mkTm(sp, callRetTy, TmApplyCls(mkVarTm(sp, discFnTy, dfNm), fullArgs)),
                                         },
                                     ])), callAb)
@@ -2882,7 +2635,7 @@ pub def transformTermCps(
                 match args {
                     Cons(kArg, Nil) -> {
                         let tryVd = VarDecl { vname: "$eff$try_discontinue", vscm: vd.vscm };
-                        let tryRes = transformTermCps(ep, mkTm(sp, TyCon("Bool"), TmApplyDir(tryVd, [kArg])), evEnv, depthTmOpt, None, inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb);
+                        let tryRes = transformTermCps(ep, mkTm(sp, TyCon("Bool"), TmApplyDir(tryVd, [kArg])), evEnv, depthTmOpt, None, inScopeLocals, directCb, termIsAbortClsCb);
                         bindCpsSingle(ep, sp, tryRes, TyCon("Bool"), TyVoid, inScopeLocals, (okVal, _) ->
                             CrDirect(mkTm(sp, TyVoid, TmIf(
                                 okVal,
@@ -2900,7 +2653,7 @@ pub def transformTermCps(
                 Some((effId, opIdx, totalOps, isNeverOp)) -> {
                     let (effAtom, paramTys) = match schemeBody(vd.vscm) { TyArr(_, ef, ps, _) -> (ef, ps), _ -> (TyCon(effId), Nil) };
                     let (adtName, pureOpTys) = ensureEffRecAdt(ep, effId, extractTypeArgs(effAtom));
-                    let argItems = transformArgListCps(ep, args, paramTys, evEnv, depthTmOpt, inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb);
+                    let argItems = transformArgListCps(ep, args, paramTys, evEnv, depthTmOpt, inScopeLocals, directCb, termIsAbortClsCb);
                     let effCps = effNeedsCps(ep, effId);
                     let effAb = effNeedsAbort(ep, effId);
                     bindCpsListRec(ep, sp, argItems, Nil, erasedTy, inScopeLocals, (nArgs, locs1) -> {
@@ -2946,14 +2699,21 @@ pub def transformTermCps(
                     })
                 },
                 None -> {
+                    let isKnownFn = mapContains(ep.epOrigFns, vd.vname);
                     let calleeRawTy = match mapGet(ep.epOrigFns, vd.vname) { Some(fd) -> schemeBody(fd.fnScm), None -> schemeBody(vd.vscm) };
                     let (calleeEff, paramTys) = match calleeRawTy { TyArr(_, ef, ps, _) -> (ef, ps), _ -> (tyEffEmpty(), Nil) };
-                    let argItems = transformArgListCps(ep, args, paramTys, evEnv, depthTmOpt, inScopeLocals, directCb, transformInEnvCb, termIsAbortClsCb);
-                    let callCps = effRowNeedsCps(ep, calleeEff);
+                    let argItems = transformArgListCps(ep, args, paramTys, evEnv, depthTmOpt, inScopeLocals, directCb, termIsAbortClsCb);
+                    let callCps = isKnownFn && arrNeedsCps(ep, calleeEff, paramTys);
                     let callAb = effRowNeedsAbort(ep, calleeEff);
+                    let nVdTy =
+                        if (isKnownFn) eraseEffType(ep, calleeRawTy)
+                        else match calleeRawTy {
+                            TyArr(m, _, ps, r) -> TyArr(m, TyVoid, eraseEffTypeList(ep, ps), eraseEffType(ep, r)),
+                            _ -> eraseEffType(ep, calleeRawTy),
+                        };
                     bindCpsListRec(ep, sp, argItems, Nil, erasedTy, inScopeLocals, (nArgs, _) -> {
                         let evArgs = listMap(effRowEvRecTypes(ep, calleeEff), entry -> { let (eid, _, ety) = entry; mkVarTm(sp, ety, lookupEvVar(ep, sp, evEnv, eid)) });
-                        let nVd = VarDecl { vname: vd.vname, vscm: ScmMono(eraseEffType(ep, calleeRawTy)) };
+                        let nVd = VarDecl { vname: vd.vname, vscm: ScmMono(nVdTy) };
                         if (callCps) {
                             CrCps(kTm -> mkTm(sp, stepTy, TmApplyDir(nVd, listAppend(listAppend(nArgs, evArgs), [curDepthTerm(sp, depthTmOpt), kTm]))))
                         } else {
