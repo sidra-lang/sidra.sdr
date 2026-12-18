@@ -36664,7 +36664,7 @@ cur_blk = None
 for l in f.splitlines():
     if re.match(r'^[A-Za-z0-9_.$]+:$', l.strip()):
         cur_blk = l.strip()[:-1]
-    if " = alloca " in l:
+    if re.search(r"=\s*alloca ", l):
         assert cur_blk == "entry", f"non-entry alloca in constWithStackLoop [{cur_blk}]: {l}"
 
 f = get_fn("collidingCellLoops")
@@ -36675,7 +36675,7 @@ assert "tlab_alloc" in f or "gc_alloc" in f, f"escaping cell must stay heap-allo
 
 f = get_fn("nestedWithForeignAdd")
 assert "tlab_alloc" not in f and "gc_alloc" not in f, f"nested withForeign heap-allocated closure:\n{f}"
-assert not re.search(r'call .* %r\d+\(', f), f"nested withForeign kept indirect call:\n{f}"
+assert not re.search(r'call .* %\w+\(', f), f"nested withForeign kept indirect call:\n{f}"
 assert "asm sideeffect" in f, f"missing ForeignPtr keep-alive barrier:\n{f}"
 
 f = get_fn("callDynamicForeign")
@@ -36878,7 +36878,7 @@ def check_every_ret_has(body, marker, fn_name):
     # Split into basic blocks and verify every block containing a `ret ` instruction
     # either contains `marker` itself or has all paths through a single join block containing `marker`
     blocks = re.split(r'\n(?=[^\s;][^:\n]*:)', "\n" + body)
-    ret_blocks = [b for b in blocks if re.search(r'^\s+ret\b', b, re.M)]
+    ret_blocks = [b for b in blocks if re.search(r'^\s*ret\b', b, re.M)]
     assert ret_blocks, f"no ret in {fn_name}"
     for rb in ret_blocks:
         assert marker in rb, f"ret block in {fn_name} missing {marker}:\n{rb}"

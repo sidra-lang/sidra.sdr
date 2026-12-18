@@ -274,7 +274,7 @@ assert "bytesToString" not in res_ir or len(re.findall(r'@gc_alloc_atomic_uninit
 
 exact_int_ir = fn_body("hotBytesPushExactIntReserve")
 assert "@__sdr_fmt_i64_tail" in exact_int_ir and "bytesPushInt" not in exact_int_ir, f"hotBytesPushExactIntReserve should format int via @__sdr_fmt_i64_tail:\n{exact_int_ir}"
-m_ext = re.search(r'call\b[^\n]*ensureExtra"?\([^\n]+,\s*i64\s+(%r\d+)\)', exact_int_ir)
+m_ext = re.search(r'call\b[^\n]*ensureExtra"?\([^\n]+,\s*i64\s+(%\w+)\)', exact_int_ir)
 assert m_ext, f"hotBytesPushExactIntReserve must pass dynamic exact length reg (not 21) to ensureExtra:\n{exact_int_ir}"
 exact_pushes = [m.start() for m in re.finditer(r'call\b[^\n]*bytesPushStr"?\(', exact_int_ir)]
 assert len(exact_pushes) == 3 and exact_pushes[0] < m_ext.start() < exact_pushes[1] < exact_pushes[2], f"ensureExtra must precede the 2 fused pushes in hotBytesPushExactIntReserve:\n{exact_int_ir}"

@@ -1572,6 +1572,12 @@ pub data SatCallTarget {
     },
 }
 
+// Function-local identifiers restart at each definition. Cache their spellings
+// per module, never across independent codegen units or compiler invocations.
+pub data LocalNames { regs: Vec String, blocks: Vec String }
+
+pub def newLocalNames(): LocalNames = LocalNames { regs: vecNew(), blocks: vecNew() }
+
 pub data FnEmitCtx {
     fcName: String,
     fcScopePlans: Cell (Option (Map String ScopedAllocPlan)),
@@ -1580,7 +1586,7 @@ pub data FnEmitCtx {
     fcContainerSlots: Cell (Option (Map String String)),
     fcContainerPlan: Cell (Option ContainerPlan),
     fcRegCnt: Cell Int,
-    fcBlkCnt: Cell Int,
+    fcNames: LocalNames,
     fcAllocas: Bytes,
     fcBlocks: Vec BasicBlockBuf,
     fcCurBlk: Cell Int,
@@ -1772,6 +1778,7 @@ pub data ModEmitCtx {
     mcUsedExternSet: Map String Bool,
     mcUsedExternList: Cell (List String),
     mcStructTypes: StructTypePool,
+    mcNames: LocalNames,
     mcStaticClosures: Cell (List (String, String)),
     mcUseDirectMemcmp: Bool,
     mcIsLayoutOnly: Bool,
@@ -3546,6 +3553,7 @@ def buildFnEmitCtx(
     defLine: Int,
     curLocId: Int,
     curSpan: Span,
+    names: LocalNames,
     structTypes: Option StructTypePool,
     verifiedSafe: Bool
 ): FnEmitCtx = {
@@ -3560,7 +3568,7 @@ def buildFnEmitCtx(
         fcContainerSlots: cell None,
         fcContainerPlan: cell None,
         fcRegCnt: cell 0,
-        fcBlkCnt: cell 0,
+        fcNames: names,
         fcAllocas: bytesNew(),
         fcBlocks: blks,
         fcCurBlk: cell 0,
@@ -3594,7 +3602,7 @@ def buildFnEmitCtx(
 }
 
 pub def newFnEmitCtx(fnName: String): FnEmitCtx =
-    buildFnEmitCtx(fnName, None, false, -1, 0, -1, 1, -1, emptySpan(), None, false)
+    buildFnEmitCtx(fnName, None, false, -1, 0, -1, 1, -1, emptySpan(), newLocalNames(), None, false)
 
 def dbgGetOrCreatePrologueLoc(mctx: ModEmitCtx, scopeId: Int): Int = {
     let key = intToStr(scopeId) + ":0:0";
@@ -3612,34 +3620,62 @@ def dbgGetOrCreatePrologueLoc(mctx: ModEmitCtx, scopeId: Int): Int = {
 pub def newFnEmitCtxDebug(mctx: ModEmitCtx, fnName: String, displayName: String, linkageName: String, sp: Span): FnEmitCtx = {
     let scopes = mapGet(mctx.mcEscape.escFnScopedAllocs, fnName);
     let verifiedSafe = mapContains(mctx.mcOpts.coVerifiedSafeFns, fnName);
-    if (!mctx.mcDebug) buildFnEmitCtx(fnName, scopes, false, -1, 0, -1, 1, -1, emptySpan(), Some(mctx.mcStructTypes), verifiedSafe)
+    if (!mctx.mcDebug) buildFnEmitCtx(fnName, scopes, false, -1, 0, -1, 1, -1, emptySpan(), mctx.mcNames, Some(mctx.mcStructTypes), verifiedSafe)
     else {
         let (spId, diFileId, defLine) = dbgCreateSubprogram(mctx, displayName, linkageName, sp);
         let prologueLoc = dbgGetOrCreatePrologueLoc(mctx, spId);
-        buildFnEmitCtx(fnName, scopes, true, spId, sp.fileId, diFileId, defLine, prologueLoc, sp, Some(mctx.mcStructTypes), verifiedSafe)
+        buildFnEmitCtx(fnName, scopes, true, spId, sp.fileId, diFileId, defLine, prologueLoc, sp, mctx.mcNames, Some(mctx.mcStructTypes), verifiedSafe)
     }
+}
+
+// Registers and blocks share LLVM's local namespace. Reserve [A-Z] for
+// temporaries and _[A-Z] for blocks. Arguments and named labels start with
+// lowercase letters or __. Numeric LLVM slots would depend on print order
+// (entry allocas and forward branches are built out of order).
+def localName(pool: Vec String, prefix: String, idx: Int): String = {
+    while (vecLen(pool) <= idx) {
+        let i = vecLen(pool);
+        let b = bytesNew();
+        bytesPushStr(b, prefix);
+        bytesPushByte(b, 65 + i % 26);
+        // Bijective base 62 after the initial letter. No leading zero aliases.
+        let n = cell (i / 26);
+        while (@n > 0) {
+            let d = @n - 1;
+            bytesPushByte(b, strByteAt("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", d % 62));
+            n <- d / 62
+        };
+        vecPush(pool, bytesToString(b))
+    };
+    vecGetOr(pool, idx, "")
 }
 
 def freshReg(fctx: FnEmitCtx): String
     requires @fctx.fcRegCnt >= 0
-    ensures r -> @fctx.fcRegCnt > 0 && strLen(r) >= 3
+    ensures r -> @fctx.fcRegCnt > 0 && strLen(r) >= 2
 = {
-    let n = @fctx.fcRegCnt + 1;
-    fctx.fcRegCnt <- n;
-    "%r" + intToStr(n)
+    let idx = @fctx.fcRegCnt;
+    fctx.fcRegCnt <- idx + 1;
+    if (fctx.fcDebug) "%r" + intToStr(idx + 1)
+    else localName(fctx.fcNames.regs, "%", idx)
 }
 
-pub def appendBlock(fctx: FnEmitCtx, prefix: String): Int
-    requires @fctx.fcBlkCnt >= 0
-    ensures idx -> idx >= 0 && @fctx.fcBlkCnt > 0
-= {
-    let n = @fctx.fcBlkCnt + 1;
-    fctx.fcBlkCnt <- n;
-    let lbl = prefix + "." + intToStr(n);
+def appendBlockImpl(fctx: FnEmitCtx, prefix: String, named: Bool): Int = {
     let idx = vecLen(fctx.fcBlocks);
+    let lbl = if (named || fctx.fcDebug) prefix + "." + intToStr(idx)
+        else localName(fctx.fcNames.blocks, "_", idx - 1);
     vecPush(fctx.fcBlocks, BasicBlockBuf { bbLabel: lbl, bbInstrs: bytesNew(), bbTerm: cell false });
     idx
 }
+
+pub def appendBlock(fctx: FnEmitCtx, prefix: String): Int
+    ensures idx -> idx >= 0
+= appendBlockImpl(fctx, prefix, false)
+
+// Preserve diagnostic landmarks (loop headers, pattern checks and traps)
+// for tools inspecting optimized IR as well as debug builds.
+pub def appendNamedBlock(fctx: FnEmitCtx, prefix: String): Int =
+    appendBlockImpl(fctx, prefix, true)
 
 pub def setInsertBlock(fctx: FnEmitCtx, blkIdx: Int): Void =
     fctx.fcCurBlk <- blkIdx
@@ -3665,7 +3701,7 @@ pub def isBlockEmptyOpen(fctx: FnEmitCtx, blkIdx: Int): Bool = {
 def emitBlockLine(fctx: FnEmitCtx, line: String, terminate: Bool): Void = {
     let bb = vecGetOr(fctx.fcBlocks, @fctx.fcCurBlk, fctx.fcDummyBlk);
     if (!@bb.bbTerm) {
-        bytesPushStr(bb.bbInstrs, "  ");
+        if (fctx.fcDebug) bytesPushStr(bb.bbInstrs, "  ");
         bytesPushStr(bb.bbInstrs, line);
         if (fctx.fcDebug) {
             let loc = @fctx.fcCurLocId;
@@ -3685,7 +3721,7 @@ pub def emitTermLine(fctx: FnEmitCtx, line: String): Void = emitBlockLine(fctx, 
 
 pub def emitAssign(fctx: FnEmitCtx, rhs: String): String = {
     let reg = freshReg(fctx);
-    emitLine(fctx, reg + " = " + rhs);
+    emitLine(fctx, reg + (if (fctx.fcDebug) " = " else "=") + rhs);
     reg
 }
 
@@ -3712,44 +3748,31 @@ def internLlvmStructTypeMin(fctx: FnEmitCtx, llvmTy: String, minLen: Int): Strin
 def internLlvmStructType(fctx: FnEmitCtx, llvmTy: String): String =
     internLlvmStructTypeMin(fctx, llvmTy, 18)
 
-pub def emitEntryAlloca(fctx: FnEmitCtx, llvmTy: String): String = {
+def emitEntryAllocaWithSuffix(fctx: FnEmitCtx, llvmTy: String, suffix: String): String = {
     let reg = freshReg(fctx);
     let tyRef = internLlvmStructType(fctx, llvmTy);
-    bytesPushStr(fctx.fcAllocas, "  ");
+    if (fctx.fcDebug) bytesPushStr(fctx.fcAllocas, "  ");
     bytesPushStr(fctx.fcAllocas, reg);
-    bytesPushStr(fctx.fcAllocas, " = alloca ");
+    bytesPushStr(fctx.fcAllocas, if (fctx.fcDebug) " = alloca " else "=alloca ");
     bytesPushStr(fctx.fcAllocas, tyRef);
-    bytesPushByte(fctx.fcAllocas, 10);
+    bytesPushStr(fctx.fcAllocas, suffix);
     reg
 }
 
-pub def emitEntryAllocaAlign8(fctx: FnEmitCtx, llvmTy: String): String = {
-    let reg = freshReg(fctx);
-    let tyRef = internLlvmStructType(fctx, llvmTy);
-    bytesPushStr(fctx.fcAllocas, "  ");
-    bytesPushStr(fctx.fcAllocas, reg);
-    bytesPushStr(fctx.fcAllocas, " = alloca ");
-    bytesPushStr(fctx.fcAllocas, tyRef);
-    bytesPushStr(fctx.fcAllocas, ", align 8\n");
-    reg
-}
+pub def emitEntryAlloca(fctx: FnEmitCtx, llvmTy: String): String =
+    emitEntryAllocaWithSuffix(fctx, llvmTy, "\n")
 
-pub def emitEntryAllocaAlign16(fctx: FnEmitCtx, llvmTy: String): String = {
-    let reg = freshReg(fctx);
-    let tyRef = internLlvmStructType(fctx, llvmTy);
-    bytesPushStr(fctx.fcAllocas, "  ");
-    bytesPushStr(fctx.fcAllocas, reg);
-    bytesPushStr(fctx.fcAllocas, " = alloca ");
-    bytesPushStr(fctx.fcAllocas, tyRef);
-    bytesPushStr(fctx.fcAllocas, ", align 16\n");
-    reg
-}
+pub def emitEntryAllocaAlign8(fctx: FnEmitCtx, llvmTy: String): String =
+    emitEntryAllocaWithSuffix(fctx, llvmTy, ", align 8\n")
+
+pub def emitEntryAllocaAlign16(fctx: FnEmitCtx, llvmTy: String): String =
+    emitEntryAllocaWithSuffix(fctx, llvmTy, ", align 16\n")
 
 pub def emitEntryAllocaZeroedAlign8(fctx: FnEmitCtx, llvmTy: String): String = {
     let reg = emitEntryAllocaAlign8(fctx, llvmTy);
     let tyRef = internLlvmStructType(fctx, llvmTy);
     let zeroVal = if (llvmTy == "ptr") "null" else llvmZeroValue(llvmTy);
-    bytesPushStr(fctx.fcAllocas, "  store ");
+    bytesPushStr(fctx.fcAllocas, if (fctx.fcDebug) "  store " else "store ");
     bytesPushStr(fctx.fcAllocas, tyRef);
     bytesPushStr(fctx.fcAllocas, " ");
     bytesPushStr(fctx.fcAllocas, zeroVal);
@@ -3805,7 +3828,7 @@ pub def getOrCreateMatchFailBlk(fctx: FnEmitCtx): Int = {
     let existing = @fctx.fcSharedMatchFailBlk;
     if (existing >= 0) existing
     else {
-        let blk = appendBlock(fctx, "match.fail");
+        let blk = appendNamedBlock(fctx, "match.fail");
         let prev = getInsertBlock(fctx);
         setInsertBlock(fctx, blk);
         emitLine(fctx, "call void @sdr_match_fail()");
@@ -4845,13 +4868,8 @@ pub def tryExtractConstBool(tm: TaggedTerm): Option Bool = match tm.tnode {
     _ -> None,
 }
 
-def emitEntryAllocaBytes24(fctx: FnEmitCtx): String = {
-    let reg = freshReg(fctx);
-    bytesPushStr(fctx.fcAllocas, "  ");
-    bytesPushStr(fctx.fcAllocas, reg);
-    bytesPushStr(fctx.fcAllocas, " = alloca [24 x i8], align 1\n");
-    reg
-}
+def emitEntryAllocaBytes24(fctx: FnEmitCtx): String =
+    emitEntryAllocaWithSuffix(fctx, "[24 x i8]", ", align 1\n")
 
 pub def ensureFmtI64TailHelper(mctx: ModEmitCtx): String = {
     let poolKey = "synth_fn:fmt_i64_tail";
@@ -5491,7 +5509,7 @@ def emitCheckedDivOrRem(
     if (rhsProvenNonZero) recordRefDivZeroElided();
     if (ovProvenImpossible) recordRefDivOvElided();
     if (!fctx.fcVerifiedSafe && !rhsProvenNonZero) {
-        let zeroBlk = appendBlock(fctx, pfx + ".zero");
+        let zeroBlk = appendNamedBlock(fctx, pfx + ".zero");
         let nonZeroBlk = appendBlock(fctx, pfx + ".nonzero");
         let isZero = emitAssign(fctx, "icmp eq " + ity + " " + rhs + ", 0");
         emitCondBrProf(fctx, isZero, zeroBlk, nonZeroBlk, coldProf);
@@ -5504,7 +5522,7 @@ def emitCheckedDivOrRem(
     if (ovProvenImpossible) {
         emitAssign(fctx, inst + ity + " " + lhs + ", " + rhs)
     } else {
-        let ovBlk = appendBlock(fctx, pfx + ".ov");
+        let ovBlk = appendNamedBlock(fctx, pfx + ".ov");
         let normalBlk = appendBlock(fctx, pfx + ".normal");
         let doneBlk = appendBlock(fctx, pfx + ".done");
         let minLit = if (is32) "-2147483648" else "-9223372036854775808";

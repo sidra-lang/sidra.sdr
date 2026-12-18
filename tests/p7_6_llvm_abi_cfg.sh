@@ -268,9 +268,16 @@ verify_ir "$TMP_DIR/p76_core.ll"
 "$SIDRA_BIN" -g -e -o "$TMP_DIR/p76_core_dbg.ll" "$TMP_DIR/p76_core.sdr"
 verify_ir "$TMP_DIR/p76_core_dbg.ll"
 
-"$PYTHON" - "$TMP_DIR/p76_core.ll" << 'PYEOF'
+"$PYTHON" - "$TMP_DIR/p76_core.ll" "$TMP_DIR/p76_core_dbg.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1]).read()
+dbg = open(sys.argv[2]).read()
+# Named SSA slots and blocks use disjoint alphabets, even past the first
+# digit. Both files passed verify_ir, including forward edges and phis.
+assert re.search(r"^%[A-Z][A-Za-z0-9]+=\w", ir, re.M), "missing compact multi-character register"
+assert re.search(r"^_[A-Z][A-Za-z0-9]+:$", ir, re.M), "missing compact multi-character block"
+assert re.search(r"^  %r\d+ = .*!dbg ", dbg, re.M), "missing readable debug assignment"
+assert re.search(r"^if\.then\.\d+:$", dbg, re.M), "missing readable debug block"
 
 def fn_body(name):
     m = re.search(r'^define [^\n]*@"?(?:__sdr_fn_)?(?:\$root\.)?' + re.escape(name) + r'"?\([^\n]*\n(.*?^\})', ir, re.M | re.S)
@@ -284,7 +291,7 @@ assert "directAdd$cls" not in ir, "directAdd is never used as a closure; must NO
 
 ah = fn_body("alsoClosureFn").splitlines()[0]
 assert "define internal fastcc " in ah and "%fvs" not in ah, f"alsoClosureFn itself must stay fastcc without %fvs: {ah}"
-thk_m = re.search(r'^define internal i64 @"[^"]*\$cls"\(i64 %arg0, ptr readnone %fvs\) nounwind \{\nentry:\n  %r1 = tail call fastcc i64 @[^\n]+\n  ret i64 %r1\n\}', ir, re.M)
+thk_m = re.search(r'^define internal i64 @"[^"]*\$cls"\(i64 %arg0, ptr readnone %fvs\) nounwind \{\nentry:\n\s*(%\w+)\s*=\s*tail call fastcc i64 @[^\n]+\n\s*ret i64 \1\n\}', ir, re.M)
 assert thk_m, f"expected on-demand $cls thunk tail-calling fastcc in IR"
 
 # C callback trampoline for fastcc fn uses `call fastcc`
@@ -327,9 +334,9 @@ assert "@gc_write_barrier" not in lpc, f"stack pointer Cell stores must NOT emit
 # 4) Redundant post-call poll pruned before entry-polled `prunedWhileLoop` and inside `while` loop body,
 #    while preserved before `shortElided` AND on pure arithmetic unwind chains (`mode == 2`)
 cpp = fn_body("callerWithPrunedPostCall")
-assert re.search(r'call fastcc i64 @__sdr_fn_callerWithPrunedPostCall\(i64 %r\d+, i64 0,[^\n]+\n\s*%[^\n]*load atomic i32, ptr @__sdr_gc_stw_requested', cpp), f"expected post-call poll on branch followed by shortElided:\n{cpp}"
-assert re.search(r'call fastcc i64 @__sdr_fn_callerWithPrunedPostCall\(i64 %r\d+, i64 2,[^\n]+\n\s*%[^\n]*load atomic i32, ptr @__sdr_gc_stw_requested', cpp), f"expected post-call poll on pure arithmetic unwind chain (mode 2):\n{cpp}"
-assert re.search(r'call fastcc i64 @__sdr_fn_callerWithPrunedPostCall\(i64 %r\d+, i64 1,[^\n]+\n\s*%[^\n]*call fastcc i64 @__sdr_fn_prunedWhileLoop', cpp), f"expected NO post-call poll before entry-polled prunedWhileLoop:\n{cpp}"
+assert re.search(r'call fastcc i64 @__sdr_fn_callerWithPrunedPostCall\(i64 %\w+, i64 0,[^\n]+\n\s*%[^\n]*load atomic i32, ptr @__sdr_gc_stw_requested', cpp), f"expected post-call poll on branch followed by shortElided:\n{cpp}"
+assert re.search(r'call fastcc i64 @__sdr_fn_callerWithPrunedPostCall\(i64 %\w+, i64 2,[^\n]+\n\s*%[^\n]*load atomic i32, ptr @__sdr_gc_stw_requested', cpp), f"expected post-call poll on pure arithmetic unwind chain (mode 2):\n{cpp}"
+assert re.search(r'call fastcc i64 @__sdr_fn_callerWithPrunedPostCall\(i64 %\w+, i64 1,[^\n]+\n\s*%[^\n]*call fastcc i64 @__sdr_fn_prunedWhileLoop', cpp), f"expected NO post-call poll before entry-polled prunedWhileLoop:\n{cpp}"
 slc = fn_body("sccLoopCaller")
 assert re.search(r'call fastcc i64 @__sdr_fn_sccLoopCallee\(i64 0\)\n\s*br label %while\.cond\.', slc), f"expected NO post-call poll at end of polled while.body before back-edge:\n{slc}"
 blc = fn_body("boundedLoopCond")
