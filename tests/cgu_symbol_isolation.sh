@@ -739,4 +739,43 @@ PY
 echo "PASS [compact_ir]: private names, protected C exports, debug, jobs and forced inlining"
 PASS=$((PASS + 1))
 
+# CLI --export has a different wrapper from pub extern. Cross the exact
+# compact-mode boundary and call the exported function from a C host.
+CLI_DIR="$TMP_DIR/cli_boundary"
+mkdir -p "$CLI_DIR/src"
+cat > "$CLI_DIR/sidra.toml" <<'TOML'
+name = "cli_boundary"
+entry = "src/main.sdr"
+TOML
+(
+    cd "$CLI_DIR"
+    for total in 799 800; do
+        "$PYTHON" - "$total" <<'PY'
+import sys
+with open("src/main.sdr", "w") as out:
+    print("pub def combine(x: Int, y: Int): Int = x * 10 + y", file=out)
+    for i in range(int(sys.argv[1]) - 1):
+        print(f'pub extern "keep{i}" def keep{i}(x: Int): Int = x + {i}', file=out)
+PY
+        "$ABS_SIDRA_BIN" build --no-main --export combine -O2 --no-cache -e -o "$total.ll"
+        verify_ir "$total.ll"
+    done
+    grep -Fq 'define i64 @combine(i64 %arg0, i64 %arg1, ptr %fvs)' 799.ll
+    grep -Fq 'define i64 @combine(i64 %a0, i64 %a1, ptr %fvs)' 800.ll
+    "$ABS_SIDRA_BIN" build --no-main --export combine -O2 --no-cache --runtime "$SIDRA_RUNTIME" -o libcombine.a
+    cat > host.c <<'EOF'
+#include <stdint.h>
+extern void __sidra_init(void);
+extern int64_t combine(int64_t x, int64_t y, void *fvs);
+int main(void) {
+    __sidra_init();
+    return combine(4, 2, 0) == 42 ? 0 : 1;
+}
+EOF
+    "$CC" $HOST_CC_TARGET -O2 $HOST_CC_PTHREAD host.c libcombine.a "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "host$EXE_EXT"
+    "./host$EXE_EXT"
+)
+echo "PASS [cli_export_boundary]: argument forwarding at 799 and 800 functions"
+PASS=$((PASS + 1))
+
 echo "All $PASS CGU symbol isolation tests passed!"
