@@ -23,7 +23,7 @@ use ast.{
 }
 use infer.{VariantInfo}
 use core.{
-    ClosureSpec, CoreArm, ExternDef, FunDef, GlobalValDef, CoreCloneOps, TaggedTerm, Term, TmApplyCls, TmApplyDir, TmBin, TmBlock, TmGetTag, TmGlobalVar, TmIf, TmLet, TmLit, TmMakeCls, TmMakeData, TmMatch, TmTuple, TmUn, TmVar, TmWhile, withFunBody, sumChildCosts, allocFreshCoreBinder, coAnfInFloatPrefix, coComputeDirectCallees, coFlatTotalArity, coFreshNextId, coInlineBudgetAllows, coPatSeqStatus, coSpecSlotStepArity, coreBuildReservedSyms, coreCloneTerm, isConcSpawnIntrinsic, isShadowedBuiltin, isSimpleTerm, isTypeConcrete, leafPatOk, listNthTerm, lookupInlineEnv, typeBlocksOpt, varDeclsBlockOpt, termCallsFn, termMentionsFreeVar
+    ClosureSpec, CoreArm, ExternDef, FunDef, GlobalValDef, CoreCloneOps, TaggedTerm, Term, TmApplyCls, TmApplyDir, TmBin, TmBlock, TmGetTag, TmGlobalVar, TmIf, TmLet, TmLit, TmMakeCls, TmMakeData, TmMatch, TmTuple, TmUn, TmVar, TmWhile, withFunBody, sumChildCosts, allocFreshCoreBinder, coAnfInFloatPrefix, coComputeDirectCallees, coFlatTotalArity, coFreshNextId, coInlineBudgetAllows, coPatSeqStatus, coSpecSlotStepArity, coreBuildReservedSyms, coreCloneTerm, isConcSpawnIntrinsic, isShadowedBuiltin, isSimpleTerm, isTermAlreadyConstTree, isTypeConcrete, leafPatOk, listNthTerm, lookupInlineEnv, typeBlocksOpt, varDeclsBlockOpt, termCallsFn, termMentionsFreeVar
 }
 use core.hof_loop.{
     hlDetectListHofShape, hlShapeCbIdx, hlBuildExpandedListLoop,
@@ -1102,32 +1102,45 @@ def coTryReduceMatch(
     },
 }
 
-def coAnfLiftTermList(
-    cctx: CombOptCtx,
-    es: List TaggedTerm,
-    sp: Span,
-    outerScm: Scheme,
-    buildInner: List TaggedTerm -> Term
-): TaggedTerm =
-    if (coAllTermsSimple(es)) {
-        TaggedTerm { tspan: sp, tscm: outerScm, tnode: buildInner(es) }
-    } else {
-        let letsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
-        let simpleRev: Cell (List TaggedTerm) = cell Nil;
-        forEach(es, (e: TaggedTerm) ->
-            if (isSimpleTerm(e)) {
-                simpleRev <- Cons(e, @simpleRev)
-            } else {
-                let nm = coFreshBinder(cctx, "anf");
-                let sc = ScmMono(schemeBody(e.tscm));
-                let vd = VarDecl { vname: nm, vscm: sc };
-                letsRev <- Cons((vd, e), @letsRev);
-                simpleRev <- Cons(TaggedTerm { tspan: e.tspan, tscm: sc, tnode: TmVar(nm) }, @simpleRev)
-            }
-        );
-        let coreTm = TaggedTerm { tspan: sp, tscm: outerScm, tnode: buildInner(listRev(@simpleRev)) };
-        coWrapLetBindings(listRev(@letsRev), coreTm, sp, outerScm)
+def coAnfAtom(cctx: CombOptCtx, e: TaggedTerm, letsRev: Cell (List (VarDecl, TaggedTerm))): TaggedTerm =
+    if (isSimpleTerm(e)) e
+    else {
+        let nm = coFreshBinder(cctx, "anf");
+        let sc = ScmMono(schemeBody(e.tscm));
+        let vd = VarDecl { vname: nm, vscm: sc };
+        letsRev <- Cons((vd, e), @letsRev);
+        TaggedTerm { tspan: e.tspan, tscm: sc, tnode: TmVar(nm) }
     }
+
+// A closed constructor tree has no calls, binders or variables to simplify.
+// Collect its bindings in evaluation order in one traversal. Re-entering
+// coOptTerm for every suffix repeatedly flattens the same growing let chain.
+def coAnfTree(cctx: CombOptCtx, tm: TaggedTerm, letsRev: Cell (List (VarDecl, TaggedTerm))): TaggedTerm =
+    mapChildren(tm, child ->
+        if (isSimpleTerm(child)) child
+        else coAnfAtom(cctx, coAnfTree(cctx, child, letsRev), letsRev)
+    )
+
+def coAnfAggregate(
+    cctx: CombOptCtx, callerName: String, tm: TaggedTerm, cenv: CoEnv,
+    cExportSet: Map String Bool, depth: Int
+): TaggedTerm = {
+    let letsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
+    if (isTermAlreadyConstTree(tm)) {
+        let core = coAnfTree(cctx, tm, letsRev);
+        coWrapLetBindings(listRev(@letsRev), core, tm.tspan, tm.tscm)
+    } else {
+        let optimized = mapChildren(tm, e -> coOptTerm(cctx, callerName, e, cenv, cExportSet, depth));
+        let core = mapChildren(optimized, e -> coAnfAtom(cctx, e, letsRev));
+        match @letsRev {
+            Nil -> core,
+            binds -> {
+                let lifted = coWrapLetBindings(listRev(binds), core, tm.tspan, tm.tscm);
+                coOptTerm(cctx, callerName, lifted, cenv, cExportSet, depth)
+            },
+        }
+    }
+}
 
 def coLastFloatArgIndex(es: List TaggedTerm, idx: Int, lastHit: Int): Int = match es {
     Nil -> lastHit,
@@ -2457,23 +2470,8 @@ def coOptTerm(
             let rv = coResolveAlias(cenv.ceAliases, v, 0);
             if (rv == v) tm else TaggedTerm { tspan: sp, tscm: sc, tnode: TmVar(rv) }
         },
-        TmTuple(es0) -> {
-            let es1 = coOptTermList(cctx, callerName, es0, cenv, cExportSet, depth);
-            if (coAllTermsSimple(es1)) TaggedTerm { tspan: sp, tscm: sc, tnode: TmTuple(es1) }
-            else {
-                let lifted = coAnfLiftTermList(cctx, es1, sp, sc, (xs) -> TmTuple(xs));
-                coOptTerm(cctx, callerName, lifted, cenv, cExportSet, depth)
-            }
-        },
-        TmMakeData(adt, tag, fs0, ftys, targs) -> {
-            let fs1 = coOptTermList(cctx, callerName, fs0, cenv, cExportSet, depth);
-            if (coAllTermsSimple(fs1)) {
-                TaggedTerm { tspan: sp, tscm: sc, tnode: TmMakeData(adt, tag, fs1, ftys, targs) }
-            } else {
-                let lifted = coAnfLiftTermList(cctx, fs1, sp, sc, (xs) -> TmMakeData(adt, tag, xs, ftys, targs));
-                coOptTerm(cctx, callerName, lifted, cenv, cExportSet, depth)
-            }
-        },
+        TmTuple(_) -> coAnfAggregate(cctx, callerName, tm, cenv, cExportSet, depth),
+        TmMakeData(_, _, _, _, _) -> coAnfAggregate(cctx, callerName, tm, cenv, cExportSet, depth),
         TmBlock(es0) -> {
             let prevScrut = @cctx.coInMatchScrut;
             let es1 = if (prevScrut) {
