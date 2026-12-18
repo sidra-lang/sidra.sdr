@@ -1025,24 +1025,45 @@ __asm__(
     ".seh_endproc\n"
 );
 #elif defined(__x86_64__)
+/* SysV zero-argument GC entries share one ABI boundary. The live stack starts
+ * above the return address. A C wrapper's frame can contain stale heap words
+ * even after zeroing its jmp_buf (e.g. alignment padding beyond the buffer). */
+#define SDR_CAPTURE_SYSV(target) \
+        "leaq 8(%rsp), %rdi\n\t" \
+        "subq $56, %rsp\n\t" \
+        "movq %rbx,  0(%rsp)\n\t" \
+        "movq %rbp,  8(%rsp)\n\t" \
+        "movq %r12, 16(%rsp)\n\t" \
+        "movq %r13, 24(%rsp)\n\t" \
+        "movq %r14, 32(%rsp)\n\t" \
+        "movq %r15, 40(%rsp)\n\t" \
+        "movq %rsp, %rsi\n\t" \
+        "movl $6, %edx\n\t" \
+        "call " SDR_ASM_SYM(target) "\n\t" \
+        "addq $56, %rsp\n\t" \
+        "ret\n\t"
+
 __attribute__((naked, noinline)) void gc_enter_blocking_capture(void)
 {
-    __asm__ volatile(
-        "leaq 8(%rsp), %rdi\n\t"
-        "subq $56, %rsp\n\t"
-        "movq %rbx,  0(%rsp)\n\t"
-        "movq %rbp,  8(%rsp)\n\t"
-        "movq %r12, 16(%rsp)\n\t"
-        "movq %r13, 24(%rsp)\n\t"
-        "movq %r14, 32(%rsp)\n\t"
-        "movq %r15, 40(%rsp)\n\t"
-        "movq %rsp, %rsi\n\t"
-        "movl $6, %edx\n\t"
-        "call " SDR_ASM_SYM(__sdr_enter_blocking_regs) "\n\t"
-        "addq $56, %rsp\n\t"
-        "ret\n\t"
-    );
+    __asm__ volatile(SDR_CAPTURE_SYSV(__sdr_enter_blocking_regs));
 }
+
+/* The core copies sizeof(jmp_buf) bytes, including the unused suffix. */
+__attribute__((used, noinline)) static void sdr_collect_major_regs(
+    uintptr_t caller_sp, const uintptr_t *regs, size_t nregs)
+{
+    _Static_assert(sizeof(jmp_buf) >= 6 * sizeof(uintptr_t), "SysV register snapshot must fit");
+    jmp_buf snapshot;
+    SDR_ZERO_JMPBUF(&snapshot);
+    memcpy(&snapshot, regs, nregs * sizeof(*regs));
+    gc_core_collect_major_with_regs(__sdr_tls_thread, &snapshot, caller_sp);
+}
+
+__attribute__((naked, noinline)) void gc_collect_major(void)
+{
+    __asm__ volatile(SDR_CAPTURE_SYSV(sdr_collect_major_regs));
+}
+#undef SDR_CAPTURE_SYSV
 #else
 __attribute__((noinline)) void gc_enter_blocking_capture(void)
 {
@@ -1065,6 +1086,7 @@ __attribute__((noinline)) void *gc_internal_with_saved_regs(gc_alloc_slow_cb_t c
     return res;
 }
 
+#if !defined(__x86_64__) || defined(_WIN32)
 __attribute__((noinline)) void gc_collect_major(void)
 {
     void *self = __sdr_tls_thread;
@@ -1074,6 +1096,7 @@ __attribute__((noinline)) void gc_collect_major(void)
     gc_core_collect_major_with_regs(self, &regs, sp_here);
     __asm__ volatile("" : : "r"(&regs) : "memory");
 }
+#endif
 
 /* Public C entry capturing the exact `gc_init` frame address even at `-O0` (no extra wrapper frame). */
 void gc_init(size_t init_size_words)
