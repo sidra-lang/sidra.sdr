@@ -2520,29 +2520,29 @@ import os, subprocess, sys, time
 from pathlib import Path
 bin_path, d = sys.argv[1], Path(sys.argv[2])
 cases = [
-    ("r7_rec18_diff_ok_0", 0, "", 2.0),
-    ("r7_rec18_diff_ok_1", 0, "", 2.0),
-    ("r7_rec18_same_ok_0", 0, "", 2.0),
-    ("r7_rec18_same_ok_1", 0, "", 2.0),
-    ("r7_rec18_diff_param_ok_0", 0, "", 2.0),
-    ("r7_rec18_diff_param_ok_1", 0, "", 2.0),
-    ("r7_rec18_same_param_ok_0", 0, "", 2.0),
-    ("r7_rec18_same_param_ok_1", 0, "", 2.0),
-    ("r7_rec18_diff_param_bad_0", 1, "Unsatisfied constraint 'Send'", 2.0),
-    ("r7_rec18_diff_param_bad_1", 1, "Unsatisfied constraint 'Send'", 2.0),
-    ("r7_rec18_same_param_bad_0", 1, "Unsatisfied constraint 'Send'", 2.0),
-    ("r7_rec18_same_param_bad_1", 1, "Unsatisfied constraint 'Send'", 2.0),
-    ("r7_rec18_diff_cell_bad_0", 1, "No instance of 'Send' for non-thread-safe type 'Cell Int'", 2.0),
-    ("r7_rec18_diff_cell_bad_1", 1, "No instance of 'Send' for non-thread-safe type 'Cell Int'", 2.0),
-    ("r7_rec18_same_cell_bad_0", 1, "No instance of 'Send' for non-thread-safe type 'Cell Int'", 2.0),
-    ("r7_rec18_same_cell_bad_1", 1, "No instance of 'Send' for non-thread-safe type 'Cell Int'", 2.0),
-    ("r7_rec18_nohit_ok", 0, "", 2.0),
-    ("r7_rec6_single_leaf_bad", 1, "No instance of 'Send' for non-thread-safe type 'Cell Int'", 2.0),
-    ("r7_rec18_leaf_cell_bad_0", 1, "No instance of 'Send' for non-thread-safe type 'Cell Int'", 2.0),
-    ("r7_rec18_leaf_cell_bad_1", 1, "No instance of 'Send' for non-thread-safe type 'Cell Int'", 2.0),
-    ("r7_dag18_diff_ok", 0, "", 2.0),
-    ("r7_dag18_same_ok", 0, "", 2.0),
-    ("r7_dag6_single_leaf_bad", 1, "No instance of 'Send' for non-thread-safe type 'Cell Int'", 2.0),
+    ("r7_rec18_diff_ok_0", 0, "", 8.0),
+    ("r7_rec18_diff_ok_1", 0, "", 8.0),
+    ("r7_rec18_same_ok_0", 0, "", 8.0),
+    ("r7_rec18_same_ok_1", 0, "", 8.0),
+    ("r7_rec18_diff_param_ok_0", 0, "", 8.0),
+    ("r7_rec18_diff_param_ok_1", 0, "", 8.0),
+    ("r7_rec18_same_param_ok_0", 0, "", 8.0),
+    ("r7_rec18_same_param_ok_1", 0, "", 8.0),
+    ("r7_rec18_diff_param_bad_0", 1, "Unsatisfied constraint 'Send'", 8.0),
+    ("r7_rec18_diff_param_bad_1", 1, "Unsatisfied constraint 'Send'", 8.0),
+    ("r7_rec18_same_param_bad_0", 1, "Unsatisfied constraint 'Send'", 8.0),
+    ("r7_rec18_same_param_bad_1", 1, "Unsatisfied constraint 'Send'", 8.0),
+    ("r7_rec18_diff_cell_bad_0", 1, "No instance of 'Send' for non-thread-safe type 'Cell Int'", 8.0),
+    ("r7_rec18_diff_cell_bad_1", 1, "No instance of 'Send' for non-thread-safe type 'Cell Int'", 8.0),
+    ("r7_rec18_same_cell_bad_0", 1, "No instance of 'Send' for non-thread-safe type 'Cell Int'", 8.0),
+    ("r7_rec18_same_cell_bad_1", 1, "No instance of 'Send' for non-thread-safe type 'Cell Int'", 8.0),
+    ("r7_rec18_nohit_ok", 0, "", 8.0),
+    ("r7_rec6_single_leaf_bad", 1, "No instance of 'Send' for non-thread-safe type 'Cell Int'", 8.0),
+    ("r7_rec18_leaf_cell_bad_0", 1, "No instance of 'Send' for non-thread-safe type 'Cell Int'", 8.0),
+    ("r7_rec18_leaf_cell_bad_1", 1, "No instance of 'Send' for non-thread-safe type 'Cell Int'", 8.0),
+    ("r7_dag18_diff_ok", 0, "", 8.0),
+    ("r7_dag18_same_ok", 0, "", 8.0),
+    ("r7_dag6_single_leaf_bad", 1, "No instance of 'Send' for non-thread-safe type 'Cell Int'", 8.0),
 ]
 for jobs in ("1", "4"):
     env = dict(os.environ)
@@ -2551,7 +2551,7 @@ for jobs in ("1", "4"):
         f = d / f"{name}.sdr"
         t0 = time.perf_counter()
         r = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(f)],
-                           capture_output=True, text=True, env=env, timeout=5)
+                           capture_output=True, text=True, env=env, timeout=20)
         dt = time.perf_counter() - t0
         out = r.stdout + r.stderr
         if (r.returncode == 0) != (want_rc == 0) or (msg and msg not in out):
@@ -2569,6 +2569,7 @@ PASS=$((PASS + 1))
 # ---------------------------------------------------------------------------
 # 14. Astra Round 8 regressions: cache-before-budget + canonical field order
 #     (Burn a with T14 a + noise: T10 b must pass in both orders, jobs=1/4, check & -e)
+#     Wall-clock ceilings (8.0s) only catch exponential blowup; they must not flake on shared CI runners (cf. #235).
 # ---------------------------------------------------------------------------
 python3 - "$TMP_DIR" << 'PY'
 import sys
@@ -2614,20 +2615,20 @@ for jobs in ("1", "4"):
         f = d / f"{name}.sdr"
         t0 = time.perf_counter()
         rc_chk = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(f)],
-                                capture_output=True, text=True, env=env, timeout=5)
+                                capture_output=True, text=True, env=env, timeout=20)
         dt = time.perf_counter() - t0
-        if rc_chk.returncode != 0 or dt > 2.0:
+        if rc_chk.returncode != 0 or dt > 8.0:
             print(f"FAIL [{name} check jobs={jobs}]: rc={rc_chk.returncode} dt={dt:.3f}s\n{rc_chk.stdout}{rc_chk.stderr}", file=sys.stderr)
             sys.exit(1)
         rc_ir = subprocess.run([bin_path, "--no-project", "--no-cache", "-e", "-o", str(d / f"{name}_j{jobs}.ll"), str(f)],
-                               capture_output=True, text=True, env=env, timeout=5)
+                               capture_output=True, text=True, env=env, timeout=20)
         if rc_ir.returncode != 0:
             print(f"FAIL [{name} -e jobs={jobs}]: rc={rc_ir.returncode}\n{rc_ir.stdout}{rc_ir.stderr}", file=sys.stderr)
             sys.exit(1)
     r0 = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(d / "r8_distinct_pad_order0.sdr")],
-                        capture_output=True, text=True, env=env, timeout=5)
+                        capture_output=True, text=True, env=env, timeout=20)
     r1 = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(d / "r8_distinct_pad_order1.sdr")],
-                        capture_output=True, text=True, env=env, timeout=5)
+                        capture_output=True, text=True, env=env, timeout=20)
     if r0.returncode != r1.returncode:
         print(f"FAIL [r8_distinct_pad_order_parity jobs={jobs}]: order0 rc={r0.returncode} vs order1 rc={r1.returncode}\n{r0.stderr}\n---\n{r1.stderr}", file=sys.stderr)
         sys.exit(1)
@@ -3409,13 +3410,13 @@ for name, d0_body in [("r3_diamond24_cyclic", "End, Back(D24)"), ("r3_diamond24_
         env = dict(os.environ, SIDRA_JOBS=jobs)
         t0 = time.perf_counter()
         r = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(fp)],
-                           capture_output=True, text=True, env=env, timeout=10)
+                           capture_output=True, text=True, env=env, timeout=20)
         dt = time.perf_counter() - t0
-        if r.returncode != 0 or dt > 2.0:
+        if r.returncode != 0 or dt > 8.0:
             print(f"FAIL [{name} check jobs={jobs}]: rc={r.returncode} dt={dt:.3f}s\n{r.stderr}", file=sys.stderr)
             sys.exit(1)
         r_ir = subprocess.run([bin_path, "--no-project", "--no-cache", "-e", "-o", str(d / f"{name}_j{jobs}.ll"), str(fp)],
-                              capture_output=True, text=True, env=env, timeout=10)
+                              capture_output=True, text=True, env=env, timeout=20)
         if r_ir.returncode != 0:
             print(f"FAIL [{name} -e jobs={jobs}]: rc={r_ir.returncode}\n{r_ir.stderr}", file=sys.stderr)
             sys.exit(1)

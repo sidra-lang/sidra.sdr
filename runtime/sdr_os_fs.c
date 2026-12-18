@@ -533,6 +533,25 @@ int32_t sdr_sys_rename(const char *src, const char *dst)
     return ok ? 0 : -1;
 }
 
+int32_t sdr_sys_rename_noreplace(const char *src, const char *dst)
+{
+    /* Publish-if-absent for immutable content-addressed files: flags=0 makes an existing `dst`
+     * fail with ERROR_ALREADY_EXISTS *without* opening/deleting it, so a concurrent reader
+     * (e.g. `link.exe` holding the `.o`) is never disturbed (replace-rename would LNK1104). */
+    if (src == NULL || dst == NULL) return -1;
+    wchar_t *wsrc = sdr_utf8_to_wide(src);
+    wchar_t *wdst = sdr_utf8_to_wide(dst);
+    if (wsrc == NULL || wdst == NULL) {
+        free(wsrc);
+        free(wdst);
+        return -1;
+    }
+    BOOL ok = MoveFileExW(wsrc, wdst, 0);
+    free(wsrc);
+    free(wdst);
+    return ok ? 0 : -1;
+}
+
 int32_t sdr_os_replace_hardlink(const char *src, const char *dst)
 {
     if (src == NULL || dst == NULL) return -1;
@@ -1338,6 +1357,21 @@ int32_t sdr_os_replace_file(const char *src, const char *dst)
 int32_t sdr_sys_rename(const char *src, const char *dst)
 {
     if (src == NULL || dst == NULL) return -1;
+    return (rename(src, dst) == 0) ? 0 : -1;
+}
+
+int32_t sdr_sys_rename_noreplace(const char *src, const char *dst)
+{
+    /* Atomic publish-if-absent: `link(2)` fails with EEXIST instead of replacing `dst`. */
+    if (src == NULL || dst == NULL) return -1;
+    if (link(src, dst) == 0) {
+        (void)unlink(src);
+        return 0;
+    }
+    if (errno == EEXIST) return -1;
+    /* Filesystems without hard links: best-effort exists-check + rename. */
+    struct stat st;
+    if (lstat(dst, &st) == 0) return -1;
     return (rename(src, dst) == 0) ? 0 : -1;
 }
 
