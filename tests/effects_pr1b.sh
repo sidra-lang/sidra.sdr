@@ -570,9 +570,8 @@ effect Clock { def tick(): Int }
 def main(): Void = {
     let resume = numCpu();
     let n = cell resume;
-    assert(!same(() -> { n <- @n + 1; @n }));
-    assert(@n == resume + 2);
-    assert(same(42))
+    let equal = same(() -> { n <- @n + 1; @n });
+    if (equal || @n != resume + 2 || !same(42)) panic("incorrect Read dispatch")
 }
 EOF
 (
