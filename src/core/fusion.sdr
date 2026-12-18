@@ -21,7 +21,7 @@ use ast.{
     Scheme, ScmMono, ScmSlot,
     schemeBody, listContainsStr, assocLookup, forEachZip, patBindsName, typesEqual,
     Lit, LitInt, LitInt32, LitInt64, LitBool, LitUnit,
-    BinOp, OpDiv, OpRem, OpAdd, OpLt, OpGe, OpAnd,
+    BinOp, OpDiv, OpRem, OpAdd, OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpAnd,
     VarDecl,
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
     Span,
@@ -90,6 +90,7 @@ data FusStats {
         fsListMap: Cell Int,
         fsListFilter: Cell Int,
         fsListLen: Cell Int,
+        fsLenCmp: Cell Int,
         fsListFold: Cell Int,
         fsAnyAll: Cell Int,
         fsFindMap: Cell Int,
@@ -243,7 +244,18 @@ def fusClassifyStdlibRaw(fctx: FusCtx, fnName: String): Option FusStdOp =
                         else if (strStartsWith(fnName, "__inst_std$control$Foldable_List_std.control.all_")) Some(FusListAll)
                         else if (strStartsWith(fnName, "__inst_std$control$Foldable_List_std.control.findMap_")) Some(FusListFindMap)
                         else if (strStartsWith(fnName, "__inst_std$control$Functor_List_std.control.fmap_")) Some(FusListMap)
-                        else if (strStartsWith(fnName, "__inst_std$control$Len_List_std.control.len_")) Some(FusListLen)
+                        else if (strStartsWith(fnName, "__inst_std$control$Len_")) {
+                            // Follow the built-in instance's forwarding edge. Its
+                            // mangled type argument includes a type variable.
+                            match (fd.fnParams, fd.fnBody.tnode) {
+                                (Cons(p, Nil), TmApplyDir(target, Cons(arg, Nil))) if (isVarTermNamed(arg, p.vname)) ->
+                                    match mapGet(fctx.fuOrigins, target.vname) {
+                                        Some("std.list.listLen") if (!mapContains(fctx.fuSkipFns, target.vname)) -> Some(FusListLen),
+                                        _ -> None,
+                                    },
+                                _ -> None,
+                            }
+                        }
                         else if (strStartsWith(fnName, "__inst_std$control$Foldable_" + vec + "_std.control.forEach_")) Some(FusVecForEach)
                         else if (strStartsWith(fnName, "__inst_std$control$Foldable_" + vec + "_std.control.foldl_")) Some(FusVecFold)
                         else if (strStartsWith(fnName, "__inst_std$control$Foldable_" + vec + "_std.control.any_")) Some(FusVecAny)
@@ -2352,6 +2364,56 @@ def fusTrySinkSingleUseInBody(
     _ -> None,
 }
 
+// Only distinguish Nil, a singleton and two-or-more. No test inspects more
+// than two tags, even for an arbitrarily large source literal. The Bool is
+// the comparison result when the pattern matches.
+def fusLenBelow(meta: FusAdtMeta, bound: Int, below: Bool): Option (Pattern, Bool) =
+    match bound {
+        1 -> Some((PatCtor(meta.faListNilCtor, Nil), below)),
+        2 -> {
+            let cons = meta.faListConsCtor;
+            Some((PatCtor(cons, [PatWild, PatCtor(cons, [PatWild, PatWild])]), !below))
+        },
+        _ -> None,
+    }
+
+def fusLenPattern(meta: FusAdtMeta, op: BinOp, n: Int, flipped: Bool): Option (Pattern, Bool) =
+    if (n < 0 || n > 2) None
+    else match op {
+        OpEq -> fusLenExact(meta, n, true),
+        OpNe -> fusLenExact(meta, n, false),
+        OpLt -> if (flipped) fusLenBelow(meta, n + 1, false) else fusLenBelow(meta, n, true),
+        OpGe -> if (flipped) fusLenBelow(meta, n + 1, true) else fusLenBelow(meta, n, false),
+        OpGt -> if (flipped) fusLenBelow(meta, n, true) else fusLenBelow(meta, n + 1, false),
+        OpLe -> if (flipped) fusLenBelow(meta, n, false) else fusLenBelow(meta, n + 1, true),
+        _ -> None,
+    }
+
+def fusLenExact(meta: FusAdtMeta, n: Int, equal: Bool): Option (Pattern, Bool) = match n {
+    0 -> fusLenBelow(meta, 1, equal),
+    1 -> Some((PatCtor(meta.faListConsCtor, [PatWild, PatCtor(meta.faListNilCtor, Nil)]), equal)),
+    _ -> None,
+}
+
+// Keep the entire producer as the scrutinee. A short length test must not
+// short-circuit a map/filter callback or duplicate a read of a mutable cell.
+def fusTryLenCmp(fctx: FusCtx, sp: Span, op: BinOp, call: TaggedTerm, n: Int, flipped: Bool): Option TaggedTerm =
+    match call.tnode {
+        TmApplyDir(vd, Cons(xs, Nil)) -> match fusClassifyStdlibOp(fctx, vd.vname) {
+            Some(FusListLen) if (!mapContains(fctx.fuSkipFns, vd.vname)) -> {
+                let (pat, result) = fusLenPattern(fctx.fuAdts, op, n, flipped)?;
+                let ty = TyCon("Bool");
+                fctx.fuStats.fsLenCmp <- @fctx.fuStats.fsLenCmp + 1;
+                Some(fusMkTerm(sp, ty, TmMatch(xs, [
+                    CoreArm { caPat: pat, caGuard: None, caBody: fusMkTerm(sp, ty, TmLit(LitBool(result))) },
+                    CoreArm { caPat: PatWild, caGuard: None, caBody: fusMkTerm(sp, ty, TmLit(LitBool(!result))) },
+                ])))
+            },
+            _ -> None,
+        },
+        _ -> None,
+    }
+
 def fusOptTerm(fctx: FusCtx, callerName: String, tm: TaggedTerm, fenv: FusEnv): TaggedTerm = {
     let sp = tm.tspan;
     let sc = tm.tscm;
@@ -2418,6 +2480,22 @@ def fusOptTerm(fctx: FusCtx, callerName: String, tm: TaggedTerm, fenv: FusEnv): 
             });
             TaggedTerm { tspan: sp, tscm: sc, tnode: TmMatch(scrut1, arms1) }
         },
+        TmBin(op, l, r) -> {
+            // Let existing producer/length fusion run first.
+            let left = fusOptTerm(fctx, callerName, l, fenv);
+            let right = fusOptTerm(fctx, callerName, r, fenv);
+            let cmp = match right.tnode {
+                TmLit(LitInt(n)) -> fusTryLenCmp(fctx, sp, op, left, n, false),
+                _ -> match left.tnode {
+                    TmLit(LitInt(n)) -> fusTryLenCmp(fctx, sp, op, right, n, true),
+                    _ -> None,
+                },
+            };
+            match cmp {
+                Some(test) -> test,
+                None -> TaggedTerm { tspan: sp, tscm: sc, tnode: TmBin(op, left, right) },
+            }
+        },
         TmApplyDir(vd, args0) ->
             match fusTryFuseCall(fctx, callerName, sp, schemeBody(sc), vd, args0, fenv) {
                 Some(fused) -> fusOptTerm(fctx, callerName, fused, fenv),
@@ -2436,7 +2514,7 @@ def fusOptTerm(fctx: FusCtx, callerName: String, tm: TaggedTerm, fenv: FusEnv): 
 def fusTotalStats(fctx: FusCtx): Int = {
     let st = fctx.fuStats;
     @st.fsVecToList + @st.fsMapIter + @st.fsListMap + @st.fsListFilter
-        + @st.fsListLen + @st.fsListFold + @st.fsAnyAll + @st.fsFindMap + @st.fsListRev
+        + @st.fsListLen + @st.fsLenCmp + @st.fsListFold + @st.fsAnyAll + @st.fsFindMap + @st.fsListRev
 }
 
 // ============================================================================
@@ -2475,6 +2553,7 @@ pub def fuseCoreStreams(
             fsListMap: cell 0,
             fsListFilter: cell 0,
             fsListLen: cell 0,
+            fsLenCmp: cell 0,
             fsListFold: cell 0,
             fsAnyAll: cell 0,
             fsFindMap: cell 0,
@@ -2498,8 +2577,7 @@ pub def fuseCoreStreams(
     match getEnv("SIDRA_FUSION_STATS") {
         Some("1") -> {
             let st = fctx.fuStats;
-            let total = @st.fsVecToList + @st.fsMapIter + @st.fsListMap + @st.fsListFilter
-                + @st.fsListLen + @st.fsListFold + @st.fsAnyAll + @st.fsFindMap + @st.fsListRev;
+            let total = fusTotalStats(fctx);
             if (total > 0) {
                 eprintLn(
                     "[sidra-fusion] total=" + intToStr(total)
@@ -2508,6 +2586,7 @@ pub def fuseCoreStreams(
                     + " list_map=" + intToStr(@st.fsListMap)
                     + " list_filter=" + intToStr(@st.fsListFilter)
                     + " list_len=" + intToStr(@st.fsListLen)
+                    + " len_cmp=" + intToStr(@st.fsLenCmp)
                     + " foldl=" + intToStr(@st.fsListFold)
                     + " any_all=" + intToStr(@st.fsAnyAll)
                     + " find_map=" + intToStr(@st.fsFindMap)
