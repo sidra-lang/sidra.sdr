@@ -19,6 +19,7 @@ BOOTSTRAP_RUNTIME_SEED   := bootstrap/stage0_runtime.ll.xz
 BOOTSTRAP_CONC_SEED      := bootstrap/stage0_conc.ll.xz
 BOOTSTRAP_GC_VERIFY_SEED := bootstrap/stage0_gc_verify.ll.xz
 BOOTSTRAP_SYS_FS_SEED    := bootstrap/stage0_sys_fs.ll.xz
+COMPILER_SRCS            := $(wildcard src/*.sdr src/*/*.sdr src/*/*/*.sdr src/*/*/*/*.sdr)
 RUNTIME_SRCS             := $(wildcard runtime/src/*.sdr)
 PAL_C_OBJS               := $(BUILD_DIR)/sdr_pal.o $(BUILD_DIR)/sdr_os_fs.o $(BUILD_DIR)/sdr_os_net.o $(BUILD_DIR)/sdr_os_poll.o $(BUILD_DIR)/sdr_os_proc.o
 RUNTIME_SDR_OBJS         := $(BUILD_DIR)/runtime.o $(BUILD_DIR)/conc.o $(BUILD_DIR)/gc_verify.o $(BUILD_DIR)/sys_fs.o
@@ -204,23 +205,23 @@ $(BUILD_DIR)/sidra0$(EXE_EXT): $(BUILD_DIR)/stage0.o $(RUNTIME_STAGE0_LIB)
 
 stage1: $(BUILD_DIR)/sidra1$(EXE_EXT)
 
-$(BUILD_DIR)/stage1.ll: $(STAGE0_DEP) $(wildcard src/*.sdr src/*/*.sdr src/*/*/*.sdr) sidra.toml sidra.lock | $(BUILD_DIR)
+$(BUILD_DIR)/stage1.ll: $(STAGE0_DEP) $(COMPILER_SRCS) sidra.toml sidra.lock | $(BUILD_DIR)
 	$(STAGE0) build -e -o $(BUILD_DIR)/stage1.ll
 
-$(BUILD_DIR)/sidra1$(EXE_EXT): $(STAGE0_DEP) $(RUNTIME_STAGE0_LIB) $(wildcard src/*.sdr src/*/*.sdr src/*/*/*.sdr) sidra.toml sidra.lock | $(BUILD_DIR)
+$(BUILD_DIR)/sidra1$(EXE_EXT): $(STAGE0_DEP) $(RUNTIME_STAGE0_LIB) $(COMPILER_SRCS) sidra.toml sidra.lock | $(BUILD_DIR)
 	$(HOST_ENV) CC="$(CC)" $(STAGE0) build --runtime $(RUNTIME_STAGE0_LIB) $(STAGE1_OPT) -o $(BUILD_DIR)/sidra1$(EXE_EXT)
 
 stage2: $(BUILD_DIR)/sidra2$(EXE_EXT)
 
-$(BUILD_DIR)/stage2.ll: $(BUILD_DIR)/sidra1$(EXE_EXT) $(wildcard src/*.sdr src/*/*.sdr src/*/*/*.sdr) sidra.toml sidra.lock
+$(BUILD_DIR)/stage2.ll: $(BUILD_DIR)/sidra1$(EXE_EXT) $(COMPILER_SRCS) sidra.toml sidra.lock
 	$(BUILD_DIR)/sidra1$(EXE_EXT) build -e -o $(BUILD_DIR)/stage2.ll
 
-$(BUILD_DIR)/sidra2$(EXE_EXT): $(BUILD_DIR)/sidra1$(EXE_EXT) $(RUNTIME_LIB) $(wildcard src/*.sdr src/*/*.sdr src/*/*/*.sdr) sidra.toml sidra.lock
+$(BUILD_DIR)/sidra2$(EXE_EXT): $(BUILD_DIR)/sidra1$(EXE_EXT) $(RUNTIME_LIB) $(COMPILER_SRCS) sidra.toml sidra.lock
 	$(HOST_ENV) CC="$(CC)" $(BUILD_DIR)/sidra1$(EXE_EXT) build --runtime $(RUNTIME_LIB) -O2 -o $(BUILD_DIR)/sidra2$(EXE_EXT)
 
 stage3: $(BUILD_DIR)/sidra3$(EXE_EXT)
 
-$(BUILD_DIR)/stage3.ll: $(BUILD_DIR)/sidra2$(EXE_EXT) $(wildcard src/*.sdr src/*/*.sdr src/*/*/*.sdr) sidra.toml sidra.lock
+$(BUILD_DIR)/stage3.ll: $(BUILD_DIR)/sidra2$(EXE_EXT) $(COMPILER_SRCS) sidra.toml sidra.lock
 	$(BUILD_DIR)/sidra2$(EXE_EXT) build -e -o $(BUILD_DIR)/stage3.ll
 
 $(BUILD_DIR)/sidra3$(EXE_EXT): $(BUILD_DIR)/stage3.ll $(RUNTIME_LIB)

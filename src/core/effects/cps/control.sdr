@@ -1,0 +1,290 @@
+// CPS sequencing, loops and deferred cleanup (`core.effects.cps.control`)
+
+use std.option.None
+use std.list.{listRev, listMap}
+use std.str.intToStr
+use ast.{
+    Span, Type, TyVoid, TyCon, TyArr, TyComp, ScmMono, schemeBody, typesEqual, OpEq, OpAnd,
+    VarDecl, PatVar, PatWild, PatCtor
+}
+use core.ir.{
+    ClosureSpec, TaggedTerm, CoreArm, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmLet,
+    TmIf, TmWhile, TmMatch, FunDef
+}
+use core.effects.ev.{
+    EffPassCtx, epNextId, mkTm, mkVarTm, mkIntTm, mkBoolTm, mkUnitTm, mkEffResTy, mkCpsStepTy,
+    mkCpsThunkTy, mkEffOkTm, mkEffAbortTm, mkCellNewTm, mkCellGetTm, mkCellSetTm, ensureWrapped,
+    isTrivialCoreTerm, registerSynthFn
+}
+use core.effects.cps.runtime.{
+    CpsRes, CrDirect, CrCps, mkCpsMoreTm, ensureCpsRuntime, finalizeCpsRes
+}
+use core.effects.cps.closures.{collectFreeVars, mkCpsContCls, withKVar}
+
+pub def bindCpsSingle(
+    ep: EffPassCtx,
+    sp: Span,
+    item: CpsRes,
+    valErasedTy: Type,
+    resErasedTy: Type,
+    inScopeLocals: List String,
+    k: (TaggedTerm, List String) -> CpsRes
+): CpsRes = match item {
+    CrDirect(tm, false) -> k(tm, inScopeLocals),
+    CrDirect(tm, true) -> {
+        let okNm = "$eff$ok$" + intToStr(epNextId(ep));
+        let pidNm = "$eff$pid$" + intToStr(epNextId(ep));
+        let nextLocs = Cons(okNm, inScopeLocals);
+        match k(mkVarTm(sp, valErasedTy, okNm), nextLocs) {
+            CrDirect(bodyTm, bodyW) ->
+                CrDirect(mkTm(sp, mkEffResTy(resErasedTy), TmMatch(tm, [
+                    CoreArm { caPat: PatCtor("$EffOk", [PatVar(okNm, sp)]), caGuard: None, caBody: ensureWrapped(ep, bodyTm, bodyW, resErasedTy) },
+                    CoreArm { caPat: PatCtor("$EffAbort", [PatVar(pidNm, sp)]), caGuard: None, caBody: mkEffAbortTm(ep, sp, mkVarTm(sp, TyCon("Int"), pidNm), resErasedTy) },
+                ])), true),
+            CrCps(emitBody) ->
+                CrCps(kTm -> withKVar(ep, sp, kTm, resErasedTy, kVar ->
+                    mkTm(sp, mkCpsStepTy(), TmMatch(tm, [
+                        CoreArm { caPat: PatCtor("$EffOk", [PatVar(okNm, sp)]), caGuard: None, caBody: emitBody(kVar) },
+                        CoreArm { caPat: PatCtor("$EffAbort", [PatVar(pidNm, sp)]), caGuard: None, caBody: mkTm(sp, mkCpsStepTy(), TmApplyCls(kVar, [mkEffAbortTm(ep, sp, mkVarTm(sp, TyCon("Int"), pidNm), resErasedTy)])) },
+                    ]))
+                )),
+        }
+    },
+    CrCps(emitItem) -> {
+        let okNm = "$eff$cok$" + intToStr(epNextId(ep));
+        let pidNm = "$eff$cpid$" + intToStr(epNextId(ep));
+        let rNm = "$eff$cr$" + intToStr(epNextId(ep));
+        let nextLocs = Cons(okNm, inScopeLocals);
+        let bodyRes = k(mkVarTm(sp, valErasedTy, okNm), nextLocs);
+        CrCps(kTm -> withKVar(ep, sp, kTm, resErasedTy, kVar -> {
+            let contBody = mkTm(sp, mkCpsStepTy(), TmMatch(mkVarTm(sp, mkEffResTy(valErasedTy), rNm), [
+                CoreArm { caPat: PatCtor("$EffOk", [PatVar(okNm, sp)]), caGuard: None, caBody: finalizeCpsRes(ep, sp, bodyRes, resErasedTy, kVar) },
+                CoreArm { caPat: PatCtor("$EffAbort", [PatVar(pidNm, sp)]), caGuard: None, caBody: mkTm(sp, mkCpsStepTy(), TmApplyCls(kVar, [mkEffAbortTm(ep, sp, mkVarTm(sp, TyCon("Int"), pidNm), resErasedTy)])) },
+            ]));
+            let contCls = mkCpsContCls(ep, sp, rNm, valErasedTy, contBody, inScopeLocals);
+            emitItem(contCls)
+        }))
+    },
+}
+
+def listHasAnyEffOrCps(items: List (CpsRes, Type)): Bool = match items {
+    Nil -> false,
+    Cons((CrDirect(_, false), _), rest) -> listHasAnyEffOrCps(rest),
+    Cons(_, _) -> true,
+}
+
+pub def bindCpsListRec(
+    ep: EffPassCtx,
+    sp: Span,
+    items: List (CpsRes, Type),
+    accRev: List TaggedTerm,
+    resErasedTy: Type,
+    inScopeLocals: List String,
+    k: (List TaggedTerm, List String) -> CpsRes
+): CpsRes = match items {
+    Nil -> k(listRev(accRev), inScopeLocals),
+    Cons((CrDirect(tm, false), vTy), rest) ->
+        if (!isTrivialCoreTerm(tm) && listHasAnyEffOrCps(rest)) {
+            let tmpNm = "$eff$arg$" + intToStr(epNextId(ep));
+            let nextLocs = Cons(tmpNm, inScopeLocals);
+            match bindCpsListRec(ep, sp, rest, Cons(mkVarTm(tm.tspan, vTy, tmpNm), accRev), resErasedTy, nextLocs, k) {
+                CrDirect(restTm, restW) ->
+                    CrDirect(mkTm(sp, if (restW) mkEffResTy(resErasedTy) else resErasedTy, TmLet(VarDecl { vname: tmpNm, vscm: ScmMono(vTy) }, tm, restTm)), restW),
+                CrCps(emitRest) ->
+                    CrCps(kTm -> mkTm(sp, mkCpsStepTy(), TmLet(VarDecl { vname: tmpNm, vscm: ScmMono(vTy) }, tm, emitRest(kTm)))),
+            }
+        } else bindCpsListRec(ep, sp, rest, Cons(tm, accRev), resErasedTy, inScopeLocals, k),
+    Cons((item, vTy), rest) ->
+        bindCpsSingle(ep, sp, item, vTy, resErasedTy, inScopeLocals, (v, nextLocs) ->
+            bindCpsListRec(ep, sp, rest, Cons(v, accRev), resErasedTy, nextLocs, k)
+        ),
+}
+
+def lowerWhileDirectCps(ep: EffPassCtx, sp: Span, nc: TaggedTerm, cw: Bool, nb: TaggedTerm, bw: Bool): (TaggedTerm, Bool) =
+    if (!cw && !bw) (mkTm(sp, TyVoid, TmWhile(nc, nb)), false)
+    else {
+        let intTy = TyCon("Int");
+        let boolTy = TyCon("Bool");
+        let cellIntTy = TyComp(TyCon("Cell"), intTy);
+        let abCellNm = "$eff$wab$" + intToStr(epNextId(ep));
+        let abCellVar = mkVarTm(sp, cellIntTy, abCellNm);
+        let zeroLit = mkIntTm(sp, 0);
+        let eqZero = mkTm(sp, boolTy, TmBin(OpEq, mkCellGetTm(sp, abCellVar, intTy), zeroLit));
+        let condExpr =
+            if (!cw) nc
+            else {
+                let cvNm = "$eff$wcv$" + intToStr(epNextId(ep));
+                let pidNm = "$eff$wcp$" + intToStr(epNextId(ep));
+                let setFalse = mkTm(sp, boolTy, TmBlock([mkCellSetTm(sp, abCellVar, intTy, mkVarTm(sp, intTy, pidNm)), mkBoolTm(sp, false)]));
+                mkTm(sp, boolTy, TmMatch(nc, [
+                    CoreArm { caPat: PatCtor("$EffOk", [PatVar(cvNm, sp)]), caGuard: None, caBody: mkVarTm(sp, boolTy, cvNm) },
+                    CoreArm { caPat: PatCtor("$EffAbort", [PatVar(pidNm, sp)]), caGuard: None, caBody: setFalse },
+                ]))
+            };
+        let fullBody =
+            if (!bw) nb
+            else {
+                let pidNm = "$eff$wbp$" + intToStr(epNextId(ep));
+                mkTm(sp, TyVoid, TmMatch(nb, [
+                    CoreArm { caPat: PatCtor("$EffOk", [PatWild]), caGuard: None, caBody: mkUnitTm(sp) },
+                    CoreArm { caPat: PatCtor("$EffAbort", [PatVar(pidNm, sp)]), caGuard: None, caBody: mkCellSetTm(sp, abCellVar, intTy, mkVarTm(sp, intTy, pidNm)) },
+                ]))
+            };
+        let loopTm = mkTm(sp, TyVoid, TmWhile(mkTm(sp, boolTy, TmBin(OpAnd, eqZero, condExpr)), fullBody));
+        let afterCheck = mkTm(sp, mkEffResTy(TyVoid), TmIf(
+            mkTm(sp, boolTy, TmBin(OpEq, mkCellGetTm(sp, abCellVar, intTy), zeroLit)),
+            mkEffOkTm(ep, sp, mkUnitTm(sp), TyVoid),
+            mkEffAbortTm(ep, sp, mkCellGetTm(sp, abCellVar, intTy), TyVoid)
+        ));
+        (mkTm(sp, mkEffResTy(TyVoid), TmLet(
+            VarDecl { vname: abCellNm, vscm: ScmMono(cellIntTy) },
+            mkCellNewTm(sp, zeroLit, intTy),
+            mkTm(sp, mkEffResTy(TyVoid), TmBlock([loopTm, afterCheck]))
+        )), true)
+    }
+
+pub def lowerWhileCps(
+    ep: EffPassCtx,
+    sp: Span,
+    cRes: CpsRes,
+    bRes: CpsRes,
+    inScopeLocals: List String
+): CpsRes = match (cRes, bRes) {
+    (CrDirect(nc, cw), CrDirect(nb, bw)) -> {
+        let (tm, w) = lowerWhileDirectCps(ep, sp, nc, cw, nb, bw);
+        CrDirect(tm, w)
+    },
+    _ -> CrCps(kTm -> withKVar(ep, sp, kTm, TyVoid, kVar -> {
+        ensureCpsRuntime(ep);
+        let boolTy = TyCon("Bool");
+        let stepTy = mkCpsStepTy();
+        let loopFnName = "$eff$cps$while$" + intToStr(epNextId(ep));
+        // Build body of one iteration using a placeholder self-thunk call; we collect its free vars
+        // and pass them as explicit parameters to top-level direct `$eff$cps$while$N(fvs..., kVar)`.
+        let selfRefNm = "$eff$wself$" + intToStr(epNextId(ep));
+        let selfThunkTy = mkCpsThunkTy();
+        let bDoneRes = CrCps(bodyK -> finalizeCpsRes(ep, sp, bRes, TyVoid, bodyK));
+        let bK = {
+            let rNm = "$eff$wbr$" + intToStr(epNextId(ep));
+            let pidNm = "$eff$wbp$" + intToStr(epNextId(ep));
+            let bkBody = mkTm(sp, stepTy, TmMatch(mkVarTm(sp, mkEffResTy(TyVoid), rNm), [
+                CoreArm { caPat: PatCtor("$EffOk", [PatWild]), caGuard: None, caBody: mkCpsMoreTm(ep, sp, mkVarTm(sp, selfThunkTy, selfRefNm)) },
+                CoreArm { caPat: PatCtor("$EffAbort", [PatVar(pidNm, sp)]), caGuard: None, caBody: mkTm(sp, stepTy, TmApplyCls(kVar, [mkEffAbortTm(ep, sp, mkVarTm(sp, TyCon("Int"), pidNm), TyVoid)])) },
+            ]));
+            mkCpsContCls(ep, sp, rNm, TyVoid, bkBody, Cons(selfRefNm, inScopeLocals))
+        };
+        let iterBody = {
+            let cDone = (cvTm: TaggedTerm) ->
+                mkTm(sp, stepTy, TmIf(
+                    cvTm,
+                    finalizeCpsRes(ep, sp, bDoneRes, TyVoid, bK),
+                    mkTm(sp, stepTy, TmApplyCls(kVar, [mkEffOkTm(ep, sp, mkUnitTm(sp), TyVoid)]))
+                ));
+            match cRes {
+                CrDirect(nc, false) -> cDone(nc),
+                CrDirect(nc, true) -> {
+                    let cvNm = "$eff$wcv$" + intToStr(epNextId(ep));
+                    let pidNm = "$eff$wcp$" + intToStr(epNextId(ep));
+                    mkTm(sp, stepTy, TmMatch(nc, [
+                        CoreArm { caPat: PatCtor("$EffOk", [PatVar(cvNm, sp)]), caGuard: None, caBody: cDone(mkVarTm(sp, boolTy, cvNm)) },
+                        CoreArm { caPat: PatCtor("$EffAbort", [PatVar(pidNm, sp)]), caGuard: None, caBody: mkTm(sp, stepTy, TmApplyCls(kVar, [mkEffAbortTm(ep, sp, mkVarTm(sp, TyCon("Int"), pidNm), TyVoid)])) },
+                    ]))
+                },
+                CrCps(emitC) -> {
+                    let rNm = "$eff$wcr$" + intToStr(epNextId(ep));
+                    let cvNm = "$eff$wcv$" + intToStr(epNextId(ep));
+                    let pidNm = "$eff$wcp$" + intToStr(epNextId(ep));
+                    let ckBody = mkTm(sp, stepTy, TmMatch(mkVarTm(sp, mkEffResTy(boolTy), rNm), [
+                        CoreArm { caPat: PatCtor("$EffOk", [PatVar(cvNm, sp)]), caGuard: None, caBody: cDone(mkVarTm(sp, boolTy, cvNm)) },
+                        CoreArm { caPat: PatCtor("$EffAbort", [PatVar(pidNm, sp)]), caGuard: None, caBody: mkTm(sp, stepTy, TmApplyCls(kVar, [mkEffAbortTm(ep, sp, mkVarTm(sp, TyCon("Int"), pidNm), TyVoid)])) },
+                    ]));
+                    emitC(mkCpsContCls(ep, sp, rNm, boolTy, ckBody, Cons(selfRefNm, inScopeLocals)))
+                },
+            }
+        };
+        let allFvs = collectFreeVars(ep, iterBody, [selfRefNm], inScopeLocals);
+        let fvNames = listMap(allFvs, (d: VarDecl) -> d.vname);
+        let fvVars = listMap(allFvs, (d: VarDecl) -> mkVarTm(sp, schemeBody(d.vscm), d.vname));
+        let loopFnTy = TyArr(TyVoid, TyVoid, listMap(allFvs, (d: VarDecl) -> schemeBody(d.vscm)), stepTy);
+        // Self-thunk closure `() -> $eff$cps$while$N(allFvs...)`
+        let selfThFnName = @ep.epCurrentFn + ".inner.closure.eff_cps_wth" + intToStr(epNextId(ep));
+        registerSynthFn(ep, FunDef {
+            fnName: selfThFnName, fnSpan: sp, fnScm: ScmMono(selfThunkTy),
+            fnParams: Nil, fnFvs: allFvs,
+            fnBody: mkTm(sp, stepTy, TmApplyDir(VarDecl { vname: loopFnName, vscm: ScmMono(loopFnTy) }, fvVars)),
+        }, true);
+        let fullLoopBody = mkTm(sp, stepTy, TmMakeCls(
+            VarDecl { vname: selfRefNm, vscm: ScmMono(selfThunkTy) },
+            ClosureSpec { clsEntry: selfThFnName, clsFvs: fvNames },
+            iterBody
+        ));
+        registerSynthFn(ep, FunDef {
+            fnName: loopFnName, fnSpan: sp, fnScm: ScmMono(loopFnTy),
+            fnParams: allFvs, fnFvs: Nil, fnBody: fullLoopBody,
+        }, false);
+        mkTm(sp, stepTy, TmApplyDir(VarDecl { vname: loopFnName, vscm: ScmMono(loopFnTy) }, fvVars))
+    })),
+}
+
+pub def lowerDeferCps(
+    ep: EffPassCtx,
+    sp: Span,
+    bRes: CpsRes,
+    cRes: CpsRes,
+    erasedTy: Type,
+    inScopeLocals: List String
+): CpsRes = match (bRes, cRes) {
+    (CrDirect(nBody, false), CrDirect(nClean, false)) ->
+        if (typesEqual(erasedTy, TyVoid)) CrDirect(mkTm(sp, TyVoid, TmBlock([nBody, nClean])), false)
+        else {
+            let rn = "$eff$dr$" + intToStr(epNextId(ep));
+            CrDirect(mkTm(sp, erasedTy, TmLet(VarDecl { vname: rn, vscm: ScmMono(erasedTy) }, nBody, mkTm(sp, erasedTy, TmBlock([nClean, mkVarTm(sp, erasedTy, rn)])))), false)
+        },
+    (CrDirect(nBody, true), CrDirect(nClean, false)) -> {
+        let resTy = mkEffResTy(erasedTy);
+        let rn = "$eff$dr$" + intToStr(epNextId(ep));
+        CrDirect(mkTm(sp, resTy, TmLet(VarDecl { vname: rn, vscm: ScmMono(resTy) }, nBody, mkTm(sp, resTy, TmBlock([nClean, mkVarTm(sp, resTy, rn)])))), true)
+    },
+    (CrDirect(nBody, bodyW), CrDirect(nClean, true)) -> {
+        let resTy = mkEffResTy(erasedTy);
+        let rn = "$eff$dr$" + intToStr(epNextId(ep));
+        let bTy = if (bodyW) resTy else erasedTy;
+        let rv = mkVarTm(sp, bTy, rn);
+        let okRet = if (bodyW) rv else mkEffOkTm(ep, sp, rv, erasedTy);
+        let pidNm = "$eff$dpid$" + intToStr(epNextId(ep));
+        let afterTm = mkTm(sp, resTy, TmMatch(nClean, [
+            CoreArm { caPat: PatCtor("$EffOk", [PatWild]), caGuard: None, caBody: okRet },
+            CoreArm { caPat: PatCtor("$EffAbort", [PatVar(pidNm, sp)]), caGuard: None, caBody: mkEffAbortTm(ep, sp, mkVarTm(sp, TyCon("Int"), pidNm), erasedTy) },
+        ]));
+        CrDirect(mkTm(sp, resTy, TmLet(VarDecl { vname: rn, vscm: ScmMono(bTy) }, nBody, afterTm)), true)
+    },
+    _ -> CrCps(kTm -> withKVar(ep, sp, kTm, erasedTy, kVar -> {
+        let resNm = "$eff$dres$" + intToStr(epNextId(ep));
+        let resTy = mkEffResTy(erasedTy);
+        let resVar = mkVarTm(sp, resTy, resNm);
+        let stepTy = mkCpsStepTy();
+        let afterClean = match cRes {
+            CrDirect(nClean, false) ->
+                mkTm(sp, stepTy, TmBlock([nClean, mkTm(sp, stepTy, TmApplyCls(kVar, [resVar]))])),
+            CrDirect(nClean, true) -> {
+                let cPidNm = "$eff$dcp$" + intToStr(epNextId(ep));
+                mkTm(sp, stepTy, TmMatch(nClean, [
+                    CoreArm { caPat: PatCtor("$EffOk", [PatWild]), caGuard: None, caBody: mkTm(sp, stepTy, TmApplyCls(kVar, [resVar])) },
+                    CoreArm { caPat: PatCtor("$EffAbort", [PatVar(cPidNm, sp)]), caGuard: None, caBody: mkTm(sp, stepTy, TmApplyCls(kVar, [mkEffAbortTm(ep, sp, mkVarTm(sp, TyCon("Int"), cPidNm), erasedTy)])) },
+                ]))
+            },
+            CrCps(emitClean) -> {
+                let cResNm = "$eff$dcr$" + intToStr(epNextId(ep));
+                let cPidNm = "$eff$dcp$" + intToStr(epNextId(ep));
+                let cContBody = mkTm(sp, stepTy, TmMatch(mkVarTm(sp, mkEffResTy(TyVoid), cResNm), [
+                    CoreArm { caPat: PatCtor("$EffOk", [PatWild]), caGuard: None, caBody: mkTm(sp, stepTy, TmApplyCls(kVar, [resVar])) },
+                    CoreArm { caPat: PatCtor("$EffAbort", [PatVar(cPidNm, sp)]), caGuard: None, caBody: mkTm(sp, stepTy, TmApplyCls(kVar, [mkEffAbortTm(ep, sp, mkVarTm(sp, TyCon("Int"), cPidNm), erasedTy)])) },
+                ]));
+                let cContCls = mkCpsContCls(ep, sp, cResNm, TyVoid, cContBody, Cons(resNm, inScopeLocals));
+                emitClean(cContCls)
+            },
+        };
+        let deferK = mkCpsContCls(ep, sp, resNm, erasedTy, afterClean, inScopeLocals);
+        finalizeCpsRes(ep, sp, bRes, erasedTy, deferK)
+    })),
+}
