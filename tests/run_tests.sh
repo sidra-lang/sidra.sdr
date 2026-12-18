@@ -4819,6 +4819,9 @@ mkdir -p "$TMP_DIR/t36_work"
 T36_OUT="$("$TMP_DIR/t36_sys_and_toml" "$TMP_DIR/t36_work")"
 assert_eq "literals_sysfs_sysproc" "57005|384|165|1000000|minOk|4001|priv:exec:neg128|fsOk|dualOk|envOk|hello-sidra-pipe:0|sigToOk" "$T36_OUT"
 
+"$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t36_proc_timeout$EXE_EXT" tests/proc_timeout.sdr
+assert_eq "sysproc_large_timeout" "large waits OK" "$("$TMP_DIR/t36_proc_timeout$EXE_EXT" "$PYTHON")"
+
 cat > "$TMP_DIR/t36_toml_patch.sdr" << 'EOF'
 use std.result.{Result, Ok, Err}
 use std.str.strContains

@@ -4202,7 +4202,7 @@ def _run_solver_dispatch(sidra: str, z3: str) -> None:
         # Log the exact transport. Forward real queries to Z3, or simulate a
         # controlled solver response without depending on optional binaries.
         wrapper = f"#!{sys.executable}\n" + r'''
-import os, pathlib, re, sys, time
+import os, pathlib, re, subprocess, sys, time
 env = os.environ
 if "--version" in sys.argv:
     print(env["VERSION"])
@@ -4212,6 +4212,13 @@ script = pathlib.Path(sys.argv[-1]).read_text()
 log = pathlib.Path(env["TRACE"]) / (name + "-" + str(os.getpid()))
 log.write_text(script)
 mode = env["MODE"]
+if mode == "finish":
+    assert "(set-option :timeout 2147483647)" in script
+    subprocess.run([env["REAL_Z3"], *sys.argv[1:]], check=True)
+    os.close(1)
+    os.close(2)
+    time.sleep(.15)
+    os._exit(0)
 if mode == "slow":
     if name == "cvc5":
         assert "--tlimit-per=150" in sys.argv
@@ -4359,6 +4366,20 @@ verified def uf(n: Int): Int
             assert len(new_proofs) == 4
             new_proofs.pop().unlink()
             assert verify(*args, jobs=4, mode="slow") == batch and len(logs()) == 1
+
+        # The solver closes its pipes before process teardown. Adding
+        # startup grace to INT32_MAX must not turn the final wait into a poll.
+        args = ("--solver", "z3", "--timeout", "2147483647", "--no-cache")
+        serial = verify(*args, jobs=1, mode="finish")
+        assert serial["proved"] == 4 and len(logs()) == 1
+        assert verify(*args, jobs=4, mode="finish") == serial and len(logs()) == 4
+        # Exercise the outer multiply and addition limits independently
+        # of any real solver's supported range of timeout arguments.
+        for jobs, ms in ((1, 1 << 61), (4, (1 << 63) - 1)):
+            wide = verify("--solver", "z3", "--timeout", str(ms), "--no-cache", jobs=jobs, mode="wide")
+            assert wide == serial
+            scripts = logs()
+            assert len(scripts) == jobs and all(f"(set-option :timeout {ms})" in s for s in scripts.values())
         print("PASS [solver_dispatch]: logic, routing, proof reuse, recovery, ordered workers, startup grace")
 
 
