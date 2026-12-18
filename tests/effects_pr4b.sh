@@ -306,6 +306,204 @@ assert_eq "t02b_conc_prod_o2" "1:30" "$("$TMP_DIR/t02b_o2$EXE_EXT")"
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" --dev "$TMP_DIR/t02b_conc_prod.sdr" -o "$TMP_DIR/t02b_dev$EXE_EXT"
 assert_eq "t02b_conc_prod_dev" "1:30" "$("$TMP_DIR/t02b_dev$EXE_EXT")"
 
+# P1-1 regression: `runConc` and `runConcSim` share identical structured child cancellation scope rules
+# (child cancel stays isolated to child + descendants; parent cancel propagates downward & wakes timers)
+cat > "$TMP_DIR/t02d_conc_cancel_parity.sdr" << 'EOF'
+use std.str.{intToStr}
+use std.conc.{Conc, runConcSim, atomicNew, atomicStore, atomicLoad}
+
+def runChildCancelSim(): String = {
+    let childDone = atomicNew(0);
+    let childSaw = atomicNew(0);
+    let gcStarted = atomicNew(0);
+    let gcSaw = atomicNew(0);
+    let sibSaw = atomicNew(0);
+    let sibDone = atomicNew(0);
+
+    let (parentMid, parentEnd, t) = runConcSim(42, () -> {
+        Conc.spawn(() -> {
+            Conc.spawn(() -> {
+                atomicStore(gcStarted, 1);
+                Conc.sleepMs(5000);
+                atomicStore(gcSaw, if (Conc.isCancelled()) 1 else 0)
+            });
+            while (atomicLoad(gcStarted) == 0) { Conc.yield() };
+            Conc.cancel();
+            atomicStore(childSaw, if (Conc.isCancelled()) 1 else 0);
+            atomicStore(childDone, 1)
+        });
+
+        Conc.spawn(() -> {
+            Conc.sleepMs(15);
+            atomicStore(sibSaw, if (Conc.isCancelled()) 1 else 0);
+            atomicStore(sibDone, 1)
+        });
+
+        while (atomicLoad(childDone) == 0) { Conc.yield() };
+        let pm = if (Conc.isCancelled()) 1 else 0;
+        Conc.sleepMs(15);
+        while (atomicLoad(sibDone) == 0) { Conc.yield() };
+        let pe = if (Conc.isCancelled()) 1 else 0;
+        (pm, pe, Conc.nowMs())
+    });
+    "c=" + intToStr(atomicLoad(childSaw))
+        + ",gc=" + intToStr(atomicLoad(gcSaw))
+        + ",sib=" + intToStr(atomicLoad(sibSaw))
+        + ",pm=" + intToStr(parentMid)
+        + ",pe=" + intToStr(parentEnd)
+        + "@" + (if (t >= 15) "t>=15" else "early")
+}
+
+def runParentCancelSim(): String = {
+    let cStarted = atomicNew(0);
+    let gcStarted = atomicNew(0);
+    let cSaw = atomicNew(0);
+    let gcSaw = atomicNew(0);
+
+    let (pSaw, t) = runConcSim(42, () -> {
+        Conc.spawn(() -> {
+            Conc.spawn(() -> {
+                atomicStore(gcStarted, 1);
+                Conc.sleepMs(5000);
+                atomicStore(gcSaw, if (Conc.isCancelled()) 1 else 0)
+            });
+            atomicStore(cStarted, 1);
+            Conc.sleepMs(5000);
+            atomicStore(cSaw, if (Conc.isCancelled()) 1 else 0)
+        });
+
+        while (atomicLoad(cStarted) == 0 || atomicLoad(gcStarted) == 0) { Conc.yield() };
+        Conc.cancel();
+        (if (Conc.isCancelled()) 1 else 0, Conc.nowMs())
+    });
+    "p=" + intToStr(pSaw) + ",c=" + intToStr(atomicLoad(cSaw)) + ",gc=" + intToStr(atomicLoad(gcSaw)) + "@" + intToStr(t)
+}
+
+def main(): Void =
+    printLn(runChildCancelSim() + "|" + runParentCancelSim())
+EOF
+EXPECTED_T02D="c=1,gc=1,sib=0,pm=0,pe=0@t>=15|p=1,c=1,gc=1@0"
+run_all_5_modes "t02d_conc_cancel_sim" "$TMP_DIR/t02d_conc_cancel_parity.sdr" "$EXPECTED_T02D"
+
+cat > "$TMP_DIR/t02d_conc_cancel_prod.sdr" << 'EOF'
+use std.str.{intToStr}
+use std.conc.{Conc, runConc, runConcSim, atomicNew, atomicStore, atomicLoad}
+
+def runChildCancelWith(useProd: Bool): String = {
+    let childDone = atomicNew(0);
+    let childSaw = atomicNew(0);
+    let gcStarted = atomicNew(0);
+    let gcSaw = atomicNew(0);
+    let sibSaw = atomicNew(0);
+    let sibDone = atomicNew(0);
+    let flow = () -> {
+        Conc.spawn(() -> {
+            Conc.spawn(() -> {
+                atomicStore(gcStarted, 1);
+                Conc.sleepMs(5000);
+                atomicStore(gcSaw, if (Conc.isCancelled()) 1 else 0)
+            });
+            while (atomicLoad(gcStarted) == 0) { Conc.yield() };
+            Conc.cancel();
+            atomicStore(childSaw, if (Conc.isCancelled()) 1 else 0);
+            atomicStore(childDone, 1)
+        });
+        Conc.spawn(() -> {
+            Conc.sleepMs(10);
+            atomicStore(sibSaw, if (Conc.isCancelled()) 1 else 0);
+            atomicStore(sibDone, 1)
+        });
+        while (atomicLoad(childDone) == 0) { Conc.yield() };
+        let pm = if (Conc.isCancelled()) 1 else 0;
+        Conc.sleepMs(15);
+        let pe = if (Conc.isCancelled()) 1 else 0;
+        (pm, pe)
+    };
+    let (parentMid, parentEnd) = if (useProd) runConc(flow) else runConcSim(42, flow);
+    "c=" + intToStr(atomicLoad(childSaw))
+        + ",gc=" + intToStr(atomicLoad(gcSaw))
+        + ",sib=" + intToStr(atomicLoad(sibSaw))
+        + ",pm=" + intToStr(parentMid)
+        + ",pe=" + intToStr(parentEnd)
+}
+
+def runParentCancelWith(useProd: Bool): String = {
+    let cStarted = atomicNew(0);
+    let gcStarted = atomicNew(0);
+    let cSaw = atomicNew(0);
+    let gcSaw = atomicNew(0);
+    let flow = () -> {
+        Conc.spawn(() -> {
+            Conc.spawn(() -> {
+                atomicStore(gcStarted, 1);
+                Conc.sleepMs(5000);
+                atomicStore(gcSaw, if (Conc.isCancelled()) 1 else 0)
+            });
+            atomicStore(cStarted, 1);
+            Conc.sleepMs(5000);
+            atomicStore(cSaw, if (Conc.isCancelled()) 1 else 0)
+        });
+        while (atomicLoad(cStarted) == 0 || atomicLoad(gcStarted) == 0) { Conc.yield() };
+        Conc.cancel();
+        if (Conc.isCancelled()) 1 else 0
+    };
+    let pSaw = if (useProd) runConc(flow) else runConcSim(42, flow);
+    "p=" + intToStr(pSaw) + ",c=" + intToStr(atomicLoad(cSaw)) + ",gc=" + intToStr(atomicLoad(gcSaw))
+}
+
+def main(): Void = {
+    let prodC = runChildCancelWith(true);
+    let simC = runChildCancelWith(false);
+    let prodP = runParentCancelWith(true);
+    let simP = runParentCancelWith(false);
+    printLn(prodC + "==" + simC + "|" + prodP + "==" + simP)
+}
+EOF
+EXPECTED_T02D_PROD="c=1,gc=1,sib=0,pm=0,pe=0==c=1,gc=1,sib=0,pm=0,pe=0|p=1,c=1,gc=1==p=1,c=1,gc=1"
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$TMP_DIR/t02d_conc_cancel_prod.sdr" -o "$TMP_DIR/t02d_prod_o2$EXE_EXT"
+assert_eq "t02d_conc_cancel_parity_o2" "$EXPECTED_T02D_PROD" "$("$TMP_DIR/t02d_prod_o2$EXE_EXT")"
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" --dev "$TMP_DIR/t02d_conc_cancel_prod.sdr" -o "$TMP_DIR/t02d_prod_dev$EXE_EXT"
+assert_eq "t02d_conc_cancel_parity_dev" "$EXPECTED_T02D_PROD" "$("$TMP_DIR/t02d_prod_dev$EXE_EXT")"
+
+# Deterministic scheduling order probe across seeds and all 7 modes
+cat > "$TMP_DIR/t02e_conc_sim_order.sdr" << 'EOF'
+use std.str.{intToStr}
+use std.conc.{Conc, runConcSim, atomicNew, atomicAdd, atomicLoad}
+
+def exactOrder(seed: Int): String = {
+    let s1 = atomicNew(0);
+    let s2 = atomicNew(0);
+    let s3 = atomicNew(0);
+    let s4 = atomicNew(0);
+    let tick = atomicNew(0);
+    runConcSim(seed, () -> {
+        Conc.spawn(() -> { Conc.yield(); let _ = atomicAdd(s1, atomicAdd(tick, 1) + 1); () });
+        Conc.spawn(() -> { Conc.yield(); let _ = atomicAdd(s2, atomicAdd(tick, 1) + 1); () });
+        Conc.spawn(() -> { Conc.yield(); let _ = atomicAdd(s3, atomicAdd(tick, 1) + 1); () });
+        Conc.spawn(() -> { Conc.yield(); let _ = atomicAdd(s4, atomicAdd(tick, 1) + 1); () });
+        ()
+    });
+    intToStr(atomicLoad(s1)) + intToStr(atomicLoad(s2)) + intToStr(atomicLoad(s3)) + intToStr(atomicLoad(s4))
+}
+
+def main(): Void = {
+    let o42a = exactOrder(42);
+    let o42b = exactOrder(42);
+    let o99 = exactOrder(99);
+    let om1 = exactOrder(-1);
+    printLn(o42a + ":" + (if (o42a == o42b) "same" else "diff") + ":" + o99 + ":" + (if (o42a != o99) "varied" else "same") + ":" + om1)
+}
+EOF
+EXPECTED_T02E="$("$ABS_SIDRA_BIN" eval --no-project --no-cache - < "$TMP_DIR/t02e_conc_sim_order.sdr")"
+case "$EXPECTED_T02E" in
+    *:same:*:varied:*) ;;
+    *)
+        echo "FAIL [t02e_conc_sim_order_check]: unexpected order output '$EXPECTED_T02E'" >&2
+        exit 1
+        ;;
+esac
+run_all_5_modes "t02e_conc_sim_order" "$TMP_DIR/t02e_conc_sim_order.sdr" "$EXPECTED_T02E"
+
 # `Conc.spawn` must statically reject `!Send` closures (capturing `Cell` or `Resume`)
 cat > "$TMP_DIR/t02c_conc_spawn_cell_reject.sdr" << 'EOF'
 use std.conc.{Conc, runConcSim}
@@ -465,8 +663,8 @@ try:
     child_names = [c.get("name") for c in counter_syms[0].get("children", [])]
     assert "get" in child_names and "put" in child_names, f"Counter op children missing: {child_names}"
 
-    # 2. hover on bump() call shows effect row `/ Counter`
-    hov_bump = request("textDocument/hover", {"textDocument": {"uri": uri}, "position": pos_of(valid_text, "bump()", 1)})
+    # 2. hover on bump() call site inside `match bump()` shows effect row `/ Counter`
+    hov_bump = request("textDocument/hover", {"textDocument": {"uri": uri}, "position": pos_of(valid_text, "match bump()", len("match "))})
     hov_bump_val = (hov_bump.get("result") or {}).get("contents", {}).get("value", "")
     assert "Counter" in hov_bump_val, f"Expected Counter in bump hover: {hov_bump_val!r}"
 
@@ -519,6 +717,108 @@ try:
     })
     request("textDocument/documentSymbol", {"textDocument": {"uri": uri}})
     assert any("Counter" in d.get("message", "") or "effect" in d.get("message", "").lower() for d in last_diags), f"Expected unhandled effect diagnostic, got {last_diags}"
+
+    def loc_key(loc):
+        r = loc["range"]
+        return (r["start"]["line"], r["start"]["character"], r["end"]["character"])
+
+    def edit_keys(ren_res):
+        changes = (ren_res or {}).get("changes") or {}
+        edits = changes.get(uri) or []
+        return sorted((e["range"]["start"]["line"], e["range"]["start"]["character"], e["range"]["end"]["character"]) for e in edits)
+
+    def tok_key(txt, needle, sub_offset, sub_len):
+        p = pos_of(txt, needle, sub_offset)
+        return (p["line"], p["character"], p["character"] + sub_len)
+
+    # 9. P1-2 regression: bare `def get()` vs `Counter.get` in BOTH declaration orders
+    bare_part = "\ndef get(): Int = 5\ndef pure(): Int = get()\n"
+    order_a = valid_text + bare_part
+    order_b = bare_part.lstrip("\n") + "\n" + valid_text
+    for idx, txt in enumerate([order_a, order_b]):
+        send({
+            "jsonrpc": "2.0", "method": "textDocument/didChange",
+            "params": {"textDocument": {"uri": uri, "version": 10 + idx}, "contentChanges": [{"text": txt}]},
+        })
+        p_bare = pos_of(txt, "= get()", 3)
+        p_eff = pos_of(txt, "Counter.get()", 9)
+        bare_def_line = txt[:txt.index("def get(): Int = 5")].count("\n")
+        eff_def_line = txt[:txt.index("def get(): Int,")].count("\n")
+
+        # Bare `get()` definition, hover, references, rename must target ONLY plain `def get()`
+        r_def = request("textDocument/definition", {"textDocument": {"uri": uri}, "position": p_bare}).get("result") or {}
+        assert r_def.get("range", {}).get("start", {}).get("line") == bare_def_line, f"order={idx} bare def: {r_def}"
+
+        r_hov = (request("textDocument/hover", {"textDocument": {"uri": uri}, "position": p_bare}).get("result") or {}).get("contents", {}).get("value", "")
+        assert "get: () -> Int" in r_hov and "Counter state effect." not in r_hov, f"order={idx} bare hover: {r_hov!r}"
+
+        expected_bare_locs = sorted([
+            tok_key(txt, "def get(): Int = 5", 4, 3),
+            tok_key(txt, "= get()", 2, 3),
+        ])
+        r_refs = request("textDocument/references", {"textDocument": {"uri": uri}, "position": p_bare, "context": {"includeDeclaration": True}}).get("result") or []
+        assert sorted(loc_key(x) for x in r_refs) == expected_bare_locs, f"order={idx} bare refs: {r_refs} vs {expected_bare_locs}"
+        r_ren = request("textDocument/rename", {"textDocument": {"uri": uri}, "position": p_bare, "newName": "plainGet"}).get("result")
+        assert edit_keys(r_ren) == expected_bare_locs, f"order={idx} bare rename: {r_ren} vs {expected_bare_locs}"
+
+        # Qualified `Counter.get()` must target ONLY `Counter.get` (never bare `get()`)
+        e_def = request("textDocument/definition", {"textDocument": {"uri": uri}, "position": p_eff}).get("result") or {}
+        assert e_def.get("range", {}).get("start", {}).get("line") == eff_def_line, f"order={idx} eff def: {e_def}"
+        expected_eff_locs = sorted([
+            tok_key(txt, "def get(): Int,", 4, 3),
+            tok_key(txt, "Counter.get()", 8, 3),
+            tok_key(txt, "effect Counter.get()", 15, 3),
+        ])
+        e_refs = request("textDocument/references", {"textDocument": {"uri": uri}, "position": p_eff, "context": {"includeDeclaration": True}}).get("result") or []
+        assert sorted(loc_key(x) for x in e_refs) == expected_eff_locs, f"order={idx} eff refs: {e_refs} vs {expected_eff_locs}"
+        e_ren = request("textDocument/rename", {"textDocument": {"uri": uri}, "position": p_eff, "newName": "readValue"}).get("result")
+        assert edit_keys(e_ren) == expected_eff_locs, f"order={idx} eff rename: {e_ren} vs {expected_eff_locs}"
+
+    # 10. P1-3 regression: `effect A.read()` and `effect B.read()` in the same `match`, BOTH arm orders
+    same_op_ab = """effect A { def read(): Int }
+effect B { def read(): Int }
+def f(): Int / {A, B} = A.read() + B.read()
+def g(): Int = match f() {
+    effect A.read() -> resume(1),
+    effect B.read() -> resume(2),
+}
+"""
+    same_op_ba = """effect A { def read(): Int }
+effect B { def read(): Int }
+def f(): Int / {A, B} = A.read() + B.read()
+def g(): Int = match f() {
+    effect B.read() -> resume(2),
+    effect A.read() -> resume(1),
+}
+"""
+    for idx, txt in enumerate([same_op_ab, same_op_ba]):
+        send({
+            "jsonrpc": "2.0", "method": "textDocument/didChange",
+            "params": {"textDocument": {"uri": uri, "version": 20 + idx}, "contentChanges": [{"text": txt}]},
+        })
+        expected_a = sorted([
+            tok_key(txt, "effect A { def read(): Int }", len("effect A { def "), 4),
+            tok_key(txt, "A.read()", 2, 4),
+            tok_key(txt, "effect A.read()", len("effect A."), 4),
+        ])
+        expected_b = sorted([
+            tok_key(txt, "effect B { def read(): Int }", len("effect B { def "), 4),
+            tok_key(txt, "B.read()", 2, 4),
+            tok_key(txt, "effect B.read()", len("effect B."), 4),
+        ])
+        for label, needle, offset, exp_line, exp_locs in [
+            ("arm_B", "effect B.read()", len("effect B.") + 1, 1, expected_b),
+            ("arm_A", "effect A.read()", len("effect A.") + 1, 0, expected_a),
+            ("call_B", "B.read()", 3, 1, expected_b),
+            ("call_A", "A.read()", 3, 0, expected_a),
+        ]:
+            p = pos_of(txt, needle, offset)
+            d_res = request("textDocument/definition", {"textDocument": {"uri": uri}, "position": p}).get("result") or {}
+            assert d_res.get("range", {}).get("start", {}).get("line") == exp_line, f"order={idx} {label} def: {d_res}"
+            rf_res = request("textDocument/references", {"textDocument": {"uri": uri}, "position": p, "context": {"includeDeclaration": True}}).get("result") or []
+            assert sorted(loc_key(x) for x in rf_res) == exp_locs, f"order={idx} {label} refs: {rf_res} vs {exp_locs}"
+            rn_res = request("textDocument/rename", {"textDocument": {"uri": uri}, "position": p, "newName": "readVal"}).get("result")
+            assert edit_keys(rn_res) == exp_locs, f"order={idx} {label} rename: {rn_res} vs {exp_locs}"
 
     request("shutdown")
     send({"jsonrpc": "2.0", "method": "exit"})
