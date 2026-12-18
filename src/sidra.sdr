@@ -3085,12 +3085,19 @@ def resolveIosClangInfo(target: String): (String, String, String) = {
     (devDir, sdk, clangBin)
 }
 
-def emitTargetObjFromIrOpt(llText: String, outObj: String, target: String, optFlag: String): Result Void String = {
+def emitTargetObjFromIrOptEx(
+    llText: String,
+    outObj: String,
+    target: String,
+    optFlag: String,
+    emitBitcode: Bool
+): Result Void String = {
+    let parentDir = pathDirname(outObj);
+    if (strLen(parentDir) > 0 && parentDir != ".") { mkdirAll(parentDir)? };
     let tmpLl = outObj + ".tmp.ll";
     writeFile(tmpLl, llText)?;
     let optArg = trimLeadingSpace(optFlag);
-    let isBc = strEndsWith(outObj, ".bc");
-    let bcArgs = if (isBc) ["-emit-llvm"] else Nil;
+    let bcArgs = if (emitBitcode) ["-emit-llvm"] else Nil;
     let rc =
         if (target == "ios" || target == "ios-sim") {
             let (devDir, sdk, iosClang) = resolveIosClangInfo(target);
@@ -3115,8 +3122,11 @@ def emitTargetObjFromIrOpt(llText: String, outObj: String, target: String, optFl
         };
     let _ = removeFile(tmpLl);
     if (rc == 0) Ok(())
-    else Err("C/LLVM backend failed while compiling " + (if (isBc) "bitcode '" else "object '") + outObj + "' for target '" + target + "'")
+    else Err("C/LLVM backend failed while compiling " + (if (emitBitcode) "bitcode '" else "object '") + outObj + "' for target '" + target + "'")
 }
+
+def emitTargetObjFromIrOpt(llText: String, outObj: String, target: String, optFlag: String): Result Void String =
+    emitTargetObjFromIrOptEx(llText, outObj, target, optFlag, strEndsWith(outObj, ".bc"))
 
 def resolveRuntimeArchiveForTarget(target: String, rtOverrideOpt: Option String): Result String String =
     match rtOverrideOpt {
@@ -4381,7 +4391,7 @@ def compileCoreProgToCachedArtifacts(
                 ch
             };
 
-            let enablePreCache = !noCache && !singleCgu;
+            let enablePreCache = !noCache && !singleCgu && !emitBitcode;
             let cgOpts = buildCodegenOpts(
                 optLevel, optLevel == "0" || optDebug, false, Nil,
                 lowered.lcVerifiedSafeFns, lowered.lcVerifiedRetSummaries
@@ -4746,6 +4756,22 @@ def makeNoCacheWorkDir(): String = {
     pathJoin(base, "sidra_nocache_" + intToStr(currentPid()) + "_" + intToStr(seq))
 }
 
+def isSafeBcManifestEntry(name: String): Bool =
+    strLen(name) > 3
+    && strEndsWith(name, ".bc")
+    && strByteAt(name, 0) != 46
+    && match strIndexOfByte(name, 47, 0) { Some(_) -> false, None -> true }
+    && match strIndexOfByte(name, 92, 0) { Some(_) -> false, None -> true }
+
+def readBcManifestEntries(manifestPath: String): List String =
+    match readFile(manifestPath) {
+        Err(_) -> Nil,
+        Ok(raw) -> match strSplitChar(raw, '\n') {
+            Cons("#sidra-bc-manifest-v1", rest) -> listFilter(rest, isSafeBcManifestEntry),
+            _ -> Nil,
+        },
+    }
+
 def emitParallelBitcodeDirFromCoreProg(
     lowered: LoweredCore,
     targetArch: String,
@@ -4789,15 +4815,24 @@ def emitParallelBitcodeDirFromCoreProg(
                 curBkts <- nk
             };
             let sortedNames = sortUniqueStrings(@namesRev);
+            let pidStr = intToStr(currentPid());
+            let stagedRev: Cell (List (String, String, String)) = cell Nil;
+            let newSet: Map String Bool = mapNew();
             let errOpt: Cell (Option String) = cell None;
             let idx = cell 0;
+            // Stage all new `.bc` shards first so any write failure leaves existing outputs intact.
             forEach(sortedNames, bName -> if (match @errOpt { None -> true, Some(_) -> false }) {
                 match mapGet(bcByName, bName) {
                     Some(srcBc) -> {
                         let dstName = intToStr(@idx) + "_" + sanitizeCguFileStem(bName) + ".bc";
                         let dstPath = pathJoin(outDir, dstName);
-                        if (!copyFilePure(srcBc, dstPath, false)) {
-                            errOpt <- Some("Failed to write bitcode file '" + dstPath + "'")
+                        let tmpPath = dstPath + ".tmp." + pidStr;
+                        if (!copyFilePure(srcBc, tmpPath, false)) {
+                            let _ = removeFile(tmpPath);
+                            errOpt <- Some("Failed to stage bitcode file '" + dstPath + "'")
+                        } else {
+                            mapInsert(newSet, dstName, true);
+                            stagedRev <- Cons((dstName, tmpPath, dstPath), @stagedRev)
                         };
                         idx <- @idx + 1
                     },
@@ -4805,8 +4840,53 @@ def emitParallelBitcodeDirFromCoreProg(
                 }
             });
             match @errOpt {
-                Some(e) -> Err(e),
-                None -> Ok(()),
+                Some(e) -> {
+                    forEach(@stagedRev, ((_, tmpPath, _)) -> { let _ = removeFile(tmpPath); () });
+                    Err(e)
+                },
+                None -> {
+                    let manifestPath = pathJoin(outDir, ".sidra-bc-manifest");
+                    let prevEntries = readBcManifestEntries(manifestPath);
+                    let staged = listRev(@stagedRev);
+                    let commitErr: Cell (Option String) = cell None;
+                    forEach(staged, ((_, tmpPath, dstPath)) ->
+                        if (match @commitErr { None -> true, Some(_) -> false }) {
+                            if (!renameOk(tmpPath, dstPath)) {
+                                let _ = removeFile(tmpPath);
+                                commitErr <- Some("Failed to commit bitcode file '" + dstPath + "'")
+                            } else if (fileExists(tmpPath)) {
+                                // POSIX rename(a, b) is a no-op returning 0 when a and b are hardlinks
+                                // to the same cached inode (from copyFilePure); unlink the staging alias.
+                                let _ = removeFile(tmpPath);
+                                ()
+                            }
+                        } else {
+                            let _ = removeFile(tmpPath);
+                            ()
+                        }
+                    );
+                    match @commitErr {
+                        Some(e) -> Err(e),
+                        None -> {
+                            // Remove only stale `.bc` shards previously emitted by the compiler,
+                            // preserving any unrelated user files in `outDir`.
+                            forEach(prevEntries, oldName ->
+                                if (!mapContains(newSet, oldName)) {
+                                    let _ = removeFile(pathJoin(outDir, oldName));
+                                    ()
+                                }
+                            );
+                            let mfBuf = bytesNew();
+                            bytesPushStr(mfBuf, "#sidra-bc-manifest-v1\n");
+                            forEach(staged, ((dstName, _, _)) -> {
+                                bytesPushStr(mfBuf, dstName);
+                                bytesPushByte(mfBuf, 10)
+                            });
+                            writeFileAtomicQuiet(manifestPath, bytesToString(mfBuf));
+                            Ok(())
+                        },
+                    }
+                },
             }
         },
     };
@@ -5118,7 +5198,7 @@ def writeProjectDepsFromSdri(
     }
 }
 
-def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noCache: Bool, emitBc: Bool): CompileCallbacks = CompileCallbacks {
+def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noCache: Bool, emitBc: Bool, hasExplicitOut: Bool): CompileCallbacks = CompileCallbacks {
     cbCompileNativeExe: (entryFile, rootSpec, extSpecs, tc, outOpt, dumpCoreOpt, rtOpt, cacheDirOpt) -> {
         let outBin = match outOpt { Some(p) -> p, None -> pathStem(entryFile) + hostExeExt() };
         let effOpt = match tc.tcOptLevel { Some(lvl) -> lvl, None -> optLevel };
@@ -5354,10 +5434,10 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
                     !noCache, cacheDir
                 )?;
                 let rawOut = match outOpt { Some(p) -> p, None -> pathStem(entryFile) + (if (emitBc) ".bc" else ".o") };
-                let isSingleBc = emitBc && (singleCgu || strEndsWith(rawOut, ".bc"));
+                let isSingleBc = emitBc && (singleCgu || (hasExplicitOut && strEndsWith(rawOut, ".bc")));
                 if (emitBc && !isSingleBc) {
                     let outDir =
-                        if (strEndsWith(rawOut, ".o")) strSlice(rawOut, 0, strLen(rawOut) - 2) + "_bc"
+                        if (!hasExplicitOut && strEndsWith(rawOut, ".o")) strSlice(rawOut, 0, strLen(rawOut) - 2) + "_bc"
                         else rawOut;
                     let minOs = if (target == "ios" || target == "ios-sim") "16.0" else "14.0";
                     emitParallelBitcodeDirFromCoreProg(
@@ -5366,7 +5446,7 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
                     )
                 } else {
                     let outObj =
-                        if (emitBc && strEndsWith(rawOut, ".o")) strSlice(rawOut, 0, strLen(rawOut) - 2) + ".bc"
+                        if (emitBc && !hasExplicitOut && strEndsWith(rawOut, ".o")) strSlice(rawOut, 0, strLen(rawOut) - 2) + ".bc"
                         else rawOut;
                     let cgOpts = buildCodegenOpts(
                         effLvl, debugInfo || effLvl == "0", false, Nil,
@@ -5376,7 +5456,7 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
                         lowered.lcProg, arch, targetOs, tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, debugInfo, cgOpts
                     );
                     if (isFreestandingMode()) validateFreestandingEmission()?;
-                    emitTargetObjFromIrOpt(llText, outObj, target, " -O" + effLvl)
+                    emitTargetObjFromIrOptEx(llText, outObj, target, " -O" + effLvl, emitBc || strEndsWith(outObj, ".bc"))
                 }
             });
             if (!noCache) statCacheFlush();
@@ -5448,7 +5528,7 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
             let projCacheDir = genProjDepsDir(cacheDir, activeGenId());
             let projKey = strSlice(
                 fastHash128Hex(
-                    "proj-arc-v1|" + target + "|arch:" + arch + "|os:" + targetOs + "|ptr:8|fs:" + (if (isFreestandingMode()) "1" else "0")
+                    "proj-arc-v2|" + target + "|arch:" + arch + "|os:" + targetOs + "|ptr:8|fs:" + (if (isFreestandingMode()) "1" else "0")
                     + "|" + scriptCompilerFingerprint(rtArchive)
                     + "|" + ccFp
                     + "|cpu:" + resolveTargetCpuMode()
@@ -5463,7 +5543,7 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
                 0, 24
             );
             let projDepsPath = shardedPath(projCacheDir, projKey, "pa_" + projKey + ".deps");
-            let canSkipWhole = !noCache && match dumpCoreOpt { None -> true, Some(_) -> false } && fileExists(outArc) && verifyProjectDeps(projDepsPath, projKey, outArc);
+            let canSkipWhole = !noCache && match dumpCoreOpt { None -> true, Some(_) -> false } && fileExists(outArc) && verifyProjectDepsWithOutputs(projDepsPath, projKey, outArc, [outArc]);
             if (canSkipWhole) {
                 lazyTouchCacheFile(projDepsPath);
                 if (!noCache) statCacheFlush();
@@ -5485,8 +5565,13 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
                     )?;
                     if (!noCache && match dumpCoreOpt { None -> true, Some(_) -> false }) {
                         mkdirAll(projCacheDir)?;
-                        let _ = writeProjectDeps(projDepsPath, projKey, outArc, tc, Nil);
-                        ()
+                        match readFile(outArc) {
+                            Ok(arcBytes) -> {
+                                let _ = writeProjectDepsWithOutputs(projDepsPath, projKey, outArc, tc, Nil, [(outArc, fastHash128Hex(arcBytes))]);
+                                ()
+                            },
+                            Err(_) -> (),
+                        }
                     };
                     Ok(())
                 });
@@ -7227,7 +7312,8 @@ def runDriver(): Result Int String = {
         };
         initDriverState(opts, effOptLevel);
         let optFlag = " -O" + effOptLevel;
-        let cbs = makeCompileCallbacks(opts.optDebug, effOptLevel, opts.optSingleCgu, opts.optNoCache, opts.optEmitBc);
+        let hasExplicitOut = match opts.optOutPath { Some(_) -> true, None -> false };
+        let cbs = makeCompileCallbacks(opts.optDebug, effOptLevel, opts.optSingleCgu, opts.optNoCache, opts.optEmitBc, hasExplicitOut);
         if (opts.optEmitIr && opts.optEmitBc) {
             Err("cannot combine '--emit-llvm' with '--emit-bc'")
         } else if (opts.optEmitBc && (opts.optTarget == "wasm-gc" || opts.optTarget == "js" || opts.optTarget == "macos-app" || opts.optTarget == "ios-app" || opts.optTarget == "ios-sim-app")) {
@@ -7464,7 +7550,7 @@ def buildSingleFileCli(inputFile: String, opts: CliOpts, effOptLevel: String, op
                             lowered.lcProg, arch, targetOs, opts.optExports, opts.optNoMain, opts.optBootSym, opts.optDebug, cgOpts
                         );
                         if (isFreestandingMode()) validateFreestandingEmission()?;
-                        emitTargetObjFromIrOpt(llText, outOr(pathStem(inputFile) + ".bc"), opts.optTarget, optFlag)?;
+                        emitTargetObjFromIrOptEx(llText, outOr(pathStem(inputFile) + ".bc"), opts.optTarget, optFlag, true)?;
                         Ok(0)
                     } else {
                         let minOs = if (opts.optTarget == "ios" || opts.optTarget == "ios-sim") "16.0" else "14.0";

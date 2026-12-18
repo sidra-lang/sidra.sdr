@@ -335,8 +335,218 @@ P2=$!
 P3=$!
 (cd "$APP" && SIDRA_CACHE_DIR="$CONC_CACHE" "$SIDRA_BIN" check >/dev/null) &
 P4=$!
-wait "$P1" && wait "$P2" && wait "$P3" && wait "$P4"
+RC1=0; wait "$P1" || RC1=$?
+RC2=0; wait "$P2" || RC2=$?
+RC3=0; wait "$P3" || RC3=$?
+RC4=0; wait "$P4" || RC4=$?
+if [ "$RC1" -ne 0 ] || [ "$RC2" -ne 0 ] || [ "$RC3" -ne 0 ] || [ "$RC4" -ne 0 ]; then
+    echo "FAIL [w2b2_concurrent_cache]: parallel exit codes rc1=$RC1 rc2=$RC2 rc3=$RC3 rc4=$RC4" >&2
+    exit 1
+fi
 assert_eq "w2b2_concurrent_cache_run" "$EXPECTED_OUT" "$("$TMP_DIR/conc_nat$EXE_EXT")"
+if [ ! -s "$TMP_DIR/conc.mjs" ] || ! ls "$TMP_DIR/conc_bc"/*.bc >/dev/null 2>&1; then
+    echo "FAIL [w2b2_concurrent_cache_outputs]: missing concurrent js or bc artifacts" >&2
+    exit 1
+fi
+
+# ------------------------------------------------------------------------------
+# 4b. P1-1: Multi-CGU static archive demand-linking runs `extern init` via C host
+#     referencing ONLY `--export entry` (zero runtime globals, no manual __sidra_init)
+# ------------------------------------------------------------------------------
+CTOR_PROJ="$TMP_DIR/ctor_proj"
+mkdir -p "$CTOR_PROJ/src"
+cat > "$CTOR_PROJ/sidra.toml" << 'EOF'
+name = "ctorcheck"
+version = "0.0.1"
+entry = "src/main.sdr"
+EOF
+cat > "$CTOR_PROJ/src/main.sdr" << 'EOF'
+use other.f20
+extern "mark_ready" def markReady(): Void
+extern init(100) def initialize(): Void = markReady()
+pub def entry(x: Int): Int = f20(x)
+EOF
+echo 'pub def f0(x: Int): Int = x' > "$CTOR_PROJ/src/other.sdr"
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    prev=$((i - 1))
+    echo "pub def f${i}(x: Int): Int = { let a = cell 0; while (@a < 1) { a <- @a + 1 }; f${prev}(x) + @a }" >> "$CTOR_PROJ/src/other.sdr"
+done
+cat > "$CTOR_PROJ/host.c" << 'EOF'
+#include <stdio.h>
+#include <stdint.h>
+static int ready = 0;
+void mark_ready(void) { ready++; }
+extern int64_t entry(int64_t, void *);
+int main(void) { printf("%d %lld\n", ready, (long long)entry(22, NULL)); return 0; }
+EOF
+
+CTOR_CC_EXTRA=""
+case "$(uname -s)" in
+    Darwin) CTOR_CC_EXTRA="-pthread" ;;
+    Linux)  CTOR_CC_EXTRA="-pthread -lm" ;;
+    *)      CTOR_CC_EXTRA="-lws2_32 -lbcrypt -ladvapi32" ;;
+esac
+for mode in dev release; do
+    CTOR_ARC="$TMP_DIR/ctor_${mode}.a"
+    CTOR_BIN="$TMP_DIR/ctor_${mode}$EXE_EXT"
+    (cd "$CTOR_PROJ" && SIDRA_CACHE_DIR="$CACHE" "$SIDRA_BIN" build --no-main --export entry --"$mode" --runtime "$SIDRA_RUNTIME" -o "$CTOR_ARC")
+    ${CC:-clang} "$CTOR_PROJ/host.c" "$CTOR_ARC" $CTOR_CC_EXTRA -o "$CTOR_BIN"
+    assert_eq "w2b2_p1_1_archive_ctor_${mode}" "1 42" "$("$CTOR_BIN")"
+done
+
+# ------------------------------------------------------------------------------
+# 4c. P1-2: In-place `--emit-bc` dir reuse prunes stale shards, preserves user files,
+#     links cleanly after module deletion, and preserves valid outputs on failed build
+# ------------------------------------------------------------------------------
+BC_REUSE_APP="$TMP_DIR/bc_reuse_app"
+BC_REUSE_OUT="$TMP_DIR/bc_reuse_out"
+cp -R "$APP" "$BC_REUSE_APP"
+mkdir -p "$BC_REUSE_OUT"
+printf 'keep-me\n' > "$BC_REUSE_OUT/user_note.txt"
+printf 'not-compiler-bc\n' > "$BC_REUSE_OUT/user_extra.bc"
+
+(cd "$BC_REUSE_APP" && SIDRA_CACHE_DIR="$CACHE" "$SIDRA_BIN" build --emit-bc --dev -o "$BC_REUSE_OUT")
+# Repeat warm rebuild in-place and ensure zero leftover .tmp.* staging files
+(cd "$BC_REUSE_APP" && SIDRA_CACHE_DIR="$CACHE" "$SIDRA_BIN" build --emit-bc --dev -o "$BC_REUSE_OUT")
+if ls "$BC_REUSE_OUT"/*.tmp.* >/dev/null 2>&1; then
+    echo "FAIL [w2b2_p1_2_tmp_leak]: leftover .tmp.* files after warm --emit-bc rebuild" >&2
+    ls -la "$BC_REUSE_OUT" >&2
+    exit 1
+fi
+BC_CNT_1="$(ls "$BC_REUSE_OUT"/*.bc | wc -l | tr -d ' ')"
+
+# Remove m0 import & call -> CGU count drops and shard indices shift
+"$PYTHON" - "$BC_REUSE_APP/src/main.sdr" << 'PYEOF'
+import sys
+p = sys.argv[1]
+s = open(p, "r", encoding="utf-8").read()
+s = s.replace("use m0.compute_0\n", "").replace("compute_0(k) + ", "")
+open(p, "w", encoding="utf-8").write(s)
+PYEOF
+(cd "$BC_REUSE_APP" && SIDRA_CACHE_DIR="$CACHE" "$SIDRA_BIN" build --emit-bc --dev -o "$BC_REUSE_OUT")
+if ls "$BC_REUSE_OUT"/*.tmp.* >/dev/null 2>&1; then
+    echo "FAIL [w2b2_p1_2_tmp_leak_edit]: leftover .tmp.* files after edited --emit-bc rebuild" >&2
+    ls -la "$BC_REUSE_OUT" >&2
+    exit 1
+fi
+BC_CNT_2="$(ls "$BC_REUSE_OUT"/*.bc | wc -l | tr -d ' ')"
+if [ "$BC_CNT_2" -ge "$BC_CNT_1" ]; then
+    echo "FAIL [w2b2_p1_2_bc_prune]: expected shard count to decrease after deleting m0 ($BC_CNT_1 -> $BC_CNT_2)" >&2
+    exit 1
+fi
+if [ ! -f "$BC_REUSE_OUT/user_note.txt" ] || [ ! -f "$BC_REUSE_OUT/user_extra.bc" ]; then
+    echo "FAIL [w2b2_p1_2_user_files]: unrelated user files in --emit-bc dir were deleted" >&2
+    exit 1
+fi
+# Link ALL compiler-emitted `.bc` shards (excluding user_extra.bc) and verify clean link + run
+BC_LINK_LIST="$(ls "$BC_REUSE_OUT"/[0-9]*_*.bc)"
+BC_CLANG="clang"
+if ! command -v clang >/dev/null 2>&1; then BC_CLANG="${CC:-clang}"; fi
+$BC_CLANG -Wno-override-module $BC_LINK_LIST "$SIDRA_RUNTIME" $CTOR_CC_EXTRA -o "$TMP_DIR/bc_reused_bin$EXE_EXT"
+BC_REUSED_RUN="$("$TMP_DIR/bc_reused_bin$EXE_EXT")"
+echo "$BC_REUSED_RUN" | grep -q '^W2B2:[0-9]*:13$' || {
+    echo "FAIL [w2b2_p1_2_reused_link_run]: unexpected output '$BC_REUSED_RUN'" >&2
+    exit 1
+}
+# Failed rebuild must leave previously emitted `.bc` shards intact
+printf '\nthis is invalid sidra syntax @@@\n' >> "$BC_REUSE_APP/src/main.sdr"
+set +e
+(cd "$BC_REUSE_APP" && SIDRA_CACHE_DIR="$CACHE" "$SIDRA_BIN" build --emit-bc --dev -o "$BC_REUSE_OUT" >/dev/null 2>&1)
+BC_FAIL_RC=$?
+set -e
+if [ "$BC_FAIL_RC" -eq 0 ]; then
+    echo "FAIL [w2b2_p1_2_fail_rc]: broken source unexpectedly succeeded" >&2
+    exit 1
+fi
+BC_CNT_AFTER_FAIL="$(ls "$BC_REUSE_OUT"/*.bc | wc -l | tr -d ' ')"
+assert_eq "w2b2_p1_2_preserve_on_fail" "$BC_CNT_2" "$BC_CNT_AFTER_FAIL"
+echo "PASS [w2b2_p1_2_bc_dir_reuse]: stale shards pruned ($BC_CNT_1->$BC_CNT_2), user files preserved, linked cleanly ($BC_REUSED_RUN)"
+PASS=$((PASS + 1))
+
+# ------------------------------------------------------------------------------
+# 4d. P1-3: `--emit-bc --single-cgu` emits true LLVM bitcode for any `-o` name
+#     (no suffix, `.bc`, `.o`) in BOTH project and standalone `--no-project` modes
+# ------------------------------------------------------------------------------
+SINGLE_BC_PROJ="$TMP_DIR/single_bc_proj"
+mkdir -p "$SINGLE_BC_PROJ/src"
+cat > "$SINGLE_BC_PROJ/sidra.toml" << 'EOF'
+name = "smallbc"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+echo 'def main(): Void = printLn("ok")' > "$SINGLE_BC_PROJ/src/main.sdr"
+
+for mode in project standalone; do
+    for suffix in none bc o; do
+        sdir="$TMP_DIR/sbc_${mode}_${suffix}"
+        mkdir -p "$sdir"
+        sout="$sdir/test"
+        if [ "$suffix" != "none" ]; then sout="${sout}.${suffix}"; fi
+        if [ "$mode" = "project" ]; then
+            (cd "$SINGLE_BC_PROJ" && SIDRA_CACHE_DIR="$CACHE" "$SIDRA_BIN" build --emit-bc --single-cgu -o "$sout")
+        else
+            (cd "$SINGLE_BC_PROJ" && SIDRA_CACHE_DIR="$CACHE" "$SIDRA_BIN" build --no-project --emit-bc --single-cgu -o "$sout" src/main.sdr)
+        fi
+        "$PYTHON" - "$sout" "$mode-$suffix" << 'PYEOF'
+import os, sys
+p, lbl = sys.argv[1:3]
+assert os.path.isfile(p), f"{lbl}: expected output file at exact path '{p}'"
+data = open(p, "rb").read(4)
+assert data in (b"BC\xc0\xde", b"\xde\xc0\x17\x0b"), f"{lbl}: '{p}' is not LLVM bitcode (magic={data!r})"
+PYEOF
+    done
+done
+echo "PASS [w2b2_p1_3_single_cgu_bc]: project & standalone --emit-bc --single-cgu emit bitcode for test/test.bc/test.o"
+PASS=$((PASS + 1))
+
+# ------------------------------------------------------------------------------
+# 4e. P1-4: Archive project cache verifies archive content hash (immune to
+#     same-size, same-mtime archive swap across different `--export` sets)
+# ------------------------------------------------------------------------------
+ARC_SWAP="$TMP_DIR/arc_swap_proj"
+mkdir -p "$ARC_SWAP/src"
+cat > "$ARC_SWAP/sidra.toml" << 'EOF'
+name = "archive_swap"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$ARC_SWAP/src/main.sdr" << 'EOF'
+pub def red(x: Int): Int = x + 1
+pub def blu(x: Int): Int = x + 2
+EOF
+(cd "$ARC_SWAP" && SIDRA_CACHE_DIR="$CACHE" "$SIDRA_BIN" build --dev --no-main --export red --runtime "$SIDRA_RUNTIME" -o "$ARC_SWAP/lib.a")
+cp -p "$ARC_SWAP/lib.a" "$ARC_SWAP/red.a"
+(cd "$ARC_SWAP" && SIDRA_CACHE_DIR="$CACHE" "$SIDRA_BIN" build --dev --no-main --export blu --runtime "$SIDRA_RUNTIME" -o "$ARC_SWAP/lib.a")
+# Force lib.a (currently `blu`) to have the exact same mtime as `red.a`
+"$PYTHON" - "$ARC_SWAP/red.a" "$ARC_SWAP/lib.a" << 'PYEOF'
+import os, sys
+a, b = sys.argv[1:3]
+sa = os.stat(a)
+os.utime(b, ns=(sa.st_atime_ns, sa.st_mtime_ns))
+PYEOF
+# Requesting `--export red` MUST detect content mismatch and rebuild `red`, never returning stale `blu`!
+(cd "$ARC_SWAP" && SIDRA_CACHE_DIR="$CACHE" "$SIDRA_BIN" build --dev --no-main --export red --runtime "$SIDRA_RUNTIME" -o "$ARC_SWAP/lib.a")
+cat > "$ARC_SWAP/check_red.c" << 'EOF'
+#include <stdio.h>
+#include <stdint.h>
+extern int64_t red(int64_t, void *);
+int main(void) { printf("%lld\n", (long long)red(40, NULL)); return 0; }
+EOF
+${CC:-clang} "$ARC_SWAP/check_red.c" "$ARC_SWAP/lib.a" $CTOR_CC_EXTRA -o "$ARC_SWAP/check_red$EXE_EXT"
+assert_eq "w2b2_p1_4_archive_swap_run" "41" "$("$ARC_SWAP/check_red$EXE_EXT")"
+if [ "${IS_WIN:-0}" = "0" ]; then
+    ARC_SYMS="$(nm "$ARC_SWAP/lib.a" 2>/dev/null | awk '{s=$NF; sub(/^_/, "", s); print s}')"
+    if ! printf '%s\n' "$ARC_SYMS" | grep -q '^red$'; then
+        echo "FAIL [w2b2_p1_4_archive_swap]: expected 'red' export after same-mtime swap, got stale archive" >&2
+        exit 1
+    fi
+    if printf '%s\n' "$ARC_SYMS" | grep -q '^blu$'; then
+        echo "FAIL [w2b2_p1_4_archive_swap]: stale 'blu' export leaked after requesting 'red'" >&2
+        exit 1
+    fi
+fi
+echo "PASS [w2b2_p1_4_archive_content_hash]: archive cache detects same-size same-mtime content swap cleanly"
+PASS=$((PASS + 1))
 
 # ------------------------------------------------------------------------------
 # 5. Declaration/field order independence & long-symbol compression (`__sdr_fh_`)
