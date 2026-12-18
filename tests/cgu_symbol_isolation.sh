@@ -650,6 +650,10 @@ def stores_in(name):
     assert body, name
     return [stores[k] for k in re.findall(r'call void@(\.f[A-Z]\w*)\(', body[1])]
 left, right = stores_in("left.left"), stores_in("right.right")
+# The first and subsequent uses must have the same spelling, so a function
+# emitted early can still deduplicate with an equivalent later definition.
+assert len(left) == 3 and len(set(left)) == 1, left
+assert len(right) == 6 and len(set(right)) == 2, right
 assert any("store ptr" in s and "!invariant.group" not in s for s in left)
 assert any("store i64" in s and "!invariant.group" in s for s in right)
 assert any("store ptr" in s and "!invariant.group" not in s for s in right)
