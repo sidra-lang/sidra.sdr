@@ -937,4 +937,296 @@ assert_check_ok "t08e_check_nested_mixed" "$TMP_DIR/t02_nested_mixed.sdr"
 assert_check_ok "t08e_check_heap_ev_gc" "$TMP_DIR/t03_heap_ev_and_gc.sdr"
 assert_check_ok "t08e_check_mn_fiber" "$TMP_DIR/t04_l3_in_mn_fiber.sdr"
 
+# ============================================================================
+# 9. R1 Regression Suite: ScopedPtrArray Migration, Lazy Stack-Size Race,
+#    Dropped ScopedPtrArray Cleanup, Implicit AcL1/Guard Abort Defer, and
+#    Option A `$ev$heap$` Inside Direct-Call Arguments
+# ============================================================================
+
+# 9a. Cross-worker ScopedPtrArray migration across sdr_eff_suspend / resume
+cat > "$TMP_DIR/t09a_scoped_ptr_migration.sdr" << 'EOF'
+use std.conc.{Fiber, fiberSpawn, fiberAwait, fiberYield}
+use std.option.{Option, Some, None}
+use std.str.intToStr
+use std.vec.{Vec, vecNew, vecPush, vecGet, vecLen}
+
+extern "gc_collect_major" def gcCollectMajor(): Void
+extern "sdr_fiber_current_worker_id" def curWorkerId(): Int32
+
+effect Yield { def yield(x: Int): Int }
+
+def workScoped(id: Int): Int / Yield = {
+    let arr = arrayNew(8, "init-" + intToStr(id));
+    arraySet(arr, 0, "a-" + intToStr(id));
+    arraySet(arr, 1, "b-" + intToStr(id));
+    let y = Yield.yield(strLen(arrayGet(arr, 0)));
+    y + strLen(arrayGet(arr, 1))
+}
+
+def runFiber(id: Int): Int = {
+    let w0 = curWorkerId();
+    match {
+        let v = workScoped(id);
+        gcCollectMajor();
+        v
+    } {
+        v -> v,
+        effect Yield.yield(n), k -> {
+            let tries = cell 0;
+            while (@tries < 200 && curWorkerId() == w0) {
+                fiberYield();
+                tries <- @tries + 1
+            };
+            resume(k, n + 10)
+        },
+    }
+}
+
+def main(): Void = {
+    let hs: Vec (Fiber Int) = vecNew();
+    let i = cell 0;
+    while (@i < 16) {
+        let id = @i;
+        vecPush(hs, fiberSpawn(() -> runFiber(id)));
+        i <- id + 1
+    };
+    let sum = cell 0;
+    let j = cell 0;
+    while (@j < vecLen(hs)) {
+        match vecGet(hs, @j) {
+            Some(h) -> sum <- @sum + fiberAwait(h),
+            None -> (),
+        };
+        j <- @j + 1
+    };
+    printLn("SUM=" + intToStr(@sum))
+}
+EOF
+run_native_evac_gc "t09a_scoped_ptr_migration" "$TMP_DIR/t09a_scoped_ptr_migration.sdr" "SUM=268" "SIDRA_FIBER_THREADS=4"
+
+# 9b. Concurrent OS threads entering Layer 3 without prior fiberSpawn
+cat > "$TMP_DIR/t09b_os_thread_lazy_stack.sdr" << 'EOF'
+use std.conc.{Task, spawn, await}
+use std.option.{Some, None}
+use std.str.intToStr
+use std.vec.{Vec, vecNew, vecPush, vecGet, vecLen}
+
+effect Step { def step(x: Int): Int }
+
+def runOnOsThread(id: Int): Int =
+    match {
+        let a = Step.step(id);
+        let b = Step.step(a + 1);
+        a + b
+    } {
+        v -> v,
+        effect Step.step(x), k -> resume(k, x * 2),
+    }
+
+def main(): Void = {
+    let ts: Vec (Task Int) = vecNew();
+    let i = cell 0;
+    while (@i < 8) {
+        let id = @i + 1;
+        vecPush(ts, spawn(() -> runOnOsThread(id)));
+        i <- id
+    };
+    let sum = cell 0;
+    let j = cell 0;
+    while (@j < vecLen(ts)) {
+        match vecGet(ts, @j) {
+            Some(t) -> sum <- @sum + await(t),
+            None -> (),
+        };
+        j <- @j + 1
+    };
+    printLn("OS_SUM=" + intToStr(@sum))
+}
+EOF
+run_native_evac_gc "t09b_os_thread_lazy_stack" "$TMP_DIR/t09b_os_thread_lazy_stack.sdr" "OS_SUM=232"
+
+# 9c. Dropped continuations holding 1 MiB ScopedPtrArray free slabs without leaking
+cat > "$TMP_DIR/t09c_dropped_scoped_no_leak.sdr" << 'EOF'
+use std.str.intToStr
+extern "gc_collect_major" def gcCollectMajor(): Void
+effect Yield { def yield(x: Int): Int }
+
+def allocBigScopedAndSuspend(id: Int): Int / Yield = {
+    let arr = arrayNew(131072, "s");
+    let y = Yield.yield(id);
+    y + strLen(arrayGet(arr, 0))
+}
+
+def main(): Void = {
+    let sum = cell 0;
+    let i = cell 0;
+    while (@i < 200) {
+        let cur = @i;
+        let v = match {
+            allocBigScopedAndSuspend(cur)
+        } {
+            v -> v,
+            effect Yield.yield(n), _k -> n,
+        };
+        sum <- @sum + v;
+        if (cur % 10 == 9) gcCollectMajor();
+        i <- cur + 1
+    };
+    gcCollectMajor();
+    printLn("LEAK_TEST_SUM=" + intToStr(@sum))
+}
+EOF
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$TMP_DIR/t09c_dropped_scoped_no_leak.sdr" -o "$TMP_DIR/t09c$EXE_EXT"
+t09c_out="$("$PYTHON" - "$TMP_DIR/t09c$EXE_EXT" << 'PYEOF'
+import subprocess, sys
+p = subprocess.run([sys.argv[1]], capture_output=True, text=True, check=True)
+if sys.platform != "win32":
+    import resource
+    ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+    # Darwin reports ru_maxrss in bytes, Linux reports KiB
+    rss_bytes = ru.ru_maxrss if sys.platform == "darwin" else ru.ru_maxrss * 1024
+    if rss_bytes > 100 * 1024 * 1024:
+        raise SystemExit(f"RSS too high (ScopedPtrArray leaked): {rss_bytes} bytes")
+print(p.stdout.strip())
+PYEOF
+)"
+assert_eq "t09c_dropped_scoped_no_leak" "LEAK_TEST_SUM=19900" "$t09c_out"
+
+# 9d. Implicit AcL1 arm & implicit arm guard aborting to outer Fail still unwind scrutinee defers
+cat > "$TMP_DIR/t09d_implicit_abort_defer.sdr" << 'EOF'
+use std.str.{intToStr, strJoin}
+use std.vec.{Vec, vecNew, vecPush, vecToList}
+
+effect Fail { def fail(msg: String): Never }
+effect Op { def op(x: Int): Int }
+
+def testAcL1ArmOuterAbort(): String = {
+    let logs: Vec String = vecNew();
+    let r = match {
+        match {
+            defer { vecPush(logs, "scrut_defer") };
+            let v = Op.op(1);
+            vecPush(logs, "after_op");
+            v
+        } {
+            v -> v,
+            effect Op.op(x), k if (x == 0) -> resume(k, 100),
+            effect Op.op(_) -> resume(Fail.fail("boom")),
+        }
+    } {
+        v -> "ok:" + intToStr(v),
+        effect Fail.fail(m) -> "fail:" + m,
+    };
+    r + "|" + strJoin(vecToList(logs), ",")
+}
+
+def testImplicitOnlyGuardAbort(): String = {
+    let logs: Vec String = vecNew();
+    let r = match {
+        match {
+            defer { vecPush(logs, "scrut_defer_guard") };
+            Op.op(5)
+        } {
+            v -> v,
+            effect Op.op(x) if (if (x == 5) Fail.fail("guard_boom") else false) -> resume(x) + 1,
+            effect Op.op(x) -> resume(x) + 2,
+        }
+    } {
+        v -> "ok:" + intToStr(v),
+        effect Fail.fail(m) -> "fail:" + m,
+    };
+    r + "|" + strJoin(vecToList(logs), ",")
+}
+
+def testMixedExplicitKImplicitGuardAbort(): String = {
+    let logs: Vec String = vecNew();
+    let r = match {
+        match {
+            defer { vecPush(logs, "scrut_defer_mixed") };
+            Op.op(5)
+        } {
+            v -> v,
+            effect Op.op(x), k if (x == 0) -> resume(k, 100),
+            effect Op.op(x) if (if (x == 5) Fail.fail("mixed_guard_boom") else false) -> resume(x),
+            effect Op.op(x) -> resume(x) + 2,
+        }
+    } {
+        v -> "ok:" + intToStr(v),
+        effect Fail.fail(m) -> "fail:" + m,
+    };
+    r + "|" + strJoin(vecToList(logs), ",")
+}
+
+def main(): Void = {
+    printLn("T1=" + testAcL1ArmOuterAbort());
+    printLn("T2=" + testImplicitOnlyGuardAbort());
+    printLn("T3=" + testMixedExplicitKImplicitGuardAbort())
+}
+EOF
+EXPECTED_T09D="T1=fail:boom|scrut_defer
+T2=fail:guard_boom|scrut_defer_guard
+T3=fail:mixed_guard_boom|scrut_defer_mixed"
+run_native_3_modes "t09d_implicit_abort_defer" "$TMP_DIR/t09d_implicit_abort_defer.sdr" "$EXPECTED_T09D"
+
+# 9e. Option A `$ev$heap$` promoted even when Layer 3 handler is nested inside TmApplyDir arguments
+cat > "$TMP_DIR/t09e_ev_heap_dir_arg.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+
+effect Reader {
+    def ask(): Int,
+    def ask2(): Int,
+}
+effect Yield { def yield(x: Int): Int }
+
+def idInt(x: Int): Int = x
+def readTwice(): Int / Reader = Reader.ask() + Reader.ask2()
+
+def captureWith2OpReader(saved: Cell (Option (Resume Int Int Reader)), baseVal: Int): Int = {
+    let c1 = cell baseVal;
+    let c2 = cell (baseVal + 1);
+    match {
+        idInt(match {
+            let y = Yield.yield(10);
+            y + readTwice()
+        } {
+            v -> v,
+            effect Yield.yield(_), k -> {
+                saved <- Some(k);
+                0
+            },
+        })
+    } {
+        effect Reader.ask() -> resume(@c1),
+        effect Reader.ask2() -> resume(@c2),
+    }
+}
+
+def main(): Void = {
+    let saved: Cell (Option (Resume Int Int Reader)) = cell None;
+    let _ = captureWith2OpReader(saved, 40);
+    let res = match @saved {
+        Some(k) -> match resume(k, 5) {
+            effect Reader.ask() -> resume(999),
+            effect Reader.ask2() -> resume(999),
+        },
+        None -> -1,
+    };
+    printLn("RES=" + intToStr(res))
+}
+EOF
+"$ABS_SIDRA_BIN" build --no-project --no-cache -e -O0 "$TMP_DIR/t09e_ev_heap_dir_arg.sdr" -o "$TMP_DIR/t09e.ll"
+"$PYTHON" - "$TMP_DIR/t09e.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"define internal .*@__sdr_fn_captureWith2OpReader\(.*?\n(.*?\n)\}", ir, re.S)
+assert m, "missing captureWith2OpReader in IR"
+body = m.group(1)
+assert "alloca { ptr," not in body, "Reader handler closures were stack-allocated instead of $ev$heap$!"
+assert body.count("@__sdr_tlab_alloc_masked") >= 2, "expected heap-allocated $ev$heap$ handler closures"
+PYEOF
+echo "PASS [t09e_ev_heap_dir_arg_ir]"
+PASS=$((PASS + 1))
+run_native_evac_gc "t09e_ev_heap_dir_arg" "$TMP_DIR/t09e_ev_heap_dir_arg.sdr" "RES=86"
+
 echo "PASS [effects_pr3]: all $PASS algebraic effects PR 3 checks passed!"

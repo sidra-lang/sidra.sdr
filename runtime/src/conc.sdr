@@ -3813,6 +3813,16 @@ def fiberResolveStackSize(): Int = {
     envKb * 1024
 }
 
+def fiberEnsureStackSizeBytes(): Int = {
+    let want0 = __rtAtomicLoad(gFiberStackSizeBytes(), ordAcquire());
+    if (want0 > 0) want0
+    else {
+        let resolved = fiberResolveStackSize();
+        __rtAtomicStore(gFiberStackSizeBytes(), resolved, ordRelease());
+        resolved
+    }
+}
+
 def fiberStackAcquire(
     outBase: Cell (Option Ptr),
     outUsableLo: Cell Int,
@@ -3834,14 +3844,7 @@ def fiberStackAcquire(
         },
         None -> {
             c_mutex_unlock(muFiberStackPool());
-            let want0 = @gFiberStackSizeBytes();
-            let want =
-                if (want0 > 0) want0
-                else {
-                    let resolved = fiberResolveStackSize();
-                    gFiberStackSizeBytes() <- resolved;
-                    resolved
-                };
+            let want = fiberEnsureStackSizeBytes();
             let totalOut: Cell Int = __rtAlloca();
             let usableOut: Cell (Option Ptr) = __rtAlloca();
             totalOut <- 0;
@@ -3869,6 +3872,9 @@ def fiberStackRelease(baseOpt: Option Ptr, usableLo: Int, top: Int, total: Int):
     match baseOpt {
         None -> (),
         Some(base) -> {
+            if (top > usableLo) {
+                c_os_stack_unpoison(__rtIntToPtr(usableLo), top - usableLo)
+            };
             let lim = if (c_os_sanitizer_active() != 0i32) fiberStackPoolSanLimit() else fiberStackPoolLimit();
             c_mutex_lock(muFiberStackPool());
             let keep = @gFiberStackPoolCount() < lim;
@@ -5210,12 +5216,19 @@ pub extern "sdr_fiber_io_wait_seq" def rt_sdr_fiber_io_wait_seq(
 
 // ---- Core Context Switching & Scheduler Loop ----
 
+def relinkScopedPtrHead(tm: Cell GcThread): Void =
+    match @tm.scoped_ptr_arrays {
+        Some(h) -> { h.link <- tm.scoped_ptr_arrays },
+        None -> (),
+    }
+
 def fiberSwitchIn(w: Cell FiberWorker, f: Cell SdrFiber): Void = {
     match c_os_tls_get_thread() {
         Some(thr) -> {
             let tm = threadMeta(thr);
             tm.root_start <- @f.stack_top - wordSize();
             tm.scoped_ptr_arrays <- @f.scoped_ptr_arrays;
+            relinkScopedPtrHead(tm);
             tm.scoped_ptr_bytes <- @f.scoped_ptr_bytes;
             tm.scanned_regions <- @f.scanned_regions;
             tm.scanned_region_slabs <- @f.scanned_region_slabs;
@@ -5861,7 +5874,7 @@ def fiberSchedInitOnce(): Void = {
     concEnsureGcHooksRegistered();
     let nW32 = fiberResolveWorkerCount();
     let nW = i32ToInt(nW32);
-    gFiberStackSizeBytes() <- fiberResolveStackSize();
+    let _ = fiberEnsureStackSizeBytes();
     match c_mono_cond_new() {
         Some(cv) -> gFiberWorkCv() <- Some(cv),
         None -> fatalMsg("Failed to initialize Sidra fiber scheduler condvar\n"),
@@ -8076,7 +8089,59 @@ def effFreeSavedBlocks(headOpt: Option (Cell HostSavedBlock)): Void = {
     }
 }
 
+def effFreeScopedPtrArrays(headOpt: Option (Cell ScopedPtrArray)): Void = {
+    let cur: Cell (Option (Cell ScopedPtrArray)) = cell headOpt;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Some(arr) -> {
+                let nxt = @arr.next;
+                c_free(Some(__rtCellToPtr(arr)));
+                cur <- nxt
+            },
+            None -> { done <- true },
+        }
+    }
+}
+
+def effFreeScannedRegionSlabs(headOpt: Option (Cell ScannedRegion)): Void = {
+    let curReg: Cell (Option (Cell ScannedRegion)) = cell headOpt;
+    let doneReg = cell false;
+    while (!@doneReg) {
+        match @curReg {
+            Some(reg) -> {
+                let nextReg = @reg.next;
+                let curSlab: Cell (Option (Cell ScannedRegionSlab)) = cell @reg.head;
+                let doneSlab = cell false;
+                while (!@doneSlab) {
+                    match @curSlab {
+                        Some(slab) -> {
+                            let nextSlab = @slab.next;
+                            c_free(Some(__rtCellToPtr(slab)));
+                            curSlab <- nextSlab
+                        },
+                        None -> { doneSlab <- true },
+                    }
+                };
+                reg.head <- None;
+                reg.tail <- None;
+                reg.slab_count <- 0;
+                curReg <- nextReg
+            },
+            None -> { doneReg <- true },
+        }
+    }
+}
+
 def effSegFreeResources(seg: Cell SdrEffSeg): Void = {
+    let sc = @seg.scoped_ptr_arrays;
+    seg.scoped_ptr_arrays <- None;
+    seg.scoped_ptr_bytes <- 0;
+    effFreeScopedPtrArrays(sc);
+    let sr = @seg.scanned_regions;
+    seg.scanned_regions <- None;
+    seg.scanned_region_slabs <- 0;
+    effFreeScannedRegionSlabs(sr);
     let sb = @seg.saved_blocks;
     seg.saved_blocks <- None;
     effFreeSavedBlocks(sb);
@@ -8282,6 +8347,7 @@ def effRestoreSegToThreadMeta(seg: Cell SdrEffSeg): Void = {
             let tm = threadMeta(thr);
             tm.root_start <- @seg.stack_top - wordSize();
             tm.scoped_ptr_arrays <- @seg.scoped_ptr_arrays;
+            relinkScopedPtrHead(tm);
             tm.scoped_ptr_bytes <- @seg.scoped_ptr_bytes;
             tm.scanned_regions <- @seg.scanned_regions;
             tm.scanned_region_slabs <- @seg.scanned_region_slabs;
@@ -8312,6 +8378,7 @@ def effRestoreCallerToThreadMeta(bottom: Cell SdrEffSeg): Void = {
             let tm = threadMeta(thr);
             tm.root_start <- @bottom.caller_root_start;
             tm.scoped_ptr_arrays <- @bottom.caller_scoped_ptr_arrays;
+            relinkScopedPtrHead(tm);
             tm.scoped_ptr_bytes <- @bottom.caller_scoped_ptr_bytes;
             tm.scanned_regions <- @bottom.caller_scanned_regions;
             tm.scanned_region_slabs <- @bottom.caller_scanned_region_slabs;
