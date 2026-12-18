@@ -37443,6 +37443,10 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/auto_concept_step2.sh --part 3
 PASS=$((PASS + 1))
 
+# 1323. Frontend constraint-depth decoupling (S-1), operator-concept SSOT (D-2) & bound-map helpers
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/frontend_depth_op_ssot.sh
+PASS=$((PASS + 1))
+
 # 133. Algebraic Effects PR 1a (frontend syntax, effect inference, Wave-0, .sdri v10, fmt/doc)
 SIDRA_BIN="$SIDRA_BIN" sh tests/effects_pr1a.sh
 PASS=$((PASS + 1))
