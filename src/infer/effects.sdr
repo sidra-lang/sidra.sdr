@@ -15,14 +15,14 @@ use std.str.{intToStr, strStartsWith}
 use ast.{
     Span,
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
-    tyEffEmpty, mkEffCons, isEffEmptyType, isEffVarName, freshSlotName,
+    tyEffEmpty, mkEffCons, isEffEmptyType, isModeVarName, isEffVarName, freshSlotName, mkOpaqueCapType,
     composeTypes, ftvOrdered, listContainsStr, addUniqueStr, typesEqual,
     prettySymbolName, prettyType, formatEffRowBody,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
-    schemeBody,
-    VarDecl, Pattern, MatchArm, EffectArm, EffectOpDecl,
+    ConstraintSpec, schemeBody, schemeTypeParams, schemeConstraints,
+    VarDecl, Pattern, MatchArm, EffectArm, EffectOpDecl, FieldDecl, VariantBody, VarUnit, VarTuple, VarStruct, VariantDef, MethodDecl, MethodImpl,
     Form, Expr, ExVar, ExApply, ExAbs, ExLet, ExFor, ExMatch, ExHandle, ExContract,
-    Item, ItEffect, Def,
+    Item, ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance, ItEffect, Def,
     patBoundNames, patBindsName, eachChild, anyChild
 }
 use diag.{formatSpanDiag, formatSpanDiagHint}
@@ -30,10 +30,10 @@ use infer.unify.{
     Kind, KStar, KEff, buildArrowKind,
     EffectOpInfo, EffectInfo, EffConstraint, EffSub, EffSubMinus,
     InferCtx, TypeEnv, TySubst, WantedConstraint,
-    ctxHasEffects, ctxGetEffect, freshVar, freshEffVar,
+    ctxHasEffects, ctxGetEffect, freshVar, freshEffVar, isStrictStdlibSpan,
     zonkType, applyExplicitSubst, applyExplicitSubstList,
     unifyTypes, unifyTypeLists, unrollEffRowWithOrigin, flowTypesWithOrigin, flowEff, EoNone,
-    expandType, checkTypeKindStar, checkTypeKindEff,
+    expandPolySchemeWithRetCaps, modeVarNameOpt, checkTypeKindStar, checkTypeKindEff,
     unrollTyComp, adtParamIsEff,
     envExtendAt, envExtendManyAt, typeErr
 }
@@ -161,6 +161,29 @@ pub def collectEffPosVarsInScheme(
 // Pass 2.5: Effect Declaration Registration
 // ============================================================================
 
+def collectCapMapFromConstraints(cs: List ConstraintSpec, capMap: Map String (List String)): Void =
+    forEach(cs, (c: ConstraintSpec) -> match c.typeArgs {
+        Cons(ta, Nil) -> match modeVarNameOpt(ta) {
+            Some(mv) -> {
+                let prev = match mapGet(capMap, mv) { Some(xs) -> xs, None -> Nil };
+                mapInsert(capMap, mv, addUniqueStr(prev, c.conceptName))
+            },
+            None -> (),
+        },
+        _ -> (),
+    })
+
+def sealEffectOpModesInType(capMap: Map String (List String), ty: Type): Type = {
+    let sub: Map String Type = mapNew();
+    forEach(ftvOrdered(ty), fv ->
+        if (isModeVarName(fv)) {
+            let cs = match mapGet(capMap, fv) { Some(xs) -> xs, None -> Nil };
+            mapInsert(sub, fv, mkOpaqueCapType(cs))
+        }
+    );
+    applyExplicitSubst(ty, sub)
+}
+
 pub def inferPass2bEffects(
     ctx: InferCtx,
     baseMap: Map String Scheme,
@@ -183,41 +206,66 @@ pub def inferPass2bEffects(
                         Err(formatSpanDiag("effect", op.eopPos, "duplicate operation '" + op.eopName + "' in effect '" + prettySymbolName(d.ident) + "'"))
                     } else {
                         mapInsert(seenOps, op.eopName, true);
-                        let expParamTys = tryMap(op.eopParams, (vd: VarDecl) -> {
-                            let rawTy = schemeBody(vd.vscm);
-                            let expTy = expandType(ctx, rawTy, op.eopPos)?;
+                        let rawParamTys = listMap(op.eopParams, (vd: VarDecl) -> schemeBody(vd.vscm));
+                        let modeVar = ".$m_eop";
+                        let rawFnTy = TyArr(TyVar(modeVar), effAtom, rawParamTys, op.eopRetTy);
+                        let rawScm = ScmPoly(Cons(modeVar, tparams), rawFnTy);
+                        // Use `expandPolySchemeWithRetCaps` so arrow capability constraints
+                        // (e.g. `->[Send]` on `Conc.spawn`) are preserved as `ScmPolyConstrained`
+                        // constraints at call sites and sealed via `$Cap:Send` inside handler arms.
+                        let (expScm0, posCaps) = expandPolySchemeWithRetCaps(ctx, rawScm, op.eopPos)?;
+                        let (expParamTys0, expRetTy0) = match schemeBody(expScm0) {
+                            TyArr(_, _, ps, r) -> (ps, r),
+                            _ -> (Nil, TyVoid),
+                        };
+                        tryForEach(expParamTys0, expTy -> {
                             checkTypeKindStar(ctx, expTy, tvKinds, op.eopPos)?;
                             tryForEach(ftvOrdered(expTy), fv ->
                                 if (listContainsStr(tparams, fv) || strStartsWith(fv, ".")) Ok(())
                                 else Err(formatSpanDiag("effect", op.eopPos, "unbound type variable '" + fv + "' in operation '" + op.eopName + "' (effect operations must be rank-1 over effect parameters)"))
-                            )?;
-                            Ok(expTy)
+                            )
                         })?;
-                        let expRetTy = expandType(ctx, op.eopRetTy, op.eopPos)?;
-                        checkTypeKindStar(ctx, expRetTy, tvKinds, op.eopPos)?;
-                        tryForEach(ftvOrdered(expRetTy), fv ->
+                        checkTypeKindStar(ctx, expRetTy0, tvKinds, op.eopPos)?;
+                        tryForEach(ftvOrdered(expRetTy0), fv ->
                             if (listContainsStr(tparams, fv) || strStartsWith(fv, ".")) Ok(())
                             else Err(formatSpanDiag("effect", op.eopPos, "unbound type variable '" + fv + "' in operation '" + op.eopName + "' (effect operations must be rank-1 over effect parameters)"))
                         )?;
                         let fullName = d.ident + "." + op.eopName;
-                        let modeVar = ".$m_eop";
-                        let opScm =
-                            if (typesEqual(expRetTy, TyCon("Never"))) {
+                        let posCapMap: Map String (List String) = mapNew();
+                        collectCapMapFromConstraints(posCaps, posCapMap);
+                        let posSub: Map String Type = mapNew();
+                        forEach(mapKeys(posCapMap), mv -> {
+                            let cs = match mapGet(posCapMap, mv) { Some(xs) -> xs, None -> Nil };
+                            mapInsert(posSub, mv, mkOpaqueCapType(cs))
+                        });
+                        let opVs0 = listFilter(schemeTypeParams(expScm0), v -> !mapContains(posSub, v));
+                        let opCs = schemeConstraints(expScm0);
+                        let opParamTysForCall = applyExplicitSubstList(expParamTys0, posSub);
+                        let opRetTyForCall = applyExplicitSubst(expRetTy0, posSub);
+                        let (opVs, opFnTy) =
+                            if (typesEqual(expRetTy0, TyCon("Never"))) {
                                 // `Never`-returning effect ops get HM polymorphic return `forall r. ... -> r / Eff`
                                 // (same as `panic`), keeping zero bottom-type subtyping pollution in `unifyTypes`.
                                 let retVar = ".$r_never";
-                                let fnTy = TyArr(TyVar(modeVar), effAtom, expParamTys, TyVar(retVar));
-                                ScmPoly(Cons(modeVar, Cons(retVar, tparams)), fnTy)
+                                (Cons(retVar, opVs0), TyArr(TyVar(modeVar), effAtom, opParamTysForCall, TyVar(retVar)))
                             } else {
-                                let fnTy = TyArr(TyVar(modeVar), effAtom, expParamTys, expRetTy);
-                                ScmPoly(Cons(modeVar, tparams), fnTy)
+                                (opVs0, TyArr(TyVar(modeVar), effAtom, opParamTysForCall, opRetTyForCall))
                             };
+                        let opScm = match opCs {
+                            Nil -> ScmPoly(opVs, opFnTy),
+                            _ -> ScmPolyConstrained(opVs, opCs, opFnTy),
+                        };
                         mapInsert(baseMap, fullName, opScm);
+                        let allCapMap: Map String (List String) = mapNew();
+                        collectCapMapFromConstraints(opCs, allCapMap);
+                        collectCapMapFromConstraints(posCaps, allCapMap);
+                        let sealedParamTys = listMap(expParamTys0, pt -> sealEffectOpModesInType(allCapMap, pt));
+                        let sealedRetTy = sealEffectOpModesInType(allCapMap, expRetTy0);
                         opInfosRev <- Cons(EffectOpInfo {
                             eoiName: op.eopName,
                             eoiFullName: fullName,
-                            eoiParamTys: expParamTys,
-                            eoiRetTy: expRetTy,
+                            eoiParamTys: sealedParamTys,
+                            eoiRetTy: sealedRetTy,
                             eoiPos: op.eopPos,
                         }, @opInfosRev);
                         Ok(())
@@ -1315,4 +1363,164 @@ pub def inferHandleExpr(
         annot: Some(ScmMono(handleMeta)),
         node: ExHandle(infScrut, infValArms, infEffArms),
     })
+}
+
+// ============================================================================
+// Demand-Driven Effect Activation (`computeProgramEffectsActive`)
+// ============================================================================
+// Builtin stdlib modules (e.g. `std.conc` declaring `pub effect Conc`) may be
+// imported by purely non-effectful programs (`use std.conc.{spawn, await}`).
+// Keeping effect inference and Core effect lowering dormant whenever user code
+// never touches any effect, `ExHandle`, `Resume`/`Never`, or effect-bearing
+// stdlib API preserves zero overhead and byte-identical output for pure programs.
+
+def typeHasAnyEffRec(ty: Type): Bool = match ty {
+    TyCon(n) -> n == "Resume" || n == "Never" || n == "$EffCons",
+    TyVar(v) -> isEffVarName(v),
+    TyArr(_, eff, ps, r) ->
+        (match eff {
+            TyVoid -> false,
+            TyCon("$EffEmpty") -> false,
+            _ -> true,
+        })
+        || any(ps, typeHasAnyEffRec)
+        || typeHasAnyEffRec(r),
+    TyTuple(es) -> any(es, typeHasAnyEffRec),
+    TyComp(b, a) -> typeHasAnyEffRec(b) || typeHasAnyEffRec(a),
+    _ -> false,
+}
+
+pub def schemeHasAnyEff(scm: Scheme): Bool = match scm {
+    ScmSlot -> false,
+    ScmMono(t) -> typeHasAnyEffRec(t),
+    ScmPoly(vs, t) -> any(vs, isEffVarName) || typeHasAnyEffRec(t),
+    ScmPolyConstrained(vs, cs, t) ->
+        any(vs, isEffVarName)
+        || typeHasAnyEffRec(t)
+        || any(cs, (c: ConstraintSpec) -> any(c.typeArgs, typeHasAnyEffRec)),
+}
+
+def typeMentionsRegisteredEffects(effReg: Map String EffectInfo, ty: Type): Bool = match ty {
+    TyCon(n) -> n == "Resume" || n == "Never" || n == "$EffCons" || mapContains(effReg, n),
+    TyVar(v) -> isEffVarName(v),
+    TyArr(_, eff, ps, r) ->
+        (match eff {
+            TyVoid -> false,
+            TyCon("$EffEmpty") -> false,
+            _ -> true,
+        })
+        || typeMentionsRegisteredEffects(effReg, eff)
+        || any(ps, p -> typeMentionsRegisteredEffects(effReg, p))
+        || typeMentionsRegisteredEffects(effReg, r),
+    TyTuple(es) -> any(es, e -> typeMentionsRegisteredEffects(effReg, e)),
+    TyComp(b, a) -> typeMentionsRegisteredEffects(effReg, b) || typeMentionsRegisteredEffects(effReg, a),
+    _ -> false,
+}
+
+def schemeMentionsRegisteredEffects(effReg: Map String EffectInfo, scm: Scheme): Bool = match scm {
+    ScmSlot -> false,
+    ScmMono(t) -> typeMentionsRegisteredEffects(effReg, t),
+    ScmPoly(vs, t) -> any(vs, isEffVarName) || typeMentionsRegisteredEffects(effReg, t),
+    ScmPolyConstrained(vs, cs, t) ->
+        any(vs, isEffVarName)
+        || typeMentionsRegisteredEffects(effReg, t)
+        || any(cs, (c: ConstraintSpec) -> any(c.typeArgs, a -> typeMentionsRegisteredEffects(effReg, a))),
+}
+
+def formMentionsRegisteredEffects(
+    effReg: Map String EffectInfo,
+    effOpNames: Map String Bool,
+    effDefSet: Map String Bool,
+    f: Form
+): Bool =
+    (match f.annot {
+        Some(ann) -> schemeMentionsRegisteredEffects(effReg, ann),
+        None -> false,
+    })
+    || match f.node {
+        ExHandle(_, _, _) -> true,
+        ExVar(nm) ->
+            nm == "resume"
+            || nm == "discontinue"
+            || nm == "tryDiscontinue"
+            || mapContains(effOpNames, nm)
+            || mapContains(effDefSet, nm),
+        ExAbs(ps, rtOpt, effOpt, body) ->
+            (match effOpt { Some(_) -> true, None -> false })
+            || (match rtOpt { Some(rt) -> typeMentionsRegisteredEffects(effReg, rt), None -> false })
+            || any(ps, (vd: VarDecl) -> schemeMentionsRegisteredEffects(effReg, vd.vscm))
+            || formMentionsRegisteredEffects(effReg, effOpNames, effDefSet, body),
+        ExLet(vd, v, b) ->
+            schemeMentionsRegisteredEffects(effReg, vd.vscm)
+            || formMentionsRegisteredEffects(effReg, effOpNames, effDefSet, v)
+            || formMentionsRegisteredEffects(effReg, effOpNames, effDefSet, b),
+        _ -> anyChild(f, c -> formMentionsRegisteredEffects(effReg, effOpNames, effDefSet, c)),
+    }
+
+def defMentionsRegisteredEffects(
+    effReg: Map String EffectInfo,
+    effOpNames: Map String Bool,
+    effDefSet: Map String Bool,
+    d: Def
+): Bool = match d.item {
+    ItEffect(_, _) -> true,
+    ItForm(f) -> formMentionsRegisteredEffects(effReg, effOpNames, effDefSet, f),
+    ItExtern(_, scm, _, _) -> schemeMentionsRegisteredEffects(effReg, scm),
+    ItAlias(_, scm) -> schemeMentionsRegisteredEffects(effReg, scm),
+    ItAlg(_, vs) -> any(vs, (v: VariantDef) -> match v.vbody {
+        VarUnit -> false,
+        VarTuple(fs) -> any(fs, (fd: FieldDecl) -> typeMentionsRegisteredEffects(effReg, fd.fty)),
+        VarStruct(fs) -> any(fs, (fd: FieldDecl) -> typeMentionsRegisteredEffects(effReg, fd.fty)),
+    }),
+    ItConcept(_, _, cs, _, ms) ->
+        any(cs, (c: ConstraintSpec) -> any(c.typeArgs, a -> typeMentionsRegisteredEffects(effReg, a)))
+        || any(ms, (m: MethodDecl) ->
+            schemeMentionsRegisteredEffects(effReg, m.mty)
+            || match m.mdefault {
+                Some(df) -> formMentionsRegisteredEffects(effReg, effOpNames, effDefSet, df),
+                None -> false,
+            }
+        ),
+    ItInstance(_, _, ts, cs, ms) ->
+        any(ts, t -> typeMentionsRegisteredEffects(effReg, t))
+        || any(cs, (c: ConstraintSpec) -> any(c.typeArgs, a -> typeMentionsRegisteredEffects(effReg, a)))
+        || any(ms, (mi: MethodImpl) -> formMentionsRegisteredEffects(effReg, effOpNames, effDefSet, mi.implBody)),
+}
+
+def isBuiltinStdlibDefForEff(d: Def): Bool =
+    isStrictStdlibSpan(d.dpos)
+    || (d.dpos.fileId == -1 && (strStartsWith(d.ident, "std.") || strStartsWith(d.ident, "sys.")))
+
+pub def computeProgramEffectsActive(ctx: InferCtx, rawDefs: List Def): Void = {
+    if (mapLen(ctx.mutEffectReg) == 0) {
+        ctx.mutEffectsActive <- false
+    } else {
+        let effOpNames: Map String Bool = mapNew();
+        forEach(mapEntries(ctx.mutEffectReg), entry -> {
+            let (enm, ei) = entry;
+            mapInsert(effOpNames, enm, true);
+            forEach(ei.eiOps, (op: EffectOpInfo) -> mapInsert(effOpNames, op.eoiFullName, true))
+        });
+        let stdDefsRev: Cell (List Def) = cell Nil;
+        let userDefsRev: Cell (List Def) = cell Nil;
+        forEach(rawDefs, (d: Def) ->
+            if (isBuiltinStdlibDefForEff(d)) stdDefsRev <- Cons(d, @stdDefsRev)
+            else userDefsRev <- Cons(d, @userDefsRev)
+        );
+        let stdDefs = listRev(@stdDefsRev);
+        let userDefs = listRev(@userDefsRev);
+        let effStdDefs = ctx.mutEffStdlibDefs;
+        let changed = cell true;
+        while (@changed) {
+            changed <- false;
+            forEach(stdDefs, (d: Def) ->
+                if (!mapContains(effStdDefs, d.ident) && defMentionsRegisteredEffects(ctx.mutEffectReg, effOpNames, effStdDefs, d)) {
+                    mapInsert(effStdDefs, d.ident, true);
+                    changed <- true
+                }
+            )
+        };
+        let userActive = any(userDefs, (d: Def) -> defMentionsRegisteredEffects(ctx.mutEffectReg, effOpNames, effStdDefs, d));
+        ctx.mutEffectsActive <- userActive
+    }
 }

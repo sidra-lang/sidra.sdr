@@ -37681,5 +37681,9 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" PARSEC_PKG_SRC="$PARSEC_PKG_SRC" TOML_PKG_SRC="$TOML_PKG_SRC" sh tests/rsp_expander_ssot.sh
 PASS=$((PASS + 1))
 
+# 144. Algebraic Effects PR 4b (`std.eff`, `effect Conc` / `runConc` / `runConcSim`, LSP effects & 5 invariants)
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/effects_pr4b.sh
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
