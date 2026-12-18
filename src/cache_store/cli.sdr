@@ -1,0 +1,553 @@
+// Duration parsing and cache status, gc and clean commands (`cache_store.cli`).
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.vec.{Vec, vecNew, vecLen, vecPush, vecGetOr}
+use std.str.{intToStr, parseInt}
+use std.path.pathJoin
+use sys.time.nowMs
+use host_ffi.{hostSafeDirListNames, hostSafeDirStat, hostSafeDirUnlinkReg, hostSafeDirRmdir}
+use cache_store.layout.{
+    checkedMulPos, cacheKeepGensDefault, cacheTtlMsDefault, cacheMaxBytesDefault,
+    cacheMinFreeBytesDefault, isKnownCacheFile, isTwoHexShardName, isGenDirName,
+    isStrictGenTrashName, formatByteSize, formatAgeShort
+}
+use cache_store.traversal.{
+    samePhysicalDir, withSafeDirRoot, withSafeDirChild, withSafeDirChain, dirStatsSafeFromHandle,
+    countGenAllowlistedFiles, removeRegularTreeNoFollow, isCustomBuildCacheRoot,
+    withBuildCacheWriteLock
+}
+use cache_store.generations.{
+    GenInfo, readVerifiedGenMeta, listVerifiedGenerations, sortGensByHeartbeatDesc,
+    cleanShardedCategorySafe, removeVerifiedGenSafe
+}
+use cache_store.scripts.{cleanScriptsSafe, cleanWatchLiveSafe}
+use cache_store.legacy.{scanOrReclaimLegacyDir, scanLegacyFlatStats, scanOrReclaimDeprecatedHomeCache}
+use cache_store.gc.{CacheGcOpts, CacheGcReport, runCacheGc}
+
+// ============================================================================
+// CLI Duration Parser & `sidra cache status | gc | clean` Drivers
+// ============================================================================
+
+/// Parse `--max-age <spec>` accepting `<N>` (days), `<N>d`, `<N>h`, `<N>m`, `<N>s`.
+/// Overflow-checked: rejects values whose millisecond conversion exceeds signed 64-bit max.
+pub def parseAgeDurationMs(spec: String): Option Int = {
+    let n = strLen(spec);
+    if (n == 0) None
+    else {
+        let last = strByteAt(spec, n - 1);
+        if (last >= 48 && last <= 57) {
+            match parseInt(spec) {
+                Ok(days) if (days >= 0) -> checkedMulPos(days, 86400000),
+                _ -> None,
+            }
+        } else if (n >= 2) {
+            let numStr = strSlice(spec, 0, n - 1);
+            match parseInt(numStr) {
+                Ok(v) if (v >= 0) ->
+                    if (last == 100) checkedMulPos(v, 86400000)      // 'd'
+                    else if (last == 104) checkedMulPos(v, 3600000)  // 'h'
+                    else if (last == 109) checkedMulPos(v, 60000)    // 'm'
+                    else if (last == 115) checkedMulPos(v, 1000)     // 's'
+                    else None,
+                _ -> None,
+            }
+        } else None
+    }
+}
+
+pub def printCacheStatus(
+    globalCacheDir: String,
+    buildCacheDir: String,
+    currentGenId: String,
+    sidraHome: String
+): Void = {
+    let customBuild = isCustomBuildCacheRoot(globalCacheDir, buildCacheDir);
+    let now = nowMs();
+    let totalFiles = cell 0;
+    let totalBytes = cell 0;
+
+    if (customBuild) {
+        printLn("Sidra build cache (" + buildCacheDir + "):")
+    } else {
+        printLn("Sidra cache (" + globalCacheDir + "):")
+    };
+
+    // 1. Compiler generations (Tier 1) & shared sharded native cache
+    let genFiles = cell 0;
+    let genBytes = cell 0;
+    let deadGens = cell 0;
+    let natFiles = cell 0;
+    let natBytes = cell 0;
+    let genLines: Vec String = vecNew();
+    let nGensCell = cell 0;
+
+    withSafeDirRoot(buildCacheDir, buildRootH -> {
+        let gens = listVerifiedGenerations(buildRootH, currentGenId, sidraHome);
+        sortGensByHeartbeatDesc(gens);
+        let dummyGen = GenInfo {
+            giId: "", giExePath: "", giCompilerFp: "",
+            giHeartbeatMs: 0, giIsCurrent: false, giIsLive: false, giIsInstalled: false,
+        };
+        let nGens = vecLen(gens);
+        nGensCell <- nGens;
+        let gi = cell 0;
+        while (@gi < nGens) {
+            let g = vecGetOr(gens, @gi, dummyGen);
+            let fc = cell 0;
+            let bc = cell 0;
+            withSafeDirChain(buildRootH, ["gen", g.giId], gh -> countGenAllowlistedFiles(gh, fc, bc));
+            genFiles <- @genFiles + @fc;
+            genBytes <- @genBytes + @bc;
+            if (!g.giIsLive) deadGens <- @deadGens + 1;
+            let tag =
+                if (g.giIsCurrent) "current"
+                else if (g.giIsInstalled) "live,installed"
+                else if (g.giIsLive) "live"
+                else "dead";
+            let ageStr = if (g.giHeartbeatMs > 0) formatAgeShort(now - g.giHeartbeatMs) else "?";
+            let exeSuffix = if (strLen(g.giExePath) > 0) " (" + g.giExePath + ")" else "";
+            vecPush(
+                genLines,
+                "    " + g.giId + " [" + tag + "]: " + intToStr(@fc) + " files, "
+                + formatByteSize(@bc) + ", active " + ageStr + " ago" + exeSuffix
+            );
+            gi <- @gi + 1
+        };
+
+        // Shared sharded native cache (`native/<xx>/`)
+        withSafeDirChild(buildRootH, "native", natH ->
+            match hostSafeDirListNames(natH) {
+                None -> (),
+                Some(entries) -> {
+                    let cur = cell entries;
+                    while (match @cur { Nil -> false, _ -> true }) {
+                        match @cur {
+                            Cons(nm, tl) -> {
+                                cur <- tl;
+                                if (isTwoHexShardName(nm)) {
+                                    withSafeDirChild(natH, nm, shH ->
+                                        match hostSafeDirListNames(shH) {
+                                            None -> (),
+                                            Some(files) -> {
+                                                let fCur = cell files;
+                                                while (match @fCur { Nil -> false, _ -> true }) {
+                                                    match @fCur {
+                                                        Cons(fnm, ftl) -> {
+                                                            fCur <- ftl;
+                                                            if (isKnownCacheFile("native", fnm)) {
+                                                                let (k, sz0, _) = hostSafeDirStat(shH, fnm);
+                                                                if (k == 1) {
+                                                                    natFiles <- @natFiles + 1;
+                                                                    if (sz0 > 0) natBytes <- @natBytes + sz0
+                                                                }
+                                                            }
+                                                        },
+                                                        Nil -> (),
+                                                    }
+                                                }
+                                            },
+                                        }
+                                    )
+                                }
+                            },
+                            Nil -> (),
+                        }
+                    }
+                },
+            }
+        )
+    });
+
+    totalFiles <- @totalFiles + @genFiles + @natFiles;
+    totalBytes <- @totalBytes + @genBytes + @natBytes;
+    printLn(
+        "  generations (" + intToStr(@nGensCell) + ", " + intToStr(@deadGens) + " dead): "
+        + intToStr(@genFiles) + " files, " + formatByteSize(@genBytes)
+    );
+    let li = cell 0;
+    let nLines = vecLen(genLines);
+    while (@li < nLines) {
+        printLn(vecGetOr(genLines, @li, ""));
+        li <- @li + 1
+    };
+    printLn("  native: " + intToStr(@natFiles) + " files, " + formatByteSize(@natBytes));
+
+    // 3. Global buckets (`scripts`, `benches`, `kernel`, `watch-live`, `p`) when not using custom SIDRA_CACHE_DIR
+    let legacyHomeCache = pathJoin(sidraHome, "cache");
+    let hasSeparateLegacy = !samePhysicalDir(globalCacheDir, legacyHomeCache);
+    if (!customBuild) {
+        let buckets = ["scripts", "benches", "kernel"];
+        let bCur = cell buckets;
+        while (match @bCur { Nil -> false, _ -> true }) {
+            match @bCur {
+                Cons(b, tl) -> {
+                    bCur <- tl;
+                    let fc = cell 0;
+                    let bc = cell 0;
+                    withSafeDirRoot(globalCacheDir, globH ->
+                        withSafeDirChild(globH, b, bH -> dirStatsSafeFromHandle(bH, fc, bc))
+                    );
+                    totalFiles <- @totalFiles + @fc;
+                    totalBytes <- @totalBytes + @bc;
+                    printLn("  " + b + ": " + intToStr(@fc) + " files, " + formatByteSize(@bc))
+                },
+                Nil -> (),
+            }
+        };
+        let wlF = cell 0;
+        let wlB = cell 0;
+        withSafeDirRoot(globalCacheDir, globH ->
+            withSafeDirChild(globH, "watch-live", wlH -> dirStatsSafeFromHandle(wlH, wlF, wlB))
+        );
+        if (@wlF > 0) {
+            totalFiles <- @totalFiles + @wlF;
+            totalBytes <- @totalBytes + @wlB;
+            printLn("  watch-live: " + intToStr(@wlF) + " files, " + formatByteSize(@wlB))
+        };
+        // Downloaded content-addressed packages always live in `<sidraHome>/cache/p/`
+        let pF = cell 0;
+        let pB = cell 0;
+        withSafeDirRoot(legacyHomeCache, pkgRootH ->
+            withSafeDirChild(pkgRootH, "p", pH -> dirStatsSafeFromHandle(pH, pF, pB))
+        );
+        totalFiles <- @totalFiles + @pF;
+        totalBytes <- @totalBytes + @pB;
+        if (hasSeparateLegacy) {
+            printLn("  p (" + pathJoin(legacyHomeCache, "p") + "): " + intToStr(@pF) + " files, " + formatByteSize(@pB))
+        } else {
+            printLn("  p: " + intToStr(@pF) + " files, " + formatByteSize(@pB))
+        }
+    };
+
+    // 4. Legacy pre-sharding flat cache & deprecated `$SIDRA_HOME/cache` summary
+    let (legF, legB) = scanLegacyFlatStats(globalCacheDir, buildCacheDir, !customBuild);
+    if (legF > 0) {
+        totalFiles <- @totalFiles + legF;
+        totalBytes <- @totalBytes + legB;
+        printLn("  legacy (pre-sharding flat): " + intToStr(legF) + " files, " + formatByteSize(legB))
+    };
+    let depHomeF = cell 0;
+    let depHomeB = cell 0;
+    if (!customBuild && hasSeparateLegacy) {
+        scanOrReclaimDeprecatedHomeCache(legacyHomeCache, buildCacheDir, false, depHomeF, depHomeB);
+        if (@depHomeF > 0) {
+            totalFiles <- @totalFiles + @depHomeF;
+            totalBytes <- @totalBytes + @depHomeB;
+            printLn("  legacy (" + legacyHomeCache + "): " + intToStr(@depHomeF) + " files, " + formatByteSize(@depHomeB))
+        }
+    };
+
+    printLn("  total: " + intToStr(@totalFiles) + " files, " + formatByteSize(@totalBytes));
+    if (@deadGens > 0 || legF > 0 || @depHomeF > 0) {
+        printLn("  hint: run `sidra cache gc` to reclaim dead compiler generations and legacy cache entries")
+    }
+}
+
+pub def printCacheGcReport(r: CacheGcReport): Void = {
+    let verb = if (r.gcrDryRun) "Would reclaim" else "Reclaimed";
+    let totalF = r.gcrTier1Files + r.gcrTier2Files + r.gcrTier3Files + r.gcrLegacyFiles;
+    let totalB = r.gcrTier1Bytes + r.gcrTier2Bytes + r.gcrTier3Bytes + r.gcrLegacyBytes;
+    if (r.gcrTier1Gens > 0) {
+        printLn(
+            "  tier-1 (generations): " + intToStr(r.gcrTier1Gens) + " gen(s), "
+            + intToStr(r.gcrTier1Files) + " file(s) (" + formatByteSize(r.gcrTier1Bytes) + ")"
+        )
+    };
+    if (r.gcrTier2Files > 0) {
+        printLn(
+            "  tier-2 (idle TTL): " + intToStr(r.gcrTier2Files)
+            + " file(s) (" + formatByteSize(r.gcrTier2Bytes) + ")"
+        )
+    };
+    if (r.gcrTier3Triggered || r.gcrTier3Files > 0) {
+        printLn(
+            "  tier-3 (watermark/disk): " + intToStr(r.gcrTier3Files)
+            + " file(s) (" + formatByteSize(r.gcrTier3Bytes) + ")"
+        )
+    };
+    if (r.gcrLegacyFiles > 0) {
+        printLn(
+            "  legacy (flat cache): " + intToStr(r.gcrLegacyFiles)
+            + " file(s) (" + formatByteSize(r.gcrLegacyBytes) + ")"
+        )
+    };
+    printLn(verb + " " + intToStr(totalF) + " file(s) (" + formatByteSize(totalB) + ").")
+}
+
+pub def runCacheGcCli(
+    args: List String,
+    globalCacheDir: String,
+    buildCacheDir: String,
+    currentGenId: String,
+    sidraHome: String
+): Result Int String = {
+    let dryRun = cell false;
+    let keepGens = cell cacheKeepGensDefault();
+    let ttlMs = cell cacheTtlMsDefault();
+    let ttlEnabled = cell (@ttlMs > 0);
+    let maxBytes = cell cacheMaxBytesDefault();
+    let minFreeBytes = cell cacheMinFreeBytesDefault();
+    let includeLegacy = cell true;
+    let pruneAll = cell false;
+    let errOpt: Cell (Option String) = cell None;
+
+    let cur = cell args;
+    while (match (@cur, @errOpt) { (Cons(_, _), None) -> true, _ -> false }) {
+        match @cur {
+            Cons("--dry-run", rest) -> {
+                dryRun <- true;
+                cur <- rest
+            },
+            Cons("--keep-legacy", rest) -> {
+                includeLegacy <- false;
+                cur <- rest
+            },
+            Cons("--all", rest) -> {
+                pruneAll <- true;
+                ttlMs <- 0;
+                ttlEnabled <- true;
+                cur <- rest
+            },
+            Cons("--max-age", Cons(v, rest)) -> match parseAgeDurationMs(v) {
+                Some(ms) -> {
+                    ttlMs <- ms;
+                    ttlEnabled <- true;
+                    cur <- rest
+                },
+                None -> errOpt <- Some("invalid --max-age value '" + v + "' (expected non-overflowing days or <N>d|<N>h|<N>m|<N>s)"),
+            },
+            Cons("--max-age", Nil) ->
+                errOpt <- Some("missing value after --max-age"),
+            Cons("--keep-gens", Cons(v, rest)) -> match parseInt(v) {
+                Ok(n) if (n >= 1) -> {
+                    keepGens <- n;
+                    cur <- rest
+                },
+                _ -> errOpt <- Some("invalid --keep-gens value '" + v + "' (expected integer >= 1)"),
+            },
+            Cons("--keep-gens", Nil) ->
+                errOpt <- Some("missing value after --keep-gens"),
+            Cons("--max-gb", Cons(v, rest)) -> match parseInt(v) {
+                Ok(n) if (n >= 0) -> match checkedMulPos(n, 1073741824) {
+                    Some(b) -> {
+                        maxBytes <- b;
+                        cur <- rest
+                    },
+                    None -> errOpt <- Some("invalid --max-gb value '" + v + "' (size overflow)"),
+                },
+                _ -> errOpt <- Some("invalid --max-gb value '" + v + "' (expected integer >= 0)"),
+            },
+            Cons("--max-gb", Nil) ->
+                errOpt <- Some("missing value after --max-gb"),
+            Cons("--max-mb", Cons(v, rest)) -> match parseInt(v) {
+                Ok(n) if (n >= 0) -> match checkedMulPos(n, 1048576) {
+                    Some(b) -> {
+                        maxBytes <- b;
+                        cur <- rest
+                    },
+                    None -> errOpt <- Some("invalid --max-mb value '" + v + "' (size overflow)"),
+                },
+                _ -> errOpt <- Some("invalid --max-mb value '" + v + "' (expected integer >= 0)"),
+            },
+            Cons("--max-mb", Nil) ->
+                errOpt <- Some("missing value after --max-mb"),
+            Cons(other, _) ->
+                errOpt <- Some("unknown cache gc option: '" + other + "' (expected --dry-run|--max-age <dur>|--keep-gens <n>|--max-gb <n>|--max-mb <n>|--keep-legacy|--all)"),
+            Nil -> (),
+        }
+    };
+
+    match @errOpt {
+        Some(e) -> Err(e),
+        None -> {
+            let customBuild = isCustomBuildCacheRoot(globalCacheDir, buildCacheDir);
+            let opts = CacheGcOpts {
+                gcoDryRun: @dryRun,
+                gcoKeepGens: @keepGens,
+                gcoTtlMs: @ttlMs,
+                gcoTtlEnabled: @ttlEnabled,
+                gcoMaxBytes: @maxBytes,
+                gcoMinFreeBytes: @minFreeBytes,
+                gcoGenGraceMs: 0,
+                gcoIncludeLegacy: @includeLegacy,
+                gcoIncludeScripts: !customBuild,
+                gcoPruneAllNonCurrentGens: @pruneAll,
+                gcoIncludeGlobalLegacy: !customBuild,
+            };
+            let reportRes =
+                if (@dryRun) Ok(runCacheGc(globalCacheDir, buildCacheDir, currentGenId, sidraHome, opts))
+                else withBuildCacheWriteLock(buildCacheDir, () ->
+                    runCacheGc(globalCacheDir, buildCacheDir, currentGenId, sidraHome, opts)
+                );
+            match reportRes {
+                Err(e) -> Err(e),
+                Ok(report) -> {
+                    printCacheGcReport(report);
+                    Ok(0)
+                },
+            }
+        },
+    }
+}
+
+/// Clean downloaded packages directory `cache/p/` (only invoked by explicit `--packages` or `--all`
+/// on the default global cache root), using `O_NOFOLLOW` traversal without following symlinks.
+def cleanPackagesSafe(pkgCacheRoot: String, filesOut: Cell Int, bytesOut: Cell Int): Void = {
+    withSafeDirRoot(pkgCacheRoot, globH -> {
+        withSafeDirChild(globH, "p", pH -> removeRegularTreeNoFollow(pH, filesOut, bytesOut));
+        let _ = hostSafeDirRmdir(globH, "p");
+        ()
+    })
+}
+
+pub def runCacheCleanCli(
+    cleanFlags: List String,
+    globalCacheDir: String,
+    buildCacheDir: String,
+    sidraHome: String
+): Result Int String = {
+    let selScripts = cell false;
+    let selCgu = cell false;
+    let selNative = cell false;
+    let selProj = cell false;
+    let selPkgs = cell false;
+    let anyExplicit = cell false;
+    let errOpt: Cell (Option String) = cell None;
+    let fCur = cell cleanFlags;
+    while (match (@fCur, @errOpt) { (Cons(_, _), None) -> true, _ -> false }) {
+        match @fCur {
+            Cons(fl, rest) -> {
+                fCur <- rest;
+                if (fl == "--scripts") { selScripts <- true; anyExplicit <- true }
+                else if (fl == "--cgu") { selCgu <- true; anyExplicit <- true }
+                else if (fl == "--native") { selNative <- true; anyExplicit <- true }
+                else if (fl == "--proj") { selProj <- true; anyExplicit <- true }
+                else if (fl == "--packages") { selPkgs <- true; anyExplicit <- true }
+                else if (fl == "--all") {
+                    selScripts <- true; selCgu <- true; selNative <- true;
+                    selProj <- true; selPkgs <- true; anyExplicit <- true
+                } else {
+                    errOpt <- Some("unknown cache clean option: '" + fl + "' (expected --scripts|--cgu|--native|--proj|--packages|--all)")
+                }
+            },
+            Nil -> (),
+        }
+    };
+    match @errOpt {
+        Some(e) -> Err(e),
+        None -> {
+            if (!@anyExplicit) {
+                selScripts <- true; selCgu <- true; selNative <- true; selProj <- true
+            };
+            let customBuild = isCustomBuildCacheRoot(globalCacheDir, buildCacheDir);
+            let freedFiles = cell 0;
+            let freedBytes = cell 0;
+
+            match withBuildCacheWriteLock(buildCacheDir, () -> {
+                withSafeDirRoot(buildCacheDir, buildRootH -> {
+                    // 1. Verified Sidra-owned generation dirs under `gen/` ONLY
+                    if (@selCgu || @selProj) {
+                        withSafeDirChild(buildRootH, "gen", genParentH ->
+                            match hostSafeDirListNames(genParentH) {
+                                None -> (),
+                                Some(entries) -> {
+                                    let cur = cell entries;
+                                    while (match @cur { Nil -> false, _ -> true }) {
+                                        match @cur {
+                                            Cons(nm, tl) -> {
+                                                cur <- tl;
+                                                if (isGenDirName(nm)) {
+                                                    let verified = cell false;
+                                                    withSafeDirChild(genParentH, nm, gh ->
+                                                        match readVerifiedGenMeta(gh, nm) {
+                                                            Some(_) -> verified <- true,
+                                                            None -> (),
+                                                        }
+                                                    );
+                                                    if (@verified) {
+                                                        removeVerifiedGenSafe(genParentH, nm, @selCgu, @selProj, false, freedFiles, freedBytes)
+                                                    }
+                                                } else if (@selCgu && @selProj && isStrictGenTrashName(nm)) {
+                                                    let expectedGid = strSlice(nm, 11, 29);
+                                                    let verified = cell false;
+                                                    withSafeDirChild(genParentH, nm, th ->
+                                                        match readVerifiedGenMeta(th, expectedGid) {
+                                                            Some(_) -> verified <- true,
+                                                            None -> (),
+                                                        }
+                                                    );
+                                                    if (@verified) {
+                                                        removeVerifiedGenSafe(genParentH, nm, true, true, false, freedFiles, freedBytes)
+                                                    }
+                                                }
+                                            },
+                                            Nil -> (),
+                                        }
+                                    }
+                                },
+                            }
+                        );
+                        if (@selCgu && @selProj) {
+                            let _ = hostSafeDirRmdir(buildRootH, "gen");
+                            ()
+                        }
+                    };
+
+                    // 2. Shared sharded + legacy flat `native/` (strictly allowlisted Sidra files only)
+                    if (@selNative) {
+                        withSafeDirChild(buildRootH, "native", natH ->
+                            cleanShardedCategorySafe(natH, "native", false, freedFiles, freedBytes)
+                        );
+                        scanOrReclaimLegacyDir(buildRootH, ["native"], "native", true, true, freedFiles, freedBytes)
+                    };
+
+                    // 3. Legacy flat `cgu/` & `proj/` under `buildCacheDir` (strictly allowlisted Sidra files only)
+                    if (@selCgu) {
+                        scanOrReclaimLegacyDir(buildRootH, ["cgu"], "cgu", true, true, freedFiles, freedBytes)
+                    };
+                    if (@selProj) {
+                        scanOrReclaimLegacyDir(buildRootH, ["proj", "sdrbuild"], "sdrbuild", true, true, freedFiles, freedBytes);
+                        scanOrReclaimLegacyDir(buildRootH, ["proj", "sdri"], "sdri", true, true, freedFiles, freedBytes);
+                        scanOrReclaimLegacyDir(buildRootH, ["proj", "sdrmeta"], "sdrmeta", true, true, freedFiles, freedBytes);
+                        scanOrReclaimLegacyDir(buildRootH, ["proj"], "proj", true, true, freedFiles, freedBytes);
+                        let (sk, ssz, _) = hostSafeDirStat(buildRootH, "stat_v1.idx");
+                        if (sk == 1 && hostSafeDirUnlinkReg(buildRootH, "stat_v1.idx")) {
+                            freedFiles <- @freedFiles + 1;
+                            if (ssz > 0) freedBytes <- @freedBytes + ssz
+                        }
+                    };
+                    if (@selCgu && @selProj && @selNative) {
+                        let (gk, _, _) = hostSafeDirStat(buildRootH, ".gc_stamp");
+                        if (gk == 1) { let _ = hostSafeDirUnlinkReg(buildRootH, ".gc_stamp"); () }
+                    }
+                });
+
+                // 4. Global cache siblings (only when not operating on a custom SIDRA_CACHE_DIR)
+                if (!customBuild) {
+                    if (@selScripts) {
+                        cleanScriptsSafe(globalCacheDir, freedFiles, freedBytes);
+                        cleanWatchLiveSafe(globalCacheDir, freedFiles, freedBytes)
+                    };
+                    withSafeDirRoot(globalCacheDir, globH -> {
+                        if (@selCgu) scanOrReclaimLegacyDir(globH, ["cgu"], "cgu", true, true, freedFiles, freedBytes);
+                        if (@selNative) scanOrReclaimLegacyDir(globH, ["native"], "native", true, true, freedFiles, freedBytes);
+                        if (@selProj) {
+                            scanOrReclaimLegacyDir(globH, ["proj", "sdrbuild"], "sdrbuild", true, true, freedFiles, freedBytes);
+                            scanOrReclaimLegacyDir(globH, ["proj", "sdri"], "sdri", true, true, freedFiles, freedBytes);
+                            scanOrReclaimLegacyDir(globH, ["proj", "sdrmeta"], "sdrmeta", true, true, freedFiles, freedBytes);
+                            scanOrReclaimLegacyDir(globH, ["proj"], "proj", true, true, freedFiles, freedBytes)
+                        }
+                    });
+                    if (@selPkgs) cleanPackagesSafe(pathJoin(sidraHome, "cache"), freedFiles, freedBytes)
+                }
+            }) {
+                Err(e) -> Err(e),
+                Ok(()) -> {
+                    printLn("Cleaned " + intToStr(@freedFiles) + " file(s) (" + formatByteSize(@freedBytes) + ").");
+                    Ok(0)
+                },
+            }
+        },
+    }
+}

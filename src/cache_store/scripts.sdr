@@ -1,0 +1,370 @@
+// Script and watch-live eviction and cleanup (`cache_store.scripts`).
+
+use std.option.{Some, None}
+use std.vec.{Vec, vecNew, vecLen, vecPush, vecGetOr}
+use std.str.{strStartsWith, strEndsWith}
+use std.path.pathJoin
+use sys.env.hostOs
+use sys.time.nowMs
+use host_ffi.{
+    hostFlockOpen, hostFlockClose, hostSafeDirListNames, hostSafeDirStat, hostSafeDirUnlinkReg,
+    hostSafeDirRmdir, hostSafeDirReadSmall
+}
+use cache_store.layout.{
+    kStaleTmpAgeMs, kScriptStaleTmpAgeMs, isStrictCategoryTmpFile, isKnownCacheFile,
+    isKnownScriptBinBase, isKnownScriptDsymName, isStrictScriptTmpDsymName, isKnownWatchLiveBinName,
+    isKnownWatchLiveDsymName, isKnownWatchLiveLockName, watchLiveLockNameForEntry
+}
+use cache_store.traversal.{
+    withSafeDirRoot, withSafeDirChild, dirStatsSafeFromHandle, removeRegularTreeNoFollow,
+    CacheFileEntry, sortCacheFilesByMtimeAsc
+}
+
+/// Safely remove a `.dSYM` bundle directory under `scripts/` without following symlinks.
+pub def removeDsymDirSafe(scriptsH: Ptr, dsymName: String, dryRun: Bool, filesOut: Cell Int, bytesOut: Cell Int): Void = {
+    withSafeDirChild(scriptsH, dsymName, dsymH ->
+        if (dryRun) {
+            dirStatsSafeFromHandle(dsymH, filesOut, bytesOut)
+        } else {
+            removeRegularTreeNoFollow(dsymH, filesOut, bytesOut)
+        }
+    );
+    if (!dryRun) {
+        let _ = hostSafeDirRmdir(scriptsH, dsymName);
+        ()
+    }
+}
+
+pub def sweepScriptsTier2(
+    globalCacheDir: String,
+    now: Int,
+    ttlMs: Int,
+    dryRun: Bool,
+    expiredFilesOut: Cell Int,
+    expiredBytesOut: Cell Int
+): Void =
+    withSafeDirRoot(globalCacheDir, globH ->
+        withSafeDirChild(globH, "scripts", scriptsH ->
+            match hostSafeDirListNames(scriptsH) {
+                None -> (),
+                Some(entries) -> {
+                    let eCur = cell entries;
+                    while (match @eCur { Nil -> false, _ -> true }) {
+                        match @eCur {
+                            Cons(nm, etl) -> {
+                                eCur <- etl;
+                                let isRegCand = isKnownCacheFile("scripts", nm);
+                                let isDsymCand = isKnownScriptDsymName(nm);
+                                if (isRegCand || isDsymCand) {
+                                    let (kind, sz0, mt) = hostSafeDirStat(scriptsH, nm);
+                                    let age = if (mt > 0) now - mt else 0;
+                                    let isTmp = isStrictCategoryTmpFile("scripts", nm);
+                                    let expired =
+                                        (isTmp && mt > 0 && age >= kScriptStaleTmpAgeMs)
+                                        || (ttlMs == 0 && !isTmp)
+                                        || (ttlMs > 0 && !isTmp && mt > 0 && age >= ttlMs);
+                                    if (expired) {
+                                        if (kind == 1 && isRegCand) {
+                                            let sz = if (sz0 > 0) sz0 else 0;
+                                            if (dryRun) {
+                                                expiredFilesOut <- @expiredFilesOut + 1;
+                                                expiredBytesOut <- @expiredBytesOut + sz
+                                            } else if (hostSafeDirUnlinkReg(scriptsH, nm)) {
+                                                expiredFilesOut <- @expiredFilesOut + 1;
+                                                expiredBytesOut <- @expiredBytesOut + sz
+                                            } else ()
+                                        } else if (kind == 2 && isDsymCand) {
+                                            removeDsymDirSafe(scriptsH, nm, dryRun, expiredFilesOut, expiredBytesOut)
+                                        }
+                                    }
+                                }
+                            },
+                            Nil -> (),
+                        }
+                    }
+                },
+            }
+        )
+    )
+
+/// Safely evict oldest Sidra-owned script cache binaries (`(s_|e_)<24hex>.v<12hex>_<pid>_<seq>(.exe)?`)
+/// and stale Sidra script temp artifacts inside `cacheDir` using `O_NOFOLLOW` + strict `S_ISREG` checks.
+/// Strictly ignores arbitrary user files, symlinks, FIFOs, and subdirectories.
+pub def evictScriptCacheSafe(
+    cacheDir: String,
+    keepBaseName: String,
+    maxEntries: Int,
+    maxBytes: Int
+): Void =
+    if (maxEntries <= 0 && maxBytes <= 0) ()
+    else withSafeDirRoot(cacheDir, scriptsH ->
+        match hostSafeDirListNames(scriptsH) {
+            None -> (),
+            Some(entries) -> {
+                let now = nowMs();
+                let bins: Vec CacheFileEntry = vecNew();
+                let count = cell 0;
+                let totalBytes = cell 0;
+                let eCur = cell entries;
+                while (match @eCur { Nil -> false, _ -> true }) {
+                    match @eCur {
+                        Cons(nm, etl) -> {
+                            eCur <- etl;
+                            if (isStrictCategoryTmpFile("scripts", nm)) {
+                                let (kind, _, mt) = hostSafeDirStat(scriptsH, nm);
+                                if (kind == 1 && mt > 0 && now - mt >= kScriptStaleTmpAgeMs) {
+                                    let _ = hostSafeDirUnlinkReg(scriptsH, nm);
+                                    ()
+                                }
+                            } else if (isStrictScriptTmpDsymName(nm)) {
+                                let (kind, _, mt) = hostSafeDirStat(scriptsH, nm);
+                                if (kind == 2 && mt > 0 && now - mt >= kScriptStaleTmpAgeMs) {
+                                    let df = cell 0;
+                                    let db = cell 0;
+                                    removeDsymDirSafe(scriptsH, nm, false, df, db)
+                                }
+                            } else if (isKnownScriptBinBase(nm)) {
+                                let (kind, sz0, mt) = hostSafeDirStat(scriptsH, nm);
+                                if (kind == 1) {
+                                    let sz = if (sz0 > 0) sz0 else 0;
+                                    vecPush(bins, CacheFileEntry {
+                                        cfeSegs: Nil,
+                                        cfeFileName: nm,
+                                        cfeSize: sz,
+                                        cfeMtimeMs: if (mt > 0) mt else now,
+                                    });
+                                    count <- @count + 1;
+                                    totalBytes <- @totalBytes + sz
+                                }
+                            }
+                        },
+                        Nil -> (),
+                    }
+                };
+                let total = @count;
+                let overCount = maxEntries > 0 && total > maxEntries;
+                let overBytes = maxBytes > 0 && @totalBytes > maxBytes;
+                if (overCount || overBytes) {
+                    sortCacheFilesByMtimeAsc(bins);
+                    let targetKeep =
+                        if (maxEntries > 0) {
+                            let rawKeep = (maxEntries / 4) * 3 + ((maxEntries % 4) * 3) / 4;
+                            if (rawKeep < 1) 1 else rawKeep
+                        } else total;
+                    let targetBytes = if (maxBytes > 0) (maxBytes / 4) * 3 else @totalBytes;
+                    let remCount = cell (if (overCount) total - targetKeep else 0);
+                    let remBytes = cell (if (overBytes) @totalBytes - targetBytes else 0);
+                    let dummy = CacheFileEntry { cfeSegs: Nil, cfeFileName: "", cfeSize: 0, cfeMtimeMs: 0 };
+                    let nBins = vecLen(bins);
+                    let bi = cell 0;
+                    while (@bi < nBins && (@remCount > 0 || @remBytes > 0)) {
+                        let fe = vecGetOr(bins, @bi, dummy);
+                        let nm = fe.cfeFileName;
+                        if (nm != keepBaseName) {
+                            if (hostSafeDirUnlinkReg(scriptsH, nm)) {
+                                // Remove companion `.deps` only if it still points to this exact version.
+                                let stem = strSlice(nm, 0, 26);
+                                let ext = if (strEndsWith(nm, ".exe")) ".exe" else "";
+                                let verEnd = strLen(nm) - strLen(ext);
+                                let ver = strSlice(nm, 28, verEnd);
+                                let depsNm = stem + ext + ".deps";
+                                match hostSafeDirReadSmall(scriptsH, depsNm, 512) {
+                                    Some(content) if (strStartsWith(content, "V\t" + ver + "\n")) -> {
+                                        let _ = hostSafeDirUnlinkReg(scriptsH, depsNm);
+                                        ()
+                                    },
+                                    _ -> (),
+                                };
+                                if (hostOs() == "macos") {
+                                    let dsymNm = nm + ".dSYM";
+                                    let (dk, _, _) = hostSafeDirStat(scriptsH, dsymNm);
+                                    if (dk == 2) {
+                                        let df = cell 0;
+                                        let db = cell 0;
+                                        removeDsymDirSafe(scriptsH, dsymNm, false, df, db)
+                                    }
+                                };
+                                if (@remCount > 0) remCount <- @remCount - 1;
+                                if (@remBytes > 0) remBytes <- @remBytes - fe.cfeSize
+                            }
+                        };
+                        bi <- @bi + 1
+                    }
+                }
+            },
+        }
+    )
+
+/// Probe the companion OS lock (`w_<pid>_<seq>.lock`) for a `watch-live/` entry.
+/// Returns `(canReclaim, hasLockFile, lockHandle)`:
+///   - `hasLockFile == false`: legacy untracked entry (caller falls back to age check);
+///   - `hasLockFile == true && canReclaim == false`: actively locked by a live `sidra run --watch`
+///     process (or non-regular/inaccessible lock, fail-closed) -> MUST NOT be deleted;
+///   - `hasLockFile == true && canReclaim == true`: owner process is provably dead; `lockHandle > 0`
+///     holds `LOCK_EX | LOCK_NB` and MUST be closed by the caller via `hostFlockClose`.
+def probeWatchLiveLock(wlDirPath: String, wlH: Ptr, lockNm: String): (Bool, Bool, Int) = {
+    let (lkKind, _, _) = hostSafeDirStat(wlH, lockNm);
+    if (lkKind == 0) (true, false, 0)
+    else if (lkKind != 1) (false, true, 0)
+    else {
+        let h = hostFlockOpen(pathJoin(wlDirPath, lockNm), 3);
+        if (h > 0) (true, true, h)
+        else (false, true, 0)
+    }
+}
+
+/// Shared `O_NOFOLLOW` + OS-lock-aware cleanup for `watch-live/` (used by auto-GC, `cache gc`, and `cache clean`).
+/// Actively running `sidra run --watch` binaries (holding `LOCK_SH` on `w_<pid>_<seq>.lock`) are NEVER deleted.
+def sweepOrCleanWatchLive(
+    globalCacheDir: String,
+    now: Int,
+    ttlMs: Int,
+    forceAllUnlocked: Bool,
+    dryRun: Bool,
+    tryRmdir: Bool,
+    filesOut: Cell Int,
+    bytesOut: Cell Int
+): Void = {
+    let wlDirPath = pathJoin(globalCacheDir, "watch-live");
+    withSafeDirRoot(globalCacheDir, globH -> {
+        withSafeDirChild(globH, "watch-live", wlH ->
+            match hostSafeDirListNames(wlH) {
+                None -> (),
+                Some(entries) -> {
+                    // Pass 1: binaries and `.dSYM` bundles
+                    let locksRev: Cell (List String) = cell Nil;
+                    let eCur = cell entries;
+                    while (match @eCur { Nil -> false, _ -> true }) {
+                        match @eCur {
+                            Cons(nm, etl) -> {
+                                eCur <- etl;
+                                if (isKnownWatchLiveLockName(nm)) {
+                                    locksRev <- Cons(nm, @locksRev)
+                                } else {
+                                    let isRegCand = isKnownWatchLiveBinName(nm);
+                                    let isDsymCand = isKnownWatchLiveDsymName(nm);
+                                    if (isRegCand || isDsymCand) {
+                                        let lockNm = watchLiveLockNameForEntry(nm);
+                                        let (canReclaim, hasLock, lockH) = probeWatchLiveLock(wlDirPath, wlH, lockNm);
+                                        if (canReclaim) {
+                                            let (kind, sz0, mt) = hostSafeDirStat(wlH, nm);
+                                            let age = if (mt > 0) now - mt else 0;
+                                            // If a companion `.lock` exists and we acquired LOCK_EX, the watch
+                                            // owner is provably dead; otherwise fall back to stale age / forceAll.
+                                            let shouldReclaim =
+                                                forceAllUnlocked || hasLock || ttlMs == 0 || (mt > 0 && age >= kStaleTmpAgeMs);
+                                            if (shouldReclaim) {
+                                                if (kind == 1 && isRegCand) {
+                                                    let sz = if (sz0 > 0) sz0 else 0;
+                                                    if (dryRun) {
+                                                        filesOut <- @filesOut + 1;
+                                                        bytesOut <- @bytesOut + sz
+                                                    } else if (hostSafeDirUnlinkReg(wlH, nm)) {
+                                                        filesOut <- @filesOut + 1;
+                                                        bytesOut <- @bytesOut + sz
+                                                    } else ()
+                                                } else if (kind == 2 && isDsymCand) {
+                                                    removeDsymDirSafe(wlH, nm, dryRun, filesOut, bytesOut)
+                                                }
+                                            };
+                                            if (lockH > 0) { let _ = hostFlockClose(lockH); () }
+                                        }
+                                    }
+                                }
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    // Pass 2: remove unlocked dead `.lock` sidecars after their binaries/dSYMs are gone
+                    let lCur = cell @locksRev;
+                    while (match @lCur { Nil -> false, _ -> true }) {
+                        match @lCur {
+                            Cons(lockNm, ltl) -> {
+                                lCur <- ltl;
+                                let (canReclaim, hasLock, lockH) = probeWatchLiveLock(wlDirPath, wlH, lockNm);
+                                if (canReclaim && hasLock) {
+                                    let base = strSlice(lockNm, 0, strLen(lockNm) - 5);
+                                    let (bk1, _, _) = hostSafeDirStat(wlH, base);
+                                    let (bk2, _, _) = hostSafeDirStat(wlH, base + ".exe");
+                                    let (dk1, _, _) = hostSafeDirStat(wlH, base + ".dSYM");
+                                    let (dk2, _, _) = hostSafeDirStat(wlH, base + ".exe.dSYM");
+                                    let binStillExists = bk1 != 0 || bk2 != 0 || dk1 != 0 || dk2 != 0;
+                                    if (!binStillExists && !dryRun) {
+                                        if (hostOs() == "windows") {
+                                            if (lockH > 0) { let _ = hostFlockClose(lockH); () };
+                                            let _ = hostSafeDirUnlinkReg(wlH, lockNm);
+                                            ()
+                                        } else {
+                                            let _ = hostSafeDirUnlinkReg(wlH, lockNm);
+                                            if (lockH > 0) { let _ = hostFlockClose(lockH); () }
+                                        }
+                                    } else if (lockH > 0) {
+                                        let _ = hostFlockClose(lockH);
+                                        ()
+                                    }
+                                }
+                            },
+                            Nil -> (),
+                        }
+                    }
+                },
+            }
+        );
+        if (tryRmdir && !dryRun) {
+            let _ = hostSafeDirRmdir(globH, "watch-live");
+            ()
+        }
+    })
+}
+
+/// Sweep stale/orphaned `watch-live/` binaries (`w_<pid>_<seq>` + `.dSYM` + `.lock`) under `globalCacheDir`.
+pub def sweepWatchLiveTier2(
+    globalCacheDir: String,
+    now: Int,
+    ttlMs: Int,
+    dryRun: Bool,
+    expiredFilesOut: Cell Int,
+    expiredBytesOut: Cell Int
+): Void =
+    sweepOrCleanWatchLive(globalCacheDir, now, ttlMs, false, dryRun, false, expiredFilesOut, expiredBytesOut)
+
+/// Clean verified Sidra scripts cache files + matching `.dSYM` bundles via `O_NOFOLLOW`,
+/// removing `scripts/` itself ONLY if empty afterwards.
+pub def cleanScriptsSafe(globalCacheDir: String, filesOut: Cell Int, bytesOut: Cell Int): Void = {
+    withSafeDirRoot(globalCacheDir, globH -> {
+        withSafeDirChild(globH, "scripts", scriptsH ->
+            match hostSafeDirListNames(scriptsH) {
+                None -> (),
+                Some(entries) -> {
+                    let cur = cell entries;
+                    while (match @cur { Nil -> false, _ -> true }) {
+                        match @cur {
+                            Cons(nm, tl) -> {
+                                cur <- tl;
+                                let (kind, sz0, _) = hostSafeDirStat(scriptsH, nm);
+                                if (kind == 1 && isKnownCacheFile("scripts", nm)) {
+                                    let sz = if (sz0 > 0) sz0 else 0;
+                                    if (hostSafeDirUnlinkReg(scriptsH, nm)) {
+                                        filesOut <- @filesOut + 1;
+                                        bytesOut <- @bytesOut + sz
+                                    }
+                                } else if (kind == 2 && isKnownScriptDsymName(nm)) {
+                                    removeDsymDirSafe(scriptsH, nm, false, filesOut, bytesOut)
+                                }
+                            },
+                            Nil -> (),
+                        }
+                    }
+                },
+            }
+        );
+        let _ = hostSafeDirRmdir(globH, "scripts");
+        ()
+    })
+}
+
+/// Clean verified Sidra `watch-live/` staging files + matching `.dSYM` bundles via `O_NOFOLLOW`,
+/// preserving any binary actively locked by a running `sidra run --watch` instance and removing
+/// `watch-live/` itself ONLY if empty afterwards.
+pub def cleanWatchLiveSafe(globalCacheDir: String, filesOut: Cell Int, bytesOut: Cell Int): Void =
+    sweepOrCleanWatchLive(globalCacheDir, nowMs(), 0, true, false, true, filesOut, bytesOut)
