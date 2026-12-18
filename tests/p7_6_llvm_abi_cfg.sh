@@ -8,6 +8,26 @@ SIDRA_TEST_PREFIX="sidra_p7_6_tests"
 . "$(dirname "$0")/lib_llvm_test.sh"
 
 # ==============================================================================
+# A one-digit prefix and one base-62 digit cover 26 + 26*62 SSA
+# definitions. Opaque external calls give one non-foldable result each.
+"$PYTHON" - "$TMP_DIR/ordinal.sdr" <<'PY'
+import sys
+with open(sys.argv[1], "w") as f:
+    print('extern "sample" def sample(i: Int): Int', file=f)
+    print('def main(): Void = {', file=f)
+    for i in range(1640):
+        print(f"    let _ = sample({i});", file=f)
+    print("    ()\n}", file=f)
+PY
+"$SIDRA_BIN" --no-project -O0 -e "$TMP_DIR/ordinal.sdr" -o "$TMP_DIR/ordinal.ll"
+verify_ir "$TMP_DIR/ordinal.ll"
+"$PYTHON" - "$TMP_DIR/ordinal.ll" <<'PY'
+import re, sys
+calls = re.findall(r"^(%\w+)=call i64 @sample\(i64 (\d+)\)", open(sys.argv[1]).read(), re.M)
+assert len(calls) == len(set(reg for reg, _ in calls)) == 1640
+assert calls[-4:] == [("%Y9", "1636"), ("%Z9", "1637"), ("%AAA", "1638"), ("%BAA", "1639")], calls[-4:]
+PY
+
 # 1. Core P7.6 Single-CGU IR + Runtime + GC Stress + Debug + Freestanding
 # ==============================================================================
 cat > "$TMP_DIR/p76_core.sdr" << 'EOF'
@@ -296,7 +316,7 @@ assert thk_m, f"expected on-demand $cls thunk tail-calling fastcc in IR"
 
 # C callback trampoline for fastcc fn uses `call fastcc`
 cb = fn_body("__sdr_cb_cbMul")
-assert "call fastcc i32 @__sdr_fn_cbMul(i32 " in cb, f"C callback trampoline must call fastcc @__sdr_fn_cbMul: {cb}"
+assert re.search(r"call fastcc i32 @__sdr_fn_cbMul\(i32\s*%carg0\)", cb), f"C callback trampoline must call fastcc @__sdr_fn_cbMul: {cb}"
 
 # SAT worker & wrapper both use fastcc without %fvs
 sh = fn_body("sumSatTree$sat").splitlines()[0]
@@ -328,17 +348,17 @@ assert "select i1 " in pif and "br i1 " not in pif, f"pureIf must fold to select
 # 3) Pure-local pointer Cell bare `alloca ptr, align 8` zero-init & zero heap cell alloc / zero write barrier
 lpc = fn_body("localPtrCellStress")
 assert "alloca { i64, ptr }" not in lpc, f"localPtrCellStress must NOT emit boxed {{ i64, ptr }} alloca:\n{lpc}"
-assert "alloca ptr, align 8" in lpc and "store ptr null, ptr " in lpc, f"localPtrCellStress must zero-init bare alloca ptr:\n{lpc}"
+assert "alloca ptr, align 8" in lpc and re.search(r"store ptr null,\s*ptr\s*%", lpc), f"localPtrCellStress must zero-init bare alloca ptr:\n{lpc}"
 assert "@gc_write_barrier" not in lpc, f"stack pointer Cell stores must NOT emit write barrier:\n{lpc}"
 
 # 4) Redundant post-call poll pruned before entry-polled `prunedWhileLoop` and inside `while` loop body,
 #    while preserved before `shortElided` AND on pure arithmetic unwind chains (`mode == 2`)
 cpp = fn_body("callerWithPrunedPostCall")
-assert re.search(r'call fastcc i64 @__sdr_fn_callerWithPrunedPostCall\(i64 %\w+, i64 0,[^\n]+\n\s*%[^\n]*load atomic i32, ptr @__sdr_gc_stw_requested', cpp), f"expected post-call poll on branch followed by shortElided:\n{cpp}"
-assert re.search(r'call fastcc i64 @__sdr_fn_callerWithPrunedPostCall\(i64 %\w+, i64 2,[^\n]+\n\s*%[^\n]*load atomic i32, ptr @__sdr_gc_stw_requested', cpp), f"expected post-call poll on pure arithmetic unwind chain (mode 2):\n{cpp}"
-assert re.search(r'call fastcc i64 @__sdr_fn_callerWithPrunedPostCall\(i64 %\w+, i64 1,[^\n]+\n\s*%[^\n]*call fastcc i64 @__sdr_fn_prunedWhileLoop', cpp), f"expected NO post-call poll before entry-polled prunedWhileLoop:\n{cpp}"
+assert re.search(r'call fastcc i64 @__sdr_fn_callerWithPrunedPostCall\(i64\s*%\w+,\s*i64 0,[^\n]+\n\s*%[^\n]*load atomic i32, ptr @__sdr_gc_stw_requested', cpp), f"expected post-call poll on branch followed by shortElided:\n{cpp}"
+assert re.search(r'call fastcc i64 @__sdr_fn_callerWithPrunedPostCall\(i64\s*%\w+,\s*i64 2,[^\n]+\n\s*%[^\n]*load atomic i32, ptr @__sdr_gc_stw_requested', cpp), f"expected post-call poll on pure arithmetic unwind chain (mode 2):\n{cpp}"
+assert re.search(r'call fastcc i64 @__sdr_fn_callerWithPrunedPostCall\(i64\s*%\w+,\s*i64 1,[^\n]+\n\s*%[^\n]*call fastcc i64 @__sdr_fn_prunedWhileLoop', cpp), f"expected NO post-call poll before entry-polled prunedWhileLoop:\n{cpp}"
 slc = fn_body("sccLoopCaller")
-assert re.search(r'call fastcc i64 @__sdr_fn_sccLoopCallee\(i64 0\)\n\s*br label %while\.cond\.', slc), f"expected NO post-call poll at end of polled while.body before back-edge:\n{slc}"
+assert re.search(r'call fastcc i64 @__sdr_fn_sccLoopCallee\(i64 0\)\n\s*br label\s*%while\.cond\.', slc), f"expected NO post-call poll at end of polled while.body before back-edge:\n{slc}"
 blc = fn_body("boundedLoopCond")
 assert "@gc_safepoint_slow()" in blc, f"boundedLoopCond must keep safepoint polls:\n{blc}"
 

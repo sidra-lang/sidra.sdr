@@ -99,7 +99,7 @@ for fname in ["readCustomRec", "bumpCustomRec"]:
     fn_ir = get_fn(fname)
     cell_loads = 0
     for line in fn_ir.splitlines():
-        m = re.search(r'^\s*%[^\n]*=\s*load [^\n]*!tbaa !(\d+)', line)
+        m = re.search(r'^\s*%[^\n]*=\s*load [^\n]*!tbaa\s*!(\d+)', line)
         if m and m.group(1) in cell_tbaa_tags:
             cell_loads += 1
             assert "!invariant.group" not in line, f"cell load in {fname} must NOT have !invariant.group: {line}"

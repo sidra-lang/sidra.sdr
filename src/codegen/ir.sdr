@@ -18,6 +18,7 @@ use host_ffi.hostRealpath
 use scope_region.{optimizeScopeRegions, regionWordCount, regionMaskFits, regionTaglessMaskFits, regionNodeHeader}
 use diag.{diagGetFile, diagSpanLineCol, hexDigitUpperByte}
 use ast.{
+    forEachZip,
     Span, emptySpan, typeToString,
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, freshSlotName,
     schemeBody, typesEqual, assocLookup, eachChild, anyChild,
@@ -1551,6 +1552,7 @@ pub data LoweredBytes { lbPtr: String, lbReleaseCond: Option String, lbStackSlot
 pub data StructTypePool {
     StructTypePool {
         stpMap: Map String String,
+        stpOperands: Map String String,
         stpCnt: Cell Int,
         stpDecls: Bytes,
     },
@@ -1559,6 +1561,7 @@ pub data StructTypePool {
 pub def newStructTypePool(): StructTypePool =
     StructTypePool {
         stpMap: mapNew(),
+        stpOperands: mapNew(),
         stpCnt: cell 0,
         stpDecls: bytesNew(),
     }
@@ -1767,6 +1770,9 @@ pub data ModEmitCtx {
     mcDbgDeferredTypes: Map String (Int, String, Int),
     mcDbgDeferredOrder: Vec String,
     mcMetaCache: Map String Int,
+    mcTbaaRefs: Map String String,
+    mcParamAttrs: Map String String,
+    mcRetAttrs: Map String String,
     mcMultiCgu: Bool,
     mcIsBootCgu: Bool,
     mcDefinedInCgu: Map String Bool,
@@ -2706,13 +2712,21 @@ pub def internMetaNode(mctx: ModEmitCtx, key: String, body: String): Int =
         },
     }
 
-def tbaaAccessTag(mctx: ModEmitCtx, nodeName: String): String = {
-    let rootId = internMetaNode(mctx, "tbaa:root", "!{!\"Sidra TBAA\"}");
-    let charId = internMetaNode(mctx, "tbaa:char", "!{!\"omnipotent char\", !" + intToStr(rootId) + ", i64 0}");
-    let tyId = internMetaNode(mctx, "tbaa:ty:" + nodeName, "!{!\"" + nodeName + "\", !" + intToStr(charId) + ", i64 0}");
-    let tagId = internMetaNode(mctx, "tbaa:tag:" + nodeName, "!{!" + intToStr(tyId) + ", !" + intToStr(tyId) + ", i64 0}");
-    "!" + intToStr(tagId)
-}
+// Cache the complete operand per module, including the ! sigil. On a hit
+// avoid rebuilding all four metadata node bodies and their decimal IDs.
+def tbaaAccessTag(mctx: ModEmitCtx, nodeName: String): String =
+    match mapGet(mctx.mcTbaaRefs, nodeName) {
+        Some(tag) -> tag,
+        None -> {
+            let rootId = internMetaNode(mctx, "tbaa:root", "!{!\"Sidra TBAA\"}");
+            let charId = internMetaNode(mctx, "tbaa:char", "!{!\"omnipotent char\", !" + intToStr(rootId) + ", i64 0}");
+            let tyId = internMetaNode(mctx, "tbaa:ty:" + nodeName, "!{!\"" + nodeName + "\", !" + intToStr(charId) + ", i64 0}");
+            let tagId = internMetaNode(mctx, "tbaa:tag:" + nodeName, "!{!" + intToStr(tyId) + ", !" + intToStr(tyId) + ", i64 0}");
+            let tag = "!" + intToStr(tagId);
+            mapInsert(mctx.mcTbaaRefs, nodeName, tag);
+            tag
+        },
+    }
 
 pub def tbaaAdtTag(mctx: ModEmitCtx): String = tbaaAccessTag(mctx, "sidra_adt_tag")
 
@@ -2951,65 +2965,64 @@ def isRawPtrOrHandleType(ty: Type): Bool = match ty {
     _ -> false,
 }
 
+// Only a completed root query is independent of the recursion path and
+// depth budget. Cache plain TyCon names within this module. Generic types
+// and function types have no such key and go through the original queries.
+def renderTypeAttrs(mctx: ModEmitCtx, ty: Type, llvmTy: String, param: Bool): String = {
+    let attrsRev = cell Nil;
+    if (isSidraNoUndefType(ty)) attrsRev <- Cons("noundef", @attrsRev);
+    if (llvmTy == "ptr") {
+        match heapPtrDerefSpec(mctx, ty) {
+            Some((sz, isNonNull)) -> {
+                if (isNonNull) {
+                    attrsRev <- Cons("nonnull", @attrsRev);
+                    attrsRev <- Cons("dereferenceable(" + intToStr(sz) + ")", @attrsRev)
+                } else {
+                    attrsRev <- Cons("dereferenceable_or_null(" + intToStr(sz) + ")", @attrsRev)
+                };
+                attrsRev <- Cons("align 8", @attrsRev)
+            },
+            None -> (),
+        };
+        if (param && isDeeplyImmutableType(mctx.mcAdtReg, ty)) attrsRev <- Cons("readonly", @attrsRev)
+    };
+    match listRev(@attrsRev) {
+        Nil -> llvmTy,
+        attrs -> if (param) llvmTy + " " + strJoin(attrs, " ") else strJoin(attrs, " ") + " " + llvmTy,
+    }
+}
+
+def formattedType(mctx: ModEmitCtx, ty: Type, llvmTy: String, param: Bool): String =
+    if (mctx.mcDebug) llvmTy
+    else match ty {
+        TyCon(name) if (llvmTy == "ptr") -> {
+            let cache = if (param) mctx.mcParamAttrs else mctx.mcRetAttrs;
+            match mapGet(cache, name) {
+                Some(s) -> s,
+                None -> {
+                    let s = renderTypeAttrs(mctx, ty, llvmTy, param);
+                    mapInsert(cache, name, s);
+                    s
+                },
+            }
+        },
+        _ -> renderTypeAttrs(mctx, ty, llvmTy, param),
+    }
+
 pub def formatSidraRetPrefix(mctx: ModEmitCtx, retSidraTy: Type): String =
     if (isVoidSidraType(retSidraTy)) "void"
-    else {
-        let retLlvm = getFnRetLlvmType(retSidraTy);
-        if (mctx.mcDebug) retLlvm
-        else {
-            let attrsRev = cell Nil;
-            if (isSidraNoUndefType(retSidraTy)) attrsRev <- Cons("noundef", @attrsRev);
-            if (retLlvm == "ptr") {
-                match heapPtrDerefSpec(mctx, retSidraTy) {
-                    Some((sz, isNonNull)) -> {
-                        if (isNonNull) {
-                            attrsRev <- Cons("nonnull", @attrsRev);
-                            attrsRev <- Cons("dereferenceable(" + intToStr(sz) + ")", @attrsRev)
-                        } else {
-                            attrsRev <- Cons("dereferenceable_or_null(" + intToStr(sz) + ")", @attrsRev)
-                        };
-                        attrsRev <- Cons("align 8", @attrsRev)
-                    },
-                    None -> (),
-                }
-            };
-            match listRev(@attrsRev) {
-                Nil -> retLlvm,
-                attrs -> strJoin(attrs, " ") + " " + retLlvm,
-            }
-        }
-    }
+    else formattedType(mctx, retSidraTy, getFnRetLlvmType(retSidraTy), false)
 
 pub def formatSidraParamTypeAndAttrs(
     mctx: ModEmitCtx, fnName: String, paramIdx: Int, pSidraTy: Type, pLlvmTy: String
-): String =
-    if (mctx.mcDebug) pLlvmTy
-    else {
-        let attrsRev = cell Nil;
-        if (isSidraNoUndefType(pSidraTy)) attrsRev <- Cons("noundef", @attrsRev);
-        if (pLlvmTy == "ptr") {
-            match heapPtrDerefSpec(mctx, pSidraTy) {
-                Some((sz, isNonNull)) -> {
-                    if (isNonNull) {
-                        attrsRev <- Cons("nonnull", @attrsRev);
-                        attrsRev <- Cons("dereferenceable(" + intToStr(sz) + ")", @attrsRev)
-                    } else {
-                        attrsRev <- Cons("dereferenceable_or_null(" + intToStr(sz) + ")", @attrsRev)
-                    };
-                    attrsRev <- Cons("align 8", @attrsRev)
-                },
-                None -> (),
-            };
-            if (isDeeplyImmutableType(mctx.mcAdtReg, pSidraTy)) attrsRev <- Cons("readonly", @attrsRev);
-            if (!mctx.mcIsLayoutOnly && !isRawPtrOrHandleType(pSidraTy) && lookupParamEscapeRank(mctx.mcParamEscapes, fnName, paramIdx) == 0) {
-                attrsRev <- Cons("nocapture", @attrsRev)
-            }
-        };
-        match listRev(@attrsRev) {
-            Nil -> pLlvmTy,
-            attrs -> pLlvmTy + " " + strJoin(attrs, " "),
-        }
-    }
+): String = {
+    let base = formattedType(mctx, pSidraTy, pLlvmTy, true);
+    // Escape rank belongs to the particular function and parameter.
+    if (pLlvmTy == "ptr" && !mctx.mcDebug && !mctx.mcIsLayoutOnly
+        && !isRawPtrOrHandleType(pSidraTy) && lookupParamEscapeRank(mctx.mcParamEscapes, fnName, paramIdx) == 0)
+        base + " nocapture"
+    else base
+}
 
 pub def formatSidraFvsParam(mctx: ModEmitCtx, fd: FunDef, fnMemEff: Int, isExportedFn: Bool): String =
     if (mctx.mcDebug) {
@@ -3628,6 +3641,21 @@ pub def newFnEmitCtxDebug(mctx: ModEmitCtx, fnName: String, displayName: String,
     }
 }
 
+// Start with a letter so no ordinal can turn into an LLVM numeric slot.
+def ordinalName(prefix: String, i: Int): String = {
+    let b = bytesNew();
+    bytesPushStr(b, prefix);
+    bytesPushByte(b, 65 + i % 26);
+    // Bijective base 62 after the initial letter. No leading zero aliases.
+    let n = cell (i / 26);
+    while (@n > 0) {
+        let d = @n - 1;
+        bytesPushByte(b, strByteAt("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", d % 62));
+        n <- d / 62
+    };
+    bytesToString(b)
+}
+
 // Registers and blocks share LLVM's local namespace. Reserve [A-Z] for
 // temporaries and _[A-Z] for blocks. Arguments and named labels start with
 // lowercase letters or __. Numeric LLVM slots would depend on print order
@@ -3635,17 +3663,7 @@ pub def newFnEmitCtxDebug(mctx: ModEmitCtx, fnName: String, displayName: String,
 def localName(pool: Vec String, prefix: String, idx: Int): String = {
     while (vecLen(pool) <= idx) {
         let i = vecLen(pool);
-        let b = bytesNew();
-        bytesPushStr(b, prefix);
-        bytesPushByte(b, 65 + i % 26);
-        // Bijective base 62 after the initial letter. No leading zero aliases.
-        let n = cell (i / 26);
-        while (@n > 0) {
-            let d = @n - 1;
-            bytesPushByte(b, strByteAt("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", d % 62));
-            n <- d / 62
-        };
-        vecPush(pool, bytesToString(b))
+        vecPush(pool, ordinalName(prefix, i))
     };
     vecGetOr(pool, idx, "")
 }
@@ -3698,10 +3716,14 @@ pub def isBlockEmptyOpen(fctx: FnEmitCtx, blkIdx: Int): Bool = {
     !@bb.bbTerm && bytesLen(bb.bbInstrs) == 0
 }
 
-def emitBlockLine(fctx: FnEmitCtx, line: String, terminate: Bool): Void = {
+def emitBlockLine(fctx: FnEmitCtx, reg: String, line: String, terminate: Bool): Void = {
     let bb = vecGetOr(fctx.fcBlocks, @fctx.fcCurBlk, fctx.fcDummyBlk);
     if (!@bb.bbTerm) {
         if (fctx.fcDebug) bytesPushStr(bb.bbInstrs, "  ");
+        if (strLen(reg) > 0) {
+            bytesPushStr(bb.bbInstrs, reg);
+            bytesPushStr(bb.bbInstrs, if (fctx.fcDebug) " = " else "=")
+        };
         bytesPushStr(bb.bbInstrs, line);
         if (fctx.fcDebug) {
             let loc = @fctx.fcCurLocId;
@@ -3715,13 +3737,13 @@ def emitBlockLine(fctx: FnEmitCtx, line: String, terminate: Bool): Void = {
     }
 }
 
-pub def emitLine(fctx: FnEmitCtx, line: String): Void = emitBlockLine(fctx, line, false)
+pub def emitLine(fctx: FnEmitCtx, line: String): Void = emitBlockLine(fctx, "", line, false)
 
-pub def emitTermLine(fctx: FnEmitCtx, line: String): Void = emitBlockLine(fctx, line, true)
+pub def emitTermLine(fctx: FnEmitCtx, line: String): Void = emitBlockLine(fctx, "", line, true)
 
 pub def emitAssign(fctx: FnEmitCtx, rhs: String): String = {
     let reg = freshReg(fctx);
-    emitLine(fctx, reg + (if (fctx.fcDebug) " = " else "=") + rhs);
+    emitBlockLine(fctx, reg, rhs, false);
     reg
 }
 
@@ -3734,7 +3756,7 @@ def internLlvmStructTypeMin(fctx: FnEmitCtx, llvmTy: String, minLen: Int): Strin
             None -> {
                 let id = @stp.stpCnt;
                 stp.stpCnt <- id + 1;
-                let nm = "%st." + intToStr(id);
+                let nm = if (fctx.fcDebug) "%st." + intToStr(id) else ordinalName("%t", id);
                 mapInsert(stp.stpMap, llvmTy, nm);
                 bytesPushStr(stp.stpDecls, nm);
                 bytesPushStr(stp.stpDecls, " = type ");
@@ -3782,12 +3804,42 @@ pub def emitEntryAllocaZeroedAlign8(fctx: FnEmitCtx, llvmTy: String): String = {
     reg
 }
 
+// Use compact spelling only when rendering instruction operands. Keep the
+// canonical type strings used by ABI checks, interning and signatures intact.
+// Only remove spaces next to aggregate punctuation, never the " x " in arrays.
+pub def operandType(fctx: FnEmitCtx, ty: String): String =
+    if (fctx.fcDebug || strLen(ty) == 0 || strByteAt(ty, 0) != 123) ty
+    else match fctx.fcStructTypes {
+        None -> ty,
+        Some(pool) -> match mapGet(pool.stpOperands, ty) {
+            Some(spelling) -> spelling,
+            None -> {
+                let b = bytesNew();
+                let i = cell 0;
+                while (@i < strLen(ty)) {
+                    let c = strByteAt(ty, @i);
+                    if (c != 32 || !(strByteAt(ty, @i - 1) == 123 || strByteAt(ty, @i - 1) == 44
+                        || (@i + 1 < strLen(ty) && strByteAt(ty, @i + 1) == 125))) bytesPushByte(b, c);
+                    i <- @i + 1
+                };
+                let spelling = bytesToString(b);
+                mapInsert(pool.stpOperands, ty, spelling);
+                spelling
+            },
+        },
+    }
+
+// SSA and global references delimit themselves. Literals such as null,
+// zeroinitializer and constant expressions still need a separator.
+def operandSpace(v: String): String =
+    if (strLen(v) > 0 && (strByteAt(v, 0) == 37 || strByteAt(v, 0) == 64)) "" else " "
+
 pub def emitBr(fctx: FnEmitCtx, targetBlk: Int): Void =
-    emitTermLine(fctx, "br label %" + blockLabel(fctx, targetBlk))
+    emitTermLine(fctx, "br label%" + blockLabel(fctx, targetBlk))
 
 pub def emitCondBrProf(fctx: FnEmitCtx, condVal: String, thenBlk: Int, elseBlk: Int, profRef: String): Void = {
-    let profSuffix = if (strLen(profRef) > 0) ", !prof " + profRef else "";
-    emitTermLine(fctx, "br i1 " + condVal + ", label %" + blockLabel(fctx, thenBlk) + ", label %" + blockLabel(fctx, elseBlk) + profSuffix)
+    let profSuffix = if (strLen(profRef) > 0) ",!prof " + profRef else "";
+    emitTermLine(fctx, "br i1 " + condVal + ",label%" + blockLabel(fctx, thenBlk) + ",label%" + blockLabel(fctx, elseBlk) + profSuffix)
 }
 
 pub def emitCondBr(fctx: FnEmitCtx, condVal: String, thenBlk: Int, elseBlk: Int): Void =
@@ -3797,7 +3849,7 @@ pub def emitStructFieldPtr(fctx: FnEmitCtx, structTy: String, basePtr: String, f
     if (fieldIdx == 0) basePtr
     else {
         let tyRef = internLlvmStructTypeMin(fctx, structTy, 8);
-        emitAssign(fctx, "getelementptr inbounds " + tyRef + ", ptr " + basePtr + ", i32 0, i32 " + intToStr(fieldIdx))
+        emitAssign(fctx, "getelementptr inbounds" + operandSpace(tyRef) + tyRef + ",ptr" + operandSpace(basePtr) + basePtr + ",i32 0,i32 " + intToStr(fieldIdx))
     }
 
 pub def emitLifetimeStart(fctx: FnEmitCtx, sizeBytes: Int, ptrReg: String): Void =
@@ -3814,14 +3866,14 @@ pub def emitGepRaw(fctx: FnEmitCtx, elemTy: String, basePtr: String, idx64Val: S
     if (idx64Val == "0") basePtr
     else {
         let tyRef = internLlvmStructTypeMin(fctx, elemTy, 8);
-        emitAssign(fctx, "getelementptr " + tyRef + ", ptr " + basePtr + ", i64 " + idx64Val)
+        emitAssign(fctx, "getelementptr " + tyRef + ",ptr" + operandSpace(basePtr) + basePtr + ",i64" + operandSpace(idx64Val) + idx64Val)
     }
 
 pub def emitGep(fctx: FnEmitCtx, elemTy: String, basePtr: String, idx64Val: String): String =
     if (idx64Val == "0") basePtr
     else {
         let tyRef = internLlvmStructTypeMin(fctx, elemTy, 8);
-        emitAssign(fctx, "getelementptr inbounds " + tyRef + ", ptr " + basePtr + ", i64 " + idx64Val)
+        emitAssign(fctx, "getelementptr inbounds" + operandSpace(tyRef) + tyRef + ",ptr" + operandSpace(basePtr) + basePtr + ",i64" + operandSpace(idx64Val) + idx64Val)
     }
 
 pub def getOrCreateMatchFailBlk(fctx: FnEmitCtx): Int = {
@@ -3843,37 +3895,40 @@ def isLlvmVectorType(llvmTy: String): Bool =
     strLen(llvmTy) > 0 && strByteAt(llvmTy, 0) == 60
 
 def formatLoadStoreMetaSuffix(invGroup: Bool, tbaaRef: String, rangeRef: String): String =
-    (if (invGroup) ", !invariant.group !0" else "")
-    + (if (strLen(tbaaRef) > 0) ", !tbaa " + tbaaRef else "")
-    + (if (strLen(rangeRef) > 0) ", !range " + rangeRef else "")
+    (if (invGroup) ",!invariant.group!0" else "")
+    + (if (strLen(tbaaRef) > 0) ",!tbaa" + tbaaRef else "")
+    + (if (strLen(rangeRef) > 0) ",!range " + rangeRef else "")
 
-pub def emitLoadMeta(fctx: FnEmitCtx, llvmTy: String, ptrVal: String, tbaaRef: String, rangeRef: String): String = {
-    let alignPart = if (isLlvmVectorType(llvmTy)) ", align " + intToStr(@gActivePtrSize) else "";
-    emitAssign(fctx, "load " + llvmTy + ", ptr " + ptrVal + alignPart + formatLoadStoreMetaSuffix(false, tbaaRef, rangeRef))
+def emitLoadOperand(fctx: FnEmitCtx, llvmTy: String, ptrVal: String, invGroup: Bool, tbaaRef: String, rangeRef: String): String = {
+    let alignPart = if (isLlvmVectorType(llvmTy)) ",align " + intToStr(@gActivePtrSize) else "";
+    emitAssign(fctx, "load " + operandType(fctx, llvmTy) + ",ptr" + operandSpace(ptrVal) + ptrVal
+        + alignPart + formatLoadStoreMetaSuffix(invGroup, tbaaRef, rangeRef))
 }
+
+pub def emitLoadMeta(fctx: FnEmitCtx, llvmTy: String, ptrVal: String, tbaaRef: String, rangeRef: String): String =
+    emitLoadOperand(fctx, llvmTy, ptrVal, false, tbaaRef, rangeRef)
 
 pub def emitLoad(fctx: FnEmitCtx, llvmTy: String, ptrVal: String): String =
     emitLoadMeta(fctx, llvmTy, ptrVal, "", "")
 
-pub def emitInvariantLoadMeta(fctx: FnEmitCtx, llvmTy: String, ptrVal: String, tbaaRef: String, rangeRef: String): String = {
-    let alignPart = if (isLlvmVectorType(llvmTy)) ", align " + intToStr(@gActivePtrSize) else "";
-    emitAssign(fctx, "load " + llvmTy + ", ptr " + ptrVal + alignPart + formatLoadStoreMetaSuffix(true, tbaaRef, rangeRef))
+pub def emitInvariantLoadMeta(fctx: FnEmitCtx, llvmTy: String, ptrVal: String, tbaaRef: String, rangeRef: String): String =
+    emitLoadOperand(fctx, llvmTy, ptrVal, true, tbaaRef, rangeRef)
+
+def emitStoreOperand(fctx: FnEmitCtx, llvmTy: String, val: String, ptrVal: String, invGroup: Bool, tbaaRef: String): Void = {
+    let normVal = if (llvmTy == "ptr" && val == "0") "null" else val;
+    let alignPart = if (isLlvmVectorType(llvmTy)) ",align " + intToStr(@gActivePtrSize) else "";
+    emitLine(fctx, "store " + operandType(fctx, llvmTy) + operandSpace(normVal) + normVal
+        + ",ptr" + operandSpace(ptrVal) + ptrVal + alignPart + formatLoadStoreMetaSuffix(invGroup, tbaaRef, ""))
 }
 
-pub def emitStoreMeta(fctx: FnEmitCtx, llvmTy: String, val: String, ptrVal: String, tbaaRef: String): Void = {
-    let normVal = if (llvmTy == "ptr" && val == "0") "null" else val;
-    let alignPart = if (isLlvmVectorType(llvmTy)) ", align " + intToStr(@gActivePtrSize) else "";
-    emitLine(fctx, "store " + llvmTy + " " + normVal + ", ptr " + ptrVal + alignPart + formatLoadStoreMetaSuffix(false, tbaaRef, ""))
-}
+pub def emitStoreMeta(fctx: FnEmitCtx, llvmTy: String, val: String, ptrVal: String, tbaaRef: String): Void =
+    emitStoreOperand(fctx, llvmTy, val, ptrVal, false, tbaaRef)
 
 pub def emitStore(fctx: FnEmitCtx, llvmTy: String, val: String, ptrVal: String): Void =
     emitStoreMeta(fctx, llvmTy, val, ptrVal, "")
 
-pub def emitInvariantStoreMeta(fctx: FnEmitCtx, llvmTy: String, val: String, ptrVal: String, tbaaRef: String): Void = {
-    let normVal = if (llvmTy == "ptr" && val == "0") "null" else val;
-    let alignPart = if (isLlvmVectorType(llvmTy)) ", align " + intToStr(@gActivePtrSize) else "";
-    emitLine(fctx, "store " + llvmTy + " " + normVal + ", ptr " + ptrVal + alignPart + formatLoadStoreMetaSuffix(true, tbaaRef, ""))
-}
+pub def emitInvariantStoreMeta(fctx: FnEmitCtx, llvmTy: String, val: String, ptrVal: String, tbaaRef: String): Void =
+    emitStoreOperand(fctx, llvmTy, val, ptrVal, true, tbaaRef)
 
 pub def emitLaunderInvariantGroup(fctx: FnEmitCtx, ptrVal: String): String =
     emitAssign(fctx, "call ptr @llvm.launder.invariant.group.p0(ptr " + ptrVal + ")")
@@ -5719,17 +5774,15 @@ pub def emitArrayAllocation(
     }
 
 
-def zipTypedArgs(argTys: List String, argVals: List String): List String = match (argTys, argVals) {
-    (Cons(t, rt), Cons(v, rv)) -> {
-        let normV = if (t == "ptr" && v == "0") "null" else v;
-        Cons(t + " " + normV, zipTypedArgs(rt, rv))
-    },
-    _ -> Nil,
+pub def formatTypedArgs(argTys: List String, argVals: List String): String = {
+    let out = bytesNew();
+    forEachZip(argTys, argVals, (ty, v) -> {
+        if (bytesLen(out) > 0) bytesPushByte(out, 44);
+        let value = if (ty == "ptr" && v == "0") "null" else v;
+        bytesPushStr(out, ty + operandSpace(value) + value)
+    });
+    bytesToString(out)
 }
-
-pub def formatTypedArgs(argTys: List String, argVals: List String): String =
-    strJoin(zipTypedArgs(argTys, argVals), ", ")
-
 
 def emitDeclareEntries(out: Bytes, declaredSyms: Map String Bool, decls: List (String, String)): Void = {
     forEach(decls, ((sym, line)) -> {

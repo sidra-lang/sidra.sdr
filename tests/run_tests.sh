@@ -1608,7 +1608,7 @@ if awk '/define .*@__sdr_fn_makeView\(/,/^}/' "$TMP_DIR/t23_unbox.ll" | grep -q 
     echo "FAIL [transparent_adt_unbox_ir]: makeView should not call gc_alloc for small non-recursive ADT" >&2
     exit 1
 fi
-if ! awk '/define .*@__sdr_fn_makeView\(/,/^}/' "$TMP_DIR/t23_unbox.ll" | grep -q "insertvalue { ptr, i64, i64 }"; then
+if ! awk '/define .*@__sdr_fn_makeView\(/,/^}/' "$TMP_DIR/t23_unbox.ll" | grep -Fq "insertvalue {ptr,i64,i64}"; then
     echo "FAIL [transparent_adt_unbox_ir]: expected flat LLVM struct { ptr, i64, i64 } for BytesView" >&2
     exit 1
 fi
@@ -11331,7 +11331,7 @@ fi
 
 "$SIDRA_BIN" -e -o "$TMP_DIR/owned_container.ll" tests/owned_container.sdr
 OWNED_IR="$(sed -n '/^define .*@__sdr_fn_scalarGrowth(/,/^}/p' "$TMP_DIR/owned_container.ll")"
-OWNED_COMPACT_TY="$(sed -n 's/^\(%st\.[0-9][0-9]*\) = type { { i64, ptr }, { i64, i64 } }$/\1/p' "$TMP_DIR/owned_container.ll" | head -n 1)"
+OWNED_COMPACT_TY="$(sed -n 's/^\(%t[A-Z][a-zA-Z0-9]*\) = type { { i64, ptr }, { i64, i64 } }$/\1/p' "$TMP_DIR/owned_container.ll" | head -n 1)"
 if [ -n "$OWNED_COMPACT_TY" ]; then
     assert_eq "compact_container_slots" 1 "$(printf '%s\n' "$OWNED_IR" | grep -c "alloca ${OWNED_COMPACT_TY}\$")"
 else
@@ -29112,10 +29112,10 @@ import re, sys
 ir = open(sys.argv[1]).read()
 
 # (a) Named struct type interning is present
-assert re.search(r'^%st\.\d+ = type \{', ir, re.M), "expected %st.N = type { ... } declaration"
+assert re.search(r'^%t[A-Z][a-zA-Z0-9]* = type \{', ir, re.M), "expected %t... = type { ... } declaration"
 
 # (b) Zero-offset GEP (, i32 0, i32 0) is eliminated
-assert not re.search(r'getelementptr inbounds .*?, i32 0, i32 0\b', ir), "found redundant zero-offset struct GEP"
+assert not re.search(r'getelementptr inbounds[^\n]*?,\s*i32 0,\s*i32 0\b', ir), "found redundant zero-offset struct GEP"
 
 def get_fn(name_sub):
     m = re.search(r'(define [^{]*@"?[^"\s(]*' + re.escape(name_sub) + r'[^"\s(]*"?\([^{]*\{.*?\n\})', ir, re.S)
@@ -30598,11 +30598,11 @@ def main() = {
 EOF
 "$SIDRA_BIN" -e "$T96_DIR/t95_inv_group.sdr" -o "$T96_DIR/t95_inv_group.ll"
 "$PYTHON" - "$T96_DIR/t95_inv_group.ll" << 'PYEOF'
-import sys
+import re, sys
 ir = open(sys.argv[1]).read()
 assert '!0 = !{}' in ir, "missing !0 = !{} metadata node"
-assert '!invariant.group !0' in ir, "missing !invariant.group !0 on immutable loads/stores"
-inv_loads = sum(1 for ln in ir.splitlines() if '!invariant.group !0' in ln and 'load ' in ln)
+assert re.search(r'!invariant\.group\s*!0\b', ir), "missing !invariant.group !0 on immutable loads/stores"
+inv_loads = sum(1 for ln in ir.splitlines() if re.search(r'!invariant\.group\s*!0\b', ln) and 'load ' in ln)
 assert inv_loads >= 5, f"expected >= 5 invariant.group loads, got {inv_loads}"
 print(f"OK: !invariant.group metadata verified ({inv_loads} annotated loads)")
 PYEOF
@@ -30687,12 +30687,12 @@ body = m.group(1)
 ptr_inv_loads = [ln for ln in body.splitlines() if 'load ptr,' in ln and '!invariant.group' in ln]
 assert not ptr_inv_loads, f"GC-pointer field load MUST NOT carry !invariant.group:\n" + "\n".join(ptr_inv_loads)
 # Tag (i32) and scalar field (i64) loads SHOULD carry !invariant.group !0
-assert any('load i32,' in ln and '!invariant.group !0' in ln for ln in body.splitlines()), "expected !invariant.group !0 on ADT tag load"
-assert any('load i64,' in ln and '!invariant.group !0' in ln for ln in body.splitlines()), "expected !invariant.group !0 on noscan Int field load"
+assert any('load i32,' in ln and re.search(r'!invariant\.group\s*!0\b', ln) for ln in body.splitlines()), "expected !invariant.group !0 on ADT tag load"
+assert any('load i64,' in ln and re.search(r'!invariant\.group\s*!0\b', ln) for ln in body.splitlines()), "expected !invariant.group !0 on noscan Int field load"
 # HolderNode construction in main MUST NOT annotate GC-pointer field store with !invariant.group
 m_main = re.search(r'^define [^\n]*@main\([^\n]*\n(.*?^\})', ir, re.M | re.S)
 assert m_main, "missing main in IR"
-ptr_inv_stores = [ln for ln in m_main.group(1).splitlines() if 'store ptr ' in ln and '!invariant.group' in ln and 'store ptr @' not in ln]
+ptr_inv_stores = [ln for ln in m_main.group(1).splitlines() if re.search(r'store ptr\b', ln) and '!invariant.group' in ln and not re.search(r'store ptr\s*@', ln)]
 assert not ptr_inv_stores, f"GC-pointer field store in main MUST NOT carry !invariant.group:\n" + "\n".join(ptr_inv_stores)
 # Optimized -O2 IR MUST reload the GC-pointer field AFTER @gc_trim (not cache stale pre-GC ptr!)
 m_o2 = re.search(r'@gc_trim\(\)(.*)', ir_o2, re.S)
@@ -31346,7 +31346,7 @@ def count_cls_allocs(body):
             m = re.match(r'\s*(%\w+)\s*=\s*call ptr @__sdr_tlab_alloc_masked\(', ln)
             if m and i + 1 < len(lns):
                 reg = m.group(1)
-                if re.match(r'\s*store ptr @(?!"\.str\.|\.str\.)', lns[i + 1]) and f", ptr {reg}" in lns[i + 1]:
+                if re.match(r'\s*store ptr\s*@(?!"\.str\.|\.str\.)', lns[i + 1]) and re.search(rf",\s*ptr\s*{reg}\b", lns[i + 1]):
                     c += 1
     return c
 
