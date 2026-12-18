@@ -354,6 +354,14 @@ Escaping heap objects are managed by the pure Sidra `--freestanding` GC runtime 
 - **Synchronization primitives**: `AtomicInt`, `MVar a`, and `Chan a`.
 - **Actors**: `Actor s` encapsulates arbitrary `!Send` (but `NoScoped`) state `s` on a dedicated sequential mailbox thread. Initializers `() ->[Send] s` and message handlers `s ->[Send] r` require `Send` captures, guaranteeing data-race freedom.
 
+### 10.3 Algebraic Effects & Handlers
+- **Declarations & Operations**: `[pub] effect Name tparams { def op(args): Ret, ... }` introduces a scoped algebraic effect (`effect` is contextual, zero new hard keywords). Operations are invoked as `Effect.op(args)` (supporting first-class references and `: Never` abortive operations with HM polymorphic call-site return).
+- **Effect Rows**: Function arrows and `def` signatures accept an orthogonal `/ EffRow` clause (`/ {}`, `/ Clock`, `/ {Clock, Fail e}`, `/ {Clock | e}`) solved by directional effect flow (`EffIn` / `EffSub` / `EffSubMinus`) with unique effect heads per row and HOF effect polymorphism.
+- **Deep Handlers (`match ... { pat -> ..., effect Op(args)[, k] -> ... }`)**: Compiled in three semantic layers across all four targets (`native`, `wasm-gc`, `js`, `sidra eval`):
+  1. **Layer 1 (Tail-Resumptive)**: Evidence Passing with stack allocation and devirtualization.
+  2. **Layer 2 (Abortive / `Never`)**: Unboxed `$EffRes` bubbling + local `abortSlot` with strict LIFO `defer` cleanup.
+  3. **Layer 3 (One-Shot `Resume a r e` + `discontinue`)**: Pooled guard-paged stack segments (`sdr_fiber_switch_raw`) with GC-driven scanning on `native`, and Selective CPS (`$EffCpsStep` trampoline with native WasmGC `return_call`/`return_call_ref`) on `wasm-gc`, `js`, and `sidra eval`.
+
 ---
 
 ## 11. C FFI & Compilation Targets
