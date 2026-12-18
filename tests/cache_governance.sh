@@ -413,15 +413,283 @@ with tempfile.TemporaryDirectory(prefix="sidra_cache_gov_") as tmp_s:
     assert not leftover_tmps, f"leftover temp files after parallel builds: {leftover_tmps}"
 
     # ------------------------------------------------------------------
-    # 7. `sidra cache clean` Backwards Compatibility (Preserves cache/p unless --all)
+    # 7. `sidra cache clean` Backwards Compatibility & Custom-Root User File Protection (P1-2)
     # ------------------------------------------------------------------
     run_cmd([str(sidra_bin), "check"], cwd=proj, env=env_leg)
     r_cln = run_cmd([str(sidra_bin), "cache", "clean"], env=env_leg).stdout
     assert "Cleaned " in r_cln, f"unexpected clean output: {r_cln}"
     assert pkg_file.exists(), "default cache clean must preserve cache/p/"
-    assert not (leg_build / "gen").exists(), "default cache clean must remove build/gen"
+    assert not (leg_build / "gen").exists(), "default cache clean must remove build/gen when only Sidra gens existed"
     run_cmd([str(sidra_bin), "cache", "clean", "--all"], env=env_leg)
     assert not pkg_file.exists(), "cache clean --all must remove cache/p/"
 
-print("PASS [cache_governance]: 2-hex sharding, Tier-1 generations/installed protection, Tier-2 lazy-touch/TTL, Tier-3 backstop, safe legacy flat GC, concurrency & cache clean verified")
+    # Custom SIDRA_CACHE_DIR with user directories/files must preserve 4/4 user files under `cache clean`
+    cust_cache = tmp / "custom_clean_root"
+    run_cmd([str(sidra_bin), "check"], cwd=proj, env=make_env(home1, cust_cache, {"SIDRA_CACHE_NO_AUTO_GC": "1"}))
+    cust_keep = [
+        cust_cache / "gen" / "sources" / "main.c",
+        cust_cache / "native" / "src" / "main.c",
+        cust_cache / "cgu" / "README",
+        cust_cache / "proj" / "notes",
+    ]
+    for ck in cust_keep:
+        ck.parent.mkdir(parents=True, exist_ok=True)
+        ck.write_text("user content\n", encoding="utf-8")
+    run_cmd([str(sidra_bin), "cache", "clean"], env=make_env(home1, cust_cache))
+    for ck in cust_keep:
+        assert ck.exists(), f"custom-root cache clean deleted user file: {ck}"
+    # Verified Sidra gen dirs must still have been cleaned
+    remaining_real_gens = [p for p in (cust_cache / "gen").iterdir() if p.is_dir() and GEN_RE.match(p.name)]
+    assert not remaining_real_gens, f"expected Sidra gens to be cleaned, got: {remaining_real_gens}"
+
+    # ------------------------------------------------------------------
+    # 8. P1-1: Intermediate Directory Symlink Traversal Prevention (Legacy GC & Auto-GC)
+    # ------------------------------------------------------------------
+    if os.name != "nt":
+        sym_home = tmp / "sym_mid_home"
+        pkg_demo_sdri = sym_home / "cache" / "p" / "demo" / "sdri"
+        pkg_demo_sdri.mkdir(parents=True, exist_ok=True)
+        pkg_target_file = pkg_demo_sdri / "sdri_0123456789abcdef01234567.sdri"
+        pkg_target_file.write_bytes(b"PKG_DATA" * 64)
+        mid_cache = tmp / "mid_sym_cache"
+        mid_cache.mkdir(parents=True, exist_ok=True)
+        (mid_cache / "proj").symlink_to(sym_home / "cache" / "p" / "demo")
+        run_cmd([str(sidra_bin), "cache", "gc"], env=make_env(sym_home, mid_cache))
+        assert pkg_target_file.exists(), "P1-1: legacy GC traversed intermediate symlink `proj -> cache/p/demo`!"
+
+        # Auto-GC intermediate symlink inside a real generation (`gen/<g>/proj -> ext_pkg`)
+        auto_sym_cache = tmp / "auto_sym_cache"
+        run_cmd([str(sidra_bin), "check"], cwd=proj, env=make_env(sym_home, auto_sym_cache, {"SIDRA_CACHE_NO_AUTO_GC": "1"}))
+        g_auto = next(p for p in (auto_sym_cache / "gen").iterdir() if p.is_dir() and GEN_RE.match(p.name))
+        shutil.rmtree(g_auto / "proj")
+        ext_pkg = tmp / "ext_pkg_target"
+        (ext_pkg / "sdri" / "aa").mkdir(parents=True, exist_ok=True)
+        old16 = int(time.time()) - 16 * 86400
+        ext_src = ext_pkg / "sdri" / "aa" / "source.sdr"
+        ext_sdri = ext_pkg / "sdri" / "aa" / "sdri_0123456789abcdef01234567.sdri"
+        for ef in (ext_src, ext_sdri):
+            ef.write_text("keep\n", encoding="utf-8")
+            os.utime(ef, (old16, old16))
+        (g_auto / "proj").symlink_to(ext_pkg)
+        stamp_p = auto_sym_cache / ".gc_stamp"
+        if stamp_p.exists():
+            stamp_p.unlink()
+        run_cmd(
+            [str(sidra_bin), "check"],
+            cwd=proj,
+            env=make_env(sym_home, auto_sym_cache, {"SIDRA_CACHE_GC_INTERVAL_SECS": "0"}),
+        )
+        assert ext_src.exists() and ext_sdri.exists(), "P1-1: auto-GC traversed intermediate symlink `gen/<g>/proj`!"
+
+    # ------------------------------------------------------------------
+    # 9. P1-2: Strict Ownership, Non-Regular FIFO, Unverified Gen & Arbitrary Trash Preservation
+    # ------------------------------------------------------------------
+    own_cache = tmp / "own_cache"
+    run_cmd([str(sidra_bin), "check"], cwd=proj, env=make_env(home1, own_cache, {"SIDRA_CACHE_NO_AUTO_GC": "1"}))
+    old16 = int(time.time()) - 16 * 86400
+    own_keep = [
+        own_cache / "native" / "aa" / "notes.md",
+        own_cache / "gen" / ".trash_accounting" / "budget.csv",
+        own_cache / "gen" / "g_123456789abcdef0" / "sources" / "foo.sdr",
+        own_cache / "cgu" / "notes.tmp.md",
+    ]
+    for okp in own_keep:
+        okp.parent.mkdir(parents=True, exist_ok=True)
+        okp.write_text("preserve\n", encoding="utf-8")
+        os.utime(okp, (old16, old16))
+    fifo_path = own_cache / "cgu" / "cgu_0123456789abcdef01234567.o"
+    has_fifo = False
+    if os.name != "nt" and hasattr(os, "mkfifo"):
+        os.mkfifo(fifo_path)
+        has_fifo = True
+
+    # Trigger both auto-GC and explicit `sidra cache gc`
+    run_cmd(
+        [str(sidra_bin), "check"],
+        cwd=proj,
+        env=make_env(home1, own_cache, {"SIDRA_CACHE_GC_INTERVAL_SECS": "0", "SIDRA_CACHE_GEN_GRACE_SECS": "0"}),
+    )
+    run_cmd([str(sidra_bin), "cache", "gc", "--max-age", "0"], env=make_env(home1, own_cache))
+    for okp in own_keep:
+        assert okp.exists(), f"P1-2: GC deleted foreign/unverified file: {okp}"
+    if has_fifo:
+        assert os.path.exists(fifo_path), "P1-2: GC deleted non-regular FIFO file!"
+
+    # ------------------------------------------------------------------
+    # 10. P2: Overflow-Checked `--max-age`, `--max-gb`, `--max-mb`
+    # ------------------------------------------------------------------
+    ovf_cache = tmp / "ovf_cache"
+    run_cmd([str(sidra_bin), "check"], cwd=proj, env=make_env(home1, ovf_cache, {"SIDRA_CACHE_NO_AUTO_GC": "1"}))
+    before_ovf = sorted(str(p) for p in ovf_cache.rglob("*.sdrmeta"))
+    assert before_ovf, "expected sdrmeta files before overflow test"
+    for bad_args in (
+        ["cache", "gc", "--max-age", "18014398509481984d"],
+        ["cache", "gc", "--max-gb", "999999999999"],
+        ["cache", "gc", "--max-mb", "999999999999999"],
+    ):
+        r_bad = run_cmd([str(sidra_bin)] + bad_args, env=make_env(home1, ovf_cache), check=False)
+        assert r_bad.returncode != 0, f"P2: expected overflow rejection for {bad_args}, got rc=0"
+    after_ovf = sorted(str(p) for p in ovf_cache.rglob("*.sdrmeta"))
+    assert after_ovf == before_ovf, "P2: overflowing GC option deleted fresh cache files!"
+
+    # ------------------------------------------------------------------
+    # 11. P1-3 & P1-4: OS RW Lock In-Flight Build Protection & Crash/Epoch-0 Lock Resilience
+    # ------------------------------------------------------------------
+    if os.name != "nt":
+        race_home = tmp / "race_home"
+        race_cache = tmp / "race_cache"
+        real_cc = os.environ.get("CC", "clang")
+        cc_wrap = tmp / "cc_pause_wrap.sh"
+        cc_wrap.write_text(
+            "#!/bin/sh\n"
+            "# Pause ONLY on link step (no `-c` flag) when PAUSE_READY/PAUSE_GO are set\n"
+            "is_compile=0\n"
+            'for a in "$@"; do\n'
+            '  if [ "$a" = "-c" ]; then is_compile=1; fi\n'
+            "done\n"
+            'if [ "$is_compile" -eq 0 ] && [ -n "${PAUSE_READY:-}" ] && [ -n "${PAUSE_GO:-}" ]; then\n'
+            '  touch "$PAUSE_READY"\n'
+            '  while [ ! -f "$PAUSE_GO" ]; do sleep 0.05; done\n'
+            "fi\n"
+            f'exec "{real_cc}" "$@"\n',
+            encoding="utf-8",
+        )
+        cc_wrap.chmod(0o755)
+
+        bins_r = []
+        for tag in ("ra", "rb", "rc", "rd"):
+            bp = tmp / f"rbin_{tag}" / f"sidra{exe_ext}"
+            bp.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(sidra_bin, bp)
+            bins_r.append(bp)
+
+        # (11a) 4 non-installed generations: A pauses mid-link, B/C/D trigger auto-GC -> A must finish cleanly!
+        ready_a = tmp / "ready_a"
+        go_a = tmp / "go_a"
+        out_ra = tmp / f"out_ra{exe_ext}"
+        env_ra = make_env(race_home, race_cache, {
+            "CC": str(cc_wrap),
+            "PAUSE_READY": str(ready_a),
+            "PAUSE_GO": str(go_a),
+        })
+        proc_a = subprocess.Popen(
+            [str(bins_r[0]), "build", "--dev", "--runtime", str(sidra_rt), "-o", str(out_ra)],
+            cwd=proj,
+            env=env_ra,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        t0 = time.monotonic()
+        while not ready_a.exists():
+            assert proc_a.poll() is None, f"proc_a exited early: {proc_a.communicate()}"
+            assert time.monotonic() - t0 < 30, "timed out waiting for proc_a to reach link pause"
+            time.sleep(0.05)
+
+        # B, C check; expire .gc_stamp; D checks with auto-GC enabled
+        for b in (bins_r[1], bins_r[2]):
+            run_cmd([str(b), "check"], cwd=proj, env=make_env(race_home, race_cache, {"SIDRA_CACHE_NO_AUTO_GC": "1"}))
+        st_f = race_cache / ".gc_stamp"
+        if st_f.exists():
+            st_f.unlink()
+        run_cmd(
+            [str(bins_r[3]), "check"],
+            cwd=proj,
+            env=make_env(race_home, race_cache, {"SIDRA_CACHE_GC_INTERVAL_SECS": "0"}),
+        )
+        go_a.touch()
+        out_a_stdout, out_a_stderr = proc_a.communicate(timeout=30)
+        assert proc_a.returncode == 0, f"P1-3 (4-gen race): build A failed!\nstdout={out_a_stdout}\nstderr={out_a_stderr}"
+        assert run_cmd([str(out_ra)]).stdout.strip() == "42"
+
+        # (11b) Same-gen warm-hit + disk-pressure auto-GC + blocking manual `gc --max-age 0` serialization
+        for obj in race_cache.rglob("*.o"):
+            ts120 = int(time.time()) - 120
+            os.utime(obj, (ts120, ts120))
+        out_ra.unlink()
+        ready_w = tmp / "ready_w"
+        go_w = tmp / "go_w"
+        env_rw = make_env(race_home, race_cache, {
+            "CC": str(cc_wrap),
+            "PAUSE_READY": str(ready_w),
+            "PAUSE_GO": str(go_w),
+        })
+        proc_w = subprocess.Popen(
+            [str(bins_r[0]), "build", "--dev", "--runtime", str(sidra_rt), "-o", str(out_ra)],
+            cwd=proj,
+            env=env_rw,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        t0 = time.monotonic()
+        while not ready_w.exists():
+            assert proc_w.poll() is None, f"proc_w exited early: {proc_w.communicate()}"
+            assert time.monotonic() - t0 < 30, "timed out waiting for proc_w link pause"
+            time.sleep(0.05)
+
+        # Concurrent check with extreme disk-free floor must NOT delete A's warm `.o` files
+        run_cmd(
+            [str(bins_r[0]), "check"],
+            cwd=proj,
+            env=make_env(race_home, race_cache, {
+                "SIDRA_CACHE_GC_INTERVAL_SECS": "0",
+                "SIDRA_CACHE_MIN_FREE_GB": "999999",
+            }),
+        )
+        # Concurrent manual `sidra cache gc --max-age 0` must block on LOCK_EX until proc_w finishes
+        proc_gc = subprocess.Popen(
+            [str(bins_r[0]), "cache", "gc", "--max-age", "0"],
+            env=make_env(race_home, race_cache),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        time.sleep(0.3)
+        assert proc_gc.poll() is None, f"P1-3/P1-4: manual gc did not wait for in-flight build LOCK_SH: {proc_gc.communicate()}"
+
+        go_w.touch()
+        w_out, w_err = proc_w.communicate(timeout=30)
+        assert proc_w.returncode == 0, f"P1-3 (warm+disk+gc race): build failed!\nstdout={w_out}\nstderr={w_err}"
+        assert run_cmd([str(out_ra)]).stdout.strip() == "42"
+        gc_out, gc_err = proc_gc.communicate(timeout=30)
+        assert proc_gc.returncode == 0, f"manual gc failed after build released lock: {gc_out}\n{gc_err}"
+
+        # (11c) P1-4: Epoch-0 `.cache.lock` never wedges auto-GC, and SIGKILL of lock holder releases immediately
+        lock_file = race_cache / ".cache.lock"
+        os.utime(lock_file, (0, 0))
+        if (race_cache / ".gc_stamp").exists():
+            (race_cache / ".gc_stamp").unlink()
+        run_cmd(
+            [str(bins_r[0]), "check"],
+            cwd=proj,
+            env=make_env(race_home, race_cache, {"SIDRA_CACHE_GC_INTERVAL_SECS": "0"}),
+        )
+        assert (race_cache / ".gc_stamp").exists(), "P1-4: epoch-0 .cache.lock wedged auto-GC!"
+
+        # Spawn a child holding flock(LOCK_EX), backdate lock mtime by 601s, SIGKILL it -> GC immediately proceeds
+        holder = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import fcntl, os, sys, time; "
+                "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600); "
+                "fcntl.flock(fd, fcntl.LOCK_EX); "
+                "open(sys.argv[2], 'w').close(); "
+                "time.sleep(60)",
+                str(lock_file),
+                str(tmp / "holder_ready"),
+            ]
+        )
+        t0 = time.monotonic()
+        while not (tmp / "holder_ready").exists():
+            assert time.monotonic() - t0 < 10
+            time.sleep(0.02)
+        os.utime(lock_file, (int(time.time()) - 601, int(time.time()) - 601))
+        holder.kill()
+        holder.wait(timeout=5)
+        r_after_kill = run_cmd([str(bins_r[0]), "cache", "gc"], env=make_env(race_home, race_cache))
+        assert r_after_kill.returncode == 0
+
+print("PASS [cache_governance]: 2-hex sharding, Tier-1 generations/installed protection, Tier-2 lazy-touch/TTL, Tier-3 backstop, O_NOFOLLOW symlinks, strict ownership/FIFO/custom-clean, OS RW lock in-flight safety, overflow checks & concurrency verified")
 PYEOF

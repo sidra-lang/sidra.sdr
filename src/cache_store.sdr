@@ -3,38 +3,43 @@
 // Single source of truth for:
 //   1. 2-hex prefix sharding (`<dir>/<xx>/<file>`) to prevent flat-directory metadata bloat;
 //   2. Tier 1 — Compiler generation isolation (`<buildCacheDir>/gen/g_<16hex>/...`) with
-//      provable dead-generation detection (`exePath` + `compilerFingerprintForExe`) and
+//      strict `.meta` ownership verification, provable dead-generation detection, and
 //      in-flight grace window;
 //   3. Tier 2 — Idle TTL decay (default 14 days) paired with throttled lazy `mtime` touch
 //      (default 1 day throttle => zero write syscalls on hot builds);
 //   4. Tier 3 — High-watermark / low-disk-space safety backstop (env-overridable, default
-//      32 GiB cap & 10 GiB free floor) + cross-process lock-free periodic auto-GC +
-//      `sidra cache status | gc | clean` with safe allowlisted legacy flat reclamation.
+//      32 GiB cap & 10 GiB free floor);
+//   5. Concurrency & filesystem safety — OS-native reader-writer file locks (`flock` /
+//      `LockFileEx` on `<buildCacheDir>/.cache.lock`, auto-released by kernel on exit/crash),
+//      directory-handle-bound `O_NOFOLLOW` traversal & `unlinkat`, strict `S_ISREG` +
+//      per-category filename allowlists, and overflow-checked duration/size parsing.
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapRemove}
 use std.vec.{Vec, vecNew, vecWithCap, vecLen, vecPush, vecGetOr, vecSet}
 use std.str.{
-    intToStr, parseInt, strStartsWith, strEndsWith, strContains,
-    strIndexOfByte, strSplitChar
+    intToStr, parseInt, strStartsWith, strEndsWith, strIndexOfByte, strSplitChar
 }
 use std.path.{pathJoin, pathDirname}
 use sys.env.getEnv
-use sys.fs.{
-    fileExists, fileSize, readFile, readDir, mkdirAll,
-    removeFile, removeDir, removeDirAll, renameFile
-}
+use sys.fs.{fileExists, fileSize, mkdirAll}
 use sys.time.nowMs
 use host_ffi.{
     hostGetPid, hostFileIdentity, hostFileMtimeMsOrNeg, hostLstatKind, hostLstatMeta,
-    hostWriteExcl, hostTouchFile, hostDiskFreeBytes, writeFileAtomicQuiet
+    hostTouchFile, hostDiskFreeBytes, writeFileAtomicQuiet,
+    hostFlockOpen, hostFlockDowngrade, hostFlockClose,
+    hostSafeDirOpenRoot, hostSafeDirOpenChild, hostSafeDirClose,
+    hostSafeDirListNames, hostSafeDirStat, hostSafeDirUnlinkReg,
+    hostSafeDirRmdir, hostSafeDirRenameChild, hostSafeDirReadSmall
 }
 use fast_hash.fastHash128Hex
 
 // ============================================================================
-// Constants & Environment-Configurable Policy Defaults
+// Constants, Overflow-Safe Arithmetic & Policy Defaults
 // ============================================================================
 
+def kMaxInt64: Int = 9223372036854775807
 def kDefaultKeepGens: Int = 3
 def kDefaultTtlDays: Int = 14
 def kDefaultTouchThrottleSecs: Int = 86400
@@ -42,10 +47,20 @@ def kDefaultGcIntervalSecs: Int = 21600
 def kDefaultGenGraceSecs: Int = 600
 def kDefaultMaxGb: Int = 32
 def kDefaultMinFreeGb: Int = 10
-def kHeartbeatRefreshMs: Int = 3600000
+def kHeartbeatRefreshMs: Int = 60000
 def kStaleTmpAgeMs: Int = 3600000
-def kStaleLockAgeMs: Int = 600000
-def kActiveWriteGuardMs: Int = 60000
+
+def checkedMulPos(a: Int, b: Int): Option Int =
+    if (a < 0 || b <= 0) None
+    else if (a == 0) Some(0)
+    else if (a > kMaxInt64 / b) None
+    else Some(a * b)
+
+def satMulPos(a: Int, b: Int): Int =
+    match checkedMulPos(a, b) {
+        Some(v) -> v,
+        None -> if (a <= 0 || b <= 0) 0 else kMaxInt64,
+    }
 
 def readEnvNonNegInt(name: String, fallback: Int): Int =
     match getEnv(name) {
@@ -63,34 +78,34 @@ pub def cacheKeepGensDefault(): Int = {
 
 pub def cacheTtlMsDefault(): Int = {
     let days = readEnvNonNegInt("SIDRA_CACHE_TTL_DAYS", kDefaultTtlDays);
-    days * 86400000
+    satMulPos(days, 86400000)
 }
 
 def cacheTouchThrottleMs(): Int =
-    readEnvNonNegInt("SIDRA_CACHE_TOUCH_INTERVAL_SECS", kDefaultTouchThrottleSecs) * 1000
+    satMulPos(readEnvNonNegInt("SIDRA_CACHE_TOUCH_INTERVAL_SECS", kDefaultTouchThrottleSecs), 1000)
 
 def cacheGcIntervalMs(): Int =
-    readEnvNonNegInt("SIDRA_CACHE_GC_INTERVAL_SECS", kDefaultGcIntervalSecs) * 1000
+    satMulPos(readEnvNonNegInt("SIDRA_CACHE_GC_INTERVAL_SECS", kDefaultGcIntervalSecs), 1000)
 
 def cacheGenGraceMs(): Int =
-    readEnvNonNegInt("SIDRA_CACHE_GEN_GRACE_SECS", kDefaultGenGraceSecs) * 1000
+    satMulPos(readEnvNonNegInt("SIDRA_CACHE_GEN_GRACE_SECS", kDefaultGenGraceSecs), 1000)
 
 pub def cacheMaxBytesDefault(): Int =
     match getEnv("SIDRA_CACHE_MAX_MB") {
         Some(raw) -> match parseInt(raw) {
-            Ok(mb) if (mb >= 0) -> mb * 1048576,
-            _ -> readEnvNonNegInt("SIDRA_CACHE_MAX_GB", kDefaultMaxGb) * 1073741824,
+            Ok(mb) if (mb >= 0) -> satMulPos(mb, 1048576),
+            _ -> satMulPos(readEnvNonNegInt("SIDRA_CACHE_MAX_GB", kDefaultMaxGb), 1073741824),
         },
-        None -> readEnvNonNegInt("SIDRA_CACHE_MAX_GB", kDefaultMaxGb) * 1073741824,
+        None -> satMulPos(readEnvNonNegInt("SIDRA_CACHE_MAX_GB", kDefaultMaxGb), 1073741824),
     }
 
 pub def cacheMinFreeBytesDefault(): Int =
     match getEnv("SIDRA_CACHE_MIN_FREE_MB") {
         Some(raw) -> match parseInt(raw) {
-            Ok(mb) if (mb >= 0) -> mb * 1048576,
-            _ -> readEnvNonNegInt("SIDRA_CACHE_MIN_FREE_GB", kDefaultMinFreeGb) * 1073741824,
+            Ok(mb) if (mb >= 0) -> satMulPos(mb, 1048576),
+            _ -> satMulPos(readEnvNonNegInt("SIDRA_CACHE_MIN_FREE_GB", kDefaultMinFreeGb), 1073741824),
         },
-        None -> readEnvNonNegInt("SIDRA_CACHE_MIN_FREE_GB", kDefaultMinFreeGb) * 1073741824,
+        None -> satMulPos(readEnvNonNegInt("SIDRA_CACHE_MIN_FREE_GB", kDefaultMinFreeGb), 1073741824),
     }
 
 def autoGcDisabled(): Bool =
@@ -101,11 +116,146 @@ def autoGcDisabled(): Bool =
     }
 
 // ============================================================================
-// 2-Hex Prefix Sharding Primitives
+// 2-Hex Prefix Sharding & Strict Sidra Cache Filename Grammar (SSOT)
 // ============================================================================
+
+def isDigitByteCs(c: Int): Bool =
+    c >= 48 && c <= 57
 
 def isHexLowerByte(c: Int): Bool =
     (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+
+def isAllDigitsRange(s: String, start: Int, endIdx: Int): Bool =
+    if (start < 0 || endIdx > strLen(s) || endIdx <= start) false
+    else {
+        let ok = cell true;
+        let i = cell start;
+        while (@i < endIdx && @ok) {
+            if (!isDigitByteCs(strByteAt(s, @i))) ok <- false;
+            i <- @i + 1
+        };
+        @ok
+    }
+
+def isAllLowerHexRange(s: String, start: Int, endIdx: Int): Bool =
+    if (start < 0 || endIdx > strLen(s) || endIdx <= start) false
+    else {
+        let ok = cell true;
+        let i = cell start;
+        while (@i < endIdx && @ok) {
+            if (!isHexLowerByte(strByteAt(s, @i))) ok <- false;
+            i <- @i + 1
+        };
+        @ok
+    }
+
+def isExactHexTagged(nm: String, pfx: String, hexLen: Int, ext: String): Bool = {
+    let lp = strLen(pfx);
+    let le = strLen(ext);
+    strLen(nm) == lp + hexLen + le
+    && strStartsWith(nm, pfx)
+    && strEndsWith(nm, ext)
+    && isAllLowerHexRange(nm, lp, lp + hexLen)
+}
+
+/// Strictly match `"<digits>_<digits>"` (or `"<digits>.<digits>"` with `sepByte`).
+def isTwoDigitPair(s: String, start: Int, endIdx: Int, sepByte: Int): Bool =
+    if (start < 0 || endIdx > strLen(s) || endIdx - start < 3) false
+    else match strIndexOfByte(s, sepByte, start) {
+        Some(sep) if (sep > start && sep + 1 < endIdx) ->
+            isAllDigitsRange(s, start, sep) && isAllDigitsRange(s, sep + 1, endIdx),
+        _ -> false,
+    }
+
+/// Match strictly Sidra's `writeFileAtomicQuiet` temporary file: `.sdr_tmp_<pid>_<seq>`.
+def isStrictSdrTmpName(nm: String): Bool =
+    strStartsWith(nm, ".sdr_tmp_") && isTwoDigitPair(nm, 9, strLen(nm), 95)
+
+/// Match strictly compiler-emitted per-category temporary files (never arbitrary `*.tmp.*`).
+def isStrictCategoryTmpFile(cat: String, nm: String): Bool =
+    if (isStrictSdrTmpName(nm)) true
+    else if (cat == "cgu") {
+        // `cgu_<24hex>.o.tmp.<pid>.<idx>.o` or `.ll`
+        let n = strLen(nm);
+        if (n >= 40 && strStartsWith(nm, "cgu_") && isAllLowerHexRange(nm, 4, 28) && strSlice(nm, 28, 35) == ".o.tmp.") {
+            if (strEndsWith(nm, ".o")) isTwoDigitPair(nm, 35, n - 2, 46)
+            else if (strEndsWith(nm, ".ll")) isTwoDigitPair(nm, 35, n - 3, 46)
+            else false
+        } else false
+    } else if (cat == "native") {
+        // `nat_<24hex>.o.tmp.<pid>.<idx>.(o|d)` or `nat_<24hex>.o.deps.tmp.<pid>`
+        let n = strLen(nm);
+        if (n >= 40 && strStartsWith(nm, "nat_") && isAllLowerHexRange(nm, 4, 28) && strSlice(nm, 28, 35) == ".o.tmp.") {
+            if (strEndsWith(nm, ".o") || strEndsWith(nm, ".d")) isTwoDigitPair(nm, 35, n - 2, 46)
+            else false
+        } else if (n >= 41 && strStartsWith(nm, "nat_") && isAllLowerHexRange(nm, 4, 28) && strSlice(nm, 28, 40) == ".o.deps.tmp.") {
+            isAllDigitsRange(nm, 40, n)
+        } else false
+    } else if (cat == "scripts") {
+        // `(s_|e_)<24hex>(.exe)?.deps.tmp.<pid>`
+        let n = strLen(nm);
+        if (n >= 37 && (strStartsWith(nm, "s_") || strStartsWith(nm, "e_")) && isAllLowerHexRange(nm, 2, 26)) {
+            if (strLen(nm) > 36 && strSlice(nm, 26, 36) == ".deps.tmp.") isAllDigitsRange(nm, 36, n)
+            else if (strLen(nm) > 40 && strSlice(nm, 26, 40) == ".exe.deps.tmp.") isAllDigitsRange(nm, 40, n)
+            else false
+        } else false
+    } else false
+
+/// Strict per-category Sidra cache artifact filename allowlist (shared by GC, auto-GC, and clean).
+pub def isKnownCacheFile(cat: String, nm: String): Bool =
+    if (isStrictCategoryTmpFile(cat, nm)) true
+    else if (cat == "cgu") {
+        isExactHexTagged(nm, "cgu_", 24, ".o") || isExactHexTagged(nm, "cgu_s_", 24, ".ref")
+    } else if (cat == "deps" || cat == "proj") {
+        isExactHexTagged(nm, "p_", 24, ".deps")
+    } else if (cat == "sdrbuild") {
+        isExactHexTagged(nm, "bpkg_", 24, ".sdrbuild")
+        || isExactHexTagged(nm, "bmod_", 24, ".sdrbuild")
+        || isExactHexTagged(nm, "bpub_", 24, ".sdrpub")
+    } else if (cat == "sdri") {
+        isExactHexTagged(nm, "sdri_", 24, ".sdri")
+        || isExactHexTagged(nm, "devcgu_", 24, ".sdrcgu")
+        || isExactHexTagged(nm, "bkt_", 24, ".sdrcore")
+        || isExactHexTagged(nm, "devman_", 24, ".man")
+    } else if (cat == "sdrmeta") {
+        isExactHexTagged(nm, "pkg_", 24, ".sdrmeta")
+        || isExactHexTagged(nm, "chk_", 24, ".sdrmeta")
+    } else if (cat == "native") {
+        isExactHexTagged(nm, "nat_", 24, ".o")
+        || isExactHexTagged(nm, "nat_", 24, ".o.deps")
+        || (strLen(nm) >= 14 && strStartsWith(nm, "uncached_") && strEndsWith(nm, ".o") && isTwoDigitPair(nm, 9, strLen(nm) - 2, 95))
+    } else if (cat == "scripts") {
+        isKnownScriptFileName(nm)
+    } else false
+
+def isKnownScriptBinBase(nm: String): Bool = {
+    let n = strLen(nm);
+    if (n >= 42 && (strStartsWith(nm, "s_") || strStartsWith(nm, "e_")) && isAllLowerHexRange(nm, 2, 26) && strSlice(nm, 26, 28) == ".v") {
+        let bodyEnd = if (strEndsWith(nm, ".exe")) n - 4 else n;
+        // `.v<12hex>_<pid>_<seq>`
+        if (bodyEnd >= 44 && isAllLowerHexRange(nm, 28, 40) && strByteAt(nm, 40) == 95) {
+            isTwoDigitPair(nm, 41, bodyEnd, 95)
+        } else false
+    } else false
+}
+
+def isKnownScriptFileName(nm: String): Bool = {
+    let n = strLen(nm);
+    if (isKnownScriptBinBase(nm)) true
+    else if (isExactHexTagged(nm, "s_", 24, ".deps") || isExactHexTagged(nm, "e_", 24, ".deps")) true
+    else if (isExactHexTagged(nm, "s_", 24, ".exe.deps") || isExactHexTagged(nm, "e_", 24, ".exe.deps")) true
+    else if (strStartsWith(nm, "run_")) {
+        let bodyEnd = if (strEndsWith(nm, ".exe")) n - 4 else n;
+        isAllDigitsRange(nm, 4, bodyEnd)
+    } else false
+}
+
+def isKnownScriptDsymName(nm: String): Bool =
+    strEndsWith(nm, ".dSYM") && isKnownScriptBinBase(strSlice(nm, 0, strLen(nm) - 5))
+
+/// Validate `"cgu_<24hex>.o"` strictly (shared by `build_cache`, `dev_cgu_cache`, and `cache_store`).
+pub def isSafeCguObjBasename(base: String): Bool =
+    isExactHexTagged(base, "cgu_", 24, ".o")
 
 def lowerHexDigit(c: Int): Option String =
     if (c >= 48 && c <= 57) Some(strSlice("0123456789", c - 48, c - 47))
@@ -136,6 +286,17 @@ pub def shardedCguObjPath(cguDir: String, objBase: String): String = {
         else "00";
     pathJoin(pathJoin(cguDir, shard), objBase)
 }
+
+def isGenDirName(nm: String): Bool =
+    strLen(nm) == 18 && strStartsWith(nm, "g_") && isAllLowerHexRange(nm, 2, 18)
+
+/// Match strictly Sidra's quarantined generation trash directory: `.sdr_trash_g_<16hex>_<pid>_<ts>`.
+def isStrictGenTrashName(nm: String): Bool =
+    strLen(nm) >= 34
+    && strStartsWith(nm, ".sdr_trash_g_")
+    && isAllLowerHexRange(nm, 13, 29)
+    && strByteAt(nm, 29) == 95
+    && isTwoDigitPair(nm, 30, strLen(nm), 95)
 
 // ============================================================================
 // Compiler Generation Identity & Layout Helpers
@@ -196,7 +357,8 @@ def hasControlLineBreak(s: String): Bool = {
 }
 
 /// Ensure `<buildCacheDir>/gen/<genId>` has its `.meta` descriptor and a fresh `.heartbeat`
-/// marker (throttled to at most once per hour and memoized per process).
+/// marker (refreshed if older than `kHeartbeatRefreshMs` = 60s, well below the 600s grace period,
+/// and memoized once per process).
 pub def ensureActiveGen(buildCacheDir: String, genId: String, exeP: String, compilerFp: String): Void = {
     let memoKey = buildCacheDir + "\n" + genId;
     if (@gPreparedGenKey == memoKey) ()
@@ -248,14 +410,15 @@ pub def ensureActiveGen(buildCacheDir: String, genId: String, exeP: String, comp
 
 /// Update `path`'s `mtime` on cache hit only if it is older than the throttle interval
 /// (default 1 day / `SIDRA_CACHE_TOUCH_INTERVAL_SECS`). Hot builds perform zero write syscalls.
+/// Never follows symlinks.
 pub def lazyTouchCacheFile(path: String): Void = {
     let throttle = cacheTouchThrottleMs();
     if (throttle <= 0) {
         let _ = hostTouchFile(path);
         ()
     } else {
-        let mt = hostFileMtimeMsOrNeg(path);
-        if (mt > 0) {
+        let (kind, _, mt) = hostLstatMeta(path);
+        if (kind == 1 && mt > 0) {
             let now = nowMs();
             if (now - mt >= throttle) {
                 let _ = hostTouchFile(path);
@@ -321,74 +484,177 @@ def isPathUnderDir(path: String, parentDir: String): Bool = {
     else strStartsWith(np, nd + "/")
 }
 
-def fileSizeOrZero(path: String): Int =
-    match fileSize(path) {
-        Some(n) if (n > 0) -> n,
-        _ -> 0,
+// ============================================================================
+// Directory-Handle-Bound (`O_NOFOLLOW`) Traversal & Stats Helpers
+// ============================================================================
+
+def withSafeDirRoot(path: String, f: Ptr -> Void): Void =
+    match hostSafeDirOpenRoot(path) {
+        None -> (),
+        Some(h) -> {
+            f(h);
+            hostSafeDirClose(h)
+        },
     }
 
-// ============================================================================
-// Stack-Safe Iterative Directory Traversal & Sorting Helpers
-// ============================================================================
+def withSafeDirChild(parentH: Ptr, seg: String, f: Ptr -> Void): Void =
+    match hostSafeDirOpenChild(parentH, seg) {
+        None -> (),
+        Some(ch) -> {
+            f(ch);
+            hostSafeDirClose(ch)
+        },
+    }
 
-/// Iteratively count regular files and total bytes under `rootDir` (never follows symlinks).
-pub def dirStatsIter(rootDir: String): (Int, Int) = {
+/// Open a relative chain of single path components from `startH` with `O_NOFOLLOW` at EVERY step.
+/// Calls `f` with the final directory handle iff every intermediate directory is a real directory.
+def withSafeDirChain(startH: Ptr, segs: List String, f: Ptr -> Void): Void =
+    match segs {
+        Nil -> f(startH),
+        Cons(seg, rest) ->
+            match hostSafeDirOpenChild(startH, seg) {
+                None -> (),
+                Some(ch) -> {
+                    withSafeDirChain(ch, rest, f);
+                    hostSafeDirClose(ch)
+                },
+            },
+    }
+
+/// Iteratively count regular (`S_ISREG`) files and total bytes under `rootDir` using
+/// directory-handle-bound `O_NOFOLLOW` traversal (never follows symlinks at any level).
+pub def dirStatsSafeIter(rootDir: String): (Int, Int) = {
     let files = cell 0;
     let bytes = cell 0;
-    if (hostLstatKind(rootDir) != 2) (0, 0)
-    else {
-        let stack: Vec String = vecWithCap(64);
-        vecPush(stack, rootDir);
-        let top = cell 1;
-        while (@top > 0) {
-            let idx = @top - 1;
-            top <- idx;
-            let cur = vecGetOr(stack, idx, "");
-            match readDir(cur) {
-                Err(_) -> (),
-                Ok(entries) -> {
-                    let rem = cell entries;
-                    while (match @rem { Nil -> false, _ -> true }) {
-                        match @rem {
-                            Cons(nm, tail) -> {
-                                rem <- tail;
-                                let full = pathJoin(cur, nm);
-                                let (kind, sz0, _) = hostLstatMeta(full);
-                                if (kind == 2) {
-                                    if (@top < vecLen(stack)) {
-                                        vecSet(stack, @top, full);
-                                        top <- @top + 1
-                                    } else {
-                                        vecPush(stack, full);
-                                        top <- @top + 1
-                                    }
-                                } else if (kind == 1) {
-                                    files <- @files + 1;
-                                    if (sz0 > 0) bytes <- @bytes + sz0
+    withSafeDirRoot(rootDir, rootH -> dirStatsSafeFromHandle(rootH, files, bytes));
+    (@files, @bytes)
+}
+
+def dirStatsSafeFromHandle(startH: Ptr, filesOut: Cell Int, bytesOut: Cell Int): Void = {
+    // Iterative DFS storing relative child chains? Even cleaner: stack of open handles
+    // bounded by directory depth (typically <= 6); pop & close as we unwind.
+    let stack: Vec (Ptr, Bool) = vecWithCap(32);
+    vecPush(stack, (startH, false));
+    let top = cell 1;
+    while (@top > 0) {
+        let idx = @top - 1;
+        top <- idx;
+        let (curH, owned) = vecGetOr(stack, idx, (startH, false));
+        match hostSafeDirListNames(curH) {
+            None -> (),
+            Some(entries) -> {
+                let rem = cell entries;
+                while (match @rem { Nil -> false, _ -> true }) {
+                    match @rem {
+                        Cons(nm, tl) -> {
+                            rem <- tl;
+                            let (kind, sz0, _) = hostSafeDirStat(curH, nm);
+                            if (kind == 2) {
+                                match hostSafeDirOpenChild(curH, nm) {
+                                    Some(ch) -> {
+                                        if (@top < vecLen(stack)) {
+                                            vecSet(stack, @top, (ch, true));
+                                            top <- @top + 1
+                                        } else {
+                                            vecPush(stack, (ch, true));
+                                            top <- @top + 1
+                                        }
+                                    },
+                                    None -> (),
                                 }
-                            },
-                            Nil -> (),
-                        }
+                            } else if (kind == 1) {
+                                filesOut <- @filesOut + 1;
+                                if (sz0 > 0) bytesOut <- @bytesOut + sz0
+                            }
+                        },
+                        Nil -> (),
                     }
-                },
-            }
+                }
+            },
         };
-        (@files, @bytes)
+        if (owned) hostSafeDirClose(curH)
     }
 }
 
+/// Count only Sidra-allowlisted regular files under a generation handle (used for accurate status/GC stats).
+def countGenAllowlistedFiles(genH: Ptr, filesOut: Cell Int, bytesOut: Cell Int): Void = {
+    let countSharded = (cat: String, catH: Ptr) ->
+        match hostSafeDirListNames(catH) {
+            None -> (),
+            Some(shards) -> {
+                let sCur = cell shards;
+                while (match @sCur { Nil -> false, _ -> true }) {
+                    match @sCur {
+                        Cons(sh, stl) -> {
+                            sCur <- stl;
+                            if (isTwoHexShardName(sh)) {
+                                withSafeDirChild(catH, sh, shH ->
+                                    match hostSafeDirListNames(shH) {
+                                        None -> (),
+                                        Some(entries) -> {
+                                            let eCur = cell entries;
+                                            while (match @eCur { Nil -> false, _ -> true }) {
+                                                match @eCur {
+                                                    Cons(nm, etl) -> {
+                                                        eCur <- etl;
+                                                        if (isKnownCacheFile(cat, nm)) {
+                                                            let (kind, sz0, _) = hostSafeDirStat(shH, nm);
+                                                            if (kind == 1) {
+                                                                filesOut <- @filesOut + 1;
+                                                                if (sz0 > 0) bytesOut <- @bytesOut + sz0
+                                                            }
+                                                        }
+                                                    },
+                                                    Nil -> (),
+                                                }
+                                            }
+                                        },
+                                    }
+                                )
+                            }
+                        },
+                        Nil -> (),
+                    }
+                }
+            },
+        };
+    withSafeDirChild(genH, "cgu", cguH -> countSharded("cgu", cguH));
+    withSafeDirChild(genH, "proj", projH -> {
+        withSafeDirChild(projH, "deps", h -> countSharded("deps", h));
+        withSafeDirChild(projH, "sdrbuild", h -> countSharded("sdrbuild", h));
+        withSafeDirChild(projH, "sdri", h -> countSharded("sdri", h));
+        withSafeDirChild(projH, "sdrmeta", h -> countSharded("sdrmeta", h))
+    });
+    let (mk, msz, _) = hostSafeDirStat(genH, ".meta");
+    if (mk == 1) {
+        filesOut <- @filesOut + 1;
+        if (msz > 0) bytesOut <- @bytesOut + msz
+    };
+    let (hk, hsz, _) = hostSafeDirStat(genH, ".heartbeat");
+    if (hk == 1) {
+        filesOut <- @filesOut + 1;
+        if (hsz > 0) bytesOut <- @bytesOut + hsz
+    }
+}
+
+// ============================================================================
+// Survivor Tracking & Stack-Safe Bottom-Up Merge Sort
+// ============================================================================
+
+/// Identifies a surviving sharded regular file by its relative component chain from `buildCacheDir`,
+/// so Tier-3 deletion always re-descends via `O_NOFOLLOW` handles (zero raw-path `unlink`).
 data CacheFileEntry {
-    cfePath: String,
+    cfeSegs: List String,
+    cfeFileName: String,
     cfeSize: Int,
     cfeMtimeMs: Int,
 }
 
-/// Iterative bottom-up merge sort on `Vec CacheFileEntry` by ascending `cfeMtimeMs` (oldest first).
 def sortCacheFilesByMtimeAsc(v: Vec CacheFileEntry): Void = {
     let n = vecLen(v);
     if (n <= 1) ()
     else {
-        let dummy = CacheFileEntry { cfePath: "", cfeSize: 0, cfeMtimeMs: 0 };
+        let dummy = CacheFileEntry { cfeSegs: Nil, cfeFileName: "", cfeSize: 0, cfeMtimeMs: 0 };
         let tmp: Vec CacheFileEntry = vecWithCap(n);
         let k = cell 0;
         while (@k < n) {
@@ -443,7 +709,7 @@ def sortCacheFilesByMtimeAsc(v: Vec CacheFileEntry): Void = {
 }
 
 // ============================================================================
-// Generation Inspection & Classification (Tier 1)
+// Generation Inspection & Safe Ownership Verification (Tier 1)
 // ============================================================================
 
 data GenMeta {
@@ -454,146 +720,121 @@ data GenMeta {
 
 data GenInfo {
     giId: String,
-    giDir: String,
     giExePath: String,
     giCompilerFp: String,
     giHeartbeatMs: Int,
     giIsCurrent: Bool,
     giIsLive: Bool,
     giIsInstalled: Bool,
-    giHasValidMeta: Bool,
 }
 
-def readGenMeta(genDir: String): Option GenMeta = {
-    let mp = pathJoin(genDir, ".meta");
-    match readFile(mp) {
-        Err(_) -> None,
-        Ok(raw) -> {
-            let lines = strSplitChar(raw, '\n');
-            match lines {
-                Cons("#sidra-gen-v1", rest) -> {
-                    let gid = cell "";
-                    let exeP = cell "";
-                    let fp = cell "";
-                    let cur = cell rest;
-                    while (match @cur { Nil -> false, _ -> true }) {
-                        match @cur {
-                            Cons(ln, tl) -> {
-                                cur <- tl;
-                                match strIndexOfByte(ln, 9, 0) {
-                                    Some(tab) if (tab > 0 && tab + 1 <= strLen(ln)) -> {
-                                        let k = strSlice(ln, 0, tab);
-                                        let v = strSlice(ln, tab + 1, strLen(ln));
-                                        if (k == "gen") gid <- v
-                                        else if (k == "exe") exeP <- v
-                                        else if (k == "fp") fp <- v
-                                    },
-                                    _ -> (),
-                                }
+def parseGenMetaText(raw: String, expectedGenId: String): Option GenMeta = {
+    let lines = strSplitChar(raw, '\n');
+    match lines {
+        Cons("#sidra-gen-v1", rest) -> {
+            let gid = cell "";
+            let exeP = cell "";
+            let fp = cell "";
+            let cur = cell rest;
+            while (match @cur { Nil -> false, _ -> true }) {
+                match @cur {
+                    Cons(ln, tl) -> {
+                        cur <- tl;
+                        match strIndexOfByte(ln, 9, 0) {
+                            Some(tab) if (tab > 0 && tab + 1 <= strLen(ln)) -> {
+                                let k = strSlice(ln, 0, tab);
+                                let v = strSlice(ln, tab + 1, strLen(ln));
+                                if (k == "gen") gid <- v
+                                else if (k == "exe") exeP <- v
+                                else if (k == "fp") fp <- v
                             },
-                            Nil -> (),
-                        }
-                    };
-                    if (strLen(@gid) > 0 && strLen(@fp) > 0) {
-                        Some(GenMeta { gmGenId: @gid, gmExePath: @exeP, gmCompilerFp: @fp })
-                    } else None
-                },
-                _ -> None,
-            }
-        },
-    }
-}
-
-def isGenDirName(nm: String): Bool =
-    strLen(nm) == 18 && strStartsWith(nm, "g_") && {
-        let ok = cell true;
-        let i = cell 2;
-        while (@i < 18 && @ok) {
-            if (!isHexLowerByte(strByteAt(nm, @i))) ok <- false;
-            i <- @i + 1
-        };
-        @ok
-    }
-
-def inspectGeneration(
-    genDir: String,
-    genId: String,
-    currentGenId: String,
-    sidraHome: String
-): GenInfo = {
-    let hbPath = pathJoin(genDir, ".heartbeat");
-    let hbMt0 = hostFileMtimeMsOrNeg(hbPath);
-    let hbMs = if (hbMt0 > 0) hbMt0 else hostFileMtimeMsOrNeg(genDir);
-    let isCur = genId == currentGenId;
-    let binDir = pathJoin(sidraHome, "bin");
-    match readGenMeta(genDir) {
-        None -> GenInfo {
-            giId: genId,
-            giDir: genDir,
-            giExePath: "",
-            giCompilerFp: "",
-            giHeartbeatMs: hbMs,
-            giIsCurrent: isCur,
-            giIsLive: isCur,
-            giIsInstalled: false,
-            giHasValidMeta: false,
-        },
-        Some(meta) -> {
-            let live =
-                if (isCur) true
-                else if (strLen(meta.gmExePath) == 0) false
-                else if (!fileExists(meta.gmExePath)) false
-                else compilerFingerprintForExe(meta.gmExePath) == meta.gmCompilerFp;
-            let installed = live && strLen(meta.gmExePath) > 0 && isPathUnderDir(meta.gmExePath, binDir);
-            GenInfo {
-                giId: genId,
-                giDir: genDir,
-                giExePath: meta.gmExePath,
-                giCompilerFp: meta.gmCompilerFp,
-                giHeartbeatMs: hbMs,
-                giIsCurrent: isCur,
-                giIsLive: live,
-                giIsInstalled: installed,
-                giHasValidMeta: true,
-            }
-        },
-    }
-}
-
-def listGenerations(buildCacheDir: String, currentGenId: String, sidraHome: String): Vec GenInfo = {
-    let out: Vec GenInfo = vecNew();
-    let gParent = genParentDir(buildCacheDir);
-    if (hostLstatKind(gParent) != 2) out
-    else match readDir(gParent) {
-        Err(_) -> out,
-        Ok(entries) -> {
-            let rem = cell entries;
-            while (match @rem { Nil -> false, _ -> true }) {
-                match @rem {
-                    Cons(nm, tl) -> {
-                        rem <- tl;
-                        if (isGenDirName(nm)) {
-                            let full = pathJoin(gParent, nm);
-                            if (hostLstatKind(full) == 2) {
-                                vecPush(out, inspectGeneration(full, nm, currentGenId, sidraHome))
-                            }
+                            _ -> (),
                         }
                     },
                     Nil -> (),
                 }
             };
-            out
+            if (@gid == expectedGenId && strLen(@fp) > 0) {
+                Some(GenMeta { gmGenId: @gid, gmExePath: @exeP, gmCompilerFp: @fp })
+            } else None
         },
+        _ -> None,
     }
 }
 
-/// Sort `Vec GenInfo` by `giHeartbeatMs` descending (newest first).
+/// Read and strictly verify `.meta` inside a pinned generation directory handle (`O_NOFOLLOW` + `S_ISREG`).
+def readVerifiedGenMeta(genH: Ptr, expectedGenId: String): Option GenMeta =
+    match hostSafeDirReadSmall(genH, ".meta", 8192) {
+        None -> None,
+        Some(raw) -> parseGenMetaText(raw, expectedGenId),
+    }
+
+/// List ONLY verified Sidra-owned generations (`g_<16hex>` with valid matching `#sidra-gen-v1` `.meta`)
+/// via pinned `O_NOFOLLOW` directory handles. Foreign or unverified dirs under `gen/` are ignored.
+def listVerifiedGenerations(
+    buildRootH: Ptr,
+    currentGenId: String,
+    sidraHome: String
+): Vec GenInfo = {
+    let out: Vec GenInfo = vecNew();
+    let binDir = pathJoin(sidraHome, "bin");
+    withSafeDirChild(buildRootH, "gen", genParentH ->
+        match hostSafeDirListNames(genParentH) {
+            None -> (),
+            Some(entries) -> {
+                let rem = cell entries;
+                while (match @rem { Nil -> false, _ -> true }) {
+                    match @rem {
+                        Cons(nm, tl) -> {
+                            rem <- tl;
+                            if (isGenDirName(nm)) {
+                                withSafeDirChild(genParentH, nm, genH ->
+                                    match readVerifiedGenMeta(genH, nm) {
+                                        None -> (),
+                                        Some(meta) -> {
+                                            let (hbKind, _, hbMt0) = hostSafeDirStat(genH, ".heartbeat");
+                                            let hbMs =
+                                                if (hbKind == 1 && hbMt0 > 0) hbMt0
+                                                else {
+                                                    let (_, _, mkMt) = hostSafeDirStat(genH, ".meta");
+                                                    mkMt
+                                                };
+                                            let isCur = nm == currentGenId;
+                                            let live =
+                                                if (isCur) true
+                                                else if (strLen(meta.gmExePath) == 0) false
+                                                else if (!fileExists(meta.gmExePath)) false
+                                                else compilerFingerprintForExe(meta.gmExePath) == meta.gmCompilerFp;
+                                            let installed =
+                                                live && strLen(meta.gmExePath) > 0 && isPathUnderDir(meta.gmExePath, binDir);
+                                            vecPush(out, GenInfo {
+                                                giId: nm,
+                                                giExePath: meta.gmExePath,
+                                                giCompilerFp: meta.gmCompilerFp,
+                                                giHeartbeatMs: hbMs,
+                                                giIsCurrent: isCur,
+                                                giIsLive: live,
+                                                giIsInstalled: installed,
+                                            })
+                                        },
+                                    }
+                                )
+                            }
+                        },
+                        Nil -> (),
+                    }
+                }
+            },
+        }
+    );
+    out
+}
+
 def sortGensByHeartbeatDesc(v: Vec GenInfo): Void = {
     let n = vecLen(v);
     let dummy = GenInfo {
-        giId: "", giDir: "", giExePath: "", giCompilerFp: "",
-        giHeartbeatMs: 0, giIsCurrent: false, giIsLive: false,
-        giIsInstalled: false, giHasValidMeta: false,
+        giId: "", giExePath: "", giCompilerFp: "",
+        giHeartbeatMs: 0, giIsCurrent: false, giIsLive: false, giIsInstalled: false,
     };
     let i = cell 1;
     while (@i < n) {
@@ -614,35 +855,58 @@ def sortGensByHeartbeatDesc(v: Vec GenInfo): Void = {
     }
 }
 
-/// Atomically quarantine a generation directory via rename before recursive removal,
-/// eliminating races against concurrent readers or concurrent GC runs.
-def removeGenDirAtomic(buildCacheDir: String, genDir: String, genId: String): Bool = {
-    let trashDir = pathJoin(genParentDir(buildCacheDir), ".trash_" + genId + "_" + intToStr(hostGetPid()) + "_" + intToStr(nowMs()));
-    match renameFile(genDir, trashDir) {
-        Ok(()) -> {
-            let _ = removeDirAll(trashDir);
-            true
-        },
-        Err(_) -> false,
-    }
-}
-
-def cleanupStaleTrashDirs(buildCacheDir: String, now: Int, graceMs: Int): Void = {
-    let gParent = genParentDir(buildCacheDir);
-    if (hostLstatKind(gParent) != 2) ()
-    else match readDir(gParent) {
-        Err(_) -> (),
-        Ok(entries) -> {
-            let rem = cell entries;
-            while (match @rem { Nil -> false, _ -> true }) {
-                match @rem {
-                    Cons(nm, tl) -> {
-                        rem <- tl;
-                        if (strStartsWith(nm, ".trash_")) {
-                            let full = pathJoin(gParent, nm);
-                            let mt = hostFileMtimeMsOrNeg(full);
-                            if (mt <= 0 || now - mt >= graceMs) {
-                                let _ = removeDirAll(full);
+/// Remove only Sidra-allowlisted regular files inside a sharded category directory handle (`<cat>/<xx>/*`),
+/// then `rmdir` empty 2-hex shard subdirs. Never follows symlinks or deletes unknown/non-regular files.
+def cleanShardedCategorySafe(
+    catH: Ptr,
+    cat: String,
+    dryRun: Bool,
+    filesOut: Cell Int,
+    bytesOut: Cell Int
+): Void =
+    match hostSafeDirListNames(catH) {
+        None -> (),
+        Some(entries) -> {
+            let sCur = cell entries;
+            while (match @sCur { Nil -> false, _ -> true }) {
+                match @sCur {
+                    Cons(sh, stl) -> {
+                        sCur <- stl;
+                        if (isTwoHexShardName(sh)) {
+                            let kept = cell 0;
+                            withSafeDirChild(catH, sh, shH ->
+                                match hostSafeDirListNames(shH) {
+                                    None -> kept <- 1,
+                                    Some(files) -> {
+                                        let fCur = cell files;
+                                        while (match @fCur { Nil -> false, _ -> true }) {
+                                            match @fCur {
+                                                Cons(nm, ftl) -> {
+                                                    fCur <- ftl;
+                                                    let (kind, sz0, _) = hostSafeDirStat(shH, nm);
+                                                    if (kind == 1 && isKnownCacheFile(cat, nm)) {
+                                                        let sz = if (sz0 > 0) sz0 else 0;
+                                                        if (dryRun) {
+                                                            filesOut <- @filesOut + 1;
+                                                            bytesOut <- @bytesOut + sz
+                                                        } else if (hostSafeDirUnlinkReg(shH, nm)) {
+                                                            filesOut <- @filesOut + 1;
+                                                            bytesOut <- @bytesOut + sz
+                                                        } else {
+                                                            kept <- @kept + 1
+                                                        }
+                                                    } else {
+                                                        kept <- @kept + 1
+                                                    }
+                                                },
+                                                Nil -> (),
+                                            }
+                                        }
+                                    },
+                                }
+                            );
+                            if (!dryRun && @kept == 0) {
+                                let _ = hostSafeDirRmdir(catH, sh);
                                 ()
                             }
                         }
@@ -652,133 +916,200 @@ def cleanupStaleTrashDirs(buildCacheDir: String, now: Int, graceMs: Int): Void =
             }
         },
     }
-}
 
-// ============================================================================
-// Safe Legacy Flat Cache Allowlist (Never Touches User / Unknown Files)
-// ============================================================================
-
-def isAllLowerHex(s: String, start: Int, endIdx: Int): Bool =
-    if (start < 0 || endIdx > strLen(s) || endIdx <= start) false
-    else {
-        let ok = cell true;
-        let i = cell start;
-        while (@i < endIdx && @ok) {
-            if (!isHexLowerByte(strByteAt(s, @i))) ok <- false;
-            i <- @i + 1
+/// Safely remove Sidra-owned contents of a verified generation directory (or quarantined `.sdr_trash_g_*` dir)
+/// via `O_NOFOLLOW` handles, without ever following symlinks or deleting unknown user files.
+def removeVerifiedGenSafe(
+    genParentH: Ptr,
+    dirName: String,
+    selCgu: Bool,
+    selProj: Bool,
+    dryRun: Bool,
+    filesOut: Cell Int,
+    bytesOut: Cell Int
+): Void = {
+    withSafeDirChild(genParentH, dirName, genH -> {
+        if (selCgu) {
+            withSafeDirChild(genH, "cgu", cguH -> cleanShardedCategorySafe(cguH, "cgu", dryRun, filesOut, bytesOut));
+            if (!dryRun) { let _ = hostSafeDirRmdir(genH, "cgu"); () }
         };
-        @ok
+        if (selProj) {
+            withSafeDirChild(genH, "proj", projH -> {
+                withSafeDirChild(projH, "deps", h -> cleanShardedCategorySafe(h, "deps", dryRun, filesOut, bytesOut));
+                withSafeDirChild(projH, "sdrbuild", h -> cleanShardedCategorySafe(h, "sdrbuild", dryRun, filesOut, bytesOut));
+                withSafeDirChild(projH, "sdri", h -> cleanShardedCategorySafe(h, "sdri", dryRun, filesOut, bytesOut));
+                withSafeDirChild(projH, "sdrmeta", h -> cleanShardedCategorySafe(h, "sdrmeta", dryRun, filesOut, bytesOut));
+                if (!dryRun) {
+                    let _ = hostSafeDirRmdir(projH, "deps");
+                    let _ = hostSafeDirRmdir(projH, "sdrbuild");
+                    let _ = hostSafeDirRmdir(projH, "sdri");
+                    let _ = hostSafeDirRmdir(projH, "sdrmeta");
+                    ()
+                }
+            });
+            if (!dryRun) { let _ = hostSafeDirRmdir(genH, "proj"); () }
+        };
+        if (selCgu && selProj) {
+            let (hk, hsz, _) = hostSafeDirStat(genH, ".heartbeat");
+            if (hk == 1) {
+                let sz = if (hsz > 0) hsz else 0;
+                if (dryRun) {
+                    filesOut <- @filesOut + 1;
+                    bytesOut <- @bytesOut + sz
+                } else if (hostSafeDirUnlinkReg(genH, ".heartbeat")) {
+                    filesOut <- @filesOut + 1;
+                    bytesOut <- @bytesOut + sz
+                } else ()
+            };
+            let (mk, msz, _) = hostSafeDirStat(genH, ".meta");
+            if (mk == 1) {
+                let sz = if (msz > 0) msz else 0;
+                if (dryRun) {
+                    filesOut <- @filesOut + 1;
+                    bytesOut <- @bytesOut + sz
+                } else if (hostSafeDirUnlinkReg(genH, ".meta")) {
+                    filesOut <- @filesOut + 1;
+                    bytesOut <- @bytesOut + sz
+                } else ()
+            }
+        }
+    });
+    if (!dryRun && selCgu && selProj) {
+        let _ = hostSafeDirRmdir(genParentH, dirName);
+        ()
     }
-
-def isPrefixedHexExt(nm: String, pfx: String, ext: String): Bool = {
-    let n = strLen(nm);
-    let lp = strLen(pfx);
-    let le = strLen(ext);
-    n >= lp + le + 8
-    && strStartsWith(nm, pfx)
-    && strEndsWith(nm, ext)
-    && isAllLowerHex(nm, lp, n - le)
 }
 
-def isCompilerTempFileName(nm: String): Bool =
-    strStartsWith(nm, ".sdr_tmp_") || strContains(nm, ".tmp.")
-
-/// Strict per-category filename allowlist for legacy pre-sharding flat directories.
-def isKnownLegacyCacheFile(cat: String, nm: String): Bool =
-    if (isCompilerTempFileName(nm)) true
-    else if (cat == "cgu") {
-        isPrefixedHexExt(nm, "cgu_", ".o") || isPrefixedHexExt(nm, "cgu_s_", ".ref")
-    } else if (cat == "proj") {
-        isPrefixedHexExt(nm, "p_", ".deps")
-    } else if (cat == "sdrbuild") {
-        isPrefixedHexExt(nm, "bpkg_", ".sdrbuild")
-        || isPrefixedHexExt(nm, "bmod_", ".sdrbuild")
-        || isPrefixedHexExt(nm, "bpub_", ".sdrpub")
-    } else if (cat == "sdri") {
-        isPrefixedHexExt(nm, "sdri_", ".sdri")
-        || isPrefixedHexExt(nm, "devcgu_", ".sdrcgu")
-        || isPrefixedHexExt(nm, "bkt_", ".sdrcore")
-        || isPrefixedHexExt(nm, "devman_", ".man")
-    } else if (cat == "sdrmeta") {
-        isPrefixedHexExt(nm, "pkg_", ".sdrmeta") || isPrefixedHexExt(nm, "chk_", ".sdrmeta")
-    } else if (cat == "native") {
-        isPrefixedHexExt(nm, "nat_", ".o")
-        || isPrefixedHexExt(nm, "nat_", ".o.deps")
-        || (strStartsWith(nm, "uncached_") && strEndsWith(nm, ".o"))
+/// Quarantine a verified generation directory with an atomic `renameat` to `.sdr_trash_g_<16hex>_<pid>_<ts>`,
+/// then safely remove its allowlisted Sidra contents.
+def pruneVerifiedGenAtomic(
+    genParentH: Ptr,
+    genId: String,
+    filesOut: Cell Int,
+    bytesOut: Cell Int
+): Bool = {
+    let trashName = ".sdr_trash_" + genId + "_" + intToStr(hostGetPid()) + "_" + intToStr(nowMs());
+    if (hostSafeDirRenameChild(genParentH, genId, trashName)) {
+        removeVerifiedGenSafe(genParentH, trashName, true, true, false, filesOut, bytesOut);
+        true
     } else false
-
-def legacyFlatTargets(globalCacheDir: String, buildCacheDir: String, includeGlobal: Bool): List (String, String) = {
-    let buildProj = pathJoin(buildCacheDir, "proj");
-    let baseTargets = [
-        ("cgu", pathJoin(buildCacheDir, "cgu")),
-        ("sdrbuild", pathJoin(buildProj, "sdrbuild")),
-        ("sdri", pathJoin(buildProj, "sdri")),
-        ("sdrmeta", pathJoin(buildProj, "sdrmeta")),
-        ("proj", buildProj),
-        ("native", pathJoin(buildCacheDir, "native"))
-    ];
-    if (!includeGlobal) baseTargets
-    else {
-        let globProj = pathJoin(globalCacheDir, "proj");
-        [
-            ("cgu", pathJoin(buildCacheDir, "cgu")),
-            ("sdrbuild", pathJoin(buildProj, "sdrbuild")),
-            ("sdri", pathJoin(buildProj, "sdri")),
-            ("sdrmeta", pathJoin(buildProj, "sdrmeta")),
-            ("proj", buildProj),
-            ("native", pathJoin(buildCacheDir, "native")),
-            ("cgu", pathJoin(globalCacheDir, "cgu")),
-            ("sdrbuild", pathJoin(globProj, "sdrbuild")),
-            ("sdri", pathJoin(globProj, "sdri")),
-            ("sdrmeta", pathJoin(globProj, "sdrmeta")),
-            ("proj", globProj),
-            ("native", pathJoin(globalCacheDir, "native"))
-        ]
-    }
 }
 
-/// Inspect legacy flat cache files across known pre-sharding directories.
-def scanLegacyFlatStats(globalCacheDir: String, buildCacheDir: String, includeGlobal: Bool): (Int, Int) = {
-    let files = cell 0;
-    let bytes = cell 0;
-    let tCur = cell legacyFlatTargets(globalCacheDir, buildCacheDir, includeGlobal);
-    while (match @tCur { Nil -> false, _ -> true }) {
-        match @tCur {
-            Cons((cat, dir), tl) -> {
-                tCur <- tl;
-                if (hostLstatKind(dir) == 2) {
-                    match readDir(dir) {
-                        Err(_) -> (),
-                        Ok(entries) -> {
-                            let eCur = cell entries;
-                            while (match @eCur { Nil -> false, _ -> true }) {
-                                match @eCur {
-                                    Cons(nm, etl) -> {
-                                        eCur <- etl;
-                                        if (isKnownLegacyCacheFile(cat, nm)) {
-                                            let full = pathJoin(dir, nm);
-                                            let (kind, sz0, _) = hostLstatMeta(full);
-                                            if (kind == 1) {
-                                                files <- @files + 1;
-                                                if (sz0 > 0) bytes <- @bytes + sz0
-                                            }
-                                        }
-                                    },
-                                    Nil -> (),
+/// Reclaim ONLY verified leftover Sidra trash dirs (`.sdr_trash_g_<16hex>_<pid>_<ts>` containing
+/// a valid `#sidra-gen-v1` `.meta` matching that `g_<16hex>`). Never touches arbitrary `.trash_*` dirs.
+def reclaimVerifiedTrashDirs(
+    buildRootH: Ptr,
+    dryRun: Bool,
+    gensOut: Cell Int,
+    filesOut: Cell Int,
+    bytesOut: Cell Int
+): Void =
+    withSafeDirChild(buildRootH, "gen", genParentH ->
+        match hostSafeDirListNames(genParentH) {
+            None -> (),
+            Some(entries) -> {
+                let cur = cell entries;
+                while (match @cur { Nil -> false, _ -> true }) {
+                    match @cur {
+                        Cons(nm, tl) -> {
+                            cur <- tl;
+                            if (isStrictGenTrashName(nm)) {
+                                let expectedGid = strSlice(nm, 11, 29);
+                                let verified = cell false;
+                                withSafeDirChild(genParentH, nm, th ->
+                                    match readVerifiedGenMeta(th, expectedGid) {
+                                        Some(_) -> verified <- true,
+                                        None -> (),
+                                    }
+                                );
+                                if (@verified) {
+                                    gensOut <- @gensOut + 1;
+                                    removeVerifiedGenSafe(genParentH, nm, true, true, dryRun, filesOut, bytesOut)
                                 }
                             }
                         },
+                        Nil -> (),
                     }
                 }
             },
-            Nil -> (),
         }
-    };
+    )
+
+// ============================================================================
+// Safe Legacy Flat Cache Traversal & Reclamation (Stepwise O_NOFOLLOW)
+// ============================================================================
+
+def scanOrReclaimLegacyDir(
+    rootH: Ptr,
+    segs: List String,
+    cat: String,
+    doDelete: Bool,
+    tryRmdir: Bool,
+    filesOut: Cell Int,
+    bytesOut: Cell Int
+): Void = {
+    withSafeDirChain(rootH, segs, dirH ->
+        match hostSafeDirListNames(dirH) {
+            None -> (),
+            Some(entries) -> {
+                let eCur = cell entries;
+                while (match @eCur { Nil -> false, _ -> true }) {
+                    match @eCur {
+                        Cons(nm, etl) -> {
+                            eCur <- etl;
+                            if (isKnownCacheFile(cat, nm)) {
+                                let (kind, sz0, _) = hostSafeDirStat(dirH, nm);
+                                if (kind == 1) {
+                                    let sz = if (sz0 > 0) sz0 else 0;
+                                    if (!doDelete) {
+                                        filesOut <- @filesOut + 1;
+                                        bytesOut <- @bytesOut + sz
+                                    } else if (hostSafeDirUnlinkReg(dirH, nm)) {
+                                        filesOut <- @filesOut + 1;
+                                        bytesOut <- @bytesOut + sz
+                                    } else ()
+                                }
+                            }
+                        },
+                        Nil -> (),
+                    }
+                }
+            },
+        }
+    );
+    if (doDelete && tryRmdir) {
+        // Attempt `rmdir` via parent handle (never follows symlinks, fails harmlessly if non-empty).
+        match segs {
+            Cons(s1, Nil) -> { let _ = hostSafeDirRmdir(rootH, s1); () },
+            Cons(s1, Cons(s2, Nil)) -> withSafeDirChild(rootH, s1, pH -> { let _ = hostSafeDirRmdir(pH, s2); () }),
+            _ -> (),
+        }
+    }
+}
+
+def visitLegacyTree(
+    rootDir: String,
+    doDelete: Bool,
+    filesOut: Cell Int,
+    bytesOut: Cell Int
+): Void =
+    withSafeDirRoot(rootDir, rootH -> {
+        scanOrReclaimLegacyDir(rootH, ["cgu"], "cgu", doDelete, true, filesOut, bytesOut);
+        scanOrReclaimLegacyDir(rootH, ["proj", "sdrbuild"], "sdrbuild", doDelete, true, filesOut, bytesOut);
+        scanOrReclaimLegacyDir(rootH, ["proj", "sdri"], "sdri", doDelete, true, filesOut, bytesOut);
+        scanOrReclaimLegacyDir(rootH, ["proj", "sdrmeta"], "sdrmeta", doDelete, true, filesOut, bytesOut);
+        scanOrReclaimLegacyDir(rootH, ["proj"], "proj", doDelete, true, filesOut, bytesOut);
+        scanOrReclaimLegacyDir(rootH, ["native"], "native", doDelete, false, filesOut, bytesOut)
+    })
+
+def scanLegacyFlatStats(globalCacheDir: String, buildCacheDir: String, includeGlobal: Bool): (Int, Int) = {
+    let files = cell 0;
+    let bytes = cell 0;
+    visitLegacyTree(buildCacheDir, false, files, bytes);
+    if (includeGlobal) visitLegacyTree(globalCacheDir, false, files, bytes);
     (@files, @bytes)
 }
 
-/// Safely reclaim only allowlisted regular files in legacy flat cache directories.
-/// Empty legacy directories (excluding `native/` which also hosts 2-hex shards) are removed via `rmdir`.
 def reclaimLegacyFlatCache(
     globalCacheDir: String,
     buildCacheDir: String,
@@ -787,64 +1118,113 @@ def reclaimLegacyFlatCache(
 ): (Int, Int) = {
     let files = cell 0;
     let bytes = cell 0;
-    let tCur = cell legacyFlatTargets(globalCacheDir, buildCacheDir, includeGlobal);
-    while (match @tCur { Nil -> false, _ -> true }) {
-        match @tCur {
-            Cons((cat, dir), tl) -> {
-                tCur <- tl;
-                if (hostLstatKind(dir) == 2) {
-                    match readDir(dir) {
-                        Err(_) -> (),
-                        Ok(entries) -> {
-                            let eCur = cell entries;
-                            while (match @eCur { Nil -> false, _ -> true }) {
-                                match @eCur {
-                                    Cons(nm, etl) -> {
-                                        eCur <- etl;
-                                        if (isKnownLegacyCacheFile(cat, nm)) {
-                                            let full = pathJoin(dir, nm);
-                                            let (kind, sz0, _) = hostLstatMeta(full);
-                                            if (kind == 1) {
-                                                let sz = if (sz0 > 0) sz0 else 0;
-                                                if (dryRun) {
-                                                    files <- @files + 1;
-                                                    bytes <- @bytes + sz
-                                                } else {
-                                                    match removeFile(full) {
-                                                        Ok(()) -> {
-                                                            files <- @files + 1;
-                                                            bytes <- @bytes + sz
-                                                        },
-                                                        Err(_) -> (),
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    },
-                                    Nil -> (),
-                                }
-                            };
-                            if (!dryRun && cat != "native") {
-                                // `removeDir` succeeds ONLY when completely empty, never touching unknown files.
-                                let _ = removeDir(dir);
-                                ()
-                            }
-                        },
-                    }
-                }
-            },
-            Nil -> (),
-        }
-    };
+    let doDel = !dryRun;
+    visitLegacyTree(buildCacheDir, doDel, files, bytes);
+    if (includeGlobal) visitLegacyTree(globalCacheDir, doDel, files, bytes);
     (@files, @bytes)
 }
 
 // ============================================================================
-// Tier 2 & Tier 3 Scanning Helpers for Sharded Directories
+// Tier 2 & Tier 3 Scanning Helpers (O_NOFOLLOW + Strict Allowlist + S_ISREG)
 // ============================================================================
 
 def scanShardedDirTier2(
-    rootDir: String,
+    buildRootH: Ptr,
+    relSegs: List String,
+    cat: String,
+    now: Int,
+    ttlMs: Int,
+    dryRun: Bool,
+    expiredFilesOut: Cell Int,
+    expiredBytesOut: Cell Int,
+    survivors: Vec CacheFileEntry,
+    survivingBytesOut: Cell Int
+): Void =
+    withSafeDirChain(buildRootH, relSegs, catH ->
+        match hostSafeDirListNames(catH) {
+            None -> (),
+            Some(shards) -> {
+                let sCur = cell shards;
+                while (match @sCur { Nil -> false, _ -> true }) {
+                    match @sCur {
+                        Cons(sh, stl) -> {
+                            sCur <- stl;
+                            if (isTwoHexShardName(sh)) {
+                                let keptInShard = cell 0;
+                                withSafeDirChild(catH, sh, shH ->
+                                    match hostSafeDirListNames(shH) {
+                                        None -> keptInShard <- 1,
+                                        Some(entries) -> {
+                                            let eCur = cell entries;
+                                            while (match @eCur { Nil -> false, _ -> true }) {
+                                                match @eCur {
+                                                    Cons(nm, etl) -> {
+                                                        eCur <- etl;
+                                                        let (kind, sz0, mt) = hostSafeDirStat(shH, nm);
+                                                        if (kind == 1 && isKnownCacheFile(cat, nm)) {
+                                                            let sz = if (sz0 > 0) sz0 else 0;
+                                                            let age = if (mt > 0) now - mt else 0;
+                                                            let isTmp = isStrictCategoryTmpFile(cat, nm);
+                                                            let isStaleTmp = isTmp && mt > 0 && age >= kStaleTmpAgeMs;
+                                                            let isExpired =
+                                                                isStaleTmp
+                                                                || (ttlMs == 0 && !isTmp)
+                                                                || (ttlMs > 0 && !isTmp && mt > 0 && age >= ttlMs);
+                                                            if (isExpired) {
+                                                                if (dryRun) {
+                                                                    expiredFilesOut <- @expiredFilesOut + 1;
+                                                                    expiredBytesOut <- @expiredBytesOut + sz
+                                                                } else if (hostSafeDirUnlinkReg(shH, nm)) {
+                                                                    expiredFilesOut <- @expiredFilesOut + 1;
+                                                                    expiredBytesOut <- @expiredBytesOut + sz
+                                                                } else {
+                                                                    keptInShard <- @keptInShard + 1;
+                                                                    survivingBytesOut <- @survivingBytesOut + sz
+                                                                }
+                                                            } else {
+                                                                keptInShard <- @keptInShard + 1;
+                                                                survivingBytesOut <- @survivingBytesOut + sz;
+                                                                if (!isTmp) {
+                                                                    vecPush(survivors, CacheFileEntry {
+                                                                        cfeSegs: appendSeg(relSegs, sh),
+                                                                        cfeFileName: nm,
+                                                                        cfeSize: sz,
+                                                                        cfeMtimeMs: if (mt > 0) mt else now,
+                                                                    })
+                                                                }
+                                                            }
+                                                        } else {
+                                                            // Preserve unknown files, symlinks, FIFOs, and nested dirs
+                                                            keptInShard <- @keptInShard + 1
+                                                        }
+                                                    },
+                                                    Nil -> (),
+                                                }
+                                            }
+                                        },
+                                    }
+                                );
+                                if (!dryRun && @keptInShard == 0) {
+                                    let _ = hostSafeDirRmdir(catH, sh);
+                                    ()
+                                }
+                            }
+                        },
+                        Nil -> (),
+                    }
+                }
+            },
+        }
+    )
+
+def appendSeg(xs: List String, last: String): List String = match xs {
+    Nil -> [last],
+    Cons(h, t) -> Cons(h, appendSeg(t, last)),
+}
+
+def scanGenerationTier2(
+    buildRootH: Ptr,
+    genId: String,
     now: Int,
     ttlMs: Int,
     dryRun: Bool,
@@ -853,74 +1233,48 @@ def scanShardedDirTier2(
     survivors: Vec CacheFileEntry,
     survivingBytesOut: Cell Int
 ): Void = {
-    if (hostLstatKind(rootDir) != 2) ()
-    else match readDir(rootDir) {
-        Err(_) -> (),
-        Ok(shards) -> {
-            let sCur = cell shards;
-            while (match @sCur { Nil -> false, _ -> true }) {
-                match @sCur {
-                    Cons(sh, stl) -> {
-                        sCur <- stl;
-                        if (isTwoHexShardName(sh)) {
-                            let shDir = pathJoin(rootDir, sh);
-                            if (hostLstatKind(shDir) == 2) {
-                                match readDir(shDir) {
-                                    Err(_) -> (),
-                                    Ok(entries) -> {
-                                        let eCur = cell entries;
-                                        let keptInShard = cell 0;
-                                        while (match @eCur { Nil -> false, _ -> true }) {
-                                            match @eCur {
-                                                Cons(nm, etl) -> {
-                                                    eCur <- etl;
-                                                    let full = pathJoin(shDir, nm);
-                                                    let (kind, sz0, mt) = hostLstatMeta(full);
-                                                    if (kind == 1) {
-                                                        let sz = if (sz0 > 0) sz0 else 0;
-                                                        let age = if (mt > 0) now - mt else 0;
-                                                        let isStaleTmp = isCompilerTempFileName(nm) && mt > 0 && age >= kStaleTmpAgeMs;
-                                                        let isExpired =
-                                                            isStaleTmp
-                                                            || (ttlMs == 0 && !isCompilerTempFileName(nm))
-                                                            || (ttlMs > 0 && mt > 0 && age >= ttlMs);
-                                                        if (isExpired) {
-                                                            if (dryRun) {
-                                                                expiredFilesOut <- @expiredFilesOut + 1;
-                                                                expiredBytesOut <- @expiredBytesOut + sz
-                                                            } else {
-                                                                match removeFile(full) {
-                                                                    Ok(()) -> {
-                                                                        expiredFilesOut <- @expiredFilesOut + 1;
-                                                                        expiredBytesOut <- @expiredBytesOut + sz
-                                                                    },
-                                                                    Err(_) -> {
-                                                                        keptInShard <- @keptInShard + 1;
-                                                                        survivingBytesOut <- @survivingBytesOut + sz
-                                                                    },
-                                                                }
-                                                            }
-                                                        } else {
-                                                            keptInShard <- @keptInShard + 1;
-                                                            survivingBytesOut <- @survivingBytesOut + sz;
-                                                            vecPush(survivors, CacheFileEntry {
-                                                                cfePath: full,
-                                                                cfeSize: sz,
-                                                                cfeMtimeMs: if (mt > 0) mt else now,
-                                                            })
-                                                        }
-                                                    }
-                                                },
-                                                Nil -> (),
-                                            }
-                                        };
-                                        if (!dryRun && @keptInShard == 0) {
-                                            let _ = removeDir(shDir);
-                                            ()
-                                        }
-                                    },
-                                }
+    scanShardedDirTier2(buildRootH, ["gen", genId, "cgu"], "cgu", now, ttlMs, dryRun, expiredFilesOut, expiredBytesOut, survivors, survivingBytesOut);
+    scanShardedDirTier2(buildRootH, ["gen", genId, "proj", "deps"], "deps", now, ttlMs, dryRun, expiredFilesOut, expiredBytesOut, survivors, survivingBytesOut);
+    scanShardedDirTier2(buildRootH, ["gen", genId, "proj", "sdrbuild"], "sdrbuild", now, ttlMs, dryRun, expiredFilesOut, expiredBytesOut, survivors, survivingBytesOut);
+    scanShardedDirTier2(buildRootH, ["gen", genId, "proj", "sdri"], "sdri", now, ttlMs, dryRun, expiredFilesOut, expiredBytesOut, survivors, survivingBytesOut);
+    scanShardedDirTier2(buildRootH, ["gen", genId, "proj", "sdrmeta"], "sdrmeta", now, ttlMs, dryRun, expiredFilesOut, expiredBytesOut, survivors, survivingBytesOut)
+}
+
+/// Safely remove a `.dSYM` bundle directory under `scripts/` without following symlinks.
+def removeDsymDirSafe(scriptsH: Ptr, dsymName: String, dryRun: Bool, filesOut: Cell Int, bytesOut: Cell Int): Void = {
+    withSafeDirChild(scriptsH, dsymName, dsymH ->
+        if (dryRun) {
+            dirStatsSafeFromHandle(dsymH, filesOut, bytesOut)
+        } else {
+            removeRegularTreeNoFollow(dsymH, filesOut, bytesOut)
+        }
+    );
+    if (!dryRun) {
+        let _ = hostSafeDirRmdir(scriptsH, dsymName);
+        ()
+    }
+}
+
+def removeRegularTreeNoFollow(dirH: Ptr, filesOut: Cell Int, bytesOut: Cell Int): Void =
+    match hostSafeDirListNames(dirH) {
+        None -> (),
+        Some(entries) -> {
+            let cur = cell entries;
+            while (match @cur { Nil -> false, _ -> true }) {
+                match @cur {
+                    Cons(nm, tl) -> {
+                        cur <- tl;
+                        let (kind, sz0, _) = hostSafeDirStat(dirH, nm);
+                        if (kind == 1) {
+                            let sz = if (sz0 > 0) sz0 else 0;
+                            if (hostSafeDirUnlinkReg(dirH, nm)) {
+                                filesOut <- @filesOut + 1;
+                                bytesOut <- @bytesOut + sz
                             }
+                        } else if (kind == 2) {
+                            withSafeDirChild(dirH, nm, ch -> removeRegularTreeNoFollow(ch, filesOut, bytesOut));
+                            let _ = hostSafeDirRmdir(dirH, nm);
+                            ()
                         }
                     },
                     Nil -> (),
@@ -928,107 +1282,58 @@ def scanShardedDirTier2(
             }
         },
     }
-}
-
-def scanGenerationTier2(
-    genDir: String,
-    now: Int,
-    ttlMs: Int,
-    dryRun: Bool,
-    expiredFilesOut: Cell Int,
-    expiredBytesOut: Cell Int,
-    survivors: Vec CacheFileEntry,
-    survivingBytesOut: Cell Int
-): Void = {
-    let projDir = pathJoin(genDir, "proj");
-    let roots = [
-        pathJoin(genDir, "cgu"),
-        pathJoin(projDir, "deps"),
-        pathJoin(projDir, "sdrbuild"),
-        pathJoin(projDir, "sdri"),
-        pathJoin(projDir, "sdrmeta")
-    ];
-    let cur = cell roots;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(r, tl) -> {
-                cur <- tl;
-                scanShardedDirTier2(r, now, ttlMs, dryRun, expiredFilesOut, expiredBytesOut, survivors, survivingBytesOut)
-            },
-            Nil -> (),
-        }
-    }
-}
 
 def sweepScriptsTier2(
-    scriptsDir: String,
+    globalCacheDir: String,
     now: Int,
     ttlMs: Int,
     dryRun: Bool,
     expiredFilesOut: Cell Int,
     expiredBytesOut: Cell Int
-): Void = {
-    if (hostLstatKind(scriptsDir) != 2) ()
-    else match readDir(scriptsDir) {
-        Err(_) -> (),
-        Ok(entries) -> {
-            let eCur = cell entries;
-            while (match @eCur { Nil -> false, _ -> true }) {
-                match @eCur {
-                    Cons(nm, etl) -> {
-                        eCur <- etl;
-                        let isScriptArtifact =
-                            strStartsWith(nm, "s_")
-                            || strStartsWith(nm, "e_")
-                            || strStartsWith(nm, "run_")
-                            || isCompilerTempFileName(nm);
-                        if (isScriptArtifact) {
-                            let full = pathJoin(scriptsDir, nm);
-                            let (kind, sz0, mt) = hostLstatMeta(full);
-                            let age = if (mt > 0) now - mt else 0;
-                            let expired =
-                                (isCompilerTempFileName(nm) && mt > 0 && age >= kStaleTmpAgeMs)
-                                || (ttlMs == 0 && !isCompilerTempFileName(nm))
-                                || (ttlMs > 0 && mt > 0 && age >= ttlMs);
-                            if (expired) {
-                                if (kind == 1) {
-                                    let sz = if (sz0 > 0) sz0 else 0;
-                                    if (dryRun) {
-                                        expiredFilesOut <- @expiredFilesOut + 1;
-                                        expiredBytesOut <- @expiredBytesOut + sz
-                                    } else {
-                                        match removeFile(full) {
-                                            Ok(()) -> {
+): Void =
+    withSafeDirRoot(globalCacheDir, globH ->
+        withSafeDirChild(globH, "scripts", scriptsH ->
+            match hostSafeDirListNames(scriptsH) {
+                None -> (),
+                Some(entries) -> {
+                    let eCur = cell entries;
+                    while (match @eCur { Nil -> false, _ -> true }) {
+                        match @eCur {
+                            Cons(nm, etl) -> {
+                                eCur <- etl;
+                                let isRegCand = isKnownCacheFile("scripts", nm);
+                                let isDsymCand = isKnownScriptDsymName(nm);
+                                if (isRegCand || isDsymCand) {
+                                    let (kind, sz0, mt) = hostSafeDirStat(scriptsH, nm);
+                                    let age = if (mt > 0) now - mt else 0;
+                                    let isTmp = isStrictCategoryTmpFile("scripts", nm);
+                                    let expired =
+                                        (isTmp && mt > 0 && age >= kStaleTmpAgeMs)
+                                        || (ttlMs == 0 && !isTmp)
+                                        || (ttlMs > 0 && !isTmp && mt > 0 && age >= ttlMs);
+                                    if (expired) {
+                                        if (kind == 1 && isRegCand) {
+                                            let sz = if (sz0 > 0) sz0 else 0;
+                                            if (dryRun) {
                                                 expiredFilesOut <- @expiredFilesOut + 1;
                                                 expiredBytesOut <- @expiredBytesOut + sz
-                                            },
-                                            Err(_) -> (),
-                                        }
-                                    }
-                                } else if (kind == 2 && strEndsWith(nm, ".dSYM")) {
-                                    let (fc, bc) = dirStatsIter(full);
-                                    if (dryRun) {
-                                        expiredFilesOut <- @expiredFilesOut + fc;
-                                        expiredBytesOut <- @expiredBytesOut + bc
-                                    } else {
-                                        match removeDirAll(full) {
-                                            Ok(()) -> {
-                                                expiredFilesOut <- @expiredFilesOut + fc;
-                                                expiredBytesOut <- @expiredBytesOut + bc
-                                            },
-                                            Err(_) -> (),
+                                            } else if (hostSafeDirUnlinkReg(scriptsH, nm)) {
+                                                expiredFilesOut <- @expiredFilesOut + 1;
+                                                expiredBytesOut <- @expiredBytesOut + sz
+                                            } else ()
+                                        } else if (kind == 2 && isDsymCand) {
+                                            removeDsymDirSafe(scriptsH, nm, dryRun, expiredFilesOut, expiredBytesOut)
                                         }
                                     }
                                 }
-                            }
+                            },
+                            Nil -> (),
                         }
-                    },
-                    Nil -> (),
-                }
+                    }
+                },
             }
-        },
-    }
-}
+        )
+    )
 
 // ============================================================================
 // Core Three-Tier GC Engine
@@ -1070,10 +1375,6 @@ pub def runCacheGc(
     opts: CacheGcOpts
 ): CacheGcReport = {
     let now = nowMs();
-    if (!opts.gcoDryRun) {
-        cleanupStaleTrashDirs(buildCacheDir, now, if (opts.gcoGenGraceMs > 0) opts.gcoGenGraceMs else 300000)
-    };
-
     let t1Gens = cell 0;
     let t1Files = cell 0;
     let t1Bytes = cell 0;
@@ -1085,142 +1386,138 @@ pub def runCacheGc(
     let legBytes = cell 0;
     let t3Triggered = cell false;
 
-    // ------------------------------------------------------------------
-    // Tier 1: Compiler Generation Isolation & Dead/Excess Gen Pruning
-    // ------------------------------------------------------------------
-    let gens = listGenerations(buildCacheDir, currentGenId, sidraHome);
-    sortGensByHeartbeatDesc(gens);
-    let dummyGen = GenInfo {
-        giId: "", giDir: "", giExePath: "", giCompilerFp: "",
-        giHeartbeatMs: 0, giIsCurrent: false, giIsLive: false,
-        giIsInstalled: false, giHasValidMeta: false,
-    };
-    let liveKeptGens: Vec GenInfo = vecNew();
-    let keepQuota = if (opts.gcoKeepGens < 1) 1 else opts.gcoKeepGens;
-    let curCountsAgainstQuota = cell false;
-    let ci = cell 0;
-    let nGens = vecLen(gens);
-    while (@ci < nGens) {
-        let g = vecGetOr(gens, @ci, dummyGen);
-        if (g.giIsCurrent && !g.giIsInstalled) curCountsAgainstQuota <- true;
-        ci <- @ci + 1
-    };
-    let liveNonProtectedCount = cell (if (@curCountsAgainstQuota) 1 else 0);
-    let gi = cell 0;
-    while (@gi < nGens) {
-        let g = vecGetOr(gens, @gi, dummyGen);
-        let ageMs = if (g.giHeartbeatMs > 0) now - g.giHeartbeatMs else opts.gcoGenGraceMs;
-        let shouldPrune =
-            if (g.giIsCurrent) false
-            else if (opts.gcoPruneAllNonCurrentGens) true
-            else if (!g.giIsLive) {
-                // Provably dead/superseded compiler binary: prune once past in-flight grace window.
-                opts.gcoGenGraceMs <= 0 || ageMs >= opts.gcoGenGraceMs
-            } else if (g.giIsInstalled) {
-                // Actively installed `$SIDRA_HOME/bin/*` compiler is always protected.
-                false
-            } else {
-                // Keep newest `keepQuota` non-installed live generations (counting current if non-installed).
-                let slot = @liveNonProtectedCount;
-                liveNonProtectedCount <- slot + 1;
-                slot >= keepQuota
-            };
-        if (shouldPrune) {
-            let (fc, bc) = dirStatsIter(g.giDir);
-            if (opts.gcoDryRun) {
-                t1Gens <- @t1Gens + 1;
-                t1Files <- @t1Files + fc;
-                t1Bytes <- @t1Bytes + bc
-            } else if (removeGenDirAtomic(buildCacheDir, g.giDir, g.giId)) {
-                t1Gens <- @t1Gens + 1;
-                t1Files <- @t1Files + fc;
-                t1Bytes <- @t1Bytes + bc
-            } else ()
-        } else {
-            vecPush(liveKeptGens, g)
+    withSafeDirRoot(buildCacheDir, buildRootH -> {
+        // Reclaim any verified leftover `.sdr_trash_g_*` from prior interrupted GC runs
+        reclaimVerifiedTrashDirs(buildRootH, opts.gcoDryRun, t1Gens, t1Files, t1Bytes);
+
+        // ------------------------------------------------------------------
+        // Tier 1: Compiler Generation Isolation & Dead/Excess Gen Pruning
+        // ------------------------------------------------------------------
+        let gens = listVerifiedGenerations(buildRootH, currentGenId, sidraHome);
+        sortGensByHeartbeatDesc(gens);
+        let dummyGen = GenInfo {
+            giId: "", giExePath: "", giCompilerFp: "",
+            giHeartbeatMs: 0, giIsCurrent: false, giIsLive: false, giIsInstalled: false,
         };
-        gi <- @gi + 1
-    };
+        let liveKeptGens: Vec GenInfo = vecNew();
+        let keepQuota = if (opts.gcoKeepGens < 1) 1 else opts.gcoKeepGens;
+        let curCountsAgainstQuota = cell false;
+        let ci = cell 0;
+        let nGens = vecLen(gens);
+        while (@ci < nGens) {
+            let g = vecGetOr(gens, @ci, dummyGen);
+            if (g.giIsCurrent && !g.giIsInstalled) curCountsAgainstQuota <- true;
+            ci <- @ci + 1
+        };
+        let liveNonProtectedCount = cell (if (@curCountsAgainstQuota) 1 else 0);
+        let gi = cell 0;
+        while (@gi < nGens) {
+            let g = vecGetOr(gens, @gi, dummyGen);
+            let ageMs = if (g.giHeartbeatMs > 0) now - g.giHeartbeatMs else opts.gcoGenGraceMs;
+            let inGrace = opts.gcoGenGraceMs > 0 && ageMs < opts.gcoGenGraceMs;
+            let shouldPrune =
+                if (g.giIsCurrent) false
+                else if (opts.gcoPruneAllNonCurrentGens) true
+                else if (!g.giIsLive) {
+                    !inGrace
+                } else if (g.giIsInstalled) {
+                    false
+                } else {
+                    let slot = @liveNonProtectedCount;
+                    liveNonProtectedCount <- slot + 1;
+                    // Never prune any live generation whose heartbeat is within the in-flight grace window!
+                    slot >= keepQuota && !inGrace
+                };
+            if (shouldPrune) {
+                withSafeDirChild(buildRootH, "gen", genParentH ->
+                    if (opts.gcoDryRun) {
+                        t1Gens <- @t1Gens + 1;
+                        removeVerifiedGenSafe(genParentH, g.giId, true, true, true, t1Files, t1Bytes)
+                    } else if (pruneVerifiedGenAtomic(genParentH, g.giId, t1Files, t1Bytes)) {
+                        t1Gens <- @t1Gens + 1
+                    } else ()
+                )
+            } else {
+                vecPush(liveKeptGens, g)
+            };
+            gi <- @gi + 1
+        };
 
-    // ------------------------------------------------------------------
-    // Tier 2: Idle TTL Decay (Only untouched entries older than TTL)
-    // ------------------------------------------------------------------
-    let survivors: Vec CacheFileEntry = vecNew();
-    let survivingBytes = cell 0;
-    let effTtl = if (opts.gcoTtlEnabled) opts.gcoTtlMs else -1;
-    let li = cell 0;
-    let nLive = vecLen(liveKeptGens);
-    while (@li < nLive) {
-        let g = vecGetOr(liveKeptGens, @li, dummyGen);
-        scanGenerationTier2(g.giDir, now, effTtl, opts.gcoDryRun, t2Files, t2Bytes, survivors, survivingBytes);
-        li <- @li + 1
-    };
-    scanShardedDirTier2(sharedNativeDir(buildCacheDir), now, effTtl, opts.gcoDryRun, t2Files, t2Bytes, survivors, survivingBytes);
+        // ------------------------------------------------------------------
+        // Tier 2: Idle TTL Decay (Only verified cache artifacts older than TTL)
+        // ------------------------------------------------------------------
+        let survivors: Vec CacheFileEntry = vecNew();
+        let survivingBytes = cell 0;
+        let effTtl = if (opts.gcoTtlEnabled) opts.gcoTtlMs else -1;
+        let li = cell 0;
+        let nLive = vecLen(liveKeptGens);
+        while (@li < nLive) {
+            let g = vecGetOr(liveKeptGens, @li, dummyGen);
+            scanGenerationTier2(buildRootH, g.giId, now, effTtl, opts.gcoDryRun, t2Files, t2Bytes, survivors, survivingBytes);
+            li <- @li + 1
+        };
+        scanShardedDirTier2(buildRootH, ["native"], "native", now, effTtl, opts.gcoDryRun, t2Files, t2Bytes, survivors, survivingBytes);
+
+        // ------------------------------------------------------------------
+        // Tier 3: High-Watermark / Disk Free Space Safety Backstop
+        // ------------------------------------------------------------------
+        let curTotal = @survivingBytes;
+        let needFreeFromCap =
+            if (opts.gcoMaxBytes > 0 && curTotal > opts.gcoMaxBytes) {
+                let targetCap = (opts.gcoMaxBytes * 3) / 4;
+                curTotal - targetCap
+            } else 0;
+        let diskFree =
+            if (opts.gcoMinFreeBytes > 0) {
+                let probeDir = if (hostLstatKind(buildCacheDir) == 2) buildCacheDir else pathDirname(buildCacheDir);
+                hostDiskFreeBytes(probeDir)
+            } else -1;
+        let needFreeFromDisk =
+            if (opts.gcoMinFreeBytes > 0 && diskFree >= 0 && diskFree < opts.gcoMinFreeBytes) {
+                opts.gcoMinFreeBytes - diskFree
+            } else 0;
+        let bytesToReclaim =
+            if (needFreeFromCap >= needFreeFromDisk) needFreeFromCap
+            else needFreeFromDisk;
+
+        if (bytesToReclaim > 0 && vecLen(survivors) > 0) {
+            t3Triggered <- true;
+            sortCacheFilesByMtimeAsc(survivors);
+            let dummyFile = CacheFileEntry { cfeSegs: Nil, cfeFileName: "", cfeSize: 0, cfeMtimeMs: 0 };
+            let reclaimed = cell 0;
+            let fi = cell 0;
+            let nSurv = vecLen(survivors);
+            while (@fi < nSurv && @reclaimed < bytesToReclaim) {
+                let fe = vecGetOr(survivors, @fi, dummyFile);
+                let inGraceFile = opts.gcoGenGraceMs > 0 && (now - fe.cfeMtimeMs < opts.gcoGenGraceMs);
+                if (!inGraceFile) {
+                    if (opts.gcoDryRun) {
+                        t3Files <- @t3Files + 1;
+                        t3Bytes <- @t3Bytes + fe.cfeSize;
+                        reclaimed <- @reclaimed + fe.cfeSize
+                    } else {
+                        withSafeDirChain(buildRootH, fe.cfeSegs, shH ->
+                            if (hostSafeDirUnlinkReg(shH, fe.cfeFileName)) {
+                                t3Files <- @t3Files + 1;
+                                t3Bytes <- @t3Bytes + fe.cfeSize;
+                                reclaimed <- @reclaimed + fe.cfeSize
+                            }
+                        )
+                    }
+                };
+                fi <- @fi + 1
+            }
+        }
+    });
+
     if (opts.gcoIncludeScripts && opts.gcoTtlEnabled) {
-        sweepScriptsTier2(pathJoin(globalCacheDir, "scripts"), now, opts.gcoTtlMs, opts.gcoDryRun, t2Files, t2Bytes)
+        sweepScriptsTier2(globalCacheDir, now, opts.gcoTtlMs, opts.gcoDryRun, t2Files, t2Bytes)
     };
 
-    // ------------------------------------------------------------------
-    // Legacy Pre-Sharding Flat Cache Reclamation (Explicit GC Only)
-    // ------------------------------------------------------------------
     if (opts.gcoIncludeLegacy) {
         let (lf, lb) = reclaimLegacyFlatCache(globalCacheDir, buildCacheDir, opts.gcoIncludeGlobalLegacy, opts.gcoDryRun);
         legFiles <- lf;
         legBytes <- lb
-    };
-
-    // ------------------------------------------------------------------
-    // Tier 3: High-Watermark / Disk Free Space Safety Backstop
-    // ------------------------------------------------------------------
-    let curTotal = @survivingBytes;
-    let needFreeFromCap =
-        if (opts.gcoMaxBytes > 0 && curTotal > opts.gcoMaxBytes) {
-            let targetCap = (opts.gcoMaxBytes * 3) / 4;
-            curTotal - targetCap
-        } else 0;
-    let diskFree =
-        if (opts.gcoMinFreeBytes > 0) {
-            let probeDir = if (hostLstatKind(buildCacheDir) == 2) buildCacheDir else pathDirname(buildCacheDir);
-            hostDiskFreeBytes(probeDir)
-        } else -1;
-    let needFreeFromDisk =
-        if (opts.gcoMinFreeBytes > 0 && diskFree >= 0 && diskFree < opts.gcoMinFreeBytes) {
-            opts.gcoMinFreeBytes - diskFree
-        } else 0;
-    let bytesToReclaim =
-        if (needFreeFromCap >= needFreeFromDisk) needFreeFromCap
-        else needFreeFromDisk;
-
-    if (bytesToReclaim > 0 && vecLen(survivors) > 0) {
-        t3Triggered <- true;
-        sortCacheFilesByMtimeAsc(survivors);
-        let dummyFile = CacheFileEntry { cfePath: "", cfeSize: 0, cfeMtimeMs: 0 };
-        let reclaimed = cell 0;
-        let fi = cell 0;
-        let nSurv = vecLen(survivors);
-        while (@fi < nSurv && @reclaimed < bytesToReclaim) {
-            let fe = vecGetOr(survivors, @fi, dummyFile);
-            // Protect very recently written files (last 60s) from concurrent build interference
-            // unless we are in explicit `--max-age 0` / manual cap override mode.
-            let isInFlight = !opts.gcoDryRun && opts.gcoGenGraceMs > 0 && (now - fe.cfeMtimeMs < kActiveWriteGuardMs);
-            if (!isInFlight) {
-                if (opts.gcoDryRun) {
-                    t3Files <- @t3Files + 1;
-                    t3Bytes <- @t3Bytes + fe.cfeSize;
-                    reclaimed <- @reclaimed + fe.cfeSize
-                } else {
-                    match removeFile(fe.cfePath) {
-                        Ok(()) -> {
-                            t3Files <- @t3Files + 1;
-                            t3Bytes <- @t3Bytes + fe.cfeSize;
-                            reclaimed <- @reclaimed + fe.cfeSize
-                        },
-                        Err(_) -> (),
-                    }
-                }
-            };
-            fi <- @fi + 1
-        }
     };
 
     CacheGcReport {
@@ -1239,31 +1536,82 @@ pub def runCacheGc(
 }
 
 // ============================================================================
-// Periodic Lock-Free Throttled Auto-GC Entry Point
+// OS-Native RW Lock Coordination (`flock` / `LockFileEx`) & Throttled Auto-GC
 // ============================================================================
 
+def gReadLockHandles: Map String Int = mapNew()
+def gReadLockRefs: Map String Int = mapNew()
 def gAutoGcCheckedDir: Cell String = cell ""
 
-/// Run a fast, throttled, lock-free automatic GC pass at most once per `SIDRA_CACHE_GC_INTERVAL_SECS`
-/// (default 6 hours). Hot builds execute at most 1 `stat()` (~1 us) and zero directory scans.
-/// Never touches legacy pre-sharding flat directories during normal builds.
-pub def maybeAutoGcCache(buildCacheDir: String, currentGenId: String, sidraHome: String): Void = {
-    if (autoGcDisabled() || @gAutoGcCheckedDir == buildCacheDir) ()
-    else {
-        gAutoGcCheckedDir <- buildCacheDir;
-        if (hostLstatKind(buildCacheDir) != 2) ()
-        else {
-            let intervalMs = cacheGcIntervalMs();
-            let stampPath = pathJoin(buildCacheDir, ".gc_stamp");
-            let now = nowMs();
-            let lastMt = hostFileMtimeMsOrNeg(stampPath);
-            if (intervalMs > 0 && lastMt > 0 && now - lastMt < intervalMs) ()
-            else {
-                let lockPath = pathJoin(buildCacheDir, ".gc_lock");
-                let lockPayload = intToStr(hostGetPid()) + "\n";
-                let rc = hostWriteExcl(lockPath, lockPayload, strLen(lockPayload), 0o600);
-                if (rc == 0) {
-                    writeFileAtomicQuiet(stampPath, intToStr(now) + "\n");
+def cacheLockFilePath(buildCacheDir: String): String =
+    pathJoin(buildCacheDir, ".cache.lock")
+
+/// Acquire a process-ref-counted shared (`LOCK_SH`) lock on `<buildCacheDir>/.cache.lock`
+/// while running `body()`. Automatically runs throttled periodic auto-GC under a non-blocking
+/// exclusive (`LOCK_EX | LOCK_NB`) lock before downgrading to `LOCK_SH` whenever `.gc_stamp`
+/// is due and no other builder/GC holds the lock.
+/// Releases `LOCK_SH` deterministically when the outermost call returns (and the OS kernel
+/// auto-releases on crash/SIGKILL). Hot builds execute 0 `opendir()` calls.
+pub def withBuildCacheReadLock(
+    buildCacheDir: String,
+    genId: String,
+    exeP: String,
+    compilerFp: String,
+    sidraHome: String,
+    body: () -> a
+): a = {
+    let normDir = normalizeSlashPath(buildCacheDir);
+    let curRef = match mapGet(gReadLockRefs, normDir) { Some(n) -> n, None -> 0 };
+    if (curRef > 0) {
+        mapInsert(gReadLockRefs, normDir, curRef + 1);
+        ensureActiveGen(buildCacheDir, genId, exeP, compilerFp);
+        let res = body();
+        let nextRef = match mapGet(gReadLockRefs, normDir) { Some(n) -> n - 1, None -> 0 };
+        if (nextRef <= 0) {
+            let _ = mapRemove(gReadLockRefs, normDir);
+            match mapGet(gReadLockHandles, normDir) {
+                Some(h) -> {
+                    let _ = mapRemove(gReadLockHandles, normDir);
+                    if (h > 0) { let _ = hostFlockClose(h); () }
+                },
+                None -> (),
+            }
+        } else {
+            mapInsert(gReadLockRefs, normDir, nextRef)
+        };
+        res
+    } else {
+        let _ = mkdirAll(buildCacheDir);
+        let lockPath = cacheLockFilePath(buildCacheDir);
+        let acquiredHandle = cell (-1);
+
+        // Fast-path check `.gc_stamp` before deciding whether to attempt non-blocking LOCK_EX auto-GC
+        let shouldTryAutoGc =
+            !autoGcDisabled()
+            && @gAutoGcCheckedDir != normDir
+            && hostLstatKind(buildCacheDir) == 2
+            && {
+                let intervalMs = cacheGcIntervalMs();
+                let stampPath = pathJoin(buildCacheDir, ".gc_stamp");
+                let now = nowMs();
+                let lastMt = hostFileMtimeMsOrNeg(stampPath);
+                !(intervalMs > 0 && lastMt > 0 && now - lastMt < intervalMs)
+            };
+
+        if (shouldTryAutoGc) {
+            gAutoGcCheckedDir <- normDir;
+            // Try non-blocking exclusive lock (mode 3 = LOCK_EX | LOCK_NB).
+            // If ANY other builder holds LOCK_SH or another GC holds LOCK_EX, returns 0 (BUSY) immediately.
+            let exH = hostFlockOpen(lockPath, 3);
+            if (exH > 0) {
+                // Double-check `.gc_stamp` under LOCK_EX so back-to-back processes never duplicate GC.
+                let intervalMs2 = cacheGcIntervalMs();
+                let stampPath2 = pathJoin(buildCacheDir, ".gc_stamp");
+                let now2 = nowMs();
+                let lastMt2 = hostFileMtimeMsOrNeg(stampPath2);
+                let stillDue = !(intervalMs2 > 0 && lastMt2 > 0 && now2 - lastMt2 < intervalMs2);
+                if (stillDue) {
+                    writeFileAtomicQuiet(stampPath2, intToStr(now2) + "\n");
                     let ttlMs = cacheTtlMsDefault();
                     let opts = CacheGcOpts {
                         gcoDryRun: false,
@@ -1278,27 +1626,63 @@ pub def maybeAutoGcCache(buildCacheDir: String, currentGenId: String, sidraHome:
                         gcoPruneAllNonCurrentGens: false,
                         gcoIncludeGlobalLegacy: false,
                     };
-                    let _ = runCacheGc(buildCacheDir, buildCacheDir, currentGenId, sidraHome, opts);
-                    let _ = removeFile(lockPath);
+                    let _ = runCacheGc(buildCacheDir, buildCacheDir, genId, sidraHome, opts);
                     ()
-                } else if (rc == 1) {
-                    // Lock already held by another process; clear only if stale (> 10 min).
-                    let lmt = hostFileMtimeMsOrNeg(lockPath);
-                    if (lmt > 0 && now - lmt >= kStaleLockAgeMs) {
-                        let _ = removeFile(lockPath);
-                        ()
-                    }
-                } else ()
+                };
+                // Downgrade LOCK_EX -> LOCK_SH for the remainder of our build.
+                if (hostFlockDowngrade(exH) == 0) {
+                    acquiredHandle <- exH
+                } else {
+                    let _ = hostFlockClose(exH);
+                    acquiredHandle <- hostFlockOpen(lockPath, 0)
+                }
+            } else {
+                // Busy (another builder or GC is active): acquire blocking LOCK_SH so we wait
+                // if a GC holds LOCK_EX and proceed concurrently if another builder holds LOCK_SH.
+                acquiredHandle <- hostFlockOpen(lockPath, 0)
             }
-        }
+        } else {
+            if (@gAutoGcCheckedDir != normDir && !autoGcDisabled()) {
+                gAutoGcCheckedDir <- normDir
+            };
+            acquiredHandle <- hostFlockOpen(lockPath, 0)
+        };
+
+        let h = @acquiredHandle;
+        mapInsert(gReadLockHandles, normDir, h);
+        mapInsert(gReadLockRefs, normDir, 1);
+        ensureActiveGen(buildCacheDir, genId, exeP, compilerFp);
+        let res = body();
+        let nextRef = match mapGet(gReadLockRefs, normDir) { Some(n) -> n - 1, None -> 0 };
+        if (nextRef <= 0) {
+            let _ = mapRemove(gReadLockRefs, normDir);
+            let _ = mapRemove(gReadLockHandles, normDir);
+            if (h > 0) { let _ = hostFlockClose(h); () }
+        } else {
+            mapInsert(gReadLockRefs, normDir, nextRef)
+        };
+        res
     }
 }
+
+/// Run `body()` under a blocking exclusive (`LOCK_EX`) OS file lock on `<buildCacheDir>/.cache.lock`
+/// when `buildCacheDir` exists as a real directory. Serializes `gc` and `clean` against each other
+/// and waits cleanly for any in-flight builders holding `LOCK_SH` to finish.
+def withBuildCacheWriteLock(buildCacheDir: String, body: () -> a): a =
+    if (hostLstatKind(buildCacheDir) != 2) body()
+    else {
+        let h = hostFlockOpen(cacheLockFilePath(buildCacheDir), 2);
+        let res = body();
+        if (h > 0) { let _ = hostFlockClose(h); () };
+        res
+    }
 
 // ============================================================================
 // CLI Duration Parser & `sidra cache status | gc | clean` Drivers
 // ============================================================================
 
 /// Parse `--max-age <spec>` accepting `<N>` (days), `<N>d`, `<N>h`, `<N>m`, `<N>s`.
+/// Overflow-checked: rejects values whose millisecond conversion exceeds signed 64-bit max.
 pub def parseAgeDurationMs(spec: String): Option Int = {
     let n = strLen(spec);
     if (n == 0) None
@@ -1306,17 +1690,17 @@ pub def parseAgeDurationMs(spec: String): Option Int = {
         let last = strByteAt(spec, n - 1);
         if (last >= 48 && last <= 57) {
             match parseInt(spec) {
-                Ok(days) if (days >= 0) -> Some(days * 86400000),
+                Ok(days) if (days >= 0) -> checkedMulPos(days, 86400000),
                 _ -> None,
             }
         } else if (n >= 2) {
             let numStr = strSlice(spec, 0, n - 1);
             match parseInt(numStr) {
                 Ok(v) if (v >= 0) ->
-                    if (last == 100) Some(v * 86400000)       // 'd'
-                    else if (last == 104) Some(v * 3600000)   // 'h'
-                    else if (last == 109) Some(v * 60000)     // 'm'
-                    else if (last == 115) Some(v * 1000)      // 's'
+                    if (last == 100) checkedMulPos(v, 86400000)      // 'd'
+                    else if (last == 104) checkedMulPos(v, 3600000)  // 'h'
+                    else if (last == 109) checkedMulPos(v, 60000)    // 'm'
+                    else if (last == 115) checkedMulPos(v, 1000)     // 's'
                     else None,
                 _ -> None,
             }
@@ -1344,78 +1728,104 @@ pub def printCacheStatus(
         printLn("Sidra cache (" + globalCacheDir + "):")
     };
 
-    // 1. Compiler generations (Tier 1)
-    let gens = listGenerations(buildCacheDir, currentGenId, sidraHome);
-    sortGensByHeartbeatDesc(gens);
-    let dummyGen = GenInfo {
-        giId: "", giDir: "", giExePath: "", giCompilerFp: "",
-        giHeartbeatMs: 0, giIsCurrent: false, giIsLive: false,
-        giIsInstalled: false, giHasValidMeta: false,
-    };
-    let nGens = vecLen(gens);
+    // 1. Compiler generations (Tier 1) & shared sharded native cache
     let genFiles = cell 0;
     let genBytes = cell 0;
     let deadGens = cell 0;
-    let gi = cell 0;
-    while (@gi < nGens) {
-        let g = vecGetOr(gens, @gi, dummyGen);
-        let (fc, bc) = dirStatsIter(g.giDir);
-        genFiles <- @genFiles + fc;
-        genBytes <- @genBytes + bc;
-        if (!g.giIsLive) deadGens <- @deadGens + 1;
-        gi <- @gi + 1
-    };
-    totalFiles <- @totalFiles + @genFiles;
-    totalBytes <- @totalBytes + @genBytes;
-    printLn(
-        "  generations (" + intToStr(nGens) + ", " + intToStr(@deadGens) + " dead): "
-        + intToStr(@genFiles) + " files, " + formatByteSize(@genBytes)
-    );
-    let gj = cell 0;
-    while (@gj < nGens) {
-        let g = vecGetOr(gens, @gj, dummyGen);
-        let (fc, bc) = dirStatsIter(g.giDir);
-        let tag =
-            if (g.giIsCurrent) "current"
-            else if (g.giIsInstalled) "live,installed"
-            else if (g.giIsLive) "live"
-            else "dead";
-        let ageStr = if (g.giHeartbeatMs > 0) formatAgeShort(now - g.giHeartbeatMs) else "?";
-        let exeSuffix = if (strLen(g.giExePath) > 0) " (" + g.giExePath + ")" else "";
-        printLn(
-            "    " + g.giId + " [" + tag + "]: " + intToStr(fc) + " files, "
-            + formatByteSize(bc) + ", active " + ageStr + " ago" + exeSuffix
-        );
-        gj <- @gj + 1
-    };
-
-    // 2. Shared sharded native cache
     let natFiles = cell 0;
     let natBytes = cell 0;
-    let natDir = sharedNativeDir(buildCacheDir);
-    if (hostLstatKind(natDir) == 2) {
-        match readDir(natDir) {
-            Err(_) -> (),
-            Ok(entries) -> {
-                let cur = cell entries;
-                while (match @cur { Nil -> false, _ -> true }) {
-                    match @cur {
-                        Cons(nm, tl) -> {
-                            cur <- tl;
-                            if (isTwoHexShardName(nm)) {
-                                let (fc, bc) = dirStatsIter(pathJoin(natDir, nm));
-                                natFiles <- @natFiles + fc;
-                                natBytes <- @natBytes + bc
-                            }
-                        },
-                        Nil -> (),
+    let genLines: Vec String = vecNew();
+    let nGensCell = cell 0;
+
+    withSafeDirRoot(buildCacheDir, buildRootH -> {
+        let gens = listVerifiedGenerations(buildRootH, currentGenId, sidraHome);
+        sortGensByHeartbeatDesc(gens);
+        let dummyGen = GenInfo {
+            giId: "", giExePath: "", giCompilerFp: "",
+            giHeartbeatMs: 0, giIsCurrent: false, giIsLive: false, giIsInstalled: false,
+        };
+        let nGens = vecLen(gens);
+        nGensCell <- nGens;
+        let gi = cell 0;
+        while (@gi < nGens) {
+            let g = vecGetOr(gens, @gi, dummyGen);
+            let fc = cell 0;
+            let bc = cell 0;
+            withSafeDirChain(buildRootH, ["gen", g.giId], gh -> countGenAllowlistedFiles(gh, fc, bc));
+            genFiles <- @genFiles + @fc;
+            genBytes <- @genBytes + @bc;
+            if (!g.giIsLive) deadGens <- @deadGens + 1;
+            let tag =
+                if (g.giIsCurrent) "current"
+                else if (g.giIsInstalled) "live,installed"
+                else if (g.giIsLive) "live"
+                else "dead";
+            let ageStr = if (g.giHeartbeatMs > 0) formatAgeShort(now - g.giHeartbeatMs) else "?";
+            let exeSuffix = if (strLen(g.giExePath) > 0) " (" + g.giExePath + ")" else "";
+            vecPush(
+                genLines,
+                "    " + g.giId + " [" + tag + "]: " + intToStr(@fc) + " files, "
+                + formatByteSize(@bc) + ", active " + ageStr + " ago" + exeSuffix
+            );
+            gi <- @gi + 1
+        };
+
+        // Shared sharded native cache (`native/<xx>/`)
+        withSafeDirChild(buildRootH, "native", natH ->
+            match hostSafeDirListNames(natH) {
+                None -> (),
+                Some(entries) -> {
+                    let cur = cell entries;
+                    while (match @cur { Nil -> false, _ -> true }) {
+                        match @cur {
+                            Cons(nm, tl) -> {
+                                cur <- tl;
+                                if (isTwoHexShardName(nm)) {
+                                    withSafeDirChild(natH, nm, shH ->
+                                        match hostSafeDirListNames(shH) {
+                                            None -> (),
+                                            Some(files) -> {
+                                                let fCur = cell files;
+                                                while (match @fCur { Nil -> false, _ -> true }) {
+                                                    match @fCur {
+                                                        Cons(fnm, ftl) -> {
+                                                            fCur <- ftl;
+                                                            if (isKnownCacheFile("native", fnm)) {
+                                                                let (k, sz0, _) = hostSafeDirStat(shH, fnm);
+                                                                if (k == 1) {
+                                                                    natFiles <- @natFiles + 1;
+                                                                    if (sz0 > 0) natBytes <- @natBytes + sz0
+                                                                }
+                                                            }
+                                                        },
+                                                        Nil -> (),
+                                                    }
+                                                }
+                                            },
+                                        }
+                                    )
+                                }
+                            },
+                            Nil -> (),
+                        }
                     }
-                }
-            },
-        }
+                },
+            }
+        )
+    });
+
+    totalFiles <- @totalFiles + @genFiles + @natFiles;
+    totalBytes <- @totalBytes + @genBytes + @natBytes;
+    printLn(
+        "  generations (" + intToStr(@nGensCell) + ", " + intToStr(@deadGens) + " dead): "
+        + intToStr(@genFiles) + " files, " + formatByteSize(@genBytes)
+    );
+    let li = cell 0;
+    let nLines = vecLen(genLines);
+    while (@li < nLines) {
+        printLn(vecGetOr(genLines, @li, ""));
+        li <- @li + 1
     };
-    totalFiles <- @totalFiles + @natFiles;
-    totalBytes <- @totalBytes + @natBytes;
     printLn("  native: " + intToStr(@natFiles) + " files, " + formatByteSize(@natBytes));
 
     // 3. Global buckets (`scripts`, `benches`, `kernel`, `p`) when not using custom SIDRA_CACHE_DIR
@@ -1426,10 +1836,14 @@ pub def printCacheStatus(
             match @bCur {
                 Cons(b, tl) -> {
                     bCur <- tl;
-                    let (fc, bc) = dirStatsIter(pathJoin(globalCacheDir, b));
-                    totalFiles <- @totalFiles + fc;
-                    totalBytes <- @totalBytes + bc;
-                    printLn("  " + b + ": " + intToStr(fc) + " files, " + formatByteSize(bc))
+                    let fc = cell 0;
+                    let bc = cell 0;
+                    withSafeDirRoot(globalCacheDir, globH ->
+                        withSafeDirChild(globH, b, bH -> dirStatsSafeFromHandle(bH, fc, bc))
+                    );
+                    totalFiles <- @totalFiles + @fc;
+                    totalBytes <- @totalBytes + @bc;
+                    printLn("  " + b + ": " + intToStr(@fc) + " files, " + formatByteSize(@bc))
                 },
                 Nil -> (),
             }
@@ -1521,7 +1935,7 @@ pub def runCacheGcCli(
                     ttlEnabled <- true;
                     cur <- rest
                 },
-                None -> errOpt <- Some("invalid --max-age value '" + v + "' (expected days or <N>d|<N>h|<N>m|<N>s)"),
+                None -> errOpt <- Some("invalid --max-age value '" + v + "' (expected non-overflowing days or <N>d|<N>h|<N>m|<N>s)"),
             },
             Cons("--max-age", Nil) ->
                 errOpt <- Some("missing value after --max-age"),
@@ -1535,18 +1949,24 @@ pub def runCacheGcCli(
             Cons("--keep-gens", Nil) ->
                 errOpt <- Some("missing value after --keep-gens"),
             Cons("--max-gb", Cons(v, rest)) -> match parseInt(v) {
-                Ok(n) if (n >= 0) -> {
-                    maxBytes <- n * 1073741824;
-                    cur <- rest
+                Ok(n) if (n >= 0) -> match checkedMulPos(n, 1073741824) {
+                    Some(b) -> {
+                        maxBytes <- b;
+                        cur <- rest
+                    },
+                    None -> errOpt <- Some("invalid --max-gb value '" + v + "' (size overflow)"),
                 },
                 _ -> errOpt <- Some("invalid --max-gb value '" + v + "' (expected integer >= 0)"),
             },
             Cons("--max-gb", Nil) ->
                 errOpt <- Some("missing value after --max-gb"),
             Cons("--max-mb", Cons(v, rest)) -> match parseInt(v) {
-                Ok(n) if (n >= 0) -> {
-                    maxBytes <- n * 1048576;
-                    cur <- rest
+                Ok(n) if (n >= 0) -> match checkedMulPos(n, 1048576) {
+                    Some(b) -> {
+                        maxBytes <- b;
+                        cur <- rest
+                    },
+                    None -> errOpt <- Some("invalid --max-mb value '" + v + "' (size overflow)"),
                 },
                 _ -> errOpt <- Some("invalid --max-mb value '" + v + "' (expected integer >= 0)"),
             },
@@ -1575,11 +1995,60 @@ pub def runCacheGcCli(
                 gcoPruneAllNonCurrentGens: @pruneAll,
                 gcoIncludeGlobalLegacy: !customBuild,
             };
-            let report = runCacheGc(globalCacheDir, buildCacheDir, currentGenId, sidraHome, opts);
+            let report =
+                if (@dryRun) runCacheGc(globalCacheDir, buildCacheDir, currentGenId, sidraHome, opts)
+                else withBuildCacheWriteLock(buildCacheDir, () ->
+                    runCacheGc(globalCacheDir, buildCacheDir, currentGenId, sidraHome, opts)
+                );
             printCacheGcReport(report);
             Ok(0)
         },
     }
+}
+
+/// Clean verified Sidra scripts cache files + matching `.dSYM` bundles via `O_NOFOLLOW`,
+/// removing `scripts/` itself ONLY if empty afterwards.
+def cleanScriptsSafe(globalCacheDir: String, filesOut: Cell Int, bytesOut: Cell Int): Void = {
+    withSafeDirRoot(globalCacheDir, globH -> {
+        withSafeDirChild(globH, "scripts", scriptsH ->
+            match hostSafeDirListNames(scriptsH) {
+                None -> (),
+                Some(entries) -> {
+                    let cur = cell entries;
+                    while (match @cur { Nil -> false, _ -> true }) {
+                        match @cur {
+                            Cons(nm, tl) -> {
+                                cur <- tl;
+                                let (kind, sz0, _) = hostSafeDirStat(scriptsH, nm);
+                                if (kind == 1 && isKnownCacheFile("scripts", nm)) {
+                                    let sz = if (sz0 > 0) sz0 else 0;
+                                    if (hostSafeDirUnlinkReg(scriptsH, nm)) {
+                                        filesOut <- @filesOut + 1;
+                                        bytesOut <- @bytesOut + sz
+                                    }
+                                } else if (kind == 2 && isKnownScriptDsymName(nm)) {
+                                    removeDsymDirSafe(scriptsH, nm, false, filesOut, bytesOut)
+                                }
+                            },
+                            Nil -> (),
+                        }
+                    }
+                },
+            }
+        );
+        let _ = hostSafeDirRmdir(globH, "scripts");
+        ()
+    })
+}
+
+/// Clean downloaded packages directory `cache/p/` (only invoked by explicit `--packages` or `--all`
+/// on the default global cache root), using `O_NOFOLLOW` traversal without following symlinks.
+def cleanPackagesSafe(globalCacheDir: String, filesOut: Cell Int, bytesOut: Cell Int): Void = {
+    withSafeDirRoot(globalCacheDir, globH -> {
+        withSafeDirChild(globH, "p", pH -> removeRegularTreeNoFollow(pH, filesOut, bytesOut));
+        let _ = hostSafeDirRmdir(globH, "p");
+        ()
+    })
 }
 
 pub def runCacheCleanCli(
@@ -1623,83 +2092,105 @@ pub def runCacheCleanCli(
             let customBuild = isCustomBuildCacheRoot(globalCacheDir, buildCacheDir);
             let freedFiles = cell 0;
             let freedBytes = cell 0;
-            let cleanErr: Cell (Option String) = cell None;
-            let removeDirCounted = (dir: String) ->
-                if (match @cleanErr { Some(_) -> true, None -> false }) ()
-                else if (hostLstatKind(dir) == 2) {
-                    let (fc, bc) = dirStatsIter(dir);
-                    match removeDirAll(dir) {
-                        Ok(()) -> {
-                            freedFiles <- @freedFiles + fc;
-                            freedBytes <- @freedBytes + bc
-                        },
-                        Err(_) -> cleanErr <- Some("failed to clean cache directory '" + dir + "'"),
-                    }
-                };
 
-            // Generation directories under `<buildCacheDir>/gen/`
-            let gParent = genParentDir(buildCacheDir);
-            if (@selCgu && @selProj) {
-                removeDirCounted(gParent)
-            } else if ((@selCgu || @selProj) && hostLstatKind(gParent) == 2) {
-                match readDir(gParent) {
-                    Err(_) -> (),
-                    Ok(entries) -> {
-                        let eCur = cell entries;
-                        while (match @eCur { Nil -> false, _ -> true }) {
-                            match @eCur {
-                                Cons(nm, tl) -> {
-                                    eCur <- tl;
-                                    let gDir = pathJoin(gParent, nm);
-                                    if (hostLstatKind(gDir) == 2) {
-                                        if (@selCgu) removeDirCounted(pathJoin(gDir, "cgu"));
-                                        if (@selProj) removeDirCounted(pathJoin(gDir, "proj"))
+            withBuildCacheWriteLock(buildCacheDir, () -> {
+                withSafeDirRoot(buildCacheDir, buildRootH -> {
+                    // 1. Verified Sidra-owned generation dirs under `gen/` ONLY
+                    if (@selCgu || @selProj) {
+                        withSafeDirChild(buildRootH, "gen", genParentH ->
+                            match hostSafeDirListNames(genParentH) {
+                                None -> (),
+                                Some(entries) -> {
+                                    let cur = cell entries;
+                                    while (match @cur { Nil -> false, _ -> true }) {
+                                        match @cur {
+                                            Cons(nm, tl) -> {
+                                                cur <- tl;
+                                                if (isGenDirName(nm)) {
+                                                    let verified = cell false;
+                                                    withSafeDirChild(genParentH, nm, gh ->
+                                                        match readVerifiedGenMeta(gh, nm) {
+                                                            Some(_) -> verified <- true,
+                                                            None -> (),
+                                                        }
+                                                    );
+                                                    if (@verified) {
+                                                        removeVerifiedGenSafe(genParentH, nm, @selCgu, @selProj, false, freedFiles, freedBytes)
+                                                    }
+                                                } else if (@selCgu && @selProj && isStrictGenTrashName(nm)) {
+                                                    let expectedGid = strSlice(nm, 11, 29);
+                                                    let verified = cell false;
+                                                    withSafeDirChild(genParentH, nm, th ->
+                                                        match readVerifiedGenMeta(th, expectedGid) {
+                                                            Some(_) -> verified <- true,
+                                                            None -> (),
+                                                        }
+                                                    );
+                                                    if (@verified) {
+                                                        removeVerifiedGenSafe(genParentH, nm, true, true, false, freedFiles, freedBytes)
+                                                    }
+                                                }
+                                            },
+                                            Nil -> (),
+                                        }
                                     }
                                 },
-                                Nil -> (),
                             }
+                        );
+                        if (@selCgu && @selProj) {
+                            let _ = hostSafeDirRmdir(buildRootH, "gen");
+                            ()
                         }
-                    },
-                }
-            };
+                    };
 
-            // Shared native & legacy flat directories
-            if (@selNative) removeDirCounted(pathJoin(buildCacheDir, "native"));
-            if (@selCgu) removeDirCounted(pathJoin(buildCacheDir, "cgu"));
-            if (@selProj) removeDirCounted(pathJoin(buildCacheDir, "proj"));
+                    // 2. Shared sharded + legacy flat `native/` (strictly allowlisted Sidra files only)
+                    if (@selNative) {
+                        withSafeDirChild(buildRootH, "native", natH ->
+                            cleanShardedCategorySafe(natH, "native", false, freedFiles, freedBytes)
+                        );
+                        scanOrReclaimLegacyDir(buildRootH, ["native"], "native", true, true, freedFiles, freedBytes)
+                    };
 
-            if (!customBuild) {
-                if (@selScripts) removeDirCounted(pathJoin(globalCacheDir, "scripts"));
-                if (@selCgu) removeDirCounted(pathJoin(globalCacheDir, "cgu"));
-                if (@selNative) removeDirCounted(pathJoin(globalCacheDir, "native"));
-                if (@selProj) removeDirCounted(pathJoin(globalCacheDir, "proj"));
-                if (@selPkgs) removeDirCounted(pathJoin(globalCacheDir, "p"))
-            };
-
-            if (@selProj) {
-                let statIdx = pathJoin(buildCacheDir, "stat_v1.idx");
-                if (fileExists(statIdx)) {
-                    let sz = fileSizeOrZero(statIdx);
-                    match removeFile(statIdx) {
-                        Ok(()) -> {
+                    // 3. Legacy flat `cgu/` & `proj/` under `buildCacheDir` (strictly allowlisted Sidra files only)
+                    if (@selCgu) {
+                        scanOrReclaimLegacyDir(buildRootH, ["cgu"], "cgu", true, true, freedFiles, freedBytes)
+                    };
+                    if (@selProj) {
+                        scanOrReclaimLegacyDir(buildRootH, ["proj", "sdrbuild"], "sdrbuild", true, true, freedFiles, freedBytes);
+                        scanOrReclaimLegacyDir(buildRootH, ["proj", "sdri"], "sdri", true, true, freedFiles, freedBytes);
+                        scanOrReclaimLegacyDir(buildRootH, ["proj", "sdrmeta"], "sdrmeta", true, true, freedFiles, freedBytes);
+                        scanOrReclaimLegacyDir(buildRootH, ["proj"], "proj", true, true, freedFiles, freedBytes);
+                        let (sk, ssz, _) = hostSafeDirStat(buildRootH, "stat_v1.idx");
+                        if (sk == 1 && hostSafeDirUnlinkReg(buildRootH, "stat_v1.idx")) {
                             freedFiles <- @freedFiles + 1;
-                            freedBytes <- @freedBytes + sz
-                        },
-                        Err(_) -> (),
+                            if (ssz > 0) freedBytes <- @freedBytes + ssz
+                        }
+                    };
+                    if (@selCgu && @selProj && @selNative) {
+                        let (gk, _, _) = hostSafeDirStat(buildRootH, ".gc_stamp");
+                        if (gk == 1) { let _ = hostSafeDirUnlinkReg(buildRootH, ".gc_stamp"); () }
                     }
+                });
+
+                // 4. Global cache siblings (only when not operating on a custom SIDRA_CACHE_DIR)
+                if (!customBuild) {
+                    if (@selScripts) cleanScriptsSafe(globalCacheDir, freedFiles, freedBytes);
+                    withSafeDirRoot(globalCacheDir, globH -> {
+                        if (@selCgu) scanOrReclaimLegacyDir(globH, ["cgu"], "cgu", true, true, freedFiles, freedBytes);
+                        if (@selNative) scanOrReclaimLegacyDir(globH, ["native"], "native", true, true, freedFiles, freedBytes);
+                        if (@selProj) {
+                            scanOrReclaimLegacyDir(globH, ["proj", "sdrbuild"], "sdrbuild", true, true, freedFiles, freedBytes);
+                            scanOrReclaimLegacyDir(globH, ["proj", "sdri"], "sdri", true, true, freedFiles, freedBytes);
+                            scanOrReclaimLegacyDir(globH, ["proj", "sdrmeta"], "sdrmeta", true, true, freedFiles, freedBytes);
+                            scanOrReclaimLegacyDir(globH, ["proj"], "proj", true, true, freedFiles, freedBytes)
+                        }
+                    });
+                    if (@selPkgs) cleanPackagesSafe(globalCacheDir, freedFiles, freedBytes)
                 }
-            };
-            if (@selCgu && @selProj && @selNative) {
-                let stamp = pathJoin(buildCacheDir, ".gc_stamp");
-                if (fileExists(stamp)) { let _ = removeFile(stamp); () }
-            };
-            match @cleanErr {
-                Some(e) -> Err(e),
-                None -> {
-                    printLn("Cleaned " + intToStr(@freedFiles) + " file(s) (" + formatByteSize(@freedBytes) + ").");
-                    Ok(0)
-                },
-            }
+            });
+
+            printLn("Cleaned " + intToStr(@freedFiles) + " file(s) (" + formatByteSize(@freedBytes) + ").");
+            Ok(0)
         },
     }
 }
