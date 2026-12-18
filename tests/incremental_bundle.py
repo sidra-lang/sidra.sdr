@@ -217,14 +217,14 @@ run(*probe)
 assert subprocess.run([exe]).returncode == 6
 print("PASS [bundle_header_shadow]")
 
-# A system header may probe for optional includes internally. Its Clang
-# classification must survive SDK relocation without treating user headers
-# as system headers.
-sdk = root / "Alternate.sdk"
-sdk.symlink_to(subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip())
+# A system header may probe for optional includes internally. Use the
+# selected SDK (including versioned Xcode installations). Xcode 16's
+# compiler shim rejects synthetic SDKROOT aliases before Clang runs.
 saved_sdk = os.environ.get("SDKROOT")
 try:
-    os.environ["SDKROOT"] = str(sdk)
+    os.environ["SDKROOT"] = subprocess.check_output(
+        ["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True
+    ).strip()
     (root / "helper.c").write_text('#include <stdio.h>\nlong long myDigits(void) { return 6; }\n')
     run(*probe)
     run(*probe, hit=True)
