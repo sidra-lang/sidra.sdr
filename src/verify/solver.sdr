@@ -1,20 +1,17 @@
 // SMT-LIB2 Data Structures, Helpers, Pruning, Solver & Model Decoding (`verify_solver`)
 //
 // Extracted from `verify.sdr` to keep verification data types, BitVec/SymState
-// helpers, obligation pruning, Z3/CVC5 invocation, and model decoding acyclic.
+// helpers, obligation pruning, solver dispatch, and model decoding acyclic.
 
 use std.control.{Foldable, forEach, all}
 use std.option.{Option, Some, None}
-use std.result.{Result, Ok, Err}
-use std.list.{listRev, listLen, listMap}
+use std.result.{Ok, Err}
+use std.list.{listRev, listMap}
 use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesPushByte, bytesToString}
 use std.str.{intToStr, i64ToStr, strStartsWith, strIndexOfByte, strSplitChar, strJoin}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
-use std.path.{pathJoin, pathBasename}
-use sys.fs.{writeFile, removeFile, mkdirAll}
-use sys.proc.{command, runTimeout, Exited}
-use pkg.sidraHomeDir
-use host_ffi.hostGetPid
+use verify.solver.session.{SolverSession, ProofEntry, selectSolver, proofEntry, hasProof, publishProof}
+use verify.solver.workers.{Query, Answer, Unsat, Sat, Unknown, InvocationError, solve}
 use builtins.isFreestandingMode
 use ast.{
     Span,
@@ -25,8 +22,7 @@ use ast.{
     TyComp,
     VarDecl,
     assocLookup,
-    listContainsStr,
-    isAllAsciiDigits
+    listContainsStr
 }
 use infer.{AdtInfo, VariantInfo}
 use core.{TaggedTerm, ExternDef, adtHeadAndArgs}
@@ -47,6 +43,8 @@ use smt.{
     SmtSymKind,
     SmtDecl,
     SmtDeclConst,
+    SmtDeclFun,
+    SmtArray,
     smtSortArr32,
     smtDeclSym,
     renderSmtDecl,
@@ -159,7 +157,7 @@ pub data VerifyCtx {
     vcCurFn: String,
     vcCurDecExpr: Option TaggedTerm,
     vcCurDecVal: Option String,
-    vcSolver: String,
+    vcSolver: SolverSession,
     vcTimeoutMs: Int,
     vcCheckImplicit: Bool,
     vcNextSym: Cell Int,
@@ -495,10 +493,16 @@ pub def havocLocs(ctx: VerifyCtx, st: SymState, cellLocs: List String, arrLocs: 
 def countSmtSymsInStr(s: String, counts: Map String Int): Void = {
     let _ = forEachSmtIdent(s, (curI, endJ) -> {
         let ch = strByteAt(s, curI);
-        if (endJ - curI >= 2 && (ch == 118 || ch == 95)) {
+        // The renderer emits only BV/Bool/Array sorts. Classify exact
+        // term tokens too, including arrays without a declaration (as const).
+        let sym = ch == 118 || ch == 95; // v_* and __uf_*
+        let len = endJ - curI;
+        if ((sym && len >= 2) || len == 6 || len == 5) {
             let tok = strSlice(s, curI, endJ);
-            let prevCnt = match mapGet(counts, tok) { Some(c) -> c, None -> 0 };
-            mapInsert(counts, tok, prevCnt + 1)
+            if (sym || tok == "forall" || tok == "exists" || tok == "Array") {
+                let prevCnt = match mapGet(counts, tok) { Some(c) -> c, None -> 0 };
+                mapInsert(counts, tok, prevCnt + 1)
+            }
         };
         false
     });
@@ -537,8 +541,8 @@ def pruneObligationSmt(
     declsIn: List SmtDecl,
     pathIn: List String,
     goalExpr: String,
-    keepUserVars: List (String, String)
-): (List SmtDecl, List String) = {
+    userVars: List (String, String)
+): (String, String, String) = {
     let counts0: Map String Int = mapNew();
     countSmtSymsInList(pathIn, counts0);
     countSmtSymsInStr(goalExpr, counts0);
@@ -565,23 +569,37 @@ def pruneObligationSmt(
         c1
     } else counts0;
 
-    forEach(keepUserVars, ((_, smtSym)) -> {
-        mapInsert(finalCounts, smtSym, 1)
-    });
-
+    let hasQuant = mapContains(finalCounts, "forall") || mapContains(finalCounts, "exists");
+    let hasArray = cell mapContains(finalCounts, "Array");
+    let hasUf = cell false;
+    let hasString = cell false;
     let declsRev: Cell (List SmtDecl) = cell Nil;
+    let modelDecls = bytesNew();
+    let userSyms = mapNew();
+    forEach(userVars, ((_, sym)) -> mapInsert(userSyms, sym, true));
     forEach(declsIn, d -> {
-        let keep = match mapGet(finalCounts, smtDeclSym(d)) {
-            Some(cnt) -> cnt > 0,
-            None -> false,
-        };
-        if (keep) declsRev <- Cons(d, @declsRev)
+        let sym = smtDeclSym(d);
+        if (mapContains(finalCounts, sym)) {
+            match d {
+                SmtDeclConst(_, SmtArray(_, _)) -> hasArray <- true,
+                SmtDeclConst(_, _) -> (),
+                SmtDeclFun(_, args, _) -> {
+                    if (sym == "__uf_strLen" || sym == "__uf_strByteAt") hasString <- true;
+                    match args { Nil -> (), _ -> hasUf <- true }
+                },
+            };
+            declsRev <- Cons(d, @declsRev)
+        } else if (mapContains(userSyms, sym)) {
+            // Keep unused scalar inputs only for counterexample display.
+            bytesPushStr(modelDecls, renderSmtDecl(d) + "\n")
+        }
     });
-    (listRev(@declsRev), pathOut)
+    let logic = if (hasQuant || @hasString) "ALL"
+        else if (@hasUf) "QF_AUFBV" else if (@hasArray) "QF_ABV" else "QF_BV";
+    let b = bytesNew();
+    emitDeclsAndPath(b, listRev(@declsRev), pathOut, goalExpr);
+    (logic, bytesToString(b), bytesToString(modelDecls))
 }
-def z3CheckSatCmd(isCvc5: Bool): String =
-    if (isCvc5) "(check-sat)"
-    else "(check-sat-using (or-else (try-for smt 25) (par-or (then simplify solve-eqs (or-else qfbv fail)) smt)))"
 def emitDeclsAndPath(b: Bytes, decls: List SmtDecl, path: List String, goalExpr: String): Void = {
     forEach(decls, d -> { bytesPushStr(b, renderSmtDecl(d)); bytesPushByte(b, 10) });
     forEach(path, p -> {
@@ -592,15 +610,6 @@ def emitDeclsAndPath(b: Bytes, decls: List SmtDecl, path: List String, goalExpr:
     bytesPushStr(b, "(assert ");
     bytesPushStr(b, smtNot(goalExpr));
     bytesPushStr(b, ")\n")
-}
-def buildSmtScript(st: SymState, goalExpr: String, isCvc5: Bool): String = {
-    let (decls, path) = pruneObligationSmt(listRev(st.stDecls), listRev(st.stPath), goalExpr, st.stUserVars);
-    let b = bytesNew();
-    bytesPushStr(b, "(set-logic ALL)\n");
-    emitDeclsAndPath(b, decls, path, goalExpr);
-    bytesPushStr(b, z3CheckSatCmd(isCvc5));
-    bytesPushStr(b, "\n(get-model)\n");
-    bytesToString(b)
 }
 def trimLine(s: String): String = {
     let n = strLen(s);
@@ -737,37 +746,6 @@ def formatModelSummary(model: List (String, String)): Option String = match mode
     Nil -> None,
     _ -> Some("counterexample: " + strJoin(listMap(model, ((k, v)) -> k + " = " + v), ", ")),
 }
-def isCvc5Binary(bin: String): Bool = {
-    let base = pathBasename(bin);
-    strStartsWith(base, "cvc5") || strStartsWith(base, "cvc4")
-}
-def querySmtSolver(ctx: VerifyCtx, script: String): Result (ObStatus, String) String = {
-    let seq = @ctx.vcNextSym;
-    ctx.vcNextSym <- seq + 1;
-    let tmpDir = pathJoin(sidraHomeDir(), "tmp");
-    let _ = mkdirAll(tmpDir)?;
-    let smtPath = pathJoin(tmpDir, "sidra_verify_" + intToStr(hostGetPid()) + "_" + intToStr(seq) + ".smt2");
-    let _ = writeFile(smtPath, script)?;
-    let solverArgs =
-        if (isCvc5Binary(ctx.vcSolver)) ["--lang", "smt2", "--produce-models", smtPath]
-        else ["-smt2", smtPath];
-    let cmd = command(ctx.vcSolver, solverArgs);
-    let runRes = runTimeout(cmd, ctx.vcTimeoutMs);
-    let _ = removeFile(smtPath);
-    match runRes {
-        Err(e) -> Err("failed to invoke SMT solver '" + ctx.vcSolver + "': " + e + " (install Z3/CVC5 or pass --solver <path>)"),
-        Ok(None) -> Ok((ObUnknown, "timeout")),
-        Ok(Some(out)) -> {
-            let firstLn = match strSplitChar(out.stdout, '\n') {
-                Cons(h, _) -> trimLine(h),
-                Nil -> "",
-            };
-            if (firstLn == "unsat") Ok((ObProved, out.stdout))
-            else if (firstLn == "sat") Ok((ObFailed, out.stdout))
-            else Ok((ObUnknown, out.stdout))
-        },
-    }
-}
 pub def recordObResult(
     ctx: VerifyCtx,
     fnNm: String,
@@ -786,174 +764,59 @@ pub def recordUnknown(ctx: VerifyCtx, kind: String, sp: Span, msg: String, reaso
     recordObResult(ctx, ctx.vcCurFn, kind, ObUnknown, sp, msg, Some(reason), Nil)
 pub def recordFailed(ctx: VerifyCtx, kind: String, sp: Span, msg: String, hint: Option String): Void =
     recordObResult(ctx, ctx.vcCurFn, kind, ObFailed, sp, msg, hint, Nil)
-def dischargeSinglePendingOb(ctx: VerifyCtx, po: PendingOb): Void =
-    match @ctx.vcSolverErr {
-        Some(_) -> (),
-        None -> {
-            let script = buildSmtScript(po.poSt, po.poGoal, isCvc5Binary(ctx.vcSolver));
-            match querySmtSolver(ctx, script) {
-                Err(e) -> ctx.vcSolverErr <- Some(e),
-                Ok((status, rawOut)) -> {
-                    let model = if (status == ObFailed) parseSmtModel(rawOut, po.poSt.stUserVars) else Nil;
-                    let hintOpt = match status {
-                        ObFailed -> match (formatModelSummary(model), po.poExtraHint) {
-                            (Some(ce), Some(eh)) -> Some(ce + "; " + eh),
-                            (Some(ce), None) -> Some(ce),
-                            (None, eh) -> eh,
-                        },
-                        ObUnknown -> Some("SMT solver returned unknown or timed out"),
-                        ObProved -> None,
-                    };
-                    recordObResult(ctx, po.poFn, po.poKind, status, po.poSpan, po.poMsg, hintOpt, model)
-                },
-            }
+def recordAnswer(ctx: VerifyCtx, po: PendingOb, answer: Answer, entry: Option ProofEntry): Void =
+    match answer {
+        InvocationError(e) -> ctx.vcSolverErr <- Some(e),
+        Unsat -> {
+            publishProof(entry);
+            recordObResult(ctx, po.poFn, po.poKind, ObProved, po.poSpan, po.poMsg, None, Nil)
+        },
+        Unknown -> recordObResult(ctx, po.poFn, po.poKind, ObUnknown, po.poSpan, po.poMsg,
+            Some("SMT solver returned unknown or timed out"), Nil),
+        Sat(raw) -> {
+            let model = parseSmtModel(raw, po.poSt.stUserVars);
+            let hint = match (formatModelSummary(model), po.poExtraHint) {
+                (Some(ce), Some(eh)) -> Some(ce + "; " + eh),
+                (Some(ce), None) -> Some(ce),
+                (None, eh) -> eh,
+            };
+            recordObResult(ctx, po.poFn, po.poKind, ObFailed, po.poSpan, po.poMsg, hint, model)
         },
     }
-def dischargeAllSingle(ctx: VerifyCtx, obs: List PendingOb): Void =
-    eachWhileNoErr(obs, ctx.vcSolverErr, (po: PendingOb) -> dischargeSinglePendingOb(ctx, po))
-def stripEchoQuotes(s: String): String = {
-    let n = strLen(s);
-    if (n >= 2 && strByteAt(s, 0) == 34 && strByteAt(s, n - 1) == 34) strSlice(s, 1, n - 1)
-    else s
-}
-def extractExactFrameMarker(tok: String, prefix: String): Option String = {
-    let tn = strLen(tok);
-    let pn = strLen(prefix);
-    if (tn > pn + 2 && strStartsWith(tok, prefix) && strSlice(tok, tn - 2, tn) == "@@") {
-        let mid = strSlice(tok, pn, tn - 2);
-        if (isAllAsciiDigits(mid)) Some(mid) else None
-    } else None
-}
-def buildBatchedSmtScript(obs: List PendingOb, perTimeoutMs: Int): String = {
-    let b = bytesNew();
-    bytesPushStr(b, "(set-logic ALL)\n(set-option :global-declarations false)\n(set-option :timeout ");
-    bytesPushStr(b, intToStr(perTimeoutMs));
-    bytesPushStr(b, ")\n");
-    let idx = cell 0;
-    forEach(obs, (po: PendingOb) -> {
-        let i = @idx;
-        let istr = intToStr(i);
-        let (decls, path) = pruneObligationSmt(listRev(po.poSt.stDecls), listRev(po.poSt.stPath), po.poGoal, Nil);
-        bytesPushStr(b, "(push 1)\n(echo \"@@SDR_BEGIN_");
-        bytesPushStr(b, istr);
-        bytesPushStr(b, "@@\")\n");
-        emitDeclsAndPath(b, decls, path, po.poGoal);
-        bytesPushStr(b, "(echo \"@@SDR_CHECK_");
-        bytesPushStr(b, istr);
-        bytesPushStr(b, "@@\")\n");
-        bytesPushStr(b, z3CheckSatCmd(false));
-        bytesPushStr(b, "\n(echo \"@@SDR_END_");
-        bytesPushStr(b, istr);
-        bytesPushStr(b, "@@\")\n(pop 1)\n");
-        idx <- i + 1
-    });
-    bytesToString(b)
-}
-def parseBatchedStatuses(stdoutText: String): Map String String = {
-    let res: Map String String = mapNew();
-    // Phase: 0 = idle, 1 = setup (between BEGIN_k and CHECK_k), 2 = awaiting sat status, 3 = awaiting END_k
-    let phase = cell 0;
-    let curKey = cell "";
-    let curStatus = cell "";
-    let tainted = cell false;
-    forEach(strSplitChar(stdoutText, '\n'), (rawLn: String) -> {
-        let tok = stripEchoQuotes(trimLine(rawLn));
-        if (strLen(tok) > 0) {
-            match extractExactFrameMarker(tok, "@@SDR_BEGIN_") {
-                Some(k) -> {
-                    phase <- 1;
-                    curKey <- k;
-                    curStatus <- "";
-                    tainted <- false
-                },
-                None -> {
-                    let ph = @phase;
-                    let k = @curKey;
-                    if (ph == 1) {
-                        if (tok == "@@SDR_CHECK_" + k + "@@") phase <- 2
-                        else tainted <- true
-                    } else if (ph == 2) {
-                        if (!@tainted && (tok == "unsat" || tok == "sat" || tok == "unknown")) {
-                            curStatus <- tok;
-                            phase <- 3
-                        } else {
-                            tainted <- true;
-                            phase <- 0
-                        }
-                    } else if (ph == 3) {
-                        if (!@tainted && tok == "@@SDR_END_" + k + "@@") {
-                            mapInsert(res, k, @curStatus)
-                        };
-                        phase <- 0
-                    }
-                },
-            }
-        }
-    });
-    res
-}
+
 pub def flushPendingObligations(ctx: VerifyCtx): Void = {
     let obs = listRev(@ctx.vcPendingObsRev);
     ctx.vcPendingObsRev <- Nil;
     match (obs, @ctx.vcSolverErr) {
         (Nil, _) -> (),
         (_, Some(_)) -> (),
-        (Cons(onlyOb, Nil), None) -> dischargeSinglePendingOb(ctx, onlyOb),
-        (_, None) ->
-            if (isCvc5Binary(ctx.vcSolver)) {
-                dischargeAllSingle(ctx, obs)
-            } else {
-                let seq = @ctx.vcNextSym;
-                ctx.vcNextSym <- seq + 1;
-                let tmpDir = pathJoin(sidraHomeDir(), "tmp");
-                match mkdirAll(tmpDir) {
-                    Err(e) -> ctx.vcSolverErr <- Some(e),
-                    Ok(_) -> {
-                        let smtPath = pathJoin(tmpDir, "sidra_verify_batch_" + intToStr(hostGetPid()) + "_" + intToStr(seq) + ".smt2");
-                        let script = buildBatchedSmtScript(obs, ctx.vcTimeoutMs);
-                        match writeFile(smtPath, script) {
-                            Err(e) -> ctx.vcSolverErr <- Some(e),
-                            Ok(_) -> {
-                                let cnt = listLen(obs);
-                                let mult = if (cnt > 16) 16 else cnt;
-                                let totalTimeout = ctx.vcTimeoutMs * mult + 2000;
-                                let cmd = command(ctx.vcSolver, ["-smt2", smtPath]);
-                                let runRes = runTimeout(cmd, totalTimeout);
-                                let _ = removeFile(smtPath);
-                                match runRes {
-                                    Err(e) -> ctx.vcSolverErr <- Some("failed to invoke SMT solver '" + ctx.vcSolver + "': " + e + " (install Z3/CVC5 or pass --solver <path>)"),
-                                    Ok(None) ->
-                                        // Batch process timed out overall: fall back per obligation so individual timeouts/proofs stay exact
-                                        dischargeAllSingle(ctx, obs),
-                                    Ok(Some(out)) -> {
-                                        let exitOk = match out.status { Exited(0) -> true, _ -> false };
-                                        let stderrClean = strLen(trimLine(out.stderr)) == 0;
-                                        if (!exitOk || !stderrClean) {
-                                            dischargeAllSingle(ctx, obs)
-                                        } else {
-                                            let statusMap = parseBatchedStatuses(out.stdout);
-                                            let idx = cell 0;
-                                            eachWhileNoErr(obs, ctx.vcSolverErr, (po: PendingOb) -> {
-                                                let k = intToStr(@idx);
-                                                idx <- @idx + 1;
-                                                match mapGet(statusMap, k) {
-                                                    Some("unsat") ->
-                                                        recordObResult(ctx, po.poFn, po.poKind, ObProved, po.poSpan, po.poMsg, None, Nil),
-                                                    Some("unknown") ->
-                                                        recordObResult(ctx, po.poFn, po.poKind, ObUnknown, po.poSpan, po.poMsg, Some("SMT solver returned unknown or timed out"), Nil),
-                                                    _ ->
-                                                        // `sat` (extract counterexample model!) or missing/tainted frame -> exact single query
-                                                        dischargeSinglePendingOb(ctx, po),
-                                                }
-                                            })
-                                        }
-                                    },
-                                }
-                            },
-                        }
-                    },
-                }
-            },
+        (_, None) -> {
+            let pending = cell Nil;
+            let replay = cell Nil;
+            let idx = cell 0;
+            forEach(obs, (po: PendingOb) -> {
+                let st = po.poSt;
+                let (logic, body, extra) = pruneObligationSmt(listRev(st.stDecls), listRev(st.stPath), po.poGoal, st.stUserVars);
+                let bin = selectSolver(ctx.vcSolver, logic);
+                let entry = proofEntry(ctx.vcSolver, bin, ctx.vcTimeoutMs, logic, body);
+                let hit = hasProof(entry);
+                if (!hit) pending <- Cons(Query {
+                    index: @idx, logic: logic, bin: bin, body: body, modelDecls: extra,
+                }, @pending);
+                replay <- Cons((po, @idx, hit, entry), @replay);
+                idx <- @idx + 1
+            });
+            match solve(listRev(@pending), ctx.vcTimeoutMs) {
+                Err(e) -> ctx.vcSolverErr <- Some(e),
+                Ok(results) -> eachWhileNoErr(listRev(@replay), ctx.vcSolverErr, ((po, i, hit, entry)) -> {
+                    if (hit) recordAnswer(ctx, po, Unsat, None)
+                    else match mapGet(results, i) {
+                        Some(a) -> recordAnswer(ctx, po, a, entry),
+                        None -> ctx.vcSolverErr <- Some("missing SMT solver result"),
+                    }
+                }),
+            }
+        },
     }
 }
 pub def dischargeObligation(
