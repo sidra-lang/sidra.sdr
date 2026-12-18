@@ -823,14 +823,14 @@ with tempfile.TemporaryDirectory(prefix="sidra_cache_gov_") as tmp_s:
     )
 
     st_xdg = run_cmd([str(sidra_bin), "cache", "status"], env=env_xdg_default).stdout
+    first_hdr = st_xdg.splitlines()[0] if st_xdg.splitlines() else ""
     if os.name == "nt":
         assert default_xdg_root.as_posix().lower() in st_xdg.replace("\\", "/").lower(), (
             f"status should display XDG cache root:\n{st_xdg}"
         )
+        assert not ("\\" in first_hdr and "/" in first_hdr), f"mixed path separators in cache status header: {first_hdr!r}"
     else:
         assert str(default_xdg_root) in st_xdg, f"status should display XDG cache root:\n{st_xdg}"
-    first_hdr = st_xdg.splitlines()[0] if st_xdg.splitlines() else ""
-    assert not ("\\" in first_hdr and "/" in first_hdr), f"mixed path separators in cache status header: {first_hdr!r}"
     assert "legacy (" in st_xdg, f"status should report deprecated ~/.sidra/cache legacy entries:\n{st_xdg}"
 
     # `gc --keep-legacy` preserves deprecated home cache; plain `gc` reclaims allowlisted entries safely
@@ -1031,27 +1031,74 @@ with tempfile.TemporaryDirectory(prefix="sidra_cache_gov_") as tmp_s:
     p11_sym = p11_scripts / "s_0123456789abcdef01234567.v0123456789ab_1_0"
     if os.name != "nt":
         p11_sym.symlink_to(p11_sym_target)
-    # Plant one genuine stale Sidra script tmp file (MUST be cleaned)
+    # Plant: (i) 25h-aged genuine Sidra script tmp binary & `.dSYM` (MUST be reclaimed),
+    # (ii) 650s-aged active script tmp binary & `.deps.tmp` (MUST survive 24h threshold),
+    # (iii) 25h-aged non-binary `.sdr_tmp_*.dSYM` & `*.deps.tmp.*.dSYM` dirs (MUST survive).
+    old_25h = int(time.time()) - 25 * 3600
+    age_650s = int(time.time()) - 650
     p11_stale_tmp = p11_scripts / "s_0123456789abcdef01234567.tmp.99999"
     p11_stale_tmp.write_bytes(b"TMP" * 64)
-    os.utime(p11_stale_tmp, (old_20m, old_20m))
+    os.utime(p11_stale_tmp, (old_25h, old_25h))
+    p11_stale_tmp_dsym = p11_scripts / "s_0123456789abcdef01234567.tmp.99999.dSYM" / "inner.txt"
+    p11_stale_tmp_dsym.parent.mkdir(parents=True, exist_ok=True)
+    p11_stale_tmp_dsym.write_text("dsym\n", encoding="utf-8")
+    os.utime(p11_stale_tmp_dsym.parent, (old_25h, old_25h))
+
+    p11_active_tmp_bin = p11_scripts / "s_0123456789abcdef01234567.tmp.99998"
+    p11_active_tmp_deps = p11_scripts / "s_0123456789abcdef01234567.deps.tmp.99998"
+    for af in (p11_active_tmp_bin, p11_active_tmp_deps):
+        af.write_bytes(b"ACTIVE_RUN" * 16)
+        os.utime(af, (age_650s, age_650s))
+
+    p11_nonbin_dsym_keep = [
+        p11_scripts / ".sdr_tmp_42_2.dSYM" / "personal" / "notes.txt",
+        p11_scripts / "s_0123456789abcdef01234567.deps.tmp.42.dSYM" / "personal" / "notes.txt",
+    ]
+    for dk in p11_nonbin_dsym_keep:
+        dk.parent.mkdir(parents=True, exist_ok=True)
+        dk.write_text("preserve\n", encoding="utf-8")
+        os.utime(dk.parent.parent, (old_25h, old_25h))
 
     env_p11 = make_xdg_env(
         p11_home,
         xdg_cache=p11_xdg,
-        extra={"SIDRA_CACHE_MAX_MB": "1", "SIDRA_SCRIPT_CACHE_MAX": "2", "SIDRA_CACHE_NO_AUTO_GC": "1"},
+        extra={"SIDRA_CACHE_MAX_MB": "1", "SIDRA_SCRIPT_CACHE_MAX": "2", "SIDRA_CACHE_GC_INTERVAL_SECS": "0"},
     )
+    run_cmd([str(sidra_bin), "check"], cwd=proj, env=env_p11)
     for k in range(4):
         run_cmd(
             [str(sidra_bin), "eval", "--no-project", "--dev", "--native", "--runtime", str(sidra_rt), f'printLn("p11_{k}")'],
             cwd=tmp,
             env=env_p11,
         )
-    for kf in p11_keep_files:
-        assert kf.exists(), f"P1-1: script cache eviction deleted unrelated user file/dir: {kf}"
+    for kf in p11_keep_files + p11_nonbin_dsym_keep:
+        assert kf.exists(), f"P1-1/P1-C: script cache eviction deleted unrelated user file/dir: {kf}"
     if os.name != "nt":
         assert p11_sym.is_symlink() and p11_sym_target.exists(), "P1-1: script eviction unlinked or followed symlink!"
-    assert not p11_stale_tmp.exists(), "P1-1: genuine stale Sidra script tmp file should be reclaimed"
+    assert not p11_stale_tmp.exists(), "P1-1: genuine >24h stale Sidra script tmp file should be reclaimed"
+    assert not p11_stale_tmp_dsym.parent.exists(), "P1-C: genuine >24h stale script tmp binary .dSYM should be reclaimed"
+    assert p11_active_tmp_bin.exists() and p11_active_tmp_deps.exists(), (
+        "P1-B: 650s-aged active script tmp files must survive conservative 24h cleanup window"
+    )
+
+    # (15a-posix) P1-A: On POSIX, literal `\` in XDG_CACHE_HOME/SIDRA_HOME must NOT be rewritten to `/`
+    if os.name != "nt":
+        bs_root = tmp / "p1a_bs"
+        bs_lit = bs_root / "a\\b"
+        bs_split = bs_root / "a" / "b"
+        bs_lit_obj = bs_lit / "sidra" / "build" / "native" / "aa" / ("nat_" + "a" * 24 + ".o")
+        bs_split_obj = bs_split / "sidra" / "build" / "native" / "aa" / ("nat_" + "a" * 24 + ".o")
+        bs_lit_obj.parent.mkdir(parents=True, exist_ok=True)
+        bs_split_obj.parent.mkdir(parents=True, exist_ok=True)
+        bs_lit_obj.write_bytes(b"LIT" * 64)
+        bs_split_obj.write_bytes(b"SPLIT" * 64)
+        env_bs = make_xdg_env(bs_root / "home", xdg_cache=bs_lit, extra={"SIDRA_CACHE_NO_AUTO_GC": "1"})
+        run_cmd([str(sidra_bin), "check"], cwd=proj, env=env_bs)
+        run_cmd([str(sidra_bin), "cache", "clean", "--native"], env=env_bs)
+        assert (bs_lit / "sidra" / "build" / "gen").is_dir(), "P1-A: check did not write to literal backslash XDG dir"
+        assert not (bs_split / "sidra" / "build" / "gen").exists(), "P1-A: check wrote to wrong split-slash dir!"
+        assert not bs_lit_obj.exists(), "P1-A: clean --native did not clean literal backslash XDG dir"
+        assert bs_split_obj.exists(), "P1-A: clean --native deleted file in unrelated split-slash dir!"
 
     # (15b) P1-2: XDG root and `$HOME/.sidra/cache` resolving to same physical dir (symlink / parent symlink / `..` alias)
     p12_home = tmp / "p12_home"
