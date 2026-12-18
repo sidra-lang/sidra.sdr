@@ -65,6 +65,11 @@ You **MUST** in the same commit / PR:
   - Verifies every CLI subcommand in `src/sidra.sdr` (`isSubcommandWord`) is documented in `printUsage()` and `AGENT_GUIDE.md`.
   - On Pull Requests (`--diff`), requires `AGENT_GUIDE.md` to be updated whenever language-surface files change, unless the commit/PR message explicitly contains `[docs-exempt]` for pure internal refactors or bugfixes with no user-visible change.
 
+## Module Organization & Splitting Convention
+
+- When splitting a large module, place its extracted submodules under a matching nested subdirectory (`foo.sdr` + `foo/bar.sdr`, imported as `foo.bar`, matching `src/infer.sdr` + `src/infer/*.sdr`, `src/codegen/wasmgc.sdr` + `src/codegen/wasmgc/*.sdr`, and `src/core/effects.sdr` + `src/core/effects/*.sdr`).
+- Do **not** flatten submodules into underscore-prefixed sibling files (`foo_bar.sdr`) in the same directory.
+
 ## Compiler Diagnostics Convention
 
 - Never introduce raw `at byte N` error messages in `lexer.sdr`, `parser.sdr`, or `infer.sdr`.
