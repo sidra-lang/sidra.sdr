@@ -39,8 +39,8 @@ use core.{
     TmBin, TmUn, TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
     FunDef, ExternDef, CoreProgram, isTypeConcrete
 }
-use core.ir.{unifyTypesInto}
-use core.mono.{ReplSpecTarget, RstSpec, RstRejected, gMonoReplDeclGen, gMonoReplSpecDispatch, gMonoReplClosureOwnSpec, gMonoReplOrigClosure, mangleArrSig, mangleFvTypes}
+use core.ir.{unifyTypesInto, ReplSpecTarget, RstSpec, RstRejected, MonoReplCtx}
+use core.mono.{mangleArrSig, mangleFvTypes}
 use codegen.shared.{findVariantByTag, substTypeList, eachZippedIndexed}
 
 extern "putFloat" def c_interp_put_float(f: Float, fv: Option Ptr): Void
@@ -260,7 +260,7 @@ pub data InterpState {
     isExtraFns: Map String FunDef,
     isFrozenFns: Option (Map String FunDef),
     isFrozenExterns: Option (Map String ExternDef),
-    isReplMode: Bool,
+    isReplCtx: Option MonoReplCtx,
     isCurGen: Int,
     isArgs: List String,
     isDepth: Cell Int,
@@ -268,11 +268,16 @@ pub data InterpState {
     isScriptLast: Cell (Option (Val, Type)),
 }
 
+def isReplActive(st: InterpState): Bool = match st.isReplCtx {
+    Some(_) -> true,
+    None -> false,
+}
+
 def makeInterpState(
     prog: CoreProgram,
     globalsMap: Map String Val,
     extraFns: Map String FunDef,
-    replMode: Bool,
+    replCtx: Option MonoReplCtx,
     curGen: Int,
     scriptArgs: List String
 ): InterpState = InterpState {
@@ -281,7 +286,7 @@ def makeInterpState(
     isExtraFns: extraFns,
     isFrozenFns: None,
     isFrozenExterns: None,
-    isReplMode: replMode,
+    isReplCtx: replCtx,
     isCurGen: curGen,
     isArgs: scriptArgs,
     isDepth: cell 0,
@@ -293,11 +298,12 @@ pub def newInterpStateWithEnv(
     prog: CoreProgram,
     scriptArgs: List String,
     globalsMap: Map String Val,
-    extraFns: Map String FunDef
-): InterpState = makeInterpState(prog, globalsMap, extraFns, true, @gMonoReplDeclGen, scriptArgs)
+    extraFns: Map String FunDef,
+    replCtx: MonoReplCtx
+): InterpState = makeInterpState(prog, globalsMap, extraFns, Some(replCtx), @replCtx.mrcDeclGen, scriptArgs)
 
 pub def newInterpState(prog: CoreProgram, scriptArgs: List String): InterpState =
-    makeInterpState(prog, mapNew(), mapNew(), false, 0, scriptArgs)
+    makeInterpState(prog, mapNew(), mapNew(), None, 0, scriptArgs)
 
 def findFieldIdx(names: List String, target: String, idx: Int): Option Int = match names {
     Nil -> None,
@@ -1152,7 +1158,7 @@ def evalFunDefCall(
             isExtraFns: st.isExtraFns,
             isFrozenFns: ffns,
             isFrozenExterns: fexts,
-            isReplMode: st.isReplMode,
+            isReplCtx: st.isReplCtx,
             isCurGen: callGen,
             isArgs: st.isArgs,
             isDepth: st.isDepth,
@@ -1226,7 +1232,7 @@ pub def evalTerm(st: InterpState, locals: List (String, Val), tm: TaggedTerm): R
             None -> match mapGet(st.isGlobals, nm) {
                 Some(gv) -> Ok(gv),
                 None -> {
-                    let snap = if (st.isReplMode) Some((cloneValMap(st.isGlobals), snapshotFnMap(st), snapshotExternMap(st))) else None;
+                    let snap = if (isReplActive(st)) Some((cloneValMap(st.isGlobals), snapshotFnMap(st), snapshotExternMap(st))) else None;
                     Ok(VClosure(nm, lookupInterpFn(st, nm), cell Nil, snap, st.isCurGen, Nil))
                 },
             },
@@ -1242,11 +1248,11 @@ pub def evalTerm(st: InterpState, locals: List (String, Val), tm: TaggedTerm): R
         TmBlock(es) -> tryFoldl(es, VUnit, (_, e) -> evalTerm(st, locals, e)),
         TmMakeCls(vd, spec, body) -> {
             let capCell: Cell (List (String, Val)) = cell Nil;
-            let snap = if (st.isReplMode) Some((cloneValMap(st.isGlobals), snapshotFnMap(st), snapshotExternMap(st))) else None;
+            let snap = if (isReplActive(st)) Some((cloneValMap(st.isGlobals), snapshotFnMap(st), snapshotExternMap(st))) else None;
             let preCap = captureFvs(spec.clsFvs, locals, st);
             let clsFdOpt = lookupInterpFn(st, spec.clsEntry);
             let staticFvTys =
-                if (st.isReplMode) {
+                if (isReplActive(st)) {
                     let fvdList = match clsFdOpt { Some(cfd) -> cfd.fnFvs, None -> Nil };
                     let outRev: Cell (List (String, Type)) = cell Nil;
                     let usePosCap = listLen(fvdList) == listLen(preCap);
@@ -1296,46 +1302,49 @@ pub def evalTerm(st: InterpState, locals: List (String, Val), tm: TaggedTerm): R
             match cv {
                 VClosure(entry, fdOpt, capCell, snapOpt, clsGen, staticFvTys) -> {
                     let specTargetOpt =
-                        if (st.isReplMode) {
-                            let normEntry = match mapGet(@gMonoReplOrigClosure, entry) { Some(oc) -> oc, None -> entry };
-                            let callSig = mangleArrSig(schemeBody(callee.tscm));
-                            let fvTys = match staticFvTys {
-                                Cons(_, _) -> staticFvTys,
-                                Nil -> extractCapturedFvTypes(st.isProg.coreAdtReg, @capCell),
-                            };
-                            let fvSig = mangleFvTypes(fvTys);
-                            let dispMap = @gMonoReplSpecDispatch;
-                            let genPfx = normEntry + "@g" + intToStr(clsGen) + "@";
-                            let lookupDisp = (sig: String) -> match mapGet(dispMap, genPfx + sig + "@" + fvSig) {
-                                Some(tgt) -> Some(tgt),
-                                None -> mapGet(dispMap, genPfx + sig + "@"),
-                            };
-                            match lookupDisp(callSig) {
-                                Some(tgt) -> Some(tgt),
-                                None ->
-                                    if (paramTypesContainExactVoid(schemeBody(callee.tscm))) {
-                                        match mapGet(@gMonoReplClosureOwnSpec, genPfx + fvSig) {
-                                            Some(tgt) -> Some(tgt),
-                                            None -> match schemeBody(callee.tscm) {
-                                                TyArr(m, _, staticPs, retTy) -> {
-                                                    let refPsRev: Cell (List Type) = cell Nil;
-                                                    let changed = cell false;
-                                                    eachZippedIndexed(staticPs, avs, (_, sp, av) -> {
-                                                        let effP = match valRuntimeTypeOptDepth(st.isProg.coreAdtReg, av, 0) {
-                                                            Some(rt) -> { changed <- true; rt },
-                                                            None -> sp,
-                                                        };
-                                                        refPsRev <- Cons(effP, @refPsRev)
-                                                    });
-                                                    if (@changed) lookupDisp(mangleArrSig(TyArr(m, TyVoid, listRev(@refPsRev), retTy)))
-                                                    else None
+                        match st.isReplCtx {
+                            Some(rctx) -> {
+                                let normEntry = match mapGet(rctx.mrcOrigClosure, entry) { Some(oc) -> oc, None -> entry };
+                                let callSig = mangleArrSig(schemeBody(callee.tscm));
+                                let fvTys = match staticFvTys {
+                                    Cons(_, _) -> staticFvTys,
+                                    Nil -> extractCapturedFvTypes(st.isProg.coreAdtReg, @capCell),
+                                };
+                                let fvSig = mangleFvTypes(fvTys);
+                                let dispMap = @rctx.mrcSpecDispatch;
+                                let genPfx = normEntry + "@g" + intToStr(clsGen) + "@";
+                                let lookupDisp = (sig: String) -> match mapGet(dispMap, genPfx + sig + "@" + fvSig) {
+                                    Some(tgt) -> Some(tgt),
+                                    None -> mapGet(dispMap, genPfx + sig + "@"),
+                                };
+                                match lookupDisp(callSig) {
+                                    Some(tgt) -> Some(tgt),
+                                    None ->
+                                        if (paramTypesContainExactVoid(schemeBody(callee.tscm))) {
+                                            match mapGet(@rctx.mrcClosureOwnSpec, genPfx + fvSig) {
+                                                Some(tgt) -> Some(tgt),
+                                                None -> match schemeBody(callee.tscm) {
+                                                    TyArr(m, _, staticPs, retTy) -> {
+                                                        let refPsRev: Cell (List Type) = cell Nil;
+                                                        let changed = cell false;
+                                                        eachZippedIndexed(staticPs, avs, (_, sp, av) -> {
+                                                            let effP = match valRuntimeTypeOptDepth(st.isProg.coreAdtReg, av, 0) {
+                                                                Some(rt) -> { changed <- true; rt },
+                                                                None -> sp,
+                                                            };
+                                                            refPsRev <- Cons(effP, @refPsRev)
+                                                        });
+                                                        if (@changed) lookupDisp(mangleArrSig(TyArr(m, TyVoid, listRev(@refPsRev), retTy)))
+                                                        else None
+                                                    },
+                                                    _ -> None,
                                                 },
-                                                _ -> None,
-                                            },
-                                        }
-                                    } else None,
-                            }
-                        } else None;
+                                            }
+                                        } else None,
+                                }
+                            },
+                            None -> None,
+                        };
                     match specTargetOpt {
                         Some(RstRejected(msg)) -> Err(InterpRuntimeErr(msg)),
                         Some(RstSpec(specName)) -> match lookupInterpFn(st, specName) {
