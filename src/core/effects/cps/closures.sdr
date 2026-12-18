@@ -1,0 +1,309 @@
+// Binder renaming, free variables and continuation closures (`core.effects.cps.closures`)
+
+use std.option.{Option, Some, None, unwrapOr, mapOption}
+use std.list.{listRev, listMap}
+use std.control.forEach
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove}
+use std.str.{intToStr, strStartsWith}
+use ast.{
+    Span, Type, TyVoid, ScmMono, schemeBody, listContainsStr, patBoundNames, VarDecl, Pattern,
+    PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct, eachChild
+}
+use core.ir.{
+    ClosureSpec, TaggedTerm, CoreArm, TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls,
+    TmApplyCls, TmApplyDir, TmBin, TmUn, TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
+    FunDef
+}
+use core.effects.ev.{
+    EffPassCtx, epNextId, mkTm, mkVarTm, mkEffResTy, mkCpsStepTy, mkCpsContTy, mkCpsThunkTy,
+    isTrivialCoreTerm, eraseMaybeAbortSlotTy, registerSynthFn
+}
+
+// ============================================================================
+// Alpha-Unique Local Binders Before CPS (Barendregt Convention)
+// ============================================================================
+// Ensures no inner `TmLet`, `TmMakeCls`, or `PatVar` inside a CPS function body
+// can ever shadow an enclosing parameter, free variable, or outer local binder,
+// making continuation capture by name 100% immune to same-name or type-changing
+// shadowing across `TmLet`, `TmMakeCls`, `TmMatch`, and `defer`.
+
+def alphaLookupRen(ren: List (String, String), nm: String): String = match ren {
+    Nil -> nm,
+    Cons((k, v), rest) -> if (k == nm) v else alphaLookupRen(rest, nm),
+}
+
+def alphaBindName(ep: EffPassCtx, nm: String, seen: Map String Bool): String =
+    if (!mapContains(seen, nm)) {
+        mapInsert(seen, nm, true);
+        nm
+    } else {
+        let fresh = nm + "$cps$" + intToStr(epNextId(ep));
+        mapInsert(seen, fresh, true);
+        fresh
+    }
+
+def alphaRenamePat(
+    ep: EffPassCtx,
+    pat: Pattern,
+    seen: Map String Bool,
+    renCell: Cell (List (String, String))
+): Pattern = match pat {
+    PatVar(nm, psp) -> {
+        let nnm = alphaBindName(ep, nm, seen);
+        if (nnm != nm) renCell <- Cons((nm, nnm), @renCell);
+        PatVar(nnm, psp)
+    },
+    PatWild -> PatWild,
+    PatLit(l) -> PatLit(l),
+    PatTuple(ps) -> PatTuple(listMap(ps, p -> alphaRenamePat(ep, p, seen, renCell))),
+    PatCtor(cn, ps) -> PatCtor(cn, listMap(ps, p -> alphaRenamePat(ep, p, seen, renCell))),
+    PatStruct(sn, fs) -> PatStruct(sn, listMap(fs, f -> {
+        let (fnm, fp, fsp, isPun) = f;
+        (fnm, alphaRenamePat(ep, fp, seen, renCell), fsp, isPun)
+    })),
+}
+
+def alphaRenameTermRec(
+    ep: EffPassCtx,
+    tm: TaggedTerm,
+    seen: Map String Bool,
+    ren: List (String, String)
+): TaggedTerm = {
+    let wrap = (node: core.ir.Term) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: node };
+    match tm.tnode {
+        TmLit(_) -> tm,
+        TmGlobalVar(_) -> tm,
+        TmVar(nm) -> {
+            let nnm = alphaLookupRen(ren, nm);
+            if (nnm == nm) tm else wrap(TmVar(nnm))
+        },
+        TmTuple(es) -> wrap(TmTuple(listMap(es, e -> alphaRenameTermRec(ep, e, seen, ren)))),
+        TmBlock(es) -> wrap(TmBlock(listMap(es, e -> alphaRenameTermRec(ep, e, seen, ren)))),
+        TmMakeCls(vd, cls, body) -> {
+            let nnm = alphaBindName(ep, vd.vname, seen);
+            let nren = if (nnm == vd.vname) ren else Cons((vd.vname, nnm), ren);
+            let nfvs = listMap(cls.clsFvs, fv -> alphaLookupRen(nren, fv));
+            let nbody = alphaRenameTermRec(ep, body, seen, nren);
+            wrap(TmMakeCls(
+                VarDecl { vname: nnm, vscm: vd.vscm },
+                ClosureSpec { clsEntry: cls.clsEntry, clsFvs: nfvs },
+                nbody
+            ))
+        },
+        TmApplyCls(fnTm, args) -> wrap(TmApplyCls(
+            alphaRenameTermRec(ep, fnTm, seen, ren),
+            listMap(args, a -> alphaRenameTermRec(ep, a, seen, ren))
+        )),
+        TmApplyDir(vd, args) -> wrap(TmApplyDir(
+            vd,
+            listMap(args, a -> alphaRenameTermRec(ep, a, seen, ren))
+        )),
+        TmBin(op, l, r) -> wrap(TmBin(op, alphaRenameTermRec(ep, l, seen, ren), alphaRenameTermRec(ep, r, seen, ren))),
+        TmUn(op, a) -> wrap(TmUn(op, alphaRenameTermRec(ep, a, seen, ren))),
+        TmLet(vd, val, body) -> {
+            let nval = alphaRenameTermRec(ep, val, seen, ren);
+            let nnm = alphaBindName(ep, vd.vname, seen);
+            let nren = if (nnm == vd.vname) ren else Cons((vd.vname, nnm), ren);
+            let nbody = alphaRenameTermRec(ep, body, seen, nren);
+            wrap(TmLet(VarDecl { vname: nnm, vscm: vd.vscm }, nval, nbody))
+        },
+        TmIf(c, t, e) -> wrap(TmIf(
+            alphaRenameTermRec(ep, c, seen, ren),
+            alphaRenameTermRec(ep, t, seen, ren),
+            alphaRenameTermRec(ep, e, seen, ren)
+        )),
+        TmWhile(c, b) -> wrap(TmWhile(
+            alphaRenameTermRec(ep, c, seen, ren),
+            alphaRenameTermRec(ep, b, seen, ren)
+        )),
+        TmMatch(s, arms) -> {
+            let ns = alphaRenameTermRec(ep, s, seen, ren);
+            let narms = listMap(arms, (arm: CoreArm) -> {
+                let armRenCell = cell ren;
+                let npat = alphaRenamePat(ep, arm.caPat, seen, armRenCell);
+                let armRen = @armRenCell;
+                let nguard = mapOption(arm.caGuard, g -> alphaRenameTermRec(ep, g, seen, armRen));
+                let nbody = alphaRenameTermRec(ep, arm.caBody, seen, armRen);
+                CoreArm { caPat: npat, caGuard: nguard, caBody: nbody }
+            });
+            wrap(TmMatch(ns, narms))
+        },
+        TmMakeData(tn, tg, fs, ftys, targs) -> wrap(TmMakeData(
+            tn, tg, listMap(fs, f -> alphaRenameTermRec(ep, f, seen, ren)), ftys, targs
+        )),
+        TmGetTag(s) -> wrap(TmGetTag(alphaRenameTermRec(ep, s, seen, ren))),
+    }
+}
+
+pub def alphaRenameShadowedLocals(ep: EffPassCtx, tm: TaggedTerm, initBound: List String): TaggedTerm = {
+    let seen: Map String Bool = mapNew();
+    forEach(initBound, nm -> mapInsert(seen, nm, true));
+    alphaRenameTermRec(ep, tm, seen, Nil)
+}
+
+// ============================================================================
+// Free-Variable Collection & Continuation Closure Synthesis
+// ============================================================================
+
+def lookupClsFvTypeAt(ep: EffPassCtx, clsEntry: String, fvIdx: Int, fvName: String): Type = {
+    let lookupInList = (decls: List VarDecl, needsErase: Bool) -> {
+        let byPos: Cell (Option Type) = cell None;
+        let byName: Cell (Option Type) = cell None;
+        let cur = cell 0;
+        forEach(decls, (vd: VarDecl) -> {
+            let i = @cur;
+            cur <- i + 1;
+            let raw = schemeBody(vd.vscm);
+            let ty = if (needsErase) eraseMaybeAbortSlotTy(ep, vd.vname, raw) else raw;
+            if (i == fvIdx) byPos <- Some(ty);
+            if (match @byName { None -> vd.vname == fvName, Some(_) -> false }) byName <- Some(ty)
+        });
+        match @byPos {
+            Some(t) -> Some(t),
+            None -> @byName,
+        }
+    };
+    match mapGet(ep.epNewFns, clsEntry) {
+        Some(fd) -> unwrapOr(lookupInList(fd.fnFvs, false), TyVoid),
+        None -> match mapGet(ep.epOrigFns, clsEntry) {
+            Some(fd) -> unwrapOr(lookupInList(fd.fnFvs, true), TyVoid),
+            None -> TyVoid,
+        },
+    }
+}
+
+def collectFreeVarsRec(
+    ep: EffPassCtx,
+    tm: TaggedTerm,
+    inScopeLocals: List String,
+    bound: Map String Bool,
+    found: Map String Bool,
+    fvsRev: Cell (List VarDecl)
+): Void = {
+    let recordFv = (nm: String, ty: Type) ->
+        if (!mapContains(bound, nm) && !mapContains(found, nm)) {
+            let isLoc =
+                listContainsStr(inScopeLocals, nm)
+                || strStartsWith(nm, "$eff$")
+                || strStartsWith(nm, "$ev$")
+                || (!mapContains(ep.epOrigFns, nm)
+                    && !mapContains(ep.epNewFns, nm)
+                    && !mapContains(ep.epCtx.kExterns, nm)
+                    && !mapContains(ep.epCtx.kGlobalValSet, nm));
+            if (isLoc) {
+                mapInsert(found, nm, true);
+                fvsRev <- Cons(VarDecl { vname: nm, vscm: ScmMono(ty) }, @fvsRev)
+            }
+        };
+    match tm.tnode {
+        TmVar(nm) -> recordFv(nm, schemeBody(tm.tscm)),
+        TmGlobalVar(_) -> (),
+        TmLet(vd, val, body) -> {
+            collectFreeVarsRec(ep, val, inScopeLocals, bound, found, fvsRev);
+            let was = mapContains(bound, vd.vname);
+            mapInsert(bound, vd.vname, true);
+            collectFreeVarsRec(ep, body, inScopeLocals, bound, found, fvsRev);
+            if (!was) { let _ = mapRemove(bound, vd.vname); () }
+        },
+        TmMakeCls(vd, cls, body) -> {
+            let fvIdx = cell 0;
+            forEach(cls.clsFvs, fv -> {
+                let i = @fvIdx;
+                fvIdx <- i + 1;
+                if (!mapContains(bound, fv) && !mapContains(found, fv)) {
+                    recordFv(fv, lookupClsFvTypeAt(ep, cls.clsEntry, i, fv))
+                }
+            });
+            let was = mapContains(bound, vd.vname);
+            mapInsert(bound, vd.vname, true);
+            collectFreeVarsRec(ep, body, inScopeLocals, bound, found, fvsRev);
+            if (!was) { let _ = mapRemove(bound, vd.vname); () }
+        },
+        TmMatch(scrut, arms) -> {
+            collectFreeVarsRec(ep, scrut, inScopeLocals, bound, found, fvsRev);
+            forEach(arms, (arm: CoreArm) -> {
+                let pNames = patBoundNames(arm.caPat, Nil);
+                let addedRev: Cell (List String) = cell Nil;
+                forEach(pNames, pn -> if (!mapContains(bound, pn)) {
+                    mapInsert(bound, pn, true);
+                    addedRev <- Cons(pn, @addedRev)
+                });
+                forEach(arm.caGuard, g -> collectFreeVarsRec(ep, g, inScopeLocals, bound, found, fvsRev));
+                collectFreeVarsRec(ep, arm.caBody, inScopeLocals, bound, found, fvsRev);
+                forEach(@addedRev, pn -> { let _ = mapRemove(bound, pn); () })
+            })
+        },
+        _ -> eachChild(tm, c -> collectFreeVarsRec(ep, c, inScopeLocals, bound, found, fvsRev)),
+    }
+}
+
+pub def collectFreeVars(
+    ep: EffPassCtx,
+    tm: TaggedTerm,
+    paramNames: List String,
+    inScopeLocals: List String
+): List VarDecl = {
+    let bound: Map String Bool = mapNew();
+    forEach(paramNames, pn -> mapInsert(bound, pn, true));
+    let found: Map String Bool = mapNew();
+    let fvsRev: Cell (List VarDecl) = cell Nil;
+    collectFreeVarsRec(ep, tm, inScopeLocals, bound, found, fvsRev);
+    listRev(@fvsRev)
+}
+
+pub def mkCpsContCls(
+    ep: EffPassCtx,
+    sp: Span,
+    paramNm: String,
+    valErasedTy: Type,
+    bodyTm: TaggedTerm,
+    inScopeLocals: List String
+): TaggedTerm = {
+    let resParamTy = mkEffResTy(valErasedTy);
+    let contTy = mkCpsContTy(valErasedTy);
+    let fvDecls = collectFreeVars(ep, bodyTm, [paramNm], inScopeLocals);
+    let fvNames = listMap(fvDecls, (vd: VarDecl) -> vd.vname);
+    let fnName = @ep.epCurrentFn + ".inner.closure.eff_cpsk" + intToStr(epNextId(ep));
+    registerSynthFn(ep, FunDef {
+        fnName: fnName, fnSpan: sp, fnScm: ScmMono(contTy),
+        fnParams: [VarDecl { vname: paramNm, vscm: ScmMono(resParamTy) }],
+        fnFvs: fvDecls, fnBody: bodyTm,
+    }, true);
+    let clsTmp = "$eff$ckc$" + intToStr(epNextId(ep));
+    mkTm(sp, contTy, TmMakeCls(
+        VarDecl { vname: clsTmp, vscm: ScmMono(contTy) },
+        ClosureSpec { clsEntry: fnName, clsFvs: fvNames },
+        mkVarTm(sp, contTy, clsTmp)
+    ))
+}
+
+pub def mkCpsThunkCls(
+    ep: EffPassCtx,
+    sp: Span,
+    bodyTm: TaggedTerm,
+    inScopeLocals: List String
+): TaggedTerm = {
+    let thunkTy = mkCpsThunkTy();
+    let fvDecls = collectFreeVars(ep, bodyTm, Nil, inScopeLocals);
+    let fvNames = listMap(fvDecls, (vd: VarDecl) -> vd.vname);
+    let fnName = @ep.epCurrentFn + ".inner.closure.eff_cpsth" + intToStr(epNextId(ep));
+    registerSynthFn(ep, FunDef {
+        fnName: fnName, fnSpan: sp, fnScm: ScmMono(thunkTy),
+        fnParams: Nil, fnFvs: fvDecls, fnBody: bodyTm,
+    }, true);
+    let clsTmp = "$eff$cth$" + intToStr(epNextId(ep));
+    mkTm(sp, thunkTy, TmMakeCls(
+        VarDecl { vname: clsTmp, vscm: ScmMono(thunkTy) },
+        ClosureSpec { clsEntry: fnName, clsFvs: fvNames },
+        mkVarTm(sp, thunkTy, clsTmp)
+    ))
+}
+
+pub def withKVar(ep: EffPassCtx, sp: Span, kTm: TaggedTerm, valTy: Type, f: TaggedTerm -> TaggedTerm): TaggedTerm =
+    if (isTrivialCoreTerm(kTm)) f(kTm)
+    else {
+        let kNm = "$eff$kv$" + intToStr(epNextId(ep));
+        let kTy = mkCpsContTy(valTy);
+        let body = f(mkVarTm(sp, kTy, kNm));
+        mkTm(sp, mkCpsStepTy(), TmLet(VarDecl { vname: kNm, vscm: ScmMono(kTy) }, kTm, body))
+    }

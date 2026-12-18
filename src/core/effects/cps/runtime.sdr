@@ -1,0 +1,275 @@
+// CPS results, step and slot constructors, trampoline and direct-style bridge (`core.effects.cps.runtime`)
+
+use std.option.{Option, Some, None}
+use std.list.listRev
+use std.control.forEach
+use std.map.mapInsert
+use std.str.intToStr
+use ast.{
+    Span, emptySpan, Type, TyVoid, TyCon, TyArr, TyComp, ScmMono, LitStr, OpAdd, UnNot, VarDecl,
+    PatVar, PatWild, PatCtor
+}
+use core.ir.{
+    ClosureSpec, TaggedTerm, CoreArm, TmLit, TmGlobalVar, TmBlock, TmMakeCls, TmApplyCls,
+    TmApplyDir, TmBin, TmUn, TmLet, TmWhile, TmMatch, TmMakeData, FunDef, GlobalValDef
+}
+use core.effects.ev.{
+    EffPassCtx, epNextId, mkTm, mkVarTm, mkIntTm, mkBoolTm, mkEffResTy, mkCpsStepTy, mkCpsContTy,
+    mkCpsThunkTy, mkCpsAroundTy, mkCpsDeliverTy, ensureEffResAdt, ensureEffSlotAdt,
+    ensureEffCpsStepAdt, mkCellNewTm, mkCellGetTm, mkCellSetTm, ensureWrapped, effRowEvRecTypes,
+    registerSynthFn
+}
+
+pub data CpsRes {
+    CrDirect(TaggedTerm, Bool),
+    CrCps(TaggedTerm -> TaggedTerm),
+}
+
+pub def mkCpsPanicTm(sp: Span, retTy: Type, msg: String): TaggedTerm =
+    mkTm(sp, retTy, TmApplyDir(
+        VarDecl { vname: "panic", vscm: ScmMono(TyArr(TyVoid, TyVoid, [TyCon("String")], retTy)) },
+        [mkTm(sp, TyCon("String"), TmLit(LitStr(msg)))]
+    ))
+
+pub def extractResumeArgsCps(ty: Type): Option (Type, Type, Type) = match ty {
+    TyComp(TyComp(TyComp(TyCon("Resume"), a), r), e) -> Some((a, r, e)),
+    _ -> None,
+}
+
+pub def mkOuterEvParamsCps(ep: EffPassCtx, effRow: Type, prefix: String): (List VarDecl, List TaggedTerm, List (String, String)) = {
+    let declsRev: Cell (List VarDecl) = cell Nil;
+    let varsRev: Cell (List TaggedTerm) = cell Nil;
+    let envRev: Cell (List (String, String)) = cell Nil;
+    forEach(effRowEvRecTypes(ep, effRow), entry -> {
+        let (eid, _, ety) = entry;
+        let nm = prefix + intToStr(epNextId(ep));
+        declsRev <- Cons(VarDecl { vname: nm, vscm: ScmMono(ety) }, @declsRev);
+        varsRev <- Cons(mkVarTm(emptySpan(), ety, nm), @varsRev);
+        envRev <- Cons((eid, nm), @envRev)
+    });
+    (listRev(@declsRev), listRev(@varsRev), listRev(@envRev))
+}
+
+pub def mkCpsDoneTm(ep: EffPassCtx, sp: Span): TaggedTerm = {
+    ensureEffCpsStepAdt(ep);
+    mkTm(sp, mkCpsStepTy(), TmMakeData("$EffCpsStep", 0, Nil, Nil, Nil))
+}
+
+pub def mkCpsAbortTm(ep: EffPassCtx, sp: Span, pidTm: TaggedTerm): TaggedTerm = {
+    ensureEffCpsStepAdt(ep);
+    mkTm(sp, mkCpsStepTy(), TmMakeData("$EffCpsStep", 1, [pidTm], [TyCon("Int")], Nil))
+}
+
+pub def mkCpsSuspendTm(ep: EffPassCtx, sp: Span, pidTm: TaggedTerm, deliverTm: TaggedTerm): TaggedTerm = {
+    ensureEffCpsStepAdt(ep);
+    mkTm(sp, mkCpsStepTy(), TmMakeData("$EffCpsStep", 2, [pidTm, deliverTm], [TyCon("Int"), mkCpsDeliverTy()], Nil))
+}
+
+pub def mkCpsMoreTm(ep: EffPassCtx, sp: Span, thunkTm: TaggedTerm): TaggedTerm = {
+    ensureEffCpsStepAdt(ep);
+    mkTm(sp, mkCpsStepTy(), TmMakeData("$EffCpsStep", 3, [thunkTm], [mkCpsThunkTy()], Nil))
+}
+
+pub def mkSlotEmptyTm(ep: EffPassCtx, sp: Span, elemTy: Type): TaggedTerm = {
+    ensureEffSlotAdt(ep);
+    let slotTy = TyComp(TyCon("$EffSlot"), elemTy);
+    mkTm(sp, slotTy, TmMakeData("$EffSlot", 0, Nil, Nil, [elemTy]))
+}
+
+pub def mkSlotFullTm(ep: EffPassCtx, sp: Span, valTm: TaggedTerm, elemTy: Type): TaggedTerm = {
+    ensureEffSlotAdt(ep);
+    let slotTy = TyComp(TyCon("$EffSlot"), elemTy);
+    mkTm(sp, slotTy, TmMakeData("$EffSlot", 1, [valTm], [elemTy], [elemTy]))
+}
+
+pub def ensureCpsRuntime(ep: EffPassCtx): Void =
+    if (!@ep.epHasCpsRuntime) {
+        ep.epHasCpsRuntime <- true;
+        ensureEffResAdt(ep);
+        ensureEffSlotAdt(ep);
+        ensureEffCpsStepAdt(ep);
+        let sp = emptySpan();
+        let intTy = TyCon("Int");
+        let boolTy = TyCon("Bool");
+        let cellIntTy = TyComp(TyCon("Cell"), intTy);
+        let stepTy = mkCpsStepTy();
+        let thunkTy = mkCpsThunkTy();
+        let aroundTy = mkCpsAroundTy();
+
+        // Monotonic prompt ID counter & stateless identity `around` closure (zero balanced-counter globals)
+        mapInsert(ep.epCtx.kGlobalValSet, "$eff$cps$pid_ctr", true);
+        mapInsert(ep.epCtx.kGlobalValSet, "$eff$cps$id_around_cls", true);
+        ep.epCpsGlobalsRev <- Cons(GlobalValDef {
+            gvName: "$eff$cps$pid_ctr", gvSpan: sp, gvTy: cellIntTy,
+            gvInit: mkCellNewTm(sp, mkIntTm(sp, 0), intTy),
+        }, @ep.epCpsGlobalsRev);
+
+        // `$eff$cps$id_around(isUnwind: Bool, th: () -> $EffCpsStep): $EffCpsStep = th()`
+        registerSynthFn(ep, FunDef {
+            fnName: "$eff$cps$id_around", fnSpan: sp, fnScm: ScmMono(aroundTy),
+            fnParams: [VarDecl { vname: "$isUnw", vscm: ScmMono(boolTy) }, VarDecl { vname: "$th", vscm: ScmMono(thunkTy) }],
+            fnFvs: Nil,
+            fnBody: mkTm(sp, stepTy, TmApplyCls(mkVarTm(sp, thunkTy, "$th"), Nil)),
+        }, false);
+        ep.epCpsGlobalsRev <- Cons(GlobalValDef {
+            gvName: "$eff$cps$id_around_cls", gvSpan: sp, gvTy: aroundTy,
+            gvInit: mkTm(sp, aroundTy, TmMakeCls(
+                VarDecl { vname: "$id_a", vscm: ScmMono(aroundTy) },
+                ClosureSpec { clsEntry: "$eff$cps$id_around", clsFvs: Nil },
+                mkVarTm(sp, aroundTy, "$id_a")
+            )),
+        }, @ep.epCpsGlobalsRev);
+
+        // `$eff$cps$next_pid(): Int`
+        let ctrVar = mkTm(sp, cellIntTy, TmGlobalVar("$eff$cps$pid_ctr"));
+        let nextVal = mkTm(sp, intTy, TmBin(OpAdd, mkCellGetTm(sp, ctrVar, intTy), mkIntTm(sp, 1)));
+        let nextPidBody = mkTm(sp, intTy, TmLet(
+            VarDecl { vname: "$n", vscm: ScmMono(intTy) },
+            nextVal,
+            mkTm(sp, intTy, TmBlock([
+                mkCellSetTm(sp, ctrVar, intTy, mkVarTm(sp, intTy, "$n")),
+                mkVarTm(sp, intTy, "$n"),
+            ]))
+        ));
+        registerSynthFn(ep, FunDef {
+            fnName: "$eff$cps$next_pid", fnSpan: sp, fnScm: ScmMono(TyArr(TyVoid, TyVoid, Nil, intTy)),
+            fnParams: Nil, fnFvs: Nil, fnBody: nextPidBody,
+        }, false);
+
+        // `$eff$cps$drain(s0: $EffCpsStep): $EffCpsStep`
+        let cellStepTy = TyComp(TyCon("Cell"), stepTy);
+        let cellBoolTy = TyComp(TyCon("Cell"), boolTy);
+        let curVar = mkVarTm(sp, cellStepTy, "$cur");
+        let doneVar = mkVarTm(sp, cellBoolTy, "$done");
+        let loopCond = mkTm(sp, boolTy, TmUn(UnNot, mkCellGetTm(sp, doneVar, boolTy)));
+        let loopBody = mkTm(sp, TyVoid, TmMatch(mkCellGetTm(sp, curVar, stepTy), [
+            CoreArm {
+                caPat: PatCtor("$CpsMore", [PatVar("$th", sp)]), caGuard: None,
+                caBody: mkCellSetTm(sp, curVar, stepTy, mkTm(sp, stepTy, TmApplyCls(mkVarTm(sp, thunkTy, "$th"), Nil))),
+            },
+            CoreArm {
+                caPat: PatWild, caGuard: None,
+                caBody: mkCellSetTm(sp, doneVar, boolTy, mkBoolTm(sp, true)),
+            },
+        ]));
+        let drainBody = mkTm(sp, stepTy, TmLet(
+            VarDecl { vname: "$cur", vscm: ScmMono(cellStepTy) },
+            mkCellNewTm(sp, mkVarTm(sp, stepTy, "$s0"), stepTy),
+            mkTm(sp, stepTy, TmLet(
+                VarDecl { vname: "$done", vscm: ScmMono(cellBoolTy) },
+                mkCellNewTm(sp, mkBoolTm(sp, false), boolTy),
+                mkTm(sp, stepTy, TmBlock([
+                    mkTm(sp, TyVoid, TmWhile(loopCond, loopBody)),
+                    mkCellGetTm(sp, curVar, stepTy),
+                ]))
+            ))
+        ));
+        registerSynthFn(ep, FunDef {
+            fnName: "$eff$cps$drain", fnSpan: sp, fnScm: ScmMono(TyArr(TyVoid, TyVoid, [stepTy], stepTy)),
+            fnParams: [VarDecl { vname: "$s0", vscm: ScmMono(stepTy) }], fnFvs: Nil, fnBody: drainBody,
+        }, false)
+    }
+
+pub def mkCpsNextPidTm(ep: EffPassCtx, sp: Span): TaggedTerm = {
+    ensureCpsRuntime(ep);
+    mkTm(sp, TyCon("Int"), TmApplyDir(
+        VarDecl { vname: "$eff$cps$next_pid", vscm: ScmMono(TyArr(TyVoid, TyVoid, Nil, TyCon("Int"))) },
+        Nil
+    ))
+}
+
+pub def mkCpsDrainTm(ep: EffPassCtx, sp: Span, stepTm: TaggedTerm): TaggedTerm = {
+    ensureCpsRuntime(ep);
+    let stepTy = mkCpsStepTy();
+    mkTm(sp, stepTy, TmApplyDir(
+        VarDecl { vname: "$eff$cps$drain", vscm: ScmMono(TyArr(TyVoid, TyVoid, [stepTy], stepTy)) },
+        [stepTm]
+    ))
+}
+
+pub def finalizeCpsRes(ep: EffPassCtx, sp: Span, res: CpsRes, erasedValTy: Type, kTm: TaggedTerm): TaggedTerm = match res {
+    CrDirect(tm, isW) ->
+        mkTm(sp, mkCpsStepTy(), TmApplyCls(kTm, [ensureWrapped(ep, tm, isW, erasedValTy)])),
+    CrCps(emit) -> emit(kTm),
+}
+
+// Drain a `$EffCpsStep`-returning CPS computation to a direct value (`erasedValTy` when
+// `!wrapAbort`, `$EffRes erasedValTy` when `wrapAbort`). Used both at the direct-outer
+// boundary of `$eff$handle_l3` and when direct-style code invokes a CPS function (e.g.
+// a `Resume`-accepting helper or direct `resume(k, v)`).
+pub def runCpsStepToDirect(
+    ep: EffPassCtx,
+    sp: Span,
+    erasedValTy: Type,
+    wrapAbort: Bool,
+    buildStep: TaggedTerm -> TaggedTerm
+): TaggedTerm = {
+    ensureCpsRuntime(ep);
+    ensureEffResAdt(ep);
+    ensureEffSlotAdt(ep);
+    let stepTy = mkCpsStepTy();
+    let kTy = mkCpsContTy(erasedValTy);
+    let outTy = if (wrapAbort) mkEffResTy(erasedValTy) else erasedValTy;
+    let resSlotElemTy = TyComp(TyCon("$EffSlot"), outTy);
+    let resSlotTy = TyComp(TyCon("Cell"), resSlotElemTy);
+    let resSlotNm = "$eff$c3rs$" + intToStr(epNextId(ep));
+    let resArgNm = "$eff$c3ra$" + intToStr(epNextId(ep));
+    let okNm = "$eff$c3ok$" + intToStr(epNextId(ep));
+    let dkFnName = @ep.epCurrentFn + ".inner.closure.eff_cps_rdk" + intToStr(epNextId(ep));
+    let dkBody =
+        if (wrapAbort) {
+            mkTm(sp, stepTy, TmBlock([
+                mkCellSetTm(sp, mkVarTm(sp, resSlotTy, resSlotNm), resSlotElemTy, mkSlotFullTm(ep, sp, mkVarTm(sp, outTy, resArgNm), outTy)),
+                mkCpsDoneTm(ep, sp),
+            ]))
+        } else {
+            mkTm(sp, stepTy, TmMatch(mkVarTm(sp, mkEffResTy(erasedValTy), resArgNm), [
+                CoreArm {
+                    caPat: PatCtor("$EffOk", [PatVar(okNm, sp)]), caGuard: None,
+                    caBody: mkTm(sp, stepTy, TmBlock([
+                        mkCellSetTm(sp, mkVarTm(sp, resSlotTy, resSlotNm), resSlotElemTy, mkSlotFullTm(ep, sp, mkVarTm(sp, erasedValTy, okNm), erasedValTy)),
+                        mkCpsDoneTm(ep, sp),
+                    ])),
+                },
+                CoreArm {
+                    caPat: PatCtor("$EffAbort", [PatWild]), caGuard: None,
+                    caBody: mkCpsPanicTm(sp, stepTy, "Sidra runtime error: unhandled abort in Layer 3 effect handler"),
+                },
+            ]))
+        };
+    registerSynthFn(ep, FunDef {
+        fnName: dkFnName, fnSpan: sp, fnScm: ScmMono(kTy),
+        fnParams: [VarDecl { vname: resArgNm, vscm: ScmMono(mkEffResTy(erasedValTy)) }],
+        fnFvs: [VarDecl { vname: resSlotNm, vscm: ScmMono(resSlotTy) }],
+        fnBody: dkBody,
+    }, true);
+    let dkTmp = "$eff$c3dkc$" + intToStr(epNextId(ep));
+    let outBindNm = "$eff$c3ro$" + intToStr(epNextId(ep));
+    let drainedNm = "$eff$c3dr$" + intToStr(epNextId(ep));
+    let runAndExtract = mkTm(sp, outTy, TmLet(
+        VarDecl { vname: drainedNm, vscm: ScmMono(stepTy) },
+        mkCpsDrainTm(ep, sp, buildStep(mkVarTm(sp, kTy, dkTmp))),
+        mkTm(sp, outTy, TmMatch(mkVarTm(sp, stepTy, drainedNm), [
+            CoreArm {
+                caPat: PatCtor("$CpsSuspend", [PatWild, PatWild]), caGuard: None,
+                caBody: mkCpsPanicTm(sp, outTy, "Sidra runtime error: effect handler prompt already exited"),
+            },
+            CoreArm {
+                caPat: PatWild, caGuard: None,
+                caBody: mkTm(sp, outTy, TmMatch(mkCellGetTm(sp, mkVarTm(sp, resSlotTy, resSlotNm), resSlotElemTy), [
+                    CoreArm { caPat: PatCtor("$EffSlotFull", [PatVar(outBindNm, sp)]), caGuard: None, caBody: mkVarTm(sp, outTy, outBindNm) },
+                    CoreArm { caPat: PatCtor("$EffSlotEmpty", Nil), caGuard: None, caBody: mkCpsPanicTm(sp, outTy, "Sidra internal error: missing result in CPS effect handler") },
+                ])),
+            },
+        ]))
+    ));
+    mkTm(sp, outTy, TmLet(
+        VarDecl { vname: resSlotNm, vscm: ScmMono(resSlotTy) },
+        mkCellNewTm(sp, mkSlotEmptyTm(ep, sp, outTy), resSlotElemTy),
+        mkTm(sp, outTy, TmMakeCls(
+            VarDecl { vname: dkTmp, vscm: ScmMono(kTy) },
+            ClosureSpec { clsEntry: dkFnName, clsFvs: [resSlotNm] },
+            runAndExtract
+        ))
+    ))
+}
