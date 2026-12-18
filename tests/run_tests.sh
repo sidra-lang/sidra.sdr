@@ -37667,5 +37667,9 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/effects_pr4a.sh
 PASS=$((PASS + 1))
 
+# 143. D-1: SSOT `@response.rsp` expander, semantic-position linker args vs `@rpath/flags.rsp`, OS-aware `isAbsFlagPath` (`@a:local.rsp`), cycle/DAG guards & cache invalidation
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" PARSEC_PKG_SRC="$PARSEC_PKG_SRC" TOML_PKG_SRC="$TOML_PKG_SRC" sh tests/rsp_expander_ssot.sh
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
