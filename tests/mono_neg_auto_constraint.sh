@@ -453,7 +453,41 @@ f(Bad { v: true })
 EOF
 "$ABS_SIDRA_BIN" repl --no-project < "$TMPDIR_TEST/t13_repl.in" >"$TMPDIR_TEST/t13_repl.out" 2>&1
 assert_contains "$TMPDIR_TEST/t13_repl.out" "=> 7 : Int" "T13 REPL must evaluate valid Good specialization"
+assert_contains "$TMPDIR_TEST/t13_repl.out" "unsatisfied constraint 'MyAuto' for (Bad)" "T13 REPL must report explicit MyAuto constraint rejection for Bad"
 assert_not_contains "$TMPDIR_TEST/t13_repl.out" "=> 42 : Int" "T13 REPL must not specialize closure for !MyAuto Bad"
-echo "PASS [T13: cross-mode consistency across check, keep-Core, verify, and repl]"
+assert_not_contains "$TMPDIR_TEST/t13_repl.out" "unknown function in interpreter" "T13 REPL must not fall back to unspecialized closure"
+
+# T13b: REPL negative auto constraint with available `Tag Void` (must NOT fall back to Void closure)
+# plus interleaved valid/rejected/valid calls & unrelated same-signature closure under SIDRA_JOBS=1 and 4.
+cat <<'EOF' > "$TMPDIR_TEST/t13_void_fallback.in"
+auto concept P a {}
+instance !P Int {}
+concept Tag a { def tag(x: a): Int }
+instance Tag Int { def tag(x: Int): Int = 42 }
+instance Tag Void { def tag(x: Void): Int = 98 }
+instance Tag Bool { def tag(x: Bool): Int = 7 }
+def (Tag a, P a) => mk(): (a -> Int) = (x) -> tag(x)
+let f = mk()
+def appInt(h: Int -> Int): Int = h(1)
+f(true)
+f(1)
+f(false)
+appInt((x: Int) -> x + 1)
+:quit
+EOF
+for jobs in 1 4; do
+    SIDRA_JOBS="$jobs" "$ABS_SIDRA_BIN" repl --no-project < "$TMPDIR_TEST/t13_void_fallback.in" >"$TMPDIR_TEST/t13_void_j${jobs}.out" 2>&1
+    assert_contains "$TMPDIR_TEST/t13_void_j${jobs}.out" "unsatisfied constraint 'P' for (Int)" "T13b (jobs=$jobs) must report explicit P Int rejection"
+    assert_not_contains "$TMPDIR_TEST/t13_void_j${jobs}.out" "=> 42 : Int" "T13b (jobs=$jobs) must not return Tag Int (42)"
+    assert_not_contains "$TMPDIR_TEST/t13_void_j${jobs}.out" "=> 98 : Int" "T13b (jobs=$jobs) must not fall back to Tag Void (98)"
+    assert_not_contains "$TMPDIR_TEST/t13_void_j${jobs}.out" "unknown function in interpreter" "T13b (jobs=$jobs) must not fall back to unspecialized closure"
+    assert_contains "$TMPDIR_TEST/t13_void_j${jobs}.out" "=> 2 : Int" "T13b (jobs=$jobs) unrelated (Int)->Int closure must still evaluate cleanly"
+    ok_count=$(grep -c -F "=> 7 : Int" "$TMPDIR_TEST/t13_void_j${jobs}.out" || true)
+    if [ "$ok_count" -ne 2 ]; then
+        cat "$TMPDIR_TEST/t13_void_j${jobs}.out" >&2
+        fail "T13b (jobs=$jobs) expected 2 valid Bool calls returning 7, got $ok_count"
+    fi
+done
+echo "PASS [T13: cross-mode consistency across check, keep-Core, verify, and repl (incl. Void fallback guard)]"
 
 echo "All mono negative auto-concept SSOT tests passed!"
