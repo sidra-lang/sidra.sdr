@@ -217,6 +217,27 @@ run(*probe)
 assert subprocess.run([exe]).returncode == 6
 print("PASS [bundle_header_shadow]")
 
+# A system header may probe for optional includes internally. Its Clang
+# classification must survive SDK relocation without treating user headers
+# as system headers.
+sdk = root / "Alternate.sdk"
+sdk.symlink_to(subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip())
+saved_sdk = os.environ.get("SDKROOT")
+try:
+    os.environ["SDKROOT"] = str(sdk)
+    (root / "helper.c").write_text('#include <stdio.h>\nlong long myDigits(void) { return 6; }\n')
+    run(*probe)
+    run(*probe, hit=True)
+    (root / "helper.c").write_text('#if __has_include("opt.h")\n#endif\nlong long myDigits(void) { return 6; }\n')
+    run(*probe)
+    run(*probe)
+finally:
+    if saved_sdk is None:
+        del os.environ["SDKROOT"]
+    else:
+        os.environ["SDKROOT"] = saved_sdk
+print("PASS [bundle_system_headers]")
+
 # --verified-opt must solve on every build even with the same solver path.
 main.write_text("""verified def reqDiv(x: Int, d: Int): Int
     requires d > 0
