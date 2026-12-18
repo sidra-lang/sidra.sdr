@@ -34,6 +34,7 @@ def make_env(home_dir: Path, cache_dir: Path = None, extra=None):
     env = dict(os.environ)
     env["SIDRA_HOME"] = str(home_dir)
     env["SIDRA_NO_COLOR"] = "1"
+    env.pop("XDG_CACHE_HOME", None)
     if cache_dir is not None:
         env["SIDRA_CACHE_DIR"] = str(cache_dir)
     else:
@@ -767,5 +768,230 @@ with tempfile.TemporaryDirectory(prefix="sidra_cache_gov_") as tmp_s:
             assert r_tc.returncode != 0, f"expected clean to reject symlink root '{trail}', got rc=0: {r_tc.stdout}"
             assert target_obj.exists(), f"trailing-slash symlink root '{trail}' traversed into real target!"
 
-print("PASS [cache_governance]: 2-hex sharding, Tier-1 generations/installed protection, Tier-2 lazy-touch/TTL, Tier-3 backstop, O_NOFOLLOW symlinks, strict ownership/FIFO/custom-clean, OS RW lock fail-closed/in-flight safety, overflow checks & concurrency verified")
+    # ------------------------------------------------------------------
+    # 13. Standard XDG Cache Resolution (`SIDRA_CACHE_DIR` > `XDG_CACHE_HOME` > `$HOME/.cache/sidra`)
+    #     & Deprecated `$HOME/.sidra/cache` Non-Write + Safe Reclamation
+    # ------------------------------------------------------------------
+    def make_xdg_env(user_home: Path, xdg_cache=None, sidra_home=None, sidra_cache_dir=None, extra=None):
+        env = dict(os.environ)
+        env["HOME"] = str(user_home)
+        env["USERPROFILE"] = str(user_home)
+        env["SIDRA_NO_COLOR"] = "1"
+        for k in ("XDG_CACHE_HOME", "SIDRA_HOME", "SIDRA_CACHE_DIR"):
+            env.pop(k, None)
+        if xdg_cache is not None:
+            env["XDG_CACHE_HOME"] = str(xdg_cache)
+        if sidra_home is not None:
+            env["SIDRA_HOME"] = str(sidra_home)
+        if sidra_cache_dir is not None:
+            env["SIDRA_CACHE_DIR"] = str(sidra_cache_dir)
+        if extra:
+            env.update(extra)
+        return env
+
+    # (13a) Default XDG fallback `$HOME/.cache/sidra` with pre-existing deprecated `$HOME/.sidra/cache`
+    xdg_user_home = tmp / "xdg_user_home"
+    dep_cache = xdg_user_home / ".sidra" / "cache"
+    (dep_cache / "p" / "demo_pkg").mkdir(parents=True, exist_ok=True)
+    dep_pkg = dep_cache / "p" / "demo_pkg" / "lib.sdr"
+    dep_pkg.write_text("pub def keep(): Int = 1\n", encoding="utf-8")
+    (dep_cache / "build" / "cgu").mkdir(parents=True, exist_ok=True)
+    dep_old_obj = dep_cache / "build" / "cgu" / "cgu_0123456789abcdef01234567.o"
+    dep_old_obj.write_bytes(b"OLD_FLAT_OBJ" * 64)
+    dep_user_note = dep_cache / "build" / "cgu" / "user_keep.txt"
+    dep_user_note.write_text("keep me\n", encoding="utf-8")
+    (dep_cache / "scripts").mkdir(parents=True, exist_ok=True)
+    dep_old_script = dep_cache / "scripts" / "s_0123456789abcdef01234567.deps"
+    dep_old_script.write_text("V\t1\n", encoding="utf-8")
+
+    env_xdg_default = make_xdg_env(xdg_user_home, extra={"SIDRA_CACHE_NO_AUTO_GC": "1"})
+    run_cmd([str(sidra_bin), "check"], cwd=proj, env=env_xdg_default)
+    run_cmd(
+        [str(sidra_bin), "eval", "--no-project", "--dev", "--native", "--runtime", str(sidra_rt), 'printLn("xdg-ok")'],
+        cwd=tmp,
+        env=env_xdg_default,
+    )
+    default_xdg_root = xdg_user_home / ".cache" / "sidra"
+    assert (default_xdg_root / "build" / "gen").is_dir(), f"expected build cache in {default_xdg_root / 'build' / 'gen'}"
+    assert (default_xdg_root / "scripts").is_dir() and any((default_xdg_root / "scripts").iterdir()), (
+        f"expected script cache in {default_xdg_root / 'scripts'}"
+    )
+    # Deprecated `$HOME/.sidra/cache` must receive ZERO new build/gen or script files
+    assert not (dep_cache / "build" / "gen").exists(), "wrote new generation into deprecated ~/.sidra/cache/build/gen!"
+    assert list((dep_cache / "scripts").iterdir()) == [dep_old_script], (
+        f"wrote new script into deprecated ~/.sidra/cache/scripts: {list((dep_cache / 'scripts').iterdir())}"
+    )
+
+    st_xdg = run_cmd([str(sidra_bin), "cache", "status"], env=env_xdg_default).stdout
+    assert str(default_xdg_root) in st_xdg, f"status should display XDG cache root:\n{st_xdg}"
+    assert "legacy (" in st_xdg, f"status should report deprecated ~/.sidra/cache legacy entries:\n{st_xdg}"
+
+    # `gc --keep-legacy` preserves deprecated home cache; plain `gc` reclaims allowlisted entries safely
+    run_cmd([str(sidra_bin), "cache", "gc", "--keep-legacy"], env=env_xdg_default)
+    assert dep_old_obj.exists() and dep_old_script.exists(), "--keep-legacy must preserve deprecated home cache"
+    gc_xdg = run_cmd([str(sidra_bin), "cache", "gc"], env=env_xdg_default).stdout
+    assert "legacy (flat cache):" in gc_xdg, f"expected legacy reclamation in gc output:\n{gc_xdg}"
+    assert not dep_old_obj.exists() and not dep_old_script.exists(), "deprecated home cache entries should be reclaimed by gc"
+    assert dep_pkg.exists(), "gc must NEVER delete downloaded packages in ~/.sidra/cache/p/"
+    assert dep_user_note.exists(), "gc must NEVER delete unrelated user files in deprecated ~/.sidra/cache/"
+
+    # `clean --all` reaches `~/.sidra/cache/p/` even when active cache is XDG `~/.cache/sidra`
+    run_cmd([str(sidra_bin), "cache", "clean", "--all"], env=env_xdg_default)
+    assert not dep_pkg.exists(), "cache clean --all must clean ~/.sidra/cache/p/"
+
+    # (13b) `XDG_CACHE_HOME` overrides both `$HOME/.cache/sidra` and `$SIDRA_HOME/cache`
+    xdg_custom_base = tmp / "custom_xdg_base"
+    xdg_sidra_home = tmp / "xdg_custom_shome"
+    env_xdg_custom = make_xdg_env(
+        xdg_user_home,
+        xdg_cache=xdg_custom_base,
+        sidra_home=xdg_sidra_home,
+        extra={"SIDRA_CACHE_NO_AUTO_GC": "1"},
+    )
+    run_cmd([str(sidra_bin), "check"], cwd=proj, env=env_xdg_custom)
+    run_cmd(
+        [str(sidra_bin), "eval", "--no-project", "--dev", "--native", "--runtime", str(sidra_rt), 'printLn("xdg-custom")'],
+        cwd=tmp,
+        env=env_xdg_custom,
+    )
+    assert (xdg_custom_base / "sidra" / "build" / "gen").is_dir(), "XDG_CACHE_HOME/sidra/build/gen missing"
+    assert (xdg_custom_base / "sidra" / "scripts").is_dir(), "XDG_CACHE_HOME/sidra/scripts missing"
+    assert not (xdg_sidra_home / "cache" / "build").exists(), "XDG_CACHE_HOME should take precedence over SIDRA_HOME/cache"
+
+    # (13c) Relative `XDG_CACHE_HOME` is ignored per XDG Base Directory Spec -> falls back to `$HOME/.cache/sidra`
+    xdg_rel_home = tmp / "xdg_rel_home"
+    env_xdg_rel = make_xdg_env(xdg_rel_home, xdg_cache="relative/xdg/dir", extra={"SIDRA_CACHE_NO_AUTO_GC": "1"})
+    run_cmd([str(sidra_bin), "check"], cwd=proj, env=env_xdg_rel)
+    assert (xdg_rel_home / ".cache" / "sidra" / "build" / "gen").is_dir(), (
+        "relative XDG_CACHE_HOME should be ignored in favor of $HOME/.cache/sidra"
+    )
+    assert not (proj / "relative").exists(), "relative XDG_CACHE_HOME must not create local directory"
+
+    # (13d) `SIDRA_CACHE_DIR` takes highest precedence over `XDG_CACHE_HOME`
+    xdg_overridden_base = tmp / "xdg_overridden_base"
+    explicit_cache_dir = tmp / "explicit_sidra_cache_dir"
+    env_explicit = make_xdg_env(
+        xdg_user_home,
+        xdg_cache=xdg_overridden_base,
+        sidra_cache_dir=explicit_cache_dir,
+        extra={"SIDRA_CACHE_NO_AUTO_GC": "1"},
+    )
+    run_cmd([str(sidra_bin), "check"], cwd=proj, env=env_explicit)
+    assert (explicit_cache_dir / "gen").is_dir(), "SIDRA_CACHE_DIR must take precedence over XDG_CACHE_HOME"
+    assert not (xdg_overridden_base / "sidra" / "build").exists(), "SIDRA_CACHE_DIR should prevent writes to XDG_CACHE_HOME/sidra/build"
+
+    # ------------------------------------------------------------------
+    # 14. Auto-GC Byte-Cap Enforcement (`SIDRA_CACHE_MAX_MB`), Deterministic LRU Tie-Breaking,
+    #     Stale `watch-live` Cleanup & Concurrent Cap Safety
+    # ------------------------------------------------------------------
+    cap_home = tmp / "cap_home"
+    cap_xdg = tmp / "cap_xdg"
+    cap_build = cap_xdg / "sidra" / "build"
+    cap_bin = tmp / f"cap_app{exe_ext}"
+    env_cap_seed = make_xdg_env(cap_home, xdg_cache=cap_xdg, extra={"SIDRA_CACHE_NO_AUTO_GC": "1"})
+    run_cmd([str(sidra_bin), "build", "--dev", "--runtime", str(sidra_rt), "-o", str(cap_bin)], cwd=proj, env=env_cap_seed)
+    g_cap = next(p for p in (cap_build / "gen").iterdir() if p.is_dir() and GEN_RE.match(p.name))
+
+    # Plant 8 recent (10s..80s old, all INSIDE 600s grace window!) 300 KiB `.o` files (2.4 MiB total)
+    cap_cgu_dir = g_cap / "cgu" / "bb"
+    cap_cgu_dir.mkdir(parents=True, exist_ok=True)
+    now_cap = int(time.time())
+    cap_planted = []
+    for idx in range(8):
+        fp = cap_cgu_dir / f"cgu_bb000000000000000000000{idx}.o"
+        fp.write_bytes(b"C" * (300 * 1024))
+        mt = now_cap - (8 - idx) * 10
+        os.utime(fp, (mt, mt))
+        cap_planted.append(fp)
+
+    # Also plant one stale (20m old) and one fresh (5s old) `watch-live/` binary
+    wl_dir = cap_xdg / "sidra" / "watch-live"
+    wl_dir.mkdir(parents=True, exist_ok=True)
+    wl_stale = wl_dir / f"w_99999_0{exe_ext}"
+    wl_fresh = wl_dir / f"w_99999_1{exe_ext}"
+    wl_stale.write_bytes(b"W" * 4096)
+    wl_fresh.write_bytes(b"W" * 4096)
+    os.utime(wl_stale, (now_cap - 1200, now_cap - 1200))
+    os.utime(wl_fresh, (now_cap - 5, now_cap - 5))
+
+    # Trigger normal auto-GC during build with SIDRA_CACHE_MAX_MB=1 and default 600s grace:
+    # oldest planted files MUST be evicted down to ~75% (768 KiB) while newest & active build survive!
+    cap_bin.unlink()
+    env_cap_auto = make_xdg_env(
+        cap_home,
+        xdg_cache=cap_xdg,
+        extra={
+            "SIDRA_CACHE_MAX_MB": "1",
+            "SIDRA_CACHE_GC_INTERVAL_SECS": "0",
+            "SIDRA_CACHE_GEN_GRACE_SECS": "600",
+        },
+    )
+    run_cmd([str(sidra_bin), "build", "--dev", "--runtime", str(sidra_rt), "-o", str(cap_bin)], cwd=proj, env=env_cap_auto)
+    assert run_cmd([str(cap_bin)], env=env_cap_auto).stdout.strip() == "42"
+    assert not cap_planted[0].exists() and not cap_planted[1].exists(), (
+        "auto-GC failed to evict oldest recent files when over SIDRA_CACHE_MAX_MB=1!"
+    )
+    assert cap_planted[-1].exists(), "newest planted file should survive 75% watermark target"
+    assert not wl_stale.exists(), "auto-GC should reclaim stale watch-live binary older than 10m"
+    assert wl_fresh.exists(), "auto-GC must preserve fresh watch-live binary"
+
+    # (14b) `SIDRA_CACHE_MAX_MB=0` disables byte cap
+    cap_zero_dir = g_cap / "cgu" / "cc"
+    cap_zero_dir.mkdir(parents=True, exist_ok=True)
+    zero_files = []
+    for idx in range(5):
+        fp = cap_zero_dir / f"cgu_cc000000000000000000000{idx}.o"
+        fp.write_bytes(b"D" * (400 * 1024))
+        zero_files.append(fp)
+    env_cap_zero = make_xdg_env(
+        cap_home,
+        xdg_cache=cap_xdg,
+        extra={"SIDRA_CACHE_MAX_MB": "0", "SIDRA_CACHE_MIN_FREE_GB": "0"},
+    )
+    run_cmd([str(sidra_bin), "cache", "gc"], env=env_cap_zero)
+    for zf in zero_files:
+        assert zf.exists(), f"SIDRA_CACHE_MAX_MB=0 should disable byte-cap eviction, but deleted {zf}"
+
+    # (14c) Deterministic tie-breaking when mtimes are identical (use a clean cache dir)
+    tie_xdg = tmp / "tie_xdg"
+    env_tie = make_xdg_env(cap_home, xdg_cache=tie_xdg, extra={"SIDRA_CACHE_NO_AUTO_GC": "1"})
+    run_cmd([str(sidra_bin), "check"], cwd=proj, env=env_tie)
+    g_tie = next(p for p in (tie_xdg / "sidra" / "build" / "gen").iterdir() if p.is_dir() and GEN_RE.match(p.name))
+    tie_dir = g_tie / "cgu" / "dd"
+    tie_dir.mkdir(parents=True, exist_ok=True)
+    same_ts = int(time.time()) - 5
+    tie_files = []
+    for idx in range(5):
+        fp = tie_dir / f"cgu_dd000000000000000000000{idx}.o"
+        fp.write_bytes(b"T" * (400 * 1024))
+        os.utime(fp, (same_ts, same_ts))
+        tie_files.append(fp)
+    run_cmd(
+        [str(sidra_bin), "cache", "gc", "--max-mb", "1"],
+        env=make_xdg_env(cap_home, xdg_cache=tie_xdg, extra={"SIDRA_CACHE_MIN_FREE_GB": "0"}),
+    )
+    assert not tie_files[0].exists(), "lowest lexical filename should be evicted first on tied mtime"
+    assert tie_files[-1].exists(), "highest lexical filename should survive on tied mtime"
+
+    # (14d) Concurrent auto-GC under `SIDRA_CACHE_MAX_MB=1` with 4 parallel builds
+    conc_cap_xdg = tmp / "conc_cap_xdg"
+    conc_cap_env = make_xdg_env(
+        cap_home,
+        xdg_cache=conc_cap_xdg,
+        extra={"SIDRA_CACHE_MAX_MB": "1", "SIDRA_CACHE_GC_INTERVAL_SECS": "0"},
+    )
+    def cap_worker(wid: int):
+        out_b = tmp / f"conc_cap_bin_{wid}{exe_ext}"
+        run_cmd(
+            [str(sidra_bin), "build", "--dev", "--runtime", str(sidra_rt), "-o", str(out_b)],
+            cwd=proj,
+            env=conc_cap_env,
+        )
+        return run_cmd([str(out_b)], env=conc_cap_env).stdout.strip()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        cap_results = list(pool.map(cap_worker, range(4)))
+    assert cap_results == ["42", "42", "42", "42"], f"concurrent cap build mismatch: {cap_results}"
+
+print("PASS [cache_governance]: XDG resolution, 2-hex sharding, Tier-1 generations/installed protection, Tier-2 lazy-touch/TTL/watch-live, Tier-3 byte-cap/auto-GC/tie-break, O_NOFOLLOW symlinks, strict ownership/FIFO/custom-clean, OS RW lock fail-closed/in-flight safety, overflow checks & concurrency verified")
 PYEOF

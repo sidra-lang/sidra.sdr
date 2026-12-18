@@ -38,6 +38,7 @@ use cache_store.{
     shardedPath, shardedCguObjPath, compilerFingerprintForExe, compilerGenIdForFp,
     genCguDir, genProjDepsDir, genSdrbuildDir, genSdriDir, genSdrmetaDir, sharedNativeDir,
     ensureActiveGen, lazyTouchCacheFile, withBuildCacheReadLock,
+    sidraGlobalCacheDir, sidraBuildCacheDir, cacheMaxBytesDefault,
     printCacheStatus, runCacheGcCli, runCacheCleanCli
 }
 use sys.io.{eprintLn, readStdinAll}
@@ -3941,13 +3942,10 @@ def optFlagForLevel(optLevel: String): String =
     "-O" + optLevel
 
 def defaultGlobalCacheDir(): String =
-    pathJoin(sidraHomeDir(), "cache")
+    sidraGlobalCacheDir()
 
 def defaultBuildCacheDir(): String =
-    match getEnv("SIDRA_CACHE_DIR") {
-        Some(d) if (strLen(d) > 0) -> d,
-        _ -> pathJoin(defaultGlobalCacheDir(), "build"),
-    }
+    sidraBuildCacheDir()
 
 def effectiveCacheDir(cacheDirOpt: Option String): String =
     match cacheDirOpt {
@@ -5757,45 +5755,67 @@ def maybeRemoveDepsForEvictedBin(cacheDir: String, binFull: String): Void = {
     }
 }
 
+def scriptCacheMaxBytes(): Int = {
+    let cap = cacheMaxBytesDefault();
+    if (cap <= 0) 0
+    else {
+        let quarter = cap / 4;
+        if (quarter > 268435456) 268435456 else quarter
+    }
+}
+
 def evictScriptCacheIfNeeded(cacheDir: String, keepPath: String): Void = {
     let maxEntries = scriptCacheMaxEntries();
-    if (maxEntries <= 0) ()
+    let maxBytes = scriptCacheMaxBytes();
+    if (maxEntries <= 0 && maxBytes <= 0) ()
     else match readDir(cacheDir) {
         Err(_) -> (),
         Ok(entries) -> {
             let bins = cell Nil;
             let count = cell 0;
+            let totalBytes = cell 0;
             forEach(entries, nm ->
                 if (strContains(nm, ".tmp.")) {
                     let full = pathJoin(cacheDir, nm);
                     let mt = fileMtimeOrNeg(full);
-                    if (mt > 0 && nowMs() - mt > 86400000) {
+                    if (mt > 0 && nowMs() - mt > 600000) {
                         if (lstatKind(full) == 2) { let _ = removeDirAll(full); () }
                         else { let _ = removeFile(full); () }
                     }
                 } else if (isCachedScriptBinaryName(nm)) {
                     let full = pathJoin(cacheDir, nm);
+                    let sz = match fileSize(full) { Some(n) if (n > 0) -> n, _ -> 0 };
                     bins <- Cons((fileMtimeOrNeg(full), full), @bins);
-                    count <- @count + 1
+                    count <- @count + 1;
+                    totalBytes <- @totalBytes + sz
                 }
             );
             let total = @count;
-            if (total > maxEntries) {
-                let rawKeep = (maxEntries * 3) / 4;
-                let targetKeep = if (rawKeep < 1) 1 else rawKeep;
-                let rem = cell (total - targetKeep);
+            let overCount = maxEntries > 0 && total > maxEntries;
+            let overBytes = maxBytes > 0 && @totalBytes > maxBytes;
+            if (overCount || overBytes) {
+                let targetKeep =
+                    if (maxEntries > 0) {
+                        let rawKeep = (maxEntries * 3) / 4;
+                        if (rawKeep < 1) 1 else rawKeep
+                    } else total;
+                let targetBytes = if (maxBytes > 0) (maxBytes / 4) * 3 else @totalBytes;
+                let remCount = cell (if (overCount) total - targetKeep else 0);
+                let remBytes = cell (if (overBytes) @totalBytes - targetBytes else 0);
                 let _ = all(sortMtimePairs(@bins), (entry: (Int64, String)) -> {
-                    if (@rem <= 0) false
+                    if (@remCount <= 0 && @remBytes <= 0) false
                     else {
                         let (_, full) = entry;
                         if (full != keepPath) {
+                            let sz = match fileSize(full) { Some(n) if (n > 0) -> n, _ -> 0 };
                             let _ = removeFile(full);
                             maybeRemoveDepsForEvictedBin(cacheDir, full);
                             if (hostOs() == "macos" && lstatKind(full + ".dSYM") == 2) {
                                 let _ = removeDirAll(full + ".dSYM");
                                 ()
                             };
-                            rem <- @rem - 1
+                            if (@remCount > 0) remCount <- @remCount - 1;
+                            if (@remBytes > 0) remBytes <- @remBytes - sz
                         };
                         true
                     }
@@ -5825,7 +5845,7 @@ def cmdCache(args: List String): Result Int String = {
         Cons("gc", rest) ->
             runCacheGcCli(rest, globalDir, buildDir, curGenId, homeDir),
         Cons("clean", rest) ->
-            runCacheCleanCli(rest, globalDir, buildDir),
+            runCacheCleanCli(rest, globalDir, buildDir, homeDir),
         Cons(other, _) ->
             Err("unknown cache action '" + other + "' (usage: sidra cache [status | gc [--dry-run|--max-age <dur>|--keep-gens <n>|--max-gb <n>|--max-mb <n>|--keep-legacy|--all] | clean [--scripts|--cgu|--native|--proj|--packages|--all]])"),
     }
@@ -6356,7 +6376,7 @@ def runUncachedScriptFile(
     let llText = compileWithPkgSpecsToIrDebug(
         sdrFile, true, rootSpec, extSpecs, opts.optLibPaths, None, Nil, false, None, opts.optDebug
     )?;
-    let cacheDir = pathJoin(pathJoin(sidraHomeDir(), "cache"), "scripts");
+    let cacheDir = pathJoin(defaultGlobalCacheDir(), "scripts");
     mkdirAll(cacheDir)?;
     let tmpBin = pathJoin(cacheDir, "run_" + intToStr(currentPid()) + hostExeExt());
     emitNativeExecutableFromIrDebug(llText, tmpBin, scriptTc, opts.optRuntime, opts.optDebug, optFlag)?;
@@ -6377,7 +6397,7 @@ def c_macho_uuid_match(binPath: String, dwarfPath: String): Int = i32ToInt(c_raw
 def gWatchBinSeq: Cell Int = cell 0
 
 def nextWatchLiveBinPath(): Result String String = {
-    let liveDir = pathJoin(pathJoin(sidraHomeDir(), "cache"), "watch-live");
+    let liveDir = pathJoin(defaultGlobalCacheDir(), "watch-live");
     mkdirAll(liveDir)?;
     let seq = @gWatchBinSeq;
     gWatchBinSeq <- seq + 1;
@@ -6481,7 +6501,7 @@ def prepareScriptCache(
 ): Result ScriptCachePrep String = {
     let rtArchive = resolveRuntimeArchive(opts.optRuntime)?;
     let (rootSpec, extSpecs, scriptTc, envFp) = resolveScriptEnv(searchDir, extraSrcDirOpt, opts)?;
-    let cacheDir = pathJoin(pathJoin(sidraHomeDir(), "cache"), "scripts");
+    let cacheDir = pathJoin(defaultGlobalCacheDir(), "scripts");
     mkdirAll(cacheDir)?;
     let canCache = !opts.optNoCache && envFpIsCacheable(envFp);
     let effGcVerify = effectiveGcVerifyFlag(opts.optGcVerify, opts.optDebug, optLevel);
@@ -6782,7 +6802,7 @@ def printUsage(): Void = {
     printLn("  sidra bench [file|filter]     Run microbenchmarks (--iters N --warmup N --rounds N --filter <pat> --json)");
     printLn("  sidra doc [module|file]       Inspect API signatures or generate static HTML/JSON docs (--html, --out <dir>, --json, --all)");
     printLn("  sidra fmt [options] [paths..] Format .sdr files in-place (--check, --write, --stdout)");
-    printLn("  sidra cache [status|gc|clean] Inspect, garbage-collect (--dry-run|--max-age|--keep-gens|--all), or clean ~/.sidra/cache");
+    printLn("  sidra cache [status|gc|clean] Inspect, garbage-collect (--dry-run|--max-age|--keep-gens|--max-mb|--all), or clean Sidra cache ($XDG_CACHE_HOME/sidra or ~/.cache/sidra)");
     printLn("  sidra guide                   Print compact Sidra language & pitfall guide for Agents");
     printLn("  sidra lsp                     Start JSON-RPC Language Server over stdio");
     printLn("");
