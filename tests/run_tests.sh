@@ -1,6 +1,7 @@
 #!/bin/sh
 # End-to-end test suite for the self-hosted Sidra compiler (`sidra.sdr`)
 set -eu
+unset XDG_CACHE_HOME
 
 if [ -n "${SIDRA_TEST_SHARD:-}" ] || { [ "${SIDRA_TEST_JOBS:-}" != "1" ] && [ "${SIDRA_TEST_SERIAL:-0}" != "1" ]; }; then
     _PY="${PYTHON:-}"
@@ -3058,26 +3059,30 @@ if printf '%s' "$OUT_NOPROJ_REPL" | grep -Fq 'from-proj+from-dep' || ! printf '%
     exit 1
 fi
 
-# 32g: Script cache eviction (`SIDRA_SCRIPT_CACHE_MAX`) & buffered I/O
+# 32g: Script cache eviction (`SIDRA_SCRIPT_CACHE_MAX`) & XDG default cache path
 EVICT_HOME="$TMP_DIR/evict_home"
 mkdir -p "$EVICT_HOME/.sidra/cache/p/fake_pkg"
 printf 'keep' > "$EVICT_HOME/.sidra/cache/p/fake_pkg/marker.txt"
 for k in 1 2 3 4 5 6; do
-    HOME="$EVICT_HOME" SIDRA_SCRIPT_CACHE_MAX=4 "$SIDRA_BIN" eval --no-project --dev --native --runtime "$SIDRA_RUNTIME" "printLn(\"k$k\")" >/dev/null
+    HOME="$EVICT_HOME" XDG_CACHE_HOME="" SIDRA_SCRIPT_CACHE_MAX=4 "$SIDRA_BIN" eval --no-project --dev --native --runtime "$SIDRA_RUNTIME" "printLn(\"k$k\")" >/dev/null
 done
-EVICT_CNT=$(find "$EVICT_HOME/.sidra/cache/scripts" -maxdepth 1 -type f -name 'e_*' ! -name '*.deps' | wc -l | tr -d ' ')
+if [ -d "$EVICT_HOME/.sidra/cache/scripts" ]; then
+    echo "FAIL [script_cache_xdg_default]: expected no writes to deprecated ~/.sidra/cache/scripts" >&2
+    exit 1
+fi
+EVICT_CNT=$(find "$EVICT_HOME/.cache/sidra/scripts" -maxdepth 1 -type f -name 'e_*' ! -name '*.deps' | wc -l | tr -d ' ')
 if [ "$EVICT_CNT" -gt 4 ]; then
     echo "FAIL [script_cache_evict]: expected <= 4 cached binaries under SIDRA_SCRIPT_CACHE_MAX=4, got $EVICT_CNT" >&2
     exit 1
 fi
-CACHE_ST="$(HOME="$EVICT_HOME" "$SIDRA_BIN" cache status)"
+CACHE_ST="$(HOME="$EVICT_HOME" XDG_CACHE_HOME="" "$SIDRA_BIN" cache status)"
 if ! printf '%s' "$CACHE_ST" | grep -q 'scripts:'; then
     echo "FAIL [cache_status]: expected scripts summary, got: $CACHE_ST" >&2
     exit 1
 fi
-HOME="$EVICT_HOME" "$SIDRA_BIN" cache clean >/dev/null
-if [ -d "$EVICT_HOME/.sidra/cache/scripts" ] || [ ! -f "$EVICT_HOME/.sidra/cache/p/fake_pkg/marker.txt" ]; then
-    echo "FAIL [cache_clean]: expected scripts/ removed and cache/p/ preserved" >&2
+HOME="$EVICT_HOME" XDG_CACHE_HOME="" "$SIDRA_BIN" cache clean >/dev/null
+if [ -d "$EVICT_HOME/.cache/sidra/scripts" ] || [ ! -f "$EVICT_HOME/.sidra/cache/p/fake_pkg/marker.txt" ]; then
+    echo "FAIL [cache_clean]: expected scripts/ removed and ~/.sidra/cache/p/ preserved" >&2
     exit 1
 fi
 
