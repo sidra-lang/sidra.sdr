@@ -2778,6 +2778,23 @@ pub def (Send a) => needSend(x: a): Int = 1
     + "def main(): Void = { let _ = warm1() + warm2() + failBad(); () }\n"
 )
 
+# An independent global-free dispatch must not mask a second instance
+# that acquires a global requirement, regardless of declaration order.
+mixed_header = """use std.conc.{spawn, await}
+use std.control.foldl
+use std.vec.vecNew
+concept Inspect a { def inspect(x: a): Int }
+data Token { Token }
+"""
+mixed_client = """def client(): Int =
+    await(spawn(() -> foldl(vecNew(), inspect(Token), (n, item: Int) -> n + item)))
+"""
+for label, body in (("ok", "7\n"), ("bad", "@g\ndef g = cell 1\n")):
+    impl = "instance Inspect Token { def inspect(_) = late() }\ndef late(): Int = " + body
+    for idx, defs in enumerate((mixed_client + impl, impl + mixed_client)):
+        (d / f"mixed_{label}_{idx}.sdr").write_text(
+            mixed_header + defs + "def main(): Int = client() - 7\n")
+
 # (4) Deep 16-level diamond DAG + mutually recursive ADT + `let`-forward + `recheckForwardCapCallers`
 #     with swapped field & def declaration orders.
 dag_hdr = """use std.option.{Option, Some, None}
@@ -2804,7 +2821,7 @@ dag_main = "def main(): Void = { let _ = fwdUnann(1); () }\n"
 PY
 
 python3 - "$SIDRA_BIN" "$SIDRA_RUNTIME" "$TMP_DIR" << 'PY'
-import os, subprocess, sys, time
+import os, re, subprocess, sys, time
 from pathlib import Path
 
 bin_path, rt_path, d = sys.argv[1], sys.argv[2], Path(sys.argv[3])
@@ -2812,8 +2829,28 @@ bin_path, rt_path, d = sys.argv[1], sys.argv[2], Path(sys.argv[3])
 for jobs in ("1", "4"):
     env = dict(os.environ, SIDRA_JOBS=jobs)
 
+    # A global-free Foldable implementation may refine its own signature.
+    # Growing its independent caller set must not grow the Pass 7 replay set.
+    def fold_rechecks(n):
+        f = d / f"fold_rechecks_{n}.sdr"
+        f.write_text("use std.control.foldl\nuse std.vec.{Vec, vecNew}\n"
+                     + "".join(f"def f{i}(xs: Vec Int): Int = foldl(xs, {i}, (a, x) -> a + x)\n"
+                               for i in range(n))
+                     + "def main(): Int = f0(vecNew())\n")
+        r = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(f)],
+                           capture_output=True, text=True, env=dict(env, SIDRA_TIME_PHASES="1"), timeout=15)
+        count = re.search(r"\bcleanUpd=(\d+)", r.stderr)
+        if r.returncode or not count:
+            sys.exit(f"FAIL [fold_rechecks n={n} jobs={jobs}]: {r.stderr}")
+        return int(count[1])
+
+    small, large = fold_rechecks(1), fold_rechecks(128)
+    if large != small:
+        sys.exit(f"FAIL [fold_rechecks jobs={jobs}]: cleanUpd grew from {small} to {large}")
+    print(f"PASS [fold_rechecks jobs={jobs}]: cleanUpd={small} for 1 and 128 callers")
+
     # (1a) Matched-local-instance positive order parity (check + -e)
-    for name in ("w2b1_matched_ok_ord0", "w2b1_matched_ok_ord1"):
+    for name in ("w2b1_matched_ok_ord0", "w2b1_matched_ok_ord1", "mixed_ok_0", "mixed_ok_1"):
         f = d / f"{name}.sdr"
         r_chk = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(f)],
                                capture_output=True, text=True, env=env, timeout=10)
@@ -2827,17 +2864,17 @@ for jobs in ("1", "4"):
             sys.exit(1)
 
     # (1b) Matched-local-instance forward non-Send capture rejection in BOTH orders (check + -e)
-    for name in ("w2b1_matched_bad_ord0", "w2b1_matched_bad_ord1"):
+    for name in ("w2b1_matched_bad_ord0", "w2b1_matched_bad_ord1", "mixed_bad_0", "mixed_bad_1"):
         f = d / f"{name}.sdr"
         r_chk = subprocess.run([bin_path, "check", "--no-project", "--no-cache", str(f)],
                                capture_output=True, text=True, env=env, timeout=10)
-        if r_chk.returncode == 0:
-            print(f"FAIL [{name} check jobs={jobs}]: expected Send error, got OK", file=sys.stderr)
+        if r_chk.returncode == 0 or "Send" not in r_chk.stderr:
+            print(f"FAIL [{name} check jobs={jobs}]: expected Send error, got {r_chk.stderr}", file=sys.stderr)
             sys.exit(1)
         r_ir = subprocess.run([bin_path, "--no-project", "--no-cache", "-e", "-o", str(d / f"{name}_j{jobs}.ll"), str(f)],
                               capture_output=True, text=True, env=env, timeout=10)
-        if r_ir.returncode == 0:
-            print(f"FAIL [{name} -e jobs={jobs}]: expected Send error, got OK", file=sys.stderr)
+        if r_ir.returncode == 0 or "Send" not in r_ir.stderr:
+            print(f"FAIL [{name} -e jobs={jobs}]: expected Send error, got {r_ir.stderr}", file=sys.stderr)
             sys.exit(1)
 
     # (2) Explicit negative instances (!Pod Void, !Send BadWrap) rejected after warm ground hits
