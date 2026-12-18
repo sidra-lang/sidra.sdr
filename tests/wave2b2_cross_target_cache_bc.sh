@@ -303,14 +303,21 @@ BIN_J4="$TMP_DIR/w2b2_j4$EXE_EXT"
 (cd "$APP" && SIDRA_JOBS=1 SIDRA_CACHE_DIR="$OBJ_CACHE_1" "$SIDRA_BIN" build --release --runtime "$SIDRA_RUNTIME" -o "$BIN_J1")
 (cd "$APP" && SIDRA_JOBS=4 SIDRA_CACHE_DIR="$OBJ_CACHE_4" "$SIDRA_BIN" build --release --runtime "$SIDRA_RUNTIME" -o "$BIN_J4")
 assert_eq "w2b2_jobs1_vs_jobs4_run" "$("$BIN_J1")" "$("$BIN_J4")"
-"$PYTHON" - "$OBJ_CACHE_1" "$OBJ_CACHE_4" << 'PYEOF'
+"$PYTHON" - "$OBJ_CACHE_1" "$OBJ_CACHE_4" "${IS_WIN:-0}" << 'PYEOF'
 import glob, hashlib, os, sys
 
-c1, c4 = sys.argv[1:3]
-m1 = {os.path.basename(p): hashlib.sha256(open(p, "rb").read()).hexdigest() for p in glob.glob(c1 + "/**/cgu_*.o", recursive=True)}
-m4 = {os.path.basename(p): hashlib.sha256(open(p, "rb").read()).hexdigest() for p in glob.glob(c4 + "/**/cgu_*.o", recursive=True)}
+c1, c4, is_win = sys.argv[1:4]
+def obj_hash(path):
+    data = open(path, "rb").read()
+    # Windows COFF embeds a 4-byte TimeDateStamp at header offset 4..8.
+    if is_win == "1" and len(data) >= 8:
+        data = data[:4] + b"\x00\x00\x00\x00" + data[8:]
+    return hashlib.sha256(data).hexdigest()
+
+m1 = {os.path.basename(p): obj_hash(p) for p in glob.glob(c1 + "/**/cgu_*.o", recursive=True)}
+m4 = {os.path.basename(p): obj_hash(p) for p in glob.glob(c4 + "/**/cgu_*.o", recursive=True)}
 assert len(m1) > 1, f"expected multi-CGU cached .o files (>1), got {len(m1)}"
-assert m1 == m4, f"SIDRA_JOBS=1 vs SIDRA_JOBS=4 CGU .o mismatch: {len(m1)} vs {len(m4)}"
+assert m1 == m4, f"SIDRA_JOBS=1 vs SIDRA_JOBS=4 CGU .o mismatch: {sorted(m1.items())} vs {sorted(m4.items())}"
 PYEOF
 echo "PASS [w2b2_parallel_cgu_determinism]: SIDRA_JOBS=1 vs SIDRA_JOBS=4 multi-CGU .o byte-identical & single .bc clang-valid"
 PASS=$((PASS + 1))
