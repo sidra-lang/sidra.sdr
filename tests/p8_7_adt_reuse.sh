@@ -579,7 +579,7 @@ for fname in ["rebuildParam", "flipMismatchedVariant", "testSnapCapturedInClosur
 m_col = re.search(r'(define [^\n]*@"?[^"\s(]*testInlineCloneCollisionOnce[^"\s(]*"?\([^\n]*\{.*?\n\})', ir, re.S)
 assert m_col, "testInlineCloneCollisionOnce not found in IR"
 col_ir = m_col.group(1)
-m_br = re.search(r'icmp eq i64 %arg0, 0\s+br i1 %\w+, label %(\S+), label %(\S+)', col_ir)
+m_br = re.search(r'icmp eq i64 %arg0, 0\s+br i1 %\w+,\s*label\s*%([\w.]+),\s*label\s*%([\w.]+)', col_ir)
 assert m_br, f"expected flag == 0 branch in testInlineCloneCollisionOnce:\n{col_ir}"
 live_lbl = m_br.group(2)
 m_live = re.search(r'\n' + re.escape(live_lbl) + r':\n(.*?)(?:\n[A-Za-z0-9_.-]+:|\n\})', col_ir, re.S)
