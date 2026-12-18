@@ -245,7 +245,7 @@ assert re.search(r'^define available_externally hidden fastcc\b', ir, re.M), "ex
 # (b) Bounded-DAG entry safepoint elision active in multi-CGU (dagAlloc_0 allocates Cell + calls helper_0, bounded DAG -> ZERO gc_safepoint_slow!)
 m_dag = re.search(r'^define hidden fastcc[^\n]*@"?__sdr_fn_m0\.dagAlloc_0"?\([^\n]*\{(.*?)^\}', ir, re.M | re.S)
 assert m_dag, f"missing m0.dagAlloc_0 in multi-CGU IR; defs={re.findall(r'^define [^\n]*', ir, re.M)[:20]}"
-assert "@gc_safepoint_slow()" not in m_dag.group(1), f"bounded-DAG m0.dagAlloc_0 should elide entry safepoint in multi-CGU:\n{m_dag.group(1)}"
+assert "@gc_safepoint_slow()" not in m_dag.group(1) and "@.poll(" not in m_dag.group(1), f"bounded-DAG m0.dagAlloc_0 should elide entry safepoint in multi-CGU:\n{m_dag.group(1)}"
 
 # (c) GEP inbounds emitted
 assert "getelementptr inbounds " in ir, "expected getelementptr inbounds in multi-CGU IR"
