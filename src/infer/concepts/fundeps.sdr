@@ -1,0 +1,367 @@
+// Given Closure & Functional Dependencies (`infer.concepts.fundeps`): superclass closure, FunDep improvement & instance lookup
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok}
+use std.list.{listRev, listAppend, listMap}
+use std.control.{forEach, any, all, findMap, tryForEach}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapLen}
+use ast.{
+    Span, emptySpan, Type, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, isModeVarName, freshSlotIsMode,
+    isOpaqueCapName, ftvOrdered, listContainsStr, forEachZip, tryZipForEach, typesEqual, typeListsEqual,
+    ConstraintSpec, FunDep
+}
+use infer.unify.{
+    InstanceInfo, TySubst, tySubstNew, substLen, InferCtx, ConceptSpecInfo, FrozenInstanceInfo,
+    ctxGetConceptSpec, ctxConceptCount, ctxFrozenInstancesForConcept, instancesForConcept,
+    recordConceptQuery, freshModeVar, applyExplicitSubst, applyExplicitSubstList, zonkType, zonkTypeList,
+    unifyTypes, buildPairMap
+}
+use infer.concepts.types.{
+    canMatchInstancePatList, matchInstancePatList, constraintListContains, hasNonVarInList,
+    selectTypesByNames, nthTypeOpt, instMatchKey, typesEqualModModeVars
+}
+use infer.concepts.ftv.hasNonModeTypeVar
+
+pub def expandGivenClosure(ctx: InferCtx, given: List ConstraintSpec): List ConstraintSpec =
+    match given {
+        Nil -> Nil,
+        _ -> {
+            let resultRev = cell Nil;
+            let queue = cell (listMap(given, (c: ConstraintSpec) -> (c, 0)));
+            let maxSuperDepth = ctxConceptCount(ctx) + 1;
+            while (match @queue { Nil -> false, _ -> true }) {
+                match @queue {
+                    Cons((c, superDepth), rest) -> {
+                        queue <- rest;
+                        if (!constraintListContains(@resultRev, c.conceptName, c.typeArgs)) {
+                            resultRev <- Cons(c, @resultRev);
+                            if (superDepth < maxSuperDepth) {
+                                match ctxGetConceptSpec(ctx, c.conceptName) {
+                                    Some(cinfo) -> match cinfo.csiSuperclasses {
+                                        Nil -> (),
+                                        scs -> {
+                                            let sub = buildPairMap(cinfo.csiTypeParams, c.typeArgs);
+                                            let nextDepth = superDepth + 1;
+                                            let supCs = listMap(scs, (sc: ConstraintSpec) -> (
+                                                ConstraintSpec {
+                                                    conceptName: sc.conceptName,
+                                                    typeArgs: applyExplicitSubstList(sc.typeArgs, sub),
+                                                },
+                                                nextDepth
+                                            ));
+                                            queue <- listAppend(@queue, supCs)
+                                        },
+                                    },
+                                    None -> (),
+                                }
+                            }
+                        }
+                    },
+                    Nil -> (),
+                }
+            };
+            listRev(@resultRev)
+        },
+    }
+
+pub def constraintListContainsEq(ctx: InferCtx, closure: List ConstraintSpec, cname: String, args: List Type): Bool = {
+    let zArgs = zonkTypeList(ctx.subst, args);
+    if (any(closure, (c: ConstraintSpec) ->
+        c.conceptName == cname && typeListsEqual(zonkTypeList(ctx.subst, c.typeArgs), zArgs)
+    )) true
+    else match closure {
+        Cons(_, Cons(_, _)) -> {
+            let eqSub = buildGivenFunDepEqSubstFromClosure(ctx, closure);
+            let normArgs = zonkTypeList(eqSub, zArgs);
+            any(closure, (c: ConstraintSpec) ->
+                c.conceptName == cname && typeListsEqual(zonkTypeList(eqSub, zonkTypeList(ctx.subst, c.typeArgs)), normArgs)
+            )
+        },
+        _ -> false,
+    }
+}
+
+pub def buildGivenFunDepEqSubstFromClosure(ctx: InferCtx, givenClosure: List ConstraintSpec): TySubst = {
+    let eqSub: TySubst = tySubstNew();
+    let changed = cell true;
+    while (@changed) {
+        let prevLen = substLen(eqSub);
+        forEach(givenClosure, (g1: ConstraintSpec) ->
+            forEach(ctxGetConceptSpec(ctx, g1.conceptName), (cinfo: ConceptSpecInfo) ->
+                forEach(cinfo.csiFundeps, (fd: FunDep) ->
+                    forEach(givenClosure, (g2: ConstraintSpec) ->
+                        if (g2.conceptName == g1.conceptName) {
+                            let l1 = zonkTypeList(eqSub, selectTypesByNames(cinfo.csiTypeParams, fd.fdLhs, g1.typeArgs));
+                            let l2 = zonkTypeList(eqSub, selectTypesByNames(cinfo.csiTypeParams, fd.fdLhs, g2.typeArgs));
+                            if (typeListsEqual(l1, l2)) {
+                                let r1 = selectTypesByNames(cinfo.csiTypeParams, fd.fdRhs, g1.typeArgs);
+                                let r2 = selectTypesByNames(cinfo.csiTypeParams, fd.fdRhs, g2.typeArgs);
+                                forEachZip(r1, r2, (t1, t2) -> {
+                                    let z1 = zonkType(eqSub, t1);
+                                    let z2 = zonkType(eqSub, t2);
+                                    if (!typesEqual(z1, z2)) {
+                                        let _ = unifyTypes(eqSub, z1, z2, emptySpan());
+                                        ()
+                                    }
+                                })
+                            }
+                        }
+                    )
+                )
+            )
+        );
+        changed <- substLen(eqSub) > prevLen
+    };
+    eqSub
+}
+
+pub def buildGivenFunDepEqSubst(ctx: InferCtx, givenCs: List ConstraintSpec): TySubst =
+    buildGivenFunDepEqSubstFromClosure(ctx, expandGivenClosure(ctx, givenCs))
+
+def buildFunDepQueryArgs(typeParams: List String, lhsFields: List String, wLhs: List Type): List Type = {
+    let lhsMap: Map String Type = mapNew();
+    forEachZip(lhsFields, wLhs, (f, t) -> mapInsert(lhsMap, f, t));
+    listMap(typeParams, tp -> match mapGet(lhsMap, tp) {
+        Some(t) -> t,
+        None -> TyVar("$wild"),
+    })
+}
+
+def collectFunDepMatchingInsts(
+    ctx: InferCtx,
+    cname: String,
+    typeParams: List String,
+    lhsFields: List String,
+    wLhs: List Type
+): List (List Type, Map String Type) = {
+    match @ctx.queryLogRev {
+        Some(_) -> recordConceptQuery(ctx, 2, cname, buildFunDepQueryArgs(typeParams, lhsFields, wLhs)),
+        None -> (),
+    };
+    let matchesRev = cell Nil;
+    let tryInst = (targetTypes: List Type) -> {
+        let iLhs = selectTypesByNames(typeParams, lhsFields, targetTypes);
+        if (canMatchInstancePatList(iLhs, wLhs)) {
+            let sub: Map String Type = mapNew();
+            if (matchInstancePatList(iLhs, wLhs, sub)) {
+                matchesRev <- Cons((targetTypes, sub), @matchesRev)
+            }
+        }
+    };
+    match ctx.frozenCtx {
+        Some(_) -> forEach(ctxFrozenInstancesForConcept(ctx, cname), (fi: FrozenInstanceInfo) -> tryInst(fi.fiiTargetTypes)),
+        None -> forEach(instancesForConcept(ctx, cname), (inst: InstanceInfo) -> tryInst(inst.targetTypes)),
+    };
+    @matchesRev
+}
+
+pub def findMatchedConceptInst(
+    ctx: InferCtx,
+    cname: String,
+    zArgs: List Type
+): Option (Bool, List ConstraintSpec, List Type, Map String Type, List String, List (String, Type)) = {
+    match @ctx.queryLogRev {
+        Some(_) -> recordConceptQuery(ctx, 0, cname, zArgs),
+        None -> (),
+    };
+    let tryInst = (
+        isNeg: Bool,
+        cs: List ConstraintSpec,
+        targetTypes: List Type,
+        gdeps: List String,
+        extraCaps: List (String, Type),
+        hasLocalImpl: Bool
+    ) ->
+        if (canMatchInstancePatList(targetTypes, zArgs)) {
+            let sub: Map String Type = mapNew();
+            if (matchInstancePatList(targetTypes, zArgs, sub)) {
+                if (hasLocalImpl) {
+                    ctx.matchedLocalInstSeq <- @ctx.matchedLocalInstSeq + 1;
+                    let ik = instMatchKey(cname, targetTypes);
+                    if (!listContainsStr(@ctx.curDefMatchedInsts, ik)) {
+                        ctx.curDefMatchedInsts <- Cons(ik, @ctx.curDefMatchedInsts)
+                    }
+                };
+                Some((isNeg, cs, targetTypes, sub, gdeps, extraCaps))
+            } else None
+        } else None;
+    match ctx.frozenCtx {
+        Some(_) -> findMap(ctxFrozenInstancesForConcept(ctx, cname), (fi: FrozenInstanceInfo) ->
+            tryInst(fi.fiiIsNegative, fi.fiiConstraints, fi.fiiTargetTypes, fi.fiiGlobalDeps, fi.fiiExtraGlobalCaps, fi.fiiHasLocalImpl)
+        ),
+        None -> findMap(instancesForConcept(ctx, cname), (inst: InstanceInfo) ->
+            tryInst(inst.isNegative, inst.constraints, inst.targetTypes, inst.instGlobalDeps, inst.instExtraGlobalCaps, inst.instHasLocalImpl)
+        ),
+    }
+}
+
+pub def anyConceptInstMatchesLhs(
+    ctx: InferCtx,
+    cname: String,
+    typeParams: List String,
+    lhsFields: List String,
+    wLhs: List Type
+): Bool = {
+    match @ctx.queryLogRev {
+        Some(_) -> recordConceptQuery(ctx, 2, cname, buildFunDepQueryArgs(typeParams, lhsFields, wLhs)),
+        None -> (),
+    };
+    let tryInst = (targetTypes: List Type) -> {
+        let iLhs = selectTypesByNames(typeParams, lhsFields, targetTypes);
+        if (canMatchInstancePatList(iLhs, wLhs)) {
+            let sub: Map String Type = mapNew();
+            matchInstancePatList(iLhs, wLhs, sub)
+        } else false
+    };
+    match ctx.frozenCtx {
+        Some(_) -> any(ctxFrozenInstancesForConcept(ctx, cname), (fi: FrozenInstanceInfo) -> tryInst(fi.fiiTargetTypes)),
+        None -> any(instancesForConcept(ctx, cname), (inst: InstanceInfo) -> tryInst(inst.targetTypes)),
+    }
+}
+
+pub def applyFunDeps(
+    ctx: InferCtx,
+    cname: String,
+    zArgs0: List Type,
+    givenClosure: List ConstraintSpec,
+    sp: Span
+): Result (List Type) String = match ctxGetConceptSpec(ctx, cname) {
+    None -> Ok(zArgs0),
+    Some(cinfo) -> match cinfo.csiFundeps {
+        Nil -> Ok(zArgs0),
+        fds -> {
+            let eqSubOpt = match givenClosure {
+                Cons(_, Cons(_, _)) -> Some(buildGivenFunDepEqSubstFromClosure(ctx, givenClosure)),
+                _ -> None,
+            };
+            let curArgs = cell zArgs0;
+            let changed = cell true;
+            while (@changed) {
+                let prevSubLen = substLen(ctx.subst);
+                tryForEach(fds, (fd: FunDep) -> {
+                    let zArgs = zonkTypeList(ctx.subst, @curArgs);
+                    let wLhs = selectTypesByNames(cinfo.csiTypeParams, fd.fdLhs, zArgs);
+                    let wRhs = selectTypesByNames(cinfo.csiTypeParams, fd.fdRhs, zArgs);
+
+                    // Step A: improve from given constraints (including superclasses and given FunDep equalities)
+                    tryForEach(givenClosure, (g: ConstraintSpec) ->
+                        if (g.conceptName == cname) {
+                            let gLhs = selectTypesByNames(cinfo.csiTypeParams, fd.fdLhs, g.typeArgs);
+                            let lhsMatches = typeListsEqual(wLhs, gLhs) || match eqSubOpt {
+                                Some(eqSub) -> typeListsEqual(zonkTypeList(eqSub, wLhs), zonkTypeList(eqSub, gLhs)),
+                                None -> false,
+                            };
+                            if (lhsMatches) {
+                                let gRhs = selectTypesByNames(cinfo.csiTypeParams, fd.fdRhs, g.typeArgs);
+                                tryZipForEach(wRhs, gRhs, (wr, gr) -> {
+                                    let z1 = zonkType(ctx.subst, wr);
+                                    let z2 = zonkType(ctx.subst, gr);
+                                    if (!typesEqual(z1, z2)) {
+                                        unifyTypes(ctx.subst, z1, z2, sp)
+                                    } else Ok(())
+                                })
+                            } else Ok(())
+                        } else Ok(())
+                    )?;
+
+                    // Step B: improve from matching instances on LHS when LHS has concrete structure
+                    // and no given constraint already governs this LHS (prevents clashing with given skolems).
+                    // If multiple instances match on LHS (e.g. `Pick A Int Bool` and `Pick B Int Bool` under `k -> v`),
+                    // propagate any RHS position where all matching instances unanimously agree on the same ground type.
+                    let zArgs2 = zonkTypeList(ctx.subst, @curArgs);
+                    let wLhs2 = selectTypesByNames(cinfo.csiTypeParams, fd.fdLhs, zArgs2);
+                    let givenCoversLhs = any(givenClosure, (g: ConstraintSpec) ->
+                        if (g.conceptName == cname) {
+                            let gLhs = selectTypesByNames(cinfo.csiTypeParams, fd.fdLhs, g.typeArgs);
+                            typeListsEqual(wLhs2, gLhs) || match eqSubOpt {
+                                Some(eqSub) -> typeListsEqual(zonkTypeList(eqSub, wLhs2), zonkTypeList(eqSub, gLhs)),
+                                None -> false,
+                            }
+                        } else false
+                    );
+                    let stepBRes = if (hasNonVarInList(wLhs2) && !givenCoversLhs) {
+                        match collectFunDepMatchingInsts(ctx, cname, cinfo.csiTypeParams, fd.fdLhs, wLhs2) {
+                            Cons((firstTargetTypes, firstSub), restMatches) -> {
+                                let wRhs2 = selectTypesByNames(cinfo.csiTypeParams, fd.fdRhs, zArgs2);
+                                let firstIRhs = selectTypesByNames(cinfo.csiTypeParams, fd.fdRhs, firstTargetTypes);
+                                let rhsIdx = cell 0;
+                                tryZipForEach(wRhs2, firstIRhs, (wr, ir) -> {
+                                    let idx = @rhsIdx;
+                                    rhsIdx <- idx + 1;
+                                    let expIr = applyExplicitSubst(ir, firstSub);
+                                    if (!hasNonModeTypeVar(ftvOrdered(expIr))) {
+                                        let allAgree = all(restMatches, entry -> {
+                                            let (mTargetTypes, mSub) = entry;
+                                            let mIRhs = selectTypesByNames(cinfo.csiTypeParams, fd.fdRhs, mTargetTypes);
+                                            match nthTypeOpt(mIRhs, idx) {
+                                                Some(mir) -> {
+                                                    let mExp = applyExplicitSubst(mir, mSub);
+                                                    !hasNonModeTypeVar(ftvOrdered(mExp)) && typesEqualModModeVars(expIr, mExp)
+                                                },
+                                                None -> false,
+                                            }
+                                        });
+                                        if (allAgree) {
+                                            let z1 = zonkType(ctx.subst, wr);
+                                            if (!typesEqualModModeVars(z1, expIr)) {
+                                                let mSub: Map String Type = mapNew();
+                                                forEach(ftvOrdered(ir), mv ->
+                                                    if (isModeVarName(mv) && !mapContains(firstSub, mv)) {
+                                                        mapInsert(mSub, mv, freshModeVar(ctx))
+                                                    }
+                                                );
+                                                let freshExpIr = if (mapLen(mSub) == 0) expIr else applyExplicitSubst(expIr, mSub);
+                                                unifyTypes(ctx.subst, z1, freshExpIr, sp)
+                                            } else Ok(())
+                                        } else Ok(())
+                                    } else Ok(())
+                                })
+                            },
+                            Nil -> Ok(()),
+                        }
+                    } else Ok(());
+                    stepBRes?;
+
+                    curArgs <- zonkTypeList(ctx.subst, @curArgs);
+                    Ok(())
+                })?;
+                changed <- substLen(ctx.subst) > prevSubLen
+            };
+            Ok(zonkTypeList(ctx.subst, @curArgs))
+        },
+    },
+}
+
+def bindMatchedModes(subst: TySubst, pat: Type, conc: Type, sp: Span): Result Void String = {
+    let zp = zonkType(subst, pat);
+    let zc = zonkType(subst, conc);
+    match (zp, zc) {
+        (TyCon(cn), TyVar(mv)) if (isOpaqueCapName(cn) && isModeVarName(mv)) ->
+            unifyTypes(subst, TyVar(mv), TyCon(cn), sp),
+        (TyCon(cn), TyFresh(slot)) if (isOpaqueCapName(cn) && freshSlotIsMode(slot)) ->
+            unifyTypes(subst, TyFresh(slot), TyCon(cn), sp),
+        (TyComp(b1, a1), TyComp(b2, a2)) -> {
+            bindMatchedModes(subst, b1, b2, sp)?;
+            bindMatchedModes(subst, a1, a2, sp)
+        },
+        (TyTuple(es1), TyTuple(es2)) -> bindMatchedModesList(subst, es1, es2, sp),
+        (TyArr(m1, _, ps1, r1), TyArr(m2, _, ps2, r2)) -> {
+            bindMatchedModes(subst, m1, m2, sp)?;
+            bindMatchedModesList(subst, ps1, ps2, sp)?;
+            bindMatchedModes(subst, r1, r2, sp)
+        },
+        _ -> Ok(()),
+    }
+}
+
+pub def bindMatchedModesList(subst: TySubst, pats: List Type, concs: List Type, sp: Span): Result Void String = match (pats, concs) {
+    (Cons(p, pr), Cons(c, cr)) -> {
+        bindMatchedModes(subst, p, c, sp)?;
+        bindMatchedModesList(subst, pr, cr, sp)
+    },
+    _ -> Ok(()),
+}
+
+// ============================================================================
+// Unified `auto concept` & `$builtin.Cap(c, T)` Solver
+// ============================================================================

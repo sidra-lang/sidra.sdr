@@ -208,7 +208,8 @@ def check_no_extern_in_std(errors: list[str]) -> None:
 
 
 def check_no_raw_byte_errors(errors: list[str]) -> None:
-    for rel in ("src/lexer.sdr", "src/parser.sdr", "src/infer.sdr", "src/infer/unify.sdr", "src/infer/concepts.sdr"):
+    concepts_parts = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "src/infer/concepts").glob("*.sdr"))
+    for rel in ("src/lexer.sdr", "src/parser.sdr", "src/infer.sdr", "src/infer/unify.sdr", "src/infer/concepts.sdr", *concepts_parts):
         text = (ROOT / rel).read_text(encoding="utf-8")
         for lineno, line in enumerate(text.splitlines(), 1):
             if "at byte " in line and not line.lstrip().startswith("//"):

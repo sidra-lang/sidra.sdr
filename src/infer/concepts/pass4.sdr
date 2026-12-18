@@ -1,0 +1,411 @@
+// Pass 4: Instance Declarations (`infer.concepts.pass4`)
+
+use std.option.{Option, Some, None, mapOption}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev, listLen, listMap}
+use std.control.{forEach, foldl, findMap, tryForEach}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.str.{intToStr, strJoin}
+use ast.{
+    Span, VisPublic, Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyComp, tyEffEmpty, isModeVarName,
+    freshSlotIsMode, materializeFreshVarsInType, materializeFreshVarsInConstraints, composeTypes,
+    ftvOrdered, addUniqueStr, tryZipForEach, prettySymbolName, typeListsEqual, ConstraintSpec, FunDep,
+    Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot, schemeBody, VarDecl, Form, ExVar, ExApply,
+    ExAbs, ExLet, MethodImpl, ItForm, ItInstance, Def, mapChildren
+}
+use infer.unify.{
+    warnDeprecatedOnce, Kind, KArr, ConceptInfo, InstanceInfo, InferCtx, modulePrefixOf,
+    isStrictStdlibSpan, registerInstancePrepend, instancesForConcept, replaceDots, joinMangledTypes,
+    returnPatErr, applyExplicitSubst, renameTypeListForOverlap, overlapUnifyLists, overlapZonkList,
+    expandTypeListInner, buildPairMap, zonkKind, unifyKinds, inferTypeKind, checkConstraintsKinds,
+    unrollTyComp
+}
+use infer.concepts.types.{joinTypeListStr, instancesOverlap}
+use infer.concepts.residual.{residualBagNew, formatConceptObligation}
+use infer.concepts.ftv.collectFtvsInTypeList
+use infer.concepts.discharge.dischargeSubConstraints
+use infer.concepts.pass3.{conceptHasMatchingMethod, findAllMatchingMethodImpls, expandConstraintList}
+use infer.concepts.derive.{
+    mkSynthForm, PendingInstance, buildDerivedByHeadIndex, synthesizeDerivedMethodImpls,
+    allConceptMethodsHaveDefaults
+}
+
+def substSchemeAnnots(scm: Scheme, sub: Map String Type): Scheme = match scm {
+    ScmMono(t) -> ScmMono(applyExplicitSubst(t, sub)),
+    ScmPoly(tvs, t) -> ScmPoly(tvs, applyExplicitSubst(t, sub)),
+    ScmPolyConstrained(tvs, cs, t) -> ScmPolyConstrained(tvs, cs, applyExplicitSubst(t, sub)),
+    ScmSlot -> ScmSlot,
+}
+
+def substVarDeclAnnots(vd: VarDecl, sub: Map String Type): VarDecl =
+    VarDecl { vname: vd.vname, vscm: substSchemeAnnots(vd.vscm, sub) }
+
+pub def substFormTypeAnnotations(f: Form, sub: Map String Type): Form = {
+    let mapped = mapChildren(f, c -> substFormTypeAnnotations(c, sub));
+    let nNode = match mapped.node {
+        ExAbs(ps, rtOpt, effOpt, body) -> ExAbs(
+            listMap(ps, (vd: VarDecl) -> substVarDeclAnnots(vd, sub)),
+            mapOption(rtOpt, rt -> applyExplicitSubst(rt, sub)),
+            mapOption(effOpt, ef -> applyExplicitSubst(ef, sub)),
+            body
+        ),
+        ExLet(vd, v, b) -> ExLet(substVarDeclAnnots(vd, sub), v, b),
+        other -> other,
+    };
+    Form { pos: f.pos, ty: f.ty, annot: mapOption(f.annot, sc -> substSchemeAnnots(sc, sub)), node: nNode }
+}
+
+def projectFunDepArgs(paramNames: List String, args: List Type, wanted: List String): List Type = {
+    let pmap = buildPairMap(paramNames, args);
+    listMap(wanted, w -> match mapGet(pmap, w) {
+        Some(t) -> t,
+        None -> TyVoid,
+    })
+}
+
+def checkFunDepCoherencePair(cinfo: ConceptInfo, ts1: List Type, ts2: List Type): Option FunDep = {
+    let r1 = renameTypeListForOverlap(ts1, "$ovL_");
+    let r2 = renameTypeListForOverlap(ts2, "$ovR_");
+    findMap(cinfo.fundeps, (fd: FunDep) -> {
+        let lhs1 = projectFunDepArgs(cinfo.typeParams, r1, fd.fdLhs);
+        let lhs2 = projectFunDepArgs(cinfo.typeParams, r2, fd.fdLhs);
+        let sub: Map String Type = mapNew();
+        if (overlapUnifyLists(sub, lhs1, lhs2)) {
+            let rhs1 = overlapZonkList(sub, projectFunDepArgs(cinfo.typeParams, r1, fd.fdRhs));
+            let rhs2 = overlapZonkList(sub, projectFunDepArgs(cinfo.typeParams, r2, fd.fdRhs));
+            if (!typeListsEqual(rhs1, rhs2)) Some(fd) else None
+        } else None
+    })
+}
+
+def checkInstanceOverlap(
+    existingInsts: List InstanceInfo,
+    cname: String,
+    cinfo: ConceptInfo,
+    newIsNeg: Bool,
+    newArgs: List Type,
+    sp: Span
+): Result Void String =
+    tryForEach(existingInsts, (inst: InstanceInfo) ->
+        if (inst.conceptName != cname) Ok(())
+        else if (instancesOverlap(inst.targetTypes, newArgs)) {
+            if (inst.isNegative != newIsNeg) {
+                returnPatErr(
+                    sp,
+                    "Conflicting positive and negative instance for auto concept '" + prettySymbolName(cname) + "' ("
+                        + joinTypeListStr(newArgs) + ") conflicts with existing instance ("
+                        + joinTypeListStr(inst.targetTypes) + ")"
+                )
+            } else {
+                returnPatErr(
+                    sp,
+                    "Overlapping instance for concept '" + prettySymbolName(cname) + "' ("
+                        + joinTypeListStr(newArgs) + ") conflicts with existing instance ("
+                        + joinTypeListStr(inst.targetTypes) + ")"
+                )
+            }
+        } else match checkFunDepCoherencePair(cinfo, inst.targetTypes, newArgs) {
+            Some(fd) -> returnPatErr(
+                sp,
+                "Functional dependency conflict for concept '" + prettySymbolName(cname) + "' ("
+                    + joinTypeListStr(newArgs) + ") conflicts with existing instance ("
+                    + joinTypeListStr(inst.targetTypes) + ") on "
+                    + strJoin(fd.fdLhs, " ") + " -> " + strJoin(fd.fdRhs, " ")
+            ),
+            None -> Ok(()),
+        }
+    )
+
+pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def) String = {
+    // Pass 4a: Validate, expand, kind-check and collect all instance headers first so
+    // Generic deriving sees every `Field`/`Ctor` instance regardless of declaration order.
+    let pendingRev: Cell (List PendingInstance) = cell Nil;
+    tryForEach(rawDefs, (d: Def) -> match d.item {
+        ItInstance(isNeg, cname, rawArgs, constraints, impls) -> {
+            if (cname == "$builtin.KnownLabel") {
+                returnPatErr(d.dpos, "Cannot define manual instance of built-in concept 'KnownLabel'; it is discharged automatically by the compiler for 'Field', 'Ctor', and 'Datatype' labels")?
+            };
+            if (cname == "$builtin.Cap" || cname == "$builtin.InstCap" || cname == "$builtin.InstAuto" || cname == "$builtin.TryFrom") {
+                returnPatErr(d.dpos, "Cannot define manual instance of compiler-internal constraint '" + prettySymbolName(cname) + "'")?
+            };
+            match mapGet(ctx.mutConceptReg, cname) {
+                None -> returnPatErr(d.dpos, "Unknown concept '" + cname + "' in instance"),
+                Some(cinfo) -> {
+                    if (isNeg) {
+                        if (!cinfo.isAuto) {
+                            returnPatErr(d.dpos, "Negative instance 'instance !" + prettySymbolName(cname) + " ...' is only allowed for auto concepts")?
+                        };
+                        match constraints {
+                            Cons(_, _) -> returnPatErr(d.dpos, "Negative instance 'instance !" + prettySymbolName(cname) + " ...' cannot have constraints")?,
+                            Nil -> (),
+                        };
+                        match impls {
+                            Cons(_, _) -> returnPatErr(d.dpos, "Negative instance 'instance !" + prettySymbolName(cname) + " ...' cannot define methods")?,
+                            Nil -> (),
+                        }
+                    } else if (cinfo.isAuto) {
+                        if (cinfo.isBuiltinAuto && !isStrictStdlibSpan(d.dpos)) {
+                            returnPatErr(
+                                d.dpos,
+                                "Cannot define explicit positive instance for safety-critical built-in auto concept '" + prettySymbolName(cname)
+                                    + "' (derived automatically from fields; use 'instance !" + prettySymbolName(cname) + " ...' to opt out)"
+                            )?
+                        };
+                        match impls {
+                            Cons(_, _) -> returnPatErr(d.dpos, "Instance of auto concept '" + prettySymbolName(cname) + "' cannot define methods")?,
+                            Nil -> (),
+                        }
+                    };
+                    if (listLen(rawArgs) != listLen(cinfo.typeParams)) {
+                        returnPatErr(d.dpos, "Concept '" + cname + "' arity mismatch")?
+                    };
+                    let expArgs = expandTypeListInner(ctx, rawArgs, Nil, d.dpos)?;
+                    let instCs = expandConstraintList(ctx, constraints, d.dpos)?;
+
+                    // Kind-check instance target arguments & constraints
+                    let instTvKinds: Map String Kind = mapNew();
+                    checkConstraintsKinds(ctx, instCs, instTvKinds, d.dpos)?;
+                    let pinnedArgsRev = cell Nil;
+                    tryZipForEach(expArgs, cinfo.paramKinds, (ta, pk) -> {
+                        let ak = inferTypeKind(ctx, ta, instTvKinds, d.dpos)?;
+                        unifyKinds(ctx.kindSubst, ak, pk, d.dpos)?;
+                        let fixedTa = match zonkKind(ctx.kindSubst, pk) {
+                            KArr(_, _) -> pinHeadAdtModeToOpaque(ctx.mutModeAdtSet, ta),
+                            _ -> ta,
+                        };
+                        pinnedArgsRev <- Cons(fixedTa, @pinnedArgsRev);
+                        Ok(())
+                    })?;
+                    let expArgsFinal = listRev(@pinnedArgsRev);
+
+                    let instTvs = foldl(instCs, collectFtvsInTypeList(expArgsFinal), (acc, c: ConstraintSpec) ->
+                        foldl(collectFtvsInTypeList(c.typeArgs), acc, addUniqueStr)
+                    );
+                    let matArgsFinal = listMap(expArgsFinal, t -> materializeFreshVarsInType(instTvs, t));
+                    let matInstCs = materializeFreshVarsInConstraints(instTvs, instCs);
+
+                    pendingRev <- Cons(PendingInstance {
+                        piDef: d,
+                        piIsNeg: isNeg,
+                        piConceptName: cname,
+                        piConceptInfo: cinfo,
+                        piArgs: matArgsFinal,
+                        piTvs: instTvs,
+                        piConstraints: matInstCs,
+                        piImpls: impls,
+                    }, @pendingRev);
+                    Ok(())
+                },
+            }
+        },
+        _ -> Ok(()),
+    })?;
+
+    // Pass 4b: Synthesize concrete/generic method `Def`s & register instances with full visibility
+    let pendingList = listRev(@pendingRev);
+    let derivedByHead = buildDerivedByHeadIndex(ctx, pendingList);
+    let synthDefsRev = cell Nil;
+    let userInstListRev = cell Nil;
+    tryForEach(pendingList, (pi: PendingInstance) -> {
+        let d = pi.piDef;
+        let isNeg = pi.piIsNeg;
+        let cname = pi.piConceptName;
+        let cinfo = pi.piConceptInfo;
+        let expArgsFinal = pi.piArgs;
+        let instTvs = pi.piTvs;
+        let instCs = pi.piConstraints;
+        let impls = pi.piImpls;
+
+        let mangledArgs = joinMangledTypes(expArgsFinal, "_");
+        let paramSub = buildPairMap(cinfo.typeParams, expArgsFinal);
+        let implMap: Map String String = mapNew();
+
+        let effectiveImpls = match impls {
+            Nil ->
+                if (cinfo.isAuto || allConceptMethodsHaveDefaults(cinfo)) Nil
+                else synthesizeDerivedMethodImpls(ctx, derivedByHead, cname, cinfo, expArgsFinal, modulePrefixOf(d.ident), d.dpos)?,
+            _ -> impls,
+        };
+        tryForEach(effectiveImpls, (mi: MethodImpl) ->
+            if (conceptHasMatchingMethod(cname, cinfo.methods, mi.implName)) {
+                if (cname == "Eq" && mi.implName == "eq") {
+                    warnDeprecatedOnce(
+                        ctx,
+                        mi.implBody.pos,
+                        "eq_method_name",
+                        "'def eq' in 'instance Eq' is deprecated",
+                        "use 'def (==)' instead"
+                    )
+                };
+                Ok(())
+            } else if (cname == "Eq" && mi.implName == "$op$bang_eq") {
+                warnDeprecatedOnce(
+                    ctx,
+                    mi.implBody.pos,
+                    "eq_ne_method",
+                    "method '(!=)' in 'instance Eq' is redundant and ignored",
+                    "remove 'def (!=)'; '!=' is derived automatically from '=='"
+                );
+                Ok(())
+            } else returnPatErr(mi.implBody.pos, "Instance of '" + cname + "' defines unknown method '" + mi.implName + "'")
+        )?;
+        tryForEach(cinfo.methods, entry -> {
+            let (expectedName, expectedScm) = entry;
+            let matchedImpls = findAllMatchingMethodImpls(cname, effectiveImpls, expectedName);
+            let resolvedBodyRes: Result (Option (Form, String)) String = match matchedImpls {
+                Nil -> Ok(match mapGet(cinfo.defaultImpls, expectedName) {
+                    Some(defBody) -> Some((substFormTypeAnnotations(defBody, paramSub), modulePrefixOf(cname))),
+                    None -> None,
+                }),
+                Cons(mi, Nil) -> Ok(Some((mi.implBody, modulePrefixOf(d.ident)))),
+                Cons(_, Cons(dupMi, _)) -> match returnPatErr(
+                    dupMi.implBody.pos,
+                    "Duplicate implementation of method '" + prettySymbolName(expectedName) + "' in instance of '" + cname + "'"
+                ) {
+                    Err(e) -> Err(e),
+                    Ok(_) -> Ok(None),
+                },
+            };
+            let resolvedBodyOpt = resolvedBodyRes?;
+            match resolvedBodyOpt {
+                None -> returnPatErr(d.dpos, "Instance of '" + cname + "' missing method '" + expectedName + "'"),
+                Some((implBodyForm, ownerMod)) -> {
+                    let mangledFn = "__inst_" + replaceDots(cname) + "_" + mangledArgs + "_" + expectedName;
+                    mapInsert(implMap, expectedName, mangledFn);
+                    mapInsert(ctx.mutDefModOwner, mangledFn, ownerMod);
+                    let instBodyTy = applyExplicitSubst(schemeBody(expectedScm), paramSub);
+                    let tvList = foldl(ftvOrdered(instBodyTy), instTvs, addUniqueStr);
+                    let checkedBody = match implBodyForm.annot {
+                        Some(userScm) -> mkSynthForm(
+                            implBodyForm.pos,
+                            ExLet(
+                                VarDecl { vname: "$inst_ann", vscm: userScm },
+                                Form { pos: implBodyForm.pos, ty: implBodyForm.ty, annot: None, node: implBodyForm.node },
+                                mkSynthForm(implBodyForm.pos, ExVar("$inst_ann"))
+                            )
+                        ),
+                        None -> implBodyForm,
+                    };
+                    let (finalBodyForm, synthBodyTy) = match schemeBody(expectedScm) {
+                        TyArr(_, _, _, _) -> match checkedBody.node {
+                            ExAbs(_, _, _, _) -> (checkedBody, instBodyTy),
+                            _ -> match instBodyTy {
+                                TyArr(_, _, pTys, _) -> {
+                                    let epDeclsRev = cell Nil;
+                                    let epArgsRev = cell Nil;
+                                    let epIdx = cell 0;
+                                    forEach(pTys, _pt -> {
+                                        let i = @epIdx;
+                                        let pnm = "$ep" + intToStr(i);
+                                        epDeclsRev <- Cons(VarDecl { vname: pnm, vscm: ScmSlot }, @epDeclsRev);
+                                        epArgsRev <- Cons(mkSynthForm(implBodyForm.pos, ExVar(pnm)), @epArgsRev);
+                                        epIdx <- i + 1
+                                    });
+                                    let etaAbs = mkSynthForm(
+                                        implBodyForm.pos,
+                                        ExAbs(
+                                            listRev(@epDeclsRev),
+                                            None,
+                                            None,
+                                            mkSynthForm(implBodyForm.pos, ExApply(checkedBody, listRev(@epArgsRev)))
+                                        )
+                                    );
+                                    (etaAbs, instBodyTy)
+                                },
+                                _ -> (checkedBody, instBodyTy),
+                            },
+                        },
+                        _ -> (
+                            mkSynthForm(implBodyForm.pos, ExAbs(Nil, None, None, checkedBody)),
+                            TyArr(TyVoid, tyEffEmpty(), Nil, instBodyTy)
+                        ),
+                    };
+                    let mScm = match tvList {
+                        Nil -> ScmMono(synthBodyTy),
+                        _ -> {
+                            let matSynthBody = materializeFreshVarsInType(tvList, synthBodyTy);
+                            match instCs {
+                                Nil -> ScmPoly(tvList, matSynthBody),
+                                _ -> ScmPolyConstrained(tvList, materializeFreshVarsInConstraints(tvList, instCs), matSynthBody),
+                            }
+                        },
+                    };
+                    let bform = Form {
+                        pos: finalBodyForm.pos,
+                        ty: finalBodyForm.ty,
+                        annot: Some(mScm),
+                        node: finalBodyForm.node,
+                    };
+                    synthDefsRev <- Cons(Def {
+                        ident: mangledFn,
+                        dpos: d.dpos,
+                        vis: VisPublic,
+                        attrs: Nil,
+                        item: ItForm(bform),
+                    }, @synthDefsRev);
+                    Ok(())
+                },
+            }
+        })?;
+
+        // Coherence / overlap check against all previously registered instances (builtin + user)
+        checkInstanceOverlap(instancesForConcept(ctx, cname), cname, cinfo, isNeg, expArgsFinal, d.dpos)?;
+
+        let instInfo = InstanceInfo {
+            conceptName: cname,
+            typeParams: instTvs,
+            constraints: instCs,
+            targetTypes: expArgsFinal,
+            methodImpls: implMap,
+            isNegative: isNeg,
+            instGlobalDeps: Nil,
+            instExtraGlobalCaps: Nil,
+            instHasLocalImpl: false,
+        };
+        registerInstancePrepend(ctx, instInfo);
+        userInstListRev <- Cons((instInfo, d.dpos), @userInstListRev);
+        Ok(())
+    })?;
+
+    // Pass 4.5: Verify every positive user instance satisfies all superclass instances
+    tryForEach(listRev(@userInstListRev), (entry: (InstanceInfo, Span)) -> {
+        let (instInfo, sp) = entry;
+        if (instInfo.isNegative) Ok(())
+        else match mapGet(ctx.mutConceptReg, instInfo.conceptName) {
+            Some(cinfo) -> match cinfo.superclasses {
+                Nil -> Ok(()),
+                supers -> {
+                    let paramSub = buildPairMap(cinfo.typeParams, instInfo.targetTypes);
+                    let supRes = residualBagNew();
+                    let emptyCapAdj: Map String (List (Type, Span, List String)) = mapNew();
+                    dischargeSubConstraints(ctx, supers, paramSub, sp, -1, instInfo.constraints, emptyCapAdj, supRes, [formatConceptObligation(instInfo.conceptName, instInfo.targetTypes)], Nil, 0)?;
+                    match @supRes.rbRev {
+                        Cons(unmet, _) -> returnPatErr(sp, "Instance '" + prettySymbolName(instInfo.conceptName) + "' is missing superclass instance '" + prettySymbolName(unmet.wcConcept) + "' for (" + joinTypeListStr(unmet.wcArgs) + ")"),
+                        Nil -> Ok(()),
+                    }
+                },
+            },
+            None -> Ok(()),
+        }
+    })?;
+
+    Ok(listRev(@synthDefsRev))
+}
+
+def pinHeadAdtModeToOpaque(modeAdtSet: Map String Bool, ty: Type): Type = match ty {
+    TyComp(_, _) -> {
+        let (head, args) = unrollTyComp(ty, Nil);
+        match (head, args) {
+            (TyCon(nm), Cons(TyVar(mv), rest)) ->
+                if (mapContains(modeAdtSet, nm) && isModeVarName(mv)) {
+                    composeTypes(Cons(TyCon(nm), Cons(TyCon("$Cap"), rest)))
+                } else ty,
+            (TyCon(nm), Cons(TyFresh(slot), rest)) ->
+                if (mapContains(modeAdtSet, nm) && freshSlotIsMode(slot)) {
+                    composeTypes(Cons(TyCon(nm), Cons(TyCon("$Cap"), rest)))
+                } else ty,
+            _ -> ty,
+        }
+    },
+    _ -> ty,
+}

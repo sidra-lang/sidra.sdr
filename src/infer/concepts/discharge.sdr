@@ -1,0 +1,1004 @@
+// Constraint Discharge (`infer.concepts.discharge`): auto-concept / cap / instance discharge (mutually recursive core)
+
+use std.option.{Option, Some, None, unwrapOr}
+use std.result.{Result, Ok, Err}
+use std.list.{listLen, listMap}
+use std.control.{forEach, any, all, tryForEach}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapRemove, mapContains, mapLen}
+use std.str.{intToStr, strStartsWith}
+use ast.{
+    Span, emptySpan, Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, isOpaqueCapName,
+    opaqueCapExtraConcepts, isLabelTypeName, isSkolemTypeName, ftvOrdered, listContainsStr,
+    prettySymbolName, prettyType, typesEqual, typeListsEqual, ConstraintSpec, FunDep
+}
+use infer.unify.{
+    normalizeDiagTypeVars, VariantInfo, WantedConstraint, ConceptQueryDep, AutoOkEntry, substLen,
+    InferCtx, ConceptSpecInfo, ctxGetAdt, ctxGetConceptSpec, ctxIsAutoConcept, ctxGetGlobalValType,
+    ctxIsUnresolvedGlobal, typeErr, typeErrHint, typeErrNotes, applyExplicitSubstList, zonkType,
+    zonkTypeList, buildPairMap, unrollTyComp, isTyError, typeContainsError
+}
+use infer.concepts.types.{
+    typeIdentityKey, hasAnyTyVarInList, joinTypeListStr, selectTypesByNames, capVarKeyOpt,
+    applyExplicitSubstBounded
+}
+use infer.concepts.fundeps.{
+    expandGivenClosure, constraintListContainsEq, findMatchedConceptInst, anyConceptInstMatchesLhs,
+    applyFunDeps, bindMatchedModesList
+}
+use infer.concepts.residual.{
+    ResidualBag, residualBagNew, pushResidualWantedFull, pushResidualWantedWithChain, pushResidualWanted,
+    formatConceptObligation, chainToNotes, missingConceptInstanceHint, replayAutoOkEntry,
+    publishAutoOkEntry, lookupAutoOkEntry
+}
+use infer.concepts.ftv.{hasNonModeTypeVar, freshUnifNonModeVarName, hasFreshUnifNonModeVar}
+use infer.concepts.auto.{
+    collectTransitiveAutoSupers, AcObl, AcStr, AutoChain, autoChainToStrings, prependCapStrChain,
+    formatAutoNegativeErr, checkAutoSuperNegative, anyAutoInstCanUnify,
+    autoConceptAndSupersTransparentToAdt, groundAutoKeyOpt, TarjanNode, TarjanState, tarjanStateNew,
+    tarjanPopScc, typeDepthExceeds, autoInstGoalKey
+}
+
+def dischargeCapConstraint(
+    ctx: InferCtx,
+    cRaw: Type,
+    tRaw: Type,
+    sp: Span,
+    origin: Int,
+    given: List ConstraintSpec,
+    capAdj: Map String (List (Type, Span, List String)),
+    chain: List String,
+    residual: ResidualBag
+): Result Void String = {
+    let zc = zonkType(ctx.subst, cRaw);
+    let zt = zonkType(ctx.subst, tRaw);
+    if (typeContainsError(zc) || typeContainsError(zt)) Ok(())
+    else match zc {
+        TyCon("$PureCap") -> Ok(()),
+        TyCon(cn) if (isOpaqueCapName(cn)) -> {
+            let givenClosure = expandGivenClosure(ctx, given);
+            match ctxGetConceptSpec(ctx, "NoScoped") {
+                Some(nsInfo) ->
+                    dischargeAutoConcept(ctx, nsInfo, zt, sp, origin, given, givenClosure, capAdj, residual, chain),
+                None -> Ok(()),
+            }?;
+            tryForEach(opaqueCapExtraConcepts(cn), p -> match ctxGetConceptSpec(ctx, p) {
+                Some(pInfo) ->
+                    dischargeAutoConcept(ctx, pInfo, zt, sp, origin, given, givenClosure, capAdj, residual, chain),
+                None -> Ok(()),
+            })
+        },
+        _ -> match zt {
+            TyCon("$PureCap") -> Ok(()),
+            _ ->
+                if (typesEqual(zc, zt)) Ok(())
+                else {
+                    pushResidualWantedWithChain(residual, "$builtin.Cap", [zc, zt], sp, origin, chain);
+                    Ok(())
+                },
+        },
+    }
+}
+
+def dischargeAutoConceptRec(
+    ctx: InferCtx,
+    cinfo: ConceptSpecInfo,
+    rawTy: Type,
+    sp: Span,
+    origin: Int,
+    given: List ConstraintSpec,
+    givenClosure: List ConstraintSpec,
+    capAdj: Map String (List (Type, Span, List String)),
+    residual: ResidualBag,
+    ts: TarjanState,
+    visitedCapVars: Map String Bool,
+    localNonGroundDone: Map String (Option AutoOkEntry),
+    chain: List AutoChain,
+    parentLowlink: Cell Int
+): Result Void String = {
+    let zt = zonkType(ctx.subst, rawTy);
+    let cname = cinfo.csiConceptName;
+    if (typeDepthExceeds(zt, 256)) {
+        Err(typeErr(sp, "Constraint resolution exceeded recursion limit for '" + prettySymbolName(cname) + "'"))
+    } else if (typeContainsError(zt)) {
+        ctx.mutImpureAutoHitSeq <- @ctx.mutImpureAutoHitSeq + 1;
+        Ok(())
+    } else if (match givenClosure { Nil -> false, _ -> constraintListContainsEq(ctx, givenClosure, cname, [zt]) }) {
+        ctx.mutImpureAutoHitSeq <- @ctx.mutImpureAutoHitSeq + 1;
+        Ok(())
+    } else {
+        let gKeyOpt = groundAutoKeyOpt(cname, zt);
+        if (mapLen(ctx.activeAutoInstGoals) > 0 && mapContains(ctx.activeAutoInstGoals, autoInstGoalKey(cname, zt, gKeyOpt))) {
+            Err(typeErr(sp, "Constraint resolution exceeded recursion limit for '" + prettySymbolName(cname) + "'"))
+        } else {
+            let needExactQDeps = match @ctx.queryLogRev { Some(_) -> true, None -> false };
+            let hitOpt = match gKeyOpt {
+                Some(gk) -> lookupAutoOkEntry(ctx, residual, gk, needExactQDeps),
+                None -> None,
+            };
+            match hitOpt {
+                Some(entry) -> {
+                    match @ctx.queryLogRev {
+                        Some(outerLog) -> replayAutoOkEntry(ctx, entry, outerLog),
+                        None -> (),
+                    };
+                    match @ctx.autoChildEntriesRev {
+                        Some(pChildren) -> pChildren <- Cons(entry, @pChildren),
+                        None -> (),
+                    };
+                    if (!entry.aoePureGlobal) {
+                        ctx.mutImpureAutoHitSeq <- @ctx.mutImpureAutoHitSeq + 1
+                    };
+                    Ok(())
+                },
+                None -> {
+                    let tKeyOpt = match gKeyOpt {
+                        Some(gk) -> Some(gk),
+                        None -> match zt {
+                            TyComp(_, _) -> Some(cname + "#NG:" + typeIdentityKey(zt)),
+                            _ -> None,
+                        },
+                    };
+                    let ngHitOpt = match (gKeyOpt, tKeyOpt) {
+                        (None, Some(ngk)) -> mapGet(localNonGroundDone, ngk),
+                        _ -> None,
+                    };
+                    match ngHitOpt {
+                        Some(fragOpt) -> {
+                            match (@ctx.autoChildEntriesRev, fragOpt) {
+                                (Some(pChildren), Some(frag)) -> pChildren <- Cons(frag, @pChildren),
+                                _ -> (),
+                            };
+                            ctx.mutImpureAutoHitSeq <- @ctx.mutImpureAutoHitSeq + 1;
+                            Ok(())
+                        },
+                        None -> {
+                        let existingOpt = match tKeyOpt {
+                            Some(tk) -> match mapGet(ts.tsNodes, tk) {
+                                Some(tn) if (@tn.tnOnStack) -> Some(tn),
+                                _ -> None,
+                            },
+                            None -> None,
+                        };
+                        match existingOpt {
+                            Some(tn) if (!@tn.tnSettled) -> {
+                                // State (a): active inProgress back-edge (coinductive hypothesis)
+                                if (tn.tnDfsIdx < @parentLowlink) { parentLowlink <- tn.tnDfsIdx };
+                                Ok(())
+                            },
+                            Some(tn) -> {
+                                // State (b): settledOnStack in current unclosed SCC (always O(1) hit, never re-expanded)
+                                if (!@tn.tnPure) {
+                                    ctx.mutImpureAutoHitSeq <- @ctx.mutImpureAutoHitSeq + 1
+                                };
+                                let low = @tn.tnLowlink;
+                                if (low < @parentLowlink) { parentLowlink <- low };
+                                Ok(())
+                            },
+                            None -> {
+                                let ownNodeOpt = match tKeyOpt {
+                                    Some(tk) -> {
+                                        let idx = @ts.tsNextIdx + 1;
+                                        ts.tsNextIdx <- idx;
+                                        let tn = TarjanNode {
+                                            tnKey: tk,
+                                            tnGroundKey: gKeyOpt,
+                                            tnDfsIdx: idx,
+                                            tnLowlink: cell idx,
+                                            tnSettled: cell false,
+                                            tnOnStack: cell true,
+                                            tnPure: cell true,
+                                            tnCleanResAndSub: cell false,
+                                            tnOwnQDeps: cell Nil,
+                                            tnOwnChildEntries: cell Nil,
+                                        };
+                                        mapInsert(ts.tsNodes, tk, tn);
+                                        ts.tsStack <- Cons(tn, @ts.tsStack);
+                                        Some(tn)
+                                    },
+                                    None -> None,
+                                };
+                                let localLowlink = match ownNodeOpt {
+                                    Some(tn) -> tn.tnLowlink,
+                                    None -> cell 999999999,
+                                };
+                                let prevResLen = mapLen(residual.rbSeen);
+                                let prevSubLen = substLen(ctx.subst);
+                                let prevDeferSeq = @ctx.deferredInstAutoSeq;
+                                let prevMatchedSeq = @ctx.matchedLocalInstSeq;
+                                let prevOuterCapSeq = @ctx.mutOuterCapSeq;
+                                let prevImpureSeq = @ctx.mutImpureAutoHitSeq;
+                                let savedOwnQ = @ctx.autoOwnQDepsRev;
+                                let savedChildEntries = @ctx.autoChildEntriesRev;
+                                let myOwnQ: Cell (List ConceptQueryDep) = cell Nil;
+                                let myChildEntries: Cell (List AutoOkEntry) = cell Nil;
+                                if (needExactQDeps) {
+                                    ctx.autoOwnQDepsRev <- Some(myOwnQ);
+                                    ctx.autoChildEntriesRev <- Some(myChildEntries)
+                                };
+                                let res: Result Void String = (() -> match zt {
+                                    TyVar(_) -> {
+                                        let vname = unwrapOr(capVarKeyOpt(zt), "");
+                                        let vkey = cname + "#V:" + vname;
+                                        if (!mapContains(visitedCapVars, vkey)) {
+                                            mapInsert(visitedCapVars, vkey, true);
+                                            match mapGet(capAdj, vname) {
+                                                Some(targets) -> tryForEach(targets, entry -> {
+                                                    let (capTy, capSp, capChain) = entry;
+                                                    let useSp = if (sp.fileId != 0) sp else capSp;
+                                                    let nextChain = prependCapStrChain(capChain, Cons(AcObl(cname, zt), chain));
+                                                    dischargeAutoConceptRec(ctx, cinfo, capTy, useSp, origin, given, givenClosure, capAdj, residual, ts, visitedCapVars, localNonGroundDone, nextChain, localLowlink)
+                                                }),
+                                                None -> Ok(()),
+                                            }?
+                                        };
+                                        pushResidualWantedWithChain(residual, cname, [zt], sp, origin, autoChainToStrings(chain));
+                                        Ok(())
+                                    },
+                                    TyFresh(_) -> {
+                                        let vname = unwrapOr(capVarKeyOpt(zt), "");
+                                        let vkey = cname + "#V:" + vname;
+                                        if (!mapContains(visitedCapVars, vkey)) {
+                                            mapInsert(visitedCapVars, vkey, true);
+                                            match mapGet(capAdj, vname) {
+                                                Some(targets) -> tryForEach(targets, entry -> {
+                                                    let (capTy, capSp, capChain) = entry;
+                                                    let useSp = if (sp.fileId != 0) sp else capSp;
+                                                    let nextChain = prependCapStrChain(capChain, Cons(AcObl(cname, zt), chain));
+                                                    dischargeAutoConceptRec(ctx, cinfo, capTy, useSp, origin, given, givenClosure, capAdj, residual, ts, visitedCapVars, localNonGroundDone, nextChain, localLowlink)
+                                                }),
+                                                None -> Ok(()),
+                                            }?
+                                        };
+                                        pushResidualWantedWithChain(residual, cname, [zt], sp, origin, autoChainToStrings(chain));
+                                        Ok(())
+                                    },
+                                    TyCon("$PureCap") -> Ok(()),
+                                    TyCon(name) if (strStartsWith(name, "$instcap:")) -> {
+                                        ctx.mutImpureAutoHitSeq <- @ctx.mutImpureAutoHitSeq + 1;
+                                        ctx.deferredInstAutoSeq <- @ctx.deferredInstAutoSeq + 1;
+                                        ctx.deferredInstAutoChecksRev <- Cons((cname, name, sp, autoChainToStrings(chain)), @ctx.deferredInstAutoChecksRev);
+                                        Ok(())
+                                    },
+                                    TyCon(cn) if (isOpaqueCapName(cn)) ->
+                                        if (cname == "NoScoped" || any(opaqueCapExtraConcepts(cn), p -> p == cname || listContainsStr(collectTransitiveAutoSupers(ctx, p), cname))) Ok(())
+                                        else Err(typeErrNotes(
+                                            sp,
+                                            "Opaque closure capability does not satisfy '" + prettySymbolName(cname) + "'",
+                                            chainToNotes(autoChainToStrings(chain)),
+                                            None
+                                        )),
+                                    TyCon(name) if (isSkolemTypeName(name)) ->
+                                        if (cname == "NoScoped") Ok(())
+                                        else Err(typeErrNotes(
+                                            sp,
+                                            "Unsatisfied constraint '" + prettySymbolName(cname) + "' for (" + prettyType(zt) + ")",
+                                            chainToNotes(autoChainToStrings(chain)),
+                                            None
+                                        )),
+                                    _ -> match findMatchedConceptInst(ctx, cname, [zt]) {
+                                        Some((true, _, _, _, _, _)) -> Err(formatAutoNegativeErr(cname, zt, sp, chain)),
+                                        Some((false, instCs, instTargetTys, sub, _, _)) -> {
+                                            bindMatchedModesList(ctx.subst, applyExplicitSubstList(instTargetTys, sub), [zt], sp)?;
+                                            checkAutoSuperNegative(ctx, cinfo, zt, sp, chain)?;
+                                            let hasSupers = match cinfo.csiSuperclasses { Nil -> false, _ -> true };
+                                            let hasInstCs = match instCs { Nil -> false, _ -> true };
+                                            if (!hasSupers && !hasInstCs) Ok(())
+                                            else {
+                                                match given { Cons(_, _) -> ctx.mutImpureAutoHitSeq <- @ctx.mutImpureAutoHitSeq + 1, Nil -> () };
+                                                let nextChainStr = Cons(formatConceptObligation(cname, [zt]), autoChainToStrings(chain));
+                                                let instKey = autoInstGoalKey(cname, zt, gKeyOpt);
+                                                mapInsert(ctx.activeAutoInstGoals, instKey, true);
+                                                let subRes = (() -> {
+                                                    match cinfo.csiSuperclasses {
+                                                        Nil -> Ok(()),
+                                                        supers -> {
+                                                            let supSub = buildPairMap(cinfo.csiTypeParams, [zt]);
+                                                            dischargeSubConstraints(ctx, supers, supSub, sp, origin, given, capAdj, residual, nextChainStr, Nil, 0)
+                                                        },
+                                                    }?;
+                                                    dischargeSubConstraints(ctx, instCs, sub, sp, origin, given, capAdj, residual, nextChainStr, Nil, 0)
+                                                })();
+                                                let _ = mapRemove(ctx.activeAutoInstGoals, instKey);
+                                                subRes
+                                            }
+                                        },
+                                        None -> {
+                                            checkAutoSuperNegative(ctx, cinfo, zt, sp, chain)?;
+                                            let isGround = match gKeyOpt { Some(_) -> true, None -> false };
+                                            if (!isGround && hasNonModeTypeVar(ftvOrdered(zt)) && anyAutoInstCanUnify(ctx, cinfo, zt)) {
+                                                pushResidualWantedWithChain(residual, cname, [zt], sp, origin, autoChainToStrings(chain));
+                                                Ok(())
+                                            } else {
+                                                let nextChain = Cons(AcObl(cname, zt), chain);
+                                                match collectTransitiveAutoSupers(ctx, cname) {
+                                                    Nil -> Ok(()),
+                                                    supers -> tryForEach(supers, sname ->
+                                                        match findMatchedConceptInst(ctx, sname, [zt]) {
+                                                            Some((false, _, _, _, _, _)) -> match ctxGetConceptSpec(ctx, sname) {
+                                                                Some(sinfo) ->
+                                                                    dischargeAutoConceptRec(ctx, sinfo, zt, sp, origin, given, givenClosure, capAdj, residual, ts, visitedCapVars, localNonGroundDone, nextChain, localLowlink),
+                                                                None -> Ok(()),
+                                                            },
+                                                            _ -> Ok(()),
+                                                        }
+                                                    ),
+                                                }?;
+                                                match zt {
+                                                    TyVoid -> Ok(()),
+                                                    TyArr(c, _, _, _) -> {
+                                                        let zc = zonkType(ctx.subst, c);
+                                                        match zc {
+                                                            TyVoid -> Ok(()),
+                                                            TyCon("$PureCap") -> Ok(()),
+                                                            TyCon(cn) if (isOpaqueCapName(cn)) ->
+                                                                if (cname == "NoScoped" || any(opaqueCapExtraConcepts(cn), p -> p == cname || listContainsStr(collectTransitiveAutoSupers(ctx, p), cname))) Ok(())
+                                                                else Err(typeErrNotes(
+                                                                    sp,
+                                                                    "Opaque closure type '" + prettyType(normalizeDiagTypeVars(zt)) + "' does not satisfy '" + prettySymbolName(cname) + "'",
+                                                                    chainToNotes(autoChainToStrings(chain)),
+                                                                    None
+                                                                )),
+                                                            _ -> dischargeAutoConceptRec(ctx, cinfo, zc, sp, origin, given, givenClosure, capAdj, residual, ts, visitedCapVars, localNonGroundDone, nextChain, localLowlink),
+                                                        }
+                                                    },
+                                                    TyTuple(es) ->
+                                                        tryForEach(es, el ->
+                                                            dischargeAutoConceptRec(ctx, cinfo, el, sp, origin, given, givenClosure, capAdj, residual, ts, visitedCapVars, localNonGroundDone, nextChain, localLowlink)
+                                                        ),
+                                                    TyCon(name) -> match ctxGetAdt(ctx, name) {
+                                                        Some(ainfo) -> match autoConceptAndSupersTransparentToAdt(ctx, cinfo, ainfo) {
+                                                            Some(blockC) ->
+                                                                Err(typeErrHint(
+                                                                    sp,
+                                                                    "Opaque type '" + prettySymbolName(name) + "' does not automatically implement auto concept '" + prettySymbolName(blockC) + "'",
+                                                                    "define 'instance " + prettySymbolName(blockC) + " " + prettySymbolName(name) + "' in the defining package of the type or concept"
+                                                                )),
+                                                            None ->
+                                                                tryForEach(ainfo.variants, (v: VariantInfo) ->
+                                                                    tryForEach(v.fieldTypes, ft ->
+                                                                        dischargeAutoConceptRec(ctx, cinfo, ft, sp, origin, given, givenClosure, capAdj, residual, ts, visitedCapVars, localNonGroundDone, nextChain, localLowlink)
+                                                                    )
+                                                                ),
+                                                        },
+                                                        None -> Ok(()),
+                                                    },
+                                                    TyComp(_, _) -> {
+                                                        let (headTy, targs) = unrollTyComp(zt, Nil);
+                                                        match headTy {
+                                                            TyCon(baseName) -> match ctxGetAdt(ctx, baseName) {
+                                                                Some(ainfo) -> match autoConceptAndSupersTransparentToAdt(ctx, cinfo, ainfo) {
+                                                                    Some(blockC) ->
+                                                                        Err(typeErrHint(
+                                                                            sp,
+                                                                            "Opaque type '" + prettySymbolName(baseName) + "' does not automatically implement auto concept '" + prettySymbolName(blockC) + "'",
+                                                                            "define 'instance " + prettySymbolName(blockC) + " (" + prettyType(normalizeDiagTypeVars(zt)) + ")' in the defining package of the type or concept"
+                                                                        )),
+                                                                    None -> {
+                                                                        let sub = buildPairMap(ainfo.typeParams, targs);
+                                                                        tryForEach(ainfo.variants, (v: VariantInfo) ->
+                                                                            tryForEach(v.fieldTypes, ft -> {
+                                                                                let fBudget = cell 16384;
+                                                                                match applyExplicitSubstBounded(ft, sub, fBudget) {
+                                                                                    Some(subFt) ->
+                                                                                        dischargeAutoConceptRec(ctx, cinfo, subFt, sp, origin, given, givenClosure, capAdj, residual, ts, visitedCapVars, localNonGroundDone, nextChain, localLowlink),
+                                                                                    None ->
+                                                                                        Err(typeErr(sp, "Constraint resolution exceeded type size limit for '" + prettySymbolName(cname) + "'")),
+                                                                                }
+                                                                            })
+                                                                        )
+                                                                    },
+                                                                },
+                                                                None -> tryForEach(targs, ta ->
+                                                                    dischargeAutoConceptRec(ctx, cinfo, ta, sp, origin, given, givenClosure, capAdj, residual, ts, visitedCapVars, localNonGroundDone, nextChain, localLowlink)
+                                                                ),
+                                                            },
+                                                            TyVar(_) -> {
+                                                                pushResidualWantedWithChain(residual, cname, [zt], sp, origin, autoChainToStrings(chain));
+                                                                Ok(())
+                                                            },
+                                                            TyFresh(_) -> {
+                                                                pushResidualWantedWithChain(residual, cname, [zt], sp, origin, autoChainToStrings(chain));
+                                                                Ok(())
+                                                            },
+                                                            _ -> Err(typeErrNotes(
+                                                                sp,
+                                                                "No instance of '" + prettySymbolName(cname) + "' for '" + prettyType(normalizeDiagTypeVars(zt)) + "'",
+                                                                chainToNotes(autoChainToStrings(chain)),
+                                                                None
+                                                            )),
+                                                        }
+                                                    },
+                                                    _ -> Ok(()),
+                                                }
+                                            }
+                                        },
+                                    },
+                                })();
+                                ctx.autoOwnQDepsRev <- savedOwnQ;
+                                ctx.autoChildEntriesRev <- savedChildEntries;
+                                match res {
+                                    Err(e) -> Err(e),
+                                    Ok(()) -> {
+                                        let subUnchanged = substLen(ctx.subst) == prevSubLen;
+                                        let cleanResAndSub = mapLen(residual.rbSeen) == prevResLen && subUnchanged;
+                                        let isPureGlobal =
+                                            cleanResAndSub
+                                            && @ctx.mutImpureAutoHitSeq == prevImpureSeq
+                                            && @ctx.deferredInstAutoSeq == prevDeferSeq
+                                            && @ctx.matchedLocalInstSeq == prevMatchedSeq
+                                            && @ctx.mutOuterCapSeq == prevOuterCapSeq;
+                                        if (!isPureGlobal && @ctx.mutImpureAutoHitSeq == prevImpureSeq) {
+                                            ctx.mutImpureAutoHitSeq <- prevImpureSeq + 1
+                                        };
+                                        let mkLocalFrag = () ->
+                                            if (!needExactQDeps) None
+                                            else match (@myOwnQ, @myChildEntries) {
+                                                (Nil, Nil) -> None,
+                                                (Nil, Cons(single, Nil)) -> Some(single),
+                                                (ownQs, chs) -> {
+                                                    let seq = @ctx.autoFragSeq + 1;
+                                                    ctx.autoFragSeq <- seq;
+                                                    Some(AutoOkEntry {
+                                                        aoeKey: "$frag#" + intToStr(seq),
+                                                        aoePureGlobal: false,
+                                                        aoeHasExactQDeps: true,
+                                                        aoeOwnQDeps: ownQs,
+                                                        aoeChildEntries: chs,
+                                                    })
+                                                },
+                                            };
+                                        let linkFragToParent = (fragOpt: Option AutoOkEntry) ->
+                                            match (savedChildEntries, fragOpt) {
+                                                (Some(pChildren), Some(frag)) -> pChildren <- Cons(frag, @pChildren),
+                                                _ -> (),
+                                            };
+                                        match ownNodeOpt {
+                                            Some(tn) ->
+                                                if (@tn.tnLowlink < tn.tnDfsIdx) {
+                                                    // Still inside an open SCC: mark settledOnStack, keep own queries on node (O(1), no parent copy)
+                                                    tn.tnSettled <- true;
+                                                    tn.tnPure <- isPureGlobal;
+                                                    tn.tnCleanResAndSub <- cleanResAndSub;
+                                                    if (needExactQDeps) {
+                                                        tn.tnOwnQDeps <- @myOwnQ;
+                                                        tn.tnOwnChildEntries <- @myChildEntries
+                                                    };
+                                                    if (@tn.tnLowlink < @parentLowlink) { parentLowlink <- @tn.tnLowlink }
+                                                } else {
+                                                    // SCC root closed (lowlink == dfsIdx): pop entire SCC and aggregate own queries once in O(V+E)
+                                                    let nonRootMembers = tarjanPopScc(ts, tn.tnDfsIdx);
+                                                    if (needExactQDeps) {
+                                                        forEach(nonRootMembers, (m: TarjanNode) -> {
+                                                            forEach(@m.tnOwnQDeps, q -> myOwnQ <- Cons(q, @myOwnQ));
+                                                            forEach(@m.tnOwnChildEntries, ch -> myChildEntries <- Cons(ch, @myChildEntries))
+                                                        })
+                                                    };
+                                                    match gKeyOpt {
+                                                        Some(gk) if (cleanResAndSub) -> {
+                                                            let rootEntry = AutoOkEntry {
+                                                                aoeKey: gk,
+                                                                aoePureGlobal: isPureGlobal,
+                                                                aoeHasExactQDeps: needExactQDeps,
+                                                                aoeOwnQDeps: if (needExactQDeps) @myOwnQ else Nil,
+                                                                aoeChildEntries: if (needExactQDeps) @myChildEntries else Nil,
+                                                            };
+                                                            publishAutoOkEntry(ctx, residual, gk, rootEntry, isPureGlobal, needExactQDeps);
+                                                            if (needExactQDeps) {
+                                                                match savedChildEntries {
+                                                                    Some(pChildren) -> pChildren <- Cons(rootEntry, @pChildren),
+                                                                    None -> (),
+                                                                }
+                                                            };
+                                                            forEach(nonRootMembers, (m: TarjanNode) -> match m.tnGroundKey {
+                                                                Some(mk) if (@m.tnCleanResAndSub) -> {
+                                                                    let mEntry = AutoOkEntry {
+                                                                        aoeKey: mk,
+                                                                        aoePureGlobal: isPureGlobal,
+                                                                        aoeHasExactQDeps: needExactQDeps,
+                                                                        aoeOwnQDeps: Nil,
+                                                                        aoeChildEntries: if (needExactQDeps) [rootEntry] else Nil,
+                                                                    };
+                                                                    publishAutoOkEntry(ctx, residual, mk, mEntry, isPureGlobal, needExactQDeps)
+                                                                },
+                                                                _ -> (),
+                                                            })
+                                                        },
+                                                        _ -> {
+                                                            let fragOpt = mkLocalFrag();
+                                                            if (subUnchanged) {
+                                                                mapInsert(localNonGroundDone, tn.tnKey, fragOpt);
+                                                                forEach(nonRootMembers, (m: TarjanNode) -> mapInsert(localNonGroundDone, m.tnKey, fragOpt))
+                                                            };
+                                                            linkFragToParent(fragOpt)
+                                                        },
+                                                    }
+                                                },
+                                            None -> {
+                                                if (@localLowlink < @parentLowlink) { parentLowlink <- @localLowlink };
+                                                linkFragToParent(mkLocalFrag())
+                                            },
+                                        };
+                                        Ok(())
+                                    },
+                                }
+                            },
+                        }
+                        },
+                    }
+                },
+            }
+        }
+    }
+}
+
+pub def dischargeAutoConcept(
+    ctx: InferCtx,
+    cinfo: ConceptSpecInfo,
+    rawTy: Type,
+    sp: Span,
+    origin: Int,
+    given: List ConstraintSpec,
+    givenClosure: List ConstraintSpec,
+    capAdj: Map String (List (Type, Span, List String)),
+    residual: ResidualBag,
+    chain: List String
+): Result Void String =
+    dischargeAutoConceptRec(ctx, cinfo, rawTy, sp, origin, given, givenClosure, capAdj, residual, tarjanStateNew(), mapNew(), mapNew(), listMap(chain, AcStr), cell 999999999)
+
+def emitInstanceGlobalCaps(
+    ctx: InferCtx,
+    gdeps: List String,
+    extraCaps: List (String, Type),
+    enclosingCaps: List Type,
+    sp: Span,
+    origin: Int,
+    given: List ConstraintSpec,
+    capAdj: Map String (List (Type, Span, List String)),
+    chain: List String,
+    residual: ResidualBag
+): Result Void String = match enclosingCaps {
+    Nil -> Ok(()),
+    ecs -> {
+        if (match gdeps { Cons(_, _) -> true, Nil -> false } || match extraCaps { Cons(_, _) -> true, Nil -> false }) {
+            ctx.mutOuterCapSeq <- @ctx.mutOuterCapSeq + 1
+        };
+        tryForEach(gdeps, gn ->
+            if (ctxIsUnresolvedGlobal(ctx, gn)) Err("__par_need_seq__")
+            else match ctxGetGlobalValType(ctx, gn) {
+                Some(gty) -> {
+                    let gChain = Cons("global '" + prettySymbolName(gn) + "'", chain);
+                    tryForEach(ecs, ec -> dischargeCapConstraint(ctx, ec, gty, sp, origin, given, capAdj, gChain, residual))
+                },
+                None -> Ok(()),
+            }
+        )?;
+        tryForEach(extraCaps, entry -> {
+            let (gn, gty) = entry;
+            let gChain = if (strStartsWith(gn, "$instcap:")) chain else Cons("global '" + prettySymbolName(gn) + "'", chain);
+            tryForEach(ecs, ec -> dischargeCapConstraint(ctx, ec, gty, sp, origin, given, capAdj, gChain, residual))
+        })
+    },
+}
+
+def isOpenConceptForInstCaps(ctx: InferCtx, cname: String): Bool =
+    cname != "$builtin.Cap"
+    && cname != "$builtin.InstCap"
+    && cname != "$builtin.InstAuto"
+    && cname != "$builtin.KnownLabel"
+    && cname != "$builtin.TryFrom"
+    && !ctxIsAutoConcept(ctx, cname)
+
+def dischargeInstCapRec(
+    ctx: InferCtx,
+    capTy: Type,
+    cname: String,
+    cArgs: List Type,
+    sp: Span,
+    origin: Int,
+    given: List ConstraintSpec,
+    capAdj: Map String (List (Type, Span, List String)),
+    residual: ResidualBag,
+    chain: List String,
+    instCapDepth: Int
+): Result Void String =
+    if (instCapDepth > 32) Err(typeErr(sp, "Constraint resolution exceeded recursion limit for '" + prettySymbolName(cname) + "'"))
+    else {
+        let zc = zonkType(ctx.subst, capTy);
+        let zArgs = zonkTypeList(ctx.subst, cArgs);
+        if (typeContainsError(zc) || any(zArgs, typeContainsError)) Ok(())
+        else match zc {
+            TyVoid -> Ok(()),
+            TyCon("$PureCap") -> Ok(()),
+            TyCon(cn) if (isOpaqueCapName(cn)) -> {
+                dischargeInstAutoRec(ctx, "NoScoped", cname, zArgs, sp, origin, given, capAdj, residual, chain, 0)?;
+                tryForEach(opaqueCapExtraConcepts(cn), p ->
+                    dischargeInstAutoRec(ctx, p, cname, zArgs, sp, origin, given, capAdj, residual, chain, 0)
+                )
+            },
+            _ -> match findMatchedConceptInst(ctx, cname, zArgs) {
+                Some((_, instCs, _, sub, gdeps, extraCaps)) -> {
+                    let nextChain = Cons(formatConceptObligation(cname, zArgs), chain);
+                    emitInstanceGlobalCaps(ctx, gdeps, extraCaps, [zc], sp, origin, given, capAdj, nextChain, residual)?;
+                    tryForEach(instCs, (ic: ConstraintSpec) ->
+                        if (isOpenConceptForInstCaps(ctx, ic.conceptName)) {
+                            dischargeInstCapRec(ctx, zc, ic.conceptName, applyExplicitSubstList(ic.typeArgs, sub), sp, origin, given, capAdj, residual, nextChain, instCapDepth + 1)
+                        } else Ok(())
+                    )
+                },
+                None ->
+                    if (hasAnyTyVarInList(zArgs)) {
+                        pushResidualWantedWithChain(residual, "$builtin.InstCap", Cons(zc, Cons(TyCon(cname), zArgs)), sp, origin, chain);
+                        Ok(())
+                    } else Ok(()),
+            },
+        }
+    }
+
+def dischargeInstAutoRec(
+    ctx: InferCtx,
+    autoName: String,
+    cname: String,
+    cArgs: List Type,
+    sp: Span,
+    origin: Int,
+    given: List ConstraintSpec,
+    capAdj: Map String (List (Type, Span, List String)),
+    residual: ResidualBag,
+    chain: List String,
+    instAutoDepth: Int
+): Result Void String =
+    if (instAutoDepth > 32) Err(typeErr(sp, "Constraint resolution exceeded recursion limit for '" + prettySymbolName(cname) + "'"))
+    else {
+        let zArgs = zonkTypeList(ctx.subst, cArgs);
+        if (any(zArgs, typeContainsError)) Ok(())
+        else match findMatchedConceptInst(ctx, cname, zArgs) {
+            Some((_, instCs, _, sub, gdeps, extraCaps)) -> {
+                let nextChain = Cons(formatConceptObligation(cname, zArgs), chain);
+                match ctxGetConceptSpec(ctx, autoName) {
+                    Some(autoInfo) -> {
+                        let givenClosure = expandGivenClosure(ctx, given);
+                        tryForEach(gdeps, gn ->
+                            if (ctxIsUnresolvedGlobal(ctx, gn)) Err("__par_need_seq__")
+                            else match ctxGetGlobalValType(ctx, gn) {
+                                Some(gty) ->
+                                    dischargeAutoConcept(ctx, autoInfo, gty, sp, origin, given, givenClosure, capAdj, residual, Cons("global '" + prettySymbolName(gn) + "'", nextChain)),
+                                None -> Ok(()),
+                            }
+                        )?;
+                        tryForEach(extraCaps, entry -> {
+                            let (gn, gty) = entry;
+                            let eChain = if (strStartsWith(gn, "$instcap:")) nextChain else Cons("global '" + prettySymbolName(gn) + "'", nextChain);
+                            dischargeAutoConcept(ctx, autoInfo, gty, sp, origin, given, givenClosure, capAdj, residual, eChain)
+                        })?
+                    },
+                    None -> (),
+                };
+                tryForEach(instCs, (ic: ConstraintSpec) ->
+                    if (isOpenConceptForInstCaps(ctx, ic.conceptName)) {
+                        dischargeInstAutoRec(ctx, autoName, ic.conceptName, applyExplicitSubstList(ic.typeArgs, sub), sp, origin, given, capAdj, residual, nextChain, instAutoDepth + 1)
+                    } else Ok(())
+                )
+            },
+            None ->
+                if (hasAnyTyVarInList(zArgs)) {
+                    pushResidualWantedWithChain(residual, "$builtin.InstAuto", Cons(TyCon(autoName), Cons(TyCon(cname), zArgs)), sp, origin, chain);
+                    Ok(())
+                } else Ok(()),
+        }
+    }
+
+def emitEnclosingInstCaps(
+    ctx: InferCtx,
+    cname: String,
+    zArgs: List Type,
+    enclosingCaps: List Type,
+    sp: Span,
+    origin: Int,
+    given: List ConstraintSpec,
+    capAdj: Map String (List (Type, Span, List String)),
+    chain: List String,
+    residual: ResidualBag
+): Result Void String =
+    tryForEach(enclosingCaps, ec -> {
+        let zec = zonkType(ctx.subst, ec);
+        match zec {
+            TyCon("$PureCap") -> Ok(()),
+            TyCon(cn) if (isOpaqueCapName(cn)) -> {
+                dischargeInstAutoRec(ctx, "NoScoped", cname, zArgs, sp, origin, given, capAdj, residual, chain, 0)?;
+                tryForEach(opaqueCapExtraConcepts(cn), p ->
+                    dischargeInstAutoRec(ctx, p, cname, zArgs, sp, origin, given, capAdj, residual, chain, 0)
+                )
+            },
+            _ -> {
+                pushResidualWantedWithChain(residual, "$builtin.InstCap", Cons(zec, Cons(TyCon(cname), zArgs)), sp, origin, chain);
+                Ok(())
+            },
+        }
+    })
+
+pub def dischargeConstraint(
+    ctx: InferCtx,
+    wc: WantedConstraint,
+    given: List ConstraintSpec,
+    capAdj: Map String (List (Type, Span, List String)),
+    residual: ResidualBag,
+    constraintDepth: Int
+): Result Void String =
+    if (constraintDepth > 32) Err(typeErr(wc.wcSpan, "Constraint resolution exceeded recursion limit for '" + wc.wcConcept + "'"))
+    else {
+        let zArgs0 = zonkTypeList(ctx.subst, wc.wcArgs);
+        if (any(zArgs0, typeContainsError)) {
+            ctx.mutImpureAutoHitSeq <- @ctx.mutImpureAutoHitSeq + 1;
+            Ok(())
+        }
+        else if (wc.wcConcept == "$builtin.Cap") {
+            match zArgs0 {
+                Cons(cTy, Cons(tTy, _)) ->
+                    dischargeCapConstraint(ctx, cTy, tTy, wc.wcSpan, wc.wcOrigin, given, capAdj, wc.wcChain, residual),
+                _ -> Ok(()),
+            }
+        } else if (wc.wcConcept == "$builtin.InstCap") {
+            match zArgs0 {
+                Cons(capTy, Cons(TyCon(cname), cArgs)) ->
+                    dischargeInstCapRec(ctx, capTy, cname, cArgs, wc.wcSpan, wc.wcOrigin, given, capAdj, residual, wc.wcChain, 0),
+                _ -> Ok(()),
+            }
+        } else if (wc.wcConcept == "$builtin.InstAuto") {
+            match zArgs0 {
+                Cons(TyCon(autoName), Cons(TyCon(cname), cArgs)) ->
+                    dischargeInstAutoRec(ctx, autoName, cname, cArgs, wc.wcSpan, wc.wcOrigin, given, capAdj, residual, wc.wcChain, 0),
+                _ -> Ok(()),
+            }
+        } else if (wc.wcConcept == "$builtin.KnownLabel") {
+            match zArgs0 {
+                Cons(targetTy, _) -> {
+                    let zt = zonkType(ctx.subst, targetTy);
+                    match zt {
+                        TyCon(nm) if (isLabelTypeName(nm)) -> Ok(()),
+                        TyCon(nm) if (isSkolemTypeName(nm)) -> {
+                            let givenClosure = expandGivenClosure(ctx, given);
+                            if (constraintListContainsEq(ctx, givenClosure, "$builtin.KnownLabel", [zt])) Ok(())
+                            else Err(typeErr(wc.wcSpan, "Type '" + prettyType(zt) + "' is not a compile-time generic label ('KnownLabel')"))
+                        },
+                        TyVar(_) -> {
+                            let givenClosure = expandGivenClosure(ctx, given);
+                            if (constraintListContainsEq(ctx, givenClosure, "$builtin.KnownLabel", [zt])) Ok(())
+                            else {
+                                pushResidualWanted(residual, "$builtin.KnownLabel", [zt], wc.wcSpan, wc.wcOrigin);
+                                Ok(())
+                            }
+                        },
+                        TyFresh(_) -> {
+                            let givenClosure = expandGivenClosure(ctx, given);
+                            if (constraintListContainsEq(ctx, givenClosure, "$builtin.KnownLabel", [zt])) Ok(())
+                            else {
+                                pushResidualWanted(residual, "$builtin.KnownLabel", [zt], wc.wcSpan, wc.wcOrigin);
+                                Ok(())
+                            }
+                        },
+                        _ -> Err(typeErr(wc.wcSpan, "Type '" + prettyType(zt) + "' is not a compile-time generic label ('KnownLabel')")),
+                    }
+                },
+                Nil -> Ok(()),
+            }
+        } else if (wc.wcConcept == "$builtin.TryFrom") {
+            match zArgs0 {
+                Cons(e1Raw, Cons(e2Raw, _)) ->
+                    dischargeTryFromConstraint(ctx, e1Raw, e2Raw, wc.wcSpan, wc.wcOrigin, given, capAdj, residual, wc.wcEnclosingCaps, constraintDepth),
+                _ -> Ok(()),
+            }
+        } else match ctxGetConceptSpec(ctx, wc.wcConcept) {
+            Some(cinfo) if (cinfo.csiIsAuto) -> match zArgs0 {
+                Cons(targetTy, _) -> {
+                    let givenClosure = expandGivenClosure(ctx, given);
+                    dischargeAutoConcept(ctx, cinfo, targetTy, wc.wcSpan, wc.wcOrigin, given, givenClosure, capAdj, residual, wc.wcChain)
+                },
+                Nil -> Ok(()),
+            },
+            _ -> {
+                let givenClosure = expandGivenClosure(ctx, given);
+                let zArgs = applyFunDeps(ctx, wc.wcConcept, zArgs0, givenClosure, wc.wcSpan)?;
+                if (constraintListContainsEq(ctx, givenClosure, wc.wcConcept, zArgs)) {
+                    emitEnclosingInstCaps(ctx, wc.wcConcept, zArgs, wc.wcEnclosingCaps, wc.wcSpan, wc.wcOrigin, given, capAdj, wc.wcChain, residual)
+                } else {
+                    match findMatchedConceptInst(ctx, wc.wcConcept, zArgs) {
+                        Some((_, instCs, instTargetTys, sub, gdeps, extraCaps)) -> {
+                            bindMatchedModesList(ctx.subst, applyExplicitSubstList(instTargetTys, sub), zArgs, wc.wcSpan)?;
+                            let nextChain = Cons(formatConceptObligation(wc.wcConcept, zArgs), wc.wcChain);
+                            emitInstanceGlobalCaps(ctx, gdeps, extraCaps, wc.wcEnclosingCaps, wc.wcSpan, wc.wcOrigin, given, capAdj, nextChain, residual)?;
+                            dischargeSubConstraints(ctx, instCs, sub, wc.wcSpan, wc.wcOrigin, given, capAdj, residual, nextChain, wc.wcEnclosingCaps, constraintDepth + 1)
+                        },
+                        None -> {
+                            let hasGroundUnsatisfiableFunDep = match ctxGetConceptSpec(ctx, wc.wcConcept) {
+                                Some(cinfo) -> any(cinfo.csiFundeps, (fd: FunDep) -> {
+                                    let wLhs = selectTypesByNames(cinfo.csiTypeParams, fd.fdLhs, zArgs);
+                                    if (hasAnyTyVarInList(wLhs)) false
+                                    else {
+                                        let givenMatch = any(givenClosure, (g: ConstraintSpec) ->
+                                            g.conceptName == wc.wcConcept
+                                            && typeListsEqual(wLhs, selectTypesByNames(cinfo.csiTypeParams, fd.fdLhs, g.typeArgs))
+                                        );
+                                        let instMatch = anyConceptInstMatchesLhs(ctx, wc.wcConcept, cinfo.csiTypeParams, fd.fdLhs, wLhs);
+                                        !givenMatch && !instMatch
+                                    }
+                                }),
+                                None -> false,
+                            };
+                            if (hasAnyTyVarInList(zArgs) && !hasGroundUnsatisfiableFunDep) {
+                                emitEnclosingInstCaps(ctx, wc.wcConcept, zArgs, wc.wcEnclosingCaps, wc.wcSpan, wc.wcOrigin, given, capAdj, wc.wcChain, residual)?;
+                                pushResidualWantedFull(residual, wc.wcConcept, zArgs, wc.wcSpan, wc.wcOrigin, wc.wcChain, Nil);
+                                Ok(())
+                            } else {
+                                let notes = chainToNotes(wc.wcChain);
+                                let hintOpt = missingConceptInstanceHint(ctx, wc.wcConcept, zArgs);
+                                Err(typeErrNotes(
+                                    wc.wcSpan,
+                                    "No instance of '" + prettySymbolName(wc.wcConcept) + "' for (" + joinTypeListStr(zArgs) + ")",
+                                    notes,
+                                    hintOpt
+                                ))
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    }
+
+pub def dischargeSubConstraints(
+    ctx: InferCtx,
+    cs: List ConstraintSpec,
+    sub: Map String Type,
+    sp: Span,
+    origin: Int,
+    given: List ConstraintSpec,
+    capAdj: Map String (List (Type, Span, List String)),
+    residual: ResidualBag,
+    chain: List String,
+    enclosingCaps: List Type,
+    constraintDepth: Int
+): Result Void String = match cs {
+    Nil -> Ok(()),
+    Cons(c, r) -> {
+        let subArgs = applyExplicitSubstList(c.typeArgs, sub);
+        dischargeConstraint(
+            ctx,
+            WantedConstraint {
+                wcConcept: c.conceptName,
+                wcArgs: subArgs,
+                wcSpan: sp,
+                wcChain: chain,
+                wcOrigin: origin,
+                wcEnclosingCaps: enclosingCaps,
+            },
+            given,
+            capAdj,
+            residual,
+            constraintDepth
+        )?;
+        dischargeSubConstraints(ctx, r, sub, sp, origin, given, capAdj, residual, chain, enclosingCaps, constraintDepth)
+    },
+}
+
+def isStrictConcreteQueryType(ty: Type): Bool = match ty {
+    TyVoid -> true,
+    TyVar(_) -> false,
+    TyFresh(_) -> false,
+    TyCon(nm) -> !isTyError(ty) && !strStartsWith(nm, "$instcap:"),
+    TyTuple(es) -> all(es, isStrictConcreteQueryType),
+    TyComp(b, a) -> isStrictConcreteQueryType(b) && isStrictConcreteQueryType(a),
+    TyArr(m, eff, ps, r) ->
+        isStrictConcreteQueryType(m)
+        && isStrictConcreteQueryType(eff)
+        && all(ps, isStrictConcreteQueryType)
+        && isStrictConcreteQueryType(r),
+}
+
+/// Single-source-of-truth concrete constraint satisfaction check for Core monomorphization,
+/// `sidra verify` seeding, and REPL live-closure specialization.
+/// Fails closed (`false`) on non-concrete/error/internal-cap inputs, arity mismatches,
+/// negative auto-concept instances, opaque ADT boundaries, deferred obligations, or residuals.
+pub def checkConcreteConstraintSatisfied(ctx: InferCtx, c: ConstraintSpec): Bool =
+    if (!all(c.typeArgs, isStrictConcreteQueryType)) {
+        false
+    } else if (c.conceptName == "$builtin.Cap"
+        || c.conceptName == "$builtin.InstCap"
+        || c.conceptName == "$builtin.InstAuto") {
+        false
+    } else if (c.conceptName == "$builtin.KnownLabel" && match c.typeArgs { Cons(_, Nil) -> false, _ -> true }) {
+        false
+    } else if (c.conceptName == "$builtin.TryFrom" && match c.typeArgs { Cons(_, Cons(_, Nil)) -> false, _ -> true }) {
+        false
+    } else if (match ctxGetConceptSpec(ctx, c.conceptName) { Some(ci) -> ci.csiIsAuto, None -> false }
+        && match c.typeArgs { Cons(_, Nil) -> false, _ -> true }) {
+        false
+    } else {
+        let savedDefers = @ctx.deferredInstAutoChecksRev;
+        let prevDeferLen = listLen(savedDefers);
+        let residual = residualBagNew();
+        let wc = WantedConstraint {
+            wcConcept: c.conceptName,
+            wcArgs: c.typeArgs,
+            wcSpan: emptySpan(),
+            wcChain: Nil,
+            wcOrigin: -1,
+            wcEnclosingCaps: Nil,
+        };
+        let res = match dischargeConstraint(ctx, wc, Nil, mapNew(), residual, 0) {
+            Err(_) -> false,
+            Ok(()) ->
+                listLen(@ctx.deferredInstAutoChecksRev) == prevDeferLen
+                && match @residual.rbRev {
+                    Nil -> true,
+                    Cons(_, _) -> false,
+                },
+        };
+        ctx.deferredInstAutoChecksRev <- savedDefers;
+        res
+    }
+
+// ============================================================================
+// Pattern & Expression HM Inference
+// ============================================================================
+
+def dischargeTryFromConstraint(
+    ctx: InferCtx,
+    e1Raw: Type,
+    e2Raw: Type,
+    sp: Span,
+    origin: Int,
+    given: List ConstraintSpec,
+    capAdj: Map String (List (Type, Span, List String)),
+    residual: ResidualBag,
+    enclosingCaps: List Type,
+    constraintDepth: Int
+): Result Void String = {
+    let e1 = zonkType(ctx.subst, e1Raw);
+    let e2 = zonkType(ctx.subst, e2Raw);
+    if (typesEqual(e1, e2)) Ok(())
+    else {
+        let givenClosure = expandGivenClosure(ctx, given);
+        if (constraintListContainsEq(ctx, givenClosure, "std.result.From", [e1, e2])
+            || constraintListContainsEq(ctx, givenClosure, "$builtin.TryFrom", [e1, e2])) {
+            emitEnclosingInstCaps(ctx, "std.result.From", [e1, e2], enclosingCaps, sp, origin, given, capAdj, Nil, residual)
+        } else {
+            let isBareFresh = match (freshUnifNonModeVarName(e1), freshUnifNonModeVarName(e2)) {
+                (Some(_), _) -> true,
+                (_, Some(_)) -> true,
+                _ -> false,
+            };
+            if (isBareFresh) {
+                pushResidualWantedFull(residual, "$builtin.TryFrom", [e1, e2], sp, origin, Nil, enclosingCaps);
+                Ok(())
+            } else {
+                let zArgs = [e1, e2];
+                match findMatchedConceptInst(ctx, "std.result.From", zArgs) {
+                    Some((_, instCs, instTargetTys, sub, gdeps, extraCaps)) -> {
+                        bindMatchedModesList(ctx.subst, applyExplicitSubstList(instTargetTys, sub), zArgs, sp)?;
+                        let nextChain = [formatConceptObligation("std.result.From", zArgs)];
+                        emitInstanceGlobalCaps(ctx, gdeps, extraCaps, enclosingCaps, sp, origin, given, capAdj, nextChain, residual)?;
+                        dischargeSubConstraints(ctx, instCs, sub, sp, origin, given, capAdj, residual, nextChain, enclosingCaps, constraintDepth + 1)
+                    },
+                    None ->
+                        if (hasFreshUnifNonModeVar(e1) || hasFreshUnifNonModeVar(e2)) {
+                            pushResidualWantedFull(residual, "$builtin.TryFrom", [e1, e2], sp, origin, Nil, enclosingCaps);
+                            Ok(())
+                        } else {
+                            Err(typeErrHint(
+                                sp,
+                                "No instance of 'From' for (" + prettyType(e1) + ", " + prettyType(e2) + ")",
+                                "implement 'instance From " + prettyType(e1) + " " + prettyType(e2) + "' or align the error types"
+                            ))
+                        },
+                }
+            }
+        }
+    }
+}
+
+// Exact structural entailment for given auto-concept constraints (`P cand ==> P capVar`).
+// Evaluates exact substituted & alias-expanded types via BFS with coinductive cycle detection
+// (`visited` keyed by `typeIdentityKey`), strictly honoring explicit positive instance precedence
+// (`anyPosConceptInstCanUnify`) on the instantiated type. Non-regular higher-order or
+// exponentially branching recursion that exceeds the expansion/work budget reports an explicit
+// compile-time diagnostic instead of silently truncating or hanging.

@@ -1,0 +1,225 @@
+// Let-Generalization (`infer.concepts.generalize`)
+
+use std.option.{Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev, listAppend}
+use std.control.{forEach, foldl, tryForEach}
+use ast.{
+    Type, TyVar, TyFresh, isModeVarName, freshSlotName, materializeFreshVarsInType,
+    materializeFreshVarsInConstraints, ftvOrdered, listContainsStr, addUniqueStr, prettySymbolName,
+    prettyType, ConstraintSpec, FunDep, Scheme, ScmMono, ScmPoly, ScmPolyConstrained
+}
+use infer.unify.{
+    WantedConstraint, PendingFieldConstraint, PendingNumLit, InferCtx, ctxGetConceptSpec,
+    ctxIsAutoConcept, ctxIsActiveUnannPlaceholderVar, currentEnclosingCaps, typeErrHint, returnPatErr,
+    zonkType, zonkTypeList
+}
+use infer.concepts.types.{joinTypeListStr, selectTypesByNames, capVarKeyOpt}
+use infer.concepts.ftv.{
+    addUniqueConstraint, allVarsInList, anyVarInList, collectFtvsInTypeList, zonkFtvList,
+    collectContravariantModeVars
+}
+use infer.concepts.fixpoint.dischargeWantedFixedPointCore
+
+pub def generalizeTypeWithTryDefault(
+    ctx: InferCtx,
+    envFtvs: List String,
+    rawTy: Type,
+    wantedList: List WantedConstraint,
+    given: List ConstraintSpec,
+    allowTryFromDefault: Bool
+): Result (Scheme, List WantedConstraint) String = {
+    let ty0 = zonkType(ctx.subst, rawTy);
+    let liveFtvs = listAppend(ftvOrdered(ty0), envFtvs);
+    let savedExtCaps = @ctx.externalCaps;
+    let contraCaps = collectContravariantModeVars(ctx, ty0, 1);
+    ctx.externalCaps <- listAppend(contraCaps, savedExtCaps);
+    let remRes0 = dischargeWantedFixedPointCore(ctx, wantedList, given, liveFtvs, envFtvs, allowTryFromDefault);
+    ctx.externalCaps <- savedExtCaps;
+    let remRes = remRes0?;
+    let ty = zonkType(ctx.subst, ty0);
+
+    // Re-expand `envFtvs` under the post-discharge substitution so any fresh type variables
+    // introduced when solving outer/captured variables (e.g. `x : α` unified to `Box β` while
+    // solving `() -> x.cargo`) remain monomorphic and are never over-generalized.
+    let outerNonModeFtvs = cell (zonkFtvList(ctx.subst, envFtvs));
+    forEach(currentEnclosingCaps(ctx), ec ->
+        match capVarKeyOpt(zonkType(ctx.subst, ec)) {
+            Some(v) -> if (!listContainsStr(@outerNonModeFtvs, v)) {
+                outerNonModeFtvs <- Cons(v, @outerNonModeFtvs)
+            },
+            None -> (),
+        }
+    );
+    forEach(@ctx.pendingFields, (pfc: PendingFieldConstraint) -> {
+        let pfvs = collectFtvsInTypeList([zonkType(ctx.subst, pfc.pfcBaseTy), zonkType(ctx.subst, pfc.pfcResTy)]);
+        forEach(pfvs, fv -> if (!isModeVarName(fv) && !listContainsStr(@outerNonModeFtvs, fv)) {
+            outerNonModeFtvs <- Cons(fv, @outerNonModeFtvs)
+        })
+    });
+    forEach(@ctx.pendingNumLits, (pnl: PendingNumLit) -> {
+        let pfvs = ftvOrdered(zonkType(ctx.subst, pnl.pnlTy));
+        forEach(pfvs, fv -> if (!isModeVarName(fv) && !listContainsStr(@outerNonModeFtvs, fv)) {
+            outerNonModeFtvs <- Cons(fv, @outerNonModeFtvs)
+        })
+    });
+    let grewOuterNm = cell true;
+    while (@grewOuterNm) {
+        grewOuterNm <- false;
+        forEach(remRes, (rw: WantedConstraint) -> if (rw.wcConcept != "$builtin.Cap" && rw.wcConcept != "$builtin.InstCap" && rw.wcConcept != "$builtin.InstAuto" && !ctxIsAutoConcept(ctx, rw.wcConcept)) {
+            let zArgs = zonkTypeList(ctx.subst, rw.wcArgs);
+            let fvs = collectFtvsInTypeList(zArgs);
+            if (anyVarInList(fvs, @outerNonModeFtvs)) {
+                forEach(fvs, fv -> if (!isModeVarName(fv) && !listContainsStr(@outerNonModeFtvs, fv)) {
+                    outerNonModeFtvs <- Cons(fv, @outerNonModeFtvs);
+                    grewOuterNm <- true
+                })
+            }
+        })
+    };
+    let blockedOuterVars = @outerNonModeFtvs;
+
+    let genVars = cell (foldl(ftvOrdered(ty), Nil, (acc, fv) ->
+        if (!listContainsStr(blockedOuterVars, fv)) addUniqueStr(acc, fv) else acc
+    ));
+
+    // FunDep-closed generalization: any type variable on the RHS of a functional dependency
+    // whose LHS free variables are non-empty and already in `genVars` is uniquely determined.
+    let grewGen = cell true;
+    while (@grewGen) {
+        grewGen <- false;
+        forEach(remRes, (rw: WantedConstraint) -> match ctxGetConceptSpec(ctx, rw.wcConcept) {
+            Some(cinfo) -> {
+                let zArgs = zonkTypeList(ctx.subst, rw.wcArgs);
+                forEach(cinfo.csiFundeps, (fd: FunDep) -> {
+                    let lhsFvs = collectFtvsInTypeList(selectTypesByNames(cinfo.csiTypeParams, fd.fdLhs, zArgs));
+                    let hasNonEmptyQuantifiedLhs = match lhsFvs {
+                        Nil -> false,
+                        _ -> allVarsInList(lhsFvs, @genVars),
+                    };
+                    if (hasNonEmptyQuantifiedLhs) {
+                        let rhsFvs = collectFtvsInTypeList(selectTypesByNames(cinfo.csiTypeParams, fd.fdRhs, zArgs));
+                        forEach(rhsFvs, rv -> if (!listContainsStr(blockedOuterVars, rv) && !listContainsStr(@genVars, rv)) {
+                            genVars <- addUniqueStr(@genVars, rv);
+                            grewGen <- true
+                        })
+                    }
+                })
+            },
+            None -> (),
+        })
+    };
+
+    // Include reachable nested mode variables inside compound `$builtin.Cap` targets
+    // (e.g. `Cap .$m_g (() ->[.$m_f] String)`) so nested capture chains remain quantified.
+    let grewCapModes = cell true;
+    while (@grewCapModes) {
+        grewCapModes <- false;
+        forEach(remRes, (rw: WantedConstraint) -> if (rw.wcConcept == "$builtin.Cap") {
+            let zArgs = zonkTypeList(ctx.subst, rw.wcArgs);
+            match zArgs {
+                Cons(cTy, Cons(tTy, Nil)) -> match capVarKeyOpt(cTy) {
+                    Some(ck) if (listContainsStr(@genVars, ck)) ->
+                        forEach(ftvOrdered(tTy), fv ->
+                            if (isModeVarName(fv) && !listContainsStr(blockedOuterVars, fv) && !listContainsStr(@genVars, fv)) {
+                                genVars <- addUniqueStr(@genVars, fv);
+                                grewCapModes <- true
+                            }
+                        ),
+                    _ -> (),
+                },
+                _ -> (),
+            }
+        })
+    };
+
+    let gvs = @genVars;
+    // Compute transitive closure of type variables reachable from `envFtvs` through residual constraints
+    // (handles chained multi-parameter fundep constraints inside mutual recursion, e.g. `Add String .a .b` + `Add .b String String`).
+    let outerFtvs = cell blockedOuterVars;
+    // Also treat unresolved top-level unannotated placeholders (e.g. introduced transitively
+    // by instance global dependencies before the forward global def is inferred) as outer vars
+    // so their constraints float to top-level deferred solving rather than failing as ambiguous.
+    forEach(remRes, (rw: WantedConstraint) -> {
+        let zArgs = zonkTypeList(ctx.subst, rw.wcArgs);
+        forEach(collectFtvsInTypeList(zArgs), fv ->
+            if (ctxIsActiveUnannPlaceholderVar(ctx, fv) && !listContainsStr(@outerFtvs, fv)) {
+                outerFtvs <- Cons(fv, @outerFtvs)
+            }
+        )
+    });
+    let grewOuter = cell true;
+    while (@grewOuter) {
+        grewOuter <- false;
+        forEach(remRes, (rw: WantedConstraint) -> {
+            let zArgs = zonkTypeList(ctx.subst, rw.wcArgs);
+            let fvs = collectFtvsInTypeList(zArgs);
+            if (anyVarInList(fvs, @outerFtvs)) {
+                forEach(fvs, fv -> if (!listContainsStr(@outerFtvs, fv)) {
+                    outerFtvs <- Cons(fv, @outerFtvs);
+                    grewOuter <- true
+                })
+            }
+        })
+    };
+    let reachableOuterFtvs = @outerFtvs;
+
+    let localCs = cell Nil;
+    let outerWantedRev = cell Nil;
+    tryForEach(remRes, (rw: WantedConstraint) -> {
+        let zArgs = zonkTypeList(ctx.subst, rw.wcArgs);
+        let fvs = collectFtvsInTypeList(zArgs);
+        let isQuantifiedCap =
+            if (rw.wcConcept == "$builtin.Cap" || rw.wcConcept == "$builtin.InstCap") match zArgs {
+                Cons(TyVar(mv), _) -> listContainsStr(gvs, mv),
+                Cons(TyFresh(slot), _) -> listContainsStr(gvs, freshSlotName(slot)),
+                _ -> false,
+            } else false;
+        match fvs {
+            Nil -> Ok(()),
+            _ ->
+                if (allVarsInList(fvs, gvs) || isQuantifiedCap) {
+                    localCs <- addUniqueConstraint(@localCs, ConstraintSpec { conceptName: rw.wcConcept, typeArgs: zArgs });
+                    Ok(())
+                } else if (anyVarInList(fvs, reachableOuterFtvs)) {
+                    outerWantedRev <- Cons(WantedConstraint { wcConcept: rw.wcConcept, wcArgs: zArgs, wcSpan: rw.wcSpan, wcChain: rw.wcChain, wcOrigin: rw.wcOrigin, wcEnclosingCaps: rw.wcEnclosingCaps }, @outerWantedRev);
+                    Ok(())
+                } else if (rw.wcConcept == "$builtin.Cap" || rw.wcConcept == "$builtin.InstCap" || rw.wcConcept == "$builtin.InstAuto" || rw.wcConcept == "NoScoped") {
+                    Ok(())
+                } else if (rw.wcConcept == "$builtin.TryFrom") {
+                    match zArgs {
+                        Cons(e1, Cons(e2, _)) ->
+                            Err(typeErrHint(
+                                rw.wcSpan,
+                                "No instance of 'From' for (" + prettyType(e1) + ", " + prettyType(e2) + ")",
+                                "implement 'instance From " + prettyType(e1) + " " + prettyType(e2) + "' or align the error types"
+                            )),
+                        _ -> returnPatErr(rw.wcSpan, "Ambiguous constraint 'From' for (" + joinTypeListStr(zArgs) + ")"),
+                    }
+                } else {
+                    returnPatErr(rw.wcSpan, "Ambiguous constraint '" + prettySymbolName(rw.wcConcept) + "' for (" + joinTypeListStr(zArgs) + ")")
+                },
+        }
+    })?;
+
+    let scm = match gvs {
+        Nil -> ScmMono(ty),
+        _ -> {
+            let matTy = materializeFreshVarsInType(gvs, ty);
+            match @localCs {
+                Nil -> ScmPoly(gvs, matTy),
+                lcs -> ScmPolyConstrained(gvs, materializeFreshVarsInConstraints(gvs, lcs), matTy),
+            }
+        },
+    };
+    Ok((scm, listRev(@outerWantedRev)))
+}
+
+pub def generalizeType(
+    ctx: InferCtx,
+    envFtvs: List String,
+    rawTy: Type,
+    wantedList: List WantedConstraint,
+    given: List ConstraintSpec
+): Result (Scheme, List WantedConstraint) String =
+    generalizeTypeWithTryDefault(ctx, envFtvs, rawTy, wantedList, given, true)

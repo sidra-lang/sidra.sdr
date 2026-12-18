@@ -1,0 +1,603 @@
+// Capability Finalization & Local Auto Solving (`infer.concepts.caps`)
+
+use std.option.{Some, None, unwrapOr}
+use std.list.{listRev, listMap}
+use std.control.{forEach, any, all}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.str.strJoin
+use ast.{
+    Span, Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, isModeVarName, freshSlotIsMode,
+    freshSlotName, ftvOrdered, listContainsStr, typesEqual
+}
+use infer.unify.{
+    VariantInfo, WantedConstraint, InferCtx, ctxGetAdt, ctxIsAutoConcept, ctxAutoPosTargets,
+    currentEnclosingCaps, applyExplicitSubst, zonkType, buildPairMap, unrollTyComp
+}
+use infer.concepts.types.{typeIdentityKey, capVarKeyOpt, instancesOverlap}
+use infer.concepts.fundeps.findMatchedConceptInst
+use infer.concepts.residual.{residualBagNew, pushResidualWantedFull}
+
+def collectExternalCapNames(ctx: InferCtx): List String = {
+    let seen: Map String Bool = mapNew();
+    let outRev: Cell (List String) = cell Nil;
+    forEach(@ctx.externalCaps, ec -> {
+        let zec = zonkType(ctx.subst, ec);
+        match capVarKeyOpt(zec) {
+            Some(nm) if (!mapContains(seen, nm)) -> {
+                mapInsert(seen, nm, true);
+                outRev <- Cons(nm, @outRev)
+            },
+            _ -> (),
+        }
+    });
+    listRev(@outRev)
+}
+
+def eraseDeadModeVarsInType(liveSet: Map String Bool, ty: Type): Type = match ty {
+    TyVar(v) -> if (isModeVarName(v) && !mapContains(liveSet, v)) TyCon("$PureCap") else ty,
+    TyFresh(slot) -> {
+        let v = freshSlotName(slot);
+        if (freshSlotIsMode(slot) && !mapContains(liveSet, v)) TyCon("$PureCap") else ty
+    },
+    TyArr(m, eff, ps, r) -> TyArr(
+        eraseDeadModeVarsInType(liveSet, m),
+        eraseDeadModeVarsInType(liveSet, eff),
+        listMap(ps, p -> eraseDeadModeVarsInType(liveSet, p)),
+        eraseDeadModeVarsInType(liveSet, r)
+    ),
+    TyTuple(es) -> TyTuple(listMap(es, e -> eraseDeadModeVarsInType(liveSet, e))),
+    TyComp(b, a) -> TyComp(eraseDeadModeVarsInType(liveSet, b), eraseDeadModeVarsInType(liveSet, a)),
+    _ -> ty,
+}
+
+def typeHasModeVar(ty: Type): Bool = match ty {
+    TyVar(v) -> isModeVarName(v),
+    TyFresh(slot) -> freshSlotIsMode(slot),
+    TyVoid -> false,
+    TyCon(_) -> false,
+    TyComp(b, a) -> typeHasModeVar(b) || typeHasModeVar(a),
+    TyTuple(es) -> any(es, typeHasModeVar),
+    TyArr(m, eff, ps, r) -> typeHasModeVar(m) || typeHasModeVar(eff) || any(ps, typeHasModeVar) || typeHasModeVar(r),
+}
+
+def autoPosPatternHeadMatches(
+    pat: Type,
+    reachCons: Map String Bool,
+    hasTuple: Bool,
+    hasArr: Bool,
+    hasUnknownHead: Bool
+): Bool =
+    if (hasUnknownHead) true
+    else match pat {
+        TyVar(_) -> true,
+        TyFresh(_) -> true,
+        TyTuple(_) -> hasTuple,
+        TyArr(_, _, _, _) -> hasArr,
+        TyCon(nm) -> mapContains(reachCons, nm),
+        TyComp(_, _) -> {
+            let (head, _) = unrollTyComp(pat, Nil);
+            match head {
+                TyCon(nm) -> mapContains(reachCons, nm),
+                TyVar(_) -> true,
+                TyFresh(_) -> true,
+                _ -> true,
+            }
+        },
+        TyVoid -> true,
+    }
+
+def collectReachableHeadsInType(
+    ty: Type,
+    checkFreeVars: Bool,
+    reachCons: Map String Bool,
+    seenAdts: Map String Bool,
+    adtQueue: Cell (List String),
+    hasTuple: Cell Bool,
+    hasArr: Cell Bool,
+    hasUnknownHead: Cell Bool
+): Void = match ty {
+    TyVar(v) ->
+        if (checkFreeVars && !isModeVarName(v)) {
+            hasUnknownHead <- true
+        },
+    TyFresh(slot) ->
+        if (checkFreeVars && !freshSlotIsMode(slot)) {
+            hasUnknownHead <- true
+        },
+    TyCon(nm) -> {
+        mapInsert(reachCons, nm, true);
+        if (!mapContains(seenAdts, nm)) {
+            mapInsert(seenAdts, nm, true);
+            adtQueue <- Cons(nm, @adtQueue)
+        }
+    },
+    TyComp(b, a) -> {
+        collectReachableHeadsInType(b, checkFreeVars, reachCons, seenAdts, adtQueue, hasTuple, hasArr, hasUnknownHead);
+        collectReachableHeadsInType(a, checkFreeVars, reachCons, seenAdts, adtQueue, hasTuple, hasArr, hasUnknownHead)
+    },
+    TyTuple(es) -> {
+        hasTuple <- true;
+        forEach(es, e ->
+            if (!checkFreeVars || typeHasModeVar(e)) {
+                collectReachableHeadsInType(e, checkFreeVars, reachCons, seenAdts, adtQueue, hasTuple, hasArr, hasUnknownHead)
+            }
+        )
+    },
+    TyArr(m, eff, ps, r) -> {
+        hasArr <- true;
+        collectReachableHeadsInType(m, checkFreeVars, reachCons, seenAdts, adtQueue, hasTuple, hasArr, hasUnknownHead);
+        collectReachableHeadsInType(eff, checkFreeVars, reachCons, seenAdts, adtQueue, hasTuple, hasArr, hasUnknownHead);
+        forEach(ps, p ->
+            if (!checkFreeVars || typeHasModeVar(p)) {
+                collectReachableHeadsInType(p, checkFreeVars, reachCons, seenAdts, adtQueue, hasTuple, hasArr, hasUnknownHead)
+            }
+        );
+        if (!checkFreeVars || typeHasModeVar(r)) {
+            collectReachableHeadsInType(r, checkFreeVars, reachCons, seenAdts, adtQueue, hasTuple, hasArr, hasUnknownHead)
+        }
+    },
+    _ -> (),
+}
+
+def typeClosureMayOverlapAutoPos(ctx: InferCtx, autoPosTargets: List Type, ty: Type): Bool = {
+    let reachCons: Map String Bool = mapNew();
+    let seenAdts: Map String Bool = mapNew();
+    let adtQueue: Cell (List String) = cell Nil;
+    let hasTuple = cell false;
+    let hasArr = cell false;
+    let hasUnknownHead = cell false;
+    collectReachableHeadsInType(ty, true, reachCons, seenAdts, adtQueue, hasTuple, hasArr, hasUnknownHead);
+    if (@hasUnknownHead) true
+    else {
+        while (true) {
+            match @adtQueue {
+                Nil -> break,
+                Cons(nm, rest) -> {
+                    adtQueue <- rest;
+                    match ctxGetAdt(ctx, nm) {
+                        Some(ainfo) ->
+                            forEach(ainfo.variants, (v: VariantInfo) ->
+                                forEach(v.fieldTypes, ft ->
+                                    collectReachableHeadsInType(ft, false, reachCons, seenAdts, adtQueue, hasTuple, hasArr, hasUnknownHead)
+                                )
+                            ),
+                        None -> (),
+                    }
+                },
+            }
+        };
+        any(autoPosTargets, pat -> autoPosPatternHeadMatches(pat, reachCons, @hasTuple, @hasArr, @hasUnknownHead))
+    }
+}
+
+def autoPosAdtStateKey(adtName: String, targs: List Type): String =
+    adtName + "#" + strJoin(listMap(targs, ta ->
+        if (match capVarKeyOpt(ta) { Some(v) -> isModeVarName(v), None -> false }) "$M"
+        else typeIdentityKey(ta)
+    ), ",")
+
+def scanTypeForAutoPosBfs(
+    ctx: InferCtx,
+    autoPosTargets: List Type,
+    ty: Type,
+    visitedAdts: Map String Bool,
+    stateCount: Cell Int,
+    maxStates: Int,
+    hit: Cell Bool,
+    hitBudget: Cell Bool,
+    queueTailRev: Cell (List (String, List Type))
+): Void =
+    if (@hit || @hitBudget || !typeHasModeVar(ty)) ()
+    else match ty {
+        TyComp(_, _) ->
+            if (any(autoPosTargets, pat -> instancesOverlap([pat], [ty]))) {
+                hit <- true
+            } else {
+                let (headTy, targs) = unrollTyComp(ty, Nil);
+                forEach(targs, ta ->
+                    scanTypeForAutoPosBfs(ctx, autoPosTargets, ta, visitedAdts, stateCount, maxStates, hit, hitBudget, queueTailRev)
+                );
+                if (!@hit && !@hitBudget) {
+                    match headTy {
+                        TyCon(adtName) -> match ctxGetAdt(ctx, adtName) {
+                            Some(_) -> {
+                                let mk = autoPosAdtStateKey(adtName, targs);
+                                if (!mapContains(visitedAdts, mk)) {
+                                    if (@stateCount >= maxStates) {
+                                        hitBudget <- true
+                                    } else {
+                                        mapInsert(visitedAdts, mk, true);
+                                        stateCount <- @stateCount + 1;
+                                        queueTailRev <- Cons((adtName, targs), @queueTailRev)
+                                    }
+                                }
+                            },
+                            None -> (),
+                        },
+                        _ -> scanTypeForAutoPosBfs(ctx, autoPosTargets, headTy, visitedAdts, stateCount, maxStates, hit, hitBudget, queueTailRev),
+                    }
+                }
+            },
+        TyTuple(es) ->
+            if (any(autoPosTargets, pat -> instancesOverlap([pat], [ty]))) {
+                hit <- true
+            } else {
+                forEach(es, e -> scanTypeForAutoPosBfs(ctx, autoPosTargets, e, visitedAdts, stateCount, maxStates, hit, hitBudget, queueTailRev))
+            },
+        TyArr(_, _, ps, r) ->
+            if (any(autoPosTargets, pat -> instancesOverlap([pat], [ty]))) {
+                hit <- true
+            } else {
+                forEach(ps, p -> scanTypeForAutoPosBfs(ctx, autoPosTargets, p, visitedAdts, stateCount, maxStates, hit, hitBudget, queueTailRev));
+                scanTypeForAutoPosBfs(ctx, autoPosTargets, r, visitedAdts, stateCount, maxStates, hit, hitBudget, queueTailRev)
+            },
+        _ -> (),
+    }
+
+def typeWithinBudget(ty: Type, budget: Cell Int): Bool =
+    if (@budget <= 0) false
+    else {
+        budget <- @budget - 1;
+        match ty {
+            TyComp(b, a) -> typeWithinBudget(b, budget) && typeWithinBudget(a, budget),
+            TyTuple(es) -> all(es, e -> typeWithinBudget(e, budget)),
+            TyArr(m, eff, ps, r) ->
+                typeWithinBudget(m, budget)
+                && typeWithinBudget(eff, budget)
+                && all(ps, p -> typeWithinBudget(p, budget))
+                && typeWithinBudget(r, budget),
+            _ -> true,
+        }
+    }
+
+def compoundSubtermMatchesAutoPosUncached(ctx: InferCtx, autoPosTargets: List Type, ty: Type): Bool =
+    if (!typeClosureMayOverlapAutoPos(ctx, autoPosTargets, ty)) false
+    else {
+        let visitedAdts: Map String Bool = mapNew();
+        let stateCount = cell 0;
+        let maxStates = 4096;
+        let hit = cell false;
+        let hitBudget = cell false;
+        let queueHead: Cell (List (String, List Type)) = cell Nil;
+        let queueTailRev: Cell (List (String, List Type)) = cell Nil;
+        scanTypeForAutoPosBfs(ctx, autoPosTargets, ty, visitedAdts, stateCount, maxStates, hit, hitBudget, queueTailRev);
+        while (!@hit && !@hitBudget) {
+            let nextOpt = match @queueHead {
+                Cons(h, t) -> {
+                    queueHead <- t;
+                    Some(h)
+                },
+                Nil -> match listRev(@queueTailRev) {
+                    Nil -> None,
+                    Cons(h, t) -> {
+                        queueTailRev <- Nil;
+                        queueHead <- t;
+                        Some(h)
+                    },
+                },
+            };
+            match nextOpt {
+                None -> break,
+                Some((adtName, targs)) -> match ctxGetAdt(ctx, adtName) {
+                    Some(ainfo) -> {
+                        let sub = buildPairMap(ainfo.typeParams, targs);
+                        forEach(ainfo.variants, (v: VariantInfo) ->
+                            forEach(v.fieldTypes, ft ->
+                                if (!@hit && !@hitBudget) {
+                                    let subFt = applyExplicitSubst(ft, sub);
+                                    if (!typeWithinBudget(subFt, cell 4096)) {
+                                        hitBudget <- true
+                                    } else {
+                                        scanTypeForAutoPosBfs(ctx, autoPosTargets, subFt, visitedAdts, stateCount, maxStates, hit, hitBudget, queueTailRev)
+                                    }
+                                }
+                            )
+                        )
+                    },
+                    None -> (),
+                },
+            }
+        };
+        @hit || @hitBudget
+    }
+
+def compoundSubtermMatchesAutoPos(ctx: InferCtx, autoPosTargets: List Type, ty: Type, adtMemo: Map String Bool): Bool =
+    match autoPosTargets {
+        Nil -> false,
+        _ ->
+            if (!typeHasModeVar(ty)) false
+            else {
+                let rootKeyOpt = match ty {
+                    TyComp(_, _) -> {
+                        let (h, ts) = unrollTyComp(ty, Nil);
+                        match h {
+                            TyCon(nm) -> Some(autoPosAdtStateKey(nm, ts)),
+                            _ -> None,
+                        }
+                    },
+                    _ -> None,
+                };
+                match rootKeyOpt {
+                    Some(rk) -> match mapGet(adtMemo, rk) {
+                        Some(cached) -> cached,
+                        None -> {
+                            let res = compoundSubtermMatchesAutoPosUncached(ctx, autoPosTargets, ty);
+                            mapInsert(adtMemo, rk, res);
+                            res
+                        },
+                    },
+                    None -> compoundSubtermMatchesAutoPosUncached(ctx, autoPosTargets, ty),
+                }
+            },
+    }
+
+def collectTransitiveLiveCapTargets(
+    ctx: InferCtx,
+    capEdges: Map String (List (Type, Span, List String, Int)),
+    instCapEdges: Map String (List (List Type, Span, List String, Int)),
+    liveSet: Map String Bool,
+    curVar: String,
+    visited: Map String Bool,
+    outRev: Cell (List (Type, Span, List String, Int)),
+    instOutRev: Cell (List (List Type, Span, List String, Int))
+): Void =
+    if (!mapContains(visited, curVar)) {
+        mapInsert(visited, curVar, true);
+        forEach(unwrapOr(mapGet(instCapEdges, curVar), Nil), ientry ->
+            instOutRev <- Cons(ientry, @instOutRev)
+        );
+        forEach(unwrapOr(mapGet(capEdges, curVar), Nil), entry -> {
+            let (tRaw, sp, chain, orig) = entry;
+            let zt = zonkType(ctx.subst, tRaw);
+            match capVarKeyOpt(zt) {
+                Some(nextV) if (isModeVarName(nextV) && !mapContains(liveSet, nextV) && (mapContains(capEdges, nextV) || mapContains(instCapEdges, nextV))) ->
+                    collectTransitiveLiveCapTargets(ctx, capEdges, instCapEdges, liveSet, nextV, visited, outRev, instOutRev),
+                Some(nextV) if (isModeVarName(nextV) && !mapContains(liveSet, nextV)) ->
+                    (),
+                _ -> {
+                    let cleanTy = eraseDeadModeVarsInType(liveSet, zt);
+                    outRev <- Cons((cleanTy, sp, chain, orig), @outRev);
+                    forEach(ftvOrdered(zt), fv ->
+                        if (isModeVarName(fv) && !mapContains(liveSet, fv) && (mapContains(capEdges, fv) || mapContains(instCapEdges, fv))) {
+                            collectTransitiveLiveCapTargets(ctx, capEdges, instCapEdges, liveSet, fv, visited, outRev, instOutRev)
+                        }
+                    )
+                },
+            }
+        })
+    }
+
+def collectNestedLiveModesRec(
+    ctx: InferCtx,
+    autoPosTargets: List Type,
+    adtMemo: Map String Bool,
+    capEdges: Map String (List (Type, Span, List String, Int)),
+    instCapEdges: Map String (List (List Type, Span, List String, Int)),
+    liveSet: Map String Bool,
+    curVar: String,
+    visited: Map String Bool,
+    addedRev: Cell (List String)
+): Void =
+    if (!mapContains(visited, curVar)) {
+        mapInsert(visited, curVar, true);
+        forEach(unwrapOr(mapGet(capEdges, curVar), Nil), entry -> {
+            let (tRaw, _, _, _) = entry;
+            let zt = zonkType(ctx.subst, tRaw);
+            match capVarKeyOpt(zt) {
+                Some(nextV) if (isModeVarName(nextV) && !mapContains(liveSet, nextV)) ->
+                    collectNestedLiveModesRec(ctx, autoPosTargets, adtMemo, capEdges, instCapEdges, liveSet, nextV, visited, addedRev),
+                Some(_) -> (),
+                None ->
+                    if (compoundSubtermMatchesAutoPos(ctx, autoPosTargets, zt, adtMemo)) {
+                        forEach(ftvOrdered(zt), fv ->
+                            if (isModeVarName(fv) && !mapContains(liveSet, fv) && (mapContains(capEdges, fv) || mapContains(instCapEdges, fv))) {
+                                mapInsert(liveSet, fv, true);
+                                addedRev <- Cons(fv, @addedRev)
+                            }
+                        )
+                    } else {
+                        forEach(ftvOrdered(zt), fv ->
+                            if (isModeVarName(fv) && !mapContains(liveSet, fv) && mapContains(capEdges, fv)) {
+                                collectNestedLiveModesRec(ctx, autoPosTargets, adtMemo, capEdges, instCapEdges, liveSet, fv, visited, addedRev)
+                            }
+                        )
+                    },
+            }
+        })
+    }
+
+def collectReachableInstCapsForAuto(
+    ctx: InferCtx,
+    autoName: String,
+    capEdges: Map String (List (Type, Span, List String, Int)),
+    instCapEdges: Map String (List (List Type, Span, List String, Int)),
+    curVar: String,
+    visited: Map String Bool,
+    outRev: Cell (List (List Type, Span, List String, Int))
+): Void =
+    if (!mapContains(visited, curVar)) {
+        mapInsert(visited, curVar, true);
+        forEach(unwrapOr(mapGet(instCapEdges, curVar), Nil), ientry ->
+            outRev <- Cons(ientry, @outRev)
+        );
+        forEach(unwrapOr(mapGet(capEdges, curVar), Nil), entry -> {
+            let (tRaw, _, _, _) = entry;
+            let zt = zonkType(ctx.subst, tRaw);
+            match capVarKeyOpt(zt) {
+                Some(nextV) if (isModeVarName(nextV)) ->
+                    collectReachableInstCapsForAuto(ctx, autoName, capEdges, instCapEdges, nextV, visited, outRev),
+                Some(_) -> (),
+                None -> {
+                    let hasPosOverride = match findMatchedConceptInst(ctx, autoName, [zt]) {
+                        Some((false, _, _, _, _, _)) -> true,
+                        _ -> false,
+                    };
+                    if (!hasPosOverride) {
+                        forEach(ftvOrdered(zt), fv ->
+                            if (isModeVarName(fv)) {
+                                collectReachableInstCapsForAuto(ctx, autoName, capEdges, instCapEdges, fv, visited, outRev)
+                            }
+                        )
+                    }
+                },
+            }
+        })
+    }
+
+pub def finalizeCapsAndLocalAuto(
+    ctx: InferCtx,
+    ws: List WantedConstraint,
+    liveAfterStrat: List String,
+    envAfterStrat: List String
+): List WantedConstraint = {
+    let liveSet: Map String Bool = mapNew();
+    forEach(liveAfterStrat, v -> mapInsert(liveSet, v, true));
+    let envSet: Map String Bool = mapNew();
+    forEach(envAfterStrat, v -> {
+        mapInsert(envSet, v, true);
+        mapInsert(liveSet, v, true)
+    });
+    forEach(currentEnclosingCaps(ctx), ec ->
+        match capVarKeyOpt(zonkType(ctx.subst, ec)) {
+            Some(v) -> {
+                mapInsert(envSet, v, true);
+                mapInsert(liveSet, v, true)
+            },
+            None -> (),
+        }
+    );
+    let extCapNames = collectExternalCapNames(ctx);
+    let capEdges: Map String (List (Type, Span, List String, Int)) = mapNew();
+    let instCapEdges: Map String (List (List Type, Span, List String, Int)) = mapNew();
+    let capTypeByKey: Map String Type = mapNew();
+    let liveCapSourcesRev: Cell (List (String, Type)) = cell Nil;
+    let seenLiveCapSrc: Map String Bool = mapNew();
+    forEach(ws, (rw: WantedConstraint) -> if (rw.wcConcept == "$builtin.Cap") {
+        match rw.wcArgs {
+            Cons(cRaw, Cons(tRaw, _)) -> {
+                let zc = zonkType(ctx.subst, cRaw);
+                match capVarKeyOpt(zc) {
+                    Some(ck) -> {
+                        if (!mapContains(capTypeByKey, ck)) mapInsert(capTypeByKey, ck, zc);
+                        let prev = unwrapOr(mapGet(capEdges, ck), Nil);
+                        mapInsert(capEdges, ck, Cons((tRaw, rw.wcSpan, rw.wcChain, rw.wcOrigin), prev));
+                        if (mapContains(liveSet, ck) && !mapContains(seenLiveCapSrc, ck)) {
+                            mapInsert(seenLiveCapSrc, ck, true);
+                            liveCapSourcesRev <- Cons((ck, zc), @liveCapSourcesRev)
+                        }
+                    },
+                    None -> (),
+                }
+            },
+            _ -> (),
+        }
+    } else if (rw.wcConcept == "$builtin.InstCap") {
+        match rw.wcArgs {
+            Cons(cRaw, restArgs) -> {
+                let zc = zonkType(ctx.subst, cRaw);
+                match capVarKeyOpt(zc) {
+                    Some(ck) -> {
+                        if (!mapContains(capTypeByKey, ck)) mapInsert(capTypeByKey, ck, zc);
+                        let prev = unwrapOr(mapGet(instCapEdges, ck), Nil);
+                        mapInsert(instCapEdges, ck, Cons((restArgs, rw.wcSpan, rw.wcChain, rw.wcOrigin), prev));
+                        if (mapContains(liveSet, ck) && !mapContains(seenLiveCapSrc, ck)) {
+                            mapInsert(seenLiveCapSrc, ck, true);
+                            liveCapSourcesRev <- Cons((ck, zc), @liveCapSourcesRev)
+                        }
+                    },
+                    None -> (),
+                }
+            },
+            _ -> (),
+        }
+    });
+    // Preserve nested mode vars inside compound `Cap` targets (e.g. `() ->[.$m_f] String`)
+    // whenever those nested mode vars have captures or deferred instance caps AND an explicit
+    // positive auto-concept instance could match the compound wrapper, so explicit instances
+    // retain full priority over structural field unpacking without exploding ModeAdt graphs.
+    let autoPosTargets = match @liveCapSourcesRev {
+        Nil -> Nil,
+        _ -> ctxAutoPosTargets(ctx),
+    };
+    let adtPosMemo: Map String Bool = mapNew();
+    let worklist = cell (listMap(listRev(@liveCapSourcesRev), src -> { let (ck, _) = src; ck }));
+    while (match @worklist { Cons(_, _) -> true, Nil -> false }) {
+        let batch = @worklist;
+        worklist <- Nil;
+        let newlyAddedRev: Cell (List String) = cell Nil;
+        forEach(batch, ck ->
+            collectNestedLiveModesRec(ctx, autoPosTargets, adtPosMemo, capEdges, instCapEdges, liveSet, ck, mapNew(), newlyAddedRev)
+        );
+        forEach(listRev(@newlyAddedRev), nv -> {
+            if (!mapContains(seenLiveCapSrc, nv)) {
+                mapInsert(seenLiveCapSrc, nv, true);
+                let nTy = unwrapOr(mapGet(capTypeByKey, nv), TyVar(nv));
+                liveCapSourcesRev <- Cons((nv, nTy), @liveCapSourcesRev)
+            };
+            worklist <- Cons(nv, @worklist)
+        })
+    };
+    let outRev = residualBagNew();
+    // 1. Emit transitively compressed `$builtin.Cap` & `$builtin.InstCap` edges for live escaping capability vars.
+    forEach(listRev(@liveCapSourcesRev), src -> {
+        let (ck, zc) = src;
+        let targetsRev: Cell (List (Type, Span, List String, Int)) = cell Nil;
+        let instTargetsRev: Cell (List (List Type, Span, List String, Int)) = cell Nil;
+        collectTransitiveLiveCapTargets(ctx, capEdges, instCapEdges, liveSet, ck, mapNew(), targetsRev, instTargetsRev);
+        forEach(listRev(@targetsRev), entry -> {
+            let (tTy, sp, chain, orig) = entry;
+            let cleanTy = eraseDeadModeVarsInType(liveSet, zonkType(ctx.subst, tTy));
+            if (!typesEqual(zc, cleanTy)) {
+                pushResidualWantedFull(outRev, "$builtin.Cap", [zc, cleanTy], sp, orig, chain, Nil)
+            }
+        });
+        forEach(listRev(@instTargetsRev), ientry -> {
+            let (restArgs, sp, chain, orig) = ientry;
+            let cleanRest = listMap(restArgs, a -> eraseDeadModeVarsInType(liveSet, zonkType(ctx.subst, a)));
+            pushResidualWantedFull(outRev, "$builtin.InstCap", Cons(zc, cleanRest), sp, orig, chain, Nil)
+        })
+    });
+    // 2. Keep non-Cap constraints, discharging local closure auto-concept obligations
+    //    whose mode variable is not owned by an external parameter (`extCapNames`)
+    //    and not free in the outer environment (`envSet`, e.g. forward placeholders),
+    //    while promoting any deferred `$builtin.InstCap` reachable from that local closure
+    //    into `$builtin.InstAuto(autoConcept, concept, args...)`.
+    forEach(ws, (rw: WantedConstraint) ->
+        if (rw.wcConcept == "$builtin.Cap" || rw.wcConcept == "$builtin.InstCap") ()
+        else if (rw.wcConcept == "$builtin.InstAuto") {
+            let cleanArgs = listMap(rw.wcArgs, a -> eraseDeadModeVarsInType(liveSet, zonkType(ctx.subst, a)));
+            pushResidualWantedFull(outRev, "$builtin.InstAuto", cleanArgs, rw.wcSpan, rw.wcOrigin, rw.wcChain, Nil)
+        } else if (ctxIsAutoConcept(ctx, rw.wcConcept)) {
+            match rw.wcArgs {
+                Cons(a0, Nil) -> {
+                    let za = zonkType(ctx.subst, a0);
+                    let isLocalClosable = match capVarKeyOpt(za) {
+                        Some(mv) if (isModeVarName(mv)) -> !listContainsStr(extCapNames, mv) && !mapContains(envSet, mv),
+                        _ -> false,
+                    };
+                    if (isLocalClosable) {
+                        match capVarKeyOpt(za) {
+                            Some(mv) -> {
+                                let iOutRev: Cell (List (List Type, Span, List String, Int)) = cell Nil;
+                                collectReachableInstCapsForAuto(ctx, rw.wcConcept, capEdges, instCapEdges, mv, mapNew(), iOutRev);
+                                forEach(listRev(@iOutRev), ientry -> {
+                                    let (restArgs, isp, ichain, iorig) = ientry;
+                                    let cleanRest = listMap(restArgs, a -> eraseDeadModeVarsInType(liveSet, zonkType(ctx.subst, a)));
+                                    let useSp = if (rw.wcSpan.fileId != 0) rw.wcSpan else isp;
+                                    pushResidualWantedFull(outRev, "$builtin.InstAuto", Cons(TyCon(rw.wcConcept), cleanRest), useSp, iorig, ichain, Nil)
+                                })
+                            },
+                            None -> (),
+                        }
+                    } else {
+                        pushResidualWantedFull(outRev, rw.wcConcept, [za], rw.wcSpan, rw.wcOrigin, rw.wcChain, Nil)
+                    }
+                },
+                _ -> outRev.rbRev <- Cons(rw, @outRev.rbRev),
+            }
+        } else {
+            outRev.rbRev <- Cons(rw, @outRev.rbRev)
+        }
+    );
+    listRev(@outRev.rbRev)
+}
