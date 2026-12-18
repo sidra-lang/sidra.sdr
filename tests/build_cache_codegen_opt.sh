@@ -6,6 +6,7 @@ SIDRA_TEST_PREFIX="sidra_bcc_opt"
 _lt_parse_part_args 3 "$@"
 
 if _lt_want_part 1; then
+"$PYTHON" tests/incremental_bundle.py "$ABS_SIDRA" "$ABS_RUNTIME" "$TMP_DIR"
 # ==============================================================================
 # 1. Multi-module + upstream dep project for cache & codegen tests
 # ==============================================================================
