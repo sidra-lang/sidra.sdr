@@ -1,0 +1,366 @@
+// Three-tier collection, shared read locks and automatic GC (`cache_store.gc`).
+
+use std.option.{Some, None}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapRemove}
+use std.vec.{Vec, vecNew, vecLen, vecPush, vecGetOr}
+use std.str.intToStr
+use std.path.{pathJoin, pathDirname}
+use sys.fs.mkdirAll
+use sys.time.nowMs
+use host_ffi.{
+    hostFileMtimeMsOrNeg, hostLstatKind, hostDiskFreeBytes, writeFileAtomicQuiet, hostFlockOpen,
+    hostFlockDowngrade, hostFlockClose, hostSafeDirUnlinkReg
+}
+use cache_store.layout.{
+    cacheKeepGensDefault, cacheTtlMsDefault, cacheGcIntervalMs, cacheGenGraceMs,
+    cacheMaxBytesDefault, sidraGlobalCacheDir, cacheMinFreeBytesDefault, autoGcDisabled,
+    ensureActiveGen, normalizeSlashPath
+}
+use cache_store.traversal.{
+    samePhysicalDir, withSafeDirRoot, withSafeDirChild, withSafeDirChain, CacheFileEntry,
+    sortCacheFilesByMtimeAsc, cacheLockFilePath, isCustomBuildCacheRoot
+}
+use cache_store.generations.{
+    GenInfo, listVerifiedGenerations, sortGensByHeartbeatDesc, removeVerifiedGenSafe,
+    pruneVerifiedGenAtomic, reclaimVerifiedTrashDirs, scanShardedDirTier2, scanGenerationTier2
+}
+use cache_store.scripts.{sweepScriptsTier2, sweepWatchLiveTier2}
+use cache_store.legacy.{reclaimLegacyFlatCache, scanOrReclaimDeprecatedHomeCache}
+
+// ============================================================================
+// Core Three-Tier GC Engine
+// ============================================================================
+
+pub data CacheGcOpts {
+    gcoDryRun: Bool,
+    gcoKeepGens: Int,
+    gcoTtlMs: Int,
+    gcoTtlEnabled: Bool,
+    gcoMaxBytes: Int,
+    gcoMinFreeBytes: Int,
+    gcoGenGraceMs: Int,
+    gcoIncludeLegacy: Bool,
+    gcoIncludeScripts: Bool,
+    gcoPruneAllNonCurrentGens: Bool,
+    gcoIncludeGlobalLegacy: Bool,
+}
+
+pub data CacheGcReport {
+    gcrTier1Gens: Int,
+    gcrTier1Files: Int,
+    gcrTier1Bytes: Int,
+    gcrTier2Files: Int,
+    gcrTier2Bytes: Int,
+    gcrTier3Files: Int,
+    gcrTier3Bytes: Int,
+    gcrLegacyFiles: Int,
+    gcrLegacyBytes: Int,
+    gcrTier3Triggered: Bool,
+    gcrDryRun: Bool,
+}
+
+pub def runCacheGc(
+    globalCacheDir: String,
+    buildCacheDir: String,
+    currentGenId: String,
+    sidraHome: String,
+    opts: CacheGcOpts
+): CacheGcReport = {
+    let now = nowMs();
+    let t1Gens = cell 0;
+    let t1Files = cell 0;
+    let t1Bytes = cell 0;
+    let t2Files = cell 0;
+    let t2Bytes = cell 0;
+    let t3Files = cell 0;
+    let t3Bytes = cell 0;
+    let legFiles = cell 0;
+    let legBytes = cell 0;
+    let t3Triggered = cell false;
+
+    withSafeDirRoot(buildCacheDir, buildRootH -> {
+        // Reclaim any verified leftover `.sdr_trash_g_*` from prior interrupted GC runs
+        reclaimVerifiedTrashDirs(buildRootH, opts.gcoDryRun, t1Gens, t1Files, t1Bytes);
+
+        // ------------------------------------------------------------------
+        // Tier 1: Compiler Generation Isolation & Dead/Excess Gen Pruning
+        // ------------------------------------------------------------------
+        let gens = listVerifiedGenerations(buildRootH, currentGenId, sidraHome);
+        sortGensByHeartbeatDesc(gens);
+        let dummyGen = GenInfo {
+            giId: "", giExePath: "", giCompilerFp: "",
+            giHeartbeatMs: 0, giIsCurrent: false, giIsLive: false, giIsInstalled: false,
+        };
+        let liveKeptGens: Vec GenInfo = vecNew();
+        let keepQuota = if (opts.gcoKeepGens < 1) 1 else opts.gcoKeepGens;
+        let curCountsAgainstQuota = cell false;
+        let ci = cell 0;
+        let nGens = vecLen(gens);
+        while (@ci < nGens) {
+            let g = vecGetOr(gens, @ci, dummyGen);
+            if (g.giIsCurrent && !g.giIsInstalled) curCountsAgainstQuota <- true;
+            ci <- @ci + 1
+        };
+        let liveNonProtectedCount = cell (if (@curCountsAgainstQuota) 1 else 0);
+        let gi = cell 0;
+        while (@gi < nGens) {
+            let g = vecGetOr(gens, @gi, dummyGen);
+            let ageMs = if (g.giHeartbeatMs > 0) now - g.giHeartbeatMs else opts.gcoGenGraceMs;
+            let inGrace = opts.gcoGenGraceMs > 0 && ageMs < opts.gcoGenGraceMs;
+            let shouldPrune =
+                if (g.giIsCurrent) false
+                else if (opts.gcoPruneAllNonCurrentGens) true
+                else if (!g.giIsLive) {
+                    !inGrace
+                } else if (g.giIsInstalled) {
+                    false
+                } else {
+                    let slot = @liveNonProtectedCount;
+                    liveNonProtectedCount <- slot + 1;
+                    // Never prune any live generation whose heartbeat is within the in-flight grace window!
+                    slot >= keepQuota && !inGrace
+                };
+            if (shouldPrune) {
+                withSafeDirChild(buildRootH, "gen", genParentH ->
+                    if (opts.gcoDryRun) {
+                        t1Gens <- @t1Gens + 1;
+                        removeVerifiedGenSafe(genParentH, g.giId, true, true, true, t1Files, t1Bytes)
+                    } else if (pruneVerifiedGenAtomic(genParentH, g.giId, t1Files, t1Bytes)) {
+                        t1Gens <- @t1Gens + 1
+                    } else ()
+                )
+            } else {
+                vecPush(liveKeptGens, g)
+            };
+            gi <- @gi + 1
+        };
+
+        // ------------------------------------------------------------------
+        // Tier 2: Idle TTL Decay (Only verified cache artifacts older than TTL)
+        // ------------------------------------------------------------------
+        let survivors: Vec CacheFileEntry = vecNew();
+        let survivingBytes = cell 0;
+        let effTtl = if (opts.gcoTtlEnabled) opts.gcoTtlMs else -1;
+        let li = cell 0;
+        let nLive = vecLen(liveKeptGens);
+        while (@li < nLive) {
+            let g = vecGetOr(liveKeptGens, @li, dummyGen);
+            scanGenerationTier2(buildRootH, g.giId, now, effTtl, opts.gcoDryRun, t2Files, t2Bytes, survivors, survivingBytes);
+            li <- @li + 1
+        };
+        scanShardedDirTier2(buildRootH, ["native"], "native", now, effTtl, opts.gcoDryRun, t2Files, t2Bytes, survivors, survivingBytes);
+
+        // ------------------------------------------------------------------
+        // Tier 3: High-Watermark / Disk Free Space Safety Backstop
+        // ------------------------------------------------------------------
+        let curTotal = @survivingBytes;
+        let needFreeFromCap =
+            if (opts.gcoMaxBytes > 0 && curTotal > opts.gcoMaxBytes) {
+                let targetCap = (opts.gcoMaxBytes / 4) * 3;
+                curTotal - targetCap
+            } else 0;
+        let diskFree =
+            if (opts.gcoMinFreeBytes > 0) {
+                let probeDir = if (hostLstatKind(buildCacheDir) == 2) buildCacheDir else pathDirname(buildCacheDir);
+                hostDiskFreeBytes(probeDir)
+            } else -1;
+        let needFreeFromDisk =
+            if (opts.gcoMinFreeBytes > 0 && diskFree >= 0 && diskFree < opts.gcoMinFreeBytes) {
+                opts.gcoMinFreeBytes - diskFree
+            } else 0;
+        let bytesToReclaim =
+            if (needFreeFromCap >= needFreeFromDisk) needFreeFromCap
+            else needFreeFromDisk;
+
+        if (bytesToReclaim > 0 && vecLen(survivors) > 0) {
+            t3Triggered <- true;
+            sortCacheFilesByMtimeAsc(survivors);
+            let dummyFile = CacheFileEntry { cfeSegs: Nil, cfeFileName: "", cfeSize: 0, cfeMtimeMs: 0 };
+            let reclaimed = cell 0;
+            let fi = cell 0;
+            let nSurv = vecLen(survivors);
+            while (@fi < nSurv && @reclaimed < bytesToReclaim) {
+                let fe = vecGetOr(survivors, @fi, dummyFile);
+                // Enforce configured byte cap strictly under LOCK_EX (even during rapid bursts)
+                // while preserving the newest 75% working set; keep grace protection for low-disk-free
+                // pressure beyond the byte cap so builds on small disks don't thrash fresh artifacts.
+                let mustEvictForCap = @reclaimed < needFreeFromCap;
+                let inGraceFile = opts.gcoGenGraceMs > 0 && (now - fe.cfeMtimeMs < opts.gcoGenGraceMs);
+                if (mustEvictForCap || !inGraceFile) {
+                    if (opts.gcoDryRun) {
+                        t3Files <- @t3Files + 1;
+                        t3Bytes <- @t3Bytes + fe.cfeSize;
+                        reclaimed <- @reclaimed + fe.cfeSize
+                    } else {
+                        withSafeDirChain(buildRootH, fe.cfeSegs, shH ->
+                            if (hostSafeDirUnlinkReg(shH, fe.cfeFileName)) {
+                                t3Files <- @t3Files + 1;
+                                t3Bytes <- @t3Bytes + fe.cfeSize;
+                                reclaimed <- @reclaimed + fe.cfeSize
+                            }
+                        )
+                    }
+                };
+                fi <- @fi + 1
+            }
+        }
+    });
+
+    if (opts.gcoIncludeScripts && opts.gcoTtlEnabled) {
+        sweepScriptsTier2(globalCacheDir, now, opts.gcoTtlMs, opts.gcoDryRun, t2Files, t2Bytes);
+        sweepWatchLiveTier2(globalCacheDir, now, opts.gcoTtlMs, opts.gcoDryRun, t2Files, t2Bytes)
+    };
+
+    if (opts.gcoIncludeLegacy) {
+        let (lf, lb) = reclaimLegacyFlatCache(globalCacheDir, buildCacheDir, opts.gcoIncludeGlobalLegacy, opts.gcoDryRun);
+        legFiles <- lf;
+        legBytes <- lb;
+        let legacyHomeCache = pathJoin(sidraHome, "cache");
+        if (opts.gcoIncludeGlobalLegacy && !samePhysicalDir(globalCacheDir, legacyHomeCache)) {
+            scanOrReclaimDeprecatedHomeCache(legacyHomeCache, buildCacheDir, !opts.gcoDryRun, legFiles, legBytes)
+        }
+    };
+
+    CacheGcReport {
+        gcrTier1Gens: @t1Gens,
+        gcrTier1Files: @t1Files,
+        gcrTier1Bytes: @t1Bytes,
+        gcrTier2Files: @t2Files,
+        gcrTier2Bytes: @t2Bytes,
+        gcrTier3Files: @t3Files,
+        gcrTier3Bytes: @t3Bytes,
+        gcrLegacyFiles: @legFiles,
+        gcrLegacyBytes: @legBytes,
+        gcrTier3Triggered: @t3Triggered,
+        gcrDryRun: opts.gcoDryRun,
+    }
+}
+
+// ============================================================================
+// OS-Native RW Lock Coordination (`flock` / `LockFileEx`) & Throttled Auto-GC
+// ============================================================================
+
+def gReadLockHandles: Map String Int = mapNew()
+def gReadLockRefs: Map String Int = mapNew()
+def gAutoGcCheckedDir: Cell String = cell ""
+
+/// Acquire a process-ref-counted shared (`LOCK_SH`) lock on `<buildCacheDir>/.cache.lock`
+/// while running `body()`. Automatically runs throttled periodic auto-GC under a non-blocking
+/// exclusive (`LOCK_EX | LOCK_NB`) lock before downgrading to `LOCK_SH` whenever `.gc_stamp`
+/// is due and no other builder/GC holds the lock.
+/// Releases `LOCK_SH` deterministically when the outermost call returns (and the OS kernel
+/// auto-releases on crash/SIGKILL). Hot builds execute 0 `opendir()` calls.
+pub def withBuildCacheReadLock(
+    buildCacheDir: String,
+    genId: String,
+    exeP: String,
+    compilerFp: String,
+    sidraHome: String,
+    body: () -> a
+): a = {
+    let normDir = normalizeSlashPath(buildCacheDir);
+    let curRef = match mapGet(gReadLockRefs, normDir) { Some(n) -> n, None -> 0 };
+    if (curRef > 0) {
+        mapInsert(gReadLockRefs, normDir, curRef + 1);
+        ensureActiveGen(buildCacheDir, genId, exeP, compilerFp);
+        let res = body();
+        let nextRef = match mapGet(gReadLockRefs, normDir) { Some(n) -> n - 1, None -> 0 };
+        if (nextRef <= 0) {
+            let _ = mapRemove(gReadLockRefs, normDir);
+            match mapGet(gReadLockHandles, normDir) {
+                Some(h) -> {
+                    let _ = mapRemove(gReadLockHandles, normDir);
+                    if (h > 0) { let _ = hostFlockClose(h); () }
+                },
+                None -> (),
+            }
+        } else {
+            mapInsert(gReadLockRefs, normDir, nextRef)
+        };
+        res
+    } else {
+        let _ = mkdirAll(buildCacheDir);
+        let lockPath = cacheLockFilePath(buildCacheDir);
+        let acquiredHandle = cell (-1);
+
+        // Fast-path check `.gc_stamp` before deciding whether to attempt non-blocking LOCK_EX auto-GC
+        let shouldTryAutoGc =
+            !autoGcDisabled()
+            && @gAutoGcCheckedDir != normDir
+            && hostLstatKind(buildCacheDir) == 2
+            && {
+                let intervalMs = cacheGcIntervalMs();
+                let stampPath = pathJoin(buildCacheDir, ".gc_stamp");
+                let now = nowMs();
+                let lastMt = hostFileMtimeMsOrNeg(stampPath);
+                !(intervalMs > 0 && lastMt > 0 && now - lastMt < intervalMs)
+            };
+
+        if (shouldTryAutoGc) {
+            gAutoGcCheckedDir <- normDir;
+            // Try non-blocking exclusive lock (mode 3 = LOCK_EX | LOCK_NB).
+            // If ANY other builder holds LOCK_SH or another GC holds LOCK_EX, returns 0 (BUSY) immediately.
+            let exH = hostFlockOpen(lockPath, 3);
+            if (exH > 0) {
+                // Double-check `.gc_stamp` under LOCK_EX so back-to-back processes never duplicate GC.
+                let intervalMs2 = cacheGcIntervalMs();
+                let stampPath2 = pathJoin(buildCacheDir, ".gc_stamp");
+                let now2 = nowMs();
+                let lastMt2 = hostFileMtimeMsOrNeg(stampPath2);
+                let stillDue = !(intervalMs2 > 0 && lastMt2 > 0 && now2 - lastMt2 < intervalMs2);
+                if (stillDue) {
+                    writeFileAtomicQuiet(stampPath2, intToStr(now2) + "\n");
+                    let ttlMs = cacheTtlMsDefault();
+                    let globalDir = sidraGlobalCacheDir();
+                    let customBuild = isCustomBuildCacheRoot(globalDir, buildCacheDir);
+                    let opts = CacheGcOpts {
+                        gcoDryRun: false,
+                        gcoKeepGens: cacheKeepGensDefault(),
+                        gcoTtlMs: ttlMs,
+                        gcoTtlEnabled: ttlMs > 0,
+                        gcoMaxBytes: cacheMaxBytesDefault(),
+                        gcoMinFreeBytes: cacheMinFreeBytesDefault(),
+                        gcoGenGraceMs: cacheGenGraceMs(),
+                        gcoIncludeLegacy: false,
+                        gcoIncludeScripts: !customBuild,
+                        gcoPruneAllNonCurrentGens: false,
+                        gcoIncludeGlobalLegacy: false,
+                    };
+                    let _ = runCacheGc(globalDir, buildCacheDir, genId, sidraHome, opts);
+                    ()
+                };
+                // Downgrade LOCK_EX -> LOCK_SH for the remainder of our build.
+                if (hostFlockDowngrade(exH) == 0) {
+                    acquiredHandle <- exH
+                } else {
+                    let _ = hostFlockClose(exH);
+                    acquiredHandle <- hostFlockOpen(lockPath, 0)
+                }
+            } else {
+                // Busy (another builder or GC is active): acquire blocking LOCK_SH so we wait
+                // if a GC holds LOCK_EX and proceed concurrently if another builder holds LOCK_SH.
+                acquiredHandle <- hostFlockOpen(lockPath, 0)
+            }
+        } else {
+            if (@gAutoGcCheckedDir != normDir && !autoGcDisabled()) {
+                gAutoGcCheckedDir <- normDir
+            };
+            acquiredHandle <- hostFlockOpen(lockPath, 0)
+        };
+
+        let h = @acquiredHandle;
+        mapInsert(gReadLockHandles, normDir, h);
+        mapInsert(gReadLockRefs, normDir, 1);
+        ensureActiveGen(buildCacheDir, genId, exeP, compilerFp);
+        let res = body();
+        let nextRef = match mapGet(gReadLockRefs, normDir) { Some(n) -> n - 1, None -> 0 };
+        if (nextRef <= 0) {
+            let _ = mapRemove(gReadLockRefs, normDir);
+            let _ = mapRemove(gReadLockHandles, normDir);
+            if (h > 0) { let _ = hostFlockClose(h); () }
+        } else {
+            mapInsert(gReadLockRefs, normDir, nextRef)
+        };
+        res
+    }
+}

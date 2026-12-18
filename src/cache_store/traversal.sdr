@@ -1,0 +1,355 @@
+// Path identity, directory handles, file statistics, survivor sorting and write locks (`cache_store.traversal`).
+
+use std.option.{Some, None}
+use std.result.{Result, Ok, Err}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapRemove}
+use std.vec.{Vec, vecWithCap, vecLen, vecPush, vecGetOr, vecSet}
+use std.bytes.{bytesWithCap, bytesPushByte, bytesToString}
+use std.str.strStartsWith
+use std.path.{pathJoin, pathDirname, pathBasename}
+use sys.env.hostOs
+use host_ffi.{
+    hostRealpath, hostLstatKind, hostFlockOpen, hostFlockClose, hostSafeDirOpenRoot,
+    hostSafeDirOpenChild, hostSafeDirClose, hostSafeDirListNames, hostSafeDirStat,
+    hostSafeDirUnlinkReg, hostSafeDirRmdir
+}
+use cache_store.layout.{isKnownCacheFile, isTwoHexShardName, normalizeSlashPath}
+
+def asciiLowerStr(s: String): String = {
+    let n = strLen(s);
+    let out = bytesWithCap(n);
+    let i = cell 0;
+    while (@i < n) {
+        let b = strByteAt(s, @i);
+        if (b >= 65 && b <= 90) bytesPushByte(out, b + 32)
+        else bytesPushByte(out, b);
+        i <- @i + 1
+    };
+    bytesToString(out)
+}
+
+def normalizePathForCmp(p: String): String = {
+    let norm = normalizeSlashPath(p);
+    if (hostOs() == "windows") asciiLowerStr(norm) else norm
+}
+
+def canonicalPathRec(p: String, depth: Int): String =
+    if (depth > 32) normalizePathForCmp(p)
+    else match hostRealpath(p) {
+        Some(rp) -> normalizePathForCmp(rp),
+        None -> {
+            let np = normalizeSlashPath(p);
+            let parent = pathDirname(np);
+            let base = pathBasename(np);
+            if (parent == np || strLen(parent) == 0 || strLen(base) == 0 || base == ".") {
+                normalizePathForCmp(np)
+            } else {
+                let cp = canonicalPathRec(parent, depth + 1);
+                normalizePathForCmp(pathJoin(cp, base))
+            }
+        },
+    }
+
+def sameNormalizedPath(a: String, b: String): Bool =
+    normalizePathForCmp(a) == normalizePathForCmp(b)
+
+pub def samePhysicalDir(a: String, b: String): Bool =
+    sameNormalizedPath(a, b) || canonicalPathRec(a, 0) == canonicalPathRec(b, 0)
+
+pub def isPathUnderDir(path: String, parentDir: String): Bool = {
+    let np = normalizeSlashPath(path);
+    let nd = normalizeSlashPath(parentDir);
+    if (strLen(nd) == 0) false
+    else strStartsWith(np, nd + "/")
+}
+
+// ============================================================================
+// Directory-Handle-Bound (`O_NOFOLLOW`) Traversal & Stats Helpers
+// ============================================================================
+
+pub def withSafeDirRoot(path: String, f: Ptr -> Void): Void =
+    match hostSafeDirOpenRoot(path) {
+        None -> (),
+        Some(h) -> {
+            f(h);
+            hostSafeDirClose(h)
+        },
+    }
+
+pub def withSafeDirChild(parentH: Ptr, seg: String, f: Ptr -> Void): Void =
+    match hostSafeDirOpenChild(parentH, seg) {
+        None -> (),
+        Some(ch) -> {
+            f(ch);
+            hostSafeDirClose(ch)
+        },
+    }
+
+/// Open a relative chain of single path components from `startH` with `O_NOFOLLOW` at EVERY step.
+/// Calls `f` with the final directory handle iff every intermediate directory is a real directory.
+pub def withSafeDirChain(startH: Ptr, segs: List String, f: Ptr -> Void): Void =
+    match segs {
+        Nil -> f(startH),
+        Cons(seg, rest) ->
+            match hostSafeDirOpenChild(startH, seg) {
+                None -> (),
+                Some(ch) -> {
+                    withSafeDirChain(ch, rest, f);
+                    hostSafeDirClose(ch)
+                },
+            },
+    }
+
+/// Iteratively count regular (`S_ISREG`) files and total bytes under `rootDir` using
+/// directory-handle-bound `O_NOFOLLOW` traversal (never follows symlinks at any level).
+pub def dirStatsSafeIter(rootDir: String): (Int, Int) = {
+    let files = cell 0;
+    let bytes = cell 0;
+    withSafeDirRoot(rootDir, rootH -> dirStatsSafeFromHandle(rootH, files, bytes));
+    (@files, @bytes)
+}
+
+pub def dirStatsSafeFromHandle(startH: Ptr, filesOut: Cell Int, bytesOut: Cell Int): Void = {
+    // Iterative DFS storing relative child chains? Even cleaner: stack of open handles
+    // bounded by directory depth (typically <= 6); pop & close as we unwind.
+    let stack: Vec (Ptr, Bool) = vecWithCap(32);
+    vecPush(stack, (startH, false));
+    let top = cell 1;
+    while (@top > 0) {
+        let idx = @top - 1;
+        top <- idx;
+        let (curH, owned) = vecGetOr(stack, idx, (startH, false));
+        match hostSafeDirListNames(curH) {
+            None -> (),
+            Some(entries) -> {
+                let rem = cell entries;
+                while (match @rem { Nil -> false, _ -> true }) {
+                    match @rem {
+                        Cons(nm, tl) -> {
+                            rem <- tl;
+                            let (kind, sz0, _) = hostSafeDirStat(curH, nm);
+                            if (kind == 2) {
+                                match hostSafeDirOpenChild(curH, nm) {
+                                    Some(ch) -> {
+                                        if (@top < vecLen(stack)) {
+                                            vecSet(stack, @top, (ch, true));
+                                            top <- @top + 1
+                                        } else {
+                                            vecPush(stack, (ch, true));
+                                            top <- @top + 1
+                                        }
+                                    },
+                                    None -> (),
+                                }
+                            } else if (kind == 1) {
+                                filesOut <- @filesOut + 1;
+                                if (sz0 > 0) bytesOut <- @bytesOut + sz0
+                            }
+                        },
+                        Nil -> (),
+                    }
+                }
+            },
+        };
+        if (owned) hostSafeDirClose(curH)
+    }
+}
+
+/// Count only Sidra-allowlisted regular files under a generation handle (used for accurate status/GC stats).
+pub def countGenAllowlistedFiles(genH: Ptr, filesOut: Cell Int, bytesOut: Cell Int): Void = {
+    let countSharded = (cat: String, catH: Ptr) ->
+        match hostSafeDirListNames(catH) {
+            None -> (),
+            Some(shards) -> {
+                let sCur = cell shards;
+                while (match @sCur { Nil -> false, _ -> true }) {
+                    match @sCur {
+                        Cons(sh, stl) -> {
+                            sCur <- stl;
+                            if (isTwoHexShardName(sh)) {
+                                withSafeDirChild(catH, sh, shH ->
+                                    match hostSafeDirListNames(shH) {
+                                        None -> (),
+                                        Some(entries) -> {
+                                            let eCur = cell entries;
+                                            while (match @eCur { Nil -> false, _ -> true }) {
+                                                match @eCur {
+                                                    Cons(nm, etl) -> {
+                                                        eCur <- etl;
+                                                        if (isKnownCacheFile(cat, nm)) {
+                                                            let (kind, sz0, _) = hostSafeDirStat(shH, nm);
+                                                            if (kind == 1) {
+                                                                filesOut <- @filesOut + 1;
+                                                                if (sz0 > 0) bytesOut <- @bytesOut + sz0
+                                                            }
+                                                        }
+                                                    },
+                                                    Nil -> (),
+                                                }
+                                            }
+                                        },
+                                    }
+                                )
+                            }
+                        },
+                        Nil -> (),
+                    }
+                }
+            },
+        };
+    withSafeDirChild(genH, "cgu", cguH -> countSharded("cgu", cguH));
+    withSafeDirChild(genH, "proj", projH -> {
+        withSafeDirChild(projH, "deps", h -> countSharded("deps", h));
+        withSafeDirChild(projH, "sdrbuild", h -> countSharded("sdrbuild", h));
+        withSafeDirChild(projH, "sdri", h -> countSharded("sdri", h));
+        withSafeDirChild(projH, "sdrmeta", h -> countSharded("sdrmeta", h))
+    });
+    let (mk, msz, _) = hostSafeDirStat(genH, ".meta");
+    if (mk == 1) {
+        filesOut <- @filesOut + 1;
+        if (msz > 0) bytesOut <- @bytesOut + msz
+    };
+    let (hk, hsz, _) = hostSafeDirStat(genH, ".heartbeat");
+    if (hk == 1) {
+        filesOut <- @filesOut + 1;
+        if (hsz > 0) bytesOut <- @bytesOut + hsz
+    }
+}
+
+pub def removeRegularTreeNoFollow(dirH: Ptr, filesOut: Cell Int, bytesOut: Cell Int): Void =
+    match hostSafeDirListNames(dirH) {
+        None -> (),
+        Some(entries) -> {
+            let cur = cell entries;
+            while (match @cur { Nil -> false, _ -> true }) {
+                match @cur {
+                    Cons(nm, tl) -> {
+                        cur <- tl;
+                        let (kind, sz0, _) = hostSafeDirStat(dirH, nm);
+                        if (kind == 1) {
+                            let sz = if (sz0 > 0) sz0 else 0;
+                            if (hostSafeDirUnlinkReg(dirH, nm)) {
+                                filesOut <- @filesOut + 1;
+                                bytesOut <- @bytesOut + sz
+                            }
+                        } else if (kind == 2) {
+                            withSafeDirChild(dirH, nm, ch -> removeRegularTreeNoFollow(ch, filesOut, bytesOut));
+                            let _ = hostSafeDirRmdir(dirH, nm);
+                            ()
+                        }
+                    },
+                    Nil -> (),
+                }
+            }
+        },
+    }
+
+// ============================================================================
+// Survivor Tracking & Stack-Safe Bottom-Up Merge Sort
+// ============================================================================
+
+/// Identifies a surviving sharded regular file by its relative component chain from `buildCacheDir`,
+/// so Tier-3 deletion always re-descends via `O_NOFOLLOW` handles (zero raw-path `unlink`).
+pub data CacheFileEntry {
+    cfeSegs: List String,
+    cfeFileName: String,
+    cfeSize: Int,
+    cfeMtimeMs: Int,
+}
+
+pub def sortCacheFilesByMtimeAsc(v: Vec CacheFileEntry): Void = {
+    let n = vecLen(v);
+    if (n <= 1) ()
+    else {
+        let dummy = CacheFileEntry { cfeSegs: Nil, cfeFileName: "", cfeSize: 0, cfeMtimeMs: 0 };
+        let tmp: Vec CacheFileEntry = vecWithCap(n);
+        let k = cell 0;
+        while (@k < n) {
+            vecPush(tmp, dummy);
+            k <- @k + 1
+        };
+        let width = cell 1;
+        while (@width < n) {
+            let w = @width;
+            let left = cell 0;
+            while (@left < n) {
+                let l0 = @left;
+                let mid0 = l0 + w;
+                let mid = if (mid0 < n) mid0 else n;
+                let r0 = l0 + w * 2;
+                let right = if (r0 < n) r0 else n;
+                let i = cell l0;
+                let j = cell mid;
+                let out = cell l0;
+                while (@i < mid && @j < right) {
+                    let a = vecGetOr(v, @i, dummy);
+                    let b = vecGetOr(v, @j, dummy);
+                    if (a.cfeMtimeMs < b.cfeMtimeMs || (a.cfeMtimeMs == b.cfeMtimeMs && a.cfeFileName <= b.cfeFileName)) {
+                        vecSet(tmp, @out, a);
+                        i <- @i + 1
+                    } else {
+                        vecSet(tmp, @out, b);
+                        j <- @j + 1
+                    };
+                    out <- @out + 1
+                };
+                while (@i < mid) {
+                    vecSet(tmp, @out, vecGetOr(v, @i, dummy));
+                    i <- @i + 1;
+                    out <- @out + 1
+                };
+                while (@j < right) {
+                    vecSet(tmp, @out, vecGetOr(v, @j, dummy));
+                    j <- @j + 1;
+                    out <- @out + 1
+                };
+                left <- l0 + w * 2
+            };
+            let c = cell 0;
+            while (@c < n) {
+                vecSet(v, @c, vecGetOr(tmp, @c, dummy));
+                c <- @c + 1
+            };
+            width <- w * 2
+        }
+    }
+}
+
+pub def cacheLockFilePath(buildCacheDir: String): String =
+    pathJoin(buildCacheDir, ".cache.lock")
+
+pub def isCustomBuildCacheRoot(globalCacheDir: String, buildCacheDir: String): Bool =
+    !samePhysicalDir(buildCacheDir, pathJoin(globalCacheDir, "build"))
+
+def gActiveWriteLockDirs: Map String Bool = mapNew()
+
+/// Run `body()` under a blocking exclusive (`LOCK_EX`) OS file lock on `<buildCacheDir>/.cache.lock`.
+/// Re-entrant on the exact same physical directory within this process (preventing self-deadlock
+/// across symlinked/aliased paths), and fails closed if `buildCacheDir` is a symlink/non-directory
+/// or if the exclusive lock cannot be acquired (never falls back to lock-free deletion).
+pub def withBuildCacheWriteLock(buildCacheDir: String, body: () -> a): Result a String = {
+    let kind = hostLstatKind(buildCacheDir);
+    if (kind == 0) {
+        Ok(body())
+    } else if (kind != 2) {
+        Err("refusing to modify non-directory cache root '" + buildCacheDir + "'")
+    } else {
+        let lockKey = canonicalPathRec(buildCacheDir, 0);
+        match mapGet(gActiveWriteLockDirs, lockKey) {
+            Some(true) -> Ok(body()),
+            _ -> {
+                let lockPath = cacheLockFilePath(buildCacheDir);
+                let h = hostFlockOpen(lockPath, 2);
+                if (h <= 0) {
+                    Err("failed to acquire exclusive cache lock '" + lockPath + "'")
+                } else {
+                    mapInsert(gActiveWriteLockDirs, lockKey, true);
+                    let res = body();
+                    let _ = mapRemove(gActiveWriteLockDirs, lockKey);
+                    let _ = hostFlockClose(h);
+                    Ok(res)
+                }
+            },
+        }
+    }
+}

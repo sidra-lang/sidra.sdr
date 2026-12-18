@@ -1,0 +1,561 @@
+// Policy defaults, artifact names, sharding and active generation setup (`cache_store.layout`).
+
+use std.option.{Option, Some, None}
+use std.result.{Ok, Err}
+use std.str.{intToStr, parseInt, strStartsWith, strEndsWith, strIndexOfByte}
+use std.path.pathJoin
+use sys.env.{getEnv, hostOs}
+use sys.fs.{fileExists, fileSize, mkdirAll}
+use sys.time.nowMs
+use host_ffi.{hostFileIdentity, hostFileMtimeMsOrNeg, hostLstatMeta, hostTouchFile, writeFileAtomicQuiet}
+use fast_hash.fastHash128Hex
+
+// ============================================================================
+// Constants, Overflow-Safe Arithmetic & Policy Defaults
+// ============================================================================
+
+def kMaxInt64: Int = 9223372036854775807
+def kDefaultKeepGens: Int = 3
+def kDefaultTtlDays: Int = 14
+def kDefaultTouchThrottleSecs: Int = 3600
+def kDefaultGcIntervalSecs: Int = 300
+def kDefaultGenGraceSecs: Int = 600
+def kDefaultMaxMb: Int = 2048
+def kDefaultMinFreeGb: Int = 10
+def kHeartbeatRefreshMs: Int = 60000
+pub def kStaleTmpAgeMs: Int = 600000
+pub def kScriptStaleTmpAgeMs: Int = 86400000
+
+pub def checkedMulPos(a: Int, b: Int): Option Int =
+    if (a < 0 || b <= 0) None
+    else if (a == 0) Some(0)
+    else if (a > kMaxInt64 / b) None
+    else Some(a * b)
+
+def satMulPos(a: Int, b: Int): Int =
+    match checkedMulPos(a, b) {
+        Some(v) -> v,
+        None -> if (a <= 0 || b <= 0) 0 else kMaxInt64,
+    }
+
+def readEnvNonNegInt(name: String, fallback: Int): Int =
+    match getEnv(name) {
+        Some(raw) -> match parseInt(raw) {
+            Ok(n) if (n >= 0) -> n,
+            _ -> fallback,
+        },
+        None -> fallback,
+    }
+
+pub def cacheKeepGensDefault(): Int = {
+    let n = readEnvNonNegInt("SIDRA_CACHE_KEEP_GENS", kDefaultKeepGens);
+    if (n < 1) 1 else n
+}
+
+pub def cacheTtlMsDefault(): Int = {
+    let days = readEnvNonNegInt("SIDRA_CACHE_TTL_DAYS", kDefaultTtlDays);
+    satMulPos(days, 86400000)
+}
+
+def cacheTouchThrottleMs(): Int =
+    satMulPos(readEnvNonNegInt("SIDRA_CACHE_TOUCH_INTERVAL_SECS", kDefaultTouchThrottleSecs), 1000)
+
+pub def cacheGcIntervalMs(): Int =
+    satMulPos(readEnvNonNegInt("SIDRA_CACHE_GC_INTERVAL_SECS", kDefaultGcIntervalSecs), 1000)
+
+pub def cacheGenGraceMs(): Int =
+    satMulPos(readEnvNonNegInt("SIDRA_CACHE_GEN_GRACE_SECS", kDefaultGenGraceSecs), 1000)
+
+def fallbackMaxBytesFromGbOrDefault(): Int =
+    match getEnv("SIDRA_CACHE_MAX_GB") {
+        Some(raw) -> match parseInt(raw) {
+            Ok(gb) if (gb >= 0) -> satMulPos(gb, 1073741824),
+            _ -> satMulPos(kDefaultMaxMb, 1048576),
+        },
+        None -> satMulPos(kDefaultMaxMb, 1048576),
+    }
+
+pub def cacheMaxBytesDefault(): Int =
+    match getEnv("SIDRA_CACHE_MAX_MB") {
+        Some(raw) -> match parseInt(raw) {
+            Ok(mb) if (mb >= 0) -> satMulPos(mb, 1048576),
+            _ -> fallbackMaxBytesFromGbOrDefault(),
+        },
+        None -> fallbackMaxBytesFromGbOrDefault(),
+    }
+
+/// Returns true iff `p` is an absolute path (POSIX `/...`, or Windows drive/UNC path).
+def isAbsCachePath(p: String): Bool = {
+    let n = strLen(p);
+    if (n == 0) false
+    else {
+        let b0 = strByteAt(p, 0);
+        if (hostOs() == "windows") {
+            if (n >= 2 && (b0 == 47 || b0 == 92)) {
+                let b1 = strByteAt(p, 1);
+                b1 == 47 || b1 == 92
+            } else if (n >= 3 && strByteAt(p, 1) == 58) {
+                let b2 = strByteAt(p, 2);
+                b2 == 47 || b2 == 92
+            } else false
+        } else b0 == 47
+    }
+}
+
+def defaultXdgFallbackCacheDir(): String =
+    match getEnv("HOME") {
+        Some(home) if (strLen(home) > 0) -> pathJoin(pathJoin(home, ".cache"), "sidra"),
+        _ -> match getEnv("USERPROFILE") {
+            Some(up) if (strLen(up) > 0) -> pathJoin(pathJoin(up, ".cache"), "sidra"),
+            _ -> match getEnv("TEMP") {
+                Some(tmp) if (strLen(tmp) > 0) -> pathJoin(pathJoin(tmp, ".cache"), "sidra"),
+                _ -> "/tmp/.cache/sidra",
+            },
+        },
+    }
+
+/// Resolve Sidra's global disposable cache root (`build/`, `scripts/`, `benches/`, `watch-live/`):
+///   1. `$XDG_CACHE_HOME/sidra` when `XDG_CACHE_HOME` is an absolute path (XDG Base Directory Spec);
+///   2. `$SIDRA_HOME/cache` when `SIDRA_HOME` is explicitly set (preserves isolated `SIDRA_HOME` sandboxes);
+///   3. `$HOME/.cache/sidra` (standard XDG fallback; `$USERPROFILE/.cache/sidra` on Windows).
+/// Note: `SIDRA_CACHE_DIR` overrides the build cache root at highest priority in `sidraBuildCacheDir()`.
+pub def sidraGlobalCacheDir(): String =
+    normalizeSlashPath(
+        match getEnv("XDG_CACHE_HOME") {
+            Some(xdg) if (isAbsCachePath(xdg)) -> pathJoin(xdg, "sidra"),
+            _ -> match getEnv("SIDRA_HOME") {
+                Some(sh) if (strLen(sh) > 0) -> pathJoin(sh, "cache"),
+                _ -> defaultXdgFallbackCacheDir(),
+            },
+        }
+    )
+
+/// Resolve Sidra's build cache root:
+///   `SIDRA_CACHE_DIR` > `$XDG_CACHE_HOME/sidra/build` > (`$SIDRA_HOME/cache/build` if set) > `$HOME/.cache/sidra/build`.
+pub def sidraBuildCacheDir(): String =
+    match getEnv("SIDRA_CACHE_DIR") {
+        Some(d) if (strLen(d) > 0) -> d,
+        _ -> pathJoin(sidraGlobalCacheDir(), "build"),
+    }
+
+pub def cacheMinFreeBytesDefault(): Int =
+    match getEnv("SIDRA_CACHE_MIN_FREE_MB") {
+        Some(raw) -> match parseInt(raw) {
+            Ok(mb) if (mb >= 0) -> satMulPos(mb, 1048576),
+            _ -> satMulPos(readEnvNonNegInt("SIDRA_CACHE_MIN_FREE_GB", kDefaultMinFreeGb), 1073741824),
+        },
+        None -> satMulPos(readEnvNonNegInt("SIDRA_CACHE_MIN_FREE_GB", kDefaultMinFreeGb), 1073741824),
+    }
+
+pub def autoGcDisabled(): Bool =
+    match getEnv("SIDRA_CACHE_NO_AUTO_GC") {
+        Some("1") -> true,
+        Some("true") -> true,
+        _ -> false,
+    }
+
+// ============================================================================
+// 2-Hex Prefix Sharding & Strict Sidra Cache Filename Grammar (SSOT)
+// ============================================================================
+
+def isDigitByteCs(c: Int): Bool =
+    c >= 48 && c <= 57
+
+def isHexLowerByte(c: Int): Bool =
+    (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+
+def isAllDigitsRange(s: String, start: Int, endIdx: Int): Bool =
+    if (start < 0 || endIdx > strLen(s) || endIdx <= start) false
+    else {
+        let ok = cell true;
+        let i = cell start;
+        while (@i < endIdx && @ok) {
+            if (!isDigitByteCs(strByteAt(s, @i))) ok <- false;
+            i <- @i + 1
+        };
+        @ok
+    }
+
+def isAllLowerHexRange(s: String, start: Int, endIdx: Int): Bool =
+    if (start < 0 || endIdx > strLen(s) || endIdx <= start) false
+    else {
+        let ok = cell true;
+        let i = cell start;
+        while (@i < endIdx && @ok) {
+            if (!isHexLowerByte(strByteAt(s, @i))) ok <- false;
+            i <- @i + 1
+        };
+        @ok
+    }
+
+def isExactHexTagged(nm: String, pfx: String, hexLen: Int, ext: String): Bool = {
+    let lp = strLen(pfx);
+    let le = strLen(ext);
+    strLen(nm) == lp + hexLen + le
+    && strStartsWith(nm, pfx)
+    && strEndsWith(nm, ext)
+    && isAllLowerHexRange(nm, lp, lp + hexLen)
+}
+
+/// Strictly match `"<digits>_<digits>"` (or `"<digits>.<digits>"` with `sepByte`).
+def isTwoDigitPair(s: String, start: Int, endIdx: Int, sepByte: Int): Bool =
+    if (start < 0 || endIdx > strLen(s) || endIdx - start < 3) false
+    else match strIndexOfByte(s, sepByte, start) {
+        Some(sep) if (sep > start && sep + 1 < endIdx) ->
+            isAllDigitsRange(s, start, sep) && isAllDigitsRange(s, sep + 1, endIdx),
+        _ -> false,
+    }
+
+/// Match strictly Sidra's `writeFileAtomicQuiet` temporary file: `.sdr_tmp_<pid>_<seq>`.
+def isStrictSdrTmpName(nm: String): Bool =
+    strStartsWith(nm, ".sdr_tmp_") && isTwoDigitPair(nm, 9, strLen(nm), 95)
+
+/// Match strictly Sidra's temporary script executable: `(s_|e_)<24hex>.tmp.<pid>(.exe)?`.
+def isStrictScriptTmpBinName(nm: String): Bool = {
+    let n = strLen(nm);
+    if (n >= 32 && (strStartsWith(nm, "s_") || strStartsWith(nm, "e_")) && isAllLowerHexRange(nm, 2, 26) && strSlice(nm, 26, 31) == ".tmp.") {
+        let bodyEnd = if (strEndsWith(nm, ".exe")) n - 4 else n;
+        isAllDigitsRange(nm, 31, bodyEnd)
+    } else false
+}
+
+/// Match strictly compiler-emitted per-category temporary files (never arbitrary `*.tmp.*`).
+pub def isStrictCategoryTmpFile(cat: String, nm: String): Bool =
+    if (isStrictSdrTmpName(nm)) true
+    else if (cat == "cgu") {
+        // `cgu_<24hex>.o.tmp.<pid>.<idx>.o` or `.ll`
+        let n = strLen(nm);
+        if (n >= 40 && strStartsWith(nm, "cgu_") && isAllLowerHexRange(nm, 4, 28) && strSlice(nm, 28, 35) == ".o.tmp.") {
+            if (strEndsWith(nm, ".o")) isTwoDigitPair(nm, 35, n - 2, 46)
+            else if (strEndsWith(nm, ".ll")) isTwoDigitPair(nm, 35, n - 3, 46)
+            else false
+        } else false
+    } else if (cat == "native") {
+        // `nat_<24hex>.o.tmp.<pid>.<idx>.(o|d)` or `nat_<24hex>.o.deps.tmp.<pid>`
+        let n = strLen(nm);
+        if (n >= 40 && strStartsWith(nm, "nat_") && isAllLowerHexRange(nm, 4, 28) && strSlice(nm, 28, 35) == ".o.tmp.") {
+            if (strEndsWith(nm, ".o") || strEndsWith(nm, ".d")) isTwoDigitPair(nm, 35, n - 2, 46)
+            else false
+        } else if (n >= 41 && strStartsWith(nm, "nat_") && isAllLowerHexRange(nm, 4, 28) && strSlice(nm, 28, 40) == ".o.deps.tmp.") {
+            isAllDigitsRange(nm, 40, n)
+        } else false
+    } else if (cat == "scripts") {
+        // `(s_|e_)<24hex>(.exe)?.deps.tmp.<pid>` or `(s_|e_)<24hex>.tmp.<pid>(.exe)?`
+        if (isStrictScriptTmpBinName(nm)) true
+        else {
+            let n = strLen(nm);
+            if (n >= 37 && (strStartsWith(nm, "s_") || strStartsWith(nm, "e_")) && isAllLowerHexRange(nm, 2, 26)) {
+                if (n > 36 && strSlice(nm, 26, 36) == ".deps.tmp.") isAllDigitsRange(nm, 36, n)
+                else if (n > 40 && strSlice(nm, 26, 40) == ".exe.deps.tmp.") isAllDigitsRange(nm, 40, n)
+                else false
+            } else false
+        }
+    } else false
+
+/// Strict per-category Sidra cache artifact filename allowlist (shared by GC, auto-GC, and clean).
+pub def isKnownCacheFile(cat: String, nm: String): Bool =
+    if (isStrictCategoryTmpFile(cat, nm)) true
+    else if (cat == "cgu") {
+        isExactHexTagged(nm, "cgu_", 24, ".o") || isExactHexTagged(nm, "cgu_s_", 24, ".ref")
+    } else if (cat == "deps" || cat == "proj") {
+        isExactHexTagged(nm, "p_", 24, ".deps")
+    } else if (cat == "sdrbuild") {
+        isExactHexTagged(nm, "bpkg_", 24, ".sdrbuild")
+        || isExactHexTagged(nm, "bmod_", 24, ".sdrbuild")
+        || isExactHexTagged(nm, "bpub_", 24, ".sdrpub")
+    } else if (cat == "sdri") {
+        isExactHexTagged(nm, "sdri_", 24, ".sdri")
+        || isExactHexTagged(nm, "devcgu_", 24, ".sdrcgu")
+        || isExactHexTagged(nm, "bkt_", 24, ".sdrcore")
+        || isExactHexTagged(nm, "devman_", 24, ".man")
+    } else if (cat == "sdrmeta") {
+        isExactHexTagged(nm, "pkg_", 24, ".sdrmeta")
+        || isExactHexTagged(nm, "chk_", 24, ".sdrmeta")
+    } else if (cat == "native") {
+        isExactHexTagged(nm, "nat_", 24, ".o")
+        || isExactHexTagged(nm, "nat_", 24, ".o.deps")
+        || (strLen(nm) >= 14 && strStartsWith(nm, "uncached_") && strEndsWith(nm, ".o") && isTwoDigitPair(nm, 9, strLen(nm) - 2, 95))
+    } else if (cat == "scripts") {
+        isKnownScriptFileName(nm)
+    } else false
+
+pub def isKnownScriptBinBase(nm: String): Bool = {
+    let n = strLen(nm);
+    if (n >= 42 && (strStartsWith(nm, "s_") || strStartsWith(nm, "e_")) && isAllLowerHexRange(nm, 2, 26) && strSlice(nm, 26, 28) == ".v") {
+        let bodyEnd = if (strEndsWith(nm, ".exe")) n - 4 else n;
+        // `.v<12hex>_<pid>_<seq>`
+        if (bodyEnd >= 44 && isAllLowerHexRange(nm, 28, 40) && strByteAt(nm, 40) == 95) {
+            isTwoDigitPair(nm, 41, bodyEnd, 95)
+        } else false
+    } else false
+}
+
+def isKnownScriptFileName(nm: String): Bool = {
+    let n = strLen(nm);
+    if (isKnownScriptBinBase(nm)) true
+    else if (isExactHexTagged(nm, "s_", 24, ".deps") || isExactHexTagged(nm, "e_", 24, ".deps")) true
+    else if (isExactHexTagged(nm, "s_", 24, ".exe.deps") || isExactHexTagged(nm, "e_", 24, ".exe.deps")) true
+    else if (strStartsWith(nm, "run_")) {
+        let bodyEnd = if (strEndsWith(nm, ".exe")) n - 4 else n;
+        isAllDigitsRange(nm, 4, bodyEnd)
+    } else false
+}
+
+pub def isKnownScriptDsymName(nm: String): Bool =
+    strEndsWith(nm, ".dSYM") && isKnownScriptBinBase(strSlice(nm, 0, strLen(nm) - 5))
+
+pub def isStrictScriptTmpDsymName(nm: String): Bool =
+    strEndsWith(nm, ".dSYM") && isStrictScriptTmpBinName(strSlice(nm, 0, strLen(nm) - 5))
+
+pub def isKnownWatchLiveBinName(nm: String): Bool = {
+    let n = strLen(nm);
+    if (n >= 5 && strStartsWith(nm, "w_")) {
+        let bodyEnd = if (strEndsWith(nm, ".exe")) n - 4 else n;
+        isTwoDigitPair(nm, 2, bodyEnd, 95)
+    } else false
+}
+
+pub def isKnownWatchLiveDsymName(nm: String): Bool =
+    strEndsWith(nm, ".dSYM") && isKnownWatchLiveBinName(strSlice(nm, 0, strLen(nm) - 5))
+
+pub def isKnownWatchLiveLockName(nm: String): Bool =
+    strEndsWith(nm, ".lock") && isKnownWatchLiveBinName(strSlice(nm, 0, strLen(nm) - 5))
+
+pub def watchLiveLockNameForEntry(nm: String): String = {
+    let noDsym = if (strEndsWith(nm, ".dSYM")) strSlice(nm, 0, strLen(nm) - 5) else nm;
+    let noLock = if (strEndsWith(noDsym, ".lock")) strSlice(noDsym, 0, strLen(noDsym) - 5) else noDsym;
+    let noExe = if (strEndsWith(noLock, ".exe")) strSlice(noLock, 0, strLen(noLock) - 4) else noLock;
+    noExe + ".lock"
+}
+
+/// Validate `"cgu_<24hex>.o"` strictly (shared by `build_cache`, `dev_cgu_cache`, and `cache_store`).
+pub def isSafeCguObjBasename(base: String): Bool =
+    isExactHexTagged(base, "cgu_", 24, ".o")
+
+def lowerHexDigit(c: Int): Option String =
+    if (c >= 48 && c <= 57) Some(strSlice("0123456789", c - 48, c - 47))
+    else if (c >= 97 && c <= 102) Some(strSlice("abcdef", c - 97, c - 96))
+    else if (c >= 65 && c <= 70) Some(strSlice("abcdef", c - 65, c - 64))
+    else None
+
+pub def isTwoHexShardName(nm: String): Bool =
+    strLen(nm) == 2 && isHexLowerByte(strByteAt(nm, 0)) && isHexLowerByte(strByteAt(nm, 1))
+
+/// Return the 2-char lowercase hex shard bucket (`"00"`..`"ff"`) for `hexKey`.
+pub def hexShard2(hexKey: String): String =
+    if (strLen(hexKey) < 2) "00"
+    else match (lowerHexDigit(strByteAt(hexKey, 0)), lowerHexDigit(strByteAt(hexKey, 1))) {
+        (Some(a), Some(b)) -> a + b,
+        _ -> "00",
+    }
+
+/// Resolve a 2-hex sharded path `<baseDir>/<xx>/<fileName>`.
+pub def shardedPath(baseDir: String, hexKey: String, fileName: String): String =
+    pathJoin(pathJoin(baseDir, hexShard2(hexKey)), fileName)
+
+/// Resolve a 2-hex sharded CGU object path for a validated `objBase` (`"cgu_<24hex>.o"`).
+pub def shardedCguObjPath(cguDir: String, objBase: String): String = {
+    let shard =
+        if (strLen(objBase) >= 6 && strStartsWith(objBase, "cgu_"))
+            hexShard2(strSlice(objBase, 4, 6))
+        else "00";
+    pathJoin(pathJoin(cguDir, shard), objBase)
+}
+
+pub def isGenDirName(nm: String): Bool =
+    strLen(nm) == 18 && strStartsWith(nm, "g_") && isAllLowerHexRange(nm, 2, 18)
+
+/// Match strictly Sidra's quarantined generation trash directory: `.sdr_trash_g_<16hex>_<pid>_<ts>`.
+pub def isStrictGenTrashName(nm: String): Bool =
+    strLen(nm) >= 34
+    && strStartsWith(nm, ".sdr_trash_g_")
+    && isAllLowerHexRange(nm, 13, 29)
+    && strByteAt(nm, 29) == 95
+    && isTwoDigitPair(nm, 30, strLen(nm), 95)
+
+// ============================================================================
+// Compiler Generation Identity & Layout Helpers
+// ============================================================================
+
+/// Compute the canonical compiler binary fingerprint for `exeP`.
+/// Single source of truth shared with `sdrmeta`, `sdrbuild`, `sdri`, `cgu`, and generation GC.
+pub def compilerFingerprintForExe(exeP: String): String = {
+    let sz = match fileSize(exeP) { Some(n) -> n, None -> -1 };
+    let mt = hostFileMtimeMsOrNeg(exeP);
+    let id = match hostFileIdentity(exeP) { Some(s) -> s, None -> "" };
+    "sdrmeta-v5|" + exeP + "|" + intToStr(sz) + "|" + intToStr(mt) + "|" + id
+}
+
+/// Deterministic 18-char generation directory name (`"g_<16hex>"`) for `compilerFp`.
+pub def compilerGenIdForFp(compilerFp: String): String =
+    "g_" + strSlice(fastHash128Hex(compilerFp), 0, 16)
+
+pub def genParentDir(buildCacheDir: String): String =
+    pathJoin(buildCacheDir, "gen")
+
+pub def genRootDir(buildCacheDir: String, genId: String): String =
+    pathJoin(genParentDir(buildCacheDir), genId)
+
+pub def genCguDir(buildCacheDir: String, genId: String): String =
+    pathJoin(genRootDir(buildCacheDir, genId), "cgu")
+
+pub def genProjDir(buildCacheDir: String, genId: String): String =
+    pathJoin(genRootDir(buildCacheDir, genId), "proj")
+
+pub def genProjDepsDir(buildCacheDir: String, genId: String): String =
+    pathJoin(genProjDir(buildCacheDir, genId), "deps")
+
+pub def genSdrbuildDir(buildCacheDir: String, genId: String): String =
+    pathJoin(genProjDir(buildCacheDir, genId), "sdrbuild")
+
+pub def genSdriDir(buildCacheDir: String, genId: String): String =
+    pathJoin(genProjDir(buildCacheDir, genId), "sdri")
+
+pub def genSdrmetaDir(buildCacheDir: String, genId: String): String =
+    pathJoin(genProjDir(buildCacheDir, genId), "sdrmeta")
+
+pub def sharedNativeDir(buildCacheDir: String): String =
+    pathJoin(buildCacheDir, "native")
+
+def gPreparedGenKey: Cell String = cell ""
+
+def hasControlLineBreak(s: String): Bool = {
+    let n = strLen(s);
+    let i = cell 0;
+    let bad = cell false;
+    while (@i < n && !@bad) {
+        let c = strByteAt(s, @i);
+        if (c == 10 || c == 13 || c == 0) bad <- true;
+        i <- @i + 1
+    };
+    @bad
+}
+
+/// Ensure `<buildCacheDir>/gen/<genId>` has its `.meta` descriptor and a fresh `.heartbeat`
+/// marker (refreshed if older than `kHeartbeatRefreshMs` = 60s, well below the 600s grace period,
+/// and memoized once per process).
+pub def ensureActiveGen(buildCacheDir: String, genId: String, exeP: String, compilerFp: String): Void = {
+    let memoKey = buildCacheDir + "\n" + genId;
+    if (@gPreparedGenKey == memoKey) ()
+    else {
+        let gDir = genRootDir(buildCacheDir, genId);
+        let metaPath = pathJoin(gDir, ".meta");
+        let hbPath = pathJoin(gDir, ".heartbeat");
+        let now = nowMs();
+        let needMeta = !fileExists(metaPath);
+        let hbMt = hostFileMtimeMsOrNeg(hbPath);
+        let needHbCreate = hbMt <= 0;
+        let needHbTouch = !needHbCreate && now - hbMt >= kHeartbeatRefreshMs;
+        if (needMeta || needHbCreate) {
+            match mkdirAll(gDir) {
+                Err(_) -> (),
+                Ok(()) -> {
+                    if (needMeta) {
+                        let safeExe = if (hasControlLineBreak(exeP)) "" else exeP;
+                        let safeFp = if (hasControlLineBreak(compilerFp)) "" else compilerFp;
+                        let metaBody =
+                            "#sidra-gen-v1\n"
+                            + "gen\t" + genId + "\n"
+                            + "exe\t" + safeExe + "\n"
+                            + "fp\t" + safeFp + "\n";
+                        writeFileAtomicQuiet(metaPath, metaBody)
+                    };
+                    if (needHbCreate) {
+                        writeFileAtomicQuiet(hbPath, "")
+                    } else if (needHbTouch) {
+                        let _ = hostTouchFile(hbPath);
+                        ()
+                    };
+                    gPreparedGenKey <- memoKey
+                },
+            }
+        } else {
+            if (needHbTouch) {
+                let _ = hostTouchFile(hbPath);
+                ()
+            };
+            gPreparedGenKey <- memoKey
+        }
+    }
+}
+
+// ============================================================================
+// Tier 2: Throttled Lazy Touch (Zero Write Syscalls on Hot Builds)
+// ============================================================================
+
+/// Update `path`'s `mtime` on cache hit only if it is older than the throttle interval
+/// (default 1 day / `SIDRA_CACHE_TOUCH_INTERVAL_SECS`). Hot builds perform zero write syscalls.
+/// Never follows symlinks.
+pub def lazyTouchCacheFile(path: String): Void = {
+    let throttle = cacheTouchThrottleMs();
+    if (throttle <= 0) {
+        let _ = hostTouchFile(path);
+        ()
+    } else {
+        let (kind, _, mt) = hostLstatMeta(path);
+        if (kind == 1 && mt > 0) {
+            let now = nowMs();
+            if (now - mt >= throttle) {
+                let _ = hostTouchFile(path);
+                ()
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Formatting & Path Normalization Utilities
+// ============================================================================
+
+pub def formatByteSize(bytes: Int): String =
+    if (bytes >= 1073741824) {
+        let gb10 = (bytes * 10) / 1073741824;
+        intToStr(gb10 / 10) + "." + intToStr(gb10 % 10) + " GB"
+    } else if (bytes >= 1048576) {
+        let mb10 = (bytes * 10) / 1048576;
+        intToStr(mb10 / 10) + "." + intToStr(mb10 % 10) + " MB"
+    } else if (bytes >= 1024) {
+        intToStr(bytes / 1024) + " KB"
+    } else {
+        intToStr(bytes) + " B"
+    }
+
+pub def formatAgeShort(ageMs: Int): String =
+    if (ageMs <= 0) "0s"
+    else if (ageMs < 60000) intToStr(ageMs / 1000) + "s"
+    else if (ageMs < 3600000) intToStr(ageMs / 60000) + "m"
+    else if (ageMs < 86400000) intToStr(ageMs / 3600000) + "h"
+    else intToStr(ageMs / 86400000) + "d"
+
+pub def normalizeSlashPath(p: String): String = {
+    let isWin = hostOs() == "windows";
+    let n = strLen(p);
+    let endIdx = cell n;
+    while (@endIdx > 1) {
+        let idx = @endIdx - 1;
+        let b = strByteAt(p, idx);
+        let isWinDriveRoot = isWin && @endIdx == 3 && strByteAt(p, 1) == 58;
+        let isSep = b == 47 || (isWin && b == 92);
+        if (isSep && !isWinDriveRoot) endIdx <- idx
+        else endIdx <- -(@endIdx)
+    };
+    let finalLen = if (@endIdx < 0) -(@endIdx) else @endIdx;
+    let trimmed = if (finalLen < n) strSlice(p, 0, finalLen) else p;
+    if (!isWin) trimmed
+    else {
+        let hasBackslash = match strIndexOfByte(trimmed, 92, 0) { Some(_) -> true, None -> false };
+        if (!hasBackslash) trimmed
+        else {
+            let out = cell "";
+            let i = cell 0;
+            let m = strLen(trimmed);
+            while (@i < m) {
+                let b = strByteAt(trimmed, @i);
+                if (b == 92) out <- @out + "/"
+                else out <- @out + strSlice(trimmed, @i, @i + 1);
+                i <- @i + 1
+            };
+            @out
+        }
+    }
+}
