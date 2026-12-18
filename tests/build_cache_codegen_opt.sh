@@ -6,6 +6,7 @@ SIDRA_TEST_PREFIX="sidra_bcc_opt"
 _lt_parse_part_args 3 "$@"
 
 if _lt_want_part 1; then
+"$PYTHON" tests/incremental_capture.py "$ABS_SIDRA" "$TMP_DIR"
 # ==============================================================================
 # 1. Multi-module + upstream dep project for cache & codegen tests
 # ==============================================================================
@@ -1237,6 +1238,13 @@ def pkg_stats(stderr_s):
     assert m, f"missing build_pkg stats in stderr:\n{stderr_s}"
     return (int(m.group(1)), int(m.group(2)))
 
+def assert_discarded_upstream_hits(log):
+    # Only $builtin and side match the probe. The failed trial is discarded
+    # before the cold diagnostic is emitted, so all six packages are rechecked.
+    assert re.search(r"\btrial_pkg_hit=2\b", log), log
+    assert "mod_sig_fallback=1" in log and "mod_infer_error=1" in log, log
+    assert pkg_stats(log) == (0, 6), log
+
 # --- (A) Exact Round 4 regression: entry forward-ref `Gate Token` must NOT leak into 6 upstream bpkgs ---
 r4_dir = root / "entry_deferred"
 mk_pkg(r4_dir, "up", [], "pub def run(): Int = 11")
@@ -1368,9 +1376,7 @@ for tgt in ["native", "js", "wasm-gc"]:
         assert p_rm_w.returncode != 0 and p_rm_c.returncode != 0, (
             f"[updef/{tgt}/j={jobs}] removing UpGate UpToken must fail warm!\nwarm={p_rm_w.stderr}\ncold={p_rm_c.stderr}"
         )
-        assert pkg_stats(p_rm_w.stderr) == (2, 4), (
-            f"[updef/{tgt}/j={jobs}] expected $builtin+side hit (2,4):\n{p_rm_w.stderr}"
-        )
+        assert_discarded_upstream_hits(p_rm_w.stderr)
         assert "No instance of 'up.lib.UpGate' for (up.lib.UpToken)" in first_err(p_rm_w.stderr)
         assert first_err(p_rm_w.stderr) == first_err(p_rm_c.stderr), (
             f"[updef/{tgt}/j={jobs}] diag mismatch:\nwarm={p_rm_w.stderr}\ncold={p_rm_c.stderr}"
@@ -1396,7 +1402,7 @@ for tgt in ["native", "js", "wasm-gc"]:
         assert p_sub_w.returncode != 0 and p_sub_c.returncode != 0, (
             f"[updef/{tgt}/j={jobs}] removing SubGate UpToken must fail warm!\nwarm={p_sub_w.stderr}\ncold={p_sub_c.stderr}"
         )
-        assert pkg_stats(p_sub_w.stderr) == (2, 4), p_sub_w.stderr
+        assert_discarded_upstream_hits(p_sub_w.stderr)
         assert "No instance of 'SubGate' for (up.lib.UpToken)" in first_err(p_sub_w.stderr)
         assert first_err(p_sub_w.stderr) == first_err(p_sub_c.stderr)
 PYEOF
