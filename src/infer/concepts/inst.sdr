@@ -1,0 +1,235 @@
+// Scheme Instantiation (`infer.concepts.inst`): cap-parameter pruning & fresh instantiation substitutions
+
+use std.option.{Option, Some, None}
+use std.list.{listRev, listLen, listMap}
+use std.control.{forEach, foldl, any, all}
+use std.map.{Map, mapNew, mapInsert, mapContains, mapLen}
+use ast.{
+    Span, Type, TyVar, TyCon, TyArr, TyTuple, TyComp, isModeVarName, listContainsStr, typesEqual,
+    ConstraintSpec, Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot
+}
+use infer.unify.{
+    WantedConstraint, InferCtx, ctxIsAutoConcept, currentEnclosingCaps, recordEnclosingCapToCtx, freshVar,
+    freshModeVar, applyExplicitSubst, applyExplicitSubstList, adtParamIsCap, buildPairMap, unrollTyComp
+}
+use infer.concepts.types.{typeContainsVarName, typeIdentityKey, hasAnyTyVar}
+
+def canDropOuterCapOnDirectCall(tvs: List String, cs: List ConstraintSpec, bodyTy: Type, directCallArity: Int): Option String =
+    if (directCallArity < 0) None
+    else match bodyTy {
+        TyArr(TyVar(m), _, ps, r)
+            if (isModeVarName(m)
+                && listLen(ps) == directCallArity
+                && listContainsStr(tvs, m)
+                && !typeContainsVarName(r, m)
+                && !any(ps, p -> typeContainsVarName(p, m))) -> {
+            let safeCs = all(cs, (c: ConstraintSpec) ->
+                if (c.conceptName == "$builtin.Cap") {
+                    match c.typeArgs {
+                        Cons(TyVar(m2), Cons(t, Nil)) if (m2 == m) -> !typeContainsVarName(t, m),
+                        _ -> !any(c.typeArgs, a -> typeContainsVarName(a, m)),
+                    }
+                } else if (c.conceptName == "$builtin.InstCap") {
+                    match c.typeArgs {
+                        Cons(TyVar(m2), rest) if (m2 == m) -> !any(rest, a -> typeContainsVarName(a, m)),
+                        _ -> !any(c.typeArgs, a -> typeContainsVarName(a, m)),
+                    }
+                } else {
+                    !any(c.typeArgs, a -> typeContainsVarName(a, m))
+                }
+            );
+            if (safeCs) Some(m) else None
+        },
+        _ -> None,
+    }
+
+def collectCapParamNamesInType(ctx: InferCtx, ty: Type, out: Map String Bool): Void = match ty {
+    TyArr(m, _, ps, r) -> {
+        match m {
+            TyVar(v) if (!isModeVarName(v)) -> mapInsert(out, v, true),
+            _ -> (),
+        };
+        forEach(ps, p -> collectCapParamNamesInType(ctx, p, out));
+        collectCapParamNamesInType(ctx, r, out)
+    },
+    TyTuple(es) -> forEach(es, e -> collectCapParamNamesInType(ctx, e, out)),
+    TyComp(_, _) -> {
+        let (head, args) = unrollTyComp(ty, Nil);
+        match head {
+            TyCon(nm) -> {
+                let idx = cell 0;
+                forEach(args, a -> {
+                    let ci = @idx;
+                    idx <- ci + 1;
+                    if (adtParamIsCap(ctx, nm, ci)) {
+                        match a {
+                            TyVar(v) if (!isModeVarName(v)) -> mapInsert(out, v, true),
+                            _ -> (),
+                        }
+                    } else {
+                        collectCapParamNamesInType(ctx, a, out)
+                    }
+                })
+            },
+            _ -> {
+                collectCapParamNamesInType(ctx, head, out);
+                forEach(args, a -> collectCapParamNamesInType(ctx, a, out))
+            },
+        }
+    },
+    _ -> (),
+}
+
+def collectSchemeCapParams(ctx: InferCtx, tvs: List String, cs: List ConstraintSpec, body: Type): Option (Map String Bool) =
+    if (!any(tvs, tv -> !isModeVarName(tv))) None
+    else {
+        let capMap: Map String Bool = mapNew();
+        collectCapParamNamesInType(ctx, body, capMap);
+        forEach(cs, (c: ConstraintSpec) ->
+            if (c.conceptName == "$builtin.Cap" || c.conceptName == "$builtin.InstCap") match c.typeArgs {
+                Cons(TyVar(v), _) if (!isModeVarName(v)) -> mapInsert(capMap, v, true),
+                _ -> (),
+            }
+        );
+        if (mapLen(capMap) > 0) Some(capMap) else None
+    }
+
+def isCapParamInOpt(capMapOpt: Option (Map String Bool), tv: String): Bool =
+    isModeVarName(tv) || match capMapOpt {
+        Some(m) -> mapContains(m, tv),
+        None -> false,
+    }
+
+def freshInstSub(ctx: InferCtx, tvs: List String, capMapOpt: Option (Map String Bool)): Map String Type =
+    buildPairMap(tvs, listMap(tvs, tv -> if (isCapParamInOpt(capMapOpt, tv)) freshModeVar(ctx) else freshVar(ctx)))
+
+def freshInstSubDropMode(ctx: InferCtx, tvs: List String, dropM: String, capMapOpt: Option (Map String Bool)): Map String Type =
+    buildPairMap(tvs, listMap(tvs, tv ->
+        if (tv == dropM) TyCon("$PureCap")
+        else if (isCapParamInOpt(capMapOpt, tv)) freshModeVar(ctx)
+        else freshVar(ctx)
+    ))
+
+pub def freshInstSubForScheme(ctx: InferCtx, tvs: List String, cs: List ConstraintSpec, body: Type): Map String Type =
+    freshInstSub(ctx, tvs, collectSchemeCapParams(ctx, tvs, cs, body))
+
+pub def instantiateSchemeAtEx(ctx: InferCtx, scm: Scheme, sp: Span, isTopLevel: Bool, directCallArity: Int): Type = match scm {
+    ScmMono(t) -> t,
+    ScmPoly(tvs, t) -> applyExplicitSubst(t, freshInstSub(ctx, tvs, collectSchemeCapParams(ctx, tvs, Nil, t))),
+    ScmPolyConstrained(tvs, cs, t) -> {
+        let dropModeOpt =
+            if (isTopLevel) canDropOuterCapOnDirectCall(tvs, cs, t, directCallArity)
+            else None;
+        let capMapOpt = collectSchemeCapParams(ctx, tvs, cs, t);
+        let sub = match dropModeOpt {
+            Some(dm) -> freshInstSubDropMode(ctx, tvs, dm, capMapOpt),
+            None -> freshInstSub(ctx, tvs, capMapOpt),
+        };
+        let instBody = applyExplicitSubst(t, sub);
+        let baseCaps = currentEnclosingCaps(ctx);
+        let outerCapOpt = match dropModeOpt {
+            Some(_) -> None,
+            None -> match instBody {
+                TyArr(outerCap, _, _, _) -> Some(outerCap),
+                _ -> None,
+            },
+        };
+        let instCaps = match outerCapOpt {
+            Some(outerCap) -> Cons(outerCap, baseCaps),
+            None -> baseCaps,
+        };
+        let newWantedRev = cell Nil;
+        forEach(cs, (c: ConstraintSpec) -> {
+            let isDroppedOuterCap = match (dropModeOpt, c.conceptName, c.typeArgs) {
+                (Some(dm), "$builtin.Cap", Cons(TyVar(m2), Cons(_, Nil))) if (m2 == dm) -> true,
+                _ -> false,
+            };
+            let isDroppedOuterInstCap = match (dropModeOpt, c.conceptName, c.typeArgs) {
+                (Some(dm), "$builtin.InstCap", Cons(TyVar(m2), _)) if (m2 == dm) -> true,
+                _ -> false,
+            };
+            if (isDroppedOuterCap) {
+                match c.typeArgs {
+                    Cons(_, Cons(rawCapTy, Nil)) -> {
+                        let capTy = applyExplicitSubst(rawCapTy, sub);
+                        let capKey = if (!hasAnyTyVar(capTy)) "T:" + typeIdentityKey(capTy) else "";
+                        recordEnclosingCapToCtx(ctx, capTy, capKey, sp)
+                    },
+                    _ -> (),
+                }
+            } else if (isDroppedOuterInstCap) {
+                match c.typeArgs {
+                    Cons(_, rawRest) -> {
+                        let restArgs = applyExplicitSubstList(rawRest, sub);
+                        forEach(baseCaps, encCap ->
+                            newWantedRev <- Cons(WantedConstraint {
+                                wcConcept: "$builtin.InstCap",
+                                wcArgs: Cons(encCap, restArgs),
+                                wcSpan: sp,
+                                wcChain: Nil,
+                                wcOrigin: -1,
+                                wcEnclosingCaps: Nil,
+                            }, @newWantedRev)
+                        )
+                    },
+                    _ -> (),
+                }
+            } else {
+                let instArgs = applyExplicitSubstList(c.typeArgs, sub);
+                let needCaps =
+                    c.conceptName != "$builtin.Cap"
+                    && c.conceptName != "$builtin.InstCap"
+                    && c.conceptName != "$builtin.InstAuto"
+                    && c.conceptName != "$builtin.KnownLabel"
+                    && c.conceptName != "$builtin.TryFrom"
+                    && !ctxIsAutoConcept(ctx, c.conceptName);
+                newWantedRev <- Cons(WantedConstraint {
+                    wcConcept: c.conceptName,
+                    wcArgs: instArgs,
+                    wcSpan: sp,
+                    wcChain: Nil,
+                    wcOrigin: -1,
+                    wcEnclosingCaps: if (needCaps) instCaps else Nil,
+                }, @newWantedRev);
+                if (isTopLevel && c.conceptName == "$builtin.Cap") {
+                    match (outerCapOpt, instArgs) {
+                        (Some(outerCap), Cons(capM, Cons(capTy, Nil))) if (typesEqual(capM, outerCap)) -> {
+                            let capKey = if (!hasAnyTyVar(capTy)) "T:" + typeIdentityKey(capTy) else "";
+                            recordEnclosingCapToCtx(ctx, capTy, capKey, sp)
+                        },
+                        _ -> (),
+                    }
+                } else if (isTopLevel && c.conceptName == "$builtin.InstCap") {
+                    match (outerCapOpt, instArgs) {
+                        (Some(outerCap), Cons(capM, restArgs)) if (typesEqual(capM, outerCap)) ->
+                            forEach(baseCaps, encCap ->
+                                if (!typesEqual(encCap, outerCap)) {
+                                    newWantedRev <- Cons(WantedConstraint {
+                                        wcConcept: "$builtin.InstCap",
+                                        wcArgs: Cons(encCap, restArgs),
+                                        wcSpan: sp,
+                                        wcChain: Nil,
+                                        wcOrigin: -1,
+                                        wcEnclosingCaps: Nil,
+                                    }, @newWantedRev)
+                                }
+                            ),
+                        _ -> (),
+                    }
+                }
+            }
+        });
+        match listRev(@newWantedRev) {
+            Nil -> (),
+            ws -> ctx.wanted <- foldl(ws, @ctx.wanted, (acc, w) -> Cons(w, acc)),
+        };
+        instBody
+    },
+    ScmSlot -> freshVar(ctx),
+}
+
+pub def instantiateSchemeAt(ctx: InferCtx, scm: Scheme, sp: Span, isTopLevel: Bool): Type =
+    instantiateSchemeAtEx(ctx, scm, sp, isTopLevel, -1)
+
+pub def instantiateScheme(ctx: InferCtx, scm: Scheme, sp: Span): Type =
+    instantiateSchemeAtEx(ctx, scm, sp, true, -1)
