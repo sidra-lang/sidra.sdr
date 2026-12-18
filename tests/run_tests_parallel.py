@@ -235,20 +235,50 @@ def main():
 
         # Longest Processing Time first to minimize tail latency.
         # Schedule `test_verify.py` first so it overlaps from t=0 with all other
-        # suites, and weight external tests/*.{sh,py,sdr} suites so heavy shards
-        # never stall at the tail.
+        # suites, slice multi-part `--part K` external scripts to their actual
+        # `_lt_want_part K` span, and weight compiler-module probe builds and
+        # native compile/link invocations so heavy suites never stall the tail
+        # or skew CI shards.
         ext_test_re = re.compile(r"\b(tests/[A-Za-z0-9_.-]+\.(?:sh|py|sdr))\b")
+        part_cmd_re = re.compile(r"\b(tests/[A-Za-z0-9_.-]+\.sh)\s+--part\s+(\d+)\b")
+        want_part_re = re.compile(r"\b_lt_want_part\s+(\d+)\b")
+        compiler_mod_re = re.compile(
+            r"\buse\s+(?:infer\.(?:concepts|unify|inferProgram)|core\.(?:pipeline|escape|ir|\{)|codegen(?:\.|\b)|parser(?:\.|\b))"
+        )
+        heavy_cmd_re = re.compile(
+            r'(?:\$SIDRA_BIN|\bbin_path\b|\bsidra_bin\b|\bsidra\b).*(?:\bbuild\b|\btest\b|\brun\b|-O[0-3]|--target\b|--runtime\b|-o\s)'
+        )
+        check_cmd_re = re.compile(r"\bassert_check_(?:ok|err)\b")
         file_lines_cache = {}
+        part_slices_cache = {}
 
-        def _file_lines(rel_path: str) -> int:
+        def _read_file_lines(rel_path: str):
             if rel_path not in file_lines_cache:
                 full = os.path.join(repo_root, rel_path)
                 try:
-                    with open(full, "rb") as f:
-                        file_lines_cache[rel_path] = sum(1 for _ in f)
+                    with open(full, "r", encoding="utf-8", errors="replace") as f:
+                        file_lines_cache[rel_path] = f.read().splitlines()
                 except OSError:
-                    file_lines_cache[rel_path] = 0
+                    file_lines_cache[rel_path] = []
             return file_lines_cache[rel_path]
+
+        def _script_part_lines(rel_path: str, part_num: int):
+            key = (rel_path, part_num)
+            if key not in part_slices_cache:
+                lines = _read_file_lines(rel_path)
+                starts = []
+                for i, l in enumerate(lines):
+                    m = want_part_re.search(l)
+                    if m:
+                        starts.append((i, int(m.group(1))))
+                sliced = lines
+                for k, (st, p) in enumerate(starts):
+                    if p == part_num:
+                        en = starts[k + 1][0] if k + 1 < len(starts) else len(lines)
+                        sliced = lines[st:en]
+                        break
+                part_slices_cache[key] = sliced
+            return part_slices_cache[key]
 
         def _is_verify_section(body) -> bool:
             return any("test_verify.py" in line for line in body)
@@ -256,20 +286,49 @@ def main():
         def _est_weight(item):
             title = item[1].lower()
             body = item[2]
+            eff_lines = list(body)
             w = len(body)
             seen = set()
             for line in body:
+                m_part = part_cmd_re.search(line)
+                if m_part:
+                    rel, part_num = m_part.group(1), int(m_part.group(2))
+                    seen.add(rel)
+                    sl = _script_part_lines(rel, part_num)
+                    eff_lines.extend(sl)
+                    w += len(sl) * 2
                 for rel in ext_test_re.findall(line):
                     if rel in seen:
                         continue
                     seen.add(rel)
-                    n = _file_lines(rel)
+                    ls = _read_file_lines(rel)
+                    eff_lines.extend(ls)
                     if rel.endswith(".py"):
-                        w += n * 3 + 2000
+                        w += len(ls) * 2 + 1000
                     elif rel.endswith(".sh"):
-                        w += n * 3
+                        w += len(ls) * 2
                     else:
-                        w += n
+                        w += len(ls)
+
+            n_heavy = 0
+            n_check = 0
+            n_compiler_imports = 0
+            n_nocache_builds = 0
+            for l in eff_lines:
+                if heavy_cmd_re.search(l):
+                    n_heavy += 1
+                elif check_cmd_re.search(l):
+                    n_check += 1
+                if compiler_mod_re.search(l):
+                    n_compiler_imports += 1
+                if '"build"' in l and '"--no-cache"' in l:
+                    n_nocache_builds += 1
+
+            w += n_heavy * 120 + n_check * 15
+            # Compiler-internal module probes compile large swaths of `src/`
+            # (especially costly under Linux 4-vCPU `--dev --no-cache` builds).
+            w += n_compiler_imports * 2000 + n_nocache_builds * 3000
+
             if any(
                 k in title
                 for k in (
@@ -278,18 +337,22 @@ def main():
                     "fiber phase 2",
                     "trmc",
                     "sys.poll",
-                    "wasm-gc",
                     "incremental multi-cgu",
-                    "static documentation",
                     "record update",
                     "p4.3",
+                    "elastic pool",
+                    "typed-def `.sdrbuild`",
+                    "p4.2 incremental",
+                    "target & filter selection",
+                    "portable stdlib",
                 )
             ):
-                w += 4000
+                w += 3000
             return w
 
+        section_weights = {item[0]: _est_weight(item) for item in parallel_sections}
         parallel_sections.sort(
-            key=lambda item: (_is_verify_section(item[2]), _est_weight(item)),
+            key=lambda item: (_is_verify_section(item[2]), section_weights[item[0]]),
             reverse=True,
         )
 
@@ -316,7 +379,7 @@ def main():
                 for item in parallel_sections:
                     b = min(range(shard_total), key=lambda k: bucket_loads[k])
                     buckets[b].append(item)
-                    bucket_loads[b] += _est_weight(item)
+                    bucket_loads[b] += section_weights[item[0]]
                 parallel_sections = buckets[shard_idx - 1]
                 print(
                     f"Shard {shard_idx}/{shard_total}: selected {len(parallel_sections)} test section(s)."
