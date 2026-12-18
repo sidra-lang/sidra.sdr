@@ -34,7 +34,7 @@ use sys.env.{argCount, argAt, getEnv, hostOs, hostArch, exePath}
 use sys.fs.{readFile, writeFile, removeFile, removeDirAll, fileExists, mkdirAll, isDir, readDir, withMmap, Mmap, mmapLen, mmapByteAt, fileSize, renameFile}
 use sys.gc.{pin, unpin, setThresholds as gcSetThresholds}
 use host_ffi.{hostLstatKind, hostFileIdentity, hostFileMtimeMsOrNeg, hostTouchFile, writeFileAtomicQuiet, hostFlockOpen, hostFlockClose}
-use cache_store.bundle.{bundleTreeFingerprint, appleLinkInputs}
+use cache_store.bundle.{bundleTreeFingerprint, appleLinkInputs, recordHeaderProbes}
 use cache_store.{
     shardedPath, shardedCguObjPath, compilerFingerprintForExe, compilerGenIdForFp,
     genCguDir, genProjDepsDir, genSdrbuildDir, genSdriDir, genSdrmetaDir, sharedNativeDir,
@@ -4864,7 +4864,7 @@ def appleProjectKey(
         pushLenStrList(b, ["apple-v1", target, arch, opt, entry, absPath(entry), absPath(lay.ablBundlePath),
             scriptCompilerFingerprint(lay.ablRtArchive), serializeProjGraphForKey(root, pkgs, tc),
             lay.ablCompilePrefix, lay.ablBundleId, lay.ablBundleName, lay.ablVersion, lay.ablMinOs, sign, @gContractMode]);
-        forEach([lay.ablIsExt, ab.abLsuiElement, single, debug, @gStrip, tc.tcStrip, @gGcVerify, @gVerifiedOpt, isFreestandingMode()],
+        forEach([lay.ablIsExt, ab.abLsuiElement, single, debug, @gStrip, tc.tcStrip, @gGcVerify, isFreestandingMode()],
             flag -> bytesPushByte(b, if (flag) 1 else 0));
         forEach([ab.abPrincipalClass, ab.abExtensionPoint, ab.abInfoPlist, ab.abEntitlements, ab.abIcon, ab.abProvisioningProfile],
             optStr -> match optStr { None -> bytesPushByte(b, 0), Some(v) -> { bytesPushByte(b, 1); pushLenStr(b, v) } });
@@ -4910,20 +4910,25 @@ def appleSystemLinks(flags: List String): Bool = match flags {
 }
 
 // Ask the actual compiler for each translation unit's includes, including
-// system headers. Store file identities in the sealed receipt so the warm
-// path needs one stat per header and no preprocessor process.
-def appleNativeInputs(lay: AppleBundleLayout, tc: TargetCfg, opt: String, debug: Bool): Option String = {
+// system headers. Validate selected headers and absent search candidates
+// on the warm path without rerunning the preprocessor.
+def appleNativeInputs(lay: AppleBundleLayout, tc: TargetCfg, opt: String, debug: Bool, work: String): Option String = {
     let out = bytesNew();
     let seen: Map String Bool = mapNew();
+    let expanded = pathJoin(work, "includes.i");
+    let probes: Map String Bool = mapNew();
     let ok = all(tc.tcCSources, src -> {
         let cmd = lay.ablCompilePrefix + (if (lay.ablIsExt) " -fapplication-extension" else "")
             + " " + optFlagForLevel(opt) + (if (debug) " -g" else "") + " -pthread"
-            + shellQuoteArgs(tc.tcCFlags) + " -Werror=date-time -M -MT sidra " + shellQuote(src);
+            + shellQuoteArgs(tc.tcCFlags) + " -Werror=date-time -v -E -dI -MD -MF - -MT sidra -o " + shellQuote(expanded) + " " + shellQuote(src);
         match procRun(command("/bin/sh", ["-c", cmd])) {
             Ok(r) -> match r.status {
                 Exited(0) -> match parseMakeDepfile(r.stdout) {
                     Nil -> false,
-                    paths -> all(paths, path ->
+                    paths -> match readFile(expanded) {
+                        Err(_) -> false,
+                        Ok(text) -> recordHeaderProbes(src, r.stderr, text, probes, out),
+                    } && all(paths, path ->
                         if (mapContains(seen, path)) true
                         else if (isBadLineField(path)) false
                         // A depfile only reports successful includes. User headers
@@ -4967,6 +4972,32 @@ def appleReceiptHit(path: String, key: String, lay: AppleBundleLayout): Bool =
         },
     }
 
+// Ownership must outlive a cache miss or --no-cache build. Bind the marker
+// to the directory we actually published, not just its name. A sibling
+// rename preserves device, inode and birth time, a copy/replacement does not.
+// Store it outside the signed file set, on the bundle root itself.
+def appleOwnerId(dir: String, dst: String): Option String =
+    match procRun(command("/usr/bin/stat", ["-f", "%d:%i:%FB", absPath(dir)])) {
+        Ok(r) -> match r.status {
+            Exited(0) if (strLen(r.stdout) > 0) -> {
+                let dest = pathJoin(absPath(pathDirname(dst)), pathBasename(dst));
+                Some(fastHash128PairHex(dest + "\n", r.stdout))
+            },
+            _ -> None,
+        },
+        Err(_) -> None,
+    }
+
+def appleOwnerAttr: String = "org.sidra.build-owner.v1"
+
+def ownsAppleBundle(dst: String): Bool =
+    match appleOwnerId(dst, dst) {
+        Some(id) -> match procRun(command("/usr/bin/xattr", ["-p", appleOwnerAttr, absPath(dst)])) {
+            Ok(r) -> match r.status { Exited(0) -> trimAsciiSpaces(r.stdout) == id, _ -> false },
+            Err(_) -> false,
+        },
+        None -> false,
+    }
 
 // Package into a fresh sibling. A merge-copy into the old output would
 // retain deleted resources, removed extensions and obsolete signatures.
@@ -4981,9 +5012,15 @@ def publishAppleBundle(
     if (hadOld && !fileExists(lay.ablBinPath) && !fileExists(pathJoin(lay.ablContentsDir, "Info.plist"))) {
         match readDir(dst)? {
             Nil -> Ok(()),
+            _ if (ownsAppleBundle(dst)) -> Ok(()),
             _ -> Err("Refusing to replace unrelated non-empty directory '" + dst + "'"),
         }?
     };
+    // Volumes without extended attributes keep the conservative guard.
+    forEach(appleOwnerId(staged.ablBundlePath, dst), id -> {
+        let _ = procRun(command("/usr/bin/xattr", ["-w", appleOwnerAttr, id, absPath(staged.ablBundlePath)]));
+        ()
+    });
     if (hadOld) renameFile(dst, prev)?;
     match renameFile(staged.ablBundlePath, dst) {
         Ok(()) -> Ok(dst),
@@ -5034,12 +5071,13 @@ def emitAppleBundleFromCoreProg(
                         ablContentsDir: underStage(lay.ablContentsDir) };
                     mkdirAll(pathDirname(staged.ablBinPath))?;
                     mkdirAll(staged.ablResDir)?;
-                    let info = if (record) pathJoin(work, "link.inputs") else "";
+                    let native = if (record) appleNativeInputs(lay, tc, optLevel, optDebug, work) else None;
+                    let info = match native { Some(_) -> pathJoin(work, "link.inputs"), None -> "" };
                     let _ = finalizeAppleBundle(staged, tc, ab, cguObjs, " " + optFlag, optDebug, info)?;
                     // Bind the receipt to this writer's own output before publication.
-                    if (record) forEach(appleLinkInputs(info), links ->
-                        forEach(bundleTreeFingerprint([pathBasename(stagedPath)], work), tree -> snapshot <- Some((tree, links)))
-                    );
+                    forEach(native, ids -> forEach(appleLinkInputs(info), links ->
+                        forEach(bundleTreeFingerprint([pathBasename(stagedPath)], work), tree -> snapshot <- Some((tree, ids + links)))
+                    ));
                     publishAppleBundle(lay, staged, work)
                 })();
                 // Keep the previous bundle if restoring it also failed.
@@ -5552,7 +5590,8 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
             if (!noCache) statCacheInit(effCache);
             let lay = prepareAppleBundleLayout(target, ab, pkgName, pkgVersion, outOpt, rtOpt)?;
             let projectKey = () -> appleProjectKey(target, entryFile, rootSpec, extSpecs, tc, ab, lay, arch, effOpt, debugInfo, singleCgu);
-            let receipt = if (noCache || match dumpCoreOpt { None -> false, Some(_) -> true }) None
+            // Verified optimization must invoke the requested solver on every build.
+            let receipt = if (noCache || @gVerifiedOpt || match dumpCoreOpt { None -> false, Some(_) -> true }) None
                 else match projectKey() {
                     None -> None,
                     Some(key) -> {
@@ -5567,20 +5606,16 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
                     tc.tcExports, noMainFlag, debugInfo, effOpt != "0",
                     !noCache, effCache
                 )?;
-                let native = match receipt {
-                    Some(_) -> appleNativeInputs(lay, tc, effOpt, debugInfo),
-                    None -> None,
-                };
                 let snapshot: Cell (Option (String, String)) = cell None;
                 let dst = emitAppleBundleFromCoreProg(
                     target, lowered, arch, tc.tcExports, noMainFlag, tc.tcBootSymbol, singleCgu,
-                    tc, ab, lay, snapshot, match native { Some(_) -> true, None -> false }, effCache, effOpt, debugInfo, noCache
+                    tc, ab, lay, snapshot, match receipt { Some(_) -> true, None -> false }, effCache, effOpt, debugInfo, noCache
                 )?;
-                match (receipt, native) {
-                    (Some((key, path)), Some(ids)) if (projectKey() == Some(key)) ->
+                match receipt {
+                    Some((key, path)) if (projectKey() == Some(key)) ->
                         match (@snapshot, projectDepsContent(key, lay.ablBinPath, tc, Nil, Nil)) {
-                            (Some((tree, links)), Some(deps)) -> {
-                                let body = deps + ids + links;
+                            (Some((tree, nativeDeps)), Some(deps)) -> {
+                                let body = deps + nativeDeps;
                                 if (verifyProjectDepsContent(body, key, lay.ablBinPath, Nil))
                                     writeFileAtomicQuiet(path, fastHash128Hex(tree + body) + "\n" + body)
                             },

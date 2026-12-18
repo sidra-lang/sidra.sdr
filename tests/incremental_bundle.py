@@ -142,6 +142,32 @@ codesign = "-"
     ent.write_bytes(plistlib.dumps({"com.apple.security.get-task-allow": True}))
     run(*build)
     run(*build, hit=True)
+    # Deleting both landmarks leaves the resource directory and signature.
+    # Ownership must survive a simultaneous input change, but not a different
+    # directory at the same output path.
+    binary.unlink()
+    (contents / "Info.plist").unlink()
+    resource.write_bytes(b"recovered")
+    run(*build)
+    assert binary.is_file() and (contents / "Info.plist").is_file()
+    assert (dest / resource.name).read_bytes() == b"recovered"
+    run(*build, hit=True)
+    saved = out.with_suffix(".saved")
+    out.rename(saved)
+    out.mkdir()
+    # Even a copied marker from the old output does not identify this directory.
+    attr = "org.sidra.build-owner.v1"
+    marker = subprocess.check_output(["/usr/bin/xattr", "-p", attr, saved], text=True).strip()
+    subprocess.run(["/usr/bin/xattr", "-w", attr, marker, out], check=True)
+    sentinel = out / "unrelated"
+    sentinel.write_bytes(b"keep")
+    assert "Refusing to replace" in run(*build, success=False)
+    assert sentinel.read_bytes() == b"keep"
+    sentinel.unlink()
+    out.rmdir()
+    saved.rename(out)
+    resource.unlink()
+    run(*build)
     # Incomplete receipts and separately requested outputs both require a build.
     for dep in (root / "cache").rglob("p_*.deps"):
         dep.write_bytes(dep.read_bytes()[:120])
@@ -163,3 +189,49 @@ if sim.is_file() and Path("/Applications/Xcode.app/Contents/Developer").is_dir()
     info["CFBundlePackageType"] = "XPC!"
     plist.write_bytes(plistlib.dumps(info))
     bundle("ios-sim-app", sim, True)
+
+# A newly created header can precede the last selected system header even
+# though none of the paths in the original depfile changed.
+manifest.write_text(base + """
+[target.macos]
+bundle_name = "Probe"
+c_sources = ["helper.c"]
+""")
+probe = ("build", "--target", "macos-app", "--runtime", runtime, "-o", "Probe.app")
+main.write_text('extern "myDigits" def digits(): Int\ndef main(): Int = digits()\n')
+(root / "helper.c").write_text('#include "nested/outer.h"\nlong long myDigits(void) { return FLT_DIG; }\n')
+nested = root / "nested"
+nested.mkdir()
+(nested / "outer.h").write_text('#line 10 "generated.h"\n#define HEADER "float.h"\n#include HEADER\n')
+exe = root / "Probe.app/Contents/MacOS/Probe"
+run(*probe)
+run(*probe, hit=True)
+assert subprocess.run([exe]).returncode == 6
+shadow = nested / "float.h"
+shadow.write_text("#define FLT_DIG 37\n")
+run(*probe, jobs=1)
+assert subprocess.run([exe]).returncode == 37
+run(*probe, hit=True)
+shadow.unlink()
+run(*probe)
+assert subprocess.run([exe]).returncode == 6
+print("PASS [bundle_header_shadow]")
+
+# --verified-opt must solve on every build even with the same solver path.
+main.write_text("""verified def reqDiv(x: Int, d: Int): Int
+    requires d > 0
+= x / d
+def main(): Int = reqDiv(10, 2)
+""")
+solver = root / "z3"
+solver.write_text('#!/bin/sh\necho invoked >> "$0.calls"\necho unsat\n')
+solver.chmod(0o755)
+verified = (*probe, "--verified-opt", "--solver", str(solver))
+calls = root / "z3.calls"
+run(*verified)
+before = calls.stat().st_size
+run(*verified)
+assert calls.stat().st_size > before
+solver.unlink()
+assert "failed to invoke SMT solver" in run(*verified, success=False)
+print("PASS [bundle_verified_opt]")
