@@ -11134,6 +11134,110 @@ if [ -n "$PARSEC_PKG_SRC" ]; then
     assert_eq "parser_public_api_and_deep_paren_type" "Box:1|0:1|16:16|512|gcOk" "$("$TMP_DIR/t51_api_compat$EXE_EXT")"
 fi
 
+# 510b. `SDR_SAVE_REGS` must zero the whole `jmp_buf` (the GC scans all `sizeof(jmp_buf)` bytes as roots)
+cat > "$TMP_DIR/t51_jmpbuf_zero.c" << 'EOF'
+#include <stdio.h>
+#include <string.h>
+#include "sdr_os_thread.h"
+/* Prefill the very `jmp_buf` handed to `SDR_SAVE_REGS` with a marker byte, then report whether a run of
+ * >= 16 untouched marker bytes survives the call on platforms with a partially written buffer. */
+__attribute__((noinline)) static int has_untouched_marker_run(void) {
+    jmp_buf jb;
+    memset((void *)&jb, 0xA5, sizeof(jmp_buf));
+    SDR_SAVE_REGS(jb);
+    unsigned char bytes[sizeof(jmp_buf)];
+    memcpy(bytes, (const void *)&jb, sizeof(jmp_buf));
+    int best = 0, cur = 0;
+    for (size_t i = 0; i < sizeof(jmp_buf); i++) {
+        cur = (bytes[i] == 0xA5) ? cur + 1 : 0;
+        if (cur > best) best = cur;
+    }
+    return best >= 16;
+}
+/* Single evaluation of the macro argument. */
+__attribute__((noinline)) static int arg_eval_count(void) {
+    jmp_buf bufs[3]; /* Also safe to probe the former three-evaluation macro. */
+    int idx = 0;
+    SDR_SAVE_REGS(bufs[idx++]);
+    return idx;
+}
+int main(void) {
+    printf("stale=%d evals=%d\n", has_untouched_marker_run(), arg_eval_count());
+    return 0;
+}
+EOF
+for T51_JB_OPT in -O0 -O2; do
+    "$CC" $HOST_CC_TARGET $T51_JB_OPT -Iruntime/include $HOST_CC_PTHREAD "$TMP_DIR/t51_jmpbuf_zero.c" -o "$TMP_DIR/t51_jmpbuf_zero$EXE_EXT"
+    assert_eq "save_regs_zeroes_jmpbuf$T51_JB_OPT" "stale=0 evals=1" "$("$TMP_DIR/t51_jmpbuf_zero$EXE_EXT")"
+done
+
+# 510c. SysV major collection must scan the caller and its registers, excluding retired frames.
+if [ "$UNAME_S-$UNAME_M" = Linux-x86_64 ]; then
+    cat > "$TMP_DIR/t51_caller.c" << 'EOF'
+#include "gc.h"
+#include <stdio.h>
+
+/* Keep one live root in RBX and another at the first caller stack slot.
+ * Before the second collection, leave a third object only in a retired frame.
+ * The two collections must report identical live sizes. */
+__attribute__((used, noinline)) static void *make_dead(void) {
+    void **box = gc_alloc_masked(40, 1);
+    *box = gc_alloc_atomic(4104);
+    return box;
+}
+
+extern int probe(void);
+__asm__(
+    ".text\n"
+    "probe:\n"
+    "pushq %rbx\n"
+    "subq $16, %rsp\n"
+    "movq $0, 8(%rsp)\n"
+    "movl $32, %edi\n"
+    "call gc_alloc_atomic\n"
+    "movq %rax, %rbx\n"
+    "movl $64, %edi\n"
+    "call gc_alloc_atomic\n"
+    "movq %rax, (%rsp)\n"
+    "call gc_collect_major\n"
+    "call gc_heap_live_bytes\n"
+    "movq %rax, 8(%rsp)\n"
+    "call make_dead\n"
+    "subq $512, %rsp\n"
+    "movq %rsp, %rdi\n"
+    "movl $64, %ecx\n"
+    "rep stosq\n"
+    "addq $512, %rsp\n"
+    "xorl %eax, %eax\n"
+    "call gc_collect_major\n"
+    "call gc_heap_live_bytes\n"
+    "cmpq 8(%rsp), %rax\n"
+    "jne 1f\n"
+    "movq %rbx, %rdi\n"
+    "call gc_is_obj_marked\n"
+    "testb %al, %al\n"
+    "jz 1f\n"
+    "movq (%rsp), %rdi\n"
+    "call gc_is_obj_marked\n"
+    "movzbl %al, %eax\n"
+    "jmp 2f\n"
+    "1: xorl %eax, %eax\n"
+    "2: addq $16, %rsp\n"
+    "popq %rbx\n"
+    "ret\n"
+);
+
+int main(void) {
+    uintptr_t anchor = 0;
+    gc_init_with_stack(131072, &anchor);
+    gc_enable_generational();
+    printf("%d\n", probe());
+}
+EOF
+    "$CC" -O2 -Iruntime/include $HOST_CC_PTHREAD "$TMP_DIR/t51_caller.c" "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/t51_caller"
+    assert_eq "major_caller_stack_and_register_roots" "1" "$("$TMP_DIR/t51_caller")"
+fi
+
 # Cold `SIDRA_HOME` single-file check must NOT fetch ancestor `[deps]`, while project `check` reports corrupted `sidra.lock`
 ABS_SIDRA_T51="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
 mkdir -p "$TMP_DIR/t51_cold_home" "$TMP_DIR/t51_lock_proj/src" "$TMP_DIR/t51_lock_proj/sub"
