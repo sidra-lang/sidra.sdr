@@ -228,7 +228,8 @@ try:
     (root / "helper.c").write_text('#include <stdio.h>\nlong long myDigits(void) { return 6; }\n')
     run(*probe)
     run(*probe, hit=True)
-    (root / "helper.c").write_text('#if __has_include("opt.h")\n#endif\nlong long myDigits(void) { return 6; }\n')
+    (nested / "outer.h").write_text('#if __has_include("opt.h")\n#endif\n')
+    (root / "helper.c").write_text('#include "nested/outer.h"\nlong long myDigits(void) { return 6; }\n')
     run(*probe)
     run(*probe)
 finally:
