@@ -4207,12 +4207,20 @@ env = os.environ
 if "--version" in sys.argv:
     print(env["VERSION"])
     sys.exit(0 if env["VERSION"] else 1)
-name = pathlib.Path(sys.argv[0]).name
+name = pathlib.Path(sys.argv[0]).resolve().name
 script = pathlib.Path(sys.argv[-1]).read_text()
 log = pathlib.Path(env["TRACE"]) / (name + "-" + str(os.getpid()))
 log.write_text(script)
 mode = env["MODE"]
-if mode == "real":
+if mode == "slow":
+    if name == "cvc5":
+        assert "--tlimit-per=150" in sys.argv
+    elif name == "bitwuzla":
+        assert sys.argv[sys.argv.index("--time-limit-per") + 1] == "150"
+    else:
+        assert "(set-option :timeout 150)" in script
+    time.sleep(.4)
+if mode == "real" or (mode == "slow" and name == "z3"):
     os.execv(env["REAL_Z3"], [env["REAL_Z3"], "-smt2", sys.argv[-1]])
 if mode == "timeout":
     time.sleep(3)
@@ -4331,7 +4339,27 @@ verified def uf(n: Int): Int
         src.write_text(src.read_text().replace("r == x", "r > x", 2))
         one = verify("--no-cache", jobs=1, ok=False)
         assert one["failed"] == 2 and one == verify("--no-cache", jobs=4, ok=False)
-        print("PASS [solver_dispatch]: logic, routing, proof reuse, recovery, ordered workers")
+
+        # Process startup exceeds the per-check deadline. Compare a single
+        # batch, four singleton jobs and one remaining miss after cache hits.
+        logs()
+        src.write_text("".join(good.replace("def f(", f"def f{i}(") for i in range(4)))
+        alias = root / "bw-local"
+        alias.symlink_to(root / "bitwuzla")
+        for solver in ("z3", "cvc5", str(alias)):
+            args = ("--solver", solver, "--timeout", "150")
+            batch = verify(*args, "--no-cache", jobs=1, mode="slow")
+            assert batch["proved"] == 4 and len(logs()) == 1
+            assert verify(*args, "--no-cache", jobs=4, mode="slow") == batch
+            assert len(logs()) == 4
+
+            existing = set(store.rglob("*.proved"))
+            assert verify(*args, jobs=1, mode="slow") == batch and len(logs()) == 1
+            new_proofs = set(store.rglob("*.proved")) - existing
+            assert len(new_proofs) == 4
+            new_proofs.pop().unlink()
+            assert verify(*args, jobs=4, mode="slow") == batch and len(logs()) == 1
+        print("PASS [solver_dispatch]: logic, routing, proof reuse, recovery, ordered workers, startup grace")
 
 
 def _run_solver_invariants(sidra: str, z3: str) -> None:

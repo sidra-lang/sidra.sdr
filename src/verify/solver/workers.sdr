@@ -12,7 +12,7 @@ use sys.fs.{mkdirAll, removeFile}
 use sys.proc.{command, runTimeout, Exited}
 use sys.time.monotonicNanos
 use pkg.sidraHomeDir
-use host_ffi.{hostGetPid, hostWriteExcl, resolveWorkerMaxJobs}
+use host_ffi.{hostGetPid, hostRealpath, hostWriteExcl, resolveWorkerMaxJobs}
 
 pub data Query {
     index: Int,
@@ -40,21 +40,39 @@ def marker(phase: String, q: Query): String =
 def echo(phase: String, q: Query): String =
     "(echo \"" + marker(phase, q) + "\")\n"
 
+data SolverProtocol : Eq { Z3, Cvc, Bitwuzla }
+
+def namedProtocol(path: String): Option SolverProtocol = {
+    let name = pathBasename(path);
+    if (strStartsWith(name, "cvc5") || strStartsWith(name, "cvc4")) Some(Cvc)
+    else if (strStartsWith(name, "bitwuzla")) Some(Bitwuzla)
+    else if (strStartsWith(name, "z3")) Some(Z3)
+    else None
+}
+
+// Preserve the requested name for wrappers. For an unrecognized symlink
+// consult the target name, without changing the command or cache identity.
+def solverProtocol(bin: String): SolverProtocol = match namedProtocol(bin) {
+    Some(protocol) -> protocol,
+    None -> match hostRealpath(bin) {
+        Some(path) -> match namedProtocol(path) { Some(protocol) -> protocol, None -> Z3 },
+        None -> Z3,
+    },
+}
+
 // A batch uses one logic and one binary. The singleton path has neither
 // incremental state nor framing, and doubles as recovery for a bad shard.
 def invoke(job: Job, timeout: Int, tmp: String, model: Bool): Result String String = {
     let q = job.first;
-    let name = pathBasename(q.bin);
-    let cvc = strStartsWith(name, "cvc5") || strStartsWith(name, "cvc4");
-    let bit = strStartsWith(name, "bitwuzla");
+    let protocol = solverProtocol(q.bin);
     let ms = intToStr(timeout);
-    let check = if (cvc || bit) "(check-sat)\n"
+    let check = if (protocol != Z3) "(check-sat)\n"
         else "(check-sat-using (or-else (try-for smt 25) (par-or (then simplify solve-eqs (or-else qfbv fail)) smt)))\n";
     let b = bytesNew();
     bytesPushStr(b, "(set-logic " + q.logic + ")\n");
-    if (!bit && !cvc) bytesPushStr(b, "(set-option :timeout " + ms + ")\n");
-    let count = listLen(job.batch);
-    if (count == 0) {
+    if (protocol == Z3) bytesPushStr(b, "(set-option :timeout " + ms + ")\n");
+    let count = match job.batch { Nil -> 1, batch -> listLen(batch) };
+    if (count == 1) {
         if (model) bytesPushStr(b, q.modelDecls);
         bytesPushStr(b, q.body);
         bytesPushStr(b, check);
@@ -70,10 +88,14 @@ def invoke(job: Job, timeout: Int, tmp: String, model: Bool): Result String Stri
     let script = bytesToString(b);
     if (hostWriteExcl(path, script, strLen(script), 0o600) != 0) Err("cannot write solver input " + path)
     else {
-        let args = if (cvc) ["--lang", "smt2", "--incremental", "--produce-models", "--tlimit-per=" + ms, path]
-            else if (bit) ["--produce-models", "--time-limit-per", ms, path]
-            else ["-smt2", path];
-        let limit = if (count == 0) timeout else timeout * count + 2000;
+        let args = match protocol {
+            Cvc -> ["--lang", "smt2", "--incremental", "--produce-models", "--tlimit-per=" + ms, path],
+            Bitwuzla -> ["--produce-models", "--time-limit-per", ms, path],
+            Z3 -> ["-smt2", path],
+        };
+        // The solver enforces timeout per check. Allow startup and I/O
+        // once per process, including singleton, retry and model queries.
+        let limit = timeout * count + 2000;
         let result = runTimeout(command(q.bin, args), limit);
         let _ = removeFile(path);
         match result {
