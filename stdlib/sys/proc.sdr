@@ -7,10 +7,10 @@ use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.bytes.{Bytes, bytesNew, bytesZeroed, bytesFromString, bytesLen, bytesPushByte, bytesPushStr, bytesPushPtr, bytesPushSlice, bytesToString, bytesSliceToString, bytesWithPtr}
 use std.conc.{fiberSpawn, fiberAwait, fiberYield, cancelSourceNew, cancelChild, cancelToken, cancel, cancelClose, currentCancelToken, withCancel, isCurrentCancelled, CancelSource}
-use sys.ffi.offset
+use sys.ffi.{offset, allocBytes, readU32Le, readI64Le, writeI64Le}
 use sys.io.{IoError, IoInvalidArg, TryIo, Ready, WouldBlock, IoErr, ioErrorFromRaw}
 use sys.poll.{Pollable, PollSource, pollSourceFromPipeHandle}
-use sys.time.{monotonicMs, monotonicNanos, sleepMs}
+use sys.time.{monotonicNanos, sleepMs}
 
 extern "exit" def c_exit(code: Int32): Void
 extern "sdr_sys_shell" def c_shell(cmd: String): Int32
@@ -308,7 +308,7 @@ pub def spawn(cmd: Command): Result Child String =
         };
         let cwdStr = match cmd.cwd { Some(d) -> d, None -> "" };
         let stdioPacked = stdioCode(cmd.stdin) | (stdioCode(cmd.stdout) << 2) | (stdioCode(cmd.stderr) << 4);
-        let outInts = ptrAllocBytes(16);
+        let outInts = allocBytes(16);
         let rc = c_proc_spawn(
             cmd.program, argBlob, intToI32(argc), cwdStr,
             intToI32(envModeInt), envBlob, intToI32(envc), intToI32(stdioPacked),
@@ -316,10 +316,10 @@ pub def spawn(cmd: Command): Result Child String =
         );
         if (rc != 0i32) Err("failed to spawn process: " + cmd.program)
         else {
-            let pid = i32ToInt(intToI32(ptrReadU32Le(outInts, 0)));
-            let inFd = i32ToInt(intToI32(ptrReadU32Le(outInts, 4)));
-            let outFd = i32ToInt(intToI32(ptrReadU32Le(outInts, 8)));
-            let errFd = i32ToInt(intToI32(ptrReadU32Le(outInts, 12)));
+            let pid = i32ToInt(intToI32(readU32Le(outInts, 0)));
+            let inFd = i32ToInt(intToI32(readU32Le(outInts, 4)));
+            let outFd = i32ToInt(intToI32(readU32Le(outInts, 8)));
+            let errFd = i32ToInt(intToI32(readU32Le(outInts, 12)));
             Ok(Child {
                 pid: pid,
                 ownGroup: cmd.ownGroup,
@@ -372,22 +372,44 @@ pub def childWait(c: Child): Result ExitStatus String =
         None -> Err("unexpected empty waitpid result"),
     }
 
+// Pipe draining and child reaping share one absolute deadline. Saturate
+// before conversion and leave room for the scheduler's ns-to-ms rounding.
+def processDeadlineNs(timeoutMs: Int): Int = {
+    let now = monotonicNanos();
+    let latest = 9223372036854775807 - 999999;
+    if (timeoutMs <= 0) now
+    else if (timeoutMs > (latest - now) / 1000000) latest
+    else now + timeoutMs * 1000000
+}
+
+// Only an individual OS wait is Int32-sized. Round up sub-millisecond
+// remainders and recheck the absolute deadline after each timed-out slice.
+def waitSliceMs(deadlineNs: Int): Int = {
+    let rem = deadlineNs - monotonicNanos();
+    if (rem <= 0) 0
+    else if (rem >= 2147483647 * 1000000) 2147483647
+    else (rem + 999999) / 1000000
+}
+
 /// Wait up to `timeoutMs` milliseconds for `c` to exit (`Ok(None)` on timeout).
+/// Nonpositive values poll once. Long waits use bounded OS calls.
 /// Inside a Fiber, suspends cooperatively without blocking OS worker threads.
 pub def childWaitTimeout(c: Child, timeoutMs: Int): Result (Option ExitStatus) String =
+    childWaitUntil(c, processDeadlineNs(timeoutMs))
+
+def childWaitUntil(c: Child, deadlineNs: Int): Result (Option ExitStatus) String =
     if (c_in_fiber() != 0i32) {
         let first = childTryWait(c)?;
         match first {
             Some(st) -> Ok(Some(st)),
             None ->
-                if (timeoutMs <= 0) Ok(None)
+                if (deadlineNs <= monotonicNanos()) Ok(None)
                 else {
-                    let deadline = monotonicMs() + timeoutMs;
                     let slice = cell 1;
                     let done = cell false;
                     let out: Cell (Result (Option ExitStatus) String) = cell Ok(None);
                     while (!@done) {
-                        let rem = deadline - monotonicMs();
+                        let rem = waitSliceMs(deadlineNs);
                         if (rem <= 0) {
                             out <- Ok(None);
                             done <- true
@@ -409,7 +431,16 @@ pub def childWaitTimeout(c: Child, timeoutMs: Int): Result (Option ExitStatus) S
                     @out
                 },
         }
-    } else decodeWaitResult(c_proc_wait_timeout(intToI32(c.pid), intToI32(timeoutMs)))
+    } else {
+        let raw = cell 0;
+        let done = cell false;
+        while (!@done) {
+            let ms = waitSliceMs(deadlineNs);
+            raw <- c_proc_wait_timeout(intToI32(c.pid), intToI32(ms));
+            done <- @raw != 0 || monotonicNanos() >= deadlineNs
+        };
+        decodeWaitResult(@raw)
+    }
 
 /// Send `sig` to `c` (targets the entire process group `-c.pid` when `c.ownGroup` is `true`).
 pub def childSignal(c: Child, sig: Signal): Result Void String =
@@ -469,7 +500,7 @@ def fiberPipeWriteChunk(fd: Int, buf: Bytes, off: Int, chunk: Int): Result Int S
     let out = cell 0;
     let err = cell "";
     let opHandle = cell 0;
-    let opOutBuf = ptrAllocBytes(8);
+    let opOutBuf = allocBytes(8);
     while (!@done) {
         let seq = if (@registered) c_fiber_io_seq(3i32, fd, 1i32) else 0;
         let curOp = @opHandle;
@@ -477,12 +508,12 @@ def fiberPipeWriteChunk(fd: Int, buf: Bytes, off: Int, chunk: Int): Result Int S
             if (curOp != 0) {
                 i32ToInt(c_pipe_write_poll(intToI32(fd), curOp))
             } else {
-                ptrWriteI64Le(opOutBuf, 0, 0);
+                writeI64Le(opOutBuf, 0, 0);
                 let r = i32ToInt(bytesWithPtr(buf, (sp, _) ->
                     c_pipe_write_start_scoped(intToI32(fd), offset(sp, off), intToI32(chunk), opOutBuf)
                 ));
                 if (r == -2) {
-                    let h = ptrReadI64Le(opOutBuf, 0);
+                    let h = readI64Le(opOutBuf, 0);
                     if (h != 0) opHandle <- h
                 };
                 r
@@ -842,16 +873,9 @@ def fiberDrainPipeCoordinated(optP: Option Pipe, deadlineNs: Int, drainSrc: Canc
         },
     }
 
-def collectChildOutputFiber(c: Child, timeoutOpt: Option Int): Result (Option Output) String = {
+def collectChildOutputFiber(c: Child, deadlineOpt: Option Int): Result (Option Output) String = {
     closeOptPipe(c.stdin);
-    let deadlineNs = match timeoutOpt {
-        Some(ms) -> monotonicNanos() + (if (ms < 0) 0 else ms) * 1000000,
-        None -> 0,
-    };
-    let deadlineMsOpt: Option Int = match timeoutOpt {
-        Some(ms) -> Some(monotonicMs() + (if (ms < 0) 0 else ms)),
-        None -> None,
-    };
+    let deadlineNs = match deadlineOpt { Some(dl) -> dl, None -> 0 };
     let outPipe = c.stdout;
     let errPipe = c.stderr;
     let drainSrc = match currentCancelToken() {
@@ -895,7 +919,7 @@ def collectChildOutputFiber(c: Child, timeoutOpt: Option Int): Result (Option Ou
             if (isCurrentCancelled()) {
                 childKillAndReap(c);
                 Err("process cancelled")
-            } else match deadlineMsOpt {
+            } else match deadlineOpt {
                 None -> match childWait(c) {
                     Ok(st) -> Ok(Some(Output { status: st, stdout: outStr, stderr: errStr })),
                     Err(e) -> {
@@ -904,8 +928,7 @@ def collectChildOutputFiber(c: Child, timeoutOpt: Option Int): Result (Option Ou
                     },
                 },
                 Some(dl) -> {
-                    let rem = dl - monotonicMs();
-                    match childWaitTimeout(c, if (rem < 0) 0 else rem) {
+                    match childWaitUntil(c, dl) {
                         Ok(Some(st)) -> Ok(Some(Output { status: st, stdout: outStr, stderr: errStr })),
                         Ok(None) -> {
                             childKillAndReap(c);
@@ -921,42 +944,32 @@ def collectChildOutputFiber(c: Child, timeoutOpt: Option Int): Result (Option Ou
     }
 }
 
-def collectChildOutput(c: Child, timeoutOpt: Option Int): Result (Option Output) String =
+def collectChildOutput(c: Child, deadlineOpt: Option Int): Result (Option Output) String =
     if (c_in_fiber() != 0i32) {
-        collectChildOutputFiber(c, timeoutOpt)
+        collectChildOutputFiber(c, deadlineOpt)
     } else {
         closeOptPipe(c.stdin);
     let outFd = cell pipeFdOrNeg1(c.stdout);
     let errFd = cell pipeFdOrNeg1(c.stderr);
     let outBuf = bytesNew();
     let errBuf = bytesNew();
-    let scratch = ptrAllocBytes(16384);
+    let scratch = allocBytes(16384);
     let timedOut = cell false;
     let ioErr: Cell (Option String) = cell None;
-
-    let deadlineOpt: Option Int = match timeoutOpt {
-        Some(ms) -> Some(monotonicMs() + (if (ms < 0) 0 else ms)),
-        None -> None,
-    };
 
     while ((@outFd >= 0 || @errFd >= 0) && !@timedOut && match @ioErr { None -> true, Some(_) -> false }) {
         let waitMs = match deadlineOpt {
             None -> -1,
-            Some(dl) -> {
-                let rem = dl - monotonicMs();
-                if (rem <= 0) 0 else rem
-            },
+            Some(dl) -> waitSliceMs(dl),
         };
-        if (waitMs == 0 && match deadlineOpt { Some(_) -> true, None -> false }) {
+        if (waitMs == 0) {
             // Deadline elapsed: stop draining immediately so continuous output cannot bypass timeout
             timedOut <- true
         } else {
             let mask = i32ToInt(c_pipe_poll2(intToI32(@outFd), intToI32(@errFd), intToI32(waitMs)));
             if (mask < 0) {
                 ioErr <- Some("poll failed while reading process pipes")
-            } else if (mask == 0) {
-                timedOut <- true
-            } else {
+            } else if (mask != 0) {
                 if ((mask & 1) != 0) drainPipeFd(outFd, outBuf, scratch, ioErr, Some("failed reading child stdout")) else ();
                 if ((mask & 2) != 0) drainPipeFd(errFd, errBuf, scratch, ioErr, Some("failed reading child stderr")) else ()
             }
@@ -991,8 +1004,7 @@ def collectChildOutput(c: Child, timeoutOpt: Option Int): Result (Option Output)
                         },
                     },
                     Some(dl) -> {
-                        let rem = dl - monotonicMs();
-                        match childWaitTimeout(c, if (rem < 0) 0 else rem) {
+                        match childWaitUntil(c, dl) {
                             Ok(Some(st)) -> Ok(Some(Output {
                                 status: st,
                                 stdout: bytesToString(outBuf),
@@ -1034,8 +1046,10 @@ pub def runCapture(cmd: Command): Result Output String = {
 }
 
 /// Spawn `cmd` in its own process group and wait up to `timeoutMs` ms.
+/// One monotonic deadline covers pipe reads and exit. Durations beyond
+/// the nanosecond clock range saturate at its last safe deadline.
 /// Returns `Ok(None)` if the process exceeds `timeoutMs` (killing and reaping the entire group).
 pub def runTimeout(cmd: Command, timeoutMs: Int): Result (Option Output) String = {
     let child = spawn(prepareRunCommand(cmd, true, true))?;
-    collectChildOutput(child, Some(timeoutMs))
+    collectChildOutput(child, Some(processDeadlineNs(timeoutMs)))
 }

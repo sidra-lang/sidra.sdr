@@ -1,0 +1,238 @@
+// Only immutable SMT input and indexed outcomes cross the worker boundary.
+use std.control.forEach
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listLen, listRev, listMap, listFilter}
+use std.str.{intToStr, strStartsWith, strTrim, strSplitChar}
+use std.path.{pathBasename, pathJoin}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapValues}
+use std.bytes.{bytesNew, bytesPushStr, bytesToString}
+use std.conc.{spawn, waitAll, chanUnbounded, chanSend, chanRecv, chanClose}
+use sys.fs.{mkdirAll, removeFile}
+use sys.proc.{command, runTimeout, Exited}
+use sys.time.monotonicNanos
+use pkg.sidraHomeDir
+use host_ffi.{hostGetPid, hostRealpath, hostWriteExcl, resolveWorkerMaxJobs}
+
+pub data Query {
+    index: Int,
+    logic: String,
+    bin: String,
+    body: String,
+    modelDecls: String,
+}
+
+pub data Answer {
+    Unsat,
+    Sat(String),
+    Unknown,
+    InvocationError(String),
+}
+
+data Job {
+    batch: List Query,
+    first: Query,
+}
+
+def marker(phase: String, q: Query): String =
+    "@@SDR_" + phase + "_" + intToStr(q.index) + "@@"
+
+def echo(phase: String, q: Query): String =
+    "(echo \"" + marker(phase, q) + "\")\n"
+
+data SolverProtocol : Eq { Z3, Cvc, Bitwuzla }
+
+def namedProtocol(path: String): Option SolverProtocol = {
+    let name = pathBasename(path);
+    if (strStartsWith(name, "cvc5") || strStartsWith(name, "cvc4")) Some(Cvc)
+    else if (strStartsWith(name, "bitwuzla")) Some(Bitwuzla)
+    else if (strStartsWith(name, "z3")) Some(Z3)
+    else None
+}
+
+// Preserve the requested name for wrappers. For an unrecognized symlink
+// consult the target name, without changing the command or cache identity.
+def solverProtocol(bin: String): SolverProtocol = match namedProtocol(bin) {
+    Some(protocol) -> protocol,
+    None -> match hostRealpath(bin) {
+        Some(path) -> match namedProtocol(path) { Some(protocol) -> protocol, None -> Z3 },
+        None -> Z3,
+    },
+}
+
+// A batch uses one logic and one binary. The singleton path has neither
+// incremental state nor framing, and doubles as recovery for a bad shard.
+def invoke(job: Job, timeout: Int, tmp: String, model: Bool): Result String String = {
+    let q = job.first;
+    let protocol = solverProtocol(q.bin);
+    let ms = intToStr(timeout);
+    let check = if (protocol != Z3) "(check-sat)\n"
+        else "(check-sat-using (or-else (try-for smt 25) (par-or (then simplify solve-eqs (or-else qfbv fail)) smt)))\n";
+    let b = bytesNew();
+    bytesPushStr(b, "(set-logic " + q.logic + ")\n");
+    if (protocol == Z3) bytesPushStr(b, "(set-option :timeout " + ms + ")\n");
+    let count = match job.batch { Nil -> 1, batch -> listLen(batch) };
+    if (count == 1) {
+        if (model) bytesPushStr(b, q.modelDecls);
+        bytesPushStr(b, q.body);
+        bytesPushStr(b, check);
+        if (model) bytesPushStr(b, "(get-model)\n")
+    } else {
+        forEach(job.batch, (item: Query) -> {
+            bytesPushStr(b, "(push 1)\n" + echo("BEGIN", item));
+            bytesPushStr(b, item.body);
+            bytesPushStr(b, echo("CHECK", item) + check + echo("END", item) + "(pop 1)\n")
+        })
+    };
+    let path = pathJoin(tmp, "vc_" + intToStr(hostGetPid()) + "_" + intToStr(q.index) + "_" + intToStr(monotonicNanos()) + ".smt2");
+    let script = bytesToString(b);
+    if (hostWriteExcl(path, script, strLen(script), 0o600) != 0) Err("cannot write solver input " + path)
+    else {
+        let args = match protocol {
+            Cvc -> ["--lang", "smt2", "--incremental", "--produce-models", "--tlimit-per=" + ms, path],
+            Bitwuzla -> ["--produce-models", "--time-limit-per", ms, path],
+            Z3 -> ["-smt2", path],
+        };
+        // The solver enforces timeout per check. Allow startup and I/O
+        // once per process, including singleton, retry and model queries.
+        let grace = 2000;
+        let maxMs = 9223372036854775807;
+        let limit = if (timeout > (maxMs - grace) / count) maxMs else timeout * count + grace;
+        let result = runTimeout(command(q.bin, args), limit);
+        let _ = removeFile(path);
+        match result {
+            Err(e) -> Err("failed to invoke SMT solver '" + q.bin + "': " + e + " (install Z3/CVC5 or pass --solver <path>)"),
+            Ok(Some(out)) if (out.status == Exited(0) && strTrim(out.stderr) == "") -> Ok(strTrim(out.stdout)),
+            _ -> Ok(""),
+        }
+    }
+}
+
+def unquote(s: String): String = {
+    let n = strLen(s);
+    if (n >= 2 && strByteAt(s, 0) == 34 && strByteAt(s, n - 1) == 34) strSlice(s, 1, n - 1)
+    else s
+}
+
+// Check the complete transcript, including setup and teardown. A solver
+// error outside a frame can invalidate the state of every later push/pop.
+def statuses(batch: List Query, output: String): Option (List (Query, String)) = {
+    let lines = cell listFilter(listMap(strSplitChar(output, '\n'), strTrim), s -> s != "");
+    let ok = cell true;
+    let rev = cell Nil;
+    forEach(batch, (q: Query) -> match @lines {
+        Cons(a, Cons(b, Cons(st, Cons(c, rest)))) if (
+            unquote(a) == marker("BEGIN", q) && unquote(b) == marker("CHECK", q)
+            && (st == "sat" || st == "unsat" || st == "unknown") && unquote(c) == marker("END", q)
+        ) -> {
+            rev <- Cons((q, st), @rev);
+            lines <- rest
+        },
+        _ -> ok <- false,
+    });
+    if (@ok && listLen(@lines) == 0) Some(listRev(@rev)) else None
+}
+
+def answer(q: Query, st: String, timeout: Int, tmp: String): Answer =
+    if (st == "unsat") Unsat
+    else if (st == "sat") {
+        // A model request after unsat is itself an error. Only request a
+        // model for a confirmed counterexample, never use it to prove a VC.
+        match invoke(Job { batch: Nil, first: q }, timeout, tmp, true) {
+            Ok(out) if (strStartsWith(out, "sat\n") || strStartsWith(out, "sat\r\n")) -> Sat(out),
+            _ -> Sat(""),
+        }
+    } else Unknown
+
+def runJob(job: Job, timeout: Int, tmp: String): List (Int, Answer) =
+    match invoke(job, timeout, tmp, false) {
+        Err(e) -> match job.batch {
+            Nil -> [(job.first.index, InvocationError(e))],
+            batch -> listMap(batch, q -> (q.index, InvocationError(e))),
+        },
+        Ok(out) -> match job.batch {
+            Nil -> [(job.first.index, answer(job.first, out, timeout, tmp))],
+            batch -> match statuses(batch, out) {
+                None -> Nil,
+                Some(pairs) -> listMap(pairs, ((q, st)) -> (q.index, answer(q, st, timeout, tmp))),
+            },
+        },
+    }
+
+def dispatch(jobs: List Job, timeout: Int, tmp: String, maxJobs: Int, results: Map Int Answer): Void = {
+    let merge = pairs -> forEach(pairs, ((i, a)) -> mapInsert(results, i, a));
+    let n = listLen(jobs);
+    if (maxJobs == 1 || n <= 1) forEach(jobs, j -> merge(runJob(j, timeout, tmp)))
+    else {
+        let queue = chanUnbounded();
+        forEach(jobs, j -> { let _ = chanSend(queue, j); () });
+        chanClose(queue);
+        let tasks = cell Nil;
+        let i = cell 0;
+        while (@i < maxJobs && @i < n) {
+            let task = spawn(() -> {
+                let done = cell false;
+                let rev = cell Nil;
+                while (!@done) {
+                    match chanRecv(queue) {
+                        Some(j) -> rev <- Cons(runJob(j, timeout, tmp), @rev),
+                        None -> done <- true,
+                    }
+                };
+                @rev
+            });
+            tasks <- Cons(task, @tasks);
+            i <- @i + 1
+        };
+        forEach(waitAll(@tasks), chunks -> forEach(chunks, merge))
+    }
+}
+
+// The session chooses one binary per logic. Bound each shard so that
+// transport errors never cause more than 16 standalone retries per job.
+def partition(queries: List Query, maxJobs: Int): List Job = {
+    let groups: Map String (List Query) = mapNew();
+    forEach(queries, (q: Query) -> {
+        let prev = match mapGet(groups, q.logic) { Some(xs) -> xs, None -> Nil };
+        mapInsert(groups, q.logic, Cons(q, prev))
+    });
+    let jobs = cell Nil;
+    forEach(mapValues(groups), group -> {
+        let target = (listLen(group) + maxJobs - 1) / maxJobs;
+        let size = if (target > 16) 16 else target;
+        let chunk = cell Nil;
+        let n = cell 0;
+        forEach(group, (q: Query) -> {
+            chunk <- Cons(q, @chunk);
+            n <- @n + 1;
+            if (@n == size) {
+                jobs <- Cons(Job { batch: if (size == 1) Nil else @chunk, first: q }, @jobs);
+                chunk <- Nil;
+                n <- 0
+            }
+        });
+        match @chunk {
+            Nil -> (),
+            Cons(q, _) -> jobs <- Cons(Job { batch: if (@n == 1) Nil else @chunk, first: q }, @jobs),
+        }
+    });
+    @jobs
+}
+
+pub def solve(queries: List Query, timeout: Int): Result (Map Int Answer) String = match queries {
+    Nil -> Ok(mapNew()),
+    _ -> {
+        let maxJobs = resolveWorkerMaxJobs();
+        let tmp = pathJoin(sidraHomeDir(), "tmp");
+        mkdirAll(tmp)?;
+        let results = mapNew();
+        dispatch(partition(queries, maxJobs), timeout, tmp, maxJobs, results);
+        let retry = cell Nil;
+        forEach(queries, (q: Query) -> match mapGet(results, q.index) {
+            None -> retry <- Cons(Job { batch: Nil, first: q }, @retry),
+            Some(_) -> (),
+        });
+        dispatch(@retry, timeout, tmp, maxJobs, results);
+        Ok(results)
+    },
+}

@@ -4188,6 +4188,235 @@ def _run_shared_calls(sidra: str, z3_bin: str) -> None:
         print("PASS [shared_calls]: bounded expansion, scoped sharing, loop measures and match guards")
 
 
+def _run_solver_dispatch(sidra: str, z3: str) -> None:
+    if os.name != "posix":
+        return
+    from concurrent.futures import ThreadPoolExecutor
+
+    with tempfile.TemporaryDirectory(prefix="sidra_vc_") as td:
+        root = Path(td)
+        src = root / "probe.sdr"
+        trace = root / "trace"
+        trace.mkdir()
+        store = root / "sidra" / "verify"
+        # Log the exact transport. Forward real queries to Z3, or simulate a
+        # controlled solver response without depending on optional binaries.
+        wrapper = f"#!{sys.executable}\n" + r'''
+import os, pathlib, re, subprocess, sys, time
+env = os.environ
+if "--version" in sys.argv:
+    print(env["VERSION"])
+    sys.exit(0 if env["VERSION"] else 1)
+name = pathlib.Path(sys.argv[0]).resolve().name
+script = pathlib.Path(sys.argv[-1]).read_text()
+log = pathlib.Path(env["TRACE"]) / (name + "-" + str(os.getpid()))
+log.write_text(script)
+mode = env["MODE"]
+if mode == "finish":
+    assert "(set-option :timeout 2147483647)" in script
+    subprocess.run([env["REAL_Z3"], *sys.argv[1:]], check=True)
+    os.close(1)
+    os.close(2)
+    time.sleep(.15)
+    os._exit(0)
+if mode == "slow":
+    if name == "cvc5":
+        assert "--tlimit-per=150" in sys.argv
+    elif name == "bitwuzla":
+        assert sys.argv[sys.argv.index("--time-limit-per") + 1] == "150"
+    else:
+        assert "(set-option :timeout 150)" in script
+    time.sleep(.4)
+if mode == "real" or (mode == "slow" and name == "z3"):
+    os.execv(env["REAL_Z3"], [env["REAL_Z3"], "-smt2", sys.argv[-1]])
+if mode == "timeout":
+    time.sleep(3)
+if mode == "stderr" or (mode == "shard" and "@@SDR_BEGIN_0@@" in script):
+    print("error", file=sys.stderr)
+if mode == "shard":
+    assert "--incremental" in sys.argv and "--tlimit-per=5000" in sys.argv
+    time.sleep(.2)
+    log.with_suffix(".end").touch()
+if "(push " in script:
+    for marker in re.findall(r'\(echo "([^"]+)"\)', script):
+        print('"' + marker + '"')
+        if "CHECK" in marker:
+            print("unsat")
+else:
+    print("unknown" if mode == "unknown" else "unsat")
+if mode == "error":
+    sys.exit(2)
+'''
+        for name in ("z3", "cvc5", "bitwuzla"):
+            path = root / name
+            path.write_text(wrapper)
+            path.chmod(0o700)
+
+        def verify(*args, jobs=4, mode="real", version="1", ok=True):
+            env = dict(os.environ, XDG_CACHE_HOME=td, SIDRA_JOBS=str(jobs), TRACE=str(trace),
+                       REAL_Z3=z3, MODE=mode, VERSION=version, PATH=td + os.pathsep + os.environ["PATH"])
+            r = run([sidra, "verify", "--no-project", "--json", "--timeout", "5000",
+                     *args, str(src)], env=env, timeout=40)
+            assert r.returncode == (0 if ok else 1), (r.stdout, r.stderr)
+            return json.loads(r.stdout)
+
+        def logs():
+            entries = {p.name: p.read_text() for p in trace.iterdir()}
+            for p in trace.iterdir():
+                p.unlink()
+            return entries
+
+        src.write_text("""\
+verified def ar(a: ImmArray Int, i: Int): Int
+    requires i >= 0 && i < immArrayLen(a)
+    ensures r -> r == immArrayGet(a,i)
+= immArrayGet(a,i)
+verified def scalar(forall_x: Int): Int
+    ensures r -> r == forall_x
+= forall_x
+verified def quant(x: Int): Int
+    ensures r -> forall (i: Int) -> i == i
+= x
+verified def string(s: String): Int
+    ensures r -> r >= 0
+= strLen(s)
+def fib(n: Int): Int
+    requires n >= 0
+    decreases n
+= if (n <= 1) n else fib(n - 1) + fib(n - 2)
+verified def uf(n: Int): Int
+    requires n >= 0
+    ensures r -> r == fib(n)
+= fib(n)
+""")
+        auto = verify("--no-cache")
+        records = logs()
+        assert {s.splitlines()[0] for s in records.values()} == {
+            "(set-logic " + logic + ")" for logic in ("ALL", "QF_BV", "QF_ABV", "QF_AUFBV")}
+        for name, script in records.items():
+            assert name.startswith("z3-" if "(set-logic ALL)" in script else "bitwuzla-"), (name, script)
+            if "(forall " in script or "__uf_strLen" in script:
+                assert script.startswith("(set-logic ALL)")
+            if "v_forall_x_" in script:
+                assert script.startswith("(set-logic QF_BV)")
+        assert verify("--solver", "z3", "--no-cache", jobs=1) == auto
+        assert all(n.startswith("z3-") for n in logs())
+        assert verify("--no-cache", version="") == auto
+        fallback = logs()
+        assert fallback and all(n.startswith("z3-") for n in fallback)
+        assert not store.exists()
+
+        good = "verified def f(x: Int): Int\n    ensures r -> r == x\n= x\n"
+        src.write_text(good)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            cold = list(pool.map(lambda _: verify(), range(4)))
+        assert cold.count(cold[0]) == 4 and logs()
+        proof, = (p for p in store.rglob("*") if p.is_file())
+        assert proof.read_text() == f"unsat {proof.stem}\n" and len(proof.stem) == 64
+        assert verify() == cold[0] and not logs()
+        # Freestanding disables object caching, but the same pruned VC
+        # remains reusable unless the caller explicitly requests --no-cache.
+        assert verify("--freestanding") == cold[0] and not logs()
+        assert verify("--no-cache", "--freestanding") == cold[0] and logs()
+        assert verify("--freestanding", "--no-cache") == cold[0] and logs()
+        proof.write_text("unsat " + "0" * 64 + "\n")
+        assert verify() == cold[0] and logs()
+        for args, ver in [(("--no-cache",), "1"), (("--timeout", "6000"), "1"),
+                          (("--solver", "z3"), "1"), ((), "2"), ((), "")]:
+            assert verify(*args, version=ver) == cold[0] and logs()
+        before = set(store.rglob("*.proved"))
+        assert len(before) == 4
+        src.write_text(good.replace("r == x", "r > x"))
+        for mode in ("real", "unknown", "error", "stderr", "timeout"):
+            for _ in range(2):
+                r = verify("--timeout", "700" if mode == "timeout" else "5000", mode=mode, ok=False)
+                assert r["failed" if mode == "real" else "unknown"] == 1 and logs(), r
+            assert set(store.rglob("*.proved")) == before
+
+        # One contaminated four-VC shard must not replay the other twelve.
+        src.write_text("".join(good.replace("def f(", f"def f{i}(") for i in range(16)))
+        serial = verify("--solver", "z3", "--no-cache", jobs=1)
+        logs()
+        assert verify("--solver", "cvc5", "--no-cache", mode="shard") == serial
+        starts = [p for p in trace.iterdir() if p.suffix != ".end"]
+        assert len(starts) == 8 and sum("(push " in p.read_text() for p in starts) == 4
+        assert any(a != b and a.stat().st_mtime_ns <= b.stat().st_mtime_ns < a.with_suffix(".end").stat().st_mtime_ns
+                   for a in starts for b in starts)
+        logs()
+        src.write_text(src.read_text().replace("r == x", "r > x", 2))
+        one = verify("--no-cache", jobs=1, ok=False)
+        assert one["failed"] == 2 and one == verify("--no-cache", jobs=4, ok=False)
+
+        # Process startup exceeds the per-check deadline. Compare a single
+        # batch, four singleton jobs and one remaining miss after cache hits.
+        logs()
+        src.write_text("".join(good.replace("def f(", f"def f{i}(") for i in range(4)))
+        alias = root / "bw-local"
+        alias.symlink_to(root / "bitwuzla")
+        for solver in ("z3", "cvc5", str(alias)):
+            args = ("--solver", solver, "--timeout", "150")
+            batch = verify(*args, "--no-cache", jobs=1, mode="slow")
+            assert batch["proved"] == 4 and len(logs()) == 1
+            assert verify(*args, "--no-cache", jobs=4, mode="slow") == batch
+            assert len(logs()) == 4
+
+            existing = set(store.rglob("*.proved"))
+            assert verify(*args, jobs=1, mode="slow") == batch and len(logs()) == 1
+            new_proofs = set(store.rglob("*.proved")) - existing
+            assert len(new_proofs) == 4
+            new_proofs.pop().unlink()
+            assert verify(*args, jobs=4, mode="slow") == batch and len(logs()) == 1
+
+        # The solver closes its pipes before process teardown. Adding
+        # startup grace to INT32_MAX must not turn the final wait into a poll.
+        args = ("--solver", "z3", "--timeout", "2147483647", "--no-cache")
+        serial = verify(*args, jobs=1, mode="finish")
+        assert serial["proved"] == 4 and len(logs()) == 1
+        assert verify(*args, jobs=4, mode="finish") == serial and len(logs()) == 4
+        # Exercise the outer multiply and addition limits independently
+        # of any real solver's supported range of timeout arguments.
+        for jobs, ms in ((1, 1 << 61), (4, (1 << 63) - 1)):
+            wide = verify("--solver", "z3", "--timeout", str(ms), "--no-cache", jobs=jobs, mode="wide")
+            assert wide == serial
+            scripts = logs()
+            assert len(scripts) == jobs and all(f"(set-option :timeout {ms})" in s for s in scripts.values())
+        print("PASS [solver_dispatch]: logic, routing, proof reuse, recovery, ordered workers, startup grace")
+
+
+def _run_solver_invariants(sidra: str, z3: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="sidra_solver_modes_") as td:
+        p = Path(td).resolve()
+        (p / "sidra.toml").write_text('[package]\nname = "probe"\nversion = "0.1.0"\nentry = "src/main.sdr"\n')
+        (p / "src").mkdir()
+        src = p / "src/main.sdr"
+        (p / "src/helper.sdr").write_text("pub def select(x: Int): Int = x + 1\n")
+        instances = ["instance !LocalPod String", "instance !LocalPod Void"]
+        specs = ["verified def probe(x: Int): Int\n    ensures r -> r == x + 1\n= select(x)",
+                 "verified def identity(x: Int): Int\n    ensures r -> r == x\n= x"]
+
+        for jobs in ("1", "4"):
+            env = dict(os.environ, SIDRA_JOBS=jobs, SIDRA_CACHE_DIR=str(p / "build_cache"),
+                       SIDRA_CACHE_STATS="1", XDG_CACHE_HOME=td)
+            if jobs == "4":
+                # Changing declarations requires a full check. First exercise
+                # a body-only edit with an unchanged module interface.
+                src.write_text(src.read_text() + "// dirty entry only\n")
+                warm = run([sidra, "check"], env=env, cwd=p)
+                assert warm.returncode == 0 and "check=sdri_hit" in warm.stderr, warm
+            src.write_text("use helper.select\nauto concept LocalPod a {}\n" +
+                           "\n".join(instances + specs) + "\ndef main(): Void = ()\n")
+            check = run([sidra, "check"], env=env, cwd=p)
+            assert check.returncode == 0, check.stderr
+            emit = run([sidra, "-e", "-o", str(p / "out.ll")], env=env, cwd=p)
+            assert emit.returncode == 0, emit.stderr
+            result = run([sidra, "verify", "--json", "--solver", z3], env=env, cwd=p)
+            assert result.returncode == 0, result
+            assert json.loads(result.stdout)["proved"] == 2
+            instances.reverse()
+            specs.reverse()
+        print("PASS [solver_modes]: order, shadowing, negative instances, sdri, check/emit/verify")
+
+
 def _run_stdlib_list_fn_verify(sidra: str, z3_bin: str, repo_root: Path) -> None:
     # Use the source file to select generic list functions as verification roots.
     nth = run([sidra, "verify", "--json", "--solver", z3_bin, str(repo_root / "stdlib/std/list.sdr"),
@@ -4248,6 +4477,8 @@ def main() -> int:
             pool.submit(test_freestanding_runtime_verify, sidra, z3_bin, repo_root),
             pool.submit(_run_m1, sidra, sidra_abs, runtime, runtime_abs, repo_root),
             pool.submit(_run_shared_calls, sidra, z3_bin),
+            pool.submit(_run_solver_dispatch, sidra_abs, z3_bin),
+            pool.submit(_run_solver_invariants, sidra_abs, z3_bin),
             pool.submit(_run_m2, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
             pool.submit(test_ergonomics_break_invariant_soundness, sidra, z3_bin),
             pool.submit(_run_stdlib_list_fn_verify, sidra, z3_bin, repo_root),
