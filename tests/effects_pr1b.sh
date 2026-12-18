@@ -548,6 +548,45 @@ if command -v node >/dev/null 2>&1; then
     assert_eq "t07_crossmod_wasmgc" "$EXPECTED_PROJ" "$(run_wgc "$TMP_DIR/proj_wgc.wasm" "$TMP_DIR/proj_wgc.mjs")"
 fi
 
+# Pure closure instance heads must match Core arrows even if an unrelated
+# effect keeps effect rows active. Only the Read fundep determines a.
+ROWS="$TMP_DIR/rows"
+mkdir -p "$ROWS/src" "$ROWS/tests"
+cat > "$ROWS/sidra.toml" <<'EOF'
+name = "rowtest"
+version = "0.1.0"
+tests = ["tests/rows.sdr"]
+EOF
+cat > "$ROWS/src/source.sdr" <<'EOF'
+pub concept Read s a | s -> a { def read(src: s): a }
+instance Read (() -> a) a { def read(src: () -> a): a = src() }
+instance Read Int Int { def read(src: Int): Int = src }
+pub def (Read s a, Eq a) => same(src: s): Bool = read(src) == read(src)
+EOF
+cat > "$ROWS/tests/rows.sdr" <<'EOF'
+use source.same
+use std.conc.numCpu
+effect Clock { def tick(): Int }
+def main(): Void = {
+    let resume = numCpu();
+    let n = cell resume;
+    let equal = same(() -> { n <- @n + 1; @n });
+    if (equal || @n != resume + 2 || !same(42)) panic("incorrect Read dispatch")
+}
+EOF
+(
+    cd "$ROWS"
+    export SIDRA_CACHE_DIR="$ROWS/cache"
+    for mode in --single-cgu ''; do
+        SIDRA_JOBS=1 "$ABS_SIDRA_BIN" test $mode
+        # Relink from the warm cache instead of reusing the test executable.
+        mv build/tests "build/cold$mode"
+        SIDRA_JOBS=4 "$ABS_SIDRA_BIN" test $mode
+    done
+)
+echo "PASS [t07_pure_arrow_fundep]"
+PASS=$((PASS + 1))
+
 # ============================================================================
 # 8. Compiler Invariant 5: `verify` still enforces pure-only `/ {}`
 # ============================================================================
