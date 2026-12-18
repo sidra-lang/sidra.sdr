@@ -1,0 +1,358 @@
+// Algebraic Effects AST Arm Classification & Rewriting (`core.effects.arm`)
+//
+// Classifies every `match ... effect` arm into Layer 1 (strictly tail-resumptive)
+// or Layer 2 (abortive / conditional tail-resume-or-abort, rewriting abort leaves
+// to `$eff$abort(slot, pid, () -> body)`), while keeping Layer 3 (non-tail/multi/
+// first-class `resume`, `, k`, `defer` spanning `resume`) and escaping loop control
+// (`break`/`continue` crossing handler boundary) fail-closed.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev, listMap}
+use std.control.{forEach, any}
+use ast.{
+    Span,
+    Type, TyVoid, TyCon, TyArr,
+    ScmMono,
+    LitUnit,
+    MatchArm, EffectArm, patBindsName,
+    Form,
+    ExLit, ExVar, ExBlock, ExApply,
+    ExAbs, ExLet, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExDefer,
+    ExMatch, ExHandle,
+    eachChild
+}
+use infer.effects.formMentionsFreeResume
+use diag.{formatSpanDiag, formatSpanDiagHint}
+
+pub def findEscapingLoopCtrl(f: Form): Option (Span, String) = match f.node {
+    ExBreak -> Some((f.pos, "break")),
+    ExContinue -> Some((f.pos, "continue")),
+    ExWhile(_, _) -> None,
+    ExAbs(_, _, _, _) -> None,
+    ExFor(_, iter, _, stopOpt) -> match findEscapingLoopCtrl(iter) {
+        Some(hit) -> Some(hit),
+        None -> match stopOpt { Some(s) -> findEscapingLoopCtrl(s), None -> None },
+    },
+    _ -> {
+        let found: Cell (Option (Span, String)) = cell None;
+        eachChild(f, ch ->
+            if (match @found { None -> true, Some(_) -> false }) {
+                match findEscapingLoopCtrl(ch) { Some(hit) -> found <- Some(hit), None -> () }
+            }
+        );
+        @found
+    },
+}
+
+pub data ArmClass { AcL1(Form), AcL2(Form) }
+
+data ArmCtx {
+    ArmCtx {
+        acOpRetTy: Type,
+        acMatchResTy: Type,
+        acOuterEff: Type,
+        acSlotVar: String,
+        acPidVar: String,
+        acSlotTy: Type,
+    },
+}
+
+data ArmRes {
+    ArResume(Form),
+    ArDiverge(Form),
+    ArAbort(Form),
+    ArMixed(Form),
+    ArLayer3(Span, String),
+}
+
+def layer3ResumeMsg(): String =
+    "non-tail, multiple, or first-class 'resume' in effect handler (Layer 3) is not yet supported (scheduled for PR 3)"
+
+def retypeArmForm(f: Form, ty: Type): Form =
+    Form { pos: f.pos, ty: ScmMono(ty), annot: f.annot, node: f.node }
+
+def wrapAbortForm(ac: ArmCtx, f: Form): Form = {
+    let thunkTy = TyArr(TyVoid, ac.acOuterEff, Nil, ac.acMatchResTy);
+    let thunkForm = Form { pos: f.pos, ty: ScmMono(thunkTy), annot: None, node: ExAbs(Nil, Some(ac.acMatchResTy), Some(ac.acOuterEff), f) };
+    let abortFnTy = TyArr(TyVoid, TyVoid, [ac.acSlotTy, TyCon("Int"), thunkTy], ac.acOpRetTy);
+    Form {
+        pos: f.pos,
+        ty: ScmMono(ac.acOpRetTy),
+        annot: None,
+        node: ExApply(
+            Form { pos: f.pos, ty: ScmMono(abortFnTy), annot: None, node: ExVar("$eff$abort") },
+            [
+                Form { pos: f.pos, ty: ScmMono(ac.acSlotTy), annot: None, node: ExVar(ac.acSlotVar) },
+                Form { pos: f.pos, ty: ScmMono(TyCon("Int")), annot: None, node: ExVar(ac.acPidVar) },
+                thunkForm,
+            ]
+        ),
+    }
+}
+
+def armResToMixedForm(ac: ArmCtx, r: ArmRes): Form = match r {
+    ArResume(f) -> f,
+    ArMixed(f) -> f,
+    ArDiverge(f) -> retypeArmForm(f, ac.acOpRetTy),
+    ArAbort(f) -> wrapAbortForm(ac, f),
+    ArLayer3(sp, _) -> Form { pos: sp, ty: ScmMono(ac.acOpRetTy), annot: None, node: ExLit(LitUnit) },
+}
+
+def rewriteArmBlock(ac: ArmCtx, es: List Form, blkForm: Form, panicShadowed: Bool, stripResume: Bool): ArmRes = match es {
+    Nil -> ArAbort(blkForm),
+    Cons(last, Nil) -> rewriteArmRec(ac, last, panicShadowed, stripResume),
+    Cons(hd, tl) ->
+        if (formMentionsFreeResume(hd)) ArLayer3(hd.pos, layer3ResumeMsg())
+        else {
+            let tailBlk = Form { pos: blkForm.pos, ty: blkForm.ty, annot: None, node: ExBlock(tl) };
+            match rewriteArmBlock(ac, tl, tailBlk, panicShadowed, stripResume) {
+                ArAbort(_) -> ArAbort(blkForm),
+                ArDiverge(_) -> ArDiverge(blkForm),
+                ArLayer3(sp, msg) -> ArLayer3(sp, msg),
+                ArResume(tl2) -> {
+                    let nes = match tl2.node { ExBlock(rs) -> Cons(hd, rs), _ -> [hd, tl2] };
+                    ArResume(Form { pos: blkForm.pos, ty: ScmMono(ac.acOpRetTy), annot: None, node: ExBlock(nes) })
+                },
+                ArMixed(tl2) -> {
+                    let nes = match tl2.node { ExBlock(rs) -> Cons(hd, rs), _ -> [hd, tl2] };
+                    ArMixed(Form { pos: blkForm.pos, ty: ScmMono(ac.acOpRetTy), annot: None, node: ExBlock(nes) })
+                },
+            }
+        },
+}
+
+data ArmMatchRes { AmrResume(List MatchArm), AmrDiverge, AmrAbort, AmrMixed(List MatchArm), AmrLayer3(Span, String) }
+
+def rewriteArmMatchArms(ac: ArmCtx, arms: List MatchArm, panicShadowed: Bool, stripResume: Bool): ArmMatchRes = {
+    let resultsRev: Cell (List (MatchArm, ArmRes)) = cell Nil;
+    let sawResume = cell false;
+    let sawAbort = cell false;
+    let sawMixed = cell false;
+    let sawDiverge = cell false;
+    let sawL3: Cell (Option (Span, String)) = cell None;
+    forEach(arms, (a: MatchArm) -> if (match @sawL3 { None -> true, Some(_) -> false }) {
+        if (patBindsName(a.pat, "resume")) {
+            sawAbort <- true;
+            resultsRev <- Cons((a, ArAbort(a.body)), @resultsRev)
+        } else if (match a.guard { Some(g) -> formMentionsFreeResume(g), None -> false }) {
+            sawL3 <- Some((a.body.pos, layer3ResumeMsg()))
+        } else {
+            let r = rewriteArmRec(ac, a.body, panicShadowed || patBindsName(a.pat, "panic"), stripResume);
+            match r {
+                ArResume(_) -> sawResume <- true,
+                ArAbort(_) -> sawAbort <- true,
+                ArMixed(_) -> sawMixed <- true,
+                ArDiverge(_) -> sawDiverge <- true,
+                ArLayer3(sp, msg) -> sawL3 <- Some((sp, msg)),
+            };
+            resultsRev <- Cons((a, r), @resultsRev)
+        }
+    });
+    match @sawL3 {
+        Some((sp, msg)) -> AmrLayer3(sp, msg),
+        None -> {
+            let pairs = listRev(@resultsRev);
+            if (!@sawResume && !@sawMixed) {
+                if (@sawAbort) AmrAbort else if (@sawDiverge) AmrDiverge else AmrAbort
+            } else if (!@sawAbort && !@sawMixed) {
+                AmrResume(listMap(pairs, pair -> {
+                    let (a, r) = pair;
+                    let nb = match r { ArResume(b2) -> b2, ArDiverge(b2) -> retypeArmForm(b2, ac.acOpRetTy), _ -> a.body };
+                    MatchArm { pat: a.pat, guard: a.guard, body: nb }
+                }))
+            } else {
+                AmrMixed(listMap(pairs, pair -> {
+                    let (a, r) = pair;
+                    MatchArm { pat: a.pat, guard: a.guard, body: armResToMixedForm(ac, r) }
+                }))
+            }
+        },
+    }
+}
+
+def rewriteArmRec(ac: ArmCtx, f: Form, panicShadowed: Bool, stripResume: Bool): ArmRes = match f.node {
+    ExApply(callee, args) -> match callee.node {
+        ExVar(nm) if (nm == "resume") -> match args {
+            Cons(arg0, Nil) ->
+                if (formMentionsFreeResume(arg0)) ArLayer3(f.pos, layer3ResumeMsg())
+                else if (stripResume) ArResume(arg0)
+                else ArResume(retypeArmForm(f, ac.acOpRetTy)),
+            _ -> ArLayer3(f.pos, layer3ResumeMsg()),
+        },
+        ExVar(nm) if (nm == "$builtin.panic" || (nm == "panic" && !panicShadowed)) ->
+            if (any(args, formMentionsFreeResume)) ArLayer3(f.pos, layer3ResumeMsg())
+            else ArDiverge(f),
+        _ -> if (formMentionsFreeResume(f)) ArLayer3(f.pos, layer3ResumeMsg()) else ArAbort(f),
+    },
+    ExBlock(es) -> rewriteArmBlock(ac, es, f, panicShadowed, stripResume),
+    ExLet(vd, val, body) ->
+        if (formMentionsFreeResume(val)) ArLayer3(val.pos, layer3ResumeMsg())
+        else if (vd.vname == "resume") ArAbort(f)
+        else match rewriteArmRec(ac, body, panicShadowed || vd.vname == "panic", stripResume) {
+            ArAbort(_) -> ArAbort(f),
+            ArDiverge(_) -> ArDiverge(f),
+            ArResume(b2) -> ArResume(Form { pos: f.pos, ty: ScmMono(ac.acOpRetTy), annot: None, node: ExLet(vd, val, b2) }),
+            ArMixed(b2) -> ArMixed(Form { pos: f.pos, ty: ScmMono(ac.acOpRetTy), annot: None, node: ExLet(vd, val, b2) }),
+            ArLayer3(sp, msg) -> ArLayer3(sp, msg),
+        },
+    ExIf(cond, thenB, elseB) ->
+        if (formMentionsFreeResume(cond)) ArLayer3(cond.pos, layer3ResumeMsg())
+        else {
+            let rt = rewriteArmRec(ac, thenB, panicShadowed, stripResume);
+            let re = rewriteArmRec(ac, elseB, panicShadowed, stripResume);
+            match (rt, re) {
+                (ArLayer3(sp, msg), _) -> ArLayer3(sp, msg),
+                (_, ArLayer3(sp, msg)) -> ArLayer3(sp, msg),
+                (ArAbort(_), ArAbort(_)) -> ArAbort(f),
+                (ArAbort(_), ArDiverge(_)) -> ArAbort(f),
+                (ArDiverge(_), ArAbort(_)) -> ArAbort(f),
+                (ArDiverge(_), ArDiverge(_)) -> ArDiverge(f),
+                (ArResume(t2), ArResume(e2)) ->
+                    ArResume(Form { pos: f.pos, ty: ScmMono(ac.acOpRetTy), annot: None, node: ExIf(cond, t2, e2) }),
+                (ArResume(t2), ArDiverge(e2)) ->
+                    ArResume(Form { pos: f.pos, ty: ScmMono(ac.acOpRetTy), annot: None, node: ExIf(cond, t2, retypeArmForm(e2, ac.acOpRetTy)) }),
+                (ArDiverge(t2), ArResume(e2)) ->
+                    ArResume(Form { pos: f.pos, ty: ScmMono(ac.acOpRetTy), annot: None, node: ExIf(cond, retypeArmForm(t2, ac.acOpRetTy), e2) }),
+                _ ->
+                    ArMixed(Form { pos: f.pos, ty: ScmMono(ac.acOpRetTy), annot: None, node: ExIf(cond, armResToMixedForm(ac, rt), armResToMixedForm(ac, re)) }),
+            }
+        },
+    // `defer` spanning `resume(...)` runs cleanup AFTER the resumed continuation returns (Layer 3).
+    // A `defer` without free `resume` is a pure-abort body that runs after scrutinee unwind.
+    ExDefer(cleanup, body) ->
+        if (formMentionsFreeResume(cleanup) || formMentionsFreeResume(body))
+            ArLayer3(f.pos, "'defer' spanning 'resume(...)' in an effect handler arm (Layer 3) is not yet supported (scheduled for PR 3)")
+        else ArAbort(f),
+    ExMatch(scrut, arms) ->
+        if (formMentionsFreeResume(scrut)) ArLayer3(scrut.pos, layer3ResumeMsg())
+        else match rewriteArmMatchArms(ac, arms, panicShadowed, stripResume) {
+            AmrResume(narms) -> ArResume(Form { pos: f.pos, ty: ScmMono(ac.acOpRetTy), annot: None, node: ExMatch(scrut, narms) }),
+            AmrMixed(narms) -> ArMixed(Form { pos: f.pos, ty: ScmMono(ac.acOpRetTy), annot: None, node: ExMatch(scrut, narms) }),
+            AmrDiverge -> ArDiverge(f),
+            AmrAbort -> ArAbort(f),
+            AmrLayer3(sp, msg) -> ArLayer3(sp, msg),
+        },
+    ExHandle(scrut, valArms, effArms) ->
+        if (!formMentionsFreeResume(f)) ArAbort(f)
+        else if (formMentionsFreeResume(scrut)) ArLayer3(scrut.pos, layer3ResumeMsg())
+        else match valArms {
+            Nil -> ArLayer3(f.pos, layer3ResumeMsg()),
+            _ -> match rewriteArmMatchArms(ac, valArms, panicShadowed, stripResume) {
+                AmrLayer3(sp, msg) -> ArLayer3(sp, msg),
+                AmrAbort -> ArAbort(f),
+                AmrDiverge -> ArDiverge(f),
+                AmrResume(narms) -> rewriteNestedHandleInArm(ac, f, scrut, narms, effArms, false, panicShadowed),
+                AmrMixed(narms) -> rewriteNestedHandleInArm(ac, f, scrut, narms, effArms, true, panicShadowed),
+            },
+        },
+    _ -> if (formMentionsFreeResume(f)) ArLayer3(f.pos, layer3ResumeMsg()) else ArAbort(f),
+}
+
+def rewriteNestedHandleInArm(
+    ac: ArmCtx,
+    orig: Form,
+    scrut: Form,
+    nValArms: List MatchArm,
+    effArms: List EffectArm,
+    valIsMixed: Bool,
+    panicShadowed: Bool
+): ArmRes = {
+    let newEffRev: Cell (List EffectArm) = cell Nil;
+    let anyAbortEff = cell valIsMixed;
+    let errL3: Cell (Option (Span, String)) = cell None;
+    forEach(effArms, (iea: EffectArm) -> if (match @errL3 { None -> true, Some(_) -> false }) {
+        match iea.eaContVar {
+            Some(_) -> errL3 <- Some((iea.eaPos, layer3ResumeMsg())),
+            None -> {
+                let innerArgShadowsResume = any(iea.eaArgPats, p -> patBindsName(p, "resume"));
+                let mkArm = (nb: Form) -> EffectArm {
+                    eaEffName: iea.eaEffName, eaOpName: iea.eaOpName, eaArgPats: iea.eaArgPats,
+                    eaContVar: None, eaGuard: iea.eaGuard, eaBody: nb, eaPos: iea.eaPos,
+                };
+                if (innerArgShadowsResume) {
+                    anyAbortEff <- true;
+                    newEffRev <- Cons(mkArm(wrapAbortForm(ac, iea.eaBody)), @newEffRev)
+                } else {
+                    let innerPanicSh = panicShadowed || any(iea.eaArgPats, p -> patBindsName(p, "panic"));
+                    // Reuse `rewriteArmRec` with `stripResume = false`: preserves inner tail `resume(...)`
+                    // leaves intact for the inner handler while wrapping every inner-abort leaf (including
+                    // mixed `if`/`match` branches) in an outer `$eff$abort` of type `ac.acOpRetTy`.
+                    match rewriteArmRec(ac, iea.eaBody, innerPanicSh, false) {
+                        ArResume(rf) -> newEffRev <- Cons(mkArm(rf), @newEffRev),
+                        ArDiverge(df) -> newEffRev <- Cons(mkArm(retypeArmForm(df, ac.acOpRetTy)), @newEffRev),
+                        ArAbort(af) -> {
+                            anyAbortEff <- true;
+                            newEffRev <- Cons(mkArm(wrapAbortForm(ac, af)), @newEffRev)
+                        },
+                        ArMixed(mf) -> {
+                            anyAbortEff <- true;
+                            newEffRev <- Cons(mkArm(mf), @newEffRev)
+                        },
+                        ArLayer3(sp, msg) -> errL3 <- Some((sp, msg)),
+                    }
+                }
+            },
+        }
+    });
+    match @errL3 {
+        Some((sp, msg)) -> ArLayer3(sp, msg),
+        None -> {
+            let nf = Form { pos: orig.pos, ty: ScmMono(ac.acOpRetTy), annot: orig.annot, node: ExHandle(scrut, nValArms, listRev(@newEffRev)) };
+            if (@anyAbortEff) ArMixed(nf) else ArResume(nf)
+        },
+    }
+}
+
+pub def classifyAndRewriteEffectArm(
+    ea: EffectArm,
+    opRetTy: Type,
+    matchResTy: Type,
+    outerEff: Type,
+    panicShadowed: Bool,
+    isNeverOp: Bool,
+    slotVar: String,
+    pidVar: String,
+    slotTy: Type
+): Result ArmClass String =
+    match ea.eaContVar {
+        Some(_) ->
+            if (isNeverOp) Err(formatSpanDiag("effect", ea.eaPos, "operation '" + ea.eaEffName + "." + ea.eaOpName + "' returns 'Never' and cannot bind continuation ', k'"))
+            else Err(formatSpanDiag("unsupported", ea.eaPos, "effect handler arm with explicit continuation ', k' (Layer 3) is not yet supported (scheduled for PR 3)")),
+        None ->
+            match (match ea.eaGuard { Some(g) -> findEscapingLoopCtrl(g), None -> None }) {
+                Some((sp, kw)) -> Err(formatSpanDiagHint("unsupported", sp, "'" + kw + "' cannot cross an effect handler arm boundary", "move '" + kw + "' into a value arm or outside the 'match ... effect' expression")),
+                None -> match findEscapingLoopCtrl(ea.eaBody) {
+                    Some((sp, kw)) -> Err(formatSpanDiagHint("unsupported", sp, "'" + kw + "' cannot cross an effect handler arm boundary", "move '" + kw + "' into a value arm or outside the 'match ... effect' expression")),
+                    None -> {
+                        let argShadowsResume = any(ea.eaArgPats, p -> patBindsName(p, "resume"));
+                        let guardUsesResume = !argShadowsResume && match ea.eaGuard { Some(g) -> formMentionsFreeResume(g), None -> false };
+                        if (guardUsesResume) {
+                            Err(formatSpanDiag("unsupported", ea.eaPos, "using 'resume' in an effect arm guard (Layer 3) is not yet supported (scheduled for PR 3)"))
+                        } else {
+                            let ac = ArmCtx {
+                                acOpRetTy: opRetTy, acMatchResTy: matchResTy, acOuterEff: outerEff,
+                                acSlotVar: slotVar, acPidVar: pidVar, acSlotTy: slotTy,
+                            };
+                            if (argShadowsResume) Ok(AcL2(wrapAbortForm(ac, ea.eaBody)))
+                            else {
+                                let armPanicSh = panicShadowed || any(ea.eaArgPats, p -> patBindsName(p, "panic"));
+                                match rewriteArmRec(ac, ea.eaBody, armPanicSh, true) {
+                                    ArResume(sf) ->
+                                        if (isNeverOp) Err(formatSpanDiag("effect", ea.eaPos, "operation returning 'Never' cannot call 'resume'"))
+                                        else Ok(AcL1(sf)),
+                                    ArDiverge(df) ->
+                                        if (isNeverOp) Ok(AcL2(wrapAbortForm(ac, df)))
+                                        else Ok(AcL1(retypeArmForm(df, opRetTy))),
+                                    ArAbort(af) -> Ok(AcL2(wrapAbortForm(ac, af))),
+                                    ArMixed(mf) ->
+                                        if (isNeverOp) Err(formatSpanDiag("effect", ea.eaPos, "operation returning 'Never' cannot call 'resume'"))
+                                        else Ok(AcL2(mf)),
+                                    ArLayer3(sp, msg) -> Err(formatSpanDiag("unsupported", sp, msg)),
+                                }
+                            }
+                        }
+                    },
+                },
+            },
+    }
