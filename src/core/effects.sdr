@@ -17,8 +17,9 @@
 // which `core/escape.sdr` unconditionally marks as GC-heap-escaping (zero Stack UAF).
 //
 // Companion modules (strictly acyclic):
-// - `core.effects.arm`: AST arm classification & abort-leaf rewriting (consumed by `core.lower`).
-// - `core.effects.ev`:  `EffPassCtx`, synthetic ADTs, type erasure & structural coercion.
+// - `core.effects.arm`:   AST arm classification & abort/Layer-3 rewriting (consumed by `core.lower`).
+// - `core.effects.ev`:    `EffPassCtx`, synthetic ADTs, type erasure & structural coercion.
+// - `core.effects.fiber`: Layer 3 native stack-segment lowering, `Resume`/`discontinue` & Option A reachability.
 
 use std.option.{Option, Some, None, unwrapOr}
 use std.list.{listRev, listAppend, listLen, listMap}
@@ -50,7 +51,7 @@ use core.ir.{
 }
 use core.effects.ev.{
     EffPassCtx,
-    epNextId, effRowHasLayer3, effNeedsAbort, effRowNeedsAbort,
+    epNextId, effNeedsAbort, effRowNeedsAbort,
     mkTm, mkVarTm, mkIntTm, mkBoolTm, mkUnitTm, mkEffResTy,
     ensureEffResAdt, ensureEffSlotAdt, mkEffOkTm, mkEffAbortTm,
     mkCellNewTm, mkCellGetTm, mkCellSetTm,
@@ -59,6 +60,10 @@ use core.effects.ev.{
     eraseEffType, eraseAbortClsType, eraseMaybeAbortSlotTy, eraseEffScheme, eraseEffTypeList,
     needsEffCoercion, listNthTypeOrVoid, buildWildcardPatWithVarEff,
     setEffErr, lookupEvVar, registerSynthFn, coerceErasedTerm
+}
+use core.effects.fiber.{
+    typeMentionsResume, computeL3FnReachability, scrutMayReachL3,
+    lowerHandleL3Eff, lowerResumeCallEff, lowerDiscontinueCallEff, lowerTryDiscontinueCallEff
 }
 
 def bindHandlerOpOuterEvs(
@@ -419,7 +424,7 @@ def lowerHandleL2RunEff(
     let (innerEff, scrutRawTy) = match schemeBody(scrutThunk.tscm) { TyArr(_, ef, _, rt) -> (ef, rt), _ -> (tyEffEmpty(), TyVoid) };
     let erasedScrutTy = eraseEffType(ep, scrutRawTy);
     let slotScrutTy = TyComp(TyCon("$EffSlot"), erasedScrutTy);
-    let evPrefix = if (effRowHasLayer3(innerEff)) "$ev$heap$" else "$ev$h$";
+    let evPrefix = if (scrutMayReachL3(ep, innerEff, scrutThunk)) "$ev$heap$" else "$ev$h$";
     let (innerEvEnv, evLetsRev) = buildHandlerEvRecords(ep, evMkTerms, evEnv, depthTmOpt, evPrefix);
     let (nPid, _) = transformTermEff(ep, pidArg, evEnv, depthTmOpt, None);
     let (scrutLowered, _) = transformTermEff(ep, scrutThunk, evEnv, depthTmOpt, None);
@@ -615,7 +620,11 @@ def transformTermEff(
                     _ -> (mkUnitTm(sp), false),
                 }
             } else if (vd.vname == "$eff$prompt_id") {
-                (mkTm(sp, TyCon("Int"), TmBin(OpAdd, curDepthTerm(sp, depthTmOpt), mkIntTm(sp, 1))), false)
+                if (mapLen(ep.epL3Effs) > 0) {
+                    (mkTm(sp, TyCon("Int"), TmApplyDir(VarDecl { vname: "__effNextPromptId", vscm: ScmMono(TyArr(TyVoid, TyVoid, Nil, TyCon("Int"))) }, Nil)), false)
+                } else {
+                    (mkTm(sp, TyCon("Int"), TmBin(OpAdd, curDepthTerm(sp, depthTmOpt), mkIntTm(sp, 1))), false)
+                }
             } else if (vd.vname == "$eff$slot_new") {
                 ensureEffSlotAdt(ep);
                 let thunkTy = match erasedTy { TyComp(TyCon("Cell"), TyComp(TyCon("$EffSlot"), thTy)) -> thTy, _ -> TyVoid };
@@ -652,7 +661,14 @@ def transformTermEff(
                         let callRetTy = if (outerAb) mkEffResTy(erasedTy) else erasedTy;
                         let thNm = "$eff$ath$" + intToStr(epNextId(ep));
                         let armBody = mkTm(sp, callRetTy, TmBlock([clearSlot, mkTm(sp, callRetTy, TmApplyCls(mkVarTm(sp, thunkTy, thNm), callArgs))]));
-                        (mkTm(sp, callRetTy, TmMatch(mkCellGetTm(sp, nSlot, slotElemTy), [CoreArm { caPat: PatCtor("$EffSlotFull", [PatVar(thNm, sp)]), caGuard: None, caBody: armBody }])), outerAb)
+                        let emptyPanic = mkTm(sp, callRetTy, TmApplyDir(
+                            VarDecl { vname: "panic", vscm: ScmMono(TyArr(TyVoid, TyVoid, [TyCon("String")], callRetTy)) },
+                            [mkTm(sp, TyCon("String"), TmLit(LitStr("Sidra runtime error: effect handler prompt already exited")))]
+                        ));
+                        (mkTm(sp, callRetTy, TmMatch(mkCellGetTm(sp, nSlot, slotElemTy), [
+                            CoreArm { caPat: PatCtor("$EffSlotFull", [PatVar(thNm, sp)]), caGuard: None, caBody: armBody },
+                            CoreArm { caPat: PatCtor("$EffSlotEmpty", Nil), caGuard: None, caBody: emptyPanic },
+                        ])), outerAb)
                     },
                     _ -> (mkUnitTm(sp), false),
                 }
@@ -661,6 +677,47 @@ def transformTermEff(
                     Cons(pidArg, Cons(_, Cons(scrutThunk, evMkTerms))) ->
                         lowerHandleL2RunEff(ep, sp, vd, pidArg, scrutThunk, evMkTerms, evEnv, depthTmOpt),
                     _ -> (mkUnitTm(sp), false),
+                }
+            } else if (vd.vname == "$eff$handle_l3") {
+                match args {
+                    Cons(scrutThunk, Cons(valHandler, evMkTerms)) ->
+                        lowerHandleL3Eff(
+                            ep, sp, vd, scrutThunk, valHandler, evMkTerms, evEnv, depthTmOpt,
+                            (t, expOpt) -> transformTermEff(ep, t, evEnv, depthTmOpt, expOpt),
+                            (opL, opRaw, pureOp, effAb, opAb) -> bindHandlerOpOuterEvs(ep, opL, opRaw, pureOp, evEnv, effAb, opAb),
+                            t -> termIsAbortCls(ep, t)
+                        ),
+                    _ -> (mkUnitTm(sp), false),
+                }
+            } else if (vd.vname == "$eff$resume" || (vd.vname == "resume" && !mapContains(ep.epOrigFns, "resume") && !mapContains(ep.epCtx.kExterns, "resume"))) {
+                match args {
+                    Cons(kArg, Cons(valArg, Nil)) ->
+                        lowerResumeCallEff(
+                            ep, sp, kArg, valArg, erasedTy, evEnv, depthTmOpt,
+                            (t, expOpt) -> transformTermEff(ep, t, evEnv, depthTmOpt, expOpt),
+                            (t, w, vt, rt, k) -> bindEffSingle(ep, sp, t, w, vt, rt, k)
+                        ),
+                    _ -> (mkUnitTm(sp), false),
+                }
+            } else if (vd.vname == "$eff$discontinue" || (vd.vname == "discontinue" && !mapContains(ep.epOrigFns, "discontinue") && !mapContains(ep.epCtx.kExterns, "discontinue"))) {
+                match args {
+                    Cons(kArg, Nil) ->
+                        lowerDiscontinueCallEff(
+                            ep, sp, kArg, evEnv, depthTmOpt,
+                            (t, expOpt) -> transformTermEff(ep, t, evEnv, depthTmOpt, expOpt),
+                            (t, w, vt, rt, k) -> bindEffSingle(ep, sp, t, w, vt, rt, k)
+                        ),
+                    _ -> (mkUnitTm(sp), false),
+                }
+            } else if (vd.vname == "$eff$try_discontinue" || (vd.vname == "tryDiscontinue" && !mapContains(ep.epOrigFns, "tryDiscontinue") && !mapContains(ep.epCtx.kExterns, "tryDiscontinue"))) {
+                match args {
+                    Cons(kArg, Nil) ->
+                        lowerTryDiscontinueCallEff(
+                            ep, sp, kArg, evEnv, depthTmOpt,
+                            (t, expOpt) -> transformTermEff(ep, t, evEnv, depthTmOpt, expOpt),
+                            (t, w, vt, rt, k) -> bindEffSingle(ep, sp, t, w, vt, rt, k)
+                        ),
+                    _ -> (mkBoolTm(sp, false), false),
                 }
             } else if (vd.vname == "cFnPtrTyped") {
                 forEach(args, (a: TaggedTerm) -> match a.tnode {
@@ -681,7 +738,7 @@ def transformTermEff(
                     Cons(scrutThunk, evMkTerms) -> {
                         let outerEff = match schemeBody(vd.vscm) { TyArr(_, ef, _, _) -> ef, _ -> tyEffEmpty() };
                         let innerEff = match schemeBody(scrutThunk.tscm) { TyArr(_, ef, _, _) -> ef, _ -> tyEffEmpty() };
-                        let evPrefix = if (effRowHasLayer3(innerEff)) "$ev$heap$" else "$ev$h$";
+                        let evPrefix = if (scrutMayReachL3(ep, innerEff, scrutThunk)) "$ev$heap$" else "$ev$h$";
                         let (innerEvEnv, evLetsRev) = buildHandlerEvRecords(ep, evMkTerms, evEnv, depthTmOpt, evPrefix);
                         let (scrutLowered, _) = transformTermEff(ep, scrutThunk, evEnv, depthTmOpt, None);
                         let scrutEvArgs = listMap(effRowEvRecTypes(ep, innerEff), entry -> { let (eid, _, ety) = entry; mkVarTm(sp, ety, lookupEvVar(ep, sp, innerEvEnv, eid)) });
@@ -754,6 +811,7 @@ def transformTermEff(
 def scanTermAbortInfo(
     tm: TaggedTerm,
     abortEffs: Map String Bool,
+    l3Effs: Map String Bool,
     depsRev: Cell (List (Type, String)),
     slotThunksRev: Cell (List (String, String)),
     slotUsersRev: Cell (List String),
@@ -775,15 +833,26 @@ def scanTermAbortInfo(
                     Cons(sArg, Nil) -> match sArg.tnode { TmVar(sn) -> slotUsersRev <- Cons(sn, @slotUsersRev), _ -> () },
                     _ -> (),
                 }
-            } else if (vd.vname == "$eff$handle" || vd.vname == "$eff$handle_l2_run") {
+            } else if (vd.vname == "$eff$handle" || vd.vname == "$eff$handle_l2_run" || vd.vname == "$eff$handle_l3") {
                 let outerEff = match schemeBody(vd.vscm) { TyArr(_, ef, _, _) -> ef, _ -> tyEffEmpty() };
                 let evMks =
                     if (vd.vname == "$eff$handle_l2_run") match args { Cons(_, Cons(_, Cons(_, rest))) -> rest, _ -> Nil }
+                    else if (vd.vname == "$eff$handle_l3") match args { Cons(_, Cons(_, rest)) -> rest, _ -> Nil }
                     else match args { Cons(_, rest) -> rest, _ -> Nil };
                 forEach(evMks, (evMk: TaggedTerm) -> match evMk.tnode {
+                    TmApplyDir(mkVd, _) if (strStartsWith(mkVd.vname, "$eff$mk_l3$")) -> {
+                        let effId = unwrapOr(typeHeadName(schemeBody(evMk.tscm)), "");
+                        if (effId != "") {
+                            mapInsert(abortEffs, effId, true);
+                            mapInsert(l3Effs, effId, true)
+                        }
+                    },
                     TmApplyDir(mkVd, _) if (strStartsWith(mkVd.vname, "$eff$mk_l2$")) -> {
                         let effId = unwrapOr(typeHeadName(schemeBody(evMk.tscm)), "");
-                        if (effId != "") mapInsert(abortEffs, effId, true)
+                        if (effId != "") {
+                            mapInsert(abortEffs, effId, true);
+                            if (!isEffEmptyType(outerEff)) depsRev <- Cons((outerEff, effId), @depsRev)
+                        }
                     },
                     TmApplyDir(mkVd, _) if (strStartsWith(mkVd.vname, "$eff$mk$")) -> {
                         let effId = unwrapOr(typeHeadName(schemeBody(evMk.tscm)), "");
@@ -795,7 +864,7 @@ def scanTermAbortInfo(
         },
         _ -> (),
     };
-    eachChild(tm, c -> scanTermAbortInfo(c, abortEffs, depsRev, slotThunksRev, slotUsersRev, hasAbortOut))
+    eachChild(tm, c -> scanTermAbortInfo(c, abortEffs, l3Effs, depsRev, slotThunksRev, slotUsersRev, hasAbortOut))
 }
 
 pub def lowerEffectsInCore(
@@ -803,11 +872,19 @@ pub def lowerEffectsInCore(
     fns: Map String FunDef,
     fnNames: List String,
     globals: List GlobalValDef
-): (Map String FunDef, List String, List GlobalValDef) =
-    if (mapLen(ctx.kEffectReg) == 0) (fns, fnNames, globals)
+): (Map String FunDef, List String, List GlobalValDef) = {
+    let anyResume =
+        mapLen(ctx.kEffectReg) > 0
+        || any(fnNames, fnm -> match mapGet(fns, fnm) {
+            Some(fd) -> typeMentionsResume(schemeBody(fd.fnScm)),
+            None -> false,
+        })
+        || any(globals, (g: GlobalValDef) -> typeMentionsResume(g.gvTy));
+    if (!anyResume) (fns, fnNames, globals)
     else {
         let opLookup: Map String (String, Int, Int, Bool) = mapNew();
         let abortEffs: Map String Bool = mapNew();
+        let l3Effs: Map String Bool = mapNew();
         forEach(mapKeys(ctx.kEffectReg), effId ->
             forEach(mapGet(ctx.kEffectReg, effId), (ei: EffectInfo) -> {
                 let total = listLen(ei.eiOps);
@@ -830,7 +907,7 @@ pub def lowerEffectsInCore(
             forEach(mapGet(fns, fnm), (fd: FunDef) -> {
                 let hasAb = cell false;
                 let sUsers: Cell (List String) = cell Nil;
-                scanTermAbortInfo(fd.fnBody, abortEffs, depsRev, slotThunksRev, sUsers, hasAb);
+                scanTermAbortInfo(fd.fnBody, abortEffs, l3Effs, depsRev, slotThunksRev, sUsers, hasAb);
                 if (@hasAb) mapInsert(abortClsSet, fnm, true);
                 forEach(@sUsers, sn -> fnSlotUsersRev <- Cons((fnm, sn), @fnSlotUsersRev))
             })
@@ -838,7 +915,7 @@ pub def lowerEffectsInCore(
         forEach(globals, (g: GlobalValDef) -> {
             let dummy = cell false;
             let sUsers: Cell (List String) = cell Nil;
-            scanTermAbortInfo(g.gvInit, abortEffs, depsRev, slotThunksRev, sUsers, dummy)
+            scanTermAbortInfo(g.gvInit, abortEffs, l3Effs, depsRev, slotThunksRev, sUsers, dummy)
         });
         let slotThunks = listRev(@slotThunksRev);
         let fnSlotUsers = listRev(@fnSlotUsersRev);
@@ -873,20 +950,26 @@ pub def lowerEffectsInCore(
             changed <- false;
             forEach(deps, dep -> {
                 let (outerEff, effId) = dep;
-                if (!mapContains(abortEffs, effId)) {
-                    let (entries, _) = unrollEffRowCore(outerEff);
-                    if (any(entries, e -> { let (oeid, _) = e; mapContains(abortEffs, oeid) })) {
-                        mapInsert(abortEffs, effId, true);
-                        changed <- true
-                    }
+                let (entries, _) = unrollEffRowCore(outerEff);
+                if (!mapContains(abortEffs, effId)
+                    && any(entries, e -> { let (oeid, _) = e; mapContains(abortEffs, oeid) })) {
+                    mapInsert(abortEffs, effId, true);
+                    changed <- true
+                };
+                if (!mapContains(l3Effs, effId)
+                    && any(entries, e -> { let (oeid, _) = e; mapContains(l3Effs, oeid) })) {
+                    mapInsert(l3Effs, effId, true);
+                    changed <- true
                 }
             })
         };
 
+        let fnMayL3 = computeL3FnReachability(fns, fnNames, l3Effs);
         let ep = EffPassCtx {
             epCtx: ctx, epOrigFns: fns, epNewFns: mapNew(), epNewNamesRev: cell Nil,
-            epEffAdts: mapNew(), epOpLookup: opLookup, epAbortEffs: abortEffs, epAbortClsSet: abortClsSet,
-            epAbortSlots: abortSlots,
+            epEffAdts: mapNew(), epResumeAdts: mapNew(), epYieldAdts: mapNew(),
+            epOpLookup: opLookup, epAbortEffs: abortEffs, epL3Effs: l3Effs, epFnMayL3: fnMayL3,
+            epAbortClsSet: abortClsSet, epAbortSlots: abortSlots,
             epCoerceFns: mapNew(), epHasEffResAdt: cell false, epHasEffSlotAdt: cell false,
             epFreshId: cell 0, epCurrentFn: cell "",
         };
@@ -930,7 +1013,11 @@ pub def lowerEffectsInCore(
             GlobalValDef { gvName: g.gvName, gvSpan: g.gvSpan, gvTy: eraseEffType(ep, g.gvTy), gvInit: ngInit }
         });
         forEach(ctx.kAdtNames, anm ->
-            if (!strStartsWith(anm, "$EffRec$") && anm != "$EffRes" && anm != "$EffSlot") {
+            if (!strStartsWith(anm, "$EffRec$")
+                && !strStartsWith(anm, "$EffResume$")
+                && !strStartsWith(anm, "$EffYield$")
+                && anm != "$EffRes"
+                && anm != "$EffSlot") {
                 forEach(mapGet(ctx.kAdtReg, anm), (ai: AdtInfo) -> {
                     let nvs = listMap(ai.variants, (vi: VariantInfo) -> VariantInfo {
                         vname: vi.vname, tag: vi.tag, fieldNames: vi.fieldNames,
@@ -945,3 +1032,4 @@ pub def lowerEffectsInCore(
         );
         (ep.epNewFns, sortUniqueStrings(@ep.epNewNamesRev), newGlobals)
     }
+}

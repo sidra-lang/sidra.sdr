@@ -1,0 +1,351 @@
+use std.conc.{Fiber, Task, spawn, await, fiberSpawn, fiberAwait, fiberYield}
+use std.option.{Option, Some, None}
+use std.str.{intToStr, strJoin}
+use std.vec.{Vec, vecNew, vecPush, vecGet, vecLen, vecToList}
+
+extern "gc_collect_major" def gcCollectMajor(): Void
+extern "sdr_fiber_current_worker_id" def curWorkerId(): Int32
+
+effect State s {
+    def get(): s,
+    def put(v: s): Void,
+}
+
+effect Yield a {
+    def yield(x: a): Void,
+}
+
+effect Ask {
+    def ask(tag: String): String,
+}
+
+effect Outer {
+    def outOp(x: Int): Int,
+}
+
+effect Inner {
+    def inOp(y: Int): Int,
+}
+
+effect Fail {
+    def fail(msg: String): Never,
+}
+
+def testHeapEvEscape(): Void = {
+    let st = cell 100;
+    let saved: Cell (Option (Resume Void Int (State Int))) = cell None;
+    let _ = match {
+        match {
+            let a = State.get();
+            Yield.yield(a);
+            let b = State.get();
+            State.put(b + 37);
+            State.get()
+        } {
+            v -> v,
+            effect Yield.yield(_), k -> {
+                saved <- Some(k);
+                0
+            },
+        }
+    } {
+        effect State.get() -> resume(@st),
+        effect State.put(v) -> { st <- v; resume(()) },
+    };
+    let i = cell 0;
+    while (@i < 64) {
+        let _ = "alloc-" + intToStr(@i);
+        if (@i % 16 == 15) gcCollectMajor();
+        i <- @i + 1
+    };
+    let res = match @saved {
+        Some(k) -> match resume(k, ()) {
+            effect State.get() -> resume(999),
+            effect State.put(_) -> resume(()),
+        },
+        None -> -1,
+    };
+    if (res != 137 || @st != 137) {
+        panic("heap_ev_escape mismatch: res=" + intToStr(res) + " st=" + intToStr(@st))
+    }
+}
+
+def testNestedDiscontinueAndFail(): Void = {
+    let logs: Vec String = vecNew();
+    let r1 = match {
+        defer { vecPush(logs, "outer_d") };
+        match {
+            defer { vecPush(logs, "inner_d") };
+            let a = Inner.inOp(10);
+            let b = Outer.outOp(a);
+            a + b
+        } {
+            v -> v,
+            effect Inner.inOp(y), k -> resume(k, y * 2),
+        }
+    } {
+        v -> v,
+        effect Outer.outOp(x), k -> {
+            let first = tryDiscontinue(k);
+            let second = tryDiscontinue(k);
+            if (!first || second) panic("tryDiscontinue idempotency failed");
+            x + 100
+        },
+    };
+    let r2 = match {
+        match {
+            defer {
+                vecPush(logs, "defer_fail");
+                Fail.fail("boom")
+            };
+            let _ = Outer.outOp(1);
+            "bad"
+        } {
+            v -> v,
+            effect Outer.outOp(_), k -> {
+                discontinue(k);
+                "bad2"
+            },
+        }
+    } {
+        v -> v,
+        effect Fail.fail(m) -> "caught:" + m,
+    };
+    let joined = strJoin(vecToList(logs), ",");
+    if (r1 != 120 || r2 != "caught:boom" || joined != "inner_d,outer_d,defer_fail") {
+        panic("nested_discontinue mismatch: r1=" + intToStr(r1) + " r2=" + r2 + " logs=" + joined)
+    }
+}
+
+def testTransitiveLiveConts(): Void = {
+    let outerSaved: Cell (Option (Resume String String {})) = cell None;
+    let _ = match {
+        let prefix = "p-" + intToStr(42);
+        let innerSaved: Cell (Option (Resume String String Ask)) = cell None;
+        let _ = match {
+            let s = "in-" + Ask.ask("go");
+            s + "!"
+        } {
+            v -> v,
+            effect Ask.ask(tag), kIn -> {
+                innerSaved <- Some(kIn);
+                tag
+            },
+        };
+        let tok = Ask.ask(prefix);
+        match @innerSaved {
+            Some(kIn) -> prefix + ":" + resume(kIn, tok),
+            None -> "missing",
+        }
+    } {
+        v -> v,
+        effect Ask.ask(_), kOut -> {
+            outerSaved <- Some(kOut);
+            "paused"
+        },
+    };
+    let i = cell 0;
+    while (@i < 40) {
+        let _ = "gc-churn-" + intToStr(@i);
+        if (@i % 8 == 0) gcCollectMajor();
+        i <- @i + 1
+    };
+    let out = match @outerSaved {
+        Some(kOut) -> resume(kOut, "done"),
+        None -> "missing_outer",
+    };
+    if (out != "p-42:in-done!") {
+        panic("transitive_live_conts mismatch: " + out)
+    }
+}
+
+def testForgottenReclamation(): Void = {
+    let sum = cell 0;
+    let i = cell 0;
+    while (@i < 280) {
+        let cur = @i;
+        let v = match {
+            let s = "keep-" + intToStr(cur);
+            Yield.yield(strLen(s));
+            999
+        } {
+            v -> v,
+            effect Yield.yield(n), _k -> n,
+        };
+        sum <- @sum + v;
+        if (cur % 28 == 27) gcCollectMajor();
+        i <- cur + 1
+    };
+    gcCollectMajor();
+    // 0..9: 10*6=60, 10..99: 90*7=630, 100..279: 180*8=1440 -> 2130
+    if (@sum != 2130) {
+        panic("forgotten_reclamation mismatch: " + intToStr(@sum))
+    }
+}
+
+def fiberL3Worker(id: Int): Int = {
+    let deferCount = cell 0;
+    let r = match {
+        defer { deferCount <- @deferCount + 1 };
+        let s1 = "w-" + intToStr(id);
+        let a = Outer.outOp(strLen(s1) + id);
+        fiberYield();
+        let b = Outer.outOp(a + 1);
+        fiberYield();
+        a + b
+    } {
+        v -> v,
+        effect Outer.outOp(x), k -> {
+            fiberYield();
+            if (id % 4 == 0 && x > 5) {
+                discontinue(k);
+                x * 3
+            } else {
+                resume(k, x + 2)
+            }
+        },
+    };
+    if (@deferCount != 1) {
+        panic("fiber_l3 defer count mismatch: " + intToStr(@deferCount))
+    };
+    r
+}
+
+def testMulticoreFibers(): Void = {
+    let handles: Vec (Fiber Int) = vecNew();
+    let i = cell 0;
+    while (@i < 24) {
+        let id = @i;
+        vecPush(handles, fiberSpawn(() -> fiberL3Worker(id)));
+        i <- id + 1
+    };
+    let total = cell 0;
+    let j = cell 0;
+    while (@j < vecLen(handles)) {
+        match vecGet(handles, @j) {
+            Some(h) -> total <- @total + fiberAwait(h),
+            None -> (),
+        };
+        j <- @j + 1
+    };
+    if (@total <= 0) {
+        panic("multicore_fibers invalid total: " + intToStr(@total))
+    }
+}
+
+def runOsThreadL3(id: Int): Int =
+    match {
+        let a = Outer.outOp(id);
+        let b = Outer.outOp(a + 1);
+        a + b
+    } {
+        v -> v,
+        effect Outer.outOp(x), k -> resume(k, x * 2),
+    }
+
+def testConcurrentOsThreadStackAcquire(): Void = {
+    // Runs before any fiberSpawn so gFiberStackSizeBytes starts at 0 under concurrent OS threads
+    let ts: Vec (Task Int) = vecNew();
+    let i = cell 0;
+    while (@i < 8) {
+        let id = @i + 1;
+        vecPush(ts, spawn(() -> runOsThreadL3(id)));
+        i <- id
+    };
+    let sum = cell 0;
+    let j = cell 0;
+    while (@j < vecLen(ts)) {
+        match vecGet(ts, @j) {
+            Some(t) -> sum <- @sum + await(t),
+            None -> (),
+        };
+        j <- @j + 1
+    };
+    if (@sum != 232) {
+        panic("concurrent_os_thread_stack_acquire mismatch: " + intToStr(@sum))
+    }
+}
+
+def testDroppedScopedCleanup(): Void = {
+    let sum = cell 0;
+    let i = cell 0;
+    while (@i < 40) {
+        let cur = @i;
+        let v = match {
+            let arr = arrayNew(4096, "s");
+            Yield.yield(cur);
+            strLen(arrayGet(arr, 0))
+        } {
+            v -> v,
+            effect Yield.yield(n), _k -> n,
+        };
+        sum <- @sum + v;
+        if (cur % 10 == 9) gcCollectMajor();
+        i <- cur + 1
+    };
+    gcCollectMajor();
+    if (@sum != 780) {
+        panic("dropped_scoped_cleanup mismatch: " + intToStr(@sum))
+    }
+}
+
+def scopedPtrWorkNoYield(id: Int): Int / Outer = {
+    let arr = arrayNew(8, "init-" + intToStr(id));
+    arraySet(arr, 0, "a-" + intToStr(id));
+    arraySet(arr, 1, "b-" + intToStr(id));
+    let y = Outer.outOp(strLen(arrayGet(arr, 0)));
+    y + strLen(arrayGet(arr, 1))
+}
+
+def scopedPtrMigrationFiber(id: Int): Int = {
+    let w0 = curWorkerId();
+    match {
+        let v = scopedPtrWorkNoYield(id);
+        gcCollectMajor();
+        v
+    } {
+        v -> v,
+        effect Outer.outOp(n), k -> {
+            let tries = cell 0;
+            while (@tries < 200 && curWorkerId() == w0) {
+                fiberYield();
+                tries <- @tries + 1
+            };
+            resume(k, n + 10)
+        },
+    }
+}
+
+def testScopedPtrCrossWorkerMigration(): Void = {
+    let hs: Vec (Fiber Int) = vecNew();
+    let i = cell 0;
+    while (@i < 16) {
+        let id = @i;
+        vecPush(hs, fiberSpawn(() -> scopedPtrMigrationFiber(id)));
+        i <- id + 1
+    };
+    let sum = cell 0;
+    let j = cell 0;
+    while (@j < vecLen(hs)) {
+        match vecGet(hs, @j) {
+            Some(h) -> sum <- @sum + fiberAwait(h),
+            None -> (),
+        };
+        j <- @j + 1
+    };
+    if (@sum != 268) {
+        panic("scoped_ptr_cross_worker_migration mismatch: " + intToStr(@sum))
+    }
+}
+
+def main(): Void = {
+    testConcurrentOsThreadStackAcquire();
+    testHeapEvEscape();
+    testNestedDiscontinueAndFail();
+    testTransitiveLiveConts();
+    testDroppedScopedCleanup();
+    testForgottenReclamation();
+    testMulticoreFibers();
+    testScopedPtrCrossWorkerMigration();
+    printLn("EFFECTS_LAYER3_SAN_ALL_OK")
+}

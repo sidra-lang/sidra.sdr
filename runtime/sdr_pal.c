@@ -1117,6 +1117,7 @@ void gc_init(size_t init_size_words)
 #if SDR_HAS_ASAN
 extern void __sanitizer_start_switch_fiber(void **fake_stack_save, const void *bottom, size_t size);
 extern void __sanitizer_finish_switch_fiber(void *fake_stack_save, const void **bottom_old, size_t *size_old);
+extern void __asan_unpoison_memory_region(void const volatile *addr, size_t size);
 #endif
 
 #if SDR_HAS_TSAN
@@ -1170,6 +1171,18 @@ void sdr_os_stack_free(void *base, size_t total_bytes)
     VirtualFree(base, 0, MEM_RELEASE);
 #else
     munmap(base, total_bytes);
+#endif
+}
+
+void sdr_os_stack_unpoison(void *usable_lo, size_t usable_bytes)
+{
+#if SDR_HAS_ASAN
+    if (usable_lo != NULL && usable_bytes > 0) {
+        __asan_unpoison_memory_region(usable_lo, usable_bytes);
+    }
+#else
+    (void)usable_lo;
+    (void)usable_bytes;
 #endif
 }
 
@@ -1452,6 +1465,15 @@ void sdr_fiber_ctx_destroy(void *ctx_raw)
 #else
     (void)ctx;
 #endif
+}
+
+void sdr_fiber_ctx_copy_meta(void *dst_raw, const void *src_raw)
+{
+    sdr_fiber_ctx_t *dst = (sdr_fiber_ctx_t *)dst_raw;
+    const sdr_fiber_ctx_t *src = (const sdr_fiber_ctx_t *)src_raw;
+    dst->stack_bottom = src->stack_bottom;
+    dst->stack_size = src->stack_size;
+    dst->tsan_fiber = src->tsan_fiber;
 }
 
 SDR_NO_SANITIZE_STACK void sdr_fiber_switch(void *from_raw, void *to_raw, int32_t from_exiting)

@@ -63,6 +63,7 @@ def muFiberTimer(): Ptr = c_static_mutex(11i32)
 def muFiberPoll(): Ptr = c_static_mutex(12i32)
 def muFiberStackPool(): Ptr = c_static_mutex(13i32)
 def muFiberCancel(): Ptr = c_static_mutex(14i32)
+def muEffSeg(): Ptr = c_static_mutex(15i32)
 def cvTaskDone(): Ptr = c_static_cond(0i32)
 def cvWaitAny(): Ptr = c_static_cond(1i32)
 def onceFiberSched(): Int32 = 3i32
@@ -873,6 +874,7 @@ data ConcKind {
     KindTask,
     KindActor,
     KindCancel,
+    KindEffCont,
 }
 
 extern data ConcHdr {
@@ -1038,6 +1040,65 @@ extern data SdrFiber {
     wait_any_timer: Option (Cell TimerNode),
     notify_timer: Option (Cell TimerNode),
     cancel_tok: Option (Cell SdrCancel),
+    eff_seg_top: Option (Cell SdrEffSeg),
+}
+
+// ============================================================================
+// Layer 3 Algebraic Effects One-Shot Stack Segments (`SdrEffSeg` / `SdrEffCont`)
+// ============================================================================
+
+def effYieldDone(): Int32 = 0i32
+def effYieldSuspend(): Int32 = 1i32
+
+def effContInit(): Int32 = 0i32
+def effContSuspended(): Int32 = 1i32
+def effContConsumed(): Int32 = 2i32
+
+extern data SdrEffSeg {
+    ctx: FiberCtx,
+    stack_base: Option Ptr,
+    stack_usable_lo: Int,
+    stack_top: Int,
+    stack_total_bytes: Int,
+    scoped_ptr_arrays: Option (Cell ScopedPtrArray),
+    scoped_ptr_bytes: Int,
+    scanned_regions: Option (Cell ScannedRegion),
+    scanned_region_slabs: Int,
+    ginit_active: Option Ptr,
+    saved_blocks: Option (Cell HostSavedBlock),
+    prompt_id: Int,
+    parent_seg: Option (Cell SdrEffSeg),
+    caller_ctx: FiberCtx,
+    caller_root_start: Int,
+    caller_scoped_ptr_arrays: Option (Cell ScopedPtrArray),
+    caller_scoped_ptr_bytes: Int,
+    caller_scanned_regions: Option (Cell ScannedRegion),
+    caller_scanned_region_slabs: Int,
+    caller_ginit_active: Option Ptr,
+    caller_saved_blocks: Option (Cell HostSavedBlock),
+    caller_fiber_lo: Int,
+    caller_fiber_top: Int,
+    entry_runner: Option Ptr,
+    entry_cls: Option Ptr,
+    yield_kind: Int32,
+    is_on_thread: Int32,
+    exiting: Int32,
+    unwinding: Int32,
+    resume_is_discontinue: Int32,
+    yield_payload: Option Ptr,
+    yield_cont: Option Ptr,
+    resume_val: Option Ptr,
+    active_prev: Option (Cell SdrEffSeg),
+    active_next: Option (Cell SdrEffSeg),
+}
+
+extern data SdrEffCont {
+    hdr: ConcHdr,
+    leaf_seg: Option (Cell SdrEffSeg),
+    bottom_seg: Option (Cell SdrEffSeg),
+    state: Int32,
+    cleanup_token: Int,
+    mark_epoch: Int,
 }
 
 extern data FiberWorker {
@@ -3422,6 +3483,8 @@ def markOptPtr(pOpt: Option Ptr, progress: Cell Bool): Void = match pOpt {
 }
 
 pub extern "sdr_conc_mark_roots" def rt_sdr_conc_mark_roots(): Void = {
+    let effEpoch = @gEffMarkEpoch() + 1;
+    gEffMarkEpoch() <- effEpoch;
     let progress: Cell Bool = __rtAlloca();
     progress <- true;
     let curOpt: Cell (Option (Cell ConcHdr)) = __rtAlloca();
@@ -3503,6 +3566,17 @@ pub extern "sdr_conc_mark_roots" def rt_sdr_conc_mark_roots(): Void = {
                                 match @c.parent {
                                     Some(p) -> markOptPtr(@p.hdr.gc_handle, progress),
                                     None -> (),
+                                }
+                            },
+                            KindEffCont -> {
+                                let ec: Cell SdrEffCont = __rtPtrToCell(__rtCellToPtr(cur));
+                                // Pin handle nursery during Major GC so `hdr.gc_handle` stays stable across evacuation
+                                let _ = rt_gc_mark_ptr(@cur.gc_handle);
+                                if (__rtAtomicLoad(ec.state, ordAcquire()) == effContSuspended()
+                                    && @ec.mark_epoch != effEpoch) {
+                                    ec.mark_epoch <- effEpoch;
+                                    effMarkSegChain(@ec.leaf_seg, true);
+                                    progress <- true
                                 }
                             },
                         }
@@ -3604,6 +3678,12 @@ pub extern "sdr_conc_sweep_unreachable" def rt_sdr_conc_sweep_unreachable(): Voi
                             c_cond_free(@c.cv);
                             c_free(Some(__rtCellToPtr(c)))
                         },
+                        KindEffCont -> {
+                            let ec: Cell SdrEffCont = __rtPtrToCell(__rtCellToPtr(cur));
+                            if (@ec.cleanup_token == 0) {
+                                c_free(Some(__rtCellToPtr(ec)))
+                            }
+                        },
                     }
                 };
                 curOpt <- nextOpt
@@ -3650,6 +3730,9 @@ def gFiberStackSizeBytes(): Cell Int = __rtGlobal("__sdr_fiber_stack_size_bytes"
 def gFiberStackPoolHead(): Cell (Option (Cell FiberStackNode)) = __rtGlobal("__sdr_fiber_stack_pool_head")
 def gFiberStackPoolCount(): Cell Int = __rtGlobal("__sdr_fiber_stack_pool_count")
 def gFiberStealCount(): Cell Int = __rtGlobal("__sdr_fiber_steal_count")
+def gActiveEffSegHead(): Cell (Option (Cell SdrEffSeg)) = __rtGlobal("__sdr_eff_active_seg_head")
+def gEffNextPromptId(): Cell Int = __rtGlobal("__sdr_eff_next_prompt_id")
+def gEffMarkEpoch(): Cell Int = __rtGlobal("__sdr_eff_mark_epoch")
 
 // Timer Min-Heap Globals (stores refcounted `Cell TimerNode` records)
 def gTimerHeap(): Cell (Option (Cell (Cell TimerNode))) = __rtGlobal("__sdr_fiber_timer_heap")
@@ -3730,6 +3813,16 @@ def fiberResolveStackSize(): Int = {
     envKb * 1024
 }
 
+def fiberEnsureStackSizeBytes(): Int = {
+    let want0 = __rtAtomicLoad(gFiberStackSizeBytes(), ordAcquire());
+    if (want0 > 0) want0
+    else {
+        let resolved = fiberResolveStackSize();
+        __rtAtomicStore(gFiberStackSizeBytes(), resolved, ordRelease());
+        resolved
+    }
+}
+
 def fiberStackAcquire(
     outBase: Cell (Option Ptr),
     outUsableLo: Cell Int,
@@ -3751,7 +3844,7 @@ def fiberStackAcquire(
         },
         None -> {
             c_mutex_unlock(muFiberStackPool());
-            let want = @gFiberStackSizeBytes();
+            let want = fiberEnsureStackSizeBytes();
             let totalOut: Cell Int = __rtAlloca();
             let usableOut: Cell (Option Ptr) = __rtAlloca();
             totalOut <- 0;
@@ -3779,6 +3872,9 @@ def fiberStackRelease(baseOpt: Option Ptr, usableLo: Int, top: Int, total: Int):
     match baseOpt {
         None -> (),
         Some(base) -> {
+            if (top > usableLo) {
+                c_os_stack_unpoison(__rtIntToPtr(usableLo), top - usableLo)
+            };
             let lim = if (c_os_sanitizer_active() != 0i32) fiberStackPoolSanLimit() else fiberStackPoolLimit();
             c_mutex_lock(muFiberStackPool());
             let keep = @gFiberStackPoolCount() < lim;
@@ -5120,12 +5216,19 @@ pub extern "sdr_fiber_io_wait_seq" def rt_sdr_fiber_io_wait_seq(
 
 // ---- Core Context Switching & Scheduler Loop ----
 
+def relinkScopedPtrHead(tm: Cell GcThread): Void =
+    match @tm.scoped_ptr_arrays {
+        Some(h) -> { h.link <- tm.scoped_ptr_arrays },
+        None -> (),
+    }
+
 def fiberSwitchIn(w: Cell FiberWorker, f: Cell SdrFiber): Void = {
     match c_os_tls_get_thread() {
         Some(thr) -> {
             let tm = threadMeta(thr);
             tm.root_start <- @f.stack_top - wordSize();
             tm.scoped_ptr_arrays <- @f.scoped_ptr_arrays;
+            relinkScopedPtrHead(tm);
             tm.scoped_ptr_bytes <- @f.scoped_ptr_bytes;
             tm.scanned_regions <- @f.scanned_regions;
             tm.scanned_region_slabs <- @f.scanned_region_slabs;
@@ -5771,7 +5874,7 @@ def fiberSchedInitOnce(): Void = {
     concEnsureGcHooksRegistered();
     let nW32 = fiberResolveWorkerCount();
     let nW = i32ToInt(nW32);
-    gFiberStackSizeBytes() <- fiberResolveStackSize();
+    let _ = fiberEnsureStackSizeBytes();
     match c_mono_cond_new() {
         Some(cv) -> gFiberWorkCv() <- Some(cv),
         None -> fatalMsg("Failed to initialize Sidra fiber scheduler condvar\n"),
@@ -5968,7 +6071,8 @@ pub extern "sdr_conc_mark_fiber_roots" def rt_sdr_conc_mark_fiber_roots(isMajorI
             },
             None -> (),
         }
-    }
+    };
+    effMarkActiveSegRoots(isMajor)
 }
 
 pub extern "sdr_conc_evac_fixup_fibers" def rt_sdr_conc_evac_fixup_fibers(
@@ -5999,7 +6103,8 @@ pub extern "sdr_conc_evac_fixup_fibers" def rt_sdr_conc_evac_fixup_fibers(
             },
             None -> (),
         }
-    }
+    };
+    effEvacFixupAll(evacBase, evacSpan, bmap)
 }
 
 // ============================================================================
@@ -7877,3 +7982,749 @@ def concEnsureGcHooksRegistered(): Void =
         );
         __rtAtomicStore(gConcGcHooksRegistered(), 1i32, ordRelease())
     }
+
+// ============================================================================
+// Layer 3 Algebraic Effects Runtime (One-Shot Stack-Segment Chains + GC Cleanup)
+// ============================================================================
+
+def getCurEffSeg(): Option (Cell SdrEffSeg) = match curFiberOpt() {
+    Some(f) -> @f.eff_seg_top,
+    None -> match c_os_tls_get_thread() {
+        Some(thr) -> match @threadMeta(thr).eff_seg_top {
+            Some(p) -> Some(__rtPtrToCell(p)),
+            None -> None,
+        },
+        None -> None,
+    },
+}
+
+def setCurEffSeg(segOpt: Option (Cell SdrEffSeg)): Void = match curFiberOpt() {
+    Some(f) -> { f.eff_seg_top <- segOpt },
+    None -> match c_os_tls_get_thread() {
+        Some(thr) -> {
+            let tm = threadMeta(thr);
+            tm.eff_seg_top <- match segOpt {
+                Some(s) -> Some(__rtCellToPtr(s)),
+                None -> None,
+            }
+        },
+        None -> (),
+    },
+}
+
+def effActiveSegPushFrontLocked(seg: Cell SdrEffSeg): Void = {
+    let oldHead = @gActiveEffSegHead();
+    seg.active_prev <- None;
+    seg.active_next <- oldHead;
+    match oldHead {
+        Some(h) -> { h.active_prev <- Some(seg) },
+        None -> (),
+    };
+    gActiveEffSegHead() <- Some(seg)
+}
+
+def effActiveSegUnlinkLocked(seg: Cell SdrEffSeg): Void = {
+    let prevOpt = @seg.active_prev;
+    let nextOpt = @seg.active_next;
+    match prevOpt {
+        Some(p) -> { p.active_next <- nextOpt },
+        None -> { gActiveEffSegHead() <- nextOpt },
+    };
+    match nextOpt {
+        Some(n) -> { n.active_prev <- prevOpt },
+        None -> (),
+    };
+    seg.active_prev <- None;
+    seg.active_next <- None
+}
+
+def effActiveChainLink(leaf: Cell SdrEffSeg): Void = {
+    c_mutex_lock(muEffSeg());
+    let curOpt: Cell (Option (Cell SdrEffSeg)) = cell Some(leaf);
+    while (match @curOpt { Some(_) -> true, None -> false }) {
+        match @curOpt {
+            Some(s) -> {
+                effActiveSegPushFrontLocked(s);
+                curOpt <- @s.parent_seg
+            },
+            None -> (),
+        }
+    };
+    c_mutex_unlock(muEffSeg())
+}
+
+def effActiveChainUnlinkUpTo(leaf: Cell SdrEffSeg, bottom: Cell SdrEffSeg): Void = {
+    let bottomAddr = __rtPtrToInt(__rtCellToPtr(bottom));
+    c_mutex_lock(muEffSeg());
+    let curOpt: Cell (Option (Cell SdrEffSeg)) = cell Some(leaf);
+    let done = cell false;
+    while (!@done && match @curOpt { Some(_) -> true, None -> false }) {
+        match @curOpt {
+            Some(s) -> {
+                let nextOpt = @s.parent_seg;
+                effActiveSegUnlinkLocked(s);
+                if (__rtPtrToInt(__rtCellToPtr(s)) == bottomAddr) {
+                    done <- true
+                } else {
+                    curOpt <- nextOpt
+                }
+            },
+            None -> { done <- true },
+        }
+    };
+    c_mutex_unlock(muEffSeg())
+}
+
+def effFreeSavedBlocks(headOpt: Option (Cell HostSavedBlock)): Void = {
+    let cur: Cell (Option (Cell HostSavedBlock)) = cell headOpt;
+    while (match @cur { Some(_) -> true, None -> false }) {
+        match @cur {
+            Some(sb) -> {
+                let prev = @sb.prev;
+                c_free(Some(__rtCellToPtr(sb)));
+                cur <- prev
+            },
+            None -> (),
+        }
+    }
+}
+
+def effFreeScopedPtrArrays(headOpt: Option (Cell ScopedPtrArray)): Void = {
+    let cur: Cell (Option (Cell ScopedPtrArray)) = cell headOpt;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Some(arr) -> {
+                let nxt = @arr.next;
+                c_free(Some(__rtCellToPtr(arr)));
+                cur <- nxt
+            },
+            None -> { done <- true },
+        }
+    }
+}
+
+def effFreeScannedRegionSlabs(headOpt: Option (Cell ScannedRegion)): Void = {
+    let curReg: Cell (Option (Cell ScannedRegion)) = cell headOpt;
+    let doneReg = cell false;
+    while (!@doneReg) {
+        match @curReg {
+            Some(reg) -> {
+                let nextReg = @reg.next;
+                let curSlab: Cell (Option (Cell ScannedRegionSlab)) = cell @reg.head;
+                let doneSlab = cell false;
+                while (!@doneSlab) {
+                    match @curSlab {
+                        Some(slab) -> {
+                            let nextSlab = @slab.next;
+                            c_free(Some(__rtCellToPtr(slab)));
+                            curSlab <- nextSlab
+                        },
+                        None -> { doneSlab <- true },
+                    }
+                };
+                reg.head <- None;
+                reg.tail <- None;
+                reg.slab_count <- 0;
+                curReg <- nextReg
+            },
+            None -> { doneReg <- true },
+        }
+    }
+}
+
+def effSegFreeResources(seg: Cell SdrEffSeg): Void = {
+    let sc = @seg.scoped_ptr_arrays;
+    seg.scoped_ptr_arrays <- None;
+    seg.scoped_ptr_bytes <- 0;
+    effFreeScopedPtrArrays(sc);
+    let sr = @seg.scanned_regions;
+    seg.scanned_regions <- None;
+    seg.scanned_region_slabs <- 0;
+    effFreeScannedRegionSlabs(sr);
+    let sb = @seg.saved_blocks;
+    seg.saved_blocks <- None;
+    effFreeSavedBlocks(sb);
+    c_fiber_ctx_destroy(__rtCellToPtr(seg.ctx));
+    fiberStackRelease(@seg.stack_base, @seg.stack_usable_lo, @seg.stack_top, @seg.stack_total_bytes);
+    seg.stack_base <- None;
+    c_free(Some(__rtCellToPtr(seg)))
+}
+
+def effMarkFiberCtxAndRange(
+    ctxPtr: Ptr,
+    loBound: Int,
+    hiBound: Int,
+    regOff: Int,
+    regWords: Int
+): Void = {
+    if (regWords > 0) {
+        let regLo = __rtPtrToInt(ctxPtr) + regOff;
+        let regHi = regLo + (regWords - 1) * wordSize();
+        markStackRange(regLo, regHi)
+    };
+    let spRaw = c_fiber_ctx_sp(ctxPtr);
+    if (spRaw != 0 && hiBound != 0) {
+        let lo =
+            if (loBound != 0 && uLt(spRaw, loBound)) loBound
+            else if (uLt(spRaw, hiBound)) spRaw
+            else hiBound;
+        let hi = if (uLt(spRaw, hiBound)) hiBound else spRaw;
+        if (uLe(lo, hi)) {
+            markStackRange(lo, hi)
+        }
+    }
+}
+
+def effMarkSegMailbox(seg: Cell SdrEffSeg): Void = {
+    let _ = rt_gc_mark_ptr(@seg.entry_cls);
+    let _ = rt_gc_mark_ptr(@seg.yield_payload);
+    let _ = rt_gc_mark_ptr(@seg.yield_cont);
+    let _ = rt_gc_mark_ptr(@seg.resume_val);
+    ()
+}
+
+def effMarkSegStackAndMeta(seg: Cell SdrEffSeg, isMajor: Bool, regOff: Int, regWords: Int): Void = {
+    let sLo = @seg.stack_usable_lo;
+    let sTop = @seg.stack_top;
+    if (sTop > sLo) {
+        effMarkFiberCtxAndRange(__rtCellToPtr(seg.ctx), sLo, sTop - wordSize(), regOff, regWords)
+    };
+    markScopedPtrArrays(@seg.scoped_ptr_arrays, isMajor);
+    markScannedRegions(@seg.scanned_regions, isMajor);
+    markSavedBlocks(@seg.saved_blocks)
+}
+
+def effMarkSegChain(headOpt: Option (Cell SdrEffSeg), isMajor: Bool): Void = {
+    let regOff = i32ToInt(c_fiber_ctx_gc_reg_offset());
+    let regWords = i32ToInt(c_fiber_ctx_gc_reg_words());
+    let curOpt: Cell (Option (Cell SdrEffSeg)) = cell headOpt;
+    while (match @curOpt { Some(_) -> true, None -> false }) {
+        match @curOpt {
+            Some(seg) -> {
+                effMarkSegMailbox(seg);
+                effMarkSegStackAndMeta(seg, isMajor, regOff, regWords);
+                curOpt <- @seg.parent_seg
+            },
+            None -> (),
+        }
+    }
+}
+
+def effMarkActiveSegRoots(isMajor: Bool): Void = {
+    let regOff = i32ToInt(c_fiber_ctx_gc_reg_offset());
+    let regWords = i32ToInt(c_fiber_ctx_gc_reg_words());
+    let curOpt: Cell (Option (Cell SdrEffSeg)) = cell (@gActiveEffSegHead());
+    while (match @curOpt { Some(_) -> true, None -> false }) {
+        match @curOpt {
+            Some(seg) -> {
+                effMarkSegMailbox(seg);
+                if (__rtAtomicLoad(seg.exiting, ordAcquire()) == 0i32
+                    && __rtAtomicLoad(seg.is_on_thread, ordAcquire()) == 0i32) {
+                    effMarkSegStackAndMeta(seg, isMajor, regOff, regWords)
+                };
+                match @seg.parent_seg {
+                    None -> {
+                        if (__rtAtomicLoad(seg.exiting, ordAcquire()) == 0i32) {
+                            let cRs = @seg.caller_root_start;
+                            if (cRs != 0) {
+                                effMarkFiberCtxAndRange(__rtCellToPtr(seg.caller_ctx), 0, cRs, regOff, regWords)
+                            };
+                            markScopedPtrArrays(@seg.caller_scoped_ptr_arrays, isMajor);
+                            markScannedRegions(@seg.caller_scanned_regions, isMajor);
+                            markSavedBlocks(@seg.caller_saved_blocks)
+                        }
+                    },
+                    Some(_) -> (),
+                };
+                curOpt <- @seg.active_next
+            },
+            None -> (),
+        }
+    }
+}
+
+def effEvacFixupAll(evacBase: Int, evacSpan: Int, bmap: Option (Cell Int)): Void = {
+    let curSeg: Cell (Option (Cell SdrEffSeg)) = cell (@gActiveEffSegHead());
+    while (match @curSeg { Some(_) -> true, None -> false }) {
+        match @curSeg {
+            Some(seg) -> {
+                if (__rtAtomicLoad(seg.exiting, ordAcquire()) == 0i32) {
+                    if (__rtAtomicLoad(seg.is_on_thread, ordAcquire()) == 0i32) {
+                        evacFixupScopedAndRegions(@seg.scoped_ptr_arrays, @seg.scanned_regions, evacBase, evacSpan, bmap)
+                    };
+                    match @seg.parent_seg {
+                        None -> evacFixupScopedAndRegions(
+                            @seg.caller_scoped_ptr_arrays,
+                            @seg.caller_scanned_regions,
+                            evacBase, evacSpan, bmap
+                        ),
+                        Some(_) -> (),
+                    }
+                };
+                curSeg <- @seg.active_next
+            },
+            None -> (),
+        }
+    };
+    let curReg: Cell (Option (Cell ConcHdr)) = cell (@gRegHead());
+    while (match @curReg { Some(_) -> true, None -> false }) {
+        match @curReg {
+            Some(cur) -> {
+                match @cur.kind {
+                    KindEffCont -> {
+                        let ec: Cell SdrEffCont = __rtPtrToCell(__rtCellToPtr(cur));
+                        if (__rtAtomicLoad(ec.state, ordAcquire()) == effContSuspended()) {
+                            let sOpt: Cell (Option (Cell SdrEffSeg)) = cell (@ec.leaf_seg);
+                            while (match @sOpt { Some(_) -> true, None -> false }) {
+                                match @sOpt {
+                                    Some(seg) -> {
+                                        evacFixupScopedAndRegions(
+                                            @seg.scoped_ptr_arrays,
+                                            @seg.scanned_regions,
+                                            evacBase, evacSpan, bmap
+                                        );
+                                        sOpt <- @seg.parent_seg
+                                    },
+                                    None -> (),
+                                }
+                            }
+                        }
+                    },
+                    _ -> (),
+                };
+                curReg <- @cur.next
+            },
+            None -> (),
+        }
+    }
+}
+
+def effContCleanupCb(argOpt: Option Ptr): Void = match argOpt {
+    None -> (),
+    Some(raw) -> {
+        let cont: Cell SdrEffCont = __rtPtrToCell(raw);
+        let curOpt: Cell (Option (Cell SdrEffSeg)) = cell (@cont.leaf_seg);
+        cont.leaf_seg <- None;
+        cont.bottom_seg <- None;
+        cont.cleanup_token <- 0;
+        __rtAtomicStore(cont.state, effContConsumed(), ordRelease());
+        while (match @curOpt { Some(_) -> true, None -> false }) {
+            match @curOpt {
+                Some(seg) -> {
+                    let nextOpt = @seg.parent_seg;
+                    effSegFreeResources(seg);
+                    curOpt <- nextOpt
+                },
+                None -> (),
+            }
+        };
+        c_free(Some(raw))
+    },
+}
+
+def effSaveThreadMetaToSeg(seg: Cell SdrEffSeg): Void = match c_os_tls_get_thread() {
+    Some(thr) -> {
+        let tm = threadMeta(thr);
+        seg.scoped_ptr_arrays <- @tm.scoped_ptr_arrays;
+        seg.scoped_ptr_bytes <- @tm.scoped_ptr_bytes;
+        seg.scanned_regions <- @tm.scanned_regions;
+        seg.scanned_region_slabs <- @tm.scanned_region_slabs;
+        seg.saved_blocks <- @tm.saved_blocks;
+        seg.ginit_active <- c_os_tls_swap_ginit_active(None);
+        tm.scoped_ptr_arrays <- None;
+        tm.scoped_ptr_bytes <- 0;
+        tm.scanned_regions <- None;
+        tm.scanned_region_slabs <- 0;
+        tm.saved_blocks <- None
+    },
+    None -> (),
+}
+
+def effRestoreSegToThreadMeta(seg: Cell SdrEffSeg): Void = {
+    match c_os_tls_get_thread() {
+        Some(thr) -> {
+            let tm = threadMeta(thr);
+            tm.root_start <- @seg.stack_top - wordSize();
+            tm.scoped_ptr_arrays <- @seg.scoped_ptr_arrays;
+            relinkScopedPtrHead(tm);
+            tm.scoped_ptr_bytes <- @seg.scoped_ptr_bytes;
+            tm.scanned_regions <- @seg.scanned_regions;
+            tm.scanned_region_slabs <- @seg.scanned_region_slabs;
+            tm.saved_blocks <- @seg.saved_blocks;
+            seg.scoped_ptr_arrays <- None;
+            seg.scoped_ptr_bytes <- 0;
+            seg.scanned_regions <- None;
+            seg.scanned_region_slabs <- 0;
+            seg.saved_blocks <- None;
+            let _ = c_os_tls_swap_ginit_active(@seg.ginit_active);
+            seg.ginit_active <- None
+        },
+        None -> (),
+    };
+    match curFiberOpt() {
+        Some(f) -> {
+            f.stack_usable_lo <- @seg.stack_usable_lo;
+            f.stack_top <- @seg.stack_top;
+            c_fiber_ctx_copy_meta(__rtCellToPtr(f.ctx), __rtCellToPtr(seg.ctx))
+        },
+        None -> (),
+    }
+}
+
+def effRestoreCallerToThreadMeta(bottom: Cell SdrEffSeg): Void = {
+    match c_os_tls_get_thread() {
+        Some(thr) -> {
+            let tm = threadMeta(thr);
+            tm.root_start <- @bottom.caller_root_start;
+            tm.scoped_ptr_arrays <- @bottom.caller_scoped_ptr_arrays;
+            relinkScopedPtrHead(tm);
+            tm.scoped_ptr_bytes <- @bottom.caller_scoped_ptr_bytes;
+            tm.scanned_regions <- @bottom.caller_scanned_regions;
+            tm.scanned_region_slabs <- @bottom.caller_scanned_region_slabs;
+            tm.saved_blocks <- @bottom.caller_saved_blocks;
+            bottom.caller_scoped_ptr_arrays <- None;
+            bottom.caller_scoped_ptr_bytes <- 0;
+            bottom.caller_scanned_regions <- None;
+            bottom.caller_scanned_region_slabs <- 0;
+            bottom.caller_saved_blocks <- None;
+            let _ = c_os_tls_swap_ginit_active(@bottom.caller_ginit_active);
+            bottom.caller_ginit_active <- None
+        },
+        None -> (),
+    };
+    match curFiberOpt() {
+        Some(f) -> {
+            f.stack_usable_lo <- @bottom.caller_fiber_lo;
+            f.stack_top <- @bottom.caller_fiber_top;
+            c_fiber_ctx_copy_meta(__rtCellToPtr(f.ctx), __rtCellToPtr(bottom.caller_ctx))
+        },
+        None -> (),
+    }
+}
+
+def effSegFinishAndSwitchBack(seg: Cell SdrEffSeg, resBox: Option Ptr): Void = {
+    seg.yield_kind <- effYieldDone();
+    seg.yield_payload <- resBox;
+    seg.yield_cont <- None;
+    effSaveThreadMetaToSeg(seg);
+    __rtAtomicStore(seg.exiting, 1i32, ordRelease());
+    __rtAtomicStore(seg.is_on_thread, 0i32, ordRelease());
+    match @seg.parent_seg {
+        Some(parent) -> {
+            effRestoreSegToThreadMeta(parent);
+            setCurEffSeg(Some(parent));
+            __rtAtomicStore(parent.is_on_thread, 1i32, ordRelease());
+            c_fiber_switch(__rtCellToPtr(seg.ctx), __rtCellToPtr(parent.ctx), 1i32)
+        },
+        None -> {
+            effRestoreCallerToThreadMeta(seg);
+            setCurEffSeg(None);
+            c_fiber_switch(__rtCellToPtr(seg.ctx), __rtCellToPtr(seg.caller_ctx), 1i32)
+        },
+    }
+}
+
+def effSegEntryMain(argOpt: Option Ptr): Void = match argOpt {
+    None -> c_abort(),
+    Some(raw) -> {
+        let seg: Cell SdrEffSeg = __rtPtrToCell(raw);
+        let resBox = match @seg.entry_runner {
+            Some(rfn) -> callThunkRunner(rfn, @seg.entry_cls),
+            None -> None,
+        };
+        seg.entry_cls <- None;
+        effSegFinishAndSwitchBack(seg, resBox)
+    },
+}
+
+def effSegEnterChain(
+    leaf: Cell SdrEffSeg,
+    bottom: Cell SdrEffSeg,
+    alreadyLinked: Bool,
+    contOut: Cell (Option Ptr)
+): Option Ptr = {
+    if (!alreadyLinked) {
+        effActiveChainLink(leaf)
+    };
+    let prevOpt = getCurEffSeg();
+    let fromCtxPtr = match prevOpt {
+        Some(prevSeg) -> {
+            effSaveThreadMetaToSeg(prevSeg);
+            bottom.parent_seg <- Some(prevSeg);
+            __rtAtomicStore(prevSeg.is_on_thread, 0i32, ordRelease());
+            __rtCellToPtr(prevSeg.ctx)
+        },
+        None -> {
+            c_fiber_ctx_init_sched(__rtCellToPtr(bottom.caller_ctx));
+            match c_os_tls_get_thread() {
+                Some(thr) -> {
+                    let tm = threadMeta(thr);
+                    bottom.caller_root_start <- @tm.root_start;
+                    bottom.caller_scoped_ptr_arrays <- @tm.scoped_ptr_arrays;
+                    bottom.caller_scoped_ptr_bytes <- @tm.scoped_ptr_bytes;
+                    bottom.caller_scanned_regions <- @tm.scanned_regions;
+                    bottom.caller_scanned_region_slabs <- @tm.scanned_region_slabs;
+                    bottom.caller_saved_blocks <- @tm.saved_blocks;
+                    bottom.caller_ginit_active <- c_os_tls_swap_ginit_active(None);
+                    tm.scoped_ptr_arrays <- None;
+                    tm.scoped_ptr_bytes <- 0;
+                    tm.scanned_regions <- None;
+                    tm.scanned_region_slabs <- 0;
+                    tm.saved_blocks <- None
+                },
+                None -> (),
+            };
+            match curFiberOpt() {
+                Some(f) -> {
+                    bottom.caller_fiber_lo <- @f.stack_usable_lo;
+                    bottom.caller_fiber_top <- @f.stack_top;
+                    c_fiber_ctx_copy_meta(__rtCellToPtr(bottom.caller_ctx), __rtCellToPtr(f.ctx))
+                },
+                None -> (),
+            };
+            bottom.parent_seg <- None;
+            __rtCellToPtr(bottom.caller_ctx)
+        },
+    };
+    effRestoreSegToThreadMeta(leaf);
+    setCurEffSeg(Some(leaf));
+    __rtAtomicStore(leaf.is_on_thread, 1i32, ordRelease());
+    c_fiber_switch(fromCtxPtr, __rtCellToPtr(leaf.ctx), 0i32);
+
+    // Returned back to caller stack after either normal exit (`effYieldDone`) or op suspension (`effYieldSuspend`).
+    if (@bottom.yield_kind == effYieldDone()) {
+        let resPayload = @bottom.yield_payload;
+        bottom.yield_payload <- None;
+        c_mutex_lock(muEffSeg());
+        effActiveSegUnlinkLocked(bottom);
+        c_mutex_unlock(muEffSeg());
+        effSegFreeResources(bottom);
+        contOut <- None;
+        resPayload
+    } else {
+        let resPayload = @bottom.yield_payload;
+        let resCont = @bottom.yield_cont;
+        bottom.yield_payload <- None;
+        bottom.yield_cont <- None;
+        contOut <- resCont;
+        resPayload
+    }
+}
+
+pub extern "sdr_eff_next_prompt_id" def rt_sdr_eff_next_prompt_id(): Int =
+    __rtAtomicFetchAdd(gEffNextPromptId(), 1, ordRelaxed()) + 1
+
+pub extern "sdr_eff_run" def rt_sdr_eff_run(
+    promptId: Int,
+    runner: Option Ptr,
+    clsPtr: Option Ptr,
+    contOut: Cell (Option Ptr)
+): Option Ptr = {
+    concEnsureGcHooksRegistered();
+    let dummyS: Cell SdrEffSeg = __rtPtrToCell(__rtIntToPtr(0));
+    let seg: Cell SdrEffSeg = __rtPtrToCell(callocOrAbort(1, __rtSizeOf(dummyS), "Sidra runtime error: out of memory allocating effect stack segment\n"));
+    let sBase: Cell (Option Ptr) = __rtAlloca();
+    let sLo: Cell Int = __rtAlloca();
+    let sTop: Cell Int = __rtAlloca();
+    let sTot: Cell Int = __rtAlloca();
+    sBase <- None;
+    sLo <- 0;
+    sTop <- 0;
+    sTot <- 0;
+    fiberStackAcquire(sBase, sLo, sTop, sTot);
+
+    seg.stack_base <- @sBase;
+    seg.stack_usable_lo <- @sLo;
+    seg.stack_top <- @sTop;
+    seg.stack_total_bytes <- @sTot;
+    seg.prompt_id <- promptId;
+    seg.entry_runner <- runner;
+    seg.entry_cls <- clsPtr;
+
+    match @sBase {
+        Some(base) ->
+            c_fiber_ctx_init(
+                __rtCellToPtr(seg.ctx),
+                base,
+                __rtIntToPtr(@sLo),
+                @sTop - @sLo,
+                __rtFnPtr(effSegEntryMain),
+                Some(__rtCellToPtr(seg))
+            ),
+        None -> c_abort(),
+    };
+    let out = effSegEnterChain(seg, seg, false, contOut);
+    keepOptPtr(clsPtr);
+    out
+}
+
+pub extern "sdr_eff_suspend" def rt_sdr_eff_suspend(
+    promptId: Int,
+    yieldPayloadOpt: Option Ptr
+): Option Ptr = match getCurEffSeg() {
+    None -> {
+        fatalMsg("Sidra runtime error: effect operation performed outside active Layer 3 handler\n");
+        None
+    },
+    Some(leaf) -> {
+        let curOpt: Cell (Option (Cell SdrEffSeg)) = cell Some(leaf);
+        let targetOpt: Cell (Option (Cell SdrEffSeg)) = cell None;
+        let chainBytes = cell 0;
+        while (match @curOpt { Some(_) -> true, None -> false } && match @targetOpt { None -> true, Some(_) -> false }) {
+            match @curOpt {
+                Some(s) -> {
+                    if (@s.unwinding != 0i32) {
+                        fatalMsg("Sidra runtime error: cannot suspend effect handler during discontinue/defer unwind\n")
+                    };
+                    chainBytes <- @chainBytes + @s.stack_total_bytes;
+                    if (@s.prompt_id == promptId) {
+                        targetOpt <- Some(s)
+                    } else {
+                        curOpt <- @s.parent_seg
+                    }
+                },
+                None -> (),
+            }
+        };
+        match @targetOpt {
+            None -> {
+                fatalMsg("Sidra runtime error: effect operation performed for an effect handler that has already exited\n");
+                None
+            },
+            Some(target) -> {
+                let outHandle: Cell Ptr = __rtAlloca();
+                let dummyC: Cell SdrEffCont = __rtPtrToCell(__rtIntToPtr(0));
+                let cont: Cell SdrEffCont = __rtPtrToCell(concObjAlloc(KindEffCont, __rtSizeOf(dummyC), false, outHandle));
+                cont.leaf_seg <- Some(leaf);
+                cont.bottom_seg <- Some(target);
+                __rtAtomicStore(cont.state, effContInit(), ordRelease());
+                cont.mark_epoch <- 0;
+                regInsert(cont.hdr);
+                let handleVal = @outHandle;
+                let tok = c_gc_cleanup_register(
+                    Some(handleVal),
+                    __rtFnPtr(effContCleanupCb),
+                    Some(__rtCellToPtr(cont)),
+                    @chainBytes
+                );
+                cont.cleanup_token <- tok;
+
+                // Detach [leaf .. target] from active call stack and switch back to target's caller
+                effSaveThreadMetaToSeg(leaf);
+                __rtAtomicStore(leaf.is_on_thread, 0i32, ordRelease());
+                effActiveChainUnlinkUpTo(leaf, target);
+                let outerParentOpt = @target.parent_seg;
+                target.parent_seg <- None;
+                target.yield_kind <- effYieldSuspend();
+                target.yield_payload <- yieldPayloadOpt;
+                target.yield_cont <- Some(handleVal);
+                __rtAtomicStore(cont.state, effContSuspended(), ordRelease());
+
+                let toCtxPtr = match outerParentOpt {
+                    Some(outerSeg) -> {
+                        effRestoreSegToThreadMeta(outerSeg);
+                        setCurEffSeg(Some(outerSeg));
+                        __rtAtomicStore(outerSeg.is_on_thread, 1i32, ordRelease());
+                        __rtCellToPtr(outerSeg.ctx)
+                    },
+                    None -> {
+                        effRestoreCallerToThreadMeta(target);
+                        target.caller_root_start <- 0;
+                        setCurEffSeg(None);
+                        __rtCellToPtr(target.caller_ctx)
+                    },
+                };
+                c_fiber_switch(__rtCellToPtr(leaf.ctx), toCtxPtr, 0i32);
+
+                // Resumed (or discontinued) back on `leaf`'s stack!
+                let isDisc = @leaf.resume_is_discontinue != 0i32;
+                let resOpt = @leaf.resume_val;
+                leaf.resume_val <- None;
+                leaf.resume_is_discontinue <- 0i32;
+                __rtKeepAlive(handleVal);
+                keepOptPtr(yieldPayloadOpt);
+                if (isDisc) None else resOpt
+            },
+        }
+    },
+}
+
+pub extern "sdr_eff_resume" def rt_sdr_eff_resume(
+    contHandle: Ptr,
+    resumeValOpt: Option Ptr,
+    contOut: Cell (Option Ptr)
+): Option Ptr = {
+    let cont: Cell SdrEffCont = __rtPtrToCell(derefHandle(contHandle));
+    if (!__rtAtomicCas(cont.state, effContSuspended(), effContConsumed(), ordSeqCst(), ordAcquire())) {
+        fatalMsg("Sidra runtime error: continuation already resumed or discontinued\n")
+    };
+    let leafOpt = @cont.leaf_seg;
+    let bottomOpt = @cont.bottom_seg;
+    let tok = @cont.cleanup_token;
+    match (leafOpt, bottomOpt) {
+        (Some(leaf), Some(bottom)) -> {
+            // Link onto active list BEFORE detaching from `cont` so segments stay rooted across any STW
+            effActiveChainLink(leaf);
+            cont.leaf_seg <- None;
+            cont.bottom_seg <- None;
+            cont.cleanup_token <- 0;
+            let _ = c_gc_cleanup_cancel(tok);
+            leaf.resume_is_discontinue <- 0i32;
+            leaf.resume_val <- resumeValOpt;
+            let out = effSegEnterChain(leaf, bottom, true, contOut);
+            __rtKeepAlive(contHandle);
+            keepOptPtr(resumeValOpt);
+            out
+        },
+        _ -> {
+            fatalMsg("Sidra runtime error: continuation already resumed or discontinued\n");
+            None
+        },
+    }
+}
+
+pub extern "sdr_eff_try_discontinue" def rt_sdr_eff_try_discontinue(
+    contHandle: Ptr
+): Option Ptr = {
+    let cont: Cell SdrEffCont = __rtPtrToCell(derefHandle(contHandle));
+    if (!__rtAtomicCas(cont.state, effContSuspended(), effContConsumed(), ordSeqCst(), ordAcquire())) {
+        __rtKeepAlive(contHandle);
+        None
+    } else {
+        let leafOpt = @cont.leaf_seg;
+        let bottomOpt = @cont.bottom_seg;
+        let tok = @cont.cleanup_token;
+        match (leafOpt, bottomOpt) {
+            (Some(leaf), Some(bottom)) -> {
+                // Mark every segment in [leaf .. bottom] as unwinding so defer blocks cannot re-suspend
+                let markCur: Cell (Option (Cell SdrEffSeg)) = cell Some(leaf);
+                while (match @markCur { Some(_) -> true, None -> false }) {
+                    match @markCur {
+                        Some(s) -> {
+                            s.unwinding <- 1i32;
+                            markCur <- @s.parent_seg
+                        },
+                        None -> (),
+                    }
+                };
+                effActiveChainLink(leaf);
+                cont.leaf_seg <- None;
+                cont.bottom_seg <- None;
+                cont.cleanup_token <- 0;
+                let _ = c_gc_cleanup_cancel(tok);
+                leaf.resume_is_discontinue <- 1i32;
+                leaf.resume_val <- None;
+                let dummyContOut: Cell (Option Ptr) = __rtAlloca();
+                dummyContOut <- None;
+                let resYield = effSegEnterChain(leaf, bottom, true, dummyContOut);
+                __rtKeepAlive(contHandle);
+                resYield
+            },
+            _ -> {
+                __rtKeepAlive(contHandle);
+                None
+            },
+        }
+    }
+}

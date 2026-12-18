@@ -42,8 +42,12 @@ pub data EffPassCtx {
         epNewFns: Map String FunDef,
         epNewNamesRev: Cell (List String),
         epEffAdts: Map String (String, List Type),
+        epResumeAdts: Map String (String, Type, Type),
+        epYieldAdts: Map String (String, Type, Type),
         epOpLookup: Map String (String, Int, Int, Bool),
         epAbortEffs: Map String Bool,
+        epL3Effs: Map String Bool,
+        epFnMayL3: Map String Bool,
         epAbortClsSet: Map String Bool,
         epAbortSlots: Map String Bool,
         epCoerceFns: Map String String,
@@ -55,7 +59,14 @@ pub data EffPassCtx {
 }
 
 pub def epNextId(ep: EffPassCtx): Int = { let n = @ep.epFreshId + 1; ep.epFreshId <- n; n }
-pub def effRowHasLayer3(_effRow: Type): Bool = false
+
+pub def effRowHasLayer3(ep: EffPassCtx, effRow: Type): Bool =
+    if (mapLen(ep.epL3Effs) == 0 || isEffEmptyType(effRow)) false
+    else {
+        let (entries, _) = unrollEffRowCore(effRow);
+        any(entries, entry -> { let (eid, _) = entry; mapContains(ep.epL3Effs, eid) })
+    }
+
 pub def effNeedsAbort(ep: EffPassCtx, effId: String): Bool = mapContains(ep.epAbortEffs, effId)
 
 pub def effRowNeedsAbort(ep: EffPassCtx, effRow: Type): Bool =
@@ -188,8 +199,38 @@ pub def effRowEvRecTypes(ep: EffPassCtx, effRow: Type): List (String, String, Ty
         })
     }
 
+pub def ensureEffResumeAdt(ep: EffPassCtx, argTy: Type, resTy: Type, effRow: Type): (String, Type, Type) = {
+    let key = mangleType(TyComp(TyComp(TyComp(TyCon("Resume"), argTy), resTy), canonicalizeEffRowCore(effRow)));
+    match mapGet(ep.epResumeAdts, key) {
+        Some(cached) -> cached,
+        None -> {
+            let adtName = "$EffResume$" + key;
+            // Insert placeholder before recursive erasure in case `argTy`/`resTy` references `Resume`
+            mapInsert(ep.epResumeAdts, key, (adtName, TyVoid, TyVoid));
+            let resFnTy = eraseEffType(ep, TyArr(TyVoid, effRow, [argTy], resTy));
+            let discFnTy = eraseEffType(ep, TyArr(TyVoid, effRow, Nil, TyCon("Bool")));
+            let fTys = [resFnTy, discFnTy];
+            let ctorScm = ScmMono(TyArr(TyVoid, TyVoid, fTys, TyCon(adtName)));
+            let vinfo = VariantInfo {
+                vname: adtName, tag: 0,
+                fieldNames: Some(["resumeFn", "tryDiscFn"]),
+                fieldTypes: fTys, ctorScm: ctorScm,
+            };
+            mapInsert(ep.epCtx.kAdtReg, adtName, AdtInfo { adtName: adtName, typeParams: Nil, variants: [vinfo], isCStruct: false, isOpaque: false });
+            vecPush(ep.epCtx.kAdtNames, adtName);
+            mapInsert(ep.epCtx.kCtorMap, adtName, (adtName, vinfo));
+            mapInsert(ep.epResumeAdts, key, (adtName, resFnTy, discFnTy));
+            (adtName, resFnTy, discFnTy)
+        },
+    }
+}
+
 pub def eraseEffType(ep: EffPassCtx, ty: Type): Type = match ty {
     TyCon("Never") -> TyVoid,
+    TyComp(TyComp(TyComp(TyCon("Resume"), argTy), resTy), effRow) -> {
+        let (adtName, _, _) = ensureEffResumeAdt(ep, argTy, resTy, effRow);
+        TyCon(adtName)
+    },
     TyArr(m, eff, ps, r) -> {
         let eps = listMap(ps, p -> eraseEffType(ep, p));
         let er = eraseEffType(ep, r);
@@ -250,6 +291,12 @@ pub def needsEffCoercion(srcTy: Type, dstTy: Type): Bool =
             effDiff || listAnyZipTypes(ps1, ps2, needsEffCoercion) || needsEffCoercion(r1, r2)
         },
         (TyTuple(ts1), TyTuple(ts2)) -> listAnyZipTypes(ts1, ts2, needsEffCoercion),
+        (TyComp(TyComp(TyComp(TyCon("Resume"), a1), r1), e1), TyComp(TyComp(TyComp(TyCon("Resume"), a2), r2), e2)) -> {
+            let effDiff =
+                if (isEffEmptyType(e1) && isEffEmptyType(e2)) false
+                else !typesEqual(canonicalizeEffRowCore(e1), canonicalizeEffRowCore(e2));
+            effDiff || needsEffCoercion(a2, a1) || needsEffCoercion(r1, r2)
+        },
         (TyComp(b1, a1), TyComp(b2, a2)) -> needsEffCoercion(b1, b2) || needsEffCoercion(a1, a2),
         _ -> false,
     }
@@ -374,6 +421,27 @@ def coerceErasedTermRec(
                     elemsRev <- Cons(coerceErasedTermRec(ep, mkVarTm(sp, eraseEffType(ep, t1), en), t1, t2, depth + 1, rootAdtOpt), @elemsRev)
                 });
                 mkTm(sp, erasedDst, TmMatch(tm, [CoreArm { caPat: PatTuple(listRev(@patsRev)), caGuard: None, caBody: mkTm(sp, erasedDst, TmTuple(listRev(@elemsRev))) }]))
+            },
+            (TyComp(TyComp(TyComp(TyCon("Resume"), a1), r1), e1), TyComp(TyComp(TyComp(TyCon("Resume"), a2), r2), e2)) -> {
+                let (srcAdt, srcResFnTy, srcDiscFnTy) = ensureEffResumeAdt(ep, a1, r1, e1);
+                let (dstAdt, dstResFnTy, dstDiscFnTy) = ensureEffResumeAdt(ep, a2, r2, e2);
+                let rfNm = "$eff$rrf$" + intToStr(epNextId(ep));
+                let dfNm = "$eff$rdf$" + intToStr(epNextId(ep));
+                let newRf = coerceErasedTermRec(
+                    ep, mkVarTm(sp, srcResFnTy, rfNm),
+                    TyArr(TyVoid, e1, [a1], r1), TyArr(TyVoid, e2, [a2], r2),
+                    depth + 1, rootAdtOpt
+                );
+                let newDf = coerceErasedTermRec(
+                    ep, mkVarTm(sp, srcDiscFnTy, dfNm),
+                    TyArr(TyVoid, e1, Nil, TyCon("Bool")), TyArr(TyVoid, e2, Nil, TyCon("Bool")),
+                    depth + 1, rootAdtOpt
+                );
+                mkTm(sp, TyCon(dstAdt), TmMatch(tm, [CoreArm {
+                    caPat: PatCtor(srcAdt, [PatVar(rfNm, sp), PatVar(dfNm, sp)]),
+                    caGuard: None,
+                    caBody: mkTm(sp, TyCon(dstAdt), TmMakeData(dstAdt, 0, [newRf, newDf], [dstResFnTy, dstDiscFnTy], Nil)),
+                }]))
             },
             _ -> match (typeHeadName(srcTy), typeHeadName(dstTy)) {
                 (Some(an1), Some(an2)) if (an1 == an2) -> match mapGet(ep.epCtx.kAdtReg, an1) {

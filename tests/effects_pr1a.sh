@@ -274,7 +274,7 @@ verified def bad(x: Int): Int
 EOF
 expect_check_err "t02l_verified_def_rejects_effects" "$TMP_DIR/t02l_verified_pure.sdr" "error\[effect\]"
 
-# 2m. Core lowering (`-e`) reports clean `error[unsupported]` for Layer 3 explicit `, k` handlers (scheduled for PR 3)
+# 2m. Core lowering (`-e`) compiles Layer 3 explicit `, k` handlers on native LLVM target (PR 3)
 cat > "$TMP_DIR/t02m_core_guard.sdr" << 'EOF'
 effect Yield { def yield(x: Int): Void }
 def main(): Int = match { Yield.yield(1); 0 } { effect Yield.yield(_), k -> resume(k, ()) }
@@ -283,8 +283,8 @@ set +e
 core_out="$("$SIDRA_BIN" --no-project --no-cache -e "$TMP_DIR/t02m_core_guard.sdr" -o "$TMP_DIR/t02m.ll" 2>&1)"
 core_rc=$?
 set -e
-if [ "$core_rc" -eq 0 ] || ! printf '%s\n' "$core_out" | grep -q "error\[unsupported\]"; then
-    echo "FAIL [t02m_core_lowering_guard]: expected error[unsupported], rc=$core_rc out=$core_out" >&2
+if [ "$core_rc" -ne 0 ] || ! grep -q "@sdr_eff_run" "$TMP_DIR/t02m.ll"; then
+    echo "FAIL [t02m_core_lowering_guard]: expected native Layer 3 IR with @sdr_eff_run, rc=$core_rc out=$core_out" >&2
     exit 1
 fi
 echo "PASS [t02m_core_lowering_guard]"

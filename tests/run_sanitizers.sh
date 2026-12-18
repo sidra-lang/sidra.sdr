@@ -111,7 +111,7 @@ echo "PASS [asan_pal_zero_tls_switch]: ASan sdr_fiber_switch / sdr_fiber_entry_c
 python3 - "$TMP_DIR/asan_runtime.s" "$TMP_DIR/asan_conc.s" "$TMP_DIR/opt_runtime.s" "$TMP_DIR/opt_conc.s" << 'PYEOF'
 import re, sys
 pat = re.compile(
-    r"^\s*(?:jmpq?|b)\s+_?(?:gc_leave_blocking|gc_leave_idle|gc_host_leave|gc_safepoint_slow|gc_enter_blocking|gc_enter_blocking_capture|gc_aux\.rt_gc_leave_blocking)(?:\b|@)",
+    r"^\s*(?:jmpq?|b)\s+_?(?:gc_leave_blocking|gc_leave_idle|gc_host_leave|gc_safepoint_slow|gc_enter_blocking|gc_enter_blocking_capture|gc_aux\.rt_gc_leave_blocking|sdr_eff_run|sdr_eff_suspend|sdr_eff_resume|sdr_eff_try_discontinue)(?:\b|@)",
     re.M,
 )
 for path in sys.argv[1:]:
@@ -959,5 +959,48 @@ if [ "$OUT_P2_TSAN" != "FIBER_PHASE2_ALL_OK" ]; then
     exit 1
 fi
 echo "PASS [tsan_fiber_phase2]: $OUT_P2_TSAN (TSan Fiber Phase 2: UDP + Pipe + Async DNS + CancelToken/fiberScope)"
+
+# Workload H: Algebraic Effects Layer 3 (Native Fiber Resume/discontinue + Option A $ev$heap$ + GC Phase 2 Stack Reclamation + M:N Fiber Interop) under ASan+UBSan & TSan
+"$SIDRA_BIN" --gc-verify --contracts=check -e -O1 -o "$TMP_DIR/san_effects_l3.ll" "tests/effects_layer3_sanitizer_test.sdr"
+sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/" "$TMP_DIR/san_effects_l3.ll" \
+    > "$TMP_DIR/san_effects_l3_asan.ll"
+sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/" "$TMP_DIR/san_effects_l3.ll" \
+    > "$TMP_DIR/san_effects_l3_tsan.ll"
+"$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir -S "$TMP_DIR/san_effects_l3_asan.ll" -o "$TMP_DIR/san_effects_l3_asan.s"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -S "$TMP_DIR/san_effects_l3.ll" -o "$TMP_DIR/san_effects_l3_opt.s"
+python3 - "$TMP_DIR/san_effects_l3_asan.s" "$TMP_DIR/san_effects_l3_opt.s" << 'PYEOF'
+import re, sys
+pat = re.compile(
+    r"^\s*(?:jmpq?|b)\s+_?(?:gc_leave_blocking|gc_leave_idle|gc_host_leave|gc_safepoint_slow|gc_enter_blocking|gc_enter_blocking_capture|sdr_eff_run|sdr_eff_suspend|sdr_eff_resume|sdr_eff_try_discontinue)(?:\b|@)",
+    re.M,
+)
+for path in sys.argv[1:]:
+    asm = open(path, encoding="utf-8").read()
+    bad = pat.findall(asm)
+    assert not bad, f"forbidden sibling tail-call to Layer 3 / GC boundary in {path}: {bad}"
+PYEOF
+echo "PASS [asan_no_tailcall_effects_l3]: zero sibling tail-calls to sdr_eff_* / GC boundaries in effects_layer3_sanitizer_test (-O1 ASan & -O2)"
+"$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_effects_l3_asan.ll" -x none \
+    "$TMP_DIR/libsidra_rt_asan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_effects_l3_asan"
+"$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_effects_l3_tsan.ll" -x none \
+    "$TMP_DIR/libsidra_rt_tsan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_effects_l3_tsan"
+
+OUT_EFF3_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" \
+    SIDRA_FIBER_THREADS=4 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 SIDRA_GC_HEAP_WORDS=4096 \
+    "$TMP_DIR/san_effects_l3_asan")"
+if [ "$OUT_EFF3_ASAN" != "EFFECTS_LAYER3_SAN_ALL_OK" ]; then
+    echo "FAIL [asan_effects_l3]: expected EFFECTS_LAYER3_SAN_ALL_OK, got '$OUT_EFF3_ASAN'" >&2
+    exit 1
+fi
+echo "PASS [asan_effects_l3]: $OUT_EFF3_ASAN (ASan+UBSan Layer 3 Fiber Resume/discontinue + \$ev\$heap\$ + GC Reclamation + M:N Fibers)"
+
+OUT_EFF3_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" \
+    SIDRA_FIBER_THREADS=4 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_HEAP_WORDS=4096 \
+    "$TMP_DIR/san_effects_l3_tsan")"
+if [ "$OUT_EFF3_TSAN" != "EFFECTS_LAYER3_SAN_ALL_OK" ]; then
+    echo "FAIL [tsan_effects_l3]: expected EFFECTS_LAYER3_SAN_ALL_OK, got '$OUT_EFF3_TSAN'" >&2
+    exit 1
+fi
+echo "PASS [tsan_effects_l3]: $OUT_EFF3_TSAN (TSan Layer 3 Fiber Resume/discontinue + \$ev\$heap\$ + GC Reclamation + M:N Fibers)"
 
 echo "All ASan + UBSan + TSan runtime & LLVM IR stress checks passed with zero diagnostics!"
