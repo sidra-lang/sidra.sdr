@@ -223,6 +223,9 @@ pub data UnboxedAdtSpec {
     uaNullTag: Int,
     uaSomeTag: Int,
     uaFlatFields: List Type,
+    // A completed unbox spec owns exactly one literal LLVM spelling.
+    // Its lifetime is the active layout memo, not the process or a CGU.
+    uaLlvmTy: Cell (Option String),
     uaVariants: List UnboxedVariantSlice,
 }
 
@@ -324,6 +327,7 @@ def tryNullNicheSingleField(
                     uaNullSentinel: sentinel,
                     uaNullTag: emptyTag,
                     uaSomeTag: someTag,
+                    uaLlvmTy: cell None,
                     uaFlatFields: ptrF,
                     uaVariants: [
                         UnboxedVariantSlice { uvTag: emptyTag, uvStartIdx: 0, uvFieldTys: Nil },
@@ -377,6 +381,7 @@ def buildMultiVariantUnboxSpec(ainfo: AdtInfo, typeArgs: List Type, visiting: Li
                             uaNullSentinel: 0,
                             uaNullTag: 0,
                             uaSomeTag: 0,
+                            uaLlvmTy: cell None,
                             uaFlatFields: listRev(flatRev),
                             uaVariants: listRev(slicesRev),
                         }, pv)),
@@ -442,6 +447,7 @@ def unboxedAdtSpecRec(ty: Type, visiting: List String): Option UnboxedAdtSpec =
                                                     uaNullSentinel: 0,
                                                     uaNullTag: 0,
                                                     uaSomeTag: 0,
+                                                    uaLlvmTy: cell None,
                                                     uaFlatFields: concreteFields,
                                                     uaVariants: [UnboxedVariantSlice {
                                                         uvTag: vinfo.tag,
@@ -593,7 +599,14 @@ pub def isNonNullGcPointerType(ty: Type): Bool =
 def unboxedAdtLlvmType(ty: Type): String = match unboxedAdtSpec(ty) {
     Some(spec) ->
         if (spec.uaNullNiche) "ptr"
-        else formatLlvmStructType(mapValLlvmTypes(spec.uaFlatFields)),
+        else match @spec.uaLlvmTy {
+            Some(rendered) -> rendered,
+            None -> {
+                let rendered = formatLlvmStructType(mapValLlvmTypes(spec.uaFlatFields));
+                spec.uaLlvmTy <- Some(rendered);
+                rendered
+            },
+        },
     None -> "ptr",
 }
 
@@ -908,6 +921,22 @@ def accumPtrMaskFields(ts: List Type, startOff: Int, initMask: Int64): Option In
         Err(_) -> None,
     }
 
+// Synthetic bodies have no fcCompact, so emitting an operation into a
+// template always invokes the ordinary emitter and cannot recurse.
+def emitTlabCall(fctx: FnEmitCtx, call: String): String = match fctx.fcCompact {
+    None -> emitAssign(fctx, call),
+    Some(m) -> {
+        let sym = match mapGet(m.mcInlineHelpers, call) {
+            Some(sym) -> sym,
+            None -> defineInlineHelper(m, call, "", "ptr", "", h -> {
+                let ptr = emitAssign(h, call);
+                emitTermLine(h, "ret ptr " + ptr)
+            }),
+        };
+        emitAssign(fctx, "call ptr" + sym + "()")
+    },
+}
+
 def emitInlineNurseryAlloc(
     mctx: ModEmitCtx,
     fctx: FnEmitCtx,
@@ -928,11 +957,11 @@ def emitInlineNurseryAlloc(
             let slotSz = allocSlotBytes(cls);
             let bucketOff = allocNoscanBucket(cls);
             let tlabCallAttr = if (@fctx.fcLoopDepth > 0 || @fctx.fcAllowTlabInline) "" else " noinline";
-            emitAssign(fctx, "call ptr " + gcCallee("__sdr_tlab_alloc_atomic") + "(i64 " + intToStr(bucketOff) + ", i64 " + intToStr(slotSz) + ", i64 " + intToStr(hdrConst) + ", i64 " + intToStr(byteSz) + ")" + tlabCallAttr)
+            emitTlabCall(fctx, "call ptr " + gcCallee("__sdr_tlab_alloc_atomic") + "(i64 " + intToStr(bucketOff) + ", i64 " + intToStr(slotSz) + ", i64 " + intToStr(hdrConst) + ", i64 " + intToStr(byteSz) + ")" + tlabCallAttr)
         } else {
             let hdrConst = allocMaskedHeader(payloadWords, ptrMask);
             let tlabCallAttr = if (@fctx.fcLoopDepth > 0 || @fctx.fcAllowTlabInline) "" else " noinline";
-            emitAssign(fctx, "call ptr " + gcCallee("__sdr_tlab_alloc_masked") + "(i64 " + intToStr(totalBytes) + ", i64 " + intToStr(hdrConst) + ", i64 " + intToStr(byteSz) + ", i64 " + intToStr(ptrMask) + ")" + tlabCallAttr)
+            emitTlabCall(fctx, "call ptr " + gcCallee("__sdr_tlab_alloc_masked") + "(i64 " + intToStr(totalBytes) + ", i64 " + intToStr(hdrConst) + ", i64 " + intToStr(byteSz) + ", i64 " + intToStr(ptrMask) + ")" + tlabCallAttr)
         }
     }
 }
@@ -1590,6 +1619,7 @@ pub data FnEmitCtx {
     fcContainerPlan: Cell (Option ContainerPlan),
     fcRegCnt: Cell Int,
     fcNames: LocalNames,
+    fcCompact: Option ModEmitCtx,
     fcAllocas: Bytes,
     fcBlocks: Vec BasicBlockBuf,
     fcCurBlk: Cell Int,
@@ -1740,6 +1770,8 @@ pub data ModEmitCtx {
     mcSynthFns: Bytes,
     mcSynthSet: Map String Bool,
     mcInlineHelpers: Map String String,
+    mcCompact: Bool,
+    mcShortNames: Map String String,
     mcGlobalSlots: Map String VarSlot,
     mcBakedGlobals: Map String Bool,
     mcFns: Map String FunDef,
@@ -1774,6 +1806,7 @@ pub data ModEmitCtx {
     mcTbaaRefs: Map String String,
     mcParamAttrs: Map String String,
     mcRetAttrs: Map String String,
+    mcAppAttrs: Map String (Type, String),
     mcMultiCgu: Bool,
     mcIsBootCgu: Bool,
     mcDefinedInCgu: Map String Bool,
@@ -2476,8 +2509,29 @@ pub def ensureCCallbackTrampoline(mctx: ModEmitCtx, fnName: String): String = {
     llvmSym(cbName)
 }
 
+def emitCopy(fctx: FnEmitCtx, dst: String, src: String, len64: String, literal: Bool): Void =
+    match fctx.fcCompact {
+        None -> {
+            let fromPtr = if (literal) "getelementptr inbounds (i8, ptr " + src + ", i64 8)" else src;
+            emitLine(fctx, "call void @llvm.memcpy.p0.p0.i64(ptr " + dst + ", ptr " + fromPtr + ", i64 " + len64 + ", i1 false)")
+        },
+        Some(m) -> {
+            let key = if (literal) "copy:str" else "copy:raw";
+            let sym = match mapGet(m.mcInlineHelpers, key) {
+                Some(s) -> s,
+                None -> defineInlineHelper(m, key, "", "void", "ptr %d,ptr %s,i64 %n", h -> {
+                    let p = if (literal) emitGep(h, "i8", "%s", "8") else "%s";
+                    emitCopy(h, "%d", p, "%n", false);
+                    emitTermLine(h, "ret void")
+                }),
+            };
+            emitLine(fctx, "call void" + sym + "(ptr" + operandSpace(dst) + dst + ",ptr" + operandSpace(src) + src
+                + ",i64" + operandSpace(len64) + len64 + ")")
+        },
+    }
+
 pub def emitLlvmMemcpy(fctx: FnEmitCtx, dst: String, src: String, len64: String): Void =
-    emitLine(fctx, "call void @llvm.memcpy.p0.p0.i64(ptr " + dst + ", ptr " + src + ", i64 " + len64 + ", i1 false)")
+    emitCopy(fctx, dst, src, len64, false)
 
 pub def emitLlvmMemmove(fctx: FnEmitCtx, dst: String, src: String, len64: String): Void =
     emitLine(fctx, "call void @llvm.memmove.p0.p0.i64(ptr " + dst + ", ptr " + src + ", i64 " + len64 + ", i1 false)")
@@ -2524,8 +2578,28 @@ pub def isWrapperExportedSidraFn(mctx: ModEmitCtx, fnName: String): Bool =
 pub def isExportedSidraFn(mctx: ModEmitCtx, fnName: String): Bool =
     mapContains(mctx.mcCExportFns, fnName) || isWrapperExportedSidraFn(mctx, fnName)
 
+// All compact names are raw, local to a single LLVM module, and use
+// the same reservation set as synthetic helpers and C entry trampolines.
+def reserveShortName(mctx: ModEmitCtx, implementation: Bool): String = {
+    // Keep candidates for function deduplication and local data/templates
+    // in disjoint initial ranges. Both skip the module's reserved names.
+    let base = if (implementation) ordinalFrom("", mapLen(mctx.mcShortNames), 65, 13)
+        else ordinalFrom("", mapLen(mctx.mcSynthSet), 78, 13);
+    let raw = availableSynthName(mctx, base);
+    mapInsert(mctx.mcSynthSet, raw, true);
+    raw
+}
+
 pub def sidraImplRawSym(mctx: ModEmitCtx, fnName: String): String =
-    sidraImplRawSymWithReserved(mctx.mcReservedExtSyms, fnName)
+    if (!mctx.mcCompact || isExportedSidraFn(mctx, fnName)) sidraImplRawSymWithReserved(mctx.mcReservedExtSyms, fnName)
+    else match mapGet(mctx.mcShortNames, fnName) {
+        Some(sym) -> sym,
+        None -> {
+            let sym = reserveShortName(mctx, true);
+            mapInsert(mctx.mcShortNames, fnName, sym);
+            sym
+        },
+    }
 
 pub def collidesWithSidraImplSym(mctx: ModEmitCtx, cand: String): Bool =
     if (strStartsWith(cand, "__sdr_fn_")) {
@@ -2597,6 +2671,9 @@ def availableSynthName(mctx: ModEmitCtx, base: String): String = {
     }
 }
 
+pub def argumentReg(mctx: ModEmitCtx, i: Int): String =
+    (if (mctx.mcCompact) "%a" else "%arg") + intToStr(i)
+
 def emitFastClosureThunk(mctx: ModEmitCtx, fd: FunDef, thunkRaw: String): Void = {
     let funTy = schemeBody(fd.fnScm);
     let retSidraTy = match funTy {
@@ -2609,7 +2686,7 @@ def emitFastClosureThunk(mctx: ModEmitCtx, fd: FunDef, thunkRaw: String): Void =
     let callArgValsRev = cell Nil;
     eachListIndexed(fd.fnParams, (i: Int, vd: VarDecl) -> {
         let pLlvmTy = getValLlvmType(schemeBody(vd.vscm));
-        let argReg = "%arg" + intToStr(i);
+        let argReg = argumentReg(mctx, i);
         paramSigPartsRev <- Cons(pLlvmTy + " " + argReg, @paramSigPartsRev);
         callArgTysRev <- Cons(pLlvmTy, @callArgTysRev);
         callArgValsRev <- Cons(argReg, @callArgValsRev)
@@ -2966,8 +3043,8 @@ def isRawPtrOrHandleType(ty: Type): Bool = match ty {
 }
 
 // Only a completed root query is independent of the recursion path and
-// depth budget. Cache plain TyCon names within this module. Generic types
-// and function types have no such key and go through the original queries.
+// depth budget. Plain pointer names suffice for TyCon. Applied types
+// also require an exact structural check. Never memoize recursive visits.
 def renderTypeAttrs(mctx: ModEmitCtx, ty: Type, llvmTy: String, param: Bool): String = {
     let attrsRev = cell Nil;
     if (isSidraNoUndefType(ty)) attrsRev <- Cons("noundef", @attrsRev);
@@ -3003,6 +3080,19 @@ def formattedType(mctx: ModEmitCtx, ty: Type, llvmTy: String, param: Bool): Stri
                     let s = renderTypeAttrs(mctx, ty, llvmTy, param);
                     mapInsert(cache, name, s);
                     s
+                },
+            }
+        },
+        TyComp(_, _) if (llvmTy == "ptr" && !typeHasTyVar(ty)) -> {
+            // The spelling is only an index. Check the entire concrete type
+            // before reuse, including function arguments and effects.
+            let key = (if (param) "p:" else "r:") + typeToString(ty);
+            match mapGet(mctx.mcAppAttrs, key) {
+                Some((other, text)) if (typesEqual(ty, other)) -> text,
+                _ -> {
+                    let text = renderTypeAttrs(mctx, ty, llvmTy, param);
+                    mapInsert(mctx.mcAppAttrs, key, (ty, text));
+                    text
                 },
             }
         },
@@ -3567,6 +3657,7 @@ def buildFnEmitCtx(
     curLocId: Int,
     curSpan: Span,
     names: LocalNames,
+    compact: Option ModEmitCtx,
     structTypes: Option StructTypePool,
     verifiedSafe: Bool
 ): FnEmitCtx = {
@@ -3582,6 +3673,7 @@ def buildFnEmitCtx(
         fcContainerPlan: cell None,
         fcRegCnt: cell 0,
         fcNames: names,
+        fcCompact: compact,
         fcAllocas: bytesNew(),
         fcBlocks: blks,
         fcCurBlk: cell 0,
@@ -3615,7 +3707,7 @@ def buildFnEmitCtx(
 }
 
 pub def newFnEmitCtx(fnName: String): FnEmitCtx =
-    buildFnEmitCtx(fnName, None, false, -1, 0, -1, 1, -1, emptySpan(), newLocalNames(), None, false)
+    buildFnEmitCtx(fnName, None, false, -1, 0, -1, 1, -1, emptySpan(), newLocalNames(), None, None, false)
 
 def dbgGetOrCreatePrologueLoc(mctx: ModEmitCtx, scopeId: Int): Int = {
     let key = intToStr(scopeId) + ":0:0";
@@ -3633,21 +3725,23 @@ def dbgGetOrCreatePrologueLoc(mctx: ModEmitCtx, scopeId: Int): Int = {
 pub def newFnEmitCtxDebug(mctx: ModEmitCtx, fnName: String, displayName: String, linkageName: String, sp: Span): FnEmitCtx = {
     let scopes = mapGet(mctx.mcEscape.escFnScopedAllocs, fnName);
     let verifiedSafe = mapContains(mctx.mcOpts.coVerifiedSafeFns, fnName);
-    if (!mctx.mcDebug) buildFnEmitCtx(fnName, scopes, false, -1, 0, -1, 1, -1, emptySpan(), mctx.mcNames, Some(mctx.mcStructTypes), verifiedSafe)
+    if (!mctx.mcDebug) buildFnEmitCtx(fnName, scopes, false, -1, 0, -1, 1, -1, emptySpan(), mctx.mcNames, if (mctx.mcCompact) Some(mctx) else None, Some(mctx.mcStructTypes), verifiedSafe)
     else {
         let (spId, diFileId, defLine) = dbgCreateSubprogram(mctx, displayName, linkageName, sp);
         let prologueLoc = dbgGetOrCreatePrologueLoc(mctx, spId);
-        buildFnEmitCtx(fnName, scopes, true, spId, sp.fileId, diFileId, defLine, prologueLoc, sp, mctx.mcNames, Some(mctx.mcStructTypes), verifiedSafe)
+        buildFnEmitCtx(fnName, scopes, true, spId, sp.fileId, diFileId, defLine, prologueLoc, sp, mctx.mcNames, None, Some(mctx.mcStructTypes), verifiedSafe)
     }
 }
 
 // Start with a letter so no ordinal can turn into an LLVM numeric slot.
-def ordinalName(prefix: String, i: Int): String = {
+def ordinalName(prefix: String, i: Int): String = ordinalFrom(prefix, i, 65, 26)
+
+def ordinalFrom(prefix: String, i: Int, first: Int, radix: Int): String = {
     let b = bytesNew();
     bytesPushStr(b, prefix);
-    bytesPushByte(b, 65 + i % 26);
+    bytesPushByte(b, first + i % radix);
     // Bijective base 62 after the initial letter. No leading zero aliases.
-    let n = cell (i / 26);
+    let n = cell (i / radix);
     while (@n > 0) {
         let d = @n - 1;
         bytesPushByte(b, strByteAt("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", d % 62));
@@ -3660,10 +3754,20 @@ def ordinalName(prefix: String, i: Int): String = {
 // temporaries and _[A-Z] for blocks. Arguments and named labels start with
 // lowercase letters or __. Numeric LLVM slots would depend on print order
 // (entry allocas and forward branches are built out of order).
+// Lowercase block initials exclude a (arguments) and t (types). A
+// nonempty suffix starts uppercase, disjoint from entry, fvs and sat.env.
+def compactBlockName(idx: Int): String = {
+    let letters = "bcdefghijklmnopqrsuvwxyz";
+    let pos = idx % strLen(letters);
+    let first = strSlice(letters, pos, pos + 1);
+    let high = idx / strLen(letters);
+    if (high == 0) first else ordinalName(first, high - 1)
+}
+
 def localName(pool: Vec String, prefix: String, idx: Int): String = {
     while (vecLen(pool) <= idx) {
         let i = vecLen(pool);
-        vecPush(pool, ordinalName(prefix, i))
+        vecPush(pool, if (prefix == "") compactBlockName(i) else ordinalName(prefix, i))
     };
     vecGetOr(pool, idx, "")
 }
@@ -3680,8 +3784,11 @@ def freshReg(fctx: FnEmitCtx): String
 
 def appendBlockImpl(fctx: FnEmitCtx, prefix: String, named: Bool): Int = {
     let idx = vecLen(fctx.fcBlocks);
-    let lbl = if (named || fctx.fcDebug) prefix + "." + intToStr(idx)
-        else localName(fctx.fcNames.blocks, "_", idx - 1);
+    let lbl = match fctx.fcCompact {
+        Some(_) -> localName(fctx.fcNames.blocks, "", idx - 1),
+        None -> if (named || fctx.fcDebug) prefix + "." + intToStr(idx)
+            else localName(fctx.fcNames.blocks, "_", idx - 1),
+    };
     vecPush(fctx.fcBlocks, BasicBlockBuf { bbLabel: lbl, bbInstrs: bytesNew(), bbTerm: cell false });
     idx
 }
@@ -3839,17 +3946,37 @@ pub def emitBr(fctx: FnEmitCtx, targetBlk: Int): Void =
 
 pub def emitCondBrProf(fctx: FnEmitCtx, condVal: String, thenBlk: Int, elseBlk: Int, profRef: String): Void = {
     let profSuffix = if (strLen(profRef) > 0) ",!prof " + profRef else "";
-    emitTermLine(fctx, "br i1 " + condVal + ",label%" + blockLabel(fctx, thenBlk) + ",label%" + blockLabel(fctx, elseBlk) + profSuffix)
+    let space = match fctx.fcCompact { Some(_) -> operandSpace(condVal), None -> " " };
+    emitTermLine(fctx, "br i1" + space + condVal + ",label%" + blockLabel(fctx, thenBlk) + ",label%" + blockLabel(fctx, elseBlk) + profSuffix)
 }
 
 pub def emitCondBr(fctx: FnEmitCtx, condVal: String, thenBlk: Int, elseBlk: Int): Void =
     emitCondBrProf(fctx, condVal, thenBlk, elseBlk, "")
 
+// Share the common payload/header step. Arbitrary member and byte
+// offsets must not produce a family of helpers proportional to record width.
+def addressOperand(fctx: FnEmitCtx, tyRef: String, base: String, indices: String, shared: Bool): String =
+    match fctx.fcCompact {
+        Some(m) if (shared) -> {
+            let key = "addr:" + tyRef + indices;
+            let sym = match mapGet(m.mcInlineHelpers, key) {
+                Some(s) -> s,
+                None -> defineInlineHelper(m, key, "", "ptr", "ptr %p", h -> {
+                    let ptr = addressOperand(h, tyRef, "%p", indices, false);
+                    emitTermLine(h, "ret ptr " + ptr)
+                }),
+            };
+            emitAssign(fctx, "call ptr" + sym + "(ptr" + operandSpace(base) + base + ")")
+        },
+        _ -> emitAssign(fctx, "getelementptr inbounds" + operandSpace(tyRef) + tyRef
+            + ",ptr" + operandSpace(base) + base + indices),
+    }
+
 pub def emitStructFieldPtr(fctx: FnEmitCtx, structTy: String, basePtr: String, fieldIdx: Int): String =
     if (fieldIdx == 0) basePtr
     else {
         let tyRef = internLlvmStructTypeMin(fctx, structTy, 8);
-        emitAssign(fctx, "getelementptr inbounds" + operandSpace(tyRef) + tyRef + ",ptr" + operandSpace(basePtr) + basePtr + ",i32 0,i32 " + intToStr(fieldIdx))
+        addressOperand(fctx, tyRef, basePtr, ",i32 0,i32 " + intToStr(fieldIdx), fieldIdx == 1)
     }
 
 pub def emitLifetimeStart(fctx: FnEmitCtx, sizeBytes: Int, ptrReg: String): Void =
@@ -3873,7 +4000,7 @@ pub def emitGep(fctx: FnEmitCtx, elemTy: String, basePtr: String, idx64Val: Stri
     if (idx64Val == "0") basePtr
     else {
         let tyRef = internLlvmStructTypeMin(fctx, elemTy, 8);
-        emitAssign(fctx, "getelementptr inbounds" + operandSpace(tyRef) + tyRef + ",ptr" + operandSpace(basePtr) + basePtr + ",i64" + operandSpace(idx64Val) + idx64Val)
+        addressOperand(fctx, tyRef, basePtr, ",i64" + operandSpace(idx64Val) + idx64Val, elemTy == "i8" && idx64Val == "8")
     }
 
 pub def getOrCreateMatchFailBlk(fctx: FnEmitCtx): Int = {
@@ -3900,9 +4027,25 @@ def formatLoadStoreMetaSuffix(invGroup: Bool, tbaaRef: String, rangeRef: String)
     + (if (strLen(rangeRef) > 0) ",!range " + rangeRef else "")
 
 def emitLoadOperand(fctx: FnEmitCtx, llvmTy: String, ptrVal: String, invGroup: Bool, tbaaRef: String, rangeRef: String): String = {
-    let alignPart = if (isLlvmVectorType(llvmTy)) ",align " + intToStr(@gActivePtrSize) else "";
-    emitAssign(fctx, "load " + operandType(fctx, llvmTy) + ",ptr" + operandSpace(ptrVal) + ptrVal
-        + alignPart + formatLoadStoreMetaSuffix(invGroup, tbaaRef, rangeRef))
+    let suffix = formatLoadStoreMetaSuffix(invGroup, tbaaRef, rangeRef);
+    let ty = operandType(fctx, llvmTy);
+    match fctx.fcCompact {
+        Some(m) if (strLen(suffix) > 0) -> {
+            let key = "read:" + ty + suffix;
+            let sym = match mapGet(m.mcInlineHelpers, key) {
+                Some(s) -> s,
+                None -> defineInlineHelper(m, key, "", ty, "ptr %p", h -> {
+                    let value = emitLoadOperand(h, llvmTy, "%p", invGroup, tbaaRef, rangeRef);
+                    emitTermLine(h, "ret " + ty + " " + value)
+                }),
+            };
+            emitAssign(fctx, "call " + ty + sym + "(ptr" + operandSpace(ptrVal) + ptrVal + ")")
+        },
+        _ -> {
+            let alignPart = if (isLlvmVectorType(llvmTy)) ",align " + intToStr(@gActivePtrSize) else "";
+            emitAssign(fctx, "load " + ty + ",ptr" + operandSpace(ptrVal) + ptrVal + alignPart + suffix)
+        },
+    }
 }
 
 pub def emitLoadMeta(fctx: FnEmitCtx, llvmTy: String, ptrVal: String, tbaaRef: String, rangeRef: String): String =
@@ -3915,10 +4058,31 @@ pub def emitInvariantLoadMeta(fctx: FnEmitCtx, llvmTy: String, ptrVal: String, t
     emitLoadOperand(fctx, llvmTy, ptrVal, true, tbaaRef, rangeRef)
 
 def emitStoreOperand(fctx: FnEmitCtx, llvmTy: String, val: String, ptrVal: String, invGroup: Bool, tbaaRef: String): Void = {
-    let normVal = if (llvmTy == "ptr" && val == "0") "null" else val;
-    let alignPart = if (isLlvmVectorType(llvmTy)) ",align " + intToStr(@gActivePtrSize) else "";
-    emitLine(fctx, "store " + operandType(fctx, llvmTy) + operandSpace(normVal) + normVal
-        + ",ptr" + operandSpace(ptrVal) + ptrVal + alignPart + formatLoadStoreMetaSuffix(invGroup, tbaaRef, ""))
+    let v = if (llvmTy == "ptr" && val == "0") "null" else val;
+    let ty = operandType(fctx, llvmTy);
+    let suffix = formatLoadStoreMetaSuffix(invGroup, tbaaRef, "");
+    match fctx.fcCompact {
+        Some(m) if (strLen(suffix) > 0) -> {
+            let fixed = v == "true" || v == "false" || v == "null" || v == "zeroinitializer" || v == "0";
+            let key = "write:" + ty + suffix + ":" + (if (fixed) v else "");
+            let sym = match mapGet(m.mcInlineHelpers, key) {
+                Some(s) -> s,
+                None -> {
+                    let params = if (fixed) "ptr %p" else "ptr %p," + ty + " %v";
+                    defineInlineHelper(m, key, "", "void", params, h -> {
+                        emitStoreOperand(h, llvmTy, if (fixed) v else "%v", "%p", invGroup, tbaaRef);
+                        emitTermLine(h, "ret void")
+                    })
+                },
+            };
+            let arg = if (fixed) "" else "," + ty + operandSpace(v) + v;
+            emitLine(fctx, "call void" + sym + "(ptr" + operandSpace(ptrVal) + ptrVal + arg + ")")
+        },
+        _ -> {
+            let alignPart = if (isLlvmVectorType(llvmTy)) ",align " + intToStr(@gActivePtrSize) else "";
+            emitLine(fctx, "store " + ty + operandSpace(v) + v + ",ptr" + operandSpace(ptrVal) + ptrVal + alignPart + suffix)
+        },
+    }
 }
 
 pub def emitStoreMeta(fctx: FnEmitCtx, llvmTy: String, val: String, ptrVal: String, tbaaRef: String): Void =
@@ -4072,7 +4236,7 @@ pub def emitGlobalStringConst(mctx: ModEmitCtx, s: String): String =
         None -> {
             let id = @mctx.mcStrCnt;
             mctx.mcStrCnt <- id + 1;
-            let sym = "@.str." + intToStr(id);
+            let sym = if (mctx.mcCompact) llvmSym(reserveShortName(mctx, false)) else "@.str." + intToStr(id);
             let slen = strLen(s);
             let byteLen = slen + 1;
             let arrTy = "[" + intToStr(byteLen) + " x i8]";
@@ -4203,18 +4367,21 @@ pub def genLit(mctx: ModEmitCtx, lit: Lit): String = match lit {
 def shareMemoryOps(mctx: ModEmitCtx): Bool =
     !mctx.mcIsLayoutOnly && !mctx.mcDebug && !isFreestandingMode()
 
-def defineInlineHelper(
+pub def defineInlineHelper(
     mctx: ModEmitCtx, key: String, name: String, result: String, params: String, body: FnEmitCtx -> Void
 ): String = {
-    let raw = availableSynthName(mctx, name);
-    mapInsert(mctx.mcSynthSet, raw, true);
+    let raw = if (mctx.mcCompact) reserveShortName(mctx, false) else {
+        let unused = availableSynthName(mctx, name);
+        mapInsert(mctx.mcSynthSet, unused, true);
+        unused
+    };
     let sym = llvmSym(raw);
     mapInsert(mctx.mcInlineHelpers, key, sym);
     let h = newFnEmitCtx(raw);
     body(h);
-    flushFunctionToBuf(mctx.mcSynthFns,
-        "define internal " + result + " " + sym + "(" + params + ") alwaysinline nounwind"
-        + formatX64SimdAttr(mctx), h);
+    let header = if (mctx.mcCompact) "define internal " + result + sym + "(" + params + ") #0"
+        else "define internal " + result + " " + sym + "(" + params + ") alwaysinline nounwind" + formatX64SimdAttr(mctx);
+    flushFunctionToBuf(mctx.mcSynthFns, header, h);
     sym
 }
 
@@ -4260,7 +4427,7 @@ def fieldHelper(
             // Never base this decision on the order of callers.
             Some(sym) -> Some(sym),
             None -> {
-                let name = ordinalName(".f", mapLen(mctx.mcSynthSet));
+                let name = if (mctx.mcCompact) "" else ordinalName(".f", mapLen(mctx.mcSynthSet));
                 let params = if (store) "ptr %p," + ty + " %v" else "ptr %p";
                 Some(defineInlineHelper(mctx, key, name, if (store) "void" else ty, params, h -> {
                     let ptr = payloadMemberPtr(h, "%p", base.outer, fields, index);
@@ -5610,8 +5777,7 @@ def copyConcatParts(mctx: ModEmitCtx, fctx: FnEmitCtx, parts: List EvalConcatPar
         Cons(EvalLit { ecPtr: sym, ecLen: slen }, rest) ->
             if (slen > 0) {
                 let dstPtr = emitGep(fctx, "i8", basePtr, intToStr(constOff));
-                let srcPtr = "getelementptr inbounds (i8, ptr " + sym + ", i64 8)";
-                emitLlvmMemcpy(fctx, dstPtr, srcPtr, intToStr(slen));
+                emitCopy(fctx, dstPtr, sym, intToStr(slen), true);
                 copyConcatParts(mctx, fctx, rest, basePtr, constOff + slen)
             } else copyConcatParts(mctx, fctx, rest, basePtr, constOff),
         Cons(EvalDyn { ecPtr: ptrVal, ecLen: lenReg }, rest) -> {

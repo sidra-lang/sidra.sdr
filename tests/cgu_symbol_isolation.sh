@@ -660,4 +660,122 @@ assert any("store ptr" in s and "!invariant.group" not in s for s in right)
 assert not set(left).intersection(right), "different recursive layouts reused a field helper"
 PY
 
+# Compact single-module IR: cross the large-unit threshold with exported
+# C entry points. A, B and A$0 also exercise exact synthetic-name reservation.
+LARGE="$TMP_DIR/large"
+mkdir -p "$LARGE/src"
+cat > "$LARGE/sidra.toml" <<'TOML'
+name = "large_ir"
+version = "0.1.0"
+entry = "src/main.sdr"
+TOML
+cat > "$LARGE/src/trees.sdr" <<'SDR'
+data Tree { Tip(String), Fork(Tree, Tree) }
+def sum(t: Tree): Int = match t {
+    Tip(s) -> strLen(s),
+    Fork(l, r) -> sum(l) + sum(r),
+}
+pub def run(n: Int): Int = {
+    let s = "raw @A, %arg0 ; { ptr, i64 }";
+    let root = cell (Fork(Tip(s), Tip("AB")));
+    root <- Fork(@root, Tip("x"));
+    let a = arrayNew(3, "XY");
+    let pair = (n, sum(@root), arrayGet(a, 1));
+    let (x, y, z) = pair;
+    x + y + strLen(z)
+}
+SDR
+cat > "$LARGE/src/main.sdr" <<'SDR'
+use trees.run
+use std.str.intToStr
+pub extern "A" def cEntry(x: Int): Int = run(x)
+pub extern "A$0" def cAlt(x: Int): Int = x + 2
+pub extern "B" def cOther(x: Int): Int = x + 3
+def main(): Void = printLn(intToStr(cEntry(7) + cAlt(2) + cOther(1)))
+SDR
+"$PYTHON" - "$LARGE/src/main.sdr" <<'PY'
+import sys
+with open(sys.argv[1], 'a') as f:
+    for i in range(805):
+        print(f'pub extern "keep{i}" def keep{i}(x: Int): Int = x + {i}', file=f)
+PY
+(
+    cd "$LARGE"
+    for j in 1 4; do
+        SIDRA_JOBS="$j" "$ABS_SIDRA_BIN" build --gc-verify -O2 --no-cache -e -o "compact$j.ll"
+        verify_ir "compact$j.ll"
+    done
+    cmp compact1.ll compact4.ll
+    for j in 1 4; do
+        stats="$(SIDRA_JOBS="$j" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_BIN" build --gc-verify --runtime "$SIDRA_RUNTIME" -O2 --no-cache -o "multi$j$EXE_EXT" 2>&1)"
+        printf '%s\n' "$stats" | grep -Eq 'cgu_total=([2-9]|[1-9][0-9]+) ' || { echo "$stats" >&2; exit 1; }
+        test "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "./multi$j$EXE_EXT")" = 48
+    done
+    "$ABS_SIDRA_BIN" build --no-cache -g -e -o debug.ll
+    verify_ir debug.ll
+    "$PYTHON" - <<'PY'
+import re
+ir = open("compact1.ll", encoding="utf-8").read()
+dbg = open("debug.ll", encoding="utf-8").read()
+for text in [ir, dbg]:
+    for name in ['A', '"A$0"', 'B', 'keep804']:
+        assert re.search(r'^define i64 @' + re.escape(name) + r'\(i64 ', text, re.M), name
+    assert 'raw @A, %arg0 ; { ptr, i64 }' in text
+assert 'attributes #0 = { alwaysinline nounwind' in ir
+assert 'attributes #0' not in dbg and '!DISubprogram' in dbg
+assert '@__sdr_fn_trees.sum(' in dbg and '@__sdr_fn_trees.sum(' not in ir
+assert re.search(r'^define internal .* #0 \{',ir,re.M)
+PY
+    if [ -n "$OPT_BIN" ]; then
+        "$OPT_BIN" -passes=always-inline,verify -S compact1.ll -o expanded.ll
+        if grep -q 'alwaysinline' expanded.ll; then
+            echo "FAIL [compact_inline]: templates survived LLVM always-inline" >&2
+            exit 1
+        fi
+    fi
+    link_ir -O2 compact1.ll "compact$EXE_EXT"
+    test "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "./compact$EXE_EXT")" = 48
+)
+echo "PASS [compact_ir]: private names, protected C exports, debug, jobs and forced inlining"
+PASS=$((PASS + 1))
+
+# CLI --export has a different wrapper from pub extern. Cross the exact
+# compact-mode boundary and call the exported function from a C host.
+CLI_DIR="$TMP_DIR/cli_boundary"
+mkdir -p "$CLI_DIR/src"
+cat > "$CLI_DIR/sidra.toml" <<'TOML'
+name = "cli_boundary"
+entry = "src/main.sdr"
+TOML
+(
+    cd "$CLI_DIR"
+    for total in 799 800; do
+        "$PYTHON" - "$total" <<'PY'
+import sys
+with open("src/main.sdr", "w") as out:
+    print("pub def combine(x: Int, y: Int): Int = x * 10 + y", file=out)
+    for i in range(int(sys.argv[1]) - 1):
+        print(f'pub extern "keep{i}" def keep{i}(x: Int): Int = x + {i}', file=out)
+PY
+        "$ABS_SIDRA_BIN" build --no-main --export combine -O2 --no-cache -e -o "$total.ll"
+        verify_ir "$total.ll"
+    done
+    grep -Fq 'define i64 @combine(i64 %arg0, i64 %arg1, ptr %fvs)' 799.ll
+    grep -Fq 'define i64 @combine(i64 %a0, i64 %a1, ptr %fvs)' 800.ll
+    "$ABS_SIDRA_BIN" build --no-main --export combine -O2 --no-cache --runtime "$SIDRA_RUNTIME" -o libcombine.a
+    cat > host.c <<'EOF'
+#include <stdint.h>
+extern void __sidra_init(void);
+extern int64_t combine(int64_t x, int64_t y, void *fvs);
+int main(void) {
+    __sidra_init();
+    return combine(4, 2, 0) == 42 ? 0 : 1;
+}
+EOF
+    "$CC" $HOST_CC_TARGET -O2 $HOST_CC_PTHREAD host.c libcombine.a "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "host$EXE_EXT"
+    "./host$EXE_EXT"
+)
+echo "PASS [cli_export_boundary]: argument forwarding at 799 and 800 functions"
+PASS=$((PASS + 1))
+
 echo "All $PASS CGU symbol isolation tests passed!"
