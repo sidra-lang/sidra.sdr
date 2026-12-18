@@ -123,7 +123,7 @@ assert len(map_allocs) <= 1, f"expected <=1 host alloc in flattened mapNew, got 
 
 # Write barrier for pointer field store in bumpCustomRec
 bump_ir = get_fn("bumpCustomRec")
-assert "gc_write_barrier_slot" in bump_ir or "gc_write_barrier" in bump_ir, f"expected write barrier on inline Cell String store in bumpCustomRec:\n{bump_ir}"
+assert "call void @.wb" in bump_ir, f"expected write barrier on inline Cell String store in bumpCustomRec:\n{bump_ir}"
 
 print("OK: P7.8 IR layout, single-alloc flattening, anti-invariant.group, and write-barrier verified")
 PYEOF

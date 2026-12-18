@@ -1739,6 +1739,7 @@ pub data ModEmitCtx {
     mcRtSyms: Map String RtSymKind,
     mcSynthFns: Bytes,
     mcSynthSet: Map String Bool,
+    mcInlineHelpers: Map String (Option String),
     mcGlobalSlots: Map String VarSlot,
     mcBakedGlobals: Map String Bool,
     mcFns: Map String FunDef,
@@ -2582,8 +2583,7 @@ def isSynthNameCollision(mctx: ModEmitCtx, cand: String): Bool =
     || mapContains(mctx.mcSatSyms, cand)
     || mapContains(mctx.mcRtSyms, cand)
 
-def allocSynthClsThunkName(mctx: ModEmitCtx, entryName: String): String = {
-    let base = entryName + "$cls";
+def availableSynthName(mctx: ModEmitCtx, base: String): String = {
     if (!isSynthNameCollision(mctx, base)) base
     else {
         let idx = cell 0;
@@ -2645,7 +2645,7 @@ pub def sidraClosureEntrySym(mctx: ModEmitCtx, entryName: String): String =
             match mapGet(mctx.mcConstPool, key) {
                 Some(thunkRaw) -> llvmSym(thunkRaw),
                 None -> {
-                    let thunkRaw = allocSynthClsThunkName(mctx, entryName);
+                    let thunkRaw = availableSynthName(mctx, entryName + "$cls");
                     mapInsert(mctx.mcSynthSet, thunkRaw, true);
                     mapInsert(mctx.mcConstPool, key, thunkRaw);
                     emitFastClosureThunk(mctx, fd, thunkRaw);
@@ -4197,6 +4197,116 @@ pub def genLit(mctx: ModEmitCtx, lit: Lit): String = match lit {
 // GC Safepoint Poll & Concurrency Helpers (`box`, `unbox`, Trampolines)
 // ============================================================================
 
+// A module owns both the helper symbol and the type / metadata IDs in
+// its body. Never share either table across CGUs. No IR scanning or second
+// implementation of the memory layout is needed.
+def shareMemoryOps(mctx: ModEmitCtx): Bool =
+    !mctx.mcIsLayoutOnly && !mctx.mcDebug && !isFreestandingMode()
+
+def defineInlineHelper(
+    mctx: ModEmitCtx, key: String, name: String, result: String, params: String, body: FnEmitCtx -> Void
+): String = {
+    let raw = availableSynthName(mctx, name);
+    mapInsert(mctx.mcSynthSet, raw, true);
+    let sym = llvmSym(raw);
+    mapInsert(mctx.mcInlineHelpers, key, Some(sym));
+    let h = newFnEmitCtx(raw);
+    body(h);
+    flushFunctionToBuf(mctx.mcSynthFns,
+        "define internal " + result + " " + sym + "(" + params + ") alwaysinline nounwind"
+        + formatX64SimdAttr(mctx), h);
+    sym
+}
+
+def gcHelper(mctx: ModEmitCtx, name: String, params: String, body: FnEmitCtx -> Void): String =
+    match mapGet(mctx.mcInlineHelpers, name) {
+        Some(Some(sym)) -> sym,
+        _ -> defineInlineHelper(mctx, name, name, "void", params, body),
+    }
+
+// A tagged object needs one GEP to its payload before the member GEP.
+// For tagless objects and callers already holding the payload, start there.
+// Keep the original shared payload address in debug and layout-only modes.
+pub data PayloadBase { address: String, outer: String, fields: String }
+
+pub def payloadBase(mctx: ModEmitCtx, fctx: FnEmitCtx, ptr: String, outer: String, fields: String): PayloadBase =
+    if (outer == "") PayloadBase { address: ptr, outer: "", fields: fields }
+    else if (shareMemoryOps(mctx)) {
+        PayloadBase { address: ptr, outer: internLlvmStructTypeMin(fctx, outer, 8), fields: fields }
+    } else {
+        PayloadBase { address: emitStructFieldPtr(fctx, outer, ptr, 1), outer: "", fields: fields }
+    }
+
+def payloadMemberPtr(fctx: FnEmitCtx, ptr: String, outer: String, fields: String, index: Int): String = {
+    let base = if (outer == "") ptr else emitStructFieldPtr(fctx, outer, ptr, 1);
+    emitStructFieldPtr(fctx, fields, base, index)
+}
+
+// Only ordinary payload accesses participate. Inline cells, atomic updates,
+// tag loads with range metadata and address-taken slots keep their own paths.
+// The key includes both GEP source types (if used), the member, exact LLVM
+// value type and scan class. These are LLVM type spellings, never user names.
+def fieldHelper(
+    mctx: ModEmitCtx, fctx: FnEmitCtx, store: Bool, base: PayloadBase, index: Int, ty: String, scalar: Bool
+): Option String =
+    if (!shareMemoryOps(mctx) || (index == 0 && base.outer == "")) None
+    else {
+        let fields = if (index == 0) "" else internLlvmStructTypeMin(fctx, base.fields, 8);
+        let key = (if (store) "store:" else "load:") + base.outer + ":" + fields + ":" + intToStr(index)
+            + (if (scalar) ":scalar:" else ":ptr:") + ty;
+        match mapGet(mctx.mcInlineHelpers, key) {
+            // Keep a one-off access direct. Only materialize a definition on reuse.
+            None -> { mapInsert(mctx.mcInlineHelpers, key, None); None },
+            Some(Some(sym)) -> Some(sym),
+            Some(None) -> {
+                let name = ordinalName(".f", mapLen(mctx.mcSynthSet));
+                let params = if (store) "ptr %p," + ty + " %v" else "ptr %p";
+                Some(defineInlineHelper(mctx, key, name, if (store) "void" else ty, params, h -> {
+                    let ptr = payloadMemberPtr(h, "%p", base.outer, fields, index);
+                    let tag = tbaaAdtField(mctx, scalar);
+                    if (store) {
+                        emitStoreOperand(h, ty, "%v", ptr, scalar, tag);
+                        emitTermLine(h, "ret void")
+                    } else {
+                        let value = emitLoadOperand(h, ty, ptr, scalar, tag, "");
+                        emitTermLine(h, "ret " + ty + " " + value)
+                    }
+                }))
+            },
+        }
+    }
+
+pub def emitPayloadLoad(mctx: ModEmitCtx, fctx: FnEmitCtx, base: PayloadBase, index: Int, field: Type): String = {
+    let ty = getValLlvmType(field);
+    let scalar = isNoscanElemType(field);
+    match fieldHelper(mctx, fctx, false, base, index, ty, scalar) {
+        None -> {
+            let ptr = payloadMemberPtr(fctx, base.address, base.outer, base.fields, index);
+            emitLoadOperand(fctx, ty, ptr, scalar, tbaaAdtField(mctx, scalar), "")
+        },
+        Some(sym) -> emitAssign(fctx, "call " + operandType(fctx, ty) + sym
+            + "(ptr" + operandSpace(base.address) + base.address + ")"),
+    }
+}
+
+pub def emitPayloadStore(
+    mctx: ModEmitCtx, fctx: FnEmitCtx, base: PayloadBase, index: Int, field: Type, val: String
+): Void = {
+    let ty = getValLlvmType(field);
+    let scalar = isNoscanElemType(field);
+    match fieldHelper(mctx, fctx, true, base, index, ty, scalar) {
+        None -> {
+            let ptr = payloadMemberPtr(fctx, base.address, base.outer, base.fields, index);
+            emitStoreOperand(fctx, ty, val, ptr, scalar, tbaaAdtField(mctx, scalar))
+        },
+        Some(sym) -> {
+            let v = if (ty == "ptr" && val == "0") "null" else val;
+            emitLine(fctx, "call void" + sym + "(ptr" + operandSpace(base.address) + base.address + ","
+                + operandType(fctx, ty) + operandSpace(v) + v + ")")
+        },
+    }
+}
+
 def emitInlineWriteBarrierCall(mctx: ModEmitCtx, fctx: FnEmitCtx, containerPtr: String, callInstr: String): Void = {
     let hdrPtr = emitAssign(fctx, "getelementptr i8, ptr " + containerPtr + ", i64 -" + intToStr(allocHeaderBytes()));
     let hdrVal = emitAssign(fctx, "load atomic i64, ptr " + hdrPtr + " monotonic, align 8, !tbaa " + tbaaGcFlag(mctx));
@@ -4211,17 +4321,46 @@ def emitInlineWriteBarrierCall(mctx: ModEmitCtx, fctx: FnEmitCtx, containerPtr: 
     setInsertBlock(fctx, doneBlk)
 }
 
-pub def emitInlineWriteBarrier(mctx: ModEmitCtx, fctx: FnEmitCtx, containerPtr: String): Void =
+def emitBarrierBody(mctx: ModEmitCtx, fctx: FnEmitCtx, base: String, slotArgs: String): Void = {
+    let target = if (slotArgs == "") "gc_write_barrier" else "gc_write_barrier_slot";
+    emitInlineWriteBarrierCall(mctx, fctx, base, "call void " + gcCallee(target) + "(ptr " + base + slotArgs + ")")
+}
+
+def emitBarrier(mctx: ModEmitCtx, fctx: FnEmitCtx, base: String, slotArgs: String): Void =
     if (!isFreestandingMode()) {
-        emitInlineWriteBarrierCall(mctx, fctx, containerPtr, "call void " + gcCallee("gc_write_barrier") + "(ptr " + containerPtr + ")")
+        if (!shareMemoryOps(mctx)) emitBarrierBody(mctx, fctx, base, slotArgs)
+        else {
+            let slot = slotArgs != "";
+            let name = if (slot) ".wbs" else ".wb";
+            let params = if (slot) "ptr %p,ptr %s,i64 %n" else "ptr %p";
+            let sym = gcHelper(mctx, name, params, h -> {
+                emitBarrierBody(mctx, h, "%p", if (slot) ", ptr %s, i64 %n" else "");
+                emitTermLine(h, "ret void")
+            });
+            emitLine(fctx, "call void " + sym + "(ptr " + base + slotArgs + ")")
+        }
     }
+
+pub def emitInlineWriteBarrier(mctx: ModEmitCtx, fctx: FnEmitCtx, containerPtr: String): Void =
+    emitBarrier(mctx, fctx, containerPtr, "")
 
 pub def emitInlineSlotWriteBarrier(mctx: ModEmitCtx, fctx: FnEmitCtx, containerPtr: String, slotPtr: String, elemBytes: Int): Void =
+    emitBarrier(mctx, fctx, containerPtr, ", ptr " + slotPtr + ", i64 " + intToStr(elemBytes))
+
+pub def emitGcSafepointPoll(mctx: ModEmitCtx, fctx: FnEmitCtx): Void =
     if (!isFreestandingMode()) {
-        emitInlineWriteBarrierCall(mctx, fctx, containerPtr, "call void " + gcCallee("gc_write_barrier_slot") + "(ptr " + containerPtr + ", ptr " + slotPtr + ", i64 " + intToStr(elemBytes) + ")")
+        if (!shareMemoryOps(mctx)) emitPollBody(mctx, fctx)
+        else {
+            let sym = gcHelper(mctx, ".poll", "", h -> {
+                emitPollBody(mctx, h);
+                emitTermLine(h, "ret void")
+            });
+            // Keep the boundary non-tail even for consumers that skip inlining.
+            emitLine(fctx, "notail call void " + sym + "()")
+        }
     }
 
-pub def emitGcSafepointPoll(mctx: ModEmitCtx, fctx: FnEmitCtx): Void = if (!isFreestandingMode()) {
+def emitPollBody(mctx: ModEmitCtx, fctx: FnEmitCtx): Void = {
     let flag = emitAssign(fctx, "load atomic i32, ptr @__sdr_gc_stw_requested monotonic, align 4, !tbaa " + tbaaGcFlag(mctx));
     let needSp = emitAssign(fctx, "icmp ne i32 " + flag + ", 0");
     let slowBlk = appendBlock(fctx, "gc.sp.slow");
@@ -4932,18 +5071,7 @@ pub def ensureFmtI64TailHelper(mctx: ModEmitCtx): String = {
         Some(sym) -> sym,
         None -> {
             let base = "__sdr_fmt_i64_tail";
-            let rawName =
-                if (!isSynthNameCollision(mctx, base)) base
-                else {
-                    let idx = cell 0;
-                    let found = cell "";
-                    while (@found == "") {
-                        let cand = base + "$" + intToStr(@idx);
-                        if (!isSynthNameCollision(mctx, cand)) found <- cand
-                        else idx <- @idx + 1
-                    };
-                    @found
-                };
+            let rawName = availableSynthName(mctx, base);
             mapInsert(mctx.mcSynthSet, rawName, true);
             let sym = llvmSym(rawName);
             mapInsert(mctx.mcConstPool, poolKey, sym);

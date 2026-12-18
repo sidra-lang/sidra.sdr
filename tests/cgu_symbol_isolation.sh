@@ -585,4 +585,75 @@ fi
 echo "PASS [cgu_sym_iso_freestanding_rt_syms]: __rtGlobal/__rtTls preferred & chained fallback coexistence + real-conflict diagnostics verified"
 PASS=$((PASS + 1))
 
+# Identically named private recursive types in separate modules need distinct
+# field layouts and scan classes. Exercise both call order and CGU isolation.
+TREE_DIR="$TMP_DIR/trees"
+mkdir -p "$TREE_DIR/src"
+cat > "$TREE_DIR/sidra.toml" <<'EOF'
+name = "trees"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$TREE_DIR/src/left.sdr" <<'EOF'
+data Node { End, Link(Int, Node) }
+def total(t: Node): Int = match t {
+    End -> 0,
+    Link(x, rest) -> x + total(rest),
+}
+pub def left(n: Int): Int = {
+    let t = Link(n, Link(n + 1, Link(n + 2, End)));
+    total(t) + match t { End -> 0, Link(_, rest) -> total(rest) }
+}
+EOF
+cat > "$TREE_DIR/src/right.sdr" <<'EOF'
+data Node { End, Link(Node, Int, String) }
+def total(t: Node): Int = match t {
+    End -> 0,
+    Link(rest, x, s) -> x + strLen(s) + total(rest),
+}
+pub def right(n: Int): Int = {
+    let t = Link(Link(Link(End, n, "ab"), n + 1, "c"), n + 2, "de");
+    total(t) + match t { End -> 0, Link(_, x, s) -> x + strLen(s) }
+}
+EOF
+cat > "$TREE_DIR/src/main.sdr" <<'EOF'
+use left.left
+use right.right
+use std.str.intToStr
+pub extern ".poll" def exported(n: Int): Int = left(n) + right(n)
+def main(): Void = printLn(intToStr(exported(4)))
+EOF
+# Keep both modules above the driver's 16-function single-CGU cutoff.
+"$PYTHON" - "$TREE_DIR/src/main.sdr" <<'PYTEST'
+import sys
+with open(sys.argv[1], "a") as out:
+    for i in range(17):
+        print(f'pub extern "tree_keep{i}" def keep{i}(x: Int): Int = x + {i}', file=out)
+PYTEST
+for jobs in 1 4; do
+    (cd "$TREE_DIR" && SIDRA_JOBS="$jobs" "$ABS_SIDRA_BIN" build -c -O2 -e --no-cache -o "$TREE_DIR/j$jobs.ll")
+    verify_ir "$TREE_DIR/j$jobs.ll"
+    stats="$(cd "$TREE_DIR" && SIDRA_CACHE_STATS=1 SIDRA_JOBS="$jobs" "$ABS_SIDRA_BIN" build -O2 --no-cache --runtime "$SIDRA_RUNTIME" -o "$TREE_DIR/j$jobs$EXE_EXT" 2>&1)"
+    printf '%s\n' "$stats" | grep -Eq 'cgu_total=([2-9]|[1-9][0-9]+) ' || { echo "$stats" >&2; exit 1; }
+    assert_eq "recursive_node_j$jobs" "54" "$(SIDRA_GC_STRESS=1 "$TREE_DIR/j$jobs$EXE_EXT")"
+done
+cmp "$TREE_DIR/j1.ll" "$TREE_DIR/j4.ll"
+"$PYTHON" - "$TREE_DIR/j1.ll" <<'PY'
+import re, sys
+ir = open(sys.argv[1]).read()
+assert re.search(r'^define (?!internal)[^\n]*@\.poll\(i64 ', ir, re.M)
+assert 'notail call void @".poll$0"()' in ir
+assert 'define internal void @".poll$0"() alwaysinline' in ir
+stores = dict(re.findall(r'^define internal void @(\.f[A-Z]\w*)\([^\n]*alwaysinline[^\n]*\n(.*?)^\}', ir, re.M | re.S))
+def stores_in(name):
+    body = re.search(r'^define [^\n]*@__sdr_fn_' + re.escape(name) + r'\([^\n]*\n(.*?)^\}', ir, re.M | re.S)
+    assert body, name
+    return [stores[k] for k in re.findall(r'call void@(\.f[A-Z]\w*)\(', body[1])]
+left, right = stores_in("left.left"), stores_in("right.right")
+assert any("store ptr" in s and "!invariant.group" not in s for s in left)
+assert any("store i64" in s and "!invariant.group" in s for s in right)
+assert any("store ptr" in s and "!invariant.group" not in s for s in right)
+assert not set(left).intersection(right), "different recursive layouts reused a field helper"
+PY
+
 echo "All $PASS CGU symbol isolation tests passed!"

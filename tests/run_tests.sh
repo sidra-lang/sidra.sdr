@@ -1874,7 +1874,7 @@ def main(): Void = {
 }
 EOF
 "$SIDRA_BIN" -e -o "$TMP_DIR/t25_f32_math.ll" "$TMP_DIR/t25_f32_math.sdr"
-if awk '/define .*@__sdr_fn_dotF32\(/,/^}/' "$TMP_DIR/t25_f32_math.ll" | grep -q "gc_safepoint_slow"; then
+if awk '/define .*@__sdr_fn_dotF32\(/,/^}/' "$TMP_DIR/t25_f32_math.ll" | grep -Eq "@(gc_safepoint_slow|\.poll)\("; then
     echo "FAIL [leaf_loop_safepoint_ir]: pure numerical leaf loop dotF32 should not emit gc_safepoint_slow" >&2
     exit 1
 fi
@@ -8219,7 +8219,7 @@ if [ -z "$T43_REL_FN" ] || printf "%s\n" "$T43_REL_FN" | grep -q '@__sdr_fn_std\
     echo "FAIL [leaf_inline_std_math_abs]: expected std.math.abs to inline to @llvm.fabs.f64 in sumAbsArr IR" >&2
     exit 1
 fi
-if printf "%s\n" "$T43_REL_FN" | grep -q '@gc_safepoint_slow'; then
+if printf "%s\n" "$T43_REL_FN" | grep -Eq '@(gc_safepoint_slow|\.poll)\('; then
     echo "FAIL [leaf_inline_no_loop_safepoint]: expected zero @gc_safepoint_slow in inlined sumAbsArr loop" >&2
     exit 1
 fi
@@ -11299,7 +11299,7 @@ assert_eq "scoped_pointer_local_alloc" 1 "$(printf '%s\n' "$POINTER_SCOPE_IR" | 
 assert_eq "scoped_pointer_local_free" 1 "$(printf '%s\n' "$POINTER_SCOPE_IR" | grep -c 'call void @sdr_scoped_ptr_free')"
 grep -q 'private unnamed_addr constant \[2 x i32\] \[i32 16, i32 32\]' "$TMP_DIR/pointer_scope.ll"
 DIRTY_AGGREGATE_IR="$(sed -n '/^define .*@__sdr_fn_dirtyAggregateSurvivesMinor(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
-assert_eq "scoped_aggregate_pointer_write_barrier" 1 "$(printf '%s\n' "$DIRTY_AGGREGATE_IR" | grep -c 'call void @gc_write_barrier')"
+assert_eq "scoped_aggregate_pointer_write_barrier" 1 "$(printf '%s\n' "$DIRTY_AGGREGATE_IR" | grep -cE 'call void @\.wbs?\(')"
 POINTER_ESCAPE_IR="$(sed -n '/^define .*@__sdr_fn_escaping(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
 assert_eq "escaping_pointer_array_keeps_gc_storage" 1 "$(printf '%s\n' "$POINTER_ESCAPE_IR" | grep -cE 'call ptr @gc_alloc(_typed_array|_typed)?\(')"
 POINTER_TAIL_IR="$(sed -n '/^define .*@__sdr_fn_tail(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
@@ -22114,7 +22114,7 @@ def main(): Void = {
 }
 EOF
 "$ABS_SIDRA_84" "$T84_ROOT/str_loop_sp.sdr" --emit-llvm --release --no-cache -o "$T84_ROOT/str_loop_sp.ll"
-if ! awk '/^define .*@__sdr_fn_countA\(/{f=1} f{print} f && /^}$/{exit}' "$T84_ROOT/str_loop_sp.ll" | grep -q "gc_safepoint_slow"; then
+if ! awk '/^define .*@__sdr_fn_countA\(/{f=1} f{print} f && /^}$/{exit}' "$T84_ROOT/str_loop_sp.ll" | grep -Eq "@(gc_safepoint_slow|\.poll)\("; then
     echo "FAIL [p31_str_loop_safepoint]: countA while loop lost GC safepoint poll" >&2
     exit 1
 fi
@@ -29010,7 +29010,7 @@ def gCounter: Cell Int = cell 7
 def pureMath(a: Int, b: Int): Int =
     (a * 3 + b) ^ (a << 2)
 
-// Pure single-variant boxed ADT destructuring + zero-offset GEP + %st.N interning
+// Pure single-variant boxed ADT destructuring + zero-offset GEP + compact named-struct interning
 def sumBigRec(r: BigRec): Int = match r {
     BigRec { f0, f1, f2, f3, f4, f5, f6, f7, f8 } -> f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8,
 }
@@ -29349,7 +29349,7 @@ else
 fi
 assert_eq "t92c_new_cross_cgu_edge" "28" "$("$T92_MCGU/app$EXE_EXT")"
 
-echo "PASS [p51_lean_ir_and_leaf_codegen]: %st.N interning, zero-offset GEP elimination, exhaustive/infallible zero sdr_match_fail, leaf memory(none|read), freestanding str_cmp & multi-CGU cache soundness verified"
+echo "PASS [p51_lean_ir_and_leaf_codegen]: compact named-struct interning, zero-offset GEP elimination, exhaustive/infallible zero sdr_match_fail, leaf memory(none|read), freestanding str_cmp & multi-CGU cache soundness verified"
 PASS=$((PASS + 1))
 
 # ==============================================================================
@@ -29960,15 +29960,19 @@ def fn_body(name):
     return m.group(0)
 
 def has_entry_poll(body):
-    # Check specifically that entry: branches to a gc.sp.slow poll before any other work
+    # Check specifically that entry: invokes the poll before any other work
     m = re.search(r'^entry:\n(.*?)(?=^[A-Za-z0-9_.-]+:|\Z)', body, re.M | re.S)
     assert m, f"missing entry block in:\n{body[:200]}"
-    return '@__sdr_gc_stw_requested' in m.group(1)
+    return 'notail call void @.poll()' in m.group(1)
 
-# (a) Short acyclic wrapper omits entry @gc_safepoint_slow
-assert '@gc_safepoint_slow' not in fn_body('shortWrap'), "shortWrap should omit @gc_safepoint_slow"
-assert '@gc_safepoint_slow' not in fn_body('dag6'), "dag6 (2 steps) should omit @gc_safepoint_slow"
-assert '@gc_safepoint_slow' not in fn_body('dag2'), "dag2 (32 steps) should omit @gc_safepoint_slow"
+poll = fn_body('.poll')
+assert "alwaysinline" in poll and "load atomic i32, ptr @__sdr_gc_stw_requested monotonic" in poll
+assert "notail call void @gc_safepoint_slow()" in poll and "!prof !" in poll
+assert all('@gc_safepoint_slow' not in fn_body(k) for k in ('shortWrap', 'dag6', 'dag2', 'numericLoop'))
+# (a) Short acyclic wrapper omits entry poll
+assert '@.poll(' not in fn_body('shortWrap'), "shortWrap should omit @gc_safepoint_slow"
+assert '@.poll(' not in fn_body('dag6'), "dag6 (2 steps) should omit @gc_safepoint_slow"
+assert '@.poll(' not in fn_body('dag2'), "dag2 (32 steps) should omit @gc_safepoint_slow"
 
 # (b) Cycles, loops with calls, wrappers around call-free numeric loops, indirect closures,
 #     extern callers, and renamed C exports MUST retain an entry safepoint poll specifically in entry:
@@ -29977,30 +29981,30 @@ for keep_fn in ['selfRec', 'unwindRec', 'mutA', 'mutB', 'loopWithCall', 'loopWra
     assert has_entry_poll(body), f"{keep_fn} MUST retain entry safepoint poll in entry: block"
 
 # (c) Call-free numericLoop stays zero-safepoint (auto-vectorizable leaf loop), while loopWrapper polls on entry
-assert '@gc_safepoint_slow' not in fn_body('numericLoop'), "numericLoop should stay zero-safepoint leaf loop"
+assert '@.poll(' not in fn_body('numericLoop'), "numericLoop should stay zero-safepoint leaf loop"
 
 # (d) Non-tail recursive unwindRec MUST emit BOTH an entry poll AND an unwind exit poll after the recursive call
 unwind_body = fn_body('unwindRec')
-assert unwind_body.count('@gc_safepoint_slow()') >= 2, f"unwindRec must poll on both descent and non-tail unwind: {unwind_body}"
+assert unwind_body.count('notail call void @.poll()') >= 2, f"unwindRec must poll on both descent and non-tail unwind: {unwind_body}"
 rec_m = re.search(r'call (?:fastcc )?i64 @__sdr_fn_unwindRec\(', unwind_body)
 rec_pos = rec_m.start() if rec_m else -1
 ret_pos = unwind_body.rfind('ret i64')
 assert rec_pos > 0 and ret_pos > rec_pos, "expected non-tail unwindRec call before ret"
-assert '@gc_safepoint_slow()' in unwind_body[rec_pos:ret_pos], "unwindRec must poll on unwind path before ret"
+assert 'notail call void @.poll()' in unwind_body[rec_pos:ret_pos], "unwindRec must poll on unwind path before ret"
 assert not re.search(r'tail call (?:fastcc )?i64 @__sdr_fn_shortWrap\(', unwind_body), "unwindRec must not bypass exit poll via tail call to poll-free shortWrap"
 
 # (e) Non-tail indirectCaller MUST poll on entry and unwind; indirectWalk calling hopDispatch
 #     (which transitively reaches TmApplyCls) MUST poll on unwind; tailHopWalk calling cAbs
 #     before tail hopDispatch MUST poll after cAbs while preserving `tail call [fastcc] i64 @hopDispatch(`!
 ind_body = fn_body('indirectCaller')
-assert ind_body.count('@gc_safepoint_slow()') >= 2, f"indirectCaller must poll on entry and unwind: {ind_body}"
+assert ind_body.count('notail call void @.poll()') >= 2, f"indirectCaller must poll on entry and unwind: {ind_body}"
 
 walk_body = fn_body('indirectWalk')
 hop_m = re.search(r'call (?:fastcc )?i64 @__sdr_fn_hopDispatch\(', walk_body)
 hop_pos = hop_m.start() if hop_m else -1
 walk_ret_pos = walk_body.rfind('ret i64')
 assert hop_pos > 0 and walk_ret_pos > hop_pos, f"expected non-tail hopDispatch call in indirectWalk: {walk_body}"
-assert '@gc_safepoint_slow()' in walk_body[hop_pos:walk_ret_pos], f"indirectWalk must poll on unwind after hopDispatch: {walk_body}"
+assert 'notail call void @.poll()' in walk_body[hop_pos:walk_ret_pos], f"indirectWalk must poll on unwind after hopDispatch: {walk_body}"
 assert not re.search(r'tail call (?:fastcc )?i64 @__sdr_fn_shortWrap\(', walk_body), f"indirectWalk must not bypass exit poll via tail call @shortWrap: {walk_body}"
 
 tw_body = fn_body('tailHopWalk')
@@ -30010,7 +30014,7 @@ abs_pos = tw_body.find('call i32 @abs(')
 thop_m = re.search(r'tail call (?:fastcc )?i64 @__sdr_fn_hopDispatch\(', tw_body)
 thop_pos = thop_m.start() if thop_m else -1
 assert abs_pos > 0 and thop_pos > abs_pos, f"tailHopWalk must preserve tail call @hopDispatch after @abs: {tw_body}"
-assert '@gc_safepoint_slow()' not in tw_body[thop_pos:], f"tailHopWalk must not emit exit poll after tail call @hopDispatch: {tw_body}"
+assert 'notail call void @.poll()' not in tw_body[thop_pos:], f"tailHopWalk must not emit exit poll after tail call @hopDispatch: {tw_body}"
 
 # (e2) Short-circuit &&/||, guarded match mismatch, and indirect closure continuations must NOT lose unwind polls
 for fn_nm in ['walkAnd', 'walkMatch']:
@@ -30020,7 +30024,7 @@ for fn_nm in ['walkAnd', 'walkMatch']:
     rpos = rm.start() if rm else -1
     retp = wb.rfind('ret i64')
     assert rpos > 0 and retp > rpos, f"expected recursive call in {fn_nm}: {wb}"
-    assert '@gc_safepoint_slow()' in wb[rpos:retp], f"{fn_nm} must retain unwind poll on skipped-RHS/mismatch path: {wb}"
+    assert 'notail call void @.poll()' in wb[rpos:retp], f"{fn_nm} must retain unwind poll on skipped-RHS/mismatch path: {wb}"
     assert not re.search(r'tail call (?:fastcc )?i64 @__sdr_fn_shortWrap\(', wb), f"{fn_nm} must not bypass exit poll via tail call @shortWrap: {wb}"
 
 wc_body = fn_body('walkClosure')
@@ -30029,7 +30033,7 @@ wcr_m = re.search(r'call (?:fastcc )?i64 @__sdr_fn_walkClosure\(', wc_body)
 wcr = wcr_m.start() if wcr_m else -1
 wct = wc_body.find('tail call i64 %')
 assert wcr > 0 and wct > wcr, f"walkClosure must preserve tail closure call after recursive call: {wc_body}"
-assert '@gc_safepoint_slow()' in wc_body[wcr:wct], f"walkClosure must poll after recursive return before tail closure call: {wc_body}"
+assert 'notail call void @.poll()' in wc_body[wcr:wct], f"walkClosure must poll after recursive return before tail closure call: {wc_body}"
 
 # (e3) arrayNew fill loop wrapper (arrFilledTwice) & bulk-copy wrapper (bulkCopiedTwice) must retain entry poll,
 #      fnPtrTyped C callback trampoline (@__sdr_cb_shortWrap) for poll-elided shortWrap must poll before calling @shortWrap,
@@ -30039,13 +30043,13 @@ assert has_entry_poll(fn_body('bulkCopiedTwice')), "bulkCopiedTwice calling copy
 assert has_entry_poll(fn_body('compareTwice')), "compareTwice calling runtime string comparisons must retain entry poll"
 assert has_entry_poll(fn_body('readArgTwice')), "readArgTwice calling sys.env.argAt/sysArgv must retain entry poll"
 cb_body = fn_body('__sdr_cb_shortWrap')
-assert '@gc_safepoint_slow()' in cb_body, f"C callback trampoline for elided shortWrap must poll: {cb_body}"
-assert '@gc_safepoint_slow' not in fn_body('shortWrap'), "ordinary Sidra shortWrap stays poll-free"
+assert 'notail call void @.poll()' in cb_body, f"C callback trampoline for elided shortWrap must poll: {cb_body}"
+assert '@.poll(' not in fn_body('shortWrap'), "ordinary Sidra shortWrap stays poll-free"
 wlc_body = fn_body('walkLoopCond')
 assert has_entry_poll(wlc_body), "walkLoopCond must retain entry poll"
 assert re.search(r'tail call (?:fastcc )?i64 @__sdr_fn_walkLoopCond\(', wlc_body), "walkLoopCond must preserve tail call on skip branch"
-assert wlc_body.count('@gc_safepoint_slow()') >= 3, f"walkLoopCond must emit entry + while-header + post-recursive-call polls: {wlc_body}"
-assert re.search(r'call (?:fastcc )?i64 @__sdr_fn_walkLoopCond\([^\n]*\n\s*%[^\n]*load atomic i32, ptr @__sdr_gc_stw_requested', wlc_body), f"walkLoopCond must poll immediately after non-tail recursive call in while-cond: {wlc_body}"
+assert wlc_body.count('notail call void @.poll()') >= 3, f"walkLoopCond must emit entry + while-header + post-recursive-call polls: {wlc_body}"
+assert re.search(r'call (?:fastcc )?i64 @__sdr_fn_walkLoopCond\([^\n]*\n\s*notail call void @\.poll\(\)', wlc_body), f"walkLoopCond must poll immediately after non-tail recursive call in while-cond: {wlc_body}"
 
 # (f) Renamed C export implementation (@renamedAdapter) MUST keep plain ptr %fvs and NO willreturn/memory
 ad_hdr = fn_body('renamedAdapter').splitlines()[0]
@@ -30102,7 +30106,7 @@ ir = open(sys.argv[1]).read()
 m = re.search(r'^define internal [^\n]*@__sdr_fn___sdr_demo\.walk\([^\n]*\n(.*?^\})', ir, re.M | re.S)
 assert m, "missing @__sdr_fn___sdr_demo.walk"
 body = m.group(0)
-assert body.count('@gc_safepoint_slow()') >= 2, f"__sdr_demo.walk must poll on both descent and unwind: {body}"
+assert body.count('notail call void @.poll()') >= 2, f"__sdr_demo.walk must poll on both descent and unwind: {body}"
 assert 'tail call i64 @__sdr_fn_mathwork.shortWrap(' not in body, f"__sdr_demo.walk must not bypass exit poll via tail call: {body}"
 PYEOF
 
@@ -30682,7 +30686,10 @@ ir = open(sys.argv[1]).read()
 ir_o2 = open(sys.argv[2]).read()
 m = re.search(r'^define internal [^\n]*readHolderAcrossGc[^\n]*\n(.*?^\})', ir, re.M | re.S)
 assert m, "missing readHolderAcrossGc in IR"
-body = m.group(1)
+def with_field_bodies(text):
+    helpers = re.findall(r'@(\.f[A-Z]\w*)\(', text)
+    return text + ''.join(re.search(r'^define internal [^\n]*@' + re.escape(name) + r'\([^\n]*\n(.*?^\})', ir, re.M | re.S).group(1) for name in helpers)
+body = with_field_bodies(m.group(1))
 # GC-pointer field loads (`load ptr, ...`) from HolderNode MUST NOT carry !invariant.group
 ptr_inv_loads = [ln for ln in body.splitlines() if 'load ptr,' in ln and '!invariant.group' in ln]
 assert not ptr_inv_loads, f"GC-pointer field load MUST NOT carry !invariant.group:\n" + "\n".join(ptr_inv_loads)
@@ -30692,7 +30699,7 @@ assert any('load i64,' in ln and re.search(r'!invariant\.group\s*!0\b', ln) for 
 # HolderNode construction in main MUST NOT annotate GC-pointer field store with !invariant.group
 m_main = re.search(r'^define [^\n]*@main\([^\n]*\n(.*?^\})', ir, re.M | re.S)
 assert m_main, "missing main in IR"
-ptr_inv_stores = [ln for ln in m_main.group(1).splitlines() if re.search(r'store ptr\b', ln) and '!invariant.group' in ln and not re.search(r'store ptr\s*@', ln)]
+ptr_inv_stores = [ln for ln in with_field_bodies(m_main.group(1)).splitlines() if re.search(r'store ptr\b', ln) and '!invariant.group' in ln and not re.search(r'store ptr\s*@', ln)]
 assert not ptr_inv_stores, f"GC-pointer field store in main MUST NOT carry !invariant.group:\n" + "\n".join(ptr_inv_stores)
 # Optimized -O2 IR MUST reload the GC-pointer field AFTER @gc_trim (not cache stale pre-GC ptr!)
 m_o2 = re.search(r'@gc_trim\(\)(.*)', ir_o2, re.S)
@@ -32032,7 +32039,7 @@ for substr in ["std.list.listMap_Int_Int", "std.list.listFilter_Int", "std.list.
         for ln in body.splitlines():
             if "store atomic ptr " in ln:
                 assert "!invariant.group" not in ln, f"{name} hole backfill store must not carry !invariant.group: {ln}"
-        assert "@gc_write_barrier" in body and "8388610" in body, f"{name} missing inline write barrier"
+        assert "call void @.wb(" in body and "8388610" in fns[".wb"] and "@gc_write_barrier(" in fns[".wb"], f"{name} missing inline write barrier"
         self_calls = len(re.findall(r'\bcall\b[^\n]*@' + re.escape(name) + r'\(', body))
         assert self_calls == 0, f"{name} expected 0 self-calls, got {self_calls}"
 
@@ -32040,7 +32047,7 @@ for substr in ["std.list.listMap_Int_Int", "std.list.listFilter_Int", "std.list.
 for name, body in find_fn("mapExpr"):
     assert "trmc.loop" in body, f"{name} missing trmc.loop"
     assert "store atomic ptr " in body, f"{name} missing atomic hole backfill store"
-    assert "@gc_write_barrier" in body, f"{name} missing write barrier"
+    assert "call void @.wb(" in body, f"{name} missing write barrier"
     self_calls = len(re.findall(r'\bcall\b[^\n]*@' + re.escape(name) + r'\(', body))
     assert self_calls == 1, f"{name} expected 1 self-call (lhs only), got {self_calls}"
 
@@ -36769,7 +36776,7 @@ assert m, "missing sumPanel"
 body = m.group(0)
 assert "@__sdr_fn_slice_mod.panelGet" not in body and "@__sdr_fn_slice_mod.sliceGet" not in body, f"cross-module wrapper not inlined:\n{body}"
 assert "tlab_alloc" not in body and "switch " not in body, f"unexpected allocation or Result switch in sumPanel:\n{body}"
-assert "gc_safepoint_slow" not in body, f"unexpected safepoint poll in leaf loop sumPanel:\n{body}"
+assert "gc_safepoint_slow" not in body and "@.poll(" not in body, f"unexpected safepoint poll in leaf loop sumPanel:\n{body}"
 assert "load double" in body, f"expected inline load double in sumPanel:\n{body}"
 PYEOF
 # 124d. Core interpreter + JS + WasmGC parity for fillBytes/zeroBytes & lowered scoped callbacks

@@ -297,7 +297,7 @@ assert len(im_launders) == 4, f"expected 4 llvm.launder.invariant.group calls in
 m_fn2 = re.search(r'(define [^\n]*@"?__sdr_fn_runCellStructUpdateWithPtrs[^\n]*\{.*?\n\})', ir, re.S)
 assert m_fn2, "runCellStructUpdateWithPtrs not found in LLVM IR"
 fn2_ir = m_fn2.group(1)
-assert "@gc_write_barrier" in fn2_ir, f"expected gc_write_barrier in runCellStructUpdateWithPtrs:\n{fn2_ir}"
+assert "call void @.wb(" in fn2_ir, f"expected gc_write_barrier in runCellStructUpdateWithPtrs:\n{fn2_ir}"
 assert "store atomic ptr" in fn2_ir, f"expected atomic ptr store for scanned field in runCellStructUpdateWithPtrs:\n{fn2_ir}"
 PYEOF
 echo "PASS [p87_ir_and_stats]: SIDRA_REUSE_STATS & LLVM IR (1 alloc in runCellLoop, launder, write barrier) verified"
