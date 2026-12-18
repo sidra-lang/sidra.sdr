@@ -823,7 +823,14 @@ with tempfile.TemporaryDirectory(prefix="sidra_cache_gov_") as tmp_s:
     )
 
     st_xdg = run_cmd([str(sidra_bin), "cache", "status"], env=env_xdg_default).stdout
-    assert str(default_xdg_root) in st_xdg, f"status should display XDG cache root:\n{st_xdg}"
+    if os.name == "nt":
+        assert default_xdg_root.as_posix().lower() in st_xdg.replace("\\", "/").lower(), (
+            f"status should display XDG cache root:\n{st_xdg}"
+        )
+    else:
+        assert str(default_xdg_root) in st_xdg, f"status should display XDG cache root:\n{st_xdg}"
+    first_hdr = st_xdg.splitlines()[0] if st_xdg.splitlines() else ""
+    assert not ("\\" in first_hdr and "/" in first_hdr), f"mixed path separators in cache status header: {first_hdr!r}"
     assert "legacy (" in st_xdg, f"status should report deprecated ~/.sidra/cache legacy entries:\n{st_xdg}"
 
     # `gc --keep-legacy` preserves deprecated home cache; plain `gc` reclaims allowlisted entries safely
@@ -993,5 +1000,194 @@ with tempfile.TemporaryDirectory(prefix="sidra_cache_gov_") as tmp_s:
         cap_results = list(pool.map(cap_worker, range(4)))
     assert cap_results == ["42", "42", "42", "42"], f"concurrent cap build mismatch: {cap_results}"
 
-print("PASS [cache_governance]: XDG resolution, 2-hex sharding, Tier-1 generations/installed protection, Tier-2 lazy-touch/TTL/watch-live, Tier-3 byte-cap/auto-GC/tie-break, O_NOFOLLOW symlinks, strict ownership/FIFO/custom-clean, OS RW lock fail-closed/in-flight safety, overflow checks & concurrency verified")
+    # ------------------------------------------------------------------
+    # 15. R1 Regressions:
+    #     (15a) P1-1: `scripts/` count/byte eviction & tmp sweep strictly preserve user files, dirs & symlinks
+    #     (15b) P1-2: XDG root & `~/.sidra/cache` resolving to same physical dir must NEVER self-deadlock on `cache gc`
+    #     (15c) P1-3: Active `sidra run --watch` binary aged >600s survives auto-GC/gc/clean; reclaimed after SIGKILL
+    # ------------------------------------------------------------------
+    # (15a) P1-1: Plant foreign files/dirs/symlinks matching loose `s_*`, `e_*`, `*.tmp.*` names in `scripts/`
+    p11_home = tmp / "p11_home"
+    p11_xdg = tmp / "p11_xdg"
+    p11_scripts = p11_xdg / "sidra" / "scripts"
+    p11_scripts.mkdir(parents=True, exist_ok=True)
+    old_20m = int(time.time()) - 1200
+    p11_keep_files = [
+        p11_scripts / "s_user_notes.txt",
+        p11_scripts / "e_custom_data.bin",
+        p11_scripts / "user.tmp.txt",
+        p11_scripts / "s_keep_dir" / "nested.txt",
+        p11_scripts / "e_keep_dir" / "nested.txt",
+        p11_scripts / "dir.tmp.1" / "nested.txt",
+    ]
+    for kf in p11_keep_files:
+        kf.parent.mkdir(parents=True, exist_ok=True)
+        kf.write_bytes(b"KEEP_USER_DATA" * 4096)
+        os.utime(kf, (old_20m, old_20m))
+        if kf.parent != p11_scripts:
+            os.utime(kf.parent, (old_20m, old_20m))
+    p11_sym_target = tmp / "p11_outside.txt"
+    p11_sym_target.write_text("outside-keep\n", encoding="utf-8")
+    p11_sym = p11_scripts / "s_0123456789abcdef01234567.v0123456789ab_1_0"
+    if os.name != "nt":
+        p11_sym.symlink_to(p11_sym_target)
+    # Plant one genuine stale Sidra script tmp file (MUST be cleaned)
+    p11_stale_tmp = p11_scripts / "s_0123456789abcdef01234567.tmp.99999"
+    p11_stale_tmp.write_bytes(b"TMP" * 64)
+    os.utime(p11_stale_tmp, (old_20m, old_20m))
+
+    env_p11 = make_xdg_env(
+        p11_home,
+        xdg_cache=p11_xdg,
+        extra={"SIDRA_CACHE_MAX_MB": "1", "SIDRA_SCRIPT_CACHE_MAX": "2", "SIDRA_CACHE_NO_AUTO_GC": "1"},
+    )
+    for k in range(4):
+        run_cmd(
+            [str(sidra_bin), "eval", "--no-project", "--dev", "--native", "--runtime", str(sidra_rt), f'printLn("p11_{k}")'],
+            cwd=tmp,
+            env=env_p11,
+        )
+    for kf in p11_keep_files:
+        assert kf.exists(), f"P1-1: script cache eviction deleted unrelated user file/dir: {kf}"
+    if os.name != "nt":
+        assert p11_sym.is_symlink() and p11_sym_target.exists(), "P1-1: script eviction unlinked or followed symlink!"
+    assert not p11_stale_tmp.exists(), "P1-1: genuine stale Sidra script tmp file should be reclaimed"
+
+    # (15b) P1-2: XDG root and `$HOME/.sidra/cache` resolving to same physical dir (symlink / parent symlink / `..` alias)
+    p12_home = tmp / "p12_home"
+    p12_real_cache = p12_home / ".sidra" / "cache"
+    p12_real_cache.mkdir(parents=True, exist_ok=True)
+    env_p12_cases = []
+    if os.name != "nt":
+        # Direct symlink: `$XDG_CACHE_HOME/sidra -> $HOME/.sidra/cache`
+        p12_sym_xdg = tmp / "p12_sym_xdg"
+        p12_sym_xdg.mkdir(parents=True, exist_ok=True)
+        (p12_sym_xdg / "sidra").symlink_to(p12_real_cache, target_is_directory=True)
+        env_p12_cases.append(("symlink", make_xdg_env(p12_home, xdg_cache=p12_sym_xdg, extra={"SIDRA_CACHE_NO_AUTO_GC": "1"})))
+
+        # Parent symlink: `link_home -> real_home` + `xdg_link_base/sidra -> real_home/.sidra/cache`
+        p12_same_base = tmp / "p12_same_base"
+        (p12_same_base / "real_home" / ".sidra" / "cache").mkdir(parents=True, exist_ok=True)
+        (p12_same_base / "link_home").symlink_to(p12_same_base / "real_home", target_is_directory=True)
+        (p12_same_base / "xdg_link_base").mkdir(parents=True, exist_ok=True)
+        (p12_same_base / "xdg_link_base" / "sidra").symlink_to(
+            p12_same_base / "real_home" / ".sidra" / "cache", target_is_directory=True
+        )
+        env_p12_cases.append((
+            "parent_symlink",
+            make_xdg_env(
+                p12_same_base / "link_home",
+                xdg_cache=p12_same_base / "xdg_link_base",
+                extra={"SIDRA_CACHE_NO_AUTO_GC": "1"},
+            ),
+        ))
+    # Cross-platform `..` alias: `$HOME/.sidra/cache` vs `$SIDRA_HOME` containing `..`
+    p12_dot_sub = p12_home / ".sidra" / "sub"
+    p12_dot_sub.mkdir(parents=True, exist_ok=True)
+    env_p12_dot = make_xdg_env(
+        p12_home,
+        sidra_home=p12_dot_sub / "..",
+        extra={"SIDRA_CACHE_NO_AUTO_GC": "1"},
+    )
+    run_cmd([str(sidra_bin), "check"], cwd=proj, env=env_p12_dot)
+    gc_p12_dot = subprocess.run(
+        [str(sidra_bin), "cache", "gc"],
+        env=env_p12_dot,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert gc_p12_dot.returncode == 0, f"P1-2 (dotdot) gc failed: {gc_p12_dot.stdout}\n{gc_p12_dot.stderr}"
+
+    for case_name, env_p12 in env_p12_cases:
+        run_cmd([str(sidra_bin), "check"], cwd=proj, env=env_p12)
+        st_p12 = subprocess.run(
+            [str(sidra_bin), "cache", "status"],
+            env=env_p12,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert st_p12.returncode == 0, f"P1-2 ({case_name}) status failed: {st_p12.stderr}"
+        assert "legacy (" not in st_p12.stdout, (
+            f"P1-2 ({case_name}): same physical dir should not be listed as deprecated legacy:\n{st_p12.stdout}"
+        )
+        gc_p12 = subprocess.run(
+            [str(sidra_bin), "cache", "gc"],
+            env=env_p12,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert gc_p12.returncode == 0, f"P1-2 ({case_name}) gc failed/deadlocked: {gc_p12.stdout}\n{gc_p12.stderr}"
+        p12_gens = list((Path(env_p12["XDG_CACHE_HOME"]) / "sidra" / "build" / "gen").glob("g_*"))
+        assert len(p12_gens) == 1, f"P1-2 ({case_name}): gc self-deleted active generation! {p12_gens}"
+
+    # (15c) P1-3: Active `sidra run --watch` binary aged >600s survives auto-GC, `cache gc --max-age 0`, and `cache clean`;
+    #             after SIGKILL of the watch process, auto-GC reclaims the dead orphan binary + lock cleanly!
+    if os.name != "nt":
+        p13_home = tmp / "p13_home"
+        p13_xdg = tmp / "p13_xdg"
+        p13_ready = tmp / "p13_watch_ready"
+        p13_stop = tmp / "p13_watch_stop"
+        p13_script = tmp / "p13_watch_app.sdr"
+        p13_script.write_text(
+            "use sys.fs.{writeFile, fileExists}\n"
+            "use sys.time.sleepMs\n"
+            "def main(): Void = {\n"
+            f'    let _ = writeFile("{p13_ready.as_posix()}", "ready\\n");\n'
+            "    let ticks = cell 0;\n"
+            f'    while (!fileExists("{p13_stop.as_posix()}") && @ticks < 150) {{ sleepMs(100); ticks <- @ticks + 1 }}\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        env_p13_watch = make_xdg_env(p13_home, xdg_cache=p13_xdg, extra={"SIDRA_CACHE_NO_AUTO_GC": "1"})
+        watch_proc = subprocess.Popen(
+            [str(sidra_bin), "run", "--watch", "--no-project", "--dev", "--runtime", str(sidra_rt), str(p13_script)],
+            cwd=tmp,
+            env=env_p13_watch,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            t0 = time.monotonic()
+            while not p13_ready.exists():
+                assert watch_proc.poll() is None, f"P1-3: watch exited early: {watch_proc.communicate()}"
+                assert time.monotonic() - t0 < 30, "P1-3: timed out waiting for watch child ready marker"
+                time.sleep(0.05)
+
+            wl_p13_dir = p13_xdg / "sidra" / "watch-live"
+            wl_bins = [p for p in wl_p13_dir.iterdir() if p.is_file() and p.name.startswith("w_") and not p.name.endswith(".lock")]
+            wl_locks = [p for p in wl_p13_dir.iterdir() if p.is_file() and p.name.endswith(".lock")]
+            assert len(wl_bins) == 1 and len(wl_locks) == 1, f"P1-3: expected 1 watch bin + 1 lock, got {wl_bins}, {wl_locks}"
+            active_wbin = wl_bins[0]
+            active_wlock = wl_locks[0]
+
+            # Backdate active watch binary & lock by 650s (> 600s kStaleTmpAgeMs!)
+            age_650 = int(time.time()) - 650
+            os.utime(active_wbin, (age_650, age_650))
+            os.utime(active_wlock, (age_650, age_650))
+
+            # Trigger auto-GC, `cache gc --max-age 0`, AND `cache clean` while watch is STILL LIVE
+            env_p13_gc = make_xdg_env(p13_home, xdg_cache=p13_xdg, extra={"SIDRA_CACHE_GC_INTERVAL_SECS": "0"})
+            run_cmd([str(sidra_bin), "check"], cwd=proj, env=env_p13_gc)
+            assert active_wbin.exists() and active_wlock.exists(), "P1-3: auto-GC deleted live watch binary aged >600s!"
+            run_cmd([str(sidra_bin), "cache", "gc", "--max-age", "0"], env=env_p13_gc)
+            assert active_wbin.exists() and active_wlock.exists(), "P1-3: cache gc --max-age 0 deleted live watch binary!"
+            run_cmd([str(sidra_bin), "cache", "clean", "--scripts"], env=env_p13_gc)
+            assert active_wbin.exists() and active_wlock.exists(), "P1-3: cache clean --scripts deleted live watch binary!"
+        finally:
+            # Simulate hard crash (SIGKILL) of watch parent, and signal child to exit cleanly so zero orphan procs remain
+            watch_proc.kill()
+            watch_proc.wait(timeout=5)
+            p13_stop.write_text("stop\n", encoding="utf-8")
+
+        # Now the watch process is dead -> kernel released LOCK_SH -> auto-GC MUST reclaim orphan binary + lock!
+        env_p13_after = make_xdg_env(p13_home, xdg_cache=p13_xdg, extra={"SIDRA_CACHE_GC_INTERVAL_SECS": "0"})
+        run_cmd([str(sidra_bin), "check"], cwd=proj, env=env_p13_after)
+        assert not active_wbin.exists(), "P1-3: auto-GC failed to reclaim dead watch binary after SIGKILL!"
+        assert not active_wlock.exists(), "P1-3: auto-GC failed to reclaim dead watch lock after SIGKILL!"
+
+print("PASS [cache_governance]: XDG resolution, 2-hex sharding, Tier-1 generations/installed protection, Tier-2 lazy-touch/TTL/watch-live, Tier-3 byte-cap/auto-GC/tie-break, O_NOFOLLOW symlinks, strict ownership/FIFO/custom-clean, OS RW lock fail-closed/in-flight safety, overflow checks, R1 regressions & concurrency verified")
 PYEOF

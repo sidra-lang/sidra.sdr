@@ -1,6 +1,7 @@
 #!/bin/sh
 # End-to-end test suite for the self-hosted Sidra compiler (`sidra.sdr`)
 set -eu
+unset XDG_CACHE_HOME
 
 if [ -n "${SIDRA_TEST_SHARD:-}" ] || { [ "${SIDRA_TEST_JOBS:-}" != "1" ] && [ "${SIDRA_TEST_SERIAL:-0}" != "1" ]; }; then
     _PY="${PYTHON:-}"
@@ -26,7 +27,6 @@ CC="${CC:-clang}"
 SIDRA_BIN="${SIDRA_BIN:-./build/sidra2}"
 SIDRA_RUNTIME="${SIDRA_RUNTIME:-./build/libsidra_runtime.a}"
 export SIDRA_RUNTIME
-unset XDG_CACHE_HOME
 
 UNAME_S="$(uname -s)"
 UNAME_M="$(uname -m)"
