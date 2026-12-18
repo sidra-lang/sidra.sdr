@@ -36878,7 +36878,7 @@ def check_every_ret_has(body, marker, fn_name):
     # Split into basic blocks and verify every block containing a `ret ` instruction
     # either contains `marker` itself or has all paths through a single join block containing `marker`
     blocks = re.split(r'\n(?=[^\s;][^:\n]*:)', "\n" + body)
-    ret_blocks = [b for b in blocks if re.search(r'^\s+ret\b', b, re.M)]
+    ret_blocks = [b for b in blocks if re.search(r'^\s*ret\b', b, re.M)]
     assert ret_blocks, f"no ret in {fn_name}"
     for rb in ret_blocks:
         assert marker in rb, f"ret block in {fn_name} missing {marker}:\n{rb}"
