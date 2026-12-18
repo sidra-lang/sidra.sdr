@@ -20775,12 +20775,11 @@ EOF
         echo "FAIL [p22_bad_cc_should_fail]: expected build with failing CC to fail" >&2
         exit 1
     fi
-    for T82_TMP in "$T82_PROJ/build/cache/cgu"/*.tmp.*.ll "$T82_PROJ/build/cache/cgu"/*.tmp.*.o; do
-        if [ -e "$T82_TMP" ]; then
-            echo "FAIL [p22_fail_cleanup]: leftover CGU temp file found: $T82_TMP" >&2
-            exit 1
-        fi
-    done
+    T82_LEFTOVER="$(find "$T82_PROJ/build/cache" -type f \( -name '*.tmp.*.ll' -o -name '*.tmp.*.o' \) 2>/dev/null | head -n1)"
+    if [ -n "$T82_LEFTOVER" ]; then
+        echo "FAIL [p22_fail_cleanup]: leftover CGU temp file found: $T82_LEFTOVER" >&2
+        exit 1
+    fi
 fi
 # 82e. Disjoint keys: large user modules named `__small_0`, `__root`, and `__inst_a` each get dedicated CGUs
 T82_COL="$TMP_DIR/t82_small0_col"
@@ -20848,7 +20847,7 @@ if [ "$IS_WIN" -eq 0 ] && command -v nm >/dev/null 2>&1; then
     T82_BIG_OBJ=""
     T82_ROOT_OBJ=""
     T82_INSTA_OBJ=""
-    for T82_O in "$T82_COL/build/cache/cgu"/*.o; do
+    for T82_O in $(find "$T82_COL/build/cache" -type f -name 'cgu_*.o' 2>/dev/null); do
         if nm -g "$T82_O" 2>/dev/null | grep -E " [Tt] .*__small_0\.big_fn" >/dev/null 2>&1; then
             T82_BIG_OBJ="$T82_O"
         fi
@@ -20923,7 +20922,7 @@ if [ -z "$T82_IC_TOT" ] || [ "$T82_IC_TOT" -ge 13 ]; then
 fi
 if [ "$IS_WIN" -eq 0 ] && command -v nm >/dev/null 2>&1; then
     T82_IC_OBJ=""
-    for T82_O in "$T82_IC/build/cache/cgu"/*.o; do
+    for T82_O in $(find "$T82_IC/build/cache" -type f -name 'cgu_*.o' 2>/dev/null); do
         if nm -g "$T82_O" 2>/dev/null | grep -E " [Tt] .*alpha\.inner\.closure\.large\.big_ic" >/dev/null 2>&1; then
             T82_IC_OBJ="$T82_O"
             break
@@ -21198,7 +21197,7 @@ use dep.lib.addSum
 def main(): Void = { let _ = addSum(1); () }
 EOF
 (cd "$T83_ROOT/app" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check >/dev/null 2>&1)
-for T83_CF in "$T83_HOME/cache/build/proj/sdrmeta"/*.sdrmeta; do
+for T83_CF in $(find "$T83_HOME/cache/build" -type f -name '*.sdrmeta' 2>/dev/null); do
     printf '#sdrmeta-corrupt\tbroken\n' > "$T83_CF"
 done
 (cd "$T83_ROOT/app" && SIDRA_HOME="$T83_HOME" "$ABS_SIDRA_83" check >/dev/null 2>&1)
@@ -21456,7 +21455,7 @@ fi
 T83_COR_HOME="$T83_ROOT/cor_home"
 mkdir -p "$T83_COR_HOME"
 (cd "$T83_ORD/app" && SIDRA_HOME="$T83_COR_HOME" "$ABS_SIDRA_83" check >/dev/null 2>&1)
-for T83_CF in "$T83_COR_HOME/cache/build/proj/sdrmeta"/chk_*.sdrmeta; do
+for T83_CF in $(find "$T83_COR_HOME/cache/build" -type f -name 'chk_*.sdrmeta' 2>/dev/null); do
     sed 's/deprecated/deprecateX/' "$T83_CF" > "$T83_CF.mut" && mv "$T83_CF.mut" "$T83_CF"
 done
 T83_COR_ERR="$T83_ROOT/cor.err"
@@ -21487,7 +21486,7 @@ fi
 T83_HDR_HOME="$T83_ROOT/hdr_home"
 mkdir -p "$T83_HDR_HOME"
 (cd "$T83_PUR/app" && SIDRA_HOME="$T83_HDR_HOME" "$ABS_SIDRA_83" check >/dev/null 2>&1)
-for T83_PF in "$T83_HDR_HOME/cache/build/proj/sdrmeta"/pkg_*.sdrmeta; do
+for T83_PF in $(find "$T83_HDR_HOME/cache/build" -type f -name 'pkg_*.sdrmeta' 2>/dev/null); do
     awk -F '\t' 'BEGIN{OFS="\t"} NR==1{$4=($4=="1"?"0":"1")} {print}' "$T83_PF" > "$T83_PF.mut" && mv "$T83_PF.mut" "$T83_PF"
 done
 printf '\n// trigger layer2 lookup\n' >> "$T83_PUR/app/src/main.sdr"
@@ -22149,17 +22148,18 @@ assert_eq "p33_upstream_pkg_invalidation" "57|1|10|201|12|22" "$("$T86_ROOT/app_
 
 # 86c. Resilience (split per fallback path):
 # Reset cgu cache dir and do one clean --dev build so every .ref/.o belongs to this exact build.
-rm -rf "$T86_ROOT/home/cache/build/cgu" "$T86_ROOT/app_dev_bin"
+rm -rf "$T86_ROOT/home/cache/build/gen" "$T86_ROOT/home/cache/build/cgu" "$T86_ROOT/app_dev_bin"
 (cd "$T86_ROOT/app" && SIDRA_HOME="$T86_ROOT/home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/app_dev_bin")
 assert_eq "p33_clean_cgu_seed" "57|1|10|201|12|22" "$("$T86_ROOT/app_dev_bin")"
 # (1) Corrupt ONLY 1 active cgu_s_*.ref -> rebuild misses pre-emit for 1 CGU but reuses existing .o (cgu_miss=0)
-T86_ONE_REF="$(ls "$T86_ROOT/home/cache/build/cgu/"cgu_s_*.ref 2>/dev/null | head -n1)"
+T86_ONE_REF="$(find "$T86_ROOT/home/cache/build" -type f -name 'cgu_s_*.ref' 2>/dev/null | head -n1)"
 if [ -z "$T86_ONE_REF" ]; then
     echo "FAIL [p33_ref_exists]: expected at least one cgu_s_*.ref file" >&2
     exit 1
 fi
 T86_ONE_OBJ="$(awk -F '\t' '{print $3}' "$T86_ONE_REF")"
-if [ -z "$T86_ONE_OBJ" ] || [ ! -f "$T86_ROOT/home/cache/build/cgu/$T86_ONE_OBJ" ]; then
+T86_ONE_OBJ_PATH="$(find "$T86_ROOT/home/cache/build" -type f -name "$T86_ONE_OBJ" 2>/dev/null | head -n1)"
+if [ -z "$T86_ONE_OBJ" ] || [ -z "$T86_ONE_OBJ_PATH" ] || [ ! -f "$T86_ONE_OBJ_PATH" ]; then
     echo "FAIL [p33_ref_obj_exists]: expected valid .o referenced by $T86_ONE_REF, got '$T86_ONE_OBJ'" >&2
     exit 1
 fi
@@ -22172,7 +22172,7 @@ if ! grep -q "cgu_miss=0" "$T86_ROOT/corrupt_ref.stats"; then
     exit 1
 fi
 # (2) Delete ONLY 1 active .o referenced by that .ref -> rebuild recompiles exactly 1 CGU (cgu_miss=1)
-rm -f "$T86_ROOT/home/cache/build/cgu/$T86_ONE_OBJ" "$T86_ROOT/app_dev_bin"
+rm -f "$T86_ONE_OBJ_PATH" "$T86_ROOT/app_dev_bin"
 (cd "$T86_ROOT/app" && SIDRA_HOME="$T86_ROOT/home" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/app_dev_bin" 2>"$T86_ROOT/missing_obj.stats")
 assert_eq "p33_missing_obj_recovery" "57|1|10|201|12|22" "$("$T86_ROOT/app_dev_bin")"
 if ! grep -q "cgu_miss=1" "$T86_ROOT/missing_obj.stats"; then
@@ -22180,7 +22180,7 @@ if ! grep -q "cgu_miss=1" "$T86_ROOT/missing_obj.stats"; then
     exit 1
 fi
 # (3) Corrupt .sdrbuild and .sdrpub with truncated / malformed payload -> rebuild recovers cleanly
-for bf in "$T86_ROOT/home/cache/build/proj/sdrbuild/"*.sdrbuild "$T86_ROOT/home/cache/build/proj/sdrbuild/"*.sdrpub; do
+for bf in $(find "$T86_ROOT/home/cache/build" -type f \( -name '*.sdrbuild' -o -name '*.sdrpub' \) 2>/dev/null); do
     [ -f "$bf" ] && printf 'CORRUPTED_TRUNCATED' > "$bf"
 done
 rm -f "$T86_ROOT/app_dev_bin"
@@ -23753,7 +23753,7 @@ EOF
 (cd "$T88_ROOT/r2_heal" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/heal_cache" "$ABS_SIDRA_88" build --dev --runtime "$ABS_RT_88" -o "$T88_ROOT/binHeal" >/dev/null 2>&1)
 assert_eq "p42_r2_heal_cold" "15" "$("$T88_ROOT/binHeal")"
 T88_HEAL_COUNT=0
-for hf in "$T88_ROOT/heal_cache/proj/sdri/"*.sdrcgu "$T88_ROOT/heal_cache/proj/sdri/"*.sdri; do
+for hf in $(find "$T88_ROOT/heal_cache" -type f \( -name '*.sdrcgu' -o -name '*.sdri' \) 2>/dev/null); do
     if [ -f "$hf" ]; then
         : > "$hf"
         T88_HEAL_COUNT=$((T88_HEAL_COUNT + 1))
@@ -23766,7 +23766,7 @@ fi
 rm -f "$T88_ROOT/binHeal"
 (cd "$T88_ROOT/r2_heal" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/heal_cache" "$ABS_SIDRA_88" build --dev --runtime "$ABS_RT_88" -o "$T88_ROOT/binHeal" >/dev/null 2>&1)
 assert_eq "p42_r2_heal_rebuild" "15" "$("$T88_ROOT/binHeal")"
-for hf in "$T88_ROOT/heal_cache/proj/sdri/"*.sdrcgu "$T88_ROOT/heal_cache/proj/sdri/"*.sdri; do
+for hf in $(find "$T88_ROOT/heal_cache" -type f \( -name '*.sdrcgu' -o -name '*.sdri' \) 2>/dev/null); do
     if [ -f "$hf" ] && [ ! -s "$hf" ]; then
         echo "FAIL [p42_r2_heal_still_empty]: corrupted 0-byte snapshot did not self-heal: $hf" >&2
         exit 1
@@ -37390,6 +37390,10 @@ PASS=$((PASS + 1))
 
 # 138. Core monomorphization SSOT concrete constraint & negative auto-concept soundness
 SIDRA_BIN="$SIDRA_BIN" sh tests/mono_neg_auto_constraint.sh
+PASS=$((PASS + 1))
+
+# 139. Three-tier sharded build cache governance (2-hex sharding, compiler generations, Idle TTL + lazy touch, Tier-3 backstop, legacy flat GC & concurrency)
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/cache_governance.sh
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"

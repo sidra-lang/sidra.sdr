@@ -41,6 +41,16 @@ _Static_assert(offsetof(sdr_os_stat_t, kind) == 0 &&
 
 int64_t sdr_sys_fd_write(int32_t fd, const void *buf, int64_t len);
 
+static int sdr_is_single_component(const char *name)
+{
+    if (name == NULL || name[0] == '\0') return 0;
+    if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) return 0;
+    for (const char *p = name; *p != '\0'; ++p) {
+        if (*p == '/' || *p == '\\') return 0;
+    }
+    return 1;
+}
+
 #if defined(_WIN32)
 
 #include "include/sdr_win32_internal.h"
@@ -75,24 +85,29 @@ int32_t sdr_os_stat(const char *path, int32_t mode, sdr_os_stat_t *out)
             if (wlen == 3u && wp[1] == L':') break;
             wp[--wlen] = L'\0';
         }
-        DWORD attrs = GetFileAttributesW(wp);
+        WIN32_FILE_ATTRIBUTE_DATA fad;
+        BOOL ok = GetFileAttributesExW(wp, GetFileExInfoStandard, &fad);
+        DWORD err = ok ? 0 : GetLastError();
         free(wp);
-        if (attrs == INVALID_FILE_ATTRIBUTES) {
-            DWORD err = GetLastError();
+        if (!ok) {
             if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) out->kind = 0;
             else out->kind = -1;
             return -1;
         }
+        DWORD attrs = fad.dwFileAttributes;
         if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
             out->kind = (attrs & FILE_ATTRIBUTE_DIRECTORY) ? 4 : 3;
             return 0;
         }
         if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
             out->kind = 2;
+            out->mtime_ms = sdr_filetime_to_unix_ms(fad.ftLastWriteTime);
             return 0;
         }
         out->kind = 1;
         out->is_reg = 1;
+        out->size = (int64_t)(((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow);
+        out->mtime_ms = sdr_filetime_to_unix_ms(fad.ftLastWriteTime);
         return 0;
     }
 
@@ -715,6 +730,11 @@ int32_t sdr_sys_touch_file(const char *path)
     if (path == NULL || path[0] == '\0') return -1;
     wchar_t *wpath = sdr_utf8_to_wide(path);
     if (wpath == NULL) return -1;
+    DWORD attrs = GetFileAttributesW(wpath);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
+        free(wpath);
+        return -1;
+    }
     HANDLE h = CreateFileW(wpath, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     free(wpath);
     if (h == INVALID_HANDLE_VALUE) return -1;
@@ -723,6 +743,256 @@ int32_t sdr_sys_touch_file(const char *path)
     int32_t ok = SetFileTime(h, NULL, NULL, &ft) ? 0 : -1;
     CloseHandle(h);
     return ok;
+}
+
+int64_t sdr_sys_disk_free_bytes(const char *path)
+{
+    if (path == NULL || path[0] == '\0') return -1;
+    wchar_t *wpath = sdr_utf8_to_wide(path);
+    if (wpath == NULL) return -1;
+    ULARGE_INTEGER avail;
+    BOOL ok = GetDiskFreeSpaceExW(wpath, &avail, NULL, NULL);
+    free(wpath);
+    if (!ok) return -1;
+    return (avail.QuadPart > (ULONGLONG)INT64_MAX) ? INT64_MAX : (int64_t)avail.QuadPart;
+}
+
+/* OS-native reader-writer file lock (Win32 LockFileEx; auto-released by kernel on exit/crash).
+ * mode: 0=SH blocking, 1=SH non-blocking, 2=EX blocking, 3=EX non-blocking.
+ * Returns: >0 handle on success, 0 on BUSY (non-blocking), -1 on error. */
+int64_t sdr_sys_flock_open(const char *path, int32_t mode)
+{
+    if (path == NULL || path[0] == '\0') return -1;
+    wchar_t *wpath = sdr_utf8_to_wide(path);
+    if (wpath == NULL) return -1;
+    DWORD attrs = GetFileAttributesW(wpath);
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
+        free(wpath);
+        return -1;
+    }
+    HANDLE h = CreateFileW(
+        wpath, GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    DWORD flags = ((mode == 2 || mode == 3) ? LOCKFILE_EXCLUSIVE_LOCK : 0)
+                | ((mode == 1 || mode == 3) ? LOCKFILE_FAIL_IMMEDIATELY : 0);
+    if (!LockFileEx(h, flags, 0, 1, 0, &ov)) {
+        DWORD err = GetLastError();
+        CloseHandle(h);
+        return (err == ERROR_LOCK_VIOLATION) ? 0 : -1;
+    }
+    return (int64_t)(uintptr_t)h;
+}
+
+int32_t sdr_sys_flock_downgrade(int64_t handle)
+{
+    if (handle <= 0) return -1;
+    HANDLE h = (HANDLE)(uintptr_t)handle;
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    if (!UnlockFileEx(h, 0, 1, 0, &ov)) return -1;
+    memset(&ov, 0, sizeof(ov));
+    return LockFileEx(h, 0, 0, 1, 0, &ov) ? 0 : -1;
+}
+
+int32_t sdr_sys_flock_close(int64_t handle)
+{
+    if (handle <= 0) return -1;
+    HANDLE h = (HANDLE)(uintptr_t)handle;
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    (void)UnlockFileEx(h, 0, 1, 0, &ov);
+    return CloseHandle(h) ? 0 : -1;
+}
+
+typedef struct {
+    char *utf8_path;
+} sdr_win_safedir_t;
+
+static char *sdr_win_join_child(const char *parent, const char *name)
+{
+    size_t lp = strlen(parent);
+    size_t ln = strlen(name);
+    while (lp > 1u && (parent[lp - 1u] == '/' || parent[lp - 1u] == '\\')) {
+        if (lp == 3u && parent[1] == ':') break;
+        lp--;
+    }
+    char *out = (char *)malloc(lp + ln + 2u);
+    if (out == NULL) return NULL;
+    memcpy(out, parent, lp);
+    out[lp] = '\\';
+    memcpy(out + lp + 1u, name, ln + 1u);
+    return out;
+}
+
+void *sdr_sys_safedir_open_root(const char *path)
+{
+    if (path == NULL || path[0] == '\0') return NULL;
+    wchar_t *wp = sdr_utf8_to_wide(path);
+    if (wp == NULL) return NULL;
+    size_t wlen = wcslen(wp);
+    while (wlen > 1u && (wp[wlen - 1u] == L'/' || wp[wlen - 1u] == L'\\')) {
+        if (wlen == 3u && wp[1] == L':') break;
+        wp[--wlen] = L'\0';
+    }
+    DWORD attrs = GetFileAttributesW(wp);
+    free(wp);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) || !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        return NULL;
+    }
+    sdr_win_safedir_t *d = (sdr_win_safedir_t *)malloc(sizeof(sdr_win_safedir_t));
+    if (d == NULL) return NULL;
+    size_t len = strlen(path);
+    d->utf8_path = (char *)malloc(len + 1u);
+    if (d->utf8_path == NULL) {
+        free(d);
+        return NULL;
+    }
+    memcpy(d->utf8_path, path, len + 1u);
+    return (void *)d;
+}
+
+void *sdr_sys_safedir_open_child(void *parent, const char *name)
+{
+    if (parent == NULL || !sdr_is_single_component(name)) return NULL;
+    sdr_win_safedir_t *p = (sdr_win_safedir_t *)parent;
+    char *child = sdr_win_join_child(p->utf8_path, name);
+    if (child == NULL) return NULL;
+    void *res = sdr_sys_safedir_open_root(child);
+    free(child);
+    return res;
+}
+
+void sdr_sys_safedir_close(void *dir)
+{
+    if (dir == NULL) return;
+    sdr_win_safedir_t *d = (sdr_win_safedir_t *)dir;
+    free(d->utf8_path);
+    free(d);
+}
+
+void *sdr_sys_safedir_iter_open(void *dir)
+{
+    if (dir == NULL) return NULL;
+    sdr_win_safedir_t *d = (sdr_win_safedir_t *)dir;
+    return sdr_sys_dir_open(d->utf8_path);
+}
+
+int32_t sdr_sys_safedir_stat(void *dir, const char *name, int64_t *out_pair)
+{
+    if (out_pair != NULL) { out_pair[0] = -1; out_pair[1] = -1; }
+    if (dir == NULL || !sdr_is_single_component(name)) return -1;
+    sdr_win_safedir_t *d = (sdr_win_safedir_t *)dir;
+    char *child = sdr_win_join_child(d->utf8_path, name);
+    if (child == NULL) return -1;
+    sdr_os_stat_t st;
+    int32_t rc = sdr_os_stat(child, 0, &st);
+    free(child);
+    if (out_pair != NULL && rc == 0) {
+        out_pair[0] = st.size;
+        out_pair[1] = st.mtime_ms;
+    }
+    return st.kind;
+}
+
+int32_t sdr_sys_safedir_unlink_reg(void *dir, const char *name)
+{
+    if (dir == NULL || !sdr_is_single_component(name)) return -1;
+    sdr_win_safedir_t *d = (sdr_win_safedir_t *)dir;
+    char *child = sdr_win_join_child(d->utf8_path, name);
+    if (child == NULL) return -1;
+    wchar_t *wp = sdr_utf8_to_wide(child);
+    free(child);
+    if (wp == NULL) return -1;
+    DWORD attrs = GetFileAttributesW(wp);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
+        free(wp);
+        return -1;
+    }
+    if (attrs & FILE_ATTRIBUTE_READONLY) {
+        SetFileAttributesW(wp, attrs & ~FILE_ATTRIBUTE_READONLY);
+    }
+    BOOL ok = DeleteFileW(wp);
+    free(wp);
+    return ok ? 0 : -1;
+}
+
+int32_t sdr_sys_safedir_rmdir(void *dir, const char *name)
+{
+    if (dir == NULL || !sdr_is_single_component(name)) return -1;
+    sdr_win_safedir_t *d = (sdr_win_safedir_t *)dir;
+    char *child = sdr_win_join_child(d->utf8_path, name);
+    if (child == NULL) return -1;
+    wchar_t *wp = sdr_utf8_to_wide(child);
+    free(child);
+    if (wp == NULL) return -1;
+    DWORD attrs = GetFileAttributesW(wp);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) || !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        free(wp);
+        return -1;
+    }
+    BOOL ok = RemoveDirectoryW(wp);
+    free(wp);
+    return ok ? 0 : -1;
+}
+
+int32_t sdr_sys_safedir_rename_child(void *dir, const char *old_name, const char *new_name)
+{
+    if (dir == NULL || !sdr_is_single_component(old_name) || !sdr_is_single_component(new_name)) return -1;
+    sdr_win_safedir_t *d = (sdr_win_safedir_t *)dir;
+    char *c_old = sdr_win_join_child(d->utf8_path, old_name);
+    char *c_new = sdr_win_join_child(d->utf8_path, new_name);
+    if (c_old == NULL || c_new == NULL) {
+        free(c_old);
+        free(c_new);
+        return -1;
+    }
+    wchar_t *w_old = sdr_utf8_to_wide(c_old);
+    wchar_t *w_new = sdr_utf8_to_wide(c_new);
+    free(c_old);
+    free(c_new);
+    if (w_old == NULL || w_new == NULL) {
+        free(w_old);
+        free(w_new);
+        return -1;
+    }
+    DWORD attrs = GetFileAttributesW(w_old);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        free(w_old);
+        free(w_new);
+        return -1;
+    }
+    BOOL ok = MoveFileExW(w_old, w_new, 0);
+    free(w_old);
+    free(w_new);
+    return ok ? 0 : -1;
+}
+
+int32_t sdr_sys_safedir_read_small(void *dir, const char *name, char *buf, int32_t cap)
+{
+    if (dir == NULL || !sdr_is_single_component(name) || buf == NULL || cap <= 0) return -1;
+    sdr_win_safedir_t *d = (sdr_win_safedir_t *)dir;
+    char *child = sdr_win_join_child(d->utf8_path, name);
+    if (child == NULL) return -1;
+    wchar_t *wp = sdr_utf8_to_wide(child);
+    free(child);
+    if (wp == NULL) return -1;
+    DWORD attrs = GetFileAttributesW(wp);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
+        free(wp);
+        return -1;
+    }
+    HANDLE h = CreateFileW(wp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wp);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    DWORD got = 0;
+    BOOL ok = ReadFile(h, buf, (DWORD)cap, &got, NULL);
+    CloseHandle(h);
+    return ok ? (int32_t)got : -1;
 }
 
 /* ---- Dynamic Library Loading (`sys.ffi`) ---- */
@@ -801,13 +1071,35 @@ int32_t sdr_dlclose(void *handle)
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #endif
+
+static const char *sdr_posix_trim_trailing_slashes(const char *path, char *stack_buf, size_t stack_cap, char **heap_out)
+{
+    *heap_out = NULL;
+    size_t len = strlen(path);
+    size_t trimmed = len;
+    while (trimmed > 1u && path[trimmed - 1u] == '/') {
+        trimmed--;
+    }
+    if (trimmed == len) return path;
+    char *dst = stack_buf;
+    if (trimmed + 1u > stack_cap) {
+        dst = (char *)malloc(trimmed + 1u);
+        if (dst == NULL) return NULL;
+        *heap_out = dst;
+    }
+    memcpy(dst, path, trimmed);
+    dst[trimmed] = '\0';
+    return dst;
+}
 
 int32_t sdr_os_stat(const char *path, int32_t mode, sdr_os_stat_t *out)
 {
@@ -821,15 +1113,36 @@ int32_t sdr_os_stat(const char *path, int32_t mode, sdr_os_stat_t *out)
 
     struct stat st;
     if (mode == 0) {
-        if (lstat(path, &st) != 0) {
-            if (errno == ENOENT || errno == ENOTDIR) out->kind = 0;
+        char stack_buf[1024];
+        char *heap_buf = NULL;
+        const char *lpath = sdr_posix_trim_trailing_slashes(path, stack_buf, sizeof(stack_buf), &heap_buf);
+        if (lpath == NULL) return -1;
+        int rc = lstat(lpath, &st);
+        int err = (rc != 0) ? errno : 0;
+        free(heap_buf);
+        if (rc != 0) {
+            if (err == ENOENT || err == ENOTDIR) out->kind = 0;
             else out->kind = -1;
             return -1;
         }
         if (S_ISLNK(st.st_mode)) out->kind = 3;
         else if (S_ISDIR(st.st_mode)) out->kind = 2;
-        else out->kind = 1;
+        else if (S_ISREG(st.st_mode)) out->kind = 1;
+        else out->kind = 5;
         out->is_reg = S_ISREG(st.st_mode) ? 1 : 0;
+        out->size = out->is_reg ? (int64_t)st.st_size : -1;
+        int64_t lm_sec = (int64_t)st.st_mtime;
+        int64_t lm_nsec = 0;
+#if defined(__APPLE__)
+        lm_sec = (int64_t)st.st_mtimespec.tv_sec;
+        lm_nsec = (int64_t)st.st_mtimespec.tv_nsec;
+#elif defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200809L
+        lm_sec = (int64_t)st.st_mtim.tv_sec;
+        lm_nsec = (int64_t)st.st_mtim.tv_nsec;
+#endif
+        out->mtime_sec = lm_sec;
+        out->mtime_nsec = lm_nsec;
+        out->mtime_ms = lm_sec * 1000LL + lm_nsec / 1000000LL;
         return 0;
     }
 
@@ -1183,7 +1496,208 @@ int32_t sdr_sys_copy_file_acl(const char *src, const char *dst)
 int32_t sdr_sys_touch_file(const char *path)
 {
     if (path == NULL || path[0] == '\0') return -1;
-    return utimensat(AT_FDCWD, path, NULL, 0) == 0 ? 0 : -1;
+    return utimensat(AT_FDCWD, path, NULL, AT_SYMLINK_NOFOLLOW) == 0 ? 0 : -1;
+}
+
+int64_t sdr_sys_disk_free_bytes(const char *path)
+{
+    if (path == NULL || path[0] == '\0') return -1;
+    struct statvfs st;
+    if (statvfs(path, &st) != 0) return -1;
+    uint64_t fr = (st.f_frsize > 0) ? (uint64_t)st.f_frsize : (uint64_t)st.f_bsize;
+    if (fr == 0) return -1;
+    uint64_t avail = (uint64_t)st.f_bavail;
+    if (avail > (uint64_t)INT64_MAX / fr) return INT64_MAX;
+    return (int64_t)(avail * fr);
+}
+
+/* OS-native reader-writer file lock (POSIX flock with O_NOFOLLOW|O_CLOEXEC).
+ * Never unlinked on close; kernel releases lock automatically on process exit/crash.
+ * mode: 0=SH blocking, 1=SH non-blocking, 2=EX blocking, 3=EX non-blocking.
+ * Returns: >0 handle (fd+1) on success, 0 on EWOULDBLOCK, -1 on error. */
+int64_t sdr_sys_flock_open(const char *path, int32_t mode)
+{
+    if (path == NULL || path[0] == '\0') return -1;
+    int fd = open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
+    int op = ((mode == 2 || mode == 3) ? LOCK_EX : LOCK_SH)
+           | ((mode == 1 || mode == 3) ? LOCK_NB : 0);
+    int rc;
+    do {
+        rc = flock(fd, op);
+    } while (rc != 0 && errno == EINTR);
+    if (rc != 0) {
+        int err = errno;
+        close(fd);
+        return (err == EWOULDBLOCK || err == EAGAIN) ? 0 : -1;
+    }
+    return (int64_t)fd + 1;
+}
+
+int32_t sdr_sys_flock_downgrade(int64_t handle)
+{
+    if (handle <= 0) return -1;
+    int fd = (int)(handle - 1);
+    int rc;
+    do {
+        rc = flock(fd, LOCK_SH);
+    } while (rc != 0 && errno == EINTR);
+    return (rc == 0) ? 0 : -1;
+}
+
+int32_t sdr_sys_flock_close(int64_t handle)
+{
+    if (handle <= 0) return -1;
+    int fd = (int)(handle - 1);
+    (void)flock(fd, LOCK_UN);
+    return (close(fd) == 0) ? 0 : -1;
+}
+
+static int64_t sdr_posix_stat_mtime_ms(const struct stat *st)
+{
+    int64_t sec = (int64_t)st->st_mtime;
+    int64_t nsec = 0;
+#if defined(__APPLE__)
+    sec = (int64_t)st->st_mtimespec.tv_sec;
+    nsec = (int64_t)st->st_mtimespec.tv_nsec;
+#elif defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200809L
+    sec = (int64_t)st->st_mtim.tv_sec;
+    nsec = (int64_t)st->st_mtim.tv_nsec;
+#endif
+    return sec * 1000LL + nsec / 1000000LL;
+}
+
+void *sdr_sys_safedir_open_root(const char *path)
+{
+    if (path == NULL || path[0] == '\0') return NULL;
+    char stack_buf[1024];
+    char *heap_buf = NULL;
+    const char *clean = sdr_posix_trim_trailing_slashes(path, stack_buf, sizeof(stack_buf), &heap_buf);
+    if (clean == NULL) return NULL;
+    int fd = open(clean, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    free(heap_buf);
+    if (fd < 0) return NULL;
+    return (void *)(intptr_t)(fd + 1);
+}
+
+void *sdr_sys_safedir_open_child(void *parent, const char *name)
+{
+    if (parent == NULL || !sdr_is_single_component(name)) return NULL;
+    int pfd = (int)((intptr_t)parent - 1);
+    int cfd = openat(pfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (cfd < 0) return NULL;
+    return (void *)(intptr_t)(cfd + 1);
+}
+
+void sdr_sys_safedir_close(void *dir)
+{
+    if (dir == NULL) return;
+    int fd = (int)((intptr_t)dir - 1);
+    close(fd);
+}
+
+void *sdr_sys_safedir_iter_open(void *dir)
+{
+    if (dir == NULL) return NULL;
+    int fd = (int)((intptr_t)dir - 1);
+    int dfd = dup(fd);
+    if (dfd < 0) return NULL;
+    /* Rewind dup'd directory offset in case dir was iterated earlier. */
+    (void)lseek(dfd, 0, SEEK_SET);
+    DIR *dp = fdopendir(dfd);
+    if (dp == NULL) {
+        close(dfd);
+        return NULL;
+    }
+    return (void *)dp;
+}
+
+int32_t sdr_sys_safedir_stat(void *dir, const char *name, int64_t *out_pair)
+{
+    if (out_pair != NULL) { out_pair[0] = -1; out_pair[1] = -1; }
+    if (dir == NULL || !sdr_is_single_component(name)) return -1;
+    int fd = (int)((intptr_t)dir - 1);
+    struct stat st;
+    if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        return (errno == ENOENT || errno == ENOTDIR) ? 0 : -1;
+    }
+    int32_t kind;
+    if (S_ISLNK(st.st_mode)) kind = 3;
+    else if (S_ISDIR(st.st_mode)) kind = 2;
+    else if (S_ISREG(st.st_mode)) kind = 1;
+    else kind = 5;
+    if (out_pair != NULL) {
+        out_pair[0] = S_ISREG(st.st_mode) ? (int64_t)st.st_size : -1;
+        out_pair[1] = sdr_posix_stat_mtime_ms(&st);
+    }
+    return kind;
+}
+
+int32_t sdr_sys_safedir_unlink_reg(void *dir, const char *name)
+{
+    if (dir == NULL || !sdr_is_single_component(name)) return -1;
+    int fd = (int)((intptr_t)dir - 1);
+    struct stat st;
+    if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode)) {
+        return -1;
+    }
+    return (unlinkat(fd, name, 0) == 0) ? 0 : -1;
+}
+
+int32_t sdr_sys_safedir_rmdir(void *dir, const char *name)
+{
+    if (dir == NULL || !sdr_is_single_component(name)) return -1;
+    int fd = (int)((intptr_t)dir - 1);
+    struct stat st;
+    if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISDIR(st.st_mode)) {
+        return -1;
+    }
+    return (unlinkat(fd, name, AT_REMOVEDIR) == 0) ? 0 : -1;
+}
+
+int32_t sdr_sys_safedir_rename_child(void *dir, const char *old_name, const char *new_name)
+{
+    if (dir == NULL || !sdr_is_single_component(old_name) || !sdr_is_single_component(new_name)) return -1;
+    int fd = (int)((intptr_t)dir - 1);
+    struct stat st;
+    if (fstatat(fd, old_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || S_ISLNK(st.st_mode)) {
+        return -1;
+    }
+    return (renameat(fd, old_name, fd, new_name) == 0) ? 0 : -1;
+}
+
+int32_t sdr_sys_safedir_read_small(void *dir, const char *name, char *buf, int32_t cap)
+{
+    if (dir == NULL || !sdr_is_single_component(name) || buf == NULL || cap <= 0) return -1;
+    int pfd = (int)((intptr_t)dir - 1);
+    struct stat st;
+    if (fstatat(pfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode)) {
+        return -1;
+    }
+    int fd = openat(pfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return -1;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
+    int32_t total = 0;
+    while (total < cap) {
+        ssize_t n = read(fd, buf + total, (size_t)(cap - total));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (n == 0) break;
+        total += (int32_t)n;
+    }
+    close(fd);
+    return total;
 }
 
 /* ---- Dynamic Library Loading (`sys.ffi`) ---- */
@@ -1209,3 +1723,16 @@ int32_t sdr_dlclose(void *handle)
 }
 
 #endif /* !defined(_WIN32) */
+
+/* Single-syscall lstat returning kind (0=missing, 1=file, 2=dir, 3=symlink, 4=dir-symlink, -1=err)
+ * and populating out_pair[0] = size, out_pair[1] = mtime_ms without following symlinks. */
+int32_t sdr_sys_lstat_meta(const char *path, int64_t *out_pair)
+{
+    sdr_os_stat_t st;
+    int32_t rc = sdr_os_stat(path, 0, &st);
+    if (out_pair != NULL) {
+        out_pair[0] = (rc == 0) ? st.size : -1;
+        out_pair[1] = (rc == 0) ? st.mtime_ms : -1;
+    }
+    return st.kind;
+}
