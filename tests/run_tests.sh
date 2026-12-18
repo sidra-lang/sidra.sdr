@@ -37654,5 +37654,9 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/effects_pr3.sh
 PASS=$((PASS + 1))
 
+# 141. Wave 2B-2: Cross-Target Package Cache Reuse, Target-Sensitive Isolation, Parallel .bc/Archive Emission & Determinism
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/wave2b2_cross_target_cache_bc.sh
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
