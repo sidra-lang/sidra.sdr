@@ -954,6 +954,46 @@ def g(): Int = match f() {
         chk = subprocess.run([sidra_bin, "check", "--no-project", "--no-cache", rpath], capture_output=True, text=True)
         assert chk.returncode == 0, f"{label} renamed file failed sidra check: {chk.stdout}{chk.stderr}"
 
+    # 13. Cursor boundary regression: first char `r` (offset 0) vs second char `e` (offset 1) of `B.read`
+    # with an ordinary top-level `def read()` in scope must both resolve strictly to `B.read` (never `def read()`)
+    edge_txt = """effect A { def read(): Int }
+effect B { def read(): Int }
+def f(): Int / {A, B} = A.read() + B.read()
+def g(): Int = match f() {
+    effect A.read() -> resume(1),
+    effect B.read(), k -> resume(k, 2),
+}
+def read(): Int = 9
+def callPlain(): Int = read()
+"""
+    send({
+        "jsonrpc": "2.0", "method": "textDocument/didChange",
+        "params": {"textDocument": {"uri": uri, "version": 33}, "contentChanges": [{"text": edge_txt}]},
+    })
+    exp_edge_b = sorted([
+        tok_key(edge_txt, "effect B { def read(): Int }", len("effect B { def "), 4),
+        tok_key(edge_txt, "B.read()", 2, 4),
+        tok_key(edge_txt, "effect B.read(),", len("effect B."), 4),
+    ])
+    exp_edge_plain = sorted([
+        tok_key(edge_txt, "def read(): Int = 9", 4, 4),
+        tok_key(edge_txt, "= read()", 2, 4),
+    ])
+    for label, needle, offset, exp_line, exp_locs in [
+        ("arm_B_first_char_r", "effect B.read(),", len("effect B."), 1, exp_edge_b),
+        ("arm_B_second_char_e", "effect B.read(),", len("effect B.") + 1, 1, exp_edge_b),
+        ("arm_B_eff_first_char_B", "effect B.read(),", len("effect "), 1, None),
+        ("plain_read_first_char_r", "= read()", 2, 7, exp_edge_plain),
+    ]:
+        p = pos_of(edge_txt, needle, offset)
+        d_res = request("textDocument/definition", {"textDocument": {"uri": uri}, "position": p}).get("result") or {}
+        assert d_res.get("range", {}).get("start", {}).get("line") == exp_line, f"{label} def: {d_res}"
+        if exp_locs is not None:
+            rf_res = request("textDocument/references", {"textDocument": {"uri": uri}, "position": p, "context": {"includeDeclaration": True}}).get("result") or []
+            assert sorted(loc_key(x) for x in rf_res) == exp_locs, f"{label} refs: {rf_res} vs {exp_locs}"
+            rn_res = request("textDocument/rename", {"textDocument": {"uri": uri}, "position": p, "newName": "readVal"}).get("result")
+            assert edit_keys(rn_res) == exp_locs, f"{label} rename: {rn_res} vs {exp_locs}"
+
     request("shutdown")
     send({"jsonrpc": "2.0", "method": "exit"})
     proc.wait(timeout=10)
