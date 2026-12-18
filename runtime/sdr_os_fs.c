@@ -1081,6 +1081,26 @@ int32_t sdr_dlclose(void *handle)
 #include <mach-o/dyld.h>
 #endif
 
+static const char *sdr_posix_trim_trailing_slashes(const char *path, char *stack_buf, size_t stack_cap, char **heap_out)
+{
+    *heap_out = NULL;
+    size_t len = strlen(path);
+    size_t trimmed = len;
+    while (trimmed > 1u && path[trimmed - 1u] == '/') {
+        trimmed--;
+    }
+    if (trimmed == len) return path;
+    char *dst = stack_buf;
+    if (trimmed + 1u > stack_cap) {
+        dst = (char *)malloc(trimmed + 1u);
+        if (dst == NULL) return NULL;
+        *heap_out = dst;
+    }
+    memcpy(dst, path, trimmed);
+    dst[trimmed] = '\0';
+    return dst;
+}
+
 int32_t sdr_os_stat(const char *path, int32_t mode, sdr_os_stat_t *out)
 {
     if (out == NULL) return -1;
@@ -1093,8 +1113,15 @@ int32_t sdr_os_stat(const char *path, int32_t mode, sdr_os_stat_t *out)
 
     struct stat st;
     if (mode == 0) {
-        if (lstat(path, &st) != 0) {
-            if (errno == ENOENT || errno == ENOTDIR) out->kind = 0;
+        char stack_buf[1024];
+        char *heap_buf = NULL;
+        const char *lpath = sdr_posix_trim_trailing_slashes(path, stack_buf, sizeof(stack_buf), &heap_buf);
+        if (lpath == NULL) return -1;
+        int rc = lstat(lpath, &st);
+        int err = (rc != 0) ? errno : 0;
+        free(heap_buf);
+        if (rc != 0) {
+            if (err == ENOENT || err == ENOTDIR) out->kind = 0;
             else out->kind = -1;
             return -1;
         }
@@ -1491,7 +1518,7 @@ int64_t sdr_sys_disk_free_bytes(const char *path)
 int64_t sdr_sys_flock_open(const char *path, int32_t mode)
 {
     if (path == NULL || path[0] == '\0') return -1;
-    int fd = open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int fd = open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
     if (fd < 0) return -1;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
@@ -1548,7 +1575,12 @@ static int64_t sdr_posix_stat_mtime_ms(const struct stat *st)
 void *sdr_sys_safedir_open_root(const char *path)
 {
     if (path == NULL || path[0] == '\0') return NULL;
-    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    char stack_buf[1024];
+    char *heap_buf = NULL;
+    const char *clean = sdr_posix_trim_trailing_slashes(path, stack_buf, sizeof(stack_buf), &heap_buf);
+    if (clean == NULL) return NULL;
+    int fd = open(clean, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    free(heap_buf);
     if (fd < 0) return NULL;
     return (void *)(intptr_t)(fd + 1);
 }
@@ -1643,9 +1675,12 @@ int32_t sdr_sys_safedir_read_small(void *dir, const char *name, char *buf, int32
 {
     if (dir == NULL || !sdr_is_single_component(name) || buf == NULL || cap <= 0) return -1;
     int pfd = (int)((intptr_t)dir - 1);
-    int fd = openat(pfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return -1;
     struct stat st;
+    if (fstatat(pfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode)) {
+        return -1;
+    }
+    int fd = openat(pfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return -1;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         close(fd);
         return -1;

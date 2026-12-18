@@ -83,6 +83,9 @@ with tempfile.TemporaryDirectory(prefix="sidra_cache_gov_") as tmp_s:
     tmp = Path(tmp_s).resolve()
     proj = tmp / "proj"
     create_project(proj, with_c_helper=True)
+    # Wait >2s so source file mtime/ctime clear fast_hash's 2000ms racy-mtime guard
+    # and `stat_v1.idx` is deterministically flushed even on fast Windows runners.
+    time.sleep(2.2)
 
     # ------------------------------------------------------------------
     # 1. 2-hex sharding layout, generation isolation, warm hits & unified single-file root
@@ -691,5 +694,78 @@ with tempfile.TemporaryDirectory(prefix="sidra_cache_gov_") as tmp_s:
         r_after_kill = run_cmd([str(bins_r[0]), "cache", "gc"], env=make_env(race_home, race_cache))
         assert r_after_kill.returncode == 0
 
-print("PASS [cache_governance]: 2-hex sharding, Tier-1 generations/installed protection, Tier-2 lazy-touch/TTL, Tier-3 backstop, O_NOFOLLOW symlinks, strict ownership/FIFO/custom-clean, OS RW lock in-flight safety, overflow checks & concurrency verified")
+        # ------------------------------------------------------------------
+        # 12. R2 Boundary Closures: Lock Fail-Closed (0400), `.meta` FIFO Non-Blocking, Trailing-Slash Symlink Root
+        # ------------------------------------------------------------------
+        # (12a) `.cache.lock` mode 0400 must fail closed on explicit `gc`/`clean` and silently skip auto-GC
+        if os.geteuid() != 0:
+            fc_cache = tmp / "failclosed_cache"
+            fc_bin = tmp / f"fc_app{exe_ext}"
+            run_cmd(
+                [str(sidra_bin), "build", "--dev", "--runtime", str(sidra_rt), "-o", str(fc_bin)],
+                cwd=proj,
+                env=make_env(race_home, fc_cache, {"SIDRA_CACHE_NO_AUTO_GC": "1"}),
+            )
+            fc_objs_before = sorted(str(p) for p in fc_cache.rglob("*.o"))
+            assert fc_objs_before, "expected cached .o files before 0400 lock test"
+            fc_lock = fc_cache / ".cache.lock"
+            assert fc_lock.exists(), "expected .cache.lock after cached build"
+            fc_lock.chmod(0o400)
+            try:
+                r_fc_gc = run_cmd([str(sidra_bin), "cache", "gc", "--max-age", "0"], env=make_env(race_home, fc_cache), check=False)
+                assert r_fc_gc.returncode != 0, f"expected fail-closed gc on 0400 lock, got rc=0: {r_fc_gc.stdout}"
+                r_fc_cln = run_cmd([str(sidra_bin), "cache", "clean"], env=make_env(race_home, fc_cache), check=False)
+                assert r_fc_cln.returncode != 0, f"expected fail-closed clean on 0400 lock, got rc=0: {r_fc_cln.stdout}"
+                # Auto-GC with expired stamp must silently skip without deleting 20-day-old cache files
+                old20 = int(time.time()) - 20 * 86400
+                for p in fc_cache.rglob("*.o"):
+                    os.utime(p, (old20, old20))
+                if (fc_cache / ".gc_stamp").exists():
+                    (fc_cache / ".gc_stamp").unlink()
+                run_cmd(
+                    [str(sidra_bin), "check"],
+                    cwd=proj,
+                    env=make_env(race_home, fc_cache, {"SIDRA_CACHE_GC_INTERVAL_SECS": "0"}),
+                )
+                fc_objs_after = sorted(str(p) for p in fc_cache.rglob("*.o"))
+                assert fc_objs_after == fc_objs_before, (
+                    f"lock failure must not delete cache objects: {fc_objs_before} -> {fc_objs_after}"
+                )
+            finally:
+                fc_lock.chmod(0o600)
+
+        # (12b) FIFO named `.meta` inside a `g_<16hex>` directory must NEVER block `status`, `gc`, or `clean`
+        if hasattr(os, "mkfifo"):
+            fifo_meta_cache = tmp / "fifo_meta_cache"
+            fifo_gen_dir = fifo_meta_cache / "gen" / "g_fedcba9876543210"
+            fifo_gen_dir.mkdir(parents=True, exist_ok=True)
+            fifo_meta = fifo_gen_dir / ".meta"
+            os.mkfifo(fifo_meta)
+            for subcmd in (["cache", "status"], ["cache", "gc"], ["cache", "clean"]):
+                r_fm = subprocess.run(
+                    [str(sidra_bin)] + subcmd,
+                    env=make_env(race_home, fifo_meta_cache),
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                assert r_fm.returncode == 0, f"{subcmd} failed on .meta FIFO: {r_fm.stdout}\n{r_fm.stderr}"
+            assert os.path.exists(fifo_meta), ".meta FIFO in unverified gen dir must be preserved"
+
+        # (12c) `SIDRA_CACHE_DIR=/path/to/symlink/` (trailing slash) must NOT follow the symlink root
+        real_target = tmp / "real_target_dir"
+        (real_target / "cgu").mkdir(parents=True, exist_ok=True)
+        target_obj = real_target / "cgu" / "cgu_0123456789abcdef01234567.o"
+        target_obj.write_bytes(b"KEEP_TARGET_OBJ" * 32)
+        sym_root = tmp / "sym_cache_root"
+        sym_root.symlink_to(real_target, target_is_directory=True)
+        for trail in (str(sym_root) + "/", str(sym_root) + "///"):
+            env_trail = make_env(race_home, None, {"SIDRA_CACHE_DIR": trail})
+            r_tg = run_cmd([str(sidra_bin), "cache", "gc"], env=env_trail, check=False)
+            assert r_tg.returncode != 0, f"expected gc to reject symlink root '{trail}', got rc=0: {r_tg.stdout}"
+            r_tc = run_cmd([str(sidra_bin), "cache", "clean"], env=env_trail, check=False)
+            assert r_tc.returncode != 0, f"expected clean to reject symlink root '{trail}', got rc=0: {r_tc.stdout}"
+            assert target_obj.exists(), f"trailing-slash symlink root '{trail}' traversed into real target!"
+
+print("PASS [cache_governance]: 2-hex sharding, Tier-1 generations/installed protection, Tier-2 lazy-touch/TTL, Tier-3 backstop, O_NOFOLLOW symlinks, strict ownership/FIFO/custom-clean, OS RW lock fail-closed/in-flight safety, overflow checks & concurrency verified")
 PYEOF
