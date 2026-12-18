@@ -7732,6 +7732,177 @@ EOF
 "$SIDRA_BIN" --dev --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "json=$JSON_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "json:parsec=parsec" --dep "toml:parsec=parsec" -o "$TMP_DIR/t39_codegen_opts_isolation$EXE_EXT" "$TMP_DIR/t39_codegen_opts_isolation.sdr"
 assert_eq "codegen_opts_cross_call_isolation" "1|1|1|1" "$("$TMP_DIR/t39_codegen_opts_isolation$EXE_EXT")"
 
+# 4136. S-8 WasmGC reloc stack isolation, D-5 pre-state clone depth SSOT & S-7 MonoReplCtx / coreMonoClsOwner isolation
+cat > "$TMP_DIR/t39_wgc_prestate_mono_isolation.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.listRev
+use std.map.mapLen
+use std.vec.{vecLen, vecGetOr}
+use std.bytes.bytesNew
+use std.str.strContains
+use loader.{loadSingleSourceProgramWithPkgsNamed, PkgSpec}
+use infer.inferProgram
+use core.ir.{CoreProgram, newMonoReplCtx}
+use core.lower.preStateCloneMaxDepth
+use core.pipeline.{lowerToCoreOptMode, lowerToCoreForRepl}
+use interp.{runCoreProgramInterp, VInt}
+use codegen.wasmgc.types.{WgcFnReloc, newWgcModule, withWgcFnRelocs, emitCall, emitReturnCall, emitRefFunc}
+
+def compileCoreWith(name: String, src: String, mode: String, replOpt: Option core.ir.MonoReplCtx): Result CoreProgram String = {
+    let spec = PkgSpec { entryLibraryId: "", pkgId: "", pkgName: "", srcRoots: Nil, deps: Nil };
+    match loadSingleSourceProgramWithPkgsNamed(name, src, spec, Nil, Nil) {
+        Err(e) -> Err("LOAD:" + e),
+        Ok(defs) -> match inferProgram(defs) {
+            Err(e) -> Err("INF:" + e),
+            Ok(inf) -> match replOpt {
+                Some(rctx) -> lowerToCoreForRepl(inf, rctx),
+                None -> lowerToCoreOptMode(inf, false, false, mode),
+            },
+        },
+    }
+}
+
+def testWgcRelocIsolation(cp: CoreProgram): Bool = {
+    let wm1 = newWgcModule(cp);
+    let wm2 = newWgcModule(cp);
+    let c1 = bytesNew();
+    let c2 = bytesNew();
+    let cInner = bytesNew();
+    let innerRelsCell: Cell (List Int) = cell Nil;
+    let wm2RelsCell: Cell (List Int) = cell Nil;
+
+    let outerRels = withWgcFnRelocs(wm1, () -> {
+        emitCall(wm1, c1, 11);
+        let r2 = withWgcFnRelocs(wm2, () -> {
+            emitRefFunc(wm2, c2, 99);
+            emitReturnCall(wm2, c2, 100)
+        });
+        let r2IdsRev = cell Nil;
+        let j = cell 0;
+        while (@j < vecLen(r2)) {
+            let rf = vecGetOr(r2, @j, WgcFnReloc { wfrOff: 0, wfrLen: 0, wfrFidx: -1 });
+            r2IdsRev <- Cons(rf.wfrFidx, @r2IdsRev);
+            j <- @j + 1
+        };
+        wm2RelsCell <- listRev(@r2IdsRev);
+        let rInner = withWgcFnRelocs(wm1, () -> emitCall(wm1, cInner, 42));
+        let inRev = cell Nil;
+        let k = cell 0;
+        while (@k < vecLen(rInner)) {
+            let rf = vecGetOr(rInner, @k, WgcFnReloc { wfrOff: 0, wfrLen: 0, wfrFidx: -1 });
+            inRev <- Cons(rf.wfrFidx, @inRev);
+            k <- @k + 1
+        };
+        innerRelsCell <- listRev(@inRev);
+        emitReturnCall(wm1, c1, 22)
+    });
+
+    let outerOk =
+        vecLen(outerRels) == 2
+        && vecGetOr(outerRels, 0, WgcFnReloc { wfrOff: 0, wfrLen: 0, wfrFidx: -1 }).wfrFidx == 11
+        && vecGetOr(outerRels, 1, WgcFnReloc { wfrOff: 0, wfrLen: 0, wfrFidx: -1 }).wfrFidx == 22;
+    let innerOk = match @innerRelsCell { Cons(42, Nil) -> true, _ -> false };
+    let wm2Ok = match @wm2RelsCell { Cons(99, Cons(100, Nil)) -> true, _ -> false };
+    let stacksEmpty = match (@wm1.wmRelocStack, @wm2.wmRelocStack) {
+        (Nil, Nil) -> true,
+        _ -> false,
+    };
+    outerOk && innerOk && wm2Ok && stacksEmpty
+}
+
+def testPreStateDepth(): Bool = {
+    let depthConstOk = preStateCloneMaxDepth() == 6;
+    let srcDepth6 =
+        "def bump(c: Cell (Cell (Cell (Cell (Cell (Cell (Cell Int))))))): Int\n"
+        + "    ensures r -> r == @(@(@(@(@(@(@old(c))))))) + 1\n"
+        + "= {\n"
+        + "    let inner = @(@(@(@(@(@c)))));\n"
+        + "    inner <- @inner + 1;\n"
+        + "    @inner\n"
+        + "}\n"
+        + "def main(): Int = bump(cell (cell (cell (cell (cell (cell (cell 41)))))))\n";
+    let srcDepth7 =
+        "def bump(c: Cell (Cell (Cell (Cell (Cell (Cell (Cell (Cell Int)))))))): Int\n"
+        + "    ensures r -> r == @(@(@(@(@(@(@(@old(c)))))))) + 1\n"
+        + "= {\n"
+        + "    let inner = @(@(@(@(@(@(@c))))));\n"
+        + "    inner <- @inner + 1;\n"
+        + "    @inner\n"
+        + "}\n"
+        + "def main(): Int = bump(cell (cell (cell (cell (cell (cell (cell (cell 41))))))))\n";
+
+    let ok6 = match compileCoreWith("d5_depth6.sdr", srcDepth6, "check", None) {
+        Ok(cp) -> match runCoreProgramInterp(cp, Nil) {
+            Ok((VInt(42), _, _)) -> true,
+            _ -> false,
+        },
+        Err(_) -> false,
+    };
+    let err7 = match compileCoreWith("d5_depth7.sdr", srcDepth7, "check", None) {
+        Err(msg) -> strContains(msg, "cannot snapshot") || strContains(msg, "old("),
+        Ok(_) -> false,
+    };
+    depthConstOk && ok6 && err7
+}
+
+def testMonoStateIsolation(): Bool = {
+    let polyClsSrc =
+        "def mkAdder(k: a): a -> a = (x: a) -> k\n"
+        + "def main(): Int = { let f = mkAdder(7); f(1) }\n";
+    let plainSrc =
+        "def main(): Int = 99\n";
+    match (compileCoreWith("s7_poly.sdr", polyClsSrc, "erase", None), compileCoreWith("s7_plain.sdr", plainSrc, "erase", None)) {
+        (Ok(cpPoly), Ok(cpPlain)) -> {
+            // S-7a: cpPoly.coreMonoClsOwner must retain specialized closure owner even after cpPlain lowers!
+            let clsOwnerOk = mapLen(cpPoly.coreMonoClsOwner) > 0 && mapLen(cpPlain.coreMonoClsOwner) == 0;
+
+            // S-7b: Two independent MonoReplCtx instances stay isolated across lowering and non-REPL lowering
+            let rctx1 = newMonoReplCtx();
+            let rctx2 = newMonoReplCtx();
+            rctx1.mrcDeclGen <- 3;
+            rctx2.mrcDeclGen <- 9;
+            rctx1.mrcEntry <- "__repl_eval_1";
+            let replSrc1 =
+                "def mk(k: a): a -> a = (x: a) -> k\n"
+                + "def __repl_eval_1(): Int = { let f = mk(10); f(2) }\n";
+            let r1Ok = match compileCoreWith("s7_repl1.sdr", replSrc1, "erase", Some(rctx1)) {
+                Ok(rcp1) -> mapLen(rcp1.coreMonoClsOwner) > 0 && mapLen(rctx1.mrcOrigClosure) > 0,
+                Err(_) -> false,
+            };
+            rctx1.mrcEntry <- "";
+            let r2Untouched =
+                @rctx2.mrcDeclGen == 9
+                && mapLen(rctx2.mrcOrigClosure) == 0
+                && mapLen(rctx2.mrcTemplates) == 0
+                && mapLen(@rctx2.mrcSpecDispatch) == 0;
+            let nonReplUntouched = match compileCoreWith("s7_after.sdr", plainSrc, "erase", None) {
+                Ok(_) -> @rctx1.mrcDeclGen == 3 && mapLen(rctx1.mrcOrigClosure) > 0 && mapLen(rctx2.mrcOrigClosure) == 0,
+                Err(_) -> false,
+            };
+            clsOwnerOk && r1Ok && r2Untouched && nonReplUntouched
+        },
+        _ -> false,
+    }
+}
+
+def main(): Void = {
+    let r1 = match compileCoreWith("s8_stub.sdr", "def main(): Void = ()\n", "erase", None) {
+        Ok(cp) -> testWgcRelocIsolation(cp),
+        Err(_) -> false,
+    };
+    let r2 = testPreStateDepth();
+    let r3 = testMonoStateIsolation();
+    printLn(
+        (if (r1) "1" else "0") + "|"
+        + (if (r2) "1" else "0") + "|"
+        + (if (r3) "1" else "0")
+    )
+}
+EOF
+"$SIDRA_BIN" --dev --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "json=$JSON_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "json:parsec=parsec" --dep "toml:parsec=parsec" -o "$TMP_DIR/t39_wgc_prestate_mono_isolation$EXE_EXT" "$TMP_DIR/t39_wgc_prestate_mono_isolation.sdr"
+assert_eq "wgc_reloc_prestate_depth_and_mono_repl_state_isolation" "1|1|1" "$("$TMP_DIR/t39_wgc_prestate_mono_isolation$EXE_EXT")"
+
 # 414. Blocking capture callee-saved register GC roots under -O2 across a blocking FFI call + major GC
 cat > "$TMP_DIR/t39_blocking_roots.c" << 'EOF'
 #include <stdint.h>
