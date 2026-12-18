@@ -1,22 +1,17 @@
 #!/bin/sh
-# PR 4 Algebraic Effects test suite:
-# - Non-native Selective CPS Layer 3 (WasmGC -O2/-O0, JS -O2/-O0, `sidra eval`) parity with Native (-O2/--dev):
+# PR 4a Algebraic Effects test suite:
+# - Non-native Selective CPS Layer 3 (WasmGC -O2/-O0, JS -O2/-O0, `sidra eval`, REPL) parity with Native (-O2/--dev):
 #   explicit `, k`, `resume`/`discontinue`/`tryDiscontinue`, deep multi-yield, implicit non-tail/cond/guard/defer,
 #   first-class `Resume` scheduler, polymorphic `applyK`, first-class prim refs, nested 2- & 3-level L3 prompts,
 #   L3-in-arm, outer/inner L2 Fail + defer during discontinue, mixed L1+L2+L3 handler, CPS guard in `match`,
-#   O(1)-stack CPS `while` trampoline (3,000 iters), escaped `Resume` lexical capture, transitive `Resume`-in-`Resume`,
-#   and implicit-arm outer-abort `defer` cleanup.
-# - Fail-closed runtime panic contracts across ALL 4 backends (Native, WasmGC, JS, Interp):
+#   O(1)-stack CPS `while` + tail-`resume` trampoline (3,000 yields/loop across single, outer-L2, and nested-L3),
+#   escaped `Resume` lexical capture, transitive `Resume`-in-`Resume`, lexical shadowing (same-type, type-changing,
+#   defer, closure, pattern), single-eval CPS match scrutinees, and implicit-arm outer-abort `defer` cleanup.
+# - Fail-closed runtime panic contracts + same-instance/REPL recovery across ALL 4 backends (Native, WasmGC, JS, Interp):
 #   double resume, double discontinue, resume-after-discontinue, discontinue-after-resume,
-#   exited L2 prompt, exited outer L3 prompt, suspend-during-unwind.
-# - Zero-overhead guarantee: pure/L1/L2 JS & WasmGC emit zero `$EffCpsStep` / `$eff$cps$` symbols.
-# - `std.eff` standard effects (`State`, `Ask`, `Fail`, `Emit`, `Yield`, `Clock`) across all 5 modes + `sidra doc`.
-# - `std.conc` `effect Conc`: deterministic `runConcSim(seed)` across all 5 modes (virtual clock, seeded interleaving,
-#   cancellation waking sleeping timers, outer Fail abort LIFO defer cleanup) + production `runConc` on Native
-#   (verified Layer 1 zero `@sdr_eff_*` IR).
-# - LSP (`sidra lsp`): documentSymbol (effect + op children), hover (effect/op/row/k Resume), definition (op & arm),
-#   dot-completion (`State.`), keyword completion, and references for `effect` / `, k`.
-# - 5 Compiler Invariants across Selective CPS + `std.eff`/`std.conc`.
+#   exited L2 prompt, exited outer L3 prompt, suspend-during-unwind + post-panic same-instance/REPL recovery.
+# - Zero-overhead guarantee with positive control: pure/L1/L2 Core IR emits zero `$EffCpsStep` / `$eff$cps$` symbols.
+# - 5 Compiler Invariants across Selective CPS (including dirty-module `.sdri` cache hit & `verify` pure `ensures`).
 set -eu
 
 SIDRA_TEST_PREFIX="sidra_effects_pr4"
@@ -603,15 +598,244 @@ def main(): Void = {
 }
 EOF
 run_all_5_modes "t04_pure_l1_l2" "$TMP_DIR/t04_pure_l1_l2.sdr" "45"
-if command -v node >/dev/null 2>&1; then
-    "$ABS_SIDRA_BIN" build --no-project --no-cache --target js -O2 "$TMP_DIR/t04_pure_l1_l2.sdr" -o "$TMP_DIR/t04.mjs"
-    if grep -Eq "EffCpsStep|eff\$cps\$|CpsSuspend" "$TMP_DIR/t04.mjs"; then
-        echo "FAIL [t04_zero_cps_overhead]: unexpected CPS symbols in pure L1/L2 JS output" >&2
+# Positive control + negative assertion on Core IR (both JS and WasmGC targets)
+"$ABS_SIDRA_BIN" build --no-project --no-cache --target js -O2 --dump-core "$TMP_DIR/t04_pos_js.core" "$TMP_DIR/t01_core_l3_cps.sdr" -o "$TMP_DIR/t04_pos_js.mjs"
+if ! grep -Fq '$EffCpsStep' "$TMP_DIR/t04_pos_js.core" || ! grep -Fq '$eff$cps$' "$TMP_DIR/t04_pos_js.core"; then
+    echo "FAIL [t04_zero_cps_pos_control]: positive control L3 Core IR must contain CPS symbols" >&2
+    exit 1
+fi
+for tgt in js wasm-gc; do
+    ext="mjs"
+    if [ "$tgt" = "wasm-gc" ]; then ext="wasm"; fi
+    "$ABS_SIDRA_BIN" build --no-project --no-cache --target "$tgt" -O2 --dump-core "$TMP_DIR/t04_neg_${tgt}.core" "$TMP_DIR/t04_pure_l1_l2.sdr" -o "$TMP_DIR/t04_neg_${tgt}.${ext}"
+    if grep -Fq '$EffCpsStep' "$TMP_DIR/t04_neg_${tgt}.core" || grep -Fq '$eff$cps$' "$TMP_DIR/t04_neg_${tgt}.core" || grep -Fq '$CpsSuspend' "$TMP_DIR/t04_neg_${tgt}.core"; then
+        echo "FAIL [t04_zero_cps_overhead_${tgt}]: unexpected CPS symbols in pure L1/L2 Core IR" >&2
         exit 1
     fi
-    echo "PASS [t04_zero_cps_overhead_js]"
-    PASS=$((PASS + 1))
+done
+echo "PASS [t04_zero_cps_overhead_core]"
+PASS=$((PASS + 1))
+
+# ============================================================================
+# 4b. Round-1 Review Regressions (P1-1 Shadowing, P1-2 Single-Eval Match Guard,
+#     P1-3 O(1)-Stack 3000-Yield Tail-Resume, P1-4 Post-Unwind-Panic Recovery)
+# ============================================================================
+
+# P1-1: Lexical shadowing (same-type let, different-type let, defer cleanup, closure, pattern)
+cat > "$TMP_DIR/t04b_p1_1_shadowing.sdr" << 'EOF'
+use std.str.{intToStr}
+effect Ask { def ask(n: Int): Int }
+
+def main(): Void = {
+    let rLex = match {
+        let x = 1;
+        let y = { let x = 9; Ask.ask(x) };
+        100 * x + y
+    } {
+        v -> v,
+        effect Ask.ask(n), k -> resume(k, n),
+    };
+    let rType = match {
+        let x = 1;
+        let y = { let x = "abc"; Ask.ask(strLen(x)) };
+        100 * x + y
+    } {
+        v -> v,
+        effect Ask.ask(n), k -> resume(k, n),
+    };
+    let log = cell 0;
+    let rDefer = match {
+        let x = 1;
+        defer { log <- x };
+        let x = 9;
+        Ask.ask(x)
+    } {
+        v -> v,
+        effect Ask.ask(n), k -> { discontinue(k); n },
+    };
+    let rCls = match {
+        let x = 1;
+        let y = { let x = 9; Ask.ask(x) };
+        let f = () -> 100 * x + y;
+        f()
+    } {
+        v -> v,
+        effect Ask.ask(n), k -> resume(k, n),
+    };
+    let rPat = match {
+        let x = 1;
+        let y = match 9 { x -> Ask.ask(x) };
+        100 * x + y
+    } {
+        v -> v,
+        effect Ask.ask(n), k -> resume(k, n),
+    };
+    printLn(intToStr(rLex) + "|" + intToStr(rType) + "|" + intToStr(rDefer) + ":" + intToStr(@log) + "|" + intToStr(rCls) + "|" + intToStr(rPat))
+}
+EOF
+run_all_5_modes "t04b_p1_1_shadowing" "$TMP_DIR/t04b_p1_1_shadowing.sdr" "109|103|9:1|109|109"
+
+# P1-2: Single-evaluation match scrutinee across failing CPS guards, pattern mismatches & cell mutation
+cat > "$TMP_DIR/t04b_p1_2_guard_single_eval.sdr" << 'EOF'
+use std.str.intToStr
+effect Ask { def ok(tag: Int): Bool }
+
+def main(): Void = {
+    let count1 = cell 0;
+    let r1 = match (match { count1 <- @count1 + 1; @count1 } {
+        0 if (Ask.ok(0)) -> 80,
+        n if (Ask.ok(1)) -> 90,
+        n if (Ask.ok(2)) -> 95,
+        n -> n,
+    }) {
+        v -> v,
+        effect Ask.ok(_), k -> resume(k, false),
+    };
+    let n2 = cell 1;
+    let r2 = match (match @n2 {
+        v if (Ask.ok(10)) -> 90,
+        v -> v,
+    }) {
+        v -> v,
+        effect Ask.ok(_), k -> { n2 <- 2; resume(k, false) },
+    };
+    printLn(intToStr(r1) + ":" + intToStr(@count1) + "|" + intToStr(r2) + ":" + intToStr(@n2))
+}
+EOF
+run_all_5_modes "t04b_p1_2_guard_single_eval" "$TMP_DIR/t04b_p1_2_guard_single_eval.sdr" "1:1|1:2"
+
+# P1-3: O(1)-stack 3,000-yield tail-resume (single L3 + outer-L2 + L3 across all 7 modes; nested 2-level L3 across CPS & native -O2)
+cat > "$TMP_DIR/t04b_p1_3_trampoline_3000.sdr" << 'EOF'
+use std.str.intToStr
+effect Yield { def send(x: Int): Void }
+effect Fail { def fail(msg: String): Never }
+
+def main(): Void = {
+    // 1. Direct outer (!outerCps, !outerAb): 3,000 tail-resumed yields
+    let n1 = cell 0;
+    let r1 = match {
+        while (@n1 < 3000) {
+            Yield.send(@n1);
+            n1 <- @n1 + 1
+        };
+        @n1
+    } {
+        v -> v,
+        effect Yield.send(_), k -> resume(k, ()),
+    };
+    // 2. Outer L2 Fail + inner L3 Yield (!outerCps, outerAb): 3,000 tail-resumed yields
+    let n2 = cell 0;
+    let r2 = match (match {
+        while (@n2 < 3000) {
+            Yield.send(@n2);
+            n2 <- @n2 + 1
+        };
+        @n2
+    } {
+        v -> v,
+        effect Yield.send(x), k -> if (x < 0) Fail.fail("neg") else resume(k, ()),
+    }) {
+        v -> v,
+        effect Fail.fail(_) -> -1,
+    };
+    printLn(intToStr(r1) + ":" + intToStr(r2))
+}
+EOF
+run_all_5_modes "t04b_p1_3_trampoline_3000" "$TMP_DIR/t04b_p1_3_trampoline_3000.sdr" "3000:3000"
+
+cat > "$TMP_DIR/t04b_p1_3_nested_3000.sdr" << 'EOF'
+use std.str.intToStr
+effect Yield { def send(x: Int): Void }
+effect Tick { def tick(): Void }
+def main(): Void = {
+    let n3 = cell 0;
+    let r3 = match (match {
+        while (@n3 < 1500) {
+            Yield.send(@n3);
+            Tick.tick();
+            n3 <- @n3 + 1
+        };
+        @n3
+    } {
+        v -> v,
+        effect Yield.send(_), k -> resume(k, ()),
+    }) {
+        v -> v,
+        effect Tick.tick(), k -> resume(k, ()),
+    };
+    printLn(intToStr(r3))
+}
+EOF
+assert_eq "t04b_p1_3_nested_eval" "1500" "$("$ABS_SIDRA_BIN" eval --no-project --no-cache - < "$TMP_DIR/t04b_p1_3_nested_3000.sdr")"
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$TMP_DIR/t04b_p1_3_nested_3000.sdr" -o "$TMP_DIR/p1_3_nest_o2$EXE_EXT"
+assert_eq "t04b_p1_3_nested_native_o2" "1500" "$("$TMP_DIR/p1_3_nest_o2$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    for opt in 2 0; do
+        "$ABS_SIDRA_BIN" build --no-project --no-cache --target js "-O${opt}" "$TMP_DIR/t04b_p1_3_nested_3000.sdr" -o "$TMP_DIR/p1_3_nest_js${opt}.mjs"
+        assert_eq "t04b_p1_3_nested_js_o${opt}" "1500" "$(node "$TMP_DIR/p1_3_nest_js${opt}.mjs")"
+        "$ABS_SIDRA_BIN" build --no-project --no-cache --target wasm-gc "-O${opt}" "$TMP_DIR/t04b_p1_3_nested_3000.sdr" -o "$TMP_DIR/p1_3_nest_wgc${opt}.wasm"
+        assert_eq "t04b_p1_3_nested_wgc_o${opt}" "1500" "$(run_wgc "$TMP_DIR/p1_3_nest_wgc${opt}.wasm" "$TMP_DIR/p1_3_nest_wgc${opt}.mjs")"
+    done
 fi
+
+# P1-4: Post-unwind-panic recovery in the SAME JS / WasmGC module instance & REPL session
+cat > "$TMP_DIR/t04b_p1_4_recover.sdr" << 'EOF'
+effect Ask { def ask(n: Int): Int }
+effect Inner { def ping(): Int }
+
+pub def good(): Int = match Ask.ask(2) { effect Ask.ask(n), k -> resume(k, n) }
+pub def bad(): Int = match { defer { let _ = Ask.ask(3); () }; Ask.ask(1) } {
+    effect Ask.ask(_), k -> { discontinue(k); 0 },
+}
+pub def badNested(): Int = match (match {
+    defer { let _ = Inner.ping(); () };
+    Ask.ask(1)
+} {
+    v -> v,
+    effect Inner.ping(), k -> resume(k, 7),
+}) {
+    v -> v,
+    effect Ask.ask(_), k -> { discontinue(k); 0 },
+}
+def main(): Void = ()
+EOF
+if command -v node >/dev/null 2>&1; then
+    cat > "$TMP_DIR/t04b_p1_4_run.mjs" << 'EOF'
+const api = await import('./' + process.argv[2] + '.mjs');
+const out = [];
+for (const fn of ['good', 'bad', 'good', 'badNested', 'good']) {
+    try { out.push(fn + ':' + String(api[fn]())); }
+    catch (e) { out.push(fn + ':caught:' + (String(e.message || e).includes('discontinue/unwind') ? 'unwind' : String(e.message || e))); }
+}
+console.log(out.join('|'));
+EOF
+    for opt in 0 2; do
+        "$ABS_SIDRA_BIN" build --no-project --no-cache --target js "-O${opt}" --export good --export bad --export badNested "$TMP_DIR/t04b_p1_4_recover.sdr" -o "$TMP_DIR/p1_4_js${opt}.mjs"
+        rec_js="$(cd "$TMP_DIR" && node t04b_p1_4_run.mjs "p1_4_js${opt}")"
+        assert_eq "t04b_p1_4_recover_js_o${opt}" "good:2|bad:caught:unwind|good:2|badNested:caught:unwind|good:2" "$rec_js"
+
+        "$ABS_SIDRA_BIN" build --no-project --no-cache --target wasm-gc "-O${opt}" --export good --export bad --export badNested "$TMP_DIR/t04b_p1_4_recover.sdr" -o "$TMP_DIR/p1_4_wgc${opt}.wasm"
+        rec_wgc="$(cd "$TMP_DIR" && node t04b_p1_4_run.mjs "p1_4_wgc${opt}" 2>/dev/null)"
+        assert_eq "t04b_p1_4_recover_wgc_o${opt}" "good:2|bad:caught:unwind|good:2|badNested:caught:unwind|good:2" "$rec_wgc"
+    done
+fi
+cat > "$TMP_DIR/t04b_p1_4_ask.sdr" << 'EOF'
+effect Ask { def ask(n: Int): Int }
+EOF
+cat > "$TMP_DIR/t04b_p1_4.repl" << EOF
+:load $TMP_DIR/t04b_p1_4_ask.sdr
+match Ask.ask(2) { effect Ask.ask(n), k -> resume(k, n) }
+match { defer { let _ = Ask.ask(3); () }; Ask.ask(1) } { effect Ask.ask(n), k -> { discontinue(k); 0 } }
+match Ask.ask(5) { effect Ask.ask(n), k -> resume(k, n) }
+:quit
+EOF
+repl_rec_out="$("$ABS_SIDRA_BIN" repl --no-project < "$TMP_DIR/t04b_p1_4.repl" 2>&1)"
+if ! printf '%s\n' "$repl_rec_out" | grep -Fq "=> 2 : () -> Int" || ! printf '%s\n' "$repl_rec_out" | grep -Fq "discontinue/unwind" || ! printf '%s\n' "$repl_rec_out" | grep -Fq "=> 5 : () -> Int"; then
+    echo "FAIL [t04b_p1_4_recover_repl]: unexpected REPL output: $repl_rec_out" >&2
+    exit 1
+fi
+echo "PASS [t04b_p1_4_recover_repl]"
+PASS=$((PASS + 1))
 
 # ============================================================================
 # 5. Pre-Round-1 Compiler Invariant Checklist (All 5 Invariants)
@@ -811,6 +1035,33 @@ if command -v node >/dev/null 2>&1; then
     (cd "$TMP_DIR/inv4" && "$ABS_SIDRA_BIN" build --target wasm-gc -O2 -o "$TMP_DIR/inv4_wgc.wasm")
     assert_eq "t08d_inv4_wgc" "16,18|8" "$(run_wgc "$TMP_DIR/inv4_wgc.wasm" "$TMP_DIR/inv4_wgc.mjs")"
 fi
+# Dirty entry module after warm `.sdri` cache (worker stays cached via `.sdri`)
+cat > "$TMP_DIR/inv4/src/main.sdr" << 'EOF'
+use std.str.{intToStr, strJoin}
+use std.list.{listMap, listRev}
+use worker.{State, Yield, genAndTick}
+def main(): Void = {
+    let st = cell 7;
+    let ys: Cell (List Int) = cell Nil;
+    let _ = match (match genAndTick() {
+        () -> (),
+        effect Yield.yield(x), k -> { ys <- Cons(x, @ys); resume(k, ()) },
+    }) {
+        effect State.get() -> resume(@st),
+        effect State.put(v) -> { st <- v; resume(()) },
+    };
+    printLn(strJoin(listMap(listRev(@ys), intToStr), ",") + "|" + intToStr(@st))
+}
+EOF
+(cd "$TMP_DIR/inv4" && SIDRA_JOBS=4 "$ABS_SIDRA_BIN" check >/dev/null)
+(cd "$TMP_DIR/inv4" && "$ABS_SIDRA_BIN" build --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/inv4_nat2$EXE_EXT")
+assert_eq "t08d_inv4_dirty_native" "18,20|10" "$("$TMP_DIR/inv4_nat2$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    (cd "$TMP_DIR/inv4" && "$ABS_SIDRA_BIN" build --target js -O2 -o "$TMP_DIR/inv4_js2.mjs")
+    assert_eq "t08d_inv4_dirty_js" "18,20|10" "$(node "$TMP_DIR/inv4_js2.mjs")"
+    (cd "$TMP_DIR/inv4" && "$ABS_SIDRA_BIN" build --target wasm-gc -O2 -o "$TMP_DIR/inv4_wgc2.wasm")
+    assert_eq "t08d_inv4_dirty_wgc" "18,20|10" "$(run_wgc "$TMP_DIR/inv4_wgc2.wasm" "$TMP_DIR/inv4_wgc2.mjs")"
+fi
 
 # Invariant 5: `verify` rejects effectful calls in `verified def` & preserves `ensures` on pure functions
 cat > "$TMP_DIR/t08e_verify_reject.sdr" << 'EOF'
@@ -829,5 +1080,22 @@ if [ "$ver_rc" -eq 0 ] || ! printf '%s\n' "$ver_out" | grep -Eq "error\[effect\]
 fi
 echo "PASS [t08e_verify_reject]"
 PASS=$((PASS + 1))
+
+if command -v z3 >/dev/null 2>&1; then
+    cat > "$TMP_DIR/t08e_verify_pure_ensures.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def clampNonNeg(x: Int): Int
+    ensures r -> r >= 0
+= if (x >= 0) x else 0
+def useEff(): Int = match Ask.ask() { effect Ask.ask(), k -> resume(k, 7) }
+EOF
+    ver_ok_out="$("$ABS_SIDRA_BIN" verify --no-project --no-cache --json "$TMP_DIR/t08e_verify_pure_ensures.sdr" 2>&1)"
+    if ! printf '%s\n' "$ver_ok_out" | grep -Fq '"proved":1' || ! printf '%s\n' "$ver_ok_out" | grep -Fq '"failed":0'; then
+        echo "FAIL [t08e_verify_pure_ensures]: expected pure ensures proved in effectful module (out=$ver_ok_out)" >&2
+        exit 1
+    fi
+    echo "PASS [t08e_verify_pure_ensures]"
+    PASS=$((PASS + 1))
+fi
 
 echo "PASS [effects_pr4a]: all $PASS algebraic effects PR 4a checks passed!"
