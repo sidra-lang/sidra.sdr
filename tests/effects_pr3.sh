@@ -748,7 +748,7 @@ echo "PASS [t06b_l3_notail_ir]"
 PASS=$((PASS + 1))
 
 # ============================================================================
-# 7. Target Boundary Diagnostics (`wasm-gc`, `js`, `--freestanding`, `verify`)
+# 7. Target Boundary Diagnostics (`--freestanding`, `verify`; wasm-gc & js covered in PR 4)
 # ============================================================================
 
 cat > "$TMP_DIR/t07_target_l3.sdr" << 'EOF'
@@ -757,12 +757,6 @@ def main(): Int = match { Yield.yield(1); 42 } {
     effect Yield.yield(_), k -> resume(k, ()),
 }
 EOF
-
-expect_cmd_err "t07a_wasmgc_rejects_l3" "error\[(codegen|unsupported)\].*Layer 3" \
-    "$ABS_SIDRA_BIN" build --no-project --no-cache --target wasm-gc -O2 "$TMP_DIR/t07_target_l3.sdr" -o "$TMP_DIR/t07.wasm"
-
-expect_cmd_err "t07b_js_rejects_l3" "error\[(codegen|unsupported)\].*Layer 3" \
-    "$ABS_SIDRA_BIN" build --no-project --no-cache --target js -O2 "$TMP_DIR/t07_target_l3.sdr" -o "$TMP_DIR/t07.mjs"
 
 expect_cmd_err "t07c_freestanding_rejects_l3" "freestanding mode does not support runtime intrinsic '__eff" \
     "$ABS_SIDRA_BIN" build --no-project --no-cache --freestanding -e "$TMP_DIR/t07_target_l3.sdr" -o "$TMP_DIR/t07_fs.ll"
