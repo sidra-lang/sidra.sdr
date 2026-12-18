@@ -419,7 +419,8 @@ cat > "$TMP_DIR/t8_sys_rand.sdr" << 'EOF'
 use std.result.{Ok, Err}
 use std.list.{listLen, listAny}
 use std.str.intToStr
-use sys.fs.{mkdirAll, isDir, writeFile, readFile, readDir, withMmap, mmapLen, mmapByteAt}
+use sys.fs.{mkdirAll, isDir, writeFile, readFile, readDir, withMmap, mmapLen, mmapByteAt, fileExists}
+extern "sdr_sys_rename_noreplace" def renameNoReplace(src: String, dst: String): Int32
 use sys.time.{nowMs, monotonicMs}
 use std.rand.{fromSeed, fromEntropy, nextInt, nextRange}
 
@@ -439,6 +440,15 @@ def main() = {
         Err(_) -> false,
     };
 
+    // Publish-if-absent (immutable cache objects): never replaces an existing destination.
+    let _ = writeFile(nested + "/pub_tmp.o", "second");
+    let _ = writeFile(nested + "/pub.o", "first");
+    let refused = renameNoReplace(nested + "/pub_tmp.o", nested + "/pub.o") != 0i32;
+    let keptFirst = match readFile(nested + "/pub.o") { Ok(s) -> s == "first", Err(_) -> false } && fileExists(nested + "/pub_tmp.o");
+    let fresh = renameNoReplace(nested + "/pub_tmp.o", nested + "/pub_new.o") == 0i32;
+    let movedOk = match readFile(nested + "/pub_new.o") { Ok(s) -> s == "second", Err(_) -> false } && !fileExists(nested + "/pub_tmp.o");
+    let noReplaceOk = refused && keptFirst && fresh && movedOk;
+
     let tOk = nowMs() > (intToI64(1700000000) * intToI64(1000)) && monotonicMs() >= intToI64(0);
 
     let r1 = fromSeed(intToI64(42));
@@ -448,13 +458,13 @@ def main() = {
     let (_, _) = nextInt(fromEntropy(), 100);
     let randOk = (a1 == a2) && (a1 >= 10) && (a1 <= 20) && (b1 >= 0) && (b1 < 100);
 
-    let s = (if (mkOk && rfOk && mmOk) "1" else "0") + (if (dirOk) "1" else "0") + (if (tOk) "1" else "0") + (if (randOk) "1" else "0");
+    let s = (if (mkOk && rfOk && mmOk) "1" else "0") + (if (dirOk) "1" else "0") + (if (tOk) "1" else "0") + (if (randOk) "1" else "0") + (if (noReplaceOk) "1" else "0");
     printLn(s)
 }
 EOF
 sed "s|TMP_FS_DIR_PLACEHOLDER|$TMP_DIR/fs_test|g" "$TMP_DIR/t8_sys_rand.sdr" > "$TMP_DIR/t8_sys_rand_run.sdr"
 "$SIDRA_BIN" -o "$TMP_DIR/t8_sys_rand" "$TMP_DIR/t8_sys_rand_run.sdr"
-assert_eq "sys_fs_time_and_std_rand" "1111" "$("$TMP_DIR/t8_sys_rand")"
+assert_eq "sys_fs_time_and_std_rand_rename_noreplace" "11111" "$("$TMP_DIR/t8_sys_rand")"
 
 # 9. `sys.net`: Concurrent Loopback TCP Echo
 cat > "$TMP_DIR/t9_tcp_loopback.sdr" << 'EOF'
