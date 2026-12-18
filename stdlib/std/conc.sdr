@@ -5,6 +5,8 @@
 
 use std.option.{Option, Some, None}
 use std.list.{listLen, listRev, listAppend, listMap}
+use std.vec.{Vec, vecNew, vecPush, vecPop, vecGet, vecSet, vecLen, vecClear}
+use sys.time.{monotonicMs}
 
 // ============================================================================
 // Multicore Futures & Data-Parallel Combinators (`Task a`)
@@ -543,4 +545,264 @@ pub def fiberScopeWithTimeout(timeoutMs: Int, body: FiberScope -> a): a = {
         None -> cancelSourceWithTimeout(timeoutMs),
     };
     runFiberScopeWithSource(src, body)
+}
+
+// ============================================================================
+// Pluggable Concurrency Effect (`effect Conc`, `runConc`, `runConcSim`)
+// ============================================================================
+
+/// Pluggable structured concurrency effect.
+/// Business concurrency logic written against `Conc` runs on the production M:N Fiber
+/// scheduler (`runConc`, Layer 1 tail-resumptive without extra stack-segment switching)
+/// and deterministically under a single-threaded virtual-clock simulator
+/// (`runConcSim`, Layer 3 `Resume` + `discontinue`) across all targets.
+/// Each `Conc.spawn` opens a child structured cancellation scope linked to its parent:
+/// parent cancellation propagates downward to descendants and wakes their timers,
+/// while child cancellation affects only that child and its descendants (never parent or siblings).
+pub effect Conc {
+    /// Cooperatively yield execution to another ready concurrent unit.
+    def yield(): Void,
+    /// Suspend for `ms` milliseconds (real timer heap in `runConc`, instant virtual clock in `runConcSim`).
+    def sleepMs(ms: Int): Void,
+    /// Read the current monotonic clock in milliseconds.
+    def nowMs(): Int,
+    /// Return `true` if the current structured concurrency scope (or any enclosing parent scope) has been cancelled.
+    def isCancelled(): Bool,
+    /// Trigger cancellation for the current structured concurrency scope and its descendants.
+    def cancel(): Void,
+    /// Spawn a child concurrent task in a nested structured cancellation scope.
+    def spawn(task: () ->[Send] Void / Conc): Void,
+}
+
+def runConcPure(body: () -> Void / Conc): Void =
+    fiberScope(scope -> {
+        let tok = scopeToken(scope);
+        match body() {
+            effect Conc.yield() -> { fiberYield(); resume(()) },
+            effect Conc.sleepMs(ms) -> {
+                let _ = sleepMsCancel(ms, tok);
+                resume(())
+            },
+            effect Conc.nowMs() -> resume(monotonicMs()),
+            effect Conc.isCancelled() -> resume(isCancelled(tok)),
+            effect Conc.cancel() -> { scopeCancel(scope); resume(()) },
+            effect Conc.spawn(task) -> {
+                let _ = scopeSpawn(scope, () -> runConcPure(task));
+                resume(())
+            },
+        }
+    })
+
+/// Production Layer 1 handler for `effect Conc`: strictly tail-resumptive
+/// Evidence Passing directly over the multicore M:N Fiber scheduler and
+/// structured `FiberScope` (zero extra stack-segment switching).
+pub def runConc(body: () -> a / {Conc | e}): a / e =
+    fiberScope(scope -> {
+        let tok = scopeToken(scope);
+        match body() {
+            effect Conc.yield() -> { fiberYield(); resume(()) },
+            effect Conc.sleepMs(ms) -> {
+                let _ = sleepMsCancel(ms, tok);
+                resume(())
+            },
+            effect Conc.nowMs() -> resume(monotonicMs()),
+            effect Conc.isCancelled() -> resume(isCancelled(tok)),
+            effect Conc.cancel() -> { scopeCancel(scope); resume(()) },
+            effect Conc.spawn(task) -> {
+                let _ = scopeSpawn(scope, () -> runConcPure(task));
+                resume(())
+            },
+        }
+    })
+
+def simNextIdx(rng: Cell Int, n: Int): Int =
+    if (n <= 0) 0
+    else {
+        let x0 = @rng;
+        let x1 = x0 ^ (x0 << 13);
+        let x2 = x1 ^ (x1 >>> 7);
+        let x3 = x2 ^ (x2 << 17);
+        let next = if (x3 == 0) 1 else x3;
+        rng <- next;
+        (next & 9223372036854775807) % n
+    }
+
+def simSwapRemove(v: Vec a, idx: Int): Option a = {
+    let n = vecLen(v);
+    if (idx < 0 || idx >= n) None
+    else if (idx == n - 1) vecPop(v)
+    else match (vecGet(v, idx), vecPop(v)) {
+        (Some(picked), Some(last)) -> {
+            vecSet(v, idx, last);
+            Some(picked)
+        },
+        _ -> None,
+    }
+}
+
+data SimScope {
+    ssCancelled: Cell Bool,
+    ssParent: Option SimScope,
+}
+
+def simScopeIsCancelled(s: SimScope): Bool =
+    @s.ssCancelled || match s.ssParent {
+        Some(p) -> simScopeIsCancelled(p),
+        None -> false,
+    }
+
+def simWakeCancelledTimers(
+    timers: Vec (Int, SimScope, Resume Void Void e),
+    readyQ: Vec (Resume Void Void e)
+): Void = {
+    let n = vecLen(timers);
+    if (n <= 0) ()
+    else {
+        let remaining: Vec (Int, SimScope, Resume Void Void e) = vecNew();
+        let i = cell 0;
+        while (@i < n) {
+            match vecGet(timers, @i) {
+                Some((wake, sc, tk)) ->
+                    if (simScopeIsCancelled(sc)) vecPush(readyQ, tk)
+                    else vecPush(remaining, (wake, sc, tk)),
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        vecClear(timers);
+        let m = vecLen(remaining);
+        let r = cell 0;
+        while (@r < m) {
+            match vecGet(remaining, @r) {
+                Some(entry) -> vecPush(timers, entry),
+                None -> (),
+            };
+            r <- @r + 1
+        }
+    }
+}
+
+def simAdvanceTimers(
+    now: Cell Int,
+    timers: Vec (Int, SimScope, Resume Void Void e),
+    readyQ: Vec (Resume Void Void e)
+): Void = {
+    let n = vecLen(timers);
+    if (n <= 0) ()
+    else {
+        let minWake = cell 0;
+        let hasMin = cell false;
+        let i = cell 0;
+        while (@i < n) {
+            match vecGet(timers, @i) {
+                Some((wake, _, _)) ->
+                    if (!@hasMin || wake < @minWake) {
+                        minWake <- wake;
+                        hasMin <- true
+                    },
+                None -> (),
+            };
+            i <- @i + 1
+        };
+        if (@hasMin && @minWake > @now) now <- @minWake;
+        let target = @now;
+        let remaining: Vec (Int, SimScope, Resume Void Void e) = vecNew();
+        let j = cell 0;
+        while (@j < n) {
+            match vecGet(timers, @j) {
+                Some((wake, sc, k)) ->
+                    if (wake <= target) vecPush(readyQ, k)
+                    else vecPush(remaining, (wake, sc, k)),
+                None -> (),
+            };
+            j <- @j + 1
+        };
+        vecClear(timers);
+        let m = vecLen(remaining);
+        let r = cell 0;
+        while (@r < m) {
+            match vecGet(remaining, @r) {
+                Some(entry) -> vecPush(timers, entry),
+                None -> (),
+            };
+            r <- @r + 1
+        }
+    }
+}
+
+def simRunUnit(
+    now: Cell Int,
+    scope: SimScope,
+    readyQ: Vec (Resume Void Void e),
+    timers: Vec (Int, SimScope, Resume Void Void e),
+    task: () -> Void / {Conc | e}
+): Void / e =
+    match task() {
+        () -> (),
+        effect Conc.yield(), k -> vecPush(readyQ, k),
+        effect Conc.sleepMs(ms), k ->
+            if (simScopeIsCancelled(scope)) vecPush(readyQ, k)
+            else vecPush(timers, (@now + (if (ms < 0) 0 else ms), scope, k)),
+        effect Conc.nowMs() -> resume(@now),
+        effect Conc.isCancelled() -> resume(simScopeIsCancelled(scope)),
+        effect Conc.cancel() -> {
+            scope.ssCancelled <- true;
+            simWakeCancelledTimers(timers, readyQ);
+            resume(())
+        },
+        effect Conc.spawn(child) -> {
+            let childScope = SimScope { ssCancelled: cell false, ssParent: Some(scope) };
+            simRunUnit(now, childScope, readyQ, timers, () -> child());
+            resume(())
+        },
+    }
+
+/// Deterministic single-threaded virtual-clock simulator for `effect Conc`:
+/// 1. Advances virtual time instantaneously to the earliest timer (`Conc.sleepMs` takes 0ms);
+/// 2. Uses a seeded xorshift64 PRNG to schedule ready continuations reproducibly across targets;
+/// 3. Mirrors `runConc`'s structured child cancellation scopes (parent cancel propagates to children,
+///    while child cancel affects only that child and its descendants);
+/// 4. Discontinues all remaining suspended continuations in `defer` on early exit/abort
+///    so every task's `defer` cleanup runs in strict LIFO order;
+/// 5. Runs identically on Native, WasmGC, JS, and `sidra eval`.
+pub def runConcSim(seed: Int, body: () -> a / {Conc | e}): a / e = {
+    let now = cell 0;
+    let rng = cell (if (seed == 0) 1 else seed);
+    let rootScope = SimScope { ssCancelled: cell false, ssParent: None };
+    let readyQ: Vec (Resume Void Void e) = vecNew();
+    let timers: Vec (Int, SimScope, Resume Void Void e) = vecNew();
+    let rootRes: Cell (Option a) = cell None;
+
+    defer {
+        while (vecLen(readyQ) > 0) {
+            match vecPop(readyQ) {
+                Some(k) -> { let _ = tryDiscontinue(k); () },
+                None -> (),
+            }
+        };
+        while (vecLen(timers) > 0) {
+            match vecPop(timers) {
+                Some((_, _, k)) -> { let _ = tryDiscontinue(k); () },
+                None -> (),
+            }
+        }
+    };
+
+    simRunUnit(now, rootScope, readyQ, timers, () -> { rootRes <- Some(body()); () });
+    while (vecLen(readyQ) > 0 || vecLen(timers) > 0) {
+        let nReady = vecLen(readyQ);
+        if (nReady > 0) {
+            let idx = simNextIdx(rng, nReady);
+            match simSwapRemove(readyQ, idx) {
+                Some(k) -> resume(k, ()),
+                None -> (),
+            }
+        } else {
+            simAdvanceTimers(now, timers, readyQ)
+        }
+    };
+    match @rootRes {
+        Some(v) -> v,
+        None -> panic("runConcSim: root task terminated without result"),
+    }
 }

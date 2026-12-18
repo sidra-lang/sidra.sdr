@@ -1,0 +1,263 @@
+/// Standard algebraic effects and composable handlers (`std.eff`).
+///
+/// Provides minimal, orthogonal Layer 1 (`State`, `Ask`, `Emit`, `Clock`),
+/// Layer 2 (`Fail`), and Layer 3 (`Yield`) effects with ready-to-use handlers
+/// that run identically across Native, WasmGC, JS, and `sidra eval`.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.vec.{Vec, vecNew, vecPush, vecToList}
+
+// ============================================================================
+// State (Layer 1 — Tail-Resumptive Mutable State)
+// ============================================================================
+
+/// Mutable state effect holding a single value of type `s`.
+pub effect State s {
+    /// Read the current state value.
+    def get(): s,
+    /// Replace the current state value with `v`.
+    def put(v: s): Void,
+}
+
+/// Transform the current `State s` value in place using `f`.
+pub def modifyState(f: s -> s / e): Void / {State s | e} =
+    State.put(f(State.get()))
+
+/// Run `body` with an initial `State s` value `init`, returning `(result, finalState)`.
+pub def runState(init: s, body: () -> a / {State s | e}): (a, s) / e = {
+    let st = cell init;
+    let res = match body() {
+        effect State.get() -> resume(@st),
+        effect State.put(v) -> { st <- v; resume(()) },
+    };
+    (res, @st)
+}
+
+/// Run `body` with initial `State s` value `init` and return only the result.
+pub def evalState(init: s, body: () -> a / {State s | e}): a / e = {
+    let (res, _) = runState(init, body);
+    res
+}
+
+/// Run `body` with initial `State s` value `init` and return only the final state.
+pub def execState(init: s, body: () -> a / {State s | e}): s / e = {
+    let (_, st) = runState(init, body);
+    st
+}
+
+// ============================================================================
+// Ask (Layer 1 — Tail-Resumptive Read-Only Environment / Reader)
+// ============================================================================
+
+/// Read-only environment (Reader) effect providing a value of type `r`.
+pub effect Ask r {
+    /// Read the current environment value.
+    def ask(): r,
+}
+
+/// Run `body` with `Ask r` bound to `env`.
+pub def runAsk(env: r, body: () -> a / {Ask r | e}): a / e =
+    match body() {
+        effect Ask.ask() -> resume(env),
+    }
+
+/// Run `body` under a locally modified `Ask r` environment `f(Ask.ask())`.
+pub def localAsk(f: r -> r / e, body: () -> a / {Ask r | e}): a / {Ask r | e} = {
+    let nextEnv = f(Ask.ask());
+    match body() {
+        effect Ask.ask() -> resume(nextEnv),
+    }
+}
+
+// ============================================================================
+// Fail (Layer 2 — Abortive Error with LIFO `defer` Cleanup)
+// ============================================================================
+
+/// Abortive failure effect carrying an error payload of type `err`.
+pub effect Fail err {
+    /// Abort the enclosing `Fail` handler with `err`, unwinding `defer` blocks in LIFO order.
+    def fail(err: err): Never,
+}
+
+/// Run `body`, catching `Fail.fail(err)` as `Err(err)` and normal return `v` as `Ok(v)`.
+pub def runFail(body: () -> a / {Fail err | e}): Result a err / e =
+    match body() {
+        v -> Ok(v),
+        effect Fail.fail(err) -> Err(err),
+    }
+
+/// Unwrap `Ok(v)` or raise `Fail.fail(err)` on `Err(err)`.
+pub def failFromResult(res: Result a err): a / Fail err = match res {
+    Ok(v) -> v,
+    Err(err) -> Fail.fail(err),
+}
+
+/// Unwrap `Some(v)` or raise `Fail.fail(err)` on `None`.
+pub def failFromOption(opt: Option a, err: err): a / Fail err = match opt {
+    Some(v) -> v,
+    None -> Fail.fail(err),
+}
+
+/// Translate `Fail e1` inside `body` into `Fail e2` using `f`.
+pub def mapFail(f: e1 -> e2 / e, body: () -> a / {Fail e1 | e}): a / {Fail e2 | e} =
+    match body() {
+        v -> v,
+        effect Fail.fail(err) -> Fail.fail(f(err)),
+    }
+
+// ============================================================================
+// Emit (Layer 1 — Tail-Resumptive Streaming Output / Writer)
+// ============================================================================
+
+/// Append-only output (Writer / push-stream) effect emitting values of type `a`.
+pub effect Emit a {
+    /// Emit a single value `x`.
+    def emit(x: a): Void,
+}
+
+/// Run `body` and collect all emitted values in order, returning `(result, items)`.
+pub def collectEmit(body: () -> r / {Emit a | e}): (r, List a) / e = {
+    let out: Vec a = vecNew();
+    let res = match body() {
+        effect Emit.emit(x) -> { vecPush(out, x); resume(()) },
+    };
+    (res, vecToList(out))
+}
+
+/// Run `body`, invoking `onItem(x)` immediately for each `Emit.emit(x)`.
+pub def forEachEmit(body: () -> r / {Emit a | e}, onItem: a -> Void / e): r / e =
+    match body() {
+        effect Emit.emit(x) -> { onItem(x); resume(()) },
+    }
+
+/// Run `body` and discard all `Emit.emit(x)` values.
+pub def ignoreEmit(body: () -> r / {Emit a | e}): r / e =
+    match body() {
+        effect Emit.emit(_) -> resume(()),
+    }
+
+// ============================================================================
+// Yield (Layer 3 — Resumable Pull Generator with Early `discontinue`)
+// ============================================================================
+
+/// Resumable generator effect yielding values of type `a`.
+pub effect Yield a {
+    /// Suspend the generator with value `x` until resumed or discontinued by the consumer.
+    def yield(x: a): Void,
+}
+
+/// Pull at most `n` values from `body`, calling `discontinue(k)` early so `body`'s
+/// `defer` blocks run deterministically in LIFO order.
+pub def takeYield(n: Int, body: () -> Void / {Yield a | e}): List a / e =
+    if (n <= 0) Nil
+    else {
+        let out: Vec a = vecNew();
+        let rem = cell n;
+        match body() {
+            () -> (),
+            effect Yield.yield(x), k ->
+                if (@rem <= 0) {
+                    discontinue(k)
+                } else {
+                    vecPush(out, x);
+                    rem <- @rem - 1;
+                    if (@rem <= 0) discontinue(k) else resume(k, ())
+                },
+        };
+        vecToList(out)
+    }
+
+/// Exhaust `body` and collect all yielded values in order.
+pub def collectYield(body: () -> Void / {Yield a | e}): List a / e = {
+    let out: Vec a = vecNew();
+    match body() {
+        () -> (),
+        effect Yield.yield(x), k -> {
+            vecPush(out, x);
+            resume(k, ())
+        },
+    };
+    vecToList(out)
+}
+
+/// Strictly fold over every value yielded by `body` using `step(acc, x)`.
+/// If `step` aborts via an outer effect, `body` is discontinued so its `defer`
+/// cleanup runs in LIFO order; normal steps tail-resume in O(1) stack.
+pub def foldYield(init: acc, body: () -> Void / {Yield a | e}, step: (acc, a) -> acc / e): acc / e = {
+    let accCell = cell init;
+    match body() {
+        () -> (),
+        effect Yield.yield(x), k -> {
+            let nextAcc = {
+                let ok = cell false;
+                defer { if (!@ok) { let _ = tryDiscontinue(k); () } };
+                let v = step(@accCell, x);
+                ok <- true;
+                v
+            };
+            accCell <- nextAcc;
+            resume(k, ())
+        },
+    };
+    @accCell
+}
+
+/// Return the first yielded value satisfying `pred`, immediately discontinuing `body`
+/// so any pending `defer` cleanup runs in LIFO order. Normal non-matching steps
+/// tail-resume in O(1) stack.
+pub def findYield(body: () -> Void / {Yield a | e}, pred: a -> Bool / e): Option a / e = {
+    let found: Cell (Option a) = cell None;
+    match body() {
+        () -> (),
+        effect Yield.yield(x), k -> {
+            let matched = {
+                let ok = cell false;
+                defer { if (!@ok) { let _ = tryDiscontinue(k); () } };
+                let m = pred(x);
+                ok <- true;
+                m
+            };
+            if (matched) {
+                found <- Some(x);
+                discontinue(k)
+            } else {
+                resume(k, ())
+            }
+        },
+    };
+    @found
+}
+
+// ============================================================================
+// Clock (Layer 1 — Pluggable Millisecond Clock)
+// ============================================================================
+
+/// Pluggable millisecond clock effect for testable time-dependent logic.
+pub effect Clock {
+    /// Return the current clock timestamp in milliseconds.
+    def nowMs(): Int,
+    /// Advance or sleep for `ms` milliseconds.
+    def sleepMs(ms: Int): Void,
+}
+
+/// Run `body` against a deterministic virtual clock starting at `startMs`;
+/// `Clock.sleepMs(ms)` advances the virtual clock immediately without waiting.
+pub def runClockVirtual(startMs: Int, body: () -> a / {Clock | e}): (a, Int) / e = {
+    let now = cell startMs;
+    let res = match body() {
+        effect Clock.nowMs() -> resume(@now),
+        effect Clock.sleepMs(ms) -> {
+            if (ms > 0) now <- @now + ms;
+            resume(())
+        },
+    };
+    (res, @now)
+}
+
+/// Run `body` with a constant clock always returning `nowMsVal` (`sleepMs` is a no-op).
+pub def runClockFixed(nowMsVal: Int, body: () -> a / {Clock | e}): a / e =
+    match body() {
+        effect Clock.nowMs() -> resume(nowMsVal),
+        effect Clock.sleepMs(_) -> resume(()),
+    }

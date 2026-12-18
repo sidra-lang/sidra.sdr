@@ -2,9 +2,12 @@
 
 use std.control.{forEach, foldl, any, findMap}
 use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
 use std.list.{listRev, listMap}
+use std.vec.{Vec, vecLen, vecGet}
 use std.str.{strStartsWith, strEndsWith, strSplitChar, strJoin}
 use std.str.{isIdentStartByte, isIdentContByte}
+use lexer.{Token, TkLParen, TkRParen, TkDot, TkIdent, tokenize}
 use ast.{
     Type,
     TyComp,
@@ -22,12 +25,15 @@ use ast.{
     PatCtor,
     PatStruct,
     MatchArm,
+    EffectArm,
+    EffectOpDecl,
     Form,
     ExVar,
     ExAbs,
     ExLet,
     ExFor,
     ExMatch,
+    ExHandle,
     ExContract,
     ExLoopContract,
     EnsuresClause,
@@ -38,6 +44,7 @@ use ast.{
     ItForm,
     ItAlg,
     ItConcept,
+    ItEffect,
     ItInstance,
     Def,
     ModuleItem,
@@ -319,6 +326,41 @@ pub def searchFormAt(src: String, f: Form, fileId: Int, off: Int, locals: List L
                 searchFormAt(src, arm.body, fileId, off, al, best)
             })
         },
+        ExHandle(scrut, valArms, effArms) -> {
+            searchFormAt(src, scrut, fileId, off, locals, best);
+            forEach(valArms, (arm: MatchArm) -> {
+                let patBinds: Cell (List (String, Span, Option String)) = cell Nil;
+                collectPatVarBinds(arm.pat, patBinds);
+                let armLocals = cell locals;
+                forEach(listRev(@patBinds), (entry: (String, Span, Option String)) -> {
+                    let (vn, rawSp, _) = entry;
+                    let bsp = if (rawSp.end > rawSp.start) rawSp else locateBinderSpan(src, fileId, vn, f.pos.start, f.pos.end);
+                    armLocals <- Cons(LocalBind { lbName: vn, lbSpan: bsp, lbScheme: ScmSlot }, @armLocals)
+                });
+                let al = @armLocals;
+                forEach(arm.guard, g -> searchFormAt(src, g, fileId, off, al, best));
+                searchFormAt(src, arm.body, fileId, off, al, best)
+            });
+            forEach(effArms, (ea: EffectArm) -> {
+                let patBinds: Cell (List (String, Span, Option String)) = cell Nil;
+                forEach(ea.eaArgPats, p -> collectPatVarBinds(p, patBinds));
+                let armLocals = cell locals;
+                let headHi = effectArmHeadEnd(ea);
+                let contLo = effectArmParenEnd(src, ea);
+                forEach(listRev(@patBinds), (entry: (String, Span, Option String)) -> {
+                    let (vn, rawSp, _) = entry;
+                    let bsp = if (rawSp.end > rawSp.start) rawSp else locateBinderSpan(src, fileId, vn, ea.eaPos.start, contLo);
+                    armLocals <- Cons(LocalBind { lbName: vn, lbSpan: bsp, lbScheme: ScmSlot }, @armLocals)
+                });
+                forEach(ea.eaContVar, kv -> {
+                    let kbsp = locateEffectArmContSpan(src, fileId, ea, kv);
+                    armLocals <- Cons(LocalBind { lbName: kv, lbSpan: kbsp, lbScheme: ScmSlot }, @armLocals)
+                });
+                let al = @armLocals;
+                forEach(ea.eaGuard, g -> searchFormAt(src, g, fileId, off, al, best));
+                searchFormAt(src, ea.eaBody, fileId, off, al, best)
+            })
+        },
         _ -> eachChild(f, c -> searchFormAt(src, c, fileId, off, locals, best)),
     }
 }
@@ -359,14 +401,176 @@ def defHasVariantSuffix(d: Def, suffix: String): Bool = match d.item {
     _ -> false,
 }
 
+def strHasDotFrom(s: String, start: Int): Bool = {
+    let n = strLen(s);
+    let i = cell start;
+    let found = cell false;
+    while (@i < n && !@found) {
+        if (strByteAt(s, @i) == 46) found <- true;
+        i <- @i + 1
+    };
+    @found
+}
+
 pub def defHasMethod(d: Def, name: String): Bool = match d.item {
     ItConcept(_, _, _, _, ms) -> any(ms, (m: MethodDecl) -> m.mname == name),
+    // Effect operations are always addressed by qualified path (`Eff.op` / `mod.Eff.op`),
+    // never bare `op`, so they must not collide with ordinary top-level functions.
+    ItEffect(_, ops) -> any(ops, (op: EffectOpDecl) -> (d.ident + "." + op.eopName) == name),
     _ -> false,
 }
 
 def defHasMethodSuffix(d: Def, suffix: String): Bool = match d.item {
     ItConcept(_, _, _, _, ms) -> any(ms, (m: MethodDecl) -> strEndsWith(m.mname, suffix)),
+    // `suffix` is `"." + query`; require at least one dot inside `query` (e.g. `.Eff.op`)
+    // so bare identifier queries never resolve to effect operations.
+    ItEffect(_, ops) ->
+        if (strHasDotFrom(suffix, 1)) {
+            any(ops, (op: EffectOpDecl) -> strEndsWith(d.ident + "." + op.eopName, suffix))
+        } else false,
     _ -> false,
+}
+
+/// Which symbol segment under the cursor was hit inside an `effect Eff.op(args), k -> ...` arm header.
+pub data EffectArmHit {
+    EahEff(String),
+    EahOp(String, String),
+    EahCont(String),
+}
+
+pub def effectArmHeadEnd(ea: EffectArm): Int =
+    match ea.eaGuard {
+        Some(g) if (g.pos.start > ea.eaPos.start) -> g.pos.start,
+        _ -> if (ea.eaBody.pos.start > ea.eaPos.start) ea.eaBody.pos.start else ea.eaPos.end,
+    }
+
+def effectArmHeaderSlice(src: String, ea: EffectArm): (Int, Result (Vec Token) String) = {
+    let lo = ea.eaPos.start;
+    let headHi = effectArmHeadEnd(ea);
+    let n = strLen(src);
+    let lim = if (headHi < n) headHi else n;
+    if (lo < 0 || lim <= lo) (lo, Err(""))
+    else (lo, tokenize(strSlice(src, lo, lim)))
+}
+
+def findArmParenBounds(toks: Vec Token): (Int, Int) = {
+    let n = vecLen(toks);
+    let i = cell 0;
+    let depth = cell 0;
+    let openIdx = cell (-1);
+    let closeIdx = cell (-1);
+    while (@i < n && @closeIdx < 0) {
+        match vecGet(toks, @i) {
+            Some(tok) -> match tok.kind {
+                TkLParen -> {
+                    if (@depth == 0) openIdx <- @i;
+                    depth <- @depth + 1
+                },
+                TkRParen if (@depth > 0) -> {
+                    depth <- @depth - 1;
+                    if (@depth == 0) closeIdx <- @i
+                },
+                _ -> (),
+            },
+            None -> (),
+        };
+        i <- @i + 1
+    };
+    (@openIdx, @closeIdx)
+}
+
+/// Byte offset immediately after the closing `)` of `effect Eff.op(args)` inside `ea`'s header,
+/// computed via the compiler's `tokenize` lexer (handles comments, strings, and char literals).
+pub def effectArmParenEnd(src: String, ea: EffectArm): Int =
+    match effectArmHeaderSlice(src, ea) {
+        (lo, Ok(toks)) -> {
+            let (_, cidx) = findArmParenBounds(toks);
+            if (cidx >= 0) match vecGet(toks, cidx) { Some(tok) -> lo + tok.span.end, None -> lo }
+            else lo
+        },
+        (lo, Err(_)) -> lo,
+    }
+
+/// Exact token span of continuation binder `kv` strictly after the closing `)` of `effect Eff.op(...)`.
+pub def locateEffectArmContSpan(src: String, fileId: Int, ea: EffectArm, kv: String): Span =
+    match effectArmHeaderSlice(src, ea) {
+        (lo, Ok(toks)) -> {
+            let (_, cidx) = findArmParenBounds(toks);
+            if (cidx < 0) Span { fileId: fileId, start: 0, end: 0 }
+            else {
+                let n = vecLen(toks);
+                let i = cell (cidx + 1);
+                let found = cell (Span { fileId: fileId, start: 0, end: 0 });
+                while (@i < n) {
+                    match vecGet(toks, @i) {
+                        Some(tok) -> match tok.kind {
+                            TkIdent(nm) if (nm == kv) -> {
+                                found <- Span { fileId: fileId, start: lo + tok.span.start, end: lo + tok.span.end };
+                                i <- n
+                            },
+                            _ -> i <- @i + 1,
+                        },
+                        None -> i <- n,
+                    }
+                };
+                @found
+            }
+        },
+        (_, Err(_)) -> Span { fileId: fileId, start: 0, end: 0 },
+    }
+
+/// Resolve whether byte offset `off` (token `word` at `[ws, we)`) hits the effect name,
+/// operation name, or continuation binder in `ea`'s header via the compiler's token stream.
+pub def hitEffectArmHeader(src: String, ea: EffectArm, off: Int, ws: Int, we: Int, word: String): Option EffectArmHit = {
+    let headHi = effectArmHeadEnd(ea);
+    if (off < ea.eaPos.start || off > headHi) None
+    else match effectArmHeaderSlice(src, ea) {
+        (lo, Ok(toks)) -> {
+            let n = vecLen(toks);
+            let (oidx, cidx) = findArmParenBounds(toks);
+            let i = cell 0;
+            let hit: Cell (Option EffectArmHit) = cell None;
+            while (@i < n) {
+                let idx = @i;
+                match vecGet(toks, idx) {
+                    Some(tok) -> {
+                        let ts = lo + tok.span.start;
+                        let te = lo + tok.span.end;
+                        if (ts == ws && te == we) {
+                            match tok.kind {
+                                TkIdent(nm) if (nm == word) ->
+                                    if (cidx >= 0 && idx > cidx) {
+                                        match ea.eaContVar {
+                                            Some(kv) if (kv == word) -> hit <- Some(EahCont(kv)),
+                                            _ -> (),
+                                        }
+                                    } else if (oidx < 0 || idx < oidx) {
+                                        let dotBefore = idx > 0 && match vecGet(toks, idx - 1) {
+                                            Some(pt) -> match pt.kind { TkDot -> true, _ -> false },
+                                            None -> false,
+                                        };
+                                        let dotAfter = idx + 1 < n && match vecGet(toks, idx + 1) {
+                                            Some(nt) -> match nt.kind { TkDot -> true, _ -> false },
+                                            None -> false,
+                                        };
+                                        if (dotBefore && !dotAfter && ea.eaOpName == word) {
+                                            hit <- Some(EahOp(ea.eaEffName, ea.eaOpName))
+                                        } else if (dotAfter && shortSymName(ea.eaEffName) == word) {
+                                            hit <- Some(EahEff(ea.eaEffName))
+                                        }
+                                    },
+                                _ -> (),
+                            };
+                            i <- n
+                        } else i <- idx + 1
+                    },
+                    None -> i <- n,
+                }
+            };
+            @hit
+        },
+        (_, Err(_)) -> None,
+    }
 }
 
 pub def lookupDefExact(defs: List Def, name: String): Option Def =
