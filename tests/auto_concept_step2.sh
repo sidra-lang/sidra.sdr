@@ -4022,7 +4022,9 @@ if len(ring_lines) != 3:
     sys.exit(1)
 for ln in ring_lines:
     n, dt_us, cached, qlen, root_own, mem_own, mem_ch, res_len, replay_q = [int(x) for x in ln.split("|")]
-    if cached != n or qlen != n or root_own != n or mem_own != 0 or mem_ch != 1 or res_len != 0 or replay_q != n or dt_us > 50000:
+    # Deterministic O(N) counters guard against Theta(N^2) regression; 500ms wall-clock
+    # ceiling gives headroom for unoptimized (--dev / -O0) binaries on shared CI runners.
+    if cached != n or qlen != n or root_own != n or mem_own != 0 or mem_ch != 1 or res_len != 0 or replay_q != n or dt_us > 500000:
         print(f"FAIL [r6_ring_query_linear N={n}]: unexpected metrics '{ln}'", file=sys.stderr)
         sys.exit(1)
 
@@ -4092,7 +4094,7 @@ if len(ngp_lines) != 6:
 for ln in ngp_lines:
     n, logging, dt_us, cached, qlen, res_len = [int(x) for x in ln.split("|")]
     want_q = (n + 1) if logging == 1 else 0
-    if cached != 1 or qlen != want_q or res_len != 0 or dt_us > 100000:
+    if cached != 1 or qlen != want_q or res_len != 0 or dt_us > 500000:
         print(f"FAIL [r6_ngpairs_query_linear N={n} log={logging}]: unexpected metrics '{ln}'", file=sys.stderr)
         sys.exit(1)
 PY

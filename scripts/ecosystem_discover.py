@@ -163,41 +163,57 @@ def main() -> int:
     linux_shards: list[dict[str, Any]] = []
     if num_shards > 0:
         buckets: list[list[dict[str, Any]]] = [[] for _ in range(num_shards)]
-        heavy_c = [
+        openssl_targets = [
             t for t in linux_targets
-            if any(d in t["deps"] for d in ("duckdb", "openblas", "openssl"))
+            if "openssl" in t["deps"]
+        ]
+        native_c = [
+            t for t in linux_targets
+            if t not in openssl_targets
+            and any(d in t["deps"] for d in ("duckdb", "openblas"))
         ]
         node_only = [
             t for t in linux_targets
-            if t not in heavy_c and "node" in t["deps"]
+            if t not in openssl_targets and t not in native_c and "node" in t["deps"]
         ]
         pure_sidra = [
             t for t in linux_targets
-            if t not in heavy_c and t not in node_only
+            if t not in openssl_targets and t not in native_c and t not in node_only
         ]
         if num_shards == 1:
             buckets[0] = list(linux_targets)
         elif num_shards == 2:
-            # Shard 1: heavy C deps + balance; Shard 2: node + pure Sidra
-            buckets[0].extend(heavy_c)
+            # Shard 1: heavy OpenSSL targets (net.sdr/web.sdr)
+            # Shard 2: DuckDB/OpenBLAS + Node targets; distribute pure Sidra by weighted load
+            buckets[0].extend(openssl_targets)
+            buckets[1].extend(native_c)
             buckets[1].extend(node_only)
+            loads = [
+                len(openssl_targets) * 10 + (6 if openssl_targets else 0),
+                len(native_c) * 2 + (6 if native_c else 0) + len(node_only) + (3 if node_only else 0),
+            ]
             for t in pure_sidra:
-                target_b = 0 if len(buckets[0]) < len(buckets[1]) else 1
-                buckets[target_b].append(t)
-        else:
-            # Shard 1: all heavy C-dep targets (duckdb/openblas/openssl)
-            # Shard 2: all node targets (+ pure Sidra to balance)
-            # Shard 3..N: pure Sidra targets (zero extra deps)
-            buckets[0].extend(heavy_c)
-            buckets[1].extend(node_only)
-            # Balance pure Sidra across shards 1..N-1 (prefer shards without heavy C deps first)
-            for t in pure_sidra:
-                # Weight heavy C targets as 2x so shard 1 stays balanced in wall time
-                best = min(
-                    range(num_shards),
-                    key=lambda i: (len(buckets[i]) + (len(heavy_c) if i == 0 else 0), i),
-                )
+                best = 0 if loads[0] <= loads[1] else 1
                 buckets[best].append(t)
+                loads[best] += 1
+        else:
+            # Keep each native/runtime dep family isolated to a single shard (zero duplicate installs)
+            # while separating slow OpenSSL/QUIC suites (net.sdr/web.sdr) from DuckDB/OpenBLAS suites:
+            #   Shard 1: OpenSSL targets (heaviest per-repo runtime)
+            #   Shard 2: DuckDB / OpenBLAS targets (+ pure Sidra to balance)
+            #   Shard 3: Node targets (+ pure Sidra to balance)
+            #   Shard 4..N: pure Sidra targets (zero extra deps)
+            buckets[0].extend(openssl_targets)
+            buckets[1].extend(native_c)
+            buckets[2].extend(node_only)
+            loads = [0] * num_shards
+            loads[0] = len(openssl_targets) * 10 + (6 if openssl_targets else 0)
+            loads[1] = len(native_c) * 2 + (6 if native_c else 0)
+            loads[2] = len(node_only) + (3 if node_only else 0)
+            for t in pure_sidra:
+                best = min(range(num_shards), key=lambda i: (loads[i], i))
+                buckets[best].append(t)
+                loads[best] += 1
         # Drop any accidentally empty buckets and re-index cleanly
         non_empty = [b for b in buckets if b]
         actual_shards = len(non_empty)
