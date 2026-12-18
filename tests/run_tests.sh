@@ -7653,6 +7653,85 @@ EOF
 "$SIDRA_BIN" --dev --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "json=$JSON_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "json:parsec=parsec" --dep "toml:parsec=parsec" -o "$TMP_DIR/t39_state_hygiene$EXE_EXT" "$TMP_DIR/t39_state_hygiene.sdr"
 assert_eq "freestanding_layout_and_cgu_fp_state_isolation" "1|1|1|1|1" "$("$TMP_DIR/t39_state_hygiene$EXE_EXT")"
 
+# 4135. Explicit CodegenOpts isolation across repeated in-process IR emissions
+cat > "$TMP_DIR/t39_codegen_opts_isolation.sdr" << 'EOF'
+use std.option.None
+use std.result.{Ok, Err}
+use std.map.{Map, mapNew, mapInsert}
+use std.str.strContains
+use loader.{loadSingleSourceProgramWithPkgsNamed, PkgSpec}
+use infer.inferProgram
+use core.pipeline.lowerToCore
+use codegen.{emitProgramLlvmIrForTargetDebug, CodegenOpts, defaultCodegenOpts}
+
+def main(): Void = {
+    let spec = PkgSpec { entryLibraryId: "", pkgId: "", pkgName: "", srcRoots: Nil, deps: Nil };
+    let src =
+        "def safeDiv(a: Int, b: Int): Int = a / b\n"
+        + "def main(): Void = { let _ = safeDiv(10, 2); () }\n";
+    let cpRes = match loadSingleSourceProgramWithPkgsNamed("opts_iso.sdr", src, spec, Nil, Nil) {
+        Err(e) -> Err(e),
+        Ok(defs) -> match inferProgram(defs) {
+            Err(e) -> Err(e),
+            Ok(inf) -> lowerToCore(inf),
+        },
+    };
+    match cpRes {
+        Err(e) -> printLn("ERR:" + e),
+        Ok(cp) -> {
+            let safeMap: Map String Bool = mapNew();
+            mapInsert(safeMap, "safeDiv", true);
+            let optsVerified = CodegenOpts {
+                coLayoutOnly: false,
+                coPortableSimd: false,
+                coLinkGcVerify: true,
+                coX64TargetFeatures: "+sse4.2,+popcnt",
+                coExtraCallbackFns: Nil,
+                coVerifiedSafeFns: safeMap,
+                coVerifiedRetSummaries: mapNew(),
+            };
+            let optsDefault = defaultCodegenOpts();
+            let optsPortable = CodegenOpts {
+                coLayoutOnly: true,
+                coPortableSimd: true,
+                coLinkGcVerify: false,
+                coX64TargetFeatures: "+sse4.2,+popcnt,+avx2,+fma",
+                coExtraCallbackFns: ["safeDiv"],
+                coVerifiedSafeFns: mapNew(),
+                coVerifiedRetSummaries: mapNew(),
+            };
+
+            let irVer1 = emitProgramLlvmIrForTargetDebug(cp, "x86_64", "linux", Nil, false, None, false, optsVerified);
+            let irDef1 = emitProgramLlvmIrForTargetDebug(cp, "x86_64", "linux", Nil, false, None, false, optsDefault);
+            let irPort = emitProgramLlvmIrForTargetDebug(cp, "x86_64", "linux", Nil, false, None, false, optsPortable);
+            let irVer2 = emitProgramLlvmIrForTargetDebug(cp, "x86_64", "linux", Nil, false, None, false, optsVerified);
+            let irDef2 = emitProgramLlvmIrForTargetDebug(cp, "x86_64", "linux", Nil, false, None, false, optsDefault);
+
+            let okVer =
+                strContains(irVer1, "call void @gc_verify_register_hooks()")
+                && strContains(irVer1, "\"target-features\"=\"+sse4.2,+popcnt\"")
+                && !strContains(irVer1, "call void @sdr_div_zero_fail()");
+            let okDef =
+                !strContains(irDef1, "call void @gc_verify_register_hooks()")
+                && strContains(irDef1, "\"target-features\"=\"+sse4.2,+popcnt,+avx2,+fma\"")
+                && strContains(irDef1, "call void @sdr_div_zero_fail()");
+            let okPort =
+                !strContains(irPort, "call void @gc_verify_register_hooks()")
+                && !strContains(irPort, "\"target-features\"=");
+            let okOrder = irVer1 == irVer2 && irDef1 == irDef2;
+            printLn(
+                (if (okVer) "1" else "0") + "|"
+                + (if (okDef) "1" else "0") + "|"
+                + (if (okPort) "1" else "0") + "|"
+                + (if (okOrder) "1" else "0")
+            )
+        },
+    }
+}
+EOF
+"$SIDRA_BIN" --dev --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "json=$JSON_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "json:parsec=parsec" --dep "toml:parsec=parsec" -o "$TMP_DIR/t39_codegen_opts_isolation$EXE_EXT" "$TMP_DIR/t39_codegen_opts_isolation.sdr"
+assert_eq "codegen_opts_cross_call_isolation" "1|1|1|1" "$("$TMP_DIR/t39_codegen_opts_isolation$EXE_EXT")"
+
 # 414. Blocking capture callee-saved register GC roots under -O2 across a blocking FFI call + major GC
 cat > "$TMP_DIR/t39_blocking_roots.c" << 'EOF'
 #include <stdint.h>

@@ -84,9 +84,9 @@ use core.CoreProgram
 use core.pipeline.{lowerToCoreMode, lowerToCoreOptMode, lowerToCoreOptModeCompact, lowerToCoreNativeDevMode, pruneNativeExecutable, lowerToCoreForCheck, prepareVerifiedOptCore}
 use core.dump.{dumpCoreProgramSExpr, dumpCoreProgramSExprWithRoots}
 use builtins.{isFreestandingMode, setFreestandingMode}
-use core.refinement.collectVerifiedRetSummaries
-use codegen.ir.{optimizeNativeScopeRegions, setVerifiedSafeFns, setVerifiedRetSummaries, clearVerifiedSafeFns, setPortableSimd, setLinkGcVerify, setX64TargetFeatures, setCodegenLayoutOnly, validateFreestandingEmission, validateFreestandingCoreLayouts, resolveDbgCwd}
-use codegen.{CguIr, emitProgramLlvmIrForTargetDebug, emitProgramLlvmIrCgusStreamCached, setExtraCallbackFns, clearExtraCallbackFns}
+use core.refinement.{VerifiedRetSummary, collectVerifiedRetSummaries}
+use codegen.ir.{CodegenOpts, optimizeNativeScopeRegions, validateFreestandingEmission, validateFreestandingCoreLayouts, resolveDbgCwd}
+use codegen.{CguIr, emitProgramLlvmIrForTargetDebug, emitProgramLlvmIrCgusStreamCached}
 use codegen.js.{emitProgramJs, emitProgramDts, collectRootPubFnNames}
 use codegen.wasmgc.{emitProgramWasmGc, writeWasmGcBinary, emitProgramWasmGcGlue, emitProgramWasmGcDts}
 use doc.{cmdDoc, lstatKind}
@@ -184,8 +184,22 @@ def effectiveGcVerifyFlag(optGcVerify: Bool, optDebug: Bool, effOptLevel: String
 def effectiveStripFlag(tcStrip: Bool, cliStrip: Bool, optDebug: Bool): Bool =
     (tcStrip || cliStrip) && !optDebug
 
-def updateLinkGcVerify(effOptLevel: String): Void =
-    setLinkGcVerify(effectiveGcVerifyFlag(@gGcVerify, @gDebugMode, effOptLevel))
+def buildCodegenOpts(
+    effOptLevel: String,
+    layoutOnly: Bool,
+    portableSimd: Bool,
+    extraCallbackFns: List String,
+    verifiedSafeFns: Map String Bool,
+    verifiedRetSummaries: Map String VerifiedRetSummary
+): CodegenOpts = CodegenOpts {
+    coLayoutOnly: layoutOnly,
+    coPortableSimd: portableSimd,
+    coLinkGcVerify: effectiveGcVerifyFlag(@gGcVerify, @gDebugMode, effOptLevel),
+    coX64TargetFeatures: x64FeaturesForCpuMode(resolveTargetCpuMode()),
+    coExtraCallbackFns: extraCallbackFns,
+    coVerifiedSafeFns: verifiedSafeFns,
+    coVerifiedRetSummaries: verifiedRetSummaries,
+}
 
 def initDriverState(opts: CliOpts, effOptLevel: String): Void = {
     gContractMode <- opts.optContracts;
@@ -197,25 +211,14 @@ def initDriverState(opts: CliOpts, effOptLevel: String): Void = {
     gVerifySolver <- opts.optSolver;
     gVerifyTimeoutMs <- opts.optTimeoutMs;
     gOptLevel <- effOptLevel;
-    setX64TargetFeatures(x64FeaturesForCpuMode(resolveTargetCpuMode()));
-    setFreestandingMode(opts.optFreestanding);
-    updateLinkGcVerify(effOptLevel)
+    setFreestandingMode(opts.optFreestanding)
 }
 
 def withDriverOptLevel(lvl: String, body: () -> a): a = {
     let prevLvl = @gOptLevel;
     gOptLevel <- lvl;
-    updateLinkGcVerify(lvl);
     let res = body();
     gOptLevel <- prevLvl;
-    updateLinkGcVerify(prevLvl);
-    res
-}
-
-def withPortableSimd(enabled: Bool, body: () -> a): a = {
-    setPortableSimd(enabled);
-    let res = body();
-    setPortableSimd(false);
     res
 }
 
@@ -769,6 +772,12 @@ def maybeDumpCoreIr(coreProg: CoreProgram, dumpCoreOpt: Option String): Result V
         None -> Ok(()),
     }
 
+data LoweredCore {
+    lcProg: CoreProgram,
+    lcVerifiedSafeFns: Map String Bool,
+    lcVerifiedRetSummaries: Map String VerifiedRetSummary,
+}
+
 def lowerInferOutToOptCore(
     rawDefs: List ast.Def,
     inf: InferOutput,
@@ -777,20 +786,20 @@ def lowerInferOutToOptCore(
     noMain: Bool,
     doOpt: Bool,
     layoutOnlyEscape: Bool
-): Result CoreProgram String = {
-    let lowered =
+): Result LoweredCore String = {
+    let (lowered, verSafeFns, verRetSummaries) =
         if (@gVerifiedOpt && @gContractMode != "check") {
             let keepProg = lowerToCoreOptMode(inf, true, false, "keep")?;
             let isOpenWorld = noMain || @gCompileOnly;
             let safeFns = computeVerifiedSafeFns(keepProg, exports, isOpenWorld, @gVerifySolver, @gVerifyTimeoutMs)?;
-            setVerifiedSafeFns(safeFns);
-            setVerifiedRetSummaries(collectVerifiedRetSummaries(keepProg, safeFns));
-            prepareVerifiedOptCore(keepProg, safeFns, doOpt)
+            let retSummaries = collectVerifiedRetSummaries(keepProg, safeFns);
+            (prepareVerifiedOptCore(keepProg, safeFns, doOpt), safeFns, retSummaries)
         } else {
-            clearVerifiedSafeFns();
-            if (doOpt || isFreestandingMode()) lowerToCoreOptMode(inf, true, true, @gContractMode)?
-            else if (layoutOnlyEscape) lowerToCoreNativeDevMode(inf, @gContractMode)?
-            else lowerToCoreOptMode(inf, true, false, @gContractMode)?
+            let p =
+                if (doOpt || isFreestandingMode()) lowerToCoreOptMode(inf, true, true, @gContractMode)?
+                else if (layoutOnlyEscape) lowerToCoreNativeDevMode(inf, @gContractMode)?
+                else lowerToCoreOptMode(inf, true, false, @gContractMode)?;
+            (p, mapNew(), mapNew())
         };
     let optimized = if (doOpt) optimizeNativeScopeRegions(optimizeUniqueContainers(lowered)) else lowered;
     // Container/region specialization redirects calls and can orphan the
@@ -805,10 +814,12 @@ def lowerInferOutToOptCore(
             let roots = listAppend(exports, collectRootPubFnNames(rawDefs, optimized));
             pruneNativeExecutable(optimized, roots)
         } else optimized;
-    match maybeDumpCoreIr(coreProg, dumpCoreOpt) {
-        Ok(()) -> Ok(coreProg),
-        Err(e) -> { clearVerifiedSafeFns(); Err(e) },
-    }
+    maybeDumpCoreIr(coreProg, dumpCoreOpt)?;
+    Ok(LoweredCore {
+        lcProg: coreProg,
+        lcVerifiedSafeFns: verSafeFns,
+        lcVerifiedRetSummaries: verRetSummaries,
+    })
 }
 
 def lowerDefsToOptCore(
@@ -818,7 +829,7 @@ def lowerDefsToOptCore(
     noMain: Bool,
     doOpt: Bool,
     layoutOnlyEscape: Bool
-): Result CoreProgram String = {
+): Result LoweredCore String = {
     let inf = inferProgram(rawDefs)?;
     lowerInferOutToOptCore(rawDefs, inf, dumpCoreOpt, exports, noMain, doOpt, layoutOnlyEscape)
 }
@@ -831,16 +842,17 @@ def compileLoadedDefsToIrForTargetDebug(
     exports: List String,
     noMain: Bool,
     bootSymOpt: Option String,
-    debugInfo: Bool
+    debugInfo: Bool,
+    portableSimd: Bool
 ): Result String String = {
-    let coreProg = lowerDefsToOptCore(rawDefs, dumpCoreOpt, exports, noMain, !debugInfo && @gOptLevel != "0", @gOptLevel == "0")?;
-    setCodegenLayoutOnly(debugInfo || @gOptLevel == "0");
-    let ir = emitProgramLlvmIrForTargetDebug(
-        coreProg, targetArch, targetOs, exports, noMain, bootSymOpt, debugInfo
+    let lowered = lowerDefsToOptCore(rawDefs, dumpCoreOpt, exports, noMain, !debugInfo && @gOptLevel != "0", @gOptLevel == "0")?;
+    let cgOpts = buildCodegenOpts(
+        @gOptLevel, debugInfo || @gOptLevel == "0", portableSimd, Nil,
+        lowered.lcVerifiedSafeFns, lowered.lcVerifiedRetSummaries
     );
-    clearExtraCallbackFns();
-    setCodegenLayoutOnly(false);
-    clearVerifiedSafeFns();
+    let ir = emitProgramLlvmIrForTargetDebug(
+        lowered.lcProg, targetArch, targetOs, exports, noMain, bootSymOpt, debugInfo, cgOpts
+    );
     if (isFreestandingMode()) validateFreestandingEmission()?;
     Ok(ir)
 }
@@ -855,7 +867,7 @@ def compileLoadedDefsToIrForArchDebug(
     debugInfo: Bool
 ): Result String String =
     compileLoadedDefsToIrForTargetDebug(
-        rawDefs, dumpCoreOpt, targetArch, hostOs(), exports, noMain, bootSymOpt, debugInfo
+        rawDefs, dumpCoreOpt, targetArch, hostOs(), exports, noMain, bootSymOpt, debugInfo, false
     )
 
 def compileLoadedDefsToIr(
@@ -974,10 +986,11 @@ def compileWithPkgSpecsToIrForTargetDebug(
     exports: List String,
     noMain: Bool,
     bootSymOpt: Option String,
-    debugInfo: Bool
+    debugInfo: Bool,
+    portableSimd: Bool
 ): Result String String = {
     let rawDefs = loadEntryProgramDefs(entryFile, useProjectLoader, rootSpec, extSpecs, libPaths)?;
-    compileLoadedDefsToIrForTargetDebug(rawDefs, dumpCoreOpt, targetArch, targetOs, exports, noMain, bootSymOpt, debugInfo)
+    compileLoadedDefsToIrForTargetDebug(rawDefs, dumpCoreOpt, targetArch, targetOs, exports, noMain, bootSymOpt, debugInfo, portableSimd)
 }
 
 def compileWithPkgSpecsToIrForArchDebug(
@@ -995,7 +1008,7 @@ def compileWithPkgSpecsToIrForArchDebug(
 ): Result String String =
     compileWithPkgSpecsToIrForTargetDebug(
         entryFile, useProjectLoader, rootSpec, extSpecs, libPaths,
-        dumpCoreOpt, targetArch, hostOs(), exports, noMain, bootSymOpt, debugInfo
+        dumpCoreOpt, targetArch, hostOs(), exports, noMain, bootSymOpt, debugInfo, false
     )
 
 def compileWithPkgSpecsToIrDebug(
@@ -1614,26 +1627,16 @@ def writeCheckSdrmetaFromSdri(cachePath: String, chkKey: String, snap: SdriSnaps
 def sdriCachePathForKey(chkKey: String): String =
     shardedPath(genSdriDir(defaultBuildCacheDir(), activeGenId()), chkKey, "sdri_" + strSlice(chkKey, 0, 24) + ".sdri")
 
-def gLastCheckSnapDefCaps: Cell (Map String (List (String, ast.Type))) = cell mapNew()
-def gLastCheckSnapInstCaps: Cell (Map String (List (String, ast.Type))) = cell mapNew()
-def gLastCheckSnapImpure: Cell (Map String Bool) = cell mapNew()
-def gLastCheckSnapPubSigs: Cell (Map Int (List (String, String))) = cell mapNew()
-def gLastCheckSnapPurity: Cell (Map String (Bool, List String)) = cell mapNew()
-def gLastCheckSnapSchemes: Cell (Map String ast.Scheme) = cell mapNew()
-def gLastCheckSnapValid: Cell Bool = cell false
+data LastSnapCache {
+    lscDefCaps: Map String (List (String, ast.Type)),
+    lscInstCaps: Map String (List (String, ast.Type)),
+    lscImpure: Map String Bool,
+    lscPubSigs: Map Int (List (String, String)),
+    lscPurity: Map String (Bool, List String),
+    lscSchemes: Map String ast.Scheme,
+}
 
-def gLastBuildSnapDefCaps: Cell (Map String (List (String, ast.Type))) = cell mapNew()
-def gLastBuildSnapInstCaps: Cell (Map String (List (String, ast.Type))) = cell mapNew()
-def gLastBuildSnapImpure: Cell (Map String Bool) = cell mapNew()
-def gLastBuildSnapPubSigs: Cell (Map Int (List (String, String))) = cell mapNew()
-def gLastBuildSnapPurity: Cell (Map String (Bool, List String)) = cell mapNew()
-def gLastBuildSnapSchemes: Cell (Map String ast.Scheme) = cell mapNew()
-def gLastBuildSnapValid: Cell Bool = cell false
-def gLastBuildRawDefs: Cell (Option (List ast.Def)) = cell None
-def gLastEmittedCguBuckets: Cell (List (String, String)) = cell Nil
-
-def checkLoadedDefsWithMeta(rawDefs: List ast.Def, extSpecs: List PkgSpec, useCache: Bool): Result Void String = {
-    gLastCheckSnapValid <- false;
+def checkLoadedDefsWithMeta(rawDefs: List ast.Def, extSpecs: List PkgSpec, useCache: Bool): Result (Option LastSnapCache) String = {
     if (!useCache || isFreestandingMode()) {
         match getEnv("SIDRA_CACHE_STATS") {
             Some("1") -> if (useCache) eprintLn("[sidra-cache] check=miss meta_pkg_hit=0 meta_pkg_miss=0"),
@@ -1646,8 +1649,9 @@ def checkLoadedDefsWithMeta(rawDefs: List ast.Def, extSpecs: List PkgSpec, useCa
         lowerToCoreForCheck(inf)?;
         if (isFreestandingMode()) {
             let coreProg = lowerToCoreOptMode(inf, true, false, "erase")?;
-            validateFreestandingCoreLayouts(coreProg, 8)
-        } else Ok(())
+            validateFreestandingCoreLayouts(coreProg, 8)?;
+            Ok(None)
+        } else Ok(None)
     } else {
         let compilerFp = sdrmetaCompilerFingerprint();
         let filePkgTags: Map Int String = mapNew();
@@ -1779,6 +1783,7 @@ def checkLoadedDefsWithMeta(rawDefs: List ast.Def, extSpecs: List PkgSpec, useCa
             })
         };
 
+        let snapOpt: Cell (Option LastSnapCache) = cell None;
         let cc = CheckCacheCtx {
             ccFilePkgTags: filePkgTags,
             ccOnInstancesReady: onInstancesReady,
@@ -1806,21 +1811,20 @@ def checkLoadedDefsWithMeta(rawDefs: List ast.Def, extSpecs: List PkgSpec, useCa
             ccExtraDefGlobalCaps: mapNew(),
             ccExtraInstGlobalCaps: mapNew(),
             ccRecordAllPurity: true,
-            ccOnInferSnapshot: (defCaps, instCaps, impSet, pubSigs, allPur, allScms) -> {
-                gLastCheckSnapDefCaps <- defCaps;
-                gLastCheckSnapInstCaps <- instCaps;
-                gLastCheckSnapImpure <- impSet;
-                gLastCheckSnapPubSigs <- pubSigs;
-                gLastCheckSnapPurity <- allPur;
-                gLastCheckSnapSchemes <- allScms;
-                gLastCheckSnapValid <- true
-            },
+            ccOnInferSnapshot: (defCaps, instCaps, impSet, pubSigs, allPur, allScms) ->
+                snapOpt <- Some(LastSnapCache {
+                    lscDefCaps: defCaps,
+                    lscInstCaps: instCaps,
+                    lscImpure: impSet,
+                    lscPubSigs: pubSigs,
+                    lscPurity: allPur,
+                    lscSchemes: allScms,
+                }),
         };
         diagBeginSpeculativeWarnings();
         let infRes = inferProgramForCheck(rawDefs, Some(cc));
         let infErrored = match infRes { Err(_) -> true, Ok(_) -> false };
         if ((@cc.ccRootSigDiverged || infErrored) && @metaHits > 0) {
-            gLastCheckSnapValid <- false;
             diagDiscardSpeculativeWarnings();
             let inf = inferProgram(rawDefs)?;
             lowerToCoreForCheck(inf)?;
@@ -1828,12 +1832,12 @@ def checkLoadedDefsWithMeta(rawDefs: List ast.Def, extSpecs: List PkgSpec, useCa
                 Some("1") -> eprintLn("[sidra-cache] check=miss meta_pkg_hit=" + intToStr(@metaHits) + " meta_pkg_miss=" + intToStr(@metaMisses) + " meta_sig_fallback=1"),
                 _ -> (),
             };
-            Ok(())
+            Ok(None)
         } else {
             diagCommitSpeculativeWarnings();
             let inf = infRes?;
             lowerToCoreForCheck(inf)?;
-            if (@cc.ccRootSigDiverged) { gLastCheckSnapValid <- false };
+            let finalSnap = if (@cc.ccRootSigDiverged) None else @snapOpt;
             if (@didObserve && !@cc.ccRootSigDiverged) {
                 let unannMemo: Map String Bool = mapNew();
                 forEach(@pkgTagsCell, pt -> if (mapContains(watchPkgs, pt)) {
@@ -1855,7 +1859,7 @@ def checkLoadedDefsWithMeta(rawDefs: List ast.Def, extSpecs: List PkgSpec, useCa
                 Some("1") -> eprintLn("[sidra-cache] check=miss meta_pkg_hit=" + intToStr(@metaHits) + " meta_pkg_miss=" + intToStr(@metaMisses)),
                 _ -> (),
             };
-            Ok(())
+            Ok(finalSnap)
         }
     }
 }
@@ -1865,9 +1869,11 @@ def inferLoadedDefsWithBuildCache(
     extSpecs: List PkgSpec,
     useCache: Bool,
     cacheDir: String
-): Result InferOutput String = {
-    gLastBuildSnapValid <- false;
-    if (!useCache) inferProgram(rawDefs)
+): Result (InferOutput, Option LastSnapCache) String = {
+    if (!useCache) {
+        let inf = inferProgram(rawDefs)?;
+        Ok((inf, None))
+    }
     else {
         let compilerFp = "sdrbuild-v2|" + sdrmetaCompilerFingerprint();
         let cPkgPfx = cachedPkgPrefix();
@@ -2212,6 +2218,7 @@ def inferLoadedDefsWithBuildCache(
                 _ -> (),
             });
 
+        let snapOpt: Cell (Option LastSnapCache) = cell None;
         let cc = CheckCacheCtx {
             ccFilePkgTags: filePkgTags,
             ccOnInstancesReady: onInstancesReady,
@@ -2239,15 +2246,15 @@ def inferLoadedDefsWithBuildCache(
             ccExtraDefGlobalCaps: mapNew(),
             ccExtraInstGlobalCaps: mapNew(),
             ccRecordAllPurity: true,
-            ccOnInferSnapshot: (defCaps, instCaps, impSet, pubSigs, allPur, allScms) -> {
-                gLastBuildSnapDefCaps <- defCaps;
-                gLastBuildSnapInstCaps <- instCaps;
-                gLastBuildSnapImpure <- impSet;
-                gLastBuildSnapPubSigs <- pubSigs;
-                gLastBuildSnapPurity <- allPur;
-                gLastBuildSnapSchemes <- allScms;
-                gLastBuildSnapValid <- true
-            },
+            ccOnInferSnapshot: (defCaps, instCaps, impSet, pubSigs, allPur, allScms) ->
+                snapOpt <- Some(LastSnapCache {
+                    lscDefCaps: defCaps,
+                    lscInstCaps: instCaps,
+                    lscImpure: impSet,
+                    lscPubSigs: pubSigs,
+                    lscPurity: allPur,
+                    lscSchemes: allScms,
+                }),
         };
         diagBeginSpeculativeWarnings();
         let infRes = inferProgramForCheck(rawDefs, Some(cc));
@@ -2256,7 +2263,6 @@ def inferLoadedDefsWithBuildCache(
             (@rootSigDiverged && (@pkgHits > 0 || @modHits > 0))
             || (infErrored && (@pkgHits > 0 || @modHits > 0));
         if (needUncachedFallback) {
-            gLastBuildSnapValid <- false;
             diagDiscardSpeculativeWarnings();
             match getEnv("SIDRA_CACHE_STATS") {
                 Some("1") -> eprintLn(
@@ -2273,9 +2279,9 @@ def inferLoadedDefsWithBuildCache(
                 let _ = removeFile(pubPath);
                 ()
             };
-            Ok(inf)
+            Ok((inf, None))
         } else {
-            if (@rootSigDiverged) { gLastBuildSnapValid <- false };
+            let finalSnap = if (@rootSigDiverged) None else @snapOpt;
             diagCommitSpeculativeWarnings();
             let inf = infRes?;
         if (@didObserve && !@rootSigDiverged) {
@@ -2362,9 +2368,41 @@ def inferLoadedDefsWithBuildCache(
             ),
             _ -> (),
         };
-        Ok(inf)
+        Ok((inf, finalSnap))
         }
     }
+}
+
+def persistCheckSnapCache(
+    chkPath: String,
+    sdriPath: String,
+    chkKey: String,
+    isMultiMod: Bool,
+    useProjLoader: Bool,
+    postW: List String,
+    r: Result (Option LastSnapCache) String,
+    loadedOpt: Option (List ast.Def)
+): Void = {
+    match r {
+        Ok(snapOpt) -> {
+            writeCheckSdrmeta(chkPath, chkKey, isMultiMod, useProjLoader, postW);
+            match (snapOpt, loaderLastSnapMeta(), loadedOpt) {
+                (Some(snap), Some(meta), Some(rawDefs)) ->
+                    forEach(
+                        buildSdriSnapshotFromRun(
+                            chkKey, meta, rawDefs, isMultiMod, useProjLoader,
+                            loaderNegativeProbes(), postW,
+                            snap.lscDefCaps, snap.lscInstCaps, snap.lscImpure,
+                            snap.lscPubSigs, snap.lscPurity, snap.lscSchemes
+                        ),
+                        sdriSnap -> writeSdriSnapshot(sdriPath, sdriSnap)
+                    ),
+                _ -> (),
+            }
+        },
+        Err(_) -> (),
+    };
+    statCacheFlush()
 }
 
 def buildMultiModPkgUseSrc(modKeys: List String): String = {
@@ -2533,32 +2571,9 @@ def runCheckSubcmd(opts: CliOpts): Result Int String = {
                                 diagSetCaptureWarnings(false);
                                 forEach(postW, w -> eprintLn(w))
                             };
-                            if (useCache) {
-                                match r {
-                                    Ok(()) -> {
-                                        writeCheckSdrmeta(chkPath, chkKey, false, useProjLoader, postW);
-                                        if (@gLastCheckSnapValid) {
-                                            match (loaderLastSnapMeta(), @loadedOpt) {
-                                                (Some(meta), Some(rawDefs)) ->
-                                                    forEach(
-                                                        buildSdriSnapshotFromRun(
-                                                            chkKey, meta, rawDefs, false, useProjLoader,
-                                                            loaderNegativeProbes(), postW,
-                                                            @gLastCheckSnapDefCaps, @gLastCheckSnapInstCaps, @gLastCheckSnapImpure,
-                                                            @gLastCheckSnapPubSigs, @gLastCheckSnapPurity,
-                                                            @gLastCheckSnapSchemes
-                                                        ),
-                                                        snap -> writeSdriSnapshot(sdriPath, snap)
-                                                    ),
-                                                _ -> (),
-                                            }
-                                        }
-                                    },
-                                    Err(_) -> (),
-                                };
-                                statCacheFlush()
-                            };
-                            (entryFile, r, listAppend(preW, postW), false)
+                            if (useCache) persistCheckSnapCache(chkPath, sdriPath, chkKey, false, useProjLoader, postW, r, @loadedOpt);
+                            let chkRes = match r { Ok(_) -> Ok(()), Err(e) -> Err(e) };
+                            (entryFile, chkRes, listAppend(preW, postW), false)
                         },
                     }
                 },
@@ -2634,32 +2649,9 @@ def runCheckSubcmd(opts: CliOpts): Result Int String = {
                                 diagSetCaptureWarnings(false);
                                 forEach(postW, w -> eprintLn(w))
                             };
-                            if (useCache) {
-                                match r {
-                                    Ok(()) -> {
-                                        writeCheckSdrmeta(chkPath, chkKey, true, true, postW);
-                                        if (@gLastCheckSnapValid) {
-                                            match (loaderLastSnapMeta(), @loadedOpt) {
-                                                (Some(meta), Some(rawDefs)) ->
-                                                    forEach(
-                                                        buildSdriSnapshotFromRun(
-                                                            chkKey, meta, rawDefs, true, true,
-                                                            loaderNegativeProbes(), postW,
-                                                            @gLastCheckSnapDefCaps, @gLastCheckSnapInstCaps, @gLastCheckSnapImpure,
-                                                            @gLastCheckSnapPubSigs, @gLastCheckSnapPurity,
-                                                            @gLastCheckSnapSchemes
-                                                        ),
-                                                        snap -> writeSdriSnapshot(sdriPath, snap)
-                                                    ),
-                                                _ -> (),
-                                            }
-                                        }
-                                    },
-                                    Err(_) -> (),
-                                };
-                                statCacheFlush()
-                            };
-                            (scopeDir, r, listAppend(preW, postW), false)
+                            if (useCache) persistCheckSnapCache(chkPath, sdriPath, chkKey, true, true, postW, r, @loadedOpt);
+                            let chkRes = match r { Ok(_) -> Ok(()), Err(e) -> Err(e) };
+                            (scopeDir, chkRes, listAppend(preW, postW), false)
                         },
                     }
                 },
@@ -3102,7 +3094,7 @@ def lowerTargetCoreForEmit(
     cacheDir: String
 ): Result (CoreProgram, List String) String = {
     let rawDefs = loadEntryProgramDefs(entryFile, useProjectLoader, rootSpec, extSpecs, libPaths)?;
-    let inf = inferLoadedDefsWithBuildCache(rawDefs, extSpecs, useCache, cacheDir)?;
+    let (inf, _) = inferLoadedDefsWithBuildCache(rawDefs, extSpecs, useCache, cacheDir)?;
     let effOpt = match tc.tcOptLevel { Some(lvl) -> lvl, None -> @gOptLevel };
     let cm = @gContractMode;
     // WasmGC and JS do not consume native stack/region escape plans (and skipping escape keeps
@@ -3796,12 +3788,11 @@ def lowerWithPkgSpecsToOptCoreCached(
     runOpt: Bool,
     useCache: Bool,
     cacheDir: String
-): Result CoreProgram String = {
-    gLastBuildRawDefs <- None;
+): Result (LoweredCore, List ast.Def, Option LastSnapCache) String = {
     let rawDefs = loadEntryProgramDefs(entryFile, useProjectLoader, rootSpec, extSpecs, libPaths)?;
-    gLastBuildRawDefs <- Some(rawDefs);
-    let inf = inferLoadedDefsWithBuildCache(rawDefs, extSpecs, useCache, cacheDir)?;
-    lowerInferOutToOptCore(rawDefs, inf, dumpCoreOpt, exports, noMain, !debugInfo && runOpt, !runOpt)
+    let (inf, buildSnapOpt) = inferLoadedDefsWithBuildCache(rawDefs, extSpecs, useCache, cacheDir)?;
+    let lowered = lowerInferOutToOptCore(rawDefs, inf, dumpCoreOpt, exports, noMain, !debugInfo && runOpt, !runOpt)?;
+    Ok((lowered, rawDefs, buildSnapOpt))
 }
 
 def resolveMaxJobs(): Int =
@@ -4146,7 +4137,7 @@ def cguCacheKeyPrefix(
 }
 
 def compileCoreProgToCachedObjs(
-    coreProg: CoreProgram,
+    lowered: LoweredCore,
     targetArch: String,
     exports: List String,
     noMain: Bool,
@@ -4159,16 +4150,11 @@ def compileCoreProgToCachedObjs(
     optDebug: Bool,
     minOs: String,
     isExt: Bool
-): Result (List String, Int, Int, Int) String = {
-    gLastEmittedCguBuckets <- Nil;
+): Result (List String, Int, Int, Int, List (String, String)) String = {
     if (!noCache) ensureActiveBuildCacheGen(cacheDir);
     let cguDir = if (noCache) pathJoin(cacheDir, "cgu") else genCguDir(cacheDir, activeGenId());
-    match mkdirAll(cguDir) {
-        Err(e) -> {
-            clearVerifiedSafeFns();
-            Err(e)
-        },
-        Ok(_) -> {
+    mkdirAll(cguDir)?;
+    {
             let ccBin = resolveNativeCcBin();
             let hostOsStr = hostOs();
             let hostArchStr = resolveNativeTargetArch();
@@ -4238,9 +4224,12 @@ def compileCoreProgToCachedObjs(
 
             let enablePreCache = !noCache && !singleCgu;
             let targetOsStr = resolveTargetOs(target);
-            setCodegenLayoutOnly(optLevel == "0" || optDebug);
+            let cgOpts = buildCodegenOpts(
+                optLevel, optLevel == "0" || optDebug, false, Nil,
+                lowered.lcVerifiedSafeFns, lowered.lcVerifiedRetSummaries
+            );
             emitProgramLlvmIrCgusStreamCached(
-                coreProg, targetArch, targetOsStr, exports, noMain, bootSymOpt, optDebug, singleCgu, enablePreCache,
+                lowered.lcProg, targetArch, targetOsStr, exports, noMain, bootSymOpt, optDebug, singleCgu, enablePreCache, cgOpts,
                 (cguName: String, bucketFp: String, _totalCgus: Int) -> {
                     if (atomicLoad(failed) != 0 || match @writeErrOpt { Some(_) -> true, None -> false } || match @serialErrOpt { Some(_) -> true, None -> false }) {
                         false
@@ -4321,8 +4310,6 @@ def compileCoreProgToCachedObjs(
                     }
                 }
             );
-            setCodegenLayoutOnly(false);
-            clearVerifiedSafeFns();
 
             match @chOpt {
                 Some(ch) -> {
@@ -4352,13 +4339,11 @@ def compileCoreProgToCachedObjs(
                                 Some("1") -> if (enablePreCache) eprintLn("[sidra-cache] cgu_pre_hit=" + intToStr(@preHits) + " cgu_total=" + intToStr(@totalEmitted)),
                                 _ -> (),
                             };
-                            gLastEmittedCguBuckets <- listRev(@emittedBucketsRev);
-                            Ok((listRev(@objsRev), @hits, @misses, @totalEmitted))
+                            Ok((listRev(@objsRev), @hits, @misses, @totalEmitted, listRev(@emittedBucketsRev)))
                         },
                     },
                 },
             }
-        },
     }
 }
 
@@ -4584,7 +4569,7 @@ def makeNoCacheWorkDir(): String = {
 }
 
 def emitNativeExecutableFromCoreProg(
-    coreProg: CoreProgram,
+    lowered: LoweredCore,
     targetArch: String,
     exports: List String,
     noMain: Bool,
@@ -4597,30 +4582,26 @@ def emitNativeExecutableFromCoreProg(
     optLevel: String,
     optDebug: Bool,
     noCache: Bool
-): Result (Bool, List String) String = {
-    match resolveRuntimeArchive(rtOverrideOpt) {
-        Err(e) -> {
-            clearVerifiedSafeFns();
-            Err(e)
-        },
-        Ok(rtArchive) -> {
-            let effCacheDir = if (noCache) makeNoCacheWorkDir() else cacheDir;
-            let res = match compileCoreProgToCachedObjs(
-                coreProg, targetArch, exports, noMain, bootSymOpt, singleCgu, effCacheDir, noCache, "native", optLevel, optDebug, "14.0", false
-            ) {
+): Result (Bool, List String, List (String, String)) String = {
+    let rtArchive = resolveRuntimeArchive(rtOverrideOpt)?;
+    let effCacheDir = if (noCache) makeNoCacheWorkDir() else cacheDir;
+    let res = match compileCoreProgToCachedObjs(
+        lowered, targetArch, exports, noMain, bootSymOpt, singleCgu, effCacheDir, noCache, "native", optLevel, optDebug, "14.0", false
+    ) {
+        Err(e) -> Err(e),
+        Ok((cguObjs, cguHit, cguMiss, cguCount, emittedBuckets)) ->
+            match linkNativeExecutableFromObjs(cguCount, cguObjs, cguHit, cguMiss, outBin, tc, rtArchive, effCacheDir, optLevel, optDebug, noCache) {
+                Ok((natCacheable, natDepPaths)) -> Ok((natCacheable, natDepPaths, emittedBuckets)),
                 Err(e) -> Err(e),
-                Ok((cguObjs, cguHit, cguMiss, cguCount)) ->
-                    linkNativeExecutableFromObjs(cguCount, cguObjs, cguHit, cguMiss, outBin, tc, rtArchive, effCacheDir, optLevel, optDebug, noCache),
-            };
-            if (noCache) { let _ = removeDirAll(effCacheDir); () };
-            res
-        },
-    }
+            },
+    };
+    if (noCache) { let _ = removeDirAll(effCacheDir); () };
+    res
 }
 
 def emitAppleBundleFromCoreProg(
     target: String,
-    coreProg: CoreProgram,
+    lowered: LoweredCore,
     targetArch: String,
     exports: List String,
     noMain: Bool,
@@ -4637,27 +4618,20 @@ def emitAppleBundleFromCoreProg(
     optDebug: Bool,
     noCache: Bool
 ): Result String String = {
-    match prepareAppleBundleLayout(target, ab, pkgName, pkgVersion, outDirOrBundleOpt, rtOverrideOpt) {
-        Err(e) -> {
-            clearVerifiedSafeFns();
-            Err(e)
+    let lay = prepareAppleBundleLayout(target, ab, pkgName, pkgVersion, outDirOrBundleOpt, rtOverrideOpt)?;
+    let optFlag = optFlagForLevel(optLevel);
+    let effCacheDir = if (noCache) makeNoCacheWorkDir() else cacheDir;
+    let res = match compileCoreProgToCachedObjs(
+        lowered, targetArch, exports, noMain, bootSymOpt, singleCgu, effCacheDir, noCache, target, optLevel, optDebug, lay.ablMinOs, lay.ablIsExt
+    ) {
+        Err(e) -> Err(e),
+        Ok((cguObjs, cguHit, cguMiss, cguCount, _)) -> {
+            maybePrintCacheStats(cguCount, cguHit, cguMiss, 0, 0, optLevel);
+            finalizeAppleBundle(lay, tc, ab, cguObjs, " " + optFlag, optDebug, false)
         },
-        Ok(lay) -> {
-            let optFlag = optFlagForLevel(optLevel);
-            let effCacheDir = if (noCache) makeNoCacheWorkDir() else cacheDir;
-            let res = match compileCoreProgToCachedObjs(
-                coreProg, targetArch, exports, noMain, bootSymOpt, singleCgu, effCacheDir, noCache, target, optLevel, optDebug, lay.ablMinOs, lay.ablIsExt
-            ) {
-                Err(e) -> Err(e),
-                Ok((cguObjs, cguHit, cguMiss, cguCount)) -> {
-                    maybePrintCacheStats(cguCount, cguHit, cguMiss, 0, 0, optLevel);
-                    finalizeAppleBundle(lay, tc, ab, cguObjs, " " + optFlag, optDebug, false)
-                },
-            };
-            if (noCache) { let _ = removeDirAll(effCacheDir); () };
-            res
-        },
-    }
+    };
+    if (noCache) { let _ = removeDirAll(effCacheDir); () };
+    res
 }
 
 def serializePkgSpecForKey(b: std.bytes.Bytes, p: PkgSpec): Void = {
@@ -4766,10 +4740,9 @@ def emitSingleDirtyBucketForDev(
     let resultOpt: Cell (Option (String, Bool)) = cell None;
     let errOpt: Cell (Option String) = cell None;
 
-    setCodegenLayoutOnly(true);
-    setExtraCallbackFns(extraCbFns);
+    let cgOpts = buildCodegenOpts(optLevel, true, false, extraCbFns, mapNew(), mapNew());
     emitProgramLlvmIrCgusStreamCached(
-        partialProg, targetArch, hostOsStr, exports, noMain, bootSymOpt, debugInfo, false, true,
+        partialProg, targetArch, hostOsStr, exports, noMain, bootSymOpt, debugInfo, false, true, cgOpts,
         (cguName: String, _bucketFp: String, _totalCgus: Int) ->
             cguName != targetBkt.dbeName,
         (cgu: CguIr, _bucketFpOpt: Option String, _estW: Int, _totalCgus: Int) -> {
@@ -4804,9 +4777,6 @@ def emitSingleDirtyBucketForDev(
             }
         }
     );
-    clearExtraCallbackFns();
-    setCodegenLayoutOnly(false);
-    clearVerifiedSafeFns();
     match @errOpt {
         Some(e) -> Err(e),
         None -> Ok(@resultOpt),
@@ -4872,7 +4842,6 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
     cbCompileNativeExe: (entryFile, rootSpec, extSpecs, tc, outOpt, dumpCoreOpt, rtOpt, cacheDirOpt) -> {
         let outBin = match outOpt { Some(p) -> p, None -> pathStem(entryFile) + hostExeExt() };
         let effOpt = match tc.tcOptLevel { Some(lvl) -> lvl, None -> optLevel };
-        updateLinkGcVerify(effOpt);
         let cacheDir = effectiveCacheDir(cacheDirOpt);
         let wtRoot = match findProjectRoot(pathDirname(entryFile)) {
             Some(pd) -> pd,
@@ -5017,31 +4986,30 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
                 Some(res) -> res,
                 None -> {
                     diagReset();
-                    let coreProg = lowerWithPkgSpecsToOptCoreCached(
+                    let (lowered, rawDefs, buildSnapOpt) = lowerWithPkgSpecsToOptCoreCached(
                         entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt,
                         tc.tcExports, tc.tcOwnsMain, debugInfo, effOpt != "0",
                         !noCache, cacheDir
                     )?;
-                    let (natCacheable, natDepPaths) = emitNativeExecutableFromCoreProg(
-                        coreProg, targetArch, tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, singleCgu,
+                    let (natCacheable, natDepPaths, emittedCguBuckets) = emitNativeExecutableFromCoreProg(
+                        lowered, targetArch, tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, singleCgu,
                         outBin, tc, rtOpt, cacheDir, effOpt, debugInfo, noCache
                     )?;
                     if (!noCache && natCacheable && match dumpCoreOpt { None -> true, Some(_) -> false }) {
                         mkdirAll(projCacheDir)?;
                         let _ = writeProjectDeps(projDepsPath, projKey, outBin, tc, natDepPaths);
-                        if (canTryDevFast && @gLastBuildSnapValid) {
-                            match (loaderLastSnapMeta(), @gLastBuildRawDefs) {
-                                (Some(meta), Some(rawDefs)) -> {
+                        if (canTryDevFast) {
+                            match (buildSnapOpt, loaderLastSnapMeta()) {
+                                (Some(snap), Some(meta)) -> {
                                     let includeOutSpans = @gContractMode == "check" || debugInfo;
                                     let sdriOpt = buildSdriSnapshotFromRunEx(
                                         devKey, meta, rawDefs, false, true,
                                         loaderNegativeProbes(), Nil,
-                                        @gLastBuildSnapDefCaps, @gLastBuildSnapInstCaps, @gLastBuildSnapImpure,
-                                        @gLastBuildSnapPubSigs, @gLastBuildSnapPurity,
-                                        @gLastBuildSnapSchemes,
+                                        snap.lscDefCaps, snap.lscInstCaps, snap.lscImpure,
+                                        snap.lscPubSigs, snap.lscPurity, snap.lscSchemes,
                                         includeOutSpans
                                     );
-                                    let devOpt = buildDevCguSnapshot(devKey, coreProg, @gLastEmittedCguBuckets);
+                                    let devOpt = buildDevCguSnapshot(devKey, lowered.lcProg, emittedCguBuckets);
                                     match (sdriOpt, devOpt) {
                                         (Some(sSnap), Some((dSnap0, coreMap))) -> {
                                             let coreHashes: Map String String = mapNew();
@@ -5094,7 +5062,7 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
         let llText = withDriverOptLevel(effLvl, () ->
             compileWithPkgSpecsToIrForTargetDebug(
                 entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt,
-                arch, targetOs, tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, debugInfo
+                arch, targetOs, tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, debugInfo, false
             )
         )?;
         let outObj = match outOpt { Some(p) -> p, None -> pathStem(entryFile) + ".o" };
@@ -5126,17 +5094,16 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
         let noMainFlag = tc.tcOwnsMain || (target != "macos-app" && ab.abIsExtension);
         let arch = resolveTargetArch(target);
         let effOpt = match tc.tcOptLevel { Some(lvl) -> lvl, None -> optLevel };
-        updateLinkGcVerify(effOpt);
         let effCache = effectiveCacheDir(cacheDirOpt);
         withMaybeBuildCacheReadLock(!noCache, effCache, () -> {
             if (!noCache) statCacheInit(effCache);
-            let coreProg = lowerWithPkgSpecsToOptCoreCached(
+            let (lowered, _, _) = lowerWithPkgSpecsToOptCoreCached(
                 entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt,
                 tc.tcExports, noMainFlag, debugInfo, effOpt != "0",
                 !noCache, effCache
             )?;
             let res = emitAppleBundleFromCoreProg(
-                target, coreProg, arch, tc.tcExports, noMainFlag, tc.tcBootSymbol, singleCgu,
+                target, lowered, arch, tc.tcExports, noMainFlag, tc.tcBootSymbol, singleCgu,
                 tc, ab, pkgName, pkgVersion, outOpt, rtOpt, effCache, effOpt, debugInfo, noCache
             );
             if (!noCache) statCacheFlush();
@@ -5151,7 +5118,7 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
         let llText = withDriverOptLevel(effLvl, () ->
             compileWithPkgSpecsToIrForTargetDebug(
                 entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt,
-                arch, targetOs, tc.tcExports, true, tc.tcBootSymbol, debugInfo
+                arch, targetOs, tc.tcExports, true, tc.tcBootSymbol, debugInfo, false
             )
         )?;
         emitStaticLibFromIrOpt(llText, outArc, target, rtOpt, " -O" + effLvl)
@@ -5161,12 +5128,11 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
         let effLvl = match tc.tcOptLevel { Some(lvl) -> lvl, None -> optLevel };
         let arch = resolveTargetArch(target);
         let targetOs = resolveTargetOs(target);
+        let portableSimd = target != "ios" && target != "ios-sim";
         let llText = withDriverOptLevel(effLvl, () ->
-            withPortableSimd(target != "ios" && target != "ios-sim", () ->
-                compileWithPkgSpecsToIrForTargetDebug(
-                    entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt,
-                    arch, targetOs, tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, debugInfo
-                )
+            compileWithPkgSpecsToIrForTargetDebug(
+                entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt,
+                arch, targetOs, tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, debugInfo, portableSimd
             )
         )?;
         match outOpt {
@@ -7040,9 +7006,9 @@ def buildSingleFileCli(inputFile: String, opts: CliOpts, effOptLevel: String, op
         tcEmitDts: !opts.optNoDts,
     };
     let outOr = (defPath: String) -> match opts.optOutPath { Some(p) -> p, None -> defPath };
-    let compileIr = (targetArch: String, targetOs: String) -> compileWithPkgSpecsToIrForTargetDebug(
+    let compileIr = (targetArch: String, targetOs: String, portableSimd: Bool) -> compileWithPkgSpecsToIrForTargetDebug(
         inputFile, useProjLoader, rootSpec, extSpecs, opts.optLibPaths,
-        opts.optDumpCore, targetArch, targetOs, opts.optExports, opts.optNoMain, opts.optBootSym, opts.optDebug
+        opts.optDumpCore, targetArch, targetOs, opts.optExports, opts.optNoMain, opts.optBootSym, opts.optDebug, portableSimd
     );
     if (isWasmGc) {
         if (opts.optEmitIr) Err("cannot combine '--emit-llvm' with '--target wasm-gc'")
@@ -7062,30 +7028,30 @@ def buildSingleFileCli(inputFile: String, opts: CliOpts, effOptLevel: String, op
         let arch = resolveTargetArch(opts.optTarget);
         let targetOs = resolveTargetOs(opts.optTarget);
         if (opts.optEmitIr) {
-            let llText = withPortableSimd(opts.optTarget != "ios" && opts.optTarget != "ios-sim", () -> compileIr(arch, targetOs))?;
+            let llText = compileIr(arch, targetOs, opts.optTarget != "ios" && opts.optTarget != "ios-sim")?;
             match opts.optOutPath {
                 Some(outLl) -> { writeFile(outLl, llText)?; Ok(0) },
                 None -> { printLn(llText); Ok(0) },
             }
         } else if (opts.optCompileOnly) {
-            let llText = compileIr(arch, targetOs)?;
+            let llText = compileIr(arch, targetOs, false)?;
             emitTargetObjFromIrOpt(llText, outOr(pathStem(inputFile) + ".o"), opts.optTarget, optFlag)?;
             Ok(0)
         } else if (isStaticArchiveRequest(opts.optTarget, opts.optNoMain, opts.optOutPath)) {
-            let llText = compileIr(arch, targetOs)?;
+            let llText = compileIr(arch, targetOs, false)?;
             emitStaticLibFromIrOpt(llText, outOr("lib" + pathStem(inputFile) + ".a"), opts.optTarget, opts.optRuntime, optFlag)?;
             Ok(0)
         } else {
             let defCache = defaultBuildCacheDir();
             withMaybeBuildCacheReadLock(!opts.optNoCache, defCache, () -> {
                 if (!opts.optNoCache) statCacheInit(defCache);
-                let coreProg = lowerWithPkgSpecsToOptCoreCached(
+                let (lowered, _, _) = lowerWithPkgSpecsToOptCoreCached(
                     inputFile, useProjLoader, rootSpec, extSpecs, opts.optLibPaths,
                     opts.optDumpCore, opts.optExports, opts.optNoMain, opts.optDebug, effOptLevel != "0",
                     !opts.optNoCache, defCache
                 )?;
                 let _ = emitNativeExecutableFromCoreProg(
-                    coreProg, arch, opts.optExports, opts.optNoMain, opts.optBootSym, opts.optSingleCgu,
+                    lowered, arch, opts.optExports, opts.optNoMain, opts.optBootSym, opts.optSingleCgu,
                     outOr(pathStem(inputFile) + hostExeExt()), baseTc, opts.optRuntime,
                     defCache, effOptLevel, opts.optDebug, opts.optNoCache
                 )?;
