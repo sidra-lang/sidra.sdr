@@ -884,6 +884,76 @@ def g(): Int = match f() {
         chk = subprocess.run([sidra_bin, "check", "--no-project", "--no-cache", renamed_path], capture_output=True, text=True)
         assert chk.returncode == 0, f"{label} renamed file failed sidra check: {chk.stdout}{chk.stderr}"
 
+    # 12. P1-3 R3 regression: comments containing parens/apostrophes/dots inside effect arm headers
+    # (must reuse compiler lexer `tokenize`, never confuse comments with code)
+    note_txt = """effect A { def read(): Int }
+effect B { def read(): Int }
+def f(): Int / {A, B} = A.read() + B.read()
+def g(): Int = match f() {
+    effect A.read() -> resume(1),
+    effect /* fallback for read() */ B.read(), k -> resume(k, 2),
+}
+"""
+    send({
+        "jsonrpc": "2.0", "method": "textDocument/didChange",
+        "params": {"textDocument": {"uri": uri, "version": 31}, "contentChanges": [{"text": note_txt}]},
+    })
+    exp_note_b = sorted([
+        tok_key(note_txt, "effect B { def read(): Int }", len("effect B { def "), 4),
+        tok_key(note_txt, "B.read()", 2, 4),
+        tok_key(note_txt, "*/ B.read(),", len("*/ B."), 4),
+    ])
+    for label, needle, offset in [
+        ("note_call_B", "B.read()", 3),
+        ("note_arm_B", "*/ B.read(),", len("*/ B.") + 1),
+    ]:
+        p = pos_of(note_txt, needle, offset)
+        rn_res = request("textDocument/rename", {"textDocument": {"uri": uri}, "position": p, "newName": "readVal"}).get("result")
+        assert edit_keys(rn_res) == exp_note_b, f"{label} rename: {rn_res} vs {exp_note_b}"
+        rpath = os.path.join(proj_dir, f"renamed_{label}.sdr")
+        with open(rpath, "w", encoding="utf-8") as rf:
+            rf.write(apply_edits(note_txt, rn_res))
+        chk = subprocess.run([sidra_bin, "check", "--no-project", "--no-cache", rpath], capture_output=True, text=True)
+        assert chk.returncode == 0, f"{label} renamed file failed sidra check: {chk.stdout}{chk.stderr}"
+
+    cmt_txt = """effect A { def read(): Int }
+effect B { def read(): Int }
+def f(): Int / {A, B} = A.read() + B.read()
+def g(): Int = match f() {
+    effect A.read() -> resume(1),
+    effect B./* dot */read(/* don't block */) /* read */, read -> resume(read, 2),
+}
+"""
+    send({
+        "jsonrpc": "2.0", "method": "textDocument/didChange",
+        "params": {"textDocument": {"uri": uri, "version": 32}, "contentChanges": [{"text": cmt_txt}]},
+    })
+    exp_cmt_b = sorted([
+        tok_key(cmt_txt, "effect B { def read(): Int }", len("effect B { def "), 4),
+        tok_key(cmt_txt, "B.read()", 2, 4),
+        tok_key(cmt_txt, "/* dot */read(", len("/* dot */"), 4),
+    ])
+    exp_cmt_cont = sorted([
+        tok_key(cmt_txt, ", read ->", 2, 4),
+        tok_key(cmt_txt, "resume(read, 2)", len("resume("), 4),
+    ])
+    for label, needle, offset, exp_locs, new_nm in [
+        ("cmt_call_B", "B.read()", 3, exp_cmt_b, "readVal"),
+        ("cmt_arm_B", "/* dot */read(", len("/* dot */") + 1, exp_cmt_b, "readVal"),
+        ("cmt_cont_decl", ", read ->", 3, exp_cmt_cont, "kCont"),
+        ("cmt_cont_use", "resume(read, 2)", len("resume(") + 1, exp_cmt_cont, "kCont"),
+    ]:
+        p = pos_of(cmt_txt, needle, offset)
+        rf_res = request("textDocument/references", {"textDocument": {"uri": uri}, "position": p, "context": {"includeDeclaration": True}}).get("result") or []
+        assert sorted(loc_key(x) for x in rf_res) == exp_locs, f"{label} refs: {rf_res} vs {exp_locs}"
+        rn_res = request("textDocument/rename", {"textDocument": {"uri": uri}, "position": p, "newName": new_nm}).get("result")
+        assert edit_keys(rn_res) == exp_locs, f"{label} rename: {rn_res} vs {exp_locs}"
+        rpath = os.path.join(proj_dir, f"renamed_{label}.sdr")
+        with open(rpath, "w", encoding="utf-8") as rf:
+            rf.write(apply_edits(cmt_txt, rn_res))
+        chk = subprocess.run([sidra_bin, "check", "--no-project", "--no-cache", rpath], capture_output=True, text=True)
+        assert chk.returncode == 0, f"{label} renamed file failed sidra check: {chk.stdout}{chk.stderr}"
+
     request("shutdown")
     send({"jsonrpc": "2.0", "method": "exit"})
     proc.wait(timeout=10)
