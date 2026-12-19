@@ -4,17 +4,18 @@
 // compiler modules (`ast`, `lexer`, `parser`, `loader`, `infer`, `core`, `codegen`, `pkg`)
 // are loaded on demand directly from `use` statements!
 
-use std.control.{forEach, foldl, any, all, findMap}
+use std.control.{tryMap, forEach, foldl, any, all, findMap}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listLen, listMap, listFilter}
 use std.vec.{Vec, vecToList, vecLen, vecGetOr}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapRemove, mapContains, mapKeys}
-use std.bytes.{bytesZeroed, bytesSliceToString, bytesNew, bytesWithCap, bytesPushStr, bytesPushByte, bytesToString}
+use std.sha256.sha256Hex
+use std.bytes.{bytesNew, bytesWithCap, bytesPushStr, bytesPushByte, bytesToString}
 use std.str.{isDigitByte, isIdentContByte, isSpaceByte}
 use std.str.{strStartsWith, strEndsWith, strContains, strIndexOfByte, strSplitChar, strJoin, intToStr, parseInt}
 use fast_hash.{
-    fhNew, fhUpdateRawStr, fhFinishHex, fastHash128Hex, fastHash128PairHex, fastHash128PairPrefix24, isBadLineField,
+    fastHash128Hex, fastHash128PairHex, fastHash128PairPrefix24, isBadLineField,
     statCacheInit, statCacheFlush, statCacheRecordContentHash,
     statCachedFileHash128, statCachedFileHash128Binary,
     setActiveCacheWorktreeRoot, getActiveCacheWorktreeRootCanon,
@@ -31,7 +32,7 @@ use std.path.{pathStem, pathJoin, pathDirname, pathBasename}
 use std.codec.{VBool, VStr, VArr, VObj}
 use json.{stringify as jsonStringify, parse as jsonParse}
 use sys.env.{argCount, argAt, getEnv, hostOs, hostArch, exePath}
-use sys.fs.{readFile, writeFile, removeFile, removeDirAll, fileExists, mkdirAll, isDir, readDir, withMmap, Mmap, mmapLen, mmapByteAt, fileSize, renameFile}
+use sys.fs.{readFileBytes, readFile, writeFile, removeFile, removeDirAll, fileExists, mkdirAll, isDir, readDir, withMmap, Mmap, mmapLen, mmapByteAt, fileSize, renameFile}
 use sys.gc.{pin, unpin, setThresholds as gcSetThresholds}
 use host_ffi.{hostLstatKind, hostFileIdentity, hostFileMtimeMsOrNeg, hostTouchFile, writeFileAtomicQuiet, hostFlockOpen, hostFlockClose}
 use cache_store.bundle.{treeFingerprint, appleLinkInputs}
@@ -45,7 +46,7 @@ use cache_store.{
 use sys.io.{eprintLn, readStdinAll}
 use sys.time.{nowMs, sleepMs}
 use sys.proc.{
-    Child, Exited, Signaled, Inherit, Piped, Null, childStdout, pipeReadBytes,
+    Child, Exited, Signaled, Inherit, Piped,
     exit, shell, command, cmdCwd, cmdEnv, cmdOwnGroup, cmdStdio, run as procRun,
     spawn as procSpawn, childWait, childPid, childStdin, pipeWrite, pipeClose
 }
@@ -3860,70 +3861,58 @@ def prepareAppleBundleLayout(
         })
     }
 
-// Share all preprocessing options with the real compile/link invocation.
-// Only linker options (entry point, dead stripping, libraries) are separate.
+// Both driver phases use the same target, SDK, deployment and compiler options.
 def appleCompileCommand(lay: AppleBundleLayout, tc: TargetCfg, opt: String, debug: Bool): String =
     lay.ablCompilePrefix + (if (lay.ablIsExt) " -fapplication-extension" else "")
     + " " + opt + (if (debug) " -g" else "") + " -pthread" + shellQuoteArgs(tc.tcCFlags)
 
-// Hash the complete Clang stream verbatim, including line markers. A failed
-// probe never publishes a receipt. The normal build owns all diagnostics.
-def applePreprocess(cmd: String): Option String = {
-    let probe = cmdStdio(command("/bin/sh", ["-c", cmd]), Null, Piped, Null);
-    match procSpawn(probe) {
-        Err(_) -> None,
-        Ok(child) -> {
-            let h = fhNew();
-            let eof = cell false;
-            let reading = cell true;
-            let chunk = bytesZeroed(65536);
-            forEach(childStdout(child), pipe -> {
-                while (@reading) {
-                    match pipeReadBytes(pipe, chunk, 65536) {
-                        Ok(0) -> { eof <- true; reading <- false },
-                        Ok(n) -> fhUpdateRawStr(h, bytesSliceToString(chunk, 0, n)),
-                        Err(_) -> reading <- false,
-                    }
-                };
-                pipeClose(pipe)
-            });
-            match childWait(child) {
-                Ok(Exited(0)) if (@eof && @h.fhCount > 0) -> Some(fhFinishHex(h)),
-                _ -> None,
-            }
-        },
-    }
+// Native objects are private to this invocation. Stable, indexed names keep
+// same-basename inputs distinct. Only the ordered digests enter the receipt.
+data AppleObject { path: String, digest: String }
+
+def compileAppleObject(prefix: String, src: String, path: String): Result String String = {
+    let cmd = prefix + " -c " + shellQuote(src) + " -o " + shellQuote(path);
+    let rc = runHostProc("/bin/sh", ["-c", cmd], Nil);
+    if (rc != 0) Err("Clang failed compiling '" + src + "' (exit " + intToStr(rc) + ")")
+    else if (hostLstatKind(path) != 1 || fileSizeOrNeg(path) <= 0) Err("Missing native object for '" + src + "'")
+    else Ok(path)
 }
 
-// Each translation unit gets its own digest. Keep manifest order regardless
-// of worker completion order and never start a preprocessor for pure Sidra.
-def appleNativeFingerprint(lay: AppleBundleLayout, tc: TargetCfg, opt: String, debug: Bool): Option String =
-    match tc.tcCSources {
-        Nil -> Some(""),
-        sources -> {
-            let prefix = appleCompileCommand(lay, tc, optFlagForLevel(opt), debug) + " -Werror=date-time -E -o - ";
-            // A slot is released as soon as a stream has been drained and
-            // its process reaped. Do not stall faster jobs behind a large TU.
-            let slots: Chan Bool = chanNew(resolveMaxJobs());
-            let tasks = listMap(sources, src -> {
-                let cmd = prefix + shellQuote(src);
-                let _ = chanSend(slots, true);
-                spawn(() -> {
-                    let result = applePreprocess(cmd);
-                    let _ = chanRecv(slots);
-                    result
-                })
-            });
-            let b = bytesNew();
-            let valid = cell true;
-            forEach(waitAll(tasks), result -> match result {
-                Some(h) -> pushLenStr(b, h),
-                None -> valid <- false,
-            });
-            chanClose(slots);
-            if (@valid) Some(fastHash128Hex(bytesToString(b))) else None
-        },
-    }
+def compileAppleObjects(
+    lay: AppleBundleLayout, tc: TargetCfg, opt: String, debug: Bool, work: String
+): Result (List AppleObject) String = match tc.tcCSources {
+    Nil -> Ok(Nil),
+    sources -> {
+        let prefix = appleCompileCommand(lay, tc, optFlagForLevel(opt), debug)
+            // Keep driver options paired (e.g. -framework Foundation).
+            // Let Clang select the options relevant to -c.
+            + shellQuoteArgs(tc.tcLinkFlags) + " -Wno-unused-command-line-argument"
+            + (if (debug) " " + shellQuote("-fdebug-prefix-map=" + work + "=.") else "");
+        let slots: Chan Bool = chanNew(resolveMaxJobs());
+        let failed = atomicNew(0);
+        let index = cell 0;
+        let tasks = listMap(sources, src -> {
+            let path = pathJoin(work, "native-" + intToStr(@index) + ".o");
+            index <- @index + 1;
+            let _ = chanSend(slots, true);
+            spawn(() -> {
+                let result = if (atomicLoad(failed) == 0) compileAppleObject(prefix, src, path)
+                    else Err("Native compilation cancelled after a previous failure");
+                match result { Err(_) -> atomicStore(failed, 1), Ok(_) -> () };
+                let _ = chanRecv(slots);
+                result
+            })
+        });
+        // Always reap in-flight processes before the work directory is removed.
+        let results = waitAll(tasks);
+        chanClose(slots);
+        tryMap(results, result -> {
+            let path = result?;
+            let bytes = readFileBytes(path)?;
+            Ok(AppleObject { path, digest: sha256Hex(bytesToString(bytes)) })
+        })
+    },
+}
 
 def finalizeAppleBundle(
     lay: AppleBundleLayout,
@@ -3939,8 +3928,7 @@ def finalizeAppleBundle(
     let effStrip = tc.tcStrip || @gStrip;
     let cmdLink =
         appleCompileCommand(lay, tc, effOptFlag, debugInfo) + entry + deadStripFlag
-        + shellQuoteArgs(tc.tcCSources)
-        + shellQuoteArgs(objPaths)
+        + " -Wno-unused-command-line-argument -x none" + shellQuoteArgs(objPaths)
         + " " + shellQuote(lay.ablRtArchive)
         + shellQuoteArgs(tc.tcLinkFlags)
         + (if (linkInputs == "") "" else " -Xlinker -dependency_info -Xlinker " + shellQuote(linkInputs))
@@ -4897,13 +4885,13 @@ def emitNativeExecutableFromCoreProg(
 // the existing source/negative-probe manifest. Named identities may depend
 // on keychain state, certificate selection and a timestamp service.
 data AppleReceipt {
-    key: String, path: String,
+    key: String, path: String, objectStamp: String,
 }
 
 def appleProjectKey(
     target: String, entry: String, root: PkgSpec, pkgs: List PkgSpec,
     tc: TargetCfg, ab: AppleBundleCfg, lay: AppleBundleLayout,
-    arch: String, opt: String, debug: Bool, single: Bool, cache: String
+    arch: String, opt: String, debug: Bool, single: Bool, cache: String, digests: List String
 ): Option AppleReceipt = {
     let sign = match ab.abCodesign { Some(s) -> s, None -> "-" };
     let sdk = if (lay.ablIsMacos) "macosx" else if (target == "ios-app") "iphoneos" else "iphonesimulator";
@@ -4928,7 +4916,7 @@ def appleProjectKey(
             resolveCompilerBin("codesign"), resolveCompilerBin("cp"), resolveCompilerBin("xcrun"), cc,
             resolveCompilerBin("strip"), resolveCompilerBin("dsymutil")];
         let b = bytesNew();
-        pushLenStrList(b, ["apple-clang-v1", target, arch, opt, entry, absPath(entry), absPath(lay.ablBundlePath),
+        pushLenStrList(b, ["apple-objects-v1", target, arch, opt, entry, absPath(entry), absPath(lay.ablBundlePath),
             scriptCompilerFingerprint(lay.ablRtArchive), serializeProjGraphForKey(root, pkgs, tc),
             lay.ablCompilePrefix, lay.ablBundleId, lay.ablBundleName, lay.ablVersion, lay.ablMinOs, sign, @gContractMode]);
         forEach([lay.ablIsExt, ab.abLsuiElement, single, debug, @gStrip, tc.tcStrip, @gGcVerify, isFreestandingMode()],
@@ -4954,16 +4942,13 @@ def appleProjectKey(
             }))
         ));
         if (!@valid) None else match treeFingerprint(Cons(lay.ablRtArchive, listAppend(tc.tcRspDeps, @inputs)), "", true) {
-            Some(tree) -> match appleNativeFingerprint(lay, tc, opt, debug) {
-                None -> None,
-                Some(native) -> {
-                    pushLenStr(b, tree);
-                    pushLenStr(b, native);
-                    let key = fastHash128Hex(bytesToString(b));
-                    let dir = genProjDepsDir(cache, activeGenId());
-                    let path = shardedPath(dir, key, "p_" + strSlice(key, 0, 24) + ".deps");
-                    Some(AppleReceipt { key, path })
-                },
+            Some(tree) -> {
+                pushLenStr(b, tree);
+                pushLenStrList(b, digests);
+                let key = sha256Hex(bytesToString(b));
+                let dir = genProjDepsDir(cache, activeGenId());
+                let path = shardedPath(dir, key, "p_" + strSlice(key, 0, 24) + ".deps");
+                Some(AppleReceipt { key, path, objectStamp: strJoin(digests, "\t") })
             },
             None -> None,
         }
@@ -4975,8 +4960,7 @@ def appleFlagsTracked(links: List String): Bool =
     all(["LIBRARY_PATH", "CCC_OVERRIDE_OPTIONS", "DYLD_FRAMEWORK_PATH", "DYLD_LIBRARY_PATH"], k -> envOrEmpty(k) == "")
     && appleSystemLinks(links)
 
-// Forward supported options verbatim. Do not probe assembly, modules,
-// compiler plugins or flags that redirect preprocessor output.
+// Only publish receipts for supported driver options.
 def appleCompileFlagsTracked(flags: List String): Bool = match flags {
     Nil -> true,
     Cons(f, rest) ->
@@ -4995,14 +4979,17 @@ def appleSystemLinks(flags: List String): Bool = match flags {
     _ -> false,
 }
 
+def appleReceiptStamp(receipt: AppleReceipt, tree: String, body: String): String =
+    fastHash128Hex(tree + body) + "\t" + receipt.objectStamp
+
 def appleReceiptHit(receipt: AppleReceipt, lay: AppleBundleLayout): Bool =
     match readFile(receipt.path) {
         Err(_) -> false,
         Ok(raw) -> match strIndexOfByte(raw, 10, 0) {
-            Some(i) if (i == 32) -> {
+            Some(i) if (i >= 33) -> {
                 let body = strSlice(raw, i + 1, strLen(raw));
                 match treeFingerprint([pathBasename(lay.ablBundlePath)], pathDirname(lay.ablBundlePath), true) {
-                    Some(tree) -> fastHash128Hex(tree + body) == strSlice(raw, 0, i)
+                    Some(tree) -> appleReceiptStamp(receipt, tree, body) == strSlice(raw, 0, i)
                         && verifyProjectDepsContent(body, receipt.key, lay.ablBinPath, Nil),
                     None -> false,
                 }
@@ -5070,6 +5057,25 @@ def publishAppleBundle(
     }
 }
 
+// Never share mutable object paths across invocations. The private stage
+// lives until the hit decision, link, signing and receipt publication finish.
+def withAppleWorkDir(lay: AppleBundleLayout, build: String -> Result String String): Result String String = {
+    let parent = pathDirname(lay.ablBundlePath);
+    if (parent != "") mkdirAll(parent)?;
+    let tmp = procRun(command("/usr/bin/mktemp", ["-d", pathJoin(absPath(parent), ".sidra.XXXXXXXX")]))?;
+    let work = trimAsciiSpaces(tmp.stdout);
+    if (match tmp.status { Exited(0) -> false, _ -> true } || work == "" || !isDir(work)) Err("Could not stage Apple bundle")
+    else {
+        let built = build(work);
+        // Keep the previous bundle if restoring it also failed.
+        if (match built { Ok(_) -> true, Err(_) -> !isDir(pathJoin(work, "previous")) }) {
+            let _ = removeDirAll(work);
+            ()
+        };
+        built
+    }
+}
+
 def emitAppleBundleFromCoreProg(
     target: String,
     lowered: LoweredCore,
@@ -5082,53 +5088,37 @@ def emitAppleBundleFromCoreProg(
     ab: AppleBundleCfg,
     lay: AppleBundleLayout,
     snapshot: Cell (Option (String, String)),
-    receipt: Option AppleReceipt,
+    receipt: Option AppleReceipt, work: String, native: List AppleObject,
     cacheDir: String,
     optLevel: String,
     optDebug: Bool,
     noCache: Bool
 ): Result String String = {
     let optFlag = optFlagForLevel(optLevel);
-    let effCacheDir = if (noCache) makeNoCacheWorkDir() else cacheDir;
-    let res = match compileCoreProgToCachedObjs(
+    let effCacheDir = if (noCache) work else cacheDir;
+    match compileCoreProgToCachedObjs(
         lowered, targetArch, exports, noMain, bootSymOpt, singleCgu, effCacheDir, noCache, target, optLevel, optDebug, lay.ablMinOs, lay.ablIsExt
     ) {
         Err(e) -> Err(e),
         Ok((cguObjs, cguHit, cguMiss, cguCount, _)) -> {
             maybePrintCacheStats(cguCount, cguHit, cguMiss, 0, 0, optLevel);
-            let parent = pathDirname(lay.ablBundlePath);
-            if (parent != "") mkdirAll(parent)?;
-            let tmp = procRun(command("/usr/bin/mktemp", ["-d", pathJoin(absPath(parent), ".sidra.XXXXXXXX")]))?;
-            let work = trimAsciiSpaces(tmp.stdout);
-            if (match tmp.status { Exited(0) -> false, _ -> true } || work == "" || !isDir(work)) Err("Could not stage Apple bundle")
-            else {
-                let stagedPath = pathJoin(work, pathBasename(lay.ablBundlePath));
-                let built = (() -> {
-                    let underStage = (p: String) -> stagedPath + strSlice(p, strLen(lay.ablBundlePath), strLen(p));
-                    let staged = AppleBundleLayout { ..lay, ablBundlePath: stagedPath,
-                        ablBinPath: underStage(lay.ablBinPath), ablResDir: underStage(lay.ablResDir),
-                        ablContentsDir: underStage(lay.ablContentsDir) };
-                    mkdirAll(pathDirname(staged.ablBinPath))?;
-                    mkdirAll(staged.ablResDir)?;
-                    let info = match receipt { Some(_) -> pathJoin(work, "link.inputs"), None -> "" };
-                    let _ = finalizeAppleBundle(staged, tc, ab, cguObjs, optFlag, optDebug, info)?;
-                    // Bind the receipt to this writer's own output before publication.
-                    if (info != "") forEach(appleLinkInputs(info), links ->
-                        forEach(treeFingerprint([pathBasename(stagedPath)], work, false), tree -> snapshot <- Some((tree, links)))
-                    );
-                    publishAppleBundle(lay, staged, work)
-                })();
-                // Keep the previous bundle if restoring it also failed.
-                if (match built { Ok(_) -> true, Err(_) -> !isDir(pathJoin(work, "previous")) }) {
-                    let _ = removeDirAll(work);
-                    ()
-                };
-                built
-            }
+            let stagedPath = pathJoin(work, pathBasename(lay.ablBundlePath));
+            let underStage = (p: String) -> stagedPath + strSlice(p, strLen(lay.ablBundlePath), strLen(p));
+            let staged = AppleBundleLayout { ..lay, ablBundlePath: stagedPath,
+                ablBinPath: underStage(lay.ablBinPath), ablResDir: underStage(lay.ablResDir),
+                ablContentsDir: underStage(lay.ablContentsDir) };
+            mkdirAll(pathDirname(staged.ablBinPath))?;
+            mkdirAll(staged.ablResDir)?;
+            let info = match receipt { Some(_) -> pathJoin(work, "link.inputs"), None -> "" };
+            let objs = listAppend(listMap(native, (o: AppleObject) -> o.path), cguObjs);
+            let _ = finalizeAppleBundle(staged, tc, ab, objs, optFlag, optDebug, info)?;
+            // Bind the receipt to this writer's own output before publication.
+            if (info != "") forEach(appleLinkInputs(info), links ->
+                forEach(treeFingerprint([pathBasename(stagedPath)], work, false), tree -> snapshot <- Some((tree, links)))
+            );
+            publishAppleBundle(lay, staged, work)
         },
-    };
-    if (noCache) { let _ = removeDirAll(effCacheDir); () };
-    res
+    }
 }
 
 def serializePkgSpecForKey(b: std.bytes.Bytes, p: PkgSpec): Void = {
@@ -5627,43 +5617,47 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
         withMaybeBuildCacheReadLock(!noCache, effCache, () -> {
             if (!noCache) statCacheInit(effCache);
             let lay = prepareAppleBundleLayout(target, ab, pkgName, pkgVersion, outOpt, rtOpt)?;
-            let projectKey = () -> appleProjectKey(target, entryFile, rootSpec, extSpecs, tc, ab, lay, arch, effOpt, debugInfo, singleCgu, effCache);
-            // Verified optimization must invoke the requested solver on every build.
-            let receipt = if (noCache || @gVerifiedOpt || match dumpCoreOpt { None -> false, Some(_) -> true }) None
-                else { ensureActiveBuildCacheGen(effCache); projectKey() };
-            let build = () -> {
-                let (lowered, _, _) = lowerWithPkgSpecsToOptCoreCached(
-                    entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt,
-                    tc.tcExports, noMainFlag, debugInfo, effOpt != "0",
-                    !noCache, effCache
-                )?;
-                let snapshot: Cell (Option (String, String)) = cell None;
-                let dst = emitAppleBundleFromCoreProg(
-                    target, lowered, arch, tc.tcExports, noMainFlag, tc.tcBootSymbol, singleCgu,
-                    tc, ab, lay, snapshot, receipt, effCache, effOpt, debugInfo, noCache
-                )?;
-                match receipt {
-                    Some(rc) if (match projectKey() { Some(now) -> rc.key == now.key, None -> false }) ->
-                        match (@snapshot, projectDepsContent(rc.key, lay.ablBinPath, Nil, Nil)) {
-                            (Some((tree, nativeDeps)), Some(deps)) -> {
-                                let body = deps + nativeDeps;
-                                if (verifyProjectDepsContent(body, rc.key, lay.ablBinPath, Nil))
-                                    writeFileAtomicQuiet(rc.path, fastHash128Hex(tree + body) + "\n" + body)
+            let res = withAppleWorkDir(lay, work -> {
+                let native = compileAppleObjects(lay, tc, effOpt, debugInfo, work)?;
+                let digests = listMap(native, (o: AppleObject) -> o.digest);
+                let projectKey = () -> appleProjectKey(target, entryFile, rootSpec, extSpecs, tc, ab, lay, arch, effOpt, debugInfo, singleCgu, effCache, digests);
+                // Verified optimization must invoke the requested solver on every build.
+                let receipt = if (noCache || @gVerifiedOpt || match dumpCoreOpt { None -> false, Some(_) -> true }) None
+                    else { ensureActiveBuildCacheGen(effCache); projectKey() };
+                let build = () -> {
+                    let (lowered, _, _) = lowerWithPkgSpecsToOptCoreCached(
+                        entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt,
+                        tc.tcExports, noMainFlag, debugInfo, effOpt != "0",
+                        !noCache, effCache
+                    )?;
+                    let snapshot: Cell (Option (String, String)) = cell None;
+                    let dst = emitAppleBundleFromCoreProg(
+                        target, lowered, arch, tc.tcExports, noMainFlag, tc.tcBootSymbol, singleCgu,
+                        tc, ab, lay, snapshot, receipt, work, native, effCache, effOpt, debugInfo, noCache
+                    )?;
+                    match receipt {
+                        Some(rc) if (match projectKey() { Some(now) -> rc.key == now.key, None -> false }) ->
+                            match (@snapshot, projectDepsContent(rc.key, lay.ablBinPath, Nil, Nil)) {
+                                (Some((tree, nativeDeps)), Some(deps)) -> {
+                                    let body = deps + nativeDeps;
+                                    if (verifyProjectDepsContent(body, rc.key, lay.ablBinPath, Nil))
+                                        writeFileAtomicQuiet(rc.path, appleReceiptStamp(rc, tree, body) + "\n" + body)
+                                },
+                                _ -> (),
                             },
-                            _ -> (),
-                        },
-                    _ -> (),
+                        _ -> (),
+                    };
+                    Ok(dst)
                 };
-                Ok(dst)
-            };
-            let res = match receipt {
-                Some(rc) if (appleReceiptHit(rc, lay)) -> {
-                    lazyTouchCacheFile(rc.path);
-                    if (envOrEmpty("SIDRA_CACHE_STATS") == "1") eprintLn("[sidra-cache] project_hit=1 target=" + target);
-                    Ok(lay.ablBundlePath)
-                },
-                _ -> build(),
-            };
+                match receipt {
+                    Some(rc) if (appleReceiptHit(rc, lay)) -> {
+                        lazyTouchCacheFile(rc.path);
+                        if (envOrEmpty("SIDRA_CACHE_STATS") == "1") eprintLn("[sidra-cache] project_hit=1 target=" + target);
+                        Ok(lay.ablBundlePath)
+                    },
+                    _ -> build(),
+                }
+            });
             if (!noCache) statCacheFlush();
             res
         })

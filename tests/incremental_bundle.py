@@ -1,5 +1,6 @@
 """Project-level reuse and recovery of Apple bundles in disposable projects."""
 from pathlib import Path
+import json
 import os
 import plistlib
 import subprocess
@@ -17,10 +18,11 @@ main = src / "main.sdr"
 base = 'name = "sample"\nentry = "src/main.sdr"\n'
 
 
-def run(*args, jobs=4, hit=False, success=True):
+def run(*args, jobs=4, hit=False, success=True, overrides=None):
     env = dict(os.environ, SIDRA_CACHE_DIR=str(root / "cache"),
                SIDRA_CACHE_STATS="1", SIDRA_JOBS=str(jobs))
     env["CC"] = "/usr/bin/clang"
+    env.update(overrides or {})
     result = subprocess.run([compiler, *args], cwd=root, env=env, text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     out = result.stdout
@@ -151,6 +153,7 @@ manifest.write_text(base + """
 [target.macos]
 bundle_name = "Probe"
 c_sources = ["helper.c"]
+frameworks = ["Foundation", "CoreGraphics"]
 """)
 probe = ("build", "--target", "macos-app", "--runtime", runtime, "-o", "Probe.app")
 main.write_text('extern "myDigits" def digits(): Int\ndef main(): Int = digits()\n')
@@ -180,7 +183,7 @@ try:
     os.environ["SDKROOT"] = subprocess.check_output(
         ["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True
     ).strip()
-    (root / "helper.c").write_text('#include <stdio.h>\nlong long myDigits(void) { return 6; }\n')
+    (root / "helper.c").write_text('#include <stdio.h>\nlong long myDigits(void) { return 7; }\n')
     run(*probe)
     run(*probe, hit=True)
     # Diagnostic system-header status propagates through quoted includes.
@@ -267,7 +270,7 @@ run(*probe)
 assert subprocess.run([exe]).returncode == 41
 run(*probe, hit=True)
 
-# Unrelated files in include directories do not participate in the stream.
+# Unrelated files in include directories do not affect the objects.
 settings.symlink_to(deep / "config.h")
 run(*probe, hit=True)
 settings.unlink()
@@ -319,9 +322,9 @@ for flag in ("-I", "-iquote", "-isystem"):
 parent_lookup('#include "../../outside/vendor.h"', external / "config.h")
 print("PASS [bundle_parent_headers]")
 
-# A failed preprocessor probe must reach the original build diagnostic.
+# Native errors must stop the build before receipt lookup or linking.
 manifest.write_text(manifest_c)
-helper.write_text(optional + "\nlong long myDigits(void) {return VALUE;}\n")
+helper.write_text(optional + "\nlong long myDigits(void) {return VALUE + 1;}\n")
 run(*probe)
 run(*probe, hit=True)
 parent.write_text('#error INVALID_NATIVE_CONFIGURATION\n')
@@ -329,7 +332,43 @@ err = run(*probe, success=False)
 assert "error: INVALID_NATIVE_CONFIGURATION" in err, err
 parent.unlink()
 run(*probe, hit=True)
-print("PASS [bundle_preprocessor_failure]")
+print("PASS [bundle_compile_failure]")
+
+# A native object can change even when the entire preprocessor stream is
+# identical. Exercise both the source and an inline function in a header.
+for header_case in (False, True):
+    body = csrc / "inline.h" if header_case else helper
+    if header_case:
+        helper.write_text('#include "inline.h"\nlong long myDigits(void) { return getColumn(); }\n')
+    signature = "static inline long long getColumn" if header_case else "long long myDigits"
+    for spaces in (2, 20):
+        line = signature + "(void) { return" + " " * spaces + "__builtin_COLUMN(); }"
+        body.write_text(line + "\n")
+        run(*probe)
+        assert subprocess.run([exe]).returncode == line.index("__builtin_COLUMN") + 1
+        run(*probe, jobs=1, hit=True)
+    expected = exe.read_bytes()
+    run(*probe, "--no-cache")
+    assert exe.read_bytes() == expected
+run(*probe, "-g")
+run(*probe, "-g", jobs=1, hit=True)
+print("PASS [bundle_builtin_column]")
+
+helper.write_text(r'''__asm__(".section __TEXT,__const\n.globl _versionByte\n_versionByte:\n.incbin \"payload.bin\"\n");
+extern const unsigned char versionByte;
+long long myDigits(void) {return versionByte;}
+''')
+for val in (6, 37):
+    (root / "payload.bin").write_bytes(bytes([val]))
+    run(*probe)
+    assert subprocess.run([exe]).returncode == val
+    run(*probe, jobs=1, hit=True)
+expected = exe.read_bytes()
+run(*probe, "--no-cache")
+assert exe.read_bytes() == expected
+print("PASS [bundle_incbin]")
+
+
 
 # A change in a non-first translation unit must invalidate the whole bundle.
 # Test each language with a common ABI. The same inputs hit across job counts.
@@ -353,7 +392,98 @@ for i in range(4):
 run(*probe, hit=True)
 print("PASS [bundle_native_languages]")
 
-# A pure Sidra bundle never needs the native input probe.
+
+
+def object_binding():
+    # Observe the real compiler and linker via the simulator's xcrun driver.
+    # Only the compile sees 37. The header has already reverted to 6 when
+    # the driver gets control back. Use two files with the same basename.
+    tools = root / "tools"
+    tools.mkdir()
+    wrapper = tools / "xcrun"
+    wrapper.write_text("#!" + sys.executable + "\n" + r'''
+import hashlib, json, os, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+real = ["/usr/bin/xcrun", *args]
+if "clang" not in args or "--find" in args:
+    os.execv(real[0], real)
+def identity(p):
+    return [str(p), p.stat().st_ino, hashlib.sha256(p.read_bytes()).hexdigest()]
+if "-c" in args:
+    src = Path(args[args.index("-c") + 1])
+    header = src.with_name("temporary.h")
+    swap = src.name == "unit.c" and header.exists() and os.environ.get("FLIP") == "1"
+    if swap:
+        header.write_text("#define N 37\n")
+    try:
+        rc = subprocess.run(real).returncode
+    finally:
+        if swap:
+            header.write_text("#define N 6\n")
+    if rc:
+        sys.exit(rc)
+    if src.suffix != ".c":
+        sys.exit(0)
+    event = ["compile", str(src), identity(Path(args[args.index("-o") + 1]))]
+else:
+    event = ["link", args, [identity(Path(p)) for p in args if p.endswith(".o")]]
+with open("trace", "a") as out:
+    out.write(json.dumps(event) + "\n")
+if event[0] == "link":
+    os.execv(real[0], real)
+''')
+    wrapper.chmod(0o755)
+    manifest.write_text(base + """
+[target.ios]
+bundle_name = "Bound"
+c_sources = ["csrc/unit.c", "nested/unit.c"]
+""")
+    files = [csrc / "unit.c", nested / "unit.c"]
+    files[0].write_text('#include "temporary.h"\nlong long myDigits(void) {return N;}\n')
+    files[1].write_text("long long other(void) {return 2;}\n")
+    h = csrc / "temporary.h"
+    trace = root / "trace"
+    cache = root / "binding-cache"
+    cmd = ("build", "--target", "ios-sim-app", "--runtime", str(sim), "-o", "Bound.app")
+
+    def observed(*extra, flip=False, hit=False, jobs=4):
+        trace.write_text("")
+        run(*cmd, *extra, hit=hit, jobs=jobs, overrides=dict(
+            PATH=str(tools) + os.pathsep + os.environ["PATH"],
+            SIDRA_CACHE_DIR=str(cache), FLIP=str(int(flip))))
+        events = [json.loads(line) for line in trace.read_text().splitlines()]
+        compiled = [(src, obj) for op, src, obj in events if op == "compile"]
+        links = [(args, objs) for op, args, objs in events if op == "link"]
+        assert len(compiled) == 2 and len(links) == int(not hit), events
+        ordered = [dict(compiled)[str(p.resolve())] for p in files]
+        if not hit:
+            args, inputs = links[0]
+            assert not any(s.endswith(".c") for s in args) and inputs[:2] == ordered, events
+        if "--no-cache" not in extra:
+            stamps = [p.read_bytes().split(b"\n", 1)[0].decode().split("\t")[1:]
+                      for p in cache.rglob("p_*.deps")]
+            assert [obj[2] for obj in ordered] in stamps, (ordered, stamps)
+        assert not any(Path(obj[0]).exists() for obj in ordered)
+        return (root / "Bound.app/Bound").read_bytes()
+
+    h.write_text("#define N 6\n")
+    six = observed("--no-cache")
+    h.write_text("#define N 37\n")
+    other = observed("--no-cache")
+    assert six != other
+    h.write_text("#define N 6\n")
+    assert observed(flip=True) == other
+    assert h.read_text() == "#define N 6\n"
+    assert observed() == six
+    assert observed(hit=True, jobs=1) == six
+    print("PASS [bundle_native_object_binding]")
+
+
+if sim.is_file() and Path("/Applications/Xcode.app/Contents/Developer").is_dir():
+    object_binding()
+
+# A pure Sidra bundle does not start native compilation on a hit.
 manifest.write_text(base + '\n[target.macos]\nbundle_name = "Probe"\n')
 main.write_text("def main(): Int = 19\n")
 run(*probe)
