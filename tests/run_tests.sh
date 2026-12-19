@@ -2194,6 +2194,28 @@ for writer in ("Visit_Forward", "Visit_Reverse", "Guarded_Forward", "Save_Forwar
 PYEOF
 done
 
+# Direct Sum use exercises both shadowing boundaries of the writer.
+# A derived reader must not reconstruct a Sum before matching it.
+for jobs in 1 4; do
+    for fixture in sum_direct sum_reader; do
+        SIDRA_JOBS="$jobs" "$SIDRA_BIN" build --no-cache --no-project -O2 \
+            --dump-core "$TMP_DIR/$fixture.core" --runtime "$SIDRA_RUNTIME" \
+            "tests/$fixture.sdr" -o "$TMP_DIR/$fixture$EXE_EXT"
+    done
+    assert_eq "sum_direct_$jobs" "sgpkgk|23|47|99|63|8" "$("$TMP_DIR/sum_direct$EXE_EXT")"
+    assert_eq "sum_reader_$jobs" "A!7|ABCD!37|ABCDEFG!67|ABCDEFG!77|" "$("$TMP_DIR/sum_reader$EXE_EXT")"
+    "$PYTHON" - "$TMP_DIR/sum_reader.core" <<'PYEOF'
+from pathlib import Path
+import sys
+lines = Path(sys.argv[1]).read_text().splitlines()
+readers = [line for line in lines if line.lstrip().startswith('(fun "__inst_Decode_Choice_decode')]
+assert readers
+for body in readers:
+    assert '(pctor "std.generic.Sum_' not in body
+    assert '(make-data "std.generic.Sum_' not in body
+PYEOF
+done
+
 # 30b. Type-level `std.generic.Proxy`, `Datatype`, & `CStruct` Generic deriving (ADTs, `extern data`, transparent newtypes, sums, functions, opaque guard)
 cat > "$TMP_DIR/t30b_generic_proxy.sdr" << 'EOF'
 use std.generic.{
