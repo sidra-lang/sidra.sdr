@@ -35188,6 +35188,51 @@ PASS=$((PASS + 1))
 SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p7_9_bce_devirt.sh
 PASS=$((PASS + 1))
 
+# Split shared prefixes in both orders, then read the original roots.
+cat > "$TMP_DIR/bce_paths.sdr" << 'EOF'
+use core.bce.{BceINil, bceIntMapSet, bceIntMapGet, bceStrMapEmpty, bceStrMapSet, bceStrMapGet}
+use std.hash.hash
+use std.option.{Some, None}
+
+def main(): Void = {
+    let a = "local37653";
+    let b = "local64608";
+    if (hash(a) != hash(b)) panic("expected colliding names");
+    let outer = bceStrMapSet(bceStrMapEmpty(), a, 1);
+    let both = bceStrMapSet(outer, b, 2);
+    let inner = bceStrMapSet(both, a, 3);
+    match (bceStrMapGet(outer, b), bceStrMapGet(both, a), bceStrMapGet(inner, b), bceStrMapGet(inner, a)) {
+        (None, Some(1), Some(2), Some(3)) -> (),
+        _ -> panic("collision or shadowing changed a snapshot"),
+    };
+    let top = 9223372036854775807;
+    let lo = cell (bceIntMapSet(BceINil, 0, 0));
+    let hi = cell (bceIntMapSet(BceINil, top, 64));
+    let i = cell 0;
+    while (@i < 63) {
+        lo <- bceIntMapSet(@lo, 1 << @i, @i);
+        hi <- bceIntMapSet(@hi, 1 << (62 - @i), 62 - @i);
+        i <- @i + 1
+    };
+    let saved = @lo;
+    lo <- bceIntMapSet(@lo, top, 64);
+    hi <- bceIntMapSet(@hi, 0, 0);
+    hi <- bceIntMapSet(@hi, -1, 99);
+    while (@i > 0) {
+        i <- @i - 1;
+        let k = 1 << @i;
+        if (bceIntMapGet(@lo, k) != Some(@i) || bceIntMapGet(@hi, k) != Some(@i)) panic("insertion order")
+    };
+    if (bceIntMapGet(@hi, -1) != None || bceIntMapGet(@hi, 0) != Some(0)) panic("key bounds");
+    match (bceIntMapGet(saved, top), bceIntMapGet(@lo, top), bceIntMapGet(@lo, 3), bceIntMapGet(@hi, 1 << 62)) {
+        (None, Some(64), None, Some(62)) -> printLn("ok"),
+        _ -> panic("prefix split"),
+    }
+}
+EOF
+"$SIDRA_BIN" --dev --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/bce_paths$EXE_EXT" "$TMP_DIR/bce_paths.sdr"
+assert_eq "bce_persistent_paths" "ok" "$("$TMP_DIR/bce_paths$EXE_EXT")"
+
 # 114. P8.7 Local Exclusive ADT In-Place Reuse (FBIP)
 SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_7_adt_reuse.sh
 PASS=$((PASS + 1))
