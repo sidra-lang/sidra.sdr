@@ -3,7 +3,7 @@
 
 use std.control.{Foldable, forEach, foldl, any, all}
 use std.option.{Option, Some, None, mapOption}
-use std.list.{listRev, listAppend, listLen, listMap, listFilter}
+use std.list.{listRev, listAppend, listLen, listMap, listFilter, listNth, listIsEmpty}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove}
 use std.str.{intToStr, strStartsWith, strContains, strJoin, strIndexOfByte}
 use std.vec.{Vec, vecNew, vecLen, vecGetOr, vecSet, vecPush, vecPop, vecClear}
@@ -25,7 +25,7 @@ use ast.{
 }
 use infer.{VariantInfo}
 use core.{
-    ClosureSpec, CoreArm, ExternDef, FunDef, GlobalValDef, CoreCloneOps, TaggedTerm, Term, TmApplyCls, TmApplyDir, TmBin, TmBlock, TmGetTag, TmGlobalVar, TmIf, TmLet, TmLit, TmMakeCls, TmMakeData, TmMatch, TmTuple, TmUn, TmVar, TmWhile, withFunBody, sumChildCosts, allocFreshCoreBinder, coAnfInFloatPrefix, coComputeDirectCallees, coFlatTotalArity, coFreshNextId, coInlineBudgetAllows, coPatSeqStatus, coSpecSlotStepArity, coreBuildReservedSyms, coreCloneTerm, fvsIdentityMapped, isConcSpawnIntrinsic, isShadowedBuiltin, isSimpleTerm, isTermAlreadyConstTree, isTypeConcrete, leafPatOk, listNthTerm, lookupInlineEnv, resolveInlineAlias, typeBlocksOpt, varDeclsBlockOpt, termCallsFn, termMentionsFreeVar
+    ClosureSpec, CoreArm, ExternDef, FunDef, GlobalValDef, CoreCloneOps, TaggedTerm, Term, TmApplyCls, TmApplyDir, TmBin, TmBlock, TmGetTag, TmGlobalVar, TmIf, TmLet, TmLit, TmMakeCls, TmMakeData, TmMatch, TmTuple, TmUn, TmVar, TmWhile, withFunBody, sumChildCosts, allocFreshCoreBinder, coAnfInFloatPrefix, coComputeDirectCallees, coFlatTotalArity, coFreshNextId, coInlineBudgetAllows, coPatSeqStatus, coSpecSlotStepArity, coreBuildReservedSyms, coreCloneTerm, fvsIdentityMapped, isConcSpawnIntrinsic, isShadowedBuiltin, isSimpleTerm, isVarTermNamed, isTermAlreadyConstTree, isTypeConcrete, leafPatOk, listNthTerm, lookupInlineEnv, resolveInlineAlias, typeBlocksOpt, varDeclsBlockOpt, termCallsFn, termMentionsFreeVar
 }
 use core.hof_loop.{
     hlDetectListHofShape, hlShapeCbIdx, hlBuildExpandedListLoop,
@@ -2916,6 +2916,135 @@ def coCollectLiveClosures(
     live
 }
 
+// A reconstruction arm can move to a producer return site only when it
+// builds a result entirely from fields of this pattern. No guard, capture,
+// second lookup of the scrutinee or user computation crosses the boundary.
+def coRebuildArm(a: CoreArm): Bool = match (a.caGuard, a.caBody.tnode) {
+    (None, TmMakeData(_, _, fields, _, _)) -> all(fields, x -> match x.tnode {
+        TmVar(v) -> patBindsName(a.caPat, v),
+        _ -> false,
+    }),
+    _ -> false,
+}
+
+def coSumTag(cctx: CombOptCtx, pat: Pattern): Option (String, Int, Pattern) = match pat {
+    PatCtor(name, Cons(field, Nil)) -> {
+        let (owner, vi) = mapGet(cctx.coCtorMap, name)?;
+        Some((owner, vi.tag, field))
+    },
+    _ -> None,
+}
+
+// Consume one layer of constructor patterns. Keep the original order and
+// binders. The final Ctor match still evaluates the whole payload once.
+def coSelectSumArms(cctx: CombOptCtx, arms: List CoreArm, tag: Int): Option (List CoreArm) = {
+    let rev = cell Nil;
+    for a in arms {
+        let (owner, t, field) = coSumTag(cctx, a.caPat)?;
+        if (owner != "std.generic.Sum") None?
+        else if (t == tag) rev <- Cons(CoreArm { caPat: field, ..a }, @rev)
+    };
+    match @rev { Nil -> None, _ -> Some(listRev(@rev)) }
+}
+
+data ReaderFusion {
+    rfCtx: CombOptCtx,
+    rfResult: Scheme,
+    rfBudget: Cell Int,
+    rfSeen: Map String Bool,
+}
+
+def coReadPayload(
+    rf: ReaderFusion, payload: TaggedTerm, tag: Int, arms: List CoreArm, used: Cell Int
+): Option TaggedTerm = {
+    let bit = 1 << tag;
+    if ((@used & bit) != 0) None
+    else {
+        used <- @used | bit;
+        let selected = coSelectSumArms(rf.rfCtx, arms, tag)?;
+        let first = listNth(selected, 0)?;
+        let (owner, _, _) = coSumTag(rf.rfCtx, first.caPat)?;
+        if (owner == "std.generic.Sum") coReadTail(rf, payload, selected, cell 0)
+        else if (owner == "std.generic.Ctor" && listLen(selected) == 1)
+            Some(TaggedTerm { tscm: rf.rfResult, tnode: TmMatch(payload, selected), ..payload })
+        else None
+    }
+}
+
+def coHasCaptures(t: TaggedTerm): Bool = match t.tnode {
+    TmMakeCls(_, ClosureSpec(_, Cons(_, _)), _) -> true,
+    _ -> anyChild(t, coHasCaptures),
+}
+
+// The budget is shared across both branches. Each producer may be opened
+// once, each return tag consumed once per layer. Never follow calls inside
+// the leaf payload (which may itself be a recursive reader).
+def coReadTail(
+    rf: ReaderFusion, t: TaggedTerm, arms: List CoreArm, used: Cell Int
+): Option TaggedTerm = match t.tnode {
+    TmApplyDir(vd, args) -> {
+        let ctx = rf.rfCtx;
+        let name = vd.vname;
+        let fd = mapGet(ctx.coFns, name)?;
+        if (mapContains(rf.rfSeen, name) || mapContains(ctx.coSkipFns, name)
+            || !listIsEmpty(fd.fnFvs) || !coInlineParamsMatchArgs(fd.fnParams, args)
+            || !coTypesEqualModuloMode(schemeBody(t.tscm), schemeBody(fd.fnBody.tscm))
+            || !coCountTermNodesBounded(fd.fnBody, rf.rfBudget) || coHasCaptures(fd.fnBody)) None
+        else {
+            mapInsert(rf.rfSeen, name, true);
+            let body = coBuildCallArgsInline(ctx, fd.fnParams, args, Nil, t.tspan, t.tscm, fd.fnBody);
+            coReadTail(rf, body, arms, used)
+        }
+    },
+    TmMakeCls(v, cls, body) -> {
+        let out = coReadTail(rf, body, arms, used)?;
+        Some(TaggedTerm { tscm: rf.rfResult, tnode: TmMakeCls(v, cls, out), ..t })
+    },
+    TmIf(cond, yes, no) -> {
+        let a = coReadTail(rf, yes, arms, used)?;
+        let b = coReadTail(rf, no, arms, used)?;
+        Some(TaggedTerm { tscm: rf.rfResult, tnode: TmIf(cond, a, b), ..t })
+    },
+    TmLet(v, rhs, body) -> match body.tnode {
+        TmMakeData("std.generic.Sum", tag, Cons(x, Nil), _, _) if (isVarTermNamed(x, v.vname)) ->
+            coReadPayload(rf, rhs, tag, arms, used),
+        _ -> {
+            let out = coReadTail(rf, body, arms, used)?;
+            Some(TaggedTerm { tscm: rf.rfResult, tnode: TmLet(v, rhs, out), ..t })
+        },
+    },
+    TmMakeData("std.generic.Sum", tag, Cons(payload, Nil), _, _) ->
+        coReadPayload(rf, payload, tag, arms, used),
+    _ -> None,
+}
+
+def coFuseReader(ctx: CombOptCtx, t: TaggedTerm): Option TaggedTerm = match t.tnode {
+    TmLet(v, producer, body) -> match body.tnode {
+        TmMatch(s, arms) if (isVarTermNamed(s, v.vname)) -> {
+            let first = listNth(arms, 0)?;
+            let (owner, _, _) = coSumTag(ctx, first.caPat)?;
+            // Count the entire consumer (including patterns) and all
+            // producer bodies against one limit before opening each body.
+            let budget = cell 2048;
+            if (owner != "std.generic.Sum" || !coCountTermNodesBounded(t, budget)
+                || !all(arms, coRebuildArm)) None
+            else {
+                let rf = ReaderFusion {
+                    rfCtx: ctx, rfResult: t.tscm, rfBudget: budget, rfSeen: mapNew()
+                };
+                // Cloning closed bodies can only advance the fresh binder
+                // supply. Restore it on a declined rewrite.
+                let saved = @ctx.coIdCnt;
+                let out = coReadTail(rf, producer, arms, cell 0);
+                match out { None -> ctx.coIdCnt <- saved, _ -> () };
+                out
+            }
+        },
+        _ -> None,
+    },
+    _ -> None,
+}
+
 def optimizeCoreCombinatorsImpl(
     fns: Map String FunDef,
     fnNames: List String,
@@ -3004,6 +3133,19 @@ def optimizeCoreCombinatorsImpl(
         }
     );
 
+    // Closed direct calls are visible after closure devirtualization.
+    // Simplify only successful rewrites, before match-tree compilation.
+    if (mapContains(ctorMap, "std.generic.InL")) {
+        forEach(fnNames, name -> if (!mapContains(skipOptFns, name)) {
+            forEach(mapGet(fns, name), (fd: FunDef) -> forEach(coFuseReader(cctx, fd.fnBody), body -> {
+                coStoreFn(cctx, withFunBody(fd, body));
+                cctx.coFnInlines <- 0;
+                let env = coInitialEnvForFn(fd.fnParams, fd.fnFvs);
+                let opt = coOptTerm(cctx, name, body, env, cExportSet, 0);
+                coStoreFn(cctx, withFunBody(fd, opt))
+            }))
+        })
+    };
     match getEnv("SIDRA_HOF_STATS") {
         Some("1") -> {
             let st = cctx.coStats;
