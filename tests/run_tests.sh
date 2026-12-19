@@ -31309,6 +31309,9 @@ PASS=$((PASS + 1))
 # 99. HOF iterator in-place loop expansion & TmWhile-HOF specialization (P6.4)
 T99_DIR="$TMP_DIR/t99_hof_loop_inline"
 mkdir -p "$T99_DIR"
+# Run the actual HOF pass on a mutating cycle and a deep chain, with no frontend recursion.
+"$SIDRA_BIN" --dev --src-root src --pkg "parsec=$PARSEC_PKG_SRC" -o "$T99_DIR/reach$EXE_EXT" tests/hof_reachability.sdr
+assert_eq "hof_dynamic_reachability" "entry|bridge|0" "$("$T99_DIR/reach$EXE_EXT")"
 "$SIDRA_BIN" check tests/hof_loop_inline.sdr > "$T99_DIR/check.out" 2>&1
 if grep -q "warning\[" "$T99_DIR/check.out"; then
     echo "FAIL [p64_hof_loop_inline_check_clean]: unexpected warnings: $(cat "$T99_DIR/check.out")" >&2
