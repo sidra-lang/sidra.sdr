@@ -700,6 +700,57 @@ PYEOF
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p78_doubling_bin$EXE_EXT" "$TMP_DIR/p78_doubling.sdr"
 assert_eq "p78_doubling_exec" "2|40" "$("$TMP_DIR/p78_doubling_bin$EXE_EXT")"
 
+# Exercise distinct generic payload widths alongside repeated non-generic
+# storage, ordinary matches with/without a default and a TRMC switch.
+cat > "$TMP_DIR/storage1.sdr" << 'EOF'
+use std.str.intToStr
+use sys.env.argCount
+
+data Parcel a { Stop, Values(a, a, a, a, a, a, a), Mark(Int) }
+data Chain { End, Link(Int, Chain), Skip(Chain) }
+
+pub def readInt(p: Parcel Int): Int = match p {
+    Stop -> 0,
+    Values(_, _, _, _, _, _, n) -> n,
+    Mark(i) -> i,
+}
+
+pub def readPair(p: Parcel (Int, Int)): Int = match p {
+    Values(_, _, _, _, _, _, (a, b)) -> a + b,
+    _ -> 0,
+}
+
+pub def bump(xs: Chain): Chain = match xs {
+    End -> End,
+    Skip(t) -> bump(t),
+    Link(n, t) -> Link(n + 1, bump(t)),
+}
+
+def main(): Void = {
+    let n = if (argCount() < 0) 0 else 9;
+    let p = (n, n + 1);
+    let a = readInt(Values(n, n, n, n, n, n, n));
+    let b = readPair(Values(p, p, p, p, p, p, p));
+    let xs = bump(Link(a, Skip(Link(b, End))));
+    match xs {
+        Link(i, Link(j, End)) -> printLn(intToStr(i) + ":" + intToStr(j)),
+        _ -> panic("chain"),
+    }
+}
+EOF
+# Move both the zero-payload and recursive cases to different tag numbers.
+sed -e 's/Stop, Values/Values/' -e 's/Mark(Int) }/Mark(Int), Stop }/' \
+    -e 's/End, Link(Int, Chain), Skip(Chain)/Skip(Chain), End, Link(Int, Chain)/' \
+    "$TMP_DIR/storage1.sdr" > "$TMP_DIR/storage4.sdr"
+for j in 1 4; do
+    stem="$TMP_DIR/storage$j"
+    SIDRA_JOBS="$j" "$SIDRA_BIN" check "$stem.sdr"
+    SIDRA_JOBS="$j" "$SIDRA_BIN" -O2 -e -o "$stem.ll" "$stem.sdr"
+    verify_ir "$stem.ll"
+    link_ir -O2 "$stem.ll" "$stem$EXE_EXT"
+    assert_eq "p78_storage_$j" "10:20" "$("$stem$EXE_EXT")"
+done
+
 # ==============================================================================
 # 4. Multi-CGU + Debug (`-g`) + Freestanding + JS + WasmGC Equivalence
 # ==============================================================================
