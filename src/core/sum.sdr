@@ -1,0 +1,135 @@
+// Fuse a producer match with a chain of direct, single-use Sum eliminators.
+// Run on monomorphic Core before inlining obscures the forwarding arms.
+use std.control.{any, all, forEach}
+use std.list.{listMap, listRev, listNth}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.option.{Option, Some, None}
+use infer.VariantInfo
+use ast.{VarDecl, PatCtor, PatVar, patBindsName}
+use core.ir.{
+    TaggedTerm, FunDef, CoreArm, TmApplyDir, TmMatch, TmLet, TmMakeData, TmVar,
+    withFunBody, isVarTermNamed
+}
+
+// A forwarding arm may change only the argument it just destructured.
+// Check binders, not just positions: a pattern could shadow another parameter.
+def forwardsOnce(ps: List VarDecl, args: List TaggedTerm, slot: Int, sum: String, field: String): Bool =
+    match (ps, args) {
+        (Nil, Nil) -> slot < 0,
+        (Cons(p, rest), Cons(x, xs)) ->
+            (if (slot == 0) isVarTermNamed(x, field)
+                else p.vname != field && p.vname != sum && isVarTermNamed(x, p.vname))
+            && forwardsOnce(rest, xs, slot - 1, sum, field),
+        _ -> false,
+    }
+
+// Sidra accepts repeated parameter names. Only the last binding is
+// visible, so positional forwarding is valid only for distinct binders.
+def distinctParams(ps: List VarDecl): Bool = {
+    let seen: Map String Bool = mapNew();
+    all(ps, (p: VarDecl) ->
+        if (mapContains(seen, p.vname)) false
+        else { mapInsert(seen, p.vname, true); true }
+    )
+}
+
+type CtorMap = Map String (String, VariantInfo)
+
+def armTarget(
+    ctors: CtorMap, fd: FunDef, arm: CoreArm, slot: Int, sum: String
+): Option (Int, VarDecl) = match (arm.caPat, arm.caGuard, arm.caBody.tnode) {
+    (PatCtor(c, Cons(PatVar(field, _), Nil)), None, TmApplyDir(target, args)) -> {
+        let (adt, variant) = mapGet(ctors, c)?;
+        if (adt == "std.generic.Sum" && forwardsOnce(fd.fnParams, args, slot, sum, field))
+            Some((variant.tag, target))
+        else None
+    },
+    _ -> None,
+}
+
+def nextTarget(ctors: CtorMap, fd: FunDef, slot: Int, tag: Int): Option VarDecl =
+    match (fd.fnFvs, fd.fnBody.tnode) {
+        (Nil, TmMatch(s, Cons(a, Cons(b, Nil)))) -> {
+            let param = listNth(fd.fnParams, slot)?;
+            if (!isVarTermNamed(s, param.vname) || !distinctParams(fd.fnParams)) None
+            else {
+                let (ta, fa) = armTarget(ctors, fd, a, slot, param.vname)?;
+                let (tb, fb) = armTarget(ctors, fd, b, slot, param.vname)?;
+                if (ta == tb) None else if (tag == ta) Some(fa) else if (tag == tb) Some(fb) else None
+            }
+        },
+        _ -> None,
+    }
+
+// Each step consumes one existing constructor. No callee body is copied,
+// even when many source variants share the same right-hand suffix.
+def routeArm(
+    fns: Map String FunDef, ctors: CtorMap, call: TaggedTerm, target: VarDecl,
+    args: List TaggedTerm, slot: Int, arm: CoreArm
+): Option CoreArm = {
+    if (any(args, x -> match x.tnode {
+        TmVar(v) -> patBindsName(arm.caPat, v),
+        _ -> false,
+    })) None
+    else {
+        let dest = cell target;
+        let value = cell arm.caBody;
+        let consumed = cell false;
+        while (true) {
+            match (@value).tnode {
+                TmMakeData("std.generic.Sum", tag, Cons(child, Nil), _, _) -> {
+                    let fd = mapGet(fns, (@dest).vname)?;
+                    dest <- nextTarget(ctors, fd, slot, tag)?;
+                    value <- child;
+                    consumed <- true
+                },
+                _ -> break,
+            }
+        };
+        match (@value).tnode {
+            TmMakeData("std.generic.Ctor", _, _, _, _) if (@consumed) -> {
+                let forwarded = listMap(args, x -> match x.tnode { TmVar(_) -> x, _ -> @value });
+                Some(CoreArm { caBody: TaggedTerm { tnode: TmApplyDir(@dest, forwarded), ..call }, ..arm })
+            },
+            _ -> None,
+        }
+    }
+}
+
+// A derived writer passes (let rep = match value { ... }; rep) to
+// its consumer. The other arguments must be local variables so sinking
+// the call into the arms neither reorders nor repeats evaluation.
+def producer(args: List TaggedTerm, slot: Int): Option (Int, TaggedTerm) = match args {
+    Cons(x, rest) -> match x.tnode {
+        TmVar(_) -> producer(rest, slot + 1),
+        TmLet(v, rhs, useVar) if (isVarTermNamed(useVar, v.vname)
+            && all(rest, t -> match t.tnode { TmVar(_) -> true, _ -> false })) -> Some((slot, rhs)),
+        _ -> None,
+    },
+    Nil -> None,
+}
+
+def fuseCall(
+    fns: Map String FunDef, ctors: CtorMap, call: TaggedTerm, target: VarDecl, args: List TaggedTerm
+): Option TaggedTerm = {
+    let (slot, rhs) = producer(args, 0)?;
+    match rhs.tnode {
+        TmMatch(scrut, arms) -> {
+            let rev = cell Nil;
+            for arm in arms {
+                let routed = routeArm(fns, ctors, call, target, args, slot, arm)?;
+                rev <- Cons(routed, @rev)
+            };
+            Some(TaggedTerm { tnode: TmMatch(scrut, listRev(@rev)), ..call })
+        },
+        _ -> None,
+    }
+}
+
+pub def fuseSumWriters(fns: Map String FunDef, names: List String, ctors: CtorMap): Void =
+    forEach(names, name -> forEach(mapGet(fns, name), (fd: FunDef) -> match fd.fnBody.tnode {
+        TmApplyDir(target, args) ->
+            forEach(fuseCall(fns, ctors, fd.fnBody, target, args), body ->
+                mapInsert(fns, name, withFunBody(fd, body))),
+        _ -> (),
+    }))

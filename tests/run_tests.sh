@@ -2175,6 +2175,25 @@ EOF
 "$SIDRA_BIN" -o "$TMP_DIR/t30_generic_derive" "$TMP_DIR/t30_generic_derive.sdr"
 assert_eq "generic_zero_keyword_derive" "22|55|1|1|1|w,b" "$("$TMP_DIR/t30_generic_derive")"
 
+# A derived writer must stop constructing generic sums, while a guard or a
+# consumer that closes over the representation still sees the original value.
+for jobs in 1 4; do
+    SIDRA_JOBS="$jobs" "$SIDRA_BIN" build --no-cache --no-project -O2 \
+        --dump-core "$TMP_DIR/sum_writer.core" --runtime "$SIDRA_RUNTIME" \
+        tests/sum_writer.sdr -o "$TMP_DIR/sum_writer$EXE_EXT"
+    assert_eq "sum_writer_order_$jobs" "fvAfvHfvR1fvR8f??Cf:DD|bbR" "$("$TMP_DIR/sum_writer$EXE_EXT")"
+    "$PYTHON" - "$TMP_DIR/sum_writer.core" <<'PYEOF'
+from pathlib import Path
+import sys
+lines = Path(sys.argv[1]).read_text().splitlines()
+for writer in ("Visit_Forward", "Visit_Reverse", "Guarded_Forward", "Save_Forward"):
+    bodies = [line for line in lines if line.lstrip().startswith('(fun "__inst_' + writer + '_')]
+    assert bodies, writer
+    if writer.startswith("Visit_"):
+        assert all('(make-data "std.generic.Sum_' not in line for line in bodies), writer
+PYEOF
+done
+
 # 30b. Type-level `std.generic.Proxy`, `Datatype`, & `CStruct` Generic deriving (ADTs, `extern data`, transparent newtypes, sums, functions, opaque guard)
 cat > "$TMP_DIR/t30b_generic_proxy.sdr" << 'EOF'
 use std.generic.{
