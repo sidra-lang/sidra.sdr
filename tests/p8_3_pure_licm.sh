@@ -121,6 +121,35 @@ def mutualRecGuard(): String = {
     intToStr(r1) + ":" + intToStr(r2)
 }
 
+// Capture the outer value, then shadow the source of its alias in one
+// guarded arm. Neither the local binding nor a mutable read may leak out.
+def capturedRead(s: String, c: Cell Int): Option String -> Int = {
+    let alias = s;
+    (arg: Option String) -> {
+        let before = strLen(alias) + @c;
+        let inside = match arg {
+            Some(s) if (strLen(s) > 1) -> strLen(s) + strLen(alias),
+            _ -> strLen(s),
+        };
+        c <- @c + 10;
+        let after = strLen(alias) + @c;
+        before * 1000 + inside * 100 + after
+    }
+}
+
+def isolationGuard(s: String): String = {
+    let c = cell 1;
+    let read = capturedRead(s, c);
+    let a = read(Some("abcde"));
+    let b = read(Some("x"));
+    let arr = arrayNew(2, 4);
+    let first = arrayGet(arr, 0) - arrayGet(arr, 1);
+    arraySet(arr, 1, 7);
+    let second = arrayGet(arr, 0) - arrayGet(arr, 1);
+    let reversed = arrayGet(arr, 1) - arrayGet(arr, 0);
+    intToStr(a) + ":" + intToStr(b) + ":" + intToStr(first) + ":" + intToStr(second) + ":" + intToStr(reversed)
+}
+
 def main(): Void = {
     let empty = arrayFreeze(arrayNew(0, 0));
     let z = zeroTripGuard(empty, false);
@@ -130,7 +159,7 @@ def main(): Void = {
     let br = branchGuard(false, "hi", 5);
     let ord = argOrderGuard("ok");
     let mr = mutualRecGuard();
-    printLn(intToStr(z) + "|" + mc + "|" + mid + "|" + sh + "|" + br + "|" + intToStr(ord) + "|" + mr)
+    printLn(intToStr(z) + "|" + mc + "|" + mid + "|" + sh + "|" + br + "|" + intToStr(ord) + "|" + mr + "|" + isolationGuard("xy"))
 }
 EOF
 
@@ -143,7 +172,7 @@ link_ir -O2 "$TMP_DIR/guard_o2.ll" "$TMP_DIR/guard_o2$EXE_EXT"
 OUT_O0="$("$TMP_DIR/guard_o0$EXE_EXT")"
 OUT_O2="$("$TMP_DIR/guard_o2$EXE_EXT")"
 assert_eq "p83_guardrails_o0_vs_o2" "$OUT_O0" "$OUT_O2"
-EXP_OUT_GUARD="$(printf 'else:5\narg0:1\narg1:2\n0|10:5:99|0:0:0|2:3:27:12:58|0:13:6|305|16:106')"
+EXP_OUT_GUARD="$(printf 'else:5\narg0:1\narg1:2\n0|10:5:99|0:0:0|2:3:27:12:58|0:13:6|305|16:106|3713:13223:0:-3:3')"
 assert_eq "p83_guardrails_exact_output" "$EXP_OUT_GUARD" "$OUT_O2"
 
 if command -v node >/dev/null 2>&1; then
@@ -246,6 +275,11 @@ assert m, f"Expected [sidra-licm] stats line, got:\n{stats}"
 licm_n, cse_n = int(m.group(1)), int(m.group(2))
 assert licm_n >= 4, f"Expected licm_hoisted >= 4, got {licm_n} ({stats})"
 assert cse_n >= 5, f"Expected cse_eliminated >= 5, got {cse_n} ({stats})"
+counts = re.search(r"cse_scans=(\d+) cse_rewrites=(\d+) cse_key_hits=(\d+)", stats)
+assert counts, f"Missing CSE scan/rewrite/key counters: {stats}"
+scans, rewrites, key_hits = map(int, counts.groups())
+assert 0 < rewrites < scans, f"Expected both repeated and single-use bodies: {stats}"
+assert key_hits >= cse_n, f"Every eliminated expression must hit an interned key: {stats}"
 
 def fn_body(name):
     pat = re.compile(r'^define\b[^\n]*@"?(?:__sdr_fn_)?(?:\$root\.)?' + re.escape(name) + r'"?\([^\n]*\)\s*(?:[^{]*)\{(.*?)\n\}', re.M | re.S)
