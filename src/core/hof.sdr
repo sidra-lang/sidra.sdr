@@ -6,6 +6,8 @@ use std.option.{Option, Some, None, mapOption}
 use std.list.{listRev, listAppend, listLen, listMap, listFilter}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove}
 use std.str.{intToStr, strStartsWith, strContains, strJoin, strIndexOfByte}
+use std.vec.{Vec, vecNew, vecLen, vecGetOr, vecSet, vecPush, vecPop, vecClear}
+use sym.{SymTable, symTableNew, symIntern, symLookup, symResolve}
 use sys.env.getEnv
 use sys.io.eprintLn
 use ast.{
@@ -68,7 +70,11 @@ data HofOptStats {
 
 data CombOptCtx {
     coFns: Map String FunDef,
-    coCalleesCache: Map String (List String),
+    coNames: SymTable,
+    coEdges: Map Int (List Int),
+    coSeen: Vec Int,
+    coEpoch: Cell Int,
+    coWork: Vec Int,
     coShallowBodyCache: Map String Bool,
     coShallowParamCache: Map String (Map Int Bool),
     coNewNamesRev: Cell (List String),
@@ -116,7 +122,9 @@ def coAllocUniqueFnName(cctx: CombOptCtx, base: String, tag: String): String = {
 
 def coStoreFn(cctx: CombOptCtx, fd: FunDef): Void = {
     mapInsert(cctx.coFns, fd.fnName, fd);
-    mapInsert(cctx.coCalleesCache, fd.fnName, coComputeDirectCallees(fd.fnBody));
+    // An external leaf or a specialization placeholder may now have a body.
+    // Incoming edges keep their IDs. Only this body's direct edges go stale.
+    forEach(symLookup(cctx.coNames, fd.fnName), id -> { let _ = mapRemove(cctx.coEdges, id); () });
     let _ = mapRemove(cctx.coShallowBodyCache, fd.fnName);
     let _ = mapRemove(cctx.coShallowParamCache, fd.fnName);
     ()
@@ -507,34 +515,62 @@ def coCombinatorTermCost(tm: TaggedTerm, externs: Map String ExternDef): Int = {
     }
 }
 
-def coGetDirectCalleesCached(cctx: CombOptCtx, fnName: String): List String =
-    match mapGet(cctx.coCalleesCache, fnName) {
-        Some(cs) -> cs,
-        None -> match mapGet(cctx.coFns, fnName) {
-            None -> Nil,
-            Some(fd) -> {
-                let cs = coComputeDirectCallees(fd.fnBody);
-                mapInsert(cctx.coCalleesCache, fnName, cs);
-                cs
-            },
+// IDs are local to one simplifier pass. Interning a callee never visits its body.
+def coFnId(cctx: CombOptCtx, name: String): Int = {
+    let id = symIntern(cctx.coNames, name);
+    if (id == vecLen(cctx.coSeen)) vecPush(cctx.coSeen, 0);
+    id
+}
+
+def coDirectEdges(cctx: CombOptCtx, id: Int): List Int =
+    match mapGet(cctx.coEdges, id) {
+        Some(edges) -> edges,
+        None -> {
+            let edges = match mapGet(cctx.coFns, symResolve(cctx.coNames, id)) {
+                None -> Nil,
+                Some(fd) -> listMap(coComputeDirectCallees(fd.fnBody), name -> coFnId(cctx, name)),
+            };
+            mapInsert(cctx.coEdges, id, edges);
+            edges
         },
     }
 
-def coReachesTargetVisited(cctx: CombOptCtx, curFn: String, targetFn: String, visited: Map String Bool): Bool =
-    if (curFn == targetFn) true
-    else if (mapContains(visited, curFn)) false
-    else {
-        mapInsert(visited, curFn, true);
-        any(coGetDirectCalleesCached(cctx, curFn), cn -> coReachesTargetVisited(cctx, cn, targetFn, visited))
-    }
-
 def coReachesTargetFn(cctx: CombOptCtx, curFn: String, targetFn: String): Bool =
-    if (curFn == targetFn) true
-    else coCalleeReachesTargetFn(cctx, curFn, targetFn)
+    curFn == targetFn || coCalleeReachesTargetFn(cctx, curFn, targetFn)
 
+// Require a nonempty path, even for start == target. Test the destination
+// before the mark so a back edge to the already scheduled root still counts.
 def coCalleeReachesTargetFn(cctx: CombOptCtx, startFn: String, targetFn: String): Bool = {
-    let visited: Map String Bool = mapNew();
-    any(coGetDirectCalleesCached(cctx, startFn), cn -> coReachesTargetVisited(cctx, cn, targetFn, visited))
+    let start = coFnId(cctx, startFn);
+    let target = coFnId(cctx, targetFn);
+    if (@cctx.coEpoch == 9223372036854775807) {
+        let i = cell 0;
+        while (@i < vecLen(cctx.coSeen)) {
+            vecSet(cctx.coSeen, @i, 0);
+            i <- @i + 1
+        };
+        cctx.coEpoch <- 0
+    };
+    let epoch = @cctx.coEpoch + 1;
+    cctx.coEpoch <- epoch;
+    let work = cctx.coWork;
+    vecClear(work);
+    vecSet(cctx.coSeen, start, epoch);
+    vecPush(work, start);
+    let found = cell false;
+    while (!@found) {
+        match vecPop(work) {
+            None -> break,
+            Some(id) -> for next in coDirectEdges(cctx, id) {
+                if (next == target) { found <- true; break };
+                if (vecGetOr(cctx.coSeen, next, 0) != epoch) {
+                    vecSet(cctx.coSeen, next, epoch);
+                    vecPush(work, next)
+                }
+            },
+        }
+    };
+    @found
 }
 
 def coIsEligibleGeneralInlineFnWithMax(cctx: CombOptCtx, fd: FunDef, cExportSet: Map String Bool, maxCostNonCompact: Int): Bool =
@@ -2896,7 +2932,11 @@ def optimizeCoreCombinatorsImpl(
 
     let cctx = CombOptCtx {
         coFns: fns,
-        coCalleesCache: mapNew(),
+        coNames: symTableNew(),
+        coEdges: mapNew(),
+        coSeen: vecNew(),
+        coEpoch: cell 0,
+        coWork: vecNew(),
         coShallowBodyCache: mapNew(),
         coShallowParamCache: mapNew(),
         coNewNamesRev: cell Nil,
