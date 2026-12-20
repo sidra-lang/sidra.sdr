@@ -1,22 +1,21 @@
 // Module & API Signature Inspector + Static Site / JSON Generator (`sidra doc`)
 
-use std.control.{forEach, foldl, any, findMap, tryForEach}
+use std.control.{forEach, any, findMap, tryForEach}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listLen, listMap}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.map.{Map, mapNew, mapGet, mapInsert}
 use std.bytes.{bytesNew, bytesPushStr, bytesToString}
 use std.str.{strJoin, strSplitChar, strStartsWith, strEndsWith, strTrim, intToStr}
-use std.path.{pathJoin, pathStem}
+use std.path.{pathJoin, pathStem, pathDirname}
 use sys.fs.{fileExists, readFile, readDir}
 use ast.{
     Span,
     Visibility, isPublicVis,
     Type, TyArr, TyComp, TyVoid, TyVar, TyFresh, TyCon, TyTuple,
     isModeVarName, freshSlotIsMode, freshSlotName, isOpaqueCapName, formatArrCapTag, formatArrEffTag, addUniqueStr,
-    ftvOrdered, listContainsStr,
     ConstraintSpec, FunDep,
-    Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot, schemeTypeParams, schemeBody,
+    Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot, schemeTypeParams,
     LitUnit, LitBool, LitInt, LitPendingInt, LitStr,
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
     VarDecl, Form, ExVar, ExAbs, ExMatch, ExContract, EnsuresClause,
@@ -28,11 +27,12 @@ use ast.{
     UseSingle, UseMulti, UseGlob, UseAlias, UseSpec, useSpecLocalName,
     prettyType, prettySymbolName, sortUniqueStrings
 }
-use diag.{diagRegisterFile, diagSpanLineCol, clampOffset, clampSpanEnd}
+use diag.{diagRegisterFile, diagSpanLineCol, clampOffset, clampSpanEnd, diagClearErrors}
 use parser.parseFileModuleInFile
 use stdlib_bundle.{builtinModuleKeys, builtinModuleSource}
 use pkg.{findProjectRoot, resolveProjectGraph, buildProjectPkgGraph}
-use loader.PkgSpec
+use loader.{PkgSpec, loadSingleSourceProgramWithPkgsNamed, loadBuiltinStdlibProgram}
+use infer.inferDocDerivedParamNames
 use doc.site.{
     DocItem, DocModule, DocSiteData, DocItemKind, DocData, DocType, DocConcept, DocEffect, DocInstance, DocDef, DocConst, DocExtern,
     DocModuleGroup, DocGrpPackage, DocGrpFile, DocGrpStd, DocGrpSys, docModuleGroupStr,
@@ -630,265 +630,67 @@ def extractModuleImports(items: List ModuleItem): List (String, String, String) 
     listRev(@rev)
 }
 
-def docUnrollTyComp(ty: Type, acc: List Type): (Type, List Type) = match ty {
-    TyComp(b, a) -> docUnrollTyComp(b, Cons(a, acc)),
-    _ -> (ty, acc),
-}
-
-def docParamIndexLoop(ps: List String, target: String, idx: Int): Int = match ps {
-    Nil -> -1,
-    Cons(p, r) -> if (p == target) idx else docParamIndexLoop(r, target, idx + 1),
-}
-
-def docMarkNonStarIdx(nsMap: Map String (Map Int Bool), typeName: String, idx: Int, changed: Cell Bool): Void =
-    if (idx >= 0) {
-        let bucket = match mapGet(nsMap, typeName) {
-            Some(m) -> m,
-            None -> {
-                let m: Map Int Bool = mapNew();
-                mapInsert(nsMap, typeName, m);
-                m
-            },
-        };
-        if (!mapContains(bucket, idx)) {
-            mapInsert(bucket, idx, true);
-            changed <- true
-        }
-    }
-
-def docScanNonStarInCap(
-    m: Type,
-    ownerName: String,
-    tparams: List String,
-    nsMap: Map String (Map Int Bool),
-    changed: Cell Bool
-): Void = match m {
-    TyVar(v) -> docMarkNonStarIdx(nsMap, ownerName, docParamIndexLoop(tparams, v, 0), changed),
-    TyTuple(cs) -> forEach(cs, c -> docScanNonStarInCap(c, ownerName, tparams, nsMap, changed)),
-    _ -> (),
-}
-
-def docScanNonStarInEff(
-    eff: Type,
-    ownerName: String,
-    tparams: List String,
-    nsMap: Map String (Map Int Bool),
-    changed: Cell Bool
-): Void = match eff {
-    TyVar(v) -> docMarkNonStarIdx(nsMap, ownerName, docParamIndexLoop(tparams, v, 0), changed),
-    TyComp(TyComp(TyCon("$EffCons"), entry), tail) -> {
-        docScanNonStarInType(entry, ownerName, tparams, nsMap, changed);
-        docScanNonStarInEff(tail, ownerName, tparams, nsMap, changed)
-    },
-    _ -> docScanNonStarInType(eff, ownerName, tparams, nsMap, changed),
-}
-
-def docScanNonStarInType(
-    ty: Type,
-    ownerName: String,
-    tparams: List String,
-    nsMap: Map String (Map Int Bool),
-    changed: Cell Bool
-): Void = match ty {
-    TyComp(_, _) -> {
-        let (head, args) = docUnrollTyComp(ty, Nil);
-        match head {
-            TyVar(v) -> docMarkNonStarIdx(nsMap, ownerName, docParamIndexLoop(tparams, v, 0), changed),
-            TyCon(conName) -> {
-                let targetBucketOpt = match mapGet(nsMap, conName) {
-                    Some(b) -> Some(b),
-                    None -> mapGet(nsMap, prettySymbolName(conName)),
-                };
-                match targetBucketOpt {
-                    Some(tb) -> {
-                        let ai = cell 0;
-                        forEach(args, arg -> {
-                            let idx = @ai;
-                            ai <- idx + 1;
-                            if (mapContains(tb, idx)) {
-                                match arg {
-                                    TyVar(v) -> docMarkNonStarIdx(nsMap, ownerName, docParamIndexLoop(tparams, v, 0), changed),
-                                    _ -> (),
-                                }
-                            }
-                        })
-                    },
-                    None -> (),
-                }
-            },
-            _ -> (),
-        };
-        forEach(args, arg -> docScanNonStarInType(arg, ownerName, tparams, nsMap, changed))
-    },
-    TyTuple(es) -> forEach(es, e -> docScanNonStarInType(e, ownerName, tparams, nsMap, changed)),
-    TyArr(m, eff, ps, r) -> {
-        docScanNonStarInCap(m, ownerName, tparams, nsMap, changed);
-        docScanNonStarInEff(eff, ownerName, tparams, nsMap, changed);
-        forEach(ps, p -> docScanNonStarInType(p, ownerName, tparams, nsMap, changed));
-        docScanNonStarInType(r, ownerName, tparams, nsMap, changed)
-    },
-    _ -> (),
-}
-
-def docVariantFieldTypes(v: VariantDef): List Type = match v.vbody {
-    VarUnit -> Nil,
-    VarTuple(fs) -> listMap(fs, (f: FieldDecl) -> f.fty),
-    VarStruct(fs) -> listMap(fs, (f: FieldDecl) -> f.fty),
-}
-
-def docCollectTypeDefsFromItems(items: List ModuleItem, outRev: Cell (List (String, List String, List Type))): Void =
-    forEach(items, item -> match item {
-        ModDef(_, d) -> match d.item {
-            ItAlg(tparams, variants) -> {
-                let fts = foldl(variants, Nil, (acc, v) -> foldl(docVariantFieldTypes(v), acc, (a, ft) -> Cons(ft, a)));
-                outRev <- Cons((d.ident, tparams, listRev(fts)), @outRev)
-            },
-            ItAlias(tparams, bodyScm) ->
-                outRev <- Cons((d.ident, tparams, [schemeBody(bodyScm)]), @outRev),
-            _ -> (),
-        },
-        _ -> (),
-    })
-
 def docHasInlineDerivedItem(items: List ModuleItem): Bool =
     any(items, item -> match item {
         ModDef(_, d) -> hasAttrDerived(d.attrs) && match d.item { ItInstance(false, _, _, _, Nil) -> true, _ -> false },
         _ -> false,
     })
 
-def docCollectImportedModPaths(items: List ModuleItem): List (List String) = {
-    let rev: Cell (List (List String)) = cell Nil;
-    forEach(items, item -> match item {
-        ModUse(_, u) -> match u {
-            UseSingle(segs, _) -> match segs {
-                Cons(_, Cons(_, _)) -> {
-                    let prefixRev = cell Nil;
-                    let cur = cell segs;
-                    while (match @cur { Cons(_, Cons(_, _)) -> true, _ -> false }) {
-                        match @cur {
-                            Cons(h, r) -> { prefixRev <- Cons(h, @prefixRev); cur <- r },
-                            Nil -> (),
-                        }
-                    };
-                    rev <- Cons(listRev(@prefixRev), @rev)
-                },
-                _ -> (),
-            },
-            UseAlias(segs, _, _) -> match segs {
-                Cons(_, _) -> rev <- Cons(segs, @rev),
-                Nil -> (),
-            },
-            UseMulti(segs, _, _) -> match segs {
-                Cons(_, _) -> rev <- Cons(segs, @rev),
-                Nil -> (),
-            },
-            UseGlob(segs, _, _) -> match segs {
-                Cons(_, _) -> rev <- Cons(segs, @rev),
-                Nil -> (),
-            },
-        },
-        _ -> (),
-    });
-    listRev(@rev)
-}
-
-def refineDocDerivedItems(items: List ModuleItem): List ModuleItem =
+// Single source of truth for inline-derived signatures: delegate module name resolution to `loader`
+// and kind/alias-aware `KStar` constraint synthesis to `infer.inferDocDerivedParamNames` (`pass4`).
+def refineDocDerivedItems(srcLabel: String, src: String, items: List ModuleItem): List ModuleItem =
     if (!docHasInlineDerivedItem(items)) items
     else {
-        let typeDefsRev: Cell (List (String, List String, List Type)) = cell Nil;
-        docCollectTypeDefsFromItems(items, typeDefsRev);
-        // Also inspect imported local project modules so cross-module wrappers (e.g. CapOuter -> CapInner) resolve accurately
-        match findProjectRoot(".") {
-            Some(projDir) -> match resolveProjectGraph(projDir, false, None, true) {
-                Ok((_, rootSpec, _)) -> {
-                    let seenPaths: Map String Bool = mapNew();
-                    let queue = cell docCollectImportedModPaths(items);
-                    while (match @queue { Cons(_, _) -> true, Nil -> false }) {
-                        match @queue {
-                            Cons(segs, rest) -> {
-                                queue <- rest;
-                                match resolveModPathInRoots(rootSpec.srcRoots, segs) {
-                                    Some(fpath) if (!mapContains(seenPaths, fpath)) -> {
-                                        mapInsert(seenPaths, fpath, true);
-                                        match readFile(fpath) {
-                                            Ok(impSrc) -> match parseFileModuleInFile(impSrc, Nil, 0) {
-                                                Ok(impFm) -> {
-                                                    docCollectTypeDefsFromItems(impFm.items, typeDefsRev);
-                                                    forEach(docCollectImportedModPaths(impFm.items), ns -> queue <- Cons(ns, @queue))
-                                                },
-                                                Err(_) -> (),
-                                            },
-                                            Err(_) -> (),
-                                        }
-                                    },
-                                    _ -> (),
-                                }
-                            },
-                            Nil -> (),
-                        }
-                    }
-                },
-                Err(_) -> (),
+        let (targetFile, loadedRes) =
+            if (strEndsWith(srcLabel, " (builtin)")) {
+                let modKey = strSlice(srcLabel, 0, strLen(srcLabel) - 10);
+                ("<builtin>/" + modKey, loadBuiltinStdlibProgram(modKey, Nil))
+            } else {
+                let dir = pathDirname(srcLabel);
+                let searchDir = if (dir == "") "." else dir;
+                let fallbackRoot = PkgSpec { entryLibraryId: "", pkgId: "", pkgName: "", srcRoots: [searchDir], deps: Nil };
+                let loaded = match findProjectRoot(searchDir) {
+                    Some(projDir) -> match resolveProjectGraph(projDir, false, None, true) {
+                        Ok((_, rootPkg, resolvedPkgs)) -> {
+                            let (rootSpec, extSpecs) = buildProjectPkgGraph(rootPkg, resolvedPkgs);
+                            match loadSingleSourceProgramWithPkgsNamed("<doc-target>", src, rootSpec, extSpecs, Nil) {
+                                Ok(defs) -> Ok(defs),
+                                Err(_) -> loadSingleSourceProgramWithPkgsNamed("<doc-target>", src, fallbackRoot, Nil, Nil),
+                            }
+                        },
+                        Err(_) -> loadSingleSourceProgramWithPkgsNamed("<doc-target>", src, fallbackRoot, Nil, Nil),
+                    },
+                    None -> loadSingleSourceProgramWithPkgsNamed("<doc-target>", src, fallbackRoot, Nil, Nil),
+                };
+                ("<doc-target>", loaded)
+            };
+        let refinedMapOpt = match loadedRes {
+            Ok(rawDefs) -> match inferDocDerivedParamNames(rawDefs, targetFile) {
+                Ok(m) -> Some(m),
+                Err(_) -> None,
             },
-            None -> (),
+            Err(_) -> None,
         };
-        let typeDefs = listRev(@typeDefsRev);
-        let ownFieldTypes: Map String (List String, List Type) = mapNew();
-        forEach(items, item -> match item {
-            ModDef(_, d) -> match d.item {
-                ItAlg(tparams, variants) -> {
-                    let fts = foldl(variants, Nil, (acc, v) -> foldl(docVariantFieldTypes(v), acc, (a, ft) -> Cons(ft, a)));
-                    mapInsert(ownFieldTypes, d.ident, (tparams, listRev(fts)))
-                },
-                _ -> (),
-            },
-            _ -> (),
-        });
-        let nsMap: Map String (Map Int Bool) = mapNew();
-        let changed = cell true;
-        let iters = cell 0;
-        while (@changed && @iters < 64) {
-            changed <- false;
-            iters <- @iters + 1;
-            forEach(typeDefs, entry -> {
-                let (tname, tparams, fts) = entry;
-                forEach(fts, ft -> docScanNonStarInType(ft, tname, tparams, nsMap, changed))
-            })
-        };
-        listMap(items, item -> match item {
-            ModDef(vis, d) if (hasAttrDerived(d.attrs)) -> match d.item {
-                ItInstance(false, cn, Cons(targetTy, Nil), _, Nil) -> {
-                    let (head, _) = docUnrollTyComp(targetTy, Nil);
-                    match head {
-                        TyCon(adtName) -> match mapGet(ownFieldTypes, adtName) {
-                            Some((tparams, fts)) -> {
-                                let usedVars = foldl(fts, Nil, (acc, ft) -> foldl(ftvOrdered(ft), acc, addUniqueStr));
-                                let nsBucketOpt = mapGet(nsMap, adtName);
-                                let reqTpsRev: Cell (List String) = cell Nil;
-                                let pi = cell 0;
-                                forEach(tparams, tp -> {
-                                    let idx = @pi;
-                                    pi <- idx + 1;
-                                    let isNs = match nsBucketOpt {
-                                        Some(b) -> mapContains(b, idx),
-                                        None -> false,
-                                    };
-                                    if (!isNs && listContainsStr(usedVars, tp)) {
-                                        reqTpsRev <- Cons(tp, @reqTpsRev)
-                                    }
-                                });
-                                let newCs = listMap(listRev(@reqTpsRev), tp -> ConstraintSpec { conceptName: cn, typeArgs: [TyVar(tp)] });
+        diagClearErrors();
+        match refinedMapOpt {
+            None -> items,
+            Some(tpsBySpan) -> listMap(items, item -> match item {
+                ModDef(vis, d) if (hasAttrDerived(d.attrs)) -> match d.item {
+                    ItInstance(false, cn, Cons(targetTy, Nil), _, Nil) -> {
+                        let spanKey = intToStr(d.dpos.start) + ":" + intToStr(d.dpos.end);
+                        match mapGet(tpsBySpan, spanKey) {
+                            Some(tps) -> {
+                                let newCs = listMap(tps, tp -> ConstraintSpec { conceptName: cn, typeArgs: [TyVar(tp)] });
                                 ModDef(vis, Def { ident: d.ident, dpos: d.dpos, vis: d.vis, attrs: d.attrs, item: ItInstance(false, cn, [targetTy], newCs, Nil) })
                             },
                             None -> item,
-                        },
-                        _ -> item,
-                    }
+                        }
+                    },
+                    _ -> item,
                 },
                 _ -> item,
-            },
-            _ -> item,
-        })
+            }),
+        }
     }
 
 def buildDocModule(
@@ -901,7 +703,7 @@ def buildDocModule(
 ): Result DocModule String = {
     let fid = diagRegisterFile(srcLabel, src);
     let fm = parseFileModuleInFile(src, Nil, fid)?;
-    let refinedItems = refineDocDerivedItems(fm.items);
+    let refinedItems = refineDocDerivedItems(srcLabel, src, fm.items);
     let items = extractDocItemsRec(src, modKey, srcLabel, refinedItems, showAll);
     let modDocs = extractModuleDocComment(src);
     let imports = extractModuleImports(refinedItems);
@@ -1327,7 +1129,7 @@ pub def cmdDoc(args: List String): Result Void String = {
                         let (label, src) = resolveTargetSource(target)?;
                         let fid = diagRegisterFile(label, src);
                         let fm = parseFileModuleInFile(src, Nil, fid)?;
-                        let refinedItems = refineDocDerivedItems(fm.items);
+                        let refinedItems = refineDocDerivedItems(label, src, fm.items);
                         let linesRev = cell Nil;
                         renderModuleItems(src, refinedItems, @showAll, linesRev, "");
                         let out = bytesNew();

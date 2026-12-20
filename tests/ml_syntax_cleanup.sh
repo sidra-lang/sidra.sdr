@@ -775,6 +775,107 @@ if printf '%s\n%s\n' "$DOC_TXT" "$DOC_JSON" | grep -Eq "Eq m|Eq e|Eq tag"; then
 fi
 PASS=$((PASS + 1))
 
+# Private same-name collision in dependency must NEVER taint local `Box a` (text, JSON, HTML)
+mkdir -p "$TMP_DIR/doc_coll_pkg/src" "$TMP_DIR/doc_coll_site"
+cat > "$TMP_DIR/doc_coll_pkg/sidra.toml" << 'EOF'
+name = "doc_coll_pkg"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$TMP_DIR/doc_coll_pkg/src/inner.sdr" << 'EOF'
+data Box e { cb: () -> Int / e }
+pub def value(): Int = 42
+EOF
+cat > "$TMP_DIR/doc_coll_pkg/src/main.sdr" << 'EOF'
+use inner.value
+pub data Box a { val: a } : Eq
+def main(): Void = { let b = Box { val: value() }; let _ = b == b; () }
+EOF
+(cd "$TMP_DIR/doc_coll_pkg" && "$ABS_SIDRA" check --no-cache >/dev/null)
+COLL_TXT="$(cd "$TMP_DIR/doc_coll_pkg" && "$ABS_SIDRA" doc main)"
+COLL_JSON="$(cd "$TMP_DIR/doc_coll_pkg" && "$ABS_SIDRA" doc --json --no-stdlib)"
+(cd "$TMP_DIR/doc_coll_pkg" && "$ABS_SIDRA" doc --html --no-stdlib --out "$TMP_DIR/doc_coll_site" >/dev/null)
+COLL_HTML="$(sed 's/<[^>]*>//g' "$TMP_DIR/doc_coll_site/modules/doc_coll_pkg.main.html")"
+if ! printf '%s\n' "$COLL_TXT" | grep -Fq "instance (Eq a) => Eq (Box a)" \
+    || ! printf '%s\n' "$COLL_JSON" | grep -Fq "instance (Eq a) => Eq (Box a)" \
+    || ! printf '%s\n' "$COLL_HTML" | grep -Fq "instance (Eq a) =&gt; Eq (Box a)"; then
+    echo "FAIL [ml_cleanup_doc_private_name_collision]: expected Eq a across text/JSON/HTML, got:\n$COLL_TXT" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# Module alias (`use inner as lib`), item alias (`CapInner as CI`), type-alias phantom,
+# and absolute path invoked from outside the project root must all match Pass 4 (text, JSON, HTML)
+mkdir -p "$TMP_DIR/doc_alias_pkg/src" "$TMP_DIR/doc_alias_site"
+cat > "$TMP_DIR/doc_alias_pkg/sidra.toml" << 'EOF'
+name = "doc_alias_pkg"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$TMP_DIR/doc_alias_pkg/src/inner.sdr" << 'EOF'
+instance Eq (Int ->[m] Int) { def (==)(_, _) = true }
+instance Eq (String -> Int / e) { def (==)(_, _) = true }
+pub data CapInner m a { cv: a, ccb: Option (Int ->[m] Int) } : Eq
+pub data EffInner e a { ev: a, ecb: Option (String -> Int / e) } : Eq
+EOF
+cat > "$TMP_DIR/doc_alias_pkg/src/main.sdr" << 'EOF'
+use inner as lib
+use inner.{CapInner as CI, EffInner as EI}
+
+pub type Ignore t = Int
+pub data CapModAlias m a { cbox: lib.CapInner m a } : Eq
+pub data EffModAlias e a { ebox: lib.EffInner e a } : Eq
+pub data CapItemAlias m a { cbox: CI m a } : Eq
+pub data EffItemAlias e a { ebox: EI e a } : Eq
+pub data AliasPhantom tag a { ignored: Ignore tag, val: a } : Eq
+
+def main(): Void = ()
+EOF
+(cd "$TMP_DIR/doc_alias_pkg" && "$ABS_SIDRA" check --no-cache >/dev/null)
+ALIAS_TXT="$(cd "$TMP_DIR" && "$ABS_SIDRA" doc "$TMP_DIR/doc_alias_pkg/src/main.sdr")"
+ALIAS_JSON="$(cd "$TMP_DIR/doc_alias_pkg" && "$ABS_SIDRA" doc --json --no-stdlib)"
+(cd "$TMP_DIR/doc_alias_pkg" && "$ABS_SIDRA" doc --html --no-stdlib --out "$TMP_DIR/doc_alias_site" >/dev/null)
+ALIAS_HTML="$(sed 's/<[^>]*>//g' "$TMP_DIR/doc_alias_site/modules/doc_alias_pkg.main.html")"
+for expected_sig in \
+    "instance (Eq a) => Eq (CapModAlias m a)" \
+    "instance (Eq a) => Eq (EffModAlias e a)" \
+    "instance (Eq a) => Eq (CapItemAlias m a)" \
+    "instance (Eq a) => Eq (EffItemAlias e a)" \
+    "instance (Eq a) => Eq (AliasPhantom tag a)"
+do
+    expected_html="$(printf '%s' "$expected_sig" | sed 's/=>/=\&gt;/g')"
+    if ! printf '%s\n' "$ALIAS_TXT" | grep -Fq "$expected_sig" \
+        || ! printf '%s\n' "$ALIAS_JSON" | grep -Fq "$expected_sig" \
+        || ! printf '%s\n' "$ALIAS_HTML" | grep -Fq "$expected_html"; then
+        echo "FAIL [ml_cleanup_doc_alias_sig]: expected '$expected_sig' in text/JSON/HTML, got:\n$ALIAS_TXT" >&2
+        exit 1
+    fi
+done
+if printf '%s\n%s\n%s\n' "$ALIAS_TXT" "$ALIAS_JSON" "$ALIAS_HTML" | grep -Eq "Eq m|Eq e|Eq tag"; then
+    echo "FAIL [ml_cleanup_doc_alias_no_nonstar]: unexpected Eq m/e/tag in doc text/JSON/HTML:\n$ALIAS_TXT" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# 65-layer forward and reverse wrapper chains must still omit Eq e (no arbitrary iteration cap)
+{
+    printf 'instance Eq (String -> Int / e) { def (==)(_, _) = true }\n'
+    i=65
+    while [ "$i" -ge 1 ]; do
+        prev=$((i - 1))
+        printf 'pub data W%d e a { inner: W%d e a } : Eq\n' "$i" "$prev"
+        i=$((i - 1))
+    done
+    printf 'pub data W0 e a { v: a, cb: Option (String -> Int / e) } : Eq\n'
+    printf 'def main(): Void = ()\n'
+} > "$TMP_DIR/doc_chain65.sdr"
+CHAIN65_TXT="$("$SIDRA_BIN" doc "$TMP_DIR/doc_chain65.sdr")"
+if ! printf '%s\n' "$CHAIN65_TXT" | grep -Fq "instance (Eq a) => Eq (W65 e a)" || printf '%s\n' "$CHAIN65_TXT" | grep -Fq "Eq e"; then
+    echo "FAIL [ml_cleanup_doc_chain65]: expected W65 (reverse decl order) to emit only Eq a without Eq e" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
 # Also verify single-file `sidra doc` & `sidra doc --json` on FlowBox + CapOuter + EffOuter
 cat > "$TMP_DIR/doc_single.sdr" << 'EOF'
 instance Eq (Int ->[m] Int) { def (==)(_, _) = true }
