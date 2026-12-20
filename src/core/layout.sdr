@@ -1,0 +1,1278 @@
+// Single-Source-of-Truth Target Layout, ADT Representation, and Freestanding Validation (`core.layout`)
+//
+// Strictly acyclic module shared by `core.escape`, `core.mono` (`verify` seeding),
+// `codegen.ir`, `sidra check --freestanding`, `sidra verify --freestanding`, and
+// LLVM IR code generation. All layout/representation/size queries are pure over an
+// explicit `LayoutEnv` (zero global state mutation).
+
+use std.control.{Foldable, forEach, foldl, any, all, findMap, contains, tryFoldl, tryForEach}
+use std.option.{Option, Some, None, unwrapOr}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev, listLen, listMap, listAppend}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecToList}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove, mapLen}
+use std.str.{intToStr, strJoin}
+use ast.{
+    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, freshSlotName,
+    schemeBody, typeToString, typeHasTyVar, listContainsStr, composeTypes,
+    parseCArrayLen, parseSimdShape, parseCArrayType, validateSimdArgsPartial,
+    VarDecl, eachChild
+}
+use infer.{AdtInfo, VariantInfo, applyExplicitSubst, buildPairMap}
+use core.ir.{
+    TaggedTerm, FunDef, GlobalValDef, ExternDef, CoreProgram,
+    TmLet, TmMakeCls, TmApplyDir, TmMakeData,
+    extractTypeArgs
+}
+
+// ============================================================================
+// Canonical Type Keys, Scalar Widths, and Builtin Layout Predicates
+// ============================================================================
+
+pub def inlineTyHeadName(ty: Type): String = match ty {
+    TyCon(n) -> n,
+    TyComp(b, _) -> inlineTyHeadName(b),
+    _ -> "",
+}
+
+pub def adtInstKey(ty: Type): String = match ty {
+    TyVoid -> "$V",
+    TyVar(v) -> "?" + v,
+    TyFresh(slot) -> "?" + freshSlotName(slot),
+    TyCon(n) -> n,
+    TyComp(b, a) -> "(" + adtInstKey(b) + " " + adtInstKey(a) + ")",
+    TyTuple(es) -> "{" + strJoin(listMap(es, adtInstKey), ",") + "}",
+    TyArr(_, _, _, _) -> "$Fn",
+}
+
+// Widths are target-independent for the primitive values that can be
+// stored without exposing GC pointers. Ptr and String are not scalars here.
+verified def scalarWidth(width: Int): Option Int
+    ensures res -> match res {
+        Some(bytes) -> bytes == width && (bytes == 1 || bytes == 4 || bytes == 8),
+        None -> width != 1 && width != 4 && width != 8,
+    }
+= if (width == 1 || width == 4 || width == 8) Some(width) else None
+
+def scalarNameBytes(name: String): Option Int =
+    scalarWidth(if (name == "Int32" || name == "Float32") 4
+        else if (name == "Int" || name == "Int64" || name == "Float") 8
+        else if (name == "Char" || name == "Bool" || name == "Void") 1
+        else 0)
+
+pub def scalarStorageBytes(ty: Type): Option Int = match ty {
+    TyVoid -> Some(1),
+    TyCon(name) -> scalarNameBytes(name),
+    _ -> None,
+}
+
+pub def scopeScalar(ty: Type): Bool = match scalarStorageBytes(ty) {
+    Some(_) -> true,
+    None -> false,
+}
+
+pub def layoutAlignUp(offset: Int, align: Int): Int =
+    if (align <= 1) offset
+    else {
+        let rem = offset % align;
+        if (rem == 0) offset else offset + (align - rem)
+    }
+
+pub def isBuiltinSimdCon(adtReg: Map String AdtInfo, nm: String): Bool =
+    nm == "Simd" && !mapContains(adtReg, "Simd")
+
+pub def isBuiltinCArrayCon(adtReg: Map String AdtInfo, isFreestanding: Bool, nm: String): Bool =
+    isFreestanding && nm == "CArray" && !mapContains(adtReg, "CArray")
+
+pub def isBuiltinUInt16Con(adtReg: Map String AdtInfo, isFreestanding: Bool, nm: String): Bool =
+    isFreestanding && nm == "UInt16" && !mapContains(adtReg, "UInt16")
+
+pub def isBuiltinLayoutCon(adtReg: Map String AdtInfo, isFreestanding: Bool, nm: String): Bool =
+    isBuiltinSimdCon(adtReg, nm) || isBuiltinCArrayCon(adtReg, isFreestanding, nm)
+
+def unrollTyCompRev(ty: Type, acc: List Type): (Type, List Type) = match ty {
+    TyComp(b, a) -> unrollTyCompRev(b, Cons(a, acc)),
+    _ -> (ty, acc),
+}
+
+def substTypeListLayout(ts: List Type, sub: Map String Type): List Type =
+    listMap(ts, (t: Type) -> applyExplicitSubst(t, sub))
+
+// ============================================================================
+// ADT Nominal Recursion & Inline-Cycle Analysis (Shared with `core.escape`)
+// ============================================================================
+
+def collectAdtRefsInType(adtReg: Map String AdtInfo, ty: Type, acc: List String): List String = match ty {
+    TyCon(n) -> if (mapContains(adtReg, n) && !listContainsStr(acc, n)) Cons(n, acc) else acc,
+    TyComp(b, a) -> collectAdtRefsInType(adtReg, a, collectAdtRefsInType(adtReg, b, acc)),
+    TyTuple(es) -> foldl(es, acc, (a, t) -> collectAdtRefsInType(adtReg, t, a)),
+    TyArr(_, _, ps, r) -> collectAdtRefsInType(adtReg, r, foldl(ps, acc, (a, t) -> collectAdtRefsInType(adtReg, t, a))),
+    _ -> acc,
+}
+
+def canAdtReachTarget(adtReg: Map String AdtInfo, curr: String, target: String, visited: Map String Bool): Bool =
+    match mapGet(adtReg, curr) {
+        None -> false,
+        Some(ainfo) -> {
+            let refs = foldl(ainfo.variants, Nil, (acc, vi: VariantInfo) ->
+                foldl(vi.fieldTypes, acc, (a, ft) -> collectAdtRefsInType(adtReg, ft, a))
+            );
+            any(refs, nextAdt ->
+                if (nextAdt == target) true
+                else if (!mapContains(visited, nextAdt)) {
+                    mapInsert(visited, nextAdt, true);
+                    canAdtReachTarget(adtReg, nextAdt, target, visited)
+                } else false
+            )
+        },
+    }
+
+pub def computeRecursiveAdtsList(adtReg: Map String AdtInfo, adtNames: List String): Map String Bool = {
+    let recMap: Map String Bool = mapNew();
+    forEach(adtNames, nm -> if (canAdtReachTarget(adtReg, nm, nm, mapNew())) mapInsert(recMap, nm, true));
+    recMap
+}
+
+pub def computeRecursiveAdts(adtReg: Map String AdtInfo, adtNames: Vec String): Map String Bool =
+    computeRecursiveAdtsList(adtReg, vecToList(adtNames))
+
+def isPointerContainerTypeBase(base: String): Bool =
+    base == "Cell" || base == "MutArray" || base == "ImmArray"
+    || base == "MVar" || base == "Chan" || base == "Task" || base == "Actor"
+
+def isStructurallyBoxedAdt(ainfo: AdtInfo): Bool = {
+    let nVars = listLen(ainfo.variants);
+    if (nVars == 0 || nVars > 256) true
+    else if (nVars == 1) match ainfo.variants {
+        Cons(v, Nil) -> match v.fieldTypes { Nil -> true, _ -> false },
+        _ -> true,
+    } else if (ainfo.isCStruct) true
+    else if (nVars > 4) any(ainfo.variants, (v: VariantInfo) -> match v.fieldTypes { Nil -> false, _ -> true })
+    else false
+}
+
+def paramByValKey(adtName: String, idx: Int): String =
+    adtName + ":" + intToStr(idx)
+
+def markInlineTyVarsInType(
+    adtReg: Map String AdtInfo,
+    mustBox: Map String Bool,
+    paramByVal: Map String Bool,
+    ownerAdt: String,
+    ownerParams: Map String Int,
+    ty: Type,
+    changed: Cell Bool
+): Void = match ty {
+    TyVar(v) -> match mapGet(ownerParams, v) {
+        Some(idx) -> {
+            let k = paramByValKey(ownerAdt, idx);
+            if (!mapContains(paramByVal, k)) {
+                mapInsert(paramByVal, k, true);
+                changed <- true
+            }
+        },
+        None -> (),
+    },
+    TyArr(_, _, _, _) -> (),
+    TyTuple(es) -> forEach(es, e -> markInlineTyVarsInType(adtReg, mustBox, paramByVal, ownerAdt, ownerParams, e, changed)),
+    TyComp(b, a) -> {
+        let base = inlineTyHeadName(ty);
+        if (base == "") {
+            // Higher-kinded type variable application (e.g. `f a`): conservatively treat head & arg as inline.
+            markInlineTyVarsInType(adtReg, mustBox, paramByVal, ownerAdt, ownerParams, b, changed);
+            markInlineTyVarsInType(adtReg, mustBox, paramByVal, ownerAdt, ownerParams, a, changed)
+        } else if (isPointerContainerTypeBase(base) || mapContains(mustBox, base) || !mapContains(adtReg, base)) {
+            ()
+        } else {
+            let args = extractTypeArgs(ty);
+            let idx = cell 0;
+            forEach(args, arg -> {
+                let i = @idx;
+                if (mapContains(paramByVal, paramByValKey(base, i))) {
+                    markInlineTyVarsInType(adtReg, mustBox, paramByVal, ownerAdt, ownerParams, arg, changed)
+                };
+                idx <- i + 1
+            })
+        }
+    },
+    _ -> (),
+}
+
+def computeParamByVal(
+    adtReg: Map String AdtInfo,
+    adtNames: List String,
+    mustBox: Map String Bool
+): Map String Bool = {
+    let paramByVal: Map String Bool = mapNew();
+    let paramIdxMaps: Map String (Map String Int) = mapNew();
+    forEach(adtNames, nm -> match mapGet(adtReg, nm) {
+        Some(ainfo) -> {
+            let pm: Map String Int = mapNew();
+            let i = cell 0;
+            forEach(ainfo.typeParams, tp -> {
+                let idx = @i;
+                mapInsert(pm, tp, idx);
+                i <- idx + 1
+            });
+            mapInsert(paramIdxMaps, nm, pm)
+        },
+        None -> (),
+    });
+    let changed = cell true;
+    while (@changed) {
+        changed <- false;
+        forEach(adtNames, nm ->
+            if (!mapContains(mustBox, nm)) {
+                match (mapGet(adtReg, nm), mapGet(paramIdxMaps, nm)) {
+                    (Some(ainfo), Some(pm)) ->
+                        forEach(ainfo.variants, (vi: VariantInfo) ->
+                            forEach(vi.fieldTypes, ft ->
+                                markInlineTyVarsInType(adtReg, mustBox, paramByVal, nm, pm, ft, changed)
+                            )
+                        ),
+                    _ -> (),
+                }
+            }
+        )
+    };
+    paramByVal
+}
+
+def collectInlineAdtRefsInType(
+    adtReg: Map String AdtInfo,
+    mustBox: Map String Bool,
+    paramByVal: Map String Bool,
+    ty: Type,
+    acc: List String
+): List String = match ty {
+    TyCon(n) ->
+        if (mapContains(adtReg, n) && !mapContains(mustBox, n) && !listContainsStr(acc, n)) Cons(n, acc)
+        else acc,
+    TyArr(_, _, _, _) -> acc,
+    TyTuple(es) -> foldl(es, acc, (a, t) -> collectInlineAdtRefsInType(adtReg, mustBox, paramByVal, t, a)),
+    TyComp(b, a) -> {
+        let base = inlineTyHeadName(ty);
+        if (base == "") {
+            collectInlineAdtRefsInType(adtReg, mustBox, paramByVal, a,
+                collectInlineAdtRefsInType(adtReg, mustBox, paramByVal, b, acc))
+        } else if (isPointerContainerTypeBase(base) || mapContains(mustBox, base) || !mapContains(adtReg, base)) {
+            acc
+        } else {
+            let acc1 = if (!listContainsStr(acc, base)) Cons(base, acc) else acc;
+            let args = extractTypeArgs(ty);
+            let idx = cell 0;
+            let out = cell acc1;
+            forEach(args, arg -> {
+                let i = @idx;
+                if (mapContains(paramByVal, paramByValKey(base, i))) {
+                    out <- collectInlineAdtRefsInType(adtReg, mustBox, paramByVal, arg, @out)
+                };
+                idx <- i + 1
+            });
+            @out
+        }
+    },
+    _ -> acc,
+}
+
+def buildInlineRefsMap(
+    adtReg: Map String AdtInfo,
+    adtNames: List String,
+    mustBox: Map String Bool,
+    paramByVal: Map String Bool
+): Map String (List String) = {
+    let refsMap: Map String (List String) = mapNew();
+    forEach(adtNames, nm ->
+        if (!mapContains(mustBox, nm)) {
+            match mapGet(adtReg, nm) {
+                Some(ainfo) -> {
+                    let refs = foldl(ainfo.variants, Nil, (acc, vi: VariantInfo) ->
+                        foldl(vi.fieldTypes, acc, (a, ft) -> collectInlineAdtRefsInType(adtReg, mustBox, paramByVal, ft, a))
+                    );
+                    mapInsert(refsMap, nm, refs)
+                },
+                None -> (),
+            }
+        }
+    );
+    refsMap
+}
+
+def canInlineAdtReachTarget(
+    refsMap: Map String (List String),
+    curr: String,
+    target: String,
+    visited: Map String Bool
+): Bool = match mapGet(refsMap, curr) {
+    None -> false,
+    Some(refs) ->
+        any(refs, nextAdt ->
+            if (nextAdt == target) true
+            else if (!mapContains(visited, nextAdt)) {
+                mapInsert(visited, nextAdt, true);
+                canInlineAdtReachTarget(refsMap, nextAdt, target, visited)
+            } else false
+        ),
+}
+
+// Compute ADTs that cannot be unboxed because they are structurally boxed or lie on an
+// inline by-value layout cycle. Nominal cycles broken by heap pointers (Vec/Map/Cell/
+// MutArray/ImmArray/MVar/Chan/Task/Actor, closures, or boxed ADTs like List/Expr/Term)
+// are NOT marked here, allowing small outer wrappers to unbox cleanly without infinite value layouts.
+pub def computeInlineCycleAdtsList(adtReg: Map String AdtInfo, adtNames: List String): Map String Bool = {
+    let mustBox: Map String Bool = mapNew();
+    forEach(adtNames, nm -> match mapGet(adtReg, nm) {
+        Some(ainfo) -> if (isStructurallyBoxedAdt(ainfo)) mapInsert(mustBox, nm, true),
+        None -> (),
+    });
+    // Pass 1: break inline cycles containing multi-variant recursive ADTs simultaneously (order-independent).
+    let paramByVal1 = computeParamByVal(adtReg, adtNames, mustBox);
+    let refsMap1 = buildInlineRefsMap(adtReg, adtNames, mustBox, paramByVal1);
+    let multiCycles: Vec String = vecNew();
+    forEach(adtNames, nm ->
+        if (!mapContains(mustBox, nm)) {
+            match mapGet(adtReg, nm) {
+                Some(ainfo) if (listLen(ainfo.variants) > 1) ->
+                    if (canInlineAdtReachTarget(refsMap1, nm, nm, mapNew())) {
+                        vecPush(multiCycles, nm)
+                    },
+                _ -> (),
+            }
+        }
+    );
+    let cutMulti = vecLen(multiCycles) > 0;
+    forEach(multiCycles, nm -> mapInsert(mustBox, nm, true));
+    // Pass 2: box any remaining inline value cycles (e.g. pure single-ctor mutual/direct cycles).
+    let refsMap2 = if (cutMulti) {
+        let paramByVal2 = computeParamByVal(adtReg, adtNames, mustBox);
+        buildInlineRefsMap(adtReg, adtNames, mustBox, paramByVal2)
+    } else refsMap1;
+    let remaining: Vec String = vecNew();
+    forEach(adtNames, nm ->
+        if (!mapContains(mustBox, nm) && canInlineAdtReachTarget(refsMap2, nm, nm, mapNew())) {
+            vecPush(remaining, nm)
+        }
+    );
+    forEach(remaining, nm -> mapInsert(mustBox, nm, true));
+    mustBox
+}
+
+pub def computeInlineCycleAdts(adtReg: Map String AdtInfo, adtNames: Vec String): Map String Bool =
+    computeInlineCycleAdtsList(adtReg, vecToList(adtNames))
+
+// ============================================================================
+// Pure Target Representation & Memoized Size/Alignment Engine (`LayoutEnv`)
+// ============================================================================
+
+pub data UnboxedVariantSlice {
+    uvTag: Int,
+    uvStartIdx: Int,
+    uvFieldTys: List Type,
+}
+
+pub data UnboxedAdtSpec {
+    uaHasTag: Bool,
+    uaNullNiche: Bool,
+    uaNullSentinel: Int,
+    uaNullTag: Int,
+    uaSomeTag: Int,
+    uaFlatFields: List Type,
+    // A completed unbox spec owns exactly one literal LLVM spelling.
+    // Its lifetime is the active layout memo, not the process or a CGU.
+    uaLlvmTy: Cell (Option String),
+    uaVariants: List UnboxedVariantSlice,
+}
+
+pub data LayoutOverflow {
+    LoNone,
+    LoCArray,
+    LoStruct,
+}
+
+pub def layoutOverflowError(ovf: LayoutOverflow): Option String = match ovf {
+    LoNone -> None,
+    LoCArray -> Some("CArray total size exceeds maximum supported size (1 GiB)"),
+    LoStruct -> Some("CArray/struct total size exceeds maximum supported size (1 GiB)"),
+}
+
+pub data LayoutEnv {
+    leAdtReg: Map String AdtInfo,
+    leRecAdts: Map String Bool,
+    leInlineCycleAdts: Map String Bool,
+    leHasEscape: Bool,
+    leFreestanding: Bool,
+    leIsInlineCellKey: String -> Bool,
+    leUnboxMemo: Map String (Option UnboxedAdtSpec),
+    leSizeMemo: Map String (Int, Int, LayoutOverflow),
+    leMayReachMemo: Map String Bool,
+}
+
+def noInlineCellKey(_k: String): Bool = false
+
+pub def newLayoutEnv(
+    adtReg: Map String AdtInfo,
+    recAdts: Map String Bool,
+    inlineCycleAdts: Map String Bool,
+    hasEscape: Bool,
+    isFreestanding: Bool,
+    isInlineCellKey: String -> Bool,
+    unboxMemo: Map String (Option UnboxedAdtSpec),
+    sizeMemo: Map String (Int, Int, LayoutOverflow)
+): LayoutEnv = LayoutEnv {
+    leAdtReg: adtReg,
+    leRecAdts: recAdts,
+    leInlineCycleAdts: inlineCycleAdts,
+    leHasEscape: hasEscape,
+    leFreestanding: isFreestanding,
+    leIsInlineCellKey: isInlineCellKey,
+    leUnboxMemo: unboxMemo,
+    leSizeMemo: sizeMemo,
+    leMayReachMemo: mapNew(),
+}
+
+pub def newLayoutEnvFromAdtReg(
+    adtReg: Map String AdtInfo,
+    adtNames: List String,
+    isFreestanding: Bool
+): LayoutEnv = {
+    let recAdts = computeRecursiveAdtsList(adtReg, adtNames);
+    let inlineCycleAdts = computeInlineCycleAdtsList(adtReg, adtNames);
+    newLayoutEnv(adtReg, recAdts, inlineCycleAdts, true, isFreestanding, noInlineCellKey, mapNew(), mapNew())
+}
+
+pub def newLayoutEnvFromCoreProgram(prog: CoreProgram, isFreestanding: Bool): LayoutEnv =
+    newLayoutEnv(
+        prog.coreAdtReg,
+        prog.coreEscape.escRecAdts,
+        prog.coreEscape.escInlineCycleAdts,
+        true,
+        isFreestanding,
+        noInlineCellKey,
+        mapNew(),
+        mapNew()
+    )
+
+pub def isAdtSidraTypeIn(env: LayoutEnv, ty: Type): Bool = match ty {
+    TyCon(n) ->
+        !(n == "Int" || n == "Int32" || n == "Int64"
+          || isBuiltinUInt16Con(env.leAdtReg, env.leFreestanding, n)
+          || n == "Float" || n == "Float32" || n == "Char"
+          || n == "String" || n == "Void" || n == "Bool" || n == "Ptr"
+          || n == "AtomicInt" || n == "CancelHandle" || n == "$EffCont"
+          || n == "ScopedPtr" || n == "ForeignPtr"),
+    TyComp(_, _) -> {
+        let base = inlineTyHeadName(ty);
+        !(base == "Int" || base == "Int32" || base == "Int64"
+          || isBuiltinUInt16Con(env.leAdtReg, env.leFreestanding, base)
+          || base == "Float" || base == "Float32" || base == "Char"
+          || base == "String" || base == "Void" || base == "Bool" || base == "Ptr"
+          || base == "AtomicInt" || base == "CancelHandle"
+          || base == "ScopedPtr" || base == "ForeignPtr"
+          || base == "Cell" || base == "MutArray" || base == "ImmArray" || base == "MVar"
+          || base == "Chan" || base == "Task" || base == "Actor"
+          || isBuiltinSimdCon(env.leAdtReg, base)
+          || isBuiltinCArrayCon(env.leAdtReg, env.leFreestanding, base)
+          || base == "GCHandle" || base == "CFnPtr")
+    },
+    _ -> false,
+}
+
+def isNullNicheInnerTypeIn(env: LayoutEnv, ty: Type, visiting: List String): Bool = match ty {
+    TyArr(_, _, _, _) -> true,
+    TyCon(n) ->
+        if (n == "Ptr" || n == "String" || n == "AtomicInt" || n == "CancelHandle" || n == "ForeignPtr") true
+        else if (isAdtSidraTypeIn(env, ty) && mapContains(env.leAdtReg, n))
+            match unboxedAdtSpecRec(env, ty, visiting) { None -> true, Some(_) -> false }
+        else false,
+    TyComp(_, _) -> {
+        let base = inlineTyHeadName(ty);
+        if (base == "Cell" || base == "MutArray" || base == "ImmArray" || base == "MVar"
+            || base == "Chan" || base == "Task" || base == "Actor") true
+        else if (isAdtSidraTypeIn(env, ty) && mapContains(env.leAdtReg, base))
+            match unboxedAdtSpecRec(env, ty, visiting) { None -> true, Some(_) -> false }
+        else false
+    },
+    _ -> false,
+}
+
+def tryNullNicheSingleFieldIn(
+    env: LayoutEnv,
+    emptyTag: Int,
+    someTag: Int,
+    rawFieldTypes: List Type,
+    sub: Map String Type,
+    visiting: List String
+): Option (UnboxedAdtSpec, Int) = match rawFieldTypes {
+    Cons(ft, Nil) -> match substTypeListLayout([ft], sub) {
+        Cons(innerTy, Nil) ->
+            if (typeHasTyVar(innerTy) || !isNullNicheInnerTypeIn(env, innerTy, visiting)) None
+            else {
+                let sentinel = match innerTy {
+                    TyCon("Ptr") -> 0,
+                    TyComp(TyCon("Cell"), _) -> if (env.leFreestanding) 0 else 1,
+                    _ -> 1,
+                };
+                let ptrF = [innerTy];
+                Some((UnboxedAdtSpec {
+                    uaHasTag: false,
+                    uaNullNiche: true,
+                    uaNullSentinel: sentinel,
+                    uaNullTag: emptyTag,
+                    uaSomeTag: someTag,
+                    uaLlvmTy: cell None,
+                    uaFlatFields: ptrF,
+                    uaVariants: [
+                        UnboxedVariantSlice { uvTag: emptyTag, uvStartIdx: 0, uvFieldTys: Nil },
+                        UnboxedVariantSlice { uvTag: someTag, uvStartIdx: 0, uvFieldTys: ptrF },
+                    ],
+                }, 1))
+            },
+        _ -> None,
+    },
+    _ -> None,
+}
+
+def buildNullNicheSpecIn(
+    env: LayoutEnv,
+    ainfo: AdtInfo,
+    typeArgs: List Type,
+    visiting: List String
+): Option (UnboxedAdtSpec, Int) =
+    if (ainfo.isCStruct) None
+    else match ainfo.variants {
+        Cons(v0, Cons(v1, Nil)) -> {
+            let sub = buildPairMap(ainfo.typeParams, typeArgs);
+            if (match v0.fieldTypes { Nil -> true, _ -> false })
+                tryNullNicheSingleFieldIn(env, v0.tag, v1.tag, v1.fieldTypes, sub, visiting)
+            else if (match v1.fieldTypes { Nil -> true, _ -> false })
+                tryNullNicheSingleFieldIn(env, v1.tag, v0.tag, v0.fieldTypes, sub, visiting)
+            else None
+        },
+        _ -> None,
+    }
+
+def buildMultiVariantUnboxSpecIn(
+    env: LayoutEnv,
+    ainfo: AdtInfo,
+    typeArgs: List Type,
+    visiting: List String
+): Option (UnboxedAdtSpec, Int) =
+    match buildNullNicheSpecIn(env, ainfo, typeArgs, visiting) {
+        Some(niche) -> Some(niche),
+        None -> {
+            let nVars = listLen(ainfo.variants);
+            if (ainfo.isCStruct || nVars < 2 || nVars > 256) None
+            else {
+                let sub = buildPairMap(ainfo.typeParams, typeArgs);
+                let step = (acc: (Int, Int, List Type, List UnboxedVariantSlice), vi: VariantInfo) -> {
+                    let (nextIdx, payloadVars, flatRev, slicesRev) = acc;
+                    let instFts = substTypeListLayout(vi.fieldTypes, sub);
+                    if (any(instFts, typeHasTyVar)) Err(())
+                    else {
+                        let cnt = listLen(instFts);
+                        let flatRev2 = listAppend(listRev(instFts), flatRev);
+                        let slice = UnboxedVariantSlice { uvTag: vi.tag, uvStartIdx: nextIdx, uvFieldTys: instFts };
+                        Ok((nextIdx + cnt, payloadVars + (if (cnt > 0) 1 else 0), flatRev2, Cons(slice, slicesRev)))
+                    }
+                };
+                match tryFoldl(ainfo.variants, (1, 0, [TyCon("Int32")], Nil), step) {
+                    Ok((_, pv, flatRev, slicesRev)) if (pv == 0 || nVars <= 4) ->
+                        Some((UnboxedAdtSpec {
+                            uaHasTag: true,
+                            uaNullNiche: false,
+                            uaNullSentinel: 0,
+                            uaNullTag: 0,
+                            uaSomeTag: 0,
+                            uaLlvmTy: cell None,
+                            uaFlatFields: listRev(flatRev),
+                            uaVariants: listRev(slicesRev),
+                        }, pv)),
+                    _ -> None,
+                }
+            }
+        },
+    }
+
+// Transparent value-type unboxing for small, non-recursive ADTs:
+// - Single-constructor structs (`<= 64B` on LP64, `<= 16B` if nominally recursive, or `@repr(C)`): `{ f0, f1, ... }`.
+// - Multi-constructor sums (`2..4` variants, or pure enums up to 256 variants; `<= 48B` for 1-payload sums
+//   such as `Option a`, `<= 32B` for 2+ payload sums such as `Result a e`, `<= 16B` if nominally recursive).
+def unboxedAdtSpecRec(env: LayoutEnv, ty: Type, visiting: List String): Option UnboxedAdtSpec =
+    if (!env.leHasEscape || !isAdtSidraTypeIn(env, ty)) None
+    else {
+        let key = adtInstKey(ty);
+        let memo = env.leUnboxMemo;
+        match mapGet(memo, key) {
+            Some(cached) -> cached,
+            None if (contains(visiting, key)) -> {
+                mapInsert(memo, key, None);
+                None
+            },
+            None -> {
+                let (adtName, typeArgs) = match ty {
+                    TyCon(n) -> (n, Nil),
+                    TyComp(_, _) -> (inlineTyHeadName(ty), extractTypeArgs(ty)),
+                    _ -> ("", Nil),
+                };
+                let inlineCellBlocked =
+                    !typeHasTyVar(ty) && (env.leIsInlineCellKey)(key);
+                let res =
+                    if (strLen(adtName) == 0 || mapContains(env.leInlineCycleAdts, adtName) || inlineCellBlocked) None
+                    else match mapGet(env.leAdtReg, adtName) {
+                        None -> None,
+                        Some(ainfo) -> match ainfo.variants {
+                            Cons(vinfo, Nil) -> match vinfo.fieldTypes {
+                                Nil -> None,
+                                _ -> {
+                                    let sub = buildPairMap(ainfo.typeParams, typeArgs);
+                                    let concreteFields = substTypeListLayout(vinfo.fieldTypes, sub);
+                                    if (any(concreteFields, typeHasTyVar)) None
+                                    else {
+                                        let nextVis = Cons(key, visiting);
+                                        let (sz64, _, _) = structSizeAndAlignRec(env, concreteFields, 8, nextVis);
+                                        let maxStructBytes = if (mapContains(env.leRecAdts, adtName)) 16 else 64;
+                                        if (ainfo.isCStruct || (sz64 > 0 && sz64 <= maxStructBytes))
+                                            Some(UnboxedAdtSpec {
+                                                uaHasTag: false,
+                                                uaNullNiche: false,
+                                                uaNullSentinel: 0,
+                                                uaNullTag: 0,
+                                                uaSomeTag: 0,
+                                                uaLlvmTy: cell None,
+                                                uaFlatFields: concreteFields,
+                                                uaVariants: [UnboxedVariantSlice {
+                                                    uvTag: vinfo.tag,
+                                                    uvStartIdx: 0,
+                                                    uvFieldTys: concreteFields,
+                                                }],
+                                            })
+                                        else None
+                                    }
+                                },
+                            },
+                            _ -> {
+                                let nextVis = Cons(key, visiting);
+                                match buildMultiVariantUnboxSpecIn(env, ainfo, typeArgs, nextVis) {
+                                    None -> None,
+                                    Some((spec, pv)) -> {
+                                        let (sz64, _, _) = structSizeAndAlignRec(env, spec.uaFlatFields, 8, nextVis);
+                                        let maxBytes =
+                                            if (mapContains(env.leRecAdts, adtName)) 16
+                                            else if (pv == 1) 48 else 32;
+                                        if (sz64 > 0 && sz64 <= maxBytes) Some(spec) else None
+                                    },
+                                }
+                            },
+                        },
+                    };
+                match mapGet(memo, key) {
+                    Some(boxed) -> boxed,
+                    None -> { mapInsert(memo, key, res); res },
+                }
+            },
+        }
+    }
+
+pub def unboxedAdtSpecIn(env: LayoutEnv, ty: Type): Option UnboxedAdtSpec =
+    unboxedAdtSpecRec(env, ty, Nil)
+
+pub def unboxedAdtFieldsIn(env: LayoutEnv, ty: Type): Option (List Type) =
+    match unboxedAdtSpecRec(env, ty, Nil) {
+        Some(spec) -> Some(spec.uaFlatFields),
+        None -> None,
+    }
+
+def mergeOverflow(a: LayoutOverflow, b: LayoutOverflow): LayoutOverflow = match a {
+    LoNone -> b,
+    _ -> a,
+}
+
+// Memoized target `(byteSize, abiAlign, overflow)` calculation.
+// Shared DAG sub-records and tuples are computed once per `(ptrSize, concreteType)` key
+// so deep diamond records (e.g. `D0..D18` or `@repr(C)` diamonds) remain strictly O(|V|).
+def typeSizeAndAlignRec(env: LayoutEnv, ty: Type, ptrSize: Int, visiting: List String): (Int, Int, LayoutOverflow) = match ty {
+    TyVoid -> (1, 1, LoNone),
+    TyVar(_) -> (8, 8, LoNone),
+    TyFresh(_) -> (8, 8, LoNone),
+    TyArr(_, _, _, _) -> (ptrSize, ptrSize, LoNone),
+    TyCon(n) ->
+        if (isBuiltinUInt16Con(env.leAdtReg, env.leFreestanding, n)) (2, 2, LoNone)
+        else match scalarStorageBytes(ty) {
+            Some(width) -> (width, width, LoNone),
+            None ->
+                if (!isAdtSidraTypeIn(env, ty)) (ptrSize, ptrSize, LoNone)
+                else {
+                    let adtKey = adtInstKey(ty);
+                    let sizeKey = intToStr(ptrSize) + ":" + adtKey;
+                    let canUseMemo = !contains(visiting, adtKey);
+                    match (if (canUseMemo) mapGet(env.leSizeMemo, sizeKey) else None) {
+                        Some(cached) -> cached,
+                        None -> {
+                            let res = match unboxedAdtSpecRec(env, ty, visiting) {
+                                Some(spec) -> structSizeAndAlignRec(env, spec.uaFlatFields, ptrSize, Cons(adtKey, visiting)),
+                                None -> (ptrSize, ptrSize, LoNone),
+                            };
+                            if (canUseMemo) mapInsert(env.leSizeMemo, sizeKey, res);
+                            res
+                        },
+                    }
+                },
+        },
+    TyComp(_, _) -> {
+        let base = inlineTyHeadName(ty);
+        if (base == "GCHandle") (8, 8, LoNone)
+        else if (base == "CFnPtr") (ptrSize, ptrSize, LoNone)
+        else if (isBuiltinCArrayCon(env.leAdtReg, env.leFreestanding, base)) {
+            match parseCArrayType(ty) {
+                Some((elemTy, cnt)) -> {
+                    let sizeKey = intToStr(ptrSize) + ":" + adtInstKey(ty);
+                    let canUseMemo = !typeHasTyVar(ty);
+                    match (if (canUseMemo) mapGet(env.leSizeMemo, sizeKey) else None) {
+                        Some(cached) -> cached,
+                        None -> {
+                            let (esz, eal, eovf) = typeSizeAndAlignRec(env, elemTy, ptrSize, visiting);
+                            let stride = layoutAlignUp(esz, eal);
+                            let res =
+                                if (stride < 0 || stride > 1073741824 / cnt) (1073741824, eal, LoCArray)
+                                else match eovf {
+                                    LoNone -> (stride * cnt, eal, LoNone),
+                                    _ -> (1073741824, eal, eovf),
+                                };
+                            if (canUseMemo) mapInsert(env.leSizeMemo, sizeKey, res);
+                            res
+                        },
+                    }
+                },
+                None -> (ptrSize, ptrSize, LoNone),
+            }
+        } else if (isBuiltinSimdCon(env.leAdtReg, base)) {
+            match parseSimdShape(ty) {
+                Some(sh) -> (sh.ssTotalBytes, ptrSize, LoNone),
+                None -> (ptrSize, ptrSize, LoNone),
+            }
+        } else if (!isAdtSidraTypeIn(env, ty)) {
+            (ptrSize, ptrSize, LoNone)
+        } else {
+            let adtKey = adtInstKey(ty);
+            let sizeKey = intToStr(ptrSize) + ":" + adtKey;
+            let canUseMemo = !typeHasTyVar(ty) && !contains(visiting, adtKey);
+            match (if (canUseMemo) mapGet(env.leSizeMemo, sizeKey) else None) {
+                Some(cached) -> cached,
+                None -> {
+                    let res = match unboxedAdtSpecRec(env, ty, visiting) {
+                        Some(spec) -> structSizeAndAlignRec(env, spec.uaFlatFields, ptrSize, Cons(adtKey, visiting)),
+                        None -> (ptrSize, ptrSize, LoNone),
+                    };
+                    if (canUseMemo) mapInsert(env.leSizeMemo, sizeKey, res);
+                    res
+                },
+            }
+        }
+    },
+    TyTuple(elems) -> {
+        let sizeKey = intToStr(ptrSize) + ":" + adtInstKey(ty);
+        let canUseMemo = !typeHasTyVar(ty);
+        match (if (canUseMemo) mapGet(env.leSizeMemo, sizeKey) else None) {
+            Some(cached) -> cached,
+            None -> {
+                let res = structSizeAndAlignRec(env, elems, ptrSize, visiting);
+                if (canUseMemo) mapInsert(env.leSizeMemo, sizeKey, res);
+                res
+            },
+        }
+    },
+}
+
+def structSizeAndAlignRec(env: LayoutEnv, elems: List Type, ptrSize: Int, visiting: List String): (Int, Int, LayoutOverflow) = match elems {
+    Nil -> (0, 1, LoNone),
+    _ -> {
+        let off = cell 0;
+        let maxAl = cell 1;
+        let ovf: Cell LayoutOverflow = cell LoNone;
+        forEach(elems, el -> {
+            let (sz, al, elOvf) = typeSizeAndAlignRec(env, el, ptrSize, visiting);
+            ovf <- mergeOverflow(@ovf, elOvf);
+            let aligned = layoutAlignUp(@off, al);
+            if (env.leFreestanding && (aligned < 0 || sz < 0 || aligned > 1073741824 - sz)) {
+                ovf <- mergeOverflow(@ovf, LoStruct);
+                off <- 1073741824
+            } else {
+                off <- aligned + sz
+            };
+            if (al > @maxAl) maxAl <- al
+        });
+        let finalAl = @maxAl;
+        let finalSz = layoutAlignUp(@off, finalAl);
+        if (env.leFreestanding && (match @ovf { LoNone -> false, _ -> true } || finalSz < 0 || finalSz > 1073741824)) {
+            (1073741824, finalAl, mergeOverflow(@ovf, LoStruct))
+        } else (finalSz, finalAl, LoNone)
+    },
+}
+
+pub def typeSizeAndAlignIn(env: LayoutEnv, ty: Type, ptrSize: Int): (Int, Int, LayoutOverflow) =
+    typeSizeAndAlignRec(env, ty, ptrSize, Nil)
+
+pub def structSizeAndAlignIn(env: LayoutEnv, elems: List Type, ptrSize: Int): (Int, Int, LayoutOverflow) =
+    structSizeAndAlignRec(env, elems, ptrSize, Nil)
+
+// ============================================================================
+// Memoized Abstract Layout Reachability (Handles HKT Partial Application)
+// ============================================================================
+
+// Canonical kind-* witness for any concrete saturated type that cannot reach
+// a built-in layout constructor (`Simd`, or `CArray` in freestanding mode).
+// Preserves unsaturated higher-kinded constructor arguments (e.g. `Option`,
+// `Apply`, `Apply Option`, `Pack`) so non-regular HKT ADTs such as
+// `Ribbon Option Int` and `Ribbon Apply Int` (`End(h Option a)`) close in O(1)
+// while `Ribbon Pack Int`, `Ribbon Apply Int` (`End(h Pack a)`), and
+// `Ribbon PackConst Int` are accurately detected as layout-reaching.
+def kCleanStarTy(): Type = TyCon("$layout_star")
+
+def tyConArityIn(env: LayoutEnv, nm: String): Int =
+    if (isBuiltinSimdCon(env.leAdtReg, nm) || isBuiltinCArrayCon(env.leAdtReg, env.leFreestanding, nm)) 2
+    else match mapGet(env.leAdtReg, nm) {
+        Some(ai) -> listLen(ai.typeParams),
+        None ->
+            if (nm == "Cell" || nm == "MutArray" || nm == "ImmArray" || nm == "MVar"
+                || nm == "Chan" || nm == "Task" || nm == "Actor" || nm == "GCHandle" || nm == "CFnPtr") 1
+            else 0,
+    }
+
+// Returns `(abstractedTy, reachesLayout, dependedOnActiveStack)`.
+def abstractLayoutTyRec(
+    env: LayoutEnv,
+    ty: Type,
+    inStack: List String,
+    depth: Int,
+    budget: Cell Int
+): (Type, Bool, Bool) =
+    if (@budget <= 0) (ty, true, false)
+    else match ty {
+        TyVoid -> (kCleanStarTy(), false, false),
+        TyVar(_) -> (ty, false, false),
+        TyFresh(_) -> (ty, false, false),
+        TyTuple(es) -> abstractLayoutTyListCheck(env, es, inStack, depth, budget),
+        TyArr(_, _, ps, r) -> {
+            let (_, pr, pc) = abstractLayoutTyListCheck(env, ps, inStack, depth, budget);
+            if (pr) (ty, true, false)
+            else {
+                let (_, rr, rc) = abstractLayoutTyRec(env, r, inStack, depth, budget);
+                if (rr) (ty, true, false) else (kCleanStarTy(), false, pc || rc)
+            }
+        },
+        _ -> {
+            let (head, args) = unrollTyCompRev(ty, Nil);
+            match head {
+                TyVar(_) ->
+                    match args {
+                        Nil -> (head, false, false),
+                        Cons(_, _) -> (ty, true, false),
+                    },
+                TyFresh(_) ->
+                    match args {
+                        Nil -> (head, false, false),
+                        Cons(_, _) -> (ty, true, false),
+                    },
+                TyCon(nm) ->
+                    if (nm == "$layout_star") (kCleanStarTy(), false, false)
+                    else if (isBuiltinLayoutCon(env.leAdtReg, env.leFreestanding, nm)) (ty, true, false)
+                    else {
+                        let absArgsRev: Cell (List Type) = cell Nil;
+                        let hitLayout = cell false;
+                        let hitCycle = cell false;
+                        forEach(args, arg ->
+                            if (!@hitLayout) {
+                                let (aAbs, aReach, aCyc) = abstractLayoutTyRec(env, arg, inStack, depth, budget);
+                                if (aReach) hitLayout <- true
+                                else {
+                                    if (aCyc) hitCycle <- true;
+                                    absArgsRev <- Cons(aAbs, @absArgsRev)
+                                }
+                            }
+                        );
+                        if (@hitLayout) (ty, true, false)
+                        else {
+                            let absArgs = listRev(@absArgsRev);
+                            let arity = tyConArityIn(env, nm);
+                            let nArgs = listLen(absArgs);
+                            if (nArgs < arity) {
+                                (composeTypes(Cons(TyCon(nm), absArgs)), false, @hitCycle)
+                            } else match mapGet(env.leAdtReg, nm) {
+                                None -> (kCleanStarTy(), false, @hitCycle),
+                                Some(ai) -> {
+                                    let absTy = composeTypes(Cons(TyCon(nm), absArgs));
+                                    let key = adtInstKey(absTy);
+                                    let hasVar = any(absArgs, typeHasTyVar);
+                                    match (if (!hasVar) mapGet(env.leMayReachMemo, key) else None) {
+                                        Some(true) -> (absTy, true, false),
+                                        Some(false) -> (kCleanStarTy(), false, @hitCycle),
+                                        None ->
+                                            if (contains(inStack, key)) (kCleanStarTy(), false, true)
+                                            else {
+                                                let rem = @budget;
+                                                if (rem <= 0) (absTy, true, false)
+                                                else {
+                                                    budget <- rem - 1;
+                                                    let nextStack = Cons(key, inStack);
+                                                    let sub = buildPairMap(ai.typeParams, absArgs);
+                                                    let fieldReach = cell false;
+                                                    let fieldCycle = cell @hitCycle;
+                                                    forEach(ai.variants, (vi: VariantInfo) ->
+                                                        if (!@fieldReach) {
+                                                            forEach(substTypeListLayout(vi.fieldTypes, sub), ft ->
+                                                                if (!@fieldReach) {
+                                                                    let (_, fr, fc) = abstractLayoutTyRec(env, ft, nextStack, depth + 1, budget);
+                                                                    if (fr) fieldReach <- true
+                                                                    else if (fc) fieldCycle <- true
+                                                                }
+                                                            )
+                                                        }
+                                                    );
+                                                    if (@fieldReach) {
+                                                        if (!hasVar) mapInsert(env.leMayReachMemo, key, true);
+                                                        (absTy, true, false)
+                                                    } else {
+                                                        let cyc = @fieldCycle;
+                                                        if (!hasVar && (!cyc || depth == 0)) {
+                                                            mapInsert(env.leMayReachMemo, key, false)
+                                                        };
+                                                        (kCleanStarTy(), false, cyc)
+                                                    }
+                                                }
+                                            },
+                                    }
+                                },
+                            }
+                        }
+                    },
+                _ -> (kCleanStarTy(), false, false),
+            }
+        },
+    }
+
+def abstractLayoutTyListCheck(
+    env: LayoutEnv,
+    ts: List Type,
+    inStack: List String,
+    depth: Int,
+    budget: Cell Int
+): (Type, Bool, Bool) = {
+    let hitLayout = cell false;
+    let hitCycle = cell false;
+    forEach(ts, t ->
+        if (!@hitLayout) {
+            let (_, r, c) = abstractLayoutTyRec(env, t, inStack, depth, budget);
+            if (r) hitLayout <- true
+            else if (c) hitCycle <- true
+        }
+    );
+    if (@hitLayout) (kCleanStarTy(), true, false)
+    else (kCleanStarTy(), false, @hitCycle)
+}
+
+pub def mayReachLayoutIn(env: LayoutEnv, ty: Type): Bool = {
+    let (_, reaches, _) = abstractLayoutTyRec(env, ty, Nil, 0, cell 512);
+    reaches
+}
+
+// ============================================================================
+// Unified Concrete Type & CoreProgram Layout Validation
+// ============================================================================
+
+def kMaxActiveAdtDepth(): Int = 64
+def kMaxTotalLayoutWork(): Int = 65536
+
+pub data LayoutValidateState {
+    lvsValidated: Map String Bool,
+    lvsInStack: Map String Bool,
+    lvsActiveAdtCount: Map String Int,
+    lvsTotalWork: Cell Int,
+}
+
+pub def newLayoutValidateState(): LayoutValidateState = LayoutValidateState {
+    lvsValidated: mapNew(),
+    lvsInStack: mapNew(),
+    lvsActiveAdtCount: mapNew(),
+    lvsTotalWork: cell 0,
+}
+
+def checkSizeOverflowResult(ovf: LayoutOverflow): Result Void String = match layoutOverflowError(ovf) {
+    None -> Ok(()),
+    Some(msg) -> Err(msg),
+}
+
+// Returns `Ok(dependedOnActiveStack)` or `Err(diagnostic)`.
+def validateTypeLayoutRec(
+    env: LayoutEnv,
+    st: LayoutValidateState,
+    ty: Type,
+    ptrSize: Int,
+    checkPartial: Bool
+): Result Bool String = match ty {
+    TyVoid -> Ok(false),
+    TyVar(_) -> Ok(false),
+    TyFresh(_) -> Ok(false),
+    TyComp(TyComp(TyCon("Simd"), laneTy), elemTy) if (isBuiltinSimdCon(env.leAdtReg, "Simd")) ->
+        match validateSimdArgsPartial(laneTy, elemTy) {
+            Err(reason) -> Err("Invalid SIMD vector type '" + typeToString(ty) + "': " + reason),
+            Ok(()) -> {
+                let c1 = validateTypeLayoutRec(env, st, laneTy, ptrSize, checkPartial)?;
+                let c2 = validateTypeLayoutRec(env, st, elemTy, ptrSize, checkPartial)?;
+                Ok(c1 || c2)
+            },
+        },
+    TyComp(TyComp(TyCon("CArray"), lenTy), elemTy) if (isBuiltinCArrayCon(env.leAdtReg, env.leFreestanding, "CArray")) -> {
+        let lenOk =
+            if (typeHasTyVar(lenTy)) true
+            else match lenTy {
+                TyCon(ln) -> match parseCArrayLen(ln) { Some(_) -> true, None -> false },
+                _ -> false,
+            };
+        if (!lenOk) {
+            Err(
+                "Invalid CArray length marker '" + typeToString(lenTy)
+                + "': expected positive decimal N<1..65536> (e.g. N16, N256)"
+            )
+        } else {
+            // Validate element type BEFORE sizing so non-regular recursion or invalid inner markers
+            // always hit the unified recursion/marker guard first.
+            let cElem = validateTypeLayoutRec(env, st, elemTy, ptrSize, checkPartial)?;
+            if (!typeHasTyVar(ty)) {
+                let (_, _, ovf) = typeSizeAndAlignIn(env, ty, ptrSize);
+                checkSizeOverflowResult(ovf)?
+            };
+            Ok(cElem)
+        }
+    },
+    TyTuple(es) -> {
+        let cyc = cell false;
+        tryForEach(es, e -> {
+            let ce = validateTypeLayoutRec(env, st, e, ptrSize, checkPartial)?;
+            if (ce) cyc <- true;
+            Ok(())
+        })?;
+        if (env.leFreestanding && !typeHasTyVar(ty)) {
+            let (_, _, ovf) = typeSizeAndAlignIn(env, ty, ptrSize);
+            checkSizeOverflowResult(ovf)?
+        };
+        Ok(@cyc)
+    },
+    TyArr(_, _, ps, r) -> {
+        let cyc = cell false;
+        tryForEach(ps, p -> {
+            let cp = validateTypeLayoutRec(env, st, p, ptrSize, checkPartial)?;
+            if (cp) cyc <- true;
+            Ok(())
+        })?;
+        let cr = validateTypeLayoutRec(env, st, r, ptrSize, checkPartial)?;
+        Ok(@cyc || cr)
+    },
+    _ -> {
+        let (head, args) = unrollTyCompRev(ty, Nil);
+        let argCyc = cell false;
+        tryForEach(args, arg -> {
+            let ca = validateTypeLayoutRec(env, st, arg, ptrSize, checkPartial)?;
+            if (ca) argCyc <- true;
+            Ok(())
+        })?;
+        match head {
+            TyCon(adtName) -> match mapGet(env.leAdtReg, adtName) {
+                None -> Ok(@argCyc),
+                Some(ai) ->
+                    // Skip unsaturated bare type constructor heads (e.g. `Pack` inside `Apply Pack n`)
+                    // so they never consume recursion budget.
+                    if (listLen(args) != listLen(ai.typeParams)) Ok(@argCyc)
+                    else if (!typeHasTyVar(ty)) {
+                        let key = adtInstKey(ty);
+                        if (mapContains(st.lvsValidated, key)) Ok(@argCyc)
+                        else if (mapContains(st.lvsInStack, key)) Ok(true)
+                        else if (!mayReachLayoutIn(env, ty)) {
+                            if (env.leFreestanding) {
+                                let (_, _, ovf) = typeSizeAndAlignIn(env, ty, ptrSize);
+                                checkSizeOverflowResult(ovf)?
+                            };
+                            if (!@argCyc || mapLen(st.lvsInStack) == 0) {
+                                mapInsert(st.lvsValidated, key, true)
+                            };
+                            Ok(@argCyc)
+                        } else {
+                            // Enforce path-scoped recursion limit & work budget BEFORE expanding or sizing.
+                            let activeCnt = unwrapOr(mapGet(st.lvsActiveAdtCount, adtName), 0);
+                            if (activeCnt >= kMaxActiveAdtDepth()) {
+                                Err("Freestanding layout validation exceeded concrete expansion limit for recursive type '" + typeToString(ty) + "'")
+                            } else {
+                                let work = @st.lvsTotalWork;
+                                if (work >= kMaxTotalLayoutWork()) {
+                                    Err("Freestanding layout validation exceeded concrete expansion budget at '" + typeToString(ty) + "'")
+                                } else {
+                                    st.lvsTotalWork <- work + 1;
+                                    mapInsert(st.lvsInStack, key, true);
+                                    mapInsert(st.lvsActiveAdtCount, adtName, activeCnt + 1);
+                                    let sub = buildPairMap(ai.typeParams, args);
+                                    let subCyc = cell @argCyc;
+                                    let fieldRes = tryForEach(ai.variants, (vi: VariantInfo) ->
+                                        tryForEach(substTypeListLayout(vi.fieldTypes, sub), ft -> {
+                                            let cf = validateTypeLayoutRec(env, st, ft, ptrSize, checkPartial)?;
+                                            if (cf) subCyc <- true;
+                                            Ok(())
+                                        })
+                                    );
+                                    let _ = mapRemove(st.lvsInStack, key);
+                                    if (activeCnt == 0) {
+                                        let _ = mapRemove(st.lvsActiveAdtCount, adtName);
+                                        ()
+                                    } else {
+                                        mapInsert(st.lvsActiveAdtCount, adtName, activeCnt)
+                                    };
+                                    fieldRes?;
+                                    if (env.leFreestanding) {
+                                        let (_, _, ovf) = typeSizeAndAlignIn(env, ty, ptrSize);
+                                        checkSizeOverflowResult(ovf)?;
+                                        match unboxedAdtSpecIn(env, ty) {
+                                            Some(_) -> (),
+                                            None -> {
+                                                let hasTag = listLen(ai.variants) > 1;
+                                                tryForEach(ai.variants, (vi: VariantInfo) -> {
+                                                    let instFts = substTypeListLayout(vi.fieldTypes, sub);
+                                                    let checkFts = if (hasTag) Cons(TyCon("Int32"), instFts) else instFts;
+                                                    let (_, _, vovf) = structSizeAndAlignIn(env, checkFts, ptrSize);
+                                                    checkSizeOverflowResult(vovf)
+                                                })?
+                                            },
+                                        }
+                                    };
+                                    let dependedOnStack = @subCyc;
+                                    if (!dependedOnStack || mapLen(st.lvsInStack) == 0) {
+                                        mapInsert(st.lvsValidated, key, true)
+                                    };
+                                    Ok(dependedOnStack)
+                                }
+                            }
+                        }
+                    } else if (checkPartial && mayReachLayoutIn(env, ty)) {
+                        // Partial-substitution check (for `verify` seeding incremental pruning):
+                        // expand non-recursive / bounded partial instantiations so invalid concrete
+                        // inner markers (e.g. `BadWrap Int b` -> `Simd Int b`) are rejected early.
+                        let activeCnt = unwrapOr(mapGet(st.lvsActiveAdtCount, adtName), 0);
+                        if (activeCnt >= 8) Ok(true)
+                        else {
+                            mapInsert(st.lvsActiveAdtCount, adtName, activeCnt + 1);
+                            let sub = buildPairMap(ai.typeParams, args);
+                            let subCyc = cell @argCyc;
+                            let fieldRes = tryForEach(ai.variants, (vi: VariantInfo) ->
+                                tryForEach(substTypeListLayout(vi.fieldTypes, sub), ft -> {
+                                    let cf = validateTypeLayoutRec(env, st, ft, ptrSize, true)?;
+                                    if (cf) subCyc <- true;
+                                    Ok(())
+                                })
+                            );
+                            if (activeCnt == 0) {
+                                let _ = mapRemove(st.lvsActiveAdtCount, adtName);
+                                ()
+                            } else {
+                                mapInsert(st.lvsActiveAdtCount, adtName, activeCnt)
+                            };
+                            fieldRes?;
+                            Ok(@subCyc)
+                        }
+                    } else Ok(@argCyc),
+            },
+            _ -> Ok(@argCyc),
+        }
+    },
+}
+
+pub def validateTypeLayoutIn(
+    env: LayoutEnv,
+    st: LayoutValidateState,
+    ty: Type,
+    ptrSize: Int,
+    checkPartial: Bool
+): Result Void String = {
+    let _ = validateTypeLayoutRec(env, st, ty, ptrSize, checkPartial)?;
+    Ok(())
+}
+
+def checkTypeLayoutCollecting(
+    env: LayoutEnv,
+    st: LayoutValidateState,
+    ty: Type,
+    ptrSize: Int,
+    seenErrs: Map String Bool,
+    errsRev: Cell (List String)
+): Void = match validateTypeLayoutIn(env, st, ty, ptrSize, false) {
+    Ok(()) -> (),
+    Err(msg) ->
+        if (!mapContains(seenErrs, msg)) {
+            mapInsert(seenErrs, msg, true);
+            errsRev <- Cons(msg, @errsRev)
+        },
+}
+
+def checkTermLayoutsCollecting(
+    env: LayoutEnv,
+    st: LayoutValidateState,
+    tm: TaggedTerm,
+    ptrSize: Int,
+    seenErrs: Map String Bool,
+    errsRev: Cell (List String)
+): Void = {
+    checkTypeLayoutCollecting(env, st, schemeBody(tm.tscm), ptrSize, seenErrs, errsRev);
+    match tm.tnode {
+        TmLet(vd, _, _) -> checkTypeLayoutCollecting(env, st, schemeBody(vd.vscm), ptrSize, seenErrs, errsRev),
+        TmMakeCls(vd, _, _) -> checkTypeLayoutCollecting(env, st, schemeBody(vd.vscm), ptrSize, seenErrs, errsRev),
+        TmApplyDir(vd, _) -> checkTypeLayoutCollecting(env, st, schemeBody(vd.vscm), ptrSize, seenErrs, errsRev),
+        TmMakeData(_, _, _, targs, ftys) -> {
+            forEach(targs, t -> checkTypeLayoutCollecting(env, st, t, ptrSize, seenErrs, errsRev));
+            forEach(ftys, t -> checkTypeLayoutCollecting(env, st, t, ptrSize, seenErrs, errsRev))
+        },
+        _ -> (),
+    };
+    eachChild(tm, child -> checkTermLayoutsCollecting(env, st, child, ptrSize, seenErrs, errsRev))
+}
+
+// Validate all concrete layouts in a monomorphized `CoreProgram` using the supplied `LayoutEnv`.
+// Shared by `sidra check --freestanding`, `sidra verify --freestanding`, and LLVM codegen.
+pub def checkCoreProgramLayoutsCollectErrors(
+    env: LayoutEnv,
+    prog: CoreProgram,
+    ptrSize: Int
+): List String = {
+    let st = newLayoutValidateState();
+    let seenErrs: Map String Bool = mapNew();
+    let errsRev: Cell (List String) = cell Nil;
+    forEach(prog.coreAliasTys, ty -> checkTypeLayoutCollecting(env, st, ty, ptrSize, seenErrs, errsRev));
+    forEach(prog.coreAdtNames, adtName ->
+        forEach(mapGet(prog.coreAdtReg, adtName), (ai: AdtInfo) ->
+            if (listLen(ai.typeParams) == 0) {
+                checkTypeLayoutCollecting(env, st, TyCon(adtName), ptrSize, seenErrs, errsRev)
+            }
+        )
+    );
+    forEach(prog.coreExternNames, en ->
+        forEach(mapGet(prog.coreExterns, en), (ex: ExternDef) ->
+            checkTypeLayoutCollecting(env, st, ex.extTy, ptrSize, seenErrs, errsRev)
+        )
+    );
+    forEach(prog.coreGlobals, (g: GlobalValDef) -> {
+        checkTypeLayoutCollecting(env, st, g.gvTy, ptrSize, seenErrs, errsRev);
+        checkTermLayoutsCollecting(env, st, g.gvInit, ptrSize, seenErrs, errsRev)
+    });
+    forEach(prog.coreFnNames, fnNm ->
+        forEach(mapGet(prog.coreFns, fnNm), (fd: FunDef) -> {
+            checkTypeLayoutCollecting(env, st, schemeBody(fd.fnScm), ptrSize, seenErrs, errsRev);
+            forEach(fd.fnParams, (vd: VarDecl) -> checkTypeLayoutCollecting(env, st, schemeBody(vd.vscm), ptrSize, seenErrs, errsRev));
+            forEach(fd.fnFvs, (vd: VarDecl) -> checkTypeLayoutCollecting(env, st, schemeBody(vd.vscm), ptrSize, seenErrs, errsRev));
+            checkTermLayoutsCollecting(env, st, fd.fnBody, ptrSize, seenErrs, errsRev)
+        })
+    );
+    listRev(@errsRev)
+}
+
+pub def validateFreestandingCoreProgramLayouts(prog: CoreProgram, ptrSize: Int): Result Void String = {
+    let env = newLayoutEnvFromCoreProgram(prog, true);
+    match checkCoreProgramLayoutsCollectErrors(env, prog, ptrSize) {
+        Nil -> Ok(()),
+        errs -> Err("freestanding check failed:\n  " + strJoin(errs, "\n  ")),
+    }
+}

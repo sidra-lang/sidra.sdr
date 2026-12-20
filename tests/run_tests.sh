@@ -37899,5 +37899,9 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/core_try_purity_resume.sh
 PASS=$((PASS + 1))
 
+# 152. Single-source-of-truth `core.layout` engine & freestanding layout validation invariants
+"$PYTHON" tests/test_freestanding_layout_ssot.py "$SIDRA_BIN"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
