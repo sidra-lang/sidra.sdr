@@ -605,16 +605,20 @@ def main(): Void = {
 }
 EOF
 "$ABS_SIDRA_BIN" -O2 --no-cache -e -o "$TMP_DIR/ext_clash/probe.ll" "$TMP_DIR/ext_clash/probe.sdr"
-CLASH_SYMS="$("$PYTHON" - "$TMP_DIR/ext_clash/probe.ll" << 'PYEOF' | tr -d '\r'
+CLASH_SYMS="$("$PYTHON" - "$TMP_DIR/ext_clash/probe.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
 m_fus = re.search(r'^define [^\n]*@"(__sdr_fn_sample\$fus\$[0-9]+)"\(', ir, re.M)
 m_reg = re.search(r'^define [^\n]*@"(__sdr_fn_\$gs\$region\$[0-9]+\$sample\$fus\$[0-9]+)"\(', ir, re.M)
 assert m_fus, "expected synthesized sample$fus helper in probed IR"
 assert m_reg, "expected region specialization of sample$fus helper in probed IR"
-print(f"{m_fus.group(1)} {m_reg.group(1)}")
+sys.stdout.buffer.write(f"{m_fus.group(1)} {m_reg.group(1)}".encode("utf-8"))
 PYEOF
 )"
+if [ -z "$CLASH_SYMS" ]; then
+    echo "FAIL [p8_1_extlink_collision]: probed CLASH_SYMS is empty" >&2
+    exit 1
+fi
 for CLASH_SYM in $CLASH_SYMS; do
     CASE_TAG="$(printf '%s' "$CLASH_SYM" | tr '$' '_')"
     "$PYTHON" - "$TMP_DIR/ext_clash/probe.sdr" "$TMP_DIR/ext_clash/${CASE_TAG}.sdr" "$TMP_DIR/ext_clash/${CASE_TAG}.c" "$CLASH_SYM" << 'PYEOF'
