@@ -38018,5 +38018,9 @@ PASS=$((PASS + 1))
 SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" "$PYTHON" tests/test_early_dce.py "$SIDRA_BIN"
 PASS=$((PASS + 1))
 
+# 154. Native on-demand Multi-Shot Selective CPS, `, multi k`, 0/1/N-shot `defer`, hybrid Fiber+CPS & `std.eff.Choice`
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/effects_multishot.sh
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

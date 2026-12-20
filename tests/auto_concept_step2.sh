@@ -2996,7 +2996,7 @@ PASS=$((PASS + 1))
 #     into global `mutAutoConceptOk` (`givenVoid`, `voidReverse`, `voidSwap`, `givenSplit`).
 #   - P1-2: Cross-package `.sdrbuild` exact transitive `ConceptQueryDep` replay in `bb`
 #     after `aa` warms `Inner` -> `Outer` (both structural `Outer->Inner->Int` and
-#     `instance (Mark Int) => Pod Inner`), verified by decoding `bb`'s `#sdrbuild-v4` query table.
+#     `instance (Mark Int) => Pod Inner`), verified by decoding `bb`'s `#sdrbuild-v5` query table.
 #   - P1-3: 256-depth recursion limit order-independence (`D140` then `D280` AND `D280` then `D140`,
 #     plus exact boundary `D100` warm -> `D255` OK vs `D256` rejected).
 # ============================================================================
@@ -3047,7 +3047,7 @@ def decode_sdrbuild_qdeps(path: Path):
     raw = path.read_bytes()
     nl = raw.index(b"\n")
     hdr = raw[:nl].decode("utf-8").split("\t")
-    assert hdr[0] == "#sdrbuild-v4", f"unexpected header: {hdr}"
+    assert hdr[0] == "#sdrbuild-v5", f"unexpected header: {hdr}"
     buf = raw[nl + 1:]
     pos = 0
     def uvar():

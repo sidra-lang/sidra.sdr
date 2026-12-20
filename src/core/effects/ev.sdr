@@ -14,7 +14,7 @@ use ast.{
     Span, emptySpan,
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
     isEffEmptyType, composeTypes,
-    Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
+    Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot, schemeBody,
     typesEqual, forEachZip, assocLookup,
     LitInt, LitBool, LitUnit,
     OpEq, OpAnd,
@@ -50,6 +50,8 @@ pub data EffPassCtx {
         epOpLookup: Map String (String, Int, Int, Bool),
         epAbortEffs: Map String Bool,
         epL3Effs: Map String Bool,
+        epCpsEffs: Map String Bool,
+        epCpsResumeKeys: Map String Bool,
         epFnMayL3: Map String Bool,
         epL3ClsSigs: List (Type, List Type, Type),
         epAbortClsSet: Map String Bool,
@@ -68,7 +70,8 @@ pub data EffPassCtx {
 
 def stripEffLayerSuffix(s: String): String = {
     let n = strLen(s);
-    if (n > 3) {
+    if (n > 4 && strSlice(s, n - 4, n) == "$CPS") strSlice(s, 0, n - 4)
+    else if (n > 3) {
         let suf = strSlice(s, n - 3, n);
         if (suf == "$L2" || suf == "$L3") strSlice(s, 0, n - 3) else s
     } else s
@@ -213,10 +216,29 @@ pub def effRowHasLayer3(ep: EffPassCtx, effRow: Type): Bool =
     }
 
 pub def effNeedsCps(ep: EffPassCtx, effId: String): Bool =
-    ep.epUseCps && mapContains(ep.epL3Effs, effId)
+    mapContains(ep.epCpsEffs, effId)
 
 pub def effRowNeedsCps(ep: EffPassCtx, effRow: Type): Bool =
-    ep.epUseCps && effRowHasLayer3(ep, effRow)
+    if (mapLen(ep.epCpsEffs) == 0 || isEffEmptyType(effRow)) false
+    else {
+        let (entries, _) = unrollEffRowCore(effRow);
+        any(entries, entry -> { let (eid, _) = entry; mapContains(ep.epCpsEffs, eid) })
+    }
+
+def stripEffForResumeKey(ty: Type): Type = match ty {
+    TyArr(_, _, ps, r) -> TyArr(TyVoid, TyVoid, listMap(ps, stripEffForResumeKey), stripEffForResumeKey(r)),
+    TyComp(TyComp(TyComp(TyCon("Resume"), a), r), _) ->
+        TyComp(TyComp(TyComp(TyCon("Resume"), stripEffForResumeKey(a)), stripEffForResumeKey(r)), TyVoid),
+    TyTuple(es) -> TyTuple(listMap(es, stripEffForResumeKey)),
+    TyComp(b, a) -> TyComp(stripEffForResumeKey(b), stripEffForResumeKey(a)),
+    _ -> ty,
+}
+
+pub def resumeArKey(argTy: Type, resTy: Type): String =
+    mangleType(TyTuple([stripEffForResumeKey(argTy), stripEffForResumeKey(resTy)]))
+
+pub def resumeNeedsCps(ep: EffPassCtx, argTy: Type, resTy: Type, effRow: Type): Bool =
+    ep.epUseCps || effRowNeedsCps(ep, effRow) || mapContains(ep.epCpsResumeKeys, resumeArKey(argTy, resTy))
 
 def typeMentionsResumeInAdtsRec(adtReg: Map String AdtInfo, ty: Type, visited: Map String Bool): Bool = match ty {
     TyCon("Resume") -> true,
@@ -242,17 +264,74 @@ def typeMentionsResumeInAdtsRec(adtReg: Map String AdtInfo, ty: Type, visited: M
 pub def typeMentionsResumeInAdtReg(adtReg: Map String AdtInfo, ty: Type): Bool =
     typeMentionsResumeInAdtsRec(adtReg, ty, mapNew())
 
-pub def typeMentionsResumeInAdts(ep: EffPassCtx, ty: Type): Bool =
-    typeMentionsResumeInAdtReg(ep.epCtx.kAdtReg, ty)
+def typeMentionsCpsResumeRec(
+    adtReg: Map String AdtInfo,
+    useAll: Bool,
+    cpsEffs: Map String Bool,
+    cpsResKeys: Map String Bool,
+    ty: Type,
+    visited: Map String Bool
+): Bool = match ty {
+    TyComp(TyComp(TyComp(TyCon("Resume"), a), r), eff) ->
+        useAll
+        || mapContains(cpsResKeys, resumeArKey(a, r))
+        || (!isEffEmptyType(eff) && {
+            let (entries, _) = unrollEffRowCore(eff);
+            any(entries, entry -> { let (eid, _) = entry; mapContains(cpsEffs, eid) })
+        })
+        || typeMentionsCpsResumeRec(adtReg, useAll, cpsEffs, cpsResKeys, a, visited)
+        || typeMentionsCpsResumeRec(adtReg, useAll, cpsEffs, cpsResKeys, r, visited),
+    TyCon("Resume") -> useAll,
+    TyCon(n) ->
+        if (mapContains(visited, n)) false
+        else match mapGet(adtReg, n) {
+            Some(ai) -> {
+                mapInsert(visited, n, true);
+                any(ai.variants, (vi: VariantInfo) -> any(vi.fieldTypes, ft -> typeMentionsCpsResumeRec(adtReg, useAll, cpsEffs, cpsResKeys, ft, visited)))
+            },
+            None -> false,
+        },
+    TyTuple(es) -> any(es, e -> typeMentionsCpsResumeRec(adtReg, useAll, cpsEffs, cpsResKeys, e, visited)),
+    TyArr(_, _, ps, r) ->
+        any(ps, p -> typeMentionsCpsResumeRec(adtReg, useAll, cpsEffs, cpsResKeys, p, visited))
+        || typeMentionsCpsResumeRec(adtReg, useAll, cpsEffs, cpsResKeys, r, visited),
+    TyComp(b, a) ->
+        typeMentionsCpsResumeRec(adtReg, useAll, cpsEffs, cpsResKeys, b, visited)
+        || typeMentionsCpsResumeRec(adtReg, useAll, cpsEffs, cpsResKeys, a, visited),
+    _ -> false,
+}
+
+pub def typeMentionsCpsResumeInAdtReg(
+    adtReg: Map String AdtInfo,
+    useAll: Bool,
+    cpsEffs: Map String Bool,
+    cpsResKeys: Map String Bool,
+    ty: Type
+): Bool =
+    if (!useAll && mapLen(cpsEffs) == 0 && mapLen(cpsResKeys) == 0) false
+    else typeMentionsCpsResumeRec(adtReg, useAll, cpsEffs, cpsResKeys, ty, mapNew())
+
+pub def typeMentionsCpsResumeInAdts(ep: EffPassCtx, ty: Type): Bool =
+    typeMentionsCpsResumeInAdtReg(ep.epCtx.kAdtReg, ep.epUseCps, ep.epCpsEffs, ep.epCpsResumeKeys, ty)
 
 // Unified CPS calling-convention predicate: a function type uses CPS iff
-// `ep.epUseCps` is enabled AND either its effect row touches a Layer 3 effect
-// OR any parameter type mentions `Resume` (directly or through a container/ADT).
-// This makes every L3 handler arm, `let f = resumeWith` alias, generic `applyK`,
-// and higher-order `Resume` combinator natively CPS with zero syntax whitelisting,
-// while leaving pure / L1 / L2 programs and non-`Resume` functions 100% direct.
+// either its effect row touches a CPS-lowered effect (`epCpsEffs`) OR any
+// parameter type mentions a CPS-backed `Resume` (directly or through an ADT).
+// On Native, pure / L1 / L2 / one-shot Fiber functions remain 100% direct.
 pub def arrNeedsCps(ep: EffPassCtx, eff: Type, ps: List Type): Bool =
-    ep.epUseCps && (effRowNeedsCps(ep, eff) || any(ps, p -> typeMentionsResumeInAdts(ep, p)))
+    effRowNeedsCps(ep, eff) || any(ps, p -> typeMentionsCpsResumeInAdts(ep, p))
+
+pub def handleL3NeedsCps(ep: EffPassCtx, vd: VarDecl, scrutThunk: TaggedTerm, evMkTerms: List TaggedTerm): Bool =
+    if (ep.epUseCps) true
+    else if (mapLen(ep.epCpsEffs) == 0) false
+    else {
+        let outerCps = match schemeBody(vd.vscm) { TyArr(_, ef, _, _) -> effRowNeedsCps(ep, ef), _ -> false };
+        let innerCps = match schemeBody(scrutThunk.tscm) { TyArr(_, ef, _, _) -> effRowNeedsCps(ep, ef), _ -> false };
+        outerCps || innerCps || any(evMkTerms, (evMk: TaggedTerm) -> match typeHeadName(schemeBody(evMk.tscm)) {
+            Some(eid) -> effNeedsCps(ep, eid),
+            None -> false,
+        })
+    }
 
 pub def effNeedsAbort(ep: EffPassCtx, effId: String): Bool = mapContains(ep.epAbortEffs, effId)
 
@@ -424,7 +503,7 @@ pub def ensureEffResumeAdt(ep: EffPassCtx, argTy: Type, resTy: Type, effRow: Typ
             // Insert placeholder before recursive erasure in case `argTy`/`resTy` references `Resume`
             mapInsert(ep.epResumeAdts, key, (adtName, TyVoid, TyVoid));
             let resFnTy =
-                if (ep.epUseCps) {
+                if (resumeNeedsCps(ep, argTy, resTy, effRow)) {
                     ensureEffResAdt(ep);
                     ensureEffCpsStepAdt(ep);
                     let ea = eraseEffType(ep, argTy);
@@ -753,8 +832,8 @@ def coerceErasedTermRec(
                 let dfNm = "$eff$rdf$" + intToStr(epNextId(ep));
                 let newRf = coerceArrowTerm(
                     ep, mkVarTm(sp, srcResFnTy, rfNm), srcResFnTy, dstResFnTy,
-                    e1, [a1], r1, ep.epUseCps || effRowNeedsCps(ep, e1),
-                    e2, [a2], r2, ep.epUseCps || effRowNeedsCps(ep, e2),
+                    e1, [a1], r1, resumeNeedsCps(ep, a1, r1, e1),
+                    e2, [a2], r2, resumeNeedsCps(ep, a2, r2, e2),
                     depth + 1, rootAdtOpt
                 );
                 let newDf = coerceErasedTermRec(
