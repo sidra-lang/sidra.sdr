@@ -26,7 +26,7 @@ use ast.{
 }
 use infer.{VariantInfo}
 use core.{
-    ClosureSpec, CoreArm, ExternDef, FunDef, GlobalValDef, CoreCloneOps, TaggedTerm, Term, TmApplyCls, TmApplyDir, TmBin, TmBlock, TmGetTag, TmGlobalVar, TmIf, TmLet, TmLit, TmMakeCls, TmMakeData, TmMatch, TmTuple, TmUn, TmVar, TmWhile, withFunBody, sumChildCosts, allocFreshCoreBinder, coAnfInFloatPrefix, coComputeDirectCallees, coFlatTotalArity, coFreshNextId, coInlineBudgetAllows, coPatSeqStatus, coSpecSlotStepArity, coreBuildReservedSyms, coreCloneTerm, fvsIdentityMapped, isConcSpawnIntrinsic, isShadowedBuiltin, isSimpleTerm, isVarTermNamed, isTermAlreadyConstTree, isTypeConcrete, leafPatOk, listNthTerm, lookupInlineEnv, resolveInlineAlias, typeBlocksOpt, varDeclsBlockOpt, termCallsFn, termMentionsFreeVar
+    ClosureSpec, CoreArm, ExternDef, FunDef, GlobalValDef, CoreCloneOps, TaggedTerm, Term, TmApplyCls, TmApplyDir, TmBin, TmBlock, TmGetTag, TmGlobalVar, TmIf, TmLet, TmLit, TmMakeCls, TmMakeData, TmMatch, TmTuple, TmUn, TmVar, TmWhile, withFunBody, sumChildCosts, allocFreshCoreBinder, alphaRenamePattern, coAnfInFloatPrefix, coComputeDirectCallees, coFlatTotalArity, coFreshNextId, coInlineBudgetAllows, coPatSeqStatus, coSpecSlotStepArity, coreBuildReservedSyms, coreCloneTerm, fvsIdentityMapped, isConcSpawnIntrinsic, isShadowedBuiltin, isSimpleTerm, isVarTermNamed, isTermAlreadyConstTree, isTypeConcrete, leafPatOk, listNthTerm, lookupInlineEnv, resolveInlineAlias, typeBlocksOpt, varDeclsBlockOpt, termCallsFn, termMentionsFreeVar
 }
 use core.hof_loop.{
     hlDetectListHofShape, hlShapeCbIdx, hlBuildExpandedListLoop,
@@ -79,6 +79,10 @@ data ProdFlattenState {
     pfSingleUseAllowed: Cell Bool,
     pfBudget: Cell Int,
     pfInlined: Cell Int,
+    pfUndoFns: Cell (List String),
+    pfUndoReserved: Cell (List String),
+    pfUndoFlatCls: Cell (List String),
+    pfUndoSpec: Cell (List String),
 }
 
 data CombOptCtx {
@@ -132,6 +136,9 @@ def coAllocUniqueFnName(cctx: CombOptCtx, base: String, tag: String): String = {
     };
     let finalName = @candCell;
     mapInsert(cctx.coReservedSyms, finalName, true);
+    forEach(@cctx.coProdState, (pf: ProdFlattenState) -> {
+        pf.pfUndoReserved <- Cons(finalName, @pf.pfUndoReserved)
+    });
     finalName
 }
 
@@ -147,9 +154,17 @@ def coStoreFn(cctx: CombOptCtx, fd: FunDef): Void = {
 
 def coRegisterFn(cctx: CombOptCtx, fd: FunDef): Void = {
     if (!mapContains(cctx.coFns, fd.fnName)) {
-        cctx.coNewNamesRev <- Cons(fd.fnName, @cctx.coNewNamesRev)
+        cctx.coNewNamesRev <- Cons(fd.fnName, @cctx.coNewNamesRev);
+        forEach(@cctx.coProdState, (pf: ProdFlattenState) -> {
+            pf.pfUndoFns <- Cons(fd.fnName, @pf.pfUndoFns)
+        })
     };
-    mapInsert(cctx.coReservedSyms, fd.fnName, true);
+    if (!mapContains(cctx.coReservedSyms, fd.fnName)) {
+        mapInsert(cctx.coReservedSyms, fd.fnName, true);
+        forEach(@cctx.coProdState, (pf: ProdFlattenState) -> {
+            pf.pfUndoReserved <- Cons(fd.fnName, @pf.pfUndoReserved)
+        })
+    };
     coStoreFn(cctx, fd)
 }
 
@@ -764,6 +779,9 @@ def coGetOrCreateFlatClsFn(
         None -> {
             let flatName = coAllocUniqueFnName(cctx, clsFd.fnName, "$flat$");
             mapInsert(cctx.coFlatClsMap, clsFd.fnName, flatName);
+            forEach(@cctx.coProdState, (pf: ProdFlattenState) -> {
+                pf.pfUndoFlatCls <- Cons(clsFd.fnName, @pf.pfUndoFlatCls)
+            });
             let envRev: Cell (List (String, String)) = cell Nil;
             let allParamsRev: Cell (List VarDecl) = cell Nil;
             forEach(listAppend(clsFd.fnFvs, clsFd.fnParams), (vd: VarDecl) -> {
@@ -1149,23 +1167,6 @@ def coPatHasDistinctVars(pat: Pattern): Bool = {
     )
 }
 
-def coAlphaRenamePat(
-    cctx: CombOptCtx,
-    pat: Pattern,
-    envRev: Cell (List (String, String))
-): Pattern = match pat {
-    PatWild -> PatWild,
-    PatLit(l) -> PatLit(l),
-    PatVar(v, sp) -> {
-        let fv = coFreshBinder(cctx, v);
-        envRev <- Cons((v, fv), @envRev);
-        PatVar(fv, sp)
-    },
-    PatTuple(ps) -> PatTuple(listMap(ps, p -> coAlphaRenamePat(cctx, p, envRev))),
-    PatCtor(c, ps) -> PatCtor(c, listMap(ps, p -> coAlphaRenamePat(cctx, p, envRev))),
-    PatStruct(nm, fs) -> PatStruct(nm, fs),
-}
-
 def coWrapPeelPats(
     cctx: CombOptCtx,
     pats: List Pattern,
@@ -1235,9 +1236,13 @@ def coTryPeelSingleArmMatch(
         match matchedOpt {
             None -> None,
             Some((subPats, fields)) -> {
-                let envRev: Cell (List (String, String)) = cell Nil;
-                let renamedPats = listMap(subPats, p -> coAlphaRenamePat(cctx, p, envRev));
-                let clonedBody = coCloneTerm(cctx, arm.caBody, @envRev, sp);
+                let envCell: Cell (List (String, String)) = cell Nil;
+                let renamedPats = listMap(subPats, p -> {
+                    let (p2, nextEnv) = alphaRenamePattern(p, hint -> coFreshBinder(cctx, hint), @envCell);
+                    envCell <- nextEnv;
+                    p2
+                });
+                let clonedBody = coCloneTerm(cctx, arm.caBody, @envCell, sp);
                 Some(coWrapPeelPats(cctx, renamedPats, fields, clonedBody, sp, resScm))
             },
         }
@@ -1843,6 +1848,9 @@ def coTrySpecializeHofLoop(
                             cctx.coStats.hsHofSpec <- @cctx.coStats.hsHofSpec + 1
                         };
                         mapInsert(cctx.coSpecMap, specKey, specName);
+                        forEach(@cctx.coProdState, (pf: ProdFlattenState) -> {
+                            pf.pfUndoSpec <- Cons(specKey, @pf.pfUndoSpec)
+                        });
 
                         let specParamsRev: Cell (List VarDecl) = cell Nil;
                         let cloneEnvRev: Cell (List (String, String)) = cell Nil;
@@ -3739,6 +3747,19 @@ def coFlattenSingleUseProducts(
                     while (@round < 32 && @budget > 0) {
                         let fd = @curFd;
                         let savedId = @cctx.coIdCnt;
+                        let savedNewNames = @cctx.coNewNamesRev;
+                        let savedSpecCount = @cctx.coSpecCount;
+                        let savedDispatchSpecCount = @cctx.coDispatchSpecCount;
+                        let savedDispatchSubSpecCount = @cctx.coDispatchSubSpecCount;
+                        let savedFnInlines = @cctx.coFnInlines;
+                        let st = cctx.coStats;
+                        let savedClsInlined = @st.hsClsInlined;
+                        let savedClsDevirt = @st.hsClsDevirt;
+                        let savedHofInlined = @st.hsHofInlined;
+                        let savedHofSpec = @st.hsHofSpec;
+                        let savedDispatchSpec = @st.hsDispatchSpec;
+                        let savedLoopExpanded = @st.hsLoopExpanded;
+                        let savedCaptureProp = @st.hsCaptureProp;
                         let scrutVars: Map String Bool = mapNew();
                         coCollectScrutVars(fd.fnBody, scrutVars);
                         let active: Map String Bool = mapNew();
@@ -3754,6 +3775,10 @@ def coFlattenSingleUseProducts(
                             pfSingleUseAllowed: cell true,
                             pfBudget: budget,
                             pfInlined: inlined,
+                            pfUndoFns: cell Nil,
+                            pfUndoReserved: cell Nil,
+                            pfUndoFlatCls: cell Nil,
+                            pfUndoSpec: cell Nil,
                         };
                         cctx.coProdState <- Some(pf);
                         let env = coInitialEnvForFn(fd.fnParams, fd.fnFvs);
@@ -3765,7 +3790,31 @@ def coFlattenSingleUseProducts(
                             curFd <- nextFd;
                             round <- @round + 1
                         } else {
+                            // Roll back all speculative helper definitions, name reservations,
+                            // specialization caches, counters, and binder IDs atomically.
+                            forEach(@pf.pfUndoFns, ufn -> {
+                                let _ = mapRemove(cctx.coFns, ufn);
+                                forEach(symLookup(cctx.coNames, ufn), id -> { let _ = mapRemove(cctx.coEdges, id); () });
+                                let _ = mapRemove(cctx.coShallowBodyCache, ufn);
+                                let _ = mapRemove(cctx.coShallowParamCache, ufn);
+                                ()
+                            });
+                            forEach(@pf.pfUndoReserved, urn -> { let _ = mapRemove(cctx.coReservedSyms, urn); () });
+                            forEach(@pf.pfUndoFlatCls, ufk -> { let _ = mapRemove(cctx.coFlatClsMap, ufk); () });
+                            forEach(@pf.pfUndoSpec, usk -> { let _ = mapRemove(cctx.coSpecMap, usk); () });
+                            cctx.coNewNamesRev <- savedNewNames;
                             cctx.coIdCnt <- savedId;
+                            cctx.coSpecCount <- savedSpecCount;
+                            cctx.coDispatchSpecCount <- savedDispatchSpecCount;
+                            cctx.coDispatchSubSpecCount <- savedDispatchSubSpecCount;
+                            cctx.coFnInlines <- savedFnInlines;
+                            st.hsClsInlined <- savedClsInlined;
+                            st.hsClsDevirt <- savedClsDevirt;
+                            st.hsHofInlined <- savedHofInlined;
+                            st.hsHofSpec <- savedHofSpec;
+                            st.hsDispatchSpec <- savedDispatchSpec;
+                            st.hsLoopExpanded <- savedLoopExpanded;
+                            st.hsCaptureProp <- savedCaptureProp;
                             round <- 32
                         }
                     }

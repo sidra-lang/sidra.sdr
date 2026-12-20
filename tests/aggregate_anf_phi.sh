@@ -129,33 +129,37 @@ if command -v z3 >/dev/null 2>&1; then
     assert_eq prod_flatten_vopt "$PF_EXP_O0" "$("$TMP_DIR/pf_vopt$EXE_EXT")"
 fi
 
-# Order independence (field swap + instance swap) and user-defined Prod/Field shadowing + negative instance.
+# Order independence (field swap + instance swap with asymmetric label weights) and user-defined Prod/Field shadowing + negative instance.
 cat > "$TMP_DIR/pf_order_a.sdr" <<'EOF'
-use std.generic.{Prod, Field}
+use std.generic.{Prod, Field, fieldName}
 use std.str.intToStr
 data Pair { a: Int, b: Int }
 concept Sum2 a { def sum2(x: a): Int }
 instance Sum2 Int { def sum2(x) = x }
-instance (Sum2 a) => Sum2 (Field l a) { def sum2(Field(v)) = sum2(v) }
+instance (KnownLabel l, Sum2 a) => Sum2 (Field l a) {
+    def sum2(f) = match f { Field(v) -> (if (fieldName(f) == "a") 100 else 1) * sum2(v) }
+}
 instance (Sum2 a, Sum2 b) => Sum2 (Prod a b) { def sum2(Prod(x, y)) = sum2(x) + sum2(y) }
 instance Sum2 Pair
 def main(): Void = printLn(intToStr(sum2(Pair { a: 17, b: 25 })))
 EOF
 cat > "$TMP_DIR/pf_order_b.sdr" <<'EOF'
-use std.generic.{Prod, Field}
+use std.generic.{Prod, Field, fieldName}
 use std.str.intToStr
 data Pair { b: Int, a: Int }
 concept Sum2 a { def sum2(x: a): Int }
 instance (Sum2 a, Sum2 b) => Sum2 (Prod a b) { def sum2(Prod(x, y)) = sum2(x) + sum2(y) }
-instance (Sum2 a) => Sum2 (Field l a) { def sum2(Field(v)) = sum2(v) }
+instance (KnownLabel l, Sum2 a) => Sum2 (Field l a) {
+    def sum2(f) = match f { Field(v) -> (if (fieldName(f) == "a") 100 else 1) * sum2(v) }
+}
 instance Sum2 Int { def sum2(x) = x }
 instance Sum2 Pair
 def main(): Void = printLn(intToStr(sum2(Pair { a: 17, b: 25 })))
 EOF
 "$ABS_SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" "$TMP_DIR/pf_order_a.sdr" -o "$TMP_DIR/pf_order_a$EXE_EXT"
 "$ABS_SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" "$TMP_DIR/pf_order_b.sdr" -o "$TMP_DIR/pf_order_b$EXE_EXT"
-assert_eq prod_flatten_order_a "42" "$("$TMP_DIR/pf_order_a$EXE_EXT")"
-assert_eq prod_flatten_order_b "42" "$("$TMP_DIR/pf_order_b$EXE_EXT")"
+assert_eq prod_flatten_order_a "1725" "$("$TMP_DIR/pf_order_a$EXE_EXT")"
+assert_eq prod_flatten_order_b "1725" "$("$TMP_DIR/pf_order_b$EXE_EXT")"
 
 cat > "$TMP_DIR/pf_shadow_neg.sdr" <<'EOF'
 use std.str.intToStr
@@ -180,7 +184,7 @@ EOF
 assert_eq prod_flatten_shadow_neg "304:12:9" "$("$TMP_DIR/pf_shadow_neg$EXE_EXT")"
 
 # Duplicate parameter name fallback: single-use function with repeated param name
-# must preserve exact -O0 semantics on native, JS, and wasm-gc without contraction.
+# must preserve exact -O0 semantics on native and JS without contraction.
 cat > "$TMP_DIR/pf_dup_param.sdr" <<'EOF'
 use std.generic.{Prod, Field}
 use std.str.intToStr
@@ -233,4 +237,314 @@ assert_eq prod_flatten_nonreg_native "24" "$("$TMP_DIR/pf_nonreg$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
     "$ABS_SIDRA_BIN" build --no-project --no-cache -O2 --target js "$TMP_DIR/pf_nonreg.sdr" -o "$TMP_DIR/pf_nonreg.mjs"
     assert_eq prod_flatten_nonreg_js "24" "$(node "$TMP_DIR/pf_nonreg.mjs")"
+fi
+
+# Direct Core-level transaction consistency test for product flattening:
+# 1) Declined round (pfInlined == 0) with single-arm peel cloning a capturing
+#    closure must roll back $icls$ from fns, outNames, reservedSyms, and nextBinderId,
+#    leaving direct call counts (used by rec_opt) completely unchanged.
+# 2) Committed rounds (pfInlined > 0) across consecutive callers must keep
+#    distinct resolvable $icls$ entries with no binder/function-name collision.
+cat > "$TMP_DIR/pf_rollback_core.sdr" <<'EOF'
+use std.control.{forEach, all}
+use std.list.listLen
+use std.map.{Map, mapNew, mapInsert, mapGet, mapContains, mapKeys}
+use std.option.{Option, Some, None}
+use std.str.{intToStr, strContains}
+use std.vec.{vecLen, vecGet}
+use ast.{
+    emptySpan, Type, TyVoid, TyCon, TyArr, TyTuple, Scheme, ScmMono,
+    VarDecl, LitInt, LitBool, LitUnit, BinOp, OpAdd,
+    Pattern, PatVar, PatWild, PatTuple, PatCtor, eachChild, listContainsStr
+}
+use infer.VariantInfo
+use core.ir.{
+    FunDef, TaggedTerm, Term, CoreArm, ClosureSpec,
+    TmLit, TmVar, TmBin, TmLet, TmWhile, TmTuple, TmMakeData, TmMatch, TmMakeCls, TmApplyDir
+}
+use core.hof.optimizeCoreCombinators
+
+def sp = emptySpan()
+def intTy = TyCon("Int")
+def boolTy = TyCon("Bool")
+def wrapTy = TyCon("Wrap")
+def prodTy = TyCon("std.generic.Prod")
+def clsFnTy = TyArr(TyVoid, TyVoid, [intTy], intTy)
+
+def mkTm(ty: Type, nd: Term): TaggedTerm =
+    TaggedTerm { tspan: sp, tscm: ScmMono(ty), tnode: nd }
+
+def countDirCalls(tm: TaggedTerm, target: String, acc: Cell Int): Void = {
+    match tm.tnode {
+        TmApplyDir(vd, _) if (vd.vname == target) -> acc <- @acc + 1,
+        _ -> (),
+    };
+    eachChild(tm, c -> countDirCalls(c, target, acc))
+}
+
+def collectClsEntries(tm: TaggedTerm, out: Cell (List String)): Void = {
+    match tm.tnode {
+        TmMakeCls(_, cls, _) -> out <- Cons(cls.clsEntry, @out),
+        _ -> (),
+    };
+    eachChild(tm, c -> collectClsEntries(c, out))
+}
+
+def buildCtorMap(): Map String (String, VariantInfo) = {
+    let cm: Map String (String, VariantInfo) = mapNew();
+    mapInsert(cm, "Wrap", ("Wrap", VariantInfo {
+        vname: "Wrap", tag: 0, fieldNames: None, fieldTypes: [intTy],
+        ctorScm: ScmMono(TyArr(TyVoid, TyVoid, [intTy], wrapTy)),
+    }));
+    mapInsert(cm, "std.generic.Prod", ("std.generic.Prod", VariantInfo {
+        vname: "std.generic.Prod", tag: 0, fieldNames: None, fieldTypes: [intTy, intTy],
+        ctorScm: ScmMono(TyArr(TyVoid, TyVoid, [intTy, intTy], prodTy)),
+    }));
+    cm
+}
+
+def mkRecAndSink(fns: Map String FunDef, skip: Map String Bool): Void = {
+    let recBScm = ScmMono(TyArr(TyVoid, TyVoid, [intTy], intTy));
+    mapInsert(fns, "recB", FunDef {
+        fnName: "recB", fnSpan: sp, fnScm: recBScm,
+        fnParams: [VarDecl { vname: "z", vscm: ScmMono(intTy) }],
+        fnFvs: Nil, fnBody: mkTm(intTy, TmVar("z")),
+    });
+    mapInsert(skip, "recB", true);
+
+    let sinkScm = ScmMono(TyArr(TyVoid, TyVoid, [clsFnTy], intTy));
+    mapInsert(fns, "sink", FunDef {
+        fnName: "sink", fnSpan: sp, fnScm: sinkScm,
+        fnParams: [VarDecl { vname: "f", vscm: ScmMono(clsFnTy) }],
+        fnFvs: Nil, fnBody: mkTm(intTy, TmLit(LitInt(0))),
+    });
+    mapInsert(skip, "sink", true);
+
+    mapInsert(fns, "cls_body", FunDef {
+        fnName: "cls_body", fnSpan: sp, fnScm: ScmMono(clsFnTy),
+        fnParams: [VarDecl { vname: "n", vscm: ScmMono(intTy) }],
+        fnFvs: [VarDecl { vname: "x", vscm: ScmMono(intTy) }],
+        fnBody: mkTm(intTy, TmApplyDir(
+            VarDecl { vname: "recB", vscm: recBScm },
+            [mkTm(intTy, TmBin(OpAdd, mkTm(intTy, TmVar("x")), mkTm(intTy, TmVar("n"))))]
+        )),
+    });
+    mapInsert(skip, "cls_body", true)
+}
+
+def mkPeelClosureMatch(): TaggedTerm = {
+    let sinkScm = ScmMono(TyArr(TyVoid, TyVoid, [clsFnTy], intTy));
+    let tupTy = TyTuple([wrapTy, intTy]);
+    let scrut = mkTm(tupTy, TmTuple([mkTm(wrapTy, TmVar("w")), mkTm(intTy, TmLit(LitInt(0)))]));
+    let armBody = mkTm(intTy, TmMakeCls(
+        VarDecl { vname: "k", vscm: ScmMono(clsFnTy) },
+        ClosureSpec { clsEntry: "cls_body", clsFvs: ["x"] },
+        mkTm(intTy, TmApplyDir(VarDecl { vname: "sink", vscm: sinkScm }, [mkTm(clsFnTy, TmVar("k"))]))
+    ));
+    mkTm(intTy, TmMatch(scrut, [CoreArm {
+        caPat: PatTuple([PatCtor("Wrap", [PatVar("x", sp)]), PatWild]),
+        caGuard: None,
+        caBody: armBody,
+    }]))
+}
+
+def testZeroInlineRollback(): String = {
+    let fns: Map String FunDef = mapNew();
+    let skip: Map String Bool = mapNew();
+    mkRecAndSink(fns, skip);
+
+    let dupScm = ScmMono(TyArr(TyVoid, TyVoid, [prodTy, prodTy], intTy));
+    let dupBody = mkTm(intTy, TmLet(
+        VarDecl { vname: "_loop", vscm: ScmMono(TyVoid) },
+        mkTm(TyVoid, TmWhile(mkTm(boolTy, TmLit(LitBool(false))), mkTm(TyVoid, TmLit(LitUnit)))),
+        mkTm(intTy, TmLit(LitInt(0)))
+    ));
+    mapInsert(fns, "dupWrap", FunDef {
+        fnName: "dupWrap", fnSpan: sp, fnScm: dupScm,
+        fnParams: [
+            VarDecl { vname: "p", vscm: ScmMono(prodTy) },
+            VarDecl { vname: "p", vscm: ScmMono(prodTy) },
+        ],
+        fnFvs: Nil, fnBody: dupBody,
+    });
+
+    let callerScm = ScmMono(TyArr(TyVoid, TyVoid, [wrapTy, prodTy], intTy));
+    let callerBody = mkTm(intTy, TmLet(
+        VarDecl { vname: "_d", vscm: ScmMono(intTy) },
+        mkTm(intTy, TmApplyDir(
+            VarDecl { vname: "dupWrap", vscm: dupScm },
+            [mkTm(prodTy, TmVar("p")), mkTm(prodTy, TmVar("p"))]
+        )),
+        mkPeelClosureMatch()
+    ));
+    mapInsert(fns, "caller", FunDef {
+        fnName: "caller", fnSpan: sp, fnScm: callerScm,
+        fnParams: [
+            VarDecl { vname: "w", vscm: ScmMono(wrapTy) },
+            VarDecl { vname: "p", vscm: ScmMono(prodTy) },
+        ],
+        fnFvs: Nil, fnBody: callerBody,
+    });
+
+    let inNames = ["recB", "sink", "cls_body", "dupWrap", "caller"];
+    let nextId = cell 100;
+    let (outNames, _) = optimizeCoreCombinators(fns, inNames, Nil, mapNew(), buildCtorMap(), Nil, skip, nextId);
+
+    let noIclsOut = all(outNames, nm -> !strContains(nm, "$icls$"));
+    let keys = mapKeys(fns);
+    let keyCnt = vecLen(keys);
+    let recBCalls = cell 0;
+    let i = cell 0;
+    while (@i < keyCnt) {
+        forEach(vecGet(keys, @i), k -> forEach(mapGet(fns, k), (fd: FunDef) ->
+            countDirCalls(fd.fnBody, "recB", recBCalls)
+        ));
+        i <- @i + 1
+    };
+    assert(listLen(outNames) == listLen(inNames));
+    assert(noIclsOut);
+    assert(keyCnt == listLen(inNames));
+    assert(@nextId == 100);
+    assert(@recBCalls == 1);
+    intToStr(listLen(outNames)) + ":" + intToStr(keyCnt) + ":" + intToStr(@nextId) + ":" + intToStr(@recBCalls)
+}
+
+def mkInstProdFn(name: String): FunDef = {
+    let instScm = ScmMono(TyArr(TyVoid, TyVoid, [prodTy], intTy));
+    let body = mkTm(intTy, TmMatch(mkTm(prodTy, TmVar("q")), [CoreArm {
+        caPat: PatCtor("std.generic.Prod", [PatVar("a", sp), PatWild]),
+        caGuard: None,
+        caBody: mkTm(intTy, TmLet(
+            VarDecl { vname: "_w", vscm: ScmMono(TyVoid) },
+            mkTm(TyVoid, TmWhile(mkTm(boolTy, TmLit(LitBool(false))), mkTm(TyVoid, TmLit(LitUnit)))),
+            mkTm(intTy, TmVar("a"))
+        )),
+    }]));
+    FunDef {
+        fnName: name, fnSpan: sp, fnScm: instScm,
+        fnParams: [VarDecl { vname: "q", vscm: ScmMono(prodTy) }],
+        fnFvs: Nil, fnBody: body,
+    }
+}
+
+def mkCommitCaller(name: String, instName: String, kLit: Int): FunDef = {
+    let instScm = ScmMono(TyArr(TyVoid, TyVoid, [prodTy], intTy));
+    let callerScm = ScmMono(TyArr(TyVoid, TyVoid, [wrapTy, intTy], intTy));
+    let prodArg = mkTm(prodTy, TmMakeData(
+        "std.generic.Prod", 0,
+        [mkTm(intTy, TmVar("x0")), mkTm(intTy, TmLit(LitInt(kLit)))],
+        [intTy, intTy], [intTy, intTy]
+    ));
+    let body = mkTm(intTy, TmLet(
+        VarDecl { vname: "_u", vscm: ScmMono(intTy) },
+        mkTm(intTy, TmApplyDir(VarDecl { vname: instName, vscm: instScm }, [prodArg])),
+        mkPeelClosureMatch()
+    ));
+    FunDef {
+        fnName: name, fnSpan: sp, fnScm: callerScm,
+        fnParams: [
+            VarDecl { vname: "w", vscm: ScmMono(wrapTy) },
+            VarDecl { vname: "x0", vscm: ScmMono(intTy) },
+        ],
+        fnFvs: Nil, fnBody: body,
+    }
+}
+
+def testCommitDistinctIcls(): String = {
+    let fns: Map String FunDef = mapNew();
+    let skip: Map String Bool = mapNew();
+    mkRecAndSink(fns, skip);
+    mapInsert(fns, "__inst_u1", mkInstProdFn("__inst_u1"));
+    mapInsert(fns, "__inst_u2", mkInstProdFn("__inst_u2"));
+    mapInsert(fns, "callerA", mkCommitCaller("callerA", "__inst_u1", 1));
+    mapInsert(fns, "callerB", mkCommitCaller("callerB", "__inst_u2", 2));
+
+    let inNames = ["recB", "sink", "cls_body", "__inst_u1", "__inst_u2", "callerA", "callerB"];
+    let nextId = cell 100;
+    let (outNames, _) = optimizeCoreCombinators(fns, inNames, Nil, mapNew(), buildCtorMap(), Nil, skip, nextId);
+
+    let entriesA: Cell (List String) = cell Nil;
+    let entriesB: Cell (List String) = cell Nil;
+    forEach(mapGet(fns, "callerA"), (fd: FunDef) -> collectClsEntries(fd.fnBody, entriesA));
+    forEach(mapGet(fns, "callerB"), (fd: FunDef) -> collectClsEntries(fd.fnBody, entriesB));
+    let eA = match @entriesA { Cons(e, Nil) -> e, _ -> "" };
+    let eB = match @entriesB { Cons(e, Nil) -> e, _ -> "" };
+    assert(strContains(eA, "$icls$"));
+    assert(strContains(eB, "$icls$"));
+    assert(eA != eB);
+    assert(mapContains(fns, eA) && mapContains(fns, eB));
+    assert(listContainsStr(outNames, eA) && listContainsStr(outNames, eB));
+    assert(@nextId > 100);
+    "distinct_icls_ok"
+}
+
+def main(): Void =
+    printLn(testZeroInlineRollback() + "|" + testCommitDistinctIcls())
+EOF
+PF_PARSEC_SRC="${PARSEC_PKG_SRC:-}"
+if [ -z "$PF_PARSEC_SRC" ] && [ -f "$REPO_ROOT/sidra.lock" ]; then
+    PF_PARSEC_HASH="$("$PYTHON" - "$REPO_ROOT/sidra.lock" <<'PY'
+import sys
+cur = None
+for line in open(sys.argv[1], encoding="utf-8"):
+    s = line.strip()
+    if s == "[[pkg]]":
+        cur = None
+    elif s.startswith("name = "):
+        cur = s.split('"', 2)[1]
+    elif s.startswith("sha256 = ") and cur == "parsec":
+        print(s.split('"', 2)[1][:12])
+        break
+PY
+)"
+    for cand in "${SIDRA_HOME:-$HOME/.sidra}"/cache/p/parsec-*"$PF_PARSEC_HASH"/src; do
+        if [ -d "$cand" ]; then
+            PF_PARSEC_SRC="$cand"
+            break
+        fi
+    done
+    if [ "${IS_WIN:-0}" = "1" ] && [ -n "$PF_PARSEC_SRC" ] && command -v cygpath >/dev/null 2>&1; then
+        PF_PARSEC_SRC="$(cygpath -m "$PF_PARSEC_SRC")"
+    fi
+fi
+if [ -z "$PF_PARSEC_SRC" ]; then
+    echo "FAIL [pf_rollback_core]: could not locate cached parsec src" >&2
+    exit 1
+fi
+"$ABS_SIDRA_BIN" build --dev --no-project --no-cache --src-root "$REPO_ROOT/src" --pkg "parsec=$PF_PARSEC_SRC" --runtime "$SIDRA_RUNTIME" "$TMP_DIR/pf_rollback_core.sdr" -o "$TMP_DIR/pf_rollback_core$EXE_EXT"
+assert_eq prod_flatten_rollback_core "5:5:100:1|distinct_icls_ok" "$("$TMP_DIR/pf_rollback_core$EXE_EXT")"
+
+# End-to-end surface Sidra test for Astra R1 shape (dup-param + peel + capturing closure).
+cat > "$TMP_DIR/pf_rollback_e2e.sdr" <<'EOF'
+use std.generic.Prod
+use std.str.intToStr
+data Wrap { Wrap(Int) }
+def recA(n: Int): Int = if (n <= 0) 1 else recB(n - 1) + 2
+def recB(n: Int): Int = if (n <= 0) 3 else recA(n - 1) + 4
+def dupWrap(p: Prod Int Int, p: Prod Int Int): Int = {
+    let i = cell 0;
+    while (@i < 2) { i <- @i + 1 };
+    match p { Prod(a, b) -> a + b + @i }
+}
+def applyK(f: Int -> Int, v: Int): Int = {
+    let i = cell 0;
+    while (@i < 2) { i <- @i + 1 };
+    f(v) + @i
+}
+def caller(w: Wrap, p: Prod Int Int): Int = {
+    let d = dupWrap(p, p);
+    let k = match (w, 0) {
+        (Wrap(x), _) -> (n: Int) -> recB(x + n),
+    };
+    d + applyK(k, 3)
+}
+def main(): Void =
+    printLn(intToStr(caller(Wrap(2), Prod(4, 5))))
+EOF
+"$ABS_SIDRA_BIN" build --no-project --no-cache -O0 --runtime "$SIDRA_RUNTIME" "$TMP_DIR/pf_rollback_e2e.sdr" -o "$TMP_DIR/pf_rb_o0$EXE_EXT"
+"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 --dump-core "$TMP_DIR/pf_rb_o2.core" --runtime "$SIDRA_RUNTIME" "$TMP_DIR/pf_rollback_e2e.sdr" -o "$TMP_DIR/pf_rb_o2$EXE_EXT"
+assert_eq prod_flatten_rollback_e2e "$("$TMP_DIR/pf_rb_o0$EXE_EXT")" "$("$TMP_DIR/pf_rb_o2$EXE_EXT")"
+if grep -q '\$icls\$' "$TMP_DIR/pf_rb_o2.core"; then
+    echo "FAIL [pf_rollback_e2e]: unexpected orphan \$icls\$ in Core dump" >&2
+    exit 1
 fi
