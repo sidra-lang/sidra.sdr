@@ -1,7 +1,7 @@
-use ast.{Type, TyCon, TyComp, TyArr, TyVoid, ScmMono, LitInt, LitStr, VarDecl, emptySpan}
-use core.{Term, TaggedTerm, TmVar, TmLit, TmLet, TmApplyDir, FunDef, CoreProgram, withFunBody}
+use ast.{Type, TyCon, TyComp, TyArr, TyVoid, ScmMono, LitInt, LitStr, LitBool, VarDecl, emptySpan}
+use core.{Term, TaggedTerm, TmVar, TmLit, TmLet, TmIf, TmMakeCls, ClosureSpec, TmApplyDir, FunDef, CoreProgram, withFunBody}
 use core.escape.{computeParamEscapeTablesWithAdts, parameterEscapeRank, runEscapeAnalysisWithTables, updateEscapeAnalysisForChangedFns, finalParamEscapeTables}
-use std.map.{Map, mapNew, mapInsert, mapGet, mapRemove, mapLen}
+use std.map.{Map, mapNew, mapInsert, mapGet, mapRemove, mapLen, mapKeys}
 use std.vec.vecNew
 use std.option.{Some, None}
 
@@ -70,6 +70,97 @@ def rankOf(tables, name: String): Int = match mapGet(tables, name) {
     None -> -1,
 }
 
+def programFor(fs, live, externs, adts, esc): CoreProgram =
+    CoreProgram {
+        coreFns: fs, coreFnNames: live, coreGlobals: Nil, coreExterns: externs,
+        coreExternNames: Nil, coreCExports: Nil, coreCtors: Nil, coreAdtReg: adts,
+        coreAdtNames: Nil, coreEscape: esc, coreVerifiedFns: mapNew(), coreOrigFnNames: mapNew(),
+        coreLiftedFns: mapNew(), coreMonoClsOwner: mapNew(), coreUnseededPolyFns: Nil,
+        coreAliasTys: Nil, coreCtfeFolded: 0,
+    }
+
+def checkRanks(a: MutArray Int, b: MutArray Int, name: String): Void = {
+    if (arrayLen(a) != arrayLen(b)) panic("stale width: " + name);
+    let i = cell 0;
+    while (@i < arrayLen(a)) {
+        if (arrayGet(a, @i) != arrayGet(b, @i)) panic("stale rank: " + name);
+        i <- @i + 1
+    }
+}
+
+def compareTables(program: CoreProgram, seed) = {
+    let actual = finalParamEscapeTables(program, Some(seed));
+    let expected = finalParamEscapeTables(program, None);
+    if (mapLen(actual) != mapLen(expected)) panic("stale table size");
+    for name in mapKeys(expected) {
+        match (mapGet(actual, name), mapGet(expected, name)) {
+            (Some(a), Some(b)) -> {
+                checkRanks(a.etRanks, b.etRanks, name);
+                checkRanks(a.etFvRanks, b.etFvRanks, name)
+            },
+            _ -> panic("missing row: " + name),
+        }
+    };
+    actual
+}
+
+// h(x, y, c) = if c then { let x = direct(y); x } else x.
+// The full solve can visit h before direct raises its first rank. The
+// incremental solve sees the completed rank immediately.
+def checkShadow(reverse: Bool): Void = {
+    let ty = TyCon("String");
+    let arr = TyComp(TyCon("MutArray"), ty);
+    let flag = TyCon("Bool");
+    let direct = readArrayFirst("direct", ty, false);
+    let fs = mapNew();
+    mapInsert(fs, "direct", direct);
+    let externs = mapNew();
+    let adts = mapNew();
+    let (esc, seed) = runEscapeAnalysisWithTables(fs, ["direct"], externs, adts, vecNew());
+    let x = VarDecl { vname: "x", vscm: ScmMono(ty) };
+    let y = VarDecl { vname: "y", vscm: ScmMono(arr) };
+    let c = VarDecl { vname: "c", vscm: ScmMono(flag) };
+    let call = VarDecl { vname: "direct", vscm: direct.fnScm };
+    let rhs = term(ty, TmApplyDir(call, [term(arr, TmVar("y"))]));
+    let inner = term(ty, TmLet(x, rhs, term(ty, TmVar("x"))));
+    let h = FunDef {
+        fnName: "h", fnSpan: emptySpan(), fnScm: ScmMono(TyArr(TyVoid, TyVoid, [ty, arr, flag], ty)),
+        fnParams: [x, y, c], fnFvs: Nil,
+        fnBody: term(ty, TmIf(term(flag, TmVar("c")), inner, term(ty, TmVar("x")))),
+    };
+    mapInsert(fs, "h", h);
+    let names = if (reverse) ["h", "direct"] else ["direct", "h"];
+    let prog = programFor(fs, names, externs, adts, esc);
+    let tables = compareTables(prog, seed);
+    match mapGet(tables, "h") {
+        Some(row) if (arrayLen(row.etRanks) == 3 && parameterEscapeRank(row, 0) == 1
+            && parameterEscapeRank(row, 1) == 1 && parameterEscapeRank(row, 2) == 0) -> (),
+        _ -> panic("expected h ranks [1, 1, 0]"),
+    };
+
+    // Replacing direct changes only h's second rank, then only the
+    // free-variable rank of thunk. Both changes must reach the creator.
+    let literal = term(ty, TmLit(LitStr("fixed")));
+    let thunkScm = ScmMono(TyArr(TyVoid, TyVoid, Nil, ty));
+    let target = VarDecl { vname: "h", vscm: h.fnScm };
+    mapInsert(fs, "thunk", FunDef {
+        fnName: "thunk", fnSpan: emptySpan(), fnScm: thunkScm, fnParams: Nil, fnFvs: [y],
+        fnBody: term(ty, TmApplyDir(target, [literal, term(arr, TmVar("y")), term(flag, TmLit(LitBool(true)))])),
+    });
+    let cls = ClosureSpec { clsEntry: "thunk", clsFvs: ["y"] };
+    let local = VarDecl { vname: "local", vscm: thunkScm };
+    mapInsert(fs, "creator", FunDef {
+        ..direct, fnName: "creator", fnParams: [y], fnBody: term(ty, TmMakeCls(local, cls, literal)),
+    });
+    let allNames = Cons("creator", Cons("thunk", names));
+    let (esc2, seed2) = runEscapeAnalysisWithTables(fs, allNames, externs, adts, vecNew());
+    let group = programFor(fs, allNames, externs, adts, esc2);
+    if (rankOf(compareTables(group, seed2), "creator") != 2) panic("expected capture");
+    mapInsert(fs, "direct", withFunBody(direct, literal));
+    let _ = updateEscapeAnalysisForChangedFns(esc2, seed2, fs, allNames, ["direct"], externs, adts);
+    if (rankOf(compareTables(group, seed2), "creator") != 0) panic("stale capture")
+}
+
 // The layout pass may keep a conservative old rank. The emitter must
 // recover the least solution when an edge is removed.
 def checkReanalysis(reverse: Bool): Void = {
@@ -90,20 +181,10 @@ def checkReanalysis(reverse: Bool): Void = {
     let _ = mapRemove(fs, "dead");
     mapInsert(fs, "clone", readArrayFirst("clone", ty, true));
     let live = if (reverse) ["clone", "forward", "direct"] else ["direct", "forward", "clone"];
-    let prog = CoreProgram {
-        coreFns: fs, coreFnNames: live, coreGlobals: Nil, coreExterns: externs,
-        coreExternNames: Nil, coreCExports: Nil, coreCtors: Nil, coreAdtReg: adts,
-        coreAdtNames: Nil, coreEscape: esc, coreVerifiedFns: mapNew(), coreOrigFnNames: mapNew(),
-        coreLiftedFns: mapNew(), coreMonoClsOwner: mapNew(), coreUnseededPolyFns: Nil,
-        coreAliasTys: Nil, coreCtfeFolded: 0,
-    };
+    let prog = programFor(fs, live, externs, adts, esc);
     let check = (program: CoreProgram) -> {
-        let actual = finalParamEscapeTables(program, Some(seed));
-        let expected = finalParamEscapeTables(program, None);
-        if (mapLen(actual) != mapLen(expected) || rankOf(actual, "dead") != -1) panic("stale entry");
-        for name in program.coreFnNames {
-            if (rankOf(actual, name) != rankOf(expected, name)) panic("stale rank: " + name)
-        };
+        let actual = compareTables(program, seed);
+        if (rankOf(actual, "dead") != -1) panic("stale entry");
         if (rankOf(actual, "forward") != 0) panic("caller rank did not decrease")
     };
     check(prog);
@@ -118,6 +199,8 @@ def checkReanalysis(reverse: Bool): Void = {
 }
 
 def main(): Void = {
+    checkShadow(false);
+    checkShadow(true);
     checkReanalysis(false);
     checkReanalysis(true);
     let functions = mapNew();
