@@ -4411,7 +4411,9 @@ def _run_solver_invariants(sidra: str, z3: str) -> None:
             out_ll.unlink(missing_ok=True)
             emit = run([sidra, "build", "-e", "-o", str(out_ll)], env=env, cwd=p)
             assert emit.returncode == 0, emit.stderr
-            assert out_ll.is_file() and "define " in out_ll.read_text(encoding="utf-8"), emit.stderr
+            assert out_ll.is_file() and any(
+                line.startswith("define ") for line in out_ll.read_text(encoding="utf-8").splitlines()
+            ), f"jobs={jobs} out_ll={out_ll} stderr={emit.stderr!r}"
             result = run([sidra, "verify", "--json", "--solver", z3], env=env, cwd=p)
             assert result.returncode == 0, result
             assert json.loads(result.stdout)["proved"] == 2

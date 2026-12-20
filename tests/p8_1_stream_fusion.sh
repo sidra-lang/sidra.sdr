@@ -287,13 +287,7 @@ cnt=3,left=0
 src|init|cb|v2|cb2|13:3:6:6:6
 60:3:lenxs=2
 3:0:3:0:3:30"
-if [ "$ADV_OUT" != "$ADV_EXP" ]; then
-    echo "FAIL [p8_1_adversarial_native]: expected:" >&2
-    printf '%s\n' "$ADV_EXP" >&2
-    echo "got:" >&2
-    printf '%s\n' "$ADV_OUT" >&2
-    exit 1
-fi
+assert_eq "p8_1_adversarial_native" "$ADV_EXP" "$ADV_OUT"
 "$ABS_SIDRA_BIN" -O0 -o "$TMP_DIR/adversarial_dev$EXE_EXT" "$TMP_DIR/adversarial.sdr"
 assert_eq "p8_1_snapshot_O0_vs_O2" "$ADV_OUT" "$("$TMP_DIR/adversarial_dev$EXE_EXT")"
 echo "PASS [p8_1_adversarial_native]: all red-line non-fusion & snapshot tests passed"
@@ -559,13 +553,7 @@ FOK_EXP="60
 100:7
 4:1:20
 2285000:zero_alloc"
-if [ "$FOK_OUT" != "$FOK_EXP" ]; then
-    echo "FAIL [p8_1_fusion_ok_native]: expected:" >&2
-    printf '%s\n' "$FOK_EXP" >&2
-    echo "got:" >&2
-    printf '%s\n' "$FOK_OUT" >&2
-    exit 1
-fi
+assert_eq "p8_1_fusion_ok_native" "$FOK_EXP" "$FOK_OUT"
 echo "PASS [p8_1_fusion_ok_native]: all fused pipeline results match"
 
 "$ABS_SIDRA_BIN" -O2 -e --dump-core "$TMP_DIR/fusion_ok.sdrcore" -o "$TMP_DIR/fusion_ok_core.ll" "$TMP_DIR/fusion_ok.sdr"
@@ -584,28 +572,16 @@ fi
 if command -v node >/dev/null 2>&1; then
     "$ABS_SIDRA_BIN" -O2 --target js -o "$TMP_DIR/fusion_ok.mjs" "$TMP_DIR/fusion_ok.sdr"
     FOK_JS="$(node "$TMP_DIR/fusion_ok.mjs")"
-    if [ "$FOK_JS" != "$FOK_EXP" ]; then
-        echo "FAIL [p8_1_fusion_ok_js]: mismatch vs native" >&2
-        exit 1
-    fi
+    assert_eq "p8_1_fusion_ok_js" "$FOK_EXP" "$FOK_JS"
     "$ABS_SIDRA_BIN" -O2 --target wasm-gc -o "$TMP_DIR/fusion_ok_wgc.wasm" "$TMP_DIR/fusion_ok.sdr"
     FOK_WGC="$(node "$TMP_DIR/fusion_ok_wgc.mjs")"
-    if [ "$FOK_WGC" != "$FOK_EXP" ]; then
-        echo "FAIL [p8_1_fusion_ok_wasmgc]: mismatch vs native" >&2
-        exit 1
-    fi
+    assert_eq "p8_1_fusion_ok_wasmgc" "$FOK_EXP" "$FOK_WGC"
     "$ABS_SIDRA_BIN" -O2 --target js -o "$TMP_DIR/adversarial.mjs" "$TMP_DIR/adversarial.sdr"
     ADV_JS="$(node "$TMP_DIR/adversarial.mjs")"
-    if [ "$ADV_JS" != "$ADV_EXP" ]; then
-        echo "FAIL [p8_1_adversarial_js]: mismatch vs native" >&2
-        exit 1
-    fi
+    assert_eq "p8_1_adversarial_js" "$ADV_EXP" "$ADV_JS"
     "$ABS_SIDRA_BIN" -O2 --target wasm-gc -o "$TMP_DIR/adversarial_wgc.wasm" "$TMP_DIR/adversarial.sdr"
     ADV_WGC="$(node "$TMP_DIR/adversarial_wgc.mjs")"
-    if [ "$ADV_WGC" != "$ADV_EXP" ]; then
-        echo "FAIL [p8_1_adversarial_wasmgc]: mismatch vs native" >&2
-        exit 1
-    fi
+    assert_eq "p8_1_adversarial_wasmgc" "$ADV_EXP" "$ADV_WGC"
     echo "PASS [p8_1_cross_backend_parity]: Native == JS == WasmGC verified"
 fi
 
@@ -629,7 +605,7 @@ def main(): Void = {
 }
 EOF
 "$ABS_SIDRA_BIN" -O2 --no-cache -e -o "$TMP_DIR/ext_clash/probe.ll" "$TMP_DIR/ext_clash/probe.sdr"
-CLASH_SYMS="$("$PYTHON" - "$TMP_DIR/ext_clash/probe.ll" << 'PYEOF'
+CLASH_SYMS="$("$PYTHON" - "$TMP_DIR/ext_clash/probe.ll" << 'PYEOF' | tr -d '\r'
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
 m_fus = re.search(r'^define [^\n]*@"(__sdr_fn_sample\$fus\$[0-9]+)"\(', ir, re.M)
@@ -668,10 +644,7 @@ PYEOF
         -x ir "$TMP_DIR/ext_clash/${CASE_TAG}.ll" -x none "$TMP_DIR/ext_clash/${CASE_TAG}.o" "$SIDRA_RUNTIME" $HOST_CC_LIBS \
         -o "$TMP_DIR/ext_clash/${CASE_TAG}$EXE_EXT"
     CLASH_OUT="$("$TMP_DIR/ext_clash/${CASE_TAG}$EXE_EXT")"
-    if [ "$CLASH_OUT" != "42" ]; then
-        echo "FAIL [p8_1_extlink_collision]: for $CLASH_SYM expected 42, got: $CLASH_OUT" >&2
-        exit 1
-    fi
+    assert_eq "p8_1_extlink_collision_${CASE_TAG}" "42" "$CLASH_OUT"
 done
 echo "PASS [p8_1_extlink_collision]: fused & region helpers avoided extLink collisions ($CLASH_SYMS -> 42)"
 

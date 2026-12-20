@@ -15,8 +15,10 @@ fi
 
 TEST_DIR="$(cd "$(dirname "$0")" && pwd)"
 "$PYTHON" - "$SIDRA_BIN" "$TEST_DIR" << 'PYEOF'
+import contextlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -31,6 +33,18 @@ class LspClient(BaseLspClient):
     def __init__(self, cwd: str) -> None:
         super().__init__(sidra_bin, cwd)
 
+    def __enter__(self) -> "LspClient":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+
     def notify(self, method: str, params: dict | None = None) -> None:
         self.notify_raw(method, params)
 
@@ -41,11 +55,11 @@ def run_cli_check_json(cwd: Path, entry: Path | None = None, src_root: Path | No
         cmd.extend(["--src-root", str(src_root)])
     if entry is not None:
         cmd.append(str(entry))
-    res = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
+    res = subprocess.run(cmd, cwd=str(cwd), stdin=subprocess.DEVNULL, capture_output=True, text=True)
     return json.loads(res.stdout.strip())
 
 
-with tempfile.TemporaryDirectory(prefix="sidra_p75_lsp_") as td:
+with tempfile.TemporaryDirectory(prefix="sidra_p75_lsp_") as td, contextlib.ExitStack() as stack:
     root = Path(td)
 
     # =========================================================================
@@ -88,7 +102,7 @@ with tempfile.TemporaryDirectory(prefix="sidra_p75_lsp_") as td:
     app_u = app_p.resolve().as_uri()
     unrel_u = unrel_p.resolve().as_uri()
 
-    client = LspClient(str(proj))
+    client = stack.enter_context(LspClient(str(proj)))
     init_resp = client.request("initialize", {"rootUri": proj.resolve().as_uri()})
     assert init_resp["result"]["serverInfo"]["name"] == "sidra-lsp"
     client.notify("initialized", {})
@@ -128,7 +142,9 @@ with tempfile.TemporaryDirectory(prefix="sidra_p75_lsp_") as td:
     core_p.write_text(core_syn, encoding="utf-8")
     cli_syn = run_cli_check_json(proj, core_p)
     assert not cli_syn["ok"] and "syntax" in cli_syn["error"]
-    cli_syn_line = int(cli_syn["error"].split(":", 3)[1])
+    m_syn = re.search(r":(\d+):(\d+):\s*error\[syntax\]", cli_syn["error"])
+    assert m_syn is not None, cli_syn
+    cli_syn_line = int(m_syn.group(1))
     assert d_syn[0]["range"]["start"]["line"] + 1 == cli_syn_line, (d_syn, cli_syn)
     core_p.write_text(core_v1, encoding="utf-8")
 
@@ -294,7 +310,7 @@ with tempfile.TemporaryDirectory(prefix="sidra_p75_lsp_") as td:
 
     # Update sidra.toml on disk to add `extra_dep` -> trigger didChange -> PkgSpec cache invalidates!
     toml_p.write_text(
-        f'name = "pkg_inv_proj"\nversion = "0.1.0"\n\n[deps]\nextra_dep = {{ path = "{ext_dep}" }}\n',
+        f'name = "pkg_inv_proj"\nversion = "0.1.0"\n\n[deps]\nextra_dep = {{ path = "{ext_dep.as_posix()}" }}\n',
         encoding="utf-8",
     )
     client.sync_clear()
