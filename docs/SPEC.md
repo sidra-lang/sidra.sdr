@@ -95,11 +95,11 @@ A block `{ s1; s2; expr }` evaluates statements separated by `;` and yields the 
   - Restrictions: `break`, `continue`, and `?` may not escape a `defer` body (though loops or lambdas declared *within* the `defer` body may use their own local `break`/`continue`/`?`), and `defer` is forbidden inside contract specifications (`requires`, `ensures`, `invariant`, `decreases`) and `assert`/`assume`.
 
 ### 3.2 Control Flow
-- **Conditional**: `if cond { ... }`, `if cond { ... } else { ... }`, `if (cond) thenExpr`, or `if (cond) thenExpr else elseExpr`
-  - Parentheses around `cond` are **optional** when the `then` branch is a `{ ... }` block, and **required** for single-expression `then` branches without braces.
-  - When `else` is omitted, `if cond { ... }` / `if (cond) thenExpr` desugars to `... else ()` (so the `then` branch must have type `Void`). Standard dangling-else resolution attaches `else` to the nearest enclosing `if`.
-- **Loop**: `while cond { ... }` or `while (cond) bodyExpr`
-  - Parentheses around `cond` are **optional** when the body is a `{ ... }` block. Evaluates to `Void`.
+- **Conditional**: `if (cond) thenExpr` or `if (cond) thenExpr else elseExpr`
+  - Parentheses around `cond` are **required**; `thenExpr` and `elseExpr` may be any expression (a bare expression, a `{ ... }` block, or a chained `else if (cond) ...`).
+  - When `else` is omitted, `if (cond) thenExpr` desugars to `if (cond) thenExpr else ()` (so the `then` branch must have type `Void`). Standard dangling-else resolution attaches `else` to the nearest enclosing `if`.
+- **Loop**: `while (cond) bodyExpr` (or with loop contracts `while (cond) invariant ... decreases ... bodyExpr`)
+  - Parentheses around `cond` are **required**; `bodyExpr` may be any expression (a bare expression or a `{ ... }` block). Evaluates to `Void`.
 - **Pattern Match**:
   ```sidra
   match scrutinee {
