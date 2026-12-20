@@ -34,7 +34,8 @@ use core.mono.{rewriteCallsInTermBound, sanitizeVarDecls}
 use core.try_lower.{formContainsTry, lowerFormTries, trackedTryPrims, isTrackedTryPrim}
 use core.effects.lowerEffectsInCoreMode
 use core.contracts.{lowerContractsInProgramFns, lowerTailRecInProgramFns, tryLowerTailRecFn}
-use core.escape.{ParamEscapeSeed, runEscapeAnalysis, runEscapeAnalysisWithTables, updateEscapeAnalysisForChangedFns, runEscapeLayoutOnly, uniquifyCollidingCellBinders}
+use core.escape.{ParamEscapeSeed, adtMayBeInlineCell, runEscapeAnalysis, runEscapeAnalysisWithTables, updateEscapeAnalysisForChangedFns, runEscapeLayoutOnly, uniquifyCollidingCellBinders}
+use core.layout.{newLayoutEnv, unboxedAdtSpecIn}
 use core.fusion.{fuseCoreStreams}
 use core.hof.optimizeCoreCombinatorsWithLabels
 use core.match_tree.{compileMatchTreesInProgram}
@@ -1169,53 +1170,75 @@ def lowerToCoreInternal(inf: InferOutput, escapeMode: EscapeAnalysisMode, runInl
                                 EscLayoutOnly -> (runEscapeLayoutOnly(inf.adtReg, inf.adtNames), None),
                                 EscDisabled -> (emptyEscInfo, None),
                             };
-                            // Whenever full escape analysis runs (`EscFull`), lower self-tail-recursive
-                            // functions that cannot use LLVM `tail call` or Native TRMC (`escFnHasStack`, or under
-                            // `!runInline` where `escFnScopedAllocs` hides a function's TRMC arm) into Core `while`
-                            // loops so `-O`, `-g`, and `-O0` never stack-overflow on plain self-tail arms.
+                            // Whenever full escape analysis runs (`EscFull`), protect Native TRMC candidates
+                            // from being degraded by local stack promotion (prefer O(1)-stack TRMC over local
+                            // `alloca`, never letting `tryLowerTailRecFn` loopify only direct tail arms while
+                            // leaving `Cons(h, f(t))` as non-tail recursion), and lower remaining self-tail-
+                            // recursive functions that cannot use LLVM `tail call` or Native TRMC into Core
+                            // `while` loops so `-O`, `-g`, and `-O0` never stack-overflow on plain self-tail arms.
                             let escapeInfo =
                                 match (seedOpt, parsedContractMode) {
                                   (Some(_), ContractKeep) -> escapeInfo0,
                                   (Some(seed), _) -> {
                                     let keepInLoop = match parsedContractMode { ContractCheck -> true, _ -> false };
                                     let lookupConcreteFn = (fnm: String) -> mapGet(concreteFns, fnm);
+                                    let trmcLayoutEnv = newLayoutEnv(
+                                        inf.adtReg, escapeInfo0.escRecAdts, escapeInfo0.escInlineCycleAdts,
+                                        true, isFreestandingMode(), _ -> false, mapNew(), mapNew()
+                                    );
                                     let loweredNamesRev: Cell (List String) = cell Nil;
+                                    let trmcSuppressedRev: Cell (List String) = cell Nil;
                                     forEach(concreteNames, nm -> {
-                                        let needsLoopFallback =
-                                            mapContains(escapeInfo0.escFnHasStack, nm)
-                                            || (!runInline && match mapGet(escapeInfo0.escFnScopedAllocs, nm) {
-                                                Some(scMap) -> match mapGet(concreteFns, nm) {
-                                                    Some(fd) -> {
-                                                        let skipLets: Map String Bool = mapNew();
-                                                        forEach(mapKeys(scMap), bn -> mapInsert(skipLets, bn, true));
-                                                        match analyzeTrmcFunction(inf.adtReg, lookupConcreteFn, ctx.kExterns, fd, skipLets) {
-                                                            None -> true,
-                                                            Some(_) -> false,
-                                                        }
-                                                    },
-                                                    None -> false,
-                                                },
-                                                None -> false,
-                                            });
-                                        if (needsLoopFallback) {
+                                        let hasStack = mapContains(escapeInfo0.escFnHasStack, nm);
+                                        let scMapOpt = mapGet(escapeInfo0.escFnScopedAllocs, nm);
+                                        if (hasStack || (!runInline && match scMapOpt { Some(_) -> true, None -> false })) {
                                             match mapGet(concreteFns, nm) {
-                                                Some(fd) -> match tryLowerTailRecFn(ctx, fd, false, keepInLoop) {
-                                                    Some(trFd) -> {
-                                                        mapInsert(concreteFns, nm, trFd);
-                                                        loweredNamesRev <- Cons(nm, @loweredNamesRev)
-                                                    },
-                                                    None -> (),
+                                                Some(fd) -> {
+                                                    let skipLets: Map String Bool = mapNew();
+                                                    forEach(scMapOpt, scMap ->
+                                                        forEach(mapKeys(scMap), bn -> mapInsert(skipLets, bn, true))
+                                                    );
+                                                    let isNativeTrmc = match analyzeTrmcFunction(inf.adtReg, lookupConcreteFn, ctx.kExterns, fd, skipLets) {
+                                                        None -> false,
+                                                        Some(plan) ->
+                                                            !adtMayBeInlineCell(inf.adtReg, plan.tpRetTy)
+                                                            && (match unboxedAdtSpecIn(trmcLayoutEnv, plan.tpRetTy) {
+                                                                Some(_) -> false,
+                                                                None -> true,
+                                                            }),
+                                                    };
+                                                    if (isNativeTrmc) {
+                                                        if (hasStack) {
+                                                            mapInsert(escapeInfo0.escFnStackVars, nm, mapNew());
+                                                            let _ = mapRemove(escapeInfo0.escFnHasStack, nm);
+                                                            trmcSuppressedRev <- Cons(nm, @trmcSuppressedRev)
+                                                        }
+                                                    } else if (hasStack || !runInline) {
+                                                        match tryLowerTailRecFn(ctx, fd, false, keepInLoop) {
+                                                            Some(trFd) -> {
+                                                                mapInsert(concreteFns, nm, trFd);
+                                                                loweredNamesRev <- Cons(nm, @loweredNamesRev)
+                                                            },
+                                                            None -> (),
+                                                        }
+                                                    }
                                                 },
                                                 None -> (),
                                             }
                                         }
                                     });
-                                    match listRev(@loweredNamesRev) {
+                                    let updatedEsc = match listRev(@loweredNamesRev) {
                                         Nil -> escapeInfo0,
                                         changedNames -> updateEscapeAnalysisForChangedFns(
                                             escapeInfo0, seed, concreteFns, concreteNames, changedNames, ctx.kExterns, inf.adtReg
                                         ),
-                                    }
+                                    };
+                                    forEach(listRev(@trmcSuppressedRev), nm -> {
+                                        mapInsert(updatedEsc.escFnStackVars, nm, mapNew());
+                                        let _ = mapRemove(updatedEsc.escFnHasStack, nm);
+                                        ()
+                                    });
+                                    updatedEsc
                                   },
                                   _ -> escapeInfo0,
                                 };
