@@ -876,6 +876,54 @@ if ! printf '%s\n' "$CHAIN65_TXT" | grep -Fq "instance (Eq a) => Eq (W65 e a)" |
 fi
 PASS=$((PASS + 1))
 
+# Cross-package `sidra doc dep.lib` from caller `app` must resolve `dep`'s imports inside `dep`
+# (even when `app` has an unimported `inner.sdr` with a conflicting type alias) across text/JSON/HTML
+mkdir -p "$TMP_DIR/doc_xpkg/dep/src" "$TMP_DIR/doc_xpkg/app/src" "$TMP_DIR/doc_xpkg_site"
+cat > "$TMP_DIR/doc_xpkg/dep/sidra.toml" << 'EOF'
+name = "dep"
+version = "0.1.0"
+entry = "src/lib.sdr"
+EOF
+cat > "$TMP_DIR/doc_xpkg/dep/src/inner.sdr" << 'EOF'
+pub type Field t = t
+EOF
+cat > "$TMP_DIR/doc_xpkg/dep/src/lib.sdr" << 'EOF'
+use inner.Field
+pub data Box a { val: Field a } : Eq
+pub def value(): Int = 1
+EOF
+cat > "$TMP_DIR/doc_xpkg/app/sidra.toml" << 'EOF'
+name = "app"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[deps]
+dep = { path = "../dep" }
+EOF
+cat > "$TMP_DIR/doc_xpkg/app/src/inner.sdr" << 'EOF'
+pub type Field t = Int
+EOF
+cat > "$TMP_DIR/doc_xpkg/app/src/main.sdr" << 'EOF'
+use dep.lib.value
+def main(): Void = { let _ = value(); () }
+EOF
+(cd "$TMP_DIR/doc_xpkg/app" && "$ABS_SIDRA" check --no-cache >/dev/null)
+XPKG_TXT="$(cd "$TMP_DIR/doc_xpkg/app" && "$ABS_SIDRA" doc dep.lib)"
+XPKG_JSON="$(cd "$TMP_DIR/doc_xpkg/app" && "$ABS_SIDRA" doc --json --no-stdlib dep.lib)"
+(cd "$TMP_DIR/doc_xpkg/app" && "$ABS_SIDRA" doc --html --no-stdlib --out "$TMP_DIR/doc_xpkg_site" dep.lib >/dev/null)
+XPKG_HTML="$(sed 's/<[^>]*>//g' "$TMP_DIR/doc_xpkg_site/modules/dep.lib.html")"
+XPKG_ABS="$(cd "$TMP_DIR/doc_xpkg/app" && "$ABS_SIDRA" doc "$TMP_DIR/doc_xpkg/dep/src/lib.sdr")"
+XPKG_DEP="$(cd "$TMP_DIR/doc_xpkg/dep" && "$ABS_SIDRA" doc lib)"
+if ! printf '%s\n' "$XPKG_TXT" | grep -Fq "instance (Eq a) => Eq (Box a)" \
+    || ! printf '%s\n' "$XPKG_JSON" | grep -Fq "instance (Eq a) => Eq (Box a)" \
+    || ! printf '%s\n' "$XPKG_HTML" | grep -Fq "instance (Eq a) =&gt; Eq (Box a)" \
+    || ! printf '%s\n' "$XPKG_ABS" | grep -Fq "instance (Eq a) => Eq (Box a)" \
+    || ! printf '%s\n' "$XPKG_DEP" | grep -Fq "instance (Eq a) => Eq (Box a)"; then
+    echo "FAIL [ml_cleanup_doc_cross_pkg_dep]: expected Eq a for dep.lib across named/JSON/HTML/abs/in-dep, got:\n$XPKG_TXT" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
 # Also verify single-file `sidra doc` & `sidra doc --json` on FlowBox + CapOuter + EffOuter
 cat > "$TMP_DIR/doc_single.sdr" << 'EOF'
 instance Eq (Int ->[m] Int) { def (==)(_, _) = true }
