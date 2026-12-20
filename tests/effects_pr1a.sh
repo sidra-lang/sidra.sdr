@@ -89,7 +89,7 @@ def withFail(fallback: Int, f: () -> Int / {Fail String | e}): Int / e =
     }
 
 // Explicit continuation binder `, k` with 3-param `Resume a r e`
-def invokeResume(k: Resume Int Int e, v: Int): Int / e = resume(k, v)
+def invokeResume(k: Resume Int Int e, v: Int): Int / e = resumeWith(k, v)
 
 def withClockExplicitK(now: Int, f: () -> Int / {Clock | e}): Int / e =
     match f() {
@@ -230,7 +230,7 @@ cat > "$TMP_DIR/t02i_resume_soundness.sdr" << 'EOF'
 effect Ask { def ask(): Int }
 effect Clock { def nowMs(): Int }
 
-def runPure(k: Resume Int Int {}): Int = resume(k, 1)
+def runPure(k: Resume Int Int {}): Int = resumeWith(k, 1)
 
 def bad(f: () -> Int / {Ask, Clock}): Int / Clock =
     match f() {
@@ -249,7 +249,7 @@ effect Ask { def ask(): Int }
 
 def bad(f: () -> Int / Ask): Int =
     match f() {
-        effect Ask.ask(), k -> fiberAwait(fiberSpawn(() -> resume(k, 1))),
+        effect Ask.ask(), k -> fiberAwait(fiberSpawn(() -> resumeWith(k, 1))),
     }
 EOF
 expect_check_err "t02j_resume_not_send" "$TMP_DIR/t02j_resume_not_send.sdr" "Send.*Resume|Resume.*Send"
@@ -277,7 +277,7 @@ expect_check_err "t02l_verified_def_rejects_effects" "$TMP_DIR/t02l_verified_pur
 # 2m. Core lowering (`-e`) compiles Layer 3 explicit `, k` handlers on native LLVM target (PR 3)
 cat > "$TMP_DIR/t02m_core_guard.sdr" << 'EOF'
 effect Yield { def yield(x: Int): Void }
-def main(): Int = match { Yield.yield(1); 0 } { effect Yield.yield(_), k -> resume(k, ()) }
+def main(): Int = match { Yield.yield(1); 0 } { effect Yield.yield(_), k -> resumeWith(k, ()) }
 EOF
 set +e
 core_out="$("$SIDRA_BIN" --no-project --no-cache -e "$TMP_DIR/t02m_core_guard.sdr" -o "$TMP_DIR/t02m.ll" 2>&1)"
@@ -790,7 +790,7 @@ cat > "$TMP_DIR/t10d_let_resume_k_escape.sdr" << 'EOF'
 pub effect Clock { def nowMs(): Int, }
 pub effect Ask { def ask(): Int, }
 def outer(c: Cell (Option (Int -> Int)), g: () -> Int / {Ask, Clock}): Int / Clock = match g() {
-    effect Ask.ask(), k -> { let esc = (x: Int) -> resume(k, x); c <- Some(esc); 0 },
+    effect Ask.ask(), k -> { let esc = (x: Int) -> resumeWith(k, x); c <- Some(esc); 0 },
 }
 EOF
 expect_check_err "t10d_let_resume_k_escape" "$TMP_DIR/t10d_let_resume_k_escape.sdr" "unhandled effect 'Clock'"
@@ -807,7 +807,7 @@ expect_check_err "t10e_let_resume_implicit_escape" "$TMP_DIR/t10e_let_resume_imp
 cat > "$TMP_DIR/t10f_let_resume_poly_escape.sdr" << 'EOF'
 pub effect Ask { def ask(): Int, }
 def outer(c: Cell (Option (Int -> Int)), g: () -> Int / {Ask | e}): Int / e = match g() {
-    effect Ask.ask(), k -> { let esc = (x: Int) -> resume(k, x); c <- Some(esc); 0 },
+    effect Ask.ask(), k -> { let esc = (x: Int) -> resumeWith(k, x); c <- Some(esc); 0 },
 }
 EOF
 expect_check_err "t10f_let_resume_poly_escape" "$TMP_DIR/t10f_let_resume_poly_escape.sdr" "effect row variable 'e' escapes"
@@ -1231,7 +1231,7 @@ def bad(): Void = {
     while (@i < 5) {
         let _ = match ({ Yield.yield(@i); @i }) {
             v -> { if (v == 2) break; v },
-            effect Yield.yield(_), k -> resume(k, ()),
+            effect Yield.yield(_), k -> resumeWith(k, ()),
         };
         i <- @i + 1
     }

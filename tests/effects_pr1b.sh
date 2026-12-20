@@ -329,7 +329,7 @@ PASS=$((PASS + 1))
 cat > "$TMP_DIR/t04b_l3_explicit_k.sdr" << 'EOF'
 use std.str.intToStr
 effect Yield { def yield(x: Int): Void }
-def main(): Void = printLn(intToStr(match { Yield.yield(1); 42 } { effect Yield.yield(_), k -> resume(k, ()) }))
+def main(): Void = printLn(intToStr(match { Yield.yield(1); 42 } { effect Yield.yield(_), k -> resumeWith(k, ()) }))
 EOF
 run_native_and_check "t04b_l3_explicit_k_native" "$TMP_DIR/t04b_l3_explicit_k.sdr" "42"
 

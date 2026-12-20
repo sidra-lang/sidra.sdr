@@ -163,7 +163,7 @@ def readHeader(): Int = {
 }
 ```
 
-The compiler prevents `p: ScopedPtr` or a `$Scoped` closure from escaping `withForeign`.
+The compiler prevents `p: ScopedPtr` or a `!NoScoped` closure from escaping `withForeign`.
 
 ---
 

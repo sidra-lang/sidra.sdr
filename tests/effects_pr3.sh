@@ -116,7 +116,7 @@ effect Log {
     def log(msg: String): Void,
 }
 
-def applyK(k: Resume a r e, v: a): r / e = resume(k, v)
+def applyK(k: Resume a r e, v: a): r / e = resumeWith(k, v)
 
 def discardK(k: Resume a r e): Bool / e = tryDiscontinue(k)
 
@@ -140,7 +140,7 @@ def runGen(maxN: Int, logs: Vec String): Int = {
                 vecPush(logs, (if (first) "t1" else "f1") + ":" + (if (second) "t2" else "f2"));
                 vecLen(vals) * 100
             } else {
-                let r = resume(k, ());
+                let r = resumeWith(k, ());
                 let after = tryDiscontinue(k);
                 if (after) vecPush(logs, "bad_after");
                 r
@@ -219,7 +219,7 @@ def runScheduler(): String = {
         }
     };
     // First-class primitive references (resume, discontinue, tryDiscontinue)
-    let resFn: (Resume Int Int {}, Int) -> Int = resume;
+    let resFn: (Resume Int Int {}, Int) -> Int = resumeWith;
     let discFn: (Resume Int Int {}) -> Void = discontinue;
     let tryFn: (Resume Int Int {}) -> Bool = tryDiscontinue;
     let fc1 = match (Ask.ask(1) + 5) {
@@ -280,7 +280,7 @@ def main(): Void = {
             a + b
         } {
             v -> v + 1,
-            effect Inner.inOp(y), k -> resume(k, y * 2),
+            effect Inner.inOp(y), k -> resumeWith(k, y * 2),
         }
     } {
         v -> v,
@@ -297,7 +297,7 @@ def main(): Void = {
             let y = match (Inner.inOp(x) + 10) {
                 effect Inner.inOp(z) -> 1 + resume(z * 4),
             };
-            resume(k, y)
+            resumeWith(k, y)
         },
     };
 
@@ -310,7 +310,7 @@ def main(): Void = {
             a
         } {
             v -> "ok:" + intToStr(v),
-            effect Outer.outOp(x), k -> resume(k, x + 1),
+            effect Outer.outOp(x), k -> resumeWith(k, x + 1),
         }
     } {
         v -> v,
@@ -376,7 +376,7 @@ def main(): Void = {
         },
         effect Mixed.step(x), k -> {
             st <- @st + x;
-            resume(k, x + 1)
+            resumeWith(k, x + 1)
         },
     };
     let r2e1 = runMixed(false);
@@ -460,7 +460,7 @@ def testTransitiveLiveConts(): String = {
         };
         let tok = Ask.ask(prefix);
         match @innerSaved {
-            Some(kIn) -> prefix + ":" + resume(kIn, tok),
+            Some(kIn) -> prefix + ":" + resumeWith(kIn, tok),
             None -> "missing_inner",
         }
     } {
@@ -478,7 +478,7 @@ def testTransitiveLiveConts(): String = {
         i <- @i + 1
     };
     match @outerSaved {
-        Some(kOut) -> resume(kOut, "ok"),
+        Some(kOut) -> resumeWith(kOut, "ok"),
         None -> "missing_outer",
     }
 }
@@ -517,7 +517,7 @@ def main(): Void = {
     };
     gcCollectMajor();
     let resumedVal = match kOpt {
-        Some(k) -> match resume(k, ()) {
+        Some(k) -> match resumeWith(k, ()) {
             effect State.get() -> resume(200),
             effect State.put(_) -> resume(()),
         },
@@ -569,7 +569,7 @@ def workerTask(id: Int): Int = {
                 discontinue(k);
                 x * 2
             } else {
-                resume(k, x + 1)
+                resumeWith(k, x + 1)
             }
         },
     };
@@ -611,7 +611,7 @@ run_native_evac_gc "t04_l3_in_mn_fiber" "$TMP_DIR/t04_l3_in_mn_fiber.sdr" "2474"
 cat > "$TMP_DIR/t05a_double_resume.sdr" << 'EOF'
 effect Ask { def ask(): Int }
 def main(): Int = match Ask.ask() {
-    effect Ask.ask(), k -> { let _ = resume(k, 1); resume(k, 2) },
+    effect Ask.ask(), k -> { let _ = resumeWith(k, 1); resumeWith(k, 2) },
 }
 EOF
 expect_runtime_panic "t05a_double_resume" "$TMP_DIR/t05a_double_resume.sdr" "continuation already resumed"
@@ -627,7 +627,7 @@ expect_runtime_panic "t05b_double_discontinue" "$TMP_DIR/t05b_double_discontinue
 cat > "$TMP_DIR/t05c_resume_after_discontinue.sdr" << 'EOF'
 effect Ask { def ask(): Int }
 def main(): Int = match Ask.ask() {
-    effect Ask.ask(), k -> { discontinue(k); resume(k, 1) },
+    effect Ask.ask(), k -> { discontinue(k); resumeWith(k, 1) },
 }
 EOF
 expect_runtime_panic "t05c_resume_after_discontinue" "$TMP_DIR/t05c_resume_after_discontinue.sdr" "continuation already resumed"
@@ -635,7 +635,7 @@ expect_runtime_panic "t05c_resume_after_discontinue" "$TMP_DIR/t05c_resume_after
 cat > "$TMP_DIR/t05d_discontinue_after_resume.sdr" << 'EOF'
 effect Ask { def ask(): Int }
 def main(): Int = match Ask.ask() {
-    effect Ask.ask(), k -> { let v = resume(k, 1); discontinue(k); v },
+    effect Ask.ask(), k -> { let v = resumeWith(k, 1); discontinue(k); v },
 }
 EOF
 expect_runtime_panic "t05d_discontinue_after_resume" "$TMP_DIR/t05d_discontinue_after_resume.sdr" "continuation already resumed"
@@ -657,7 +657,7 @@ def main(): Int = {
         effect Fail.fail() -> 1,
     };
     match @saved {
-        Some(k) -> match resume(k, ()) {
+        Some(k) -> match resumeWith(k, ()) {
             effect Fail.fail() -> 2,
         },
         None -> 0,
@@ -681,12 +681,12 @@ def main(): Int = {
             effect Inner.inn(), k -> { saved <- Some(k); 0 },
         }
     } {
-        effect Outer.out(), k -> resume(k, 10),
+        effect Outer.out(), k -> resumeWith(k, 10),
     };
     // Outer handler already returned; invoking Outer.out() on the old handler prompt fails closed
     match @saved {
-        Some(k) -> match resume(k, 1) {
-            effect Outer.out(), k2 -> resume(k2, 2),
+        Some(k) -> match resumeWith(k, 1) {
+            effect Outer.out(), k2 -> resumeWith(k2, 2),
         },
         None -> 0,
     }
@@ -754,7 +754,7 @@ PASS=$((PASS + 1))
 cat > "$TMP_DIR/t07_target_l3.sdr" << 'EOF'
 effect Yield { def yield(x: Int): Void }
 def main(): Int = match { Yield.yield(1); 42 } {
-    effect Yield.yield(_), k -> resume(k, ()),
+    effect Yield.yield(_), k -> resumeWith(k, ()),
 }
 EOF
 
@@ -766,7 +766,7 @@ effect Yield { def yield(x: Int): Void }
 verified def bad(x: Int): Int
     requires x >= 0
 = match { Yield.yield(x); x } {
-    effect Yield.yield(_), k -> resume(k, ()),
+    effect Yield.yield(_), k -> resumeWith(k, ()),
 }
 EOF
 expect_cmd_err "t07d_verify_rejects_l3" "error\[effect\]" \
@@ -785,8 +785,8 @@ def work(): Int / {E1, E2} = E1.a(3) + E2.b(4)
 def main(): Void = {
     let r = match work() {
         v -> v,
-        effect E1.a(x), k -> 1 + resume(k, x * 2),
-        effect E2.b(y), k -> 2 + resume(k, y * 3),
+        effect E1.a(x), k -> 1 + resumeWith(k, x * 2),
+        effect E2.b(y), k -> 2 + resumeWith(k, y * 3),
     };
     printLn(intToStr(r))
 }
@@ -799,8 +799,8 @@ effect E1 { def a(x: Int): Int }
 def work(): Int / {E2, E1} = E1.a(3) + E2.b(4)
 def main(): Void = {
     let r = match work() {
-        effect E2.b(y), k -> 2 + resume(k, y * 3),
-        effect E1.a(x), k -> 1 + resume(k, x * 2),
+        effect E2.b(y), k -> 2 + resumeWith(k, y * 3),
+        effect E1.a(x), k -> 1 + resumeWith(k, x * 2),
         v -> v,
     };
     printLn(intToStr(r))
@@ -821,7 +821,7 @@ effect Log { def log(s: String): Void }
 
 def useWider(k: Resume Int Int Log): Int / Log = {
     Log.log("wide");
-    resume(k, 10)
+    resumeWith(k, 10)
 }
 
 def d0(x: Int): Int / Ask = x + Ask.ask()
@@ -842,7 +842,7 @@ def main(): Void = {
     };
     // 6-layer binary diamond = 64 leaves, each yields once
     let dagVal = match d6(1) {
-        effect Ask.ask(), k -> resume(k, 2),
+        effect Ask.ask(), k -> resumeWith(k, 2),
     };
     printLn(intToStr(coerced) + ":" + intToStr(dagVal))
 }
@@ -877,7 +877,7 @@ cat > "$TMP_DIR/t08c_not_send.sdr" << 'EOF'
 use std.conc.{fiberSpawn, fiberAwait}
 effect Yield { def yield(): Void }
 def main(): Int = match { Yield.yield(); 1 } {
-    effect Yield.yield(), k -> fiberAwait(fiberSpawn(() -> resume(k, ()))),
+    effect Yield.yield(), k -> fiberAwait(fiberSpawn(() -> resumeWith(k, ()))),
 }
 EOF
 assert_check_err "t08c_resume_not_send_fiberspawn" "$TMP_DIR/t08c_not_send.sdr" "Send|Resume"
@@ -895,7 +895,7 @@ pub effect Gen {
     def emit(x: Int): Int,
 }
 
-pub def runTwice(k: Resume Int Int {}): Int = resume(k, 7)
+pub def runTwice(k: Resume Int Int {}): Int = resumeWith(k, 7)
 
 pub def genProg(): Int / Gen = {
     let a = Gen.emit(3);
@@ -971,7 +971,7 @@ def runFiber(id: Int): Int = {
                 fiberYield();
                 tries <- @tries + 1
             };
-            resume(k, n + 10)
+            resumeWith(k, n + 10)
         },
     }
 }
@@ -1014,7 +1014,7 @@ def runOnOsThread(id: Int): Int =
         a + b
     } {
         v -> v,
-        effect Step.step(x), k -> resume(k, x * 2),
+        effect Step.step(x), k -> resumeWith(k, x * 2),
     }
 
 def main(): Void = {
@@ -1104,7 +1104,7 @@ def testAcL1ArmOuterAbort(): String = {
             v
         } {
             v -> v,
-            effect Op.op(x), k if (x == 0) -> resume(k, 100),
+            effect Op.op(x), k if (x == 0) -> resumeWith(k, 100),
             effect Op.op(_) -> resume(Fail.fail("boom")),
         }
     } {
@@ -1140,7 +1140,7 @@ def testMixedExplicitKImplicitGuardAbort(): String = {
             Op.op(5)
         } {
             v -> v,
-            effect Op.op(x), k if (x == 0) -> resume(k, 100),
+            effect Op.op(x), k if (x == 0) -> resumeWith(k, 100),
             effect Op.op(x) if (if (x == 5) Fail.fail("mixed_guard_boom") else false) -> resume(x),
             effect Op.op(x) -> resume(x) + 2,
         }
@@ -1200,7 +1200,7 @@ def main(): Void = {
     let saved: Cell (Option (Resume Int Int Reader)) = cell None;
     let _ = captureWith2OpReader(saved, 40);
     let res = match @saved {
-        Some(k) -> match resume(k, 5) {
+        Some(k) -> match resumeWith(k, 5) {
             effect Reader.ask() -> resume(999),
             effect Reader.ask2() -> resume(999),
         },

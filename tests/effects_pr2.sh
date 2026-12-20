@@ -474,7 +474,7 @@ cat > "$TMP_DIR/t04b_never_k.sdr" << 'EOF'
 effect Fail e { def fail(err: e): Never }
 def main(): Int = match Fail.fail("x") {
     v -> v,
-    effect Fail.fail(_), k -> resume(k, 0),
+    effect Fail.fail(_), k -> resumeWith(k, 0),
 }
 EOF
 expect_err_cmd "t04b_never_k" "check" "$TMP_DIR/t04b_never_k.sdr" "error\[effect\].*Never.*, k"
@@ -499,7 +499,7 @@ d"
 cat > "$TMP_DIR/t04f_l3_explicit_k.sdr" << 'EOF'
 use std.str.intToStr
 effect Yield { def yield(x: Int): Void }
-def main(): Void = printLn(intToStr(match { Yield.yield(1); 7 } { effect Yield.yield(_), k -> resume(k, ()) }))
+def main(): Void = printLn(intToStr(match { Yield.yield(1); 7 } { effect Yield.yield(_), k -> resumeWith(k, ()) }))
 EOF
 run_native_only "t04f_l3_explicit_k_native" "$TMP_DIR/t04f_l3_explicit_k.sdr" "7"
 

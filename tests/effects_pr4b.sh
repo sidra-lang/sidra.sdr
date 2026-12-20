@@ -574,8 +574,8 @@ pub def bump(): Int / Counter = {
 pub def runAll(): Int =
     match bump() {
         v -> v,
-        effect Counter.get(), k -> resume(k, 41),
-        effect Counter.put(_), k -> resume(k, ()),
+        effect Counter.get(), k -> resumeWith(k, 41),
+        effect Counter.put(_), k -> resumeWith(k, ()),
     }
 
 pub def compProbe(): Int / Counter = Counter.
@@ -668,8 +668,8 @@ try:
     hov_bump_val = (hov_bump.get("result") or {}).get("contents", {}).get("value", "")
     assert "Counter" in hov_bump_val, f"Expected Counter in bump hover: {hov_bump_val!r}"
 
-    # 3. hover on `k` inside `resume(k, 41)` shows `Resume`
-    hov_k = request("textDocument/hover", {"textDocument": {"uri": uri}, "position": pos_of(valid_text, "resume(k, 41)", 7)})
+    # 3. hover on `k` inside `resumeWith(k, 41)` shows `Resume`
+    hov_k = request("textDocument/hover", {"textDocument": {"uri": uri}, "position": pos_of(valid_text, "resumeWith(k, 41)", 11)})
     hov_k_val = (hov_k.get("result") or {}).get("contents", {}).get("value", "")
     assert "Resume" in hov_k_val, f"Expected Resume in k hover: {hov_k_val!r}"
 
@@ -684,10 +684,10 @@ try:
     expected_get_line = valid_text[:valid_text.index("def get(): Int")].count("\n")
     assert def_line == expected_get_line, f"Expected def line {expected_get_line}, got {def_call}"
 
-    # 6. references on `, k` finds both decl and use in `resume(k, 41)`
+    # 6. references on `, k` finds both decl and use in `resumeWith(k, 41)`
     refs_k = request("textDocument/references", {
         "textDocument": {"uri": uri},
-        "position": pos_of(valid_text, "resume(k, 41)", 7),
+        "position": pos_of(valid_text, "resumeWith(k, 41)", 11),
         "context": {"includeDeclaration": True},
     })
     ref_list = refs_k.get("result") or []
@@ -820,13 +820,13 @@ def g(): Int = match f() {
             rn_res = request("textDocument/rename", {"textDocument": {"uri": uri}, "position": p, "newName": "readVal"}).get("result")
             assert edit_keys(rn_res) == exp_locs, f"order={idx} {label} rename: {rn_res} vs {exp_locs}"
 
-    # 11. P1-3 R2 regression: continuation binder shares the exact same name as effect op (`effect B.read(), read -> resume(read, 2)`)
+    # 11. P1-3 R2 regression: continuation binder shares the exact same name as effect op (`effect B.read(), read -> resumeWith(read, 2)`)
     cont_same_txt = """effect A { def read(): Int }
 effect B { def read(): Int }
 def f(): Int / {A, B} = A.read() + B.read()
 def g(): Int = match f() {
     effect A.read() -> resume(1),
-    effect B.read(), read -> resume(read, 2),
+    effect B.read(), read -> resumeWith(read, 2),
 }
 """
     send({
@@ -840,7 +840,7 @@ def g(): Int = match f() {
     ])
     exp_cont = sorted([
         tok_key(cont_same_txt, ", read ->", 2, 4),
-        tok_key(cont_same_txt, "resume(read, 2)", len("resume("), 4),
+        tok_key(cont_same_txt, "resumeWith(read, 2)", len("resumeWith("), 4),
     ])
     cont_decl_line = cont_same_txt[:cont_same_txt.index(", read ->")].count("\n")
     cont_decl_col = tok_key(cont_same_txt, ", read ->", 2, 4)[1]
@@ -866,7 +866,7 @@ def g(): Int = match f() {
         ("call_B", "B.read()", 3, 1, None, exp_op_b, "readVal"),
         ("arm_B", "effect B.read(),", len("effect B.") + 1, 1, None, exp_op_b, "readVal"),
         ("cont_decl", ", read ->", 3, cont_decl_line, cont_decl_col, exp_cont, "kCont"),
-        ("cont_use", "resume(read, 2)", len("resume(") + 1, cont_decl_line, cont_decl_col, exp_cont, "kCont"),
+        ("cont_use", "resumeWith(read, 2)", len("resumeWith(") + 1, cont_decl_line, cont_decl_col, exp_cont, "kCont"),
     ]:
         p = pos_of(cont_same_txt, needle, offset)
         d_res = request("textDocument/definition", {"textDocument": {"uri": uri}, "position": p}).get("result") or {}
@@ -891,7 +891,7 @@ effect B { def read(): Int }
 def f(): Int / {A, B} = A.read() + B.read()
 def g(): Int = match f() {
     effect A.read() -> resume(1),
-    effect /* fallback for read() */ B.read(), k -> resume(k, 2),
+    effect /* fallback for read() */ B.read(), k -> resumeWith(k, 2),
 }
 """
     send({
@@ -921,7 +921,7 @@ effect B { def read(): Int }
 def f(): Int / {A, B} = A.read() + B.read()
 def g(): Int = match f() {
     effect A.read() -> resume(1),
-    effect B./* dot */read(/* don't block */) /* read */, read -> resume(read, 2),
+    effect B./* dot */read(/* don't block */) /* read */, read -> resumeWith(read, 2),
 }
 """
     send({
@@ -935,13 +935,13 @@ def g(): Int = match f() {
     ])
     exp_cmt_cont = sorted([
         tok_key(cmt_txt, ", read ->", 2, 4),
-        tok_key(cmt_txt, "resume(read, 2)", len("resume("), 4),
+        tok_key(cmt_txt, "resumeWith(read, 2)", len("resumeWith("), 4),
     ])
     for label, needle, offset, exp_locs, new_nm in [
         ("cmt_call_B", "B.read()", 3, exp_cmt_b, "readVal"),
         ("cmt_arm_B", "/* dot */read(", len("/* dot */") + 1, exp_cmt_b, "readVal"),
         ("cmt_cont_decl", ", read ->", 3, exp_cmt_cont, "kCont"),
-        ("cmt_cont_use", "resume(read, 2)", len("resume(") + 1, exp_cmt_cont, "kCont"),
+        ("cmt_cont_use", "resumeWith(read, 2)", len("resumeWith(") + 1, exp_cmt_cont, "kCont"),
     ]:
         p = pos_of(cmt_txt, needle, offset)
         rf_res = request("textDocument/references", {"textDocument": {"uri": uri}, "position": p, "context": {"includeDeclaration": True}}).get("result") or []
@@ -961,7 +961,7 @@ effect B { def read(): Int }
 def f(): Int / {A, B} = A.read() + B.read()
 def g(): Int = match f() {
     effect A.read() -> resume(1),
-    effect B.read(), k -> resume(k, 2),
+    effect B.read(), k -> resumeWith(k, 2),
 }
 def read(): Int = 9
 def callPlain(): Int = read()
@@ -1062,9 +1062,9 @@ run_all_5_modes "t04b_dag" "$TMP_DIR/t04b_dag.sdr" "52:8"
 cat > "$TMP_DIR/t04c_shadow.sdr" << 'EOF'
 use std.str.{intToStr}
 effect State { def get(): Int }
-def resume(x: Int, y: Int): Int = x * 100 + y
+def resumeWith(x: Int, y: Int): Int = x * 100 + y
 def main(): Void = {
-    let a = resume(6, 7);
+    let a = resumeWith(6, 7);
     let b = match State.get() {
         effect State.get() -> 42,
     };
@@ -1080,7 +1080,7 @@ def main(): Void = {
     runConcSim(1, () ->
         match Yield.y() {
             () -> (),
-            effect Yield.y(), k -> Conc.spawn(() -> resume(k, ())),
+            effect Yield.y(), k -> Conc.spawn(() -> resumeWith(k, ())),
         }
     )
 }
@@ -1270,7 +1270,7 @@ def testWithCancelCrossCont(): String = {
         //    - The suspended continuation's cancelled token has NO CancelSource or CancelToken
         //      live on the outer stack (`SdrEffSeg.cancel_tok` is its sole GC root across two
         //      Major GC cycles while suspended).
-        //    - After `resume(k, ())` returns inside `withCancel(c2Tok)`, cancelling `c2Src`
+        //    - After `resumeWith(k, ())` returns inside `withCancel(c2Tok)`, cancelling `c2Src`
         //      verifies `c2Tok` (not `outer2Tok`) is active; after exiting `withCancel(c2Tok)`,
         //      `!isCurrentCancelled()` followed by cancelling `outer2Src` verifies `outer2Tok`
         //      specifically was restored.
@@ -1286,7 +1286,7 @@ def testWithCancelCrossCont(): String = {
                     gcCollectMajor();
                     let outerActive = !isCurrentCancelled();
                     let resumedOk = withCancel(c2Tok, () -> {
-                        let kSawEphemeralCancelled = resume(k, ());
+                        let kSawEphemeralCancelled = resumeWith(k, ());
                         let c2ActiveBefore = !isCurrentCancelled();
                         cancel(c2Src);
                         let c2CancelledAfter = isCurrentCancelled();
@@ -1316,7 +1316,7 @@ def testWithCancelCrossCont(): String = {
         let r3 = match withCancel(b3Tok, () ->
             match withCancel(c3Tok, () -> { Yield.yield(3); false }) {
                 v -> v,
-                effect InnerYield.step(_), k2 -> resume(k2, ()),
+                effect InnerYield.step(_), k2 -> resumeWith(k2, ()),
             }
         ) {
             v -> v,
@@ -1549,8 +1549,8 @@ pub def testStateL3(n: Int): Int = {
     let st = cell 10;
     match stepState(n) {
         v -> v,
-        effect State.get(), k -> resume(k, @st) + 1,
-        effect State.put(v), k -> { st <- v; resume(k, ()) + 2 },
+        effect State.get(), k -> resumeWith(k, @st) + 1,
+        effect State.put(v), k -> { st <- v; resumeWith(k, ()) + 2 },
     }
 }
 
@@ -1582,7 +1582,7 @@ pub def testMultiL3AndL1(): Int = {
         effect Ask.ask() -> resume(100),
         effect Yield.yield(x), k -> {
             acc <- @acc + x;
-            if (x >= 102) discontinue(k) else resume(k, ())
+            if (x >= 102) discontinue(k) else resumeWith(k, ())
         },
     };
     @acc
@@ -1604,8 +1604,8 @@ pub def testNestedSameEff(): Int = {
         a + b
     } {
         v -> v,
-        effect State.get(), k -> resume(k, @outerSt) + 1,
-        effect State.put(v), k -> { outerSt <- v; resume(k, ()) },
+        effect State.get(), k -> resumeWith(k, @outerSt) + 1,
+        effect State.put(v), k -> { outerSt <- v; resumeWith(k, ()) },
     }
 }
 
@@ -1661,7 +1661,7 @@ def main(): Void = {
     let saved: Cell (Option (Resume Void Int Reader)) = cell None;
     let _ = captureHO(saved, 40);
     let escRes = match @saved {
-        Some(k) -> match resume(k, ()) {
+        Some(k) -> match resumeWith(k, ()) {
             effect Reader.ask1() -> resume(999),
             effect Reader.ask2() -> resume(999),
         },
@@ -1759,8 +1759,8 @@ def testStateL3(n: Int): Int = {
     let st = cell 10;
     match stepState(n) {
         v -> v,
-        effect State.get(), k -> resume(k, @st) + 1,
-        effect State.put(v), k -> { st <- v; resume(k, ()) + 2 },
+        effect State.get(), k -> resumeWith(k, @st) + 1,
+        effect State.put(v), k -> { st <- v; resumeWith(k, ()) + 2 },
     }
 }
 
@@ -1777,7 +1777,7 @@ def emitUnderTick(n: Int): Int / Tick = {
 }
 
 def runTickL1(body: () -> a / Tick): a = match body() { effect Tick.tick() -> resume(()) }
-def runTickL3(body: () -> a / Tick): a = match body() { v -> v, effect Tick.tick(), k -> resume(k, ()) }
+def runTickL3(body: () -> a / Tick): a = match body() { v -> v, effect Tick.tick(), k -> resumeWith(k, ()) }
 
 def main(): Void = {
     let flow = () -> emitUnderTick(4);
@@ -1828,8 +1828,8 @@ pub def hL3First(n: Int): Int = {
     let st = cell 10;
     match stepState(n) {
         v -> v,
-        effect State.get(), k -> resume(k, @st) + 1,
-        effect State.put(v), k -> { st <- v; resume(k, ()) + 2 },
+        effect State.get(), k -> resumeWith(k, @st) + 1,
+        effect State.put(v), k -> { st <- v; resumeWith(k, ()) + 2 },
     }
 }
 
@@ -1962,7 +1962,7 @@ def getNested(j: Job (Runner Tick), r: Runner Tick): Runner Tick =
     match j {
         Job { run: f } -> match f() {
             v -> v,
-            effect Probe.probe(), k -> resume(k, r),
+            effect Probe.probe(), k -> resumeWith(k, r),
         },
     }
 
@@ -2010,8 +2010,8 @@ def stateL3(): Int = {
     let st = cell 10;
     match stepState(5) {
         v -> v,
-        effect State.get(), k -> resume(k, @st) + 1,
-        effect State.put(v), k -> { st <- v; resume(k, ()) + 2 },
+        effect State.get(), k -> resumeWith(k, @st) + 1,
+        effect State.put(v), k -> { st <- v; resumeWith(k, ()) + 2 },
     }
 }
 
@@ -2148,7 +2148,7 @@ def runPassK(): Int = match {
             },
         }
     } {
-        effect RelayStep.passK(k), r -> resume(r, resume(k, 100)),
+        effect RelayStep.passK(k), r -> resumeWith(r, resumeWith(k, 100)),
         v -> v,
     }
 } {
@@ -2317,7 +2317,7 @@ def main(): Void = {
     let saved: Cell (Option (Resume Void Int Reader)) = cell None;
     let _ = captureViaContainers(saved, 30);
     let esc = match @saved {
-        Some(k) -> match resume(k, ()) {
+        Some(k) -> match resumeWith(k, ()) {
             effect Reader.ask() -> resume(999),
         },
         None -> -1,
@@ -2325,7 +2325,7 @@ def main(): Void = {
     let savedInd: Cell (Option (Resume Void Int ReaderInd)) = cell None;
     let _ = captureIndirectViaContainers(makeIndirectSuspender(savedInd), 50);
     let escInd = match @savedInd {
-        Some(k) -> match resume(k, ()) {
+        Some(k) -> match resumeWith(k, ()) {
             effect ReaderInd.askInd() -> resume(999),
         },
         None -> -1,
@@ -2449,7 +2449,7 @@ def main(): Void = {
     let wide: List (BoxFn (Int -> Runner Tick / ReaderInd)) = ys;
     let _ = captureIndirectKeffWidened(wide, 50);
     let esc = match @saved {
-        Some(k) -> match resume(k, ()) {
+        Some(k) -> match resumeWith(k, ()) {
             effect ReaderInd.askInd() -> resume(999),
             Runner { tag: t, run: _ } -> t,
         },
@@ -2518,8 +2518,8 @@ pub def runL3Second(n: Int): Int = {
     let st = cell 0;
     match ping(n) {
         v -> v,
-        effect State.get(), k -> resume(k, @st) + 1,
-        effect State.put(v), k -> { st <- v; resume(k, ()) + 1 },
+        effect State.get(), k -> resumeWith(k, @st) + 1,
+        effect State.put(v), k -> { st <- v; resumeWith(k, ()) + 1 },
     }
 }
 
@@ -2534,8 +2534,8 @@ pub def runL3Second(n: Int): Int = {
     let st = cell 0;
     match ping(n) {
         v -> v,
-        effect State.get(), k -> resume(k, @st) + 1,
-        effect State.put(v), k -> { st <- v; resume(k, ()) + 1 },
+        effect State.get(), k -> resumeWith(k, @st) + 1,
+        effect State.put(v), k -> { st <- v; resumeWith(k, ()) + 1 },
     }
 }
 
