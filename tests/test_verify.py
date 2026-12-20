@@ -151,7 +151,7 @@ def _run_m1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
 
         impure_concept = tmp / "impure_concept.sdr"
         impure_concept.write_text(
-            "concept Sneaky a { sneak: a -> Bool }\n"
+            "concept Sneaky a { def sneak(x: a): Bool }\n"
             "instance Sneaky (Cell Int) {\n"
             "    def sneak(c: Cell Int): Bool = { cellSet(c, cellGet(c) + 1); true }\n"
             "}\n"
@@ -242,7 +242,7 @@ def _run_m1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
         # Instance method & extern export contracts parse and check
         inst_ext = tmp / "inst_ext.sdr"
         inst_ext.write_text(
-            "concept Pos a { pos: a -> Int }\n"
+            "concept Pos a { def pos(x: a): Int }\n"
             "instance Pos Int {\n"
             "    def pos(x: Int): Int\n"
             "        requires x >= 0\n"
@@ -560,7 +560,7 @@ def _run_m2(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
             ),
             (
                 "r2_p0_instance_method_verified",
-                "concept Bad a { bad: a -> Int }\n"
+                "concept Bad a { def bad(x: a): Int }\n"
                 "instance Bad Int {\n"
                 "    def bad(x: Int): Int\n"
                 "        ensures r -> false\n"
@@ -904,7 +904,7 @@ def _run_m2(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
             "pub concept SafeDiv a {\n"
             "    def sdiv(x: a, y: a): a\n"
             "}\n"
-            "pub instance SafeDiv Int {\n"
+            "instance SafeDiv Int {\n"
             "    def sdiv(x, y)\n"
             "        requires y != 0\n"
             "    = x / y\n"
@@ -2076,7 +2076,7 @@ def _run_e1_e8(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_
 
         e3_unseed = tmp / "e3_unseedable_poly.sdr"
         e3_unseed.write_text(
-            "concept Exotic a { exoticVal: a -> Int }\n"
+            "concept Exotic a { def exoticVal(x: a): Int }\n"
             "pub def uncalledExotic(x: a): Int\n"
             "    ensures r -> r > 0\n"
             "= exoticVal(x)\n"
@@ -2655,7 +2655,7 @@ def _run_e9_e18(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo
         e9_empty = tmp / "e9_empty_roots.sdr"
         e9_empty_dump = tmp / "e9_empty_roots.sdrcore"
         e9_empty.write_text(
-            "concept Exotic a { rank: a -> Int }\n"
+            "concept Exotic a { def rank(x: a): Int }\n"
             "verified def magnitude(x: a): Int\n"
             "    ensures r -> r == rank(x)\n"
             "= rank(x)\n"
@@ -3703,8 +3703,7 @@ def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, re
             "use std.simd.{SimdLane, lanes}\n"
             "\n"
             "verified def mapBump(fa: f Int): f Int = fmap(fa, (x: Int) -> x + 1)\n"
-            "simdLaneCnt: forall n e. (SimdLane n e) => Simd n e -> Int\n"
-            "verified def simdLaneCnt(v) = lanes(v)\n",
+            "verified def (SimdLane n e) => simdLaneCnt(v: Simd n e): Int = lanes(v)\n",
             encoding="utf-8",
             newline="\n",
         )

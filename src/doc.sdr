@@ -1,13 +1,13 @@
 // Module & API Signature Inspector + Static Site / JSON Generator (`sidra doc`)
 
-use std.control.{forEach, findMap, tryForEach}
+use std.control.{forEach, any, findMap, tryForEach}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listLen, listMap}
 use std.map.{Map, mapNew, mapGet, mapInsert}
 use std.bytes.{bytesNew, bytesPushStr, bytesToString}
 use std.str.{strJoin, strSplitChar, strStartsWith, strEndsWith, strTrim, intToStr}
-use std.path.{pathJoin, pathStem}
+use std.path.{pathJoin, pathStem, pathDirname}
 use sys.fs.{fileExists, readFile, readDir}
 use ast.{
     Span,
@@ -22,16 +22,17 @@ use ast.{
     FieldDecl, VarUnit, VarTuple, VarStruct,
     VariantDef, MethodDecl, MethodImpl, EffectOpDecl,
     Item, ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance, ItEffect,
-    DefAttr, AttrExport, AttrCtor, AttrCStruct, AttrVerified, AttrOpaque, AttrDepWarn, hasAttrOpaque,
+    DefAttr, AttrExport, AttrCtor, AttrCStruct, AttrVerified, AttrOpaque, AttrDerived, hasAttrOpaque, hasAttrDerived,
     Def, ModuleItem, ModDef, ModUse,
     UseSingle, UseMulti, UseGlob, UseAlias, UseSpec, useSpecLocalName,
     prettyType, prettySymbolName, sortUniqueStrings
 }
-use diag.{diagRegisterFile, diagSpanLineCol, clampOffset, clampSpanEnd}
+use diag.{diagRegisterFile, diagSpanLineCol, clampOffset, clampSpanEnd, diagClearErrors}
 use parser.parseFileModuleInFile
 use stdlib_bundle.{builtinModuleKeys, builtinModuleSource}
 use pkg.{findProjectRoot, resolveProjectGraph, buildProjectPkgGraph}
-use loader.PkgSpec
+use loader.{PkgSpec, loadSingleSourceProgramWithPkgsNamed, loadBuiltinStdlibProgram}
+use infer.inferDocDerivedParamNames
 use doc.site.{
     DocItem, DocModule, DocSiteData, DocItemKind, DocData, DocType, DocConcept, DocEffect, DocInstance, DocDef, DocConst, DocExtern,
     DocModuleGroup, DocGrpPackage, DocGrpFile, DocGrpStd, DocGrpSys, docModuleGroupStr,
@@ -78,12 +79,17 @@ def prettyTypeWithModeCaps(ty: Type, modeCaps: Map String (List String)): String
     TyVoid -> "Void",
     TyVar(_) -> prettyType(ty),
     TyFresh(_) -> "_",
-    TyCon(n) -> prettySymbolName(n),
+    TyCon(n) -> if (n == "$bare.Void") "Void" else prettySymbolName(n),
     TyTuple(es) -> "(" + strJoin(listMap(es, e -> prettyTypeWithModeCaps(e, modeCaps)), ", ") + ")",
-    TyArr(m, eff, ps, r) ->
-        "(" + strJoin(listMap(ps, p -> prettyTypeWithModeCaps(p, modeCaps)), ", ") + ") ->"
-            + formatArrCapWithModeCaps(m, modeCaps) + " " + prettyTypeWithModeCaps(r, modeCaps)
-            + formatArrEffTag(eff, true),
+    TyArr(m, eff, ps, r) -> match ps {
+        Cons(TyCon("$bare.Void"), Nil) ->
+            "Void ->" + formatArrCapWithModeCaps(m, modeCaps) + " " + prettyTypeWithModeCaps(r, modeCaps)
+                + formatArrEffTag(eff, true),
+        _ ->
+            "(" + strJoin(listMap(ps, p -> prettyTypeWithModeCaps(p, modeCaps)), ", ") + ") ->"
+                + formatArrCapWithModeCaps(m, modeCaps) + " " + prettyTypeWithModeCaps(r, modeCaps)
+                + formatArrEffTag(eff, true),
+    },
     TyComp(b, a) -> {
         let isHiddenModeArg = match (b, a) {
             (TyCon(_), TyVar(v)) -> isModeVarName(v),
@@ -337,7 +343,7 @@ def formatDefExternPrefix(attrs: List DefAttr): String = match attrs {
     Cons(AttrCtor(_), r) -> "extern init " + formatDefExternPrefix(r),
     Cons(AttrVerified, r) -> "verified " + formatDefExternPrefix(r),
     Cons(AttrOpaque, r) -> "opaque " + formatDefExternPrefix(r),
-    Cons(AttrDepWarn(_, _, _, _), r) -> formatDefExternPrefix(r),
+    Cons(AttrDerived, r) -> formatDefExternPrefix(r),
 }
 
 def isDocPublic(vis: Visibility, item: Item): Bool =
@@ -624,19 +630,97 @@ def extractModuleImports(items: List ModuleItem): List (String, String, String) 
     listRev(@rev)
 }
 
+def docHasInlineDerivedItem(items: List ModuleItem): Bool =
+    any(items, item -> match item {
+        ModDef(_, d) -> hasAttrDerived(d.attrs) && match d.item { ItInstance(false, _, _, _, Nil) -> true, _ -> false },
+        _ -> false,
+    })
+
+// Single source of truth for inline-derived signatures: delegate module name resolution to `loader`
+// and kind/alias-aware `KStar` constraint synthesis to `infer.inferDocDerivedParamNames` (`pass4`).
+def refineDocDerivedItems(
+    realPath: String,
+    src: String,
+    items: List ModuleItem,
+    pkgCtxOpt: Option (PkgSpec, List PkgSpec)
+): List ModuleItem =
+    if (!docHasInlineDerivedItem(items)) items
+    else {
+        let (targetFile, loadedRes) =
+            if (strEndsWith(realPath, " (builtin)")) {
+                let modKey = strSlice(realPath, 0, strLen(realPath) - 10);
+                ("<builtin>/" + modKey, loadBuiltinStdlibProgram(modKey, Nil))
+            } else {
+                let dir = pathDirname(realPath);
+                let searchDir = if (dir == "") "." else dir;
+                let fallbackRoot = PkgSpec { entryLibraryId: "", pkgId: "", pkgName: "", srcRoots: [searchDir], deps: Nil };
+                let loaded = match pkgCtxOpt {
+                    Some((rootSpec, extSpecs)) ->
+                        match loadSingleSourceProgramWithPkgsNamed("<doc-target>", src, rootSpec, extSpecs, Nil) {
+                            Ok(defs) -> Ok(defs),
+                            Err(_) -> loadSingleSourceProgramWithPkgsNamed("<doc-target>", src, fallbackRoot, Nil, Nil),
+                        },
+                    None -> match findProjectRoot(searchDir) {
+                        Some(projDir) -> match resolveProjectGraph(projDir, false, None, true) {
+                            Ok((_, rootPkg, resolvedPkgs)) -> {
+                                let (rootSpec, extSpecs) = buildProjectPkgGraph(rootPkg, resolvedPkgs);
+                                match loadSingleSourceProgramWithPkgsNamed("<doc-target>", src, rootSpec, extSpecs, Nil) {
+                                    Ok(defs) -> Ok(defs),
+                                    Err(_) -> loadSingleSourceProgramWithPkgsNamed("<doc-target>", src, fallbackRoot, Nil, Nil),
+                                }
+                            },
+                            Err(_) -> loadSingleSourceProgramWithPkgsNamed("<doc-target>", src, fallbackRoot, Nil, Nil),
+                        },
+                        None -> loadSingleSourceProgramWithPkgsNamed("<doc-target>", src, fallbackRoot, Nil, Nil),
+                    },
+                };
+                ("<doc-target>", loaded)
+            };
+        let refinedMapOpt = match loadedRes {
+            Ok(rawDefs) -> match inferDocDerivedParamNames(rawDefs, targetFile) {
+                Ok(m) -> Some(m),
+                Err(_) -> None,
+            },
+            Err(_) -> None,
+        };
+        diagClearErrors();
+        match refinedMapOpt {
+            None -> items,
+            Some(tpsBySpan) -> listMap(items, item -> match item {
+                ModDef(vis, d) if (hasAttrDerived(d.attrs)) -> match d.item {
+                    ItInstance(false, cn, Cons(targetTy, Nil), _, Nil) -> {
+                        let spanKey = intToStr(d.dpos.start) + ":" + intToStr(d.dpos.end);
+                        match mapGet(tpsBySpan, spanKey) {
+                            Some(tps) -> {
+                                let newCs = listMap(tps, tp -> ConstraintSpec { conceptName: cn, typeArgs: [TyVar(tp)] });
+                                ModDef(vis, Def { ident: d.ident, dpos: d.dpos, vis: d.vis, attrs: d.attrs, item: ItInstance(false, cn, [targetTy], newCs, Nil) })
+                            },
+                            None -> item,
+                        }
+                    },
+                    _ -> item,
+                },
+                _ -> item,
+            }),
+        }
+    }
+
 def buildDocModule(
     modKey: String,
     group: DocModuleGroup,
     pkgName: String,
     srcLabel: String,
+    realPath: String,
     src: String,
+    pkgCtxOpt: Option (PkgSpec, List PkgSpec),
     showAll: Bool
 ): Result DocModule String = {
     let fid = diagRegisterFile(srcLabel, src);
     let fm = parseFileModuleInFile(src, Nil, fid)?;
-    let items = extractDocItemsRec(src, modKey, srcLabel, fm.items, showAll);
+    let refinedItems = refineDocDerivedItems(realPath, src, fm.items, pkgCtxOpt);
+    let items = extractDocItemsRec(src, modKey, srcLabel, refinedItems, showAll);
     let modDocs = extractModuleDocComment(src);
-    let imports = extractModuleImports(fm.items);
+    let imports = extractModuleImports(refinedItems);
     Ok(DocModule {
         dmKey: modKey,
         dmGroup: group,
@@ -776,13 +860,16 @@ def lookupDepPkg(extSpecs: List PkgSpec, pkgId: String): Option PkgSpec =
 def lookupAlias(deps: List (String, String), alias: String): Option String =
     findMap(deps, pair -> { let (a, pid) = pair; if (a == alias) Some(pid) else None })
 
-def resolveTargetSource(target: String): Result (String, String) String =
+def resolveTargetSource(target: String): Result (String, String, String, Option (PkgSpec, List PkgSpec)) String =
     match builtinModuleSource(target) {
-        Some(src) -> Ok((target + " (builtin)", src)),
+        Some(src) -> {
+            let lbl = target + " (builtin)";
+            Ok((lbl, lbl, src, None))
+        },
         None ->
             if (fileExists(target)) {
                 let src = readFile(target)?;
-                Ok((target, src))
+                Ok((target, target, src, None))
             } else {
                 match findProjectRoot(".") {
                     None -> Err("module or file not found: '" + target + "' (run 'sidra doc' to list available modules)"),
@@ -799,22 +886,23 @@ def resolveTargetSource(target: String): Result (String, String) String =
                                 match resolveModPathInRoots(rootSpec.srcRoots, localSegs) {
                                     Some(fpath) -> {
                                         let src = readFile(fpath)?;
-                                        Ok((target + " (" + fpath + ")", src))
+                                        Ok((target + " (" + fpath + ")", fpath, src, Some((rootSpec, extSpecs))))
                                     },
                                     None ->
                                         match lookupAlias(rootSpec.deps, first) {
                                             Some(depId) -> match lookupDepPkg(extSpecs, depId) {
                                                 Some(dp) -> {
+                                                    let depCtx = Some(buildProjectPkgGraph(dp, resolvedPkgs));
                                                     let depSegs = match rest { Nil -> [dp.pkgName], _ -> rest };
                                                     match resolveModPathInRoots(dp.srcRoots, depSegs) {
                                                         Some(fpath) -> {
                                                             let src = readFile(fpath)?;
-                                                            Ok((target + " (" + fpath + ")", src))
+                                                            Ok((target + " (" + fpath + ")", fpath, src, depCtx))
                                                         },
                                                         None -> match resolveModPathInRoots(dp.srcRoots, rest) {
                                                             Some(fpath) -> {
                                                                 let src = readFile(fpath)?;
-                                                                Ok((target + " (" + fpath + ")", src))
+                                                                Ok((target + " (" + fpath + ")", fpath, src, depCtx))
                                                             },
                                                             None -> Err("module '" + target + "' not found in dependency '" + first + "'"),
                                                         },
@@ -837,7 +925,8 @@ def appendStdlibDocModules(showAll: Bool, outRev: Cell (List DocModule)): Result
         None -> Ok(()),
         Some(src) -> {
             let grp = if (strStartsWith(k, "sys.")) DocGrpSys else DocGrpStd;
-            let dm = buildDocModule(k, grp, docModuleGroupStr(grp), k + " (builtin)", src, showAll)?;
+            let lbl = k + " (builtin)";
+            let dm = buildDocModule(k, grp, docModuleGroupStr(grp), lbl, lbl, src, None, showAll)?;
             outRev <- Cons(dm, @outRev);
             Ok(())
         },
@@ -852,7 +941,7 @@ def collectSiteData(
     let modsRev: Cell (List DocModule) = cell Nil;
     match targetOpt {
         Some(target) -> {
-            let (label, src) = resolveTargetSource(target)?;
+            let (label, realPath, src, pkgCtxOpt) = resolveTargetSource(target)?;
             let isBuiltin = match builtinModuleSource(target) { Some(_) -> true, None -> false };
             let modKey =
                 if (isBuiltin) target
@@ -869,7 +958,7 @@ def collectSiteData(
                 },
                 _ -> (if (isBuiltin) "Sidra Standard Library" else modKey, "", if (isBuiltin) docModuleGroupStr(grp) else ""),
             };
-            let dm = buildDocModule(modKey, grp, pkgName, label, src, showAll)?;
+            let dm = buildDocModule(modKey, grp, pkgName, label, realPath, src, pkgCtxOpt, showAll)?;
             modsRev <- Cons(dm, @modsRev);
             if (forceStdlib && !noStdlib) {
                 appendStdlibDocModules(showAll, modsRev)?
@@ -882,7 +971,8 @@ def collectSiteData(
         },
         None -> match findProjectRoot(".") {
             Some(projDir) -> {
-                let (rootMf, rootSpec, _) = resolveProjectGraph(projDir, false, None, true)?;
+                let (rootMf, rootSpec, resolvedPkgs) = resolveProjectGraph(projDir, false, None, true)?;
+                let pkgCtx = Some(buildProjectPkgGraph(rootSpec, resolvedPkgs));
                 let localMods = cell Nil;
                 forEach(rootSpec.srcRoots, sr -> {
                     if (lstatKind(sr) == 2) {
@@ -897,7 +987,7 @@ def collectSiteData(
                             let fullKey =
                                 if (rootMf.mfName != "" && mKey != rootMf.mfName) rootMf.mfName + "." + mKey
                                 else mKey;
-                            let dm = buildDocModule(fullKey, DocGrpPackage, rootMf.mfName, fpath, src, showAll)?;
+                            let dm = buildDocModule(fullKey, DocGrpPackage, rootMf.mfName, fpath, fpath, src, pkgCtx, showAll)?;
                             modsRev <- Cons(dm, @modsRev);
                             Ok(())
                         },
@@ -1056,11 +1146,12 @@ pub def cmdDoc(args: List String): Result Void String = {
                 match @targetOpt {
                     None -> listAllDocModules(),
                     Some(target) -> {
-                        let (label, src) = resolveTargetSource(target)?;
+                        let (label, realPath, src, pkgCtxOpt) = resolveTargetSource(target)?;
                         let fid = diagRegisterFile(label, src);
                         let fm = parseFileModuleInFile(src, Nil, fid)?;
+                        let refinedItems = refineDocDerivedItems(realPath, src, fm.items, pkgCtxOpt);
                         let linesRev = cell Nil;
-                        renderModuleItems(src, fm.items, @showAll, linesRev, "");
+                        renderModuleItems(src, refinedItems, @showAll, linesRev, "");
                         let out = bytesNew();
                         bytesPushStr(out, "// module ");
                         bytesPushStr(out, label);

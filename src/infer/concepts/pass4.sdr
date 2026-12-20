@@ -9,18 +9,18 @@ use std.str.{intToStr, strJoin}
 use ast.{
     Span, VisPublic, Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyComp, tyEffEmpty, isModeVarName,
     freshSlotIsMode, materializeFreshVarsInType, materializeFreshVarsInConstraints, composeTypes,
-    ftvOrdered, addUniqueStr, tryZipForEach, prettySymbolName, typeListsEqual, ConstraintSpec, FunDep,
-    Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot, schemeBody, VarDecl, Form, ExVar, ExApply,
-    ExAbs, ExLet, MethodImpl, ItForm, ItInstance, Def, mapChildren
+    ftvOrdered, addUniqueStr, tryZipForEach, prettySymbolName, typeListsEqual,
+    ConstraintSpec, FunDep, Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot, schemeBody, VarDecl,
+    Form, ExVar, ExApply, ExAbs, ExLet, MethodImpl, ItForm, ItInstance, Def, hasAttrDerived, mapChildren
 }
 use infer.unify.{
-    warnDeprecatedOnce, Kind, KArr, ConceptInfo, InstanceInfo, InferCtx, modulePrefixOf,
+    Kind, KStar, KArr, VariantInfo, ConceptInfo, InstanceInfo, InferCtx, modulePrefixOf,
     isStrictStdlibSpan, registerInstancePrepend, instancesForConcept, replaceDots, joinMangledTypes,
-    returnPatErr, applyExplicitSubst, renameTypeListForOverlap, overlapUnifyLists, overlapZonkList,
+    returnPatErr, typeErrHint, applyExplicitSubst, renameTypeListForOverlap, overlapUnifyLists, overlapZonkList,
     expandTypeListInner, buildPairMap, zonkKind, unifyKinds, inferTypeKind, checkConstraintsKinds,
     unrollTyComp
 }
-use infer.concepts.types.{joinTypeListStr, instancesOverlap}
+use infer.concepts.types.{joinTypeListStr, instancesOverlap, decomposeAdtType}
 use infer.concepts.residual.{residualBagNew, formatConceptObligation}
 use infer.concepts.ftv.collectFtvsInTypeList
 use infer.concepts.discharge.dischargeSubConstraints
@@ -116,6 +116,44 @@ def checkInstanceOverlap(
         }
     )
 
+def isKindStar(ctx: InferCtx, k: Kind): Bool = match zonkKind(ctx.kindSubst, k) {
+    KStar -> true,
+    _ -> false,
+}
+
+pub def refineInlineDerivedConstraints(
+    ctx: InferCtx,
+    cname: String,
+    expArgs: List Type,
+    tvKinds: Map String Kind,
+    fallbackCs: List ConstraintSpec
+): List ConstraintSpec = match expArgs {
+    Cons(targetTy, Nil) -> match decomposeAdtType(ctx.mutAdtReg, targetTy) {
+        Some((adtName, adtTypeArgs)) -> match mapGet(ctx.mutAdtReg, adtName) {
+            Some(ainfo) -> {
+                let adtSub = buildPairMap(ainfo.typeParams, adtTypeArgs);
+                let usedVars: Map String Bool = mapNew();
+                forEach(ainfo.variants, (vi: VariantInfo) ->
+                    forEach(vi.fieldTypes, ft ->
+                        forEach(ftvOrdered(applyExplicitSubst(ft, adtSub)), v -> mapInsert(usedVars, v, true))
+                    )
+                );
+                let reqTps = foldl(adtTypeArgs, Nil, (acc, ta) -> match ta {
+                    TyVar(v) if (!isModeVarName(v) && mapContains(usedVars, v)) -> match mapGet(tvKinds, v) {
+                        Some(k) if (isKindStar(ctx, k)) -> addUniqueStr(acc, v),
+                        _ -> acc,
+                    },
+                    _ -> acc,
+                });
+                listMap(reqTps, tp -> ConstraintSpec { conceptName: cname, typeArgs: [TyVar(tp)] })
+            },
+            None -> fallbackCs,
+        },
+        None -> fallbackCs,
+    },
+    _ -> fallbackCs,
+}
+
 pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def) String = {
     // Pass 4a: Validate, expand, kind-check and collect all instance headers first so
     // Generic deriving sees every `Field`/`Ctor` instance regardless of declaration order.
@@ -160,11 +198,14 @@ pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def)
                         returnPatErr(d.dpos, "Concept '" + cname + "' arity mismatch")?
                     };
                     let expArgs = expandTypeListInner(ctx, rawArgs, Nil, d.dpos)?;
-                    let instCs = expandConstraintList(ctx, constraints, d.dpos)?;
+                    let instCs0 = expandConstraintList(ctx, constraints, d.dpos)?;
 
                     // Kind-check instance target arguments & constraints
                     let instTvKinds: Map String Kind = mapNew();
-                    checkConstraintsKinds(ctx, instCs, instTvKinds, d.dpos)?;
+                    let isInlineDerived = hasAttrDerived(d.attrs);
+                    if (!isInlineDerived) {
+                        checkConstraintsKinds(ctx, instCs0, instTvKinds, d.dpos)?
+                    };
                     let pinnedArgsRev = cell Nil;
                     tryZipForEach(expArgs, cinfo.paramKinds, (ta, pk) -> {
                         let ak = inferTypeKind(ctx, ta, instTvKinds, d.dpos)?;
@@ -177,13 +218,17 @@ pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def)
                         Ok(())
                     })?;
                     let expArgsFinal = listRev(@pinnedArgsRev);
-
+                    let instCs =
+                        if (isInlineDerived) {
+                            let refined = refineInlineDerivedConstraints(ctx, cname, expArgsFinal, instTvKinds, instCs0);
+                            checkConstraintsKinds(ctx, refined, instTvKinds, d.dpos)?;
+                            refined
+                        } else instCs0;
                     let instTvs = foldl(instCs, collectFtvsInTypeList(expArgsFinal), (acc, c: ConstraintSpec) ->
                         foldl(collectFtvsInTypeList(c.typeArgs), acc, addUniqueStr)
                     );
                     let matArgsFinal = listMap(expArgsFinal, t -> materializeFreshVarsInType(instTvs, t));
                     let matInstCs = materializeFreshVarsInConstraints(instTvs, instCs);
-
                     pendingRev <- Cons(PendingInstance {
                         piDef: d,
                         piIsNeg: isNeg,
@@ -228,26 +273,20 @@ pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def)
         };
         tryForEach(effectiveImpls, (mi: MethodImpl) ->
             if (conceptHasMatchingMethod(cname, cinfo.methods, mi.implName)) {
-                if (cname == "Eq" && mi.implName == "eq") {
-                    warnDeprecatedOnce(
-                        ctx,
-                        mi.implBody.pos,
-                        "eq_method_name",
-                        "'def eq' in 'instance Eq' is deprecated",
-                        "use 'def (==)' instead"
-                    )
-                };
                 Ok(())
-            } else if (cname == "Eq" && mi.implName == "$op$bang_eq") {
-                warnDeprecatedOnce(
-                    ctx,
+            } else if (cname == "Eq" && mi.implName == "eq") {
+                Err(typeErrHint(
                     mi.implBody.pos,
-                    "eq_ne_method",
-                    "method '(!=)' in 'instance Eq' is redundant and ignored",
+                    "Instance of 'Eq' defines unknown method 'eq'",
+                    "use 'def (==)' instead of 'def eq'"
+                ))
+            } else if (cname == "Eq" && mi.implName == "$op$bang_eq") {
+                Err(typeErrHint(
+                    mi.implBody.pos,
+                    "Instance of 'Eq' defines unknown method '(!=)'",
                     "remove 'def (!=)'; '!=' is derived automatically from '=='"
-                );
-                Ok(())
-            } else returnPatErr(mi.implBody.pos, "Instance of '" + cname + "' defines unknown method '" + mi.implName + "'")
+                ))
+            } else returnPatErr(mi.implBody.pos, "Instance of '" + cname + "' defines unknown method '" + prettySymbolName(mi.implName) + "'")
         )?;
         tryForEach(cinfo.methods, entry -> {
             let (expectedName, expectedScm) = entry;

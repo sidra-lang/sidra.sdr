@@ -2220,13 +2220,12 @@ def main() -> int:
         })
         assert prep_mod.get("result") is not None, f"expected prepareRename on `mod` to succeed, got: {prep_mod}"
 
-        # (ac) Deprecated syntax emits LSP Warning (severity == 2) diagnostics on successful check
+        # (ac) Deprecated prelude symbol emits LSP Warning (severity == 2) diagnostics on successful check
         ac_dir = root / "dep_warn_lsp"
         ac_dir.mkdir(parents=True)
         ac_path = ac_dir / "main.sdr"
         ac_src = (
-            "concept OldC a { val: a -> Int }\n"
-            "def main(): Void = ()\n"
+            "def main(): Void = { let _ = cellNew(1); () }\n"
         )
         ac_path.write_text(ac_src, encoding="utf-8")
         ac_uri = path_to_uri(ac_path)
