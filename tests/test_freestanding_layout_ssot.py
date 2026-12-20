@@ -231,7 +231,27 @@ def test_direct_layout_api_invariants(sidra: str, repo_root: Path) -> None:
             '    let wBeforeC2 = @rst.lvsTotalWork;\n'
             '    let rc2 = resTag(validateTypeLayoutIn(renv, rst, TyCon("C"), 8, false));\n'
             '    let wAfterC2 = @rst.lvsTotalWork;\n'
-            '    printLn("rb=" + rc0 + "|" + rc2 + "|cached=" + intToStr(mapLen(rst.lvsValidated)) + "|active=" + intToStr(mapLen(rst.lvsActiveAdtCount)) + "|c_hit=" + (if (wBeforeC2 == wAfterC2) "1" else "0") + "|a_err=" + (if (ra1 == "ok") "0" else "1") + "|b_err=" + (if (rb2 == "ok") "0" else "1"))\n'
+            '    printLn("rb=" + rc0 + "|" + rc2 + "|cached=" + intToStr(mapLen(rst.lvsValidated)) + "|active=" + intToStr(mapLen(rst.lvsActiveAdtCount)) + "|c_hit=" + (if (wBeforeC2 == wAfterC2) "1" else "0") + "|a_err=" + (if (ra1 == "ok") "0" else "1") + "|b_err=" + (if (rb2 == "ok") "0" else "1"));\n'
+            '    // 5. Deep finite non-recursive Box^65 (CArray N1 Int) cold vs warm invariance (R3 P1)\n'
+            '    let breg = mapNew();\n'
+            '    mapInsert(breg, "Box", AdtInfo {\n'
+            '        adtName: "Box", typeParams: ["a"],\n'
+            '        variants: [mkV("Box", 0, [TyVar("a")])],\n'
+            '        isCStruct: false, isOpaque: false,\n'
+            '    });\n'
+            '    let benv = newLayoutEnvFromAdtReg(breg, ["Box"], true);\n'
+            '    let bone = TyComp(TyCon("Box"), arr("N1", TyCon("Int")));\n'
+            '    let bcur = cell bone;\n'
+            '    let bi = cell 1;\n'
+            '    while (@bi < 65) { bcur <- TyComp(TyCon("Box"), @bcur); bi <- @bi + 1 };\n'
+            '    let bst = newLayoutValidateState();\n'
+            '    let bcold = resTag(validateTypeLayoutIn(benv, bst, @bcur, 8, false));\n'
+            '    let w1 = @bst.lvsTotalWork;\n'
+            '    let c1 = mapLen(bst.lvsValidated);\n'
+            '    let a1 = mapLen(bst.lvsActiveAdtCount);\n'
+            '    let bshort = resTag(validateTypeLayoutIn(benv, bst, bone, 8, false));\n'
+            '    let bwarm = resTag(validateTypeLayoutIn(benv, bst, @bcur, 8, false));\n'
+            '    printLn("finite65=" + bcold + "|" + bshort + "|" + bwarm + "|w=" + intToStr(w1) + "/" + intToStr(@bst.lvsTotalWork) + "|c=" + intToStr(c1) + "/" + intToStr(mapLen(bst.lvsValidated)) + "|a=" + intToStr(a1) + "/" + intToStr(mapLen(bst.lvsActiveAdtCount)))\n'
             '}\n',
             encoding="utf-8",
         )
@@ -250,6 +270,7 @@ def test_direct_layout_api_invariants(sidra: str, repo_root: Path) -> None:
         assert lines[4] == "scc16=ok work=17 cached=17", lines
         assert lines[5] == "nocarr_reach=false", lines
         assert lines[6] == "rb=ok|ok|cached=1|active=0|c_hit=1|a_err=1|b_err=1", lines
+        assert lines[7] == "finite65=ok|ok|ok|w=65/65|c=65/65|a=0/0", lines
 
 
 def main() -> int:
@@ -386,6 +407,31 @@ def main() -> int:
         assert rw.returncode != 0 and "exceeded concrete type size limit" in outw, outw
         assert len(outw.encode("utf-8")) < 1024 and outw.count("...") == 1, f"wide tuple diag not truncated: len={len(outw)} ellipses={outw.count('...')}\n{outw}"
     cases += 1
+
+    # Finite non-recursive deep nesting (R3 P1): Box^65 / Box^128 order independence for CArray, Simd, and swapped fields
+    box_hdr = "data Box a { val: a }\ntype B8 a = Box (Box (Box (Box (Box (Box (Box (Box a)))))))\n"
+    b65_ca = "B8 (B8 (B8 (B8 (B8 (B8 (B8 (B8 (Box (CArray N1 Int)))))))))"
+    b65_simd = "B8 (B8 (B8 (B8 (B8 (B8 (B8 (B8 (Box (Simd L4 Int)))))))))"
+    b128_ca = "B8 (B8 (B8 (B8 (B8 (B8 (B8 (B8 (B8 (B8 (B8 (B8 (B8 (B8 (B8 (B8 (CArray N1 Int))))))))))))))))"
+    b65_bad = "B8 (B8 (B8 (B8 (B8 (B8 (B8 (B8 (Box (CArray N0 Int)))))))))"
+    finite_nest_cases = [
+        ("box65_ca_short_first", f"{box_hdr}type One = Box (CArray N1 Int)\ntype Many = {b65_ca}\ndef main(): Void = ()\n", True, ""),
+        ("box65_ca_long_first", f"{box_hdr}type Many = {b65_ca}\ntype One = Box (CArray N1 Int)\ndef main(): Void = ()\n", True, ""),
+        ("box65_ca_only", f"{box_hdr}type Many = {b65_ca}\ndef main(): Void = ()\n", True, ""),
+        ("box128_ca_only", f"{box_hdr}type Many = {b128_ca}\ndef main(): Void = ()\n", True, ""),
+        ("box65_pair_ca_fwd", f"{box_hdr}data Pair {{ a: Box (CArray N1 Int), b: {b65_ca} }}\ndef main(): Void = ()\n", True, ""),
+        ("box65_pair_ca_rev", f"{box_hdr}data Pair {{ a: {b65_ca}, b: Box (CArray N1 Int) }}\ndef main(): Void = ()\n", True, ""),
+        ("box65_simd_short_first", f"{box_hdr}type One = Box (Simd L4 Int)\ntype Many = {b65_simd}\ndef main(): Void = ()\n", True, ""),
+        ("box65_simd_long_first", f"{box_hdr}type Many = {b65_simd}\ntype One = Box (Simd L4 Int)\ndef main(): Void = ()\n", True, ""),
+        ("box65_pair_simd_fwd", f"{box_hdr}data Pair {{ a: Box (Simd L4 Int), b: {b65_simd} }}\ndef main(): Void = ()\n", True, ""),
+        ("box65_pair_simd_rev", f"{box_hdr}data Pair {{ a: {b65_simd}, b: Box (Simd L4 Int) }}\ndef main(): Void = ()\n", True, ""),
+        ("box65_bad_short_first", f"{box_hdr}type One = Box (CArray N1 Int)\ntype Many = {b65_bad}\ndef main(): Void = ()\n", False, "Invalid CArray length marker"),
+        ("box65_bad_long_first", f"{box_hdr}type Many = {b65_bad}\ntype One = Box (CArray N1 Int)\ndef main(): Void = ()\n", False, "Invalid CArray length marker"),
+    ]
+    for label, src, ok, sub in finite_nest_cases:
+        for jobs in (1, 4):
+            assert_3modes(sidra, z3_bin, f"{label}_j{jobs}", src, ok, sub, jobs=jobs)
+            cases += 1
 
     # 3. Exact Core ADT representation & 1 GiB boundaries across all target element classes
     boundaries = [
