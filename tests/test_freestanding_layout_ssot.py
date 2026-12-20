@@ -53,12 +53,12 @@ def assert_3modes(
                     assert expect_substr in out, f"[{name}] {mname} expected {expect_substr!r} in:\n{out}"
 
 
-def test_cross_module_cache(sidra: str, z3_bin: str | None) -> None:
-    """Verify cold vs warm `.sdri` cache consistency across multi-module freestanding projects."""
+def test_freestanding_multimod_repeat(sidra: str, z3_bin: str | None) -> None:
+    """Verify repeated multi-module freestanding validation consistency (freestanding disables check cache)."""
     for label, inner_n, expect_ok in [("ok_1024", 1024, True), ("ovf_1025", 1025, False)]:
-        with tempfile.TemporaryDirectory(prefix=f"sidra_layout_cache_{label}_") as td:
+        with tempfile.TemporaryDirectory(prefix=f"sidra_layout_fs_mm_{label}_") as td:
             root = Path(td)
-            (root / "sidra.toml").write_text('[package]\nname = "fs_cache_test"\nversion = "0.1.0"\n', encoding="utf-8")
+            (root / "sidra.toml").write_text('[package]\nname = "fs_mm_test"\nversion = "0.1.0"\n', encoding="utf-8")
             src_dir = root / "src"
             src_dir.mkdir()
             (src_dir / "defs.sdr").write_text(
@@ -71,7 +71,7 @@ def test_cross_module_cache(sidra: str, z3_bin: str | None) -> None:
                 "def main(): Void = ()\n",
                 encoding="utf-8",
             )
-            for run_idx in range(2):  # run 0 = cold cache, run 1 = warm cache
+            for run_idx in range(2):
                 r_chk = run_cmd([sidra, "check", "--freestanding", "--src-root", str(src_dir), str(src_dir / "main.sdr")], cwd=str(root))
                 r_ir = run_cmd(
                     [sidra, "build", "--freestanding", "--src-root", str(src_dir), "-O2", "-e", "-o", str(root / f"out_{run_idx}.ll"), str(src_dir / "main.sdr")],
@@ -87,9 +87,120 @@ def test_cross_module_cache(sidra: str, z3_bin: str | None) -> None:
                 for mname, r in checks:
                     out = r.stdout + r.stderr
                     if expect_ok:
-                        assert r.returncode == 0, f"[cache-{label}-run{run_idx}] {mname} expected OK:\n{out}"
+                        assert r.returncode == 0, f"[fs-mm-{label}-run{run_idx}] {mname} expected OK:\n{out}"
                     else:
-                        assert r.returncode != 0 and "1 GiB" in out, f"[cache-{label}-run{run_idx}] {mname} expected 1 GiB err:\n{out}"
+                        assert r.returncode != 0 and "1 GiB" in out, f"[fs-mm-{label}-run{run_idx}] {mname} expected 1 GiB err:\n{out}"
+
+
+def test_normal_mode_simd_sdri_cache(sidra: str) -> None:
+    """Verify real incremental `.sdri` cache stats (`miss -> hit -> sdri_hit`) and invalidation on partial Simd edit."""
+    for jobs in (1, 4):
+        with tempfile.TemporaryDirectory(prefix=f"sidra_layout_sdri_j{jobs}_") as td:
+            root = Path(td)
+            (root / "sidra.toml").write_text('[package]\nname = "simd_sdri_test"\nversion = "0.1.0"\n', encoding="utf-8")
+            src_dir = root / "src"
+            src_dir.mkdir()
+            cache_dir = root / "cache"
+            env_extra = {"SIDRA_CACHE_DIR": str(cache_dir), "SIDRA_CACHE_STATS": "1", "SIDRA_JOBS": str(jobs)}
+            (src_dir / "defs.sdr").write_text("pub data Holder { x: Simd L4 Int }\n", encoding="utf-8")
+            (src_dir / "main.sdr").write_text(
+                "use defs.Holder\npub def take(h: Holder): Int = 0\ndef main(): Void = ()\n",
+                encoding="utf-8",
+            )
+            r0 = run_cmd([sidra, "check"], cwd=str(root), env_extra=env_extra)
+            assert r0.returncode == 0 and "check=miss" in (r0.stdout + r0.stderr), f"[sdri j={jobs} r0]:\n{r0.stdout}\n{r0.stderr}"
+
+            r1 = run_cmd([sidra, "check"], cwd=str(root), env_extra=env_extra)
+            assert r1.returncode == 0 and "check=hit" in (r1.stdout + r1.stderr), f"[sdri j={jobs} r1]:\n{r1.stdout}\n{r1.stderr}"
+
+            (src_dir / "main.sdr").write_text(
+                "use defs.Holder\npub def take(h: Holder): Int = 1\ndef main(): Void = ()\n",
+                encoding="utf-8",
+            )
+            r2 = run_cmd([sidra, "check"], cwd=str(root), env_extra=env_extra)
+            assert r2.returncode == 0 and "check=sdri_hit" in (r2.stdout + r2.stderr), f"[sdri j={jobs} r2]:\n{r2.stdout}\n{r2.stderr}"
+
+            (src_dir / "defs.sdr").write_text("pub data Holder { x: Simd L4 Bool }\n", encoding="utf-8")
+            r3 = run_cmd([sidra, "check"], cwd=str(root), env_extra=env_extra)
+            out3 = r3.stdout + r3.stderr
+            assert r3.returncode != 0 and "Invalid SIMD vector type" in out3, f"[sdri j={jobs} r3]:\n{out3}"
+
+
+def test_direct_layout_api_invariants(sidra: str, repo_root: Path) -> None:
+    """Directly test `core.layout` API: Tarjan linear work on cyclic-leaf D16 and ptrSize=4/8 state isolation."""
+    rt_env = os.environ.get("SIDRA_RUNTIME", "")
+    rt_lib = Path(rt_env).resolve() if rt_env else (repo_root / "build" / "libsidra_runtime.a")
+    if not rt_lib.exists():
+        return
+    exe_ext = os.environ.get("EXE_EXT", "")
+    parsec_src = os.environ.get("PARSEC_PKG_SRC", "")
+    with tempfile.TemporaryDirectory(prefix="sidra_layout_api_") as td:
+        src = Path(td) / "api_probe.sdr"
+        out_bin = Path(td) / f"api_probe{exe_ext}"
+        src.write_text(
+            'use ast.{Type, TyCon, TyVar, TyComp, ScmMono}\n'
+            'use core.layout.{newLayoutEnvFromAdtReg, newLayoutValidateState, validateTypeLayoutIn, typeSizeAndAlignIn, layoutOverflowError}\n'
+            'use infer.unify.{AdtInfo, VariantInfo}\n'
+            'use std.str.intToStr\n'
+            'use std.map.{mapNew, mapInsert, mapLen}\n'
+            'def arr(n: String, a: Type): Type = TyComp(TyComp(TyCon("CArray"), TyCon(n)), a)\n'
+            'def mkV(n: String, tag: Int, fs: List Type): VariantInfo = VariantInfo {\n'
+            '    vname: n, tag: tag, fieldNames: None, fieldTypes: fs, ctorScm: ScmMono(TyCon(n))\n'
+            '}\n'
+            'def resTag(r: Result Void String): String = match r { Ok(_) -> "ok", Err(s) -> s }\n'
+            'def main(): Void = {\n'
+            '    let reg = mapNew();\n'
+            '    mapInsert(reg, "Holder", AdtInfo {\n'
+            '        adtName: "Holder", typeParams: Nil,\n'
+            '        variants: [mkV("Holder", 0, [arr("N65536", arr("N2049", TyCon("Ptr")))])],\n'
+            '        isCStruct: false, isOpaque: false,\n'
+            '    });\n'
+            '    let env = newLayoutEnvFromAdtReg(reg, ["Holder"], true);\n'
+            '    let st = newLayoutValidateState();\n'
+            '    let r4 = resTag(validateTypeLayoutIn(env, st, TyCon("Holder"), 4, false));\n'
+            '    let r8same = resTag(validateTypeLayoutIn(env, st, TyCon("Holder"), 8, false));\n'
+            '    let r8fresh = resTag(validateTypeLayoutIn(env, newLayoutValidateState(), TyCon("Holder"), 8, false));\n'
+            '    printLn("ptr4=" + r4);\n'
+            '    printLn("ptr8_same=" + r8same);\n'
+            '    printLn("ptr8_fresh=" + r8fresh);\n'
+            '    let dreg = mapNew();\n'
+            '    let names = cell ["D0"];\n'
+            '    mapInsert(dreg, "D0", AdtInfo {\n'
+            '        adtName: "D0", typeParams: ["a"],\n'
+            '        variants: [mkV("End", 0, [arr("N4", TyVar("a"))]), mkV("Next", 1, [TyComp(TyCon("D0"), TyVar("a"))])],\n'
+            '        isCStruct: false, isOpaque: false,\n'
+            '    });\n'
+            '    let i = cell 1;\n'
+            '    while (@i <= 16) {\n'
+            '        let nm = "D" + intToStr(@i);\n'
+            '        let prev = TyComp(TyCon("D" + intToStr(@i - 1)), TyVar("a"));\n'
+            '        mapInsert(dreg, nm, AdtInfo {\n'
+            '            adtName: nm, typeParams: ["a"],\n'
+            '            variants: [mkV(nm, 0, [prev, prev])],\n'
+            '            isCStruct: false, isOpaque: false,\n'
+            '        });\n'
+            '        names <- Cons(nm, @names);\n'
+            '        i <- @i + 1\n'
+            '    };\n'
+            '    let denv = newLayoutEnvFromAdtReg(dreg, @names, true);\n'
+            '    let dst = newLayoutValidateState();\n'
+            '    let rd16 = resTag(validateTypeLayoutIn(denv, dst, TyComp(TyCon("D16"), TyCon("Int")), 8, false));\n'
+            '    printLn("d16=" + rd16 + " work=" + intToStr(@dst.lvsTotalWork) + " cached=" + intToStr(mapLen(dst.lvsValidated)))\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        build_cmd = [sidra, "build", "--no-cache", "--dev", "--runtime", str(rt_lib)]
+        if parsec_src:
+            build_cmd.extend(["--no-project", "--src-root", str(repo_root / "src"), "--pkg", f"parsec={parsec_src}"])
+        build_cmd.extend([str(src), "-o", str(out_bin)])
+        r_b = run_cmd(build_cmd, cwd=str(repo_root), timeout=60)
+        assert r_b.returncode == 0, f"api_probe build failed:\n{r_b.stdout}\n{r_b.stderr}"
+        r_run = run_cmd([str(out_bin)], timeout=20)
+        assert r_run.returncode == 0, f"api_probe exec failed:\n{r_run.stdout}\n{r_run.stderr}"
+        lines = [ln.strip() for ln in r_run.stdout.splitlines() if ln.strip()]
+        assert lines[0] == "ptr4=ok", lines
+        assert "1 GiB" in lines[1] and lines[1] == "ptr8_same=" + lines[2].split("=", 1)[1], lines
+        assert lines[3] == "d16=ok work=17 cached=17", lines
 
 
 def main() -> int:
@@ -123,14 +234,73 @@ def main() -> int:
     )
     cases += 1
 
-    # 2. DAG sharing linearity (28-layer Simd diamond, 24-layer CArray diamond, 128-layer Box chain)
+    # Branching non-regular recursion (P1-2): tuple ((a,a)), Duo a a, and finite exponential Bin18
+    # must fail closed fast with bounded memory, while non-layout controls pass immediately.
+    assert_3modes(
+        sidra, z3_bin, "grow_pair_layout",
+        "data Grow a { v: CArray N4 Int, next: Grow ((a, a)) }\ndef take(g: Grow Int): Int = 0\ndef main(): Void = ()\n",
+        False, "exceeded concrete type size limit",
+    )
+    assert_3modes(
+        sidra, z3_bin, "grow_duo_layout",
+        "data Duo a b { l: a, r: b }\ndata Grow a { v: CArray N4 Int, next: Grow (Duo a a) }\ndef take(g: Grow Int): Int = 0\ndef main(): Void = ()\n",
+        False, "exceeded concrete type size limit",
+    )
+    assert_3modes(
+        sidra, z3_bin, "grow_pair_nolayout",
+        "data Grow a { v: Int, next: Grow ((a, a)) }\ndef take(g: Grow Int): Int = 0\ndef main(): Void = ()\n",
+        True,
+    )
+    assert_3modes(
+        sidra, z3_bin, "grow_duo_nolayout",
+        "data Duo a b { l: a, r: b }\ndata Grow a { v: Int, next: Grow (Duo a a) }\ndef take(g: Grow Int): Int = 0\ndef main(): Void = ()\n",
+        True,
+    )
+    bin_lines = ["data X0 a { end: CArray N1 Int }"] + [f"data X{i} a {{ next: X{i-1} ((a, a)) }}" for i in range(1, 19)]
+    assert_3modes(
+        sidra, z3_bin, "bin18_bounded",
+        "\n".join(bin_lines) + "\ndef take(x: X18 Int): Int = 0\ndef main(): Void = ()\n",
+        False, "exceeded concrete type size limit",
+    )
+    cases += 5
+
+    # 2. DAG sharing linearity: acyclic diamonds (D28, A24, Box128) AND cyclic-leaf diamonds (P1-1)
+    # including declaration-order & parameter-order independence + mutual cyclic leaves.
     d_lines = ["data D0 a { v: Simd L4 a }"] + [f"data D{i} a {{ l: D{i-1} a, r: D{i-1} a }}" for i in range(1, 29)]
     assert_3modes(sidra, z3_bin, "diamond_d28", "\n".join(d_lines) + "\ndef useIt(x: D28 Int): Int = 0\ndef main(): Void = ()\n", True)
     a_lines = ["data A0 { v: CArray N4 Int }"] + [f"data A{i} {{ l: A{i-1}, r: A{i-1} }}" for i in range(1, 25)]
     assert_3modes(sidra, z3_bin, "diamond_a24", "\n".join(a_lines) + "\ndef useIt(x: A24): Int = 0\ndef main(): Void = ()\n", True)
     ty128 = "Box (" * 128 + "a" + ")" * 128
     assert_3modes(sidra, z3_bin, "box128", f"data Box a {{ v: a }}\ndata Wrap a {{ v: {ty128} }}\ndef useIt(x: Wrap Int): Int = 0\ndef main(): Void = ()\n", True)
-    cases += 3
+    cyc_lines = ["data D0 a { End(CArray N4 a), Next(D0 a) }"] + [f"data D{i} a {{ l: D{i-1} a, r: D{i-1} a }}" for i in range(1, 19)]
+    cyc_body = "\n".join(cyc_lines) + "\n"
+    for ord_name, tail in [
+        ("ab18", "type A = D0 Int\ntype B = D18 Int\ndef main(): Void = ()\n"),
+        ("ba18", "type B = D18 Int\ntype A = D0 Int\ndef main(): Void = ()\n"),
+        ("twins18", "def pair(x: D0 Int, y: D18 Int): Int = 0\ndef main(): Void = ()\n"),
+        ("twinsrev18", "def pair(y: D18 Int, x: D0 Int): Int = 0\ndef main(): Void = ()\n"),
+    ]:
+        for jobs in (1, 4):
+            assert_3modes(sidra, z3_bin, f"cyc_leaf_{ord_name}_j{jobs}", cyc_body + tail, True, jobs=jobs)
+            cases += 1
+    # Mutual cyclic leaf under 16-layer diamond (both orders) + failing outer mutual cycle (must never falsely cache)
+    mcyc_lines = [
+        "data M0 a { End0(CArray N4 a), To1(M1 a) }",
+        "data M1 a { To0(M0 a) }",
+        "data D1 a { l: M0 a, r: M0 a }",
+    ] + [f"data D{i} a {{ l: D{i-1} a, r: D{i-1} a }}" for i in range(2, 17)]
+    mcyc_body = "\n".join(mcyc_lines) + "\n"
+    assert_3modes(sidra, z3_bin, "mutual_cyc_leaf_ab16", mcyc_body + "type A = M0 Int\ntype B = D16 Int\ndef main(): Void = ()\n", True)
+    assert_3modes(sidra, z3_bin, "mutual_cyc_leaf_ba16", mcyc_body + "type B = D16 Int\ntype A = M0 Int\ndef main(): Void = ()\n", True)
+    assert_3modes(
+        sidra, z3_bin, "mutual_cyc_bad_outer",
+        "data A a { ToB(B a), Bad(CArray a Int) }\ndata B a { ToA(A a) }\ntype T1 = A Int\ntype T2 = B Int\ndef main(): Void = ()\n",
+        False, "Invalid CArray length marker",
+    )
+    # Non-layout cyclic leaf under 20-layer diamond (tests Tarjan SCC commit in `mayReachLayoutIn`)
+    nlcyc_lines = ["data L0 a { End(a), Next(L0 a) }"] + [f"data L{i} a {{ l: L{i-1} a, r: L{i-1} a }}" for i in range(1, 21)]
+    assert_3modes(sidra, z3_bin, "nolayout_cyc_leaf_20", "\n".join(nlcyc_lines) + "\ndef useIt(x: L20 Int): Int = 0\ndef main(): Void = ()\n", True)
+    cases += 7
 
     # 3. Exact Core ADT representation & 1 GiB boundaries across all target element classes
     boundaries = [
@@ -240,8 +410,10 @@ def main() -> int:
         )
         cases += 2
 
-    test_cross_module_cache(sidra, z3_bin)
-    cases += 2
+    test_freestanding_multimod_repeat(sidra, z3_bin)
+    test_normal_mode_simd_sdri_cache(sidra)
+    test_direct_layout_api_invariants(sidra, repo_root)
+    cases += 5
 
     # 8. Verified kernel in `src/core/layout.sdr`
     if z3_bin is not None:
