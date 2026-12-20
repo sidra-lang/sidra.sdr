@@ -270,6 +270,95 @@ def main(): Void = ()
 EOF
 expect_check_err "neg_perm_hkt_missing_eq" "$TMP_DIR/neg_perm_hkt_missing_eq.sdr" "No instance of 'Eq'"
 
+# 10-parameter cyclic rotation (must converge via visited set without truncating `j`)
+# plus 10-ADT reverse-declaration-order mutual recursion ring
+cat > "$TMP_DIR/rot10_pos.sdr" << 'EOF'
+data Rot a b c d e f g h i j {
+    Stop,
+    Item(a),
+    Turn(Rot b c d e f g h i j a),
+} : Eq
+
+data R10 a { R10End, R10Next(R9 a) } : Eq
+data R9  a { R9End,  R9Next(R8 a)  } : Eq
+data R8  a { R8End,  R8Next(R7 a)  } : Eq
+data R7  a { R7End,  R7Next(R6 a)  } : Eq
+data R6  a { R6End,  R6Next(R5 a)  } : Eq
+data R5  a { R5End,  R5Next(R4 a)  } : Eq
+data R4  a { R4End,  R4Next(R3 a)  } : Eq
+data R3  a { R3End,  R3Next(R2 a)  } : Eq
+data R2  a { R2End,  R2Next(R1 a)  } : Eq
+data R1  a { R1Val(a), R1Wrap(R10 a) } : Eq
+
+def main(): Void = {
+    let r1: Rot Int Int Int Int Int Int Int Int Int Int =
+        Turn(Turn(Turn(Turn(Turn(Turn(Turn(Turn(Turn(Item(42))))))))));
+    let r2: Rot Int Int Int Int Int Int Int Int Int Int =
+        Turn(Turn(Turn(Turn(Turn(Turn(Turn(Turn(Turn(Item(42))))))))));
+    let r3: Rot Int Int Int Int Int Int Int Int Int Int =
+        Turn(Turn(Turn(Turn(Turn(Turn(Turn(Turn(Turn(Item(99))))))))));
+    let m1: R10 Int = R10Next(R9Next(R8Next(R7Next(R6Next(R5Next(R4Next(R3Next(R2Next(R1Val(7))))))))));
+    let m2: R10 Int = R10Next(R9Next(R8Next(R7Next(R6Next(R5Next(R4Next(R3Next(R2Next(R1Val(7))))))))));
+    let m3: R10 Int = R10Next(R9Next(R8Next(R7Next(R6Next(R5Next(R4Next(R3Next(R2Next(R1Val(8))))))))));
+    printLn(if ((r1 == r2) && !(r1 == r3) && (m1 == m2) && !(m1 == m3)) "rot10_ok" else "rot10_bad")
+}
+EOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/rot10_pos_bin$EXE_EXT" "$TMP_DIR/rot10_pos.sdr"
+assert_eq "ml_cleanup_rot10_and_rev_ring_pos" "rot10_ok" "$("$TMP_DIR/rot10_pos_bin$EXE_EXT")"
+
+cat > "$TMP_DIR/neg_rot10_j_noeq.sdr" << 'EOF'
+data NoEq { NoEq }
+data Rot a b c d e f g h i j {
+    Stop,
+    Item(a),
+    Turn(Rot b c d e f g h i j a),
+} : Eq
+def bad(
+    x: Rot Int Int Int Int Int Int Int Int Int NoEq,
+    y: Rot Int Int Int Int Int Int Int Int Int NoEq
+): Bool = x == y
+def main(): Void = ()
+EOF
+expect_check_err "neg_rot10_j_noeq" "$TMP_DIR/neg_rot10_j_noeq.sdr" "No instance of 'Eq'"
+
+cat > "$TMP_DIR/neg_rev_ring10_noeq.sdr" << 'EOF'
+data NoEq { NoEq }
+data R10 a { R10End, R10Next(R9 a) } : Eq
+data R9  a { R9End,  R9Next(R8 a)  } : Eq
+data R8  a { R8End,  R8Next(R7 a)  } : Eq
+data R7  a { R7End,  R7Next(R6 a)  } : Eq
+data R6  a { R6End,  R6Next(R5 a)  } : Eq
+data R5  a { R5End,  R5Next(R4 a)  } : Eq
+data R4  a { R4End,  R4Next(R3 a)  } : Eq
+data R3  a { R3End,  R3Next(R2 a)  } : Eq
+data R2  a { R2End,  R2Next(R1 a)  } : Eq
+data R1  a { R1Val(a), R1Wrap(R10 a) } : Eq
+def bad(x: R10 NoEq, y: R10 NoEq): Bool = x == y
+def main(): Void = ()
+EOF
+expect_check_err "neg_rev_ring10_noeq" "$TMP_DIR/neg_rev_ring10_noeq.sdr" "No instance of 'Eq'"
+
+# Non-regular polymorphic recursion exceeds safety budget and fails closed with diagnostic
+cat > "$TMP_DIR/neg_nonreg_nest.sdr" << 'EOF'
+data Nest a {
+    NStop,
+    NItem(a),
+    NWrap(Nest (List a)),
+} : Eq
+def main(): Void = ()
+EOF
+expect_check_err "neg_nonreg_nest_budget" "$TMP_DIR/neg_nonreg_nest.sdr" "recursive deriving expansion limit exceeded"
+
+cat > "$TMP_DIR/neg_nonreg_hkt_nest.sdr" << 'EOF'
+data NestHkt f a {
+    NHStop,
+    NHItem(f a),
+    NHWrap(NestHkt f (Option a)),
+} : Eq
+def main(): Void = ()
+EOF
+expect_check_err "neg_nonreg_hkt_nest_budget" "$TMP_DIR/neg_nonreg_hkt_nest.sdr" "recursive deriving expansion limit exceeded"
+
 cat > "$TMP_DIR/neg_kcap_keff_missing_tag.sdr" << 'EOF'
 use std.generic.{Unit, Prod, Sum, InL, InR, Field, Ctor}
 concept KTag a { def ktag(x: a): String }
@@ -421,24 +510,45 @@ def zeroFn(): Int = 7
 def oneVoidFn(_u: Void): Int = 9
 
 // Unshadowed bare `Void -> Int` is 0-arg (equivalent to `() -> Int`),
-// whereas explicit `(Void) -> Int` takes 1 `Void` parameter.
+// whereas explicit `(Void) -> Int` and `((Void)) -> Int` take 1 `Void` parameter.
 def call0(f: Void -> Int): Int = f()
 def call1(f: (Void) -> Int): Int = f(())
+def call1Double(f: ((Void)) -> Int): Int = f(())
 
 def main(): Void = {
     unitFn();
     let v: custom.Void = VoidVal(42);
     let a = call0(() -> 7);
     let b = call1((_u: Void) -> 9);
+    let b2 = call1Double((_u: Void) -> 8);
     let c = callShadowBare((x) -> unwrapVoid(x), v);
     let d = callShadowZero(() -> 5);
     let _p0: CFnPtr (Void -> Int) = fnPtrTyped(zeroFn);
     let _p1: CFnPtr ((Void) -> Int) = fnPtrTyped(oneVoidFn);
-    printLn(intToStr(a) + "|" + intToStr(b) + "|" + intToStr(c) + "|" + intToStr(d))
+    printLn(intToStr(a) + "|" + intToStr(b) + "|" + intToStr(b2) + "|" + intToStr(c) + "|" + intToStr(d))
 }
 EOF
 (cd "$TMP_DIR/void_shadow" && "$ABS_SIDRA" build --runtime "$ABS_RT" -o "$TMP_DIR/void_shadow_bin$EXE_EXT")
-assert_eq "ml_cleanup_void_shadow_and_arrows" "7|9|42|5" "$("$TMP_DIR/void_shadow_bin$EXE_EXT")"
+assert_eq "ml_cleanup_void_shadow_and_arrows" "7|9|8|42|5" "$("$TMP_DIR/void_shadow_bin$EXE_EXT")"
+
+# Direct `use custom.Void` makes bare `Void -> Int` 1-arg `(custom.Void) -> Int` while `() -> Int` stays 0-arg
+cat > "$TMP_DIR/void_shadow/src/direct_import_void.sdr" << 'EOF'
+use std.str.intToStr
+use custom.{Void, VoidVal, unwrapVoid}
+
+def callImportedBare(f: Void -> Int, x: Void): Int = f(x)
+def callImportedDouble(f: ((Void)) -> Int, x: Void): Int = f(x)
+def callImportedNullary(f: () -> Int): Int = f()
+
+def main() = {
+    let a = callImportedBare((v) -> unwrapVoid(v), VoidVal(20));
+    let b = callImportedDouble((v) -> unwrapVoid(v), VoidVal(21));
+    let c = callImportedNullary(() -> 1);
+    printLn(intToStr(a + b + c))
+}
+EOF
+(cd "$TMP_DIR/void_shadow" && "$ABS_SIDRA" --src-root src --runtime "$ABS_RT" -o "$TMP_DIR/void_direct_import_bin$EXE_EXT" src/direct_import_void.sdr)
+assert_eq "ml_cleanup_void_direct_import_shadow" "42" "$("$TMP_DIR/void_direct_import_bin$EXE_EXT")"
 
 # Local root-module shadowing of `Void` makes bare `Void -> Int` 1-arg while `() -> Int` stays 0-arg
 cat > "$TMP_DIR/void_root_shadow.sdr" << 'EOF'
@@ -467,6 +577,12 @@ def call1(f: (Void) -> Int): Int = f(())
 def main(): Void = { let _ = call1(() -> 9); () }
 EOF
 expect_check_err "neg_void_paren_rejects_0arg" "$TMP_DIR/neg_void_paren_arity0.sdr" "error\[type\]"
+
+cat > "$TMP_DIR/neg_void_double_paren_arity0.sdr" << 'EOF'
+def call1Double(f: ((Void)) -> Int): Int = f(())
+def main(): Void = { let _ = call1Double(() -> 9); () }
+EOF
+expect_check_err "neg_void_double_paren_rejects_0arg" "$TMP_DIR/neg_void_double_paren_arity0.sdr" "error\[type\]"
 
 cat > "$TMP_DIR/neg_cfnptr_bare_void.sdr" << 'EOF'
 use sys.ffi.fnPtrTyped

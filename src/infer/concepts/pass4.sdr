@@ -9,7 +9,7 @@ use std.str.{intToStr, strJoin}
 use ast.{
     Span, VisPublic, Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, tyEffEmpty, isModeVarName,
     freshSlotIsMode, materializeFreshVarsInType, materializeFreshVarsInConstraints, composeTypes,
-    ftvOrdered, addUniqueStr, listContainsStr, tryZipForEach, prettySymbolName, typesEqual, typeListsEqual,
+    ftvOrdered, addUniqueStr, listContainsStr, tryZipForEach, prettySymbolName, prettyType, typesEqual, typeListsEqual,
     ConstraintSpec, FunDep, Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot, schemeBody, VarDecl,
     Form, ExVar, ExApply, ExAbs, ExLet, MethodImpl, ItForm, ItInstance, Def, hasAttrDerived, mapChildren
 }
@@ -200,60 +200,121 @@ def isInDerivedScc(
         },
     }
 
+def derivedTypeDepth(ty: Type): Int = match ty {
+    TyComp(b, a) -> {
+        let db = derivedTypeDepth(b);
+        let da = derivedTypeDepth(a);
+        1 + (if (db > da) db else da)
+    },
+    TyTuple(es) -> 1 + foldl(es, 0, (mx, e) -> { let d = derivedTypeDepth(e); if (d > mx) d else mx }),
+    TyArr(_, _, ps, r) -> {
+        let dp = foldl(ps, 0, (mx, p) -> { let d = derivedTypeDepth(p); if (d > mx) d else mx });
+        let dr = derivedTypeDepth(r);
+        1 + (if (dp > dr) dp else dr)
+    },
+    _ -> 1,
+}
+
+def derivedMaxArgDepth(args: List Type): Int =
+    foldl(args, 0, (mx, a) -> { let d = derivedTypeDepth(a); if (d > mx) d else mx })
+
+def derivedTypeSizeCapped(ty: Type, limit: Int): Int =
+    if (limit <= 0) 0
+    else match ty {
+        TyComp(b, a) -> {
+            let sb = derivedTypeSizeCapped(b, limit - 1);
+            let rem = limit - 1 - sb;
+            if (rem <= 0) limit else 1 + sb + derivedTypeSizeCapped(a, rem)
+        },
+        TyTuple(es) -> foldl(es, 1, (acc, e) ->
+            if (acc >= limit) limit else acc + derivedTypeSizeCapped(e, limit - acc)
+        ),
+        TyArr(_, _, ps, r) -> {
+            let sp = foldl(ps, 1, (acc, p) ->
+                if (acc >= limit) limit else acc + derivedTypeSizeCapped(p, limit - acc)
+            );
+            if (sp >= limit) limit else sp + derivedTypeSizeCapped(r, limit - sp)
+        },
+        _ -> 1,
+    }
+
+def derivedArgsExceedSize(args: List Type, limit: Int): Bool =
+    foldl(args, 0, (acc, a) ->
+        if (acc > limit) acc else acc + derivedTypeSizeCapped(a, limit + 1 - acc)
+    ) > limit
+
 def collectKindAwareDerivedArgs(
     ctx: InferCtx,
     derivedSet: Map String Bool,
+    cname: String,
     rootAdt: String,
+    targetTy: Type,
     sccCache: Map String Bool,
-    visitedTys: List Type,
-    depth: Int,
+    visitedByAdt: Map String (List Type),
+    visitedCount: Cell Int,
     ty: Type,
     tparams: List String,
     nonStarTps: List String,
     tvKinds: Map String Kind,
     sp: Span,
-    acc: List Type
-): List Type = match decomposeAdtType(ctx.mutAdtReg, ty) {
-    Some((adtName, adtArgs)) if (isInDerivedScc(ctx.mutAdtReg, derivedSet, rootAdt, sccCache, adtName)) ->
-        if (any(visitedTys, v -> typesEqual(v, ty)) || depth <= 0) acc
+    reqArgs: Cell (List Type)
+): Result Void String = match decomposeAdtType(ctx.mutAdtReg, ty) {
+    Some((adtName, adtArgs)) if (isInDerivedScc(ctx.mutAdtReg, derivedSet, rootAdt, sccCache, adtName)) -> {
+        let bucket = match mapGet(visitedByAdt, adtName) {
+            Some(bs) -> bs,
+            None -> Nil,
+        };
+        if (any(bucket, v -> typesEqual(v, ty))) Ok(())
+        else if (@visitedCount >= 256 || derivedMaxArgDepth(adtArgs) > 16 || derivedArgsExceedSize(adtArgs, 256))
+            Err(typeErrHint(
+                sp,
+                "Cannot infer finite derived constraints for '" + prettySymbolName(cname) + " (" + prettyType(targetTy)
+                    + ")': recursive deriving expansion limit exceeded",
+                "write an explicit 'instance (...) => " + prettySymbolName(cname)
+                    + " ...' declaration for non-regular or deeply nested recursive types"
+            ))
         else match mapGet(ctx.mutAdtReg, adtName) {
             Some(ainfo) if (listLen(adtArgs) == listLen(ainfo.typeParams)) -> {
+                mapInsert(visitedByAdt, adtName, Cons(ty, bucket));
+                visitedCount <- @visitedCount + 1;
                 let sub = buildPairMap(ainfo.typeParams, adtArgs);
-                let nextVisited = Cons(ty, visitedTys);
-                foldl(ainfo.variants, acc, (accV, vi: VariantInfo) ->
-                    foldl(vi.fieldTypes, accV, (a, ft) -> {
+                tryForEach(ainfo.variants, (vi: VariantInfo) ->
+                    tryForEach(vi.fieldTypes, ft -> {
                         let instFt = applyExplicitSubst(ft, sub);
                         collectKindAwareDerivedArgs(
-                            ctx, derivedSet, rootAdt, sccCache, nextVisited, depth - 1,
-                            instFt, tparams, nonStarTps, tvKinds, sp, a
+                            ctx, derivedSet, cname, rootAdt, targetTy, sccCache, visitedByAdt, visitedCount,
+                            instFt, tparams, nonStarTps, tvKinds, sp, reqArgs
                         )
                     })
                 )
             },
-            _ -> acc,
-        },
+            _ -> Ok(()),
+        }
+    },
     _ -> match ty {
-        TyVar(v) ->
-            if (listContainsStr(tparams, v) && !isModeVarName(v) && !listContainsStr(nonStarTps, v))
-                addUniqueDerivedArg(acc, TyVar(v))
-            else acc,
+        TyVar(v) -> {
+            if (listContainsStr(tparams, v) && !isModeVarName(v) && !listContainsStr(nonStarTps, v)) {
+                reqArgs <- addUniqueDerivedArg(@reqArgs, TyVar(v))
+            };
+            Ok(())
+        },
         TyTuple(es) ->
-            foldl(es, acc, (a, e) ->
+            tryForEach(es, e ->
                 collectKindAwareDerivedArgs(
-                    ctx, derivedSet, rootAdt, sccCache, visitedTys, depth,
-                    e, tparams, nonStarTps, tvKinds, sp, a
+                    ctx, derivedSet, cname, rootAdt, targetTy, sccCache, visitedByAdt, visitedCount,
+                    e, tparams, nonStarTps, tvKinds, sp, reqArgs
                 )
             ),
         TyArr(_, _, ps, r) -> {
-            let acc1 = foldl(ps, acc, (a, p) ->
+            tryForEach(ps, p ->
                 collectKindAwareDerivedArgs(
-                    ctx, derivedSet, rootAdt, sccCache, visitedTys, depth,
-                    p, tparams, nonStarTps, tvKinds, sp, a
+                    ctx, derivedSet, cname, rootAdt, targetTy, sccCache, visitedByAdt, visitedCount,
+                    p, tparams, nonStarTps, tvKinds, sp, reqArgs
                 )
-            );
+            )?;
             collectKindAwareDerivedArgs(
-                ctx, derivedSet, rootAdt, sccCache, visitedTys, depth,
-                r, tparams, nonStarTps, tvKinds, sp, acc1
+                ctx, derivedSet, cname, rootAdt, targetTy, sccCache, visitedByAdt, visitedCount,
+                r, tparams, nonStarTps, tvKinds, sp, reqArgs
             )
         },
         TyComp(_, _) -> {
@@ -264,9 +325,10 @@ def collectKindAwareDerivedArgs(
             };
             if (headIsTp) {
                 match inferTypeKind(ctx, ty, tvKinds, sp) {
-                    Ok(k) if (isKindStar(ctx, k)) -> addUniqueDerivedArg(acc, ty),
-                    _ -> acc,
-                }
+                    Ok(k) if (isKindStar(ctx, k)) -> reqArgs <- addUniqueDerivedArg(@reqArgs, ty),
+                    _ -> (),
+                };
+                Ok(())
             } else {
                 let hasNonStarArg = any(args, arg -> match inferTypeKind(ctx, arg, tvKinds, sp) {
                     Ok(k) -> !isKindStar(ctx, k),
@@ -276,21 +338,22 @@ def collectKindAwareDerivedArgs(
                     let mentionsTp = any(ftvOrdered(ty), v -> listContainsStr(tparams, v) && !isModeVarName(v));
                     if (mentionsTp) {
                         match inferTypeKind(ctx, ty, tvKinds, sp) {
-                            Ok(k) if (isKindStar(ctx, k)) -> addUniqueDerivedArg(acc, ty),
-                            _ -> acc,
+                            Ok(k) if (isKindStar(ctx, k)) -> reqArgs <- addUniqueDerivedArg(@reqArgs, ty),
+                            _ -> (),
                         }
-                    } else acc
+                    };
+                    Ok(())
                 } else {
-                    foldl(args, acc, (a, arg) ->
+                    tryForEach(args, arg ->
                         collectKindAwareDerivedArgs(
-                            ctx, derivedSet, rootAdt, sccCache, visitedTys, depth,
-                            arg, tparams, nonStarTps, tvKinds, sp, a
+                            ctx, derivedSet, cname, rootAdt, targetTy, sccCache, visitedByAdt, visitedCount,
+                            arg, tparams, nonStarTps, tvKinds, sp, reqArgs
                         )
                     )
                 }
             }
         },
-        _ -> acc,
+        _ -> Ok(()),
     },
 }
 
@@ -302,7 +365,7 @@ def refineInlineDerivedConstraints(
     tvKinds: Map String Kind,
     sp: Span,
     fallbackCs: List ConstraintSpec
-): List ConstraintSpec = match expArgs {
+): Result (List ConstraintSpec) String = match expArgs {
     Cons(targetTy, Nil) -> match decomposeAdtType(ctx.mutAdtReg, targetTy) {
         Some((adtName, adtTypeArgs)) -> match mapGet(ctx.mutAdtReg, adtName) {
             Some(ainfo) -> {
@@ -316,23 +379,26 @@ def refineInlineDerivedConstraints(
                     _ -> acc,
                 });
                 let sccCache: Map String Bool = mapNew();
-                let visitedTys = [targetTy];
-                let reqArgs = foldl(ainfo.variants, Nil, (acc, vi: VariantInfo) ->
-                    foldl(vi.fieldTypes, acc, (a, ft) -> {
+                let visitedByAdt: Map String (List Type) = mapNew();
+                mapInsert(visitedByAdt, adtName, [targetTy]);
+                let visitedCount = cell 1;
+                let reqArgs: Cell (List Type) = cell Nil;
+                tryForEach(ainfo.variants, (vi: VariantInfo) ->
+                    tryForEach(vi.fieldTypes, ft -> {
                         let instFt = applyExplicitSubst(ft, adtSub);
                         collectKindAwareDerivedArgs(
-                            ctx, derivedSet, adtName, sccCache, visitedTys, 8,
-                            instFt, userTps, nonStarTps, tvKinds, sp, a
+                            ctx, derivedSet, cname, adtName, targetTy, sccCache, visitedByAdt, visitedCount,
+                            instFt, userTps, nonStarTps, tvKinds, sp, reqArgs
                         )
                     })
-                );
-                listMap(reqArgs, arg -> ConstraintSpec { conceptName: cname, typeArgs: [arg] })
+                )?;
+                Ok(listMap(@reqArgs, arg -> ConstraintSpec { conceptName: cname, typeArgs: [arg] }))
             },
-            None -> fallbackCs,
+            None -> Ok(fallbackCs),
         },
-        None -> fallbackCs,
+        None -> Ok(fallbackCs),
     },
-    _ -> fallbackCs,
+    _ -> Ok(fallbackCs),
 }
 
 pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def) String = {
@@ -449,7 +515,7 @@ pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def)
                 };
                 let refined = refineInlineDerivedConstraints(
                     ctx, dset, rpi.rpiConceptName, rpi.rpiArgs, rpi.rpiTvKinds, rpi.rpiDef.dpos, rpi.rpiConstraints0
-                );
+                )?;
                 checkConstraintsKinds(ctx, refined, rpi.rpiTvKinds, rpi.rpiDef.dpos)?;
                 refined
             } else rpi.rpiConstraints0;
