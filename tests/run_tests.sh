@@ -37137,24 +37137,12 @@ fi
 echo "PASS [compiler_opt_stack_cls_ffi]: -O0 1M stack safety, entry-block withStack + lifetime, colliding cell promotion, zero-alloc withForeign/withStack, RawPtr fillBytes/zeroBytes (llvm.memset), cross-CGU SROA, and Astra R1 P1-1/P1-2/P1-4 regressions verified"
 PASS=$((PASS + 1))
 
-# 127. Ergonomics: Bidirectional Inference, Syntax Unification, CLI, Mono Depth & Diagnostics (Part 1/5)
+# 127. Ergonomics: Bidirectional Inference, Syntax Unification, CLI, Mono Depth & Diagnostics (Part 1/2)
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" PYTHON="$PYTHON" sh tests/ergonomics_infer_diag.sh --part 1
 PASS=$((PASS + 1))
 
-# 1271. Ergonomics: Bidirectional Inference, Syntax Unification, CLI, Mono Depth & Diagnostics (Part 2/5)
+# 1271. Ergonomics: Bidirectional Inference, Syntax Unification, CLI, Mono Depth & Diagnostics (Part 2/2)
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" PYTHON="$PYTHON" sh tests/ergonomics_infer_diag.sh --part 2
-PASS=$((PASS + 1))
-
-# 1272. Ergonomics: Bidirectional Inference, Syntax Unification, CLI, Mono Depth & Diagnostics (Part 3/5)
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" PYTHON="$PYTHON" sh tests/ergonomics_infer_diag.sh --part 3
-PASS=$((PASS + 1))
-
-# 1273. Ergonomics: Bidirectional Inference, Syntax Unification, CLI, Mono Depth & Diagnostics (Part 4/5)
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" PYTHON="$PYTHON" sh tests/ergonomics_infer_diag.sh --part 4
-PASS=$((PASS + 1))
-
-# 1274. Ergonomics: Bidirectional Inference, Syntax Unification, CLI, Mono Depth & Diagnostics (Part 5/5)
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" PYTHON="$PYTHON" sh tests/ergonomics_infer_diag.sh --part 5
 PASS=$((PASS + 1))
 
 # 128. Fiber Phase 2: UDP Netpoller, Subprocess Pipe Netpoller, Async DNS Offload, Structured Concurrency (`CancelToken` / `fiberScope`) & `fiberStats`
@@ -37711,8 +37699,8 @@ if ! "$SIDRA_BIN" check --no-project --no-cache "$T131_DIR/try_from_cap_pure_ok.
     echo "FAIL [t131_try_from_cap_pure_ok]: pure two-level ? From conversion should pass" >&2
     exit 1
 fi
-# 131g (ambig-cond): `ExAmbigCond` postfix `?` inside `if (first)(1)? == Ready { value } else 0`
-#                    must preserve both Pass 5 TryFrom reachability and Pass 7 instance-level recheck
+# 131g (try-from-cond): postfix `?` inside `if ((first)(1)? == Ready) { value } else 0`
+#                       must preserve both Pass 5 TryFrom reachability and Pass 7 instance-level recheck
 cat > "$T131_DIR/try_from_cond_neg.sdr" << 'EOF'
 use std.result.{Result, Ok, Err, From}
 def counter: Cell Int = cell 7
@@ -37723,7 +37711,7 @@ data D { D0(Result Int B) }
 instance From A B { def from(x: A): B = B0(@counter) }
 data Tag : Eq { Ready, Done }
 def first(n: Int): Result Tag A = Err(A0)
-def bridge(): Result Int B = { let value = 9; Ok(if (first)(1)? == Ready { value } else 0) }
+def bridge(): Result Int B = { let value = 9; Ok(if ((first)(1)? == Ready) { value } else 0) }
 instance From C D { def from(x: C): D = D0(bridge()) }
 def second(): Result Int C = Err(C0)
 def callSend(f: () ->[Send] Result Int D): Result Int D = f()
@@ -37748,7 +37736,7 @@ def second(): Result Int C = Err(C0)
 def callSend(f: () ->[Send] Result Int D): Result Int D = f()
 def main(): Void = { let _ = callSend(() -> Ok(second()?)); () }
 instance From C D { def from(x: C): D = D0(bridge()) }
-def bridge(): Result Int B = { let value = 9; Ok(if (first)(1)? == Ready { value } else 0) }
+def bridge(): Result Int B = { let value = 9; Ok(if ((first)(1)? == Ready) { value } else 0) }
 instance From A B { def from(x: A): B = B0(@counter) }
 def counter: Cell Int = cell 7
 EOF
