@@ -123,7 +123,7 @@ use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet, vecToList}
 effect Yield a { def yield(x: a): Void }
 effect Ask { def ask(n: Int): Int }
 
-def applyK(k: Resume a r e, v: a): r / e = resume(k, v)
+def applyK(k: Resume a r e, v: a): r / e = resumeWith(k, v)
 
 def runGen(maxN: Int, logs: Vec String): Int = {
     let vals: Vec String = vecNew();
@@ -145,7 +145,7 @@ def runGen(maxN: Int, logs: Vec String): Int = {
                 vecPush(logs, (if (first) "t1" else "f1") + ":" + (if (second) "t2" else "f2"));
                 vecLen(vals) * 100
             } else {
-                let r = resume(k, ());
+                let r = resumeWith(k, ());
                 let after = tryDiscontinue(k);
                 if (after) vecPush(logs, "bad_after");
                 r
@@ -215,7 +215,7 @@ def runSchedulerAndLoop(): String = {
             None -> idx <- @idx + 1,
         }
     };
-    let resFn: (Resume Int Int {}, Int) -> Int = resume;
+    let resFn: (Resume Int Int {}, Int) -> Int = resumeWith;
     let discFn: (Resume Int Int {}) -> Void = discontinue;
     let tryFn: (Resume Int Int {}) -> Bool = tryDiscontinue;
     let fc1 = match (Ask.ask(1) + 5) {
@@ -241,7 +241,7 @@ def runSchedulerAndLoop(): String = {
         @wCount
     } {
         v -> v,
-        effect Yield.yield(x), k -> { wYieldSum <- @wYieldSum + x; resume(k, ()) },
+        effect Yield.yield(x), k -> { wYieldSum <- @wYieldSum + x; resumeWith(k, ()) },
     };
     strJoin(vecToList(out), ",") + "|" + intToStr(fc1) + ":" + intToStr(fc2) + "|" + intToStr(wRes) + ":" + intToStr(@wYieldSum)
 }
@@ -312,15 +312,15 @@ def main(): Void = {
                 a + b + c + d
             } {
                 v -> v + 1,
-                effect Bot.botOp(x), k -> resume(k, x * 2),
+                effect Bot.botOp(x), k -> resumeWith(k, x * 2),
             }
         } {
             v -> v + 10,
-            effect Mid.midOp(x), k -> resume(k, x + 3),
+            effect Mid.midOp(x), k -> resumeWith(k, x + 3),
         }
     } {
         v -> v + 100,
-        effect Top.topOp(x), k -> resume(k, x * 5),
+        effect Top.topOp(x), k -> resumeWith(k, x * 5),
     };
     // a=2, b=10, c=13, d=26 => sum=51 -> +1=52 -> +10=62 -> +100=162
 
@@ -335,11 +335,11 @@ def main(): Void = {
                 a + b
             } {
                 v -> v,
-                effect Bot.botOp(x), k -> resume(k, x * 2),
+                effect Bot.botOp(x), k -> resumeWith(k, x * 2),
             }
         } {
             v -> v,
-            effect Mid.midOp(x), k -> resume(k, x),
+            effect Mid.midOp(x), k -> resumeWith(k, x),
         }
     } {
         v -> v,
@@ -392,7 +392,7 @@ def main(): Void = {
         v -> v * 2,
         effect Mixed.peek() -> resume(@mst),
         effect Mixed.stop() -> { vecPush(logs, "mix_stop"); -99 },
-        effect Mixed.step(x), k -> { mst <- @mst + x; resume(k, x + 1) },
+        effect Mixed.step(x), k -> { mst <- @mst + x; resumeWith(k, x + 1) },
     };
     let rm1 = runMixed(false);
     let rm2 = runMixed(true);
@@ -403,14 +403,14 @@ def main(): Void = {
         n -> n,
     }) {
         v -> v,
-        effect Top.topOp(x), k -> resume(k, x * 3),
+        effect Top.topOp(x), k -> resumeWith(k, x * 3),
     };
 
     // 2f. Escaped Resume from outer L1 State (Option A lexical capture)
     let (kOpt, origSt) = captureEscapedResume();
     let otherSt = cell 500;
     let rEsc = match (match kOpt {
-        Some(k) -> resume(k, ()),
+        Some(k) -> resumeWith(k, ()),
         None -> -1,
     }) {
         effect State.get() -> resume(@otherSt),
@@ -457,7 +457,7 @@ def main(): Void = {
         (if (!b1 && b2) 1 else 0) * 1000 + clsSum + mapped
     }) {
         v -> v,
-        effect Top.topOp(x), k -> { scCalls <- @scCalls + 1; resume(k, x * 2) },
+        effect Top.topOp(x), k -> { scCalls <- @scCalls + 1; resumeWith(k, x * 2) },
     };
     // b1: topOp(0)=0 -> false (skips 99); b2: topOp(1)=2>0 -> true (skips 88)
     // cpsX=4; f()=10+4+6=20 -> clsSum=40; mapped=2+4+6=12; scCalls = 1+1+1+2+3 = 8; rSc=1052
@@ -482,7 +482,7 @@ run_all_5_modes "t02_nested_escape_cps" "$TMP_DIR/t02_nested_escape_cps.sdr" "$E
 cat > "$TMP_DIR/t03a_double_resume.sdr" << 'EOF'
 effect Ask { def ask(): Int }
 def main(): Int = match Ask.ask() {
-    effect Ask.ask(), k -> { let _ = resume(k, 1); resume(k, 2) },
+    effect Ask.ask(), k -> { let _ = resumeWith(k, 1); resumeWith(k, 2) },
 }
 EOF
 expect_panic_all_targets "t03a_double_resume" "$TMP_DIR/t03a_double_resume.sdr" "continuation already resumed"
@@ -498,7 +498,7 @@ expect_panic_all_targets "t03b_double_discontinue" "$TMP_DIR/t03b_double_discont
 cat > "$TMP_DIR/t03c_resume_after_discontinue.sdr" << 'EOF'
 effect Ask { def ask(): Int }
 def main(): Int = match Ask.ask() {
-    effect Ask.ask(), k -> { discontinue(k); resume(k, 1) },
+    effect Ask.ask(), k -> { discontinue(k); resumeWith(k, 1) },
 }
 EOF
 expect_panic_all_targets "t03c_resume_after_discontinue" "$TMP_DIR/t03c_resume_after_discontinue.sdr" "continuation already resumed"
@@ -517,7 +517,7 @@ def main(): Int = {
         effect Fail.fail() -> 1,
     };
     match @saved {
-        Some(k) -> match resume(k, ()) {
+        Some(k) -> match resumeWith(k, ()) {
             effect Fail.fail() -> 2,
         },
         None -> 0,
@@ -541,11 +541,11 @@ def main(): Int = {
             effect Inner.inn(), k -> { saved <- Some(k); 0 },
         }
     } {
-        effect Outer.out(), k -> resume(k, 10),
+        effect Outer.out(), k -> resumeWith(k, 10),
     };
     match @saved {
-        Some(k) -> match resume(k, 1) {
-            effect Outer.out(), k2 -> resume(k2, 2),
+        Some(k) -> match resumeWith(k, 1) {
+            effect Outer.out(), k2 -> resumeWith(k2, 2),
         },
         None -> 0,
     }
@@ -633,7 +633,7 @@ def main(): Void = {
         100 * x + y
     } {
         v -> v,
-        effect Ask.ask(n), k -> resume(k, n),
+        effect Ask.ask(n), k -> resumeWith(k, n),
     };
     let rType = match {
         let x = 1;
@@ -641,7 +641,7 @@ def main(): Void = {
         100 * x + y
     } {
         v -> v,
-        effect Ask.ask(n), k -> resume(k, n),
+        effect Ask.ask(n), k -> resumeWith(k, n),
     };
     let log = cell 0;
     let rDefer = match {
@@ -660,7 +660,7 @@ def main(): Void = {
         f()
     } {
         v -> v,
-        effect Ask.ask(n), k -> resume(k, n),
+        effect Ask.ask(n), k -> resumeWith(k, n),
     };
     let rPat = match {
         let x = 1;
@@ -668,7 +668,7 @@ def main(): Void = {
         100 * x + y
     } {
         v -> v,
-        effect Ask.ask(n), k -> resume(k, n),
+        effect Ask.ask(n), k -> resumeWith(k, n),
     };
     printLn(intToStr(rLex) + "|" + intToStr(rType) + "|" + intToStr(rDefer) + ":" + intToStr(@log) + "|" + intToStr(rCls) + "|" + intToStr(rPat))
 }
@@ -689,7 +689,7 @@ def main(): Void = {
         n -> n,
     }) {
         v -> v,
-        effect Ask.ok(_), k -> resume(k, false),
+        effect Ask.ok(_), k -> resumeWith(k, false),
     };
     let n2 = cell 1;
     let r2 = match (match @n2 {
@@ -697,7 +697,7 @@ def main(): Void = {
         v -> v,
     }) {
         v -> v,
-        effect Ask.ok(_), k -> { n2 <- 2; resume(k, false) },
+        effect Ask.ok(_), k -> { n2 <- 2; resumeWith(k, false) },
     };
     printLn(intToStr(r1) + ":" + intToStr(@count1) + "|" + intToStr(r2) + ":" + intToStr(@n2))
 }
@@ -721,7 +721,7 @@ def main(): Void = {
         @n1
     } {
         v -> v,
-        effect Yield.send(_), k -> resume(k, ()),
+        effect Yield.send(_), k -> resumeWith(k, ()),
     };
     // 2. Outer L2 Fail + inner L3 Yield (!outerCps, outerAb): 3,000 tail-resumed yields
     let n2 = cell 0;
@@ -733,7 +733,7 @@ def main(): Void = {
         @n2
     } {
         v -> v,
-        effect Yield.send(x), k -> if (x < 0) Fail.fail("neg") else resume(k, ()),
+        effect Yield.send(x), k -> if (x < 0) Fail.fail("neg") else resumeWith(k, ()),
     }) {
         v -> v,
         effect Fail.fail(_) -> -1,
@@ -744,7 +744,7 @@ EOF
 run_all_5_modes "t04b_p1_3_trampoline_3000" "$TMP_DIR/t04b_p1_3_trampoline_3000.sdr" "3000:3000"
 
 # P1-3 (Round 2 unified CPS calling convention): O(1)-stack 3,000-yield tail-resume across
-# L2-guarded `match` (true / false / abort), `let f = resume` alias, generic `applyK`,
+# L2-guarded `match` (true / false / abort), `let f = resumeWith` alias, generic `applyK`,
 # ADT-wrapped `Resume`, and non-tail `resume` + LIFO `defer` cleanup — zero syntax whitelisting.
 cat > "$TMP_DIR/t04b_p1_3_unified_tail_cps.sdr" << 'EOF'
 use std.str.intToStr
@@ -759,8 +759,8 @@ def checkStop(x: Int): Bool / Fail = if (x == 3) false else x >= 0
 def checkAbort(x: Int): Bool / Fail = if (x == 3) Fail.fail("boom") else x >= 0
 def checkGuard(x: Int): Bool / Fail = if (x == 99) Fail.fail("boom") else x > 0
 
-def applyK(k: Resume a r e, v: a): r / e = resume(k, v)
-def runJob(j: Job): Int = match j { Job(k) -> resume(k, ()) }
+def applyK(k: Resume a r e, v: a): r / e = resumeWith(k, v)
+def runJob(j: Job): Int = match j { Job(k) -> resumeWith(k, ()) }
 
 def runYieldLoop(limit: Int): Int / Yield = {
     let n = cell 0;
@@ -776,7 +776,7 @@ def main(): Void = {
     let rGuardTrue = match (match runYieldLoop(3000) {
         v -> v,
         effect Yield.send(x), k -> match x {
-            n if (positive(n)) -> resume(k, ()),
+            n if (positive(n)) -> resumeWith(k, ()),
             _ -> { discontinue(k); -7 },
         },
     }) {
@@ -787,7 +787,7 @@ def main(): Void = {
     let rGuardFalse = match (match runYieldLoop(3000) {
         v -> v,
         effect Yield.send(x), k -> match x {
-            n if (checkStop(n)) -> resume(k, ()),
+            n if (checkStop(n)) -> resumeWith(k, ()),
             _ -> { discontinue(k); -7 },
         },
     }) {
@@ -798,17 +798,17 @@ def main(): Void = {
     let rGuardAbort = match (match runYieldLoop(3000) {
         v -> v,
         effect Yield.send(x), k -> match x {
-            n if (checkAbort(n)) -> resume(k, ()),
+            n if (checkAbort(n)) -> resumeWith(k, ()),
             _ -> { discontinue(k); -7 },
         },
     }) {
         v -> v,
         effect Fail.fail(_) -> -1,
     };
-    // 4. First-class `let f = resume` alias (3,000 yields)
+    // 4. First-class `let f = resumeWith` alias (3,000 yields)
     let rAlias = match runYieldLoop(3000) {
         v -> v,
-        effect Yield.send(_), k -> { let f = resume; f(k, ()) },
+        effect Yield.send(_), k -> { let f = resumeWith; f(k, ()) },
     };
     // 5. Generic higher-order `applyK` forwarding (3,000 yields)
     let rHelper = match runYieldLoop(3000) {
@@ -833,7 +833,7 @@ def main(): Void = {
         effect YieldInt.ask(x), k -> match x {
             n if (checkGuard(n)) -> {
                 defer { log <- @log + "H" + intToStr(n) + ":" };
-                n + resume(k, n * 3)
+                n + resumeWith(k, n * 3)
             },
             _ -> -7,
         },
@@ -873,10 +873,10 @@ def main(): Void = {
         @n3
     } {
         v -> v,
-        effect Yield.send(_), k -> resume(k, ()),
+        effect Yield.send(_), k -> resumeWith(k, ()),
     }) {
         v -> v,
-        effect Tick.tick(), k -> resume(k, ()),
+        effect Tick.tick(), k -> resumeWith(k, ()),
     };
     printLn(intToStr(r3))
 }
@@ -898,7 +898,7 @@ cat > "$TMP_DIR/t04b_p1_4_recover.sdr" << 'EOF'
 effect Ask { def ask(n: Int): Int }
 effect Inner { def ping(): Int }
 
-pub def good(): Int = match Ask.ask(2) { effect Ask.ask(n), k -> resume(k, n) }
+pub def good(): Int = match Ask.ask(2) { effect Ask.ask(n), k -> resumeWith(k, n) }
 pub def bad(): Int = match { defer { let _ = Ask.ask(3); () }; Ask.ask(1) } {
     effect Ask.ask(_), k -> { discontinue(k); 0 },
 }
@@ -907,7 +907,7 @@ pub def badNested(): Int = match (match {
     Ask.ask(1)
 } {
     v -> v,
-    effect Inner.ping(), k -> resume(k, 7),
+    effect Inner.ping(), k -> resumeWith(k, 7),
 }) {
     v -> v,
     effect Ask.ask(_), k -> { discontinue(k); 0 },
@@ -939,9 +939,9 @@ effect Ask { def ask(n: Int): Int }
 EOF
 cat > "$TMP_DIR/t04b_p1_4.repl" << EOF
 :load $TMP_DIR/t04b_p1_4_ask.sdr
-match Ask.ask(2) { effect Ask.ask(n), k -> resume(k, n) }
+match Ask.ask(2) { effect Ask.ask(n), k -> resumeWith(k, n) }
 match { defer { let _ = Ask.ask(3); () }; Ask.ask(1) } { effect Ask.ask(n), k -> { discontinue(k); 0 } }
-match Ask.ask(5) { effect Ask.ask(n), k -> resume(k, n) }
+match Ask.ask(5) { effect Ask.ask(n), k -> resumeWith(k, n) }
 :quit
 EOF
 repl_rec_out="$("$ABS_SIDRA_BIN" repl --no-project < "$TMP_DIR/t04b_p1_4.repl" 2>&1)"
@@ -972,7 +972,7 @@ def main(): Void = {
     let acc = cell 0;
     let _ = match (match work() {
         () -> (),
-        effect Yield.yield(x), k -> { acc <- @acc + x; resume(k, ()) },
+        effect Yield.yield(x), k -> { acc <- @acc + x; resumeWith(k, ()) },
     }) {
         effect State.get() -> resume(@st),
         effect State.put(v) -> { st <- v; resume(()) },
@@ -994,7 +994,7 @@ def main(): Void = {
     let st = cell 10;
     let acc = cell 0;
     let _ = match (match work() {
-        effect Yield.yield(x), k -> { acc <- @acc + x; resume(k, ()) },
+        effect Yield.yield(x), k -> { acc <- @acc + x; resumeWith(k, ()) },
         () -> (),
     }) {
         effect State.put(v) -> { st <- v; resume(()) },
@@ -1028,7 +1028,7 @@ def main(): Void = {
         effect Yield.y(_), k -> { saved1 <- Some(k); 0 },
     };
     let r1 = match (match @saved1 {
-        Some(k) -> resume(widenToAsk(k), 3 + Ask.a()),
+        Some(k) -> resumeWith(widenToAsk(k), 3 + Ask.a()),
         None -> 0,
     }) {
         effect Ask.a() -> resume(10),
@@ -1038,13 +1038,13 @@ def main(): Void = {
         effect Yield.y(_), k -> { saved2 <- Some(k); 0 },
     };
     let r2 = match (match @saved2 {
-        Some(k) -> resume(widenToL3(k), OuterL3.o(5)),
+        Some(k) -> resumeWith(widenToL3(k), OuterL3.o(5)),
         None -> 0,
     }) {
-        effect OuterL3.o(x), k -> resume(k, x * 2),
+        effect OuterL3.o(x), k -> resumeWith(k, x * 2),
     };
     let r3 = match l4(1) {
-        effect Yield.y(v), k -> resume(k, v * 2),
+        effect Yield.y(v), k -> resumeWith(k, v * 2),
     };
     printLn(intToStr(r1) + ":" + intToStr(r2) + ":" + intToStr(r3))
 }
@@ -1055,9 +1055,9 @@ run_all_5_modes "t08b_dag_coerce" "$TMP_DIR/t08b_dag_coerce.sdr" "15:11:48"
 cat > "$TMP_DIR/t08c_shadow.sdr" << 'EOF'
 use std.str.{intToStr}
 effect State { def get(): Int }
-def resume(x: Int, y: Int): Int = x * 100 + y
+def resumeWith(x: Int, y: Int): Int = x * 100 + y
 def main(): Void = {
-    let a = resume(6, 7);
+    let a = resumeWith(6, 7);
     let b = match State.get() {
         effect State.get() -> 42,
     };
@@ -1073,7 +1073,7 @@ effect Yield { def y(x: Int): Int }
 def main(): Void = {
     let ys = match listMap([1, 2, 3], x -> Yield.y(x)) {
         v -> v,
-        effect Yield.y(n), k -> resume(k, n * 10),
+        effect Yield.y(n), k -> resumeWith(k, n * 10),
     };
     printLn(strJoin(listMap(ys, intToStr), ","))
 }
@@ -1087,7 +1087,7 @@ def main(): Void = {
     match Yield.y() {
         () -> (),
         effect Yield.y(), k -> {
-            let t = spawn(() -> resume(k, ()));
+            let t = spawn(() -> resumeWith(k, ()));
             await(t)
         },
     }
@@ -1130,7 +1130,7 @@ def main(): Void = {
     let ys: Cell (List Int) = cell Nil;
     let _ = match (match genAndTick() {
         () -> (),
-        effect Yield.yield(x), k -> { ys <- Cons(x, @ys); resume(k, ()) },
+        effect Yield.yield(x), k -> { ys <- Cons(x, @ys); resumeWith(k, ()) },
     }) {
         effect State.get() -> resume(@st),
         effect State.put(v) -> { st <- v; resume(()) },
@@ -1164,7 +1164,7 @@ def main(): Void = {
     let ys: Cell (List Int) = cell Nil;
     let _ = match (match genAndTick() {
         () -> (),
-        effect Yield.yield(x), k -> { ys <- Cons(x, @ys); resume(k, ()) },
+        effect Yield.yield(x), k -> { ys <- Cons(x, @ys); resumeWith(k, ()) },
     }) {
         effect State.get() -> resume(@st),
         effect State.put(v) -> { st <- v; resume(()) },
@@ -1212,7 +1212,7 @@ effect Ask { def ask(): Int }
 def clampNonNeg(x: Int): Int
     ensures r -> r >= 0
 = if (x >= 0) x else 0
-def useEff(): Int = match Ask.ask() { effect Ask.ask(), k -> resume(k, 7) }
+def useEff(): Int = match Ask.ask() { effect Ask.ask(), k -> resumeWith(k, 7) }
 EOF
     ver_ok_out="$("$ABS_SIDRA_BIN" verify --no-project --no-cache --json "$TMP_DIR/t08e_verify_pure_ensures.sdr" 2>&1)"
     if ! printf '%s\n' "$ver_ok_out" | grep -Fq '"proved":1' || ! printf '%s\n' "$ver_ok_out" | grep -Fq '"failed":0'; then
@@ -1268,8 +1268,8 @@ def main(): Void = {
         effect Cmd.run(false) -> resume(25),
     };
     let rL3 = match (Cmd.run(true) + Cmd.run(false)) {
-        effect Cmd.run(true), k -> resume(k, 3) + 1,
-        effect Cmd.run(false), k -> resume(k, 4) + 2,
+        effect Cmd.run(true), k -> resumeWith(k, 3) + 1,
+        effect Cmd.run(false), k -> resumeWith(k, 4) + 2,
     };
 
     // 2. S0-4 explicit `, _k` and `, _` auto-tryDiscontinue unwinds scrutinee defers in LIFO order
@@ -1312,7 +1312,7 @@ def main(): Void = {
         },
     };
     let rEsc1 = match vecPop(q) {
-        Some(k) -> resume(k, ()),
+        Some(k) -> resumeWith(k, ()),
         None -> -1,
     };
 

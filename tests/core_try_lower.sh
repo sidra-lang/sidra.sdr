@@ -133,7 +133,7 @@ effect Ask { def ask(): Int }
 def choose(g: Option Bool): Option Int = match Ask.ask() {
     v -> Some(v),
     effect Ask.ask() if (g?) -> resume(1),
-    effect Ask.ask(), k -> resume(k, 2),
+    effect Ask.ask(), k -> resumeWith(k, 2),
 }
 def main(): Void = ()
 EOF
@@ -153,12 +153,12 @@ def main(): Void = ()
 EOF
 assert_reject_check_and_build "t1b_lifted_guard_imp_resume" "$TMP_DIR/t1b_lifted_guard_imp_resume.sdr" "operation guard"
 
-# 1c. R3 P1-1: non-tail lifted handler guard calling explicit `resume(k, true)` rejected
+# 1c. R3 P1-1: non-tail lifted handler guard calling explicit `resumeWith(k, true)` rejected
 cat > "$TMP_DIR/t1c_lifted_guard_exp_resume.sdr" << 'EOF'
 effect Ask { def ask(): Bool }
 def choose(x: Option Bool): Option Bool = {
     let n = match Ask.ask() && x? {
-        effect Ask.ask(), k if (resume(k, true)) -> true,
+        effect Ask.ask(), k if (resumeWith(k, true)) -> true,
         effect Ask.ask(), _k -> false,
     };
     Some(n)
@@ -174,7 +174,7 @@ effect Inner { def ping(): Bool }
 def choose(x: Option Bool): Option Bool = {
     let n = match Outer.ask() && x? {
         effect Outer.ask(), kOuter -> match Inner.ping() {
-            effect Inner.ping(), _kInner if (resume(kOuter, true)) -> true,
+            effect Inner.ping(), _kInner if (resumeWith(kOuter, true)) -> true,
             effect Inner.ping(), _kInner -> false,
         },
     };
@@ -197,7 +197,7 @@ def runMixedInner(flag: Bool, doFail: Bool, x: Option Int, log: Cell Int): Optio
     } {
         v -> v,
         effect Ask.ask(v) if (if (doFail) Fail.fail("stop") else flag) -> @log * 10 + v,
-        effect Ask.ask(_), k -> resume(k, 2),
+        effect Ask.ask(_), k -> resumeWith(k, 2),
     };
     Some(n)
 }
@@ -258,7 +258,7 @@ def runExpAliasOrderA(x: Option Int): Option Int = {
         v -> v,
         effect Step.get(), k -> {
             let saved = k;
-            let f = resume;
+            let f = resumeWith;
             f(saved, 20)
         },
     };
@@ -269,7 +269,7 @@ def runExpAliasOrderB(x: Option Int): Option Int = {
     let n = match { let a = Step.get(); a + x? } {
         v -> v,
         effect Step.get(), k -> {
-            let f = resume;
+            let f = resumeWith;
             let saved = k;
             f(saved, 20)
         },
@@ -447,7 +447,7 @@ def run(pick: Bool, x: Option Int): Option Int =
                 v -> v,
                 effect Inner.get(), kInner -> {
                     let k2 = if (pick) kInner else kOuter;
-                    resume(k2, 1)
+                    resumeWith(k2, 1)
                 },
             };
             Some(n)
@@ -469,7 +469,7 @@ def outerHelper(pick: Bool, x: Option Int): Int =
                     v -> v,
                     effect Inner.get(), kInner -> {
                         let k2 = if (pick) kInner else kOuter;
-                        resume(k2, 1)
+                        resumeWith(k2, 1)
                     },
                 };
                 Some(n)
@@ -498,14 +498,14 @@ def main(): Void = ()
 EOF
 assert_reject_check_and_build "t2h_defer_cont" "$TMP_DIR/t2h_defer_cont.sdr" "defer"
 
-# 2i-2m. R1 P1-1: locally shadowed `resume` (direct, aliased, renamed, top-level, plain control)
+# 2i-2m. R1 P1-1: locally shadowed `resumeWith` (direct, aliased, renamed, top-level, plain control)
 cat > "$TMP_DIR/t2i_shadowed_resume_neg.sdr" << 'EOF'
 effect Ask { def ask(): Int }
 def choose(x: Option Int): Option Int = {
     let n = match Ask.ask() + x? {
         effect Ask.ask(), k -> {
-            let resume = (c: Resume Int Int {}, v: Int) -> { discontinue(c); v + 5 };
-            resume(k, 10)
+            let resumeWith = (c: Resume Int Int {}, v: Int) -> { discontinue(c); v + 5 };
+            resumeWith(k, 10)
         },
     };
     Some(n + 1)
@@ -519,8 +519,8 @@ effect Ask { def ask(): Int }
 def choose(x: Option Int): Option Int = {
     let n = match Ask.ask() + x? {
         effect Ask.ask(), k -> {
-            let resume = (c: Resume Int Int {}, v: Int) -> { discontinue(c); v + 5 };
-            let f = resume;
+            let resumeWith = (c: Resume Int Int {}, v: Int) -> { discontinue(c); v + 5 };
+            let f = resumeWith;
             f(k, 10)
         },
     };
@@ -547,10 +547,10 @@ assert_reject_check_and_build "t2k_fake_resume_neg" "$TMP_DIR/t2k_fake_resume_ne
 
 cat > "$TMP_DIR/t2l_top_shadowed_resume_neg.sdr" << 'EOF'
 effect Ask { def ask(): Int }
-def resume(c: Resume Int Int {}, v: Int): Int = { discontinue(c); v + 5 }
+def resumeWith(c: Resume Int Int {}, v: Int): Int = { discontinue(c); v + 5 }
 def choose(x: Option Int): Option Int = {
     let n = match Ask.ask() + x? {
-        effect Ask.ask(), k -> resume(k, 10),
+        effect Ask.ask(), k -> resumeWith(k, 10),
     };
     Some(n + 1)
 }
@@ -564,8 +564,8 @@ effect Ask { def ask(): Int }
 def choose(): Int = {
     let n = match Ask.ask() + 0 {
         effect Ask.ask(), k -> {
-            let resume = (c: Resume Int Int {}, v: Int) -> { discontinue(c); v + 5 };
-            resume(k, 10)
+            let resumeWith = (c: Resume Int Int {}, v: Int) -> { discontinue(c); v + 5 };
+            resumeWith(k, 10)
         },
     };
     n + 1
@@ -649,7 +649,7 @@ cat > "$TMP_DIR/t2q_assert_lifted_exp_k_neg.sdr" << 'EOF'
 effect Ask { def ask(): Int }
 def run(x: Option Int): Option Int = {
     let n = match Ask.ask() + x? {
-        effect Ask.ask(), k -> { assert(resume(k, 10) > 0); 33 },
+        effect Ask.ask(), k -> { assert(resumeWith(k, 10) > 0); 33 },
     };
     Some(n + 1)
 }
@@ -704,17 +704,17 @@ if command -v node >/dev/null 2>&1; then
     assert_eq "t2s_plain_assert_check_js" "34/1" "$(node "$TMP_DIR/t2s_check.mjs")"
 fi
 
-# 2t. R2 P1: recursive local `let resume = (c, v) -> ...` shadows builtin `resume` inside its own RHS
+# 2t. R2 P1: recursive local `let resumeWith = (c, v) -> ...` shadows builtin `resumeWith` inside its own RHS
 cat > "$TMP_DIR/t2t_recursive_local_resume_shadow.sdr" << 'EOF'
 use std.str.intToStr
 effect Ask { def ask(): Int }
 def run(): Int = {
-    let resume = (c: Resume Int Int {}, v: Int) -> {
+    let resumeWith = (c: Resume Int Int {}, v: Int) -> {
         discontinue(c);
         if (v == 0) 5 else {
             let inner = (x: Option Int) -> {
                 let n = match Ask.ask() + x? {
-                    effect Ask.ask(), k -> resume(k, 0),
+                    effect Ask.ask(), k -> resumeWith(k, 0),
                 };
                 Some(n + 1)
             };
@@ -722,7 +722,7 @@ def run(): Int = {
         }
     };
     match Ask.ask() {
-        effect Ask.ask(), k -> resume(k, 1),
+        effect Ask.ask(), k -> resumeWith(k, 1),
     }
 }
 def main(): Void = printLn(intToStr(run()))
@@ -754,17 +754,17 @@ def main(): Void = printLn(intToStr(run()))
 EOF
 assert_reject_check_and_build "t2u_recursive_local_renamed_shadow" "$TMP_DIR/t2u_recursive_local_renamed_shadow.sdr" "first-class value"
 
-# 2v. Non-`?` recursive local `resume` control succeeds across all 5 backends
+# 2v. Non-`?` recursive local `resumeWith` control succeeds across all 5 backends
 cat > "$TMP_DIR/t2v_recursive_local_resume_ctrl.sdr" << 'EOF'
 use std.str.intToStr
 effect Ask { def ask(): Int }
 def run(): Int = {
-    let resume = (c: Resume Int Int {}, v: Int) -> {
+    let resumeWith = (c: Resume Int Int {}, v: Int) -> {
         discontinue(c);
         if (v == 0) 5 else {
             let inner = (x: Option Int) -> {
                 let n = match Ask.ask() + 1 {
-                    effect Ask.ask(), k -> resume(k, 0),
+                    effect Ask.ask(), k -> resumeWith(k, 0),
                 };
                 Some(n + 1)
             };
@@ -772,7 +772,7 @@ def run(): Int = {
         }
     };
     match Ask.ask() {
-        effect Ask.ask(), k -> resume(k, 1),
+        effect Ask.ask(), k -> resumeWith(k, 1),
     }
 }
 def main(): Void = printLn(intToStr(run()))
@@ -835,16 +835,16 @@ def main(): Void = printLn(intToStr(run(1)))
 EOF
 run_all_backends "t2x_recursive_local_assert_ctrl" "$TMP_DIR/t2x_recursive_local_assert_ctrl.sdr" "1"
 
-# 2y. Recursive local `resume` inside explicit-k lifted arm shadows builtin `resume` in RHS & body
+# 2y. Recursive local `resumeWith` inside explicit-k lifted arm shadows builtin `resumeWith` in RHS & body
 cat > "$TMP_DIR/t2y_recursive_local_resume_in_arm.sdr" << 'EOF'
 use std.str.intToStr
 effect Ask { def ask(): Int }
 def run(x: Option Int): Option Int = {
     let n = match Ask.ask() + x? {
         effect Ask.ask(), k -> {
-            let resume = (m: Int) -> if (m <= 0) 7 else resume(m - 1);
+            let resumeWith = (m: Int) -> if (m <= 0) 7 else resumeWith(m - 1);
             discontinue(k);
-            resume(3)
+            resumeWith(3)
         },
     };
     Some(n)
@@ -854,15 +854,15 @@ def main(): Void = printLn(fmtOpt(run(Some(1))) + "," + fmtOpt(run(None)))
 EOF
 run_all_backends "t2y_recursive_local_resume_in_arm" "$TMP_DIR/t2y_recursive_local_resume_in_arm.sdr" "7,7"
 
-# 2z. Non-recursive `let resume = resume` (non-ExAbs RHS) preserves outer builtin `resume`
+# 2z. Non-recursive `let resumeWith = resumeWith` (non-ExAbs RHS) preserves outer builtin `resumeWith`
 cat > "$TMP_DIR/t2z_nonrec_resume_alias.sdr" << 'EOF'
 use std.str.intToStr
 effect Ask { def ask(): Int }
 def run(x: Option Int): Option Int = {
     let n = match Ask.ask() + x? {
         effect Ask.ask(), k -> {
-            let resume = resume;
-            resume(k, 10)
+            let resumeWith = resumeWith;
+            resumeWith(k, 10)
         },
     };
     Some(n + 1)
@@ -936,7 +936,7 @@ def run(x: Option Int): Option Int = {
     let n = match Ask.ask() + x? {
         effect Ask.ask(), k -> {
             let k = k;
-            resume(k, 10)
+            resumeWith(k, 10)
         },
     };
     Some(n)
