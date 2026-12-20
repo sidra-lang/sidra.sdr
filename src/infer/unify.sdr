@@ -786,6 +786,7 @@ pub data ParFrozenCtx {
         pfcCtorToAdt: FrozenMap String,
         pfcModeAdtSet: FrozenSet,
         pfcAdtParamVar: FrozenMap (ImmArray Int),
+        pfcAdtParamEffVar: FrozenMap (ImmArray Int),
         pfcGlobalValSet: FrozenSet,
         pfcGlobalValTypes: FrozenMap Type,
         pfcUnresolvedGlobals: FrozenSet,
@@ -844,6 +845,7 @@ pub data InferCtx {
     mutCtorToAdt: Map String String,
     mutModeAdtSet: Map String Bool,
     mutAdtParamVar: Map String (ImmArray Int),
+    mutAdtParamEffVar: Map String (ImmArray Int),
     mutRawAdtFields: Map String (List String, List Type),
     mutParamMemo: Cell (Map String Bool),
     mutAdtHktMemo: Cell (Map String Bool),
@@ -1043,6 +1045,11 @@ pub def ctxIsModeAdt(ctx: InferCtx, name: String): Bool = match ctx.frozenCtx {
 pub def ctxGetAdtParamVar(ctx: InferCtx, name: String): Option (ImmArray Int) = match ctx.frozenCtx {
     Some(fc) -> frozenMapGet(fc.pfcAdtParamVar, name),
     None -> mapGet(ctx.mutAdtParamVar, name),
+}
+
+pub def ctxGetAdtParamEffVar(ctx: InferCtx, name: String): Option (ImmArray Int) = match ctx.frozenCtx {
+    Some(fc) -> frozenMapGet(fc.pfcAdtParamEffVar, name),
+    None -> mapGet(ctx.mutAdtParamEffVar, name),
 }
 
 pub def ctxIsGlobalVal(ctx: InferCtx, name: String): Bool = match ctx.frozenCtx {
@@ -2886,11 +2893,39 @@ def builtinTyConArgVariance(name: String, argIdx: Int): Option Int =
     } else if (name == "CFnPtr" || name == "Simd" || name == "CArray") Some(3)
     else None
 
+// Effect-row (`KEff`) variance for builtin type constructors:
+// `ImmArray`, `Task`, and `GCHandle` are opaque builtin containers without Core
+// element-coercion wrappers, so `KEff` is strictly invariant inside them (while
+// zero-cost erased `KCap` remains covariant via `builtinTyConArgVariance`).
+def builtinTyConArgEffVariance(name: String, argIdx: Int): Option Int =
+    if (isMutableContainerHead(name) || name == "ImmArray" || name == "Task" || name == "GCHandle") Some(3)
+    else if (name == "Resume") {
+        if (argIdx == 0) Some(2)
+        else if (argIdx == 1 || argIdx == 2) Some(1)
+        else Some(3)
+    } else if (name == "CFnPtr" || name == "Simd" || name == "CArray") Some(3)
+    else None
+
 pub def adtArgVarianceAtApp(ctx: InferCtx, head: Type, args: List Type, argIdx: Int): Int =
     match head {
         TyCon(nm) -> match builtinTyConArgVariance(nm, argIdx) {
             Some(bv) -> bv,
             None -> match ctxGetAdtParamVar(ctx, nm) {
+                Some(varArr) ->
+                    if (listLen(args) < immArrayLen(varArr)) 3
+                    else if (argIdx >= 0 && argIdx < immArrayLen(varArr)) immArrayGet(varArr, argIdx)
+                    else 3,
+                None -> 3,
+            },
+        },
+        _ -> 3,
+    }
+
+pub def adtArgEffVarianceAtApp(ctx: InferCtx, head: Type, args: List Type, argIdx: Int): Int =
+    match head {
+        TyCon(nm) -> match builtinTyConArgEffVariance(nm, argIdx) {
+            Some(bv) -> bv,
+            None -> match ctxGetAdtParamEffVar(ctx, nm) {
                 Some(varArr) ->
                     if (listLen(args) < immArrayLen(varArr)) 3
                     else if (argIdx >= 0 && argIdx < immArrayLen(varArr)) immArrayGet(varArr, argIdx)
@@ -2925,6 +2960,7 @@ def varScanFieldType(
     varTable: Map String (MutArray Int),
     ty: Type,
     curPol: Int,
+    forEff: Bool,
     changed: Cell Bool
 ): Void =
     if (curPol == 0) ()
@@ -2940,13 +2976,13 @@ def varScanFieldType(
                 }
             }
         },
-        TyTuple(es) -> forEach(es, e -> varScanFieldType(ctx, curTparams, curArr, varTable, e, curPol, changed)),
+        TyTuple(es) -> forEach(es, e -> varScanFieldType(ctx, curTparams, curArr, varTable, e, curPol, forEff, changed)),
         TyArr(m, eff, ps, r) -> {
-            varScanFieldType(ctx, curTparams, curArr, varTable, m, curPol, changed);
-            varScanFieldType(ctx, curTparams, curArr, varTable, eff, curPol, changed);
+            varScanFieldType(ctx, curTparams, curArr, varTable, m, curPol, forEff, changed);
+            varScanFieldType(ctx, curTparams, curArr, varTable, eff, curPol, forEff, changed);
             let pPol = varFlip(curPol);
-            forEach(ps, p -> varScanFieldType(ctx, curTparams, curArr, varTable, p, pPol, changed));
-            varScanFieldType(ctx, curTparams, curArr, varTable, r, curPol, changed)
+            forEach(ps, p -> varScanFieldType(ctx, curTparams, curArr, varTable, p, pPol, forEff, changed));
+            varScanFieldType(ctx, curTparams, curArr, varTable, r, curPol, forEff, changed)
         },
         TyComp(_, _) -> {
             let (head, args) = unrollTyComp(ty, Nil);
@@ -2958,7 +2994,8 @@ def varScanFieldType(
                     forEach(args, a -> {
                         let ci = @idx;
                         idx <- ci + 1;
-                        let argVar = match builtinTyConArgVariance(nm, ci) {
+                        let bvOpt = if (forEff) builtinTyConArgEffVariance(nm, ci) else builtinTyConArgVariance(nm, ci);
+                        let argVar = match bvOpt {
                             Some(bv) -> bv,
                             None -> match targetArrOpt {
                                 Some(tArr) ->
@@ -2969,23 +3006,20 @@ def varScanFieldType(
                             },
                         };
                         let nextPol = varCompose(curPol, argVar);
-                        varScanFieldType(ctx, curTparams, curArr, varTable, a, nextPol, changed)
+                        varScanFieldType(ctx, curTparams, curArr, varTable, a, nextPol, forEff, changed)
                     })
                 },
                 _ -> {
                     // Unknown HKT head (TyVar/TyFresh/etc.): conservatively invariant on head and all args.
-                    varScanFieldType(ctx, curTparams, curArr, varTable, head, 3, changed);
-                    forEach(args, a -> varScanFieldType(ctx, curTparams, curArr, varTable, a, 3, changed))
+                    varScanFieldType(ctx, curTparams, curArr, varTable, head, 3, forEff, changed);
+                    forEach(args, a -> varScanFieldType(ctx, curTparams, curArr, varTable, a, 3, forEff, changed))
                 },
             }
         },
         _ -> (),
     }
 
-// Compute the exact monotone least fixed point of ADT parameter variances across `ctx.mutAdtReg`.
-// Runs once at the end of Pass 2 (after `sealInvNestedModeAdtFields`), guaranteeing
-// O(E) convergence, declaration-order independence, and zero cross-phase cache staleness.
-pub def computeAdtParamVariances(ctx: InferCtx): Void = {
+def computeAdtParamVariancesInto(ctx: InferCtx, forEff: Bool, outMap: Map String (ImmArray Int)): Void = {
     let adtCount = vecLen(ctx.mutAdtNames);
     let varTable: Map String (MutArray Int) = mapWithCapacity(adtCount + 8);
     let i0 = cell 0;
@@ -3011,7 +3045,7 @@ pub def computeAdtParamVariances(ctx: InferCtx): Void = {
                     (Some(ainfo), Some(curArr)) if (arrayLen(curArr) > 0) ->
                         forEach(ainfo.variants, (vi: VariantInfo) ->
                             forEach(vi.fieldTypes, ft ->
-                                varScanFieldType(ctx, ainfo.typeParams, curArr, varTable, ft, 1, changed)
+                                varScanFieldType(ctx, ainfo.typeParams, curArr, varTable, ft, 1, forEff, changed)
                             )
                         ),
                     _ -> (),
@@ -3046,16 +3080,25 @@ pub def computeAdtParamVariances(ctx: InferCtx): Void = {
         i1 <- @i1 + 1
     };
     if (@promotedAny) { runFixedPoint() };
-    mapClear(ctx.mutAdtParamVar);
+    mapClear(outMap);
     let i2 = cell 0;
     while (@i2 < adtCount) {
         let nm = vecGetOr(ctx.mutAdtNames, @i2, "");
         match mapGet(varTable, nm) {
-            Some(arr) -> mapInsert(ctx.mutAdtParamVar, nm, arrayFreeze(arr)),
+            Some(arr) -> mapInsert(outMap, nm, arrayFreeze(arr)),
             None -> (),
         };
         i2 <- @i2 + 1
     }
+}
+
+// Compute the exact monotone least fixed point of ADT parameter variances across `ctx.mutAdtReg`
+// for both erased `KCap` (`mutAdtParamVar`) and ABI-bearing `KEff` (`mutAdtParamEffVar`).
+// Runs once at the end of Pass 2 (after `sealInvNestedModeAdtFields`), guaranteeing
+// O(E) convergence, declaration-order independence, and zero cross-phase cache staleness.
+pub def computeAdtParamVariances(ctx: InferCtx): Void = {
+    computeAdtParamVariancesInto(ctx, false, ctx.mutAdtParamVar);
+    computeAdtParamVariancesInto(ctx, true, ctx.mutAdtParamEffVar)
 }
 
 def kindParamIsCapAt(k: Kind, idx: Int): Bool = match k {
@@ -3148,25 +3191,34 @@ pub def flowCap(ctx: InferCtx, expected0: Type, actual0: Type, dir: Int, sp: Spa
         }
     }
 
-def typeHasFlowableCapRec(ctx: InferCtx, ty: Type, pol: Int): Bool =
-    if (pol == 0) false
+def typeHasFlowableCapRec(ctx: InferCtx, ty: Type, capPol: Int, effPol: Int): Bool =
+    if (capPol == 0 && effPol == 0) false
     else {
         let z = zonkType(ctx.subst, ty);
         match z {
             TyArr(_, _, _, _) -> true,
-            TyTuple(es) -> any(es, e -> typeHasFlowableCapRec(ctx, e, pol)),
+            TyTuple(es) -> any(es, e -> typeHasFlowableCapRec(ctx, e, capPol, effPol)),
             TyComp(TyCon(nm), arg) -> {
-                let v = match builtinTyConArgVariance(nm, 0) {
+                let vCap = match builtinTyConArgVariance(nm, 0) {
                     Some(bv) -> bv,
                     None -> match ctxGetAdtParamVar(ctx, nm) {
                         Some(varArr) if (immArrayLen(varArr) == 1) -> immArrayGet(varArr, 0),
                         _ -> 3,
                     },
                 };
-                let argPol = combineFlowDir(pol, v);
-                if (argPol == 0) false
-                else if (adtParamIsCap(ctx, nm, 0)) true
-                else typeHasFlowableCapRec(ctx, arg, argPol)
+                let vEff = match builtinTyConArgEffVariance(nm, 0) {
+                    Some(bv) -> bv,
+                    None -> match ctxGetAdtParamEffVar(ctx, nm) {
+                        Some(varArr) if (immArrayLen(varArr) == 1) -> immArrayGet(varArr, 0),
+                        _ -> 3,
+                    },
+                };
+                let argCapPol = combineFlowDir(capPol, vCap);
+                let argEffPol = combineFlowDir(effPol, vEff);
+                if (argCapPol == 0 && argEffPol == 0) false
+                else if (adtParamIsCap(ctx, nm, 0)) argCapPol != 0
+                else if (adtParamIsEff(ctx, nm, 0)) argEffPol != 0
+                else typeHasFlowableCapRec(ctx, arg, argCapPol, argEffPol)
             },
             TyComp(_, _) -> {
                 let (head, args) = unrollTyComp(z, Nil);
@@ -3178,11 +3230,14 @@ def typeHasFlowableCapRec(ctx: InferCtx, ty: Type, pol: Int): Bool =
                             let ci = @idx;
                             idx <- ci + 1;
                             if (!@hit) {
-                                let v = adtArgVarianceAtApp(ctx, head, args, ci);
-                                let argPol = combineFlowDir(pol, v);
-                                if (argPol != 0) {
-                                    if (adtParamIsCap(ctx, nm, ci)) { hit <- true }
-                                    else if (typeHasFlowableCapRec(ctx, a, argPol)) { hit <- true }
+                                let vCap = adtArgVarianceAtApp(ctx, head, args, ci);
+                                let vEff = adtArgEffVarianceAtApp(ctx, head, args, ci);
+                                let argCapPol = combineFlowDir(capPol, vCap);
+                                let argEffPol = combineFlowDir(effPol, vEff);
+                                if (argCapPol != 0 || argEffPol != 0) {
+                                    if (adtParamIsCap(ctx, nm, ci)) { if (argCapPol != 0) hit <- true }
+                                    else if (adtParamIsEff(ctx, nm, ci)) { if (argEffPol != 0) hit <- true }
+                                    else if (typeHasFlowableCapRec(ctx, a, argCapPol, argEffPol)) { hit <- true }
                                 }
                             }
                         });
@@ -3195,29 +3250,34 @@ def typeHasFlowableCapRec(ctx: InferCtx, ty: Type, pol: Int): Bool =
         }
     }
 
-// Clone `ty` with fresh capability variables at every non-invariant capability slot,
-// emitting directional `Cap` edges so:
+// Clone `ty` with fresh capability/effect variables at every non-invariant slot,
+// emitting directional `Cap`/`EffSub` edges according to `(capPol, effPol)`:
 //   pol ==  1: ty <: cloned  (cloned is a fresh supertype of ty)
 //   pol == -1: cloned <: ty  (cloned is a fresh subtype of ty)
-def cloneForFlowRec(ctx: InferCtx, ty: Type, pol: Int, sp: Span): Result Type String =
-    if (pol == 0) Ok(ty)
+//   pol ==  0: invariant on that axis (preserved verbatim)
+def cloneForFlowRec(ctx: InferCtx, ty: Type, capPol: Int, effPol: Int, sp: Span): Result Type String =
+    if (capPol == 0 && effPol == 0) Ok(ty)
     else {
         let z = zonkType(ctx.subst, ty);
         match z {
             TyArr(m, eff, ps, r) -> {
-                let mFresh = freshModeVar(ctx);
-                flowCap(ctx, mFresh, m, pol, sp)?;
+                let mFresh =
+                    if (capPol != 0) {
+                        let mf = freshModeVar(ctx);
+                        flowCap(ctx, mf, m, capPol, sp)?;
+                        mf
+                    } else m;
                 let effFresh =
-                    if (!isEffEmptyType(eff) || (pol > 0 && (!isEffEmptyType(@ctx.curEffRow) || match @ctx.effParamVarsRev { Cons(_, _) -> true, Nil -> false } || ctxHasEffects(ctx)))) {
+                    if (effPol != 0 && (!isEffEmptyType(eff) || (effPol > 0 && (!isEffEmptyType(@ctx.curEffRow) || match @ctx.effParamVarsRev { Cons(_, _) -> true, Nil -> false } || ctxHasEffects(ctx))))) {
                         let ef = freshEffVar(ctx);
-                        flowEff(ctx, ef, eff, pol, sp)?;
+                        flowEff(ctx, ef, eff, effPol, sp)?;
                         ef
                     } else eff;
-                let newPs = tryMap(ps, p -> cloneForFlowRec(ctx, p, 0 - pol, sp))?;
-                let newR = cloneForFlowRec(ctx, r, pol, sp)?;
+                let newPs = tryMap(ps, p -> cloneForFlowRec(ctx, p, 0 - capPol, 0 - effPol, sp))?;
+                let newR = cloneForFlowRec(ctx, r, capPol, effPol, sp)?;
                 Ok(TyArr(mFresh, effFresh, newPs, newR))
             },
-            TyTuple(es) -> Ok(TyTuple(tryMap(es, e -> cloneForFlowRec(ctx, e, pol, sp))?)),
+            TyTuple(es) -> Ok(TyTuple(tryMap(es, e -> cloneForFlowRec(ctx, e, capPol, effPol, sp))?)),
             TyComp(_, _) -> {
                 let (head, args) = unrollTyComp(z, Nil);
                 match head {
@@ -3226,19 +3286,27 @@ def cloneForFlowRec(ctx: InferCtx, ty: Type, pol: Int, sp: Span): Result Type St
                         let newArgs = tryMap(args, a -> {
                             let ci = @idx;
                             idx <- ci + 1;
-                            let v = adtArgVarianceAtApp(ctx, head, args, ci);
-                            let argPol = combineFlowDir(pol, v);
-                            if (argPol == 0) Ok(a)
+                            let vCap = adtArgVarianceAtApp(ctx, head, args, ci);
+                            let vEff = adtArgEffVarianceAtApp(ctx, head, args, ci);
+                            let argCapPol = combineFlowDir(capPol, vCap);
+                            let argEffPol = combineFlowDir(effPol, vEff);
+                            if (argCapPol == 0 && argEffPol == 0) Ok(a)
                             else if (adtParamIsCap(ctx, nm, ci)) {
-                                let mFresh = freshModeVar(ctx);
-                                flowCap(ctx, mFresh, a, argPol, sp)?;
-                                Ok(mFresh)
+                                if (argCapPol == 0) Ok(a)
+                                else {
+                                    let mFresh = freshModeVar(ctx);
+                                    flowCap(ctx, mFresh, a, argCapPol, sp)?;
+                                    Ok(mFresh)
+                                }
                             } else if (adtParamIsEff(ctx, nm, ci)) {
-                                let eFresh = freshEffVar(ctx);
-                                flowEff(ctx, eFresh, a, argPol, sp)?;
-                                Ok(eFresh)
+                                if (argEffPol == 0) Ok(a)
+                                else {
+                                    let eFresh = freshEffVar(ctx);
+                                    flowEff(ctx, eFresh, a, argEffPol, sp)?;
+                                    Ok(eFresh)
+                                }
                             } else {
-                                cloneForFlowRec(ctx, a, argPol, sp)
+                                cloneForFlowRec(ctx, a, argCapPol, argEffPol, sp)
                             }
                         })?;
                         Ok(composeTypes(Cons(head, newArgs)))
@@ -3250,6 +3318,25 @@ def cloneForFlowRec(ctx: InferCtx, ty: Type, pol: Int, sp: Span): Result Type St
         }
     }
 
+def flowTypeListsWithOriginDirs(
+    ctx: InferCtx,
+    xs: List Type,
+    ys: List Type,
+    capDir: Int,
+    effDir: Int,
+    sp: Span,
+    origin: ExpectedOrigin
+): Result Void String =
+    if (capDir == 0 && effDir == 0) unifyTypeListsWithOrigin(ctx.subst, xs, ys, sp, origin)
+    else match (xs, ys) {
+        (Nil, Nil) -> Ok(()),
+        (Cons(x, xr), Cons(y, yr)) -> {
+            flowTypesWithOriginDirs(ctx, x, y, capDir, effDir, sp, origin)?;
+            flowTypeListsWithOriginDirs(ctx, xr, yr, capDir, effDir, sp, origin)
+        },
+        _ -> Err(typeErrNotes(sp, "Arity mismatch in function or tuple types", originToNotes(origin), None)),
+    }
+
 pub def flowTypeListsWithOrigin(
     ctx: InferCtx,
     xs: List Type,
@@ -3258,30 +3345,24 @@ pub def flowTypeListsWithOrigin(
     sp: Span,
     origin: ExpectedOrigin
 ): Result Void String =
-    if (dir == 0) unifyTypeListsWithOrigin(ctx.subst, xs, ys, sp, origin)
-    else match (xs, ys) {
-        (Nil, Nil) -> Ok(()),
-        (Cons(x, xr), Cons(y, yr)) -> {
-            flowTypesWithOrigin(ctx, x, y, dir, sp, origin)?;
-            flowTypeListsWithOrigin(ctx, xr, yr, dir, sp, origin)
-        },
-        _ -> Err(typeErrNotes(sp, "Arity mismatch in function or tuple types", originToNotes(origin), None)),
-    }
+    flowTypeListsWithOriginDirs(ctx, xs, ys, dir, dir, sp, origin)
 
-// Directional capability-flow unification:
+// Directional capability/effect-flow unification:
 //   dir ==  1: actual <: expected  (normal covariant value flow)
 //   dir == -1: expected <: actual  (contravariant flow)
 //   dir ==  0: expected == actual  (invariant: exact HM unification)
+// `capDir` governs zero-cost erased `KCap` flow; `effDir` governs ABI-bearing `KEff` flow.
 // `expected0` is always displayed as "expected" and `actual0` as "found" in error messages.
-pub def flowTypesWithOrigin(
+def flowTypesWithOriginDirs(
     ctx: InferCtx,
     expected0: Type,
     actual0: Type,
-    dir: Int,
+    capDir: Int,
+    effDir: Int,
     sp: Span,
     origin: ExpectedOrigin
 ): Result Void String =
-    if (dir == 0) unifyTypesWithOrigin(ctx.subst, expected0, actual0, sp, origin)
+    if (capDir == 0 && effDir == 0) unifyTypesWithOrigin(ctx.subst, expected0, actual0, sp, origin)
     else {
         let subst = ctx.subst;
         let a = zonkType(subst, expected0);
@@ -3308,71 +3389,71 @@ pub def flowTypesWithOrigin(
             (TyVoid, TyCon(voidB)) -> if (voidB == "Void") Ok(()) else Err(typeMismatchErrWithOrigin(sp, "Void", prettyType(b), origin)),
             (TyCon(na), TyCon(nb)) ->
                 if (na == nb) Ok(())
-                else if (isModeTypeArg(a) && isModeTypeArg(b)) flowCap(ctx, a, b, dir, sp)
+                else if (isModeTypeArg(a) && isModeTypeArg(b)) flowCap(ctx, a, b, capDir, sp)
                 else Err(typeMismatchErrWithOrigin(sp, prettyType(a), prettyType(b), origin)),
             (TyFresh(sa), TyFresh(sb)) ->
                 if (sa == sb) Ok(())
-                else if (freshSlotIsMode(sa) || freshSlotIsMode(sb)) flowCap(ctx, a, b, dir, sp)
+                else if (freshSlotIsMode(sa) || freshSlotIsMode(sb)) flowCap(ctx, a, b, capDir, sp)
                 else bindFreshVarWithOrigin(subst, sa, b, sp, origin, true),
             (TyFresh(sa), TyVar(vb)) ->
                 if (parseFreshTyVarSlot(vb) == sa) Ok(())
-                else if (freshSlotIsMode(sa) || isModeVarName(vb)) flowCap(ctx, a, b, dir, sp)
+                else if (freshSlotIsMode(sa) || isModeVarName(vb)) flowCap(ctx, a, b, capDir, sp)
                 else bindFreshVarWithOrigin(subst, sa, b, sp, origin, true),
             (TyVar(va), TyFresh(sb)) ->
                 if (parseFreshTyVarSlot(va) == sb) Ok(())
-                else if (isModeVarName(va) || freshSlotIsMode(sb)) flowCap(ctx, a, b, dir, sp)
+                else if (isModeVarName(va) || freshSlotIsMode(sb)) flowCap(ctx, a, b, capDir, sp)
                 else if (strLen(va) > 0 && strByteAt(va, 0) != 46) {
                     bindFreshVarWithOrigin(subst, sb, a, sp, origin, false)
                 } else {
                     bindTypeVar(subst, va, b, sp)
                 },
             (TyFresh(sa), _) ->
-                if (freshSlotIsMode(sa)) flowCap(ctx, a, b, dir, sp)
+                if (freshSlotIsMode(sa)) flowCap(ctx, a, b, capDir, sp)
                 else if (mapLen(subst.tsNumLitKind) > 0 && mapContains(subst.tsNumLitKind, sa)) {
                     bindFreshVarWithOrigin(subst, sa, b, sp, origin, true)
                 } else if (occursInSlot(sa, b)) {
                     let (nv, nz) = normalizeDiagTypePair(TyFresh(sa), b);
                     Err(typeErr(sp, "Infinite type: '" + typeToString(nv) + "' occurs in '" + typeToString(nz) + "'"))
-                } else if (!typeHasFlowableCapRec(ctx, b, dir)) {
+                } else if (!typeHasFlowableCapRec(ctx, b, capDir, effDir)) {
                     bindFreshVarWithOrigin(subst, sa, b, sp, origin, true)
                 } else {
-                    let cloned = cloneForFlowRec(ctx, b, dir, sp)?;
+                    let cloned = cloneForFlowRec(ctx, b, capDir, effDir, sp)?;
                     substInsertSlot(subst, sa, cloned);
                     Ok(())
                 },
             (_, TyFresh(sb)) ->
-                if (freshSlotIsMode(sb)) flowCap(ctx, a, b, dir, sp)
+                if (freshSlotIsMode(sb)) flowCap(ctx, a, b, capDir, sp)
                 else if (mapLen(subst.tsNumLitKind) > 0 && mapContains(subst.tsNumLitKind, sb)) {
                     bindFreshVarWithOrigin(subst, sb, a, sp, origin, false)
                 } else if (occursInSlot(sb, a)) {
                     let (nv, nz) = normalizeDiagTypePair(TyFresh(sb), a);
                     Err(typeErr(sp, "Infinite type: '" + typeToString(nv) + "' occurs in '" + typeToString(nz) + "'"))
-                } else if (!typeHasFlowableCapRec(ctx, a, 0 - dir)) {
+                } else if (!typeHasFlowableCapRec(ctx, a, 0 - capDir, 0 - effDir)) {
                     bindFreshVarWithOrigin(subst, sb, a, sp, origin, false)
                 } else {
-                    let cloned = cloneForFlowRec(ctx, a, 0 - dir, sp)?;
+                    let cloned = cloneForFlowRec(ctx, a, 0 - capDir, 0 - effDir, sp)?;
                     substInsertSlot(subst, sb, cloned);
                     Ok(())
                 },
             (TyVar(va), TyVar(vb)) ->
                 if (va == vb) Ok(())
-                else if (isModeVarName(va) || isModeVarName(vb)) flowCap(ctx, a, b, dir, sp)
+                else if (isModeVarName(va) || isModeVarName(vb)) flowCap(ctx, a, b, capDir, sp)
                 else if (strLen(va) > 0 && strByteAt(va, 0) != 46 && strLen(vb) > 0 && strByteAt(vb, 0) == 46) {
                     bindTypeVar(subst, vb, a, sp)
                 } else {
                     bindTypeVar(subst, va, b, sp)
                 },
             (TyVar(va), _) ->
-                if (isModeVarName(va)) flowCap(ctx, a, b, dir, sp)
-                else if (strLen(va) > 0 && strByteAt(va, 0) == 46 && !occursIn(va, b) && typeHasFlowableCapRec(ctx, b, dir)) {
-                    let cloned = cloneForFlowRec(ctx, b, dir, sp)?;
+                if (isModeVarName(va)) flowCap(ctx, a, b, capDir, sp)
+                else if (strLen(va) > 0 && strByteAt(va, 0) == 46 && !occursIn(va, b) && typeHasFlowableCapRec(ctx, b, capDir, effDir)) {
+                    let cloned = cloneForFlowRec(ctx, b, capDir, effDir, sp)?;
                     substInsert(subst, va, cloned);
                     Ok(())
                 } else bindTypeVar(subst, va, b, sp),
             (_, TyVar(vb)) ->
-                if (isModeVarName(vb)) flowCap(ctx, a, b, dir, sp)
-                else if (strLen(vb) > 0 && strByteAt(vb, 0) == 46 && !occursIn(vb, a) && typeHasFlowableCapRec(ctx, a, 0 - dir)) {
-                    let cloned = cloneForFlowRec(ctx, a, 0 - dir, sp)?;
+                if (isModeVarName(vb)) flowCap(ctx, a, b, capDir, sp)
+                else if (strLen(vb) > 0 && strByteAt(vb, 0) == 46 && !occursIn(vb, a) && typeHasFlowableCapRec(ctx, a, 0 - capDir, 0 - effDir)) {
+                    let cloned = cloneForFlowRec(ctx, a, 0 - capDir, 0 - effDir, sp)?;
                     substInsert(subst, vb, cloned);
                     Ok(())
                 } else bindTypeVar(subst, vb, a, sp),
@@ -3380,35 +3461,43 @@ pub def flowTypesWithOrigin(
                 if (listLen(ps1) != listLen(ps2)) {
                     Err(typeErrNotes(sp, "expected " + intToStr(listLen(ps1)) + " argument(s), found " + intToStr(listLen(ps2)), originToNotes(origin), None))
                 } else {
-                    flowCap(ctx, m1, m2, dir, sp)?;
-                    flowEff(ctx, e1, e2, dir, sp)?;
-                    flowTypeListsWithOrigin(ctx, ps1, ps2, 0 - dir, sp, origin)?;
-                    flowTypesWithOrigin(ctx, r1, r2, dir, sp, origin)
+                    flowCap(ctx, m1, m2, capDir, sp)?;
+                    flowEff(ctx, e1, e2, effDir, sp)?;
+                    flowTypeListsWithOriginDirs(ctx, ps1, ps2, 0 - capDir, 0 - effDir, sp, origin)?;
+                    flowTypesWithOriginDirs(ctx, r1, r2, capDir, effDir, sp, origin)
                 }
             },
             (TyTuple(es1), TyTuple(es2)) -> {
                 if (listLen(es1) != listLen(es2)) {
                     Err(typeErrNotes(sp, "tuple has " + intToStr(listLen(es2)) + " element(s), expected " + intToStr(listLen(es1)), originToNotes(origin), None))
-                } else flowTypeListsWithOrigin(ctx, es1, es2, dir, sp, origin)
+                } else flowTypeListsWithOriginDirs(ctx, es1, es2, capDir, effDir, sp, origin)
             },
             (TyComp(TyCon(nm1), arg1), TyComp(TyCon(nm2), arg2)) ->
                 if (nm1 != nm2) Err(typeMismatchErrWithOrigin(sp, prettyType(a), prettyType(b), origin))
                 else {
-                    let v = match builtinTyConArgVariance(nm1, 0) {
+                    let vCap = match builtinTyConArgVariance(nm1, 0) {
                         Some(bv) -> bv,
                         None -> match ctxGetAdtParamVar(ctx, nm1) {
                             Some(varArr) if (immArrayLen(varArr) == 1) -> immArrayGet(varArr, 0),
                             _ -> 3,
                         },
                     };
-                    let argDir = combineFlowDir(dir, v);
+                    let vEff = match builtinTyConArgEffVariance(nm1, 0) {
+                        Some(bv) -> bv,
+                        None -> match ctxGetAdtParamEffVar(ctx, nm1) {
+                            Some(varArr) if (immArrayLen(varArr) == 1) -> immArrayGet(varArr, 0),
+                            _ -> 3,
+                        },
+                    };
+                    let argCapDir = combineFlowDir(capDir, vCap);
+                    let argEffDir = combineFlowDir(effDir, vEff);
                     if (adtParamIsCap(ctx, nm1, 0)) {
-                        if (argDir == 0) unifyTypesWithOrigin(subst, arg1, arg2, sp, origin)
-                        else flowCap(ctx, arg1, arg2, argDir, sp)
+                        if (argCapDir == 0) unifyTypesWithOrigin(subst, arg1, arg2, sp, origin)
+                        else flowCap(ctx, arg1, arg2, argCapDir, sp)
                     } else if (adtParamIsEff(ctx, nm1, 0)) {
-                        flowEff(ctx, arg1, arg2, argDir, sp)
+                        flowEff(ctx, arg1, arg2, argEffDir, sp)
                     } else {
-                        flowTypesWithOrigin(ctx, arg1, arg2, argDir, sp, origin)
+                        flowTypesWithOriginDirs(ctx, arg1, arg2, argCapDir, argEffDir, sp, origin)
                     }
                 },
             (TyComp(_, _), TyComp(_, _)) -> {
@@ -3427,8 +3516,10 @@ pub def flowTypesWithOrigin(
                     tryZipForEach(args1, args2, (arg1, arg2) -> {
                         let ci = @idx;
                         idx <- ci + 1;
-                        let v = adtArgVarianceAtApp(ctx, zHead, args1, ci);
-                        let argDir = combineFlowDir(dir, v);
+                        let vCap = adtArgVarianceAtApp(ctx, zHead, args1, ci);
+                        let vEff = adtArgEffVarianceAtApp(ctx, zHead, args1, ci);
+                        let argCapDir = combineFlowDir(capDir, vCap);
+                        let argEffDir = combineFlowDir(effDir, vEff);
                         let isCapArg = match headNmOpt {
                             Some(nm) -> adtParamIsCap(ctx, nm, ci),
                             None -> false,
@@ -3438,12 +3529,12 @@ pub def flowTypesWithOrigin(
                             None -> false,
                         };
                         if (isCapArg) {
-                            if (argDir == 0) unifyTypesWithOrigin(subst, arg1, arg2, sp, origin)
-                            else flowCap(ctx, arg1, arg2, argDir, sp)
+                            if (argCapDir == 0) unifyTypesWithOrigin(subst, arg1, arg2, sp, origin)
+                            else flowCap(ctx, arg1, arg2, argCapDir, sp)
                         } else if (isEffArg) {
-                            flowEff(ctx, arg1, arg2, argDir, sp)
+                            flowEff(ctx, arg1, arg2, argEffDir, sp)
                         } else {
-                            flowTypesWithOrigin(ctx, arg1, arg2, argDir, sp, origin)
+                            flowTypesWithOriginDirs(ctx, arg1, arg2, argCapDir, argEffDir, sp, origin)
                         }
                     })
                 }
@@ -3451,6 +3542,16 @@ pub def flowTypesWithOrigin(
             _ -> Err(typeMismatchErrWithOrigin(sp, prettyType(a), prettyType(b), origin)),
         }
     }
+
+pub def flowTypesWithOrigin(
+    ctx: InferCtx,
+    expected0: Type,
+    actual0: Type,
+    dir: Int,
+    sp: Span,
+    origin: ExpectedOrigin
+): Result Void String =
+    flowTypesWithOriginDirs(ctx, expected0, actual0, dir, dir, sp, origin)
 
 pub def flowTypes(ctx: InferCtx, expected0: Type, actual0: Type, dir: Int, sp: Span): Result Void String =
     flowTypesWithOrigin(ctx, expected0, actual0, dir, sp, EoNone)
@@ -6313,6 +6414,7 @@ pub def initInferCtxFor(freestanding: Bool): InferCtx = {
         mutCtorToAdt: mapWithCapacity(256),
         mutModeAdtSet: mapNew(),
         mutAdtParamVar: mapWithCapacity(128),
+        mutAdtParamEffVar: mapWithCapacity(128),
         mutRawAdtFields: mapNew(),
         mutParamMemo: cell mapNew(),
         mutAdtHktMemo: cell mapNew(),
@@ -6433,6 +6535,7 @@ pub def initInferCtxFor(freestanding: Bool): InferCtx = {
         VariantInfo { vname: "Cons", tag: 1, fieldNames: None, fieldTypes: [tvA, listTy], ctorScm: consScm },
     ]);
     mapInsert(ctx.mutAdtParamVar, "List", arrayFreeze(arrayNew(1, 1)));
+    mapInsert(ctx.mutAdtParamEffVar, "List", arrayFreeze(arrayNew(1, 1)));
     ctx
 }
 
@@ -6458,6 +6561,7 @@ pub def cloneInferCtxForRecheck(ctx: InferCtx): InferCtx = {
         mutCtorToAdt: ctx.mutCtorToAdt,
         mutModeAdtSet: ctx.mutModeAdtSet,
         mutAdtParamVar: ctx.mutAdtParamVar,
+        mutAdtParamEffVar: ctx.mutAdtParamEffVar,
         mutRawAdtFields: ctx.mutRawAdtFields,
         mutParamMemo: ctx.mutParamMemo,
         mutAdtHktMemo: ctx.mutAdtHktMemo,
@@ -6542,6 +6646,7 @@ pub def cloneInferCtxForRecheckFast(cleanCtx: InferCtx): InferCtx =
         mutCtorToAdt: cleanCtx.mutCtorToAdt,
         mutModeAdtSet: cleanCtx.mutModeAdtSet,
         mutAdtParamVar: cleanCtx.mutAdtParamVar,
+        mutAdtParamEffVar: cleanCtx.mutAdtParamEffVar,
         mutRawAdtFields: cleanCtx.mutRawAdtFields,
         mutParamMemo: cleanCtx.mutParamMemo,
         mutAdtHktMemo: cleanCtx.mutAdtHktMemo,
@@ -6630,6 +6735,7 @@ pub def cloneInferCtxForPass6Retry(
         mutCtorToAdt: ctx.mutCtorToAdt,
         mutModeAdtSet: ctx.mutModeAdtSet,
         mutAdtParamVar: ctx.mutAdtParamVar,
+        mutAdtParamEffVar: ctx.mutAdtParamEffVar,
         mutRawAdtFields: ctx.mutRawAdtFields,
         mutParamMemo: cell mapNew(),
         mutAdtHktMemo: cell mapNew(),
@@ -6766,6 +6872,7 @@ pub def buildParFrozenCtx(ctx: InferCtx): ParFrozenCtx = {
         pfcCtorToAdt: freezeMap(ctx.mutCtorToAdt),
         pfcModeAdtSet: freezeSet(ctx.mutModeAdtSet),
         pfcAdtParamVar: freezeMap(ctx.mutAdtParamVar),
+        pfcAdtParamEffVar: freezeMap(ctx.mutAdtParamEffVar),
         pfcGlobalValSet: freezeSet(ctx.mutGlobalValSet),
         pfcGlobalValTypes: freezeMap(closedGlobalTypes),
         pfcUnresolvedGlobals: freezeSet(unresolvedGlobals),
@@ -6811,6 +6918,7 @@ pub def initWorkerInferCtx(snap: ParInferSnapshot): (InferCtx, EnvBase) = {
         mutCtorToAdt: mapNew(),
         mutModeAdtSet: mapNew(),
         mutAdtParamVar: mapNew(),
+        mutAdtParamEffVar: mapNew(),
         mutRawAdtFields: mapNew(),
         mutParamMemo: cell mapNew(),
         mutAdtHktMemo: cell mapNew(),
@@ -6913,6 +7021,7 @@ pub def newConcreteQueryInferCtx(
         mutCtorToAdt: mapNew(),
         mutModeAdtSet: mapNew(),
         mutAdtParamVar: mapNew(),
+        mutAdtParamEffVar: mapNew(),
         mutRawAdtFields: mapNew(),
         mutParamMemo: cell mapNew(),
         mutAdtHktMemo: cell mapNew(),

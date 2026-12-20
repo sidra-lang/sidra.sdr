@@ -958,4 +958,482 @@ done
 echo "PASS [t11e_wave0_shuffled_must_ok]"
 PASS=$((PASS + 1))
 
+# ============================================================================
+# 12. S0 Effects Safety & Coherence Regression Suite (S0-1, S0-4, S0-5, S0-6)
+# ============================================================================
+
+# S0-1a (neg): ImmArray / Task / GCHandle / compositional ADT wrapping ImmArray reject KEff subeffecting
+cat > "$TMP_DIR/t12a_immarray_keff_inv.sdr" << 'EOF'
+effect Clock { def nowMs(): Int }
+def bad(xs: ImmArray (() -> Int / {})): ImmArray (() -> Int / Clock) = xs
+EOF
+expect_check_err "t12a_s01_immarray_keff_inv" "$TMP_DIR/t12a_immarray_keff_inv.sdr" "error\[effect\]"
+
+cat > "$TMP_DIR/t12b_task_keff_inv.sdr" << 'EOF'
+effect Clock { def nowMs(): Int }
+def bad(t: Task (() -> Int / {})): Task (() -> Int / Clock) = t
+EOF
+expect_check_err "t12b_s01_task_keff_inv" "$TMP_DIR/t12b_task_keff_inv.sdr" "error\[effect\]"
+
+cat > "$TMP_DIR/t12c_gchandle_keff_inv.sdr" << 'EOF'
+effect Clock { def nowMs(): Int }
+def bad(h: GCHandle (() -> Int / {})): GCHandle (() -> Int / Clock) = h
+EOF
+expect_check_err "t12c_s01_gchandle_keff_inv" "$TMP_DIR/t12c_gchandle_keff_inv.sdr" "error\[effect\]"
+
+cat > "$TMP_DIR/t12d_adt_immarray_keff_inv.sdr" << 'EOF'
+effect Clock { def nowMs(): Int }
+data Holder a { items: ImmArray a }
+def bad(h: Holder (() -> Int / {})): Holder (() -> Int / Clock) = h
+EOF
+expect_check_err "t12d_s01_adt_immarray_keff_inv" "$TMP_DIR/t12d_adt_immarray_keff_inv.sdr" "error\[effect\]"
+
+# S0-1b (pos): KCap covariance preserved on ImmArray/Task/GCHandle AND Resume flows through fresh var
+cat > "$TMP_DIR/t12e_s01_pos_kcap_and_resume_fresh.sdr" << 'EOF'
+effect Clock { def nowMs(): Int }
+def id(x) = x
+def okImmCap(xs: ImmArray (() ->[Send] Int)): ImmArray (() -> Int) = id(xs)
+def okTaskCap(t: Task (() ->[Send] Int)): Task (() -> Int) = id(t)
+def okHandleCap(h: GCHandle (() ->[Send] Int)): GCHandle (() -> Int) = id(h)
+def okResumeFresh(k: Resume Int Int {}): Resume Int Int Clock = id(k)
+EOF
+expect_check_ok "t12e_s01_pos_kcap_and_resume_fresh" "$TMP_DIR/t12e_s01_pos_kcap_and_resume_fresh.sdr"
+
+# S0-4a (pos & neg): Full Maranget exhaustiveness on effect arms (multi-arm patterns allowed, incomplete rejected)
+cat > "$TMP_DIR/t12f_s04_multi_arm_ok.sdr" << 'EOF'
+effect Cmd {
+    def runBool(b: Bool): Int,
+    def runOpt(o: Option Int): Int,
+}
+def ok(f: () -> Int / Cmd): Int =
+    match f() {
+        effect Cmd.runBool(true) -> resume(1),
+        effect Cmd.runBool(false) -> resume(2),
+        effect Cmd.runOpt(Some(x)) -> resume(x + 1),
+        effect Cmd.runOpt(None) -> resume(0),
+    }
+EOF
+expect_check_ok "t12f_s04_multi_arm_ok" "$TMP_DIR/t12f_s04_multi_arm_ok.sdr"
+
+cat > "$TMP_DIR/t12g_s04_incomplete_single_pat.sdr" << 'EOF'
+effect Cmd { def run(b: Bool): Int }
+def bad(f: () -> Int / Cmd): Int =
+    match f() {
+        effect Cmd.run(true) -> resume(1),
+    }
+EOF
+expect_check_err "t12g_s04_incomplete_single_pat" "$TMP_DIR/t12g_s04_incomplete_single_pat.sdr" "error\[effect\].*Non-exhaustive pattern match in effect handler.*Cmd\.run.*missing case: false"
+
+cat > "$TMP_DIR/t12h_s04_incomplete_multi_arg.sdr" << 'EOF'
+effect PairOp { def op(a: Bool, b: Bool): Int }
+def bad(f: () -> Int / PairOp): Int =
+    match f() {
+        effect PairOp.op(true, _) -> resume(1),
+        effect PairOp.op(false, false) -> resume(2),
+    }
+EOF
+expect_check_err "t12h_s04_incomplete_multi_arg" "$TMP_DIR/t12h_s04_incomplete_multi_arg.sdr" "error\[effect\].*Non-exhaustive pattern match in effect handler.*PairOp\.op"
+
+cat > "$TMP_DIR/t12i_s04_dup_after_wild.sdr" << 'EOF'
+effect Cmd { def run(b: Bool): Int }
+def bad(f: () -> Int / Cmd): Int =
+    match f() {
+        effect Cmd.run(_) -> resume(1),
+        effect Cmd.run(true) -> resume(2),
+    }
+EOF
+expect_check_err "t12i_s04_dup_after_wild" "$TMP_DIR/t12i_s04_dup_after_wild.sdr" "error\[effect\].*duplicate handler arm for 'Cmd\.run'"
+
+cat > "$TMP_DIR/t12i2_s04_dup_bool_lit.sdr" << 'EOF'
+effect Cmd { def run(b: Bool): Int }
+def bad(f: () -> Int / Cmd): Int =
+    match f() {
+        effect Cmd.run(true) -> resume(1),
+        effect Cmd.run(true) -> resume(2),
+        effect Cmd.run(false) -> resume(3),
+    }
+EOF
+expect_check_err "t12i2_s04_dup_bool_lit" "$TMP_DIR/t12i2_s04_dup_bool_lit.sdr" "error\[effect\].*duplicate handler arm for 'Cmd\.run'"
+
+cat > "$TMP_DIR/t12i3_s04_dup_ctor.sdr" << 'EOF'
+effect OptOp { def op(o: Option Int): Int }
+def bad(f: () -> Int / OptOp): Int =
+    match f() {
+        effect OptOp.op(Some(x)) -> resume(x),
+        effect OptOp.op(Some(y)) -> resume(y + 1),
+        effect OptOp.op(None) -> resume(0),
+    }
+EOF
+expect_check_err "t12i3_s04_dup_ctor" "$TMP_DIR/t12i3_s04_dup_ctor.sdr" "error\[effect\].*duplicate handler arm for 'OptOp\.op'"
+
+cat > "$TMP_DIR/t12i4_s04_redundant_after_exhaustive.sdr" << 'EOF'
+effect Cmd { def run(b: Bool): Int }
+def bad(f: () -> Int / Cmd): Int =
+    match f() {
+        effect Cmd.run(true) -> resume(1),
+        effect Cmd.run(false) -> resume(2),
+        effect Cmd.run(_) -> resume(3),
+    }
+EOF
+expect_check_err "t12i4_s04_redundant_after_exhaustive" "$TMP_DIR/t12i4_s04_redundant_after_exhaustive.sdr" "error\[effect\].*duplicate handler arm for 'Cmd\.run'"
+
+cat > "$TMP_DIR/t12i5_s04_unreachable_guarded_after_unguarded.sdr" << 'EOF'
+effect Cmd { def run(b: Bool): Int }
+def bad(flag: Bool, f: () -> Int / Cmd): Int =
+    match f() {
+        effect Cmd.run(true) -> resume(1),
+        effect Cmd.run(true) if flag -> resume(2),
+        effect Cmd.run(false) -> resume(3),
+    }
+EOF
+expect_check_err "t12i5_s04_unreachable_guarded_after_unguarded" "$TMP_DIR/t12i5_s04_unreachable_guarded_after_unguarded.sdr" "error\[effect\].*duplicate handler arm for 'Cmd\.run'"
+
+cat > "$TMP_DIR/t12i6_s04_dup_int_lit.sdr" << 'EOF'
+effect IntOp { def op(n: Int): Int }
+def bad(f: () -> Int / IntOp): Int =
+    match f() {
+        effect IntOp.op(1) -> resume(10),
+        effect IntOp.op(1) -> resume(20),
+        effect IntOp.op(_) -> resume(0),
+    }
+EOF
+expect_check_err "t12i6_s04_dup_int_lit" "$TMP_DIR/t12i6_s04_dup_int_lit.sdr" "error\[effect\].*duplicate handler arm for 'IntOp\.op'"
+
+cat > "$TMP_DIR/t12i7_s04_dup_zero_arg_guarded.sdr" << 'EOF'
+effect Tick { def tick(): Int }
+def bad(flag: Bool, f: () -> Int / Tick): Int =
+    match f() {
+        effect Tick.tick() -> resume(1),
+        effect Tick.tick() if flag -> resume(2),
+    }
+EOF
+expect_check_err "t12i7_s04_dup_zero_arg_guarded" "$TMP_DIR/t12i7_s04_dup_zero_arg_guarded.sdr" "error\[effect\].*duplicate handler arm for 'Tick\.tick'"
+
+cat > "$TMP_DIR/t12i8_s04_guarded_before_fallback_ok.sdr" << 'EOF'
+effect Cmd {
+    def runBool(b: Bool): Int,
+    def runOpt(o: Option Int): Int,
+}
+def ok(flag: Bool, f: () -> Int / Cmd): Int =
+    match f() {
+        effect Cmd.runBool(true) if flag -> resume(10),
+        effect Cmd.runBool(true) -> resume(1),
+        effect Cmd.runBool(false) -> resume(2),
+        effect Cmd.runOpt(Some(1)) -> resume(100),
+        effect Cmd.runOpt(Some(x)) if x > 0 -> resume(x + 1),
+        effect Cmd.runOpt(Some(_)) -> resume(-1),
+        effect Cmd.runOpt(None) -> resume(0),
+    }
+EOF
+expect_check_ok "t12i8_s04_guarded_before_fallback_ok" "$TMP_DIR/t12i8_s04_guarded_before_fallback_ok.sdr"
+
+# R2 P1 regressions: recursive ADT wildcard columns (both ctor orders, duplicates, unreachable guards,
+# nested tuples, irregular recursion, and wide wildcard prefixes) must terminate and classify accurately.
+cat > "$TMP_DIR/t12i9_s04_rec_adt_wild_ok.sdr" << 'EOF'
+data ChainA { LinkA(ChainA), EndA }
+data ChainB { EndB, LinkB(ChainB) }
+data Nest a { Wrap(Nest (a, a)), Leaf(a) }
+effect RecCmd {
+    def runA(c: ChainA, b: Bool): Int,
+    def runB(c: ChainB, b: Bool): Int,
+    def runNested(p: (ChainA, (ChainB, Bool))): Int,
+    def runIrreg(n: Nest Int, b: Bool): Int,
+    def runWide(c1: ChainA, c2: ChainB, c3: ChainA, b: Bool): Int,
+}
+def ok(f: () -> Int / RecCmd): Int =
+    match f() {
+        effect RecCmd.runA(_, true) -> resume(1),
+        effect RecCmd.runA(_, false) -> resume(2),
+        effect RecCmd.runB(_, true) -> resume(3),
+        effect RecCmd.runB(_, false) -> resume(4),
+        effect RecCmd.runNested((_, (_, true))) -> resume(5),
+        effect RecCmd.runNested((_, (_, false))) -> resume(6),
+        effect RecCmd.runIrreg(Wrap(_), true) -> resume(7),
+        effect RecCmd.runIrreg(_, true) -> resume(8),
+        effect RecCmd.runIrreg(_, false) -> resume(9),
+        effect RecCmd.runWide(_, _, _, true) -> resume(10),
+        effect RecCmd.runWide(_, _, _, false) -> resume(11),
+    }
+EOF
+expect_check_ok "t12i9_s04_rec_adt_wild_ok" "$TMP_DIR/t12i9_s04_rec_adt_wild_ok.sdr"
+
+cat > "$TMP_DIR/t12i10_s04_rec_adt_dup_link_first.sdr" << 'EOF'
+data Chain { Link(Chain), End }
+effect Cmd { def run(c: Chain, b: Bool): Int }
+def bad(f: () -> Int / Cmd): Int =
+    match f() {
+        effect Cmd.run(_, true) -> resume(1),
+        effect Cmd.run(_, true) -> resume(2),
+        effect Cmd.run(_, false) -> resume(3),
+    }
+EOF
+expect_check_err "t12i10_s04_rec_adt_dup_link_first" "$TMP_DIR/t12i10_s04_rec_adt_dup_link_first.sdr" "error\[effect\].*duplicate handler arm for 'Cmd\.run'"
+
+cat > "$TMP_DIR/t12i11_s04_rec_adt_dup_end_first.sdr" << 'EOF'
+data Chain { End, Link(Chain) }
+effect Cmd { def run(c: Chain, b: Bool): Int }
+def bad(flag: Bool, f: () -> Int / Cmd): Int =
+    match f() {
+        effect Cmd.run(_, true) -> resume(1),
+        effect Cmd.run(_, true) if flag -> resume(2),
+        effect Cmd.run(_, false) -> resume(3),
+    }
+EOF
+expect_check_err "t12i11_s04_rec_adt_dup_end_first" "$TMP_DIR/t12i11_s04_rec_adt_dup_end_first.sdr" "error\[effect\].*duplicate handler arm for 'Cmd\.run'"
+
+cat > "$TMP_DIR/t12i12_s04_rec_adt_complete_sig_dup.sdr" << 'EOF'
+data Chain { Link(Chain), End }
+effect Cmd { def run(p: (Chain, Bool)): Int }
+def bad(f: () -> Int / Cmd): Int =
+    match f() {
+        effect Cmd.run((Link(_), true)) -> resume(1),
+        effect Cmd.run((End, true)) -> resume(2),
+        effect Cmd.run((_, true)) -> resume(3),
+        effect Cmd.run((_, false)) -> resume(4),
+    }
+EOF
+expect_check_err "t12i12_s04_rec_adt_complete_sig_dup" "$TMP_DIR/t12i12_s04_rec_adt_complete_sig_dup.sdr" "error\[effect\].*duplicate handler arm for 'Cmd\.run'"
+
+# S0-4b (neg & pos): `sidra check` catches loop control crossing scrutinee, effect arms, AND Layer 3 value arms
+cat > "$TMP_DIR/t12j_s04_check_break_scrut.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def bad(): Void = {
+    let i = cell 0;
+    while (@i < 5) {
+        let _ = match ({ if (@i == 2) break; Ask.ask() }) {
+            effect Ask.ask() -> resume(@i),
+        };
+        i <- @i + 1
+    }
+}
+EOF
+expect_check_err "t12j_s04_check_break_scrut" "$TMP_DIR/t12j_s04_check_break_scrut.sdr" "error\[unsupported\].*effect handler"
+
+cat > "$TMP_DIR/t12k_s04_check_continue_arm.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def bad(): Void = {
+    let i = cell 0;
+    while (@i < 5) {
+        i <- @i + 1;
+        let _ = match Ask.ask() {
+            effect Ask.ask() -> { if (@i == 2) continue; resume(@i) },
+        };
+        ()
+    }
+}
+EOF
+expect_check_err "t12k_s04_check_continue_arm" "$TMP_DIR/t12k_s04_check_continue_arm.sdr" "error\[unsupported\].*effect handler"
+
+cat > "$TMP_DIR/t12l_s04_check_l3_val_break_k.sdr" << 'EOF'
+effect Yield { def yield(x: Int): Void }
+def bad(): Void = {
+    let i = cell 0;
+    while (@i < 5) {
+        let _ = match ({ Yield.yield(@i); @i }) {
+            v -> { if (v == 2) break; v },
+            effect Yield.yield(_), k -> resume(k, ()),
+        };
+        i <- @i + 1
+    }
+}
+EOF
+expect_check_err "t12l_s04_check_l3_val_break_k" "$TMP_DIR/t12l_s04_check_l3_val_break_k.sdr" "error\[unsupported\].*Layer 3 effect handler value arm"
+
+cat > "$TMP_DIR/t12m_s04_check_l3_val_break_nontail.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def bad(): Void = {
+    let i = cell 0;
+    while (@i < 5) {
+        let _ = match Ask.ask() {
+            v -> { if (v == 2) break; v },
+            effect Ask.ask() -> { let r = resume(@i); r + 1 },
+        };
+        i <- @i + 1
+    }
+}
+EOF
+expect_check_err "t12m_s04_check_l3_val_break_nontail" "$TMP_DIR/t12m_s04_check_l3_val_break_nontail.sdr" "error\[unsupported\].*Layer 3 effect handler value arm"
+
+cat > "$TMP_DIR/t12n_s04_l1_val_break_ok.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def ok(): Int = {
+    let i = cell 0;
+    while (@i < 5) {
+        let _ = match Ask.ask() {
+            v -> { if (v == 2) break; v },
+            effect Ask.ask() -> resume(@i),
+        };
+        i <- @i + 1
+    };
+    @i
+}
+EOF
+expect_check_ok "t12n_s04_l1_val_break_ok" "$TMP_DIR/t12n_s04_l1_val_break_ok.sdr"
+
+# S0-5 (pos & neg): Pass 0 KEff registration (order-independent type/data) & modern `concept def` `/ Eff`
+cat > "$TMP_DIR/t12o_s05_pass0_and_concept_eff_a.sdr" << 'EOF'
+type Action = () -> Int / State Int
+type MyEff = {Clock, State Int}
+data Runner { run: () -> Int / Clock }
+data MultiRunner { go: () -> Int / MyEff }
+
+concept Ticker a {
+    def tick(x: a): Int / Clock,
+    def tickTwice(x: a): Int / Clock = tick(x) + tick(x),
+}
+
+concept EffRunner a {
+    def runWith(x: a, f: () -> b / e): b / e,
+}
+
+effect Clock { def nowMs(): Int }
+effect State s { def get(): s, def put(v: s): Void }
+
+instance Ticker Int {
+    def tick(x: Int): Int / Clock = Clock.nowMs() + x
+}
+
+instance Ticker Bool {
+    def tick(b: Bool): Int / Clock = if (b) 1 else 0
+}
+
+instance EffRunner Int {
+    def runWith(x: Int, f: () -> b / e): b / e = f()
+}
+
+def useAll(r: Runner, m: MultiRunner, act: Action): Int / MyEff =
+    r.run() + m.go() + act() + tick(1) + tickTwice(true) + runWith(0, () -> Clock.nowMs())
+EOF
+cat > "$TMP_DIR/t12o_s05_pass0_and_concept_eff_b.sdr" << 'EOF'
+effect State s { def get(): s, def put(v: s): Void }
+effect Clock { def nowMs(): Int }
+
+type MyEff = {State Int, Clock}
+type Action = () -> Int / State Int
+data MultiRunner { go: () -> Int / MyEff }
+data Runner { run: () -> Int / Clock }
+
+concept EffRunner a {
+    def runWith(x: a, f: () -> b / e): b / e,
+}
+
+concept Ticker a {
+    def tick(x: a): Int / Clock,
+    def tickTwice(x: a): Int / Clock = tick(x) + tick(x),
+}
+
+instance EffRunner Int {
+    def runWith(x: Int, f: () -> b / e): b / e = f()
+}
+
+instance Ticker Bool {
+    def tick(b: Bool): Int / Clock = if (b) 1 else 0
+}
+
+instance Ticker Int {
+    def tick(x: Int): Int / Clock = Clock.nowMs() + x
+}
+
+def useAll(r: Runner, m: MultiRunner, act: Action): Int / MyEff =
+    r.run() + m.go() + act() + tick(1) + tickTwice(true) + runWith(0, () -> Clock.nowMs())
+EOF
+for J in 1 4; do
+    for F in "$TMP_DIR/t12o_s05_pass0_and_concept_eff_a.sdr" "$TMP_DIR/t12o_s05_pass0_and_concept_eff_b.sdr"; do
+        if ! SIDRA_JOBS=$J "$SIDRA_ABS" check --no-project --no-cache "$F" >/dev/null 2>&1; then
+            echo "FAIL [t12o_s05_pass0_and_concept_eff J=$J F=$F]: expected OK" >&2
+            exit 1
+        fi
+    done
+done
+echo "PASS [t12o_s05_pass0_and_concept_eff_order_indep]"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t12p_s05_concept_eff_leak_neg.sdr" << 'EOF'
+effect Clock { def nowMs(): Int }
+effect Other { def ping(): Int }
+concept Ticker a { def tick(x: a): Int / Clock }
+instance Ticker Int {
+    def tick(x: Int): Int / Clock = Other.ping() + x
+}
+EOF
+expect_check_err "t12p_s05_concept_eff_leak_neg" "$TMP_DIR/t12p_s05_concept_eff_leak_neg.sdr" "error\[effect\].*unhandled effect 'Other'"
+
+# S0-6 (pos & neg): Prefix-constrained HOFs propagate effects polymorphically, nested arrows recurse,
+# explicit `/ {}` stays pure, concrete leaks rejected, and `verified def` agrees on explicit vs implicit `/ e`
+cat > "$TMP_DIR/t12q_s06_prefix_hof_ok.sdr" << 'EOF'
+effect Clock { def nowMs(): Int }
+
+def usePure(): List Int / {} = filterMap([1, 2, 3], 2, x -> x + 1)
+def useEff(): List Int / Clock = filterMap([1, 2, 3], 2, x -> x + Clock.nowMs())
+def useNested(): Int / Clock = nestedHof(1, (x: Int) -> (y: Int) -> x + y + Clock.nowMs())
+def useSend(): Int / Clock = withSendArrow(1, x -> x + Clock.nowMs())
+def useUnused(): (Int, Int -> Int) / {} = wrapCb(1, x -> x + 1)
+
+def (Eq a) => filterMap(xs: List a, skip: a, f: a -> b): List b = match xs {
+    Nil -> Nil,
+    Cons(h, t) -> if (h == skip) filterMap(t, skip, f) else Cons(f(h), filterMap(t, skip, f)),
+}
+
+def (Eq a) => nestedHof(x: a, f: a -> (Int -> Int)): Int =
+    if (x == x) f(x)(1) else 0
+
+def (Eq a) => withSendArrow(x: a, f: a ->[Send] b): b =
+    if (x == x) f(x) else f(x)
+
+def (Eq a) => wrapCb(x: a, f: a -> Int): (a, a -> Int) =
+    if (x == x) (x, f) else (x, f)
+EOF
+for J in 1 4; do
+    if ! SIDRA_JOBS=$J "$SIDRA_ABS" check --no-project --no-cache "$TMP_DIR/t12q_s06_prefix_hof_ok.sdr" >/dev/null 2>&1; then
+        echo "FAIL [t12q_s06_prefix_hof_ok J=$J]: expected OK" >&2
+        exit 1
+    fi
+done
+echo "PASS [t12q_s06_prefix_hof_ok_j1_j4]"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t12r_s06_prefix_hof_leak_neg.sdr" << 'EOF'
+effect Clock { def nowMs(): Int }
+def (Eq a) => badLeak(x: a, f: a -> Int): Int = {
+    let _ = Clock.nowMs();
+    if (x == x) f(x) else 0
+}
+EOF
+check_err_j1_j4 "t12r_s06_prefix_hof_leak_neg" "$TMP_DIR/t12r_s06_prefix_hof_leak_neg.sdr" "unhandled effect 'Clock'"
+
+cat > "$TMP_DIR/t12s_s06_prefix_explicit_pure_neg.sdr" << 'EOF'
+effect Clock { def nowMs(): Int }
+def (Eq a) => onlyPure(x: a, f: a -> Int): Int / {} = if (x == x) f(x) else 0
+def bad(): Int / Clock = onlyPure(1, x -> x + Clock.nowMs())
+EOF
+check_err_j1_j4 "t12s_s06_prefix_explicit_pure_neg" "$TMP_DIR/t12s_s06_prefix_explicit_pure_neg.sdr" "unhandled effect 'Clock'"
+
+cat > "$TMP_DIR/t12t_s06_verified_eff_parity_ok.sdr" << 'EOF'
+effect Clock { def nowMs(): Int }
+verified def vImplicit(g: () -> Int): Int = g()
+verified def vExplicit(g: () -> Int / e): Int / e = g()
+verified def (Eq a) => vConstrained(x: a, g: a -> Int): Int = if (x == x) g(x) else 0
+def caller(): Int / Clock = vImplicit(() -> Clock.nowMs()) + vExplicit(() -> Clock.nowMs()) + vConstrained(1, _ -> Clock.nowMs())
+EOF
+for J in 1 4; do
+    if ! SIDRA_JOBS=$J "$SIDRA_ABS" check --no-project --no-cache "$TMP_DIR/t12t_s06_verified_eff_parity_ok.sdr" >/dev/null 2>&1; then
+        echo "FAIL [t12t_s06_verified_eff_parity_ok J=$J]: expected OK" >&2
+        exit 1
+    fi
+done
+echo "PASS [t12t_s06_verified_eff_parity_ok]"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t12u_s06_verified_concrete_neg.sdr" << 'EOF'
+effect Clock { def nowMs(): Int }
+verified def badClock(g: () -> Int / Clock): Int / Clock = g()
+EOF
+check_err_j1_j4 "t12u_s06_verified_concrete_neg" "$TMP_DIR/t12u_s06_verified_concrete_neg.sdr" "verified function 'badClock' must be pure"
+
+cat > "$TMP_DIR/t12v_s06_verified_phantom_neg.sdr" << 'EOF'
+effect Clock { def nowMs(): Int }
+verified def badPhantom(x: Int): Int / e = x
+EOF
+check_err_j1_j4 "t12v_s06_verified_phantom_neg" "$TMP_DIR/t12v_s06_verified_phantom_neg.sdr" "verified function 'badPhantom' must be pure"
+
 echo "PASS [effects_pr1a]: all $PASS algebraic effects PR 1a checks passed!"

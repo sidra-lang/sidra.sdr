@@ -1206,4 +1206,260 @@ EOF
     PASS=$((PASS + 1))
 fi
 
+# ============================================================================
+# 5. S0-3 Resource & Cancellation Safety (`withCancel`, `fiberScope`, `runConc`, `withMmap`)
+# ============================================================================
+cat > "$TMP_DIR/t05_s03_defer_safety.sdr" << 'EOF'
+use std.str.{intToStr}
+use std.eff.{Fail, runFail, Yield}
+use std.conc.{
+    fiberSpawn, fiberAwait, fiberYield,
+    CancelSource, CancelToken, cancelSourceNew, cancelToken, cancel, cancelClose, isCancelled,
+    withCancel, currentCancelToken, isCurrentCancelled,
+    fiberScope, scopeSpawn, scopeToken, sleepMsCancel, WaitResult, Completed, Cancelled,
+    Conc, runConc, runConcSim,
+    atomicNew, atomicStore, atomicLoad
+}
+use sys.fs.{writeFile, withMmap, mmapLen, mmapByteAt}
+
+extern "gc_collect_major" def gcCollectMajor(): Void
+
+effect InnerYield {
+    def step(n: Int): Void,
+}
+
+def makeEphemeralCancelledTok(): CancelToken = {
+    let s = cancelSourceNew();
+    cancel(s);
+    cancelToken(s)
+}
+
+def suspendUnderEphemeralCancelledTok(): Bool / Yield Int =
+    withCancel(makeEphemeralCancelledTok(), () -> {
+        Yield.yield(2);
+        isCurrentCancelled()
+    })
+
+def testWithCancelCrossCont(): String = {
+    let f = fiberSpawn(() -> {
+        // 1) Discontinuing a suspended `withCancel(b)` inside an active `withCancel(c)` must
+        //    keep `c` intact after `tryDiscontinue(k)`, never leak `b` into the handler arm,
+        //    and restore `None` after exiting `withCancel(c)`.
+        let bSrc = cancelSourceNew();
+        let cSrc = cancelSourceNew();
+        cancel(cSrc);
+        let bTok = cancelToken(bSrc);
+        let cTok = cancelToken(cSrc);
+        let r1 = match withCancel(bTok, () -> { Yield.yield(1); false }) {
+            v -> v,
+            effect Yield.yield(_), k -> {
+                let noLeak = match currentCancelToken() { None -> true, Some(_) -> false };
+                withCancel(cTok, () -> {
+                    let before = isCurrentCancelled();
+                    let _ = tryDiscontinue(k);
+                    let after = isCurrentCancelled();
+                    noLeak && before && after
+                })
+            },
+        };
+        let out1 = match currentCancelToken() { None -> true, Some(_) -> false };
+        cancelClose(bSrc);
+        cancelClose(cSrc);
+
+        // 2) Sole GC root & exact token restoration test:
+        //    - The suspended continuation's cancelled token has NO CancelSource or CancelToken
+        //      live on the outer stack (`SdrEffSeg.cancel_tok` is its sole GC root across two
+        //      Major GC cycles while suspended).
+        //    - After `resume(k, ())` returns inside `withCancel(c2Tok)`, cancelling `c2Src`
+        //      verifies `c2Tok` (not `outer2Tok`) is active; after exiting `withCancel(c2Tok)`,
+        //      `!isCurrentCancelled()` followed by cancelling `outer2Src` verifies `outer2Tok`
+        //      specifically was restored.
+        let outer2Src = cancelSourceNew();
+        let c2Src = cancelSourceNew();
+        let outer2Tok = cancelToken(outer2Src);
+        let c2Tok = cancelToken(c2Src);
+        let r2 = withCancel(outer2Tok, () -> {
+            let innerOk = match suspendUnderEphemeralCancelledTok() {
+                v -> v,
+                effect Yield.yield(_), k -> {
+                    gcCollectMajor();
+                    gcCollectMajor();
+                    let outerActive = !isCurrentCancelled();
+                    let resumedOk = withCancel(c2Tok, () -> {
+                        let kSawEphemeralCancelled = resume(k, ());
+                        let c2ActiveBefore = !isCurrentCancelled();
+                        cancel(c2Src);
+                        let c2CancelledAfter = isCurrentCancelled();
+                        kSawEphemeralCancelled && c2ActiveBefore && c2CancelledAfter
+                    });
+                    outerActive && resumedOk
+                },
+            };
+            let outerStillActiveAfterC2Cancel = !isCurrentCancelled();
+            cancel(outer2Src);
+            let outerCancelledAfter = isCurrentCancelled();
+            innerOk && outerStillActiveAfterC2Cancel && outerCancelledAfter
+        });
+        let out2 = match currentCancelToken() { None -> true, Some(_) -> false };
+        cancelClose(outer2Src);
+        cancelClose(c2Src);
+
+        // 3) Nested multi-segment L3 suspension across two distinct `withCancel` scopes:
+        //    discontinuing inside `withCancel(d3)` (cancelled) preserves `d3` and restores `None`.
+        let b3Src = cancelSourceNew();
+        let c3Src = cancelSourceNew();
+        let d3Src = cancelSourceNew();
+        cancel(d3Src);
+        let b3Tok = cancelToken(b3Src);
+        let c3Tok = cancelToken(c3Src);
+        let d3Tok = cancelToken(d3Src);
+        let r3 = match withCancel(b3Tok, () ->
+            match withCancel(c3Tok, () -> { Yield.yield(3); false }) {
+                v -> v,
+                effect InnerYield.step(_), k2 -> resume(k2, ()),
+            }
+        ) {
+            v -> v,
+            effect Yield.yield(_), k -> withCancel(d3Tok, () -> {
+                let before = isCurrentCancelled();
+                let _ = tryDiscontinue(k);
+                let after = isCurrentCancelled();
+                before && after
+            }),
+        };
+        let out3 = match currentCancelToken() { None -> true, Some(_) -> false };
+        cancelClose(b3Src);
+        cancelClose(c3Src);
+        cancelClose(d3Src);
+
+        (if (r1 && out1) "1" else "0")
+            + ":" + (if (r2 && out2) "1" else "0")
+            + ":" + (if (r3 && out3) "1" else "0")
+    });
+    fiberAwait(f)
+}
+
+def testWithCancelAbort(): String = {
+    let f = fiberSpawn(() -> {
+        let outerSrc = cancelSourceNew();
+        let innerSrc = cancelSourceNew();
+        let outerTok = cancelToken(outerSrc);
+        let innerTok = cancelToken(innerSrc);
+        cancel(innerSrc);
+        let res = withCancel(outerTok, () -> {
+            // L2 Fail abort inside inner withCancel must restore outerTok
+            let rFail: Result Int String = runFail(() ->
+                withCancel(innerTok, () -> Fail.fail("boom"))
+            );
+            let afterFailCancelled = isCurrentCancelled();
+            // L3 discontinue inside inner withCancel must also restore outerTok
+            let rDisc: Int = match withCancel(innerTok, () -> { Yield.yield(1); 0 }) {
+                v -> v,
+                effect Yield.yield(_), _k -> 9,
+            };
+            let afterDiscCancelled = isCurrentCancelled();
+            let hasOuter = match currentCancelToken() { Some(_) -> 1, None -> 0 };
+            let fTag = match rFail { Err("boom") -> 1, _ -> 0 };
+            intToStr(fTag) + ":" + (if (afterFailCancelled) "1" else "0")
+                + ":" + intToStr(rDisc) + ":" + (if (afterDiscCancelled) "1" else "0")
+                + ":" + intToStr(hasOuter)
+        });
+        let outsideHasTok = match currentCancelToken() { Some(_) -> 1, None -> 0 };
+        cancelClose(innerSrc);
+        cancelClose(outerSrc);
+        res + ":" + intToStr(outsideHasTok)
+    });
+    fiberAwait(f)
+}
+
+def testFiberScopeAbort(): String = {
+    let f = fiberSpawn(() -> {
+        let childStarted = atomicNew(0);
+        let childCancelled = atomicNew(0);
+        let childDone = atomicNew(0);
+        let res: Result Int String = runFail(() ->
+            fiberScope(scope -> {
+                let tok = scopeToken(scope);
+                let _ = scopeSpawn(scope, () -> {
+                    atomicStore(childStarted, 1);
+                    match sleepMsCancel(60000, tok) {
+                        Cancelled -> atomicStore(childCancelled, 1),
+                        Completed(_) -> (),
+                    };
+                    atomicStore(childDone, 1)
+                });
+                while (atomicLoad(childStarted) == 0) { fiberYield() };
+                Fail.fail("scope_abort")
+            })
+        );
+        let errOk = match res { Err("scope_abort") -> 1, _ -> 0 };
+        intToStr(errOk) + ":" + intToStr(atomicLoad(childCancelled)) + ":" + intToStr(atomicLoad(childDone))
+    });
+    fiberAwait(f)
+}
+
+def testRunConcAbortParity(useProd: Bool): String = {
+    let childStarted = atomicNew(0);
+    let childDone = atomicNew(0);
+    let flow = () -> {
+        Conc.spawn(() -> {
+            defer { atomicStore(childDone, 1) };
+            atomicStore(childStarted, 1);
+            Conc.sleepMs(60000)
+        });
+        while (atomicLoad(childStarted) == 0) { Conc.yield() };
+        Fail.fail("conc_abort")
+    };
+    let res: Result Int String =
+        if (useProd) runFail(() -> runConc(flow))
+        else runFail(() -> runConcSim(42, flow));
+    let errOk = match res { Err("conc_abort") -> 1, _ -> 0 };
+    intToStr(errOk) + ":" + intToStr(atomicLoad(childDone))
+}
+
+def testWithMmapAbort(path: String): String = {
+    let _ = writeFile(path, "hello-mmap");
+    let okLen = match withMmap(path, m -> mmapLen(m) * 1000 + mmapByteAt(m, 0)) {
+        Ok(v) -> v,
+        Err(_) -> -1,
+    };
+    let aborts = cell 0;
+    let i = cell 0;
+    while (@i < 32) {
+        let r: Result (Result Int String) String = runFail(() ->
+            withMmap(path, m ->
+                if (mmapLen(m) > 0) Fail.fail("mmap_fail") else 0
+            )
+        );
+        match r {
+            Err("mmap_fail") -> aborts <- @aborts + 1,
+            _ -> (),
+        };
+        i <- @i + 1
+    };
+    intToStr(okLen) + ":" + intToStr(@aborts)
+}
+
+def main(): Void = {
+    let p = "__MMAP_TEST_PATH__";
+    printLn(
+        testWithCancelAbort()
+        + "|" + testWithCancelCrossCont()
+        + "|" + testFiberScopeAbort()
+        + "|" + testRunConcAbortParity(true) + "==" + testRunConcAbortParity(false)
+        + "|" + testWithMmapAbort(p)
+    )
+}
+EOF
+"$PYTHON" - "$TMP_DIR/t05_s03_defer_safety.sdr" "$TMP_DIR/t05_mmap.bin" << 'PYEOF'
+import sys
+p, mp = sys.argv[1], sys.argv[2]
+s = open(p).read().replace("__MMAP_TEST_PATH__", mp.replace("\\", "\\\\"))
+open(p, "w").write(s)
+PYEOF
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$TMP_DIR/t05_s03_defer_safety.sdr" -o "$TMP_DIR/t05_s03_o2$EXE_EXT"
+assert_eq "t05_s03_defer_safety_o2" "1:0:9:0:1:0|1:1:1|1:1:1|1:1==1:1|10104:32" "$("$TMP_DIR/t05_s03_o2$EXE_EXT")"
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" --dev "$TMP_DIR/t05_s03_defer_safety.sdr" -o "$TMP_DIR/t05_s03_dev$EXE_EXT"
+assert_eq "t05_s03_defer_safety_dev" "1:0:9:0:1:0|1:1:1|1:1:1|1:1==1:1|10104:32" "$("$TMP_DIR/t05_s03_dev$EXE_EXT")"
+
 echo "PASS [effects_pr4b]: all $PASS algebraic effects PR 4b checks passed!"
