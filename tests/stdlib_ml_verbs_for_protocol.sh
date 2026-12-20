@@ -4,6 +4,8 @@ set -eu
 SIDRA_BIN="${SIDRA_BIN:-build/sidra2}"
 SIDRA_RUNTIME="${SIDRA_RUNTIME:-build/libsidra_runtime.a}"
 EXE_EXT="${EXE_EXT:-}"
+ABS_SIDRA="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_ml_verbs_for.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -556,7 +558,7 @@ use std.str.intToStr
 use helper.compute
 def main(): Void = printLn(intToStr(compute()))
 EOF
-SIDRA_CACHE_DIR="$TMP_DIR/sdri_cache" "$SIDRA_BIN" build --runtime "$SIDRA_RUNTIME" "$TMP_DIR/sdri_proj/src/main.sdr" -o "$TMP_DIR/sdri_b1$EXE_EXT"
+(cd "$TMP_DIR/sdri_proj" && SIDRA_CACHE_DIR="$TMP_DIR/sdri_cache" "$ABS_SIDRA" build --runtime "$ABS_RT" src/main.sdr -o "$TMP_DIR/sdri_b1$EXE_EXT")
 assert_eq "sdri_step1_plain" "10" "$("$TMP_DIR/sdri_b1$EXE_EXT")"
 
 # Now edit helper.sdr to introduce prelude `filter`/`map`/`foldl`/`|>`, `for ... in range(...)`, and `From`
@@ -574,7 +576,8 @@ pub def compute(): Int = {
     base + @rng + bonus
 }
 EOF
-SIDRA_CACHE_DIR="$TMP_DIR/sdri_cache" "$SIDRA_BIN" build --runtime "$SIDRA_RUNTIME" "$TMP_DIR/sdri_proj/src/main.sdr" -o "$TMP_DIR/sdri_b2$EXE_EXT"
+(cd "$TMP_DIR/sdri_proj" && SIDRA_CACHE_DIR="$TMP_DIR/sdri_cache" "$ABS_SIDRA" check >/dev/null)
+(cd "$TMP_DIR/sdri_proj" && SIDRA_CACHE_DIR="$TMP_DIR/sdri_cache" "$ABS_SIDRA" build --runtime "$ABS_RT" src/main.sdr -o "$TMP_DIR/sdri_b2$EXE_EXT")
 assert_eq "sdri_step2_added_prelude_deps" "29" "$("$TMP_DIR/sdri_b2$EXE_EXT")"
 
 # Warm incremental edit on helper.sdr (already has std.convert / std.iter / std.control in snapshot)
@@ -592,9 +595,262 @@ pub def compute(): Int = {
     base + @rng + bonus
 }
 EOF
-SIDRA_CACHE_DIR="$TMP_DIR/sdri_cache" "$SIDRA_BIN" build --runtime "$SIDRA_RUNTIME" "$TMP_DIR/sdri_proj/src/main.sdr" -o "$TMP_DIR/sdri_b3$EXE_EXT"
-"$SIDRA_BIN" build --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/sdri_proj/src/main.sdr" -o "$TMP_DIR/sdri_b3_nc$EXE_EXT"
+(cd "$TMP_DIR/sdri_proj" && SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$TMP_DIR/sdri_cache" "$ABS_SIDRA" check) > "$TMP_DIR/sdri_warm_chk.log" 2>&1
+if ! grep -q "check=sdri_hit dirty_mods=1" "$TMP_DIR/sdri_warm_chk.log"; then
+    echo "FAIL [sdri_step3_check_hit]: expected check=sdri_hit dirty_mods=1, got:" >&2
+    cat "$TMP_DIR/sdri_warm_chk.log" >&2
+    exit 1
+fi
+echo "PASS [sdri_step3_check_hit]: verified check=sdri_hit dirty_mods=1"
+(cd "$TMP_DIR/sdri_proj" && SIDRA_CACHE_DIR="$TMP_DIR/sdri_cache" "$ABS_SIDRA" build --runtime "$ABS_RT" src/main.sdr -o "$TMP_DIR/sdri_b3$EXE_EXT")
+(cd "$TMP_DIR/sdri_proj" && "$ABS_SIDRA" build --no-cache --runtime "$ABS_RT" src/main.sdr -o "$TMP_DIR/sdri_b3_nc$EXE_EXT")
 assert_eq "sdri_step3_warm_hit" "38" "$("$TMP_DIR/sdri_b3$EXE_EXT")"
 assert_eq "sdri_step3_nocache_parity" "38" "$("$TMP_DIR/sdri_b3_nc$EXE_EXT")"
+
+# =========================================================================
+# 5. Astra R1 Regressions (P1-1, P1-2, P1-3 & P2-1):
+#    - P1-1: Generic ModeAdt (`TabItem a` with function field) in `List (TabItem a)` `for`-loops
+#            inside polymorphic `(Eq a) =>` helpers & render closures + non-Send capture rejection
+#    - P1-2 & P2-1: Constraint-only prelude concepts (`Len`, `From`, `Iterable`) without other
+#            imports, custom same-name concepts, PatVar non-trigger, cold/warm side-import transitions
+#    - P1-3: Open user `Functor` mutating `Vec` & mutating `Hash` in `filter(Map)` must NOT
+#            falsely fuse away `vecToList` snapshot (IR + output parity vs --dev/eval)
+# =========================================================================
+
+# P1-1: Carafe-shaped generic ModeAdt list `for`-loops (polymorphic Eq + nested render closure)
+cat > "$TMP_DIR/r1_modeadt_for.sdr" << 'EOF'
+use std.str.intToStr
+
+data TabItem a {
+    tabValue: a,
+    tabLabel: String,
+    tabAction: () -> Int,
+}
+
+def (Eq a) => findTabIndex(items: List (TabItem a), cur: a): Int = {
+    let idx = cell 0;
+    let found = cell (-1);
+    for item in items {
+        if (@found < 0 && item.tabValue == cur) { found <- @idx };
+        idx <- @idx + 1
+    };
+    @found
+}
+
+def renderContainer(body: () -> Int): Int = body()
+
+def (Eq a) => renderTabs(items: List (TabItem a), cur: a, onItem: (TabItem a, Int) -> Int): Int =
+    renderContainer(() -> {
+        let acc = cell 0;
+        let idx = cell 0;
+        for item in items {
+            let bonus = if (item.tabValue == cur) 100 else 0;
+            acc <- @acc + onItem(item, @idx) + bonus;
+            idx <- @idx + 1
+        };
+        @acc
+    })
+
+def main(): Void = {
+    let bump = cell 10;
+    let t1 = TabItem { tabValue: "a", tabLabel: "A", tabAction: () -> @bump + 1 };
+    let t2 = TabItem { tabValue: "b", tabLabel: "B", tabAction: () -> @bump + 2 };
+    let xs = [t1, t2];
+    let pos = findTabIndex(xs, "b");
+    let rendered = renderTabs(xs, "b", (it, i) -> it.tabAction() + i);
+    printLn(intToStr(pos) + "|" + intToStr(rendered))
+}
+EOF
+"$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$TMP_DIR/r1_modeadt_for.sdr" -o "$TMP_DIR/r1_modeadt_for$EXE_EXT"
+assert_eq "r1_p1_1_modeadt_for_native" "1|124" "$("$TMP_DIR/r1_modeadt_for$EXE_EXT")"
+assert_eq "r1_p1_1_modeadt_for_eval" "1|124" "$("$SIDRA_BIN" eval --no-project - < "$TMP_DIR/r1_modeadt_for.sdr")"
+
+# P1-1 negative: capturing List (TabItem a) holding non-Send closure inside spawn MUST still fail!
+cat > "$TMP_DIR/r1_modeadt_for_bad_send.sdr" << 'EOF'
+use std.conc.{spawn, await}
+
+data TabItem a {
+    tabValue: a,
+    tabAction: () -> Int,
+}
+
+def main(): Void = {
+    let local = cell 1;
+    let xs = [TabItem { tabValue: 1, tabAction: () -> @local }];
+    let t = spawn(() -> {
+        let s = cell 0;
+        for item in xs { s <- @s + item.tabAction() };
+        @s
+    });
+    let _ = await(t);
+    ()
+}
+EOF
+if "$SIDRA_BIN" check --no-project "$TMP_DIR/r1_modeadt_for_bad_send.sdr" >/dev/null 2>&1; then
+    echo "FAIL [r1_p1_1_modeadt_for_bad_send]: expected !Send rejection for non-Send ModeAdt list captured in spawn" >&2
+    exit 1
+fi
+echo "PASS [r1_p1_1_modeadt_for_bad_send]: rejected non-Send ModeAdt list captured in spawn"
+
+# P1-2: Standalone constraint-only prelude concepts (`Len`, `From`, `Iterable`) with zero other triggers
+cat > "$TMP_DIR/r1_constraint_only_len.sdr" << 'EOF'
+def (Len c) => keepLen(x: c): c = x
+concept (Len c) => Sized c {
+    def tag(x: c): Int
+}
+instance Sized String {
+    def tag(_) = 1
+}
+concept HasLen a {
+    def marker(x: a): Int
+}
+data Wrapper a { Wrapper(a) }
+instance (Len a) => HasLen (Wrapper a) {
+    def marker(_) = 2
+}
+def main(): Void = {
+    let _ = keepLen("ok");
+    let _ = tag("ok");
+    let _ = marker(Wrapper("ok"));
+    ()
+}
+EOF
+"$SIDRA_BIN" check --no-project "$TMP_DIR/r1_constraint_only_len.sdr" >/dev/null
+echo "PASS [r1_p1_2_constraint_only_len]: constraint-only Len / superclass / instance prereq auto-loaded std.control"
+
+cat > "$TMP_DIR/r1_constraint_only_from_iter.sdr" << 'EOF'
+def (From a b) => keepFrom(x: a): a = x
+def (Iterable c s a) => keepIter(x: c): c = x
+def main(): Void = {
+    let _ = keepFrom(1);
+    let _ = keepIter([1, 2]);
+    ()
+}
+EOF
+"$SIDRA_BIN" check --no-project "$TMP_DIR/r1_constraint_only_from_iter.sdr" >/dev/null
+echo "PASS [r1_p1_2_constraint_only_from_iter]: constraint-only From & Iterable auto-loaded std.convert & std.iter"
+
+# P1-2 custom same-name concept + P2-1 PatVar named `map`/`len`
+cat > "$TMP_DIR/r1_custom_len_and_patvar.sdr" << 'EOF'
+use std.str.intToStr
+concept Len a {
+    def myLen(x: a): Int
+}
+instance Len Int {
+    def myLen(x) = x + 1
+}
+def (Len a) => doubleMyLen(x: a): Int = myLen(x) * 2
+def main(): Void = {
+    let (map, filter) = (10, 20);
+    printLn(intToStr(doubleMyLen(5) + map + filter))
+}
+EOF
+assert_eq "r1_p1_2_custom_len_and_patvar" "42" "$("$SIDRA_BIN" eval --no-project - < "$TMP_DIR/r1_custom_len_and_patvar.sdr")"
+
+# P1-2 cold/warm `.sdri` transition with side-module import added/removed
+mkdir -p "$TMP_DIR/r1_side_proj/src" "$TMP_DIR/r1_side_cache"
+cat > "$TMP_DIR/r1_side_proj/sidra.toml" << 'EOF'
+name = "r1_side_proj"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/r1_side_proj/src/keep.sdr" << 'EOF'
+pub def (Len c) => keepLen(x: c): c = x
+EOF
+cat > "$TMP_DIR/r1_side_proj/src/side.sdr" << 'EOF'
+use std.control.Len
+pub def ping(): Int = 1
+EOF
+cat > "$TMP_DIR/r1_side_proj/src/main.sdr" << 'EOF'
+use keep.keepLen
+use side.ping
+def main(): Void = { let _ = keepLen("abc"); let _ = ping(); () }
+EOF
+(cd "$TMP_DIR/r1_side_proj" && SIDRA_CACHE_DIR="$TMP_DIR/r1_side_cache" "$ABS_SIDRA" check >/dev/null)
+# Remove side-module's explicit `use std.control.Len`; `keep.sdr` must still declare its own direct dependency and stay valid
+cat > "$TMP_DIR/r1_side_proj/src/side.sdr" << 'EOF'
+pub def ping(): Int = 2
+EOF
+(cd "$TMP_DIR/r1_side_proj" && SIDRA_CACHE_DIR="$TMP_DIR/r1_side_cache" "$ABS_SIDRA" check >/dev/null)
+# Warm edit on main.sdr must hit `.sdri`
+cat > "$TMP_DIR/r1_side_proj/src/main.sdr" << 'EOF'
+use keep.keepLen
+use side.ping
+def main(): Void = { let _ = keepLen("abcd"); let _ = ping(); () }
+EOF
+(cd "$TMP_DIR/r1_side_proj" && SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$TMP_DIR/r1_side_cache" "$ABS_SIDRA" check) > "$TMP_DIR/r1_side_warm.log" 2>&1
+if ! grep -q "check=sdri_hit dirty_mods=1" "$TMP_DIR/r1_side_warm.log"; then
+    echo "FAIL [r1_p1_2_side_import_sdri]: expected check=sdri_hit dirty_mods=1, got:" >&2
+    cat "$TMP_DIR/r1_side_warm.log" >&2
+    exit 1
+fi
+echo "PASS [r1_p1_2_side_import_sdri]: constraint-only dependency preserved after removing side import & warm .sdri hit"
+
+# P1-3: Open user `Functor` mutating `Vec` & mutating `Hash` in `filter(Map)` must NOT skip mutability analysis!
+cat > "$TMP_DIR/r1_fusion_user_functor.sdr" << 'EOF'
+use std.vec.{Vec, vecNew, vecPush, vecSet, vecToList}
+use std.list.listFold
+use std.map.{Map, mapNew, mapInsert}
+use std.hash.Hash
+use std.str.intToStr
+
+data Touch a { Touch(Vec Int, a) }
+instance Functor Touch {
+    def fmap(t, g) = match t {
+        Touch(v, x) -> { vecSet(v, 1, 99); Touch(v, g(x)) },
+    }
+}
+
+pub def totalUserFunctor(v: Vec Int): Int =
+    listFold(vecToList(v), 0, (acc, x) -> {
+        let _ = map(Touch(v, x), y -> y);
+        acc + x
+    })
+
+// Also verify Filterable (Map k v) does not skip user Hash mutability
+data MutKey { MutKey(Int, Vec Int) }
+instance Eq MutKey {
+    def (==)(a, b) = match (a, b) { (MutKey(x, _), MutKey(y, _)) -> x == y }
+}
+instance Hash MutKey {
+    def hash(k) = match k {
+        MutKey(n, v) -> { vecSet(v, 1, 88); n },
+    }
+}
+
+pub def totalMutHashFilter(v: Vec Int): Int = {
+    let m: Map MutKey Int = mapNew();
+    mapInsert(m, MutKey(1, v), 10);
+    vecSet(v, 1, 2);
+    listFold(vecToList(v), 0, (acc, x) -> {
+        let _ = filter(m, _ -> true);
+        acc + x
+    })
+}
+
+def main(): Void = {
+    let v1 = vecNew();
+    vecPush(v1, 1);
+    vecPush(v1, 2);
+    let v2 = vecNew();
+    vecPush(v2, 1);
+    vecPush(v2, 2);
+    printLn(intToStr(totalUserFunctor(v1)) + "|" + intToStr(totalMutHashFilter(v2)))
+}
+EOF
+"$SIDRA_BIN" -O2 --no-project -e "$TMP_DIR/r1_fusion_user_functor.sdr" -o "$TMP_DIR/r1_fusion_user_functor.ll"
+"$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$TMP_DIR/r1_fusion_user_functor.sdr" -o "$TMP_DIR/r1_fusion_user_functor_o2$EXE_EXT"
+"$SIDRA_BIN" --dev --no-project --runtime "$SIDRA_RUNTIME" "$TMP_DIR/r1_fusion_user_functor.sdr" -o "$TMP_DIR/r1_fusion_user_functor_dev$EXE_EXT"
+assert_eq "r1_p1_3_user_functor_o2" "3|3" "$("$TMP_DIR/r1_fusion_user_functor_o2$EXE_EXT")"
+assert_eq "r1_p1_3_user_functor_dev" "3|3" "$("$TMP_DIR/r1_fusion_user_functor_dev$EXE_EXT")"
+assert_eq "r1_p1_3_user_functor_eval" "3|3" "$("$SIDRA_BIN" eval --no-project - < "$TMP_DIR/r1_fusion_user_functor.sdr")"
+python3 - "$TMP_DIR/r1_fusion_user_functor.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1]).read()
+for fn in ("totalUserFunctor", "totalMutHashFilter"):
+    m = re.search(rf"define [^\n]*@\"?__sdr_fn_{fn}\"?\([^\n]*\n(.*?)\n\}}\n", ir, re.S)
+    assert m, f"{fn} not found in LLVM IR"
+    assert "vecToList" in m.group(1), f"expected vecToList snapshot preserved in {fn}:\n{m.group(1)}"
+print("PASS [r1_p1_3_vecToList_snapshot_ir]: vecToList snapshot preserved for mutating user Functor & Hash")
+PYEOF
 
 echo "All stdlib ML verbs, for protocol & From relocation tests passed!"
