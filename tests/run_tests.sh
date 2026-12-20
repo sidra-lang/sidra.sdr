@@ -1941,7 +1941,7 @@ PASS=$((PASS + 1))
 "$SIDRA_BIN" -o "$TMP_DIR/t26_scoped_mem" "$TMP_DIR/t26_scoped_mem.sdr"
 assert_eq "scoped_foreign_alloca_arena" "43|1|5000|42" "$("$TMP_DIR/t26_scoped_mem")"
 
-# 27. `$Scoped` Mode Compile-Time Escape Rejections (all 5 must fail to compile)
+# 27. `!NoScoped` Closure Capture Compile-Time Escape Rejections (all 5 must fail to compile)
 cat > "$TMP_DIR/t27_esc1.sdr" << 'EOF'
 def main(): Void = {
     let _ = withAlloca(64, (p) -> p);
@@ -1971,7 +1971,7 @@ def main(): Void = {
 }
 EOF
 if "$SIDRA_BIN" -o "$TMP_DIR/t27_esc3" "$TMP_DIR/t27_esc3.sdr" 2>/dev/null; then
-    echo "FAIL [scoped_escape_closure]: returning $Scoped closure capturing ScopedPtr should be rejected" >&2
+    echo "FAIL [scoped_escape_closure]: returning !NoScoped closure capturing ScopedPtr should be rejected" >&2
     exit 1
 fi
 cat > "$TMP_DIR/t27_esc4.sdr" << 'EOF'
@@ -11546,7 +11546,7 @@ EOF
 $CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/ab_gc_keepalive.ll" -x c "$TMP_DIR/ab_finalizer.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/ab_gc_keepalive$EXE_EXT"
 assert_eq "auto_borrow_gc_keepalive_stress" 12345 "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/ab_gc_keepalive$EXE_EXT")"
 
-# Negative compile-fail tests: auto-borrowed ScopedPtr / transparent newtype / $Scoped closure cannot escape
+# Negative compile-fail tests: auto-borrowed ScopedPtr / transparent newtype / !NoScoped closure cannot escape
 cat > "$TMP_DIR/ab_escape_direct.sdr" << 'EOF'
 def idScoped(p: ScopedPtr): ScopedPtr = p
 def main(): Void = {
@@ -11602,10 +11602,10 @@ def main(): Void = {
 }
 EOF
 if "$SIDRA_BIN" check "$TMP_DIR/ab_escape_closure.sdr" >/dev/null 2>&1; then
-    echo 'FAIL [ab_escape_closure]: returning $Scoped closure from auto-borrowed call should be rejected' >&2
+    echo 'FAIL [ab_escape_closure]: returning !NoScoped closure from auto-borrowed call should be rejected' >&2
     exit 1
 fi
-echo 'PASS [ab_escape_closure]: rejected escaping $Scoped closure from auto-borrowed call'
+echo 'PASS [ab_escape_closure]: rejected escaping !NoScoped closure from auto-borrowed call'
 PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/ab_phantom_mismatch.sdr" << 'EOF'
@@ -17787,7 +17787,7 @@ EOF
 fi
 PASS=$((PASS + 1))
 
-# 70. Stage 3: Length-Prefixed Native String, Safe Bytes, $Scoped Mmap, & O(1) SIMD String Scanning
+# 70. Stage 3: Length-Prefixed Native String, Safe Bytes, Scoped Mmap, & O(1) SIMD String Scanning
 # (a) Embedded NUL-byte parity across Native, Native -g, JS, and WasmGC + O(1) strLen & upper-bounds-checked strByteAt
 cat > "$TMP_DIR/t67_nul_string.sdr" << 'EOF'
 use std.str.intToStr
@@ -17900,7 +17900,7 @@ EOF
 assert_eq "stage3_bytes_mmap" "158|37|4083|71834|4|33" "$(cd "$TMP_DIR" && "./t67_bytes_mmap$EXE_EXT")"
 PASS=$((PASS + 1))
 
-# (d) $Scoped Mmap & bytesWithPtr & bufWithScopedPtr statically reject escaping handles/pointers/closures
+# (d) Scoped Mmap & bytesWithPtr & bufWithScopedPtr statically reject escaping handles/pointers/closures
 cat > "$TMP_DIR/t67_mmap_escape_handle.sdr" << 'EOF'
 use sys.fs.withMmap
 def main(): Void = { let _ = withMmap("x", m -> m); () }

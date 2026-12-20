@@ -71,7 +71,7 @@ sidra run hello.sdr
 
 | Document | Description |
 | --- | --- |
-| [**Language Specification**](docs/SPEC.md) | Complete normative reference for syntax, types, Concepts, `$Scoped` regions, `Send` concurrency, FFI, and `sidra.toml` |
+| [**Language Specification**](docs/SPEC.md) | Complete normative reference for syntax, types, Concepts, `NoScoped` regions, `Send` concurrency, FFI, and `sidra.toml` |
 | [**Getting Started**](docs/GETTING_STARTED.md) | Installation, script mode, projects, and a hands-on tour of Sidra |
 | [**Packages & Targets**](docs/PACKAGES_AND_TARGETS.md) | Decentralized Git/MVS packages, `sidra.local.toml`, `[[target.native.when]]`, `wasm-gc`, `js`, `ios`/`ios-sim`, and Apple `.app`/`.appex` bundles |
 | [**Debugging Guide**](docs/DEBUGGING.md) | DWARF debug builds (`-g`), LLDB formatters (`sidra_lldb.py`), GDB, and VS Code CodeLLDB setup |
@@ -91,7 +91,7 @@ sidra run hello.sdr
 | `src/parser.sdr` | `parsec`-based parser, `(op)` sections, `Cell` sugar (`cell`/`@`/`<-`), destructuring `let`, script mode, and `?` desugaring |
 | `src/diag.sdr` | Compact 1D span diagnostics (`file:line:col: error[kind]: ...` + `near:` + `hint:`) |
 | `src/loader.sdr` | Path-as-module `use` loader, sibling umbrella modules, hermetic package scoping, and Orphan Rule checking |
-| `src/infer.sdr` (`src/infer/`) | HM type inference, unification, open Concepts/Instances & default methods, `Generic` deriving, `$Scoped` & `Send` checking, and Maranget exhaustiveness |
+| `src/infer.sdr` (`src/infer/`) | HM type inference, unification, open Concepts/Instances & default methods, `Generic` deriving, `NoScoped` & `Send` checking, and Maranget exhaustiveness |
 | `src/verify.sdr` (`src/verify/`, `src/smt.sdr`) | Z3-backed SMT static contract & safety verifier (`requires`/`ensures`/`invariant`/`decreases`/`assert`, `--verified-opt`) |
 | `src/builtins.sdr` | Shared compiler builtin & intrinsic registry |
 | `src/core.sdr` (`src/core/`) | K-conversion, lambda lifting, closure conversion, worklist monomorphization, static Concept dispatch, HOF specialization, and 2-phase escape analysis |
