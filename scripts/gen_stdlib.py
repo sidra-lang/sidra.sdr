@@ -11,8 +11,10 @@ GUIDE_OUT = ROOT / "src" / "guide_bundle.sdr"
 
 MODULES = [
     ("std.option", "std/option.sdr"),
+    ("std.convert", "std/convert.sdr"),
     ("std.result", "std/result.sdr"),
     ("std.list", "std/list.sdr"),
+    ("std.iter", "std/iter.sdr"),
     ("std.control", "std/control.sdr"),
     ("std.bits", "std/bits.sdr"),
     ("std.simd", "std/simd.sdr"),

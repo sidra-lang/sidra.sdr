@@ -76,6 +76,12 @@ Contextual keywords (recognized in specific syntactic positions and valid as ord
 Operator characters: `! # $ % & * + - / : < = > ? @ \ ^ | ~`.
 - Standalone `?` (not followed by `?`, `>`, `=`, `:`) is lexed as `TkQuestion` (`Result`/`Option` early-return operator).
 - Reserved non-definable tokens: `=`, `:`, `->`, `=>`, `<-`, `==>`, `<==>`, `&&`, `||`, `!`, `?`.
+- Standard library prelude defaults (lowest precedence — never override explicit `use` or local/root definitions):
+  - `std.option`: `Option`, `Some`, `None`
+  - `std.result`: `Result`, `Ok`, `Err` (also compatibility re-export of `std.convert.{From, from}`)
+  - `std.convert`: `From`, `from` (used automatically by `?` when error types differ)
+  - `std.iter`: `Iterable`, `Cursor`, `Range`, `range`, `iterInit`, `iterHasNext`, `iterElem`, `iterAdvance`
+  - `std.control`: `Len` (`len`, `isEmpty`), `Functor` (`fmap`, `map`), `Filterable` (`filter`), `Foldable` (`foldl`), and forward pipe `(|>)`
 - All other operator sequences can be defined as custom functions using parenthesized names: `def (|>)(x, f) = f(x)`.
 
 ---
@@ -101,7 +107,8 @@ A block `{ s1; s2; expr }` evaluates statements separated by `;` and yields the 
 - **Loop**: `while (cond) bodyExpr` (or with loop contracts `while (cond) invariant ... decreases ... bodyExpr`)
   - Parentheses around `cond` are **required**; `bodyExpr` may be any expression (a bare expression or a `{ ... }` block). Evaluates to `Void`.
 - **For Loop**: `for <pat> in <iter> { ... }` (or with loop contracts `for <pat> in <iter> invariant ... decreases ... { ... }`)
-  - Top-level bare record literals (`Upper { ... }`) are disallowed directly in `<iter>` so `{` unambiguously starts the loop body; parenthesize record literals inside a `for` header (e.g. `for x in (Rows { xs }).xs { ... }`). Evaluates to `Void`.
+  - Driven by the `std.iter.Iterable` / `Cursor` protocol (`iterInit`, `iterHasNext`, `iterElem`, `iterAdvance`), with built-in instances for `List a`, `Vec a` (length snapshotted at entry, unified with `Foldable Vec`), `MutArray a`, `ImmArray a`, `Bytes` (unsigned byte `Int`), `String` (`Char`), `Range` (`range(start, end)`, `Int`), `Option a`, and `Map k v` (`(k, v)` via `mapEntries` snapshot at `iterInit`), plus custom user `instance Cursor` + `instance Iterable` implementations. Built-in sequential cursors perform zero per-iteration allocation (`Map` allocates its entry snapshot once in `iterInit`).
+  - Top-level bare record literals (`Upper { ... }`) are disallowed directly in `<iter>` so `{` unambiguously starts the loop body; parenthesize record literals inside a `for` header (e.g. `for x in (Rows { xs }).xs { ... }`). Evaluates to `Void`. Each iteration calls `iterElem(cur)` and then `iterAdvance(cur)` before executing the loop body, so `continue` naturally advances the cursor and `iterAdvance(cur)` has already run for the current element before a `break` exits the loop. `break` and `continue` target the innermost `for`/`while` loop.
 - **Pattern Match**:
   ```sidra
   match scrutinee {

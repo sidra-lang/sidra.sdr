@@ -37890,5 +37890,9 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/list_len_cmp.sh
 PASS=$((PASS + 1))
 
+# 148. Wave C: ML/Haskell prelude polymorphic verbs, Iterable/Cursor `for` protocol & `std.convert.From`
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/stdlib_ml_verbs_for_protocol.sh
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
