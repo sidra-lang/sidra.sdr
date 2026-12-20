@@ -20,8 +20,9 @@ use ast.{
     prettySymbolName, prettyType, formatEffRowBody,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     ConstraintSpec, schemeBody, schemeTypeParams, schemeConstraints,
-    VarDecl, Pattern, MatchArm, EffectArm, EffectOpDecl, FieldDecl, VariantBody, VarUnit, VarTuple, VarStruct, VariantDef, MethodDecl, MethodImpl,
-    Form, Expr, ExVar, ExApply, ExAbs, ExLet, ExFor, ExMatch, ExHandle, ExContract,
+    LitUnit,
+    VarDecl, Pattern, PatWild, PatVar, PatLit, PatTuple, MatchArm, EffectArm, EffectOpDecl, FieldDecl, VariantBody, VarUnit, VarTuple, VarStruct, VariantDef, MethodDecl, MethodImpl,
+    Form, Expr, ExVar, ExApply, ExAbs, ExLet, ExIf, ExBlock, ExWhile, ExFor, ExBreak, ExContinue, ExDefer, ExMatch, ExHandle, ExContract,
     Item, ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance, ItEffect, Def,
     patBoundNames, patBindsName, eachChild, anyChild
 }
@@ -155,6 +156,28 @@ pub def collectEffPosVarsInScheme(
 ): Void = {
     let dummy: Cell (List Type) = cell Nil;
     collectEffPosVarsRec(ctx, schemeBody(scm), false, outNames, dummy)
+}
+
+// ============================================================================
+// Pass 0: Effect Header Kind Registration (`TyCon -> KStar -> ... -> KEff`)
+// ============================================================================
+// Runs before Pass 1 (type aliases) and Pass 2 (ADTs) so `type` aliases and
+// `data` declarations can reference concrete effects regardless of decl order.
+
+pub def inferPass0EffectKinds(ctx: InferCtx, rawDefs: List Def): Result Void String = {
+    let seen: Map String Bool = mapNew();
+    tryForEach(rawDefs, (d: Def) -> match d.item {
+        ItEffect(tparams, _) ->
+            if (mapContains(seen, d.ident)) {
+                Err(formatSpanDiag("effect", d.dpos, "duplicate effect declaration '" + prettySymbolName(d.ident) + "'"))
+            } else {
+                mapInsert(seen, d.ident, true);
+                let paramKinds = listMap(tparams, _ -> KStar);
+                mapInsert(ctx.mutTyConKinds, d.ident, buildArrowKind(paramKinds, KEff));
+                Ok(())
+            },
+        _ -> Ok(()),
+    })
 }
 
 // ============================================================================
@@ -429,8 +452,32 @@ pub def predictOmittedHofEffSeed(f: Form): Option Scheme = {
     }
 }
 
+pub def isOmittedEffHofAnnot(f: Form): Bool =
+    match f.annot {
+        Some(_) -> defIsOmittedEffHof(f),
+        None -> false,
+    }
+
+pub def predictOmittedHofEffSeedWithCs(f: Form, ann: Scheme): Option Scheme =
+    match predictOmittedHofEffSeed(f) {
+        None -> None,
+        Some(predScm) -> {
+            let predTy = schemeBody(predScm);
+            let cs = schemeConstraints(ann);
+            let vs0 = ftvOrdered(predTy);
+            let vs = foldl(cs, vs0, (acc, c: ConstraintSpec) ->
+                foldl(c.typeArgs, acc, (a2, ta) -> foldl(ftvOrdered(ta), a2, addUniqueStr))
+            );
+            Some(match (vs, cs) {
+                (Nil, Nil) -> ScmMono(predTy),
+                (_, Nil) -> ScmPoly(vs, predTy),
+                (_, _) -> ScmPolyConstrained(vs, cs, predTy),
+            })
+        },
+    }
+
 // Allocate flexible `.$e*` variables on omitted-effect arrows inside HOF parameter types,
-// recording every allocated variable in `ctx.effParamVarsRev`.
+// recursively through nested arrows, recording every allocated variable in `ctx.effParamVarsRev`.
 pub def injectFlexibleHofParamEffs(ctx: InferCtx, ty: Type): Type = match ty {
     TyArr(m, eff, ps, r) -> {
         let neff = match eff {
@@ -444,11 +491,40 @@ pub def injectFlexibleHofParamEffs(ctx: InferCtx, ty: Type): Type = match ty {
             },
             _ -> eff,
         };
-        TyArr(m, neff, ps, r)
+        TyArr(
+            m,
+            neff,
+            listMap(ps, p -> injectFlexibleHofParamEffs(ctx, p)),
+            injectFlexibleHofParamEffs(ctx, r)
+        )
     },
     TyTuple(es) -> TyTuple(listMap(es, e -> injectFlexibleHofParamEffs(ctx, e))),
     TyComp(b, a) -> TyComp(injectFlexibleHofParamEffs(ctx, b), injectFlexibleHofParamEffs(ctx, a)),
     _ -> ty,
+}
+
+// Inject flexible `.$e*` variables into the outer return effect and omitted-effect
+// parameter arrows of a constrained omitted-eff HOF annotation (`def (C) => f(...): R`).
+pub def injectFlexibleHofAnnotRaw(ctx: InferCtx, rawAnn: Scheme): Scheme = {
+    let bty = schemeBody(rawAnn);
+    let flexBody = match bty {
+        TyArr(m, eff, ps, r) -> {
+            let neff = match eff {
+                TyVoid -> freshEffVar(ctx),
+                _ -> eff,
+            };
+            let nps = listMap(ps, p -> injectFlexibleHofParamEffs(ctx, p));
+            TyArr(m, neff, nps, r)
+        },
+        _ -> bty,
+    };
+    let origVs = schemeTypeParams(rawAnn);
+    let origCs = schemeConstraints(rawAnn);
+    match (origVs, origCs) {
+        (Nil, Nil) -> ScmMono(flexBody),
+        (_, Nil) -> ScmPoly(origVs, flexBody),
+        (_, _) -> ScmPolyConstrained(origVs, origCs, flexBody),
+    }
 }
 
 // ============================================================================
@@ -1099,40 +1175,132 @@ pub def solveDefEffConstraints(
     }
 }
 
-pub def formMentionsFreeResume(f: Form): Bool = match f.node {
-    ExVar(nm) -> nm == "resume",
+pub def formMentionsFreeVar(f: Form, target: String): Bool = match f.node {
+    ExVar(nm) -> nm == target,
     ExAbs(ps, _, _, bd) ->
-        if (any(ps, (p: VarDecl) -> p.vname == "resume")) false
-        else formMentionsFreeResume(bd),
+        if (any(ps, (p: VarDecl) -> p.vname == target)) false
+        else formMentionsFreeVar(bd, target),
+    ExLet(vd, val, body) ->
+        formMentionsFreeVar(val, target)
+        || (if (vd.vname == target) false else formMentionsFreeVar(body, target)),
+    ExFor(pat, iter, body, stopOpt) ->
+        formMentionsFreeVar(iter, target)
+        || (if (patBindsName(pat, target)) false
+            else formMentionsFreeVar(body, target) || match stopOpt { Some(s) -> formMentionsFreeVar(s, target), None -> false }),
+    ExMatch(scrut, arms) ->
+        formMentionsFreeVar(scrut, target)
+        || any(arms, (a: MatchArm) ->
+            if (patBindsName(a.pat, target)) false
+            else (match a.guard { Some(g) -> formMentionsFreeVar(g, target), None -> false }) || formMentionsFreeVar(a.body, target)
+        ),
+    ExHandle(scrut, valArms, effArms) ->
+        formMentionsFreeVar(scrut, target)
+        || any(valArms, (a: MatchArm) ->
+            if (patBindsName(a.pat, target)) false
+            else (match a.guard { Some(g) -> formMentionsFreeVar(g, target), None -> false }) || formMentionsFreeVar(a.body, target)
+        )
+        || any(effArms, (ea: EffectArm) -> {
+            let shadowed =
+                any(ea.eaArgPats, p -> patBindsName(p, target))
+                || match ea.eaContVar {
+                    None -> target == "resume",
+                    Some(k) -> k == target,
+                };
+            if (shadowed) false
+            else (match ea.eaGuard { Some(g) -> formMentionsFreeVar(g, target), None -> false }) || formMentionsFreeVar(ea.eaBody, target)
+        }),
+    _ -> anyChild(f, c -> formMentionsFreeVar(c, target)),
+}
+
+pub def formMentionsFreeResume(f: Form): Bool = formMentionsFreeVar(f, "resume")
+
+pub def findEscapingLoopCtrl(f: Form): Option (Span, String) = match f.node {
+    ExBreak -> Some((f.pos, "break")),
+    ExContinue -> Some((f.pos, "continue")),
+    ExWhile(_, _) -> None,
+    ExAbs(_, _, _, _) -> None,
+    ExFor(_, iter, _, stopOpt) -> match findEscapingLoopCtrl(iter) {
+        Some(hit) -> Some(hit),
+        None -> match stopOpt { Some(s) -> findEscapingLoopCtrl(s), None -> None },
+    },
+    _ -> {
+        let found: Cell (Option (Span, String)) = cell None;
+        eachChild(f, ch ->
+            if (match @found { None -> true, Some(_) -> false }) {
+                match findEscapingLoopCtrl(ch) { Some(hit) -> found <- Some(hit), None -> () }
+            }
+        );
+        @found
+    },
+}
+
+def isSimpleIrrefutablePat(p: Pattern): Bool = match p {
+    PatWild -> true,
+    PatVar(_, _) -> true,
+    PatLit(LitUnit) -> true,
+    PatTuple(ps) -> all(ps, isSimpleIrrefutablePat),
+    _ -> false,
+}
+
+def blockMentionsNonTailResume(es: List Form): Bool = match es {
+    Nil -> false,
+    Cons(last, Nil) -> formMentionsNonTailResume(last),
+    Cons(hd, tl) -> formMentionsFreeResume(hd) || blockMentionsNonTailResume(tl),
+}
+
+def formMentionsNonTailResume(f: Form): Bool = match f.node {
+    ExApply(callee, args) -> match callee.node {
+        ExVar(nm) if (nm == "resume") -> match args {
+            Cons(arg0, Nil) -> formMentionsFreeResume(arg0),
+            _ -> true,
+        },
+        _ -> formMentionsFreeResume(f),
+    },
+    ExBlock(es) -> blockMentionsNonTailResume(es),
     ExLet(vd, val, body) ->
         formMentionsFreeResume(val)
-        || (if (vd.vname == "resume") false else formMentionsFreeResume(body)),
-    ExFor(pat, iter, body, stopOpt) ->
-        formMentionsFreeResume(iter)
-        || (if (patBindsName(pat, "resume")) false
-            else formMentionsFreeResume(body) || match stopOpt { Some(s) -> formMentionsFreeResume(s), None -> false }),
+        || (if (vd.vname == "resume") false else formMentionsNonTailResume(body)),
+    ExIf(cond, thenB, elseB) ->
+        formMentionsFreeResume(cond)
+        || formMentionsNonTailResume(thenB)
+        || formMentionsNonTailResume(elseB),
+    ExDefer(cleanup, body) ->
+        formMentionsFreeResume(cleanup) || formMentionsFreeResume(body),
     ExMatch(scrut, arms) ->
         formMentionsFreeResume(scrut)
         || any(arms, (a: MatchArm) ->
             if (patBindsName(a.pat, "resume")) false
-            else (match a.guard { Some(g) -> formMentionsFreeResume(g), None -> false }) || formMentionsFreeResume(a.body)
+            else (match a.guard { Some(g) -> formMentionsFreeResume(g), None -> false }) || formMentionsNonTailResume(a.body)
         ),
     ExHandle(scrut, valArms, effArms) ->
-        formMentionsFreeResume(scrut)
-        || any(valArms, (a: MatchArm) ->
-            if (patBindsName(a.pat, "resume")) false
-            else (match a.guard { Some(g) -> formMentionsFreeResume(g), None -> false }) || formMentionsFreeResume(a.body)
-        )
-        || any(effArms, (ea: EffectArm) ->
-            // Inside an inner effect arm without `, k`, `resume` is shadowed by the inner handler.
-            match ea.eaContVar {
-                None -> false,
-                Some(k) ->
-                    if (k == "resume" || any(ea.eaArgPats, p -> patBindsName(p, "resume"))) false
-                    else (match ea.eaGuard { Some(g) -> formMentionsFreeResume(g), None -> false }) || formMentionsFreeResume(ea.eaBody),
-            }
-        ),
-    _ -> anyChild(f, formMentionsFreeResume),
+        if (!formMentionsFreeResume(f)) false
+        else if (formMentionsFreeResume(scrut)) true
+        else match valArms {
+            Nil -> true,
+            _ ->
+                any(valArms, (a: MatchArm) ->
+                    if (patBindsName(a.pat, "resume")) false
+                    else (match a.guard { Some(g) -> formMentionsFreeResume(g), None -> false }) || formMentionsNonTailResume(a.body)
+                )
+                || any(effArms, (iea: EffectArm) -> match iea.eaContVar {
+                    Some(_) -> true,
+                    None -> {
+                        let innerSh = any(iea.eaArgPats, p -> patBindsName(p, "resume"));
+                        if (innerSh) false
+                        else (match iea.eaGuard { Some(g) -> formMentionsFreeResume(g), None -> false }) || formMentionsNonTailResume(iea.eaBody)
+                    },
+                }),
+        },
+    _ -> formMentionsFreeResume(f),
+}
+
+def effectArmNeedsLayer3(ea: EffectArm): Bool = match ea.eaContVar {
+    Some(_) -> true,
+    None -> {
+        let argShadowsResume = any(ea.eaArgPats, p -> patBindsName(p, "resume"));
+        if (argShadowsResume) false
+        else (match ea.eaGuard { Some(g) -> formMentionsFreeResume(g), None -> false }) || formMentionsNonTailResume(ea.eaBody)
+    },
 }
 
 // ============================================================================
@@ -1153,10 +1321,11 @@ pub def inferHandleExpr(
     if (@ctx.curDefIsVerified) {
         Err(formatSpanDiag("effect", matchSp, "verified function cannot contain an effect handler"))?
     };
-    // 1. Resolve handled effects, allocate shared type args per handled effect, check exhaustiveness
+    // 1. Resolve handled effects, allocate shared type args per handled effect, check arm coverage
     let handledInfoByName: Map String (EffectInfo, List Type) = mapNew();
     let handledOrderRev: Cell (List String) = cell Nil;
-    let coveredUnguarded: Map String Bool = mapNew();
+    let coveredAnyUnguarded: Map String Bool = mapNew();
+    let coveredIrrefutable: Map String Bool = mapNew();
     let resolvedArmsRev: Cell (List (EffectArm, EffectInfo, EffectOpInfo, List Type)) = cell Nil;
 
     tryForEach(effArms, (ea: EffectArm) -> {
@@ -1195,10 +1364,13 @@ pub def inferHandleExpr(
                     let opKey = einfo.eiName + "." + opInfo.eoiName;
                     match ea.eaGuard {
                         None ->
-                            if (mapContains(coveredUnguarded, opKey)) {
+                            if (mapContains(coveredIrrefutable, opKey)) {
                                 Err(formatSpanDiag("effect", ea.eaPos, "duplicate handler arm for '" + prettySymbolName(einfo.eiName) + "." + opInfo.eoiName + "'"))
                             } else {
-                                mapInsert(coveredUnguarded, opKey, true);
+                                mapInsert(coveredAnyUnguarded, opKey, true);
+                                if (all(ea.eaArgPats, isSimpleIrrefutablePat)) {
+                                    mapInsert(coveredIrrefutable, opKey, true)
+                                };
                                 resolvedArmsRev <- Cons((ea, einfo, opInfo, effTargs), @resolvedArmsRev);
                                 Ok(())
                             },
@@ -1213,12 +1385,13 @@ pub def inferHandleExpr(
     })?;
 
     // Every mentioned effect must cover all of its operations with at least one unguarded arm
+    // (full Maranget pattern exhaustiveness over argument patterns runs in `checkExhaustivenessInForm`)
     let handledListRev: Cell (List (String, List Type)) = cell Nil;
     tryForEach(listRev(@handledOrderRev), ename -> match mapGet(handledInfoByName, ename) {
         Some((einfo, effTargs)) -> {
             handledListRev <- Cons((einfo.eiName, effTargs), @handledListRev);
             tryForEach(einfo.eiOps, (op: EffectOpInfo) ->
-                if (mapContains(coveredUnguarded, einfo.eiName + "." + op.eoiName)) Ok(())
+                if (mapContains(coveredAnyUnguarded, einfo.eiName + "." + op.eoiName)) Ok(())
                 else Err(formatSpanDiagHint(
                     "effect",
                     matchSp,
@@ -1230,12 +1403,72 @@ pub def inferHandleExpr(
         None -> Ok(()),
     })?;
 
+    // 1b. Check loop control-flow boundaries uniformly in frontend (`sidra check` == `sidra build`):
+    //     `break`/`continue` cannot cross scrutinee, effect arms, or Layer 3 value arms.
+    let savedInLoop = @ctx.inLoop;
+    let handlerIsL3 = any(effArms, effectArmNeedsLayer3);
+    if (savedInLoop) {
+        match findEscapingLoopCtrl(scrut) {
+            Some((sp, kw)) -> Err(formatSpanDiagHint(
+                "unsupported",
+                sp,
+                "'" + kw + "' cannot cross an effect handler boundary",
+                "move '" + kw + "' into a value arm or outside the 'match ... effect' expression"
+            ))?,
+            None -> (),
+        };
+        tryForEach(effArms, (ea: EffectArm) -> {
+            match (match ea.eaGuard { Some(g) -> findEscapingLoopCtrl(g), None -> None }) {
+                Some((sp, kw)) -> Err(formatSpanDiagHint(
+                    "unsupported",
+                    sp,
+                    "'" + kw + "' cannot cross an effect handler arm boundary",
+                    "move '" + kw + "' into a value arm or outside the 'match ... effect' expression"
+                ))?,
+                None -> (),
+            };
+            match findEscapingLoopCtrl(ea.eaBody) {
+                Some((sp, kw)) -> Err(formatSpanDiagHint(
+                    "unsupported",
+                    sp,
+                    "'" + kw + "' cannot cross an effect handler arm boundary",
+                    "move '" + kw + "' into a value arm or outside the 'match ... effect' expression"
+                )),
+                None -> Ok(()),
+            }
+        })?;
+        if (handlerIsL3) {
+            tryForEach(valArms, (a: MatchArm) -> {
+                match (match a.guard { Some(g) -> findEscapingLoopCtrl(g), None -> None }) {
+                    Some((sp, kw)) -> Err(formatSpanDiagHint(
+                        "unsupported",
+                        sp,
+                        "'" + kw + "' cannot cross a Layer 3 effect handler value arm boundary",
+                        "move '" + kw + "' outside the 'match ... effect' expression"
+                    ))?,
+                    None -> (),
+                };
+                match findEscapingLoopCtrl(a.body) {
+                    Some((sp, kw)) -> Err(formatSpanDiagHint(
+                        "unsupported",
+                        sp,
+                        "'" + kw + "' cannot cross a Layer 3 effect handler value arm boundary",
+                        "move '" + kw + "' outside the 'match ... effect' expression"
+                    )),
+                    None -> Ok(()),
+                }
+            })?
+        }
+    };
+
     // 2. Infer scrutinee under a fresh inner effect row, then subtract handled effects into `outerEff`
     let outerEff = @ctx.curEffRow;
     let innerEff = freshEffVar(ctx);
     ctx.curEffRow <- innerEff;
+    ctx.inLoop <- false;
     let infScrutRes = inferFormCb(ctx, env, scrut, None);
     ctx.curEffRow <- outerEff;
+    ctx.inLoop <- savedInLoop;
     let infScrut = infScrutRes?;
     let scrutTy = schemeBody(infScrut.ty);
     ctx.effConstraints <- Cons(EffSubMinus(innerEff, listRev(@handledListRev), outerEff, matchSp), @ctx.effConstraints);
@@ -1245,10 +1478,11 @@ pub def inferHandleExpr(
         Some(et) -> et,
         None -> freshVar(ctx),
     };
-    let infValArms = match valArms {
+    ctx.inLoop <- if (handlerIsL3) false else savedInLoop;
+    let infValArmsRes = match valArms {
         Nil -> {
             flowTypesWithOrigin(ctx, resTy, scrutTy, 1, matchSp, EoNone)?;
-            Nil
+            Ok(Nil)
         },
         _ -> tryMap(valArms, (arm: MatchArm) -> {
             let seenVars: Cell (List String) = cell Nil;
@@ -1266,11 +1500,14 @@ pub def inferHandleExpr(
             let infBody = inferFormCb(ctx, armEnv, arm.body, Some(resTy))?;
             flowTypesWithOrigin(ctx, resTy, schemeBody(infBody.ty), 1, arm.body.pos, EoNone)?;
             Ok(MatchArm { pat: infPat, guard: infGuard, body: infBody })
-        })?,
+        }),
     };
+    ctx.inLoop <- savedInLoop;
+    let infValArms = infValArmsRes?;
 
     // 4. Infer effect arms in `outerEff` context (Deep Handler semantics)
-    let infEffArms = tryMap(listRev(@resolvedArmsRev), entry -> {
+    ctx.inLoop <- false;
+    let infEffArmsRes = tryMap(listRev(@resolvedArmsRev), entry -> {
         let (ea, einfo, opInfo, effTargs) = entry;
         let sub: Map String Type = mapNew();
         let tpCur = cell einfo.eiTypeParams;
@@ -1354,7 +1591,9 @@ pub def inferHandleExpr(
             eaBody: infBody,
             eaPos: ea.eaPos,
         })
-    })?;
+    });
+    ctx.inLoop <- savedInLoop;
+    let infEffArms = infEffArmsRes?;
 
     let handleMeta = TyTuple([innerEff, outerEff, mkCanonicalEffRow(listRev(@handledListRev), None)]);
     Ok(Form {

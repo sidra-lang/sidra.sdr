@@ -1223,4 +1223,123 @@ EOF
     PASS=$((PASS + 1))
 fi
 
+# ============================================================================
+# 6. S0 Runtime Parity Tests (S0-4 multi-arm patterns + `, _k` auto-discontinue,
+#    S0-5 Pass 0 data/concept `/ Eff`, S0-6 prefix-constrained HOFs)
+# ============================================================================
+cat > "$TMP_DIR/t09_s0_runtime_parity.sdr" << 'EOF'
+use std.str.{intToStr, strJoin}
+use std.list.{listMap}
+use std.vec.{Vec, vecNew, vecPush, vecPop, vecLen, vecToList}
+
+type ClockFn = () -> Int / Clock
+data Runner { run: ClockFn }
+
+concept Ticker a {
+    def tick(x: a): Int / Clock,
+    def tickTwice(x: a): Int / Clock = tick(x) + tick(x),
+}
+
+concept EffRunner a {
+    def runWith(x: a, f: () -> b / e): b / e,
+}
+
+effect Clock { def nowMs(): Int }
+effect Cmd { def run(b: Bool): Int }
+effect Yield a { def yield(x: a): Void }
+
+instance Ticker Int {
+    def tick(x: Int): Int / Clock = Clock.nowMs() + x
+}
+
+instance EffRunner Int {
+    def runWith(x: Int, f: () -> b / e): b / e = f()
+}
+
+def (Eq a) => filterMap(xs: List a, skip: a, f: a -> b): List b = match xs {
+    Nil -> Nil,
+    Cons(h, t) -> if (h == skip) filterMap(t, skip, f) else Cons(f(h), filterMap(t, skip, f)),
+}
+
+def main(): Void = {
+    // 1. S0-4 multi-arm pattern matching (L1 & L3)
+    let rL1 = match (Cmd.run(true) + Cmd.run(false)) {
+        effect Cmd.run(true) -> resume(10),
+        effect Cmd.run(false) -> resume(25),
+    };
+    let rL3 = match (Cmd.run(true) + Cmd.run(false)) {
+        effect Cmd.run(true), k -> resume(k, 3) + 1,
+        effect Cmd.run(false), k -> resume(k, 4) + 2,
+    };
+
+    // 2. S0-4 explicit `, _k` and `, _` auto-tryDiscontinue unwinds scrutinee defers in LIFO order
+    let logs: Vec String = vecNew();
+    let rDisc1 = match {
+        defer { vecPush(logs, "d1") };
+        defer { vecPush(logs, "d2") };
+        Yield.yield(77);
+        0
+    } {
+        v -> v,
+        effect Yield.yield(n), _k -> {
+            vecPush(logs, "arm1");
+            n
+        },
+    };
+    let rDisc2 = match {
+        defer { vecPush(logs, "d3") };
+        Yield.yield(88);
+        0
+    } {
+        v -> v,
+        effect Yield.yield(n), unusedK -> {
+            vecPush(logs, "arm2");
+            n
+        },
+    };
+
+    // 3. Escaping explicit `, k` stored in a Vec is NOT prematurely discontinued
+    let q: Vec (Resume Void Int {}) = vecNew();
+    let rEsc0 = match {
+        defer { vecPush(logs, "esc_d") };
+        Yield.yield(99);
+        500
+    } {
+        v -> v,
+        effect Yield.yield(_), k -> {
+            vecPush(q, k);
+            1
+        },
+    };
+    let rEsc1 = match vecPop(q) {
+        Some(k) -> resume(k, ()),
+        None -> -1,
+    };
+
+    // 4. S0-5 data Runner + concept Ticker + concept EffRunner + S0-6 prefix-constrained HOF
+    let runner = Runner { run: () -> Clock.nowMs() };
+    let rS05 = match (
+        runner.run()
+        + tick(5)
+        + tickTwice(2)
+        + runWith(0, () -> Clock.nowMs())
+    ) {
+        effect Clock.nowMs() -> resume(10),
+    };
+    let rS06 = match filterMap([1, 2, 3], 2, x -> x + Clock.nowMs()) {
+        effect Clock.nowMs() -> resume(100),
+    };
+
+    printLn(
+        intToStr(rL1) + ":" + intToStr(rL3)
+        + "|" + intToStr(rDisc1) + ":" + intToStr(rDisc2)
+        + "|" + intToStr(rEsc0) + ":" + intToStr(rEsc1)
+        + "|" + strJoin(vecToList(logs), ",")
+        + "|" + intToStr(rS05)
+        + "|" + strJoin(listMap(rS06, intToStr), ",")
+    )
+}
+EOF
+run_all_5_modes "t09_s0_runtime_parity" "$TMP_DIR/t09_s0_runtime_parity.sdr" "35:10|77:88|1:500|d2,d1,arm1,d3,arm2,esc_d|59|101,103"
+
 echo "PASS [effects_pr4a]: all $PASS algebraic effects PR 4a checks passed!"
