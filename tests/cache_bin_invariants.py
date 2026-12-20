@@ -1,6 +1,7 @@
 """End-to-end cache codec corruption recovery and 5-invariant regression suite."""
 from pathlib import Path
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -96,15 +97,29 @@ def run(*args, jobs=1, cwd=app, expect_ok=True):
     return r
 
 
+def stat_int(log: str, key: str) -> int:
+    m = re.search(rf"{re.escape(key)}=(\d+)", log)
+    assert m is not None, f"missing {key} in stats:\n{log}"
+    return int(m.group(1))
+
+
 # 1. Cold & warm cross-module consistency across JOBS=1 vs JOBS=4 + check/-e agreement
 run("check", jobs=1)
+# Body-only comment edit in root module exercises warm .sdri incremental check hit
+orig_main = (app / "src" / "main.sdr").read_text(encoding="utf-8")
+(app / "src" / "main.sdr").write_text(orig_main + "// warm sdri check\n", encoding="utf-8")
+log_sdri_warm = run("check", jobs=4).stdout
+assert "check=sdri_hit" in log_sdri_warm, log_sdri_warm
+(app / "src" / "main.sdr").write_text(orig_main, encoding="utf-8")
 run("check", jobs=4)
+
 ir1 = root / "app_j1.ll"
 ir4 = root / "app_j4.ll"
 ir_nc = root / "app_nc.ll"
 run("build", "-e", "-o", str(ir1), jobs=1)
 log_warm = run("build", "-e", "-o", str(ir4), jobs=4).stdout
-assert "build_mod_hit=" in log_warm, log_warm
+assert stat_int(log_warm, "build_mod_hit") > 0, log_warm
+assert stat_int(log_warm, "build_mod_miss") == 0, log_warm
 run("build", "--no-cache", "-e", "-o", str(ir_nc), jobs=1)
 assert ir1.read_bytes() == ir4.read_bytes() == ir_nc.read_bytes(), "JOBS=1/4/no-cache IR mismatch"
 
@@ -112,6 +127,18 @@ assert ir1.read_bytes() == ir4.read_bytes() == ir_nc.read_bytes(), "JOBS=1/4/no-
 bin_dev = root / f"app_dev{exe_ext}"
 run("build", "--dev", "--contracts=check", "--runtime", runtime, "-o", str(bin_dev), jobs=4)
 expected_out = subprocess.check_output([str(bin_dev)], text=True).strip()
+
+# Negative !Send instance must be actively rejected on cached dependency
+bad_send = app / "src" / "shadow.sdr"
+orig_shadow = bad_send.read_text(encoding="utf-8")
+bad_send.write_text(
+    orig_shadow + "\ndef (Send a) => needSend(x: a): Int = 0\ndef badSend(b: invdep.LocalBox): Int = needSend(b)\n",
+    encoding="utf-8",
+)
+r_bad = run("check", jobs=4, expect_ok=False)
+assert r_bad.returncode != 0 and "Send" in r_bad.stdout, r_bad.stdout
+bad_send.write_text(orig_shadow, encoding="utf-8")
+run("check", jobs=4)
 
 # 2. Cross-mode check: verify (if z3 is installed) agrees on cached module
 if shutil.which("z3") or shutil.which("bitwuzla"):
@@ -139,23 +166,37 @@ sdrbuild_files = list(cache.rglob("*.sdrbuild"))
 sdrcgu_files = list(cache.rglob("*.sdrcgu"))
 assert sdri_files and sdrbuild_files and sdrcgu_files, (sdri_files, sdrbuild_files, sdrcgu_files)
 
-# Truncate half of each cache artifact and corrupt magic versions on disk
+# Truncate / corrupt magic version on disk and assert every file actually changed
 for p in sdri_files:
     raw = p.read_bytes()
-    p.write_bytes(raw[: len(raw) // 2])
+    mut = raw[: len(raw) // 2]
+    assert mut != raw
+    p.write_bytes(mut)
 for p in sdrbuild_files:
     raw = p.read_bytes()
-    p.write_bytes(raw.replace(b"#sdrbuild-v4\t", b"#sdrbuild-v3\t", 1))
+    mut = raw.replace(b"#sdrbuild-v4\t", b"#sdrbuild-v3\t", 1)
+    assert mut != raw
+    p.write_bytes(mut)
 for p in sdrcgu_files:
     raw = p.read_bytes()
-    p.write_bytes(raw[:-3])
+    mut = raw[:-3]
+    assert mut != raw
+    p.write_bytes(mut)
 
-# Compiler must gracefully treat corrupted caches as misses and rebuild identical output
+# First post-corruption build must explicitly miss corrupted .sdrbuild files and rebuild cleanly
+ir_after = root / "app_after.ll"
+log_miss = run("build", "-e", "-o", str(ir_after), jobs=4).stdout
+assert stat_int(log_miss, "build_mod_hit") == 0, log_miss
+assert stat_int(log_miss, "build_mod_miss") > 0, log_miss
+assert ir_after.read_bytes() == ir1.read_bytes(), "post-corruption rebuild IR diverged"
+
+# Subsequent build must hit the freshly rebuilt cache cleanly
+log_rehit = run("build", "-e", "-o", str(ir_after), jobs=4).stdout
+assert stat_int(log_rehit, "build_mod_hit") > 0, log_rehit
+assert stat_int(log_rehit, "build_mod_miss") == 0, log_rehit
+
 run("check", jobs=4)
 run("build", "--dev", "--contracts=check", "--runtime", runtime, "-o", str(bin_dev), jobs=4)
 assert subprocess.check_output([str(bin_dev)], text=True).strip() == expected_out
-ir_after = root / "app_after.ll"
-run("build", "-e", "-o", str(ir_after), jobs=4)
-assert ir_after.read_bytes() == ir1.read_bytes(), "post-corruption rebuild IR diverged"
 
 print(f"PASS [cache_bin_invariants]: output={expected_out}")
