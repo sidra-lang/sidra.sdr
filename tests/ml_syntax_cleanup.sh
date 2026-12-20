@@ -66,6 +66,8 @@ instance (Tag a, Tag b) => Tag (Prod a b) { def tagStr(Prod(a, b)) = tagStr(a) +
 instance (Tag a, Tag b) => Tag (Sum a b) {
     def tagStr(s) = match s { InL(a) -> "L:" + tagStr(a), InR(b) -> "R:" + tagStr(b) }
 }
+instance Tag (Option (Int ->[m] Int)) { def tagStr(_) = "CFN" }
+instance Tag (Option (String -> Int / e)) { def tagStr(_) = "EFN" }
 EOF
 
 cat > "$TMP_DIR/derive_pkg/src/hktmod.sdr" << 'EOF'
@@ -105,6 +107,42 @@ data ListHkt f a {
     xs: List (f a),
 } : Eq
 
+// Recursive & mutually-recursive HKT deriving (must not generate self-cycles)
+data Chain f a {
+    End,
+    Link(f a, Chain f a),
+} : Eq
+
+data Even f a {
+    EZero,
+    EStep(Odd f a),
+} : Eq
+
+data Odd f a {
+    OStep(f a, Even f a),
+} : Eq
+
+data Ping f a b {
+    PEnd,
+    PGo(f a, Pong f b a),
+} : Eq
+
+data Pong f x y {
+    QEnd,
+    QGo(f x, Ping f y x),
+} : Eq
+
+// KCap / KEff parameters must not get ill-kinded `Tag m` / `Tag e` premises
+data CapCarrier m a {
+    cVal: a,
+    cFn: Option (Int ->[m] Int),
+} : mytag.Tag
+
+data EffCarrier e a {
+    eVal: a,
+    eFn: Option (String -> Int / e),
+} : mytag.Tag
+
 // Qualified concept name in trailing deriving clause
 data RecordQual {
     x: Int,
@@ -116,6 +154,8 @@ data TupleQual(Int) : Eq, mytag.Tag
 // Field order independence
 data PairAB a b { a: a, b: b } : Eq
 data PairBA a b { b: b, a: a } : Eq
+
+def sameChain(x: Chain List Int, y: Chain List Int): Bool = x == y
 
 def main(): Void = {
     let t1: Tagged NoEq Int = Tagged { val: 7 };
@@ -130,23 +170,143 @@ def main(): Void = {
     let lh2: ListHkt Option Int = ListHkt { xs: [Some(1), None] };
     let ph1: PassHkt Option = PassHkt { wrapped: HktBox { inner: Some(9) } };
     let ph2: PassHkt Option = PassHkt { wrapped: HktBox { inner: Some(9) } };
+    let c1: Chain List Int = Link([1, 2], Link([3], End));
+    let c2: Chain List Int = Link([1, 2], Link([3], End));
+    let c3: Chain List Int = End;
+    let chainOk = sameChain(c1, c2) && sameChain(c3, End) && !sameChain(c1, c3);
+    let e1: Even Option Int = EStep(OStep(Some(4), EZero));
+    let e2: Even Option Int = EStep(OStep(Some(4), EZero));
+    let e3: Even Option Int = EZero;
+    let mutRecOk = (e1 == e2) && !(e1 == e3);
+    let pg1: Ping Option Int String = PGo(Some(1), QGo(Some("hi"), PEnd));
+    let pg2: Ping Option Int String = PGo(Some(1), QGo(Some("hi"), PEnd));
+    let permOk = (pg1 == pg2) && !(pg1 == PEnd);
+    let capFn: Int ->[Send] Int = (n) -> n;
+    let effFn: String -> Int / {} = (_) -> 1;
+    let capVal = CapCarrier { cVal: 1, cFn: Some(capFn) };
+    let effVal = EffCarrier { eVal: "ok", eFn: Some(effFn) };
+    let capT = tagStr(capVal);
+    let effT = tagStr(effVal);
     let rq = RecordQual { x: 1, s: "ok" };
     let tq = TupleQual(5);
     let ab = PairAB { a: 1, b: "x" } == PairAB { a: 1, b: "x" };
     let ba = PairBA { b: "x", a: 1 } == PairBA { b: "x", a: 1 };
     let ok = (t1 == t2) && (p1 == p2) && (h1 == h2) && (hp1 == hp2)
-        && (lh1 == lh2) && (ph1 == ph2) && (rq == rq) && (tq == tq) && ab && ba;
-    printLn((if (ok) "ok" else "bad") + "|" + tagStr(rq) + "|" + tagStr(tq))
+        && (lh1 == lh2) && (ph1 == ph2) && chainOk && mutRecOk && permOk
+        && (rq == rq) && (tq == tq) && ab && ba;
+    printLn((if (ok) "ok" else "bad") + "|" + tagStr(rq) + "|" + tagStr(tq) + "|" + capT + "|" + effT)
 }
 EOF
 
-# Verify cold/warm `.sdri` cache consistency and SIDRA_JOBS=1 vs 4
+# Verify full cross-module derive build + SIDRA_JOBS=1 vs 4 IR determinism
 ABS_SIDRA="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
 ABS_RT="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 (cd "$TMP_DIR/derive_pkg" && SIDRA_JOBS=1 "$ABS_SIDRA" check --no-cache >/dev/null)
-(cd "$TMP_DIR/derive_pkg" && SIDRA_JOBS=4 "$ABS_SIDRA" check >/dev/null)
 (cd "$TMP_DIR/derive_pkg" && "$ABS_SIDRA" build --runtime "$ABS_RT" -o "$TMP_DIR/derive_bin$EXE_EXT")
-assert_eq "ml_cleanup_derive_native" "ok|I+S|I" "$("$TMP_DIR/derive_bin$EXE_EXT")"
+assert_eq "ml_cleanup_derive_native" "ok|I+S|I|I+CFN|S+EFN" "$("$TMP_DIR/derive_bin$EXE_EXT")"
+
+# Verify real incremental `.sdri` cache hit (`check=sdri_hit dirty_mods=1`) with `AttrDerived` stubs
+mkdir -p "$TMP_DIR/sdri_pkg/src" "$TMP_DIR/sdri_cache"
+cat > "$TMP_DIR/sdri_pkg/sidra.toml" << 'EOF'
+name = "sdri_pkg"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$TMP_DIR/sdri_pkg/src/hktmod.sdr" << 'EOF'
+pub data HktBox f {
+    inner: f Int,
+} : Eq
+
+pub data PassHkt f {
+    wrapped: HktBox f,
+} : Eq
+
+pub def mkPass(n: Int): PassHkt Option = PassHkt { wrapped: HktBox { inner: Some(n) } }
+EOF
+cat > "$TMP_DIR/sdri_pkg/src/main.sdr" << 'EOF'
+use hktmod.mkPass
+
+def main(): Void = {
+    let _ = mkPass(7);
+    ()
+}
+EOF
+SDRI_COLD_OUT="$(cd "$TMP_DIR/sdri_pkg" && SIDRA_CACHE_DIR="$TMP_DIR/sdri_cache" SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA" check 2>&1)" || {
+    echo "FAIL [ml_cleanup_sdri_cold]: $SDRI_COLD_OUT" >&2
+    exit 1
+}
+printf '\n// dirty entry module to trigger incremental sdri_hit\n' >> "$TMP_DIR/sdri_pkg/src/main.sdr"
+SDRI_WARM_OUT="$(cd "$TMP_DIR/sdri_pkg" && SIDRA_CACHE_DIR="$TMP_DIR/sdri_cache" SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$ABS_SIDRA" check 2>&1)"
+if ! printf '%s' "$SDRI_WARM_OUT" | grep -Fq "check=sdri_hit dirty_mods=1"; then
+    echo "FAIL [ml_cleanup_derive_sdri_hit]: expected check=sdri_hit dirty_mods=1, got: $SDRI_WARM_OUT" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# Negative: recursive / mutually-recursive HKT deriving still enforces missing external Eq (f a)
+cat > "$TMP_DIR/neg_rec_hkt_missing_eq.sdr" << 'EOF'
+data NoEq { NoEq }
+data Chain f a { End, Link(f a, Chain f a) } : Eq
+def bad(x: Chain Option NoEq, y: Chain Option NoEq): Bool = x == y
+def main(): Void = ()
+EOF
+expect_check_err "neg_rec_hkt_missing_eq" "$TMP_DIR/neg_rec_hkt_missing_eq.sdr" "No instance of 'Eq'"
+
+cat > "$TMP_DIR/neg_mut_rec_hkt_missing_eq.sdr" << 'EOF'
+data NoEq { NoEq }
+data Even f a { EZero, EStep(Odd f a) } : Eq
+data Odd f a { OStep(f a, Even f a) } : Eq
+def bad(x: Even Option NoEq, y: Even Option NoEq): Bool = x == y
+def main(): Void = ()
+EOF
+expect_check_err "neg_mut_rec_hkt_missing_eq" "$TMP_DIR/neg_mut_rec_hkt_missing_eq.sdr" "No instance of 'Eq'"
+
+cat > "$TMP_DIR/neg_perm_hkt_missing_eq.sdr" << 'EOF'
+data NoEq { NoEq }
+data Ping f a b { PEnd, PGo(f a, Pong f b a) } : Eq
+data Pong f x y { QEnd, QGo(f x, Ping f y x) } : Eq
+def bad(x: Ping Option Int NoEq, y: Ping Option Int NoEq): Bool = x == y
+def main(): Void = ()
+EOF
+expect_check_err "neg_perm_hkt_missing_eq" "$TMP_DIR/neg_perm_hkt_missing_eq.sdr" "No instance of 'Eq'"
+
+cat > "$TMP_DIR/neg_kcap_keff_missing_tag.sdr" << 'EOF'
+use std.generic.{Unit, Prod, Sum, InL, InR, Field, Ctor}
+concept KTag a { def ktag(x: a): String }
+instance KTag Unit { def ktag(_) = "U" }
+instance (KTag a) => KTag (Field l a) { def ktag(Field(x)) = ktag(x) }
+instance (KTag a) => KTag (Ctor l a) { def ktag(Ctor(x)) = ktag(x) }
+instance (KTag a, KTag b) => KTag (Prod a b) { def ktag(Prod(a, b)) = ktag(a) + ktag(b) }
+instance (KTag a, KTag b) => KTag (Sum a b) { def ktag(s) = match s { InL(a) -> ktag(a), InR(b) -> ktag(b) } }
+instance KTag (Option (Int ->[m] Int)) { def ktag(_) = "C" }
+data NoTag { NoTag }
+data CapHolder m a { v: a, f: Option (Int ->[m] Int) } : KTag
+def bad(): String = {
+    let g: Int ->[Send] Int = (n) -> n;
+    ktag(CapHolder { v: NoTag, f: Some(g) })
+}
+def main(): Void = ()
+EOF
+expect_check_err "neg_kcap_missing_star_premise" "$TMP_DIR/neg_kcap_keff_missing_tag.sdr" "No instance of 'KTag'"
+
+cat > "$TMP_DIR/neg_keff_missing_star_premise.sdr" << 'EOF'
+use std.generic.{Unit, Prod, Sum, InL, InR, Field, Ctor}
+concept KTag a { def ktag(x: a): String }
+instance KTag Unit { def ktag(_) = "U" }
+instance (KTag a) => KTag (Field l a) { def ktag(Field(x)) = ktag(x) }
+instance (KTag a) => KTag (Ctor l a) { def ktag(Ctor(x)) = ktag(x) }
+instance (KTag a, KTag b) => KTag (Prod a b) { def ktag(Prod(a, b)) = ktag(a) + ktag(b) }
+instance (KTag a, KTag b) => KTag (Sum a b) { def ktag(s) = match s { InL(a) -> ktag(a), InR(b) -> ktag(b) } }
+instance KTag (Option (Int -> Int / e)) { def ktag(_) = "E" }
+data NoTag { NoTag }
+data EffHolder e a { v: a, f: Option (Int -> Int / e) } : KTag
+def bad(): String = {
+    let g: Int -> Int / {} = (n) -> n;
+    ktag(EffHolder { v: NoTag, f: Some(g) })
+}
+def main(): Void = ()
+EOF
+expect_check_err "neg_keff_missing_star_premise" "$TMP_DIR/neg_keff_missing_star_premise.sdr" "No instance of 'KTag'"
 
 # Cross-mode consistency with LLVM IR emit (`-e`)
 (cd "$TMP_DIR/derive_pkg" && SIDRA_JOBS=1 "$ABS_SIDRA" build --no-cache -e -o "$TMP_DIR/derive_j1.ll")
@@ -231,7 +391,7 @@ EOF
 expect_check_err "neg_for_dup_decreases" "$TMP_DIR/neg_for_dup_decreases.sdr" "per \`for\` loop"
 
 # ============================================================================
-# 3. `Void` demoted to ordinary `TkIdent` (user shadowing + built-in Void)
+# 3. `Void` demoted to ordinary `TkIdent` (bare Void -> T, (Void) -> T, FFI & user shadowing)
 # ============================================================================
 mkdir -p "$TMP_DIR/void_shadow/src"
 cat > "$TMP_DIR/void_shadow/sidra.toml" << 'EOF'
@@ -245,21 +405,82 @@ pub data Void {
 } : Eq
 
 pub def unwrapVoid(v: Void): Int = match v { VoidVal(n) -> n }
+
+// Inside a module where `Void` is shadowed, bare `Void -> Int` is 1-arg `(Void) -> Int`,
+// while `() -> Int` remains 0-arg.
+pub def callShadowBare(f: Void -> Int, v: Void): Int = f(v)
+pub def callShadowZero(f: () -> Int): Int = f()
 EOF
 cat > "$TMP_DIR/void_shadow/src/main.sdr" << 'EOF'
 use std.str.intToStr
-use custom.{VoidVal, unwrapVoid}
+use sys.ffi.fnPtrTyped
+use custom.{VoidVal, unwrapVoid, callShadowBare, callShadowZero}
 
 def unitFn(): Void = ()
+def zeroFn(): Int = 7
+def oneVoidFn(_u: Void): Int = 9
+
+// Unshadowed bare `Void -> Int` is 0-arg (equivalent to `() -> Int`),
+// whereas explicit `(Void) -> Int` takes 1 `Void` parameter.
+def call0(f: Void -> Int): Int = f()
+def call1(f: (Void) -> Int): Int = f(())
 
 def main(): Void = {
     unitFn();
     let v: custom.Void = VoidVal(42);
-    printLn(intToStr(unwrapVoid(v)))
+    let a = call0(() -> 7);
+    let b = call1((_u: Void) -> 9);
+    let c = callShadowBare((x) -> unwrapVoid(x), v);
+    let d = callShadowZero(() -> 5);
+    let _p0: CFnPtr (Void -> Int) = fnPtrTyped(zeroFn);
+    let _p1: CFnPtr ((Void) -> Int) = fnPtrTyped(oneVoidFn);
+    printLn(intToStr(a) + "|" + intToStr(b) + "|" + intToStr(c) + "|" + intToStr(d))
 }
 EOF
 (cd "$TMP_DIR/void_shadow" && "$ABS_SIDRA" build --runtime "$ABS_RT" -o "$TMP_DIR/void_shadow_bin$EXE_EXT")
-assert_eq "ml_cleanup_void_shadow" "42" "$("$TMP_DIR/void_shadow_bin$EXE_EXT")"
+assert_eq "ml_cleanup_void_shadow_and_arrows" "7|9|42|5" "$("$TMP_DIR/void_shadow_bin$EXE_EXT")"
+
+# Local root-module shadowing of `Void` makes bare `Void -> Int` 1-arg while `() -> Int` stays 0-arg
+cat > "$TMP_DIR/void_root_shadow.sdr" << 'EOF'
+use std.str.intToStr
+data Void { LocalVoid(Int) }
+def callLocal(f: Void -> Int, x: Void): Int = f(x)
+def callNullary(f: () -> Int): Int = f()
+def main() = {
+    let a = callLocal((v) -> match v { LocalVoid(n) -> n }, LocalVoid(13));
+    let b = callNullary(() -> 4);
+    printLn(intToStr(a + b))
+}
+EOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/void_root_shadow_bin$EXE_EXT" "$TMP_DIR/void_root_shadow.sdr"
+assert_eq "ml_cleanup_void_root_shadow" "17" "$("$TMP_DIR/void_root_shadow_bin$EXE_EXT")"
+
+# Negative arity checks for bare `Void -> Int`, explicit `(Void) -> Int`, and `CFnPtr`
+cat > "$TMP_DIR/neg_void_bare_arity1.sdr" << 'EOF'
+def call0(f: Void -> Int): Int = f()
+def main(): Void = { let _ = call0((_u: Void) -> 7); () }
+EOF
+expect_check_err "neg_void_bare_rejects_1arg" "$TMP_DIR/neg_void_bare_arity1.sdr" "error\[type\]"
+
+cat > "$TMP_DIR/neg_void_paren_arity0.sdr" << 'EOF'
+def call1(f: (Void) -> Int): Int = f(())
+def main(): Void = { let _ = call1(() -> 9); () }
+EOF
+expect_check_err "neg_void_paren_rejects_0arg" "$TMP_DIR/neg_void_paren_arity0.sdr" "error\[type\]"
+
+cat > "$TMP_DIR/neg_cfnptr_bare_void.sdr" << 'EOF'
+use sys.ffi.fnPtrTyped
+def oneVoidFn(_u: Void): Int = 9
+def main(): Void = { let _p: CFnPtr (Void -> Int) = fnPtrTyped(oneVoidFn); () }
+EOF
+expect_check_err "neg_cfnptr_bare_void_arity" "$TMP_DIR/neg_cfnptr_bare_void.sdr" "error\[type\]"
+
+cat > "$TMP_DIR/neg_cfnptr_paren_void.sdr" << 'EOF'
+use sys.ffi.fnPtrTyped
+def zeroFn(): Int = 7
+def main(): Void = { let _p: CFnPtr ((Void) -> Int) = fnPtrTyped(zeroFn); () }
+EOF
+expect_check_err "neg_cfnptr_paren_void_arity" "$TMP_DIR/neg_cfnptr_paren_void.sdr" "error\[type\]"
 
 # ============================================================================
 # 4. Uniform block tail statements (`{ let x = 1 }`, `{ let (a,b) = p }`, `{ defer ... }`)
@@ -286,9 +507,11 @@ assert_eq "ml_cleanup_block_tail_native" "DL" "$("$TMP_DIR/block_tail_bin$EXE_EX
 assert_eq "ml_cleanup_block_tail_eval" "DL" "$("$SIDRA_BIN" eval "$(cat "$TMP_DIR/block_tail_uniform.sdr")")"
 
 # ============================================================================
-# 5. `sidra fmt` trailing deriving & unary `@` formatting idempotency
+# 5. `sidra fmt` trailing deriving (brace, multiline tuple, qualified) & unary `@` idempotency + re-parse
 # ============================================================================
-cat > "$TMP_DIR/fmt_trailing.sdr" << 'EOF'
+cat > "$TMP_DIR/derive_pkg/src/fmt_check.sdr" << 'EOF'
+use mytag.tagStr
+
 pub data Rec{
 x:Int,
 y:Int,
@@ -296,16 +519,30 @@ y:Int,
 
 pub data OneLine{a:Int}:Eq
 
+pub data MultiTuple(
+Int,
+String,
+):Eq,mytag.Tag
+
+pub data SingleTuple(Int):Eq,mytag.Tag
+
 def readCell(c:Cell Int):Int= @c+1
+
+def main():Void={ let _ = tagStr(SingleTuple(1)); () }
 EOF
-FMT1="$("$SIDRA_BIN" fmt --stdout "$TMP_DIR/fmt_trailing.sdr")"
-printf '%s\n' "$FMT1" > "$TMP_DIR/fmt_trailing_2.sdr"
-FMT2="$("$SIDRA_BIN" fmt --stdout "$TMP_DIR/fmt_trailing_2.sdr")"
+FMT1="$("$SIDRA_BIN" fmt --stdout "$TMP_DIR/derive_pkg/src/fmt_check.sdr")"
+printf '%s\n' "$FMT1" > "$TMP_DIR/derive_pkg/src/fmt_check_2.sdr"
+FMT2="$("$SIDRA_BIN" fmt --stdout "$TMP_DIR/derive_pkg/src/fmt_check_2.sdr")"
 assert_eq "ml_cleanup_fmt_idempotent" "$FMT1" "$FMT2"
-if ! printf '%s' "$FMT1" | grep -q '} : Eq, Ord' || ! printf '%s' "$FMT1" | grep -q 'pub data OneLine { a: Int } : Eq' || ! printf '%s' "$FMT1" | grep -q '@c + 1'; then
+if ! printf '%s' "$FMT1" | grep -Fq '} : Eq, Ord' \
+    || ! printf '%s' "$FMT1" | grep -Fq 'pub data OneLine { a: Int } : Eq' \
+    || ! printf '%s' "$FMT1" | grep -Fq ') : Eq, mytag.Tag' \
+    || ! printf '%s' "$FMT1" | grep -Fq 'pub data SingleTuple(Int) : Eq, mytag.Tag' \
+    || ! printf '%s' "$FMT1" | grep -Fq '@c + 1'; then
     echo "FAIL [ml_cleanup_fmt_output]: unexpected formatted output:\n$FMT1" >&2
     exit 1
 fi
+(cd "$TMP_DIR/derive_pkg" && "$ABS_SIDRA" check --src-root src src/fmt_check_2.sdr >/dev/null)
 PASS=$((PASS + 1))
 
 echo "PASS [ml_syntax_cleanup]: $PASS checks passed"
