@@ -158,7 +158,7 @@ pub data Point { x: Float, y: Float }
 pub data Wrapper a (a)
 
 // Zero-keyword Generic deriving via trailing `: Concept1, mod.Concept2` (`Eq`/`Ord` auto-load `std.generic`)
-// Derived constraints skip unused phantom type parameters and preserve HKT applications (`C (f a)` instead of `C f`).
+// Inline deriving adds `C p` only for the declared type's own parameters `p` of kind `*` that occur in fields (skipping unused phantom parameters and `KCap`/`KEff`/higher-kinded parameters). For a higher-kinded premise, write an explicit instance such as `instance (Eq (f a)) => Eq (Higher f a)`.
 pub data User {
     name: String,
     age: Int,

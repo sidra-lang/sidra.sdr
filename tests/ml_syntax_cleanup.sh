@@ -721,4 +721,96 @@ fi
 (cd "$TMP_DIR/derive_pkg" && "$ABS_SIDRA" check --src-root src src/fmt_check_2.sdr >/dev/null)
 PASS=$((PASS + 1))
 
+# ============================================================================
+# 6. `sidra doc` (text + `--json`) & `sidra guide` sync with KStar inline deriving
+# ============================================================================
+mkdir -p "$TMP_DIR/doc_derive_pkg/src"
+cat > "$TMP_DIR/doc_derive_pkg/sidra.toml" << 'EOF'
+name = "doc_derive_pkg"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$TMP_DIR/doc_derive_pkg/src/inner.sdr" << 'EOF'
+instance Eq (Int ->[m] Int) { def (==)(_, _) = true }
+instance Eq (String -> Int / e) { def (==)(_, _) = true }
+
+pub effect Flow a { def get(): a }
+
+pub data CapInner m a { cv: a, ccb: Option (Int ->[m] Int) } : Eq
+pub data EffInner e a { ev: a, ecb: Option (String -> Int / e) } : Eq
+EOF
+cat > "$TMP_DIR/doc_derive_pkg/src/main.sdr" << 'EOF'
+use inner.{Flow, CapInner, EffInner}
+
+pub data FlowBox a { cb: Option (String -> Int / Flow a) } : Eq
+pub data CapOuter m a { cbox: CapInner m a } : Eq
+pub data EffOuter e a { ebox: EffInner e a } : Eq
+pub data Tagged tag a { val: a } : Eq
+pub data PhantomOnly a { PhantomOnly } : Eq
+
+def main(): Void = ()
+EOF
+(cd "$TMP_DIR/doc_derive_pkg" && "$ABS_SIDRA" check --no-cache >/dev/null)
+DOC_TXT="$(cd "$TMP_DIR/doc_derive_pkg" && "$ABS_SIDRA" doc main)"
+DOC_JSON="$(cd "$TMP_DIR/doc_derive_pkg" && "$ABS_SIDRA" doc --json --no-stdlib)"
+for expected_sig in \
+    "instance (Eq a) => Eq (FlowBox a)" \
+    "instance (Eq a) => Eq (CapOuter m a)" \
+    "instance (Eq a) => Eq (EffOuter e a)" \
+    "instance (Eq a) => Eq (Tagged tag a)" \
+    "instance Eq (PhantomOnly a)"
+do
+    if ! printf '%s\n' "$DOC_TXT" | grep -Fq "$expected_sig"; then
+        echo "FAIL [ml_cleanup_doc_text_sig]: expected '$expected_sig' in sidra doc output, got:\n$DOC_TXT" >&2
+        exit 1
+    fi
+    if ! printf '%s\n' "$DOC_JSON" | grep -Fq "$expected_sig"; then
+        echo "FAIL [ml_cleanup_doc_json_sig]: expected '$expected_sig' in sidra doc --json output" >&2
+        exit 1
+    fi
+done
+if printf '%s\n%s\n' "$DOC_TXT" "$DOC_JSON" | grep -Eq "Eq m|Eq e|Eq tag"; then
+    echo "FAIL [ml_cleanup_doc_no_nonstar_sig]: unexpected non-KStar/phantom constraint in doc output:\n$DOC_TXT" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# Also verify single-file `sidra doc` & `sidra doc --json` on FlowBox + CapOuter + EffOuter
+cat > "$TMP_DIR/doc_single.sdr" << 'EOF'
+instance Eq (Int ->[m] Int) { def (==)(_, _) = true }
+instance Eq (String -> Int / e) { def (==)(_, _) = true }
+pub effect Flow a { def get(): a }
+pub data FlowBox a { cb: Option (String -> Int / Flow a) } : Eq
+pub data CapInner m a { cv: a, ccb: Option (Int ->[m] Int) } : Eq
+pub data CapOuter m a { cbox: CapInner m a } : Eq
+pub data EffInner e a { ev: a, ecb: Option (String -> Int / e) } : Eq
+pub data EffOuter e a { ebox: EffInner e a } : Eq
+def main(): Void = ()
+EOF
+SINGLE_DOC_TXT="$("$SIDRA_BIN" doc "$TMP_DIR/doc_single.sdr")"
+SINGLE_DOC_JSON="$("$SIDRA_BIN" doc --json --no-stdlib "$TMP_DIR/doc_single.sdr")"
+for expected_sig in \
+    "instance (Eq a) => Eq (FlowBox a)" \
+    "instance (Eq a) => Eq (CapOuter m a)" \
+    "instance (Eq a) => Eq (EffOuter e a)"
+do
+    if ! printf '%s\n' "$SINGLE_DOC_TXT" | grep -Fq "$expected_sig" || ! printf '%s\n' "$SINGLE_DOC_JSON" | grep -Fq "$expected_sig"; then
+        echo "FAIL [ml_cleanup_single_doc_sig]: expected '$expected_sig' in single-file doc/json, got:\n$SINGLE_DOC_TXT" >&2
+        exit 1
+    fi
+done
+PASS=$((PASS + 1))
+
+# Verify `sidra guide` bundle matches updated KStar inline deriving wording
+GUIDE_OUT="$("$SIDRA_BIN" guide)"
+if printf '%s\n' "$GUIDE_OUT" | grep -Fq "preserve HKT applications"; then
+    echo "FAIL [ml_cleanup_guide_stale]: sidra guide still mentions stale HKT application deriving" >&2
+    exit 1
+fi
+if ! printf '%s\n' "$GUIDE_OUT" | grep -Fq "For a higher-kinded premise, write an explicit instance"; then
+    echo "FAIL [ml_cleanup_guide_sync]: sidra guide missing updated inline deriving guidance" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
 echo "PASS [ml_syntax_cleanup]: $PASS checks passed"
