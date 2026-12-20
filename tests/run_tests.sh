@@ -38014,5 +38014,9 @@ PASS=$((PASS + 1))
 SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PARSEC_PKG_SRC="$PARSEC_PKG_SRC" "$PYTHON" tests/test_freestanding_layout_ssot.py "$SIDRA_BIN"
 PASS=$((PASS + 1))
 
+# 153. Early reachability pruning before Core opt and --dev codegen
+SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" "$PYTHON" tests/test_early_dce.py "$SIDRA_BIN"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

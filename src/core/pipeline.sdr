@@ -24,7 +24,7 @@ use diag.{diagGetFile, formatSpanDiag}
 use sym.{SymTable, symTableNew, symIntern}
 use infer.{InferOutput, AdtInfo, VariantInfo, ConceptInfo, InstanceInfo, EffectInfo}
 use infer.unify.{ParConceptSnap, ParInstanceSnap}
-use core.ir.{ClosureSpec, TaggedTerm, TmLit, TmVar, TmGlobalVar, TmLet, TmBlock, TmMakeCls, TmApplyDir, TmApplyCls, ContractMode, coreTermMayHaveSideEffectsWithMemo}
+use core.ir.{ClosureSpec, TaggedTerm, CoreArm, TmLit, TmVar, TmGlobalVar, TmLet, TmMatch, TmBlock, TmMakeCls, TmApplyDir, TmApplyCls, ContractMode, coreTermMayHaveSideEffectsWithMemo}
 use core.{
     ContractKeep, ContractErase, ContractCheck, parseContractMode,
     CoreProgram, FunDef, GlobalValDef, ExternDef, KCtx, EscapeInfo, withFunBody, defineFn, mkEtaParamsAndArgs, eraseContractsTerm, inlineTinyLeafFns, isEligibleTinyLeafFn, rewriteTermInlineLeaves, runMonomorphizationWorklist, termHasCheckedOp, transLambda, transformForm
@@ -130,12 +130,11 @@ def scanLiveRefsInTerm(
     eachChild(tm, c -> scanLiveRefsInTerm(c, fns, globMap, live, liveGlobs, wl, gwl))
 }
 
-// A closed link boundary (native executable, Apple .app/.appex bundle, or
-// standalone static archive) exposes only `main`, explicit exports, root `pub`
-// APIs, `extern "sym" def` trampolines, `extern init` ctors, and any global
-// whose initializer may have side effects. Unreachable functions and pure dead
-// globals are pruned before CGU partitioning.
-pub def pruneNativeExecutable(prog: CoreProgram, exports: List String): CoreProgram = {
+def buildNativeLinkRoots(
+    exports: List String,
+    externs: Map String ExternDef,
+    externNames: List String
+): Map String Bool = {
     let roots = mapNew();
     mapInsert(roots, "main", true);
     forEach(exports, name -> {
@@ -143,9 +142,19 @@ pub def pruneNativeExecutable(prog: CoreProgram, exports: List String): CoreProg
         mapInsert(roots, "$root." + name, true)
     });
     // An extern can refer to a definition by its link name.
-    forEach(prog.coreExternNames, name -> forEach(mapGet(prog.coreExterns, name), (ed: ExternDef) ->
+    forEach(externNames, name -> forEach(mapGet(externs, name), (ed: ExternDef) ->
         mapInsert(roots, ed.extLink, true)
     ));
+    roots
+}
+
+// A closed link boundary (native executable, Apple .app/.appex bundle, or
+// standalone static archive) exposes only `main`, explicit exports, root `pub`
+// APIs, `extern "sym" def` trampolines, `extern init` ctors, and any global
+// whose initializer may have side effects. Unreachable functions and pure dead
+// globals are pruned before Core optimization / CGU partitioning.
+pub def pruneNativeExecutable(prog: CoreProgram, exports: List String): CoreProgram = {
+    let roots = buildNativeLinkRoots(exports, prog.coreExterns, prog.coreExternNames);
     let (names, liveGlobals) = pruneDeadOptimizedFnsAndGlobals(
         prog.coreFns, prog.coreFnNames, prog.coreGlobals, prog.coreExterns, prog.coreCExports, prog.coreCtors,
         prog.coreVerifiedFns, prog.coreLiftedFns, Some(roots)
@@ -160,23 +169,6 @@ pub def pruneNativeExecutable(prog: CoreProgram, exports: List String): CoreProg
         coreUnseededPolyFns: prog.coreUnseededPolyFns, coreAliasTys: prog.coreAliasTys,
         coreCtfeFolded: prog.coreCtfeFolded,
     }
-}
-
-def pruneDeadOptimizedFns(
-    fns: Map String FunDef,
-    fnNames: List String,
-    globals: List GlobalValDef,
-    externs: Map String ExternDef,
-    cExports: List (String, String),
-    ctors: List (String, Int),
-    verifiedFns: Map String Bool,
-    liftedFns: Map String Bool,
-    linkRoots: Option (Map String Bool)
-): List String = {
-    let (liveNames, _) = pruneDeadOptimizedFnsAndGlobals(
-        fns, fnNames, globals, externs, cExports, ctors, verifiedFns, liftedFns, linkRoots
-    );
-    liveNames
 }
 
 def pruneDeadOptimizedFnsAndGlobals(
@@ -272,7 +264,8 @@ def runCoreOptPasses(
     skipFns: Map String Bool,
     nextBinderId: Cell Int,
     compactOpt: Bool,
-    inlineAfterAccum: Bool
+    inlineAfterAccum: Bool,
+    linkRootsOpt: Option (Map String Bool)
 ): (List String, List GlobalValDef, Int) = {
     let (nsFus, gFus) = fuseCoreStreams(
         fns, origins, fnNames, globals, externs, cExports, adtReg, skipFns, nextBinderId
@@ -281,10 +274,16 @@ def runCoreOptPasses(
         fns, nsFus, gFus, externs, cExports, ctors, adtReg, verifiedFns, skipFns, nextBinderId
     );
     let strLitPure = strLitMatchIsPure(fns, externs, cExports);
-    let (nsComb, gComb) = optimizeCoreCombinatorsWithLabels(
+    let (nsComb0, gComb0) = optimizeCoreCombinatorsWithLabels(
         fns, cprOut.cprNames, cprOut.cprGlobals, externs, ctorMap, cExports, skipFns,
         nextBinderId, compactOpt, makeLabelFolder(fns, externs, adtReg, strLitPure)
     );
+    let (nsComb, gComb) = match linkRootsOpt {
+        Some(_) -> pruneDeadOptimizedFnsAndGlobals(
+            fns, nsComb0, gComb0, externs, cExports, ctors, verifiedFns, liftedFns, linkRootsOpt
+        ),
+        None -> (nsComb0, gComb0),
+    };
     if (!compactOpt) {
         foldSmallMutualRecSccs(
             fns, nsComb, gComb, externs, cExports, ctors, verifiedFns, skipFns, nextBinderId
@@ -303,11 +302,11 @@ def runCoreOptPasses(
     let (gCtfe, ctfeFolded) = optimizeCoreCtfe(
         fns, nsAcc, gLicm, externs, adtReg, strLitPure
     );
-    let nsLive = pruneDeadOptimizedFns(
-        fns, nsAcc, gCtfe, externs, cExports, ctors, verifiedFns, liftedFns, None
+    let (nsLive, gLive) = pruneDeadOptimizedFnsAndGlobals(
+        fns, nsAcc, gCtfe, externs, cExports, ctors, verifiedFns, liftedFns, linkRootsOpt
     );
     let gFinal = compileMatchTreesInProgram(
-        fns, nsLive, gCtfe, adtReg, nextBinderId, strLitPure
+        fns, nsLive, gLive, adtReg, nextBinderId, strLitPure
     );
     (nsLive, gFinal, ctfeFolded)
 }
@@ -377,7 +376,7 @@ pub def prepareVerifiedOptCore(
             let (nsOpt, sdrOpt2, voptCtfeFolded) = runCoreOptPasses(
                 fns2, prog.coreOrigFnNames, prog.coreFnNames, @curGlobals, prog.coreExterns,
                 prog.coreCExports, prog.coreCtors, prog.coreAdtReg, voptCtorMap,
-                prog.coreVerifiedFns, prog.coreLiftedFns, safeFns, nextBinderId, false, false
+                prog.coreVerifiedFns, prog.coreLiftedFns, safeFns, nextBinderId, false, false, None
             );
             let escOpt = runEscapeAnalysis(fns2, nsOpt, prog.coreExterns, prog.coreAdtReg, adtVec);
             (nsOpt, sdrOpt2, escOpt, voptCtfeFolded)
@@ -866,20 +865,31 @@ data EscapeAnalysisMode {
 }
 
 pub def lowerToCoreOptModeCompact(inf: InferOutput, runEscape: Bool, runInline: Bool, compactOpt: Bool, contractMode: String): Result CoreProgram String = {
-    let (prog, _) = lowerToCoreInternal(inf, if (runEscape) EscFull else EscDisabled, runInline, compactOpt, parseContractMode(contractMode), false, None)?;
+    let (prog, _) = lowerToCoreInternal(inf, if (runEscape) EscFull else EscDisabled, runInline, compactOpt, parseContractMode(contractMode), false, None, None)?;
     Ok(prog)
 }
 
-pub def lowerToNativeCore(inf: InferOutput, contractMode: String): Result (CoreProgram, Option ParamEscapeSeed) String =
-    lowerToCoreInternal(inf, EscFull, true, false, parseContractMode(contractMode), false, None)
+pub def lowerToNativeCorePruned(inf: InferOutput, contractMode: String, earlyPruneRoots: Option (List String)): Result (CoreProgram, Option ParamEscapeSeed) String =
+    lowerToCoreInternal(inf, EscFull, true, false, parseContractMode(contractMode), false, None, earlyPruneRoots)
 
-pub def lowerToCoreNativeDevMode(inf: InferOutput, contractMode: String): Result CoreProgram String = {
-    let (prog, _) = lowerToCoreInternal(inf, EscLayoutOnly, false, false, parseContractMode(contractMode), false, None)?;
+pub def lowerToNativeCore(inf: InferOutput, contractMode: String): Result (CoreProgram, Option ParamEscapeSeed) String =
+    lowerToNativeCorePruned(inf, contractMode, None)
+
+pub def lowerToCoreNativeDevModePruned(inf: InferOutput, contractMode: String, earlyPruneRoots: Option (List String)): Result CoreProgram String = {
+    let (prog, _) = lowerToCoreInternal(inf, EscLayoutOnly, false, false, parseContractMode(contractMode), false, None, earlyPruneRoots)?;
+    Ok(prog)
+}
+
+pub def lowerToCoreNativeDevMode(inf: InferOutput, contractMode: String): Result CoreProgram String =
+    lowerToCoreNativeDevModePruned(inf, contractMode, None)
+
+pub def lowerToCoreOptModePruned(inf: InferOutput, runEscape: Bool, runInline: Bool, contractMode: String, earlyPruneRoots: Option (List String)): Result CoreProgram String = {
+    let (prog, _) = lowerToCoreInternal(inf, if (runEscape) EscFull else EscDisabled, runInline, false, parseContractMode(contractMode), false, None, earlyPruneRoots)?;
     Ok(prog)
 }
 
 pub def lowerToCoreForRepl(inf: InferOutput, replCtx: MonoReplCtx): Result CoreProgram String = {
-    let (prog, _) = lowerToCoreInternal(inf, EscDisabled, false, false, ContractErase, false, Some(replCtx))?;
+    let (prog, _) = lowerToCoreInternal(inf, EscDisabled, false, false, ContractErase, false, Some(replCtx), None)?;
     Ok(prog)
 }
 
@@ -1088,13 +1098,11 @@ def lowerToCorePreOpt(inf: InferOutput, parsedContractMode: ContractMode, replCt
     }
 }
 
-def lowerToCoreInternal(inf: InferOutput, escapeMode: EscapeAnalysisMode, runInline: Bool, compactOpt: Bool, parsedContractMode: ContractMode, checkConcOnly: Bool, replCtxOpt: Option MonoReplCtx): Result (CoreProgram, Option ParamEscapeSeed) String = {
+def lowerToCoreInternal(inf: InferOutput, escapeMode: EscapeAnalysisMode, runInline: Bool, compactOpt: Bool, parsedContractMode: ContractMode, checkConcOnly: Bool, replCtxOpt: Option MonoReplCtx, earlyPruneRootsOpt: Option (List String)): Result (CoreProgram, Option ParamEscapeSeed) String = {
     let useCpsForL3 = match escapeMode { EscDisabled -> true, _ -> false };
     let pre = lowerToCorePreOpt(inf, parsedContractMode, replCtxOpt, useCpsForL3)?;
     let ctx = pre.lpoCtx;
     let concreteFns = pre.lpoFns;
-    let concreteNames1 = pre.lpoNames;
-    let concreteGlobals1 = pre.lpoGlobals;
     let ctorMap = pre.lpoCtorMap;
     if (checkConcOnly) {
         Ok((CoreProgram {
@@ -1128,6 +1136,19 @@ def lowerToCoreInternal(inf: InferOutput, escapeMode: EscapeAnalysisMode, runInl
     } else {
                             let cExportList = pre.lpoCExports;
                             let ctorList = pre.lpoCtors;
+                            let externNamesSorted = sortUniqueStrings(@ctx.kExternNamesRev);
+                            let earlyLinkRootsOpt: Option (Map String Bool) = match earlyPruneRootsOpt {
+                                Some(earlyRoots) -> Some(buildNativeLinkRoots(earlyRoots, ctx.kExterns, externNamesSorted)),
+                                None -> None,
+                            };
+                            let (concreteNames1, concreteGlobals1) = match earlyLinkRootsOpt {
+                                Some(_) ->
+                                    pruneDeadOptimizedFnsAndGlobals(
+                                        concreteFns, pre.lpoNames, pre.lpoGlobals, ctx.kExterns,
+                                        cExportList, ctorList, ctx.kVerifiedFns, ctx.kLiftedFnSet, earlyLinkRootsOpt
+                                    ),
+                                None -> (pre.lpoNames, pre.lpoGlobals),
+                            };
                             let (concreteNames, concreteGlobals, coreCtfeFolded) =
                                 if (runInline && match parsedContractMode { ContractKeep -> false, _ -> true }) {
                                     let nextBinderId = cell 0;
@@ -1140,7 +1161,7 @@ def lowerToCoreInternal(inf: InferOutput, escapeMode: EscapeAnalysisMode, runInl
                                         concreteFns, ctx.kOrigFnNames, concreteNames1, g2, ctx.kExterns,
                                         cExportList, ctorList, inf.adtReg, ctorMap,
                                         ctx.kVerifiedFns, ctx.kLiftedFnSet, emptySkip, nextBinderId,
-                                        compactOpt, true
+                                        compactOpt, true, earlyLinkRootsOpt
                                     )
                                 } else (concreteNames1, concreteGlobals1, 0);
                             if (!runInline) {
@@ -1251,7 +1272,7 @@ def lowerToCoreInternal(inf: InferOutput, escapeMode: EscapeAnalysisMode, runInl
                                 coreFnNames: concreteNames,
                                 coreGlobals: concreteGlobals,
                                 coreExterns: ctx.kExterns,
-                                coreExternNames: sortUniqueStrings(@ctx.kExternNamesRev),
+                                coreExternNames: externNamesSorted,
                                 coreCExports: cExportList,
                                 coreCtors: ctorList,
                                 coreAdtReg: inf.adtReg,
@@ -1389,10 +1410,124 @@ pub def lowerToCoreForCheck(inf: InferOutput): Result Void String = {
     }
 }
 
+def scanDirtyIncrementalTerm(
+    tm: TaggedTerm,
+    bound: Map String Int,
+    dirtyFns: Map String FunDef,
+    savedConcreteFns: Map String FunDef,
+    savedExterns: Map String ExternDef,
+    topDefFns: Map String Bool,
+    allGlobals: Map String Bool,
+    savedGlobals: Map String Bool,
+    dirtyLive: Map String Bool,
+    wl: Cell (List String),
+    missingRef: Cell Bool
+): Void =
+    if (!@missingRef) {
+        let checkFn = (nm: String) ->
+            if (mapContains(dirtyFns, nm)) {
+                if (!mapContains(dirtyLive, nm)) {
+                    mapInsert(dirtyLive, nm, true);
+                    wl <- Cons(nm, @wl)
+                }
+            } else if (mapContains(savedConcreteFns, nm) || mapContains(savedExterns, nm)) {
+                ()
+            } else if (mapContains(topDefFns, nm) || mapContains(allGlobals, nm)) {
+                missingRef <- true
+            };
+        let pushBind = (nm: String) -> {
+            let prev = unwrapOr(mapGet(bound, nm), 0);
+            mapInsert(bound, nm, prev + 1)
+        };
+        let popBind = (nm: String) -> {
+            let prev = unwrapOr(mapGet(bound, nm), 0);
+            if (prev <= 1) { let _ = mapRemove(bound, nm); () }
+            else mapInsert(bound, nm, prev - 1)
+        };
+        let rec = (c: TaggedTerm) -> scanDirtyIncrementalTerm(
+            c, bound, dirtyFns, savedConcreteFns, savedExterns, topDefFns,
+            allGlobals, savedGlobals, dirtyLive, wl, missingRef
+        );
+        match tm.tnode {
+            TmApplyDir(vd, args) -> {
+                checkFn(vd.vname);
+                if (isCFnPtrTypedIntrinsic(vd.vname)) {
+                    match args {
+                        Cons(a0, _) -> match a0.tnode {
+                            TmLit(LitStr(targetFn)) -> checkFn(targetFn),
+                            _ -> (),
+                        },
+                        Nil -> (),
+                    }
+                };
+                forEach(args, rec)
+            },
+            TmMakeCls(vd, cls, cont) -> {
+                if (mapContains(dirtyFns, cls.clsEntry)) {
+                    if (!mapContains(dirtyLive, cls.clsEntry)) {
+                        mapInsert(dirtyLive, cls.clsEntry, true);
+                        wl <- Cons(cls.clsEntry, @wl)
+                    }
+                } else if (!mapContains(savedConcreteFns, cls.clsEntry)) {
+                    missingRef <- true
+                };
+                forEach(cls.clsFvs, fv ->
+                    if (!mapContains(bound, fv)) {
+                        if (mapContains(dirtyFns, fv)) {
+                            if (!mapContains(dirtyLive, fv)) {
+                                mapInsert(dirtyLive, fv, true);
+                                wl <- Cons(fv, @wl)
+                            }
+                        } else if (mapContains(allGlobals, fv)) {
+                            if (!mapContains(savedGlobals, fv)) missingRef <- true
+                        } else if (mapContains(topDefFns, fv) && !mapContains(savedConcreteFns, fv) && !mapContains(savedExterns, fv)) {
+                            missingRef <- true
+                        }
+                    }
+                );
+                pushBind(vd.vname);
+                rec(cont);
+                popBind(vd.vname)
+            },
+            TmGlobalVar(g) ->
+                if (!mapContains(savedGlobals, g)) missingRef <- true,
+            TmVar(v) ->
+                if (!mapContains(bound, v)) {
+                    if (mapContains(dirtyFns, v)) {
+                        if (!mapContains(dirtyLive, v)) {
+                            mapInsert(dirtyLive, v, true);
+                            wl <- Cons(v, @wl)
+                        }
+                    } else if (mapContains(allGlobals, v)) {
+                        if (!mapContains(savedGlobals, v)) missingRef <- true
+                    } else if (mapContains(topDefFns, v) && !mapContains(savedConcreteFns, v) && !mapContains(savedExterns, v)) {
+                        missingRef <- true
+                    }
+                },
+            TmLet(vd, v, b) -> {
+                rec(v);
+                pushBind(vd.vname);
+                rec(b);
+                popBind(vd.vname)
+            },
+            TmMatch(s, arms) -> {
+                rec(s);
+                forEach(arms, (a: CoreArm) -> {
+                    let pbs = patBoundNames(a.caPat, Nil);
+                    forEach(pbs, pushBind);
+                    forEach(a.caGuard, rec);
+                    rec(a.caBody);
+                    forEach(pbs, popBind)
+                })
+            },
+            _ -> eachChild(tm, rec),
+        }
+    }
+
 /// Incrementally lower ONLY the monomorphic in-bucket functions of `dirtyFids` for `--dev` (`-O0`)
 /// builds against pre-cached Core ABI signatures, verifying that every discovered monomorphization
-/// instantiation already exists in `savedConcreteFns` and running contract + conc + tailrec passes
-/// strictly on the dirty functions.
+/// instantiation and every referenced function/global already exists in the pruned snapshot and
+/// running contract + conc + tailrec passes strictly on the dirty functions.
 pub def lowerDirtyDefsToCoreIncremental(
     inf: InferOutput,
     dirtyFids: Map Int Bool,
@@ -1410,8 +1545,22 @@ pub def lowerDirtyDefsToCoreIncremental(
         )
     );
 
+    let savedGlobalValSet: Map String Bool = mapNew();
     let globalValSet: Map String Bool = mapNew();
-    forEach(savedGlobals, (g: GlobalValDef) -> mapInsert(globalValSet, g.gvName, true));
+    forEach(savedGlobals, (g: GlobalValDef) -> {
+        mapInsert(savedGlobalValSet, g.gvName, true);
+        mapInsert(globalValSet, g.gvName, true)
+    });
+    let topDefFnSet: Map String Bool = mapWithCapacity(listLen(inf.defs) + 32);
+    forEach(inf.defs, (d: Def) -> match d.item {
+        ItForm(f) -> match f.node {
+            ExAbs(_, _, _, _) -> mapInsert(topDefFnSet, d.ident, true),
+            _ ->
+                if (isPolyFnAliasForm(f)) mapInsert(topDefFnSet, d.ident, true)
+                else mapInsert(globalValSet, d.ident, true),
+        },
+        _ -> (),
+    });
 
     let dirtyIdentSet: Map String Bool = mapNew();
     forEach(inf.defs, (d: Def) -> match d.item {
@@ -1579,8 +1728,8 @@ pub def lowerDirtyDefsToCoreIncremental(
         None -> {
             let dirtyFns: Map String FunDef = mapNew();
             let dirtyNamesRev: Cell (List String) = cell Nil;
-            let missingSpec = cell false;
-            forEach(ctx.kAllFnNames, fnm -> if (!@missingSpec && !mapContains(skipPolyOut, fnm)) {
+            let missingSpecFns: Map String Bool = mapNew();
+            forEach(ctx.kAllFnNames, fnm -> if (!mapContains(skipPolyOut, fnm)) {
                 forEach(mapGet(ctx.kGlobalFns, fnm), (fd: FunDef) -> {
                     let cleanFd = FunDef {
                         fnName: fd.fnName,
@@ -1598,7 +1747,7 @@ pub def lowerDirtyDefsToCoreIncremental(
                     let rwBody = rewriteCallsInTermBound(ctx, cleanFd.fnBody, fnBound, disc);
                     forEach(@disc, (inst: Instantiation) ->
                         if (!mapContains(savedConcreteFns, inst.instMangled)) {
-                            missingSpec <- true
+                            mapInsert(missingSpecFns, fnm, true)
                         }
                     );
                     let finalFd = withFunBody(cleanFd, rwBody);
@@ -1607,8 +1756,7 @@ pub def lowerDirtyDefsToCoreIncremental(
                     dirtyNamesRev <- Cons(fnm, @dirtyNamesRev)
                 })
             });
-            if (@missingSpec) Err("sdrcgu:new_mono_spec")
-            else match @ctx.kErr {
+            match @ctx.kErr {
                 Some(e2) -> Err(e2),
                 None -> {
                     let dirtyNames0 = sortUniqueStrings(@dirtyNamesRev);
@@ -1625,7 +1773,45 @@ pub def lowerDirtyDefsToCoreIncremental(
                                 ContractCheck -> lowerTailRecInProgramFns(ctx, dirtyFns2, dirtyNames2, lookupKnownFn, savedExterns, true),
                                 ContractErase -> lowerTailRecInProgramFns(ctx, dirtyFns2, dirtyNames2, lookupKnownFn, savedExterns, false),
                             };
-                            Ok((dirtyFns2, dirtyNames2, ctx.kLiftedFnSet))
+                            let dirtyLive: Map String Bool = mapNew();
+                            let wl: Cell (List String) = cell Nil;
+                            let missingRef = cell false;
+                            forEach(dirtyNames2, fnm ->
+                                if (mapContains(savedConcreteFns, fnm) && !mapContains(dirtyLive, fnm)) {
+                                    mapInsert(dirtyLive, fnm, true);
+                                    wl <- Cons(fnm, @wl)
+                                }
+                            );
+                            while (!@missingRef && (match @wl { Nil -> false, _ -> true })) {
+                                match @wl {
+                                    Cons(cur, rest) -> {
+                                        wl <- rest;
+                                        if (mapContains(missingSpecFns, cur)) {
+                                            missingRef <- true
+                                        } else {
+                                            forEach(mapGet(dirtyFns2, cur), (fd: FunDef) -> {
+                                                let fnBound: Map String Int = mapNew();
+                                                forEach(fd.fnParams, (p: VarDecl) -> mapInsert(fnBound, p.vname, unwrapOr(mapGet(fnBound, p.vname), 0) + 1));
+                                                forEach(fd.fnFvs, (fv: VarDecl) -> mapInsert(fnBound, fv.vname, unwrapOr(mapGet(fnBound, fv.vname), 0) + 1));
+                                                scanDirtyIncrementalTerm(
+                                                    fd.fnBody, fnBound, dirtyFns2, savedConcreteFns, savedExterns,
+                                                    topDefFnSet, globalValSet, savedGlobalValSet,
+                                                    dirtyLive, wl, missingRef
+                                                )
+                                            })
+                                        }
+                                    },
+                                    Nil -> (),
+                                }
+                            };
+                            if (@missingRef) Err("sdrcgu:missing_pruned_ref")
+                            else {
+                                let liveDirtyNames = listFilter(dirtyNames2, fnm -> mapContains(dirtyLive, fnm));
+                                forEach(dirtyNames2, fnm ->
+                                    if (!mapContains(dirtyLive, fnm)) { let _ = mapRemove(dirtyFns2, fnm); () }
+                                );
+                                Ok((dirtyFns2, liveDirtyNames, ctx.kLiftedFnSet))
+                            }
                         },
                     }
                 },
