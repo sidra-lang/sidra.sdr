@@ -276,7 +276,7 @@ instance (NoScoped s) => Send (Actor s)
 - **SemVer boundary on `pub opaque data`**: Non-prelude `auto concept`s declared outside an opaque type's defining module do not inspect private fields unless an explicit `instance P T` is declared. Same-module `auto concept`s and prelude `Send`/`NoScoped` penetrate `pub opaque data`.
 
 ### 6.3 Generic Deriving (Zero-Keyword)
-Structural `Generic` representations (`Unit`, `Field`, `Ctor`, `Datatype`, `CStruct`, `Prod`, `Sum`, `Proxy`) are synthesized automatically by the compiler. Types can derive Concepts inline with a trailing `: Concept1, mod.Concept2` clause (after `{ ... }` or `(...)`) or via bodyless instances; derived instance constraints omit unused phantom type parameters and preserve kind-sound higher-kinded applications (`C (f a)` instead of ill-kinded `C f`):
+Structural `Generic` representations (`Unit`, `Field`, `Ctor`, `Datatype`, `CStruct`, `Prod`, `Sum`, `Proxy`) are synthesized automatically by the compiler. Types can derive Concepts inline with a trailing `: Concept1, mod.Concept2` clause (after `{ ... }` or `(...)`) or via bodyless instances; inline deriving generates `C p` only for `*`-kinded type parameters `p` referenced in the type's fields (skipping unused phantom parameters and non-`*` `KCap`/`KEff`/higher-kinded parameters; write an explicit `instance (C (f a)) => C (T f a)` for higher-kinded premises):
 ```sidra
 pub data User {
     name: String,

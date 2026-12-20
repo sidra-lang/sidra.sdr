@@ -68,23 +68,33 @@ instance (Tag a, Tag b) => Tag (Sum a b) {
 }
 instance Tag (Option (Int ->[m] Int)) { def tagStr(_) = "CFN" }
 instance Tag (Option (String -> Int / e)) { def tagStr(_) = "EFN" }
+instance Tag (Option (f Int -> Int)) { def tagStr(_) = "HFN" }
 EOF
 
 cat > "$TMP_DIR/derive_pkg/src/hktmod.sdr" << 'EOF'
+// Explicit bodyless instances supply higher-kinded premises `Eq (f Int)` / `Eq (HktBox f)`
 pub data HktBox f {
     inner: f Int,
-} : Eq
+}
+instance (Eq (f Int)) => Eq (HktBox f)
 
 pub data PassHkt f {
     wrapped: HktBox f,
-} : Eq
+}
+instance (Eq (HktBox f)) => Eq (PassHkt f)
+
+// Inline deriving on a type with a KArr (`* -> *`) param skips `f` and only adds `Tag a`
+pub data HktSkip f a {
+    val: a,
+    fnOpt: Option (f Int -> Int),
+} : mytag.Tag
 EOF
 
 cat > "$TMP_DIR/derive_pkg/src/main.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
 use mytag.tagStr
-use hktmod.{HktBox, PassHkt}
+use hktmod.{HktBox, PassHkt, HktSkip}
 
 // Non-Eq phantom marker type
 data NoEq { NoEq }
@@ -98,39 +108,22 @@ data PhantomOnly a {
     PhantomOnly,
 } : Eq
 
-// HKT type parameters get `Eq (f a)` instead of ill-kinded `Eq f`
+// Explicit bodyless instances handle higher-kinded premises `Eq (f a)` cleanly
 data Higher f a {
     boxVal: f a,
-} : Eq
+}
+instance (Eq (f a)) => Eq (Higher f a)
 
 data ListHkt f a {
     xs: List (f a),
-} : Eq
+}
+instance (Eq (f a)) => Eq (ListHkt f a)
 
-// Recursive & mutually-recursive HKT deriving (must not generate self-cycles)
 data Chain f a {
     End,
     Link(f a, Chain f a),
-} : Eq
-
-data Even f a {
-    EZero,
-    EStep(Odd f a),
-} : Eq
-
-data Odd f a {
-    OStep(f a, Even f a),
-} : Eq
-
-data Ping f a b {
-    PEnd,
-    PGo(f a, Pong f b a),
-} : Eq
-
-data Pong f x y {
-    QEnd,
-    QGo(f x, Ping f y x),
-} : Eq
+}
+instance (Eq (f a)) => Eq (Chain f a)
 
 // KCap / KEff parameters must not get ill-kinded `Tag m` / `Tag e` premises
 data CapCarrier m a {
@@ -162,6 +155,8 @@ def main(): Void = {
     let t2: Tagged NoEq Int = Tagged { val: 7 };
     let p1: PhantomOnly NoEq = PhantomOnly;
     let p2: PhantomOnly NoEq = PhantomOnly;
+    let hsk: HktSkip Option Int = HktSkip { val: 11, fnOpt: None };
+    let hskT = tagStr(hsk);
     let h1: Higher Option Int = Higher { boxVal: Some(3) };
     let h2: Higher Option Int = Higher { boxVal: Some(3) };
     let hp1: Higher PhantomOnly NoEq = Higher { boxVal: PhantomOnly };
@@ -174,13 +169,6 @@ def main(): Void = {
     let c2: Chain List Int = Link([1, 2], Link([3], End));
     let c3: Chain List Int = End;
     let chainOk = sameChain(c1, c2) && sameChain(c3, End) && !sameChain(c1, c3);
-    let e1: Even Option Int = EStep(OStep(Some(4), EZero));
-    let e2: Even Option Int = EStep(OStep(Some(4), EZero));
-    let e3: Even Option Int = EZero;
-    let mutRecOk = (e1 == e2) && !(e1 == e3);
-    let pg1: Ping Option Int String = PGo(Some(1), QGo(Some("hi"), PEnd));
-    let pg2: Ping Option Int String = PGo(Some(1), QGo(Some("hi"), PEnd));
-    let permOk = (pg1 == pg2) && !(pg1 == PEnd);
     let capFn: Int ->[Send] Int = (n) -> n;
     let effFn: String -> Int / {} = (_) -> 1;
     let capVal = CapCarrier { cVal: 1, cFn: Some(capFn) };
@@ -192,9 +180,9 @@ def main(): Void = {
     let ab = PairAB { a: 1, b: "x" } == PairAB { a: 1, b: "x" };
     let ba = PairBA { b: "x", a: 1 } == PairBA { b: "x", a: 1 };
     let ok = (t1 == t2) && (p1 == p2) && (h1 == h2) && (hp1 == hp2)
-        && (lh1 == lh2) && (ph1 == ph2) && chainOk && mutRecOk && permOk
+        && (lh1 == lh2) && (ph1 == ph2) && chainOk
         && (rq == rq) && (tq == tq) && ab && ba;
-    printLn((if (ok) "ok" else "bad") + "|" + tagStr(rq) + "|" + tagStr(tq) + "|" + capT + "|" + effT)
+    printLn((if (ok) "ok" else "bad") + "|" + tagStr(rq) + "|" + tagStr(tq) + "|" + capT + "|" + effT + "|" + hskT)
 }
 EOF
 
@@ -203,7 +191,7 @@ ABS_SIDRA="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
 ABS_RT="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 (cd "$TMP_DIR/derive_pkg" && SIDRA_JOBS=1 "$ABS_SIDRA" check --no-cache >/dev/null)
 (cd "$TMP_DIR/derive_pkg" && "$ABS_SIDRA" build --runtime "$ABS_RT" -o "$TMP_DIR/derive_bin$EXE_EXT")
-assert_eq "ml_cleanup_derive_native" "ok|I+S|I|I+CFN|S+EFN" "$("$TMP_DIR/derive_bin$EXE_EXT")"
+assert_eq "ml_cleanup_derive_native" "ok|I+S|I|I+CFN|S+EFN|I+HFN" "$("$TMP_DIR/derive_bin$EXE_EXT")"
 
 # Verify real incremental `.sdri` cache hit (`check=sdri_hit dirty_mods=1`) with `AttrDerived` stubs
 mkdir -p "$TMP_DIR/sdri_pkg/src" "$TMP_DIR/sdri_cache"
@@ -213,21 +201,21 @@ version = "0.1.0"
 entry = "src/main.sdr"
 EOF
 cat > "$TMP_DIR/sdri_pkg/src/hktmod.sdr" << 'EOF'
-pub data HktBox f {
-    inner: f Int,
+pub data Tagged tag a {
+    val: a,
 } : Eq
 
-pub data PassHkt f {
-    wrapped: HktBox f,
+pub data PhantomHkt f {
+    tag: Int,
 } : Eq
 
-pub def mkPass(n: Int): PassHkt Option = PassHkt { wrapped: HktBox { inner: Some(n) } }
+pub def mkTagged(n: Int): Tagged String Int = Tagged { val: n }
 EOF
 cat > "$TMP_DIR/sdri_pkg/src/main.sdr" << 'EOF'
-use hktmod.mkPass
+use hktmod.mkTagged
 
 def main(): Void = {
-    let _ = mkPass(7);
+    let _ = mkTagged(7);
     ()
 }
 EOF
@@ -243,32 +231,48 @@ if ! printf '%s' "$SDRI_WARM_OUT" | grep -Fq "check=sdri_hit dirty_mods=1"; then
 fi
 PASS=$((PASS + 1))
 
-# Negative: recursive / mutually-recursive HKT deriving still enforces missing external Eq (f a)
+# Astra R5 regression: HktBox with callback (implicit mode param) wrapped by inline-derived `Outer a : Eq`
+cat > "$TMP_DIR/hkt_cb_outer.sdr" << 'EOF'
+instance Eq (Int ->[m] Int) { def (==)(_, _) = true }
+data HktBox f { inner: f Int, cb: Option (Int -> Int) }
+instance (Eq (f Int)) => Eq (HktBox f)
+data HktBoxRev f { cb: Option (Int -> Int), inner: f Int }
+instance (Eq (f Int)) => Eq (HktBoxRev f)
+data Outer a { wrapped: HktBox (Result a) } : Eq
+data OuterRev a { wrapped: HktBoxRev (Result a) } : Eq
+def main(): Void = {
+    let x: Outer Int = Outer { wrapped: HktBox { inner: Ok(1), cb: None } };
+    let y: Outer Int = Outer { wrapped: HktBox { inner: Ok(2), cb: None } };
+    let rx: OuterRev Int = OuterRev { wrapped: HktBoxRev { cb: None, inner: Ok(1) } };
+    let ry: OuterRev Int = OuterRev { wrapped: HktBoxRev { cb: None, inner: Ok(2) } };
+    printLn(if ((x == x) && !(x == y) && (rx == rx) && !(rx == ry)) "hkt_cb_ok" else "hkt_cb_bad")
+}
+EOF
+SIDRA_JOBS=1 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/hkt_cb_outer_j1$EXE_EXT" "$TMP_DIR/hkt_cb_outer.sdr"
+assert_eq "ml_cleanup_hkt_cb_outer_j1" "hkt_cb_ok" "$("$TMP_DIR/hkt_cb_outer_j1$EXE_EXT")"
+SIDRA_JOBS=4 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/hkt_cb_outer_j4$EXE_EXT" "$TMP_DIR/hkt_cb_outer.sdr"
+assert_eq "ml_cleanup_hkt_cb_outer_j4" "hkt_cb_ok" "$("$TMP_DIR/hkt_cb_outer_j4$EXE_EXT")"
+
+cat > "$TMP_DIR/neg_hkt_cb_outer_noeq.sdr" << 'EOF'
+data NoEq { NoEq }
+instance Eq (Int ->[m] Int) { def (==)(_, _) = true }
+data HktBox f { inner: f Int, cb: Option (Int -> Int) }
+instance (Eq (f Int)) => Eq (HktBox f)
+data Outer a { wrapped: HktBox (Result a) } : Eq
+def bad(x: Outer NoEq, y: Outer NoEq): Bool = x == y
+def main(): Void = ()
+EOF
+expect_check_err "neg_hkt_cb_outer_noeq" "$TMP_DIR/neg_hkt_cb_outer_noeq.sdr" "No instance of 'Eq'"
+
+# Negative: explicit HKT instance still enforces missing external Eq (f a)
 cat > "$TMP_DIR/neg_rec_hkt_missing_eq.sdr" << 'EOF'
 data NoEq { NoEq }
-data Chain f a { End, Link(f a, Chain f a) } : Eq
+data Chain f a { End, Link(f a, Chain f a) }
+instance (Eq (f a)) => Eq (Chain f a)
 def bad(x: Chain Option NoEq, y: Chain Option NoEq): Bool = x == y
 def main(): Void = ()
 EOF
 expect_check_err "neg_rec_hkt_missing_eq" "$TMP_DIR/neg_rec_hkt_missing_eq.sdr" "No instance of 'Eq'"
-
-cat > "$TMP_DIR/neg_mut_rec_hkt_missing_eq.sdr" << 'EOF'
-data NoEq { NoEq }
-data Even f a { EZero, EStep(Odd f a) } : Eq
-data Odd f a { OStep(f a, Even f a) } : Eq
-def bad(x: Even Option NoEq, y: Even Option NoEq): Bool = x == y
-def main(): Void = ()
-EOF
-expect_check_err "neg_mut_rec_hkt_missing_eq" "$TMP_DIR/neg_mut_rec_hkt_missing_eq.sdr" "No instance of 'Eq'"
-
-cat > "$TMP_DIR/neg_perm_hkt_missing_eq.sdr" << 'EOF'
-data NoEq { NoEq }
-data Ping f a b { PEnd, PGo(f a, Pong f b a) } : Eq
-data Pong f x y { QEnd, QGo(f x, Ping f y x) } : Eq
-def bad(x: Ping Option Int NoEq, y: Ping Option Int NoEq): Bool = x == y
-def main(): Void = ()
-EOF
-expect_check_err "neg_perm_hkt_missing_eq" "$TMP_DIR/neg_perm_hkt_missing_eq.sdr" "No instance of 'Eq'"
 
 # 10-parameter cyclic rotation (must converge via visited set without truncating `j`)
 # plus 10-ADT reverse-declaration-order mutual recursion ring
@@ -338,29 +342,8 @@ def main(): Void = ()
 EOF
 expect_check_err "neg_rev_ring10_noeq" "$TMP_DIR/neg_rev_ring10_noeq.sdr" "No instance of 'Eq'"
 
-# Non-regular polymorphic recursion exceeds safety budget and fails closed with diagnostic
-cat > "$TMP_DIR/neg_nonreg_nest.sdr" << 'EOF'
-data Nest a {
-    NStop,
-    NItem(a),
-    NWrap(Nest (List a)),
-} : Eq
-def main(): Void = ()
-EOF
-expect_check_err "neg_nonreg_nest_budget" "$TMP_DIR/neg_nonreg_nest.sdr" "recursive deriving expansion limit exceeded"
-
-cat > "$TMP_DIR/neg_nonreg_hkt_nest.sdr" << 'EOF'
-data NestHkt f a {
-    NHStop,
-    NHItem(f a),
-    NHWrap(NestHkt f (Option a)),
-} : Eq
-def main(): Void = ()
-EOF
-expect_check_err "neg_nonreg_hkt_nest_budget" "$TMP_DIR/neg_nonreg_hkt_nest.sdr" "recursive deriving expansion limit exceeded"
-
-# Exponential growth inside TyArr effect row must hit size/depth budget BEFORE typesEqual regardless of ctor order
-cat > "$TMP_DIR/neg_nonreg_eff_row_same_first.sdr" << 'EOF'
+# Zero-recursion KStar deriving rejects un-Eq effect-row recursion fast in both constructor orders (no hang)
+cat > "$TMP_DIR/grow_eff_same_first.sdr" << 'EOF'
 effect Flow x { def get(): x }
 data Grow a {
     End,
@@ -369,9 +352,9 @@ data Grow a {
 } : Eq
 def main(): Void = ()
 EOF
-expect_check_err "neg_nonreg_eff_row_same_first" "$TMP_DIR/neg_nonreg_eff_row_same_first.sdr" "recursive deriving expansion limit exceeded"
+expect_check_err "grow_eff_same_first" "$TMP_DIR/grow_eff_same_first.sdr" "Unsatisfied constraint 'Eq'"
 
-cat > "$TMP_DIR/neg_nonreg_eff_row_more_first.sdr" << 'EOF'
+cat > "$TMP_DIR/grow_eff_more_first.sdr" << 'EOF'
 effect Flow x { def get(): x }
 data Grow a {
     End,
@@ -380,7 +363,7 @@ data Grow a {
 } : Eq
 def main(): Void = ()
 EOF
-expect_check_err "neg_nonreg_eff_row_more_first" "$TMP_DIR/neg_nonreg_eff_row_more_first.sdr" "recursive deriving expansion limit exceeded"
+expect_check_err "grow_eff_more_first" "$TMP_DIR/grow_eff_more_first.sdr" "Unsatisfied constraint 'Eq'"
 
 cat > "$TMP_DIR/neg_kcap_keff_missing_tag.sdr" << 'EOF'
 use std.generic.{Unit, Prod, Sum, InL, InR, Field, Ctor}
