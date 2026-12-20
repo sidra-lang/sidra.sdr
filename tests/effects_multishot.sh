@@ -632,29 +632,143 @@ cat > "$TMP_DIR/t10b_ifonce_fiber.sdr" << 'EOF'
 use std.str.intToStr
 effect Ask { def ask(): Int }
 def main(): Void = printLn(intToStr(match Ask.ask() + 10 {
-    effect Ask.ask() -> if (true) resume(1) else resume(2),
+    effect Ask.ask() -> if (true) 1 + resume(1) else 2 + resume(2),
 }))
 EOF
-run_all_modes "t10b_ifonce_fiber" "$TMP_DIR/t10b_ifonce_fiber.sdr" "11"
+run_all_modes "t10b_ifonce_fiber" "$TMP_DIR/t10b_ifonce_fiber.sdr" "12"
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -e "$TMP_DIR/t10b_ifonce_fiber.sdr" -o "$TMP_DIR/t10b_ifonce.ll"
 if grep -Eq "^define .*eff_cps" "$TMP_DIR/t10b_ifonce.ll"; then
     echo "FAIL [t10b_ifonce_fiber_ir]: expected mutually exclusive if-resume to remain Native Fiber with zero eff_cps" >&2
     exit 1
 fi
+if ! grep -Eq "call [^@]*@sdr_eff_run\(" "$TMP_DIR/t10b_ifonce.ll"; then
+    echo "FAIL [t10b_ifonce_fiber_ir]: expected non-tail mutually exclusive if-resume to call @sdr_eff_run" >&2
+    exit 1
+fi
 echo "PASS [t10b_ifonce_fiber_ir]"
 PASS=$((PASS + 1))
 
-# 11. Multi-module cross-file `.sdri` cache & SIDRA_JOBS=1 vs 4 check
-mkdir -p "$TMP_DIR/mm_proj/src"
-cat > "$TMP_DIR/mm_proj/sidra.toml" << 'EOF'
+# 10c. R2 Regression: false guard after 0-shot / 1-shot / multi-shot resume falling back to AcL2 abort arm
+cat > "$TMP_DIR/t10c_guard_fallback_abort.sdr" << 'EOF'
+use std.str.intToStr
+effect Ask { def ask(): Int }
+
+def runDoubleAbort(): Int = match Ask.ask() + 10 {
+    effect Ask.ask() if (resume(1) + resume(2) == 0) -> 0,
+    effect Ask.ask() -> 42,
+}
+
+def runDoubleUnused(): Int = match Ask.ask() + 10 {
+    effect Ask.ask() if (resume(1) + resume(2) == 0) -> 0,
+    effect Ask.ask(), _k -> 42,
+}
+
+def runSeqAbort(): Int = match Ask.ask() + 10 {
+    effect Ask.ask() if (resume(1) == 0) -> 0,
+    effect Ask.ask() if (resume(2) == 0) -> 1,
+    effect Ask.ask() -> 42,
+}
+
+def runSeqUnused(): Int = match Ask.ask() + 10 {
+    effect Ask.ask() if (resume(1) == 0) -> 0,
+    effect Ask.ask() if (resume(2) == 0) -> 1,
+    effect Ask.ask(), _k -> 42,
+}
+
+def runZeroShotDefer(): String = {
+    let log = cell "";
+    let r = match {
+        defer log <- @log + "A";
+        let x = Ask.ask();
+        defer log <- @log + intToStr(x);
+        x + 10
+    } {
+        effect Ask.ask(), multi k if (false) -> 0,
+        effect Ask.ask() -> 42,
+    };
+    intToStr(r) + "|" + @log
+}
+
+def runOneShotDefer(): String = {
+    let log = cell "";
+    let r = match {
+        defer log <- @log + "A";
+        let x = Ask.ask();
+        defer log <- @log + intToStr(x);
+        x + 10
+    } {
+        effect Ask.ask(), k if (resumeWith(k, 1) == 0) -> 0,
+        effect Ask.ask() -> 42,
+    };
+    intToStr(r) + "|" + @log
+}
+
+def runMultiShotDefer(): String = {
+    let log = cell "";
+    let r = match {
+        defer log <- @log + "A";
+        let x = Ask.ask();
+        defer log <- @log + intToStr(x);
+        x + 10
+    } {
+        effect Ask.ask(), multi k if (resumeWith(k, 1) + resumeWith(k, 2) == 0) -> 0,
+        effect Ask.ask() -> 42,
+    };
+    intToStr(r) + "|" + @log
+}
+
+def runMultiShotDeferCtrl(): String = {
+    let log = cell "";
+    let r = match {
+        defer log <- @log + "A";
+        let x = Ask.ask();
+        defer log <- @log + intToStr(x);
+        x + 10
+    } {
+        effect Ask.ask(), multi k if (resumeWith(k, 1) + resumeWith(k, 2) == 0) -> 0,
+        effect Ask.ask(), _k -> 42,
+    };
+    intToStr(r) + "|" + @log
+}
+
+def main(): Void = printLn(
+    intToStr(runDoubleAbort()) + "," + intToStr(runDoubleUnused()) + ","
+    + intToStr(runSeqAbort()) + "," + intToStr(runSeqUnused()) + ";"
+    + runZeroShotDefer() + ";" + runOneShotDefer() + ";"
+    + runMultiShotDefer() + ";" + runMultiShotDeferCtrl()
+)
+EOF
+run_all_modes "t10c_guard_fallback_abort" "$TMP_DIR/t10c_guard_fallback_abort.sdr" "42,42,42,42;42|A;42|1A;42|1A2A;42|1A2A"
+
+# 11. Multi-module cross-file `.sdri` partial cache reuse (one-shot <-> multi toggle) & SIDRA_JOBS=1 vs 4
+for jobs in 1 4; do
+    MM_DIR="$TMP_DIR/mm_proj_j${jobs}"
+    MM_CACHE="$TMP_DIR/mm_cache_j${jobs}"
+    mkdir -p "$MM_DIR/src" "$MM_CACHE"
+    cat > "$MM_DIR/sidra.toml" << 'EOF'
 name = "mm_proj"
 version = "0.1.0"
 entry = "src/main.sdr"
 EOF
-cat > "$TMP_DIR/mm_proj/src/helper.sdr" << 'EOF'
+    cat > "$MM_DIR/src/helper.sdr" << 'EOF'
+pub def once(f: Int -> Int): Int = f(1)
 pub def twice(f: Int -> Int): Int = f(1) + f(2)
 EOF
-cat > "$TMP_DIR/mm_proj/src/main.sdr" << 'EOF'
+    cat > "$MM_DIR/src/main.sdr" << 'EOF'
+use helper.once
+use std.str.intToStr
+effect Ask { def ask(): Int }
+def main(): Void = {
+    let a = match Ask.ask() + 10 { effect Ask.ask(), k -> once(x -> resumeWith(k, x)) };
+    printLn(intToStr(a))
+}
+EOF
+    out_miss=$(cd "$MM_DIR" && SIDRA_CACHE_DIR="$MM_CACHE" SIDRA_JOBS=$jobs SIDRA_CACHE_STATS=1 "$ABS_SIDRA_BIN" check 2>&1)
+    echo "$out_miss" | grep -q "check=miss" || { echo "FAIL [t11_j${jobs}_miss]: $out_miss" >&2; exit 1; }
+    (cd "$MM_DIR" && SIDRA_CACHE_DIR="$MM_CACHE" SIDRA_JOBS=$jobs "$ABS_SIDRA_BIN" build --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/mm_one_j${jobs}$EXE_EXT")
+    assert_eq "t11_j${jobs}_oneshot" "11" "$("$TMP_DIR/mm_one_j${jobs}$EXE_EXT")"
+
+    cat > "$MM_DIR/src/main.sdr" << 'EOF'
 use helper.twice
 use std.str.intToStr
 effect Ask { def ask(): Int }
@@ -664,7 +778,24 @@ def main(): Void = {
     printLn(intToStr(a) + "|" + intToStr(b))
 }
 EOF
-(cd "$TMP_DIR/mm_proj" && SIDRA_JOBS=1 "$ABS_SIDRA_BIN" check >/dev/null && SIDRA_JOBS=4 "$ABS_SIDRA_BIN" check >/dev/null && "$ABS_SIDRA_BIN" build --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/mm_bin$EXE_EXT")
-assert_eq "t11_multimodule_cache" "23|23" "$("$TMP_DIR/mm_bin$EXE_EXT")"
+    out_sdri1=$(cd "$MM_DIR" && SIDRA_CACHE_DIR="$MM_CACHE" SIDRA_JOBS=$jobs SIDRA_CACHE_STATS=1 "$ABS_SIDRA_BIN" check 2>&1)
+    echo "$out_sdri1" | grep -q "check=sdri_hit" || { echo "FAIL [t11_j${jobs}_sdri_multi]: $out_sdri1" >&2; exit 1; }
+    (cd "$MM_DIR" && SIDRA_CACHE_DIR="$MM_CACHE" SIDRA_JOBS=$jobs "$ABS_SIDRA_BIN" build --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/mm_multi_j${jobs}$EXE_EXT")
+    assert_eq "t11_j${jobs}_multi" "23|23" "$("$TMP_DIR/mm_multi_j${jobs}$EXE_EXT")"
+
+    cat > "$MM_DIR/src/main.sdr" << 'EOF'
+use helper.once
+use std.str.intToStr
+effect Ask { def ask(): Int }
+def main(): Void = {
+    let a = match Ask.ask() + 10 { effect Ask.ask(), k -> once(x -> resumeWith(k, x)) };
+    printLn(intToStr(a))
+}
+EOF
+    out_sdri2=$(cd "$MM_DIR" && SIDRA_CACHE_DIR="$MM_CACHE" SIDRA_JOBS=$jobs SIDRA_CACHE_STATS=1 "$ABS_SIDRA_BIN" check 2>&1)
+    echo "$out_sdri2" | grep -q "check=sdri_hit" || { echo "FAIL [t11_j${jobs}_sdri_back]: $out_sdri2" >&2; exit 1; }
+    echo "PASS [t11_j${jobs}_sdri_toggle]"
+    PASS=$((PASS + 1))
+done
 
 echo "All $PASS effects_multishot tests passed!"
