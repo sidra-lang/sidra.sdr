@@ -7,10 +7,12 @@ use std.option.{Option, Some, None}
 use std.list.{listRev, listLen}
 use std.map.{Map, mapNew, mapGet, mapInsert}
 use std.bytes.{Bytes, bytesWithCap, bytesPushByte, bytesPushStr, bytesToString}
+use std.str.strSplitChar
+use fast_hash.fastHash128PairHex
 use ast.{
     Span, emptySpan,
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, freshSlotName,
-    ConstraintSpec,
+    ConstraintSpec, FunDep, FieldDecl,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     Lit, LitInt, LitInt32, LitInt64, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
@@ -142,23 +144,23 @@ pub def putType(w: CacheWriter, ty: Type): Void = match ty {
     TyVar(v) -> { putTag(w, 1); putSym(w, v) },
     TyFresh(slot) -> { putTag(w, 1); putSym(w, freshSlotName(slot)) },
     TyCon(c) -> { putTag(w, 2); putSym(w, c) },
-    TyArr(m, eff, ps, r) -> { putTag(w, 3); putType(w, m); putType(w, eff); putList(w, ps, p -> putType(w, p)); putType(w, r) },
-    TyTuple(es) -> { putTag(w, 4); putList(w, es, e -> putType(w, e)) },
+    TyArr(m, eff, ps, r) -> { putTag(w, 3); putType(w, m); putType(w, eff); putBin(w, ps); putType(w, r) },
+    TyTuple(es) -> { putTag(w, 4); putBin(w, es) },
     TyComp(b, a) -> { putTag(w, 5); putType(w, b); putType(w, a) },
 }
 
 pub def putConstraint(w: CacheWriter, c: ConstraintSpec): Void = {
     putSym(w, c.conceptName);
-    putList(w, c.typeArgs, t -> putType(w, t))
+    putBin(w, c.typeArgs)
 }
 
 pub def putScheme(w: CacheWriter, scm: Scheme): Void = match scm {
     ScmMono(t) -> { putTag(w, 0); putType(w, t) },
-    ScmPoly(vs, t) -> { putTag(w, 1); putList(w, vs, v -> putSym(w, v)); putType(w, t) },
+    ScmPoly(vs, t) -> { putTag(w, 1); putBin(w, vs); putType(w, t) },
     ScmPolyConstrained(vs, cs, t) -> {
         putTag(w, 2);
-        putList(w, vs, v -> putSym(w, v));
-        putList(w, cs, c -> putConstraint(w, c));
+        putBin(w, vs);
+        putBin(w, cs);
         putType(w, t)
     },
     ScmSlot -> putTag(w, 3),
@@ -442,10 +444,10 @@ pub def getType(r: CacheReader): Type =
             else if (tag == 3) {
                 let m = getType(r);
                 let eff = getType(r);
-                let ps = getList(r, () -> getType(r));
+                let ps = getBin(r);
                 let ret = getType(r);
                 TyArr(m, eff, ps, ret)
-            } else if (tag == 4) TyTuple(getList(r, () -> getType(r)))
+            } else if (tag == 4) TyTuple(getBin(r))
             else if (tag == 5) {
                 let b = getType(r);
                 let a = getType(r);
@@ -455,33 +457,20 @@ pub def getType(r: CacheReader): Type =
         res
     }
 
-pub def getConstraint(r: CacheReader): ConstraintSpec = {
-    let cn = getSym(r);
-    let ts = getList(r, () -> getType(r));
-    ConstraintSpec { conceptName: cn, typeArgs: ts }
-}
+pub def getConstraint(r: CacheReader): ConstraintSpec =
+    ConstraintSpec { conceptName: getSym(r), typeArgs: getBin(r) }
 
 pub def getScheme(r: CacheReader): Scheme = {
     let tag = getByte(r);
     if (tag == 0) ScmMono(getType(r))
-    else if (tag == 1) {
-        let vs = getList(r, () -> getSym(r));
-        let t = getType(r);
-        ScmPoly(vs, t)
-    } else if (tag == 2) {
-        let vs = getList(r, () -> getSym(r));
-        let cs = getList(r, () -> getConstraint(r));
-        let t = getType(r);
-        ScmPolyConstrained(vs, cs, t)
-    } else if (tag == 3) ScmSlot
+    else if (tag == 1) ScmPoly(getBin(r), getType(r))
+    else if (tag == 2) ScmPolyConstrained(getBin(r), getBin(r), getType(r))
+    else if (tag == 3) ScmSlot
     else { r.crOk <- false; ScmSlot }
 }
 
-pub def getVarDecl(r: CacheReader): VarDecl = {
-    let nm = getSym(r);
-    let scm = getScheme(r);
-    VarDecl { vname: nm, vscm: scm }
-}
+pub def getVarDecl(r: CacheReader): VarDecl =
+    VarDecl { vname: getSym(r), vscm: getScheme(r) }
 
 pub def getLit(r: CacheReader): Lit = {
     let tag = getByte(r);
@@ -545,4 +534,146 @@ pub def getPattern(r: CacheReader, withSpan: Bool): Pattern =
             } else { r.crOk <- false; PatWild };
         leaveDepth(r);
         res
+    }
+
+// ============================================================================
+// Typed Streaming Codec Combinators (`BinCodec`) & Pooled Snapshot Framing
+// ============================================================================
+
+/// Zero-allocation streaming binary codec over `CacheWriter` / `CacheReader`.
+/// Integer fields keep explicit `putUvarint`/`putI64` calls to avoid wire-format ambiguity.
+pub concept BinCodec a {
+    def putBin(w: CacheWriter, x: a): Void,
+    def getBin(r: CacheReader): a,
+}
+
+instance BinCodec Bool {
+    def putBin(w, x) = putBool(w, x)
+    def getBin(r) = getBool(r)
+}
+
+instance BinCodec String {
+    def putBin(w, x) = putSym(w, x)
+    def getBin(r) = getSym(r)
+}
+
+instance BinCodec Span {
+    def putBin(w, x) = putSpan(w, x)
+    def getBin(r) = getSpan(r)
+}
+
+instance BinCodec Type {
+    def putBin(w, x) = putType(w, x)
+    def getBin(r) = getType(r)
+}
+
+instance BinCodec ConstraintSpec {
+    def putBin(w, x) = putConstraint(w, x)
+    def getBin(r) = getConstraint(r)
+}
+
+instance BinCodec Scheme {
+    def putBin(w, x) = putScheme(w, x)
+    def getBin(r) = getScheme(r)
+}
+
+instance BinCodec VarDecl {
+    def putBin(w, x) = putVarDecl(w, x)
+    def getBin(r) = getVarDecl(r)
+}
+
+instance BinCodec Lit {
+    def putBin(w, x) = putLit(w, x)
+    def getBin(r) = getLit(r)
+}
+
+instance BinCodec FieldDecl {
+    def putBin(w, fd) = { putBin(w, fd.fname); putType(w, fd.fty) }
+    def getBin(r) = FieldDecl { fname: getBin(r), fty: getType(r) }
+}
+
+instance BinCodec FunDep {
+    def putBin(w, fd) = { putBin(w, fd.fdLhs); putBin(w, fd.fdRhs) }
+    def getBin(r) = FunDep { fdLhs: getBin(r), fdRhs: getBin(r) }
+}
+
+instance (BinCodec a) => BinCodec (Option a) {
+    def putBin(w, o) = putOpt(w, o, x -> putBin(w, x))
+    def getBin(r) = getOpt(r, () -> getBin(r))
+}
+
+instance (BinCodec a) => BinCodec (List a) {
+    def putBin(w, xs) = putList(w, xs, x -> putBin(w, x))
+    def getBin(r) = getList(r, () -> getBin(r))
+}
+
+instance (BinCodec a, BinCodec b) => BinCodec (a, b) {
+    def putBin(w, (a, b)) = { putBin(w, a); putBin(w, b) }
+    def getBin(r) = { let a = getBin(r); let b = getBin(r); (a, b) }
+}
+
+instance (BinCodec a, BinCodec b, BinCodec c) => BinCodec (a, b, c) {
+    def putBin(w, (a, b, c)) = { putBin(w, a); putBin(w, b); putBin(w, c) }
+    def getBin(r) = { let a = getBin(r); let b = getBin(r); let c = getBin(r); (a, b, c) }
+}
+
+instance (BinCodec a, BinCodec b, BinCodec c, BinCodec d, BinCodec e) => BinCodec (a, b, c, d, e) {
+    def putBin(w, (a, b, c, d, e)) = {
+        putBin(w, a); putBin(w, b); putBin(w, c); putBin(w, d); putBin(w, e)
+    }
+    def getBin(r) = {
+        let a = getBin(r); let b = getBin(r); let c = getBin(r);
+        let d = getBin(r); let e = getBin(r);
+        (a, b, c, d, e)
+    }
+}
+
+instance (BinCodec a, BinCodec b, BinCodec c, BinCodec d, BinCodec e, BinCodec f) => BinCodec (a, b, c, d, e, f) {
+    def putBin(w, (a, b, c, d, e, f)) = {
+        putBin(w, a); putBin(w, b); putBin(w, c);
+        putBin(w, d); putBin(w, e); putBin(w, f)
+    }
+    def getBin(r) = {
+        let a = getBin(r); let b = getBin(r); let c = getBin(r);
+        let d = getBin(r); let e = getBin(r); let f = getBin(r);
+        (a, b, c, d, e, f)
+    }
+}
+
+pub def poolFramedHash(magic: String, key: String, payload: String): String =
+    fastHash128PairHex(magic + "\t" + key + "\n", payload)
+
+pub def encodePoolFramed(magic: String, key: String, poolCap: Int, writeBody: CacheWriter -> Void): Option String = {
+    let w = newCacheWriter();
+    writeBody(w);
+    if (!@w.cwOk) None
+    else {
+        let payload = cwFinishStrPoolPayload(w, poolCap);
+        let pHash = poolFramedHash(magic, key, payload);
+        Some("#" + magic + "\t" + key + "\t" + pHash + "\n" + payload)
+    }
+}
+
+pub def decodePoolFramed(
+    raw: String,
+    magic: String,
+    expectedKey: String,
+    budget: Int,
+    readBody: CacheReader -> Option a
+): Option a =
+    match splitCacheHeaderAndBody(raw) {
+        None -> None,
+        Some((hdr, payload)) -> match strSplitChar(hdr, '\t') {
+            Cons(tag, Cons(keyGot, Cons(hashGot, Nil)))
+                if (tag == "#" + magic && keyGot == expectedKey && strLen(hashGot) == 32
+                    && poolFramedHash(magic, keyGot, payload) == hashGot) ->
+                match openCachePoolReader(payload, budget) {
+                    None -> None,
+                    Some(r) -> match readBody(r) {
+                        Some(v) if (@r.crOk && @r.crPos == r.crLen) -> Some(v),
+                        _ -> None,
+                    },
+                },
+            _ -> None,
+        },
     }
