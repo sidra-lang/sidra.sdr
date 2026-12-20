@@ -19,6 +19,29 @@ assert_check_err() {
 }
 
 if _lt_want_part 1; then
+# Single-argument auto obligations must keep the general formatter's grouping and chain order.
+cat > "$TMP_DIR/unary_chain.sdr" << 'EOF'
+use ast.{TyCon, TyComp, TyArr, TyVoid, TyTuple, tyEffEmpty}
+use infer.concepts.auto.{AcStr, AcObl, autoChainToStrings}
+use infer.concepts.residual.formatConceptObligation
+use std.str.strJoin
+
+def main(): Void = {
+    let a = TyCon("Int");
+    let b = TyComp(TyCon("List"), a);
+    let f = TyArr(TyVoid, tyEffEmpty(), [a], b);
+    let t = TyTuple([b, f]);
+    let chain = [AcStr("origin"), AcObl("Pod", a), AcObl("pkg.Pod", b), AcObl("Send", f), AcObl("Send", t)];
+    let expected = ["origin", formatConceptObligation("Pod", [a]),
+        formatConceptObligation("pkg.Pod", [b]), formatConceptObligation("Send", [f]),
+        formatConceptObligation("Send", [t])];
+    printLn(if (strJoin(autoChainToStrings(chain), "|") == strJoin(expected, "|")) "ok" else "changed")
+}
+EOF
+"$SIDRA_BIN" build --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/unary_chain$EXE_EXT" "$TMP_DIR/unary_chain.sdr"
+assert_eq "unary_chain" "ok" "$("$TMP_DIR/unary_chain$EXE_EXT")"
+
+
 # ============================================================================
 # 1. Core positive E2E (compile + run native):
 #    Strong -> weak flow across if/match/List/Option/Result/Tuple/ImmArray/Task,
