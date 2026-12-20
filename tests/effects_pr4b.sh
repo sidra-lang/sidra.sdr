@@ -2238,6 +2238,7 @@ use std.str.intToStr
 effect Susp { def susp(): Void }
 effect Reader { def ask(): Int }
 effect ReaderInd { def askInd(): Int }
+effect PureReader { def askPure(): Int }
 
 data BoxFn a {
     BoxFn { unbox: a },
@@ -2252,7 +2253,7 @@ def invokeWidened(xs: List (Option (BoxFn (() -> Int / {Susp, Reader})))): Int /
         _ -> 0,
     }
 
-def invokePureReader(xs: List (Option (BoxFn (() -> Int / Reader)))): Int / Reader =
+def invokePureReader(xs: List (Option (BoxFn (() -> Int / PureReader)))): Int / PureReader =
     match xs {
         Cons(Some(BoxFn { unbox: f }), _) -> f(),
         _ -> 0,
@@ -2305,10 +2306,10 @@ def makeIndirectSuspender(saved: Cell (Option (Resume Void Int ReaderInd))): Lis
 // Negative `$ev$heap$` control: pure L1 closure threaded through identical param -> BoxFn -> Option -> List pipeline
 pub def pureL1ViaContainers(seed: Int): Int = {
     let base = cell seed;
-    let leaf: () -> Int / Reader = () -> Reader.ask() + 10;
+    let leaf: () -> Int / PureReader = () -> PureReader.askPure() + 10;
     let xs = wrapThroughContainers(leaf);
     match invokePureReader(xs) {
-        effect Reader.ask() -> { base <- @base + 2; resume(@base) },
+        effect PureReader.askPure() -> { base <- @base + 2; resume(@base) },
     }
 }
 
@@ -2339,19 +2340,155 @@ run_all_5_modes "t06f_ho_container_widen" "$TMP_DIR/t06f_ho_container_widen.sdr"
 assert_eq "t06f_ho_container_widen_gc_stress" "36:57:32" "$(SIDRA_GC_STRESS=1 "$TMP_DIR/t06f_ho_o2$EXE_EXT")"
 
 "$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e "$TMP_DIR/t06f_ho_container_widen.sdr" -o "$TMP_DIR/t06f_ho_o2.ll"
-"$PYTHON" - "$TMP_DIR/t06f_ho_o2.ll" << 'PYEOF'
+"$ABS_SIDRA_BIN" build --no-project --no-cache --target js -O0 "$TMP_DIR/t06f_ho_container_widen.sdr" -o "$TMP_DIR/t06f_ho_js_o0.mjs"
+"$PYTHON" - "$TMP_DIR/t06f_ho_o2.ll" "$TMP_DIR/t06f_ho_js_o0.mjs" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
+js = open(sys.argv[2], encoding="utf-8").read()
 for fn in ["captureViaContainers", "captureIndirectViaContainers"]:
     m_pos = re.search(rf"define internal [^\n]*@__sdr_fn_{fn}\([^\n]*\n(.*?\n)\}}", ir, re.S)
     assert m_pos, f"missing {fn} in IR"
     assert "alloca { ptr," not in m_pos.group(1), f"{fn} stack-allocated escaping Reader closure:\n{m_pos.group(1)}"
     assert "@__sdr_tlab_alloc_masked" in m_pos.group(1), f"expected $ev$heap$ allocation in {fn}:\n{m_pos.group(1)}"
+    m_js = re.search(rf"function \$f_{fn}\([^)]*\)\s*\{{(.*?)\n\}}", js, re.S)
+    assert m_js and "$ev_$heap_$" in m_js.group(1) and "$ev_$h_$" not in m_js.group(1), f"expected $ev$heap$ prefix in {fn} JS:\n{m_js.group(0) if m_js else 'MISSING'}"
 m_neg = re.search(r"define internal [^\n]*@__sdr_fn_pureL1ViaContainers\([^\n]*\n(.*?\n)\}", ir, re.S)
 assert m_neg, "missing pureL1ViaContainers in IR"
 assert "@__sdr_tlab_alloc_masked" not in m_neg.group(1), f"unexpected $ev$heap$ allocation in pureL1ViaContainers:\n{m_neg.group(1)}"
+m_neg_js = re.search(r"function \$f_pureL1ViaContainers\([^)]*\)\s*\{(.*?)\n\}", js, re.S)
+assert m_neg_js and "$ev_$h_$" in m_neg_js.group(1) and "$ev_$heap_$" not in m_neg_js.group(1), f"expected $ev$h$ prefix in pureL1ViaContainers JS:\n{m_neg_js.group(0) if m_neg_js else 'MISSING'}"
 PYEOF
 echo "PASS [t06f_ho_container_widen_ir]"
+PASS=$((PASS + 1))
+
+# R3 P1 regression: indirect callback returning `Runner {}` widened via container to `Runner Tick`
+# must still match `l3ClsSigs` and emit `$ev$heap$` on `captureIndirectKeffWidened`, while pure L1
+# `pureL1KeffViaContainers` stays `$ev$h$` with zero heap allocation.
+cat > "$TMP_DIR/t06f_ho_keff_widen.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+
+effect Susp { def susp(): Void }
+effect Tick { def tick(): Int }
+effect ReaderInd { def askInd(): Int }
+effect PureReader { def askPure(): Int }
+
+data Runner e {
+    Runner { tag: Int, run: () -> Int / e },
+}
+
+data BoxFn a {
+    BoxFn { unbox: a },
+}
+
+def invokeKeffWidened(xs: List (BoxFn (Int -> Runner Tick / ReaderInd))): Int / ReaderInd =
+    match xs {
+        Cons(BoxFn { unbox: f }, _) -> match f(4) { Runner { tag: t, run: _ } -> t },
+        Nil -> 0,
+    }
+
+def invokePureKeff(xs: List (BoxFn (Int -> Runner Tick / PureReader))): Int / PureReader =
+    match xs {
+        Cons(BoxFn { unbox: f }, _) -> match f(10) { Runner { tag: t, run: _ } -> t },
+        Nil -> 0,
+    }
+
+pub def captureIndirectKeffWidened(xs: List (BoxFn (Int -> Runner Tick / ReaderInd)), seed: Int): Int = {
+    let base = cell seed;
+    match invokeKeffWidened(xs) {
+        effect ReaderInd.askInd() -> { base <- @base + 3; resume(@base) },
+    }
+}
+
+def makeKeffSuspender(saved: Cell (Option (Resume Void (Runner {}) ReaderInd))): List (BoxFn (Int -> Runner {} / ReaderInd)) = {
+    let cb: Int -> Runner {} / ReaderInd = (n: Int) -> match {
+        Susp.susp();
+        let v = ReaderInd.askInd() + n;
+        Runner { tag: v, run: () -> v }
+    } {
+        v -> v,
+        effect Susp.susp(), k -> { saved <- Some(k); Runner { tag: 0, run: () -> 0 } },
+    };
+    Cons(BoxFn { unbox: cb }, Nil)
+}
+
+def invokePureKeffDirect(xs: List (BoxFn (Int -> Runner {} / PureReader))): Int / PureReader =
+    match xs {
+        Cons(BoxFn { unbox: f }, _) -> match f(10) { Runner { tag: t, run: _ } -> t },
+        Nil -> 0,
+    }
+
+pub def pureL1KeffViaContainers(seed: Int): Int = {
+    let base = cell seed;
+    let cb: Int -> Runner {} / PureReader = (n: Int) -> {
+        let v = PureReader.askPure() + n;
+        Runner { tag: v, run: () -> v }
+    };
+    let ys: List (BoxFn (Int -> Runner {} / PureReader)) = Cons(BoxFn { unbox: cb }, Nil);
+    let wide: List (BoxFn (Int -> Runner Tick / PureReader)) = ys;
+    match invokePureKeff(wide) {
+        effect PureReader.askPure() -> { base <- @base + 2; resume(@base) },
+    }
+}
+
+pub def pureL1KeffDirect(seed: Int): Int = {
+    let base = cell seed;
+    let cb: Int -> Runner {} / PureReader = (n: Int) -> {
+        let v = PureReader.askPure() + n;
+        Runner { tag: v, run: () -> v }
+    };
+    let ys: List (BoxFn (Int -> Runner {} / PureReader)) = Cons(BoxFn { unbox: cb }, Nil);
+    match invokePureKeffDirect(ys) {
+        effect PureReader.askPure() -> { base <- @base + 2; resume(@base) },
+    }
+}
+
+def main(): Void = {
+    let saved: Cell (Option (Resume Void (Runner {}) ReaderInd)) = cell None;
+    let ys: List (BoxFn (Int -> Runner {} / ReaderInd)) = makeKeffSuspender(saved);
+    let wide: List (BoxFn (Int -> Runner Tick / ReaderInd)) = ys;
+    let _ = captureIndirectKeffWidened(wide, 50);
+    let esc = match @saved {
+        Some(k) -> match resume(k, ()) {
+            effect ReaderInd.askInd() -> resume(999),
+            Runner { tag: t, run: _ } -> t,
+        },
+        None -> -1,
+    };
+    let pureW = pureL1KeffViaContainers(20);
+    let pureD = pureL1KeffDirect(20);
+    printLn(intToStr(esc) + ":" + intToStr(pureW) + ":" + intToStr(pureD))
+}
+EOF
+EXPECTED_T06F_KEFF="57:32:32"
+assert_eq "t06f_ho_keff_widen_eval" "$EXPECTED_T06F_KEFF" "$("$ABS_SIDRA_BIN" eval --no-project --no-cache - < "$TMP_DIR/t06f_ho_keff_widen.sdr")"
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$TMP_DIR/t06f_ho_keff_widen.sdr" -o "$TMP_DIR/t06f_keff_o2$EXE_EXT"
+assert_eq "t06f_ho_keff_widen_o2" "$EXPECTED_T06F_KEFF" "$(SIDRA_GC_STRESS=1 "$TMP_DIR/t06f_keff_o2$EXE_EXT")"
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" --dev "$TMP_DIR/t06f_ho_keff_widen.sdr" -o "$TMP_DIR/t06f_keff_dev$EXE_EXT"
+assert_eq "t06f_ho_keff_widen_dev" "$EXPECTED_T06F_KEFF" "$("$TMP_DIR/t06f_keff_dev$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$ABS_SIDRA_BIN" build --no-project --no-cache --target js -O2 "$TMP_DIR/t06f_ho_keff_widen.sdr" -o "$TMP_DIR/t06f_keff_js_o2.mjs"
+    assert_eq "t06f_ho_keff_widen_js_o2" "$EXPECTED_T06F_KEFF" "$(node "$TMP_DIR/t06f_keff_js_o2.mjs")"
+    "$ABS_SIDRA_BIN" build --no-project --no-cache --target js -O0 "$TMP_DIR/t06f_ho_keff_widen.sdr" -o "$TMP_DIR/t06f_keff_js_o0.mjs"
+    assert_eq "t06f_ho_keff_widen_js_o0" "$EXPECTED_T06F_KEFF" "$(node "$TMP_DIR/t06f_keff_js_o0.mjs")"
+fi
+"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e "$TMP_DIR/t06f_ho_keff_widen.sdr" -o "$TMP_DIR/t06f_keff_o2.ll"
+"$ABS_SIDRA_BIN" build --no-project --no-cache --target js -O0 "$TMP_DIR/t06f_ho_keff_widen.sdr" -o "$TMP_DIR/t06f_keff_prefix_o0.mjs"
+"$PYTHON" - "$TMP_DIR/t06f_keff_o2.ll" "$TMP_DIR/t06f_keff_prefix_o0.mjs" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+js = open(sys.argv[2], encoding="utf-8").read()
+m_pos_js = re.search(r"function \$f_captureIndirectKeffWidened\([^)]*\)\s*\{(.*?)\n\}", js, re.S)
+assert m_pos_js and "$ev_$heap_$" in m_pos_js.group(1) and "$ev_$h_$" not in m_pos_js.group(1), f"expected $ev$heap$ prefix on KEff-widened captureIndirectKeffWidened:\n{m_pos_js.group(0) if m_pos_js else 'MISSING'}"
+m_pos_ir = re.search(r"define internal [^\n]*@__sdr_fn_captureIndirectKeffWidened\([^\n]*\n(.*?\n)\}", ir, re.S)
+assert m_pos_ir and "alloca { ptr," not in m_pos_ir.group(1) and "@__sdr_tlab_alloc_masked" in m_pos_ir.group(1), f"expected heap-allocated $ev$heap$ in captureIndirectKeffWidened IR:\n{m_pos_ir.group(0) if m_pos_ir else 'MISSING'}"
+for neg_fn in ["pureL1KeffViaContainers", "pureL1KeffDirect"]:
+    m_neg_js = re.search(rf"function \$f_{neg_fn}\([^)]*\)\s*\{{(.*?)\n\}}", js, re.S)
+    assert m_neg_js and "$ev_$h_$" in m_neg_js.group(1) and "$ev_$heap_$" not in m_neg_js.group(1), f"expected $ev$h$ prefix on {neg_fn}:\n{m_neg_js.group(0) if m_neg_js else 'MISSING'}"
+m_neg_ir = re.search(r"define internal [^\n]*@__sdr_fn_pureL1KeffDirect\([^\n]*\n(.*?\n)\}", ir, re.S)
+assert m_neg_ir and "@__sdr_tlab_alloc_masked" not in m_neg_ir.group(1), f"unexpected heap alloc in pureL1KeffDirect IR:\n{m_neg_ir.group(0) if m_neg_ir else 'MISSING'}"
+PYEOF
+echo "PASS [t06f_ho_keff_widen_prefix_and_ir]"
 PASS=$((PASS + 1))
 
 # True swapped declaration order + mutually recursive callbacks across L1 and L3 handlers
