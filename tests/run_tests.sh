@@ -317,7 +317,7 @@ cat > "$TMP_DIR/t8_bad_super.sdr" << 'EOF'
 concept Functor f {
     def fmap(g: a -> b, fa: f a): f b
 }
-concept Monad m : Functor m {
+concept (Functor m) => Monad m {
     def pure(x: a): m a
 }
 data Box a { MkBox(a) }
@@ -529,16 +529,16 @@ concept Functor f {
     def fmap(g: a -> b, fa: f a): f b
 }
 
-concept Applicative f : Functor f {
+concept (Functor f) => Applicative f {
     def pure(x: a): f a,
     def ap(ff: f (a -> b), fa: f a): f b
 }
 
-concept Monad m : Applicative m {
+concept (Applicative m) => Monad m {
     def (>>=)(ma: m a, k: a -> m b): m b
 }
 
-concept MonadState s m : Monad m | m -> s {
+concept (Monad m) => MonadState s m | m -> s {
     def get(): m s,
     def put(st: s): m Void
 }
@@ -2133,22 +2133,22 @@ instance (FieldList a, FieldList b) => FieldList (Prod a b) {
 }
 
 // Header-colon zero-keyword deriving + record-struct shorthand (no `Mk*`!)
-data Linear : Params, Eq, FieldList {
+data Linear {
     w: Int,
     b: Int,
-}
+} : Params, Eq, FieldList
 
-data MLP : Params, Eq {
+data MLP {
     l1: Linear,
     l2: Linear,
-}
+} : Params, Eq
 
 // Multi-constructor sum ADT deriving `Eq`!
-data Act : Eq {
+data Act {
     ReLU,
     GELU,
     SwiGLU(Int),
-}
+} : Eq
 
 // Polymorphic tuple/newtype shorthand + standalone bodyless `instance`!
 data Box a (a)
@@ -2247,10 +2247,10 @@ instance (KnownLabel l, Enc a) => Enc (CStruct l a) {
 }
 
 // Nested `extern data` C structs + single-field `extern data` (must NOT transparently unwrap)
-extern data CGPoint : Enc { x: Float, y: Float }
-extern data CGSize : Enc { w: Float, h: Float }
-extern data CGRect : Enc { origin: CGPoint, size: CGSize }
-extern data SingleNamed : Enc { v: Float }
+extern data CGPoint { x: Float, y: Float } : Enc
+extern data CGSize { w: Float, h: Float } : Enc
+extern data CGRect { origin: CGPoint, size: CGSize } : Enc
+extern data SingleNamed { v: Float } : Enc
 extern data SingleTuple(Float) : Enc
 
 // Non-extern transparent newtype & phantom newtype (must transparently unwrap)
@@ -2287,11 +2287,11 @@ instance (Schema a, Schema b) => Schema (Sum a b) {
     def schema(p) = schema(proxySumL(p)) + "|" + schema(proxySumR(p))
 }
 
-data Shape : Schema {
+data Shape {
     Circle(Float),
     Rect { w: Float, h: Float },
     Empty,
-}
+} : Schema
 
 // Userland function-type method signature encoding (zero compiler ObjC intrinsics)
 concept SigEnc f {
@@ -2319,7 +2319,7 @@ concept FirstClassLbl a { def fcLbl(p: Proxy a, ticks: Cell Int): String }
 instance (KnownLabel l) => FirstClassLbl (Datatype l a) {
     def fcLbl(p, ticks) = applyLbl(labelName, { ticks <- @ticks + 1; proxyDatatypeLabel(p) })
 }
-data Marker : FirstClassLbl { Marker }
+data Marker { Marker } : FirstClassLbl
 
 def main(): Void = {
     let pRect: Proxy CGRect = Proxy;
@@ -2349,7 +2349,7 @@ instance E Float { def e(_) = "d" }
 instance (E a) => E (Field l a) { def e(p) = e(proxyField(p)) }
 instance (E a, E b) => E (Prod a b) { def e(p) = e(proxyProdL(p)) + e(proxyProdR(p)) }
 instance (KnownLabel l, E a) => E (CStruct l a) { def e(p) = "{" + labelName(proxyCStructLabel(p)) + "=" + e(proxyCStruct(p)) + "}" }
-extern data Pt : E { x: Float, y: Float }
+extern data Pt { x: Float, y: Float } : E
 let p: Proxy Pt = Proxy;
 e(p)')"
 if command -v node >/dev/null 2>&1; then
@@ -2368,7 +2368,7 @@ instance COnly Float { def cEnc(_) = "d" }
 instance (COnly a) => COnly (Field l a) { def cEnc(p) = cEnc(proxyField(p)) }
 instance (COnly a, COnly b) => COnly (Prod a b) { def cEnc(p) = cEnc(proxyProdL(p)) + cEnc(proxyProdR(p)) }
 instance (KnownLabel l, COnly a) => COnly (CStruct l a) { def cEnc(p) = "{" + labelName(proxyCStructLabel(p)) + "=" + cEnc(proxyCStruct(p)) + "}" }
-data RegularRec : COnly { x: Float, y: Float }
+data RegularRec { x: Float, y: Float } : COnly
 def main(): Void = ()
 EOF
 if "$SIDRA_BIN" check "$TMP_DIR/t30b_cstruct_reject_data.sdr" >/dev/null 2>&1; then
@@ -2484,7 +2484,7 @@ pub concept Desc a { def desc(p: Proxy a): String }
 instance Desc Int { def desc(_) = "Int" }
 instance (KnownLabel l, Desc a) => Desc (Field l a) { def desc(p) = labelName(proxyFieldLabel(p)) + ":" + desc(proxyField(p)) }
 instance (KnownLabel l, Desc a) => Desc (Datatype l a) { def desc(p) = labelName(proxyDatatypeLabel(p)) + "(" + desc(proxyDatatype(p)) + ")" }
-pub instance Desc SecretOk
+instance Desc SecretOk
 def main(): Void = {
     let p: Proxy SecretOk = Proxy;
     printLn(desc(p))
@@ -2774,7 +2774,7 @@ assert_eq "generic_proxy_cycle_ok" "Berry|Int|Int|Leaf|eq" "$("$TMP_DIR/t30b_cyc
 cat > "$TMP_DIR/t30b_nested_self.sdr" << 'EOF'
 use std.generic.Proxy
 concept Bad a { def describe(p: Proxy a, xs: List a): String }
-data Item : Bad { x: Int }
+data Item { x: Int } : Bad
 def main(): Void = ()
 EOF
 if "$SIDRA_BIN" check "$TMP_DIR/t30b_nested_self.sdr" >/dev/null 2>"$TMP_DIR/t30b_nested_self.err"; then
@@ -3544,8 +3544,8 @@ extern "c_apply_rect_cb" def cApplyRectCb(cb: Ptr, r: CGRect, bonus: Int): Float
 extern "c_check_exports" def cCheckExports(): Int
 extern ptr def callRectSumPtr(fnPtr: Ptr, r: CGRect): Float
 
-// Verify `@` remains an ordinary infix operator without newline ambiguity
-def (@)(a: Int, b: Int): Int = a * 10 + b
+// Verify multi-char `@@` custom infix operator works (single `@` is reserved for prefix cell deref)
+def (@@)(a: Int, b: Int): Int = a * 10 + b
 
 def gCtorLog: Cell Int = cellNew(0)
 def gCtorChan: Chan String = chanNew(8)
@@ -3594,7 +3594,7 @@ def main(): Void = {
     let m = cMakeMixed(7, 3.0);
     let mSum = m.a + floatToInt(m.b);
     let expOk = cCheckExports();
-    let atOp = 3 @ 7;
+    let atOp = 3 @@ 7;
     let sdrCallMul = defaultNameMul(3, 4);
     let dlOk = match dlOpenSelf() {
         Some(h) -> match dlSym(h, "strlen") {
@@ -3900,11 +3900,11 @@ use std.hash.hash
 use std.str.{i64ToStr, parseInt64}
 use std.bits.popCount64
 
-def addUnified(a: Int64, b: Int): Int = a + b + 5i64
+def addUnified(a: Int64, b: Int): Int = a + b + 5
 
 def main(): Void = {
     let x: Int64 = 10;
-    let y: Int = addUnified(x, 20i64);
+    let y: Int = addUnified(x, 20);
     let _ = (i64ToStr(intToI64(y)), parseInt64("42"), bitAnd64(i64ToInt(x), 7), popCount64(x));
     let hLo = hash(1);
     let hHi = hash(1 + (1 << 40));
@@ -3924,7 +3924,7 @@ cat > "$TMP_DIR/t34b_i64_not_i32.sdr" << 'EOF'
 def main(): Void = { let _x: Int32 = 10i64; () }
 EOF
 if "$SIDRA_BIN" check "$TMP_DIR/t34b_i64_not_i32.sdr" >/dev/null 2>&1; then
-    echo "FAIL [i64_not_i32]: 10i64 must not coerce to Int32" >&2
+    echo "FAIL [i64_not_i32]: retired 10i64 suffix must be rejected" >&2
     exit 1
 fi
 
@@ -3937,16 +3937,16 @@ pub type Identity a = a
 pub concept Check a {
     def passes(x: a): Bool
 }
-pub instance Check Int64 {
-    def passes(x) = x == 10i64
+instance Check Int64 {
+    def passes(x) = x == 10
 }
-pub def isTen(x: Int64): Bool = x == 10i64
+pub def isTen(x: Int64): Bool = x == 10
 pub def keep(v: Identity Int64): Identity Int64 = v
 EOF
 cat > "$SHADOW_I64_DIR/main.sdr" << 'EOF'
 use library.{isTen, keep, passes}
 type Int = Bool
-def main(): Void = printLn(if (isTen(keep(10i64)) && passes(10i64)) "pass" else "fail")
+def main(): Void = printLn(if (isTen(keep(10)) && passes(10)) "pass" else "fail")
 EOF
 "$SIDRA_BIN" --src-root "$SHADOW_I64_DIR" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t34b_int_shadow$EXE_EXT" "$SHADOW_I64_DIR/main.sdr"
 assert_eq "int64_not_captured_by_user_type_int" "pass" "$("$TMP_DIR/t34b_int_shadow$EXE_EXT")"
@@ -3963,14 +3963,14 @@ cat > "$SHADOW_I64_DIR/library_bad_inst.sdr" << 'EOF'
 pub concept CheckBad a {
     def passesBad(x: a): Bool
 }
-pub instance CheckBad Int64 {
+instance CheckBad Int64 {
     def passesBad(x) = if (x) true else false
 }
 EOF
 cat > "$SHADOW_I64_DIR/main_bad_inst.sdr" << 'EOF'
 use library_bad_inst.passesBad
 type Int = Bool
-def main(): Void = { let _ = passesBad(10i64); () }
+def main(): Void = { let _ = passesBad(10); () }
 EOF
 if "$SIDRA_BIN" check --src-root "$SHADOW_I64_DIR" "$SHADOW_I64_DIR/main_bad_inst.sdr" >/dev/null 2>&1; then
     echo "FAIL [int64_instance_method_reject_bool]: expected instance CheckBad Int64 with if (x) to fail when entry defines type Int = Bool" >&2
@@ -5848,10 +5848,10 @@ use std.generic.*
 /* Multi-line
    block comment */
 /// Record with deriving
-pub data User:Eq,Ord{
+pub data User{
 name:String,
   age:Int,
-}
+}:Eq,Ord
 
 pub data Wrapper a(a)
 pub data Pipe(Int):Eq
@@ -5864,11 +5864,11 @@ Empty,
 
 pub type PairInt=(Int,Int)
 
-pub concept Combinable a:Eq a{
+pub concept (Eq a)=>Combinable a{
 def (<+>)(x:a,y:a):a
 }
 
-pub instance Combinable Int{
+instance Combinable Int{
 def (<+>)(x,y)=x+y
 }
 
@@ -5954,10 +5954,11 @@ required_main = [
     "/// Module-level doc comment",
     "use std.option.{Option, Some, None}",
     "/* Multi-line\n   block comment */",
-    "pub data User : Eq, Ord {",
+    "pub data User {",
+    "} : Eq, Ord",
     "pub data Wrapper a (a)",
     "pub data Pipe(Int) : Eq",
-    "pub concept Combinable a : Eq a {",
+    "pub concept (Eq a) => Combinable a {",
     "    def (<+>)(x: a, y: a): a",
     "    xs: List (Int, String),",
     "): Result Int String = {",
@@ -6020,7 +6021,7 @@ else 0
 def unaryChains(x: Int, b: Bool): (Int, Int, Bool, Int, Bool) =
 (~ -x, - -x, ! !b, ~-x, !!b)
 
-def constrainedRet: forall a. (Eq a) => a -> Option (List a) = (x) -> Some([x])
+def (Eq a) => constrainedRet(x: a): Option (List a) = Some([x])
 
 def inc(x: Int): Int = x + 1
 
@@ -6082,7 +6083,7 @@ required = [
     "pub type MultiAlias =\n    List (Int, String)\n",
     "    if (flag)\n        -2147483648\n    else 0\n",
     "    (~ -x, - -x, ! !b, ~-x, !!b)\n",
-    "def constrainedRet: forall a. (Eq a) => a -> Option (List a) = (x) -> Some([x])",
+    "def (Eq a) => constrainedRet(x: a): Option (List a) = Some([x])",
     "    f: Int -> Option (List Int),\n",
     "def singleDefLambda(x: Int): Int = ((v: Int) -> inc(v))(x)",
     "def crossLineRet(x: Int):\n    Option (List Int) = Some([x])\n",
@@ -11098,7 +11099,7 @@ def runDiscardedBatch(n: Int): Int = {
 
 def main(): Void = {
     diagReset();
-    let dsrc = "data Box a : Eq { Box(a) }";
+    let dsrc = "data Box a { Box(a) } : Eq";
     let pendRes = match tokenizeInFile(dsrc, 0) {
         Err(e) -> e,
         Ok(dts) -> {
@@ -11913,7 +11914,7 @@ use std.str.{intToStr, i64ToStr}
 use std.codec
 use std.result.{Ok, Err}
 
-def keepNonScoped: forall a. (NoScoped a) => a -> a = (x) -> x
+def (NoScoped a) => keepNonScoped(x: a): a = x
 
 verified def existsArrowOk(n: Int): Bool
     requires n >= 0
@@ -11969,7 +11970,7 @@ fi
 cat > "$TMP_DIR/t_pr1_unknown_method.sdr" << 'EOF'
 data Box(Int)
 instance Eq Box {
-    def eq(a: Box, b: Box): Bool = match (a, b) { (Box(x), Box(y)) -> x == y }
+    def (==)(a: Box, b: Box): Bool = match (a, b) { (Box(x), Box(y)) -> x == y }
     def bogus(a: Box): Bool = true
 }
 def main(): Void = ()
@@ -12296,10 +12297,10 @@ fi
 cat > "$TMP_DIR/t_wave0_syntax.sdr" << 'EOF'
 use std.str.*
 
-data Pair : Eq, Ord {
+data Pair {
     a: Int,
     b: Int,
-}
+} : Eq, Ord
 
 def apply(f: Int -> Int, x: Int): Int = f(x)
 
@@ -12536,7 +12537,7 @@ use std.map.{Map, mapNew, mapInsert, mapGet}
 use std.hash.Hash
 
 pub concept (Eq a) => MyOrd a {
-    myLt: (a, a) -> Bool
+    def myLt(x: a, y: a): Bool
 }
 
 instance MyOrd Int {
@@ -12640,7 +12641,7 @@ fi
 PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/t_astra_fwd_conflict.sdr" << 'EOF'
-concept Flag a { flag: a -> Bool }
+concept Flag a { def flag(x: a): Bool }
 keep: forall a. a -> a
 def (Flag a) => keep(x: a): a = x
 def main(): Void = ()
@@ -12665,7 +12666,7 @@ cat > "$TMP_DIR/t_astra_cell_fn_and_at.sdr" << 'EOF'
 use std.str.intToStr
 use sys.io.readLine
 
-def (@)(a: Int, b: Int): Int = a * 10 + b
+def (@@)(a: Int, b: Int): Int = a * 10 + b
 
 def main(): Void = {
     let r = cell(3);
@@ -12674,21 +12675,21 @@ def main(): Void = {
     let g = forall -> forall + 2;
     let in = 7;
     let lineLen = match readLine() { Some(s) -> strLen(s), None -> -1 };
-    printLn(intToStr(@r) + "|" + intToStr(@c) + "|" + intToStr(1 @ 2) + "|" + intToStr(f(9)) + "|" + intToStr(g(in)) + "|" + intToStr(lineLen))
+    printLn(intToStr(@r) + "|" + intToStr(@c) + "|" + intToStr(1 @@ 2) + "|" + intToStr(f(9)) + "|" + intToStr(g(in)) + "|" + intToStr(lineLen))
 }
 EOF
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_astra_cell_fn_and_at$EXE_EXT" "$TMP_DIR/t_astra_cell_fn_and_at.sdr"
 assert_eq "astra_cell_call_crlf_exists_at" "3|5|12|10|9|1" "$(printf 'A\r\n' | "$TMP_DIR/t_astra_cell_fn_and_at$EXE_EXT")"
 
 FMT_AT="$("$SIDRA_BIN" fmt --stdout "$TMP_DIR/t_astra_cell_fn_and_at.sdr")"
-if ! printf '%s' "$FMT_AT" | grep -q '1 @ 2'; then
-    echo "FAIL [astra_fmt_infix_at]: expected infix '1 @ 2' to keep spaces in sidra fmt, got: $FMT_AT" >&2
+if ! printf '%s' "$FMT_AT" | grep -q '1 @@ 2'; then
+    echo "FAIL [astra_fmt_infix_at]: expected infix '1 @@ 2' to keep spaces in sidra fmt, got: $FMT_AT" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/t_astra_doc_comp.sdr" << 'EOF'
-pub concept Tag a { tag: a -> Int }
+pub concept Tag a { def tag(x: a): Int }
 pub def (Tag (List a)) => taggedLen(xs: List a): Int = tag(xs)
 EOF
 DOC_COMP="$("$SIDRA_BIN" doc "$TMP_DIR/t_astra_doc_comp.sdr")"
@@ -12898,7 +12899,7 @@ cat > "$TMP_DIR/t_concept_defaults.sdr" << 'EOF'
 use std.str.{intToStr}
 
 pub concept Greet a {
-    greet: a -> String,
+    def greet(x: a): String,
     def greetLoud(x: a): String = greet(x) + "!",
     def greetTwice(x: a): String = greetLoud(x) + " " + greetLoud(x)
 }
@@ -12907,16 +12908,16 @@ data Person { name: String }
 data Robot { id: Int }
 data Box a (a)
 
-pub instance Greet Person {
+instance Greet Person {
     def greet(p) = "hi " + p.name
 }
 
-pub instance Greet Robot {
+instance Greet Robot {
     def greet(r) = "unit-" + intToStr(r.id)
     def greetLoud(r) = "BEEP " + greet(r)
 }
 
-pub instance (Greet a) => Greet (Box a) {
+instance (Greet a) => Greet (Box a) {
     def greet(b) = match b { Box(x) -> "[" + greet(x) + "]" }
 }
 
@@ -12924,7 +12925,7 @@ pub concept Label a {
     def label(_: a): String = "default-label"
 }
 
-pub instance Label Int {}
+instance Label Int {}
 
 def main(): Void = {
     let p = Person { name: "ada" };
@@ -12954,7 +12955,7 @@ assert_eq "concept_defaults_fmt_idempotent" "$FMT_DEF1" "$FMT_DEF2"
 
 # Instance overlap / coherence checks
 cat > "$TMP_DIR/t_overlap_dup.sdr" << 'EOF'
-concept Tag a { tag: a -> Int }
+concept Tag a { def tag(x: a): Int }
 instance Tag Int { def tag(x) = x }
 instance Tag Int { def tag(x) = x + 1 }
 def main(): Void = ()
@@ -12968,7 +12969,7 @@ PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/t_overlap_poly.sdr" << 'EOF'
 data Box a (a)
-concept Wrap a { unwrapVal: a -> Int }
+concept Wrap a { def unwrapVal(x: a): Int }
 instance Wrap (Box a) { def unwrapVal(_) = 1 }
 instance Wrap (Box Int) { def unwrapVal(b) = match b { Box(x) -> x } }
 def main(): Void = ()
@@ -12981,7 +12982,7 @@ fi
 PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/t_overlap_builtin.sdr" << 'EOF'
-instance Eq Int { def eq(a, b) = false }
+instance Eq Int { def (==)(a, b) = false }
 def main(): Void = ()
 EOF
 OVERLAP_BI_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t_overlap_builtin.sdr" 2>&1 || true)"
@@ -13128,16 +13129,16 @@ def retSmallF32(): Float32 = 2.5
 
 def matchI64(n: Int64): String = match n {
     0 -> "zero",
-    10_000_000_000i64 -> "tenB",
-    -9223372036854775808i64 -> "min64",
+    10_000_000_000 -> "tenB",
+    -9223372036854775808 -> "min64",
     _ -> "other",
 }
 
 def main(): Void = {
-    let a = 100i64;
-    let b = 10_000_000_000i64;
-    let c = -9223372036854775808i64;
-    let h = 0xFFFF_FFFF_FFFFi64;
+    let a = 100;
+    let b = 10_000_000_000;
+    let c = -9223372036854775808;
+    let h = 0xFFFF_FFFF_FFFF;
     let x: Int64 = 5;
     let big: Int64 = 10_000_000_000;
     let f1 = 1.5f32;
@@ -13162,8 +13163,8 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 FMT_TYPED_LITS="$("$SIDRA_BIN" fmt --stdout "$TMP_DIR/t_typed_lits.sdr")"
-if ! printf '%s' "$FMT_TYPED_LITS" | grep -q '10_000_000_000i64' || ! printf '%s' "$FMT_TYPED_LITS" | grep -q '0xFFFF_FFFF_FFFFi64' || ! printf '%s' "$FMT_TYPED_LITS" | grep -q '1.5f32'; then
-    echo "FAIL [typed_lits_fmt]: expected suffixes preserved by sidra fmt, got: $FMT_TYPED_LITS" >&2
+if ! printf '%s' "$FMT_TYPED_LITS" | grep -q '10_000_000_000' || ! printf '%s' "$FMT_TYPED_LITS" | grep -q '0xFFFF_FFFF_FFFF' || ! printf '%s' "$FMT_TYPED_LITS" | grep -q '1.5f32'; then
+    echo "FAIL [typed_lits_fmt]: expected typed literals preserved by sidra fmt, got: $FMT_TYPED_LITS" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -13171,8 +13172,8 @@ PASS=$((PASS + 1))
 if command -v z3 >/dev/null 2>&1; then
     cat > "$TMP_DIR/t_typed_lits_verify.sdr" << 'EOF'
 pub verified def incBig(x: Int64): Int64
-    requires x >= 0i64 && x < 10_000_000_000i64
-    ensures r -> r == x + 1i64 && r > 0i64
+    requires x >= 0 && x < 10_000_000_000
+    ensures r -> r == x + 1 && r > 0
 = x + 1
 
 def main(): Void = ()
@@ -13195,9 +13196,9 @@ version = "0.1.0"
 entry = "src/main_ok.sdr"
 EOF
 cat > "$OPAQUE_DIR/src/secret.sdr" << 'EOF'
-pub opaque data Secret : Eq {
+pub opaque data Secret {
     value: Int,
-}
+} : Eq
 
 pub opaque data UserId(Int)
 
@@ -13821,7 +13822,7 @@ def main(): Void = {
     let lEmpty: List Int = [];
     let lNested: List (Option (Int, String)) = [Some((1, "a")), None, Some((2, "b"))];
     let f32v: Float32 = 1.5f32;
-    let i64v: Int64 = 10_000_000_000i64;
+    let i64v: Int64 = 10_000_000_000;
 
     printLn(
         show(-42) + "|" + show(i64v) + "|" + show(3.5) + "|" + show(f32v) + "|"
@@ -14041,21 +14042,21 @@ def matchI32(x: Int32): Int = match x {
 
 def main(): Void = {
     let a: Int64 = 0xffffffff;
-    let b: Int64 = 0xffffffffi64;
+    let b: Int64 = 0xffffffff;
     let c: Int64 = 0x80000000;
     let d: Int64 = 0x7fffffff;
     let e: Int = 0xffffffff;
     let f: Int = 0x80000000;
     let bx = mkBox();
-    let ov = match mkOpt() { Some(v) -> v, None -> 0i64 };
+    let ov = match mkOpt() { Some(v) -> v, None -> 0 };
     printLn(
         i64ToStr(a) + "|" + i64ToStr(b) + "|" + i64ToStr(c) + "|" + i64ToStr(d)
         + "|" + intToStr(e) + "|" + intToStr(f)
-        + "|" + intToStr(matchI64(0x7fffffffi64)) + intToStr(matchI64(0x80000000i64))
-        + intToStr(matchI64(0xffffffffi64)) + intToStr(matchI64(4000000000i64))
+        + "|" + intToStr(matchI64(0x7fffffff)) + intToStr(matchI64(0x80000000))
+        + intToStr(matchI64(0xffffffff)) + intToStr(matchI64(4000000000))
         + "|" + intToStr(matchI32(2147483647i32)) + intToStr(matchI32(-2147483648i32)) + intToStr(matchI32(-1i32))
-        + "|" + (if (ltI64(2i64)) "T" else "F")
-        + "|" + i64ToStr(addI64(41i64))
+        + "|" + (if (ltI64(2)) "T" else "F")
+        + "|" + i64ToStr(addI64(41))
         + "|" + i64ToStr(bx.value)
         + "|" + i64ToStr(ov)
     )
@@ -14143,7 +14144,7 @@ assert_eq "w1b_alias_order_try" "42" "$("$TMP_DIR/w1b_alias_order_try$EXE_EXT")"
 # (4) FunDep coherence check rejects conflicting instances
 cat > "$TMP_DIR/w1b_fundep_conflict.sdr" << 'EOF'
 concept Pick a b | a -> b {
-    pick: a -> b
+    def pick(x: a): b
 }
 instance Pick Int String {
     def pick(x: Int): String = "hi"
@@ -14223,7 +14224,7 @@ pub concept Score a {
     def scorePair(p: (a, Int)): Int = match p { (v, k) -> score(v) + k }
 }
 
-pub instance Score Point {
+instance Score Point {
     def score(Point { x, y }) = x * 10 + y
 }
 
@@ -14425,16 +14426,16 @@ cat > "$TMP_DIR/d1_concept_default_send_ok.sdr" << 'EOF'
 use std.task.{spawn, await}
 use std.str.intToStr
 def (Send t) => demand(x: t): t = x
-concept Ship a : Send a {
+concept (Send a) => Ship a {
     def ship(x: a): a = await(spawn(() -> x))
 }
 concept ShipMethod a {
     def (Send a) => shipM(x: a): a = await(spawn(() -> x))
 }
-concept Demand a : Send a {
+concept (Send a) => Demand a {
     def ask(x: a): a = demand(x)
 }
-concept ShipList a : Send (List a) {
+concept (Send (List a)) => ShipList a {
     def shipL(xs: List a): List a = demand(xs)
 }
 concept ShipListM a {
@@ -14490,7 +14491,7 @@ fi
 # Round 4 P2 #2: Missing instance diagnostic in concept default prints `(a)` without `$sk_` leak
 cat > "$TMP_DIR/d1_concept_default_missing_inst_pretty.sdr" << 'EOF'
 concept Display a {
-    show: a -> String
+    def show(x: a): String
 }
 concept BadDisp a {
     def render(x: a): String = show(x)
@@ -14562,11 +14563,11 @@ def lookupObjField(fs: List (String, Value), key: String): Option Value = match 
 }
 
 concept FromJson a {
-    fromJson: Value -> Result a DecodeErr
+    def fromJson(v: Value): Result a DecodeErr
 }
 
 concept ToJson a {
-    toJson: a -> Value
+    def toJson(x: a): Value
 }
 
 instance FromJson Unit {
@@ -14664,7 +14665,7 @@ instance (ToJson a, ToJson b) => ToJson (Sum a b) {
 
 // Option-returning decode concept
 concept FromOpt a {
-    fromOpt: Value -> Option a
+    def fromOpt(v: Value): Option a
 }
 instance FromOpt Int {
     def fromOpt(v) = match v { VInt(n) -> Some(i64ToInt(n)), _ -> None }
@@ -14691,8 +14692,8 @@ instance (FromOpt a, FromOpt b) => FromOpt (Prod a b) {
 
 // Bidirectional single concept (encode + decode sharing Field/Ctor Rep)
 concept Codec a {
-    enc: a -> Value,
-    dec: Value -> Result a DecodeErr,
+    def enc(x: a): Value,
+    def dec(v: Value): Result a DecodeErr,
 }
 instance Codec Int {
     def enc(n) = VInt(intToI64(n))
@@ -14725,14 +14726,14 @@ instance (Codec a, Codec b) => Codec (Prod a b) {
 }
 
 data UserId(Int) : FromJson, ToJson, Eq
-data User : FromJson, ToJson, FromOpt, Codec, Eq { name: String, age: Int }
+data User { name: String, age: Int } : FromJson, ToJson, FromOpt, Codec, Eq
 data Pair(Int, String) : FromJson, ToJson, Eq
-data MangleEdge : FromJson, ToJson, Eq { a_b: Int, a: Int, b: Int }
-data Shape : FromJson, ToJson, Eq {
+data MangleEdge { a_b: Int, a: Int, b: Int } : FromJson, ToJson, Eq
+data Shape {
     Circle(Float),
     Rect { w: Float, h: Float },
     Empty,
-}
+} : FromJson, ToJson, Eq
 data Envelope a { tag: String, payload: a }
 instance (FromJson a) => FromJson (Envelope a)
 instance (ToJson a) => ToJson (Envelope a)
@@ -14814,7 +14815,7 @@ PASS=$((PASS + 1))
 cat > "$TMP_DIR/d2_pretty_label_err.sdr" << 'EOF'
 use std.generic.{Prod, Ctor, withCtor}
 concept Decode a {
-    dec: String -> Option a
+    def dec(s: String): Option a
 }
 instance (KnownLabel l, Decode a) => Decode (Ctor l a) {
     def dec(s) = withCtor((k, wrap) -> match dec(s) { Some(x) -> Some(wrap(x)), None -> None })
@@ -14828,7 +14829,7 @@ instance (Decode a, Decode b) => Decode (Prod a b) {
 }
 instance Decode Int { def dec(_) = Some(1) }
 instance Decode String { def dec(s) = Some(s) }
-data BadUser : Decode { email: String, id: Int }
+data BadUser { email: String, id: Int } : Decode
 def main(): Void = ()
 EOF
 set +e
@@ -14846,16 +14847,16 @@ cat > "$TMP_DIR/d2_generic_decl_order.sdr" << 'EOF'
 use std.str.intToStr
 use std.generic.{Field, fieldName}
 concept Label a {
-    lbl: a -> String
+    def lbl(x: a): String
 }
 instance Label Int { def lbl(n) = intToStr(n) }
 // Derived BEFORE `instance Label (Field l a)` is declared
-data RecordBefore : Label { value: Int }
+data RecordBefore { value: Int } : Label
 instance (KnownLabel l, Label a) => Label (Field l a) {
     def lbl(f) = match f { Field(v) -> "field:" + fieldName(f) + "=" + lbl(v) }
 }
 // Derived AFTER `instance Label (Field l a)` is declared
-data RecordAfter : Label { value: Int }
+data RecordAfter { value: Int } : Label
 def main(): Void = {
     let a = lbl(RecordBefore { value: 7 });
     let b = lbl(RecordAfter { value: 7 });
@@ -14870,9 +14871,9 @@ PASS=$((PASS + 1))
 # D2 (4): Unsupported decode return shapes & manual KnownLabel rejected cleanly (P1 #3, P2 #9)
 cat > "$TMP_DIR/d2_bad_ret_swapped_result.sdr" << 'EOF'
 concept BadSwapped a {
-    dec: Int -> Result String a
+    def dec(n: Int): Result String a
 }
-data User : BadSwapped { id: Int }
+data User { id: Int } : BadSwapped
 def main(): Void = ()
 EOF
 set +e
@@ -14887,9 +14888,9 @@ fi
 cat > "$TMP_DIR/d2_bad_ret_maybe.sdr" << 'EOF'
 data Maybe a { Just(a), Nothing }
 concept BadMaybe a {
-    dec: Int -> Maybe a
+    def dec(n: Int): Maybe a
 }
-data User : BadMaybe { id: Int }
+data User { id: Int } : BadMaybe
 def main(): Void = ()
 EOF
 set +e
@@ -14904,9 +14905,9 @@ fi
 cat > "$TMP_DIR/d2_bad_ret_shadowed_result.sdr" << 'EOF'
 data Result a e { Yes(a), Failed(e) }
 concept BadShadow a {
-    dec: Int -> Result a String
+    def dec(n: Int): Result a String
 }
-data User : BadShadow { id: Int }
+data User { id: Int } : BadShadow
 def main(): Void = ()
 EOF
 set +e
@@ -14937,14 +14938,14 @@ cat > "$TMP_DIR/d2_mixed_default_derive.sdr" << 'EOF'
 use std.generic.{Field}
 data Maybe a { Just(a), NoValue }
 concept Codec a {
-    enc: a -> String,
+    def enc(x: a): String,
     def dec(n: Int): Maybe a = NoValue
 }
 instance Codec Int { def enc(_) = "int" }
 instance (KnownLabel l, Codec a) => Codec (Field l a) {
     def enc(x) = match x { Field(v) -> enc(v) }
 }
-data Item : Codec { id: Int }
+data Item { id: Int } : Codec
 def main(): Void = {
     let e = enc(Item { id: 1 });
     let d: Maybe Item = dec(0);
@@ -14968,9 +14969,9 @@ entry = "src/main.sdr"
 EOF
 cat > "$D2_UKL_DIR/src/userlib.sdr" << 'EOF'
 pub concept KnownLabel a {
-    display: a -> String
+    def display(x: a): String
 }
-pub instance KnownLabel Int {
+instance KnownLabel Int {
     def display(_) = "user-label"
 }
 def main(): Void = printLn(display(1))
@@ -14996,19 +14997,19 @@ EOF
 cat > "$D2_COEX_DIR/src/labels.sdr" << 'EOF'
 use std.generic.{Field, fieldName}
 pub concept KeyName a {
-    keyName: a -> String
+    def keyName(x: a): String
 }
-pub instance KeyName String { def keyName(_) = "" }
-pub instance (KnownLabel l, KeyName a) => KeyName (Field l a) {
+instance KeyName String { def keyName(_) = "" }
+instance (KnownLabel l, KeyName a) => KeyName (Field l a) {
     def keyName(f) = fieldName(f)
 }
-pub data User : KeyName { email: String }
+pub data User { email: String } : KeyName
 pub def readEmail(): String = keyName(User { email: "a@b.c" })
 EOF
 cat > "$D2_COEX_DIR/src/main.sdr" << 'EOF'
 use labels.{readEmail}
 concept KnownLabel a {
-    display: a -> String
+    def display(x: a): String
 }
 instance KnownLabel Int {
     def display(_) = "user"
@@ -15021,7 +15022,7 @@ assert_eq "d2_knownlabel_coexist_ok" "email|user" "$("$D2_COEX_DIR/main$EXE_EXT"
 cat > "$TMP_DIR/d2_knownlabel_spoof_reject.sdr" << 'EOF'
 use std.generic.{Field, fieldName}
 concept KnownLabel a {
-    display: a -> String
+    def display(x: a): String
 }
 instance KnownLabel Int {
     def display(_) = "spoof"
@@ -15052,10 +15053,10 @@ cat > "$D2_NS_DIR/src/ns_fn.sdr" << 'EOF'
 use std.str.intToStr
 use std.generic.{Field, fieldName}
 pub def KnownLabel(): Int = 42
-pub concept KeyName a { keyName: a -> String }
-pub instance KeyName String { def keyName(_) = "" }
-pub instance (KnownLabel l, KeyName a) => KeyName (Field l a) { def keyName(f) = fieldName(f) }
-pub data User : KeyName { email: String }
+pub concept KeyName a { def keyName(x: a): String }
+instance KeyName String { def keyName(_) = "" }
+instance (KnownLabel l, KeyName a) => KeyName (Field l a) { def keyName(f) = fieldName(f) }
+pub data User { email: String } : KeyName
 pub def readAll(): String = intToStr(KnownLabel()) + "|" + keyName(User { email: "a@b.c" })
 def main(): Void = printLn(readAll())
 EOF
@@ -15071,10 +15072,10 @@ assert_eq "d2_knownlabel_fn_imported" "42|email" "$("$D2_NS_DIR/import_fn$EXE_EX
 cat > "$TMP_DIR/d2_knownlabel_ctor_ns.sdr" << 'EOF'
 use std.generic.{Field, fieldName}
 data Flag { KnownLabel }
-concept KeyName a { keyName: a -> String }
+concept KeyName a { def keyName(x: a): String }
 instance KeyName String { def keyName(_) = "" }
 instance (KnownLabel l, KeyName a) => KeyName (Field l a) { def keyName(f) = fieldName(f) }
-data User : KeyName { email: String }
+data User { email: String } : KeyName
 def main(): Void = match KnownLabel {
     KnownLabel -> printLn(keyName(User { email: "a@b.c" })),
 }
@@ -15086,10 +15087,10 @@ cat > "$TMP_DIR/d2_knownlabel_type_ns.sdr" << 'EOF'
 use std.str.intToStr
 use std.generic.{Field, fieldName}
 data KnownLabel { K(Int) }
-concept KeyName a { keyName: a -> String }
+concept KeyName a { def keyName(x: a): String }
 instance KeyName String { def keyName(_) = "" }
 instance (KnownLabel l, KeyName a) => KeyName (Field l a) { def keyName(f) = fieldName(f) }
-data User : KeyName { email: String }
+data User { email: String } : KeyName
 def main(): Void = {
     let v: KnownLabel = K(7);
     match v { K(n) -> printLn(intToStr(n) + "|" + keyName(User { email: "a@b.c" })) }
@@ -15128,56 +15129,56 @@ use std.str.intToStr
 use std.generic.{Unit, Prod, Sum, InL, InR, Field, Ctor, withField, fieldName, withCtor, ctorName}
 
 pub concept Tag a {
-    tagOf: a -> String
+    def tagOf(x: a): String
 }
-pub instance Tag Unit { def tagOf(_) = "unit" }
-pub instance Tag Int { def tagOf(n) = intToStr(n) }
-pub instance (KnownLabel l, Tag a) => Tag (Field l a) {
+instance Tag Unit { def tagOf(_) = "unit" }
+instance Tag Int { def tagOf(n) = intToStr(n) }
+instance (KnownLabel l, Tag a) => Tag (Field l a) {
     def tagOf(f) = match f { Field(v) -> fieldName(f) + ":" + tagOf(v) }
 }
-pub instance (KnownLabel l, Tag a) => Tag (Ctor l a) {
+instance (KnownLabel l, Tag a) => Tag (Ctor l a) {
     def tagOf(c) = match c { Ctor(v) -> ctorName(c) + "(" + tagOf(v) + ")" }
 }
-pub instance (Tag a, Tag b) => Tag (Prod a b) {
+instance (Tag a, Tag b) => Tag (Prod a b) {
     def tagOf(p) = match p { Prod(a, b) -> tagOf(a) + "," + tagOf(b) }
 }
-pub instance (Tag a, Tag b) => Tag (Sum a b) {
+instance (Tag a, Tag b) => Tag (Sum a b) {
     def tagOf(s) = match s { InL(a) -> tagOf(a), InR(b) -> tagOf(b) }
 }
 
 pub concept Dec a {
-    dec: String -> Option a
+    def dec(s: String): Option a
 }
-pub instance Dec Unit { def dec(_) = Some(Unit) }
-pub instance Dec Int { def dec(_) = Some(9) }
-pub instance (KnownLabel l, Dec a) => Dec (Field l a) {
+instance Dec Unit { def dec(_) = Some(Unit) }
+instance Dec Int { def dec(_) = Some(9) }
+instance (KnownLabel l, Dec a) => Dec (Field l a) {
     def dec(s) = withField((_, wrap) -> match dec(s) { Some(v) -> Some(wrap(v)), None -> None })
 }
-pub instance (KnownLabel l, Dec a) => Dec (Ctor l a) {
+instance (KnownLabel l, Dec a) => Dec (Ctor l a) {
     def dec(s) = withCtor((name, wrap) ->
         if (s == name) match dec(s) { Some(v) -> Some(wrap(v)), None -> None }
         else None
     )
 }
-pub instance (Dec a, Dec b) => Dec (Prod a b) {
+instance (Dec a, Dec b) => Dec (Prod a b) {
     def dec(s) = {
         let a = dec(s)?;
         let b = dec(s)?;
         Some(Prod(a, b))
     }
 }
-pub instance (Dec a, Dec b) => Dec (Sum a b) {
+instance (Dec a, Dec b) => Dec (Sum a b) {
     def dec(s) = match dec(s) {
         Some(a) -> Some(InL(a)),
         None -> match dec(s) { Some(b) -> Some(InR(b)), None -> None },
     }
 }
 
-pub data Shape : Tag, Dec {
+pub data Shape {
     Circle(Int),
     Rect { w: Int, h: Int },
     Empty
-}
+} : Tag, Dec
 
 pub def runAll(): String = {
     let e1 = tagOf(Circle(5));
@@ -15227,7 +15228,7 @@ data BoxOfInt { n: Int }
 data Box a { v: a }
 
 concept Dec a {
-    dec: Int -> Option a
+    def dec(n: Int): Option a
 }
 instance Dec Int { def dec(k) = Some(k) }
 instance Dec BoxOfInt { def dec(k) = Some(BoxOfInt { n: k + 10 }) }
@@ -15240,8 +15241,8 @@ instance (KnownLabel l, Dec a) => Dec (Field l a) {
         None -> None,
     })
 }
-data WrapA : Dec { x: BoxOfInt }
-data WrapB : Dec { x: Box Int }
+data WrapA { x: BoxOfInt } : Dec
+data WrapB { x: Box Int } : Dec
 
 def main(): Void = {
     let a: Option WrapA = dec(5);
@@ -15421,7 +15422,7 @@ def main(): Void = {
     let c = add32(a, b);
     let d = (0xFFi32 & 0x0Fi32) | (1i32 << 4);
     let e = (-10i32) / 3 + (10i32 % 3);
-    let f = i64ToI32(i32ToI64(c) + 10i64);
+    let f = i64ToI32(i32ToI64(c) + 10);
     let g = floatToI32(i32ToFloat(c) + 0.5);
     let p = Point32 { x: a, y: b };
     let parsedOk = match parseInt32("-2147483648") { Ok(v) -> v == -2147483648i32, Err(_) -> false };
@@ -15846,8 +15847,8 @@ use std.str.intToStr
 data Unit { MyUnit }
 data Field { label: String }
 data Named { tag: String }
-data Point : Eq, Ord { x: Int, y: Int }
-data Color : Eq, Ord { Red, Green, Blue(Int) }
+data Point { x: Int, y: Int } : Eq, Ord
+data Color { Red, Green, Blue(Int) } : Eq, Ord
 def main(): Void = {
     let _ = MyUnit;
     let f = Field { label: "ok" };
@@ -15866,7 +15867,7 @@ use std.generic.Field
 def fieldName(f: Field l Int): String = "mine"
 concept Label a { def label(x: a): String }
 instance Label (Field l Int) { def label(f) = fieldName(f) }
-data Item : Label { count: Int }
+data Item { count: Int } : Label
 def main(): Void = printLn(label(Item { count: 2 }))
 EOF
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t65_user_fieldname$EXE_EXT" "$TMP_DIR/t65_user_fieldname.sdr"
@@ -16016,53 +16017,42 @@ if ! printf '%s' "$T66_DOC" | grep -q "instance Eq Tag"; then
 fi
 PASS=$((PASS + 1))
 
-# (b) All 6 legacy syntaxes + bare `eq(...)` emit warning[deprecated] with canonical hints
-cat > "$TMP_DIR/t66_dep_syntax.sdr" << 'EOF'
+# (b) Retired legacy syntaxes are rejected at parse/typecheck time; bare `eq(...)` still emits warning[deprecated]
+cat > "$TMP_DIR/t66_dep_eq_fn.sdr" << 'EOF'
 data Box { Box(Int) }
-
-concept Base a {
-    baseVal: a -> Int
-}
-
-concept SubC a : Base a {
-    def subVal(x: a): Int
-}
-
-pub instance Base Box {
-    def baseVal(b) = match b { Box(n) -> n }
-}
-
-instance SubC Box {
-    def subVal(b) = baseVal(b) + 1
-}
-
 instance Eq Box {
-    def eq(a, b) = match (a, b) { (Box(x), Box(y)) -> eq(x, y) }
+    def (==)(a, b) = match (a, b) { (Box(x), Box(y)) -> eq(x, y) }
 }
-
-def postfixFn(x): (Base a) => a -> Int = baseVal(x)
-
-fwdFn : Int -> Int
-def fwdFn(x) = x + 1
-
-def main(): Void = {
-    let b = Box(3);
-    let _ = (subVal(b), postfixFn(b), fwdFn(1), b == b);
-    ()
-}
+def main(): Void = { let _ = Box(3) == Box(3); () }
 EOF
-T66_DEP_OUT="$("$SIDRA_BIN" check "$TMP_DIR/t66_dep_syntax.sdr" 2>&1)"
-for want_msg in \
-    "'pub instance' is deprecated" \
-    "suffix superclass clause on 'concept SubC' is deprecated" \
-    "field-style concept method 'baseVal: ...' is deprecated" \
-    "postfix ': C =>' constraint on 'def' is deprecated" \
-    "separate forward type declaration for 'fwdFn' is deprecated" \
-    "'def eq' in 'instance Eq' is deprecated" \
-    "'eq' is deprecated"
+T66_DEP_OUT="$("$SIDRA_BIN" check "$TMP_DIR/t66_dep_eq_fn.sdr" 2>&1)"
+if ! printf '%s' "$T66_DEP_OUT" | grep -q "'eq' is deprecated"; then
+    echo "FAIL [stage2_dep_syntax]: missing expected warning ''eq' is deprecated' in:\n$T66_DEP_OUT" >&2
+    exit 1
+fi
+for legacy_case in \
+    "pub_instance|data B(Int)\nconcept C a { def f(x: a): Int }\npub instance C B { def f(_) = 1 }\ndef main(): Void = ()|'pub instance' is not allowed" \
+    "concept_colon_super|concept Base a { def b(x: a): Int }\nconcept SubC a : Base a { def s(x: a): Int }\ndef main(): Void = ()|suffix superclass clause on 'concept SubC' is not allowed" \
+    "concept_suffix_arrow_super|concept Base a { def b(x: a): Int }\nconcept SubC a (Base a) => { def s(x: a): Int }\ndef main(): Void = ()|error\[syntax\]" \
+    "concept_field_method|concept Base a { baseVal: a -> Int }\ndef main(): Void = ()|expected 'def' or '}' inside concept block" \
+    "postfix_constraint|concept Base a { def baseVal(x: a): Int }\ndef postfixFn(x): (Base a) => a -> Int = baseVal(x)\ndef main(): Void = ()|postfix ': C =>' constraints are not allowed" \
+    "forward_decl|fwdFn : Int -> Int\ndef fwdFn(x) = x + 1\ndef main(): Void = ()|error\[syntax\]" \
+    "eq_def_eq|data B(Int)\ninstance Eq B { def eq(a, b) = true }\ndef main(): Void = ()|Instance of 'Eq' defines unknown method 'eq'" \
+    "eq_def_ne|data B(Int)\ninstance Eq B { def (==)(a, b) = true\n def (!=)(a, b) = false }\ndef main(): Void = ()|Instance of 'Eq' defines unknown method '\\(!=\\)'" \
+    "i64_suffix|def main(): Void = { let _ = 42i64; () }|invalid numeric literal suffix" \
+    "pre_brace_derive|data Bad : Eq { x: Int }\ndef main(): Void = ()|deriving clause on \`data Bad\` must appear after the declaration body" \
+    "infix_at_def|def (@)(a: Int, b: Int): Int = a + b\ndef main(): Void = ()|reserved symbol '@' cannot be defined as an operator"
 do
-    if ! printf '%s' "$T66_DEP_OUT" | grep -q "$want_msg"; then
-        echo "FAIL [stage2_dep_syntax]: missing expected warning '$want_msg' in:\n$T66_DEP_OUT" >&2
+    IFS='|' read -r cname csrc cpat <<EOF_CASE
+$legacy_case
+EOF_CASE
+    printf '%b\n' "$csrc" > "$TMP_DIR/t66_retired_${cname}.sdr"
+    set +e
+    T66_RET_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t66_retired_${cname}.sdr" 2>&1)"
+    T66_RET_RC=$?
+    set -e
+    if [ "$T66_RET_RC" -eq 0 ] || ! printf '%s' "$T66_RET_ERR" | grep -Eq "$cpat"; then
+        echo "FAIL [stage2_retired_${cname}]: expected rejection matching '$cpat', got rc=$T66_RET_RC: $T66_RET_ERR" >&2
         exit 1
     fi
 done
@@ -16154,7 +16144,7 @@ PASS=$((PASS + 1))
 
 # (g) P2 #2: Script Option-retry must not duplicate deprecation warnings
 cat > "$TMP_DIR/t66_retry_script.sdr" << 'EOF'
-concept Foo a { bar: a -> Int }
+let _c = cellNew(1)
 let a = Some(1)?
 printLn("ok")
 EOF
@@ -16183,7 +16173,7 @@ cat > "$TMP_DIR/t66_dual_eq.sdr" << 'EOF'
 data N { N(Int) }
 instance Eq N {
     def (==)(a, b) = true
-    def eq(a, b) = false
+    def (==)(a, b) = false
 }
 def main(): Void = ()
 EOF
@@ -16217,14 +16207,17 @@ if ! printf '%s' "$T66_DOC_GEN" | grep -q "def label(x: a): String"; then
 fi
 PASS=$((PASS + 1))
 
-# (j) P2 #8: Unconstrained `: forall` hint does not suggest moving non-existent constraints
+# (j) Postfix `: forall` signature on `def` is rejected with clear hint
 cat > "$TMP_DIR/t66_forall_val.sdr" << 'EOF'
 def id: forall a. a -> a = x -> x
 def main(): Void = { let _ = id(1); () }
 EOF
+set +e
 T66_FV_OUT="$("$SIDRA_BIN" check "$TMP_DIR/t66_forall_val.sdr" 2>&1)"
-if ! printf '%s' "$T66_FV_OUT" | grep -q "without 'forall'"; then
-    echo "FAIL [stage2_forall_val_hint]: expected 'without forall' hint, got: $T66_FV_OUT" >&2
+T66_FV_RC=$?
+set -e
+if [ "$T66_FV_RC" -eq 0 ] || ! printf '%s' "$T66_FV_OUT" | grep -q "postfix ': forall' signatures are not allowed"; then
+    echo "FAIL [stage2_forall_val_hint]: expected postfix ': forall' rejection, got rc=$T66_FV_RC: $T66_FV_OUT" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -16705,7 +16698,7 @@ PASS=$((PASS + 1))
 cat > "$TMP_DIR/t66_impure_eq_legacy.sdr" << 'EOF'
 def hits = cell 0
 data Box(Int)
-instance Eq Box { def eq(a, b) = { hits <- @hits + 1; true } }
+instance Eq Box { def (==)(a, b) = { hits <- @hits + 1; true } }
 def seven(x: Box): Int
     requires eq(x, x)
 = 7
@@ -21755,7 +21748,7 @@ cat > "$T83_SCR/dep/src/lib.sdr" << 'EOF'
 pub concept Tag a {
     def tag(x: a): Int = intToI64(1)
 }
-pub instance Tag Int {}
+instance Tag Int {}
 EOF
 cat > "$T83_SCR/app/sidra.toml" << 'EOF'
 name = "sapp"
@@ -23247,7 +23240,7 @@ def main(): Void = {
 EOF
 (cd "$T86_ROOT/ntvm_app" && SIDRA_HOME="$T86_ROOT/ntvm_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/ntvm_bin")
 assert_eq "p33_named_tyvar_mod_init" "32" "$("$T86_ROOT/ntvm_bin")"
-"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("1i32", "1i64"))' "$T86_ROOT/ntvm_app/src/seed.sdr"
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("1i32", "i32ToInt(1i32)"))' "$T86_ROOT/ntvm_app/src/seed.sdr"
 (cd "$T86_ROOT/ntvm_app" && SIDRA_HOME="$T86_ROOT/ntvm_home" "$ABS_SIDRA_86" build --dev --runtime "$ABS_RT_86" -o "$T86_ROOT/ntvm_bin")
 assert_eq "p33_named_tyvar_mod_warm" "64" "$("$T86_ROOT/ntvm_bin")"
 
@@ -23630,7 +23623,7 @@ pub data Boxed {
 pub concept Scorable a {
     def score(x: a): Int
 }
-pub instance Scorable Boxed {
+instance Scorable Boxed {
     def score(b) = b.val * 3
 }
 pub def genId(x: a): a = x
@@ -23851,7 +23844,7 @@ EOF
 cat > "$T88_ROOT/b2_inst/src/provider.sdr" << 'EOF'
 use types.{Wrap, Score}
 pub def marker: Int = 1
-pub instance Score Wrap {
+instance Score Wrap {
     def score(w) = w.v + 1
 }
 EOF
@@ -28484,7 +28477,7 @@ import sys
 out = ["use std.str.intToStr"]
 for i in range(70):
     if i == 50:
-        out.append("def badRigid: forall a. a -> Int = (x) -> x + 1")
+        out.append("def (Eq a) => badRigid(x: a): Int = x")
     else:
         out.append(f"def pad_{i}(x: Int): Int = x + {i}")
 out.append("def main(): Void = printLn(intToStr(badRigid(1)))")
@@ -37709,7 +37702,7 @@ data B { B0(Int) }
 data C { C0 }
 data D { D0(Result Int B) }
 instance From A B { def from(x: A): B = B0(@counter) }
-data Tag : Eq { Ready, Done }
+data Tag { Ready, Done } : Eq
 def first(n: Int): Result Tag A = Err(A0)
 def bridge(): Result Int B = { let value = 9; Ok(if ((first)(1)? == Ready) { value } else 0) }
 instance From C D { def from(x: C): D = D0(bridge()) }
@@ -37730,7 +37723,7 @@ data A { A0 }
 data B { B0(Int) }
 data C { C0 }
 data D { D0(Result Int B) }
-data Tag : Eq { Ready, Done }
+data Tag { Ready, Done } : Eq
 def first(n: Int): Result Tag A = Err(A0)
 def second(): Result Int C = Err(C0)
 def callSend(f: () ->[Send] Result Int D): Result Int D = f()
@@ -37892,6 +37885,10 @@ PASS=$((PASS + 1))
 
 # 148. Wave C: ML/Haskell prelude polymorphic verbs, Iterable/Cursor `for` protocol & `std.convert.From`
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/stdlib_ml_verbs_for_protocol.sh
+PASS=$((PASS + 1))
+
+# 149. ML/Haskell frontend syntax cleanup (trailing data deriving, phantom/HKT, 7 retired syntaxes, unified fn sigs, Void, @, block tail)
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/ml_syntax_cleanup.sh
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"

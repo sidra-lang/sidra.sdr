@@ -284,7 +284,7 @@ EOF
 cat <<'EOF' > "$TMPDIR_TEST/t7_pkg/src/secret.sdr"
 pub opaque data Secret { x: Int }
 pub concept Tag a { def tag(x: a): Int }
-pub instance Tag Secret { def tag(x: Secret): Int = x.x }
+instance Tag Secret { def tag(x: Secret): Int = x.x }
 EOF
 cat <<'EOF' > "$TMPDIR_TEST/t7_pkg/src/main.sdr"
 use secret.{Secret, Tag, tag}
@@ -387,7 +387,7 @@ cat <<'EOF' > "$TMPDIR_TEST/t11_pkg/src/shadow.sdr"
 pub data Cell { v: Int }
 pub auto concept Send a {}
 pub data Blocked { v: Bool }
-pub instance !Send Blocked {}
+instance !Send Blocked {}
 EOF
 cat <<'EOF' > "$TMPDIR_TEST/t11_pkg/src/main.sdr"
 use shadow

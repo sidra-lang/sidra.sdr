@@ -55,13 +55,12 @@ Reserved keywords:
 def      extern   if       else     while    for      break
 continue defer    let      cell     type     data     match
 concept  instance pub      use      as       true     false
-Void
 ```
-Contextual keywords (recognized in specific syntactic positions and valid as ordinary identifiers elsewhere, e.g., `auto` before `concept`, `in` in `for x in xs`, `opaque` in `pub opaque data`, `verified`, `requires`, `ensures`, `invariant`, `decreases`, `forall`, and `exists` in §3.6, and `noalloc`, `ptr`, and `init` in §11.1).
+`Void` is an ordinary built-in uppercase type identifier (on par with `Int`, `Bool`, and `Never`), not a reserved keyword. Contextual keywords (recognized in specific syntactic positions and valid as ordinary identifiers elsewhere, e.g., `auto` before `concept`, `in` in `for x in xs`, `opaque` in `pub opaque data`, `effect` on declarations and handler arms, `verified`, `requires`, `ensures`, `invariant`, `decreases`, `forall`, and `exists` in §3.6, and `noalloc`, `ptr`, and `init` in §11.1).
 
 ### 2.4 Literals & Escapes
 - **Integers**: Decimal (`[0-9][0-9_]*`), hexadecimal (`0[xX][0-9a-fA-F_]+`), octal (`0[oO][0-7_]+`), and binary (`0[bB][01_]+`), defaulting to `Int` (64-bit signed integer `-9223372036854775808`..`9223372036854775807`; non-negative radix literals accept full 64-bit bit patterns `0x0000_0000_0000_0000`–`0xFFFF_FFFF_FFFF_FFFF`).
-  - Append `i32` for explicit 32-bit signed `Int32` literals (e.g. `42i32`, `-1i32`, `0xFFFFi32`). Legacy `i64` suffixes remain accepted as a deprecated alias for `Int` (`type Int64 = Int`).
+  - Append `i32` for explicit 32-bit signed `Int32` literals (e.g. `42i32`, `-1i32`, `0xFFFFi32`). (`Int64` is a transparent alias `type Int64 = Int`; there is no `i64` literal suffix.)
   - When the expected type is `Int32`, in-range un-suffixed integer literals are bidirectionally typed as `Int32`. Un-suffixed out-of-range decimal literals (outside signed 64-bit range) are rejected statically. (`UInt16` values are freestanding-only and constructed via `__rtIntToU16`, not literal suffixes.)
 - **Floats**: Decimal with fractional part and optional exponent (`[0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?[0-9][0-9_]*)?`), defaulting to `Float` (`f64`).
   - Append `f32` for explicit 32-bit `Float32` literals (e.g. `1.5f32`, `-2.5f32`, `0f32`).
@@ -75,7 +74,7 @@ Contextual keywords (recognized in specific syntactic positions and valid as ord
 ### 2.5 Symbolic Operators
 Operator characters: `! # $ % & * + - / : < = > ? @ \ ^ | ~`.
 - Standalone `?` (not followed by `?`, `>`, `=`, `:`) is lexed as `TkQuestion` (`Result`/`Option` early-return operator).
-- Reserved non-definable tokens: `=`, `:`, `->`, `=>`, `<-`, `==>`, `<==>`, `&&`, `||`, `!`, `?`.
+- Reserved non-definable tokens: `=`, `:`, `->`, `=>`, `<-`, `==>`, `<==>`, `&&`, `||`, `!`, `?`, `@` (single `@` is reserved for unary `Cell` dereference; multi-char `@`-leading operators such as `@@` remain definable).
 - Standard library prelude defaults (lowest precedence — never override explicit `use` or local/root definitions):
   - `std.option`: `Option`, `Some`, `None`
   - `std.result`: `Result`, `Ok`, `Err` (also compatibility re-export of `std.convert.{From, from}`)
@@ -90,7 +89,7 @@ Operator characters: `! # $ % & * + - / : < = > ? @ \ ^ | ~`.
 
 ### 3.1 Blocks & Statements
 A block `{ s1; s2; expr }` evaluates statements separated by `;` and yields the value of its final expression.
-- Semicolons separate statements; a trailing semicolon (`{ a; b; }` or `{ let x = 1; }`) turns the final item into a statement (which must have type `Void` if it is an expression) and yields `()` (`Void`). Omit the trailing `;` (`{ a; b }`) to return the value of the final expression.
+- Semicolons separate statements; a trailing semicolon (`{ a; b; }` or `{ let x = 1; }`) turns the final item into a statement (which must have type `Void` if it is an expression) and yields `()` (`Void`). Trailing `let` and `defer` statements without a following expression (`{ let x = 1 }`, `{ defer f() }`) uniformly yield `()` (`Void`). Omit the trailing `;` (`{ a; b }`) to return the value of the final expression.
 - `let` bindings inside blocks:
   - Simple: `let x = expr` or `let x: Type = expr`
   - Destructuring: `let (a, b) = pair`, `let Point { x, y } = p`
@@ -108,7 +107,8 @@ A block `{ s1; s2; expr }` evaluates statements separated by `;` and yields the 
   - Parentheses around `cond` are **required**; `bodyExpr` may be any expression (a bare expression or a `{ ... }` block). Evaluates to `Void`.
 - **For Loop**: `for <pat> in <iter> { ... }` (or with loop contracts `for <pat> in <iter> invariant ... decreases ... { ... }`)
   - Driven by the `std.iter.Iterable` / `Cursor` protocol (`iterInit`, `iterHasNext`, `iterElem`, `iterAdvance`), with built-in instances for `List a`, `Vec a` (length snapshotted at entry, unified with `Foldable Vec`), `MutArray a`, `ImmArray a`, `Bytes` (unsigned byte `Int`), `String` (`Char`), `Range` (`range(start, end)`, `Int`), `Option a`, and `Map k v` (`(k, v)` via `mapEntries` snapshot at `iterInit`), plus custom user `instance Cursor` + `instance Iterable` implementations. Built-in sequential cursors perform zero per-iteration allocation (`Map` allocates its entry snapshot once in `iterInit`).
-  - Top-level bare record literals (`Upper { ... }`) are disallowed directly in `<iter>` so `{` unambiguously starts the loop body; parenthesize record literals inside a `for` header (e.g. `for x in (Rows { xs }).xs { ... }`). Evaluates to `Void`. Each iteration calls `iterElem(cur)` and then `iterAdvance(cur)` before executing the loop body, so `continue` naturally advances the cursor and `iterAdvance(cur)` has already run for the current element before a `break` exits the loop. `break` and `continue` target the innermost `for`/`while` loop.
+  - Top-level bare record literals (`Upper { ... }`) are disallowed directly in `<iter>` so `{` unambiguously starts the loop body; parenthesize record literals inside a `for` header (e.g. `for x in (Rows { xs }).xs { ... }`). Evaluates to `Void`. Each iteration calls `iterElem(cur)` and then `iterAdvance(cur)` before executing the loop body, so `continue` naturally advances the cursor and `iterAdvance(cur)` has already run for the current element before a `break` exits the loop.
+- **Loop Control (`break` / `continue`)**: `break` exits and `continue` advances the innermost enclosing `while` or `for` loop (running lexical `defer` cleanups inside exited blocks in LIFO order; forbidden outside loops, across lambda or effect-handler boundaries, and inside `defer` bodies or contracts).
 - **Pattern Match**:
   ```sidra
   match scrutinee {
@@ -155,7 +155,7 @@ Infix operators have 15 precedence levels (1 = lowest, 15 = highest). `==>` and 
 | 12 | Shifts: `<<`, `>>`, `>>>` |
 | 13 | `+`, `-`-leading additive |
 | 14 | `*`, `/`, `%`-leading multiplicative |
-| 15 | `@`, `#`, `$`, multi-char `?`, multi-char `~`, `\` |
+| 15 | multi-char `@`, `#`, `$`, multi-char `?`, multi-char `~`, `\` |
 
 Unary prefix operators: `!` (logical NOT), `-` (negation), `~` (bitwise NOT), `@` (`Cell` dereference sugar for `cellGet`).
 
@@ -163,7 +163,7 @@ Unary prefix operators: `!` (logical NOT), `-` (negation), `~` (bitwise NOT), `@
 - **Function modifier**: `[pub] verified def` marks a function for selective static verification by `sidra verify` within mixed pure/impure modules (`sidra verify --all` verifies all functions in scope).
 - **Contract clauses**:
   - Functions: `requires <Bool>`, `ensures <Bool>` / `ensures r -> <Bool>`, `decreases <Int>`.
-  - `while` loops: `invariant <Bool>`, `decreases <Int>`.
+  - `while` and `for` loops: `invariant <Bool>`, `decreases <Int>` (at most one `decreases` per loop).
 - **Pre-state & Quantifiers**:
   - `old(expr)` in `ensures` evaluates `expr` in the function's entry heap state (post-`requires`, pre-body), supporting both scalar cells (`old(cellGet(c))`) and element-wise array reads (`old(arrayGet(arr, i))`).
   - `forall (x: T, ...) -> body` and contextual `exists (x: T, ...) -> body` are allowed inside `requires`, `ensures`, `invariant`, `assert`, and `assume`.
@@ -235,7 +235,7 @@ pub concept Eq a {
     def (==)(x: a, y: a): Bool
 }
 
-// Superclasses & functional dependencies (prefix `(Eq a) =>` or suffix `: Eq a`)
+// Superclasses & functional dependencies (prefix `(Eq a) =>` only)
 pub concept (Eq a) => Ord a {
     def compare(x: a, y: a): Int
 }
@@ -276,12 +276,14 @@ instance (NoScoped s) => Send (Actor s)
 - **SemVer boundary on `pub opaque data`**: Non-prelude `auto concept`s declared outside an opaque type's defining module do not inspect private fields unless an explicit `instance P T` is declared. Same-module `auto concept`s and prelude `Send`/`NoScoped` penetrate `pub opaque data`.
 
 ### 6.3 Generic Deriving (Zero-Keyword)
-Structural `Generic` representations (`Unit`, `Field`, `Ctor`, `Datatype`, `CStruct`, `Prod`, `Sum`, `Proxy`) are synthesized automatically by the compiler. Types can derive Concepts inline or via bodyless instances:
+Structural `Generic` representations (`Unit`, `Field`, `Ctor`, `Datatype`, `CStruct`, `Prod`, `Sum`, `Proxy`) are synthesized automatically by the compiler. Types can derive Concepts inline with a trailing `: Concept1, mod.Concept2` clause (after `{ ... }` or `(...)`) or via bodyless instances; derived instance constraints omit unused phantom type parameters and preserve kind-sound higher-kinded applications (`C (f a)` instead of ill-kinded `C f`):
 ```sidra
-pub data User : Eq, Ord {
+pub data User {
     name: String,
     age: Int,
-}
+} : Eq, Ord
+
+pub data Pipe(Int) : Eq
 ```
 Or derive on an existing type without inline suffixes:
 ```sidra
@@ -320,7 +322,7 @@ The compiler runs **Maranget's pattern-matrix specialization algorithm** (`src/i
   - `use foo.bar` — qualified import (`bar.sym`)
   - `use foo.bar.{a, b as c}` — selective import
   - `use foo.bar.*` — glob import
-- **Visibility**: Top-level declarations are private by default; prefix with `pub` (`pub def`, `pub data`, `pub opaque data`, `pub type`, `pub concept`, `pub instance`, `pub use`) to export.
+- **Visibility**: Top-level declarations are private by default; prefix with `pub` (`pub def`, `pub data`, `pub opaque data`, `pub type`, `pub concept`, `pub effect`, `pub use`) to export. `instance` declarations are globally coherent and do not take `pub`.
 - **Opaque Types**: `pub opaque data Foo a { ... }` (contextual `opaque` modifier between `pub` and `data`) exports `Foo` as a public type while hiding its constructors and struct fields from other modules. Inside the defining module, construction, pattern matching, and `.field` access work normally; outside, they are rejected at compile time and omitted from public `sidra doc` output.
 - **Hermetic Package Scoping**: Dependencies are resolved per-package by alias; transitive dependencies do not leak into a consumer's namespace.
 

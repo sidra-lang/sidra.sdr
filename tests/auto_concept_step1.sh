@@ -5001,7 +5001,7 @@ pub def zero(): Int = 0
 EOF
 cat > "$P12_DIR/main_pub.sdr" << 'EOF'
 use aux_pub.zero
-data Pair : Eq, Ord { a: Int }
+data Pair { a: Int } : Eq, Ord
 def main(): Void = {
     let p1 = Pair { a: zero() + 3 };
     let p2 = Pair { a: 5 };

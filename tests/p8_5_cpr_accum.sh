@@ -463,7 +463,7 @@ def sumI32(xs: List Int32): Int32 = match xs {
 }
 
 def sumI64(xs: List Int64): Int64 = match xs {
-    Nil -> 0i64,
+    Nil -> 0,
     Cons(h, t) -> h + sumI64(t),
 }
 
@@ -557,7 +557,7 @@ def main(): Void = {
     let bx = bitXorRec([5, 3, 6]);
     // Int32 wrapping overflow check
     let i32s = sumI32([2147483640i32, 20i32, 5i32]);
-    let i64s = sumI64([100i64, 200i64, 300i64]);
+    let i64s = sumI64([100, 200, 300]);
     let fl = match findLastSome([10, 20, 99]) { Some(v) -> v, None -> -1 };
     let zc = benchCprZeroAlloc();
 

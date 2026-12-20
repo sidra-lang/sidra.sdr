@@ -394,7 +394,7 @@ EOF
 cat > "$UIP_ROOT/mid/src/lib.sdr" << 'EOF'
 use up.lib.Fetch
 pub data MidPayload { v: Int }
-pub instance Fetch Int MidPayload {
+instance Fetch Int MidPayload {
     def get(_) = MidPayload { v: 3 }
 }
 pub def midTouch(): Int = 1

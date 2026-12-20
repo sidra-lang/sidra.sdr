@@ -605,7 +605,7 @@ for n in (8, 9):
 PYEOF
 
 cat > "$TMP_DIR/mono_type_size.sdr" << 'EOF'
-data Pair a b : Eq { Pair(a, b) }
+data Pair a b { Pair(a, b) } : Eq
 def (Eq a) => dbl(n: Int, x: a): Int =
     if (n <= 0) 0 else 1 + dbl(n - 1, Pair(x, x))
 def main(): Int = dbl(20, 1)
@@ -670,7 +670,7 @@ echo "PASS [fmt_paren_cond_minus]: preserved binary minus in paren condition and
 
 cat > "$TMP_DIR/if_struct_shorthand.sdr" << 'EOF'
 use std.str.intToStr
-data P : Eq { n: Int }
+data P { n: Int } : Eq
 def test(n: Int): Int = if (P { n }.n == 3) { 1 } else { 0 }
 def test2(n: Int): Int = if (P { n } == P { n: 3 }) 1 else 0
 def main(): Void = printLn(intToStr(test(3)) + "|" + intToStr(test(2)) + "|" + intToStr(test2(3)))
@@ -777,7 +777,7 @@ assert_diag "deferred_num_oob" "$TMP_DIR/deferred_num_oob.sdr" \
 
 cat > "$TMP_DIR/deferred_num_i64_no_narrow.sdr" << 'EOF'
 data Sample { amount: Int32 }
-def bad(x) = x.amount + 1i64
+def bad(x) = { let one: Int = 1; x.amount + one }
 def main(): Void = ()
 EOF
 assert_diag "deferred_num_i64_no_narrow" "$TMP_DIR/deferred_num_i64_no_narrow.sdr" \
@@ -833,12 +833,12 @@ fi
 GLOB_INST_DIR="$TMP_DIR/glob_inst"
 mkdir -p "$GLOB_INST_DIR"
 cat > "$GLOB_INST_DIR/lib1.sdr" << 'EOF'
-pub data T1 : Eq { T1(Int) }
+pub data T1 { T1(Int) } : Eq
 pub def instance_count(): Int = 7
 pub def (|>)(x: Int, y: Int): Int = x + y
 EOF
 cat > "$GLOB_INST_DIR/lib2.sdr" << 'EOF'
-pub data T2 : Eq { T2(Int) }
+pub data T2 { T2(Int) } : Eq
 pub def instance_count(): Int = 9
 pub def (|>)(x: Int, y: Int): Int = x * y
 EOF
@@ -1279,7 +1279,7 @@ assert_diag "if_chained_unary_i32_oob" "$TMP_DIR/if_chained_unary_i32_oob.sdr" \
 
 cat > "$TMP_DIR/if_while_struct_shorthand_unary.sdr" << 'EOF'
 use std.str.intToStr
-data Box : Eq { value: Int }
+data Box { value: Int } : Eq
 data Tag { Ready, Done }
 
 def (@@)(a: Int, b: Tag): Bool = match b { Ready -> a == 1, Done -> false }
@@ -1370,7 +1370,7 @@ EOF
 assert_fmt_invariant "r7_abox_full" "$TMP_DIR/r7_abox_full.sdr" "ok"
 
 cat > "$TMP_DIR/r7_rhs.sdr" << 'EOF'
-data Box : Eq { value: Int }
+data Box { value: Int } : Eq
 def f(flag: Bool, c: Cell Int, x: Box, value: Int): Bool =
     if (flag)
         -@c == 0 && x == Box { value } else false
@@ -1394,7 +1394,7 @@ EOF
 assert_fmt_invariant "r7_shortwhile" "$TMP_DIR/r7_shortwhile.sdr" "ok"
 
 cat > "$TMP_DIR/r7_rhs_paren.sdr" << 'EOF'
-data Box : Eq { value: Int }
+data Box { value: Int } : Eq
 def f(flag: Bool, c: Cell Int, x: Box, value: Int): Bool =
     if (flag)
         -@c == 0 && x == (Box { value }) else false
@@ -1419,8 +1419,8 @@ assert_fmt_invariant "r7_whilefull" "$TMP_DIR/r7_whilefull.sdr" "ok"
 
 cat > "$TMP_DIR/r7_extended_edges.sdr" << 'EOF'
 use std.str.intToStr
-data Tag : Eq { Ready, Done }
-data Box : Eq { value: Int }
+data Tag { Ready, Done } : Eq
+data Box { value: Int } : Eq
 data FlagWrap { flag: Bool }
 
 def (<+>)(x: Void, y: Box): Int = y.value
@@ -1489,7 +1489,7 @@ assert_diag "nested_loop_lam_cont" "$TMP_DIR/nested_loop_lam_cont.sdr" "Control-
 cat > "$TMP_DIR/cond_paren_positive.sdr" << 'EOF'
 use std.str.intToStr
 
-data Foo : Eq { a: Bool }
+data Foo { a: Bool } : Eq
 
 def checkUnary(x: Bool, y: Int): Int = if (x) -y else y
 def checkParen(x: Bool, y: Int): Int = if (x) (y) else 0
@@ -1704,7 +1704,7 @@ PYEOF
 
 # Verify `sidra fmt` preserves space/minus on `if (flag) (x)`, match guards, and nested conditions
 cat > "$TMP_DIR/cond_paren_fmt_space.sdr" << 'EOF'
-data Box : Eq { value: Int }
+data Box { value: Int } : Eq
 def check(flag: Bool, x: Box, value: Int): Bool = if (flag) (x) == Box { value } else false
 def guardFmt(opt: Option Int, n: Int): Int = {
     let a = match opt {
