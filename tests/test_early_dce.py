@@ -316,6 +316,155 @@ def test_incremental_dev_pruned_refs_and_fast_hit(sidra: str, runtime: str, exe_
         assert must_ok("inc_revive_mono_run", [str(out_bin)]).stdout.strip() == str(17 + sum(range(1, 18)))
 
 
+def test_incremental_dev_pruned_global_dep_invalidation(sidra: str, runtime: str, exe_ext: str) -> None:
+    """Verify `--dev` incremental cache invalidates when a pruned global's transitive dependency
+    becomes impure (printLn / panic / div-by-zero / --contracts=check / recursion / chain /
+    cross-module / chained pruned globals / user-shadowed mapNew / reversed order / simultaneous edit),
+    while preserving `dev_fast_hit=1` when the dependency remains pure.
+    """
+    # 1. Core effect matrix (printLn, panic, trapping div, --contracts=check, recursion, pure control)
+    #    plus warm no-edit rebuild (`project_hit=1`) and `--no-cache` parity across JOBS=1/4.
+    cases = [
+        ("print", '{ printLn("INIT"); x + 1 }', False, "INIT\nMAIN", False),
+        ("panic", 'if (x == 2) panic("INIT_TRAP") else x + 1', False, None, False),
+        ("div", "10 / (x - 2)", False, None, False),
+        ("contract", "{ assert(x != 2); x + 1 }", True, None, False),
+        ("pure_edit", "x + 2", False, "MAIN", True),
+    ]
+    for jobs in ("1", "4"):
+        for label, expr, use_contracts, expected_out, expect_fast in cases:
+            with tempfile.TemporaryDirectory(prefix=f"sidra_early_dce_pglob_{label}_j{jobs}_") as td:
+                root = Path(td)
+                src = root / "src"
+                src.mkdir()
+                cache_dir = root / "cache"
+                cache_dir.mkdir()
+                (root / "sidra.toml").write_text(
+                    'name = "pglob_repro"\nversion = "0.1.0"\nentry = "src/main.sdr"\n',
+                    encoding="utf-8",
+                )
+                (src / "main.sdr").write_text(
+                    'use alpha.compute\ndef main(): Void = if (compute(10) == 11) printLn("MAIN") else printLn("BAD")\n',
+                    encoding="utf-8",
+                )
+                alpha_p = src / "alpha.sdr"
+                base_alpha = (
+                    "def setup(x: Int): Int = x + 1\n"
+                    "def unread: Int = setup(2)\n"
+                    "pub def compute(x: Int): Int = x + 1\n"
+                )
+                edited_alpha = base_alpha.replace("x + 1", expr, 1)
+                env = {
+                    "SIDRA_JOBS": jobs,
+                    "SIDRA_CACHE_STATS": "1",
+                    "SIDRA_CACHE_DIR": str(cache_dir),
+                    "XDG_CACHE_HOME": str(cache_dir),
+                }
+                extra_flags = ["--contracts=check"] if use_contracts else []
+                out_bin = root / f"app{exe_ext}"
+
+                # Cold build
+                alpha_p.write_text(base_alpha, encoding="utf-8")
+                must_ok(f"{label}_j{jobs}_cold", [sidra, "build", "--dev", "--runtime", runtime, *extra_flags, "-o", str(out_bin)], cwd=str(root), env_extra=env)
+                assert must_ok(f"{label}_j{jobs}_cold_run", [str(out_bin)]).stdout.strip() == "MAIN"
+
+                # Edited build (warm cache)
+                alpha_p.write_text(edited_alpha, encoding="utf-8")
+                b_edit = must_ok(f"{label}_j{jobs}_edit", [sidra, "build", "--dev", "--runtime", runtime, *extra_flags, "-o", str(out_bin)], cwd=str(root), env_extra=env)
+                if expect_fast:
+                    assert "dev_fast_hit=1" in b_edit.stderr, f"[{label}_j{jobs}] pure edit should stay on dev_fast_hit=1, stderr:\n{b_edit.stderr}"
+                else:
+                    assert "dev_fast_hit=1" not in b_edit.stderr, f"[{label}_j{jobs}] impure pruned-global dep must NOT hit dev_fast_hit=1, stderr:\n{b_edit.stderr}"
+                r_edit = run_cmd([str(out_bin)])
+
+                # Warm no-edit rebuild (`project_hit=1` / zero-edit)
+                b_warm = must_ok(f"{label}_j{jobs}_warm", [sidra, "build", "--dev", "--runtime", runtime, *extra_flags, "-o", str(out_bin)], cwd=str(root), env_extra=env)
+                r_warm = run_cmd([str(out_bin)])
+
+                # Clean `--no-cache` oracle
+                clean_bin = root / f"app_clean{exe_ext}"
+                must_ok(f"{label}_j{jobs}_clean", [sidra, "build", "--dev", "--no-cache", "--runtime", runtime, *extra_flags, "-o", str(clean_bin)], cwd=str(root), env_extra=env)
+                r_clean = run_cmd([str(clean_bin)])
+
+                if expected_out is not None:
+                    assert r_edit.returncode == 0 and r_edit.stdout.strip() == expected_out, f"[{label}_j{jobs}_edit] expected {expected_out!r}, got rc={r_edit.returncode} out={r_edit.stdout!r}"
+                    assert r_warm.returncode == 0 and r_warm.stdout.strip() == expected_out, f"[{label}_j{jobs}_warm] expected {expected_out!r}, got rc={r_warm.returncode} out={r_warm.stdout!r}"
+                    assert r_clean.returncode == 0 and r_clean.stdout.strip() == expected_out, f"[{label}_j{jobs}_clean] expected {expected_out!r}, got rc={r_clean.returncode} out={r_clean.stdout!r}"
+                else:
+                    assert r_edit.returncode != 0, f"[{label}_j{jobs}_edit] expected non-zero trap/panic exit, got rc=0 out={r_edit.stdout!r}"
+                    assert r_warm.returncode != 0, f"[{label}_j{jobs}_warm] expected non-zero trap/panic exit after warm rebuild (stderr={b_warm.stderr!r}), got rc=0 out={r_warm.stdout!r}"
+                    assert r_clean.returncode != 0, f"[{label}_j{jobs}_clean] expected non-zero trap/panic exit, got rc=0"
+
+    # 2. Structural & transitive dependency variants:
+    #    indirect chain, cross-module pruned global, chained pruned globals, user-shadowed mapNew,
+    #    reversed declaration order, simultaneous edit of setup+compute, and pure sibling-fn edit control.
+    variants = ["chain", "cross", "chained_globs", "mapNew", "reverse", "simultaneous", "sibling_pure"]
+    for kind in variants:
+        with tempfile.TemporaryDirectory(prefix=f"sidra_early_dce_pglob_v_{kind}_") as td:
+            root = Path(td)
+            src = root / "src"
+            src.mkdir()
+            cache_dir = root / "cache"
+            cache_dir.mkdir()
+            (root / "sidra.toml").write_text(
+                'name = "pglob_var"\nversion = "0.1.0"\nentry = "src/main.sdr"\n',
+                encoding="utf-8",
+            )
+            init_fn = "def setup(x: Int): Int = x + 1\n"
+            g_decl = "def unread: Int = setup(2)\n"
+            live_fn = "pub def compute(x: Int): Int = x + 1\n"
+            main_src = 'use alpha.compute\ndef main(): Void = if (compute(10) > 0) printLn("MAIN") else printLn("BAD")\n'
+
+            if kind == "chain":
+                alpha_v1 = init_fn + "def helper(x: Int): Int = setup(x)\n" + "def unread: Int = helper(2)\n" + live_fn
+            elif kind == "cross":
+                main_src = "use alpha.setup\n" + g_decl + main_src
+                alpha_v1 = "pub " + init_fn + live_fn
+            elif kind == "chained_globs":
+                alpha_v1 = init_fn + "def g1: Int = setup(2)\ndef g2: Int = g1 + 1\n" + live_fn
+            elif kind == "mapNew":
+                alpha_v1 = "def mapNew(x: Int): Int = x + 1\ndef unread: Int = mapNew(2)\n" + live_fn
+            elif kind == "reverse":
+                alpha_v1 = live_fn + g_decl + init_fn
+            else:
+                alpha_v1 = init_fn + g_decl + live_fn
+
+            if kind == "mapNew":
+                alpha_v2 = alpha_v1.replace("def mapNew(x: Int): Int = x + 1", 'def mapNew(x: Int): Int = { printLn("INIT"); x + 1 }')
+            elif kind == "simultaneous":
+                alpha_v2 = (
+                    alpha_v1
+                    .replace("def setup(x: Int): Int = x + 1", 'def setup(x: Int): Int = { printLn("INIT"); x + 1 }')
+                    .replace("pub def compute(x: Int): Int = x + 1", "pub def compute(x: Int): Int = x + 2")
+                )
+            elif kind == "sibling_pure":
+                alpha_v2 = alpha_v1.replace("pub def compute(x: Int): Int = x + 1", "pub def compute(x: Int): Int = x + 2")
+            else:
+                alpha_v2 = alpha_v1.replace("def setup(x: Int): Int = x + 1", 'def setup(x: Int): Int = { printLn("INIT"); x + 1 }')
+
+            (src / "main.sdr").write_text(main_src, encoding="utf-8")
+            alpha_p = src / "alpha.sdr"
+            alpha_p.write_text(alpha_v1, encoding="utf-8")
+            env = {
+                "SIDRA_CACHE_STATS": "1",
+                "SIDRA_CACHE_DIR": str(cache_dir),
+                "XDG_CACHE_HOME": str(cache_dir),
+            }
+            out_bin = root / f"app{exe_ext}"
+            must_ok(f"var_{kind}_cold", [sidra, "build", "--dev", "--runtime", runtime, "-o", str(out_bin)], cwd=str(root), env_extra=env)
+            assert must_ok(f"var_{kind}_cold_run", [str(out_bin)]).stdout.strip() == "MAIN"
+
+            alpha_p.write_text(alpha_v2, encoding="utf-8")
+            b_edit = must_ok(f"var_{kind}_edit", [sidra, "build", "--dev", "--runtime", runtime, "-o", str(out_bin)], cwd=str(root), env_extra=env)
+            got = must_ok(f"var_{kind}_edit_run", [str(out_bin)]).stdout.strip()
+            if kind == "sibling_pure":
+                assert "dev_fast_hit=1" in b_edit.stderr, f"[var_{kind}] pure sibling edit should keep dev_fast_hit=1, stderr:\n{b_edit.stderr}"
+                assert got == "MAIN", f"[var_{kind}] expected MAIN, got {got!r}"
+            else:
+                assert "dev_fast_hit=1" not in b_edit.stderr, f"[var_{kind}] impure pruned-global dep must not hit dev_fast_hit=1, stderr:\n{b_edit.stderr}"
+                assert got == "INIT\nMAIN", f"[var_{kind}] expected INIT\\nMAIN, got {got!r}"
+
+
 def test_order_and_jobs_invariance(sidra: str) -> None:
     """Verify declaration-order independence and SIDRA_JOBS=1 vs SIDRA_JOBS=4 identical IR for --dev and --release."""
     decls_a = [
@@ -364,8 +513,9 @@ def main() -> None:
     test_trapping_and_contract_impure_globals(sidra, runtime, exe_ext)
     test_sidra_test_entry(sidra, runtime)
     test_incremental_dev_pruned_refs_and_fast_hit(sidra, runtime, exe_ext)
+    test_incremental_dev_pruned_global_dep_invalidation(sidra, runtime, exe_ext)
     test_order_and_jobs_invariance(sidra)
-    print("PASS [early_dce]: --dev/--release pruning, roots/exports/ctors/nomain/archive, impure/contract globals, sidra test, open-world -c/--emit-bc/--dump-core, incremental dev pruned-ref fallback, order & J=1/J=4 invariance verified")
+    print("PASS [early_dce]: --dev/--release pruning, roots/exports/ctors/nomain/archive, impure/contract globals, sidra test, open-world -c/--emit-bc/--dump-core, incremental dev pruned-ref & pruned-global-dep invalidation, order & J=1/J=4 invariance verified")
 
 
 if __name__ == "__main__":

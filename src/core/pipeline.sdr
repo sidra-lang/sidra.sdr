@@ -24,7 +24,7 @@ use diag.{diagGetFile, formatSpanDiag}
 use sym.{SymTable, symTableNew, symIntern}
 use infer.{InferOutput, AdtInfo, VariantInfo, ConceptInfo, InstanceInfo, EffectInfo}
 use infer.unify.{ParConceptSnap, ParInstanceSnap}
-use core.ir.{ClosureSpec, TaggedTerm, CoreArm, TmLit, TmVar, TmGlobalVar, TmLet, TmMatch, TmBlock, TmMakeCls, TmApplyDir, TmApplyCls, ContractMode, coreTermMayHaveSideEffectsWithMemo}
+use core.ir.{ClosureSpec, TaggedTerm, CoreArm, TmLit, TmVar, TmGlobalVar, TmLet, TmMatch, TmBlock, TmMakeCls, TmApplyDir, TmApplyCls, ContractMode, pureTotalIntrinsicNames, coreTermMayHaveSideEffectsWithMemo}
 use core.{
     ContractKeep, ContractErase, ContractCheck, parseContractMode,
     CoreProgram, FunDef, GlobalValDef, ExternDef, KCtx, EscapeInfo, withFunBody, defineFn, mkEtaParamsAndArgs, eraseContractsTerm, inlineTinyLeafFns, isEligibleTinyLeafFn, rewriteTermInlineLeaves, runMonomorphizationWorklist, termHasCheckedOp, transLambda, transformForm
@@ -155,10 +155,15 @@ def buildNativeLinkRoots(
 // globals are pruned before Core optimization / CGU partitioning.
 pub def pruneNativeExecutable(prog: CoreProgram, exports: List String): CoreProgram = {
     let roots = buildNativeLinkRoots(exports, prog.coreExterns, prog.coreExternNames);
-    let (names, liveGlobals) = pruneDeadOptimizedFnsAndGlobals(
+    let (names, liveGlobals, prunedDeps) = pruneDeadOptimizedFnsAndGlobals(
         prog.coreFns, prog.coreFnNames, prog.coreGlobals, prog.coreExterns, prog.coreCExports, prog.coreCtors,
         prog.coreVerifiedFns, prog.coreLiftedFns, Some(roots)
     );
+    let allPrunedDeps = match (prog.corePrunedGlobDeps, prunedDeps) {
+        (Nil, ds) -> ds,
+        (ds, Nil) -> ds,
+        (a, b) -> sortUniqueStrings(listAppend(a, b)),
+    };
     CoreProgram {
         coreFns: prog.coreFns, coreFnNames: names, coreGlobals: liveGlobals,
         coreExterns: prog.coreExterns, coreExternNames: prog.coreExternNames,
@@ -168,6 +173,7 @@ pub def pruneNativeExecutable(prog: CoreProgram, exports: List String): CoreProg
         coreMonoClsOwner: prog.coreMonoClsOwner,
         coreUnseededPolyFns: prog.coreUnseededPolyFns, coreAliasTys: prog.coreAliasTys,
         coreCtfeFolded: prog.coreCtfeFolded,
+        corePrunedGlobDeps: allPrunedDeps,
     }
 }
 
@@ -181,7 +187,7 @@ def pruneDeadOptimizedFnsAndGlobals(
     verifiedFns: Map String Bool,
     liftedFns: Map String Bool,
     linkRoots: Option (Map String Bool)
-): (List String, List GlobalValDef) = {
+): (List String, List GlobalValDef, List String) = {
     let globMap: Map String GlobalValDef = mapNew();
     forEach(globals, (gv: GlobalValDef) -> mapInsert(globMap, gv.gvName, gv));
     let live: Map String Bool = mapNew();
@@ -240,13 +246,51 @@ def pruneDeadOptimizedFnsAndGlobals(
             Nil -> (),
         }
     };
+    // Record the transitive function dependencies whose purity justified omitting
+    // unreachable globals, before dead function bodies are removed from `fns`.
+    let prunedGlobDeps: List String = match linkRoots {
+        Some(_) -> {
+            let depFns: Map String Bool = mapNew();
+            let depGlobs: Map String Bool = mapNew();
+            let depWl: Cell (List String) = cell Nil;
+            let depGwl: Cell (List String) = cell Nil;
+            forEach(globals, (gv: GlobalValDef) ->
+                if (!mapContains(liveGlobs, gv.gvName) && !mapContains(depGlobs, gv.gvName)) {
+                    mapInsert(depGlobs, gv.gvName, true);
+                    depGwl <- Cons(gv.gvName, @depGwl)
+                }
+            );
+            while ((match @depWl { Nil -> false, _ -> true }) || (match @depGwl { Nil -> false, _ -> true })) {
+                match @depWl {
+                    Cons(cur, rest) -> {
+                        depWl <- rest;
+                        forEach(mapGet(fns, cur), (fd: FunDef) ->
+                            scanLiveRefsInTerm(fd.fnBody, fns, globMap, depFns, depGlobs, depWl, depGwl)
+                        )
+                    },
+                    Nil -> (),
+                };
+                match @depGwl {
+                    Cons(gcur, grest) -> {
+                        depGwl <- grest;
+                        forEach(mapGet(globMap, gcur), (gv: GlobalValDef) ->
+                            scanLiveRefsInTerm(gv.gvInit, fns, globMap, depFns, depGlobs, depWl, depGwl)
+                        )
+                    },
+                    Nil -> (),
+                }
+            };
+            sortUniqueStrings(vecToList(mapKeys(depFns)))
+        },
+        None -> Nil,
+    };
     let liveNames = listFilter(fnNames, fnm -> mapContains(live, fnm));
     forEach(fnNames, fnm -> if (!mapContains(live, fnm)) { let _ = mapRemove(fns, fnm); () });
     let liveGlobals = match linkRoots {
         Some(_) -> listFilter(globals, (gv: GlobalValDef) -> mapContains(liveGlobs, gv.gvName)),
         None -> globals,
     };
-    (liveNames, liveGlobals)
+    (liveNames, liveGlobals, prunedGlobDeps)
 }
 
 def runCoreOptPasses(
@@ -266,7 +310,7 @@ def runCoreOptPasses(
     compactOpt: Bool,
     inlineAfterAccum: Bool,
     linkRootsOpt: Option (Map String Bool)
-): (List String, List GlobalValDef, Int) = {
+): (List String, List GlobalValDef, Int, List String) = {
     let (nsFus, gFus) = fuseCoreStreams(
         fns, origins, fnNames, globals, externs, cExports, adtReg, skipFns, nextBinderId
     );
@@ -278,11 +322,11 @@ def runCoreOptPasses(
         fns, cprOut.cprNames, cprOut.cprGlobals, externs, ctorMap, cExports, skipFns,
         nextBinderId, compactOpt, makeLabelFolder(fns, externs, adtReg, strLitPure)
     );
-    let (nsComb, gComb) = match linkRootsOpt {
+    let (nsComb, gComb, midPrunedDeps) = match linkRootsOpt {
         Some(_) -> pruneDeadOptimizedFnsAndGlobals(
             fns, nsComb0, gComb0, externs, cExports, ctors, verifiedFns, liftedFns, linkRootsOpt
         ),
-        None -> (nsComb0, gComb0),
+        None -> (nsComb0, gComb0, Nil),
     };
     if (!compactOpt) {
         foldSmallMutualRecSccs(
@@ -302,13 +346,18 @@ def runCoreOptPasses(
     let (gCtfe, ctfeFolded) = optimizeCoreCtfe(
         fns, nsAcc, gLicm, externs, adtReg, strLitPure
     );
-    let (nsLive, gLive) = pruneDeadOptimizedFnsAndGlobals(
+    let (nsLive, gLive, endPrunedDeps) = pruneDeadOptimizedFnsAndGlobals(
         fns, nsAcc, gCtfe, externs, cExports, ctors, verifiedFns, liftedFns, linkRootsOpt
     );
+    let optPrunedDeps = match (midPrunedDeps, endPrunedDeps) {
+        (Nil, ds) -> ds,
+        (ds, Nil) -> ds,
+        (a, b) -> sortUniqueStrings(listAppend(a, b)),
+    };
     let gFinal = compileMatchTreesInProgram(
         fns, nsLive, gLive, adtReg, nextBinderId, strLitPure
     );
-    (nsLive, gFinal, ctfeFolded)
+    (nsLive, gFinal, ctfeFolded, optPrunedDeps)
 }
 
 pub def prepareVerifiedOptCore(
@@ -373,7 +422,7 @@ pub def prepareVerifiedOptCore(
                     None -> (),
                 }
             });
-            let (nsOpt, sdrOpt2, voptCtfeFolded) = runCoreOptPasses(
+            let (nsOpt, sdrOpt2, voptCtfeFolded, _) = runCoreOptPasses(
                 fns2, prog.coreOrigFnNames, prog.coreFnNames, @curGlobals, prog.coreExterns,
                 prog.coreCExports, prog.coreCtors, prog.coreAdtReg, voptCtorMap,
                 prog.coreVerifiedFns, prog.coreLiftedFns, safeFns, nextBinderId, false, false, None
@@ -399,6 +448,7 @@ pub def prepareVerifiedOptCore(
         coreUnseededPolyFns: prog.coreUnseededPolyFns,
         coreAliasTys: prog.coreAliasTys,
         coreCtfeFolded: finalCtfeFolded,
+        corePrunedGlobDeps: prog.corePrunedGlobDeps,
     }
 }
 
@@ -1132,6 +1182,7 @@ def lowerToCoreInternal(inf: InferOutput, escapeMode: EscapeAnalysisMode, runInl
             coreUnseededPolyFns: Nil,
             coreAliasTys: Nil,
             coreCtfeFolded: 0,
+            corePrunedGlobDeps: Nil,
         }, None))
     } else {
                             let cExportList = pre.lpoCExports;
@@ -1141,15 +1192,15 @@ def lowerToCoreInternal(inf: InferOutput, escapeMode: EscapeAnalysisMode, runInl
                                 Some(earlyRoots) -> Some(buildNativeLinkRoots(earlyRoots, ctx.kExterns, externNamesSorted)),
                                 None -> None,
                             };
-                            let (concreteNames1, concreteGlobals1) = match earlyLinkRootsOpt {
+                            let (concreteNames1, concreteGlobals1, prePrunedGlobDeps) = match earlyLinkRootsOpt {
                                 Some(_) ->
                                     pruneDeadOptimizedFnsAndGlobals(
                                         concreteFns, pre.lpoNames, pre.lpoGlobals, ctx.kExterns,
                                         cExportList, ctorList, ctx.kVerifiedFns, ctx.kLiftedFnSet, earlyLinkRootsOpt
                                     ),
-                                None -> (pre.lpoNames, pre.lpoGlobals),
+                                None -> (pre.lpoNames, pre.lpoGlobals, Nil),
                             };
-                            let (concreteNames, concreteGlobals, coreCtfeFolded) =
+                            let (concreteNames, concreteGlobals, coreCtfeFolded, optPrunedGlobDeps) =
                                 if (runInline && match parsedContractMode { ContractKeep -> false, _ -> true }) {
                                     let nextBinderId = cell 0;
                                     let emptySkip: Map String Bool = mapNew();
@@ -1163,7 +1214,12 @@ def lowerToCoreInternal(inf: InferOutput, escapeMode: EscapeAnalysisMode, runInl
                                         ctx.kVerifiedFns, ctx.kLiftedFnSet, emptySkip, nextBinderId,
                                         compactOpt, true, earlyLinkRootsOpt
                                     )
-                                } else (concreteNames1, concreteGlobals1, 0);
+                                } else (concreteNames1, concreteGlobals1, 0, Nil);
+                            let allPrunedGlobDeps = match (prePrunedGlobDeps, optPrunedGlobDeps) {
+                                (Nil, ds) -> ds,
+                                (ds, Nil) -> ds,
+                                (a, b) -> sortUniqueStrings(listAppend(a, b)),
+                            };
                             if (!runInline) {
                                 let lookupConcreteFn = (fnm: String) -> mapGet(concreteFns, fnm);
                                 match parsedContractMode {
@@ -1285,6 +1341,7 @@ def lowerToCoreInternal(inf: InferOutput, escapeMode: EscapeAnalysisMode, runInl
                                 coreUnseededPolyFns: listRev(@ctx.kUnseededPolyRev),
                                 coreAliasTys: pre.lpoAliasTys,
                                 coreCtfeFolded: coreCtfeFolded,
+                                corePrunedGlobDeps: allPrunedGlobDeps,
                             }, seedOpt))
                             }
 }
@@ -1535,8 +1592,9 @@ pub def lowerDirtyDefsToCoreIncremental(
     savedGlobals: List GlobalValDef,
     savedExterns: Map String ExternDef,
     savedExternNames: List String,
+    prunedGlobDeps: List String,
     contractMode: String
-): Result (Map String FunDef, List String, Map String Bool) String = {
+): Result (Map String FunDef, List String, Map String Bool, List String) String = {
     let parsedContractMode = parseContractMode(contractMode);
     let ctorMap: Map String (String, VariantInfo) = mapWithCapacity(128);
     forEach(inf.adtNames, adtName ->
@@ -1773,6 +1831,48 @@ pub def lowerDirtyDefsToCoreIncremental(
                                 ContractCheck -> lowerTailRecInProgramFns(ctx, dirtyFns2, dirtyNames2, lookupKnownFn, savedExterns, true),
                                 ContractErase -> lowerTailRecInProgramFns(ctx, dirtyFns2, dirtyNames2, lookupKnownFn, savedExterns, false),
                             };
+                            // Verify that any dirty function whose purity previously justified
+                            // pruning an unreachable global initializer is still provably pure.
+                            let prunedGlobDepImpure = cell false;
+                            let extraPrunedGlobDepsRev: Cell (List String) = cell Nil;
+                            match prunedGlobDeps {
+                                Nil -> (),
+                                _ -> {
+                                    let purityExterns: Map String ExternDef = mapWithCapacity(mapLen(savedExterns) + 16);
+                                    forEach(savedExternNames, enm ->
+                                        forEach(mapGet(savedExterns, enm), (ed: ExternDef) -> mapInsert(purityExterns, enm, ed))
+                                    );
+                                    forEach(pureTotalIntrinsicNames(), inm ->
+                                        if (mapContains(topDefFnSet, inm) && !mapContains(dirtyFns2, inm) && !mapContains(purityExterns, inm)) {
+                                            mapInsert(purityExterns, inm, ExternDef {
+                                                extName: inm, extLink: inm, extTy: TyVoid,
+                                                extNoAlloc: false, extIsFnPtr: false, extIsStdlib: false,
+                                            })
+                                        }
+                                    );
+                                    let purityMemo: Map String Bool = mapNew();
+                                    forEach(prunedGlobDeps, fnm -> if (!@prunedGlobDepImpure) {
+                                        match mapGet(dirtyFns2, fnm) {
+                                            Some(fd) ->
+                                                if (mapContains(missingSpecFns, fnm)
+                                                    || coreTermMayHaveSideEffectsWithMemo(fd.fnBody, dirtyFns2, purityExterns, purityMemo)) {
+                                                    prunedGlobDepImpure <- true
+                                                },
+                                            None ->
+                                                if (mapContains(dirtyIdentSet, fnm)) {
+                                                    prunedGlobDepImpure <- true
+                                                },
+                                        }
+                                    });
+                                    if (!@prunedGlobDepImpure) {
+                                        forEach(vecToList(mapKeys(purityMemo)), depNm ->
+                                            extraPrunedGlobDepsRev <- Cons(depNm, @extraPrunedGlobDepsRev)
+                                        )
+                                    }
+                                },
+                            };
+                            if (@prunedGlobDepImpure) Err("sdrcgu:pruned_glob_dep_impure")
+                            else {
                             let dirtyLive: Map String Bool = mapNew();
                             let wl: Cell (List String) = cell Nil;
                             let missingRef = cell false;
@@ -1810,7 +1910,8 @@ pub def lowerDirtyDefsToCoreIncremental(
                                 forEach(dirtyNames2, fnm ->
                                     if (!mapContains(dirtyLive, fnm)) { let _ = mapRemove(dirtyFns2, fnm); () }
                                 );
-                                Ok((dirtyFns2, liveDirtyNames, ctx.kLiftedFnSet))
+                                Ok((dirtyFns2, liveDirtyNames, ctx.kLiftedFnSet, listRev(@extraPrunedGlobDepsRev)))
+                            }
                             }
                         },
                     }
