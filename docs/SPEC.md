@@ -100,6 +100,8 @@ A block `{ s1; s2; expr }` evaluates statements separated by `;` and yields the 
   - When `else` is omitted, `if (cond) thenExpr` desugars to `if (cond) thenExpr else ()` (so the `then` branch must have type `Void`). Standard dangling-else resolution attaches `else` to the nearest enclosing `if`.
 - **Loop**: `while (cond) bodyExpr` (or with loop contracts `while (cond) invariant ... decreases ... bodyExpr`)
   - Parentheses around `cond` are **required**; `bodyExpr` may be any expression (a bare expression or a `{ ... }` block). Evaluates to `Void`.
+- **For Loop**: `for <pat> in <iter> { ... }` (or with loop contracts `for <pat> in <iter> invariant ... decreases ... { ... }`)
+  - Top-level bare record literals (`Upper { ... }`) are disallowed directly in `<iter>` so `{` unambiguously starts the loop body; parenthesize record literals inside a `for` header (e.g. `for x in (Rows { xs }).xs { ... }`). Evaluates to `Void`.
 - **Pattern Match**:
   ```sidra
   match scrutinee {

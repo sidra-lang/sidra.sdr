@@ -1545,8 +1545,8 @@ def main(): Void = {
 EOF
 assert_fmt_invariant "cond_paren_positive" "$TMP_DIR/cond_paren_positive.sdr" "-5|9|1|2|20|4|10|3"
 
-# Verify `for` iterator single-field struct shorthand boundaries (projection, `?`, nested `if`, infix,
-# contracts, chained shorthands, and loop-post operator preservation) + formatter invariance
+# Verify `for` header no-bare-struct rule (parenthesized record literals, call args, `if` then-branch,
+# contracts, and unambiguous loop-post operator preservation) + formatter invariance
 cat > "$TMP_DIR/for_header_shorthand_edges.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
@@ -1564,16 +1564,16 @@ def optRows(r: Rows): Option (List Int) = Some(r.xs)
 
 def testProj(xs: List Int, tick: Void): Int = {
     let acc = cell 0;
-    for x in Rows { xs }.xs { acc <- @acc + x };
-    for _ in Rows { xs }.xs { tick };
+    for x in (Rows { xs }).xs { acc <- @acc + x };
+    for _ in (Rows { xs }).xs { tick };
     @acc
 }
 
 def testTry(xs: List Int, tick: Void): Option Int = {
     let acc = cell 0;
     let opt = Some(xs);
-    for x in OptRows { opt }.opt? { acc <- @acc + x };
-    for _ in OptRows { opt }.opt? { tick };
+    for x in (OptRows { opt }).opt? { acc <- @acc + x };
+    for _ in (OptRows { opt }).opt? { tick };
     for x in optRows(Rows { xs })? { acc <- @acc + x };
     Some(@acc)
 }
@@ -1588,20 +1588,20 @@ def testTryDirect(xs: List Int): Option Int = {
 def testNestedIf(flag: Bool, xs: List Int, ys: List Int): Int = {
     let acc = cell 0;
     for x in if (flag) Rows { xs }.xs else ys { acc <- @acc + x };
-    for x in if (!flag) ys else Rows { xs }.xs { acc <- @acc + x };
+    for x in if (!flag) ys else (Rows { xs }).xs { acc <- @acc + x };
     for x in if (flag) (Rows { xs }).xs else ys { acc <- @acc + x };
     @acc
 }
 
 def testInfixAndContracts(value: Int, ys: List Int, tick: Void): Int = {
     let acc = cell 0;
-    for x in Box { value } <+> Ready { acc <- @acc + x };
-    for _ in Box { value } <-> ys { tick };
-    for x in Box { value } <+> Ready invariant @acc >= 0 { acc <- @acc + x };
-    for _ in Box { value } <+> Ready invariant true { tick };
-    for _ in Box { value } <**> Box { value } { tick };
+    for x in (Box { value }) <+> Ready { acc <- @acc + x };
+    for _ in (Box { value }) <-> ys { tick };
+    for x in (Box { value }) <+> Ready invariant @acc >= 0 { acc <- @acc + x };
+    for _ in (Box { value }) <+> Ready invariant true { tick };
+    for _ in (Box { value }) <**> (Box { value }) { tick };
     for _ in (Box { value } <+> Ready) { tick };
-    for _ in Box { value: value } <+> Ready { tick };
+    for _ in (Box { value: value }) <+> Ready { tick };
     let post1 = for _ in Nil { tick } <#> Box { value };
     let post2 = for value in Nil { tick } <#> Box { value };
     @acc + post1 + post2
@@ -1617,6 +1617,21 @@ def main(): Void = {
 }
 EOF
 assert_fmt_invariant "for_header_shorthand_edges" "$TMP_DIR/for_header_shorthand_edges.sdr" "6|18|6|15|28"
+
+# Negative: bare top-level record literals in `for` headers are rejected (must parenthesize)
+cat > "$TMP_DIR/neg_for_bare_struct_proj.sdr" << 'EOF'
+data Rows { xs: List Int }
+def visit(xs: List Int): Void = for x in Rows { xs }.xs { () }
+def main(): Void = ()
+EOF
+assert_diag "neg_for_bare_struct_proj" "$TMP_DIR/neg_for_bare_struct_proj.sdr" "error[syntax]:"
+
+cat > "$TMP_DIR/neg_for_bare_struct_explicit.sdr" << 'EOF'
+data Rows { xs: List Int }
+def visit(xs: List Int): Void = for x in Rows { xs: xs }.xs { () }
+def main(): Void = ()
+EOF
+assert_diag "neg_for_bare_struct_explicit" "$TMP_DIR/neg_for_bare_struct_explicit.sdr" "error[syntax]:"
 
 # Multi-package `for` iterator vs suffix scope regression (cold & warm build cache)
 "$PYTHON" - "$ABS_SIDRA" "$ABS_RT" "$TMP_DIR" "$EXE_EXT" << 'PYEOF'
@@ -1643,12 +1658,12 @@ data Tag { Ready, Done }
 data Box { value: Int }
 def (<+>)(x: Box, t: Tag): List Int = { printLn(intToStr(x.value)); [x.value] }
 def value: Int = 7
-pub def test(): Void = for value in Box { value } <+> Ready { () }
+pub def test(): Void = for value in (Box { value }) <+> Ready { () }
 """, "7"),
     ("iter_proj", """use std.str.intToStr
 data Rows { value: List Int }
 def value: List Int = [7]
-pub def test(): Void = for value in Rows { value }.value { printLn(intToStr(value)) }
+pub def test(): Void = for value in (Rows { value }).value { printLn(intToStr(value)) }
 """, "7"),
     ("suffix", """use std.str.intToStr
 data Box { value: Int }
