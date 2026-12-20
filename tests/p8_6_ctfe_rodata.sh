@@ -1053,4 +1053,55 @@ PYEOF
     -x ir "$TMP_DIR/wide_tuple_budget.ll" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/wide_tuple_budget$EXE_EXT"
 assert_eq "wide_tuple_budget_o2" "601" "$("$TMP_DIR/wide_tuple_budget$EXE_EXT")"
 
+# String label decisions in monomorphic functions. Check the optimized
+# module, not just runtime output (which is identical before folding).
+for jobs in 1 4; do
+    SIDRA_JOBS="$jobs" "$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e tests/ctfe_labels.sdr -o "$TMP_DIR/labels.ll"
+    verify_ir "$TMP_DIR/labels.ll"
+    if grep -Eq '__sdr_fn_classId\(|call i1 @__sdr_str_eq_len\(' "$TMP_DIR/labels.ll"; then
+        echo "FAIL [label_ctfe]: static ctorName/withCtor classifier survived" >&2
+        exit 1
+    fi
+    link_ir -O2 "$TMP_DIR/labels.ll" "$TMP_DIR/labels$EXE_EXT"
+    assert_eq "label_ctfe_jobs_$jobs" "B0C11E2F3A4D5G6H7" "$("$TMP_DIR/labels$EXE_EXT")"
+done
+
+# A dynamic label shadows a literal. An argument expression and a callee
+# with a side effect must both run, including in a match guard.
+cat > "$TMP_DIR/label_effects.sdr" <<'EOF'
+use std.str.intToStr
+def log: Cell String = cell ""
+def next(): String = { log <- @log + "a"; "B" }
+def effect(s: String): Int = if (s == "A") { log <- @log + "b"; 1 } else 2
+def classify(s: String): Int =
+    if (s == "A") 1 else if (s == "B") 2 else if (s == "C") 3
+    else if (s == "D") 4 else if (s == "E") 5 else if (s == "F") 6 else 7
+def read(input: Option String): Int = {
+    let name = "A";
+    let saved = classify(name);
+    match input {
+        Some(name) if (effect("A") == 1) -> saved + classify(name),
+        _ -> 0,
+    }
+}
+def main(): Void = {
+    let result = read(Some(next()));
+    let value = classify(next());
+    printLn(@log + "|" + intToStr(result) + "|" + intToStr(value))
+}
+EOF
+"$ABS_SIDRA_BIN" build --no-cache -O2 --runtime "$SIDRA_RUNTIME" "$TMP_DIR/label_effects.sdr" -o "$TMP_DIR/label_effects$EXE_EXT"
+assert_eq "label_effects" "aba|3|2" "$("$TMP_DIR/label_effects$EXE_EXT")"
+
+# Reuse the same positive source under an overridden string comparator.
+{
+    echo 'pub extern "memcmp" def customMemcmp(a: Ptr, b: Ptr, n: Int): Int32 = 1i32'
+    cat tests/ctfe_labels.sdr
+} > "$TMP_DIR/label_shadow.sdr"
+"$ABS_SIDRA_BIN" build --no-cache --no-project -O2 -e "$TMP_DIR/label_shadow.sdr" -o "$TMP_DIR/label_shadow.ll"
+if ! grep -q 'call .*@__sdr_fn_classId(' "$TMP_DIR/label_shadow.ll"; then
+    echo "FAIL [label_shadow]: expected a runtime classifier with custom memcmp" >&2
+    exit 1
+fi
+
 echo "PASS [p8_6_ctfe_rodata]: all P8.6 CTFE & .rodata static constant baking tests passed"
