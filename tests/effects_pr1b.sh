@@ -348,13 +348,20 @@ EOF
 run_native_and_check "t04d_l3_cond_nontail_native" "$TMP_DIR/t04d_l3_cond_nontail.sdr" "11"
 
 cat > "$TMP_DIR/t04e_l3_double_resume.sdr" << 'EOF'
+use std.str.intToStr
 effect Clock { def nowMs(): Int }
-def main(): Int = match Clock.nowMs() { effect Clock.nowMs() -> { let _ = resume(1); resume(2) } }
+def main(): Void = printLn(intToStr(match Clock.nowMs() { effect Clock.nowMs() -> { let _ = resume(1); resume(2) } }))
+EOF
+run_native_and_check "t04e_l3_implicit_multishot_native" "$TMP_DIR/t04e_l3_double_resume.sdr" "2"
+
+cat > "$TMP_DIR/t04e2_l3_oneshot_double_resume.sdr" << 'EOF'
+effect Clock { def nowMs(): Int }
+def main(): Int = match Clock.nowMs() { effect Clock.nowMs(), k -> { let _ = resumeWith(k, 1); resumeWith(k, 2) } }
 EOF
 set +e
-"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$TMP_DIR/t04e_l3_double_resume.sdr" -o "$TMP_DIR/t04e_bin$EXE_EXT" >/dev/null 2>&1
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$TMP_DIR/t04e2_l3_oneshot_double_resume.sdr" -o "$TMP_DIR/t04e2_bin$EXE_EXT" >/dev/null 2>&1
 b_rc=$?
-err_out="$("$TMP_DIR/t04e_bin$EXE_EXT" 2>&1)"
+err_out="$("$TMP_DIR/t04e2_bin$EXE_EXT" 2>&1)"
 r_rc=$?
 set -e
 if [ "$b_rc" -ne 0 ] || [ "$r_rc" -eq 0 ] || ! printf '%s\n' "$err_out" | grep -q "continuation already resumed"; then
