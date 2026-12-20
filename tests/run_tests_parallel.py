@@ -261,6 +261,9 @@ def main():
             r"^(?:if\s+!?\s*|!?\s*)?(?:[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|\S+)\s+)*([A-Za-z_][A-Za-z0-9_]*)\b"
         )
         py_call_re = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+        for_in_re = re.compile(r"^for\s+[A-Za-z_][A-Za-z0-9_]*\s+in\s+([^;]+);\s*do\b")
+        darwin_if_re = re.compile(r'^if\s+\[\s*"\$UNAME_S"\s*=\s*"?Darwin"?\s*\];\s*then\b')
+        is_darwin_host = sys.platform == "darwin"
         file_lines_cache = {}
         part_slices_cache = {}
         file_helpers_cache = {}
@@ -282,6 +285,8 @@ def main():
             if assign_only_re.match(s) and not assign_exec_re.search(s):
                 return 0
             if sidra_inv_re.search(s):
+                if s.startswith("if ! ") or s.startswith("! "):
+                    return 45
                 if heavy_flag_re.search(s):
                     c = 180
                     if "--no-cache" in s:
@@ -317,6 +322,8 @@ def main():
                             depth += lines[j].count("{") - lines[j].count("}")
                             j += 1
                         cost = sum(_line_cmd_cost(bl) for bl in lines[i + 1 : j])
+                        if "reject" in fname.lower() or "expect_err" in fname.lower():
+                            cost = min(cost, 120)
                         if cost > 0:
                             sh_helpers[fname] = (cost, i, j)
                         i = j
@@ -383,26 +390,45 @@ def main():
             def_ranges.extend((st, en) for (_, st, en) in py_helpers.values())
             w = len(lines)
             n_comp_imports = 0
+            skip_darwin_depth = 0
+            loop_mult = 1
             for idx, l in enumerate(lines):
                 abs_ln = start_offset + idx
                 if any(st <= abs_ln < en for st, en in def_ranges):
                     continue
+                s = l.strip()
+                if not is_darwin_host:
+                    if skip_darwin_depth > 0:
+                        if s.startswith("if "):
+                            skip_darwin_depth += 1
+                        elif s == "fi":
+                            skip_darwin_depth -= 1
+                        continue
+                    if darwin_if_re.match(s):
+                        skip_darwin_depth = 1
+                        continue
+                if loop_mult == 1:
+                    m_for = for_in_re.match(s)
+                    if m_for:
+                        words = m_for.group(1).strip().split()
+                        if len(words) >= 2 and all("$" not in x and "*" not in x for x in words):
+                            loop_mult = min(len(words), 6)
+                elif s == "done":
+                    loop_mult = 1
                 if compiler_mod_re.search(l):
                     n_comp_imports += 1
                 c = _line_cmd_cost(l)
                 if c > 0:
-                    w += c
-                else:
-                    s = l.strip()
-                    if s and not s.startswith("#"):
-                        if sh_helpers:
-                            m_cmd = sh_cmd_word_re.match(s)
-                            if m_cmd and m_cmd.group(1) in sh_helpers:
-                                w += sh_helpers[m_cmd.group(1)][0]
-                        if py_helpers:
-                            for callee in py_call_re.findall(s):
-                                if callee in py_helpers:
-                                    w += py_helpers[callee][0]
+                    w += c * loop_mult
+                elif s and not s.startswith("#"):
+                    if sh_helpers:
+                        m_cmd = sh_cmd_word_re.match(s)
+                        if m_cmd and m_cmd.group(1) in sh_helpers:
+                            w += sh_helpers[m_cmd.group(1)][0] * loop_mult
+                    if py_helpers:
+                        for callee in py_call_re.findall(s):
+                            if callee in py_helpers:
+                                w += py_helpers[callee][0]
                 if depth < 1:
                     for rel in ext_test_re.findall(l):
                         if rel in seen_files:
