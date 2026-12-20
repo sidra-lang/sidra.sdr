@@ -20,7 +20,7 @@ use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys, mapLen}
 use std.str.{intToStr, strStartsWith}
 use ast.{
     Type, TyVoid, TyCon, TyArr, TyTuple, TyComp,
-    tyEffEmpty, isEffEmptyType, composeTypes, typeHasTyVar,
+    tyEffEmpty, isEffEmptyType, composeTypes,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     schemeBody, sortUniqueStrings, typesEqual, forEachZip, assocLookup,
     VarDecl, Pattern, PatVar, PatTuple, PatCtor, PatStruct,
@@ -28,7 +28,7 @@ use ast.{
 }
 use infer.{
     VariantInfo, AdtInfo, EffectInfo, EffectOpInfo,
-    mangleType, applyExplicitSubst, buildPairMap
+    applyExplicitSubst, buildPairMap
 }
 use core.ir.{
     ClosureSpec, TaggedTerm, CoreArm,
@@ -732,160 +732,129 @@ def collectMatchingAtomKeysInType(
     },
 }
 
-// Identify ADTs whose variant field types directly or transitively name a concrete
-// effect ID (e.g. `data Job a { run: () -> a / Probe a }`). Ordinary containers
-// (`Option`, `List`, `Vec`, `Box`) and `KEff`-parameterized ADTs (`data Runner e`)
-// do not name a concrete `effId` in their schema and are excluded.
-def typeMentionsAnyEffId(ty: Type, effReg: Map String EffectInfo, hidingAdts: Map String Bool): Bool = match ty {
+// Single-pass O(N) structural collectors for ADT-involved effect IDs (zero ADT instantiation
+// or cross-ADT recursion, guaranteeing immediate termination on non-regular recursive ADTs):
+// 1. Any concrete `effId` mentioned in any non-`$Eff*` ADT declaration's `vi.fieldTypes`
+//    (e.g. `data Job a { run: () -> a / Probe a }`, `data Nest a { ..., Run(() -> Int / Tick) }`).
+// 2. Any concrete `effId` passed as a `KEff` type argument to an ADT anywhere in the program
+//    (e.g. `Runner Tick`, `Runner {Tick, Ask Int}`, `NestE Tick Int`).
+// Such `effId` families keep their original name and conservatively unify at their global max
+// layer, while ordinary containers holding closures (`Option (() -> Int / State Int)`) and all
+// non-ADT effects keep full L1/L2/L3 layer isolation.
+def collectAllEffIdsInType(ty: Type, effReg: Map String EffectInfo, out: Map String Bool): Void = match ty {
     TyComp(TyComp(TyCon(c), _), _) if (c == "$EffCons") ->
-        if (isEffEmptyType(ty)) false
-        else {
+        if (!isEffEmptyType(ty)) {
             let (entries, _) = unrollEffRowCore(ty);
-            any(entries, entry -> {
+            forEach(entries, entry -> {
                 let (eid, targs) = entry;
-                mapContains(effReg, eid) || any(targs, ta -> typeMentionsAnyEffId(ta, effReg, hidingAdts))
+                if (mapContains(effReg, eid)) mapInsert(out, eid, true);
+                forEach(targs, ta -> collectAllEffIdsInType(ta, effReg, out))
             })
         },
-    TyArr(_, eff, ps, r) ->
-        (!isEffEmptyType(eff) && {
+    TyArr(_, eff, ps, r) -> {
+        if (!isEffEmptyType(eff)) {
             let (entries, _) = unrollEffRowCore(eff);
-            any(entries, entry -> {
+            forEach(entries, entry -> {
                 let (eid, targs) = entry;
-                mapContains(effReg, eid) || any(targs, ta -> typeMentionsAnyEffId(ta, effReg, hidingAdts))
+                if (mapContains(effReg, eid)) mapInsert(out, eid, true);
+                forEach(targs, ta -> collectAllEffIdsInType(ta, effReg, out))
             })
-        })
-        || any(ps, p -> typeMentionsAnyEffId(p, effReg, hidingAdts))
-        || typeMentionsAnyEffId(r, effReg, hidingAdts),
-    TyComp(TyComp(TyComp(TyCon("Resume"), a), r), eff) ->
-        typeMentionsAnyEffId(a, effReg, hidingAdts)
-        || typeMentionsAnyEffId(r, effReg, hidingAdts)
-        || (!isEffEmptyType(eff) && {
+        };
+        forEach(ps, p -> collectAllEffIdsInType(p, effReg, out));
+        collectAllEffIdsInType(r, effReg, out)
+    },
+    TyComp(TyComp(TyComp(TyCon("Resume"), a), r), eff) -> {
+        collectAllEffIdsInType(a, effReg, out);
+        collectAllEffIdsInType(r, effReg, out);
+        if (!isEffEmptyType(eff)) {
             let (entries, _) = unrollEffRowCore(eff);
-            any(entries, entry -> {
+            forEach(entries, entry -> {
                 let (eid, targs) = entry;
-                mapContains(effReg, eid) || any(targs, ta -> typeMentionsAnyEffId(ta, effReg, hidingAdts))
+                if (mapContains(effReg, eid)) mapInsert(out, eid, true);
+                forEach(targs, ta -> collectAllEffIdsInType(ta, effReg, out))
             })
-        }),
-    TyTuple(es) -> any(es, e -> typeMentionsAnyEffId(e, effReg, hidingAdts)),
+        }
+    },
+    TyTuple(es) -> forEach(es, e -> collectAllEffIdsInType(e, effReg, out)),
     _ -> match typeHeadName(ty) {
-        Some(hn) if (mapContains(effReg, hn) || mapContains(hidingAdts, hn)) -> true,
+        Some(eid) if (mapContains(effReg, eid)) -> {
+            mapInsert(out, eid, true);
+            forEach(extractTypeArgs(ty), ta -> collectAllEffIdsInType(ta, effReg, out))
+        },
         _ -> match ty {
-            TyComp(b, a) ->
-                typeMentionsAnyEffId(b, effReg, hidingAdts)
-                || typeMentionsAnyEffId(a, effReg, hidingAdts),
-            _ -> false,
+            TyComp(b, a) -> {
+                collectAllEffIdsInType(b, effReg, out);
+                collectAllEffIdsInType(a, effReg, out)
+            },
+            _ -> (),
         },
     },
 }
 
-def computeEffectHidingAdts(adtReg: Map String AdtInfo, effReg: Map String EffectInfo): Map String Bool = {
-    let hiding: Map String Bool = mapNew();
-    let adtNames = sortUniqueStrings(vecToList(mapKeys(adtReg)));
-    let changed = cell true;
-    while (@changed) {
-        changed <- false;
-        forEach(adtNames, anm ->
-            if (!strStartsWith(anm, "$Eff") && !mapContains(hiding, anm)) {
-                forEach(mapGet(adtReg, anm), (ai: AdtInfo) ->
-                    if (any(ai.variants, (vi: VariantInfo) -> any(vi.fieldTypes, ft -> typeMentionsAnyEffId(ft, effReg, hiding)))) {
-                        mapInsert(hiding, anm, true);
-                        changed <- true
-                    }
-                )
-            }
-        )
-    };
-    hiding
+def isConcreteEffArgType(ty: Type, effReg: Map String EffectInfo): Bool = match ty {
+    TyComp(TyComp(TyCon(c), _), _) if (c == "$EffCons") -> !isEffEmptyType(ty),
+    _ -> match typeHeadName(ty) {
+        Some(eid) -> mapContains(effReg, eid),
+        None -> false,
+    },
 }
 
-// Instantiate concrete occurrences of effect-hiding ADTs (e.g. `Job Int`) to discover
-// and pin the concrete effect atoms stored in their fields (`Probe Int`) so construction
-// and unpacking across separate functions agree on a single consistent layer.
-def collectHiddenAdtEffsInType(
-    ty: Type,
-    adtReg: Map String AdtInfo,
-    effReg: Map String EffectInfo,
-    hidingAdts: Map String Bool,
-    atomToEffId: Map String String,
-    atomToTargs: Map String (List Type),
-    hiddenAtoms: Map String Bool,
-    visitedInsts: Map String Bool
-): Void = {
-    match typeHeadName(ty) {
-        Some(anm) if (mapContains(hidingAdts, anm)) -> {
-            let targs = extractTypeArgs(ty);
-            if (!any(targs, typeHasTyVar)) {
-                let instKey = mangleType(composeTypes(Cons(TyCon(anm), targs)));
-                if (!mapContains(visitedInsts, instKey)) {
-                    mapInsert(visitedInsts, instKey, true);
-                    forEach(mapGet(adtReg, anm), (ai: AdtInfo) -> {
-                        let sub = buildPairMap(ai.typeParams, targs);
-                        forEach(ai.variants, (vi: VariantInfo) ->
-                            forEach(vi.fieldTypes, ft -> {
-                                let instFt = applyExplicitSubst(ft, sub);
-                                let foundEffIds: Map String String = mapNew();
-                                let foundTargs: Map String (List Type) = mapNew();
-                                collectAllAtomKeysInType(instFt, effReg, foundEffIds, foundTargs);
-                                forEach(sortUniqueStrings(vecToList(mapKeys(foundEffIds))), k -> {
-                                    mapInsert(hiddenAtoms, k, true);
-                                    forEach(mapGet(foundEffIds, k), eid -> mapInsert(atomToEffId, k, eid));
-                                    forEach(mapGet(foundTargs, k), tas -> mapInsert(atomToTargs, k, tas))
-                                });
-                                collectHiddenAdtEffsInType(instFt, adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts)
-                            })
-                        )
-                    })
-                }
-            }
+def collectAdtKeffArgsInType(ty: Type, effReg: Map String EffectInfo, out: Map String Bool): Void = match ty {
+    TyComp(TyComp(TyCon(c), _), _) if (c == "$EffCons") ->
+        if (!isEffEmptyType(ty)) {
+            let (entries, _) = unrollEffRowCore(ty);
+            forEach(entries, entry -> {
+                let (_, targs) = entry;
+                forEach(targs, ta -> collectAdtKeffArgsInType(ta, effReg, out))
+            })
         },
-        _ -> (),
-    };
-    match ty {
-        TyArr(_, eff, ps, r) -> {
-            if (!isEffEmptyType(eff)) {
-                let (entries, _) = unrollEffRowCore(eff);
-                forEach(entries, entry -> {
-                    let (_, targs) = entry;
-                    forEach(targs, ta -> collectHiddenAdtEffsInType(ta, adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts))
-                })
-            };
-            forEach(ps, p -> collectHiddenAdtEffsInType(p, adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts));
-            collectHiddenAdtEffsInType(r, adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts)
-        },
-        TyTuple(es) -> forEach(es, e -> collectHiddenAdtEffsInType(e, adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts)),
-        TyComp(b, a) -> {
-            collectHiddenAdtEffsInType(b, adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts);
-            collectHiddenAdtEffsInType(a, adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts)
-        },
-        _ -> (),
-    }
+    TyArr(_, eff, ps, r) -> {
+        if (!isEffEmptyType(eff)) {
+            let (entries, _) = unrollEffRowCore(eff);
+            forEach(entries, entry -> {
+                let (_, targs) = entry;
+                forEach(targs, ta -> collectAdtKeffArgsInType(ta, effReg, out))
+            })
+        };
+        forEach(ps, p -> collectAdtKeffArgsInType(p, effReg, out));
+        collectAdtKeffArgsInType(r, effReg, out)
+    },
+    TyComp(TyComp(TyComp(TyCon("Resume"), a), r), eff) -> {
+        collectAdtKeffArgsInType(a, effReg, out);
+        collectAdtKeffArgsInType(r, effReg, out);
+        if (!isEffEmptyType(eff)) {
+            let (entries, _) = unrollEffRowCore(eff);
+            forEach(entries, entry -> {
+                let (_, targs) = entry;
+                forEach(targs, ta -> collectAdtKeffArgsInType(ta, effReg, out))
+            })
+        }
+    },
+    TyTuple(es) -> forEach(es, e -> collectAdtKeffArgsInType(e, effReg, out)),
+    TyComp(_, _) -> match typeHeadName(ty) {
+        Some(hn) if (!mapContains(effReg, hn) && !strStartsWith(hn, "$Eff")) ->
+            forEach(extractTypeArgs(ty), ta -> {
+                if (isConcreteEffArgType(ta, effReg)) collectAllEffIdsInType(ta, effReg, out);
+                collectAdtKeffArgsInType(ta, effReg, out)
+            }),
+        _ -> forEach(extractTypeArgs(ty), ta -> collectAdtKeffArgsInType(ta, effReg, out)),
+    },
+    _ -> (),
 }
 
-def collectHiddenAdtEffsInTerm(
-    tm: TaggedTerm,
-    adtReg: Map String AdtInfo,
-    effReg: Map String EffectInfo,
-    hidingAdts: Map String Bool,
-    atomToEffId: Map String String,
-    atomToTargs: Map String (List Type),
-    hiddenAtoms: Map String Bool,
-    visitedInsts: Map String Bool
-): Void = {
-    collectHiddenAdtEffsInType(schemeBody(tm.tscm), adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts);
+def collectAdtKeffArgsInTerm(tm: TaggedTerm, effReg: Map String EffectInfo, out: Map String Bool): Void = {
+    collectAdtKeffArgsInType(schemeBody(tm.tscm), effReg, out);
     match tm.tnode {
-        TmApplyDir(vd, _) ->
-            collectHiddenAdtEffsInType(schemeBody(vd.vscm), adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts),
-        TmLet(vd, _, _) ->
-            collectHiddenAdtEffsInType(schemeBody(vd.vscm), adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts),
-        TmMakeCls(vd, _, _) ->
-            collectHiddenAdtEffsInType(schemeBody(vd.vscm), adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts),
+        TmApplyDir(vd, _) -> collectAdtKeffArgsInType(schemeBody(vd.vscm), effReg, out),
+        TmLet(vd, _, _) -> collectAdtKeffArgsInType(schemeBody(vd.vscm), effReg, out),
+        TmMakeCls(vd, _, _) -> collectAdtKeffArgsInType(schemeBody(vd.vscm), effReg, out),
         TmMakeData(_, _, _, ftys, targs) -> {
-            forEach(ftys, t -> collectHiddenAdtEffsInType(t, adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts));
-            forEach(targs, t -> collectHiddenAdtEffsInType(t, adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts))
+            forEach(ftys, t -> collectAdtKeffArgsInType(t, effReg, out));
+            forEach(targs, t -> collectAdtKeffArgsInType(t, effReg, out))
         },
         _ -> (),
     };
-    eachChild(tm, c -> collectHiddenAdtEffsInTerm(c, adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts))
+    eachChild(tm, c -> collectAdtKeffArgsInTerm(c, effReg, out))
 }
 
 // Check if `effId` appears in any of its own op param/ret types (e.g. `Conc.spawn`).
@@ -2241,44 +2210,45 @@ pub def planAndSpecializeEffects(
     let (fns1, globals1) = trimHandlerOpOuterEffs(ctx, fns0, fnNames0, globals0, origOpLookup);
     let (abortCls1, abortSlots1) = computeAbortClsAndSlots(fns1, fnNames0, globals1);
 
-    // Step 3: collect all concrete effect atoms & handler sites (including those hidden inside instantiated effect-hiding ADTs)
+    // Step 3: collect all concrete effect atoms, ADT-involved effect IDs (O(N) single pass), and handler sites
     let atomToEffId: Map String String = mapNew();
     let atomToTargs: Map String (List Type) = mapNew();
-    let hidingAdts = computeEffectHidingAdts(ctx.kAdtReg, effReg);
-    let hiddenAdtAtoms: Map String Bool = mapNew();
-    let visitedAdtInsts: Map String Bool = mapNew();
+    let adtPinnedEffIds: Map String Bool = mapNew();
+    forEach(ctx.kAdtNames, anm ->
+        if (!strStartsWith(anm, "$Eff")) {
+            forEach(mapGet(ctx.kAdtReg, anm), (ai: AdtInfo) ->
+                forEach(ai.variants, (vi: VariantInfo) ->
+                    forEach(vi.fieldTypes, ft -> collectAllEffIdsInType(ft, effReg, adtPinnedEffIds))
+                )
+            )
+        }
+    );
     forEach(fnNames0, fnm ->
         forEach(mapGet(fns1, fnm), (fd: FunDef) -> {
             collectAllAtomKeysInType(schemeBody(fd.fnScm), effReg, atomToEffId, atomToTargs);
             forEach(fd.fnParams, (p: VarDecl) -> collectAllAtomKeysInType(schemeBody(p.vscm), effReg, atomToEffId, atomToTargs));
             forEach(fd.fnFvs, (fv: VarDecl) -> collectAllAtomKeysInType(schemeBody(fv.vscm), effReg, atomToEffId, atomToTargs));
             collectAllAtomKeysInTerm(fd.fnBody, effReg, atomToEffId, atomToTargs);
-            if (mapLen(hidingAdts) > 0) {
-                collectHiddenAdtEffsInType(schemeBody(fd.fnScm), ctx.kAdtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAdtAtoms, visitedAdtInsts);
-                forEach(fd.fnParams, (p: VarDecl) -> collectHiddenAdtEffsInType(schemeBody(p.vscm), ctx.kAdtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAdtAtoms, visitedAdtInsts));
-                forEach(fd.fnFvs, (fv: VarDecl) -> collectHiddenAdtEffsInType(schemeBody(fv.vscm), ctx.kAdtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAdtAtoms, visitedAdtInsts));
-                collectHiddenAdtEffsInTerm(fd.fnBody, ctx.kAdtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAdtAtoms, visitedAdtInsts)
-            }
+            collectAdtKeffArgsInType(schemeBody(fd.fnScm), effReg, adtPinnedEffIds);
+            forEach(fd.fnParams, (p: VarDecl) -> collectAdtKeffArgsInType(schemeBody(p.vscm), effReg, adtPinnedEffIds));
+            forEach(fd.fnFvs, (fv: VarDecl) -> collectAdtKeffArgsInType(schemeBody(fv.vscm), effReg, adtPinnedEffIds));
+            collectAdtKeffArgsInTerm(fd.fnBody, effReg, adtPinnedEffIds)
         })
     );
     forEach(globals1, (g: GlobalValDef) -> {
         collectAllAtomKeysInType(g.gvTy, effReg, atomToEffId, atomToTargs);
         collectAllAtomKeysInTerm(g.gvInit, effReg, atomToEffId, atomToTargs);
-        if (mapLen(hidingAdts) > 0) {
-            collectHiddenAdtEffsInType(g.gvTy, ctx.kAdtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAdtAtoms, visitedAdtInsts);
-            collectHiddenAdtEffsInTerm(g.gvInit, ctx.kAdtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAdtAtoms, visitedAdtInsts)
-        }
+        collectAdtKeffArgsInType(g.gvTy, effReg, adtPinnedEffIds);
+        collectAdtKeffArgsInTerm(g.gvInit, effReg, adtPinnedEffIds)
     });
-    if (mapLen(hidingAdts) > 0) {
-        forEach(sortUniqueStrings(vecToList(mapKeys(effReg))), eid ->
-            forEach(mapGet(effReg, eid), (ei: EffectInfo) ->
-                forEach(ei.eiOps, (op: EffectOpInfo) -> {
-                    forEach(op.eoiParamTys, pt -> collectHiddenAdtEffsInType(pt, ctx.kAdtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAdtAtoms, visitedAdtInsts));
-                    collectHiddenAdtEffsInType(op.eoiRetTy, ctx.kAdtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAdtAtoms, visitedAdtInsts)
-                })
-            )
+    forEach(sortUniqueStrings(vecToList(mapKeys(effReg))), eid ->
+        forEach(mapGet(effReg, eid), (ei: EffectInfo) ->
+            forEach(ei.eiOps, (op: EffectOpInfo) -> {
+                forEach(op.eoiParamTys, pt -> collectAdtKeffArgsInType(pt, effReg, adtPinnedEffIds));
+                collectAdtKeffArgsInType(op.eoiRetTy, effReg, adtPinnedEffIds)
+            })
         )
-    };
+    );
 
     let sitesRev: Cell (List HandlerEvSite) = cell Nil;
     forEach(fnNames0, fnm ->
@@ -2336,7 +2306,8 @@ pub def planAndSpecializeEffects(
             if (l < curMin) mapInsert(atomMin, s.hesAtomKey, l)
         }
     });
-    // Propagate maxLayer along trimmed outer-eff dependencies
+    // Propagate maxLayer along trimmed outer-eff dependencies, and conservatively unify
+    // any ADT-involved `effId` family to its global max layer across all atoms.
     let boundChanged = cell true;
     while (@boundChanged) {
         boundChanged <- false;
@@ -2352,14 +2323,48 @@ pub def planAndSpecializeEffects(
                 mapInsert(atomMax, s.hesAtomKey, @siteMax);
                 boundChanged <- true
             }
-        })
+        });
+        if (mapLen(adtPinnedEffIds) > 0) {
+            let pinnedFamMax: Map String Int = mapNew();
+            forEach(allAtomKeys, k ->
+                forEach(mapGet(atomToEffId, k), eid ->
+                    if (mapContains(adtPinnedEffIds, eid)) {
+                        let am = unwrapOr(mapGet(atomMax, k), effLayerL1());
+                        let pm = unwrapOr(mapGet(pinnedFamMax, eid), effLayerL1());
+                        if (am > pm) mapInsert(pinnedFamMax, eid, am)
+                    }
+                )
+            );
+            forEach(allAtomKeys, k ->
+                forEach(mapGet(atomToEffId, k), eid ->
+                    if (mapContains(adtPinnedEffIds, eid)) {
+                        let pm = unwrapOr(mapGet(pinnedFamMax, eid), effLayerL1());
+                        let curMax = unwrapOr(mapGet(atomMax, k), effLayerL1());
+                        if (pm > curMax) {
+                            mapInsert(atomMax, k, pm);
+                            boundChanged <- true
+                        }
+                    }
+                )
+            )
+        }
+    };
+    // Any ADT-pinned `effId` keeps a single conservative layer (`atomMin == atomMax`).
+    if (mapLen(adtPinnedEffIds) > 0) {
+        forEach(allAtomKeys, k ->
+            forEach(mapGet(atomToEffId, k), eid ->
+                if (mapContains(adtPinnedEffIds, eid)) {
+                    mapInsert(atomMin, k, unwrapOr(mapGet(atomMax, k), effLayerL1()))
+                }
+            )
+        )
     };
     // Propagate minLayer (an atom's minLayer is the minimum over all its handler sites of siteMin)
     let minChanged = cell true;
     while (@minChanged) {
         minChanged <- false;
         forEach(allAtomKeys, k ->
-            if (mapContains(atomHasHandler, k)) {
+            if (mapContains(atomHasHandler, k) && !match mapGet(atomToEffId, k) { Some(eid) -> mapContains(adtPinnedEffIds, eid), None -> false }) {
                 let bl = unwrapOr(mapGet(atomBase, k), effLayerL1());
                 let bestMin = cell effLayerL3();
                 forEach(sites, (s: HandlerEvSite) ->
@@ -2403,7 +2408,7 @@ pub def planAndSpecializeEffects(
     forEach(sortUniqueStrings(vecToList(mapKeys(effIdMin))), eid -> {
         let mn = unwrapOr(mapGet(effIdMin, eid), effLayerL1());
         let mx = unwrapOr(mapGet(effIdMax, eid), effLayerL1());
-        if (mn < mx) mapInsert(splitEffIds, eid, true)
+        if (mn < mx && !mapContains(adtPinnedEffIds, eid)) mapInsert(splitEffIds, eid, true)
     });
 
     if (mapLen(splitEffIds) == 0) {
@@ -2416,8 +2421,7 @@ pub def planAndSpecializeEffects(
             epoAbortClsSet: abortCls1, epoAbortSlots: abortSlots1,
         }
     } else {
-        // Identify pinned atoms (appearing in concrete non-poly ADTs, instantiated effect-hiding ADTs,
-        // globals, or cross-effect signatures)
+        // Identify pinned atoms (appearing in globals or cross-effect signatures)
         let crossEffIds: Map String Bool = mapNew();
         collectCrossEffectReferencedEffIds(effReg, crossEffIds);
         let pinnedAtoms: Map String Bool = mapNew();
@@ -2426,22 +2430,9 @@ pub def planAndSpecializeEffects(
             forEach(mapGet(atomToEffId, k), eid ->
                 if (mapContains(splitEffIds, eid)) {
                     mapInsert(allSplitAtoms, k, true);
-                    if (mapContains(crossEffIds, eid) || mapContains(hiddenAdtAtoms, k)) mapInsert(pinnedAtoms, k, true)
+                    if (mapContains(crossEffIds, eid)) mapInsert(pinnedAtoms, k, true)
                 }
             )
-        );
-        forEach(ctx.kAdtNames, anm ->
-            if (!strStartsWith(anm, "$Eff")) {
-                forEach(mapGet(ctx.kAdtReg, anm), (ai: AdtInfo) ->
-                    match ai.typeParams {
-                        Nil ->
-                            forEach(ai.variants, (vi: VariantInfo) ->
-                                forEach(vi.fieldTypes, ft -> collectMatchingAtomKeysInType(ft, effReg, allSplitAtoms, pinnedAtoms))
-                            ),
-                        _ -> (),
-                    }
-                )
-            }
         );
         forEach(globals1, (g: GlobalValDef) -> collectMatchingAtomKeysInType(g.gvTy, effReg, allSplitAtoms, pinnedAtoms));
 
