@@ -32146,6 +32146,117 @@ for reg in i1_allocas:
 
 print("OK: P6.5 TRMC IR invariants verified")
 PYEOF
+
+# Escape + TRMC regression:
+# 1) Nullary/unboxed ADT constructors (e.g. derived Eq enums) and zero-fv closures must not pollute
+#    `escFnHasStack`, while containment propagation for boxed-inside-unboxed ADTs remains sound.
+# 2) TRMC candidates with genuine local stack-allocable temps/cells must prefer O(1)-stack TRMC over
+#    local stack promotion and never be degraded by `tryLowerTailRecFn` into non-tail recursion.
+# 3) `SIDRA_JOBS=1` vs `SIDRA_JOBS=4` must emit identical Core & LLVM IR.
+cat > "$T100_DIR/trmc_escape_unboxed.sdr" << 'EOF'
+use std.list.{listFilter, listMap, listLen}
+use std.conc.{spawn, await}
+use std.str.{intToStr}
+
+extern "gc_collect_major" def collectNow(): Void
+
+data Role {
+    RUser,
+    RAssistant,
+    RWorker,
+    RToolCall,
+    RToolResult,
+    RHandover,
+    RSystem,
+} : Eq
+
+data Entry {
+    seq: Int,
+    role: Role,
+}
+
+data LargeBox {
+    f0: Int, f1: Int, f2: Int, f3: Int,
+    f4: Int, f5: Int, f6: Int, f7: Int,
+    f8: Int,
+}
+
+data SmallUnboxed {
+    bx: LargeBox,
+    tag: Int,
+}
+
+def checkBox(b: LargeBox): Bool = b.f0 >= 0
+
+def wrapEscaping(n: Int): SmallUnboxed = {
+    let b = LargeBox { f0: n, f1: 1, f2: 2, f3: 3, f4: 4, f5: 5, f6: 6, f7: 7, f8: 8 };
+    SmallUnboxed { bx: b, tag: 1 }
+}
+
+def filterRole(xs: List Entry, seen: Int): List Entry =
+    listFilter(xs, (e: Entry) -> e.role != RUser || e.seq <= seen)
+
+def filterLocalAlloc(xs: List Entry, seen: Int): List Entry =
+    listFilter(xs, (e: Entry) -> {
+        let c = cell e.seq;
+        let tmp = LargeBox { f0: @c, f1: 1, f2: 2, f3: 3, f4: 4, f5: 5, f6: 6, f7: 7, f8: 8 };
+        checkBox(tmp) && e.seq <= seen
+    })
+
+def mapLocalCell(xs: List Entry): List Int =
+    listMap(xs, (e: Entry) -> {
+        let c = cell e.seq;
+        @c + 1
+    })
+
+def main(): Void = {
+    let w = wrapEscaping(42);
+    collectNow();
+    let xs: Cell (List Entry) = cell Nil;
+    let i = cell 0;
+    while (@i < 25000) {
+        xs <- Cons(Entry { seq: @i, role: RAssistant }, @xs);
+        i <- @i + 1
+    };
+    let list0 = @xs;
+    let t = spawn(() -> {
+        let y1 = filterRole(list0, 25000);
+        let y2 = filterLocalAlloc(list0, 25000);
+        let y3 = mapLocalCell(list0);
+        intToStr(w.bx.f0) + "," + intToStr(listLen(y1)) + "," + intToStr(listLen(y2)) + "," + intToStr(listLen(y3))
+    });
+    printLn(await(t))
+}
+EOF
+SIDRA_JOBS=1 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" --dump-core "$T100_DIR/trmc_esc_j1.core" -e -o "$T100_DIR/trmc_esc_j1.ll" "$T100_DIR/trmc_escape_unboxed.sdr"
+SIDRA_JOBS=4 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" --dump-core "$T100_DIR/trmc_esc_j4.core" -e -o "$T100_DIR/trmc_esc_j4.ll" "$T100_DIR/trmc_escape_unboxed.sdr"
+diff -u "$T100_DIR/trmc_esc_j1.core" "$T100_DIR/trmc_esc_j4.core"
+diff -u "$T100_DIR/trmc_esc_j1.ll" "$T100_DIR/trmc_esc_j4.ll"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -o "$T100_DIR/trmc_esc_o2" "$T100_DIR/trmc_escape_unboxed.sdr"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" --dev -o "$T100_DIR/trmc_esc_dev" "$T100_DIR/trmc_escape_unboxed.sdr"
+T65_ESC_O2=$("$T100_DIR/trmc_esc_o2")
+T65_ESC_DEV=$("$T100_DIR/trmc_esc_dev")
+if [ "$T65_ESC_O2" != "42,25000,25000,25000" ] || [ "$T65_ESC_DEV" != "42,25000,25000,25000" ]; then
+    echo "FAIL [p65_trmc_escape_unboxed]: expected 42,25000,25000,25000, got O2='$T65_ESC_O2' dev='$T65_ESC_DEV'" >&2
+    exit 1
+fi
+"$PYTHON" - "$T100_DIR/trmc_esc_j1.core" "$T100_DIR/trmc_esc_j1.ll" << 'PYEOF'
+import re, sys
+core_txt = open(sys.argv[1], encoding="utf-8").read()
+ir_txt = open(sys.argv[2], encoding="utf-8").read()
+
+# Containment soundness: boxed `b` stored inside escaping unboxed `SmallUnboxed` must NOT be stack-promoted.
+assert '(fn-stack "wrapEscaping"' not in core_txt, f"wrapEscaping must not stack-promote escaping inner boxed ADT:\n{core_txt}"
+
+# Both `listFilter` specializations must use `trmc.loop` and NOT degrade into `__tr_done_` + non-tail recursion.
+filter_fns = list(re.finditer(r'^define internal [^\n]*@"?(__sdr_fn_std\.list\.listFilter[^"\s(]+)"?\([^\n]*\n(.*?^\})', ir_txt, re.M | re.S))
+assert len(filter_fns) >= 2, f"expected >=2 listFilter definitions, found {len(filter_fns)}"
+for m in filter_fns:
+    name, body = m.group(1), m.group(2)
+    assert "trmc.loop" in body, f"{name} lost Native TRMC:\n{body}"
+    assert name not in body, f"{name} still has recursive self-call:\n{body}"
+print("OK: P6.5 escape-vs-TRMC invariants verified")
+PYEOF
 echo "PASS [p65_trmc]: TRMC verified across Native (-O2 & --dev 512KiB), JS, WasmGC, evacuating GC, and LLVM IR invariants"
 PASS=$((PASS + 1))
 
