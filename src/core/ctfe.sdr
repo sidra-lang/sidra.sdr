@@ -1,6 +1,6 @@
 // Core IR Restricted Compile-Time Function Evaluation (`core.ctfe`)
 //
-// Evaluates strictly immutable, concrete-typed top-level `GlobalValDef` initializers
+// Evaluates string-to-tag decisions and immutable, concrete global initializers
 // under bounded fuel, call-depth, and output-size budgets, folding them into standard
 // variable-free Core IR constant trees (`TmLit`, `TmTuple`, `TmMakeData`) so Native,
 // JS, and WasmGC all benefit uniformly and Lean 4 `sidra-check` validates unchanged.
@@ -971,6 +971,76 @@ def ctfeValToCoreTerm(sp: Span, v: CtfeVal): TaggedTerm = match v {
 // Top-Level Pass Entry Point
 // ============================================================================
 
+def newCtfeCtx(
+    fns: Map String FunDef,
+    externs: Map String ExternDef,
+    adtReg: Map String AdtInfo,
+    strCmpPure: Bool
+): CtfeCtx = CtfeCtx {
+    ctFns: fns,
+    ctExterns: externs,
+    ctAdtReg: adtReg,
+    ctTyCache: mapNew(),
+    ctFoldedGlobals: mapNew(),
+    ctStrCmpPure: strCmpPure,
+    ctFuel: cell ctfeMaxFuel(),
+    ctNodesLeft: cell ctfeMaxNodes(),
+    ctValAllocsLeft: cell ctfeMaxValAllocs(),
+    ctStrBytesLeft: cell ctfeMaxTotalStrBytes(),
+}
+
+def resetCtfeBudget(ctx: CtfeCtx): Void = {
+    ctx.ctFuel <- ctfeMaxFuel();
+    ctx.ctNodesLeft <- ctfeMaxNodes();
+    ctx.ctValAllocsLeft <- ctfeMaxValAllocs();
+    ctx.ctStrBytesLeft <- ctfeMaxTotalStrBytes()
+}
+
+// A bounded decision tree over one label. Reject all other operations,
+// even in a branch the current label would not select.
+def labelDecision(t: TaggedTerm, param: String, depth: Int, remaining: Cell Int): Bool =
+    if (depth > ctfeMaxDepth() || @remaining <= 0) false
+    else {
+        remaining <- @remaining - 1;
+        match t.tnode {
+            TmLit(LitInt(_)) -> true,
+            TmIf(c, yes, no) -> match c.tnode {
+                TmBin(OpEq, a, b) -> match (a.tnode, b.tnode) {
+                    (TmVar(v), TmLit(LitStr(_))) if (v == param) ->
+                        labelDecision(yes, param, depth + 1, remaining)
+                        && labelDecision(no, param, depth + 1, remaining),
+                    _ -> false,
+                },
+                _ -> false,
+            },
+            _ -> false,
+        }
+    }
+
+// HOF knows the lexical value of a constructor label. Keep this
+// evaluator separate from the later, ordered global initializer pass.
+pub def makeLabelFolder(
+    fns: Map String FunDef, externs: Map String ExternDef,
+    adtReg: Map String AdtInfo, strCmpPure: Bool
+): Option ((FunDef, String) -> Option Lit) =
+    if (!strCmpPure) None
+    else {
+        let ctx = newCtfeCtx(fns, externs, adtReg, strCmpPure);
+        Some((fd: FunDef, label: String) -> match (fd.fnFvs, fd.fnParams) {
+            (Nil, Cons(p, Nil)) if (labelDecision(fd.fnBody, p.vname, 0, cell ctfeMaxNodes())) -> {
+                resetCtfeBudget(ctx);
+                let env = mapNew();
+                let arg = evalCtfeLit(ctx, LitStr(label), TyCon("String"))?;
+                mapInsert(env, p.vname, arg);
+                match evalCtfeTerm(ctx, fd.fnBody, env, 0) {
+                    Some(CvLit(lit, _)) -> Some(lit),
+                    _ -> None,
+                }
+            },
+            _ -> None,
+        })
+    }
+
 pub def optimizeCoreCtfe(
     fns: Map String FunDef,
     fnNames: List String,
@@ -980,28 +1050,12 @@ pub def optimizeCoreCtfe(
     strCmpPure: Bool
 ): (List GlobalValDef, Int) = {
     let _ = fnNames;
-    let tyCache: Map String Bool = mapNew();
-    let foldedGlobals: Map String CtfeVal = mapNew();
+    let ctx = newCtfeCtx(fns, externs, adtReg, strCmpPure);
     let foldedCount = cell 0;
-    let ctx = CtfeCtx {
-        ctFns: fns,
-        ctExterns: externs,
-        ctAdtReg: adtReg,
-        ctTyCache: tyCache,
-        ctFoldedGlobals: foldedGlobals,
-        ctStrCmpPure: strCmpPure,
-        ctFuel: cell ctfeMaxFuel(),
-        ctNodesLeft: cell ctfeMaxNodes(),
-        ctValAllocsLeft: cell ctfeMaxValAllocs(),
-        ctStrBytesLeft: cell ctfeMaxTotalStrBytes(),
-    };
     let outGlobals = listMap(globals, (gv: GlobalValDef) ->
-        if (!isCtfeEligibleType(adtReg, tyCache, gv.gvTy)) gv
+        if (!isCtfeEligibleType(adtReg, ctx.ctTyCache, gv.gvTy)) gv
         else {
-            ctx.ctFuel <- ctfeMaxFuel();
-            ctx.ctNodesLeft <- ctfeMaxNodes();
-            ctx.ctValAllocsLeft <- ctfeMaxValAllocs();
-            ctx.ctStrBytesLeft <- ctfeMaxTotalStrBytes();
+            resetCtfeBudget(ctx);
             match evalCtfeTerm(ctx, gv.gvInit, mapNew(), 0) {
                 None -> gv,
                 Some(cv) -> {
@@ -1009,7 +1063,7 @@ pub def optimizeCoreCtfe(
                     let strBytesLeft = cell ctfeMaxTotalStrBytes();
                     if (!checkCtfeValBudgetRec(cv, nodesLeft, strBytesLeft)) gv
                     else {
-                        mapInsert(foldedGlobals, gv.gvName, cv);
+                        mapInsert(ctx.ctFoldedGlobals, gv.gvName, cv);
                         if (!isTermAlreadyConstTree(gv.gvInit)) {
                             foldedCount <- @foldedCount + 1;
                             GlobalValDef {
