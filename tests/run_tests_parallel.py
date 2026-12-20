@@ -246,12 +246,24 @@ def main():
         compiler_mod_re = re.compile(
             r"\buse\s+(?:infer\.(?:concepts|unify|inferProgram)|core\.(?:pipeline|escape|ir|\{)|codegen(?:\.|\b)|parser(?:\.|\b))"
         )
-        heavy_cmd_re = re.compile(
-            r'(?:\$SIDRA_BIN|\bbin_path\b|\bsidra_bin\b|\bsidra\b).*(?:\bbuild\b|\btest\b|\brun\b|-O[0-3]|--target\b|--runtime\b|-o\s)'
+        sidra_inv_re = re.compile(
+            r'(?:\$\{?[A-Z0-9_]*SIDRA[A-Z0-9_]*\}?|\bbin_path\b|\bsidra_bin\b|\bsidra_exe\b|\[\s*(?:sidra|SIDRA|SIDRA_BIN)\s*,|\bsidra\s+(?:build|test|run|check|verify|doc|fmt|lsp|repl)\b)'
+        )
+        heavy_flag_re = re.compile(
+            r'(?:\bbuild\b|\btest\b|\brun\b|\bverify\b|-O[0-3]|--target\b|--runtime\b|--keep-core\b|--dump-core\b|--dev\b|--release\b|-e\b|-o\s|"-o"|"-e"|\$CC\b|\bclang\b|\bnode\b)'
         )
         check_cmd_re = re.compile(r"\bassert_check_(?:ok|err)\b")
+        assign_only_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+        assign_exec_re = re.compile(r"\$\(|`|\bsubprocess\.|\brun_|\bmust_ok\b")
+        sh_fn_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\(\)\s*\{")
+        py_fn_re = re.compile(r"^[ \t]*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+        sh_cmd_word_re = re.compile(
+            r"^(?:if\s+!?\s*|!?\s*)?(?:[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|\S+)\s+)*([A-Za-z_][A-Za-z0-9_]*)\b"
+        )
+        py_call_re = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(")
         file_lines_cache = {}
         part_slices_cache = {}
+        file_helpers_cache = {}
 
         def _read_file_lines(rel_path: str):
             if rel_path not in file_lines_cache:
@@ -263,6 +275,86 @@ def main():
                     file_lines_cache[rel_path] = []
             return file_lines_cache[rel_path]
 
+        def _line_cmd_cost(line: str) -> int:
+            s = line.strip()
+            if not s or s.startswith("#"):
+                return 0
+            if assign_only_re.match(s) and not assign_exec_re.search(s):
+                return 0
+            if sidra_inv_re.search(s):
+                if heavy_flag_re.search(s):
+                    c = 180
+                    if "--no-cache" in s:
+                        c += 80
+                    if "verify" in s and "--dump-core" in s:
+                        c += 1800
+                    if "--src-root src" in s or '"--src-root", "src"' in s:
+                        c += 2500
+                    return c
+                return 45
+            if "subprocess.run(" in s or "subprocess.check_output(" in s:
+                return 180
+            if check_cmd_re.search(s):
+                return 25
+            return 0
+
+        def _get_file_helpers(rel_path: str):
+            if rel_path in file_helpers_cache:
+                return file_helpers_cache[rel_path]
+            lines = _read_file_lines(rel_path)
+            sh_helpers = {}
+            py_helpers = {}
+            n = len(lines)
+            if rel_path.endswith(".sh"):
+                i = 0
+                while i < n:
+                    m = sh_fn_re.match(lines[i])
+                    if m:
+                        fname = m.group(1)
+                        j = i + 1
+                        depth = lines[i].count("{") - lines[i].count("}")
+                        while j < n and depth > 0:
+                            depth += lines[j].count("{") - lines[j].count("}")
+                            j += 1
+                        cost = sum(_line_cmd_cost(bl) for bl in lines[i + 1 : j])
+                        if cost > 0:
+                            sh_helpers[fname] = (cost, i, j)
+                        i = j
+                    else:
+                        i += 1
+                # One-level transitive expansion for shell helpers calling other shell helpers.
+                for fname, (base_cost, st, en) in list(sh_helpers.items()):
+                    extra = 0
+                    for bl in lines[st + 1 : en]:
+                        m_cmd = sh_cmd_word_re.match(bl.strip())
+                        if m_cmd:
+                            other = m_cmd.group(1)
+                            if other != fname and other in sh_helpers:
+                                extra += sh_helpers[other][0]
+                    sh_helpers[fname] = (base_cost + extra, st, en)
+            # Also scan Python helper functions (in `.py` scripts or embedded Python heredocs in `.sh`).
+            if rel_path.endswith((".py", ".sh")):
+                i = 0
+                while i < n:
+                    m = py_fn_re.match(lines[i])
+                    if m and (rel_path.endswith(".py") or not lines[i].lstrip().startswith("def main(")):
+                        fname = m.group(1)
+                        indent = len(lines[i]) - len(lines[i].lstrip())
+                        j = i + 1
+                        while j < n:
+                            lj = lines[j]
+                            if lj.strip() and (len(lj) - len(lj.lstrip())) <= indent:
+                                break
+                            j += 1
+                        cost = sum(_line_cmd_cost(bl) for bl in lines[i + 1 : j])
+                        if cost > 0 and fname not in py_helpers:
+                            py_helpers[fname] = (cost, i, j)
+                        i = j
+                    else:
+                        i += 1
+            file_helpers_cache[rel_path] = (sh_helpers, py_helpers)
+            return sh_helpers, py_helpers
+
         def _script_part_lines(rel_path: str, part_num: int):
             key = (rel_path, part_num)
             if key not in part_slices_cache:
@@ -273,82 +365,75 @@ def main():
                     if m:
                         starts.append((i, int(m.group(1))))
                 sliced = lines
+                st_off = 0
                 for k, (st, p) in enumerate(starts):
                     if p == part_num:
                         en = starts[k + 1][0] if k + 1 < len(starts) else len(lines)
                         sliced = lines[st:en]
+                        st_off = st
                         break
-                part_slices_cache[key] = sliced
+                part_slices_cache[key] = (sliced, st_off)
             return part_slices_cache[key]
 
         def _is_verify_section(body) -> bool:
             return any("test_verify.py" in line for line in body)
 
+        def _score_lines(lines, sh_helpers, py_helpers, start_offset: int, seen_files, depth: int) -> int:
+            def_ranges = [(st, en) for (_, st, en) in sh_helpers.values()]
+            def_ranges.extend((st, en) for (_, st, en) in py_helpers.values())
+            w = len(lines)
+            n_comp_imports = 0
+            for idx, l in enumerate(lines):
+                abs_ln = start_offset + idx
+                if any(st <= abs_ln < en for st, en in def_ranges):
+                    continue
+                if compiler_mod_re.search(l):
+                    n_comp_imports += 1
+                c = _line_cmd_cost(l)
+                if c > 0:
+                    w += c
+                else:
+                    s = l.strip()
+                    if s and not s.startswith("#"):
+                        if sh_helpers:
+                            m_cmd = sh_cmd_word_re.match(s)
+                            if m_cmd and m_cmd.group(1) in sh_helpers:
+                                w += sh_helpers[m_cmd.group(1)][0]
+                        if py_helpers:
+                            for callee in py_call_re.findall(s):
+                                if callee in py_helpers:
+                                    w += py_helpers[callee][0]
+                if depth < 1:
+                    for rel in ext_test_re.findall(l):
+                        if rel in seen_files:
+                            continue
+                        seen_files.add(rel)
+                        ls = _read_file_lines(rel)
+                        if rel.endswith((".sh", ".py")):
+                            sh_h, py_h = _get_file_helpers(rel)
+                            w += _score_lines(ls, sh_h, py_h, 0, seen_files, depth + 1)
+                        else:
+                            w += len(ls)
+                            if any(compiler_mod_re.search(x) for x in ls):
+                                n_comp_imports += 2
+            # Compiler-internal module probes compile `src/`, but cap multiple `use`
+            # statements inside one probe so a single section cannot skew an entire shard.
+            w += min(n_comp_imports, 4) * 1800
+            return w
+
         def _est_weight(item):
-            title = item[1].lower()
             body = item[2]
-            eff_lines = list(body)
-            w = len(body)
             seen = set()
+            w = 0
             for line in body:
                 m_part = part_cmd_re.search(line)
                 if m_part:
                     rel, part_num = m_part.group(1), int(m_part.group(2))
                     seen.add(rel)
-                    sl = _script_part_lines(rel, part_num)
-                    eff_lines.extend(sl)
-                    w += len(sl) * 2
-                for rel in ext_test_re.findall(line):
-                    if rel in seen:
-                        continue
-                    seen.add(rel)
-                    ls = _read_file_lines(rel)
-                    eff_lines.extend(ls)
-                    if rel.endswith(".py"):
-                        w += len(ls) * 2 + 1000
-                    elif rel.endswith(".sh"):
-                        w += len(ls) * 2
-                    else:
-                        w += len(ls)
-
-            n_heavy = 0
-            n_check = 0
-            n_compiler_imports = 0
-            n_nocache_builds = 0
-            for l in eff_lines:
-                if heavy_cmd_re.search(l):
-                    n_heavy += 1
-                elif check_cmd_re.search(l):
-                    n_check += 1
-                if compiler_mod_re.search(l):
-                    n_compiler_imports += 1
-                if '"build"' in l and '"--no-cache"' in l:
-                    n_nocache_builds += 1
-
-            w += n_heavy * 120 + n_check * 15
-            # Compiler-internal module probes compile large swaths of `src/`
-            # (especially costly under Linux 4-vCPU `--dev --no-cache` builds).
-            w += n_compiler_imports * 2000 + n_nocache_builds * 3000
-
-            if any(
-                k in title
-                for k in (
-                    "build cache coverage",
-                    "ctfe & .rodata",
-                    "fiber phase 2",
-                    "trmc",
-                    "sys.poll",
-                    "incremental multi-cgu",
-                    "record update",
-                    "p4.3",
-                    "elastic pool",
-                    "typed-def `.sdrbuild`",
-                    "p4.2 incremental",
-                    "target & filter selection",
-                    "portable stdlib",
-                )
-            ):
-                w += 3000
+                    sl, st_off = _script_part_lines(rel, part_num)
+                    sh_h, py_h = _get_file_helpers(rel)
+                    w += _score_lines(sl, sh_h, py_h, st_off, seen, 0)
+            w += _score_lines(body, {}, {}, 0, seen, 0)
             return w
 
         section_weights = {item[0]: _est_weight(item) for item in parallel_sections}

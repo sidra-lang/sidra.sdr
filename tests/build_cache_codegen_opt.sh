@@ -3,41 +3,9 @@ set -eu
 
 SIDRA_TEST_PREFIX="sidra_bcc_opt"
 . "$(dirname "$0")/lib_test.sh"
-_lt_parse_part_args 3 "$@"
+_lt_parse_part_args 4 "$@"
 
 if _lt_want_part 1; then
-if [ "$UNAME_S" = Darwin ]; then
-    "$PYTHON" tests/incremental_bundle.py "$ABS_SIDRA" "$ABS_RUNTIME" "$TMP_DIR"
-fi
-"$PYTHON" tests/incremental_capture.py "$ABS_SIDRA" "$TMP_DIR"
-"$PYTHON" tests/cache_bin_invariants.py "$ABS_SIDRA" "$ABS_RT" "$TMP_DIR" "$EXE_EXT"
-if [ -z "${PARSEC_PKG_SRC:-}" ]; then
-    "$ABS_SIDRA" fetch >/dev/null
-    PARSEC_PKG_SRC="$("$PYTHON" - sidra.lock << 'PY'
-import glob, os
-cur = None
-hash12 = ""
-for line in open("sidra.lock", encoding="utf-8"):
-    s = line.strip()
-    if s == "[[pkg]]":
-        cur = None
-    elif s.startswith("name = "):
-        cur = s.split('"', 2)[1]
-    elif s.startswith("sha256 = ") and cur == "parsec":
-        hash12 = s.split('"', 2)[1][:12]
-        break
-home = os.environ.get("SIDRA_HOME") or os.path.join(os.path.expanduser("~"), ".sidra")
-for cand in glob.glob(os.path.join(home, "cache", "p", f"parsec-*{hash12}", "src")):
-    if os.path.isdir(cand):
-        print(cand)
-        break
-PY
-)"
-fi
-cp tests/cache_bin_codec.sdr "$TMP_DIR/cache_bin_codec.sdr"
-"$ABS_SIDRA" --dev --contracts=check --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --runtime "$ABS_RT" -o "$TMP_DIR/cache_bin_codec$EXE_EXT" "$TMP_DIR/cache_bin_codec.sdr"
-mkdir -p "$TMP_DIR/codec_rt"
-"$TMP_DIR/cache_bin_codec$EXE_EXT" "$TMP_DIR/codec_rt"
 # ==============================================================================
 # 1. Multi-module + upstream dep project for cache & codegen tests
 # ==============================================================================
@@ -1439,8 +1407,43 @@ for tgt in ["native", "js", "wasm-gc"]:
 PYEOF
 fi
 
+if _lt_want_part 4; then
+if [ "$UNAME_S" = Darwin ]; then
+    "$PYTHON" tests/incremental_bundle.py "$ABS_SIDRA" "$ABS_RUNTIME" "$TMP_DIR"
+fi
+"$PYTHON" tests/incremental_capture.py "$ABS_SIDRA" "$TMP_DIR"
+"$PYTHON" tests/cache_bin_invariants.py "$ABS_SIDRA" "$ABS_RT" "$TMP_DIR" "$EXE_EXT"
+if [ -z "${PARSEC_PKG_SRC:-}" ]; then
+    "$ABS_SIDRA" fetch >/dev/null
+    PARSEC_PKG_SRC="$("$PYTHON" - sidra.lock << 'PY'
+import glob, os
+cur = None
+hash12 = ""
+for line in open("sidra.lock", encoding="utf-8"):
+    s = line.strip()
+    if s == "[[pkg]]":
+        cur = None
+    elif s.startswith("name = "):
+        cur = s.split('"', 2)[1]
+    elif s.startswith("sha256 = ") and cur == "parsec":
+        hash12 = s.split('"', 2)[1][:12]
+        break
+home = os.environ.get("SIDRA_HOME") or os.path.join(os.path.expanduser("~"), ".sidra")
+for cand in glob.glob(os.path.join(home, "cache", "p", f"parsec-*{hash12}", "src")):
+    if os.path.isdir(cand):
+        print(cand)
+        break
+PY
+)"
+fi
+cp tests/cache_bin_codec.sdr "$TMP_DIR/cache_bin_codec.sdr"
+"$ABS_SIDRA" --dev --contracts=check --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --runtime "$ABS_RT" -o "$TMP_DIR/cache_bin_codec$EXE_EXT" "$TMP_DIR/cache_bin_codec.sdr"
+mkdir -p "$TMP_DIR/codec_rt"
+"$TMP_DIR/cache_bin_codec$EXE_EXT" "$TMP_DIR/codec_rt"
+fi
+
 if [ "$SIDRA_TEST_PART" = "all" ]; then
     echo "PASS [build_cache_codegen_opt]: dev_cgu_cache (test & -g), wasm-gc/js caching & artifact verification, pkgName rename, unique-instance & transitive-prereq & solver-query HKT & deferred-origin bpkg invalidation, canonical callback trampolines, scoped cguPreCache, and multi-CGU safepoints/availExt/inbounds/lifetime/TLAB/x86-64 features verified"
 else
-    echo "PASS [build_cache_codegen_opt part $SIDRA_TEST_PART/3]: shard passed!"
+    echo "PASS [build_cache_codegen_opt part $SIDRA_TEST_PART/4]: shard passed!"
 fi

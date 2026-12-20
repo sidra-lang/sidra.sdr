@@ -36165,16 +36165,20 @@ fi
 echo "PASS [fiber_runtime]: M:N work-stealing Fibers, Timer Heap, Fiber-aware MVar/Chan/waitAny/sleepMs, Uncolored Netpoller TCP Echo, NonBlocking/Deadlines/Callbacks, TLS audit & Evacuating STW GC verified"
 PASS=$((PASS + 1))
 
-# 124. Build Cache Coverage & Multi-CGU Codegen Optimizations (Part 1/3)
+# 124. Build Cache Coverage & Multi-CGU Codegen Optimizations (Part 1/4)
 SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" CC="$CC" sh tests/build_cache_codegen_opt.sh --part 1
 PASS=$((PASS + 1))
 
-# 1241. Build Cache Coverage & Multi-CGU Codegen Optimizations (Part 2/3)
+# 1241. Build Cache Coverage & Multi-CGU Codegen Optimizations (Part 2/4)
 SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" CC="$CC" sh tests/build_cache_codegen_opt.sh --part 2
 PASS=$((PASS + 1))
 
-# 1242. Build Cache Coverage & Multi-CGU Codegen Optimizations (Part 3/3)
+# 1242. Build Cache Coverage & Multi-CGU Codegen Optimizations (Part 3/4)
 SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" CC="$CC" sh tests/build_cache_codegen_opt.sh --part 3
+PASS=$((PASS + 1))
+
+# 1243. Build Cache Coverage & Multi-CGU Codegen Optimizations (Part 4/4: incremental bundle/capture & BinCodec)
+SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" CC="$CC" PARSEC_PKG_SRC="$PARSEC_PKG_SRC" sh tests/build_cache_codegen_opt.sh --part 4
 PASS=$((PASS + 1))
 
 # 125. Binary Size Optimizations: Runtime Decoupling (conc.o/gc_verify.o), Native Dead-Strip & --strip, @llvm.used Exports, --no-main Pruning, WasmGC Dedup & Glue Pruning, JS Reachability DCE & Prelude Tree-Shaking
