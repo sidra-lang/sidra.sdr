@@ -251,7 +251,40 @@ def test_direct_layout_api_invariants(sidra: str, repo_root: Path) -> None:
             '    let a1 = mapLen(bst.lvsActiveAdtCount);\n'
             '    let bshort = resTag(validateTypeLayoutIn(benv, bst, bone, 8, false));\n'
             '    let bwarm = resTag(validateTypeLayoutIn(benv, bst, @bcur, 8, false));\n'
-            '    printLn("finite65=" + bcold + "|" + bshort + "|" + bwarm + "|w=" + intToStr(w1) + "/" + intToStr(@bst.lvsTotalWork) + "|c=" + intToStr(c1) + "/" + intToStr(mapLen(bst.lvsValidated)) + "|a=" + intToStr(a1) + "/" + intToStr(mapLen(bst.lvsActiveAdtCount)))\n'
+            '    printLn("finite65=" + bcold + "|" + bshort + "|" + bwarm + "|w=" + intToStr(w1) + "/" + intToStr(@bst.lvsTotalWork) + "|c=" + intToStr(c1) + "/" + intToStr(mapLen(bst.lvsValidated)) + "|a=" + intToStr(a1) + "/" + intToStr(mapLen(bst.lvsActiveAdtCount)));\n'
+            '    // 6. Deep finite HKT Apply^65 and Apply^128 cold vs warm invariance (R4 P1)\n'
+            '    let areg = mapNew();\n'
+            '    mapInsert(areg, "Apply", AdtInfo {\n'
+            '        adtName: "Apply", typeParams: ["f", "a"],\n'
+            '        variants: [mkV("Apply", 0, [TyComp(TyVar("f"), TyVar("a"))])],\n'
+            '        isCStruct: false, isOpaque: false,\n'
+            '    });\n'
+            '    mapInsert(areg, "Leaf", AdtInfo {\n'
+            '        adtName: "Leaf", typeParams: ["a"],\n'
+            '        variants: [mkV("Leaf", 0, [TyVar("a")])],\n'
+            '        isCStruct: false, isOpaque: false,\n'
+            '    });\n'
+            '    let aenv = newLayoutEnvFromAdtReg(areg, ["Apply", "Leaf"], true);\n'
+            '    let mkApply = (d: Int) -> {\n'
+            '        let x = cell TyCon("Leaf");\n'
+            '        let k = cell 0;\n'
+            '        while (@k < d) { x <- TyComp(TyCon("Apply"), @x); k <- @k + 1 };\n'
+            '        TyComp(@x, arr("N1", TyCon("Int")))\n'
+            '    };\n'
+            '    let probeApply = (n: Int) -> {\n'
+            '        let ast = newLayoutValidateState();\n'
+            '        let longT = mkApply(n);\n'
+            '        let shortT = mkApply(if (n > 64) n - 64 else 1);\n'
+            '        let rCold = resTag(validateTypeLayoutIn(aenv, ast, longT, 8, false));\n'
+            '        let aw1 = @ast.lvsTotalWork;\n'
+            '        let ac1 = mapLen(ast.lvsValidated);\n'
+            '        let aa1 = mapLen(ast.lvsActiveAdtCount);\n'
+            '        let rShort = resTag(validateTypeLayoutIn(aenv, ast, shortT, 8, false));\n'
+            '        let rWarm = resTag(validateTypeLayoutIn(aenv, ast, longT, 8, false));\n'
+            '        printLn("apply" + intToStr(n) + "=" + rCold + "|" + rShort + "|" + rWarm + "|w=" + intToStr(aw1) + "/" + intToStr(@ast.lvsTotalWork) + "|c=" + intToStr(ac1) + "/" + intToStr(mapLen(ast.lvsValidated)) + "|a=" + intToStr(aa1) + "/" + intToStr(mapLen(ast.lvsActiveAdtCount)))\n'
+            '    };\n'
+            '    probeApply(65);\n'
+            '    probeApply(128)\n'
             '}\n',
             encoding="utf-8",
         )
@@ -271,6 +304,8 @@ def test_direct_layout_api_invariants(sidra: str, repo_root: Path) -> None:
         assert lines[5] == "nocarr_reach=false", lines
         assert lines[6] == "rb=ok|ok|cached=1|active=0|c_hit=1|a_err=1|b_err=1", lines
         assert lines[7] == "finite65=ok|ok|ok|w=65/65|c=65/65|a=0/0", lines
+        assert lines[8] == "apply65=ok|ok|ok|w=66/66|c=66/66|a=0/0", lines
+        assert lines[9] == "apply128=ok|ok|ok|w=129/129|c=129/129|a=0/0", lines
 
 
 def main() -> int:
@@ -429,6 +464,40 @@ def main() -> int:
         ("box65_bad_long_first", f"{box_hdr}type Many = {b65_bad}\ntype One = Box (CArray N1 Int)\ndef main(): Void = ()\n", False, "Invalid CArray length marker"),
     ]
     for label, src, ok, sub in finite_nest_cases:
+        for jobs in (1, 4):
+            assert_3modes(sidra, z3_bin, f"{label}_j{jobs}", src, ok, sub, jobs=jobs)
+            cases += 1
+
+    # Finite higher-kinded deep nesting (R4 P1): Apply^65 / Apply^128 / LiftApply^65 order independence + impredicative HKT growth guard
+    app_hdr = "data Apply f a { value: f a }\ntype A8 f = Apply (Apply (Apply (Apply (Apply (Apply (Apply (Apply f)))))))\n"
+    a64_opt = "A8 (A8 (A8 (A8 (A8 (A8 (A8 (A8 Option)))))))"
+    a65_ca = f"Apply ({a64_opt}) (CArray N1 Int)"
+    a128_opt = f"A8 (A8 (A8 (A8 (A8 (A8 (A8 (A8 ({a64_opt}))))))))"
+    a128_ca = f"Apply ({a128_opt}) (CArray N1 Int)"
+    a65_simd = f"Apply ({a64_opt}) (Simd L4 Int)"
+    a65_plain = f"Apply ({a64_opt}) Int"
+    a128_plain = f"Apply ({a128_opt}) Int"
+    a65_bad = f"Apply ({a64_opt}) (CArray N0 Int)"
+    lift_hdr = "data LiftApply f a { value: f (Option a) }\ntype L8 f = LiftApply (LiftApply (LiftApply (LiftApply (LiftApply (LiftApply (LiftApply (LiftApply f)))))))\n"
+    l65_ca = "LiftApply (L8 (L8 (L8 (L8 (L8 (L8 (L8 (L8 Option)))))))) (CArray N1 Int)"
+    hkt_nest_cases = [
+        ("apply65_ca_short_first", f"{app_hdr}type One = Apply Option (CArray N1 Int)\ntype Many = {a65_ca}\ndef main(): Void = ()\n", True, ""),
+        ("apply65_ca_long_first", f"{app_hdr}type Many = {a65_ca}\ntype One = Apply Option (CArray N1 Int)\ndef main(): Void = ()\n", True, ""),
+        ("apply65_ca_only", f"{app_hdr}type Many = {a65_ca}\ndef main(): Void = ()\n", True, ""),
+        ("apply128_ca_short_first", f"{app_hdr}type Short = Apply ({a64_opt}) (CArray N1 Int)\ntype Many = {a128_ca}\ndef main(): Void = ()\n", True, ""),
+        ("apply128_ca_long_first", f"{app_hdr}type Many = {a128_ca}\ntype Short = Apply ({a64_opt}) (CArray N1 Int)\ndef main(): Void = ()\n", True, ""),
+        ("apply128_ca_only", f"{app_hdr}type Many = {a128_ca}\ndef main(): Void = ()\n", True, ""),
+        ("apply65_simd_fields_fwd", f"{app_hdr}data Pair {{ a: Apply Option (Simd L4 Int), b: {a65_simd} }}\ndef main(): Void = ()\n", True, ""),
+        ("apply65_simd_fields_rev", f"{app_hdr}data Pair {{ a: {a65_simd}, b: Apply Option (Simd L4 Int) }}\ndef main(): Void = ()\n", True, ""),
+        ("apply65_plain_only", f"{app_hdr}type Many = {a65_plain}\ndef main(): Void = ()\n", True, ""),
+        ("apply128_plain_only", f"{app_hdr}type Many = {a128_plain}\ndef main(): Void = ()\n", True, ""),
+        ("apply65_bad_short_first", f"{app_hdr}type One = Apply Option (CArray N1 Int)\ntype Many = {a65_bad}\ndef main(): Void = ()\n", False, "Invalid CArray length marker"),
+        ("apply65_bad_long_first", f"{app_hdr}type Many = {a65_bad}\ntype One = Apply Option (CArray N1 Int)\ndef main(): Void = ()\n", False, "Invalid CArray length marker"),
+        ("lift65_ca_short_first", f"{lift_hdr}type One = LiftApply Option (CArray N1 Int)\ntype Many = {l65_ca}\ndef main(): Void = ()\n", True, ""),
+        ("lift65_ca_long_first", f"{lift_hdr}type Many = {l65_ca}\ntype One = LiftApply Option (CArray N1 Int)\ndef main(): Void = ()\n", True, ""),
+        ("hkt_grow_via_apply_bad", f"{app_hdr}data GrowApply a {{ Next(Apply GrowApply (Option a)), Leaf(CArray N1 Int) }}\ndef useIt(x: GrowApply Int): Int = 0\ndef main(): Void = ()\n", False, "exceeded concrete expansion limit"),
+    ]
+    for label, src, ok, sub in hkt_nest_cases:
         for jobs in (1, 4):
             assert_3modes(sidra, z3_bin, f"{label}_j{jobs}", src, ok, sub, jobs=jobs)
             cases += 1
