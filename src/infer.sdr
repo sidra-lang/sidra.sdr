@@ -49,15 +49,13 @@ use ast.{
     patBoundNames, strListsExactEqual, shortSymName,
     eachChild, anyChild, anyNode, tryEachChild, mapChildren
 }
-use parser.{formContainsTry}
 use diag.{
     DiagNote, DiagRecord, findClosestName, didYouMeanHint,
     formatSpanDiag, formatSpanDiagHint, formatSpanWarnHint, diagGetFile, diagEmitWarn, diagWarnSeq, diagRestoreWarnSeq,
     diagBeginSpeculativeWarnings, diagCommitSpeculativeWarnings, diagDiscardSpeculativeWarnings,
     diagLastError, diagRestoreLastError, diagRestoreParallelLastError, diagClearParallelRecords,
     diagSnapshotErrorState, diagRestoreErrorState,
-    diagSetErrors, diagTakeErrors, diagClearErrors, diagFormatErrorList,
-    diagSetErrorRecords, diagTakeErrorRecords,
+    diagSetErrors, diagClearErrors, diagFormatErrorList,
     diagPrebuildLineTables, diagSetParallelActive, diagIsBuiltinFile
 }
 use builtins.{isImpureContractPrim, isMutableAllocCallee, isCFnPtrTypedIntrinsic, isFreestandingMode}
@@ -75,6 +73,7 @@ pub use infer.unify.{
 }
 use infer.unify.{
     Kind, KStar, KCap, WantedConstraint, mkWanted, mkWantedWithCaps, PendingFieldConstraint, PendingNumLit, ExpectedOrigin, EoNone, EoAt,
+    TryTarget, TtNone, TtScope, TtDefer, TtContract, TtAssert,
     ConceptQueryDep, recordConceptQuery, TySubst, tySubstNew, cloneInferCtxForRecheck, cloneInferCtxForRecheckFast, typeContainsFresh, cloneInferCtxForPass6Retry,
     substGet, substGetSlot, substInsert, substRemove, substHasNamedLeak, tySubstSetWatched, tySubstWatchSlot, tySubstTakeTouchedSlots,
     tySubstBeginTxn, tySubstCommitTxn, tySubstRollbackTxn, tySubstMarkNumLit, prettyTypeForOrigin, UnannFtvTracker, PendingWarn,
@@ -1351,6 +1350,33 @@ def recordClosureVarCapture(ctx: InferCtx, name: String, instTy: Type, localDept
         },
     }
 
+def formTailSuggestsOption(f: Form): Bool = match f.node {
+    ExVar(v) -> v == "None" || v == "std.option.None",
+    ExApply(c, _) -> match c.node {
+        ExVar(v) -> v == "Some" || v == "std.option.Some",
+        _ -> false,
+    },
+    ExBlock(es) -> match listRev(es) {
+        Cons(last, _) -> formTailSuggestsOption(last),
+        Nil -> false,
+    },
+    ExLet(_, _, b) -> formTailSuggestsOption(b),
+    ExDefer(_, b) -> formTailSuggestsOption(b),
+    ExContract(_, b) -> formTailSuggestsOption(b),
+    ExIf(_, t, e) -> formTailSuggestsOption(t) || formTailSuggestsOption(e),
+    ExMatch(_, arms) -> any(arms, (a: MatchArm) -> formTailSuggestsOption(a.body)),
+    ExHandle(_, valArms, effArms) ->
+        any(valArms, (a: MatchArm) -> formTailSuggestsOption(a.body))
+        || any(effArms, (ea: EffectArm) -> formTailSuggestsOption(ea.eaBody)),
+    _ -> false,
+}
+
+def isTypeVarOrFresh(t: Type): Bool = match t {
+    TyVar(_) -> true,
+    TyFresh(_) -> true,
+    _ -> false,
+}
+
 def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String =
     inferFormExpected(ctx, env, f, None)
 
@@ -1790,6 +1816,16 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
             };
             let savedInLoop = @ctx.inLoop;
             let savedInDefer = @ctx.inDefer;
+            let savedTryTarget = @ctx.tryTarget;
+            let absTryTarget = match bodyExpOpt {
+                Some(et) -> et,
+                None -> freshVar(ctx),
+            };
+            let absTryUsed = cell false;
+            let absHintOpt = match bodyExpOpt {
+                Some(_) -> false,
+                None -> formTailSuggestsOption(body),
+            };
             let savedEffRow = @ctx.curEffRow;
             let savedAllowOnlyParam = @ctx.curEffAllowOnlyParamVars;
             let bodyEff = match expandedEffOpt {
@@ -1841,12 +1877,14 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
             ctx.lamDepth <- savedLamDepth + 1;
             ctx.inLoop <- false;
             ctx.inDefer <- false;
+            ctx.tryTarget <- TtScope(absTryTarget, absTryUsed, absHintOpt);
             ctx.curEffRow <- bodyEff;
             let bodyRes = inferFormExpected(ctx, innerEnv, body, bodyExpOpt);
             ctx.lamStack <- savedLamStack;
             ctx.lamDepth <- savedLamDepth;
             ctx.inLoop <- savedInLoop;
             ctx.inDefer <- savedInDefer;
+            ctx.tryTarget <- savedTryTarget;
             ctx.curEffRow <- savedEffRow;
             if (savedLamDepth > 0) {
                 ctx.curEffAllowOnlyParamVars <- savedAllowOnlyParam
@@ -1859,7 +1897,12 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                     flowTypesWithOrigin(ctx, ert, schemeBody(infBody.ty), 1, tailExprSpan(infBody), retOrigin)?;
                     Some(ert)
                 },
-                None -> None,
+                None -> {
+                    if (@absTryUsed) {
+                        flowTypes(ctx, absTryTarget, schemeBody(infBody.ty), 1, tailExprSpan(infBody))?
+                    };
+                    None
+                },
             };
             let captures = listRev(@frame.lfCapturesRev);
             let emittedCapTys: Map String Bool = mapNew();
@@ -1888,61 +1931,74 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
             Ok(Form { pos: sp, ty: ScmMono(fnTy), annot: f.annot, node: ExAbs(listRev(@newParamsRev), newRetAnn, expandedEffOpt, infBody) })
         },
         ExApply(callee, args) -> {
-            let scriptRetKind = match callee.node {
-                ExVar("$gs$script_ret_res") -> 1,
-                ExVar("$gs$script_ret_opt") -> 2,
-                ExVar("$gs$try_err") -> 3,
-                _ -> 0,
+            let isScriptRet = match callee.node {
+                ExVar("$gs$script_ret") -> true,
+                _ -> false,
             };
-            if (scriptRetKind == 3) {
+            if (isScriptRet) {
                 match args {
                     Cons(arg0, Nil) -> {
                         let ia = inferForm(ctx, env, arg0)?;
-                        let e1 = schemeBody(ia.ty);
-                        let e2 = freshVar(ctx);
-                        ctx.wanted <- Cons(mkWantedWithCaps("$builtin.TryFrom", [e1, e2], sp, currentEnclosingCaps(ctx)), @ctx.wanted);
-                        let fnTy = TyArr(TyVoid, tyEffEmpty(), [e1], e2);
-                        let cForm = mkTypedForm(callee.pos, ScmMono(fnTy), ExVar("$gs$try_err"));
-                        Ok(Form { pos: sp, ty: ScmMono(e2), annot: f.annot, node: ExApply(cForm, [ia]) })
-                    },
-                    _ -> Err(typeErr(sp, "internal error: malformed try error conversion")),
-                }
-            } else if (scriptRetKind != 0) {
-                match args {
-                    Cons(arg0, Nil) -> {
-                        let ia = inferForm(ctx, env, arg0)?;
-                        let argTy = zonkType(ctx.subst, schemeBody(ia.ty));
-                        if (scriptRetKind == 1) {
-                            match argTy {
-                                TyComp(TyComp(TyCon("std.result.Result"), _), _) -> {
+                        let argTy = expandType(ctx, zonkType(ctx.subst, schemeBody(ia.ty)), ia.pos)?;
+                        let targetTyOpt: Option Type = match @ctx.tryTarget {
+                            TtScope(rawT, usedCell, _) -> {
+                                usedCell <- true;
+                                Some(expandType(ctx, zonkType(ctx.subst, rawT), sp)?)
+                            },
+                            _ -> None,
+                        };
+                        let targetIsOpt = match targetTyOpt {
+                            Some(TyComp(TyCon("std.option.Option"), _)) -> true,
+                            _ -> false,
+                        };
+                        let targetIsRes = match targetTyOpt {
+                            Some(TyComp(TyComp(TyCon("std.result.Result"), _), _)) -> true,
+                            _ -> false,
+                        };
+                        match argTy {
+                            TyComp(TyComp(TyCon("std.result.Result"), _), _) ->
+                                if (targetIsOpt) {
+                                    Err(typeErr(sp, "cannot return Result from an Option-propagating top-level script"))
+                                } else {
+                                    match targetTyOpt {
+                                        Some(tt) -> unifyTypes(ctx.subst, tt, argTy, sp)?,
+                                        None -> (),
+                                    };
                                     let vd = VarDecl { vname: ".script_last", vscm: ScmMono(argTy) };
                                     let varRef = Form { pos: sp, ty: ScmMono(argTy), annot: None, node: ExVar(".script_last") };
                                     Ok(Form { pos: sp, ty: ScmMono(argTy), annot: f.annot, node: ExLet(vd, ia, varRef) })
                                 },
-                                TyComp(TyCon("std.option.Option"), _) ->
-                                    Err(typeErr(sp, "cannot return Option from a Result-propagating top-level script")),
-                                _ -> {
+                            TyComp(TyCon("std.option.Option"), _) ->
+                                if (targetIsRes) {
+                                    Err(typeErr(sp, "cannot return Option from a Result-propagating top-level script"))
+                                } else {
+                                    match targetTyOpt {
+                                        Some(tt) -> unifyTypes(ctx.subst, tt, argTy, sp)?,
+                                        None -> (),
+                                    };
+                                    let vd = VarDecl { vname: ".script_last", vscm: ScmMono(argTy) };
+                                    let varRef = Form { pos: sp, ty: ScmMono(argTy), annot: None, node: ExVar(".script_last") };
+                                    Ok(Form { pos: sp, ty: ScmMono(argTy), annot: f.annot, node: ExLet(vd, ia, varRef) })
+                                },
+                            _ ->
+                                if (targetIsOpt) {
+                                    let optTy = TyComp(TyCon("std.option.Option"), TyVoid);
+                                    match targetTyOpt {
+                                        Some(tt) -> unifyTypes(ctx.subst, tt, optTy, sp)?,
+                                        None -> (),
+                                    };
+                                    let cForm = Form { pos: callee.pos, ty: ScmMono(TyArr(TyVoid, tyEffEmpty(), [argTy], optTy)), annot: None, node: ExVar("$gs$script_ret_opt") };
+                                    Ok(Form { pos: sp, ty: ScmMono(optTy), annot: f.annot, node: ExApply(cForm, [ia]) })
+                                } else {
                                     let errTv = freshVar(ctx);
                                     let resTy = TyComp(TyComp(TyCon("std.result.Result"), TyVoid), errTv);
-                                    let cForm = Form { pos: callee.pos, ty: ScmMono(TyArr(TyVoid, tyEffEmpty(), [argTy], resTy)), annot: None, node: callee.node };
+                                    match targetTyOpt {
+                                        Some(tt) -> unifyTypes(ctx.subst, tt, resTy, sp)?,
+                                        None -> (),
+                                    };
+                                    let cForm = Form { pos: callee.pos, ty: ScmMono(TyArr(TyVoid, tyEffEmpty(), [argTy], resTy)), annot: None, node: ExVar("$gs$script_ret_res") };
                                     Ok(Form { pos: sp, ty: ScmMono(resTy), annot: f.annot, node: ExApply(cForm, [ia]) })
                                 },
-                            }
-                        } else {
-                            match argTy {
-                                TyComp(TyCon("std.option.Option"), _) -> {
-                                    let vd = VarDecl { vname: ".script_last", vscm: ScmMono(argTy) };
-                                    let varRef = Form { pos: sp, ty: ScmMono(argTy), annot: None, node: ExVar(".script_last") };
-                                    Ok(Form { pos: sp, ty: ScmMono(argTy), annot: f.annot, node: ExLet(vd, ia, varRef) })
-                                },
-                                TyComp(TyComp(TyCon("std.result.Result"), _), _) ->
-                                    Err(typeErr(sp, "cannot return Result from an Option-propagating top-level script")),
-                                _ -> {
-                                    let optTy = TyComp(TyCon("std.option.Option"), TyVoid);
-                                    let cForm = Form { pos: callee.pos, ty: ScmMono(TyArr(TyVoid, tyEffEmpty(), [argTy], optTy)), annot: None, node: callee.node };
-                                    Ok(Form { pos: sp, ty: ScmMono(optTy), annot: f.annot, node: ExApply(cForm, [ia]) })
-                                },
-                            }
                         }
                     },
                     _ -> Err(typeErr(sp, "internal error: malformed script return wrapper")),
@@ -1993,15 +2049,21 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
             let isShadowedAssertArg = (nm: String) ->
                 (match assocLookup(env.locals, nm) { Some(_) -> true, None -> false })
                 || (!strContains(nm, ".") && ctxContainsDefModOwner(ctx, nm));
-            let inAssertCtx = match ic.node {
-                ExVar(anm) -> anm == "$gs$assert" || anm == "$gs$assume"
-                    || ((anm == "assert" || anm == "assume") && !isShadowedAssertArg(anm)),
-                _ -> false,
+            let inAssertName = match ic.node {
+                ExVar(anm) ->
+                    if (anm == "$gs$assert" || (anm == "assert" && !isShadowedAssertArg(anm))) "assert"
+                    else if (anm == "$gs$assume" || (anm == "assume" && !isShadowedAssertArg(anm))) "assume"
+                    else "",
+                _ -> "",
             };
             let nArgs = listLen(args);
             let preResolvedFlags = arrayNew(nArgs, false);
             let savedInContract = @ctx.inContract;
-            if (inAssertCtx) { ctx.inContract <- true };
+            let savedTryTargetAssert = @ctx.tryTarget;
+            if (inAssertName != "") {
+                ctx.inContract <- true;
+                ctx.tryTarget <- TtAssert(inAssertName)
+            };
             let argsInferRes: Result (List Form, List Type) String = match expArgTysOpt {
                 Some(fnParamTys) -> {
                     let argsArr = arrayNewZeroed(nArgs);
@@ -2093,6 +2155,7 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                 },
             };
             ctx.inContract <- savedInContract;
+            ctx.tryTarget <- savedTryTargetAssert;
             let (iargsList, argTysList) = argsInferRes?;
             let callMode = freshModeVar(ctx);
             let retVar = freshVar(ctx);
@@ -2690,13 +2753,16 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                 ExLoopContract(invs, decs, innerBody) -> {
                     // Loop contracts on `for` are evaluated before binding `pat`, in the outer `env`.
                     let savedInC = @ctx.inContract;
+                    let savedTryT = @ctx.tryTarget;
                     ctx.inContract <- true;
+                    ctx.tryTarget <- TtContract;
                     let invsRes = inferSpannedContractForms(ctx, env, invs, TyCon("Bool"));
                     let decsRes = match invsRes {
                         Ok(_) -> inferSpannedContractForms(ctx, env, decs, TyCon("Int")),
                         Err(e) -> Err(e),
                     };
                     ctx.inContract <- savedInC;
+                    ctx.tryTarget <- savedTryT;
                     let infInvs = invsRes?;
                     let infDecs = decsRes?;
                     ctx.inLoop <- true;
@@ -2781,11 +2847,14 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
             } else {
                 let savedInLoop = @ctx.inLoop;
                 let savedInDefer = @ctx.inDefer;
+                let savedTryT = @ctx.tryTarget;
                 ctx.inLoop <- false;
                 ctx.inDefer <- true;
+                ctx.tryTarget <- TtDefer;
                 let icRes = inferForm(ctx, env, cleanup);
                 ctx.inLoop <- savedInLoop;
                 ctx.inDefer <- savedInDefer;
+                ctx.tryTarget <- savedTryT;
                 let ic = icRes?;
                 let cTy = zonkType(ctx.subst, schemeBody(ic.ty));
                 if (isResultTy(cTy)) {
@@ -2809,11 +2878,13 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
             },
         ExContract(fc, body) -> {
             let savedInC = @ctx.inContract;
+            let savedTryT = @ctx.tryTarget;
             let savedPause = @ctx.specPauseMaxDepth;
             let savedEff = @ctx.curEffRow;
             let curD = @ctx.lamDepth;
             let nextPause = if (curD > savedPause) curD else savedPause;
             ctx.inContract <- true;
+            ctx.tryTarget <- TtContract;
             ctx.specPauseMaxDepth <- nextPause;
             ctx.curEffRow <- tyEffEmpty();
             let reqRes = inferSpannedContractForms(ctx, env, fc.fcRequires, TyCon("Bool"));
@@ -2822,6 +2893,7 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                 Err(e) -> Err(e),
             };
             ctx.inContract <- savedInC;
+            ctx.tryTarget <- savedTryT;
             ctx.specPauseMaxDepth <- savedPause;
             ctx.curEffRow <- savedEff;
             let infReqs = reqRes?;
@@ -2831,6 +2903,7 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
             let curD2 = @ctx.lamDepth;
             let nextPause2 = if (curD2 > savedPause) curD2 else savedPause;
             ctx.inContract <- true;
+            ctx.tryTarget <- TtContract;
             ctx.specPauseMaxDepth <- nextPause2;
             ctx.curEffRow <- tyEffEmpty();
             let ensRes = tryMap(fc.fcEnsures, (ec: EnsuresClause) -> {
@@ -2843,6 +2916,7 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                 Ok(EnsuresClause { ecBind: ec.ecBind, ecBindSpan: ec.ecBindSpan, ecSpan: ec.ecSpan, ecExpr: ie })
             });
             ctx.inContract <- savedInC;
+            ctx.tryTarget <- savedTryT;
             ctx.specPauseMaxDepth <- savedPause;
             ctx.curEffRow <- savedEff;
             let infEns = ensRes?;
@@ -2855,11 +2929,13 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
         },
         ExLoopContract(invs, decs, body) -> {
             let savedInC = @ctx.inContract;
+            let savedTryT = @ctx.tryTarget;
             let savedPause = @ctx.specPauseMaxDepth;
             let savedEff = @ctx.curEffRow;
             let curD = @ctx.lamDepth;
             let nextPause = if (curD > savedPause) curD else savedPause;
             ctx.inContract <- true;
+            ctx.tryTarget <- TtContract;
             ctx.specPauseMaxDepth <- nextPause;
             ctx.curEffRow <- tyEffEmpty();
             let invsRes = inferSpannedContractForms(ctx, env, invs, TyCon("Bool"));
@@ -2868,6 +2944,7 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                 Err(e) -> Err(e),
             };
             ctx.inContract <- savedInC;
+            ctx.tryTarget <- savedTryT;
             ctx.specPauseMaxDepth <- savedPause;
             ctx.curEffRow <- savedEff;
             let infInvs = invsRes?;
@@ -3051,14 +3128,116 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
         },
         ExHandle(scrut, valArms, effArms) ->
             inferHandleExpr(ctx, env, scrut, valArms, effArms, sp, expectedOpt, inferFormExpected, inferPatternInner),
-        ExTry(_) ->
-            if (@ctx.inDefer) {
-                Err(formatSpanDiagHint(
-                    "Control-flow error", sp,
-                    "'?' operator cannot escape a `defer` body",
-                    "handle errors inside `defer` with `match` (or `let _ = ...`) instead of propagating with `?`"
-                ))
-            } else Err(typeErr(sp, "'?' operator is only valid inside a Result- or Option-returning expression")),
+        ExTry(inner) -> match @ctx.tryTarget {
+            TtAssert(anm) -> Err(formatSpanDiagHint(
+                "Contract error", sp,
+                "'?' operator is not allowed inside `" + anm + "(...)`",
+                "erased assertions and assumptions cannot perform early-return control flow; evaluate the '?' expression in a `let` binding before `" + anm + "(...)`"
+            )),
+            TtContract -> Err(formatSpanDiagHint(
+                "Contract error", sp,
+                "'?' operator is not allowed inside contract clauses",
+                "contract clauses (`requires`, `ensures`, `invariant`, `decreases`) must be pure and cannot perform early-return control flow"
+            )),
+            TtDefer -> Err(formatSpanDiagHint(
+                "Control-flow error", sp,
+                "'?' operator cannot escape a `defer` body",
+                "handle errors inside `defer` with `match` (or `let _ = ...`) instead of propagating with `?`"
+            )),
+            TtNone -> Err(typeErr(sp, "'?' operator is only valid inside a Result- or Option-returning function")),
+            TtScope(rawTargetTy, usedCell, hintIsOpt) -> {
+                    usedCell <- true;
+                    let targetTy0 = expandType(ctx, zonkType(ctx.subst, rawTargetTy), sp)?;
+                    let badTarget = match targetTy0 {
+                        TyComp(TyCon("std.option.Option"), _) -> false,
+                        TyComp(TyComp(TyCon("std.result.Result"), _), _) -> false,
+                        _ -> !isTypeVarOrFresh(targetTy0) && !isTyError(targetTy0),
+                    };
+                    if (badTarget) {
+                        Err(typeErr(sp, "'?' operator requires enclosing function to return 'Result' or 'Option', found '" + prettyType(targetTy0) + "'"))
+                    } else {
+                        let expInnerOpt: Option Type = match targetTy0 {
+                            TyComp(TyCon("std.option.Option"), _) ->
+                                Some(TyComp(TyCon("std.option.Option"), match expectedOpt { Some(ev) -> ev, None -> freshVar(ctx) })),
+                            TyComp(TyComp(TyCon("std.result.Result"), _), _) ->
+                                Some(TyComp(TyComp(TyCon("std.result.Result"), match expectedOpt { Some(ev) -> ev, None -> freshVar(ctx) }), freshVar(ctx))),
+                            _ -> None,
+                        };
+                        let infInner0 = inferFormExpected(ctx, env, inner, expInnerOpt)?;
+                        let innerTy = expandType(ctx, zonkType(ctx.subst, schemeBody(infInner0.ty)), inner.pos)?;
+                        let targetTy = expandType(ctx, zonkType(ctx.subst, rawTargetTy), sp)?;
+                        let infInner = Form { pos: infInner0.pos, ty: ScmMono(innerTy), annot: infInner0.annot, node: infInner0.node };
+                        if (isTyError(innerTy) || isTyError(targetTy)) {
+                            Ok(Form { pos: sp, ty: ScmMono(tyError()), annot: f.annot, node: ExTry(infInner) })
+                        } else match innerTy {
+                            TyComp(TyCon("std.option.Option"), okTy) -> match targetTy {
+                                TyComp(TyCon("std.option.Option"), _) ->
+                                    Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTy)), annot: f.annot, node: ExTry(infInner) }),
+                                _ if (isTypeVarOrFresh(targetTy)) -> {
+                                    let retOkTv = freshVar(ctx);
+                                    unifyTypes(ctx.subst, targetTy, TyComp(TyCon("std.option.Option"), retOkTv), sp)?;
+                                    Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTy)), annot: f.annot, node: ExTry(infInner) })
+                                },
+                                _ -> Err(typeErr(sp, "cannot use '?' on 'Option' inside a function returning '" + prettyType(targetTy) + "'")),
+                            },
+                            TyComp(TyComp(TyCon("std.result.Result"), okTy), errTy) -> {
+                                let retErrRes: Result Type String = match targetTy {
+                                    TyComp(TyComp(TyCon("std.result.Result"), _), retErr) -> Ok(retErr),
+                                    _ if (isTypeVarOrFresh(targetTy)) -> {
+                                        let retOkTv = freshVar(ctx);
+                                        let retErrTv = freshVar(ctx);
+                                        unifyTypes(ctx.subst, targetTy, TyComp(TyComp(TyCon("std.result.Result"), retOkTv), retErrTv), sp)?;
+                                        Ok(retErrTv)
+                                    },
+                                    _ -> Err(typeErr(sp, "cannot use '?' on 'Result' inside a function returning '" + prettyType(targetTy) + "'")),
+                                };
+                                let retErrTy = retErrRes?;
+                                ctx.wanted <- Cons(mkWantedWithCaps("$builtin.TryFrom", [errTy, retErrTy], sp, currentEnclosingCaps(ctx)), @ctx.wanted);
+                                Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTy)), annot: f.annot, node: ExTry(infInner) })
+                            },
+                            _ if (isTypeVarOrFresh(innerTy)) -> {
+                                let okTv = match expectedOpt { Some(ev) -> ev, None -> freshVar(ctx) };
+                                match targetTy {
+                                    TyComp(TyCon("std.option.Option"), _) -> {
+                                        let optInnerTy = TyComp(TyCon("std.option.Option"), okTv);
+                                        unifyTypes(ctx.subst, innerTy, optInnerTy, inner.pos)?;
+                                        let resolvedInner = Form { pos: infInner.pos, ty: ScmMono(zonkType(ctx.subst, optInnerTy)), annot: infInner.annot, node: infInner.node };
+                                        Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTv)), annot: f.annot, node: ExTry(resolvedInner) })
+                                    },
+                                    TyComp(TyComp(TyCon("std.result.Result"), _), retErrTy) -> {
+                                        let errTv = freshVar(ctx);
+                                        let resInnerTy = TyComp(TyComp(TyCon("std.result.Result"), okTv), errTv);
+                                        unifyTypes(ctx.subst, innerTy, resInnerTy, inner.pos)?;
+                                        ctx.wanted <- Cons(mkWantedWithCaps("$builtin.TryFrom", [errTv, retErrTy], sp, currentEnclosingCaps(ctx)), @ctx.wanted);
+                                        let resolvedInner = Form { pos: infInner.pos, ty: ScmMono(zonkType(ctx.subst, resInnerTy)), annot: infInner.annot, node: infInner.node };
+                                        Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTv)), annot: f.annot, node: ExTry(resolvedInner) })
+                                    },
+                                    _ ->
+                                        if (hintIsOpt) {
+                                            let retOkTv = freshVar(ctx);
+                                            let optInnerTy = TyComp(TyCon("std.option.Option"), okTv);
+                                            unifyTypes(ctx.subst, targetTy, TyComp(TyCon("std.option.Option"), retOkTv), sp)?;
+                                            unifyTypes(ctx.subst, innerTy, optInnerTy, inner.pos)?;
+                                            let resolvedInner = Form { pos: infInner.pos, ty: ScmMono(zonkType(ctx.subst, optInnerTy)), annot: infInner.annot, node: infInner.node };
+                                            Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTv)), annot: f.annot, node: ExTry(resolvedInner) })
+                                        } else {
+                                            let retOkTv = freshVar(ctx);
+                                            let errTv = freshVar(ctx);
+                                            let retErrTv = freshVar(ctx);
+                                            let resInnerTy = TyComp(TyComp(TyCon("std.result.Result"), okTv), errTv);
+                                            unifyTypes(ctx.subst, targetTy, TyComp(TyComp(TyCon("std.result.Result"), retOkTv), retErrTv), sp)?;
+                                            unifyTypes(ctx.subst, innerTy, resInnerTy, inner.pos)?;
+                                            ctx.wanted <- Cons(mkWantedWithCaps("$builtin.TryFrom", [errTv, retErrTv], sp, currentEnclosingCaps(ctx)), @ctx.wanted);
+                                            let resolvedInner = Form { pos: infInner.pos, ty: ScmMono(zonkType(ctx.subst, resInnerTy)), annot: infInner.annot, node: infInner.node };
+                                            Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTv)), annot: f.annot, node: ExTry(resolvedInner) })
+                                        },
+                                }
+                            },
+                            _ -> Err(typeErr(sp, "'?' operator requires a 'Result' or 'Option' value, found '" + prettyType(innerTy) + "'")),
+                        }
+                    }
+                },
+        },
     }
 }
 
@@ -3748,6 +3927,7 @@ def collectDirectImpurityAndCalls(
     topVals: Map String Bool,
     f: Form,
     bound: List String,
+    retErrOpt: Option Type,
     isImpure: Cell Bool,
     callees: Cell (List String)
 ): Void = match f.node {
@@ -3765,8 +3945,8 @@ def collectDirectImpurityAndCalls(
                 callees <- Cons(target, @callees)
             )
         });
-        collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, l, bound, isImpure, callees);
-        collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, r, bound, isImpure, callees)
+        collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, l, bound, retErrOpt, isImpure, callees);
+        collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, r, bound, retErrOpt, isImpure, callees)
     },
     ExUn(op, a) -> {
         forEach(unOpConceptMethod(op), entry -> {
@@ -3775,7 +3955,7 @@ def collectDirectImpurityAndCalls(
                 callees <- Cons(target, @callees)
             )
         });
-        collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, a, bound, isImpure, callees)
+        collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, a, bound, retErrOpt, isImpure, callees)
     },
     ExWhile(_, _) -> isImpure <- true,
     ExFor(_, _, _, _) -> isImpure <- true,
@@ -3784,7 +3964,7 @@ def collectDirectImpurityAndCalls(
             ExVar(qnm) if (qnm == "$gs$forall" || qnm == "$gs$exists") -> match args {
                 Cons(lamF, Nil) -> match lamF.node {
                     ExAbs(ps, _, _, qb) -> {
-                        collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, qb, extendBoundWithVarDecls(ps, bound), isImpure, callees);
+                        collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, qb, extendBoundWithVarDecls(ps, bound), None, isImpure, callees);
                         true
                     },
                     _ -> false,
@@ -3804,29 +3984,39 @@ def collectDirectImpurityAndCalls(
                     } else if (nm != "old") { callees <- Cons(nm, @callees) },
                 _ -> {
                     isImpure <- true;
-                    collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, callee, bound, isImpure, callees)
+                    collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, callee, bound, retErrOpt, isImpure, callees)
                 },
             };
-            forEach(args, a -> collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, a, bound, isImpure, callees))
+            forEach(args, a -> collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, a, bound, retErrOpt, isImpure, callees))
         }
     },
     // Creating a nested closure value does not execute its body; calling it is already checked at ExApply.
     ExAbs(_, _, _, _) -> (),
     ExLet(vd, v, b) -> {
-        collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, v, bound, isImpure, callees);
-        collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, b, Cons(vd.vname, bound), isImpure, callees)
+        collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, v, bound, retErrOpt, isImpure, callees);
+        collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, b, Cons(vd.vname, bound), retErrOpt, isImpure, callees)
     },
     ExMatch(scrut, arms) -> {
-        collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, scrut, bound, isImpure, callees);
+        collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, scrut, bound, retErrOpt, isImpure, callees);
         forEach(arms, (a: MatchArm) -> {
             let ab = patBoundNames(a.pat, bound);
-            forEach(a.guard, g -> collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, g, ab, isImpure, callees));
-            collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, a.body, ab, isImpure, callees)
+            forEach(a.guard, g -> collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, g, ab, retErrOpt, isImpure, callees));
+            collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, a.body, ab, retErrOpt, isImpure, callees)
         })
     },
-    ExContract(_, b) -> collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, b, bound, isImpure, callees),
-    ExLoopContract(_, _, b) -> collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, b, bound, isImpure, callees),
-    _ -> eachChild(f, c -> collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, c, bound, isImpure, callees)),
+    ExTry(e) -> {
+        match (zonkType(ctx.subst, schemeBody(e.ty)), retErrOpt) {
+            (TyComp(TyComp(TyCon("std.result.Result"), _), e1), Some(e2)) if (!typesEqual(e1, e2)) ->
+                forEach(resolveOperatorImplsForPurity(ctx, "std.convert.From", "from", [e1], e2), target ->
+                    callees <- Cons(target, @callees)
+                ),
+            _ -> (),
+        };
+        collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, e, bound, retErrOpt, isImpure, callees)
+    },
+    ExContract(_, b) -> collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, b, bound, retErrOpt, isImpure, callees),
+    ExLoopContract(_, _, b) -> collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, b, bound, retErrOpt, isImpure, callees),
+    _ -> eachChild(f, c -> collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, c, bound, retErrOpt, isImpure, callees)),
 }
 
 def buildImpureFnSetWithCache(
@@ -3879,9 +4069,13 @@ def buildImpureFnSetWithCache(
                         },
                         None -> (),
                     };
+                    let defRetErrOpt = match zonkType(ctx.subst, schemeBody(f.ty)) {
+                        TyArr(_, _, _, TyComp(TyComp(TyCon("std.result.Result"), _), e2)) -> Some(e2),
+                        _ -> None,
+                    };
                     match f.node {
-                        ExAbs(ps, _, _, bd) -> collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, bd, extendBoundWithVarDecls(ps, Nil), imp, cs),
-                        _ -> collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, f, Nil, imp, cs),
+                        ExAbs(ps, _, _, bd) -> collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, bd, extendBoundWithVarDecls(ps, Nil), defRetErrOpt, imp, cs),
+                        _ -> collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, f, Nil, None, imp, cs),
                     };
                     match purQLogOpt {
                         Some((pt, ql)) -> {
@@ -7715,9 +7909,6 @@ def collectFormTopRefs(
     ExLit(_) -> (),
     ExVar(nm) ->
         if (!boundMapIsBound(bound, nm)) {
-            if (nm == "$gs$try_err") {
-                recordTryFromConceptCallers(caller, seenConcept, conceptCallers)
-            };
             if (nm != caller && mapContains(allTopSet, nm) && !mapContains(seenRef, nm)) {
                 mapInsert(seenRef, nm, true);
                 let prev = match mapGet(revDeps, nm) { Some(xs) -> xs, None -> Nil };
@@ -9712,104 +9903,6 @@ def eraseInferOutputWithSkip(ctx: InferCtx, rawSrcDefs: List Def, rawOutDefs: Li
     }
 }
 
-def formMentionsScriptRetRes(f: Form): Bool = match f.node {
-    ExVar(nm) -> nm == "$gs$script_ret_res",
-    ExLit(_) -> false,
-    ExContract(_, b) -> formMentionsScriptRetRes(b),
-    ExLoopContract(_, _, b) -> formMentionsScriptRetRes(b),
-    _ -> anyChild(f, c -> formMentionsScriptRetRes(c)),
-}
-
-def defsHaveScriptRetResMain(defs: List Def): Bool =
-    any(defs, (d: Def) -> d.ident == "main" && match d.item {
-        ItForm(f) -> formMentionsScriptRetRes(f),
-        _ -> false,
-    })
-
-def rewriteLoopRetSetForm(f: Form): Form = match f.node {
-    ExBlock(Cons(assign, Cons(tailF, Nil))) -> match assign.node {
-        ExApply(c, Cons(rcVar, Cons(someApp, Nil))) -> {
-            let unitSome = Form {
-                pos: someApp.pos,
-                ty: someApp.ty,
-                annot: someApp.annot,
-                node: ExApply(
-                    Form { pos: someApp.pos, ty: ScmSlot, annot: None, node: ExVar("std.option.Some") },
-                    [Form { pos: someApp.pos, ty: ScmSlot, annot: None, node: ExLit(LitUnit) }]
-                ),
-            };
-            let newAssign = Form { pos: assign.pos, ty: assign.ty, annot: assign.annot, node: ExApply(c, [rcVar, unitSome]) };
-            Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExBlock([newAssign, tailF]) }
-        },
-        _ -> Form { pos: f.pos, ty: ScmSlot, annot: None, node: ExVar("std.option.None") },
-    },
-    _ -> Form { pos: f.pos, ty: ScmSlot, annot: None, node: ExVar("std.option.None") },
-}
-
-def isLoopRetSetForm(f: Form): Bool = match f.node {
-    ExBlock(Cons(assign, Cons(_, Nil))) -> match assign.node {
-        ExApply(c, Cons(rcVar, _)) -> match (c.node, rcVar.node) {
-            (ExVar("$gs$cellSet"), ExVar(rc)) -> strStartsWith(rc, ".try_ret_"),
-            _ -> false,
-        },
-        _ -> false,
-    },
-    _ -> false,
-}
-
-def rewriteScriptMainFormResToOpt(f: Form): Form = match f.node {
-    ExVar("$gs$script_ret_res") -> Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExVar("$gs$script_ret_opt") },
-    ExAbs(_, _, _, _) -> f,
-    ExContract(fc, b) -> Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExContract(fc, rewriteScriptMainFormResToOpt(b)) },
-    ExLoopContract(invs, decs, b) -> Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExLoopContract(invs, decs, rewriteScriptMainFormResToOpt(b)) },
-    ExMatch(scrut, Cons(a1, Cons(a2, Nil))) -> match (a1.pat, a2.pat) {
-        (PatCtor(_, Cons(PatVar(enm, _), Nil)), _) if (strStartsWith(enm, ".try_ret_err_")) -> {
-            let someArm = MatchArm {
-                pat: PatCtor("std.option.Some", [PatWild]),
-                guard: None,
-                body: Form { pos: a1.body.pos, ty: ScmSlot, annot: None, node: ExVar("std.option.None") },
-            };
-            let noneArm = MatchArm {
-                pat: a2.pat,
-                guard: None,
-                body: rewriteScriptMainFormResToOpt(a2.body),
-            };
-            Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExMatch(rewriteScriptMainFormResToOpt(scrut), [someArm, noneArm]) }
-        },
-        (PatCtor(_, Cons(PatVar(enm, _), Nil)), PatCtor(_, Cons(PatVar(onm, osp), Nil)))
-            if (strStartsWith(enm, ".try_err_") && strStartsWith(onm, ".try_ok_")) -> {
-            let noneArm = MatchArm {
-                pat: PatCtor("std.option.None", Nil),
-                guard: None,
-                body: if (isLoopRetSetForm(a1.body)) rewriteLoopRetSetForm(a1.body)
-                    else Form { pos: a1.body.pos, ty: ScmSlot, annot: None, node: ExVar("std.option.None") },
-            };
-            let someArm = MatchArm {
-                pat: PatCtor("std.option.Some", [PatVar(onm, osp)]),
-                guard: None,
-                body: rewriteScriptMainFormResToOpt(a2.body),
-            };
-            Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExMatch(rewriteScriptMainFormResToOpt(scrut), [noneArm, someArm]) }
-        },
-        _ -> mapChildren(f, c -> rewriteScriptMainFormResToOpt(c)),
-    },
-    _ -> mapChildren(f, c -> rewriteScriptMainFormResToOpt(c)),
-}
-
-def rewriteDefsScriptMainResToOpt(defs: List Def): List Def =
-    listMap(defs, (d: Def) ->
-        if (d.ident == "main") match d.item {
-            ItForm(f) -> match f.node {
-                ExAbs(ps, rt, _, body) -> {
-                    let f2 = Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExAbs(ps, rt, None, rewriteScriptMainFormResToOpt(body)) };
-                    Def { ident: d.ident, dpos: d.dpos, vis: d.vis, attrs: d.attrs, item: ItForm(f2) }
-                },
-                _ -> d,
-            },
-            _ -> d,
-        } else d
-    )
-
 pub data CheckCacheCtx {
     ccFilePkgTags: Map Int String,
     ccOnInstancesReady: (String, List InstanceInfo) -> Void,
@@ -10175,49 +10268,11 @@ def capErrorList(errs: List String, limit: Int): List String = {
     listRev(@outRev)
 }
 
-def inferProgramOnceScriptAware(rawDefs: List Def, ccOpt: Option CheckCacheCtx, forCheck: Bool): Result InferOutput String =
-    if (!defsHaveScriptRetResMain(rawDefs)) inferProgramOnceEx(rawDefs, ccOpt, forCheck)
-    else {
-        diagBeginSpeculativeWarnings();
-        let mainFailed1 = cell false;
-        match inferProgramOnceExTrackMain(rawDefs, ccOpt, forCheck, Some(mainFailed1)) {
-            Ok(out) -> {
-                diagCommitSpeculativeWarnings();
-                Ok(out)
-            },
-            Err(firstErr) -> {
-                let firstDiag = diagLastError();
-                let firstErrs = diagTakeErrors();
-                let firstRecs = diagTakeErrorRecords();
-                diagDiscardSpeculativeWarnings();
-                diagBeginSpeculativeWarnings();
-                let mainFailed2 = cell false;
-                match inferProgramOnceExTrackMain(rewriteDefsScriptMainResToOpt(rawDefs), ccOpt, forCheck, Some(mainFailed2)) {
-                    Ok(out2) -> {
-                        diagCommitSpeculativeWarnings();
-                        Ok(out2)
-                    },
-                    Err(secondErr) ->
-                        if (@mainFailed1 && !@mainFailed2) {
-                            diagCommitSpeculativeWarnings();
-                            Err(secondErr)
-                        } else {
-                            diagDiscardSpeculativeWarnings();
-                            diagSetErrors(firstErrs);
-                            diagSetErrorRecords(firstRecs);
-                            diagRestoreLastError(firstDiag);
-                            Err(firstErr)
-                        },
-                }
-            },
-        }
-    }
-
 pub def inferProgram(rawDefs: List Def): Result InferOutput String =
-    inferProgramOnceScriptAware(rawDefs, None, false)
+    inferProgramOnceEx(rawDefs, None, false)
 
 pub def inferProgramForCheck(rawDefs: List Def, ccOpt: Option CheckCacheCtx): Result InferOutput String =
-    inferProgramOnceScriptAware(rawDefs, ccOpt, true)
+    inferProgramOnceEx(rawDefs, ccOpt, true)
 
 def collectReachableCapModeVars(subst: TySubst, remRes: List WantedConstraint, seedVs: List String): List String = {
     let vs = cell seedVs;
@@ -10596,6 +10651,7 @@ def parInferOneDef(
     wCtx.inLoop <- false;
     wCtx.inDefer <- false;
     wCtx.inContract <- false;
+    wCtx.tryTarget <- TtNone;
     wCtx.externalCaps <- Nil;
     wCtx.curDefOuterCap <- None;
     wCtx.curDefMatchedInsts <- Nil;
@@ -11484,14 +11540,10 @@ pub def inferDocDerivedParamNames(rawDefs: List Def, targetFilePath: String): Re
     Ok(out)
 }
 
-def inferProgramOnceEx(rawDefs: List Def, ccOpt: Option CheckCacheCtx, forCheck: Bool): Result InferOutput String =
-    inferProgramOnceExTrackMain(rawDefs, ccOpt, forCheck, None)
-
-def inferProgramOnceExTrackMain(
+def inferProgramOnceEx(
     rawDefs: List Def,
     ccOpt: Option CheckCacheCtx,
-    forCheck: Bool,
-    mainFailedOutOpt: Option (Cell Bool)
+    forCheck: Bool
 ): Result InferOutput String = {
     let tPh = match getEnv("SIDRA_TIME_PHASES") { Some("1") -> true, _ -> false };
     let tInf0 = if (tPh) monotonicNanos() else 0;
@@ -11646,7 +11698,7 @@ def inferProgramOnceExTrackMain(
     };
     let canParallel = resolveWorkerMaxJobs() > 1 && listLen(allDefs) >= 64;
     let outRes = if (!canParallel) {
-        inferProgramPass6And7(ctx, baseMap, allDefs, expandedAnnots, expandedRetCaps, pass5ErrsByIdent, expandedExterns, explicitSkipAnnots, ccOpt, false, forCheck, mainFailedOutOpt)
+        inferProgramPass6And7(ctx, baseMap, allDefs, expandedAnnots, expandedRetCaps, pass5ErrsByIdent, expandedExterns, explicitSkipAnnots, ccOpt, false, forCheck)
     } else {
         let snapUnique = @ctx.unique;
         let snapKindUnique = @ctx.kindUnique;
@@ -11654,7 +11706,7 @@ def inferProgramOnceExTrackMain(
         let snapBaseEntries = mapEntries(baseMap);
         let snapErrState = diagSnapshotErrorState();
         let snapStubTouched = match ccOpt { Some(cc) -> @cc.ccStubTouched, None -> false };
-        match inferProgramPass6And7(ctx, baseMap, allDefs, expandedAnnots, expandedRetCaps, pass5ErrsByIdent, expandedExterns, explicitSkipAnnots, ccOpt, true, forCheck, mainFailedOutOpt) {
+        match inferProgramPass6And7(ctx, baseMap, allDefs, expandedAnnots, expandedRetCaps, pass5ErrsByIdent, expandedExterns, explicitSkipAnnots, ccOpt, true, forCheck) {
             Err("__par_named_leak_retry__") -> {
                 diagRestoreErrorState(snapErrState);
                 let nWarn = vecLen(snapWarnedDepEntries);
@@ -11675,7 +11727,7 @@ def inferProgramOnceExTrackMain(
                 };
                 let retryCtx = cloneInferCtxForPass6Retry(ctx, snapUnique, snapKindUnique, snapWarnedDep);
                 forEach(ccOpt, (cc: CheckCacheCtx) -> { cc.ccStubTouched <- snapStubTouched });
-                inferProgramPass6And7(retryCtx, snapBaseMap, allDefs, expandedAnnots, expandedRetCaps, pass5ErrsByIdent, expandedExterns, explicitSkipAnnots, ccOpt, false, forCheck, mainFailedOutOpt)
+                inferProgramPass6And7(retryCtx, snapBaseMap, allDefs, expandedAnnots, expandedRetCaps, pass5ErrsByIdent, expandedExterns, explicitSkipAnnots, ccOpt, false, forCheck)
             },
             other -> other,
         }
@@ -11893,8 +11945,7 @@ def inferProgramPass6And7(
     explicitSkipAnnots: Map String Scheme,
     ccOpt: Option CheckCacheCtx,
     allowParallel: Bool,
-    forCheck: Bool,
-    mainFailedOutOpt: Option (Cell Bool)
+    forCheck: Bool
 ): Result InferOutput String = {
     let tPh = match getEnv("SIDRA_TIME_PHASES") { Some("1") -> true, _ -> false };
     let tP6Start = if (tPh) monotonicNanos() else 0;
@@ -13174,6 +13225,7 @@ def inferProgramPass6And7(
                                 ctx.inLoop <- false;
                                 ctx.inDefer <- false;
                                 ctx.inContract <- false;
+                                ctx.tryTarget <- TtNone;
                                 ctx.specPauseMaxDepth <- 0;
                                 allRigChecksRev <- savedRigChecks;
                                 deferredTopWanted <- savedDeferredTopWanted;
@@ -13830,11 +13882,6 @@ def inferProgramPass6And7(
     let allCollectedErrs = listAppend(listRev(@orderedErrsRev), listRev(@extraErrsRev));
     match allCollectedErrs {
         Cons(_, _) -> {
-            match mapGet(defIdxByIdent, "main") {
-                Some(mi) if (arrayGet(defFailedArr, mi)) ->
-                    forEach(mainFailedOutOpt, c -> c <- true),
-                _ -> (),
-            };
             let capped = capErrorList(allCollectedErrs, maxCollectedInferErrors());
             diagSetErrors(capped);
             Err(diagFormatErrorList(capped))
