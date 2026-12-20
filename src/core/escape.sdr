@@ -28,11 +28,14 @@ use core.{
     TmMakeCls, TmLet, TmIf, TmWhile, TmBin, TmUn, TmMatch, TmMakeData, TmGetTag,
     AllocStrategy, ScopeStack, ScopeScratch, ScopeFree,
     ScopedAllocKind, ScalarArray, PointerArray, RawBytes, CopiedString,
-    ScopedAllocPlan, EscapeInfo,
+    ScopedAllocPlan, EscapeInfo, CoreProgram,
     extractTypeArgs,
-    assocLookupStr, collectPatVarsList, coComputeDirectCallees, isShadowedBuiltin,
+    assocLookupStr, collectPatVarsList, isShadowedBuiltin,
     scalarStorageBytes, scopeScalar, scopedBytes, fixedArraySlot, mayHaveArrayPointers
 }
+use call_graph.{foldScc, markCallers}
+use sym.{symTableNew, symIntern, symResolve, symLookupOrNeg, symCount}
+use core.ir.eachDirectCallee
 use core.escape.inline_cell.inlineTyHeadName
 pub use core.escape.inline_cell.{
     InlineCellAdtSpec, InlineCellPlan, emptyInlineCellPlan, adtInstKey, computeInlineCellPlan
@@ -777,6 +780,18 @@ def termTouchesClsVarOpt(tm: TaggedTerm, clsVarsOpt: Option (Map String Bool)): 
         },
 }
 
+// This may-analysis keys origins by name across branches. A new source
+// for a shadowing binder must never erase an earlier one as callee ranks
+// rise. Join every binding, including captures and pattern variables.
+def bindParamTaints(taints: Map String (List Int), name: String, sources: List Int): Void =
+    match sources {
+        Nil -> (),
+        _ -> mapInsert(taints, name, match mapGet(taints, name) {
+            None -> sources,
+            Some(previous) -> unionInts(previous, sources),
+        }),
+    }
+
 def analyzeParamEscapesInTerm(
     tm: TaggedTerm,
     taints: Map String (List Int),
@@ -818,20 +833,14 @@ def analyzeParamEscapesInTerm(
         });
         forEach(boundNamesOpt, bn -> mapInsert(bn, vd.vname, true));
         if (canDeferCapture) forEach(clsVarsOpt, cv -> mapInsert(cv, vd.vname, true));
-        match @clsTaint {
-            Nil -> (),
-            ct -> mapInsert(taints, vd.vname, ct),
-        };
+        bindParamTaints(taints, vd.vname, @clsTaint);
         analyzeParamEscapesInTerm(body, taints, escapesArr, knownEscapes, recAdts, hints, clsVarsOpt, boundNamesOpt, inTail)
     },
     TmLet(vd, val, body) -> {
         forEach(boundNamesOpt, bn -> mapInsert(bn, vd.vname, true));
         let rhsTaint = if (scopeScalar(schemeBody(val.tscm))) Nil
             else taintUnionOfTerm(val, taints, knownEscapes, hints, clsVarsOpt);
-        match rhsTaint {
-            Nil -> (),
-            rt -> mapInsert(taints, vd.vname, rt),
-        };
+        bindParamTaints(taints, vd.vname, rhsTaint);
         if (!scopeScalar(schemeBody(val.tscm)) && termTouchesClsVarOpt(val, clsVarsOpt)) {
             // Known direct calls handle per-argument `clsVarsOpt` escape effects when analyzing `val`.
             let isKnownDirCall = match val.tnode {
@@ -939,10 +948,7 @@ def analyzeParamEscapesInTerm(
                 forEach(boundNamesOpt, bn -> forEach(pvs, pv -> mapInsert(bn, pv, true)));
                 match scrutTaints {
                     Nil -> (),
-                    st -> forEach(pvs, pv -> {
-                        let existing = match mapGet(taints, pv) { Some(ex) -> ex, None -> Nil };
-                        mapInsert(taints, pv, unionInts(existing, st))
-                    }),
+                    st -> forEach(pvs, pv -> bindParamTaints(taints, pv, st)),
                 }
             };
             forEach(a.caGuard, g -> analyzeParamEscapesInTerm(g, taints, escapesArr, knownEscapes, recAdts, hints, clsVarsOpt, boundNamesOpt, false));
@@ -1772,11 +1778,24 @@ def addIntrinsicEffects(
     }
 })
 
+// This is a transient result of one lowering, never part of a Core snapshot.
+pub opaque data ParamEscapeSeed {
+    psTables: Map String EscapeTable,
+    psCallers: Map String (List String),
+    psNames: List String,
+    psRewritten: Map String Bool,
+    psShadowed: Bool,
+}
+
 data ParamEscapeWork {
     ewPending: Vec String,
     ewQueued: Map String Bool,
     ewCallers: Map String (List String),
+    ewMakesClosure: Map String Bool,
 }
+
+def newParamWork(callers: Map String (List String)): ParamEscapeWork =
+    ParamEscapeWork { ewPending: vecNew(), ewQueued: mapNew(), ewMakesClosure: mapNew(), ewCallers: callers }
 
 def ownsReferenceParameter(params: List VarDecl): Bool =
     any(params, (param: VarDecl) -> !scopeScalar(schemeBody(param.vscm)))
@@ -1790,13 +1809,17 @@ def enqueueParamWork(work: ParamEscapeWork, name: String): Void =
 def enqueueParamCallers(work: ParamEscapeWork, names: List String): Void =
     forEach(names, name -> enqueueParamWork(work, name))
 
-def indexParamCallers(work: ParamEscapeWork, caller: String, callees: List String, fns: Map String FunDef): Void =
-    forEach(callees, callee ->
-        if (mapContains(fns, callee)) {
-            let callers = match mapGet(work.ewCallers, callee) { Some(names) -> names, None -> Nil };
-            mapInsert(work.ewCallers, callee, Cons(caller, callers))
+def indexParamCallers(work: ParamEscapeWork, caller: String, body: TaggedTerm): Void =
+    eachDirectCallee(body, (callee, makesClosure) -> {
+        if (makesClosure) mapInsert(work.ewMakesClosure, caller, true);
+        // All edges from one caller are visited together. Deduplicate at
+        // the head instead of constructing a per-function list of symbols.
+        match mapGet(work.ewCallers, callee) {
+            Some(Cons(prev, _)) if (prev == caller) -> (),
+            Some(names) -> mapInsert(work.ewCallers, callee, Cons(caller, names)),
+            None -> mapInsert(work.ewCallers, callee, [caller]),
         }
-    )
+    })
 
 def seedParamWork(
     work: ParamEscapeWork, tables: Map String EscapeTable, names: List String, fns: Map String FunDef
@@ -1804,7 +1827,7 @@ def seedParamWork(
     forEach(mapGet(fns, name), (fd: FunDef) -> {
         mapInsert(tables, name, newEscapeTableWithFvs(listLen(fd.fnParams), listLen(fd.fnFvs)));
         if (ownsReferenceParameter(fd.fnParams) || ownsReferenceParameter(fd.fnFvs)) {
-            indexParamCallers(work, name, coComputeDirectCallees(fd.fnBody), fns);
+            indexParamCallers(work, name, fd.fnBody);
             enqueueParamWork(work, name)
         }
     })
@@ -1813,19 +1836,19 @@ def seedParamWork(
 def seedParamTaints(taints: Map String (List Int), params: List VarDecl, index: Int): Void = match params {
     Nil -> (),
     Cons(param, rest) -> {
-        if (!scopeScalar(schemeBody(param.vscm))) mapInsert(taints, param.vname, [index]);
+        if (!scopeScalar(schemeBody(param.vscm))) bindParamTaints(taints, param.vname, [index]);
         seedParamTaints(taints, rest, index + 1)
     },
 }
 
 def analyzeFunctionParamEscapes(
-    fd: FunDef, tables: Map String EscapeTable, recAdts: Map String Bool, hints: EscapeAdtHints
+    fd: FunDef, tables: Map String EscapeTable, recAdts: Map String Bool, hints: EscapeAdtHints, makesClosure: Bool
 ): EscapeTable = {
     let nParams = listLen(fd.fnParams);
     let table = newEscapeTableWithFvs(nParams, listLen(fd.fnFvs));
     let taints = mapNew();
     let (clsVarsOpt, boundNamesOpt) =
-        if (termHasMakeCls(fd.fnBody)) {
+        if (makesClosure) {
             let cv: Map String Bool = mapNew();
             let bn: Map String Bool = mapNew();
             forEach(fd.fnParams, (p: VarDecl) -> mapInsert(bn, p.vname, true));
@@ -1840,14 +1863,11 @@ def analyzeFunctionParamEscapes(
 
 // Start at Borrowed and only raise levels. A change schedules the callers
 // whose input to the transfer function changed, including recursive edges.
-pub def computeParamEscapeTablesWithAdts(
-    fns: Map String FunDef, fnNames: List String,
-    externs: Map String ExternDef, recAdts: Map String Bool, adtReg: Map String AdtInfo
-): Map String EscapeTable = {
-    let hints = buildEscapeAdtHints(adtReg, fns, externs);
-    let tables = mapNew();
-    addIntrinsicEffects(tables, scopePrimitives(), fns, externs);
-    let work = ParamEscapeWork { ewPending: vecNew(), ewQueued: mapNew(), ewCallers: mapNew() };
+def solveParamWork(
+    fns: Map String FunDef, fnNames: List String, recAdts: Map String Bool, hints: EscapeAdtHints,
+    tables: Map String EscapeTable, callers: Map String (List String)
+): Void = {
+    let work = newParamWork(callers);
     seedParamWork(work, tables, listRev(fnNames), fns);
     let cursor = cell 0;
     while (@cursor < vecLen(work.ewPending)) {
@@ -1857,15 +1877,106 @@ pub def computeParamEscapeTablesWithAdts(
         let _ = mapRemove(work.ewQueued, name);
         match (mapGet(fns, name), mapGet(tables, name)) {
             (Some(fd), Some(previous)) -> {
-                let next = analyzeFunctionParamEscapes(fd, tables, recAdts, hints);
+                let next = analyzeFunctionParamEscapes(fd, tables, recAdts, hints, mapContains(work.ewMakesClosure, name));
                 if (mergeEscapeTable(previous, next)) {
                     forEach(mapGet(work.ewCallers, name), callers -> enqueueParamCallers(work, callers))
                 }
             },
             _ -> (),
         }
-    };
-    tables
+    }
+}
+
+def hasParamShadow(fns: Map String FunDef, externs: Map String ExternDef): Bool =
+    isShadowedBuiltin("withForeignPtr", fns, externs) || isShadowedBuiltin("withAlloca", fns, externs)
+    || any(scopePrimitives(), ((name, _)) -> isShadowedBuiltin(name, fns, externs))
+
+def analyzeParamTables(
+    fns: Map String FunDef, names: List String, externs: Map String ExternDef,
+    recAdts: Map String Bool, adtReg: Map String AdtInfo
+): ParamEscapeSeed = {
+    let tables = mapNew();
+    addIntrinsicEffects(tables, scopePrimitives(), fns, externs);
+    let callers = mapNew();
+    solveParamWork(fns, names, recAdts, buildEscapeAdtHints(adtReg, fns, externs), tables, callers);
+    ParamEscapeSeed {
+        psTables: tables, psCallers: callers, psNames: names, psRewritten: mapNew(),
+        psShadowed: hasParamShadow(fns, externs),
+    }
+}
+
+pub def computeParamEscapeTablesWithAdts(
+    fns: Map String FunDef, fnNames: List String,
+    externs: Map String ExternDef, recAdts: Map String Bool, adtReg: Map String AdtInfo
+): Map String EscapeTable =
+    analyzeParamTables(fns, fnNames, externs, recAdts, adtReg).psTables
+
+def sameRanks(a: MutArray Int, b: MutArray Int): Bool = {
+    let i = cell 0;
+    while (@i < arrayLen(a) && @i < arrayLen(b) && arrayGet(a, @i) == arrayGet(b, @i)) i <- @i + 1;
+    @i == arrayLen(a) && @i == arrayLen(b)
+}
+
+// Only native lowering retains a seed. Externs, the ADT registry and its
+// recursive layout are fixed across tail lowering, specialization and pruning.
+pub def finalParamEscapeTables(prog: CoreProgram, prior: Option ParamEscapeSeed): Map String EscapeTable = {
+    let fns = prog.coreFns;
+    let esc = prog.coreEscape;
+    match prior {
+        Some(seed) if (!seed.psShadowed && !hasParamShadow(fns, prog.coreExterns)) -> {
+            let dirty = mapNew();
+            let mark = (name: String) -> mapInsert(dirty, name, true);
+            forEach(mapKeys(seed.psRewritten), mark);
+            forEach(mapKeys(esc.escContainerPlans), mark);
+            forEach(mapKeys(esc.escRegionScopes), mark);
+            forEach(mapKeys(esc.escRegionCallees), mark);
+            forEach(seed.psNames, name -> if (!mapContains(fns, name)) {
+                forEach(mapGet(seed.psCallers, name), callers -> forEach(callers, mark))
+            });
+            let tables = mapNew();
+            addIntrinsicEffects(tables, scopePrimitives(), fns, prog.coreExterns);
+            forEach(prog.coreFnNames, name -> match mapGet(seed.psTables, name) {
+                Some(row) -> mapInsert(tables, name, row),
+                None -> mark(name),
+            });
+
+            // The old reverse closure is a safe bound: every new edge
+            // starts in a rewritten body. Order it using the *new* edges.
+            let affected = mapNew();
+            forEach(mapKeys(dirty), name -> mapInsert(affected, name, true));
+            markCallers(seed.psCallers, affected);
+            let ids = symTableNew();
+            forEach(prog.coreFnNames, name -> if (mapContains(affected, name)) { let _ = symIntern(ids, name); () });
+            let adj = arrayNew(symCount(ids), Nil);
+            let id = cell 0;
+            while (@id < symCount(ids)) {
+                let u = @id;
+                forEach(mapGet(fns, symResolve(ids, u)), (fd: FunDef) ->
+                    eachDirectCallee(fd.fnBody, (callee, _) -> {
+                        let v = symLookupOrNeg(ids, callee);
+                        if (v >= 0) arraySet(adj, u, Cons(v, arrayGet(adj, u)))
+                    })
+                );
+                id <- u + 1
+            };
+
+            // Rebuild an entire dirty SCC from Borrowed. Only changes to
+            // the solved interface can invalidate unmodified callers.
+            let hints = buildEscapeAdtHints(prog.coreAdtReg, fns, prog.coreExterns);
+            foldScc(adj, (), (_, members, _) -> {
+                if (any(members, u -> mapContains(dirty, symResolve(ids, u)))) {
+                    let names = listMap(members, u -> symResolve(ids, u));
+                    solveParamWork(fns, names, esc.escRecAdts, hints, tables, mapNew());
+                    forEach(names, name -> match (mapGet(seed.psTables, name), mapGet(tables, name)) {
+                        (Some(a), Some(b)) if (sameRanks(a.etRanks, b.etRanks) && sameRanks(a.etFvRanks, b.etFvRanks)) -> (),
+                        _ -> forEach(mapGet(seed.psCallers, name), callers -> forEach(callers, mark)),
+                    })
+                }
+            });
+            tables
+        },
+        _ -> computeParamEscapeTablesWithAdts(fns, prog.coreFnNames, prog.coreExterns, esc.escRecAdts, prog.coreAdtReg),
+    }
 }
 
 pub def parameterEscapeRank(table: EscapeTable, index: Int): Int = escapeRank(escapeAt(table, index))
@@ -2337,7 +2448,7 @@ pub def runEscapeAnalysisWithTables(
     externs: Map String ExternDef,
     adtReg: Map String AdtInfo,
     adtNames: Vec String
-): (EscapeInfo, Map String EscapeTable) = {
+): (EscapeInfo, ParamEscapeSeed) = {
     let recAdts = computeRecursiveAdts(adtReg, adtNames);
     let inlineCycleAdts = computeInlineCycleAdts(adtReg, adtNames);
     let allowCellOps =
@@ -2347,7 +2458,8 @@ pub def runEscapeAnalysisWithTables(
     let allowWithForeign = !isShadowedBuiltin("withForeignPtr", fns, externs);
     let allowWithAlloca = !isShadowedBuiltin("withAlloca", fns, externs);
 
-    let paramEscapes = computeParamEscapeTablesWithAdts(fns, fnNames, externs, recAdts, adtReg);
+    let seed = analyzeParamTables(fns, fnNames, externs, recAdts, adtReg);
+    let paramEscapes = seed.psTables;
 
     // Phase 2: Intraprocedural local allocation analysis + containment propagation
     let fnStackVars: Map String (Map String Bool) = mapNew();
@@ -2430,7 +2542,7 @@ pub def runEscapeAnalysisWithTables(
         escRegionScopes: mapNew(),
         escRegionCallees: mapNew(),
     };
-    (escInfo, paramEscapes)
+    (escInfo, seed)
 }
 
 pub def runEscapeAnalysis(
@@ -2453,13 +2565,14 @@ def termMakesAnyClosureInSet(tm: TaggedTerm, targetSet: Map String Bool): Bool =
 // functions into `while` loops, avoiding a redundant second full-program escape pass.
 pub def updateEscapeAnalysisForChangedFns(
     prevEsc: EscapeInfo,
-    paramEscapes: Map String EscapeTable,
+    seed: ParamEscapeSeed,
     fns: Map String FunDef,
     fnNames: List String,
     changedNames: List String,
     externs: Map String ExternDef,
     adtReg: Map String AdtInfo
 ): EscapeInfo = {
+    let paramEscapes = seed.psTables;
     let recAdts = prevEsc.escRecAdts;
     let allowCellOps =
         !isShadowedBuiltin("cellNew", fns, externs)
@@ -2469,7 +2582,9 @@ pub def updateEscapeAnalysisForChangedFns(
     let allowWithAlloca = !isShadowedBuiltin("withAlloca", fns, externs);
     let hints = buildEscapeAdtHints(adtReg, fns, externs);
 
-    let phase2Dirty: Map String Bool = mapNew();
+    // This set also contains every caller notified when a layout rank
+    // increased. Those rows may already equal their final value below.
+    let phase2Dirty = seed.psRewritten;
     let changedClsSet: Map String Bool = mapNew();
     let paramChangedSeedsRev: Cell (List String) = cell Nil;
     forEach(changedNames, nm -> {
@@ -2480,7 +2595,7 @@ pub def updateEscapeAnalysisForChangedFns(
                     Cons(_, _) -> mapInsert(changedClsSet, nm, true),
                     Nil -> (),
                 };
-                let nextTbl = analyzeFunctionParamEscapes(fd, paramEscapes, recAdts, hints);
+                let nextTbl = analyzeFunctionParamEscapes(fd, paramEscapes, recAdts, hints, termHasMakeCls(fd.fnBody));
                 if (mergeEscapeTable(prevTbl, nextTbl)) {
                     paramChangedSeedsRev <- Cons(nm, @paramChangedSeedsRev)
                 }
@@ -2502,10 +2617,10 @@ pub def updateEscapeAnalysisForChangedFns(
     match @paramChangedSeedsRev {
         Nil -> (),
         seeds -> {
-            let work = ParamEscapeWork { ewPending: vecNew(), ewQueued: mapNew(), ewCallers: mapNew() };
+            let work = newParamWork(mapNew());
             forEach(fnNames, name ->
                 forEach(mapGet(fns, name), (fd: FunDef) ->
-                    indexParamCallers(work, name, coComputeDirectCallees(fd.fnBody), fns)
+                    indexParamCallers(work, name, fd.fnBody)
                 )
             );
             forEach(seeds, s ->
@@ -2524,7 +2639,7 @@ pub def updateEscapeAnalysisForChangedFns(
                 let _ = mapRemove(work.ewQueued, name);
                 match (mapGet(fns, name), mapGet(paramEscapes, name)) {
                     (Some(fd), Some(previous)) -> {
-                        let next = analyzeFunctionParamEscapes(fd, paramEscapes, recAdts, hints);
+                        let next = analyzeFunctionParamEscapes(fd, paramEscapes, recAdts, hints, mapContains(work.ewMakesClosure, name));
                         if (mergeEscapeTable(previous, next)) {
                             forEach(mapGet(work.ewCallers, name), callers ->
                                 forEach(callers, caller -> {
