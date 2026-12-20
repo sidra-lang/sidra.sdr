@@ -97,6 +97,8 @@ assert_reject_check_and_build() {
     chk_rc=$?
     bld_out="$("$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$src" -o "$TMP_DIR/${name}_bad$EXE_EXT" 2>&1)"
     bld_rc=$?
+    evl_out="$("$SIDRA_BIN" eval --no-project - < "$src" 2>&1)"
+    evl_rc=$?
     set -e
 
     if [ "$chk_rc" -eq 0 ]; then
@@ -107,8 +109,13 @@ assert_reject_check_and_build() {
         echo "FAIL [${name}_build_reject]: expected sidra build to fail, but it succeeded" >&2
         exit 1
     fi
+    if [ "$evl_rc" -eq 0 ]; then
+        echo "FAIL [${name}_eval_reject]: expected sidra eval to fail, but it succeeded" >&2
+        exit 1
+    fi
     assert_contains "${name}_check_msg" "$needle" "$chk_out"
     assert_contains "${name}_build_msg" "$needle" "$bld_out"
+    assert_contains "${name}_eval_msg" "$needle" "$evl_out"
 }
 
 echo "--- [core_try_lower] 1. Effect operation guard boundaries ---"
@@ -484,6 +491,212 @@ def main(): Void = ()
 EOF
 assert_reject_check_and_build "t2h_defer_cont" "$TMP_DIR/t2h_defer_cont.sdr" "defer"
 
+# 2i-2m. R1 P1-1: locally shadowed `resume` (direct, aliased, renamed, top-level, plain control)
+cat > "$TMP_DIR/t2i_shadowed_resume_neg.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def choose(x: Option Int): Option Int = {
+    let n = match Ask.ask() + x? {
+        effect Ask.ask(), k -> {
+            let resume = (c: Resume Int Int {}, v: Int) -> { discontinue(c); v + 5 };
+            resume(k, 10)
+        },
+    };
+    Some(n + 1)
+}
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t2i_shadowed_resume_neg" "$TMP_DIR/t2i_shadowed_resume_neg.sdr" "handler continuation"
+
+cat > "$TMP_DIR/t2j_shadowed_resume_alias_neg.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def choose(x: Option Int): Option Int = {
+    let n = match Ask.ask() + x? {
+        effect Ask.ask(), k -> {
+            let resume = (c: Resume Int Int {}, v: Int) -> { discontinue(c); v + 5 };
+            let f = resume;
+            f(k, 10)
+        },
+    };
+    Some(n + 1)
+}
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t2j_shadowed_resume_alias_neg" "$TMP_DIR/t2j_shadowed_resume_alias_neg.sdr" "handler continuation"
+
+cat > "$TMP_DIR/t2k_fake_resume_neg.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def choose(x: Option Int): Option Int = {
+    let n = match Ask.ask() + x? {
+        effect Ask.ask(), k -> {
+            let fake = (c: Resume Int Int {}, v: Int) -> { discontinue(c); v + 5 };
+            fake(k, 10)
+        },
+    };
+    Some(n + 1)
+}
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t2k_fake_resume_neg" "$TMP_DIR/t2k_fake_resume_neg.sdr" "handler continuation"
+
+cat > "$TMP_DIR/t2l_top_shadowed_resume_neg.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def resume(c: Resume Int Int {}, v: Int): Int = { discontinue(c); v + 5 }
+def choose(x: Option Int): Option Int = {
+    let n = match Ask.ask() + x? {
+        effect Ask.ask(), k -> resume(k, 10),
+    };
+    Some(n + 1)
+}
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t2l_top_shadowed_resume_neg" "$TMP_DIR/t2l_top_shadowed_resume_neg.sdr" "handler continuation"
+
+cat > "$TMP_DIR/t2m_shadowed_resume_plain_pos.sdr" << 'EOF'
+use std.str.intToStr
+effect Ask { def ask(): Int }
+def choose(): Int = {
+    let n = match Ask.ask() + 0 {
+        effect Ask.ask(), k -> {
+            let resume = (c: Resume Int Int {}, v: Int) -> { discontinue(c); v + 5 };
+            resume(k, 10)
+        },
+    };
+    n + 1
+}
+def main(): Void = printLn(intToStr(choose()) + "," + intToStr(choose()))
+EOF
+run_all_backends "t2m_shadowed_resume_plain_pos" "$TMP_DIR/t2m_shadowed_resume_plain_pos.sdr" "16,16"
+
+# 2n. R1 P1-2: `.try_join` preserves active effect row for `if`, `match`, and `ExHandle.scrut`
+cat > "$TMP_DIR/t2n_try_join_effect_row.sdr" << 'EOF'
+use std.str.intToStr
+effect Ask { def ask(): Int }
+
+def testIf(x: Option Int, take: Bool): Option Int / Ask = {
+    if (take) { let _ = x?; () } else ();
+    Some(Ask.ask())
+}
+
+def testMatch(x: Option Int, take: Bool): Option Int / Ask = {
+    match take {
+        true -> { let _ = x?; () },
+        false -> (),
+    };
+    Some(Ask.ask())
+}
+
+def testScrut(x: Option Int, take: Bool): Option Int =
+    match {
+        if (take) { let _ = x?; () } else ();
+        Ask.ask()
+    } {
+        v -> Some(v),
+        effect Ask.ask() -> resume(42),
+    }
+
+def runWithAsk(f: () -> Option Int / Ask): Option Int =
+    match f() {
+        v -> v,
+        effect Ask.ask() -> resume(42),
+    }
+
+def fmtOpt(o: Option Int): String = match o { Some(v) -> intToStr(v), None -> "N" }
+
+def main(): Void = {
+    let a = fmtOpt(runWithAsk(() -> testIf(Some(1), true))) + "," + fmtOpt(runWithAsk(() -> testIf(None, true))) + "," + fmtOpt(runWithAsk(() -> testIf(None, false)));
+    let b = fmtOpt(runWithAsk(() -> testMatch(Some(1), true))) + "," + fmtOpt(runWithAsk(() -> testMatch(None, true))) + "," + fmtOpt(runWithAsk(() -> testMatch(None, false)));
+    let c = fmtOpt(testScrut(Some(1), true)) + "," + fmtOpt(testScrut(None, true)) + "," + fmtOpt(testScrut(None, false));
+    printLn(a + "|" + b + "|" + c)
+}
+EOF
+run_all_backends "t2n_try_join_effect_row" "$TMP_DIR/t2n_try_join_effect_row.sdr" "42,N,42|42,N,42|42,N,42"
+
+# 2o-2r. R1 P1-3: lifted continuation forbidden inside unshadowed `assert`/`assume` (never hoisted under --contracts=erase)
+cat > "$TMP_DIR/t2o_assert_lifted_resume_neg.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def run(x: Option Int): Option Int = {
+    let calls = cell 0;
+    let n = match { let v = Ask.ask(); calls <- @calls + 1; v + x? } {
+        effect Ask.ask() -> { assert(resume(10) > 0); 33 },
+    };
+    Some(n + 1)
+}
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t2o_assert_lifted_resume_neg" "$TMP_DIR/t2o_assert_lifted_resume_neg.sdr" "assert"
+
+cat > "$TMP_DIR/t2p_assume_lifted_resume_neg.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def run(x: Option Int): Option Int = {
+    let calls = cell 0;
+    let n = match { let v = Ask.ask(); calls <- @calls + 1; v + x? } {
+        effect Ask.ask() -> { assume(resume(10) > 0); 33 },
+    };
+    Some(n + 1)
+}
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t2p_assume_lifted_resume_neg" "$TMP_DIR/t2p_assume_lifted_resume_neg.sdr" "assume"
+
+cat > "$TMP_DIR/t2q_assert_lifted_exp_k_neg.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def run(x: Option Int): Option Int = {
+    let n = match Ask.ask() + x? {
+        effect Ask.ask(), k -> { assert(resume(k, 10) > 0); 33 },
+    };
+    Some(n + 1)
+}
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t2q_assert_lifted_exp_k_neg" "$TMP_DIR/t2q_assert_lifted_exp_k_neg.sdr" "assert"
+
+cat > "$TMP_DIR/t2r_shadowed_assert_lifted_pos.sdr" << 'EOF'
+use std.str.intToStr
+effect Ask { def ask(): Int }
+def run(x: Option Int): String = {
+    let calls = cell 0;
+    let r = (() -> {
+        let n = match { let v = Ask.ask(); calls <- @calls + 1; v + x? } {
+            effect Ask.ask() -> {
+                let assert = (_: Bool) -> ();
+                assert(resume(10) > 0);
+                33
+            },
+        };
+        Some(n + 1)
+    })();
+    (match r { Some(v) -> intToStr(v), None -> "N" }) + "/" + intToStr(@calls)
+}
+def main(): Void = printLn(run(Some(0)) + "," + run(None))
+EOF
+"$SIDRA_BIN" -O2 --contracts=erase --no-project --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t2r_shadowed_assert_lifted_pos.sdr" -o "$TMP_DIR/t2r_erase$EXE_EXT"
+assert_eq "t2r_shadowed_assert_erase" "34/1,N/1" "$("$TMP_DIR/t2r_erase$EXE_EXT")"
+"$SIDRA_BIN" -O2 --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t2r_shadowed_assert_lifted_pos.sdr" -o "$TMP_DIR/t2r_check$EXE_EXT"
+assert_eq "t2r_shadowed_assert_check" "34/1,N/1" "$("$TMP_DIR/t2r_check$EXE_EXT")"
+
+cat > "$TMP_DIR/t2s_plain_assert_erase_ctrl.sdr" << 'EOF'
+use std.str.intToStr
+effect Ask { def ask(): Int }
+def run(): String = {
+    let calls = cell 0;
+    let n = match { let v = Ask.ask(); calls <- @calls + 1; v } {
+        effect Ask.ask() -> { assert(resume(10) > 0); 33 },
+    };
+    intToStr(n + 1) + "/" + intToStr(@calls)
+}
+def main(): Void = printLn(run())
+EOF
+"$SIDRA_BIN" -O2 --contracts=erase --no-project --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t2s_plain_assert_erase_ctrl.sdr" -o "$TMP_DIR/t2s_erase$EXE_EXT"
+assert_eq "t2s_plain_assert_erase_o2" "34/0" "$("$TMP_DIR/t2s_erase$EXE_EXT")"
+"$SIDRA_BIN" -O2 --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t2s_plain_assert_erase_ctrl.sdr" -o "$TMP_DIR/t2s_check$EXE_EXT"
+assert_eq "t2s_plain_assert_check_o2" "34/1" "$("$TMP_DIR/t2s_check$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --contracts=erase --no-project --target js "$TMP_DIR/t2s_plain_assert_erase_ctrl.sdr" -o "$TMP_DIR/t2s_erase.mjs"
+    assert_eq "t2s_plain_assert_erase_js" "34/0" "$(node "$TMP_DIR/t2s_erase.mjs")"
+    "$SIDRA_BIN" --contracts=check --no-project --target js "$TMP_DIR/t2s_plain_assert_erase_ctrl.sdr" -o "$TMP_DIR/t2s_check.mjs"
+    assert_eq "t2s_plain_assert_check_js" "34/1" "$(node "$TMP_DIR/t2s_check.mjs")"
+fi
+
 echo "--- [core_try_lower] 3. Linear O(n) consecutive refutable ?-guard matches ---"
 
 # 3a. 8-arm ordinary match (value + pattern bindings)
@@ -789,6 +1002,9 @@ PASS=$((PASS + 1))
 if command -v z3 >/dev/null 2>&1; then
     ver_out="$("$SIDRA_BIN" verify --no-project "$TMP_DIR/t4d_verify_try.sdr" 2>&1)"
     assert_contains "t4d_verify_try" "VERIFIED:" "$ver_out"
+    echo "  [verify-z3] t4d_verify_try verified via Z3"
+else
+    echo "  [verify-z3] skipped (z3 not on PATH)"
 fi
 
 echo "--- [core_try_lower] 5. Concurrency (JOBS=1 vs JOBS=4) & .sdri cache consistency ---"

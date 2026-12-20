@@ -12,7 +12,7 @@ use std.list.{listRev, listAppend, listMap}
 use std.str.{intToStr, strStartsWith}
 use ast.{
     Span, emptySpan, unionSpan,
-    Type, TyVoid, TyCon, TyArr, TyComp, tyEffEmpty, typesEqual, listContainsStr,
+    Type, TyVoid, TyCon, TyArr, TyTuple, TyComp, tyEffEmpty, isEffEmptyType, typesEqual, listContainsStr,
     Scheme, ScmMono, schemeBody,
     LitBool, LitUnit,
     OpAnd, OpOr,
@@ -116,6 +116,8 @@ data TryKind {
 data TryCtx {
     kind: TryKind,
     retTy: Type,
+    effRow: Type,
+    shadowedPrims: List String,
     loopRetCellOpt: Option String,
     counter: Cell Int,
     errOut: Cell (Option String),
@@ -135,11 +137,46 @@ data TryBind {
     tbExpr: Form,
 }
 
+def isTrackedTryPrim(nm: String): Bool =
+    nm == "resume" || nm == "discontinue" || nm == "tryDiscontinue" || nm == "assert" || nm == "assume"
+
+def shadowPrimName(sh: List String, nm: String): List String =
+    if (isTrackedTryPrim(nm) && !listContainsStr(sh, nm)) Cons(nm, sh)
+    else sh
+
+def shadowPrimNames(sh: List String, nms: List String): List String =
+    foldl(nms, sh, shadowPrimName)
+
+def isUnshadowedPrim(sh: List String, nm: String): Bool =
+    !listContainsStr(sh, nm)
+
 def withRetTy(ctx: TryCtx, newRetTy: Type): TryCtx =
     TryCtx { retTy: newRetTy, ..ctx }
 
+def withEffRow(ctx: TryCtx, newEff: Type): TryCtx =
+    TryCtx { effRow: newEff, ..ctx }
+
+def withShadowedPrims(ctx: TryCtx, newSh: List String): TryCtx =
+    TryCtx { shadowedPrims: newSh, ..ctx }
+
+def withShadowedName(ctx: TryCtx, nm: String): TryCtx = {
+    let nsh = shadowPrimName(ctx.shadowedPrims, nm);
+    if (isTrackedTryPrim(nm)) TryCtx { shadowedPrims: nsh, ..ctx } else ctx
+}
+
+def withShadowedPat(ctx: TryCtx, pat: Pattern): TryCtx =
+    TryCtx { shadowedPrims: shadowPrimNames(ctx.shadowedPrims, patBoundNames(pat, Nil)), ..ctx }
+
 def withLoopRetCell(ctx: TryCtx, rcOpt: Option String): TryCtx =
     TryCtx { loopRetCellOpt: rcOpt, ..ctx }
+
+def handleEffRows(f: Form, fallbackEff: Type): (Type, Type) = match f.annot {
+    Some(annScm) -> match schemeBody(annScm) {
+        TyTuple(Cons(ie, Cons(oe, _))) -> (ie, oe),
+        _ -> (fallbackEff, fallbackEff),
+    },
+    None -> (fallbackEff, fallbackEff),
+}
 
 def recordErr(errOut: Cell (Option String), msg: String): Void = match @errOut {
     None -> errOut <- Some(msg),
@@ -462,9 +499,9 @@ def liftRoleTy(role: LiftedRole, ty: Type, liftedR: Type): Option Type = match r
     LrBuiltinTryDisc -> liftBuiltinDiscTy(ty, liftedR),
 }
 
-def classifyBuiltinResumeAlias(val: Form, origR: Type, lenv: List (String, LiftedRole)): Option LiftedRole =
+def classifyBuiltinResumeAlias(val: Form, origR: Type, lenv: List (String, LiftedRole), sh: List String): Option LiftedRole =
     match val.node {
-        ExVar(nm) -> match lookupLiftedVar(lenv, nm) {
+        ExVar(nm) if (isUnshadowedPrim(sh, nm)) -> match lookupLiftedVar(lenv, nm) {
             Some(_) -> None,
             None -> match schemeBody(val.ty) {
                 TyArr(_, _, Cons(rTy, Cons(_, Nil)), _) if (nm == "resume" && resumeTyHasAnswer(rTy, origR)) ->
@@ -554,6 +591,7 @@ def tryEvalLiftedExpr(
     origR: Type,
     liftedR: Type,
     lenv: List (String, LiftedRole),
+    sh: List String,
     f: Form
 ): Option (Form, LiftedRole) = match f.node {
     ExVar(nm) -> match lookupLiftedVar(lenv, nm) {
@@ -567,18 +605,19 @@ def tryEvalLiftedExpr(
         },
     },
     ExLet(vd, val, body) -> {
-        let aliasRoleOpt = match classifyBuiltinResumeAlias(val, origR, lenv) {
+        let aliasRoleOpt = match classifyBuiltinResumeAlias(val, origR, lenv, sh) {
             Some(brole) if (formAppliesFnToAnyLifted(body, vd.vname, lenv)) ->
                 match liftRoleTy(brole, schemeBody(val.ty), liftedR) {
                     Some(nty) -> Some((mkTForm(val.pos, nty, val.node), brole)),
                     None -> None,
                 },
-            _ -> tryEvalLiftedExpr(hCtx, origR, liftedR, lenv, val),
+            _ -> tryEvalLiftedExpr(hCtx, origR, liftedR, lenv, sh, val),
         };
+        let nsh = shadowPrimName(sh, vd.vname);
         match aliasRoleOpt {
             Some((newVal, vrole)) -> {
                 let nlenv = Cons((vd.vname, vrole), removeLiftedVar(lenv, vd.vname));
-                match tryEvalLiftedExpr(hCtx, origR, liftedR, nlenv, body) {
+                match tryEvalLiftedExpr(hCtx, origR, liftedR, nlenv, nsh, body) {
                     Some((newBody, brole)) -> {
                         let newVd = VarDecl { vname: vd.vname, vscm: newVal.ty };
                         Some((mkTForm(f.pos, schemeBody(newBody.ty), ExLet(newVd, newVal, newBody)), brole))
@@ -588,9 +627,9 @@ def tryEvalLiftedExpr(
             },
             None -> {
                 let nlenv = removeLiftedVar(lenv, vd.vname);
-                match tryEvalLiftedExpr(hCtx, origR, liftedR, nlenv, body) {
+                match tryEvalLiftedExpr(hCtx, origR, liftedR, nlenv, nsh, body) {
                     Some((newBody, brole)) -> {
-                        let cleanVal = rewriteLiftedClean(hCtx, origR, liftedR, lenv, val, false);
+                        let cleanVal = rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, val, false);
                         Some((mkTForm(f.pos, schemeBody(newBody.ty), ExLet(vd, cleanVal, newBody)), brole))
                     },
                     None -> None,
@@ -600,21 +639,21 @@ def tryEvalLiftedExpr(
     },
     ExBlock(es) -> match listRev(es) {
         Nil -> None,
-        Cons(last, restRev) -> match tryEvalLiftedExpr(hCtx, origR, liftedR, lenv, last) {
+        Cons(last, restRev) -> match tryEvalLiftedExpr(hCtx, origR, liftedR, lenv, sh, last) {
             None -> None,
             Some((newLast, role)) -> {
-                let cleanRest = listMap(listRev(restRev), st -> rewriteLiftedClean(hCtx, origR, liftedR, lenv, st, false));
+                let cleanRest = listMap(listRev(restRev), st -> rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, st, false));
                 Some((mkTForm(f.pos, schemeBody(newLast.ty), ExBlock(listAppend(cleanRest, [newLast]))), role))
             },
         },
     },
     ExIf(cond, thenE, elseE) -> {
-        let rt = tryEvalLiftedExpr(hCtx, origR, liftedR, lenv, thenE);
-        let re = tryEvalLiftedExpr(hCtx, origR, liftedR, lenv, elseE);
+        let rt = tryEvalLiftedExpr(hCtx, origR, liftedR, lenv, sh, thenE);
+        let re = tryEvalLiftedExpr(hCtx, origR, liftedR, lenv, sh, elseE);
         match (rt, re) {
             (Some((nt, r1)), Some((ne, r2))) ->
                 if (liftedRoleEq(r1, r2)) {
-                    let nc = rewriteLiftedClean(hCtx, origR, liftedR, lenv, cond, false);
+                    let nc = rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, cond, false);
                     Some((mkTForm(f.pos, schemeBody(nt.ty), ExIf(nc, nt, ne)), r1))
                 } else {
                     failClosedLiftedErr(hCtx.errOut, f.pos, "cannot mix incompatible handler continuation kinds across 'if' branches when the enclosing handler propagates '?'");
@@ -640,8 +679,10 @@ def tryEvalLiftedExpr(
             let firstRole: Cell (Option LiftedRole) = cell None;
             let roleConflict = cell false;
             forEach(arms, (a: MatchArm) -> {
-                let aLenv = removeLiftedVars(lenv, patBoundNames(a.pat, Nil));
-                let r = tryEvalLiftedExpr(hCtx, origR, liftedR, aLenv, a.body);
+                let pns = patBoundNames(a.pat, Nil);
+                let aLenv = removeLiftedVars(lenv, pns);
+                let aSh = shadowPrimNames(sh, pns);
+                let r = tryEvalLiftedExpr(hCtx, origR, liftedR, aLenv, aSh, a.body);
                 match r {
                     Some((_, rl)) -> {
                         anyLifted <- true;
@@ -661,12 +702,14 @@ def tryEvalLiftedExpr(
             } else match @firstRole {
                 None -> None,
                 Some(rl) -> {
-                    let cleanScrut = rewriteLiftedClean(hCtx, origR, liftedR, lenv, scrut, false);
+                    let cleanScrut = rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, scrut, false);
                     let outTyCell = cell (schemeBody(f.ty));
                     let newArms = listMap(listRev(@resultsRev), entry -> {
                         let (a, rOpt) = entry;
-                        let aLenv = removeLiftedVars(lenv, patBoundNames(a.pat, Nil));
-                        let ng = mapOption(a.guard, g -> rewriteLiftedClean(hCtx, origR, liftedR, aLenv, g, false));
+                        let pns = patBoundNames(a.pat, Nil);
+                        let aLenv = removeLiftedVars(lenv, pns);
+                        let aSh = shadowPrimNames(sh, pns);
+                        let ng = mapOption(a.guard, g -> rewriteLiftedClean(hCtx, origR, liftedR, aLenv, aSh, g, false));
                         let nb = match rOpt {
                             Some((b2, _)) -> { outTyCell <- schemeBody(b2.ty); b2 },
                             None -> a.body,
@@ -686,6 +729,7 @@ def rewriteLiftedClean(
     origR: Type,
     liftedR: Type,
     lenv: List (String, LiftedRole),
+    sh: List String,
     f: Form,
     isTail: Bool
 ): Form = {
@@ -703,111 +747,130 @@ def rewriteLiftedClean(
         ExBreak -> wrapIfTail(f),
         ExContinue -> wrapIfTail(f),
         ExApply(callee, args) -> {
-            // 1. Implicit 1-arg continuation call `resume(v)` (or homogeneous alias `g(v)`)
-            let handledOpt: Option Form = match args {
-                Cons(vArg, Nil) -> match tryEvalLiftedExpr(hCtx, origR, liftedR, lenv, callee) {
-                    Some((newCallee, LrImpResume)) -> {
-                        let cleanArg = rewriteLiftedClean(hCtx, origR, liftedR, lenv, vArg, false);
-                        let callF = mkTForm(f.pos, liftedR, ExApply(newCallee, [cleanArg]));
-                        Some(if (isTail) callF else mkTForm(f.pos, schemeBody(f.ty), ExTry(callF)))
-                    },
-                    Some((newCallee, LrBuiltinDisc)) -> match tryEvalLiftedExpr(hCtx, origR, liftedR, lenv, vArg) {
-                        Some((newK, LrCont)) -> Some(wrapIfTail(mkTForm(f.pos, schemeBody(f.ty), ExApply(newCallee, [newK])))),
-                        _ -> {
-                            failClosedLiftedErr(hCtx.errOut, vArg.pos, "lifted 'discontinue' alias can only be called on the lifted handler continuation");
-                            Some(wrapIfTail(f))
-                        },
-                    },
-                    Some((newCallee, LrBuiltinTryDisc)) -> match tryEvalLiftedExpr(hCtx, origR, liftedR, lenv, vArg) {
-                        Some((newK, LrCont)) -> Some(wrapIfTail(mkTForm(f.pos, schemeBody(f.ty), ExApply(newCallee, [newK])))),
-                        _ -> {
-                            failClosedLiftedErr(hCtx.errOut, vArg.pos, "lifted 'tryDiscontinue' alias can only be called on the lifted handler continuation");
-                            Some(wrapIfTail(f))
-                        },
-                    },
-                    Some(_) -> {
-                        failClosedLiftedErr(hCtx.errOut, f.pos, "invalid call to lifted handler continuation when the enclosing handler propagates '?'");
-                        Some(wrapIfTail(f))
-                    },
-                    None -> match callee.node {
-                        ExVar(bnm) if ((bnm == "discontinue" || bnm == "tryDiscontinue") && match lookupLiftedVar(lenv, bnm) { None -> true, Some(_) -> false } && formMentionsAnyFreeLifted(vArg, lenv)) ->
-                            match (tryEvalLiftedExpr(hCtx, origR, liftedR, lenv, vArg), liftBuiltinDiscTy(schemeBody(callee.ty), liftedR)) {
-                                (Some((newK, LrCont)), Some(newCalleeTy)) -> {
-                                    let newCallee = mkTForm(callee.pos, newCalleeTy, ExVar(bnm));
-                                    Some(wrapIfTail(mkTForm(f.pos, schemeBody(f.ty), ExApply(newCallee, [newK]))))
-                                },
+            // 0. Never rewrite or hoist lifted continuation calls out of unshadowed `assert`/`assume`.
+            let assertNmOpt: Option String = match callee.node {
+                ExVar("$gs$assert") -> Some("assert"),
+                ExVar("$gs$assume") -> Some("assume"),
+                ExVar(anm) if ((anm == "assert" || anm == "assume") && isUnshadowedPrim(sh, anm)) -> Some(anm),
+                _ -> None,
+            };
+            match assertNmOpt {
+                Some(anm) -> {
+                    if (any(args, a -> formMentionsAnyFreeLifted(a, lenv))) {
+                        failClosedLiftedErr(hCtx.errOut, f.pos, "cannot use a handler continuation inside `" + anm + "(...)` when the enclosing handler propagates '?'")
+                    };
+                    wrapIfTail(lowerNestedAbsTries(f, sh, hCtx.errOut))
+                },
+                None -> {
+                    // 1. Implicit 1-arg continuation call `resume(v)` (or homogeneous alias `g(v)`)
+                    //    or unshadowed builtin `resume(k, v)` / `discontinue(k)` / `tryDiscontinue(k)`.
+                    let handledOpt: Option Form = match args {
+                        Cons(vArg, Nil) -> match tryEvalLiftedExpr(hCtx, origR, liftedR, lenv, sh, callee) {
+                            Some((newCallee, LrImpResume)) -> {
+                                let cleanArg = rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, vArg, false);
+                                let callF = mkTForm(f.pos, liftedR, ExApply(newCallee, [cleanArg]));
+                                Some(if (isTail) callF else mkTForm(f.pos, schemeBody(f.ty), ExTry(callF)))
+                            },
+                            Some((newCallee, LrBuiltinDisc)) -> match tryEvalLiftedExpr(hCtx, origR, liftedR, lenv, sh, vArg) {
+                                Some((newK, LrCont)) -> Some(wrapIfTail(mkTForm(f.pos, schemeBody(f.ty), ExApply(newCallee, [newK])))),
                                 _ -> {
-                                    failClosedLiftedErr(hCtx.errOut, vArg.pos, "'" + bnm + "' requires a direct lifted handler continuation when the enclosing handler propagates '?'");
+                                    failClosedLiftedErr(hCtx.errOut, vArg.pos, "lifted 'discontinue' alias can only be called on the lifted handler continuation");
                                     Some(wrapIfTail(f))
                                 },
                             },
-                        _ -> None,
-                    },
-                },
-                Cons(kArg, Cons(vArg, Nil)) -> match tryEvalLiftedExpr(hCtx, origR, liftedR, lenv, callee) {
-                    Some((newCallee, LrBuiltinResume)) -> match tryEvalLiftedExpr(hCtx, origR, liftedR, lenv, kArg) {
-                        Some((newK, LrCont)) -> {
-                            let cleanV = rewriteLiftedClean(hCtx, origR, liftedR, lenv, vArg, false);
-                            let callF = mkTForm(f.pos, liftedR, ExApply(newCallee, [newK, cleanV]));
-                            Some(if (isTail) callF else mkTForm(f.pos, schemeBody(f.ty), ExTry(callF)))
+                            Some((newCallee, LrBuiltinTryDisc)) -> match tryEvalLiftedExpr(hCtx, origR, liftedR, lenv, sh, vArg) {
+                                Some((newK, LrCont)) -> Some(wrapIfTail(mkTForm(f.pos, schemeBody(f.ty), ExApply(newCallee, [newK])))),
+                                _ -> {
+                                    failClosedLiftedErr(hCtx.errOut, vArg.pos, "lifted 'tryDiscontinue' alias can only be called on the lifted handler continuation");
+                                    Some(wrapIfTail(f))
+                                },
+                            },
+                            Some(_) -> {
+                                failClosedLiftedErr(hCtx.errOut, f.pos, "invalid call to lifted handler continuation when the enclosing handler propagates '?'");
+                                Some(wrapIfTail(f))
+                            },
+                            None -> match callee.node {
+                                ExVar(bnm) if ((bnm == "discontinue" || bnm == "tryDiscontinue") && isUnshadowedPrim(sh, bnm) && match lookupLiftedVar(lenv, bnm) { None -> true, Some(_) -> false } && formMentionsAnyFreeLifted(vArg, lenv)) ->
+                                    match (tryEvalLiftedExpr(hCtx, origR, liftedR, lenv, sh, vArg), liftBuiltinDiscTy(schemeBody(callee.ty), liftedR)) {
+                                        (Some((newK, LrCont)), Some(newCalleeTy)) -> {
+                                            let newCallee = mkTForm(callee.pos, newCalleeTy, ExVar(bnm));
+                                            Some(wrapIfTail(mkTForm(f.pos, schemeBody(f.ty), ExApply(newCallee, [newK]))))
+                                        },
+                                        _ -> {
+                                            failClosedLiftedErr(hCtx.errOut, vArg.pos, "'" + bnm + "' requires a direct lifted handler continuation when the enclosing handler propagates '?'");
+                                            Some(wrapIfTail(f))
+                                        },
+                                    },
+                                _ -> None,
+                            },
                         },
-                        _ -> {
-                            failClosedLiftedErr(hCtx.errOut, kArg.pos, "lifted 'resume' alias can only be called on the lifted handler continuation");
-                            Some(wrapIfTail(f))
-                        },
-                    },
-                    Some(_) -> {
-                        failClosedLiftedErr(hCtx.errOut, f.pos, "invalid call to lifted handler continuation when the enclosing handler propagates '?'");
-                        Some(wrapIfTail(f))
-                    },
-                    None -> match callee.node {
-                        ExVar("resume") if (match lookupLiftedVar(lenv, "resume") { None -> true, Some(_) -> false } && formMentionsAnyFreeLifted(kArg, lenv)) ->
-                            match (tryEvalLiftedExpr(hCtx, origR, liftedR, lenv, kArg), liftBuiltinResumeTy(schemeBody(callee.ty), liftedR)) {
-                                (Some((newK, LrCont)), Some(newCalleeTy)) -> {
-                                    let newCallee = mkTForm(callee.pos, newCalleeTy, ExVar("resume"));
-                                    let cleanV = rewriteLiftedClean(hCtx, origR, liftedR, lenv, vArg, false);
+                        Cons(kArg, Cons(vArg, Nil)) -> match tryEvalLiftedExpr(hCtx, origR, liftedR, lenv, sh, callee) {
+                            Some((newCallee, LrBuiltinResume)) -> match tryEvalLiftedExpr(hCtx, origR, liftedR, lenv, sh, kArg) {
+                                Some((newK, LrCont)) -> {
+                                    let cleanV = rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, vArg, false);
                                     let callF = mkTForm(f.pos, liftedR, ExApply(newCallee, [newK, cleanV]));
                                     Some(if (isTail) callF else mkTForm(f.pos, schemeBody(f.ty), ExTry(callF)))
                                 },
                                 _ -> {
-                                    failClosedLiftedErr(hCtx.errOut, kArg.pos, "'resume' requires a direct lifted handler continuation when the enclosing handler propagates '?'");
+                                    failClosedLiftedErr(hCtx.errOut, kArg.pos, "lifted 'resume' alias can only be called on the lifted handler continuation");
                                     Some(wrapIfTail(f))
                                 },
                             },
+                            Some(_) -> {
+                                failClosedLiftedErr(hCtx.errOut, f.pos, "invalid call to lifted handler continuation when the enclosing handler propagates '?'");
+                                Some(wrapIfTail(f))
+                            },
+                            None -> match callee.node {
+                                ExVar("resume") if (isUnshadowedPrim(sh, "resume") && match lookupLiftedVar(lenv, "resume") { None -> true, Some(_) -> false } && formMentionsAnyFreeLifted(kArg, lenv)) ->
+                                    match (tryEvalLiftedExpr(hCtx, origR, liftedR, lenv, sh, kArg), liftBuiltinResumeTy(schemeBody(callee.ty), liftedR)) {
+                                        (Some((newK, LrCont)), Some(newCalleeTy)) -> {
+                                            let newCallee = mkTForm(callee.pos, newCalleeTy, ExVar("resume"));
+                                            let cleanV = rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, vArg, false);
+                                            let callF = mkTForm(f.pos, liftedR, ExApply(newCallee, [newK, cleanV]));
+                                            Some(if (isTail) callF else mkTForm(f.pos, schemeBody(f.ty), ExTry(callF)))
+                                        },
+                                        _ -> {
+                                            failClosedLiftedErr(hCtx.errOut, kArg.pos, "'resume' requires a direct lifted handler continuation when the enclosing handler propagates '?'");
+                                            Some(wrapIfTail(f))
+                                        },
+                                    },
+                                _ -> None,
+                            },
+                        },
                         _ -> None,
-                    },
-                },
-                _ -> None,
-            };
-            match handledOpt {
-                Some(res) -> res,
-                None -> {
-                    let cleanCallee = rewriteLiftedClean(hCtx, origR, liftedR, lenv, callee, false);
-                    let cleanArgs = listMap(args, a -> rewriteLiftedClean(hCtx, origR, liftedR, lenv, a, false));
-                    wrapIfTail(mkTForm(f.pos, schemeBody(f.ty), ExApply(cleanCallee, cleanArgs)))
+                    };
+                    match handledOpt {
+                        Some(res) -> res,
+                        None -> {
+                            let cleanCallee = rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, callee, false);
+                            let cleanArgs = listMap(args, a -> rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, a, false));
+                            wrapIfTail(mkTForm(f.pos, schemeBody(f.ty), ExApply(cleanCallee, cleanArgs)))
+                        },
+                    }
                 },
             }
         },
         ExLet(vd, val, body) -> {
-            let aliasRoleOpt = match classifyBuiltinResumeAlias(val, origR, lenv) {
+            let aliasRoleOpt = match classifyBuiltinResumeAlias(val, origR, lenv, sh) {
                 Some(brole) if (formAppliesFnToAnyLifted(body, vd.vname, lenv)) ->
                     match liftRoleTy(brole, schemeBody(val.ty), liftedR) {
                         Some(nty) -> Some((mkTForm(val.pos, nty, val.node), brole)),
                         None -> None,
                     },
-                _ -> tryEvalLiftedExpr(hCtx, origR, liftedR, lenv, val),
+                _ -> tryEvalLiftedExpr(hCtx, origR, liftedR, lenv, sh, val),
             };
+            let nsh = shadowPrimName(sh, vd.vname);
             match aliasRoleOpt {
                 Some((newVal, vrole)) -> {
                     let nlenv = Cons((vd.vname, vrole), removeLiftedVar(lenv, vd.vname));
-                    let newBody = rewriteLiftedClean(hCtx, origR, liftedR, nlenv, body, isTail);
+                    let newBody = rewriteLiftedClean(hCtx, origR, liftedR, nlenv, nsh, body, isTail);
                     let newVd = VarDecl { vname: vd.vname, vscm: newVal.ty };
                     mkTForm(f.pos, outTy, ExLet(newVd, newVal, newBody))
                 },
                 None -> {
-                    let cleanVal = rewriteLiftedClean(hCtx, origR, liftedR, lenv, val, false);
+                    let cleanVal = rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, val, false);
                     let nlenv = removeLiftedVar(lenv, vd.vname);
-                    let newBody = rewriteLiftedClean(hCtx, origR, liftedR, nlenv, body, isTail);
+                    let newBody = rewriteLiftedClean(hCtx, origR, liftedR, nlenv, nsh, body, isTail);
                     mkTForm(f.pos, outTy, ExLet(vd, cleanVal, newBody))
                 },
             }
@@ -815,23 +878,25 @@ def rewriteLiftedClean(
         ExBlock(es) -> match listRev(es) {
             Nil -> wrapIfTail(f),
             Cons(last, restRev) -> {
-                let cleanRest = listMap(listRev(restRev), st -> rewriteLiftedClean(hCtx, origR, liftedR, lenv, st, false));
-                let newLast = rewriteLiftedClean(hCtx, origR, liftedR, lenv, last, isTail);
+                let cleanRest = listMap(listRev(restRev), st -> rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, st, false));
+                let newLast = rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, last, isTail);
                 mkTForm(f.pos, outTy, ExBlock(listAppend(cleanRest, [newLast])))
             },
         },
         ExIf(cond, thenE, elseE) -> {
-            let nc = rewriteLiftedClean(hCtx, origR, liftedR, lenv, cond, false);
-            let nt = rewriteLiftedClean(hCtx, origR, liftedR, lenv, thenE, isTail);
-            let ne = rewriteLiftedClean(hCtx, origR, liftedR, lenv, elseE, isTail);
+            let nc = rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, cond, false);
+            let nt = rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, thenE, isTail);
+            let ne = rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, elseE, isTail);
             mkTForm(f.pos, outTy, ExIf(nc, nt, ne))
         },
         ExMatch(scrut, arms) -> {
-            let ns = rewriteLiftedClean(hCtx, origR, liftedR, lenv, scrut, false);
+            let ns = rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, scrut, false);
             let newArms = listMap(arms, (a: MatchArm) -> {
-                let aLenv = removeLiftedVars(lenv, patBoundNames(a.pat, Nil));
-                let ng = mapOption(a.guard, g -> rewriteLiftedClean(hCtx, origR, liftedR, aLenv, g, false));
-                let nb = rewriteLiftedClean(hCtx, origR, liftedR, aLenv, a.body, isTail);
+                let pns = patBoundNames(a.pat, Nil);
+                let aLenv = removeLiftedVars(lenv, pns);
+                let aSh = shadowPrimNames(sh, pns);
+                let ng = mapOption(a.guard, g -> rewriteLiftedClean(hCtx, origR, liftedR, aLenv, aSh, g, false));
+                let nb = rewriteLiftedClean(hCtx, origR, liftedR, aLenv, aSh, a.body, isTail);
                 MatchArm { pat: a.pat, guard: ng, body: nb }
             });
             mkTForm(f.pos, outTy, ExMatch(ns, newArms))
@@ -840,25 +905,28 @@ def rewriteLiftedClean(
             if (formMentionsAnyFreeLifted(cleanup, lenv)) {
                 failClosedLiftedErr(hCtx.errOut, cleanup.pos, "cannot use a handler continuation inside a 'defer' cleanup body when the enclosing handler propagates '?'")
             };
-            let nc = lowerNestedAbsTries(cleanup, hCtx.errOut);
-            let nb = rewriteLiftedClean(hCtx, origR, liftedR, lenv, body, isTail);
+            let nc = lowerNestedAbsTries(cleanup, sh, hCtx.errOut);
+            let nb = rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, body, isTail);
             mkTForm(f.pos, outTy, ExDefer(nc, nb))
         },
         ExAbs(ps, _, _, bd) -> {
-            let innerLenv = removeLiftedVars(lenv, listMap(ps, (p: VarDecl) -> p.vname));
+            let pns = listMap(ps, (p: VarDecl) -> p.vname);
+            let innerLenv = removeLiftedVars(lenv, pns);
             if (formMentionsAnyFreeLifted(bd, innerLenv)) {
                 failClosedLiftedErr(hCtx.errOut, f.pos, "cannot capture a handler continuation in a closure when the enclosing handler propagates '?'")
             };
-            wrapIfTail(lowerNestedAbsTries(f, hCtx.errOut))
+            wrapIfTail(lowerNestedAbsTries(f, sh, hCtx.errOut))
         },
         ExHandle(iScrut, iValArms, iEffArms) -> {
             // Rewrite inside an inner `ExHandle` in value mode (`isTail = false`), so any outer
             // continuation calls become `ExTry(...)` and are subsequently lifted cleanly by `lowerResultScope`.
-            let ns = rewriteLiftedClean(hCtx, origR, liftedR, lenv, iScrut, false);
+            let ns = rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, iScrut, false);
             let nValArms = listMap(iValArms, (a: MatchArm) -> {
-                let aLenv = removeLiftedVars(lenv, patBoundNames(a.pat, Nil));
-                let ng = mapOption(a.guard, g -> rewriteLiftedClean(hCtx, origR, liftedR, aLenv, g, false));
-                let nb = rewriteLiftedClean(hCtx, origR, liftedR, aLenv, a.body, false);
+                let pns = patBoundNames(a.pat, Nil);
+                let aLenv = removeLiftedVars(lenv, pns);
+                let aSh = shadowPrimNames(sh, pns);
+                let ng = mapOption(a.guard, g -> rewriteLiftedClean(hCtx, origR, liftedR, aLenv, aSh, g, false));
+                let nb = rewriteLiftedClean(hCtx, origR, liftedR, aLenv, aSh, a.body, false);
                 MatchArm { pat: a.pat, guard: ng, body: nb }
             });
             let nEffArms = listMap(iEffArms, (ea: EffectArm) -> {
@@ -868,40 +936,43 @@ def rewriteLiftedClean(
                     None -> if (listContainsStr(pns0, "resume")) pns0 else Cons("resume", pns0),
                 };
                 let eLenv = removeLiftedVars(lenv, pns);
+                let eSh = shadowPrimNames(sh, pns);
                 let ng = mapOption(ea.eaGuard, g -> {
                     if (formMentionsAnyFreeLifted(g, eLenv)) {
                         failClosedLiftedErr(hCtx.errOut, g.pos, "cannot use an outer handler continuation inside an effect operation guard when the outer handler propagates '?'")
                     };
-                    lowerNestedAbsTries(g, hCtx.errOut)
+                    lowerNestedAbsTries(g, eSh, hCtx.errOut)
                 });
-                let nb = rewriteLiftedClean(hCtx, origR, liftedR, eLenv, ea.eaBody, false);
+                let nb = rewriteLiftedClean(hCtx, origR, liftedR, eLenv, eSh, ea.eaBody, false);
                 EffectArm { eaGuard: ng, eaBody: nb, ..ea }
             });
             wrapIfTail(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExHandle(ns, nValArms, nEffArms) })
         },
         ExWhile(cond, body) -> {
-            let nc = rewriteLiftedClean(hCtx, origR, liftedR, lenv, cond, false);
+            let nc = rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, cond, false);
             let nb = match body.node {
                 ExLoopContract(invs, decs, ib) -> {
                     forEach(invs, entry -> { let (csp, e) = entry; if (formMentionsAnyFreeLifted(e, lenv)) failClosedLiftedErr(hCtx.errOut, csp, "cannot use lifted handler continuation in loop contract") });
                     forEach(decs, entry -> { let (csp, e) = entry; if (formMentionsAnyFreeLifted(e, lenv)) failClosedLiftedErr(hCtx.errOut, csp, "cannot use lifted handler continuation in loop contract") });
-                    Form { pos: body.pos, ty: body.ty, annot: body.annot, node: ExLoopContract(invs, decs, rewriteLiftedClean(hCtx, origR, liftedR, lenv, ib, false)) }
+                    Form { pos: body.pos, ty: body.ty, annot: body.annot, node: ExLoopContract(invs, decs, rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, ib, false)) }
                 },
-                _ -> rewriteLiftedClean(hCtx, origR, liftedR, lenv, body, false),
+                _ -> rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, body, false),
             };
             wrapIfTail(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExWhile(nc, nb) })
         },
         ExFor(pat, iter, body, stopOpt) -> {
-            let ni = rewriteLiftedClean(hCtx, origR, liftedR, lenv, iter, false);
-            let ns = mapOption(stopOpt, sc -> rewriteLiftedClean(hCtx, origR, liftedR, lenv, sc, false));
-            let bLenv = removeLiftedVars(lenv, patBoundNames(pat, Nil));
+            let ni = rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, iter, false);
+            let ns = mapOption(stopOpt, sc -> rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, sc, false));
+            let pns = patBoundNames(pat, Nil);
+            let bLenv = removeLiftedVars(lenv, pns);
+            let bSh = shadowPrimNames(sh, pns);
             let nb = match body.node {
                 ExLoopContract(invs, decs, ib) -> {
                     forEach(invs, entry -> { let (csp, e) = entry; if (formMentionsAnyFreeLifted(e, lenv)) failClosedLiftedErr(hCtx.errOut, csp, "cannot use lifted handler continuation in loop contract") });
                     forEach(decs, entry -> { let (csp, e) = entry; if (formMentionsAnyFreeLifted(e, lenv)) failClosedLiftedErr(hCtx.errOut, csp, "cannot use lifted handler continuation in loop contract") });
-                    Form { pos: body.pos, ty: body.ty, annot: body.annot, node: ExLoopContract(invs, decs, rewriteLiftedClean(hCtx, origR, liftedR, bLenv, ib, false)) }
+                    Form { pos: body.pos, ty: body.ty, annot: body.annot, node: ExLoopContract(invs, decs, rewriteLiftedClean(hCtx, origR, liftedR, bLenv, bSh, ib, false)) }
                 },
-                _ -> rewriteLiftedClean(hCtx, origR, liftedR, bLenv, body, false),
+                _ -> rewriteLiftedClean(hCtx, origR, liftedR, bLenv, bSh, body, false),
             };
             wrapIfTail(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExFor(pat, ni, nb, ns) })
         },
@@ -912,43 +983,43 @@ def rewriteLiftedClean(
                 let eLenv = match ec.ecBind { Some(bn) -> removeLiftedVar(lenv, bn), None -> lenv };
                 if (formMentionsAnyFreeLifted(ec.ecExpr, eLenv)) failClosedLiftedErr(hCtx.errOut, ec.ecSpan, "cannot use lifted handler continuation in contract")
             });
-            let nb = rewriteLiftedClean(hCtx, origR, liftedR, lenv, bd, isTail);
+            let nb = rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, bd, isTail);
             mkTForm(f.pos, outTy, ExContract(fc, nb))
         },
         ExLoopContract(invs, decs, bd) -> {
             forEach(invs, entry -> { let (csp, e) = entry; if (formMentionsAnyFreeLifted(e, lenv)) failClosedLiftedErr(hCtx.errOut, csp, "cannot use lifted handler continuation in loop contract") });
             forEach(decs, entry -> { let (csp, e) = entry; if (formMentionsAnyFreeLifted(e, lenv)) failClosedLiftedErr(hCtx.errOut, csp, "cannot use lifted handler continuation in loop contract") });
-            let nb = rewriteLiftedClean(hCtx, origR, liftedR, lenv, bd, isTail);
+            let nb = rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, bd, isTail);
             mkTForm(f.pos, outTy, ExLoopContract(invs, decs, nb))
         },
         ExTry(inner) ->
-            wrapIfTail(mkTForm(f.pos, schemeBody(f.ty), ExTry(rewriteLiftedClean(hCtx, origR, liftedR, lenv, inner, false)))),
+            wrapIfTail(mkTForm(f.pos, schemeBody(f.ty), ExTry(rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, inner, false)))),
         ExBin(op, l, r) ->
             wrapIfTail(mkTForm(f.pos, schemeBody(f.ty), ExBin(
                 op,
-                rewriteLiftedClean(hCtx, origR, liftedR, lenv, l, false),
-                rewriteLiftedClean(hCtx, origR, liftedR, lenv, r, false)
+                rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, l, false),
+                rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, r, false)
             ))),
         ExUn(op, o) ->
-            wrapIfTail(mkTForm(f.pos, schemeBody(f.ty), ExUn(op, rewriteLiftedClean(hCtx, origR, liftedR, lenv, o, false)))),
+            wrapIfTail(mkTForm(f.pos, schemeBody(f.ty), ExUn(op, rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, o, false)))),
         ExField(b, nm) ->
-            wrapIfTail(mkTForm(f.pos, schemeBody(f.ty), ExField(rewriteLiftedClean(hCtx, origR, liftedR, lenv, b, false), nm))),
+            wrapIfTail(mkTForm(f.pos, schemeBody(f.ty), ExField(rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, b, false), nm))),
         ExTuple(es) ->
-            wrapIfTail(mkTForm(f.pos, schemeBody(f.ty), ExTuple(listMap(es, e -> rewriteLiftedClean(hCtx, origR, liftedR, lenv, e, false))))),
+            wrapIfTail(mkTForm(f.pos, schemeBody(f.ty), ExTuple(listMap(es, e -> rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, e, false))))),
         ExList(es) ->
-            wrapIfTail(mkTForm(f.pos, schemeBody(f.ty), ExList(listMap(es, e -> rewriteLiftedClean(hCtx, origR, liftedR, lenv, e, false))))),
+            wrapIfTail(mkTForm(f.pos, schemeBody(f.ty), ExList(listMap(es, e -> rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, e, false))))),
         ExStructInit(c, fs) ->
             wrapIfTail(mkTForm(f.pos, schemeBody(f.ty), ExStructInit(c, listMap(fs, entry -> {
                 let (k, v) = entry;
-                (k, rewriteLiftedClean(hCtx, origR, liftedR, lenv, v, false))
+                (k, rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, v, false))
             })))),
         ExStructUpdate(c, base, fs) ->
             wrapIfTail(mkTForm(f.pos, schemeBody(f.ty), ExStructUpdate(
                 c,
-                rewriteLiftedClean(hCtx, origR, liftedR, lenv, base, false),
+                rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, base, false),
                 listMap(fs, entry -> {
                     let (k, v) = entry;
-                    (k, rewriteLiftedClean(hCtx, origR, liftedR, lenv, v, false))
+                    (k, rewriteLiftedClean(hCtx, origR, liftedR, lenv, sh, v, false))
                 })
             ))),
     }
@@ -957,21 +1028,25 @@ def rewriteLiftedClean(
 def lowerHandleValArms(
     ctx: TryCtx,
     sp: Span,
+    scrutEff: Type,
     scrut: Form,
     valArms: List MatchArm,
-    lowerArmBody: Form -> Form
+    lowerArmBody: (TryCtx, Form) -> Form
 ): (Form, List MatchArm) = {
     let resTy = ctx.retTy;
     if (!formContainsDirectTry(scrut)) {
-        let cleanScrut = lowerNestedAbsTries(scrut, ctx.errOut);
+        let cleanScrut = lowerNestedAbsTries(scrut, ctx.shadowedPrims, ctx.errOut);
         let newValArms = match valArms {
             Nil -> Nil,
             _ ->
                 if (!armsHaveGuardTry(valArms)) {
-                    listMap(valArms, (a: MatchArm) -> MatchArm {
-                        pat: a.pat,
-                        guard: mapOption(a.guard, g -> lowerNestedAbsTries(g, ctx.errOut)),
-                        body: lowerArmBody(a.body),
+                    listMap(valArms, (a: MatchArm) -> {
+                        let aCtx = withShadowedPat(ctx, a.pat);
+                        MatchArm {
+                            pat: a.pat,
+                            guard: mapOption(a.guard, g -> lowerNestedAbsTries(g, aCtx.shadowedPrims, aCtx.errOut)),
+                            body: lowerArmBody(aCtx, a.body),
+                        }
                     })
                 } else {
                     let svName = freshName(ctx, "try_hv");
@@ -984,18 +1059,21 @@ def lowerHandleValArms(
     } else {
         let scrutTy = schemeBody(scrut.ty);
         let liftedScrutTy = mkTargetTy(ctx.kind, scrutTy);
-        let scrutCtx = withLoopRetCell(withRetTy(ctx, liftedScrutTy), None);
+        let scrutCtx = withLoopRetCell(withEffRow(withRetTy(ctx, liftedScrutTy), scrutEff), None);
         let liftedScrut = liftExprToTarget(scrutCtx, scrut);
         let svName = freshName(ctx, "try_hs");
         let svVar = mkTForm(scrut.pos, scrutTy, ExVar(svName));
         let okValBody = match valArms {
-            Nil -> lowerArmBody(svVar),
+            Nil -> lowerArmBody(ctx, svVar),
             _ ->
                 if (!armsHaveGuardTry(valArms)) {
-                    let cleanArms = listMap(valArms, (a: MatchArm) -> MatchArm {
-                        pat: a.pat,
-                        guard: mapOption(a.guard, g -> lowerNestedAbsTries(g, ctx.errOut)),
-                        body: lowerArmBody(a.body),
+                    let cleanArms = listMap(valArms, (a: MatchArm) -> {
+                        let aCtx = withShadowedPat(ctx, a.pat);
+                        MatchArm {
+                            pat: a.pat,
+                            guard: mapOption(a.guard, g -> lowerNestedAbsTries(g, aCtx.shadowedPrims, aCtx.errOut)),
+                            body: lowerArmBody(aCtx, a.body),
+                        }
                     });
                     mkTForm(sp, resTy, ExMatch(svVar, cleanArms))
                 } else {
@@ -1021,19 +1099,27 @@ def lowerHandleValArms(
 }
 
 def lowerTailHandle(ctx: TryCtx, f: Form, scrut: Form, valArms: List MatchArm, effArms: List EffectArm): Form = {
-    let (newScrut, newValArms) = lowerHandleValArms(ctx, f.pos, scrut, valArms, b -> lowerResultScope(ctx, b));
+    let (innerEff, outerEff) = handleEffRows(f, ctx.effRow);
+    let oCtx = withEffRow(ctx, outerEff);
+    let (newScrut, newValArms) = lowerHandleValArms(oCtx, f.pos, innerEff, scrut, valArms, (aCtx, b) -> lowerResultScope(aCtx, b));
     let newEffArms = listMap(effArms, (ea: EffectArm) -> {
+        let pns0 = foldl(ea.eaArgPats, Nil, (acc, p) -> patBoundNames(p, acc));
+        let pns = match ea.eaContVar {
+            Some(k) -> Cons(k, pns0),
+            None -> if (listContainsStr(pns0, "resume")) pns0 else Cons("resume", pns0),
+        };
+        let eaCtx = withShadowedPrims(oCtx, shadowPrimNames(oCtx.shadowedPrims, pns));
         let ng = mapOption(ea.eaGuard, g -> {
             if (formContainsDirectTry(g)) {
-                recordErr(ctx.errOut, formatSpanDiagHint(
+                recordErr(eaCtx.errOut, formatSpanDiagHint(
                     "Control-flow error", g.pos,
                     "'?' operator is not allowed directly inside an effect handler operation guard",
                     "move the '?' check into the operation arm body (or evaluate it before the handler)"
                 ))
             };
-            lowerNestedAbsTries(g, ctx.errOut)
+            lowerNestedAbsTries(g, eaCtx.shadowedPrims, eaCtx.errOut)
         });
-        EffectArm { eaGuard: ng, eaBody: lowerResultScope(ctx, ea.eaBody), ..ea }
+        EffectArm { eaGuard: ng, eaBody: lowerResultScope(eaCtx, ea.eaBody), ..ea }
     });
     Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExHandle(newScrut, newValArms, newEffArms) }
 }
@@ -1041,28 +1127,43 @@ def lowerTailHandle(ctx: TryCtx, f: Form, scrut: Form, valArms: List MatchArm, e
 def liftNonTailHandle(ctx: TryCtx, f: Form, scrut: Form, valArms: List MatchArm, effArms: List EffectArm): Form = {
     let origR = schemeBody(f.ty);
     let liftedR = mkTargetTy(ctx.kind, origR);
-    let hCtx = TryCtx { kind: ctx.kind, retTy: liftedR, loopRetCellOpt: None, counter: ctx.counter, errOut: ctx.errOut };
+    let (innerEff, outerEff) = handleEffRows(f, ctx.effRow);
+    let hCtx = TryCtx {
+        kind: ctx.kind,
+        retTy: liftedR,
+        effRow: outerEff,
+        shadowedPrims: ctx.shadowedPrims,
+        loopRetCellOpt: None,
+        counter: ctx.counter,
+        errOut: ctx.errOut,
+    };
     let (newScrut, newValArms) = match valArms {
         Nil ->
             if (formContainsDirectTry(scrut)) {
-                (liftExprToTarget(hCtx, scrut), Nil)
+                (liftExprToTarget(withEffRow(hCtx, innerEff), scrut), Nil)
             } else {
                 let hvName = freshName(hCtx, "try_hv");
                 let hvVar = mkTForm(f.pos, origR, ExVar(hvName));
-                (lowerNestedAbsTries(scrut, hCtx.errOut), [MatchArm { pat: PatVar(hvName, emptySpan()), guard: None, body: mkWrapOk(hCtx, hvVar) }])
+                (lowerNestedAbsTries(scrut, hCtx.shadowedPrims, hCtx.errOut), [MatchArm { pat: PatVar(hvName, emptySpan()), guard: None, body: mkWrapOk(hCtx, hvVar) }])
             },
-        _ -> lowerHandleValArms(hCtx, f.pos, scrut, valArms, b -> liftExprToTarget(hCtx, b)),
+        _ -> lowerHandleValArms(hCtx, f.pos, innerEff, scrut, valArms, (aCtx, b) -> liftExprToTarget(aCtx, b)),
     };
     let newEffArms = listMap(effArms, (ea: EffectArm) -> {
+        let pns0 = foldl(ea.eaArgPats, Nil, (acc, p) -> patBoundNames(p, acc));
         let rootOpt: Option (String, LiftedRole) = match ea.eaContVar {
             Some(kName) -> Some((kName, LrCont)),
             None ->
                 if (any(ea.eaArgPats, p -> patBindsName(p, "resume"))) None
                 else Some(("resume", LrImpResume)),
         };
+        let eaSh = match ea.eaContVar {
+            Some(kName) -> shadowPrimName(shadowPrimNames(hCtx.shadowedPrims, pns0), kName),
+            None -> shadowPrimName(shadowPrimNames(hCtx.shadowedPrims, pns0), "resume"),
+        };
+        let eaCtx = withShadowedPrims(hCtx, eaSh);
         let cleanGuard = mapOption(ea.eaGuard, g -> {
             if (formContainsDirectTry(g)) {
-                recordErr(hCtx.errOut, formatSpanDiagHint(
+                recordErr(eaCtx.errOut, formatSpanDiagHint(
                     "Control-flow error", g.pos,
                     "'?' operator is not allowed directly inside an effect handler operation guard",
                     "move the '?' check into the operation arm body (or evaluate it before the handler)"
@@ -1070,20 +1171,20 @@ def liftNonTailHandle(ctx: TryCtx, f: Form, scrut: Form, valArms: List MatchArm,
             };
             match rootOpt {
                 Some((rootName, _)) if (formMentionsFreeVar(g, rootName)) ->
-                    failClosedLiftedErr(hCtx.errOut, g.pos, "cannot use handler continuation inside an effect operation guard when the enclosing handler propagates '?'"),
+                    failClosedLiftedErr(eaCtx.errOut, g.pos, "cannot use handler continuation inside an effect operation guard when the enclosing handler propagates '?'"),
                 _ -> (),
             };
-            lowerNestedAbsTries(g, hCtx.errOut)
+            lowerNestedAbsTries(g, eaSh, eaCtx.errOut)
         });
         let newBody = match rootOpt {
-            None -> liftExprToTarget(hCtx, ea.eaBody),
+            None -> liftExprToTarget(eaCtx, ea.eaBody),
             Some((rootName, rootRole)) ->
                 if (!formMentionsFreeVar(ea.eaBody, rootName)) {
-                    liftExprToTarget(hCtx, ea.eaBody)
+                    liftExprToTarget(eaCtx, ea.eaBody)
                 } else {
                     let lenv = [(rootName, rootRole)];
-                    let rwBody = rewriteLiftedClean(hCtx, origR, liftedR, lenv, ea.eaBody, true);
-                    lowerResultScope(hCtx, rwBody)
+                    let rwBody = rewriteLiftedClean(eaCtx, origR, liftedR, lenv, eaSh, ea.eaBody, true);
+                    lowerResultScope(eaCtx, rwBody)
                 },
         };
         EffectArm { eaGuard: cleanGuard, eaBody: newBody, ..ea }
@@ -1135,9 +1236,9 @@ def bindLiftedResult(ctx: TryCtx, sp: Span, valTy: Type, liftedExpr: Form, binds
 def liftExprToTarget(ctx: TryCtx, f: Form): Form = {
     let valTy = schemeBody(f.ty);
     let targetTy = mkTargetTy(ctx.kind, valTy);
-    let lCtx = TryCtx { kind: ctx.kind, retTy: targetTy, loopRetCellOpt: None, counter: ctx.counter, errOut: ctx.errOut };
+    let lCtx = withLoopRetCell(withRetTy(ctx, targetTy), None);
     if (!formContainsDirectTry(f)) {
-        mkWrapOk(lCtx, lowerNestedAbsTries(f, lCtx.errOut))
+        mkWrapOk(lCtx, lowerNestedAbsTries(f, lCtx.shadowedPrims, lCtx.errOut))
     } else match f.node {
         ExIf(c, t, e) -> {
             let binds = cell Nil;
@@ -1151,17 +1252,20 @@ def liftExprToTarget(ctx: TryCtx, f: Form): Form = {
             let cs = extractValueTries(lCtx, s, binds);
             let bodyM =
                 if (!armsHaveGuardTry(arms)) {
-                    let cleanArms = listMap(arms, (a: MatchArm) -> MatchArm {
-                        pat: a.pat,
-                        guard: mapOption(a.guard, g -> lowerNestedAbsTries(g, lCtx.errOut)),
-                        body: liftExprToTarget(lCtx, a.body),
+                    let cleanArms = listMap(arms, (a: MatchArm) -> {
+                        let aCtx = withShadowedPat(lCtx, a.pat);
+                        MatchArm {
+                            pat: a.pat,
+                            guard: mapOption(a.guard, g -> lowerNestedAbsTries(g, aCtx.shadowedPrims, aCtx.errOut)),
+                            body: liftExprToTarget(aCtx, a.body),
+                        }
                     });
                     mkTForm(f.pos, targetTy, ExMatch(cs, cleanArms))
                 } else {
                     let scrutName = freshName(lCtx, "try_scrut");
                     let scrutTy = schemeBody(cs.ty);
                     let scrutVar = mkTForm(cs.pos, scrutTy, ExVar(scrutName));
-                    let lowered = lowerMatchArmsWithGuardTries(lCtx, f.pos, targetTy, scrutVar, arms, Nil, false, b -> liftExprToTarget(lCtx, b));
+                    let lowered = lowerMatchArmsWithGuardTries(lCtx, f.pos, targetTy, scrutVar, arms, Nil, false, (aCtx, b) -> liftExprToTarget(aCtx, b));
                     mkTForm(f.pos, targetTy, ExLet(VarDecl { vname: scrutName, vscm: ScmMono(scrutTy) }, cs, lowered))
                 };
             wrapTryBinds(lCtx, @binds, bodyM)
@@ -1171,11 +1275,11 @@ def liftExprToTarget(ctx: TryCtx, f: Form): Form = {
         ExLet(vd, v, b) -> {
             let binds = cell Nil;
             let cv = extractValueTries(lCtx, v, binds);
-            let cb = liftExprToTarget(lCtx, b);
+            let cb = liftExprToTarget(withShadowedName(lCtx, vd.vname), b);
             wrapTryBinds(lCtx, @binds, mkTForm(f.pos, targetTy, ExLet(vd, cv, cb)))
         },
         ExDefer(c, b) ->
-            mkTForm(f.pos, targetTy, ExDefer(lowerNestedAbsTries(c, lCtx.errOut), liftExprToTarget(lCtx, b))),
+            mkTForm(f.pos, targetTy, ExDefer(lowerNestedAbsTries(c, lCtx.shadowedPrims, lCtx.errOut), liftExprToTarget(lCtx, b))),
         ExBlock(es) -> match listRev(es) {
             Nil -> mkWrapOk(lCtx, f),
             Cons(last, restRev) -> {
@@ -1212,7 +1316,7 @@ def extractValueTries(ctx: TryCtx, f: Form, bindsRev: Cell (List TryBind)): Form
     ExVar(_) -> f,
     ExBreak -> f,
     ExContinue -> f,
-    ExAbs(_, _, _, _) -> lowerNestedAbsTries(f, ctx.errOut),
+    ExAbs(_, _, _, _) -> lowerNestedAbsTries(f, ctx.shadowedPrims, ctx.errOut),
     ExField(b, nm) -> {
         let cb = extractValueTries(ctx, b, bindsRev);
         Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExField(cb, nm) }
@@ -1224,7 +1328,7 @@ def extractValueTries(ctx: TryCtx, f: Form, bindsRev: Cell (List TryBind)): Form
     ExBin(OpAnd, l, r) ->
         if (!formContainsDirectTry(r)) {
             let cl = extractValueTries(ctx, l, bindsRev);
-            let cr = lowerNestedAbsTries(r, ctx.errOut);
+            let cr = lowerNestedAbsTries(r, ctx.shadowedPrims, ctx.errOut);
             Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExBin(OpAnd, cl, cr) }
         } else {
             let rw = mkTForm(f.pos, TyCon("Bool"), ExIf(l, r, mkBoolForm(f.pos, false)));
@@ -1233,7 +1337,7 @@ def extractValueTries(ctx: TryCtx, f: Form, bindsRev: Cell (List TryBind)): Form
     ExBin(OpOr, l, r) ->
         if (!formContainsDirectTry(r)) {
             let cl = extractValueTries(ctx, l, bindsRev);
-            let cr = lowerNestedAbsTries(r, ctx.errOut);
+            let cr = lowerNestedAbsTries(r, ctx.shadowedPrims, ctx.errOut);
             Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExBin(OpOr, cl, cr) }
         } else {
             let rw = mkTForm(f.pos, TyCon("Bool"), ExIf(l, mkBoolForm(f.pos, true), r));
@@ -1262,29 +1366,29 @@ def extractValueTries(ctx: TryCtx, f: Form, bindsRev: Cell (List TryBind)): Form
     },
     ExIf(_, _, _) ->
         if (formContainsDirectTry(f)) bindLiftedResult(ctx, f.pos, schemeBody(f.ty), liftExprToTarget(ctx, f), bindsRev)
-        else lowerNestedAbsTries(f, ctx.errOut),
+        else lowerNestedAbsTries(f, ctx.shadowedPrims, ctx.errOut),
     ExMatch(_, _) ->
         if (formContainsDirectTry(f)) bindLiftedResult(ctx, f.pos, schemeBody(f.ty), liftExprToTarget(ctx, f), bindsRev)
-        else lowerNestedAbsTries(f, ctx.errOut),
+        else lowerNestedAbsTries(f, ctx.shadowedPrims, ctx.errOut),
     ExHandle(_, _, _) ->
         if (formContainsDirectTry(f)) bindLiftedResult(ctx, f.pos, schemeBody(f.ty), liftExprToTarget(ctx, f), bindsRev)
-        else lowerNestedAbsTries(f, ctx.errOut),
+        else lowerNestedAbsTries(f, ctx.shadowedPrims, ctx.errOut),
     ExLet(_, _, _) ->
         if (formContainsDirectTry(f)) bindLiftedResult(ctx, f.pos, schemeBody(f.ty), liftExprToTarget(ctx, f), bindsRev)
-        else lowerNestedAbsTries(f, ctx.errOut),
+        else lowerNestedAbsTries(f, ctx.shadowedPrims, ctx.errOut),
     ExDefer(_, _) ->
         if (formContainsDirectTry(f)) bindLiftedResult(ctx, f.pos, schemeBody(f.ty), liftExprToTarget(ctx, f), bindsRev)
-        else lowerNestedAbsTries(f, ctx.errOut),
+        else lowerNestedAbsTries(f, ctx.shadowedPrims, ctx.errOut),
     ExBlock(_) ->
         if (formContainsDirectTry(f)) bindLiftedResult(ctx, f.pos, schemeBody(f.ty), liftExprToTarget(ctx, f), bindsRev)
-        else lowerNestedAbsTries(f, ctx.errOut),
+        else lowerNestedAbsTries(f, ctx.shadowedPrims, ctx.errOut),
     ExWhile(_, _) ->
         if (formContainsDirectTry(f)) bindLiftedResult(ctx, f.pos, TyVoid, liftExprToTarget(ctx, f), bindsRev)
-        else lowerNestedAbsTries(f, ctx.errOut),
+        else lowerNestedAbsTries(f, ctx.shadowedPrims, ctx.errOut),
     ExFor(_, _, _, _) ->
         if (formContainsDirectTry(f)) bindLiftedResult(ctx, f.pos, TyVoid, liftExprToTarget(ctx, f), bindsRev)
-        else lowerNestedAbsTries(f, ctx.errOut),
-    _ -> lowerNestedAbsTries(f, ctx.errOut),
+        else lowerNestedAbsTries(f, ctx.shadowedPrims, ctx.errOut),
+    _ -> lowerNestedAbsTries(f, ctx.shadowedPrims, ctx.errOut),
 }
 
 // ============================================================================
@@ -1306,12 +1410,12 @@ def lowerMatchArmsWithGuardTries(
     matchTy: Type,
     scrutVar: Form,
     arms: List MatchArm,
-    handledPats: List Pattern,
+    handledPatsRev: List Pattern,
     isVoidLoopMatch: Bool,
-    lowerArmBody: Form -> Form
+    lowerArmBody: (TryCtx, Form) -> Form
 ): Form = {
     let prefixArmsRev = cell Nil;
-    let addedHandledRev = cell Nil;
+    let hPatsRevCell = cell handledPatsRev;
     let hitArm: Cell (Option (MatchArm, List MatchArm)) = cell None;
     let cur = cell arms;
     while (match @cur { Nil -> false, _ -> match @hitArm { None -> true, Some(_) -> false } }) {
@@ -1320,14 +1424,15 @@ def lowerMatchArmsWithGuardTries(
                 if (armGuardHasDirectTry(a)) {
                     hitArm <- Some((a, r))
                 } else {
+                    let aCtx = withShadowedPat(ctx, a.pat);
                     let ng = match a.guard {
-                        Some(g) -> Some(lowerNestedAbsTries(g, ctx.errOut)),
+                        Some(g) -> Some(lowerNestedAbsTries(g, aCtx.shadowedPrims, aCtx.errOut)),
                         None -> {
-                            addedHandledRev <- Cons(wildPat(a.pat), @addedHandledRev);
+                            hPatsRevCell <- Cons(wildPat(a.pat), @hPatsRevCell);
                             None
                         },
                     };
-                    let na = MatchArm { pat: a.pat, guard: ng, body: lowerArmBody(a.body) };
+                    let na = MatchArm { pat: a.pat, guard: ng, body: lowerArmBody(aCtx, a.body) };
                     prefixArmsRev <- Cons(na, @prefixArmsRev);
                     cur <- r
                 }
@@ -1336,23 +1441,26 @@ def lowerMatchArmsWithGuardTries(
         }
     };
     let pArms = listRev(@prefixArmsRev);
-    let hPats = listAppend(handledPats, listRev(@addedHandledRev));
+    let nextHPatsRev = @hPatsRevCell;
     match @hitArm {
         None -> {
-            let needHandled = match hPats {
+            let needHandled = match nextHPatsRev {
                 Nil -> false,
                 _ -> !armsHaveIrrefutableUnguarded(pArms),
             };
             if (!needHandled) {
                 mkTForm(sp, matchTy, ExMatch(scrutVar, pArms))
-            } else if (isVoidLoopMatch) {
-                let extraArms = listMap(hPats, hp -> MatchArm { pat: hp, guard: None, body: mkUnitForm(sp) });
-                mkTForm(sp, matchTy, ExMatch(scrutVar, listAppend(pArms, extraArms)))
             } else {
-                mkUnreachWrap(ctx, sp, matchTy, callUnreach -> {
-                    let extraArms = listMap(hPats, hp -> MatchArm { pat: hp, guard: None, body: callUnreach });
+                let hPats = listRev(nextHPatsRev);
+                if (isVoidLoopMatch) {
+                    let extraArms = listMap(hPats, hp -> MatchArm { pat: hp, guard: None, body: mkUnitForm(sp) });
                     mkTForm(sp, matchTy, ExMatch(scrutVar, listAppend(pArms, extraArms)))
-                })
+                } else {
+                    mkUnreachWrap(ctx, sp, matchTy, callUnreach -> {
+                        let extraArms = listMap(hPats, hp -> MatchArm { pat: hp, guard: None, body: callUnreach });
+                        mkTForm(sp, matchTy, ExMatch(scrutVar, listAppend(pArms, extraArms)))
+                    })
+                }
             }
         },
         Some((armK, suffixArms)) -> {
@@ -1361,8 +1469,9 @@ def lowerMatchArmsWithGuardTries(
                 None -> mkBoolForm(sp, true),
             };
             let irref = isIrrefutablePat(armK.pat);
-            let restMatch = lowerMatchArmsWithGuardTries(ctx, sp, matchTy, scrutVar, suffixArms, hPats, isVoidLoopMatch, lowerArmBody);
-            let cleanBodyK = lowerArmBody(armK.body);
+            let armCtx = withShadowedPat(ctx, armK.pat);
+            let restMatch = lowerMatchArmsWithGuardTries(ctx, sp, matchTy, scrutVar, suffixArms, nextHPatsRev, isVoidLoopMatch, lowerArmBody);
+            let cleanBodyK = lowerArmBody(armCtx, armK.body);
             let boundNamesK = patBoundNames(armK.pat, Nil);
             let bodyUsesPatVars = any(boundNamesK, bn -> formMentionsFreeVar(cleanBodyK, bn));
             let stepBodyK =
@@ -1376,12 +1485,12 @@ def lowerMatchArmsWithGuardTries(
                     MatchArm { pat: armK.pat, guard: None, body: cleanBodyK },
                     MatchArm { pat: PatWild, guard: None, body: callUnreach },
                 ])));
-            let coreDispatch = match ctx.loopRetCellOpt {
+            let coreDispatch = match armCtx.loopRetCellOpt {
                 Some(retCell) if (isVoidLoopMatch) -> {
-                    let tryGoName = freshName(ctx, "try_go");
+                    let tryGoName = freshName(armCtx, "try_go");
                     let gBinds = cell Nil;
-                    let cleanGK = extractValueTries(ctx, gK, gBinds);
-                    let guardEval = wrapTryBindsWithEarlyRet(ctx, @gBinds, true, cleanGK);
+                    let cleanGK = extractValueTries(armCtx, gK, gBinds);
+                    let guardEval = wrapTryBindsWithEarlyRet(armCtx, @gBinds, true, cleanGK);
                     let guardArms = if (irref) {
                         [MatchArm { pat: armK.pat, guard: None, body: guardEval }]
                     } else {
@@ -1396,8 +1505,8 @@ def lowerMatchArmsWithGuardTries(
                     mkTForm(sp, TyVoid, ExLet(VarDecl { vname: tryGoName, vscm: ScmMono(TyCon("Bool")) }, guardMatch, bodyIf))
                 },
                 _ -> {
-                    let guardRetTy = mkTargetTy(ctx.kind, TyCon("Bool"));
-                    let gCtx = TryCtx { kind: ctx.kind, retTy: guardRetTy, loopRetCellOpt: None, counter: ctx.counter, errOut: ctx.errOut };
+                    let guardRetTy = mkTargetTy(armCtx.kind, TyCon("Bool"));
+                    let gCtx = withLoopRetCell(withRetTy(armCtx, guardRetTy), None);
                     let gBinds = cell Nil;
                     let cleanGK = extractValueTries(gCtx, gK, gBinds);
                     let wrappedGK = wrapTryBinds(gCtx, @gBinds, mkWrapOk(gCtx, cleanGK));
@@ -1493,16 +1602,17 @@ def sequenceVoidBeforeResult(ctx: TryCtx, stmt: Form, cont: Form): Form = {
     let sp = unionSpan(stmt.pos, cont.pos);
     let contTy = schemeBody(cont.ty);
     if (!formContainsDirectTry(stmt)) {
-        appendBlockPair(sp, lowerNestedAbsTries(stmt, ctx.errOut), cont)
+        appendBlockPair(sp, lowerNestedAbsTries(stmt, ctx.shadowedPrims, ctx.errOut), cont)
     } else {
         let sPos = stmt.pos;
         match stmt.node {
             ExLet(vd, val, body) -> {
                 let binds = cell Nil;
                 let cleanVal = extractValueTries(ctx, val, binds);
+                let bodyCtx = withShadowedName(ctx, vd.vname);
                 match ctx.loopRetCellOpt {
                     Some(retCell) -> {
-                        let cleanBody = sequenceVoidBeforeResult(ctx, body, mkUnitForm(body.pos));
+                        let cleanBody = sequenceVoidBeforeResult(bodyCtx, body, mkUnitForm(body.pos));
                         let letForm = wrapTryBinds(ctx, @binds, mkTForm(sPos, TyVoid, ExLet(vd, cleanVal, cleanBody)));
                         if (isUnitLiteralForm(cont)) letForm
                         else {
@@ -1512,19 +1622,19 @@ def sequenceVoidBeforeResult(ctx: TryCtx, stmt: Form, cont: Form): Form = {
                     },
                     None ->
                         if (isCaptureFreeSeqCont(cont, vd.vname)) {
-                            let nextCont = sequenceVoidBeforeResult(ctx, body, cont);
+                            let nextCont = sequenceVoidBeforeResult(bodyCtx, body, cont);
                             wrapTryBinds(ctx, @binds, mkTForm(sp, contTy, ExLet(vd, cleanVal, nextCont)))
                         } else {
                             let stepRetTy = mkTargetTy(ctx.kind, TyVoid);
                             let stepCtx = withRetTy(ctx, stepRetTy);
-                            let stepBody = sequenceVoidBeforeResult(stepCtx, body, mkWrapOk(stepCtx, mkUnitForm(body.pos)));
+                            let stepBody = sequenceVoidBeforeResult(withShadowedName(stepCtx, vd.vname), body, mkWrapOk(stepCtx, mkUnitForm(body.pos)));
                             let stepLet = wrapTryBinds(stepCtx, @binds, mkTForm(sPos, stepRetTy, ExLet(vd, cleanVal, stepBody)));
                             wrapVoidTryStep(ctx, sp, stepLet, cont)
                         },
                 }
             },
             ExDefer(c, b) -> {
-                let cleanC = lowerNestedAbsTries(c, ctx.errOut);
+                let cleanC = lowerNestedAbsTries(c, ctx.shadowedPrims, ctx.errOut);
                 match ctx.loopRetCellOpt {
                     Some(retCell) -> {
                         let cleanB = sequenceVoidBeforeResult(ctx, b, mkUnitForm(b.pos));
@@ -1537,7 +1647,7 @@ def sequenceVoidBeforeResult(ctx: TryCtx, stmt: Form, cont: Form): Form = {
                     },
                     None ->
                         if (!formContainsDirectTry(b)) {
-                            appendBlockPair(sp, mkTForm(sPos, TyVoid, ExDefer(cleanC, lowerNestedAbsTries(b, ctx.errOut))), cont)
+                            appendBlockPair(sp, mkTForm(sPos, TyVoid, ExDefer(cleanC, lowerNestedAbsTries(b, ctx.shadowedPrims, ctx.errOut))), cont)
                         } else if (isCaptureFreeUnitResult(cont)) {
                             let stepB = sequenceVoidBeforeResult(ctx, b, cont);
                             mkTForm(sp, contTy, ExDefer(cleanC, stepB))
@@ -1559,8 +1669,8 @@ def sequenceVoidBeforeResult(ctx: TryCtx, stmt: Form, cont: Form): Form = {
                 let (hasLoopSpec, invs, decs, innerBody) = match wbody.node {
                     ExLoopContract(is, ds, b) -> (
                         true,
-                        listMap(is, entry -> { let (csp, e) = entry; (csp, lowerNestedAbsTries(e, ctx.errOut)) }),
-                        listMap(ds, entry -> { let (csp, e) = entry; (csp, lowerNestedAbsTries(e, ctx.errOut)) }),
+                        listMap(is, entry -> { let (csp, e) = entry; (csp, lowerNestedAbsTries(e, ctx.shadowedPrims, ctx.errOut)) }),
+                        listMap(ds, entry -> { let (csp, e) = entry; (csp, lowerNestedAbsTries(e, ctx.shadowedPrims, ctx.errOut)) }),
                         b
                     ),
                     _ -> (false, Nil, Nil, wbody),
@@ -1569,9 +1679,9 @@ def sequenceVoidBeforeResult(ctx: TryCtx, stmt: Form, cont: Form): Form = {
                     let cw = Form {
                         pos: stmt.pos, ty: stmt.ty, annot: stmt.annot,
                         node: ExWhile(
-                            lowerNestedAbsTries(wcond, ctx.errOut),
-                            if (hasLoopSpec) Form { pos: wbody.pos, ty: wbody.ty, annot: wbody.annot, node: ExLoopContract(invs, decs, lowerNestedAbsTries(innerBody, ctx.errOut)) }
-                            else lowerNestedAbsTries(innerBody, ctx.errOut)
+                            lowerNestedAbsTries(wcond, ctx.shadowedPrims, ctx.errOut),
+                            if (hasLoopSpec) Form { pos: wbody.pos, ty: wbody.ty, annot: wbody.annot, node: ExLoopContract(invs, decs, lowerNestedAbsTries(innerBody, ctx.shadowedPrims, ctx.errOut)) }
+                            else lowerNestedAbsTries(innerBody, ctx.shadowedPrims, ctx.errOut)
                         ),
                     };
                     appendSeqVoid(sp, cw, cont)
@@ -1602,14 +1712,15 @@ def sequenceVoidBeforeResult(ctx: TryCtx, stmt: Form, cont: Form): Form = {
                 let (hasLoopSpec, invs, decs, innerBody) = match fbody.node {
                     ExLoopContract(is, ds, b) -> (
                         true,
-                        listMap(is, entry -> { let (csp, e) = entry; (csp, lowerNestedAbsTries(e, ctx.errOut)) }),
-                        listMap(ds, entry -> { let (csp, e) = entry; (csp, lowerNestedAbsTries(e, ctx.errOut)) }),
+                        listMap(is, entry -> { let (csp, e) = entry; (csp, lowerNestedAbsTries(e, ctx.shadowedPrims, ctx.errOut)) }),
+                        listMap(ds, entry -> { let (csp, e) = entry; (csp, lowerNestedAbsTries(e, ctx.shadowedPrims, ctx.errOut)) }),
                         b
                     ),
                     _ -> (false, Nil, Nil, fbody),
                 };
+                let patCtx = withShadowedPat(ctx, pat);
                 if (!formContainsDirectTry(innerBody)) {
-                    let cfBody = lowerNestedAbsTries(innerBody, ctx.errOut);
+                    let cfBody = lowerNestedAbsTries(innerBody, patCtx.shadowedPrims, patCtx.errOut);
                     let wrappedBody =
                         if (hasLoopSpec) Form { pos: fbody.pos, ty: fbody.ty, annot: fbody.annot, node: ExLoopContract(invs, decs, cfBody) }
                         else cfBody;
@@ -1621,7 +1732,7 @@ def sequenceVoidBeforeResult(ctx: TryCtx, stmt: Form, cont: Form): Form = {
                         None -> (freshName(ctx, "try_ret"), true),
                     };
                     let loopCtx = withLoopRetCell(ctx, Some(retCell));
-                    let cleanInner = sequenceVoidBeforeResult(loopCtx, innerBody, mkUnitForm(innerBody.pos));
+                    let cleanInner = sequenceVoidBeforeResult(withShadowedPat(loopCtx, pat), innerBody, mkUnitForm(innerBody.pos));
                     let wrappedBody =
                         if (hasLoopSpec) Form { pos: fbody.pos, ty: fbody.ty, annot: fbody.annot, node: ExLoopContract(invs, decs, cleanInner) }
                         else cleanInner;
@@ -1650,8 +1761,8 @@ def sequenceVoidBeforeResult(ctx: TryCtx, stmt: Form, cont: Form): Form = {
                     let binds = cell Nil;
                     let cc = extractValueTries(ctx, c, binds);
                     if (!formContainsDirectTry(t) && !formContainsDirectTry(e)) {
-                        let ct = lowerNestedAbsTries(t, ctx.errOut);
-                        let ce = lowerNestedAbsTries(e, ctx.errOut);
+                        let ct = lowerNestedAbsTries(t, ctx.shadowedPrims, ctx.errOut);
+                        let ce = lowerNestedAbsTries(e, ctx.shadowedPrims, ctx.errOut);
                         wrapTryBinds(ctx, @binds, appendBlockPair(sp, mkTForm(sPos, TyVoid, ExIf(cc, ct, ce)), cont))
                     } else if (formContainsDirectLoopCtrl(cont)) {
                         let stepRetTy = mkTargetTy(ctx.kind, TyVoid);
@@ -1663,12 +1774,13 @@ def sequenceVoidBeforeResult(ctx: TryCtx, stmt: Form, cont: Form): Form = {
                         wrapVoidTryStep(ctx, sp, stepIf, cont)
                     } else {
                         let joinName = freshName(ctx, "try_join");
-                        let joinFnTy = TyArr(TyVoid, tyEffEmpty(), Nil, contTy);
+                        let joinFnTy = TyArr(TyVoid, ctx.effRow, Nil, contTy);
+                        let joinEffOpt = if (isEffEmptyType(ctx.effRow)) None else Some(ctx.effRow);
                         let callJoin = mkTForm(sPos, contTy, ExApply(mkTForm(sPos, joinFnTy, ExVar(joinName)), Nil));
                         let ct = sequenceVoidBeforeResult(ctx, t, callJoin);
                         let ce = sequenceVoidBeforeResult(ctx, e, callJoin);
                         let br = wrapTryBinds(ctx, @binds, mkTForm(sPos, contTy, ExIf(cc, ct, ce)));
-                        let joinLam = mkTForm(sp, joinFnTy, ExAbs(Nil, Some(contTy), None, cont));
+                        let joinLam = mkTForm(sp, joinFnTy, ExAbs(Nil, Some(contTy), joinEffOpt, cont));
                         mkTForm(sp, contTy, ExLet(VarDecl { vname: joinName, vscm: ScmMono(joinFnTy) }, joinLam, br))
                     }
                 },
@@ -1679,10 +1791,13 @@ def sequenceVoidBeforeResult(ctx: TryCtx, stmt: Form, cont: Form): Form = {
                     let cs = extractValueTries(ctx, scrut, binds);
                     let branchHasTry = armsHaveAnyDirectTry(arms);
                     let mf = if (!armsHaveGuardTry(arms)) {
-                        let cleanArms = listMap(arms, (a: MatchArm) -> MatchArm {
-                            pat: a.pat,
-                            guard: mapOption(a.guard, g -> lowerNestedAbsTries(g, ctx.errOut)),
-                            body: sequenceVoidBeforeResult(ctx, a.body, mkUnitForm(a.body.pos)),
+                        let cleanArms = listMap(arms, (a: MatchArm) -> {
+                            let aCtx = withShadowedPat(ctx, a.pat);
+                            MatchArm {
+                                pat: a.pat,
+                                guard: mapOption(a.guard, g -> lowerNestedAbsTries(g, aCtx.shadowedPrims, aCtx.errOut)),
+                                body: sequenceVoidBeforeResult(aCtx, a.body, mkUnitForm(a.body.pos)),
+                            }
                         });
                         mkTForm(sPos, TyVoid, ExMatch(cs, cleanArms))
                     } else {
@@ -1691,7 +1806,7 @@ def sequenceVoidBeforeResult(ctx: TryCtx, stmt: Form, cont: Form): Form = {
                         let scrutVar = mkTForm(cs.pos, scrutTy, ExVar(scrutName));
                         let lowered = lowerMatchArmsWithGuardTries(
                             ctx, sPos, TyVoid, scrutVar, arms, Nil, true,
-                            b -> sequenceVoidBeforeResult(ctx, b, mkUnitForm(b.pos))
+                            (aCtx, b) -> sequenceVoidBeforeResult(aCtx, b, mkUnitForm(b.pos))
                         );
                         mkTForm(sPos, TyVoid, ExLet(VarDecl { vname: scrutName, vscm: ScmMono(scrutTy) }, cs, lowered))
                     };
@@ -1707,20 +1822,26 @@ def sequenceVoidBeforeResult(ctx: TryCtx, stmt: Form, cont: Form): Form = {
                     let binds = cell Nil;
                     let cs = extractValueTries(ctx, scrut, binds);
                     if (!armsHaveAnyDirectTry(arms)) {
-                        let cleanArms = listMap(arms, (a: MatchArm) -> MatchArm {
-                            pat: a.pat,
-                            guard: mapOption(a.guard, g -> lowerNestedAbsTries(g, ctx.errOut)),
-                            body: lowerNestedAbsTries(a.body, ctx.errOut),
+                        let cleanArms = listMap(arms, (a: MatchArm) -> {
+                            let aCtx = withShadowedPat(ctx, a.pat);
+                            MatchArm {
+                                pat: a.pat,
+                                guard: mapOption(a.guard, g -> lowerNestedAbsTries(g, aCtx.shadowedPrims, aCtx.errOut)),
+                                body: lowerNestedAbsTries(a.body, aCtx.shadowedPrims, aCtx.errOut),
+                            }
                         });
                         wrapTryBinds(ctx, @binds, appendBlockPair(sp, mkTForm(sPos, TyVoid, ExMatch(cs, cleanArms)), cont))
                     } else {
                         let buildStepMatch = (mCtx: TryCtx, term: Form) -> {
                             let termTy = schemeBody(term.ty);
                             if (!armsHaveGuardTry(arms)) {
-                                let cleanArms = listMap(arms, (a: MatchArm) -> MatchArm {
-                                    pat: a.pat,
-                                    guard: mapOption(a.guard, g -> lowerNestedAbsTries(g, mCtx.errOut)),
-                                    body: sequenceVoidBeforeResult(mCtx, a.body, term),
+                                let cleanArms = listMap(arms, (a: MatchArm) -> {
+                                    let aCtx = withShadowedPat(mCtx, a.pat);
+                                    MatchArm {
+                                        pat: a.pat,
+                                        guard: mapOption(a.guard, g -> lowerNestedAbsTries(g, aCtx.shadowedPrims, aCtx.errOut)),
+                                        body: sequenceVoidBeforeResult(aCtx, a.body, term),
+                                    }
                                 });
                                 wrapTryBinds(mCtx, @binds, mkTForm(sPos, termTy, ExMatch(cs, cleanArms)))
                             } else {
@@ -1729,7 +1850,7 @@ def sequenceVoidBeforeResult(ctx: TryCtx, stmt: Form, cont: Form): Form = {
                                 let scrutVar = mkTForm(cs.pos, scrutTy, ExVar(scrutName));
                                 let lowered = lowerMatchArmsWithGuardTries(
                                     mCtx, sPos, termTy, scrutVar, arms, Nil, false,
-                                    b -> sequenceVoidBeforeResult(mCtx, b, term)
+                                    (aCtx, b) -> sequenceVoidBeforeResult(aCtx, b, term)
                                 );
                                 wrapTryBinds(mCtx, @binds, mkTForm(sPos, termTy, ExLet(VarDecl { vname: scrutName, vscm: ScmMono(scrutTy) }, cs, lowered)))
                             }
@@ -1740,9 +1861,10 @@ def sequenceVoidBeforeResult(ctx: TryCtx, stmt: Form, cont: Form): Form = {
                             wrapVoidTryStep(ctx, sp, buildStepMatch(stepCtx, mkWrapOk(stepCtx, mkUnitForm(sPos))), cont)
                         } else {
                             let joinName = freshName(ctx, "try_join");
-                            let joinFnTy = TyArr(TyVoid, tyEffEmpty(), Nil, contTy);
+                            let joinFnTy = TyArr(TyVoid, ctx.effRow, Nil, contTy);
+                            let joinEffOpt = if (isEffEmptyType(ctx.effRow)) None else Some(ctx.effRow);
                             let callJoin = mkTForm(sPos, contTy, ExApply(mkTForm(sPos, joinFnTy, ExVar(joinName)), Nil));
-                            let joinLam = mkTForm(sp, joinFnTy, ExAbs(Nil, Some(contTy), None, cont));
+                            let joinLam = mkTForm(sp, joinFnTy, ExAbs(Nil, Some(contTy), joinEffOpt, cont));
                             mkTForm(sp, contTy, ExLet(VarDecl { vname: joinName, vscm: ScmMono(joinFnTy) }, joinLam, buildStepMatch(ctx, callJoin)))
                         }
                     }
@@ -1772,18 +1894,18 @@ def sequenceVoidBeforeResult(ctx: TryCtx, stmt: Form, cont: Form): Form = {
 def lowerResultScope(ctx: TryCtx, f: Form): Form =
     if (!formContainsTry(f)) f
     else match f.node {
-        ExAbs(_, _, _, _) -> lowerNestedAbsTries(f, ctx.errOut),
+        ExAbs(_, _, _, _) -> lowerNestedAbsTries(f, ctx.shadowedPrims, ctx.errOut),
         ExLet(vd, val, body) -> {
             let binds = cell Nil;
             let cleanVal = extractValueTries(ctx, val, binds);
-            let cleanBody = lowerResultScope(ctx, body);
+            let cleanBody = lowerResultScope(withShadowedName(ctx, vd.vname), body);
             let rebuilt = Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExLet(vd, cleanVal, cleanBody) };
             wrapTryBinds(ctx, @binds, rebuilt)
         },
         ExDefer(c, b) ->
             Form {
                 pos: f.pos, ty: f.ty, annot: f.annot,
-                node: ExDefer(lowerNestedAbsTries(c, ctx.errOut), lowerResultScope(ctx, b)),
+                node: ExDefer(lowerNestedAbsTries(c, ctx.shadowedPrims, ctx.errOut), lowerResultScope(ctx, b)),
             },
         ExBlock(items) -> match listRev(items) {
             Nil -> f,
@@ -1803,9 +1925,12 @@ def lowerResultScope(ctx: TryCtx, f: Form): Form =
         },
         ExContract(fc, innerBody) -> {
             let cleanFc = FnContract {
-                fcRequires: listMap(fc.fcRequires, entry -> { let (csp, e) = entry; (csp, lowerNestedAbsTries(e, ctx.errOut)) }),
-                fcEnsures: listMap(fc.fcEnsures, (ec: EnsuresClause) -> EnsuresClause { ecExpr: lowerNestedAbsTries(ec.ecExpr, ctx.errOut), ..ec }),
-                fcDecreases: listMap(fc.fcDecreases, entry -> { let (csp, e) = entry; (csp, lowerNestedAbsTries(e, ctx.errOut)) }),
+                fcRequires: listMap(fc.fcRequires, entry -> { let (csp, e) = entry; (csp, lowerNestedAbsTries(e, ctx.shadowedPrims, ctx.errOut)) }),
+                fcEnsures: listMap(fc.fcEnsures, (ec: EnsuresClause) -> {
+                    let eSh = match ec.ecBind { Some(bn) -> shadowPrimName(ctx.shadowedPrims, bn), None -> ctx.shadowedPrims };
+                    EnsuresClause { ecExpr: lowerNestedAbsTries(ec.ecExpr, eSh, ctx.errOut), ..ec }
+                }),
+                fcDecreases: listMap(fc.fcDecreases, entry -> { let (csp, e) = entry; (csp, lowerNestedAbsTries(e, ctx.shadowedPrims, ctx.errOut)) }),
             };
             Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExContract(cleanFc, lowerResultScope(ctx, innerBody)) }
         },
@@ -1813,10 +1938,13 @@ def lowerResultScope(ctx: TryCtx, f: Form): Form =
             let binds = cell Nil;
             let cs = extractValueTries(ctx, scrut, binds);
             if (!armsHaveGuardTry(arms)) {
-                let cleanArms = listMap(arms, (a: MatchArm) -> MatchArm {
-                    pat: a.pat,
-                    guard: mapOption(a.guard, g -> lowerNestedAbsTries(g, ctx.errOut)),
-                    body: lowerResultScope(ctx, a.body),
+                let cleanArms = listMap(arms, (a: MatchArm) -> {
+                    let aCtx = withShadowedPat(ctx, a.pat);
+                    MatchArm {
+                        pat: a.pat,
+                        guard: mapOption(a.guard, g -> lowerNestedAbsTries(g, aCtx.shadowedPrims, aCtx.errOut)),
+                        body: lowerResultScope(aCtx, a.body),
+                    }
                 });
                 wrapTryBinds(ctx, @binds, Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExMatch(cs, cleanArms) })
             } else {
@@ -1824,7 +1952,7 @@ def lowerResultScope(ctx: TryCtx, f: Form): Form =
                 let scrutTy = schemeBody(cs.ty);
                 let scrutVar = mkTForm(cs.pos, scrutTy, ExVar(scrutName));
                 let isVoidM = match ctx.loopRetCellOpt { Some(_) -> true, None -> false };
-                let lowered = lowerMatchArmsWithGuardTries(ctx, f.pos, schemeBody(f.ty), scrutVar, arms, Nil, isVoidM, b -> lowerResultScope(ctx, b));
+                let lowered = lowerMatchArmsWithGuardTries(ctx, f.pos, schemeBody(f.ty), scrutVar, arms, Nil, isVoidM, (aCtx, b) -> lowerResultScope(aCtx, b));
                 let rebuilt = Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExLet(VarDecl { vname: scrutName, vscm: ScmMono(scrutTy) }, cs, lowered) };
                 wrapTryBinds(ctx, @binds, rebuilt)
             }
@@ -1842,39 +1970,121 @@ def lowerResultScope(ctx: TryCtx, f: Form): Form =
 // Top-Level Entry Points (`lowerNestedAbsTries`, `lowerFormTries`)
 // ============================================================================
 
-def lowerAbsForm(f: Form, ps: List VarDecl, rt: Option Type, effOpt: Option Type, body: Form, errOut: Cell (Option String)): Form = {
-    let retTyOpt = match schemeBody(f.ty) {
-        TyArr(_, _, _, r) -> Some(r),
-        _ -> None,
+def lowerAbsForm(
+    f: Form,
+    ps: List VarDecl,
+    rt: Option Type,
+    effOpt: Option Type,
+    body: Form,
+    outerSh: List String,
+    errOut: Cell (Option String)
+): Form = {
+    let bodySh = shadowPrimNames(outerSh, listMap(ps, (p: VarDecl) -> p.vname));
+    let (absEff, retTyOpt) = match schemeBody(f.ty) {
+        TyArr(_, ef, _, r) -> (ef, Some(r)),
+        _ -> (tyEffEmpty(), None),
     };
     let newBody = match retTyOpt {
         Some(retTy) -> match retTy {
             TyComp(TyCon("std.option.Option"), _) -> {
-                let ctx = TryCtx { kind: TkOption, retTy: retTy, loopRetCellOpt: None, counter: cell 0, errOut: errOut };
+                let ctx = TryCtx { kind: TkOption, retTy: retTy, effRow: absEff, shadowedPrims: bodySh, loopRetCellOpt: None, counter: cell 0, errOut: errOut };
                 lowerResultScope(ctx, body)
             },
             TyComp(TyComp(TyCon("std.result.Result"), _), e2) -> {
-                let ctx = TryCtx { kind: TkResult(e2), retTy: retTy, loopRetCellOpt: None, counter: cell 0, errOut: errOut };
+                let ctx = TryCtx { kind: TkResult(e2), retTy: retTy, effRow: absEff, shadowedPrims: bodySh, loopRetCellOpt: None, counter: cell 0, errOut: errOut };
                 lowerResultScope(ctx, body)
             },
-            _ -> lowerNestedAbsTries(body, errOut),
+            _ -> lowerNestedAbsTries(body, bodySh, errOut),
         },
-        None -> lowerNestedAbsTries(body, errOut),
+        None -> lowerNestedAbsTries(body, bodySh, errOut),
     };
     Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExAbs(ps, rt, effOpt, newBody) }
 }
 
-def lowerNestedAbsTries(f: Form, errOut: Cell (Option String)): Form =
+def lowerNestedAbsTries(f: Form, sh: List String, errOut: Cell (Option String)): Form =
     if (!formContainsTry(f)) f
     else match f.node {
-        ExAbs(ps, rt, effOpt, body) -> lowerAbsForm(f, ps, rt, effOpt, body, errOut),
+        ExAbs(ps, rt, effOpt, body) -> lowerAbsForm(f, ps, rt, effOpt, body, sh, errOut),
+        ExLet(vd, v, b) -> Form {
+            pos: f.pos, ty: f.ty, annot: f.annot,
+            node: ExLet(vd, lowerNestedAbsTries(v, sh, errOut), lowerNestedAbsTries(b, shadowPrimName(sh, vd.vname), errOut)),
+        },
+        ExMatch(s, arms) -> Form {
+            pos: f.pos, ty: f.ty, annot: f.annot,
+            node: ExMatch(
+                lowerNestedAbsTries(s, sh, errOut),
+                listMap(arms, (a: MatchArm) -> {
+                    let aSh = shadowPrimNames(sh, patBoundNames(a.pat, Nil));
+                    MatchArm {
+                        pat: a.pat,
+                        guard: mapOption(a.guard, g -> lowerNestedAbsTries(g, aSh, errOut)),
+                        body: lowerNestedAbsTries(a.body, aSh, errOut),
+                    }
+                })
+            ),
+        },
+        ExHandle(s, vArms, eArms) -> Form {
+            pos: f.pos, ty: f.ty, annot: f.annot,
+            node: ExHandle(
+                lowerNestedAbsTries(s, sh, errOut),
+                listMap(vArms, (a: MatchArm) -> {
+                    let aSh = shadowPrimNames(sh, patBoundNames(a.pat, Nil));
+                    MatchArm {
+                        pat: a.pat,
+                        guard: mapOption(a.guard, g -> lowerNestedAbsTries(g, aSh, errOut)),
+                        body: lowerNestedAbsTries(a.body, aSh, errOut),
+                    }
+                }),
+                listMap(eArms, (ea: EffectArm) -> {
+                    let pns0 = foldl(ea.eaArgPats, Nil, (acc, p) -> patBoundNames(p, acc));
+                    let eSh = match ea.eaContVar {
+                        Some(k) -> shadowPrimName(shadowPrimNames(sh, pns0), k),
+                        None -> shadowPrimName(shadowPrimNames(sh, pns0), "resume"),
+                    };
+                    EffectArm {
+                        eaGuard: mapOption(ea.eaGuard, g -> lowerNestedAbsTries(g, eSh, errOut)),
+                        eaBody: lowerNestedAbsTries(ea.eaBody, eSh, errOut),
+                        ..ea
+                    }
+                })
+            ),
+        },
+        ExFor(pat, iter, body, stopOpt) -> {
+            let bSh = shadowPrimNames(sh, patBoundNames(pat, Nil));
+            let nb = match body.node {
+                ExLoopContract(invs, decs, ib) -> Form {
+                    pos: body.pos, ty: body.ty, annot: body.annot,
+                    node: ExLoopContract(
+                        listMap(invs, entry -> { let (csp, e) = entry; (csp, lowerNestedAbsTries(e, sh, errOut)) }),
+                        listMap(decs, entry -> { let (csp, e) = entry; (csp, lowerNestedAbsTries(e, sh, errOut)) }),
+                        lowerNestedAbsTries(ib, bSh, errOut)
+                    ),
+                },
+                _ -> lowerNestedAbsTries(body, bSh, errOut),
+            };
+            Form {
+                pos: f.pos, ty: f.ty, annot: f.annot,
+                node: ExFor(pat, lowerNestedAbsTries(iter, sh, errOut), nb, mapOption(stopOpt, sc -> lowerNestedAbsTries(sc, sh, errOut))),
+            }
+        },
+        ExContract(fc, body) -> {
+            let cleanFc = FnContract {
+                fcRequires: listMap(fc.fcRequires, entry -> { let (csp, e) = entry; (csp, lowerNestedAbsTries(e, sh, errOut)) }),
+                fcEnsures: listMap(fc.fcEnsures, (ec: EnsuresClause) -> {
+                    let eSh = match ec.ecBind { Some(bn) -> shadowPrimName(sh, bn), None -> sh };
+                    EnsuresClause { ecExpr: lowerNestedAbsTries(ec.ecExpr, eSh, errOut), ..ec }
+                }),
+                fcDecreases: listMap(fc.fcDecreases, entry -> { let (csp, e) = entry; (csp, lowerNestedAbsTries(e, sh, errOut)) }),
+            };
+            Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExContract(cleanFc, lowerNestedAbsTries(body, sh, errOut)) }
+        },
         ExTry(_) -> {
             recordErr(errOut, formatSpanDiag("internal", f.pos, "internal error: direct '?' appeared outside a Result- or Option-returning scope"));
             f
         },
-        _ -> mapChildren(f, c -> lowerNestedAbsTries(c, errOut)),
+        _ -> mapChildren(f, c -> lowerNestedAbsTries(c, sh, errOut)),
     }
 
-pub def lowerFormTries(f: Form, errOut: Cell (Option String)): Form =
+pub def lowerFormTries(f: Form, topShadowedPrims: List String, errOut: Cell (Option String)): Form =
     if (!formContainsTry(f)) f
-    else lowerNestedAbsTries(f, errOut)
+    else lowerNestedAbsTries(f, topShadowedPrims, errOut)
