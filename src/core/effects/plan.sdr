@@ -20,7 +20,7 @@ use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys, mapLen}
 use std.str.{intToStr, strStartsWith}
 use ast.{
     Type, TyVoid, TyCon, TyArr, TyTuple, TyComp,
-    tyEffEmpty, isEffEmptyType, composeTypes,
+    tyEffEmpty, isEffEmptyType, composeTypes, typeHasTyVar,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     schemeBody, sortUniqueStrings, typesEqual, forEachZip, assocLookup,
     VarDecl, Pattern, PatVar, PatTuple, PatCtor, PatStruct,
@@ -39,16 +39,17 @@ use core.ir.{
     typeHeadName, extractTypeArgs,
     unrollEffRowCore, mkCanonicalEffRowCore
 }
-use core.effects.ev.typeMentionsResumeInAdtReg
+use core.effects.ev.{
+    typeMentionsResumeInAdtReg,
+    effAtomKey, rewriteEffAtomWithEffMap, rewriteEffRowWithEffMap,
+    rewriteTypeWithEffMap, rewriteSchemeWithEffMap
+}
 
 pub def effLayerL1(): Int = 0
 pub def effLayerL2(): Int = 1
 pub def effLayerL3(): Int = 2
 
 def layerMax(a: Int, b: Int): Int = if (a >= b) a else b
-
-def effAtomKey(effId: String, targs: List Type): String =
-    mangleType(composeTypes(Cons(TyCon(effId), targs)))
 
 def effAtomKeyFromType(effAtom: Type): String =
     match typeHeadName(effAtom) {
@@ -70,6 +71,7 @@ pub data EffPlanOut {
         epoFnNames: List String,
         epoGlobals: List GlobalValDef,
         epoEffectReg: Map String EffectInfo,
+        epoMonoKeyToEffId: Map String String,
         epoOpLookup: Map String (String, Int, Int, Bool),
         epoAbortEffs: Map String Bool,
         epoL3Effs: Map String Bool,
@@ -572,6 +574,19 @@ def collectAllAtomKeysInType(
     atomToEffId: Map String String,
     atomToTargs: Map String (List Type)
 ): Void = match ty {
+    TyComp(TyComp(TyCon(c), _), _) if (c == "$EffCons") ->
+        if (!isEffEmptyType(ty)) {
+            let (entries, _) = unrollEffRowCore(ty);
+            forEach(entries, entry -> {
+                let (eid, targs) = entry;
+                if (mapContains(effReg, eid)) {
+                    let k = effAtomKey(eid, targs);
+                    mapInsert(atomToEffId, k, eid);
+                    mapInsert(atomToTargs, k, targs)
+                };
+                forEach(targs, ta -> collectAllAtomKeysInType(ta, effReg, atomToEffId, atomToTargs))
+            })
+        },
     TyArr(_, eff, ps, r) -> {
         if (!isEffEmptyType(eff)) {
             let (entries, _) = unrollEffRowCore(eff);
@@ -605,11 +620,22 @@ def collectAllAtomKeysInType(
         }
     },
     TyTuple(es) -> forEach(es, e -> collectAllAtomKeysInType(e, effReg, atomToEffId, atomToTargs)),
-    TyComp(b, a) -> {
-        collectAllAtomKeysInType(b, effReg, atomToEffId, atomToTargs);
-        collectAllAtomKeysInType(a, effReg, atomToEffId, atomToTargs)
+    _ -> match typeHeadName(ty) {
+        Some(eid) if (mapContains(effReg, eid)) -> {
+            let targs = extractTypeArgs(ty);
+            let k = effAtomKey(eid, targs);
+            mapInsert(atomToEffId, k, eid);
+            mapInsert(atomToTargs, k, targs);
+            forEach(targs, ta -> collectAllAtomKeysInType(ta, effReg, atomToEffId, atomToTargs))
+        },
+        _ -> match ty {
+            TyComp(b, a) -> {
+                collectAllAtomKeysInType(b, effReg, atomToEffId, atomToTargs);
+                collectAllAtomKeysInType(a, effReg, atomToEffId, atomToTargs)
+            },
+            _ -> (),
+        },
     },
-    _ -> (),
 }
 
 def collectAllAtomKeysInTerm(
@@ -646,7 +672,22 @@ def collectAllAtomKeysInTerm(
     eachChild(tm, c -> collectAllAtomKeysInTerm(c, effReg, atomToEffId, atomToTargs))
 }
 
-def collectMatchingAtomKeysInType(ty: Type, targetSet: Map String Bool, out: Map String Bool): Void = match ty {
+def collectMatchingAtomKeysInType(
+    ty: Type,
+    effReg: Map String EffectInfo,
+    targetSet: Map String Bool,
+    out: Map String Bool
+): Void = match ty {
+    TyComp(TyComp(TyCon(c), _), _) if (c == "$EffCons") ->
+        if (!isEffEmptyType(ty)) {
+            let (entries, _) = unrollEffRowCore(ty);
+            forEach(entries, entry -> {
+                let (eid, targs) = entry;
+                let k = effAtomKey(eid, targs);
+                if (mapContains(targetSet, k)) mapInsert(out, k, true);
+                forEach(targs, ta -> collectMatchingAtomKeysInType(ta, effReg, targetSet, out))
+            })
+        },
     TyArr(_, eff, ps, r) -> {
         if (!isEffEmptyType(eff)) {
             let (entries, _) = unrollEffRowCore(eff);
@@ -654,31 +695,197 @@ def collectMatchingAtomKeysInType(ty: Type, targetSet: Map String Bool, out: Map
                 let (eid, targs) = entry;
                 let k = effAtomKey(eid, targs);
                 if (mapContains(targetSet, k)) mapInsert(out, k, true);
-                forEach(targs, ta -> collectMatchingAtomKeysInType(ta, targetSet, out))
+                forEach(targs, ta -> collectMatchingAtomKeysInType(ta, effReg, targetSet, out))
             })
         };
-        forEach(ps, p -> collectMatchingAtomKeysInType(p, targetSet, out));
-        collectMatchingAtomKeysInType(r, targetSet, out)
+        forEach(ps, p -> collectMatchingAtomKeysInType(p, effReg, targetSet, out));
+        collectMatchingAtomKeysInType(r, effReg, targetSet, out)
     },
     TyComp(TyComp(TyComp(TyCon("Resume"), a), r), eff) -> {
-        collectMatchingAtomKeysInType(a, targetSet, out);
-        collectMatchingAtomKeysInType(r, targetSet, out);
+        collectMatchingAtomKeysInType(a, effReg, targetSet, out);
+        collectMatchingAtomKeysInType(r, effReg, targetSet, out);
         if (!isEffEmptyType(eff)) {
             let (entries, _) = unrollEffRowCore(eff);
             forEach(entries, entry -> {
                 let (eid, targs) = entry;
                 let k = effAtomKey(eid, targs);
                 if (mapContains(targetSet, k)) mapInsert(out, k, true);
-                forEach(targs, ta -> collectMatchingAtomKeysInType(ta, targetSet, out))
+                forEach(targs, ta -> collectMatchingAtomKeysInType(ta, effReg, targetSet, out))
             })
         }
     },
-    TyTuple(es) -> forEach(es, e -> collectMatchingAtomKeysInType(e, targetSet, out)),
-    TyComp(b, a) -> {
-        collectMatchingAtomKeysInType(b, targetSet, out);
-        collectMatchingAtomKeysInType(a, targetSet, out)
+    TyTuple(es) -> forEach(es, e -> collectMatchingAtomKeysInType(e, effReg, targetSet, out)),
+    _ -> match typeHeadName(ty) {
+        Some(eid) if (mapContains(effReg, eid)) -> {
+            let targs = extractTypeArgs(ty);
+            let k = effAtomKey(eid, targs);
+            if (mapContains(targetSet, k)) mapInsert(out, k, true);
+            forEach(targs, ta -> collectMatchingAtomKeysInType(ta, effReg, targetSet, out))
+        },
+        _ -> match ty {
+            TyComp(b, a) -> {
+                collectMatchingAtomKeysInType(b, effReg, targetSet, out);
+                collectMatchingAtomKeysInType(a, effReg, targetSet, out)
+            },
+            _ -> (),
+        },
     },
-    _ -> (),
+}
+
+// Identify ADTs whose variant field types directly or transitively name a concrete
+// effect ID (e.g. `data Job a { run: () -> a / Probe a }`). Ordinary containers
+// (`Option`, `List`, `Vec`, `Box`) and `KEff`-parameterized ADTs (`data Runner e`)
+// do not name a concrete `effId` in their schema and are excluded.
+def typeMentionsAnyEffId(ty: Type, effReg: Map String EffectInfo, hidingAdts: Map String Bool): Bool = match ty {
+    TyComp(TyComp(TyCon(c), _), _) if (c == "$EffCons") ->
+        if (isEffEmptyType(ty)) false
+        else {
+            let (entries, _) = unrollEffRowCore(ty);
+            any(entries, entry -> {
+                let (eid, targs) = entry;
+                mapContains(effReg, eid) || any(targs, ta -> typeMentionsAnyEffId(ta, effReg, hidingAdts))
+            })
+        },
+    TyArr(_, eff, ps, r) ->
+        (!isEffEmptyType(eff) && {
+            let (entries, _) = unrollEffRowCore(eff);
+            any(entries, entry -> {
+                let (eid, targs) = entry;
+                mapContains(effReg, eid) || any(targs, ta -> typeMentionsAnyEffId(ta, effReg, hidingAdts))
+            })
+        })
+        || any(ps, p -> typeMentionsAnyEffId(p, effReg, hidingAdts))
+        || typeMentionsAnyEffId(r, effReg, hidingAdts),
+    TyComp(TyComp(TyComp(TyCon("Resume"), a), r), eff) ->
+        typeMentionsAnyEffId(a, effReg, hidingAdts)
+        || typeMentionsAnyEffId(r, effReg, hidingAdts)
+        || (!isEffEmptyType(eff) && {
+            let (entries, _) = unrollEffRowCore(eff);
+            any(entries, entry -> {
+                let (eid, targs) = entry;
+                mapContains(effReg, eid) || any(targs, ta -> typeMentionsAnyEffId(ta, effReg, hidingAdts))
+            })
+        }),
+    TyTuple(es) -> any(es, e -> typeMentionsAnyEffId(e, effReg, hidingAdts)),
+    _ -> match typeHeadName(ty) {
+        Some(hn) if (mapContains(effReg, hn) || mapContains(hidingAdts, hn)) -> true,
+        _ -> match ty {
+            TyComp(b, a) ->
+                typeMentionsAnyEffId(b, effReg, hidingAdts)
+                || typeMentionsAnyEffId(a, effReg, hidingAdts),
+            _ -> false,
+        },
+    },
+}
+
+def computeEffectHidingAdts(adtReg: Map String AdtInfo, effReg: Map String EffectInfo): Map String Bool = {
+    let hiding: Map String Bool = mapNew();
+    let adtNames = sortUniqueStrings(vecToList(mapKeys(adtReg)));
+    let changed = cell true;
+    while (@changed) {
+        changed <- false;
+        forEach(adtNames, anm ->
+            if (!strStartsWith(anm, "$Eff") && !mapContains(hiding, anm)) {
+                forEach(mapGet(adtReg, anm), (ai: AdtInfo) ->
+                    if (any(ai.variants, (vi: VariantInfo) -> any(vi.fieldTypes, ft -> typeMentionsAnyEffId(ft, effReg, hiding)))) {
+                        mapInsert(hiding, anm, true);
+                        changed <- true
+                    }
+                )
+            }
+        )
+    };
+    hiding
+}
+
+// Instantiate concrete occurrences of effect-hiding ADTs (e.g. `Job Int`) to discover
+// and pin the concrete effect atoms stored in their fields (`Probe Int`) so construction
+// and unpacking across separate functions agree on a single consistent layer.
+def collectHiddenAdtEffsInType(
+    ty: Type,
+    adtReg: Map String AdtInfo,
+    effReg: Map String EffectInfo,
+    hidingAdts: Map String Bool,
+    atomToEffId: Map String String,
+    atomToTargs: Map String (List Type),
+    hiddenAtoms: Map String Bool,
+    visitedInsts: Map String Bool
+): Void = {
+    match typeHeadName(ty) {
+        Some(anm) if (mapContains(hidingAdts, anm)) -> {
+            let targs = extractTypeArgs(ty);
+            if (!any(targs, typeHasTyVar)) {
+                let instKey = mangleType(composeTypes(Cons(TyCon(anm), targs)));
+                if (!mapContains(visitedInsts, instKey)) {
+                    mapInsert(visitedInsts, instKey, true);
+                    forEach(mapGet(adtReg, anm), (ai: AdtInfo) -> {
+                        let sub = buildPairMap(ai.typeParams, targs);
+                        forEach(ai.variants, (vi: VariantInfo) ->
+                            forEach(vi.fieldTypes, ft -> {
+                                let instFt = applyExplicitSubst(ft, sub);
+                                let foundEffIds: Map String String = mapNew();
+                                let foundTargs: Map String (List Type) = mapNew();
+                                collectAllAtomKeysInType(instFt, effReg, foundEffIds, foundTargs);
+                                forEach(sortUniqueStrings(vecToList(mapKeys(foundEffIds))), k -> {
+                                    mapInsert(hiddenAtoms, k, true);
+                                    forEach(mapGet(foundEffIds, k), eid -> mapInsert(atomToEffId, k, eid));
+                                    forEach(mapGet(foundTargs, k), tas -> mapInsert(atomToTargs, k, tas))
+                                });
+                                collectHiddenAdtEffsInType(instFt, adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts)
+                            })
+                        )
+                    })
+                }
+            }
+        },
+        _ -> (),
+    };
+    match ty {
+        TyArr(_, eff, ps, r) -> {
+            if (!isEffEmptyType(eff)) {
+                let (entries, _) = unrollEffRowCore(eff);
+                forEach(entries, entry -> {
+                    let (_, targs) = entry;
+                    forEach(targs, ta -> collectHiddenAdtEffsInType(ta, adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts))
+                })
+            };
+            forEach(ps, p -> collectHiddenAdtEffsInType(p, adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts));
+            collectHiddenAdtEffsInType(r, adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts)
+        },
+        TyTuple(es) -> forEach(es, e -> collectHiddenAdtEffsInType(e, adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts)),
+        TyComp(b, a) -> {
+            collectHiddenAdtEffsInType(b, adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts);
+            collectHiddenAdtEffsInType(a, adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts)
+        },
+        _ -> (),
+    }
+}
+
+def collectHiddenAdtEffsInTerm(
+    tm: TaggedTerm,
+    adtReg: Map String AdtInfo,
+    effReg: Map String EffectInfo,
+    hidingAdts: Map String Bool,
+    atomToEffId: Map String String,
+    atomToTargs: Map String (List Type),
+    hiddenAtoms: Map String Bool,
+    visitedInsts: Map String Bool
+): Void = {
+    collectHiddenAdtEffsInType(schemeBody(tm.tscm), adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts);
+    match tm.tnode {
+        TmApplyDir(vd, _) ->
+            collectHiddenAdtEffsInType(schemeBody(vd.vscm), adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts),
+        TmLet(vd, _, _) ->
+            collectHiddenAdtEffsInType(schemeBody(vd.vscm), adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts),
+        TmMakeCls(vd, _, _) ->
+            collectHiddenAdtEffsInType(schemeBody(vd.vscm), adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts),
+        TmMakeData(_, _, _, ftys, targs) -> {
+            forEach(ftys, t -> collectHiddenAdtEffsInType(t, adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts));
+            forEach(targs, t -> collectHiddenAdtEffsInType(t, adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts))
+        },
+        _ -> (),
+    };
+    eachChild(tm, c -> collectHiddenAdtEffsInTerm(c, adtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAtoms, visitedInsts))
 }
 
 // Check if `effId` appears in any of its own op param/ret types (e.g. `Conc.spawn`).
@@ -686,6 +893,15 @@ def effectIsSelfReferential(ei: EffectInfo): Bool = {
     let mentionsEff = cell false;
     let rec = (ty: Type) -> match ty {
         TyCon(n) if (n == ei.eiName) -> mentionsEff <- true,
+        TyComp(TyComp(TyCon(c), _), _) if (c == "$EffCons") ->
+            if (!isEffEmptyType(ty)) {
+                let (entries, _) = unrollEffRowCore(ty);
+                forEach(entries, entry -> {
+                    let (eid, targs) = entry;
+                    if (eid == ei.eiName) mentionsEff <- true;
+                    forEach(targs, rec)
+                })
+            },
         TyArr(_, ef, ps, r) -> {
             if (!isEffEmptyType(ef)) {
                 let (entries, _) = unrollEffRowCore(ef);
@@ -714,6 +930,15 @@ def collectCrossEffectReferencedEffIds(effReg: Map String EffectInfo, out: Map S
     forEach(vecToList(mapKeys(effReg)), ownerId ->
         forEach(mapGet(effReg, ownerId), (ei: EffectInfo) -> {
             let rec = (ty: Type) -> match ty {
+                TyComp(TyComp(TyCon(c), _), _) if (c == "$EffCons") ->
+                    if (!isEffEmptyType(ty)) {
+                        let (entries, _) = unrollEffRowCore(ty);
+                        forEach(entries, entry -> {
+                            let (eid, targs) = entry;
+                            if (eid != ownerId && mapContains(effReg, eid)) mapInsert(out, eid, true);
+                            forEach(targs, rec)
+                        })
+                    },
                 TyArr(_, ef, ps, r) -> {
                     if (!isEffEmptyType(ef)) {
                         let (entries, _) = unrollEffRowCore(ef);
@@ -739,8 +964,16 @@ def collectCrossEffectReferencedEffIds(effReg: Map String EffectInfo, out: Map S
                     }
                 },
                 TyTuple(es) -> forEach(es, rec),
-                TyComp(b, a) -> { rec(b); rec(a) },
-                _ -> (),
+                _ -> match typeHeadName(ty) {
+                    Some(eid) if (eid != ownerId && mapContains(effReg, eid)) -> {
+                        mapInsert(out, eid, true);
+                        forEach(extractTypeArgs(ty), rec)
+                    },
+                    _ -> match ty {
+                        TyComp(b, a) -> { rec(b); rec(a) },
+                        _ -> (),
+                    },
+                },
             };
             forEach(ei.eiOps, (op: EffectOpInfo) -> {
                 forEach(op.eoiParamTys, rec);
@@ -753,66 +986,21 @@ def collectCrossEffectReferencedEffIds(effReg: Map String EffectInfo, out: Map S
 // Type & Scheme Rewriting with Layer-Qualified Effect IDs
 // ============================================================================
 
-def rewriteEffAtomWithMap(effAtom: Type, keyToEffId: Map String String): Type =
-    match typeHeadName(effAtom) {
-        Some(eid) -> {
-            let origTargs = extractTypeArgs(effAtom);
-            let k = effAtomKey(eid, origTargs);
-            let newEid = unwrapOr(mapGet(keyToEffId, k), eid);
-            let newTargs = listMap(origTargs, ta -> rewriteTypeWithMap(ta, keyToEffId));
-            mkEffAtomType(newEid, newTargs)
-        },
-        None -> effAtom,
-    }
-
-def rewriteEffRowWithMap(effRow: Type, keyToEffId: Map String String): Type =
-    if (isEffEmptyType(effRow)) effRow
-    else {
-        let (entries, tailOpt) = unrollEffRowCore(effRow);
-        let nEntries = listMap(entries, entry -> {
-            let (eid, origTargs) = entry;
-            let k = effAtomKey(eid, origTargs);
-            let newEid = unwrapOr(mapGet(keyToEffId, k), eid);
-            let newTargs = listMap(origTargs, ta -> rewriteTypeWithMap(ta, keyToEffId));
-            (newEid, newTargs)
-        });
-        mkCanonicalEffRowCore(nEntries, tailOpt)
-    }
-
-def rewriteTypeWithMap(ty: Type, keyToEffId: Map String String): Type =
-    if (mapLen(keyToEffId) == 0) ty
-    else match ty {
-        TyArr(m, eff, ps, r) -> TyArr(
-            m,
-            rewriteEffRowWithMap(eff, keyToEffId),
-            listMap(ps, p -> rewriteTypeWithMap(p, keyToEffId)),
-            rewriteTypeWithMap(r, keyToEffId)
-        ),
-        TyComp(TyComp(TyComp(TyCon("Resume"), a), r), eff) ->
-            TyComp(
-                TyComp(
-                    TyComp(TyCon("Resume"), rewriteTypeWithMap(a, keyToEffId)),
-                    rewriteTypeWithMap(r, keyToEffId)
-                ),
-                rewriteEffRowWithMap(eff, keyToEffId)
-            ),
-        TyTuple(es) -> TyTuple(listMap(es, e -> rewriteTypeWithMap(e, keyToEffId))),
-        TyComp(b, a) -> TyComp(rewriteTypeWithMap(b, keyToEffId), rewriteTypeWithMap(a, keyToEffId)),
-        _ -> ty,
-    }
-
-def rewriteSchemeWithMap(scm: Scheme, keyToEffId: Map String String): Scheme =
-    if (mapLen(keyToEffId) == 0) scm
-    else match scm {
-        ScmMono(t) -> ScmMono(rewriteTypeWithMap(t, keyToEffId)),
-        ScmPoly(vs, t) -> ScmPoly(vs, rewriteTypeWithMap(t, keyToEffId)),
-        ScmPolyConstrained(vs, cs, t) -> ScmPolyConstrained(vs, cs, rewriteTypeWithMap(t, keyToEffId)),
-        ScmSlot -> ScmSlot,
-    }
-
 def rewriteSelfEffIdInType(ty: Type, origEffId: String, newEffId: String): Type =
     if (origEffId == newEffId) ty
     else match ty {
+        TyCon(n) if (n == origEffId) -> TyCon(newEffId),
+        TyComp(TyComp(TyCon(c), _), _) if (c == "$EffCons") ->
+            if (isEffEmptyType(ty)) ty
+            else {
+                let (entries, tailOpt) = unrollEffRowCore(ty);
+                let nEntries = listMap(entries, entry -> {
+                    let (eid, targs) = entry;
+                    let nEid = if (eid == origEffId) newEffId else eid;
+                    (nEid, listMap(targs, ta -> rewriteSelfEffIdInType(ta, origEffId, newEffId)))
+                });
+                mkCanonicalEffRowCore(nEntries, tailOpt)
+            },
         TyArr(m, eff, ps, r) -> {
             let nEff =
                 if (isEffEmptyType(eff)) eff
@@ -1000,9 +1188,9 @@ def mergeNodeMaps(uf: LayerUf, dst: Map String Int, src: Map String Int): Void =
         )
     )
 
-def allocNodesForType(uf: LayerUf, ty: Type, specMultiSet: Map String Bool): Map String Int = {
+def allocNodesForType(uf: LayerUf, ty: Type, effReg: Map String EffectInfo, specMultiSet: Map String Bool): Map String Int = {
     let keys: Map String Bool = mapNew();
-    collectMatchingAtomKeysInType(ty, specMultiSet, keys);
+    collectMatchingAtomKeysInType(ty, effReg, specMultiSet, keys);
     let out: Map String Int = mapNew();
     forEach(sortUniqueStrings(vecToList(mapKeys(keys))), k ->
         mapInsert(out, k, ufFresh(uf, effLayerL1()))
@@ -1039,7 +1227,7 @@ def gatherTermConstraints(
 ): Map String Int = {
     let tid = @nextTid;
     nextTid <- tid + 1;
-    let resNodes = allocNodesForType(uf, schemeBody(tm.tscm), sc.scSpecMultiSet);
+    let resNodes = allocNodesForType(uf, schemeBody(tm.tscm), sc.scOrigEffReg, sc.scSpecMultiSet);
     let recG = (c: TaggedTerm, env: List (String, Map String Int)) ->
         gatherTermConstraints(sc, uf, rootNodes, termNodesMap, letNodesMap, clsNodesMap, callNodesMap, handlerNodesMap, nextTid, c, env);
     let getRoot = (k: String) -> match mapGet(rootNodes, k) {
@@ -1068,7 +1256,7 @@ def gatherTermConstraints(
             forEach(assocLookup(varEnv, fv), fvNodes -> mergeNodeMaps(uf, cNodes, fvNodes))
         );
         forEach(vdOpt, (vd: VarDecl) -> {
-            let vdNodes = allocNodesForType(uf, schemeBody(vd.vscm), sc.scSpecMultiSet);
+            let vdNodes = allocNodesForType(uf, schemeBody(vd.vscm), sc.scOrigEffReg, sc.scSpecMultiSet);
             mergeNodeMaps(uf, cNodes, vdNodes)
         });
         mapInsert(clsNodesMap, tid, cNodes);
@@ -1107,7 +1295,7 @@ def gatherTermConstraints(
         },
         TmLet(vd, val, body) -> {
             let vNodes = recG(val, varEnv);
-            let bindNodes = allocNodesForType(uf, schemeBody(vd.vscm), sc.scSpecMultiSet);
+            let bindNodes = allocNodesForType(uf, schemeBody(vd.vscm), sc.scOrigEffReg, sc.scSpecMultiSet);
             mergeNodeMaps(uf, bindNodes, vNodes);
             mapInsert(letNodesMap, tid, bindNodes);
             let bNodes = recG(body, Cons((vd.vname, bindNodes), varEnv));
@@ -1421,7 +1609,7 @@ def runFnConstraints(
     let varEnvRev: Cell (List (String, Map String Int)) = cell Nil;
     let bindBoundaryVar = (vd: VarDecl) -> {
         let vKeys: Map String Bool = mapNew();
-        collectMatchingAtomKeysInType(schemeBody(vd.vscm), sc.scSpecMultiSet, vKeys);
+        collectMatchingAtomKeysInType(schemeBody(vd.vscm), sc.scOrigEffReg, sc.scSpecMultiSet, vKeys);
         let vm: Map String Int = mapNew();
         forEach(sortUniqueStrings(vecToList(mapKeys(vKeys))), k ->
             forEach(mapGet(rootNodes, k), rn -> mapInsert(vm, k, rn))
@@ -1603,6 +1791,7 @@ data SpecWorklist {
         swSpecKeyToName: Map String String,
         swUsedNames: Map String Bool,
         swQueue: Vec (String, String, Map String Int),
+        swExtraSpecs: Cell Int,
         swEffReg: Map String EffectInfo,
         swOutFns: Map String FunDef,
         swOutNamesRev: Cell (List String),
@@ -1646,10 +1835,13 @@ def enqueueSpec(sc: SpecCtx, sw: SpecWorklist, ctx: KCtx, fnm: String, env: Map 
                 if (mapContains(ctx.kLiftedFnSet, fnm)) mapInsert(ctx.kLiftedFnSet, chosenName, true);
                 if (mapContains(ctx.kVerifiedFns, fnm)) mapInsert(ctx.kVerifiedFns, chosenName, true);
                 mapInsert(ctx.kOrigFnNames, chosenName, unwrapOr(mapGet(ctx.kOrigFnNames, fnm), fnm));
-                forEach(mapGet(ctx.kMonoClsOwner, fnm), own -> mapInsert(ctx.kMonoClsOwner, chosenName, own))
-            };
-            if (vecLen(sw.swQueue) >= effSpecMaxCount()) {
-                sw.swBudgetExceeded <- true
+                forEach(mapGet(ctx.kMonoClsOwner, fnm), own -> mapInsert(ctx.kMonoClsOwner, chosenName, own));
+                if (@sw.swExtraSpecs >= effSpecMaxCount()) {
+                    sw.swBudgetExceeded <- true
+                } else {
+                    sw.swExtraSpecs <- @sw.swExtraSpecs + 1;
+                    vecPush(sw.swQueue, (fnm, chosenName, env))
+                }
             } else {
                 vecPush(sw.swQueue, (fnm, chosenName, env))
             };
@@ -1681,7 +1873,7 @@ def rewriteTermWithRun(
     let tNodes = unwrapOr(mapGet(run.fcrTermNodes, tid), mapNew());
     let keyMap = buildKeyToEffIdFromNodes(sc, run.fcrUf, tNodes, run.fcrRootNodes);
     registerMapQualifiedEffs(sc, sw, keyMap);
-    let nTscm = rewriteSchemeWithMap(tm.tscm, keyMap);
+    let nTscm = rewriteSchemeWithEffMap(tm.tscm, sc.scOrigEffReg, keyMap);
     let rec = (c: TaggedTerm) -> rewriteTermWithRun(sc, sw, ctx, run, nextTid, c, activeHandlerNodes);
 
     let nNode = match tm.tnode {
@@ -1706,7 +1898,7 @@ def rewriteTermWithRun(
             let cNodes = unwrapOr(mapGet(run.fcrClsNodes, tid), mapNew());
             let cKeyMap = buildKeyToEffIdFromNodes(sc, run.fcrUf, cNodes, run.fcrRootNodes);
             registerMapQualifiedEffs(sc, sw, cKeyMap);
-            let nVd = VarDecl { vname: vd.vname, vscm: rewriteSchemeWithMap(vd.vscm, cKeyMap) };
+            let nVd = VarDecl { vname: vd.vname, vscm: rewriteSchemeWithEffMap(vd.vscm, sc.scOrigEffReg, cKeyMap) };
             let nEntry =
                 if (mapContains(sc.scFns, cls.clsEntry)) {
                     let cEnv = extractTargetLayerEnv(sc, run.fcrUf, cls.clsEntry, cNodes);
@@ -1721,7 +1913,7 @@ def rewriteTermWithRun(
             let bindNodes = unwrapOr(mapGet(run.fcrLetNodes, tid), mapNew());
             let bindMap = buildKeyToEffIdFromNodes(sc, run.fcrUf, bindNodes, run.fcrRootNodes);
             registerMapQualifiedEffs(sc, sw, bindMap);
-            let nVd = VarDecl { vname: vd.vname, vscm: rewriteSchemeWithMap(vd.vscm, bindMap) };
+            let nVd = VarDecl { vname: vd.vname, vscm: rewriteSchemeWithEffMap(vd.vscm, sc.scOrigEffReg, bindMap) };
             TmLet(nVd, nv, nb)
         },
         TmIf(c, t, e) -> TmIf(rec(c), rec(t), rec(e)),
@@ -1740,8 +1932,8 @@ def rewriteTermWithRun(
         },
         TmMakeData(tn, tg, fs, ftys, targs) -> {
             let nfs = listMap(fs, rec);
-            let nFtys = listMap(ftys, t -> rewriteTypeWithMap(t, keyMap));
-            let nTargs = listMap(targs, t -> rewriteTypeWithMap(t, keyMap));
+            let nFtys = listMap(ftys, t -> rewriteTypeWithEffMap(t, sc.scOrigEffReg, keyMap));
+            let nTargs = listMap(targs, t -> rewriteTypeWithEffMap(t, sc.scOrigEffReg, keyMap));
             TmMakeData(tn, tg, nfs, nFtys, nTargs)
         },
         TmApplyCls(callee, args) -> TmApplyCls(rec(callee), listMap(args, rec)),
@@ -1754,12 +1946,12 @@ def rewriteTermWithRun(
                 let nArgs = listMap(args, recH);
                 let nVdScm = match schemeBody(vd.vscm) {
                     TyArr(m, outerEf, _, retTy) -> {
-                        let nOuter = rewriteEffRowWithMap(outerEf, keyMap);
-                        let nRet = rewriteTypeWithMap(retTy, keyMap);
+                        let nOuter = rewriteEffRowWithEffMap(outerEf, sc.scOrigEffReg, keyMap);
+                        let nRet = rewriteTypeWithEffMap(retTy, sc.scOrigEffReg, keyMap);
                         let nArgTys = listMap(nArgs, (a: TaggedTerm) -> schemeBody(a.tscm));
                         ScmMono(TyArr(m, nOuter, nArgTys, nRet))
                     },
-                    _ -> rewriteSchemeWithMap(vd.vscm, keyMap),
+                    _ -> rewriteSchemeWithEffMap(vd.vscm, sc.scOrigEffReg, keyMap),
                 };
                 TmApplyDir(VarDecl { vname: vd.vname, vscm: nVdScm }, nArgs)
             } else if (strStartsWith(vd.vname, "$eff$mk$") || strStartsWith(vd.vname, "$eff$mk_l2$") || strStartsWith(vd.vname, "$eff$mk_l3$")) {
@@ -1769,7 +1961,7 @@ def rewriteTermWithRun(
                 let origEid = unwrapOr(typeHeadName(effAtom), "");
                 let mkKeyMap = buildKeyToEffIdFromNodes(sc, run.fcrUf, activeHandlerNodes, run.fcrRootNodes);
                 registerMapQualifiedEffs(sc, sw, mkKeyMap);
-                let nEffAtom = rewriteEffAtomWithMap(effAtom, mkKeyMap);
+                let nEffAtom = rewriteEffAtomWithEffMap(effAtom, sc.scOrigEffReg, mkKeyMap);
                 let newEid = unwrapOr(typeHeadName(nEffAtom), origEid);
                 let prefix =
                     if (strStartsWith(vd.vname, "$eff$mk_l3$")) "$eff$mk_l3$"
@@ -1778,8 +1970,8 @@ def rewriteTermWithRun(
                 let nArgTys = listMap(nArgs, (a: TaggedTerm) -> schemeBody(a.tscm));
                 let nVdScm = match schemeBody(vd.vscm) {
                     TyArr(m, outerEf, _, _) ->
-                        ScmMono(TyArr(m, rewriteEffRowWithMap(outerEf, keyMap), nArgTys, nEffAtom)),
-                    _ -> rewriteSchemeWithMap(vd.vscm, mkKeyMap),
+                        ScmMono(TyArr(m, rewriteEffRowWithEffMap(outerEf, sc.scOrigEffReg, keyMap), nArgTys, nEffAtom)),
+                    _ -> rewriteSchemeWithEffMap(vd.vscm, sc.scOrigEffReg, mkKeyMap),
                 };
                 TmApplyDir(VarDecl { vname: prefix + newEid, vscm: nVdScm }, nArgs)
             } else if (vd.vname == "$eff$l3_op_l1" || vd.vname == "$eff$l3_op_suspend") {
@@ -1789,7 +1981,7 @@ def rewriteTermWithRun(
                         let aty = schemeBody(a0.tscm);
                         ScmMono(TyArr(TyVoid, TyVoid, [aty], aty))
                     },
-                    _ -> rewriteSchemeWithMap(vd.vscm, keyMap),
+                    _ -> rewriteSchemeWithEffMap(vd.vscm, sc.scOrigEffReg, keyMap),
                 };
                 TmApplyDir(VarDecl { vname: vd.vname, vscm: nVdScm }, nArgs)
             } else match mapGet(sc.scOrigOpInfo, vd.vname) {
@@ -1797,7 +1989,7 @@ def rewriteTermWithRun(
                     let nArgs = listMap(args, rec);
                     let opKeyMap = buildKeyToEffIdFromNodes(sc, run.fcrUf, tNodes, run.fcrRootNodes);
                     registerMapQualifiedEffs(sc, sw, opKeyMap);
-                    let nVdScm = rewriteSchemeWithMap(vd.vscm, opKeyMap);
+                    let nVdScm = rewriteSchemeWithEffMap(vd.vscm, sc.scOrigEffReg, opKeyMap);
                     let newEid = match schemeBody(nVdScm) {
                         TyArr(_, ef, _, _) -> unwrapOr(typeHeadName(ef), origEid),
                         _ -> origEid,
@@ -1813,12 +2005,12 @@ def rewriteTermWithRun(
                         let cEnv = extractTargetLayerEnv(sc, run.fcrUf, vd.vname, cNodes);
                         let specNm = enqueueSpec(sc, sw, ctx, vd.vname, cEnv);
                         let nArgs = listMap(args, rec);
-                        let nVd = VarDecl { vname: specNm, vscm: rewriteSchemeWithMap(vd.vscm, cKeyMap) };
+                        let nVd = VarDecl { vname: specNm, vscm: rewriteSchemeWithEffMap(vd.vscm, sc.scOrigEffReg, cKeyMap) };
                         TmApplyDir(nVd, nArgs)
                     },
                     None -> {
                         let nArgs = listMap(args, rec);
-                        let nVd = VarDecl { vname: vd.vname, vscm: rewriteSchemeWithMap(vd.vscm, keyMap) };
+                        let nVd = VarDecl { vname: vd.vname, vscm: rewriteSchemeWithEffMap(vd.vscm, sc.scOrigEffReg, keyMap) };
                         TmApplyDir(nVd, nArgs)
                     },
                 },
@@ -1827,7 +2019,7 @@ def rewriteTermWithRun(
     let finalTscm = match tm.tnode {
         TmApplyDir(vd, _) if (strStartsWith(vd.vname, "$eff$mk$") || strStartsWith(vd.vname, "$eff$mk_l2$") || strStartsWith(vd.vname, "$eff$mk_l3$")) -> {
             let mkKeyMap = buildKeyToEffIdFromNodes(sc, run.fcrUf, activeHandlerNodes, run.fcrRootNodes);
-            ScmMono(rewriteEffAtomWithMap(schemeBody(tm.tscm), mkKeyMap))
+            ScmMono(rewriteEffAtomWithEffMap(schemeBody(tm.tscm), sc.scOrigEffReg, mkKeyMap))
         },
         _ -> nTscm,
     };
@@ -1837,14 +2029,15 @@ def rewriteTermWithRun(
 // Single-pass mono-layer rewrite (used when no `specMultiEffs` exist, e.g. `State Int` L1 + `State String` L2)
 def rewriteTermMono(
     tm: TaggedTerm,
+    effReg: Map String EffectInfo,
     keyToEffId: Map String String,
     origOpInfo: Map String (String, String)
 ): TaggedTerm = {
-    let rec = (c: TaggedTerm) -> rewriteTermMono(c, keyToEffId, origOpInfo);
+    let rec = (c: TaggedTerm) -> rewriteTermMono(c, effReg, keyToEffId, origOpInfo);
     let nTscm = match tm.tnode {
         TmApplyDir(vd, _) if (strStartsWith(vd.vname, "$eff$mk$") || strStartsWith(vd.vname, "$eff$mk_l2$") || strStartsWith(vd.vname, "$eff$mk_l3$")) ->
-            ScmMono(rewriteEffAtomWithMap(schemeBody(tm.tscm), keyToEffId)),
-        _ -> rewriteSchemeWithMap(tm.tscm, keyToEffId),
+            ScmMono(rewriteEffAtomWithEffMap(schemeBody(tm.tscm), effReg, keyToEffId)),
+        _ -> rewriteSchemeWithEffMap(tm.tscm, effReg, keyToEffId),
     };
     let nNode = match tm.tnode {
         TmLit(l) -> TmLit(l),
@@ -1853,9 +2046,9 @@ def rewriteTermMono(
         TmTuple(es) -> TmTuple(listMap(es, rec)),
         TmBlock(es) -> TmBlock(listMap(es, rec)),
         TmMakeCls(vd, cls, body) ->
-            TmMakeCls(VarDecl { vname: vd.vname, vscm: rewriteSchemeWithMap(vd.vscm, keyToEffId) }, cls, rec(body)),
+            TmMakeCls(VarDecl { vname: vd.vname, vscm: rewriteSchemeWithEffMap(vd.vscm, effReg, keyToEffId) }, cls, rec(body)),
         TmLet(vd, val, body) ->
-            TmLet(VarDecl { vname: vd.vname, vscm: rewriteSchemeWithMap(vd.vscm, keyToEffId) }, rec(val), rec(body)),
+            TmLet(VarDecl { vname: vd.vname, vscm: rewriteSchemeWithEffMap(vd.vscm, effReg, keyToEffId) }, rec(val), rec(body)),
         TmIf(c, t, e) -> TmIf(rec(c), rec(t), rec(e)),
         TmWhile(c, b) -> TmWhile(rec(c), rec(b)),
         TmBin(op, l, r) -> TmBin(op, rec(l), rec(r)),
@@ -1868,8 +2061,8 @@ def rewriteTermMono(
         })),
         TmMakeData(tn, tg, fs, ftys, targs) -> TmMakeData(
             tn, tg, listMap(fs, rec),
-            listMap(ftys, t -> rewriteTypeWithMap(t, keyToEffId)),
-            listMap(targs, t -> rewriteTypeWithMap(t, keyToEffId))
+            listMap(ftys, t -> rewriteTypeWithEffMap(t, effReg, keyToEffId)),
+            listMap(targs, t -> rewriteTypeWithEffMap(t, effReg, keyToEffId))
         ),
         TmApplyCls(callee, args) -> TmApplyCls(rec(callee), listMap(args, rec)),
         TmApplyDir(vd, args) -> {
@@ -1877,7 +2070,7 @@ def rewriteTermMono(
             if (strStartsWith(vd.vname, "$eff$mk$") || strStartsWith(vd.vname, "$eff$mk_l2$") || strStartsWith(vd.vname, "$eff$mk_l3$")) {
                 let effAtom = schemeBody(tm.tscm);
                 let origEid = unwrapOr(typeHeadName(effAtom), "");
-                let nEffAtom = rewriteEffAtomWithMap(effAtom, keyToEffId);
+                let nEffAtom = rewriteEffAtomWithEffMap(effAtom, effReg, keyToEffId);
                 let newEid = unwrapOr(typeHeadName(nEffAtom), origEid);
                 let prefix =
                     if (strStartsWith(vd.vname, "$eff$mk_l3$")) "$eff$mk_l3$"
@@ -1885,13 +2078,13 @@ def rewriteTermMono(
                     else "$eff$mk$";
                 let nArgTys = listMap(nArgs, (a: TaggedTerm) -> schemeBody(a.tscm));
                 let nVdScm = match schemeBody(vd.vscm) {
-                    TyArr(m, outerEf, _, _) -> ScmMono(TyArr(m, rewriteEffRowWithMap(outerEf, keyToEffId), nArgTys, nEffAtom)),
-                    _ -> rewriteSchemeWithMap(vd.vscm, keyToEffId),
+                    TyArr(m, outerEf, _, _) -> ScmMono(TyArr(m, rewriteEffRowWithEffMap(outerEf, effReg, keyToEffId), nArgTys, nEffAtom)),
+                    _ -> rewriteSchemeWithEffMap(vd.vscm, effReg, keyToEffId),
                 };
                 TmApplyDir(VarDecl { vname: prefix + newEid, vscm: nVdScm }, nArgs)
             } else match mapGet(origOpInfo, vd.vname) {
                 Some((origEid, opName)) -> {
-                    let nVdScm = rewriteSchemeWithMap(vd.vscm, keyToEffId);
+                    let nVdScm = rewriteSchemeWithEffMap(vd.vscm, effReg, keyToEffId);
                     let newEid = match schemeBody(nVdScm) {
                         TyArr(_, ef, _, _) -> unwrapOr(typeHeadName(ef), origEid),
                         _ -> origEid,
@@ -1899,7 +2092,7 @@ def rewriteTermMono(
                     let nName = if (newEid == origEid) vd.vname else newEid + "." + opName;
                     TmApplyDir(VarDecl { vname: nName, vscm: nVdScm }, nArgs)
                 },
-                None -> TmApplyDir(VarDecl { vname: vd.vname, vscm: rewriteSchemeWithMap(vd.vscm, keyToEffId) }, nArgs),
+                None -> TmApplyDir(VarDecl { vname: vd.vname, vscm: rewriteSchemeWithEffMap(vd.vscm, effReg, keyToEffId) }, nArgs),
             }
         },
     };
@@ -2048,21 +2241,44 @@ pub def planAndSpecializeEffects(
     let (fns1, globals1) = trimHandlerOpOuterEffs(ctx, fns0, fnNames0, globals0, origOpLookup);
     let (abortCls1, abortSlots1) = computeAbortClsAndSlots(fns1, fnNames0, globals1);
 
-    // Step 3: collect all concrete effect atoms & handler sites
+    // Step 3: collect all concrete effect atoms & handler sites (including those hidden inside instantiated effect-hiding ADTs)
     let atomToEffId: Map String String = mapNew();
     let atomToTargs: Map String (List Type) = mapNew();
+    let hidingAdts = computeEffectHidingAdts(ctx.kAdtReg, effReg);
+    let hiddenAdtAtoms: Map String Bool = mapNew();
+    let visitedAdtInsts: Map String Bool = mapNew();
     forEach(fnNames0, fnm ->
         forEach(mapGet(fns1, fnm), (fd: FunDef) -> {
             collectAllAtomKeysInType(schemeBody(fd.fnScm), effReg, atomToEffId, atomToTargs);
             forEach(fd.fnParams, (p: VarDecl) -> collectAllAtomKeysInType(schemeBody(p.vscm), effReg, atomToEffId, atomToTargs));
             forEach(fd.fnFvs, (fv: VarDecl) -> collectAllAtomKeysInType(schemeBody(fv.vscm), effReg, atomToEffId, atomToTargs));
-            collectAllAtomKeysInTerm(fd.fnBody, effReg, atomToEffId, atomToTargs)
+            collectAllAtomKeysInTerm(fd.fnBody, effReg, atomToEffId, atomToTargs);
+            if (mapLen(hidingAdts) > 0) {
+                collectHiddenAdtEffsInType(schemeBody(fd.fnScm), ctx.kAdtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAdtAtoms, visitedAdtInsts);
+                forEach(fd.fnParams, (p: VarDecl) -> collectHiddenAdtEffsInType(schemeBody(p.vscm), ctx.kAdtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAdtAtoms, visitedAdtInsts));
+                forEach(fd.fnFvs, (fv: VarDecl) -> collectHiddenAdtEffsInType(schemeBody(fv.vscm), ctx.kAdtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAdtAtoms, visitedAdtInsts));
+                collectHiddenAdtEffsInTerm(fd.fnBody, ctx.kAdtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAdtAtoms, visitedAdtInsts)
+            }
         })
     );
     forEach(globals1, (g: GlobalValDef) -> {
         collectAllAtomKeysInType(g.gvTy, effReg, atomToEffId, atomToTargs);
-        collectAllAtomKeysInTerm(g.gvInit, effReg, atomToEffId, atomToTargs)
+        collectAllAtomKeysInTerm(g.gvInit, effReg, atomToEffId, atomToTargs);
+        if (mapLen(hidingAdts) > 0) {
+            collectHiddenAdtEffsInType(g.gvTy, ctx.kAdtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAdtAtoms, visitedAdtInsts);
+            collectHiddenAdtEffsInTerm(g.gvInit, ctx.kAdtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAdtAtoms, visitedAdtInsts)
+        }
     });
+    if (mapLen(hidingAdts) > 0) {
+        forEach(sortUniqueStrings(vecToList(mapKeys(effReg))), eid ->
+            forEach(mapGet(effReg, eid), (ei: EffectInfo) ->
+                forEach(ei.eiOps, (op: EffectOpInfo) -> {
+                    forEach(op.eoiParamTys, pt -> collectHiddenAdtEffsInType(pt, ctx.kAdtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAdtAtoms, visitedAdtInsts));
+                    collectHiddenAdtEffsInType(op.eoiRetTy, ctx.kAdtReg, effReg, hidingAdts, atomToEffId, atomToTargs, hiddenAdtAtoms, visitedAdtInsts)
+                })
+            )
+        )
+    };
 
     let sitesRev: Cell (List HandlerEvSite) = cell Nil;
     forEach(fnNames0, fnm ->
@@ -2195,12 +2411,13 @@ pub def planAndSpecializeEffects(
         let (opLookup, abortEffs, l3Effs) = buildFinalEffectMaps(effReg, fns1, fnNames0, globals1, ctx.kAdtReg, abortCls1, useCps);
         EffPlanOut {
             epoFns: fns1, epoFnNames: fnNames0, epoGlobals: globals1,
-            epoEffectReg: effReg, epoOpLookup: opLookup,
+            epoEffectReg: effReg, epoMonoKeyToEffId: mapNew(), epoOpLookup: opLookup,
             epoAbortEffs: abortEffs, epoL3Effs: l3Effs,
             epoAbortClsSet: abortCls1, epoAbortSlots: abortSlots1,
         }
     } else {
-        // Identify pinned atoms (appearing in concrete non-poly ADTs, globals, or cross-effect signatures)
+        // Identify pinned atoms (appearing in concrete non-poly ADTs, instantiated effect-hiding ADTs,
+        // globals, or cross-effect signatures)
         let crossEffIds: Map String Bool = mapNew();
         collectCrossEffectReferencedEffIds(effReg, crossEffIds);
         let pinnedAtoms: Map String Bool = mapNew();
@@ -2209,20 +2426,24 @@ pub def planAndSpecializeEffects(
             forEach(mapGet(atomToEffId, k), eid ->
                 if (mapContains(splitEffIds, eid)) {
                     mapInsert(allSplitAtoms, k, true);
-                    if (mapContains(crossEffIds, eid)) mapInsert(pinnedAtoms, k, true)
+                    if (mapContains(crossEffIds, eid) || mapContains(hiddenAdtAtoms, k)) mapInsert(pinnedAtoms, k, true)
                 }
             )
         );
         forEach(ctx.kAdtNames, anm ->
             if (!strStartsWith(anm, "$Eff")) {
                 forEach(mapGet(ctx.kAdtReg, anm), (ai: AdtInfo) ->
-                    forEach(ai.variants, (vi: VariantInfo) ->
-                        forEach(vi.fieldTypes, ft -> collectMatchingAtomKeysInType(ft, allSplitAtoms, pinnedAtoms))
-                    )
+                    match ai.typeParams {
+                        Nil ->
+                            forEach(ai.variants, (vi: VariantInfo) ->
+                                forEach(vi.fieldTypes, ft -> collectMatchingAtomKeysInType(ft, effReg, allSplitAtoms, pinnedAtoms))
+                            ),
+                        _ -> (),
+                    }
                 )
             }
         );
-        forEach(globals1, (g: GlobalValDef) -> collectMatchingAtomKeysInType(g.gvTy, allSplitAtoms, pinnedAtoms));
+        forEach(globals1, (g: GlobalValDef) -> collectMatchingAtomKeysInType(g.gvTy, effReg, allSplitAtoms, pinnedAtoms));
 
         let monoKeyToEffId: Map String String = mapNew();
         let specMultiSet: Map String Bool = mapNew();
@@ -2244,25 +2465,6 @@ pub def planAndSpecializeEffects(
             )
         );
 
-        // Update concrete ADTs in `ctx.kAdtReg` for any mono-layer rewritten atoms (before erasure)
-        if (mapLen(monoKeyToEffId) > 0) {
-            forEach(ctx.kAdtNames, anm ->
-                if (!strStartsWith(anm, "$Eff")) {
-                    forEach(mapGet(ctx.kAdtReg, anm), (ai: AdtInfo) -> {
-                        let nvs = listMap(ai.variants, (vi: VariantInfo) -> VariantInfo {
-                            vname: vi.vname, tag: vi.tag, fieldNames: vi.fieldNames,
-                            fieldTypes: listMap(vi.fieldTypes, ft -> rewriteTypeWithMap(ft, monoKeyToEffId)),
-                            ctorScm: rewriteSchemeWithMap(vi.ctorScm, monoKeyToEffId),
-                        });
-                        mapInsert(ctx.kAdtReg, anm, AdtInfo {
-                            adtName: ai.adtName, typeParams: ai.typeParams, variants: nvs,
-                            isCStruct: ai.isCStruct, isOpaque: ai.isOpaque,
-                        })
-                    })
-                }
-            )
-        };
-
         if (mapLen(specMultiSet) == 0) {
             // Only distinct-targ mono-layer splits (e.g. `State Int` L1 vs `State String` L2): single pass!
             let fns2: Map String FunDef = mapNew();
@@ -2270,22 +2472,22 @@ pub def planAndSpecializeEffects(
                 forEach(mapGet(fns1, fnm), (fd: FunDef) ->
                     mapInsert(fns2, fnm, FunDef {
                         fnName: fd.fnName, fnSpan: fd.fnSpan,
-                        fnScm: rewriteSchemeWithMap(fd.fnScm, monoKeyToEffId),
-                        fnParams: listMap(fd.fnParams, (p: VarDecl) -> VarDecl { vname: p.vname, vscm: rewriteSchemeWithMap(p.vscm, monoKeyToEffId) }),
-                        fnFvs: listMap(fd.fnFvs, (fv: VarDecl) -> VarDecl { vname: fv.vname, vscm: rewriteSchemeWithMap(fv.vscm, monoKeyToEffId) }),
-                        fnBody: rewriteTermMono(fd.fnBody, monoKeyToEffId, origOpInfo),
+                        fnScm: rewriteSchemeWithEffMap(fd.fnScm, effReg, monoKeyToEffId),
+                        fnParams: listMap(fd.fnParams, (p: VarDecl) -> VarDecl { vname: p.vname, vscm: rewriteSchemeWithEffMap(p.vscm, effReg, monoKeyToEffId) }),
+                        fnFvs: listMap(fd.fnFvs, (fv: VarDecl) -> VarDecl { vname: fv.vname, vscm: rewriteSchemeWithEffMap(fv.vscm, effReg, monoKeyToEffId) }),
+                        fnBody: rewriteTermMono(fd.fnBody, effReg, monoKeyToEffId, origOpInfo),
                     })
                 )
             );
             let globals2 = listMap(globals1, (g: GlobalValDef) -> GlobalValDef {
                 gvName: g.gvName, gvSpan: g.gvSpan,
-                gvTy: rewriteTypeWithMap(g.gvTy, monoKeyToEffId),
-                gvInit: rewriteTermMono(g.gvInit, monoKeyToEffId, origOpInfo),
+                gvTy: rewriteTypeWithEffMap(g.gvTy, effReg, monoKeyToEffId),
+                gvInit: rewriteTermMono(g.gvInit, effReg, monoKeyToEffId, origOpInfo),
             });
             let (opLookup, abortEffs, l3Effs) = buildFinalEffectMaps(effReg, fns2, fnNames0, globals2, ctx.kAdtReg, abortCls1, useCps);
             EffPlanOut {
                 epoFns: fns2, epoFnNames: fnNames0, epoGlobals: globals2,
-                epoEffectReg: effReg, epoOpLookup: opLookup,
+                epoEffectReg: effReg, epoMonoKeyToEffId: monoKeyToEffId, epoOpLookup: opLookup,
                 epoAbortEffs: abortEffs, epoL3Effs: l3Effs,
                 epoAbortClsSet: abortCls1, epoAbortSlots: abortSlots1,
             }
@@ -2303,9 +2505,9 @@ pub def planAndSpecializeEffects(
             forEach(fnNames0, fnm ->
                 forEach(mapGet(fns1, fnm), (fd: FunDef) -> {
                     let sMap: Map String Bool = mapNew();
-                    collectMatchingAtomKeysInType(schemeBody(fd.fnScm), specMultiSet, sMap);
-                    forEach(fd.fnParams, (p: VarDecl) -> collectMatchingAtomKeysInType(schemeBody(p.vscm), specMultiSet, sMap));
-                    forEach(fd.fnFvs, (fv: VarDecl) -> collectMatchingAtomKeysInType(schemeBody(fv.vscm), specMultiSet, sMap));
+                    collectMatchingAtomKeysInType(schemeBody(fd.fnScm), effReg, specMultiSet, sMap);
+                    forEach(fd.fnParams, (p: VarDecl) -> collectMatchingAtomKeysInType(schemeBody(p.vscm), effReg, specMultiSet, sMap));
+                    forEach(fd.fnFvs, (fv: VarDecl) -> collectMatchingAtomKeysInType(schemeBody(fv.vscm), effReg, specMultiSet, sMap));
                     mapInsert(fnSigEffs, fnm, sortUniqueStrings(vecToList(mapKeys(sMap))))
                 })
             );
@@ -2323,6 +2525,7 @@ pub def planAndSpecializeEffects(
                 swSpecKeyToName: mapNew(),
                 swUsedNames: mapNew(),
                 swQueue: vecNew(),
+                swExtraSpecs: cell 0,
                 swEffReg: effReg,
                 swOutFns: mapNew(),
                 swOutNamesRev: cell Nil,
@@ -2349,7 +2552,7 @@ pub def planAndSpecializeEffects(
                 let nInit = rewriteTermWithRun(sc, sw, ctx, run, nextTid1, g.gvInit, mapNew());
                 GlobalValDef {
                     gvName: g.gvName, gvSpan: g.gvSpan,
-                    gvTy: rewriteTypeWithMap(g.gvTy, monoKeyToEffId),
+                    gvTy: rewriteTypeWithEffMap(g.gvTy, effReg, monoKeyToEffId),
                     gvInit: nInit,
                 }
             });
@@ -2376,9 +2579,9 @@ pub def planAndSpecializeEffects(
                                 let nBody = rewriteTermWithRun(sc, sw, ctx, run, nextTid, fd.fnBody, mapNew());
                                 let nFd = FunDef {
                                     fnName: specNm, fnSpan: fd.fnSpan,
-                                    fnScm: rewriteSchemeWithMap(fd.fnScm, rootKeyMap),
-                                    fnParams: listMap(fd.fnParams, (p: VarDecl) -> VarDecl { vname: p.vname, vscm: rewriteSchemeWithMap(p.vscm, rootKeyMap) }),
-                                    fnFvs: listMap(fd.fnFvs, (fv: VarDecl) -> VarDecl { vname: fv.vname, vscm: rewriteSchemeWithMap(fv.vscm, rootKeyMap) }),
+                                    fnScm: rewriteSchemeWithEffMap(fd.fnScm, effReg, rootKeyMap),
+                                    fnParams: listMap(fd.fnParams, (p: VarDecl) -> VarDecl { vname: p.vname, vscm: rewriteSchemeWithEffMap(p.vscm, effReg, rootKeyMap) }),
+                                    fnFvs: listMap(fd.fnFvs, (fv: VarDecl) -> VarDecl { vname: fv.vname, vscm: rewriteSchemeWithEffMap(fv.vscm, effReg, rootKeyMap) }),
                                     fnBody: nBody,
                                 };
                                 mapInsert(sw.swOutFns, specNm, nFd);
@@ -2426,22 +2629,22 @@ pub def planAndSpecializeEffects(
                     forEach(mapGet(fns1, fnm), (fd: FunDef) ->
                         mapInsert(fnsFb, fnm, FunDef {
                             fnName: fd.fnName, fnSpan: fd.fnSpan,
-                            fnScm: rewriteSchemeWithMap(fd.fnScm, fallbackMap),
-                            fnParams: listMap(fd.fnParams, (p: VarDecl) -> VarDecl { vname: p.vname, vscm: rewriteSchemeWithMap(p.vscm, fallbackMap) }),
-                            fnFvs: listMap(fd.fnFvs, (fv: VarDecl) -> VarDecl { vname: fv.vname, vscm: rewriteSchemeWithMap(fv.vscm, fallbackMap) }),
-                            fnBody: rewriteTermMono(fd.fnBody, fallbackMap, origOpInfo),
+                            fnScm: rewriteSchemeWithEffMap(fd.fnScm, effReg, fallbackMap),
+                            fnParams: listMap(fd.fnParams, (p: VarDecl) -> VarDecl { vname: p.vname, vscm: rewriteSchemeWithEffMap(p.vscm, effReg, fallbackMap) }),
+                            fnFvs: listMap(fd.fnFvs, (fv: VarDecl) -> VarDecl { vname: fv.vname, vscm: rewriteSchemeWithEffMap(fv.vscm, effReg, fallbackMap) }),
+                            fnBody: rewriteTermMono(fd.fnBody, effReg, fallbackMap, origOpInfo),
                         })
                     )
                 );
                 let globalsFb = listMap(globals1, (g: GlobalValDef) -> GlobalValDef {
                     gvName: g.gvName, gvSpan: g.gvSpan,
-                    gvTy: rewriteTypeWithMap(g.gvTy, fallbackMap),
-                    gvInit: rewriteTermMono(g.gvInit, fallbackMap, origOpInfo),
+                    gvTy: rewriteTypeWithEffMap(g.gvTy, effReg, fallbackMap),
+                    gvInit: rewriteTermMono(g.gvInit, effReg, fallbackMap, origOpInfo),
                 });
                 let (opLookup, abortEffs, l3Effs) = buildFinalEffectMaps(effReg, fnsFb, fnNames0, globalsFb, ctx.kAdtReg, abortCls1, useCps);
                 EffPlanOut {
                     epoFns: fnsFb, epoFnNames: fnNames0, epoGlobals: globalsFb,
-                    epoEffectReg: effReg, epoOpLookup: opLookup,
+                    epoEffectReg: effReg, epoMonoKeyToEffId: fallbackMap, epoOpLookup: opLookup,
                     epoAbortEffs: abortEffs, epoL3Effs: l3Effs,
                     epoAbortClsSet: abortCls1, epoAbortSlots: abortSlots1,
                 }
@@ -2451,7 +2654,7 @@ pub def planAndSpecializeEffects(
                 let (opLookup, abortEffs, l3Effs) = buildFinalEffectMaps(sw.swEffReg, sw.swOutFns, outNames, newGlobals, ctx.kAdtReg, abortCls2, useCps);
                 EffPlanOut {
                     epoFns: sw.swOutFns, epoFnNames: outNames, epoGlobals: newGlobals,
-                    epoEffectReg: sw.swEffReg, epoOpLookup: opLookup,
+                    epoEffectReg: sw.swEffReg, epoMonoKeyToEffId: monoKeyToEffId, epoOpLookup: opLookup,
                     epoAbortEffs: abortEffs, epoL3Effs: l3Effs,
                     epoAbortClsSet: abortCls2, epoAbortSlots: abortSlots2,
                 }
