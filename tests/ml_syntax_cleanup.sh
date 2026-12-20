@@ -359,6 +359,29 @@ def main(): Void = ()
 EOF
 expect_check_err "neg_nonreg_hkt_nest_budget" "$TMP_DIR/neg_nonreg_hkt_nest.sdr" "recursive deriving expansion limit exceeded"
 
+# Exponential growth inside TyArr effect row must hit size/depth budget BEFORE typesEqual regardless of ctor order
+cat > "$TMP_DIR/neg_nonreg_eff_row_same_first.sdr" << 'EOF'
+effect Flow x { def get(): x }
+data Grow a {
+    End,
+    Same(Grow a),
+    More(Grow (() -> Int / Flow (a, a))),
+} : Eq
+def main(): Void = ()
+EOF
+expect_check_err "neg_nonreg_eff_row_same_first" "$TMP_DIR/neg_nonreg_eff_row_same_first.sdr" "recursive deriving expansion limit exceeded"
+
+cat > "$TMP_DIR/neg_nonreg_eff_row_more_first.sdr" << 'EOF'
+effect Flow x { def get(): x }
+data Grow a {
+    End,
+    More(Grow (() -> Int / Flow (a, a))),
+    Same(Grow a),
+} : Eq
+def main(): Void = ()
+EOF
+expect_check_err "neg_nonreg_eff_row_more_first" "$TMP_DIR/neg_nonreg_eff_row_more_first.sdr" "recursive deriving expansion limit exceeded"
+
 cat > "$TMP_DIR/neg_kcap_keff_missing_tag.sdr" << 'EOF'
 use std.generic.{Unit, Prod, Sum, InL, InR, Field, Ctor}
 concept KTag a { def ktag(x: a): String }
