@@ -872,6 +872,80 @@ def main(): Void = printLn(fmtOpt(run(Some(5))) + "," + fmtOpt(run(None)))
 EOF
 run_all_backends "t2z_nonrec_resume_alias" "$TMP_DIR/t2z_nonrec_resume_alias.sdr" "16,N"
 
+# 2aa. R3 P1: implicit-resume arm with recursive local `let resume = (m) -> ...` (does not invoke outer continuation)
+cat > "$TMP_DIR/t2aa_implicit_arm_recursive_resume.sdr" << 'EOF'
+use std.str.intToStr
+effect Ask { def ask(): Int }
+def run(x: Option Int): Option Int = {
+    let n = match Ask.ask() + x? {
+        effect Ask.ask() -> {
+            let resume = (m: Int) -> if (m <= 0) 7 else resume(m - 1);
+            resume(3)
+        },
+    };
+    Some(n)
+}
+def fmtOpt(o: Option Int): String = match o { Some(v) -> intToStr(v), None -> "N" }
+def main(): Void = printLn(fmtOpt(run(Some(1))) + "," + fmtOpt(run(None)))
+EOF
+run_all_backends "t2aa_implicit_arm_recursive_resume" "$TMP_DIR/t2aa_implicit_arm_recursive_resume.sdr" "7,7"
+
+# 2ab. R3 P1: implicit-resume arm saving outer `resume` before shadowing with recursive local `resume`
+cat > "$TMP_DIR/t2ab_implicit_arm_saved_then_rec_resume.sdr" << 'EOF'
+use std.str.intToStr
+effect Ask { def ask(): Int }
+def run(x: Option Int): Option Int = {
+    let n = match Ask.ask() + x? {
+        effect Ask.ask() -> {
+            let saved = resume;
+            let resume = (m: Int) -> if (m <= 0) 7 else resume(m - 1);
+            saved(resume(3))
+        },
+    };
+    Some(n)
+}
+def fmtOpt(o: Option Int): String = match o { Some(v) -> intToStr(v), None -> "N" }
+def main(): Void = printLn(fmtOpt(run(Some(1))) + "," + fmtOpt(run(None)))
+EOF
+run_all_backends "t2ab_implicit_arm_saved_then_rec_resume" "$TMP_DIR/t2ab_implicit_arm_saved_then_rec_resume.sdr" "8,N"
+
+# 2ac. R3 P1: nested closure defining recursive local `k` does not falsely capture outer continuation `k`
+cat > "$TMP_DIR/t2ac_nested_closure_rec_k.sdr" << 'EOF'
+use std.str.intToStr
+effect Ask { def ask(): Int }
+def run(x: Option Int): Option Int = {
+    let n = match Ask.ask() + x? {
+        effect Ask.ask(), k -> {
+            discontinue(k);
+            let calc = () -> { let k = (m: Int) -> if (m <= 0) 7 else k(m - 1); k(3) };
+            calc()
+        },
+    };
+    Some(n)
+}
+def fmtOpt(o: Option Int): String = match o { Some(v) -> intToStr(v), None -> "N" }
+def main(): Void = printLn(fmtOpt(run(Some(1))) + "," + fmtOpt(run(None)))
+EOF
+run_all_backends "t2ac_nested_closure_rec_k" "$TMP_DIR/t2ac_nested_closure_rec_k.sdr" "7,7"
+
+# 2ad. Non-recursive `let k = k` preserves outer continuation `k`
+cat > "$TMP_DIR/t2ad_nonrec_k_alias.sdr" << 'EOF'
+use std.str.intToStr
+effect Ask { def ask(): Int }
+def run(x: Option Int): Option Int = {
+    let n = match Ask.ask() + x? {
+        effect Ask.ask(), k -> {
+            let k = k;
+            resume(k, 10)
+        },
+    };
+    Some(n)
+}
+def fmtOpt(o: Option Int): String = match o { Some(v) -> intToStr(v), None -> "N" }
+def main(): Void = printLn(fmtOpt(run(Some(1))) + "," + fmtOpt(run(None)))
+EOF
+run_all_backends "t2ad_nonrec_k_alias" "$TMP_DIR/t2ad_nonrec_k_alias.sdr" "11,N"
+
 echo "--- [core_try_lower] 3. Linear O(n) consecutive refutable ?-guard matches ---"
 
 # 3a. 8-arm ordinary match (value + pattern bindings)
