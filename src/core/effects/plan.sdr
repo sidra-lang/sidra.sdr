@@ -1,0 +1,2461 @@
+// Algebraic Effects Layer Planning, Op Outer-Effect Trimming & Specialization (`core.effects.plan`)
+//
+// Eliminates whole-program `effId` layer poisoning before effect lowering:
+// 1. Trims unused `outerEff` entries from single-use L1/L2 handler op closures
+//    (so e.g. `runState`/`runAsk`/`runConc` inside `runFail`/`takeYield`/`runConcSim`
+//    keep pure L1 ops when their arms do not invoke outer L2/L3 effects).
+// 2. Computes per-concrete-effect-atom `(effId, targs)` layer bounds (`L1` / `L2` / `L3`),
+//    inspecting `$eff$l3_op_suspend` vs `$eff$l3_op_l1` so co-handled L1 effects inside
+//    multi-effect L3 handlers are not needlessly promoted.
+// 3. Splits effects used at multiple layers across handlers (e.g. production `runConc` L1
+//    alongside simulator `runConcSim` L3, or `State Int` L1 alongside `State Int` L2/L3)
+//    via intra-function Union-Find constraints, interprocedural floor/dependency fixpoint,
+//    and demand-driven function specialization with layer-qualified effect IDs (`E`, `E$L2`, `E$L3`).
+
+use std.option.{Option, Some, None, unwrapOr}
+use std.list.{listRev, listAppend, listLen, listMap, listFilter}
+use std.control.{forEach, any, all}
+use std.vec.{Vec, vecNew, vecPush, vecGet, vecSet, vecLen, vecToList}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys, mapLen}
+use std.str.{intToStr, strStartsWith}
+use ast.{
+    Type, TyVoid, TyCon, TyArr, TyTuple, TyComp,
+    tyEffEmpty, isEffEmptyType, composeTypes,
+    Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
+    schemeBody, sortUniqueStrings, typesEqual, forEachZip, assocLookup,
+    VarDecl, Pattern, PatVar, PatTuple, PatCtor, PatStruct,
+    eachChild
+}
+use infer.{
+    VariantInfo, AdtInfo, EffectInfo, EffectOpInfo,
+    mangleType, applyExplicitSubst, buildPairMap
+}
+use core.ir.{
+    ClosureSpec, TaggedTerm, CoreArm,
+    TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock,
+    TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmUn,
+    TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
+    FunDef, GlobalValDef, KCtx,
+    typeHeadName, extractTypeArgs,
+    unrollEffRowCore, mkCanonicalEffRowCore
+}
+use core.effects.ev.typeMentionsResumeInAdtReg
+
+pub def effLayerL1(): Int = 0
+pub def effLayerL2(): Int = 1
+pub def effLayerL3(): Int = 2
+
+def layerMax(a: Int, b: Int): Int = if (a >= b) a else b
+
+def effAtomKey(effId: String, targs: List Type): String =
+    mangleType(composeTypes(Cons(TyCon(effId), targs)))
+
+def effAtomKeyFromType(effAtom: Type): String =
+    match typeHeadName(effAtom) {
+        Some(eid) -> effAtomKey(eid, extractTypeArgs(effAtom)),
+        None -> "",
+    }
+
+def qualifyEffId(effId: String, layer: Int): String =
+    if (layer == effLayerL3()) effId + "$L3"
+    else if (layer == effLayerL2()) effId + "$L2"
+    else effId
+
+def mkEffAtomType(effId: String, targs: List Type): Type =
+    composeTypes(Cons(TyCon(effId), targs))
+
+pub data EffPlanOut {
+    EffPlanOut {
+        epoFns: Map String FunDef,
+        epoFnNames: List String,
+        epoGlobals: List GlobalValDef,
+        epoEffectReg: Map String EffectInfo,
+        epoOpLookup: Map String (String, Int, Int, Bool),
+        epoAbortEffs: Map String Bool,
+        epoL3Effs: Map String Bool,
+        epoAbortClsSet: Map String Bool,
+        epoAbortSlots: Map String Bool,
+    },
+}
+
+// ============================================================================
+// Step 1: Abort Closure & Slot Scan
+// ============================================================================
+
+def scanTermAbortCls(
+    tm: TaggedTerm,
+    slotThunksRev: Cell (List (String, String)),
+    slotUsersRev: Cell (List String),
+    hasAbortOut: Cell Bool
+): Void = {
+    match tm.tnode {
+        TmApplyDir(vd, args) ->
+            if (vd.vname == "$eff$abort") {
+                hasAbortOut <- true;
+                match args {
+                    Cons(sArg, Cons(_, Cons(thArg, Nil))) -> match (sArg.tnode, thArg.tnode) {
+                        (TmVar(sn), TmMakeCls(_, cls, _)) -> slotThunksRev <- Cons((sn, cls.clsEntry), @slotThunksRev),
+                        _ -> (),
+                    },
+                    _ -> (),
+                }
+            } else if (vd.vname == "$eff$slot_take_call") {
+                match args {
+                    Cons(sArg, Nil) -> match sArg.tnode {
+                        TmVar(sn) -> slotUsersRev <- Cons(sn, @slotUsersRev),
+                        _ -> (),
+                    },
+                    _ -> (),
+                }
+            },
+        _ -> (),
+    };
+    eachChild(tm, c -> scanTermAbortCls(c, slotThunksRev, slotUsersRev, hasAbortOut))
+}
+
+def computeAbortClsAndSlots(
+    fns: Map String FunDef,
+    fnNames: List String,
+    globals: List GlobalValDef
+): (Map String Bool, Map String Bool) = {
+    let abortClsSet: Map String Bool = mapNew();
+    let abortSlots: Map String Bool = mapNew();
+    let slotThunksRev: Cell (List (String, String)) = cell Nil;
+    let fnSlotUsersRev: Cell (List (String, String)) = cell Nil;
+    forEach(fnNames, fnm ->
+        forEach(mapGet(fns, fnm), (fd: FunDef) -> {
+            let hasAb = cell false;
+            let sUsers: Cell (List String) = cell Nil;
+            scanTermAbortCls(fd.fnBody, slotThunksRev, sUsers, hasAb);
+            if (@hasAb) mapInsert(abortClsSet, fnm, true);
+            forEach(@sUsers, sn -> fnSlotUsersRev <- Cons((fnm, sn), @fnSlotUsersRev))
+        })
+    );
+    forEach(globals, (g: GlobalValDef) -> {
+        let dummy = cell false;
+        let sUsers: Cell (List String) = cell Nil;
+        scanTermAbortCls(g.gvInit, slotThunksRev, sUsers, dummy)
+    });
+    let slotThunks = listRev(@slotThunksRev);
+    let fnSlotUsers = listRev(@fnSlotUsersRev);
+    let slotChanged = cell true;
+    while (@slotChanged) {
+        slotChanged <- false;
+        forEach(slotThunks, pair -> {
+            let (sn, clsNm) = pair;
+            if (mapContains(abortClsSet, clsNm) && !mapContains(abortSlots, sn)) {
+                mapInsert(abortSlots, sn, true);
+                slotChanged <- true
+            }
+        });
+        forEach(slotThunks, pair -> {
+            let (sn, clsNm) = pair;
+            if (mapContains(abortSlots, sn) && !mapContains(abortClsSet, clsNm)) {
+                mapInsert(abortClsSet, clsNm, true);
+                slotChanged <- true
+            }
+        });
+        forEach(fnSlotUsers, pair -> {
+            let (fnm, sn) = pair;
+            if (mapContains(abortSlots, sn) && !mapContains(abortClsSet, fnm)) {
+                mapInsert(abortClsSet, fnm, true);
+                slotChanged <- true
+            }
+        })
+    };
+    (abortClsSet, abortSlots)
+}
+
+// ============================================================================
+// Step 2: Single-Use Handler Op Closure `outerEff` Trimming
+// ============================================================================
+
+def countFnRefsInTerm(tm: TaggedTerm, fns: Map String FunDef, counts: Map String Int): Void = {
+    let bump = (nm: String) ->
+        if (mapContains(fns, nm)) {
+            let cur = unwrapOr(mapGet(counts, nm), 0);
+            mapInsert(counts, nm, cur + 1)
+        };
+    match tm.tnode {
+        TmMakeCls(_, cls, _) -> bump(cls.clsEntry),
+        TmApplyDir(vd, _) -> bump(vd.vname),
+        TmVar(nm) -> bump(nm),
+        TmGlobalVar(nm) -> bump(nm),
+        _ -> (),
+    };
+    eachChild(tm, c -> countFnRefsInTerm(c, fns, counts))
+}
+
+def addRowAtomKeys(effRow: Type, dst: Map String Bool): Void =
+    if (!isEffEmptyType(effRow)) {
+        let (entries, _) = unrollEffRowCore(effRow);
+        forEach(entries, entry -> {
+            let (eid, targs) = entry;
+            mapInsert(dst, effAtomKey(eid, targs), true)
+        })
+    }
+
+def collectTermDirectUsedEffs(
+    tm: TaggedTerm,
+    fns: Map String FunDef,
+    externs: Map String Bool,
+    opLookup: Map String (String, Int, Int, Bool),
+    usedOut: Map String Bool
+): Void = {
+    match tm.tnode {
+        TmApplyCls(callee, _) -> match schemeBody(callee.tscm) {
+            TyArr(_, ef, _, _) -> addRowAtomKeys(ef, usedOut),
+            _ -> (),
+        },
+        TmApplyDir(vd, args) ->
+            if (vd.vname == "$eff$handle" || vd.vname == "$eff$handle_l2_run") {
+                let (scrutOpt, evMks) =
+                    if (vd.vname == "$eff$handle_l2_run") match args { Cons(_, Cons(_, Cons(sc, rest))) -> (Some(sc), rest), _ -> (None, Nil) }
+                    else match args { Cons(sc, rest) -> (Some(sc), rest), _ -> (None, Nil) };
+                let handledKeys: Map String Bool = mapNew();
+                forEach(evMks, (evMk: TaggedTerm) -> match evMk.tnode {
+                    TmApplyDir(mkVd, opTerms) if (strStartsWith(mkVd.vname, "$eff$mk$") || strStartsWith(mkVd.vname, "$eff$mk_l2$")) -> {
+                        let hk = effAtomKeyFromType(schemeBody(evMk.tscm));
+                        if (hk != "") mapInsert(handledKeys, hk, true);
+                        forEach(opTerms, (opTm: TaggedTerm) -> match schemeBody(opTm.tscm) {
+                            TyArr(_, opEf, _, _) -> addRowAtomKeys(opEf, usedOut),
+                            _ -> (),
+                        })
+                    },
+                    _ -> (),
+                });
+                forEach(scrutOpt, (sc: TaggedTerm) -> match schemeBody(sc.tscm) {
+                    TyArr(_, scEf, _, _) -> {
+                        let (entries, _) = unrollEffRowCore(scEf);
+                        forEach(entries, entry -> {
+                            let (eid, targs) = entry;
+                            let k = effAtomKey(eid, targs);
+                            if (!mapContains(handledKeys, k)) mapInsert(usedOut, k, true)
+                        })
+                    },
+                    _ -> (),
+                })
+            } else if (vd.vname == "$eff$handle_l3" || vd.vname == "$eff$slot_take_call") {
+                match schemeBody(vd.vscm) {
+                    TyArr(_, ef, _, _) -> addRowAtomKeys(ef, usedOut),
+                    _ -> (),
+                }
+            } else if (vd.vname == "$eff$resume"
+                || vd.vname == "$eff$discontinue"
+                || vd.vname == "$eff$try_discontinue"
+                || ((vd.vname == "resume" || vd.vname == "discontinue" || vd.vname == "tryDiscontinue")
+                    && !mapContains(fns, vd.vname) && !mapContains(externs, vd.vname))) {
+                match args {
+                    Cons(kArg, _) -> match schemeBody(kArg.tscm) {
+                        TyComp(TyComp(TyComp(TyCon("Resume"), _), _), ef) -> addRowAtomKeys(ef, usedOut),
+                        _ -> (),
+                    },
+                    _ -> (),
+                }
+            } else if (mapContains(opLookup, vd.vname)) {
+                match schemeBody(vd.vscm) {
+                    TyArr(_, ef, _, _) -> addRowAtomKeys(ef, usedOut),
+                    _ -> (),
+                }
+            } else match mapGet(fns, vd.vname) {
+                Some(calleeFd) -> match schemeBody(calleeFd.fnScm) {
+                    TyArr(_, ef, _, _) -> addRowAtomKeys(ef, usedOut),
+                    _ -> (),
+                },
+                None -> (),
+            },
+        _ -> (),
+    };
+    eachChild(tm, c -> collectTermDirectUsedEffs(c, fns, externs, opLookup, usedOut))
+}
+
+def filterEffRowByKeys(effRow: Type, keepKeys: Map String Bool): Type =
+    if (isEffEmptyType(effRow)) tyEffEmpty()
+    else {
+        let (entries, tailOpt) = unrollEffRowCore(effRow);
+        let kept = listFilter(entries, entry -> {
+            let (eid, targs) = entry;
+            mapContains(keepKeys, effAtomKey(eid, targs))
+        });
+        mkCanonicalEffRowCore(kept, tailOpt)
+    }
+
+def retypeMakeClsWithEff(tm: TaggedTerm, newEff: Type): TaggedTerm = match tm.tnode {
+    TmMakeCls(vd, cls, body) -> match schemeBody(vd.vscm) {
+        TyArr(m, _, ps, r) -> {
+            let nTy = TyArr(m, newEff, ps, r);
+            let nVd = VarDecl { vname: vd.vname, vscm: ScmMono(nTy) };
+            let nBody = match body.tnode {
+                TmVar(bv) if (bv == vd.vname) -> TaggedTerm { tspan: body.tspan, tscm: ScmMono(nTy), tnode: TmVar(bv) },
+                _ -> body,
+            };
+            TaggedTerm { tspan: tm.tspan, tscm: ScmMono(nTy), tnode: TmMakeCls(nVd, cls, nBody) }
+        },
+        _ -> tm,
+    },
+    _ -> tm,
+}
+
+def trimOpTermsInTerm(
+    tm: TaggedTerm,
+    fns: Map String FunDef,
+    refCounts: Map String Int,
+    trimmedOpEffs: Map String Type
+): TaggedTerm = {
+    let tryTrimOpCls = (opTm: TaggedTerm) -> match opTm.tnode {
+        TmMakeCls(_, cls, _) -> match mapGet(trimmedOpEffs, cls.clsEntry) {
+            Some(newEff) -> retypeMakeClsWithEff(opTm, newEff),
+            None -> opTm,
+        },
+        _ -> opTm,
+    };
+    let rec = (c: TaggedTerm) -> trimOpTermsInTerm(c, fns, refCounts, trimmedOpEffs);
+    match tm.tnode {
+        TmTuple(es) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmTuple(listMap(es, rec)) },
+        TmBlock(es) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBlock(listMap(es, rec)) },
+        TmMakeCls(vd, cls, body) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMakeCls(vd, cls, rec(body)) },
+        TmApplyCls(c, args) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyCls(rec(c), listMap(args, rec)) },
+        TmBin(op, l, r) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(op, rec(l), rec(r)) },
+        TmUn(op, a) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmUn(op, rec(a)) },
+        TmLet(vd, v, b) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmLet(vd, rec(v), rec(b)) },
+        TmIf(c, t, e) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmIf(rec(c), rec(t), rec(e)) },
+        TmWhile(c, b) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmWhile(rec(c), rec(b)) },
+        TmMatch(s, arms) -> TaggedTerm {
+            tspan: tm.tspan, tscm: tm.tscm,
+            tnode: TmMatch(rec(s), listMap(arms, (a: CoreArm) -> CoreArm {
+                caPat: a.caPat,
+                caGuard: match a.caGuard { Some(g) -> Some(rec(g)), None -> None },
+                caBody: rec(a.caBody),
+            })),
+        },
+        TmMakeData(tn, tg, fs, ftys, targs) ->
+            TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMakeData(tn, tg, listMap(fs, rec), ftys, targs) },
+        TmGetTag(s) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmGetTag(rec(s)) },
+        TmApplyDir(vd, args) ->
+            if (strStartsWith(vd.vname, "$eff$mk$") || strStartsWith(vd.vname, "$eff$mk_l2$")) {
+                let nArgs = listMap(args, opTm -> tryTrimOpCls(rec(opTm)));
+                let nArgTys = listMap(nArgs, (a: TaggedTerm) -> schemeBody(a.tscm));
+                let nVdScm = match schemeBody(vd.vscm) {
+                    TyArr(m, ef, _, r) -> ScmMono(TyArr(m, ef, nArgTys, r)),
+                    _ -> vd.vscm,
+                };
+                TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyDir(VarDecl { vname: vd.vname, vscm: nVdScm }, nArgs) }
+            } else if (strStartsWith(vd.vname, "$eff$mk_l3$")) {
+                let nArgs = listMap(args, (wrapTm: TaggedTerm) -> match wrapTm.tnode {
+                    TmApplyDir(wVd, Cons(opInnerTm, Nil)) if (wVd.vname == "$eff$l3_op_l1") -> {
+                        let nInner = tryTrimOpCls(rec(opInnerTm));
+                        let nInnerTy = schemeBody(nInner.tscm);
+                        let nWScm = ScmMono(TyArr(TyVoid, TyVoid, [nInnerTy], nInnerTy));
+                        TaggedTerm {
+                            tspan: wrapTm.tspan, tscm: ScmMono(nInnerTy),
+                            tnode: TmApplyDir(VarDecl { vname: wVd.vname, vscm: nWScm }, [nInner]),
+                        }
+                    },
+                    _ -> rec(wrapTm),
+                });
+                let nArgTys = listMap(nArgs, (a: TaggedTerm) -> schemeBody(a.tscm));
+                let nVdScm = match schemeBody(vd.vscm) {
+                    TyArr(m, ef, _, r) -> ScmMono(TyArr(m, ef, nArgTys, r)),
+                    _ -> vd.vscm,
+                };
+                TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyDir(VarDecl { vname: vd.vname, vscm: nVdScm }, nArgs) }
+            } else {
+                TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyDir(vd, listMap(args, rec)) }
+            },
+        _ -> tm,
+    }
+}
+
+def collectTrimCandidateOpClosures(
+    tm: TaggedTerm,
+    fns: Map String FunDef,
+    refCounts: Map String Int,
+    outCands: Map String Bool
+): Void = {
+    let recordOp = (opTm: TaggedTerm) -> match opTm.tnode {
+        TmMakeCls(_, cls, _) ->
+            if (unwrapOr(mapGet(refCounts, cls.clsEntry), 0) == 1 && mapContains(fns, cls.clsEntry)) {
+                mapInsert(outCands, cls.clsEntry, true)
+            },
+        _ -> (),
+    };
+    match tm.tnode {
+        TmApplyDir(vd, args) ->
+            if (strStartsWith(vd.vname, "$eff$mk$") || strStartsWith(vd.vname, "$eff$mk_l2$")) {
+                forEach(args, recordOp)
+            } else if (strStartsWith(vd.vname, "$eff$mk_l3$")) {
+                forEach(args, (wrapTm: TaggedTerm) -> match wrapTm.tnode {
+                    TmApplyDir(wVd, Cons(opInnerTm, Nil)) if (wVd.vname == "$eff$l3_op_l1") -> recordOp(opInnerTm),
+                    _ -> (),
+                })
+            },
+        _ -> (),
+    };
+    eachChild(tm, c -> collectTrimCandidateOpClosures(c, fns, refCounts, outCands))
+}
+
+def trimHandlerOpOuterEffs(
+    ctx: KCtx,
+    fns: Map String FunDef,
+    fnNames: List String,
+    globals: List GlobalValDef,
+    opLookup: Map String (String, Int, Int, Bool)
+): (Map String FunDef, List GlobalValDef) = {
+    let refCounts: Map String Int = mapNew();
+    forEach(fnNames, fnm ->
+        forEach(mapGet(fns, fnm), (fd: FunDef) -> countFnRefsInTerm(fd.fnBody, fns, refCounts))
+    );
+    forEach(globals, (g: GlobalValDef) -> countFnRefsInTerm(g.gvInit, fns, refCounts));
+
+    let cands: Map String Bool = mapNew();
+    forEach(fnNames, fnm ->
+        forEach(mapGet(fns, fnm), (fd: FunDef) -> collectTrimCandidateOpClosures(fd.fnBody, fns, refCounts, cands))
+    );
+    forEach(globals, (g: GlobalValDef) -> collectTrimCandidateOpClosures(g.gvInit, fns, refCounts, cands));
+
+    if (mapLen(cands) == 0) (fns, globals)
+    else {
+        let externNames: Map String Bool = mapNew();
+        forEach(vecToList(mapKeys(ctx.kExterns)), en -> mapInsert(externNames, en, true));
+
+        let trimmedOpEffs: Map String Type = mapNew();
+        let curFns: Map String FunDef = mapNew();
+        forEach(fnNames, fnm -> forEach(mapGet(fns, fnm), (fd: FunDef) -> mapInsert(curFns, fnm, fd)));
+        let curGlobals = cell globals;
+
+        // Iterate trimming until fixpoint (handles nested handlers inside op closures cleanly)
+        let changed = cell true;
+        while (@changed) {
+            changed <- false;
+            let iterTrim: Map String Type = mapNew();
+            forEach(fnNames, fnm ->
+                if (mapContains(cands, fnm)) {
+                    forEach(mapGet(curFns, fnm), (fd: FunDef) -> match schemeBody(fd.fnScm) {
+                        TyArr(m, opEf, ps, r) if (!isEffEmptyType(opEf)) -> {
+                            let used: Map String Bool = mapNew();
+                            collectTermDirectUsedEffs(fd.fnBody, curFns, externNames, opLookup, used);
+                            let nEf = filterEffRowByKeys(opEf, used);
+                            if (!typesEqual(opEf, nEf)) {
+                                mapInsert(iterTrim, fnm, nEf);
+                                mapInsert(trimmedOpEffs, fnm, nEf);
+                                mapInsert(curFns, fnm, FunDef {
+                                    fnName: fd.fnName, fnSpan: fd.fnSpan,
+                                    fnScm: ScmMono(TyArr(m, nEf, ps, r)),
+                                    fnParams: fd.fnParams, fnFvs: fd.fnFvs, fnBody: fd.fnBody,
+                                });
+                                changed <- true
+                            }
+                        },
+                        _ -> (),
+                    })
+                }
+            );
+            if (@changed) {
+                forEach(fnNames, fnm ->
+                    forEach(mapGet(curFns, fnm), (fd: FunDef) -> {
+                        let nb = trimOpTermsInTerm(fd.fnBody, curFns, refCounts, iterTrim);
+                        mapInsert(curFns, fnm, FunDef {
+                            fnName: fd.fnName, fnSpan: fd.fnSpan, fnScm: fd.fnScm,
+                            fnParams: fd.fnParams, fnFvs: fd.fnFvs, fnBody: nb,
+                        })
+                    })
+                );
+                curGlobals <- listMap(@curGlobals, (g: GlobalValDef) -> GlobalValDef {
+                    gvName: g.gvName, gvSpan: g.gvSpan, gvTy: g.gvTy,
+                    gvInit: trimOpTermsInTerm(g.gvInit, curFns, refCounts, iterTrim),
+                })
+            }
+        };
+        (curFns, @curGlobals)
+    }
+}
+
+// ============================================================================
+// Step 3: Per-Concrete-Effect-Atom Layer Bounds & Multi-Layer Detection
+// ============================================================================
+
+data HandlerEvSite {
+    HandlerEvSite {
+        hesEffId: String,
+        hesAtomKey: String,
+        hesBaseLayer: Int,
+        hesOuterDepKeys: List String,
+    },
+}
+
+def extractEvMkSiteInfo(
+    evMk: TaggedTerm,
+    useCps: Bool,
+    adtReg: Map String AdtInfo,
+    abortClsSet: Map String Bool
+): Option HandlerEvSite = match evMk.tnode {
+    TmApplyDir(mkVd, opTerms) if (strStartsWith(mkVd.vname, "$eff$mk$") || strStartsWith(mkVd.vname, "$eff$mk_l2$") || strStartsWith(mkVd.vname, "$eff$mk_l3$")) -> {
+        let effAtom = schemeBody(evMk.tscm);
+        let effId = unwrapOr(typeHeadName(effAtom), "");
+        let atomKey = effAtomKeyFromType(effAtom);
+        if (effId == "" || atomKey == "") None
+        else {
+            let isMkL3 = strStartsWith(mkVd.vname, "$eff$mk_l3$");
+            let isMkL2 = strStartsWith(mkVd.vname, "$eff$mk_l2$");
+            let baseLayer = cell (if (isMkL2) effLayerL2() else effLayerL1());
+            let depMap: Map String Bool = mapNew();
+            if (useCps && typeMentionsResumeInAdtReg(adtReg, effAtom)) {
+                baseLayer <- layerMax(@baseLayer, effLayerL3())
+            };
+            let scanDirectOp = (opTm: TaggedTerm) -> {
+                match opTm.tnode {
+                    TmMakeCls(_, cls, _) if (mapContains(abortClsSet, cls.clsEntry)) ->
+                        baseLayer <- layerMax(@baseLayer, effLayerL2()),
+                    _ -> (),
+                };
+                match schemeBody(opTm.tscm) {
+                    TyArr(_, opEf, opPs, _) -> {
+                        if (useCps && any(opPs, p -> typeMentionsResumeInAdtReg(adtReg, p))) {
+                            baseLayer <- layerMax(@baseLayer, effLayerL3())
+                        };
+                        addRowAtomKeys(opEf, depMap)
+                    },
+                    _ -> (),
+                }
+            };
+            if (isMkL3) {
+                forEach(opTerms, (wrapTm: TaggedTerm) -> match wrapTm.tnode {
+                    TmApplyDir(wVd, Cons(opInnerTm, Nil)) if (wVd.vname == "$eff$l3_op_l1") ->
+                        scanDirectOp(opInnerTm),
+                    TmApplyDir(wVd, _) if (wVd.vname == "$eff$l3_op_suspend") ->
+                        baseLayer <- effLayerL3(),
+                    _ ->
+                        baseLayer <- effLayerL3(),
+                })
+            } else {
+                forEach(opTerms, scanDirectOp)
+            };
+            let deps = if (@baseLayer == effLayerL3()) Nil else sortUniqueStrings(vecToList(mapKeys(depMap)));
+            Some(HandlerEvSite {
+                hesEffId: effId,
+                hesAtomKey: atomKey,
+                hesBaseLayer: @baseLayer,
+                hesOuterDepKeys: deps,
+            })
+        }
+    },
+    _ -> None,
+}
+
+def scanHandlerSitesInTerm(
+    tm: TaggedTerm,
+    useCps: Bool,
+    adtReg: Map String AdtInfo,
+    abortClsSet: Map String Bool,
+    sitesRev: Cell (List HandlerEvSite)
+): Void = {
+    match tm.tnode {
+        TmApplyDir(vd, args) if (vd.vname == "$eff$handle" || vd.vname == "$eff$handle_l2_run" || vd.vname == "$eff$handle_l3") -> {
+            let evMks =
+                if (vd.vname == "$eff$handle_l2_run") match args { Cons(_, Cons(_, Cons(_, rest))) -> rest, _ -> Nil }
+                else if (vd.vname == "$eff$handle_l3") match args { Cons(_, Cons(_, rest)) -> rest, _ -> Nil }
+                else match args { Cons(_, rest) -> rest, _ -> Nil };
+            forEach(evMks, (evMk: TaggedTerm) ->
+                forEach(extractEvMkSiteInfo(evMk, useCps, adtReg, abortClsSet), s ->
+                    sitesRev <- Cons(s, @sitesRev)
+                )
+            )
+        },
+        _ -> (),
+    };
+    eachChild(tm, c -> scanHandlerSitesInTerm(c, useCps, adtReg, abortClsSet, sitesRev))
+}
+
+def collectAllAtomKeysInType(
+    ty: Type,
+    effReg: Map String EffectInfo,
+    atomToEffId: Map String String,
+    atomToTargs: Map String (List Type)
+): Void = match ty {
+    TyArr(_, eff, ps, r) -> {
+        if (!isEffEmptyType(eff)) {
+            let (entries, _) = unrollEffRowCore(eff);
+            forEach(entries, entry -> {
+                let (eid, targs) = entry;
+                if (mapContains(effReg, eid)) {
+                    let k = effAtomKey(eid, targs);
+                    mapInsert(atomToEffId, k, eid);
+                    mapInsert(atomToTargs, k, targs)
+                };
+                forEach(targs, ta -> collectAllAtomKeysInType(ta, effReg, atomToEffId, atomToTargs))
+            })
+        };
+        forEach(ps, p -> collectAllAtomKeysInType(p, effReg, atomToEffId, atomToTargs));
+        collectAllAtomKeysInType(r, effReg, atomToEffId, atomToTargs)
+    },
+    TyComp(TyComp(TyComp(TyCon("Resume"), a), r), eff) -> {
+        collectAllAtomKeysInType(a, effReg, atomToEffId, atomToTargs);
+        collectAllAtomKeysInType(r, effReg, atomToEffId, atomToTargs);
+        if (!isEffEmptyType(eff)) {
+            let (entries, _) = unrollEffRowCore(eff);
+            forEach(entries, entry -> {
+                let (eid, targs) = entry;
+                if (mapContains(effReg, eid)) {
+                    let k = effAtomKey(eid, targs);
+                    mapInsert(atomToEffId, k, eid);
+                    mapInsert(atomToTargs, k, targs)
+                };
+                forEach(targs, ta -> collectAllAtomKeysInType(ta, effReg, atomToEffId, atomToTargs))
+            })
+        }
+    },
+    TyTuple(es) -> forEach(es, e -> collectAllAtomKeysInType(e, effReg, atomToEffId, atomToTargs)),
+    TyComp(b, a) -> {
+        collectAllAtomKeysInType(b, effReg, atomToEffId, atomToTargs);
+        collectAllAtomKeysInType(a, effReg, atomToEffId, atomToTargs)
+    },
+    _ -> (),
+}
+
+def collectAllAtomKeysInTerm(
+    tm: TaggedTerm,
+    effReg: Map String EffectInfo,
+    atomToEffId: Map String String,
+    atomToTargs: Map String (List Type)
+): Void = {
+    collectAllAtomKeysInType(schemeBody(tm.tscm), effReg, atomToEffId, atomToTargs);
+    match tm.tnode {
+        TmApplyDir(vd, _) -> {
+            collectAllAtomKeysInType(schemeBody(vd.vscm), effReg, atomToEffId, atomToTargs);
+            if (strStartsWith(vd.vname, "$eff$mk$") || strStartsWith(vd.vname, "$eff$mk_l2$") || strStartsWith(vd.vname, "$eff$mk_l3$")) {
+                let effAtom = schemeBody(tm.tscm);
+                match typeHeadName(effAtom) {
+                    Some(eid) if (mapContains(effReg, eid)) -> {
+                        let targs = extractTypeArgs(effAtom);
+                        let k = effAtomKey(eid, targs);
+                        mapInsert(atomToEffId, k, eid);
+                        mapInsert(atomToTargs, k, targs)
+                    },
+                    _ -> (),
+                }
+            }
+        },
+        TmLet(vd, _, _) -> collectAllAtomKeysInType(schemeBody(vd.vscm), effReg, atomToEffId, atomToTargs),
+        TmMakeCls(vd, _, _) -> collectAllAtomKeysInType(schemeBody(vd.vscm), effReg, atomToEffId, atomToTargs),
+        TmMakeData(_, _, _, ftys, targs) -> {
+            forEach(ftys, t -> collectAllAtomKeysInType(t, effReg, atomToEffId, atomToTargs));
+            forEach(targs, t -> collectAllAtomKeysInType(t, effReg, atomToEffId, atomToTargs))
+        },
+        _ -> (),
+    };
+    eachChild(tm, c -> collectAllAtomKeysInTerm(c, effReg, atomToEffId, atomToTargs))
+}
+
+def collectMatchingAtomKeysInType(ty: Type, targetSet: Map String Bool, out: Map String Bool): Void = match ty {
+    TyArr(_, eff, ps, r) -> {
+        if (!isEffEmptyType(eff)) {
+            let (entries, _) = unrollEffRowCore(eff);
+            forEach(entries, entry -> {
+                let (eid, targs) = entry;
+                let k = effAtomKey(eid, targs);
+                if (mapContains(targetSet, k)) mapInsert(out, k, true);
+                forEach(targs, ta -> collectMatchingAtomKeysInType(ta, targetSet, out))
+            })
+        };
+        forEach(ps, p -> collectMatchingAtomKeysInType(p, targetSet, out));
+        collectMatchingAtomKeysInType(r, targetSet, out)
+    },
+    TyComp(TyComp(TyComp(TyCon("Resume"), a), r), eff) -> {
+        collectMatchingAtomKeysInType(a, targetSet, out);
+        collectMatchingAtomKeysInType(r, targetSet, out);
+        if (!isEffEmptyType(eff)) {
+            let (entries, _) = unrollEffRowCore(eff);
+            forEach(entries, entry -> {
+                let (eid, targs) = entry;
+                let k = effAtomKey(eid, targs);
+                if (mapContains(targetSet, k)) mapInsert(out, k, true);
+                forEach(targs, ta -> collectMatchingAtomKeysInType(ta, targetSet, out))
+            })
+        }
+    },
+    TyTuple(es) -> forEach(es, e -> collectMatchingAtomKeysInType(e, targetSet, out)),
+    TyComp(b, a) -> {
+        collectMatchingAtomKeysInType(b, targetSet, out);
+        collectMatchingAtomKeysInType(a, targetSet, out)
+    },
+    _ -> (),
+}
+
+// Check if `effId` appears in any of its own op param/ret types (e.g. `Conc.spawn`).
+def effectIsSelfReferential(ei: EffectInfo): Bool = {
+    let mentionsEff = cell false;
+    let rec = (ty: Type) -> match ty {
+        TyCon(n) if (n == ei.eiName) -> mentionsEff <- true,
+        TyArr(_, ef, ps, r) -> {
+            if (!isEffEmptyType(ef)) {
+                let (entries, _) = unrollEffRowCore(ef);
+                forEach(entries, entry -> {
+                    let (eid, targs) = entry;
+                    if (eid == ei.eiName) mentionsEff <- true;
+                    forEach(targs, rec)
+                })
+            };
+            forEach(ps, rec);
+            rec(r)
+        },
+        TyTuple(es) -> forEach(es, rec),
+        TyComp(b, a) -> { rec(b); rec(a) },
+        _ -> (),
+    };
+    forEach(ei.eiOps, (op: EffectOpInfo) -> {
+        forEach(op.eoiParamTys, rec);
+        rec(op.eoiRetTy)
+    });
+    @mentionsEff
+}
+
+// Collect any `effId` mentioned inside OTHER effects' `EffectInfo` op signatures.
+def collectCrossEffectReferencedEffIds(effReg: Map String EffectInfo, out: Map String Bool): Void =
+    forEach(vecToList(mapKeys(effReg)), ownerId ->
+        forEach(mapGet(effReg, ownerId), (ei: EffectInfo) -> {
+            let rec = (ty: Type) -> match ty {
+                TyArr(_, ef, ps, r) -> {
+                    if (!isEffEmptyType(ef)) {
+                        let (entries, _) = unrollEffRowCore(ef);
+                        forEach(entries, entry -> {
+                            let (eid, targs) = entry;
+                            if (eid != ownerId && mapContains(effReg, eid)) mapInsert(out, eid, true);
+                            forEach(targs, rec)
+                        })
+                    };
+                    forEach(ps, rec);
+                    rec(r)
+                },
+                TyComp(TyComp(TyComp(TyCon("Resume"), a), r), ef) -> {
+                    rec(a);
+                    rec(r);
+                    if (!isEffEmptyType(ef)) {
+                        let (entries, _) = unrollEffRowCore(ef);
+                        forEach(entries, entry -> {
+                            let (eid, targs) = entry;
+                            if (eid != ownerId && mapContains(effReg, eid)) mapInsert(out, eid, true);
+                            forEach(targs, rec)
+                        })
+                    }
+                },
+                TyTuple(es) -> forEach(es, rec),
+                TyComp(b, a) -> { rec(b); rec(a) },
+                _ -> (),
+            };
+            forEach(ei.eiOps, (op: EffectOpInfo) -> {
+                forEach(op.eoiParamTys, rec);
+                rec(op.eoiRetTy)
+            })
+        })
+    )
+
+// ============================================================================
+// Type & Scheme Rewriting with Layer-Qualified Effect IDs
+// ============================================================================
+
+def rewriteEffAtomWithMap(effAtom: Type, keyToEffId: Map String String): Type =
+    match typeHeadName(effAtom) {
+        Some(eid) -> {
+            let origTargs = extractTypeArgs(effAtom);
+            let k = effAtomKey(eid, origTargs);
+            let newEid = unwrapOr(mapGet(keyToEffId, k), eid);
+            let newTargs = listMap(origTargs, ta -> rewriteTypeWithMap(ta, keyToEffId));
+            mkEffAtomType(newEid, newTargs)
+        },
+        None -> effAtom,
+    }
+
+def rewriteEffRowWithMap(effRow: Type, keyToEffId: Map String String): Type =
+    if (isEffEmptyType(effRow)) effRow
+    else {
+        let (entries, tailOpt) = unrollEffRowCore(effRow);
+        let nEntries = listMap(entries, entry -> {
+            let (eid, origTargs) = entry;
+            let k = effAtomKey(eid, origTargs);
+            let newEid = unwrapOr(mapGet(keyToEffId, k), eid);
+            let newTargs = listMap(origTargs, ta -> rewriteTypeWithMap(ta, keyToEffId));
+            (newEid, newTargs)
+        });
+        mkCanonicalEffRowCore(nEntries, tailOpt)
+    }
+
+def rewriteTypeWithMap(ty: Type, keyToEffId: Map String String): Type =
+    if (mapLen(keyToEffId) == 0) ty
+    else match ty {
+        TyArr(m, eff, ps, r) -> TyArr(
+            m,
+            rewriteEffRowWithMap(eff, keyToEffId),
+            listMap(ps, p -> rewriteTypeWithMap(p, keyToEffId)),
+            rewriteTypeWithMap(r, keyToEffId)
+        ),
+        TyComp(TyComp(TyComp(TyCon("Resume"), a), r), eff) ->
+            TyComp(
+                TyComp(
+                    TyComp(TyCon("Resume"), rewriteTypeWithMap(a, keyToEffId)),
+                    rewriteTypeWithMap(r, keyToEffId)
+                ),
+                rewriteEffRowWithMap(eff, keyToEffId)
+            ),
+        TyTuple(es) -> TyTuple(listMap(es, e -> rewriteTypeWithMap(e, keyToEffId))),
+        TyComp(b, a) -> TyComp(rewriteTypeWithMap(b, keyToEffId), rewriteTypeWithMap(a, keyToEffId)),
+        _ -> ty,
+    }
+
+def rewriteSchemeWithMap(scm: Scheme, keyToEffId: Map String String): Scheme =
+    if (mapLen(keyToEffId) == 0) scm
+    else match scm {
+        ScmMono(t) -> ScmMono(rewriteTypeWithMap(t, keyToEffId)),
+        ScmPoly(vs, t) -> ScmPoly(vs, rewriteTypeWithMap(t, keyToEffId)),
+        ScmPolyConstrained(vs, cs, t) -> ScmPolyConstrained(vs, cs, rewriteTypeWithMap(t, keyToEffId)),
+        ScmSlot -> ScmSlot,
+    }
+
+def rewriteSelfEffIdInType(ty: Type, origEffId: String, newEffId: String): Type =
+    if (origEffId == newEffId) ty
+    else match ty {
+        TyArr(m, eff, ps, r) -> {
+            let nEff =
+                if (isEffEmptyType(eff)) eff
+                else {
+                    let (entries, tailOpt) = unrollEffRowCore(eff);
+                    let nEntries = listMap(entries, entry -> {
+                        let (eid, targs) = entry;
+                        let nEid = if (eid == origEffId) newEffId else eid;
+                        (nEid, listMap(targs, ta -> rewriteSelfEffIdInType(ta, origEffId, newEffId)))
+                    });
+                    mkCanonicalEffRowCore(nEntries, tailOpt)
+                };
+            TyArr(
+                m, nEff,
+                listMap(ps, p -> rewriteSelfEffIdInType(p, origEffId, newEffId)),
+                rewriteSelfEffIdInType(r, origEffId, newEffId)
+            )
+        },
+        TyComp(TyComp(TyComp(TyCon("Resume"), a), r), eff) -> {
+            let nEff =
+                if (isEffEmptyType(eff)) eff
+                else {
+                    let (entries, tailOpt) = unrollEffRowCore(eff);
+                    let nEntries = listMap(entries, entry -> {
+                        let (eid, targs) = entry;
+                        let nEid = if (eid == origEffId) newEffId else eid;
+                        (nEid, listMap(targs, ta -> rewriteSelfEffIdInType(ta, origEffId, newEffId)))
+                    });
+                    mkCanonicalEffRowCore(nEntries, tailOpt)
+                };
+            TyComp(
+                TyComp(
+                    TyComp(TyCon("Resume"), rewriteSelfEffIdInType(a, origEffId, newEffId)),
+                    rewriteSelfEffIdInType(r, origEffId, newEffId)
+                ),
+                nEff
+            )
+        },
+        TyTuple(es) -> TyTuple(listMap(es, e -> rewriteSelfEffIdInType(e, origEffId, newEffId))),
+        TyComp(b, a) -> TyComp(rewriteSelfEffIdInType(b, origEffId, newEffId), rewriteSelfEffIdInType(a, origEffId, newEffId)),
+        _ -> ty,
+    }
+
+def ensureQualifiedEffectInfo(
+    effReg: Map String EffectInfo,
+    origEffId: String,
+    newEffId: String
+): Void =
+    if (origEffId != newEffId && !mapContains(effReg, newEffId)) {
+        forEach(mapGet(effReg, origEffId), (origEi: EffectInfo) -> {
+            let nOps = listMap(origEi.eiOps, (op: EffectOpInfo) -> EffectOpInfo {
+                eoiName: op.eoiName,
+                eoiFullName: newEffId + "." + op.eoiName,
+                eoiParamTys: listMap(op.eoiParamTys, pt -> rewriteSelfEffIdInType(pt, origEffId, newEffId)),
+                eoiRetTy: rewriteSelfEffIdInType(op.eoiRetTy, origEffId, newEffId),
+                eoiPos: op.eoiPos,
+            });
+            mapInsert(effReg, newEffId, EffectInfo {
+                eiName: newEffId,
+                eiTypeParams: origEi.eiTypeParams,
+                eiOps: nOps,
+                eiPos: origEi.eiPos,
+            })
+        })
+    }
+
+// ============================================================================
+// Step 4: Intra-Function Union-Find Constraints & Demand-Driven Specialization
+// ============================================================================
+
+data LayerUf {
+    LayerUf {
+        ufParent: Vec Int,
+        ufFloor: Vec Int,
+        ufDepsRev: Cell (List (Int, Int)),
+    },
+}
+
+def ufNew(): LayerUf = LayerUf {
+    ufParent: vecNew(),
+    ufFloor: vecNew(),
+    ufDepsRev: cell Nil,
+}
+
+def ufFresh(uf: LayerUf, initFloor: Int): Int = {
+    let id = vecLen(uf.ufParent);
+    vecPush(uf.ufParent, id);
+    vecPush(uf.ufFloor, initFloor);
+    id
+}
+
+def ufFind(uf: LayerUf, x: Int): Int = {
+    let cur = cell x;
+    while (unwrapOr(vecGet(uf.ufParent, @cur), @cur) != @cur) {
+        let p = unwrapOr(vecGet(uf.ufParent, @cur), @cur);
+        let gp = unwrapOr(vecGet(uf.ufParent, p), p);
+        vecSet(uf.ufParent, @cur, gp);
+        cur <- p
+    };
+    @cur
+}
+
+def ufRaiseFloor(uf: LayerUf, x: Int, fl: Int): Void = {
+    let r = ufFind(uf, x);
+    let cur = unwrapOr(vecGet(uf.ufFloor, r), 0);
+    if (fl > cur) vecSet(uf.ufFloor, r, fl)
+}
+
+def ufUnion(uf: LayerUf, a: Int, b: Int): Int = {
+    let ra = ufFind(uf, a);
+    let rb = ufFind(uf, b);
+    if (ra == rb) ra
+    else {
+        let fl = layerMax(unwrapOr(vecGet(uf.ufFloor, ra), 0), unwrapOr(vecGet(uf.ufFloor, rb), 0));
+        vecSet(uf.ufParent, rb, ra);
+        vecSet(uf.ufFloor, ra, fl);
+        ra
+    }
+}
+
+def ufAddDep(uf: LayerUf, src: Int, dst: Int): Void =
+    uf.ufDepsRev <- Cons((src, dst), @uf.ufDepsRev)
+
+def ufSolve(uf: LayerUf): Void = {
+    let deps = @uf.ufDepsRev;
+    let changed = cell true;
+    while (@changed) {
+        changed <- false;
+        forEach(deps, pair -> {
+            let (s, d) = pair;
+            let rs = ufFind(uf, s);
+            let rd = ufFind(uf, d);
+            let fs = unwrapOr(vecGet(uf.ufFloor, rs), 0);
+            let fd = unwrapOr(vecGet(uf.ufFloor, rd), 0);
+            if (fs > fd) {
+                vecSet(uf.ufFloor, rd, fs);
+                changed <- true
+            }
+        })
+    }
+}
+
+def ufGetLayer(uf: LayerUf, x: Int): Int =
+    unwrapOr(vecGet(uf.ufFloor, ufFind(uf, x)), 0)
+
+data SpecCtx {
+    SpecCtx {
+        scFns: Map String FunDef,
+        scExternNames: Map String Bool,
+        scAdtReg: Map String AdtInfo,
+        scOrigEffReg: Map String EffectInfo,
+        scOrigOpInfo: Map String (String, String),
+        scAbortClsSet: Map String Bool,
+        scUseCps: Bool,
+        scSpecMultiSet: Map String Bool,
+        scAtomToEffId: Map String String,
+        scAtomMax: Map String Int,
+        scSelfRefEffs: Map String Bool,
+        scMonoKeyToEffId: Map String String,
+        scFnSigEffs: Map String (List String),
+        scFnFloors: Map String (Map String Int),
+        scFnKeyDeps: Map String (List (String, String)),
+    },
+}
+
+data FnConstraintRun {
+    FnConstraintRun {
+        fcrUf: LayerUf,
+        fcrRootNodes: Map String Int,
+        fcrTermNodes: Map Int (Map String Int),
+        fcrLetNodes: Map Int (Map String Int),
+        fcrClsNodes: Map Int (Map String Int),
+        fcrCallNodes: Map Int (Map String Int),
+        fcrHandlerNodes: Map Int (Map String Int),
+    },
+}
+
+def mergeNodeMaps(uf: LayerUf, dst: Map String Int, src: Map String Int): Void =
+    forEach(sortUniqueStrings(vecToList(mapKeys(src))), k ->
+        forEach(mapGet(src, k), sn ->
+            match mapGet(dst, k) {
+                Some(dn) -> { let _ = ufUnion(uf, dn, sn); () },
+                None -> mapInsert(dst, k, sn),
+            }
+        )
+    )
+
+def allocNodesForType(uf: LayerUf, ty: Type, specMultiSet: Map String Bool): Map String Int = {
+    let keys: Map String Bool = mapNew();
+    collectMatchingAtomKeysInType(ty, specMultiSet, keys);
+    let out: Map String Int = mapNew();
+    forEach(sortUniqueStrings(vecToList(mapKeys(keys))), k ->
+        mapInsert(out, k, ufFresh(uf, effLayerL1()))
+    );
+    out
+}
+
+def collectPatVarNames(pat: Pattern, outRev: Cell (List String)): Void = match pat {
+    PatVar(nm, _) -> outRev <- Cons(nm, @outRev),
+    PatTuple(ps) -> forEach(ps, p -> collectPatVarNames(p, outRev)),
+    PatCtor(_, ps) -> forEach(ps, p -> collectPatVarNames(p, outRev)),
+    PatStruct(_, fs) -> forEach(fs, entry -> { let (_, p, _, _) = entry; collectPatVarNames(p, outRev) }),
+    _ -> (),
+}
+
+def fnFloorFor(sc: SpecCtx, fnm: String, k: String): Int =
+    match mapGet(sc.scFnFloors, fnm) {
+        Some(fm) -> unwrapOr(mapGet(fm, k), effLayerL1()),
+        None -> effLayerL1(),
+    }
+
+def gatherTermConstraints(
+    sc: SpecCtx,
+    uf: LayerUf,
+    rootNodes: Map String Int,
+    termNodesMap: Map Int (Map String Int),
+    letNodesMap: Map Int (Map String Int),
+    clsNodesMap: Map Int (Map String Int),
+    callNodesMap: Map Int (Map String Int),
+    handlerNodesMap: Map Int (Map String Int),
+    nextTid: Cell Int,
+    tm: TaggedTerm,
+    varEnv: List (String, Map String Int)
+): Map String Int = {
+    let tid = @nextTid;
+    nextTid <- tid + 1;
+    let resNodes = allocNodesForType(uf, schemeBody(tm.tscm), sc.scSpecMultiSet);
+    let recG = (c: TaggedTerm, env: List (String, Map String Int)) ->
+        gatherTermConstraints(sc, uf, rootNodes, termNodesMap, letNodesMap, clsNodesMap, callNodesMap, handlerNodesMap, nextTid, c, env);
+    let getRoot = (k: String) -> match mapGet(rootNodes, k) {
+        Some(rn) -> rn,
+        None -> {
+            let rn = ufFresh(uf, effLayerL1());
+            mapInsert(rootNodes, k, rn);
+            rn
+        },
+    };
+    let bindClsRef = (clsEntry: String, clsFvs: List String, vdOpt: Option VarDecl) -> {
+        let sigKeys = unwrapOr(mapGet(sc.scFnSigEffs, clsEntry), Nil);
+        let cNodes: Map String Int = mapNew();
+        forEach(sigKeys, k -> {
+            let cn = ufFresh(uf, fnFloorFor(sc, clsEntry, k));
+            mapInsert(cNodes, k, cn)
+        });
+        forEach(unwrapOr(mapGet(sc.scFnKeyDeps, clsEntry), Nil), dep -> {
+            let (sk, dk) = dep;
+            match (mapGet(cNodes, sk), mapGet(cNodes, dk)) {
+                (Some(sn), Some(dn)) -> ufAddDep(uf, sn, dn),
+                _ -> (),
+            }
+        });
+        forEach(clsFvs, fv ->
+            forEach(assocLookup(varEnv, fv), fvNodes -> mergeNodeMaps(uf, cNodes, fvNodes))
+        );
+        forEach(vdOpt, (vd: VarDecl) -> {
+            let vdNodes = allocNodesForType(uf, schemeBody(vd.vscm), sc.scSpecMultiSet);
+            mergeNodeMaps(uf, cNodes, vdNodes)
+        });
+        mapInsert(clsNodesMap, tid, cNodes);
+        cNodes
+    };
+
+    match tm.tnode {
+        TmLit(_) -> (),
+        TmVar(nm) -> match assocLookup(varEnv, nm) {
+            Some(vNodes) -> mergeNodeMaps(uf, resNodes, vNodes),
+            None ->
+                if (mapContains(sc.scFns, nm)) {
+                    let cNodes = bindClsRef(nm, Nil, None);
+                    mergeNodeMaps(uf, resNodes, cNodes)
+                },
+        },
+        TmGlobalVar(nm) ->
+            if (mapContains(sc.scFns, nm)) {
+                let cNodes = bindClsRef(nm, Nil, None);
+                mergeNodeMaps(uf, resNodes, cNodes)
+            },
+        TmTuple(es) ->
+            forEach(es, e -> {
+                let eNodes = recG(e, varEnv);
+                mergeNodeMaps(uf, resNodes, eNodes)
+            }),
+        TmBlock(es) -> {
+            let lastNodes: Cell (Map String Int) = cell mapNew();
+            forEach(es, e -> lastNodes <- recG(e, varEnv));
+            mergeNodeMaps(uf, resNodes, @lastNodes)
+        },
+        TmMakeCls(vd, cls, body) -> {
+            let cNodes = bindClsRef(cls.clsEntry, cls.clsFvs, Some(vd));
+            let bNodes = recG(body, Cons((vd.vname, cNodes), varEnv));
+            mergeNodeMaps(uf, resNodes, bNodes)
+        },
+        TmLet(vd, val, body) -> {
+            let vNodes = recG(val, varEnv);
+            let bindNodes = allocNodesForType(uf, schemeBody(vd.vscm), sc.scSpecMultiSet);
+            mergeNodeMaps(uf, bindNodes, vNodes);
+            mapInsert(letNodesMap, tid, bindNodes);
+            let bNodes = recG(body, Cons((vd.vname, bindNodes), varEnv));
+            mergeNodeMaps(uf, resNodes, bNodes)
+        },
+        TmIf(c, t, e) -> {
+            let _ = recG(c, varEnv);
+            let tNodes = recG(t, varEnv);
+            let eNodes = recG(e, varEnv);
+            mergeNodeMaps(uf, resNodes, tNodes);
+            mergeNodeMaps(uf, resNodes, eNodes)
+        },
+        TmWhile(c, b) -> {
+            let _ = recG(c, varEnv);
+            let _ = recG(b, varEnv);
+            ()
+        },
+        TmBin(_, l, r) -> {
+            let _ = recG(l, varEnv);
+            let _ = recG(r, varEnv);
+            ()
+        },
+        TmUn(_, a) -> {
+            let _ = recG(a, varEnv);
+            ()
+        },
+        TmGetTag(s) -> {
+            let _ = recG(s, varEnv);
+            ()
+        },
+        TmMatch(s, arms) -> {
+            let sNodes = recG(s, varEnv);
+            forEach(arms, (a: CoreArm) -> {
+                let pvsRev: Cell (List String) = cell Nil;
+                collectPatVarNames(a.caPat, pvsRev);
+                let armEnv = cell varEnv;
+                forEach(@pvsRev, pv -> armEnv <- Cons((pv, sNodes), @armEnv));
+                forEach(a.caGuard, g -> { let _ = recG(g, @armEnv); () });
+                let bNodes = recG(a.caBody, @armEnv);
+                mergeNodeMaps(uf, resNodes, bNodes)
+            })
+        },
+        TmMakeData(_, _, fs, _, _) ->
+            forEach(fs, f -> {
+                let fNodes = recG(f, varEnv);
+                mergeNodeMaps(uf, resNodes, fNodes)
+            }),
+        TmApplyCls(callee, args) -> {
+            let cNodes = recG(callee, varEnv);
+            let callSite: Map String Int = mapNew();
+            mergeNodeMaps(uf, callSite, cNodes);
+            match schemeBody(callee.tscm) {
+                TyArr(_, ef, _, _) -> {
+                    let (entries, _) = unrollEffRowCore(ef);
+                    forEach(entries, entry -> {
+                        let (eid, targs) = entry;
+                        let k = effAtomKey(eid, targs);
+                        if (mapContains(sc.scSpecMultiSet, k)) {
+                            let rn = getRoot(k);
+                            match mapGet(callSite, k) {
+                                Some(cn) -> { let _ = ufUnion(uf, cn, rn); () },
+                                None -> mapInsert(callSite, k, rn),
+                            }
+                        }
+                    })
+                },
+                _ -> (),
+            };
+            forEach(args, a -> {
+                let aNodes = recG(a, varEnv);
+                mergeNodeMaps(uf, callSite, aNodes)
+            });
+            mergeNodeMaps(uf, resNodes, callSite)
+        },
+        TmApplyDir(vd, args) ->
+            if (vd.vname == "$eff$handle" || vd.vname == "$eff$handle_l2_run" || vd.vname == "$eff$handle_l3") {
+                let (preArgs, scrutOpt, valOpt, evMks) =
+                    if (vd.vname == "$eff$handle_l2_run") match args {
+                        Cons(p, Cons(sl, Cons(scTm, rest))) -> ([p, sl], Some(scTm), None, rest),
+                        _ -> (args, None, None, Nil),
+                    } else if (vd.vname == "$eff$handle_l3") match args {
+                        Cons(scTm, Cons(vhTm, rest)) -> (Nil, Some(scTm), Some(vhTm), rest),
+                        _ -> (args, None, None, Nil),
+                    } else match args {
+                        Cons(scTm, rest) -> (Nil, Some(scTm), None, rest),
+                        _ -> (args, None, None, Nil),
+                    };
+                forEach(preArgs, pa -> { let _ = recG(pa, varEnv); () });
+                let hNodes: Map String Int = mapNew();
+                let handledSet: Map String Bool = mapNew();
+                let evSiteInfosRev: Cell (List (TaggedTerm, Option HandlerEvSite)) = cell Nil;
+                forEach(evMks, (evMk: TaggedTerm) -> {
+                    let sOpt = extractEvMkSiteInfo(evMk, sc.scUseCps, sc.scAdtReg, sc.scAbortClsSet);
+                    forEach(sOpt, s -> {
+                        mapInsert(handledSet, s.hesAtomKey, true);
+                        if (mapContains(sc.scSpecMultiSet, s.hesAtomKey)) {
+                            let hn = ufFresh(uf, s.hesBaseLayer);
+                            mapInsert(hNodes, s.hesAtomKey, hn);
+                            forEach(s.hesOuterDepKeys, ok ->
+                                if (mapContains(sc.scSpecMultiSet, ok)) {
+                                    ufAddDep(uf, getRoot(ok), hn)
+                                } else {
+                                    ufRaiseFloor(uf, hn, unwrapOr(mapGet(sc.scAtomMax, ok), effLayerL1()))
+                                }
+                            )
+                        }
+                    });
+                    evSiteInfosRev <- Cons((evMk, sOpt), @evSiteInfosRev)
+                });
+                mapInsert(handlerNodesMap, tid, hNodes);
+
+                // Process scrutThunk: handled keys bind to `hNodes`, outer keys bind to `rootNodes`
+                forEach(scrutOpt, (scTm: TaggedTerm) -> {
+                    let scNodes = recG(scTm, varEnv);
+                    forEach(sortUniqueStrings(vecToList(mapKeys(scNodes))), k ->
+                        forEach(mapGet(scNodes, k), sn ->
+                            match mapGet(hNodes, k) {
+                                Some(hn) -> { let _ = ufUnion(uf, hn, sn); () },
+                                None ->
+                                    if (mapContains(sc.scSpecMultiSet, k)) {
+                                        let _ = ufUnion(uf, getRoot(k), sn);
+                                        ()
+                                    },
+                            }
+                        )
+                    );
+                    forEach(sortUniqueStrings(vecToList(mapKeys(resNodes))), k ->
+                        if (!mapContains(handledSet, k)) {
+                            forEach(mapGet(resNodes, k), rn ->
+                                forEach(mapGet(scNodes, k), sn -> { let _ = ufUnion(uf, rn, sn); () })
+                            )
+                        }
+                    )
+                });
+
+                // Process valHandler (runs in outerEff)
+                forEach(valOpt, (vhTm: TaggedTerm) -> {
+                    let vhNodes = recG(vhTm, varEnv);
+                    forEach(sortUniqueStrings(vecToList(mapKeys(vhNodes))), k ->
+                        forEach(mapGet(vhNodes, k), vn ->
+                            if (mapContains(sc.scSpecMultiSet, k)) {
+                                let _ = ufUnion(uf, getRoot(k), vn);
+                                ()
+                            }
+                        )
+                    );
+                    mergeNodeMaps(uf, resNodes, vhNodes)
+                });
+
+                // Process each evMk & its op closures
+                forEach(listRev(@evSiteInfosRev), pair -> {
+                    let (evMk, sOpt) = pair;
+                    let evMkNodes = recG(evMk, varEnv);
+                    match sOpt {
+                        Some(s) -> {
+                            let isSelfRef = mapContains(sc.scSelfRefEffs, s.hesEffId);
+                            let opUsesOuterSame = any(s.hesOuterDepKeys, dk -> dk == s.hesAtomKey);
+                            forEach(sortUniqueStrings(vecToList(mapKeys(evMkNodes))), k ->
+                                forEach(mapGet(evMkNodes, k), en ->
+                                    if (k == s.hesAtomKey) {
+                                        match mapGet(hNodes, k) {
+                                            Some(hn) ->
+                                                if (isSelfRef && !opUsesOuterSame) {
+                                                    let _ = ufUnion(uf, hn, en);
+                                                    ()
+                                                } else if (isSelfRef && opUsesOuterSame) {
+                                                    let _ = ufUnion(uf, hn, en);
+                                                    let _ = ufUnion(uf, hn, getRoot(k));
+                                                    ()
+                                                } else {
+                                                    let _ = ufUnion(uf, getRoot(k), en);
+                                                    ()
+                                                },
+                                            None -> (),
+                                        }
+                                    } else if (mapContains(sc.scSpecMultiSet, k)) {
+                                        let _ = ufUnion(uf, getRoot(k), en);
+                                        ()
+                                    }
+                                )
+                            )
+                        },
+                        None -> (),
+                    }
+                })
+            } else if (strStartsWith(vd.vname, "$eff$mk$") || strStartsWith(vd.vname, "$eff$mk_l2$") || strStartsWith(vd.vname, "$eff$mk_l3$")) {
+                forEach(args, a -> {
+                    let aNodes = recG(a, varEnv);
+                    mergeNodeMaps(uf, resNodes, aNodes)
+                })
+            } else if (vd.vname == "$eff$l3_op_l1" || vd.vname == "$eff$l3_op_suspend") {
+                forEach(args, a -> {
+                    let aNodes = recG(a, varEnv);
+                    mergeNodeMaps(uf, resNodes, aNodes)
+                })
+            } else if (mapContains(sc.scOrigOpInfo, vd.vname)) {
+                let opKeys: Map String Bool = mapNew();
+                match schemeBody(vd.vscm) {
+                    TyArr(_, ef, _, _) -> {
+                        let (entries, _) = unrollEffRowCore(ef);
+                        forEach(entries, entry -> {
+                            let (eid, targs) = entry;
+                            let k = effAtomKey(eid, targs);
+                            if (mapContains(sc.scSpecMultiSet, k)) mapInsert(opKeys, k, true)
+                        })
+                    },
+                    _ -> (),
+                };
+                let opKeyList = sortUniqueStrings(vecToList(mapKeys(opKeys)));
+                forEach(args, a -> {
+                    let aNodes = recG(a, varEnv);
+                    forEach(opKeyList, k ->
+                        forEach(mapGet(aNodes, k), an -> { let _ = ufUnion(uf, getRoot(k), an); () })
+                    );
+                    mergeNodeMaps(uf, resNodes, aNodes)
+                })
+            } else if (vd.vname == "$eff$resume"
+                || vd.vname == "$eff$discontinue"
+                || vd.vname == "$eff$try_discontinue"
+                || ((vd.vname == "resume" || vd.vname == "discontinue" || vd.vname == "tryDiscontinue")
+                    && !mapContains(sc.scFns, vd.vname) && !mapContains(sc.scExternNames, vd.vname))) {
+                let kEffKeys: Map String Bool = mapNew();
+                match args {
+                    Cons(kArg, _) -> match schemeBody(kArg.tscm) {
+                        TyComp(TyComp(TyComp(TyCon("Resume"), _), _), ef) -> {
+                            let (entries, _) = unrollEffRowCore(ef);
+                            forEach(entries, entry -> {
+                                let (eid, targs) = entry;
+                                let k = effAtomKey(eid, targs);
+                                if (mapContains(sc.scSpecMultiSet, k)) mapInsert(kEffKeys, k, true)
+                            })
+                        },
+                        _ -> (),
+                    },
+                    _ -> (),
+                };
+                forEach(args, a -> {
+                    let aNodes = recG(a, varEnv);
+                    forEach(sortUniqueStrings(vecToList(mapKeys(kEffKeys))), k ->
+                        forEach(mapGet(aNodes, k), an -> { let _ = ufUnion(uf, getRoot(k), an); () })
+                    );
+                    mergeNodeMaps(uf, resNodes, aNodes)
+                })
+            } else match mapGet(sc.scFns, vd.vname) {
+                Some(calleeFd) -> {
+                    let sigKeys = unwrapOr(mapGet(sc.scFnSigEffs, vd.vname), Nil);
+                    let cNodes: Map String Int = mapNew();
+                    forEach(sigKeys, k -> mapInsert(cNodes, k, ufFresh(uf, fnFloorFor(sc, vd.vname, k))));
+                    forEach(unwrapOr(mapGet(sc.scFnKeyDeps, vd.vname), Nil), dep -> {
+                        let (sk, dk) = dep;
+                        match (mapGet(cNodes, sk), mapGet(cNodes, dk)) {
+                            (Some(sn), Some(dn)) -> ufAddDep(uf, sn, dn),
+                            _ -> (),
+                        }
+                    });
+                    match schemeBody(calleeFd.fnScm) {
+                        TyArr(_, ef, _, _) -> {
+                            let (entries, _) = unrollEffRowCore(ef);
+                            forEach(entries, entry -> {
+                                let (eid, targs) = entry;
+                                let k = effAtomKey(eid, targs);
+                                if (mapContains(sc.scSpecMultiSet, k)) {
+                                    let rn = getRoot(k);
+                                    match mapGet(cNodes, k) {
+                                        Some(cn) -> { let _ = ufUnion(uf, cn, rn); () },
+                                        None -> mapInsert(cNodes, k, rn),
+                                    }
+                                }
+                            })
+                        },
+                        _ -> (),
+                    };
+                    forEach(args, a -> {
+                        let aNodes = recG(a, varEnv);
+                        mergeNodeMaps(uf, cNodes, aNodes)
+                    });
+                    mapInsert(callNodesMap, tid, cNodes);
+                    mergeNodeMaps(uf, resNodes, cNodes)
+                },
+                None -> {
+                    let bNodes: Map String Int = mapNew();
+                    mergeNodeMaps(uf, bNodes, resNodes);
+                    forEach(args, a -> {
+                        let aNodes = recG(a, varEnv);
+                        mergeNodeMaps(uf, bNodes, aNodes)
+                    });
+                    mergeNodeMaps(uf, resNodes, bNodes)
+                },
+            },
+    };
+    mapInsert(termNodesMap, tid, resNodes);
+    resNodes
+}
+
+def runFnConstraints(
+    sc: SpecCtx,
+    fd: FunDef,
+    pinnedEnvOpt: Option (Map String Int)
+): FnConstraintRun = {
+    let uf = ufNew();
+    let rootNodes: Map String Int = mapNew();
+    let sigKeys = unwrapOr(mapGet(sc.scFnSigEffs, fd.fnName), Nil);
+    forEach(sigKeys, k -> {
+        let baseFl = fnFloorFor(sc, fd.fnName, k);
+        let fl = match pinnedEnvOpt {
+            Some(pe) -> layerMax(baseFl, unwrapOr(mapGet(pe, k), effLayerL1())),
+            None -> baseFl,
+        };
+        mapInsert(rootNodes, k, ufFresh(uf, fl))
+    });
+    let varEnvRev: Cell (List (String, Map String Int)) = cell Nil;
+    let bindBoundaryVar = (vd: VarDecl) -> {
+        let vKeys: Map String Bool = mapNew();
+        collectMatchingAtomKeysInType(schemeBody(vd.vscm), sc.scSpecMultiSet, vKeys);
+        let vm: Map String Int = mapNew();
+        forEach(sortUniqueStrings(vecToList(mapKeys(vKeys))), k ->
+            forEach(mapGet(rootNodes, k), rn -> mapInsert(vm, k, rn))
+        );
+        varEnvRev <- Cons((vd.vname, vm), @varEnvRev)
+    };
+    forEach(fd.fnParams, bindBoundaryVar);
+    forEach(fd.fnFvs, bindBoundaryVar);
+
+    let termNodesMap: Map Int (Map String Int) = mapNew();
+    let letNodesMap: Map Int (Map String Int) = mapNew();
+    let clsNodesMap: Map Int (Map String Int) = mapNew();
+    let callNodesMap: Map Int (Map String Int) = mapNew();
+    let handlerNodesMap: Map Int (Map String Int) = mapNew();
+    let nextTid = cell 0;
+    let bodyNodes = gatherTermConstraints(
+        sc, uf, rootNodes, termNodesMap, letNodesMap, clsNodesMap, callNodesMap, handlerNodesMap,
+        nextTid, fd.fnBody, listRev(@varEnvRev)
+    );
+    forEach(sortUniqueStrings(vecToList(mapKeys(bodyNodes))), k ->
+        forEach(mapGet(rootNodes, k), rn ->
+            forEach(mapGet(bodyNodes, k), bn -> { let _ = ufUnion(uf, rn, bn); () })
+        )
+    );
+    ufSolve(uf);
+    FnConstraintRun {
+        fcrUf: uf,
+        fcrRootNodes: rootNodes,
+        fcrTermNodes: termNodesMap,
+        fcrLetNodes: letNodesMap,
+        fcrClsNodes: clsNodesMap,
+        fcrCallNodes: callNodesMap,
+        fcrHandlerNodes: handlerNodesMap,
+    }
+}
+
+def computeFnFloorsAndDeps(sc: SpecCtx, fnNames: List String): Void = {
+    let changed = cell true;
+    while (@changed) {
+        changed <- false;
+        forEach(fnNames, fnm ->
+            forEach(mapGet(sc.scFns, fnm), (fd: FunDef) -> {
+                let sigKeys = unwrapOr(mapGet(sc.scFnSigEffs, fnm), Nil);
+                if (match sigKeys { Nil -> false, _ -> true }) {
+                    let run = runFnConstraints(sc, fd, None);
+                    let curFloors = match mapGet(sc.scFnFloors, fnm) {
+                        Some(m) -> m,
+                        None -> {
+                            let m: Map String Int = mapNew();
+                            mapInsert(sc.scFnFloors, fnm, m);
+                            m
+                        },
+                    };
+                    forEach(sigKeys, k ->
+                        forEach(mapGet(run.fcrRootNodes, k), rn -> {
+                            let newFl = ufGetLayer(run.fcrUf, rn);
+                            let oldFl = unwrapOr(mapGet(curFloors, k), effLayerL1());
+                            if (newFl > oldFl) {
+                                mapInsert(curFloors, k, newFl);
+                                changed <- true
+                            }
+                        })
+                    );
+                    // Detect inter-key directed dependencies (`srcKey -> dstKey`):
+                    // test raising each `srcKey` alone to L3 (only when >1 sigKey)
+                    if (listLen(sigKeys) > 1) {
+                        let existingDeps = unwrapOr(mapGet(sc.scFnKeyDeps, fnm), Nil);
+                        let depSet: Map String Bool = mapNew();
+                        forEach(existingDeps, pair -> {
+                            let (a, b) = pair;
+                            mapInsert(depSet, a + "->" + b, true)
+                        });
+                        let addedRev: Cell (List (String, String)) = cell Nil;
+                        forEach(sigKeys, sk -> {
+                            let probeEnv: Map String Int = mapNew();
+                            mapInsert(probeEnv, sk, effLayerL3());
+                            let probeRun = runFnConstraints(sc, fd, Some(probeEnv));
+                            forEach(sigKeys, dk ->
+                                if (dk != sk) {
+                                    forEach(mapGet(probeRun.fcrRootNodes, dk), drn -> {
+                                        let probed = ufGetLayer(probeRun.fcrUf, drn);
+                                        let base = unwrapOr(mapGet(curFloors, dk), effLayerL1());
+                                        if (probed > base) {
+                                            let dpKey = sk + "->" + dk;
+                                            if (!mapContains(depSet, dpKey)) {
+                                                mapInsert(depSet, dpKey, true);
+                                                addedRev <- Cons((sk, dk), @addedRev);
+                                                changed <- true
+                                            }
+                                        }
+                                    })
+                                }
+                            )
+                        });
+                        match @addedRev {
+                            Nil -> (),
+                            xs -> mapInsert(sc.scFnKeyDeps, fnm, listAppend(existingDeps, listRev(xs))),
+                        }
+                    }
+                }
+            })
+        )
+    }
+}
+
+// ============================================================================
+// Specialization Key & Rewriter
+// ============================================================================
+
+def buildKeyToEffIdFromNodes(
+    sc: SpecCtx,
+    uf: LayerUf,
+    nodeMap: Map String Int,
+    fallbackNodes: Map String Int
+): Map String String = {
+    let out: Map String String = mapNew();
+    forEach(sortUniqueStrings(vecToList(mapKeys(sc.scMonoKeyToEffId))), k ->
+        forEach(mapGet(sc.scMonoKeyToEffId, k), eid -> mapInsert(out, k, eid))
+    );
+    forEach(sortUniqueStrings(vecToList(mapKeys(fallbackNodes))), k ->
+        forEach(mapGet(fallbackNodes, k), nid ->
+            forEach(mapGet(sc.scAtomToEffId, k), origEid -> {
+                let l = ufGetLayer(uf, nid);
+                mapInsert(out, k, qualifyEffId(origEid, l))
+            })
+        )
+    );
+    forEach(sortUniqueStrings(vecToList(mapKeys(nodeMap))), k ->
+        forEach(mapGet(nodeMap, k), nid ->
+            forEach(mapGet(sc.scAtomToEffId, k), origEid -> {
+                let l = ufGetLayer(uf, nid);
+                mapInsert(out, k, qualifyEffId(origEid, l))
+            })
+        )
+    );
+    out
+}
+
+def extractTargetLayerEnv(
+    sc: SpecCtx,
+    uf: LayerUf,
+    targetFn: String,
+    siteNodes: Map String Int
+): Map String Int = {
+    let env: Map String Int = mapNew();
+    forEach(unwrapOr(mapGet(sc.scFnSigEffs, targetFn), Nil), k -> {
+        let fl = fnFloorFor(sc, targetFn, k);
+        let resolved = match mapGet(siteNodes, k) {
+            Some(nid) -> layerMax(fl, ufGetLayer(uf, nid)),
+            None -> fl,
+        };
+        mapInsert(env, k, resolved)
+    });
+    env
+}
+
+def specEnvKey(sc: SpecCtx, fnm: String, env: Map String Int): String = {
+    let sigKeys = unwrapOr(mapGet(sc.scFnSigEffs, fnm), Nil);
+    let acc = cell fnm;
+    forEach(sigKeys, k -> {
+        let l = unwrapOr(mapGet(env, k), effLayerL1());
+        acc <- @acc + "|" + k + "=" + intToStr(l)
+    });
+    @acc
+}
+
+def specEnvAllFloor(sc: SpecCtx, fnm: String, env: Map String Int): Bool =
+    all(unwrapOr(mapGet(sc.scFnSigEffs, fnm), Nil), k ->
+        unwrapOr(mapGet(env, k), effLayerL1()) == fnFloorFor(sc, fnm, k)
+    )
+
+def specEnvAllL1(sc: SpecCtx, fnm: String, env: Map String Int): Bool =
+    all(unwrapOr(mapGet(sc.scFnSigEffs, fnm), Nil), k ->
+        unwrapOr(mapGet(env, k), effLayerL1()) == effLayerL1()
+    )
+
+data SpecWorklist {
+    SpecWorklist {
+        swSpecKeyToName: Map String String,
+        swUsedNames: Map String Bool,
+        swQueue: Vec (String, String, Map String Int),
+        swEffReg: Map String EffectInfo,
+        swOutFns: Map String FunDef,
+        swOutNamesRev: Cell (List String),
+        swBudgetExceeded: Cell Bool,
+    },
+}
+
+def effSpecMaxCount(): Int = 4096
+
+def enqueueSpec(sc: SpecCtx, sw: SpecWorklist, ctx: KCtx, fnm: String, env: Map String Int): String = {
+    let skey = specEnvKey(sc, fnm, env);
+    match mapGet(sw.swSpecKeyToName, skey) {
+        Some(existing) -> existing,
+        None -> {
+            let sigKeys = unwrapOr(mapGet(sc.scFnSigEffs, fnm), Nil);
+            let preferOrig = match sigKeys {
+                Nil -> true,
+                _ -> specEnvAllL1(sc, fnm, env) || specEnvAllFloor(sc, fnm, env),
+            };
+            let chosenName =
+                if (preferOrig && !mapContains(sw.swUsedNames, fnm)) fnm
+                else {
+                    let suf = cell "";
+                    forEach(sigKeys, k -> {
+                        let l = unwrapOr(mapGet(env, k), effLayerL1());
+                        suf <- @suf + "$L" + intToStr(l + 1)
+                    });
+                    let base = fnm + "$eff" + @suf;
+                    if (!mapContains(sw.swUsedNames, base)) base
+                    else {
+                        let i = cell 1;
+                        while (mapContains(sw.swUsedNames, base + "_" + intToStr(@i))) {
+                            i <- @i + 1
+                        };
+                        base + "_" + intToStr(@i)
+                    }
+                };
+            mapInsert(sw.swSpecKeyToName, skey, chosenName);
+            mapInsert(sw.swUsedNames, chosenName, true);
+            if (chosenName != fnm) {
+                if (mapContains(ctx.kLiftedFnSet, fnm)) mapInsert(ctx.kLiftedFnSet, chosenName, true);
+                if (mapContains(ctx.kVerifiedFns, fnm)) mapInsert(ctx.kVerifiedFns, chosenName, true);
+                mapInsert(ctx.kOrigFnNames, chosenName, unwrapOr(mapGet(ctx.kOrigFnNames, fnm), fnm));
+                forEach(mapGet(ctx.kMonoClsOwner, fnm), own -> mapInsert(ctx.kMonoClsOwner, chosenName, own))
+            };
+            if (vecLen(sw.swQueue) >= effSpecMaxCount()) {
+                sw.swBudgetExceeded <- true
+            } else {
+                vecPush(sw.swQueue, (fnm, chosenName, env))
+            };
+            chosenName
+        },
+    }
+}
+
+def registerMapQualifiedEffs(sc: SpecCtx, sw: SpecWorklist, keyToEffId: Map String String): Void =
+    forEach(sortUniqueStrings(vecToList(mapKeys(keyToEffId))), k ->
+        forEach(mapGet(keyToEffId, k), newEid ->
+            forEach(mapGet(sc.scAtomToEffId, k), origEid ->
+                ensureQualifiedEffectInfo(sw.swEffReg, origEid, newEid)
+            )
+        )
+    )
+
+def rewriteTermWithRun(
+    sc: SpecCtx,
+    sw: SpecWorklist,
+    ctx: KCtx,
+    run: FnConstraintRun,
+    nextTid: Cell Int,
+    tm: TaggedTerm,
+    activeHandlerNodes: Map String Int
+): TaggedTerm = {
+    let tid = @nextTid;
+    nextTid <- tid + 1;
+    let tNodes = unwrapOr(mapGet(run.fcrTermNodes, tid), mapNew());
+    let keyMap = buildKeyToEffIdFromNodes(sc, run.fcrUf, tNodes, run.fcrRootNodes);
+    registerMapQualifiedEffs(sc, sw, keyMap);
+    let nTscm = rewriteSchemeWithMap(tm.tscm, keyMap);
+    let rec = (c: TaggedTerm) -> rewriteTermWithRun(sc, sw, ctx, run, nextTid, c, activeHandlerNodes);
+
+    let nNode = match tm.tnode {
+        TmLit(l) -> TmLit(l),
+        TmVar(nm) -> match mapGet(run.fcrClsNodes, tid) {
+            Some(cNodes) if (mapContains(sc.scFns, nm)) -> {
+                let cEnv = extractTargetLayerEnv(sc, run.fcrUf, nm, cNodes);
+                TmVar(enqueueSpec(sc, sw, ctx, nm, cEnv))
+            },
+            _ -> TmVar(nm),
+        },
+        TmGlobalVar(nm) -> match mapGet(run.fcrClsNodes, tid) {
+            Some(cNodes) if (mapContains(sc.scFns, nm)) -> {
+                let cEnv = extractTargetLayerEnv(sc, run.fcrUf, nm, cNodes);
+                TmGlobalVar(enqueueSpec(sc, sw, ctx, nm, cEnv))
+            },
+            _ -> TmGlobalVar(nm),
+        },
+        TmTuple(es) -> TmTuple(listMap(es, rec)),
+        TmBlock(es) -> TmBlock(listMap(es, rec)),
+        TmMakeCls(vd, cls, body) -> {
+            let cNodes = unwrapOr(mapGet(run.fcrClsNodes, tid), mapNew());
+            let cKeyMap = buildKeyToEffIdFromNodes(sc, run.fcrUf, cNodes, run.fcrRootNodes);
+            registerMapQualifiedEffs(sc, sw, cKeyMap);
+            let nVd = VarDecl { vname: vd.vname, vscm: rewriteSchemeWithMap(vd.vscm, cKeyMap) };
+            let nEntry =
+                if (mapContains(sc.scFns, cls.clsEntry)) {
+                    let cEnv = extractTargetLayerEnv(sc, run.fcrUf, cls.clsEntry, cNodes);
+                    enqueueSpec(sc, sw, ctx, cls.clsEntry, cEnv)
+                } else cls.clsEntry;
+            let nBody = rec(body);
+            TmMakeCls(nVd, ClosureSpec { clsEntry: nEntry, clsFvs: cls.clsFvs }, nBody)
+        },
+        TmLet(vd, val, body) -> {
+            let nv = rec(val);
+            let nb = rec(body);
+            let bindNodes = unwrapOr(mapGet(run.fcrLetNodes, tid), mapNew());
+            let bindMap = buildKeyToEffIdFromNodes(sc, run.fcrUf, bindNodes, run.fcrRootNodes);
+            registerMapQualifiedEffs(sc, sw, bindMap);
+            let nVd = VarDecl { vname: vd.vname, vscm: rewriteSchemeWithMap(vd.vscm, bindMap) };
+            TmLet(nVd, nv, nb)
+        },
+        TmIf(c, t, e) -> TmIf(rec(c), rec(t), rec(e)),
+        TmWhile(c, b) -> TmWhile(rec(c), rec(b)),
+        TmBin(op, l, r) -> TmBin(op, rec(l), rec(r)),
+        TmUn(op, a) -> TmUn(op, rec(a)),
+        TmGetTag(s) -> TmGetTag(rec(s)),
+        TmMatch(s, arms) -> {
+            let ns = rec(s);
+            let narms = listMap(arms, (a: CoreArm) -> CoreArm {
+                caPat: a.caPat,
+                caGuard: match a.caGuard { Some(g) -> Some(rec(g)), None -> None },
+                caBody: rec(a.caBody),
+            });
+            TmMatch(ns, narms)
+        },
+        TmMakeData(tn, tg, fs, ftys, targs) -> {
+            let nfs = listMap(fs, rec);
+            let nFtys = listMap(ftys, t -> rewriteTypeWithMap(t, keyMap));
+            let nTargs = listMap(targs, t -> rewriteTypeWithMap(t, keyMap));
+            TmMakeData(tn, tg, nfs, nFtys, nTargs)
+        },
+        TmApplyCls(callee, args) -> TmApplyCls(rec(callee), listMap(args, rec)),
+        TmApplyDir(vd, args) ->
+            if (vd.vname == "$eff$handle" || vd.vname == "$eff$handle_l2_run" || vd.vname == "$eff$handle_l3") {
+                let hNodes = unwrapOr(mapGet(run.fcrHandlerNodes, tid), mapNew());
+                let hKeyMap = buildKeyToEffIdFromNodes(sc, run.fcrUf, hNodes, run.fcrRootNodes);
+                registerMapQualifiedEffs(sc, sw, hKeyMap);
+                let recH = (c: TaggedTerm) -> rewriteTermWithRun(sc, sw, ctx, run, nextTid, c, hNodes);
+                let nArgs = listMap(args, recH);
+                let nVdScm = match schemeBody(vd.vscm) {
+                    TyArr(m, outerEf, _, retTy) -> {
+                        let nOuter = rewriteEffRowWithMap(outerEf, keyMap);
+                        let nRet = rewriteTypeWithMap(retTy, keyMap);
+                        let nArgTys = listMap(nArgs, (a: TaggedTerm) -> schemeBody(a.tscm));
+                        ScmMono(TyArr(m, nOuter, nArgTys, nRet))
+                    },
+                    _ -> rewriteSchemeWithMap(vd.vscm, keyMap),
+                };
+                TmApplyDir(VarDecl { vname: vd.vname, vscm: nVdScm }, nArgs)
+            } else if (strStartsWith(vd.vname, "$eff$mk$") || strStartsWith(vd.vname, "$eff$mk_l2$") || strStartsWith(vd.vname, "$eff$mk_l3$")) {
+                let recInner = (c: TaggedTerm) -> rewriteTermWithRun(sc, sw, ctx, run, nextTid, c, mapNew());
+                let nArgs = listMap(args, recInner);
+                let effAtom = schemeBody(tm.tscm);
+                let origEid = unwrapOr(typeHeadName(effAtom), "");
+                let mkKeyMap = buildKeyToEffIdFromNodes(sc, run.fcrUf, activeHandlerNodes, run.fcrRootNodes);
+                registerMapQualifiedEffs(sc, sw, mkKeyMap);
+                let nEffAtom = rewriteEffAtomWithMap(effAtom, mkKeyMap);
+                let newEid = unwrapOr(typeHeadName(nEffAtom), origEid);
+                let prefix =
+                    if (strStartsWith(vd.vname, "$eff$mk_l3$")) "$eff$mk_l3$"
+                    else if (strStartsWith(vd.vname, "$eff$mk_l2$")) "$eff$mk_l2$"
+                    else "$eff$mk$";
+                let nArgTys = listMap(nArgs, (a: TaggedTerm) -> schemeBody(a.tscm));
+                let nVdScm = match schemeBody(vd.vscm) {
+                    TyArr(m, outerEf, _, _) ->
+                        ScmMono(TyArr(m, rewriteEffRowWithMap(outerEf, keyMap), nArgTys, nEffAtom)),
+                    _ -> rewriteSchemeWithMap(vd.vscm, mkKeyMap),
+                };
+                TmApplyDir(VarDecl { vname: prefix + newEid, vscm: nVdScm }, nArgs)
+            } else if (vd.vname == "$eff$l3_op_l1" || vd.vname == "$eff$l3_op_suspend") {
+                let nArgs = listMap(args, rec);
+                let nVdScm = match nArgs {
+                    Cons(a0, Nil) -> {
+                        let aty = schemeBody(a0.tscm);
+                        ScmMono(TyArr(TyVoid, TyVoid, [aty], aty))
+                    },
+                    _ -> rewriteSchemeWithMap(vd.vscm, keyMap),
+                };
+                TmApplyDir(VarDecl { vname: vd.vname, vscm: nVdScm }, nArgs)
+            } else match mapGet(sc.scOrigOpInfo, vd.vname) {
+                Some((origEid, opName)) -> {
+                    let nArgs = listMap(args, rec);
+                    let opKeyMap = buildKeyToEffIdFromNodes(sc, run.fcrUf, tNodes, run.fcrRootNodes);
+                    registerMapQualifiedEffs(sc, sw, opKeyMap);
+                    let nVdScm = rewriteSchemeWithMap(vd.vscm, opKeyMap);
+                    let newEid = match schemeBody(nVdScm) {
+                        TyArr(_, ef, _, _) -> unwrapOr(typeHeadName(ef), origEid),
+                        _ -> origEid,
+                    };
+                    let nName = if (newEid == origEid) vd.vname else newEid + "." + opName;
+                    TmApplyDir(VarDecl { vname: nName, vscm: nVdScm }, nArgs)
+                },
+                None -> match mapGet(sc.scFns, vd.vname) {
+                    Some(_) -> {
+                        let cNodes = unwrapOr(mapGet(run.fcrCallNodes, tid), mapNew());
+                        let cKeyMap = buildKeyToEffIdFromNodes(sc, run.fcrUf, cNodes, run.fcrRootNodes);
+                        registerMapQualifiedEffs(sc, sw, cKeyMap);
+                        let cEnv = extractTargetLayerEnv(sc, run.fcrUf, vd.vname, cNodes);
+                        let specNm = enqueueSpec(sc, sw, ctx, vd.vname, cEnv);
+                        let nArgs = listMap(args, rec);
+                        let nVd = VarDecl { vname: specNm, vscm: rewriteSchemeWithMap(vd.vscm, cKeyMap) };
+                        TmApplyDir(nVd, nArgs)
+                    },
+                    None -> {
+                        let nArgs = listMap(args, rec);
+                        let nVd = VarDecl { vname: vd.vname, vscm: rewriteSchemeWithMap(vd.vscm, keyMap) };
+                        TmApplyDir(nVd, nArgs)
+                    },
+                },
+            },
+    };
+    let finalTscm = match tm.tnode {
+        TmApplyDir(vd, _) if (strStartsWith(vd.vname, "$eff$mk$") || strStartsWith(vd.vname, "$eff$mk_l2$") || strStartsWith(vd.vname, "$eff$mk_l3$")) -> {
+            let mkKeyMap = buildKeyToEffIdFromNodes(sc, run.fcrUf, activeHandlerNodes, run.fcrRootNodes);
+            ScmMono(rewriteEffAtomWithMap(schemeBody(tm.tscm), mkKeyMap))
+        },
+        _ -> nTscm,
+    };
+    TaggedTerm { tspan: tm.tspan, tscm: finalTscm, tnode: nNode }
+}
+
+// Single-pass mono-layer rewrite (used when no `specMultiEffs` exist, e.g. `State Int` L1 + `State String` L2)
+def rewriteTermMono(
+    tm: TaggedTerm,
+    keyToEffId: Map String String,
+    origOpInfo: Map String (String, String)
+): TaggedTerm = {
+    let rec = (c: TaggedTerm) -> rewriteTermMono(c, keyToEffId, origOpInfo);
+    let nTscm = match tm.tnode {
+        TmApplyDir(vd, _) if (strStartsWith(vd.vname, "$eff$mk$") || strStartsWith(vd.vname, "$eff$mk_l2$") || strStartsWith(vd.vname, "$eff$mk_l3$")) ->
+            ScmMono(rewriteEffAtomWithMap(schemeBody(tm.tscm), keyToEffId)),
+        _ -> rewriteSchemeWithMap(tm.tscm, keyToEffId),
+    };
+    let nNode = match tm.tnode {
+        TmLit(l) -> TmLit(l),
+        TmVar(v) -> TmVar(v),
+        TmGlobalVar(v) -> TmGlobalVar(v),
+        TmTuple(es) -> TmTuple(listMap(es, rec)),
+        TmBlock(es) -> TmBlock(listMap(es, rec)),
+        TmMakeCls(vd, cls, body) ->
+            TmMakeCls(VarDecl { vname: vd.vname, vscm: rewriteSchemeWithMap(vd.vscm, keyToEffId) }, cls, rec(body)),
+        TmLet(vd, val, body) ->
+            TmLet(VarDecl { vname: vd.vname, vscm: rewriteSchemeWithMap(vd.vscm, keyToEffId) }, rec(val), rec(body)),
+        TmIf(c, t, e) -> TmIf(rec(c), rec(t), rec(e)),
+        TmWhile(c, b) -> TmWhile(rec(c), rec(b)),
+        TmBin(op, l, r) -> TmBin(op, rec(l), rec(r)),
+        TmUn(op, a) -> TmUn(op, rec(a)),
+        TmGetTag(s) -> TmGetTag(rec(s)),
+        TmMatch(s, arms) -> TmMatch(rec(s), listMap(arms, (a: CoreArm) -> CoreArm {
+            caPat: a.caPat,
+            caGuard: match a.caGuard { Some(g) -> Some(rec(g)), None -> None },
+            caBody: rec(a.caBody),
+        })),
+        TmMakeData(tn, tg, fs, ftys, targs) -> TmMakeData(
+            tn, tg, listMap(fs, rec),
+            listMap(ftys, t -> rewriteTypeWithMap(t, keyToEffId)),
+            listMap(targs, t -> rewriteTypeWithMap(t, keyToEffId))
+        ),
+        TmApplyCls(callee, args) -> TmApplyCls(rec(callee), listMap(args, rec)),
+        TmApplyDir(vd, args) -> {
+            let nArgs = listMap(args, rec);
+            if (strStartsWith(vd.vname, "$eff$mk$") || strStartsWith(vd.vname, "$eff$mk_l2$") || strStartsWith(vd.vname, "$eff$mk_l3$")) {
+                let effAtom = schemeBody(tm.tscm);
+                let origEid = unwrapOr(typeHeadName(effAtom), "");
+                let nEffAtom = rewriteEffAtomWithMap(effAtom, keyToEffId);
+                let newEid = unwrapOr(typeHeadName(nEffAtom), origEid);
+                let prefix =
+                    if (strStartsWith(vd.vname, "$eff$mk_l3$")) "$eff$mk_l3$"
+                    else if (strStartsWith(vd.vname, "$eff$mk_l2$")) "$eff$mk_l2$"
+                    else "$eff$mk$";
+                let nArgTys = listMap(nArgs, (a: TaggedTerm) -> schemeBody(a.tscm));
+                let nVdScm = match schemeBody(vd.vscm) {
+                    TyArr(m, outerEf, _, _) -> ScmMono(TyArr(m, rewriteEffRowWithMap(outerEf, keyToEffId), nArgTys, nEffAtom)),
+                    _ -> rewriteSchemeWithMap(vd.vscm, keyToEffId),
+                };
+                TmApplyDir(VarDecl { vname: prefix + newEid, vscm: nVdScm }, nArgs)
+            } else match mapGet(origOpInfo, vd.vname) {
+                Some((origEid, opName)) -> {
+                    let nVdScm = rewriteSchemeWithMap(vd.vscm, keyToEffId);
+                    let newEid = match schemeBody(nVdScm) {
+                        TyArr(_, ef, _, _) -> unwrapOr(typeHeadName(ef), origEid),
+                        _ -> origEid,
+                    };
+                    let nName = if (newEid == origEid) vd.vname else newEid + "." + opName;
+                    TmApplyDir(VarDecl { vname: nName, vscm: nVdScm }, nArgs)
+                },
+                None -> TmApplyDir(VarDecl { vname: vd.vname, vscm: rewriteSchemeWithMap(vd.vscm, keyToEffId) }, nArgs),
+            }
+        },
+    };
+    TaggedTerm { tspan: tm.tspan, tscm: nTscm, tnode: nNode }
+}
+
+// ============================================================================
+// Final OpLookup + AbortEffs / L3Effs Computation on Planned Program
+// ============================================================================
+
+def buildFinalEffectMaps(
+    effReg: Map String EffectInfo,
+    fns: Map String FunDef,
+    fnNames: List String,
+    globals: List GlobalValDef,
+    adtReg: Map String AdtInfo,
+    abortClsSet: Map String Bool,
+    useCps: Bool
+): (Map String (String, Int, Int, Bool), Map String Bool, Map String Bool) = {
+    let opLookup: Map String (String, Int, Int, Bool) = mapNew();
+    let abortEffs: Map String Bool = mapNew();
+    let l3Effs: Map String Bool = mapNew();
+    forEach(sortUniqueStrings(vecToList(mapKeys(effReg))), effId ->
+        forEach(mapGet(effReg, effId), (ei: EffectInfo) -> {
+            let total = listLen(ei.eiOps);
+            let idx = cell 0;
+            forEach(ei.eiOps, (op: EffectOpInfo) -> {
+                let i = @idx;
+                idx <- i + 1;
+                let isNever = typesEqual(op.eoiRetTy, TyCon("Never"));
+                if (isNever) mapInsert(abortEffs, effId, true);
+                if (useCps && any(op.eoiParamTys, pt -> typeMentionsResumeInAdtReg(adtReg, pt))) {
+                    mapInsert(abortEffs, effId, true);
+                    mapInsert(l3Effs, effId, true)
+                };
+                mapInsert(opLookup, op.eoiFullName, (effId, i, total, isNever))
+            })
+        })
+    );
+    let sitesRev: Cell (List HandlerEvSite) = cell Nil;
+    forEach(fnNames, fnm ->
+        forEach(mapGet(fns, fnm), (fd: FunDef) ->
+            scanHandlerSitesInTerm(fd.fnBody, useCps, adtReg, abortClsSet, sitesRev)
+        )
+    );
+    forEach(globals, (g: GlobalValDef) ->
+        scanHandlerSitesInTerm(g.gvInit, useCps, adtReg, abortClsSet, sitesRev)
+    );
+    let sites = listRev(@sitesRev);
+    let effIdDepsRev: Cell (List (String, String)) = cell Nil;
+    forEach(sites, (s: HandlerEvSite) -> {
+        if (s.hesBaseLayer >= effLayerL2()) mapInsert(abortEffs, s.hesEffId, true);
+        if (s.hesBaseLayer >= effLayerL3()) {
+            mapInsert(abortEffs, s.hesEffId, true);
+            mapInsert(l3Effs, s.hesEffId, true)
+        };
+        forEach(s.hesOuterDepKeys, _ -> ())
+    });
+    // Also collect outer-eff dependencies by `effId` from trimmed op closures in the planned program
+    let scanDeps = (tm: TaggedTerm) -> {
+        let rec = (t: TaggedTerm) -> {
+            match t.tnode {
+                TmApplyDir(vd, args) if (strStartsWith(vd.vname, "$eff$mk$") || strStartsWith(vd.vname, "$eff$mk_l2$") || strStartsWith(vd.vname, "$eff$mk_l3$")) -> {
+                    let effId = unwrapOr(typeHeadName(schemeBody(t.tscm)), "");
+                    if (effId != "") {
+                        let addOpOuter = (opTm: TaggedTerm) -> match schemeBody(opTm.tscm) {
+                            TyArr(_, opEf, _, _) if (!isEffEmptyType(opEf)) -> {
+                                let (entries, _) = unrollEffRowCore(opEf);
+                                forEach(entries, entry -> {
+                                    let (oeid, _) = entry;
+                                    if (oeid != effId) effIdDepsRev <- Cons((oeid, effId), @effIdDepsRev)
+                                })
+                            },
+                            _ -> (),
+                        };
+                        if (strStartsWith(vd.vname, "$eff$mk_l3$")) {
+                            forEach(args, (wrapTm: TaggedTerm) -> match wrapTm.tnode {
+                                TmApplyDir(wVd, Cons(opInnerTm, Nil)) if (wVd.vname == "$eff$l3_op_l1") -> addOpOuter(opInnerTm),
+                                _ -> (),
+                            })
+                        } else {
+                            forEach(args, addOpOuter)
+                        }
+                    }
+                },
+                _ -> (),
+            };
+            eachChild(t, rec)
+        };
+        rec(tm)
+    };
+    forEach(fnNames, fnm -> forEach(mapGet(fns, fnm), (fd: FunDef) -> scanDeps(fd.fnBody)));
+    forEach(globals, (g: GlobalValDef) -> scanDeps(g.gvInit));
+
+    let effIdDeps = @effIdDepsRev;
+    let changed = cell true;
+    while (@changed) {
+        changed <- false;
+        forEach(effIdDeps, pair -> {
+            let (oeid, eid) = pair;
+            if (mapContains(abortEffs, oeid) && !mapContains(abortEffs, eid)) {
+                mapInsert(abortEffs, eid, true);
+                changed <- true
+            };
+            if (mapContains(l3Effs, oeid) && !mapContains(l3Effs, eid)) {
+                mapInsert(l3Effs, eid, true);
+                mapInsert(abortEffs, eid, true);
+                changed <- true
+            }
+        })
+    };
+    (opLookup, abortEffs, l3Effs)
+}
+
+// ============================================================================
+// Public Entrypoint: `planAndSpecializeEffects`
+// ============================================================================
+
+pub def planAndSpecializeEffects(
+    ctx: KCtx,
+    fns0: Map String FunDef,
+    fnNames0: List String,
+    globals0: List GlobalValDef,
+    useCps: Bool
+): EffPlanOut = {
+    // Copy `ctx.kEffectReg` into a local registry so `inf.effectReg` is never mutated.
+    let effReg: Map String EffectInfo = mapNew();
+    let origOpLookup: Map String (String, Int, Int, Bool) = mapNew();
+    let origOpInfo: Map String (String, String) = mapNew();
+    forEach(sortUniqueStrings(vecToList(mapKeys(ctx.kEffectReg))), effId ->
+        forEach(mapGet(ctx.kEffectReg, effId), (ei: EffectInfo) -> {
+            mapInsert(effReg, effId, ei);
+            let total = listLen(ei.eiOps);
+            let idx = cell 0;
+            forEach(ei.eiOps, (op: EffectOpInfo) -> {
+                let i = @idx;
+                idx <- i + 1;
+                let isNever = typesEqual(op.eoiRetTy, TyCon("Never"));
+                mapInsert(origOpLookup, op.eoiFullName, (effId, i, total, isNever));
+                mapInsert(origOpInfo, op.eoiFullName, (effId, op.eoiName))
+            })
+        })
+    );
+
+    // Step 1 & Step 2: trim unused `outerEff` from single-use handler op closures
+    let (fns1, globals1) = trimHandlerOpOuterEffs(ctx, fns0, fnNames0, globals0, origOpLookup);
+    let (abortCls1, abortSlots1) = computeAbortClsAndSlots(fns1, fnNames0, globals1);
+
+    // Step 3: collect all concrete effect atoms & handler sites
+    let atomToEffId: Map String String = mapNew();
+    let atomToTargs: Map String (List Type) = mapNew();
+    forEach(fnNames0, fnm ->
+        forEach(mapGet(fns1, fnm), (fd: FunDef) -> {
+            collectAllAtomKeysInType(schemeBody(fd.fnScm), effReg, atomToEffId, atomToTargs);
+            forEach(fd.fnParams, (p: VarDecl) -> collectAllAtomKeysInType(schemeBody(p.vscm), effReg, atomToEffId, atomToTargs));
+            forEach(fd.fnFvs, (fv: VarDecl) -> collectAllAtomKeysInType(schemeBody(fv.vscm), effReg, atomToEffId, atomToTargs));
+            collectAllAtomKeysInTerm(fd.fnBody, effReg, atomToEffId, atomToTargs)
+        })
+    );
+    forEach(globals1, (g: GlobalValDef) -> {
+        collectAllAtomKeysInType(g.gvTy, effReg, atomToEffId, atomToTargs);
+        collectAllAtomKeysInTerm(g.gvInit, effReg, atomToEffId, atomToTargs)
+    });
+
+    let sitesRev: Cell (List HandlerEvSite) = cell Nil;
+    forEach(fnNames0, fnm ->
+        forEach(mapGet(fns1, fnm), (fd: FunDef) ->
+            scanHandlerSitesInTerm(fd.fnBody, useCps, ctx.kAdtReg, abortCls1, sitesRev)
+        )
+    );
+    forEach(globals1, (g: GlobalValDef) ->
+        scanHandlerSitesInTerm(g.gvInit, useCps, ctx.kAdtReg, abortCls1, sitesRev)
+    );
+    let sites = listRev(@sitesRev);
+
+    // Compute per-atom base layer from EffectInfo
+    let atomBase: Map String Int = mapNew();
+    let allAtomKeys = sortUniqueStrings(vecToList(mapKeys(atomToEffId)));
+    forEach(allAtomKeys, k ->
+        forEach(mapGet(atomToEffId, k), eid ->
+            forEach(mapGet(effReg, eid), (ei: EffectInfo) -> {
+                let targs = unwrapOr(mapGet(atomToTargs, k), Nil);
+                let sub = buildPairMap(ei.eiTypeParams, targs);
+                let bl = cell effLayerL1();
+                if (useCps && typeMentionsResumeInAdtReg(ctx.kAdtReg, mkEffAtomType(eid, targs))) {
+                    bl <- effLayerL3()
+                };
+                forEach(ei.eiOps, (op: EffectOpInfo) -> {
+                    if (typesEqual(op.eoiRetTy, TyCon("Never"))) bl <- layerMax(@bl, effLayerL2());
+                    if (useCps && any(op.eoiParamTys, pt -> typeMentionsResumeInAdtReg(ctx.kAdtReg, applyExplicitSubst(pt, sub)))) {
+                        bl <- layerMax(@bl, effLayerL3())
+                    }
+                });
+                mapInsert(atomBase, k, @bl)
+            })
+        )
+    );
+
+    // Compute per-atom minLayer and maxLayer across all handler sites
+    let atomMax: Map String Int = mapNew();
+    let atomMin: Map String Int = mapNew();
+    let atomHasHandler: Map String Bool = mapNew();
+    forEach(allAtomKeys, k -> {
+        let bl = unwrapOr(mapGet(atomBase, k), effLayerL1());
+        mapInsert(atomMax, k, bl);
+        mapInsert(atomMin, k, bl)
+    });
+    forEach(sites, (s: HandlerEvSite) -> {
+        let bl = unwrapOr(mapGet(atomBase, s.hesAtomKey), effLayerL1());
+        let l = layerMax(bl, s.hesBaseLayer);
+        let curMax = unwrapOr(mapGet(atomMax, s.hesAtomKey), effLayerL1());
+        if (l > curMax) mapInsert(atomMax, s.hesAtomKey, l);
+        if (!mapContains(atomHasHandler, s.hesAtomKey)) {
+            mapInsert(atomHasHandler, s.hesAtomKey, true);
+            mapInsert(atomMin, s.hesAtomKey, l)
+        } else {
+            let curMin = unwrapOr(mapGet(atomMin, s.hesAtomKey), l);
+            if (l < curMin) mapInsert(atomMin, s.hesAtomKey, l)
+        }
+    });
+    // Propagate maxLayer along trimmed outer-eff dependencies
+    let boundChanged = cell true;
+    while (@boundChanged) {
+        boundChanged <- false;
+        forEach(sites, (s: HandlerEvSite) -> {
+            let bl = unwrapOr(mapGet(atomBase, s.hesAtomKey), effLayerL1());
+            let siteMax = cell (layerMax(bl, s.hesBaseLayer));
+            forEach(s.hesOuterDepKeys, ok -> {
+                let om = unwrapOr(mapGet(atomMax, ok), effLayerL1());
+                siteMax <- layerMax(@siteMax, om)
+            });
+            let curMax = unwrapOr(mapGet(atomMax, s.hesAtomKey), effLayerL1());
+            if (@siteMax > curMax) {
+                mapInsert(atomMax, s.hesAtomKey, @siteMax);
+                boundChanged <- true
+            }
+        })
+    };
+    // Propagate minLayer (an atom's minLayer is the minimum over all its handler sites of siteMin)
+    let minChanged = cell true;
+    while (@minChanged) {
+        minChanged <- false;
+        forEach(allAtomKeys, k ->
+            if (mapContains(atomHasHandler, k)) {
+                let bl = unwrapOr(mapGet(atomBase, k), effLayerL1());
+                let bestMin = cell effLayerL3();
+                forEach(sites, (s: HandlerEvSite) ->
+                    if (s.hesAtomKey == k) {
+                        let sMin = cell (layerMax(bl, s.hesBaseLayer));
+                        forEach(s.hesOuterDepKeys, ok -> {
+                            let omin = unwrapOr(mapGet(atomMin, ok), effLayerL1());
+                            sMin <- layerMax(@sMin, omin)
+                        });
+                        if (@sMin < @bestMin) bestMin <- @sMin
+                    }
+                );
+                let curMin = unwrapOr(mapGet(atomMin, k), effLayerL1());
+                if (@bestMin > curMin) {
+                    mapInsert(atomMin, k, @bestMin);
+                    minChanged <- true
+                }
+            }
+        )
+    };
+
+    // Determine which `effId`s actually have >1 distinct layer across all their atoms
+    let effIdMin: Map String Int = mapNew();
+    let effIdMax: Map String Int = mapNew();
+    forEach(allAtomKeys, k ->
+        forEach(mapGet(atomToEffId, k), eid -> {
+            let amin = unwrapOr(mapGet(atomMin, k), effLayerL1());
+            let amax = unwrapOr(mapGet(atomMax, k), effLayerL1());
+            match mapGet(effIdMin, eid) {
+                None -> { mapInsert(effIdMin, eid, amin); mapInsert(effIdMax, eid, amax) },
+                Some(prevMin) -> {
+                    if (amin < prevMin) mapInsert(effIdMin, eid, amin);
+                    let prevMax = unwrapOr(mapGet(effIdMax, eid), amax);
+                    if (amax > prevMax) mapInsert(effIdMax, eid, amax)
+                },
+            }
+        })
+    );
+
+    let splitEffIds: Map String Bool = mapNew();
+    forEach(sortUniqueStrings(vecToList(mapKeys(effIdMin))), eid -> {
+        let mn = unwrapOr(mapGet(effIdMin, eid), effLayerL1());
+        let mx = unwrapOr(mapGet(effIdMax, eid), effLayerL1());
+        if (mn < mx) mapInsert(splitEffIds, eid, true)
+    });
+
+    if (mapLen(splitEffIds) == 0) {
+        // Fast path: every `effId` has a single uniform layer across the whole program.
+        let (opLookup, abortEffs, l3Effs) = buildFinalEffectMaps(effReg, fns1, fnNames0, globals1, ctx.kAdtReg, abortCls1, useCps);
+        EffPlanOut {
+            epoFns: fns1, epoFnNames: fnNames0, epoGlobals: globals1,
+            epoEffectReg: effReg, epoOpLookup: opLookup,
+            epoAbortEffs: abortEffs, epoL3Effs: l3Effs,
+            epoAbortClsSet: abortCls1, epoAbortSlots: abortSlots1,
+        }
+    } else {
+        // Identify pinned atoms (appearing in concrete non-poly ADTs, globals, or cross-effect signatures)
+        let crossEffIds: Map String Bool = mapNew();
+        collectCrossEffectReferencedEffIds(effReg, crossEffIds);
+        let pinnedAtoms: Map String Bool = mapNew();
+        let allSplitAtoms: Map String Bool = mapNew();
+        forEach(allAtomKeys, k ->
+            forEach(mapGet(atomToEffId, k), eid ->
+                if (mapContains(splitEffIds, eid)) {
+                    mapInsert(allSplitAtoms, k, true);
+                    if (mapContains(crossEffIds, eid)) mapInsert(pinnedAtoms, k, true)
+                }
+            )
+        );
+        forEach(ctx.kAdtNames, anm ->
+            if (!strStartsWith(anm, "$Eff")) {
+                forEach(mapGet(ctx.kAdtReg, anm), (ai: AdtInfo) ->
+                    forEach(ai.variants, (vi: VariantInfo) ->
+                        forEach(vi.fieldTypes, ft -> collectMatchingAtomKeysInType(ft, allSplitAtoms, pinnedAtoms))
+                    )
+                )
+            }
+        );
+        forEach(globals1, (g: GlobalValDef) -> collectMatchingAtomKeysInType(g.gvTy, allSplitAtoms, pinnedAtoms));
+
+        let monoKeyToEffId: Map String String = mapNew();
+        let specMultiSet: Map String Bool = mapNew();
+        forEach(allAtomKeys, k ->
+            forEach(mapGet(atomToEffId, k), eid ->
+                if (mapContains(splitEffIds, eid)) {
+                    let mn = unwrapOr(mapGet(atomMin, k), effLayerL1());
+                    let mx = unwrapOr(mapGet(atomMax, k), effLayerL1());
+                    if (mn == mx || mapContains(pinnedAtoms, k)) {
+                        let qEid = qualifyEffId(eid, mx);
+                        if (qEid != eid) {
+                            mapInsert(monoKeyToEffId, k, qEid);
+                            ensureQualifiedEffectInfo(effReg, eid, qEid)
+                        }
+                    } else {
+                        mapInsert(specMultiSet, k, true)
+                    }
+                }
+            )
+        );
+
+        // Update concrete ADTs in `ctx.kAdtReg` for any mono-layer rewritten atoms (before erasure)
+        if (mapLen(monoKeyToEffId) > 0) {
+            forEach(ctx.kAdtNames, anm ->
+                if (!strStartsWith(anm, "$Eff")) {
+                    forEach(mapGet(ctx.kAdtReg, anm), (ai: AdtInfo) -> {
+                        let nvs = listMap(ai.variants, (vi: VariantInfo) -> VariantInfo {
+                            vname: vi.vname, tag: vi.tag, fieldNames: vi.fieldNames,
+                            fieldTypes: listMap(vi.fieldTypes, ft -> rewriteTypeWithMap(ft, monoKeyToEffId)),
+                            ctorScm: rewriteSchemeWithMap(vi.ctorScm, monoKeyToEffId),
+                        });
+                        mapInsert(ctx.kAdtReg, anm, AdtInfo {
+                            adtName: ai.adtName, typeParams: ai.typeParams, variants: nvs,
+                            isCStruct: ai.isCStruct, isOpaque: ai.isOpaque,
+                        })
+                    })
+                }
+            )
+        };
+
+        if (mapLen(specMultiSet) == 0) {
+            // Only distinct-targ mono-layer splits (e.g. `State Int` L1 vs `State String` L2): single pass!
+            let fns2: Map String FunDef = mapNew();
+            forEach(fnNames0, fnm ->
+                forEach(mapGet(fns1, fnm), (fd: FunDef) ->
+                    mapInsert(fns2, fnm, FunDef {
+                        fnName: fd.fnName, fnSpan: fd.fnSpan,
+                        fnScm: rewriteSchemeWithMap(fd.fnScm, monoKeyToEffId),
+                        fnParams: listMap(fd.fnParams, (p: VarDecl) -> VarDecl { vname: p.vname, vscm: rewriteSchemeWithMap(p.vscm, monoKeyToEffId) }),
+                        fnFvs: listMap(fd.fnFvs, (fv: VarDecl) -> VarDecl { vname: fv.vname, vscm: rewriteSchemeWithMap(fv.vscm, monoKeyToEffId) }),
+                        fnBody: rewriteTermMono(fd.fnBody, monoKeyToEffId, origOpInfo),
+                    })
+                )
+            );
+            let globals2 = listMap(globals1, (g: GlobalValDef) -> GlobalValDef {
+                gvName: g.gvName, gvSpan: g.gvSpan,
+                gvTy: rewriteTypeWithMap(g.gvTy, monoKeyToEffId),
+                gvInit: rewriteTermMono(g.gvInit, monoKeyToEffId, origOpInfo),
+            });
+            let (opLookup, abortEffs, l3Effs) = buildFinalEffectMaps(effReg, fns2, fnNames0, globals2, ctx.kAdtReg, abortCls1, useCps);
+            EffPlanOut {
+                epoFns: fns2, epoFnNames: fnNames0, epoGlobals: globals2,
+                epoEffectReg: effReg, epoOpLookup: opLookup,
+                epoAbortEffs: abortEffs, epoL3Effs: l3Effs,
+                epoAbortClsSet: abortCls1, epoAbortSlots: abortSlots1,
+            }
+        } else {
+            // Full demand-driven specialization for multi-layer effect atoms
+            let externNames: Map String Bool = mapNew();
+            forEach(vecToList(mapKeys(ctx.kExterns)), en -> mapInsert(externNames, en, true));
+            let selfRefEffs: Map String Bool = mapNew();
+            forEach(sortUniqueStrings(vecToList(mapKeys(effReg))), eid ->
+                forEach(mapGet(effReg, eid), (ei: EffectInfo) ->
+                    if (effectIsSelfReferential(ei)) mapInsert(selfRefEffs, eid, true)
+                )
+            );
+            let fnSigEffs: Map String (List String) = mapNew();
+            forEach(fnNames0, fnm ->
+                forEach(mapGet(fns1, fnm), (fd: FunDef) -> {
+                    let sMap: Map String Bool = mapNew();
+                    collectMatchingAtomKeysInType(schemeBody(fd.fnScm), specMultiSet, sMap);
+                    forEach(fd.fnParams, (p: VarDecl) -> collectMatchingAtomKeysInType(schemeBody(p.vscm), specMultiSet, sMap));
+                    forEach(fd.fnFvs, (fv: VarDecl) -> collectMatchingAtomKeysInType(schemeBody(fv.vscm), specMultiSet, sMap));
+                    mapInsert(fnSigEffs, fnm, sortUniqueStrings(vecToList(mapKeys(sMap))))
+                })
+            );
+            let sc = SpecCtx {
+                scFns: fns1, scExternNames: externNames, scAdtReg: ctx.kAdtReg,
+                scOrigEffReg: effReg, scOrigOpInfo: origOpInfo, scAbortClsSet: abortCls1,
+                scUseCps: useCps, scSpecMultiSet: specMultiSet, scAtomToEffId: atomToEffId,
+                scAtomMax: atomMax,
+                scSelfRefEffs: selfRefEffs, scMonoKeyToEffId: monoKeyToEffId,
+                scFnSigEffs: fnSigEffs, scFnFloors: mapNew(), scFnKeyDeps: mapNew(),
+            };
+            computeFnFloorsAndDeps(sc, fnNames0);
+
+            let sw = SpecWorklist {
+                swSpecKeyToName: mapNew(),
+                swUsedNames: mapNew(),
+                swQueue: vecNew(),
+                swEffReg: effReg,
+                swOutFns: mapNew(),
+                swOutNamesRev: cell Nil,
+                swBudgetExceeded: cell false,
+            };
+
+            // Seed from globals first
+            let newGlobals = listMap(globals1, (g: GlobalValDef) -> {
+                let uf = ufNew();
+                let rootNodes: Map String Int = mapNew();
+                let termNodesMap: Map Int (Map String Int) = mapNew();
+                let letNodesMap: Map Int (Map String Int) = mapNew();
+                let clsNodesMap: Map Int (Map String Int) = mapNew();
+                let callNodesMap: Map Int (Map String Int) = mapNew();
+                let handlerNodesMap: Map Int (Map String Int) = mapNew();
+                let nextTid0 = cell 0;
+                let _ = gatherTermConstraints(sc, uf, rootNodes, termNodesMap, letNodesMap, clsNodesMap, callNodesMap, handlerNodesMap, nextTid0, g.gvInit, Nil);
+                ufSolve(uf);
+                let run = FnConstraintRun {
+                    fcrUf: uf, fcrRootNodes: rootNodes, fcrTermNodes: termNodesMap, fcrLetNodes: letNodesMap,
+                    fcrClsNodes: clsNodesMap, fcrCallNodes: callNodesMap, fcrHandlerNodes: handlerNodesMap,
+                };
+                let nextTid1 = cell 0;
+                let nInit = rewriteTermWithRun(sc, sw, ctx, run, nextTid1, g.gvInit, mapNew());
+                GlobalValDef {
+                    gvName: g.gvName, gvSpan: g.gvSpan,
+                    gvTy: rewriteTypeWithMap(g.gvTy, monoKeyToEffId),
+                    gvInit: nInit,
+                }
+            });
+
+            // Seed from all functions whose signature mentions NO multi-layer effect (e.g. `main`, entrypoints)
+            forEach(fnNames0, fnm ->
+                match unwrapOr(mapGet(fnSigEffs, fnm), Nil) {
+                    Nil -> { let _ = enqueueSpec(sc, sw, ctx, fnm, mapNew()); () },
+                    _ -> (),
+                }
+            );
+
+            // Drain worklist
+            let drainWorklist = () -> {
+                let qIdx = cell 0;
+                while (@qIdx < vecLen(sw.swQueue) && !@sw.swBudgetExceeded) {
+                    match vecGet(sw.swQueue, @qIdx) {
+                        Some((origFn, specNm, env)) ->
+                            forEach(mapGet(fns1, origFn), (fd: FunDef) -> {
+                                let run = runFnConstraints(sc, fd, Some(env));
+                                let rootKeyMap = buildKeyToEffIdFromNodes(sc, run.fcrUf, run.fcrRootNodes, run.fcrRootNodes);
+                                registerMapQualifiedEffs(sc, sw, rootKeyMap);
+                                let nextTid = cell 0;
+                                let nBody = rewriteTermWithRun(sc, sw, ctx, run, nextTid, fd.fnBody, mapNew());
+                                let nFd = FunDef {
+                                    fnName: specNm, fnSpan: fd.fnSpan,
+                                    fnScm: rewriteSchemeWithMap(fd.fnScm, rootKeyMap),
+                                    fnParams: listMap(fd.fnParams, (p: VarDecl) -> VarDecl { vname: p.vname, vscm: rewriteSchemeWithMap(p.vscm, rootKeyMap) }),
+                                    fnFvs: listMap(fd.fnFvs, (fv: VarDecl) -> VarDecl { vname: fv.vname, vscm: rewriteSchemeWithMap(fv.vscm, rootKeyMap) }),
+                                    fnBody: nBody,
+                                };
+                                mapInsert(sw.swOutFns, specNm, nFd);
+                                sw.swOutNamesRev <- Cons(specNm, @sw.swOutNamesRev)
+                            }),
+                        None -> (),
+                    };
+                    qIdx <- @qIdx + 1
+                }
+            };
+            drainWorklist();
+
+            // Preserve any unreached non-lifted top-level functions at their floor layers (e.g. library check / --dump-core)
+            if (!@sw.swBudgetExceeded) {
+                forEach(fnNames0, fnm ->
+                    if (!mapContains(ctx.kLiftedFnSet, fnm) && !mapContains(sw.swUsedNames, fnm)) {
+                        let env: Map String Int = mapNew();
+                        forEach(unwrapOr(mapGet(fnSigEffs, fnm), Nil), k ->
+                            mapInsert(env, k, fnFloorFor(sc, fnm, k))
+                        );
+                        let _ = enqueueSpec(sc, sw, ctx, fnm, env);
+                        ()
+                    }
+                );
+                drainWorklist()
+            };
+
+            if (@sw.swBudgetExceeded) {
+                // Conservative budget fallback: fall back to global max layer per atom (100% sound)
+                let fallbackMap: Map String String = mapNew();
+                forEach(sortUniqueStrings(vecToList(mapKeys(monoKeyToEffId))), k ->
+                    forEach(mapGet(monoKeyToEffId, k), eid -> mapInsert(fallbackMap, k, eid))
+                );
+                forEach(sortUniqueStrings(vecToList(mapKeys(specMultiSet))), k ->
+                    forEach(mapGet(atomToEffId, k), eid -> {
+                        let qEid = qualifyEffId(eid, unwrapOr(mapGet(atomMax, k), effLayerL1()));
+                        if (qEid != eid) {
+                            mapInsert(fallbackMap, k, qEid);
+                            ensureQualifiedEffectInfo(effReg, eid, qEid)
+                        }
+                    })
+                );
+                let fnsFb: Map String FunDef = mapNew();
+                forEach(fnNames0, fnm ->
+                    forEach(mapGet(fns1, fnm), (fd: FunDef) ->
+                        mapInsert(fnsFb, fnm, FunDef {
+                            fnName: fd.fnName, fnSpan: fd.fnSpan,
+                            fnScm: rewriteSchemeWithMap(fd.fnScm, fallbackMap),
+                            fnParams: listMap(fd.fnParams, (p: VarDecl) -> VarDecl { vname: p.vname, vscm: rewriteSchemeWithMap(p.vscm, fallbackMap) }),
+                            fnFvs: listMap(fd.fnFvs, (fv: VarDecl) -> VarDecl { vname: fv.vname, vscm: rewriteSchemeWithMap(fv.vscm, fallbackMap) }),
+                            fnBody: rewriteTermMono(fd.fnBody, fallbackMap, origOpInfo),
+                        })
+                    )
+                );
+                let globalsFb = listMap(globals1, (g: GlobalValDef) -> GlobalValDef {
+                    gvName: g.gvName, gvSpan: g.gvSpan,
+                    gvTy: rewriteTypeWithMap(g.gvTy, fallbackMap),
+                    gvInit: rewriteTermMono(g.gvInit, fallbackMap, origOpInfo),
+                });
+                let (opLookup, abortEffs, l3Effs) = buildFinalEffectMaps(effReg, fnsFb, fnNames0, globalsFb, ctx.kAdtReg, abortCls1, useCps);
+                EffPlanOut {
+                    epoFns: fnsFb, epoFnNames: fnNames0, epoGlobals: globalsFb,
+                    epoEffectReg: effReg, epoOpLookup: opLookup,
+                    epoAbortEffs: abortEffs, epoL3Effs: l3Effs,
+                    epoAbortClsSet: abortCls1, epoAbortSlots: abortSlots1,
+                }
+            } else {
+                let outNames = sortUniqueStrings(@sw.swOutNamesRev);
+                let (abortCls2, abortSlots2) = computeAbortClsAndSlots(sw.swOutFns, outNames, newGlobals);
+                let (opLookup, abortEffs, l3Effs) = buildFinalEffectMaps(sw.swEffReg, sw.swOutFns, outNames, newGlobals, ctx.kAdtReg, abortCls2, useCps);
+                EffPlanOut {
+                    epoFns: sw.swOutFns, epoFnNames: outNames, epoGlobals: newGlobals,
+                    epoEffectReg: sw.swEffReg, epoOpLookup: opLookup,
+                    epoAbortEffs: abortEffs, epoL3Effs: l3Effs,
+                    epoAbortClsSet: abortCls2, epoAbortSlots: abortSlots2,
+                }
+            }
+        }
+    }
+}
