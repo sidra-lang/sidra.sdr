@@ -30,7 +30,7 @@ def run(
         # worker runs headroom on heavy 64-bit BV queries (e.g. popcount/rand)
         # without adding any latency to queries that prove quickly.
         cmd = [cmd[0], "verify", "--timeout", "15000", *cmd[2:]]
-    return subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=cwd, timeout=timeout)
+    return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, cwd=cwd, timeout=timeout)
 
 
 def fn_ir_block(ir_text: str, fn_name: str) -> str:
@@ -4407,8 +4407,13 @@ def _run_solver_invariants(sidra: str, z3: str) -> None:
                            "\n".join(instances + specs) + "\ndef main(): Void = ()\n")
             check = run([sidra, "check"], env=env, cwd=p)
             assert check.returncode == 0, check.stderr
-            emit = run([sidra, "-e", "-o", str(p / "out.ll")], env=env, cwd=p)
+            out_ll = p / "out.ll"
+            out_ll.unlink(missing_ok=True)
+            emit = run([sidra, "build", "-e", "-o", str(out_ll)], env=env, cwd=p)
             assert emit.returncode == 0, emit.stderr
+            assert out_ll.is_file() and any(
+                line.startswith("define ") for line in out_ll.read_text(encoding="utf-8").splitlines()
+            ), f"jobs={jobs} out_ll={out_ll} stderr={emit.stderr!r}"
             result = run([sidra, "verify", "--json", "--solver", z3], env=env, cwd=p)
             assert result.returncode == 0, result
             assert json.loads(result.stdout)["proved"] == 2
