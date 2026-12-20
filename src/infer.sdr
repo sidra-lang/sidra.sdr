@@ -1,7 +1,7 @@
 // Hindley-Milner Type Inference, Auto-Borrow / `ScopedPtr` Solver,
 // Maranget Pattern Exhaustiveness, Contract Purity, and Mode Erasure (`infer`)
 
-use call_graph.{reverseCalls, markCallers}
+use call_graph.{reverseCalls, markCallers, recursiveFns}
 use sym.symIntern
 use std.option.{Option, Some, None, mapOption, unwrapOr}
 use std.result.{Result, Ok, Err}
@@ -9,7 +9,7 @@ use std.list.{listRev, listAppend, listLen, listMap, listFilter}
 use std.control.{lookup, forEach, tryForEach, tryMap, foldl, any, all, findMap}
 use std.vec.{Vec, vecLen, vecPush, vecGetOr, vecToList}
 use std.bytes.{bytesNew, bytesPushStr, bytesPushByte, bytesToString}
-use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove, mapKeys, mapEntries, mapLen}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove, mapClear, mapKeys, mapEntries, mapLen}
 use std.str.{intToStr, strJoin, strStartsWith, strContains}
 use std.conc.{Task, spawn, chanUnbounded, chanSend, chanRecv, chanClose, waitAll}
 use sys.env.getEnv
@@ -82,7 +82,7 @@ use infer.unify.{
     TySubstTxnMark, tySubstPushTxn, tySubstCommitNestedTxn, tySubstRollbackNestedTxn,
     tySubstAddPolyOrigin, tySubstPropagatePolyOrigin, tySubstGetPolyOrigins, tySubstClearPolyOrigins, tySubstSlotTrailLen, tySubstCollectBoundPolySince,
     freshSlotOwnedBefore, importTrialType, importTrialTypeRec,
-    freezeMap, freezeMapWithOverlay, frozenMapEmpty,
+    freezeMap, freezeMapWithOverlay, frozenMapEmpty, frozenSetEmpty,
     ParFrozenCtx, buildParFrozenCtx, ParInferSnapshot, buildParInferSnapshot, initWorkerInferCtx, emitInferWarn, LamFrame, InferCtx, currentEnclosingCaps,
     modulePrefixOf, instancesForConcept, TypeEnv, EnvBase, EnvBaseMap,
     envLookup, envLookupWithDepth, envCandidateNames, envExtendAt, envExtendManyAt,
@@ -9258,7 +9258,8 @@ def inferCleanUnannSccs(
     cleanForms: Map String Form,
     defByIdent: Map String Def,
     reachNodes: List String,
-    orderedSccs: List (List String)
+    orderedSccs: List (List String),
+    envBase: EnvBase
 ): Result Void String = {
     let cleanPh: Map String Type = mapNew();
     forEach(reachNodes, unm -> {
@@ -9281,7 +9282,7 @@ def inferCleanUnannSccs(
         tryForEach(sccNodes, unm -> match mapGet(defByIdent, unm) {
             Some(ud) -> match ud.item {
                 ItForm(uf) -> {
-                    cleanCtx.curMod <- unwrapOr(mapGet(cleanCtx.mutDefModOwner, ud.ident), modulePrefixOf(ud.ident));
+                    cleanCtx.curMod <- unwrapOr(ctxGetDefModOwner(cleanCtx, ud.ident), modulePrefixOf(ud.ident));
                     cleanCtx.curGiven <- Nil;
                     cleanCtx.curAnnotVs <- Nil;
                     cleanCtx.wanted <- Nil;
@@ -9291,7 +9292,7 @@ def inferCleanUnannSccs(
                     cleanCtx.curDefEffectsActive <- ctxDefUsesEffects(cleanCtx, ud.ident);
                     cleanCtx.curEffRow <- tyEffEmpty();
                     cleanCtx.curEffAllowOnlyParamVars <- false;
-                    let uEnv = TypeEnv { locals: sccLocals, localDepths: listMap(sccLocals, _ -> -1), base: EnvBaseMap(cleanBase) };
+                    let uEnv = TypeEnv { locals: sccLocals, localDepths: listMap(sccLocals, _ -> -1), base: envBase };
                     let infU = inferFormExpected(cleanCtx, uEnv, Form { pos: uf.pos, ty: uf.ty, annot: None, node: uf.node }, None)?;
                     cleanCtx.curDefOuterCap <- None;
                     if (@cleanCtx.curEffAllowOnlyParamVars) {
@@ -9644,7 +9645,7 @@ def recheckDefWithCleanUnann(
                 forEach(mapGet(baseMap, k), v -> mapInsert(cleanBase, k, v))
             );
             let cleanForms: Map String Form = mapNew();
-            inferCleanUnannSccs(cleanCtx, cleanBase, cleanForms, defByIdent, reachNodes, orderedSccs)?;
+            inferCleanUnannSccs(cleanCtx, cleanBase, cleanForms, defByIdent, reachNodes, orderedSccs, EnvBaseMap(cleanBase))?;
             let _ = recheckAnnotatedDefInCleanCtx(cleanCtx, cleanBase, expandedRetCaps, d, f, escm)?;
             Ok(())
         };
@@ -9920,7 +9921,7 @@ def recheckLetFwdDefsWithCleanUnann(
         let schemeChangedSet: Map String Bool = mapNew();
         match orderedSccs {
             Nil -> (),
-            _ -> inferCleanUnannSccs(cleanCtx, cleanBase, cleanForms, defByIdent, reachNodes, orderedSccs)?,
+            _ -> inferCleanUnannSccs(cleanCtx, cleanBase, cleanForms, defByIdent, reachNodes, orderedSccs, EnvBaseMap(cleanBase))?,
         };
 
         let cleanInferred: Map String Bool = mapNew();
@@ -10054,7 +10055,7 @@ def recheckLetFwdDefsWithCleanUnann(
                                                 Nil -> (),
                                                 _ -> {
                                                     let sccCtx = cloneInferCtxForRecheckFast(cleanCtx);
-                                                    match inferCleanUnannSccs(sccCtx, cleanBase, cleanForms, defByIdent, dirtyNodes, dirtySccs) {
+                                                    match inferCleanUnannSccs(sccCtx, cleanBase, cleanForms, defByIdent, dirtyNodes, dirtySccs, EnvBaseMap(cleanBase)) {
                                                         Ok(()) -> {
                                                             forEach(dirtyNodes, m -> mapInsert(cleanInferred, m, true));
                                                             membersToCheck <- dirtyNodes
@@ -10320,6 +10321,80 @@ def syncInstanceCapsFromBaseMap(
     }
 }
 
+// Schedule a dependency frontier of one FIFO wave. A later item may run
+// against the snapshot only if it cannot read an earlier item's publication.
+// Global and instance implementations can change implicit inputs: end the
+// frontier before either. Never coalesce successive versions of a caller.
+def prepareCleanFrontier(
+    ctx: InferCtx, base: Map String Scheme, defs: Map String Def,
+    queue: List String, blocked: Map String Bool, placeholders: Map String Type,
+    impls: Map String (List (String, String)), ready: Map String Form, jobs: Int
+): Int = {
+    let before = mapNew();
+    let tasksRev: Cell (List ParInferTask) = cell Nil;
+    let n = cell 0;
+    let rest = cell queue;
+    while (true) {
+        match @rest {
+            Nil -> break,
+            Cons(nm, tail) -> {
+                if (mapContains(ctx.mutGlobalValSet, nm) || mapContains(impls, nm)) break;
+                if (mapContains(placeholders, nm) && !mapContains(blocked, nm)) {
+                    match mapGet(defs, nm) {
+                        Some(d) -> match d.item {
+                            ItForm(f) -> {
+                                if (anyNode(f, e -> match e.node {
+                                    ExVar(v) -> mapContains(before, v),
+                                    ExAmbigCond(_) -> true,
+                                    _ -> false,
+                                })) break;
+                                tasksRev <- Cons(ParInferTask {
+                                    pitIdx: @n, pitDef: d, pitForm: f, pitSeedScm: ScmSlot,
+                                    pitRetCaps: Nil, pitIsExpandedAnnot: false, pitRecordQueries: false,
+                                }, @tasksRev);
+                                n <- @n + 1
+                            },
+                            _ -> (),
+                        },
+                        None -> (),
+                    }
+                };
+                mapInsert(before, nm, true);
+                rest <- tail
+            },
+        }
+    };
+    if (@n >= 4) {
+        let t = match getEnv("SIDRA_TIME_PHASES") { Some("1") -> monotonicNanos(), _ -> 0 };
+        // Unlike Pass 6, the clean base already has the committed globals.
+        // Preserve their mode variables exactly as the serial recheck does.
+        let frozen = ParFrozenCtx {
+            ..buildParFrozenCtx(ctx),
+            pfcGlobalValTypes: freezeMap(ctx.mutGlobalValTypes),
+            pfcUnresolvedGlobals: frozenSetEmpty(),
+        };
+        let snap = buildParInferSnapshot(frozen, freezeMap(base), None);
+        let tasks = listRev(@tasksRev);
+        let results = arrayNew(@n, None);
+        let diag = diagSnapshotErrorState();
+        diagSetParallelActive(true);
+        let start = if (t > 0) monotonicNanos() else 0;
+        let _ = runInferBatch(snap, tasks, results, jobs, true);
+        diagSetParallelActive(false);
+        diagRestoreErrorState(diag);
+        let ok = all(tasks, task -> match arrayGet(results, task.pitIdx) {
+            Some(ParCleanForm(_, _)) -> true,
+            _ -> false,
+        });
+        if (ok) forEach(tasks, task -> match arrayGet(results, task.pitIdx) {
+            Some(ParCleanForm(_, f)) -> mapInsert(ready, task.pitDef.ident, f),
+            _ -> (),
+        });
+        if (t > 0) eprintLn("[phase] frontier n=" + intToStr(@n) + " ready=" + intToStr(mapLen(ready)) + " freeze_us=" + intToStr((start - t) / 1000));
+        if (!ok) -1 else mapLen(before)
+    } else mapLen(before)
+}
+
 // Re-verify callers that ran before (or in parallel with) a callee whose Pass 6 / post-finalize
 // scheme gained hidden capability/mode obligations (`Cap`, `InstCap`, `InstAuto`, `NoScoped`,
 // opaque `$Cap`, or shared mode vars), propagating changes to a cycle-safe fixed point.
@@ -10349,6 +10424,7 @@ def recheckForwardCapCallers(
     allDefs: List Def,
     inferredDefs: List Def,
     cleanUpdatedForms: Map String Form,
+    jobs: Int,
     recordDefErr: (Int, String) -> Void,
     extraErrsRev: Cell (List String)
 ): Void = {
@@ -10493,11 +10569,16 @@ def recheckForwardCapCallers(
                     let lastPublishedEnc: Map String String = mapNew();
                     let seenEncByDef: Map String (Map String Bool) = mapNew();
                     let seenPubFallback: Map String Bool = mapNew();
-                    let recordErr = (dnm: String, errMsg: String) ->
+                    let ready: Map String Form = mapNew();
+                    let parallel = cell (jobs > 1 && mapLen(inQueue) >= 48);
+                    let recordErr = (dnm: String, errMsg: String) -> {
+                        parallel <- false;
+                        mapClear(ready);
                         match mapGet(defIdxByIdent, dnm) {
                             Some(idx) -> recordDefErr(idx, errMsg),
                             None -> extraErrsRev <- Cons(errMsg, @extraErrsRev),
                         };
+                    };
                     let publishAndPropagate = (m: String, newScm: Scheme, newFormOpt: Option Form) -> {
                         let prevEnc = match mapGet(lastPublishedEnc, m) {
                             Some(pe) -> pe,
@@ -10618,7 +10699,7 @@ def recheckForwardCapCallers(
                                         let savedEntriesRev: Cell (List (String, Option Scheme)) = cell Nil;
                                         forEach(sccNodes, unm -> savedEntriesRev <- Cons((unm, mapGet(cleanBase, unm)), @savedEntriesRev));
                                         let preCleanForms: Map String Form = mapNew();
-                                        match inferCleanUnannSccs(preCleanCtx, cleanBase, preCleanForms, defByIdent, sccNodes, [sccNodes]) {
+                                        match inferCleanUnannSccs(preCleanCtx, cleanBase, preCleanForms, defByIdent, sccNodes, [sccNodes], EnvBaseMap(cleanBase)) {
                                             Ok(()) ->
                                                 forEach(sccNodes, unm ->
                                                     forEach(mapGet(cleanBase, unm), ns ->
@@ -10649,6 +10730,18 @@ def recheckForwardCapCallers(
                             }
                         }
                     };
+                    let blocked = if (@parallel) recursiveFns(reverseCalls(callersOf), callersOf) else mapNew();
+                    if (@parallel) {
+                        forEach(mapKeys(pollutedPh), k -> mapInsert(blocked, k, true));
+                        forEach(mapKeys(expandedAnnots), k -> mapInsert(blocked, k, true));
+                        forEach(mapKeys(effFwdRecheckDefs), k -> mapInsert(blocked, k, true));
+                        // Auto concepts have no method implementations. Their rules,
+                        // including negative instances, are fixed throughout the batch.
+                        forEach(mapEntries(unresolvedConceptCallers), ((cn, names)) ->
+                            if (!ctxIsAutoConcept(ctx, cn)) forEach(names, k -> mapInsert(blocked, k, true))
+                        )
+                    };
+                    let left = cell 0;
                     let running = cell true;
                     while (@running) {
                         let nextOpt = match @qFront {
@@ -10661,6 +10754,13 @@ def recheckForwardCapCallers(
                         match nextOpt {
                             None -> running <- false,
                             Some(dnm) -> {
+                                if (@parallel) {
+                                    if (@left <= 0) {
+                                        left <- prepareCleanFrontier(cleanCtx, cleanBase, defByIdent, Cons(dnm, @qFront), blocked, placeholders, implToInsts, ready, jobs);
+                                        if (@left < 0) parallel <- false
+                                    };
+                                    left <- @left - 1
+                                };
                                 let _ = mapRemove(inQueue, dnm);
                                 let alreadyFailed = match mapGet(defIdxByIdent, dnm) {
                                     Some(idx) -> arrayGet(defFailedArr, idx),
@@ -10675,10 +10775,14 @@ def recheckForwardCapCallers(
                                                         publishAndPropagate(d.ident, cleanScm, Some(cleanForm)),
                                                     Err(e) -> recordErr(d.ident, e),
                                                 },
-                                                None ->
-                                                    if (mapContains(placeholders, d.ident)) {
+                                                None -> match mapGet(ready, d.ident) {
+                                                    Some(nf) -> {
+                                                        let _ = mapRemove(ready, d.ident);
+                                                        publishAndPropagate(d.ident, nf.ty, Some(nf))
+                                                    },
+                                                    None -> if (mapContains(placeholders, d.ident)) {
                                                         let sccCtx = cloneInferCtxForRecheckFast(cleanCtx);
-                                                        match inferCleanUnannSccs(sccCtx, cleanBase, cleanForms, defByIdent, [d.ident], [[d.ident]]) {
+                                                        match inferCleanUnannSccs(sccCtx, cleanBase, cleanForms, defByIdent, [d.ident], [[d.ident]], EnvBaseMap(cleanBase)) {
                                                             Ok(()) ->
                                                                 forEach(mapGet(cleanBase, d.ident), ns ->
                                                                     publishAndPropagate(d.ident, ns, mapGet(cleanForms, d.ident))
@@ -10686,6 +10790,7 @@ def recheckForwardCapCallers(
                                                             Err(e) -> recordErr(d.ident, e),
                                                         }
                                                     },
+                                                },
                                             },
                                             _ -> (),
                                         },
@@ -13837,6 +13942,7 @@ data ParInferDefResult {
     ParDefErr(ParInferDefErr),
     ParDefNeedSeq(Int),
     ParDefNamedLeak(Int),
+    ParCleanForm(Int, Form),
 }
 
 def isClosedExplicitScheme(scm: Scheme): Bool = {
@@ -14173,26 +14279,54 @@ def parInferSplitChunks(tasks: List ParInferTask, chunkSz: Int): List (List ParI
 def hasNonModeTypeParams(scm: Scheme): Bool =
     any(schemeTypeParams(scm), v -> !isModeVarName(v))
 
+// Clean singleton SCCs use the same snapshot and worker pool as Pass 6.
+// The recursive binder is local. Only this invocation owns the placeholder,
+// substitution, and output maps, even when a worker handles several tasks.
+def inferBatchDef(wCtx: InferCtx, wBase: EnvBase, task: ParInferTask, clean: Bool): ParInferDefResult = {
+    if (!clean) parInferOneDef(wCtx, wBase, task)
+    else {
+        let ctx = cloneInferCtxForRecheckFast(wCtx);
+        let nm = task.pitDef.ident;
+        let defs = mapNew();
+        mapInsert(defs, nm, task.pitDef);
+        let forms = mapNew();
+        match inferCleanUnannSccs(ctx, mapNew(), forms, defs, [nm], [[nm]], wBase) {
+            Ok(()) -> match mapGet(forms, nm) {
+                Some(f) if (!@ctx.parNeedSeq) -> ParCleanForm(task.pitIdx, f),
+                _ -> ParDefNeedSeq(task.pitIdx),
+            },
+            Err(_) -> ParDefNeedSeq(task.pitIdx),
+        }
+    }
+}
+
 def parInferRunBatchInto(
+    snap: ParInferSnapshot, tasks: List ParInferTask,
+    results: MutArray (Option ParInferDefResult), maxJobs: Int
+): Bool = runInferBatch(snap, tasks, results, maxJobs, false)
+
+def runInferBatch(
     snap: ParInferSnapshot,
     tasks: List ParInferTask,
     results: MutArray (Option ParInferDefResult),
-    maxJobs: Int
+    maxJobs: Int,
+    clean: Bool
 ): Bool = {
     let tPh = match getEnv("SIDRA_TIME_PHASES") { Some("1") -> true, _ -> false };
     let nTasks = listLen(tasks);
     if (nTasks == 0) false
-    else if (maxJobs <= 1 || nTasks <= 12) {
+    else if (maxJobs <= 1 || (!clean && nTasks <= 12)) {
         let tBeforeDef = if (tPh) monotonicNanos() else 0;
         let (wCtx, wBase) = initWorkerInferCtx(snap);
         let tAfterInit = if (tPh) monotonicNanos() else 0;
         if (tPh) eprintLn("[phase] worker1_init_ms=" + intToStr((tAfterInit - tBeforeDef) / 1000000));
         let sawNamedLeak = cell false;
         forEach(tasks, task -> {
-            let r = parInferOneDef(wCtx, wBase, task);
+            let r = inferBatchDef(wCtx, wBase, task, clean);
             match r {
                 ParDefOk(ok) -> arraySet(results, ok.pdiIdx, Some(r)),
                 ParDefErr(pe) -> arraySet(results, pe.pdeIdx, Some(r)),
+                ParCleanForm(idx, _) -> arraySet(results, idx, Some(r)),
                 ParDefNeedSeq(idx) -> arraySet(results, idx, Some(r)),
                 ParDefNamedLeak(idx) -> {
                     sawNamedLeak <- true;
@@ -14204,11 +14338,11 @@ def parInferRunBatchInto(
     } else {
         let tParBatch0 = if (tPh) monotonicNanos() else 0;
         let maxW = if (maxJobs > 8) 8 else maxJobs;
-        let byWork = (nTasks + 15) / 16;
+        let byWork = if (clean) nTasks else (nTasks + 15) / 16;
         let effWorkers = if (byWork < maxW) byWork else maxW;
         let targetChunks = effWorkers * 6;
         let rawChunkSz = nTasks / targetChunks;
-        let chunkSz = if (rawChunkSz < 12) 12 else if (rawChunkSz > 48) 48 else rawChunkSz;
+        let chunkSz = if (clean) 1 else if (rawChunkSz < 12) 12 else if (rawChunkSz > 48) 48 else rawChunkSz;
         let chunks = parInferSplitChunks(tasks, chunkSz);
         let nChunks = listLen(chunks);
         let workers = if (effWorkers > nChunks) nChunks else effWorkers;
@@ -14231,7 +14365,7 @@ def parInferRunBatchInto(
                         None -> running <- false,
                         Some(chunk) -> {
                             let outRev: Cell (List ParInferDefResult) = cell Nil;
-                            forEach(chunk, task -> outRev <- Cons(parInferOneDef(wCtx, wBase, task), @outRev));
+                            forEach(chunk, task -> outRev <- Cons(inferBatchDef(wCtx, wBase, task, clean), @outRev));
                             let _ = chanSend(resCh, listRev(@outRev));
                             ()
                         },
@@ -14252,6 +14386,7 @@ def parInferRunBatchInto(
                     forEach(chunkRes, r -> match r {
                         ParDefOk(ok) -> arraySet(results, ok.pdiIdx, Some(r)),
                         ParDefErr(pe) -> arraySet(results, pe.pdeIdx, Some(r)),
+                        ParCleanForm(idx, _) -> arraySet(results, idx, Some(r)),
                         ParDefNeedSeq(idx) -> arraySet(results, idx, Some(r)),
                         ParDefNamedLeak(idx) -> {
                             sawNamedLeak <- true;
@@ -15906,6 +16041,7 @@ def inferProgramPass6And7(
                                     dirtySeedsRev <- Cons(d.ident, @dirtySeedsRev)
                                 }
                             },
+                            Some(ParCleanForm(_, _)) -> (),
                             Some(ParDefNamedLeak(_)) -> (),
                             None ->
                                 if (!isSkippedOrStub) {
@@ -17034,7 +17170,7 @@ def inferProgramPass6And7(
         parPolySet, parSeedSchemes, parOrigSeedSchemes, @parFreeRefsArr, p7CallersBuilt, p7CallersOf, postPass6Changed, effFwdRecheckDefs, capInstances,
         instCallers, unresolvedConceptCallers,
         allDefs, inferredDefs,
-        cleanUpdatedForms, recordDefErr, extraErrsRev
+        cleanUpdatedForms, if (mapLen(dupTopIdents) == 0) maxInferJobs else 1, recordDefErr, extraErrsRev
     );
     let tP7_fwd = if (tPh) monotonicNanos() else 0;
 
