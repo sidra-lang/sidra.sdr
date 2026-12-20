@@ -29,7 +29,7 @@ assert_check_fails() {
     esac
 }
 
-# 1. Nested multi-layer lambda captures ($Scoped, !Send, shadowing across let/match/for, contract pause, late unification)
+# 1. Nested multi-layer lambda captures (!NoScoped, !Send, shadowing across let/match/for, contract pause, late unification)
 cat > "$TMP_DIR/nested_capture_ok.sdr" << 'EOF'
 use std.str.intToStr
 use std.option.{Option, Some, None}

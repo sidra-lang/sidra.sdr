@@ -1,7 +1,7 @@
 #!/bin/sh
 # Wave B (purity SSOT + resumeWith split) regression suite:
 # - Single-source-of-truth `builtins.primEffectsOf` purity table (contracts, SMT, pure LICM, codegen)
-#   and `$Scoped` doc/comment cleanup.
+#   and `NoScoped` doc/comment cleanup.
 # - `resume(v)` (1-arg implicit) vs `resumeWith(k, v)` (2-arg first-class) split with zero shadowing.
 # - Multi-module `.sdri` `SIDRA_CACHE_STATS=1` warm hit + edit invalidation + `SIDRA_JOBS=1/4` parity.
 set -eu
