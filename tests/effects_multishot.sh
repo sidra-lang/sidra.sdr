@@ -52,20 +52,62 @@ run_all_modes() {
     fi
 }
 
-expect_panic_native() {
+expect_panic_all_targets() {
     name="$1"
     src="$2"
     pattern="$3"
-    "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$src" -o "$TMP_DIR/${name}$EXE_EXT"
+
     set +e
-    out="$("$TMP_DIR/${name}$EXE_EXT" 2>&1)"
+    out="$("$ABS_SIDRA_BIN" eval --no-project --no-cache - < "$src" 2>&1)"
     rc=$?
     set -e
     if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -Eq "$pattern"; then
-        echo "FAIL [$name]: expected panic matching '$pattern', got rc=$rc out=$out" >&2
+        echo "FAIL [${name}_eval]: expected panic matching '$pattern', got rc=$rc out=$out" >&2
         exit 1
     fi
-    echo "PASS [$name]"
+
+    "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$src" -o "$TMP_DIR/${name}_o2$EXE_EXT"
+    set +e
+    out="$("$TMP_DIR/${name}_o2$EXE_EXT" 2>&1)"
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -Eq "$pattern"; then
+        echo "FAIL [${name}_native_o2]: expected panic matching '$pattern', got rc=$rc out=$out" >&2
+        exit 1
+    fi
+
+    "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" --dev "$src" -o "$TMP_DIR/${name}_dev$EXE_EXT"
+    set +e
+    out="$("$TMP_DIR/${name}_dev$EXE_EXT" 2>&1)"
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -Eq "$pattern"; then
+        echo "FAIL [${name}_native_dev]: expected panic matching '$pattern', got rc=$rc out=$out" >&2
+        exit 1
+    fi
+
+    if command -v node >/dev/null 2>&1; then
+        "$ABS_SIDRA_BIN" build --no-project --no-cache --target js -O2 "$src" -o "$TMP_DIR/${name}_js.mjs"
+        set +e
+        out="$(node "$TMP_DIR/${name}_js.mjs" 2>&1)"
+        rc=$?
+        set -e
+        if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -Eq "$pattern"; then
+            echo "FAIL [${name}_js]: expected panic matching '$pattern', got rc=$rc out=$out" >&2
+            exit 1
+        fi
+
+        "$ABS_SIDRA_BIN" build --no-project --no-cache --target wasm-gc -O2 "$src" -o "$TMP_DIR/${name}_wgc.wasm"
+        set +e
+        out="$(run_wgc "$TMP_DIR/${name}_wgc.wasm" "$TMP_DIR/${name}_wgc.mjs" 2>&1)"
+        rc=$?
+        set -e
+        if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -Eq "$pattern"; then
+            echo "FAIL [${name}_wgc]: expected panic matching '$pattern', got rc=$rc out=$out" >&2
+            exit 1
+        fi
+    fi
+    echo "PASS [${name}_all_targets]"
     PASS=$((PASS + 1))
 }
 
@@ -336,14 +378,14 @@ def main(): Void = {
 EOF
 run_all_modes "t04_hybrid_nesting" "$TMP_DIR/t04_hybrid_nesting.sdr" "15|11|32|[1,11,][1,21,][2,12,][2,22,]|3:DD|10:6|6|10,bad,30,"
 
-# Verify Native hybrid IR: `t04_hybrid_nesting` uses BOTH Fiber (`@sdr_eff_run`) AND CPS (`$EffCpsStep`)!
+# Verify Native hybrid IR: `t04_hybrid_nesting` has BOTH actual Fiber `call ... @sdr_eff_run` AND CPS `define ... eff_cps`!
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -e "$TMP_DIR/t04_hybrid_nesting.sdr" -o "$TMP_DIR/t04_hybrid.ll"
-if ! grep -q "@sdr_eff_run" "$TMP_DIR/t04_hybrid.ll"; then
-    echo "FAIL [t04_hybrid_ir_fiber]: expected one-shot takeYield/dualOneShot to remain Native Fiber (@sdr_eff_run)" >&2
+if ! grep -Eq "call [^@]*@sdr_eff_run\(" "$TMP_DIR/t04_hybrid.ll"; then
+    echo "FAIL [t04_hybrid_ir_fiber]: expected actual call to @sdr_eff_run for one-shot takeYield/dualOneShot" >&2
     exit 1
 fi
-if ! grep -q "eff_cps" "$TMP_DIR/t04_hybrid.ll"; then
-    echo "FAIL [t04_hybrid_ir_cps]: expected multi-shot Choice/dualMultiShot to use Selective CPS" >&2
+if ! grep -Eq "^define .*eff_cps" "$TMP_DIR/t04_hybrid.ll"; then
+    echo "FAIL [t04_hybrid_ir_cps]: expected defined eff_cps functions for multi-shot Choice/dualMultiShot" >&2
     exit 1
 fi
 echo "PASS [t04_hybrid_ir_coexistence]"
@@ -386,7 +428,7 @@ def main(): Int = match Flip.flip() {
     },
 }
 EOF
-expect_panic_native "t05b_multi_resume_after_disc" "$TMP_DIR/t05b_multi_resume_after_disc.sdr" "continuation already discontinued"
+expect_panic_all_targets "t05b_multi_resume_after_disc" "$TMP_DIR/t05b_multi_resume_after_disc.sdr" "continuation already discontinued"
 
 # 6. Evacuating STW GC stress + multicore fiberSpawn (atomic __effNextPromptId) on Native
 cat > "$TMP_DIR/t06_gc_and_fibers.sdr" << 'EOF'
@@ -484,5 +526,145 @@ assert_eq "t08_order_indep" "$("$TMP_DIR/t08_a$EXE_EXT")" "$("$TMP_DIR/t08_b$EXE
 out_j1="$(SIDRA_JOBS=1 "$ABS_SIDRA_BIN" eval --no-project --no-cache - < "$TMP_DIR/t08_order_a.sdr")"
 out_j4="$(SIDRA_JOBS=4 "$ABS_SIDRA_BIN" eval --no-project --no-cache - < "$TMP_DIR/t08_order_a.sdr")"
 assert_eq "t08_jobs_1_vs_4" "$out_j1" "$out_j4"
+
+# 9. R1 Regressions (P1-1 per-arm one-shot enforcement inside mixed-shot op across all 4 targets)
+cat > "$TMP_DIR/t09a_mixed_arm_oneshot.sdr" << 'EOF'
+use std.str.intToStr
+effect Ask { def ask(b: Bool): Int }
+def main(): Void = printLn(intToStr(match Ask.ask(true) + 10 {
+    effect Ask.ask(true), k -> resumeWith(k, 1) + resumeWith(k, 2),
+    effect Ask.ask(false), multi u -> resumeWith(u, 3) + resumeWith(u, 4),
+}))
+EOF
+expect_panic_all_targets "t09a_mixed_arm_oneshot" "$TMP_DIR/t09a_mixed_arm_oneshot.sdr" "continuation already resumed"
+
+cat > "$TMP_DIR/t09b_mixed_arm_rev.sdr" << 'EOF'
+use std.str.intToStr
+effect Ask { def ask(b: Bool): Int }
+def main(): Void = printLn(intToStr(match Ask.ask(true) + 10 {
+    effect Ask.ask(false), multi u -> resumeWith(u, 3) + resumeWith(u, 4),
+    effect Ask.ask(true), k -> resumeWith(k, 1) + resumeWith(k, 2),
+}))
+EOF
+expect_panic_all_targets "t09b_mixed_arm_rev" "$TMP_DIR/t09b_mixed_arm_rev.sdr" "continuation already resumed"
+
+cat > "$TMP_DIR/t09c_mixed_arm_guarded.sdr" << 'EOF'
+use std.str.intToStr
+effect Ask { def ask(b: Bool): Int }
+def main(): Void = printLn(intToStr(match Ask.ask(true) + 10 {
+    effect Ask.ask(b), k if (b) -> resumeWith(k, 1) + resumeWith(k, 2),
+    effect Ask.ask(_), multi u -> resumeWith(u, 3) + resumeWith(u, 4),
+}))
+EOF
+expect_panic_all_targets "t09c_mixed_arm_guarded" "$TMP_DIR/t09c_mixed_arm_guarded.sdr" "continuation already resumed"
+
+cat > "$TMP_DIR/t09d_mixed_arm_autopromote.sdr" << 'EOF'
+use std.str.intToStr
+effect Ask { def ask(b: Bool): Int }
+def main(): Void = printLn(intToStr(match Ask.ask(true) + 10 {
+    effect Ask.ask(true), k -> resumeWith(k, 1) + resumeWith(k, 2),
+    effect Ask.ask(false) -> resume(3) + resume(4),
+}))
+EOF
+expect_panic_all_targets "t09d_mixed_arm_autopromote" "$TMP_DIR/t09d_mixed_arm_autopromote.sdr" "continuation already resumed"
+
+cat > "$TMP_DIR/t09e_mixed_arm_multi_hit.sdr" << 'EOF'
+use std.str.intToStr
+effect Ask { def ask(b: Bool): Int }
+def main(): Void = printLn(intToStr(match Ask.ask(false) + 10 {
+    effect Ask.ask(true), k -> resumeWith(k, 1) + resumeWith(k, 2),
+    effect Ask.ask(false), multi u -> resumeWith(u, 3) + resumeWith(u, 4),
+}))
+EOF
+run_all_modes "t09e_mixed_arm_multi_hit" "$TMP_DIR/t09e_mixed_arm_multi_hit.sdr" "27"
+
+# 10. R1 Regressions (P1-2 first-class/aliased implicit `resume` & P1-3 false-guard fallthrough + nested replay)
+cat > "$TMP_DIR/t10_alias_hof_guard_nested.sdr" << 'EOF'
+use std.str.intToStr
+effect Ask { def ask(): Int }
+effect Flip { def flip(): Int }
+
+def twice(f: Int -> Int): Int = f(1) + f(2)
+
+def runAlias(): Int = match Ask.ask() + 10 {
+    effect Ask.ask() -> { let r = resume; r(1) + r(2) },
+}
+
+def runAliasLoop(): Int = match Ask.ask() + 10 {
+    effect Ask.ask() -> {
+        let r = resume;
+        let i = cell 0;
+        while (@i < 2) { let _ = r(@i); i <- @i + 1 };
+        @i
+    },
+}
+
+def runHof(): Int = match Ask.ask() + 10 {
+    effect Ask.ask() -> twice(resume),
+}
+
+def runGuardFallthrough(): Int = match Ask.ask() + 10 {
+    effect Ask.ask() -> match 1 { v if (resume(v) == 0) -> 0, _ -> resume(2) },
+}
+
+def runSiblingGuardFallthrough(): Int = match Ask.ask() + 10 {
+    effect Ask.ask() if (resume(1) == 0) -> 0,
+    effect Ask.ask() -> resume(2),
+}
+
+def runNestedReplay(): Int = match Ask.ask() + 10 {
+    effect Ask.ask() -> match Flip.flip() {
+        v -> resume(v),
+        effect Flip.flip(), multi k -> resumeWith(k, 1) + resumeWith(k, 2),
+    },
+}
+
+def main(): Void = printLn(
+    intToStr(runAlias()) + "|" + intToStr(runAliasLoop()) + "|" + intToStr(runHof())
+    + "|" + intToStr(runGuardFallthrough()) + "|" + intToStr(runSiblingGuardFallthrough())
+    + "|" + intToStr(runNestedReplay())
+)
+EOF
+run_all_modes "t10_alias_hof_guard_nested" "$TMP_DIR/t10_alias_hof_guard_nested.sdr" "23|2|23|12|12|23"
+
+# Mutually exclusive `if` with single implicit `resume` per branch stays Native Fiber (zero eff_cps)
+cat > "$TMP_DIR/t10b_ifonce_fiber.sdr" << 'EOF'
+use std.str.intToStr
+effect Ask { def ask(): Int }
+def main(): Void = printLn(intToStr(match Ask.ask() + 10 {
+    effect Ask.ask() -> if (true) resume(1) else resume(2),
+}))
+EOF
+run_all_modes "t10b_ifonce_fiber" "$TMP_DIR/t10b_ifonce_fiber.sdr" "11"
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -e "$TMP_DIR/t10b_ifonce_fiber.sdr" -o "$TMP_DIR/t10b_ifonce.ll"
+if grep -Eq "^define .*eff_cps" "$TMP_DIR/t10b_ifonce.ll"; then
+    echo "FAIL [t10b_ifonce_fiber_ir]: expected mutually exclusive if-resume to remain Native Fiber with zero eff_cps" >&2
+    exit 1
+fi
+echo "PASS [t10b_ifonce_fiber_ir]"
+PASS=$((PASS + 1))
+
+# 11. Multi-module cross-file `.sdri` cache & SIDRA_JOBS=1 vs 4 check
+mkdir -p "$TMP_DIR/mm_proj/src"
+cat > "$TMP_DIR/mm_proj/sidra.toml" << 'EOF'
+name = "mm_proj"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$TMP_DIR/mm_proj/src/helper.sdr" << 'EOF'
+pub def twice(f: Int -> Int): Int = f(1) + f(2)
+EOF
+cat > "$TMP_DIR/mm_proj/src/main.sdr" << 'EOF'
+use helper.twice
+use std.str.intToStr
+effect Ask { def ask(): Int }
+def main(): Void = {
+    let a = match Ask.ask() + 10 { effect Ask.ask() -> twice(resume) };
+    let b = match Ask.ask() + 10 { effect Ask.ask(), multi k -> resumeWith(k, 1) + resumeWith(k, 2) };
+    printLn(intToStr(a) + "|" + intToStr(b))
+}
+EOF
+(cd "$TMP_DIR/mm_proj" && SIDRA_JOBS=1 "$ABS_SIDRA_BIN" check >/dev/null && SIDRA_JOBS=4 "$ABS_SIDRA_BIN" check >/dev/null && "$ABS_SIDRA_BIN" build --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/mm_bin$EXE_EXT")
+assert_eq "t11_multimodule_cache" "23|23" "$("$TMP_DIR/mm_bin$EXE_EXT")"
 
 echo "All $PASS effects_multishot tests passed!"

@@ -357,26 +357,58 @@ def rewriteFreeResumeVar(f: Form, repl: String): Form = match f.node {
 def addUse(a: Int, b: Int): Int = if (a + b >= 2) 2 else a + b
 def maxUse(a: Int, b: Int): Int = if (a >= b) a else b
 
-// Static linearity / shot-count analyzer for continuation variables (`0`, `1`, or `2` = multi-shot).
-// Ignores `discontinue`/`tryDiscontinue` calls on explicit `, k` so one-shot handlers like `foldYield`
-// keep `AcL3OneShot`; treats loop bodies, nested inner effect arms, and captured implicit `resume` as `2`.
-def countFreeResumeUses(f: Form, varName: String, isImplicit: Bool): Int = {
-    let rec = (x: Form) -> countFreeResumeUses(x, varName, isImplicit);
+def countMatchArmsUses(arms: List MatchArm, varName: String): Int = {
+    let best = cell 0;
+    let priorGuards = cell 0;
+    forEach(arms, (a: MatchArm) ->
+        if (!patBindsName(a.pat, varName)) {
+            let gu = match a.guard { Some(g) -> countFreeResumeUses(g, varName), None -> 0 };
+            let bu = countFreeResumeUses(a.body, varName);
+            best <- maxUse(@best, addUse(@priorGuards, addUse(gu, bu)));
+            priorGuards <- addUse(@priorGuards, gu)
+        }
+    );
+    @best
+}
+
+// True when a nested `ExHandle` may invoke its value arms / continuation multiple times.
+def innerEffArmsMayMultiResume(eArms: List EffectArm): Bool = {
+    let multi = cell false;
+    let priorGuards = cell 0;
+    forEach(eArms, (ea: EffectArm) -> if (!@multi) {
+        if (ea.eaIsMulti) multi <- true
+        else match ea.eaContVar {
+            Some(_) -> (),
+            None ->
+                if (!any(ea.eaArgPats, p -> patBindsName(p, "resume"))) {
+                    let gu = match ea.eaGuard { Some(g) -> countFreeResumeUses(g, "resume"), None -> 0 };
+                    let bu = countFreeResumeUses(ea.eaBody, "resume");
+                    if (addUse(@priorGuards, addUse(gu, bu)) >= 2) multi <- true;
+                    priorGuards <- addUse(@priorGuards, gu)
+                },
+        }
+    });
+    @multi
+}
+
+// Static linearity / shot-count analyzer for implicit `resume` (`0`, `1`, or `2` = multi-shot).
+// Direct call `resume(arg)` counts as 1 (+ uses in `arg`); bare first-class value uses
+// (aliasing `let r = resume`, passing `twice(resume)`), closures, loops, false-guard fallthrough,
+// and nested multi-shot handler replay conservatively yield `2`.
+def countFreeResumeUses(f: Form, varName: String): Int = {
+    let rec = (x: Form) -> countFreeResumeUses(x, varName);
     let recOpt = (o: Option Form) -> match o { Some(x) -> rec(x), None -> 0 };
     match f.node {
-        ExVar(nm) -> if (nm == varName) 1 else 0,
-        ExApply(callee, args) -> match (callee.node, args) {
-            (ExVar(cn), Cons(a0, Nil))
-                if (!isImplicit && (cn == "discontinue" || cn == "tryDiscontinue" || cn == "$eff$discontinue" || cn == "$eff$try_discontinue")
-                    && match a0.node { ExVar(an) -> an == varName, _ -> false }) -> 0,
+        ExVar(nm) -> if (nm == varName) 2 else 0,
+        ExApply(callee, args) -> match callee.node {
+            ExVar(cn) if (cn == varName) ->
+                foldl(args, 1, (acc, a) -> addUse(acc, rec(a))),
             _ -> foldl(args, rec(callee), (acc, a) -> addUse(acc, rec(a))),
         },
         ExAbs(ps, _, _, bd) ->
             if (any(ps, (p: VarDecl) -> p.vname == varName)) 0
-            else {
-                let u = rec(bd);
-                if (u == 0) 0 else if (isImplicit) 2 else u
-            },
+            else if (rec(bd) > 0) 2
+            else 0,
         ExLet(vd, val, body) -> {
             let shadowsRhs = match val.node { ExAbs(_, _, _, _) if (vd.vname == varName) -> true, _ -> false };
             let uv = if (shadowsRhs) 0 else rec(val);
@@ -391,27 +423,19 @@ def countFreeResumeUses(f: Form, varName: String, isImplicit: Bool): Int = {
             else if (addUse(rec(body), recOpt(stopOpt)) > 0) 2
             else ui
         },
-        ExMatch(s, arms) -> {
-            let us = rec(s);
-            let ua = foldl(arms, 0, (acc, a: MatchArm) ->
-                if (patBindsName(a.pat, varName)) acc
-                else maxUse(acc, addUse(recOpt(a.guard), rec(a.body)))
-            );
-            addUse(us, ua)
-        },
+        ExMatch(s, arms) -> addUse(rec(s), countMatchArmsUses(arms, varName)),
         ExHandle(s, vArms, eArms) -> {
             let us = rec(s);
-            let uv = foldl(vArms, 0, (acc, a: MatchArm) ->
-                if (patBindsName(a.pat, varName)) acc
-                else maxUse(acc, addUse(recOpt(a.guard), rec(a.body)))
-            );
+            let uv = countMatchArmsUses(vArms, varName);
             let ue = foldl(eArms, 0, (acc, ea: EffectArm) -> {
                 let shadowed = any(ea.eaArgPats, p -> patBindsName(p, varName))
                     || match ea.eaContVar { Some(k) -> k == varName, None -> varName == "resume" };
                 if (shadowed) acc
                 else maxUse(acc, addUse(recOpt(ea.eaGuard), rec(ea.eaBody)))
             });
-            if (ue > 0) 2 else addUse(us, uv)
+            if (ue > 0) 2
+            else if (innerEffArmsMayMultiResume(eArms) && addUse(us, uv) > 0) 2
+            else addUse(us, uv)
         },
         _ -> {
             let acc = cell 0;
@@ -421,14 +445,38 @@ def countFreeResumeUses(f: Form, varName: String, isImplicit: Bool): Int = {
     }
 }
 
-def classifyL3ArmShot(ea: EffectArm, varName: String, isImplicit: Bool): ArmClass =
+def classifyL3ArmShot(ea: EffectArm, isImplicit: Bool): ArmClass =
     if (ea.eaIsMulti) AcL3Multi
     else if (!isImplicit) AcL3OneShot
     else {
-        let gu = match ea.eaGuard { Some(g) -> countFreeResumeUses(g, varName, isImplicit), None -> 0 };
-        let bu = countFreeResumeUses(ea.eaBody, varName, isImplicit);
+        let gu = match ea.eaGuard { Some(g) -> countFreeResumeUses(g, "resume"), None -> 0 };
+        let bu = countFreeResumeUses(ea.eaBody, "resume");
         if (addUse(gu, bu) >= 2) AcL3Multi else AcL3OneShot
     }
+
+// Single source of truth for whether an L3 operation requires multi-shot CPS lowering,
+// including sibling arm false-guard fallthrough on implicit `resume`.
+pub def opArmsNeedMultiShot(rwArms: List (EffectArm, ArmClass)): Bool = {
+    let multi = cell false;
+    let priorImplicitGuards = cell 0;
+    forEach(rwArms, pair -> if (!@multi) {
+        let (ea, cls) = pair;
+        match cls {
+            AcL3Multi -> multi <- true,
+            _ -> match ea.eaContVar {
+                Some(_) -> (),
+                None ->
+                    if (!any(ea.eaArgPats, p -> patBindsName(p, "resume"))) {
+                        let gu = match ea.eaGuard { Some(g) -> countFreeResumeUses(g, "resume"), None -> 0 };
+                        let bu = countFreeResumeUses(ea.eaBody, "resume");
+                        if (addUse(@priorImplicitGuards, addUse(gu, bu)) >= 2) multi <- true;
+                        priorImplicitGuards <- addUse(@priorImplicitGuards, gu)
+                    },
+            },
+        }
+    });
+    @multi
+}
 
 pub def classifyAndRewriteEffectArm(
     ea: EffectArm,
@@ -446,15 +494,15 @@ pub def classifyAndRewriteEffectArm(
         None -> match findEscapingLoopCtrl(ea.eaBody) {
             Some((sp, kw)) -> Err(formatSpanDiagHint("unsupported", sp, "'" + kw + "' cannot cross an effect handler arm boundary", "move '" + kw + "' into a value arm or outside the 'match ... effect' expression")),
             None -> match ea.eaContVar {
-                Some(kName) ->
+                Some(_) ->
                     if (isNeverOp) Err(formatSpanDiag("effect", ea.eaPos, "operation '" + ea.eaEffName + "." + ea.eaOpName + "' returns 'Never' and cannot bind continuation ', k'"))
-                    else Ok(classifyL3ArmShot(ea, kName, false)),
+                    else Ok(classifyL3ArmShot(ea, false)),
                 None -> {
                     let argShadowsResume = any(ea.eaArgPats, p -> patBindsName(p, "resume"));
                     let guardUsesResume = !argShadowsResume && match ea.eaGuard { Some(g) -> formMentionsFreeResume(g), None -> false };
                     if (guardUsesResume) {
                         if (isNeverOp) Err(formatSpanDiag("effect", ea.eaPos, "operation returning 'Never' cannot call 'resume'"))
-                        else Ok(classifyL3ArmShot(ea, "resume", true))
+                        else Ok(classifyL3ArmShot(ea, true))
                     } else {
                         let ac = ArmCtx {
                             acOpRetTy: opRetTy, acMatchResTy: matchResTy, acOuterEff: outerEff,
@@ -476,7 +524,7 @@ pub def classifyAndRewriteEffectArm(
                                     else Ok(AcL2(mf)),
                                 ArLayer3(_, _) ->
                                     if (isNeverOp) Err(formatSpanDiag("effect", ea.eaPos, "operation returning 'Never' cannot call 'resume'"))
-                                    else Ok(classifyL3ArmShot(ea, "resume", true)),
+                                    else Ok(classifyL3ArmShot(ea, true)),
                             }
                         }
                     }
@@ -493,10 +541,17 @@ pub def buildL3OpHandlerForm(
     outerEff: Type,
     rwArms: List (EffectArm, ArmClass),
     kParamName: String,
-    iresName: String
+    iresName: String,
+    opHasMulti: Bool
 ): (List VarDecl, Form) = {
     let kTy = TyComp(TyComp(TyComp(TyCon("Resume"), instRetTy), matchResTy), outerEff);
     let kVarForm = Form { pos: pos, ty: ScmMono(kTy), annot: None, node: ExVar(kParamName) };
+    let kOsName = kParamName + "_os";
+    let kOsVarForm = Form { pos: pos, ty: ScmMono(kTy), annot: None, node: ExVar(kOsName) };
+    let hasExplicitOneShot = opHasMulti && any(rwArms, pair -> {
+        let (ea, _) = pair;
+        match ea.eaContVar { Some(_) -> !ea.eaIsMulti, None -> false }
+    });
     let resumeBuiltinTy = TyArr(TyVoid, outerEff, [kTy, instRetTy], matchResTy);
     let discBuiltinTy = TyArr(TyVoid, outerEff, [kTy], TyVoid);
     let tryDiscBuiltinTy = TyArr(TyVoid, outerEff, [kTy], TyCon("Bool"));
@@ -596,9 +651,10 @@ pub def buildL3OpHandlerForm(
                         },
                     }
                 } else {
+                    let armKForm = if (hasExplicitOneShot && !ea.eaIsMulti) kOsVarForm else kVarForm;
                     let bindK = (f: Form) -> Form {
                         pos: f.pos, ty: f.ty, annot: None,
-                        node: ExLet(VarDecl { vname: kName, vscm: ScmMono(kTy) }, kVarForm, f),
+                        node: ExLet(VarDecl { vname: kName, vscm: ScmMono(kTy) }, armKForm, f),
                     };
                     MatchArm {
                         pat: mpat,
@@ -641,7 +697,7 @@ pub def buildL3OpHandlerForm(
     let mForm =
         if (!hasExplicitK) Form { pos: pos, ty: ScmMono(matchResTy), annot: None, node: ExDefer(mkSynthTryDiscVoid(pos), mForm0) }
         else mForm0;
-    let finalForm =
+    let finalForm0 =
         if (@needsIres) {
             let iresTy = TyArr(TyVoid, outerEff, [instRetTy], matchResTy);
             let rvNm = "$eff$rv";
@@ -652,5 +708,14 @@ pub def buildL3OpHandlerForm(
             };
             Form { pos: pos, ty: ScmMono(matchResTy), annot: None, node: ExLet(VarDecl { vname: iresName, vscm: ScmMono(iresTy) }, iresLam, mForm) }
         } else mForm;
+    let finalForm =
+        if (hasExplicitOneShot) {
+            let osFnTy = TyArr(TyVoid, TyVoid, [kTy], kTy);
+            let mkOs = Form {
+                pos: pos, ty: ScmMono(kTy), annot: None,
+                node: ExApply(Form { pos: pos, ty: ScmMono(osFnTy), annot: None, node: ExVar("$eff$oneshot_resume") }, [kVarForm]),
+            };
+            Form { pos: pos, ty: ScmMono(matchResTy), annot: None, node: ExLet(VarDecl { vname: kOsName, vscm: ScmMono(kTy) }, mkOs, finalForm0) }
+        } else finalForm0;
     (synthPs, finalForm)
 }
