@@ -19,13 +19,14 @@
 // Companion modules (strictly acyclic):
 // - `core.effects.arm`:   AST arm classification & abort/Layer-3 rewriting (consumed by `core.lower`).
 // - `core.effects.ev`:    `EffPassCtx`, synthetic ADTs, type erasure & structural coercion.
+// - `core.effects.plan`:  Handler-scoped layer planning, op `outerEff` trimming & demand-driven specialization.
 // - `core.effects.fiber`: Layer 3 native stack-segment lowering, `Resume`/`discontinue` & Option A reachability.
 // - `core.effects.cps`:   Layer 3 Selective CPS lowering for non-native backends (WasmGC/JS/Interp/REPL).
 
 use std.option.{Option, Some, None, unwrapOr}
-use std.list.{listRev, listAppend, listLen, listMap}
+use std.list.{listRev, listAppend, listMap}
 use std.control.{forEach, foldl, any}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys, mapLen}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapLen}
 use std.str.{intToStr, strStartsWith}
 use ast.{
     Span,
@@ -34,12 +35,10 @@ use ast.{
     ScmMono,
     schemeBody, sortUniqueStrings, typesEqual, forEachZip,
     LitStr, OpAdd, OpEq, OpNe, OpAnd, OpOr,
-    VarDecl, Pattern, PatVar, PatWild, PatCtor,
-    eachChild
+    VarDecl, Pattern, PatVar, PatWild, PatCtor
 }
 use infer.{
-    VariantInfo, AdtInfo, EffectInfo, EffectOpInfo,
-    applyExplicitSubst, buildPairMap
+    VariantInfo, AdtInfo
 }
 use core.ir.{
     ClosureSpec, TaggedTerm, CoreArm,
@@ -47,12 +46,12 @@ use core.ir.{
     TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmUn,
     TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
     FunDef, GlobalValDef, KCtx,
-    typeHeadName, extractTypeArgs,
-    unrollEffRowCore
+    typeHeadName, extractTypeArgs
 }
 use core.effects.ev.{
     EffPassCtx,
-    epNextId, effNeedsAbort, effRowNeedsAbort, effNeedsCps, effRowNeedsCps, arrNeedsCps, typeMentionsResumeInAdtReg,
+    rewriteTypeWithEffMap, rewriteSchemeWithEffMap, instantiateAdtFieldTypes,
+    epNextId, effNeedsAbort, effRowNeedsAbort, effNeedsCps, effRowNeedsCps, arrNeedsCps,
     mkTm, mkVarTm, mkIntTm, mkBoolTm, mkUnitTm, mkEffResTy, mkCpsStepTy, mkCpsContTy,
     ensureEffResAdt, ensureEffSlotAdt, mkEffOkTm, mkEffAbortTm,
     mkCellNewTm, mkCellGetTm, mkCellSetTm,
@@ -62,6 +61,7 @@ use core.effects.ev.{
     needsEffCoercion, listNthTypeOrVoid, buildWildcardPatWithVarEff,
     setEffErr, lookupEvVar, registerSynthFn, coerceErasedTerm, lowerWhileEff
 }
+use core.effects.plan.{EffPlanOut, planAndSpecializeEffects}
 use core.effects.fiber.{
     typeMentionsResume, computeL3FnReachability, scrutMayReachL3,
     lowerHandleL3Eff, lowerResumeCallEff, lowerDiscontinueCallEff, lowerTryDiscontinueCallEff
@@ -564,19 +564,16 @@ def transformTermEff(
             )
         },
         TmMakeData(tn, tg, fs, ftys, targs) -> {
-            let expFtys = match mapGet(ep.epCtx.kAdtReg, tn) {
-                Some(ainfo) -> {
-                    let sub = buildPairMap(ainfo.typeParams, targs);
-                    let found: Cell (List Type) = cell ftys;
-                    forEach(ainfo.variants, (vi: VariantInfo) -> if (vi.tag == tg) found <- listMap(vi.fieldTypes, ft -> applyExplicitSubst(ft, sub)));
-                    @found
-                },
-                None -> ftys,
+            let (ctorTargs, ctorErasedTy) = match expectedRawOpt {
+                Some(expRaw) if (mapContains(ep.epCtx.kAdtReg, tn) && match typeHeadName(expRaw) { Some(en) -> en == tn, None -> false }) ->
+                    (extractTypeArgs(expRaw), eraseEffType(ep, expRaw)),
+                _ -> (targs, erasedTy),
             };
+            let expFtys = instantiateAdtFieldTypes(ep, tn, tg, ftys, ctorTargs);
             let items = transformArgListWithExpected(ep, fs, expFtys, evEnv, depthTmOpt);
             let eFtys = eraseEffTypeList(ep, expFtys);
-            let eTargs = eraseEffTypeList(ep, targs);
-            bindEffListRec(ep, sp, items, Nil, erasedTy, nfs -> (mkTm(sp, erasedTy, TmMakeData(tn, tg, nfs, eFtys, eTargs)), false))
+            let eTargs = eraseEffTypeList(ep, ctorTargs);
+            bindEffListRec(ep, sp, items, Nil, ctorErasedTy, nfs -> (mkTm(sp, ctorErasedTy, TmMakeData(tn, tg, nfs, eFtys, eTargs)), false))
         },
         TmApplyCls(calleeTm, args) -> {
             let calleeRawTy = schemeBody(calleeTm.tscm);
@@ -847,77 +844,17 @@ def transformTermEff(
                 },
             },
     };
+    let constructedAtExpected = match (tm.tnode, expectedRawOpt) {
+        (TmMakeData(tn, _, _, _, _), Some(expRaw)) ->
+            mapContains(ep.epCtx.kAdtReg, tn) && match typeHeadName(expRaw) { Some(en) -> en == tn, None -> false },
+        _ -> false,
+    };
     match expectedRawOpt {
-        Some(expRaw) if (needsEffCoercion(rawTy, expRaw)) ->
+        Some(expRaw) if (!constructedAtExpected && needsEffCoercion(ep, rawTy, expRaw)) ->
             if (!resWrap) (coerceErasedTerm(ep, resTm, rawTy, expRaw), false)
             else bindEffSingle(ep, sp, resTm, true, erasedTy, eraseEffType(ep, expRaw), v -> (coerceErasedTerm(ep, v, rawTy, expRaw), false)),
         _ -> (resTm, resWrap),
     }
-}
-
-def scanTermAbortInfo(
-    tm: TaggedTerm,
-    useCps: Bool,
-    adtReg: Map String AdtInfo,
-    abortEffs: Map String Bool,
-    l3Effs: Map String Bool,
-    depsRev: Cell (List (Type, String)),
-    slotThunksRev: Cell (List (String, String)),
-    slotUsersRev: Cell (List String),
-    hasAbortOut: Cell Bool
-): Void = {
-    match tm.tnode {
-        TmApplyDir(vd, args) -> {
-            if (vd.vname == "$eff$abort") {
-                hasAbortOut <- true;
-                match args {
-                    Cons(sArg, Cons(_, Cons(thArg, Nil))) -> match (sArg.tnode, thArg.tnode) {
-                        (TmVar(sn), TmMakeCls(_, cls, _)) -> slotThunksRev <- Cons((sn, cls.clsEntry), @slotThunksRev),
-                        _ -> (),
-                    },
-                    _ -> (),
-                }
-            } else if (vd.vname == "$eff$slot_take_call") {
-                match args {
-                    Cons(sArg, Nil) -> match sArg.tnode { TmVar(sn) -> slotUsersRev <- Cons(sn, @slotUsersRev), _ -> () },
-                    _ -> (),
-                }
-            } else if (vd.vname == "$eff$handle" || vd.vname == "$eff$handle_l2_run" || vd.vname == "$eff$handle_l3") {
-                let outerEff = match schemeBody(vd.vscm) { TyArr(_, ef, _, _) -> ef, _ -> tyEffEmpty() };
-                let evMks =
-                    if (vd.vname == "$eff$handle_l2_run") match args { Cons(_, Cons(_, Cons(_, rest))) -> rest, _ -> Nil }
-                    else if (vd.vname == "$eff$handle_l3") match args { Cons(_, Cons(_, rest)) -> rest, _ -> Nil }
-                    else match args { Cons(_, rest) -> rest, _ -> Nil };
-                forEach(evMks, (evMk: TaggedTerm) -> match evMk.tnode {
-                    TmApplyDir(mkVd, _) if (strStartsWith(mkVd.vname, "$eff$mk_l3$")) -> {
-                        let effId = unwrapOr(typeHeadName(schemeBody(evMk.tscm)), "");
-                        if (effId != "") {
-                            mapInsert(abortEffs, effId, true);
-                            mapInsert(l3Effs, effId, true)
-                        }
-                    },
-                    TmApplyDir(mkVd, _) if (strStartsWith(mkVd.vname, "$eff$mk_l2$")) -> {
-                        let effId = unwrapOr(typeHeadName(schemeBody(evMk.tscm)), "");
-                        if (effId != "") {
-                            mapInsert(abortEffs, effId, true);
-                            if (useCps && typeMentionsResumeInAdtReg(adtReg, schemeBody(evMk.tscm))) mapInsert(l3Effs, effId, true);
-                            if (!isEffEmptyType(outerEff)) depsRev <- Cons((outerEff, effId), @depsRev)
-                        }
-                    },
-                    TmApplyDir(mkVd, _) if (strStartsWith(mkVd.vname, "$eff$mk$")) -> {
-                        let effId = unwrapOr(typeHeadName(schemeBody(evMk.tscm)), "");
-                        if (effId != "") {
-                            if (useCps && typeMentionsResumeInAdtReg(adtReg, schemeBody(evMk.tscm))) mapInsert(l3Effs, effId, true);
-                            if (!isEffEmptyType(outerEff)) depsRev <- Cons((outerEff, effId), @depsRev)
-                        }
-                    },
-                    _ -> (),
-                })
-            }
-        },
-        _ -> (),
-    };
-    eachChild(tm, c -> scanTermAbortInfo(c, useCps, adtReg, abortEffs, l3Effs, depsRev, slotThunksRev, slotUsersRev, hasAbortOut))
 }
 
 pub def lowerEffectsInCore(
@@ -930,109 +867,32 @@ pub def lowerEffectsInCore(
 
 pub def lowerEffectsInCoreMode(
     ctx: KCtx,
-    fns: Map String FunDef,
-    fnNames: List String,
-    globals: List GlobalValDef,
+    fns0: Map String FunDef,
+    fnNames0: List String,
+    globals0: List GlobalValDef,
     useCps: Bool
 ): (Map String FunDef, List String, List GlobalValDef) = {
     let anyResume =
         mapLen(ctx.kEffectReg) > 0
-        || any(fnNames, fnm -> match mapGet(fns, fnm) {
+        || any(fnNames0, fnm -> match mapGet(fns0, fnm) {
             Some(fd) -> typeMentionsResume(schemeBody(fd.fnScm)),
             None -> false,
         })
-        || any(globals, (g: GlobalValDef) -> typeMentionsResume(g.gvTy));
-    if (!anyResume) (fns, fnNames, globals)
+        || any(globals0, (g: GlobalValDef) -> typeMentionsResume(g.gvTy));
+    if (!anyResume) (fns0, fnNames0, globals0)
     else {
-        let opLookup: Map String (String, Int, Int, Bool) = mapNew();
-        let abortEffs: Map String Bool = mapNew();
-        let l3Effs: Map String Bool = mapNew();
-        forEach(mapKeys(ctx.kEffectReg), effId ->
-            forEach(mapGet(ctx.kEffectReg, effId), (ei: EffectInfo) -> {
-                let total = listLen(ei.eiOps);
-                let idx = cell 0;
-                forEach(ei.eiOps, (op: EffectOpInfo) -> {
-                    let i = @idx;
-                    idx <- i + 1;
-                    let isNever = typesEqual(op.eoiRetTy, TyCon("Never"));
-                    if (isNever) mapInsert(abortEffs, effId, true);
-                    if (useCps && any(op.eoiParamTys, pt -> typeMentionsResumeInAdtReg(ctx.kAdtReg, pt))) mapInsert(l3Effs, effId, true);
-                    mapInsert(opLookup, op.eoiFullName, (effId, i, total, isNever))
-                })
-            })
-        );
-        let abortClsSet: Map String Bool = mapNew();
-        let abortSlots: Map String Bool = mapNew();
-        let depsRev: Cell (List (Type, String)) = cell Nil;
-        let slotThunksRev: Cell (List (String, String)) = cell Nil;
-        let fnSlotUsersRev: Cell (List (String, String)) = cell Nil;
-        forEach(fnNames, fnm ->
-            forEach(mapGet(fns, fnm), (fd: FunDef) -> {
-                let hasAb = cell false;
-                let sUsers: Cell (List String) = cell Nil;
-                scanTermAbortInfo(fd.fnBody, useCps, ctx.kAdtReg, abortEffs, l3Effs, depsRev, slotThunksRev, sUsers, hasAb);
-                if (@hasAb) mapInsert(abortClsSet, fnm, true);
-                forEach(@sUsers, sn -> fnSlotUsersRev <- Cons((fnm, sn), @fnSlotUsersRev))
-            })
-        );
-        forEach(globals, (g: GlobalValDef) -> {
-            let dummy = cell false;
-            let sUsers: Cell (List String) = cell Nil;
-            scanTermAbortInfo(g.gvInit, useCps, ctx.kAdtReg, abortEffs, l3Effs, depsRev, slotThunksRev, sUsers, dummy)
-        });
-        let slotThunks = listRev(@slotThunksRev);
-        let fnSlotUsers = listRev(@fnSlotUsersRev);
-        let slotChanged = cell true;
-        while (@slotChanged) {
-            slotChanged <- false;
-            forEach(slotThunks, pair -> {
-                let (sn, clsNm) = pair;
-                if (mapContains(abortClsSet, clsNm) && !mapContains(abortSlots, sn)) {
-                    mapInsert(abortSlots, sn, true);
-                    slotChanged <- true
-                }
-            });
-            forEach(slotThunks, pair -> {
-                let (sn, clsNm) = pair;
-                if (mapContains(abortSlots, sn) && !mapContains(abortClsSet, clsNm)) {
-                    mapInsert(abortClsSet, clsNm, true);
-                    slotChanged <- true
-                }
-            });
-            forEach(fnSlotUsers, pair -> {
-                let (fnm, sn) = pair;
-                if (mapContains(abortSlots, sn) && !mapContains(abortClsSet, fnm)) {
-                    mapInsert(abortClsSet, fnm, true);
-                    slotChanged <- true
-                }
-            })
-        };
-        let deps = listRev(@depsRev);
-        let changed = cell true;
-        while (@changed) {
-            changed <- false;
-            forEach(deps, dep -> {
-                let (outerEff, effId) = dep;
-                let (entries, _) = unrollEffRowCore(outerEff);
-                if (!mapContains(abortEffs, effId)
-                    && any(entries, e -> { let (oeid, _) = e; mapContains(abortEffs, oeid) })) {
-                    mapInsert(abortEffs, effId, true);
-                    changed <- true
-                };
-                if (!mapContains(l3Effs, effId)
-                    && any(entries, e -> { let (oeid, _) = e; mapContains(l3Effs, oeid) })) {
-                    mapInsert(l3Effs, effId, true);
-                    changed <- true
-                }
-            })
-        };
-
-        let fnMayL3 = computeL3FnReachability(fns, fnNames, l3Effs);
+        let plan: EffPlanOut = planAndSpecializeEffects(ctx, fns0, fnNames0, globals0, useCps);
+        let fns = plan.epoFns;
+        let fnNames = plan.epoFnNames;
+        let globals = plan.epoGlobals;
+        let (fnMayL3, l3ClsSigs) = computeL3FnReachability(fns, fnNames, globals, ctx.kExterns, plan.epoEffectReg, plan.epoL3Effs);
         let ep = EffPassCtx {
-            epCtx: ctx, epOrigFns: fns, epNewFns: mapNew(), epNewNamesRev: cell Nil,
+            epCtx: ctx, epEffectReg: plan.epoEffectReg, epMonoKeyToEffId: plan.epoMonoKeyToEffId,
+            epOrigFns: fns, epNewFns: mapNew(), epNewNamesRev: cell Nil,
             epEffAdts: mapNew(), epResumeAdts: mapNew(), epYieldAdts: mapNew(),
-            epOpLookup: opLookup, epAbortEffs: abortEffs, epL3Effs: l3Effs, epFnMayL3: fnMayL3,
-            epAbortClsSet: abortClsSet, epAbortSlots: abortSlots,
+            epOpLookup: plan.epoOpLookup, epAbortEffs: plan.epoAbortEffs, epL3Effs: plan.epoL3Effs,
+            epFnMayL3: fnMayL3, epL3ClsSigs: l3ClsSigs,
+            epAbortClsSet: plan.epoAbortClsSet, epAbortSlots: plan.epoAbortSlots,
             epCoerceFns: mapNew(), epHasEffResAdt: cell false, epHasEffSlotAdt: cell false,
             epUseCps: useCps, epHasEffCpsAdt: cell false, epHasCpsRuntime: cell false,
             epCpsGlobalsRev: cell Nil,
@@ -1108,9 +968,14 @@ pub def lowerEffectsInCoreMode(
                 && anm != "$EffSlot"
                 && anm != "$EffCpsStep") {
                 forEach(mapGet(ctx.kAdtReg, anm), (ai: AdtInfo) -> {
-                    let nvs = listMap(ai.variants, (vi: VariantInfo) -> VariantInfo {
-                        vname: vi.vname, tag: vi.tag, fieldNames: vi.fieldNames,
-                        fieldTypes: eraseEffTypeList(ep, vi.fieldTypes), ctorScm: eraseEffScheme(ep, vi.ctorScm),
+                    let isMonoAdt = match ai.typeParams { Nil -> true, _ -> false };
+                    let nvs = listMap(ai.variants, (vi: VariantInfo) -> {
+                        let rwFtys = if (isMonoAdt) listMap(vi.fieldTypes, ft -> rewriteTypeWithEffMap(ft, ep.epEffectReg, ep.epMonoKeyToEffId)) else vi.fieldTypes;
+                        let rwScm = if (isMonoAdt) rewriteSchemeWithEffMap(vi.ctorScm, ep.epEffectReg, ep.epMonoKeyToEffId) else vi.ctorScm;
+                        VariantInfo {
+                            vname: vi.vname, tag: vi.tag, fieldNames: vi.fieldNames,
+                            fieldTypes: eraseEffTypeList(ep, rwFtys), ctorScm: eraseEffScheme(ep, rwScm),
+                        }
                     });
                     mapInsert(ctx.kAdtReg, anm, AdtInfo {
                         adtName: ai.adtName, typeParams: ai.typeParams, variants: nvs,

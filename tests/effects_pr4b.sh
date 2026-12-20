@@ -1462,4 +1462,1118 @@ assert_eq "t05_s03_defer_safety_o2" "1:0:9:0:1:0|1:1:1|1:1:1|1:1==1:1|10104:32" 
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" --dev "$TMP_DIR/t05_s03_defer_safety.sdr" -o "$TMP_DIR/t05_s03_dev$EXE_EXT"
 assert_eq "t05_s03_defer_safety_dev" "1:0:9:0:1:0|1:1:1|1:1:1|1:1==1:1|10104:32" "$("$TMP_DIR/t05_s03_dev$EXE_EXT")"
 
+# ============================================================================
+# 6. S1-1 Regression: Handler-Scoped Layer Isolation & Zero `$ev$heap$` Degradation
+# ============================================================================
+
+# 6a. Same-compilation-unit L1/L2/L3 isolation + LLVM IR zero-`$EffRes` & zero-`$ev$heap$` assertions
+cat > "$TMP_DIR/t06a_layer_isolation_ir.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.eff.{State, Ask, Fail, Emit, Yield, runState, runAsk, runFail, forEachEmit, takeYield}
+use std.conc.{Conc, runConc, runConcSim}
+use std.list.listLen
+use std.str.intToStr
+
+effect Reader {
+    def ask1(): Int,
+    def ask2(): Int,
+}
+
+def readTwice(): Int / Reader = Reader.ask1() + Reader.ask2()
+
+def runReaderHO(baseVal: Int, body: () -> Int / Reader): Int = {
+    let c1 = cell baseVal;
+    let c2 = cell (baseVal + 1);
+    match body() {
+        effect Reader.ask1() -> resume(@c1),
+        effect Reader.ask2() -> resume(@c2),
+    }
+}
+
+// Positive `$ev$heap$` control: higher-order L1 handler whose body runs inner L3 `Yield` and escapes `Resume`
+pub def captureHO(saved: Cell (Option (Resume Void Int Reader)), baseVal: Int): Int =
+    runReaderHO(baseVal, () -> match {
+        Yield.yield(10);
+        5 + readTwice()
+    } {
+        v -> v,
+        effect Yield.yield(_), k -> { saved <- Some(k); 0 },
+    })
+
+// Negative `$ev$heap$` control: recursive HOF with pure closure inside L1 `State` handler alongside L3 handlers
+def countRecWith(n: Int, f: Int -> Int): Int / State Int =
+    if (n <= 0) State.get()
+    else {
+        State.put(f(State.get()));
+        countRecWith(n - 1, f)
+    }
+
+pub def testRecStateWithHO(n: Int): Int = {
+    let st = cell 0;
+    match countRecWith(n, x -> x + 1) {
+        effect State.get() -> resume(@st),
+        effect State.put(v) -> { st <- v; resume(()) },
+    }
+}
+
+pub def testHoAsk(x: Int): Int = runAsk(x, () -> Ask.ask() + 42)
+
+// Same effect `State Int` at L1, L2, and L3 sharing `stepState`
+def stepState(n: Int): Int / State Int = {
+    let cur = State.get();
+    State.put(cur + n);
+    State.get()
+}
+
+pub def testStateL1(n: Int): Int = {
+    let (v, _) = runState(10, () -> stepState(n));
+    v
+}
+
+pub def testStateL2(n: Int): Int = {
+    let log = cell 0;
+    let st = cell 10;
+    let r = match {
+        defer { log <- @log + 100 };
+        stepState(n)
+    } {
+        v -> v,
+        effect State.get() -> resume(@st),
+        effect State.put(v) -> if (v < 0) -99 else { st <- v; resume(()) },
+    };
+    r + @log
+}
+
+pub def testStateL3(n: Int): Int = {
+    let st = cell 10;
+    match stepState(n) {
+        v -> v,
+        effect State.get(), k -> resume(k, @st) + 1,
+        effect State.put(v), k -> { st <- v; resume(k, ()) + 2 },
+    }
+}
+
+// Distinct type args: `State String` L2 alongside `State Int` L1
+pub def testStateStrL2(): String = {
+    let st = cell "init";
+    match {
+        State.put("bad");
+        State.get()
+    } {
+        v -> v,
+        effect State.get() -> resume(@st),
+        effect State.put(s) -> if (s == "bad") "aborted" else { st <- s; resume(()) },
+    }
+}
+
+// Multi-effect L3 handler: `{Yield Int (L3), Ask Int (L1)}`
+def yieldWithAsk(): Void / {Yield Int, Ask Int} = {
+    let base = Ask.ask();
+    Yield.yield(base + 1);
+    Yield.yield(base + 2);
+    Yield.yield(base + 3)
+}
+
+pub def testMultiL3AndL1(): Int = {
+    let acc = cell 0;
+    match yieldWithAsk() {
+        () -> (),
+        effect Ask.ask() -> resume(100),
+        effect Yield.yield(x), k -> {
+            acc <- @acc + x;
+            if (x >= 102) discontinue(k) else resume(k, ())
+        },
+    };
+    @acc
+}
+
+// Nested same-effect shadowing: L1 `State Int` inside L3 `State Int`
+pub def testNestedSameEff(): Int = {
+    let outerSt = cell 100;
+    match {
+        let a = State.get();
+        let b = match {
+            let x = State.get();
+            State.put(x + 5);
+            State.get()
+        } {
+            effect State.get() -> resume(20),
+            effect State.put(_) -> resume(()),
+        };
+        a + b
+    } {
+        v -> v,
+        effect State.get(), k -> resume(k, @outerSt) + 1,
+        effect State.put(v), k -> { outerSt <- v; resume(k, ()) },
+    }
+}
+
+// Production L1 `runConc` alongside L3 `runConcSim`, plus shared closure and `forEachEmit`
+def prodOnlyConc(n: Int): Int / Conc = {
+    let i = cell 0;
+    while (@i < n) { Conc.yield(); i <- @i + 1 };
+    @i * 10
+}
+
+def emitUnderConc(n: Int): Int / Conc = {
+    let sum = cell 0;
+    forEachEmit(
+        () -> {
+            let i = cell 0;
+            while (@i < n) { Emit.emit(@i + 1); i <- @i + 1 }
+        },
+        x -> { Conc.yield(); sum <- @sum + x }
+    );
+    @sum
+}
+
+pub def testProdOnlyConc(): Int = runConc(() -> prodOnlyConc(3))
+pub def testSharedFlow(useProd: Bool): Int = {
+    let flow = () -> emitUnderConc(4);
+    if (useProd) runConc(flow) else runConcSim(7, flow)
+}
+pub def testEmitProd(): Int = runConc(() -> emitUnderConc(4))
+pub def testEmitSim(): Int = runConcSim(7, () -> emitUnderConc(4))
+
+// `runState` inside `runFail` (L2) and `takeYield` (L3)
+pub def testStateInFail(): Int =
+    match runFail(() -> runState(5, () -> {
+        State.put(State.get() + 7);
+        if (State.get() == 12) Fail.fail("ok") else State.get()
+    })) {
+        Ok((v, _)) -> v,
+        Err(_) -> 77,
+    }
+
+pub def testStateInYield(): Int =
+    listLen(takeYield(2, () -> {
+        let _ = runState(1, () -> {
+            Yield.yield(State.get());
+            State.put(State.get() + 1);
+            Yield.yield(State.get());
+            Yield.yield(99)
+        });
+        ()
+    }))
+
+def main(): Void = {
+    let saved: Cell (Option (Resume Void Int Reader)) = cell None;
+    let _ = captureHO(saved, 40);
+    let escRes = match @saved {
+        Some(k) -> match resume(k, ()) {
+            effect Reader.ask1() -> resume(999),
+            effect Reader.ask2() -> resume(999),
+        },
+        None -> -1,
+    };
+    printLn(
+        intToStr(escRes) + ":" + intToStr(testRecStateWithHO(10)) + ":" + intToStr(testHoAsk(8))
+        + ":" + intToStr(testStateL1(5)) + ":" + intToStr(testStateL2(-20)) + ":" + intToStr(testStateL3(5))
+        + ":" + testStateStrL2() + ":" + intToStr(testMultiL3AndL1()) + ":" + intToStr(testNestedSameEff())
+        + ":" + intToStr(testProdOnlyConc()) + ":" + intToStr(testEmitProd()) + ":" + intToStr(testEmitSim())
+        + ":" + intToStr(testSharedFlow(true)) + ":" + intToStr(testSharedFlow(false))
+        + ":" + intToStr(testStateInFail()) + ":" + intToStr(testStateInYield())
+    )
+}
+EOF
+
+"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e "$TMP_DIR/t06a_layer_isolation_ir.sdr" -o "$TMP_DIR/t06a_o2.ll"
+"$PYTHON" - "$TMP_DIR/t06a_o2.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+
+# 1. L1 `prodOnlyConc` must keep bare i64 return + nocapture evidence pointer (zero `$EffRes` / `depth`)
+m_conc = re.search(r"define internal [^\n]*@__sdr_fn_prodOnlyConc\([^\n]*", ir)
+assert m_conc, "missing prodOnlyConc in IR"
+assert "noundef i64 @__sdr_fn_prodOnlyConc(" in m_conc.group(0), f"prodOnlyConc degraded to $EffRes: {m_conc.group(0)}"
+assert "{ i32," not in m_conc.group(0), f"prodOnlyConc returned tagged union: {m_conc.group(0)}"
+
+# 2. L1 `stepState` must stay bare i64 return alongside L2/L3 `stepState$eff$*`
+m_st = re.search(r"define internal [^\n]*@__sdr_fn_stepState\([^\n]*", ir)
+assert m_st, "missing L1 stepState in IR"
+assert "noundef i64 @__sdr_fn_stepState(" in m_st.group(0), f"L1 stepState degraded: {m_st.group(0)}"
+
+# 3. Negative `$ev$heap$` control: `testRecStateWithHO` must stack-allocate handler closures (`alloca { ptr, { ptr } }`), zero masked heap alloc
+m_rec = re.search(r"define internal [^\n]*@__sdr_fn_testRecStateWithHO\([^\n]*\n(.*?\n)\}", ir, re.S)
+assert m_rec, "missing testRecStateWithHO in IR"
+rec_body = m_rec.group(1)
+assert len(re.findall(r"alloca \{ ptr, \{ ptr \} \}", rec_body)) >= 2, f"expected stack-allocated State handler closures:\n{rec_body}"
+assert "@__sdr_tlab_alloc_masked" not in rec_body, f"unexpected heap-allocated $ev$heap$ closure in pure L1 handler:\n{rec_body}"
+
+# 4. Pure L1 higher-order `testHoAsk` must fold to zero allocations (`add i64 %arg0, 42`)
+m_ask = re.search(r"define internal [^\n]*@__sdr_fn_testHoAsk\([^\n]*\n(.*?\n)\}", ir, re.S)
+assert m_ask, "missing testHoAsk in IR"
+assert "add i64 %arg0, 42" in m_ask.group(1), f"testHoAsk failed to fold:\n{m_ask.group(1)}"
+assert "@__sdr_tlab_alloc" not in m_ask.group(1), f"unexpected heap alloc in testHoAsk:\n{m_ask.group(1)}"
+
+# 5. Positive `$ev$heap$` control: `captureHO` must heap-allocate Reader handler closures (zero stack closure `alloca { ptr,`)
+m_cap = re.search(r"define internal [^\n]*@__sdr_fn_captureHO\([^\n]*\n(.*?\n)\}", ir, re.S)
+assert m_cap, "missing captureHO in IR"
+cap_body = m_cap.group(1)
+assert "alloca { ptr," not in cap_body, f"captureHO stack-allocated escaping Reader closures:\n{cap_body}"
+assert cap_body.count("@__sdr_tlab_alloc_masked") >= 2, f"expected heap-allocated $ev$heap$ closures in captureHO:\n{cap_body}"
+PYEOF
+echo "PASS [t06a_layer_isolation_ir]"
+PASS=$((PASS + 1))
+
+EXPECTED_T06A="86:10:50:15:1:19:aborted:203:121:30:10:10:10:10:77:2"
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$TMP_DIR/t06a_layer_isolation_ir.sdr" -o "$TMP_DIR/t06a_o2$EXE_EXT"
+assert_eq "t06a_layer_isolation_o2" "$EXPECTED_T06A" "$(SIDRA_GC_STRESS=1 "$TMP_DIR/t06a_o2$EXE_EXT")"
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" --dev "$TMP_DIR/t06a_layer_isolation_ir.sdr" -o "$TMP_DIR/t06a_dev$EXE_EXT"
+assert_eq "t06a_layer_isolation_dev" "$EXPECTED_T06A" "$("$TMP_DIR/t06a_dev$EXE_EXT")"
+
+# 6b. Cross-target CPS layer isolation (all 7 modes + JS direct-L1 vs CPS-L3 check)
+cat > "$TMP_DIR/t06b_layer_isolation_cps.sdr" << 'EOF'
+use std.result.{Result, Ok, Err}
+use std.eff.{State, Ask, Fail, Emit, Yield, runState, runFail, forEachEmit, takeYield}
+use std.conc.{Conc, runConcSim}
+use std.list.listLen
+use std.str.intToStr
+
+effect Tick { def tick(): Void }
+
+def stepState(n: Int): Int / State Int = {
+    let cur = State.get();
+    State.put(cur + n);
+    State.get()
+}
+
+def testStateL1(n: Int): Int = { let (v, _) = runState(10, () -> stepState(n)); v }
+
+def testStateL2(n: Int): Int = {
+    let log = cell 0;
+    let st = cell 10;
+    let r = match {
+        defer { log <- @log + 100 };
+        stepState(n)
+    } {
+        v -> v,
+        effect State.get() -> resume(@st),
+        effect State.put(v) -> if (v < 0) -99 else { st <- v; resume(()) },
+    };
+    r + @log
+}
+
+def testStateL3(n: Int): Int = {
+    let st = cell 10;
+    match stepState(n) {
+        v -> v,
+        effect State.get(), k -> resume(k, @st) + 1,
+        effect State.put(v), k -> { st <- v; resume(k, ()) + 2 },
+    }
+}
+
+def emitUnderTick(n: Int): Int / Tick = {
+    let sum = cell 0;
+    forEachEmit(
+        () -> {
+            let i = cell 0;
+            while (@i < n) { Emit.emit(@i + 1); i <- @i + 1 }
+        },
+        x -> { Tick.tick(); sum <- @sum + x }
+    );
+    @sum
+}
+
+def runTickL1(body: () -> a / Tick): a = match body() { effect Tick.tick() -> resume(()) }
+def runTickL3(body: () -> a / Tick): a = match body() { v -> v, effect Tick.tick(), k -> resume(k, ()) }
+
+def main(): Void = {
+    let flow = () -> emitUnderTick(4);
+    let r1 = testStateL1(5);
+    let r2 = testStateL2(-20);
+    let r3 = testStateL3(5);
+    let r4 = runTickL1(() -> emitUnderTick(4));
+    let r5 = runTickL3(() -> emitUnderTick(4));
+    let r6 = if (true) runTickL1(flow) else runTickL3(flow);
+    let r7 = if (false) runTickL1(flow) else runTickL3(flow);
+    let r8 = match runFail(() -> runState(5, () -> { State.put(12); Fail.fail("e") })) { Ok((v, _)) -> v, Err(_) -> 77 };
+    let r9 = listLen(takeYield(2, () -> { let _ = runState(1, () -> { Yield.yield(State.get()); Yield.yield(2); Yield.yield(3) }); () }));
+    let r10 = runConcSim(7, () -> { Conc.yield(); 42 });
+    printLn(
+        intToStr(r1) + ":" + intToStr(r2) + ":" + intToStr(r3) + ":" + intToStr(r4)
+        + ":" + intToStr(r5) + ":" + intToStr(r6) + ":" + intToStr(r7)
+        + ":" + intToStr(r8) + ":" + intToStr(r9) + ":" + intToStr(r10)
+    )
+}
+EOF
+run_all_5_modes "t06b_layer_isolation_cps" "$TMP_DIR/t06b_layer_isolation_cps.sdr" "15:1:19:10:10:10:10:77:2:42"
+
+"$ABS_SIDRA_BIN" build --no-project --no-cache --target js -O0 "$TMP_DIR/t06b_layer_isolation_cps.sdr" -o "$TMP_DIR/t06b_js_o0.mjs"
+"$PYTHON" - "$TMP_DIR/t06b_js_o0.mjs" << 'PYEOF'
+import re, sys
+js = open(sys.argv[1], encoding="utf-8").read()
+m_st = re.search(r"function \$f_stepState\(([^)]*)\)", js)
+assert m_st, "missing direct L1 $f_stepState in JS output"
+assert "$eff_$fk$" not in m_st.group(1) and "$eff_$d$" not in m_st.group(1), f"L1 stepState degraded to CPS/L2 in JS: {m_st.group(0)}"
+m_tk = re.search(r"function \$f_emitUnderTick\(([^)]*)\)", js)
+assert m_tk, "missing direct L1 $f_emitUnderTick in JS output"
+assert "$eff_$fk$" not in m_tk.group(1) and "$eff_$d$" not in m_tk.group(1), f"L1 emitUnderTick degraded to CPS/L2 in JS: {m_tk.group(0)}"
+PYEOF
+echo "PASS [t06b_js_direct_l1_vs_cps_l3]"
+PASS=$((PASS + 1))
+
+# 6c. Declaration order independence & SIDRA_JOBS=1 vs SIDRA_JOBS=4 consistency for layer specialization
+cat > "$TMP_DIR/t06c_order_l3_first.sdr" << 'EOF'
+use std.eff.{State, runState}
+use std.str.intToStr
+
+def stepState(n: Int): Int / State Int = {
+    State.put(State.get() + n);
+    State.get()
+}
+
+pub def hL3First(n: Int): Int = {
+    let st = cell 10;
+    match stepState(n) {
+        v -> v,
+        effect State.get(), k -> resume(k, @st) + 1,
+        effect State.put(v), k -> { st <- v; resume(k, ()) + 2 },
+    }
+}
+
+pub def hL1Second(n: Int): Int = {
+    let (v, _) = runState(10, () -> stepState(n));
+    v
+}
+
+def main(): Void = printLn(intToStr(hL1Second(5)) + ":" + intToStr(hL3First(5)))
+EOF
+SIDRA_JOBS=1 "$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e "$TMP_DIR/t06c_order_l3_first.sdr" -o "$TMP_DIR/t06c_j1.ll"
+SIDRA_JOBS=4 "$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e "$TMP_DIR/t06c_order_l3_first.sdr" -o "$TMP_DIR/t06c_j4.ll"
+diff -u "$TMP_DIR/t06c_j1.ll" "$TMP_DIR/t06c_j4.ll"
+"$PYTHON" - "$TMP_DIR/t06c_j1.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"define internal [^\n]*@__sdr_fn_stepState\([^\n]*", ir)
+assert m and "noundef i64 @__sdr_fn_stepState(" in m.group(0), f"L1 stepState degraded when L3 handler declared first: {m.group(0) if m else 'MISSING'}"
+PYEOF
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$TMP_DIR/t06c_order_l3_first.sdr" -o "$TMP_DIR/t06c_bin$EXE_EXT"
+assert_eq "t06c_order_indep_and_jobs" "15:19" "$("$TMP_DIR/t06c_bin$EXE_EXT")"
+
+# 6d. ADT-involved effect conservative unification & R2 regressions:
+#     - Generic ADT effectful fields (`Job a`, recursive `Chain a`), `KEff` ADTs (`Runner e`,
+#       `widenRunnerToTick`, multi-effect `Runner {Tick, Ask Int}`),
+#     - Non-regular polymorphic recursion (`Nest a`, `NestE e a`) verifying immediate O(N) termination,
+#     - Nested composition (`Job (Runner Tick)` with `Probe String`/`Probe Int`/`Tick` L1+L3),
+#     - Unrelated non-ADT `State Int` preserving pure L1 LLVM IR (`noundef i64`, zero `$EffRes`).
+cat > "$TMP_DIR/t06d_adt_effects_and_r2_regressions.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.eff.{State, runState, Ask, runAsk}
+use std.str.intToStr
+
+effect Probe a { def probe(): a }
+effect Tick { def tick(): Int }
+
+data Job a {
+    Job { run: () -> a / Probe a },
+}
+
+data Chain a {
+    ChainEnd(a),
+    ChainStep(() -> a / Probe a, Chain a),
+}
+
+data Runner e {
+    Runner { tag: Int, run: () -> Int / e },
+}
+
+// R2 Counterexample 1: non-regular polymorphic recursion (concrete field effect & KEff param)
+data Nest a {
+    Leaf(a),
+    Step(Nest (List a)),
+    Run(() -> Int / Tick),
+}
+
+data NestE e a {
+    LeafE(a),
+    StepE(NestE e (List a)),
+    RunE(() -> Int / e),
+}
+
+def makeIntJob(): Job Int = Job { run: () -> Probe.probe() }
+def makePureIntJob(): Job Int = Job { run: () -> 42 }
+def makeStrJob(): Job String = Job { run: () -> Probe.probe() }
+def runJobInt(j: Job Int): Int / Probe Int = match j { Job { run: f } -> f() }
+def runJobStr(j: Job String): String / Probe String = match j { Job { run: f } -> f() }
+
+def makeChain(): Chain Int = ChainStep(() -> Probe.probe(), ChainStep(() -> 7, ChainEnd(3)))
+def evalChain(c: Chain Int): Int / Probe Int = match c {
+    ChainEnd(v) -> v,
+    ChainStep(f, rest) -> f() + evalChain(rest),
+}
+
+def valueNest(n: Nest Int): Int = match n {
+    Leaf(x) -> x,
+    _ -> 0,
+}
+
+def runNest(n: Nest Int): Int / Tick = match n {
+    Leaf(x) -> x,
+    Run(f) -> f(),
+    Step(_) -> 0,
+}
+
+def valueNestE(n: NestE Tick Int): Int = match n {
+    LeafE(x) -> x,
+    _ -> 0,
+}
+
+def runNestE(n: NestE Tick Int): Int / Tick = match n {
+    LeafE(x) -> x,
+    RunE(f) -> f(),
+    StepE(_) -> 0,
+}
+
+def fastStr(): String = match runJobStr(makeStrJob()) {
+    effect Probe.probe() -> resume("ok"),
+    v -> v,
+}
+
+def fastInt(): Int = match runJobInt(makeIntJob()) {
+    effect Probe.probe() -> resume(11),
+    v -> v,
+}
+
+def slowInt(): Int = match (runJobInt(makePureIntJob()) + runJobInt(makeIntJob()) + evalChain(makeChain())) {
+    effect Probe.probe() -> {
+        let a = resume(10);
+        a + 1
+    },
+    v -> v,
+}
+
+def makePureRunner(t: Int): Runner {} = Runner { tag: t, run: () -> t * 2 }
+def widenRunnerToTick(r: Runner {}): Runner Tick = r
+def makeRunner(t: Int): Runner Tick = Runner { tag: t, run: () -> Tick.tick() + t }
+def callRunner(r: Runner Tick): Int / Tick = match r { Runner { tag: _, run: f } -> f() }
+def callOptRunner(o: Option (Runner Tick)): Int / Tick = match o {
+    Some(Runner { tag: t, run: f }) -> t + f(),
+    None -> 0,
+}
+
+def makeMultiRunner(): Runner {Tick, Ask Int} = Runner { tag: 1, run: () -> Tick.tick() + Ask.ask() }
+def callMultiRunner(r: Runner {Tick, Ask Int}): Int / {Tick, Ask Int} = match r { Runner { tag: _, run: f } -> f() }
+
+// R2 Counterexample 2: nested `Job (Runner Tick)`
+def makeNested(): Job (Runner Tick) = Job { run: () -> Probe.probe() }
+def getNested(j: Job (Runner Tick), r: Runner Tick): Runner Tick =
+    match j {
+        Job { run: f } -> match f() {
+            v -> v,
+            effect Probe.probe(), k -> resume(k, r),
+        },
+    }
+
+def tickL1(): Int = runAsk(5, () ->
+    match (
+        callRunner(makeRunner(3))
+        + callOptRunner(Some(makeRunner(4)))
+        + callRunner(widenRunnerToTick(makePureRunner(4)))
+        + callMultiRunner(makeMultiRunner())
+        + runNest(Run(() -> Tick.tick() + 1))
+        + runNestE(RunE(() -> Tick.tick() + 2))
+        + callRunner(getNested(makeNested(), makeRunner(3)))
+    ) {
+        effect Tick.tick() -> resume(10),
+        v -> v,
+    }
+)
+
+def tickL3(): Int = runAsk(5, () ->
+    match (
+        callRunner(makeRunner(3))
+        + callOptRunner(Some(makeRunner(4)))
+        + callRunner(widenRunnerToTick(makePureRunner(4)))
+        + callMultiRunner(makeMultiRunner())
+        + runNest(Run(() -> Tick.tick() + 1))
+        + runNestE(RunE(() -> Tick.tick() + 2))
+        + callRunner(getNested(makeNested(), makeRunner(3)))
+    ) {
+        effect Tick.tick() -> {
+            let x = resume(20);
+            x + 1
+        },
+        v -> v,
+    }
+)
+
+// Non-ADT effect `State Int` must keep full L1 vs L3 layer isolation
+pub def stepState(n: Int): Int / State Int = {
+    State.put(State.get() + n);
+    State.get()
+}
+
+def stateL1(): Int = { let (v, _) = runState(10, () -> stepState(5)); v }
+def stateL3(): Int = {
+    let st = cell 10;
+    match stepState(5) {
+        v -> v,
+        effect State.get(), k -> resume(k, @st) + 1,
+        effect State.put(v), k -> { st <- v; resume(k, ()) + 2 },
+    }
+}
+
+def main(): Void =
+    printLn(
+        fastStr() + ":" + intToStr(fastInt()) + ":" + intToStr(slowInt())
+        + ":" + intToStr(valueNest(Leaf(7))) + ":" + intToStr(valueNestE(LeafE(9)))
+        + ":" + intToStr(tickL1()) + ":" + intToStr(tickL3())
+        + ":" + intToStr(stateL1()) + ":" + intToStr(stateL3())
+    )
+EOF
+EXPECTED_T06D="ok:11:74:7:9:90:156:15:19"
+assert_eq "t06d_adt_effects_eval" "$EXPECTED_T06D" "$("$ABS_SIDRA_BIN" eval --no-project --no-cache - < "$TMP_DIR/t06d_adt_effects_and_r2_regressions.sdr")"
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$TMP_DIR/t06d_adt_effects_and_r2_regressions.sdr" -o "$TMP_DIR/t06d_o2$EXE_EXT"
+assert_eq "t06d_adt_effects_native_o2" "$EXPECTED_T06D" "$("$TMP_DIR/t06d_o2$EXE_EXT")"
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" --dev "$TMP_DIR/t06d_adt_effects_and_r2_regressions.sdr" -o "$TMP_DIR/t06d_dev$EXE_EXT"
+assert_eq "t06d_adt_effects_native_dev" "$EXPECTED_T06D" "$("$TMP_DIR/t06d_dev$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$ABS_SIDRA_BIN" build --no-project --no-cache --target js -O2 "$TMP_DIR/t06d_adt_effects_and_r2_regressions.sdr" -o "$TMP_DIR/t06d_js_o2.mjs"
+    assert_eq "t06d_adt_effects_js_o2" "$EXPECTED_T06D" "$(node "$TMP_DIR/t06d_js_o2.mjs")"
+    "$ABS_SIDRA_BIN" build --no-project --no-cache --target js -O0 "$TMP_DIR/t06d_adt_effects_and_r2_regressions.sdr" -o "$TMP_DIR/t06d_js_o0.mjs"
+    assert_eq "t06d_adt_effects_js_o0" "$EXPECTED_T06D" "$(node "$TMP_DIR/t06d_js_o0.mjs")"
+fi
+
+"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e "$TMP_DIR/t06d_adt_effects_and_r2_regressions.sdr" -o "$TMP_DIR/t06d_o2.ll"
+"$PYTHON" - "$TMP_DIR/t06d_o2.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+m_st = re.search(r"define internal [^\n]*@__sdr_fn_stepState\([^\n]*", ir)
+assert m_st and "noundef i64 @__sdr_fn_stepState(" in m_st.group(0), f"Non-ADT L1 stepState degraded: {m_st.group(0) if m_st else 'MISSING'}"
+assert "{ i32," not in m_st.group(0), f"Non-ADT L1 stepState returned tagged union: {m_st.group(0)}"
+PYEOF
+echo "PASS [t06d_adt_effects_non_adt_l1_ir]"
+PASS=$((PASS + 1))
+
+# 6e. P1-2 regression: cross-effect callbacks (param, return, subeffect coercion, Resume, L1+L2, polymorphic)
+cat > "$TMP_DIR/t06e_p1_2_cross_effect_callbacks.sdr" << 'EOF'
+use std.str.intToStr
+
+effect Tick { def tick(): Int }
+
+effect Relay {
+    def pass(f: () -> Int / Tick): Int,
+    def make(): () -> Int / Tick,
+}
+
+effect Step { def step(): Int }
+effect StepTick { def stick(): Int }
+
+data StepRes {
+    StepDone(Int),
+    StepSuspended(Resume Int StepRes StepTick),
+}
+
+effect RelayStep {
+    def passK(k: Resume Int StepRes StepTick): StepRes,
+}
+
+effect AbortTick { def atick(): Int }
+
+effect RelayL2 {
+    def runL2(f: () -> Int / AbortTick): Int,
+}
+
+effect Probe a { def probe(): a }
+
+effect PolyRelay a {
+    def passPoly(f: () -> a / Probe a): a,
+}
+
+def useRelay(): Int / {Tick, Relay} = {
+    let a = Relay.pass(() -> Tick.tick());
+    let b = Relay.pass(() -> 40);
+    let g = Relay.make();
+    a + b + g()
+}
+
+def runRelayTickL1(): Int = match {
+    match useRelay() {
+        effect Relay.pass(f) -> resume(f()),
+        effect Relay.make() -> resume(() -> Tick.tick() + 2),
+        v -> v,
+    }
+} {
+    effect Tick.tick() -> resume(5),
+    v -> v,
+}
+
+def runRelayTickL3(): Int = match {
+    match useRelay() {
+        effect Relay.pass(f) -> resume(f()),
+        effect Relay.make() -> resume(() -> Tick.tick() + 2),
+        v -> v,
+    }
+} {
+    effect Tick.tick() -> {
+        let v = resume(10);
+        v + 1
+    },
+    v -> v,
+}
+
+def runRelayPureL1WithTickL3(): Int = match {
+    match {
+        let x = Relay.pass(() -> Tick.tick());
+        let y = Relay.pass(() -> 99);
+        let g = Relay.make();
+        x + y + g()
+    } {
+        effect Relay.pass(_) -> resume(7),
+        effect Relay.make() -> resume(() -> Tick.tick() + 3),
+        v -> v,
+    }
+} {
+    effect Tick.tick() -> {
+        let v = resume(10);
+        v + 1
+    },
+    v -> v,
+}
+
+def captureStep(): StepRes / StepTick = match (Step.step() + StepTick.stick()) {
+    effect Step.step(), k -> StepSuspended(k),
+    v -> StepDone(v),
+}
+
+def runPassK(): Int = match {
+    match {
+        match captureStep() {
+            StepDone(n) -> n,
+            StepSuspended(k) -> match RelayStep.passK(k) {
+                StepDone(n) -> n,
+                StepSuspended(k2) -> { let _ = tryDiscontinue(k2); -1 },
+            },
+        }
+    } {
+        effect RelayStep.passK(k), r -> resume(r, resume(k, 100)),
+        v -> v,
+    }
+} {
+    effect StepTick.stick() -> {
+        let v = resume(20);
+        v + 1
+    },
+    v -> v,
+}
+
+def runAbortRelay(): Int = {
+    let a = match {
+        match RelayL2.runL2(() -> AbortTick.atick() + 1) {
+            effect RelayL2.runL2(f) -> resume(f()),
+            v -> v,
+        }
+    } {
+        effect AbortTick.atick() -> resume(6),
+        v -> v,
+    };
+    let b = match {
+        match RelayL2.runL2(() -> AbortTick.atick() + 1) {
+            effect RelayL2.runL2(f) -> resume(f()),
+            v -> v,
+        }
+    } {
+        effect AbortTick.atick() -> 99,
+        v -> v,
+    };
+    a + b
+}
+
+def runPolyRelayStr(): String = match {
+    match PolyRelay.passPoly(() -> Probe.probe()) {
+        effect PolyRelay.passPoly(f) -> resume(f()),
+        v -> v,
+    }
+} {
+    effect Probe.probe() -> resume("hi"),
+    v -> v,
+}
+
+def runPolyRelayInt(): Int = match {
+    match PolyRelay.passPoly(() -> Probe.probe()) {
+        effect PolyRelay.passPoly(f) -> resume(f()),
+        v -> v,
+    }
+} {
+    effect Probe.probe() -> {
+        let v = resume(30);
+        v + 2
+    },
+    v -> v,
+}
+
+def main(): Void =
+    printLn(
+        intToStr(runRelayTickL1()) + ":"
+        + intToStr(runRelayTickL3()) + ":"
+        + intToStr(runRelayPureL1WithTickL3()) + ":"
+        + intToStr(runPassK()) + ":"
+        + intToStr(runAbortRelay()) + ":"
+        + runPolyRelayStr() + ":"
+        + intToStr(runPolyRelayInt())
+    )
+EOF
+run_all_5_modes "t06e_p1_2_cross_effect_callbacks" "$TMP_DIR/t06e_p1_2_cross_effect_callbacks.sdr" "52:64:28:121:106:hi:32"
+
+"$ABS_SIDRA_BIN" build --no-project --no-cache --target js -O0 "$TMP_DIR/t06e_p1_2_cross_effect_callbacks.sdr" -o "$TMP_DIR/t06e_js_o0.mjs"
+"$PYTHON" - "$TMP_DIR/t06e_js_o0.mjs" << 'PYEOF'
+import re, sys
+js = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"function \$f_runPolyRelayStr\(([^)]*)\)\s*\{(.*?)\n\}", js, re.S)
+assert m, "missing $f_runPolyRelayStr in JS output"
+assert "$eff_$fk$" not in m.group(2) and "$Cps" not in m.group(2), f"L1 PolyRelay String degraded to CPS in JS:\n{m.group(0)}"
+PYEOF
+echo "PASS [t06e_p1_2_cross_effect_js_l1]"
+PASS=$((PASS + 1))
+
+# 6f. P2 regressions: (1) closure threaded via param -> generic record -> Option/List -> widened call
+#     (positive $ev$heap$ + negative stack-alloc control), and (2) true swapped declaration order
+#     + mutually recursive L1/L3 callbacks
+cat > "$TMP_DIR/t06f_ho_container_widen.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+
+effect Susp { def susp(): Void }
+effect Reader { def ask(): Int }
+effect ReaderInd { def askInd(): Int }
+effect PureReader { def askPure(): Int }
+
+data BoxFn a {
+    BoxFn { unbox: a },
+}
+
+def wrapThroughContainers(f: a): List (Option (BoxFn a)) =
+    Cons(Some(BoxFn { unbox: f }), Nil)
+
+def invokeWidened(xs: List (Option (BoxFn (() -> Int / {Susp, Reader})))): Int / {Susp, Reader} =
+    match xs {
+        Cons(Some(BoxFn { unbox: f }), _) -> f(),
+        _ -> 0,
+    }
+
+def invokePureReader(xs: List (Option (BoxFn (() -> Int / PureReader)))): Int / PureReader =
+    match xs {
+        Cons(Some(BoxFn { unbox: f }), _) -> f(),
+        _ -> 0,
+    }
+
+def invokeIndirectReader(xs: List (Option (BoxFn (() -> Int / ReaderInd)))): Int / ReaderInd =
+    match xs {
+        Cons(Some(BoxFn { unbox: f }), _) -> f(),
+        _ -> 0,
+    }
+
+// Positive `$ev$heap$` control 1: closure threaded through ordinary param -> BoxFn -> Option -> List -> widened call
+pub def captureViaContainers(saved: Cell (Option (Resume Void Int Reader)), seed: Int): Int = {
+    let base = cell seed;
+    let leaf: () -> Int / Susp = () -> { Susp.susp(); 5 };
+    let xs: List (Option (BoxFn (() -> Int / {Susp, Reader}))) = wrapThroughContainers(leaf);
+    match {
+        match {
+            let v = invokeWidened(xs);
+            v + Reader.ask()
+        } {
+            v -> v,
+            effect Susp.susp(), k -> { saved <- Some(k); 0 },
+        }
+    } {
+        effect Reader.ask() -> { base <- @base + 1; resume(@base) },
+    }
+}
+
+// Positive `$ev$heap$` control 2 (l3ClsSigs isolation): outer handler ONLY sees `ReaderInd` (no `Susp` in row or body);
+// an indirect closure passed through BoxFn -> Option -> List internally handles `Susp` and captures `Resume Void Int ReaderInd`.
+pub def captureIndirectViaContainers(xs: List (Option (BoxFn (() -> Int / ReaderInd))), seed: Int): Int = {
+    let base = cell seed;
+    match invokeIndirectReader(xs) {
+        effect ReaderInd.askInd() -> { base <- @base + 3; resume(@base) },
+    }
+}
+
+def makeIndirectSuspender(saved: Cell (Option (Resume Void Int ReaderInd))): List (Option (BoxFn (() -> Int / ReaderInd))) = {
+    let cb: () -> Int / ReaderInd = () -> match {
+        Susp.susp();
+        ReaderInd.askInd() + 4
+    } {
+        v -> v,
+        effect Susp.susp(), k -> { saved <- Some(k); 0 },
+    };
+    wrapThroughContainers(cb)
+}
+
+// Negative `$ev$heap$` control: pure L1 closure threaded through identical param -> BoxFn -> Option -> List pipeline
+pub def pureL1ViaContainers(seed: Int): Int = {
+    let base = cell seed;
+    let leaf: () -> Int / PureReader = () -> PureReader.askPure() + 10;
+    let xs = wrapThroughContainers(leaf);
+    match invokePureReader(xs) {
+        effect PureReader.askPure() -> { base <- @base + 2; resume(@base) },
+    }
+}
+
+def main(): Void = {
+    let saved: Cell (Option (Resume Void Int Reader)) = cell None;
+    let _ = captureViaContainers(saved, 30);
+    let esc = match @saved {
+        Some(k) -> match resume(k, ()) {
+            effect Reader.ask() -> resume(999),
+        },
+        None -> -1,
+    };
+    let savedInd: Cell (Option (Resume Void Int ReaderInd)) = cell None;
+    let _ = captureIndirectViaContainers(makeIndirectSuspender(savedInd), 50);
+    let escInd = match @savedInd {
+        Some(k) -> match resume(k, ()) {
+            effect ReaderInd.askInd() -> resume(999),
+        },
+        None -> -1,
+    };
+    let pure = pureL1ViaContainers(20);
+    printLn(intToStr(esc) + ":" + intToStr(escInd) + ":" + intToStr(pure))
+}
+EOF
+run_all_5_modes "t06f_ho_container_widen" "$TMP_DIR/t06f_ho_container_widen.sdr" "36:57:32"
+
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$TMP_DIR/t06f_ho_container_widen.sdr" -o "$TMP_DIR/t06f_ho_o2$EXE_EXT"
+assert_eq "t06f_ho_container_widen_gc_stress" "36:57:32" "$(SIDRA_GC_STRESS=1 "$TMP_DIR/t06f_ho_o2$EXE_EXT")"
+
+"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e "$TMP_DIR/t06f_ho_container_widen.sdr" -o "$TMP_DIR/t06f_ho_o2.ll"
+"$ABS_SIDRA_BIN" build --no-project --no-cache --target js -O0 "$TMP_DIR/t06f_ho_container_widen.sdr" -o "$TMP_DIR/t06f_ho_js_o0.mjs"
+"$PYTHON" - "$TMP_DIR/t06f_ho_o2.ll" "$TMP_DIR/t06f_ho_js_o0.mjs" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+js = open(sys.argv[2], encoding="utf-8").read()
+for fn in ["captureViaContainers", "captureIndirectViaContainers"]:
+    m_pos = re.search(rf"define internal [^\n]*@__sdr_fn_{fn}\([^\n]*\n(.*?\n)\}}", ir, re.S)
+    assert m_pos, f"missing {fn} in IR"
+    assert "alloca { ptr," not in m_pos.group(1), f"{fn} stack-allocated escaping Reader closure:\n{m_pos.group(1)}"
+    assert "@__sdr_tlab_alloc_masked" in m_pos.group(1), f"expected $ev$heap$ allocation in {fn}:\n{m_pos.group(1)}"
+    m_js = re.search(rf"function \$f_{fn}\([^)]*\)\s*\{{(.*?)\n\}}", js, re.S)
+    assert m_js and "$ev_$heap_$" in m_js.group(1) and "$ev_$h_$" not in m_js.group(1), f"expected $ev$heap$ prefix in {fn} JS:\n{m_js.group(0) if m_js else 'MISSING'}"
+m_neg = re.search(r"define internal [^\n]*@__sdr_fn_pureL1ViaContainers\([^\n]*\n(.*?\n)\}", ir, re.S)
+assert m_neg, "missing pureL1ViaContainers in IR"
+assert "@__sdr_tlab_alloc_masked" not in m_neg.group(1), f"unexpected $ev$heap$ allocation in pureL1ViaContainers:\n{m_neg.group(1)}"
+m_neg_js = re.search(r"function \$f_pureL1ViaContainers\([^)]*\)\s*\{(.*?)\n\}", js, re.S)
+assert m_neg_js and "$ev_$h_$" in m_neg_js.group(1) and "$ev_$heap_$" not in m_neg_js.group(1), f"expected $ev$h$ prefix in pureL1ViaContainers JS:\n{m_neg_js.group(0) if m_neg_js else 'MISSING'}"
+PYEOF
+echo "PASS [t06f_ho_container_widen_ir]"
+PASS=$((PASS + 1))
+
+# R3 P1 regression: indirect callback returning `Runner {}` widened via container to `Runner Tick`
+# must still match `l3ClsSigs` and emit `$ev$heap$` on `captureIndirectKeffWidened`, while pure L1
+# `pureL1KeffViaContainers` stays `$ev$h$` with zero heap allocation.
+cat > "$TMP_DIR/t06f_ho_keff_widen.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+
+effect Susp { def susp(): Void }
+effect Tick { def tick(): Int }
+effect ReaderInd { def askInd(): Int }
+effect PureReader { def askPure(): Int }
+
+data Runner e {
+    Runner { tag: Int, run: () -> Int / e },
+}
+
+data BoxFn a {
+    BoxFn { unbox: a },
+}
+
+def invokeKeffWidened(xs: List (BoxFn (Int -> Runner Tick / ReaderInd))): Int / ReaderInd =
+    match xs {
+        Cons(BoxFn { unbox: f }, _) -> match f(4) { Runner { tag: t, run: _ } -> t },
+        Nil -> 0,
+    }
+
+def invokePureKeff(xs: List (BoxFn (Int -> Runner Tick / PureReader))): Int / PureReader =
+    match xs {
+        Cons(BoxFn { unbox: f }, _) -> match f(10) { Runner { tag: t, run: _ } -> t },
+        Nil -> 0,
+    }
+
+pub def captureIndirectKeffWidened(xs: List (BoxFn (Int -> Runner Tick / ReaderInd)), seed: Int): Int = {
+    let base = cell seed;
+    match invokeKeffWidened(xs) {
+        effect ReaderInd.askInd() -> { base <- @base + 3; resume(@base) },
+    }
+}
+
+def makeKeffSuspender(saved: Cell (Option (Resume Void (Runner {}) ReaderInd))): List (BoxFn (Int -> Runner {} / ReaderInd)) = {
+    let cb: Int -> Runner {} / ReaderInd = (n: Int) -> match {
+        Susp.susp();
+        let v = ReaderInd.askInd() + n;
+        Runner { tag: v, run: () -> v }
+    } {
+        v -> v,
+        effect Susp.susp(), k -> { saved <- Some(k); Runner { tag: 0, run: () -> 0 } },
+    };
+    Cons(BoxFn { unbox: cb }, Nil)
+}
+
+def invokePureKeffDirect(xs: List (BoxFn (Int -> Runner {} / PureReader))): Int / PureReader =
+    match xs {
+        Cons(BoxFn { unbox: f }, _) -> match f(10) { Runner { tag: t, run: _ } -> t },
+        Nil -> 0,
+    }
+
+pub def pureL1KeffViaContainers(seed: Int): Int = {
+    let base = cell seed;
+    let cb: Int -> Runner {} / PureReader = (n: Int) -> {
+        let v = PureReader.askPure() + n;
+        Runner { tag: v, run: () -> v }
+    };
+    let ys: List (BoxFn (Int -> Runner {} / PureReader)) = Cons(BoxFn { unbox: cb }, Nil);
+    let wide: List (BoxFn (Int -> Runner Tick / PureReader)) = ys;
+    match invokePureKeff(wide) {
+        effect PureReader.askPure() -> { base <- @base + 2; resume(@base) },
+    }
+}
+
+pub def pureL1KeffDirect(seed: Int): Int = {
+    let base = cell seed;
+    let cb: Int -> Runner {} / PureReader = (n: Int) -> {
+        let v = PureReader.askPure() + n;
+        Runner { tag: v, run: () -> v }
+    };
+    let ys: List (BoxFn (Int -> Runner {} / PureReader)) = Cons(BoxFn { unbox: cb }, Nil);
+    match invokePureKeffDirect(ys) {
+        effect PureReader.askPure() -> { base <- @base + 2; resume(@base) },
+    }
+}
+
+def main(): Void = {
+    let saved: Cell (Option (Resume Void (Runner {}) ReaderInd)) = cell None;
+    let ys: List (BoxFn (Int -> Runner {} / ReaderInd)) = makeKeffSuspender(saved);
+    let wide: List (BoxFn (Int -> Runner Tick / ReaderInd)) = ys;
+    let _ = captureIndirectKeffWidened(wide, 50);
+    let esc = match @saved {
+        Some(k) -> match resume(k, ()) {
+            effect ReaderInd.askInd() -> resume(999),
+            Runner { tag: t, run: _ } -> t,
+        },
+        None -> -1,
+    };
+    let pureW = pureL1KeffViaContainers(20);
+    let pureD = pureL1KeffDirect(20);
+    printLn(intToStr(esc) + ":" + intToStr(pureW) + ":" + intToStr(pureD))
+}
+EOF
+EXPECTED_T06F_KEFF="57:32:32"
+assert_eq "t06f_ho_keff_widen_eval" "$EXPECTED_T06F_KEFF" "$("$ABS_SIDRA_BIN" eval --no-project --no-cache - < "$TMP_DIR/t06f_ho_keff_widen.sdr")"
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$TMP_DIR/t06f_ho_keff_widen.sdr" -o "$TMP_DIR/t06f_keff_o2$EXE_EXT"
+assert_eq "t06f_ho_keff_widen_o2" "$EXPECTED_T06F_KEFF" "$(SIDRA_GC_STRESS=1 "$TMP_DIR/t06f_keff_o2$EXE_EXT")"
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" --dev "$TMP_DIR/t06f_ho_keff_widen.sdr" -o "$TMP_DIR/t06f_keff_dev$EXE_EXT"
+assert_eq "t06f_ho_keff_widen_dev" "$EXPECTED_T06F_KEFF" "$("$TMP_DIR/t06f_keff_dev$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$ABS_SIDRA_BIN" build --no-project --no-cache --target js -O2 "$TMP_DIR/t06f_ho_keff_widen.sdr" -o "$TMP_DIR/t06f_keff_js_o2.mjs"
+    assert_eq "t06f_ho_keff_widen_js_o2" "$EXPECTED_T06F_KEFF" "$(node "$TMP_DIR/t06f_keff_js_o2.mjs")"
+    "$ABS_SIDRA_BIN" build --no-project --no-cache --target js -O0 "$TMP_DIR/t06f_ho_keff_widen.sdr" -o "$TMP_DIR/t06f_keff_js_o0.mjs"
+    assert_eq "t06f_ho_keff_widen_js_o0" "$EXPECTED_T06F_KEFF" "$(node "$TMP_DIR/t06f_keff_js_o0.mjs")"
+fi
+"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e "$TMP_DIR/t06f_ho_keff_widen.sdr" -o "$TMP_DIR/t06f_keff_o2.ll"
+"$ABS_SIDRA_BIN" build --no-project --no-cache --target js -O0 "$TMP_DIR/t06f_ho_keff_widen.sdr" -o "$TMP_DIR/t06f_keff_prefix_o0.mjs"
+"$PYTHON" - "$TMP_DIR/t06f_keff_o2.ll" "$TMP_DIR/t06f_keff_prefix_o0.mjs" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+js = open(sys.argv[2], encoding="utf-8").read()
+m_pos_js = re.search(r"function \$f_captureIndirectKeffWidened\([^)]*\)\s*\{(.*?)\n\}", js, re.S)
+assert m_pos_js and "$ev_$heap_$" in m_pos_js.group(1) and "$ev_$h_$" not in m_pos_js.group(1), f"expected $ev$heap$ prefix on KEff-widened captureIndirectKeffWidened:\n{m_pos_js.group(0) if m_pos_js else 'MISSING'}"
+m_pos_ir = re.search(r"define internal [^\n]*@__sdr_fn_captureIndirectKeffWidened\([^\n]*\n(.*?\n)\}", ir, re.S)
+assert m_pos_ir and "alloca { ptr," not in m_pos_ir.group(1) and "@__sdr_tlab_alloc_masked" in m_pos_ir.group(1), f"expected heap-allocated $ev$heap$ in captureIndirectKeffWidened IR:\n{m_pos_ir.group(0) if m_pos_ir else 'MISSING'}"
+for neg_fn in ["pureL1KeffViaContainers", "pureL1KeffDirect"]:
+    m_neg_js = re.search(rf"function \$f_{neg_fn}\([^)]*\)\s*\{{(.*?)\n\}}", js, re.S)
+    assert m_neg_js and "$ev_$h_$" in m_neg_js.group(1) and "$ev_$heap_$" not in m_neg_js.group(1), f"expected $ev$h$ prefix on {neg_fn}:\n{m_neg_js.group(0) if m_neg_js else 'MISSING'}"
+m_neg_ir = re.search(r"define internal [^\n]*@__sdr_fn_pureL1KeffDirect\([^\n]*\n(.*?\n)\}", ir, re.S)
+assert m_neg_ir and "@__sdr_tlab_alloc_masked" not in m_neg_ir.group(1), f"unexpected heap alloc in pureL1KeffDirect IR:\n{m_neg_ir.group(0) if m_neg_ir else 'MISSING'}"
+PYEOF
+echo "PASS [t06f_ho_keff_widen_prefix_and_ir]"
+PASS=$((PASS + 1))
+
+# True swapped declaration order + mutually recursive callbacks across L1 and L3 handlers
+cat > "$TMP_DIR/t06f_order_a.sdr" << 'EOF'
+use std.eff.{State, runState}
+use std.str.intToStr
+
+def applyStep(f: Int -> Int / State Int, n: Int): Int / State Int = f(n)
+
+pub def ping(n: Int): Int / State Int =
+    if (n <= 0) State.get()
+    else {
+        State.put(State.get() + 1);
+        applyStep(k -> pong(k), n - 1)
+    }
+
+pub def pong(n: Int): Int / State Int =
+    if (n <= 0) State.get()
+    else {
+        State.put(State.get() + 2);
+        applyStep(k -> ping(k), n - 1)
+    }
+
+pub def runL1First(n: Int): Int = { let (v, _) = runState(0, () -> ping(n)); v }
+
+pub def runL3Second(n: Int): Int = {
+    let st = cell 0;
+    match ping(n) {
+        v -> v,
+        effect State.get(), k -> resume(k, @st) + 1,
+        effect State.put(v), k -> { st <- v; resume(k, ()) + 1 },
+    }
+}
+
+def main(): Void = printLn(intToStr(runL1First(4)) + ":" + intToStr(runL3Second(4)))
+EOF
+
+cat > "$TMP_DIR/t06f_order_b.sdr" << 'EOF'
+use std.eff.{State, runState}
+use std.str.intToStr
+
+pub def runL3Second(n: Int): Int = {
+    let st = cell 0;
+    match ping(n) {
+        v -> v,
+        effect State.get(), k -> resume(k, @st) + 1,
+        effect State.put(v), k -> { st <- v; resume(k, ()) + 1 },
+    }
+}
+
+pub def runL1First(n: Int): Int = { let (v, _) = runState(0, () -> ping(n)); v }
+
+pub def pong(n: Int): Int / State Int =
+    if (n <= 0) State.get()
+    else {
+        State.put(State.get() + 2);
+        applyStep(k -> ping(k), n - 1)
+    }
+
+pub def ping(n: Int): Int / State Int =
+    if (n <= 0) State.get()
+    else {
+        State.put(State.get() + 1);
+        applyStep(k -> pong(k), n - 1)
+    }
+
+def applyStep(f: Int -> Int / State Int, n: Int): Int / State Int = f(n)
+
+def main(): Void = printLn(intToStr(runL1First(4)) + ":" + intToStr(runL3Second(4)))
+EOF
+
+run_all_5_modes "t06f_order_a_mutrec" "$TMP_DIR/t06f_order_a.sdr" "6:15"
+run_all_5_modes "t06f_order_b_mutrec" "$TMP_DIR/t06f_order_b.sdr" "6:15"
+
+"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e "$TMP_DIR/t06f_order_a.sdr" -o "$TMP_DIR/t06f_order_a.ll"
+"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e "$TMP_DIR/t06f_order_b.sdr" -o "$TMP_DIR/t06f_order_b.ll"
+"$PYTHON" - "$TMP_DIR/t06f_order_a.ll" "$TMP_DIR/t06f_order_b.ll" << 'PYEOF'
+import re, sys
+for path in sys.argv[1:]:
+    ir = open(path, encoding="utf-8").read()
+    for fn in ["ping", "pong"]:
+        m = re.search(rf"define internal [^\n]*@__sdr_fn_{fn}\([^\n]*", ir)
+        assert m and f"noundef i64 @__sdr_fn_{fn}(" in m.group(0), f"{path}: L1 {fn} degraded: {m.group(0) if m else 'MISSING'}"
+PYEOF
+echo "PASS [t06f_swapped_order_mutrec_ir]"
+PASS=$((PASS + 1))
+
 echo "PASS [effects_pr4b]: all $PASS algebraic effects PR 4b checks passed!"

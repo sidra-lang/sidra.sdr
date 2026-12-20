@@ -7,9 +7,9 @@
 use std.option.{Option, Some, None, unwrapOr}
 use std.list.{listRev, listAppend, listLen, listMap}
 use std.control.{forEach, any}
-use std.vec.{vecPush}
+use std.vec.vecPush
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapLen}
-use std.str.{intToStr}
+use std.str.intToStr
 use ast.{
     Span, emptySpan,
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
@@ -21,7 +21,7 @@ use ast.{
     VarDecl, Pattern, PatVar, PatWild, PatTuple, PatCtor
 }
 use infer.{
-    VariantInfo, AdtInfo, EffectOpInfo,
+    VariantInfo, AdtInfo, EffectInfo, EffectOpInfo,
     mangleType, applyExplicitSubst, buildPairMap
 }
 use diag.{formatSpanDiag}
@@ -32,13 +32,15 @@ use core.ir.{
     TmLet, TmIf, TmWhile, TmMatch, TmMakeData,
     FunDef, GlobalValDef, KCtx,
     typeHeadName, extractTypeArgs,
-    unrollEffRowCore, canonicalizeEffRowCore
+    unrollEffRowCore, mkCanonicalEffRowCore, canonicalizeEffRowCore
 }
 use core.mono.typeNodeSizeBounded
 
 pub data EffPassCtx {
     EffPassCtx {
         epCtx: KCtx,
+        epEffectReg: Map String EffectInfo,
+        epMonoKeyToEffId: Map String String,
         epOrigFns: Map String FunDef,
         epNewFns: Map String FunDef,
         epNewNamesRev: Cell (List String),
@@ -49,6 +51,7 @@ pub data EffPassCtx {
         epAbortEffs: Map String Bool,
         epL3Effs: Map String Bool,
         epFnMayL3: Map String Bool,
+        epL3ClsSigs: List (Type, List Type, Type),
         epAbortClsSet: Map String Bool,
         epAbortSlots: Map String Bool,
         epCoerceFns: Map String String,
@@ -62,6 +65,143 @@ pub data EffPassCtx {
         epCurrentFn: Cell String,
     },
 }
+
+def stripEffLayerSuffix(s: String): String = {
+    let n = strLen(s);
+    if (n > 3) {
+        let suf = strSlice(s, n - 3, n);
+        if (suf == "$L2" || suf == "$L3") strSlice(s, 0, n - 3) else s
+    } else s
+}
+
+def normalizeEffKeyType(ty: Type): Type = match ty {
+    TyCon(n) -> TyCon(stripEffLayerSuffix(n)),
+    TyArr(m, eff, ps, r) -> TyArr(
+        m,
+        normalizeEffKeyType(eff),
+        listMap(ps, normalizeEffKeyType),
+        normalizeEffKeyType(r)
+    ),
+    TyTuple(es) -> TyTuple(listMap(es, normalizeEffKeyType)),
+    TyComp(b, a) -> TyComp(normalizeEffKeyType(b), normalizeEffKeyType(a)),
+    _ -> ty,
+}
+
+// Canonical base-name key for `(effId, targs)`: strips any `$L2`/`$L3` layer
+// qualification from both the head effect ID and nested effect type arguments so
+// lookups remain invariant whether queried before or after inner effect rewriting.
+pub def effAtomKey(effId: String, targs: List Type): String =
+    mangleType(composeTypes(Cons(TyCon(stripEffLayerSuffix(effId)), listMap(targs, normalizeEffKeyType))))
+
+pub def rewriteEffAtomWithEffMap(
+    effAtom: Type,
+    effReg: Map String EffectInfo,
+    keyToEffId: Map String String
+): Type =
+    match typeHeadName(effAtom) {
+        Some(eid) -> {
+            let origTargs = extractTypeArgs(effAtom);
+            let k = effAtomKey(eid, origTargs);
+            let newEid = unwrapOr(mapGet(keyToEffId, k), eid);
+            let newTargs = listMap(origTargs, ta -> rewriteTypeWithEffMap(ta, effReg, keyToEffId));
+            composeTypes(Cons(TyCon(newEid), newTargs))
+        },
+        None -> effAtom,
+    }
+
+pub def rewriteEffRowWithEffMap(
+    effRow: Type,
+    effReg: Map String EffectInfo,
+    keyToEffId: Map String String
+): Type =
+    if (mapLen(keyToEffId) == 0 || isEffEmptyType(effRow)) effRow
+    else {
+        let (entries, tailOpt) = unrollEffRowCore(effRow);
+        let nEntries = listMap(entries, entry -> {
+            let (eid, origTargs) = entry;
+            let k = effAtomKey(eid, origTargs);
+            let newEid = unwrapOr(mapGet(keyToEffId, k), eid);
+            let newTargs = listMap(origTargs, ta -> rewriteTypeWithEffMap(ta, effReg, keyToEffId));
+            (newEid, newTargs)
+        });
+        mkCanonicalEffRowCore(nEntries, tailOpt)
+    }
+
+// Uniform effect-aware type rewriter: handles `$EffCons` rows, bare effect atoms
+// (including `KEff` type arguments on ADTs such as `Runner (Probe Int)`), arrows,
+// `Resume`, tuples, and type applications in one single source of truth.
+pub def rewriteTypeWithEffMap(
+    ty: Type,
+    effReg: Map String EffectInfo,
+    keyToEffId: Map String String
+): Type =
+    if (mapLen(keyToEffId) == 0) ty
+    else match ty {
+        TyComp(TyComp(TyCon(c), _), _) if (c == "$EffCons") ->
+            rewriteEffRowWithEffMap(ty, effReg, keyToEffId),
+        TyArr(m, eff, ps, r) -> TyArr(
+            m,
+            rewriteEffRowWithEffMap(eff, effReg, keyToEffId),
+            listMap(ps, p -> rewriteTypeWithEffMap(p, effReg, keyToEffId)),
+            rewriteTypeWithEffMap(r, effReg, keyToEffId)
+        ),
+        TyComp(TyComp(TyComp(TyCon("Resume"), a), r), eff) ->
+            TyComp(
+                TyComp(
+                    TyComp(TyCon("Resume"), rewriteTypeWithEffMap(a, effReg, keyToEffId)),
+                    rewriteTypeWithEffMap(r, effReg, keyToEffId)
+                ),
+                rewriteEffRowWithEffMap(eff, effReg, keyToEffId)
+            ),
+        TyTuple(es) -> TyTuple(listMap(es, e -> rewriteTypeWithEffMap(e, effReg, keyToEffId))),
+        _ -> match typeHeadName(ty) {
+            Some(eid) if (mapContains(effReg, eid)) ->
+                rewriteEffAtomWithEffMap(ty, effReg, keyToEffId),
+            _ -> match ty {
+                TyComp(b, a) -> TyComp(
+                    rewriteTypeWithEffMap(b, effReg, keyToEffId),
+                    rewriteTypeWithEffMap(a, effReg, keyToEffId)
+                ),
+                _ -> ty,
+            },
+        },
+    }
+
+pub def rewriteSchemeWithEffMap(
+    scm: Scheme,
+    effReg: Map String EffectInfo,
+    keyToEffId: Map String String
+): Scheme =
+    if (mapLen(keyToEffId) == 0) scm
+    else match scm {
+        ScmMono(t) -> ScmMono(rewriteTypeWithEffMap(t, effReg, keyToEffId)),
+        ScmPoly(vs, t) -> ScmPoly(vs, rewriteTypeWithEffMap(t, effReg, keyToEffId)),
+        ScmPolyConstrained(vs, cs, t) -> ScmPolyConstrained(vs, cs, rewriteTypeWithEffMap(t, effReg, keyToEffId)),
+        ScmSlot -> ScmSlot,
+    }
+
+pub def instantiateAdtFieldTypes(
+    ep: EffPassCtx,
+    adtName: String,
+    tag: Int,
+    fallbackFtys: List Type,
+    targs: List Type
+): List Type =
+    match mapGet(ep.epCtx.kAdtReg, adtName) {
+        Some(ainfo) -> {
+            let sub = buildPairMap(ainfo.typeParams, targs);
+            let found: Cell (List Type) = cell fallbackFtys;
+            forEach(ainfo.variants, (vi: VariantInfo) ->
+                if (vi.tag == tag) {
+                    found <- listMap(vi.fieldTypes, ft ->
+                        rewriteTypeWithEffMap(applyExplicitSubst(ft, sub), ep.epEffectReg, ep.epMonoKeyToEffId)
+                    )
+                }
+            );
+            @found
+        },
+        None -> fallbackFtys,
+    }
 
 pub def epNextId(ep: EffPassCtx): Int = { let n = @ep.epFreshId + 1; ep.epFreshId <- n; n }
 
@@ -230,15 +370,15 @@ pub def ensureEffRecAdt(ep: EffPassCtx, effId: String, targs: List Type): (Strin
             if (isAb || isCps) ensureEffResAdt(ep);
             if (isCps) ensureEffCpsStepAdt(ep);
             mapInsert(ep.epEffAdts, key, (adtName, Nil));
-            let (opNames, opFnTys) = match mapGet(ep.epCtx.kEffectReg, effId) {
+            let (opNames, opFnTys) = match mapGet(ep.epEffectReg, effId) {
                 None -> (Nil, Nil),
                 Some(einfo) -> {
                     let sub = buildPairMap(einfo.eiTypeParams, targs);
                     let nmsRev: Cell (List String) = cell Nil;
                     let tysRev: Cell (List Type) = cell Nil;
                     forEach(einfo.eiOps, (op: EffectOpInfo) -> {
-                        let pTys = listMap(op.eoiParamTys, t -> eraseEffType(ep, applyExplicitSubst(t, sub)));
-                        let rTy = eraseEffType(ep, applyExplicitSubst(op.eoiRetTy, sub));
+                        let pTys = listMap(op.eoiParamTys, t -> eraseEffType(ep, rewriteTypeWithEffMap(applyExplicitSubst(t, sub), ep.epEffectReg, ep.epMonoKeyToEffId)));
+                        let rTy = eraseEffType(ep, rewriteTypeWithEffMap(applyExplicitSubst(op.eoiRetTy, sub), ep.epEffectReg, ep.epMonoKeyToEffId));
                         let fnTy =
                             if (isCps) TyArr(TyVoid, TyVoid, listAppend(pTys, [TyCon("Int"), mkCpsContTy(rTy)]), mkCpsStepTy())
                             else if (isAb) TyArr(TyVoid, TyVoid, listAppend(pTys, [TyCon("Int")]), mkEffResTy(rTy))
@@ -375,23 +515,36 @@ def listAnyZipTypes(xs: List Type, ys: List Type, pred: (Type, Type) -> Bool): B
     _ -> false,
 }
 
-pub def needsEffCoercion(srcTy: Type, dstTy: Type): Bool =
+def isEffRowType(ep: EffPassCtx, ty: Type): Bool =
+    isEffEmptyType(ty)
+    || match ty {
+        TyComp(TyComp(TyCon(c), _), _) if (c == "$EffCons") -> true,
+        _ -> match typeHeadName(ty) {
+            Some(eid) -> mapContains(ep.epEffectReg, eid),
+            None -> false,
+        },
+    }
+
+pub def needsEffCoercion(ep: EffPassCtx, srcTy: Type, dstTy: Type): Bool =
     if (typesEqual(srcTy, dstTy)) false
+    else if (isEffRowType(ep, srcTy) && isEffRowType(ep, dstTy))
+        !(isEffEmptyType(srcTy) && isEffEmptyType(dstTy))
+        && !typesEqual(canonicalizeEffRowCore(srcTy), canonicalizeEffRowCore(dstTy))
     else match (srcTy, dstTy) {
         (TyArr(_, e1, ps1, r1), TyArr(_, e2, ps2, r2)) -> {
             let effDiff =
                 if (isEffEmptyType(e1) && isEffEmptyType(e2)) false
                 else !typesEqual(canonicalizeEffRowCore(e1), canonicalizeEffRowCore(e2));
-            effDiff || listAnyZipTypes(ps1, ps2, needsEffCoercion) || needsEffCoercion(r1, r2)
+            effDiff || listAnyZipTypes(ps1, ps2, (a, b) -> needsEffCoercion(ep, a, b)) || needsEffCoercion(ep, r1, r2)
         },
-        (TyTuple(ts1), TyTuple(ts2)) -> listAnyZipTypes(ts1, ts2, needsEffCoercion),
+        (TyTuple(ts1), TyTuple(ts2)) -> listAnyZipTypes(ts1, ts2, (a, b) -> needsEffCoercion(ep, a, b)),
         (TyComp(TyComp(TyComp(TyCon("Resume"), a1), r1), e1), TyComp(TyComp(TyComp(TyCon("Resume"), a2), r2), e2)) -> {
             let effDiff =
                 if (isEffEmptyType(e1) && isEffEmptyType(e2)) false
                 else !typesEqual(canonicalizeEffRowCore(e1), canonicalizeEffRowCore(e2));
-            effDiff || needsEffCoercion(a2, a1) || needsEffCoercion(r1, r2)
+            effDiff || needsEffCoercion(ep, a2, a1) || needsEffCoercion(ep, r1, r2)
         },
-        (TyComp(b1, a1), TyComp(b2, a2)) -> needsEffCoercion(b1, b2) || needsEffCoercion(a1, a2),
+        (TyComp(b1, a1), TyComp(b2, a2)) -> needsEffCoercion(ep, b1, b2) || needsEffCoercion(ep, a1, a2),
         _ -> false,
     }
 
@@ -482,7 +635,7 @@ def coerceArrowTerm(
         if (dstCps) {
             let kVar = mkVarTm(sp, kParamTy, kParamNm);
             if (srcCps) {
-                if (!needsEffCoercion(r1, r2)) {
+                if (!needsEffCoercion(ep, r1, r2)) {
                     let evCallArgs = listAppend(evCallArgs0, [mkVarTm(sp, TyCon("Int"), depthParamNm), kVar]);
                     mkTm(sp, mkCpsStepTy(), TmApplyCls(mkVarTm(sp, erasedSrc, fnVarName), listAppend(listRev(@callArgsRev), evCallArgs)))
                 } else {
@@ -531,7 +684,7 @@ def coerceArrowTerm(
             let rawCall = mkTm(sp, if (srcAb) mkEffResTy(er1) else er1, TmApplyCls(mkVarTm(sp, erasedSrc, fnVarName), listAppend(listRev(@callArgsRev), evCallArgs)));
             if (!srcAb && !dstAb) coerceErasedTermRec(ep, rawCall, r1, r2, depth + 1, rootAdtOpt)
             else if (!srcAb && dstAb) mkEffOkTm(ep, sp, coerceErasedTermRec(ep, rawCall, r1, r2, depth + 1, rootAdtOpt), er2)
-            else if (!needsEffCoercion(r1, r2)) rawCall
+            else if (!needsEffCoercion(ep, r1, r2)) rawCall
             else {
                 let okV = "$eff$cok$" + intToStr(epNextId(ep));
                 let pidV = "$eff$cpid$" + intToStr(epNextId(ep));
@@ -568,7 +721,7 @@ def coerceErasedTermRec(
     depth: Int,
     rootAdtOpt: Option String
 ): TaggedTerm =
-    if (effHasErr(ep) || !needsEffCoercion(srcTy, dstTy)) tm
+    if (effHasErr(ep) || !needsEffCoercion(ep, srcTy, dstTy)) tm
     else {
         let sp = tm.tspan;
         let erasedDst = eraseEffType(ep, dstTy);
@@ -636,21 +789,21 @@ def coerceErasedTermRec(
                                 } else {
                                     let nm = "$eff$coerce$" + intToStr(epNextId(ep));
                                     mapInsert(ep.epCoerceFns, ckey, nm);
-                                    let sub1 = buildPairMap(ainfo.typeParams, extractTypeArgs(srcTy));
-                                    let sub2 = buildPairMap(ainfo.typeParams, extractTypeArgs(dstTy));
-                                    let dstTargsErased = eraseEffTypeList(ep, extractTypeArgs(dstTy));
+                                    let srcTargs = extractTypeArgs(srcTy);
+                                    let dstTargs = extractTypeArgs(dstTy);
+                                    let dstTargsErased = eraseEffTypeList(ep, dstTargs);
                                     let savedCur = @ep.epCurrentFn;
                                     ep.epCurrentFn <- nm;
                                     let arms = listMap(ainfo.variants, (vi: VariantInfo) -> {
+                                        let ftys1 = instantiateAdtFieldTypes(ep, an1, vi.tag, vi.fieldTypes, srcTargs);
+                                        let ftys2 = instantiateAdtFieldTypes(ep, an1, vi.tag, vi.fieldTypes, dstTargs);
                                         let patsRev: Cell (List Pattern) = cell Nil;
                                         let fieldsRev: Cell (List TaggedTerm) = cell Nil;
                                         let dstFtysRev: Cell (List Type) = cell Nil;
                                         let fi = cell 0;
-                                        forEach(vi.fieldTypes, ft -> {
+                                        forEachZip(ftys1, ftys2, (ft1, ft2) -> {
                                             let i = @fi;
                                             fi <- i + 1;
-                                            let ft1 = applyExplicitSubst(ft, sub1);
-                                            let ft2 = applyExplicitSubst(ft, sub2);
                                             let fnm = "$eff$af" + intToStr(i);
                                             patsRev <- Cons(PatVar(fnm, sp), @patsRev);
                                             fieldsRev <- Cons(coerceErasedTermRec(ep, mkVarTm(sp, eraseEffType(ep, ft1), fnm), ft1, ft2, depth + 1, nextRoot), @fieldsRev);

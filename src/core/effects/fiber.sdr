@@ -12,7 +12,7 @@
 
 use std.option.{Option, Some, None, unwrapOr}
 use std.list.{listRev, listAppend, listLen, listMap}
-use std.control.{forEach, foldl, any}
+use std.control.{forEach, foldl, any, all}
 use std.vec.{vecPush}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapLen}
 use std.str.{intToStr, strStartsWith}
@@ -25,12 +25,12 @@ use ast.{
     VarDecl, Pattern, PatVar, PatWild, PatTuple, PatCtor,
     eachChild, anyChild
 }
-use infer.{VariantInfo, AdtInfo, mangleType}
+use infer.{VariantInfo, AdtInfo, EffectInfo, mangleType}
 use core.ir.{
     ClosureSpec, TaggedTerm, CoreArm,
     TmVar, TmGlobalVar, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir, TmBin,
     TmLet, TmIf, TmMatch, TmMakeData, TmLit,
-    FunDef,
+    FunDef, GlobalValDef, ExternDef,
     typeHeadName, extractTypeArgs, unrollEffRowCore, canonicalizeEffRowCore
 }
 use core.effects.ev.{
@@ -52,16 +52,97 @@ pub def typeMentionsResume(ty: Type): Bool = match ty {
     _ -> false,
 }
 
-def termDirectlyHasL3OrIndirect(tm: TaggedTerm, fnMayL3: Map String Bool): Bool = match tm.tnode {
+def isEffLikeType(effReg: Map String EffectInfo, ty: Type): Bool =
+    isEffEmptyType(ty)
+    || match ty {
+        TyComp(TyComp(TyCon(c), _), _) if (c == "$EffCons") -> true,
+        _ -> match typeHeadName(ty) {
+            Some(eid) -> mapContains(effReg, eid),
+            None -> false,
+        },
+    }
+
+def sameNonEffTypeList(effReg: Map String EffectInfo, xs: List Type, ys: List Type): Bool = match (xs, ys) {
+    (Nil, Nil) -> true,
+    (Cons(a, ar), Cons(b, br)) -> sameNonEffType(effReg, a, b) && sameNonEffTypeList(effReg, ar, br),
+    _ -> false,
+}
+
+def sameNonEffType(effReg: Map String EffectInfo, t1: Type, t2: Type): Bool =
+    if (isEffLikeType(effReg, t1) && isEffLikeType(effReg, t2)) true
+    else match (t1, t2) {
+        (TyArr(_, _, ps1, r1), TyArr(_, _, ps2, r2)) ->
+            sameNonEffTypeList(effReg, ps1, ps2) && sameNonEffType(effReg, r1, r2),
+        (TyComp(TyComp(TyComp(TyCon("Resume"), a1), r1), _), TyComp(TyComp(TyComp(TyCon("Resume"), a2), r2), _)) ->
+            sameNonEffType(effReg, a1, a2) && sameNonEffType(effReg, r1, r2),
+        (TyTuple(es1), TyTuple(es2)) -> sameNonEffTypeList(effReg, es1, es2),
+        (TyComp(b1, a1), TyComp(b2, a2)) -> sameNonEffType(effReg, b1, b2) && sameNonEffType(effReg, a1, a2),
+        _ -> typesEqual(t1, t2),
+    }
+
+def effRowIsSubset(effReg: Map String EffectInfo, subEff: Type, supEff: Type): Bool =
+    if (isEffEmptyType(subEff)) true
+    else if (isEffEmptyType(supEff)) false
+    else {
+        let (subEntries, _) = unrollEffRowCore(subEff);
+        let (supEntries, _) = unrollEffRowCore(supEff);
+        all(subEntries, se -> {
+            let (sid, stargs) = se;
+            any(supEntries, pe -> {
+                let (pid, ptargs) = pe;
+                sid == pid && sameNonEffTypeList(effReg, stargs, ptargs)
+            })
+        })
+    }
+
+def calleeMatchesL3ClsSig(
+    effReg: Map String EffectInfo,
+    calleeEff: Type,
+    calleePs: List Type,
+    calleeR: Type,
+    l3ClsSigs: List (Type, List Type, Type)
+): Bool =
+    !isEffEmptyType(calleeEff)
+    && any(l3ClsSigs, sig -> {
+        let (effC, psC, rC) = sig;
+        effRowIsSubset(effReg, effC, calleeEff)
+        && sameNonEffTypeList(effReg, psC, calleePs)
+        && sameNonEffType(effReg, rC, calleeR)
+    })
+
+def isResumeBuiltinCall(nm: String, fns: Map String FunDef, externs: Map String ExternDef): Bool =
+    nm == "$eff$resume" || (nm == "resume" && !mapContains(fns, "resume") && !mapContains(externs, "resume"))
+
+def termMayReachL3(
+    tm: TaggedTerm,
+    fnMayL3: Map String Bool,
+    effReg: Map String EffectInfo,
+    l3Effs: Map String Bool,
+    l3ClsSigs: List (Type, List Type, Type),
+    fns: Map String FunDef,
+    externs: Map String ExternDef
+): Bool = match tm.tnode {
     TmVar(nm) -> mapContains(fnMayL3, nm),
     TmGlobalVar(nm) -> mapContains(fnMayL3, nm),
     TmApplyDir(vd, args) ->
-        vd.vname == "$eff$handle_l3" || mapContains(fnMayL3, vd.vname)
-        || any(args, a -> termDirectlyHasL3OrIndirect(a, fnMayL3)),
+        vd.vname == "$eff$handle_l3"
+        || isResumeBuiltinCall(vd.vname, fns, externs)
+        || mapContains(fnMayL3, vd.vname)
+        || any(args, a -> termMayReachL3(a, fnMayL3, effReg, l3Effs, l3ClsSigs, fns, externs)),
     TmMakeCls(_, cls, body) ->
-        mapContains(fnMayL3, cls.clsEntry) || termDirectlyHasL3OrIndirect(body, fnMayL3),
-    TmApplyCls(_, _) -> true,
-    _ -> anyChild(tm, c -> termDirectlyHasL3OrIndirect(c, fnMayL3)),
+        mapContains(fnMayL3, cls.clsEntry)
+        || termMayReachL3(body, fnMayL3, effReg, l3Effs, l3ClsSigs, fns, externs),
+    TmApplyCls(callee, args) -> {
+        let calleeMayL3 = match schemeBody(callee.tscm) {
+            TyArr(_, ef, ps, r) ->
+                effRowContainsAny(ef, l3Effs) || calleeMatchesL3ClsSig(effReg, ef, ps, r, l3ClsSigs),
+            _ -> false,
+        };
+        calleeMayL3
+        || termMayReachL3(callee, fnMayL3, effReg, l3Effs, l3ClsSigs, fns, externs)
+        || any(args, a -> termMayReachL3(a, fnMayL3, effReg, l3Effs, l3ClsSigs, fns, externs))
+    },
+    _ -> anyChild(tm, c -> termMayReachL3(c, fnMayL3, effReg, l3Effs, l3ClsSigs, fns, externs)),
 }
 
 def effRowContainsAny(effRow: Type, set: Map String Bool): Bool =
@@ -71,41 +152,91 @@ def effRowContainsAny(effRow: Type, set: Map String Bool): Bool =
         any(entries, entry -> { let (eid, _) = entry; mapContains(set, eid) })
     }
 
+def collectEffectfulClsSites(
+    tm: TaggedTerm,
+    fns: Map String FunDef,
+    sitesRev: Cell (List (String, Type, List Type, Type))
+): Void = {
+    let recordArrow = (entryNm: String, ty: Type) -> match ty {
+        TyArr(_, ef, ps, r) if (!isEffEmptyType(ef)) ->
+            sitesRev <- Cons((entryNm, ef, ps, r), @sitesRev),
+        _ -> (),
+    };
+    match tm.tnode {
+        TmMakeCls(vd, cls, _) ->
+            if (mapContains(fns, cls.clsEntry)) recordArrow(cls.clsEntry, schemeBody(vd.vscm)),
+        TmVar(nm) ->
+            forEach(mapGet(fns, nm), (fd: FunDef) -> recordArrow(nm, schemeBody(fd.fnScm))),
+        TmGlobalVar(nm) ->
+            forEach(mapGet(fns, nm), (fd: FunDef) -> recordArrow(nm, schemeBody(fd.fnScm))),
+        _ -> (),
+    };
+    eachChild(tm, c -> collectEffectfulClsSites(c, fns, sitesRev))
+}
+
 pub def computeL3FnReachability(
     fns: Map String FunDef,
     fnNames: List String,
+    globals: List GlobalValDef,
+    externs: Map String ExternDef,
+    effReg: Map String EffectInfo,
     l3Effs: Map String Bool
-): Map String Bool = {
+): (Map String Bool, List (Type, List Type, Type)) = {
     let fnMayL3: Map String Bool = mapNew();
-    if (mapLen(l3Effs) == 0) fnMayL3
+    if (mapLen(l3Effs) == 0) (fnMayL3, Nil)
     else {
+        let clsSitesRev: Cell (List (String, Type, List Type, Type)) = cell Nil;
         forEach(fnNames, fnm ->
             forEach(mapGet(fns, fnm), (fd: FunDef) -> {
                 let fnEff = match schemeBody(fd.fnScm) { TyArr(_, ef, _, _) -> ef, _ -> tyEffEmpty() };
-                if (effRowContainsAny(fnEff, l3Effs)) mapInsert(fnMayL3, fnm, true)
+                if (effRowContainsAny(fnEff, l3Effs)) mapInsert(fnMayL3, fnm, true);
+                collectEffectfulClsSites(fd.fnBody, fns, clsSitesRev)
             })
         );
+        forEach(globals, (g: GlobalValDef) -> collectEffectfulClsSites(g.gvInit, fns, clsSitesRev));
+        let clsSites = listRev(@clsSitesRev);
+        let seenSigs: Map String Bool = mapNew();
+        let l3ClsSigsRev: Cell (List (Type, List Type, Type)) = cell Nil;
+        let harvestSigs = () -> {
+            let added = cell false;
+            forEach(clsSites, site -> {
+                let (entryNm, ef, ps, r) = site;
+                if (mapContains(fnMayL3, entryNm)) {
+                    let sigKey = mangleType(TyArr(TyVoid, canonicalizeEffRowCore(ef), ps, r));
+                    if (!mapContains(seenSigs, sigKey)) {
+                        mapInsert(seenSigs, sigKey, true);
+                        l3ClsSigsRev <- Cons((ef, ps, r), @l3ClsSigsRev);
+                        added <- true
+                    }
+                }
+            });
+            @added
+        };
+        let _ = harvestSigs();
         let changed = cell true;
         while (@changed) {
             changed <- false;
+            let curSigs = listRev(@l3ClsSigsRev);
             forEach(fnNames, fnm ->
                 if (!mapContains(fnMayL3, fnm)) {
                     forEach(mapGet(fns, fnm), (fd: FunDef) ->
-                        if (termDirectlyHasL3OrIndirect(fd.fnBody, fnMayL3)) {
+                        if (termMayReachL3(fd.fnBody, fnMayL3, effReg, l3Effs, curSigs, fns, externs)) {
                             mapInsert(fnMayL3, fnm, true);
                             changed <- true
                         }
                     )
                 }
-            )
+            );
+            if (harvestSigs()) changed <- true
         };
-        fnMayL3
+        (fnMayL3, listRev(@l3ClsSigsRev))
     }
 }
 
 pub def scrutMayReachL3(ep: EffPassCtx, innerEff: Type, scrutThunk: TaggedTerm): Bool =
     if (mapLen(ep.epL3Effs) == 0) false
-    else effRowHasLayer3(ep, innerEff) || termDirectlyHasL3OrIndirect(scrutThunk, ep.epFnMayL3)
+    else effRowHasLayer3(ep, innerEff)
+        || termMayReachL3(scrutThunk, ep.epFnMayL3, ep.epEffectReg, ep.epL3Effs, ep.epL3ClsSigs, ep.epOrigFns, ep.epCtx.kExterns)
 
 def ensureEffYieldAdt(
     ep: EffPassCtx,
