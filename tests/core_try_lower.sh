@@ -99,6 +99,8 @@ assert_reject_check_and_build() {
     bld_rc=$?
     evl_out="$("$SIDRA_BIN" eval --no-project - < "$src" 2>&1)"
     evl_rc=$?
+    vfy_out="$("$SIDRA_BIN" verify --no-project "$src" 2>&1)"
+    vfy_rc=$?
     set -e
 
     if [ "$chk_rc" -eq 0 ]; then
@@ -113,9 +115,14 @@ assert_reject_check_and_build() {
         echo "FAIL [${name}_eval_reject]: expected sidra eval to fail, but it succeeded" >&2
         exit 1
     fi
+    if [ "$vfy_rc" -eq 0 ]; then
+        echo "FAIL [${name}_verify_reject]: expected sidra verify to fail, but it succeeded" >&2
+        exit 1
+    fi
     assert_contains "${name}_check_msg" "$needle" "$chk_out"
     assert_contains "${name}_build_msg" "$needle" "$bld_out"
     assert_contains "${name}_eval_msg" "$needle" "$evl_out"
+    assert_contains "${name}_verify_msg" "$needle" "$vfy_out"
 }
 
 echo "--- [core_try_lower] 1. Effect operation guard boundaries ---"
@@ -696,6 +703,174 @@ if command -v node >/dev/null 2>&1; then
     "$SIDRA_BIN" --contracts=check --no-project --target js "$TMP_DIR/t2s_plain_assert_erase_ctrl.sdr" -o "$TMP_DIR/t2s_check.mjs"
     assert_eq "t2s_plain_assert_check_js" "34/1" "$(node "$TMP_DIR/t2s_check.mjs")"
 fi
+
+# 2t. R2 P1: recursive local `let resume = (c, v) -> ...` shadows builtin `resume` inside its own RHS
+cat > "$TMP_DIR/t2t_recursive_local_resume_shadow.sdr" << 'EOF'
+use std.str.intToStr
+effect Ask { def ask(): Int }
+def run(): Int = {
+    let resume = (c: Resume Int Int {}, v: Int) -> {
+        discontinue(c);
+        if (v == 0) 5 else {
+            let inner = (x: Option Int) -> {
+                let n = match Ask.ask() + x? {
+                    effect Ask.ask(), k -> resume(k, 0),
+                };
+                Some(n + 1)
+            };
+            match inner(Some(1)) { Some(z) -> z, None -> -1 }
+        }
+    };
+    match Ask.ask() {
+        effect Ask.ask(), k -> resume(k, 1),
+    }
+}
+def main(): Void = printLn(intToStr(run()))
+EOF
+assert_reject_check_and_build "t2t_recursive_local_resume_shadow" "$TMP_DIR/t2t_recursive_local_resume_shadow.sdr" "first-class value"
+
+# 2u. Renamed control (`myFn`) rejects identically across all 4 entry points
+cat > "$TMP_DIR/t2u_recursive_local_renamed_shadow.sdr" << 'EOF'
+use std.str.intToStr
+effect Ask { def ask(): Int }
+def run(): Int = {
+    let myFn = (c: Resume Int Int {}, v: Int) -> {
+        discontinue(c);
+        if (v == 0) 5 else {
+            let inner = (x: Option Int) -> {
+                let n = match Ask.ask() + x? {
+                    effect Ask.ask(), k -> myFn(k, 0),
+                };
+                Some(n + 1)
+            };
+            match inner(Some(1)) { Some(z) -> z, None -> -1 }
+        }
+    };
+    match Ask.ask() {
+        effect Ask.ask(), k -> myFn(k, 1),
+    }
+}
+def main(): Void = printLn(intToStr(run()))
+EOF
+assert_reject_check_and_build "t2u_recursive_local_renamed_shadow" "$TMP_DIR/t2u_recursive_local_renamed_shadow.sdr" "first-class value"
+
+# 2v. Non-`?` recursive local `resume` control succeeds across all 5 backends
+cat > "$TMP_DIR/t2v_recursive_local_resume_ctrl.sdr" << 'EOF'
+use std.str.intToStr
+effect Ask { def ask(): Int }
+def run(): Int = {
+    let resume = (c: Resume Int Int {}, v: Int) -> {
+        discontinue(c);
+        if (v == 0) 5 else {
+            let inner = (x: Option Int) -> {
+                let n = match Ask.ask() + 1 {
+                    effect Ask.ask(), k -> resume(k, 0),
+                };
+                Some(n + 1)
+            };
+            match inner(Some(1)) { Some(z) -> z, None -> -1 }
+        }
+    };
+    match Ask.ask() {
+        effect Ask.ask(), k -> resume(k, 1),
+    }
+}
+def main(): Void = printLn(intToStr(run()))
+EOF
+run_all_backends "t2v_recursive_local_resume_ctrl" "$TMP_DIR/t2v_recursive_local_resume_ctrl.sdr" "6"
+
+# 2w. R2 P1: recursive local `let assert = (b) -> ...` shadows builtin `assert` inside its own RHS (allowed)
+cat > "$TMP_DIR/t2w_recursive_local_assert_shadow.sdr" << 'EOF'
+use std.str.intToStr
+effect Ask { def ask(): Int }
+def run(n: Int): Int = {
+    let c = cell 0;
+    let assert = (b: Bool) -> {
+        if (b) { c <- @c + 1 } else {
+            let f = (x: Option Int) -> {
+                let v = match Ask.ask() + x? {
+                    effect Ask.ask() -> { assert(resume(2) > 0); 0 },
+                };
+                Some(v)
+            };
+            let _ = f(Some(n));
+            ()
+        }
+    };
+    assert(false);
+    @c
+}
+def main(): Void = printLn(intToStr(run(1)))
+EOF
+run_all_backends "t2w_recursive_local_assert_shadow" "$TMP_DIR/t2w_recursive_local_assert_shadow.sdr" "1"
+"$SIDRA_BIN" -O2 --contracts=erase --no-project --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t2w_recursive_local_assert_shadow.sdr" -o "$TMP_DIR/t2w_erase$EXE_EXT"
+assert_eq "t2w_recursive_local_assert_erase_o2" "1" "$("$TMP_DIR/t2w_erase$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --contracts=erase --no-project --target js "$TMP_DIR/t2w_recursive_local_assert_shadow.sdr" -o "$TMP_DIR/t2w_erase.mjs"
+    assert_eq "t2w_recursive_local_assert_erase_js" "1" "$(node "$TMP_DIR/t2w_erase.mjs")"
+fi
+
+# 2x. Renamed recursive `checker` control matches `t2w` identically
+cat > "$TMP_DIR/t2x_recursive_local_assert_ctrl.sdr" << 'EOF'
+use std.str.intToStr
+effect Ask { def ask(): Int }
+def run(n: Int): Int = {
+    let c = cell 0;
+    let checker = (b: Bool) -> {
+        if (b) { c <- @c + 1 } else {
+            let f = (x: Option Int) -> {
+                let v = match Ask.ask() + x? {
+                    effect Ask.ask() -> { checker(resume(2) > 0); 0 },
+                };
+                Some(v)
+            };
+            let _ = f(Some(n));
+            ()
+        }
+    };
+    checker(false);
+    @c
+}
+def main(): Void = printLn(intToStr(run(1)))
+EOF
+run_all_backends "t2x_recursive_local_assert_ctrl" "$TMP_DIR/t2x_recursive_local_assert_ctrl.sdr" "1"
+
+# 2y. Recursive local `resume` inside explicit-k lifted arm shadows builtin `resume` in RHS & body
+cat > "$TMP_DIR/t2y_recursive_local_resume_in_arm.sdr" << 'EOF'
+use std.str.intToStr
+effect Ask { def ask(): Int }
+def run(x: Option Int): Option Int = {
+    let n = match Ask.ask() + x? {
+        effect Ask.ask(), k -> {
+            let resume = (m: Int) -> if (m <= 0) 7 else resume(m - 1);
+            discontinue(k);
+            resume(3)
+        },
+    };
+    Some(n)
+}
+def fmtOpt(o: Option Int): String = match o { Some(v) -> intToStr(v), None -> "N" }
+def main(): Void = printLn(fmtOpt(run(Some(1))) + "," + fmtOpt(run(None)))
+EOF
+run_all_backends "t2y_recursive_local_resume_in_arm" "$TMP_DIR/t2y_recursive_local_resume_in_arm.sdr" "7,7"
+
+# 2z. Non-recursive `let resume = resume` (non-ExAbs RHS) preserves outer builtin `resume`
+cat > "$TMP_DIR/t2z_nonrec_resume_alias.sdr" << 'EOF'
+use std.str.intToStr
+effect Ask { def ask(): Int }
+def run(x: Option Int): Option Int = {
+    let n = match Ask.ask() + x? {
+        effect Ask.ask(), k -> {
+            let resume = resume;
+            resume(k, 10)
+        },
+    };
+    Some(n + 1)
+}
+def fmtOpt(o: Option Int): String = match o { Some(v) -> intToStr(v), None -> "N" }
+def main(): Void = printLn(fmtOpt(run(Some(5))) + "," + fmtOpt(run(None)))
+EOF
+run_all_backends "t2z_nonrec_resume_alias" "$TMP_DIR/t2z_nonrec_resume_alias.sdr" "16,N"
 
 echo "--- [core_try_lower] 3. Linear O(n) consecutive refutable ?-guard matches ---"
 
