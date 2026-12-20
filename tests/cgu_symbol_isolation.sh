@@ -778,4 +778,172 @@ EOF
 echo "PASS [cli_export_boundary]: argument forwarding at 799 and 800 functions"
 PASS=$((PASS + 1))
 
+# ---------------------------------------------------------------------------
+# 6. Multi-CGU local mcCompact: cross-CGU linking, available_externally,
+#    @llvm.used / [N-Z] short-name collision avoidance, -g debug, --dev
+#    incremental rebuild, SIDRA_JOBS=1 vs 4 byte-identical CGU IR hashes,
+#    declaration-order independence, and IR size shrinkage.
+# ---------------------------------------------------------------------------
+MCGU_DIR="$TMP_DIR/mcgu_compact"
+mkdir -p "$MCGU_DIR/src"
+cat > "$MCGU_DIR/sidra.toml" <<'TOML'
+name = "mcgu_compact"
+version = "0.1.0"
+entry = "src/main.sdr"
+TOML
+cat > "$MCGU_DIR/src/alpha.sdr" <<'SDR'
+pub data BoxTree { Leaf(Int, String), Branch(BoxTree, BoxTree, Int) }
+
+pub def leafTiny(n: Int): Int = n * 3 + 1
+pub def strTag(s: String): String = "<" + s + ">"
+
+pub def treeScore(t: BoxTree): Int = match t {
+    Leaf(v, s) -> v + strLen(s),
+    Branch(l, r, w) -> treeScore(l) + treeScore(r) + w,
+}
+
+pub def buildTree(n: Int): Int = {
+    let t0 = Leaf(leafTiny(n), strTag("alpha"));
+    let t1 = Branch(t0, Leaf(n + 2, "beta"), 5);
+    let c = cell t1;
+    c <- Branch(@c, Leaf(n + 4, "gamma"), 7);
+    let arr = arrayNew(4, "xy");
+    let (a, b, s) = (treeScore(@c), leafTiny(n + 1), arrayGet(arr, 2));
+    a + b + strLen(s)
+}
+SDR
+cat > "$MCGU_DIR/src/beta.sdr" <<'SDR'
+use alpha.{BoxTree, Leaf, Branch, leafTiny, strTag, treeScore, buildTree}
+
+pub def combineAcross(n: Int): Int = {
+    let t = Branch(Leaf(leafTiny(n), strTag("x")), Leaf(n, "yz"), 3);
+    let base = buildTree(n) + treeScore(t);
+    let buf = cell (base, "tail");
+    let (v, tail) = @buf;
+    v + strLen(tail)
+}
+
+pub def P(x: Int): Int = leafTiny(x) + 11
+SDR
+cat > "$MCGU_DIR/src/main.sdr" <<'SDR'
+use alpha.{leafTiny, buildTree}
+use beta.{combineAcross, P}
+use std.str.intToStr
+
+// Directly occupy the initial [N-Z] short-name slots reserved for private
+// local strings and inline helpers to verify collision avoidance per CGU.
+pub extern "N" def expN(x: Int): Int = combineAcross(x)
+pub extern "N$0" def expN0(x: Int): Int = leafTiny(x) + P(x)
+pub extern "O" def expO(x: Int): Int = buildTree(x) + 2
+
+def main(): Void = printLn(intToStr(expN(4) + expN0(3) + expO(2)))
+SDR
+"$PYTHON" - "$MCGU_DIR/src/main.sdr" <<'PY'
+import sys
+with open(sys.argv[1], "a", encoding="utf-8") as out:
+    for i in range(18):
+        print(f'pub extern "mcgu_keep{i}" def mcguKeep{i}(x: Int): Int = leafTiny(x) + {i}', file=out)
+PY
+
+(
+    cd "$MCGU_DIR"
+    CHK_MCGU="$("$ABS_SIDRA_BIN" check --no-cache 2>&1)"
+    if printf '%s\n' "$CHK_MCGU" | grep -q "warning\["; then
+        echo "FAIL [mcgu_compact_check]: unexpected warnings: $CHK_MCGU" >&2
+        exit 1
+    fi
+
+    # Build -O2 multi-CGU with SIDRA_JOBS=1 and SIDRA_JOBS=4 into separate cache dirs
+    # and assert identical cgu_total, identical cgu_ir_bytes, and identical cgu_*.o content hashes.
+    C1="$MCGU_DIR/cache_j1"
+    C4="$MCGU_DIR/cache_j4"
+    S1="$(SIDRA_JOBS=1 SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$C1" "$ABS_SIDRA_BIN" build -O2 --runtime "$SIDRA_RUNTIME" -o "$MCGU_DIR/o2_j1$EXE_EXT" 2>&1)"
+    S4="$(SIDRA_JOBS=4 SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$C4" "$ABS_SIDRA_BIN" build -O2 --runtime "$SIDRA_RUNTIME" -o "$MCGU_DIR/o2_j4$EXE_EXT" 2>&1)"
+    SW="$(SIDRA_JOBS=4 SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$C4" "$ABS_SIDRA_BIN" build -O2 --runtime "$SIDRA_RUNTIME" -o "$MCGU_DIR/o2_warm$EXE_EXT" 2>&1)"
+    SG="$(SIDRA_JOBS=4 SIDRA_CACHE_STATS=1 "$ABS_SIDRA_BIN" build -g -O2 --no-cache --runtime "$SIDRA_RUNTIME" -o "$MCGU_DIR/dbg_o2$EXE_EXT" 2>&1)"
+    SD="$(SIDRA_JOBS=4 SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$MCGU_DIR/cache_dev" "$ABS_SIDRA_BIN" build --dev --runtime "$SIDRA_RUNTIME" -o "$MCGU_DIR/dev_cold$EXE_EXT" 2>&1)"
+    "$ABS_SIDRA_BIN" build --single-cgu -O2 --no-cache --runtime "$SIDRA_RUNTIME" -o "$MCGU_DIR/single_o2$EXE_EXT"
+    "$ABS_SIDRA_BIN" build -O2 --no-cache -e -o "$MCGU_DIR/single_o2.ll"
+    verify_ir "$MCGU_DIR/single_o2.ll"
+
+    "$PYTHON" - "$S1" "$S4" "$SW" "$SG" "$SD" "$C1" "$C4" <<'PY'
+import glob, os, re, sys
+s1, s4, sw, sg, sd, c1, c4 = sys.argv[1:8]
+
+def get_int(label, pat, txt):
+    m = re.search(pat, txt)
+    assert m, f"{label}: missing {pat} in:\n{txt}"
+    return int(m.group(1))
+
+t1 = get_int("j1", r'cgu_total=(\d+)', s1)
+t4 = get_int("j4", r'cgu_total=(\d+)', s4)
+b1 = get_int("j1", r'cgu_ir_bytes=(\d+)', s1)
+b4 = get_int("j4", r'cgu_ir_bytes=(\d+)', s4)
+bg = get_int("dbg", r'cgu_ir_bytes=(\d+)', sg)
+bd = get_int("dev", r'cgu_ir_bytes=(\d+)', sd)
+assert t1 >= 3 and t1 == t4, (t1, t4)
+assert b1 == b4 and b1 > 0, (b1, b4)
+assert b1 < bg, f"expected compact multi-CGU O2 IR ({b1}) < debug multi-CGU IR ({bg})"
+assert b1 < bd, f"expected compact multi-CGU O2 IR ({b1}) < dev multi-CGU IR ({bd})"
+assert re.search(r'cgu_miss=0\b', sw) or re.search(r'project_hit=1\b', sw), f"expected warm O2 cache hit:\n{sw}"
+
+objs1 = sorted(os.path.basename(p) for p in glob.glob(os.path.join(c1, "**", "cgu_*.o"), recursive=True))
+objs4 = sorted(os.path.basename(p) for p in glob.glob(os.path.join(c4, "**", "cgu_*.o"), recursive=True))
+assert len(objs1) == t1 and objs1 == objs4, f"CGU object hashes diverged between J=1 and J=4:\n{objs1}\nvs\n{objs4}"
+PY
+
+    EXP_MCGU="$(SIDRA_GC_STRESS=1 "$MCGU_DIR/single_o2$EXE_EXT")"
+    assert_eq "mcgu_compact_o2_j1" "$EXP_MCGU" "$(SIDRA_GC_STRESS=1 "$MCGU_DIR/o2_j1$EXE_EXT")"
+    assert_eq "mcgu_compact_o2_j4" "$EXP_MCGU" "$(SIDRA_GC_STRESS=1 "$MCGU_DIR/o2_j4$EXE_EXT")"
+    assert_eq "mcgu_compact_o2_warm" "$EXP_MCGU" "$("$MCGU_DIR/o2_warm$EXE_EXT")"
+    assert_eq "mcgu_compact_dbg_o2" "$EXP_MCGU" "$("$MCGU_DIR/dbg_o2$EXE_EXT")"
+    assert_eq "mcgu_compact_dev_cold" "$EXP_MCGU" "$("$MCGU_DIR/dev_cold$EXE_EXT")"
+
+    # Incremental --dev dirty-bucket edit in beta.sdr (+100 via P) must hit dev_cgu_cache and rebuild cleanly
+    cat > "$MCGU_DIR/src/beta.sdr" <<'SDR'
+use alpha.{BoxTree, Leaf, Branch, leafTiny, strTag, treeScore, buildTree}
+
+pub def combineAcross(n: Int): Int = {
+    let t = Branch(Leaf(leafTiny(n), strTag("x")), Leaf(n, "yz"), 3);
+    let base = buildTree(n) + treeScore(t);
+    let buf = cell (base, "tail");
+    let (v, tail) = @buf;
+    v + strLen(tail)
+}
+
+pub def P(x: Int): Int = leafTiny(x) + 111
+SDR
+    SD_DIRTY="$(SIDRA_JOBS=4 SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$MCGU_DIR/cache_dev" "$ABS_SIDRA_BIN" build --dev --runtime "$SIDRA_RUNTIME" -o "$MCGU_DIR/dev_dirty$EXE_EXT" 2>&1)"
+    printf '%s\n' "$SD_DIRTY" | grep -Eq 'dev_fast_hit=1|cgu_hit=[1-9]' || { echo "FAIL [mcgu_compact_dev_dirty]: expected incremental hit: $SD_DIRTY" >&2; exit 1; }
+    EXP_DIRTY="$((EXP_MCGU + 100))"
+    assert_eq "mcgu_compact_dev_dirty" "$EXP_DIRTY" "$("$MCGU_DIR/dev_dirty$EXE_EXT")"
+
+    # Declaration-order swap in alpha.sdr must preserve exact semantics under multi-CGU -O2
+    cat > "$MCGU_DIR/src/alpha.sdr" <<'SDR'
+pub data BoxTree { Branch(BoxTree, BoxTree, Int), Leaf(Int, String) }
+
+pub def buildTree(n: Int): Int = {
+    let t0 = Leaf(leafTiny(n), strTag("alpha"));
+    let t1 = Branch(t0, Leaf(n + 2, "beta"), 5);
+    let c = cell t1;
+    c <- Branch(@c, Leaf(n + 4, "gamma"), 7);
+    let arr = arrayNew(4, "xy");
+    let (a, b, s) = (treeScore(@c), leafTiny(n + 1), arrayGet(arr, 2));
+    a + b + strLen(s)
+}
+
+pub def treeScore(t: BoxTree): Int = match t {
+    Branch(l, r, w) -> treeScore(l) + treeScore(r) + w,
+    Leaf(v, s) -> v + strLen(s),
+}
+
+pub def strTag(s: String): String = "<" + s + ">"
+pub def leafTiny(n: Int): Int = n * 3 + 1
+SDR
+    "$ABS_SIDRA_BIN" build -O2 --no-cache --runtime "$SIDRA_RUNTIME" -o "$MCGU_DIR/o2_swapped$EXE_EXT"
+    assert_eq "mcgu_compact_decl_swap" "$EXP_DIRTY" "$("$MCGU_DIR/o2_swapped$EXE_EXT")"
+)
+echo "PASS [mcgu_compact_ir]: multi-CGU local mcCompact determinism (J=1 vs J=4), collision safety, -g/--dev/swap parity, and IR shrinkage"
+PASS=$((PASS + 1))
+
 echo "All $PASS CGU symbol isolation tests passed!"

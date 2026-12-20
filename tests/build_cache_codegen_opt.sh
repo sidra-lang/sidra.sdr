@@ -269,15 +269,37 @@ EOF
 import glob, os, re, sys
 files = sorted(glob.glob(os.path.join(sys.argv[1], "*.ll")))
 assert len(files) >= 4, f"expected >= 4 CGUs, got {len(files)}"
-ir = "\n".join(open(f, encoding="utf-8").read() for f in files)
+cgu_texts = [open(f, encoding="utf-8").read() for f in files]
+ir = "\n".join(cgu_texts)
 
-# (a) Cross-CGU available_externally hidden fastcc emitted
+def find_fn_with_helpers(patterns):
+    for pat in patterns:
+        for txt in cgu_texts:
+            m = re.search(pat, txt, re.M | re.S)
+            if m:
+                helpers = dict(re.findall(
+                    r'^define internal [^\n]*?(@(?:"[^"]+"|[^\s(]+))\([^\n]*(?:alwaysinline|#0)[^\n]*\{(.*?)^\}',
+                    txt, re.M | re.S
+                ))
+                return m.group(1), helpers
+    return None, {}
+
+def expand_inline_helpers(body, helpers):
+    parts = [body]
+    for sym in re.findall(r'call\b[^\n]*?(@(?:"[^"]+"|[^\s(]+))\(', body):
+        if sym in helpers:
+            parts.append(helpers[sym])
+    return "\n".join(parts)
+
+# (a) Cross-CGU available_externally hidden fastcc emitted & compact local #0 helpers active
 assert re.search(r'^define available_externally hidden fastcc\b', ir, re.M), "expected available_externally hidden fastcc in multi-CGU --release IR"
+assert "attributes #0 = { alwaysinline nounwind" in ir, "expected compact local #0 attribute group in multi-CGU --release IR"
 
 # (b) Bounded-DAG entry safepoint elision active in multi-CGU (dagAlloc_0 allocates Cell + calls helper_0, bounded DAG -> ZERO gc_safepoint_slow!)
-m_dag = re.search(r'^define hidden fastcc[^\n]*@"?__sdr_fn_m0\.dagAlloc_0"?\([^\n]*\{(.*?)^\}', ir, re.M | re.S)
-assert m_dag, f"missing m0.dagAlloc_0 in multi-CGU IR; defs={re.findall(r'^define [^\n]*', ir, re.M)[:20]}"
-assert "@gc_safepoint_slow()" not in m_dag.group(1) and "@.poll(" not in m_dag.group(1), f"bounded-DAG m0.dagAlloc_0 should elide entry safepoint in multi-CGU:\n{m_dag.group(1)}"
+dag_body, dag_helpers = find_fn_with_helpers([r'^define hidden fastcc[^\n]*@"?__sdr_fn_m0\.dagAlloc_0"?\([^\n]*\{(.*?)^\}'])
+assert dag_body is not None, f"missing m0.dagAlloc_0 in multi-CGU IR; defs={re.findall(r'^define [^\n]*', ir, re.M)[:20]}"
+dag_expanded = expand_inline_helpers(dag_body, dag_helpers)
+assert "@gc_safepoint_slow()" not in dag_expanded and "@.poll(" not in dag_expanded, f"bounded-DAG m0.dagAlloc_0 should elide entry safepoint in multi-CGU:\n{dag_expanded}"
 
 # (c) GEP inbounds emitted
 assert "getelementptr inbounds " in ir, "expected getelementptr inbounds in multi-CGU IR"
@@ -288,10 +310,19 @@ m_tlab_m = re.search(r'^define internal noalias nonnull ptr @__sdr_tlab_alloc_ma
 assert m_tlab_a and "noinline" not in m_tlab_a.group(0), f"non-fiber exe should omit callee noinline on __sdr_tlab_alloc_atomic: {m_tlab_a}"
 assert m_tlab_m and "noinline" not in m_tlab_m.group(0), f"non-fiber exe should omit callee noinline on __sdr_tlab_alloc_masked: {m_tlab_m}"
 
-m_cold = re.search(r'^define [^\n]*@"?__sdr_fn_(?:\$root\.)?coldAlloc\$cpr\$0"?\([^\n]*\{(.*?)^\}', ir, re.M | re.S) or re.search(r'^define [^\n]*@"?__sdr_fn_(?:\$root\.)?coldAlloc"?\([^\n]*\{(.*?)^\}', ir, re.M | re.S)
-assert m_cold and re.search(r'@__sdr_tlab_alloc_\w+\([^\n]*\)\s+noinline', m_cold.group(1)), f"expected call-site noinline in coldAlloc:\n{m_cold.group(1) if m_cold else None}"
-m_loop = re.search(r'^define [^\n]*@"?__sdr_fn_(?:\$root\.)?loopAlloc"?\([^\n]*\{(.*?)^\}', ir, re.M | re.S)
-assert m_loop and re.search(r'@__sdr_tlab_alloc_\w+\([^\n]*\)\s*$', m_loop.group(1), re.M), f"expected inlineable TLAB call inside loopAlloc while loop:\n{m_loop.group(1) if m_loop else None}"
+cold_body, cold_helpers = find_fn_with_helpers([
+    r'^define [^\n]*@"?__sdr_fn_(?:\$root\.)?coldAlloc\$cpr\$0"?\([^\n]*\{(.*?)^\}',
+    r'^define [^\n]*@"?__sdr_fn_(?:\$root\.)?coldAlloc"?\([^\n]*\{(.*?)^\}',
+])
+assert cold_body is not None, "missing coldAlloc in multi-CGU IR"
+cold_expanded = expand_inline_helpers(cold_body, cold_helpers)
+assert re.search(r'@__sdr_tlab_alloc_\w+\([^\n]*\)\s+noinline', cold_expanded), f"expected call-site noinline in coldAlloc:\n{cold_expanded}"
+loop_body, loop_helpers = find_fn_with_helpers([
+    r'^define [^\n]*@"?__sdr_fn_(?:\$root\.)?loopAlloc"?\([^\n]*\{(.*?)^\}',
+])
+assert loop_body is not None, "missing loopAlloc in multi-CGU IR"
+loop_expanded = expand_inline_helpers(loop_body, loop_helpers)
+assert re.search(r'@__sdr_tlab_alloc_\w+\([^\n]*\)\s*$', loop_expanded, re.M), f"expected inlineable TLAB call inside loopAlloc while loop:\n{loop_expanded}"
 PYEOF
 
     # (e) Fiber program MUST preserve callee `noinline` on TLAB helpers (TLS safety!)
