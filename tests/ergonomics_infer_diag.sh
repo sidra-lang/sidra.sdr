@@ -1518,6 +1518,16 @@ def countContractWhile(n: Int): Int = {
     @acc
 }
 
+def countContractBareWhile(n: Int): Int = {
+    let i = cell 0;
+    let step = () -> { i <- @i + 1 };
+    while (@i < n)
+        invariant @i >= 0 && @i <= n
+        decreases n - @i
+        step();
+    @i
+}
+
 def main(): Void = {
     let r1 = checkUnary(true, 5);
     let r2 = checkParen(true, 9);
@@ -1526,26 +1536,190 @@ def main(): Void = {
     let r5 = checkBareElseIf(false, true);
     let r6 = countBareWhile(4);
     let r7 = countContractWhile(5);
+    let r8 = countContractBareWhile(3);
     printLn(
         intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3) + "|"
-        + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(r6) + "|" + intToStr(r7)
+        + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(r6) + "|" + intToStr(r7) + "|" + intToStr(r8)
     )
 }
 EOF
-assert_fmt_invariant "cond_paren_positive" "$TMP_DIR/cond_paren_positive.sdr" "-5|9|1|2|20|4|10"
+assert_fmt_invariant "cond_paren_positive" "$TMP_DIR/cond_paren_positive.sdr" "-5|9|1|2|20|4|10|3"
 
-# Verify `sidra fmt` preserves space between `if (flag)` and `(x)` when followed by struct shorthand
+# Verify `for` iterator single-field struct shorthand boundaries (projection, `?`, nested `if`, infix,
+# contracts, chained shorthands, and loop-post operator preservation) + formatter invariance
+cat > "$TMP_DIR/for_header_shorthand_edges.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+
+data Rows { xs: List Int }
+data OptRows { opt: Option (List Int) }
+data Tag { Ready, Done }
+data Box { value: Int }
+
+def (<+>)(b: Box, t: Tag): List Int = match t { Ready -> [b.value], Done -> Nil }
+def (<->)(b: Box, ys: List Int): List Int = Cons(b.value, ys)
+def (<**>)(a: Box, b: Box): List Int = [a.value, b.value]
+def (<#>)(u: Void, b: Box): Int = b.value
+def optRows(r: Rows): Option (List Int) = Some(r.xs)
+
+def testProj(xs: List Int, tick: Void): Int = {
+    let acc = cell 0;
+    for x in Rows { xs }.xs { acc <- @acc + x };
+    for _ in Rows { xs }.xs { tick };
+    @acc
+}
+
+def testTry(xs: List Int, tick: Void): Option Int = {
+    let acc = cell 0;
+    let opt = Some(xs);
+    for x in OptRows { opt }.opt? { acc <- @acc + x };
+    for _ in OptRows { opt }.opt? { tick };
+    for x in optRows(Rows { xs })? { acc <- @acc + x };
+    Some(@acc)
+}
+
+def testTryDirect(xs: List Int): Option Int = {
+    let acc = cell 0;
+    let r = Rows { xs };
+    for x in Some(r.xs)? { acc <- @acc + x };
+    Some(@acc)
+}
+
+def testNestedIf(flag: Bool, xs: List Int, ys: List Int): Int = {
+    let acc = cell 0;
+    for x in if (flag) Rows { xs }.xs else ys { acc <- @acc + x };
+    for x in if (!flag) ys else Rows { xs }.xs { acc <- @acc + x };
+    for x in if (flag) (Rows { xs }).xs else ys { acc <- @acc + x };
+    @acc
+}
+
+def testInfixAndContracts(value: Int, ys: List Int, tick: Void): Int = {
+    let acc = cell 0;
+    for x in Box { value } <+> Ready { acc <- @acc + x };
+    for _ in Box { value } <-> ys { tick };
+    for x in Box { value } <+> Ready invariant @acc >= 0 { acc <- @acc + x };
+    for _ in Box { value } <+> Ready invariant true { tick };
+    for _ in Box { value } <**> Box { value } { tick };
+    for _ in (Box { value } <+> Ready) { tick };
+    for _ in Box { value: value } <+> Ready { tick };
+    let post1 = for _ in Nil { tick } <#> Box { value };
+    let post2 = for value in Nil { tick } <#> Box { value };
+    @acc + post1 + post2
+}
+
+def main(): Void = {
+    let r1 = testProj([1, 2, 3], ());
+    let r2 = match testTry([4, 5], ()) { Some(v) -> v, None -> -1 };
+    let r3 = match testTryDirect([6]) { Some(v) -> v, None -> -1 };
+    let r4 = testNestedIf(true, [2, 3], [100]);
+    let r5 = testInfixAndContracts(7, [1], ());
+    printLn(intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3) + "|" + intToStr(r4) + "|" + intToStr(r5))
+}
+EOF
+assert_fmt_invariant "for_header_shorthand_edges" "$TMP_DIR/for_header_shorthand_edges.sdr" "6|18|6|15|28"
+
+# Multi-package `for` iterator vs suffix scope regression (cold & warm build cache)
+"$PYTHON" - "$ABS_SIDRA" "$ABS_RT" "$TMP_DIR" "$EXE_EXT" << 'PYEOF'
+import os, subprocess, sys
+sidra, runtime, tmp, exe_ext = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+
+def make_pkg_pair(root_dir, up_src, app_src):
+    up = os.path.join(root_dir, "up")
+    app = os.path.join(root_dir, "app")
+    os.makedirs(os.path.join(up, "src"), exist_ok=True)
+    os.makedirs(os.path.join(app, "src"), exist_ok=True)
+    with open(os.path.join(up, "sidra.toml"), "w") as f:
+        f.write('name = "up"\nversion = "0.1.0"\n')
+    with open(os.path.join(app, "sidra.toml"), "w") as f:
+        f.write('name = "app"\nversion = "0.1.0"\nentry = "src/main.sdr"\n[deps]\nup = { path = "../up" }\n')
+    with open(os.path.join(up, "src", "lib.sdr"), "w") as f:
+        f.write(up_src)
+    with open(os.path.join(app, "src", "main.sdr"), "w") as f:
+        f.write(app_src)
+
+for layout_name, up_src, expected in [
+    ("iter_block", """use std.str.intToStr
+data Tag { Ready, Done }
+data Box { value: Int }
+def (<+>)(x: Box, t: Tag): List Int = { printLn(intToStr(x.value)); [x.value] }
+def value: Int = 7
+pub def test(): Void = for value in Box { value } <+> Ready { () }
+""", "7"),
+    ("iter_proj", """use std.str.intToStr
+data Rows { value: List Int }
+def value: List Int = [7]
+pub def test(): Void = for value in Rows { value }.value { printLn(intToStr(value)) }
+""", "7"),
+    ("suffix", """use std.str.intToStr
+data Box { value: Int }
+def (<+>)(x: Void, y: Box): Void = printLn(intToStr(y.value))
+def value: Int = 7
+pub def test(tick: Void): Void = for value in Nil { tick } <+> Box { value }
+""", "7"),
+    ("loop_var_and_outer", """use std.str.intToStr
+data Box { value: Int }
+def (<+>)(x: Void, y: Box): Void = printLn(intToStr(y.value))
+def value: Int = 7
+pub def test(): Void = {
+    let seen = cell 0;
+    let body = (v: Int) -> { seen <- v };
+    for value in [99] { body(value) };
+    for value in Nil { () } <+> Box { value };
+    printLn(intToStr(@seen))
+}
+""", "7\n99"),
+]:
+    sdir = os.path.join(tmp, f"for_pkg_{layout_name}")
+    scache = os.path.join(sdir, "cache")
+    app_call = "test(())" if layout_name == "suffix" else "test()"
+    make_pkg_pair(sdir, up_src, f"use up.lib.test\ndef value: Int = 42\ndef main(): Void = {app_call}\n")
+    senv = dict(os.environ, SIDRA_JOBS="1", SIDRA_CACHE_DIR=scache)
+    for tag, extra in [("cold", ["--no-cache"]), ("warm", [])]:
+        exe = os.path.join(sdir, f"{tag}_exe" + exe_ext)
+        rs = subprocess.run([sidra, "build", "--release", "--runtime", runtime, "-o", exe] + extra, cwd=os.path.join(sdir, "app"), env=senv, capture_output=True, text=True)
+        if rs.returncode != 0:
+            sys.stderr.write(f"FAIL [for_pkg_{layout_name}_{tag}]: {rs.stderr}\n")
+            sys.exit(1)
+        got = subprocess.check_output([exe], text=True).replace("\r\n", "\n").strip()
+        if got != expected:
+            sys.stderr.write(f"FAIL [for_pkg_{layout_name}_{tag}]: expected {expected!r}, got {got!r}\n")
+            sys.exit(1)
+print("PASS [for_pkg_scope]: for-header iterator & suffix package scope verified cold & warm")
+PYEOF
+
+# Verify `sidra fmt` preserves space/minus on `if (flag) (x)`, match guards, and nested conditions
 cat > "$TMP_DIR/cond_paren_fmt_space.sdr" << 'EOF'
 data Box : Eq { value: Int }
 def check(flag: Bool, x: Box, value: Int): Bool = if (flag) (x) == Box { value } else false
+def guardFmt(opt: Option Int, n: Int): Int = {
+    let a = match opt {
+        Some(x) if (x) - 1 > 0 -> { x },
+        _ -> 0,
+    };
+    let b = match n {
+        x if (x) - 1 > 0 -> { x },
+        _ -> 0,
+    };
+    a + b
+}
+def nestedCondFmt(a: Bool, b: Bool, c: Bool, x: Int): Int = {
+    let r1 = if (if (a) b else c) (x) else 0;
+    let r2 = if (if (a) b else c) -x else 0;
+    r1 + r2
+}
 def main(): Void = ()
 EOF
 FMT_SPACE_OUT="$("$ABS_SIDRA" fmt --stdout "$TMP_DIR/cond_paren_fmt_space.sdr")"
-if ! printf '%s\n' "$FMT_SPACE_OUT" | grep -Fq "if (flag) (x) == Box { value } else false"; then
-    echo "FAIL [cond_paren_fmt_space]: formatter glued paren after if condition: $FMT_SPACE_OUT" >&2
+if ! printf '%s\n' "$FMT_SPACE_OUT" | grep -Fq "if (flag) (x) == Box { value } else false" \
+    || ! printf '%s\n' "$FMT_SPACE_OUT" | grep -Fq "Some(x) if (x) - 1 > 0 -> { x }," \
+    || ! printf '%s\n' "$FMT_SPACE_OUT" | grep -Fq "x if (x) - 1 > 0 -> { x }," \
+    || ! printf '%s\n' "$FMT_SPACE_OUT" | grep -Fq "if (if (a) b else c) (x) else 0;" \
+    || ! printf '%s\n' "$FMT_SPACE_OUT" | grep -Fq "if (if (a) b else c) -x else 0;"; then
+    echo "FAIL [cond_paren_fmt_space]: unexpected fmt output:" >&2
+    printf '%s\n' "$FMT_SPACE_OUT" >&2
     exit 1
 fi
-echo "PASS [cond_paren_fmt_space]: formatter preserved space in \`if (flag) (x) == Box { value }\`"
+echo "PASS [cond_paren_fmt_space]: formatter preserved spacing & binary/unary minus in conds, nested conds & match guards"
 
 # Negative: unparenthesized `if` with block body
 cat > "$TMP_DIR/neg_if_unparen_block.sdr" << 'EOF'

@@ -69,6 +69,9 @@ data ParseState {
     nextId: Cell Int,
     typeRefsRev: Cell (List (List String, Span)),
     inForHeader: Cell Bool,
+    shorthandMemo: Cell (Option (Map Int Bool)),
+    probeActive: Cell Bool,
+    probeVisitedRev: Cell (List Int),
     forbidTopArrow: Cell Bool,
 }
 
@@ -77,17 +80,26 @@ def newParseState(ids: Cell Int): ParseState =
         nextId: ids,
         typeRefsRev: cell Nil,
         inForHeader: cell false,
+        shorthandMemo: cell None,
+        probeActive: cell false,
+        probeVisitedRev: cell Nil,
         forbidTopArrow: cell false,
     }
 
 def withParseFlags(state: ParseState, inForHdr: Bool, noArrow: Bool, f: () -> SdrResult a): SdrResult a = {
     let savedForHdr = @state.inForHeader;
     let savedNoArrow = @state.forbidTopArrow;
+    let savedProbe = @state.probeActive;
+    let savedVisited = @state.probeVisitedRev;
     state.inForHeader <- inForHdr;
     state.forbidTopArrow <- noArrow;
+    state.probeActive <- false;
+    state.probeVisitedRev <- Nil;
     let res = f();
     state.inForHeader <- savedForHdr;
     state.forbidTopArrow <- savedNoArrow;
+    state.probeActive <- savedProbe;
+    state.probeVisitedRev <- savedVisited;
     res
 }
 
@@ -98,6 +110,8 @@ def backtrackWithState(state: ParseState, parse: (SdrCursor, ParseState) -> SdrR
         let id = @state.nextId;
         let savedForHdr = @state.inForHeader;
         let savedNoArrow = @state.forbidTopArrow;
+        let savedProbe = @state.probeActive;
+        let savedVisited = @state.probeVisitedRev;
         match parse(s, state) {
             Ok(v) -> Ok(v),
             Err(e) -> {
@@ -105,6 +119,8 @@ def backtrackWithState(state: ParseState, parse: (SdrCursor, ParseState) -> SdrR
                 state.nextId <- id;
                 state.inForHeader <- savedForHdr;
                 state.forbidTopArrow <- savedNoArrow;
+                state.probeActive <- savedProbe;
+                state.probeVisitedRev <- savedVisited;
                 Err(e)
             },
         }
@@ -1611,6 +1627,149 @@ def isStructFieldIdentStart(s: String): Bool =
         (isLowerByte(b0) || b0 == 95) && s != "_"
     }
 
+def getOrInitShorthandMemo(state: ParseState): Map Int Bool = match @state.shorthandMemo {
+    Some(m) -> m,
+    None -> {
+        let m: Map Int Bool = mapNew();
+        state.shorthandMemo <- Some(m);
+        m
+    },
+}
+
+def exprEndsWithBareUpperVar(f: Form): Bool = match f.node {
+    ExVar(nm) ->
+        strLen(nm) > 0
+        && isUpperByte(strByteAt(nm, 0))
+        && (f.pos.end - f.pos.start == strLen(nm)),
+    ExUn(_, inner) if (f.pos.end == inner.pos.end) -> exprEndsWithBareUpperVar(inner),
+    ExBin(_, l, rhs) if (f.pos.start == l.pos.start && f.pos.end == rhs.pos.end) -> exprEndsWithBareUpperVar(rhs),
+    ExApply(fnF, args) -> match (fnF.node, args) {
+        (ExVar(fnm), Cons(arg, Nil)) if ((fnm == "$gs$cellGet" || fnm == "$gs$cellNew") && f.pos.end == arg.pos.end) ->
+            exprEndsWithBareUpperVar(arg),
+        (ExVar(fnm), Cons(l, Cons(rhs, Nil)))
+            if ((fnm == "$gs$cellSet" || (strLen(fnm) >= 4 && strSlice(fnm, 0, 4) == "$op$"))
+                && f.pos.start == l.pos.start && f.pos.end == rhs.pos.end) ->
+            exprEndsWithBareUpperVar(rhs),
+        _ -> false,
+    },
+    ExIf(c, t, e) ->
+        if (e.pos.start == t.pos.start && e.pos.end == t.pos.end) {
+            if (f.pos.end == t.pos.end) exprEndsWithBareUpperVar(t) else false
+        } else if (f.pos.start < c.pos.start && f.pos.end == e.pos.end) exprEndsWithBareUpperVar(e)
+        else false,
+    ExWhile(_, b) if (f.pos.end == b.pos.end) -> exprEndsWithBareUpperVar(b),
+    ExAbs(_, _, _, body) if (f.pos.end == body.pos.end) -> exprEndsWithBareUpperVar(body),
+    ExMatch(_, Cons(arm, Nil)) if (match arm.guard { None -> true, Some(_) -> false } && f.pos.end == arm.body.pos.end) ->
+        exprEndsWithBareUpperVar(arm.body),
+    ExLet(vd, v, b) ->
+        if (strLen(vd.vname) >= 7 && strSlice(vd.vname, 0, 7) == ".iff_l_") {
+            match b.node {
+                ExLet(vdR, r, _)
+                    if (strLen(vdR.vname) >= 7 && strSlice(vdR.vname, 0, 7) == ".iff_r_"
+                        && f.pos.start == v.pos.start && f.pos.end == r.pos.end) ->
+                    exprEndsWithBareUpperVar(r),
+                _ -> false,
+            }
+        } else if (f.pos.end == b.pos.end) exprEndsWithBareUpperVar(b)
+        else false,
+    _ -> false,
+}
+
+def parsePostfixFromLhs(s: SdrCursor, state: ParseState, lhs0: Form): SdrResult Form = {
+    let cur = cell lhs0;
+    let go = cell true;
+    while (@go) {
+        match parsePostfixStep(s, state, @cur)? {
+            Some(next) -> cur <- next,
+            None -> go <- false,
+        }
+    };
+    Ok(@cur)
+}
+
+def peekSidraInfixInfo(s: SdrCursor): Option (InfixInfo (String, Span)) = match peekTok(s) {
+    Some(e) -> match e.kind {
+        TkSym(op) -> {
+            let prec = infixPrecedence(op);
+            if (prec <= 0 || (op == "@" && e.hadNewline)) None
+            else Some(InfixInfo { op: (op, toAstSpan(e.span)), prec: prec, rightAssoc: isRightAssocOp(op) })
+        },
+        _ -> None,
+    },
+    None -> None,
+}
+
+def parseInfixFromLhs(s: SdrCursor, state: ParseState, lhs0: Form, minPrec: Int): SdrResult Form = {
+    let lhs = cell lhs0;
+    let go = cell true;
+    while (@go) {
+        match peekSidraInfixInfo(s) {
+            Some(info) if (info.prec >= minPrec) -> {
+                let _ = bumpTok(s)?;
+                let rhs0 = parseUnaryExpr(s, state)?;
+                let nextMin = if (info.rightAssoc) info.prec else info.prec + 1;
+                let rhs = parseInfixFromLhs(s, state, rhs0, nextMin)?;
+                lhs <- combineSidraInfix(state, @lhs, info.op, rhs)
+            },
+            _ -> go <- false,
+        }
+    };
+    Ok(@lhs)
+}
+
+// Decide whether a single-field `Upper { lower }` inside a `for` iterator header is
+// followed by a postfix/infix continuation that reaches an unambiguous `for` boundary
+// (`invariant`/`decreases` or `{ ... }` not forming a trailing bare `Upper { lower }`).
+def probeForHeaderBoundary(sc: SdrCursor, state: ParseState): SdrResult Bool = {
+    let _ = bumpTok(sc)?;
+    let _ = bumpTok(sc)?;
+    let _ = bumpTok(sc)?;
+    let dummy = mkForm(emptySpan(), ExStructInit("$spec", Nil));
+    let post = parsePostfixFromLhs(sc, state, dummy)?;
+    let contForm = parseInfixFromLhs(sc, state, post, 1)?;
+    if (atTok(sc, TkIdent("invariant")) || atTok(sc, TkIdent("decreases"))) Ok(true)
+    else if (atTok(sc, TkLBrace)) {
+        let braceIsSingleField = match (peekNthTok(sc, 1), peekNthTok(sc, 2)) {
+            (Some(t1), Some(t2)) -> match (t1.kind, t2.kind) {
+                (TkIdent(fn1), TkRBrace) -> isStructFieldIdentStart(fn1),
+                _ -> false,
+            },
+            _ -> false,
+        };
+        Ok(!(braceIsSingleField && exprEndsWithBareUpperVar(contForm)))
+    } else Ok(false)
+}
+
+def speculateForHeaderBoundary(s: SdrCursor, state: ParseState): Bool = {
+    let savedOffset = curOffset(s);
+    if (@state.probeActive) {
+        state.probeVisitedRev <- Cons(savedOffset, @state.probeVisitedRev);
+        true
+    } else {
+        let memo = getOrInitShorthandMemo(state);
+        match mapGet(memo, savedOffset) {
+            Some(cached) -> cached,
+            None -> {
+                let savedRefs = @state.typeRefsRev;
+                let savedId = @state.nextId;
+                state.probeActive <- true;
+                state.probeVisitedRev <- [savedOffset];
+                let ok = match peek((sc) -> probeForHeaderBoundary(sc, state))(s) {
+                    Ok(v) -> v,
+                    Err(_) -> false,
+                };
+                let visited = @state.probeVisitedRev;
+                state.probeActive <- false;
+                state.probeVisitedRev <- Nil;
+                state.typeRefsRev <- savedRefs;
+                state.nextId <- savedId;
+                forEach(visited, k -> mapInsert(memo, k, ok));
+                ok
+            },
+        }
+    }
+}
+
 def looksLikeStructInitAfterBrace(s: SdrCursor, state: ParseState): Bool =
     match (peekNthTok(s, 1), peekNthTok(s, 2)) {
         (Some(t1), Some(t2)) -> match (t1.kind, t2.kind) {
@@ -1624,6 +1783,11 @@ def looksLikeStructInitAfterBrace(s: SdrCursor, state: ParseState): Bool =
                     Some(t3) -> match t3.kind {
                         TkLBrace -> true,
                         TkIdent(kw) if (kw == "invariant" || kw == "decreases") -> true,
+                        TkDot -> speculateForHeaderBoundary(s, state),
+                        TkQuestion -> speculateForHeaderBoundary(s, state),
+                        TkLParen if (!t3.hadNewline) -> speculateForHeaderBoundary(s, state),
+                        TkSym(op) if (infixPrecedence(op) > 0 && !(op == "@" && t3.hadNewline)) ->
+                            speculateForHeaderBoundary(s, state),
                         _ -> false,
                     },
                     None -> false,
@@ -1700,7 +1864,7 @@ def parseAtomExpr(s: SdrCursor, state: ParseState): SdrResult Form = match peekT
                 let _ = eatTok(s, TkLParen)?;
                 let cond: Form = withParseFlags(state, false, false, () -> parseExprCur(s, state))?;
                 let _ = eatTok(s, TkRParen)?;
-                let thenE: Form = parseExprCur(s, state)?;
+                let thenE: Form = withParseFlags(state, false, @state.forbidTopArrow, () -> parseExprCur(s, state))?;
                 if (tryEatTok(s, TkElse)) {
                     let elseE: Form = parseExprCur(s, state)?;
                     Ok(mkForm(unionSpan(tSp, elseE.pos), ExIf(cond, thenE, elseE)))
