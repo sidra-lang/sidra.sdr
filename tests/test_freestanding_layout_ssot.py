@@ -127,7 +127,7 @@ def test_normal_mode_simd_sdri_cache(sidra: str) -> None:
 
 
 def test_direct_layout_api_invariants(sidra: str, repo_root: Path) -> None:
-    """Directly test `core.layout` API: Tarjan linear work on cyclic-leaf D16 and ptrSize=4/8 state isolation."""
+    """Directly test `core.layout` API: ptrSize=4/8 isolation, self-loop & D0->D16 SCC linear work, nocarr reachability, and failure rollback."""
     rt_env = os.environ.get("SIDRA_RUNTIME", "")
     rt_lib = Path(rt_env).resolve() if rt_env else (repo_root / "build" / "libsidra_runtime.a")
     if not rt_lib.exists():
@@ -139,7 +139,7 @@ def test_direct_layout_api_invariants(sidra: str, repo_root: Path) -> None:
         out_bin = Path(td) / f"api_probe{exe_ext}"
         src.write_text(
             'use ast.{Type, TyCon, TyVar, TyComp, ScmMono}\n'
-            'use core.layout.{newLayoutEnvFromAdtReg, newLayoutValidateState, validateTypeLayoutIn, typeSizeAndAlignIn, layoutOverflowError}\n'
+            'use core.layout.{newLayoutEnvFromAdtReg, newLayoutValidateState, validateTypeLayoutIn, mayReachLayoutIn}\n'
             'use infer.unify.{AdtInfo, VariantInfo}\n'
             'use std.str.intToStr\n'
             'use std.map.{mapNew, mapInsert, mapLen}\n'
@@ -163,6 +163,7 @@ def test_direct_layout_api_invariants(sidra: str, repo_root: Path) -> None:
             '    printLn("ptr4=" + r4);\n'
             '    printLn("ptr8_same=" + r8same);\n'
             '    printLn("ptr8_fresh=" + r8fresh);\n'
+            '    // 1. Self-loop leaf D0 -> D0 under 16-layer diamond\n'
             '    let dreg = mapNew();\n'
             '    let names = cell ["D0"];\n'
             '    mapInsert(dreg, "D0", AdtInfo {\n'
@@ -185,7 +186,52 @@ def test_direct_layout_api_invariants(sidra: str, repo_root: Path) -> None:
             '    let denv = newLayoutEnvFromAdtReg(dreg, @names, true);\n'
             '    let dst = newLayoutValidateState();\n'
             '    let rd16 = resTag(validateTypeLayoutIn(denv, dst, TyComp(TyCon("D16"), TyCon("Int")), 8, false));\n'
-            '    printLn("d16=" + rd16 + " work=" + intToStr(@dst.lvsTotalWork) + " cached=" + intToStr(mapLen(dst.lvsValidated)))\n'
+            '    printLn("d16=" + rd16 + " work=" + intToStr(@dst.lvsTotalWork) + " cached=" + intToStr(mapLen(dst.lvsValidated)));\n'
+            '    // 2. Whole-SCC back-edge D0 -> D16 under 16-layer diamond (R2 P1-2)\n'
+            '    mapInsert(dreg, "D0", AdtInfo {\n'
+            '        adtName: "D0", typeParams: ["a"],\n'
+            '        variants: [mkV("End", 0, [arr("N4", TyVar("a"))]), mkV("Next", 1, [TyComp(TyCon("D16"), TyVar("a"))])],\n'
+            '        isCStruct: false, isOpaque: false,\n'
+            '    });\n'
+            '    let senv = newLayoutEnvFromAdtReg(dreg, @names, true);\n'
+            '    let sst = newLayoutValidateState();\n'
+            '    let rscc = resTag(validateTypeLayoutIn(senv, sst, TyComp(TyCon("D16"), TyCon("Int")), 8, false));\n'
+            '    printLn("scc16=" + rscc + " work=" + intToStr(@sst.lvsTotalWork) + " cached=" + intToStr(mapLen(sst.lvsValidated)));\n'
+            '    // 3. No-CArray whole-SCC back-edge D0 -> D16 must report mayReachLayout=false\n'
+            '    mapInsert(dreg, "D0", AdtInfo {\n'
+            '        adtName: "D0", typeParams: ["a"],\n'
+            '        variants: [mkV("End", 0, [TyVar("a")]), mkV("Next", 1, [TyComp(TyCon("D16"), TyVar("a"))])],\n'
+            '        isCStruct: false, isOpaque: false,\n'
+            '    });\n'
+            '    let nenv = newLayoutEnvFromAdtReg(dreg, @names, true);\n'
+            '    let nreach = mayReachLayoutIn(nenv, TyComp(TyCon("D16"), TyCon("Int")));\n'
+            '    printLn("nocarr_reach=" + (if (nreach) "true" else "false"));\n'
+            '    // 4. Transactional rollback preserves committed C while discarding failing A<->B\n'
+            '    let rreg = mapNew();\n'
+            '    mapInsert(rreg, "C", AdtInfo {\n'
+            '        adtName: "C", typeParams: Nil,\n'
+            '        variants: [mkV("C", 0, [arr("N4", TyCon("Int"))])],\n'
+            '        isCStruct: false, isOpaque: false,\n'
+            '    });\n'
+            '    mapInsert(rreg, "A", AdtInfo {\n'
+            '        adtName: "A", typeParams: ["a"],\n'
+            '        variants: [mkV("ToB", 0, [TyComp(TyCon("B"), TyVar("a"))]), mkV("Bad", 1, [arr("Int", TyVar("a"))])],\n'
+            '        isCStruct: false, isOpaque: false,\n'
+            '    });\n'
+            '    mapInsert(rreg, "B", AdtInfo {\n'
+            '        adtName: "B", typeParams: ["a"],\n'
+            '        variants: [mkV("ToA", 0, [TyComp(TyCon("A"), TyVar("a"))])],\n'
+            '        isCStruct: false, isOpaque: false,\n'
+            '    });\n'
+            '    let renv = newLayoutEnvFromAdtReg(rreg, ["C", "A", "B"], true);\n'
+            '    let rst = newLayoutValidateState();\n'
+            '    let rc0 = resTag(validateTypeLayoutIn(renv, rst, TyCon("C"), 8, false));\n'
+            '    let ra1 = resTag(validateTypeLayoutIn(renv, rst, TyComp(TyCon("A"), TyCon("Int")), 8, false));\n'
+            '    let rb2 = resTag(validateTypeLayoutIn(renv, rst, TyComp(TyCon("B"), TyCon("Int")), 8, false));\n'
+            '    let wBeforeC2 = @rst.lvsTotalWork;\n'
+            '    let rc2 = resTag(validateTypeLayoutIn(renv, rst, TyCon("C"), 8, false));\n'
+            '    let wAfterC2 = @rst.lvsTotalWork;\n'
+            '    printLn("rb=" + rc0 + "|" + rc2 + "|cached=" + intToStr(mapLen(rst.lvsValidated)) + "|active=" + intToStr(mapLen(rst.lvsActiveAdtCount)) + "|c_hit=" + (if (wBeforeC2 == wAfterC2) "1" else "0") + "|a_err=" + (if (ra1 == "ok") "0" else "1") + "|b_err=" + (if (rb2 == "ok") "0" else "1"))\n'
             '}\n',
             encoding="utf-8",
         )
@@ -201,6 +247,9 @@ def test_direct_layout_api_invariants(sidra: str, repo_root: Path) -> None:
         assert lines[0] == "ptr4=ok", lines
         assert "1 GiB" in lines[1] and lines[1] == "ptr8_same=" + lines[2].split("=", 1)[1], lines
         assert lines[3] == "d16=ok work=17 cached=17", lines
+        assert lines[4] == "scc16=ok work=17 cached=17", lines
+        assert lines[5] == "nocarr_reach=false", lines
+        assert lines[6] == "rb=ok|ok|cached=1|active=0|c_hit=1|a_err=1|b_err=1", lines
 
 
 def main() -> int:
@@ -297,10 +346,46 @@ def main() -> int:
         "data A a { ToB(B a), Bad(CArray a Int) }\ndata B a { ToA(A a) }\ntype T1 = A Int\ntype T2 = B Int\ndef main(): Void = ()\n",
         False, "Invalid CArray length marker",
     )
-    # Non-layout cyclic leaf under 20-layer diamond (tests Tarjan SCC commit in `mayReachLayoutIn`)
+    # Non-layout cyclic leaf under 20-layer diamond (tests transactional DFS in `mayReachLayoutIn`)
     nlcyc_lines = ["data L0 a { End(a), Next(L0 a) }"] + [f"data L{i} a {{ l: L{i-1} a, r: L{i-1} a }}" for i in range(1, 21)]
     assert_3modes(sidra, z3_bin, "nolayout_cyc_leaf_20", "\n".join(nlcyc_lines) + "\ndef useIt(x: L20 Int): Int = 0\ndef main(): Void = ()\n", True)
     cases += 7
+
+    # Whole-SCC back-edge diamond (R2 P1-2): D0 -> D16 with CArray, back-edge-first, invalid CArray, and no-CArray
+    scc_lines = ["data D0 a { End(CArray N4 a), Next(D16 a) }"] + [f"data D{i} a {{ l: D{i-1} a, r: D{i-1} a }}" for i in range(1, 17)]
+    scc_src = "\n".join(scc_lines) + "\ndef useIt(x: D16 Int): Int = 0\ndef main(): Void = ()\n"
+    for jobs in (1, 4):
+        assert_3modes(sidra, z3_bin, f"scc16_j{jobs}", scc_src, True, jobs=jobs)
+        cases += 1
+    assert_3modes(sidra, z3_bin, "scc16_firstback", scc_src.replace("End(CArray N4 a), Next(D16 a)", "Next(D16 a), End(CArray N4 a)"), True)
+    assert_3modes(sidra, z3_bin, "scc16_bad", scc_src.replace("End(CArray N4 a), Next(D16 a)", "Next(D16 a), End(CArray a Int)"), False, "Invalid CArray length marker")
+    assert_3modes(sidra, z3_bin, "scc16_nocarr", scc_src.replace("CArray N4 a", "a"), True)
+    cases += 3
+
+    # Separate validation key vs storage key for `TyArr` (R2 P1-1): Good before/after Bad across tuples, ADT fields, wrappers, and params
+    arr_cases = [
+        ("arr_tuple_gb", "type Good = (() -> Int, Int)\ntype Bad = (() -> CArray N65536 (CArray N2049 Int), Int)\ndef main(): Void = ()\n", False, "1 GiB"),
+        ("arr_tuple_bg", "type Bad = (() -> CArray N65536 (CArray N2049 Int), Int)\ntype Good = (() -> Int, Int)\ndef main(): Void = ()\n", False, "1 GiB"),
+        ("arr_tuple_ok", "type Good = (() -> Int, Int)\ntype Ok2 = (() -> CArray N65536 (CArray N2048 Int), Int)\ndef main(): Void = ()\n", True, ""),
+        ("arr_field_gb", "data Both { f0: Wrap (() -> Int), f1: Wrap (() -> CArray N65536 (CArray N2049 Int)) }\ndata Wrap a { val: a }\ndef main(): Void = ()\n", False, "1 GiB"),
+        ("arr_field_bg", "data Both { f0: Wrap (() -> CArray N65536 (CArray N2049 Int)), f1: Wrap (() -> Int) }\ndata Wrap a { val: a }\ndef main(): Void = ()\n", False, "1 GiB"),
+        ("arr_param_gb", "data Wrap a { val: a }\ndef f(a: Wrap (Int -> Int), b: Wrap (CArray N65536 (CArray N2049 Int) -> Int)): Int = 0\ndef main(): Void = ()\n", False, "1 GiB"),
+        ("arr_param_bg", "data Wrap a { val: a }\ndef f(b: Wrap (CArray N65536 (CArray N2049 Int) -> Int), a: Wrap (Int -> Int)): Int = 0\ndef main(): Void = ()\n", False, "1 GiB"),
+    ]
+    for label, src, ok, sub in arr_cases:
+        for jobs in (1, 4):
+            assert_3modes(sidra, z3_bin, f"{label}_j{jobs}", src, ok, sub, jobs=jobs)
+            cases += 1
+
+    # Wide tuple diagnostic short-circuit (R2 P2): 4096-element tuple must emit bounded error with at most 1 ellipsis
+    with tempfile.TemporaryDirectory(prefix="sidra_layout_wide_") as td:
+        wf = Path(td) / "wide4608.sdr"
+        wf.write_text(f"type W = ({', '.join(['Int'] * 4608)})\ndef main(): Void = ()\n", encoding="utf-8")
+        rw = run_cmd([sidra, "check", "--freestanding", "--no-project", "--no-cache", str(wf)], timeout=15)
+        outw = rw.stdout + rw.stderr
+        assert rw.returncode != 0 and "exceeded concrete type size limit" in outw, outw
+        assert len(outw.encode("utf-8")) < 1024 and outw.count("...") == 1, f"wide tuple diag not truncated: len={len(outw)} ellipses={outw.count('...')}\n{outw}"
+    cases += 1
 
     # 3. Exact Core ADT representation & 1 GiB boundaries across all target element classes
     boundaries = [
