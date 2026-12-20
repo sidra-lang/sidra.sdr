@@ -46,6 +46,13 @@ use core.refinement.{
     refMinBound, refMaxBound, refWidthEqual
 }
 use core.escape.{EscapeTable, lookupParamEscapeRank, InlineCellAdtSpec, InlineCellPlan, emptyInlineCellPlan, adtInstKey}
+use core.layout.{
+    LayoutOverflow, layoutOverflowError, LayoutEnv, newLayoutEnv,
+    isAdtSidraTypeIn, unboxedAdtSpecIn, unboxedAdtFieldsIn,
+    typeSizeAndAlignIn, structSizeAndAlignIn,
+    checkCoreProgramLayoutsCollectErrors, validateFreestandingCoreProgramLayouts
+}
+pub use core.layout.{UnboxedVariantSlice, UnboxedAdtSpec}
 use core.reuse.{FnReusePlan, emptyFnReusePlan}
 use codegen.shared.{
     strLastIndexOfByte, floatToHex16, eachListIndexed, isVoidTy, tyConName,
@@ -193,47 +200,43 @@ pub def parseSimdType(ty: Type): Option SimdInfo = match parseSimdShape(ty) {
     },
 }
 
-def isAdtSidraType(ty: Type): Bool = match ty {
-    TyCon(n) ->
-        !(n == "Int" || n == "Int32" || n == "Int64" || (n == "UInt16" && isFreestandingMode()) || n == "Float" || n == "Float32" || n == "Char"
-          || n == "String" || n == "Void" || n == "Bool" || n == "Ptr" || n == "AtomicInt" || n == "CancelHandle" || n == "$EffCont"
-          || n == "ScopedPtr" || n == "ForeignPtr"),
-    TyComp(_, _) -> {
-        let base = tyConName(ty);
-        !(base == "Int" || base == "Int32" || base == "Int64" || (base == "UInt16" && isFreestandingMode()) || base == "Float" || base == "Float32" || base == "Char"
-          || base == "String" || base == "Void" || base == "Bool" || base == "Ptr" || base == "AtomicInt" || base == "CancelHandle"
-          || base == "ScopedPtr" || base == "ForeignPtr"
-          || base == "Cell" || base == "MutArray" || base == "ImmArray" || base == "MVar"
-          || base == "Chan" || base == "Task" || base == "Actor" || base == "Simd" || (base == "CArray" && isFreestandingMode())
-          || base == "GCHandle" || base == "CFnPtr")
-    },
-    _ -> false,
-}
-
-pub data UnboxedVariantSlice {
-    uvTag: Int,
-    uvStartIdx: Int,
-    uvFieldTys: List Type,
-}
-
-pub data UnboxedAdtSpec {
-    uaHasTag: Bool,
-    uaNullNiche: Bool,
-    uaNullSentinel: Int,
-    uaNullTag: Int,
-    uaSomeTag: Int,
-    uaFlatFields: List Type,
-    // A completed unbox spec owns exactly one literal LLVM spelling.
-    // Its lifetime is the active layout memo, not the process or a CGU.
-    uaLlvmTy: Cell (Option String),
-    uaVariants: List UnboxedVariantSlice,
-}
-
 pub def gActiveAdtReg: Cell (Map String AdtInfo) = cell (mapNew())
 pub def gActiveEscape: Cell (Option EscapeInfo) = cell None
 pub def gActivePtrSize: Cell Int = cell 8
 pub def gUnboxMemo: Cell (Map String (Option UnboxedAdtSpec)) = cell (mapNew())
+pub def gSizeMemo: Cell (Map String (Int, Int, LayoutOverflow)) = cell (mapNew())
 pub def gActiveInlineCellSpecs: Cell (Map String InlineCellAdtSpec) = cell (mapNew())
+
+def activeIsInlineCellKey(k: String): Bool =
+    mapLen(@gActiveInlineCellSpecs) > 0 && mapContains(@gActiveInlineCellSpecs, k)
+
+def activeCodegenLayoutEnv(): LayoutEnv = match @gActiveEscape {
+    Some(esc) ->
+        newLayoutEnv(
+            @gActiveAdtReg,
+            esc.escRecAdts,
+            esc.escInlineCycleAdts,
+            true,
+            isFreestandingMode(),
+            activeIsInlineCellKey,
+            @gUnboxMemo,
+            @gSizeMemo
+        ),
+    None ->
+        newLayoutEnv(
+            @gActiveAdtReg,
+            mapNew(),
+            mapNew(),
+            false,
+            isFreestandingMode(),
+            activeIsInlineCellKey,
+            @gUnboxMemo,
+            @gSizeMemo
+        ),
+}
+
+def isAdtSidraType(ty: Type): Bool =
+    isAdtSidraTypeIn(activeCodegenLayoutEnv(), ty)
 
 def unboxTypeKey(ty: Type): String = adtInstKey(ty)
 
@@ -277,214 +280,11 @@ pub def nullNicheSentinelVal(ptrSize: Int, spec: UnboxedAdtSpec): String =
     else if (ptrSize == 4) "inttoptr (i32 1 to ptr)"
     else "inttoptr (i64 1 to ptr)"
 
-def isNullNicheInnerType(ty: Type, visiting: List String): Bool = match ty {
-    TyArr(_, _, _, _) -> true,
-    TyCon(n) ->
-        if (n == "Ptr" || n == "String" || n == "AtomicInt" || n == "CancelHandle" || n == "ForeignPtr") true
-        else if (isAdtSidraType(ty) && mapContains(@gActiveAdtReg, n))
-            match unboxedAdtSpecRec(ty, visiting) { None -> true, Some(_) -> false }
-        else false,
-    TyComp(_, _) -> {
-        let base = tyConName(ty);
-        if (base == "Cell" || base == "MutArray" || base == "ImmArray" || base == "MVar"
-            || base == "Chan" || base == "Task" || base == "Actor") true
-        else if (isAdtSidraType(ty) && mapContains(@gActiveAdtReg, base))
-            match unboxedAdtSpecRec(ty, visiting) { None -> true, Some(_) -> false }
-        else false
-    },
-    _ -> false,
-}
+pub def unboxedAdtSpec(ty: Type): Option UnboxedAdtSpec =
+    unboxedAdtSpecIn(activeCodegenLayoutEnv(), ty)
 
-def tryNullNicheSingleField(
-    emptyTag: Int,
-    someTag: Int,
-    rawFieldTypes: List Type,
-    sub: Map String Type,
-    visiting: List String
-): Option (UnboxedAdtSpec, Int) = match rawFieldTypes {
-    Cons(ft, Nil) -> match substTypeList([ft], sub) {
-        Cons(innerTy, Nil) ->
-            if (typeHasTyVar(innerTy) || !isNullNicheInnerType(innerTy, visiting)) None
-            else {
-                let sentinel = match innerTy {
-                    TyCon("Ptr") -> 0,
-                    TyComp(TyCon("Cell"), _) -> if (isFreestandingMode()) 0 else 1,
-                    _ -> 1,
-                };
-                let ptrF = [innerTy];
-                Some((UnboxedAdtSpec {
-                    uaHasTag: false,
-                    uaNullNiche: true,
-                    uaNullSentinel: sentinel,
-                    uaNullTag: emptyTag,
-                    uaSomeTag: someTag,
-                    uaLlvmTy: cell None,
-                    uaFlatFields: ptrF,
-                    uaVariants: [
-                        UnboxedVariantSlice { uvTag: emptyTag, uvStartIdx: 0, uvFieldTys: Nil },
-                        UnboxedVariantSlice { uvTag: someTag, uvStartIdx: 0, uvFieldTys: ptrF },
-                    ],
-                }, 1))
-            },
-        _ -> None,
-    },
-    _ -> None,
-}
-
-def buildNullNicheSpec(ainfo: AdtInfo, typeArgs: List Type, visiting: List String): Option (UnboxedAdtSpec, Int) =
-    if (ainfo.isCStruct) None
-    else match ainfo.variants {
-        Cons(v0, Cons(v1, Nil)) -> {
-            let sub = buildPairMap(ainfo.typeParams, typeArgs);
-            if (match v0.fieldTypes { Nil -> true, _ -> false })
-                tryNullNicheSingleField(v0.tag, v1.tag, v1.fieldTypes, sub, visiting)
-            else if (match v1.fieldTypes { Nil -> true, _ -> false })
-                tryNullNicheSingleField(v1.tag, v0.tag, v0.fieldTypes, sub, visiting)
-            else None
-        },
-        _ -> None,
-    }
-
-def buildMultiVariantUnboxSpec(ainfo: AdtInfo, typeArgs: List Type, visiting: List String): Option (UnboxedAdtSpec, Int) =
-    match buildNullNicheSpec(ainfo, typeArgs, visiting) {
-        Some(niche) -> Some(niche),
-        None -> {
-            let nVars = listLen(ainfo.variants);
-            if (ainfo.isCStruct || nVars < 2 || nVars > 256) None
-            else {
-                let sub = buildPairMap(ainfo.typeParams, typeArgs);
-                let step = (acc: (Int, Int, List Type, List UnboxedVariantSlice), vi: VariantInfo) -> {
-                    let (nextIdx, payloadVars, flatRev, slicesRev) = acc;
-                    let instFts = substTypeList(vi.fieldTypes, sub);
-                    if (any(instFts, typeHasTyVar)) Err(())
-                    else {
-                        let cnt = listLen(instFts);
-                        let flatRev2 = listAppend(listRev(instFts), flatRev);
-                        let slice = UnboxedVariantSlice { uvTag: vi.tag, uvStartIdx: nextIdx, uvFieldTys: instFts };
-                        Ok((nextIdx + cnt, payloadVars + (if (cnt > 0) 1 else 0), flatRev2, Cons(slice, slicesRev)))
-                    }
-                };
-                match tryFoldl(ainfo.variants, (1, 0, [TyCon("Int32")], Nil), step) {
-                    Ok((_, pv, flatRev, slicesRev)) if (pv == 0 || nVars <= 4) ->
-                        Some((UnboxedAdtSpec {
-                            uaHasTag: true,
-                            uaNullNiche: false,
-                            uaNullSentinel: 0,
-                            uaNullTag: 0,
-                            uaSomeTag: 0,
-                            uaLlvmTy: cell None,
-                            uaFlatFields: listRev(flatRev),
-                            uaVariants: listRev(slicesRev),
-                        }, pv)),
-                    _ -> None,
-                }
-            }
-        },
-    }
-
-// Transparent value-type unboxing for small, non-recursive ADTs:
-// - Single-constructor structs (`<= 64B` on LP64, or `@repr(C)`): `{ f0, f1, ... }` (no tag).
-// - Multi-constructor sums (`2..4` variants, `>= 1` payload variant, `<= 48B` for 1-payload sums
-//   such as `Option a` and `<= 32B` for 2+ payload sums such as `Result a e`): disjoint-slot
-//   tagged value `{ i32 tag, ...variantPayloads }` so GC pointer offsets are statically exact
-//   and `Some(ptrNull)` / `Some(None)` never collide with `None`.
-def unboxedAdtSpecRec(ty: Type, visiting: List String): Option UnboxedAdtSpec =
-    if (!isAdtSidraType(ty)) None
-    else match @gActiveEscape {
-        None -> None,
-        Some(esc) -> {
-            let key = unboxTypeKey(ty);
-            let memo = @gUnboxMemo;
-            match mapGet(memo, key) {
-                Some(cached) -> cached,
-                None if (contains(visiting, key)) -> {
-                    // The nominal recursion check handles declared cycles.
-                    // If an instantiated type is revisited, fix it to boxed
-                    // before computing any more enclosing representations.
-                    mapInsert(memo, key, None);
-                    None
-                },
-                None -> {
-                    let adtReg = @gActiveAdtReg;
-                    let (adtName, typeArgs) = match ty {
-                        TyCon(n) -> (n, Nil),
-                        TyComp(_, _) -> (tyConName(ty), extractTypeArgs(ty)),
-                        _ -> ("", Nil),
-                    };
-                    let res =
-                        if (strLen(adtName) == 0 || isInlineCycleAdt(esc, adtName) || isInlineCellAdt(ty)) None
-                        else match mapGet(adtReg, adtName) {
-                            None -> None,
-                            Some(ainfo) -> match ainfo.variants {
-                                Cons(vinfo, Nil) -> match vinfo.fieldTypes {
-                                    Nil -> None,
-                                    _ -> {
-                                        let sub = buildPairMap(ainfo.typeParams, typeArgs);
-                                        let concreteFields = substTypeList(vinfo.fieldTypes, sub);
-                                        if (any(concreteFields, typeHasTyVar)) None
-                                        else {
-                                            let nextVis = Cons(key, visiting);
-                                            let (sz64, _) = structSizeAndAlignRec(concreteFields, 8, nextVis);
-                                            // Nominally-recursive pointer-broken structs (e.g. Rose(a, List (Rose a)),
-                                            // Wrap(Tree), Lazy(Void -> Expr), Link(Int, Cell (Option Link))) use a
-                                            // 16B (2-word register-sized) cap so `Option T` (24B <= 48B) and
-                                            // `Result T E` (32B <= 32B) never overflow into heap re-boxing and
-                                            // larger shared AST/IR wrappers (24B..48B) stay compact 8B pointers.
-                                            let maxStructBytes = if (isRecursiveAdt(esc, adtName)) 16 else 64;
-                                            if (ainfo.isCStruct || (sz64 > 0 && sz64 <= maxStructBytes))
-                                                Some(UnboxedAdtSpec {
-                                                    uaHasTag: false,
-                                                    uaNullNiche: false,
-                                                    uaNullSentinel: 0,
-                                                    uaNullTag: 0,
-                                                    uaSomeTag: 0,
-                                                    uaLlvmTy: cell None,
-                                                    uaFlatFields: concreteFields,
-                                                    uaVariants: [UnboxedVariantSlice {
-                                                        uvTag: vinfo.tag,
-                                                        uvStartIdx: 0,
-                                                        uvFieldTys: concreteFields,
-                                                    }],
-                                                })
-                                            else None
-                                        }
-                                    },
-                                },
-                                _ -> {
-                                    let nextVis = Cons(key, visiting);
-                                    match buildMultiVariantUnboxSpec(ainfo, typeArgs, nextVis) {
-                                        None -> None,
-                                        Some((spec, pv)) -> {
-                                            let (sz64, _) = structSizeAndAlignRec(spec.uaFlatFields, 8, nextVis);
-                                            let maxBytes =
-                                                if (isRecursiveAdt(esc, adtName)) 16
-                                                else if (pv == 1) 48 else 32;
-                                            if (sz64 > 0 && sz64 <= maxBytes) Some(spec) else None
-                                        },
-                                    }
-                                },
-                            },
-                        };
-                    // Memoize completed children too. Any caller must
-                    // see the same representation, regardless of traversal.
-                    match mapGet(memo, key) {
-                        Some(boxed) -> boxed,
-                        None -> { mapInsert(memo, key, res); res },
-                    }
-                },
-            }
-        },
-    }
-
-pub def unboxedAdtSpec(ty: Type): Option UnboxedAdtSpec = unboxedAdtSpecRec(ty, Nil)
-
-def unboxedAdtFieldsRec(ty: Type, visiting: List String): Option (List Type) =
-    match unboxedAdtSpecRec(ty, visiting) {
-        Some(spec) -> Some(spec.uaFlatFields),
-        None -> None,
-    }
-
-pub def unboxedAdtFields(ty: Type): Option (List Type) = unboxedAdtFieldsRec(ty, Nil)
+pub def unboxedAdtFields(ty: Type): Option (List Type) =
+    unboxedAdtFieldsIn(activeCodegenLayoutEnv(), ty)
 
 // Tagless nullable boxed representation for 2-variant non-@repr(C) boxed ADTs
 // with exactly one nullary variant (represented as `null`, zero memory deref)
@@ -798,81 +598,24 @@ pub def alignUp(offset: Int, align: Int): Int =
         if (rem == 0) offset else offset + (align - rem)
     }
 
-// Returns `(byteSize, abiAlign)` for target pointer size (`8` on LP64)
-def typeSizeAndAlignRec(ty: Type, ptrSize: Int, visiting: List String): (Int, Int) = match ty {
-    TyVoid -> (1, 1),
-    TyCon(n) ->
-        if (n == "UInt16" && isFreestandingMode()) (2, 2)
-        else match scalarStorageBytes(ty) {
-            Some(width) -> (width, width),
-            None -> match unboxedAdtFieldsRec(ty, visiting) {
-                Some(fs) -> structSizeAndAlignRec(fs, ptrSize, Cons(unboxTypeKey(ty), visiting)),
-                None -> (ptrSize, ptrSize),
-            },
-        },
-    TyArr(_, _, _, _) -> (ptrSize, ptrSize),
-    TyComp(_, _) -> {
-        let base = tyConName(ty);
-        if (base == "GCHandle") (8, 8)
-        else if (base == "CFnPtr") (ptrSize, ptrSize)
-        else match (if (isFreestandingMode()) parseCArrayType(ty) else None) {
-            Some((elemTy, cnt)) -> {
-                let (esz, eal) = typeSizeAndAlignRec(elemTy, ptrSize, visiting);
-                let stride = alignUp(esz, eal);
-                if (stride < 0 || stride > 1073741824 / cnt) {
-                    recordFreestandingError("CArray total size exceeds maximum supported size (1 GiB)");
-                    (1073741824, eal)
-                } else (stride * cnt, eal)
-            },
-            None -> match parseSimdType(ty) {
-                Some(si) -> (si.siTotalBytes, ptrSize),
-                None -> match unboxedAdtFieldsRec(ty, visiting) {
-                    Some(fs) -> structSizeAndAlignRec(fs, ptrSize, Cons(unboxTypeKey(ty), visiting)),
-                    None -> (ptrSize, ptrSize),
-                },
-            },
-        }
-    },
-    TyVar(_) -> (8, 8),
-    TyFresh(_) -> (8, 8),
-    TyTuple(elems) -> structSizeAndAlignRec(elems, ptrSize, visiting),
-}
-
-def structSizeAndAlignRec(elems: List Type, ptrSize: Int, visiting: List String): (Int, Int) = match elems {
-    Nil -> (0, 1),
-    _ -> {
-        let off = cell 0;
-        let maxAl = cell 1;
-        let ovf = cell false;
-        forEach(elems, el -> {
-            let (sz, al) = typeSizeAndAlignRec(el, ptrSize, visiting);
-            let aligned = alignUp(@off, al);
-            if (isFreestandingMode() && (aligned < 0 || sz < 0 || aligned > 1073741824 - sz)) {
-                ovf <- true;
-                off <- 1073741824
-            } else {
-                off <- aligned + sz
-            };
-            if (al > @maxAl) maxAl <- al
-        });
-        let finalAl = @maxAl;
-        let finalSz = alignUp(@off, finalAl);
-        if (isFreestandingMode() && (@ovf || finalSz < 0 || finalSz > 1073741824)) {
-            recordFreestandingError("CArray/struct total size exceeds maximum supported size (1 GiB)");
-            (1073741824, finalAl)
-        } else (finalSz, finalAl)
-    },
-}
-
+// Returns `(byteSize, abiAlign)` for target pointer size (`8` on LP64) via `core.layout`.
 pub def typeSizeAndAlignFor(ty: Type, ptrSize: Int): (Int, Int)
     requires ptrSize == 4 || ptrSize == 8
     ensures r -> match r { (sz, al) -> sz >= 0 && al >= 1 }
-= typeSizeAndAlignRec(ty, ptrSize, Nil)
+= {
+    let (sz, al, ovf) = typeSizeAndAlignIn(activeCodegenLayoutEnv(), ty, ptrSize);
+    forEach(layoutOverflowError(ovf), recordFreestandingError);
+    (sz, al)
+}
 
 pub def structSizeAndAlignFor(elems: List Type, ptrSize: Int): (Int, Int)
     requires ptrSize == 4 || ptrSize == 8
     ensures r -> match r { (sz, al) -> sz >= 0 && al >= 1 }
-= structSizeAndAlignRec(elems, ptrSize, Nil)
+= {
+    let (sz, al, ovf) = structSizeAndAlignIn(activeCodegenLayoutEnv(), elems, ptrSize);
+    forEach(layoutOverflowError(ovf), recordFreestandingError);
+    (sz, al)
+}
 
 pub def typeSizeAndAlign(ty: Type): (Int, Int) = typeSizeAndAlignFor(ty, 8)
 
@@ -1093,153 +836,16 @@ pub def takeFreestandingErrors(): List String = {
     errs
 }
 
-def checkFreestandingTypeLayoutsRec(ty: Type, ptrSize: Int, seenAdts: Map String Bool, visitingAdts: List String): Void =
-    match ty {
-        TyComp(TyComp(TyCon("CArray"), lenTy), elemTy) -> {
-            if (!typeHasTyVar(lenTy)) {
-                match parseCArrayType(ty) {
-                    Some(_) ->
-                        if (!typeHasTyVar(ty)) {
-                            let _ = typeSizeAndAlignFor(ty, ptrSize);
-                            ()
-                        },
-                    None ->
-                        recordFreestandingError(
-                            "Invalid CArray length marker '" + typeToString(lenTy)
-                            + "': expected positive decimal N<1..65536> (e.g. N16, N256)"
-                        ),
-                }
-            };
-            checkFreestandingTypeLayoutsRec(elemTy, ptrSize, seenAdts, visitingAdts)
-        },
-        TyCon(n) ->
-            if (mapContains(@gActiveAdtReg, n)) {
-                let _ = typeSizeAndAlignFor(ty, ptrSize);
-                ()
-            },
-        TyComp(a, b) -> {
-            checkFreestandingTypeLayoutsRec(a, ptrSize, seenAdts, visitingAdts);
-            checkFreestandingTypeLayoutsRec(b, ptrSize, seenAdts, visitingAdts);
-            let adtName = tyConName(ty);
-            if (!typeHasTyVar(ty) && strLen(adtName) > 0 && adtName != "CArray" && adtName != "Simd") {
-                match mapGet(@gActiveAdtReg, adtName) {
-                    Some(ai) -> {
-                        let _ = typeSizeAndAlignFor(ty, ptrSize);
-                        // Track active ADT constructors by name on the recursion stack so
-                        // non-regular recursive types (e.g. `Ribbon a` -> `Ribbon (List a)`)
-                        // always terminate in O(|ADTs|) while caching concrete instantiations.
-                        if (!contains(visitingAdts, adtName)) {
-                            let key = unboxTypeKey(ty);
-                            if (!mapContains(seenAdts, key)) {
-                                mapInsert(seenAdts, key, true);
-                                let nextVis = Cons(adtName, visitingAdts);
-                                let sub = buildPairMap(ai.typeParams, extractTypeArgs(ty));
-                                forEach(ai.variants, (vi: VariantInfo) ->
-                                    forEach(substTypeList(vi.fieldTypes, sub), ft ->
-                                        checkFreestandingTypeLayoutsRec(ft, ptrSize, seenAdts, nextVis)
-                                    )
-                                )
-                            }
-                        }
-                    },
-                    None -> (),
-                }
-            }
-        },
-        TyArr(_, _, ps, r) -> {
-            forEach(ps, p -> checkFreestandingTypeLayoutsRec(p, ptrSize, seenAdts, visitingAdts));
-            checkFreestandingTypeLayoutsRec(r, ptrSize, seenAdts, visitingAdts)
-        },
-        TyTuple(es) -> {
-            if (!typeHasTyVar(ty)) {
-                let _ = typeSizeAndAlignFor(ty, ptrSize);
-                ()
-            };
-            forEach(es, e -> checkFreestandingTypeLayoutsRec(e, ptrSize, seenAdts, visitingAdts))
-        },
-        _ -> (),
-    }
-
-def checkFreestandingTermLayoutsRec(tm: TaggedTerm, ptrSize: Int, seenAdts: Map String Bool): Void = {
-    checkFreestandingTypeLayoutsRec(schemeBody(tm.tscm), ptrSize, seenAdts, Nil);
-    match tm.tnode {
-        TmLet(vd, _, _) -> checkFreestandingTypeLayoutsRec(schemeBody(vd.vscm), ptrSize, seenAdts, Nil),
-        TmMakeCls(vd, _, _) -> checkFreestandingTypeLayoutsRec(schemeBody(vd.vscm), ptrSize, seenAdts, Nil),
-        TmApplyDir(vd, _) -> checkFreestandingTypeLayoutsRec(schemeBody(vd.vscm), ptrSize, seenAdts, Nil),
-        TmMakeData(_, _, _, targs, ftys) -> {
-            forEach(targs, t -> checkFreestandingTypeLayoutsRec(t, ptrSize, seenAdts, Nil));
-            forEach(ftys, t -> checkFreestandingTypeLayoutsRec(t, ptrSize, seenAdts, Nil))
-        },
-        _ -> (),
-    };
-    eachChild(tm, child -> checkFreestandingTermLayoutsRec(child, ptrSize, seenAdts))
-}
-
 // Validate all concrete CArray/aggregate layouts in a monomorphized freestanding CoreProgram
-// using the already-initialized backend layout state (`gActiveAdtReg`/`gActiveEscape`).
-// Shared by `sidra check --freestanding` and LLVM codegen (`initCodegenModuleEnv`).
+// using the single-source-of-truth `core.layout` engine.
+// Shared by `sidra check --freestanding`, `sidra verify --freestanding`, and LLVM codegen.
 pub def checkFreestandingCoreLayoutsInPlace(prog: CoreProgram, ptrSize: Int): Void = {
-    let seenAdts: Map String Bool = mapNew();
-    forEach(prog.coreAliasTys, ty -> checkFreestandingTypeLayoutsRec(ty, ptrSize, seenAdts, Nil));
-    forEach(prog.coreAdtNames, adtName ->
-        forEach(mapGet(prog.coreAdtReg, adtName), (ai: AdtInfo) ->
-            if (listLen(ai.typeParams) == 0) {
-                mapInsert(seenAdts, adtName, true);
-                let _ = typeSizeAndAlignFor(TyCon(adtName), ptrSize);
-                let vis = Cons(adtName, Nil);
-                forEach(ai.variants, (vi: VariantInfo) ->
-                    forEach(vi.fieldTypes, ft -> checkFreestandingTypeLayoutsRec(ft, ptrSize, seenAdts, vis))
-                )
-            }
-        )
-    );
-    forEach(prog.coreExternNames, en ->
-        forEach(mapGet(prog.coreExterns, en), (ex: ExternDef) ->
-            checkFreestandingTypeLayoutsRec(ex.extTy, ptrSize, seenAdts, Nil)
-        )
-    );
-    forEach(prog.coreGlobals, (g: GlobalValDef) -> {
-        checkFreestandingTypeLayoutsRec(g.gvTy, ptrSize, seenAdts, Nil);
-        checkFreestandingTermLayoutsRec(g.gvInit, ptrSize, seenAdts)
-    });
-    forEach(prog.coreFnNames, fnNm ->
-        forEach(mapGet(prog.coreFns, fnNm), (fd: FunDef) -> {
-            checkFreestandingTypeLayoutsRec(schemeBody(fd.fnScm), ptrSize, seenAdts, Nil);
-            forEach(fd.fnParams, (vd: VarDecl) -> checkFreestandingTypeLayoutsRec(schemeBody(vd.vscm), ptrSize, seenAdts, Nil));
-            forEach(fd.fnFvs, (vd: VarDecl) -> checkFreestandingTypeLayoutsRec(schemeBody(vd.vscm), ptrSize, seenAdts, Nil));
-            checkFreestandingTermLayoutsRec(fd.fnBody, ptrSize, seenAdts)
-        })
-    )
+    let errs = checkCoreProgramLayoutsCollectErrors(activeCodegenLayoutEnv(), prog, ptrSize);
+    forEach(errs, recordFreestandingError)
 }
 
-pub def validateFreestandingCoreLayouts(prog: CoreProgram, ptrSize: Int): Result Void String = {
-    let prevAdtReg = @gActiveAdtReg;
-    let prevEscape = @gActiveEscape;
-    let prevPtrSize = @gActivePtrSize;
-    let prevInlineCellSpecs = @gActiveInlineCellSpecs;
-    let prevUnboxMemo = @gUnboxMemo;
-    let prevFsErrors = @gFreestandingErrors;
-    let prevFsCalls = @gFreestandingCalls;
-    gActiveAdtReg <- prog.coreAdtReg;
-    gActiveEscape <- Some(prog.coreEscape);
-    gActivePtrSize <- ptrSize;
-    gActiveInlineCellSpecs <- mapNew();
-    gUnboxMemo <- mapNew();
-    clearFreestandingErrors();
-    checkFreestandingCoreLayoutsInPlace(prog, ptrSize);
-    let errs = takeFreestandingErrors();
-    gActiveAdtReg <- prevAdtReg;
-    gActiveEscape <- prevEscape;
-    gActivePtrSize <- prevPtrSize;
-    gActiveInlineCellSpecs <- prevInlineCellSpecs;
-    gUnboxMemo <- prevUnboxMemo;
-    gFreestandingErrors <- prevFsErrors;
-    gFreestandingCalls <- prevFsCalls;
-    match errs {
-        Nil -> Ok(()),
-        _ -> Err("freestanding check failed:\n  " + strJoin(errs, "\n  ")),
-    }
-}
+pub def validateFreestandingCoreLayouts(prog: CoreProgram, ptrSize: Int): Result Void String =
+    validateFreestandingCoreProgramLayouts(prog, ptrSize)
 
 // Resolve every use of a named extern here, including address-taking.
 // An extern ptr call may only have an SSA register by the time we emit it.
@@ -1352,13 +958,21 @@ def computeFieldsGcMask64(fieldTys: List Type, startOff: Int): Option Int64 =
     if (all(fieldTys, isNoscanElemType)) Some(0)
     else accumPtrMaskFields(fieldTys, startOff, 0)
 
-pub def initCodegenLayoutContext(prog: CoreProgram): Void = {
+pub def initCodegenLayoutContextWith(
+    prog: CoreProgram,
+    ptrSize: Int,
+    inlineSpecs: Map String InlineCellAdtSpec
+): Void = {
     gActiveAdtReg <- prog.coreAdtReg;
     gActiveEscape <- Some(prog.coreEscape);
-    gActivePtrSize <- 8;
-    gActiveInlineCellSpecs <- mapNew();
-    gUnboxMemo <- mapNew()
+    gActivePtrSize <- ptrSize;
+    gActiveInlineCellSpecs <- inlineSpecs;
+    gUnboxMemo <- mapNew();
+    gSizeMemo <- mapNew()
 }
+
+pub def initCodegenLayoutContext(prog: CoreProgram): Void =
+    initCodegenLayoutContextWith(prog, 8, mapNew())
 
 def formatWideVariantGcMaskSExpr(
     prefix: String,
