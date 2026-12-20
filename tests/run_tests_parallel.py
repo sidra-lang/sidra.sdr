@@ -109,7 +109,7 @@ def run_preamble(setup_lines, work_dir):
     preamble_env = os.environ.copy()
     preamble_env["SIDRA_TEST_SERIAL"] = "1"
     preamble_env.pop("SIDRA_TEST_SHARD", None)
-    res = subprocess.run(["sh", script_path], env=preamble_env, capture_output=True, text=True)
+    res = subprocess.run(["sh", script_path], env=preamble_env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
     if res.returncode != 0:
         sys.stderr.write(res.stdout)
         sys.stderr.write(res.stderr)
@@ -138,6 +138,7 @@ def run_section(idx, title, body_lines, work_dir, base_env):
         proc = subprocess.Popen(
             ["sh", script_path],
             env=base_env,
+            stdin=subprocess.DEVNULL,
             stdout=fout,
             stderr=ferr,
         )

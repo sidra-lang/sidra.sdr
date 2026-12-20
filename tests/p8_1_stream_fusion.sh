@@ -622,8 +622,11 @@ def sample(xs: List Int): List Int =
 
 extern "ordinaryRegion" def externalValue(): Int
 
-def main(): Void =
-    printLn(intToStr(listLen(sample([1, 2, 3])) + externalValue()))
+def main(): Void = {
+    let sink: Cell (List Int) = cell [];
+    sink <- sample([1, 2, 3]);
+    printLn(intToStr(listLen(sample([1, 2, 3])) + listLen(@sink) - 3 + externalValue()))
+}
 EOF
 "$ABS_SIDRA_BIN" -O2 --no-cache -e -o "$TMP_DIR/ext_clash/probe.ll" "$TMP_DIR/ext_clash/probe.sdr"
 CLASH_SYMS="$("$PYTHON" - "$TMP_DIR/ext_clash/probe.ll" << 'PYEOF'
