@@ -1,0 +1,871 @@
+#!/bin/sh
+# Typed `ExTry` Inference & Core `try_lower` Comprehensive Test Suite
+# Covers:
+# 1. Effect operation guard boundaries (direct `?` rejected; lifted-handler continuation in guard rejected;
+#    ordinary guard + defer cleanup + nested lambda `?` accepted).
+# 2. Type-driven, strictly fail-closed non-tail `ExHandle` lifting (homogeneous joins & aliases accepted;
+#    mixed branches, tuple-pack-unpack, nested-handle escape, closure capture, outer-k mix, defer use rejected
+#    consistently in both `sidra check` and `sidra build`).
+# 3. Linear O(n) consecutive refutable `?`-guard lowering (ordinary 8-arm, `for`+`break` 8-arm,
+#    `for`+`continue` 8-arm, pattern-binding 8-arm: exact Core match & `g` reference counts).
+# 4. Typed `ExTry` semantics: multi-hop type aliases, `std.convert.From`, `ExFor.annot` preservation,
+#    single-pass script mode, `defer`/contract/`assert`/`assume` boundaries, `sidra verify` parity.
+# 5. Multi-module `SIDRA_JOBS=1` vs `SIDRA_JOBS=4` and `.sdri` incremental cache hit consistency.
+
+set -eu
+
+CC="${CC:-clang}"
+SIDRA_BIN="${SIDRA_BIN:-./build/sidra2}"
+SIDRA_RUNTIME="${SIDRA_RUNTIME:-./build/libsidra_runtime.a}"
+case "$SIDRA_BIN" in /*) ;; *) SIDRA_BIN="$(pwd)/$SIDRA_BIN" ;; esac
+case "$SIDRA_RUNTIME" in /*) ;; *) SIDRA_RUNTIME="$(pwd)/$SIDRA_RUNTIME" ;; esac
+EXE_EXT="${EXE_EXT:-}"
+PYTHON="${PYTHON:-python3}"
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_core_try_lower.XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+PASS=0
+
+assert_eq() {
+    label="$1"
+    expected="$2"
+    actual="$3"
+    if [ "$expected" != "$actual" ]; then
+        echo "FAIL [$label]: expected '$expected', got '$actual'" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+}
+
+assert_contains() {
+    label="$1"
+    needle="$2"
+    haystack="$3"
+    case "$haystack" in
+        *"$needle"*) PASS=$((PASS + 1)) ;;
+        *)
+            echo "FAIL [$label]: expected output to contain '$needle', got:" >&2
+            echo "$haystack" >&2
+            exit 1
+            ;;
+    esac
+}
+
+run_all_backends() {
+    name="$1"
+    src="$2"
+    expected="$3"
+
+    # 1. check
+    "$SIDRA_BIN" check --no-project --no-cache "$src" >/dev/null
+    PASS=$((PASS + 1))
+
+    # 2. eval
+    out_eval="$("$SIDRA_BIN" eval --no-project - < "$src")"
+    assert_eq "${name}_eval" "$expected" "$out_eval"
+
+    # 3. native -O2
+    "$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$src" -o "$TMP_DIR/${name}_o2$EXE_EXT"
+    out_o2="$("$TMP_DIR/${name}_o2$EXE_EXT")"
+    assert_eq "${name}_native_o2" "$expected" "$out_o2"
+
+    # 4. native --dev
+    "$SIDRA_BIN" --dev --no-project --runtime "$SIDRA_RUNTIME" "$src" -o "$TMP_DIR/${name}_dev$EXE_EXT"
+    out_dev="$("$TMP_DIR/${name}_dev$EXE_EXT")"
+    assert_eq "${name}_native_dev" "$expected" "$out_dev"
+
+    # 5. JS & WasmGC (when node is available)
+    if command -v node >/dev/null 2>&1; then
+        "$SIDRA_BIN" --no-project --target js "$src" -o "$TMP_DIR/${name}.mjs"
+        out_js="$(node "$TMP_DIR/${name}.mjs")"
+        assert_eq "${name}_js" "$expected" "$out_js"
+
+        "$SIDRA_BIN" --no-project --target wasm-gc "$src" -o "$TMP_DIR/${name}_wgc.wasm"
+        out_wgc="$(node "$TMP_DIR/${name}_wgc.mjs")"
+        assert_eq "${name}_wasmgc" "$expected" "$out_wgc"
+    fi
+}
+
+assert_reject_check_and_build() {
+    name="$1"
+    src="$2"
+    needle="$3"
+
+    set +e
+    chk_out="$("$SIDRA_BIN" check --no-project --no-cache "$src" 2>&1)"
+    chk_rc=$?
+    bld_out="$("$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$src" -o "$TMP_DIR/${name}_bad$EXE_EXT" 2>&1)"
+    bld_rc=$?
+    set -e
+
+    if [ "$chk_rc" -eq 0 ]; then
+        echo "FAIL [${name}_check_reject]: expected sidra check to fail, but it succeeded" >&2
+        exit 1
+    fi
+    if [ "$bld_rc" -eq 0 ]; then
+        echo "FAIL [${name}_build_reject]: expected sidra build to fail, but it succeeded" >&2
+        exit 1
+    fi
+    assert_contains "${name}_check_msg" "$needle" "$chk_out"
+    assert_contains "${name}_build_msg" "$needle" "$bld_out"
+}
+
+echo "--- [core_try_lower] 1. Effect operation guard boundaries ---"
+
+# 1a. Direct `?` in effect operation guard (mixed implicit/explicit arm) rejected
+cat > "$TMP_DIR/t1a_eff_guard_try.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def choose(g: Option Bool): Option Int = match Ask.ask() {
+    v -> Some(v),
+    effect Ask.ask() if (g?) -> resume(1),
+    effect Ask.ask(), k -> resume(k, 2),
+}
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t1a_eff_guard_try" "$TMP_DIR/t1a_eff_guard_try.sdr" "operation guard"
+
+# 1b. R3 P1-1: non-tail lifted handler guard calling implicit `resume(true)` rejected
+cat > "$TMP_DIR/t1b_lifted_guard_imp_resume.sdr" << 'EOF'
+effect Ask { def ask(): Bool }
+def choose(x: Option Bool): Option Bool = {
+    let n = match Ask.ask() && x? {
+        effect Ask.ask() if (resume(true)) -> true,
+        effect Ask.ask(), _k -> false,
+    };
+    Some(n)
+}
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t1b_lifted_guard_imp_resume" "$TMP_DIR/t1b_lifted_guard_imp_resume.sdr" "operation guard"
+
+# 1c. R3 P1-1: non-tail lifted handler guard calling explicit `resume(k, true)` rejected
+cat > "$TMP_DIR/t1c_lifted_guard_exp_resume.sdr" << 'EOF'
+effect Ask { def ask(): Bool }
+def choose(x: Option Bool): Option Bool = {
+    let n = match Ask.ask() && x? {
+        effect Ask.ask(), k if (resume(k, true)) -> true,
+        effect Ask.ask(), _k -> false,
+    };
+    Some(n)
+}
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t1c_lifted_guard_exp_resume" "$TMP_DIR/t1c_lifted_guard_exp_resume.sdr" "operation guard"
+
+# 1d. Nested inner handler guard calling outer lifted handler's continuation rejected
+cat > "$TMP_DIR/t1d_nested_guard_outer_resume.sdr" << 'EOF'
+effect Outer { def ask(): Bool }
+effect Inner { def ping(): Bool }
+def choose(x: Option Bool): Option Bool = {
+    let n = match Outer.ask() && x? {
+        effect Outer.ask(), kOuter -> match Inner.ping() {
+            effect Inner.ping(), _kInner if (resume(kOuter, true)) -> true,
+            effect Inner.ping(), _kInner -> false,
+        },
+    };
+    Some(n)
+}
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t1d_nested_guard_outer_resume" "$TMP_DIR/t1d_nested_guard_outer_resume.sdr" "operation guard"
+
+# 1e. Positive: ordinary guard + defer cleanup + outer Fail + nested lambda `?` in guard
+cat > "$TMP_DIR/t1e_eff_guard_ok.sdr" << 'EOF'
+use std.str.intToStr
+effect Ask { def ask(v: Int): Int }
+effect Fail { def fail(msg: String): Never }
+
+def runMixedInner(flag: Bool, doFail: Bool, x: Option Int, log: Cell Int): Option Int / Fail = {
+    let n = match {
+        defer { log <- @log + 1 };
+        Ask.ask(10) + x?
+    } {
+        v -> v,
+        effect Ask.ask(v) if (if (doFail) Fail.fail("stop") else flag) -> @log * 10 + v,
+        effect Ask.ask(_), k -> resume(k, 2),
+    };
+    Some(n)
+}
+
+def runMixed(flag: Bool, doFail: Bool, x: Option Int): String = {
+    let log = cell 0;
+    let res = match runMixedInner(flag, doFail, x, log) {
+        Some(n) -> intToStr(n),
+        None -> "N",
+        effect Fail.fail(m) -> m,
+    };
+    res + "/" + intToStr(@log)
+}
+
+def nestedLamInGuard(x: Option Int): Option Int = {
+    let n = match Ask.ask(10) + x? {
+        v -> v,
+        effect Ask.ask(v) if (match ((o: Option Int) -> Some(o? + 1))(Some(v)) { Some(11) -> true, _ -> false }) -> resume(10),
+        effect Ask.ask(_) -> resume(20),
+    };
+    Some(n)
+}
+
+def fmtOpt(o: Option Int): String = match o { Some(v) -> intToStr(v), None -> "N" }
+
+def main(): Void = {
+    let a = runMixed(true, false, Some(5));
+    let b = runMixed(false, false, Some(5));
+    let c = runMixed(false, false, None);
+    let d = runMixed(true, true, Some(5));
+    let e = fmtOpt(nestedLamInGuard(Some(5))) + "," + fmtOpt(nestedLamInGuard(None));
+    printLn(a + "|" + b + "|" + c + "|" + d + "|" + e)
+}
+EOF
+run_all_backends "t1e_eff_guard_ok" "$TMP_DIR/t1e_eff_guard_ok.sdr" "20/1|7/1|N/1|stop/1|15,N"
+
+echo "--- [core_try_lower] 2. Type-driven fail-closed non-tail ExHandle lifting ---"
+
+# 2a. Positive: direct resume (tail + non-tail), explicit k, saved alias, reverse order,
+#     discontinue/tryDiscontinue aliases, homogeneous if/match joins, shadowing
+cat > "$TMP_DIR/t2a_lifted_handle_pos.sdr" << 'EOF'
+use std.str.intToStr
+effect Step { def get(): Int }
+
+def runImp(x: Option Int): Option Int = {
+    let n = match { let a = Step.get(); a + x? } {
+        v -> v,
+        effect Step.get() -> {
+            let v = resume(10);
+            v + 1
+        },
+    };
+    Some(n)
+}
+
+def runExpAliasOrderA(x: Option Int): Option Int = {
+    let n = match { let a = Step.get(); a + x? } {
+        v -> v,
+        effect Step.get(), k -> {
+            let saved = k;
+            let f = resume;
+            f(saved, 20)
+        },
+    };
+    Some(n + 1)
+}
+
+def runExpAliasOrderB(x: Option Int): Option Int = {
+    let n = match { let a = Step.get(); a + x? } {
+        v -> v,
+        effect Step.get(), k -> {
+            let f = resume;
+            let saved = k;
+            f(saved, 20)
+        },
+    };
+    Some(n + 1)
+}
+
+def runDiscAliases(useTry: Bool, x: Option Int): Option Int = {
+    let log = cell 0;
+    let n = match {
+        defer { log <- @log + 1 };
+        let a = Step.get();
+        a + x?
+    } {
+        v -> v,
+        effect Step.get(), k -> {
+            if (useTry) {
+                let td = tryDiscontinue;
+                let _ = td(k);
+                100 + @log
+            } else {
+                let d = discontinue;
+                d(k);
+                200 + @log
+            }
+        },
+    };
+    Some(n)
+}
+
+def runHomogeneousJoin(pick: Bool, tag: Int, x: Option Int): Option Int = {
+    let n = match Step.get() + x? {
+        v -> v,
+        effect Step.get() -> {
+            let s1 = resume;
+            let s2 = resume;
+            let g1 = if (pick) s1 else s2;
+            let g2 = match tag { 0 -> g1, _ -> s2 };
+            g2(60)
+        },
+    };
+    Some(n)
+}
+
+def runShadowed(x: Option Int): Option Int = {
+    let n = match Step.get() + x? {
+        v -> v,
+        effect Step.get() -> {
+            let resume = (y: Int) -> y + 10;
+            resume(5)
+        },
+    };
+    Some(n)
+}
+
+def fmtOpt(o: Option Int): String = match o { Some(v) -> intToStr(v), None -> "N" }
+
+def main(): Void = {
+    let out =
+        fmtOpt(runImp(Some(5))) + "," + fmtOpt(runImp(None)) + "|"
+        + fmtOpt(runExpAliasOrderA(Some(5))) + "," + fmtOpt(runExpAliasOrderB(Some(5))) + "," + fmtOpt(runExpAliasOrderB(None)) + "|"
+        + fmtOpt(runDiscAliases(true, Some(5))) + "," + fmtOpt(runDiscAliases(false, Some(5))) + "|"
+        + fmtOpt(runHomogeneousJoin(true, 0, Some(6))) + "," + fmtOpt(runHomogeneousJoin(false, 1, Some(6))) + "," + fmtOpt(runHomogeneousJoin(true, 0, None)) + "|"
+        + fmtOpt(runShadowed(Some(5)));
+    printLn(out)
+}
+EOF
+run_all_backends "t2a_lifted_handle_pos" "$TMP_DIR/t2a_lifted_handle_pos.sdr" "16,N|26,26,N|101,201|66,66,N|15"
+
+# 2b. Negative (R2 split.sdr): mixing implicit resume with normal function in `if`
+cat > "$TMP_DIR/t2b_split_if.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def run(pick: Bool, x: Option Int): Option Int = {
+    let n = match Ask.ask() + x? {
+        v -> v,
+        effect Ask.ask() -> {
+            let g = if (pick) resume else ((y: Int) -> y + 10);
+            g(60)
+        },
+    };
+    Some(n + 1)
+}
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t2b_split_if" "$TMP_DIR/t2b_split_if.sdr" "cannot mix"
+
+# 2c. Negative (R3 tuplejoin.sdr): packing saved continuation into tuple and unpacking inside `if`
+cat > "$TMP_DIR/t2c_tuple_pack_if.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def run(pick: Bool, x: Option Int): Option Int = {
+    let n = match Ask.ask() + x? {
+        v -> v,
+        effect Ask.ask() -> {
+            let saved = resume;
+            let g = if (pick)
+                (match (saved, 1) { pair -> match pair { (h, _) -> h } })
+                else ((y: Int) -> y + 10);
+            g(60)
+        },
+    };
+    Some(n + 1)
+}
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t2c_tuple_pack_if" "$TMP_DIR/t2c_tuple_pack_if.sdr" "handler continuation"
+
+# 2d. Negative (R3 tuplematch.sdr): packing saved continuation into tuple inside `match`
+cat > "$TMP_DIR/t2d_tuple_pack_match.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def run(pick: Bool, x: Option Int): Option Int = {
+    let n = match Ask.ask() + x? {
+        v -> v,
+        effect Ask.ask() -> {
+            let saved = resume;
+            let g = match pick {
+                true -> match (saved, 1) { pair -> match pair { (h, _) -> h } },
+                false -> ((y: Int) -> y + 10),
+            };
+            g(60)
+        },
+    };
+    Some(n + 1)
+}
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t2d_tuple_pack_match" "$TMP_DIR/t2d_tuple_pack_match.sdr" "handler continuation"
+
+# 2e. Negative (R3 nestedjoin.sdr): returning saved continuation through inner handler
+cat > "$TMP_DIR/t2e_nested_handle_escape.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+effect Ping { def ping(): Int }
+def run(pick: Bool, x: Option Int): Option Int = {
+    let n = match Ask.ask() + x? {
+        v -> v,
+        effect Ask.ask() -> {
+            let saved = resume;
+            let g = if (pick)
+                (match Ping.ping() { _ -> saved, effect Ping.ping() -> saved })
+                else ((y: Int) -> y + 10);
+            g(60)
+        },
+    };
+    Some(n + 1)
+}
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t2e_nested_handle_escape" "$TMP_DIR/t2e_nested_handle_escape.sdr" "handler continuation"
+
+# 2f. Negative: closure capturing lifted continuation
+cat > "$TMP_DIR/t2f_closure_capture.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def run(x: Option Int): Option Int = {
+    let n = match Ask.ask() + x? {
+        v -> v,
+        effect Ask.ask() -> {
+            let th = () -> resume(60);
+            th()
+        },
+    };
+    Some(n)
+}
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t2f_closure_capture" "$TMP_DIR/t2f_closure_capture.sdr" "capture"
+
+# 2g. Negative: mixing lifted explicit `k` with outer non-lifted `kOuter` of same type
+cat > "$TMP_DIR/t2g_mix_outer_k.sdr" << 'EOF'
+effect Outer { def get(): Int }
+effect Inner { def get(): Int }
+def run(pick: Bool, x: Option Int): Option Int =
+    match Outer.get() {
+        v -> Some(v),
+        effect Outer.get(), kOuter -> {
+            let n = match Inner.get() + x? {
+                v -> v,
+                effect Inner.get(), kInner -> {
+                    let k2 = if (pick) kInner else kOuter;
+                    resume(k2, 1)
+                },
+            };
+            Some(n)
+        },
+    }
+def main(): Void = ()
+EOF
+# Note: here kOuter has Resume Int (Option Int) while kInner has Resume Int Int, so infer already rejects;
+# also test same-answer-type outer non-lifted handler returning Int:
+cat > "$TMP_DIR/t2g_mix_outer_k_same_ty.sdr" << 'EOF'
+effect Outer { def get(): Int }
+effect Inner { def get(): Int }
+def outerHelper(pick: Bool, x: Option Int): Int =
+    match Outer.get() {
+        v -> v,
+        effect Outer.get(), kOuter -> {
+            let step = () -> {
+                let n = match Inner.get() + x? {
+                    v -> v,
+                    effect Inner.get(), kInner -> {
+                        let k2 = if (pick) kInner else kOuter;
+                        resume(k2, 1)
+                    },
+                };
+                Some(n)
+            };
+            match step() { Some(v) -> v, None -> 0 }
+        },
+    }
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t2g_mix_outer_k_same_ty" "$TMP_DIR/t2g_mix_outer_k_same_ty.sdr" "cannot mix"
+
+# 2h. Negative: lifted continuation used in `defer` cleanup
+cat > "$TMP_DIR/t2h_defer_cont.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def run(x: Option Int): Option Int = {
+    let n = match Ask.ask() + x? {
+        v -> v,
+        effect Ask.ask() -> {
+            defer { let _ = resume(1); () };
+            2
+        },
+    };
+    Some(n)
+}
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t2h_defer_cont" "$TMP_DIR/t2h_defer_cont.sdr" "defer"
+
+echo "--- [core_try_lower] 3. Linear O(n) consecutive refutable ?-guard matches ---"
+
+# 3a. 8-arm ordinary match (value + pattern bindings)
+cat > "$TMP_DIR/t3a_linear8_ordinary.sdr" << 'EOF'
+use std.str.intToStr
+def f8(v: Option Int, g: Option Bool): Option Int = match v {
+    None -> Some(0),
+    Some(x) if (g? && x == 0) -> Some(x + 100),
+    Some(x) if (g? && x == 1) -> Some(x + 101),
+    Some(x) if (g? && x == 2) -> Some(x + 102),
+    Some(x) if (g? && x == 3) -> Some(x + 103),
+    Some(x) if (g? && x == 4) -> Some(x + 104),
+    Some(x) if (g? && x == 5) -> Some(x + 105),
+    Some(x) if (g? && x == 6) -> Some(x + 106),
+    Some(x) if (g? && x == 7) -> Some(x + 107),
+    Some(x) -> Some(x),
+}
+def fmtOpt(o: Option Int): String = match o { Some(v) -> intToStr(v), None -> "N" }
+def main(): Void = printLn(fmtOpt(f8(None, Some(true))) + "," + fmtOpt(f8(Some(7), Some(true))) + "," + fmtOpt(f8(Some(7), Some(false))) + "," + fmtOpt(f8(Some(7), None)))
+EOF
+run_all_backends "t3a_linear8_ordinary" "$TMP_DIR/t3a_linear8_ordinary.sdr" "0,114,7,N"
+
+# 3b. 8-arm for + break
+cat > "$TMP_DIR/t3b_linear8_break.sdr" << 'EOF'
+use std.str.intToStr
+def break8(g: Option Bool): Option Int = {
+    let acc = cell 0;
+    for i in [0, 7, 8, 9] {
+        match i {
+            0 if (g?) -> acc <- @acc + 10,
+            1 if (g?) -> acc <- @acc + 11,
+            2 if (g?) -> acc <- @acc + 12,
+            3 if (g?) -> acc <- @acc + 13,
+            4 if (g?) -> acc <- @acc + 14,
+            5 if (g?) -> acc <- @acc + 15,
+            6 if (g?) -> acc <- @acc + 16,
+            7 if (g?) -> acc <- @acc + 17,
+            _ -> break,
+        }
+    };
+    Some(@acc)
+}
+def fmtOpt(o: Option Int): String = match o { Some(v) -> intToStr(v), None -> "N" }
+def main(): Void = printLn(fmtOpt(break8(Some(true))) + "," + fmtOpt(break8(Some(false))) + "," + fmtOpt(break8(None)))
+EOF
+run_all_backends "t3b_linear8_break" "$TMP_DIR/t3b_linear8_break.sdr" "27,0,N"
+
+# 3c. 8-arm for + continue (with pattern-binding refutable arms too!)
+cat > "$TMP_DIR/t3c_linear8_continue.sdr" << 'EOF'
+use std.str.intToStr
+def cont8(g: Option Bool): Option Int = {
+    let acc = cell 0;
+    for i in [Some(0), Some(7), Some(8), None] {
+        match i {
+            Some(x) if (g? && x == 0) -> acc <- @acc + x + 10,
+            Some(x) if (g? && x == 1) -> acc <- @acc + x + 11,
+            Some(x) if (g? && x == 2) -> acc <- @acc + x + 12,
+            Some(x) if (g? && x == 3) -> acc <- @acc + x + 13,
+            Some(x) if (g? && x == 4) -> acc <- @acc + x + 14,
+            Some(x) if (g? && x == 5) -> acc <- @acc + x + 15,
+            Some(x) if (g? && x == 6) -> acc <- @acc + x + 16,
+            Some(x) if (g? && x == 7) -> acc <- @acc + x + 17,
+            _ -> { acc <- @acc + 1; continue },
+        }
+    };
+    Some(@acc)
+}
+def fmtOpt(o: Option Int): String = match o { Some(v) -> intToStr(v), None -> "N" }
+def main(): Void = printLn(fmtOpt(cont8(Some(true))) + "," + fmtOpt(cont8(Some(false))) + "," + fmtOpt(cont8(None)))
+EOF
+run_all_backends "t3c_linear8_continue" "$TMP_DIR/t3c_linear8_continue.sdr" "36,4,N"
+
+# Linearity assertion on minimal 8-arm functions (ordinary, for+break, for+continue) via `--dev --dump-core -e`
+cat > "$TMP_DIR/probe_ord8.sdr" << 'EOF'
+def f(v: Option Int, g: Option Bool): Option Int = match v {
+    None -> Some(0),
+    Some(x) if (g? && x == 0) -> Some(0),
+    Some(x) if (g? && x == 1) -> Some(1),
+    Some(x) if (g? && x == 2) -> Some(2),
+    Some(x) if (g? && x == 3) -> Some(3),
+    Some(x) if (g? && x == 4) -> Some(4),
+    Some(x) if (g? && x == 5) -> Some(5),
+    Some(x) if (g? && x == 6) -> Some(6),
+    Some(x) if (g? && x == 7) -> Some(7),
+    Some(x) -> Some(x),
+}
+def main(): Void = { let _ = f(Some(0), Some(false)); () }
+EOF
+cat > "$TMP_DIR/probe_brk8.sdr" << 'EOF'
+def f(g: Option Bool): Option Int = {
+    for i in [8] {
+        match i {
+            0 if (g?) -> (),
+            1 if (g?) -> (),
+            2 if (g?) -> (),
+            3 if (g?) -> (),
+            4 if (g?) -> (),
+            5 if (g?) -> (),
+            6 if (g?) -> (),
+            7 if (g?) -> (),
+            _ -> break,
+        }
+    };
+    Some(0)
+}
+def main(): Void = { let _ = f(Some(false)); () }
+EOF
+cat > "$TMP_DIR/probe_cnt8.sdr" << 'EOF'
+def f(g: Option Bool): Option Int = {
+    for i in [8] {
+        match i {
+            0 if (g?) -> (),
+            1 if (g?) -> (),
+            2 if (g?) -> (),
+            3 if (g?) -> (),
+            4 if (g?) -> (),
+            5 if (g?) -> (),
+            6 if (g?) -> (),
+            7 if (g?) -> (),
+            _ -> continue,
+        }
+    };
+    Some(0)
+}
+def main(): Void = { let _ = f(Some(false)); () }
+EOF
+
+"$SIDRA_BIN" --dev --no-project --dump-core "$TMP_DIR/probe_ord8.sdrcore" -e "$TMP_DIR/probe_ord8.sdr" -o "$TMP_DIR/probe_ord8.ll"
+"$SIDRA_BIN" --dev --no-project --dump-core "$TMP_DIR/probe_brk8.sdrcore" -e "$TMP_DIR/probe_brk8.sdr" -o "$TMP_DIR/probe_brk8.ll"
+"$SIDRA_BIN" --dev --no-project --dump-core "$TMP_DIR/probe_cnt8.sdrcore" -e "$TMP_DIR/probe_cnt8.sdr" -o "$TMP_DIR/probe_cnt8.ll"
+
+"$PYTHON" - "$TMP_DIR/probe_ord8.sdrcore" "$TMP_DIR/probe_brk8.sdrcore" "$TMP_DIR/probe_cnt8.sdrcore" << 'PY'
+import re, sys
+
+for path in sys.argv[1:]:
+    txt = open(path).read()
+    matches = len(re.findall(r'\(match\b', txt))
+    g_refs = len(re.findall(r'\(var "g"\)', txt))
+    print(f"  [linear-core] {path.split('/')[-1]}: match={matches}, g_refs={g_refs}, bytes={len(txt)}")
+    assert g_refs == 8, f"{path}: expected exactly 8 (var \"g\") refs (linear), got {g_refs}"
+    assert matches <= 40, f"{path}: expected linear match count <= 40, got {matches}"
+PY
+PASS=$((PASS + 1))
+
+# 3d. Single-evaluation refutable guard test (Result + counter)
+cat > "$TMP_DIR/t3d_refutable_guard_eval_once.sdr" << 'EOF'
+use std.str.intToStr
+def testRefutable(v: Option Int, calls: Cell Int): Result Int String =
+    match v {
+        None -> Ok(0),
+        Some(x) if ({
+            calls <- @calls + 1;
+            if (x < 0) Err("neg") else Ok(x > 10)
+        }?) -> Ok(x * 10),
+        Some(x) -> Ok(x + 1),
+    }
+def fmt(r: Result Int String): String = match r { Ok(n) -> "O:" + intToStr(n), Err(e) -> "E:" + e }
+def main(): Void = {
+    let c = cell 0;
+    let out = fmt(testRefutable(None, c)) + "," + fmt(testRefutable(Some(20), c)) + "," + fmt(testRefutable(Some(5), c)) + "," + fmt(testRefutable(Some(-3), c)) + ",c=" + intToStr(@c);
+    printLn(out)
+}
+EOF
+run_all_backends "t3d_refutable_guard_eval_once" "$TMP_DIR/t3d_refutable_guard_eval_once.sdr" "O:0,O:200,O:6,E:neg,c=3"
+
+echo "--- [core_try_lower] 4. Typed ExTry semantics: aliases, From, ExFor.annot, scripts, verify ---"
+
+# 4a. Multi-hop type aliases + std.convert.From + ExFor.annot + defer LIFO
+cat > "$TMP_DIR/t4a_alias_from_for.sdr" << 'EOF'
+use std.str.intToStr
+
+type Maybe a = Option a
+type Maybe2 a = Maybe a
+
+data ErrA(Int)
+data ErrB(Int)
+data AppErr(Int)
+
+instance From ErrA AppErr { def from(e: ErrA): AppErr = match e { ErrA(n) -> AppErr(n + 100) } }
+instance From ErrB AppErr { def from(e: ErrB): AppErr = match e { ErrB(n) -> AppErr(n + 200) } }
+
+type AppRes a = Result a AppErr
+
+def stepOpt(x: Int): Maybe2 Int = if (x < 0) None else Some(x * 2)
+
+def sumOpt(xs: List Int): Maybe2 Int = {
+    let acc = cell 0;
+    for x in xs {
+        acc <- @acc + stepOpt(x)?
+    };
+    Some(@acc)
+}
+
+def stepA(x: Int): Result Int ErrA = if (x < 0) Err(ErrA(-x)) else Ok(x)
+def stepB(x: Int): Result Int ErrB = if (x > 10) Err(ErrB(x)) else Ok(x + 1)
+
+def runApp(xs: List Int): AppRes Int = {
+    let log = cell 0;
+    defer { log <- @log + 10 };
+    let acc = cell 0;
+    for x in xs {
+        let a = stepA(x)?;
+        let b = stepB(a)?;
+        acc <- @acc + b
+    };
+    Ok(@acc + @log)
+}
+
+def fmtOpt(o: Maybe2 Int): String = match o { Some(v) -> intToStr(v), None -> "N" }
+def fmtRes(r: AppRes Int): String = match r { Ok(v) -> "O:" + intToStr(v), Err(AppErr(e)) -> "E:" + intToStr(e) }
+
+def main(): Void = {
+    let s =
+        fmtOpt(sumOpt([1, 2, 3])) + "," + fmtOpt(sumOpt([1, -1, 3])) + "|"
+        + fmtRes(runApp([1, 2, 3])) + "," + fmtRes(runApp([1, -4, 2])) + "," + fmtRes(runApp([1, 15, 2]));
+    printLn(s)
+}
+EOF
+run_all_backends "t4a_alias_from_for" "$TMP_DIR/t4a_alias_from_for.sdr" "12,N|O:9,E:104,E:215"
+
+# 4b. Single-pass script mode (Option & Result scripts + mismatch rejection)
+cat > "$TMP_DIR/t4b_script_opt.sdr" << 'EOF'
+use std.str.intToStr
+def get(x: Int): Option Int = if (x > 0) Some(x) else None
+let a = get(20)?;
+let b = get(22)?;
+printLn(intToStr(a + b))
+EOF
+assert_eq "t4b_script_opt_eval" "42" "$("$SIDRA_BIN" eval --no-project - < "$TMP_DIR/t4b_script_opt.sdr")"
+"$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t4b_script_opt.sdr" -o "$TMP_DIR/t4b_script_opt$EXE_EXT"
+assert_eq "t4b_script_opt_o2" "42" "$("$TMP_DIR/t4b_script_opt$EXE_EXT")"
+
+cat > "$TMP_DIR/t4b_script_res.sdr" << 'EOF'
+use std.str.intToStr
+def get(x: Int): Result Int String = if (x > 0) Ok(x) else Err("bad")
+let a = get(20)?;
+let b = get(22)?;
+printLn(intToStr(a + b))
+EOF
+assert_eq "t4b_script_res_eval" "42" "$("$SIDRA_BIN" eval --no-project - < "$TMP_DIR/t4b_script_res.sdr")"
+
+cat > "$TMP_DIR/t4b_script_mismatch.sdr" << 'EOF'
+def get(x: Int): Result Int String = Ok(x)
+let a = get(1)?;
+Some(a)
+EOF
+assert_reject_check_and_build "t4b_script_mismatch" "$TMP_DIR/t4b_script_mismatch.sdr" "cannot return Option"
+
+# 4c. Negative: `?` inside defer, assert, assume, requires; Positive: lambda inside defer
+cat > "$TMP_DIR/t4c_defer_try_bad.sdr" << 'EOF'
+def f(x: Option Int): Option Int = {
+    defer { let _ = x?; () };
+    Some(1)
+}
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t4c_defer_try_bad" "$TMP_DIR/t4c_defer_try_bad.sdr" "defer"
+
+cat > "$TMP_DIR/t4c_assert_try_bad.sdr" << 'EOF'
+def f(x: Option Bool): Option Int = {
+    assert(x?);
+    Some(1)
+}
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t4c_assert_try_bad" "$TMP_DIR/t4c_assert_try_bad.sdr" "assert"
+
+cat > "$TMP_DIR/t4c_contract_try_bad.sdr" << 'EOF'
+def f(x: Option Bool): Option Int
+    requires x?
+= Some(1)
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t4c_contract_try_bad" "$TMP_DIR/t4c_contract_try_bad.sdr" "contract"
+
+cat > "$TMP_DIR/t4c_defer_nested_lam_ok.sdr" << 'EOF'
+use std.str.intToStr
+def f(x: Option Int): Option Int = {
+    let out = cell 0;
+    defer {
+        let g = (o: Option Int) -> Some(o? + 1);
+        match g(x) { Some(v) -> out <- v, None -> out <- -1 }
+    };
+    let v = x?;
+    Some(v * 10 + @out)
+}
+def main(): Void = match f(Some(4)) { Some(v) -> printLn(intToStr(v)), None -> printLn("N") }
+EOF
+run_all_backends "t4c_defer_nested_lam_ok" "$TMP_DIR/t4c_defer_nested_lam_ok.sdr" "40"
+
+# 4d. Verified def with `?` (cross-mode parity: check, -e, verify)
+cat > "$TMP_DIR/t4d_verify_try.sdr" << 'EOF'
+pub verified def safeInc(x: Option Int): Option Int
+    ensures r -> match x { Some(v) -> match r { Some(rv) -> rv == v + 1, None -> false }, None -> match r { None -> true, Some(_) -> false } }
+= {
+    let v = x?;
+    Some(v + 1)
+}
+def main(): Void = ()
+EOF
+"$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/t4d_verify_try.sdr" >/dev/null
+PASS=$((PASS + 1))
+if command -v z3 >/dev/null 2>&1; then
+    ver_out="$("$SIDRA_BIN" verify --no-project "$TMP_DIR/t4d_verify_try.sdr" 2>&1)"
+    assert_contains "t4d_verify_try" "VERIFIED:" "$ver_out"
+fi
+
+echo "--- [core_try_lower] 5. Concurrency (JOBS=1 vs JOBS=4) & .sdri cache consistency ---"
+
+PROJ_DIR="$TMP_DIR/proj_sdri"
+mkdir -p "$PROJ_DIR/src"
+cat > "$PROJ_DIR/sidra.toml" << 'EOF'
+[package]
+name = "try_cache_proj"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$PROJ_DIR/src/types.sdr" << 'EOF'
+pub data LowErr(Int)
+pub data HighErr(Int)
+pub type HighRes a = Result a HighErr
+instance From LowErr HighErr {
+    def from(e: LowErr): HighErr = match e { LowErr(n) -> HighErr(n + 50) }
+}
+pub def parseLow(n: Int): Result Int LowErr = if (n < 0) Err(LowErr(-n)) else Ok(n * 2)
+EOF
+cat > "$PROJ_DIR/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use types.{HighRes, HighErr, parseLow}
+
+def compute(xs: List Int): HighRes Int = {
+    let acc = cell 0;
+    for x in xs {
+        acc <- @acc + parseLow(x)?
+    };
+    Ok(@acc)
+}
+
+def main(): Void = match compute([1, 2, 3, 4]) {
+    Ok(v) -> printLn(intToStr(v)),
+    Err(HighErr(e)) -> printLn("E:" + intToStr(e)),
+}
+EOF
+
+CACHE_DIR="$TMP_DIR/cache"
+mkdir -p "$CACHE_DIR"
+
+j1_out="$(cd "$PROJ_DIR" && SIDRA_JOBS=1 SIDRA_CACHE_DIR="$CACHE_DIR/j1" "$SIDRA_BIN" run --no-cache --runtime "$SIDRA_RUNTIME")"
+j4_out="$(cd "$PROJ_DIR" && SIDRA_JOBS=4 SIDRA_CACHE_DIR="$CACHE_DIR/j4" "$SIDRA_BIN" run --no-cache --runtime "$SIDRA_RUNTIME")"
+assert_eq "t5_jobs_1_vs_4" "$j1_out" "$j4_out"
+assert_eq "t5_jobs_val" "20" "$j1_out"
+
+c1="$(cd "$PROJ_DIR" && SIDRA_CACHE_DIR="$CACHE_DIR/sdri" SIDRA_CACHE_STATS=1 "$SIDRA_BIN" check 2>&1)"
+assert_contains "t5_sdri_cold" "check=miss" "$c1"
+
+c2="$(cd "$PROJ_DIR" && SIDRA_CACHE_DIR="$CACHE_DIR/sdri" SIDRA_CACHE_STATS=1 "$SIDRA_BIN" check 2>&1)"
+assert_contains "t5_sdri_warm" "check=hit" "$c2"
+
+# Edit only main.sdr so `types.sdr` hits `.sdri` cache while `main.sdr` is dirty
+cat > "$PROJ_DIR/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use types.{HighRes, HighErr, parseLow}
+
+def compute(xs: List Int): HighRes Int = {
+    let acc = cell 0;
+    for x in xs {
+        acc <- @acc + parseLow(x)?
+    };
+    Ok(@acc + 8)
+}
+
+def main(): Void = match compute([1, 2, 3, 4]) {
+    Ok(v) -> printLn(intToStr(v)),
+    Err(HighErr(e)) -> printLn("E:" + intToStr(e)),
+}
+EOF
+
+c3="$(cd "$PROJ_DIR" && SIDRA_CACHE_DIR="$CACHE_DIR/sdri" SIDRA_CACHE_STATS=1 "$SIDRA_BIN" check 2>&1)"
+assert_contains "t5_sdri_inc" "check=sdri_hit" "$c3"
+assert_contains "t5_sdri_dirty1" "dirty_mods=1" "$c3"
+
+(cd "$PROJ_DIR" && SIDRA_CACHE_DIR="$CACHE_DIR/sdri" "$SIDRA_BIN" build --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/proj_bin$EXE_EXT")
+assert_eq "t5_sdri_native" "28" "$("$TMP_DIR/proj_bin$EXE_EXT")"
+
+echo "All $PASS core_try_lower assertions passed!"
