@@ -420,6 +420,60 @@ def main(): Void = ()
 EOF
 expect_check_err "neg_keff_missing_star_premise" "$TMP_DIR/neg_keff_missing_star_premise.sdr" "No instance of 'KTag'"
 
+# Wrapper around record with implicit mode param (callback field) or explicit KCap/KEff param
+# must still derive `Eq a` cleanly in both declaration orders and under SIDRA_JOBS=1/4
+cat > "$TMP_DIR/mode_wrap_fwd.sdr" << 'EOF'
+instance Eq (Int ->[m] Int) { def (==)(_, _) = true }
+instance Eq (String -> Int / e) { def (==)(_, _) = true }
+data Inner a { v: a, cb: Option (Int -> Int) } : Eq
+data Outer a { box: Inner a } : Eq
+data CapInner m a { cv: a, ccb: Option (Int ->[m] Int) } : Eq
+data CapOuter m a { cbox: CapInner m a } : Eq
+data EffInner e a { ev: a, ecb: Option (String -> Int / e) } : Eq
+data EffOuter e a { ebox: EffInner e a } : Eq
+def main(): Void = {
+    let x: Outer Int = Outer { box: Inner { v: 1, cb: None } };
+    let y: Outer Int = Outer { box: Inner { v: 2, cb: None } };
+    let cf: Int ->[Send] Int = (n) -> n;
+    let cx = CapOuter { cbox: CapInner { cv: 3, ccb: Some(cf) } };
+    let cy = CapOuter { cbox: CapInner { cv: 4, ccb: Some(cf) } };
+    let ef: String -> Int / {} = (_) -> 1;
+    let ex = EffOuter { ebox: EffInner { ev: 5, ecb: Some(ef) } };
+    let ey = EffOuter { ebox: EffInner { ev: 6, ecb: Some(ef) } };
+    let ok = (x == x) && !(x == y) && (cx == cx) && !(cx == cy) && (ex == ex) && !(ex == ey);
+    printLn(if (ok) "wrap_ok" else "wrap_bad")
+}
+EOF
+SIDRA_JOBS=1 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/mode_wrap_fwd_j1$EXE_EXT" "$TMP_DIR/mode_wrap_fwd.sdr"
+assert_eq "ml_cleanup_mode_wrap_fwd_j1" "wrap_ok" "$("$TMP_DIR/mode_wrap_fwd_j1$EXE_EXT")"
+SIDRA_JOBS=4 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/mode_wrap_fwd_j4$EXE_EXT" "$TMP_DIR/mode_wrap_fwd.sdr"
+assert_eq "ml_cleanup_mode_wrap_fwd_j4" "wrap_ok" "$("$TMP_DIR/mode_wrap_fwd_j4$EXE_EXT")"
+
+cat > "$TMP_DIR/mode_wrap_rev.sdr" << 'EOF'
+instance Eq (Int ->[m] Int) { def (==)(_, _) = true }
+data Outer a { box: Inner a } : Eq
+data Inner a { v: a, cb: Option (Int -> Int) } : Eq
+def main(): Void = {
+    let x: Outer Int = Outer { box: Inner { v: 1, cb: None } };
+    let y: Outer Int = Outer { box: Inner { v: 2, cb: None } };
+    printLn(if (x == x && !(x == y)) "wrap_rev_ok" else "wrap_rev_bad")
+}
+EOF
+SIDRA_JOBS=1 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/mode_wrap_rev_j1$EXE_EXT" "$TMP_DIR/mode_wrap_rev.sdr"
+assert_eq "ml_cleanup_mode_wrap_rev_j1" "wrap_rev_ok" "$("$TMP_DIR/mode_wrap_rev_j1$EXE_EXT")"
+SIDRA_JOBS=4 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/mode_wrap_rev_j4$EXE_EXT" "$TMP_DIR/mode_wrap_rev.sdr"
+assert_eq "ml_cleanup_mode_wrap_rev_j4" "wrap_rev_ok" "$("$TMP_DIR/mode_wrap_rev_j4$EXE_EXT")"
+
+cat > "$TMP_DIR/neg_mode_wrap_noeq.sdr" << 'EOF'
+data NoEq { NoEq }
+instance Eq (Int ->[m] Int) { def (==)(_, _) = true }
+data Inner a { v: a, cb: Option (Int -> Int) } : Eq
+data Outer a { box: Inner a } : Eq
+def bad(x: Outer NoEq, y: Outer NoEq): Bool = x == y
+def main(): Void = ()
+EOF
+expect_check_err "neg_mode_wrap_noeq" "$TMP_DIR/neg_mode_wrap_noeq.sdr" "No instance of 'Eq'"
+
 # Cross-mode consistency with LLVM IR emit (`-e`)
 (cd "$TMP_DIR/derive_pkg" && SIDRA_JOBS=1 "$ABS_SIDRA" build --no-cache -e -o "$TMP_DIR/derive_j1.ll")
 (cd "$TMP_DIR/derive_pkg" && SIDRA_JOBS=4 "$ABS_SIDRA" build -e -o "$TMP_DIR/derive_j4.ll")
