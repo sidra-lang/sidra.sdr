@@ -43,6 +43,7 @@ use core.ir.{
 }
 use core.walk.{
     mkCoreCellNew, mkCoreCellGet, mkCoreCellSet, mkCoreNot, mkCoreBin,
+    mkCoreBoolLit, mkCoreIntLit, mkCoreDirCall, mkCoreIf, mkCoreLet,
     renamePatVars, substFreeVars
 }
 use core.effects.arm.{ArmClass, AcL1, AcL2, AcL3OneShot, AcL3Multi, classifyAndRewriteEffectArm, opArmsNeedMultiShot, findEscapingLoopCtrl, buildL3OpHandlerForm}
@@ -233,28 +234,105 @@ def composeCaptureRenames(
     listAppend(capRenameMap, updatedSaved)
 }
 
+def withSavedScope(ctx: KCtx, f: () -> a): a = {
+    let savedEnv = @ctx.kLocalEnv;
+    let savedDirect = @ctx.kLocalDirect;
+    let savedPoly = @ctx.kPolyLifted;
+    let savedRenames = @ctx.kLocalRenames;
+    let res = f();
+    ctx.kLocalEnv <- savedEnv;
+    ctx.kLocalDirect <- savedDirect;
+    ctx.kPolyLifted <- savedPoly;
+    ctx.kLocalRenames <- savedRenames;
+    res
+}
+
+def withExtendedLocals(ctx: KCtx, binds: List (String, Scheme), f: () -> a): a =
+    withSavedScope(ctx, () -> {
+        let bindNames = listMap(binds, (pb: (String, Scheme)) -> { let (bn, _) = pb; bn });
+        ctx.kLocalEnv <- listAppend(binds, @ctx.kLocalEnv);
+        ctx.kLocalDirect <- listAppend(listMap(bindNames, bn -> (bn, "")), @ctx.kLocalDirect);
+        ctx.kPolyLifted <- shadowPolyNames(@ctx.kPolyLifted, bindNames);
+        ctx.kLocalRenames <- shadowStrPairs(@ctx.kLocalRenames, bindNames);
+        f()
+    })
+
+def setKCtxErrOnce(ctx: KCtx, msg: String): Void = match @ctx.kErr {
+    None -> ctx.kErr <- Some(msg),
+    Some(_) -> (),
+}
+
+def lowerUnloweredErr(ctx: KCtx, form: Form, what: String, e: Form): TaggedTerm = {
+    setKCtxErrOnce(ctx, formatSpanDiag("internal", form.pos, "internal error: unlowered '" + what + "' reached Core lowering"));
+    transformForm(ctx, e)
+}
+
+def splitLoopContract(b: Form): (Bool, List (Span, Form), List (Span, Form), Form) = match b.node {
+    ExLoopContract(is, ds, ib) -> (true, is, ds, ib),
+    _ -> (false, Nil, Nil, b),
+}
+
+def evalNamedFieldsWithLets(
+    ctx: KCtx,
+    namedFields: List (String, Form),
+    tmpPrefix: String,
+    bindingsRev: Cell (List (VarDecl, TaggedTerm)),
+    revOut: Bool
+): List (String, TaggedTerm) = {
+    let fieldTerms = cell Nil;
+    forEach(namedFields, entry -> {
+        let (fnm, ff) = entry;
+        let tt = transformForm(ctx, ff);
+        if (isAtomicStructFieldTerm(tt)) {
+            fieldTerms <- Cons((fnm, tt), @fieldTerms)
+        } else {
+            let tmpName = tmpPrefix + intToStr(kUnique(ctx));
+            let tmpVd = VarDecl { vname: tmpName, vscm: tt.tscm };
+            let tmpVar = TaggedTerm { tspan: tt.tspan, tscm: tt.tscm, tnode: TmVar(tmpName) };
+            bindingsRev <- Cons((tmpVd, tt), @bindingsRev);
+            fieldTerms <- Cons((fnm, tmpVar), @fieldTerms)
+        }
+    });
+    if (revOut) listRev(@fieldTerms) else @fieldTerms
+}
+
+def wrapBindingsRev(sp: Span, tform: Scheme, bindingsRev: List (VarDecl, TaggedTerm), inner: TaggedTerm): TaggedTerm =
+    foldl(bindingsRev, inner, (acc, entry) -> {
+        let (bvd, bval) = entry;
+        TaggedTerm { tspan: sp, tscm: tform, tnode: TmLet(bvd, bval, acc) }
+    })
+
+def liftLambdaClosure(
+    ctx: KCtx,
+    sp: Span,
+    fnTy: Type,
+    hint: String,
+    params: List VarDecl,
+    bodyForm: Form
+): TaggedTerm = {
+    let clsId = makeClsName(ctx, hint);
+    let (lps, fvs, lbd) = transLambda(ctx, params, bodyForm, true);
+    let (cName, cFvs) = defineFn(ctx, clsId, sp, ScmMono(fnTy), lps, fvs, lbd);
+    TaggedTerm { tspan: sp, tscm: ScmMono(fnTy), tnode: mkClosureRefNode(ctx, sp, ScmMono(fnTy), cName, cFvs) }
+}
+
 pub def transLambda(ctx: KCtx, params: List VarDecl, bodyForm: Form, capFv: Bool): (List VarDecl, List VarDecl, TaggedTerm) = {
     let outerEnv = @ctx.kLocalEnv;
-    let outerDirect = @ctx.kLocalDirect;
-    let outerPoly = @ctx.kPolyLifted;
-    let outerRenames = @ctx.kLocalRenames;
-    let innerEnv = cell outerEnv;
-    let innerDirect = cell outerDirect;
     let paramNames = cell Nil;
-    forEach(params, (vd: VarDecl) -> {
-        innerEnv <- Cons((vd.vname, vd.vscm), @innerEnv);
-        innerDirect <- Cons((vd.vname, ""), @innerDirect);
-        paramNames <- Cons(vd.vname, @paramNames)
+    let bodyTerm = withSavedScope(ctx, () -> {
+        let innerEnv = cell outerEnv;
+        let innerDirect = cell @ctx.kLocalDirect;
+        forEach(params, (vd: VarDecl) -> {
+            innerEnv <- Cons((vd.vname, vd.vscm), @innerEnv);
+            innerDirect <- Cons((vd.vname, ""), @innerDirect);
+            paramNames <- Cons(vd.vname, @paramNames)
+        });
+        ctx.kLocalEnv <- @innerEnv;
+        ctx.kLocalDirect <- @innerDirect;
+        ctx.kPolyLifted <- shadowPolyNames(@ctx.kPolyLifted, @paramNames);
+        ctx.kLocalRenames <- shadowStrPairs(@ctx.kLocalRenames, @paramNames);
+        transformForm(ctx, bodyForm)
     });
-    ctx.kLocalEnv <- @innerEnv;
-    ctx.kLocalDirect <- @innerDirect;
-    ctx.kPolyLifted <- shadowPolyNames(outerPoly, @paramNames);
-    ctx.kLocalRenames <- shadowStrPairs(outerRenames, @paramNames);
-    let bodyTerm = transformForm(ctx, bodyForm);
-    ctx.kLocalEnv <- outerEnv;
-    ctx.kLocalDirect <- outerDirect;
-    ctx.kPolyLifted <- outerPoly;
-    ctx.kLocalRenames <- outerRenames;
 
     let fvs = if (!capFv) Nil else {
         let seen: Map String Bool = mapNew();
@@ -507,61 +585,29 @@ def mkCloneArrayTerm(ctx: KCtx, sp: Span, arrScm: Scheme, arrTerm: TaggedTerm, d
     let cpVar = TaggedTerm { tspan: sp, tscm: mutScm, tnode: TmVar(cpName) };
     let idxVar = TaggedTerm { tspan: sp, tscm: cellIntScm, tnode: TmVar(idxName) };
 
-    let zeroLit = TaggedTerm { tspan: sp, tscm: intScm, tnode: TmLit(LitInt(0)) };
-    let oneLit = TaggedTerm { tspan: sp, tscm: intScm, tnode: TmLit(LitInt(1)) };
-
-    let mkCall = (name: String, argTys: List Type, retTy: Type, args: List TaggedTerm) -> TaggedTerm {
-        tspan: sp, tscm: ScmMono(retTy),
-        tnode: TmApplyDir(VarDecl { vname: name, vscm: ScmMono(TyArr(TyVoid, TyVoid, argTys, retTy)) }, args),
-    };
+    let zeroLit = mkCoreIntLit(sp, 0);
+    let oneLit = mkCoreIntLit(sp, 1);
+    let mkCall = (name: String, argTys: List Type, retTy: Type, args: List TaggedTerm) ->
+        mkCoreDirCall(sp, name, argTys, retTy, args);
     let wrapResult = (mTerm: TaggedTerm) ->
         if (isImm) mkCall("arrayFreeze", [mutTy], arrTy, [mTerm]) else mTerm;
 
     let arrLenCall = mkCall(lenFn, [arrTy], TyCon("Int"), [srcVar]);
     let emptyCall = wrapResult(mkCall("arrayNewZeroed", [TyCon("Int")], mutTy, [zeroLit]));
-    let elem0Raw = mkCall(getFn, [arrTy, TyCon("Int")], elemTy, [srcVar, zeroLit]);
-    let elem0Call = mkDeepClonePreStateTerm(ctx, sp, ScmMono(elemTy), elem0Raw, depth + 1);
+    let elem0Call = mkDeepClonePreStateTerm(ctx, sp, ScmMono(elemTy), mkCall(getFn, [arrTy, TyCon("Int")], elemTy, [srcVar, zeroLit]), depth + 1);
     let allocCall = mkCall("arrayNew", [TyCon("Int"), elemTy], mutTy, [lenVar, elem0Call]);
     let idxInit = mkCall("cellNew", [TyCon("Int")], cellIntTy, [oneLit]);
     let idxGet = () -> mkCall("cellGet", [cellIntTy], TyCon("Int"), [idxVar]);
-    let elemIRaw = mkCall(getFn, [arrTy, TyCon("Int")], elemTy, [srcVar, idxGet()]);
-    let elemICall = mkDeepClonePreStateTerm(ctx, sp, ScmMono(elemTy), elemIRaw, depth + 1);
+    let elemICall = mkDeepClonePreStateTerm(ctx, sp, ScmMono(elemTy), mkCall(getFn, [arrTy, TyCon("Int")], elemTy, [srcVar, idxGet()]), depth + 1);
     let setICall = mkCall("arraySet", [mutTy, TyCon("Int"), elemTy], TyVoid, [cpVar, idxGet(), elemICall]);
-    let incExpr = TaggedTerm { tspan: sp, tscm: intScm, tnode: TmBin(OpAdd, idxGet(), oneLit) };
-    let idxIncCall = mkCall("cellSet", [cellIntTy, TyCon("Int")], TyVoid, [idxVar, incExpr]);
-    let loopCond = TaggedTerm { tspan: sp, tscm: boolScm, tnode: TmBin(OpLt, idxGet(), lenVar) };
-    let loopTerm = TaggedTerm {
-        tspan: sp, tscm: voidScm,
-        tnode: TmWhile(loopCond, TaggedTerm { tspan: sp, tscm: voidScm, tnode: TmBlock([setICall, idxIncCall]) }),
-    };
-    let nonEmptyBranch = TaggedTerm {
-        tspan: sp, tscm: arrScm,
-        tnode: TmLet(
-            VarDecl { vname: cpName, vscm: mutScm },
-            allocCall,
-            TaggedTerm {
-                tspan: sp, tscm: arrScm,
-                tnode: TmLet(
-                    VarDecl { vname: idxName, vscm: cellIntScm },
-                    idxInit,
-                    TaggedTerm { tspan: sp, tscm: arrScm, tnode: TmBlock([loopTerm, wrapResult(cpVar)]) }
-                ),
-            }
-        ),
-    };
-    let condZero = TaggedTerm { tspan: sp, tscm: boolScm, tnode: TmBin(OpLe, lenVar, zeroLit) };
-    let branchTerm = TaggedTerm { tspan: sp, tscm: arrScm, tnode: TmIf(condZero, emptyCall, nonEmptyBranch) };
-    TaggedTerm {
-        tspan: sp, tscm: arrScm,
-        tnode: TmLet(
-            VarDecl { vname: srcName, vscm: arrScm },
-            arrTerm,
-            TaggedTerm {
-                tspan: sp, tscm: arrScm,
-                tnode: TmLet(VarDecl { vname: lenName, vscm: intScm }, arrLenCall, branchTerm),
-            }
-        ),
-    }
+    let idxIncCall = mkCall("cellSet", [cellIntTy, TyCon("Int")], TyVoid, [idxVar, mkCoreBin(sp, TyCon("Int"), OpAdd, idxGet(), oneLit)]);
+    let loopCond = mkCoreBin(sp, TyCon("Bool"), OpLt, idxGet(), lenVar);
+    let loopTerm = TaggedTerm { tspan: sp, tscm: voidScm, tnode: TmWhile(loopCond, TaggedTerm { tspan: sp, tscm: voidScm, tnode: TmBlock([setICall, idxIncCall]) }) };
+    let nonEmptyBranch = mkCoreLet(sp, cpName, mutTy, allocCall,
+        mkCoreLet(sp, idxName, cellIntTy, idxInit,
+            TaggedTerm { tspan: sp, tscm: arrScm, tnode: TmBlock([loopTerm, wrapResult(cpVar)]) }));
+    let branchTerm = mkCoreIf(sp, arrTy, mkCoreBin(sp, TyCon("Bool"), OpLe, lenVar, zeroLit), emptyCall, nonEmptyBranch);
+    mkCoreLet(sp, srcName, arrTy, arrTerm, mkCoreLet(sp, lenName, TyCon("Int"), arrLenCall, branchTerm))
 }
 
 pub def mkDeepClonePreStateTerm(ctx: KCtx, sp: Span, scm: Scheme, srcTerm: TaggedTerm, depth: Int): TaggedTerm = {
@@ -808,256 +854,156 @@ def rewriteLoopCtrlCpsWithBreakPre(
     k: TaggedTerm -> TaggedTerm
 ): TaggedTerm =
     if (!termContainsAnyLoopCtrl(tm)) k(tm)
-    else match tm.tnode {
+    else {
+    let rec = (sub: TaggedTerm, k2: TaggedTerm -> TaggedTerm) ->
+        rewriteLoopCtrlCpsWithBreakPre(ctx, sp, sub, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, k2);
+    let recFb = (sub: TaggedTerm, fb: TaggedTerm, k2: TaggedTerm -> TaggedTerm) ->
+        rewriteLoopCtrlCpsWithBreakPre(ctx, sp, sub, brkCellOpt, contCellOpt, brkPreStmts, fb, k2);
+    let recList = (es: List TaggedTerm, kList: List TaggedTerm -> TaggedTerm) ->
+        rewriteLoopCtrlListCpsWithPre(ctx, sp, es, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, kList);
+    let voidUnit = TaggedTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) };
+    match tm.tnode {
         TmWhile(_, _) -> k(tm),
         TmMakeCls(vd, cls, cont) -> {
-            let shouldRename = !strStartsWith(vd.vname, ".");
             let (nVd, nCls, nCont) =
-                if (shouldRename) {
+                if (!strStartsWith(vd.vname, ".")) {
                     let fresh = ".lc_cls_" + intToStr(kUnique(ctx));
                     let nFvs = listMap(cls.clsFvs, fv -> if (fv == vd.vname) fresh else fv);
-                    (
-                        VarDecl { vname: fresh, vscm: vd.vscm },
-                        ClosureSpec { clsEntry: cls.clsEntry, clsFvs: nFvs },
-                        renameFreeVarsInTerm([(vd.vname, fresh)], cont)
-                    )
+                    (VarDecl { vname: fresh, vscm: vd.vscm }, ClosureSpec { clsEntry: cls.clsEntry, clsFvs: nFvs }, renameFreeVarsInTerm([(vd.vname, fresh)], cont))
                 } else (vd, cls, cont);
-            let nb = rewriteLoopCtrlCpsWithBreakPre(ctx, sp, nCont, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, k);
+            let nb = rec(nCont, k);
             TaggedTerm { tspan: tm.tspan, tscm: nb.tscm, tnode: TmMakeCls(nVd, nCls, nb) }
         },
         TmLit(_) -> k(tm),
         TmVar(_) -> k(tm),
         TmGlobalVar(_) -> k(tm),
-        TmApplyDir(vd, Nil) if (vd.vname == "$gs$loop_break") -> {
-            match brkCellOpt {
-                Some(bn) -> {
-                    let setBrk = mkLoopCellSet(tm.tspan, bn, TyCon("Bool"), TaggedTerm { tspan: tm.tspan, tscm: ScmMono(TyCon("Bool")), tnode: TmLit(LitBool(true)) });
-                    let tailTm = prependVoidBefore(sp, setBrk, fallbackTm);
-                    match brkPreStmts {
-                        Nil -> tailTm,
-                        _ -> TaggedTerm { tspan: sp, tscm: tailTm.tscm, tnode: TmBlock(listAppend(brkPreStmts, [tailTm])) },
-                    }
-                },
-                None -> {
-                    let unitTm = TaggedTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) };
-                    guardWithLoopCtrlOk(tm.tspan, brkCellOpt, contCellOpt, k(unitTm), fallbackTm)
-                },
-            }
+        TmApplyDir(vd, Nil) if (vd.vname == "$gs$loop_break") -> match brkCellOpt {
+            Some(bn) -> {
+                let tailTm = prependVoidBefore(sp, mkLoopCellSet(tm.tspan, bn, TyCon("Bool"), mkCoreBoolLit(tm.tspan, true)), fallbackTm);
+                match brkPreStmts {
+                    Nil -> tailTm,
+                    _ -> TaggedTerm { tspan: sp, tscm: tailTm.tscm, tnode: TmBlock(listAppend(brkPreStmts, [tailTm])) },
+                }
+            },
+            None -> guardWithLoopCtrlOk(tm.tspan, brkCellOpt, contCellOpt, k(voidUnit), fallbackTm),
         },
-        TmApplyDir(vd, Nil) if (vd.vname == "$gs$loop_continue") -> {
-            match contCellOpt {
-                Some(cn) -> {
-                    let setCont = mkLoopCellSet(tm.tspan, cn, TyCon("Bool"), TaggedTerm { tspan: tm.tspan, tscm: ScmMono(TyCon("Bool")), tnode: TmLit(LitBool(true)) });
-                    prependVoidBefore(sp, setCont, fallbackTm)
-                },
-                None -> {
-                    let unitTm = TaggedTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) };
-                    guardWithLoopCtrlOk(tm.tspan, brkCellOpt, contCellOpt, k(unitTm), fallbackTm)
-                },
-            }
+        TmApplyDir(vd, Nil) if (vd.vname == "$gs$loop_continue") -> match contCellOpt {
+            Some(cn) -> prependVoidBefore(sp, mkLoopCellSet(tm.tspan, cn, TyCon("Bool"), mkCoreBoolLit(tm.tspan, true)), fallbackTm),
+            None -> guardWithLoopCtrlOk(tm.tspan, brkCellOpt, contCellOpt, k(voidUnit), fallbackTm),
         },
-        TmApplyDir(vd, Cons(tCleanup, Cons(tBody, Nil))) if (vd.vname == "$gs$defer") ->
+        TmApplyDir(vd, Cons(tCleanup, Cons(tBody, Nil))) if (vd.vname == "$gs$defer") -> {
+            let wrapResCleanup = (cleanup: TaggedTerm, v: TaggedTerm) -> {
+                let resName = ".defer_res_" + intToStr(kUnique(ctx));
+                let resVar = TaggedTerm { tspan: v.tspan, tscm: v.tscm, tnode: TmVar(resName) };
+                let after = prependVoidBefore(tm.tspan, cleanup, k(resVar));
+                TaggedTerm { tspan: tm.tspan, tscm: after.tscm, tnode: TmLet(VarDecl { vname: resName, vscm: v.tscm }, v, after) }
+            };
+            let wrapVoidAfter = (doneTm: TaggedTerm) -> {
+                let afterTm = guardWithLoopCtrlOk(tm.tspan, brkCellOpt, contCellOpt, k(voidUnit), fallbackTm);
+                if (isUnitLitTerm(afterTm) && termIsVoidScm(fallbackTm.tscm)) doneTm
+                else prependVoidBefore(sp, doneTm, afterTm)
+            };
             if (mapLen(ctx.kEffectReg) > 0) {
                 if (termIsVoidScm(tm.tscm)) {
-                    let voidUnit = TaggedTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) };
-                    let rewrittenBody = rewriteLoopCtrlCpsWithBreakPre(
-                        ctx, tBody.tspan, tBody, brkCellOpt, contCellOpt, brkPreStmts, voidUnit, v -> v
-                    );
-                    let deferVd = VarDecl { vname: "$eff$defer", vscm: ScmMono(TyArr(TyVoid, TyVoid, [TyVoid, TyVoid], TyVoid)) };
-                    let deferDone = TaggedTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmApplyDir(deferVd, [tCleanup, rewrittenBody]) };
-                    let afterTm = guardWithLoopCtrlOk(tm.tspan, brkCellOpt, contCellOpt, k(voidUnit), fallbackTm);
-                    if (isUnitLitTerm(afterTm) && termIsVoidScm(fallbackTm.tscm)) deferDone
-                    else prependVoidBefore(sp, deferDone, afterTm)
+                    let rewrittenBody = recFb(tBody, voidUnit, v -> v);
+                    wrapVoidAfter(mkCoreDirCall(tm.tspan, "$eff$defer", [TyVoid, TyVoid], TyVoid, [tCleanup, rewrittenBody]))
                 } else {
                     // Non-Void loop `defer` with break/continue + effects: guard single execution via `.defer_ran_*`
                     // so normal exit, break/continue, and Layer 2 abort each run `tCleanup` exactly once in LIFO order.
                     let ranName = ".defer_ran_" + intToStr(kUnique(ctx));
                     let boolTy = TyCon("Bool");
-                    let boolScm = ScmMono(boolTy);
                     let cellBoolTy = TyComp(TyCon("Cell"), boolTy);
-                    let falseLit = TaggedTerm { tspan: tm.tspan, tscm: boolScm, tnode: TmLit(LitBool(false)) };
-                    let trueLit = TaggedTerm { tspan: tm.tspan, tscm: boolScm, tnode: TmLit(LitBool(true)) };
-                    let markRan = mkLoopCellSet(tm.tspan, ranName, boolTy, trueLit);
-                    let runOnceCleanup = prependVoidBefore(tm.tspan, markRan, tCleanup);
-                    let deferFallback = prependVoidBefore(tm.tspan, runOnceCleanup, fallbackTm);
-                    let innerRewritten = rewriteLoopCtrlCpsWithBreakPre(
-                        ctx, sp, tBody, brkCellOpt, contCellOpt, brkPreStmts, deferFallback, v -> {
-                            let resName = ".defer_res_" + intToStr(kUnique(ctx));
-                            let resVd = VarDecl { vname: resName, vscm: v.tscm };
-                            let resVar = TaggedTerm { tspan: v.tspan, tscm: v.tscm, tnode: TmVar(resName) };
-                            let afterCleanup = prependVoidBefore(tm.tspan, runOnceCleanup, k(resVar));
-                            TaggedTerm { tspan: tm.tspan, tscm: afterCleanup.tscm, tnode: TmLet(resVd, v, afterCleanup) }
-                        }
-                    );
-                    let abortCleanup = TaggedTerm {
-                        tspan: tm.tspan,
-                        tscm: ScmMono(TyVoid),
-                        tnode: TmIf(
-                            mkLoopNotCell(tm.tspan, ranName),
-                            tCleanup,
-                            TaggedTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) }
-                        ),
-                    };
+                    let runOnceCleanup = prependVoidBefore(tm.tspan, mkLoopCellSet(tm.tspan, ranName, boolTy, mkCoreBoolLit(tm.tspan, true)), tCleanup);
+                    let innerRewritten = recFb(tBody, prependVoidBefore(tm.tspan, runOnceCleanup, fallbackTm), v -> wrapResCleanup(runOnceCleanup, v));
+                    let abortCleanup = mkCoreIf(tm.tspan, TyVoid, mkLoopNotCell(tm.tspan, ranName), tCleanup, voidUnit);
                     let resTy = schemeBody(innerRewritten.tscm);
-                    let deferVd = VarDecl { vname: "$eff$defer", vscm: ScmMono(TyArr(TyVoid, TyVoid, [TyVoid, resTy], resTy)) };
-                    let wrapped = TaggedTerm { tspan: tm.tspan, tscm: innerRewritten.tscm, tnode: TmApplyDir(deferVd, [abortCleanup, innerRewritten]) };
+                    let wrapped = mkCoreDirCall(tm.tspan, "$eff$defer", [TyVoid, resTy], resTy, [abortCleanup, innerRewritten]);
                     TaggedTerm {
-                        tspan: tm.tspan,
-                        tscm: innerRewritten.tscm,
-                        tnode: TmLet(VarDecl { vname: ranName, vscm: ScmMono(cellBoolTy) }, mkLoopCellNew(tm.tspan, falseLit), wrapped),
+                        tspan: tm.tspan, tscm: innerRewritten.tscm,
+                        tnode: TmLet(VarDecl { vname: ranName, vscm: ScmMono(cellBoolTy) }, mkLoopCellNew(tm.tspan, mkCoreBoolLit(tm.tspan, false)), wrapped),
                     }
                 }
             } else if (termIsVoidScm(tm.tscm)) {
-                let voidUnit = TaggedTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) };
-                let rewrittenBody = rewriteLoopCtrlCpsWithBreakPre(
-                    ctx, tBody.tspan, tBody, brkCellOpt, contCellOpt, brkPreStmts, voidUnit, v -> v
-                );
-                let deferDone = prependVoidBefore(tm.tspan, rewrittenBody, tCleanup);
-                let afterTm = guardWithLoopCtrlOk(tm.tspan, brkCellOpt, contCellOpt, k(voidUnit), fallbackTm);
-                if (isUnitLitTerm(afterTm) && termIsVoidScm(fallbackTm.tscm)) deferDone
-                else prependVoidBefore(sp, deferDone, afterTm)
+                wrapVoidAfter(prependVoidBefore(tm.tspan, recFb(tBody, voidUnit, v -> v), tCleanup))
             } else {
-                let deferFallback = prependVoidBefore(tm.tspan, tCleanup, fallbackTm);
-                rewriteLoopCtrlCpsWithBreakPre(
-                    ctx, sp, tBody, brkCellOpt, contCellOpt, brkPreStmts, deferFallback, v -> {
-                        let resName = ".defer_res_" + intToStr(kUnique(ctx));
-                        let resVd = VarDecl { vname: resName, vscm: v.tscm };
-                        let resVar = TaggedTerm { tspan: v.tspan, tscm: v.tscm, tnode: TmVar(resName) };
-                        let afterCleanup = prependVoidBefore(tm.tspan, tCleanup, k(resVar));
-                        TaggedTerm { tspan: tm.tspan, tscm: afterCleanup.tscm, tnode: TmLet(resVd, v, afterCleanup) }
-                    }
-                )
-            },
+                recFb(tBody, prependVoidBefore(tm.tspan, tCleanup, fallbackTm), v -> wrapResCleanup(tCleanup, v))
+            }
+        },
         TmBlock(stmts) ->
             rewriteLoopCtrlBlockCpsWithPre(ctx, sp, stmts, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, k),
         TmLet(vd, rhs, body) -> {
-            let shouldRename = !strStartsWith(vd.vname, ".");
             let (nVd, nBody) =
-                if (shouldRename) {
+                if (!strStartsWith(vd.vname, ".")) {
                     let fresh = ".lc_v_" + intToStr(kUnique(ctx));
                     (VarDecl { vname: fresh, vscm: vd.vscm }, renameFreeVarsInTerm([(vd.vname, fresh)], body))
                 } else (vd, body);
             if (!termContainsAnyLoopCtrl(rhs)) {
-                let nb = rewriteLoopCtrlCpsWithBreakPre(ctx, sp, nBody, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, k);
+                let nb = rec(nBody, k);
                 TaggedTerm { tspan: tm.tspan, tscm: nb.tscm, tnode: TmLet(nVd, rhs, nb) }
-            } else {
-                rewriteLoopCtrlCpsWithBreakPre(ctx, sp, rhs, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, rVal -> {
-                    let nb = rewriteLoopCtrlCpsWithBreakPre(ctx, sp, nBody, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, k);
-                    TaggedTerm { tspan: tm.tspan, tscm: nb.tscm, tnode: TmLet(nVd, rVal, nb) }
-                })
+            } else rec(rhs, rVal -> {
+                let nb = rec(nBody, k);
+                TaggedTerm { tspan: tm.tspan, tscm: nb.tscm, tnode: TmLet(nVd, rVal, nb) }
+            })
+        },
+        TmIf(c, t, e) -> rec(c, nc -> {
+            let brHasCtrl = termContainsAnyLoopCtrl(t) || termContainsAnyLoopCtrl(e);
+            if (termIsVoidScm(tm.tscm)) {
+                let ifTm = TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmIf(nc, recFb(t, voidUnit, v -> v), recFb(e, voidUnit, v -> v)) };
+                let afterTm = if (brHasCtrl) guardWithLoopCtrlOk(tm.tspan, brkCellOpt, contCellOpt, k(voidUnit), fallbackTm) else k(voidUnit);
+                if (isUnitLitTerm(afterTm) && termIsVoidScm(fallbackTm.tscm)) ifTm else prependVoidBefore(sp, ifTm, afterTm)
+            } else if (!brHasCtrl) k(TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmIf(nc, t, e) })
+            else {
+                let nt = rec(t, k);
+                TaggedTerm { tspan: tm.tspan, tscm: nt.tscm, tnode: TmIf(nc, nt, rec(e, k)) }
             }
-        },
-        TmIf(c, t, e) ->
-            rewriteLoopCtrlCpsWithBreakPre(ctx, sp, c, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, nc -> {
-                let isVoidNode = termIsVoidScm(tm.tscm);
-                let brHasCtrl = termContainsAnyLoopCtrl(t) || termContainsAnyLoopCtrl(e);
-                if (isVoidNode) {
-                    let voidUnit = TaggedTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) };
-                    let nt = rewriteLoopCtrlCpsWithBreakPre(ctx, sp, t, brkCellOpt, contCellOpt, brkPreStmts, voidUnit, v -> v);
-                    let ne = rewriteLoopCtrlCpsWithBreakPre(ctx, sp, e, brkCellOpt, contCellOpt, brkPreStmts, voidUnit, v -> v);
-                    let ifTm = TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmIf(nc, nt, ne) };
-                    let afterTm =
-                        if (brHasCtrl) guardWithLoopCtrlOk(tm.tspan, brkCellOpt, contCellOpt, k(voidUnit), fallbackTm)
-                        else k(voidUnit);
-                    if (isUnitLitTerm(afterTm) && termIsVoidScm(tm.tscm) && termIsVoidScm(fallbackTm.tscm)) ifTm
-                    else prependVoidBefore(sp, ifTm, afterTm)
-                } else if (!brHasCtrl) {
-                    let ifTm = TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmIf(nc, t, e) };
-                    k(ifTm)
-                } else {
-                    let nt = rewriteLoopCtrlCpsWithBreakPre(ctx, sp, t, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, k);
-                    let ne = rewriteLoopCtrlCpsWithBreakPre(ctx, sp, e, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, k);
-                    TaggedTerm { tspan: tm.tspan, tscm: nt.tscm, tnode: TmIf(nc, nt, ne) }
-                }
-            }),
-        TmMatch(sc, arms) ->
-            rewriteLoopCtrlCpsWithBreakPre(ctx, sp, sc, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, nsc -> {
-                let isVoidNode = termIsVoidScm(tm.tscm);
-                let voidUnit = TaggedTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) };
-                let trueLit = TaggedTerm { tspan: tm.tspan, tscm: ScmMono(TyCon("Bool")), tnode: TmLit(LitBool(true)) };
-                let anyArmOrGuardCtrl = any(arms, (ar: CoreArm) ->
-                    match ar.caGuard { Some(g) -> termContainsAnyLoopCtrl(g), None -> false }
-                    || termContainsAnyLoopCtrl(ar.caBody)
-                );
-                let narms = listMap(arms, (rawArm: CoreArm) -> {
-                    let a = if (anyArmOrGuardCtrl) alphaRenameCoreArm(ctx, rawArm) else rawArm;
-                    let (ngOpt, gHasCtrl) = match a.caGuard {
-                        Some(g) ->
-                            if (termContainsAnyLoopCtrl(g)) {
-                                (Some(rewriteLoopCtrlCpsWithBreakPre(ctx, g.tspan, g, brkCellOpt, contCellOpt, brkPreStmts, trueLit, gv -> gv)), true)
-                            } else (Some(g), false),
-                        None -> (None, false),
-                    };
-                    let armFb = if (isVoidNode) voidUnit else fallbackTm;
-                    let nb0 =
-                        if (isVoidNode) {
-                            rewriteLoopCtrlCpsWithBreakPre(ctx, a.caBody.tspan, a.caBody, brkCellOpt, contCellOpt, brkPreStmts, voidUnit, v -> v)
-                        } else if (!anyArmOrGuardCtrl) {
-                            a.caBody
-                        } else {
-                            rewriteLoopCtrlCpsWithBreakPre(ctx, a.caBody.tspan, a.caBody, brkCellOpt, contCellOpt, brkPreStmts, armFb, k)
-                        };
-                    let nb =
-                        if (gHasCtrl) guardWithLoopCtrlOk(a.caBody.tspan, brkCellOpt, contCellOpt, nb0, armFb)
-                        else nb0;
-                    CoreArm { caPat: a.caPat, caGuard: ngOpt, caBody: nb }
-                });
-                let hadAnyArmCtrl = anyArmOrGuardCtrl;
-                if (isVoidNode) {
-                    let mTm = TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMatch(nsc, narms) };
-                    let afterTm =
-                        if (hadAnyArmCtrl) guardWithLoopCtrlOk(tm.tspan, brkCellOpt, contCellOpt, k(voidUnit), fallbackTm)
-                        else k(voidUnit);
-                    if (isUnitLitTerm(afterTm) && termIsVoidScm(tm.tscm) && termIsVoidScm(fallbackTm.tscm)) mTm
-                    else prependVoidBefore(sp, mTm, afterTm)
-                } else if (!hadAnyArmCtrl) {
-                    k(TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMatch(nsc, narms) })
-                } else {
-                    TaggedTerm { tspan: tm.tspan, tscm: fallbackTm.tscm, tnode: TmMatch(nsc, narms) }
-                }
-            }),
-        TmTuple(es) ->
-            rewriteLoopCtrlListCpsWithPre(ctx, sp, es, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, nes ->
-                k(TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmTuple(nes) })
-            ),
+        }),
+        TmMatch(sc, arms) -> rec(sc, nsc -> {
+            let isVoidNode = termIsVoidScm(tm.tscm);
+            let trueLit = mkCoreBoolLit(tm.tspan, true);
+            let anyArmOrGuardCtrl = any(arms, (ar: CoreArm) ->
+                (match ar.caGuard { Some(g) -> termContainsAnyLoopCtrl(g), None -> false })
+                || termContainsAnyLoopCtrl(ar.caBody)
+            );
+            let narms = listMap(arms, (rawArm: CoreArm) -> {
+                let a = if (anyArmOrGuardCtrl) alphaRenameCoreArm(ctx, rawArm) else rawArm;
+                let (ngOpt, gHasCtrl) = match a.caGuard {
+                    Some(g) ->
+                        if (termContainsAnyLoopCtrl(g)) (Some(recFb(g, trueLit, gv -> gv)), true)
+                        else (Some(g), false),
+                    None -> (None, false),
+                };
+                let armFb = if (isVoidNode) voidUnit else fallbackTm;
+                let nb0 =
+                    if (isVoidNode) recFb(a.caBody, voidUnit, v -> v)
+                    else if (!anyArmOrGuardCtrl) a.caBody
+                    else recFb(a.caBody, armFb, k);
+                CoreArm { caPat: a.caPat, caGuard: ngOpt, caBody: if (gHasCtrl) guardWithLoopCtrlOk(a.caBody.tspan, brkCellOpt, contCellOpt, nb0, armFb) else nb0 }
+            });
+            if (isVoidNode) {
+                let mTm = TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMatch(nsc, narms) };
+                let afterTm = if (anyArmOrGuardCtrl) guardWithLoopCtrlOk(tm.tspan, brkCellOpt, contCellOpt, k(voidUnit), fallbackTm) else k(voidUnit);
+                if (isUnitLitTerm(afterTm) && termIsVoidScm(fallbackTm.tscm)) mTm else prependVoidBefore(sp, mTm, afterTm)
+            } else if (!anyArmOrGuardCtrl) k(TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMatch(nsc, narms) })
+            else TaggedTerm { tspan: tm.tspan, tscm: fallbackTm.tscm, tnode: TmMatch(nsc, narms) }
+        }),
+        TmTuple(es) -> recList(es, nes -> k(TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmTuple(nes) })),
         TmBin(op, l, r) -> match op {
-            OpAnd -> {
-                let falseLit = TaggedTerm { tspan: r.tspan, tscm: ScmMono(TyCon("Bool")), tnode: TmLit(LitBool(false)) };
-                let asIf = TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmIf(l, r, falseLit) };
-                rewriteLoopCtrlCpsWithBreakPre(ctx, sp, asIf, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, k)
-            },
-            OpOr -> {
-                let trueLit = TaggedTerm { tspan: r.tspan, tscm: ScmMono(TyCon("Bool")), tnode: TmLit(LitBool(true)) };
-                let asIf = TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmIf(l, trueLit, r) };
-                rewriteLoopCtrlCpsWithBreakPre(ctx, sp, asIf, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, k)
-            },
-            _ ->
-                rewriteLoopCtrlListCpsWithPre(ctx, sp, [l, r], brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, vals -> match vals {
-                    Cons(nl, Cons(nr, Nil)) -> k(TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(op, nl, nr) }),
-                    _ -> k(tm),
-                }),
-        },
-        TmUn(op, e) ->
-            rewriteLoopCtrlCpsWithBreakPre(ctx, sp, e, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, ne ->
-                k(TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmUn(op, ne) })
-            ),
-        TmApplyDir(vd, args) ->
-            rewriteLoopCtrlListCpsWithPre(ctx, sp, args, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, nargs ->
-                k(TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyDir(vd, nargs) })
-            ),
-        TmApplyCls(c, args) ->
-            rewriteLoopCtrlListCpsWithPre(ctx, sp, Cons(c, args), brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, nvals -> match nvals {
-                Cons(nc, nargs) -> k(TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyCls(nc, nargs) }),
+            OpAnd -> rec(TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmIf(l, r, mkCoreBoolLit(r.tspan, false)) }, k),
+            OpOr -> rec(TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmIf(l, mkCoreBoolLit(r.tspan, true), r) }, k),
+            _ -> recList([l, r], vals -> match vals {
+                Cons(nl, Cons(nr, Nil)) -> k(TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(op, nl, nr) }),
                 _ -> k(tm),
             }),
-        TmMakeData(an, tag, fs, ftys, tas) ->
-            rewriteLoopCtrlListCpsWithPre(ctx, sp, fs, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, nfs ->
-                k(TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMakeData(an, tag, nfs, ftys, tas) })
-            ),
-        TmGetTag(e) ->
-            rewriteLoopCtrlCpsWithBreakPre(ctx, sp, e, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, ne ->
-                k(TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmGetTag(ne) })
-            ),
+        },
+        TmUn(op, e) -> rec(e, ne -> k(TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmUn(op, ne) })),
+        TmApplyDir(vd, args) -> recList(args, nargs -> k(TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyDir(vd, nargs) })),
+        TmApplyCls(c, args) -> recList(Cons(c, args), nvals -> match nvals {
+            Cons(nc, nargs) -> k(TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyCls(nc, nargs) }),
+            _ -> k(tm),
+        }),
+        TmMakeData(an, tag, fs, ftys, tas) -> recList(fs, nfs -> k(TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMakeData(an, tag, nfs, ftys, tas) })),
+        TmGetTag(e) -> rec(e, ne -> k(TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmGetTag(ne) })),
+    }
     }
 
 def rewriteLoopCtrlCps(
@@ -1406,10 +1352,7 @@ def lowerForExpr(
     let iterTy = schemeBody(iter.ty);
     let iterTerm = transformForm(ctx, iter);
     let stopTermOpt = mapOption(stopOpt, sc -> transformForm(ctx, sc));
-    let (hasSpec, invs, decs, innerBodyForm) = match b.node {
-        ExLoopContract(is, ds, ib) -> (true, is, ds, ib),
-        _ -> (false, Nil, Nil, b),
-    };
+    let (hasSpec, invs, decs, innerBodyForm) = splitLoopContract(b);
     let (stateTy, elemTy) = match annot {
         Some(ann) -> match schemeBody(ann) {
             TyTuple(Cons(st, Cons(et, Nil))) -> (st, et),
@@ -1418,20 +1361,7 @@ def lowerForExpr(
         None -> (TyVoid, TyCon("Int")),
     };
     let (normPat, patBinds) = normalizeAndCollectPattern(ctx, pat, elemTy);
-    let savedEnv = @ctx.kLocalEnv;
-    let savedDirect = @ctx.kLocalDirect;
-    let savedPoly = @ctx.kPolyLifted;
-    let savedRenames = @ctx.kLocalRenames;
-    let bindNames = listMap(patBinds, (pb: (String, Scheme)) -> { let (bn, _) = pb; bn });
-    ctx.kLocalEnv <- listAppend(patBinds, savedEnv);
-    ctx.kLocalDirect <- listAppend(listMap(bindNames, bn -> (bn, "")), savedDirect);
-    ctx.kPolyLifted <- shadowPolyNames(savedPoly, bindNames);
-    ctx.kLocalRenames <- shadowStrPairs(savedRenames, bindNames);
-    let rawInner = transformForm(ctx, innerBodyForm);
-    ctx.kLocalEnv <- savedEnv;
-    ctx.kLocalDirect <- savedDirect;
-    ctx.kPolyLifted <- savedPoly;
-    ctx.kLocalRenames <- savedRenames;
+    let rawInner = withExtendedLocals(ctx, patBinds, () -> transformForm(ctx, innerBodyForm));
 
     let (hasBrk, hasCont) = termHasLoopCtrl(rawInner);
     let brkOpt = if (hasBrk) Some(".for_brk_" + intToStr(kUnique(ctx))) else None;
@@ -1520,22 +1450,9 @@ def lowerForExpr(
 def transformMatchArmsCore(ctx: KCtx, scrutTy: Type, arms: List MatchArm): List CoreArm =
     listMap(arms, (a: MatchArm) -> {
         let (normPat, binds) = normalizeAndCollectPattern(ctx, a.pat, scrutTy);
-        let savedEnv = @ctx.kLocalEnv;
-        let savedDirect = @ctx.kLocalDirect;
-        let savedPoly = @ctx.kPolyLifted;
-        let savedRenames = @ctx.kLocalRenames;
-        let bindNames = listMap(binds, b -> { let (bn, _) = b; bn });
-        ctx.kLocalEnv <- listAppend(binds, savedEnv);
-        ctx.kLocalDirect <- listAppend(listMap(bindNames, bn -> (bn, "")), savedDirect);
-        ctx.kPolyLifted <- shadowPolyNames(savedPoly, bindNames);
-        ctx.kLocalRenames <- shadowStrPairs(savedRenames, bindNames);
-        let gTerm = mapOption(a.guard, g -> transformForm(ctx, g));
-        let bTerm = transformForm(ctx, a.body);
-        ctx.kLocalEnv <- savedEnv;
-        ctx.kLocalDirect <- savedDirect;
-        ctx.kPolyLifted <- savedPoly;
-        ctx.kLocalRenames <- savedRenames;
-        CoreArm { caPat: normPat, caGuard: gTerm, caBody: bTerm }
+        withExtendedLocals(ctx, binds, () ->
+            CoreArm { caPat: normPat, caGuard: mapOption(a.guard, g -> transformForm(ctx, g)), caBody: transformForm(ctx, a.body) }
+        )
     })
 
 pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
@@ -1549,10 +1466,7 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
         ExIf(c, t, e) -> TaggedTerm { tspan: form.pos, tscm: tform, tnode: TmIf(transformForm(ctx, c), transformForm(ctx, t), transformForm(ctx, e)) },
         ExWhile(c, b) -> {
             let tc = transformForm(ctx, c);
-            let (hasSpec, invs, decs, innerBodyForm) = match b.node {
-                ExLoopContract(is, ds, ib) -> (true, is, ds, ib),
-                _ -> (false, Nil, Nil, b),
-            };
+            let (hasSpec, invs, decs, innerBodyForm) = splitLoopContract(b);
             let rawTb = transformForm(ctx, innerBodyForm);
             let (hasBrkC, hasContC) = termHasLoopCtrl(tc);
             let (hasBrkB, hasContB) = termHasLoopCtrl(rawTb);
@@ -1666,105 +1580,51 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
             },
         },
         ExLoopContract(_, _, innerBody) -> transformForm(ctx, innerBody),
-        ExTry(e) -> {
-            match @ctx.kErr {
-                None -> ctx.kErr <- Some(formatSpanDiag("internal", form.pos, "internal error: unlowered '?' expression reached Core lowering")),
-                Some(_) -> (),
-            };
-            transformForm(ctx, e)
-        },
-        ExLetElse(_, e, _, _) -> {
-            match @ctx.kErr {
-                None -> ctx.kErr <- Some(formatSpanDiag("internal", form.pos, "internal error: unlowered 'let ... else' reached Core lowering")),
-                Some(_) -> (),
-            };
-            transformForm(ctx, e)
-        },
-        ExBoundary(_, _, _, b) -> {
-            match @ctx.kErr {
-                None -> ctx.kErr <- Some(formatSpanDiag("internal", form.pos, "internal error: unlowered 'boundary' reached Core lowering")),
-                Some(_) -> (),
-            };
-            transformForm(ctx, b)
-        },
-        ExExit(_, _, v) -> {
-            match @ctx.kErr {
-                None -> ctx.kErr <- Some(formatSpanDiag("internal", form.pos, "internal error: unlowered 'exit' reached Core lowering")),
-                Some(_) -> (),
-            };
-            transformForm(ctx, v)
-        },
+        ExTry(e) -> lowerUnloweredErr(ctx, form, "?", e),
+        ExLetElse(_, e, _, _) -> lowerUnloweredErr(ctx, form, "let ... else", e),
+        ExBoundary(_, _, _, b) -> lowerUnloweredErr(ctx, form, "boundary", b),
+        ExExit(_, _, v) -> lowerUnloweredErr(ctx, form, "exit", v),
 
         ExStructInit(cname, namedFields) -> match mapGet(ctx.kCtorMap, cname) {
-            None -> TaggedTerm { tspan: form.pos, tscm: tform, tnode: TmLit(LitInt(0)) },
+            None -> mkCoreIntLit(form.pos, 0),
             Some((adtName, vinfo)) -> {
-                let declNames = match vinfo.fieldNames {
-                    Some(ns) -> ns,
-                    None -> Nil,
-                };
+                let declNames = vinfo.fieldNames ?? Nil;
                 let targs = extractTypeArgs(schemeBody(tform));
                 if (namedFieldsMatchDeclOrder(declNames, namedFields)) {
                     let termsRev = cell Nil;
                     let ftysRev = cell Nil;
-                    forEach(declNames, dn -> {
+                    forEach(declNames, dn ->
                         forEach(assocLookup(namedFields, dn), ff -> {
                             let tt = transformForm(ctx, ff);
                             ftysRev <- Cons(schemeBody(tt.tscm), @ftysRev);
                             termsRev <- Cons(tt, @termsRev)
                         })
-                    });
-                    TaggedTerm {
-                        tspan: form.pos,
-                        tscm: tform,
-                        tnode: TmMakeData(adtName, vinfo.tag, listRev(@termsRev), listRev(@ftysRev), targs),
-                    }
+                    );
+                    TaggedTerm { tspan: form.pos, tscm: tform, tnode: TmMakeData(adtName, vinfo.tag, listRev(@termsRev), listRev(@ftysRev), targs) }
                 } else {
                     // Evaluate fields in source-written order via let-bindings before reordering into declaration order.
-                    let fieldTerms = cell Nil;
                     let bindingsRev = cell Nil;
-                    forEach(namedFields, entry -> {
-                        let (fnm, ff) = entry;
-                        let tt = transformForm(ctx, ff);
-                        if (isAtomicStructFieldTerm(tt)) {
-                            fieldTerms <- Cons((fnm, tt), @fieldTerms)
-                        } else {
-                            let tmpName = ".sf_" + intToStr(kUnique(ctx));
-                            let tmpVd = VarDecl { vname: tmpName, vscm: tt.tscm };
-                            let tmpVar = TaggedTerm { tspan: tt.tspan, tscm: tt.tscm, tnode: TmVar(tmpName) };
-                            bindingsRev <- Cons((tmpVd, tt), @bindingsRev);
-                            fieldTerms <- Cons((fnm, tmpVar), @fieldTerms)
-                        }
-                    });
-                    let evaledFields = @fieldTerms;
+                    let evaledFields = evalNamedFieldsWithLets(ctx, namedFields, ".sf_", bindingsRev, false);
                     let termsRev = cell Nil;
                     let ftysRev = cell Nil;
-                    forEach(declNames, dn -> {
+                    forEach(declNames, dn ->
                         forEach(assocLookup(evaledFields, dn), (ft: TaggedTerm) -> {
                             ftysRev <- Cons(schemeBody(ft.tscm), @ftysRev);
                             termsRev <- Cons(ft, @termsRev)
                         })
-                    });
-                    let acc = cell (TaggedTerm {
-                        tspan: form.pos,
-                        tscm: tform,
+                    );
+                    wrapBindingsRev(form.pos, tform, @bindingsRev, TaggedTerm {
+                        tspan: form.pos, tscm: tform,
                         tnode: TmMakeData(adtName, vinfo.tag, listRev(@termsRev), listRev(@ftysRev), targs),
-                    });
-                    forEach(@bindingsRev, entry -> {
-                        let (bvd, bval) = entry;
-acc <- TaggedTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) }
-                    });
-                    @acc
+                    })
                 }
             },
         },
 
         ExStructUpdate(cname, baseForm, namedFields) -> match mapGet(ctx.kCtorMap, cname) {
-            None -> TaggedTerm { tspan: form.pos, tscm: tform, tnode: TmLit(LitInt(0)) },
+            None -> mkCoreIntLit(form.pos, 0),
             Some((adtName, vinfo)) -> {
-                let declNames = match vinfo.fieldNames {
-                    Some(ns) -> ns,
-                    None -> Nil,
-                };
+                let declNames = vinfo.fieldNames ?? Nil;
                 let targs = extractTypeArgs(schemeBody(tform));
                 let fieldSub = match mapGet(ctx.kAdtReg, adtName) {
                     Some(ainfo) -> buildPairMap(ainfo.typeParams, targs),
@@ -1776,26 +1636,11 @@ acc <- TaggedTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) 
                     TmVar(_) -> baseTerm,
                     _ -> {
                         let baseName = ".ru_base_" + intToStr(kUnique(ctx));
-                        let baseVd = VarDecl { vname: baseName, vscm: baseTerm.tscm };
-                        bindingsRev <- Cons((baseVd, baseTerm), @bindingsRev);
+                        bindingsRev <- Cons((VarDecl { vname: baseName, vscm: baseTerm.tscm }, baseTerm), @bindingsRev);
                         TaggedTerm { tspan: baseTerm.tspan, tscm: baseTerm.tscm, tnode: TmVar(baseName) }
                     },
                 };
-                let overrideTermsRev = cell Nil;
-                forEach(namedFields, entry -> {
-                    let (fnm, ff) = entry;
-                    let tt = transformForm(ctx, ff);
-                    if (isAtomicStructFieldTerm(tt)) {
-                        overrideTermsRev <- Cons((fnm, tt), @overrideTermsRev)
-                    } else {
-                        let tmpName = ".ru_f_" + intToStr(kUnique(ctx));
-                        let tmpVd = VarDecl { vname: tmpName, vscm: tt.tscm };
-                        let tmpVar = TaggedTerm { tspan: tt.tspan, tscm: tt.tscm, tnode: TmVar(tmpName) };
-                        bindingsRev <- Cons((tmpVd, tt), @bindingsRev);
-                        overrideTermsRev <- Cons((fnm, tmpVar), @overrideTermsRev)
-                    }
-                });
-                let evaledOverrides = listRev(@overrideTermsRev);
+                let evaledOverrides = evalNamedFieldsWithLets(ctx, namedFields, ".ru_f_", bindingsRev, true);
                 let patsRev = cell Nil;
                 let termsRev = cell Nil;
                 let ftysRev = cell Nil;
@@ -1815,36 +1660,20 @@ acc <- TaggedTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) 
                                 None -> {
                                     let cpName = ".ru_c_" + intToStr(kUnique(ctx));
                                     let fty = applyExplicitSubst(rawFt, fieldSub);
-                                    let cpTerm = TaggedTerm { tspan: form.pos, tscm: ScmMono(fty), tnode: TmVar(cpName) };
                                     patsRev <- Cons(PatVar(cpName, form.pos), @patsRev);
                                     ftysRev <- Cons(fty, @ftysRev);
-                                    termsRev <- Cons(cpTerm, @termsRev)
+                                    termsRev <- Cons(TaggedTerm { tspan: form.pos, tscm: ScmMono(fty), tnode: TmVar(cpName) }, @termsRev)
                                 },
                             }
                         },
                         _ -> { curNames <- Nil; curFts <- Nil },
                     }
                 };
-                let makeTerm = TaggedTerm {
-                    tspan: form.pos,
-                    tscm: tform,
-                    tnode: TmMakeData(adtName, vinfo.tag, listRev(@termsRev), listRev(@ftysRev), targs),
-                };
-                let arm = CoreArm {
-                    caPat: PatCtor(vinfo.vname, listRev(@patsRev)),
-                    caGuard: None,
-                    caBody: makeTerm,
-                };
-                let acc = cell (TaggedTerm {
-                    tspan: form.pos,
-                    tscm: tform,
-                    tnode: TmMatch(baseVar, [arm]),
-                });
-                forEach(@bindingsRev, entry -> {
-                    let (bvd, bval) = entry;
-                    acc <- TaggedTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) }
-                });
-                @acc
+                let makeTerm = TaggedTerm { tspan: form.pos, tscm: tform, tnode: TmMakeData(adtName, vinfo.tag, listRev(@termsRev), listRev(@ftysRev), targs) };
+                wrapBindingsRev(form.pos, tform, @bindingsRev, TaggedTerm {
+                    tspan: form.pos, tscm: tform,
+                    tnode: TmMatch(baseVar, [CoreArm { caPat: PatCtor(vinfo.vname, listRev(@patsRev)), caGuard: None, caBody: makeTerm }]),
+                })
             },
         },
 
@@ -2358,15 +2187,11 @@ acc <- TaggedTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) 
                 None -> (tyEffEmpty(), tyEffEmpty(), tyEffEmpty()),
             };
             match findEscapingLoopCtrl(scrut) {
-                Some((sp, kw)) -> match @ctx.kErr {
-                    None -> ctx.kErr <- Some(formatSpanDiagHint(
-                        "unsupported",
-                        sp,
-                        "'" + kw + "' cannot cross an effect handler boundary",
-                        "move '" + kw + "' into a value arm or outside the 'match ... effect' expression"
-                    )),
-                    Some(_) -> (),
-                },
+                Some((sp, kw)) -> setKCtxErrOnce(ctx, formatSpanDiagHint(
+                    "unsupported", sp,
+                    "'" + kw + "' cannot cross an effect handler boundary",
+                    "move '" + kw + "' into a value arm or outside the 'match ... effect' expression"
+                )),
                 None -> (),
             };
             let panicShadowed =
@@ -2419,10 +2244,7 @@ acc <- TaggedTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) 
                                         handlerHasL3 <- true;
                                         rwRev <- Cons((ea, AcL3Multi), @rwRev)
                                     },
-                                    Err(emsg) -> match @ctx.kErr {
-                                        None -> ctx.kErr <- Some(emsg),
-                                        Some(_) -> (),
-                                    },
+                                    Err(emsg) -> setKCtxErrOnce(ctx, emsg),
                                 }
                             );
                             opSpecsRev <- Cons((instParamTys, instRetTy, listRev(@rwRev)), @opSpecsRev)
@@ -2504,18 +2326,8 @@ acc <- TaggedTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) 
                             });
                             let opFnTy = TyArr(TyVoid, outerEff, instParamTys, instRetTy);
                             let (lamParams, lamBodyForm, lamPos) = lowerL12OpBody(instParamTys, instRetTy, rwForms);
-                            let opClsId = makeClsName(ctx, "eff_op");
-                            let (lps, fvs, lbd) = transLambda(ctx, lamParams, lamBodyForm, true);
-                            let (cName, cFvs) = defineFn(ctx, opClsId, lamPos, ScmMono(opFnTy), lps, fvs, lbd);
-                            let opClsTm = TaggedTerm {
-                                tspan: lamPos, tscm: ScmMono(opFnTy),
-                                tnode: mkClosureRefNode(ctx, lamPos, ScmMono(opFnTy), cName, cFvs),
-                            };
-                            let wrapScm = ScmMono(TyArr(TyVoid, TyVoid, [opFnTy], opFnTy));
-                            let wrapTm = TaggedTerm {
-                                tspan: lamPos, tscm: ScmMono(opFnTy),
-                                tnode: TmApplyDir(VarDecl { vname: "$eff$l3_op_l1", vscm: wrapScm }, [opClsTm]),
-                            };
+                            let opClsTm = liftLambdaClosure(ctx, lamPos, opFnTy, "eff_op", lamParams, lamBodyForm);
+                            let wrapTm = mkCoreDirCall(lamPos, "$eff$l3_op_l1", [opFnTy], opFnTy, [opClsTm]);
                             opTermsRev <- Cons(wrapTm, @opTermsRev);
                             opTermTysRev <- Cons(opFnTy, @opTermTysRev)
                         } else {
@@ -2527,19 +2339,9 @@ acc <- TaggedTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) 
                             let (lamParams, lamBodyForm) = buildL3OpHandlerForm(
                                 form.pos, instParamTys, instRetTy, matchResTy, outerEff, rwArms, kParamName, iresName, hasMulti
                             );
-                            let opClsId = makeClsName(ctx, "eff_op_l3");
-                            let (lps, fvs, lbd) = transLambda(ctx, lamParams, lamBodyForm, true);
-                            let (cName, cFvs) = defineFn(ctx, opClsId, form.pos, ScmMono(opHandlerTy), lps, fvs, lbd);
-                            let opClsTm = TaggedTerm {
-                                tspan: form.pos, tscm: ScmMono(opHandlerTy),
-                                tnode: mkClosureRefNode(ctx, form.pos, ScmMono(opHandlerTy), cName, cFvs),
-                            };
+                            let opClsTm = liftLambdaClosure(ctx, form.pos, opHandlerTy, "eff_op_l3", lamParams, lamBodyForm);
                             let wrapName = if (hasMulti) "$eff$l3_op_suspend_multi" else "$eff$l3_op_suspend";
-                            let wrapScm = ScmMono(TyArr(TyVoid, TyVoid, [opHandlerTy], opHandlerTy));
-                            let wrapTm = TaggedTerm {
-                                tspan: form.pos, tscm: ScmMono(opHandlerTy),
-                                tnode: TmApplyDir(VarDecl { vname: wrapName, vscm: wrapScm }, [opClsTm]),
-                            };
+                            let wrapTm = mkCoreDirCall(form.pos, wrapName, [opHandlerTy], opHandlerTy, [opClsTm]);
                             opTermsRev <- Cons(wrapTm, @opTermsRev);
                             opTermTysRev <- Cons(opHandlerTy, @opTermTysRev)
                         }
@@ -2552,13 +2354,7 @@ acc <- TaggedTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) 
                     evTermsRev <- Cons(evTm, @evTermsRev)
                 });
                 let scrutThunkTy = TyArr(TyVoid, innerEff, Nil, scrutTy);
-                let sClsId = makeClsName(ctx, "eff_scrut");
-                let (slps, sfvs, slbd) = transLambda(ctx, Nil, scrut, true);
-                let (scName, scFvs) = defineFn(ctx, sClsId, scrut.pos, ScmMono(scrutThunkTy), slps, sfvs, slbd);
-                let scrutThunkTm = TaggedTerm {
-                    tspan: scrut.pos, tscm: ScmMono(scrutThunkTy),
-                    tnode: mkClosureRefNode(ctx, scrut.pos, ScmMono(scrutThunkTy), scName, scFvs),
-                };
+                let scrutThunkTm = liftLambdaClosure(ctx, scrut.pos, scrutThunkTy, "eff_scrut", Nil, scrut);
                 let valParamName = ".eff_val_" + intToStr(kUnique(ctx));
                 let valParamVar = Form { pos: form.pos, ty: ScmMono(scrutTy), annot: None, node: ExVar(valParamName) };
                 let valBodyForm = match valArms {
@@ -2566,25 +2362,15 @@ acc <- TaggedTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) 
                     _ -> Form { pos: form.pos, ty: tform, annot: None, node: ExMatch(valParamVar, valArms) },
                 };
                 match findEscapingLoopCtrl(valBodyForm) {
-                    Some((sp, kw)) -> match @ctx.kErr {
-                        None -> ctx.kErr <- Some(formatSpanDiagHint(
-                            "unsupported",
-                            sp,
-                            "'" + kw + "' cannot cross a Layer 3 effect handler value arm boundary",
-                            "move '" + kw + "' outside the 'match ... effect' expression"
-                        )),
-                        Some(_) -> (),
-                    },
+                    Some((sp, kw)) -> setKCtxErrOnce(ctx, formatSpanDiagHint(
+                        "unsupported", sp,
+                        "'" + kw + "' cannot cross a Layer 3 effect handler value arm boundary",
+                        "move '" + kw + "' outside the 'match ... effect' expression"
+                    )),
                     None -> (),
                 };
                 let valHandlerTy = TyArr(TyVoid, outerEff, [scrutTy], matchResTy);
-                let vClsId = makeClsName(ctx, "eff_val_l3");
-                let (vlps, vfvs, vlbd) = transLambda(ctx, [VarDecl { vname: valParamName, vscm: ScmMono(scrutTy) }], valBodyForm, true);
-                let (vcName, vcFvs) = defineFn(ctx, vClsId, form.pos, ScmMono(valHandlerTy), vlps, vfvs, vlbd);
-                let valHandlerTm = TaggedTerm {
-                    tspan: form.pos, tscm: ScmMono(valHandlerTy),
-                    tnode: mkClosureRefNode(ctx, form.pos, ScmMono(valHandlerTy), vcName, vcFvs),
-                };
+                let valHandlerTm = liftLambdaClosure(ctx, form.pos, valHandlerTy, "eff_val_l3", [VarDecl { vname: valParamName, vscm: ScmMono(scrutTy) }], valBodyForm);
                 let handleL3Scm = ScmMono(TyArr(TyVoid, outerEff, Cons(scrutThunkTy, Cons(valHandlerTy, listRev(@handledAtomTysRev))), matchResTy));
                 TaggedTerm {
                     tspan: form.pos, tscm: tform,
@@ -2624,15 +2410,7 @@ acc <- TaggedTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) 
                         (ea, bodyF)
                     });
                     let (lamParams, lamBodyForm, lamPos) = lowerL12OpBody(instParamTys, instRetTy, rwForms);
-                    let opClsId = makeClsName(ctx, "eff_op");
-                    let (lps, fvs, lbd) = transLambda(ctx, lamParams, lamBodyForm, true);
-                    let (cName, cFvs) = defineFn(ctx, opClsId, lamPos, ScmMono(opFnTy), lps, fvs, lbd);
-                    let opClsTm = TaggedTerm {
-                        tspan: lamPos,
-                        tscm: ScmMono(opFnTy),
-                        tnode: mkClosureRefNode(ctx, lamPos, ScmMono(opFnTy), cName, cFvs),
-                    };
-                    opClsTermsRev <- Cons(opClsTm, @opClsTermsRev)
+                    opClsTermsRev <- Cons(liftLambdaClosure(ctx, lamPos, opFnTy, "eff_op", lamParams, lamBodyForm), @opClsTermsRev)
                 });
                 let mkPrefix = if (effIsL2) "$eff$mk_l2$" else "$eff$mk$";
                 let mkScm = ScmMono(TyArr(TyVoid, outerEff, listRev(@opFnTysRev), effAtomTy));
@@ -2650,14 +2428,7 @@ acc <- TaggedTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) 
                 ctx.kLocalRenames <- savedRenames
             };
             let scrutThunkTy = TyArr(TyVoid, innerEff, Nil, scrutTy);
-            let sClsId = makeClsName(ctx, "eff_scrut");
-            let (slps, sfvs, slbd) = transLambda(ctx, Nil, scrut, true);
-            let (scName, scFvs) = defineFn(ctx, sClsId, scrut.pos, ScmMono(scrutThunkTy), slps, sfvs, slbd);
-            let scrutThunkTm = TaggedTerm {
-                tspan: scrut.pos,
-                tscm: ScmMono(scrutThunkTy),
-                tnode: mkClosureRefNode(ctx, scrut.pos, ScmMono(scrutThunkTy), scName, scFvs),
-            };
+            let scrutThunkTm = liftLambdaClosure(ctx, scrut.pos, scrutThunkTy, "eff_scrut", Nil, scrut);
             if (!isL2) {
                 let handleFnScm = ScmMono(TyArr(TyVoid, outerEff, Cons(scrutThunkTy, listRev(@handledAtomTysRev)), scrutTy));
                 let handleTerm = TaggedTerm {
