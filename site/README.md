@@ -1,17 +1,23 @@
 # Sidra Official Website & Documentation Generator (`site/`)
 
-Pure Sidra static website and unified documentation generator (zero Node/Python build dependencies):
+Pure Sidra static website and unified documentation generator built directly on official `sidra-lang` packages (zero Node/Python build dependencies):
 
-- **HTML DSL (`src/html.sdr`)**: Type-safe composable HTML builder with automatic text/attribute escaping.
-- **Markdown Renderer (`src/markdown.sdr`)**: Renders `docs/GETTING_STARTED.md`, `docs/SPEC.md`, `docs/PACKAGES_AND_TARGETS.md`, `docs/DEBUGGING.md`, `AGENT_GUIDE.md`, and `formal/SPEC.md` with GitHub-compatible heading anchors, right-hand TOC, pipe tables, copy buttons, relative cross-doc link rewriting, and Sidra/Shell/TOML syntax highlighting (`src/highlight.sdr`).
-- **API Reference (`src/api.sdr`)**: Extracts `std.*` and `sys.*` metadata live via `sidra doc --json` (parsed by `src/json_mini.sdr`) and renders `/api/index.html` plus per-module pages with cross-module type links.
-- **Frontend Interactivity (`web/src/main.sdr`)**: Compiled via `sidra build --target js` into a zero-dependency ES Module (`assets/sidra-web.mjs`) powering instant search (`/` or `Cmd+K`), light/dark/system theme cycling, TOC scroll-spy, and copy labels, wired to the DOM by `web/boot.mjs`.
-- **Built-in Link Verifier (`--verify-links`)**: Checks every internal relative `href`/`src` and `#anchor` fragment across all generated HTML pages.
+- **`sidra-lang/html.sdr`**: Type-safe HTML5 combinators, `Document` builder, and O(N) XSS-safe renderer (used by both `site/` and `site/web/`).
+- **`sidra-lang/markdown.sdr`**: CommonMark + GFM Markdown parser & AST; `src/md_render.sdr` is a thin AST-to-`html.Node` adapter adding GitHub-compatible heading anchors, TOC extraction, cross-doc relative link rewriting, and syntax highlighting.
+- **`sidra-lang/json.sdr`**: RFC 8259 JSON parser & serializer for `sidra doc --json` and `search-index.json` (used by both `site/` and `site/web/`).
+- **`sidra-lang/cli.sdr`**: Declarative CLI option/flag parsing and `--help` output.
+- **Thin site glue**:
+  - `src/highlight.sdr`: Lexical syntax highlighter for Sidra (with cross-module type links), Shell, and TOML.
+  - `src/api.sdr`: Extracts `std.*` / `sys.*` metadata via `sidra doc --json` and renders `/api/index.html` + per-module pages.
+  - `src/home.sdr` & `src/theme.sdr`: Bourbon Sidra minimalist flat homepage, layout chrome, and stylesheet.
+  - `src/main.sdr`: Generator entry point + built-in `--verify-links` relative path & `#anchor` verifier.
+  - `web/src/main.sdr` + `web/boot.mjs`: Pure Sidra `--target js` zero-dependency ES Module (`assets/sidra-web.mjs`) for instant search (`/` or `Cmd+K`), theme cycling, TOC scroll-spy, and copy labels.
 
 ## Local Build & Preview
 
 ```sh
 cd site
+sidra fetch && (cd web && sidra fetch)
 sidra check && (cd web && sidra check)
 sidra run --release -- --repo-root .. --out _site --verify-links
 ```
