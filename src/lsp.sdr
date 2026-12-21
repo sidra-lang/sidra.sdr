@@ -74,9 +74,11 @@ use ast.{
     ModDef,
     ModUse,
     patBindsName,
+    boundMapIsBound,
     anyChild,
     eachChild
 }
+use ast.walk.{CwOuter, mkScopeOpts, SaContinue, SaStop, boundMapFromList, anyFormScoped}
 use diag.{SourceFile}
 use parser.parseFileModuleInFile
 use loader.{loaderCanonicalPath, loaderRemoveOverlay}
@@ -1153,46 +1155,11 @@ def makeQuickFixAction(title: String, uri: String, text: String, editStart: Int,
     }
 }
 
-def formUsesLocalName(f: Form, targetName: String): Bool = match f.node {
-    ExVar(n) -> n == targetName,
-    ExAbs(ps, _, _, body) ->
-        !any(ps, (vd: VarDecl) -> vd.vname == targetName) && formUsesLocalName(body, targetName),
-    ExLet(vd, rhs, body) ->
-        formUsesLocalName(rhs, targetName) || (vd.vname != targetName && formUsesLocalName(body, targetName)),
-    ExFor(pat, iter, body, stopOpt) ->
-        formUsesLocalName(iter, targetName)
-        || any(stopOpt, sc -> formUsesLocalName(sc, targetName))
-        || match body.node {
-            ExLoopContract(invs, decs, innerBody) ->
-                any(invs, ((_, x)) -> formUsesLocalName(x, targetName))
-                || any(decs, ((_, x)) -> formUsesLocalName(x, targetName))
-                || (!patBindsName(pat, targetName) && formUsesLocalName(innerBody, targetName)),
-            _ -> !patBindsName(pat, targetName) && formUsesLocalName(body, targetName),
-        },
-    ExMatch(scrut, arms) ->
-        formUsesLocalName(scrut, targetName) || any(arms, (arm: MatchArm) ->
-            !patBindsName(arm.pat, targetName)
-            && (any(arm.guard, g -> formUsesLocalName(g, targetName)) || formUsesLocalName(arm.body, targetName))
-        ),
-    ExHandle(scrut, valArms, effArms) ->
-        formUsesLocalName(scrut, targetName)
-        || any(valArms, (arm: MatchArm) ->
-            !patBindsName(arm.pat, targetName)
-            && (any(arm.guard, g -> formUsesLocalName(g, targetName)) || formUsesLocalName(arm.body, targetName))
-        )
-        || any(effArms, (ea: EffectArm) -> {
-            let shadowed = any(ea.eaArgPats, p -> patBindsName(p, targetName))
-                || match ea.eaContVar { Some(kv) -> kv == targetName, None -> false };
-            !shadowed && (any(ea.eaGuard, g -> formUsesLocalName(g, targetName)) || formUsesLocalName(ea.eaBody, targetName))
-        }),
-    ExContract(fc, b) ->
-        any(contractNonEnsForms(fc, b), h -> formUsesLocalName(h, targetName))
-        || any(fc.fcEnsures, (ec: EnsuresClause) -> {
-            let shadowed = match ec.ecBind { Some(bn) -> bn == targetName, None -> false };
-            !shadowed && formUsesLocalName(ec.ecExpr, targetName)
-        }),
-    _ -> anyChild(f, c -> formUsesLocalName(c, targetName)),
-}
+def formUsesLocalName(f: Form, targetName: String): Bool =
+    anyFormScoped(f, mapNew(), mkScopeOpts(false, false, CwOuter), (node, bnd) -> match node.node {
+        ExVar(n) if (n == targetName && !boundMapIsBound(bnd, n)) -> SaStop,
+        _ -> SaContinue,
+    })
 
 def spansOverlap(s1: Int, e1: Int, s2: Int, e2: Int): Bool =
     s1 <= e2 && s2 <= e1
@@ -1211,6 +1178,32 @@ def addUnusedVarQuickFix(
             ), @outRev)
         }
     }
+
+def collectMatchArmUnusedVarFixes(
+    uri: String, src: String, fPos: Span, scrutEnd: Int, arms: List MatchArm,
+    fileId: Int, reqStart: Int, reqEnd: Int,
+    seen: Map String Bool, outRev: Cell (List Value)
+): Void = {
+    let prevArmEnd = cell (if (scrutEnd > fPos.start) scrutEnd else fPos.start);
+    forEach(arms, (arm: MatchArm) -> {
+        let patLo = @prevArmEnd;
+        let patHi = if (arm.body.pos.start > patLo) arm.body.pos.start else fPos.end;
+        let patNames: Cell (List String) = cell Nil;
+        collectPatVarNames(arm.pat, patNames);
+        forEach(listRev(@patNames), vn -> {
+            let gUsed = any(arm.guard, g -> formUsesLocalName(g, vn));
+            if (!strStartsWith(vn, "_") && !gUsed && !formUsesLocalName(arm.body, vn)) {
+                let (bs, be) = findIdentInSpan(src, vn, patLo, patHi);
+                if (be > bs && strSlice(src, bs, be) == vn) {
+                    addUnusedVarQuickFix(uri, src, vn, bs, be, reqStart, reqEnd, seen, outRev)
+                }
+            }
+        });
+        forEach(arm.guard, g -> collectUnusedVarFixesInForm(uri, src, g, fileId, reqStart, reqEnd, seen, outRev));
+        collectUnusedVarFixesInForm(uri, src, arm.body, fileId, reqStart, reqEnd, seen, outRev);
+        if (arm.body.pos.end > @prevArmEnd) prevArmEnd <- arm.body.pos.end
+    })
+}
 
 def collectUnusedVarFixesInForm(
     uri: String, src: String, f: Form, fileId: Int,
@@ -1260,47 +1253,11 @@ def collectUnusedVarFixesInForm(
         },
         ExMatch(scrut, arms) -> {
             collectUnusedVarFixesInForm(uri, src, scrut, fileId, reqStart, reqEnd, seen, outRev);
-            let prevArmEnd = cell (if (scrut.pos.end > f.pos.start) scrut.pos.end else f.pos.start);
-            forEach(arms, (arm: MatchArm) -> {
-                let patLo = @prevArmEnd;
-                let patHi = if (arm.body.pos.start > patLo) arm.body.pos.start else f.pos.end;
-                let patNames: Cell (List String) = cell Nil;
-                collectPatVarNames(arm.pat, patNames);
-                forEach(listRev(@patNames), vn -> {
-                    let gUsed = any(arm.guard, g -> formUsesLocalName(g, vn));
-                    if (!strStartsWith(vn, "_") && !gUsed && !formUsesLocalName(arm.body, vn)) {
-                        let (bs, be) = findIdentInSpan(src, vn, patLo, patHi);
-                        if (be > bs && strSlice(src, bs, be) == vn) {
-                            addUnusedVarQuickFix(uri, src, vn, bs, be, reqStart, reqEnd, seen, outRev)
-                        }
-                    }
-                });
-                forEach(arm.guard, g -> collectUnusedVarFixesInForm(uri, src, g, fileId, reqStart, reqEnd, seen, outRev));
-                collectUnusedVarFixesInForm(uri, src, arm.body, fileId, reqStart, reqEnd, seen, outRev);
-                if (arm.body.pos.end > @prevArmEnd) prevArmEnd <- arm.body.pos.end
-            })
+            collectMatchArmUnusedVarFixes(uri, src, f.pos, scrut.pos.end, arms, fileId, reqStart, reqEnd, seen, outRev)
         },
         ExHandle(scrut, valArms, effArms) -> {
             collectUnusedVarFixesInForm(uri, src, scrut, fileId, reqStart, reqEnd, seen, outRev);
-            let prevArmEnd = cell (if (scrut.pos.end > f.pos.start) scrut.pos.end else f.pos.start);
-            forEach(valArms, (arm: MatchArm) -> {
-                let patLo = @prevArmEnd;
-                let patHi = if (arm.body.pos.start > patLo) arm.body.pos.start else f.pos.end;
-                let patNames: Cell (List String) = cell Nil;
-                collectPatVarNames(arm.pat, patNames);
-                forEach(listRev(@patNames), vn -> {
-                    let gUsed = any(arm.guard, g -> formUsesLocalName(g, vn));
-                    if (!strStartsWith(vn, "_") && !gUsed && !formUsesLocalName(arm.body, vn)) {
-                        let (bs, be) = findIdentInSpan(src, vn, patLo, patHi);
-                        if (be > bs && strSlice(src, bs, be) == vn) {
-                            addUnusedVarQuickFix(uri, src, vn, bs, be, reqStart, reqEnd, seen, outRev)
-                        }
-                    }
-                });
-                forEach(arm.guard, g -> collectUnusedVarFixesInForm(uri, src, g, fileId, reqStart, reqEnd, seen, outRev));
-                collectUnusedVarFixesInForm(uri, src, arm.body, fileId, reqStart, reqEnd, seen, outRev);
-                if (arm.body.pos.end > @prevArmEnd) prevArmEnd <- arm.body.pos.end
-            });
+            collectMatchArmUnusedVarFixes(uri, src, f.pos, scrut.pos.end, valArms, fileId, reqStart, reqEnd, seen, outRev);
             forEach(effArms, (ea: EffectArm) -> {
                 let headHi = if (ea.eaBody.pos.start > ea.eaPos.start) ea.eaBody.pos.start else ea.eaPos.end;
                 let patNames: Cell (List String) = cell Nil;

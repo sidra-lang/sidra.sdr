@@ -21052,8 +21052,9 @@ assert_eq "p21_hash_map_tysubst_rel" "39|36|-1|42|1" "$T80_OPT_OUT"
 
 T80_UNIT="$TMP_DIR/t80_tysubst_unit"
 rm -rf "$T80_UNIT"
-mkdir -p "$T80_UNIT/src/infer"
+mkdir -p "$T80_UNIT/src/ast" "$T80_UNIT/src/infer"
 cp src/ast.sdr "$T80_UNIT/src/ast.sdr"
+cp src/ast/walk.sdr "$T80_UNIT/src/ast/walk.sdr"
 cp src/host_ffi.sdr "$T80_UNIT/src/host_ffi.sdr"
 cp src/diag.sdr "$T80_UNIT/src/diag.sdr"
 cp src/sym.sdr "$T80_UNIT/src/sym.sdr"
@@ -24820,9 +24821,10 @@ assert_eq "p43_ctor_expected_types" "1:2:3" "$("$T89_ROOT/p43_ctor_expected$EXE_
 
 # Case E: SymTable + >2M fresh-slot identity + overlapUnify whitebox unit test
 T89_SYM="$T89_ROOT/sym_unit"
-mkdir -p "$T89_SYM/src/infer"
+mkdir -p "$T89_SYM/src/ast" "$T89_SYM/src/infer"
 cp src/sym.sdr "$T89_SYM/src/sym.sdr"
 cp src/ast.sdr "$T89_SYM/src/ast.sdr"
+cp src/ast/walk.sdr "$T89_SYM/src/ast/walk.sdr"
 cp src/host_ffi.sdr "$T89_SYM/src/host_ffi.sdr"
 cp src/diag.sdr "$T89_SYM/src/diag.sdr"
 cp src/infer/unify.sdr "$T89_SYM/src/infer/unify.sdr"

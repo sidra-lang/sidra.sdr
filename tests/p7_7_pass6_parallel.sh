@@ -10,8 +10,9 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # (a) FrozenMap & FrozenSet unit test (empty, collisions, overlay, 2048 keys, Send across spawn)
 # ---------------------------------------------------------------------------
 FM_UNIT="$TMP_DIR/frozen_map_unit"
-mkdir -p "$FM_UNIT/src/infer"
+mkdir -p "$FM_UNIT/src/ast" "$FM_UNIT/src/infer"
 cp src/ast.sdr "$FM_UNIT/src/ast.sdr"
+cp src/ast/walk.sdr "$FM_UNIT/src/ast/walk.sdr"
 cp src/host_ffi.sdr "$FM_UNIT/src/host_ffi.sdr"
 cp src/diag.sdr "$FM_UNIT/src/diag.sdr"
 cp src/sym.sdr "$FM_UNIT/src/sym.sdr"
@@ -514,3 +515,38 @@ for mode_name, sub_src, expect_rc in [("chain_err", chain_err_sub, 1), ("chain_g
 
 print("PASS [p7_7_pass6_parallel]: FrozenMap/FrozenSet unit, closed self/fwd recursion parallel Pass 6, J=1/4/8 determinism, multi-error/leak fallback, intervening fwd-ph, LSP Pass5+6 chain & .sdri parity verified")
 PYEOF
+
+# (f) ExFor binder shadowing a top-level mutable global must not leak a spurious dep in scanFormRecForPar
+FOR_SHADOW_DIR="$TMP_DIR/for_shadow_par"
+mkdir -p "$FOR_SHADOW_DIR/src"
+cat > "$FOR_SHADOW_DIR/sidra.toml" << 'EOF'
+[package]
+name = "for_shadow_par"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$FOR_SHADOW_DIR/src/main.sdr" << 'EOF'
+use std.list.listLen
+use std.str.intToStr
+
+def item: Cell Int = cell 99
+
+def sumShadowed(xs: List Int): Int = {
+    let acc = cell 0;
+    for item in xs {
+        acc <- @acc + item
+    };
+    @acc
+}
+
+def main(): Void = {
+    let _ = listLen([1, 2]);
+    let s = sumShadowed([10, 20, 12]);
+    let g = @item;
+    printLn(intToStr(s) + ":" + intToStr(g))
+}
+EOF
+FOR_SH_J1="$(SIDRA_JOBS=1 "$SIDRA_BIN" run --no-cache --runtime "$SIDRA_RUNTIME" "$FOR_SHADOW_DIR/src/main.sdr")"
+FOR_SH_J4="$(SIDRA_JOBS=4 "$SIDRA_BIN" run --no-cache --runtime "$SIDRA_RUNTIME" "$FOR_SHADOW_DIR/src/main.sdr")"
+assert_eq "p7_7_for_shadow_j1" "42:99" "$FOR_SH_J1"
+assert_eq "p7_7_for_shadow_j4" "42:99" "$FOR_SH_J4"
