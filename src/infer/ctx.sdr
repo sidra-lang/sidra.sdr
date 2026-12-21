@@ -1,0 +1,303 @@
+// `InferCtx` Lifecycle Management, Frozen Parallel Snapshots, and Per-Def Scratchpad Resets (`infer.ctx`)
+
+use std.option.{Option, Some, None}
+use std.list.{listMap, listRev}
+use std.control.forEach
+use std.vec.vecToList
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapLen, mapKeys, mapEntries}
+use ast.{Type, tyEffEmpty, hasAnyTypeVar, ConstraintSpec, Scheme}
+use sym.symResolve
+pub use infer.unify.{
+    InferProgEnv, DefScratchpad, emptyInferProgEnv, defaultDefScratchpad, mkInferCtx,
+    initInferCtxFor, initInferCtx, newConcreteQueryInferCtx
+}
+use infer.unify.{
+    ConceptInfo, InstanceInfo, TtNone,
+    FrozenMap, freezeMap, freezeSet, freezeVecStr,
+    ConceptSpecInfo, FrozenInstanceInfo, ParFrozenCtx, ParInferSnapshot,
+    InferCtx, EnvBase, EnvBaseFrozen, tySubstWithCap, renameGlobalModeVarsForPar,
+    zonkType, instancesForConcept
+}
+
+/// Extract the shared program-level registry view from an existing `InferCtx`.
+pub def progEnvFromCtx(ctx: InferCtx): InferProgEnv = InferProgEnv {
+    ipeTyConKinds: ctx.mutTyConKinds,
+    ipeAliasReg: ctx.mutAliasReg,
+    ipeAdtReg: ctx.mutAdtReg,
+    ipeAdtNames: ctx.mutAdtNames,
+    ipeCtorToAdt: ctx.mutCtorToAdt,
+    ipeModeAdtSet: ctx.mutModeAdtSet,
+    ipeAdtParamVar: ctx.mutAdtParamVar,
+    ipeAdtParamEffVar: ctx.mutAdtParamEffVar,
+    ipeRawAdtFields: ctx.mutRawAdtFields,
+    ipeParamMemo: ctx.mutParamMemo,
+    ipeAdtHktMemo: ctx.mutAdtHktMemo,
+    ipeGlobalValSet: ctx.mutGlobalValSet,
+    ipeGlobalValTypes: ctx.mutGlobalValTypes,
+    ipeTopGlobalDeps: ctx.mutTopGlobalDeps,
+    ipeTopRevDeps: ctx.mutTopRevDeps,
+    ipeDefExtraGlobalCaps: ctx.mutDefExtraGlobalCaps,
+    ipeExternSet: ctx.mutExternSet,
+    ipeConceptReg: ctx.mutConceptReg,
+    ipeInstanceReg: @ctx.instanceReg,
+    ipeSyms: ctx.syms,
+    ipeInstanceByConcept: ctx.mutInstanceByConcept,
+    ipeConceptMethods: ctx.mutConceptMethods,
+    ipeDefModOwner: ctx.mutDefModOwner,
+    ipeFrozenCtx: ctx.frozenCtx,
+    ipeEffectReg: ctx.mutEffectReg,
+    ipeEffectsActive: ctx.mutEffectsActive,
+    ipeEffStdlibDefs: ctx.mutEffStdlibDefs,
+    ipeAutoConceptOk: ctx.mutAutoConceptOk,
+    ipeIsFreestanding: ctx.isFreestanding,
+}
+
+pub def cloneInferCtxForRecheck(ctx: InferCtx): InferCtx = {
+    let zonkedGlobalValTypes: Map String Type = mapWithCapacity(mapLen(ctx.mutGlobalValTypes) + 4);
+    forEach(vecToList(mapKeys(ctx.mutGlobalValTypes)), k ->
+        forEach(mapGet(ctx.mutGlobalValTypes, k), v -> mapInsert(zonkedGlobalValTypes, k, zonkType(ctx.subst, v)))
+    );
+    mkInferCtx(
+        InferProgEnv { ..progEnvFromCtx(ctx), ipeGlobalValTypes: zonkedGlobalValTypes },
+        DefScratchpad { ..defaultDefScratchpad(), dsSuppressWarnDep: true, dsCurDefEffectsActive: @ctx.curDefEffectsActive }
+    )
+}
+
+pub def cloneInferCtxForRecheckFast(cleanCtx: InferCtx): InferCtx =
+    mkInferCtx(
+        progEnvFromCtx(cleanCtx),
+        DefScratchpad { ..defaultDefScratchpad(), dsSuppressWarnDep: true, dsCurDefEffectsActive: @cleanCtx.curDefEffectsActive }
+    )
+
+pub def cloneInferCtxForPass6Retry(
+    ctx: InferCtx,
+    initUnique: Int,
+    initKindUnique: Int,
+    initWarnedDep: Map String Bool
+): InferCtx =
+    mkInferCtx(
+        InferProgEnv { ..progEnvFromCtx(ctx), ipeParamMemo: cell mapNew(), ipeAdtHktMemo: cell mapNew() },
+        DefScratchpad {
+            ..defaultDefScratchpad(),
+            dsUnique: initUnique,
+            dsKindUnique: initKindUnique,
+            dsWarnedDep: initWarnedDep,
+            dsSuppressWarnDep: @ctx.suppressWarnDep,
+            dsCurDefEffectsActive: @ctx.curDefEffectsActive,
+        }
+    )
+
+pub def freezeInstByConceptForPar(ctx: InferCtx): FrozenMap (List FrozenInstanceInfo) = {
+    let instByCName: Map String (List FrozenInstanceInfo) = mapWithCapacity(mapLen(ctx.mutInstanceByConcept) + 8);
+    forEach(mapEntries(ctx.mutInstanceByConcept), (entry: (Int, List InstanceInfo)) -> {
+        let (cid, insts) = entry;
+        let cname = symResolve(ctx.syms, cid);
+        if (cname != "") {
+            let fInsts = listMap(insts, (ii: InstanceInfo) -> FrozenInstanceInfo {
+                fiiTypeParams: ii.typeParams,
+                fiiConstraints: ii.constraints,
+                fiiTargetTypes: ii.targetTypes,
+                fiiIsNegative: ii.isNegative,
+                fiiGlobalDeps: ii.instGlobalDeps,
+                fiiExtraGlobalCaps: ii.instExtraGlobalCaps,
+                fiiHasLocalImpl: ii.instHasLocalImpl,
+            });
+            mapInsert(instByCName, cname, fInsts)
+        }
+    });
+    freezeMap(instByCName)
+}
+
+pub def freezeGlobalValTypesSafe(ctx: InferCtx): FrozenMap Type = {
+    let out: Map String Type = mapWithCapacity(mapLen(ctx.mutGlobalValTypes) + 4);
+    let nextId = cell 1;
+    forEach(mapEntries(ctx.mutGlobalValTypes), entry -> {
+        let (gn, gty) = entry;
+        let zty = zonkType(ctx.subst, gty);
+        mapInsert(out, gn, renameGlobalModeVarsForPar(zty, nextId))
+    });
+    freezeMap(out)
+}
+
+pub def buildParFrozenCtx(ctx: InferCtx): ParFrozenCtx = {
+    let cSpecs: Map String ConceptSpecInfo = mapWithCapacity(mapLen(ctx.mutConceptReg) + 8);
+    forEach(mapEntries(ctx.mutConceptReg), (entry: (String, ConceptInfo)) -> {
+        let (k, ci) = entry;
+        mapInsert(cSpecs, k, ConceptSpecInfo {
+            csiConceptName: ci.conceptName,
+            csiTypeParams: ci.typeParams,
+            csiParamKinds: ci.paramKinds,
+            csiSuperclasses: ci.superclasses,
+            csiFundeps: ci.fundeps,
+            csiIsAuto: ci.isAuto,
+            csiIsBuiltinAuto: ci.isBuiltinAuto,
+        })
+    });
+    let closedGlobalTypes: Map String Type = mapNew();
+    let unresolvedGlobals: Map String Bool = mapNew();
+    forEach(mapEntries(ctx.mutGlobalValTypes), entry -> {
+        let (gn, gty) = entry;
+        let zty = zonkType(ctx.subst, gty);
+        if (hasAnyTypeVar(zty)) {
+            mapInsert(unresolvedGlobals, gn, true)
+        } else {
+            mapInsert(closedGlobalTypes, gn, zty)
+        }
+    });
+    forEach(mapKeys(ctx.mutGlobalValSet), gn ->
+        if (!mapContains(closedGlobalTypes, gn)) {
+            mapInsert(unresolvedGlobals, gn, true)
+        }
+    );
+    let autoPosRev: Cell (List Type) = cell Nil;
+    forEach(mapEntries(ctx.mutConceptReg), (entry: (String, ConceptInfo)) -> {
+        let (cname, ci) = entry;
+        if (ci.isAuto) {
+            forEach(instancesForConcept(ctx, cname), (ii: InstanceInfo) ->
+                if (!ii.isNegative) {
+                    match ii.targetTypes {
+                        Cons(t0, Nil) -> autoPosRev <- Cons(t0, @autoPosRev),
+                        _ -> (),
+                    }
+                }
+            )
+        }
+    });
+    ParFrozenCtx {
+        pfcTyConKinds: freezeMap(ctx.mutTyConKinds),
+        pfcAliasReg: freezeMap(ctx.mutAliasReg),
+        pfcAdtReg: freezeMap(ctx.mutAdtReg),
+        pfcAdtNames: freezeVecStr(ctx.mutAdtNames),
+        pfcCtorToAdt: freezeMap(ctx.mutCtorToAdt),
+        pfcModeAdtSet: freezeSet(ctx.mutModeAdtSet),
+        pfcAdtParamVar: freezeMap(ctx.mutAdtParamVar),
+        pfcAdtParamEffVar: freezeMap(ctx.mutAdtParamEffVar),
+        pfcGlobalValSet: freezeSet(ctx.mutGlobalValSet),
+        pfcGlobalValTypes: freezeMap(closedGlobalTypes),
+        pfcUnresolvedGlobals: freezeSet(unresolvedGlobals),
+        pfcTopGlobalDeps: freezeMap(ctx.mutTopGlobalDeps),
+        pfcDefExtraGlobalCaps: freezeMap(ctx.mutDefExtraGlobalCaps),
+        pfcExternSet: freezeSet(ctx.mutExternSet),
+        pfcConceptSpecs: freezeMap(cSpecs),
+        pfcInstByConcept: freezeInstByConceptForPar(ctx),
+        pfcConceptMethods: freezeMap(ctx.mutConceptMethods),
+        pfcDefModOwner: freezeMap(ctx.mutDefModOwner),
+        pfcAutoPosTargets: listRev(@autoPosRev),
+        pfcEffectReg: freezeMap(ctx.mutEffectReg),
+        pfcEffectsActive: @ctx.mutEffectsActive,
+        pfcEffStdlibDefs: freezeMap(ctx.mutEffStdlibDefs),
+        pfcIsFreestanding: ctx.isFreestanding,
+    }
+}
+
+pub def buildParInferSnapshot(
+    ctxSnap: ParFrozenCtx,
+    baseFrozen: FrozenMap Scheme,
+    overlayOpt: Option (FrozenMap Scheme)
+): ParInferSnapshot =
+    ParInferSnapshot {
+        pisCtx: ctxSnap,
+        pisBase: baseFrozen,
+        pisOverlay: overlayOpt,
+    }
+
+pub def initWorkerInferCtx(snap: ParInferSnapshot): (InferCtx, EnvBase) = {
+    let ctx = mkInferCtx(
+        InferProgEnv {
+            ..emptyInferProgEnv(false, snap.pisCtx.pfcIsFreestanding),
+            ipeFrozenCtx: Some(snap.pisCtx),
+            ipeAutoConceptOk: cell (Some(mapNew())),
+        },
+        DefScratchpad {
+            ..defaultDefScratchpad(),
+            dsSubst: tySubstWithCap(1024),
+            dsPendingWarnsRev: Some(cell Nil),
+        }
+    );
+    (ctx, EnvBaseFrozen(snap.pisBase, snap.pisOverlay))
+}
+
+/// Reset per-definition effect solver scratchpad cells after `solveDefEffConstraints`.
+pub def resetDefEffScratchpad(ctx: InferCtx): Void = {
+    ctx.effConstraints <- Nil;
+    ctx.effParamVarsRev <- Nil;
+    ctx.curEffAllowOnlyParamVars <- false;
+    ctx.curDefIsVerified <- false;
+    ctx.reflectTrySpans <- Nil;
+    ctx.pendingReifyEffs <- Nil
+}
+
+/// Reset per-member scratchpad cells inside a multi-definition unannotated SCC
+/// (`inferCleanUnannSccs`), preserving SCC-accumulated `pendingFields`, `pendingNumLits`,
+/// and effect solver lists (`effConstraints`, `effParamVarsRev`, `reflectTrySpans`,
+/// `pendingReifyEffs`, `boundaryEscapeChecks`) until SCC-level solving completes.
+pub def resetDefSccMemberScratchpad(ctx: InferCtx, modName: String, effectsActive: Bool): Void = {
+    ctx.curMod <- modName;
+    ctx.curGiven <- Nil;
+    ctx.curAnnotVs <- Nil;
+    ctx.wanted <- Nil;
+    ctx.curDefOuterCap <- None;
+    ctx.curDefOuterCapsRev <- Nil;
+    ctx.curDefOuterSeenCaps <- mapNew();
+    ctx.curDefEffectsActive <- effectsActive;
+    ctx.curEffRow <- tyEffEmpty();
+    ctx.curEffAllowOnlyParamVars <- false
+}
+
+/// Reset per-definition inference scratchpad cells before checking a single definition body.
+pub def resetDefScratchpad(
+    ctx: InferCtx,
+    modName: String,
+    defIdent: String,
+    givenCs: List ConstraintSpec,
+    annotVs: List String,
+    outerCapOpt: Option Type,
+    effectsActive: Bool,
+    allowOnlyParamVars: Bool,
+    isVerified: Bool,
+    preserveEffParamVars: Bool
+): Void = {
+    resetDefSccMemberScratchpad(ctx, modName, effectsActive);
+    if (defIdent != "") { ctx.curDefIdent <- defIdent };
+    ctx.curGiven <- givenCs;
+    ctx.curAnnotVs <- annotVs;
+    ctx.externalCaps <- Nil;
+    ctx.curDefOuterCap <- outerCapOpt;
+    ctx.curDefMatchedInsts <- Nil;
+    ctx.curDefUnresolvedConcepts <- Nil;
+    ctx.pendingFields <- Nil;
+    ctx.pendingNumLits <- Nil;
+    ctx.curEffAllowOnlyParamVars <- allowOnlyParamVars;
+    ctx.curDefIsVerified <- isVerified;
+    ctx.effConstraints <- Nil;
+    if (!preserveEffParamVars) { ctx.effParamVarsRev <- Nil };
+    ctx.boundaryScopes <- Nil;
+    ctx.boundaryEscapeChecks <- Nil;
+    ctx.inReifyDepth <- 0;
+    ctx.enclosingEffRows <- Nil;
+    ctx.reflectTrySpans <- Nil;
+    ctx.pendingReifyEffs <- Nil
+}
+
+/// Reset loop/defer/lambda/worker-local scratchpad cells before running a parallel worker task
+/// or after rolling back a failed sequential Pass 6 definition.
+pub def resetDefControlScratchpad(ctx: InferCtx): Void = {
+    ctx.lamStack <- Nil;
+    ctx.lamDepth <- 0;
+    ctx.specPauseMaxDepth <- 0;
+    ctx.inLoop <- false;
+    ctx.inDefer <- false;
+    ctx.inContract <- false;
+    ctx.tryTarget <- TtNone
+}
+
+/// Clear transient per-definition constraint/capture scratchpad cells after finishing or rolling back a def.
+pub def clearDefPostScratchpad(ctx: InferCtx): Void = {
+    ctx.queryLogRev <- None;
+    ctx.curDefOuterCap <- None;
+    ctx.externalCaps <- Nil;
+    ctx.curGiven <- Nil;
+    ctx.curAnnotVs <- Nil;
+    ctx.curDefMatchedInsts <- Nil;
+    ctx.curDefUnresolvedConcepts <- Nil
+}
