@@ -775,4 +775,116 @@ def main(): Void = ()
 EOF
 expect_check_fail "n07_r1_multi_effect_reify_ambig" "$TMP_DIR/n07_r1_multi_effect_reify_ambig.sdr" "error\[type\].*ambiguous target container type for 'reify'"
 
+# ============================================================================
+# 10. R2 Review Regressions (deferred '?' resolution for unannotated operand
+#     and late call-site return types: Rule 1 compatibility across unannotated,
+#     param-annotated, and full-signature forms, plus direct-style Rule 2)
+# ============================================================================
+cat > "$TMP_DIR/t10_r2_deferred_try_resolution.sdr" << 'EOF'
+use std.eff.{Fail, runFail}
+use std.show.show
+
+def doneRes(x: Int): Result Int String = Ok(x + 1)
+def doneOpt(x: Int): Option Int = Some(x + 1)
+def feed(f: a -> b / e, x: a): b / e = f(x)
+
+def implicitOperand(x: Result Int String): Int / Fail String = {
+    let f = y -> { let n = y?; Ok(n + 1) };
+    match f(x) { Ok(n) -> n, Err(_) -> 17 }
+}
+
+def annotatedOperand(x: Result Int String): Int / Fail String = {
+    let f = (y: Result Int String) -> { let n = y?; Ok(n + 1) };
+    match f(x) { Ok(n) -> n, Err(_) -> 17 }
+}
+
+def implicitOperandDone(x: Result Int String): Int / Fail String = {
+    let f = y -> { let n = y?; doneRes(n) };
+    match f(x) { Ok(n) -> n, Err(_) -> 17 }
+}
+
+def feedOperand(x: Result Int String): Int / Fail String = {
+    let r = feed(y -> { let n = y?; Ok(n + 1) }, x);
+    match r { Ok(n) -> n, Err(_) -> 17 }
+}
+
+def lateRetUnann(x: Result Int String): Int / Fail String = {
+    let f = z -> { let _ = x?; z };
+    match f(Ok(1)) { Ok(n) -> n, Err(_) -> 17 }
+}
+
+def lateRetAnn(x: Result Int String): Int / Fail String = {
+    let f = (z: Result Int String) -> { let _ = x?; z };
+    match f(Ok(1)) { Ok(n) -> n, Err(_) -> 17 }
+}
+
+def optDoneUnann(x: Option Int): Option Int = reify {
+    let a = { let f = y -> { let n = y?; doneOpt(n) }; f(x) };
+    match a { Some(n) -> n, None -> 17 }
+}
+
+def optRetUnann(x: Option Int): Option Int = reify {
+    let a = { let f = z -> { let _ = x?; z }; f(Some(1)) };
+    match a { Some(n) -> n, None -> 17 }
+}
+
+def rule2LateNum(x: Result Int String): Int / Fail String = {
+    let f = z -> { let _ = x?; z };
+    f(42)
+}
+
+def rule2Unwrap(x: Result Int String): Int / Fail String = {
+    let f = y -> y?;
+    f(x)
+}
+
+def rule2ReifyUnannNum(x: Option Int) = reify {
+    let f = z -> { let _ = x?; z };
+    f(42)
+}
+
+def rule2ListUnwrap(): List Int = reify {
+    let f = y -> y?;
+    f([1, 2, 3])
+}
+
+def mapOkRigid(xs: List (Result a e)): List a / Fail e = map(xs, y -> y?)
+
+def nestedDeferred(x: Result Int String): Int / Fail String = {
+    let outer = y -> {
+        let inner = z -> { let _ = y?; z };
+        inner(Ok(1))
+    };
+    match outer(x) { Ok(n) -> n, Err(_) -> 17 }
+}
+
+def main(): Void = {
+    let r1 = runFail(() -> implicitOperand(Err("bad")));
+    let r2 = runFail(() -> annotatedOperand(Err("bad")));
+    let r3 = runFail(() -> implicitOperandDone(Err("bad")));
+    let r4 = runFail(() -> feedOperand(Err("bad")));
+    let r5 = runFail(() -> lateRetUnann(Err("bad")));
+    let r6 = runFail(() -> lateRetAnn(Err("bad")));
+    let o1 = optDoneUnann(None);
+    let o2 = optRetUnann(None);
+    let d1 = runFail(() -> rule2LateNum(Err("e")));
+    let d2 = runFail(() -> rule2LateNum(Ok(1)));
+    let d3 = runFail(() -> rule2Unwrap(Err("e")));
+    let d4 = runFail(() -> rule2Unwrap(Ok(9)));
+    let d5 = rule2ReifyUnannNum(None);
+    let d6 = rule2ReifyUnannNum(Some(7));
+    let d7 = rule2ListUnwrap();
+    let xsOk: List (Result Int String) = [Ok(1), Ok(2)];
+    let d8 = runFail(() -> mapOkRigid(xsOk));
+    let d9 = runFail(() -> nestedDeferred(Err("bad")));
+    printLn(
+        show(r1) + "|" + show(r2) + "|" + show(r3) + "|" + show(r4)
+        + "|" + show(r5) + "|" + show(r6) + "|" + show(o1) + "|" + show(o2)
+        + "|" + show(d1) + "|" + show(d2) + "|" + show(d3) + "|" + show(d4)
+        + "|" + show(d5) + "|" + show(d6) + "|" + show(d7) + "|" + show(d8) + "|" + show(d9)
+    )
+}
+EOF
+run_all_modes "t10_r2_deferred_try_resolution" "$TMP_DIR/t10_r2_deferred_try_resolution.sdr" "Ok(17)|Ok(17)|Ok(17)|Ok(17)|Ok(17)|Ok(17)|Some(17)|Some(17)|Err(e)|Ok(42)|Err(e)|Ok(9)|None|Some(42)|[1, 2, 3]|Ok([1, 2])|Ok(17)"
+
 echo "All $PASS monad reflection tests passed!"
