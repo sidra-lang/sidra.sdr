@@ -146,7 +146,7 @@ use std.eff.{
 }
 use std.list.{listMap, listFilter, listFold, listAny, listAll, listLen}
 use std.option.{Option, Some, None, mapOption, andThenOption}
-use std.result.{Result, Ok, Err, mapResult, mapErr, andThenResult}
+use std.result.{Result, Ok, Err, mapResult, mapErr}
 use std.map.{Map, mapNew, mapInsert, mapGet, mapMapValues, mapFilter, mapLen}
 use std.vec.{Vec, vecNew, vecPush, vecToList}
 use std.control.{
@@ -193,8 +193,8 @@ def main(): Void = {
         let mp3 = mapFilter(mp2, (_, val) -> { State.put(State.get() + 1); val > 10 });
         let optV = mapOption(Some(7), x -> { State.put(State.get() + 1); x + Ask.ask() });
         let optV2 = andThenOption(optV, x -> { State.put(State.get() + 1); Some(x + 1) });
-        let resV = mapResult(Ok(4), x -> { State.put(State.get() + 1); x + 1 });
-        let resV2 = andThenResult(resV, x -> { State.put(State.get() + 1); Ok(x * 2) });
+        let resV: Result Int String = mapResult(Ok(4), x -> { State.put(State.get() + 1); x + 1 });
+        let resV2: Result Int String = reify { let x = resV?; State.put(State.get() + 1); x * 2 };
         let errV: Result Int Int = mapErr(Err(3), e -> { State.put(State.get() + 1); e + 4 });
         let piped = 5 |> (x -> { State.put(State.get() + 1); x + Ask.ask() });
         let extra =
@@ -1022,5 +1022,85 @@ OUT_100K_DEV="$( (ulimit -s 1024 2>/dev/null || true; "$TMP_DIR/t13_100k_dev$EXE
 assert_eq "t13_deep_100k_native_dev" "100000|100000|700000|700000|700000" "$OUT_100K_DEV"
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$TMP_DIR/t13_deep_const_stack_100k.sdr" -o "$TMP_DIR/t13_100k_o2$EXE_EXT"
 assert_eq "t13_deep_100k_native_o2" "100000|100000|700000|700000|700000" "$("$TMP_DIR/t13_100k_o2$EXE_EXT")"
+
+# 14. S1 Direct-Style Slimming Regressions:
+#     (a) warning[deprecated] on legacy combinators & monadic operators, while user-defined shadows stay silent
+#     (b) Removed zero-usage APIs (`std.result.unwrapResultOr`, `std.result.andThenResult`) rejected
+#     (c) Prelude constraint-only `(Mappable f) => ...` works without explicit `use std.control`
+cat > "$TMP_DIR/t14a_dep_warnings.sdr" << 'EOF'
+use std.option.{Option, Some, None, unwrapOr, andThenOption}
+use std.result.{Result, Ok, Err}
+use std.control.{Foldable, Monad, Applicative, pure, tryFoldl, tryForEach, tryMap, (>>=), (<$>), (<*>), (>>) as seqM}
+
+def main(): Void = {
+    let a = unwrapOr(Some(1), 0);
+    let b = andThenOption(Some(a), x -> Some(x + 1));
+    let _ = tryFoldl([1, 2], 0, (s, x) -> Ok(s + x));
+    let _ = tryForEach([1, 2], _ -> Ok(()));
+    let _ = tryMap([1, 2], x -> Ok(x));
+    let _ = b >>= (x -> pure(x + 1));
+    let _ = ((x: Int) -> x + 1) <$> Some(2);
+    let _ = pure((x: Int) -> x + 1) <*> Some(2);
+    let _ = seqM(Some(1), Some(2));
+    ()
+}
+EOF
+dep_out="$("$ABS_SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/t14a_dep_warnings.sdr" 2>&1)"
+for sym in \
+    "'std.option.unwrapOr' is deprecated" \
+    "'std.option.andThenOption' is deprecated" \
+    "'std.control.tryFoldl' is deprecated" \
+    "'std.control.tryForEach' is deprecated" \
+    "'std.control.tryMap' is deprecated" \
+    "'std.control.(>>=)' is deprecated" \
+    "'std.control.(<\$>)' is deprecated" \
+    "'std.control.(<*>)' is deprecated" \
+    "'std.control.(>>)' is deprecated"
+do
+    if ! printf '%s\n' "$dep_out" | grep -Fq "$sym"; then
+        echo "FAIL [t14a_dep_warnings]: missing deprecation warning '$sym' in:\n$dep_out" >&2
+        exit 1
+    fi
+done
+echo "PASS [t14a_dep_warnings]"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t14b_user_shadow_no_warn.sdr" << 'EOF'
+def unwrapOr(x: Int, y: Int): Int = x + y
+def tryForEach(x: Int): Int = x * 2
+def main(): Void = {
+    let _ = unwrapOr(1, tryForEach(2));
+    ()
+}
+EOF
+shadow_out="$("$ABS_SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/t14b_user_shadow_no_warn.sdr" 2>&1)"
+if printf '%s\n' "$shadow_out" | grep -q "warning\[deprecated\]"; then
+    echo "FAIL [t14b_user_shadow_no_warn]: unexpected deprecation warning for user shadow:\n$shadow_out" >&2
+    exit 1
+fi
+echo "PASS [t14b_user_shadow_no_warn]"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t14c_removed_unwrap_res_or.sdr" << 'EOF'
+use std.result.unwrapResultOr
+def main(): Void = ()
+EOF
+expect_check_err "t14c_removed_unwrap_res_or" "$TMP_DIR/t14c_removed_unwrap_res_or.sdr" "not found in module 'std\.result'"
+
+cat > "$TMP_DIR/t14d_removed_and_then_res.sdr" << 'EOF'
+use std.result.andThenResult
+def main(): Void = ()
+EOF
+expect_check_err "t14d_removed_and_then_res" "$TMP_DIR/t14d_removed_and_then_res.sdr" "not found in module 'std\.result'"
+
+cat > "$TMP_DIR/t14e_prelude_mappable_constraint.sdr" << 'EOF'
+use std.str.intToStr
+def (Mappable f) => bumpAll(xs: f Int): f Int = map(xs, x -> x + 1)
+def main(): Void = {
+    let ys = bumpAll([10, 20, 30]);
+    printLn(intToStr(foldl(ys, 0, (a, b) -> a + b)))
+}
+EOF
+run_all_modes "t14e_prelude_mappable_constraint" "$TMP_DIR/t14e_prelude_mappable_constraint.sdr" "63"
 
 echo "PASS [stdlib_hof_effect_poly]: all $PASS checks passed!"

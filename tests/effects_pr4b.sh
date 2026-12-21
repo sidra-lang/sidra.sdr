@@ -180,12 +180,19 @@ PASS=$((PASS + 1))
 
 doc_conc="$("$ABS_SIDRA_BIN" doc std.conc)"
 for sym in "pub effect Conc" "runConc" "runConcSim"; do
-    if ! printf '%s\n' "$doc_conc" | grep -q "$sym"; then
-        echo "FAIL [t01_doc_std_conc]: missing '$sym' in sidra doc std.conc" >&2
+    if printf '%s\n' "$doc_conc" | grep -q "$sym"; then
+        echo "FAIL [t01_doc_std_conc]: unexpected sim symbol '$sym' in sidra doc std.conc" >&2
         exit 1
     fi
 done
-echo "PASS [t01_doc_std_conc]"
+doc_conc_sim="$("$ABS_SIDRA_BIN" doc std.conc.sim)"
+for sym in "pub effect Conc" "runConc" "runConcSim"; do
+    if ! printf '%s\n' "$doc_conc_sim" | grep -q "$sym"; then
+        echo "FAIL [t01_doc_std_conc_sim]: missing '$sym' in sidra doc std.conc.sim" >&2
+        exit 1
+    fi
+done
+echo "PASS [t01_doc_std_conc_sim]"
 PASS=$((PASS + 1))
 
 # ============================================================================
@@ -196,7 +203,8 @@ cat > "$TMP_DIR/t02a_conc_sim.sdr" << 'EOF'
 use std.result.{Result, Ok, Err}
 use std.str.{intToStr, strJoin}
 use std.vec.{Vec, vecNew, vecPush, vecToList}
-use std.conc.{Conc, runConcSim, atomicNew, atomicAdd, atomicLoad}
+use std.conc.{atomicNew, atomicAdd, atomicLoad}
+use std.conc.sim.{Conc, runConcSim}
 use std.eff.{Fail, runFail}
 
 def runWorkflow(seed: Int): String = {
@@ -267,7 +275,8 @@ run_all_5_modes "t02a_conc_sim" "$TMP_DIR/t02a_conc_sim.sdr" "$EXPECTED_T02A"
 
 cat > "$TMP_DIR/t02b_conc_prod.sdr" << 'EOF'
 use std.str.{intToStr}
-use std.conc.{Conc, runConc, atomicNew, atomicAdd, atomicLoad}
+use std.conc.{atomicNew, atomicAdd, atomicLoad}
+use std.conc.sim.{Conc, runConc}
 
 def main(): Void = {
     let counter = atomicNew(0);
@@ -310,7 +319,8 @@ assert_eq "t02b_conc_prod_dev" "1:30" "$("$TMP_DIR/t02b_dev$EXE_EXT")"
 # (child cancel stays isolated to child + descendants; parent cancel propagates downward & wakes timers)
 cat > "$TMP_DIR/t02d_conc_cancel_parity.sdr" << 'EOF'
 use std.str.{intToStr}
-use std.conc.{Conc, runConcSim, atomicNew, atomicStore, atomicLoad}
+use std.conc.{atomicNew, atomicStore, atomicLoad}
+use std.conc.sim.{Conc, runConcSim}
 
 def runChildCancelSim(): String = {
     let childDone = atomicNew(0);
@@ -387,7 +397,8 @@ run_all_5_modes "t02d_conc_cancel_sim" "$TMP_DIR/t02d_conc_cancel_parity.sdr" "$
 
 cat > "$TMP_DIR/t02d_conc_cancel_prod.sdr" << 'EOF'
 use std.str.{intToStr}
-use std.conc.{Conc, runConc, runConcSim, atomicNew, atomicStore, atomicLoad}
+use std.conc.{atomicNew, atomicStore, atomicLoad}
+use std.conc.sim.{Conc, runConc, runConcSim}
 
 def runChildCancelWith(useProd: Bool): String = {
     let childDone = atomicNew(0);
@@ -468,7 +479,8 @@ assert_eq "t02d_conc_cancel_parity_dev" "$EXPECTED_T02D_PROD" "$("$TMP_DIR/t02d_
 # Deterministic scheduling order probe across seeds and all 7 modes
 cat > "$TMP_DIR/t02e_conc_sim_order.sdr" << 'EOF'
 use std.str.{intToStr}
-use std.conc.{Conc, runConcSim, atomicNew, atomicAdd, atomicLoad}
+use std.conc.{atomicNew, atomicAdd, atomicLoad}
+use std.conc.sim.{Conc, runConcSim}
 
 def exactOrder(seed: Int): String = {
     let s1 = atomicNew(0);
@@ -506,7 +518,7 @@ run_all_5_modes "t02e_conc_sim_order" "$TMP_DIR/t02e_conc_sim_order.sdr" "$EXPEC
 
 # `Conc.spawn` must statically reject `!Send` closures (capturing `Cell` or `Resume`)
 cat > "$TMP_DIR/t02c_conc_spawn_cell_reject.sdr" << 'EOF'
-use std.conc.{Conc, runConcSim}
+use std.conc.sim.{Conc, runConcSim}
 def main(): Void = {
     let localCell = cell 0;
     runConcSim(1, () -> Conc.spawn(() -> { localCell <- @localCell + 1 }))
@@ -1074,7 +1086,7 @@ EOF
 run_all_5_modes "t04c_shadow" "$TMP_DIR/t04c_shadow.sdr" "607:42"
 
 cat > "$TMP_DIR/t04c_not_send_resume.sdr" << 'EOF'
-use std.conc.{Conc, runConcSim}
+use std.conc.sim.{Conc, runConcSim}
 effect Yield { def y(): Void }
 def main(): Void = {
     runConcSim(1, () ->
@@ -1105,7 +1117,7 @@ entry = "src/main.sdr"
 EOF
 cat > "$TMP_DIR/inv4/src/worker.sdr" << 'EOF'
 use std.eff.{State, Yield, modifyState}
-use std.conc.{Conc}
+use std.conc.sim.{Conc}
 pub def genAndTick(): Void / {State Int, Yield Int, Conc} = {
     Conc.sleepMs(10);
     modifyState(n -> n + 1);
@@ -1119,7 +1131,7 @@ cat > "$TMP_DIR/inv4/src/main.sdr" << 'EOF'
 use std.str.{intToStr, strJoin}
 use std.list.{listMap}
 use std.eff.{runState, takeYield}
-use std.conc.{runConcSim}
+use std.conc.sim.{runConcSim}
 use worker.genAndTick
 def main(): Void = {
     let (ys, st) = runConcSim(13, () -> runState(5, () -> takeYield(2, () -> genAndTick())));
@@ -1147,7 +1159,7 @@ cat > "$TMP_DIR/inv4/src/main.sdr" << 'EOF'
 use std.str.{intToStr, strJoin}
 use std.list.{listMap}
 use std.eff.{runState, takeYield}
-use std.conc.{runConcSim}
+use std.conc.sim.{runConcSim}
 use worker.genAndTick
 def main(): Void = {
     let (ys, st) = runConcSim(13, () -> runState(7, () -> takeYield(2, () -> genAndTick())));
@@ -1191,7 +1203,7 @@ PASS=$((PASS + 1))
 if command -v z3 >/dev/null 2>&1; then
     cat > "$TMP_DIR/t04e_verify_pure_ensures.sdr" << 'EOF'
 use std.eff.{State, runState}
-use std.conc.{Conc, runConcSim}
+use std.conc.sim.{Conc, runConcSim}
 def clampNonNeg(x: Int): Int
     ensures r -> r >= 0
 = if (x >= 0) x else 0
@@ -1217,9 +1229,9 @@ use std.conc.{
     CancelSource, CancelToken, cancelSourceNew, cancelToken, cancel, cancelClose, isCancelled,
     withCancel, currentCancelToken, isCurrentCancelled,
     fiberScope, scopeSpawn, scopeToken, sleepMsCancel, WaitResult, Completed, Cancelled,
-    Conc, runConc, runConcSim,
     atomicNew, atomicStore, atomicLoad
 }
+use std.conc.sim.{Conc, runConc, runConcSim}
 use sys.fs.{writeFile, withMmap, mmapLen, mmapByteAt}
 
 extern "gc_collect_major" def gcCollectMajor(): Void
@@ -1471,7 +1483,7 @@ cat > "$TMP_DIR/t06a_layer_isolation_ir.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.eff.{State, Ask, Fail, Emit, Yield, runState, runAsk, runFail, forEachEmit, takeYield}
-use std.conc.{Conc, runConc, runConcSim}
+use std.conc.sim.{Conc, runConc, runConcSim}
 use std.list.listLen
 use std.str.intToStr
 
@@ -1727,7 +1739,7 @@ assert_eq "t06a_layer_isolation_dev" "$EXPECTED_T06A" "$("$TMP_DIR/t06a_dev$EXE_
 cat > "$TMP_DIR/t06b_layer_isolation_cps.sdr" << 'EOF'
 use std.result.{Result, Ok, Err}
 use std.eff.{State, Ask, Fail, Emit, Yield, runState, runFail, forEachEmit, takeYield}
-use std.conc.{Conc, runConcSim}
+use std.conc.sim.{Conc, runConcSim}
 use std.list.listLen
 use std.str.intToStr
 
