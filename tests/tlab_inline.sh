@@ -620,11 +620,16 @@ def main(): Void = {
 }
 EOF
 
-(cd "$PROJ_DIR" && SIDRA_CACHE_DIR="$CACHE_DIR" REAL_CC="$CC" CAP_IR_DIR="$CAP_V1" CC="$TMP_DIR/cc_cap.sh" "$SIDRA_BIN" build -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/cgu_v1$EXE_EXT" >/dev/null)
+if [ "$IS_WIN" = "0" ]; then
+    (cd "$PROJ_DIR" && SIDRA_CACHE_DIR="$CACHE_DIR" REAL_CC="$CC" CAP_IR_DIR="$CAP_V1" CC="$TMP_DIR/cc_cap.sh" "$SIDRA_BIN" build -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/cgu_v1$EXE_EXT" >/dev/null)
+else
+    (cd "$PROJ_DIR" && SIDRA_CACHE_DIR="$CACHE_DIR" "$SIDRA_BIN" build -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/cgu_v1$EXE_EXT" >/dev/null)
+fi
 V1_OUT="$(SIDRA_THREADS=4 "$TMP_DIR/cgu_v1$EXE_EXT")"
 
-# Verify v1 captured multi-CGU IR has real cross-module call to mod_b.maybeYield and >=2 inlineable TLAB calls
-"$PYTHON" - "$CAP_V1" << 'PYEOF'
+if [ "$IS_WIN" = "0" ]; then
+    # Verify v1 captured multi-CGU IR has real cross-module call to mod_b.maybeYield and >=2 inlineable TLAB calls
+    "$PYTHON" - "$CAP_V1" << 'PYEOF'
 import glob, os, re, sys
 work_defs = []
 for f in sorted(glob.glob(os.path.join(sys.argv[1], "*.ll"))):
@@ -641,6 +646,7 @@ tlab_calls = re.findall(r'[^\n]*@__sdr_tlab_alloc_\w+[^\n]*', body)
 assert len(tlab_calls) >= 2, f"expected >=2 TLAB calls in v1 mod_a.work, got {len(tlab_calls)}:\n{body}"
 assert all("noinline" not in c for c in tlab_calls), f"v1 non-suspending mod_a.work should inline TLAB:\n{body}"
 PYEOF
+fi
 
 # Now mutate ONLY mod_b.sdr to call fiberYield(); mod_a.sdr is untouched!
 cat > "$PROJ_DIR/src/mod_b.sdr" << 'EOF'
@@ -649,16 +655,21 @@ pub def maybeYield(x: Int, k: Int): Int =
     if (k <= 0) { fiberYield(); x + 1 } else maybeYield(x, k - 1)
 EOF
 
-(cd "$PROJ_DIR" && SIDRA_CACHE_DIR="$CACHE_DIR" SIDRA_CACHE_STATS=1 REAL_CC="$CC" CAP_IR_DIR="$CAP_V2" CC="$TMP_DIR/cc_cap.sh" "$SIDRA_BIN" build -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/cgu_v2$EXE_EXT" 2>"$TMP_DIR/cgu_v2.stats" >/dev/null)
+if [ "$IS_WIN" = "0" ]; then
+    (cd "$PROJ_DIR" && SIDRA_CACHE_DIR="$CACHE_DIR" SIDRA_CACHE_STATS=1 REAL_CC="$CC" CAP_IR_DIR="$CAP_V2" CC="$TMP_DIR/cc_cap.sh" "$SIDRA_BIN" build -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/cgu_v2$EXE_EXT" 2>"$TMP_DIR/cgu_v2.stats" >/dev/null)
+else
+    (cd "$PROJ_DIR" && SIDRA_CACHE_DIR="$CACHE_DIR" SIDRA_CACHE_STATS=1 "$SIDRA_BIN" build -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/cgu_v2$EXE_EXT" 2>"$TMP_DIR/cgu_v2.stats" >/dev/null)
+fi
 V2_OUT="$(SIDRA_THREADS=4 "$TMP_DIR/cgu_v2$EXE_EXT")"
 if [ "$V1_OUT" != "$V2_OUT" ]; then
     echo "FAIL [cgu_cache_inval]: v1=$V1_OUT vs v2=$V2_OUT" >&2
     exit 1
 fi
 
-# Verify mod_a CGU was genuinely recompiled in v2 (captured in CAP_V2), retains real call + >=2 TLAB calls
-# ALL marked noinline, and after clang -O2 has ZERO TLS accesses in mod_a.work!
-"$PYTHON" - "$CAP_V2" "$CC" "$TMP_DIR/cgu_v2_work_opt.ll" << 'PYEOF'
+if [ "$IS_WIN" = "0" ]; then
+    # Verify mod_a CGU was genuinely recompiled in v2 (captured in CAP_V2), retains real call + >=2 TLAB calls
+    # ALL marked noinline, and after clang -O2 has ZERO TLS accesses in mod_a.work!
+    "$PYTHON" - "$CAP_V2" "$CC" "$TMP_DIR/cgu_v2_work_opt.ll" << 'PYEOF'
 import glob, os, re, subprocess, sys
 cap_dir, cc, opt_out = sys.argv[1:4]
 work_file = None
@@ -688,6 +699,26 @@ assert "@__sdr_tls_thread" not in m_opt.group(1) and "@llvm.threadlocal.address"
     f"TLS access leaked into recompiled v2 mod_a.work after clang -O2:\n{m_opt.group(1)}"
 )
 PYEOF
+else
+    # On Windows (cannot directly spawn `.sh` CC wrapper), verify v2 emitted IR directly
+    (cd "$PROJ_DIR" && "$SIDRA_BIN" build --no-cache -O2 -e -o "$TMP_DIR/cgu_v2.ll" >/dev/null)
+    "$CC" -O2 -S -emit-llvm -Wno-override-module -x ir "$TMP_DIR/cgu_v2.ll" -o "$TMP_DIR/cgu_v2_opt.ll"
+    "$PYTHON" - "$TMP_DIR/cgu_v2.ll" "$TMP_DIR/cgu_v2_opt.ll" << 'PYEOF'
+import re, sys
+pre_ir = open(sys.argv[1], encoding="utf-8").read()
+opt_ir = open(sys.argv[2], encoding="utf-8").read()
+m_pre = re.search(r'^(define [^\n]*@"?__sdr_fn_mod_a\.work"?\([^\n]*\{(?:.*?)^\})', pre_ir, re.M | re.S)
+assert m_pre, "v2 IR missing mod_a.work"
+tlab_calls = re.findall(r'[^\n]*@__sdr_tlab_alloc_\w+[^\n]*', m_pre.group(1))
+assert len(tlab_calls) >= 2 and all("noinline" in c for c in tlab_calls), (
+    f"v2 mod_a.work must retain >=2 noinline TLAB calls:\n{m_pre.group(1)}"
+)
+m_opt = re.search(r'^(define [^\n]*@"?__sdr_fn_mod_a\.work"?\([^\n]*\{(?:.*?)^\})', opt_ir, re.M | re.S)
+assert m_opt is None or ("@__sdr_tls_thread" not in m_opt.group(1) and "@llvm.threadlocal.address" not in m_opt.group(1)), (
+    f"TLS access leaked into v2 mod_a.work after clang -O2:\n{m_opt.group(1)}"
+)
+PYEOF
+fi
 
 echo "=== 7. C callback (fnPtrTyped) as the ONLY Fiber entry preserves noinline & zero TLS across yield ==="
 cat > "$TMP_DIR/cb_invoke.c" << 'EOF'
