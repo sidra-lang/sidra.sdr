@@ -1,0 +1,407 @@
+// Pure Sidra Static Website & Unified Documentation Generator (`sidra_site`).
+// Composed strictly from official `sidra-lang` packages:
+//   - `html.sdr` (HTML5 combinators & O(N) XSS-safe renderer)
+//   - `markdown.sdr` (CommonMark + GFM parser & AST)
+//   - `json.sdr` (RFC 8259 JSON parser & serializer)
+//   - `cli.sdr` (declarative CLI parsing & help)
+
+use std.codec.{Value, VStr, VArr, VObj}
+use std.list.{listRev, listLen, listMap, listAppend}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.path.{pathJoin, pathDirname}
+use std.str.{intToStr, strStartsWith, strEndsWith, strSplitChar, strJoin}
+use sys.fs.{fileExists, isDir, mkdirAll, readFile, readFileBytes, writeFile, writeFileBytes, readDir}
+use sys.proc.{command, cmdCwd, run, Exited, Signaled}
+use sys.time.monotonicMs
+use cli.{
+    app, withVersion, withAbout, withOpt, withFlag,
+    stringOpt, optShort, optDefault, optHelp,
+    flag, flagHelp, runOrExit, getString, getFlag
+}
+use json.{stringify as stringifyJson}
+use html.{cls, text, p, fragment}
+use md_render.renderMarkdown
+use theme.{PageChrome, guideSpecs, renderDocLayout, renderNotFoundPage, generateCss}
+use api.{
+    SearchRecord, loadStdlibApi, buildApiNav, buildTypeLinkMap,
+    collectApiSearchRecords, renderApiModulePage, renderApiIndexPage
+}
+use home.renderHomePage
+
+data CliOpts {
+    repoRoot: String,
+    outDir: String,
+    sidraBin: String,
+    basePath: String,
+    skipWebJs: Bool,
+    verifyLinks: Bool,
+}
+
+def normalizeBasePath(raw: String): String = {
+    let t = std.str.strTrim(raw);
+    if (strLen(t) == 0 || t == "/") "/"
+    else {
+        let withLead = if (strStartsWith(t, "/")) t else "/" + t;
+        if (strEndsWith(withLead, "/")) withLead else withLead + "/"
+    }
+}
+
+def parseCliOpts(): CliOpts = {
+    let defaultRepo = if (fileExists("docs/SPEC.md")) "." else "..";
+    let s0 = withAbout(withVersion(app("sidra_site"), "0.1.0"), "Pure Sidra official website & unified documentation generator");
+    let s1 = withOpt(s0, optHelp(optDefault(stringOpt("repo-root"), defaultRepo), "Path to sidra.sdr repository root"));
+    let s2 = withOpt(s1, optHelp(optDefault(optShort(stringOpt("out"), "o"), "_site"), "Output directory for static site"));
+    let s3 = withOpt(s2, optHelp(optDefault(stringOpt("sidra"), "sidra"), "Path to sidra compiler binary"));
+    let s4 = withOpt(s3, optHelp(optDefault(stringOpt("base-path"), "/"), "Deployment base path for 404.html (e.g. / or /sidra.sdr/)"));
+    let s5 = withFlag(s4, flagHelp(flag("skip-web-js"), "Skip building site/web/ --target js bundle"));
+    let spec = withFlag(s5, flagHelp(flag("verify-links"), "Verify every generated relative link, #anchor, duplicate id, and search index target"));
+    let m = runOrExit(spec);
+    CliOpts {
+        repoRoot: match getString(m, "repo-root") { Some(v) -> v, None -> defaultRepo },
+        outDir: match getString(m, "out") { Some(v) -> v, None -> "_site" },
+        sidraBin: match getString(m, "sidra") { Some(v) -> v, None -> "sidra" },
+        basePath: normalizeBasePath(match getString(m, "base-path") { Some(v) -> v, None -> "/" }),
+        skipWebJs: getFlag(m, "skip-web-js"),
+        verifyLinks: getFlag(m, "verify-links"),
+    }
+}
+
+def copyBinaryFile(srcPath: String, dstPath: String): Result Void String = {
+    let bs = readFileBytes(srcPath)?;
+    writeFileBytes(dstPath, bs)
+}
+
+def buildWebJsBundle(sidraBin: String, siteDir: String, assetsDir: String): Result Void String = {
+    let webDir = pathJoin(siteDir, "web");
+    let outJs = pathJoin(assetsDir, "sidra-web.mjs");
+    let webBuiltJs = pathJoin(webDir, "build/sidra_site_web.mjs");
+    // Build `site/web` as a package so `site/web/sidra.toml` (`json`, `html`) & `sidra.lock` apply.
+    let res = run(cmdCwd(command(sidraBin, ["build", "--target", "js"]), webDir))?;
+    match res.status {
+        Exited(0) -> {
+            copyBinaryFile(webBuiltJs, outJs)?;
+            copyBinaryFile(pathJoin(webDir, "boot.mjs"), pathJoin(assetsDir, "boot.mjs"))
+        },
+        Exited(code) -> Err("sidra build --target js failed (exit " + intToStr(code) + "): " + res.stderr + res.stdout),
+        Signaled(sig) -> Err("sidra build --target js killed by signal " + intToStr(sig)),
+    }
+}
+
+def searchRecordsToJson(records: List SearchRecord): String =
+    stringifyJson(VArr(listMap(records, (r: SearchRecord) -> VObj([
+        ("t", VStr(r.title)),
+        ("k", VStr(r.kind)),
+        ("m", VStr(r.scope)),
+        ("s", VStr(r.signature)),
+        ("d", VStr(r.summary)),
+        ("u", VStr(r.href)),
+    ]))))
+
+// ============================================================================
+// Built-in Static Link & `#anchor` Integrity Verifier
+// ============================================================================
+
+def splitHrefFragment(rawHref: String): (String, String) = {
+    let n = strLen(rawHref);
+    let i = cell 0;
+    let hashPos = cell (-1);
+    while (@i < n && @hashPos < 0) {
+        if (strByteAt(rawHref, @i) == 35) hashPos <- @i
+        else i <- @i + 1
+    };
+    if (@hashPos >= 0) (strSlice(rawHref, 0, @hashPos), strSlice(rawHref, @hashPos + 1, n))
+    else (rawHref, "")
+}
+
+def normalizeRelPath(baseDir: String, relHref: String): Option String = {
+    let n = strLen(relHref);
+    let cut = cell n;
+    let i = cell 0;
+    while (@i < n) {
+        let c = strByteAt(relHref, @i);
+        if (c == 35 || c == 63) { cut <- @i; break };
+        i <- @i + 1
+    };
+    let clean = strSlice(relHref, 0, @cut);
+    if (strLen(clean) == 0) None
+    else {
+        let combined = if (strLen(baseDir) == 0) clean else baseDir + "/" + clean;
+        let stackRev: Cell (List String) = cell Nil;
+        let escaped = cell false;
+        for seg in strSplitChar(combined, '/') {
+            if (seg == "" || seg == ".") ()
+            else if (seg == "..") {
+                match @stackRev {
+                    Cons(_, rest) -> stackRev <- rest,
+                    Nil -> escaped <- true,
+                }
+            } else {
+                stackRev <- Cons(seg, @stackRev)
+            }
+        };
+        if (@escaped) Some("__ESCAPES_ROOT__:" + relHref)
+        else Some(strJoin(listRev(@stackRev), "/"))
+    }
+}
+
+def extractHtmlRefs(htmlSrc: String): List String = {
+    let n = strLen(htmlSrc);
+    let refsRev: Cell (List String) = cell Nil;
+    let i = cell 0;
+    while (@i + 6 < n) {
+        let p = @i;
+        let matched =
+            if (p + 6 < n && strSlice(htmlSrc, p, p + 6) == "href=\"") Some(p + 6)
+            else if (p + 5 < n && strSlice(htmlSrc, p, p + 5) == "src=\"") Some(p + 5)
+            else None;
+        match matched {
+            Some(valStart) -> {
+                let j = cell valStart;
+                while (@j < n && strByteAt(htmlSrc, @j) != 34) j <- @j + 1;
+                if (@j < n) {
+                    refsRev <- Cons(strSlice(htmlSrc, valStart, @j), @refsRev);
+                    i <- @j + 1
+                } else i <- n
+            },
+            None -> i <- p + 1,
+        }
+    };
+    listRev(@refsRev)
+}
+
+def extractHtmlIds(relHtml: String, htmlSrc: String, dupErrsRev: Cell (List String)): Map String Bool = {
+    let ids: Map String Bool = mapNew();
+    let n = strLen(htmlSrc);
+    let i = cell 0;
+    while (@i + 5 < n) {
+        let p = @i;
+        if (strSlice(htmlSrc, p, p + 4) == "id=\""
+            && (p == 0 || strByteAt(htmlSrc, p - 1) == 32 || strByteAt(htmlSrc, p - 1) == 9)) {
+            let j = cell (p + 4);
+            while (@j < n && strByteAt(htmlSrc, @j) != 34) j <- @j + 1;
+            if (@j < n) {
+                let idVal = strSlice(htmlSrc, p + 4, @j);
+                if (mapContains(ids, idVal)) {
+                    dupErrsRev <- Cons(relHtml + " -> duplicate id=\"" + idVal + "\"", @dupErrsRev)
+                } else {
+                    mapInsert(ids, idVal, true)
+                };
+                i <- @j + 1
+            } else i <- n
+        } else i <- p + 1
+    };
+    ids
+}
+
+def collectHtmlFilesRec(rootDir: String, relPrefix: String, outRev: Cell (List String)): Result Void String = {
+    let dir = if (strLen(relPrefix) == 0) rootDir else pathJoin(rootDir, relPrefix);
+    let entries = readDir(dir)?;
+    for name in entries {
+        if (name != "." && name != "..") {
+            let rel = if (strLen(relPrefix) == 0) name else relPrefix + "/" + name;
+            let full = pathJoin(rootDir, rel);
+            if (isDir(full)) collectHtmlFilesRec(rootDir, rel, outRev)?
+            else if (strEndsWith(name, ".html")) outRev <- Cons(rel, @outRev)
+        }
+    };
+    Ok(())
+}
+
+def verifyGeneratedLinks(outDir: String, basePath: String, searchRecords: List SearchRecord): Result Int String = {
+    let htmlFilesRev: Cell (List String) = cell Nil;
+    collectHtmlFilesRec(outDir, "", htmlFilesRev)?;
+    let htmlFiles = listRev(@htmlFilesRev);
+    let fileIds: Map String (Map String Bool) = mapNew();
+    let fileBodies: Map String String = mapNew();
+    let brokenRev: Cell (List String) = cell Nil;
+
+    for relHtml in htmlFiles {
+        let content = readFile(pathJoin(outDir, relHtml))?;
+        mapInsert(fileBodies, relHtml, content);
+        mapInsert(fileIds, relHtml, extractHtmlIds(relHtml, content, brokenRev))
+    };
+
+    let checkedLinks = cell 0;
+    for relHtml in htmlFiles {
+        let content = match mapGet(fileBodies, relHtml) { Some(c) -> c, None -> "" };
+        let baseDir = match strSplitChar(relHtml, '/') { Cons(_, Nil) -> "", _ -> pathDirname(relHtml) };
+        for rawRef in extractHtmlRefs(content) {
+            if (strStartsWith(rawRef, "http://") || strStartsWith(rawRef, "https://")
+                || strStartsWith(rawRef, "mailto:") || strStartsWith(rawRef, "data:")) {
+                ()
+            } else if (strStartsWith(rawRef, "/")) {
+                // Allow explicit `--base-path` prefixed links on `404.html` and verify their site target.
+                if (relHtml == "404.html" && strLen(basePath) > 0 && strStartsWith(rawRef, basePath)) {
+                    let stripped = strSlice(rawRef, strLen(basePath), strLen(rawRef));
+                    checkedLinks <- @checkedLinks + 1;
+                    let (pathPart, _) = splitHrefFragment(stripped);
+                    if (strLen(pathPart) > 0 && !fileExists(pathJoin(outDir, pathPart))) {
+                        brokenRev <- Cons(relHtml + " -> missing '" + rawRef + "' (" + pathPart + ")", @brokenRev)
+                    }
+                } else {
+                    brokenRev <- Cons(relHtml + " -> root-absolute ref '" + rawRef + "'", @brokenRev)
+                }
+            } else {
+                checkedLinks <- @checkedLinks + 1;
+                let (pathPart, frag) = splitHrefFragment(rawRef);
+                let targetRelOpt =
+                    if (strLen(pathPart) == 0) Some(relHtml)
+                    else normalizeRelPath(baseDir, pathPart);
+                match targetRelOpt {
+                    None -> (),
+                    Some(targetRel) -> {
+                        if (!fileExists(pathJoin(outDir, targetRel))) {
+                            brokenRev <- Cons(relHtml + " -> missing '" + rawRef + "' (" + targetRel + ")", @brokenRev)
+                        } else if (strLen(frag) > 0 && strEndsWith(targetRel, ".html")) {
+                            match mapGet(fileIds, targetRel) {
+                                Some(idMap) ->
+                                    if (!mapContains(idMap, frag)) {
+                                        brokenRev <- Cons(relHtml + " -> missing anchor '#" + frag + "' in " + targetRel, @brokenRev)
+                                    },
+                                None -> (),
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    };
+
+    // Verify every search-index.json entry points to a unique, existing file & anchor.
+    let seenSearchHrefs: Map String String = mapNew();
+    for rec in searchRecords {
+        checkedLinks <- @checkedLinks + 1;
+        match mapGet(seenSearchHrefs, rec.href) {
+            Some(prevTitle) ->
+                brokenRev <- Cons("search-index.json -> duplicate target '" + rec.href + "' shared by '" + prevTitle + "' and '" + rec.title + "'", @brokenRev),
+            None -> mapInsert(seenSearchHrefs, rec.href, rec.title),
+        };
+        let (pathPart, frag) = splitHrefFragment(rec.href);
+        if (!fileExists(pathJoin(outDir, pathPart))) {
+            brokenRev <- Cons("search-index.json -> missing target '" + rec.href + "' for '" + rec.title + "'", @brokenRev)
+        } else if (strLen(frag) > 0) {
+            match mapGet(fileIds, pathPart) {
+                Some(idMap) ->
+                    if (!mapContains(idMap, frag)) {
+                        brokenRev <- Cons("search-index.json -> missing anchor '#" + frag + "' in " + pathPart + " for '" + rec.title + "'", @brokenRev)
+                    },
+                None -> (),
+            }
+        }
+    };
+
+    match listRev(@brokenRev) {
+        Nil -> Ok(@checkedLinks),
+        errs -> Err("Site verification failed (" + intToStr(listLen(errs)) + " issue(s)):\n  - " + strJoin(errs, "\n  - ")),
+    }
+}
+
+// ============================================================================
+// Main Site Generation Pipeline
+// ============================================================================
+
+def generateSite(opts: CliOpts): Result Void String = {
+    let t0 = monotonicMs();
+    let siteDir = pathJoin(opts.repoRoot, "site");
+    let assetsDir = pathJoin(opts.outDir, "assets");
+    let docsOutDir = pathJoin(opts.outDir, "docs");
+    let apiOutDir = pathJoin(opts.outDir, "api");
+
+    mkdirAll(opts.outDir)?;
+    mkdirAll(assetsDir)?;
+    mkdirAll(docsOutDir)?;
+    mkdirAll(apiOutDir)?;
+
+    // 1. Copy brand SVG assets & write Bourbon Sidra stylesheet
+    for fnm in ["hero-light.svg", "hero-dark.svg", "icon.svg", "logo.svg", "logo-dark.svg"] {
+        copyBinaryFile(pathJoin(opts.repoRoot, "docs/assets/" + fnm), pathJoin(assetsDir, fnm))?
+    };
+    writeFile(pathJoin(assetsDir, "style.css"), generateCss())?;
+    writeFile(pathJoin(opts.outDir, ".nojekyll"), "")?;
+
+    // 2. Compile pure Sidra `--target js` frontend app (`site/web/`)
+    if (!opts.skipWebJs) {
+        buildWebJsBundle(opts.sidraBin, siteDir, assetsDir)?
+    };
+
+    // 3. Load std.* / sys.* API metadata via `sidra doc --json` (clean non-project dir)
+    let apiMods = loadStdlibApi(opts.sidraBin, opts.outDir)?;
+    let apiNav = buildApiNav(apiMods);
+    let typeLinks = buildTypeLinkMap(apiMods);
+    let guides = guideSpecs();
+
+    // 4. Render Markdown guides via `markdown.sdr` + `html.sdr`
+    let guideSearchRev: Cell (List SearchRecord) = cell Nil;
+    for g in guides {
+        let mdSrc = readFile(pathJoin(opts.repoRoot, g.srcPath))?;
+        let rendered = renderMarkdown(mdSrc, "../");
+        let pageHref = "docs/" + g.slug + ".html";
+        guideSearchRev <- Cons(SearchRecord {
+            title: g.title,
+            kind: "guide",
+            scope: "Guide",
+            signature: g.subtitle,
+            summary: g.subtitle,
+            href: pageHref,
+        }, @guideSearchRev);
+        for te in rendered.toc {
+            guideSearchRev <- Cons(SearchRecord {
+                title: te.title,
+                kind: "section",
+                scope: g.navTitle,
+                signature: g.title + " › " + te.title,
+                summary: "",
+                href: pageHref + "#" + te.anchor,
+            }, @guideSearchRev)
+        };
+        let ch = PageChrome {
+            pageTitle: g.title + " — Sidra",
+            description: g.subtitle,
+            rootPrefix: "../",
+            activeSection: "docs",
+            activePath: pageHref,
+            guides,
+            apiNav,
+            toc: rendered.toc,
+            showSidebar: true,
+        };
+        let pageHtml = renderDocLayout(ch, [
+            p([cls("eyebrow")], [text("GUIDE")]),
+            fragment(rendered.nodes),
+        ]);
+        writeFile(pathJoin(docsOutDir, g.slug + ".html"), pageHtml)?
+    };
+
+    // 5. Render API index & per-module pages
+    writeFile(pathJoin(apiOutDir, "index.html"), renderApiIndexPage(apiMods, guides, apiNav))?;
+    let totalApiSymbols = cell 0;
+    for m in apiMods {
+        totalApiSymbols <- @totalApiSymbols + listLen(m.items);
+        writeFile(pathJoin(apiOutDir, m.modKey + ".html"), renderApiModulePage(m, guides, apiNav, typeLinks))?
+    };
+
+    // 6. Render Homepage, 404 & unified search-index.json
+    writeFile(pathJoin(opts.outDir, "index.html"), renderHomePage(guides, apiNav, @totalApiSymbols))?;
+    writeFile(pathJoin(opts.outDir, "404.html"), renderNotFoundPage(opts.basePath))?;
+    let allRecords = listAppend(listRev(@guideSearchRev), collectApiSearchRecords(apiMods));
+    writeFile(pathJoin(opts.outDir, "search-index.json"), searchRecordsToJson(allRecords))?;
+
+    // 7. Optional built-in static link, duplicate-id & search-index integrity verifier
+    let linkSummary =
+        if (opts.verifyLinks) {
+            let nLinks = verifyGeneratedLinks(opts.outDir, opts.basePath, allRecords)?;
+            ", verified " + intToStr(nLinks) + " links/index targets (0 broken, 0 duplicate IDs)"
+        } else "";
+
+    printLn(
+        "Generated Sidra site in " + opts.outDir
+        + " (" + intToStr(listLen(guides)) + " guides, "
+        + intToStr(listLen(apiMods)) + " API modules, "
+        + intToStr(listLen(allRecords)) + " search entries"
+        + linkSummary + ") in " + intToStr(monotonicMs() - t0) + " ms."
+    );
+    Ok(())
+}
+
+def main(): Result Void String =
+    generateSite(parseCliOpts())

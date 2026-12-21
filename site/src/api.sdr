@@ -1,0 +1,401 @@
+// API Reference loader (`sidra doc --json` parsed with `sidra-lang/json.sdr`)
+// and HTML renderer (`sidra-lang/html.sdr`) for `std.*` / `sys.*`.
+
+use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
+use std.codec.{Value, VStr, VInt, VArr, VObj}
+use std.list.{listRev, listLen, listFilter, listMap}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.str.{intToStr, isAlphaNumByte, strStartsWith, strTrim, strSplitChar}
+use sys.proc.{command, cmdCwd, run, Exited, Signaled}
+use json.{parse as parseJson}
+use html.{
+    Node, cls, id, href, text, fragment, empty, when,
+    div, span, section, article, h1, h2, p, a, pre, code, table, tbody, tr, td
+}
+use highlight.highlightSidraNode
+use md_render.{TocEntry, renderDocComment}
+use theme.{GuideSpec, ApiNavEntry, PageChrome, renderDocLayout}
+
+pub data ApiItem {
+    name: String,
+    kind: String,
+    visibility: String,
+    modKey: String,
+    signature: String,
+    docs: String,
+    file: String,
+    line: Int,
+}
+
+pub data ApiModule {
+    modKey: String,
+    group: String,
+    source: String,
+    docs: String,
+    items: List ApiItem,
+}
+
+pub data SearchRecord {
+    title: String,
+    kind: String,
+    scope: String,
+    signature: String,
+    summary: String,
+    href: String,
+}
+
+def objGet(fields: List (String, Value), key: String): Option Value = {
+    let found: Cell (Option Value) = cell None;
+    for (k, v) in fields {
+        if (k == key) { found <- Some(v); break }
+    };
+    @found
+}
+
+def objStr(fields: List (String, Value), key: String, fallback: String): String =
+    match objGet(fields, key) { Some(VStr(s)) -> s, _ -> fallback }
+
+def objInt(fields: List (String, Value), key: String, fallback: Int): Int =
+    match objGet(fields, key) { Some(VInt(n)) -> n, _ -> fallback }
+
+def objArr(fields: List (String, Value), key: String): List Value =
+    match objGet(fields, key) { Some(VArr(xs)) -> xs, _ -> Nil }
+
+def hexNibble(v: Int): Int =
+    if (v < 10) 48 + v else 87 + v
+
+def isPlainAnchorByte(c: Int): Bool =
+    isAlphaNumByte(c) || c == 46 || c == 45 || c == 95
+
+// Strictly injective, deterministic anchor encoder:
+//   - Plain identifiers (`[A-Za-z0-9._-]+`) -> `item-<name>`
+//   - Symbolic operators / spaces / punctuation (e.g. `(>>)`, `(|>)`, `(<*>)`, `(<$>)`)
+//     -> `sym-` + reversible `_HH` hex encoding for every non-alphanumeric byte.
+pub def encodeApiAnchorBase(name: String): String = {
+    let n = strLen(name);
+    let plain = cell (n > 0);
+    let i = cell 0;
+    while (@i < n && @plain) {
+        if (!isPlainAnchorByte(strByteAt(name, @i))) plain <- false;
+        i <- @i + 1
+    };
+    if (@plain) {
+        "item-" + name
+    } else {
+        let b = bytesNew();
+        bytesPushStr(b, "sym-");
+        let j = cell 0;
+        while (@j < n) {
+            let c = strByteAt(name, @j);
+            if (isAlphaNumByte(c)) {
+                bytesPushByte(b, c)
+            } else {
+                bytesPushByte(b, 95);
+                bytesPushByte(b, hexNibble((c >>> 4) & 15));
+                bytesPushByte(b, hexNibble(c & 15))
+            };
+            j <- @j + 1
+        };
+        bytesToString(b)
+    }
+}
+
+pub data AnchoredItem {
+    item: ApiItem,
+    anchor: String,
+}
+
+// Single source of truth for per-module unique item anchors (shared across HTML rendering,
+// cross-module type links, and `search-index.json`).
+pub def assignModuleAnchors(items: List ApiItem): List AnchoredItem = {
+    let used: Map String Bool = mapNew();
+    // Reserve section heading IDs so an item can never collide with a section heading.
+    for secId in ["sec-data", "sec-type", "sec-concept", "sec-effect", "sec-instance", "sec-def", "sec-const", "sec-extern"] {
+        mapInsert(used, secId, true)
+    };
+    let rev: Cell (List AnchoredItem) = cell Nil;
+    for it in items {
+        let base = encodeApiAnchorBase(it.name);
+        let cand = cell base;
+        if (mapContains(used, @cand)) {
+            let typed = base + "-" + it.kind;
+            cand <- typed;
+            let k = cell 2;
+            while (mapContains(used, @cand)) {
+                cand <- typed + "-" + intToStr(@k);
+                k <- @k + 1
+            }
+        };
+        mapInsert(used, @cand, true);
+        rev <- Cons(AnchoredItem { item: it, anchor: @cand }, @rev)
+    };
+    listRev(@rev)
+}
+
+pub def firstLineSummary(docText: String): String = {
+    let res = cell "";
+    for line in strSplitChar(docText, '\n') {
+        let t = strTrim(line);
+        if (strLen(t) > 0 && !strStartsWith(t, "```")) {
+            res <- t;
+            break
+        }
+    };
+    @res
+}
+
+def parseApiItem(v: Value, modKey: String): Option ApiItem = match v {
+    VObj(fs) -> Some(ApiItem {
+        name: objStr(fs, "name", ""),
+        kind: objStr(fs, "kind", "def"),
+        visibility: objStr(fs, "visibility", "pub"),
+        modKey,
+        signature: objStr(fs, "signature", ""),
+        docs: objStr(fs, "docs", ""),
+        file: objStr(fs, "file", ""),
+        line: objInt(fs, "line", 0),
+    }),
+    _ -> None,
+}
+
+def parseApiModule(v: Value): Option ApiModule = match v {
+    VObj(fs) -> {
+        let modKey = objStr(fs, "module", "");
+        let grp = objStr(fs, "group", "");
+        if (grp != "std" && grp != "sys" && !strStartsWith(modKey, "std.") && !strStartsWith(modKey, "sys.")) {
+            None
+        } else {
+            let itemsRev: Cell (List ApiItem) = cell Nil;
+            for iv in objArr(fs, "items") {
+                match parseApiItem(iv, modKey) {
+                    Some(it) -> itemsRev <- Cons(it, @itemsRev),
+                    None -> (),
+                }
+            };
+            Some(ApiModule {
+                modKey,
+                group: if (strStartsWith(modKey, "sys.")) "sys" else "std",
+                source: objStr(fs, "source", ""),
+                docs: objStr(fs, "docs", ""),
+                items: listRev(@itemsRev),
+            })
+        }
+    },
+    _ -> None,
+}
+
+pub def loadStdlibApi(sidraBin: String, cleanWorkDir: String): Result (List ApiModule) String = {
+    let out = run(cmdCwd(command(sidraBin, ["doc", "--json"]), cleanWorkDir))?;
+    match out.status {
+        Exited(0) -> match parseJson(out.stdout)? {
+            VObj(fs) -> {
+                let modsRev: Cell (List ApiModule) = cell Nil;
+                for mv in objArr(fs, "modules") {
+                    match parseApiModule(mv) {
+                        Some(m) -> modsRev <- Cons(m, @modsRev),
+                        None -> (),
+                    }
+                };
+                Ok(listRev(@modsRev))
+            },
+            _ -> Err("sidra doc --json did not return a JSON object"),
+        },
+        Exited(code) -> Err("sidra doc --json exited with status " + intToStr(code) + ": " + out.stderr),
+        Signaled(sig) -> Err("sidra doc --json terminated by signal " + intToStr(sig)),
+    }
+}
+
+pub def buildApiNav(mods: List ApiModule): List ApiNavEntry =
+    listMap(mods, (m: ApiModule) -> ApiNavEntry {
+        modKey: m.modKey,
+        group: m.group,
+        summary: firstLineSummary(m.docs),
+        itemCount: listLen(m.items),
+    })
+
+def isTypeKind(k: String): Bool =
+    k == "data" || k == "type" || k == "concept" || k == "effect"
+
+pub def buildTypeLinkMap(mods: List ApiModule): Map String String = {
+    let unique: Map String String = mapNew();
+    let ambiguous: Map String Bool = mapNew();
+    for m in mods {
+        for ai in assignModuleAnchors(m.items) {
+            let it = ai.item;
+            if (isTypeKind(it.kind)) {
+                let dst = m.modKey + ".html#" + ai.anchor;
+                match mapGet(unique, it.name) {
+                    None -> mapInsert(unique, it.name, dst),
+                    Some(prev) -> if (prev != dst) mapInsert(ambiguous, it.name, true),
+                }
+            }
+        }
+    };
+    let clean: Map String String = mapNew();
+    for m in mods {
+        for it in m.items {
+            if (isTypeKind(it.kind) && !mapContains(ambiguous, it.name)) {
+                match mapGet(unique, it.name) {
+                    Some(dst) -> mapInsert(clean, it.name, dst),
+                    None -> (),
+                }
+            }
+        }
+    };
+    clean
+}
+
+pub def collectApiSearchRecords(mods: List ApiModule): List SearchRecord = {
+    let rev: Cell (List SearchRecord) = cell Nil;
+    for m in mods {
+        let modHref = "api/" + m.modKey + ".html";
+        rev <- Cons(SearchRecord {
+            title: m.modKey,
+            kind: "module",
+            scope: m.group,
+            signature: "module " + m.modKey,
+            summary: firstLineSummary(m.docs),
+            href: modHref,
+        }, @rev);
+        for ai in assignModuleAnchors(m.items) {
+            let it = ai.item;
+            rev <- Cons(SearchRecord {
+                title: it.name,
+                kind: it.kind,
+                scope: m.modKey,
+                signature: it.signature,
+                summary: firstLineSummary(it.docs),
+                href: modHref + "#" + ai.anchor,
+            }, @rev)
+        }
+    };
+    listRev(@rev)
+}
+
+def renderApiSection(
+    sectionId: String,
+    sectionTitle: String,
+    kindFilter: String,
+    items: List AnchoredItem,
+    typeLinks: Map String String,
+    tocRev: Cell (List TocEntry)
+): Node = match listFilter(items, (ai: AnchoredItem) -> ai.item.kind == kindFilter) {
+    Nil -> empty(),
+    xs -> {
+        tocRev <- Cons(TocEntry { level: 2, title: sectionTitle, anchor: sectionId }, @tocRev);
+        let itemNodes = listMap(xs, (ai: AnchoredItem) -> {
+            let it = ai.item;
+            let aid = ai.anchor;
+            let docNodes = renderDocComment(it.docs, "../");
+            article([cls("api-item"), id(aid)], [
+                div([cls("api-item-head")], [
+                    span([cls("kind-tag")], [text(it.kind)]),
+                    a([cls("api-item-name"), href("#" + aid)], [text(it.name)]),
+                    when(it.line > 0, span([cls("api-item-line")], [text("line " + intToStr(it.line))])),
+                ]),
+                pre([cls("api-sig")], [code([], [highlightSidraNode(it.signature, Some(typeLinks), "")])]),
+                when(match docNodes { Nil -> false, _ -> true }, div([cls("api-item-doc")], docNodes)),
+            ])
+        });
+        section([cls("api-section")], [
+            h2([id(sectionId)], [
+                text(sectionTitle),
+                a([cls("heading-anchor"), href("#" + sectionId)], [text("#")]),
+            ]),
+            fragment(itemNodes),
+        ])
+    },
+}
+
+pub def renderApiModulePage(
+    m: ApiModule,
+    guides: List GuideSpec,
+    apiNav: List ApiNavEntry,
+    typeLinks: Map String String
+): String = {
+    let anchored = assignModuleAnchors(m.items);
+    let tocRev: Cell (List TocEntry) = cell Nil;
+    let sections = [
+        renderApiSection("sec-data", "Data Types", "data", anchored, typeLinks, tocRev),
+        renderApiSection("sec-type", "Type Aliases", "type", anchored, typeLinks, tocRev),
+        renderApiSection("sec-concept", "Concepts", "concept", anchored, typeLinks, tocRev),
+        renderApiSection("sec-effect", "Effects", "effect", anchored, typeLinks, tocRev),
+        renderApiSection("sec-instance", "Instances", "instance", anchored, typeLinks, tocRev),
+        renderApiSection("sec-def", "Functions", "def", anchored, typeLinks, tocRev),
+        renderApiSection("sec-const", "Values", "const", anchored, typeLinks, tocRev),
+        renderApiSection("sec-extern", "Externs", "extern", anchored, typeLinks, tocRev),
+    ];
+    let modDocNodes = renderDocComment(m.docs, "../");
+    let ch = PageChrome {
+        pageTitle: m.modKey + " — Sidra API Reference",
+        description: "Sidra API reference for module " + m.modKey,
+        rootPrefix: "../",
+        activeSection: "api",
+        activePath: "api/" + m.modKey + ".html",
+        guides,
+        apiNav,
+        toc: listRev(@tocRev),
+        showSidebar: true,
+    };
+    renderDocLayout(ch, [
+        p([cls("eyebrow")], [text(if (m.group == "sys") "SYSTEM LIBRARY" else "STANDARD LIBRARY")]),
+        h1([], [text(m.modKey)]),
+        div([cls("api-mod-meta")], [
+            span([], [text(intToStr(listLen(m.items)) + " public items")]),
+            when(strLen(m.source) > 0, span([], [text(m.source)])),
+        ]),
+        when(match modDocNodes { Nil -> false, _ -> true }, div([cls("api-lead")], modDocNodes)),
+        fragment(sections),
+    ])
+}
+
+def renderModuleGroupTable(mods: List ApiModule): Node = {
+    let rows = listMap(mods, (m: ApiModule) -> {
+        let sum = firstLineSummary(m.docs);
+        let descText = if (strLen(sum) > 0) sum else "Built-in " + m.modKey + " module.";
+        tr([], [
+            td([cls("api-dir-mod")], [a([href(m.modKey + ".html")], [text(m.modKey)])]),
+            td([], [text(descText)]),
+            td([cls("api-dir-cnt")], [text(intToStr(listLen(m.items)) + " items")]),
+        ])
+    });
+    table([cls("api-dir-table")], [tbody([], rows)])
+}
+
+pub def renderApiIndexPage(
+    mods: List ApiModule,
+    guides: List GuideSpec,
+    apiNav: List ApiNavEntry
+): String = {
+    let stdMods = listFilter(mods, (m: ApiModule) -> m.group == "std");
+    let sysMods = listFilter(mods, (m: ApiModule) -> m.group == "sys");
+    let totalItems = cell 0;
+    for m in mods { totalItems <- @totalItems + listLen(m.items) };
+    let toc = [
+        TocEntry { level: 2, title: "Standard Library (std.*)", anchor: "std" },
+        TocEntry { level: 2, title: "System Library (sys.*)", anchor: "sys" },
+    ];
+    let ch = PageChrome {
+        pageTitle: "API Reference — Sidra",
+        description: "Complete API reference for Sidra's std.* and sys.* built-in modules, generated directly from sidra doc --json.",
+        rootPrefix: "../",
+        activeSection: "api",
+        activePath: "api/index.html",
+        guides,
+        apiNav,
+        toc,
+        showSidebar: true,
+    };
+    renderDocLayout(ch, [
+        p([cls("eyebrow")], [text("API REFERENCE")]),
+        h1([], [text("Standard & System Libraries")]),
+        p([cls("api-lead")], [
+            text(intToStr(listLen(mods)) + " built-in modules · " + intToStr(@totalItems)
+                + " public symbols extracted live from `sidra doc --json`. Press / to search any symbol."),
+        ]),
+        h2([id("std")], [text("Standard Library (std.*)")]),
+        renderModuleGroupTable(stdMods),
+        h2([id("sys")], [text("System Library (sys.*)")]),
+        renderModuleGroupTable(sysMods),
+    ])
+}
