@@ -820,8 +820,163 @@ def main(): Void = {
     printLn(intToStr(a) + "|" + intToStr(b) + "|" + intToStr(c))
 }
 EOF
-"$ABS_SIDRA_BIN" verify --no-project --no-cache "$TMP_DIR/t11_dag_and_verify.sdr"
-PASS=$((PASS + 1))
+if command -v z3 >/dev/null 2>&1 && [ "${SIDRA_SKIP_VERIFY:-0}" != "1" ]; then
+    "$ABS_SIDRA_BIN" verify --no-project --no-cache "$TMP_DIR/t11_dag_and_verify.sdr"
+    PASS=$((PASS + 1))
+fi
 run_all_modes "t11_dag_and_verify" "$TMP_DIR/t11_dag_and_verify.sdr" "15|46|9"
+
+# 12. Multi-shot CPS (Choice.flip) isolation across Vec/MutArray/ImmArray/Map/String/Bytes HOFs (4-backend parity)
+cat > "$TMP_DIR/t12_multishot_collections.sdr" << 'EOF'
+use std.eff.{Choice, runChoice}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listFold, listMap}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecSet}
+use std.map.{Map, mapNew, mapInsert, mapRemove, mapLen, mapGet, mapMapValues, mapFilter}
+use std.bytes.{Bytes, bytesNew, bytesPushByte, bytesLen, bytesGet}
+use std.control.{
+    Functor, fmap, Mappable, map, Filterable, filter,
+    Foldable, foldl, tryFoldl, forEach, any, all, findMap, tryForEach, tryMap
+}
+use std.str.intToStr
+
+def joinInts(xs: List Int): String =
+    listFold(xs, "", (s, n) -> if (strLen(s) == 0) intToStr(n) else s + "," + intToStr(n))
+
+def joinBools(xs: List Bool): String =
+    listFold(xs, "", (s, b) -> s + (if (b) "T" else "F"))
+
+def joinStrs(xs: List String): String =
+    listFold(xs, "", (s, x) -> if (strLen(s) == 0) x else s + "," + x)
+
+def packVec(v: Vec Int): Int = foldl(v, 0, (a, x) -> a * 10 + x)
+def packArr(a: MutArray Int): Int = foldl(a, 0, (acc, x) -> acc * 10 + x)
+def packImm(a: ImmArray Int): Int = foldl(a, 0, (acc, x) -> acc * 10 + x)
+def packBytes(b: Bytes): Int = {
+    let n = bytesLen(b);
+    let acc = cell 0;
+    let i = cell 0;
+    while (@i < n) {
+        acc <- @acc * 10 + bytesGet(b, @i);
+        i <- @i + 1
+    };
+    @acc
+}
+def packMap(m: Map Int Int): Int = {
+    let v1 = match mapGet(m, 1) { Some(v) -> v, None -> 0 };
+    let v2 = match mapGet(m, 2) { Some(v) -> v, None -> 0 };
+    mapLen(m) * 100 + v1 * 10 + v2
+}
+
+data PureBox a { PureBox(a) }
+instance Functor PureBox {
+    def fmap(b, g) = match b { PureBox(x) -> PureBox(g(x)) }
+}
+def (Functor f) => incFunctor(fa: f Int): f Int = fmap(fa, x -> x + 1)
+
+def main(): Void = {
+    // Single-element Vec / Map map & Vec.any
+    let v1 = vecNew(); vecPush(v1, 1);
+    let m1: Map Int Int = mapNew(); mapInsert(m1, 7, 1);
+    let s1 = joinInts(runChoice(() -> vecLen(map(v1, x -> if (Choice.flip()) x else x + 4))));
+    let s2 = joinInts(runChoice(() -> mapLen(map(m1, x -> if (Choice.flip()) x else x + 4))));
+    let s3 = joinBools(runChoice(() -> any(v1, _ -> Choice.flip())));
+
+    // Two-element Vec, MutArray, ImmArray, Map (with tombstone), String, Bytes
+    let v2 = vecNew(); vecPush(v2, 1); vecPush(v2, 2);
+    let a2 = arrayNew(2, 1); arraySet(a2, 1, 2);
+    let z2 = arrayNew(2, 1); arraySet(z2, 1, 2); let i2 = arrayFreeze(z2);
+    let m2: Map Int Int = mapNew();
+    mapInsert(m2, 99, 9); mapInsert(m2, 1, 1); mapInsert(m2, 2, 2);
+    let _ = mapRemove(m2, 99);
+    let b2 = bytesNew(); bytesPushByte(b2, 1); bytesPushByte(b2, 2);
+
+    // Escaped map results read AFTER runChoice finishes (proves independent output buffers)
+    let vmEsc = runChoice(() -> map(v2, x -> if (Choice.flip()) x else x + 4));
+    let amEsc = runChoice(() -> map(a2, x -> if (Choice.flip()) x else x + 4));
+    let imEsc = runChoice(() -> map(i2, x -> if (Choice.flip()) x else x + 4));
+    let mmEsc = runChoice(() -> map(m2, x -> if (Choice.flip()) x else x + 4));
+    let mvEsc = runChoice(() -> mapMapValues(m2, x -> if (Choice.flip()) x else x + 4));
+
+    let rVm = joinInts(listMap(vmEsc, packVec));
+    let rAm = joinInts(listMap(amEsc, packArr));
+    let rIm = joinInts(listMap(imEsc, packImm));
+    let rMm = joinInts(listMap(mmEsc, packMap));
+    let rMv = joinInts(listMap(mvEsc, packMap));
+
+    // Escaped filter results across Vec, MutArray, ImmArray, Map, String, Bytes
+    let vfEsc = runChoice(() -> filter(v2, _ -> Choice.flip()));
+    let afEsc = runChoice(() -> filter(a2, _ -> Choice.flip()));
+    let ifEsc = runChoice(() -> filter(i2, _ -> Choice.flip()));
+    let mfEsc = runChoice(() -> mapFilter(m2, (_, _) -> Choice.flip()));
+    let sfEsc = runChoice(() -> filter("ab", _ -> Choice.flip()));
+    let bfEsc = runChoice(() -> filter(b2, _ -> Choice.flip()));
+
+    let rVf = joinInts(listMap(vfEsc, packVec));
+    let rAf = joinInts(listMap(afEsc, packArr));
+    let rIf = joinInts(listMap(ifEsc, packImm));
+    let rMf = joinInts(listMap(mfEsc, packMap));
+    let rSf = joinStrs(sfEsc);
+    let rBf = joinInts(listMap(bfEsc, packBytes));
+
+    // Foldable: foldl, tryFoldl (with short-circuit Err), forEach, any, all, findMap, tryForEach, tryMap
+    let rFoldV = joinInts(runChoice(() -> foldl(v2, 0, (a, x) -> a * 10 + (if (Choice.flip()) x else x + 4))));
+    let rFoldA = joinInts(runChoice(() -> foldl(a2, 0, (a, x) -> a * 10 + (if (Choice.flip()) x else x + 4))));
+    let rFoldI = joinInts(runChoice(() -> foldl(i2, 0, (a, x) -> a * 10 + (if (Choice.flip()) x else x + 4))));
+    let rTryV = joinInts(runChoice(() -> match tryFoldl(v2, 0, (a, x) -> if (Choice.flip()) Ok(a * 10 + x) else Err(x)) {
+        Ok(z) -> z,
+        Err(e) -> 90 + e,
+    }));
+    let rTryA = joinInts(runChoice(() -> match tryFoldl(a2, 0, (a, x) -> if (Choice.flip()) Ok(a * 10 + x) else Err(x)) {
+        Ok(z) -> z,
+        Err(e) -> 90 + e,
+    }));
+    let rEachV = joinInts(runChoice(() -> { forEach(v2, _ -> { let _ = Choice.flip(); () }); 1 }));
+    let rEachA = joinInts(runChoice(() -> { forEach(a2, _ -> { let _ = Choice.flip(); () }); 1 }));
+    let rAnyV = joinBools(runChoice(() -> any(v2, _ -> Choice.flip())));
+    let rAnyA = joinBools(runChoice(() -> any(a2, _ -> Choice.flip())));
+    let rAllV = joinBools(runChoice(() -> all(v2, _ -> Choice.flip())));
+    let rAllA = joinBools(runChoice(() -> all(a2, _ -> Choice.flip())));
+    let rFindV = joinInts(runChoice(() -> match findMap(v2, x -> if (Choice.flip()) Some(x) else None) {
+        Some(z) -> z,
+        None -> 0,
+    }));
+    let rFindA = joinInts(runChoice(() -> match findMap(a2, x -> if (Choice.flip()) Some(x) else None) {
+        Some(z) -> z,
+        None -> 0,
+    }));
+    let rTfe = joinInts(runChoice(() -> match tryForEach(v2, x -> if (Choice.flip()) Ok(()) else Err(x)) {
+        Ok(_) -> 0,
+        Err(e) -> e,
+    }));
+    let rTm = joinInts(runChoice(() -> match tryMap(v2, x -> if (Choice.flip()) Ok(x) else Err(x)) {
+        Ok(xs) -> listFold(xs, 0, (a, x) -> a * 10 + x),
+        Err(e) -> 80 + e,
+    }));
+
+    // Live Vec upcoming-index read semantics preserved
+    let vLive = vecNew(); vecPush(vLive, 1); vecPush(vLive, 2);
+    let liveMapped = map(vLive, x -> { if (x == 1) vecSet(vLive, 1, 9); x });
+    let rLive = packVec(liveMapped);
+
+    // Functor-only pure migration check (`fmap` works on `Functor`-only type without `Mappable`)
+    let rPureBox = match incFunctor(PureBox(41)) { PureBox(n) -> n };
+
+    printLn(
+        s1 + "|" + s2 + "|" + s3
+        + "|" + rVm + "|" + rAm + "|" + rIm + "|" + rMm + "|" + rMv
+        + "|" + rVf + "|" + rAf + "|" + rIf + "|" + rMf + "|" + rSf + "|" + rBf
+        + "|" + rFoldV + "|" + rFoldA + "|" + rFoldI
+        + "|" + rTryV + "|" + rTryA
+        + "|" + rEachV + "|" + rEachA
+        + "|" + rAnyV + "|" + rAnyA + "|" + rAllV + "|" + rAllA
+        + "|" + rFindV + "|" + rFindA + "|" + rTfe + "|" + rTm
+        + "|" + intToStr(rLive) + "|" + intToStr(rPureBox)
+    )
+}
+EOF
+EXPECTED_T12="1,1|1,1|TF|12,16,52,56|12,16,52,56|12,16,52,56|212,252,216,256|212,252,216,256|12,1,2,0|12,1,2,0|12,1,2,0|212,102,110,0|ab,a,b,|12,1,2,0|12,16,52,56|12,16,52,56|12,16,52,56|12,92,91|12,92,91|1,1,1,1|1,1,1,1|TTF|TTF|TFF|TFF|1,2,0|1,2,0|0,2,1|12,82,81|19|42"
+run_all_modes "t12_multishot_collections" "$TMP_DIR/t12_multishot_collections.sdr" "$EXPECTED_T12"
 
 echo "PASS [stdlib_hof_effect_poly]: all $PASS checks passed!"

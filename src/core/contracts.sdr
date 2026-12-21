@@ -8,7 +8,7 @@ use std.str.{intToStr, strStartsWith}
 use builtins.{isTotalIntrinsicForBound}
 use ast.{
     Type, TyVoid, TyCon, TyArr, TyTuple, TyComp,
-    Scheme, ScmMono, schemeBody, typesEqual, typeToString, listContainsStr, addUniqueStr, assocLookup, forEachZip,
+    Scheme, ScmMono, schemeBody, typesEqual, typeToString, listContainsStr, addUniqueStr, assocLookup, forEachZip, patBoundNames,
     Lit, LitInt, LitInt32, LitFloat, LitFloat32, LitChar, LitBool, LitStr, LitUnit,
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
     OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
@@ -26,9 +26,9 @@ use core.{
     withFunBody,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmApplyDir, TmApplyCls,
     TmMakeCls, TmLet, TmIf, TmWhile, TmBin, TmUn, TmMatch, TmMakeData, TmGetTag,
-    isShadowedBuiltin, isUnitLitTerm, mkUnitTerm, mkContractCheckTerm, mkDecreasesCheckTerm,
+    isShadowedBuiltin, isUnitLitTerm, isVarTermNamed, mkUnitTerm, mkContractCheckTerm, mkDecreasesCheckTerm,
     kUnique, kTypeHasMutContainer, kTypeIsCloneablePreState, mkDeepClonePreStateTerm,
-    adtHeadAndArgs,
+    adtHeadAndArgs, typeBlocksCell, termMentionsFreeVar,
     CoreCloneOps, coreCloneTerm, alphaRenamePattern,
     mapTermChildrenScoped, anyTermChildScoped
 }
@@ -2354,10 +2354,125 @@ def classifyTailRecRetKind(sp: Span, retTy: Type, adtReg: Map String AdtInfo): O
     },
 }
 
+def collectTailSelfCallChangedLast(
+    fnName: String,
+    params: List VarDecl,
+    shadowed: List String,
+    stmts: List TaggedTerm,
+    changed: MutArray Bool
+): Void = match stmts {
+    Nil -> (),
+    Cons(last, Nil) -> collectTailSelfCallChanged(fnName, params, shadowed, last, changed),
+    Cons(_, r) -> collectTailSelfCallChangedLast(fnName, params, shadowed, r, changed),
+}
+
+def collectTailSelfCallChanged(
+    fnName: String,
+    params: List VarDecl,
+    shadowed: List String,
+    t: TaggedTerm,
+    changed: MutArray Bool
+): Void = match t.tnode {
+    TmLet(vd, _, b) -> collectTailSelfCallChanged(fnName, params, Cons(vd.vname, shadowed), b, changed),
+    TmIf(_, th, el) -> {
+        collectTailSelfCallChanged(fnName, params, shadowed, th, changed);
+        collectTailSelfCallChanged(fnName, params, shadowed, el, changed)
+    },
+    TmBin(OpAnd, _, r) -> collectTailSelfCallChanged(fnName, params, shadowed, r, changed),
+    TmBin(OpOr, _, r) -> collectTailSelfCallChanged(fnName, params, shadowed, r, changed),
+    TmMatch(_, arms) -> forEach(arms, (a: CoreArm) -> {
+        let sh = patBoundNames(a.caPat, shadowed);
+        collectTailSelfCallChanged(fnName, params, sh, a.caBody, changed)
+    }),
+    TmBlock(stmts) -> collectTailSelfCallChangedLast(fnName, params, shadowed, stmts, changed),
+    TmApplyDir(vd, args) if (vd.vname == fnName && listLen(args) == listLen(params)) -> {
+        let idx = cell 0;
+        forEachZip(args, params, (argT: TaggedTerm, pvd: VarDecl) -> {
+            let k = @idx;
+            if (listContainsStr(shadowed, pvd.vname) || !isVarTermNamed(argT, pvd.vname)) {
+                arraySet(changed, k, true)
+            };
+            idx <- k + 1
+        })
+    },
+    _ -> (),
+}
+
+def allPathsEndInSelfTailCallLast(fnName: String, arity: Int, stmts: List TaggedTerm): Bool = match stmts {
+    Nil -> false,
+    Cons(last, Nil) -> allPathsEndInSelfTailCall(fnName, arity, last),
+    Cons(_, r) -> allPathsEndInSelfTailCallLast(fnName, arity, r),
+}
+
+def allPathsEndInSelfTailCall(fnName: String, arity: Int, t: TaggedTerm): Bool = match t.tnode {
+    TmLet(_, _, b) -> allPathsEndInSelfTailCall(fnName, arity, b),
+    TmIf(_, th, el) -> allPathsEndInSelfTailCall(fnName, arity, th) && allPathsEndInSelfTailCall(fnName, arity, el),
+    TmMatch(_, arms) -> match arms {
+        Nil -> false,
+        _ -> all(arms, (a: CoreArm) -> allPathsEndInSelfTailCall(fnName, arity, a.caBody)),
+    },
+    TmBlock(stmts) -> allPathsEndInSelfTailCallLast(fnName, arity, stmts),
+    TmApplyDir(vd, args) -> vd.vname == fnName && listLen(args) == arity,
+    _ -> false,
+}
+
+def negateCmpOp(op: BinOp): Option BinOp = match op {
+    OpGe -> Some(OpLt),
+    OpGt -> Some(OpLe),
+    OpLe -> Some(OpGt),
+    OpLt -> Some(OpGe),
+    OpEq -> Some(OpNe),
+    OpNe -> Some(OpEq),
+    _ -> None,
+}
+
+def substSimpleParamCells(
+    sp: Span,
+    params: List VarDecl,
+    paramCells: List (Option (VarDecl, Type)),
+    tm: TaggedTerm
+): Option TaggedTerm = match tm.tnode {
+    TmLit(_) -> Some(tm),
+    TmVar(nm) -> {
+        let found: Cell (Option TaggedTerm) = cell None;
+        forEachZip(params, paramCells, (pvd: VarDecl, cellOpt: Option (VarDecl, Type)) ->
+            if (pvd.vname == nm) match cellOpt {
+                Some((cVd, pTy)) ->
+                    found <- Some(mkTrCellGet(sp, pTy, TaggedTerm { tspan: sp, tscm: cVd.vscm, tnode: TmVar(cVd.vname) })),
+                None -> found <- Some(tm),
+            }
+        );
+        match @found {
+            Some(res) -> Some(res),
+            None -> Some(tm),
+        }
+    },
+    _ -> None,
+}
+
+def buildDirectWhileCond(
+    sp: Span,
+    params: List VarDecl,
+    paramCells: List (Option (VarDecl, Type)),
+    exitCond: TaggedTerm
+): Option TaggedTerm = match exitCond.tnode {
+    TmBin(op, l, r) -> match negateCmpOp(op) {
+        Some(negOp) -> match (
+            substSimpleParamCells(sp, params, paramCells, l),
+            substSimpleParamCells(sp, params, paramCells, r)
+        ) {
+            (Some(nl), Some(nr)) -> Some(mkBoolBin(sp, negOp, nl, nr)),
+            _ -> None,
+        },
+        None -> None,
+    },
+    _ -> None,
+}
+
 def rewriteTailSelfCallsLast(
     ctx: KCtx,
     fnName: String,
-    paramCells: List (VarDecl, Type),
+    paramCells: List (Option (VarDecl, Type)),
     doneVar: TaggedTerm,
     resCellOpt: Option TaggedTerm,
     retKind: TailRecRetKind,
@@ -2371,7 +2486,7 @@ def rewriteTailSelfCallsLast(
 def rewriteTailSelfCalls(
     ctx: KCtx,
     fnName: String,
-    paramCells: List (VarDecl, Type),
+    paramCells: List (Option (VarDecl, Type)),
     doneVar: TaggedTerm,
     resCellOpt: Option TaggedTerm,
     retKind: TailRecRetKind,
@@ -2424,24 +2539,35 @@ def rewriteTailSelfCalls(
         TmApplyDir(vd, args) if (vd.vname == fnName && listLen(args) == listLen(paramCells)) -> {
             let tmpsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
             let setsRev: Cell (List TaggedTerm) = cell Nil;
-            forEachZip(args, paramCells, (argT: TaggedTerm, cellEntry: (VarDecl, Type)) -> {
-                let (cellVd, pTy) = cellEntry;
-                let tmpNm = "__tr_arg_" + intToStr(kUnique(ctx));
-                let tmpVd = VarDecl { vname: tmpNm, vscm: ScmMono(pTy) };
-                let tmpVar = mkVarTerm(sp, pTy, tmpNm);
-                let cellVar = TaggedTerm { tspan: sp, tscm: cellVd.vscm, tnode: TmVar(cellVd.vname) };
-                tmpsRev <- Cons((tmpVd, argT), @tmpsRev);
-                setsRev <- Cons(mkTrCellSet(sp, pTy, cellVar, tmpVar), @setsRev)
+            let directSingle: Cell (Option TaggedTerm) = cell None;
+            let mutCount = cell 0;
+            forEachZip(args, paramCells, (argT: TaggedTerm, cellOpt: Option (VarDecl, Type)) -> match cellOpt {
+                Some((cellVd, pTy)) -> {
+                    mutCount <- @mutCount + 1;
+                    let tmpNm = "__tr_arg_" + intToStr(kUnique(ctx));
+                    let tmpVd = VarDecl { vname: tmpNm, vscm: ScmMono(pTy) };
+                    let tmpVar = mkVarTerm(sp, pTy, tmpNm);
+                    let cellVar = TaggedTerm { tspan: sp, tscm: cellVd.vscm, tnode: TmVar(cellVd.vname) };
+                    directSingle <- Some(mkTrCellSet(sp, pTy, cellVar, argT));
+                    tmpsRev <- Cons((tmpVd, argT), @tmpsRev);
+                    setsRev <- Cons(mkTrCellSet(sp, pTy, cellVar, tmpVar), @setsRev)
+                },
+                None -> (),
             });
-            let bodyBlock = match listRev(@setsRev) {
-                Nil -> mkUnitTerm(sp),
-                Cons(single, Nil) -> single,
-                sets -> TaggedTerm { tspan: sp, tscm: voidScm, tnode: TmBlock(sets) },
-            };
-            foldl(@tmpsRev, bodyBlock, (acc, entry) -> {
-                let (tvd, targ) = entry;
-                TaggedTerm { tspan: sp, tscm: voidScm, tnode: TmLet(tvd, targ, acc) }
-            })
+            match (@mutCount, @directSingle) {
+                (1, Some(s)) -> s,
+                _ -> {
+                    let bodyBlock = match listRev(@setsRev) {
+                        Nil -> mkUnitTerm(sp),
+                        Cons(single, Nil) -> single,
+                        sets -> TaggedTerm { tspan: sp, tscm: voidScm, tnode: TmBlock(sets) },
+                    };
+                    foldl(@tmpsRev, bodyBlock, (acc, entry) -> {
+                        let (tvd, targ) = entry;
+                        TaggedTerm { tspan: sp, tscm: voidScm, tnode: TmLet(tvd, targ, acc) }
+                    })
+                },
+            }
         },
         _ -> match (retKind, resCellOpt) {
             (TrRetVoid, _) ->
@@ -2528,20 +2654,123 @@ pub def tryLowerTailRecFn(
                         },
                     };
 
-                    let paramCellsRev: Cell (List (VarDecl, Type)) = cell Nil;
-                    let paramInitsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
+                    let nParams = listLen(fd.fnParams);
+                    let changedArr = arrayNew(nParams, false);
+                    collectTailSelfCallChanged(fd.fnName, fd.fnParams, Nil, coreValBody, changedArr);
+                    let blockedCell = cell false;
+                    let pIdxChk = cell 0;
                     forEach(fd.fnParams, (pvd: VarDecl) -> {
-                        let pTy = schemeBody(pvd.vscm);
-                        let cNm = "__tr_p_" + pvd.vname + "_" + intToStr(kUnique(ctx));
-                        let cTy = TyComp(TyCon("Cell"), pTy);
-                        let cVd = VarDecl { vname: cNm, vscm: ScmMono(cTy) };
-                        let pInit = mkTrCellNew(sp, pTy, TaggedTerm { tspan: sp, tscm: pvd.vscm, tnode: TmVar(pvd.vname) });
-                        paramCellsRev <- Cons((cVd, pTy), @paramCellsRev);
-                        paramInitsRev <- Cons((cVd, pInit), @paramInitsRev)
+                        let k = @pIdxChk;
+                        if (arrayGet(changedArr, k) && typeBlocksCell(schemeBody(pvd.vscm))) {
+                            blockedCell <- true
+                        };
+                        pIdxChk <- k + 1
+                    });
+                    if (@blockedCell) None
+                    else {
+                    let paramCellsRev: Cell (List (Option (VarDecl, Type))) = cell Nil;
+                    let paramInitsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
+                    let pIdx = cell 0;
+                    forEach(fd.fnParams, (pvd: VarDecl) -> {
+                        let k = @pIdx;
+                        if (arrayGet(changedArr, k)) {
+                            let pTy = schemeBody(pvd.vscm);
+                            let cNm = "__tr_p_" + pvd.vname + "_" + intToStr(kUnique(ctx));
+                            let cTy = TyComp(TyCon("Cell"), pTy);
+                            let cVd = VarDecl { vname: cNm, vscm: ScmMono(cTy) };
+                            let pInit = mkTrCellNew(sp, pTy, TaggedTerm { tspan: sp, tscm: pvd.vscm, tnode: TmVar(pvd.vname) });
+                            paramCellsRev <- Cons(Some((cVd, pTy)), @paramCellsRev);
+                            paramInitsRev <- Cons((cVd, pInit), @paramInitsRev)
+                        } else {
+                            paramCellsRev <- Cons(None, @paramCellsRev)
+                        };
+                        pIdx <- k + 1
                     });
                     let paramCells = listRev(@paramCellsRev);
                     let paramInits = listRev(@paramInitsRev);
 
+                    let directWhileOpt =
+                        if (keepContractsInLoop || hasContracts) None
+                        else match coreValBody.tnode {
+                            TmIf(exitCond, baseTerm, stepTerm)
+                                if (!hasSelfTailCall(fd.fnName, nParams, baseTerm)
+                                    && allPathsEndInSelfTailCall(fd.fnName, nParams, stepTerm)) ->
+                                match buildDirectWhileCond(sp, fd.fnParams, paramCells, exitCond) {
+                                    Some(whileCond) -> {
+                                        let rwStep = rewriteTailSelfCalls(ctx, fd.fnName, paramCells, doneVar, None, TrRetVoid, stepTerm);
+                                        let stepBody = cell rwStep;
+                                        forEachZip(listRev(fd.fnParams), listRev(paramCells), (pvd: VarDecl, cellOpt: Option (VarDecl, Type)) -> match cellOpt {
+                                            Some((cVd, pTy)) -> {
+                                                let cVar = TaggedTerm { tspan: sp, tscm: cVd.vscm, tnode: TmVar(cVd.vname) };
+                                                let cGet = mkTrCellGet(sp, pTy, cVar);
+                                                stepBody <- TaggedTerm { tspan: sp, tscm: voidScm, tnode: TmLet(pvd, cGet, @stepBody) }
+                                            },
+                                            None -> (),
+                                        });
+                                        let whileT = TaggedTerm { tspan: sp, tscm: voidScm, tnode: TmWhile(whileCond, @stepBody) };
+                                        let exitExpr = match baseTerm.tnode {
+                                            TmLit(_) -> baseTerm,
+                                            TmVar(nm) -> unwrapOr(substSimpleParamCells(sp, fd.fnParams, paramCells, baseTerm), baseTerm),
+                                            _ -> {
+                                                let accExit = cell baseTerm;
+                                                forEachZip(listRev(fd.fnParams), listRev(paramCells), (pvd: VarDecl, cellOpt: Option (VarDecl, Type)) -> match cellOpt {
+                                                    Some((cVd, pTy)) if (termMentionsFreeVar(baseTerm, pvd.vname)) -> {
+                                                        let cVar = TaggedTerm { tspan: sp, tscm: cVd.vscm, tnode: TmVar(cVd.vname) };
+                                                        let cGet = mkTrCellGet(sp, pTy, cVar);
+                                                        accExit <- TaggedTerm { tspan: sp, tscm: retScm, tnode: TmLet(pvd, cGet, @accExit) }
+                                                    },
+                                                    _ -> (),
+                                                });
+                                                @accExit
+                                            },
+                                        };
+                                        let seqT =
+                                            if (isUnitLitTerm(exitExpr) && match retKind { TrRetVoid -> true, _ -> false }) whileT
+                                            else TaggedTerm { tspan: sp, tscm: retScm, tnode: TmBlock([whileT, exitExpr]) };
+                                        let wrapped = foldl(listRev(paramInits), seqT, (acc, entry) -> {
+                                            let (cVd, cInit) = entry;
+                                            TaggedTerm { tspan: sp, tscm: retScm, tnode: TmLet(cVd, cInit, acc) }
+                                        });
+                                        Some(withFunBody(fd, wrapped))
+                                    },
+                                    None -> None,
+                                },
+                            TmIf(exitCond, baseTerm, stepTerm) -> match (baseTerm.tnode, stepTerm.tnode) {
+                                (TmLit(LitBool(false)), TmIf(hitCond, hitTerm, nextTerm))
+                                    if (match hitTerm.tnode { TmLit(LitBool(true)) -> true, _ -> false }
+                                        && allPathsEndInSelfTailCall(fd.fnName, nParams, nextTerm)) ->
+                                    match buildDirectWhileCond(sp, fd.fnParams, paramCells, exitCond) {
+                                        Some(boundCond) -> {
+                                            let whileCond = mkBoolBin(sp, OpAnd, mkNotTerm(sp, mkTrCellGet(sp, boolTy, doneVar)), boundCond);
+                                            let setHit = mkTrCellSet(sp, boolTy, doneVar, mkBoolLit(sp, true));
+                                            let rwNext = rewriteTailSelfCalls(ctx, fd.fnName, paramCells, doneVar, None, TrRetVoid, nextTerm);
+                                            let stepIf = TaggedTerm { tspan: sp, tscm: voidScm, tnode: TmIf(hitCond, setHit, rwNext) };
+                                            let stepBody = cell stepIf;
+                                            forEachZip(listRev(fd.fnParams), listRev(paramCells), (pvd: VarDecl, cellOpt: Option (VarDecl, Type)) -> match cellOpt {
+                                                Some((cVd, pTy)) -> {
+                                                    let cVar = TaggedTerm { tspan: sp, tscm: cVd.vscm, tnode: TmVar(cVd.vname) };
+                                                    let cGet = mkTrCellGet(sp, pTy, cVar);
+                                                    stepBody <- TaggedTerm { tspan: sp, tscm: voidScm, tnode: TmLet(pvd, cGet, @stepBody) }
+                                                },
+                                                None -> (),
+                                            });
+                                            let whileT = TaggedTerm { tspan: sp, tscm: voidScm, tnode: TmWhile(whileCond, @stepBody) };
+                                            let seqT = TaggedTerm { tspan: sp, tscm: retScm, tnode: TmBlock([whileT, mkTrCellGet(sp, boolTy, doneVar)]) };
+                                            let wrapped = foldl(listRev(paramInits), seqT, (acc, entry) -> {
+                                                let (cVd, cInit) = entry;
+                                                TaggedTerm { tspan: sp, tscm: retScm, tnode: TmLet(cVd, cInit, acc) }
+                                            });
+                                            Some(withFunBody(fd, TaggedTerm { tspan: sp, tscm: retScm, tnode: TmLet(doneVd, doneInit, wrapped) }))
+                                        },
+                                        None -> None,
+                                    },
+                                _ -> None,
+                            },
+                            _ -> None,
+                        };
+                    match directWhileOpt {
+                        Some(dwFd) -> Some(dwFd),
+                        None -> {
                     let rwBody = rewriteTailSelfCalls(ctx, fd.fnName, paramCells, doneVar, resVarOpt, retKind, coreValBody);
                     let loopInner = if (keepContractsInLoop) {
                         let cStmts = listAppend(reqs, decs);
@@ -2552,11 +2781,13 @@ pub def tryLowerTailRecFn(
                     } else rwBody;
 
                     let loopBodyAcc = cell loopInner;
-                    forEachZip(listRev(fd.fnParams), listRev(paramCells), (pvd: VarDecl, cellEntry: (VarDecl, Type)) -> {
-                        let (cVd, pTy) = cellEntry;
-                        let cVar = TaggedTerm { tspan: sp, tscm: cVd.vscm, tnode: TmVar(cVd.vname) };
-                        let cGet = mkTrCellGet(sp, pTy, cVar);
-                        loopBodyAcc <- TaggedTerm { tspan: sp, tscm: voidScm, tnode: TmLet(pvd, cGet, @loopBodyAcc) }
+                    forEachZip(listRev(fd.fnParams), listRev(paramCells), (pvd: VarDecl, cellOpt: Option (VarDecl, Type)) -> match cellOpt {
+                        Some((cVd, pTy)) -> {
+                            let cVar = TaggedTerm { tspan: sp, tscm: cVd.vscm, tnode: TmVar(cVd.vname) };
+                            let cGet = mkTrCellGet(sp, pTy, cVar);
+                            loopBodyAcc <- TaggedTerm { tspan: sp, tscm: voidScm, tnode: TmLet(pvd, cGet, @loopBodyAcc) }
+                        },
+                        None -> (),
                     });
 
                     let loopCond = TaggedTerm {
@@ -2615,6 +2846,9 @@ pub def tryLowerTailRecFn(
                     };
 
                     Some(withFunBody(fd, finalBody))
+                        },
+                    }
+                    }
                 },
             }
         },
