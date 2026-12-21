@@ -1003,4 +1003,272 @@ if [ "$OUT_EFF3_TSAN" != "EFFECTS_LAYER3_SAN_ALL_OK" ]; then
 fi
 echo "PASS [tsan_effects_l3]: $OUT_EFF3_TSAN (TSan Layer 3 Fiber Resume/discontinue + \$ev\$heap\$ + GC Reclamation + M:N Fibers)"
 
+# Workload I: Concurrent Mark Nursery Snapshot OOM Fallback (flat bmap, radix L1 dir,
+# 1st/2nd radix leaf partial alloc, double OOM, and clean rebuild) under ASan + UBSan.
+cat > "$TMP_DIR/cmark_oom_driver.sdr" << 'EOF'
+use runtime.*
+use rt_externs.*
+use rt_types.*
+use rt_core.*
+use gc_pmark.*
+
+extern "cmark_oom_arm" def c_oom_arm(failMask: Int, maxBytes: Int): Void
+extern "cmark_oom_live" def c_oom_live(): Int
+
+def verifyNursHits(ms: Cell GcMarkState, b0: Int, b1: Int, b2: Int, b3: Int): Bool = {
+    let hit0 = match findNurseryConc(ms, b0 + 9216) { Some(p) -> __rtPtrToInt(p) == b0, None -> false };
+    let hit1 = match findNurseryConc(ms, b1 + 9216) { Some(p) -> __rtPtrToInt(p) == b1, None -> false };
+    let hit2 = match findNurseryConc(ms, b2 + 9216) { Some(p) -> __rtPtrToInt(p) == b2, None -> false };
+    let hit3 = match findNurseryConc(ms, b3 + 9216) { Some(p) -> __rtPtrToInt(p) == b3, None -> false };
+    let miss0 = match findNurseryConc(ms, b0 + gcNurserySize() + 64) { Some(_) -> false, None -> true };
+    let miss1 = match findNurseryConc(ms, b1 + gcNurserySize() + 64) { Some(_) -> false, None -> true };
+    let miss2 = match findNurseryConc(ms, 4096) { Some(_) -> false, None -> true };
+    hit0 && hit1 && hit2 && hit3 && miss0 && miss1 && miss2
+}
+
+def setupSyntheticNurseries(
+    core: Cell GcCoreState, n0: Cell GcNursery, n1: Cell GcNursery, n2: Cell GcNursery, n3: Cell GcNursery,
+    b0: Int, b1: Int, b2: Int, b3: Int
+): Void = {
+    n0.base <- b0;
+    n1.base <- b1;
+    n2.base <- b2;
+    n3.base <- b3;
+    n0.next <- Some(__rtCellToPtr(n1));
+    n1.next <- Some(__rtCellToPtr(n2));
+    n2.next <- Some(__rtCellToPtr(n3));
+    n3.next <- None;
+    core.nurseries_head <- Some(__rtCellToPtr(n0));
+    core.chunks_head <- None;
+    core.large_head <- None
+}
+
+pub extern "run_cmark_oom_tests" def run_cmark_oom_tests(): Int32 = {
+    let core = gcCore();
+    let ms = gcMark();
+    let n0: Cell GcNursery = __rtAlloca();
+    let n1: Cell GcNursery = __rtAlloca();
+    let n2: Cell GcNursery = __rtAlloca();
+    let n3: Cell GcNursery = __rtAlloca();
+    let sz = __rtSizeOf(n0);
+    let _ = c_memset(__rtCellToPtr(n0), 0i32, sz);
+    let _ = c_memset(__rtCellToPtr(n1), 0i32, sz);
+    let _ = c_memset(__rtCellToPtr(n2), 0i32, sz);
+    let _ = c_memset(__rtCellToPtr(n3), 0i32, sz);
+
+    let failCase = cell 0i32;
+
+    // Case 1: 32 GiB span, cap=1024B -> flat bmap (16392B) fails -> sorted fallback (32B) succeeds
+    let f0 = 4294967296;          // 0x1_0000_0000
+    let f1 = 4295491584;          // 0x1_0008_0000 (leaves a 256 KiB gap after f0)
+    let f2 = 21474836480;         // 0x5_0000_0000
+    let f3 = 38654705664;         // 0x9_0000_0000
+    setupSyntheticNurseries(core, n0, n1, n2, n3, f0, f1, f2, f3);
+    c_oom_arm(0, 1024);
+    if (!cmarkBuildSnapshotLocked()) { failCase <- 11i32 };
+    match @ms.cmark_nurs_bmap { Some(_) -> { failCase <- 12i32 }, None -> () };
+    match @ms.cmark_nurs_radix { Some(_) -> { failCase <- 13i32 }, None -> () };
+    match @ms.cmark_nurs_sorted { Some(_) -> (), None -> { failCase <- 14i32 } };
+    if (!verifyNursHits(ms, f0, f1, f2, f3)) { failCase <- 15i32 };
+    cmarkFreeSnapshotLocked();
+    if (c_oom_live() != 0) { failCase <- 16i32 };
+
+    // 128 GiB span across 4 distinct 8 GiB radix L1 slots (0, 1, 8, 16)
+    let r0 = 4294967296;          // 0x01_0000_0000 (L1=0)
+    let r1 = 12884901888;         // 0x03_0000_0000 (L1=1)
+    let r2 = 73014444032;         // 0x11_0000_0000 (L1=8)
+    let r3 = 141733920768;        // 0x21_0000_0000 (L1=16)
+    setupSyntheticNurseries(core, n0, n1, n2, n3, r0, r1, r2, r3);
+
+    // Case 2: 128 GiB span happy path -> 2-level radix succeeds
+    c_oom_arm(0, 0);
+    if (!cmarkBuildSnapshotLocked()) { failCase <- 21i32 };
+    match @ms.cmark_nurs_bmap { Some(_) -> { failCase <- 22i32 }, None -> () };
+    match @ms.cmark_nurs_radix { Some(_) -> (), None -> { failCase <- 23i32 } };
+    match @ms.cmark_nurs_sorted { Some(_) -> { failCase <- 24i32 }, None -> () };
+    if (!verifyNursHits(ms, r0, r1, r2, r3)) { failCase <- 25i32 };
+    cmarkFreeSnapshotLocked();
+    if (c_oom_live() != 0) { failCase <- 26i32 };
+
+    // Case 3: 128 GiB span, fail call #0 (radix L1 dir) -> sorted fallback succeeds
+    c_oom_arm(1, 0);
+    if (!cmarkBuildSnapshotLocked()) { failCase <- 31i32 };
+    match @ms.cmark_nurs_radix { Some(_) -> { failCase <- 32i32 }, None -> () };
+    match @ms.cmark_nurs_sorted { Some(_) -> (), None -> { failCase <- 33i32 } };
+    if (!verifyNursHits(ms, r0, r1, r2, r3)) { failCase <- 34i32 };
+    cmarkFreeSnapshotLocked();
+    if (c_oom_live() != 0) { failCase <- 35i32 };
+
+    // Case 4: 128 GiB span, fail call #1 (1st L2 leaf) -> frees L1 dir, sorted fallback succeeds
+    c_oom_arm(2, 0);
+    if (!cmarkBuildSnapshotLocked()) { failCase <- 41i32 };
+    match @ms.cmark_nurs_radix { Some(_) -> { failCase <- 42i32 }, None -> () };
+    match @ms.cmark_nurs_sorted { Some(_) -> (), None -> { failCase <- 43i32 } };
+    if (!verifyNursHits(ms, r0, r1, r2, r3)) { failCase <- 44i32 };
+    cmarkFreeSnapshotLocked();
+    if (c_oom_live() != 0) { failCase <- 45i32 };
+
+    // Case 5: 128 GiB span, fail call #2 (2nd L2 leaf) -> frees L1 dir + 1st leaf, sorted fallback succeeds
+    c_oom_arm(4, 0);
+    if (!cmarkBuildSnapshotLocked()) { failCase <- 51i32 };
+    match @ms.cmark_nurs_radix { Some(_) -> { failCase <- 52i32 }, None -> () };
+    match @ms.cmark_nurs_sorted { Some(_) -> (), None -> { failCase <- 53i32 } };
+    if (!verifyNursHits(ms, r0, r1, r2, r3)) { failCase <- 54i32 };
+    cmarkFreeSnapshotLocked();
+    if (c_oom_live() != 0) { failCase <- 55i32 };
+
+    // Case 6: 128 GiB span, fail call #2 (2nd L2 leaf) AND call #3 (sorted malloc) -> double OOM aborts cleanly
+    c_oom_arm(12, 0);
+    if (cmarkBuildSnapshotLocked()) { failCase <- 61i32 };
+    if (@ms.cmark_nurs_count != 0 || @ms.cmark_heap_span != 0) { failCase <- 62i32 };
+    match @ms.cmark_nurs_radix { Some(_) -> { failCase <- 63i32 }, None -> () };
+    match @ms.cmark_nurs_sorted { Some(_) -> { failCase <- 64i32 }, None -> () };
+    if (c_oom_live() != 0) { failCase <- 65i32 };
+
+    // Case 7: Clean rebuild after double OOM succeeds with radix and 4/4 hits
+    c_oom_arm(0, 0);
+    if (!cmarkBuildSnapshotLocked()) { failCase <- 71i32 };
+    match @ms.cmark_nurs_radix { Some(_) -> (), None -> { failCase <- 72i32 } };
+    if (!verifyNursHits(ms, r0, r1, r2, r3)) { failCase <- 73i32 };
+    cmarkFreeSnapshotLocked();
+    if (c_oom_live() != 0) { failCase <- 74i32 };
+
+    core.nurseries_head <- None;
+    @failCase
+}
+EOF
+
+cat > "$TMP_DIR/cmark_oom_harness.c" << 'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+extern int32_t run_cmark_oom_tests(void);
+
+static uint64_t g_fail_mask = 0;
+static size_t g_max_bytes = 0;
+static uint64_t g_call_idx = 0;
+static void *g_tracked[256];
+static int64_t g_live = 0;
+
+void cmark_oom_arm(int64_t fail_mask, int64_t max_bytes) {
+    g_fail_mask = (uint64_t)fail_mask;
+    g_max_bytes = (size_t)max_bytes;
+    g_call_idx = 0;
+}
+
+int64_t cmark_oom_live(void) {
+    return g_live;
+}
+
+static void track_ptr(void *p) {
+    if (!p) return;
+    for (int i = 0; i < 256; ++i) {
+        if (g_tracked[i] == NULL) {
+            g_tracked[i] = p;
+            g_live++;
+            return;
+        }
+    }
+    abort();
+}
+
+void *test_cmark_calloc(size_t n, size_t sz) {
+    uint64_t idx = g_call_idx++;
+    size_t total = n * sz;
+    if ((idx < 64 && ((g_fail_mask >> idx) & 1ULL)) || (g_max_bytes > 0 && total > g_max_bytes)) {
+        return NULL;
+    }
+    void *p = calloc(n, sz);
+    track_ptr(p);
+    return p;
+}
+
+void *test_cmark_malloc(size_t sz) {
+    uint64_t idx = g_call_idx++;
+    if ((idx < 64 && ((g_fail_mask >> idx) & 1ULL)) || (g_max_bytes > 0 && sz > g_max_bytes)) {
+        return NULL;
+    }
+    void *p = malloc(sz);
+    track_ptr(p);
+    return p;
+}
+
+void test_cmark_free(void *p) {
+    if (!p) return;
+    for (int i = 0; i < 256; ++i) {
+        if (g_tracked[i] == p) {
+            g_tracked[i] = NULL;
+            g_live--;
+            break;
+        }
+    }
+    free(p);
+}
+
+int main(void) {
+    int32_t rc = run_cmark_oom_tests();
+    if (rc != 0 || g_live != 0) {
+        fprintf(stderr, "FAIL [asan_cmark_nurs_oom_fallback]: rc=%d live=%lld\n", rc, (long long)g_live);
+        return 1;
+    }
+    puts("CMARK_NURS_OOM_FALLBACK_OK");
+    return 0;
+}
+EOF
+
+"$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e "$TMP_DIR/cmark_oom_driver.sdr" -o "$TMP_DIR/cmark_oom_driver.ll"
+python3 - "$TMP_DIR/cmark_oom_driver.ll" "$TMP_DIR/cmark_oom_driver_asan.ll" << 'PYEOF'
+import re, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+out_lines = []
+in_build = False
+in_free = False
+decl_added = False
+n_calloc = 0
+n_malloc = 0
+n_free = 0
+for line in src.splitlines():
+    if line.startswith("define ") and "nounwind {" in line:
+        line = line.replace("nounwind {", "nounwind sanitize_address {")
+    if line.startswith("define "):
+        in_build = "@__sdr_fn_gc_pmark.cmarkBuildSnapshotLocked(" in line
+        in_free = (
+            "@__sdr_fn_gc_pmark.cmarkFreeSnapshotLocked(" in line
+            or "@__sdr_fn_gc_pmark.cmarkFreeNursRadixLocked(" in line
+        )
+    elif line.strip() == "}":
+        in_build = False
+        in_free = False
+    if in_build:
+        line, c = re.subn(r"call ptr @calloc\(", "call ptr @test_cmark_calloc(", line)
+        n_calloc += c
+        line, c = re.subn(r"call ptr @malloc\(", "call ptr @test_cmark_malloc(", line)
+        n_malloc += c
+        line, c = re.subn(r"call void @free\(", "call void @test_cmark_free(", line)
+        n_free += c
+    elif in_free:
+        line, c = re.subn(r"call void @free\(", "call void @test_cmark_free(", line)
+        n_free += c
+    if not decl_added and line.startswith("declare "):
+        out_lines.append("declare ptr @test_cmark_calloc(i64, i64)")
+        out_lines.append("declare ptr @test_cmark_malloc(i64)")
+        out_lines.append("declare void @test_cmark_free(ptr)")
+        decl_added = True
+    out_lines.append(line)
+assert n_calloc >= 4 and n_malloc >= 3 and n_free >= 4, f"unexpected rewrite counts: calloc={n_calloc} malloc={n_malloc} free={n_free}"
+open(sys.argv[2], "w", encoding="utf-8").write("\n".join(out_lines) + "\n")
+PYEOF
+"$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/cmark_oom_driver_asan.ll" -o "$TMP_DIR/cmark_oom_driver_asan.o"
+"$CC" $RT_CFLAGS $ASAN_FLAGS -c "$TMP_DIR/cmark_oom_harness.c" -o "$TMP_DIR/cmark_oom_harness.o"
+"$CC" $COMMON_CFLAGS $ASAN_FLAGS -pthread "$TMP_DIR/cmark_oom_harness.o" "$TMP_DIR/cmark_oom_driver_asan.o" \
+    "$TMP_DIR/asan_sdr_pal.o" $HOST_CC_LIBS \
+    -o "$TMP_DIR/cmark_oom_test_asan"
+OUT_OOM_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" "$TMP_DIR/cmark_oom_test_asan")"
+if [ "$OUT_OOM_ASAN" != "CMARK_NURS_OOM_FALLBACK_OK" ]; then
+    echo "FAIL [asan_cmark_nurs_oom_fallback]: expected CMARK_NURS_OOM_FALLBACK_OK, got '$OUT_OOM_ASAN'" >&2
+    exit 1
+fi
+echo "PASS [asan_cmark_nurs_oom_fallback]: $OUT_OOM_ASAN (ASan+UBSan flat/radix-dir/1st-leaf/2nd-leaf/double OOM fallback + 0 leaks)"
+
 echo "All ASan + UBSan + TSan runtime & LLVM IR stress checks passed with zero diagnostics!"
