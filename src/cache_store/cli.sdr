@@ -1,28 +1,27 @@
 // Duration parsing and cache status, gc and clean commands (`cache_store.cli`).
 
+use std.control.forEach
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.vec.{Vec, vecNew, vecLen, vecPush, vecGetOr}
 use std.str.{intToStr, parseInt}
 use std.path.pathJoin
 use sys.time.nowMs
-use host_ffi.{hostSafeDirListNames, hostSafeDirStat, hostSafeDirUnlinkReg, hostSafeDirRmdir}
+use host_ffi.hostSafeDirRmdir
 use cache_store.layout.{
     checkedMulPos, cacheKeepGensDefault, cacheTtlMsDefault, cacheMaxBytesDefault,
-    cacheMinFreeBytesDefault, isKnownCacheFile, isTwoHexShardName, isGenDirName,
-    isStrictGenTrashName, formatByteSize, formatAgeShort
+    cacheMinFreeBytesDefault, formatByteSize, formatAgeShort
 }
 use cache_store.traversal.{
     samePhysicalDir, withSafeDirRoot, withSafeDirChild, withSafeDirChain, dirStatsSafeFromHandle,
-    countGenAllowlistedFiles, removeRegularTreeNoFollow, isCustomBuildCacheRoot,
-    withBuildCacheWriteLock
+    countShardedAllowlisted, countGenAllowlistedFiles, removeRegularTreeNoFollow,
+    isCustomBuildCacheRoot, withBuildCacheWriteLock
 }
-use cache_store.generations.{
-    GenInfo, readVerifiedGenMeta, listVerifiedGenerations, sortGensByHeartbeatDesc,
-    cleanShardedCategorySafe, removeVerifiedGenSafe
-}
+use cache_store.generations.{GenInfo, listVerifiedGenerations, sortGensByHeartbeatDesc}
 use cache_store.scripts.{cleanScriptsSafe, cleanWatchLiveSafe}
-use cache_store.legacy.{scanOrReclaimLegacyDir, scanLegacyFlatStats, scanOrReclaimDeprecatedHomeCache}
+use cache_store.legacy.{
+    visitLegacyCats, cleanBuildCacheTree, scanLegacyFlatStats, scanOrReclaimDeprecatedHomeCache
+}
 use cache_store.gc.{CacheGcOpts, CacheGcReport, runCacheGc}
 
 // ============================================================================
@@ -117,45 +116,7 @@ pub def printCacheStatus(
 
         // Shared sharded native cache (`native/<xx>/`)
         withSafeDirChild(buildRootH, "native", natH ->
-            match hostSafeDirListNames(natH) {
-                None -> (),
-                Some(entries) -> {
-                    let cur = cell entries;
-                    while (match @cur { Nil -> false, _ -> true }) {
-                        match @cur {
-                            Cons(nm, tl) -> {
-                                cur <- tl;
-                                if (isTwoHexShardName(nm)) {
-                                    withSafeDirChild(natH, nm, shH ->
-                                        match hostSafeDirListNames(shH) {
-                                            None -> (),
-                                            Some(files) -> {
-                                                let fCur = cell files;
-                                                while (match @fCur { Nil -> false, _ -> true }) {
-                                                    match @fCur {
-                                                        Cons(fnm, ftl) -> {
-                                                            fCur <- ftl;
-                                                            if (isKnownCacheFile("native", fnm)) {
-                                                                let (k, sz0, _) = hostSafeDirStat(shH, fnm);
-                                                                if (k == 1) {
-                                                                    natFiles <- @natFiles + 1;
-                                                                    if (sz0 > 0) natBytes <- @natBytes + sz0
-                                                                }
-                                                            }
-                                                        },
-                                                        Nil -> (),
-                                                    }
-                                                }
-                                            },
-                                        }
-                                    )
-                                }
-                            },
-                            Nil -> (),
-                        }
-                    }
-                },
-            }
+            countShardedAllowlisted(natH, "native", natFiles, natBytes)
         )
     });
 
@@ -177,24 +138,16 @@ pub def printCacheStatus(
     let legacyHomeCache = pathJoin(sidraHome, "cache");
     let hasSeparateLegacy = !samePhysicalDir(globalCacheDir, legacyHomeCache);
     if (!customBuild) {
-        let buckets = ["scripts", "benches", "kernel"];
-        let bCur = cell buckets;
-        while (match @bCur { Nil -> false, _ -> true }) {
-            match @bCur {
-                Cons(b, tl) -> {
-                    bCur <- tl;
-                    let fc = cell 0;
-                    let bc = cell 0;
-                    withSafeDirRoot(globalCacheDir, globH ->
-                        withSafeDirChild(globH, b, bH -> dirStatsSafeFromHandle(bH, fc, bc))
-                    );
-                    totalFiles <- @totalFiles + @fc;
-                    totalBytes <- @totalBytes + @bc;
-                    printLn("  " + b + ": " + intToStr(@fc) + " files, " + formatByteSize(@bc))
-                },
-                Nil -> (),
-            }
-        };
+        forEach(["scripts", "benches", "kernel"], b -> {
+            let fc = cell 0;
+            let bc = cell 0;
+            withSafeDirRoot(globalCacheDir, globH ->
+                withSafeDirChild(globH, b, bH -> dirStatsSafeFromHandle(bH, fc, bc))
+            );
+            totalFiles <- @totalFiles + @fc;
+            totalBytes <- @totalBytes + @bc;
+            printLn("  " + b + ": " + intToStr(@fc) + " files, " + formatByteSize(@bc))
+        });
         let wlF = cell 0;
         let wlB = cell 0;
         withSafeDirRoot(globalCacheDir, globH ->
@@ -275,6 +228,15 @@ pub def printCacheGcReport(r: CacheGcReport): Void = {
     printLn(verb + " " + intToStr(totalF) + " file(s) (" + formatByteSize(totalB) + ").")
 }
 
+def parseMaxSizeFlag(flag: String, val: String, mult: Int): Result Int String =
+    match parseInt(val) {
+        Ok(n) if (n >= 0) -> match checkedMulPos(n, mult) {
+            Some(b) -> Ok(b),
+            None -> Err("invalid " + flag + " value '" + val + "' (size overflow)"),
+        },
+        _ -> Err("invalid " + flag + " value '" + val + "' (expected integer >= 0)"),
+    }
+
 pub def runCacheGcCli(
     args: List String,
     globalCacheDir: String,
@@ -328,27 +290,15 @@ pub def runCacheGcCli(
             },
             Cons("--keep-gens", Nil) ->
                 errOpt <- Some("missing value after --keep-gens"),
-            Cons("--max-gb", Cons(v, rest)) -> match parseInt(v) {
-                Ok(n) if (n >= 0) -> match checkedMulPos(n, 1073741824) {
-                    Some(b) -> {
-                        maxBytes <- b;
-                        cur <- rest
-                    },
-                    None -> errOpt <- Some("invalid --max-gb value '" + v + "' (size overflow)"),
-                },
-                _ -> errOpt <- Some("invalid --max-gb value '" + v + "' (expected integer >= 0)"),
+            Cons("--max-gb", Cons(v, rest)) -> match parseMaxSizeFlag("--max-gb", v, 1073741824) {
+                Ok(b) -> { maxBytes <- b; cur <- rest },
+                Err(e) -> errOpt <- Some(e),
             },
             Cons("--max-gb", Nil) ->
                 errOpt <- Some("missing value after --max-gb"),
-            Cons("--max-mb", Cons(v, rest)) -> match parseInt(v) {
-                Ok(n) if (n >= 0) -> match checkedMulPos(n, 1048576) {
-                    Some(b) -> {
-                        maxBytes <- b;
-                        cur <- rest
-                    },
-                    None -> errOpt <- Some("invalid --max-mb value '" + v + "' (size overflow)"),
-                },
-                _ -> errOpt <- Some("invalid --max-mb value '" + v + "' (expected integer >= 0)"),
+            Cons("--max-mb", Cons(v, rest)) -> match parseMaxSizeFlag("--max-mb", v, 1048576) {
+                Ok(b) -> { maxBytes <- b; cur <- rest },
+                Err(e) -> errOpt <- Some(e),
             },
             Cons("--max-mb", Nil) ->
                 errOpt <- Some("missing value after --max-mb"),
@@ -445,83 +395,9 @@ pub def runCacheCleanCli(
             let freedBytes = cell 0;
 
             match withBuildCacheWriteLock(buildCacheDir, () -> {
-                withSafeDirRoot(buildCacheDir, buildRootH -> {
-                    // 1. Verified Sidra-owned generation dirs under `gen/` ONLY
-                    if (@selCgu || @selProj) {
-                        withSafeDirChild(buildRootH, "gen", genParentH ->
-                            match hostSafeDirListNames(genParentH) {
-                                None -> (),
-                                Some(entries) -> {
-                                    let cur = cell entries;
-                                    while (match @cur { Nil -> false, _ -> true }) {
-                                        match @cur {
-                                            Cons(nm, tl) -> {
-                                                cur <- tl;
-                                                if (isGenDirName(nm)) {
-                                                    let verified = cell false;
-                                                    withSafeDirChild(genParentH, nm, gh ->
-                                                        match readVerifiedGenMeta(gh, nm) {
-                                                            Some(_) -> verified <- true,
-                                                            None -> (),
-                                                        }
-                                                    );
-                                                    if (@verified) {
-                                                        removeVerifiedGenSafe(genParentH, nm, @selCgu, @selProj, false, freedFiles, freedBytes)
-                                                    }
-                                                } else if (@selCgu && @selProj && isStrictGenTrashName(nm)) {
-                                                    let expectedGid = strSlice(nm, 11, 29);
-                                                    let verified = cell false;
-                                                    withSafeDirChild(genParentH, nm, th ->
-                                                        match readVerifiedGenMeta(th, expectedGid) {
-                                                            Some(_) -> verified <- true,
-                                                            None -> (),
-                                                        }
-                                                    );
-                                                    if (@verified) {
-                                                        removeVerifiedGenSafe(genParentH, nm, true, true, false, freedFiles, freedBytes)
-                                                    }
-                                                }
-                                            },
-                                            Nil -> (),
-                                        }
-                                    }
-                                },
-                            }
-                        );
-                        if (@selCgu && @selProj) {
-                            let _ = hostSafeDirRmdir(buildRootH, "gen");
-                            ()
-                        }
-                    };
-
-                    // 2. Shared sharded + legacy flat `native/` (strictly allowlisted Sidra files only)
-                    if (@selNative) {
-                        withSafeDirChild(buildRootH, "native", natH ->
-                            cleanShardedCategorySafe(natH, "native", false, freedFiles, freedBytes)
-                        );
-                        scanOrReclaimLegacyDir(buildRootH, ["native"], "native", true, true, freedFiles, freedBytes)
-                    };
-
-                    // 3. Legacy flat `cgu/` & `proj/` under `buildCacheDir` (strictly allowlisted Sidra files only)
-                    if (@selCgu) {
-                        scanOrReclaimLegacyDir(buildRootH, ["cgu"], "cgu", true, true, freedFiles, freedBytes)
-                    };
-                    if (@selProj) {
-                        scanOrReclaimLegacyDir(buildRootH, ["proj", "sdrbuild"], "sdrbuild", true, true, freedFiles, freedBytes);
-                        scanOrReclaimLegacyDir(buildRootH, ["proj", "sdri"], "sdri", true, true, freedFiles, freedBytes);
-                        scanOrReclaimLegacyDir(buildRootH, ["proj", "sdrmeta"], "sdrmeta", true, true, freedFiles, freedBytes);
-                        scanOrReclaimLegacyDir(buildRootH, ["proj"], "proj", true, true, freedFiles, freedBytes);
-                        let (sk, ssz, _) = hostSafeDirStat(buildRootH, "stat_v1.idx");
-                        if (sk == 1 && hostSafeDirUnlinkReg(buildRootH, "stat_v1.idx")) {
-                            freedFiles <- @freedFiles + 1;
-                            if (ssz > 0) freedBytes <- @freedBytes + ssz
-                        }
-                    };
-                    if (@selCgu && @selProj && @selNative) {
-                        let (gk, _, _) = hostSafeDirStat(buildRootH, ".gc_stamp");
-                        if (gk == 1) { let _ = hostSafeDirUnlinkReg(buildRootH, ".gc_stamp"); () }
-                    }
-                });
+                withSafeDirRoot(buildCacheDir, buildRootH ->
+                    cleanBuildCacheTree(buildRootH, @selCgu, @selProj, @selNative, false, freedFiles, freedBytes)
+                );
 
                 // 4. Global cache siblings (only when not operating on a custom SIDRA_CACHE_DIR)
                 if (!customBuild) {
@@ -529,16 +405,9 @@ pub def runCacheCleanCli(
                         cleanScriptsSafe(globalCacheDir, freedFiles, freedBytes);
                         cleanWatchLiveSafe(globalCacheDir, freedFiles, freedBytes)
                     };
-                    withSafeDirRoot(globalCacheDir, globH -> {
-                        if (@selCgu) scanOrReclaimLegacyDir(globH, ["cgu"], "cgu", true, true, freedFiles, freedBytes);
-                        if (@selNative) scanOrReclaimLegacyDir(globH, ["native"], "native", true, true, freedFiles, freedBytes);
-                        if (@selProj) {
-                            scanOrReclaimLegacyDir(globH, ["proj", "sdrbuild"], "sdrbuild", true, true, freedFiles, freedBytes);
-                            scanOrReclaimLegacyDir(globH, ["proj", "sdri"], "sdri", true, true, freedFiles, freedBytes);
-                            scanOrReclaimLegacyDir(globH, ["proj", "sdrmeta"], "sdrmeta", true, true, freedFiles, freedBytes);
-                            scanOrReclaimLegacyDir(globH, ["proj"], "proj", true, true, freedFiles, freedBytes)
-                        }
-                    });
+                    withSafeDirRoot(globalCacheDir, globH ->
+                        visitLegacyCats(globH, @selCgu, @selProj, @selNative, true, true, freedFiles, freedBytes)
+                    );
                     if (@selPkgs) cleanPackagesSafe(pathJoin(sidraHome, "cache"), freedFiles, freedBytes)
                 }
             }) {

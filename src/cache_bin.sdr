@@ -7,12 +7,19 @@ use std.option.{Option, Some, None}
 use std.list.{listRev, listLen}
 use std.map.{Map, mapNew, mapGet, mapInsert}
 use std.bytes.{Bytes, bytesWithCap, bytesPushByte, bytesPushStr, bytesToString}
-use std.str.strSplitChar
-use fast_hash.fastHash128PairHex
+use std.str.{strSplitChar, strJoin}
+use sys.fs.{readFile, fileSize}
+use host_ffi.writeFileAtomicQuiet
+use cache_store.{shardedPath, lazyTouchCacheFile}
+use fast_hash.{
+    FastHash, fhUpdateByte, fhUpdateBool, fhUpdateInt, fhUpdateStr,
+    fastHash128Hex, fastHash128PairHex, isValidImmutableFile
+}
 use ast.{
-    Span, emptySpan,
+    Span, emptySpan, Visibility, VisPublic, VisPrivate,
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, freshSlotName,
-    ConstraintSpec, FunDep, FieldDecl,
+    ConstraintSpec, FunDep, FieldDecl, EffectOpDecl,
+    DefAttr, AttrExport, AttrCtor, AttrCStruct, AttrVerified, AttrOpaque, AttrDerived,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     Lit, LitInt, LitInt32, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
@@ -245,6 +252,11 @@ pub def newCacheReaderRaw(payload: String, budget: Int): CacheReader = CacheRead
     crFidLen: 0,
 }
 
+pub def putStrBytes(b: Bytes, s: String): Void = {
+    putUvarintBytes(b, strLen(s));
+    bytesPushStr(b, s)
+}
+
 pub def openCachePoolReaderWithFids(
     payload: String,
     budget: Int,
@@ -252,19 +264,7 @@ pub def openCachePoolReaderWithFids(
     fidLens: MutArray Int,
     nFids: Int
 ): Option CacheReader = {
-    let r0 = CacheReader {
-        crData: payload,
-        crLen: strLen(payload),
-        crPos: cell 0,
-        crOk: cell true,
-        crBudget: cell budget,
-        crDepth: cell 0,
-        crStrs: arrayNew(0, ""),
-        crStrLen: 0,
-        crFidMap: fidArr,
-        crFidMaxLens: fidLens,
-        crFidLen: nFids,
-    };
+    let r0 = newCacheReaderRaw(payload, budget);
     let strCnt = getUvarint(r0);
     let rem = r0.crLen - @r0.crPos;
     if (!@r0.crOk || strCnt < 0 || strCnt > 500000 || strCnt > rem) None
@@ -389,6 +389,18 @@ pub def getSym(r: CacheReader): String = {
     let idx = getUvarint(r);
     if (idx >= 0 && idx < r.crStrLen) arrayGet(r.crStrs, idx)
     else { r.crOk <- false; "" }
+}
+
+pub def getLenPrefixedStr(r: CacheReader): String = {
+    let slen = getUvarint(r);
+    let p = @r.crPos;
+    if (!@r.crOk || slen < 0 || slen > r.crLen - p) {
+        r.crOk <- false;
+        ""
+    } else {
+        r.crPos <- p + slen;
+        strSlice(r.crData, p, p + slen)
+    }
 }
 
 pub def getList(r: CacheReader, f: () -> a): List a = {
@@ -675,3 +687,210 @@ pub def decodePoolFramed(
             _ -> None,
         },
     }
+
+// ============================================================================
+// Content-Addressed & Header-Framed Cache File I/O
+// ============================================================================
+
+pub def readBoundedCacheFile(path: String, maxBytes: Int): Option String =
+    match fileSize(path) {
+        None -> None,
+        Some(sz) if (sz <= 0 || sz > maxBytes) -> None,
+        Some(_) -> match readFile(path) {
+            Err(_) -> None,
+            Ok(raw) -> Some(raw),
+        },
+    }
+
+pub def writeHeaderFramed(path: String, fields: List String, body: String): Void =
+    writeFileAtomicQuiet(path, strJoin(fields, "\t") + "\n" + body)
+
+pub def readHeaderFramed(
+    path: String,
+    maxBytes: Int,
+    parse: (String, String) -> Option a
+): Option a =
+    match readBoundedCacheFile(path, maxBytes) {
+        None -> None,
+        Some(raw) -> match splitCacheHeaderAndBody(raw) {
+            None -> None,
+            Some((hdr, body)) -> match parse(hdr, body) {
+                Some(v) -> {
+                    lazyTouchCacheFile(path);
+                    Some(v)
+                },
+                None -> None,
+            },
+        },
+    }
+
+pub def readHeaderFieldsFramed(
+    path: String,
+    maxBytes: Int,
+    parse: (List String, String) -> Option a
+): Option a =
+    readHeaderFramed(path, maxBytes, (hdr, body) ->
+        parse(strSplitChar(hdr, '\t'), body)
+    )
+
+/// Write an immutable content-addressed artifact under `<dir>/<xx>/<prefix><24hex><ext>`
+/// and return its 128-bit hex hash (or `""` if `rawOpt` is `None`).
+pub def writeContentAddressed(
+    dir: String,
+    filePrefix: String,
+    fileExt: String,
+    rawOpt: Option String
+): String =
+    match rawOpt {
+        None -> "",
+        Some(raw) -> {
+            let h = fastHash128Hex(raw);
+            let dst = shardedPath(dir, h, filePrefix + strSlice(h, 0, 24) + fileExt);
+            if (!isValidImmutableFile(dst, h, strLen(raw))) {
+                writeFileAtomicQuiet(dst, raw)
+            } else {
+                lazyTouchCacheFile(dst)
+            };
+            h
+        },
+    }
+
+/// Read and hash-verify an immutable content-addressed artifact by its 128-bit hex hash.
+pub def readContentAddressed(
+    dir: String,
+    filePrefix: String,
+    fileExt: String,
+    expectedHash: String,
+    maxBytes: Int,
+    decode: String -> Option a
+): Option a =
+    if (strLen(expectedHash) != 32) None
+    else {
+        let p = shardedPath(dir, expectedHash, filePrefix + strSlice(expectedHash, 0, 24) + fileExt);
+        match readBoundedCacheFile(p, maxBytes) {
+            None -> None,
+            Some(raw) ->
+                if (fastHash128Hex(raw) != expectedHash) None
+                else match decode(raw) {
+                    Some(v) -> {
+                        lazyTouchCacheFile(p);
+                        Some(v)
+                    },
+                    None -> None,
+                },
+        }
+    }
+
+// ============================================================================
+// Shared `FastHash` AST / Type / Scheme / Attrs / Lit Primitives
+// ============================================================================
+
+pub def hashList(h: FastHash, xs: List a, f: a -> Void): Void = {
+    fhUpdateInt(h, listLen(xs));
+    forEach(xs, f)
+}
+
+pub def hashStrList(h: FastHash, xs: List String): Void =
+    hashList(h, xs, s -> fhUpdateStr(h, s))
+
+pub def hashOpt(h: FastHash, o: Option a, f: a -> Void): Void = match o {
+    None -> fhUpdateByte(h, 0),
+    Some(x) -> { fhUpdateByte(h, 1); f(x) },
+}
+
+pub def hashType(h: FastHash, ty: Type): Void = match ty {
+    TyVoid -> fhUpdateByte(h, 0),
+    TyVar(v) -> { fhUpdateByte(h, 1); fhUpdateStr(h, v) },
+    TyFresh(slot) -> { fhUpdateByte(h, 1); fhUpdateStr(h, freshSlotName(slot)) },
+    TyCon(c) -> { fhUpdateByte(h, 2); fhUpdateStr(h, c) },
+    TyArr(m, eff, ps, r) -> {
+        fhUpdateByte(h, 3);
+        hashType(h, m);
+        hashType(h, eff);
+        hashList(h, ps, p -> hashType(h, p));
+        hashType(h, r)
+    },
+    TyTuple(es) -> {
+        fhUpdateByte(h, 4);
+        hashList(h, es, e -> hashType(h, e))
+    },
+    TyComp(a, b) -> { fhUpdateByte(h, 5); hashType(h, a); hashType(h, b) },
+}
+
+pub def hashConstraint(h: FastHash, c: ConstraintSpec): Void = {
+    fhUpdateStr(h, c.conceptName);
+    hashList(h, c.typeArgs, t -> hashType(h, t))
+}
+
+pub def hashScheme(h: FastHash, scm: Scheme): Void = match scm {
+    ScmMono(t) -> { fhUpdateByte(h, 0); hashType(h, t) },
+    ScmPoly(vs, t) -> {
+        fhUpdateByte(h, 1);
+        hashStrList(h, vs);
+        hashType(h, t)
+    },
+    ScmPolyConstrained(vs, cs, t) -> {
+        fhUpdateByte(h, 2);
+        hashStrList(h, vs);
+        hashList(h, cs, c -> hashConstraint(h, c));
+        hashType(h, t)
+    },
+    ScmSlot -> fhUpdateByte(h, 3),
+}
+
+pub def hashVis(h: FastHash, v: Visibility): Void =
+    fhUpdateBool(h, match v { VisPublic -> true, VisPrivate -> false })
+
+pub def hashAttrs(h: FastHash, attrs: List DefAttr): Void =
+    hashList(h, attrs, a -> match a {
+        AttrExport(o) -> {
+            fhUpdateByte(h, 0);
+            hashOpt(h, o, s -> fhUpdateStr(h, s))
+        },
+        AttrCtor(p) -> { fhUpdateByte(h, 1); fhUpdateInt(h, p) },
+        AttrCStruct -> fhUpdateByte(h, 2),
+        AttrVerified -> fhUpdateByte(h, 3),
+        AttrOpaque -> fhUpdateByte(h, 4),
+        AttrDerived -> fhUpdateByte(h, 5),
+    })
+
+pub def hashLit(h: FastHash, lit: Lit): Void = match lit {
+    LitInt(v) -> { fhUpdateByte(h, 0); fhUpdateInt(h, v) },
+    LitInt32(v) -> { fhUpdateByte(h, 1); fhUpdateInt(h, v) },
+    LitPendingInt(raw, v, o) -> {
+        fhUpdateByte(h, 3);
+        fhUpdateStr(h, raw);
+        fhUpdateInt(h, v);
+        hashOpt(h, o, n -> fhUpdateInt(h, n))
+    },
+    LitFloat(f) -> { fhUpdateByte(h, 4); fhUpdateInt(h, floatToBits64(f)) },
+    LitFloat32(f) -> { fhUpdateByte(h, 5); fhUpdateInt(h, f32ToBits32(f)) },
+    LitChar(c) -> { fhUpdateByte(h, 6); fhUpdateInt(h, c) },
+    LitStr(s) -> { fhUpdateByte(h, 7); fhUpdateStr(h, s) },
+    LitBool(x) -> { fhUpdateByte(h, 8); fhUpdateBool(h, x) },
+    LitUnit -> fhUpdateByte(h, 9),
+}
+
+pub def hashFieldDecls(h: FastHash, fs: List FieldDecl): Void =
+    hashList(h, fs, (fd: FieldDecl) -> {
+        hashOpt(h, fd.fname, nm -> fhUpdateStr(h, nm));
+        hashType(h, fd.fty)
+    })
+
+pub def hashFunDeps(h: FastHash, fds: List FunDep): Void =
+    hashList(h, fds, (fd: FunDep) -> {
+        hashStrList(h, fd.fdLhs);
+        hashStrList(h, fd.fdRhs)
+    })
+
+pub def hashEffectDecls(h: FastHash, tps: List String, ops: List EffectOpDecl): Void = {
+    hashStrList(h, tps);
+    hashList(h, ops, (op: EffectOpDecl) -> {
+        fhUpdateStr(h, op.eopName);
+        hashList(h, op.eopParams, (vd: VarDecl) -> {
+            fhUpdateStr(h, vd.vname);
+            hashScheme(h, vd.vscm)
+        });
+        hashType(h, op.eopRetTy)
+    })
+}

@@ -8,7 +8,7 @@ use std.option.{Option, Some, None}
 use std.list.{listRev, listLen, listMap, listFilter}
 use std.vec.{Vec, vecLen, vecGetOr, vecToList}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys}
-use std.bytes.{Bytes, bytesWithCap, bytesPushStr, bytesToString}
+use std.bytes.{bytesWithCap, bytesToString}
 use std.str.{intToStr, strStartsWith, strContains}
 use fast_hash.{
     FastHash, fhNew, fhUpdateByte, fhUpdateBool, fhUpdateInt, fhUpdateStr, fhFinishHex,
@@ -16,14 +16,16 @@ use fast_hash.{
 }
 use cache_bin.{
     CacheWriter, CacheReader, newCacheWriterWithFids, newCacheReaderRaw, openCachePoolReaderWithFids,
-    cwFinishStrPoolPayload, splitCacheHeaderAndBody, BinCodec, putBin, getBin,
-    putUvarintBytes, putTag, putBool, putUvarint, putSym, putList, putSpan,
+    cwFinishStrPoolPayload, BinCodec, putBin, getBin,
+    putUvarintBytes, putStrBytes, putTag, putBool, putUvarint, putSym, putList, putSpan,
     putScheme, putVarDecl, putLit, binOpCode, unOpCode, putPattern,
-    chargeNode, enterDepth, leaveDepth, getByte, getUvarint, getBool, getSym,
-    getList, getSpan, getScheme, getVarDecl, getLit, decodeBinOp, decodeUnOp, getPattern
+    chargeNode, enterDepth, leaveDepth, getByte, getUvarint, getBool, getSym, getLenPrefixedStr,
+    getList, getSpan, getScheme, getVarDecl, getLit, decodeBinOp, decodeUnOp, getPattern,
+    writeHeaderFramed, readHeaderFieldsFramed,
+    hashList, hashStrList, hashOpt, hashType, hashConstraint, hashScheme,
+    hashVis, hashAttrs, hashLit, hashFunDeps, hashEffectDecls
 }
-use sys.fs.{readFile, fileExists, fileSize}
-use host_ffi.writeFileAtomicQuiet
+use sys.fs.fileExists
 use cache_store.{shardedCguObjPath, lazyTouchCacheFile, isSafeCguObjBasename}
 use ast.{
     Span, emptySpan, Visibility, VisPublic, VisPrivate,
@@ -231,31 +233,6 @@ pub data CachedBuildDef {
     cbdForm: Form,
 }
 
-def splitTabFieldsBc(line: String): List String = {
-    let n = strLen(line);
-    if (n > 4096) Nil
-    else {
-        let rev = cell Nil;
-        let cnt = cell 0;
-        let overflow = cell false;
-        let start = cell 0;
-        let i = cell 0;
-        while (@i <= n && !@overflow) {
-            if (@i == n || strByteAt(line, @i) == 9) {
-                if (@cnt >= 8) {
-                    overflow <- true
-                } else {
-                    rev <- Cons(strSlice(line, @start, @i), @rev);
-                    cnt <- @cnt + 1;
-                    start <- @i + 1
-                }
-            };
-            i <- @i + 1
-        };
-        if (@overflow) Nil else listRev(@rev)
-    }
-}
-
 def buildCachePayloadSha(keyHex: String, cCleanStr: String, queryDepFp: String, payload: String): String =
     fastHash128PairHex("sdrbuild-v5\t" + keyHex + "\t" + cCleanStr + "\t" + queryDepFp + "\n", payload)
 
@@ -385,8 +362,7 @@ pub def writeBuildCacheFile(
         let payload = cwFinishStrPoolPayload(w, 1024);
         let cCleanStr = if (conceptClean) "1" else "0";
         let payloadSha = buildCachePayloadSha(keyHex, cCleanStr, queryDepFp, payload);
-        let hdr = "#sdrbuild-v5\t" + keyHex + "\t" + payloadSha + "\t" + cCleanStr + "\t" + queryDepFp + "\n";
-        writeFileAtomicQuiet(cachePath, hdr + payload)
+        writeHeaderFramed(cachePath, ["#sdrbuild-v5", keyHex, payloadSha, cCleanStr, queryDepFp], payload)
     }
 }
 
@@ -395,61 +371,43 @@ pub def tryReadBuildCacheFile(
     expectedKey: String,
     sortedFids: List Int
 ): Option (Bool, List ConceptQueryDep, String, List CachedBuildDef) =
-    match fileSize(cachePath) {
-        None -> None,
-        Some(sz) if (sz <= 0 || sz > 67108864) -> None,
-        Some(_) -> match readFile(cachePath) {
-            Err(_) -> None,
-            Ok(raw) -> match splitCacheHeaderAndBody(raw) {
+    readHeaderFieldsFramed(cachePath, 67108864, (fields, payload) -> match fields {
+        Cons("#sdrbuild-v5", Cons(keyGot, Cons(payloadSha, Cons(cCleanStr, Cons(queryDepFp, Nil)))))
+            if (keyGot == expectedKey
+                && strLen(payloadSha) == 32
+                && (cCleanStr == "0" || cCleanStr == "1")
+                && buildCachePayloadSha(keyGot, cCleanStr, queryDepFp, payload) == payloadSha) -> {
+            let nFids = listLen(sortedFids);
+            let fidArr = arrayNew(nFids, 0);
+            let fidLens = arrayNew(nFids, 0);
+            let fi = cell 0;
+            forEach(sortedFids, fid -> {
+                arraySet(fidArr, @fi, fid);
+                let sl = match diagGetFile(fid) {
+                    Some(sf) -> strLen(sf.sfContent),
+                    None -> 0,
+                };
+                arraySet(fidLens, @fi, sl);
+                fi <- @fi + 1
+            });
+            match openCachePoolReaderWithFids(payload, 2000000, fidArr, fidLens, nFids) {
                 None -> None,
-                Some((hdr, payload)) -> match splitTabFieldsBc(hdr) {
-                    Cons("#sdrbuild-v5", Cons(keyGot, Cons(payloadSha, Cons(cCleanStr, Cons(queryDepFp, Nil)))))
-                        if (keyGot == expectedKey
-                            && strLen(payloadSha) == 32
-                            && (cCleanStr == "0" || cCleanStr == "1")
-                            && buildCachePayloadSha(keyGot, cCleanStr, queryDepFp, payload) == payloadSha) -> {
-                        let nFids = listLen(sortedFids);
-                        let fidArr = arrayNew(nFids, 0);
-                        let fidLens = arrayNew(nFids, 0);
-                        let fi = cell 0;
-                        forEach(sortedFids, fid -> {
-                            arraySet(fidArr, @fi, fid);
-                            let sl = match diagGetFile(fid) {
-                                Some(sf) -> strLen(sf.sfContent),
-                                None -> 0,
-                            };
-                            arraySet(fidLens, @fi, sl);
-                            fi <- @fi + 1
-                        });
-                        match openCachePoolReaderWithFids(payload, 2000000, fidArr, fidLens, nFids) {
-                            None -> None,
-                            Some(r) -> {
-                                let qdeps = getBin(r);
-                                let defs = getBin(r);
-                                if (@r.crOk && @r.crPos == r.crLen) {
-                                    lazyTouchCacheFile(cachePath);
-                                    Some((cCleanStr == "1", qdeps, queryDepFp, defs))
-                                } else None
-                            },
-                        }
-                    },
-                    _ -> None,
+                Some(r) -> {
+                    let qdeps = getBin(r);
+                    let defs = getBin(r);
+                    if (@r.crOk && @r.crPos == r.crLen) Some((cCleanStr == "1", qdeps, queryDepFp, defs))
+                    else None
                 },
-            },
+            }
         },
-    }
-
-def putStrBytes(b: Bytes, s: String): Void = {
-    putUvarintBytes(b, strLen(s));
-    bytesPushStr(b, s)
-}
+        _ -> None,
+    })
 
 def computePubSigsFp(ifaceFp: String, entries: List (String, String)): String = {
     let h = fhNew();
     fhUpdateStr(h, "sdrpub-v2");
     fhUpdateStr(h, ifaceFp);
-    fhUpdateInt(h, listLen(entries));
-    forEach(entries, ((ident, enc)) -> {
+    hashList(h, entries, ((ident, enc)) -> {
         fhUpdateStr(h, ident);
         fhUpdateStr(h, enc)
     });
@@ -468,8 +426,7 @@ pub def writeRootPubSigs(
         putStrBytes(b, ident);
         putStrBytes(b, enc)
     });
-    let hdr = "#sdrpub-v2\t" + ifaceFp + "\t" + sigFp + "\n";
-    writeFileAtomicQuiet(cachePath, hdr + bytesToString(b));
+    writeHeaderFramed(cachePath, ["#sdrpub-v2", ifaceFp, sigFp], bytesToString(b));
     sigFp
 }
 
@@ -477,59 +434,35 @@ pub def tryReadRootPubSigs(
     cachePath: String,
     expectedIfaceFp: String
 ): Option (String, Map String String) =
-    match fileSize(cachePath) {
-        None -> None,
-        Some(sz) if (sz <= 0 || sz > 16777216) -> None,
-        Some(_) -> match readFile(cachePath) {
-            Err(_) -> None,
-            Ok(raw) -> match splitCacheHeaderAndBody(raw) {
-                None -> None,
-                Some((hdr, payload)) -> match splitTabFieldsBc(hdr) {
-                    Cons("#sdrpub-v2", Cons(ifaceGot, Cons(sigFp, Nil)))
-                        if (ifaceGot == expectedIfaceFp && strLen(sigFp) == 32) -> {
-                        let r0 = newCacheReaderRaw(payload, 1000000);
-                        let cnt = getUvarint(r0);
-                        let rem = r0.crLen - @r0.crPos;
-                        if (!@r0.crOk || cnt < 0 || cnt > 200000 || cnt > rem) None
-                        else {
-                            let pairsRev: Cell (List (String, String)) = cell Nil;
-                            let sigMap: Map String String = mapNew();
-                            let i = cell 0;
-                            while (@i < cnt && @r0.crOk) {
-                                let klen = getUvarint(r0);
-                                let kp = @r0.crPos;
-                                if (!@r0.crOk || klen < 0 || klen > r0.crLen - kp) {
-                                    r0.crOk <- false
-                                } else {
-                                    let k = strSlice(payload, kp, kp + klen);
-                                    r0.crPos <- kp + klen;
-                                    let vlen = getUvarint(r0);
-                                    let vp = @r0.crPos;
-                                    if (!@r0.crOk || vlen < 0 || vlen > r0.crLen - vp) {
-                                        r0.crOk <- false
-                                    } else {
-                                        let v = strSlice(payload, vp, vp + vlen);
-                                        r0.crPos <- vp + vlen;
-                                        pairsRev <- Cons((k, v), @pairsRev);
-                                        mapInsert(sigMap, k, v)
-                                    }
-                                };
-                                i <- @i + 1
-                            };
-                            if (@r0.crOk && @r0.crPos == r0.crLen) {
-                                let pairs = listRev(@pairsRev);
-                                if (computePubSigsFp(expectedIfaceFp, pairs) == sigFp) {
-                                    lazyTouchCacheFile(cachePath);
-                                    Some((sigFp, sigMap))
-                                } else None
-                            } else None
-                        }
-                    },
-                    _ -> None,
-                },
-            },
+    readHeaderFieldsFramed(cachePath, 16777216, (fields, payload) -> match fields {
+        Cons("#sdrpub-v2", Cons(ifaceGot, Cons(sigFp, Nil)))
+            if (ifaceGot == expectedIfaceFp && strLen(sigFp) == 32) -> {
+            let r0 = newCacheReaderRaw(payload, 1000000);
+            let cnt = getUvarint(r0);
+            let rem = r0.crLen - @r0.crPos;
+            if (!@r0.crOk || cnt < 0 || cnt > 200000 || cnt > rem) None
+            else {
+                let pairsRev: Cell (List (String, String)) = cell Nil;
+                let sigMap: Map String String = mapNew();
+                let i = cell 0;
+                while (@i < cnt && @r0.crOk) {
+                    let k = getLenPrefixedStr(r0);
+                    let v = getLenPrefixedStr(r0);
+                    if (@r0.crOk) {
+                        pairsRev <- Cons((k, v), @pairsRev);
+                        mapInsert(sigMap, k, v)
+                    };
+                    i <- @i + 1
+                };
+                if (@r0.crOk && @r0.crPos == r0.crLen) {
+                    let pairs = listRev(@pairsRev);
+                    if (computePubSigsFp(expectedIfaceFp, pairs) == sigFp) Some((sigFp, sigMap))
+                    else None
+                } else None
+            }
         },
-    }
+        _ -> None,
+    })
 
 // ============================================================================
 // Program Interface & Qualified-File Fingerprinters (Intra-Package Cache)
@@ -539,90 +472,6 @@ def hashStr(b: FastHash, s: String): Void = fhUpdateStr(b, s)
 def hashByte(b: FastHash, v: Int): Void = fhUpdateByte(b, v)
 def hashInt(b: FastHash, v: Int): Void = fhUpdateInt(b, v)
 def hashBool(b: FastHash, v: Bool): Void = fhUpdateBool(b, v)
-
-def hashType(b: FastHash, ty: Type): Void = match ty {
-    TyVoid -> hashByte(b, 0),
-    TyVar(v) -> { hashByte(b, 1); hashStr(b, v) },
-    TyFresh(slot) -> { hashByte(b, 1); hashStr(b, freshSlotName(slot)) },
-    TyCon(c) -> { hashByte(b, 2); hashStr(b, c) },
-    TyArr(m, eff, ps, r) -> {
-        hashByte(b, 3);
-        hashType(b, m);
-        hashType(b, eff);
-        hashInt(b, listLen(ps));
-        forEach(ps, p -> hashType(b, p));
-        hashType(b, r)
-    },
-    TyTuple(es) -> {
-        hashByte(b, 4);
-        hashInt(b, listLen(es));
-        forEach(es, e -> hashType(b, e))
-    },
-    TyComp(x, y) -> { hashByte(b, 5); hashType(b, x); hashType(b, y) },
-}
-
-def hashConstraint(b: FastHash, c: ConstraintSpec): Void = {
-    hashStr(b, c.conceptName);
-    hashInt(b, listLen(c.typeArgs));
-    forEach(c.typeArgs, t -> hashType(b, t))
-}
-
-def hashScheme(b: FastHash, scm: Scheme): Void = match scm {
-    ScmMono(t) -> { hashByte(b, 0); hashType(b, t) },
-    ScmPoly(vs, t) -> {
-        hashByte(b, 1);
-        hashInt(b, listLen(vs));
-        forEach(vs, v -> hashStr(b, v));
-        hashType(b, t)
-    },
-    ScmPolyConstrained(vs, cs, t) -> {
-        hashByte(b, 2);
-        hashInt(b, listLen(vs));
-        forEach(vs, v -> hashStr(b, v));
-        hashInt(b, listLen(cs));
-        forEach(cs, c -> hashConstraint(b, c));
-        hashType(b, t)
-    },
-    ScmSlot -> hashByte(b, 3),
-}
-
-def hashVis(b: FastHash, v: Visibility): Void =
-    hashByte(b, match v { VisPublic -> 1, VisPrivate -> 0 })
-
-def hashAttrs(b: FastHash, attrs: List DefAttr): Void = {
-    hashInt(b, listLen(attrs));
-    forEach(attrs, a -> match a {
-        AttrExport(o) -> {
-            hashByte(b, 0);
-            match o {
-                None -> hashByte(b, 0),
-                Some(s) -> { hashByte(b, 1); hashStr(b, s) },
-            }
-        },
-        AttrCtor(p) -> { hashByte(b, 1); hashInt(b, p) },
-        AttrCStruct -> hashByte(b, 2),
-        AttrVerified -> hashByte(b, 3),
-        AttrOpaque -> hashByte(b, 4),
-        AttrDerived -> hashByte(b, 5),
-    })
-}
-
-def hashLit(b: FastHash, lit: Lit): Void = match lit {
-    LitInt(v) -> { hashByte(b, 0); hashInt(b, v) },
-    LitInt32(v) -> { hashByte(b, 1); hashInt(b, v) },
-    LitPendingInt(raw, v, o) -> {
-        hashByte(b, 3);
-        hashStr(b, raw);
-        hashInt(b, v);
-        match o { None -> hashByte(b, 0), Some(n) -> { hashByte(b, 1); hashInt(b, n) } }
-    },
-    LitFloat(f) -> { hashByte(b, 4); hashInt(b, floatToBits64(f)) },
-    LitFloat32(f) -> { hashByte(b, 5); hashInt(b, f32ToBits32(f)) },
-    LitChar(c) -> { hashByte(b, 6); hashInt(b, c) },
-    LitStr(s) -> { hashByte(b, 7); hashStr(b, s) },
-    LitBool(x) -> { hashByte(b, 8); hashBool(b, x) },
-    LitUnit -> hashByte(b, 9),
-}
 
 def hashSpanLineCol(b: FastHash, sp: Span): Void = {
     let (ln, col) = diagSpanLineCol(sp);
@@ -654,149 +503,134 @@ def hashPatternEx(b: FastHash, p: Pattern, includeSpans: Bool): Void = match p {
 }
 
 pub def hashFormShapeEx(b: FastHash, f: Form, includeSpans: Bool): Void = {
+    let go = x -> hashFormShapeEx(b, x, includeSpans);
     if (includeSpans) hashSpanLineCol(b, f.pos);
-    match f.annot {
-        None -> hashByte(b, 0),
-        Some(a) -> { hashByte(b, 1); hashScheme(b, a) },
-    };
+    hashOpt(b, f.annot, a -> hashScheme(b, a));
     match f.node {
         ExLit(l) -> { hashByte(b, 0); hashLit(b, l) },
         ExVar(nm) -> { hashByte(b, 1); hashStr(b, nm) },
-        ExTuple(es) -> { hashByte(b, 2); hashInt(b, listLen(es)); forEach(es, e -> hashFormShapeEx(b, e, includeSpans)) },
+        ExTuple(es) -> { hashByte(b, 2); hashList(b, es, go) },
         ExStructInit(sn, fs) -> {
             hashByte(b, 3);
             hashStr(b, sn);
-            hashInt(b, listLen(fs));
-            forEach(fs, ((fnm, fe)) -> { hashStr(b, fnm); hashFormShapeEx(b, fe, includeSpans) })
+            hashList(b, fs, ((fnm, fe)) -> { hashStr(b, fnm); go(fe) })
         },
         ExStructUpdate(sn, base, fs) -> {
             hashByte(b, 18);
             hashStr(b, sn);
-            hashFormShapeEx(b, base, includeSpans);
-            hashInt(b, listLen(fs));
-            forEach(fs, ((fnm, fe)) -> { hashStr(b, fnm); hashFormShapeEx(b, fe, includeSpans) })
+            go(base);
+            hashList(b, fs, ((fnm, fe)) -> { hashStr(b, fnm); go(fe) })
         },
-        ExList(es) -> { hashByte(b, 4); hashInt(b, listLen(es)); forEach(es, e -> hashFormShapeEx(b, e, includeSpans)) },
-        ExBlock(es) -> { hashByte(b, 5); hashInt(b, listLen(es)); forEach(es, e -> hashFormShapeEx(b, e, includeSpans)) },
+        ExList(es) -> { hashByte(b, 4); hashList(b, es, go) },
+        ExBlock(es) -> { hashByte(b, 5); hashList(b, es, go) },
         ExApply(fnF, args) -> {
             hashByte(b, 6);
-            hashFormShapeEx(b, fnF, includeSpans);
-            hashInt(b, listLen(args));
-            forEach(args, a -> hashFormShapeEx(b, a, includeSpans))
+            go(fnF);
+            hashList(b, args, go)
         },
         ExAbs(ps, rt, effOpt, body) -> {
             hashByte(b, 7);
-            hashInt(b, listLen(ps));
-            forEach(ps, (vd: VarDecl) -> { hashStr(b, vd.vname); hashScheme(b, vd.vscm) });
-            match rt { None -> hashByte(b, 0), Some(t) -> { hashByte(b, 1); hashType(b, t) } };
-            match effOpt { None -> hashByte(b, 0), Some(t) -> { hashByte(b, 1); hashType(b, t) } };
-            hashFormShapeEx(b, body, includeSpans)
+            hashList(b, ps, (vd: VarDecl) -> { hashStr(b, vd.vname); hashScheme(b, vd.vscm) });
+            hashOpt(b, rt, t -> hashType(b, t));
+            hashOpt(b, effOpt, t -> hashType(b, t));
+            go(body)
         },
-        ExBin(op, l, r) -> { hashByte(b, 8); hashByte(b, binOpCode(op)); hashFormShapeEx(b, l, includeSpans); hashFormShapeEx(b, r, includeSpans) },
-        ExUn(op, e) -> { hashByte(b, 9); hashByte(b, unOpCode(op)); hashFormShapeEx(b, e, includeSpans) },
+        ExBin(op, l, r) -> { hashByte(b, 8); hashByte(b, binOpCode(op)); go(l); go(r) },
+        ExUn(op, e) -> { hashByte(b, 9); hashByte(b, unOpCode(op)); go(e) },
         ExLet(vd, v, body) -> {
             hashByte(b, 10);
             hashStr(b, vd.vname);
             hashScheme(b, vd.vscm);
-            hashFormShapeEx(b, v, includeSpans);
-            hashFormShapeEx(b, body, includeSpans)
+            go(v);
+            go(body)
         },
         ExLetElse(pat, v, e, body) -> {
             hashByte(b, 25);
             hashPatternEx(b, pat, includeSpans);
-            hashFormShapeEx(b, v, includeSpans);
-            hashFormShapeEx(b, e, includeSpans);
-            hashFormShapeEx(b, body, includeSpans)
+            go(v);
+            go(e);
+            go(body)
         },
-        ExIf(c, t, e) -> { hashByte(b, 11); hashFormShapeEx(b, c, includeSpans); hashFormShapeEx(b, t, includeSpans); hashFormShapeEx(b, e, includeSpans) },
-        ExWhile(c, body) -> { hashByte(b, 12); hashFormShapeEx(b, c, includeSpans); hashFormShapeEx(b, body, includeSpans) },
-        ExDefer(c, body) -> { hashByte(b, 23); hashFormShapeEx(b, c, includeSpans); hashFormShapeEx(b, body, includeSpans) },
+        ExIf(c, t, e) -> { hashByte(b, 11); go(c); go(t); go(e) },
+        ExWhile(c, body) -> { hashByte(b, 12); go(c); go(body) },
+        ExDefer(c, body) -> { hashByte(b, 23); go(c); go(body) },
         ExBoundary(lbl, eid, tb, body) -> {
             hashByte(b, 26);
             hashStr(b, lbl);
             hashStr(b, eid);
             hashByte(b, if (tb) 1 else 0);
-            hashFormShapeEx(b, body, includeSpans)
+            go(body)
         },
         ExExit(lbl, eid, v) -> {
             hashByte(b, 27);
             hashStr(b, lbl);
             hashStr(b, eid);
-            hashFormShapeEx(b, v, includeSpans)
+            go(v)
         },
         ExMatch(sc, arms) -> {
             hashByte(b, 13);
-            hashFormShapeEx(b, sc, includeSpans);
-            hashInt(b, listLen(arms));
-            forEach(arms, (a: MatchArm) -> {
+            go(sc);
+            hashList(b, arms, (a: MatchArm) -> {
                 hashPatternEx(b, a.pat, includeSpans);
-                match a.guard { None -> hashByte(b, 0), Some(g) -> { hashByte(b, 1); hashFormShapeEx(b, g, includeSpans) } };
-                hashFormShapeEx(b, a.body, includeSpans)
+                hashOpt(b, a.guard, go);
+                go(a.body)
             })
         },
         ExHandle(sc, arms, earms) -> {
             hashByte(b, 24);
-            hashFormShapeEx(b, sc, includeSpans);
-            hashInt(b, listLen(arms));
-            forEach(arms, (a: MatchArm) -> {
+            go(sc);
+            hashList(b, arms, (a: MatchArm) -> {
                 hashPatternEx(b, a.pat, includeSpans);
-                match a.guard { None -> hashByte(b, 0), Some(g) -> { hashByte(b, 1); hashFormShapeEx(b, g, includeSpans) } };
-                hashFormShapeEx(b, a.body, includeSpans)
+                hashOpt(b, a.guard, go);
+                go(a.body)
             });
-            hashInt(b, listLen(earms));
-            forEach(earms, (ea: EffectArm) -> {
+            hashList(b, earms, (ea: EffectArm) -> {
                 hashStr(b, ea.eaEffName);
                 hashStr(b, ea.eaOpName);
-                hashInt(b, listLen(ea.eaArgPats));
-                forEach(ea.eaArgPats, p -> hashPatternEx(b, p, includeSpans));
-                match ea.eaContVar { None -> hashByte(b, 0), Some(k) -> { hashByte(b, 1); hashStr(b, k) } };
+                hashList(b, ea.eaArgPats, p -> hashPatternEx(b, p, includeSpans));
+                hashOpt(b, ea.eaContVar, k -> hashStr(b, k));
                 hashByte(b, if (ea.eaIsMulti) 1 else 0);
-                match ea.eaGuard { None -> hashByte(b, 0), Some(g) -> { hashByte(b, 1); hashFormShapeEx(b, g, includeSpans) } };
-                hashFormShapeEx(b, ea.eaBody, includeSpans)
+                hashOpt(b, ea.eaGuard, go);
+                go(ea.eaBody)
             })
         },
-        ExField(e, fld) -> { hashByte(b, 14); hashFormShapeEx(b, e, includeSpans); hashStr(b, fld) },
-        ExTry(e) -> { hashByte(b, 15); hashFormShapeEx(b, e, includeSpans) },
+        ExField(e, fld) -> { hashByte(b, 14); go(e); hashStr(b, fld) },
+        ExTry(e) -> { hashByte(b, 15); go(e) },
         ExContract(fc, body) -> {
             hashByte(b, 16);
-            hashInt(b, listLen(fc.fcRequires));
-            forEach(fc.fcRequires, ((csp, x)) -> {
+            hashList(b, fc.fcRequires, ((csp, x)) -> {
                 if (includeSpans) hashSpanLineCol(b, csp);
-                hashFormShapeEx(b, x, includeSpans)
+                go(x)
             });
-            hashInt(b, listLen(fc.fcEnsures));
-            forEach(fc.fcEnsures, (ec: EnsuresClause) -> {
+            hashList(b, fc.fcEnsures, (ec: EnsuresClause) -> {
                 if (includeSpans) hashSpanLineCol(b, ec.ecSpan);
-                match ec.ecBind { None -> hashByte(b, 0), Some(nm) -> { hashByte(b, 1); hashStr(b, nm) } };
-                hashFormShapeEx(b, ec.ecExpr, includeSpans)
+                hashOpt(b, ec.ecBind, nm -> hashStr(b, nm));
+                go(ec.ecExpr)
             });
-            hashInt(b, listLen(fc.fcDecreases));
-            forEach(fc.fcDecreases, ((csp, x)) -> {
+            hashList(b, fc.fcDecreases, ((csp, x)) -> {
                 if (includeSpans) hashSpanLineCol(b, csp);
-                hashFormShapeEx(b, x, includeSpans)
+                go(x)
             });
-            hashFormShapeEx(b, body, includeSpans)
+            go(body)
         },
         ExLoopContract(invs, decs, body) -> {
             hashByte(b, 17);
-            hashInt(b, listLen(invs));
-            forEach(invs, ((csp, x)) -> {
+            hashList(b, invs, ((csp, x)) -> {
                 if (includeSpans) hashSpanLineCol(b, csp);
-                hashFormShapeEx(b, x, includeSpans)
+                go(x)
             });
-            hashInt(b, listLen(decs));
-            forEach(decs, ((csp, x)) -> {
+            hashList(b, decs, ((csp, x)) -> {
                 if (includeSpans) hashSpanLineCol(b, csp);
-                hashFormShapeEx(b, x, includeSpans)
+                go(x)
             });
-            hashFormShapeEx(b, body, includeSpans)
+            go(body)
         },
         ExFor(pat, iter, body, stopOpt) -> {
             hashByte(b, 19);
             hashPatternEx(b, pat, includeSpans);
-            hashFormShapeEx(b, iter, includeSpans);
-            hashFormShapeEx(b, body, includeSpans);
-            match stopOpt { None -> hashByte(b, 0), Some(sc) -> { hashByte(b, 1); hashFormShapeEx(b, sc, includeSpans) } }
+            go(iter);
+            go(body);
+            hashOpt(b, stopOpt, go)
         },
         ExBreak -> hashByte(b, 20),
         ExContinue -> hashByte(b, 21),
@@ -808,61 +642,22 @@ pub def hashFormShape(b: FastHash, f: Form): Void =
 
 pub def hashAdtReg(b: FastHash, adtReg: Map String AdtInfo, adtNames: List String): Void = {
     let sorted = sortUniqueStrings(adtNames);
-    hashInt(b, listLen(sorted));
-    forEach(sorted, anm -> match mapGet(adtReg, anm) {
-        Some(ai) -> {
-            hashStr(b, ai.adtName);
-            hashInt(b, listLen(ai.typeParams));
-            forEach(ai.typeParams, tp -> hashStr(b, tp));
-            hashBool(b, ai.isCStruct);
-            hashBool(b, ai.isOpaque);
-            hashInt(b, listLen(ai.variants));
-            forEach(ai.variants, (vi: VariantInfo) -> {
-                hashStr(b, vi.vname);
-                hashInt(b, vi.tag);
-                match vi.fieldNames {
-                    None -> hashByte(b, 0),
-                    Some(fns) -> {
-                        hashByte(b, 1);
-                        hashInt(b, listLen(fns));
-                        forEach(fns, fnm -> hashStr(b, fnm))
-                    },
-                };
-                hashInt(b, listLen(vi.fieldTypes));
-                forEach(vi.fieldTypes, ft -> hashType(b, ft));
-                hashScheme(b, vi.ctorScm)
-            })
-        },
-        None -> (),
-    })
+    hashList(b, sorted, anm -> forEach(mapGet(adtReg, anm), (ai: AdtInfo) -> {
+        hashStr(b, ai.adtName);
+        hashStrList(b, ai.typeParams);
+        hashBool(b, ai.isCStruct);
+        hashBool(b, ai.isOpaque);
+        hashList(b, ai.variants, (vi: VariantInfo) -> {
+            hashStr(b, vi.vname);
+            hashInt(b, vi.tag);
+            hashOpt(b, vi.fieldNames, fns -> hashStrList(b, fns));
+            hashList(b, vi.fieldTypes, ft -> hashType(b, ft));
+            hashScheme(b, vi.ctorScm)
+        })
+    }))
 }
 
 def sortedMapKeys(m: Map String a): List String = sortUniqueStrings(vecToList(mapKeys(m)))
-
-def hashConceptReg(b: FastHash, conceptReg: Map String ConceptInfo): Void = {
-    let cNames = sortedMapKeys(conceptReg);
-    hashInt(b, listLen(cNames));
-    forEach(cNames, cn -> match mapGet(conceptReg, cn) {
-        Some(ci) -> {
-            hashStr(b, ci.conceptName);
-            hashBool(b, ci.isAuto);
-            hashInt(b, listLen(ci.typeParams));
-            forEach(ci.typeParams, tp -> hashStr(b, tp));
-            hashInt(b, listLen(ci.superclasses));
-            forEach(ci.superclasses, sc -> hashConstraint(b, sc));
-            hashInt(b, listLen(ci.fundeps));
-            forEach(ci.fundeps, fd -> {
-                hashInt(b, listLen(fd.fdLhs));
-                forEach(fd.fdLhs, s -> hashStr(b, s));
-                hashInt(b, listLen(fd.fdRhs));
-                forEach(fd.fdRhs, s -> hashStr(b, s))
-            });
-            hashInt(b, listLen(ci.methods));
-            forEach(ci.methods, ((mn, ms)) -> { hashStr(b, mn); hashScheme(b, ms) })
-        },
-        None -> (),
-    })
-}
 
 def hashKind(b: FastHash, k: Kind): Void = match k {
     KStar -> hashByte(b, 0),
@@ -872,33 +667,22 @@ def hashKind(b: FastHash, k: Kind): Void = match k {
     KEff -> hashByte(b, 4),
 }
 
-def hashConceptRegFiltered(
+def hashConceptInfoListEx(
     b: FastHash,
     conceptReg: Map String ConceptInfo,
-    extConceptSet: Map String Bool,
-    unhiddenConceptSet: Map String Bool
+    cNames: List String,
+    includeParamKinds: Bool
 ): Void = {
-    let cNames = listFilter(sortedMapKeys(conceptReg), cn -> !mapContains(extConceptSet, cn) || mapContains(unhiddenConceptSet, cn));
-    hashInt(b, listLen(cNames));
-    forEach(cNames, cn -> match mapGet(conceptReg, cn) {
+    let sorted = sortUniqueStrings(cNames);
+    hashList(b, sorted, cn -> match mapGet(conceptReg, cn) {
         Some(ci) -> {
             hashStr(b, ci.conceptName);
             hashBool(b, ci.isAuto);
-            hashInt(b, listLen(ci.typeParams));
-            forEach(ci.typeParams, tp -> hashStr(b, tp));
-            hashInt(b, listLen(ci.paramKinds));
-            forEach(ci.paramKinds, k -> hashKind(b, k));
-            hashInt(b, listLen(ci.superclasses));
-            forEach(ci.superclasses, sc -> hashConstraint(b, sc));
-            hashInt(b, listLen(ci.fundeps));
-            forEach(ci.fundeps, fd -> {
-                hashInt(b, listLen(fd.fdLhs));
-                forEach(fd.fdLhs, s -> hashStr(b, s));
-                hashInt(b, listLen(fd.fdRhs));
-                forEach(fd.fdRhs, s -> hashStr(b, s))
-            });
-            hashInt(b, listLen(ci.methods));
-            forEach(ci.methods, ((mn, ms)) -> { hashStr(b, mn); hashScheme(b, ms) })
+            hashStrList(b, ci.typeParams);
+            if (includeParamKinds) hashList(b, ci.paramKinds, k -> hashKind(b, k));
+            hashList(b, ci.superclasses, sc -> hashConstraint(b, sc));
+            hashFunDeps(b, ci.fundeps);
+            hashList(b, ci.methods, ((mn, ms)) -> { hashStr(b, mn); hashScheme(b, ms) })
         },
         None -> (),
     })
@@ -908,49 +692,14 @@ def hashInstanceInfoHex(inst: InstanceInfo): String = {
     let b = fhNew();
     hashStr(b, inst.conceptName);
     hashBool(b, inst.isNegative);
-    hashInt(b, listLen(inst.typeParams));
-    forEach(inst.typeParams, tp -> hashStr(b, tp));
-    hashInt(b, listLen(inst.constraints));
-    forEach(inst.constraints, c -> hashConstraint(b, c));
-    hashInt(b, listLen(inst.targetTypes));
-    forEach(inst.targetTypes, t -> hashType(b, t));
-    let mNames = sortedMapKeys(inst.methodImpls);
-    hashInt(b, listLen(mNames));
-    forEach(mNames, mn -> {
+    hashStrList(b, inst.typeParams);
+    hashList(b, inst.constraints, c -> hashConstraint(b, c));
+    hashList(b, inst.targetTypes, t -> hashType(b, t));
+    hashList(b, sortedMapKeys(inst.methodImpls), mn -> {
         hashStr(b, mn);
-        match mapGet(inst.methodImpls, mn) {
-            Some(implNm) -> hashStr(b, implNm),
-            None -> hashStr(b, ""),
-        }
+        hashStr(b, mapGet(inst.methodImpls, mn) ?? "")
     });
     fhFinishHex(b)
-}
-
-def hashConceptInfoList(b: FastHash, conceptReg: Map String ConceptInfo, cNames: List String): Void = {
-    let sorted = sortUniqueStrings(cNames);
-    hashInt(b, listLen(sorted));
-    forEach(sorted, cn -> match mapGet(conceptReg, cn) {
-        Some(ci) -> {
-            hashStr(b, ci.conceptName);
-            hashBool(b, ci.isAuto);
-            hashInt(b, listLen(ci.typeParams));
-            forEach(ci.typeParams, tp -> hashStr(b, tp));
-            hashInt(b, listLen(ci.paramKinds));
-            forEach(ci.paramKinds, k -> hashKind(b, k));
-            hashInt(b, listLen(ci.superclasses));
-            forEach(ci.superclasses, sc -> hashConstraint(b, sc));
-            hashInt(b, listLen(ci.fundeps));
-            forEach(ci.fundeps, fd -> {
-                hashInt(b, listLen(fd.fdLhs));
-                forEach(fd.fdLhs, s -> hashStr(b, s));
-                hashInt(b, listLen(fd.fdRhs));
-                forEach(fd.fdRhs, s -> hashStr(b, s))
-            });
-            hashInt(b, listLen(ci.methods));
-            forEach(ci.methods, ((mn, ms)) -> { hashStr(b, mn); hashScheme(b, ms) })
-        },
-        None -> (),
-    })
 }
 
 def queryDepKeyHex(q: ConceptQueryDep): String = {
@@ -1008,72 +757,64 @@ def instMatchesConceptQuery(inst: InstanceInfo, q: ConceptQueryDep): Bool =
         matchPartialPatList(inst.targetTypes, q.cqdArgs, mapNew())
     }
 
-def collectQueryAdtsRec(
+def visitTypeAdtsTransitive(
     ty: Type,
     adtReg: Map String AdtInfo,
     conceptReg: Map String ConceptInfo,
-    touchedAdts: Map String Bool,
-    touchedConcepts: Map String Bool
+    enterAdt: String -> Bool,
+    enterConcept: String -> Bool
 ): Void = match ty {
     TyVoid -> (),
     TyVar(_) -> (),
     TyFresh(_) -> (),
     TyCon(n) ->
-        if (!mapContains(touchedAdts, n)) {
-            match mapGet(adtReg, n) {
-                Some(ai) -> {
-                    mapInsert(touchedAdts, n, true);
-                    forEach(ai.variants, (vi: VariantInfo) -> {
-                        forEach(vi.fieldTypes, ft -> collectQueryAdtsRec(ft, adtReg, conceptReg, touchedAdts, touchedConcepts));
-                        forEach(schemeConstraints(vi.ctorScm), (c: ConstraintSpec) -> {
-                            collectQueryConceptRec(c.conceptName, adtReg, conceptReg, touchedAdts, touchedConcepts);
-                            forEach(c.typeArgs, t -> collectQueryAdtsRec(t, adtReg, conceptReg, touchedAdts, touchedConcepts))
-                        })
+        if (enterAdt(n)) {
+            forEach(mapGet(adtReg, n), (ai: AdtInfo) ->
+                forEach(ai.variants, (vi: VariantInfo) -> {
+                    forEach(vi.fieldTypes, ft -> visitTypeAdtsTransitive(ft, adtReg, conceptReg, enterAdt, enterConcept));
+                    forEach(schemeConstraints(vi.ctorScm), (c: ConstraintSpec) -> {
+                        visitConceptTransitive(c.conceptName, adtReg, conceptReg, enterAdt, enterConcept);
+                        forEach(c.typeArgs, t -> visitTypeAdtsTransitive(t, adtReg, conceptReg, enterAdt, enterConcept))
                     })
-                },
-                None -> (),
-            }
+                })
+            )
         },
     TyComp(a, b) -> {
-        collectQueryAdtsRec(a, adtReg, conceptReg, touchedAdts, touchedConcepts);
-        collectQueryAdtsRec(b, adtReg, conceptReg, touchedAdts, touchedConcepts)
+        visitTypeAdtsTransitive(a, adtReg, conceptReg, enterAdt, enterConcept);
+        visitTypeAdtsTransitive(b, adtReg, conceptReg, enterAdt, enterConcept)
     },
-    TyTuple(ts) -> forEach(ts, t -> collectQueryAdtsRec(t, adtReg, conceptReg, touchedAdts, touchedConcepts)),
+    TyTuple(ts) -> forEach(ts, t -> visitTypeAdtsTransitive(t, adtReg, conceptReg, enterAdt, enterConcept)),
     TyArr(_, eff, ps, r) -> {
-        collectQueryAdtsRec(eff, adtReg, conceptReg, touchedAdts, touchedConcepts);
-        forEach(ps, p -> collectQueryAdtsRec(p, adtReg, conceptReg, touchedAdts, touchedConcepts));
-        collectQueryAdtsRec(r, adtReg, conceptReg, touchedAdts, touchedConcepts)
+        visitTypeAdtsTransitive(eff, adtReg, conceptReg, enterAdt, enterConcept);
+        forEach(ps, p -> visitTypeAdtsTransitive(p, adtReg, conceptReg, enterAdt, enterConcept));
+        visitTypeAdtsTransitive(r, adtReg, conceptReg, enterAdt, enterConcept)
     },
 }
 
-def collectQueryConceptRec(
+def visitConceptTransitive(
     cn: String,
     adtReg: Map String AdtInfo,
     conceptReg: Map String ConceptInfo,
-    touchedAdts: Map String Bool,
-    touchedConcepts: Map String Bool
+    enterAdt: String -> Bool,
+    enterConcept: String -> Bool
 ): Void = {
     if (cn == "$builtin.TryFrom") {
-        collectQueryConceptRec("std.convert.From", adtReg, conceptReg, touchedAdts, touchedConcepts)
+        visitConceptTransitive("std.convert.From", adtReg, conceptReg, enterAdt, enterConcept)
     };
-    if (!mapContains(touchedConcepts, cn)) {
-        mapInsert(touchedConcepts, cn, true);
-        match mapGet(conceptReg, cn) {
-            Some(ci) -> {
-                forEach(ci.superclasses, (sc: ConstraintSpec) -> {
-                    collectQueryConceptRec(sc.conceptName, adtReg, conceptReg, touchedAdts, touchedConcepts);
-                    forEach(sc.typeArgs, t -> collectQueryAdtsRec(t, adtReg, conceptReg, touchedAdts, touchedConcepts))
+    if (enterConcept(cn)) {
+        forEach(mapGet(conceptReg, cn), (ci: ConceptInfo) -> {
+            forEach(ci.superclasses, (sc: ConstraintSpec) -> {
+                visitConceptTransitive(sc.conceptName, adtReg, conceptReg, enterAdt, enterConcept);
+                forEach(sc.typeArgs, t -> visitTypeAdtsTransitive(t, adtReg, conceptReg, enterAdt, enterConcept))
+            });
+            forEach(ci.methods, ((_, ms)) -> {
+                forEach(schemeConstraints(ms), (mc: ConstraintSpec) -> {
+                    visitConceptTransitive(mc.conceptName, adtReg, conceptReg, enterAdt, enterConcept);
+                    forEach(mc.typeArgs, t -> visitTypeAdtsTransitive(t, adtReg, conceptReg, enterAdt, enterConcept))
                 });
-                forEach(ci.methods, ((_, ms)) -> {
-                    forEach(schemeConstraints(ms), (mc: ConstraintSpec) -> {
-                        collectQueryConceptRec(mc.conceptName, adtReg, conceptReg, touchedAdts, touchedConcepts);
-                        forEach(mc.typeArgs, t -> collectQueryAdtsRec(t, adtReg, conceptReg, touchedAdts, touchedConcepts))
-                    });
-                    collectQueryAdtsRec(schemeBody(ms), adtReg, conceptReg, touchedAdts, touchedConcepts)
-                })
-            },
-            None -> (),
-        }
+                visitTypeAdtsTransitive(schemeBody(ms), adtReg, conceptReg, enterAdt, enterConcept)
+            })
+        })
     }
 }
 
@@ -1099,33 +840,40 @@ pub def computeQueryDepsFp(
         });
         let touchedAdts: Map String Bool = mapNew();
         let touchedConcepts: Map String Bool = mapNew();
+        let enterAdt = (n: String) ->
+            if (!mapContains(touchedAdts, n) && mapContains(adtReg, n)) {
+                mapInsert(touchedAdts, n, true);
+                true
+            } else false;
+        let enterConcept = (cn: String) ->
+            if (!mapContains(touchedConcepts, cn)) {
+                mapInsert(touchedConcepts, cn, true);
+                true
+            } else false;
         let b = fhNew();
         hashStr(b, "sdrbuild-qdep-v1");
         hashInt(b, listLen(queries));
         forEach(queries, (q: ConceptQueryDep) -> {
             hashInt(b, q.cqdMode);
             hashStr(b, q.cqdConcept);
-            hashInt(b, listLen(q.cqdArgs));
-            forEach(q.cqdArgs, t -> hashType(b, t));
-            collectQueryConceptRec(q.cqdConcept, adtReg, conceptReg, touchedAdts, touchedConcepts);
+            hashList(b, q.cqdArgs, t -> hashType(b, t));
+            visitConceptTransitive(q.cqdConcept, adtReg, conceptReg, enterAdt, enterConcept);
             let cands = match mapGet(instsByConcept, q.cqdConcept) { Some(xs) -> xs, None -> Nil };
             let matchedHashesRev: Cell (List String) = cell Nil;
             forEach(cands, (inst: InstanceInfo) ->
                 if (instMatchesConceptQuery(inst, q)) {
                     matchedHashesRev <- Cons(hashInstanceInfoHex(inst), @matchedHashesRev);
-                    forEach(inst.targetTypes, t -> collectQueryAdtsRec(t, adtReg, conceptReg, touchedAdts, touchedConcepts));
+                    forEach(inst.targetTypes, t -> visitTypeAdtsTransitive(t, adtReg, conceptReg, enterAdt, enterConcept));
                     forEach(inst.constraints, (c: ConstraintSpec) -> {
-                        collectQueryConceptRec(c.conceptName, adtReg, conceptReg, touchedAdts, touchedConcepts);
-                        forEach(c.typeArgs, t -> collectQueryAdtsRec(t, adtReg, conceptReg, touchedAdts, touchedConcepts))
+                        visitConceptTransitive(c.conceptName, adtReg, conceptReg, enterAdt, enterConcept);
+                        forEach(c.typeArgs, t -> visitTypeAdtsTransitive(t, adtReg, conceptReg, enterAdt, enterConcept))
                     })
                 }
             );
-            let mh = sortUniqueStrings(@matchedHashesRev);
-            hashInt(b, listLen(mh));
-            forEach(mh, h -> hashStr(b, h))
+            hashStrList(b, sortUniqueStrings(@matchedHashesRev))
         });
         hashAdtReg(b, adtReg, sortedMapKeys(touchedAdts));
-        hashConceptInfoList(b, conceptReg, sortedMapKeys(touchedConcepts));
+        hashConceptInfoListEx(b, conceptReg, sortedMapKeys(touchedConcepts), true);
         fhFinishHex(b)
     },
 }
@@ -1138,81 +886,6 @@ def typeHeadCouldMatchVisible(ty: Type, hiddenSet: Map String Bool, unhiddenSet:
     TyComp(a, _) -> typeHeadCouldMatchVisible(a, hiddenSet, unhiddenSet),
     TyTuple(_) -> true,
     TyArr(_, _, _, _) -> true,
-}
-
-def unhideTypeAdtsRec(
-    ty: Type,
-    adtReg: Map String AdtInfo,
-    conceptReg: Map String ConceptInfo,
-    hiddenAdtSet: Map String Bool,
-    unhiddenAdtSet: Map String Bool,
-    extConceptSet: Map String Bool,
-    unhiddenConceptSet: Map String Bool,
-    changed: Cell Bool
-): Void = match ty {
-    TyVoid -> (),
-    TyVar(_) -> (),
-    TyFresh(_) -> (),
-    TyCon(n) ->
-        if (mapContains(hiddenAdtSet, n) && !mapContains(unhiddenAdtSet, n)) {
-            mapInsert(unhiddenAdtSet, n, true);
-            changed <- true;
-            match mapGet(adtReg, n) {
-                Some(ai) -> forEach(ai.variants, (vi: VariantInfo) -> {
-                    forEach(vi.fieldTypes, ft -> unhideTypeAdtsRec(ft, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, changed));
-                    forEach(schemeConstraints(vi.ctorScm), (c: ConstraintSpec) -> {
-                        unhideConceptRec(c.conceptName, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, changed);
-                        forEach(c.typeArgs, t -> unhideTypeAdtsRec(t, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, changed))
-                    })
-                }),
-                None -> (),
-            }
-        },
-    TyComp(a, b) -> {
-        unhideTypeAdtsRec(a, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, changed);
-        unhideTypeAdtsRec(b, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, changed)
-    },
-    TyTuple(ts) -> forEach(ts, t -> unhideTypeAdtsRec(t, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, changed)),
-    TyArr(_, eff, ps, r) -> {
-        unhideTypeAdtsRec(eff, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, changed);
-        forEach(ps, p -> unhideTypeAdtsRec(p, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, changed));
-        unhideTypeAdtsRec(r, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, changed)
-    },
-}
-
-def unhideConceptRec(
-    cn: String,
-    adtReg: Map String AdtInfo,
-    conceptReg: Map String ConceptInfo,
-    hiddenAdtSet: Map String Bool,
-    unhiddenAdtSet: Map String Bool,
-    extConceptSet: Map String Bool,
-    unhiddenConceptSet: Map String Bool,
-    changed: Cell Bool
-): Void = {
-    if (cn == "$builtin.TryFrom") {
-        unhideConceptRec("std.convert.From", adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, changed)
-    };
-    if (mapContains(extConceptSet, cn) && !mapContains(unhiddenConceptSet, cn)) {
-        mapInsert(unhiddenConceptSet, cn, true);
-        changed <- true;
-        match mapGet(conceptReg, cn) {
-            Some(ci) -> {
-                forEach(ci.superclasses, (sc: ConstraintSpec) -> {
-                    unhideConceptRec(sc.conceptName, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, changed);
-                    forEach(sc.typeArgs, t -> unhideTypeAdtsRec(t, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, changed))
-                });
-                forEach(ci.methods, ((_, ms)) -> {
-                    forEach(schemeConstraints(ms), (mc: ConstraintSpec) -> {
-                        unhideConceptRec(mc.conceptName, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, changed);
-                        forEach(mc.typeArgs, t -> unhideTypeAdtsRec(t, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, changed))
-                    });
-                    unhideTypeAdtsRec(schemeBody(ms), adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, changed)
-                })
-            },
-            None -> (),
-        }
-    }
 }
 
 /// An instance for a visible/reachable concept can unify with a non-HKT `hasNonVarInList`
@@ -1282,6 +955,19 @@ pub def computePkgEnvFpForClosure(
         }
     });
 
+    let enterUnhideAdt = (changed: Cell Bool, n: String) ->
+        if (mapContains(hiddenAdtSet, n) && !mapContains(unhiddenAdtSet, n)) {
+            mapInsert(unhiddenAdtSet, n, true);
+            changed <- true;
+            true
+        } else false;
+    let enterUnhideConcept = (changed: Cell Bool, cn: String) ->
+        if (mapContains(extConceptSet, cn) && !mapContains(unhiddenConceptSet, cn)) {
+            mapInsert(unhiddenConceptSet, cn, true);
+            changed <- true;
+            true
+        } else false;
+
     let nInsts = listLen(insts);
     let includedInst: MutArray Bool = arrayNew(if (nInsts > 0) nInsts else 1, false);
     let relInstHashesRev: Cell (List String) = cell Nil;
@@ -1298,10 +984,12 @@ pub def computePkgEnvFpForClosure(
                 && instCouldMatchVisibleQuery(inst, hiddenAdtSet, unhiddenAdtSet)) {
                 arraySet(includedInst, i, true);
                 relInstHashesRev <- Cons(hashInstanceInfoHex(inst), @relInstHashesRev);
-                forEach(inst.targetTypes, t -> unhideTypeAdtsRec(t, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, changed));
+                let ea = n -> enterUnhideAdt(changed, n);
+                let ec = cn -> enterUnhideConcept(changed, cn);
+                forEach(inst.targetTypes, t -> visitTypeAdtsTransitive(t, adtReg, conceptReg, ea, ec));
                 forEach(inst.constraints, (c: ConstraintSpec) -> {
-                    unhideConceptRec(c.conceptName, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, changed);
-                    forEach(c.typeArgs, t -> unhideTypeAdtsRec(t, adtReg, conceptReg, hiddenAdtSet, unhiddenAdtSet, extConceptSet, unhiddenConceptSet, changed))
+                    visitConceptTransitive(c.conceptName, adtReg, conceptReg, ea, ec);
+                    forEach(c.typeArgs, t -> visitTypeAdtsTransitive(t, adtReg, conceptReg, ea, ec))
                 });
                 changed <- true
             }
@@ -1310,29 +998,18 @@ pub def computePkgEnvFpForClosure(
 
     let b = fhNew();
     hashStr(b, "sdrbuild-pkgenv-v8");
-    let relInstHashes = sortUniqueStrings(@relInstHashesRev);
-    hashInt(b, listLen(relInstHashes));
-    forEach(relInstHashes, ih -> hashStr(b, ih));
+    hashStrList(b, sortUniqueStrings(@relInstHashesRev));
 
     // Preserve global-capture deps visible in this closure (including unqualified entry-module names)
     let depKeys = listFilter(sortedMapKeys(topGlobalDeps), tk -> !mapContains(extDefSet, tk) || !strContains(tk, "."));
-    hashInt(b, listLen(depKeys));
-    forEach(depKeys, tk -> {
+    hashList(b, depKeys, tk -> {
         hashStr(b, tk);
-        let gds = sortUniqueStrings(mapGet(topGlobalDeps, tk) ?? Nil);
-        hashInt(b, listLen(gds));
-        forEach(gds, g -> hashStr(b, g))
+        hashStrList(b, sortUniqueStrings(mapGet(topGlobalDeps, tk) ?? Nil))
     });
 
-    let gvs = sortUniqueStrings(@globalValRev);
-    hashInt(b, listLen(gvs));
-    forEach(gvs, g -> hashStr(b, g));
-    let uqs = sortUniqueStrings(@unqualTopRev);
-    hashInt(b, listLen(uqs));
-    forEach(uqs, u -> hashStr(b, u));
-    let exs = sortUniqueStrings(@externRev);
-    hashInt(b, listLen(exs));
-    forEach(exs, e -> hashStr(b, e));
+    hashStrList(b, sortUniqueStrings(@globalValRev));
+    hashStrList(b, sortUniqueStrings(@unqualTopRev));
+    hashStrList(b, sortUniqueStrings(@externRev));
 
     let adtNamesRev = cell Nil;
     let ai = cell 0;
@@ -1345,7 +1022,8 @@ pub def computePkgEnvFpForClosure(
         ai <- @ai + 1
     };
     hashAdtReg(b, adtReg, listRev(@adtNamesRev));
-    hashConceptRegFiltered(b, conceptReg, extConceptSet, unhiddenConceptSet);
+    let relConceptNames = listFilter(sortedMapKeys(conceptReg), cn -> !mapContains(extConceptSet, cn) || mapContains(unhiddenConceptSet, cn));
+    hashConceptInfoListEx(b, conceptReg, relConceptNames, true);
     fhFinishHex(b)
 }
 
@@ -1406,15 +1084,11 @@ pub def computeProgramIfaceFp(
             ai <- @ai + 1
         };
         hashAdtReg(b, adtReg, listRev(@adtNamesRev));
-        hashConceptReg(b, conceptReg);
+        hashConceptInfoListEx(b, conceptReg, sortedMapKeys(conceptReg), false);
 
-        let depKeys = sortedMapKeys(topGlobalDeps);
-        hashInt(b, listLen(depKeys));
-        forEach(depKeys, tk -> {
+        hashList(b, sortedMapKeys(topGlobalDeps), tk -> {
             hashStr(b, tk);
-            let gds = sortUniqueStrings(mapGet(topGlobalDeps, tk) ?? Nil);
-            hashInt(b, listLen(gds));
-            forEach(gds, g -> hashStr(b, g))
+            hashStrList(b, sortUniqueStrings(mapGet(topGlobalDeps, tk) ?? Nil))
         });
 
         // Hash all top-level signatures, visibilities, attributes, externs, and aliases
@@ -1454,15 +1128,7 @@ pub def computeProgramIfaceFp(
                 ItInstance(isNeg, _, _, _, _) -> { hashByte(b, 6); hashBool(b, isNeg) },
                 ItEffect(tps, ops) -> {
                     hashByte(b, 7);
-                    hashInt(b, listLen(tps));
-                    forEach(tps, tp -> hashStr(b, tp));
-                    hashInt(b, listLen(ops));
-                    forEach(ops, (op: EffectOpDecl) -> {
-                        hashStr(b, op.eopName);
-                        hashInt(b, listLen(op.eopParams));
-                        forEach(op.eopParams, (vd: VarDecl) -> { hashStr(b, vd.vname); hashScheme(b, vd.vscm) });
-                        hashType(b, op.eopRetTy)
-                    })
+                    hashEffectDecls(b, tps, ops)
                 },
             }
         });
@@ -1685,15 +1351,7 @@ pub def hashQualifiedDefsForFile(allDefs: List Def, targetFid: Int): String = {
                 },
                 ItEffect(tps, ops) -> {
                     hashByte(b, 6);
-                    hashInt(b, listLen(tps));
-                    forEach(tps, tp -> hashStr(b, tp));
-                    hashInt(b, listLen(ops));
-                    forEach(ops, (op: EffectOpDecl) -> {
-                        hashStr(b, op.eopName);
-                        hashInt(b, listLen(op.eopParams));
-                        forEach(op.eopParams, (vd: VarDecl) -> { hashStr(b, vd.vname); hashScheme(b, vd.vscm) });
-                        hashType(b, op.eopRetTy)
-                    })
+                    hashEffectDecls(b, tps, ops)
                 },
                 _ -> hashByte(b, 4),
             }
@@ -1877,119 +1535,74 @@ def hashTaggedTermCollecting(
     usedExterns: Map String Bool,
     usedAdts: Map String Bool
 ): Void = {
+    let go = t -> hashTaggedTermCollecting(b, t, prog, debugInfo, usedFids, usedFns, usedGlobals, usedExterns, usedAdts);
+    let markFn = (nm: String) ->
+        if (mapContains(prog.coreFns, nm) && !mapContains(usedFns, nm)) mapInsert(usedFns, nm, true);
+    let markCallTarget = (nm: String) ->
+        if (mapContains(prog.coreExterns, nm)) {
+            if (!mapContains(usedExterns, nm)) mapInsert(usedExterns, nm, true)
+        } else markFn(nm);
     hashCoreSpan(b, tm.tspan, debugInfo, usedFids);
     hashScheme(b, tm.tscm);
     collectSchemeAdts(tm.tscm, prog.coreAdtReg, usedAdts);
     match tm.tnode {
         TmLit(l) -> { hashByte(b, 0); hashLit(b, l) },
-        TmVar(nm) -> {
-            hashByte(b, 1);
-            hashStr(b, nm);
-            if (mapContains(prog.coreFns, nm) && !mapContains(usedFns, nm)) mapInsert(usedFns, nm, true)
-        },
+        TmVar(nm) -> { hashByte(b, 1); hashStr(b, nm); markFn(nm) },
         TmGlobalVar(nm) -> {
             hashByte(b, 2);
             hashStr(b, nm);
             if (!mapContains(usedGlobals, nm)) mapInsert(usedGlobals, nm, true)
         },
-        TmTuple(es) -> {
-            hashByte(b, 3);
-            hashInt(b, listLen(es));
-            forEach(es, e -> hashTaggedTermCollecting(b, e, prog, debugInfo, usedFids, usedFns, usedGlobals, usedExterns, usedAdts))
-        },
-        TmBlock(es) -> {
-            hashByte(b, 4);
-            hashInt(b, listLen(es));
-            forEach(es, e -> hashTaggedTermCollecting(b, e, prog, debugInfo, usedFids, usedFns, usedGlobals, usedExterns, usedAdts))
-        },
+        TmTuple(es) -> { hashByte(b, 3); hashList(b, es, go) },
+        TmBlock(es) -> { hashByte(b, 4); hashList(b, es, go) },
         TmMakeCls(vd, cls, body) -> {
             hashByte(b, 5);
             hashStr(b, vd.vname);
             hashScheme(b, vd.vscm);
             collectSchemeAdts(vd.vscm, prog.coreAdtReg, usedAdts);
             hashStr(b, cls.clsEntry);
-            if (mapContains(prog.coreFns, cls.clsEntry) && !mapContains(usedFns, cls.clsEntry)) {
-                mapInsert(usedFns, cls.clsEntry, true)
-            };
-            hashInt(b, listLen(cls.clsFvs));
-            forEach(cls.clsFvs, fv -> hashStr(b, fv));
-            hashTaggedTermCollecting(b, body, prog, debugInfo, usedFids, usedFns, usedGlobals, usedExterns, usedAdts)
+            markFn(cls.clsEntry);
+            hashStrList(b, cls.clsFvs);
+            go(body)
         },
-        TmApplyCls(c, args) -> {
-            hashByte(b, 6);
-            hashTaggedTermCollecting(b, c, prog, debugInfo, usedFids, usedFns, usedGlobals, usedExterns, usedAdts);
-            hashInt(b, listLen(args));
-            forEach(args, a -> hashTaggedTermCollecting(b, a, prog, debugInfo, usedFids, usedFns, usedGlobals, usedExterns, usedAdts))
-        },
+        TmApplyCls(c, args) -> { hashByte(b, 6); go(c); hashList(b, args, go) },
         TmApplyDir(vd, args) -> {
             hashByte(b, 7);
             hashStr(b, vd.vname);
             hashScheme(b, vd.vscm);
             collectSchemeAdts(vd.vscm, prog.coreAdtReg, usedAdts);
-            if (mapContains(prog.coreExterns, vd.vname)) {
-                if (!mapContains(usedExterns, vd.vname)) mapInsert(usedExterns, vd.vname, true)
-            } else if (mapContains(prog.coreFns, vd.vname)) {
-                if (!mapContains(usedFns, vd.vname)) mapInsert(usedFns, vd.vname, true)
-            };
+            markCallTarget(vd.vname);
             // `cFnPtrTyped("target")` references a Sidra function or extern via literal arg 0
             if (vd.vname == "cFnPtrTyped") {
                 match args {
                     Cons(a0, _) -> match a0.tnode {
-                        TmLit(LitStr(tnm)) ->
-                            if (mapContains(prog.coreExterns, tnm)) {
-                                if (!mapContains(usedExterns, tnm)) mapInsert(usedExterns, tnm, true)
-                            } else if (mapContains(prog.coreFns, tnm)) {
-                                if (!mapContains(usedFns, tnm)) mapInsert(usedFns, tnm, true)
-                            },
+                        TmLit(LitStr(tnm)) -> markCallTarget(tnm),
                         _ -> (),
                     },
                     Nil -> (),
                 }
             };
-            hashInt(b, listLen(args));
-            forEach(args, a -> hashTaggedTermCollecting(b, a, prog, debugInfo, usedFids, usedFns, usedGlobals, usedExterns, usedAdts))
+            hashList(b, args, go)
         },
-        TmBin(op, l, r) -> {
-            hashByte(b, 8);
-            hashByte(b, binOpCode(op));
-            hashTaggedTermCollecting(b, l, prog, debugInfo, usedFids, usedFns, usedGlobals, usedExterns, usedAdts);
-            hashTaggedTermCollecting(b, r, prog, debugInfo, usedFids, usedFns, usedGlobals, usedExterns, usedAdts)
-        },
-        TmUn(op, e) -> {
-            hashByte(b, 9);
-            hashByte(b, unOpCode(op));
-            hashTaggedTermCollecting(b, e, prog, debugInfo, usedFids, usedFns, usedGlobals, usedExterns, usedAdts)
-        },
+        TmBin(op, l, r) -> { hashByte(b, 8); hashByte(b, binOpCode(op)); go(l); go(r) },
+        TmUn(op, e) -> { hashByte(b, 9); hashByte(b, unOpCode(op)); go(e) },
         TmLet(vd, v, body) -> {
             hashByte(b, 10);
             hashStr(b, vd.vname);
             hashScheme(b, vd.vscm);
             collectSchemeAdts(vd.vscm, prog.coreAdtReg, usedAdts);
-            hashTaggedTermCollecting(b, v, prog, debugInfo, usedFids, usedFns, usedGlobals, usedExterns, usedAdts);
-            hashTaggedTermCollecting(b, body, prog, debugInfo, usedFids, usedFns, usedGlobals, usedExterns, usedAdts)
+            go(v);
+            go(body)
         },
-        TmIf(c, t, e) -> {
-            hashByte(b, 11);
-            hashTaggedTermCollecting(b, c, prog, debugInfo, usedFids, usedFns, usedGlobals, usedExterns, usedAdts);
-            hashTaggedTermCollecting(b, t, prog, debugInfo, usedFids, usedFns, usedGlobals, usedExterns, usedAdts);
-            hashTaggedTermCollecting(b, e, prog, debugInfo, usedFids, usedFns, usedGlobals, usedExterns, usedAdts)
-        },
-        TmWhile(c, body) -> {
-            hashByte(b, 12);
-            hashTaggedTermCollecting(b, c, prog, debugInfo, usedFids, usedFns, usedGlobals, usedExterns, usedAdts);
-            hashTaggedTermCollecting(b, body, prog, debugInfo, usedFids, usedFns, usedGlobals, usedExterns, usedAdts)
-        },
+        TmIf(c, t, e) -> { hashByte(b, 11); go(c); go(t); go(e) },
+        TmWhile(c, body) -> { hashByte(b, 12); go(c); go(body) },
         TmMatch(sc, arms) -> {
             hashByte(b, 13);
-            hashTaggedTermCollecting(b, sc, prog, debugInfo, usedFids, usedFns, usedGlobals, usedExterns, usedAdts);
-            hashInt(b, listLen(arms));
-            forEach(arms, (a: CoreArm) -> {
+            go(sc);
+            hashList(b, arms, (a: CoreArm) -> {
                 hashCorePatternCollecting(b, a.caPat, debugInfo, usedFids, prog.coreAdtReg, usedAdts);
-                match a.caGuard {
-                    None -> hashByte(b, 0),
-                    Some(g) -> { hashByte(b, 1); hashTaggedTermCollecting(b, g, prog, debugInfo, usedFids, usedFns, usedGlobals, usedExterns, usedAdts) },
-                };
-                hashTaggedTermCollecting(b, a.caBody, prog, debugInfo, usedFids, usedFns, usedGlobals, usedExterns, usedAdts)
+                hashOpt(b, a.caGuard, go);
+                go(a.caBody)
             })
         },
         TmMakeData(anm, tag, args, targs, ftys) -> {
@@ -1997,17 +1610,11 @@ def hashTaggedTermCollecting(
             hashByte(b, 14);
             hashStr(b, anm);
             hashInt(b, tag);
-            hashInt(b, listLen(args));
-            forEach(args, a -> hashTaggedTermCollecting(b, a, prog, debugInfo, usedFids, usedFns, usedGlobals, usedExterns, usedAdts));
-            hashInt(b, listLen(targs));
-            forEach(targs, t -> { hashType(b, t); collectTypeAdts(t, prog.coreAdtReg, usedAdts) });
-            hashInt(b, listLen(ftys));
-            forEach(ftys, t -> { hashType(b, t); collectTypeAdts(t, prog.coreAdtReg, usedAdts) })
+            hashList(b, args, go);
+            hashList(b, targs, t -> { hashType(b, t); collectTypeAdts(t, prog.coreAdtReg, usedAdts) });
+            hashList(b, ftys, t -> { hashType(b, t); collectTypeAdts(t, prog.coreAdtReg, usedAdts) })
         },
-        TmGetTag(e) -> {
-            hashByte(b, 15);
-            hashTaggedTermCollecting(b, e, prog, debugInfo, usedFids, usedFns, usedGlobals, usedExterns, usedAdts)
-        },
+        TmGetTag(e) -> { hashByte(b, 15); go(e) },
     }
 }
 
@@ -2215,6 +1822,23 @@ def hashFnCodegenMeta(
     }
 }
 
+def hashFnSigCollecting(
+    b: FastHash,
+    fd: FunDef,
+    adtReg: Map String AdtInfo,
+    usedAdts: Map String Bool
+): Void = {
+    let hashVd = (vd: VarDecl) -> {
+        hashStr(b, vd.vname);
+        hashScheme(b, vd.vscm);
+        collectSchemeAdts(vd.vscm, adtReg, usedAdts)
+    };
+    hashScheme(b, fd.fnScm);
+    collectSchemeAdts(fd.fnScm, adtReg, usedAdts);
+    hashList(b, fd.fnParams, hashVd);
+    hashList(b, fd.fnFvs, hashVd)
+}
+
 def hashLocalFnFull(
     b: FastHash,
     ctx: CguPreCacheCtx,
@@ -2231,20 +1855,7 @@ def hashLocalFnFull(
     match mapGet(prog.coreFns, fnm) {
         Some(fd) -> {
             hashCoreSpan(b, fd.fnSpan, ctx.cpcDebugInfo, usedFids);
-            hashScheme(b, fd.fnScm);
-            collectSchemeAdts(fd.fnScm, prog.coreAdtReg, usedAdts);
-            hashInt(b, listLen(fd.fnParams));
-            forEach(fd.fnParams, (p: VarDecl) -> {
-                hashStr(b, p.vname);
-                hashScheme(b, p.vscm);
-                collectSchemeAdts(p.vscm, prog.coreAdtReg, usedAdts)
-            });
-            hashInt(b, listLen(fd.fnFvs));
-            forEach(fd.fnFvs, (v: VarDecl) -> {
-                hashStr(b, v.vname);
-                hashScheme(b, v.vscm);
-                collectSchemeAdts(v.vscm, prog.coreAdtReg, usedAdts)
-            });
+            hashFnSigCollecting(b, fd, prog.coreAdtReg, usedAdts);
             hashTaggedTermCollecting(b, fd.fnBody, prog, ctx.cpcDebugInfo, usedFids, usedFns, usedGlobals, usedExterns, usedAdts);
             hashFnCodegenMeta(b, ctx, prog, fnm, fd, true)
         },
@@ -2253,41 +1864,23 @@ def hashLocalFnFull(
     hashBool(b, mapContains(ctx.cpcCallbackFns, fnm));
     hashBool(b, mapContains(esc.escFnHasStack, fnm));
     match mapGet(esc.escFnStackVars, fnm) {
-        Some(svMap) -> {
-            let svKeys = sortedMapKeys(svMap);
-            hashInt(b, listLen(svKeys));
-            forEach(svKeys, k -> hashStr(b, k))
-        },
+        Some(svMap) -> hashStrList(b, sortedMapKeys(svMap)),
         None -> hashInt(b, 0),
     };
     match mapGet(esc.escFnScopedAllocs, fnm) {
-        Some(saMap) -> {
-            let saKeys = sortedMapKeys(saMap);
-            hashInt(b, listLen(saKeys));
-            forEach(saKeys, k -> {
-                hashStr(b, k);
-                forEach(mapGet(saMap, k), pl -> hashScopedAllocPlan(b, pl))
-            })
-        },
+        Some(saMap) -> hashList(b, sortedMapKeys(saMap), k -> {
+            hashStr(b, k);
+            forEach(mapGet(saMap, k), pl -> hashScopedAllocPlan(b, pl))
+        }),
         None -> hashInt(b, 0),
     };
-    match mapGet(esc.escContainerPlans, fnm) {
-        Some(cp) -> { hashByte(b, 1); hashContainerPlan(b, cp) },
-        None -> hashByte(b, 0),
-    };
+    hashOpt(b, mapGet(esc.escContainerPlans, fnm), cp -> hashContainerPlan(b, cp));
     match mapGet(esc.escRegionScopes, fnm) {
-        Some(rscopes) -> {
-            hashInt(b, listLen(rscopes));
-            forEach(rscopes, ((rnm, sr)) -> { hashStr(b, rnm); hashScopeRegion(b, sr) })
-        },
+        Some(rscopes) -> hashList(b, rscopes, ((rnm, sr)) -> { hashStr(b, rnm); hashScopeRegion(b, sr) }),
         None -> hashInt(b, 0),
     };
     match mapGet(ctx.cpcInlineCellPlan.icpDeferredCells, fnm) {
-        Some(dvars) -> {
-            let dk = sortedMapKeys(dvars);
-            hashInt(b, listLen(dk));
-            forEach(dk, v -> hashStr(b, v))
-        },
+        Some(dvars) -> hashStrList(b, sortedMapKeys(dvars)),
         None -> hashInt(b, 0),
     }
 }
@@ -2326,28 +1919,11 @@ pub def computeCguBucketFpScoped(
 
     // External Sidra function ABIs actually referenced by this CGU
     let extFns = listFilter(sortedMapKeys(usedFns), fnm -> !mapContains(localDefined, fnm));
-    hashInt(b, listLen(extFns));
-    forEach(extFns, fnm -> match mapGet(prog.coreFns, fnm) {
-        Some(fd) -> {
-            hashStr(b, fd.fnName);
-            hashScheme(b, fd.fnScm);
-            collectSchemeAdts(fd.fnScm, prog.coreAdtReg, usedAdts);
-            hashInt(b, listLen(fd.fnParams));
-            forEach(fd.fnParams, (p: VarDecl) -> {
-                hashStr(b, p.vname);
-                hashScheme(b, p.vscm);
-                collectSchemeAdts(p.vscm, prog.coreAdtReg, usedAdts)
-            });
-            hashInt(b, listLen(fd.fnFvs));
-            forEach(fd.fnFvs, (v: VarDecl) -> {
-                hashStr(b, v.vname);
-                hashScheme(b, v.vscm);
-                collectSchemeAdts(v.vscm, prog.coreAdtReg, usedAdts)
-            });
-            hashFnCodegenMeta(b, ctx, prog, fnm, fd, false)
-        },
-        None -> (),
-    });
+    hashList(b, extFns, fnm -> forEach(mapGet(prog.coreFns, fnm), (fd: FunDef) -> {
+        hashStr(b, fd.fnName);
+        hashFnSigCollecting(b, fd, prog.coreAdtReg, usedAdts);
+        hashFnCodegenMeta(b, ctx, prog, fnm, fd, false)
+    }));
 
     // Order-independent same-cyclic-SCC edges between local fns and called fns (never hash raw SCC IDs!)
     if (!ctx.cpcIsLayoutOnly) {
@@ -2474,36 +2050,25 @@ def cguRefPayloadSha(fullKey: String, objBase: String): String =
     fastHash128Hex("cgu-ref-v2\t" + fullKey + "\t" + objBase)
 
 pub def tryReadCguRef(refPath: String, expectedFullKey: String, cguDir: String): Option String =
-    match fileSize(refPath) {
-        None -> None,
-        Some(sz) if (sz <= 0 || sz > 4096) -> None,
-        Some(_) -> match readFile(refPath) {
-            Err(_) -> None,
-            Ok(raw) -> match splitCacheHeaderAndBody(raw) {
-                None -> None,
-                Some((hdr, body)) ->
-                    if (strLen(body) != 0) None
-                    else match splitTabFieldsBc(hdr) {
-                        Cons("#cgu-ref-v2", Cons(keyGot, Cons(objBase, Cons(shaGot, Nil))))
-                            if (keyGot == expectedFullKey
-                                && isSafeCguObjBasename(objBase)
-                                && shaGot == cguRefPayloadSha(keyGot, objBase)) -> {
-                            let objPath = shardedCguObjPath(cguDir, objBase);
-                            if (fileExists(objPath)) {
-                                lazyTouchCacheFile(refPath);
-                                lazyTouchCacheFile(objPath);
-                                Some(objPath)
-                            } else None
-                        },
-                        _ -> None,
-                    },
+    readHeaderFieldsFramed(refPath, 4096, (fields, body) ->
+        if (strLen(body) != 0) None
+        else match fields {
+            Cons("#cgu-ref-v2", Cons(keyGot, Cons(objBase, Cons(shaGot, Nil))))
+                if (keyGot == expectedFullKey
+                    && isSafeCguObjBasename(objBase)
+                    && shaGot == cguRefPayloadSha(keyGot, objBase)) -> {
+                let objPath = shardedCguObjPath(cguDir, objBase);
+                if (fileExists(objPath)) {
+                    lazyTouchCacheFile(objPath);
+                    Some(objPath)
+                } else None
             },
-        },
-    }
+            _ -> None,
+        }
+    )
 
 pub def writeCguRef(refPath: String, fullKey: String, objBase: String): Void =
     if (isSafeCguObjBasename(objBase)) {
         let sha = cguRefPayloadSha(fullKey, objBase);
-        let line = "#cgu-ref-v2\t" + fullKey + "\t" + objBase + "\t" + sha + "\n";
-        writeFileAtomicQuiet(refPath, line)
+        writeHeaderFramed(refPath, ["#cgu-ref-v2", fullKey, objBase, sha], "")
     }

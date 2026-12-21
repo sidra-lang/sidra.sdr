@@ -1,19 +1,15 @@
 // Flat cache and deprecated home cache inspection and reclamation (`cache_store.legacy`).
 
-use std.option.{Some, None}
+use std.control.forEach
 use std.path.pathJoin
-use host_ffi.{
-    hostLstatKind, hostSafeDirListNames, hostSafeDirStat, hostSafeDirUnlinkReg, hostSafeDirRmdir
-}
-use cache_store.layout.{
-    isKnownCacheFile, isKnownScriptDsymName, isKnownWatchLiveBinName, isKnownWatchLiveDsymName,
-    isGenDirName, isStrictGenTrashName
-}
+use host_ffi.{hostLstatKind, hostSafeDirStat, hostSafeDirRmdir, hostSafeDirUnlinkReg}
+use cache_store.layout.isKnownCacheFile
 use cache_store.traversal.{
-    samePhysicalDir, withSafeDirRoot, withSafeDirChild, withSafeDirChain, withBuildCacheWriteLock
+    samePhysicalDir, withSafeDirRoot, withSafeDirChild, withSafeDirChain,
+    forEachDirEntry, unlinkStatFileIfReg, withBuildCacheWriteLock
 }
-use cache_store.generations.{readVerifiedGenMeta, cleanShardedCategorySafe, removeVerifiedGenSafe}
-use cache_store.scripts.{removeDsymDirSafe, cleanScriptsSafe, cleanWatchLiveSafe}
+use cache_store.generations.{cleanShardedCategorySafe, cleanVerifiedGenParent}
+use cache_store.scripts.visitScriptsOrWatchLive
 
 // ============================================================================
 // Safe Legacy Flat Cache Traversal & Reclamation (Stepwise O_NOFOLLOW)
@@ -29,33 +25,12 @@ pub def scanOrReclaimLegacyDir(
     bytesOut: Cell Int
 ): Void = {
     withSafeDirChain(rootH, segs, dirH ->
-        match hostSafeDirListNames(dirH) {
-            None -> (),
-            Some(entries) -> {
-                let eCur = cell entries;
-                while (match @eCur { Nil -> false, _ -> true }) {
-                    match @eCur {
-                        Cons(nm, etl) -> {
-                            eCur <- etl;
-                            if (isKnownCacheFile(cat, nm)) {
-                                let (kind, sz0, _) = hostSafeDirStat(dirH, nm);
-                                if (kind == 1) {
-                                    let sz = if (sz0 > 0) sz0 else 0;
-                                    if (!doDelete) {
-                                        filesOut <- @filesOut + 1;
-                                        bytesOut <- @bytesOut + sz
-                                    } else if (hostSafeDirUnlinkReg(dirH, nm)) {
-                                        filesOut <- @filesOut + 1;
-                                        bytesOut <- @bytesOut + sz
-                                    } else ()
-                                }
-                            }
-                        },
-                        Nil -> (),
-                    }
-                }
-            },
-        }
+        forEachDirEntry(dirH, nm ->
+            if (isKnownCacheFile(cat, nm)) {
+                let _ = unlinkStatFileIfReg(dirH, nm, !doDelete, filesOut, bytesOut);
+                ()
+            }
+        )
     );
     if (doDelete && tryRmdir) {
         // Attempt `rmdir` via parent handle (never follows symlinks, fails harmlessly if non-empty).
@@ -67,20 +42,73 @@ pub def scanOrReclaimLegacyDir(
     }
 }
 
+/// Inspect or reclaim allowlisted legacy flat cache categories under `rootH`.
+pub def visitLegacyCats(
+    rootH: Ptr,
+    selCgu: Bool,
+    selProj: Bool,
+    selNative: Bool,
+    doDelete: Bool,
+    rmdirNative: Bool,
+    filesOut: Cell Int,
+    bytesOut: Cell Int
+): Void = {
+    if (selCgu) scanOrReclaimLegacyDir(rootH, ["cgu"], "cgu", doDelete, true, filesOut, bytesOut);
+    if (selProj) {
+        forEach(["sdrbuild", "sdri", "sdrmeta"], cat ->
+            scanOrReclaimLegacyDir(rootH, ["proj", cat], cat, doDelete, true, filesOut, bytesOut)
+        );
+        scanOrReclaimLegacyDir(rootH, ["proj"], "proj", doDelete, true, filesOut, bytesOut)
+    };
+    if (selNative) scanOrReclaimLegacyDir(rootH, ["native"], "native", doDelete, rmdirNative, filesOut, bytesOut)
+}
+
+/// Clean or count verified generations, sharded `native/`, legacy flat subdirs, `stat_v1.idx`,
+/// and `.gc_stamp` under a pinned `build/` directory handle (shared by `cache clean` and deprecated home cleanup).
+pub def cleanBuildCacheTree(
+    buildH: Ptr,
+    selCgu: Bool,
+    selProj: Bool,
+    selNative: Bool,
+    dryRun: Bool,
+    filesOut: Cell Int,
+    bytesOut: Cell Int
+): Void = {
+    let doDelete = !dryRun;
+    if (selCgu || selProj) {
+        withSafeDirChild(buildH, "gen", genParentH ->
+            cleanVerifiedGenParent(genParentH, true, selCgu && selProj, selCgu, selProj, dryRun, None, filesOut, bytesOut)
+        );
+        if (doDelete && selCgu && selProj) {
+            let _ = hostSafeDirRmdir(buildH, "gen");
+            ()
+        }
+    };
+    if (selNative) {
+        withSafeDirChild(buildH, "native", natH ->
+            cleanShardedCategorySafe(natH, "native", dryRun, filesOut, bytesOut)
+        )
+    };
+    visitLegacyCats(buildH, selCgu, selProj, selNative, doDelete, true, filesOut, bytesOut);
+    if (selProj) {
+        let _ = unlinkStatFileIfReg(buildH, "stat_v1.idx", dryRun, filesOut, bytesOut);
+        ()
+    };
+    if (doDelete && selCgu && selProj && selNative) {
+        let (gk, _, _) = hostSafeDirStat(buildH, ".gc_stamp");
+        if (gk == 1) { let _ = hostSafeDirUnlinkReg(buildH, ".gc_stamp"); () }
+    }
+}
+
 def visitLegacyTree(
     rootDir: String,
     doDelete: Bool,
     filesOut: Cell Int,
     bytesOut: Cell Int
 ): Void =
-    withSafeDirRoot(rootDir, rootH -> {
-        scanOrReclaimLegacyDir(rootH, ["cgu"], "cgu", doDelete, true, filesOut, bytesOut);
-        scanOrReclaimLegacyDir(rootH, ["proj", "sdrbuild"], "sdrbuild", doDelete, true, filesOut, bytesOut);
-        scanOrReclaimLegacyDir(rootH, ["proj", "sdri"], "sdri", doDelete, true, filesOut, bytesOut);
-        scanOrReclaimLegacyDir(rootH, ["proj", "sdrmeta"], "sdrmeta", doDelete, true, filesOut, bytesOut);
-        scanOrReclaimLegacyDir(rootH, ["proj"], "proj", doDelete, true, filesOut, bytesOut);
-        scanOrReclaimLegacyDir(rootH, ["native"], "native", doDelete, false, filesOut, bytesOut)
-    })
+    withSafeDirRoot(rootDir, rootH ->
+        visitLegacyCats(rootH, true, true, true, doDelete, false, filesOut, bytesOut)
+    )
 
 pub def scanLegacyFlatStats(globalCacheDir: String, buildCacheDir: String, includeGlobal: Bool): (Int, Int) = {
     let files = cell 0;
@@ -116,138 +144,22 @@ pub def scanOrReclaimDeprecatedHomeCache(
 ): Void = {
     let processLegacyBuild = () ->
         withSafeDirRoot(legacyCacheDir, legH -> {
-            withSafeDirChild(legH, "build", buildH -> {
-                withSafeDirChild(buildH, "gen", genParentH ->
-                    match hostSafeDirListNames(genParentH) {
-                        None -> (),
-                        Some(entries) -> {
-                            let cur = cell entries;
-                            while (match @cur { Nil -> false, _ -> true }) {
-                                match @cur {
-                                    Cons(nm, tl) -> {
-                                        cur <- tl;
-                                        if (isGenDirName(nm)) {
-                                            let verified = cell false;
-                                            withSafeDirChild(genParentH, nm, gh ->
-                                                match readVerifiedGenMeta(gh, nm) {
-                                                    Some(_) -> verified <- true,
-                                                    None -> (),
-                                                }
-                                            );
-                                            if (@verified) {
-                                                removeVerifiedGenSafe(genParentH, nm, true, true, !doDelete, filesOut, bytesOut)
-                                            }
-                                        } else if (isStrictGenTrashName(nm)) {
-                                            let expectedGid = strSlice(nm, 11, 29);
-                                            let verified = cell false;
-                                            withSafeDirChild(genParentH, nm, th ->
-                                                match readVerifiedGenMeta(th, expectedGid) {
-                                                    Some(_) -> verified <- true,
-                                                    None -> (),
-                                                }
-                                            );
-                                            if (@verified) {
-                                                removeVerifiedGenSafe(genParentH, nm, true, true, !doDelete, filesOut, bytesOut)
-                                            }
-                                        }
-                                    },
-                                    Nil -> (),
-                                }
-                            }
-                        },
-                    }
-                );
-                if (doDelete) { let _ = hostSafeDirRmdir(buildH, "gen"); () };
-                withSafeDirChild(buildH, "native", natH ->
-                    cleanShardedCategorySafe(natH, "native", !doDelete, filesOut, bytesOut)
-                );
-                scanOrReclaimLegacyDir(buildH, ["native"], "native", doDelete, true, filesOut, bytesOut);
-                scanOrReclaimLegacyDir(buildH, ["cgu"], "cgu", doDelete, true, filesOut, bytesOut);
-                scanOrReclaimLegacyDir(buildH, ["proj", "sdrbuild"], "sdrbuild", doDelete, true, filesOut, bytesOut);
-                scanOrReclaimLegacyDir(buildH, ["proj", "sdri"], "sdri", doDelete, true, filesOut, bytesOut);
-                scanOrReclaimLegacyDir(buildH, ["proj", "sdrmeta"], "sdrmeta", doDelete, true, filesOut, bytesOut);
-                scanOrReclaimLegacyDir(buildH, ["proj"], "proj", doDelete, true, filesOut, bytesOut);
-                let (sk, ssz, _) = hostSafeDirStat(buildH, "stat_v1.idx");
-                if (sk == 1) {
-                    let sz = if (ssz > 0) ssz else 0;
-                    if (!doDelete) {
-                        filesOut <- @filesOut + 1;
-                        bytesOut <- @bytesOut + sz
-                    } else if (hostSafeDirUnlinkReg(buildH, "stat_v1.idx")) {
-                        filesOut <- @filesOut + 1;
-                        bytesOut <- @bytesOut + sz
-                    } else ()
-                };
-                if (doDelete) {
-                    let (gk, _, _) = hostSafeDirStat(buildH, ".gc_stamp");
-                    if (gk == 1) { let _ = hostSafeDirUnlinkReg(buildH, ".gc_stamp"); () }
-                }
-            });
+            withSafeDirChild(legH, "build", buildH ->
+                cleanBuildCacheTree(buildH, true, true, true, !doDelete, filesOut, bytesOut)
+            );
             if (doDelete) { let _ = hostSafeDirRmdir(legH, "build"); () }
         });
 
     let legacyBuildDir = pathJoin(legacyCacheDir, "build");
     let skipLegacyBuild = samePhysicalDir(activeBuildCacheDir, legacyBuildDir);
     if (hostLstatKind(legacyCacheDir) == 2) {
-        if (!skipLegacyBuild && doDelete && hostLstatKind(legacyBuildDir) == 2) {
-            let _ = withBuildCacheWriteLock(legacyBuildDir, processLegacyBuild);
-            ()
-        } else if (!skipLegacyBuild && hostLstatKind(legacyBuildDir) == 2) {
-            processLegacyBuild()
+        if (!skipLegacyBuild && hostLstatKind(legacyBuildDir) == 2) {
+            if (doDelete) {
+                let _ = withBuildCacheWriteLock(legacyBuildDir, processLegacyBuild);
+                ()
+            } else processLegacyBuild()
         };
-        if (doDelete) {
-            cleanScriptsSafe(legacyCacheDir, filesOut, bytesOut);
-            cleanWatchLiveSafe(legacyCacheDir, filesOut, bytesOut)
-        } else {
-            withSafeDirRoot(legacyCacheDir, legH -> {
-                withSafeDirChild(legH, "scripts", scriptsH ->
-                    match hostSafeDirListNames(scriptsH) {
-                        None -> (),
-                        Some(entries) -> {
-                            let cur = cell entries;
-                            while (match @cur { Nil -> false, _ -> true }) {
-                                match @cur {
-                                    Cons(nm, tl) -> {
-                                        cur <- tl;
-                                        let (kind, sz0, _) = hostSafeDirStat(scriptsH, nm);
-                                        if (kind == 1 && isKnownCacheFile("scripts", nm)) {
-                                            filesOut <- @filesOut + 1;
-                                            if (sz0 > 0) bytesOut <- @bytesOut + sz0
-                                        } else if (kind == 2 && isKnownScriptDsymName(nm)) {
-                                            removeDsymDirSafe(scriptsH, nm, true, filesOut, bytesOut)
-                                        }
-                                    },
-                                    Nil -> (),
-                                }
-                            }
-                        },
-                    }
-                );
-                withSafeDirChild(legH, "watch-live", wlH ->
-                    match hostSafeDirListNames(wlH) {
-                        None -> (),
-                        Some(entries) -> {
-                            let cur = cell entries;
-                            while (match @cur { Nil -> false, _ -> true }) {
-                                match @cur {
-                                    Cons(nm, tl) -> {
-                                        cur <- tl;
-                                        let (kind, sz0, _) = hostSafeDirStat(wlH, nm);
-                                        if (kind == 1 && isKnownWatchLiveBinName(nm)) {
-                                            filesOut <- @filesOut + 1;
-                                            if (sz0 > 0) bytesOut <- @bytesOut + sz0
-                                        } else if (kind == 2 && isKnownWatchLiveDsymName(nm)) {
-                                            removeDsymDirSafe(wlH, nm, true, filesOut, bytesOut)
-                                        }
-                                    },
-                                    Nil -> (),
-                                }
-                            }
-                        },
-                    }
-                )
-            })
-        };
+        visitScriptsOrWatchLive(legacyCacheDir, doDelete, filesOut, bytesOut);
         visitLegacyTree(legacyCacheDir, doDelete, filesOut, bytesOut)
     }
 }

@@ -1,20 +1,24 @@
 // Generation verification, reclamation and sharded file scans (`cache_store.generations`).
 
+use std.control.forEach
 use std.option.{Option, Some, None}
+use std.list.listAppend
 use std.vec.{Vec, vecNew, vecLen, vecPush, vecGetOr, vecSet}
 use std.str.{intToStr, strIndexOfByte, strSplitChar}
 use std.path.pathJoin
 use sys.fs.fileExists
 use sys.time.nowMs
 use host_ffi.{
-    hostGetPid, hostSafeDirListNames, hostSafeDirStat, hostSafeDirUnlinkReg, hostSafeDirRmdir,
-    hostSafeDirRenameChild, hostSafeDirReadSmall
+    hostGetPid, hostSafeDirStat, hostSafeDirRmdir, hostSafeDirRenameChild, hostSafeDirReadSmall
 }
 use cache_store.layout.{
-    kStaleTmpAgeMs, isStrictCategoryTmpFile, isKnownCacheFile, isTwoHexShardName, isGenDirName,
+    kStaleTmpAgeMs, isStrictCategoryTmpFile, isKnownCacheFile, isGenDirName,
     isStrictGenTrashName, compilerFingerprintForExe
 }
-use cache_store.traversal.{isPathUnderDir, withSafeDirChild, withSafeDirChain, CacheFileEntry}
+use cache_store.traversal.{
+    isPathUnderDir, withSafeDirChild, withSafeDirChain, forEachDirEntry, forEachShardedEntry,
+    countOrUnlinkReg, unlinkStatFileIfReg, CacheFileEntry
+}
 
 // ============================================================================
 // Generation Inspection & Safe Ownership Verification (Tier 1)
@@ -36,39 +40,30 @@ pub data GenInfo {
     giIsInstalled: Bool,
 }
 
-def parseGenMetaText(raw: String, expectedGenId: String): Option GenMeta = {
-    let lines = strSplitChar(raw, '\n');
-    match lines {
+def parseGenMetaText(raw: String, expectedGenId: String): Option GenMeta =
+    match strSplitChar(raw, '\n') {
         Cons("#sidra-gen-v1", rest) -> {
             let gid = cell "";
             let exeP = cell "";
             let fp = cell "";
-            let cur = cell rest;
-            while (match @cur { Nil -> false, _ -> true }) {
-                match @cur {
-                    Cons(ln, tl) -> {
-                        cur <- tl;
-                        match strIndexOfByte(ln, 9, 0) {
-                            Some(tab) if (tab > 0 && tab + 1 <= strLen(ln)) -> {
-                                let k = strSlice(ln, 0, tab);
-                                let v = strSlice(ln, tab + 1, strLen(ln));
-                                if (k == "gen") gid <- v
-                                else if (k == "exe") exeP <- v
-                                else if (k == "fp") fp <- v
-                            },
-                            _ -> (),
-                        }
+            forEach(rest, ln ->
+                match strIndexOfByte(ln, 9, 0) {
+                    Some(tab) if (tab > 0 && tab + 1 <= strLen(ln)) -> {
+                        let k = strSlice(ln, 0, tab);
+                        let v = strSlice(ln, tab + 1, strLen(ln));
+                        if (k == "gen") gid <- v
+                        else if (k == "exe") exeP <- v
+                        else if (k == "fp") fp <- v
                     },
-                    Nil -> (),
+                    _ -> (),
                 }
-            };
+            );
             if (@gid == expectedGenId && strLen(@fp) > 0) {
                 Some(GenMeta { gmGenId: @gid, gmExePath: @exeP, gmCompilerFp: @fp })
             } else None
         },
         _ -> None,
     }
-}
 
 /// Read and strictly verify `.meta` inside a pinned generation directory handle (`O_NOFOLLOW` + `S_ISREG`).
 pub def readVerifiedGenMeta(genH: Ptr, expectedGenId: String): Option GenMeta =
@@ -87,53 +82,41 @@ pub def listVerifiedGenerations(
     let out: Vec GenInfo = vecNew();
     let binDir = pathJoin(sidraHome, "bin");
     withSafeDirChild(buildRootH, "gen", genParentH ->
-        match hostSafeDirListNames(genParentH) {
-            None -> (),
-            Some(entries) -> {
-                let rem = cell entries;
-                while (match @rem { Nil -> false, _ -> true }) {
-                    match @rem {
-                        Cons(nm, tl) -> {
-                            rem <- tl;
-                            if (isGenDirName(nm)) {
-                                withSafeDirChild(genParentH, nm, genH ->
-                                    match readVerifiedGenMeta(genH, nm) {
-                                        None -> (),
-                                        Some(meta) -> {
-                                            let (hbKind, _, hbMt0) = hostSafeDirStat(genH, ".heartbeat");
-                                            let hbMs =
-                                                if (hbKind == 1 && hbMt0 > 0) hbMt0
-                                                else {
-                                                    let (_, _, mkMt) = hostSafeDirStat(genH, ".meta");
-                                                    mkMt
-                                                };
-                                            let isCur = nm == currentGenId;
-                                            let live =
-                                                if (isCur) true
-                                                else if (strLen(meta.gmExePath) == 0) false
-                                                else if (!fileExists(meta.gmExePath)) false
-                                                else compilerFingerprintForExe(meta.gmExePath) == meta.gmCompilerFp;
-                                            let installed =
-                                                live && strLen(meta.gmExePath) > 0 && isPathUnderDir(meta.gmExePath, binDir);
-                                            vecPush(out, GenInfo {
-                                                giId: nm,
-                                                giExePath: meta.gmExePath,
-                                                giCompilerFp: meta.gmCompilerFp,
-                                                giHeartbeatMs: hbMs,
-                                                giIsCurrent: isCur,
-                                                giIsLive: live,
-                                                giIsInstalled: installed,
-                                            })
-                                        },
-                                    }
-                                )
-                            }
+        forEachDirEntry(genParentH, nm ->
+            if (isGenDirName(nm)) {
+                withSafeDirChild(genParentH, nm, genH ->
+                    match readVerifiedGenMeta(genH, nm) {
+                        None -> (),
+                        Some(meta) -> {
+                            let (hbKind, _, hbMt0) = hostSafeDirStat(genH, ".heartbeat");
+                            let hbMs =
+                                if (hbKind == 1 && hbMt0 > 0) hbMt0
+                                else {
+                                    let (_, _, mkMt) = hostSafeDirStat(genH, ".meta");
+                                    mkMt
+                                };
+                            let isCur = nm == currentGenId;
+                            let live =
+                                if (isCur) true
+                                else if (strLen(meta.gmExePath) == 0) false
+                                else if (!fileExists(meta.gmExePath)) false
+                                else compilerFingerprintForExe(meta.gmExePath) == meta.gmCompilerFp;
+                            let installed =
+                                live && strLen(meta.gmExePath) > 0 && isPathUnderDir(meta.gmExePath, binDir);
+                            vecPush(out, GenInfo {
+                                giId: nm,
+                                giExePath: meta.gmExePath,
+                                giCompilerFp: meta.gmCompilerFp,
+                                giHeartbeatMs: hbMs,
+                                giIsCurrent: isCur,
+                                giIsLive: live,
+                                giIsInstalled: installed,
+                            })
                         },
-                        Nil -> (),
                     }
-                }
-            },
-        }
+                )
+            }
+        )
     );
     out
 }
@@ -172,58 +155,12 @@ pub def cleanShardedCategorySafe(
     filesOut: Cell Int,
     bytesOut: Cell Int
 ): Void =
-    match hostSafeDirListNames(catH) {
-        None -> (),
-        Some(entries) -> {
-            let sCur = cell entries;
-            while (match @sCur { Nil -> false, _ -> true }) {
-                match @sCur {
-                    Cons(sh, stl) -> {
-                        sCur <- stl;
-                        if (isTwoHexShardName(sh)) {
-                            let kept = cell 0;
-                            withSafeDirChild(catH, sh, shH ->
-                                match hostSafeDirListNames(shH) {
-                                    None -> kept <- 1,
-                                    Some(files) -> {
-                                        let fCur = cell files;
-                                        while (match @fCur { Nil -> false, _ -> true }) {
-                                            match @fCur {
-                                                Cons(nm, ftl) -> {
-                                                    fCur <- ftl;
-                                                    let (kind, sz0, _) = hostSafeDirStat(shH, nm);
-                                                    if (kind == 1 && isKnownCacheFile(cat, nm)) {
-                                                        let sz = if (sz0 > 0) sz0 else 0;
-                                                        if (dryRun) {
-                                                            filesOut <- @filesOut + 1;
-                                                            bytesOut <- @bytesOut + sz
-                                                        } else if (hostSafeDirUnlinkReg(shH, nm)) {
-                                                            filesOut <- @filesOut + 1;
-                                                            bytesOut <- @bytesOut + sz
-                                                        } else {
-                                                            kept <- @kept + 1
-                                                        }
-                                                    } else {
-                                                        kept <- @kept + 1
-                                                    }
-                                                },
-                                                Nil -> (),
-                                            }
-                                        }
-                                    },
-                                }
-                            );
-                            if (!dryRun && @kept == 0) {
-                                let _ = hostSafeDirRmdir(catH, sh);
-                                ()
-                            }
-                        }
-                    },
-                    Nil -> (),
-                }
-            }
-        },
-    }
+    forEachShardedEntry(catH, !dryRun, (shH, _, nm) -> {
+        let (kind, sz0, _) = hostSafeDirStat(shH, nm);
+        if (kind == 1 && isKnownCacheFile(cat, nm)) {
+            !countOrUnlinkReg(shH, nm, sz0, dryRun, filesOut, bytesOut)
+        } else true
+    })
 
 /// Safely remove Sidra-owned contents of a verified generation directory (or quarantined `.sdr_trash_g_*` dir)
 /// via `O_NOFOLLOW` handles, without ever following symlinks or deleting unknown user files.
@@ -243,43 +180,17 @@ pub def removeVerifiedGenSafe(
         };
         if (selProj) {
             withSafeDirChild(genH, "proj", projH -> {
-                withSafeDirChild(projH, "deps", h -> cleanShardedCategorySafe(h, "deps", dryRun, filesOut, bytesOut));
-                withSafeDirChild(projH, "sdrbuild", h -> cleanShardedCategorySafe(h, "sdrbuild", dryRun, filesOut, bytesOut));
-                withSafeDirChild(projH, "sdri", h -> cleanShardedCategorySafe(h, "sdri", dryRun, filesOut, bytesOut));
-                withSafeDirChild(projH, "sdrmeta", h -> cleanShardedCategorySafe(h, "sdrmeta", dryRun, filesOut, bytesOut));
-                if (!dryRun) {
-                    let _ = hostSafeDirRmdir(projH, "deps");
-                    let _ = hostSafeDirRmdir(projH, "sdrbuild");
-                    let _ = hostSafeDirRmdir(projH, "sdri");
-                    let _ = hostSafeDirRmdir(projH, "sdrmeta");
-                    ()
-                }
+                forEach(["deps", "sdrbuild", "sdri", "sdrmeta"], cat -> {
+                    withSafeDirChild(projH, cat, h -> cleanShardedCategorySafe(h, cat, dryRun, filesOut, bytesOut));
+                    if (!dryRun) { let _ = hostSafeDirRmdir(projH, cat); () }
+                })
             });
             if (!dryRun) { let _ = hostSafeDirRmdir(genH, "proj"); () }
         };
         if (selCgu && selProj) {
-            let (hk, hsz, _) = hostSafeDirStat(genH, ".heartbeat");
-            if (hk == 1) {
-                let sz = if (hsz > 0) hsz else 0;
-                if (dryRun) {
-                    filesOut <- @filesOut + 1;
-                    bytesOut <- @bytesOut + sz
-                } else if (hostSafeDirUnlinkReg(genH, ".heartbeat")) {
-                    filesOut <- @filesOut + 1;
-                    bytesOut <- @bytesOut + sz
-                } else ()
-            };
-            let (mk, msz, _) = hostSafeDirStat(genH, ".meta");
-            if (mk == 1) {
-                let sz = if (msz > 0) msz else 0;
-                if (dryRun) {
-                    filesOut <- @filesOut + 1;
-                    bytesOut <- @bytesOut + sz
-                } else if (hostSafeDirUnlinkReg(genH, ".meta")) {
-                    filesOut <- @filesOut + 1;
-                    bytesOut <- @bytesOut + sz
-                } else ()
-            }
+            let _ = unlinkStatFileIfReg(genH, ".heartbeat", dryRun, filesOut, bytesOut);
+            let _ = unlinkStatFileIfReg(genH, ".meta", dryRun, filesOut, bytesOut);
+            ()
         }
     });
     if (!dryRun && selCgu && selProj) {
@@ -303,6 +214,44 @@ pub def pruneVerifiedGenAtomic(
     } else false
 }
 
+def hasVerifiedGenMeta(genParentH: Ptr, dirName: String, expectedGid: String): Bool = {
+    let verified = cell false;
+    withSafeDirChild(genParentH, dirName, gh ->
+        match readVerifiedGenMeta(gh, expectedGid) {
+            Some(_) -> verified <- true,
+            None -> (),
+        }
+    );
+    @verified
+}
+
+/// Clean or count verified Sidra-owned generation dirs (`g_*`) and/or quarantined trash dirs
+/// (`.sdr_trash_g_*`) inside a pinned `gen/` directory handle.
+pub def cleanVerifiedGenParent(
+    genParentH: Ptr,
+    includeLive: Bool,
+    includeTrash: Bool,
+    selCgu: Bool,
+    selProj: Bool,
+    dryRun: Bool,
+    gensOut: Option (Cell Int),
+    filesOut: Cell Int,
+    bytesOut: Cell Int
+): Void =
+    forEachDirEntry(genParentH, nm -> {
+        let matchOpt =
+            if (includeLive && isGenDirName(nm)) Some((nm, selCgu, selProj))
+            else if (includeTrash && isStrictGenTrashName(nm)) Some((strSlice(nm, 11, 29), true, true))
+            else None;
+        match matchOpt {
+            Some((expectedGid, rmCgu, rmProj)) if (hasVerifiedGenMeta(genParentH, nm, expectedGid)) -> {
+                forEach(gensOut, c -> c <- @c + 1);
+                removeVerifiedGenSafe(genParentH, nm, rmCgu, rmProj, dryRun, filesOut, bytesOut)
+            },
+            _ -> (),
+        }
+    })
+
 /// Reclaim ONLY verified leftover Sidra trash dirs (`.sdr_trash_g_<16hex>_<pid>_<ts>` containing
 /// a valid `#sidra-gen-v1` `.meta` matching that `g_<16hex>`). Never touches arbitrary `.trash_*` dirs.
 pub def reclaimVerifiedTrashDirs(
@@ -313,34 +262,7 @@ pub def reclaimVerifiedTrashDirs(
     bytesOut: Cell Int
 ): Void =
     withSafeDirChild(buildRootH, "gen", genParentH ->
-        match hostSafeDirListNames(genParentH) {
-            None -> (),
-            Some(entries) -> {
-                let cur = cell entries;
-                while (match @cur { Nil -> false, _ -> true }) {
-                    match @cur {
-                        Cons(nm, tl) -> {
-                            cur <- tl;
-                            if (isStrictGenTrashName(nm)) {
-                                let expectedGid = strSlice(nm, 11, 29);
-                                let verified = cell false;
-                                withSafeDirChild(genParentH, nm, th ->
-                                    match readVerifiedGenMeta(th, expectedGid) {
-                                        Some(_) -> verified <- true,
-                                        None -> (),
-                                    }
-                                );
-                                if (@verified) {
-                                    gensOut <- @gensOut + 1;
-                                    removeVerifiedGenSafe(genParentH, nm, true, true, dryRun, filesOut, bytesOut)
-                                }
-                            }
-                        },
-                        Nil -> (),
-                    }
-                }
-            },
-        }
+        cleanVerifiedGenParent(genParentH, false, true, true, true, dryRun, Some(gensOut), filesOut, bytesOut)
     )
 
 // ============================================================================
@@ -360,86 +282,37 @@ pub def scanShardedDirTier2(
     survivingBytesOut: Cell Int
 ): Void =
     withSafeDirChain(buildRootH, relSegs, catH ->
-        match hostSafeDirListNames(catH) {
-            None -> (),
-            Some(shards) -> {
-                let sCur = cell shards;
-                while (match @sCur { Nil -> false, _ -> true }) {
-                    match @sCur {
-                        Cons(sh, stl) -> {
-                            sCur <- stl;
-                            if (isTwoHexShardName(sh)) {
-                                let keptInShard = cell 0;
-                                withSafeDirChild(catH, sh, shH ->
-                                    match hostSafeDirListNames(shH) {
-                                        None -> keptInShard <- 1,
-                                        Some(entries) -> {
-                                            let eCur = cell entries;
-                                            while (match @eCur { Nil -> false, _ -> true }) {
-                                                match @eCur {
-                                                    Cons(nm, etl) -> {
-                                                        eCur <- etl;
-                                                        let (kind, sz0, mt) = hostSafeDirStat(shH, nm);
-                                                        if (kind == 1 && isKnownCacheFile(cat, nm)) {
-                                                            let sz = if (sz0 > 0) sz0 else 0;
-                                                            let age = if (mt > 0) now - mt else 0;
-                                                            let isTmp = isStrictCategoryTmpFile(cat, nm);
-                                                            let isStaleTmp = isTmp && mt > 0 && age >= kStaleTmpAgeMs;
-                                                            let isExpired =
-                                                                isStaleTmp
-                                                                || (ttlMs == 0 && !isTmp)
-                                                                || (ttlMs > 0 && !isTmp && mt > 0 && age >= ttlMs);
-                                                            if (isExpired) {
-                                                                if (dryRun) {
-                                                                    expiredFilesOut <- @expiredFilesOut + 1;
-                                                                    expiredBytesOut <- @expiredBytesOut + sz
-                                                                } else if (hostSafeDirUnlinkReg(shH, nm)) {
-                                                                    expiredFilesOut <- @expiredFilesOut + 1;
-                                                                    expiredBytesOut <- @expiredBytesOut + sz
-                                                                } else {
-                                                                    keptInShard <- @keptInShard + 1;
-                                                                    survivingBytesOut <- @survivingBytesOut + sz
-                                                                }
-                                                            } else {
-                                                                keptInShard <- @keptInShard + 1;
-                                                                survivingBytesOut <- @survivingBytesOut + sz;
-                                                                if (!isTmp) {
-                                                                    vecPush(survivors, CacheFileEntry {
-                                                                        cfeSegs: appendSeg(relSegs, sh),
-                                                                        cfeFileName: nm,
-                                                                        cfeSize: sz,
-                                                                        cfeMtimeMs: if (mt > 0) mt else now,
-                                                                    })
-                                                                }
-                                                            }
-                                                        } else {
-                                                            // Preserve unknown files, symlinks, FIFOs, and nested dirs
-                                                            keptInShard <- @keptInShard + 1
-                                                        }
-                                                    },
-                                                    Nil -> (),
-                                                }
-                                            }
-                                        },
-                                    }
-                                );
-                                if (!dryRun && @keptInShard == 0) {
-                                    let _ = hostSafeDirRmdir(catH, sh);
-                                    ()
-                                }
-                            }
-                        },
-                        Nil -> (),
-                    }
+        forEachShardedEntry(catH, !dryRun, (shH, sh, nm) -> {
+            let (kind, sz0, mt) = hostSafeDirStat(shH, nm);
+            if (kind == 1 && isKnownCacheFile(cat, nm)) {
+                let sz = if (sz0 > 0) sz0 else 0;
+                let age = if (mt > 0) now - mt else 0;
+                let isTmp = isStrictCategoryTmpFile(cat, nm);
+                let isStaleTmp = isTmp && mt > 0 && age >= kStaleTmpAgeMs;
+                let isExpired =
+                    isStaleTmp
+                    || (ttlMs == 0 && !isTmp)
+                    || (ttlMs > 0 && !isTmp && mt > 0 && age >= ttlMs);
+                if (isExpired && countOrUnlinkReg(shH, nm, sz, dryRun, expiredFilesOut, expiredBytesOut)) {
+                    false
+                } else {
+                    survivingBytesOut <- @survivingBytesOut + sz;
+                    if (!isTmp) {
+                        vecPush(survivors, CacheFileEntry {
+                            cfeSegs: listAppend(relSegs, [sh]),
+                            cfeFileName: nm,
+                            cfeSize: sz,
+                            cfeMtimeMs: if (mt > 0) mt else now,
+                        })
+                    };
+                    true
                 }
-            },
-        }
+            } else {
+                // Preserve unknown files, symlinks, FIFOs, and nested dirs
+                true
+            }
+        })
     )
-
-def appendSeg(xs: List String, last: String): List String = match xs {
-    Nil -> [last],
-    Cons(h, t) -> Cons(h, appendSeg(t, last)),
-}
 
 pub def scanGenerationTier2(
     buildRootH: Ptr,
@@ -453,8 +326,7 @@ pub def scanGenerationTier2(
     survivingBytesOut: Cell Int
 ): Void = {
     scanShardedDirTier2(buildRootH, ["gen", genId, "cgu"], "cgu", now, ttlMs, dryRun, expiredFilesOut, expiredBytesOut, survivors, survivingBytesOut);
-    scanShardedDirTier2(buildRootH, ["gen", genId, "proj", "deps"], "deps", now, ttlMs, dryRun, expiredFilesOut, expiredBytesOut, survivors, survivingBytesOut);
-    scanShardedDirTier2(buildRootH, ["gen", genId, "proj", "sdrbuild"], "sdrbuild", now, ttlMs, dryRun, expiredFilesOut, expiredBytesOut, survivors, survivingBytesOut);
-    scanShardedDirTier2(buildRootH, ["gen", genId, "proj", "sdri"], "sdri", now, ttlMs, dryRun, expiredFilesOut, expiredBytesOut, survivors, survivingBytesOut);
-    scanShardedDirTier2(buildRootH, ["gen", genId, "proj", "sdrmeta"], "sdrmeta", now, ttlMs, dryRun, expiredFilesOut, expiredBytesOut, survivors, survivingBytesOut)
+    forEach(["deps", "sdrbuild", "sdri", "sdrmeta"], cat ->
+        scanShardedDirTier2(buildRootH, ["gen", genId, "proj", cat], cat, now, ttlMs, dryRun, expiredFilesOut, expiredBytesOut, survivors, survivingBytesOut)
+    )
 }
