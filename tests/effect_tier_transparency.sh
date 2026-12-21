@@ -795,5 +795,78 @@ def main(): Int = 0
         assert not any("/* " in h.get("label", "") for h in inlays), inlays
     ok("p1_4_many_arm_single_op_linear_summary")
 
+    # 4f. R3 P1-1: Incremental `--dev` dirty-module edits must enforce denied lints while preserving `dev_fast_hit=1` on valid edits
+    for lint_kind, clean_body, dirty_body in [
+        ("unused-result", "let _ = test(n); n", "let v = test(n); n"),
+        ("deprecated", "let v = cell n; @v", "let v = cellNew(n); cellGet(v)"),
+        ("effect-l3", "n", "let xs: List Int = reify { [1, 2]? }; match xs { Cons(x, _) -> x, Nil -> n }"),
+    ]:
+        for jobs in ["1", "4"]:
+            ddir = root / f"r3_dev_{lint_kind}_{jobs}"
+            (ddir / "src").mkdir(parents=True)
+            (ddir / "sidra.toml").write_text('name = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
+            (ddir / "src" / "main.sdr").write_text("use sub.work\ndef main(): Int = work(1)\n", encoding="utf-8")
+            sub_f = ddir / "src" / "sub.sdr"
+            dev_env = {**base_env, "SIDRA_JOBS": jobs, "SIDRA_CACHE_STATS": "1", "SIDRA_CACHE_DIR": str(ddir / "cache")}
+            sub_f.write_text(f"def test(n: Int): Result Int String = Ok(n)\npub def work(n: Int): Int = {{ {clean_body} }}\n", encoding="utf-8")
+            r0 = run_cmd(["build", "--dev", f"-D{lint_kind}", "-o", str(ddir / "out")], ddir, dev_env)
+            assert r0.returncode == 0, f"{lint_kind}/{jobs} cold failed: {r0.stderr}"
+            sub_f.write_text(f"def test(n: Int): Result Int String = Ok(n)\npub def work(n: Int): Int = {{ {clean_body} + 1 }}\n", encoding="utf-8")
+            r_valid = run_cmd(["build", "--dev", f"-D{lint_kind}", "-o", str(ddir / "out")], ddir, dev_env)
+            assert r_valid.returncode == 0 and "dev_fast_hit=1" in r_valid.stderr, f"{lint_kind}/{jobs} valid tweak lost dev_fast_hit: {r_valid.stderr}"
+            sub_f.write_text(f"def test(n: Int): Result Int String = Ok(n)\npub def work(n: Int): Int = {{ {dirty_body} }}\n", encoding="utf-8")
+            r_dirty = run_cmd(["build", "--dev", f"-D{lint_kind}", "-o", str(ddir / "out")], ddir, dev_env)
+            assert r_dirty.returncode == 1 and f"error[{lint_kind}]" in r_dirty.stderr, f"{lint_kind}/{jobs} dirty missed deny: {r_dirty.returncode} {r_dirty.stderr}"
+            r_rep = run_cmd(["build", "--dev", f"-D{lint_kind}", "-o", str(ddir / "out")], ddir, dev_env)
+            assert r_rep.returncode == 1 and f"error[{lint_kind}]" in r_rep.stderr, f"{lint_kind}/{jobs} repeat missed deny: {r_rep.returncode} {r_rep.stderr}"
+    ok("r3_p1_1_dev_dirty_module_deny_enforcement")
+
+    # 4g. R3 P1-2: Parameterized `Reify` instances distinguish full type arguments independent of declaration order
+    inst_a = (
+        "instance Reflect (Output Int) Void (Yield Int) {\n"
+        "    def reflect(w) = ()\n"
+        "}\n"
+        "instance Reify (Output Int) Void (Yield Int) {\n"
+        "    def reify(body) = { let xs = collectYield(body); Output(match xs { Cons(n, _) -> n, Nil -> 0 }) }\n"
+        "}\n"
+    )
+    inst_b = (
+        "instance Reflect (Output String) Void End {\n"
+        "    def reflect(w) = ()\n"
+        "}\n"
+        "instance Reify (Output String) Void End {\n"
+        "    def reify(body) = match body() { () -> Output(\"ok\"), effect End.stop(e) -> Output(e) }\n"
+        "}\n"
+    )
+    inst_hdr = (
+        "use std.eff.{Reify, Reflect, Yield, collectYield}\n"
+        "data Output t (t)\n"
+        "effect End { def stop(s: String): Never }\n"
+    )
+    for ord_name, insts in [("ab", inst_a + inst_b), ("ba", inst_b + inst_a)]:
+        for kind, body, exp_ok, exp_tier in [
+            ("y", "def test(): Output Int = reify { Yield.yield(2) }\ndef main(): Int = match test() { Output(n) -> n }\n", False, "L3-Fiber"),
+            ("f", "def test(): Output String = reify { End.stop(\"err\"); () }\ndef main(): Int = match test() { Output(s) -> strLen(s) }\n", True, "L2-Abort"),
+        ]:
+            case_dir = root / f"r3_inst_{ord_name}{kind}"
+            (case_dir / "src").mkdir(parents=True)
+            (case_dir / "sidra.toml").write_text(f'name = "r3_{ord_name}{kind}"\nversion = "0.1.0"\n', encoding="utf-8")
+            src = inst_hdr + insts + body
+            sf = case_dir / "src" / "main.sdr"
+            sf.write_text(src, encoding="utf-8")
+            rc = run_cmd(["check", "--json", "--no-cache", "-Deffect-l3", str(sf)], case_dir, base_env)
+            jc = json.loads(rc.stdout.strip())
+            assert jc["ok"] is exp_ok and (rc.returncode == (0 if exp_ok else 1)), f"{ord_name}{kind}: {jc}"
+            with LspClient(str(case_dir)) as client:
+                uri = sf.as_uri()
+                client.request("initialize", {"rootUri": case_dir.as_uri(), "capabilities": {}})
+                client.notify_raw("initialized", {})
+                client.notify_raw("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "sidra", "version": 1, "text": src}})
+                client.sync()
+                ln, col = find_pos(src, "reify {")
+                hv = client.request("textDocument/hover", {"textDocument": {"uri": uri}, "position": {"line": ln, "character": col + 2}})["result"]["contents"]["value"]
+                assert exp_tier in hv, f"{ord_name}{kind} expected {exp_tier} in hover: {hv}"
+    ok("r3_p1_2_reify_full_type_arg_matching_order_independent")
+
 print(f"PASS [effect_tier_transparency]: all {checks} checks passed!")
 PYEOF
