@@ -942,4 +942,81 @@ EOF
 EXPECTED_T12="12,16,52,56|12,1,2,0|1,5|7,0|TF|12,16,52,56|12,16,52,56|12,16,52,56|21,25,61,65|12,92,91|12,92,91|12,92,91|1,1,1,1|1,1,1,1|1,1,1,1|1,1,1,1|TTF|TTF|TTF|TTF|TFF|TFF|1,2,0|1,2,0|0,2,1|12,82,81|19|42"
 run_all_modes "t12_multishot_collections" "$TMP_DIR/t12_multishot_collections.sdr" "$EXPECTED_T12"
 
+# 13. Constant-stack O(1) deep traversals for tryFoldl/tryForEach/tryMap and non-nullary Acc foldl
+# (3,000 items across all 7 modes incl. eval + 100,000 items on Native --dev and -O2)
+cat > "$TMP_DIR/t13_deep_const_stack_eval.sdr" << 'EOF'
+use std.control.{Foldable, foldl, tryFoldl, tryForEach, tryMap}
+use std.result.{Result, Ok, Err}
+use std.list.listLen
+use std.vec.{Vec, vecWithCap, vecPush}
+use std.str.intToStr
+
+data HoldAcc { HoldAcc(Int) }
+
+def makeVec(n: Int, v: Int): Vec Int = {
+    let out = vecWithCap(n);
+    let i = cell 0;
+    while (@i < n) { vecPush(out, v); i <- @i + 1 };
+    out
+}
+
+def main(): Void = {
+    let n = 3000;
+    let ma = arrayNew(n, 1);
+    let ia = arrayFreeze(arrayNew(n, 1));
+    let v = makeVec(n, 1);
+    let maZero = arrayNew(n, 0);
+
+    let rMa = match tryFoldl(ma, 0, (s, x) -> if (x == 0) Err(1) else Ok(s + x)) { Ok(s) -> s, Err(e) -> e };
+    let rIa = match tryFoldl(ia, 0, (s, x) -> if (x == 0) Err(1) else Ok(s + x)) { Ok(s) -> s, Err(e) -> e };
+    let rVec = match tryFoldl(v, 0, (s, x) -> if (x == 0) Err(1) else Ok(s + x)) { Ok(s) -> s, Err(e) -> e };
+    let rEarly = match tryFoldl(maZero, 0, (s, x) -> if (x == 0) Err(7) else Ok(s + x)) { Ok(s) -> s, Err(e) -> e };
+    let rTfe = match tryForEach(ma, x -> if (x == 0) Err(1) else Ok(())) { Ok(_) -> n, Err(e) -> e };
+    let rTm = match tryMap(ma, x -> if (x == 0) Err(1) else Ok(x)) { Ok(ys) -> listLen(ys), Err(e) -> e };
+    let rAccMa = match foldl(ma, HoldAcc(0), (s, x) -> match s { HoldAcc(k) -> HoldAcc(k + x) }) { HoldAcc(k) -> k };
+    let rAccIa = match foldl(ia, HoldAcc(0), (s, x) -> match s { HoldAcc(k) -> HoldAcc(k + x) }) { HoldAcc(k) -> k };
+    let rAccV = match foldl(v, HoldAcc(0), (s, x) -> match s { HoldAcc(k) -> HoldAcc(k + x) }) { HoldAcc(k) -> k };
+
+    printLn(
+        intToStr(rMa) + "|" + intToStr(rIa) + "|" + intToStr(rVec) + "|" + intToStr(rEarly)
+        + "|" + intToStr(rTfe) + "|" + intToStr(rTm)
+        + "|" + intToStr(rAccMa) + "|" + intToStr(rAccIa) + "|" + intToStr(rAccV)
+    )
+}
+EOF
+run_all_modes "t13_deep_const_stack_3k" "$TMP_DIR/t13_deep_const_stack_eval.sdr" "3000|3000|3000|7|3000|3000|3000|3000|3000"
+
+cat > "$TMP_DIR/t13_deep_const_stack_100k.sdr" << 'EOF'
+use std.control.{Foldable, foldl, tryFoldl, tryForEach}
+use std.result.{Result, Ok, Err}
+use std.vec.{Vec, vecWithCap, vecPush}
+use std.str.intToStr
+
+data HoldAcc { HoldAcc(Int) }
+
+def makeVec(n: Int, v: Int): Vec Int = {
+    let out = vecWithCap(n);
+    let i = cell 0;
+    while (@i < n) { vecPush(out, v); i <- @i + 1 };
+    out
+}
+
+def main(): Void = {
+    let n = 100000;
+    let ma = arrayNew(n, 1);
+    let ia = arrayFreeze(arrayNew(n, 1));
+    let v = makeVec(n, 1);
+    let rMa = match tryFoldl(ma, 0, (s, x) -> if (x == 0) Err(1) else Ok(s + x)) { Ok(s) -> s, Err(e) -> e };
+    let rIa = match tryFoldl(ia, 0, (s, x) -> if (x == 0) Err(1) else Ok(s + x)) { Ok(s) -> s, Err(e) -> e };
+    let rVec = match tryFoldl(v, 0, (s, x) -> if (x == 0) Err(1) else Ok(s + x)) { Ok(s) -> s, Err(e) -> e };
+    let rTfe = match tryForEach(ma, x -> if (x == 0) Err(1) else Ok(())) { Ok(_) -> n, Err(e) -> e };
+    let rAcc = match foldl(v, HoldAcc(0), (s, x) -> match s { HoldAcc(k) -> HoldAcc(k + x) }) { HoldAcc(k) -> k };
+    printLn(intToStr(rMa) + "|" + intToStr(rIa) + "|" + intToStr(rVec) + "|" + intToStr(rTfe) + "|" + intToStr(rAcc))
+}
+EOF
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" --dev "$TMP_DIR/t13_deep_const_stack_100k.sdr" -o "$TMP_DIR/t13_100k_dev$EXE_EXT"
+assert_eq "t13_deep_100k_native_dev" "100000|100000|100000|100000|100000" "$("$TMP_DIR/t13_100k_dev$EXE_EXT")"
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$TMP_DIR/t13_deep_const_stack_100k.sdr" -o "$TMP_DIR/t13_100k_o2$EXE_EXT"
+assert_eq "t13_deep_100k_native_o2" "100000|100000|100000|100000|100000" "$("$TMP_DIR/t13_100k_o2$EXE_EXT")"
+
 echo "PASS [stdlib_hof_effect_poly]: all $PASS checks passed!"
