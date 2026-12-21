@@ -21073,8 +21073,111 @@ use std.option.{Option, Some, None}
 use std.list.{listMap}
 use std.control.forEach
 use std.str.intToStr
-use ast.{Type, TyVoid, TyCon}
+use ast.{Type, TyVoid, TyCon, ScmMono, VarDecl, emptySpan, mkForm, ExAbs, ExVar}
+use ast.walk.{FormMapper, AemMap, AemDropOnRebuild, mapFormOpt}
 use infer.unify.{TySubst, tySubstNew, tySubstWithCap, substGet, substInsert, substRemove, substLen}
+
+def checkAstWalkExAbsOrder(): String = {
+    let sp = emptySpan();
+    let inner = mkForm(sp, ExAbs(Nil, Some(TyCon("innerRet")), None, mkForm(sp, ExVar("x"))));
+    let outer = mkForm(sp, ExAbs(Nil, None, Some(TyCon("outerEff")), inner));
+    let seq = cell 0;
+    let trace = cell "";
+    let fm = FormMapper {
+        fmMapType: (t: Type) -> {
+            let n = @seq + 1;
+            seq <- n;
+            let lbl = match t { TyCon(s) -> s, _ -> "?" };
+            trace <- @trace + lbl + "=" + intToStr(n) + ";";
+            Some(TyCon(intToStr(n)))
+        },
+        fmMapScheme: _ -> None,
+        fmPreNode: _ -> None,
+        fmMapFormTy: false,
+        fmMapAllAnnots: false,
+        fmAbsEff: AemMap,
+    };
+    let res = match mapFormOpt(outer, fm) {
+        Some(f2) -> match f2.node {
+            ExAbs(_, _, effOut, b2) -> match b2.node {
+                ExAbs(_, retOut, _, _) -> tyTag(effOut) + ":" + tyTag(retOut),
+                _ -> "bad-inner",
+            },
+            _ -> "bad-outer",
+        },
+        None -> "unexpected-none",
+    };
+    if (@trace != "outerEff=1;innerRet=2;") panic("ExAbs order trace=" + @trace);
+    if (res != "1:2") panic("ExAbs order res=" + res);
+
+    // Full 4-slot order check: param -> ret -> eff -> body
+    let fullTrace = cell "";
+    let full = mkForm(sp, ExAbs(
+        [VarDecl { vname: "p", vscm: ScmMono(TyCon("param")) }],
+        Some(TyCon("ret")),
+        Some(TyCon("eff")),
+        mkForm(sp, ExAbs(Nil, Some(TyCon("body")), None, mkForm(sp, ExVar("p"))))
+    ));
+    let fmFull = FormMapper {
+        fmMapType: (t: Type) -> {
+            let lbl = match t { TyCon(s) -> s, _ -> "?" };
+            fullTrace <- @fullTrace + lbl + ",";
+            None
+        },
+        fmMapScheme: s -> match s {
+            ScmMono(TyCon(lbl)) -> { fullTrace <- @fullTrace + lbl + ","; None },
+            _ -> None,
+        },
+        fmPreNode: _ -> None,
+        fmMapFormTy: false,
+        fmMapAllAnnots: false,
+        fmAbsEff: AemMap,
+    };
+    match mapFormOpt(full, fmFull) {
+        None -> (),
+        Some(_) -> panic("full unchanged should return None"),
+    };
+    if (@fullTrace != "param,ret,eff,body,") panic("full order=" + @fullTrace);
+
+    // AemDropOnRebuild skips effOpt mapping and clears effOpt only on rebuild
+    let dropTrace = cell "";
+    let fmDrop = FormMapper {
+        fmMapType: (t: Type) -> {
+            let lbl = match t { TyCon(s) -> s, _ -> "?" };
+            dropTrace <- @dropTrace + lbl + ",";
+            None
+        },
+        fmMapScheme: _ -> None,
+        fmPreNode: _ -> None,
+        fmMapFormTy: false,
+        fmMapAllAnnots: false,
+        fmAbsEff: AemDropOnRebuild,
+    };
+    match mapFormOpt(outer, fmDrop) {
+        None -> (),
+        Some(_) -> panic("AemDropOnRebuild unchanged should return None"),
+    };
+    if (@dropTrace != "innerRet,") panic("drop order=" + @dropTrace);
+    let fmDropChg = FormMapper {
+        fmMapType: (t: Type) -> match t {
+            TyCon("innerRet") -> Some(TyCon("dropped")),
+            _ -> None,
+        },
+        fmMapScheme: _ -> None,
+        fmPreNode: _ -> None,
+        fmMapFormTy: false,
+        fmMapAllAnnots: false,
+        fmAbsEff: AemDropOnRebuild,
+    };
+    match mapFormOpt(outer, fmDropChg) {
+        Some(f2) -> match f2.node {
+            ExAbs(_, _, None, _) -> (),
+            _ -> panic("AemDropOnRebuild rebuild should clear effOpt"),
+        },
+        None -> panic("AemDropOnRebuild rebuild should return Some"),
+    };
+    res
+}
 
 def tyTag(opt: Option Type): String = match opt {
     None -> "None",
@@ -21132,13 +21235,14 @@ def checkMode(sub: TySubst): String = {
 def main(): Void = {
     let d = checkMode(tySubstWithCap(8));
     let s = checkMode(tySubstNew());
-    printLn(d + "|" + s)
+    let w = checkAstWalkExAbsOrder();
+    printLn(d + "|" + s + "|" + w)
 }
 EOF
 ABS_SIDRA_80="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
 ABS_RT_80="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 T80_SUB_OUT="$(cd "$T80_UNIT" && "$ABS_SIDRA_80" run --dev --no-cache --runtime "$ABS_RT_80")"
-assert_eq "p21_tysubst_unit_dense_sparse" "5|5" "$T80_SUB_OUT"
+assert_eq "p21_tysubst_unit_dense_sparse" "5|5|1:2" "$T80_SUB_OUT"
 echo "PASS [p21_hot_paths]: 4-byte unrolled UTF-8 hashString parity, Map cap-8, & dense/sparse TySubst rollback/boundary invariants verified"
 PASS=$((PASS + 1))
 
