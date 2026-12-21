@@ -712,8 +712,9 @@ class Project(unittest.TestCase):
         self.assertIn("hint: add 'use std.iter'", err1, out1 + err1)
 
         # 2. Transitively re-exported type `hidden.Box` via `use facade.make` works
-        #    for saved bindings (even after shadowing `make` or aliasing `other as hidden`),
-        #    while direct user references to `hidden` are rejected before `use`.
+        #    for saved bindings (even after shadowing `make` with `let make = 99` or
+        #    aliasing `other as hidden`), while direct user references to `hidden` are
+        #    rejected before `use`.
         sess_dir = self.root / "repl_facade"
         sess_dir.mkdir()
         (sess_dir / "hidden.sdr").write_text(
@@ -731,13 +732,14 @@ class Project(unittest.TestCase):
             "box.v",
             "hidden.make()",
             "let b: hidden.Box = box",
-            "def make(): Int = 99",
-            "box.v",
+            "let make = 99",
+            "(box.v, make)",
             "use other as hidden",
             "let ob: hidden.Box = hidden.mkOther()",
             "(box.v, ob.label)",
         ], sess_dir, ("--no-project",))
         self.assertIn("=> 42 : Int", out2, out2 + err2)
+        self.assertIn("=> (42, 99) : (Int, Int)", out2, out2 + err2)
         self.assertIn("=> (42, \"other\") : (Int, String)", out2, out2 + err2)
         self.assertIn("module 'hidden' is not imported", err2, out2 + err2)
         self.assertIn("hint: add 'use hidden' or 'use hidden.make'", err2, out2 + err2)
@@ -760,6 +762,58 @@ class Project(unittest.TestCase):
         self.assertIn("hint: add 'use std.result' or 'use std.result.isOk'", err3, out3 + err3)
         self.assertIn("hint: add 'use std.option' or 'use std.option.Option'", err3, out3 + err3)
         self.assertEqual(out3.count("=> true : Bool"), 2, out3 + err3)
+
+        # 4. Shadowing an imported alias/item/module used by an earlier saved declaration
+        #    keeps the saved declaration working while still rejecting unimported user paths.
+        for label, setup_lines, shadow_line, call_line, expected_val, blocked_line in [
+            (
+                "item_alias",
+                ["use std.str.intToStr as txt", "def display(n: Int): String = txt(n)"],
+                "let txt = 42",
+                "(display(4), txt)",
+                '=> ("4", 42) : (String, Int)',
+                "std.str.intToStr(4)",
+            ),
+            (
+                "item_single",
+                ["use std.str.intToStr", "def display(n: Int): String = intToStr(n)"],
+                "let intToStr = 42",
+                "(display(4), intToStr)",
+                '=> ("4", 42) : (String, Int)',
+                "std.str.intToStr(4)",
+            ),
+            (
+                "mod_full_path",
+                ["use std.str", "def display(n: Int): String = std.str.intToStr(n)"],
+                "let str = 42",
+                "(display(4), str)",
+                '=> ("4", 42) : (String, Int)',
+                "std.str.intToStr(4)",
+            ),
+        ]:
+            with self.subTest(repl_shadow_saved_decl=label):
+                o4, e4 = run_repl(
+                    setup_lines + [shadow_line, call_line, blocked_line],
+                    self.app,
+                    ("--no-project",),
+                )
+                self.assertIn(expected_val, o4, o4 + e4)
+                self.assertIn("module 'std.str' is not imported", e4, o4 + e4)
+                self.assertIn("hint: add 'use std.str' or 'use std.str.intToStr'", e4, o4 + e4)
+
+        # 5. `:load`ed declaration using a session import survives subsequent shadowing,
+        #    while direct user access to the shadowed module remains rejected.
+        load_f = sess_dir / "disp.sdr"
+        load_f.write_text("def display(n: Int): String = txt(n)\n")
+        o5, e5 = run_repl([
+            "use std.str.intToStr as txt",
+            f":load {load_f}",
+            "let txt = 42",
+            "(display(4), txt)",
+            "std.str.intToStr(4)",
+        ], sess_dir, ("--no-project",))
+        self.assertIn('=> ("4", 42) : (String, Int)', o5, o5 + e5)
+        self.assertIn("module 'std.str' is not imported", e5, o5 + e5)
 
     def test_for_loop_invariant_outer_scope_module(self):
         # `for state in ... invariant (state.ok())` requires explicit `use state`,

@@ -30,7 +30,7 @@ use ast.{
 }
 use stdlib_bundle.builtinModuleSource
 use parser.{parseFileModule}
-use loader.{PkgSpec, loadReplSourceProgramWithPkgs}
+use loader.{PkgSpec, ReplLoaderCtx, loadReplSourceProgramWithPkgs}
 use infer.{inferProgram, VariantInfo, AdtInfo, ConceptInfo}
 use core.{FunDef, isTypeConcrete, isTypeListConcrete}
 use core.ir.{unifyTypesInto, MonoReplCtx, newMonoReplCtx}
@@ -920,55 +920,79 @@ def formatUseSpec(s: UseSpec): String = match s.alias {
     None -> formatImportIdent(s.orig),
 }
 
-def stripShadowedNamesFromUseLine(sess: ReplSession, u: String, shadowed: Map String Bool): Option String =
+def listInitStr(xs: List String): List String = match xs {
+    Nil -> Nil,
+    Cons(_, Nil) -> Nil,
+    Cons(h, t) -> Cons(h, listInitStr(t)),
+}
+
+def stripShadowedNamesFromUseLine(sess: ReplSession, u: String, shadowed: Map String Bool): (Option String, List (List String)) =
     match parseFileModule(u + "\n", Nil) {
         Ok(pm) -> match pm.items {
             Cons(ModUse(_, uitem), _) -> match uitem {
                 UseSingle(modPath, _) ->
-                    if (mapContains(shadowed, listLastStr(modPath))) None else Some(u),
-                UseAlias(_, aliasNm, _) ->
-                    if (mapContains(shadowed, aliasNm)) None else Some(u),
+                    if (mapContains(shadowed, listLastStr(modPath))) {
+                        let mods = if (listLen(modPath) >= 2) [listInitStr(modPath), modPath] else [modPath];
+                        (None, mods)
+                    } else (Some(u), Nil),
+                UseAlias(modPath, aliasNm, _) ->
+                    if (mapContains(shadowed, aliasNm)) {
+                        let mods = if (listLen(modPath) >= 2) [listInitStr(modPath), modPath] else [modPath];
+                        (None, mods)
+                    } else (Some(u), Nil),
                 UseMulti(modPath, specs, _) -> {
                     let anyShadowed = any(specs, sp -> mapContains(shadowed, useSpecLocalName(sp)));
-                    if (!anyShadowed) Some(u)
+                    if (!anyShadowed) (Some(u), Nil)
                     else match listMap(listFilter(specs, sp -> !mapContains(shadowed, useSpecLocalName(sp))), formatUseSpec) {
-                        Nil -> None,
-                        kept -> Some("use " + strJoin(modPath, ".") + ".{" + strJoin(kept, ", ") + "}"),
+                        Nil -> (None, [modPath]),
+                        kept -> (Some("use " + strJoin(modPath, ".") + ".{" + strJoin(kept, ", ") + "}"), Nil),
                     }
                 },
                 UseGlob(modPath, _, _) -> {
                     let modName = strJoin(modPath, ".");
                     match extractPubNamesFromModuleSource(sess, modPath) {
-                        None -> Some(u),
+                        None -> (Some(u), Nil),
                         Some(pubNames) -> {
                             let anyShadowed = any(pubNames, pn -> mapContains(shadowed, pn));
-                            if (!anyShadowed) Some(u)
+                            if (!anyShadowed) (Some(u), Nil)
                             else match listMap(listFilter(pubNames, pn -> !mapContains(shadowed, pn)), formatImportIdent) {
-                                Nil -> None,
-                                kept -> Some("use " + modName + ".{" + strJoin(kept, ", ") + "}"),
+                                Nil -> (None, [modPath]),
+                                kept -> (Some("use " + modName + ".{" + strJoin(kept, ", ") + "}"), Nil),
                             }
                         },
                     }
                 },
             },
-            _ -> Some(u),
+            _ -> (Some(u), Nil),
         },
-        Err(_) -> Some(u),
+        Err(_) -> (Some(u), Nil),
     }
 
 data ReplSource {
     rsSrc: String,
     rsSynthSpans: List (Int, Int),
+    rsSavedDeclSpans: List (Int, Int),
+    rsHiddenModPaths: List (List String),
 }
 
 def appendReplUser(base: ReplSource, text: String): ReplSource =
-    ReplSource { rsSrc: base.rsSrc + text, rsSynthSpans: base.rsSynthSpans }
+    ReplSource {
+        rsSrc: base.rsSrc + text,
+        rsSynthSpans: base.rsSynthSpans,
+        rsSavedDeclSpans: base.rsSavedDeclSpans,
+        rsHiddenModPaths: base.rsHiddenModPaths,
+    }
 
 def appendReplSynth(base: ReplSource, text: String): ReplSource = {
     let lo = strLen(base.rsSrc);
     let hi = lo + strLen(text);
     let spans = if (hi > lo) Cons((lo, hi), base.rsSynthSpans) else base.rsSynthSpans;
-    ReplSource { rsSrc: base.rsSrc + text, rsSynthSpans: spans }
+    ReplSource {
+        rsSrc: base.rsSrc + text,
+        rsSynthSpans: spans,
+        rsSavedDeclSpans: base.rsSavedDeclSpans,
+        rsHiddenModPaths: base.rsHiddenModPaths,
+    }
 }
 
 def buildReplPreambleWithDecls(
@@ -980,6 +1004,8 @@ def buildReplPreambleWithDecls(
 ): ReplSource = {
     let b = bytesNew();
     let synthRev: Cell (List (Int, Int)) = cell Nil;
+    let savedDeclRev: Cell (List (Int, Int)) = cell Nil;
+    let hiddenModsRev: Cell (List (List String)) = cell Nil;
     let mkStart = bytesLen(b);
     bytesPushStr(b, "def __repl_mk_tv(): std.option.Option a = std.option.None\n");
     let mkEnd = bytesLen(b);
@@ -987,15 +1013,27 @@ def buildReplPreambleWithDecls(
     let shadowed: Map String Bool = mapNew();
     forEach(vars, entry -> { let (nm, _, _, _) = entry; mapInsert(shadowed, nm, true) });
     forEach(decls, entry -> { let (dnOpt, _) = entry; forEach(dnOpt, dn -> mapInsert(shadowed, dn, true)) });
-    forEach(@sess.rsUses, u -> forEach(stripShadowedNamesFromUseLine(sess, u, shadowed), u2 -> { bytesPushStr(b, u2); bytesPushByte(b, 10) }));
+    forEach(@sess.rsUses, u -> {
+        let (keptOpt, strippedMods) = stripShadowedNamesFromUseLine(sess, u, shadowed);
+        forEach(keptOpt, u2 -> { bytesPushStr(b, u2); bytesPushByte(b, 10) });
+        forEach(strippedMods, mp -> hiddenModsRev <- Cons(mp, @hiddenModsRev))
+    });
     forEach(extraUseOpt, u -> { bytesPushStr(b, u); bytesPushByte(b, 10) });
+    let declStart = bytesLen(b);
     forEach(decls, entry -> { let (_, d) = entry; bytesPushStr(b, d); bytesPushByte(b, 10) });
+    let declEnd = bytesLen(b);
+    if (declEnd > declStart) savedDeclRev <- Cons((declStart, declEnd), @savedDeclRev);
     let liveStart = bytesLen(b);
     appendLiveVarDecls(b, vars, @sess.rsWeakTvList);
     let liveEnd = bytesLen(b);
     if (liveEnd > liveStart) synthRev <- Cons((liveStart, liveEnd), @synthRev);
     forEach(extraDeclOpt, d -> { bytesPushStr(b, d); bytesPushByte(b, 10) });
-    ReplSource { rsSrc: bytesToString(b), rsSynthSpans: listRev(@synthRev) }
+    ReplSource {
+        rsSrc: bytesToString(b),
+        rsSynthSpans: listRev(@synthRev),
+        rsSavedDeclSpans: listRev(@savedDeclRev),
+        rsHiddenModPaths: listRev(@hiddenModsRev),
+    }
 }
 
 def buildReplPreamble(sess: ReplSession, extraUseOpt: Option String, extraDeclOpt: Option String): ReplSource =
@@ -1010,7 +1048,12 @@ def reportReplErr(msg: String): Void =
 
 def checkReplSource(sess: ReplSession, rsrc: ReplSource): Result infer.InferOutput String = {
     diagReset();
-    let rawDefs = loadReplSourceProgramWithPkgs("<repl>", rsrc.rsSrc, rsrc.rsSynthSpans, sess.rsRootSpec, sess.rsExtSpecs, sess.rsLibPaths)?;
+    let replCtx = ReplLoaderCtx {
+        rlcSynthSpans: rsrc.rsSynthSpans,
+        rlcSavedDeclSpans: rsrc.rsSavedDeclSpans,
+        rlcHiddenModPaths: rsrc.rsHiddenModPaths,
+    };
+    let rawDefs = loadReplSourceProgramWithPkgs("<repl>", rsrc.rsSrc, replCtx, sess.rsRootSpec, sess.rsExtSpecs, sess.rsLibPaths)?;
     inferProgram(rawDefs)
 }
 
