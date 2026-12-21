@@ -878,6 +878,19 @@ def polyOperandIs(x: Result Int String): Int / Fail String = {
     match s { Ok(v) -> if (v == "a") match i { Ok(n) -> n, Err(_) -> 23 } else 0, Err(_) -> 17 }
 }
 
+def nestedDeferredRes(x: Result Int String): Int / Fail String = {
+    let outer = y -> {
+        let inner = z -> { let _ = y?; z };
+        inner(Ok(1))
+    };
+    match outer(x) { Ok(n) -> n, Err(_) -> 17 }
+}
+
+def nestedDeferredOpt(x: Option Int): Option Int = reify {
+    let a = { let f = y -> { let g = z -> { let _ = y?; z }; g(Some(1)) }; f(x) };
+    match a { Some(n) -> n, None -> 17 }
+}
+
 def main(): Void = {
     let r1 = runFail(() -> implicitOperand(Err("bad")));
     let r2 = runFail(() -> annotatedOperand(Err("bad")));
@@ -902,6 +915,10 @@ def main(): Void = {
     let p4 = runFail(() -> polyLateIs(Ok(9)));
     let p5 = runFail(() -> polyOperandSi(Err("bad")));
     let p6 = runFail(() -> polyOperandIs(Ok(9)));
+    let n1 = runFail(() -> nestedDeferredRes(Err("bad")));
+    let n2 = runFail(() -> nestedDeferredRes(Ok(9)));
+    let n3 = nestedDeferredOpt(None);
+    let n4 = nestedDeferredOpt(Some(9));
     printLn(
         show(r1) + "|" + show(r2) + "|" + show(r3) + "|" + show(r4)
         + "|" + show(r5) + "|" + show(r6) + "|" + show(o1) + "|" + show(o2)
@@ -909,9 +926,10 @@ def main(): Void = {
         + "|" + show(d5) + "|" + show(d6) + "|" + show(d7)
         + "|" + show(d8) + "|" + show(p1) + "|" + show(p2) + "|" + show(p3)
         + "|" + show(p4) + "|" + show(p5) + "|" + show(p6)
+        + "|" + show(n1) + "|" + show(n2) + "|" + show(n3) + "|" + show(n4)
     )
 }
 EOF
-run_all_modes "t10_r2_deferred_try_resolution" "$TMP_DIR/t10_r2_deferred_try_resolution.sdr" "Ok(17)|Ok(17)|Ok(17)|Ok(17)|Ok(17)|Ok(17)|Some(17)|Some(17)|Err(e)|Ok(42)|Err(e)|Ok(9)|None|Some(42)|[1, 2, 3]|Ok([1, 2])|Ok(17)|Ok(1)|Ok(17)|Ok(1)|Ok(1)|Ok(1)"
+run_all_modes "t10_r2_deferred_try_resolution" "$TMP_DIR/t10_r2_deferred_try_resolution.sdr" "Ok(17)|Ok(17)|Ok(17)|Ok(17)|Ok(17)|Ok(17)|Some(17)|Some(17)|Err(e)|Ok(42)|Err(e)|Ok(9)|None|Some(42)|[1, 2, 3]|Ok([1, 2])|Ok(17)|Ok(1)|Ok(17)|Ok(1)|Ok(1)|Ok(1)|Ok(17)|Ok(1)|Some(17)|Some(1)"
 
 echo "All $PASS monad reflection tests passed!"
