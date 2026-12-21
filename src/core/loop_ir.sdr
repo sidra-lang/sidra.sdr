@@ -1,0 +1,243 @@
+// Shared Loop / HOF / Fusion Scaffolding (`core.loop_ir`)
+//
+// Provides a unified lexical alias + known-closure environment (`ScopeAliasEnv`),
+// ANF-clean `TmWhile` list loop assembly (`assembleListWhile`), binder helpers,
+// and shared reachability worklist / scrutinee-var helpers for `core.hof`,
+// `core.hof.prod_flatten`, `core.hof_loop`, and `core.fusion`.
+
+use std.control.{forEach, foldl, any}
+use std.option.{Option, Some, None}
+use std.list.{listFilter}
+use std.map.{Map, mapGet, mapInsert, mapContains}
+use ast.{
+    Type, TyVoid, TyCon, TyComp,
+    ScmMono, schemeBody, listContainsStr, assocLookup,
+    LitBool, LitUnit,
+    VarDecl,
+    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
+    Span
+}
+use core.{allocFreshCoreBinder}
+use core.ir.{
+    ClosureSpec, CoreArm, FunDef, TaggedTerm,
+    TmBlock, TmLet, TmLit, TmMakeData, TmMatch, TmTuple, TmVar, TmWhile
+}
+use core.walk.{
+    mkCoreTerm, mkCoreVar, mkCoreBoolLit, mkCoreLet,
+    mkCoreCellNew, mkCoreCellGet, mkCoreCellSet,
+    resolveInlineAlias
+}
+
+// ============================================================================
+// Unified Scope Alias & Known-Closure Environment
+// ============================================================================
+
+pub data ScopeAliasEnv {
+    ScopeAliasEnv {
+        saAliases: List (String, String),
+        saKnownCls: List (String, ClosureSpec),
+    },
+}
+
+pub def emptyScopeAliasEnv(): ScopeAliasEnv =
+    ScopeAliasEnv { saAliases: Nil, saKnownCls: Nil }
+
+pub def resolveScopeAlias(env: ScopeAliasEnv, name: String): String =
+    resolveInlineAlias(env.saAliases, name, 0)
+
+pub def resolveScopeKnownCls(env: ScopeAliasEnv, name: String): Option ClosureSpec =
+    assocLookup(env.saKnownCls, resolveScopeAlias(env, name))
+
+pub def filterAliasList(xs: List (String, String), v: String): List (String, String) = match xs {
+    Nil -> Nil,
+    _ ->
+        if (any(xs, entry -> { let (k, tgt) = entry; k == v || tgt == v }))
+            listFilter(xs, entry -> { let (k, tgt) = entry; k != v && tgt != v })
+        else xs,
+}
+
+pub def filterKnownClsList(xs: List (String, ClosureSpec), v: String): List (String, ClosureSpec) = match xs {
+    Nil -> Nil,
+    _ ->
+        if (any(xs, (entry: (String, ClosureSpec)) -> { let (k, cls) = entry; k == v || listContainsStr(cls.clsFvs, v) }))
+            listFilter(xs, (entry: (String, ClosureSpec)) -> { let (k, cls) = entry; k != v && !listContainsStr(cls.clsFvs, v) })
+        else xs,
+}
+
+pub def evictScopeVar(env: ScopeAliasEnv, v: String): ScopeAliasEnv =
+    ScopeAliasEnv {
+        saAliases: filterAliasList(env.saAliases, v),
+        saKnownCls: filterKnownClsList(env.saKnownCls, v),
+    }
+
+pub def bindScopeLet(env: ScopeAliasEnv, vd: VarDecl, rhs: TaggedTerm): ScopeAliasEnv = {
+    let base = evictScopeVar(env, vd.vname);
+    match rhs.tnode {
+        TmVar(src) -> {
+            let rsrc = resolveScopeAlias(base, src);
+            if (rsrc == vd.vname) base
+            else ScopeAliasEnv { saAliases: Cons((vd.vname, rsrc), base.saAliases), saKnownCls: base.saKnownCls }
+        },
+        _ -> base,
+    }
+}
+
+pub def bindScopeCls(env: ScopeAliasEnv, vd: VarDecl, cls: ClosureSpec): ScopeAliasEnv = {
+    let base = evictScopeVar(env, vd.vname);
+    if (listContainsStr(cls.clsFvs, vd.vname)) base
+    else ScopeAliasEnv { saAliases: base.saAliases, saKnownCls: Cons((vd.vname, cls), base.saKnownCls) }
+}
+
+pub def evictScopePatVars(pat: Pattern, env: ScopeAliasEnv, includeStruct: Bool): ScopeAliasEnv = match pat {
+    PatWild -> env,
+    PatLit(_) -> env,
+    PatVar(v, _) -> evictScopeVar(env, v),
+    PatTuple(ps) -> foldl(ps, env, (e, p) -> evictScopePatVars(p, e, includeStruct)),
+    PatCtor(_, ps) -> foldl(ps, env, (e, p) -> evictScopePatVars(p, e, includeStruct)),
+    PatStruct(_, fs) ->
+        if (includeStruct) foldl(fs, env, (e, entry) -> { let (_, p, _, _) = entry; evictScopePatVars(p, e, includeStruct) })
+        else env,
+}
+
+// ============================================================================
+// ANF Binder & Shared Reachability / Scrutinee Helpers
+// ============================================================================
+
+pub def bindTermToVar(
+    idCnt: Cell Int,
+    prefix: String,
+    hint: String,
+    tm: TaggedTerm,
+    letsRev: Cell (List (VarDecl, TaggedTerm)),
+    sp: Span
+): (String, TaggedTerm) = match tm.tnode {
+    TmVar(v) -> (v, tm),
+    _ -> {
+        let nm = allocFreshCoreBinder(idCnt, prefix, hint);
+        let ty = schemeBody(tm.tscm);
+        letsRev <- Cons((VarDecl { vname: nm, vscm: ScmMono(ty) }, tm), @letsRev);
+        (nm, mkCoreVar(sp, ty, nm))
+    },
+}
+
+pub def collectScrutVarsInTerm(tm: TaggedTerm, out: Map String Bool): Void = match tm.tnode {
+    TmVar(v) -> mapInsert(out, v, true),
+    TmMakeData(_, _, fs, _, _) -> forEach(fs, f -> collectScrutVarsInTerm(f, out)),
+    TmTuple(es) -> forEach(es, e -> collectScrutVarsInTerm(e, out)),
+    _ -> (),
+}
+
+pub def markReachFn(
+    fns: Map String FunDef,
+    live: Map String Bool,
+    wl: Cell (List String),
+    nm: String
+): Bool =
+    if (!mapContains(live, nm) && mapContains(fns, nm)) {
+        mapInsert(live, nm, true);
+        wl <- Cons(nm, @wl);
+        true
+    } else false
+
+pub def drainReachWorklist(
+    fns: Map String FunDef,
+    wl: Cell (List String),
+    scanBody: TaggedTerm -> Void
+): Void = {
+    while (match @wl { Nil -> false, _ -> true }) {
+        match @wl {
+            Cons(cur, rest) -> {
+                wl <- rest;
+                forEach(mapGet(fns, cur), (fd: FunDef) -> scanBody(fd.fnBody))
+            },
+            Nil -> (),
+        }
+    }
+}
+
+// ============================================================================
+// ANF-Clean `TmWhile` List Loop Assembly
+// ============================================================================
+
+pub data ListWhileCfg {
+    ListWhileCfg {
+        lwPrefix: String,
+        lwListTy: Type,
+        lwElemTy: Type,
+        lwNilCtor: String,
+        lwConsCtor: String,
+        lwHasEarlyStop: Bool,
+        lwResTy: Type,
+        lwCurHint: String,
+        lwGoHint: String,
+        lwHdHint: String,
+        lwTlHint: String,
+    },
+}
+
+pub def stopLoopGo(sp: Span, goNm: String): TaggedTerm =
+    mkCoreCellSet(sp, TyCon("Bool"), goNm, mkCoreBoolLit(sp, false), true)
+
+/// Build an ANF-clean `while` loop over a `List` cursor cell, preserving exact
+/// left-to-right evaluation order. When `lwHasEarlyStop` is true, a boolean `go`
+/// cell guards termination and `nilArmBuilder` receives `Some(goNm)`.
+pub def assembleListWhile(
+    idCnt: Cell Int,
+    sp: Span,
+    cfg: ListWhileCfg,
+    xsArg: TaggedTerm,
+    nilArmBuilder: Option String -> TaggedTerm,
+    bodyBuilder: (TaggedTerm, Option String) -> TaggedTerm,
+    afterLoop: Option TaggedTerm
+): TaggedTerm = {
+    let boolTy = TyCon("Bool");
+    let curNm = allocFreshCoreBinder(idCnt, cfg.lwPrefix, cfg.lwCurHint);
+    let hNm = allocFreshCoreBinder(idCnt, cfg.lwPrefix, cfg.lwHdHint);
+    let tNm = allocFreshCoreBinder(idCnt, cfg.lwPrefix, cfg.lwTlHint);
+    let setCur = mkCoreCellSet(sp, cfg.lwListTy, curNm, mkCoreVar(sp, cfg.lwListTy, tNm), true);
+    let goNmOpt: Option String =
+        if (cfg.lwHasEarlyStop) Some(allocFreshCoreBinder(idCnt, cfg.lwPrefix, cfg.lwGoHint))
+        else None;
+    let userBody = bodyBuilder(mkCoreVar(sp, cfg.lwElemTy, hNm), goNmOpt);
+    let consBody = mkCoreTerm(sp, TyVoid, TmBlock([setCur, userBody]));
+    let matchTm = mkCoreTerm(sp, TyVoid, TmMatch(
+        mkCoreCellGet(sp, cfg.lwListTy, curNm, true),
+        [
+            CoreArm { caPat: PatCtor(cfg.lwNilCtor, Nil), caGuard: None, caBody: nilArmBuilder(goNmOpt) },
+            CoreArm { caPat: PatCtor(cfg.lwConsCtor, [PatVar(hNm, sp), PatVar(tNm, sp)]), caGuard: None, caBody: consBody },
+        ]
+    ));
+    let loopCond = match goNmOpt {
+        Some(goNm) -> mkCoreCellGet(sp, boolTy, goNm, true),
+        None -> mkCoreTerm(sp, boolTy, TmMatch(
+            mkCoreCellGet(sp, cfg.lwListTy, curNm, true),
+            [
+                CoreArm { caPat: PatCtor(cfg.lwNilCtor, Nil), caGuard: None, caBody: mkCoreBoolLit(sp, false) },
+                CoreArm { caPat: PatCtor(cfg.lwConsCtor, [PatWild, PatWild]), caGuard: None, caBody: mkCoreBoolLit(sp, true) },
+            ]
+        )),
+    };
+    let whileTm = mkCoreTerm(sp, TyVoid, TmWhile(loopCond, matchTm));
+    let afterTm = match afterLoop {
+        None -> whileTm,
+        Some(retTm) -> mkCoreTerm(sp, cfg.lwResTy, TmBlock([whileTm, retTm])),
+    };
+    let bodyAfterCur = match goNmOpt {
+        Some(goNm) -> mkCoreLet(
+            sp, goNm, TyComp(TyCon("Cell"), boolTy),
+            mkCoreCellNew(sp, boolTy, mkCoreBoolLit(sp, true), true),
+            afterTm
+        ),
+        None -> afterTm,
+    };
+    mkCoreLet(
+        sp, curNm, TyComp(TyCon("Cell"), cfg.lwListTy),
+        mkCoreCellNew(sp, cfg.lwListTy, xsArg, true),
+        bodyAfterCur
+    )
+}
+
+pub def defaultListNilArm(sp: Span, goOpt: Option String): TaggedTerm = match goOpt {
+    Some(goNm) -> stopLoopGo(sp, goNm),
+    None -> mkCoreTerm(sp, TyVoid, TmLit(LitUnit)),
+}

@@ -1,0 +1,563 @@
+// Single-Use & Structural Product Wrapper Contraction (`core.hof.prod_flatten`)
+//
+// Inlines single-use and wrapper `__inst_*` / `std.generic` / tuple helpers
+// atomically with full rollback when no contraction fires.
+
+use std.control.{forEach, any, all}
+use std.option.{Option, Some, None}
+use std.list.{listRev, listLen}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove, mapValues}
+use std.str.{strStartsWith, strContains}
+use std.vec.{vecLen, vecGet}
+use builtins.isCFnPtrTypedIntrinsic
+use ast.{
+    Type, TyTuple, TyCon, TyComp, TyArr,
+    Scheme, Span, VarDecl,
+    LitStr,
+    eachChild, anyChild, schemeBody, listContainsStr
+}
+use infer.VariantInfo
+use core.{isConcSpawnIntrinsic}
+use core.ir.{
+    CoreArm, ExternDef, FunDef, GlobalValDef, TaggedTerm,
+    TmApplyDir, TmBlock, TmLet, TmLit, TmMakeCls, TmMakeData, TmMatch, TmTuple, TmVar, TmWhile,
+    withFunBody, distinctParams, isTypeConcrete,
+    isVarTermNamed, termCallsFn, termMentionsFreeVar
+}
+use core.walk.{leafPatOk, termAndPatNodesBounded, typesEqMod}
+use core.loop_ir.{collectScrutVarsInTerm, markReachFn, drainReachWorklist}
+
+pub data ProdFlattenState {
+    ProdFlattenState {
+        pfAdtCtorCount: Map String Int,
+        pfDirectRefs: Map String Int,
+        pfSoleCaller: Map String String,
+        pfEscaped: Map String Bool,
+        pfScrutVars: Map String Bool,
+        pfActive: Map String Bool,
+        pfSingleUseAllowed: Cell Bool,
+        pfBudget: Cell Int,
+        pfInlined: Cell Int,
+        pfUndoFns: Cell (List String),
+        pfUndoReserved: Cell (List String),
+        pfUndoFlatCls: Cell (List String),
+        pfUndoSpec: Cell (List String),
+    },
+}
+
+pub data ProdFlattenOps {
+    ProdFlattenOps {
+        pfoFns: Map String FunDef,
+        pfoExterns: Map String ExternDef,
+        pfoCtorMap: Map String (String, VariantInfo),
+        pfoSkipFns: Map String Bool,
+        pfoInMatchScrut: Cell Bool,
+        pfoProdState: Cell (Option ProdFlattenState),
+        pfoTypeBlocksInline: Type -> Bool,
+        pfoInlineParamsMatchArgs: (List VarDecl, List TaggedTerm) -> Bool,
+        pfoArgProducesKnownProduct: (Map String Int, TaggedTerm) -> (Bool, Bool),
+        pfoCalleeReaches: (String, String) -> Bool,
+        pfoStoreFn: FunDef -> Void,
+        pfoBuildCallArgsInline: (List VarDecl, List TaggedTerm, Span, Scheme, TaggedTerm) -> TaggedTerm,
+        pfoOptInlined: (String, TaggedTerm, Int) -> TaggedTerm,
+        pfoOptFnBody: (String, FunDef) -> TaggedTerm,
+        pfoRunWithRollback: (ProdFlattenState, () -> (Bool, TaggedTerm)) -> Option TaggedTerm,
+    },
+}
+
+pub def isStdGenericProdAdt(adtName: String): Bool =
+    adtName == "std.generic.Prod"
+    || adtName == "std.generic.Field"
+    || adtName == "std.generic.Ctor"
+    || adtName == "std.generic.Unit"
+    || adtName == "std.generic.Meta"
+
+pub def termDirectlyProducesGenericOrTuple(tm: TaggedTerm): Bool = match tm.tnode {
+    TmMakeData(adt, _, _, _, _) -> isStdGenericProdAdt(adt),
+    TmTuple(_) -> true,
+    TmLet(v, rhs, b) ->
+        if (isVarTermNamed(b, v.vname)) termDirectlyProducesGenericOrTuple(rhs)
+        else termDirectlyProducesGenericOrTuple(b),
+    TmMakeCls(_, _, b) -> termDirectlyProducesGenericOrTuple(b),
+    TmMatch(_, Cons(arm, Nil)) ->
+        (match arm.caGuard { None -> termDirectlyProducesGenericOrTuple(arm.caBody), Some(_) -> false }),
+    TmBlock(es) -> match listRev(es) {
+        Cons(last, _) -> termDirectlyProducesGenericOrTuple(last),
+        Nil -> false,
+    },
+    _ -> false,
+}
+
+pub def buildAdtCtorCounts(ctorMap: Map String (String, VariantInfo)): Map String Int = {
+    let counts: Map String Int = mapNew();
+    let vals = mapValues(ctorMap);
+    let i = cell 0;
+    let n = vecLen(vals);
+    while (@i < n) {
+        forEach(vecGet(vals, @i), (entry: (String, VariantInfo)) -> {
+            let (adtName, vi) = entry;
+            let prev = match mapGet(counts, adtName) { Some(c) -> c, None -> 0 };
+            let delta = if (vi.tag > 0) 2 else 1;
+            mapInsert(counts, adtName, prev + delta)
+        });
+        i <- @i + 1
+    };
+    counts
+}
+
+pub def isSingleCtorAdt(adtCtorCount: Map String Int, adtName: String): Bool =
+    match mapGet(adtCtorCount, adtName) {
+        Some(1) -> true,
+        _ -> false,
+    }
+
+def typeIsSingleCtorOrTuple(adtCtorCount: Map String Int, ty: Type): Bool = match ty {
+    TyTuple(_) -> true,
+    TyCon(adt) -> isSingleCtorAdt(adtCtorCount, adt),
+    TyComp(base, _) -> typeIsSingleCtorOrTuple(adtCtorCount, base),
+    _ -> false,
+}
+
+def typeIsGenericOrTuple(ty: Type): Bool = match ty {
+    TyTuple(_) -> true,
+    TyCon(adt) -> isStdGenericProdAdt(adt),
+    TyComp(base, _) -> typeIsGenericOrTuple(base),
+    _ -> false,
+}
+
+def termCallsAnyIn(tm: TaggedTerm, targetSet: Map String Bool): Bool = match tm.tnode {
+    TmApplyDir(vd, args) ->
+        mapContains(targetSet, vd.vname) || any(args, a -> termCallsAnyIn(a, targetSet)),
+    _ -> anyChild(tm, c -> termCallsAnyIn(c, targetSet)),
+}
+
+def termDirectlyProducesProduct(adtCtorCount: Map String Int, tm: TaggedTerm): Bool = match tm.tnode {
+    TmMakeData(adt, _, _, _, _) -> isSingleCtorAdt(adtCtorCount, adt),
+    TmTuple(_) -> true,
+    TmLet(v, rhs, b) ->
+        if (isVarTermNamed(b, v.vname)) termDirectlyProducesProduct(adtCtorCount, rhs)
+        else termDirectlyProducesProduct(adtCtorCount, b),
+    TmMakeCls(_, _, b) -> termDirectlyProducesProduct(adtCtorCount, b),
+    TmMatch(_, Cons(arm, Nil)) ->
+        (match arm.caGuard { None -> termDirectlyProducesProduct(adtCtorCount, arm.caBody), Some(_) -> false }),
+    TmBlock(es) -> match listRev(es) {
+        Cons(last, _) -> termDirectlyProducesProduct(adtCtorCount, last),
+        Nil -> false,
+    },
+    _ -> false,
+}
+
+def termHasExternOrLoop(tm: TaggedTerm, externs: Map String ExternDef): Bool = match tm.tnode {
+    TmWhile(_, _) -> true,
+    TmApplyDir(vd, args) ->
+        mapContains(externs, vd.vname) || any(args, a -> termHasExternOrLoop(a, externs)),
+    _ -> anyChild(tm, c -> termHasExternOrLoop(c, externs)),
+}
+
+def paramNameInList(ps: List VarDecl, nm: String): Bool =
+    any(ps, (p: VarDecl) -> p.vname == nm)
+
+def bodyDestructuresParam(body: TaggedTerm, pName: String): Bool = match body.tnode {
+    TmMatch(s, Cons(arm, Nil)) if (
+        isVarTermNamed(s, pName)
+        && (match arm.caGuard { None -> true, Some(_) -> false })
+        && leafPatOk(arm.caPat)
+    ) -> true,
+    _ -> false,
+}
+
+def fnIsSingleCtorInstWrapper(adtCtorCount: Map String Int, fd: FunDef): Bool =
+    termDirectlyProducesProduct(adtCtorCount, fd.fnBody)
+    || any(fd.fnParams, (p: VarDecl) ->
+        typeIsSingleCtorOrTuple(adtCtorCount, schemeBody(p.vscm))
+        && bodyDestructuresParam(fd.fnBody, p.vname)
+    )
+
+def checkKnownProductArgs(
+    ops: ProdFlattenOps,
+    adtCtorCount: Map String Int,
+    ps: List VarDecl,
+    args: List TaggedTerm,
+    body: TaggedTerm
+): (Bool, Bool, Bool) = match (ps, args) {
+    (Cons(p, rp), Cons(a, ra)) -> {
+        let (restAny, restDirect, restGenTup) = checkKnownProductArgs(ops, adtCtorCount, rp, ra, body);
+        let (isProd, isGenTup) = (ops.pfoArgProducesKnownProduct)(adtCtorCount, a);
+        if (paramNameInList(rp, p.vname) || !isProd) (restAny, restDirect, restGenTup)
+        else {
+            let direct = restDirect || bodyDestructuresParam(body, p.vname);
+            let used = restAny || direct || termMentionsFreeVar(body, p.vname);
+            let genUsed = restGenTup || (isGenTup && (direct || termMentionsFreeVar(body, p.vname)));
+            (used, direct, genUsed)
+        }
+    },
+    _ -> (false, false, false),
+}
+
+def prodTermSafe(ops: ProdFlattenOps, isSingleUse: Bool, tm: TaggedTerm): Bool = {
+    let ty = schemeBody(tm.tscm);
+    if (!isTypeConcrete(ty) || (ops.pfoTypeBlocksInline)(ty)) false
+    else match tm.tnode {
+        TmWhile(cond, body) ->
+            isSingleUse && prodTermSafe(ops, isSingleUse, cond) && prodTermSafe(ops, isSingleUse, body),
+        TmMakeCls(vd, cls, body) ->
+            !listContainsStr(cls.clsFvs, vd.vname)
+            && !(ops.pfoTypeBlocksInline)(schemeBody(vd.vscm))
+            && (match cls.clsFvs {
+                Nil -> true,
+                _ -> isSingleUse && match mapGet(ops.pfoFns, cls.clsEntry) {
+                    Some(origFd) ->
+                        listLen(origFd.fnFvs) == listLen(cls.clsFvs)
+                        && !mapContains(ops.pfoSkipFns, cls.clsEntry),
+                    None -> false,
+                },
+            })
+            && prodTermSafe(ops, isSingleUse, body),
+        TmApplyDir(vd, args) ->
+            if (
+                vd.vname == "$gs$contract_fail"
+                || vd.vname == "$gs$stackSave"
+                || vd.vname == "$gs$stackAlloca"
+                || vd.vname == "$gs$stackRestore"
+                || isConcSpawnIntrinsic(vd.vname)
+            ) false
+            else all(args, a -> prodTermSafe(ops, isSingleUse, a)),
+        TmLet(vd, v, b) ->
+            !(ops.pfoTypeBlocksInline)(schemeBody(vd.vscm))
+            && prodTermSafe(ops, isSingleUse, v)
+            && prodTermSafe(ops, isSingleUse, b),
+        TmMatch(s, arms) ->
+            all(arms, (a: CoreArm) -> leafPatOk(a.caPat))
+            && prodTermSafe(ops, isSingleUse, s)
+            && all(arms, (a: CoreArm) ->
+                (match a.caGuard { Some(g) -> prodTermSafe(ops, isSingleUse, g), None -> true })
+                && prodTermSafe(ops, isSingleUse, a.caBody)
+            ),
+        TmMakeData(_, _, fs, fTys, tArgs) ->
+            !any(fTys, ops.pfoTypeBlocksInline)
+            && !any(tArgs, ops.pfoTypeBlocksInline)
+            && all(fs, f -> prodTermSafe(ops, isSingleUse, f)),
+        _ -> !anyChild(tm, c -> !prodTermSafe(ops, isSingleUse, c)),
+    }
+}
+
+def prodBodySafeToInline(ops: ProdFlattenOps, isSingleUse: Bool, fd: FunDef): Bool = match fd.fnFvs {
+    Cons(_, _) -> false,
+    Nil -> match schemeBody(fd.fnScm) {
+        TyArr(_, _, _, retTy) ->
+            isTypeConcrete(schemeBody(fd.fnScm))
+            && !(ops.pfoTypeBlocksInline)(retTy)
+            && !any(fd.fnParams, (vd: VarDecl) -> (ops.pfoTypeBlocksInline)(schemeBody(vd.vscm)))
+            && prodTermSafe(ops, isSingleUse, fd.fnBody),
+        _ -> false,
+    },
+}
+
+pub def tryFlattenProductCall(
+    ops: ProdFlattenOps,
+    pf: ProdFlattenState,
+    callerName: String,
+    calleeFd: FunDef,
+    args1: List TaggedTerm,
+    cExportSet: Map String Bool,
+    inMatchScrut: Bool,
+    depth: Int,
+    sp: Span,
+    sc: Scheme
+): Option TaggedTerm = {
+    let cname = calleeFd.fnName;
+    if (
+        depth >= 64
+        || callerName == cname
+        || mapContains(pf.pfActive, cname)
+        || mapContains(ops.pfoSkipFns, callerName)
+        || mapContains(ops.pfoSkipFns, cname)
+        || mapContains(cExportSet, cname)
+        || cname == "main"
+        || strStartsWith(cname, "__ctor_")
+        || termCallsFn(calleeFd.fnBody, cname)
+        || !typesEqMod(schemeBody(sc), schemeBody(calleeFd.fnBody.tscm))
+        || !(ops.pfoInlineParamsMatchArgs)(calleeFd.fnParams, args1)
+        || !distinctParams(calleeFd.fnParams)
+    ) None
+    else {
+        let isSingleUse = @pf.pfSingleUseAllowed && !mapContains(pf.pfEscaped, cname) && match mapGet(pf.pfDirectRefs, cname) {
+            Some(1) -> true,
+            _ -> false,
+        };
+        if (!prodBodySafeToInline(ops, isSingleUse, calleeFd)) None
+        else {
+            let isInst = strStartsWith(cname, "__inst_");
+            let (hasKnownProdArg, directUnpack, hasKnownGenOrTupArg) =
+                checkKnownProductArgs(ops, pf.pfAdtCtorCount, calleeFd.fnParams, args1, calleeFd.fnBody);
+            let isProdProducer = inMatchScrut && termDirectlyProducesProduct(pf.pfAdtCtorCount, calleeFd.fnBody);
+            let isGenOrTupProducer = inMatchScrut && termDirectlyProducesGenericOrTuple(calleeFd.fnBody);
+            let maxCalleeNodes =
+                if (isInst) {
+                    if (isSingleUse && (hasKnownProdArg || isProdProducer)) 640
+                    else if (isSingleUse && (
+                        (ops.pfoCalleeReaches)(cname, cname)
+                        || fnIsSingleCtorInstWrapper(pf.pfAdtCtorCount, calleeFd)
+                    )) 80
+                    else if (directUnpack || isProdProducer) 28
+                    else if (hasKnownGenOrTupArg) 14
+                    else 0
+                } else {
+                    let userBoundary =
+                        (directUnpack && hasKnownGenOrTupArg)
+                        || (isSingleUse && (hasKnownGenOrTupArg || isGenOrTupProducer));
+                    if (userBoundary && !termHasExternOrLoop(calleeFd.fnBody, ops.pfoExterns)) {
+                        if (isSingleUse) 128 else 28
+                    } else 0
+                };
+            if (maxCalleeNodes <= 0) None
+            else {
+                let limit = cell maxCalleeNodes;
+                if (!termAndPatNodesBounded(calleeFd.fnBody, limit)) None
+                else {
+                    let cost = maxCalleeNodes - @limit;
+                    if (cost > @pf.pfBudget) None
+                    else {
+                        pf.pfBudget <- @pf.pfBudget - cost;
+                        pf.pfInlined <- @pf.pfInlined + 1;
+                        if (isSingleUse) mapInsert(pf.pfEscaped, cname, true);
+                        let prevSingleUse = @pf.pfSingleUseAllowed;
+                        if (!isSingleUse) pf.pfSingleUseAllowed <- false;
+                        mapInsert(pf.pfActive, cname, true);
+                        let inlined = (ops.pfoBuildCallArgsInline)(calleeFd.fnParams, args1, sp, sc, calleeFd.fnBody);
+                        ops.pfoInMatchScrut <- inMatchScrut;
+                        let res = (ops.pfoOptInlined)(callerName, inlined, depth + 1);
+                        let _ = mapRemove(pf.pfActive, cname);
+                        pf.pfSingleUseAllowed <- prevSingleUse;
+                        Some(res)
+                    }
+                }
+            }
+        }
+    }
+}
+
+def collectScrutVars(tm: TaggedTerm, out: Map String Bool): Void = {
+    match tm.tnode {
+        TmMatch(s, Cons(arm, Nil)) if (
+            (match arm.caGuard { None -> true, Some(_) -> false })
+            && leafPatOk(arm.caPat)
+        ) -> collectScrutVarsInTerm(s, out),
+        _ -> (),
+    };
+    eachChild(tm, c -> collectScrutVars(c, out))
+}
+
+def visitProdFnRefs(
+    tm: TaggedTerm,
+    fns: Map String FunDef,
+    onDirect: String -> Void,
+    onEscape: String -> Void
+): Void = {
+    match tm.tnode {
+        TmApplyDir(vd, args) -> {
+            if (mapContains(fns, vd.vname)) onDirect(vd.vname);
+            if (isCFnPtrTypedIntrinsic(vd.vname)) {
+                match args {
+                    Cons(a0, _) -> match a0.tnode {
+                        TmLit(LitStr(targetFn)) -> if (mapContains(fns, targetFn)) onEscape(targetFn),
+                        _ -> (),
+                    },
+                    Nil -> (),
+                }
+            }
+        },
+        TmMakeCls(_, cls, _) -> {
+            if (mapContains(fns, cls.clsEntry)) onEscape(cls.clsEntry);
+            forEach(cls.clsFvs, fv -> if (mapContains(fns, fv)) onEscape(fv))
+        },
+        TmVar(v) -> if (mapContains(fns, v)) onEscape(v),
+        _ -> (),
+    };
+    eachChild(tm, c -> visitProdFnRefs(c, fns, onDirect, onEscape))
+}
+
+def scanProdReachTerm(
+    tm: TaggedTerm,
+    fns: Map String FunDef,
+    live: Map String Bool,
+    liveListRev: Cell (List String),
+    wl: Cell (List String)
+): Void = {
+    let mark = (nm: String) ->
+        if (markReachFn(fns, live, wl, nm)) liveListRev <- Cons(nm, @liveListRev);
+    visitProdFnRefs(tm, fns, mark, mark)
+}
+
+def scanProdUsesInTerm(
+    curFn: String,
+    fromGlobal: Bool,
+    tm: TaggedTerm,
+    fns: Map String FunDef,
+    directRefs: Map String Int,
+    soleCaller: Map String String,
+    escaped: Map String Bool
+): Void = {
+    let onEsc = (nm: String) -> mapInsert(escaped, nm, true);
+    visitProdFnRefs(
+        tm, fns,
+        nm -> {
+            if (fromGlobal) onEsc(nm)
+            else {
+                let next = (match mapGet(directRefs, nm) { Some(n) -> n, None -> 0 }) + 1;
+                mapInsert(directRefs, nm, next);
+                if (next == 1) mapInsert(soleCaller, nm, curFn)
+            }
+        },
+        onEsc
+    )
+}
+
+def fnIsProductWrapper(adtCtorCount: Map String Int, fd: FunDef): Bool =
+    termDirectlyProducesProduct(adtCtorCount, fd.fnBody)
+    || any(fd.fnParams, (p: VarDecl) -> bodyDestructuresParam(fd.fnBody, p.vname))
+
+def buildProdUseInfo(
+    ops: ProdFlattenOps,
+    allNames: List String,
+    globals: List GlobalValDef,
+    cExportSet: Map String Bool
+): (Map String Bool, Map String Int, Map String String, Map String Bool) = {
+    let fns = ops.pfoFns;
+    let live: Map String Bool = mapNew();
+    let liveListRev: Cell (List String) = cell Nil;
+    let wl: Cell (List String) = cell Nil;
+    let mark = (nm: String) ->
+        if (markReachFn(fns, live, wl, nm)) liveListRev <- Cons(nm, @liveListRev);
+    forEach(allNames, fnm -> forEach(mapGet(fns, fnm), (fd: FunDef) -> {
+        let isRoot =
+            fnm == "main"
+            || strStartsWith(fnm, "__ctor_")
+            || mapContains(cExportSet, fnm)
+            || mapContains(ops.pfoSkipFns, fnm)
+            || match fd.fnFvs {
+                Cons(_, _) -> false,
+                Nil ->
+                    !strStartsWith(fnm, "__inst_")
+                    && !strContains(fnm, "$icls$")
+                    && !strContains(fnm, "$cprop$")
+                    && !strContains(fnm, "$spec$")
+                    && !strContains(fnm, "$flat$")
+                    && !strContains(fnm, "$fus$")
+                    && !strContains(fnm, "$cpr$")
+                    && !strContains(fnm, "$acc$"),
+            };
+        if (isRoot) mark(fnm)
+    }));
+    forEach(globals, (gv: GlobalValDef) -> scanProdReachTerm(gv.gvInit, fns, live, liveListRev, wl));
+    drainReachWorklist(fns, wl, body -> scanProdReachTerm(body, fns, live, liveListRev, wl));
+    let directRefs: Map String Int = mapNew();
+    let soleCaller: Map String String = mapNew();
+    let escaped: Map String Bool = mapNew();
+    forEach(listRev(@liveListRev), fnm -> {
+        forEach(mapGet(fns, fnm), (fd: FunDef) -> {
+            if (
+                fnm == "main"
+                || strStartsWith(fnm, "__ctor_")
+                || mapContains(cExportSet, fnm)
+                || mapContains(ops.pfoSkipFns, fnm)
+                || (match fd.fnFvs { Cons(_, _) -> true, Nil -> false })
+                || termCallsFn(fd.fnBody, fnm)
+            ) mapInsert(escaped, fnm, true);
+            scanProdUsesInTerm(fnm, false, fd.fnBody, fns, directRefs, soleCaller, escaped)
+        })
+    });
+    forEach(globals, (gv: GlobalValDef) ->
+        scanProdUsesInTerm("", true, gv.gvInit, fns, directRefs, soleCaller, escaped)
+    );
+    (live, directRefs, soleCaller, escaped)
+}
+
+pub def flattenSingleUseProducts(
+    ops: ProdFlattenOps,
+    allNames: List String,
+    globals: List GlobalValDef,
+    cExportSet: Map String Bool
+): Void = {
+    let adtCtorCount = buildAdtCtorCounts(ops.pfoCtorMap);
+    let eligible: Map String Bool = mapNew();
+    let hasEligible = cell false;
+    forEach(allNames, fnm -> forEach(mapGet(ops.pfoFns, fnm), (fd: FunDef) -> {
+        if (
+            !mapContains(ops.pfoSkipFns, fnm)
+            && !mapContains(cExportSet, fnm)
+            && fnm != "main"
+            && !strStartsWith(fnm, "__ctor_")
+            && (match fd.fnFvs { Nil -> true, _ -> false })
+            && (
+                strStartsWith(fnm, "__inst_")
+                || termDirectlyProducesGenericOrTuple(fd.fnBody)
+                || any(fd.fnParams, (p: VarDecl) -> typeIsGenericOrTuple(schemeBody(p.vscm)))
+            )
+        ) {
+            mapInsert(eligible, fnm, true);
+            hasEligible <- true
+        }
+    }));
+    if (@hasEligible) {
+    let runPhase = (deferWrappers: Bool) -> {
+        let (live, directRefs, soleCaller, escaped) = buildProdUseInfo(ops, allNames, globals, cExportSet);
+        forEach(allNames, fnm -> if (mapContains(live, fnm) && !mapContains(ops.pfoSkipFns, fnm)) {
+            forEach(mapGet(ops.pfoFns, fnm), (fd0: FunDef) -> {
+                let deferFn =
+                    deferWrappers
+                    && !mapContains(escaped, fnm)
+                    && (match mapGet(directRefs, fnm) { Some(1) -> true, _ -> false })
+                    && (match mapGet(soleCaller, fnm) { Some(c) -> c != fnm && mapContains(live, c), None -> false })
+                    && ((strStartsWith(fnm, "__inst_") && fnIsProductWrapper(adtCtorCount, fd0))
+                        || termDirectlyProducesGenericOrTuple(fd0.fnBody));
+                if (!deferFn && termCallsAnyIn(fd0.fnBody, eligible)) {
+                    let curFd = cell fd0;
+                    let budget = cell 4096;
+                    let round = cell 0;
+                    while (@round < 32 && @budget > 0) {
+                        let fd = @curFd;
+                        let scrutVars: Map String Bool = mapNew();
+                        collectScrutVars(fd.fnBody, scrutVars);
+                        let active: Map String Bool = mapNew();
+                        mapInsert(active, fnm, true);
+                        let inlined = cell 0;
+                        let pf = ProdFlattenState {
+                            pfAdtCtorCount: adtCtorCount,
+                            pfDirectRefs: directRefs,
+                            pfSoleCaller: soleCaller,
+                            pfEscaped: escaped,
+                            pfScrutVars: scrutVars,
+                            pfActive: active,
+                            pfSingleUseAllowed: cell true,
+                            pfBudget: budget,
+                            pfInlined: inlined,
+                            pfUndoFns: cell Nil,
+                            pfUndoReserved: cell Nil,
+                            pfUndoFlatCls: cell Nil,
+                            pfUndoSpec: cell Nil,
+                        };
+                        let resOpt = (ops.pfoRunWithRollback)(pf, () -> {
+                            ops.pfoProdState <- Some(pf);
+                            let newBody = (ops.pfoOptFnBody)(fnm, fd);
+                            ops.pfoProdState <- None;
+                            (@inlined > 0, newBody)
+                        });
+                        match resOpt {
+                            Some(newBody) -> {
+                                let nextFd = withFunBody(fd, newBody);
+                                (ops.pfoStoreFn)(nextFd);
+                                curFd <- nextFd;
+                                round <- @round + 1
+                            },
+                            None -> round <- 32,
+                        }
+                    }
+                }
+            })
+        })
+    };
+    runPhase(true);
+    runPhase(false)
+    }
+}

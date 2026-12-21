@@ -1,15 +1,20 @@
 // Fuse a producer match with a chain of direct, single-use Sum eliminators.
 // Run on monomorphic Core before inlining obscures the forwarding arms.
 use std.control.{any, all, forEach}
-use std.list.{listMap, listRev, listNth}
-use std.map.{Map, mapGet, mapInsert}
+use std.list.{listMap, listRev, listNth, listLen, listIsEmpty}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use std.option.{Option, Some, None}
 use infer.VariantInfo
-use ast.{VarDecl, PatCtor, PatVar, patBindsName}
+use ast.{
+    Scheme, Span, VarDecl, Pattern, PatCtor, PatVar,
+    patBindsName, schemeBody, anyChild
+}
 use core.ir.{
-    TaggedTerm, FunDef, CoreArm, TmApplyDir, TmMatch, TmLet, TmMakeData, TmVar,
+    ClosureSpec, TaggedTerm, FunDef, CoreArm,
+    TmApplyDir, TmIf, TmLet, TmMakeCls, TmMatch, TmMakeData, TmVar,
     withFunBody, isVarTermNamed, distinctParams
 }
+use core.walk.{typesEqMod, termAndPatNodesBounded}
 
 // A forwarding arm may change only the argument it just destructured.
 // Check binders, not just positions: a pattern could shadow another parameter.
@@ -123,3 +128,149 @@ pub def fuseSumWriters(fns: Map String FunDef, names: List String, ctors: CtorMa
                 mapInsert(fns, name, withFunBody(fd, body))),
         _ -> (),
     }))
+
+// ============================================================================
+// Sum-Reader Fusion (moved from `core.hof`)
+// ============================================================================
+
+pub data ReaderFusionOps {
+    ReaderFusionOps {
+        rfoFns: Map String FunDef,
+        rfoCtorMap: CtorMap,
+        rfoSkipFns: Map String Bool,
+        rfoIdCnt: Cell Int,
+        rfoInlineParamsMatch: (List VarDecl, List TaggedTerm) -> Bool,
+        rfoInlineCall: (FunDef, List TaggedTerm, Span, Scheme) -> TaggedTerm,
+    },
+}
+
+// A reconstruction arm can move to a producer return site only when it
+// builds a result entirely from fields of this pattern. No guard, capture,
+// second lookup of the scrutinee or user computation crosses the boundary.
+def rebuildArm(a: CoreArm): Bool = match (a.caGuard, a.caBody.tnode) {
+    (None, TmMakeData(_, _, fields, _, _)) -> all(fields, x -> match x.tnode {
+        TmVar(v) -> patBindsName(a.caPat, v),
+        _ -> false,
+    }),
+    _ -> false,
+}
+
+def sumTag(ctorMap: CtorMap, pat: Pattern): Option (String, Int, Pattern) = match pat {
+    PatCtor(name, Cons(field, Nil)) -> {
+        let (owner, vi) = mapGet(ctorMap, name)?;
+        Some((owner, vi.tag, field))
+    },
+    _ -> None,
+}
+
+// Consume one layer of constructor patterns. Keep the original order and
+// binders. The final Ctor match still evaluates the whole payload once.
+def selectSumArms(ctorMap: CtorMap, arms: List CoreArm, tag: Int): Option (List CoreArm) = {
+    let rev = cell Nil;
+    for a in arms {
+        let (owner, t, field) = sumTag(ctorMap, a.caPat)?;
+        if (owner != "std.generic.Sum") None?
+        else if (t == tag) rev <- Cons(CoreArm { caPat: field, ..a }, @rev)
+    };
+    match @rev { Nil -> None, _ -> Some(listRev(@rev)) }
+}
+
+data ReaderFusion {
+    ReaderFusion {
+        rfOps: ReaderFusionOps,
+        rfResult: Scheme,
+        rfBudget: Cell Int,
+        rfSeen: Map String Bool,
+    },
+}
+
+def readPayload(
+    rf: ReaderFusion, payload: TaggedTerm, tag: Int, arms: List CoreArm, used: Cell Int
+): Option TaggedTerm = {
+    let bit = 1 << tag;
+    if ((@used & bit) != 0) None
+    else {
+        used <- @used | bit;
+        let selected = selectSumArms(rf.rfOps.rfoCtorMap, arms, tag)?;
+        let first = listNth(selected, 0)?;
+        let (owner, _, _) = sumTag(rf.rfOps.rfoCtorMap, first.caPat)?;
+        if (owner == "std.generic.Sum") readTail(rf, payload, selected, cell 0)
+        else if (owner == "std.generic.Ctor" && listLen(selected) == 1)
+            Some(TaggedTerm { tscm: rf.rfResult, tnode: TmMatch(payload, selected), ..payload })
+        else None
+    }
+}
+
+def hasCaptures(t: TaggedTerm): Bool = match t.tnode {
+    TmMakeCls(_, ClosureSpec(_, Cons(_, _)), _) -> true,
+    _ -> anyChild(t, hasCaptures),
+}
+
+// The budget is shared across both branches. Each producer may be opened
+// once, each return tag consumed once per layer. Never follow calls inside
+// the leaf payload (which may itself be a recursive reader).
+def readTail(
+    rf: ReaderFusion, t: TaggedTerm, arms: List CoreArm, used: Cell Int
+): Option TaggedTerm = match t.tnode {
+    TmApplyDir(vd, args) -> {
+        let ops = rf.rfOps;
+        let name = vd.vname;
+        let fd = mapGet(ops.rfoFns, name)?;
+        if (mapContains(rf.rfSeen, name) || mapContains(ops.rfoSkipFns, name)
+            || !listIsEmpty(fd.fnFvs) || !(ops.rfoInlineParamsMatch)(fd.fnParams, args)
+            || !typesEqMod(schemeBody(t.tscm), schemeBody(fd.fnBody.tscm))
+            || !termAndPatNodesBounded(fd.fnBody, rf.rfBudget) || hasCaptures(fd.fnBody)) None
+        else {
+            mapInsert(rf.rfSeen, name, true);
+            let body = (ops.rfoInlineCall)(fd, args, t.tspan, t.tscm);
+            readTail(rf, body, arms, used)
+        }
+    },
+    TmMakeCls(v, cls, body) -> {
+        let out = readTail(rf, body, arms, used)?;
+        Some(TaggedTerm { tscm: rf.rfResult, tnode: TmMakeCls(v, cls, out), ..t })
+    },
+    TmIf(cond, yes, no) -> {
+        let a = readTail(rf, yes, arms, used)?;
+        let b = readTail(rf, no, arms, used)?;
+        Some(TaggedTerm { tscm: rf.rfResult, tnode: TmIf(cond, a, b), ..t })
+    },
+    TmLet(v, rhs, body) -> match body.tnode {
+        TmMakeData("std.generic.Sum", tag, Cons(x, Nil), _, _) if (isVarTermNamed(x, v.vname)) ->
+            readPayload(rf, rhs, tag, arms, used),
+        _ -> {
+            let out = readTail(rf, body, arms, used)?;
+            Some(TaggedTerm { tscm: rf.rfResult, tnode: TmLet(v, rhs, out), ..t })
+        },
+    },
+    TmMakeData("std.generic.Sum", tag, Cons(payload, Nil), _, _) ->
+        readPayload(rf, payload, tag, arms, used),
+    _ -> None,
+}
+
+pub def fuseSumReader(ops: ReaderFusionOps, t: TaggedTerm): Option TaggedTerm = match t.tnode {
+    TmLet(v, producer, body) -> match body.tnode {
+        TmMatch(s, arms) if (isVarTermNamed(s, v.vname)) -> {
+            let first = listNth(arms, 0)?;
+            let (owner, _, _) = sumTag(ops.rfoCtorMap, first.caPat)?;
+            // Count the entire consumer (including patterns) and all
+            // producer bodies against one limit before opening each body.
+            let budget = cell 2048;
+            if (owner != "std.generic.Sum" || !termAndPatNodesBounded(t, budget)
+                || !all(arms, rebuildArm)) None
+            else {
+                let rf = ReaderFusion {
+                    rfOps: ops, rfResult: t.tscm, rfBudget: budget, rfSeen: mapNew()
+                };
+                // Cloning closed bodies can only advance the fresh binder
+                // supply. Restore it on a declined rewrite.
+                let saved = @ops.rfoIdCnt;
+                let out = readTail(rf, producer, arms, cell 0);
+                match out { None -> ops.rfoIdCnt <- saved, _ -> () };
+                out
+            }
+        },
+        _ -> None,
+    },
+    _ -> None,
+}
