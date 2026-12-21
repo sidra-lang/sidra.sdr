@@ -2,23 +2,8 @@
 # Regression & soundness tests for per-function Fiber suspension analysis and TLAB inlining (Wave 1-C / R3)
 set -eu
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-SIDRA_BIN="${SIDRA_BIN:-$ROOT_DIR/build/sidra2}"
-SIDRA_RUNTIME="${SIDRA_RUNTIME:-$ROOT_DIR/build/libsidra_runtime.a}"
-case "$SIDRA_BIN" in
-    /*) ;;
-    *) SIDRA_BIN="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")" ;;
-esac
-case "$SIDRA_RUNTIME" in
-    /*) ;;
-    *) SIDRA_RUNTIME="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")" ;;
-esac
-CC="${CC:-clang}"
-EXE_EXT="${EXE_EXT:-}"
-
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_tlab_inline.XXXXXX")"
-trap 'rm -rf "$TMP_DIR"' EXIT
+SIDRA_TEST_PREFIX="sidra_tlab_inline"
+. "$(dirname "$0")/lib_llvm_test.sh"
 
 # Helper: extract LLVM IR function body for a given Sidra function name
 extract_fn_ir() {
@@ -218,7 +203,7 @@ fi
 #          calls a suspending runtime primitive (@sdr_fiber_yield / @sdr_fiber_await / ...)
 #          may contain @__sdr_tls_thread or @llvm.threadlocal.address!
 "$CC" -O2 -S -emit-llvm -Wno-override-module -x ir "$TMP_DIR/tlab_boundary.ll" -o "$TMP_DIR/tlab_boundary_opt.ll"
-python3 - "$TMP_DIR/tlab_boundary_opt.ll" << 'PYEOF'
+"$PYTHON" - "$TMP_DIR/tlab_boundary_opt.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
 fns = re.findall(r'^(define [^\n]+\{(?:.*?)^\})', ir, re.M | re.S)
@@ -555,29 +540,68 @@ esac
 echo "=== 6. Multi-CGU incremental cache invalidation when callee becomes suspending ==="
 PROJ_DIR="$TMP_DIR/cgu_cache_proj"
 CACHE_DIR="$TMP_DIR/cgu_cache_store"
-mkdir -p "$PROJ_DIR/src" "$CACHE_DIR"
+CAP_V1="$TMP_DIR/cgu_cap_v1"
+CAP_V2="$TMP_DIR/cgu_cap_v2"
+mkdir -p "$PROJ_DIR/src" "$CACHE_DIR" "$CAP_V1" "$CAP_V2"
+
+cat > "$TMP_DIR/cc_cap.sh" << 'EOF'
+#!/bin/sh
+set -eu
+is_ir=0
+ir_src=""
+for arg in "$@"; do
+    if [ "$is_ir" -eq 1 ]; then ir_src="$arg"; is_ir=0
+    elif [ "$arg" = "ir" ]; then is_ir=1; fi
+done
+if [ -n "$ir_src" ] && [ -n "${CAP_IR_DIR:-}" ]; then
+    mkdir -p "$CAP_IR_DIR"
+    tmp_ir="$CAP_IR_DIR/cgu_$$.ll"
+    n=0
+    while [ -e "$tmp_ir" ]; do n=$((n + 1)); tmp_ir="$CAP_IR_DIR/cgu_$$_${n}.ll"; done
+    if [ "$ir_src" = "-" ]; then
+        cat > "$tmp_ir"
+        exec "$REAL_CC" "$@" < "$tmp_ir"
+    elif [ -f "$ir_src" ]; then
+        cp "$ir_src" "$tmp_ir"
+    fi
+fi
+exec "$REAL_CC" "$@"
+EOF
+chmod +x "$TMP_DIR/cc_cap.sh"
+
 cat > "$PROJ_DIR/sidra.toml" << 'EOF'
 [package]
 name = "tlab_cgu_cache"
 version = "0.1.0"
 EOF
+# Recursive helper so Core inlining preserves the cross-module call edge mod_a.work -> mod_b.maybeYield
 cat > "$PROJ_DIR/src/mod_b.sdr" << 'EOF'
-pub def maybeYield(x: Int): Int = x + 1
+pub def maybeYield(x: Int, k: Int): Int =
+    if (k <= 0) x + 1 else maybeYield(x, k - 1)
 EOF
 cat > "$PROJ_DIR/src/mod_a.sdr" << 'EOF'
 use mod_b.maybeYield
-data Pair { Pair(Int, Pair), EndP }
-pub def work(n: Int): Int = {
+pub data Pair { Pair(Int, Pair), EndP }
+pub def work(n: Int): Pair = {
     let i = cell 0;
-    let acc = cell 0;
+    let xs: Cell Pair = cell EndP;
     while (@i < n) {
         let cur = @i;
-        let a = Pair(cur, EndP);
-        let v = maybeYield(cur);
-        let b = Pair(v, a);
-        let s = match b { Pair(x, Pair(y, _)) -> x + y, _ -> 0 };
-        acc <- @acc + s;
+        let a = Pair(cur, @xs);
+        let v = maybeYield(cur, 1);
+        xs <- Pair(v, a);
         i <- cur + 1
+    };
+    @xs
+}
+pub def sumPair(p: Pair): Int = {
+    let acc = cell 0;
+    let cur = cell p;
+    while (match @cur { EndP -> false, Pair(_, _) -> true }) {
+        match @cur {
+            Pair(v, rest) -> { acc <- @acc + v; cur <- rest },
+            EndP -> (),
+        }
     };
     @acc
 }
@@ -585,44 +609,204 @@ EOF
 cat > "$PROJ_DIR/src/main.sdr" << 'EOF'
 use std.conc.{fiberScope, scopeSpawn, fiberAwait}
 use std.str.intToStr
-use mod_a.work
+use mod_a.{work, sumPair}
 def main(): Void = {
     let ans = fiberScope(s -> {
-        let f1 = scopeSpawn(s, () -> work(200));
-        let f2 = scopeSpawn(s, () -> work(200));
+        let f1 = scopeSpawn(s, () -> sumPair(work(60)));
+        let f2 = scopeSpawn(s, () -> sumPair(work(60)));
         fiberAwait(f1) + fiberAwait(f2)
     });
     printLn(intToStr(ans))
 }
 EOF
 
-(cd "$PROJ_DIR" && XDG_CACHE_HOME="$CACHE_DIR" "$SIDRA_BIN" build -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/cgu_v1$EXE_EXT" >/dev/null)
+(cd "$PROJ_DIR" && SIDRA_CACHE_DIR="$CACHE_DIR" REAL_CC="$CC" CAP_IR_DIR="$CAP_V1" CC="$TMP_DIR/cc_cap.sh" "$SIDRA_BIN" build -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/cgu_v1$EXE_EXT" >/dev/null)
 V1_OUT="$(SIDRA_THREADS=4 "$TMP_DIR/cgu_v1$EXE_EXT")"
+
+# Verify v1 captured multi-CGU IR has real cross-module call to mod_b.maybeYield and >=2 inlineable TLAB calls
+"$PYTHON" - "$CAP_V1" << 'PYEOF'
+import glob, os, re, sys
+work_defs = []
+for f in sorted(glob.glob(os.path.join(sys.argv[1], "*.ll"))):
+    ir = open(f, encoding="utf-8").read()
+    m = re.search(r'^(define [^\n]*@"?__sdr_fn_mod_a\.work"?\([^\n]*\{(?:.*?)^\})', ir, re.M | re.S)
+    if m and not m.group(1).startswith("define available_externally"):
+        work_defs.append(m.group(1))
+assert work_defs, "v1 captured CGU IR missing define for mod_a.work"
+body = work_defs[0]
+assert "@__sdr_fn_mod_b.maybeYield(" in body or '@"__sdr_fn_mod_b.maybeYield"(' in body, (
+    f"v1 mod_a.work lost cross-module call to mod_b.maybeYield:\n{body}"
+)
+tlab_calls = re.findall(r'[^\n]*@__sdr_tlab_alloc_\w+[^\n]*', body)
+assert len(tlab_calls) >= 2, f"expected >=2 TLAB calls in v1 mod_a.work, got {len(tlab_calls)}:\n{body}"
+assert all("noinline" not in c for c in tlab_calls), f"v1 non-suspending mod_a.work should inline TLAB:\n{body}"
+PYEOF
 
 # Now mutate ONLY mod_b.sdr to call fiberYield(); mod_a.sdr is untouched!
 cat > "$PROJ_DIR/src/mod_b.sdr" << 'EOF'
 use std.conc.fiberYield
-pub def maybeYield(x: Int): Int = { fiberYield(); x + 1 }
+pub def maybeYield(x: Int, k: Int): Int =
+    if (k <= 0) { fiberYield(); x + 1 } else maybeYield(x, k - 1)
 EOF
 
-(cd "$PROJ_DIR" && XDG_CACHE_HOME="$CACHE_DIR" SIDRA_CACHE_STATS=1 "$SIDRA_BIN" build -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/cgu_v2$EXE_EXT" 2>"$TMP_DIR/cgu_v2.stats" >/dev/null)
+(cd "$PROJ_DIR" && SIDRA_CACHE_DIR="$CACHE_DIR" SIDRA_CACHE_STATS=1 REAL_CC="$CC" CAP_IR_DIR="$CAP_V2" CC="$TMP_DIR/cc_cap.sh" "$SIDRA_BIN" build -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/cgu_v2$EXE_EXT" 2>"$TMP_DIR/cgu_v2.stats" >/dev/null)
 V2_OUT="$(SIDRA_THREADS=4 "$TMP_DIR/cgu_v2$EXE_EXT")"
 if [ "$V1_OUT" != "$V2_OUT" ]; then
     echo "FAIL [cgu_cache_inval]: v1=$V1_OUT vs v2=$V2_OUT" >&2
     exit 1
 fi
-# Also verify emitted IR for v2 has noinline on TLAB calls in mod_a.work
-(cd "$PROJ_DIR" && "$SIDRA_BIN" build --no-cache -O2 -e -o "$TMP_DIR/cgu_v2.ll" >/dev/null)
-WORK_IR="$(extract_fn_ir "$TMP_DIR/cgu_v2.ll" "@__sdr_fn_mod_a\\.work")"
-if [ -z "$WORK_IR" ] || printf '%s\n' "$WORK_IR" | grep "__sdr_tlab_alloc_" | grep -qv "noinline"; then
-    echo "FAIL [cgu_cache_ir]: mod_a.work must retain noinline after mod_b.maybeYield suspends" >&2
-    printf '%s\n' "$WORK_IR" >&2
+
+# Verify mod_a CGU was genuinely recompiled in v2 (captured in CAP_V2), retains real call + >=2 TLAB calls
+# ALL marked noinline, and after clang -O2 has ZERO TLS accesses in mod_a.work!
+"$PYTHON" - "$CAP_V2" "$CC" "$TMP_DIR/cgu_v2_work_opt.ll" << 'PYEOF'
+import glob, os, re, subprocess, sys
+cap_dir, cc, opt_out = sys.argv[1:4]
+work_file = None
+work_body = None
+for f in sorted(glob.glob(os.path.join(cap_dir, "*.ll"))):
+    ir = open(f, encoding="utf-8").read()
+    m = re.search(r'^(define [^\n]*@"?__sdr_fn_mod_a\.work"?\([^\n]*\{(?:.*?)^\})', ir, re.M | re.S)
+    if m and not m.group(1).startswith("define available_externally"):
+        work_file = f
+        work_body = m.group(1)
+        break
+assert work_file is not None, (
+    f"mod_a CGU was NOT recompiled in v2 (stale CGU cache hit)! captured={sorted(os.listdir(cap_dir))}"
+)
+assert "@__sdr_fn_mod_b.maybeYield(" in work_body or '@"__sdr_fn_mod_b.maybeYield"(' in work_body, (
+    f"v2 mod_a.work lost cross-module call to mod_b.maybeYield:\n{work_body}"
+)
+tlab_calls = re.findall(r'[^\n]*@__sdr_tlab_alloc_\w+[^\n]*', work_body)
+assert len(tlab_calls) >= 2, f"expected >=2 TLAB calls in v2 mod_a.work, got {len(tlab_calls)}:\n{work_body}"
+assert all("noinline" in c for c in tlab_calls), f"v2 mod_a.work TLAB calls must all carry noinline:\n{work_body}"
+
+subprocess.run([cc, "-O2", "-S", "-emit-llvm", "-Wno-override-module", "-x", "ir", work_file, "-o", opt_out], check=True)
+opt_ir = open(opt_out, encoding="utf-8").read()
+m_opt = re.search(r'^(define [^\n]*@"?__sdr_fn_mod_a\.work"?\([^\n]*\{(?:.*?)^\})', opt_ir, re.M | re.S)
+assert m_opt, "v2 mod_a.work missing from post-O2 CGU IR"
+assert "@__sdr_tls_thread" not in m_opt.group(1) and "@llvm.threadlocal.address" not in m_opt.group(1), (
+    f"TLS access leaked into recompiled v2 mod_a.work after clang -O2:\n{m_opt.group(1)}"
+)
+PYEOF
+
+echo "=== 7. C callback (fnPtrTyped) as the ONLY Fiber entry preserves noinline & zero TLS across yield ==="
+cat > "$TMP_DIR/cb_invoke.c" << 'EOF'
+#include <stdint.h>
+int64_t sdr_tlab_cb_invoke(int64_t (*f)(int64_t), int64_t n) { return f(n); }
+EOF
+cat > "$TMP_DIR/cb_fiber_only.sdr" << 'EOF'
+use sys.ffi.fnPtrTyped
+use std.conc.{fiberSpawn, fiberAwait, fiberYield}
+extern "sdr_tlab_cb_invoke" def invoke(f: CFnPtr (Int -> Int), n: Int): Int
+data Node { End, Link(Int, Node) }
+pub def work(n: Int): Node = {
+    let i = cell 0;
+    let xs: Cell Node = cell End;
+    while (@i < n) {
+        xs <- Link(@i, @xs);
+        fiberYield();
+        xs <- Link(@i + 1, @xs);
+        i <- @i + 1
+    };
+    @xs
+}
+def entry(n: Int): Int = fiberAwait(fiberSpawn(() -> match work(n) { End -> 0, Link(k, _) -> k }))
+def main(): Int = invoke(fnPtrTyped(entry), 42)
+EOF
+
+"$SIDRA_BIN" --no-project --no-cache -O2 -e "$TMP_DIR/cb_fiber_only.sdr" -o "$TMP_DIR/cb_fiber_only.ll"
+"$CC" -O2 -S -emit-llvm -Wno-override-module -x ir "$TMP_DIR/cb_fiber_only.ll" -o "$TMP_DIR/cb_fiber_only_opt.ll"
+"$PYTHON" - "$TMP_DIR/cb_fiber_only.ll" "$TMP_DIR/cb_fiber_only_opt.ll" << 'PYEOF'
+import re, sys
+pre_ir = open(sys.argv[1], encoding="utf-8").read()
+opt_ir = open(sys.argv[2], encoding="utf-8").read()
+
+m_work = re.search(r'^(define [^\n]*@"?__sdr_fn_work"?\([^\n]*\{(?:.*?)^\})', pre_ir, re.M | re.S)
+assert m_work, "missing @__sdr_fn_work in cb_fiber_only pre-O2 IR"
+tlab_calls = re.findall(r'[^\n]*@__sdr_tlab_alloc_\w+[^\n]*', m_work.group(1))
+assert len(tlab_calls) >= 2, f"expected >=2 TLAB calls in cb_fiber_only work:\n{m_work.group(1)}"
+assert all("noinline" in c for c in tlab_calls), f"cb_fiber_only work TLAB calls must all carry noinline:\n{m_work.group(1)}"
+
+fns = re.findall(r'^(define [^\n]+\{(?:.*?)^\})', opt_ir, re.M | re.S)
+susp_checked = 0
+for fn in fns:
+    if "@sdr_fiber_yield(" in fn:
+        susp_checked += 1
+        assert "@__sdr_tls_thread" not in fn and "@llvm.threadlocal.address" not in fn, (
+            f"TLS access leaked across sdr_fiber_yield in callback-only Fiber program:\n{fn}"
+        )
+assert susp_checked >= 1, f"expected >=1 post-O2 function calling @sdr_fiber_yield, found {susp_checked}"
+PYEOF
+
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
+    -x ir "$TMP_DIR/cb_fiber_only.ll" -x c "$TMP_DIR/cb_invoke.c" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS \
+    -o "$TMP_DIR/cb_fiber_only$EXE_EXT"
+set +e
+"$TMP_DIR/cb_fiber_only$EXE_EXT"
+CB_RC=$?
+set -e
+if [ "$CB_RC" -ne 42 ]; then
+    echo "FAIL [cb_fiber_only_run]: expected exit code 42, got $CB_RC" >&2
     exit 1
 fi
-# Ensure mod_a CGU was NOT falsely pre-cached when mod_b flipped to suspending (cgu_miss >= 2: mod_b + mod_a)
-if grep -q "cgu_pre_hit=2" "$TMP_DIR/cgu_v2.stats"; then
-    echo "FAIL [cgu_cache_stale]: mod_a CGU should have been invalidated when mod_b became suspending" >&2
-    cat "$TMP_DIR/cgu_v2.stats" >&2
+
+echo "=== 8. Native one-shot Layer-3 algebraic effect (suspend/resume) preserves noinline & zero TLS ==="
+cat > "$TMP_DIR/l3_oneshot_eff.sdr" << 'EOF'
+effect Pause { def step(x: Int): Int }
+data Node { End, Link(Int, Node) }
+pub def work(n: Int): Node / Pause = {
+    let i = cell 0;
+    let xs: Cell Node = cell End;
+    while (@i < n) {
+        xs <- Link(@i, @xs);
+        let j = Pause.step(@i);
+        xs <- Link(j, @xs);
+        i <- @i + 1
+    };
+    @xs
+}
+def main(): Int = match work(42) {
+    End -> 0,
+    Link(k, _) -> k,
+    effect Pause.step(x), k -> resumeWith(k, x + 1),
+}
+EOF
+
+"$SIDRA_BIN" --no-project --no-cache -O2 -e "$TMP_DIR/l3_oneshot_eff.sdr" -o "$TMP_DIR/l3_oneshot_eff.ll"
+"$CC" -O2 -S -emit-llvm -Wno-override-module -x ir "$TMP_DIR/l3_oneshot_eff.ll" -o "$TMP_DIR/l3_oneshot_eff_opt.ll"
+"$PYTHON" - "$TMP_DIR/l3_oneshot_eff.ll" "$TMP_DIR/l3_oneshot_eff_opt.ll" << 'PYEOF'
+import re, sys
+pre_ir = open(sys.argv[1], encoding="utf-8").read()
+opt_ir = open(sys.argv[2], encoding="utf-8").read()
+
+# Must actually lower to native Layer-3 Fiber effect runtime primitives (never vacuous)
+for sym in ("@sdr_eff_run(", "@sdr_eff_suspend(", "@sdr_eff_resume("):
+    assert sym in pre_ir, f"expected native Layer-3 primitive {sym} in l3_oneshot_eff pre-O2 IR"
+
+m_work = re.search(r'^(define [^\n]*@"?__sdr_fn_work"?\([^\n]*\{(?:.*?)^\})', pre_ir, re.M | re.S)
+assert m_work, "missing @__sdr_fn_work in l3_oneshot_eff pre-O2 IR"
+tlab_calls = re.findall(r'[^\n]*@__sdr_tlab_alloc_\w+[^\n]*', m_work.group(1))
+assert len(tlab_calls) >= 2, f"expected >=2 TLAB calls in l3_oneshot_eff work:\n{m_work.group(1)}"
+assert all("noinline" in c for c in tlab_calls), f"l3_oneshot_eff work TLAB calls must all carry noinline:\n{m_work.group(1)}"
+
+fns = re.findall(r'^(define [^\n]+\{(?:.*?)^\})', opt_ir, re.M | re.S)
+eff_checked = 0
+for fn in fns:
+    if any(p in fn for p in ("@sdr_eff_suspend(", "@sdr_eff_resume(", "@sdr_eff_run(")):
+        eff_checked += 1
+        assert "@__sdr_tls_thread" not in fn and "@llvm.threadlocal.address" not in fn, (
+            f"TLS access leaked into Layer-3 effect suspend/resume function after clang -O2:\n{fn}"
+        )
+assert eff_checked >= 2, f"expected >=2 post-O2 functions calling sdr_eff_{{run,suspend,resume}}, found {eff_checked}"
+PYEOF
+
+"$SIDRA_BIN" --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" "$TMP_DIR/l3_oneshot_eff.sdr" -o "$TMP_DIR/l3_oneshot_eff$EXE_EXT"
+set +e
+"$TMP_DIR/l3_oneshot_eff$EXE_EXT"
+EFF_RC=$?
+set -e
+if [ "$EFF_RC" -ne 42 ]; then
+    echo "FAIL [l3_oneshot_eff_run]: expected exit code 42, got $EFF_RC" >&2
     exit 1
 fi
 
