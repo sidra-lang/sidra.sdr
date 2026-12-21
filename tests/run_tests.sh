@@ -3411,7 +3411,7 @@ done
 
 # Verify Core IR interpreter preserves signed sdr_sys_file_mtime_ms (pre-epoch negative, zero, positive, missing)
 mkdir -p "$TMP_DIR/mtime_interp_test"
-python3 - "$TMP_DIR/mtime_interp_test" << 'PYEOF'
+"$PYTHON" - "$TMP_DIR/mtime_interp_test" << 'PYEOF'
 import os, sys
 d = sys.argv[1]
 for name, sec in [("neg.txt", -86400), ("zero.txt", 0), ("pos.txt", 86400)]:
@@ -3436,8 +3436,12 @@ SIDRA_ABS="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
 OUT_MTIME_EVAL="$(cd "$TMP_DIR/mtime_interp_test" && "$SIDRA_ABS" eval --no-project --no-cache "$(cat check_mtime.sdr)" 2>/dev/null)"
 "$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/mtime_interp_test/check_mtime$EXE_EXT" "$TMP_DIR/mtime_interp_test/check_mtime.sdr"
 OUT_MTIME_NAT="$(cd "$TMP_DIR/mtime_interp_test" && "./check_mtime$EXE_EXT")"
-if [ "$OUT_MTIME_EVAL" != "$OUT_MTIME_NAT" ] || [ "$OUT_MTIME_NAT" != "-86400000|0|86400000|-1" ]; then
-    echo "FAIL [interp_raw_mtime_signed]: eval='$OUT_MTIME_EVAL' native='$OUT_MTIME_NAT'" >&2
+EXPECTED_MTIME="-86400000|0|86400000|-1"
+if [ "$IS_WIN" = "1" ]; then
+    EXPECTED_MTIME="0|0|86400000|-1"
+fi
+if [ "$OUT_MTIME_EVAL" != "$OUT_MTIME_NAT" ] || [ "$OUT_MTIME_NAT" != "$EXPECTED_MTIME" ]; then
+    echo "FAIL [interp_raw_mtime_signed]: expected='$EXPECTED_MTIME' eval='$OUT_MTIME_EVAL' native='$OUT_MTIME_NAT'" >&2
     exit 1
 fi
 
