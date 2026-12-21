@@ -30,11 +30,12 @@ use core.{
     CoreProgram, FunDef, GlobalValDef, ExternDef, KCtx, EscapeInfo, withFunBody, defineFn, mkEtaParamsAndArgs, eraseContractsTerm, inlineTinyLeafFns, isEligibleTinyLeafFn, rewriteTermInlineLeaves, runMonomorphizationWorklist, termHasCheckedOp, transLambda, transformForm
 }
 use core.ir.{Instantiation, MonoReplCtx, isTypeConcrete, defaultPhantomType, sanitizePhantomTerm}
-use core.mono.{rewriteCallsInTermBound, sanitizeVarDecls}
+use core.mono.{rewriteCallsInTermBound, cleanMonoFunDef}
 use core.boundary.{formContainsBoundaryOrTry, lowerFormBoundariesAndTries}
 use core.effects.arm.{checkEffectTierLints, checkEffectTierLintsCollect}
 use core.effects.lowerEffectsInCoreMode
-use core.contracts.{lowerContractsInProgramFns, lowerTailRecInProgramFns, tryLowerTailRecFn}
+use core.contracts.{lowerContractsInProgramFns}
+use core.tailrec.{lowerTailRecInProgramFns, tryLowerTailRecFn}
 use core.escape.{ParamEscapeSeed, adtMayBeInlineCell, runEscapeAnalysis, runEscapeAnalysisWithTables, updateEscapeAnalysisForChangedFns, runEscapeLayoutOnly, uniquifyCollidingCellBinders}
 use core.layout.{newLayoutEnv, unboxedAdtSpecIn}
 use core.fusion.{fuseCoreStreams}
@@ -85,6 +86,155 @@ def isPrunableOptimizedFn(fnName: String, fd: FunDef, liftedFns: Map String Bool
             || strContains(fnName, "$acc$"),
     }
 
+def emptyEscapeInfo(): EscapeInfo = EscapeInfo {
+    escRecAdts: mapNew(),
+    escInlineCycleAdts: mapNew(),
+    escFnStackVars: mapNew(),
+    escFnHasStack: mapNew(),
+    escFnScopedAllocs: mapNew(),
+    escContainerPlans: mapNew(),
+    escRegionScopes: mapNew(),
+    escRegionCallees: mapNew(),
+}
+
+def mergeUniqueStrLists(a: List String, b: List String): List String = match (a, b) {
+    (Nil, ds) -> ds,
+    (ds, Nil) -> ds,
+    _ -> sortUniqueStrings(listAppend(a, b)),
+}
+
+def isCoreDefPoly(scm: ast.Scheme): Bool = match ast.schemeTypeParams(scm) {
+    Nil -> !isTypeConcrete(schemeBody(scm)),
+    _ -> true,
+}
+
+def mapEntriesToList(m: Map String a): List (String, a) = {
+    let rev = cell Nil;
+    forEach(vecToList(mapKeys(m)), k ->
+        forEach(mapGet(m, k), v -> rev <- Cons((k, v), @rev))
+    );
+    listRev(@rev)
+}
+
+def mapFromEntries(entries: List (String, a), cap: Int): Map String a = {
+    let m: Map String a = mapWithCapacity(cap);
+    forEach(entries, kv -> { let (k, v) = kv; mapInsert(m, k, v) });
+    m
+}
+
+def setFromKeys(keys: List String, cap: Int): Map String Bool = {
+    let m: Map String Bool = mapWithCapacity(cap);
+    forEach(keys, k -> mapInsert(m, k, true));
+    m
+}
+
+def buildCtorMap(adtReg: Map String AdtInfo, adtNames: List String): (Map String (String, VariantInfo), Vec String) = {
+    let ctorMap: Map String (String, VariantInfo) = mapWithCapacity(128);
+    let adtVec: Vec String = vecNew();
+    forEach(adtNames, adtName -> {
+        vecPush(adtVec, adtName);
+        forEach(mapGet(adtReg, adtName), ainfo ->
+            forEach(ainfo.variants, (vi: VariantInfo) -> mapInsert(ctorMap, vi.vname, (adtName, vi)))
+        )
+    });
+    (ctorMap, adtVec)
+}
+
+def buildInstanceTable(instanceReg: List InstanceInfo): (SymTable, Map Int (List InstanceInfo)) = {
+    let syms = symTableNew();
+    let instByConcept: Map Int (List InstanceInfo) = mapWithCapacity(64);
+    forEach(listRev(instanceReg), (inst: InstanceInfo) -> {
+        let cid = symIntern(syms, inst.conceptName);
+        let existing = mapGet(instByConcept, cid) ?? Nil;
+        mapInsert(instByConcept, cid, Cons(inst, existing))
+    });
+    (syms, instByConcept)
+}
+
+def newKCtx(
+    currentFn: String,
+    globalFns: Map String FunDef,
+    globalValSet: Map String Bool,
+    externs: Map String ExternDef,
+    topDirect: Map String String,
+    liftedFnSet: Map String Bool,
+    adtReg: Map String AdtInfo,
+    adtNames: Vec String,
+    ctorMap: Map String (String, VariantInfo),
+    conceptReg: Map String ConceptInfo,
+    instanceReg: List InstanceInfo,
+    constraintInstances: List InstanceInfo,
+    defAutoConstraints: Map String (List ast.ConstraintSpec),
+    syms: SymTable,
+    instanceByConcept: Map Int (List InstanceInfo),
+    conceptMethods: Map String (String, Int),
+    effectReg: Map String EffectInfo,
+    contractMode: ContractMode,
+    verifiedFns: Map String Bool,
+    origFnNames: Map String String,
+    replCtx: Option MonoReplCtx
+): KCtx = KCtx {
+    kCount: cell 0,
+    kCurrentFn: cell currentFn,
+    kLocalEnv: cell Nil,
+    kLocalDirect: cell Nil,
+    kPolyLifted: cell Nil,
+    kLocalRenames: cell Nil,
+    kGlobalFns: globalFns,
+    kAllFnNames: vecNew(),
+    kGlobalValsRev: cell Nil,
+    kGlobalValSet: globalValSet,
+    kExterns: externs,
+    kExternNamesRev: cell Nil,
+    kTopDirect: topDirect,
+    kLiftedClosures: mapNew(),
+    kLiftedFnSet: liftedFnSet,
+    kAdtReg: adtReg,
+    kAdtNames: adtNames,
+    kCtorMap: ctorMap,
+    kConceptReg: conceptReg,
+    kInstanceReg: instanceReg,
+    kConstraintInstances: constraintInstances,
+    kDefAutoConstraints: defAutoConstraints,
+    kQueryCtx: cell None,
+    kSyms: syms,
+    kInstanceByConcept: instanceByConcept,
+    kConceptMethods: conceptMethods,
+    kEffectReg: effectReg,
+    kContractMode: contractMode,
+    kVerifiedFns: verifiedFns,
+    kOrigFnNames: origFnNames,
+    kMonoClsOwner: mapNew(),
+    kReplCtx: replCtx,
+    kInstantiatedPoly: mapNew(),
+    kUnseededPolyRev: cell Nil,
+    kErr: cell None,
+}
+
+def lowerTailRecForMode(
+    ctx: KCtx,
+    fns: Map String FunDef,
+    fnNames: List String,
+    lookupFn: String -> Option FunDef,
+    externs: Map String ExternDef,
+    mode: ContractMode
+): Void = match mode {
+    ContractKeep -> (),
+    ContractCheck -> lowerTailRecInProgramFns(ctx, fns, fnNames, lookupFn, externs, true),
+    ContractErase -> lowerTailRecInProgramFns(ctx, fns, fnNames, lookupFn, externs, false),
+}
+
+def markLiveRef(
+    nm: String,
+    table: Map String a,
+    seen: Map String Bool,
+    wl: Cell (List String)
+): Void =
+    if (!mapContains(seen, nm) && mapContains(table, nm)) {
+        mapInsert(seen, nm, true);
+        wl <- Cons(nm, @wl)
+    }
+
 def scanLiveRefsInTerm(
     tm: TaggedTerm,
     fns: Map String FunDef,
@@ -94,16 +244,8 @@ def scanLiveRefsInTerm(
     wl: Cell (List String),
     gwl: Cell (List String)
 ): Void = {
-    let markFn = (nm: String) ->
-        if (!mapContains(live, nm) && mapContains(fns, nm)) {
-            mapInsert(live, nm, true);
-            wl <- Cons(nm, @wl)
-        };
-    let markGlob = (nm: String) ->
-        if (!mapContains(liveGlobs, nm) && mapContains(globMap, nm)) {
-            mapInsert(liveGlobs, nm, true);
-            gwl <- Cons(nm, @gwl)
-        };
+    let markFn = (nm: String) -> markLiveRef(nm, fns, live, wl);
+    let markGlob = (nm: String) -> markLiveRef(nm, globMap, liveGlobs, gwl);
     match tm.tnode {
         TmApplyDir(vd, args) -> {
             markFn(vd.vname);
@@ -130,6 +272,35 @@ def scanLiveRefsInTerm(
     };
     eachChild(tm, c -> scanLiveRefsInTerm(c, fns, globMap, live, liveGlobs, wl, gwl))
 }
+
+def drainLiveRefWorklist(
+    fns: Map String FunDef,
+    globMap: Map String GlobalValDef,
+    live: Map String Bool,
+    liveGlobs: Map String Bool,
+    wl: Cell (List String),
+    gwl: Cell (List String)
+): Void =
+    while ((match @wl { Nil -> false, _ -> true }) || (match @gwl { Nil -> false, _ -> true })) {
+        match @wl {
+            Cons(cur, rest) -> {
+                wl <- rest;
+                forEach(mapGet(fns, cur), (fd: FunDef) ->
+                    scanLiveRefsInTerm(fd.fnBody, fns, globMap, live, liveGlobs, wl, gwl)
+                )
+            },
+            Nil -> (),
+        };
+        match @gwl {
+            Cons(gcur, grest) -> {
+                gwl <- grest;
+                forEach(mapGet(globMap, gcur), (gv: GlobalValDef) ->
+                    scanLiveRefsInTerm(gv.gvInit, fns, globMap, live, liveGlobs, wl, gwl)
+                )
+            },
+            Nil -> (),
+        }
+    }
 
 def buildNativeLinkRoots(
     exports: List String,
@@ -160,11 +331,7 @@ pub def pruneNativeExecutable(prog: CoreProgram, exports: List String): CoreProg
         prog.coreFns, prog.coreFnNames, prog.coreGlobals, prog.coreExterns, prog.coreCExports, prog.coreCtors,
         prog.coreVerifiedFns, prog.coreLiftedFns, Some(roots)
     );
-    let allPrunedDeps = match (prog.corePrunedGlobDeps, prunedDeps) {
-        (Nil, ds) -> ds,
-        (ds, Nil) -> ds,
-        (a, b) -> sortUniqueStrings(listAppend(a, b)),
-    };
+    let allPrunedDeps = mergeUniqueStrLists(prog.corePrunedGlobDeps, prunedDeps);
     CoreProgram {
         coreFns: prog.coreFns, coreFnNames: names, coreGlobals: liveGlobals,
         coreExterns: prog.coreExterns, coreExternNames: prog.coreExternNames,
@@ -195,16 +362,8 @@ def pruneDeadOptimizedFnsAndGlobals(
     let liveGlobs: Map String Bool = mapNew();
     let wl: Cell (List String) = cell Nil;
     let gwl: Cell (List String) = cell Nil;
-    let markFn = (nm: String) ->
-        if (!mapContains(live, nm) && mapContains(fns, nm)) {
-            mapInsert(live, nm, true);
-            wl <- Cons(nm, @wl)
-        };
-    let markGlob = (nm: String) ->
-        if (!mapContains(liveGlobs, nm) && mapContains(globMap, nm)) {
-            mapInsert(liveGlobs, nm, true);
-            gwl <- Cons(nm, @gwl)
-        };
+    let markFn = (nm: String) -> markLiveRef(nm, fns, live, wl);
+    let markGlob = (nm: String) -> markLiveRef(nm, globMap, liveGlobs, gwl);
     forEach(cExports, entry -> { let (fnm, _) = entry; markFn(fnm) });
     forEach(ctors, entry -> { let (fnm, _) = entry; markFn(fnm) });
     // Verification roots are preserved in open/verification contexts.
@@ -227,26 +386,7 @@ def pruneDeadOptimizedFnsAndGlobals(
         },
         None -> forEach(globals, (gv: GlobalValDef) -> markGlob(gv.gvName)),
     };
-    while ((match @wl { Nil -> false, _ -> true }) || (match @gwl { Nil -> false, _ -> true })) {
-        match @wl {
-            Cons(cur, rest) -> {
-                wl <- rest;
-                forEach(mapGet(fns, cur), (fd: FunDef) ->
-                    scanLiveRefsInTerm(fd.fnBody, fns, globMap, live, liveGlobs, wl, gwl)
-                )
-            },
-            Nil -> (),
-        };
-        match @gwl {
-            Cons(gcur, grest) -> {
-                gwl <- grest;
-                forEach(mapGet(globMap, gcur), (gv: GlobalValDef) ->
-                    scanLiveRefsInTerm(gv.gvInit, fns, globMap, live, liveGlobs, wl, gwl)
-                )
-            },
-            Nil -> (),
-        }
-    };
+    drainLiveRefWorklist(fns, globMap, live, liveGlobs, wl, gwl);
     // Record the transitive function dependencies whose purity justified omitting
     // unreachable globals, before dead function bodies are removed from `fns`.
     let prunedGlobDeps: List String = match linkRoots {
@@ -256,31 +396,9 @@ def pruneDeadOptimizedFnsAndGlobals(
             let depWl: Cell (List String) = cell Nil;
             let depGwl: Cell (List String) = cell Nil;
             forEach(globals, (gv: GlobalValDef) ->
-                if (!mapContains(liveGlobs, gv.gvName) && !mapContains(depGlobs, gv.gvName)) {
-                    mapInsert(depGlobs, gv.gvName, true);
-                    depGwl <- Cons(gv.gvName, @depGwl)
-                }
+                if (!mapContains(liveGlobs, gv.gvName)) markLiveRef(gv.gvName, globMap, depGlobs, depGwl)
             );
-            while ((match @depWl { Nil -> false, _ -> true }) || (match @depGwl { Nil -> false, _ -> true })) {
-                match @depWl {
-                    Cons(cur, rest) -> {
-                        depWl <- rest;
-                        forEach(mapGet(fns, cur), (fd: FunDef) ->
-                            scanLiveRefsInTerm(fd.fnBody, fns, globMap, depFns, depGlobs, depWl, depGwl)
-                        )
-                    },
-                    Nil -> (),
-                };
-                match @depGwl {
-                    Cons(gcur, grest) -> {
-                        depGwl <- grest;
-                        forEach(mapGet(globMap, gcur), (gv: GlobalValDef) ->
-                            scanLiveRefsInTerm(gv.gvInit, fns, globMap, depFns, depGlobs, depWl, depGwl)
-                        )
-                    },
-                    Nil -> (),
-                }
-            };
+            drainLiveRefWorklist(fns, globMap, depFns, depGlobs, depWl, depGwl);
             sortUniqueStrings(vecToList(mapKeys(depFns)))
         },
         None -> Nil,
@@ -350,11 +468,7 @@ def runCoreOptPasses(
     let (nsLive, gLive, endPrunedDeps) = pruneDeadOptimizedFnsAndGlobals(
         fns, nsAcc, gCtfe, externs, cExports, ctors, verifiedFns, liftedFns, linkRootsOpt
     );
-    let optPrunedDeps = match (midPrunedDeps, endPrunedDeps) {
-        (Nil, ds) -> ds,
-        (ds, Nil) -> ds,
-        (a, b) -> sortUniqueStrings(listAppend(a, b)),
-    };
+    let optPrunedDeps = mergeUniqueStrLists(midPrunedDeps, endPrunedDeps);
     let gFinal = compileMatchTreesInProgram(
         fns, nsLive, gLive, adtReg, nextBinderId, strLitPure
     );
@@ -414,15 +528,7 @@ pub def prepareVerifiedOptCore(
             // Run HOF combinator/closure/loop optimization on all functions (including `safeFns` for
             // `$spec$`/`$flat$`/known-constructor reduction), while blocking regular function/closure
             // inlining across the `safeFns` boundary in both directions (`coSkipFns = safeFns`).
-            let voptCtorMap: Map String (String, VariantInfo) = mapNew();
-            let adtVec: Vec String = vecNew();
-            forEach(prog.coreAdtNames, adtName -> {
-                vecPush(adtVec, adtName);
-                match mapGet(prog.coreAdtReg, adtName) {
-                    Some(ainfo) -> forEach(ainfo.variants, (vi: VariantInfo) -> mapInsert(voptCtorMap, vi.vname, (adtName, vi))),
-                    None -> (),
-                }
-            });
+            let (voptCtorMap, adtVec) = buildCtorMap(prog.coreAdtReg, prog.coreAdtNames);
             let (nsOpt, sdrOpt2, voptCtfeFolded, _) = runCoreOptPasses(
                 fns2, prog.coreOrigFnNames, prog.coreFnNames, @curGlobals, prog.coreExterns,
                 prog.coreCExports, prog.coreCtors, prog.coreAdtReg, voptCtorMap,
@@ -548,101 +654,87 @@ data ParLowerDefResult {
     },
 }
 
+def lowerSingleTopDef(ctx: KCtx, d: Def, f0: Form, allowGlobal: Bool): Bool = {
+    ctx.kCurrentFn <- d.ident;
+    ctx.kCount <- 0;
+    let f = lowerFormBoundariesAndTries(f0, ctx.kErr);
+    match f.node {
+        ExAbs(ps, _, _, bd) -> {
+            let (lps, _, lbd) = transLambda(ctx, ps, bd, false);
+            let _ = defineFn(ctx, d.ident, d.dpos, f.ty, lps, Nil, lbd);
+            true
+        },
+        ExVar(targetNm) if (isPolyFnAliasForm(f)) -> {
+            lowerPolyFnAliasDef(ctx, d, f, targetNm);
+            true
+        },
+        _ ->
+            if (allowGlobal) {
+                let initTerm = transformForm(ctx, f);
+                ctx.kGlobalValsRev <- Cons(GlobalValDef {
+                    gvName: d.ident,
+                    gvSpan: d.dpos,
+                    gvTy: schemeBody(f.ty),
+                    gvInit: initTerm,
+                }, @ctx.kGlobalValsRev);
+                true
+            } else false,
+    }
+}
+
 def buildParLowerSnapshot(ctx: KCtx): ParLowerSnapshot = {
-    let externsRev = cell Nil;
-    forEach(vecToList(mapKeys(ctx.kExterns)), k ->
-        forEach(mapGet(ctx.kExterns, k), v -> externsRev <- Cons((k, v), @externsRev))
-    );
-    let topDirRev = cell Nil;
-    forEach(vecToList(mapKeys(ctx.kTopDirect)), k ->
-        forEach(mapGet(ctx.kTopDirect, k), v -> topDirRev <- Cons((k, v), @topDirRev))
-    );
-    let adtRev = cell Nil;
-    forEach(vecToList(mapKeys(ctx.kAdtReg)), k ->
-        forEach(mapGet(ctx.kAdtReg, k), v -> adtRev <- Cons((k, v), @adtRev))
-    );
     let conceptRev = cell Nil;
-    forEach(vecToList(mapKeys(ctx.kConceptReg)), k ->
-        forEach(mapGet(ctx.kConceptReg, k), (ci: ConceptInfo) -> {
-            let implsRev = cell Nil;
-            forEach(vecToList(mapKeys(ci.defaultImpls)), mk ->
-                forEach(mapGet(ci.defaultImpls, mk), mf -> implsRev <- Cons((mk, mf), @implsRev))
-            );
-            conceptRev <- Cons((k, ParConceptSnap {
-                pcsName: ci.conceptName,
-                pcsTypeParams: ci.typeParams,
-                pcsParamKinds: ci.paramKinds,
-                pcsSuperclasses: ci.superclasses,
-                pcsFundeps: ci.fundeps,
-                pcsMethods: ci.methods,
-                pcsDefaultImpls: listRev(@implsRev),
-                pcsIsAuto: ci.isAuto,
-                pcsIsBuiltinAuto: ci.isBuiltinAuto,
-            }), @conceptRev)
-        })
-    );
+    forEach(mapEntriesToList(ctx.kConceptReg), kv -> {
+        let (k, ci) = kv;
+        conceptRev <- Cons((k, ParConceptSnap {
+            pcsName: ci.conceptName,
+            pcsTypeParams: ci.typeParams,
+            pcsParamKinds: ci.paramKinds,
+            pcsSuperclasses: ci.superclasses,
+            pcsFundeps: ci.fundeps,
+            pcsMethods: ci.methods,
+            pcsDefaultImpls: mapEntriesToList(ci.defaultImpls),
+            pcsIsAuto: ci.isAuto,
+            pcsIsBuiltinAuto: ci.isBuiltinAuto,
+        }), @conceptRev)
+    });
     let instsRev = cell Nil;
-    forEach(ctx.kInstanceReg, (ii: InstanceInfo) -> {
-        let mRev = cell Nil;
-        forEach(vecToList(mapKeys(ii.methodImpls)), mk ->
-            forEach(mapGet(ii.methodImpls, mk), mv -> mRev <- Cons((mk, mv), @mRev))
-        );
+    forEach(ctx.kInstanceReg, (ii: InstanceInfo) ->
         instsRev <- Cons(ParInstanceSnap {
             pinsConceptName: ii.conceptName,
             pinsTypeParams: ii.typeParams,
             pinsConstraints: ii.constraints,
             pinsTargetTypes: ii.targetTypes,
-            pinsMethodImpls: listRev(@mRev),
+            pinsMethodImpls: mapEntriesToList(ii.methodImpls),
             pinsIsNegative: ii.isNegative,
             pinsGlobalDeps: ii.instGlobalDeps,
             pinsExtraGlobalCaps: ii.instExtraGlobalCaps,
         }, @instsRev)
-    });
-    let cmRev = cell Nil;
-    forEach(vecToList(mapKeys(ctx.kConceptMethods)), k ->
-        forEach(mapGet(ctx.kConceptMethods, k), v -> cmRev <- Cons((k, v), @cmRev))
-    );
-    let effRev = cell Nil;
-    forEach(vecToList(mapKeys(ctx.kEffectReg)), k ->
-        forEach(mapGet(ctx.kEffectReg, k), v -> effRev <- Cons((k, v), @effRev))
     );
     ParLowerSnapshot {
         plsGlobalVals: vecToList(mapKeys(ctx.kGlobalValSet)),
-        plsExterns: listRev(@externsRev),
-        plsTopDirect: listRev(@topDirRev),
-        plsAdtReg: listRev(@adtRev),
+        plsExterns: mapEntriesToList(ctx.kExterns),
+        plsTopDirect: mapEntriesToList(ctx.kTopDirect),
+        plsAdtReg: mapEntriesToList(ctx.kAdtReg),
         plsAdtNames: vecToList(ctx.kAdtNames),
         plsConceptReg: listRev(@conceptRev),
         plsInstanceReg: listRev(@instsRev),
-        plsConceptMethods: listRev(@cmRev),
-        plsEffectReg: listRev(@effRev),
+        plsConceptMethods: mapEntriesToList(ctx.kConceptMethods),
+        plsEffectReg: mapEntriesToList(ctx.kEffectReg),
         plsContractMode: ctx.kContractMode,
         plsVerifiedFns: vecToList(mapKeys(ctx.kVerifiedFns)),
     }
 }
 
 def initParLowerWorkerEnv(snap: ParLowerSnapshot): ParLowerWorkerEnv = {
-    let globalValSet: Map String Bool = mapWithCapacity(listLen(snap.plsGlobalVals) + 16);
-    forEach(snap.plsGlobalVals, k -> mapInsert(globalValSet, k, true));
-    let externs: Map String ExternDef = mapWithCapacity(listLen(snap.plsExterns) + 16);
-    forEach(snap.plsExterns, kv -> { let (k, v) = kv; mapInsert(externs, k, v) });
-    let topDirect: Map String String = mapWithCapacity(listLen(snap.plsTopDirect) + 16);
-    forEach(snap.plsTopDirect, kv -> { let (k, v) = kv; mapInsert(topDirect, k, v) });
-    let adtReg: Map String AdtInfo = mapWithCapacity(listLen(snap.plsAdtReg) + 16);
-    forEach(snap.plsAdtReg, kv -> { let (k, v) = kv; mapInsert(adtReg, k, v) });
-    let adtNames: Vec String = vecNew();
-    let ctorMap: Map String (String, VariantInfo) = mapWithCapacity(128);
-    forEach(snap.plsAdtNames, adtName -> {
-        vecPush(adtNames, adtName);
-        forEach(mapGet(adtReg, adtName), ainfo ->
-            forEach(ainfo.variants, (vi: VariantInfo) -> mapInsert(ctorMap, vi.vname, (adtName, vi)))
-        )
-    });
+    let globalValSet = setFromKeys(snap.plsGlobalVals, listLen(snap.plsGlobalVals) + 16);
+    let externs = mapFromEntries(snap.plsExterns, listLen(snap.plsExterns) + 16);
+    let topDirect = mapFromEntries(snap.plsTopDirect, listLen(snap.plsTopDirect) + 16);
+    let adtReg = mapFromEntries(snap.plsAdtReg, listLen(snap.plsAdtReg) + 16);
+    let (ctorMap, adtNames) = buildCtorMap(adtReg, snap.plsAdtNames);
     let conceptReg: Map String ConceptInfo = mapWithCapacity(listLen(snap.plsConceptReg) + 16);
     forEach(snap.plsConceptReg, kv -> {
         let (k, cs) = kv;
-        let dimpls: Map String Form = mapNew();
-        forEach(cs.pcsDefaultImpls, mv -> { let (mk, mf) = mv; mapInsert(dimpls, mk, mf) });
         mapInsert(conceptReg, k, ConceptInfo {
             conceptName: cs.pcsName,
             typeParams: cs.pcsTypeParams,
@@ -650,44 +742,23 @@ def initParLowerWorkerEnv(snap: ParLowerSnapshot): ParLowerWorkerEnv = {
             superclasses: cs.pcsSuperclasses,
             fundeps: cs.pcsFundeps,
             methods: cs.pcsMethods,
-            defaultImpls: dimpls,
+            defaultImpls: mapFromEntries(cs.pcsDefaultImpls, listLen(cs.pcsDefaultImpls) + 4),
             isAuto: cs.pcsIsAuto,
             isBuiltinAuto: cs.pcsIsBuiltinAuto,
         })
     });
-    let instRegRev = cell Nil;
-    forEach(snap.plsInstanceReg, (isnap: ParInstanceSnap) -> {
-        let mimpls: Map String String = mapNew();
-        forEach(isnap.pinsMethodImpls, mv -> { let (mk, mn) = mv; mapInsert(mimpls, mk, mn) });
-        instRegRev <- Cons(InstanceInfo {
-            conceptName: isnap.pinsConceptName,
-            typeParams: isnap.pinsTypeParams,
-            constraints: isnap.pinsConstraints,
-            targetTypes: isnap.pinsTargetTypes,
-            methodImpls: mimpls,
-            isNegative: isnap.pinsIsNegative,
-            instGlobalDeps: isnap.pinsGlobalDeps,
-            instExtraGlobalCaps: isnap.pinsExtraGlobalCaps,
-            instHasLocalImpl: false,
-        }, @instRegRev)
+    let instReg = listMap(snap.plsInstanceReg, (isnap: ParInstanceSnap) -> InstanceInfo {
+        conceptName: isnap.pinsConceptName,
+        typeParams: isnap.pinsTypeParams,
+        constraints: isnap.pinsConstraints,
+        targetTypes: isnap.pinsTargetTypes,
+        methodImpls: mapFromEntries(isnap.pinsMethodImpls, listLen(isnap.pinsMethodImpls) + 4),
+        isNegative: isnap.pinsIsNegative,
+        instGlobalDeps: isnap.pinsGlobalDeps,
+        instExtraGlobalCaps: isnap.pinsExtraGlobalCaps,
+        instHasLocalImpl: false,
     });
-    let instReg = listRev(@instRegRev);
-    let syms = symTableNew();
-    let instByConcept: Map Int (List InstanceInfo) = mapWithCapacity(64);
-    forEach(listRev(instReg), (inst: InstanceInfo) -> {
-        let cid = symIntern(syms, inst.conceptName);
-        let existing = match mapGet(instByConcept, cid) {
-            Some(xs) -> xs,
-            None -> Nil,
-        };
-        mapInsert(instByConcept, cid, Cons(inst, existing))
-    });
-    let conceptMethods: Map String (String, Int) = mapWithCapacity(listLen(snap.plsConceptMethods) + 16);
-    forEach(snap.plsConceptMethods, kv -> { let (k, v) = kv; mapInsert(conceptMethods, k, v) });
-    let effectReg: Map String EffectInfo = mapWithCapacity(listLen(snap.plsEffectReg) + 4);
-    forEach(snap.plsEffectReg, kv -> { let (k, v) = kv; mapInsert(effectReg, k, v) });
-    let verifiedFns: Map String Bool = mapWithCapacity(listLen(snap.plsVerifiedFns) + 16);
-    forEach(snap.plsVerifiedFns, k -> mapInsert(verifiedFns, k, true));
+    let (syms, instByConcept) = buildInstanceTable(instReg);
     ParLowerWorkerEnv {
         plwGlobalValSet: globalValSet,
         plwExterns: externs,
@@ -699,85 +770,31 @@ def initParLowerWorkerEnv(snap: ParLowerSnapshot): ParLowerWorkerEnv = {
         plwInstanceReg: instReg,
         plwSyms: syms,
         plwInstanceByConcept: instByConcept,
-        plwConceptMethods: conceptMethods,
-        plwEffectReg: effectReg,
+        plwConceptMethods: mapFromEntries(snap.plsConceptMethods, listLen(snap.plsConceptMethods) + 16),
+        plwEffectReg: mapFromEntries(snap.plsEffectReg, listLen(snap.plsEffectReg) + 4),
         plwContractMode: snap.plsContractMode,
-        plwVerifiedFns: verifiedFns,
+        plwVerifiedFns: setFromKeys(snap.plsVerifiedFns, listLen(snap.plsVerifiedFns) + 16),
     }
 }
 
 def parLowerOneDef(wEnv: ParLowerWorkerEnv, task: ParLowerTask): ParLowerDefResult = {
     let d = task.pltDef;
-    let f = task.pltForm;
-    let wCtx = KCtx {
-        kCount: cell 0,
-        kCurrentFn: cell d.ident,
-        kLocalEnv: cell Nil,
-        kLocalDirect: cell Nil,
-        kPolyLifted: cell Nil,
-        kLocalRenames: cell Nil,
-        kGlobalFns: mapNew(),
-        kAllFnNames: vecNew(),
-        kGlobalValsRev: cell Nil,
-        kGlobalValSet: wEnv.plwGlobalValSet,
-        kExterns: wEnv.plwExterns,
-        kExternNamesRev: cell Nil,
-        kTopDirect: wEnv.plwTopDirect,
-        kLiftedClosures: mapNew(),
-        kLiftedFnSet: mapNew(),
-        kAdtReg: wEnv.plwAdtReg,
-        kAdtNames: wEnv.plwAdtNames,
-        kCtorMap: wEnv.plwCtorMap,
-        kConceptReg: wEnv.plwConceptReg,
-        kInstanceReg: wEnv.plwInstanceReg,
-        kConstraintInstances: Nil,
-        kDefAutoConstraints: mapNew(),
-        kQueryCtx: cell None,
-        kSyms: wEnv.plwSyms,
-        kInstanceByConcept: wEnv.plwInstanceByConcept,
-        kConceptMethods: wEnv.plwConceptMethods,
-        kEffectReg: wEnv.plwEffectReg,
-        kContractMode: wEnv.plwContractMode,
-        kVerifiedFns: wEnv.plwVerifiedFns,
-        kOrigFnNames: mapNew(),
-        kMonoClsOwner: mapNew(),
-        kReplCtx: None,
-        kInstantiatedPoly: mapNew(),
-        kUnseededPolyRev: cell Nil,
-        kErr: cell None,
-    };
-    let f = lowerFormBoundariesAndTries(f, wCtx.kErr);
-    match f.node {
-        ExAbs(ps, _, _, bd) -> {
-            let (lps, _, lbd) = transLambda(wCtx, ps, bd, false);
-            let _ = defineFn(wCtx, d.ident, d.dpos, f.ty, lps, Nil, lbd);
-            ()
-        },
-        ExVar(targetNm) if (isPolyFnAliasForm(f)) ->
-            lowerPolyFnAliasDef(wCtx, d, f, targetNm),
-        _ -> {
-            let initTerm = transformForm(wCtx, f);
-            wCtx.kGlobalValsRev <- Cons(GlobalValDef {
-                gvName: d.ident,
-                gvSpan: d.dpos,
-                gvTy: schemeBody(f.ty),
-                gvInit: initTerm,
-            }, @wCtx.kGlobalValsRev)
-        },
-    };
+    let wCtx = newKCtx(
+        d.ident, mapNew(), wEnv.plwGlobalValSet, wEnv.plwExterns, wEnv.plwTopDirect, mapNew(),
+        wEnv.plwAdtReg, wEnv.plwAdtNames, wEnv.plwCtorMap, wEnv.plwConceptReg, wEnv.plwInstanceReg,
+        Nil, mapNew(), wEnv.plwSyms, wEnv.plwInstanceByConcept, wEnv.plwConceptMethods,
+        wEnv.plwEffectReg, wEnv.plwContractMode, wEnv.plwVerifiedFns, mapNew(), None
+    );
+    let _ = lowerSingleTopDef(wCtx, d, task.pltForm, true);
     let fnsRev = cell Nil;
     forEach(wCtx.kAllFnNames, fnm ->
         forEach(mapGet(wCtx.kGlobalFns, fnm), fd -> fnsRev <- Cons((fnm, fd), @fnsRev))
-    );
-    let liftedRev = cell Nil;
-    forEach(vecToList(mapKeys(wCtx.kLiftedClosures)), p ->
-        forEach(mapGet(wCtx.kLiftedClosures, p), cs -> liftedRev <- Cons((p, cs), @liftedRev))
     );
     ParLowerDefResult {
         pldIdx: task.pltIdx,
         pldErr: @wCtx.kErr,
         pldFns: listRev(@fnsRev),
-        pldLifted: listRev(@liftedRev),
+        pldLifted: mapEntriesToList(wCtx.kLiftedClosures),
         pldLiftedNames: vecToList(mapKeys(wCtx.kLiftedFnSet)),
         pldGlobalVals: listRev(@wCtx.kGlobalValsRev),
     }
@@ -938,12 +955,7 @@ def lowerToCorePreOpt(inf: InferOutput, parsedContractMode: ContractMode, replCt
     checkEffectTierLints(inf);
     checkDeniedLintsRes()?;
     let nDefs = listLen(inf.defs);
-    let ctorMap: Map String (String, VariantInfo) = mapWithCapacity(128);
-    forEach(inf.adtNames, adtName ->
-        forEach(mapGet(inf.adtReg, adtName), ainfo ->
-            forEach(ainfo.variants, (vi: VariantInfo) -> mapInsert(ctorMap, vi.vname, (adtName, vi)))
-        )
-    );
+    let (ctorMap, _) = buildCtorMap(inf.adtReg, vecToList(inf.adtNames));
 
     let globalValSet: Map String Bool = mapWithCapacity(if (nDefs > 64) nDefs / 4 else 16);
     forEach(inf.defs, (d: Def) -> match d.item {
@@ -954,54 +966,14 @@ def lowerToCorePreOpt(inf: InferOutput, parsedContractMode: ContractMode, replCt
         _ -> (),
     });
 
-    let kSyms = symTableNew();
-    let kInstanceByConcept: Map Int (List InstanceInfo) = mapWithCapacity(64);
-    forEach(listRev(inf.instanceReg), (inst: InstanceInfo) -> {
-        let cid = symIntern(kSyms, inst.conceptName);
-        let existing = match mapGet(kInstanceByConcept, cid) {
-            Some(xs) -> xs,
-            None -> Nil,
-        };
-        mapInsert(kInstanceByConcept, cid, Cons(inst, existing))
-    });
-
-    let ctx = KCtx {
-        kCount: cell 0,
-        kCurrentFn: cell "",
-        kLocalEnv: cell Nil,
-        kLocalDirect: cell Nil,
-        kPolyLifted: cell Nil,
-        kLocalRenames: cell Nil,
-        kGlobalFns: mapWithCapacity(nDefs),
-        kAllFnNames: vecNew(),
-        kGlobalValsRev: cell Nil,
-        kGlobalValSet: globalValSet,
-        kExterns: mapNew(),
-        kExternNamesRev: cell Nil,
-        kTopDirect: mapWithCapacity(nDefs),
-        kLiftedClosures: mapNew(),
-        kLiftedFnSet: mapWithCapacity(if (nDefs > 64) nDefs / 2 else 16),
-        kAdtReg: inf.adtReg,
-        kAdtNames: inf.adtNames,
-        kCtorMap: ctorMap,
-        kConceptReg: inf.conceptReg,
-        kInstanceReg: inf.instanceReg,
-        kConstraintInstances: inf.constraintInstances,
-        kDefAutoConstraints: inf.defAutoConstraints,
-        kQueryCtx: cell None,
-        kSyms: kSyms,
-        kInstanceByConcept: kInstanceByConcept,
-        kConceptMethods: inf.conceptMethods,
-        kEffectReg: inf.effectReg,
-        kContractMode: parsedContractMode,
-        kVerifiedFns: mapNew(),
-        kOrigFnNames: mapWithCapacity(nDefs),
-        kMonoClsOwner: mapNew(),
-        kReplCtx: replCtxOpt,
-        kInstantiatedPoly: mapNew(),
-        kUnseededPolyRev: cell Nil,
-        kErr: cell None,
-    };
+    let (kSyms, kInstanceByConcept) = buildInstanceTable(inf.instanceReg);
+    let ctx = newKCtx(
+        "", mapWithCapacity(nDefs), globalValSet, mapNew(), mapWithCapacity(nDefs),
+        mapWithCapacity(if (nDefs > 64) nDefs / 2 else 16),
+        inf.adtReg, inf.adtNames, ctorMap, inf.conceptReg, inf.instanceReg,
+        inf.constraintInstances, inf.defAutoConstraints, kSyms, kInstanceByConcept,
+        inf.conceptMethods, inf.effectReg, parsedContractMode, mapNew(), mapWithCapacity(nDefs), replCtxOpt
+    );
 
     let cExportsRev: Cell (List (String, String)) = cell Nil;
     let ctorsRev: Cell (List (String, Int)) = cell Nil;
@@ -1068,27 +1040,8 @@ def lowerToCorePreOpt(inf: InferOutput, parsedContractMode: ContractMode, replCt
     } else {
         forEach(inf.defs, (d: Def) -> match d.item {
             ItForm(f0) if (!skipDeadHandleForms || !coreFormHasHandle(f0)) -> {
-                ctx.kCurrentFn <- d.ident;
-                ctx.kCount <- 0;
-                let f = lowerFormBoundariesAndTries(f0, ctx.kErr);
-                match f.node {
-                    ExAbs(ps, _, _, bd) -> {
-                        let (lps, _, lbd) = transLambda(ctx, ps, bd, false);
-                        let _ = defineFn(ctx, d.ident, d.dpos, f.ty, lps, Nil, lbd);
-                        ()
-                    },
-                    ExVar(targetNm) if (isPolyFnAliasForm(f)) ->
-                        lowerPolyFnAliasDef(ctx, d, f, targetNm),
-                    _ -> {
-                        let initTerm = transformForm(ctx, f);
-                        ctx.kGlobalValsRev <- Cons(GlobalValDef {
-                            gvName: d.ident,
-                            gvSpan: d.dpos,
-                            gvTy: schemeBody(f.ty),
-                            gvInit: initTerm,
-                        }, @ctx.kGlobalValsRev)
-                    },
-                }
+                let _ = lowerSingleTopDef(ctx, d, f0, true);
+                ()
             },
             _ -> (),
         })
@@ -1144,16 +1097,7 @@ def lowerToCoreInternal(inf: InferOutput, escapeMode: EscapeAnalysisMode, runInl
             coreCtors: Nil,
             coreAdtReg: inf.adtReg,
             coreAdtNames: Nil,
-            coreEscape: EscapeInfo {
-                escRecAdts: mapNew(),
-                escInlineCycleAdts: mapNew(),
-                escFnStackVars: mapNew(),
-                escFnHasStack: mapNew(),
-                escFnScopedAllocs: mapNew(),
-                escContainerPlans: mapNew(),
-                escRegionScopes: mapNew(),
-                escRegionCallees: mapNew(),
-            },
+            coreEscape: emptyEscapeInfo(),
             coreVerifiedFns: mapNew(),
             coreOrigFnNames: mapNew(),
             coreLiftedFns: mapNew(),
@@ -1194,28 +1138,10 @@ def lowerToCoreInternal(inf: InferOutput, escapeMode: EscapeAnalysisMode, runInl
                                         compactOpt, true, earlyLinkRootsOpt
                                     )
                                 } else (concreteNames1, concreteGlobals1, 0, Nil);
-                            let allPrunedGlobDeps = match (prePrunedGlobDeps, optPrunedGlobDeps) {
-                                (Nil, ds) -> ds,
-                                (ds, Nil) -> ds,
-                                (a, b) -> sortUniqueStrings(listAppend(a, b)),
-                            };
+                            let allPrunedGlobDeps = mergeUniqueStrLists(prePrunedGlobDeps, optPrunedGlobDeps);
                             if (!runInline) {
                                 let lookupConcreteFn = (fnm: String) -> mapGet(concreteFns, fnm);
-                                match parsedContractMode {
-                                    ContractKeep -> (),
-                                    ContractCheck -> lowerTailRecInProgramFns(ctx, concreteFns, concreteNames, lookupConcreteFn, ctx.kExterns, true),
-                                    ContractErase -> lowerTailRecInProgramFns(ctx, concreteFns, concreteNames, lookupConcreteFn, ctx.kExterns, false),
-                                }
-                            };
-                            let emptyEscInfo = EscapeInfo {
-                                escRecAdts: mapNew(),
-                                escInlineCycleAdts: mapNew(),
-                                escFnStackVars: mapNew(),
-                                escFnHasStack: mapNew(),
-                                escFnScopedAllocs: mapNew(),
-                                escContainerPlans: mapNew(),
-                                escRegionScopes: mapNew(),
-                                escRegionCallees: mapNew(),
+                                lowerTailRecForMode(ctx, concreteFns, concreteNames, lookupConcreteFn, ctx.kExterns, parsedContractMode)
                             };
                             let (escapeInfo0, seedOpt) = match escapeMode {
                                 EscFull -> {
@@ -1224,7 +1150,7 @@ def lowerToCoreInternal(inf: InferOutput, escapeMode: EscapeAnalysisMode, runInl
                                     (ei, Some(pt))
                                 },
                                 EscLayoutOnly -> (runEscapeLayoutOnly(inf.adtReg, inf.adtNames), None),
-                                EscDisabled -> (emptyEscInfo, None),
+                                EscDisabled -> (emptyEscapeInfo(), None),
                             };
                             // Whenever full escape analysis runs (`EscFull`), protect Native TRMC candidates
                             // from being degraded by local stack promotion (prefer O(1)-stack TRMC over local
@@ -1299,9 +1225,6 @@ def lowerToCoreInternal(inf: InferOutput, escapeMode: EscapeAnalysisMode, runInl
                                   _ -> escapeInfo0,
                                 };
 
-                            let adtNamesListRev: Cell (List String) = cell Nil;
-                            forEach(inf.adtNames, adtName -> adtNamesListRev <- Cons(adtName, @adtNamesListRev));
-
                             Ok((CoreProgram {
                                 coreFns: concreteFns,
                                 coreFnNames: concreteNames,
@@ -1311,7 +1234,7 @@ def lowerToCoreInternal(inf: InferOutput, escapeMode: EscapeAnalysisMode, runInl
                                 coreCExports: cExportList,
                                 coreCtors: ctorList,
                                 coreAdtReg: inf.adtReg,
-                                coreAdtNames: listRev(@adtNamesListRev),
+                                coreAdtNames: vecToList(inf.adtNames),
                                 coreEscape: escapeInfo,
                                 coreVerifiedFns: ctx.kVerifiedFns,
                                 coreOrigFnNames: ctx.kOrigFnNames,
@@ -1580,12 +1503,7 @@ pub def lowerDirtyDefsToCoreIncremental(
     contractMode: String
 ): Result (Map String FunDef, List String, Map String Bool, List String) String = {
     let parsedContractMode = parseContractMode(contractMode);
-    let ctorMap: Map String (String, VariantInfo) = mapWithCapacity(128);
-    forEach(inf.adtNames, adtName ->
-        forEach(mapGet(inf.adtReg, adtName), ainfo ->
-            forEach(ainfo.variants, (vi: VariantInfo) -> mapInsert(ctorMap, vi.vname, (adtName, vi)))
-        )
-    );
+    let (ctorMap, _) = buildCtorMap(inf.adtReg, vecToList(inf.adtNames));
 
     let savedGlobalValSet: Map String Bool = mapNew();
     let globalValSet: Map String Bool = mapNew();
@@ -1607,10 +1525,7 @@ pub def lowerDirtyDefsToCoreIncremental(
     let dirtyIdentSet: Map String Bool = mapNew();
     forEach(inf.defs, (d: Def) -> match d.item {
         ItForm(f) if (mapContains(dirtyFids, d.dpos.fileId)) -> {
-            let isGlobal = mapContains(globalValSet, d.ident);
-            let isPoly = match ast.schemeTypeParams(f.ty) { Nil -> !isTypeConcrete(schemeBody(f.ty)), _ -> true };
-            let isInst = strStartsWith(d.ident, "__inst_");
-            if (!isGlobal && !isPoly && d.ident != "main" && !isInst) {
+            if (!mapContains(globalValSet, d.ident) && !isCoreDefPoly(f.ty) && d.ident != "main" && !strStartsWith(d.ident, "__inst_")) {
                 mapInsert(dirtyIdentSet, d.ident, true)
             }
         },
@@ -1674,80 +1589,26 @@ pub def lowerDirtyDefsToCoreIncremental(
         _ -> (),
     });
 
-    let kSyms = symTableNew();
-    let kInstanceByConcept: Map Int (List InstanceInfo) = mapWithCapacity(64);
-    forEach(listRev(inf.instanceReg), (inst: InstanceInfo) -> {
-        let cid = symIntern(kSyms, inst.conceptName);
-        let existing = match mapGet(kInstanceByConcept, cid) {
-            Some(xs) -> xs,
-            None -> Nil,
-        };
-        mapInsert(kInstanceByConcept, cid, Cons(inst, existing))
-    });
-
-    let ctx = KCtx {
-        kCount: cell 0,
-        kCurrentFn: cell "",
-        kLocalEnv: cell Nil,
-        kLocalDirect: cell Nil,
-        kPolyLifted: cell Nil,
-        kLocalRenames: cell Nil,
-        kGlobalFns: kGlobalFns,
-        kAllFnNames: vecNew(),
-        kGlobalValsRev: cell Nil,
-        kGlobalValSet: globalValSet,
-        kExterns: savedExterns,
-        kExternNamesRev: cell Nil,
-        kTopDirect: kTopDirect,
-        kLiftedClosures: mapNew(),
-        kLiftedFnSet: mapNew(),
-        kAdtReg: inf.adtReg,
-        kAdtNames: inf.adtNames,
-        kCtorMap: ctorMap,
-        kConceptReg: inf.conceptReg,
-        kInstanceReg: inf.instanceReg,
-        kConstraintInstances: inf.constraintInstances,
-        kDefAutoConstraints: inf.defAutoConstraints,
-        kQueryCtx: cell None,
-        kSyms: kSyms,
-        kInstanceByConcept: kInstanceByConcept,
-        kConceptMethods: inf.conceptMethods,
-        kEffectReg: inf.effectReg,
-        kContractMode: parsedContractMode,
-        kVerifiedFns: mapNew(),
-        kOrigFnNames: mapNew(),
-        kMonoClsOwner: mapNew(),
-        kReplCtx: None,
-        kInstantiatedPoly: mapNew(),
-        kUnseededPolyRev: cell Nil,
-        kErr: cell None,
-    };
+    let (kSyms, kInstanceByConcept) = buildInstanceTable(inf.instanceReg);
+    let ctx = newKCtx(
+        "", kGlobalFns, globalValSet, savedExterns, kTopDirect, mapNew(),
+        inf.adtReg, inf.adtNames, ctorMap, inf.conceptReg, inf.instanceReg,
+        inf.constraintInstances, inf.defAutoConstraints, kSyms, kInstanceByConcept,
+        inf.conceptMethods, inf.effectReg, parsedContractMode, mapNew(), mapNew(), None
+    );
 
     // Lower ONLY monomorphic, non-main, non-global, non-instance ItForms from `dirtyFids`
     let badDirtyReason: Cell (Option String) = cell None;
     forEach(inf.defs, (d: Def) -> if (match @badDirtyReason { None -> true, Some(_) -> false }) match d.item {
         ItForm(f) if (mapContains(dirtyFids, d.dpos.fileId)) -> {
             let isGlobal = mapContains(globalValSet, d.ident);
-            let isPoly = match ast.schemeTypeParams(f.ty) { Nil -> !isTypeConcrete(schemeBody(f.ty)), _ -> true };
             let isInst = strStartsWith(d.ident, "__inst_") && mapContains(savedConcreteFns, d.ident);
-            if (isGlobal || isPoly || d.ident == "main" || isInst) {
+            if (isGlobal || isCoreDefPoly(f.ty) || d.ident == "main" || isInst) {
                 ()
             } else if (strStartsWith(d.ident, "__inst_")) {
                 badDirtyReason <- Some("sdrcgu:inst:" + d.ident)
-            } else {
-                ctx.kCurrentFn <- d.ident;
-                ctx.kCount <- 0;
-                let f = lowerFormBoundariesAndTries(f, ctx.kErr);
-                match f.node {
-                    ExAbs(ps, _, _, bd) -> {
-                        let (lps, _, lbd) = transLambda(ctx, ps, bd, false);
-                        let _ = defineFn(ctx, d.ident, d.dpos, f.ty, lps, Nil, lbd);
-                        ()
-                    },
-                    ExVar(targetNm) if (isPolyFnAliasForm(f)) ->
-                        lowerPolyFnAliasDef(ctx, d, f, targetNm),
-                    _ -> { badDirtyReason <- Some("sdrcgu:node:" + d.ident) },
-                }
+            } else if (!lowerSingleTopDef(ctx, d, f, false)) {
+                badDirtyReason <- Some("sdrcgu:node:" + d.ident)
             }
         },
         _ -> (),
@@ -1756,10 +1617,9 @@ pub def lowerDirtyDefsToCoreIncremental(
     // Exclude any local polymorphic closures lifted inside dirty monomorphic functions
     let skipPolyOut: Map String Bool = mapNew();
     forEach(ctx.kAllFnNames, fnm ->
-        forEach(mapGet(ctx.kGlobalFns, fnm), (fd: FunDef) -> {
-            let isPolyFn = match ast.schemeTypeParams(fd.fnScm) { Nil -> !isTypeConcrete(schemeBody(fd.fnScm)), _ -> true };
-            if (isPolyFn) mapInsert(skipPolyOut, fnm, true)
-        })
+        forEach(mapGet(ctx.kGlobalFns, fnm), (fd: FunDef) ->
+            if (isCoreDefPoly(fd.fnScm)) mapInsert(skipPolyOut, fnm, true)
+        )
     );
 
     match @badDirtyReason {
@@ -1772,14 +1632,7 @@ pub def lowerDirtyDefsToCoreIncremental(
             let missingSpecFns: Map String Bool = mapNew();
             forEach(ctx.kAllFnNames, fnm -> if (!mapContains(skipPolyOut, fnm)) {
                 forEach(mapGet(ctx.kGlobalFns, fnm), (fd: FunDef) -> {
-                    let cleanFd = FunDef {
-                        fnName: fd.fnName,
-                        fnSpan: fd.fnSpan,
-                        fnScm: ScmMono(defaultPhantomType(schemeBody(fd.fnScm))),
-                        fnParams: sanitizeVarDecls(fd.fnParams),
-                        fnFvs: sanitizeVarDecls(fd.fnFvs),
-                        fnBody: sanitizePhantomTerm(fd.fnBody),
-                    };
+                    let cleanFd = cleanMonoFunDef(fd);
                     let disc: Cell (List Instantiation) = cell Nil;
                     let fnBound = listAppend(
                         listMap(cleanFd.fnParams, (p: VarDecl) -> p.vname),
@@ -1809,11 +1662,7 @@ pub def lowerDirtyDefsToCoreIncremental(
                                 Some(f) -> Some(f),
                                 None -> mapGet(savedConcreteFns, fnm),
                             };
-                            match parsedContractMode {
-                                ContractKeep -> (),
-                                ContractCheck -> lowerTailRecInProgramFns(ctx, dirtyFns2, dirtyNames2, lookupKnownFn, savedExterns, true),
-                                ContractErase -> lowerTailRecInProgramFns(ctx, dirtyFns2, dirtyNames2, lookupKnownFn, savedExterns, false),
-                            };
+                            lowerTailRecForMode(ctx, dirtyFns2, dirtyNames2, lookupKnownFn, savedExterns, parsedContractMode);
                             // Verify that any dirty function whose purity previously justified
                             // pruning an unreachable global initializer is still provably pure.
                             let prunedGlobDepImpure = cell false;

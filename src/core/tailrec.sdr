@@ -1,0 +1,389 @@
+// Tail-Recursion to Core `while`-Loop Lowering (`core.tailrec`)
+
+use std.control.{forEach, foldl, all}
+use std.option.{Option, Some, None, mapOption}
+use std.list.{listRev, listAppend, listLen, listMap}
+use std.map.{Map, mapNew, mapGet, mapInsert}
+use std.str.{intToStr}
+use ast.{
+    Type, TyVoid, TyCon, TyArr, TyTuple, TyComp,
+    ScmMono, schemeBody, listContainsStr, forEachZip,
+    LitInt, LitInt32, LitFloat, LitBool, LitStr, LitChar, LitUnit,
+    OpAnd, OpOr, UnNot,
+    VarDecl, Pattern, PatVar, PatCtor, Span
+}
+use infer.{AdtInfo, VariantInfo}
+use core.{
+    KCtx, FunDef, ExternDef, CoreArm, TaggedTerm,
+    withFunBody,
+    TmLit, TmVar, TmTuple, TmBlock, TmApplyDir,
+    TmLet, TmIf, TmWhile, TmBin, TmUn, TmMatch, TmMakeData,
+    isUnitLitTerm, mkUnitTerm, mkVarTerm, kUnique, adtHeadAndArgs,
+    anyTermChildScoped, anyTailTermWith
+}
+use core.walk.{
+    mkCoreTerm, mkCoreBoolLit, mkCoreIntLit,
+    mkCoreCellNew, mkCoreCellGetTerm, mkCoreCellSetTerm,
+    termHasOldCall, extractFnContractSpec
+}
+use codegen.trmc.{analyzeTrmcFunction}
+
+pub def termMentionsAnyBound(tm: TaggedTerm, targets: List String, shadowed: List String): Bool = match tm.tnode {
+    TmVar(v) -> !listContainsStr(shadowed, v) && listContainsStr(targets, v),
+    TmWhile(_, _) -> false,
+    _ -> anyTermChildScoped(tm, shadowed, (c, sh) -> termMentionsAnyBound(c, targets, sh)),
+}
+
+data TailRecRetKind {
+    TrRetVoid,
+    TrRetDirect(TaggedTerm),
+    TrRetOption(Int, Int, Type),
+}
+
+def isContractCheckStmt(resName: String, st: TaggedTerm): Bool = match st.tnode {
+    TmLit(LitUnit) -> true,
+    TmApplyDir(vd, _) -> vd.vname == "__sdr_ensures",
+    TmLet(_, v, inner) -> match v.tnode {
+        TmVar(vnm) if (vnm == resName) -> isContractCheckStmt(resName, inner),
+        _ -> false,
+    },
+    TmBlock(stmts) -> all(stmts, s -> isContractCheckStmt(resName, s)),
+    _ -> false,
+}
+
+def isContractEnsuresPostStmts(resName: String, stmts: List TaggedTerm): Bool = match stmts {
+    Nil -> false,
+    Cons(st, Nil) -> match st.tnode { TmVar(v) -> v == resName, _ -> false },
+    Cons(st, r) -> isContractCheckStmt(resName, st) && isContractEnsuresPostStmts(resName, r),
+}
+
+def isContractEnsuresPostBody(resName: String, postBody: TaggedTerm): Bool = match postBody.tnode {
+    TmVar(v) -> v == resName,
+    TmBlock(stmts) -> isContractEnsuresPostStmts(resName, stmts),
+    _ -> false,
+}
+
+def decomposeFnContractsForTailRec(body: TaggedTerm): (List TaggedTerm, List TaggedTerm, TaggedTerm, Option (VarDecl, TaggedTerm)) = {
+    let sp = extractFnContractSpec(body);
+    let cand = sp.fcsCand;
+    let (valT, ensOpt) = match cand.tnode {
+        TmLet(vd, v, ensAfter) if (vd.vname == "__sdr_res" && isContractEnsuresPostBody(vd.vname, ensAfter)) ->
+            (v, Some((vd, ensAfter))),
+        _ -> (cand, None),
+    };
+    (sp.fcsReqStmts, sp.fcsDecStmts, valT, ensOpt)
+}
+
+def hasSelfTailCall(fnName: String, expectedArity: Int, t: TaggedTerm): Bool =
+    anyTailTermWith(t, false, leaf -> match leaf.tnode {
+        TmApplyDir(vd, args) -> vd.vname == fnName && listLen(args) == expectedArity,
+        _ -> false,
+    })
+
+def isUncontractedTrmcCandidate(
+    adtReg: Map String AdtInfo,
+    lookupFn: String -> Option FunDef,
+    externs: Map String ExternDef,
+    fd: FunDef
+): Bool = {
+    let (reqs, decs, _, ensOpt) = decomposeFnContractsForTailRec(fd.fnBody);
+    match (reqs, decs, ensOpt) {
+        (Nil, Nil, None) -> match analyzeTrmcFunction(adtReg, lookupFn, externs, fd, mapNew()) {
+            Some(_) -> true,
+            None -> false,
+        },
+        _ -> false,
+    }
+}
+
+def findNullaryVariantTag(variants: List VariantInfo): Option Int = match variants {
+    Nil -> None,
+    Cons(vi, r) -> match vi.fieldTypes {
+        Nil -> Some(vi.tag),
+        _ -> findNullaryVariantTag(r),
+    },
+}
+
+def mkDummyDirectTerm(sp: Span, ty: Type, adtReg: Map String AdtInfo): Option TaggedTerm = match ty {
+    TyVoid -> Some(mkUnitTerm(sp)),
+    TyCon(nm) ->
+        if (nm == "Int") Some(mkCoreIntLit(sp, 0))
+        else if (nm == "Int32") Some(mkCoreTerm(sp, ty, TmLit(LitInt32(0))))
+        else if (nm == "Int64") Some(mkCoreTerm(sp, ty, TmLit(LitInt(0))))
+        else if (nm == "Float") Some(mkCoreTerm(sp, ty, TmLit(LitFloat(0.0))))
+        else if (nm == "Bool") Some(mkCoreBoolLit(sp, false))
+        else if (nm == "String") Some(mkCoreTerm(sp, ty, TmLit(LitStr(""))))
+        else if (nm == "Char") Some(mkCoreTerm(sp, ty, TmLit(LitChar(0))))
+        else match mapGet(adtReg, nm) {
+            Some(ainfo) -> mapOption(findNullaryVariantTag(ainfo.variants), tg ->
+                mkCoreTerm(sp, ty, TmMakeData(nm, tg, Nil, Nil, Nil))
+            ),
+            None -> None,
+        },
+    TyComp(_, _) -> match adtHeadAndArgs(ty) {
+        (Some(adtNm), targs) -> match mapGet(adtReg, adtNm) {
+            Some(ainfo) -> mapOption(findNullaryVariantTag(ainfo.variants), tg ->
+                mkCoreTerm(sp, ty, TmMakeData(adtNm, tg, Nil, Nil, targs))
+            ),
+            None -> None,
+        },
+        _ -> None,
+    },
+    TyTuple(elemTys) -> {
+        let elemsRev: Cell (List TaggedTerm) = cell Nil;
+        let ok = all(elemTys, et -> match mkDummyDirectTerm(sp, et, adtReg) {
+            Some(dt) -> { elemsRev <- Cons(dt, @elemsRev); true },
+            None -> false,
+        });
+        if (ok) Some(mkCoreTerm(sp, ty, TmTuple(listRev(@elemsRev)))) else None
+    },
+    _ -> None,
+}
+
+def lookupOptionTags(adtReg: Map String AdtInfo): Option (Int, Int) = match mapGet(adtReg, "Option") {
+    None -> None,
+    Some(ainfo) -> {
+        let someTag: Cell (Option Int) = cell None;
+        let noneTag: Cell (Option Int) = cell None;
+        forEach(ainfo.variants, (vi: VariantInfo) ->
+            if (vi.vname == "Some") someTag <- Some(vi.tag)
+            else if (vi.vname == "None") noneTag <- Some(vi.tag)
+        );
+        match (@someTag, @noneTag) {
+            (Some(st), Some(nt)) -> Some((st, nt)),
+            _ -> None,
+        }
+    },
+}
+
+def classifyTailRecRetKind(sp: Span, retTy: Type, adtReg: Map String AdtInfo): Option TailRecRetKind = match retTy {
+    TyVoid -> Some(TrRetVoid),
+    _ -> match mkDummyDirectTerm(sp, retTy, adtReg) {
+        Some(dummyT) -> Some(TrRetDirect(dummyT)),
+        None -> mapOption(lookupOptionTags(adtReg), pair -> {
+            let (someTag, noneTag) = pair;
+            TrRetOption(someTag, noneTag, retTy)
+        }),
+    },
+}
+
+def rewriteTailSelfCallsLast(
+    ctx: KCtx,
+    fnName: String,
+    paramCells: List (VarDecl, Type),
+    doneVar: TaggedTerm,
+    resCellOpt: Option TaggedTerm,
+    retKind: TailRecRetKind,
+    stmts: List TaggedTerm
+): List TaggedTerm = match stmts {
+    Nil -> Nil,
+    Cons(last, Nil) -> [rewriteTailSelfCalls(ctx, fnName, paramCells, doneVar, resCellOpt, retKind, last)],
+    Cons(st, r) -> Cons(st, rewriteTailSelfCallsLast(ctx, fnName, paramCells, doneVar, resCellOpt, retKind, r)),
+}
+
+def rewriteTailSelfCalls(
+    ctx: KCtx,
+    fnName: String,
+    paramCells: List (VarDecl, Type),
+    doneVar: TaggedTerm,
+    resCellOpt: Option TaggedTerm,
+    retKind: TailRecRetKind,
+    t: TaggedTerm
+): TaggedTerm = {
+    let sp = t.tspan;
+    let voidScm = ScmMono(TyVoid);
+    let rec = (sub: TaggedTerm) -> rewriteTailSelfCalls(ctx, fnName, paramCells, doneVar, resCellOpt, retKind, sub);
+    let setDoneTrue = mkCoreCellSetTerm(sp, TyCon("Bool"), doneVar, mkCoreBoolLit(sp, true), false);
+    match t.tnode {
+        TmLet(vd, v, b) -> TaggedTerm { tspan: sp, tscm: voidScm, tnode: TmLet(vd, v, rec(b)) },
+        TmIf(c, th, el) -> TaggedTerm { tspan: sp, tscm: voidScm, tnode: TmIf(c, rec(th), rec(el)) },
+        TmBin(OpAnd, l, r) -> TaggedTerm { tspan: sp, tscm: voidScm, tnode: TmIf(l, rec(r), rec(mkCoreBoolLit(sp, false))) },
+        TmBin(OpOr, l, r) -> TaggedTerm { tspan: sp, tscm: voidScm, tnode: TmIf(l, rec(mkCoreBoolLit(sp, true)), rec(r)) },
+        TmMatch(s, arms) -> {
+            let newArms = listMap(arms, (a: CoreArm) -> CoreArm { caPat: a.caPat, caGuard: a.caGuard, caBody: rec(a.caBody) });
+            TaggedTerm { tspan: sp, tscm: voidScm, tnode: TmMatch(s, newArms) }
+        },
+        TmBlock(stmts) -> match stmts {
+            Nil -> setDoneTrue,
+            _ -> mkCoreTerm(sp, TyVoid, TmBlock(rewriteTailSelfCallsLast(ctx, fnName, paramCells, doneVar, resCellOpt, retKind, stmts))),
+        },
+        TmApplyDir(vd, args) if (vd.vname == fnName && listLen(args) == listLen(paramCells)) -> {
+            let tmpsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
+            let setsRev: Cell (List TaggedTerm) = cell Nil;
+            forEachZip(args, paramCells, (argT: TaggedTerm, cellEntry: (VarDecl, Type)) -> {
+                let (cellVd, pTy) = cellEntry;
+                let tmpNm = "__tr_arg_" + intToStr(kUnique(ctx));
+                let tmpVd = VarDecl { vname: tmpNm, vscm: ScmMono(pTy) };
+                let tmpVar = mkVarTerm(sp, tmpNm, pTy);
+                let cellVar = TaggedTerm { tspan: sp, tscm: cellVd.vscm, tnode: TmVar(cellVd.vname) };
+                tmpsRev <- Cons((tmpVd, argT), @tmpsRev);
+                setsRev <- Cons(mkCoreCellSetTerm(sp, pTy, cellVar, tmpVar, false), @setsRev)
+            });
+            let bodyBlock = match listRev(@setsRev) {
+                Nil -> mkUnitTerm(sp),
+                Cons(single, Nil) -> single,
+                sets -> TaggedTerm { tspan: sp, tscm: voidScm, tnode: TmBlock(sets) },
+            };
+            foldl(@tmpsRev, bodyBlock, (acc, entry) -> {
+                let (tvd, targ) = entry;
+                TaggedTerm { tspan: sp, tscm: voidScm, tnode: TmLet(tvd, targ, acc) }
+            })
+        },
+        _ -> match (retKind, resCellOpt) {
+            (TrRetVoid, _) ->
+                if (isUnitLitTerm(t)) setDoneTrue
+                else TaggedTerm { tspan: sp, tscm: voidScm, tnode: TmBlock([t, setDoneTrue]) },
+            (TrRetDirect(_), Some(resVar)) -> {
+                let setRes = mkCoreCellSetTerm(sp, schemeBody(t.tscm), resVar, t, false);
+                TaggedTerm { tspan: sp, tscm: voidScm, tnode: TmBlock([setRes, setDoneTrue]) }
+            },
+            (TrRetOption(someTag, _, retTy), Some(resVar)) -> {
+                let optTy = TyComp(TyCon("Option"), retTy);
+                let someTerm = TaggedTerm {
+                    tspan: sp, tscm: ScmMono(optTy),
+                    tnode: TmMakeData("Option", someTag, [t], [retTy], [retTy]),
+                };
+                let setRes = mkCoreCellSetTerm(sp, optTy, resVar, someTerm, false);
+                TaggedTerm { tspan: sp, tscm: voidScm, tnode: TmBlock([setRes, setDoneTrue]) }
+            },
+            _ -> setDoneTrue,
+        },
+    }
+}
+
+pub def tryLowerTailRecFn(
+    ctx: KCtx,
+    fd: FunDef,
+    onlyWhenContracted: Bool,
+    keepContractsInLoop: Bool
+): Option FunDef = match fd.fnFvs {
+    Cons(_, _) -> None,
+    Nil -> match schemeBody(fd.fnScm) {
+        TyArr(_, _, _, retTy) -> {
+            let (reqs, decs, coreValBody, ensResOpt) = decomposeFnContractsForTailRec(fd.fnBody);
+            let hasContracts = match (reqs, decs, ensResOpt) {
+                (Nil, Nil, None) -> false,
+                _ -> true,
+            };
+            let ensNeedsPerFrame = if (!keepContractsInLoop) false else match ensResOpt {
+                None -> false,
+                Some((resVd, ensAfter)) -> {
+                    let pNames = listMap(fd.fnParams, (pvd: VarDecl) -> pvd.vname);
+                    termMentionsAnyBound(ensAfter, pNames, [resVd.vname])
+                        || termHasOldCall(ensAfter)
+                },
+            };
+            if (onlyWhenContracted && !hasContracts) None
+            else if (ensNeedsPerFrame) None
+            else if (!hasSelfTailCall(fd.fnName, listLen(fd.fnParams), coreValBody)) None
+            else match classifyTailRecRetKind(fd.fnSpan, retTy, ctx.kAdtReg) {
+                None -> None,
+                Some(retKind) -> {
+                    let sp = fd.fnSpan;
+                    let boolTy = TyCon("Bool");
+                    let voidScm = ScmMono(TyVoid);
+                    let retScm = ScmMono(retTy);
+
+                    let mkCellSlot = (stem: String, elemTy: Type, initTm: TaggedTerm) -> {
+                        let nm = stem + intToStr(kUnique(ctx));
+                        let cTy = TyComp(TyCon("Cell"), elemTy);
+                        let vd = VarDecl { vname: nm, vscm: ScmMono(cTy) };
+                        let vr = TaggedTerm { tspan: sp, tscm: ScmMono(cTy), tnode: TmVar(nm) };
+                        (vd, vr, mkCoreCellNew(sp, elemTy, initTm, false))
+                    };
+                    let (doneVd, doneVar, doneInit) = mkCellSlot("__tr_done_", boolTy, mkCoreBoolLit(sp, false));
+                    let (resCellVdOpt, resCellInitOpt, resVarOpt) = match retKind {
+                        TrRetVoid -> (None, None, None),
+                        TrRetDirect(dummyT) -> {
+                            let (rVd, rVar, rInit) = mkCellSlot("__tr_res_", retTy, dummyT);
+                            (Some(rVd), Some(rInit), Some(rVar))
+                        },
+                        TrRetOption(_, noneTag, _) -> {
+                            let optTy = TyComp(TyCon("Option"), retTy);
+                            let noneTerm = TaggedTerm {
+                                tspan: sp, tscm: ScmMono(optTy),
+                                tnode: TmMakeData("Option", noneTag, Nil, Nil, [retTy]),
+                            };
+                            let (rVd, rVar, rInit) = mkCellSlot("__tr_res_", optTy, noneTerm);
+                            (Some(rVd), Some(rInit), Some(rVar))
+                        },
+                    };
+
+                    let paramCellsRev: Cell (List (VarDecl, Type)) = cell Nil;
+                    let paramInitsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
+                    forEach(fd.fnParams, (pvd: VarDecl) -> {
+                        let pTy = schemeBody(pvd.vscm);
+                        let (cVd, _, pInit) = mkCellSlot("__tr_p_" + pvd.vname + "_", pTy, TaggedTerm { tspan: sp, tscm: pvd.vscm, tnode: TmVar(pvd.vname) });
+                        paramCellsRev <- Cons((cVd, pTy), @paramCellsRev);
+                        paramInitsRev <- Cons((cVd, pInit), @paramInitsRev)
+                    });
+                    let paramCells = listRev(@paramCellsRev);
+                    let paramInits = listRev(@paramInitsRev);
+
+                    let rwBody = rewriteTailSelfCalls(ctx, fd.fnName, paramCells, doneVar, resVarOpt, retKind, coreValBody);
+                    let loopInner = if (keepContractsInLoop) {
+                        match listAppend(reqs, decs) {
+                            Nil -> rwBody,
+                            cStmts -> TaggedTerm { tspan: sp, tscm: voidScm, tnode: TmBlock(listAppend(cStmts, [rwBody])) },
+                        }
+                    } else rwBody;
+
+                    let loopBodyAcc = cell loopInner;
+                    forEachZip(listRev(fd.fnParams), listRev(paramCells), (pvd: VarDecl, cellEntry: (VarDecl, Type)) -> {
+                        let (cVd, pTy) = cellEntry;
+                        let cVar = TaggedTerm { tspan: sp, tscm: cVd.vscm, tnode: TmVar(cVd.vname) };
+                        loopBodyAcc <- TaggedTerm { tspan: sp, tscm: voidScm, tnode: TmLet(pvd, mkCoreCellGetTerm(sp, pTy, cVar, false), @loopBodyAcc) }
+                    });
+
+                    let loopCond = TaggedTerm { tspan: sp, tscm: ScmMono(boolTy), tnode: TmUn(UnNot, mkCoreCellGetTerm(sp, boolTy, doneVar, false)) };
+                    let whileTerm = TaggedTerm { tspan: sp, tscm: voidScm, tnode: TmWhile(loopCond, @loopBodyAcc) };
+                    let extractRes = match (retKind, resVarOpt) {
+                        (TrRetVoid, _) -> TaggedTerm { tspan: sp, tscm: retScm, tnode: TmLit(LitUnit) },
+                        (TrRetDirect(_), Some(rVar)) -> mkCoreCellGetTerm(sp, retTy, rVar, false),
+                        (TrRetOption(_, _, _), Some(rVar)) -> {
+                            let optTy = TyComp(TyCon("Option"), retTy);
+                            let valNm = "__tr_val_" + intToStr(kUnique(ctx));
+                            let valVar = TaggedTerm { tspan: sp, tscm: retScm, tnode: TmVar(valNm) };
+                            let arm = CoreArm { caPat: PatCtor("Some", [PatVar(valNm, sp)]), caGuard: None, caBody: valVar };
+                            TaggedTerm { tspan: sp, tscm: retScm, tnode: TmMatch(mkCoreCellGetTerm(sp, optTy, rVar, false), [arm]) }
+                        },
+                        _ -> TaggedTerm { tspan: sp, tscm: retScm, tnode: TmLit(LitUnit) },
+                    };
+                    let seqTerm = TaggedTerm { tspan: sp, tscm: retScm, tnode: TmBlock([whileTerm, extractRes]) };
+                    let wrap0 = foldl(listRev(paramInits), seqTerm, (acc, entry) -> {
+                        let (cVd, cInit) = entry;
+                        TaggedTerm { tspan: sp, tscm: retScm, tnode: TmLet(cVd, cInit, acc) }
+                    });
+                    let wrap1 = match (resCellVdOpt, resCellInitOpt) {
+                        (Some(rVd), Some(rInit)) -> TaggedTerm { tspan: sp, tscm: retScm, tnode: TmLet(rVd, rInit, wrap0) },
+                        _ -> wrap0,
+                    };
+                    let loopTerm = TaggedTerm { tspan: sp, tscm: retScm, tnode: TmLet(doneVd, doneInit, wrap1) };
+                    let finalBody = match ensResOpt {
+                        Some((resVd, ensAfter)) -> TaggedTerm { tspan: sp, tscm: retScm, tnode: TmLet(resVd, loopTerm, ensAfter) },
+                        None -> loopTerm,
+                    };
+                    Some(withFunBody(fd, finalBody))
+                },
+            }
+        },
+        _ -> None,
+    },
+}
+
+pub def lowerTailRecInProgramFns(
+    ctx: KCtx,
+    fns: Map String FunDef,
+    fnNames: List String,
+    lookupFn: String -> Option FunDef,
+    externs: Map String ExternDef,
+    keepContractsInLoop: Bool
+): Void = forEach(fnNames, nm ->
+    forEach(mapGet(fns, nm), (fd: FunDef) ->
+        if (!isUncontractedTrmcCandidate(ctx.kAdtReg, lookupFn, externs, fd)) {
+            forEach(tryLowerTailRecFn(ctx, fd, false, keepContractsInLoop), trFd ->
+                mapInsert(fns, nm, trFd)
+            )
+        }
+    )
+)
