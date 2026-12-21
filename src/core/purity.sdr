@@ -1,0 +1,552 @@
+// Core IR Unified Purity Lattice, Tarjan SCC & Parameterized Total-Purity Engine (`core.purity`)
+
+use call_graph.foldScc
+use std.control.{forEach, foldl, any, all}
+use std.option.{Option, Some, None}
+use std.list.{listRev, listLen}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove}
+use diag.diagGetFile
+use builtins.{isFreestandingMode, isMutableAllocCallee, isTotalPureIntrinsic, isReadOnlyPureIntrinsic}
+use ast.{
+    Type, TyVoid, TyCon, TyArr, TyTuple, TyComp,
+    schemeBody, typeToString, listContainsStr, addUniqueStr, isOpaqueCapName,
+    patBoundNames, patHasStrLit, parseSimdShape,
+    LitInt, LitInt32, LitPendingInt,
+    BinOp, OpAdd, OpDiv, OpRem, OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
+    VarDecl, anyChild
+}
+use infer.{AdtInfo, VariantInfo, applyExplicitSubst, buildPairMap}
+use core.ir.{
+    TaggedTerm, CoreArm,
+    TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
+    TmBin, TmUn, TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
+    FunDef, ExternDef,
+    adtHeadAndArgs, isTypeConcrete, isShadowedBuiltin, typeContainsBlocked
+}
+
+// ============================================================================
+// 3-Level Graded Purity Lattice & Type Safety Predicates
+// ============================================================================
+
+pub data Purity { PureTotal, PureReadOnly, Impure }
+
+pub def joinPurity(a: Purity, b: Purity): Purity = match (a, b) {
+    (Impure, _) -> Impure,
+    (_, Impure) -> Impure,
+    (PureReadOnly, _) -> PureReadOnly,
+    (_, PureReadOnly) -> PureReadOnly,
+    (PureTotal, PureTotal) -> PureTotal,
+}
+
+pub def purityIsTotal(p: Purity): Bool = match p { PureTotal -> true, _ -> false }
+pub def purityIsPure(p: Purity): Bool = match p { Impure -> false, _ -> true }
+
+pub def typeBlocksPureOpt(ty: Type): Bool =
+    typeContainsBlocked(ty, true, false, n ->
+        n == "ScopedPtr" || isOpaqueCapName(n)
+        || n == "CArray" || n == "Task" || n == "Ptr" || n == "ForeignPtr"
+        || n == "AtomicInt" || n == "CancelHandle" || n == "MVar" || n == "Chan" || n == "Actor"
+        || n == "Cell" || n == "MutArray"
+    )
+
+def typeIsImmutablePrim(name: String): Bool =
+    name == "Int" || name == "Int32" || name == "Int64"
+    || name == "Float" || name == "Float32"
+    || name == "Bool" || name == "Char" || name == "String"
+
+def adtHasMutableOrUnsafe(
+    adtReg: Map String AdtInfo,
+    cache: Map String Bool,
+    adtNm: String,
+    targs: List Type,
+    visited: List String,
+    depth: Int
+): Bool = match mapGet(adtReg, adtNm) {
+    None -> true,
+    Some(ainfo) ->
+        if (ainfo.isCStruct) true
+        else if (listContainsStr(visited, adtNm)) false
+        else {
+            let sub = match targs { Nil -> mapNew(), _ -> buildPairMap(ainfo.typeParams, targs) };
+            let nextVis = Cons(adtNm, visited);
+            any(ainfo.variants, (vi: VariantInfo) ->
+                any(vi.fieldTypes, ft -> {
+                    let effFt = match targs { Nil -> ft, _ -> applyExplicitSubst(ft, sub) };
+                    typeHasMutableOrUnsafeRec(adtReg, cache, effFt, nextVis, depth + 1)
+                })
+            )
+        },
+}
+
+def typeHasMutableOrUnsafeRec(
+    adtReg: Map String AdtInfo,
+    cache: Map String Bool,
+    ty: Type,
+    visited: List String,
+    depth: Int
+): Bool =
+    if (depth > 16 || typeBlocksPureOpt(ty)) true
+    else match ty {
+        TyVoid -> false,
+        TyTuple(es) -> any(es, e -> typeHasMutableOrUnsafeRec(adtReg, cache, e, visited, depth + 1)),
+        TyCon(n) ->
+            if (typeIsImmutablePrim(n)) false
+            else adtHasMutableOrUnsafe(adtReg, cache, n, Nil, visited, depth),
+        TyComp(_, _) -> {
+            let (hOpt, targs) = adtHeadAndArgs(ty);
+            match hOpt {
+                Some("Simd") -> match parseSimdShape(ty) { Some(_) -> false, None -> true },
+                Some("ImmArray") -> any(targs, ta -> typeHasMutableOrUnsafeRec(adtReg, cache, ta, visited, depth + 1)),
+                Some(adtNm) ->
+                    any(targs, ta -> typeHasMutableOrUnsafeRec(adtReg, cache, ta, visited, depth + 1))
+                    || adtHasMutableOrUnsafe(adtReg, cache, adtNm, targs, visited, depth),
+                None -> true,
+            }
+        },
+        _ -> true,
+    }
+
+pub def typeHasMutableOrUnsafe(adtReg: Map String AdtInfo, cache: Map String Bool, ty: Type): Bool = {
+    let key = typeToString(ty);
+    match mapGet(cache, key) {
+        Some(b) -> b,
+        None -> {
+            let res = typeHasMutableOrUnsafeRec(adtReg, cache, ty, Nil, 0);
+            mapInsert(cache, key, res);
+            res
+        },
+    }
+}
+
+// ============================================================================
+// Cell & Intrinsic Classification Helpers
+// ============================================================================
+
+pub def isCellNewName(nm: String, fns: Map String FunDef, externs: Map String ExternDef): Bool =
+    nm == "$gs$cellNew" || (!isShadowedBuiltin(nm, fns, externs) && nm == "cellNew")
+pub def isCellGetName(nm: String, fns: Map String FunDef, externs: Map String ExternDef): Bool =
+    nm == "$gs$cellGet" || (!isShadowedBuiltin(nm, fns, externs) && nm == "cellGet")
+pub def isCellSetName(nm: String, fns: Map String FunDef, externs: Map String ExternDef): Bool =
+    nm == "$gs$cellSet" || (!isShadowedBuiltin(nm, fns, externs) && nm == "cellSet")
+
+pub def isCellNewAllowed(allowPlain: Bool, nm: String): Bool = nm == "$gs$cellNew" || (allowPlain && nm == "cellNew")
+pub def isCellGetAllowed(allowPlain: Bool, nm: String): Bool = nm == "$gs$cellGet" || (allowPlain && nm == "cellGet")
+pub def isCellSetAllowed(allowPlain: Bool, nm: String): Bool = nm == "$gs$cellSet" || (allowPlain && nm == "cellSet")
+
+def isKnownPositiveIntConst(tm: TaggedTerm): Bool = match tm.tnode {
+    TmLit(LitInt(n)) -> n > 0,
+    TmLit(LitInt32(n)) -> n > 0,
+    TmLit(LitPendingInt(_, n, _)) -> n > 0,
+    _ -> false,
+}
+
+pub def isPureStdlibFormatter(name: String, fd: FunDef): Bool =
+    (name == "std.str.intToStr" || name == "std.str.i32ToStr" || name == "std.str.i64ToStr"
+        || name == "std.str.boolToStr")
+    && match diagGetFile(fd.fnSpan.fileId) { Some(sf) -> sf.sfIsBuiltinStdlib, None -> false }
+
+pub def classifyDirectCalleeIntrinsic(
+    nm: String,
+    args: List TaggedTerm,
+    fns: Map String FunDef,
+    externs: Map String ExternDef
+): Option Purity =
+    if (mapContains(externs, nm)) Some(Impure)
+    else match mapGet(fns, nm) {
+        Some(fd) -> if (isPureStdlibFormatter(nm, fd)) Some(PureReadOnly) else None,
+        None ->
+            if (isFreestandingMode() && (nm == "__rtUDiv" || nm == "__rtURem")) {
+                let safeConst = match args { Cons(_, Cons(r, Nil)) -> isKnownPositiveIntConst(r), _ -> false };
+                Some(if (safeConst) PureTotal else PureReadOnly)
+            } else if (isTotalPureIntrinsic(nm)) Some(PureTotal)
+            else if (isReadOnlyPureIntrinsic(nm)) Some(PureReadOnly)
+            else Some(Impure),
+    }
+
+pub def isHeapAllocBuiltinName(nm: String, fns: Map String FunDef, externs: Map String ExternDef): Bool =
+    isCellNewName(nm, fns, externs)
+    || (!isShadowedBuiltin(nm, fns, externs) && (
+        nm == "strConcat" || nm == "strSlice" || nm == "__floatToStr" || isMutableAllocCallee(nm)
+    ))
+
+pub def termLocallyAllocates(tm: TaggedTerm, fns: Map String FunDef, externs: Map String ExternDef): Bool = match tm.tnode {
+    TmMakeData(_, _, Cons(_, _), _, _) -> true,
+    TmTuple(Cons(_, _)) -> true,
+    TmMakeCls(_, _, _) -> true,
+    TmBin(OpAdd, l, r) ->
+        (match schemeBody(tm.tscm) { TyCon("String") -> true, _ -> false })
+        || termLocallyAllocates(l, fns, externs) || termLocallyAllocates(r, fns, externs),
+    TmApplyDir(vd, args) ->
+        isHeapAllocBuiltinName(vd.vname, fns, externs)
+        || (match mapGet(fns, vd.vname) { Some(fd) -> isPureStdlibFormatter(vd.vname, fd), None -> false })
+        || any(args, a -> termLocallyAllocates(a, fns, externs)),
+    _ -> anyChild(tm, c -> termLocallyAllocates(c, fns, externs)),
+}
+
+def isStringCmpOp(op: BinOp): Bool = match op {
+    OpEq -> true, OpNe -> true, OpLt -> true, OpLe -> true, OpGt -> true, OpGe -> true,
+    _ -> false,
+}
+
+def binOpPurity(op: BinOp, resTy: Type, lTy: Type, rTm: TaggedTerm, baseP: Purity, strCmpPure: Bool): Purity =
+    if (!purityIsPure(baseP)) Impure
+    else match op {
+        OpDiv -> if (isKnownPositiveIntConst(rTm)) baseP else joinPurity(PureReadOnly, baseP),
+        OpRem -> if (isKnownPositiveIntConst(rTm)) baseP else joinPurity(PureReadOnly, baseP),
+        OpAdd -> match resTy { TyCon("String") -> joinPurity(PureReadOnly, baseP), _ -> baseP },
+        _ -> match lTy { TyCon("String") if (isStringCmpOp(op) && !strCmpPure) -> Impure, _ -> baseP },
+    }
+
+// ============================================================================
+// Interprocedural Graded Purity Analysis (Tarjan SCC, Cycle-Safe)
+// ============================================================================
+
+data PurityWalkMode {
+    PwmFnLocal(List String, Cell (List String)),
+    PwmExprQuery(Map String Purity),
+}
+
+def classifyTermPurityMode(
+    mode: PurityWalkMode,
+    tm: TaggedTerm,
+    allowMutRef: Bool,
+    fns: Map String FunDef,
+    externs: Map String ExternDef,
+    adtReg: Map String AdtInfo,
+    tyCache: Map String Bool,
+    strCmpPure: Bool
+): Purity = {
+    let ty = schemeBody(tm.tscm);
+    if (!isTypeConcrete(ty)) Impure
+    else {
+        let rec = (sub: TaggedTerm, mutOk: Bool) ->
+            classifyTermPurityMode(mode, sub, mutOk, fns, externs, adtReg, tyCache, strCmpPure);
+        let checkMut = () -> !allowMutRef && typeHasMutableOrUnsafe(adtReg, tyCache, ty);
+        match tm.tnode {
+            TmLit(_) -> PureTotal,
+            TmVar(v) -> match mode {
+                PwmFnLocal(localCells, _) ->
+                    if (listContainsStr(localCells, v) || (!allowMutRef && typeBlocksPureOpt(ty))) Impure else PureTotal,
+                PwmExprQuery(_) -> if (checkMut()) Impure else PureTotal,
+            },
+            TmUn(_, e) -> if (checkMut()) Impure else rec(e, false),
+            TmGetTag(e) -> rec(e, false),
+            TmBin(op, l, r) ->
+                if (match mode { PwmExprQuery(_) -> checkMut(), PwmFnLocal(_, _) -> false }) Impure
+                else binOpPurity(op, ty, schemeBody(l.tscm), r, joinPurity(rec(l, false), rec(r, false)), strCmpPure),
+            TmTuple(es) ->
+                if (checkMut()) Impure else foldl(es, PureTotal, (acc, e) -> joinPurity(acc, rec(e, allowMutRef))),
+            TmMakeData(_, _, fs, _, _) ->
+                if (checkMut()) Impure else foldl(fs, PureTotal, (acc, f) -> joinPurity(acc, rec(f, allowMutRef))),
+            TmApplyDir(vd, args) ->
+                if (isCellGetName(vd.vname, fns, externs)) match (mode, args) {
+                    (PwmFnLocal(localCells, _), Cons(a0, Nil)) -> match a0.tnode {
+                        TmVar(cNm) if (listContainsStr(localCells, cNm)) -> PureReadOnly,
+                        _ -> Impure,
+                    },
+                    _ -> Impure,
+                } else if (isCellSetName(vd.vname, fns, externs)) match (mode, args) {
+                    (PwmFnLocal(localCells, _), Cons(a0, Cons(valTm, Nil))) -> match a0.tnode {
+                        TmVar(cNm) if (listContainsStr(localCells, cNm)) -> joinPurity(PureReadOnly, rec(valTm, false)),
+                        _ -> Impure,
+                    },
+                    _ -> Impure,
+                } else if (isCellNewName(vd.vname, fns, externs) || checkMut()) {
+                    Impure
+                } else {
+                    let argMutRef = vd.vname == "arrayLen" && !isShadowedBuiltin(vd.vname, fns, externs);
+                    let pArgs = foldl(args, PureTotal, (acc, a) -> joinPurity(acc, rec(a, argMutRef)));
+                    if (!purityIsPure(pArgs)) Impure
+                    else match classifyDirectCalleeIntrinsic(vd.vname, args, fns, externs) {
+                        Some(ip) -> joinPurity(ip, pArgs),
+                        None -> match mode {
+                            PwmFnLocal(_, calleesOut) -> { calleesOut <- addUniqueStr(@calleesOut, vd.vname); pArgs },
+                            PwmExprQuery(fnPurity) -> match mapGet(fnPurity, vd.vname) {
+                                Some(fp) -> joinPurity(fp, pArgs),
+                                None -> Impure,
+                            },
+                        },
+                    }
+                },
+            TmWhile(c, b) -> match mode {
+                PwmFnLocal(_, _) -> joinPurity(PureReadOnly, joinPurity(rec(c, false), rec(b, false))),
+                PwmExprQuery(_) -> Impure,
+            },
+            TmBlock(es) -> match mode {
+                PwmFnLocal(_, _) -> foldl(es, PureTotal, (acc, e) -> joinPurity(acc, rec(e, allowMutRef))),
+                PwmExprQuery(_) -> Impure,
+            },
+            TmIf(c, t, e) -> match mode {
+                PwmFnLocal(_, _) -> joinPurity(rec(c, false), joinPurity(rec(t, allowMutRef), rec(e, allowMutRef))),
+                PwmExprQuery(_) -> Impure,
+            },
+            TmLet(vd, val, body) -> match mode {
+                PwmFnLocal(localCells, calleesOut) ->
+                    if (listContainsStr(localCells, vd.vname)) Impure
+                    else match val.tnode {
+                        TmApplyDir(cvd, Cons(initTm, Nil)) if (isCellNewName(cvd.vname, fns, externs)) ->
+                            if (typeHasMutableOrUnsafe(adtReg, tyCache, schemeBody(initTm.tscm)) || !purityIsPure(rec(initTm, false))) Impure
+                            else joinPurity(PureReadOnly, classifyTermPurityMode(
+                                PwmFnLocal(Cons(vd.vname, localCells), calleesOut),
+                                body, allowMutRef, fns, externs, adtReg, tyCache, strCmpPure
+                            )),
+                        _ ->
+                            if (typeBlocksPureOpt(schemeBody(vd.vscm))) Impure
+                            else joinPurity(rec(val, allowMutRef), rec(body, allowMutRef)),
+                    },
+                PwmExprQuery(_) -> Impure,
+            },
+            TmMatch(s, arms) -> match mode {
+                PwmFnLocal(localCells, _) ->
+                    if (!strCmpPure && any(arms, (arm: CoreArm) -> patHasStrLit(arm.caPat))) Impure
+                    else foldl(arms, rec(s, allowMutRef), (acc, arm: CoreArm) ->
+                        if (any(patBoundNames(arm.caPat, Nil), pv -> listContainsStr(localCells, pv))) Impure
+                        else {
+                            let pg = match arm.caGuard { Some(g) -> rec(g, false), None -> PureTotal };
+                            joinPurity(acc, joinPurity(pg, rec(arm.caBody, allowMutRef)))
+                        }
+                    ),
+                PwmExprQuery(_) -> Impure,
+            },
+            _ -> Impure,
+        }
+    }
+}
+
+pub def classifyExprPurityWith(
+    fnPurity: Map String Purity,
+    fns: Map String FunDef,
+    externs: Map String ExternDef,
+    adtReg: Map String AdtInfo,
+    tyCache: Map String Bool,
+    strCmpPure: Bool,
+    tm: TaggedTerm,
+    allowMutRef: Bool
+): Purity =
+    classifyTermPurityMode(PwmExprQuery(fnPurity), tm, allowMutRef, fns, externs, adtReg, tyCache, strCmpPure)
+
+def computeFnLocalPurity(
+    fd: FunDef,
+    fns: Map String FunDef,
+    externs: Map String ExternDef,
+    adtReg: Map String AdtInfo,
+    tyCache: Map String Bool,
+    strCmpPure: Bool
+): (Purity, List String) = {
+    let fnTy = schemeBody(fd.fnScm);
+    let sigOk = match (fd.fnFvs, fnTy) {
+        (Nil, TyArr(_, _, _, retTy)) ->
+            isTypeConcrete(fnTy)
+            && !typeHasMutableOrUnsafe(adtReg, tyCache, retTy)
+            && !any(fd.fnParams, p -> match schemeBody(p.vscm) {
+                TyComp(TyCon("MutArray"), _) -> false,
+                pt -> typeHasMutableOrUnsafe(adtReg, tyCache, pt),
+            }),
+        _ -> false,
+    };
+    if (!sigOk) (Impure, Nil)
+    else {
+        let calleesOut: Cell (List String) = cell Nil;
+        let p = classifyTermPurityMode(PwmFnLocal(Nil, calleesOut), fd.fnBody, false, fns, externs, adtReg, tyCache, strCmpPure);
+        if (!purityIsPure(p)) (Impure, Nil) else (p, @calleesOut)
+    }
+}
+
+pub data FnPuritySummary {
+    fpsPurity: Map String Purity,
+    fpsAllocates: Map String Bool,
+}
+
+pub def computeAllFnPurity(
+    fns: Map String FunDef,
+    fnNames: List String,
+    externs: Map String ExternDef,
+    adtReg: Map String AdtInfo,
+    tyCache: Map String Bool,
+    strCmpPure: Bool
+): FnPuritySummary = {
+    let fnPurity: Map String Purity = mapWithCapacity(listLen(fnNames) + 16);
+    let fnAllocates: Map String Bool = mapWithCapacity(listLen(fnNames) + 16);
+    let fnNamesVec: Vec String = vecNew();
+    let fnIdMap: Map String Int = mapWithCapacity(listLen(fnNames) + 16);
+    forEach(fnNames, fnm ->
+        if (!mapContains(fnIdMap, fnm) && mapContains(fns, fnm)) {
+            mapInsert(fnIdMap, fnm, vecLen(fnNamesVec));
+            vecPush(fnNamesVec, fnm)
+        }
+    );
+    let n = vecLen(fnNamesVec);
+    if (n > 0) {
+        let localPurityArr: MutArray Purity = arrayNew(n, Impure);
+        let localAllocArr: MutArray Bool = arrayNew(n, true);
+        let adj: MutArray (List Int) = arrayNew(n, Nil);
+        let hasSelfArr: MutArray Int = arrayNew(n, 0);
+        let i = cell 0;
+        while (@i < n) {
+            let idx = @i;
+            forEach(mapGet(fns, vecGetOr(fnNamesVec, idx, "")), (fd: FunDef) -> {
+                let (lp, callees) = computeFnLocalPurity(fd, fns, externs, adtReg, tyCache, strCmpPure);
+                arraySet(localPurityArr, idx, lp);
+                arraySet(localAllocArr, idx, !purityIsPure(lp) || termLocallyAllocates(fd.fnBody, fns, externs));
+                if (purityIsPure(lp)) {
+                    let edgeRev: Cell (List Int) = cell Nil;
+                    let badEdge = cell false;
+                    forEach(callees, cnm -> match mapGet(fnIdMap, cnm) {
+                        Some(cid) -> if (cid == idx) arraySet(hasSelfArr, idx, 1) else edgeRev <- Cons(cid, @edgeRev),
+                        None -> badEdge <- true,
+                    });
+                    if (@badEdge) {
+                        arraySet(localPurityArr, idx, Impure);
+                        arraySet(localAllocArr, idx, true)
+                    } else arraySet(adj, idx, listRev(@edgeRev))
+                }
+            });
+            i <- idx + 1
+        };
+        foldScc(adj, (), (_, sccNodes, sccLen) -> {
+            let sccSet: Map Int Bool = mapNew();
+            forEach(sccNodes, u -> mapInsert(sccSet, u, true));
+            let isRec = sccLen > 1 || match sccNodes { Cons(u, Nil) -> arrayGet(hasSelfArr, u) != 0, _ -> false };
+            let agg = cell (if (isRec) PureReadOnly else PureTotal);
+            let allocAcc = cell false;
+            forEach(sccNodes, u -> {
+                agg <- joinPurity(@agg, arrayGet(localPurityArr, u));
+                if (arrayGet(localAllocArr, u)) allocAcc <- true;
+                forEach(arrayGet(adj, u), v -> if (!mapContains(sccSet, v)) {
+                    let vName = vecGetOr(fnNamesVec, v, "");
+                    agg <- joinPurity(@agg, mapGet(fnPurity, vName) ?? Impure);
+                    if (mapGet(fnAllocates, vName) ?? true) allocAcc <- true
+                })
+            });
+            let finalP = @agg;
+            let finalAlloc = @allocAcc || !purityIsPure(finalP);
+            forEach(sccNodes, u -> {
+                let uName = vecGetOr(fnNamesVec, u, "");
+                mapInsert(fnPurity, uName, finalP);
+                mapInsert(fnAllocates, uName, finalAlloc)
+            })
+        })
+    };
+    FnPuritySummary { fpsPurity: fnPurity, fpsAllocates: fnAllocates }
+}
+
+// ============================================================================
+// Parameterized Total-Purity & Syntactic Value Purity Engine
+// ============================================================================
+
+pub def isSyntacticallyPureValue(tm: TaggedTerm): Bool = match tm.tnode {
+    TmLit(_) -> true,
+    TmVar(_) -> true,
+    TmGlobalVar(_) -> true,
+    TmMakeCls(_, _, body) -> isSyntacticallyPureValue(body),
+    TmTuple(es) -> all(es, isSyntacticallyPureValue),
+    TmMakeData(_, _, es, _, _) -> all(es, isSyntacticallyPureValue),
+    _ -> false,
+}
+
+pub data DivZeroPolicy { DivPosOnly, DivNonZeroInt64 }
+
+pub data TotalPurityPolicy {
+    tpAllowMakeCls: Bool,
+    tpAllowMatch: Bool,
+    tpAllowMatchGuards: Bool,
+    tpRejectStringAdd: Bool,
+    tpStrCmpPure: Bool,
+    tpDivPolicy: DivZeroPolicy,
+    tpMaxTermDepth: Int,
+    tpMaxFnDepth: Int,
+    tpRequireNoFvs: Bool,
+    tpCheckCycle: Bool,
+    tpIsTotalIntrinsic: String -> Bool,
+    tpIsExtern: String -> Bool,
+    tpLookupFn: String -> Option FunDef,
+}
+
+def divSafeByPolicy(pol: DivZeroPolicy, op: BinOp, resTy: Type, rhs: TaggedTerm): Bool = match op {
+    OpDiv -> match pol {
+        DivPosOnly -> match resTy {
+            TyCon("Float") -> true,
+            TyCon("Float32") -> true,
+            _ -> match rhs.tnode { TmLit(LitInt(k)) -> k > 0, TmLit(LitInt32(k)) -> k > 0, _ -> false },
+        },
+        DivNonZeroInt64 -> match rhs.tnode { TmLit(LitInt(dv)) -> dv != 0, _ -> false },
+    },
+    OpRem -> match pol {
+        DivPosOnly -> match rhs.tnode { TmLit(LitInt(k)) -> k > 0, TmLit(LitInt32(k)) -> k > 0, _ -> false },
+        DivNonZeroInt64 -> match rhs.tnode { TmLit(LitInt(dv)) -> dv != 0, _ -> false },
+    },
+    _ -> true,
+}
+
+pub def isTermTotalPure(
+    pol: TotalPurityPolicy,
+    tm: TaggedTerm,
+    memoOpt: Option (Map String Bool),
+    visiting: Map String Bool,
+    depth: Int,
+    hitLimitOpt: Option (Cell Bool)
+): Bool =
+    if (depth > pol.tpMaxTermDepth) { forEach(hitLimitOpt, c -> c <- true); false }
+    else match tm.tnode {
+        TmWhile(_, _) -> false,
+        TmApplyCls(_, _) -> false,
+        TmMakeCls(_, _, body) ->
+            pol.tpAllowMakeCls && isTermTotalPure(pol, body, memoOpt, visiting, depth, hitLimitOpt),
+        TmBin(op, l, r) -> {
+            let strBad = match schemeBody(l.tscm) {
+                TyCon("String") -> match op { OpAdd -> pol.tpRejectStringAdd, _ -> !pol.tpStrCmpPure && isStringCmpOp(op) },
+                _ -> false,
+            };
+            !strBad
+            && divSafeByPolicy(pol.tpDivPolicy, op, schemeBody(tm.tscm), r)
+            && isTermTotalPure(pol, l, memoOpt, visiting, depth, hitLimitOpt)
+            && isTermTotalPure(pol, r, memoOpt, visiting, depth, hitLimitOpt)
+        },
+        TmMatch(s, arms) ->
+            pol.tpAllowMatch
+            && isTermTotalPure(pol, s, memoOpt, visiting, depth, hitLimitOpt)
+            && all(arms, (a: CoreArm) ->
+                (match a.caGuard { None -> true, Some(g) -> pol.tpAllowMatchGuards && isTermTotalPure(pol, g, memoOpt, visiting, depth, hitLimitOpt) })
+                && (pol.tpStrCmpPure || !patHasStrLit(a.caPat))
+                && isTermTotalPure(pol, a.caBody, memoOpt, visiting, depth, hitLimitOpt)
+            ),
+        TmApplyDir(vd, args) ->
+            all(args, a -> isTermTotalPure(pol, a, memoOpt, visiting, depth, hitLimitOpt))
+            && (if ((pol.tpIsTotalIntrinsic)(vd.vname)) true
+                else if ((pol.tpIsExtern)(vd.vname)) false
+                else isFnTotalPure(pol, vd.vname, memoOpt, visiting, depth + 1, hitLimitOpt)),
+        _ -> !anyChild(tm, c -> !isTermTotalPure(pol, c, memoOpt, visiting, depth, hitLimitOpt)),
+    }
+
+pub def isFnTotalPure(
+    pol: TotalPurityPolicy,
+    fnName: String,
+    memoOpt: Option (Map String Bool),
+    visiting: Map String Bool,
+    depth: Int,
+    hitLimitOpt: Option (Cell Bool)
+): Bool =
+    if (depth > pol.tpMaxFnDepth || (pol.tpCheckCycle && mapContains(visiting, fnName))) {
+        forEach(hitLimitOpt, c -> c <- true);
+        false
+    } else match (match memoOpt { Some(m) -> mapGet(m, fnName), None -> None }) {
+        Some(cached) -> cached,
+        None -> match (pol.tpLookupFn)(fnName) {
+            None -> false,
+            Some(fd) ->
+                if (pol.tpRequireNoFvs && match fd.fnFvs { Nil -> false, _ -> true }) false
+                else {
+                    let localHit = cell false;
+                    let childHitOpt = match hitLimitOpt { Some(_) -> Some(localHit), None -> None };
+                    if (pol.tpCheckCycle) mapInsert(visiting, fnName, true);
+                    let ok = isTermTotalPure(pol, fd.fnBody, memoOpt, visiting, depth, childHitOpt);
+                    if (pol.tpCheckCycle) { let _ = mapRemove(visiting, fnName); () };
+                    match hitLimitOpt {
+                        Some(parentHit) if (@localHit) -> parentHit <- true,
+                        _ -> forEach(memoOpt, memo -> mapInsert(memo, fnName, ok)),
+                    };
+                    ok
+                },
+        },
+    }

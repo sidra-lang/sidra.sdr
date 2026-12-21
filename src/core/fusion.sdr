@@ -31,14 +31,20 @@ use diag.{diagGetFile}
 use infer.{mangleType, AdtInfo, VariantInfo, applyExplicitSubst, buildPairMap}
 use core.{
     ClosureSpec, CoreArm, ExternDef, FunDef, GlobalValDef,
-    CoreCloneOps, TaggedTerm,
-    Term,
+    TaggedTerm, Term,
     TmApplyCls, TmApplyDir, TmBin, TmBlock, TmGlobalVar, TmIf,
     TmLet, TmLit, TmMakeCls, TmMakeData, TmMatch, TmVar, TmWhile,
-    withFunBody, allocFreshCoreBinder, coreCloneTerm, isShadowedBuiltin,
-    listNthTerm, lookupInlineEnv, resolveInlineAlias, fvsIdentityMapped, inlineParamsMatchArgs,
+    withFunBody, allocFreshCoreBinder, isShadowedBuiltin,
+    listNthTerm, lookupInlineEnv, resolveInlineAlias, inlineParamsMatchArgs,
     typeBlocksOpt, typeBlocksCell, termNodeCountBounded, termCallsFn,
     coreBuildReservedSyms, wrapCoreLets, listElemTypeOpt, isVarTermNamed
+}
+use core.walk.{
+    mkCoreTerm, mkCoreVar, mkCoreLet, mkCoreCellNew, mkCoreCellGet, mkCoreCellSet,
+    CloneClosureEnv, cloneTermWithClosures
+}
+use core.purity.{
+    DivPosOnly, TotalPurityPolicy, isTermTotalPure, isFnTotalPure
 }
 
 // ============================================================================
@@ -320,38 +326,12 @@ def fusRegisterFn(fctx: FusCtx, fd: FunDef): Void = {
     mapInsert(fctx.fuFns, fd.fnName, fd)
 }
 
-def fusMkTerm(sp: Span, ty: Type, nd: Term): TaggedTerm =
-    TaggedTerm { tspan: sp, tscm: ScmMono(ty), tnode: nd }
-
-def fusMkVar(sp: Span, ty: Type, nm: String): TaggedTerm =
-    fusMkTerm(sp, ty, TmVar(nm))
-
-def fusMkLet(sp: Span, nm: String, ty: Type, rhs: TaggedTerm, body: TaggedTerm): TaggedTerm =
-    TaggedTerm { tspan: sp, tscm: body.tscm, tnode: TmLet(VarDecl { vname: nm, vscm: ScmMono(ty) }, rhs, body) }
-
-def fusMkCellNew(sp: Span, elemTy: Type, initVal: TaggedTerm): TaggedTerm = {
-    let cellTy = TyComp(TyCon("Cell"), elemTy);
-    fusMkTerm(sp, cellTy, TmApplyDir(
-        VarDecl { vname: "$gs$cellNew", vscm: ScmMono(TyArr(TyVoid, TyVoid, [elemTy], cellTy)) },
-        [initVal]
-    ))
-}
-
-def fusMkCellGet(sp: Span, elemTy: Type, cellNm: String): TaggedTerm = {
-    let cellTy = TyComp(TyCon("Cell"), elemTy);
-    fusMkTerm(sp, elemTy, TmApplyDir(
-        VarDecl { vname: "$gs$cellGet", vscm: ScmMono(TyArr(TyVoid, TyVoid, [cellTy], elemTy)) },
-        [fusMkVar(sp, cellTy, cellNm)]
-    ))
-}
-
-def fusMkCellSet(sp: Span, elemTy: Type, cellNm: String, valTm: TaggedTerm): TaggedTerm = {
-    let cellTy = TyComp(TyCon("Cell"), elemTy);
-    fusMkTerm(sp, TyVoid, TmApplyDir(
-        VarDecl { vname: "$gs$cellSet", vscm: ScmMono(TyArr(TyVoid, TyVoid, [cellTy, elemTy], TyVoid)) },
-        [fusMkVar(sp, cellTy, cellNm), valTm]
-    ))
-}
+def fusMkTerm(sp: Span, ty: Type, nd: Term): TaggedTerm = mkCoreTerm(sp, ty, nd)
+def fusMkVar(sp: Span, ty: Type, nm: String): TaggedTerm = mkCoreVar(sp, ty, nm)
+def fusMkLet(sp: Span, nm: String, ty: Type, rhs: TaggedTerm, body: TaggedTerm): TaggedTerm = mkCoreLet(sp, nm, ty, rhs, body)
+def fusMkCellNew(sp: Span, elemTy: Type, initVal: TaggedTerm): TaggedTerm = mkCoreCellNew(sp, elemTy, initVal, true)
+def fusMkCellGet(sp: Span, elemTy: Type, cellNm: String): TaggedTerm = mkCoreCellGet(sp, elemTy, cellNm, true)
+def fusMkCellSet(sp: Span, elemTy: Type, cellNm: String, valTm: TaggedTerm): TaggedTerm = mkCoreCellSet(sp, elemTy, cellNm, valTm, true)
 
 def fusMkArrayGet(sp: Span, arrTy: Type, elemTy: Type, arrNm: String, idxTm: TaggedTerm): TaggedTerm =
     fusMkTerm(sp, elemTy, TmApplyDir(
@@ -440,82 +420,22 @@ def fusNodesWithin(tm: TaggedTerm, limit: Int): Bool = {
     termNodeCountBounded(tm, rem)
 }
 
-def fusCloneClosureEntryForEnv(
-    fctx: FusCtx,
-    origEntry: String,
-    origCallFvs: List String,
-    env: List (String, String),
-    sp: Span
-): Option (String, List String) =
-    match mapGet(fctx.fuFns, origEntry) {
-        None -> None,
-        Some(origFd) ->
-            if (listLen(origFd.fnFvs) != listLen(origCallFvs)) None
-            else if (fvsIdentityMapped(origFd.fnFvs, origCallFvs, env)) Some((origEntry, listMap(origFd.fnFvs, (vd: VarDecl) -> vd.vname)))
-            else {
-                let newEntry = fusAllocUniqueFnName(fctx, origEntry);
-                let newFnFvsRev: Cell (List VarDecl) = cell Nil;
-                let newCallFvsRev: Cell (List String) = cell Nil;
-                let seenCallerFvs: Cell (List String) = cell Nil;
-                let clsEnv: Cell (List (String, String)) = cell Nil;
-                forEachZip(origFd.fnFvs, origCallFvs, (fvd: VarDecl, callerFv: String) -> {
-                    let mappedFv = lookupInlineEnv(env, callerFv);
-                    clsEnv <- Cons((fvd.vname, mappedFv), @clsEnv);
-                    if (!listContainsStr(@seenCallerFvs, mappedFv)) {
-                        seenCallerFvs <- Cons(mappedFv, @seenCallerFvs);
-                        newCallFvsRev <- Cons(mappedFv, @newCallFvsRev);
-                        newFnFvsRev <- Cons(VarDecl { vname: mappedFv, vscm: fvd.vscm }, @newFnFvsRev)
-                    }
-                });
-                let newParamsRev: Cell (List VarDecl) = cell Nil;
-                forEach(origFd.fnParams, (pvd: VarDecl) -> {
-                    let np = fusFreshBinder(fctx, pvd.vname);
-                    clsEnv <- Cons((pvd.vname, np), @clsEnv);
-                    newParamsRev <- Cons(VarDecl { vname: np, vscm: pvd.vscm }, @newParamsRev)
-                });
-                let clonedBody = fusCloneTerm(fctx, origFd.fnBody, @clsEnv, sp);
-                let newFd = FunDef {
-                    fnName: newEntry,
-                    fnSpan: sp,
-                    fnScm: origFd.fnScm,
-                    fnParams: listRev(@newParamsRev),
-                    fnFvs: listRev(@newFnFvsRev),
-                    fnBody: clonedBody,
-                };
-                fusRegisterFn(fctx, newFd);
-                Some((newEntry, listRev(@newCallFvsRev)))
-            },
-    }
-
 def fusCloneTerm(
     fctx: FusCtx,
     tm: TaggedTerm,
     env: List (String, String),
     sp: Span
 ): TaggedTerm =
-    coreCloneTerm(
-        CoreCloneOps {
-            ccSpan: Some(sp),
-            ccFreshBinder: (hint) -> fusFreshBinder(fctx, hint),
-            ccLookupVar: (origTm: TaggedTerm, curEnv: List (String, String), v: String) ->
-                TaggedTerm { tspan: sp, tscm: origTm.tscm, tnode: TmVar(lookupInlineEnv(curEnv, v)) },
-            ccRewriteApplyDir: None,
-            ccRewriteMakeCls: Some((vd: VarDecl, cls: ClosureSpec, body: TaggedTerm, curEnv: List (String, String), recurse: (TaggedTerm, List (String, String)) -> TaggedTerm) -> {
-                let fv = fusFreshBinder(fctx, vd.vname);
-                let vd2 = VarDecl { vname: fv, vscm: vd.vscm };
-                let envBody = Cons((vd.vname, fv), curEnv);
-                match cls.clsFvs {
-                    Nil -> TmMakeCls(vd2, cls, recurse(body, envBody)),
-                    _ -> match fusCloneClosureEntryForEnv(fctx, cls.clsEntry, cls.clsFvs, envBody, sp) {
-                        Some((newEntry, newFvs)) ->
-                            TmMakeCls(vd2, ClosureSpec { clsEntry: newEntry, clsFvs: newFvs }, recurse(body, envBody)),
-                        None -> TmMakeCls(vd, cls, recurse(body, curEnv)),
-                    },
-                }
-            }),
+    cloneTermWithClosures(
+        CloneClosureEnv {
+            cceLookupFn: nm -> mapGet(fctx.fuFns, nm),
+            cceAllocFnName: orig -> fusAllocUniqueFnName(fctx, orig),
+            cceFreshBinder: hint -> fusFreshBinder(fctx, hint),
+            cceRegisterFn: fd -> fusRegisterFn(fctx, fd),
         },
         tm,
-        env
+        env,
+        sp
     )
 
 def fusInlineClosureBody(
@@ -555,10 +475,20 @@ def fusIsPureTotalIntrinsic(name: String): Bool =
     || name == "intToF32" || name == "f32ToInt"
     || name == "f32ToBits32" || name == "bits32ToF32"
 
-def fusIsSafeNonZeroDivisor(tm: TaggedTerm): Bool = match tm.tnode {
-    TmLit(LitInt(k)) -> k > 0,
-    TmLit(LitInt32(k)) -> k > 0,
-    _ -> false,
+def fusPurityPolicy(fctx: FusCtx): TotalPurityPolicy = TotalPurityPolicy {
+    tpAllowMakeCls: true,
+    tpAllowMatch: true,
+    tpAllowMatchGuards: true,
+    tpRejectStringAdd: false,
+    tpStrCmpPure: true,
+    tpDivPolicy: DivPosOnly,
+    tpMaxTermDepth: 20,
+    tpMaxFnDepth: 16,
+    tpRequireNoFvs: false,
+    tpCheckCycle: true,
+    tpIsTotalIntrinsic: nm -> !isShadowedBuiltin(nm, fctx.fuFns, fctx.fuExterns) && fusIsPureTotalIntrinsic(nm),
+    tpIsExtern: nm -> mapContains(fctx.fuExterns, nm),
+    tpLookupFn: nm -> mapGet(fctx.fuFns, nm),
 }
 
 def fusIsTermPureTotal(
@@ -567,44 +497,10 @@ def fusIsTermPureTotal(
     visiting: Map String Bool,
     depth: Int
 ): Bool =
-    if (depth > 20) false
-    else {
-        let selfOk = match tm.tnode {
-            TmWhile(_, _) -> false,
-            TmApplyCls(_, _) -> false,
-            TmBin(OpDiv, _, r) -> match schemeBody(tm.tscm) {
-                TyCon("Float") -> true,
-                TyCon("Float32") -> true,
-                _ -> fusIsSafeNonZeroDivisor(r),
-            },
-            TmBin(OpRem, _, r) -> fusIsSafeNonZeroDivisor(r),
-            _ -> true,
-        };
-        if (!selfOk || anyChild(tm, c -> !fusIsTermPureTotal(fctx, c, visiting, depth))) false
-        else match tm.tnode {
-            TmApplyDir(vd, _) ->
-                if (!isShadowedBuiltin(vd.vname, fctx.fuFns, fctx.fuExterns) && fusIsPureTotalIntrinsic(vd.vname)) true
-                else if (mapContains(fctx.fuExterns, vd.vname)) false
-                else fusIsFnPureTotal(fctx, vd.vname, visiting, depth + 1),
-            _ -> true,
-        }
-    }
+    isTermTotalPure(fusPurityPolicy(fctx), tm, Some(fctx.fuPureMemo), visiting, depth, None)
 
 def fusIsFnPureTotal(fctx: FusCtx, fnName: String, visiting: Map String Bool, depth: Int): Bool =
-    if (depth > 16 || mapContains(visiting, fnName)) false
-    else match mapGet(fctx.fuPureMemo, fnName) {
-        Some(cached) -> cached,
-        None -> match mapGet(fctx.fuFns, fnName) {
-            None -> false,
-            Some(fd) -> {
-                mapInsert(visiting, fnName, true);
-                let ok = fusIsTermPureTotal(fctx, fd.fnBody, visiting, depth);
-                let _ = mapRemove(visiting, fnName);
-                mapInsert(fctx.fuPureMemo, fnName, ok);
-                ok
-            },
-        },
-    }
+    isFnTotalPure(fusPurityPolicy(fctx), fnName, Some(fctx.fuPureMemo), visiting, depth, None)
 
 def fusIsClosurePureTotal(fctx: FusCtx, cls: ClosureSpec, fd: FunDef): Bool =
     !typeBlocksOpt(schemeBody(fd.fnScm))
