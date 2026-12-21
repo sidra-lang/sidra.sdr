@@ -317,11 +317,13 @@ The compiler runs **Maranget's pattern-matrix specialization algorithm** (`src/i
 ## 8. Modules, Visibility & Resolution
 
 - **Path-as-Module**: Every `.sdr` file maps directly to its dotted path relative to the source root (`foo/bar.sdr` → `foo.bar`, `foo/mod.sdr` → `foo.mod`). `use pkg.sub.item.{sym1, sym2 as s2}` resolves `pkg/sub/item.sdr` on demand.
+- **Explicit `use` Only**: All cross-module references (in expressions, types, concepts, capabilities, and effect arms) require an explicit `use` declaration in the current file (except prelude symbols such as `Option`/`Result`/`From`/`Iterable`/`Mappable`/`Reflect`/`Reify`). Unimported module paths (e.g., calling `std.list.listLen(xs)` or `helper.run()` without `use`) are rejected with `error[import]` and a `hint: add 'use ...'` diagnostic rather than implicitly loading modules from expressions.
 - **Umbrella Modules**: `foo.sdr` may coexist with `foo/*.sdr`.
 - **Imports**:
-  - `use foo.bar` — qualified import (`bar.sym`)
-  - `use foo.bar.{a, b as c}` — selective import
-  - `use foo.bar.*` — glob import
+  - `use foo.bar` — qualified module import (`bar.sym` and `foo.bar.sym`)
+  - `use foo.bar as b` — aliased module import (`b.sym` and `foo.bar.sym`)
+  - `use foo.bar.{a, b as c}` / `use foo.bar.a` — selective item import (also allows full-path `foo.bar.sym`)
+  - `use foo.bar.*` — glob import (also allows full-path `foo.bar.sym`)
 - **Visibility**: Top-level declarations are private by default; prefix with `pub` (`pub def`, `pub data`, `pub opaque data`, `pub type`, `pub concept`, `pub effect`, `pub use`) to export. `instance` declarations are globally coherent and do not take `pub`.
 - **Opaque Types**: `pub opaque data Foo a { ... }` (contextual `opaque` modifier between `pub` and `data`) exports `Foo` as a public type while hiding its constructors and struct fields from other modules. Inside the defining module, construction, pattern matching, and `.field` access work normally; outside, they are rejected at compile time and omitted from public `sidra doc` output.
 - **Hermetic Package Scoping**: Dependencies are resolved per-package by alias; transitive dependencies do not leak into a consumer's namespace.

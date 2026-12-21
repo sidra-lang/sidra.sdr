@@ -1133,6 +1133,7 @@ cat > "$TMP_DIR/modfree/src/unused_dead.sdr" << 'EOF'
 this file has intentional syntax errors and is never imported! @@@
 EOF
 cat > "$TMP_DIR/modfree/src/main.sdr" << 'EOF'
+use std.str
 use stage.{solveReach, stageScale}
 use stage.ik as ikMod
 
@@ -4717,6 +4718,7 @@ cat > "$TMP_DIR/t36_sys_and_toml.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.str.{intToStr, strStartsWith}
+use sys.env
 use sys.fs.{
     readFile, writeFileAtomic, writeFileAtomicMode, renameFile, chmod, fileMtimeMs
 }
@@ -7522,6 +7524,7 @@ use std.option.None
 use std.result.{Ok, Err}
 use loader.{loadSingleSourceProgramWithPkgsNamed, PkgSpec}
 use infer.inferProgram
+use core.ir
 use core.pipeline.lowerToCore
 use codegen.emitProgramLlvmIrForTarget
 
@@ -7597,6 +7600,7 @@ use ast.{Type, TyCon}
 use builtins.setFreestandingMode
 use loader.{loadSingleSourceProgramWithPkgsNamed, PkgSpec}
 use infer.inferProgram
+use core.ir
 use core.pipeline.lowerToCore
 use core.escape.{InlineCellAdtSpec, emptyInlineCellPlan}
 use codegen.ir.{
@@ -7719,6 +7723,7 @@ use std.map.{Map, mapNew, mapInsert}
 use std.str.strContains
 use loader.{loadSingleSourceProgramWithPkgsNamed, PkgSpec}
 use infer.inferProgram
+use core.ir
 use core.pipeline.lowerToCore
 use codegen.{emitProgramLlvmIrForTargetDebug, CodegenOpts, defaultCodegenOpts}
 
@@ -33217,6 +33222,7 @@ EOF
 echo "$R3_SELF_REPL_OUT" | grep -q '=> 5 : Int' || { echo "FAIL [t100_r3_self_repl]: $R3_SELF_REPL_OUT" >&2; exit 1; }
 
 R3_SLOTS_REPL_OUT="$("$SIDRA_BIN" repl --no-project << 'EOF'
+use std.str
 def keep(a: Int, b: Int, t: String): Int -> String = { let out = cell ((v: Int) -> "unset"); for n in [1] { let first = a; let last = b; let tag = t; let f = (v: Int) -> tag + std.str.intToStr(first * 100 + last * 10 + v); if (n == 0) break; out <- f }; @out }
 let left = keep(2, 7, "L")
 let right = keep(7, 2, "R")
@@ -34724,7 +34730,8 @@ rfd = assert_parity(pfd, "field_bfs_ambiguous")
 assert rfd.returncode != 0 and "Cannot infer struct type for field '.reviewAmount'" in rfd.stderr
 assert_parity(pfd, "field_bfs_repeated")
 
-# (6) new_qualified_dep: implicit module-qualified call to existing unloaded module must succeed like `--no-cache`
+# (6) new_qualified_dep: unimported module-qualified call fails identically under `.sdri` and `--no-cache`,
+#     while adding explicit `use newly` succeeds with parity.
 pnq = make_proj("new_qualified_dep", {
     "base": "pub def seed(): Int = 1",
     "worker": "use base.seed\npub def work(): Int = seed()",
@@ -34733,7 +34740,10 @@ pnq = make_proj("new_qualified_dep", {
 })
 assert check_run(pnq).returncode == 0
 write_mod(pnq, "worker", "use base.seed\npub def work(): Int = seed() + newly.fresh()")
-rnq = assert_parity(pnq, "new_qualified_dep")
+rnq_unimp = assert_parity(pnq, "new_qualified_dep_unimported")
+assert rnq_unimp.returncode != 0 and "module 'newly' is not imported" in rnq_unimp.stderr and "hint: add 'use newly'" in rnq_unimp.stderr
+write_mod(pnq, "worker", "use base.seed\nuse newly\npub def work(): Int = seed() + newly.fresh()")
+rnq = assert_parity(pnq, "new_qualified_dep_explicit")
 assert rnq.returncode == 0
 
 # (7) false_reject: stale `ssNonSendFns` on untouched relay module must NOT falsely reject once worker is fixed
