@@ -7565,22 +7565,24 @@ def main(): Void = {
             Err(e) -> printLn("INF_ERR:" + e),
             Ok(inf) -> match lowerToCore(inf) {
                 Err(e) -> printLn("CORE_ERR:" + e),
-                Ok(cp) -> {
-                    let ir = emitProgramLlvmIrForTarget(cp, "x86_64", "windows", Nil, false, None);
-                    let okBox8 = containsSub(ir, "declare i64 @c_box8(i64)");
-                    let okVec3 = containsSub(ir, "declare void @c_vec3(ptr sret({ i64, i64, i64 }) align 8, ptr)");
-                    let okPair16 = containsSub(ir, "declare void @c_pair16(ptr sret({ double, double }) align 8, ptr)");
-                    let noByval = !containsSub(ir, "byval(");
-                    let noSetjmp = !containsSub(ir, "@_setjmp");
-                    let hasCapture = containsSub(ir, "call void @gc_enter_blocking_capture()");
-                    printLn(
-                        (if (okBox8) "1" else "0") + "|"
-                        + (if (okVec3) "1" else "0") + "|"
-                        + (if (okPair16) "1" else "0") + "|"
-                        + (if (noByval) "1" else "0") + "|"
-                        + (if (noSetjmp) "1" else "0") + "|"
-                        + (if (hasCapture) "1" else "0")
-                    )
+                Ok(cp) -> match emitProgramLlvmIrForTarget(cp, "x86_64", "windows", Nil, false, None) {
+                    Err(e) -> printLn("EMIT_ERR:" + e),
+                    Ok(ir) -> {
+                        let okBox8 = containsSub(ir, "declare i64 @c_box8(i64)");
+                        let okVec3 = containsSub(ir, "declare void @c_vec3(ptr sret({ i64, i64, i64 }) align 8, ptr)");
+                        let okPair16 = containsSub(ir, "declare void @c_pair16(ptr sret({ double, double }) align 8, ptr)");
+                        let noByval = !containsSub(ir, "byval(");
+                        let noSetjmp = !containsSub(ir, "@_setjmp");
+                        let hasCapture = containsSub(ir, "call void @gc_enter_blocking_capture()");
+                        printLn(
+                            (if (okBox8) "1" else "0") + "|"
+                            + (if (okVec3) "1" else "0") + "|"
+                            + (if (okPair16) "1" else "0") + "|"
+                            + (if (noByval) "1" else "0") + "|"
+                            + (if (noSetjmp) "1" else "0") + "|"
+                            + (if (hasCapture) "1" else "0")
+                        )
+                    },
                 },
             },
         },
@@ -7590,7 +7592,7 @@ EOF
 "$SIDRA_BIN" --dev --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "json=$JSON_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "json:parsec=parsec" --dep "toml:parsec=parsec" -o "$TMP_DIR/t39_win64_abi" "$TMP_DIR/t39_win64_abi.sdr"
 assert_eq "win64_c_abi_and_blocking_capture" "1|1|1|1|1|1" "$("$TMP_DIR/t39_win64_abi")"
 
-# 4134. Freestanding layout global isolation & stateless CGU structural fingerprinting
+# 4134. Freestanding layout context isolation & stateless CGU structural fingerprinting
 cat > "$TMP_DIR/t39_state_hygiene.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Ok, Err}
@@ -7604,8 +7606,7 @@ use core.ir
 use core.pipeline.lowerToCore
 use core.escape.{InlineCellAdtSpec, emptyInlineCellPlan}
 use codegen.ir.{
-    gActiveAdtReg, gActiveEscape, gActivePtrSize, gActiveInlineCellSpecs, gUnboxMemo,
-    gFreestandingErrors, validateFreestandingCoreLayouts
+    newCodegenLayoutCtx, validateFreestandingCoreLayouts
 }
 use build_cache.{buildCguPreCacheCtx, computeCguBucketFpScoped}
 
@@ -7616,7 +7617,7 @@ def makePreCtx(cp: core.ir.CoreProgram, debugInfo: Bool): build_cache.CguPreCach
         false, None, debugInfo, "/tmp",
         false, false, false, "", false, false, false,
         mapNew(), mapNew(), false, None, mapNew(), None,
-        mapNew(), mapNew(), mapNew(), mapNew(), mapNew(), mapNew(),
+        mapNew(), mapNew(), mapNew(), mapNew(), mapNew(), mapNew(), mapNew(),
         emptyInlineCellPlan(), mapNew()
     )
 
@@ -7650,44 +7651,31 @@ def main(): Void = {
 
     match (compileCore("hygiene_good.sdr", goodSrc, true), compileCore("hygiene_bad.sdr", badSrc, true)) {
         (Ok(goodCp), Ok(badCp)) -> {
-            // Seed sentinel values across codegen/freestanding globals before validation
+            // Explicit per-invocation CodegenLayoutCtx instances carry zero shared global state
             let sentinelInline: Map String InlineCellAdtSpec = mapNew();
             mapInsert(sentinelInline, "Pair", InlineCellAdtSpec {
                 icaKey: "Pair", icaAdtName: "Pair", icaTypeArgs: Nil,
                 icaFieldElems: [Some(TyCon("Int")), None],
             });
-            let sentinelUnbox: Map String (Option codegen.ir.UnboxedAdtSpec) = mapNew();
-            mapInsert(sentinelUnbox, "__sentinel_unbox__", None);
-            gActivePtrSize <- 4;
-            gActiveInlineCellSpecs <- sentinelInline;
-            gUnboxMemo <- sentinelUnbox;
-            gFreestandingErrors <- ["__sentinel_fs_err__"];
+            let sentinelCtx = newCodegenLayoutCtx(goodCp, 4, sentinelInline);
 
             let okValid = match validateFreestandingCoreLayouts(goodCp, 8) {
                 Ok(()) -> true,
                 Err(_) -> false,
             };
-            let restoredAfterOk =
-                @gActivePtrSize == 4
-                && mapContains(@gActiveInlineCellSpecs, "Pair")
-                && mapContains(@gUnboxMemo, "__sentinel_unbox__")
-                && match @gFreestandingErrors {
-                    Cons(s, Nil) -> s == "__sentinel_fs_err__",
-                    _ -> false,
-                };
+            let ctxIntactAfterOk =
+                sentinelCtx.clcPtrSize == 4
+                && mapContains(sentinelCtx.clcInlineCellSpecs, "Pair");
 
             let errInvalid = match validateFreestandingCoreLayouts(badCp, 8) {
                 Ok(()) -> false,
-                Err(msg) -> strContains(msg, "Invalid CArray length marker") && !strContains(msg, "__sentinel_fs_err__"),
+                Err(msg) -> strContains(msg, "Invalid CArray length marker"),
             };
-            let restoredAfterErr =
-                @gActivePtrSize == 4
-                && mapContains(@gActiveInlineCellSpecs, "Pair")
-                && mapContains(@gUnboxMemo, "__sentinel_unbox__")
-                && match @gFreestandingErrors {
-                    Cons(s, Nil) -> s == "__sentinel_fs_err__",
-                    _ -> false,
-                };
+            // Re-validating goodCp after badCp must succeed with zero leaked freestanding errors
+            let okAfterErr = match validateFreestandingCoreLayouts(goodCp, 8) {
+                Ok(()) -> sentinelCtx.clcPtrSize == 4 && mapContains(sentinelCtx.clcInlineCellSpecs, "Pair"),
+                Err(_) -> false,
+            };
 
             // Verify CGU structural fingerprinting is order-independent across debug vs non-debug contexts
             let ctxRel = makePreCtx(goodCp, false);
@@ -7701,9 +7689,9 @@ def main(): Void = {
             let fpOrderIndep = fpRel1 == fpRel2 && fpDbg1 == fpDbg2 && fpRel1 != fpDbg1;
             printLn(
                 (if (okValid) "1" else "0") + "|"
-                + (if (restoredAfterOk) "1" else "0") + "|"
+                + (if (ctxIntactAfterOk) "1" else "0") + "|"
                 + (if (errInvalid) "1" else "0") + "|"
-                + (if (restoredAfterErr) "1" else "0") + "|"
+                + (if (okAfterErr) "1" else "0") + "|"
                 + (if (fpOrderIndep) "1" else "0")
             )
         },
@@ -7764,11 +7752,15 @@ def main(): Void = {
                 coVerifiedRetSummaries: mapNew(),
             };
 
-            let irVer1 = emitProgramLlvmIrForTargetDebug(cp, "x86_64", "linux", Nil, false, None, false, optsVerified);
-            let irDef1 = emitProgramLlvmIrForTargetDebug(cp, "x86_64", "linux", Nil, false, None, false, optsDefault);
-            let irPort = emitProgramLlvmIrForTargetDebug(cp, "x86_64", "linux", Nil, false, None, false, optsPortable);
-            let irVer2 = emitProgramLlvmIrForTargetDebug(cp, "x86_64", "linux", Nil, false, None, false, optsVerified);
-            let irDef2 = emitProgramLlvmIrForTargetDebug(cp, "x86_64", "linux", Nil, false, None, false, optsDefault);
+            let unwrapIr = (res: std.result.Result String String) -> match res {
+                Ok(ir) -> ir,
+                Err(e) -> panic("emit failed: " + e),
+            };
+            let irVer1 = unwrapIr(emitProgramLlvmIrForTargetDebug(cp, "x86_64", "linux", Nil, false, None, false, optsVerified));
+            let irDef1 = unwrapIr(emitProgramLlvmIrForTargetDebug(cp, "x86_64", "linux", Nil, false, None, false, optsDefault));
+            let irPort = unwrapIr(emitProgramLlvmIrForTargetDebug(cp, "x86_64", "linux", Nil, false, None, false, optsPortable));
+            let irVer2 = unwrapIr(emitProgramLlvmIrForTargetDebug(cp, "x86_64", "linux", Nil, false, None, false, optsVerified));
+            let irDef2 = unwrapIr(emitProgramLlvmIrForTargetDebug(cp, "x86_64", "linux", Nil, false, None, false, optsDefault));
 
             let okVer =
                 strContains(irVer1, "call void @gc_verify_register_hooks()")
@@ -37793,25 +37785,38 @@ for tlab_fn in __sdr_tlab_alloc_atomic __sdr_tlab_alloc_masked; do
         exit 1
     fi
 done
-# 131b. Program using only fiberScope + scopeSpawn (__concFiberSpawnScoped) MUST keep both TLAB helpers `noinline`
+# 131b. Program using only fiberScope + scopeSpawn (__concFiberSpawnScoped) MUST set mcUsesFibers=true
+#       so suspending loops keep `noinline` on TLAB calls while non-suspending loops may inline TLAB.
 cat > "$T131_DIR/scoped_fiber_only.sdr" << 'EOF'
-use std.conc.{fiberScope, scopeSpawn, fiberAwait}
+use std.conc.{fiberScope, scopeSpawn, fiberAwait, fiberYield}
 use std.str.intToStr
+data Box131 { Box131(Int, Box131), End131 }
+pub def suspAllocLoop(n: Int): Box131 = {
+    let i = cell 0;
+    let xs: Cell Box131 = cell End131;
+    while (@i < n) {
+        let cur = @i;
+        let b = Box131(cur, @xs);
+        fiberYield();
+        xs <- Box131(cur + 1, b);
+        i <- cur + 1
+    };
+    @xs
+}
 def main(): Void = {
     let ans = fiberScope(s -> {
-        let f = scopeSpawn(s, () -> 41 + 1);
+        let f = scopeSpawn(s, () -> match suspAllocLoop(4) { Box131(v, _) -> v, End131 -> 0 });
         fiberAwait(f)
     });
     printLn(intToStr(ans))
 }
 EOF
 "$SIDRA_BIN" -O2 -e "$T131_DIR/scoped_fiber_only.sdr" -o "$T131_DIR/scoped_fiber_only.ll"
-for tlab_fn in __sdr_tlab_alloc_atomic __sdr_tlab_alloc_masked; do
-    if ! grep -q "define .* @${tlab_fn}(.*noinline" "$T131_DIR/scoped_fiber_only.ll"; then
-        echo "FAIL [t131_scoped_fiber_keeps_noinline]: expected noinline on @${tlab_fn} for __concFiberSpawnScoped program" >&2
-        exit 1
-    fi
-done
+T131B_SUSP_IR="$(awk '/^define .*@__sdr_fn_suspAllocLoop\(/,/^}/' "$T131_DIR/scoped_fiber_only.ll")"
+if ! printf '%s\n' "$T131B_SUSP_IR" | grep -q "__sdr_tlab_alloc_masked" || printf '%s\n' "$T131B_SUSP_IR" | grep "__sdr_tlab_alloc_" | grep -qv "noinline"; then
+    echo "FAIL [t131_scoped_fiber_keeps_noinline]: expected call-site noinline on TLAB calls inside suspending loop for __concFiberSpawnScoped program" >&2
+    exit 1
+fi
 # 131c. Context-sensitive Option/Result SROA inlining (cost in 29..56 inlines in direct match scrutinee,
 #       NOT in pass-through calls or arguments to indirect closure calls inside a match scrutinee)
 cat > "$T131_DIR/sroa_gate.sdr" << 'EOF'
@@ -38075,21 +38080,33 @@ if ! SIDRA_JOBS=1 "$SIDRA_BIN" check --no-project --no-cache "$T131_DIR/try_from
     exit 1
 fi
 # 131h. User-defined function named `sdr_fiber_is_in_fiber` MUST NOT be treated as the runtime
-#       fiber-state guard; both TLAB helpers MUST retain `noinline` (same as renamed control)
+#       fiber-state guard; suspending loops MUST retain call-site `noinline` (same as renamed control)
 cat > "$T131_DIR/user_named_fiber_guard.sdr" << 'EOF'
-use std.conc.{fiberSpawn, fiberAwait}
+use std.conc.{fiberSpawn, fiberAwait, fiberYield}
+data Box131h { Box131h(Int, Box131h), End131h }
 def sdr_fiber_is_in_fiber(): Bool = { let flag = cell true; while (!@flag) { flag <- true }; @flag }
-def main(): Int = if (sdr_fiber_is_in_fiber()) fiberAwait(fiberSpawn(() -> 7)) else 0
+pub def suspWork131h(n: Int): Box131h = {
+    let i = cell 0;
+    let xs: Cell Box131h = cell End131h;
+    while (@i < n) {
+        let cur = @i;
+        let b = Box131h(cur, @xs);
+        fiberYield();
+        xs <- Box131h(cur + 1, b);
+        i <- cur + 1
+    };
+    @xs
+}
+def main(): Int = if (sdr_fiber_is_in_fiber()) fiberAwait(fiberSpawn(() -> match suspWork131h(3) { Box131h(v, _) -> v, End131h -> 0 })) else 0
 EOF
 sed 's/sdr_fiber_is_in_fiber/shouldLaunch/g' "$T131_DIR/user_named_fiber_guard.sdr" > "$T131_DIR/user_renamed_fiber_guard.sdr"
 for fg_name in user_named_fiber_guard user_renamed_fiber_guard; do
     "$SIDRA_BIN" --no-project --no-cache -O2 -e "$T131_DIR/${fg_name}.sdr" -o "$T131_DIR/${fg_name}.ll"
-    for tlab_fn in __sdr_tlab_alloc_atomic __sdr_tlab_alloc_masked; do
-        if ! grep -q "define .* @${tlab_fn}(.*noinline" "$T131_DIR/${fg_name}.ll"; then
-            echo "FAIL [t131_${fg_name}]: expected noinline on @${tlab_fn} when fiberSpawn is reachable" >&2
-            exit 1
-        fi
-    done
+    FG_SUSP_IR="$(awk '/^define .*@__sdr_fn_suspWork131h\(/,/^}/' "$T131_DIR/${fg_name}.ll")"
+    if ! printf '%s\n' "$FG_SUSP_IR" | grep -q "__sdr_tlab_alloc_masked" || printf '%s\n' "$FG_SUSP_IR" | grep "__sdr_tlab_alloc_" | grep -qv "noinline"; then
+        echo "FAIL [t131_${fg_name}]: expected call-site noinline on TLAB calls inside suspending loop when fiberSpawn is reachable" >&2
+        exit 1
+    fi
 done
 # 131i. Instance-scoped Pass 7 recheck: unrelated `Int + Int` callers MUST NOT be re-inferred
 #       when custom `Add` instances capture globals (direct, indirect via another concept, pure, or Sub)
@@ -38247,6 +38264,10 @@ PASS=$((PASS + 1))
 
 # 160. Wave 0-A: 64-bit word @__sdr_str_hash_len (wyhash_final4 + memory(argmem: read)), CSE, cross-backend parity & distribution
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/str_hash_perf.sh
+PASS=$((PASS + 1))
+
+# 161. Wave 1-C: Per-function Fiber suspension TLAB inlining, S->N noinline boundary & multi-CGU cache invalidation
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/tlab_inline.sh
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
