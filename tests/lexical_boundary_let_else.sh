@@ -910,13 +910,64 @@ def testGuardedMatchVariants(x: Int, opt: Option Int, b: Bool): String = {
     intToStr(g1) + "," + intToStr(g2) + "," + intToStr(g3) + ":" + @log
 }
 
+effect PingEff { def ping(): Int }
+
+def globalRecShadow(x: Int): Int = x + 100
+
+def testRecAndImplicitResume(): String = {
+    // 1. Recursive local lambda shadowing a global function inside Tier A boundary
+    let r1 = boundary done {
+        if (false) exit done 99;
+        let globalRecShadow = (n: Int) -> if (n == 0) 5 else globalRecShadow(n - 1) + 1;
+        globalRecShadow(2)
+    };
+    // 2. Standalone recursive local lambda with no outer binding inside Tier A boundary
+    let r2 = boundary done {
+        if (false) exit done 99;
+        let k = 5;
+        let recFn = (n: Int) -> if (n == 0) k else recFn(n - 1) + 1;
+        recFn(2)
+    };
+    // 3. Nested Tier A boundaries where inner guarded match emits mkUnreachWrap
+    let r3 = boundary outer {
+        if (false) exit outer 50;
+        boundary inner {
+            match Some(2) {
+                None -> 5,
+                Some(v) if (if (v == 0) exit inner 88 else v > 3) -> v,
+                Some(v) -> v + 10,
+            }
+        }
+    };
+    // 4. Outer local `resume` (function and Int) must NOT shadow handler's implicit `resume`
+    let r4 = boundary done {
+        let resume = (x: Int) -> x + 100;
+        if (false) exit done 77;
+        match PingEff.ping() + 10 { effect PingEff.ping() -> resume(4) }
+    };
+    let r5 = boundary done {
+        let resume = 3;
+        if (false) exit done 77;
+        match PingEff.ping() + 10 { effect PingEff.ping() -> resume(4) }
+    };
+    // 5. Explicit `, k` continuation must NOT shadow outer local `resume`
+    let r6 = boundary done {
+        let resume = (x: Int) -> x + 100;
+        let k = 55;
+        if (false) exit done 0;
+        match PingEff.ping() + 10 { effect PingEff.ping(), k -> resumeWith(k, resume(4)) }
+    };
+    intToStr(r1) + "," + intToStr(r2) + "," + intToStr(r3) + "," + intToStr(r4) + "," + intToStr(r5) + "," + intToStr(r6)
+}
+
 def main(): Void = {
     printLn(intToStr(testShadowLet()) + "," + intToStr(testShadowOrder()) + "," + intToStr(testShadowPat()) + "," + intToStr(testShadowGuard()));
     printLn(testDeferShadow(true) + ";" + testDeferShadow(false));
     printLn(testVoidLoopExits());
     printLn(testLoopNonTailDefer(0) + ";" + testLoopNonTailDefer(1) + ";" + testLoopNonTailDefer(2) + ";" + testLoopNonTailDefer(3));
     printLn(testNestedOuterInTierB(true) + ";" + testNestedOuterInTierB(false));
-    printLn(testGuardedMatchVariants(5, Some(3), false) + ";" + testGuardedMatchVariants(5, Some(3), true) + ";" + testGuardedMatchVariants(99, None, false))
+    printLn(testGuardedMatchVariants(5, Some(3), false) + ";" + testGuardedMatchVariants(5, Some(3), true) + ";" + testGuardedMatchVariants(99, None, false));
+    printLn(testRecAndImplicitResume())
 }
 EOF
 run_all_modes "t10_r2_regressions" "$TMP_DIR/t10_hygiene_and_loops.sdr" "30,32,30,10
@@ -924,7 +975,8 @@ run_all_modes "t10_r2_regressions" "$TMP_DIR/t10_hygiene_and_loops.sdr" "30,32,3
 WFXDYE
 9|BA7BA7;8|BA;9|BA;9|BABA7
 78,77,79;2,2,12
-42,4,99:01;8,90,70:;42,0,99:01"
+42,4,99:01;8,90,70:;42,0,99:01
+7,7,12,14,14,114"
 
 # P1-5 Linearity check: 10-arm guarded match with exit must stay O(N) in dev LLVM IR (zero EffRes/EffSlot)
 cat > "$TMP_DIR/t10_guard10_linear.sdr" << 'EOF'
