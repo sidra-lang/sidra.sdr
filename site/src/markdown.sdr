@@ -1,0 +1,678 @@
+// Pure Sidra Markdown -> HTML + Table of Contents renderer.
+// Supports headings + deterministic GitHub-style anchors, fenced code blocks with
+// syntax highlighting and copy button, GFM pipe tables, blockquotes, lists, HRs,
+// inline code/bold/italic/strikethrough/links, and cross-doc relative link rewriting.
+
+use std.bytes.{Bytes, bytesNew, bytesLen, bytesPushByte, bytesPushStr, bytesToString}
+use std.list.{listRev, listLen}
+use std.map.{Map, mapNew, mapGet, mapInsert}
+use std.str.{
+    intToStr, isAlphaNumByte, isDigitByte, isSpaceByte,
+    strStartsWith, strEndsWith, strTrim, strSplitChar, strJoin, strContains
+}
+use html.{
+    Node, Attr, attr, cls, id_, href, type_, aria, dataAttr,
+    text, raw, frag, div, span, h1, h2, h3, h4, p, a, ul, ol, li,
+    pre, code, strong, em, del_, blockquote, table, thead, tbody, tr, th, td,
+    button, hr, br, img, escapeHtml
+}
+use highlight.highlightCodeNode
+
+pub data TocEntry {
+    level: Int,
+    title: String,
+    anchor: String,
+}
+
+pub data RenderedMd {
+    pageTitle: String,
+    nodes: List Node,
+    toc: List TocEntry,
+}
+
+// ============================================================================
+// Slugification & Relative Link Rewriting
+// ============================================================================
+
+def toLowerAscii(c: Int): Int =
+    if (c >= 65 && c <= 90) c + 32 else c
+
+// GitHub-compatible heading slugifier: lowercase, keep alnum/`-`/`_`/UTF-8, map spaces to `-`, strip punctuation (preserving `--`).
+pub def slugifyHeading(rawTitle: String): String = {
+    let b = bytesNew();
+    let trimmedInput = strTrim(rawTitle);
+    let n = strLen(trimmedInput);
+    let i = cell 0;
+    while (@i < n) {
+        let c = strByteAt(trimmedInput, @i);
+        if (isAlphaNumByte(c)) {
+            bytesPushByte(b, toLowerAscii(c))
+        } else if (c == 32 || c == 45) {
+            bytesPushByte(b, 45)
+        } else if (c == 95 || c >= 128) {
+            bytesPushByte(b, c)
+        };
+        i <- @i + 1
+    };
+    let s = bytesToString(b);
+    if (strLen(s) == 0) "section" else s
+}
+
+def stripInlineMd(s: String): String = {
+    let b = bytesNew();
+    let n = strLen(s);
+    let i = cell 0;
+    while (@i < n) {
+        let c = strByteAt(s, @i);
+        if (c == 96 || c == 42) {
+            i <- @i + 1
+        } else if (c == 91) {
+            // [label](url) -> label
+            let j = cell (@i + 1);
+            while (@j < n && strByteAt(s, @j) != 93) j <- @j + 1;
+            if (@j + 1 < n && strByteAt(s, @j + 1) == 40) {
+                let k = cell (@j + 2);
+                while (@k < n && strByteAt(s, @k) != 41) k <- @k + 1;
+                if (@k < n) {
+                    bytesPushStr(b, stripInlineMd(strSlice(s, @i + 1, @j)));
+                    i <- @k + 1
+                } else {
+                    bytesPushByte(b, c);
+                    i <- @i + 1
+                }
+            } else {
+                bytesPushByte(b, c);
+                i <- @i + 1
+            }
+        } else {
+            bytesPushByte(b, c);
+            i <- @i + 1
+        }
+    };
+    bytesToString(b)
+}
+
+def splitUrlHash(u: String): (String, String) = {
+    let n = strLen(u);
+    let i = cell 0;
+    let found = cell (-1);
+    while (@i < n && @found < 0) {
+        if (strByteAt(u, @i) == 35) found <- @i
+        else i <- @i + 1
+    };
+    if (@found >= 0) (strSlice(u, 0, @found), strSlice(u, @found, n))
+    else (u, "")
+}
+
+def rewriteMdHref(rawUrl: String, rootPrefix: String): String = {
+    if (strStartsWith(rawUrl, "http://")
+        || strStartsWith(rawUrl, "https://")
+        || strStartsWith(rawUrl, "mailto:")
+        || strStartsWith(rawUrl, "#")) {
+        rawUrl
+    } else {
+        let (base, hash) = splitUrlHash(rawUrl);
+        let mapped =
+            if (base == "SPEC.md" || base == "docs/SPEC.md" || base == "./SPEC.md")
+                Some(rootPrefix + "docs/spec.html")
+            else if (base == "GETTING_STARTED.md" || base == "docs/GETTING_STARTED.md" || base == "./GETTING_STARTED.md")
+                Some(rootPrefix + "docs/getting-started.html")
+            else if (base == "PACKAGES_AND_TARGETS.md" || base == "docs/PACKAGES_AND_TARGETS.md" || base == "./PACKAGES_AND_TARGETS.md")
+                Some(rootPrefix + "docs/packages-and-targets.html")
+            else if (base == "DEBUGGING.md" || base == "docs/DEBUGGING.md" || base == "./DEBUGGING.md")
+                Some(rootPrefix + "docs/debugging.html")
+            else if (base == "AGENT_GUIDE.md" || base == "../AGENT_GUIDE.md")
+                Some(rootPrefix + "docs/agent-guide.html")
+            else if (base == "formal/SPEC.md" || base == "../formal/SPEC.md")
+                Some(rootPrefix + "docs/formal.html")
+            else if (base == "README.md" || base == "../README.md")
+                Some(rootPrefix + "index.html")
+            else None;
+        match mapped {
+            Some(target) -> target + hash,
+            None -> rawUrl,
+        }
+    }
+}
+
+// ============================================================================
+// Inline Markdown Parser
+// ============================================================================
+
+def findClosingTwo(s: String, start: Int, b0: Int, b1: Int): Int = {
+    let n = strLen(s);
+    let i = cell start;
+    let found = cell (-1);
+    while (@i + 1 < n && @found < 0) {
+        if (strByteAt(s, @i) == b0 && strByteAt(s, @i + 1) == b1) found <- @i
+        else i <- @i + 1
+    };
+    @found
+}
+
+def findClosingByte(s: String, start: Int, target: Int): Int = {
+    let n = strLen(s);
+    let i = cell start;
+    let found = cell (-1);
+    while (@i < n && @found < 0) {
+        if (strByteAt(s, @i) == target) found <- @i
+        else i <- @i + 1
+    };
+    @found
+}
+
+def findMatchingBracket(s: String, start: Int): Int = {
+    let n = strLen(s);
+    let i = cell start;
+    let depth = cell 1;
+    let found = cell (-1);
+    while (@i < n && @found < 0) {
+        let c = strByteAt(s, @i);
+        if (c == 92 && @i + 1 < n) {
+            i <- @i + 2
+        } else if (c == 96) {
+            let endTick = findClosingByte(s, @i + 1, 96);
+            i <- if (endTick >= 0) endTick + 1 else @i + 1
+        } else if (c == 91) {
+            depth <- @depth + 1;
+            i <- @i + 1
+        } else if (c == 93) {
+            depth <- @depth - 1;
+            if (@depth == 0) found <- @i
+            else i <- @i + 1
+        } else {
+            i <- @i + 1
+        }
+    };
+    @found
+}
+
+pub def parseInline(s: String, rootPrefix: String): List Node = {
+    let n = strLen(s);
+    let i = cell 0;
+    let outRev: Cell (List Node) = cell Nil;
+    let plain = cell bytesNew();
+
+    let flushPlain = () -> {
+        let cur = bytesToString(@plain);
+        if (strLen(cur) > 0) {
+            outRev <- Cons(text(cur), @outRev);
+            plain <- bytesNew()
+        }
+    };
+
+    while (@i < n) {
+        let idx = @i;
+        let c = strByteAt(s, idx);
+        // Backslash escape for ASCII punctuation
+        if (c == 92 && idx + 1 < n) {
+            let nxt = strByteAt(s, idx + 1);
+            if (nxt == 92 || nxt == 96 || nxt == 42 || nxt == 95 || nxt == 91 || nxt == 93 || nxt == 124 || nxt == 60 || nxt == 62) {
+                bytesPushByte(@plain, nxt);
+                i <- idx + 2
+            } else {
+                bytesPushByte(@plain, c);
+                i <- idx + 1
+            }
+        } else if (c == 96) {
+            // Code span (`...` or ``...``)
+            let ticks = cell 1;
+            while (idx + @ticks < n && strByteAt(s, idx + @ticks) == 96) {
+                ticks <- @ticks + 1
+            };
+            let tcnt = @ticks;
+            let j = cell (idx + tcnt);
+            let closePos = cell (-1);
+            while (@j + tcnt <= n && @closePos < 0) {
+                let matched = cell true;
+                let k = cell 0;
+                while (@k < tcnt && @matched) {
+                    if (strByteAt(s, @j + @k) != 96) matched <- false;
+                    k <- @k + 1
+                };
+                if (@matched) closePos <- @j
+                else j <- @j + 1
+            };
+            if (@closePos >= 0) {
+                flushPlain();
+                let inner = strSlice(s, idx + tcnt, @closePos);
+                let clean =
+                    if (strLen(inner) >= 2 && strByteAt(inner, 0) == 32 && strByteAt(inner, strLen(inner) - 1) == 32)
+                        strSlice(inner, 1, strLen(inner) - 1)
+                    else inner;
+                outRev <- Cons(code(Nil, [text(clean)]), @outRev);
+                i <- @closePos + tcnt
+            } else {
+                bytesPushStr(@plain, strSlice(s, idx, idx + tcnt));
+                i <- idx + tcnt
+            }
+        } else if (c == 42 && idx + 1 < n && strByteAt(s, idx + 1) == 42) {
+            let endPos = findClosingTwo(s, idx + 2, 42, 42);
+            if (endPos > idx + 2) {
+                flushPlain();
+                let inner = strSlice(s, idx + 2, endPos);
+                outRev <- Cons(strong(parseInline(inner, rootPrefix)), @outRev);
+                i <- endPos + 2
+            } else {
+                bytesPushStr(@plain, "**");
+                i <- idx + 2
+            }
+        } else if (c == 126 && idx + 1 < n && strByteAt(s, idx + 1) == 126) {
+            let endPos = findClosingTwo(s, idx + 2, 126, 126);
+            if (endPos > idx + 2) {
+                flushPlain();
+                let inner = strSlice(s, idx + 2, endPos);
+                outRev <- Cons(del_(parseInline(inner, rootPrefix)), @outRev);
+                i <- endPos + 2
+            } else {
+                bytesPushStr(@plain, "~~");
+                i <- idx + 2
+            }
+        } else if (c == 42 && idx + 1 < n && strByteAt(s, idx + 1) != 32) {
+            let endPos = findClosingByte(s, idx + 1, 42);
+            if (endPos > idx + 1 && strByteAt(s, endPos - 1) != 32) {
+                flushPlain();
+                let inner = strSlice(s, idx + 1, endPos);
+                outRev <- Cons(em(parseInline(inner, rootPrefix)), @outRev);
+                i <- endPos + 1
+            } else {
+                bytesPushByte(@plain, c);
+                i <- idx + 1
+            }
+        } else if (c == 91) {
+            // Link: [label](url)
+            let closeBr = findMatchingBracket(s, idx + 1);
+            if (closeBr > idx && closeBr + 1 < n && strByteAt(s, closeBr + 1) == 40) {
+                let closePar = findClosingByte(s, closeBr + 2, 41);
+                if (closePar >= closeBr + 2) {
+                    flushPlain();
+                    let label = strSlice(s, idx + 1, closeBr);
+                    let rawHref = strTrim(strSlice(s, closeBr + 2, closePar));
+                    let finalHref = rewriteMdHref(rawHref, rootPrefix);
+                    let linkAttrs =
+                        if (strStartsWith(finalHref, "http://") || strStartsWith(finalHref, "https://"))
+                            [href(finalHref), attr("target", "_blank"), attr("rel", "noopener noreferrer")]
+                        else [href(finalHref)];
+                    outRev <- Cons(a(linkAttrs, parseInline(label, rootPrefix)), @outRev);
+                    i <- closePar + 1
+                } else {
+                    bytesPushByte(@plain, c);
+                    i <- idx + 1
+                }
+            } else {
+                bytesPushByte(@plain, c);
+                i <- idx + 1
+            }
+        } else if (c == 33 && idx + 1 < n && strByteAt(s, idx + 1) == 91) {
+            // Image: ![alt](src)
+            let closeBr = findMatchingBracket(s, idx + 2);
+            if (closeBr > idx + 1 && closeBr + 1 < n && strByteAt(s, closeBr + 1) == 40) {
+                let closePar = findClosingByte(s, closeBr + 2, 41);
+                if (closePar >= closeBr + 2) {
+                    flushPlain();
+                    let altText = strSlice(s, idx + 2, closeBr);
+                    let srcUrl = strTrim(strSlice(s, closeBr + 2, closePar));
+                    outRev <- Cons(img([attr("src", srcUrl), attr("alt", altText)]), @outRev);
+                    i <- closePar + 1
+                } else {
+                    bytesPushByte(@plain, c);
+                    i <- idx + 1
+                }
+            } else {
+                bytesPushByte(@plain, c);
+                i <- idx + 1
+            }
+        } else {
+            bytesPushByte(@plain, c);
+            i <- idx + 1
+        }
+    };
+    flushPlain();
+    listRev(@outRev)
+}
+
+// ============================================================================
+// Block Helpers
+// ============================================================================
+
+def stripCr(line: String): String = {
+    let n = strLen(line);
+    if (n > 0 && strByteAt(line, n - 1) == 13) strSlice(line, 0, n - 1) else line
+}
+
+def splitLines(src: String): MutArray String = {
+    let raw = strSplitChar(src, '\n');
+    let n = listLen(raw);
+    let arr = arrayNew(n, "");
+    let idx = cell 0;
+    for line in raw {
+        arraySet(arr, @idx, stripCr(line));
+        idx <- @idx + 1
+    };
+    arr
+}
+
+def isHrLine(trimmed: String): Bool =
+    trimmed == "---" || trimmed == "***" || trimmed == "___"
+
+def countLeadingHashes(line: String): Int = {
+    let n = strLen(line);
+    let k = cell 0;
+    while (@k < n && @k < 6 && strByteAt(line, @k) == 35) k <- @k + 1;
+    if (@k > 0 && @k < n && strByteAt(line, @k) == 32) @k else 0
+}
+
+def isTableSepRow(line: String): Bool = {
+    let t = strTrim(line);
+    if (!strContains(t, "|") || !strContains(t, "-")) false
+    else {
+        let n = strLen(t);
+        let ok = cell true;
+        let dashes = cell 0;
+        let i = cell 0;
+        while (@i < n && @ok) {
+            let c = strByteAt(t, @i);
+            if (c == 45) dashes <- @dashes + 1
+            else if (c != 124 && c != 58 && c != 32 && c != 9) ok <- false;
+            i <- @i + 1
+        };
+        @ok && @dashes >= 2
+    }
+}
+
+def splitTableRow(line: String): List String = {
+    let t = strTrim(line);
+    let s1 = if (strStartsWith(t, "|")) strSlice(t, 1, strLen(t)) else t;
+    let s2 = if (strEndsWith(s1, "|")) strSlice(s1, 0, strLen(s1) - 1) else s1;
+    let n = strLen(s2);
+    let cellsRev: Cell (List String) = cell Nil;
+    let cur = cell bytesNew();
+    let inCode = cell false;
+    let i = cell 0;
+    while (@i < n) {
+        let c = strByteAt(s2, @i);
+        if (c == 92 && @i + 1 < n && strByteAt(s2, @i + 1) == 124) {
+            bytesPushByte(@cur, 124);
+            i <- @i + 2
+        } else if (c == 96) {
+            inCode <- !@inCode;
+            bytesPushByte(@cur, c);
+            i <- @i + 1
+        } else if (c == 124 && !@inCode) {
+            cellsRev <- Cons(strTrim(bytesToString(@cur)), @cellsRev);
+            cur <- bytesNew();
+            i <- @i + 1
+        } else {
+            bytesPushByte(@cur, c);
+            i <- @i + 1
+        }
+    };
+    cellsRev <- Cons(strTrim(bytesToString(@cur)), @cellsRev);
+    listRev(@cellsRev)
+}
+
+def leadingSpaces(line: String): Int = {
+    let n = strLen(line);
+    let i = cell 0;
+    while (@i < n && (strByteAt(line, @i) == 32 || strByteAt(line, @i) == 9)) i <- @i + 1;
+    @i
+}
+
+def isUnorderedItem(line: String): Option (Int, String) = {
+    let ind = leadingSpaces(line);
+    let n = strLen(line);
+    if (ind + 2 <= n) {
+        let c = strByteAt(line, ind);
+        if ((c == 45 || c == 42 || c == 43) && strByteAt(line, ind + 1) == 32) {
+            Some((ind, strSlice(line, ind + 2, n)))
+        } else None
+    } else None
+}
+
+def isOrderedItem(line: String): Option (Int, String) = {
+    let ind = leadingSpaces(line);
+    let n = strLen(line);
+    let j = cell ind;
+    while (@j < n && isDigitByte(strByteAt(line, @j))) j <- @j + 1;
+    if (@j > ind && @j + 1 < n && strByteAt(line, @j) == 46 && strByteAt(line, @j + 1) == 32) {
+        Some((ind, strSlice(line, @j + 2, n)))
+    } else None
+}
+
+pub def renderCodeBlockNode(lang: String, rawCode: String): Node = {
+    let cleanLang = strTrim(lang);
+    let displayLang = if (strLen(cleanLang) == 0) "sidra" else cleanLang;
+    let bodyNode = highlightCodeNode(cleanLang, rawCode);
+    div([cls("code-block")], [
+        div([cls("code-block-bar")], [
+            span([cls("code-lang")], [text(displayLang)]),
+            button([
+                cls("copy-btn"),
+                type_("button"),
+                dataAttr("copy", rawCode),
+                aria("label", "Copy code"),
+            ], [text("Copy")]),
+        ]),
+        pre([cls("code-pre")], [code([cls("lang-" + displayLang)], [bodyNode])]),
+    ])
+}
+
+// ============================================================================
+// Main Block Renderer
+// ============================================================================
+
+pub def renderMarkdown(src: String, rootPrefix: String): RenderedMd = {
+    let lines = splitLines(src);
+    let total = arrayLen(lines);
+    let i = cell 0;
+    let nodesRev: Cell (List Node) = cell Nil;
+    let tocRev: Cell (List TocEntry) = cell Nil;
+    let seenSlugs: Map String Int = mapNew();
+    let pageTitle = cell "";
+
+    let uniqueAnchor = (rawTitle: String) -> {
+        let base = slugifyHeading(rawTitle);
+        match mapGet(seenSlugs, base) {
+            None -> {
+                mapInsert(seenSlugs, base, 1);
+                base
+            },
+            Some(cnt) -> {
+                mapInsert(seenSlugs, base, cnt + 1);
+                base + "-" + intToStr(cnt)
+            },
+        }
+    };
+
+    while (@i < total) {
+        let line = arrayGet(lines, @i);
+        let trimmed = strTrim(line);
+
+        if (strLen(trimmed) == 0) {
+            i <- @i + 1
+        } else if (strStartsWith(trimmed, "```")) {
+            // Fenced code block
+            let lang = strTrim(strSlice(trimmed, 3, strLen(trimmed)));
+            i <- @i + 1;
+            let buf = bytesNew();
+            let firstLine = cell true;
+            while (@i < total) {
+                let cl = arrayGet(lines, @i);
+                if (strStartsWith(strTrim(cl), "```")) {
+                    i <- @i + 1;
+                    break
+                };
+                if (!@firstLine) bytesPushByte(buf, 10);
+                firstLine <- false;
+                bytesPushStr(buf, cl);
+                i <- @i + 1
+            };
+            nodesRev <- Cons(renderCodeBlockNode(lang, bytesToString(buf)), @nodesRev)
+        } else if (countLeadingHashes(trimmed) > 0) {
+            let lvl = countLeadingHashes(trimmed);
+            let rawText = strTrim(strSlice(trimmed, lvl + 1, strLen(trimmed)));
+            let plainTitle = stripInlineMd(rawText);
+            let anchor = uniqueAnchor(plainTitle);
+            if (lvl == 1 && strLen(@pageTitle) == 0) {
+                pageTitle <- plainTitle
+            };
+            if (lvl == 2 || lvl == 3) {
+                tocRev <- Cons(TocEntry { level: lvl, title: plainTitle, anchor }, @tocRev)
+            };
+            let inner = parseInline(rawText, rootPrefix);
+            let anchorLink = a([cls("heading-anchor"), href("#" + anchor), aria("label", "Link to section")], [text("#")]);
+            let hNode =
+                if (lvl == 1) h1([id_(anchor)], inner)
+                else if (lvl == 2) h2([id_(anchor)], [frag(inner), anchorLink])
+                else if (lvl == 3) h3([id_(anchor)], [frag(inner), anchorLink])
+                else h4([id_(anchor)], [frag(inner), anchorLink]);
+            nodesRev <- Cons(hNode, @nodesRev);
+            i <- @i + 1
+        } else if (isHrLine(trimmed)) {
+            nodesRev <- Cons(hr([cls("doc-hr")]), @nodesRev);
+            i <- @i + 1
+        } else if (strStartsWith(trimmed, ">")) {
+            // Blockquote
+            let bqLinesRev: Cell (List String) = cell Nil;
+            while (@i < total) {
+                let ql = strTrim(arrayGet(lines, @i));
+                if (strStartsWith(ql, "> ")) {
+                    bqLinesRev <- Cons(strSlice(ql, 2, strLen(ql)), @bqLinesRev);
+                    i <- @i + 1
+                } else if (strStartsWith(ql, ">")) {
+                    bqLinesRev <- Cons(strSlice(ql, 1, strLen(ql)), @bqLinesRev);
+                    i <- @i + 1
+                } else {
+                    break
+                }
+            };
+            let bqText = strJoin(listRev(@bqLinesRev), " ");
+            nodesRev <- Cons(blockquote([cls("doc-quote")], [p(Nil, parseInline(bqText, rootPrefix))]), @nodesRev)
+        } else if (strContains(trimmed, "|") && @i + 1 < total && isTableSepRow(arrayGet(lines, @i + 1))) {
+            // GFM Pipe Table
+            let headers = splitTableRow(line);
+            i <- @i + 2;
+            let bodyRowsRev: Cell (List Node) = cell Nil;
+            while (@i < total) {
+                let rl = strTrim(arrayGet(lines, @i));
+                if (strLen(rl) == 0 || !strContains(rl, "|")) break;
+                let cells = splitTableRow(rl);
+                let tdNodesRev: Cell (List Node) = cell Nil;
+                for cText in cells {
+                    tdNodesRev <- Cons(td(Nil, parseInline(cText, rootPrefix)), @tdNodesRev)
+                };
+                bodyRowsRev <- Cons(tr(Nil, listRev(@tdNodesRev)), @bodyRowsRev);
+                i <- @i + 1
+            };
+            let thNodesRev: Cell (List Node) = cell Nil;
+            for hText in headers {
+                thNodesRev <- Cons(th(Nil, parseInline(hText, rootPrefix)), @thNodesRev)
+            };
+            let tbl = div([cls("table-wrap")], [
+                table([cls("doc-table")], [
+                    thead([tr(Nil, listRev(@thNodesRev))]),
+                    tbody(listRev(@bodyRowsRev)),
+                ]),
+            ]);
+            nodesRev <- Cons(tbl, @nodesRev)
+        } else if (match isUnorderedItem(line) { Some(_) -> true, None -> false }) {
+            // Unordered list (supports indented continuation lines)
+            let itemsRev: Cell (List Node) = cell Nil;
+            while (@i < total) {
+                let cl = arrayGet(lines, @i);
+                match isUnorderedItem(cl) {
+                    Some((ind, body0)) -> {
+                        let partsRev: Cell (List String) = cell [body0];
+                        i <- @i + 1;
+                        while (@i < total) {
+                            let nl = arrayGet(lines, @i);
+                            let nt = strTrim(nl);
+                            if (strLen(nt) == 0
+                                || countLeadingHashes(nt) > 0
+                                || strStartsWith(nt, "```")
+                                || isHrLine(nt)
+                                || match isUnorderedItem(nl) { Some(_) -> true, None -> false }
+                                || match isOrderedItem(nl) { Some(_) -> true, None -> false }) {
+                                break
+                            };
+                            if (leadingSpaces(nl) > ind) {
+                                partsRev <- Cons(nt, @partsRev);
+                                i <- @i + 1
+                            } else break
+                        };
+                        let itemText = strJoin(listRev(@partsRev), " ");
+                        let itemAttrs = if (ind >= 2) [cls("list-nested")] else Nil;
+                        itemsRev <- Cons(li(itemAttrs, parseInline(itemText, rootPrefix)), @itemsRev)
+                    },
+                    None -> break,
+                }
+            };
+            nodesRev <- Cons(ul([cls("doc-list")], listRev(@itemsRev)), @nodesRev)
+        } else if (match isOrderedItem(line) { Some(_) -> true, None -> false }) {
+            // Ordered list
+            let itemsRev: Cell (List Node) = cell Nil;
+            while (@i < total) {
+                let cl = arrayGet(lines, @i);
+                match isOrderedItem(cl) {
+                    Some((ind, body0)) -> {
+                        let partsRev: Cell (List String) = cell [body0];
+                        i <- @i + 1;
+                        while (@i < total) {
+                            let nl = arrayGet(lines, @i);
+                            let nt = strTrim(nl);
+                            if (strLen(nt) == 0
+                                || countLeadingHashes(nt) > 0
+                                || strStartsWith(nt, "```")
+                                || isHrLine(nt)
+                                || match isUnorderedItem(nl) { Some(_) -> true, None -> false }
+                                || match isOrderedItem(nl) { Some(_) -> true, None -> false }) {
+                                break
+                            };
+                            if (leadingSpaces(nl) > ind) {
+                                partsRev <- Cons(nt, @partsRev);
+                                i <- @i + 1
+                            } else break
+                        };
+                        let itemText = strJoin(listRev(@partsRev), " ");
+                        itemsRev <- Cons(li(Nil, parseInline(itemText, rootPrefix)), @itemsRev)
+                    },
+                    None -> break,
+                }
+            };
+            nodesRev <- Cons(ol([cls("doc-list")], listRev(@itemsRev)), @nodesRev)
+        } else {
+            // Paragraph (collect until blank line or next block construct)
+            let pLinesRev: Cell (List String) = cell [trimmed];
+            i <- @i + 1;
+            while (@i < total) {
+                let nl = arrayGet(lines, @i);
+                let nt = strTrim(nl);
+                if (strLen(nt) == 0
+                    || strStartsWith(nt, "```")
+                    || countLeadingHashes(nt) > 0
+                    || isHrLine(nt)
+                    || strStartsWith(nt, ">")
+                    || (strContains(nt, "|") && @i + 1 < total && isTableSepRow(arrayGet(lines, @i + 1)))
+                    || match isUnorderedItem(nl) { Some(_) -> true, None -> false }
+                    || match isOrderedItem(nl) { Some(_) -> true, None -> false }) {
+                    break
+                };
+                pLinesRev <- Cons(nt, @pLinesRev);
+                i <- @i + 1
+            };
+            let paraText = strJoin(listRev(@pLinesRev), " ");
+            nodesRev <- Cons(p(Nil, parseInline(paraText, rootPrefix)), @nodesRev)
+        }
+    };
+
+    RenderedMd {
+        pageTitle: @pageTitle,
+        nodes: listRev(@nodesRev),
+        toc: listRev(@tocRev),
+    }
+}
+
+// Lightweight markdown renderer for short `///` doc comments on API items.
+pub def renderDocComment(docText: String, rootPrefix: String): List Node =
+    if (strLen(strTrim(docText)) == 0) Nil
+    else (renderMarkdown(docText, rootPrefix)).nodes
