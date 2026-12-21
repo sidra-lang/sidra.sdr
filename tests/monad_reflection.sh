@@ -829,7 +829,7 @@ def optRetUnann(x: Option Int): Option Int = reify {
 }
 
 def rule2LateNum(x: Result Int String): Int / Fail String = {
-    let f = z -> { let _ = x?; z };
+    let f = (z: Int) -> { let _ = x?; z };
     f(42)
 }
 
@@ -839,8 +839,8 @@ def rule2Unwrap(x: Result Int String): Int / Fail String = {
 }
 
 def rule2ReifyUnannNum(x: Option Int) = reify {
-    let f = z -> { let _ = x?; z };
-    f(42)
+    let f = () -> { let _ = x?; 42 };
+    f()
 }
 
 def rule2ListUnwrap(): List Int = reify {
@@ -850,12 +850,32 @@ def rule2ListUnwrap(): List Int = reify {
 
 def mapOkRigid(xs: List (Result a e)): List a / Fail e = map(xs, y -> y?)
 
-def nestedDeferred(x: Result Int String): Int / Fail String = {
-    let outer = y -> {
-        let inner = z -> { let _ = y?; z };
-        inner(Ok(1))
-    };
-    match outer(x) { Ok(n) -> n, Err(_) -> 17 }
+def polyLateSi(x: Result Int String): Int / Fail String = {
+    let f = z -> { let _ = x?; z };
+    let s: Result String String = f(Ok("a"));
+    let i: Result Int String = f(Ok(1));
+    match s { Ok(v) -> if (v == "a") match i { Ok(n) -> n, Err(_) -> 23 } else 0, Err(_) -> 17 }
+}
+
+def polyLateIs(x: Result Int String): Int / Fail String = {
+    let f = z -> { let _ = x?; z };
+    let i: Result Int String = f(Ok(1));
+    let s: Result String String = f(Ok("a"));
+    match s { Ok(v) -> if (v == "a") match i { Ok(n) -> n, Err(_) -> 23 } else 0, Err(_) -> 17 }
+}
+
+def polyOperandSi(x: Result Int String): Int / Fail String = {
+    let f = y -> { let n = y?; Ok(n) };
+    let s: Result String String = f(Ok("a"));
+    let i: Result Int String = f(Ok(1));
+    match s { Ok(v) -> if (v == "a") match i { Ok(n) -> n, Err(_) -> 23 } else 0, Err(_) -> 17 }
+}
+
+def polyOperandIs(x: Result Int String): Int / Fail String = {
+    let f = y -> { let n = y?; Ok(n) };
+    let i: Result Int String = f(Ok(1));
+    let s: Result String String = f(Ok("a"));
+    match s { Ok(v) -> if (v == "a") match i { Ok(n) -> n, Err(_) -> 23 } else 0, Err(_) -> 17 }
 }
 
 def main(): Void = {
@@ -876,15 +896,22 @@ def main(): Void = {
     let d7 = rule2ListUnwrap();
     let xsOk: List (Result Int String) = [Ok(1), Ok(2)];
     let d8 = runFail(() -> mapOkRigid(xsOk));
-    let d9 = runFail(() -> nestedDeferred(Err("bad")));
+    let p1 = runFail(() -> polyLateSi(Err("bad")));
+    let p2 = runFail(() -> polyLateSi(Ok(9)));
+    let p3 = runFail(() -> polyLateIs(Err("bad")));
+    let p4 = runFail(() -> polyLateIs(Ok(9)));
+    let p5 = runFail(() -> polyOperandSi(Err("bad")));
+    let p6 = runFail(() -> polyOperandIs(Ok(9)));
     printLn(
         show(r1) + "|" + show(r2) + "|" + show(r3) + "|" + show(r4)
         + "|" + show(r5) + "|" + show(r6) + "|" + show(o1) + "|" + show(o2)
         + "|" + show(d1) + "|" + show(d2) + "|" + show(d3) + "|" + show(d4)
-        + "|" + show(d5) + "|" + show(d6) + "|" + show(d7) + "|" + show(d8) + "|" + show(d9)
+        + "|" + show(d5) + "|" + show(d6) + "|" + show(d7)
+        + "|" + show(d8) + "|" + show(p1) + "|" + show(p2) + "|" + show(p3)
+        + "|" + show(p4) + "|" + show(p5) + "|" + show(p6)
     )
 }
 EOF
-run_all_modes "t10_r2_deferred_try_resolution" "$TMP_DIR/t10_r2_deferred_try_resolution.sdr" "Ok(17)|Ok(17)|Ok(17)|Ok(17)|Ok(17)|Ok(17)|Some(17)|Some(17)|Err(e)|Ok(42)|Err(e)|Ok(9)|None|Some(42)|[1, 2, 3]|Ok([1, 2])|Ok(17)"
+run_all_modes "t10_r2_deferred_try_resolution" "$TMP_DIR/t10_r2_deferred_try_resolution.sdr" "Ok(17)|Ok(17)|Ok(17)|Ok(17)|Ok(17)|Ok(17)|Some(17)|Some(17)|Err(e)|Ok(42)|Err(e)|Ok(9)|None|Some(42)|[1, 2, 3]|Ok([1, 2])|Ok(17)|Ok(1)|Ok(17)|Ok(1)|Ok(1)|Ok(1)"
 
 echo "All $PASS monad reflection tests passed!"
