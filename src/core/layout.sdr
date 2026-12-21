@@ -6,7 +6,7 @@
 // explicit `LayoutEnv` (zero global state mutation).
 
 use std.control.{Foldable, forEach, foldl, any, all, findMap, contains, tryFoldl, tryForEach}
-use std.option.{Option, Some, None, unwrapOr}
+use std.option.{Option, Some, None, isSome, unwrapOr}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listLen, listMap, listAppend}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecToList}
@@ -1205,6 +1205,63 @@ def validateArgListLayout(
 // every concrete `ptrSize:validationKey` (preserving `TyArr` parameter/return types) is inserted on
 // first visit and deduplicated across self-loops, cross-layer back-edges (e.g. `D0 -> D16`), and
 // sibling branches. If the top-level validation returns `Err`, `txAdded` rolls back all provisional keys.
+def nextActiveAdtDepth(
+    prevActive: Option (Int, Int, Int),
+    tyNodes: Int,
+    adtCount: Int
+): Option (Int, Int, Int) = match prevActive {
+    None -> Some((1, tyNodes, adtCount)),
+    Some((growthCnt, minSize, minAdt)) ->
+        if (tyNodes < minSize || adtCount < minAdt)
+            Some((
+                growthCnt,
+                if (tyNodes < minSize) tyNodes else minSize,
+                if (adtCount < minAdt) adtCount else minAdt,
+            ))
+        else if (growthCnt >= kMaxActiveAdtDepth()) None
+        else Some((growthCnt + 1, minSize, minAdt)),
+}
+
+def restoreActiveAdtCount(
+    st: LayoutValidateState,
+    adtName: String,
+    prevActive: Option (Int, Int, Int)
+): Void = match prevActive {
+    None -> { let _ = mapRemove(st.lvsActiveAdtCount, adtName); () },
+    Some(prev) -> mapInsert(st.lvsActiveAdtCount, adtName, prev),
+}
+
+def validatePartialAdtLayout(
+    env: LayoutEnv,
+    st: LayoutValidateState,
+    txAdded: Cell (List String),
+    adtName: String,
+    ai: AdtInfo,
+    args: List Type,
+    ty: Type,
+    tyNodes: Int,
+    adtCount: Int,
+    ptrSize: Int,
+    checkPartial: Bool
+): Result Void String = boundary done {
+    validateArgListLayout(env, st, txAdded, args, ptrSize, checkPartial)?;
+    if (!checkPartial || !mayReachLayoutIn(env, ty)) { exit done Ok(()) };
+    let prevActive = mapGet(st.lvsActiveAdtCount, adtName);
+    let activeCnt = match prevActive {
+        None -> 0,
+        Some((g, _, _)) -> g,
+    };
+    if (activeCnt >= 8) { exit done Ok(()) };
+    mapInsert(st.lvsActiveAdtCount, adtName, (activeCnt + 1, tyNodes, adtCount));
+    defer restoreActiveAdtCount(st, adtName, prevActive);
+    let sub = buildPairMap(ai.typeParams, args);
+    tryForEach(ai.variants, (vi: VariantInfo) ->
+        tryForEach(substTypeListLayout(vi.fieldTypes, sub), ft ->
+            validateTypeLayoutRec(env, st, txAdded, ft, ptrSize, true)
+        )
+    )
+}
+
 def validateTypeLayoutRec(
     env: LayoutEnv,
     st: LayoutValidateState,
@@ -1279,128 +1336,74 @@ def validateTypeLayoutRec(
                 validateArgListLayout(env, st, txAdded, ps, ptrSize, checkPartial)?;
                 validateTypeLayoutRec(env, st, txAdded, r, ptrSize, checkPartial)
             },
-            _ -> {
+            _ -> boundary done {
                 let (head, args) = unrollTyCompRev(ty, Nil);
-                match head {
-                    TyCon(adtName) -> match mapGet(env.leAdtReg, adtName) {
-                        None -> validateArgListLayout(env, st, txAdded, args, ptrSize, checkPartial),
-                        Some(ai) ->
-                            // Skip unsaturated bare type constructor heads (e.g. `Pack` inside `Apply Pack n`)
-                            // so they never consume recursion budget.
-                            if (listLen(args) != listLen(ai.typeParams)) {
-                                validateArgListLayout(env, st, txAdded, args, ptrSize, checkPartial)
-                            } else {
-                                let (keyRes, tyNodes, adtCount) = boundedValidationKeyWithMeasure(ty, kMaxLayoutTypeNodes(), adtName);
-                                match keyRes {
-                                    BtkTooLarge ->
-                                        Err("Freestanding layout validation exceeded concrete type size limit at '" + boundedTypeDisplay(ty) + "'"),
-                                    BtkConcrete(key) -> {
-                                        let valKey = intToStr(ptrSize) + ":" + key;
-                                        if (mapContains(st.lvsValidated, valKey)) Ok(())
-                                        else if (!mayReachLayoutIn(env, ty)) {
-                                            mapInsert(st.lvsValidated, valKey, true);
-                                            txAdded <- Cons(valKey, @txAdded);
-                                            validateArgListLayout(env, st, txAdded, args, ptrSize, checkPartial)?;
-                                            if (env.leFreestanding) {
-                                                let (_, _, ovf) = typeSizeAndAlignIn(env, ty, ptrSize);
-                                                checkSizeOverflowResult(ovf)
-                                            } else Ok(())
-                                        } else {
-                                            // Structural-progress recursion guard: re-entries that strictly shrink
-                                            // `tyNodes` or `adtCount` below the active minimum consume finite syntax
-                                            // and always terminate; only non-shrinking re-entries count toward
-                                            // `kMaxActiveAdtDepth()` to stop true non-regular expansion.
-                                            let prevActive = mapGet(st.lvsActiveAdtCount, adtName);
-                                            let nextActiveOpt = match prevActive {
-                                                None -> Some((1, tyNodes, adtCount)),
-                                                Some((growthCnt, minSize, minAdt)) ->
-                                                    if (tyNodes < minSize || adtCount < minAdt)
-                                                        Some((
-                                                            growthCnt,
-                                                            if (tyNodes < minSize) tyNodes else minSize,
-                                                            if (adtCount < minAdt) adtCount else minAdt,
-                                                        ))
-                                                    else if (growthCnt >= kMaxActiveAdtDepth()) None
-                                                    else Some((growthCnt + 1, minSize, minAdt)),
-                                            };
-                                            match nextActiveOpt {
-                                                None ->
-                                                    Err("Freestanding layout validation exceeded concrete expansion limit for recursive type '" + boundedTypeDisplay(ty) + "'"),
-                                                Some(nextActive) -> {
-                                                    let work = @st.lvsTotalWork;
-                                                    if (work >= kMaxTotalLayoutWork()) {
-                                                        Err("Freestanding layout validation exceeded concrete expansion budget at '" + boundedTypeDisplay(ty) + "'")
-                                                    } else {
-                                                        st.lvsTotalWork <- work + 1;
-                                                        mapInsert(st.lvsValidated, valKey, true);
-                                                        txAdded <- Cons(valKey, @txAdded);
-                                                        mapInsert(st.lvsActiveAdtCount, adtName, nextActive);
-                                                        let sub = buildPairMap(ai.typeParams, args);
-                                                        let walkRes = match validateArgListLayout(env, st, txAdded, args, ptrSize, checkPartial) {
-                                                            Err(e) -> Err(e),
-                                                            Ok(()) ->
-                                                                tryForEach(ai.variants, (vi: VariantInfo) ->
-                                                                    tryForEach(substTypeListLayout(vi.fieldTypes, sub), ft ->
-                                                                        validateTypeLayoutRec(env, st, txAdded, ft, ptrSize, checkPartial)
-                                                                    )
-                                                                ),
-                                                        };
-                                                        match prevActive {
-                                                            None -> { let _ = mapRemove(st.lvsActiveAdtCount, adtName); () },
-                                                            Some(prev) -> mapInsert(st.lvsActiveAdtCount, adtName, prev),
-                                                        };
-                                                        walkRes?;
-                                                        if (env.leFreestanding) {
-                                                            let (_, _, ovf) = typeSizeAndAlignIn(env, ty, ptrSize);
-                                                            checkSizeOverflowResult(ovf)?;
-                                                            match unboxedAdtSpecIn(env, ty) {
-                                                                Some(_) -> Ok(()),
-                                                                None -> {
-                                                                    let hasTag = listLen(ai.variants) > 1;
-                                                                    tryForEach(ai.variants, (vi: VariantInfo) -> {
-                                                                        let instFts = substTypeListLayout(vi.fieldTypes, sub);
-                                                                        let checkFts = if (hasTag) Cons(TyCon("Int32"), instFts) else instFts;
-                                                                        let (_, _, vovf) = structSizeAndAlignIn(env, checkFts, ptrSize);
-                                                                        checkSizeOverflowResult(vovf)
-                                                                    })
-                                                                },
-                                                            }
-                                                        } else Ok(())
-                                                    }
-                                                },
-                                            }
-                                        }
-                                    },
-                                    BtkHasVar(_) -> {
-                                        validateArgListLayout(env, st, txAdded, args, ptrSize, checkPartial)?;
-                                        if (checkPartial && mayReachLayoutIn(env, ty)) {
-                                            let prevActive = mapGet(st.lvsActiveAdtCount, adtName);
-                                            let activeCnt = match prevActive {
-                                                None -> 0,
-                                                Some((g, _, _)) -> g,
-                                            };
-                                            if (activeCnt >= 8) Ok(())
-                                            else {
-                                                mapInsert(st.lvsActiveAdtCount, adtName, (activeCnt + 1, tyNodes, adtCount));
-                                                let sub = buildPairMap(ai.typeParams, args);
-                                                let fieldRes = tryForEach(ai.variants, (vi: VariantInfo) ->
-                                                    tryForEach(substTypeListLayout(vi.fieldTypes, sub), ft ->
-                                                        validateTypeLayoutRec(env, st, txAdded, ft, ptrSize, true)
-                                                    )
-                                                );
-                                                match prevActive {
-                                                    None -> { let _ = mapRemove(st.lvsActiveAdtCount, adtName); () },
-                                                    Some(prev) -> mapInsert(st.lvsActiveAdtCount, adtName, prev),
-                                                };
-                                                fieldRes
-                                            }
-                                        } else Ok(())
-                                    },
-                                }
-                            },
-                    },
-                    _ -> validateArgListLayout(env, st, txAdded, args, ptrSize, checkPartial),
-                }
+                let TyCon(adtName) = head else {
+                    exit done validateArgListLayout(env, st, txAdded, args, ptrSize, checkPartial)
+                };
+                let Some(ai) = mapGet(env.leAdtReg, adtName) else {
+                    exit done validateArgListLayout(env, st, txAdded, args, ptrSize, checkPartial)
+                };
+                // Skip unsaturated bare type constructor heads (e.g. `Pack` inside `Apply Pack n`)
+                // so they never consume recursion budget.
+                if (listLen(args) != listLen(ai.typeParams)) {
+                    exit done validateArgListLayout(env, st, txAdded, args, ptrSize, checkPartial)
+                };
+                let (keyRes, tyNodes, adtCount) = boundedValidationKeyWithMeasure(ty, kMaxLayoutTypeNodes(), adtName);
+                let BtkConcrete(key) = keyRes else {
+                    match keyRes {
+                        BtkTooLarge ->
+                            exit done Err("Freestanding layout validation exceeded concrete type size limit at '" + boundedTypeDisplay(ty) + "'"),
+                        BtkHasVar(_) ->
+                            exit done validatePartialAdtLayout(env, st, txAdded, adtName, ai, args, ty, tyNodes, adtCount, ptrSize, checkPartial),
+                        BtkConcrete(_) -> panic("unreachable"),
+                    }
+                };
+                let valKey = intToStr(ptrSize) + ":" + key;
+                if (mapContains(st.lvsValidated, valKey)) { exit done Ok(()) };
+                if (!mayReachLayoutIn(env, ty)) {
+                    mapInsert(st.lvsValidated, valKey, true);
+                    txAdded <- Cons(valKey, @txAdded);
+                    validateArgListLayout(env, st, txAdded, args, ptrSize, checkPartial)?;
+                    if (!env.leFreestanding) { exit done Ok(()) };
+                    let (_, _, ovf) = typeSizeAndAlignIn(env, ty, ptrSize);
+                    exit done checkSizeOverflowResult(ovf)
+                };
+                // Structural-progress recursion guard: re-entries that strictly shrink
+                // `tyNodes` or `adtCount` below the active minimum consume finite syntax
+                // and always terminate; only non-shrinking re-entries count toward
+                // `kMaxActiveAdtDepth()` to stop true non-regular expansion.
+                let prevActive = mapGet(st.lvsActiveAdtCount, adtName);
+                let Some(nextActive) = nextActiveAdtDepth(prevActive, tyNodes, adtCount) else {
+                    exit done Err("Freestanding layout validation exceeded concrete expansion limit for recursive type '" + boundedTypeDisplay(ty) + "'")
+                };
+                let work = @st.lvsTotalWork;
+                if (work >= kMaxTotalLayoutWork()) {
+                    exit done Err("Freestanding layout validation exceeded concrete expansion budget at '" + boundedTypeDisplay(ty) + "'")
+                };
+                st.lvsTotalWork <- work + 1;
+                mapInsert(st.lvsValidated, valKey, true);
+                txAdded <- Cons(valKey, @txAdded);
+                mapInsert(st.lvsActiveAdtCount, adtName, nextActive);
+                defer restoreActiveAdtCount(st, adtName, prevActive);
+                let sub = buildPairMap(ai.typeParams, args);
+                validateArgListLayout(env, st, txAdded, args, ptrSize, checkPartial)?;
+                tryForEach(ai.variants, (vi: VariantInfo) ->
+                    tryForEach(substTypeListLayout(vi.fieldTypes, sub), ft ->
+                        validateTypeLayoutRec(env, st, txAdded, ft, ptrSize, checkPartial)
+                    )
+                )?;
+                if (!env.leFreestanding) { exit done Ok(()) };
+                let (_, _, ovf) = typeSizeAndAlignIn(env, ty, ptrSize);
+                checkSizeOverflowResult(ovf)?;
+                if (isSome(unboxedAdtSpecIn(env, ty))) { exit done Ok(()) };
+                let hasTag = listLen(ai.variants) > 1;
+                tryForEach(ai.variants, (vi: VariantInfo) -> {
+                    let instFts = substTypeListLayout(vi.fieldTypes, sub);
+                    let checkFts = if (hasTag) Cons(TyCon("Int32"), instFts) else instFts;
+                    let (_, _, vovf) = structSizeAndAlignIn(env, checkFts, ptrSize);
+                    checkSizeOverflowResult(vovf)
+                })
             },
         }
     }

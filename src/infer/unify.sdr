@@ -16,7 +16,7 @@ use ast.{
     isModeVarName, isEffVarName, freshSlotIsMode, freshSlotName, parseFreshTyVarSlot, parseCArrayLen, validateSimdArgsPartial,
     isOpaqueCapName, opaqueCapExtraConcepts, mkOpaqueCapType,
     hasAnyTypeVar, materializeFreshVarsInType, materializeFreshVarsInConstraints,
-    extractLabelTypeName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, sortUniqueStrings, assocLookup, forEachZip, tryZipForEach, typeToString, prettySymbolName, prettyType, typesEqual,
+    extractLabelTypeName, extractBoundaryLabelName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, sortUniqueStrings, assocLookup, forEachZip, tryZipForEach, typeToString, prettySymbolName, prettyType, typesEqual,
     ConstraintSpec, FunDep,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     schemeBody, schemeTypeParams, schemeConstraints,
@@ -25,7 +25,7 @@ use ast.{
     Form, Expr,
     Lit, LitPendingInt, LitInt, LitInt32, LitFloat, LitFloat32,
     ExLit, ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock, ExApply,
-    ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExDefer, ExMatch, ExHandle, ExField, ExTry,
+    ExAbs, ExBin, ExUn, ExLet, ExLetElse, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExDefer, ExBoundary, ExExit, ExMatch, ExHandle, ExField, ExTry,
     ExContract, ExLoopContract,
     Def,
     anyChild, mapChildren
@@ -838,6 +838,27 @@ pub data TryTarget {
     TtAssert(String),
 }
 
+pub data BoundaryScope {
+    BoundaryScope {
+        bsLabel: String,
+        bsEffId: String,
+        bsRetTy: Type,
+        bsIsTierB: Bool,
+        bsSpan: Span,
+    },
+}
+
+pub data BoundaryEscapeCheck {
+    BoundaryEscapeCheck {
+        becLabel: String,
+        becEffId: String,
+        becSpan: Span,
+        becRetTy: Type,
+        becOuterEff: Type,
+        becOuterLocals: List (String, Scheme),
+    },
+}
+
 pub data InferCtx {
     unique: Cell Int,
     subst: TySubst,
@@ -909,6 +930,8 @@ pub data InferCtx {
     curDefIsVerified: Cell Bool,
     effConstraints: Cell (List EffConstraint),
     effParamVarsRev: Cell (List String),
+    boundaryScopes: Cell (List BoundaryScope),
+    boundaryEscapeChecks: Cell (List BoundaryEscapeCheck),
     mutAutoConceptOk: Cell (Option (Map String AutoOkEntry)),
     matchedLocalInstSeq: Cell Int,
     mutOuterCapSeq: Cell Int,
@@ -2189,6 +2212,20 @@ def zonkFormOptTrack(subst: TySubst, f: Form, trackRig: Bool, sawRig: Cell Bool)
                 )),
             }
         },
+        ExLetElse(pat, v, e, b) -> {
+            let vo = zonkFormOptTrack(subst, v, trackRig, sawRig);
+            let eo = zonkFormOptTrack(subst, e, trackRig, sawRig);
+            let bo = zonkFormOptTrack(subst, b, trackRig, sawRig);
+            match (vo, eo, bo) {
+                (None, None, None) -> None,
+                _ -> Some(ExLetElse(
+                    pat,
+                    match vo { Some(x) -> x, None -> v },
+                    match eo { Some(x) -> x, None -> e },
+                    match bo { Some(x) -> x, None -> b }
+                )),
+            }
+        },
         ExIf(c, t, e) -> {
             let co = zonkFormOptTrack(subst, c, trackRig, sawRig);
             let to = zonkFormOptTrack(subst, t, trackRig, sawRig);
@@ -2217,6 +2254,14 @@ def zonkFormOptTrack(subst: TySubst, f: Form, trackRig: Bool, sawRig: Cell Bool)
                 (None, None) -> None,
                 _ -> Some(ExDefer(match co { Some(x) -> x, None -> c }, match bo { Some(x) -> x, None -> b })),
             }
+        },
+        ExBoundary(lbl, eid, tb, b) -> match zonkFormOptTrack(subst, b, trackRig, sawRig) {
+            Some(b2) -> Some(ExBoundary(lbl, eid, tb, b2)),
+            None -> None,
+        },
+        ExExit(lbl, eid, v) -> match zonkFormOptTrack(subst, v, trackRig, sawRig) {
+            Some(v2) -> Some(ExExit(lbl, eid, v2)),
+            None -> None,
         },
         ExFor(pat, iter, b, stopOpt) -> {
             let io = zonkFormOptTrack(subst, iter, trackRig, sawRig);
@@ -2319,6 +2364,7 @@ def zonkFormOptTrack(subst: TySubst, f: Form, trackRig: Bool, sawRig: Cell Bool)
     let tyo = zonkSchemeOptTrack(subst, f.ty, trackRig, sawRig);
     let anno = match (f.node, f.annot) {
         (ExHandle(_, _, _), Some(ann)) -> zonkSchemeOptTrack(subst, ann, trackRig, sawRig),
+        (ExBoundary(_, _, _, _), Some(ann)) -> zonkSchemeOptTrack(subst, ann, trackRig, sawRig),
         (ExFor(_, _, _, _), Some(ann)) -> zonkSchemeOptTrack(subst, ann, trackRig, sawRig),
         _ -> None,
     };
@@ -2496,6 +2542,38 @@ def isValidCapType(ty: Type): Bool = match ty {
     _ -> false,
 }
 
+def findBoundaryLabelInType(ty: Type): Option String = match ty {
+    TyCon(n) -> extractBoundaryLabelName(n),
+    TyComp(b, a) -> match findBoundaryLabelInType(b) {
+        Some(lbl) -> Some(lbl),
+        None -> findBoundaryLabelInType(a),
+    },
+    TyTuple(es) -> foldl(es, None, (acc, e) -> match acc {
+        Some(_) -> acc,
+        None -> findBoundaryLabelInType(e),
+    }),
+    TyArr(m, eff, ps, r) -> match findBoundaryLabelInType(eff) {
+        Some(lbl) -> Some(lbl),
+        None -> match findBoundaryLabelInType(r) {
+            Some(lbl) -> Some(lbl),
+            None -> match findBoundaryLabelInType(m) {
+                Some(lbl) -> Some(lbl),
+                None -> foldl(ps, None, (acc, p) -> match acc {
+                    Some(_) -> acc,
+                    None -> findBoundaryLabelInType(p),
+                }),
+            },
+        },
+    },
+    _ -> None,
+}
+
+def occursCheckErr(sp: Span, nv: Type, nz: Type): String =
+    match findBoundaryLabelInType(nz) {
+        Some(lbl) -> formatSpanDiag("effect", sp, "boundary label '" + lbl + "' cannot escape its lexical scope"),
+        None -> typeErr(sp, "Infinite type: '" + typeToString(nv) + "' occurs in '" + typeToString(nz) + "'"),
+    }
+
 def bindFreshVar(subst: TySubst, slot: Int, ty: Type, sp: Span): Result Void String = {
     let z = zonkType(subst, ty);
     if (freshSlotIsMode(slot) && !isValidCapType(z)) {
@@ -2509,7 +2587,7 @@ def bindFreshVar(subst: TySubst, slot: Int, ty: Type, sp: Span): Result Void Str
         _ ->
             if (occursInSlot(slot, z)) {
                 let (nv, nz) = normalizeDiagTypePair(TyFresh(slot), z);
-                Err(typeErr(sp, "Infinite type: '" + typeToString(nv) + "' occurs in '" + typeToString(nz) + "'"))
+                Err(occursCheckErr(sp, nv, nz))
             } else {
                 substInsertSlot(subst, slot, z);
                 Ok(())
@@ -2530,7 +2608,7 @@ def bindTypeVar(subst: TySubst, v: String, ty: Type, sp: Span): Result Void Stri
         _ ->
             if (occursIn(v, z)) {
                 let (nv, nz) = normalizeDiagTypePair(TyVar(v), z);
-                Err(typeErr(sp, "Infinite type: '" + typeToString(nv) + "' occurs in '" + typeToString(nz) + "'"))
+                Err(occursCheckErr(sp, nv, nz))
             } else {
                 substInsert(subst, v, z);
                 Ok(())
@@ -3406,7 +3484,7 @@ def flowTypesWithOriginDirs(
                     bindFreshVarWithOrigin(subst, sa, b, sp, origin, true)
                 } else if (occursInSlot(sa, b)) {
                     let (nv, nz) = normalizeDiagTypePair(TyFresh(sa), b);
-                    Err(typeErr(sp, "Infinite type: '" + typeToString(nv) + "' occurs in '" + typeToString(nz) + "'"))
+                    Err(occursCheckErr(sp, nv, nz))
                 } else if (!typeHasFlowableCapRec(ctx, b, capDir, effDir)) {
                     bindFreshVarWithOrigin(subst, sa, b, sp, origin, true)
                 } else {
@@ -3420,7 +3498,7 @@ def flowTypesWithOriginDirs(
                     bindFreshVarWithOrigin(subst, sb, a, sp, origin, false)
                 } else if (occursInSlot(sb, a)) {
                     let (nv, nz) = normalizeDiagTypePair(TyFresh(sb), a);
-                    Err(typeErr(sp, "Infinite type: '" + typeToString(nv) + "' occurs in '" + typeToString(nz) + "'"))
+                    Err(occursCheckErr(sp, nv, nz))
                 } else if (!typeHasFlowableCapRec(ctx, a, 0 - capDir, 0 - effDir)) {
                     bindFreshVarWithOrigin(subst, sb, a, sp, origin, false)
                 } else {
@@ -6435,6 +6513,8 @@ pub def initInferCtxFor(freestanding: Bool): InferCtx = {
         curDefIsVerified: cell false,
         effConstraints: cell Nil,
         effParamVarsRev: cell Nil,
+        boundaryScopes: cell Nil,
+        boundaryEscapeChecks: cell Nil,
         mutAutoConceptOk: cell None,
         matchedLocalInstSeq: cell 0,
         mutOuterCapSeq: cell 0,
@@ -6583,6 +6663,8 @@ pub def cloneInferCtxForRecheck(ctx: InferCtx): InferCtx = {
         curDefIsVerified: cell false,
         effConstraints: cell Nil,
         effParamVarsRev: cell Nil,
+        boundaryScopes: cell Nil,
+        boundaryEscapeChecks: cell Nil,
         mutAutoConceptOk: ctx.mutAutoConceptOk,
         matchedLocalInstSeq: cell 0,
         mutOuterCapSeq: cell 0,
@@ -6669,6 +6751,8 @@ pub def cloneInferCtxForRecheckFast(cleanCtx: InferCtx): InferCtx =
         curDefIsVerified: cell false,
         effConstraints: cell Nil,
         effParamVarsRev: cell Nil,
+        boundaryScopes: cell Nil,
+        boundaryEscapeChecks: cell Nil,
         mutAutoConceptOk: cleanCtx.mutAutoConceptOk,
         matchedLocalInstSeq: cell 0,
         mutOuterCapSeq: cell 0,
@@ -6759,6 +6843,8 @@ pub def cloneInferCtxForPass6Retry(
         curDefIsVerified: cell false,
         effConstraints: cell Nil,
         effParamVarsRev: cell Nil,
+        boundaryScopes: cell Nil,
+        boundaryEscapeChecks: cell Nil,
         mutAutoConceptOk: ctx.mutAutoConceptOk,
         matchedLocalInstSeq: cell 0,
         mutOuterCapSeq: cell 0,
@@ -6943,6 +7029,8 @@ pub def initWorkerInferCtx(snap: ParInferSnapshot): (InferCtx, EnvBase) = {
         curDefIsVerified: cell false,
         effConstraints: cell Nil,
         effParamVarsRev: cell Nil,
+        boundaryScopes: cell Nil,
+        boundaryEscapeChecks: cell Nil,
         mutAutoConceptOk: cell (Some(mapNew())),
         matchedLocalInstSeq: cell 0,
         mutOuterCapSeq: cell 0,
@@ -7047,6 +7135,8 @@ pub def newConcreteQueryInferCtx(
         curDefIsVerified: cell false,
         effConstraints: cell Nil,
         effParamVarsRev: cell Nil,
+        boundaryScopes: cell Nil,
+        boundaryEscapeChecks: cell Nil,
         mutAutoConceptOk: cell (Some(mapNew())),
         matchedLocalInstSeq: cell 0,
         mutOuterCapSeq: cell 0,
