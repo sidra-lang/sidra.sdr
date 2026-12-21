@@ -305,17 +305,101 @@ def testTransformsAndInterner(): Bool = {
     ok1 && ok2
 }
 
+// F. Re-entrant callback mutation during mapMapValues & mapFilter:
+//    covers H2 low 7 bits == 0 (0x80) and non-zero (0x85 bit6=0, 0xFF bit6=1),
+//    saturated group overflowing to next group, delete+reinsert, and mapClear.
+def checkAllKeysLookupAndOverwrite(m: Map TagEdgeKey Int, expectedOffset: Int): Bool = {
+    let ks = mapKeys(m);
+    let initLen = mapLen(m);
+    let ok = cell (vecLen(ks) == initLen);
+    let i = cell 0;
+    while (@i < vecLen(ks)) {
+        let k = vecGetOr(ks, @i, TagEdgeKey(-1, -1));
+        let id = match k { TagEdgeKey(_, n) -> n };
+        if (!mapContains(m, k)) ok <- false;
+        if ((mapGet(m, k) ?? -1) != id + expectedOffset) ok <- false;
+        i <- @i + 1
+    };
+    // Re-inserting every key must overwrite in-place and never grow mapLen
+    i <- 0;
+    while (@i < vecLen(ks)) {
+        let k = vecGetOr(ks, @i, TagEdgeKey(-1, -1));
+        mapInsert(m, k, 999);
+        if (mapLen(m) != initLen) ok <- false;
+        if ((mapGet(m, k) ?? -1) != 999) ok <- false;
+        i <- @i + 1
+    };
+    @ok
+}
+
+def testCallbackMutationCase(fixedHash: Int): Bool = {
+    let m: Map TagEdgeKey Int = mapWithCapacity(9); // 16 slots = 2 groups
+    let i = cell 0;
+    while (@i < 9) {
+        mapInsert(m, TagEdgeKey(fixedHash, @i), @i);
+        i <- @i + 1
+    };
+    // Delete same-group next key while processing key 0, and also clear/reinsert on later key
+    let out1 = mapMapValues(m, v -> {
+        if (v == 0) { let _ = mapRemove(m, TagEdgeKey(fixedHash, 1)); () }
+        else if (v == 2) {
+            let _ = mapRemove(m, TagEdgeKey(fixedHash, 0));
+            mapInsert(m, TagEdgeKey(fixedHash, 0), 777);
+            mapInsert(m, TagEdgeKey(fixedHash, 99), 888)
+        } else ();
+        v + 100
+    });
+    let ok1 = mapLen(out1) == 9
+        && (mapGet(out1, TagEdgeKey(fixedHash, 8)) ?? -1) == 108
+        && checkAllKeysLookupAndOverwrite(out1, 100);
+    // Clear source map inside callback
+    let m2: Map TagEdgeKey Int = mapWithCapacity(9);
+    i <- 0;
+    while (@i < 9) {
+        mapInsert(m2, TagEdgeKey(fixedHash, @i), @i);
+        i <- @i + 1
+    };
+    let out2 = mapMapValues(m2, v -> {
+        if (v == 0) mapClear(m2) else ();
+        v + 200
+    });
+    let ok2 = mapIsEmpty(m2) && mapLen(out2) == 9
+        && (mapGet(out2, TagEdgeKey(fixedHash, 8)) ?? -1) == 208
+        && checkAllKeysLookupAndOverwrite(out2, 200);
+    // Re-entrant delete during mapFilter
+    let m3: Map TagEdgeKey Int = mapWithCapacity(9);
+    i <- 0;
+    while (@i < 9) {
+        mapInsert(m3, TagEdgeKey(fixedHash, @i), @i);
+        i <- @i + 1
+    };
+    let out3 = mapFilter(m3, (_, v) -> {
+        if (v == 0) { let _ = mapRemove(m3, TagEdgeKey(fixedHash, 1)); () };
+        v != 3
+    });
+    let ok3 = (mapGet(out3, TagEdgeKey(fixedHash, 8)) ?? -1) == 8
+        && !mapContains(out3, TagEdgeKey(fixedHash, 3))
+        && checkAllKeysLookupAndOverwrite(out3, 0);
+    ok1 && ok2 && ok3
+}
+
+def testCallbackMutations(): Bool =
+    testCallbackMutationCase(0)               // H2 low 7 bits = 0 (0x80)
+    && testCallbackMutationCase(5 << 24)      // H2 low 7 bits = 5 (0x85, bit 6 = 0)
+    && testCallbackMutationCase(127 << 24)    // H2 low 7 bits = 127 (0xFF, bit 6 = 1)
+
 pub def runAll(): String =
     (if (testBoundaries()) "1" else "0") + ":"
     + (if (testHeavyCollisions()) "1" else "0") + ":"
     + (if (testSwarBorrowAndLane7()) "1" else "0") + ":"
     + (if (testHighLoadChurn()) "1" else "0") + ":"
-    + (if (testTransformsAndInterner()) "1" else "0")
+    + (if (testTransformsAndInterner()) "1" else "0") + ":"
+    + (if (testCallbackMutations()) "1" else "0")
 
 def main(): Void = printLn(runAll())
 EOF
 
-EXPECTED="1:1:1:1:1"
+EXPECTED="1:1:1:1:1:1"
 
 # Native -O2
 "$ABS_SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/map_swar_sem_o2$EXE_EXT" "$TMP_DIR/map_swar_sem.sdr"
@@ -336,12 +420,12 @@ fi
 
 # Eval / REPL parity
 EVAL_OUT="$(printf ':load %s\nrunAll()\n:quit\n' "$TMP_DIR/map_swar_sem.sdr" | "$ABS_SIDRA_BIN" repl 2>&1)"
-if ! printf '%s' "$EVAL_OUT" | grep -q '"1:1:1:1:1"'; then
-    echo "FAIL [map_swar_sem_eval]: expected \"1:1:1:1:1\" in REPL output, got:" >&2
+if ! printf '%s' "$EVAL_OUT" | grep -q '"1:1:1:1:1:1"'; then
+    echo "FAIL [map_swar_sem_eval]: expected \"1:1:1:1:1:1\" in REPL output, got:" >&2
     printf '%s\n' "$EVAL_OUT" >&2
     exit 1
 fi
-echo "PASS [map_swar_sem_eval]: 1:1:1:1:1"
+echo "PASS [map_swar_sem_eval]: 1:1:1:1:1:1"
 PASS=$((PASS + 1))
 
 # Z3 formal verification of std.map (if z3 is available)
