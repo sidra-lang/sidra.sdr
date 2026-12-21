@@ -85,6 +85,7 @@ data ParseState {
     typeRefsRev: Cell (List (List String, Span)),
     inForHeader: Cell Bool,
     forbidTopArrow: Cell Bool,
+    inMatchScrut: Cell Bool,
 }
 
 def newParseState(ids: Cell Int): ParseState =
@@ -93,6 +94,7 @@ def newParseState(ids: Cell Int): ParseState =
         typeRefsRev: cell Nil,
         inForHeader: cell false,
         forbidTopArrow: cell false,
+        inMatchScrut: cell false,
     }
 
 def withParseFlags(state: ParseState, inForHdr: Bool, noArrow: Bool, f: () -> SdrResult a): SdrResult a = {
@@ -113,6 +115,7 @@ def backtrackWithState(state: ParseState, parse: (SdrCursor, ParseState) -> SdrR
         let id = @state.nextId;
         let savedForHdr = @state.inForHeader;
         let savedNoArrow = @state.forbidTopArrow;
+        let savedMatchScrut = @state.inMatchScrut;
         match parse(s, state) {
             Ok(v) -> Ok(v),
             Err(e) -> {
@@ -120,6 +123,7 @@ def backtrackWithState(state: ParseState, parse: (SdrCursor, ParseState) -> SdrR
                 state.nextId <- id;
                 state.inForHeader <- savedForHdr;
                 state.forbidTopArrow <- savedNoArrow;
+                state.inMatchScrut <- savedMatchScrut;
                 Err(e)
             },
         }
@@ -838,9 +842,14 @@ def parseEffRowBraceLoop(
             parseEffRowBraceLoop(s, state, nextEntries, nextTail)
         } else if (tryEatSym(s, "|")) {
             let barSp = curAstSpan(s);
-            match nextTail {
-                Some(_) -> failSpanMsg(s, barSp, "effect row already has a row tail variable"),
-                None -> {
+            match (nextEntries, nextTail) {
+                (Nil, Some(headVar)) -> {
+                    let tv = parseLowerIdent(s)?;
+                    let _ = eatTok(s, TkRBrace)?;
+                    Ok(([headVar], Some(TyVar(tv))))
+                },
+                (_, Some(_)) -> failSpanMsg(s, barSp, "effect row already has a row tail variable"),
+                (_, None) -> {
                     let tv = parseLowerIdent(s)?;
                     let _ = eatTok(s, TkRBrace)?;
                     Ok((listRev(nextEntries), Some(TyVar(tv))))
@@ -1772,6 +1781,38 @@ def tryExitLabelAfterKeyword(s: SdrCursor): Option (String, Span) =
         _ -> None,
     }
 
+def isReifyBlockAfterKeyword(s: SdrCursor, inMatchScrut: Bool): Bool =
+    if (!inMatchScrut) true
+    else {
+        let i = cell 0;
+        let depth = cell 0;
+        let done = cell false;
+        let res = cell false;
+        while (!@done) {
+            match peekNthTok(s, @i) {
+                None -> done <- true,
+                Some(t) -> {
+                    match t.kind {
+                        TkLBrace -> depth <- @depth + 1,
+                        TkRBrace -> {
+                            depth <- @depth - 1;
+                            if (@depth == 0) {
+                                res <- match peekNthTok(s, @i + 1) {
+                                    Some(nt) -> match nt.kind { TkLBrace -> true, _ -> false },
+                                    None -> false,
+                                };
+                                done <- true
+                            }
+                        },
+                        _ -> (),
+                    };
+                    i <- @i + 1
+                },
+            }
+        };
+        @res
+    }
+
 def parseAtomExpr(s: SdrCursor, state: ParseState): SdrResult Form = match peekTok(s) {
     None -> fail("expression")(s),
     Some(e) -> {
@@ -1892,7 +1933,11 @@ def parseAtomExpr(s: SdrCursor, state: ParseState): SdrResult Form = match peekT
             TkMatch -> {
                 let _ = bumpTok(s)?;
                 commit(s);
-                let scrut = withParseFlags(state, false, false, () -> parseExprCur(s, state))?;
+                let savedMS = @state.inMatchScrut;
+                state.inMatchScrut <- true;
+                let scrutRes = withParseFlags(state, false, false, () -> parseExprCur(s, state));
+                state.inMatchScrut <- savedMS;
+                let scrut = scrutRes?;
                 let _ = eatTok(s, TkLBrace)?;
                 let (rawArms, rawClose) = withParseFlags(state, false, false, () ->
                     sepEndByUntil((sc) -> parseMatchArm(sc, state), skipTok(TkComma), tok(TkRBrace))(s)
@@ -1996,6 +2041,16 @@ def parseAtomExpr(s: SdrCursor, state: ParseState): SdrResult Form = match peekT
                     } else {
                         Ok(mkForm(unionSpan(tSp, lblSp), ExExit(lbl, "", mkForm(lblSp, ExLit(LitUnit)))))
                     }
+                } else if (name == "reify" && !@state.inForHeader && atTok(s, TkLBrace) && isReifyBlockAfterKeyword(s, @state.inMatchScrut)) {
+                    commit(s);
+                    let savedMS = @state.inMatchScrut;
+                    state.inMatchScrut <- false;
+                    let bodyRes = parseBlockExpr(s, state);
+                    state.inMatchScrut <- savedMS;
+                    let body = bodyRes?;
+                    let fullSp = unionSpan(tSp, body.pos);
+                    let thunk = mkForm(body.pos, ExAbs(Nil, None, None, body));
+                    Ok(mkForm(fullSp, ExApply(mkForm(tSp, ExVar("$gs$reify")), [thunk])))
                 } else if (name == "forall" || name == "exists") {
                     let qOpt = opt(backtrackWithState(state, parseQuantifierHead))(s)?;
                     match qOpt {
@@ -2729,6 +2784,15 @@ def parseConceptMethodsLoop(s: SdrCursor, state: ParseState, accRev: List Method
     )
 }
 
+def parseInstanceTypeAtoms(s: SdrCursor, state: ParseState, accRev: List Type): SdrResult (List Type) =
+    if (canStartTypeAtomInlineOpt(s, false)) {
+        let a = parseTypeAtom(s, state)?;
+        parseInstanceTypeAtoms(s, state, Cons(a, accRev))
+    } else if (atTok(s, TkLBrace) && isReifyBlockAfterKeyword(s, true)) {
+        let a = parseEffRow(s, state)?;
+        parseInstanceTypeAtoms(s, state, Cons(a, accRev))
+    } else Ok(listRev(accRev))
+
 def parseInstanceImplsLoop(s: SdrCursor, state: ParseState, accRev: List MethodImpl): SdrResult (List MethodImpl) = {
     skipSemis(s)?;
     if (atTok(s, TkRBrace)) Ok(listRev(accRev))
@@ -2978,7 +3042,7 @@ def parseDefinitionCur(s: SdrCursor, state: ParseState, knownVis: Option Visibil
             let isNeg = tryEatSym(s, "!");
             let cname = parseConceptName(s, state)?;
             let t0 = parseTypeAtom(s, state)?;
-            let targs = parseInlineTypeAtomsOpt(s, state, false, [t0])?;
+            let targs = parseInstanceTypeAtoms(s, state, [t0])?;
             let instIdent = if (isNeg) "instance_neg_" + cname else "instance_" + cname;
             if (tryEatTok(s, TkLBrace)) {
                 let impls = parseInstanceImplsLoop(s, state, Nil)?;
