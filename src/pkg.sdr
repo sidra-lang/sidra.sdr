@@ -19,15 +19,16 @@ use std.bytes.{Bytes, bytesNew, bytesLen, bytesGet, bytesPushByte, bytesPushStr,
 use std.path.{isAbsPath, hasDrivePrefix, pathJoin, pathDirname, pathBasename, pathStem}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove}
 use std.sha256.{sha256New, sha256Update, sha256FinishHex, sha256Hex}
-use std.conc.{spawn, waitAll, numCpu, chanUnbounded, chanSend, chanRecv, chanClose, MVar, mvarNew, mvarTake, mvarPut, mvarRead}
+use std.conc.{numCpu, MVar, mvarNew, mvarTake, mvarPut, mvarRead}
+use par_pool.parMapItems
 use std.codec.{Value, VBool, VInt, VStr, VArr, VObj}
 use toml.{parse as tomlParse, stringify as tomlStringify}
 use sys.env.{getEnv, hostOs}
 use sys.fs.{fileExists, isDir, mkdirAll, readDir, readFile, readFileBytes, writeFile, writeFileAtomic, removeFile, renameFile, removeDirAll}
-use sys.gc.{pin, unpin}
 use sys.io.{print as ioPrint, eprint as ioEprint}
 use sys.proc.{Exited, Signaled, Inherit, Null, command, cmdCwd, cmdEnv, cmdStdio, run as procRun, spawn as procSpawn, childWait}
 use host_ffi.{hostGetPid, hostRealpath, hostLstatKind, hostFileIdentity}
+use host_path.{userHomeDir, sidraHomeDir as hpSidraHomeDir, absPath as hpAbsPath}
 use diag.{hexNibbleVal, diagLintKnown, diagParseLintLevel, diagValidLintsStr, diagApplyManifestLints}
 use ast.{
     sortUniqueStrings, listContainsStr, addUniqueStr
@@ -236,39 +237,9 @@ pub def shellQuote(s: String): String = {
     bytesToString(b)
 }
 
-pub def sidraHomeDir(): String = match getEnv("SIDRA_HOME") {
-    Some(h) if (strLen(h) > 0) -> h,
-    _ -> match getEnv("HOME") {
-        Some(home) if (strLen(home) > 0) -> pathJoin(home, ".sidra"),
-        _ -> match getEnv("USERPROFILE") {
-            Some(up) if (strLen(up) > 0) -> pathJoin(up, ".sidra"),
-            _ -> match getEnv("TEMP") {
-                Some(tmp) if (strLen(tmp) > 0) -> pathJoin(tmp, ".sidra"),
-                _ -> "/tmp/.sidra",
-            },
-        },
-    },
-}
+pub def sidraHomeDir(): String = hpSidraHomeDir()
 
-pub def absPath(p: String): String = match hostRealpath(p) {
-    Some(res) -> res,
-    None -> {
-        let fullP =
-            if (isAbsPath(p)) p
-            else match hostRealpath(".") {
-                Some(cwdStr) -> pathJoin(cwdStr, p),
-                None -> match getEnv("PWD") {
-                    Some(pwd) -> pathJoin(pwd, p),
-                    None -> p,
-                },
-            };
-        let parent = pathDirname(fullP);
-        let base = pathBasename(fullP);
-        if (parent != fullP && parent != "." && parent != "/") {
-            pathJoin(absPath(parent), base)
-        } else fullP
-    },
-}
+pub def absPath(p: String): String = hpAbsPath(p)
 
 def runCmdCapture(
     program: String,
@@ -3081,61 +3052,29 @@ def replayOneTestResult(r: TestExecResult, firstFail: Cell (Option String)): Voi
 }
 
 def runTestTargetsParallel(items: List TestExecItem, projDir: String, maxW: Int): Result Void String = {
-    let total = listLen(items);
-    let workers = if (total < maxW) total else maxW;
-    let inCh = chanUnbounded();
-    forEach(items, (it: TestExecItem) -> { let _ = chanSend(inCh, it); () });
-    chanClose(inCh);
-    let outCh = chanUnbounded();
-    let tasksRev = cell Nil;
-    let w = cell 0;
-    while (@w < workers) {
-        let t = spawn(() -> {
-            let keepGoing = cell true;
-            while (@keepGoing) {
-                match chanRecv(inCh) {
-                    None -> keepGoing <- false,
-                    Some(it) -> {
-                        let res = runOneTestItem(it, projDir);
-                        let _ = chanSend(outCh, res);
-                        ()
-                    },
-                }
-            }
-        });
-        tasksRev <- Cons(t, @tasksRev);
-        w <- @w + 1
-    };
-    let tasks = listRev(@tasksRev);
-    let tasksPin = pin(tasks);
     let doneMap: Map String TestExecResult = mapNew();
     let firstFail: Cell (Option String) = cell None;
     let nextReplay = cell 0;
-    let received = cell 0;
-    while (@received < total) {
-        match chanRecv(outCh) {
-            None -> received <- total,
-            Some(r) -> {
-                received <- @received + 1;
-                mapInsert(doneMap, intToStr(r.terIdx), r);
-                let flushing = cell true;
-                while (@flushing) {
-                    let key = intToStr(@nextReplay);
-                    match mapGet(doneMap, key) {
-                        Some(ready) -> {
-                            let _ = mapRemove(doneMap, key);
-                            replayOneTestResult(ready, firstFail);
-                            nextReplay <- @nextReplay + 1
-                        },
-                        None -> flushing <- false,
-                    }
+    parMapItems(
+        items,
+        maxW,
+        (it: TestExecItem) -> runOneTestItem(it, projDir),
+        (r: TestExecResult) -> {
+            mapInsert(doneMap, intToStr(r.terIdx), r);
+            let flushing = cell true;
+            while (@flushing) {
+                let key = intToStr(@nextReplay);
+                match mapGet(doneMap, key) {
+                    Some(ready) -> {
+                        let _ = mapRemove(doneMap, key);
+                        replayOneTestResult(ready, firstFail);
+                        nextReplay <- @nextReplay + 1
+                    },
+                    None -> flushing <- false,
                 }
-            },
+            }
         }
-    };
-    let _ = waitAll(tasks);
-    unpin(tasksPin);
-    chanClose(outCh);
+    );
     match @firstFail {
         Some(emsg) -> Err(emsg),
         None -> Ok(()),
@@ -3638,13 +3577,7 @@ def expandFlagEnvPrefix(p: String): String =
     else if (strStartsWith(p, "${SIDRA_HOME}/")) pathJoin(sidraHomeDir(), strSlice(p, 14, strLen(p)))
     else if (p == "${SIDRA_HOME}") sidraHomeDir()
     else {
-        let homeOpt = match getEnv("HOME") {
-            Some(h) if (strLen(h) > 0) -> Some(h),
-            _ -> match getEnv("USERPROFILE") {
-                Some(u) if (strLen(u) > 0) -> Some(u),
-                _ -> None,
-            },
-        };
+        let homeOpt = userHomeDir();
         match homeOpt {
             None -> p,
             Some(home) ->

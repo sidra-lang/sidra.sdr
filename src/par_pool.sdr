@@ -1,0 +1,203 @@
+// Shared bounded worker-pool executor and chunking primitives (`par_pool`).
+// Leaf module depending only on `std.*` and `sys.{env, gc}`.
+
+use std.control.forEach
+use std.option.{Option, Some, None}
+use std.result.Ok
+use std.list.{listLen, listRev}
+use std.conc.{Task, spawn, waitAll, numCpu, chanUnbounded, chanSend, chanRecv, chanClose}
+use std.str.parseInt
+use sys.env.getEnv
+use sys.gc.{pin, unpin}
+
+/// Partition `tasks` into contiguous order-preserving chunks of at most `chunkSz`.
+pub def splitChunks(tasks: List a, chunkSz: Int): List (List a) = {
+    let effSz = if (chunkSz < 1) 1 else chunkSz;
+    let chunksRev: Cell (List (List a)) = cell Nil;
+    let curRev: Cell (List a) = cell Nil;
+    let curLen = cell 0;
+    forEach(tasks, t -> {
+        curRev <- Cons(t, @curRev);
+        curLen <- @curLen + 1;
+        if (@curLen >= effSz) {
+            chunksRev <- Cons(listRev(@curRev), @chunksRev);
+            curRev <- Nil;
+            curLen <- 0
+        }
+    });
+    match @curRev {
+        Nil -> (),
+        xs -> chunksRev <- Cons(listRev(xs), @chunksRev),
+    };
+    listRev(@chunksRev)
+}
+
+/// Compute `(effWorkers, chunkSz)` for compiler batch passes over `nTasks` items.
+pub def computeChunkLayout(nTasks: Int, maxJobs: Int): (Int, Int) = {
+    let maxW = if (maxJobs > 8) 8 else maxJobs;
+    let byWork = (nTasks + 15) / 16;
+    let effWorkers = if (byWork < maxW) byWork else maxW;
+    let targetChunks = if (effWorkers < 1) 6 else effWorkers * 6;
+    let rawChunkSz = nTasks / targetChunks;
+    let chunkSz = if (rawChunkSz < 16) 16 else if (rawChunkSz > 64) 64 else rawChunkSz;
+    (effWorkers, chunkSz)
+}
+
+/// Resolve `SIDRA_JOBS` clamped to `1..=maxCap`; unset/invalid falls back to
+/// `clamp(numCpu(), emptyFallback, defaultMax)`.
+pub def resolveJobsClamped(maxCap: Int, defaultMax: Int, emptyFallback: Int): Int = {
+    let fallback = {
+        let c = numCpu();
+        if (c < 1) emptyFallback else if (c > defaultMax) defaultMax else c
+    };
+    match getEnv("SIDRA_JOBS") {
+        Some(raw) -> match parseInt(raw) {
+            Ok(n) if (n >= 1 && n <= maxCap) -> n,
+            _ -> fallback,
+        },
+        None -> fallback,
+    }
+}
+
+/// Execute `tasks` in order-preserving chunks of `chunkSz` on up to `workersCap` OS worker threads.
+/// Each worker calls `initWorker(workerId)` once inside its thread (so `env` need not be `Send`),
+/// applies `runOne(env, item)` to each item in every received chunk, and calls `onWorkerDone(workerId, env)`
+/// before exiting. Chunk outputs are delivered to `onResult` on the calling thread.
+pub def (Send a, Send b) => parMapChunksWithInit(
+    tasks: List a,
+    workersCap: Int,
+    chunkSz: Int,
+    initWorker: Int -> env,
+    runOne: (env, a) -> b,
+    onWorkerDone: (Int, env) -> Void,
+    onResult: b -> Void
+): Void = {
+    let chunks = splitChunks(tasks, chunkSz);
+    let nChunks = listLen(chunks);
+    if (nChunks == 0) ()
+    else {
+        let workers = if (workersCap > nChunks) nChunks else workersCap;
+        if (workers <= 1) {
+            let wEnv = initWorker(0);
+            forEach(chunks, ch -> forEach(ch, item -> onResult(runOne(wEnv, item))));
+            onWorkerDone(0, wEnv)
+        } else {
+            let reqCh = chanUnbounded();
+            let resCh = chanUnbounded();
+            forEach(chunks, ch -> { let _ = chanSend(reqCh, ch); () });
+            chanClose(reqCh);
+            let workerTasksRev: Cell (List (Task Void)) = cell Nil;
+            let pinsRev = cell Nil;
+            let wi = cell 0;
+            while (@wi < workers) {
+                let wId = @wi;
+                let t = spawn(() -> {
+                    let wEnv = initWorker(wId);
+                    let running = cell true;
+                    while (@running) {
+                        match chanRecv(reqCh) {
+                            None -> running <- false,
+                            Some(chunk) -> {
+                                let outRev: Cell (List b) = cell Nil;
+                                forEach(chunk, item -> outRev <- Cons(runOne(wEnv, item), @outRev));
+                                let _ = chanSend(resCh, listRev(@outRev));
+                                ()
+                            },
+                        }
+                    };
+                    onWorkerDone(wId, wEnv)
+                });
+                let tp = pin(t);
+                pinsRev <- Cons(tp, @pinsRev);
+                workerTasksRev <- Cons(t, @workerTasksRev);
+                wi <- @wi + 1
+            };
+            let doneChunks = cell 0;
+            while (@doneChunks < nChunks) {
+                match chanRecv(resCh) {
+                    Some(chunkRes) -> {
+                        forEach(chunkRes, onResult);
+                        doneChunks <- @doneChunks + 1
+                    },
+                    None -> doneChunks <- nChunks,
+                }
+            };
+            let _ = waitAll(listRev(@workerTasksRev));
+            forEach(@pinsRev, p -> unpin(p));
+            chanClose(resCh)
+        }
+    }
+}
+
+/// Execute `tasks` one item per queue slot on up to `workersCap` OS worker threads,
+/// invoking `onResult` on the calling thread as each item completes.
+pub def (Send a, Send b) => parMapItems(
+    tasks: List a,
+    workersCap: Int,
+    runOne: a -> b,
+    onResult: b -> Void
+): Void = {
+    let nTasks = listLen(tasks);
+    if (nTasks == 0) ()
+    else {
+        let workers = if (workersCap > nTasks) nTasks else workersCap;
+        if (workers <= 1) {
+            forEach(tasks, item -> onResult(runOne(item)))
+        } else {
+            let reqCh = chanUnbounded();
+            let resCh = chanUnbounded();
+            forEach(tasks, item -> { let _ = chanSend(reqCh, item); () });
+            chanClose(reqCh);
+            let workerTasksRev: Cell (List (Task Void)) = cell Nil;
+            let pinsRev = cell Nil;
+            let wi = cell 0;
+            while (@wi < workers) {
+                let t = spawn(() -> {
+                    let running = cell true;
+                    while (@running) {
+                        match chanRecv(reqCh) {
+                            None -> running <- false,
+                            Some(item) -> {
+                                let _ = chanSend(resCh, runOne(item));
+                                ()
+                            },
+                        }
+                    }
+                });
+                let tp = pin(t);
+                pinsRev <- Cons(tp, @pinsRev);
+                workerTasksRev <- Cons(t, @workerTasksRev);
+                wi <- @wi + 1
+            };
+            let doneCount = cell 0;
+            while (@doneCount < nTasks) {
+                match chanRecv(resCh) {
+                    Some(res) -> {
+                        onResult(res);
+                        doneCount <- @doneCount + 1
+                    },
+                    None -> doneCount <- nTasks,
+                }
+            };
+            let _ = waitAll(listRev(@workerTasksRev));
+            forEach(@pinsRev, p -> unpin(p));
+            chanClose(resCh)
+        }
+    }
+}
+
+/// Execute `tasks` in parallel on up to `workersCap` OS worker threads and store results
+/// into a `MutArray (Option b)` at each returned `(idx, val)` slot.
+pub def (Send a, Send b) => parMapIndexed(
+    nTasks: Int,
+    tasks: List a,
+    workersCap: Int,
+    runOne: a -> (Int, b)
+): MutArray (Option b) = {
+    let results: MutArray (Option b) = arrayNew(nTasks, None);
+    parMapItems(tasks, workersCap, runOne, pair -> {
+        let (idx, v) = pair;
+        arraySet(results, idx, Some(v))
+    });
+    results
+}

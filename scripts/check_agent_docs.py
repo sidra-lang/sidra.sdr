@@ -103,8 +103,23 @@ def check_prelude_ceiling(errors: list[str]) -> None:
             f"preludePrimSpecs() has {len(entries)} entries, exceeding ceiling {MAX_PRELUDE_PRIMS}; "
             "place new APIs in std.*/sys.* instead of growing the global prelude."
         )
-    dep_m = re.search(r"pub def deprecatedSymbolHint.*?^\s*else None", unify_src, flags=re.S | re.M)
-    dep_names = set(re.findall(r'rawName == "([^"]+)"', dep_m.group(0))) if dep_m else set()
+    tbl_m = re.search(r"def buildDeprecatedSymbolHints\(\):.*?\n\}", unify_src, flags=re.S)
+    if tbl_m:
+        tbl_text = tbl_m.group(0)
+        dep_names: set[str] = set()
+        # Block 1: forEach([("k", "repl"), ...], kv -> ...)
+        for bm in re.finditer(r"forEach\(\[(.*?)\n    \], kv -> \{\s*let \(k, r\) = kv;", tbl_text, flags=re.S):
+            dep_names.update(re.findall(r'\("([^"]+)",\s*"[^"]*"\)', bm.group(1)))
+        # Block 2: forEach([(["k1", "k2", ...], "hint"), ...], grp -> ...)
+        for bm in re.finditer(r"forEach\(\[(.*?)\n    \], grp -> \{", tbl_text, flags=re.S):
+            for grp in re.findall(r"\(\[([^\]]+)\],", bm.group(1)):
+                dep_names.update(re.findall(r'"([^"]+)"', grp))
+        # Block 3: forEach([("k", ("msg", "hint")), ...], kv -> ...)
+        for bm in re.finditer(r"forEach\(\[(.*?)\n    \], kv -> \{\s*let \(k, v\) = kv;", tbl_text, flags=re.S):
+            dep_names.update(re.findall(r'\("([^"]+)",\s*\(', bm.group(1)))
+    else:
+        dep_m = re.search(r"pub def deprecatedSymbolHint.*?^\s*else None", unify_src, flags=re.S | re.M)
+        dep_names = set(re.findall(r'rawName == "([^"]+)"', dep_m.group(0))) if dep_m else set()
     active = [
         nm for nm in entries
         if not nm.startswith("__") and not nm.startswith("$gs$") and nm not in dep_names
