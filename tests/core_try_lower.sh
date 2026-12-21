@@ -1256,6 +1256,194 @@ else
     echo "  [verify-z3] skipped (z3 not on PATH)"
 fi
 
+# 4e. Tier A unification invariants: freestanding zero-$EffRes/$EffSlot, non-tail defer LIFO & shadowing hygiene
+cat > "$TMP_DIR/t4e_freestanding_try_zero_effres.sdr" << 'EOF'
+pub def fsOptLoop(a: Option Int, b: Option Int, n: Int): Option Int = {
+    let acc = cell 0;
+    let i = cell 0;
+    while (@i < n) {
+        let v = if (@i == 0) a? else b?;
+        acc <- @acc + v;
+        i <- @i + 1
+    };
+    Some(@acc)
+}
+
+pub def fsResLoop(a: Result Int Int, b: Result Int Int, n: Int): Result Int Int = {
+    let acc = cell 0;
+    let i = cell 0;
+    while (@i < n) {
+        let v = if (@i == 0) a? else b?;
+        acc <- @acc + v;
+        i <- @i + 1
+    };
+    Ok(@acc)
+}
+EOF
+"$SIDRA_BIN" --freestanding --no-project --no-cache -e "$TMP_DIR/t4e_freestanding_try_zero_effres.sdr" -o "$TMP_DIR/t4e_fs.ll"
+"$PYTHON" - "$TMP_DIR/t4e_fs.ll" << 'PY'
+import sys
+ll = open(sys.argv[1]).read()
+assert "EffRes" not in ll, "Tier A freestanding '?' IR unexpectedly contains EffRes"
+assert "EffSlot" not in ll, "Tier A freestanding '?' IR unexpectedly contains EffSlot"
+assert "sdr_eff_" not in ll, "Tier A freestanding '?' IR unexpectedly calls sdr_eff_*"
+PY
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t4f_nontail_defer_shadow_hygiene.sdr" << 'EOF'
+use std.str.intToStr
+
+def nonTailDeferAndShadow(x: Option Int, y: Option Int): String = {
+    let log = cell "";
+    let r = (() -> {
+        let a = 10;
+        let v = {
+            defer { log <- @log + "A" };
+            let a = x?;
+            defer { log <- @log + "B" };
+            let b = y?;
+            a + b
+        };
+        log <- @log + "C";
+        Some(a + v)
+    })();
+    (match r { Some(n) -> intToStr(n), None -> "N" }) + ":" + @log
+}
+
+def loopNonTailDeferTry(xs: List (Option Int)): String = {
+    let log = cell "";
+    let r = (() -> {
+        let acc = cell 0;
+        for o in xs {
+            let v = {
+                defer { log <- @log + "D" };
+                let x = o?;
+                if (x == 0) continue;
+                if (x < 0) break;
+                x
+            };
+            acc <- @acc + v
+        };
+        Some(@acc)
+    })();
+    (match r { Some(n) -> intToStr(n), None -> "N" }) + ":" + @log
+}
+
+def main(): Void = {
+    let a = nonTailDeferAndShadow(Some(3), Some(4));
+    let b = nonTailDeferAndShadow(None, Some(4));
+    let c = nonTailDeferAndShadow(Some(3), None);
+    let d = loopNonTailDeferTry([Some(2), Some(0), Some(5), Some(-1), Some(9)]);
+    let e = loopNonTailDeferTry([Some(2), None, Some(5)]);
+    printLn(a + "|" + b + "|" + c + "|" + d + "|" + e)
+}
+EOF
+run_all_backends "t4f_nontail_defer_shadow_hygiene" "$TMP_DIR/t4f_nontail_defer_shadow_hygiene.sdr" "17:BAC|N:A|N:BA|7:DDDD|N:DD"
+
+# 4g. PR #320 R1 P1: ExStructUpdate strict left-to-right eval order (base before field `?` / `exit`,
+#     mutable Cell `..(@p)` aliasing, Option/Result/reify/boundary, explicit pre-bind & base-`?` controls)
+cat > "$TMP_DIR/t4g_struct_update_eval_order.sdr" << 'EOF'
+use std.show.show
+use std.str.intToStr
+
+data Rec { a: Int, b: Int }
+
+def mkBase(log: Cell String): Rec = { log <- @log + "B"; Rec { a: 1, b: 2 } }
+def mkFieldOpt(log: Cell String, x: Option Int): Option Int = { log <- @log + "F"; x }
+def mkFieldRes(log: Cell String, x: Result Int String): Result Int String = { log <- @log + "F"; x }
+
+def updOpt(log: Cell String, x: Option Int): Option Int = {
+    let r = Rec { ..mkBase(log), a: mkFieldOpt(log, x)? };
+    Some(r.a + r.b)
+}
+
+def updRes(log: Cell String, x: Result Int String): Result Int String = {
+    let r = Rec { ..mkBase(log), a: mkFieldRes(log, x)? };
+    Ok(r.a + r.b)
+}
+
+def updExplicit(log: Cell String, x: Option Int): Option Int = {
+    let old = mkBase(log);
+    let r = Rec { ..old, a: mkFieldOpt(log, x)? };
+    Some(r.a + r.b)
+}
+
+def updBaseTry(log: Cell String, x: Option Int): Option Int = {
+    let r = Rec { ..Some(mkBase(log))?, a: mkFieldOpt(log, x)? };
+    Some(r.a + r.b)
+}
+
+def updCellAlias(x: Option Int): Option Int = {
+    let p = cell (Rec { a: 1, b: 2 });
+    let mutField = (v: Option Int) -> { p <- Rec { a: 9, b: 99 }; v };
+    let r = Rec { ..(@p), a: mutField(x)? };
+    Some(r.b)
+}
+
+def updBoundary(log: Cell String, doExit: Bool): Int = boundary done {
+    let r = Rec { ..mkBase(log), a: if (doExit) { log <- @log + "F"; exit done 99 } else { log <- @log + "F"; 3 } };
+    r.a + r.b
+}
+
+def updReify(log: Cell String, x: Result Int String): Result Int String = reify {
+    let r = Rec { ..mkBase(log), a: mkFieldRes(log, x)? };
+    r.a + r.b
+}
+
+def main(): Void = {
+    let l1 = cell "";
+    let o1 = updOpt(l1, Some(3));
+    l1 <- @l1 + "|";
+    let o2 = updOpt(l1, None);
+
+    let l2 = cell "";
+    let r1 = updRes(l2, Ok(3));
+    l2 <- @l2 + "|";
+    let r2 = updRes(l2, Err("bad"));
+
+    let l3 = cell "";
+    let _ = updExplicit(l3, Some(3));
+    l3 <- @l3 + "|";
+    let _ = updExplicit(l3, None);
+
+    let l4 = cell "";
+    let _ = updBaseTry(l4, Some(3));
+    l4 <- @l4 + "|";
+    let _ = updBaseTry(l4, None);
+
+    let ca = updCellAlias(Some(3));
+    let cb = updCellAlias(None);
+
+    let l5 = cell "";
+    let b1 = updBoundary(l5, false);
+    l5 <- @l5 + "|";
+    let b2 = updBoundary(l5, true);
+
+    let l6 = cell "";
+    let f1 = updReify(l6, Ok(3));
+    l6 <- @l6 + "|";
+    let f2 = updReify(l6, Err("e"));
+
+    printLn(
+        @l1 + ":" + show(o1) + "," + show(o2)
+        + "/" + @l2 + ":" + show(r1) + "," + show(r2)
+        + "/" + @l3
+        + "/" + @l4
+        + "/" + show(ca) + "," + show(cb)
+        + "/" + @l5 + ":" + intToStr(b1) + "," + intToStr(b2)
+        + "/" + @l6 + ":" + show(f1) + "," + show(f2)
+    )
+}
+EOF
+T4G_EXP="BF|BF:Some(5),None/BF|BF:Ok(5),Err(bad)/BF|BF/BF|BF/Some(2),None/BF|BF:5,99/BF|BF:Ok(5),Err(e)"
+run_all_backends "t4g_struct_update_eval_order" "$TMP_DIR/t4g_struct_update_eval_order.sdr" "$T4G_EXP"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --no-project --target js -O0 "$TMP_DIR/t4g_struct_update_eval_order.sdr" -o "$TMP_DIR/t4g_js_o0.mjs"
+    assert_eq "t4g_struct_update_eval_order_js_o0" "$T4G_EXP" "$(node "$TMP_DIR/t4g_js_o0.mjs")"
+    "$SIDRA_BIN" --no-project --target wasm-gc -O0 "$TMP_DIR/t4g_struct_update_eval_order.sdr" -o "$TMP_DIR/t4g_wgc_o0.wasm"
+    assert_eq "t4g_struct_update_eval_order_wgc_o0" "$T4G_EXP" "$(node "$TMP_DIR/t4g_wgc_o0.mjs")"
+fi
+
 echo "--- [core_try_lower] 5. Concurrency (JOBS=1 vs JOBS=4) & .sdri cache consistency ---"
 
 PROJ_DIR="$TMP_DIR/proj_sdri"
