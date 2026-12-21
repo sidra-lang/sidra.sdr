@@ -78,6 +78,7 @@ function runSearch() {
 
 function openSearch() {
   if (!searchModal || !searchInput) return;
+  closeDrawer();
   searchModal.hidden = false;
   document.body.style.overflow = "hidden";
   searchInput.focus();
@@ -199,6 +200,7 @@ function closeDrawer() {
   sidebar.classList.remove("is-open");
   if (scrim) scrim.hidden = true;
   if (menuBtn) menuBtn.setAttribute("aria-expanded", "false");
+  if (!searchModal || searchModal.hidden) document.body.style.overflow = "";
 }
 function toggleDrawer() {
   if (!sidebar) return;
@@ -206,6 +208,12 @@ function toggleDrawer() {
   sidebar.classList.toggle("is-open", open);
   if (scrim) scrim.hidden = !open;
   if (menuBtn) menuBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  document.body.style.overflow = open ? "hidden" : (!searchModal || searchModal.hidden ? "" : "hidden");
 }
 if (menuBtn) menuBtn.addEventListener("click", toggleDrawer);
 if (scrim) scrim.addEventListener("click", closeDrawer);
+window.addEventListener("resize", () => {
+  if (window.innerWidth > 860 && sidebar && sidebar.classList.contains("is-open")) {
+    closeDrawer();
+  }
+});
