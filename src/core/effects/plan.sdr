@@ -17,10 +17,11 @@ use std.list.{listRev, listAppend, listLen, listMap, listFilter}
 use std.control.{forEach, any, all}
 use std.vec.{Vec, vecNew, vecPush, vecGet, vecSet, vecLen, vecToList}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys, mapLen}
-use std.str.{intToStr, strStartsWith}
+use std.str.{intToStr, strStartsWith, strJoin}
+use std.conc.{MVar, mvarNew, mvarTake, mvarPut, mvarRead}
 use ast.{
     Type, TyVoid, TyCon, TyArr, TyTuple, TyComp,
-    tyEffEmpty, isEffEmptyType, composeTypes,
+    tyEffEmpty, isEffEmptyType, composeTypes, prettyType,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     schemeBody, sortUniqueStrings, typesEqual, forEachZip, assocLookup,
     VarDecl, Pattern, PatVar, PatTuple, PatCtor, PatStruct,
@@ -41,7 +42,7 @@ use core.ir.{
 }
 use core.effects.ev.{
     typeMentionsResumeInAdtReg, typeMentionsCpsResumeInAdtReg, resumeArKey,
-    effAtomKey, rewriteEffAtomWithEffMap, rewriteEffRowWithEffMap,
+    stripEffLayerSuffix, effAtomKey, rewriteEffAtomWithEffMap, rewriteEffRowWithEffMap,
     rewriteTypeWithEffMap, rewriteSchemeWithEffMap
 }
 
@@ -66,6 +67,68 @@ def qualifyEffId(effId: String, layer: Int): String =
 
 def mkEffAtomType(effId: String, targs: List Type): Type =
     composeTypes(Cons(TyCon(effId), targs))
+
+pub data EffInstanceReport {
+    EffInstanceReport {
+        eirEffId: String,
+        eirTargs: List String,
+        eirQualEffId: String,
+        eirTier: String,
+    },
+}
+
+pub data EffPromotedHandlerReport {
+    EffPromotedHandlerReport {
+        ephrFn: String,
+        ephrEffId: String,
+        ephrTargs: List String,
+        ephrLocalTier: String,
+        ephrFinalTier: String,
+        ephrReason: String,
+    },
+}
+
+pub data EffPlanReport {
+    EffPlanReport {
+        eprInstances: List EffInstanceReport,
+        eprPromoted: List EffPromotedHandlerReport,
+        eprBudgetFallback: Bool,
+        eprSpecLimit: Int,
+    },
+}
+
+def gEffReportEnabled: MVar Bool = mvarNew(false)
+def gLastEffPlanReport: MVar (Option EffPlanReport) = mvarNew(None)
+
+pub def effReportSetEnabled(enabled: Bool): Void = {
+    let _ = mvarTake(gEffReportEnabled);
+    mvarPut(gEffReportEnabled, enabled)
+}
+
+pub def effReportIsEnabled(): Bool = mvarRead(gEffReportEnabled)
+
+pub def emptyEffPlanReport(): EffPlanReport = EffPlanReport {
+    eprInstances: Nil,
+    eprPromoted: Nil,
+    eprBudgetFallback: false,
+    eprSpecLimit: effSpecMaxCount(),
+}
+
+pub def effReportSet(rep: EffPlanReport): Void = {
+    let _ = mvarTake(gLastEffPlanReport);
+    mvarPut(gLastEffPlanReport, Some(rep))
+}
+
+pub def effReportReset(): Void = {
+    let _ = mvarTake(gLastEffPlanReport);
+    mvarPut(gLastEffPlanReport, None)
+}
+
+pub def effReportTake(): Option EffPlanReport = {
+    let rep = mvarTake(gLastEffPlanReport);
+    mvarPut(gLastEffPlanReport, None);
+    rep
+}
 
 pub data EffPlanOut {
     EffPlanOut {
@@ -579,12 +642,12 @@ def collectHandleL3ExtraDepKeys(vd: VarDecl, scrutOpt: Option TaggedTerm, evMks:
     sortUniqueStrings(vecToList(mapKeys(extra)))
 }
 
-def scanHandlerSitesInTerm(
+def visitHandlerSitesInTerm(
     tm: TaggedTerm,
     useCps: Bool,
     adtReg: Map String AdtInfo,
     abortClsSet: Map String Bool,
-    sitesRev: Cell (List HandlerEvSite)
+    onSite: (TaggedTerm, HandlerEvSite) -> Void
 ): Void = {
     match tm.tnode {
         TmApplyDir(vd, args) if (vd.vname == "$eff$handle" || vd.vname == "$eff$handle_l2_run" || vd.vname == "$eff$handle_l3") -> {
@@ -596,119 +659,79 @@ def scanHandlerSitesInTerm(
                 if (vd.vname == "$eff$handle_l3") collectHandleL3ExtraDepKeys(vd, scrutOpt, evMks)
                 else Nil;
             forEach(evMks, (evMk: TaggedTerm) ->
-                forEach(extractEvMkSiteInfo(evMk, useCps, adtReg, abortClsSet, l3Extra), s ->
-                    sitesRev <- Cons(s, @sitesRev)
-                )
+                forEach(extractEvMkSiteInfo(evMk, useCps, adtReg, abortClsSet, l3Extra), s -> onSite(evMk, s))
             )
         },
         _ -> (),
     };
-    eachChild(tm, c -> scanHandlerSitesInTerm(c, useCps, adtReg, abortClsSet, sitesRev))
+    eachChild(tm, c -> visitHandlerSitesInTerm(c, useCps, adtReg, abortClsSet, onSite))
+}
+
+def scanHandlerSitesInTerm(
+    tm: TaggedTerm,
+    useCps: Bool,
+    adtReg: Map String AdtInfo,
+    abortClsSet: Map String Bool,
+    sitesRev: Cell (List HandlerEvSite)
+): Void =
+    visitHandlerSitesInTerm(tm, useCps, adtReg, abortClsSet, (_, s) -> sitesRev <- Cons(s, @sitesRev))
+
+def visitEffAtomsInType(ty: Type, effReg: Map String EffectInfo, onAtom: (String, List Type) -> Void): Void = {
+    let rec = (t: Type) -> visitEffAtomsInType(t, effReg, onAtom);
+    let visitRow = (eff: Type) -> if (!isEffEmptyType(eff)) {
+        let (entries, _) = unrollEffRowCore(eff);
+        forEach(entries, entry -> {
+            let (eid, targs) = entry;
+            if (mapContains(effReg, eid)) onAtom(eid, targs);
+            forEach(targs, rec)
+        })
+    };
+    match ty {
+        TyComp(TyComp(TyCon("$EffCons"), _), _) -> visitRow(ty),
+        TyArr(_, eff, ps, r) -> { visitRow(eff); forEach(ps, rec); rec(r) },
+        TyComp(TyComp(TyComp(TyCon("Resume"), a), r), eff) -> { rec(a); rec(r); visitRow(eff) },
+        TyTuple(es) -> forEach(es, rec),
+        _ -> match typeHeadName(ty) {
+            Some(eid) if (mapContains(effReg, eid)) -> {
+                let targs = extractTypeArgs(ty);
+                onAtom(eid, targs);
+                forEach(targs, rec)
+            },
+            _ -> match ty { TyComp(b, a) -> { rec(b); rec(a) }, _ -> () },
+        },
+    }
+}
+
+def visitEffAtomsInTerm(tm: TaggedTerm, effReg: Map String EffectInfo, onAtom: (String, List Type) -> Void): Void = {
+    let recTy = (t: Type) -> visitEffAtomsInType(t, effReg, onAtom);
+    recTy(schemeBody(tm.tscm));
+    match tm.tnode {
+        TmApplyDir(vd, _) -> recTy(schemeBody(vd.vscm)),
+        TmLet(vd, _, _) -> recTy(schemeBody(vd.vscm)),
+        TmMakeCls(vd, _, _) -> recTy(schemeBody(vd.vscm)),
+        TmMakeData(_, _, _, ftys, targs) -> { forEach(ftys, recTy); forEach(targs, recTy) },
+        _ -> (),
+    };
+    eachChild(tm, c -> visitEffAtomsInTerm(c, effReg, onAtom))
 }
 
 def collectAllAtomKeysInType(
-    ty: Type,
-    effReg: Map String EffectInfo,
-    atomToEffId: Map String String,
-    atomToTargs: Map String (List Type)
-): Void = match ty {
-    TyComp(TyComp(TyCon(c), _), _) if (c == "$EffCons") ->
-        if (!isEffEmptyType(ty)) {
-            let (entries, _) = unrollEffRowCore(ty);
-            forEach(entries, entry -> {
-                let (eid, targs) = entry;
-                if (mapContains(effReg, eid)) {
-                    let k = effAtomKey(eid, targs);
-                    mapInsert(atomToEffId, k, eid);
-                    mapInsert(atomToTargs, k, targs)
-                };
-                forEach(targs, ta -> collectAllAtomKeysInType(ta, effReg, atomToEffId, atomToTargs))
-            })
-        },
-    TyArr(_, eff, ps, r) -> {
-        if (!isEffEmptyType(eff)) {
-            let (entries, _) = unrollEffRowCore(eff);
-            forEach(entries, entry -> {
-                let (eid, targs) = entry;
-                if (mapContains(effReg, eid)) {
-                    let k = effAtomKey(eid, targs);
-                    mapInsert(atomToEffId, k, eid);
-                    mapInsert(atomToTargs, k, targs)
-                };
-                forEach(targs, ta -> collectAllAtomKeysInType(ta, effReg, atomToEffId, atomToTargs))
-            })
-        };
-        forEach(ps, p -> collectAllAtomKeysInType(p, effReg, atomToEffId, atomToTargs));
-        collectAllAtomKeysInType(r, effReg, atomToEffId, atomToTargs)
-    },
-    TyComp(TyComp(TyComp(TyCon("Resume"), a), r), eff) -> {
-        collectAllAtomKeysInType(a, effReg, atomToEffId, atomToTargs);
-        collectAllAtomKeysInType(r, effReg, atomToEffId, atomToTargs);
-        if (!isEffEmptyType(eff)) {
-            let (entries, _) = unrollEffRowCore(eff);
-            forEach(entries, entry -> {
-                let (eid, targs) = entry;
-                if (mapContains(effReg, eid)) {
-                    let k = effAtomKey(eid, targs);
-                    mapInsert(atomToEffId, k, eid);
-                    mapInsert(atomToTargs, k, targs)
-                };
-                forEach(targs, ta -> collectAllAtomKeysInType(ta, effReg, atomToEffId, atomToTargs))
-            })
-        }
-    },
-    TyTuple(es) -> forEach(es, e -> collectAllAtomKeysInType(e, effReg, atomToEffId, atomToTargs)),
-    _ -> match typeHeadName(ty) {
-        Some(eid) if (mapContains(effReg, eid)) -> {
-            let targs = extractTypeArgs(ty);
-            let k = effAtomKey(eid, targs);
-            mapInsert(atomToEffId, k, eid);
-            mapInsert(atomToTargs, k, targs);
-            forEach(targs, ta -> collectAllAtomKeysInType(ta, effReg, atomToEffId, atomToTargs))
-        },
-        _ -> match ty {
-            TyComp(b, a) -> {
-                collectAllAtomKeysInType(b, effReg, atomToEffId, atomToTargs);
-                collectAllAtomKeysInType(a, effReg, atomToEffId, atomToTargs)
-            },
-            _ -> (),
-        },
-    },
-}
+    ty: Type, effReg: Map String EffectInfo, atomToEffId: Map String String, atomToTargs: Map String (List Type)
+): Void =
+    visitEffAtomsInType(ty, effReg, (eid, targs) -> {
+        let k = effAtomKey(eid, targs);
+        mapInsert(atomToEffId, k, eid);
+        mapInsert(atomToTargs, k, targs)
+    })
 
 def collectAllAtomKeysInTerm(
-    tm: TaggedTerm,
-    effReg: Map String EffectInfo,
-    atomToEffId: Map String String,
-    atomToTargs: Map String (List Type)
-): Void = {
-    collectAllAtomKeysInType(schemeBody(tm.tscm), effReg, atomToEffId, atomToTargs);
-    match tm.tnode {
-        TmApplyDir(vd, _) -> {
-            collectAllAtomKeysInType(schemeBody(vd.vscm), effReg, atomToEffId, atomToTargs);
-            if (strStartsWith(vd.vname, "$eff$mk$") || strStartsWith(vd.vname, "$eff$mk_l2$") || strStartsWith(vd.vname, "$eff$mk_l3$")) {
-                let effAtom = schemeBody(tm.tscm);
-                match typeHeadName(effAtom) {
-                    Some(eid) if (mapContains(effReg, eid)) -> {
-                        let targs = extractTypeArgs(effAtom);
-                        let k = effAtomKey(eid, targs);
-                        mapInsert(atomToEffId, k, eid);
-                        mapInsert(atomToTargs, k, targs)
-                    },
-                    _ -> (),
-                }
-            }
-        },
-        TmLet(vd, _, _) -> collectAllAtomKeysInType(schemeBody(vd.vscm), effReg, atomToEffId, atomToTargs),
-        TmMakeCls(vd, _, _) -> collectAllAtomKeysInType(schemeBody(vd.vscm), effReg, atomToEffId, atomToTargs),
-        TmMakeData(_, _, _, ftys, targs) -> {
-            forEach(ftys, t -> collectAllAtomKeysInType(t, effReg, atomToEffId, atomToTargs));
-            forEach(targs, t -> collectAllAtomKeysInType(t, effReg, atomToEffId, atomToTargs))
-        },
-        _ -> (),
-    };
-    eachChild(tm, c -> collectAllAtomKeysInTerm(c, effReg, atomToEffId, atomToTargs))
-}
+    tm: TaggedTerm, effReg: Map String EffectInfo, atomToEffId: Map String String, atomToTargs: Map String (List Type)
+): Void =
+    visitEffAtomsInTerm(tm, effReg, (eid, targs) -> {
+        let k = effAtomKey(eid, targs);
+        mapInsert(atomToEffId, k, eid);
+        mapInsert(atomToTargs, k, targs)
+    })
 
 def collectMatchingAtomKeysInType(
     ty: Type,
@@ -2328,6 +2351,92 @@ def buildFinalEffectMaps(
     (opLookup, abortEffs, l3Effs, cpsEffs, cpsResumeKeys)
 }
 
+def layerToReportTier(layer: Int): String =
+    if (layer == effLayerL3Cps()) "L3-CPS"
+    else if (layer == effLayerL3()) "L3-Fiber"
+    else if (layer == effLayerL2()) "L2"
+    else "L1"
+
+def finalLayerForEffId(qEffId: String, abortEffs: Map String Bool, l3Effs: Map String Bool, cpsEffs: Map String Bool): Int =
+    if (mapContains(cpsEffs, qEffId)) effLayerL3Cps()
+    else if (mapContains(l3Effs, qEffId)) effLayerL3()
+    else if (mapContains(abortEffs, qEffId)) effLayerL2()
+    else effLayerL1()
+
+def buildEffPlanReport(
+    effReg: Map String EffectInfo,
+    fns: Map String FunDef,
+    fnNames: List String,
+    globals: List GlobalValDef,
+    adtReg: Map String AdtInfo,
+    abortCls: Map String Bool,
+    abortEffs: Map String Bool,
+    l3Effs: Map String Bool,
+    cpsEffs: Map String Bool,
+    adtPinnedEffIds: Map String Bool,
+    useCps: Bool,
+    budgetFallback: Bool
+): EffPlanReport = {
+    let instMap: Map String EffInstanceReport = mapNew();
+    let promMap: Map String EffPromotedHandlerReport = mapNew();
+    let onAtom = (qEid: String, targs: List Type) -> {
+        let baseEid = stripEffLayerSuffix(qEid);
+        let tStrs = listMap(targs, prettyType);
+        let tier = layerToReportTier(finalLayerForEffId(qEid, abortEffs, l3Effs, cpsEffs));
+        let key = baseEid + "|" + strJoin(tStrs, ",") + "|" + tier + "|" + qEid;
+        if (!mapContains(instMap, key)) {
+            mapInsert(instMap, key, EffInstanceReport { eirEffId: baseEid, eirTargs: tStrs, eirQualEffId: qEid, eirTier: tier })
+        }
+    };
+    let onSiteFor = (fnName: String) -> (evMk: TaggedTerm, s: HandlerEvSite) -> {
+        let baseEid = stripEffLayerSuffix(s.hesEffId);
+        let effBaseLayer = match mapGet(effReg, s.hesEffId) {
+            Some(ei) -> if (any(ei.eiOps, (op: EffectOpInfo) -> typesEqual(op.eoiRetTy, TyCon("Never")))) effLayerL2() else effLayerL1(),
+            None -> effLayerL1(),
+        };
+        let localLayer = layerMax(effBaseLayer, s.hesBaseLayer);
+        let finalLayer = finalLayerForEffId(s.hesEffId, abortEffs, l3Effs, cpsEffs);
+        if (finalLayer > localLayer) {
+            let tStrs = listMap(extractTypeArgs(schemeBody(evMk.tscm)), prettyType);
+            let localStr = layerToReportTier(localLayer);
+            let finalStr = layerToReportTier(finalLayer);
+            let reason =
+                if (budgetFallback) "effSpecMaxCount (" + intToStr(effSpecMaxCount()) + ") budget fallback"
+                else if (useCps && localLayer == effLayerL3() && finalLayer == effLayerL3Cps()) "backend uses Selective CPS for L3 effects"
+                else if (localLayer == effLayerL3() && finalLayer == effLayerL3Cps()) "promoted from L3-Fiber to L3-CPS by enclosing or inner CPS context"
+                else if (mapContains(adtPinnedEffIds, baseEid)) "unified across ADT-referenced effect family"
+                else if (match s.hesOuterDepKeys { Nil -> false, _ -> true }) "promoted by outer effect dependency in handler context"
+                else "promoted by handler or call-graph context";
+            let key = fnName + "|" + baseEid + "|" + strJoin(tStrs, ",") + "|" + localStr + "|" + finalStr + "|" + reason;
+            if (!mapContains(promMap, key)) {
+                mapInsert(promMap, key, EffPromotedHandlerReport {
+                    ephrFn: fnName, ephrEffId: baseEid, ephrTargs: tStrs,
+                    ephrLocalTier: localStr, ephrFinalTier: finalStr, ephrReason: reason,
+                })
+            }
+        }
+    };
+    forEach(sortUniqueStrings(fnNames), fnm ->
+        forEach(mapGet(fns, fnm), (fd: FunDef) -> {
+            visitEffAtomsInType(schemeBody(fd.fnScm), effReg, onAtom);
+            forEach(fd.fnParams, (p: VarDecl) -> visitEffAtomsInType(schemeBody(p.vscm), effReg, onAtom));
+            forEach(fd.fnFvs, (fv: VarDecl) -> visitEffAtomsInType(schemeBody(fv.vscm), effReg, onAtom));
+            visitEffAtomsInTerm(fd.fnBody, effReg, onAtom);
+            visitHandlerSitesInTerm(fd.fnBody, false, adtReg, abortCls, onSiteFor(fnm))
+        })
+    );
+    forEach(globals, (g: GlobalValDef) -> {
+        visitEffAtomsInType(g.gvTy, effReg, onAtom);
+        visitEffAtomsInTerm(g.gvInit, effReg, onAtom);
+        visitHandlerSitesInTerm(g.gvInit, false, adtReg, abortCls, onSiteFor("$global"))
+    });
+    let instsRev: Cell (List EffInstanceReport) = cell Nil;
+    forEach(sortUniqueStrings(vecToList(mapKeys(instMap))), k -> forEach(mapGet(instMap, k), r -> instsRev <- Cons(r, @instsRev)));
+    let promsRev: Cell (List EffPromotedHandlerReport) = cell Nil;
+    forEach(sortUniqueStrings(vecToList(mapKeys(promMap))), k -> forEach(mapGet(promMap, k), r -> promsRev <- Cons(r, @promsRev)));
+    EffPlanReport { eprInstances: listRev(@instsRev), eprPromoted: listRev(@promsRev), eprBudgetFallback: budgetFallback, eprSpecLimit: effSpecMaxCount() }
+}
+
 // ============================================================================
 // Public Entrypoint: `planAndSpecializeEffects`
 // ============================================================================
@@ -2563,16 +2672,36 @@ pub def planAndSpecializeEffects(
         if (mn < mx && !mapContains(adtPinnedEffIds, eid)) mapInsert(splitEffIds, eid, true)
     });
 
-    if (mapLen(splitEffIds) == 0) {
-        // Fast path: every `effId` has a single uniform layer across the whole program.
-        let (opLookup, abortEffs, l3Effs, cpsEffs, cpsResumeKeys) = buildFinalEffectMaps(effReg, fns1, fnNames0, globals1, ctx.kAdtReg, abortCls1, useCps);
+    let finishPlanOut = (
+        outFns: Map String FunDef,
+        outNames: List String,
+        outGlobals: List GlobalValDef,
+        outEffReg: Map String EffectInfo,
+        outMonoMap: Map String String,
+        outAbortCls: Map String Bool,
+        outAbortSlots: Map String Bool,
+        budgetFb: Bool
+    ) -> {
+        let (opLookup, abortEffs, l3Effs, cpsEffs, cpsResumeKeys) =
+            buildFinalEffectMaps(outEffReg, outFns, outNames, outGlobals, ctx.kAdtReg, outAbortCls, useCps);
+        if (effReportIsEnabled()) {
+            effReportSet(buildEffPlanReport(
+                outEffReg, outFns, outNames, outGlobals, ctx.kAdtReg, outAbortCls,
+                abortEffs, l3Effs, cpsEffs, adtPinnedEffIds, useCps, budgetFb
+            ))
+        };
         EffPlanOut {
-            epoFns: fns1, epoFnNames: fnNames0, epoGlobals: globals1,
-            epoEffectReg: effReg, epoMonoKeyToEffId: mapNew(), epoOpLookup: opLookup,
+            epoFns: outFns, epoFnNames: outNames, epoGlobals: outGlobals,
+            epoEffectReg: outEffReg, epoMonoKeyToEffId: outMonoMap, epoOpLookup: opLookup,
             epoAbortEffs: abortEffs, epoL3Effs: l3Effs,
             epoCpsEffs: cpsEffs, epoCpsResumeKeys: cpsResumeKeys,
-            epoAbortClsSet: abortCls1, epoAbortSlots: abortSlots1,
+            epoAbortClsSet: outAbortCls, epoAbortSlots: outAbortSlots,
         }
+    };
+
+    if (mapLen(splitEffIds) == 0) {
+        // Fast path: every `effId` has a single uniform layer across the whole program.
+        finishPlanOut(fns1, fnNames0, globals1, effReg, mapNew(), abortCls1, abortSlots1, false)
     } else {
         // Identify pinned atoms (appearing in globals or cross-effect signatures)
         let crossEffIds: Map String Bool = mapNew();
@@ -2628,14 +2757,7 @@ pub def planAndSpecializeEffects(
                 gvTy: rewriteTypeWithEffMap(g.gvTy, effReg, monoKeyToEffId),
                 gvInit: rewriteTermMono(g.gvInit, effReg, monoKeyToEffId, origOpInfo),
             });
-            let (opLookup, abortEffs, l3Effs, cpsEffs, cpsResumeKeys) = buildFinalEffectMaps(effReg, fns2, fnNames0, globals2, ctx.kAdtReg, abortCls1, useCps);
-            EffPlanOut {
-                epoFns: fns2, epoFnNames: fnNames0, epoGlobals: globals2,
-                epoEffectReg: effReg, epoMonoKeyToEffId: monoKeyToEffId, epoOpLookup: opLookup,
-                epoAbortEffs: abortEffs, epoL3Effs: l3Effs,
-                epoCpsEffs: cpsEffs, epoCpsResumeKeys: cpsResumeKeys,
-                epoAbortClsSet: abortCls1, epoAbortSlots: abortSlots1,
-            }
+            finishPlanOut(fns2, fnNames0, globals2, effReg, monoKeyToEffId, abortCls1, abortSlots1, false)
         } else {
             // Full demand-driven specialization for multi-layer effect atoms
             let externNames: Map String Bool = mapNew();
@@ -2786,25 +2908,11 @@ pub def planAndSpecializeEffects(
                     gvTy: rewriteTypeWithEffMap(g.gvTy, effReg, fallbackMap),
                     gvInit: rewriteTermMono(g.gvInit, effReg, fallbackMap, origOpInfo),
                 });
-                let (opLookup, abortEffs, l3Effs, cpsEffs, cpsResumeKeys) = buildFinalEffectMaps(effReg, fnsFb, fnNames0, globalsFb, ctx.kAdtReg, abortCls1, useCps);
-                EffPlanOut {
-                    epoFns: fnsFb, epoFnNames: fnNames0, epoGlobals: globalsFb,
-                    epoEffectReg: effReg, epoMonoKeyToEffId: fallbackMap, epoOpLookup: opLookup,
-                    epoAbortEffs: abortEffs, epoL3Effs: l3Effs,
-                    epoCpsEffs: cpsEffs, epoCpsResumeKeys: cpsResumeKeys,
-                    epoAbortClsSet: abortCls1, epoAbortSlots: abortSlots1,
-                }
+                finishPlanOut(fnsFb, fnNames0, globalsFb, effReg, fallbackMap, abortCls1, abortSlots1, true)
             } else {
                 let outNames = sortUniqueStrings(@sw.swOutNamesRev);
                 let (abortCls2, abortSlots2) = computeAbortClsAndSlots(sw.swOutFns, outNames, newGlobals);
-                let (opLookup, abortEffs, l3Effs, cpsEffs, cpsResumeKeys) = buildFinalEffectMaps(sw.swEffReg, sw.swOutFns, outNames, newGlobals, ctx.kAdtReg, abortCls2, useCps);
-                EffPlanOut {
-                    epoFns: sw.swOutFns, epoFnNames: outNames, epoGlobals: newGlobals,
-                    epoEffectReg: sw.swEffReg, epoMonoKeyToEffId: monoKeyToEffId, epoOpLookup: opLookup,
-                    epoAbortEffs: abortEffs, epoL3Effs: l3Effs,
-                    epoCpsEffs: cpsEffs, epoCpsResumeKeys: cpsResumeKeys,
-                    epoAbortClsSet: abortCls2, epoAbortSlots: abortSlots2,
-                }
+                finishPlanOut(sw.swOutFns, outNames, newGlobals, sw.swEffReg, monoKeyToEffId, abortCls2, abortSlots2, false)
             }
         }
     }

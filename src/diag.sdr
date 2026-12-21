@@ -7,7 +7,8 @@
 //     hint: ...
 
 use std.option.{Option, Some, None}
-use std.list.{listRev, listLen}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev, listLen, listAppend}
 use std.vec.{Vec, vecNew, vecWithCap, vecPush, vecLen, vecGetOr}
 use std.bytes.{Bytes, bytesNew, bytesWithCap, bytesPushStr, bytesPushByte, bytesToString}
 use std.str.{intToStr, strStartsWith, strJoin}
@@ -162,6 +163,139 @@ def gDiagLastErrorEntries: MVar (List (String, Option DiagRecord)) = mvarNew(Nil
 def gDiagFormattedRecs: MVar (List (String, DiagRecord)) = mvarNew(Nil)
 def gDiagParallelActive: AtomicInt = atomicNew(0)
 
+// ============================================================================
+// Reusable Lint Configuration & Enforcement (`-W` / `-Wno-` / `-D` / `[lints]`)
+// ============================================================================
+
+pub data LintLevel { LintAllow, LintWarn, LintDeny }
+
+instance Eq LintLevel
+
+data LintState { lsLevels: List (String, LintLevel), lsCliOverrides: List (String, LintLevel) }
+data DeniedState { dnErrorsRev: List String, dnSpecMarks: List Int, dnSpecBufRev: List String, dnSpecBufLen: Int }
+
+def defaultLintLevels(): List (String, LintLevel) = [
+    ("deprecated", LintWarn),
+    ("style", LintWarn),
+    ("unused-result", LintWarn),
+    ("effect-accidental-l3", LintWarn),
+    ("effect-l3", LintAllow),
+]
+
+def emptyDeniedState(): DeniedState = DeniedState { dnErrorsRev: Nil, dnSpecMarks: Nil, dnSpecBufRev: Nil, dnSpecBufLen: 0 }
+
+def gDiagLints: MVar LintState = mvarNew(LintState { lsLevels: defaultLintLevels(), lsCliOverrides: Nil })
+def gDiagDenied: MVar DeniedState = mvarNew(emptyDeniedState())
+
+pub def diagLintKnown(name: String): Bool =
+    name == "deprecated" || name == "style" || name == "unused-result"
+    || name == "effect-accidental-l3" || name == "effect-l3" || name == "all"
+
+pub def diagValidLintsStr(): String =
+    "deprecated, style, unused-result, effect-accidental-l3, effect-l3, all"
+
+pub def diagParseLintLevel(raw: String): Option LintLevel =
+    if (raw == "allow") Some(LintAllow) else if (raw == "warn") Some(LintWarn) else if (raw == "deny") Some(LintDeny) else None
+
+def setLintInList(xs: List (String, LintLevel), name: String, lvl: LintLevel): List (String, LintLevel) = match xs {
+    Nil -> Nil,
+    Cons((k, v), tl) -> Cons((k, if (name == "all" || k == name) lvl else v), setLintInList(tl, name, lvl)),
+}
+
+def applyLintOverridesList(base: List (String, LintLevel), items: List (String, LintLevel)): Result (List (String, LintLevel)) String =
+    match items {
+        Nil -> Ok(base),
+        Cons((nm, lvl), tl) ->
+            if (!diagLintKnown(nm)) Err("unknown lint '" + nm + "' (valid lints: " + diagValidLintsStr() + ")")
+            else applyLintOverridesList(setLintInList(base, nm, lvl), tl),
+    }
+
+def lookupLintInList(xs: List (String, LintLevel), name: String): LintLevel = match xs {
+    Nil -> LintWarn,
+    Cons((k, v), tl) -> if (k == name) v else lookupLintInList(tl, name),
+}
+
+pub def diagLintLevel(name: String): LintLevel = lookupLintInList((mvarRead(gDiagLints)).lsLevels, name)
+
+pub def diagSetCliLints(overrides: List (String, LintLevel)): Result Void String = {
+    let lvls = applyLintOverridesList(defaultLintLevels(), overrides)?;
+    let _ = mvarTake(gDiagLints);
+    mvarPut(gDiagLints, LintState { lsLevels: lvls, lsCliOverrides: overrides });
+    Ok(())
+}
+
+pub def diagApplyManifestLints(mfLints: List (String, String)): Result Void String = {
+    let parseRec = (xs: List (String, String)) -> match xs {
+        Nil -> Ok(Nil),
+        Cons((nm, rawLvl), tl) ->
+            if (!diagLintKnown(nm)) Err("unknown lint '" + nm + "' in [lints] (valid lints: " + diagValidLintsStr() + ")")
+            else match diagParseLintLevel(rawLvl) {
+                None -> Err("invalid lint level '" + rawLvl + "' for '" + nm + "' in [lints] (expected \"allow\", \"warn\", or \"deny\")"),
+                Some(lvl) -> match parseRec(tl) { Ok(rest) -> Ok(Cons((nm, lvl), rest)), Err(e) -> Err(e) },
+            },
+    };
+    let parsed = parseRec(mfLints)?;
+    let st = mvarTake(gDiagLints);
+    let res = match applyLintOverridesList(defaultLintLevels(), parsed) {
+        Err(e) -> Err(e),
+        Ok(lvls1) -> applyLintOverridesList(lvls1, st.lsCliOverrides),
+    };
+    match res {
+        Ok(finalLvls) -> { mvarPut(gDiagLints, LintState { lsLevels: finalLvls, lsCliOverrides: st.lsCliOverrides }); Ok(()) },
+        Err(e) -> { mvarPut(gDiagLints, st); Err(e) },
+    }
+}
+
+def lintLvlTag(l: LintLevel): String = match l { LintAllow -> "a", LintWarn -> "w", LintDeny -> "d" }
+
+pub def diagLintFingerprint(): String = {
+    let lvls = (mvarRead(gDiagLints)).lsLevels;
+    let b = bytesNew();
+    let cur = cell lvls;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons((k, v), tl) -> { bytesPushStr(b, k); bytesPushByte(b, 58); bytesPushStr(b, lintLvlTag(v)); bytesPushByte(b, 44); cur <- tl },
+            Nil -> (),
+        }
+    };
+    bytesToString(b)
+}
+
+pub def diagTakeDeniedErrors(): List String = {
+    let ds = mvarTake(gDiagDenied);
+    let out = match ds.dnSpecMarks {
+        Nil -> listRev(ds.dnErrorsRev),
+        Cons(_, _) -> listAppend(listRev(ds.dnErrorsRev), listRev(ds.dnSpecBufRev)),
+    };
+    mvarPut(gDiagDenied, match ds.dnSpecMarks {
+        Nil -> emptyDeniedState(),
+        Cons(_, _) -> ds,
+    });
+    out
+}
+
+def diagRecordDeniedError(formattedErr: String): Void = {
+    let ds = mvarTake(gDiagDenied);
+    mvarPut(gDiagDenied, match ds.dnSpecMarks {
+        Cons(_, _) -> DeniedState { dnErrorsRev: ds.dnErrorsRev, dnSpecMarks: ds.dnSpecMarks, dnSpecBufRev: Cons(formattedErr, ds.dnSpecBufRev), dnSpecBufLen: ds.dnSpecBufLen + 1 },
+        Nil -> DeniedState { dnErrorsRev: Cons(formattedErr, ds.dnErrorsRev), dnSpecMarks: Nil, dnSpecBufRev: ds.dnSpecBufRev, dnSpecBufLen: ds.dnSpecBufLen },
+    })
+}
+
+pub def diagEmitLintSpanHint(kind: String, sp: Span, msg: String, hint: String): Void =
+    match diagLintLevel(kind) {
+        LintAllow -> (),
+        LintWarn -> diagEmitWarn(formatSpanWarnHint(kind, sp, msg, hint)),
+        LintDeny -> diagRecordDeniedError(if (strLen(hint) > 0) formatSpanDiagHint(kind, sp, msg, hint) else formatSpanDiag(kind, sp, msg)),
+    }
+
+pub def diagEmitLintNoSpan(kind: String, msg: String, hint: String): Void =
+    match diagLintLevel(kind) {
+        LintAllow -> (),
+        LintWarn -> diagEmitWarn("warning[" + kind + "]: " + msg + (if (strLen(hint) > 0) "\n  hint: " + hint else "")),
+        LintDeny -> diagRecordDeniedError("error[" + kind + "]: " + msg + (if (strLen(hint) > 0) "\n  hint: " + hint else "")),
+    }
+
 pub def diagSetParallelActive(active: Bool): Void =
     atomicStore(gDiagParallelActive, if (active) 1 else 0)
 
@@ -297,6 +431,8 @@ pub def diagReset(): Void = {
     mvarPut(gDiagLastErrorEntries, Nil);
     let _ = mvarTake(gDiagFormattedRecs);
     mvarPut(gDiagFormattedRecs, Nil);
+    let _ = mvarTake(gDiagDenied);
+    mvarPut(gDiagDenied, emptyDeniedState());
     let st = mvarTake(gDiagState);
     mvarPut(gDiagState, DiagState {
         dsLastDiag: None,
@@ -389,6 +525,13 @@ pub def diagBeginSpeculativeWarnings(): Void = {
         dsSpecBufRev: st.dsSpecBufRev,
         dsSpecBufLen: st.dsSpecBufLen,
         dsWarnSeq: st.dsWarnSeq,
+    });
+    let ds = mvarTake(gDiagDenied);
+    mvarPut(gDiagDenied, DeniedState {
+        dnErrorsRev: ds.dnErrorsRev,
+        dnSpecMarks: Cons(ds.dnSpecBufLen, ds.dnSpecMarks),
+        dnSpecBufRev: ds.dnSpecBufRev,
+        dnSpecBufLen: ds.dnSpecBufLen,
     })
 }
 
@@ -468,7 +611,26 @@ pub def diagCommitSpeculativeWarnings(): Void = {
                 cur <- tl
             },
         }
-    }
+    };
+    let ds = mvarTake(gDiagDenied);
+    let nextDs = match ds.dnSpecMarks {
+        Nil -> ds,
+        Cons(_, Nil) -> {
+            let errsRev = cell ds.dnErrorsRev;
+            let dc = cell listRev(ds.dnSpecBufRev);
+            while (match @dc { Nil -> false, _ -> true }) {
+                match @dc {
+                    Cons(e, tl) -> { errsRev <- Cons(e, @errsRev); dc <- tl },
+                    Nil -> (),
+                }
+            };
+            DeniedState { dnErrorsRev: @errsRev, dnSpecMarks: Nil, dnSpecBufRev: Nil, dnSpecBufLen: 0 }
+        },
+        Cons(_, rest) -> DeniedState {
+            dnErrorsRev: ds.dnErrorsRev, dnSpecMarks: rest, dnSpecBufRev: ds.dnSpecBufRev, dnSpecBufLen: ds.dnSpecBufLen,
+        },
+    };
+    mvarPut(gDiagDenied, nextDs)
 }
 
 pub def diagDiscardSpeculativeWarnings(): Void = {
@@ -501,7 +663,22 @@ pub def diagDiscardSpeculativeWarnings(): Void = {
             }
         },
     };
-    mvarPut(gDiagState, nextSt)
+    mvarPut(gDiagState, nextSt);
+    let ds = mvarTake(gDiagDenied);
+    let nextDs = match ds.dnSpecMarks {
+        Nil -> DeniedState { dnErrorsRev: ds.dnErrorsRev, dnSpecMarks: Nil, dnSpecBufRev: Nil, dnSpecBufLen: 0 },
+        Cons(mark, rest) -> {
+            let limit = if (mark < ds.dnSpecBufLen) mark else ds.dnSpecBufLen;
+            let dropN = ds.dnSpecBufLen - limit;
+            DeniedState {
+                dnErrorsRev: ds.dnErrorsRev,
+                dnSpecMarks: rest,
+                dnSpecBufRev: dropListPrefix(ds.dnSpecBufRev, dropN),
+                dnSpecBufLen: limit,
+            }
+        },
+    };
+    mvarPut(gDiagDenied, nextDs)
 }
 
 pub def diagEmitWarn(msg: String): Void = {
