@@ -50,7 +50,7 @@ def check_stdlib_coverage(errors: list[str]) -> None:
     registered = {rel for _, rel in gen_stdlib.MODULES}
     on_disk = {
         p.relative_to(gen_stdlib.STDLIB_DIR).as_posix()
-        for p in sorted(gen_stdlib.STDLIB_DIR.glob("*/*.sdr"))
+        for p in sorted(gen_stdlib.STDLIB_DIR.rglob("*.sdr"))
     }
     missing_from_gen = sorted(on_disk - registered)
     if missing_from_gen:
@@ -117,7 +117,7 @@ def check_prelude_ceiling(errors: list[str]) -> None:
 
 
 def check_stdlib_opaque(errors: list[str]) -> None:
-    for path in sorted(gen_stdlib.STDLIB_DIR.glob("*/*.sdr")):
+    for path in sorted(gen_stdlib.STDLIB_DIR.rglob("*.sdr")):
         text = path.read_text(encoding="utf-8")
         # Find non-opaque `pub data Name ... { ... }` or `pub data Name(...)`
         for m in re.finditer(r"(?m)^pub data\s+([A-Z]\w*)[^{\n(]*(\{[^}]*\}|\([^)]*\))", text):
@@ -196,7 +196,7 @@ def _iter_sidra_ident_tokens(text: str):
 
 
 def check_no_extern_in_std(errors: list[str]) -> None:
-    for path in sorted((gen_stdlib.STDLIB_DIR / "std").glob("*.sdr")):
+    for path in sorted((gen_stdlib.STDLIB_DIR / "std").rglob("*.sdr")):
         text = path.read_text(encoding="utf-8")
         for lineno, word in _iter_sidra_ident_tokens(text):
             if word == "extern":

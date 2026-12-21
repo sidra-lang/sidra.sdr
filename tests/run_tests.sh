@@ -19447,8 +19447,18 @@ PASS=$((PASS + 1))
 
 # 76. Nested polymorphic local `let` / `?` join-point free-variable forwarding & deep self-tail recursion under `--dev` (`--opt=0`)
 cat > "$TMP_DIR/t76_dev_poly_fv_and_tco.sdr" << 'EOF'
-use std.control.{forEach, tryMap}
+use std.control.forEach
+use std.list.listRev
 use std.str.{intToStr}
+
+def mapResLocal(xs: List a, f: a -> Result b e): Result (List b) e = {
+    let outRev: Cell (List b) = cell Nil;
+    for x in xs {
+        let v = f(x)?;
+        outRev <- Cons(v, @outRev)
+    };
+    Ok(listRev(@outRev))
+}
 
 data PairBox { PairBoxVal(Int, String) }
 
@@ -19461,7 +19471,7 @@ def checkPairWithNestedTry(items: List Int, tag: String): Result Int String = {
     let out =
         if (total > 0) {
             let box = PairBoxVal(total, tag);
-            let res: Result (List String) String = tryMap(items, n -> {
+            let res: Result (List String) String = mapResLocal(items, n -> {
                 let itemLabel = match box {
                     PairBoxVal(t, s) -> s + ":" + intToStr(t + n),
                 };
@@ -19501,7 +19511,7 @@ def nestedPolyLocalCapture(xs: List Int, label: String): Result (List String) St
         Ok(b)
     };
     let _ignore = xs;
-    let a = match tryMap([41], fmt)? {
+    let a = match mapResLocal([41], fmt)? {
         Cons(h, _) -> h,
         Nil -> "",
     };
@@ -31347,7 +31357,7 @@ mkdir -p "$T99_DIR"
 "$SIDRA_BIN" --dev --src-root src --pkg "parsec=$PARSEC_PKG_SRC" -o "$T99_DIR/reach$EXE_EXT" tests/hof_reachability.sdr
 assert_eq "hof_dynamic_reachability" "entry|bridge|0" "$("$T99_DIR/reach$EXE_EXT")"
 "$SIDRA_BIN" check tests/hof_loop_inline.sdr > "$T99_DIR/check.out" 2>&1
-if grep -q "warning\[" "$T99_DIR/check.out"; then
+if grep -v "warning\[deprecated\]: 'std.control.tryFoldl' is deprecated" "$T99_DIR/check.out" | grep -q "warning\["; then
     echo "FAIL [p64_hof_loop_inline_check_clean]: unexpected warnings: $(cat "$T99_DIR/check.out")" >&2
     exit 1
 fi

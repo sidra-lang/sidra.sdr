@@ -2363,6 +2363,114 @@ def main() -> int:
             f"expected body `flag` to resolve to local binder in main.sdr, got: {def_flag_body}"
         )
 
+        # S1 P1 & P2 regression: LSP completion filters deprecated stdlib symbols across
+        # qualified module exports, `use` paths, explicit/aliased/glob scope imports,
+        # preserves user-defined shadows, and discovers nested stdlib submodules (`std.conc.sim`).
+        s1_dir = ad_dir / "s1_comp"
+        s1_dir.mkdir(exist_ok=True)
+        s1_cases = [
+            (
+                "qualified.sdr",
+                "use std.option.unwrapOr\ndef main(): Int = std.option.unwrapOr(Some(3), 0)\n",
+                1,
+                "std.option.unw",
+                set(),
+                {"unwrapOr", "andThenOption"},
+            ),
+            (
+                "import_opt.sdr",
+                "use std.option.unwrapOr\ndef main(): Int = unwrapOr(Some(3), 0)\n",
+                0,
+                "std.option.unw",
+                set(),
+                {"unwrapOr", "andThenOption"},
+            ),
+            (
+                "local_import.sdr",
+                "use std.option.unwrapOr\nuse std.option.{unwrapOr as myOptOr, mapOption}\nuse std.option.unwrapOr as myOptOr2\nuse std.option.*\ndef main(): Int = unwrapOr(Some(3), 0)\n",
+                4,
+                "unw",
+                set(),
+                {"unwrapOr", "andThenOption"},
+            ),
+            (
+                "alias_import.sdr",
+                "use std.option.{unwrapOr as myOptOr, mapOption as myMapOpt}\nuse std.option.unwrapOr as myOptOr2\ndef main(): Void = { let _ = myMapOpt(Some(1), x -> x); () }\n",
+                2,
+                "my",
+                {"myMapOpt"},
+                {"myOptOr", "myOptOr2"},
+            ),
+            (
+                "mod_alias.sdr",
+                "use std.option as opt\ndef main(): Void = { let _ = opt.mapOption(Some(1), x -> x); () }\n",
+                1,
+                "opt.",
+                {"mapOption", "isSome", "isNone"},
+                {"unwrapOr", "andThenOption"},
+            ),
+            (
+                "control_try.sdr",
+                "use std.control.tryMap\ndef main(): Void = ()\n",
+                0,
+                "std.control.try",
+                set(),
+                {"tryFoldl", "tryForEach", "tryMap"},
+            ),
+            (
+                "control_all.sdr",
+                "use std.control.map\ndef main(): Void = { let _ = std.control.map([1], x -> x); () }\n",
+                1,
+                "std.control.",
+                {"map", "foldl", "filter", "forEach", "Mappable", "Foldable"},
+                {"tryFoldl", "tryForEach", "tryMap", "$op$gt_gt_eq", "$op$lt_dollar_gt", "$op$lt_star_gt", "$op$gt_gt"},
+            ),
+            (
+                "shadow.sdr",
+                "def unwrapOr(n: Int): Int = n\ndef main(): Int = unwrapOr(1)\n",
+                1,
+                "unw",
+                {"unwrapOr"},
+                set(),
+            ),
+            (
+                "conc_sim_sub.sdr",
+                "use std.conc.sim.runConcSim\ndef main(): Void = ()\n",
+                0,
+                "std.conc.s",
+                {"sim", "spawn"},
+                {"runConc", "runConcSim"},
+            ),
+            (
+                "conc_sim_mem.sdr",
+                "use std.conc.sim.runConcSim\ndef main(): Void = ()\n",
+                0,
+                "std.conc.sim.run",
+                {"runConc", "runConcSim"},
+                set(),
+            ),
+        ]
+        for fname, fsrc, fline, fkey, must_have, must_not_have in s1_cases:
+            fp = s1_dir / fname
+            fp.write_text(fsrc, encoding="utf-8")
+            furi = path_to_uri(fp)
+            client.notifications.clear()
+            client.notify("textDocument/didOpen", {"textDocument": {"uri": furi, "languageId": "sidra", "version": 1, "text": fsrc}})
+            _ = client.wait_diag_for(furi)
+            fchar = fsrc.splitlines()[fline].index(fkey) + len(fkey)
+            cres = client.request("textDocument/completion", {
+                "textDocument": {"uri": furi},
+                "position": {"line": fline, "character": fchar},
+            })
+            clabels = {it["label"] for it in cres["result"]["items"]}
+            assert must_have.issubset(clabels), (
+                f"[s1_comp:{fname}] missing expected completion labels {must_have - clabels} in {sorted(clabels)}"
+            )
+            leaked = must_not_have.intersection(clabels)
+            assert not leaked, (
+                f"[s1_comp:{fname}] leaked forbidden/deprecated completion labels {sorted(leaked)} in {sorted(clabels)}"
+            )
+
         # 12. shutdown -> requests return -32600; exit -> rc == 0
         shut = client.request("shutdown")
         assert shut["result"] is None
