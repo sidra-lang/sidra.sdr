@@ -37,7 +37,7 @@ use ast.{
     ExBoundary, ExExit, ExMatch, ExHandle, ExField, ExTry,
     ExContract, ExLoopContract,
     patBoundNames,
-    anyChild, findMapChild, mapChildren, transform
+    anyChild, eachChild, findMapChild, mapChildren, transform
 }
 use diag.{formatSpanDiag, formatSpanDiagHint}
 use parser.{formContainsTry, formContainsDirectTry}
@@ -1369,6 +1369,67 @@ def findFirstDirectTrySpan(f: Form): Option Span = match f.node {
 def isSyntheticBoundaryHandle(effArms: List EffectArm): Bool =
     any(effArms, (ea: EffectArm) -> strStartsWith(ea.eaEffName, "$Boundary$"))
 
+def tryKindOfAbs(f: Form): Option (TryKind, Type) = match schemeBody(f.ty) {
+    TyArr(_, _, _, retTy) -> match retTy {
+        TyComp(TyCon("std.option.Option"), _) -> Some((TkOption, retTy)),
+        TyComp(TyComp(TyCon("std.result.Result"), _), e2) -> Some((TkResult(e2), retTy)),
+        _ -> None,
+    },
+    _ -> None,
+}
+
+def reportTryAcrossBarrier(errOut: Cell (Option String), isBoundary: Bool, f: Form): Void = {
+    let errSp = findFirstDirectTrySpan(f) ?? f.pos;
+    let diagMsg =
+        if (isBoundary)
+            formatSpanDiagHint(
+                "control-flow",
+                errSp,
+                "'?' cannot propagate across a closure-capturing 'boundary' block in a Result/Option-returning function",
+                "use Direct-Style '/ Fail E' or '/ Missing' inside 'reify { ... }', or exit the boundary with an explicit Result/Option value"
+            )
+        else
+            formatSpanDiagHint(
+                "control-flow",
+                errSp,
+                "'?' cannot propagate across a 'match ... effect' handler in a Result/Option-returning function",
+                "use Direct-Style '/ Fail E' or '/ Missing' inside 'reify { ... }', evaluate '?' outside the handler, or use a local 'boundary'/'exit'"
+            );
+    recordBndErr(errOut, diagMsg)
+}
+
+// Validate Rule 1 `?` crossing `ExHandle` or Tier B `ExBoundary` BEFORE Phase 1
+// Tier A rewriting can eliminate unreachable subtrees after an unconditional `exit`.
+def checkTryBarrierForm(errOut: Cell (Option String), inScope: Bool, f: Form): Void =
+    if (match @errOut { Some(_) -> true, None -> !formContainsTry(f) }) ()
+    else if (inScope && !formContainsDirectTry(f)) checkTryBarrierForm(errOut, false, f)
+    else match f.node {
+        ExAbs(_, _, _, body) ->
+            checkTryBarrierForm(errOut, match tryKindOfAbs(f) { Some(_) -> true, None -> false }, body),
+        ExHandle(_, _, effArms) ->
+            if (inScope) reportTryAcrossBarrier(errOut, isSyntheticBoundaryHandle(effArms), f)
+            else eachChild(f, c -> checkTryBarrierForm(errOut, false, c)),
+        ExBoundary(_, _, isTierB, body) ->
+            if (inScope && isTierB) reportTryAcrossBarrier(errOut, true, f)
+            else checkTryBarrierForm(errOut, inScope, body),
+        ExDefer(c, b) -> {
+            checkTryBarrierForm(errOut, false, c);
+            checkTryBarrierForm(errOut, inScope, b)
+        },
+        ExContract(fc, b) -> {
+            forEach(fc.fcRequires, entry -> { let (_, e) = entry; checkTryBarrierForm(errOut, false, e) });
+            forEach(fc.fcEnsures, (ec: EnsuresClause) -> checkTryBarrierForm(errOut, false, ec.ecExpr));
+            forEach(fc.fcDecreases, entry -> { let (_, e) = entry; checkTryBarrierForm(errOut, false, e) });
+            checkTryBarrierForm(errOut, inScope, b)
+        },
+        ExLoopContract(invs, decs, ib) -> {
+            forEach(invs, entry -> { let (_, e) = entry; checkTryBarrierForm(errOut, false, e) });
+            forEach(decs, entry -> { let (_, e) = entry; checkTryBarrierForm(errOut, false, e) });
+            checkTryBarrierForm(errOut, inScope, ib)
+        },
+        _ -> eachChild(f, c -> checkTryBarrierForm(errOut, inScope, c)),
+    }
+
 def walkTryForm(
     ctx: BndCtx,
     scopeOpt: Option TryScope,
@@ -1391,23 +1452,7 @@ def walkTryForm(
             },
             ExHandle(_, _, effArms) -> match scopeOpt {
                 Some(_) -> {
-                    let errSp = findFirstDirectTrySpan(f) ?? f.pos;
-                    let diagMsg =
-                        if (isSyntheticBoundaryHandle(effArms))
-                            formatSpanDiagHint(
-                                "control-flow",
-                                errSp,
-                                "'?' cannot propagate across a closure-capturing 'boundary' block in a Result/Option-returning function",
-                                "use Direct-Style '/ Fail E' or '/ Missing' inside 'reify { ... }', or exit the boundary with an explicit Result/Option value"
-                            )
-                        else
-                            formatSpanDiagHint(
-                                "control-flow",
-                                errSp,
-                                "'?' cannot propagate across a 'match ... effect' handler in a Result/Option-returning function",
-                                "use Direct-Style '/ Fail E' or '/ Missing' inside 'reify { ... }', evaluate '?' outside the handler, or use a local 'boundary'/'exit'"
-                            );
-                    recordBndErr(ctx.bcErr, diagMsg);
+                    reportTryAcrossBarrier(ctx.bcErr, isSyntheticBoundaryHandle(effArms), f);
                     f
                 },
                 None -> mapChildren(f, c -> walkTryForm(ctx, None, c)),
@@ -1472,18 +1517,8 @@ def lowerTryAbsForm(
     effOpt: Option Type,
     body: Form
 ): Form = {
-    let retTyOpt = match schemeBody(f.ty) {
-        TyArr(_, _, _, r) -> Some(r),
-        _ -> None,
-    };
-    let newBody = match retTyOpt {
-        Some(retTy) -> match retTy {
-            TyComp(TyCon("std.option.Option"), _) ->
-                lowerTryScope(ctx, TkOption, retTy, body),
-            TyComp(TyComp(TyCon("std.result.Result"), _), e2) ->
-                lowerTryScope(ctx, TkResult(e2), retTy, body),
-            _ -> walkTryForm(ctx, None, body),
-        },
+    let newBody = match tryKindOfAbs(f) {
+        Some((kind, retTy)) -> lowerTryScope(ctx, kind, retTy, body),
         None -> walkTryForm(ctx, None, body),
     };
     Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExAbs(ps, rt, effOpt, newBody) }
@@ -1492,7 +1527,13 @@ def lowerTryAbsForm(
 pub def lowerFormBoundariesAndTries(f: Form, errOut: Cell (Option String)): Form =
     if (!formContainsBoundaryOrTry(f)) f
     else {
-        let ctx = BndCtx { bcCounter: cell 0, bcErr: errOut };
-        let f1 = if (formContainsBoundary(f)) lowerFormBoundariesRec(ctx, f) else f;
-        if (formContainsTry(f1)) walkTryForm(ctx, None, f1) else f1
+        if (formContainsTry(f)) checkTryBarrierForm(errOut, false, f);
+        match @errOut {
+            Some(_) -> f,
+            None -> {
+                let ctx = BndCtx { bcCounter: cell 0, bcErr: errOut };
+                let f1 = if (formContainsBoundary(f)) lowerFormBoundariesRec(ctx, f) else f;
+                if (formContainsTry(f1)) walkTryForm(ctx, None, f1) else f1
+            },
+        }
     }

@@ -124,6 +124,44 @@ assert_reject_check_and_build() {
     assert_contains "${name}_verify_msg" "$needle" "$vfy_out"
 }
 
+assert_reject_try_barrier() {
+    name="$1"
+    src="$2"
+    needle="$3"
+    loc="${4:-}"
+
+    set +e
+    chk_out="$("$SIDRA_BIN" check --no-project --no-cache "$src" 2>&1)"
+    chk_rc=$?
+    bld_out="$("$SIDRA_BIN" -O2 --no-project --no-cache --runtime "$SIDRA_RUNTIME" "$src" -o "$TMP_DIR/${name}_bad$EXE_EXT" 2>&1)"
+    bld_rc=$?
+    evl_out="$("$SIDRA_BIN" eval --no-project --no-cache - < "$src" 2>&1)"
+    evl_rc=$?
+    vfy_out="$("$SIDRA_BIN" verify --no-project --no-cache "$src" 2>&1)"
+    vfy_rc=$?
+    set -e
+
+    if [ "$chk_rc" -ne 1 ] || [ "$bld_rc" -ne 1 ] || [ "$evl_rc" -ne 1 ] || [ "$vfy_rc" -ne 1 ]; then
+        echo "FAIL [${name}_rc]: expected rc=1 across check/build/eval/verify, got $chk_rc/$bld_rc/$evl_rc/$vfy_rc" >&2
+        exit 1
+    fi
+    for mode in check build eval verify; do
+        case "$mode" in
+            check) out="$chk_out" ;;
+            build) out="$bld_out" ;;
+            eval) out="$evl_out" ;;
+            verify) out="$vfy_out" ;;
+        esac
+        assert_contains "${name}_${mode}_kind" "error[control-flow]" "$out"
+        assert_contains "${name}_${mode}_msg" "$needle" "$out"
+        assert_contains "${name}_${mode}_hint" "hint:" "$out"
+        assert_contains "${name}_${mode}_reify" "reify { ... }" "$out"
+        if [ -n "$loc" ]; then
+            assert_contains "${name}_${mode}_loc" "$loc" "$out"
+        fi
+    done
+}
+
 echo "--- [core_try_lower] 1. Effect operation guard boundaries ---"
 
 # 1a. Direct `?` in effect operation guard (mixed implicit/explicit arm) rejected
@@ -300,8 +338,118 @@ def run(x: Option Int): Option Int = {
 }
 def main(): Void = ()
 EOF
-assert_reject_check_and_build "t2g_order_indep_a" "$TMP_DIR/t2g_order_indep_a.sdr" "cannot propagate across a 'match ... effect' handler"
-assert_reject_check_and_build "t2g_order_indep_b" "$TMP_DIR/t2g_order_indep_b.sdr" "cannot propagate across a 'match ... effect' handler"
+assert_reject_try_barrier "t2g_order_indep_a" "$TMP_DIR/t2g_order_indep_a.sdr" "cannot propagate across a 'match ... effect' handler"
+assert_reject_try_barrier "t2g_order_indep_b" "$TMP_DIR/t2g_order_indep_b.sdr" "cannot propagate across a 'match ... effect' handler"
+
+# 2g2. R1 P1 regression: static Rule 1 '?' barrier check runs BEFORE Tier A dead-code elimination
+#      after an unconditional outer `exit` (all 6 variants: exit / if (true) exit / control × plain handler / Tier B boundary)
+cat > "$TMP_DIR/t2g2_after_exit_handle.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def test(x: Option Int): Option Int = {
+    let n = boundary stop {
+        exit stop 99;
+        match Ask.ask() + x? {
+            v -> v,
+            effect Ask.ask() -> resume(10),
+        }
+    };
+    Some(n)
+}
+def main(): Void = printLn(match test(None) { Some(_) -> "OK", None -> "N" })
+EOF
+assert_reject_try_barrier "t2g2_after_exit_handle" "$TMP_DIR/t2g2_after_exit_handle.sdr" "cannot propagate across a 'match ... effect' handler" ":5:27:"
+
+cat > "$TMP_DIR/t2g2_if_true_exit_handle.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def test(x: Option Int): Option Int = {
+    let n = boundary stop {
+        if (true) exit stop 99;
+        match Ask.ask() + x? {
+            v -> v,
+            effect Ask.ask() -> resume(10),
+        }
+    };
+    Some(n)
+}
+def main(): Void = printLn(match test(None) { Some(_) -> "OK", None -> "N" })
+EOF
+assert_reject_try_barrier "t2g2_if_true_exit_handle" "$TMP_DIR/t2g2_if_true_exit_handle.sdr" "cannot propagate across a 'match ... effect' handler" ":5:27:"
+
+cat > "$TMP_DIR/t2g2_ctrl_handle.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def test(x: Option Int): Option Int = {
+    let n = boundary stop {
+        match Ask.ask() + x? {
+            v -> v,
+            effect Ask.ask() -> resume(10),
+        }
+    };
+    Some(n)
+}
+def main(): Void = printLn(match test(None) { Some(_) -> "OK", None -> "N" })
+EOF
+assert_reject_try_barrier "t2g2_ctrl_handle" "$TMP_DIR/t2g2_ctrl_handle.sdr" "cannot propagate across a 'match ... effect' handler" ":4:27:"
+
+cat > "$TMP_DIR/t2g2_after_exit_tier_b.sdr" << 'EOF'
+use std.control.forEach
+def test(x: Option Int, xs: List Int): Option Int = {
+    let n = boundary stop {
+        exit stop 99;
+        boundary done {
+            forEach(xs, v -> if (v == 0) exit done 9);
+            x?
+        }
+    };
+    Some(n)
+}
+def main(): Void = printLn(match test(None, [1]) { Some(99) -> "99", _ -> "N" })
+EOF
+assert_reject_try_barrier "t2g2_after_exit_tier_b" "$TMP_DIR/t2g2_after_exit_tier_b.sdr" "closure-capturing 'boundary'" ":7:13:"
+
+cat > "$TMP_DIR/t2g2_if_true_exit_tier_b.sdr" << 'EOF'
+use std.control.forEach
+def test(x: Option Int, xs: List Int): Option Int = {
+    let n = boundary stop {
+        if (true) exit stop 99;
+        boundary done {
+            forEach(xs, v -> if (v == 0) exit done 9);
+            x?
+        }
+    };
+    Some(n)
+}
+def main(): Void = printLn(match test(None, [1]) { Some(99) -> "99", _ -> "N" })
+EOF
+assert_reject_try_barrier "t2g2_if_true_exit_tier_b" "$TMP_DIR/t2g2_if_true_exit_tier_b.sdr" "closure-capturing 'boundary'" ":7:13:"
+
+cat > "$TMP_DIR/t2g2_ctrl_tier_b.sdr" << 'EOF'
+use std.control.forEach
+def test(x: Option Int, xs: List Int): Option Int = {
+    let n = boundary stop {
+        boundary done {
+            forEach(xs, v -> if (v == 0) exit done 9);
+            x?
+        }
+    };
+    Some(n)
+}
+def main(): Void = printLn(match test(None, [1]) { Some(99) -> "99", _ -> "N" })
+EOF
+assert_reject_try_barrier "t2g2_ctrl_tier_b" "$TMP_DIR/t2g2_ctrl_tier_b.sdr" "closure-capturing 'boundary'" ":6:13:"
+
+cat > "$TMP_DIR/t2g2_after_exit_nested_lam.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def test(): Int = boundary stop {
+    exit stop 99;
+    let f = (x: Option Int) -> match Ask.ask() + x? {
+        v -> Some(v),
+        effect Ask.ask() -> resume(10),
+    };
+    match f(None) { Some(v) -> v, None -> 0 }
+}
+def main(): Void = ()
+EOF
+assert_reject_try_barrier "t2g2_after_exit_nested_lam" "$TMP_DIR/t2g2_after_exit_nested_lam.sdr" "cannot propagate across a 'match ... effect' handler" ":4:50:"
 
 # 2h. Positive: Direct-Style `reify { ... }` (`Missing` & `Fail E` + `From`) crossing `ExHandle`
 #     with implicit `resume`, non-tail `resume`, explicit `, k`, `resumeWith`/`discontinue`/`tryDiscontinue`
