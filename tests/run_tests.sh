@@ -20912,7 +20912,7 @@ def refHashString(s: String): Int = {
         let seed = cell seed0;
         if (len <= 16) {
             if (len >= 4) {
-                let d = if (len >= 8) 4 else 0;
+                let d = (len >>> 3) << 2;
                 a <- (refU32(s, 0) << 32) | refU32(s, d);
                 b <- (refU32(s, len - 4) << 32) | refU32(s, len - 4 - d)
             } else {
@@ -22226,7 +22226,7 @@ def refHash(s: String): Int = {
         let seed = cell seed0;
         if (len <= 16) {
             if (len >= 4) {
-                let d = if (len >= 8) 4 else 0;
+                let d = (len >>> 3) << 2;
                 a <- (refU32(s, 0) << 32) | refU32(s, d);
                 b <- (refU32(s, len - 4) << 32) | refU32(s, len - 4 - d)
             } else {

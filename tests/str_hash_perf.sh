@@ -6,7 +6,7 @@ set -eu
 
 CC="${CC:-clang}"
 SIDRA_BIN="${SIDRA_BIN:-./build/sidra2}"
-SIDRA_RUNTIME="${SIDRA_RUNTIME:-./build/libsidra_rt.a}"
+SIDRA_RUNTIME="${SIDRA_RUNTIME:-./build/libsidra_runtime.a}"
 EXE_EXT="${EXE_EXT:-}"
 PYTHON="${PYTHON:-python3}"
 
@@ -77,6 +77,12 @@ def main(): Void = {
             Nil -> (),
         }
     };
+    // Independent fixed-state wyhash_final4 golden values at 15/16/17-byte boundaries
+    // (initial state seed0 = 0xbf83dff642c5e903, low 31 bits; checks d = (len >> 3) << 2 at len=16)
+    if (hash("0123456789abcde") != 1052796655) panic("golden 15B mismatch: " + intToStr(hash("0123456789abcde")));
+    if (hash("0123456789abcdef") != 693151005) panic("golden 16B mismatch: " + intToStr(hash("0123456789abcdef")));
+    if (hash("0123456789abcdefg") != 2018954504) panic("golden 17B mismatch: " + intToStr(hash("0123456789abcdefg")));
+
     // UTF-8 & indirect closure call parity within same process
     let f: String -> Int = hash;
     let utf8 = "Sidra🚀中文_wyhash_边界测试_0123456789abcdef";
@@ -141,40 +147,31 @@ if command -v node >/dev/null 2>&1; then
     fi
 fi
 
-# 2. Verify LLVM IR attributes (`memory(argmem: read)`, `nounwind`, `willreturn`, 64-bit word loads)
-#    and verify LLVM -O2 hoists/CSEs `@__sdr_str_hash_len` across loops and repeated calls.
-cat > "$TMP_DIR/hash_licm_cse.sdr" << 'EOF'
+# 2. Verify LLVM IR attributes (`readonly %s`, `memory(argmem: read)`, `nounwind`, `willreturn`,
+#    64-bit word loads) and verify LLVM -O2 GVN/CSE genuinely collapses dynamic `@__sdr_str_hash_len`
+#    calls across branches + Cell stores (raw IR: 3 calls -> clang -O2 IR: exactly 1 call).
+cat > "$TMP_DIR/hash_cse_attrs.sdr" << 'EOF'
 use std.hash.hash
 use std.str.intToStr
+use sys.env.{argCount, argAt}
 
-pub def hashInLoop(s: String, n: Int): Int = {
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < n) {
-        acc <- @acc + hash(s);
-        i <- @i + 1
-    };
-    @acc
-}
-
-pub def hashTwice(s: String): Int = {
-    let h1 = hash(s);
-    let h2 = hash(s);
-    h1 + h2
+pub extern "w0a_hash_after_branch" def hashAfterBranch(s: String, flag: Int, c: Cell Int): Int = {
+    let a = if (flag > 0) { c <- @c + 1; hash(s) } else { c <- @c + 2; hash(s) };
+    let b = hash(s);
+    a + b + @c
 }
 
 def main(): Void = {
-    let a = hashInLoop("compiler.module.symbol_name_42", 10);
-    let b = hashTwice("compiler.module.symbol_name_42");
-    printLn(intToStr(a) + "|" + intToStr(b))
+    let c = cell 0;
+    let s = if (argCount() > 1) argAt(1) else "0123456789abcdef";
+    printLn(intToStr(hashAfterBranch(s, argCount(), c)))
 }
 EOF
 
-"$SIDRA_BIN" -e --release --no-cache -o "$TMP_DIR/hash_licm_cse.ll" "$TMP_DIR/hash_licm_cse.sdr"
-# Run clang -O2 -S -emit-llvm to inspect optimized LLVM IR
-"$CC" -O2 -S -emit-llvm -Wno-override-module -x ir "$TMP_DIR/hash_licm_cse.ll" -o "$TMP_DIR/hash_licm_cse_opt.ll"
+"$SIDRA_BIN" -e --release --no-cache -o "$TMP_DIR/hash_cse_attrs.ll" "$TMP_DIR/hash_cse_attrs.sdr"
+"$CC" -O2 -S -emit-llvm -Wno-override-module -x ir "$TMP_DIR/hash_cse_attrs.ll" -o "$TMP_DIR/hash_cse_attrs_opt.ll"
 
-"$PYTHON" - "$TMP_DIR/hash_licm_cse.ll" "$TMP_DIR/hash_licm_cse_opt.ll" << 'PYEOF'
+"$PYTHON" - "$TMP_DIR/hash_cse_attrs.ll" "$TMP_DIR/hash_cse_attrs_opt.ll" << 'PYEOF'
 import re, sys
 
 raw_ir = open(sys.argv[1]).read()
@@ -185,37 +182,40 @@ m = re.search(r'^define internal i64 @__sdr_str_hash_len\([^\n]*\)\s*([^\n{]*)\{
 assert m, "missing @__sdr_str_hash_len definition in emitted IR"
 hdr_line = raw_ir[m.start():raw_ir.find('{', m.start())]
 body = m.group(2)
+assert "ptr readonly %s" in hdr_line, f"missing ptr readonly %s on @__sdr_str_hash_len: {hdr_line}"
 assert "nounwind" in hdr_line, f"missing nounwind on @__sdr_str_hash_len: {hdr_line}"
 assert "willreturn" in hdr_line, f"missing willreturn on @__sdr_str_hash_len: {hdr_line}"
 assert "memory(argmem: read)" in hdr_line, f"missing memory(argmem: read) on @__sdr_str_hash_len: {hdr_line}"
 assert "load i64, ptr" in body and "align 1" in body, "expected unaligned 64-bit word loads in @__sdr_str_hash_len"
 assert "gc_safepoint_slow" not in body, "@__sdr_str_hash_len must not call gc_safepoint_slow when marked memory(argmem: read)"
 
-# Optimized IR checks: LLVM should CSE hashTwice to <= 1 call to @__sdr_str_hash_len
-# and LICM hashInLoop so @__sdr_str_hash_len is not called inside the loop body (or folded).
 def get_fn(ir, pat):
     fm = re.search(r'^define [^\n]*' + pat + r'[^\n]*\{(.*?)\n\}', ir, re.M | re.S)
     return fm.group(1) if fm else None
 
-ht = get_fn(opt_ir, r'hashTwice')
-if ht is not None:
-    calls = re.findall(r'call\b[^\n]*@__sdr_str_hash_len\b', ht)
-    assert len(calls) <= 1, f"expected LLVM CSE to deduplicate hashTwice to <=1 call, got {len(calls)}:\n{ht}"
+# Non-vacuous check: raw IR must have 3 dynamic calls to @__sdr_str_hash_len in hashAfterBranch
+raw_hab = get_fn(raw_ir, r'__sdr_fn_(?:\$root\.)?hashAfterBranch\b')
+assert raw_hab is not None, "missing __sdr_fn_hashAfterBranch in raw emitted IR"
+raw_calls = re.findall(r'call\b[^\n]*@__sdr_str_hash_len\b', raw_hab)
+assert len(raw_calls) == 3, f"expected 3 raw calls to @__sdr_str_hash_len in hashAfterBranch, got {len(raw_calls)}:\n{raw_hab}"
 
-hl = get_fn(opt_ir, r'hashInLoop')
-if hl is not None:
-    # Ensure no call to @__sdr_str_hash_len remains inside a back-edge loop block
-    calls = re.findall(r'call\b[^\n]*@__sdr_str_hash_len\b', hl)
-    assert len(calls) <= 1, f"expected <=1 hoisted call to @__sdr_str_hash_len in hashInLoop, got {len(calls)}"
+# Non-vacuous check: clang -O2 must preserve the exported target (either impl or inlined into C wrapper)
+# and collapse those 3 calls down to EXACTLY 1 (rejecting both 0 vacuous folding and >=2 failed CSE).
+opt_hab = get_fn(opt_ir, r'__sdr_fn_(?:\$root\.)?hashAfterBranch\b')
+if opt_hab is None:
+    opt_hab = get_fn(opt_ir, r'@"?w0a_hash_after_branch"?\b')
+assert opt_hab is not None, "missing hashAfterBranch / w0a_hash_after_branch in clang -O2 IR"
+opt_calls = re.findall(r'call\b[^\n]*@__sdr_str_hash_len\b', opt_hab)
+assert len(opt_calls) == 1, f"expected LLVM -O2 GVN/CSE to collapse 3 calls to exactly 1, got {len(opt_calls)}:\n{opt_hab}"
 
-print("OK: @__sdr_str_hash_len attributes, 64-bit word loads, and LLVM LICM/CSE verified")
+print("OK: @__sdr_str_hash_len attributes, 64-bit word loads, and non-vacuous LLVM -O2 CSE (3 -> 1) verified")
 PYEOF
 
-"$SIDRA_BIN" --release --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/hash_licm_cse$EXE_EXT" "$TMP_DIR/hash_licm_cse.sdr"
-LICM_OUT="$("$TMP_DIR/hash_licm_cse$EXE_EXT")"
-if [ -z "$LICM_OUT" ]; then
-    echo "FAIL [str_hash_licm_run]: empty output" >&2
+"$SIDRA_BIN" --release --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/hash_cse_attrs$EXE_EXT" "$TMP_DIR/hash_cse_attrs.sdr"
+CSE_OUT="$("$TMP_DIR/hash_cse_attrs$EXE_EXT")"
+if [ "$CSE_OUT" != "1386302011" ]; then
+    echo "FAIL [str_hash_cse_run]: expected 1386302011 (2*693151005 + 1), got '$CSE_OUT'" >&2
     exit 1
 fi
 
-echo "PASS [str_hash_perf]: 64-bit word wyhash v4 parity (Native/JS/WasmGC), attributes, LICM/CSE & distribution verified"
+echo "PASS [str_hash_perf]: 64-bit word wyhash_final4 parity (Native/JS/WasmGC), 15/16/17B goldens, attributes, LLVM -O2 CSE (3->1) & distribution verified"
