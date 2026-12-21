@@ -427,6 +427,388 @@ class Project(unittest.TestCase):
                 self.cli(*args, status=1)
                 self.assertEqual((self.manifest.read_bytes(), self.lock.read_bytes()), before)
 
+    def test_stdlib_hermetic_vs_user_state_module(self):
+        # Builtin std.* modules (e.g. std.eff via std.codec) must never resolve
+        # expression chains like `State.get()` against user srcRoots, [deps], or -L.
+        wire = self.root / "wire"
+        (wire / "src").mkdir(parents=True)
+        (wire / "sidra.toml").write_text('name = "wire"\nversion = "0.1.0"\nsrc_dir = "src"\n')
+        (wire / "src" / "node_protocol.sdr").write_text(
+            "use std.codec.{Value, VStr}\n"
+            "pub def show(v: Value): String = match v { VStr(s) -> s, _ -> \"\" }\n"
+        )
+        self.cli("add", "wire", "--path", "../wire")
+
+        # Exercise both lowercase `state.sdr` (case-collision on macOS/Windows APFS/NTFS)
+        # and exact-case `State.sdr` (on case-sensitive Linux filesystems).
+        for mod_name in ("state", "State"):
+            # On case-insensitive FS, removing the prior file keeps the directory clean.
+            for old in ("state.sdr", "State.sdr"):
+                p = self.src / old
+                if p.exists():
+                    p.unlink()
+            with self.subTest(mod_name=mod_name):
+                (self.src / f"{mod_name}.sdr").write_text(
+                    "use wire.node_protocol.show\n"
+                    "use std.codec.VStr\n"
+                    "pub def render(): String = show(VStr(\"ok\"))\n"
+                )
+                self.main.write_text(
+                    f"use {mod_name}.render\n"
+                    "def main(): String = render()\n"
+                )
+                for jobs in ("1", "4"):
+                    env = dict(os.environ, SIDRA_HOME=str(self.root / "home"),
+                               SIDRA_CACHE_DIR=str(self.root / "cache"),
+                               SIDRA_JOBS=jobs)
+                    res = subprocess.run([SIDRA, "check", "--no-cache"], cwd=self.app, env=env,
+                                         capture_output=True, encoding="utf-8", timeout=30)
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.cli("check")
+                warm = self.cli("check")
+                self.assertIn("check=hit", warm.stderr)
+                # Touch entry body to confirm .sdri incremental cache also hits cleanly.
+                self.main.write_text(
+                    f"use {mod_name}.render\n"
+                    "def main(): String = render() + \"!\"\n"
+                )
+                inc = self.cli("check")
+                self.assertIn("check=sdri_hit", inc.stderr)
+
+        # Builtin stdlib must also never resolve against root `[deps]` or `--src-root`
+        # even if a dependency or search root exposes a `State.sdr` file.
+        broken_dep = self.root / "broken_state"
+        (broken_dep / "src").mkdir(parents=True)
+        (broken_dep / "sidra.toml").write_text('name = "State"\nversion = "0.1.0"\nsrc_dir = "src"\n')
+        (broken_dep / "src" / "State.sdr").write_text("syntax error {{{{\n")
+        self.cli("add", "State", "--path", "../broken_state")
+        self.main.write_text(
+            "use std.codec.{Value, VStr}\n"
+            "def main(): String = match VStr(\"ok\") { VStr(s) -> s, _ -> \"\" }\n"
+        )
+        self.cli("check", "--no-cache")
+        self.cli("check", "--no-cache", "--no-project", "--src-root", str(broken_dep / "src"), "src/main.sdr")
+
+    def test_expr_chain_shadowing_no_false_cycle(self):
+        # Local bindings (ExFor, ExLetElse, ExHandle), module-level defs/effects,
+        # and explicit imports must not create phantom module dependencies on `src/state.sdr`.
+        (self.src / "helper.sdr").write_text(
+            "use std.eff.{State, runState}\n"
+            "pub data Rec { id: Int }\n"
+            "pub effect MyEff { def ping(r: Rec): Int }\n"
+            "def state: Rec = Rec { id: 1 }\n"
+            "pub def compute(): Int = {\n"
+            "    let a = state.id;\n"
+            "    let total = cell a;\n"
+            "    for state in [Rec { id: 2 }, Rec { id: 3 }] {\n"
+            "        total <- @total + state.id\n"
+            "    };\n"
+            "    let Some(state) = Some(Rec { id: 4 }) else { panic(\"none\") };\n"
+            "    total <- @total + state.id;\n"
+            "    let b = match MyEff.ping(Rec { id: 5 }) {\n"
+            "        x -> x,\n"
+            "        effect MyEff.ping(state) -> resume(state.id),\n"
+            "    };\n"
+            "    let (c, _) = runState(6, () -> State.get());\n"
+            "    @total + b + c\n"
+            "}\n"
+        )
+        (self.src / "state.sdr").write_text(
+            "use helper.compute\n"
+            "pub def value(): Int = compute()\n"
+        )
+        self.main.write_text(
+            "use state.value\n"
+            "def main(): Int = value()\n"
+        )
+        self.cli("check", "--no-cache")
+        self.cli("check")
+        self.assertIn("check=hit", self.cli("check").stderr)
+        self.main.write_text(
+            "use state.value\n"
+            "def main(): Int = value() + 1\n"
+        )
+        self.assertIn("check=sdri_hit", self.cli("check").stderr)
+
+    def test_case_exact_module_resolution_and_glob_effect(self):
+        # Glob-imported `effect State` calling `State.get()` must not case-insensitively
+        # resolve `src/state.sdr` as a ghost module `State` on macOS/Windows.
+        (self.src / "eff_def.sdr").write_text(
+            "pub effect State { def get(): Int }\n"
+        )
+        (self.src / "helper.sdr").write_text(
+            "use eff_def.*\n"
+            "pub def readState(): Int / State = State.get()\n"
+        )
+        (self.src / "state.sdr").write_text(
+            "use helper.readState\n"
+            "use eff_def.State\n"
+            "pub def callRead(): Int / State = readState()\n"
+        )
+        self.main.write_text(
+            "use state.callRead\n"
+            "use eff_def.State\n"
+            "def main(): Int = match callRead() {\n"
+            "    x -> x,\n"
+            "    effect State.get() -> resume(42),\n"
+            "}\n"
+        )
+        self.cli("check", "--no-cache")
+        self.cli("check")
+        warm = self.cli("check")
+        self.assertIn("check=hit", warm.stderr)
+        # Wrong-cased explicit import must fail with module not found on all platforms.
+        self.main.write_text(
+            "use State.callRead\n"
+            "def main(): Int = 0\n"
+        )
+        err = self.cli("check", "--no-cache", status=1).stderr
+        self.assertIn("item 'callRead' not found in module 'State'", err)
+
+    def test_upper_ctor_and_fn_do_not_shadow_implicit_module(self):
+        # Uppercase local constructors (`data Tag { State }`) and functions (`def State()`)
+        # are not in `tyMap`, so `State.value()` must consistently resolve module `State`
+        # regardless of whether another module also imports `State`.
+        runtime = str(Path(os.environ.get("SIDRA_RUNTIME", "build/libsidra_runtime.a")).resolve())
+        exe = self.app / ("out.exe" if os.name == "nt" else "out")
+        (self.src / "State.sdr").write_text("pub def value(): Int = 42\npub def other(): Int = 5\n")
+        for kind, decl in [("ctor", "data Tag { State }"), ("func", "def State(): Int = 1")]:
+            for imp in ("implicit", "other", "explicit"):
+                with self.subTest(kind=kind, imp=imp):
+                    (self.src / "helper.sdr").write_text(
+                        ("use State.other\n" if imp == "explicit" else "")
+                        + decl + "\n"
+                        + "pub def get(): Int = State.value()\n"
+                    )
+                    self.main.write_text(
+                        ("use State.other\n" if imp == "other" else "")
+                        + "use helper.get\n"
+                        + "def main(): Int = get()\n"
+                    )
+                    self.cli("check", "--no-cache")
+                    self.cli("build", "--no-cache", "--dev", "--runtime", runtime, "-o", str(exe))
+                    rc = subprocess.run([exe], cwd=self.app, timeout=10).returncode
+                    self.assertEqual(rc, 42)
+
+    def test_for_loop_invariant_outer_scope_module(self):
+        # `for state in ... invariant (state.ok())` evaluates `invariant` in the outer
+        # scope (matching `rewriteFormInMod`), so `state.ok()` still loads `src/state.sdr`.
+        runtime = str(Path(os.environ.get("SIDRA_RUNTIME", "build/libsidra_runtime.a")).resolve())
+        exe = self.app / ("out.exe" if os.name == "nt" else "out")
+        (self.src / "state.sdr").write_text("pub def ok(): Bool = true\n")
+        self.main.write_text(
+            "def main(): Int = {\n"
+            "    let acc = cell 0;\n"
+            "    for state in [1, 2] invariant (state.ok()) {\n"
+            "        acc <- @acc + state\n"
+            "    };\n"
+            "    @acc\n"
+            "}\n"
+        )
+        self.cli("check", "--no-cache")
+        self.cli("build", "--no-cache", "--dev", "--contracts=check", "--runtime", runtime, "-o", str(exe))
+        rc = subprocess.run([exe], cwd=self.app, timeout=10).returncode
+        self.assertEqual(rc, 3)
+
+    def test_lsp_overlay_case_exact_on_disk_and_unsaved(self):
+        # Opening an on-disk `src/state.sdr` in LSP must never satisfy `State` on
+        # case-insensitive filesystems, while truly unsaved exact-case overlays still work.
+        for case in ("wrong", "unsaved", "unsaved_wrong", "glob"):
+            with self.subTest(case=case):
+                proj = self.root / f"lsp_case_{case}"
+                src = proj / "src"
+                src.mkdir(parents=True)
+                (proj / "sidra.toml").write_text('name = "app"\nversion = "0.1.0"\n')
+                main_f = src / "main.sdr"
+                mod_f = src / "state.sdr"
+                if case == "glob":
+                    (src / "eff_def.sdr").write_text("pub effect State { def get(): Int }\n")
+                    (src / "helper.sdr").write_text(
+                        "use eff_def.*\npub def readState(): Int / State = State.get()\n"
+                    )
+                    mod_txt = "use helper.readState\nuse eff_def.State\npub def value(): Int / State = readState()\n"
+                    main_txt = (
+                        "use state.value\nuse eff_def.State\n"
+                        "def main(): Int = match value() { v -> v, effect State.get() -> resume(42) }\n"
+                    )
+                else:
+                    mod_txt = "pub def value(): Int = 42\n"
+                    mod_ref = "State" if case in ("wrong", "unsaved_wrong") else "state"
+                    main_txt = f"use {mod_ref}.value\ndef main(): Int = value()\n"
+                if not case.startswith("unsaved"):
+                    mod_f.write_text(mod_txt)
+                main_f.write_text(main_txt)
+
+                client = LspClient(SIDRA, str(proj), ["--stdio"])
+                def notify(kind, path, text, ver):
+                    item = {"uri": path.as_uri(), "version": ver}
+                    if kind == "didOpen":
+                        item.update({"text": text, "languageId": "sidra"})
+                    params = {"textDocument": item}
+                    if kind == "didChange":
+                        params["contentChanges"] = [{"text": text}]
+                    client.notifications.clear()
+                    client.notify("textDocument/" + kind, params)
+                    client.sync()
+                    batches = client.diags_for(main_f.as_uri())
+                    return [d["message"] for d in batches[-1]] if batches else None
+
+                try:
+                    client.request("initialize", {"rootUri": proj.as_uri(), "capabilities": {}})
+                    client.notify("initialized", {})
+                    d1 = notify("didOpen", main_f, main_txt, 1)
+                    d2 = notify("didOpen", mod_f, mod_txt, 1)
+                    d3 = notify("didChange", main_f, main_txt + "// edit1\n", 2)
+                    d4 = notify("didClose", mod_f, "", 2)
+                    d5 = notify("didChange", main_f, main_txt + "// edit2\n", 3)
+                finally:
+                    client.proc.terminate()
+                    client.proc.wait(timeout=5)
+                    for stream in (client.proc.stdin, client.proc.stdout, client.proc.stderr):
+                        stream.close()
+
+                if case == "glob":
+                    for msgs in (d1, d3, d5):
+                        self.assertEqual(msgs, [])
+                    for msgs in (d2, d4):
+                        if msgs is not None:
+                            self.assertEqual(msgs, [])
+                elif case in ("wrong", "unsaved_wrong"):
+                    for msgs in (d1, d3, d5):
+                        self.assertIsNotNone(msgs)
+                        self.assertTrue(any("not found in module 'State'" in m for m in msgs), msgs)
+                    for msgs in (d2, d4):
+                        if msgs is not None:
+                            self.assertTrue(any("not found in module 'State'" in m for m in msgs), msgs)
+                else:
+                    self.assertIsNotNone(d1)
+                    self.assertTrue(any("not found in module 'state'" in m for m in d1), d1)
+                    self.assertEqual(d2, [])
+                    self.assertEqual(d3, [])
+                    self.assertIsNotNone(d4)
+                    self.assertTrue(any("not found in module 'state'" in m for m in d4), d4)
+                    self.assertIsNotNone(d5)
+                    self.assertTrue(any("not found in module 'state'" in m for m in d5), d5)
+
+    def test_case_rename_invalidates_project_build_cache_and_neg_probe_hits(self):
+        # 1. Warm builds for glob `effect State` + lowercase `src/state.sdr` must hit
+        #    `project_hit=1` (negative probe `src/State.sdr` uses exact-case check).
+        runtime = str(Path(os.environ.get("SIDRA_RUNTIME", "build/libsidra_runtime.a")).resolve())
+        out_bin = self.app / ("out.exe" if os.name == "nt" else "out")
+        (self.src / "eff_def.sdr").write_text("pub effect State { def get(): Int }\n")
+        (self.src / "helper.sdr").write_text("use eff_def.*\npub def readState(): Int / State = State.get()\n")
+        (self.src / "state.sdr").write_text(
+            "use helper.readState\nuse eff_def.State\npub def value(): Int / State = readState()\n"
+        )
+        self.main.write_text(
+            "use state.value\nuse eff_def.State\n"
+            "def main(): Int = match value() { v -> v, effect State.get() -> resume(42) }\n"
+        )
+        modes = [
+            ("check", ["check"], "check=hit"),
+            ("dev", ["build", "--dev", "--runtime", runtime, "-o", str(out_bin)], "project_hit=1"),
+            ("opt", ["build", "-O2", "--runtime", runtime, "-o", str(out_bin)], "project_hit=1"),
+            ("js", ["build", "--target", "js", "-o", str(self.app / "out.mjs")], "project_hit=1"),
+            ("wgc", ["build", "--target", "wasm-gc", "-o", str(self.app / "out.wasm")], "project_hit=1"),
+        ]
+        for mode, args, expected_hit in modes:
+            with self.subTest(neg_probe_hit=mode):
+                self.cli(*args)
+                warm = self.cli(*args)
+                self.assertIn(expected_hit, warm.stderr)
+
+        # 2. Renaming only the case of a leaf module file or its parent directory must
+        #    invalidate all build/check caches instead of returning stale `project_hit=1`.
+        lib_dir = self.src / "lib"
+        lib_dir.mkdir()
+        target = lib_dir / "state.sdr"
+        target.write_text("pub def value(): Int = 42\n")
+        self.main.write_text("use lib.state.value\ndef main(): Int = value()\n")
+        for variant in ("leaf", "parent"):
+            old_p, new_p = (target, lib_dir / "State.sdr") if variant == "leaf" else (lib_dir, self.src / "Lib")
+            for mode, args, expected_hit in modes:
+                with self.subTest(rename=variant, mode=mode):
+                    self.cli(*args)
+                    warm = self.cli(*args)
+                    self.assertIn(expected_hit, warm.stderr)
+                    old_p.rename(new_p)
+                    try:
+                        self.cli(*args, status=1)
+                        self.cli(*args, "--no-cache", status=1)
+                    finally:
+                        new_p.rename(old_p)
+                    self.cli(*args)
+
+    def test_external_root_case_alias_preserves_cache_hits(self):
+        # Exact-case validation must stop at each package's `srcRoot` boundary so an
+        # external env/home prefix alias (e.g. `MK_SUB_HOME` vs `mk_sub_home` on APFS,
+        # or Windows 8.3 `RUNNER~1`) never breaks `sdri_hit` / `check=hit` / `project_hit=1`,
+        # while intra-package renames under `srcRoot` still invalidate cleanly.
+        dep = self.root / "extdep"
+        (dep / "src").mkdir(parents=True)
+        (dep / "sidra.toml").write_text('name = "extdep"\nversion = "0.1.0"\n')
+        (dep / "src" / "api.sdr").write_text("pub def readVal(): Int = 7\n")
+        subprocess.run(["git", "init", "-q"], cwd=dep, check=True)
+        subprocess.run(["git", "add", "."], cwd=dep, check=True)
+        subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.org",
+                        "commit", "--no-gpg-sign", "-qm", "init"], cwd=dep, check=True)
+        subprocess.run(["git", "tag", "v0.1.0"], cwd=dep, check=True)
+
+        # Create physical `SIDRA_HOME` directory with uppercase spelling and pass
+        # lowercase spelling in `SIDRA_HOME` when the filesystem is case-insensitive.
+        upper_home = self.root / "MK_SUB_HOME"
+        upper_home.mkdir()
+        lower_home = self.root / "mk_sub_home"
+        home_to_use = lower_home if lower_home.exists() else upper_home
+
+        (self.src / "lib").mkdir()
+        sub = self.src / "lib" / "state.sdr"
+        sub.write_text("pub def localVal(): Int = 35\n")
+        self.manifest.write_text(
+            'name = "app"\nversion = "0.1.0"\nentry = "src/main.sdr"\n'
+            f'[deps]\nextdep = {{ git = "{dep.as_uri()}", version = "0.1.0" }}\n'
+        )
+        self.main.write_text(
+            "use lib.state.localVal\n"
+            "use extdep.api.readVal\n"
+            "def main(): Int = localVal() + readVal()\n"
+        )
+        runtime = str(Path(os.environ.get("SIDRA_RUNTIME", "build/libsidra_runtime.a")).resolve())
+        out_bin = self.app / ("out.exe" if os.name == "nt" else "out")
+        env = dict(os.environ, SIDRA_HOME=str(home_to_use),
+                   SIDRA_CACHE_DIR=str(self.root / "cache_alias"),
+                   SIDRA_CACHE_STATS="1", SIDRA_JOBS="1")
+
+        def run_cmd(*args, status=0):
+            r = subprocess.run([SIDRA, *args], cwd=self.app, env=env,
+                               capture_output=True, encoding="utf-8", timeout=35)
+            self.assertEqual(r.returncode, status, r.stdout + r.stderr)
+            return r
+
+        run_cmd("check")
+        self.main.write_text(
+            "use lib.state.localVal\n"
+            "use extdep.api.readVal\n"
+            "def main(): Int = localVal() + readVal() + 0\n"
+        )
+        r_sdri = run_cmd("check")
+        self.assertIn("check=sdri_hit", r_sdri.stderr)
+        r_hit = run_cmd("check")
+        self.assertIn("check=hit", r_hit.stderr)
+
+        # Native dev build under aliased SIDRA_HOME hits `project_hit=1`, yet renaming
+        # `lib/state.sdr` inside `srcRoot` still invalidates cleanly.
+        run_cmd("build", "--dev", "--runtime", runtime, "-o", str(out_bin))
+        r_proj = run_cmd("build", "--dev", "--runtime", runtime, "-o", str(out_bin))
+        self.assertIn("project_hit=1", r_proj.stderr)
+        renamed = self.src / "lib" / "State.sdr"
+        sub.rename(renamed)
+        try:
+            run_cmd("build", "--dev", "--runtime", runtime, "-o", str(out_bin), status=1)
+        finally:
+            renamed.rename(sub)
+        run_cmd("build", "--dev", "--runtime", runtime, "-o", str(out_bin))
+
 
 if __name__ == "__main__":
     SIDRA = str(Path(sys.argv.pop(1)).resolve())
