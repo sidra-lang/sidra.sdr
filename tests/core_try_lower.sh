@@ -1256,6 +1256,90 @@ else
     echo "  [verify-z3] skipped (z3 not on PATH)"
 fi
 
+# 4e. Tier A unification invariants: freestanding zero-$EffRes/$EffSlot, non-tail defer LIFO & shadowing hygiene
+cat > "$TMP_DIR/t4e_freestanding_try_zero_effres.sdr" << 'EOF'
+pub def fsOptLoop(a: Option Int, b: Option Int, n: Int): Option Int = {
+    let acc = cell 0;
+    let i = cell 0;
+    while (@i < n) {
+        let v = if (@i == 0) a? else b?;
+        acc <- @acc + v;
+        i <- @i + 1
+    };
+    Some(@acc)
+}
+
+pub def fsResLoop(a: Result Int Int, b: Result Int Int, n: Int): Result Int Int = {
+    let acc = cell 0;
+    let i = cell 0;
+    while (@i < n) {
+        let v = if (@i == 0) a? else b?;
+        acc <- @acc + v;
+        i <- @i + 1
+    };
+    Ok(@acc)
+}
+EOF
+"$SIDRA_BIN" --freestanding --no-project --no-cache -e "$TMP_DIR/t4e_freestanding_try_zero_effres.sdr" -o "$TMP_DIR/t4e_fs.ll"
+"$PYTHON" - "$TMP_DIR/t4e_fs.ll" << 'PY'
+import sys
+ll = open(sys.argv[1]).read()
+assert "EffRes" not in ll, "Tier A freestanding '?' IR unexpectedly contains EffRes"
+assert "EffSlot" not in ll, "Tier A freestanding '?' IR unexpectedly contains EffSlot"
+assert "sdr_eff_" not in ll, "Tier A freestanding '?' IR unexpectedly calls sdr_eff_*"
+PY
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t4f_nontail_defer_shadow_hygiene.sdr" << 'EOF'
+use std.str.intToStr
+
+def nonTailDeferAndShadow(x: Option Int, y: Option Int): String = {
+    let log = cell "";
+    let r = (() -> {
+        let a = 10;
+        let v = {
+            defer { log <- @log + "A" };
+            let a = x?;
+            defer { log <- @log + "B" };
+            let b = y?;
+            a + b
+        };
+        log <- @log + "C";
+        Some(a + v)
+    })();
+    (match r { Some(n) -> intToStr(n), None -> "N" }) + ":" + @log
+}
+
+def loopNonTailDeferTry(xs: List (Option Int)): String = {
+    let log = cell "";
+    let r = (() -> {
+        let acc = cell 0;
+        for o in xs {
+            let v = {
+                defer { log <- @log + "D" };
+                let x = o?;
+                if (x == 0) continue;
+                if (x < 0) break;
+                x
+            };
+            acc <- @acc + v
+        };
+        Some(@acc)
+    })();
+    (match r { Some(n) -> intToStr(n), None -> "N" }) + ":" + @log
+}
+
+def main(): Void = {
+    let a = nonTailDeferAndShadow(Some(3), Some(4));
+    let b = nonTailDeferAndShadow(None, Some(4));
+    let c = nonTailDeferAndShadow(Some(3), None);
+    let d = loopNonTailDeferTry([Some(2), Some(0), Some(5), Some(-1), Some(9)]);
+    let e = loopNonTailDeferTry([Some(2), None, Some(5)]);
+    printLn(a + "|" + b + "|" + c + "|" + d + "|" + e)
+}
+EOF
+run_all_backends "t4f_nontail_defer_shadow_hygiene" "$TMP_DIR/t4f_nontail_defer_shadow_hygiene.sdr" "17:BAC|N:A|N:BA|7:DDDD|N:DD"
+
 echo "--- [core_try_lower] 5. Concurrency (JOBS=1 vs JOBS=4) & .sdri cache consistency ---"
 
 PROJ_DIR="$TMP_DIR/proj_sdri"
