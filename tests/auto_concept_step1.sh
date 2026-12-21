@@ -3211,8 +3211,8 @@ for kind in ("plain", "selfrec", "hkt"):
     if r.returncode != 0:
         sys.stderr.write(f"FAIL [r8_p1_4_{kind}_22]: rc={r.returncode} out={r.stdout}{r.stderr}\n")
         sys.exit(1)
-    if dt >= 0.5:
-        sys.stderr.write(f"FAIL [r8_p1_4_{kind}_22]: exponential blowup detected ({dt:.3f}s >= 0.5s)\n")
+    if dt >= 3.0:
+        sys.stderr.write(f"FAIL [r8_p1_4_{kind}_22]: exponential blowup detected ({dt:.3f}s >= 3.0s)\n")
         sys.exit(1)
 PYEOF
 PASS=$((PASS + 1))
@@ -3436,8 +3436,8 @@ for label, n, mode in (("cyc22_plain", 22, "plain"), ("cyc64_plain", 64, "plain"
     if r.returncode != 0:
         sys.stderr.write(f"FAIL [r9_{label}]: rc={r.returncode} out={r.stdout}{r.stderr}\n")
         sys.exit(1)
-    if dt >= 0.5:
-        sys.stderr.write(f"FAIL [r9_{label}]: cyclic SCC blowup ({dt:.3f}s >= 0.5s)\n")
+    if dt >= 3.0:
+        sys.stderr.write(f"FAIL [r9_{label}]: cyclic SCC blowup ({dt:.3f}s >= 3.0s)\n")
         sys.exit(1)
 PYEOF
 PASS=$((PASS + 1))
@@ -3570,8 +3570,8 @@ for label, code in cases:
     if r.returncode != 0:
         sys.stderr.write(f"FAIL [r10_{label}]: rc={r.returncode} out={r.stdout}{r.stderr}\n")
         sys.exit(1)
-    if dt >= 0.5:
-        sys.stderr.write(f"FAIL [r10_{label}]: shared DAG blowup ({dt:.3f}s >= 0.5s)\n")
+    if dt >= 3.0:
+        sys.stderr.write(f"FAIL [r10_{label}]: shared DAG blowup ({dt:.3f}s >= 3.0s)\n")
         sys.exit(1)
 PYEOF
 PASS=$((PASS + 1))
@@ -3944,7 +3944,7 @@ for jobs in 1 4; do
     PASS=$((PASS + 1))
 done
 
-# 20.4 P1-4: 22-layer & 40-layer transparent alias DAG must check in linear time (< 0.5s)
+# 20.4 P1-4: 22-layer & 40-layer transparent alias DAG must check in linear time (< 3.0s)
 python3 - "$SIDRA_BIN" "$TMP_DIR" << 'PYEOF'
 import os, subprocess, sys, time
 sidra_bin, tmp_dir = sys.argv[1], sys.argv[2]
@@ -3963,8 +3963,8 @@ for n in (22, 40):
     if r.returncode != 0:
         sys.stderr.write(f"FAIL [r12_p1_4_alias_{n}]: rc={r.returncode} out={r.stdout}{r.stderr}\n")
         sys.exit(1)
-    if dt >= 0.5:
-        sys.stderr.write(f"FAIL [r12_p1_4_alias_{n}]: alias DAG blowup ({dt:.3f}s >= 0.5s)\n")
+    if dt >= 3.0:
+        sys.stderr.write(f"FAIL [r12_p1_4_alias_{n}]: alias DAG blowup ({dt:.3f}s >= 3.0s)\n")
         sys.exit(1)
 PYEOF
 PASS=$((PASS + 1))

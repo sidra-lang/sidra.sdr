@@ -1990,14 +1990,16 @@ __attribute__((noinline)) static void conc_stage_deferred_objects(uintptr_t *sla
     gc_write_barrier(slab_holder);
 }
 
+static const uintptr_t g_conc_rodata_sentinel = 0x50DA7A00CAFEBABEULL;
+
 __attribute__((noinline)) static void run_tsan_concurrent_tricolor_mark_body(void)
 {
     gc_enable_generational_atomic();
     gc_set_thresholds(64u * 1024u * 1024u, 128u * 1024u * 1024u);
 
-    /* 1. Build a rich Old-generation graph across nurseries, slabs, and large typed arrays */
-    uintptr_t *slab_holder = (uintptr_t *)gc_alloc_masked(1024, 0xFFULL);
-    for (size_t i = 0; i < 8; ++i) slab_holder[i] = 0;
+    /* 1. Build a rich Old-generation graph across nurseries, multi-chunk slabs, and large typed arrays */
+    uintptr_t *slab_holder = (uintptr_t *)gc_alloc_masked(1024, 0x1FFULL);
+    for (size_t i = 0; i < 9; ++i) slab_holder[i] = 0;
     int64_t h_slab = gc_handle_new(slab_holder);
 
     const size_t N_LARGE = 512u;
@@ -2046,6 +2048,20 @@ __attribute__((noinline)) static void run_tsan_concurrent_tricolor_mark_body(voi
         old_chain = (uintptr_t)n;
     }
     slab_holder[0] = old_chain;
+    /* Multi-chunk slab chain (~2,500 x 4000B = ~10 MiB spanning >=3 distinct 4 MiB chunks)
+     * with mixed cross-chunk heap edges and non-heap pointers (.rodata, low/high sentinels)
+     * to exercise O(1) cmark_chunk_index lookup and [min_heap_addr, max_heap_addr) fast-filter. */
+    uintptr_t multi_chunk_chain = 0;
+    for (size_t i = 0; i < 2500u; ++i) {
+        uintptr_t *cn = (uintptr_t *)gc_alloc_masked(4000, 0xFULL);
+        cn[0] = multi_chunk_chain;
+        cn[1] = (uintptr_t)&g_conc_rodata_sentinel;
+        cn[2] = (uintptr_t)0x1000ULL;
+        cn[3] = (uintptr_t)0x7FFFFFFFFFF0ULL;
+        cn[4] = 0x51C00000ULL + i;
+        multi_chunk_chain = (uintptr_t)cn;
+    }
+    slab_holder[8] = multi_chunk_chain;
     gc_write_barrier(slab_holder);
 
     /* Promote base graph (including old_cons_root) to Old */
@@ -2239,6 +2255,19 @@ __attribute__((noinline)) static void run_tsan_concurrent_tricolor_mark_body(voi
         }
         assert(scnt == 95u);
     }
+
+    cur = slab_holder[8];
+    cnt = 0;
+    while (cur != 0) {
+        uintptr_t *cn = (uintptr_t *)cur;
+        assert(cn[1] == (uintptr_t)&g_conc_rodata_sentinel);
+        assert(cn[2] == (uintptr_t)0x1000ULL);
+        assert(cn[3] == (uintptr_t)0x7FFFFFFFFFF0ULL);
+        assert(cn[4] == 0x51C00000ULL + (2499u - cnt));
+        cur = cn[0];
+        cnt++;
+    }
+    assert(cnt == 2500u);
 
     gc_handle_free(h_old_cons);
     gc_handle_free(h_large);
