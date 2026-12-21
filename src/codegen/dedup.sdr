@@ -1,0 +1,285 @@
+// Shared Incremental Worklist Function Deduplication Engine (`codegen.dedup`)
+//
+// Separates each function's immutable skeleton (hashed once, O(B) total) from its ordered
+// reference/relocation target slots, maintains a 128-bit position-sensitive XOR fingerprint
+// updated in O(1) per affected call site via small-to-large O(1)-spliced reverse
+// (caller, slot) edges, verifies exact skeleton + slot equality on bucket hits, and stops
+// only at the true fixed point.
+// Total work (assuming collision-free 128-bit hashes): O(B + (N + E) log E), zero body re-hashing.
+
+use std.control.forEach
+use std.option.{Some, None}
+use std.list.listRev
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}
+use std.map.{Map, mapNew, mapGet, mapInsert}
+use std.bytes.{Bytes, bytesLen, bytesGet}
+use fast_hash.formatHex128
+
+pub def dedupSelfSentinel(): Int = -1
+
+pub def dedupFmix64(x0: Int): Int = {
+    let x1 = (x0 ^ (x0 >>> 33)) * (-49064778989728563);
+    let x2 = (x1 ^ (x1 >>> 33)) * (-4265267296055464877);
+    x2 ^ (x2 >>> 33)
+}
+
+pub def dedupMixSlotLo(slotIdx: Int, targetVal: Int): Int =
+    dedupFmix64(((slotIdx + 1) * (-7046029288634856825)) ^ dedupFmix64(targetVal * 1609587929392839161 + (-4417276706812531889)))
+
+pub def dedupMixSlotHi(slotIdx: Int, targetVal: Int): Int =
+    dedupFmix64(((slotIdx + 1) * (-8796714831421723037)) ^ dedupFmix64(targetVal * (-4417276706812531889) + (-7046029288634856825)))
+
+pub def dedupBytesEqual(a: Bytes, b: Bytes): Bool = {
+    let n = bytesLen(a);
+    if (n != bytesLen(b)) false
+    else {
+        let eq = cell true;
+        let i = cell 0;
+        while (@i < n && @eq) {
+            let k = @i;
+            if (bytesGet(a, k) != bytesGet(b, k)) eq <- false;
+            i <- k + 1
+        };
+        @eq
+    }
+}
+
+pub def dedupSlotsEqual(a: MutArray Int, b: MutArray Int): Bool = {
+    let n = arrayLen(a);
+    if (n != arrayLen(b)) false
+    else {
+        let eq = cell true;
+        let i = cell 0;
+        while (@i < n && @eq) {
+            let k = @i;
+            if (arrayGet(a, k) != arrayGet(b, k)) eq <- false;
+            i <- k + 1
+        };
+        @eq
+    }
+}
+
+pub def dedupUfFind(parent: MutArray Int, x: Int): Int = {
+    let cur = cell x;
+    while (arrayGet(parent, @cur) != @cur) {
+        cur <- arrayGet(parent, @cur)
+    };
+    let root = @cur;
+    let p = cell x;
+    while (arrayGet(parent, @p) != root) {
+        let next = arrayGet(parent, @p);
+        arraySet(parent, @p, root);
+        p <- next
+    };
+    root
+}
+
+pub data DedupResult {
+    DedupResult {
+        drParent: MutArray Int,
+        drMerged: Int,
+        drVisits: Int,
+        drEdgeWalks: Int,
+        drSlotUpdates: Int,
+        drVerifySlots: Int,
+    },
+}
+
+/// Run small-to-large O(1)-spliced incremental worklist deduplication over `n` items.
+/// Each slot value in `slotTargets[idx]` is either:
+/// - `dedupSelfSentinel()` (`-1`) for self-references,
+/// - `< fixedBase` for immutable external/import targets, or
+/// - `fixedBase + calleeIdx` (`0 <= calleeIdx < n`, `calleeIdx != idx`) for dedupable edges.
+pub def runDedupWorklist(
+    n: Int,
+    fixedBase: Int,
+    kindKeys: MutArray String,
+    skelHashesLo: MutArray Int,
+    skelHashesHi: MutArray Int,
+    slotTargets: MutArray (MutArray Int),
+    skelEqual: (Int, Int) -> Bool
+): DedupResult = {
+    let parent: MutArray Int = arrayNew(n, 0);
+    if (n <= 1) {
+        if (n == 1) arraySet(parent, 0, 0);
+        DedupResult {
+            drParent: parent,
+            drMerged: 0,
+            drVisits: n,
+            drEdgeWalks: 0,
+            drSlotUpdates: 0,
+            drVerifySlots: 0,
+        }
+    } else {
+        let revHead: MutArray Int = arrayNew(n, -1);
+        let revTail: MutArray Int = arrayNew(n, -1);
+        let revCount: MutArray Int = arrayNew(n, 0);
+        let edgeCaller: Vec Int = vecNew();
+        let edgeSlot: Vec Int = vecNew();
+        let edgeNext: Vec Int = vecNew();
+        let fpLoArr: MutArray Int = arrayNew(n, 0);
+        let fpHiArr: MutArray Int = arrayNew(n, 0);
+
+        let initI = cell 0;
+        while (@initI < n) {
+            let idx = @initI;
+            arraySet(parent, idx, idx);
+            let fpLo = cell (arrayGet(skelHashesLo, idx));
+            let fpHi = cell (arrayGet(skelHashesHi, idx));
+            let slots = arrayGet(slotTargets, idx);
+            let k = arrayLen(slots);
+            let sj = cell 0;
+            while (@sj < k) {
+                let j = @sj;
+                let tVal = arrayGet(slots, j);
+                fpLo <- @fpLo ^ dedupMixSlotLo(j, tVal);
+                fpHi <- @fpHi ^ dedupMixSlotHi(j, tVal);
+                if (tVal >= fixedBase) {
+                    let callee = tVal - fixedBase;
+                    if (callee >= 0 && callee < n && callee != idx) {
+                        let eIdx = vecLen(edgeCaller);
+                        vecPush(edgeCaller, idx);
+                        vecPush(edgeSlot, j);
+                        vecPush(edgeNext, arrayGet(revHead, callee));
+                        arraySet(revHead, callee, eIdx);
+                        if (arrayGet(revTail, callee) < 0) arraySet(revTail, callee, eIdx);
+                        arraySet(revCount, callee, arrayGet(revCount, callee) + 1)
+                    }
+                };
+                sj <- j + 1
+            };
+            arraySet(fpLoArr, idx, @fpLo);
+            arraySet(fpHiArr, idx, @fpHi);
+            initI <- idx + 1
+        };
+
+        let qCap = n + 1;
+        let wlBuf: MutArray Int = arrayNew(qCap, 0);
+        let inWl: MutArray Bool = arrayNew(n, false);
+        let wlHead = cell 0;
+        let wlTail = cell 0;
+        let enqueueRep = (r: Int) -> {
+            let rep = dedupUfFind(parent, r);
+            if (!arrayGet(inWl, rep)) {
+                arraySet(inWl, rep, true);
+                let t = @wlTail;
+                arraySet(wlBuf, t, rep);
+                wlTail <- if (t + 1 == qCap) 0 else t + 1
+            }
+        };
+
+        let seedI = cell 0;
+        while (@seedI < n) {
+            enqueueRep(@seedI);
+            seedI <- @seedI + 1
+        };
+
+        let curHkey: MutArray String = arrayNew(n, "");
+        let buckets: Map String (List Int) = mapNew();
+        let totalMerged = cell 0;
+        let visits = cell 0;
+        let edgeWalks = cell 0;
+        let slotUpdates = cell 0;
+        let verifySlots = cell 0;
+
+        while (@wlHead != @wlTail) {
+            let h = @wlHead;
+            let idx = arrayGet(wlBuf, h);
+            wlHead <- if (h + 1 == qCap) 0 else h + 1;
+            arraySet(inWl, idx, false);
+            if (dedupUfFind(parent, idx) == idx) {
+                visits <- @visits + 1;
+                let kindK = arrayGet(kindKeys, idx);
+                let hkey = kindK + ":" + formatHex128(arrayGet(fpLoArr, idx), arrayGet(fpHiArr, idx));
+                let matched = cell (-1);
+                let keptRev: Cell (List Int) = cell Nil;
+                let idxSlots = arrayGet(slotTargets, idx);
+                match mapGet(buckets, hkey) {
+                    Some(cands) -> forEach(cands, candIdx -> {
+                        if (candIdx != idx && dedupUfFind(parent, candIdx) == candIdx && !arrayGet(inWl, candIdx) && arrayGet(curHkey, candIdx) == hkey) {
+                            keptRev <- Cons(candIdx, @keptRev);
+                            if (@matched < 0) {
+                                let cSlots = arrayGet(slotTargets, candIdx);
+                                verifySlots <- @verifySlots + arrayLen(idxSlots);
+                                if (arrayGet(kindKeys, candIdx) == kindK
+                                    && arrayLen(cSlots) == arrayLen(idxSlots)
+                                    && skelEqual(candIdx, idx)
+                                    && dedupSlotsEqual(cSlots, idxSlots)) {
+                                    matched <- candIdx
+                                }
+                            }
+                        }
+                    }),
+                    None -> (),
+                };
+                if (@matched >= 0) {
+                    let cand = @matched;
+                    totalMerged <- @totalMerged + 1;
+                    let idxCnt = arrayGet(revCount, idx);
+                    let candCnt = arrayGet(revCount, cand);
+                    let (winner, loser, replaceBucket) =
+                        if (idxCnt <= candCnt) (cand, idx, false)
+                        else (idx, cand, true);
+                    arraySet(parent, loser, winner);
+                    if (replaceBucket) {
+                        arraySet(curHkey, winner, hkey);
+                        let cleanedRev: Cell (List Int) = cell Nil;
+                        forEach(@keptRev, c -> if (c != loser) cleanedRev <- Cons(c, @cleanedRev));
+                        mapInsert(buckets, hkey, Cons(winner, @cleanedRev))
+                    } else {
+                        mapInsert(buckets, hkey, listRev(@keptRev))
+                    };
+                    let eCur = cell (arrayGet(revHead, loser));
+                    while (@eCur >= 0) {
+                        let e = @eCur;
+                        edgeWalks <- @edgeWalks + 1;
+                        let origCaller = vecGetOr(edgeCaller, e, 0);
+                        let slotIdx = vecGetOr(edgeSlot, e, 0);
+                        if (dedupUfFind(parent, origCaller) == origCaller) {
+                            let cSlots = arrayGet(slotTargets, origCaller);
+                            let oldVal = arrayGet(cSlots, slotIdx);
+                            let newVal = if (winner == origCaller) dedupSelfSentinel() else fixedBase + winner;
+                            slotUpdates <- @slotUpdates + 1;
+                            if (oldVal != newVal) {
+                                arraySet(cSlots, slotIdx, newVal);
+                                let lo0 = arrayGet(fpLoArr, origCaller);
+                                let hi0 = arrayGet(fpHiArr, origCaller);
+                                arraySet(fpLoArr, origCaller, lo0 ^ dedupMixSlotLo(slotIdx, oldVal) ^ dedupMixSlotLo(slotIdx, newVal));
+                                arraySet(fpHiArr, origCaller, hi0 ^ dedupMixSlotHi(slotIdx, oldVal) ^ dedupMixSlotHi(slotIdx, newVal));
+                                enqueueRep(origCaller)
+                            }
+                        };
+                        eCur <- vecGetOr(edgeNext, e, -1)
+                    };
+                    let lHead = arrayGet(revHead, loser);
+                    if (lHead >= 0) {
+                        let wTail = arrayGet(revTail, winner);
+                        if (wTail >= 0) {
+                            vecSet(edgeNext, wTail, lHead);
+                            arraySet(revTail, winner, arrayGet(revTail, loser))
+                        } else {
+                            arraySet(revHead, winner, lHead);
+                            arraySet(revTail, winner, arrayGet(revTail, loser))
+                        };
+                        arraySet(revCount, winner, arrayGet(revCount, winner) + arrayGet(revCount, loser));
+                        arraySet(revHead, loser, -1);
+                        arraySet(revTail, loser, -1);
+                        arraySet(revCount, loser, 0)
+                    }
+                } else {
+                    arraySet(curHkey, idx, hkey);
+                    mapInsert(buckets, hkey, Cons(idx, listRev(@keptRev)))
+                }
+            }
+        };
+
+        DedupResult {
+            drParent: parent,
+            drMerged: @totalMerged,
+            drVisits: @visits,
+            drEdgeWalks: @edgeWalks,
+            drSlotUpdates: @slotUpdates,
+            drVerifySlots: @verifySlots,
+        }
+    }
+}

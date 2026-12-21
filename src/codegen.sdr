@@ -18,7 +18,7 @@ use ast.{
     OpAdd, OpDiv, OpRem, OpAnd, OpOr, OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, UnNot, UnNeg, UnBitNot,
     VarDecl,
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct, patHasStrLit, patBoundNames,
-    anyChild
+    eachChild, anyChild
 }
 use infer.{
     VariantInfo, AdtInfo, findVariantByName, buildPairMap, unwrapTransparentNewtype
@@ -38,6 +38,8 @@ use codegen.shared.{
     sidraImplRawSymWithReserved, bootCtorsAnchorRawSym, collectFreestandingRtStorageSyms
 }
 use codegen.trmc.{TrmcCtorStep, TrmcHoleSite, TrmcPlan, analyzeTrmcFunction, tryMatchTrmcDirectCtor, tryMatchTrmcLetCtor}
+use codegen.dedup.{dedupSelfSentinel, dedupFmix64, dedupUfFind, runDedupWorklist}
+use core.walk.eachChildRev
 use core.escape.{EscapeTable, ParamEscapeSeed, finalParamEscapeTables, InlineCellPlan, emptyInlineCellPlan, computeInlineCellPlan}
 use core.reuse.{
     ReuseLayoutOracle, ReuseFromVar, ReuseSiteEntry,
@@ -1047,18 +1049,6 @@ def canEmitIntLitSwitch(scrutTy: Type, arms: List CoreArm): Bool =
 def shouldTrackPostCont(mctx: ModEmitCtx, fctx: FnEmitCtx): Bool =
     mapContains(@mctx.mcPostCallSafepointFns, fctx.fcName)
 
-def termNeedsPostPollAfterList(
-    mctx: ModEmitCtx,
-    scopePlans: Option (Map String ScopedAllocPlan),
-    es: List TaggedTerm,
-    contAfter: Bool,
-    budget: Cell Int
-): Bool = {
-    let cur = cell contAfter;
-    forEach(listRev(es), e -> cur <- termNeedsPostPollAfter(mctx, scopePlans, e, @cur, budget));
-    @cur
-}
-
 def termNeedsPostPollAfter(
     mctx: ModEmitCtx,
     scopePlans: Option (Map String ScopedAllocPlan),
@@ -1069,49 +1059,40 @@ def termNeedsPostPollAfter(
     if (@budget <= 0) true
     else {
         budget <- @budget - 1;
+        let go = (t: TaggedTerm, ca: Bool) -> termNeedsPostPollAfter(mctx, scopePlans, t, ca, budget);
+        let goRev = (t: TaggedTerm, ca: Bool) -> {
+            let cur = cell ca;
+            eachChildRev(t, c -> cur <- go(c, @cur));
+            @cur
+        };
         match tm.tnode {
-            TmLit(_) -> contAfter,
-            TmVar(_) -> contAfter,
-            TmGlobalVar(_) -> contAfter,
-            TmGetTag(e) -> termNeedsPostPollAfter(mctx, scopePlans, e, contAfter, budget),
-            TmUn(_, e) -> termNeedsPostPollAfter(mctx, scopePlans, e, contAfter, budget),
-            TmMakeCls(_, _, e) -> termNeedsPostPollAfter(mctx, scopePlans, e, contAfter, budget),
-            TmTuple(es) -> termNeedsPostPollAfterList(mctx, scopePlans, es, contAfter, budget),
-            TmMakeData(_, _, es, _, _) -> termNeedsPostPollAfterList(mctx, scopePlans, es, contAfter, budget),
-            TmBlock(es) -> termNeedsPostPollAfterList(mctx, scopePlans, es, contAfter, budget),
-            TmLet(_, v, b) -> {
-                let rb = termNeedsPostPollAfter(mctx, scopePlans, b, contAfter, budget);
-                termNeedsPostPollAfter(mctx, scopePlans, v, rb, budget)
-            },
+            TmLet(_, v, b) -> go(v, go(b, contAfter)),
             TmBin(op, l, r) -> {
-                let rr = termNeedsPostPollAfter(mctx, scopePlans, r, contAfter, budget);
+                let rr = go(r, contAfter);
                 let rNeed = match op {
                     OpAnd -> rr || contAfter,
                     OpOr -> rr || contAfter,
                     _ -> rr,
                 };
-                termNeedsPostPollAfter(mctx, scopePlans, l, rNeed, budget)
+                go(l, rNeed)
             },
             TmIf(c, t, e) -> {
-                let rt = termNeedsPostPollAfter(mctx, scopePlans, t, contAfter, budget);
-                let re = termNeedsPostPollAfter(mctx, scopePlans, e, contAfter, budget);
-                termNeedsPostPollAfter(mctx, scopePlans, c, rt || re, budget)
+                let rt = go(t, contAfter);
+                let re = go(e, contAfter);
+                go(c, rt || re)
             },
-            TmWhile(c, b) -> {
-                let hasHeaderPoll = termNeedsSafepoint(mctx, scopePlans, c) || termNeedsSafepoint(mctx, scopePlans, b);
-                !hasHeaderPoll
-            },
+            TmWhile(c, b) -> !(termNeedsSafepoint(mctx, scopePlans, c) || termNeedsSafepoint(mctx, scopePlans, b)),
             TmMatch(s, arms) -> {
                 let curFail = cell false;
                 forEach(listRev(arms), (a: CoreArm) -> {
-                    let bodyNeed = termNeedsPostPollAfter(mctx, scopePlans, a.caBody, contAfter, budget);
+                    let bodyNeed = go(a.caBody, contAfter);
                     let armNeed = match a.caGuard {
-                        Some(g) -> termNeedsPostPollAfter(mctx, scopePlans, g, bodyNeed || @curFail, budget),
+                        Some(g) -> go(g, bodyNeed || @curFail),
                         None -> bodyNeed,
                     };
                     if (armNeed) curFail <- true
                 });
-                termNeedsPostPollAfter(mctx, scopePlans, s, @curFail, budget)
+                go(s, @curFail)
             },
             TmApplyCls(_, _) -> true,
             TmApplyDir(vd, args) -> {
@@ -1132,8 +1113,11 @@ def termNeedsPostPollAfter(
                         }
                     ) else if (isKnownNonCallbackRuntimeIntrinsic(vd.vname)) contAfter
                     else true;
-                termNeedsPostPollAfterList(mctx, scopePlans, args, calleeNeed, budget)
+                let cur = cell calleeNeed;
+                forEach(listRev(args), a -> cur <- go(a, @cur));
+                @cur
             },
+            _ -> goRev(tm, contAfter),
         }
     }
 
@@ -3590,139 +3574,102 @@ def collectSafepointInfo(
     localMaySuspend: Cell Bool,
     localDirectSuspend: Cell Bool,
     tm: TaggedTerm
-): Void = match tm.tnode {
-    TmLit(_) -> (),
-    TmVar(_) -> (),
-    TmGlobalVar(_) -> (),
-    TmGetTag(e) -> collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, e),
-    TmUn(_, e) -> collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, e),
-    TmBin(OpAdd, l, r) if (isStringTerm(l)) -> {
-        let parts = flattenStrConcatParts(mctx, l, r);
-        match parts {
-            Nil -> (),
-            Cons(ConcatLit(_), Nil) -> (),
-            Cons(ConcatExpr(e), Nil) -> {
-                if (termUsesScopedPlans(scopePlans, e)) forceKeepSp <- true;
-                collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, e)
-            },
-            Cons(ConcatBool(e), Nil) ->
-                collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, e),
-            _ -> {
-                forceKeepSp <- true;
-                collectSafepointConcatParts(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, parts)
-            },
-        }
-    },
-    TmBin(_, l, r) -> {
-        match schemeBody(l.tscm) {
-            TyCon("String") -> match (l.tnode, r.tnode) {
-                (TmLit(LitStr(_)), _) -> (),
-                (_, TmLit(LitStr(_))) -> (),
-                _ -> forceKeepSp <- true,
-            },
-            _ -> (),
-        };
-        collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, l);
-        collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, r)
-    },
-    TmTuple(es) -> forEach(es, e -> collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, e)),
-    TmBlock(es) -> forEach(es, e -> collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, e)),
-    TmMakeData(_, _, es, _, _) -> forEach(es, e -> collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, e)),
-    TmLet(_, v, b) -> {
-        collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, v);
-        collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, b)
-    },
-    TmMakeCls(_, _, exp) ->
-        collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, exp),
-    TmIf(c, t, e) -> {
-        collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, c);
-        collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, t);
-        collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, e)
-    },
-    TmWhile(c, b) -> {
-        forceKeepSp <- true;
-        collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, c);
-        collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, b)
-    },
-    TmMatch(s, arms) -> {
-        collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, s);
-        forEach(arms, (a: CoreArm) -> {
-            forEach(a.caGuard, g -> collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, g));
-            collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, a.caBody)
-        })
-    },
-    TmApplyCls(c, args) -> {
-        hasNonLeafCall <- true;
-        forceKeepSp <- true;
-        localHasCallback <- true;
-        localMaySuspend <- true;
-        collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, c);
-        forEach(args, a -> collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, a))
-    },
-    TmApplyDir(vd, args) -> {
-        forEach(args, a -> collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, a));
-        let isShadowed = isShadowedBuiltinCall(mctx, vd.vname);
-        if (!isShadowed && vd.vname == "__sdr_invariant") ()
-        else if (!isShadowed && isPureBuiltinIntrinsic(vd.vname)) {
-            if (isVariableLengthIntrinsic(vd.vname)) forceKeepSp <- true
-        } else {
-            hasNonLeafCall <- true;
-            if (vd.vname == "main") {
-                forceKeepSp <- true;
-                localHasCallback <- true;
-                localMaySuspend <- true
-            } else if (mapContains(mctx.mcExterns, vd.vname)) {
-                forceKeepSp <- true;
-                localHasCallback <- true;
-                localMaySuspend <- true;
-                if (isFiberSpawnOrYieldCallee(vd.vname, mctx.mcExterns)) localDirectSuspend <- true
-            } else if (!isReservedIntrinsicName(vd.vname) && mapContains(mctx.mcFns, vd.vname)) {
-                if (isBuiltinHashStringFastCall(mctx, vd.vname, args, schemeBody(tm.tscm))) (
-                    match args {
-                        Cons(arg0, Nil) -> match arg0.tnode {
-                            TmLit(LitStr(_)) -> (),
-                            _ -> forceKeepSp <- true,
-                        },
-                        _ -> forceKeepSp <- true,
-                    }
-                )
-                else match mapGet(fnIdMap, vd.vname) {
-                    Some(cid) -> {
-                        if (cid == selfId) hasSelfEdge <- true;
-                        if (!mapContains(seenCallee, cid)) {
-                            mapInsert(seenCallee, cid, true);
-                            calleesRev <- Cons(cid, @calleesRev)
-                        }
-                    },
-                    None -> {
-                        forceKeepSp <- true;
-                        localHasCallback <- true;
-                        localMaySuspend <- true
-                    },
-                }
-            } else {
-                forceKeepSp <- true;
-                if (!isKnownNonCallbackRuntimeIntrinsic(vd.vname)) localHasCallback <- true;
-                if (!isKnownNonSuspendingRuntimeIntrinsic(vd.vname)) localMaySuspend <- true;
-                if (isFiberSpawnOrYieldCallee(vd.vname, mctx.mcExterns)) localDirectSuspend <- true
+): Void = {
+    let rec = (c: TaggedTerm) -> collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, c);
+    match tm.tnode {
+        TmBin(OpAdd, l, r) if (isStringTerm(l)) -> {
+            let parts = flattenStrConcatParts(mctx, l, r);
+            match parts {
+                Nil -> (),
+                Cons(ConcatLit(_), Nil) -> (),
+                Cons(ConcatExpr(e), Nil) -> {
+                    if (termUsesScopedPlans(scopePlans, e)) forceKeepSp <- true;
+                    rec(e)
+                },
+                Cons(ConcatBool(e), Nil) -> rec(e),
+                _ -> {
+                    forceKeepSp <- true;
+                    collectSafepointConcatParts(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, parts)
+                },
             }
-        }
-    },
+        },
+        TmBin(_, l, r) -> {
+            match schemeBody(l.tscm) {
+                TyCon("String") -> match (l.tnode, r.tnode) {
+                    (TmLit(LitStr(_)), _) -> (),
+                    (_, TmLit(LitStr(_))) -> (),
+                    _ -> forceKeepSp <- true,
+                },
+                _ -> (),
+            };
+            eachChild(tm, rec)
+        },
+        TmWhile(_, _) -> {
+            forceKeepSp <- true;
+            eachChild(tm, rec)
+        },
+        TmApplyCls(_, _) -> {
+            hasNonLeafCall <- true;
+            forceKeepSp <- true;
+            localHasCallback <- true;
+            localMaySuspend <- true;
+            eachChild(tm, rec)
+        },
+        TmApplyDir(vd, args) -> {
+            forEach(args, rec);
+            let isShadowed = isShadowedBuiltinCall(mctx, vd.vname);
+            if (!isShadowed && vd.vname == "__sdr_invariant") ()
+            else if (!isShadowed && isPureBuiltinIntrinsic(vd.vname)) {
+                if (isVariableLengthIntrinsic(vd.vname)) forceKeepSp <- true
+            } else {
+                hasNonLeafCall <- true;
+                if (vd.vname == "main") {
+                    forceKeepSp <- true;
+                    localHasCallback <- true;
+                    localMaySuspend <- true
+                } else if (mapContains(mctx.mcExterns, vd.vname)) {
+                    forceKeepSp <- true;
+                    localHasCallback <- true;
+                    localMaySuspend <- true;
+                    if (isFiberSpawnOrYieldCallee(vd.vname, mctx.mcExterns)) localDirectSuspend <- true
+                } else if (!isReservedIntrinsicName(vd.vname) && mapContains(mctx.mcFns, vd.vname)) {
+                    if (isBuiltinHashStringFastCall(mctx, vd.vname, args, schemeBody(tm.tscm))) (
+                        match args {
+                            Cons(arg0, Nil) -> match arg0.tnode {
+                                TmLit(LitStr(_)) -> (),
+                                _ -> forceKeepSp <- true,
+                            },
+                            _ -> forceKeepSp <- true,
+                        }
+                    )
+                    else match mapGet(fnIdMap, vd.vname) {
+                        Some(cid) -> {
+                            if (cid == selfId) hasSelfEdge <- true;
+                            if (!mapContains(seenCallee, cid)) {
+                                mapInsert(seenCallee, cid, true);
+                                calleesRev <- Cons(cid, @calleesRev)
+                            }
+                        },
+                        None -> {
+                            forceKeepSp <- true;
+                            localHasCallback <- true;
+                            localMaySuspend <- true
+                        },
+                    }
+                } else {
+                    forceKeepSp <- true;
+                    if (!isKnownNonCallbackRuntimeIntrinsic(vd.vname)) localHasCallback <- true;
+                    if (!isKnownNonSuspendingRuntimeIntrinsic(vd.vname)) localMaySuspend <- true;
+                    if (isFiberSpawnOrYieldCallee(vd.vname, mctx.mcExterns)) localDirectSuspend <- true
+                }
+            }
+        },
+        _ -> eachChild(tm, rec),
+    }
 }
 
 // Worst-case call steps along any path before hitting an entry safepoint (saturating at 1000).
 def termCallSteps(mctx: ModEmitCtx, keepSpMap: Map String Bool, stepsMap: Map String Int, tm: TaggedTerm): Int = match tm.tnode {
-    TmLit(_) -> 0,
-    TmVar(_) -> 0,
-    TmGlobalVar(_) -> 0,
-    TmGetTag(e) -> termCallSteps(mctx, keepSpMap, stepsMap, e),
-    TmUn(_, e) -> termCallSteps(mctx, keepSpMap, stepsMap, e),
-    TmBin(_, l, r) -> satAddSteps(termCallSteps(mctx, keepSpMap, stepsMap, l), termCallSteps(mctx, keepSpMap, stepsMap, r)),
-    TmTuple(es) -> listCallSteps(mctx, keepSpMap, stepsMap, es, 0),
-    TmBlock(es) -> listCallSteps(mctx, keepSpMap, stepsMap, es, 0),
-    TmMakeData(_, _, es, _, _) -> listCallSteps(mctx, keepSpMap, stepsMap, es, 0),
-    TmLet(_, v, b) -> satAddSteps(termCallSteps(mctx, keepSpMap, stepsMap, v), termCallSteps(mctx, keepSpMap, stepsMap, b)),
-    TmMakeCls(_, _, exp) -> termCallSteps(mctx, keepSpMap, stepsMap, exp),
     TmIf(c, t, e) -> {
         let cs = termCallSteps(mctx, keepSpMap, stepsMap, c);
         let ts = termCallSteps(mctx, keepSpMap, stepsMap, t);
@@ -3755,6 +3702,11 @@ def termCallSteps(mctx: ModEmitCtx, keepSpMap: Map String Bool, stepsMap: Map St
                 satAddSteps(argSteps, satAddSteps(1, cs))
             }
         } else 1000
+    },
+    _ -> {
+        let acc = cell 0;
+        eachChild(tm, c -> if (@acc < 1000) acc <- satAddSteps(@acc, termCallSteps(mctx, keepSpMap, stepsMap, c)));
+        @acc
     },
 }
 
@@ -3796,138 +3748,127 @@ def scanTailAndUnwindCalls(
     reentIn: Bool,
     hasTailRec: Cell Bool,
     needsUnwindPoll: Cell Bool
-): Bool = match tm.tnode {
-    TmLit(_) -> reentIn,
-    TmVar(_) -> reentIn,
-    TmGlobalVar(_) -> reentIn,
-    TmGetTag(e) -> scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, e, false, reentIn, hasTailRec, needsUnwindPoll),
-    TmUn(_, e) -> scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, e, false, reentIn, hasTailRec, needsUnwindPoll),
-    TmBin(op, l, r) -> {
-        let rl = scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, l, false, reentIn, hasTailRec, needsUnwindPoll);
-        let rInTail = match op {
-            OpAnd -> inTail,
-            OpOr -> inTail,
-            _ -> false,
-        };
-        let rr = scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, r, rInTail, rl, hasTailRec, needsUnwindPoll);
-        match op {
-            OpAnd -> rl || rr,
-            OpOr -> rl || rr,
-            _ -> rr,
-        }
-    },
-    TmTuple(es) -> {
-        let cur = cell reentIn;
-        forEach(es, e -> cur <- scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, e, false, @cur, hasTailRec, needsUnwindPoll));
-        @cur
-    },
-    TmMakeData(_, _, es, _, _) -> {
-        let cur = cell reentIn;
-        forEach(es, e -> cur <- scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, e, false, @cur, hasTailRec, needsUnwindPoll));
-        @cur
-    },
-    TmBlock(items) -> {
-        let len = listLen(items);
-        let cur = cell reentIn;
-        eachListIndexed(items, (i: Int, it: TaggedTerm) ->
-            cur <- scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, it, inTail && (i + 1 == len), @cur, hasTailRec, needsUnwindPoll)
-        );
-        @cur
-    },
-    TmLet(_, v, b) -> {
-        let rv = scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, v, false, reentIn, hasTailRec, needsUnwindPoll);
-        scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, b, inTail, rv, hasTailRec, needsUnwindPoll)
-    },
-    TmMakeCls(vd, cls, exp) -> {
-        let stackAlloc = match cls.clsFvs {
-            Nil -> false,
-            _ -> isStackAlloc(mctx.mcEscape, fnName, vd.vname),
-        };
-        scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, exp, inTail && !stackAlloc, reentIn, hasTailRec, needsUnwindPoll)
-    },
-    TmIf(c, t, e) -> {
-        let rc = scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, c, false, reentIn, hasTailRec, needsUnwindPoll);
-        let rt = scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, t, inTail, rc, hasTailRec, needsUnwindPoll);
-        let re = scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, e, inTail, rc, hasTailRec, needsUnwindPoll);
-        rt || re
-    },
-    TmWhile(c, b) -> {
-        // Emitter places the loop safepoint poll at the top of `while.cond`, BEFORE evaluating `c`.
-        let scopePlans = mapGet(mctx.mcEscape.escFnScopedAllocs, fnName);
-        let hasHeaderPoll = termNeedsSafepoint(mctx, scopePlans, c) || termNeedsSafepoint(mctx, scopePlans, b);
-        let condIn0 = if (hasHeaderPoll) false else reentIn;
-        let rc1 = scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, c, false, condIn0, hasTailRec, needsUnwindPoll);
-        let rb = scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, b, false, rc1, hasTailRec, needsUnwindPoll);
-        if (!hasHeaderPoll && rb && !condIn0) {
-            let rc2 = scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, c, false, true, hasTailRec, needsUnwindPoll);
-            let _ = scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, b, false, rc2, hasTailRec, needsUnwindPoll);
-            rc1 || rc2
-        } else rc1
-    },
-    TmMatch(s, arms) -> {
-        let rs = scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, s, false, reentIn, hasTailRec, needsUnwindPoll);
-        let curIn = cell rs;
-        let anyArmOut = cell false;
-        forEach(arms, (a: CoreArm) -> {
-            let armIn = match a.caGuard {
-                Some(g) -> {
-                    let rg = scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, g, false, @curIn, hasTailRec, needsUnwindPoll);
-                    // Preserve pattern-mismatch edge (@curIn) merged with guard-false edge (rg) for later arms
-                    curIn <- @curIn || rg;
-                    rg
-                },
-                None -> @curIn,
+): Bool = {
+    let go = (t: TaggedTerm, tl: Bool, ri: Bool) ->
+        scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, t, tl, ri, hasTailRec, needsUnwindPoll);
+    match tm.tnode {
+        TmBin(op, l, r) -> {
+            let rl = go(l, false, reentIn);
+            let rInTail = match op {
+                OpAnd -> inTail,
+                OpOr -> inTail,
+                _ -> false,
             };
-            let ab = scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, a.caBody, inTail, armIn, hasTailRec, needsUnwindPoll);
-            if (ab) anyArmOut <- true
-        });
-        @anyArmOut
-    },
-    TmApplyCls(c, args) -> {
-        let rc = scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, c, false, reentIn, hasTailRec, needsUnwindPoll);
-        let cur = cell rc;
-        forEach(args, a -> cur <- scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, a, false, @cur, hasTailRec, needsUnwindPoll));
-        // Unknown closure target may itself be a poll-elided wrapper (e.g. `shortWrap`)
-        if (@cur) needsUnwindPoll <- true;
-        if (inTail) { hasTailRec <- true; false } else true
-    },
-    TmApplyDir(vd, args) -> {
-        let cur = cell reentIn;
-        forEach(args, a -> cur <- scanTailAndUnwindCalls(mctx, fnName, cyclicSccMap, canReachCbMap, elidedFnMap, keepSpMap, a, false, @cur, hasTailRec, needsUnwindPoll));
-        let reentAfterArgs = @cur;
-        let isShadowed = isShadowedBuiltinCall(mctx, vd.vname);
-        if (!isShadowed && (vd.vname == "withForeignPtr" || vd.vname == "withAlloca")) {
-            if (reentAfterArgs) needsUnwindPoll <- true;
-            true
-        } else if (!isShadowed && isPureBuiltinIntrinsic(vd.vname)) {
-            reentAfterArgs
-        } else if (mapContains(mctx.mcExterns, vd.vname)) {
-            if (reentAfterArgs) needsUnwindPoll <- true;
-            !inTail
-        } else if (!isReservedIntrinsicName(vd.vname) && mapContains(mctx.mcFns, vd.vname)) {
-            if (isBuiltinHashStringFastCall(mctx, vd.vname, args, schemeBody(tm.tscm))) {
-                reentAfterArgs
-            } else {
-                let isElided = mapContains(elidedFnMap, vd.vname);
-                let isPolled = mapContains(keepSpMap, vd.vname);
-                let isReentCallee = isSameCyclicSccMap(cyclicSccMap, fnName, vd.vname) || mapContains(canReachCbMap, vd.vname);
-                if (isElided && reentAfterArgs) needsUnwindPoll <- true;
-                if (isReentCallee) {
-                    if (inTail) { hasTailRec <- true; false } else true
-                } else if (isPolled) {
-                    // Non-reentrant callee with its own entry safepoint poll resets any prior unwind debt
-                    false
-                } else {
-                    reentAfterArgs
-                }
+            let rr = go(r, rInTail, rl);
+            match op {
+                OpAnd -> rl || rr,
+                OpOr -> rl || rr,
+                _ -> rr,
             }
-        } else if (!isKnownNonCallbackRuntimeIntrinsic(vd.vname)) {
-            if (reentAfterArgs) needsUnwindPoll <- true;
-            true
-        } else {
-            reentAfterArgs
-        }
-    },
+        },
+        TmBlock(items) -> {
+            let len = listLen(items);
+            let cur = cell reentIn;
+            eachListIndexed(items, (i: Int, it: TaggedTerm) ->
+                cur <- go(it, inTail && (i + 1 == len), @cur)
+            );
+            @cur
+        },
+        TmLet(_, v, b) -> go(b, inTail, go(v, false, reentIn)),
+        TmMakeCls(vd, cls, exp) -> {
+            let stackAlloc = match cls.clsFvs {
+                Nil -> false,
+                _ -> isStackAlloc(mctx.mcEscape, fnName, vd.vname),
+            };
+            go(exp, inTail && !stackAlloc, reentIn)
+        },
+        TmIf(c, t, e) -> {
+            let rc = go(c, false, reentIn);
+            let rt = go(t, inTail, rc);
+            let re = go(e, inTail, rc);
+            rt || re
+        },
+        TmWhile(c, b) -> {
+            // Emitter places the loop safepoint poll at the top of `while.cond`, BEFORE evaluating `c`.
+            let scopePlans = mapGet(mctx.mcEscape.escFnScopedAllocs, fnName);
+            let hasHeaderPoll = termNeedsSafepoint(mctx, scopePlans, c) || termNeedsSafepoint(mctx, scopePlans, b);
+            let condIn0 = if (hasHeaderPoll) false else reentIn;
+            let rc1 = go(c, false, condIn0);
+            let rb = go(b, false, rc1);
+            if (!hasHeaderPoll && rb && !condIn0) {
+                let rc2 = go(c, false, true);
+                let _ = go(b, false, rc2);
+                rc1 || rc2
+            } else rc1
+        },
+        TmMatch(s, arms) -> {
+            let rs = go(s, false, reentIn);
+            let curIn = cell rs;
+            let anyArmOut = cell false;
+            forEach(arms, (a: CoreArm) -> {
+                let armIn = match a.caGuard {
+                    Some(g) -> {
+                        let rg = go(g, false, @curIn);
+                        // Preserve pattern-mismatch edge (@curIn) merged with guard-false edge (rg) for later arms
+                        curIn <- @curIn || rg;
+                        rg
+                    },
+                    None -> @curIn,
+                };
+                if (go(a.caBody, inTail, armIn)) anyArmOut <- true
+            });
+            @anyArmOut
+        },
+        TmApplyCls(c, args) -> {
+            let cur = cell (go(c, false, reentIn));
+            forEach(args, a -> cur <- go(a, false, @cur));
+            // Unknown closure target may itself be a poll-elided wrapper (e.g. `shortWrap`)
+            if (@cur) needsUnwindPoll <- true;
+            if (inTail) { hasTailRec <- true; false } else true
+        },
+        TmApplyDir(vd, args) -> {
+            let cur = cell reentIn;
+            forEach(args, a -> cur <- go(a, false, @cur));
+            let reentAfterArgs = @cur;
+            let isShadowed = isShadowedBuiltinCall(mctx, vd.vname);
+            if (!isShadowed && (vd.vname == "withForeignPtr" || vd.vname == "withAlloca")) {
+                if (reentAfterArgs) needsUnwindPoll <- true;
+                true
+            } else if (!isShadowed && isPureBuiltinIntrinsic(vd.vname)) {
+                reentAfterArgs
+            } else if (mapContains(mctx.mcExterns, vd.vname)) {
+                if (reentAfterArgs) needsUnwindPoll <- true;
+                !inTail
+            } else if (!isReservedIntrinsicName(vd.vname) && mapContains(mctx.mcFns, vd.vname)) {
+                if (isBuiltinHashStringFastCall(mctx, vd.vname, args, schemeBody(tm.tscm))) {
+                    reentAfterArgs
+                } else {
+                    let isElided = mapContains(elidedFnMap, vd.vname);
+                    let isPolled = mapContains(keepSpMap, vd.vname);
+                    let isReentCallee = isSameCyclicSccMap(cyclicSccMap, fnName, vd.vname) || mapContains(canReachCbMap, vd.vname);
+                    if (isElided && reentAfterArgs) needsUnwindPoll <- true;
+                    if (isReentCallee) {
+                        if (inTail) { hasTailRec <- true; false } else true
+                    } else if (isPolled) {
+                        // Non-reentrant callee with its own entry safepoint poll resets any prior unwind debt
+                        false
+                    } else {
+                        reentAfterArgs
+                    }
+                }
+            } else if (!isKnownNonCallbackRuntimeIntrinsic(vd.vname)) {
+                if (reentAfterArgs) needsUnwindPoll <- true;
+                true
+            } else {
+                reentAfterArgs
+            }
+        },
+        _ -> {
+            let cur = cell reentIn;
+            eachChild(tm, c -> cur <- go(c, false, @cur));
+            @cur
+        },
+    }
 }
 
 // Single-CGU bottom-up SCC analysis computing:
@@ -5680,56 +5621,15 @@ data CodegenModuleEnv {
     cmeOpts: CodegenOpts,
 }
 
-pub def collectCallbackFnsInTerm(tm: TaggedTerm, coreFns: Map String FunDef, out: Map String Bool): Void = match tm.tnode {
-    TmLit(_) -> (),
-    TmVar(_) -> (),
-    TmGlobalVar(_) -> (),
-    TmGetTag(e) -> collectCallbackFnsInTerm(e, coreFns, out),
-    TmUn(_, e) -> collectCallbackFnsInTerm(e, coreFns, out),
-    TmBin(_, l, r) -> {
-        collectCallbackFnsInTerm(l, coreFns, out);
-        collectCallbackFnsInTerm(r, coreFns, out)
-    },
-    TmTuple(es) -> forEach(es, e -> collectCallbackFnsInTerm(e, coreFns, out)),
-    TmBlock(es) -> forEach(es, e -> collectCallbackFnsInTerm(e, coreFns, out)),
-    TmMakeData(_, _, es, _, _) -> forEach(es, e -> collectCallbackFnsInTerm(e, coreFns, out)),
-    TmMakeCls(_, _, b) -> collectCallbackFnsInTerm(b, coreFns, out),
-    TmApplyCls(c, es) -> {
-        collectCallbackFnsInTerm(c, coreFns, out);
-        forEach(es, e -> collectCallbackFnsInTerm(e, coreFns, out))
-    },
-    TmApplyDir(vd, es) -> {
-        if (vd.vname == "cFnPtrTyped") {
-            match es {
-                Cons(a0, _) -> match a0.tnode {
-                    TmLit(LitStr(tnm)) if (mapContains(coreFns, tnm)) -> mapInsert(out, tnm, true),
-                    _ -> (),
-                },
-                Nil -> (),
-            }
-        };
-        forEach(es, e -> collectCallbackFnsInTerm(e, coreFns, out))
-    },
-    TmLet(_, v, b) -> {
-        collectCallbackFnsInTerm(v, coreFns, out);
-        collectCallbackFnsInTerm(b, coreFns, out)
-    },
-    TmIf(c, t, e) -> {
-        collectCallbackFnsInTerm(c, coreFns, out);
-        collectCallbackFnsInTerm(t, coreFns, out);
-        collectCallbackFnsInTerm(e, coreFns, out)
-    },
-    TmWhile(c, b) -> {
-        collectCallbackFnsInTerm(c, coreFns, out);
-        collectCallbackFnsInTerm(b, coreFns, out)
-    },
-    TmMatch(s, arms) -> {
-        collectCallbackFnsInTerm(s, coreFns, out);
-        forEach(arms, (a: CoreArm) -> {
-            forEach(a.caGuard, g -> collectCallbackFnsInTerm(g, coreFns, out));
-            collectCallbackFnsInTerm(a.caBody, coreFns, out)
-        })
-    },
+pub def collectCallbackFnsInTerm(tm: TaggedTerm, coreFns: Map String FunDef, out: Map String Bool): Void = {
+    match tm.tnode {
+        TmApplyDir(vd, Cons(a0, _)) if (vd.vname == "cFnPtrTyped") -> match a0.tnode {
+            TmLit(LitStr(tnm)) if (mapContains(coreFns, tnm)) -> mapInsert(out, tnm, true),
+            _ -> (),
+        },
+        _ -> (),
+    };
+    eachChild(tm, c -> collectCallbackFnsInTerm(c, coreFns, out))
 }
 
 def collectCallbackFnsInProgMap(prog: CoreProgram, extraCallbackFns: List String): Map String Bool = {
@@ -5814,91 +5714,69 @@ def scanReachableFiberUsage(
     foundFiber: Cell Bool
 ): Void =
     if (@foundFiber) ()
-    else match tm.tnode {
-        TmLit(_) -> (),
-        TmGlobalVar(_) -> (),
-        TmVar(nm) ->
+    else {
+        let go = (c: TaggedTerm) -> scanReachableFiberUsage(c, prog, guardVars, visitedFns, workRev, foundFiber);
+        let markSym = (nm: String) ->
             if (isFiberSpawnOrYieldCallee(nm, prog.coreExterns)) { foundFiber <- true }
             else if (mapContains(prog.coreFns, nm) && !mapContains(visitedFns, nm)) {
                 mapInsert(visitedFns, nm, true);
                 workRev <- Cons(nm, @workRev)
-            },
-        TmGetTag(e) -> scanReachableFiberUsage(e, prog, guardVars, visitedFns, workRev, foundFiber),
-        TmUn(_, e) -> scanReachableFiberUsage(e, prog, guardVars, visitedFns, workRev, foundFiber),
-        TmBin(_, l, r) -> {
-            scanReachableFiberUsage(l, prog, guardVars, visitedFns, workRev, foundFiber);
-            scanReachableFiberUsage(r, prog, guardVars, visitedFns, workRev, foundFiber)
-        },
-        TmTuple(es) -> forEach(es, e -> scanReachableFiberUsage(e, prog, guardVars, visitedFns, workRev, foundFiber)),
-        TmBlock(es) -> forEach(es, e -> scanReachableFiberUsage(e, prog, guardVars, visitedFns, workRev, foundFiber)),
-        TmMakeData(_, _, es, _, _) -> forEach(es, e -> scanReachableFiberUsage(e, prog, guardVars, visitedFns, workRev, foundFiber)),
-        TmMakeCls(vd, cls, b) -> {
-            if (mapContains(prog.coreFns, cls.clsEntry) && !mapContains(visitedFns, cls.clsEntry)) {
-                mapInsert(visitedFns, cls.clsEntry, true);
-                workRev <- Cons(cls.clsEntry, @workRev)
             };
-            forEach(cls.clsFvs, fv ->
-                if (isFiberSpawnOrYieldCallee(fv, prog.coreExterns)) { foundFiber <- true }
-                else if (mapContains(prog.coreFns, fv) && !mapContains(visitedFns, fv)) {
-                    mapInsert(visitedFns, fv, true);
-                    workRev <- Cons(fv, @workRev)
-                }
-            );
-            let wasGuard = mapContains(guardVars, vd.vname);
-            if (wasGuard) { let _ = mapRemove(guardVars, vd.vname); () };
-            scanReachableFiberUsage(b, prog, guardVars, visitedFns, workRev, foundFiber);
-            if (wasGuard) mapInsert(guardVars, vd.vname, true)
-        },
-        TmApplyCls(c, es) -> {
-            scanReachableFiberUsage(c, prog, guardVars, visitedFns, workRev, foundFiber);
-            forEach(es, e -> scanReachableFiberUsage(e, prog, guardVars, visitedFns, workRev, foundFiber))
-        },
-        TmApplyDir(vd, es) -> {
-            if (isFiberSpawnOrYieldCallee(vd.vname, prog.coreExterns)) { foundFiber <- true }
-            else {
-                if (mapContains(prog.coreFns, vd.vname) && !mapContains(visitedFns, vd.vname)) {
-                    mapInsert(visitedFns, vd.vname, true);
-                    workRev <- Cons(vd.vname, @workRev)
+        match tm.tnode {
+            TmVar(nm) -> markSym(nm),
+            TmMakeCls(vd, cls, b) -> {
+                if (mapContains(prog.coreFns, cls.clsEntry) && !mapContains(visitedFns, cls.clsEntry)) {
+                    mapInsert(visitedFns, cls.clsEntry, true);
+                    workRev <- Cons(cls.clsEntry, @workRev)
                 };
-                forEach(es, e -> scanReachableFiberUsage(e, prog, guardVars, visitedFns, workRev, foundFiber))
-            }
-        },
-        TmLet(vd, v, b) -> {
-            scanReachableFiberUsage(v, prog, guardVars, visitedFns, workRev, foundFiber);
-            let wasGuard = mapContains(guardVars, vd.vname);
-            let isGuard = isInFiberGuardExpr(v, prog, guardVars);
-            if (isGuard) mapInsert(guardVars, vd.vname, true)
-            else if (wasGuard) { let _ = mapRemove(guardVars, vd.vname); () };
-            scanReachableFiberUsage(b, prog, guardVars, visitedFns, workRev, foundFiber);
-            if (wasGuard) mapInsert(guardVars, vd.vname, true)
-            else if (isGuard) { let _ = mapRemove(guardVars, vd.vname); () }
-        },
-        TmIf(c, t, e) -> {
-            scanReachableFiberUsage(c, prog, guardVars, visitedFns, workRev, foundFiber);
-            if (!isInFiberGuardExpr(c, prog, guardVars)) {
-                scanReachableFiberUsage(t, prog, guardVars, visitedFns, workRev, foundFiber)
-            };
-            scanReachableFiberUsage(e, prog, guardVars, visitedFns, workRev, foundFiber)
-        },
-        TmWhile(c, b) -> {
-            scanReachableFiberUsage(c, prog, guardVars, visitedFns, workRev, foundFiber);
-            scanReachableFiberUsage(b, prog, guardVars, visitedFns, workRev, foundFiber)
-        },
-        TmMatch(s, arms) -> {
-            scanReachableFiberUsage(s, prog, guardVars, visitedFns, workRev, foundFiber);
-            forEach(arms, (a: CoreArm) -> {
-                let shadowedRev: Cell (List String) = cell Nil;
-                forEach(patBoundNames(a.caPat, Nil), pv ->
-                    if (mapContains(guardVars, pv)) {
-                        let _ = mapRemove(guardVars, pv);
-                        shadowedRev <- Cons(pv, @shadowedRev)
-                    }
-                );
-                forEach(a.caGuard, g -> scanReachableFiberUsage(g, prog, guardVars, visitedFns, workRev, foundFiber));
-                scanReachableFiberUsage(a.caBody, prog, guardVars, visitedFns, workRev, foundFiber);
-                forEach(@shadowedRev, pv -> mapInsert(guardVars, pv, true))
-            })
-        },
+                forEach(cls.clsFvs, markSym);
+                let wasGuard = mapContains(guardVars, vd.vname);
+                if (wasGuard) { let _ = mapRemove(guardVars, vd.vname); () };
+                go(b);
+                if (wasGuard) mapInsert(guardVars, vd.vname, true)
+            },
+            TmApplyDir(vd, es) -> {
+                if (isFiberSpawnOrYieldCallee(vd.vname, prog.coreExterns)) { foundFiber <- true }
+                else {
+                    if (mapContains(prog.coreFns, vd.vname) && !mapContains(visitedFns, vd.vname)) {
+                        mapInsert(visitedFns, vd.vname, true);
+                        workRev <- Cons(vd.vname, @workRev)
+                    };
+                    forEach(es, go)
+                }
+            },
+            TmLet(vd, v, b) -> {
+                go(v);
+                let wasGuard = mapContains(guardVars, vd.vname);
+                let isGuard = isInFiberGuardExpr(v, prog, guardVars);
+                if (isGuard) mapInsert(guardVars, vd.vname, true)
+                else if (wasGuard) { let _ = mapRemove(guardVars, vd.vname); () };
+                go(b);
+                if (wasGuard) mapInsert(guardVars, vd.vname, true)
+                else if (isGuard) { let _ = mapRemove(guardVars, vd.vname); () }
+            },
+            TmIf(c, t, e) -> {
+                go(c);
+                if (!isInFiberGuardExpr(c, prog, guardVars)) go(t);
+                go(e)
+            },
+            TmMatch(s, arms) -> {
+                go(s);
+                forEach(arms, (a: CoreArm) -> {
+                    let shadowedRev: Cell (List String) = cell Nil;
+                    forEach(patBoundNames(a.caPat, Nil), pv ->
+                        if (mapContains(guardVars, pv)) {
+                            let _ = mapRemove(guardVars, pv);
+                            shadowedRev <- Cons(pv, @shadowedRev)
+                        }
+                    );
+                    forEach(a.caGuard, go);
+                    go(a.caBody);
+                    forEach(@shadowedRev, pv -> mapInsert(guardVars, pv, true))
+                })
+            },
+            _ -> eachChild(tm, go),
+        }
     }
 
 def progUsesFibers(prog: CoreProgram, noMain: Bool, exports: List String, callbackFns: Map String Bool): Bool =
@@ -6095,58 +5973,30 @@ def scanGlobalRuntimeInitTerm(
     visitedFns: Map String Bool,
     observedOut: Map String Bool,
     canObserveAnyOut: Cell Bool
-): Void = match tm.tnode {
-    TmLit(_) -> (),
-    TmVar(_) -> (),
-    TmGlobalVar(gn) -> mapInsert(observedOut, gn, true),
-    TmGetTag(e) -> scanGlobalRuntimeInitTerm(prog, hasCExports, e, visitedFns, observedOut, canObserveAnyOut),
-    TmUn(_, e) -> scanGlobalRuntimeInitTerm(prog, hasCExports, e, visitedFns, observedOut, canObserveAnyOut),
-    TmBin(_, l, r) -> {
-        scanGlobalRuntimeInitTerm(prog, hasCExports, l, visitedFns, observedOut, canObserveAnyOut);
-        scanGlobalRuntimeInitTerm(prog, hasCExports, r, visitedFns, observedOut, canObserveAnyOut)
-    },
-    TmTuple(es) -> forEach(es, e -> scanGlobalRuntimeInitTerm(prog, hasCExports, e, visitedFns, observedOut, canObserveAnyOut)),
-    TmBlock(es) -> forEach(es, e -> scanGlobalRuntimeInitTerm(prog, hasCExports, e, visitedFns, observedOut, canObserveAnyOut)),
-    TmMakeData(_, _, es, _, _) -> forEach(es, e -> scanGlobalRuntimeInitTerm(prog, hasCExports, e, visitedFns, observedOut, canObserveAnyOut)),
-    TmLet(_, v, b) -> {
-        scanGlobalRuntimeInitTerm(prog, hasCExports, v, visitedFns, observedOut, canObserveAnyOut);
-        scanGlobalRuntimeInitTerm(prog, hasCExports, b, visitedFns, observedOut, canObserveAnyOut)
-    },
-    TmIf(c, t, e) -> {
-        scanGlobalRuntimeInitTerm(prog, hasCExports, c, visitedFns, observedOut, canObserveAnyOut);
-        scanGlobalRuntimeInitTerm(prog, hasCExports, t, visitedFns, observedOut, canObserveAnyOut);
-        scanGlobalRuntimeInitTerm(prog, hasCExports, e, visitedFns, observedOut, canObserveAnyOut)
-    },
-    TmWhile(c, b) -> {
-        scanGlobalRuntimeInitTerm(prog, hasCExports, c, visitedFns, observedOut, canObserveAnyOut);
-        scanGlobalRuntimeInitTerm(prog, hasCExports, b, visitedFns, observedOut, canObserveAnyOut)
-    },
-    TmMakeCls(_, cls, body) -> {
-        scanGlobalRuntimeInitFn(prog, hasCExports, cls.clsEntry, visitedFns, observedOut, canObserveAnyOut);
-        scanGlobalRuntimeInitTerm(prog, hasCExports, body, visitedFns, observedOut, canObserveAnyOut)
-    },
-    TmApplyCls(c, args) -> {
-        canObserveAnyOut <- true;
-        scanGlobalRuntimeInitTerm(prog, hasCExports, c, visitedFns, observedOut, canObserveAnyOut);
-        forEach(args, a -> scanGlobalRuntimeInitTerm(prog, hasCExports, a, visitedFns, observedOut, canObserveAnyOut))
-    },
-    TmApplyDir(vd, args) -> {
-        forEach(args, a -> scanGlobalRuntimeInitTerm(prog, hasCExports, a, visitedFns, observedOut, canObserveAnyOut));
-        let fnNm = vd.vname;
-        if (isRuntimeCallbackBuiltin(fnNm)) {
-            canObserveAnyOut <- true
-        } else match mapGet(prog.coreExterns, fnNm) {
-            Some(ed) -> if (!ed.extIsStdlib || hasCExports) { canObserveAnyOut <- true },
-            None -> scanGlobalRuntimeInitFn(prog, hasCExports, fnNm, visitedFns, observedOut, canObserveAnyOut),
-        }
-    },
-    TmMatch(s, arms) -> {
-        scanGlobalRuntimeInitTerm(prog, hasCExports, s, visitedFns, observedOut, canObserveAnyOut);
-        forEach(arms, (arm: CoreArm) -> {
-            forEach(arm.caGuard, g -> scanGlobalRuntimeInitTerm(prog, hasCExports, g, visitedFns, observedOut, canObserveAnyOut));
-            scanGlobalRuntimeInitTerm(prog, hasCExports, arm.caBody, visitedFns, observedOut, canObserveAnyOut)
-        })
-    },
+): Void = {
+    let rec = (c: TaggedTerm) -> scanGlobalRuntimeInitTerm(prog, hasCExports, c, visitedFns, observedOut, canObserveAnyOut);
+    match tm.tnode {
+        TmGlobalVar(gn) -> mapInsert(observedOut, gn, true),
+        TmMakeCls(_, cls, _) -> {
+            scanGlobalRuntimeInitFn(prog, hasCExports, cls.clsEntry, visitedFns, observedOut, canObserveAnyOut);
+            eachChild(tm, rec)
+        },
+        TmApplyCls(_, _) -> {
+            canObserveAnyOut <- true;
+            eachChild(tm, rec)
+        },
+        TmApplyDir(vd, _) -> {
+            eachChild(tm, rec);
+            let fnNm = vd.vname;
+            if (isRuntimeCallbackBuiltin(fnNm)) {
+                canObserveAnyOut <- true
+            } else match mapGet(prog.coreExterns, fnNm) {
+                Some(ed) -> if (!ed.extIsStdlib || hasCExports) { canObserveAnyOut <- true },
+                None -> scanGlobalRuntimeInitFn(prog, hasCExports, fnNm, visitedFns, observedOut, canObserveAnyOut),
+            }
+        },
+        _ -> eachChild(tm, rec),
+    }
 }
 
 def scanGlobalRuntimeInitEffects(
@@ -6487,22 +6337,45 @@ def scanLlvmGlobalSymEnd(s: String, start: Int, n: Int): Int =
         @j
     }
 
-def normalizeSelfAndCollectRefs(ir: String, selfSym: String, initials: MutArray Bool): (String, List String) = {
+def pushSkelChunk(buf: Bytes, s: String): Void = {
+    bytesPushStr(buf, intToStr(strLen(s)));
+    bytesPushByte(buf, 58);
+    bytesPushStr(buf, s)
+}
+
+def extractLlvmSkelAndSlots(
+    ir: String,
+    selfSym: String,
+    dedupIdxOf: Map String Int,
+    thunkSyms: Map String Bool,
+    initials: MutArray Bool
+): (String, Int, Int, MutArray Int, Bool) = {
     let n = strLen(ir);
-    let seen: Map String Bool = mapNew();
-    let refsRev: Cell (List String) = cell Nil;
-    let outOpt: Cell (Option Bytes) = cell None;
+    let skelOpt: Cell (Option Bytes) = cell None;
+    let slotsVec: Vec Int = vecNew();
+    let hasThunkRef = cell false;
     let lastCopied = cell 0;
+    let pushRef = (start: Int, endIdx: Int, target: Int) -> {
+        let buf = match @skelOpt {
+            Some(b) -> b,
+            None -> {
+                let b = bytesNew();
+                skelOpt <- Some(b);
+                b
+            },
+        };
+        pushSkelChunk(buf, strSlice(ir, @lastCopied, start));
+        vecPush(slotsVec, target);
+        lastCopied <- endIdx
+    };
     let i = cell 0;
     while (@i < n) {
         let c = strByteAt(ir, @i);
         if (c == 59) {
-            // Skip LLVM `; ...` line comment
             let j = cell (@i + 1);
             while (@j < n && strByteAt(ir, @j) != 10) { j <- @j + 1 };
             i <- @j
         } else if (c == 34) {
-            // Skip non-symbol quoted string literal `"..."`
             let j = cell (@i + 1);
             while (@j < n && strByteAt(ir, @j) != 34) { j <- @j + 1 };
             i <- if (@j < n) @j + 1 else n
@@ -6511,21 +6384,10 @@ def normalizeSelfAndCollectRefs(ir: String, selfSym: String, initials: MutArray 
             let endIdx = scanLlvmGlobalSymEnd(ir, start, n);
             if (endIdx > start + 1 && arrayGet(initials, strByteAt(ir, start + 1))) {
                 let sym = strSlice(ir, start, endIdx);
-                if (sym == selfSym) {
-                    let buf = match @outOpt {
-                        Some(b) -> b,
-                        None -> {
-                            let b = bytesNew();
-                            outOpt <- Some(b);
-                            b
-                        },
-                    };
-                    if (start > @lastCopied) bytesPushStr(buf, strSlice(ir, @lastCopied, start));
-                    bytesPushStr(buf, "@<SELF>");
-                    lastCopied <- endIdx
-                } else if (!mapContains(seen, sym)) {
-                    mapInsert(seen, sym, true);
-                    refsRev <- Cons(sym, @refsRev)
+                if (sym == selfSym) pushRef(start, endIdx, dedupSelfSentinel())
+                else match mapGet(dedupIdxOf, sym) {
+                    Some(calleeIdx) -> pushRef(start, endIdx, calleeIdx),
+                    None -> if (mapContains(thunkSyms, sym)) hasThunkRef <- true,
                 }
             };
             i <- endIdx
@@ -6533,14 +6395,24 @@ def normalizeSelfAndCollectRefs(ir: String, selfSym: String, initials: MutArray 
             i <- @i + 1
         }
     };
-    let normIr = match @outOpt {
+    let skel = match @skelOpt {
         None -> ir,
         Some(buf) -> {
-            if (@lastCopied < n) bytesPushStr(buf, strSlice(ir, @lastCopied, n));
+            pushSkelChunk(buf, strSlice(ir, @lastCopied, n));
             bytesToString(buf)
         },
     };
-    (normIr, listRev(@refsRev))
+    let skLo = hash(skel);
+    let skHi = dedupFmix64(skLo ^ (strLen(skel) * (-7046029288634856825)));
+    let k = vecLen(slotsVec);
+    let slots: MutArray Int = arrayNew(k, 0);
+    let sj = cell 0;
+    while (@sj < k) {
+        let j = @sj;
+        arraySet(slots, j, vecGetOr(slotsVec, j, 0));
+        sj <- j + 1
+    };
+    (skel, skLo, skHi, slots, @hasThunkRef)
 }
 
 def rewriteLlvmGlobalSyms(ir: String, selfSym: String, aliasMap: Map String String, initials: MutArray Bool): String =
@@ -6599,35 +6471,7 @@ def rewriteLlvmGlobalSyms(ir: String, selfSym: String, aliasMap: Map String Stri
         }
     }
 
-def composeAliasMap(aliasMap: Map String String, newAlias: Map String String, changedKeys: Map String Bool): Void = {
-    if (mapLen(newAlias) > 0) {
-        forEach(mapKeys(aliasMap), k -> {
-            match mapGet(aliasMap, k) {
-                Some(v) -> match mapGet(newAlias, v) {
-                    Some(v2) -> {
-                        mapInsert(aliasMap, k, v2);
-                        mapInsert(changedKeys, k, true)
-                    },
-                    None -> (),
-                },
-                None -> (),
-            }
-        });
-        forEach(mapKeys(newAlias), k -> {
-            match mapGet(newAlias, k) {
-                Some(v) -> {
-                    mapInsert(aliasMap, k, v);
-                    mapInsert(changedKeys, k, true)
-                },
-                None -> (),
-            }
-        })
-    }
-}
-
-// A normalized body can survive several alias rounds. Hash it once when
-// it changes, without concatenating another copy of the entire function.
-// Only exact equality of both components can merge definitions.
+// Key for deduplicating on-demand fastcc closure thunks in a single post-pass.
 data IrBodyKey { retPrefix: String, body: String, cachedHash: Int }
 
 def irBodyKey(prefix: String, body: String): IrBodyKey =
@@ -6651,90 +6495,84 @@ def dedupAndEmitSingleCgu(
     let n = vecLen(emitted);
     let emptyEf = EmittedFn { efSym: "", efRetPrefix: "", efSigAndBody: "", efDedupable: false };
     let aliasMap: Map String String = mapNew();
-    let emptyKey = irBodyKey("", "");
-    let curNorm: Vec IrBodyKey = vecNew();
-    let fnRefs: Vec (List String) = vecNew();
-    // A template/constant cannot be merged by this pass. Filter by the
-    // actual possible alias keys before allocating a symbol substring.
-    // Quoted names and collisions still take the full comparison path.
     let initials = arrayNew(256, false);
-    forEach(emitted, ef -> {
-        if (ef.efDedupable) arraySet(initials, strByteAt(ef.efSym, 1), true)
-    });
-    forEach(@mctx.mcClsThunks, ((sym, _, _, _)) -> arraySet(initials, strByteAt(sym, 1), true));
+    let dedupIdxOf: Map String Int = mapNew();
+    let dedupEmittedVec: Vec Int = vecNew();
+    let dCountCell = cell 0;
     let idx0 = cell 0;
     while (@idx0 < n) {
-        let ef = vecGetOr(emitted, @idx0, emptyEf);
+        let k = @idx0;
+        let ef = vecGetOr(emitted, k, emptyEf);
         if (ef.efDedupable) {
-            let (normBody, refs) = normalizeSelfAndCollectRefs(ef.efSigAndBody, ef.efSym, initials);
-            vecPush(curNorm, irBodyKey(ef.efRetPrefix, normBody));
-            vecPush(fnRefs, refs)
-        } else {
-            vecPush(curNorm, emptyKey);
-            vecPush(fnRefs, Nil)
+            arraySet(initials, strByteAt(ef.efSym, 1), true);
+            mapInsert(dedupIdxOf, ef.efSym, @dCountCell);
+            vecPush(dedupEmittedVec, k);
+            dCountCell <- @dCountCell + 1
         };
-        idx0 <- @idx0 + 1
+        idx0 <- k + 1
+    };
+    let clsThunks = listRev(@mctx.mcClsThunks);
+    let thunkSyms: Map String Bool = mapNew();
+    forEach(clsThunks, ((sym, _, _, _)) -> {
+        arraySet(initials, strByteAt(sym, 1), true);
+        mapInsert(thunkSyms, sym, true)
+    });
+
+    let dCount = @dCountCell;
+    let kindKeys: MutArray String = arrayNew(dCount, "");
+    let skelStrs: MutArray String = arrayNew(dCount, "");
+    let skelHashesLo: MutArray Int = arrayNew(dCount, 0);
+    let skelHashesHi: MutArray Int = arrayNew(dCount, 0);
+    let emptySlots: MutArray Int = arrayNew(0, 0);
+    let slotTargets: MutArray (MutArray Int) = arrayNew(dCount, emptySlots);
+    let hasThunkRef: MutArray Bool = arrayNew(dCount, false);
+    let dSyms: MutArray String = arrayNew(dCount, "");
+
+    let di = cell 0;
+    while (@di < dCount) {
+        let dIdx = @di;
+        let ef = vecGetOr(emitted, vecGetOr(dedupEmittedVec, dIdx, 0), emptyEf);
+        let (skel, skLo, skHi, slots, thRef) = extractLlvmSkelAndSlots(ef.efSigAndBody, ef.efSym, dedupIdxOf, thunkSyms, initials);
+        arraySet(dSyms, dIdx, ef.efSym);
+        arraySet(kindKeys, dIdx, ef.efRetPrefix);
+        arraySet(skelStrs, dIdx, skel);
+        arraySet(skelHashesLo, dIdx, skLo);
+        arraySet(skelHashesHi, dIdx, skHi);
+        arraySet(slotTargets, dIdx, slots);
+        arraySet(hasThunkRef, dIdx, thRef);
+        di <- dIdx + 1
+    };
+
+    let dedupRes = runDedupWorklist(
+        dCount, 0, kindKeys, skelHashesLo, skelHashesHi, slotTargets,
+        (a, b) -> arrayGet(skelStrs, a) == arrayGet(skelStrs, b)
+    );
+    let parent = dedupRes.drParent;
+    let ai = cell 0;
+    while (@ai < dCount) {
+        let dIdx = @ai;
+        let rep = dedupUfFind(parent, dIdx);
+        if (rep != dIdx) mapInsert(aliasMap, arrayGet(dSyms, dIdx), arrayGet(dSyms, rep));
+        ai <- dIdx + 1
     };
 
     let staticClosures = listRev(@mctx.mcStaticClosures);
-    let changedKeys: Cell (Map String Bool) = cell mapNew();
-    let rd = cell 0;
-    let keepGoing = cell true;
-    while (@rd < 8 && @keepGoing) {
-        let curRd = @rd;
-        if (curRd > 0) {
-            let prevChanged = @changedKeys;
-            let k = cell 0;
-            while (@k < n) {
-                let ef = vecGetOr(emitted, @k, emptyEf);
-                if (ef.efDedupable && !mapContains(aliasMap, ef.efSym)) {
-                    let refs = vecGetOr(fnRefs, @k, Nil);
-                    if (any(refs, r -> mapContains(prevChanged, r))) {
-                        let normBody = rewriteLlvmGlobalSyms(ef.efSigAndBody, ef.efSym, aliasMap, initials);
-                        vecSet(curNorm, @k, irBodyKey(ef.efRetPrefix, normBody))
-                    }
-                };
-                k <- @k + 1
-            }
-        };
-
-        let seen: Map IrBodyKey String = mapNew();
-        let newAlias: Map String String = mapNew();
-        let i = cell 0;
-        while (@i < n) {
-            let ef = vecGetOr(emitted, @i, emptyEf);
-            if (ef.efDedupable && !mapContains(aliasMap, ef.efSym)) {
-                let key = vecGetOr(curNorm, @i, emptyKey);
-                match mapGet(seen, key) {
-                    Some(canonSym) -> mapInsert(newAlias, ef.efSym, canonSym),
-                    None -> mapInsert(seen, key, ef.efSym),
-                }
-            };
-            i <- @i + 1
-        };
-
-        let nextChanged: Map String Bool = mapNew();
-        composeAliasMap(aliasMap, newAlias, nextChanged);
-
-        if (mapLen(nextChanged) == 0) {
-            keepGoing <- false
-        } else {
-            changedKeys <- nextChanged;
-            rd <- curRd + 1
-        }
-    };
 
     // Deduplicate on-demand fastcc closure thunks whose underlying targets merged in `aliasMap`.
     let seenThunks: Map IrBodyKey String = mapNew();
     let keptThunksBuf = bytesNew();
-    forEach(listRev(@mctx.mcClsThunks), entry -> {
+    let thunkMerged = cell false;
+    forEach(clsThunks, entry -> {
         let (thunkSym, retPrefix, sigAndBody, targetSym) = entry;
         let rewrittenBody =
             if (mapContains(aliasMap, targetSym)) rewriteLlvmGlobalSyms(sigAndBody, "", aliasMap, initials)
             else sigAndBody;
         let key = irBodyKey(retPrefix, rewrittenBody);
         match mapGet(seenThunks, key) {
-            Some(canonThunk) -> mapInsert(aliasMap, thunkSym, canonThunk),
+            Some(canonThunk) -> {
+                mapInsert(aliasMap, thunkSym, canonThunk);
+                thunkMerged <- true
+            },
             None -> {
                 mapInsert(seenThunks, key, thunkSym);
                 bytesPushStr(keptThunksBuf, retPrefix);
@@ -6781,14 +6619,18 @@ def dedupAndEmitSingleCgu(
     if (bytesLen(bootBuf) > 0) {
         bytesPushStr(fnsBuf, rewriteLlvmGlobalSyms(bytesToString(bootBuf), "", aliasMap, initials))
     };
+    let hasAliases = mapLen(aliasMap) > 0;
+    let dOut = cell 0;
     let j = cell 0;
     while (@j < n) {
         let ef = vecGetOr(emitted, @j, emptyEf);
         if (ef.efDedupable) {
-            if (!mapContains(aliasMap, ef.efSym)) {
-                let refs = vecGetOr(fnRefs, @j, Nil);
+            let dIdx = @dOut;
+            dOut <- dIdx + 1;
+            if (dedupUfFind(parent, dIdx) == dIdx) {
+                let needsRewrite = hasAliases && (arrayLen(arrayGet(slotTargets, dIdx)) > 0 || (@thunkMerged && arrayGet(hasThunkRef, dIdx)));
                 let finalBody =
-                    if (any(refs, r -> mapContains(aliasMap, r))) rewriteLlvmGlobalSyms(ef.efSigAndBody, "", aliasMap, initials)
+                    if (needsRewrite) rewriteLlvmGlobalSyms(ef.efSigAndBody, "", aliasMap, initials)
                     else ef.efSigAndBody;
                 bytesPushStr(fnsBuf, ef.efRetPrefix);
                 bytesPushStr(fnsBuf, ef.efSym);
@@ -6858,6 +6700,104 @@ pub def emitProgramLlvmIrForTargetDebug(
 ): Result String String =
     emitLoweredLlvmIr(prog, None, targetArch, targetOs, exports, noMain, bootSymOpt, debugInfo, opts)
 
+def emitCguRuntimePreamble(
+    globalsBuf: Bytes,
+    mctx: ModEmitCtx,
+    useMemcmp: Bool,
+    freeMode: Bool,
+    multiCgu: Bool,
+    isBoot: Bool,
+    useGlobalsOnce: Bool
+): Void =
+    if (!freeMode) {
+        if (isBoot) {
+            let lk = if (multiCgu) "hidden" else "internal";
+            bytesPushStr(globalsBuf, "@__sdr_argc = " + lk + " global i32 0\n");
+            bytesPushStr(globalsBuf, "@__sdr_argv = " + lk + " global ptr null\n");
+            if (useGlobalsOnce) bytesPushStr(globalsBuf, "@__sdr_globals_init_state = internal global i32 0\n")
+        } else {
+            bytesPushStr(globalsBuf, "@__sdr_argc = external hidden global i32\n");
+            bytesPushStr(globalsBuf, "@__sdr_argv = external hidden global ptr\n");
+            if (useGlobalsOnce) bytesPushStr(globalsBuf, "declare void @__sdr_init_globals_once() nounwind\n")
+        };
+        emitCguTlabHelpers(globalsBuf, mctx, useMemcmp)
+    } else {
+        emitStrEqLenHelper(globalsBuf, mctx, useMemcmp)
+    }
+
+def emitCguTopGlobals(
+    globalsBuf: Bytes,
+    mctx: ModEmitCtx,
+    env: CodegenModuleEnv,
+    freeMode: Bool,
+    linkage: String
+): Void = {
+    let rodataBakedCnt = cell 0;
+    let constNodesCnt = cell 0;
+    forEach(env.cmeProg.coreGlobals, (g: GlobalValDef) -> {
+        if (freeMode) {
+            recordFreestandingError(mctx.mcFreestanding, "freestanding mode forbids runtime-initialized top-level global '" + g.gvName + "' (use a function or '__rtGlobal')")
+        } else {
+            match mapGet(env.cmeGlobalSlots, g.gvName) {
+                Some(slot) ->
+                    if (mapContains(env.cmeBakedGlobals, g.gvName)) {
+                        rodataBakedCnt <- @rodataBakedCnt + 1;
+                        let constVal = emitRodataGlobalConst(mctx, g, constNodesCnt);
+                        bytesPushStr(globalsBuf, slot.vsPtr + " = " + linkage + " constant " + slot.vsLlvmTy + " " + constVal + "\n")
+                    } else {
+                        bytesPushStr(globalsBuf, slot.vsPtr + " = " + linkage + " global " + slot.vsLlvmTy + " " + llvmZeroValForType(mctx, g.gvTy) + "\n")
+                    },
+                None -> (),
+            }
+        }
+    });
+    match getEnv("SIDRA_CTFE_STATS") {
+        Some("1") -> eprintLn(
+            "[sidra-ctfe] globals_folded=" + intToStr(env.cmeProg.coreCtfeFolded)
+            + " rodata_baked=" + intToStr(@rodataBakedCnt)
+            + " const_nodes=" + intToStr(@constNodesCnt)
+        ),
+        _ -> (),
+    }
+}
+
+def seedDeclaredBootSyms(
+    declaredSyms: Map String Bool,
+    prog: CoreProgram,
+    noMain: Bool,
+    bootSymOpt: Option String,
+    freeMode: Bool
+): Void = {
+    forEach(prog.coreCExports, ((_, cSym)) -> mapInsert(declaredSyms, cSym, true));
+    if (!freeMode) {
+        if (noMain) {
+            mapInsert(declaredSyms, "__sidra_init", true);
+            match bootSymOpt {
+                Some(bsym) if (strLen(bsym) > 0) -> mapInsert(declaredSyms, bsym, true),
+                _ -> (),
+            }
+        } else if (mapContains(prog.coreFns, "main")) {
+            mapInsert(declaredSyms, "main", true)
+        }
+    }
+}
+
+def emitCguModuleDeclares(
+    out: Bytes,
+    mctx: ModEmitCtx,
+    declaredSyms: Map String Bool,
+    freeMode: Bool,
+    externNames: List String,
+    env: CodegenModuleEnv
+): Void = {
+    if (freeMode) emitFreestandingDeclares(out, declaredSyms)
+    else emitRuntimeDeclares(out, declaredSyms);
+    emitUserExternDeclares(
+        mctx.mcLayout, out, declaredSyms, env.cmeProg.coreExterns, externNames,
+        env.cmeMultiLinks, env.cmeTargetArch, env.cmeTargetOs, env.cmePtrSize
+    )
+}
+
 pub def emitLoweredLlvmIr(
     prog: CoreProgram, seed: Option ParamEscapeSeed, targetArch: String, targetOs: String,
     exports: List String, noMain: Bool, bootSymOpt: Option String, debugInfo: Bool, opts: CodegenOpts
@@ -6872,42 +6812,8 @@ pub def emitLoweredLlvmIr(
         None -> initSingleCguAnalysis(mctx, prog),
     };
     let useMemcmp = canUseDirectMemcmp(prog);
-    if (!freeMode) {
-        bytesPushStr(globalsBuf, "@__sdr_argc = internal global i32 0\n");
-        bytesPushStr(globalsBuf, "@__sdr_argv = internal global ptr null\n");
-        if (env.cmeUseGlobalsOnce) bytesPushStr(globalsBuf, "@__sdr_globals_init_state = internal global i32 0\n");
-        emitCguTlabHelpers(globalsBuf, mctx, useMemcmp)
-    } else {
-        emitStrEqLenHelper(globalsBuf, mctx, useMemcmp)
-    };
-    let rodataBakedCnt = cell 0;
-    let constNodesCnt = cell 0;
-    forEach(prog.coreGlobals, (g: GlobalValDef) -> {
-        if (freeMode) {
-            recordFreestandingError(mctx.mcFreestanding, "freestanding mode forbids runtime-initialized top-level global '" + g.gvName + "' (use a function or '__rtGlobal')")
-        } else {
-            match mapGet(env.cmeGlobalSlots, g.gvName) {
-                Some(slot) ->
-                    if (mapContains(env.cmeBakedGlobals, g.gvName)) {
-                        rodataBakedCnt <- @rodataBakedCnt + 1;
-                        let constVal = emitRodataGlobalConst(mctx, g, constNodesCnt);
-                        bytesPushStr(globalsBuf, slot.vsPtr + " = internal constant " + slot.vsLlvmTy + " " + constVal + "\n")
-                    } else {
-                        bytesPushStr(globalsBuf, slot.vsPtr + " = internal global " + slot.vsLlvmTy + " " + llvmZeroValForType(mctx, g.gvTy) + "\n")
-                    },
-                None -> (),
-            }
-        }
-    });
-    let ctfeFolded = prog.coreCtfeFolded;
-    match getEnv("SIDRA_CTFE_STATS") {
-        Some("1") -> eprintLn(
-            "[sidra-ctfe] globals_folded=" + intToStr(ctfeFolded)
-            + " rodata_baked=" + intToStr(@rodataBakedCnt)
-            + " const_nodes=" + intToStr(@constNodesCnt)
-        ),
-        _ -> (),
-    };
+    emitCguRuntimePreamble(globalsBuf, mctx, useMemcmp, freeMode, false, true, env.cmeUseGlobalsOnce);
+    emitCguTopGlobals(globalsBuf, mctx, env, freeMode, "internal");
     bytesPushByte(globalsBuf, 10);
 
     initDbgModuleForFns(mctx, prog, true, prog.coreFnNames);
@@ -6960,22 +6866,11 @@ pub def emitLoweredLlvmIr(
     bytesPushBytes(out, globalsBuf);
     let declaredSyms: Map String Bool = mapNew();
     if (useMemcmp) mapInsert(declaredSyms, "memcmp", true);
-    forEach(prog.coreCExports, ((_, cSym)) -> mapInsert(declaredSyms, cSym, true));
+    seedDeclaredBootSyms(declaredSyms, prog, noMain, bootSymOpt, freeMode);
     if (!freeMode) {
-        if (noMain) {
-            mapInsert(declaredSyms, "__sidra_init", true);
-            match bootSymOpt {
-                Some(bsym) if (strLen(bsym) > 0) -> mapInsert(declaredSyms, bsym, true),
-                _ -> (),
-            }
-        } else if (mapContains(prog.coreFns, "main")) {
-            mapInsert(declaredSyms, "main", true)
-        };
         forEach(collectWrapperExportLlvmNames(mctx, env, prog.coreFnNames), s -> mapInsert(declaredSyms, s, true))
     };
-    if (freeMode) emitFreestandingDeclares(out, declaredSyms)
-    else emitRuntimeDeclares(out, declaredSyms);
-    emitUserExternDeclares(mctx.mcLayout, out, declaredSyms, prog.coreExterns, prog.coreExternNames, env.cmeMultiLinks, targetArch, targetOs, env.cmePtrSize);
+    emitCguModuleDeclares(out, mctx, declaredSyms, freeMode, prog.coreExternNames, env);
     let ir = finalizeModuleIrWithSynth(out, mctx, synthStrOpt, fnsBuf);
     maybePrintBceStats(mctx.mcStats);
     maybePrintRefinementStats(mctx.mcStats);
@@ -7438,41 +7333,13 @@ def emitSidraFnDeclare(out: Bytes, mctx: ModEmitCtx, fd: FunDef, symName: String
     bytesPushStr(out, "declare " + ccPrefix + retPrefix + " " + llvmSym(symName) + "(" + sigStr + ") nounwind" + memAttr + "\n")
 }
 
-def collectDirectCalleeFnsInTerm(tm: TaggedTerm, coreFns: Map String FunDef, outSet: Map String Bool): Void = match tm.tnode {
-    TmLit(_) -> (),
-    TmVar(_) -> (),
-    TmGlobalVar(_) -> (),
-    TmGetTag(e) -> collectDirectCalleeFnsInTerm(e, coreFns, outSet),
-    TmUn(_, e) -> collectDirectCalleeFnsInTerm(e, coreFns, outSet),
-    TmBin(_, l, r) -> { collectDirectCalleeFnsInTerm(l, coreFns, outSet); collectDirectCalleeFnsInTerm(r, coreFns, outSet) },
-    TmTuple(es) -> forEach(es, e -> collectDirectCalleeFnsInTerm(e, coreFns, outSet)),
-    TmBlock(es) -> forEach(es, e -> collectDirectCalleeFnsInTerm(e, coreFns, outSet)),
-    TmMakeData(_, _, es, _, _) -> forEach(es, e -> collectDirectCalleeFnsInTerm(e, coreFns, outSet)),
-    TmMakeCls(_, _, b) -> collectDirectCalleeFnsInTerm(b, coreFns, outSet),
-    TmApplyCls(c, es) -> {
-        collectDirectCalleeFnsInTerm(c, coreFns, outSet);
-        forEach(es, e -> collectDirectCalleeFnsInTerm(e, coreFns, outSet))
-    },
-    TmApplyDir(vd, es) -> {
-        if (mapContains(coreFns, vd.vname) && !mapContains(outSet, vd.vname)) {
-            mapInsert(outSet, vd.vname, true)
-        };
-        forEach(es, e -> collectDirectCalleeFnsInTerm(e, coreFns, outSet))
-    },
-    TmLet(_, v, b) -> { collectDirectCalleeFnsInTerm(v, coreFns, outSet); collectDirectCalleeFnsInTerm(b, coreFns, outSet) },
-    TmIf(c, t, e) -> {
-        collectDirectCalleeFnsInTerm(c, coreFns, outSet);
-        collectDirectCalleeFnsInTerm(t, coreFns, outSet);
-        collectDirectCalleeFnsInTerm(e, coreFns, outSet)
-    },
-    TmWhile(c, b) -> { collectDirectCalleeFnsInTerm(c, coreFns, outSet); collectDirectCalleeFnsInTerm(b, coreFns, outSet) },
-    TmMatch(s, arms) -> {
-        collectDirectCalleeFnsInTerm(s, coreFns, outSet);
-        forEach(arms, (a: CoreArm) -> {
-            forEach(a.caGuard, g -> collectDirectCalleeFnsInTerm(g, coreFns, outSet));
-            collectDirectCalleeFnsInTerm(a.caBody, coreFns, outSet)
-        })
-    },
+def collectDirectCalleeFnsInTerm(tm: TaggedTerm, coreFns: Map String FunDef, outSet: Map String Bool): Void = {
+    match tm.tnode {
+        TmApplyDir(vd, _) if (mapContains(coreFns, vd.vname) && !mapContains(outSet, vd.vname)) ->
+            mapInsert(outSet, vd.vname, true),
+        _ -> (),
+    };
+    eachChild(tm, c -> collectDirectCalleeFnsInTerm(c, coreFns, outSet))
 }
 
 def isAvailExtCandidate(env: CodegenModuleEnv, fnName: String, fd: FunDef, weightMap: Map String Int, maxFnWeight: Int): Bool = {
@@ -7611,50 +7478,10 @@ def emitSingleCguUnit(cguName: String, isBoot: Bool, cguFnNames: List String, av
         if (isBoot) bytesPushStr(globalsBuf, anchorSym + " = hidden global i8 0\n")
         else bytesPushStr(globalsBuf, anchorSym + " = external hidden global i8\n")
     };
-    if (!freeMode) {
-        if (isBoot) {
-            bytesPushStr(globalsBuf, "@__sdr_argc = hidden global i32 0\n");
-            bytesPushStr(globalsBuf, "@__sdr_argv = hidden global ptr null\n");
-            if (env.cmeUseGlobalsOnce) bytesPushStr(globalsBuf, "@__sdr_globals_init_state = internal global i32 0\n")
-        } else {
-            bytesPushStr(globalsBuf, "@__sdr_argc = external hidden global i32\n");
-            bytesPushStr(globalsBuf, "@__sdr_argv = external hidden global ptr\n");
-            if (env.cmeUseGlobalsOnce) bytesPushStr(globalsBuf, "declare void @__sdr_init_globals_once() nounwind\n")
-        };
-        emitCguTlabHelpers(globalsBuf, mctx, useMemcmp)
-    } else {
-        emitStrEqLenHelper(globalsBuf, mctx, useMemcmp)
-    };
+    emitCguRuntimePreamble(globalsBuf, mctx, useMemcmp, freeMode, true, isBoot, env.cmeUseGlobalsOnce);
 
     if (isBoot) {
-        let rodataBakedCnt = cell 0;
-        let constNodesCnt = cell 0;
-        forEach(prog.coreGlobals, (g: GlobalValDef) -> {
-            if (freeMode) {
-                recordFreestandingError(mctx.mcFreestanding, "freestanding mode forbids runtime-initialized top-level global '" + g.gvName + "' (use a function or '__rtGlobal')")
-            } else {
-                match mapGet(env.cmeGlobalSlots, g.gvName) {
-                    Some(slot) ->
-                        if (mapContains(env.cmeBakedGlobals, g.gvName)) {
-                            rodataBakedCnt <- @rodataBakedCnt + 1;
-                            let constVal = emitRodataGlobalConst(mctx, g, constNodesCnt);
-                            bytesPushStr(globalsBuf, slot.vsPtr + " = hidden constant " + slot.vsLlvmTy + " " + constVal + "\n")
-                        } else {
-                            bytesPushStr(globalsBuf, slot.vsPtr + " = hidden global " + slot.vsLlvmTy + " " + llvmZeroValForType(mctx, g.gvTy) + "\n")
-                        },
-                    None -> (),
-                }
-            }
-        });
-        let ctfeFolded = prog.coreCtfeFolded;
-        match getEnv("SIDRA_CTFE_STATS") {
-            Some("1") -> eprintLn(
-                "[sidra-ctfe] globals_folded=" + intToStr(ctfeFolded)
-                + " rodata_baked=" + intToStr(@rodataBakedCnt)
-                + " const_nodes=" + intToStr(@constNodesCnt)
-            ),
-            _ -> (),
-        }
+        emitCguTopGlobals(globalsBuf, mctx, env, freeMode, "hidden")
     } else if (!freeMode) {
         forEach(sortUniqueStrings(@mctx.mcUsedGlobalList), gname -> {
             match mapGet(env.cmeGlobalSlots, gname) {
@@ -7673,25 +7500,12 @@ def emitSingleCguUnit(cguName: String, isBoot: Bool, cguFnNames: List String, av
     let declaredSyms: Map String Bool = mapNew();
     if (useMemcmp) mapInsert(declaredSyms, "memcmp", true);
     if (isBoot) {
-        forEach(prog.coreCExports, ((_, cSym)) -> mapInsert(declaredSyms, cSym, true));
-        if (!freeMode) {
-            if (env.cmeNoMain) {
-                mapInsert(declaredSyms, "__sidra_init", true);
-                match env.cmeBootSymOpt {
-                    Some(bsym) if (strLen(bsym) > 0) -> mapInsert(declaredSyms, bsym, true),
-                    _ -> (),
-                }
-            } else if (mapContains(prog.coreFns, "main")) {
-                mapInsert(declaredSyms, "main", true)
-            }
-        }
+        seedDeclaredBootSyms(declaredSyms, prog, env.cmeNoMain, env.cmeBootSymOpt, freeMode)
     } else if (!freeMode) {
         forEach(collectWrapperExportLlvmNames(mctx, env, cguFnNames), s -> mapInsert(declaredSyms, s, true))
     };
-    if (freeMode) emitFreestandingDeclares(out, declaredSyms)
-    else emitRuntimeDeclares(out, declaredSyms);
     let usedExternNames = sortUniqueStrings(@mctx.mcUsedExternList);
-    emitUserExternDeclares(mctx.mcLayout, out, declaredSyms, prog.coreExterns, usedExternNames, env.cmeMultiLinks, env.cmeTargetArch, env.cmeTargetOs, env.cmePtrSize);
+    emitCguModuleDeclares(out, mctx, declaredSyms, freeMode, usedExternNames, env);
 
     // Emit external Sidra function declarations referenced by this CGU (sorted deterministically)
     let symToFn: Map String String = mapNew();
