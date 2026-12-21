@@ -32443,6 +32443,56 @@ for m in filter_fns:
     assert name not in body, f"{name} still has recursive self-call:\n{body}"
 print("OK: P6.5 escape-vs-TRMC invariants verified")
 PYEOF
+# Deep non-reentrant generic wrapper regression: 34-layer `W` payload without `TChain` must keep TRMC
+# (non-reentrant substitution must not re-charge the 2048-node budget for already-substituted type args),
+# while an identical callback whose leaf contains `TChain` must still decline TRMC.
+cat > "$T100_DIR/trmc_deep_wrap.sdr" << 'EOF'
+data TChain { TEnd, TLink(Int, TChain) }
+data W a { Empty, More(a) }
+type PayloadOk = W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (Int))))))))))))))))))))))))))))))))))
+type PayloadRet = W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (W (TChain))))))))))))))))))))))))))))))))))
+def walkOk(n: Int, f: Int -> PayloadOk): TChain =
+    if (n <= 0) TEnd
+    else match f(n) {
+        Empty -> TLink(n, walkOk(n - 1, f)),
+        _ -> TEnd,
+    }
+def walkRet(n: Int, f: Int -> PayloadRet): TChain =
+    if (n <= 0) TEnd
+    else match f(n) {
+        Empty -> TLink(n, walkRet(n - 1, f)),
+        _ -> TEnd,
+    }
+def getEmptyOk(_: Int): PayloadOk = Empty
+def getEmptyRet(_: Int): PayloadRet = Empty
+def main(): Void = {
+    let csOk: MutArray (Int -> PayloadOk) = arrayNew(1, getEmptyOk);
+    let rOk = walkOk(200000, arrayGet(csOk, 0));
+    let csRet: MutArray (Int -> PayloadRet) = arrayNew(1, getEmptyRet);
+    let rRet = walkRet(10, arrayGet(csRet, 0));
+    let sOk = match rOk { TLink(_, _) -> "ok", TEnd -> "empty" };
+    let sRet = match rRet { TLink(_, _) -> "ok", TEnd -> "empty" };
+    printLn(sOk + ":" + sRet)
+}
+EOF
+"$SIDRA_BIN" --single-cgu -e "$T100_DIR/trmc_deep_wrap.sdr" -o "$T100_DIR/trmc_deep_wrap.ll"
+"$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_deep_wrap.sdr" -o "$T100_DIR/trmc_deep_wrap_o2$EXE_EXT"
+assert_eq "p65_trmc_deep_wrap_native_o2" "ok:ok" "$("$T100_DIR/trmc_deep_wrap_o2$EXE_EXT")"
+if [ "$HAS_NODE" = "1" ]; then
+    "$SIDRA_BIN" --target js -o "$T100_DIR/trmc_deep_wrap_js.mjs" "$T100_DIR/trmc_deep_wrap.sdr"
+    assert_eq "p65_trmc_deep_wrap_js" "ok:ok" "$(node "$T100_DIR/trmc_deep_wrap_js.mjs")"
+    "$SIDRA_BIN" --target wasm-gc -o "$T100_DIR/trmc_deep_wrap_wgc.wasm" "$T100_DIR/trmc_deep_wrap.sdr"
+    assert_eq "p65_trmc_deep_wrap_wasmgc" "ok:ok" "$(node "$T100_DIR/trmc_deep_wrap_wgc.mjs")"
+fi
+"$PYTHON" - "$T100_DIR/trmc_deep_wrap.ll" << 'PYEOF'
+import re, sys
+ir_txt = open(sys.argv[1], encoding="utf-8").read()
+m_ok = re.search(r'^define internal [^\n]*@__sdr_fn_walkOk\([^\n]*\n(.*?^\})', ir_txt, re.M | re.S)
+m_ret = re.search(r'^define internal [^\n]*@__sdr_fn_walkRet\([^\n]*\n(.*?^\})', ir_txt, re.M | re.S)
+assert m_ok and "trmc.loop" in m_ok.group(1), "walkOk (34-layer W(Int)) must keep TRMC"
+assert m_ret and "trmc.loop" not in m_ret.group(1), "walkRet (34-layer W(TChain)) must decline TRMC"
+print("OK: P6.5 34-layer wrapper TRMC budget invariants verified")
+PYEOF
 echo "PASS [p65_trmc]: TRMC verified across Native (-O2 & --dev 512KiB), JS, WasmGC, evacuating GC, and LLVM IR invariants"
 PASS=$((PASS + 1))
 
