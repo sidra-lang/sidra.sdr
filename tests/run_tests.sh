@@ -11064,13 +11064,11 @@ cat > "$TMP_DIR/t51_api_compat.sdr" << 'EOF'
 use std.option.{Some, None}
 use std.result.{Ok, Err}
 use std.list.listLen
-use std.vec.vecLen
 use std.buf.{StringBuf, bufNew, bufPushStr, bufToString}
 use std.str.{intToStr, i64ToStr}
-use ast.emptySpan
+use ast.{ModDef}
 use diag.{diagRegisterFile, diagReset, diagLastError}
-use lexer.{Token, TkEof, tokenizeInFile}
-use parser.{Parser, newParser, parseExpr, parseDefinition, parseFileModule}
+use parser.{parseFileModule, parseFileModuleInFile}
 
 extern "gc_collect_major" def collectNow(): Void
 extern "gc_heap_live_bytes" def liveNow(): Int64
@@ -11088,11 +11086,8 @@ def runDiscardedBatch(n: Int): Int = {
     let i = cellNew(0);
     let okCnt = cellNew(0);
     while (cellGet(i) < n) {
-        match tokenizeInFile("def x = 1", 0) {
-            Ok(ts) -> match parseDefinition(newParser(ts), None) {
-                Ok(_) -> cellSet(okCnt, cellGet(okCnt) + 1),
-                Err(_) -> (),
-            },
+        match parseFileModule("def x = 1", Nil) {
+            Ok(_) -> cellSet(okCnt, cellGet(okCnt) + 1),
             Err(_) -> (),
         };
         let _ = parseFileModule("def x = -2147483649", Nil);
@@ -11104,67 +11099,27 @@ def runDiscardedBatch(n: Int): Int = {
 def main(): Void = {
     diagReset();
     let dsrc = "data Box a { Box(a) } : Eq";
-    let pendRes = match tokenizeInFile(dsrc, 0) {
+    let pendRes = match parseFileModule(dsrc, Nil) {
         Err(e) -> e,
-        Ok(dts) -> {
-            let p5 = Parser {
-                tokens: dts,
-                idx: cellNew(0),
-                pushedSym: cellNew(None),
-                eofTok: Token { kind: TkEof, span: emptySpan(), hadNewline: true },
-                pendingItems: cellNew(Nil),
-                freshId: cellNew(0),
-            };
-            match parseDefinition(p5, None) {
-                Ok(d) -> d.ident + ":" + intToStr(listLen(cellGet(p5.pendingItems))),
-                Err(e) -> e,
-            }
+        Ok(fm) -> match fm.items {
+            Cons(ModDef(_, d), rest) -> d.ident + ":" + intToStr(listLen(rest)),
+            _ -> "bad",
         },
     };
-    let esrc = "1 2 +   \n// eof\n";
+    let esrc = "def x = 1 +   \n// eof\n";
     let fid = diagRegisterFile("case.sdr", esrc);
-    let seqRes = match tokenizeInFile(esrc, fid) {
-        Err(e) -> e,
-        Ok(ets) -> {
-            let p = newParser(ets);
-            let f1 = match parseExpr(p) {
-                Ok(x) -> intToStr(x.pos.start) + ":" + intToStr(x.pos.end),
-                Err(e) -> e,
-            };
-            let _ = parseExpr(p);
-            let eofLoc = match diagLastError() {
-                Some(dr) -> intToStr(dr.drStart) + ":" + intToStr(dr.drEnd),
-                None -> "none",
-            };
-            f1 + "|" + eofLoc
-        },
+    let seqRes = {
+        let _ = parseFileModuleInFile(esrc, Nil, fid);
+        match diagLastError() {
+            Some(dr) -> intToStr(dr.drStart) + ":" + intToStr(dr.drEnd),
+            None -> "none",
+        }
     };
     let mb = bufNew();
     buildDefsLoop(mb, 512, 0);
-    let incRes = match tokenizeInFile(bufToString(mb), 0) {
+    let incRes = match parseFileModule(bufToString(mb), Nil) {
         Err(e) -> e,
-        Ok(mts) -> {
-            let mp = Parser {
-                tokens: mts,
-                idx: cellNew(0),
-                pushedSym: cellNew(None),
-                eofTok: Token { kind: TkEof, span: emptySpan(), hadNewline: true },
-                pendingItems: cellNew(Nil),
-                freshId: cellNew(0),
-            };
-            let limit = vecLen(mts) - 1;
-            let count = cellNew(0);
-            while (cellGet(mp.idx) < limit) {
-                match parseDefinition(mp, None) {
-                    Ok(_) -> cellSet(count, cellGet(count) + 1),
-                    Err(e) -> {
-                        printLn(e);
-                        cellSet(mp.idx, limit)
-                    },
-                }
-            };
-            intToStr(cellGet(count))
-        },
+        Ok(fm) -> intToStr(listLen(fm.items)),
     };
     let c1 = runDiscardedBatch(64);
     collectNow();
@@ -11180,7 +11135,102 @@ def main(): Void = {
 EOF
 if [ -n "$PARSEC_PKG_SRC" ]; then
     "$SIDRA_BIN" --dev --src-root src --pkg "parsec=$PARSEC_PKG_SRC" -o "$TMP_DIR/t51_api_compat$EXE_EXT" "$TMP_DIR/t51_api_compat.sdr"
-    assert_eq "parser_public_api_and_deep_paren_type" "Box:1|0:1|16:16|512|gcOk" "$("$TMP_DIR/t51_api_compat$EXE_EXT")"
+    assert_eq "parser_public_api_and_deep_paren_type" "Box:1|22:22|512|gcOk" "$("$TMP_DIR/t51_api_compat$EXE_EXT")"
+fi
+
+# 510a2. Lossless trivia lexer round-trip, diag nested SpecBuf, call_graph.recursiveFns, fast_hash parity
+cat > "$TMP_DIR/t51_pr03a_hygiene.sdr" << 'EOF'
+use std.option.{Some, None}
+use std.list.listLen
+use std.vec.{vecLen, vecGetOr}
+use std.bytes.{bytesNew, bytesPushStr, bytesToString}
+use std.map.{Map, mapNew, mapInsert, mapContains}
+use std.str.intToStr
+use lexer.{LosslessTok, LtNewline, tokenizeLossless}
+use diag.{
+    diagReset, diagSetCaptureWarnings, diagTakeCapturedWarnings,
+    diagSetCliLints, LintDeny, diagEmitLintNoSpan, diagTakeDeniedErrors,
+    diagBeginSpeculativeWarnings, diagCommitSpeculativeWarnings, diagDiscardSpeculativeWarnings
+}
+use call_graph.{reverseCalls, recursiveFns}
+use fast_hash.{fhNew, fhUpdateByte, fhUpdateRawStr, fhFinishHex, fastHash128Hex}
+
+def main(): Void = {
+    // 1. Lossless lexer byte-for-byte round-trip across trivia, literals, comments, ops & unknown bytes
+    let sample = "#!/usr/bin/env sidra\n// line cm  \nlet x = 0x1_Fi32 + 1.5e-3f32 + 1.5e+ /* blk\n*/ + \"a\\\"b\" + 'x' + '\\n' + a? ?? b + 1+//tail\n`/* unclosed";
+    let toks = tokenizeLossless(sample);
+    let b = bytesNew();
+    let empty = LosslessTok { ltKind: LtNewline, ltStart: 0, ltEnd: 0, ltRaw: "" };
+    let i = cell 0;
+    while (@i < vecLen(toks)) {
+        bytesPushStr(b, vecGetOr(toks, @i, empty).ltRaw);
+        i <- @i + 1
+    };
+    let lexOk = if (bytesToString(b) == sample) "lexOk" else "lexDiff";
+
+    // 2. Nested speculative warnings + denied lints (outer commit, inner discard)
+    diagReset();
+    diagSetCaptureWarnings(true);
+    let _ = diagSetCliLints([("style", LintDeny)]);
+    diagBeginSpeculativeWarnings();
+    diagEmitLintNoSpan("deprecated", "outer_w", "");
+    diagEmitLintNoSpan("style", "outer_d", "");
+    diagBeginSpeculativeWarnings();
+    diagEmitLintNoSpan("deprecated", "inner_w", "");
+    diagEmitLintNoSpan("style", "inner_d", "");
+    diagDiscardSpeculativeWarnings();
+    diagCommitSpeculativeWarnings();
+    let ws = diagTakeCapturedWarnings();
+    let ds = diagTakeDeniedErrors();
+    let diagOk = intToStr(vecLen(ws)) + ":" + intToStr(listLen(ds));
+
+    // 3. call_graph.recursiveFns order independence: self-loop, 2-cycle, diamond DAG, external leaf
+    let g1: Map String (List String) = mapNew();
+    mapInsert(g1, "self", ["self"]);
+    mapInsert(g1, "a", ["b", "ext"]);
+    mapInsert(g1, "b", ["a"]);
+    mapInsert(g1, "top", ["l", "r"]);
+    mapInsert(g1, "l", ["bot"]);
+    mapInsert(g1, "r", ["bot"]);
+    mapInsert(g1, "bot", ["ext"]);
+    let r1 = recursiveFns(g1, reverseCalls(g1));
+
+    let g2: Map String (List String) = mapNew();
+    mapInsert(g2, "bot", ["ext"]);
+    mapInsert(g2, "r", ["bot"]);
+    mapInsert(g2, "l", ["bot"]);
+    mapInsert(g2, "top", ["r", "l"]);
+    mapInsert(g2, "b", ["a"]);
+    mapInsert(g2, "a", ["ext", "b"]);
+    mapInsert(g2, "self", ["self"]);
+    let r2 = recursiveFns(g2, reverseCalls(g2));
+
+    let cgOk =
+        if (mapContains(r1, "self") && mapContains(r1, "a") && mapContains(r1, "b")
+            && !mapContains(r1, "top") && !mapContains(r1, "l") && !mapContains(r1, "r") && !mapContains(r1, "bot")
+            && mapContains(r2, "self") && mapContains(r2, "a") && mapContains(r2, "b")
+            && !mapContains(r2, "top") && !mapContains(r2, "bot")) "cgOk"
+        else "cgBad";
+
+    // 4. fast_hash streaming byte-by-byte vs chunked raw-string parity
+    let msg = "0123456789abcdef_unaligned_tail!";
+    let hb = fhNew();
+    let k = cell 0;
+    while (@k < strLen(msg)) {
+        fhUpdateByte(hb, strByteAt(msg, @k));
+        k <- @k + 1
+    };
+    let hs = fhNew();
+    fhUpdateRawStr(hs, strSlice(msg, 0, 3));
+    fhUpdateRawStr(hs, strSlice(msg, 3, strLen(msg)));
+    let fhOk = if (fhFinishHex(hb) == fastHash128Hex(msg) && fhFinishHex(hs) == fastHash128Hex(msg)) "fhOk" else "fhBad";
+
+    printLn(lexOk + "|" + diagOk + "|" + cgOk + "|" + fhOk)
+}
+EOF
+if [ -n "$PARSEC_PKG_SRC" ]; then
+    "$SIDRA_BIN" --dev --src-root src --pkg "parsec=$PARSEC_PKG_SRC" -o "$TMP_DIR/t51_pr03a_hygiene$EXE_EXT" "$TMP_DIR/t51_pr03a_hygiene.sdr"
+    assert_eq "pr03a_lossless_lexer_diag_callgraph_fasthash" "lexOk|1:1|cgOk|fhOk" "$("$TMP_DIR/t51_pr03a_hygiene$EXE_EXT")"
 fi
 
 # 510b. `SDR_SAVE_REGS` must zero the whole `jmp_buf` (the GC scans all `sizeof(jmp_buf)` bytes as roots)
