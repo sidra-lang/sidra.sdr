@@ -799,9 +799,15 @@ instance Functor Touch {
         Touch(v, x) -> { vecSet(v, 1, 99); Touch(v, g(x)) },
     }
 }
+instance Mappable Touch {
+    def map(t, g) = match t {
+        Touch(v, x) -> { vecSet(v, 1, 99); Touch(v, g(x)) },
+    }
+}
 
 pub def totalUserFunctor(v: Vec Int): Int =
     listFold(vecToList(v), 0, (acc, x) -> {
+        let _ = fmap(Touch(v, x), y -> y);
         let _ = map(Touch(v, x), y -> y);
         acc + x
     })

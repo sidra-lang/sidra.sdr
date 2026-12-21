@@ -38026,5 +38026,9 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/effects_multishot.sh
 PASS=$((PASS + 1))
 
+# 155. PR B: Comprehensive Stdlib HOF Effect Polymorphism (`/ e`), `Mappable`, `withForeign`/`withStack` L3 guard & resource `defer` hardening
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/stdlib_hof_effect_poly.sh
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

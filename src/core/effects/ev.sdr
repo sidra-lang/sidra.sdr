@@ -13,7 +13,7 @@ use std.str.intToStr
 use ast.{
     Span, emptySpan,
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
-    isEffEmptyType, composeTypes,
+    tyEffEmpty, isEffEmptyType, composeTypes,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot, schemeBody,
     typesEqual, forEachZip, assocLookup,
     LitInt, LitBool, LitUnit,
@@ -955,3 +955,126 @@ pub def lowerWhileEff(ep: EffPassCtx, sp: Span, nc: TaggedTerm, cw: Bool, nb: Ta
             mkTm(sp, mkEffResTy(TyVoid), TmBlock([loopTm, afterCheck]))
         )), true)
     }
+
+pub data ScopedPtrDesugar {
+    SpdKeep,
+    SpdRewrite(TaggedTerm),
+    SpdError,
+}
+
+// Single-source-of-truth effectful lowering & L3 fail-closed guard for
+// `withForeignPtr` and `withAlloca` (shared by direct `core.effects` and
+// Selective CPS `core.effects.cps.transform`). Pure `e = {}` calls return
+// `SpdKeep` for byte-identical LLVM IR.
+pub def desugarEffectfulScopedPtrCall(
+    ep: EffPassCtx,
+    sp: Span,
+    vd: VarDecl,
+    args: List TaggedTerm,
+    rawTy: Type
+): ScopedPtrDesugar =
+    if (vd.vname == "withForeignPtr"
+        && !mapContains(ep.epOrigFns, "withForeignPtr")
+        && !mapContains(ep.epCtx.kExterns, "withForeignPtr")) {
+        match args {
+            Cons(fpArg, Cons(cbArg, Nil)) -> {
+                let (cbEff, cbPs) = match schemeBody(cbArg.tscm) {
+                    TyArr(_, ef, ps, _) -> (ef, ps),
+                    _ -> (tyEffEmpty(), Nil),
+                };
+                let (vdEff, vdPs) = match schemeBody(vd.vscm) {
+                    TyArr(_, ef, ps, _) -> (ef, ps),
+                    _ -> (tyEffEmpty(), Nil),
+                };
+                if (isEffEmptyType(cbEff) && isEffEmptyType(vdEff)
+                    && !arrNeedsCps(ep, cbEff, cbPs) && !arrNeedsCps(ep, vdEff, vdPs)) {
+                    SpdKeep
+                } else {
+                    let fpTy = schemeBody(fpArg.tscm);
+                    let cbTy = schemeBody(cbArg.tscm);
+                    let scopedTy = TyCon("ScopedPtr");
+                    let fpNm = "$eff$fp$" + intToStr(epNextId(ep));
+                    let cbNm = "$eff$cb$" + intToStr(epNextId(ep));
+                    let rawNm = "$eff$raw$" + intToStr(epNextId(ep));
+                    let fpVar = mkVarTm(sp, fpTy, fpNm);
+                    let cbVar = mkVarTm(sp, cbTy, cbNm);
+                    let rawVar = mkVarTm(sp, scopedTy, rawNm);
+                    let rawCall = mkTm(sp, scopedTy, TmApplyDir(
+                        VarDecl { vname: "$gs$foreignPtrRaw", vscm: ScmMono(TyArr(TyVoid, tyEffEmpty(), [fpTy], scopedTy)) },
+                        [fpVar]
+                    ));
+                    let touchCall = mkTm(sp, TyVoid, TmApplyDir(
+                        VarDecl { vname: "$gs$foreignPtrTouch", vscm: ScmMono(TyArr(TyVoid, tyEffEmpty(), [fpTy], TyVoid)) },
+                        [fpVar]
+                    ));
+                    let cbCall = mkTm(sp, rawTy, TmApplyCls(cbVar, [rawVar]));
+                    let deferCall = mkTm(sp, rawTy, TmApplyDir(
+                        VarDecl { vname: "$eff$defer", vscm: ScmMono(TyArr(TyVoid, cbEff, [TyVoid, rawTy], rawTy)) },
+                        [touchCall, cbCall]
+                    ));
+                    let letRaw = mkTm(sp, rawTy, TmLet(VarDecl { vname: rawNm, vscm: ScmMono(scopedTy) }, rawCall, deferCall));
+                    let letCb = mkTm(sp, rawTy, TmLet(VarDecl { vname: cbNm, vscm: ScmMono(cbTy) }, cbArg, letRaw));
+                    SpdRewrite(mkTm(sp, rawTy, TmLet(VarDecl { vname: fpNm, vscm: ScmMono(fpTy) }, fpArg, letCb)))
+                }
+            },
+            _ -> SpdKeep,
+        }
+    } else if (vd.vname == "withAlloca"
+        && !mapContains(ep.epOrigFns, "withAlloca")
+        && !mapContains(ep.epCtx.kExterns, "withAlloca")) {
+        match args {
+            Cons(nArg, Cons(cbArg, Nil)) -> {
+                let (cbEff, cbPs) = match schemeBody(cbArg.tscm) {
+                    TyArr(_, ef, ps, _) -> (ef, ps),
+                    _ -> (tyEffEmpty(), Nil),
+                };
+                let (vdEff, vdPs) = match schemeBody(vd.vscm) {
+                    TyArr(_, ef, ps, _) -> (ef, ps),
+                    _ -> (tyEffEmpty(), Nil),
+                };
+                if (effRowHasLayer3(ep, cbEff) || effRowHasLayer3(ep, vdEff)
+                    || arrNeedsCps(ep, cbEff, cbPs) || arrNeedsCps(ep, vdEff, vdPs)) {
+                    setEffErr(ep, sp, "effect",
+                        "withAlloca / sys.ffi.withStack cannot run callbacks with Layer 3 (Fiber or multi-shot CPS) effects; use sys.ffi.withForeign or std.bytes.bytesWithPtr instead");
+                    SpdError
+                } else if (isEffEmptyType(cbEff) && isEffEmptyType(vdEff)) {
+                    SpdKeep
+                } else {
+                    let nTy = schemeBody(nArg.tscm);
+                    let cbTy = schemeBody(cbArg.tscm);
+                    let ptrTy = TyCon("Ptr");
+                    let scopedTy = TyCon("ScopedPtr");
+                    let nNm = "$eff$an$" + intToStr(epNextId(ep));
+                    let cbNm = "$eff$cb$" + intToStr(epNextId(ep));
+                    let spNm = "$eff$asp$" + intToStr(epNextId(ep));
+                    let rawNm = "$eff$raw$" + intToStr(epNextId(ep));
+                    let nVar = mkVarTm(sp, nTy, nNm);
+                    let cbVar = mkVarTm(sp, cbTy, cbNm);
+                    let spVar = mkVarTm(sp, ptrTy, spNm);
+                    let rawVar = mkVarTm(sp, scopedTy, rawNm);
+                    let saveCall = mkTm(sp, ptrTy, TmApplyDir(
+                        VarDecl { vname: "$gs$stackSave", vscm: ScmMono(TyArr(TyVoid, tyEffEmpty(), Nil, ptrTy)) },
+                        Nil
+                    ));
+                    let allocCall = mkTm(sp, scopedTy, TmApplyDir(
+                        VarDecl { vname: "$gs$stackAlloca", vscm: ScmMono(TyArr(TyVoid, tyEffEmpty(), [nTy], scopedTy)) },
+                        [nVar]
+                    ));
+                    let restoreCall = mkTm(sp, TyVoid, TmApplyDir(
+                        VarDecl { vname: "$gs$stackRestore", vscm: ScmMono(TyArr(TyVoid, tyEffEmpty(), [ptrTy], TyVoid)) },
+                        [spVar]
+                    ));
+                    let cbCall = mkTm(sp, rawTy, TmApplyCls(cbVar, [rawVar]));
+                    let deferCall = mkTm(sp, rawTy, TmApplyDir(
+                        VarDecl { vname: "$eff$defer", vscm: ScmMono(TyArr(TyVoid, cbEff, [TyVoid, rawTy], rawTy)) },
+                        [restoreCall, cbCall]
+                    ));
+                    let letRaw = mkTm(sp, rawTy, TmLet(VarDecl { vname: rawNm, vscm: ScmMono(scopedTy) }, allocCall, deferCall));
+                    let letSp = mkTm(sp, rawTy, TmLet(VarDecl { vname: spNm, vscm: ScmMono(ptrTy) }, saveCall, letRaw));
+                    let letCb = mkTm(sp, rawTy, TmLet(VarDecl { vname: cbNm, vscm: ScmMono(cbTy) }, cbArg, letSp));
+                    SpdRewrite(mkTm(sp, rawTy, TmLet(VarDecl { vname: nNm, vscm: ScmMono(nTy) }, nArg, letCb)))
+                }
+            },
+            _ -> SpdKeep,
+        }
+    } else SpdKeep
