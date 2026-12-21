@@ -785,7 +785,7 @@ if ! grep -q "check=sdri_hit dirty_mods=1" "$TMP_DIR/r1_side_warm.log"; then
 fi
 echo "PASS [r1_p1_2_side_import_sdri]: constraint-only dependency preserved after removing side import & warm .sdri hit"
 
-# P1-3: Open user `Functor` mutating `Vec` & mutating `Hash` in `filter(Map)` must NOT skip mutability analysis!
+# P1-3: Open user `Mappable` mutating `Vec` & mutating `Hash` in `filter(Map)` must NOT skip mutability analysis!
 cat > "$TMP_DIR/r1_fusion_user_functor.sdr" << 'EOF'
 use std.vec.{Vec, vecNew, vecPush, vecSet, vecToList}
 use std.list.listFold
@@ -794,11 +794,6 @@ use std.hash.Hash
 use std.str.intToStr
 
 data Touch a { Touch(Vec Int, a) }
-instance Functor Touch {
-    def fmap(t, g) = match t {
-        Touch(v, x) -> { vecSet(v, 1, 99); Touch(v, g(x)) },
-    }
-}
 instance Mappable Touch {
     def map(t, g) = match t {
         Touch(v, x) -> { vecSet(v, 1, 99); Touch(v, g(x)) },
@@ -807,7 +802,6 @@ instance Mappable Touch {
 
 pub def totalUserFunctor(v: Vec Int): Int =
     listFold(vecToList(v), 0, (acc, x) -> {
-        let _ = fmap(Touch(v, x), y -> y);
         let _ = map(Touch(v, x), y -> y);
         acc + x
     })

@@ -219,46 +219,104 @@ EOF
 run_all_modes "t02_list_choice_multishot" "$TMP_DIR/t02_list_choice_multishot.sdr" "(3,4,5)(5,12,13)(6,8,10)|[a1, b1, a2, b2]|[111, 112, 121, 122]|[10, 30]|[inner:1, outer, outer, inner:3, outer]"
 
 # ============================================================================
-# 3. std.codec.Decoder Reflection (Decode L1+L2, zero L3) + Pure Functor/Monad
+# 3. std.codec Direct-Style `Decode` Effect (L1+L2, zero L3) + Functional Decoder API
 # ============================================================================
 cat > "$TMP_DIR/t03_codec_decoder.sdr" << 'EOF'
 use std.codec
-use std.codec.{Value, VObj, VStr, VInt, Decode, DecodeErr, runDecode, toDecoder}
+use std.codec.{
+    Value, VObj, VArr, VStr, VInt, VBool, VNull,
+    Decode, DecodeErr, runDecode, toDecoder,
+    failAt, withValue, withPath, decodeWith,
+    field, fieldOpt, atField, atFieldOpt,
+    asBool, asInt, asFloat, asStr, asList
+}
 use std.str.intToStr
+
+data Addr {
+    city: String,
+    zip: Int,
+}
 
 data User {
     name: String,
     age: Int,
+    city: String,
+    tagCount: Int,
+}
+
+def decodeAddr(): Addr / Decode = {
+    let v = Decode.current();
+    let city = asStr(field(v, "city"));
+    let zip = atField("zip", () -> asInt(Decode.current()));
+    Addr { city: city, zip: zip }
 }
 
 def decodeUser(): User / Decode = {
     let name = codec.at("name", codec.str)?;
     let age = codec.at("age", codec.int)?;
-    if (age < 0) Decode.fail(codec.makeErr("$.age", "must be non-negative"));
-    User { name: name, age: age }
+    if (age < 0) failAt("$.age", "must be non-negative");
+    let city = match atFieldOpt("addr", () -> decodeAddr()) {
+        Some(a) -> a.city + "#" + intToStr(a.zip),
+        None -> "none",
+    };
+    let tags = match fieldOpt(Decode.current(), "tags") {
+        Some(tv) -> {
+            let xs = withPath("$.tags", () -> asList(tv));
+            len(xs)
+        },
+        None -> 0,
+    };
+    User { name: name, age: age, city: city, tagCount: tags }
 }
 
 def fmtUserRes(r: Result User DecodeErr): String = match r {
-    Ok(u) -> u.name + ":" + intToStr(u.age),
+    Ok(u) -> u.name + ":" + intToStr(u.age) + ":" + u.city + ":" + intToStr(u.tagCount),
     Err(e) -> "err:" + codec.formatErr(e),
 }
 
 def main(): Void = {
-    let good = VObj([("name", VStr("ada")), ("age", VInt(36))]);
+    let good = VObj([
+        ("name", VStr("ada")),
+        ("age", VInt(36)),
+        ("addr", VObj([("city", VStr("ldn")), ("zip", VInt(10))])),
+        ("tags", VArr([VStr("a"), VStr("b")]))
+    ]);
     let neg = VObj([("name", VStr("bob")), ("age", VInt(-5))]);
     let bad = VObj([("name", VStr("cal"))]);
+    let badNested = VObj([
+        ("name", VStr("dan")),
+        ("age", VInt(22)),
+        ("addr", VObj([("city", VStr("nyc")), ("zip", VBool(true))]))
+    ]);
     let r1 = runDecode(good, () -> decodeUser());
     let r2 = runDecode(neg, () -> decodeUser());
     let dec = toDecoder(() -> decodeUser());
     let r3 = codec.run(dec, good);
     let r4 = codec.run(dec, bad);
-    // Pure Functor/Applicative pipeline still works unchanged on Decoder
+    let rBadNested = runDecode(badNested, () -> decodeUser());
+    let rDirect = runDecode(VObj([("k", VInt(9))]), () -> {
+        let kv = field(Decode.current(), "k");
+        let n = decodeWith(kv, codec.int);
+        let okB = withValue(VBool(true), () -> asBool(Decode.current()));
+        let f = asFloat(VInt(n));
+        if (okB && f > 8.5) n else 0
+    });
+    // Plain functional Decoder pipeline still works unchanged
     let pureDec = codec.map((n: Int) -> n * 2, codec.at("age", codec.int));
     let r5 = match codec.run(pureDec, good) { Ok(n) -> intToStr(n), Err(_) -> "err" };
-    printLn(fmtUserRes(r1) + "|" + fmtUserRes(r2) + "|" + fmtUserRes(r3) + "|" + fmtUserRes(r4) + "|" + r5)
+    let r6 = match rDirect { Ok(n) -> intToStr(n), Err(e) -> "err:" + codec.formatErr(e) };
+    printLn(fmtUserRes(r1) + "|" + fmtUserRes(r2) + "|" + fmtUserRes(r3) + "|" + fmtUserRes(r4) + "|" + fmtUserRes(rBadNested) + "|" + r5 + "|" + r6)
 }
 EOF
-run_all_modes "t03_codec_decoder" "$TMP_DIR/t03_codec_decoder.sdr" "ada:36|err:$.age: must be non-negative|ada:36|err:$.age: missing required field|72"
+run_all_modes "t03_codec_decoder" "$TMP_DIR/t03_codec_decoder.sdr" "ada:36:ldn#10:2|err:$.age: must be non-negative|ada:36:ldn#10:2|err:$.age: missing required field|err:$.addr.zip: expected int, got bool|72|9"
+# Verify Decode stays strictly L1+L2 (zero L3) in --report-effects=json
+T03_EFF_JSON="$("$ABS_SIDRA_BIN" build --no-project --no-cache --report-effects=json -e "$TMP_DIR/t03_codec_decoder.sdr" -o "$TMP_DIR/t03_codec_decoder.ll" 2>&1)"
+if printf '%s' "$T03_EFF_JSON" | grep -q 'L3'; then
+    echo "FAIL [t03_codec_decoder_no_l3]: std.codec.Decode unexpectedly promoted to L3:\n$T03_EFF_JSON" >&2
+    exit 1
+fi
+echo "PASS [t03_codec_decoder_no_l3]"
+PASS=$((PASS + 1))
 
 # ============================================================================
 # 4. Custom Reflect/Reify (Single-Effect + Multi-Effect Parser {State, Fail}

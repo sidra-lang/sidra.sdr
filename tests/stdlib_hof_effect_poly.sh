@@ -151,18 +151,13 @@ use std.map.{Map, mapNew, mapInsert, mapGet, mapMapValues, mapFilter, mapLen}
 use std.vec.{Vec, vecNew, vecPush, vecToList}
 use std.control.{
     Foldable, Mappable, Filterable,
-    foldl, tryFoldl, forEach, any, all, findMap,
-    tryForEach, tryMap, map, filter, (|>)
+    foldl, forEach, any, all, findMap,
+    map, filter, (|>)
 }
 use std.str.intToStr
 
-def checkPositive(x: Int): Result Int String / State Int = {
-    State.put(State.get() + 1);
-    if (x < 0) Err("neg") else Ok(x * 10)
-}
-
 def main(): Void = {
-    // L1 (State + Ask) across listMap, Mappable.map, Foldable (all 6 + tryForEach/tryMap), Option/Result/Map/Vec/Arrays
+    // L1 (State + Ask) across listMap, Mappable.map, Foldable, Option/Result/Map/Vec/Arrays
     let (l1Sum, l1Count) = runState(0, () -> runAsk(10, () -> {
         let base = [1, 2, 3];
         let m1 = listMap(base, x -> { State.put(State.get() + 1); x + Ask.ask() });
@@ -173,9 +168,6 @@ def main(): Void = {
         let hasBig = any(m2, x -> { State.put(State.get() + 1); x > 24 });
         let allPos = all(m2, x -> { State.put(State.get() + 1); x > 0 });
         let fm = findMap(m2, x -> { State.put(State.get() + 1); if (x == 24) Some(x) else None });
-        let tf = tryFoldl([1, 2], 0, (acc, x) -> { let v = checkPositive(x)?; Ok(acc + v) });
-        let tfe = tryForEach([1, 2], x -> { let _ = checkPositive(x)?; Ok(()) });
-        let tm = tryMap([1, 2], x -> checkPositive(x));
         let v = vecNew();
         vecPush(v, 3);
         vecPush(v, 4);
@@ -200,9 +192,6 @@ def main(): Void = {
         let extra =
             (if (hasBig && allPos) 1 else 0)
             + (match fm { Some(x) -> x, None -> 0 })
-            + (match tf { Ok(x) -> x, Err(_) -> 0 })
-            + (match tfe { Ok(()) -> 1, Err(_) -> 0 })
-            + (match tm { Ok(xs) -> listLen(xs), Err(_) -> 0 })
             + (match optV2 { Some(x) -> x, None -> 0 })
             + (match resV2 { Ok(x) -> x, Err(_) -> 0 })
             + (match errV { Err(x) -> x, Ok(_) -> 0 })
@@ -211,7 +200,7 @@ def main(): Void = {
         fSum + @feCell + vSum + iaSum + extra
     }));
 
-    // L2 (Fail) inside map / foldl / forEach / listMap / tryMap
+    // L2 (Fail) inside map / foldl / forEach / listMap
     let l2Map = runFail(() -> map([1, 2, 0, 4], x -> if (x == 0) Fail.fail("zero-map") else 10 / x));
     let l2Fold = runFail(() -> foldl([1, 2, 3, 4], 0, (acc, x) -> if (x == 3) Fail.fail("hit-3") else acc + x));
     let l2ForEachVisited = cell 0;
@@ -250,7 +239,7 @@ def main(): Void = {
     )
 }
 EOF
-run_all_modes "t01_four_tiers_hofs" "$TMP_DIR/t01_four_tiers_hofs.sdr" "294|42|zero-map,hit-3,stop-20,2|30,85|4,4,28"
+run_all_modes "t01_four_tiers_hofs" "$TMP_DIR/t01_four_tiers_hofs.sdr" "261|36|zero-map,hit-3,stop-20,2|30,85|4,4,28"
 
 # 2. Effectful HOF mutating Vec via Emit handler (verifies fusion.sdr does NOT skip mutability analysis!)
 cat > "$TMP_DIR/t02_fusion_eff_mut.sdr" << 'EOF'
@@ -336,14 +325,13 @@ def main(): Void = {
 EOF
 run_all_modes "t03_generic_bench_eff" "$TMP_DIR/t03_generic_bench_eff.sdr" "1122|13|7|2"
 
-# 4. std.codec.Decoder & Functor/Applicative/Monad (`<$>`, `<*>`, `>>=`) pure pipeline zero-breakage regression
+# 4. std.codec.Decoder functional combinators (`map`, `apply`, `andThen`, `req`, `opt`, `withDefault`, `|>`) & Direct-Style `Decode`
 cat > "$TMP_DIR/t04_codec_decoder_pure.sdr" << 'EOF'
 use std.codec.{
     Value, VInt, VStr, VObj, VArr, VNull,
-    Decoder, run, succeed, int, str, list, req, opt, withDefault, at,
-    (|>), (<$>), (<*>), (>>=)
+    Decoder, Decode, run, runDecode, succeed, map as mapDec, apply, andThen,
+    int, str, list, req, opt, withDefault, at, field, asInt, (|>)
 }
-use std.control.{Functor, Applicative, Monad, fmap, pure}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.listLen
@@ -364,10 +352,15 @@ def userDecoder(): Decoder User =
         |> withDefault("role", str, "member")
 
 def pairDecoder(): Decoder Int =
-    ((a: Int) -> (b: Int) -> a * 10 + b) <$> at("a", int) <*> at("b", int)
+    apply(mapDec((a: Int) -> (b: Int) -> a * 10 + b, at("a", int)), at("b", int))
 
-def monadDecoder(): Decoder Int =
-    at("a", int) >>= (x -> fmap(at("b", int), y -> x + y))
+def chainDecoder(): Decoder Int =
+    andThen(x -> mapDec(y -> x + y, at("b", int)), at("a", int))
+
+def directPair(): Int / Decode = {
+    let v = Decode.current();
+    asInt(field(v, "a")) * 10 + asInt(field(v, "b"))
+}
 
 def main(): Void = {
     let v1 = VObj([("name", VStr("ada")), ("age", VInt(36)), ("nick", VNull)]);
@@ -377,15 +370,16 @@ def main(): Void = {
         Err(_) -> "err",
     };
     let s2 = match run(pairDecoder(), v2) { Ok(n) -> intToStr(n), Err(_) -> "err" };
-    let s3 = match run(monadDecoder(), v2) { Ok(n) -> intToStr(n), Err(_) -> "err" };
+    let s3 = match run(chainDecoder(), v2) { Ok(n) -> intToStr(n), Err(_) -> "err" };
     let s4 = match run(list(int), VArr([VInt(1), VInt(2), VInt(3)])) {
         Ok(xs) -> intToStr(listLen(xs)),
         Err(_) -> "err",
     };
-    printLn(s1 + "|" + s2 + "|" + s3 + "|" + s4)
+    let s5 = match runDecode(v2, () -> directPair()) { Ok(n) -> intToStr(n), Err(_) -> "err" };
+    printLn(s1 + "|" + s2 + "|" + s3 + "|" + s4 + "|" + s5)
 }
 EOF
-run_all_modes "t04_codec_decoder_pure" "$TMP_DIR/t04_codec_decoder_pure.sdr" "ada:36:member|47|11|3"
+run_all_modes "t04_codec_decoder_pure" "$TMP_DIR/t04_codec_decoder_pure.sdr" "ada:36:member|47|11|3|47"
 
 # 5. sys.ffi.withForeign across L1, L2, L3-Fiber, L3-CPS + sys.ffi.withStack across L1, L2 (abort stack-restore loop) + nested in runChoice
 cat > "$TMP_DIR/t05_ffi_with_foreign_stack.sdr" << 'EOF'
@@ -826,16 +820,15 @@ if command -v z3 >/dev/null 2>&1 && [ "${SIDRA_SKIP_VERIFY:-0}" != "1" ]; then
 fi
 run_all_modes "t11_dag_and_verify" "$TMP_DIR/t11_dag_and_verify.sdr" "15|46|9"
 
-# 12. Multi-shot CPS (Choice.flip) isolation across persistent List & Option HOFs + live-Vec & Functor migration (4-backend parity)
+# 12. Multi-shot CPS (Choice.flip) isolation across persistent List & Option HOFs + live-Vec & custom Mappable (4-backend parity)
 cat > "$TMP_DIR/t12_multishot_collections.sdr" << 'EOF'
 use std.eff.{Choice, runChoice}
 use std.option.{Option, Some, None}
-use std.result.{Result, Ok, Err}
 use std.list.{listFold, listMap}
 use std.vec.{Vec, vecNew, vecPush, vecSet}
 use std.control.{
-    Functor, fmap, Mappable, map, Filterable, filter,
-    Foldable, foldl, tryFoldl, forEach, any, all, findMap, tryForEach, tryMap
+    Mappable, map, Filterable, filter,
+    Foldable, foldl, forEach, any, all, findMap
 }
 use std.str.intToStr
 
@@ -849,10 +842,10 @@ def packList(xs: List Int): Int = listFold(xs, 0, (a, x) -> a * 10 + x)
 def packVec(v: Vec Int): Int = foldl(v, 0, (a, x) -> a * 10 + x)
 
 data PureBox a { PureBox(a) }
-instance Functor PureBox {
-    def fmap(b, g) = match b { PureBox(x) -> PureBox(g(x)) }
+instance Mappable PureBox {
+    def map(b, g) = match b { PureBox(x) -> PureBox(g(x)) }
 }
-def (Functor f) => incFunctor(fa: f Int): f Int = fmap(fa, x -> x + 1)
+def (Mappable f) => incMappable(fa: f Int): f Int = map(fa, x -> x + 1)
 
 def main(): Void = {
     // Persistent List & Option multi-shot isolation across Mappable/Filterable/Foldable
@@ -864,10 +857,6 @@ def main(): Void = {
 
     let rFoldL = joinInts(runChoice(() -> foldl(xs2, 0, (a, x) -> a * 10 + (if (Choice.flip()) x else x + 4))));
     let rFoldO = joinInts(runChoice(() -> foldl(Some(2), 1, (a, x) -> a * 10 + (if (Choice.flip()) x else x + 4))));
-    let rTryL = joinInts(runChoice(() -> match tryFoldl(xs2, 0, (a, x) -> if (Choice.flip()) Ok(a * 10 + x) else Err(x)) {
-        Ok(z) -> z,
-        Err(e) -> 90 + e,
-    }));
     let rEachL = joinInts(runChoice(() -> { forEach(xs2, _ -> { let _ = Choice.flip(); () }); 1 }));
     let rAnyL = joinBools(runChoice(() -> any(xs2, _ -> Choice.flip())));
     let rAllL = joinBools(runChoice(() -> all(xs2, _ -> Choice.flip())));
@@ -875,38 +864,30 @@ def main(): Void = {
         Some(z) -> z,
         None -> 0,
     }));
-    let rTfeL = joinInts(runChoice(() -> match tryForEach(xs2, x -> if (Choice.flip()) Ok(()) else Err(x)) {
-        Ok(_) -> 0,
-        Err(e) -> e,
-    }));
-    let rTmL = joinInts(runChoice(() -> match tryMap(xs2, x -> if (Choice.flip()) Ok(x) else Err(x)) {
-        Ok(xs) -> packList(xs),
-        Err(e) -> 80 + e,
-    }));
 
     // Live Vec upcoming-index read semantics preserved (pure/L1/L2)
     let vLive = vecNew(); vecPush(vLive, 1); vecPush(vLive, 2);
     let liveMapped = map(vLive, x -> { if (x == 1) vecSet(vLive, 1, 9); x });
     let rLive = packVec(liveMapped);
 
-    // Functor-only pure migration check (`fmap` works on `Functor`-only type without `Mappable`)
-    let rPureBox = match incFunctor(PureBox(41)) { PureBox(n) -> n };
+    // Custom Mappable instance check
+    let rPureBox = match incMappable(PureBox(41)) { PureBox(n) -> n };
 
     printLn(
         rListMap + "|" + rListFilt + "|" + rOptMap + "|" + rOptFilt
-        + "|" + rFoldL + "|" + rFoldO + "|" + rTryL + "|" + rEachL
-        + "|" + rAnyL + "|" + rAllL + "|" + rFindL + "|" + rTfeL + "|" + rTmL
+        + "|" + rFoldL + "|" + rFoldO + "|" + rEachL
+        + "|" + rAnyL + "|" + rAllL + "|" + rFindL
         + "|" + intToStr(rLive) + "|" + intToStr(rPureBox)
     )
 }
 EOF
-EXPECTED_T12="12,16,52,56|12,1,2,0|1,5|7,0|12,16,52,56|12,16|12,92,91|1,1,1,1|TTF|TFF|1,2,0|0,2,1|12,82,81|19|42"
+EXPECTED_T12="12,16,52,56|12,1,2,0|1,5|7,0|12,16,52,56|12,16|1,1,1,1|TTF|TFF|1,2,0|19|42"
 run_all_modes "t12_multishot_collections" "$TMP_DIR/t12_multishot_collections.sdr" "$EXPECTED_T12"
 
 # 13. Constant-stack O(1) deep traversals across Pure, L2 (runFail), and L3-Fiber (Yield)
 # (3,000 items across all 7 modes incl. eval + 100,000 items on Native --dev with 1 MiB stack and -O2)
 cat > "$TMP_DIR/t13_deep_const_stack_eval.sdr" << 'EOF'
-use std.control.{Foldable, foldl, tryFoldl, forEach, any, all, findMap, tryForEach, tryMap}
+use std.control.{Foldable, foldl, forEach, any, all, findMap}
 use std.eff.{Fail, runFail, Yield, collectYield}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
@@ -925,14 +906,11 @@ def makeVec(n: Int, v: Int): Vec Int = {
 
 def (Foldable f) => l2AllConsumers(xs: f Int, n: Int): Int = {
     let r1 = match runFail(() -> foldl(xs, 0, (s, x) -> if (x == 0) Fail.fail(1) else s + x)) { Ok(v) -> v, Err(e) -> -e };
-    let r2 = match runFail(() -> match tryFoldl(xs, 0, (s, x) -> if (x == 0) Fail.fail(1) else Ok(s + x)) { Ok(v) -> v, Err(e) -> -e }) { Ok(v) -> v, Err(e) -> -e };
     let r3 = match runFail(() -> { let c = cell 0; forEach(xs, x -> if (x == 0) Fail.fail(1) else c <- @c + x); @c }) { Ok(v) -> v, Err(e) -> -e };
     let r4 = match runFail(() -> if (any(xs, x -> if (x == 0) Fail.fail(1) else false)) 0 else n) { Ok(v) -> v, Err(e) -> -e };
     let r5 = match runFail(() -> if (all(xs, x -> if (x == 0) Fail.fail(1) else true)) n else 0) { Ok(v) -> v, Err(e) -> -e };
     let r6 = match runFail(() -> match findMap(xs, x -> if (x == 0) Fail.fail(1) else None) { Some(v) -> v, None -> n }) { Ok(v) -> v, Err(e) -> -e };
-    let r7 = match runFail(() -> match tryForEach(xs, x -> if (x == 0) Fail.fail(1) else Ok(())) { Ok(_) -> n, Err(e) -> -e }) { Ok(v) -> v, Err(e) -> -e };
-    let r8 = match runFail(() -> match tryMap(xs, x -> if (x == 0) Fail.fail(1) else Ok(x)) { Ok(ys) -> listLen(ys), Err(e) -> -e }) { Ok(v) -> v, Err(e) -> -e };
-    r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8
+    r1 + r3 + r4 + r5 + r6
 }
 
 def main(): Void = {
@@ -944,14 +922,14 @@ def main(): Void = {
     let maLastZero = arrayNew(n, 1);
     arraySet(maLastZero, n - 1, 0);
 
-    // Pure deep tryFoldl/tryForEach/tryMap + non-nullary HoldAcc foldl
-    let rPureMa = match tryFoldl(ma, 0, (s, x) -> if (x == 0) Err(1) else Ok(s + x)) { Ok(s) -> s, Err(e) -> e };
-    let rPureIa = match tryFoldl(ia, 0, (s, x) -> if (x == 0) Err(1) else Ok(s + x)) { Ok(s) -> s, Err(e) -> e };
-    let rPureV = match tryFoldl(v, 0, (s, x) -> if (x == 0) Err(1) else Ok(s + x)) { Ok(s) -> s, Err(e) -> e };
-    let rEarly = match tryFoldl(maZero, 0, (s, x) -> if (x == 0) Err(7) else Ok(s + x)) { Ok(s) -> s, Err(e) -> e };
+    // Pure deep foldl/findMap + non-nullary HoldAcc foldl
+    let rPureMa = foldl(ma, 0, (s, x) -> s + x);
+    let rPureIa = foldl(ia, 0, (s, x) -> s + x);
+    let rPureV = foldl(v, 0, (s, x) -> s + x);
+    let rEarly = match findMap(maZero, x -> if (x == 0) Some(7) else None) { Some(e) -> e, None -> 0 };
     let rAccV = match foldl(v, HoldAcc(0), (s, x) -> match s { HoldAcc(k) -> HoldAcc(k + x) }) { HoldAcc(k) -> k };
 
-    // L2 runFail across all 8 Foldable consumers on MutArray, ImmArray, Vec + first/last abort
+    // L2 runFail across all 5 Foldable consumers on MutArray, ImmArray, Vec + first/last abort
     let rL2Ma = l2AllConsumers(ma, n);
     let rL2Ia = l2AllConsumers(ia, n);
     let rL2V = l2AllConsumers(v, n);
@@ -974,10 +952,10 @@ def main(): Void = {
     )
 }
 EOF
-run_all_modes "t13_deep_const_stack_3k" "$TMP_DIR/t13_deep_const_stack_eval.sdr" "3000|3000|3000|7|3000|24000|24000|24000|11|22|1:3000"
+run_all_modes "t13_deep_const_stack_3k" "$TMP_DIR/t13_deep_const_stack_eval.sdr" "3000|3000|3000|7|3000|15000|15000|15000|11|22|1:3000"
 
 cat > "$TMP_DIR/t13_deep_const_stack_100k.sdr" << 'EOF'
-use std.control.{Foldable, foldl, tryFoldl, forEach, any, all, findMap, tryForEach}
+use std.control.{Foldable, foldl, forEach, any, all, findMap}
 use std.eff.{Fail, runFail}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
@@ -993,15 +971,13 @@ def makeVec(n: Int, v: Int): Vec Int = {
     out
 }
 
-def (Foldable f) => l2Seven(xs: f Int, n: Int): Int = {
+def (Foldable f) => l2Five(xs: f Int, n: Int): Int = {
     let r1 = match runFail(() -> foldl(xs, 0, (s, x) -> if (x == 0) Fail.fail(1) else s + x)) { Ok(v) -> v, Err(e) -> -e };
-    let r2 = match runFail(() -> match tryFoldl(xs, 0, (s, x) -> if (x == 0) Fail.fail(1) else Ok(s + x)) { Ok(v) -> v, Err(e) -> -e }) { Ok(v) -> v, Err(e) -> -e };
     let r3 = match runFail(() -> { let c = cell 0; forEach(xs, x -> if (x == 0) Fail.fail(1) else c <- @c + x); @c }) { Ok(v) -> v, Err(e) -> -e };
     let r4 = match runFail(() -> if (any(xs, x -> if (x == 0) Fail.fail(1) else false)) 0 else n) { Ok(v) -> v, Err(e) -> -e };
     let r5 = match runFail(() -> if (all(xs, x -> if (x == 0) Fail.fail(1) else true)) n else 0) { Ok(v) -> v, Err(e) -> -e };
     let r6 = match runFail(() -> match findMap(xs, x -> if (x == 0) Fail.fail(1) else None) { Some(v) -> v, None -> n }) { Ok(v) -> v, Err(e) -> -e };
-    let r7 = match runFail(() -> match tryForEach(xs, x -> if (x == 0) Fail.fail(1) else Ok(())) { Ok(_) -> n, Err(e) -> -e }) { Ok(v) -> v, Err(e) -> -e };
-    r1 + r2 + r3 + r4 + r5 + r6 + r7
+    r1 + r3 + r4 + r5 + r6
 }
 
 def main(): Void = {
@@ -1009,53 +985,37 @@ def main(): Void = {
     let ma = arrayNew(n, 1);
     let ia = arrayFreeze(arrayNew(n, 1));
     let v = makeVec(n, 1);
-    let rPure = match tryFoldl(ma, 0, (s, x) -> if (x == 0) Err(1) else Ok(s + x)) { Ok(s) -> s, Err(e) -> e };
+    let rPure = foldl(ma, 0, (s, x) -> s + x);
     let rAcc = match foldl(v, HoldAcc(0), (s, x) -> match s { HoldAcc(k) -> HoldAcc(k + x) }) { HoldAcc(k) -> k };
-    let rL2Ma = l2Seven(ma, n);
-    let rL2Ia = l2Seven(ia, n);
-    let rL2V = l2Seven(v, n);
+    let rL2Ma = l2Five(ma, n);
+    let rL2Ia = l2Five(ia, n);
+    let rL2V = l2Five(v, n);
     printLn(intToStr(rPure) + "|" + intToStr(rAcc) + "|" + intToStr(rL2Ma) + "|" + intToStr(rL2Ia) + "|" + intToStr(rL2V))
 }
 EOF
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" --dev "$TMP_DIR/t13_deep_const_stack_100k.sdr" -o "$TMP_DIR/t13_100k_dev$EXE_EXT"
 OUT_100K_DEV="$( (ulimit -s 1024 2>/dev/null || true; "$TMP_DIR/t13_100k_dev$EXE_EXT") )"
-assert_eq "t13_deep_100k_native_dev" "100000|100000|700000|700000|700000" "$OUT_100K_DEV"
+assert_eq "t13_deep_100k_native_dev" "100000|100000|500000|500000|500000" "$OUT_100K_DEV"
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$TMP_DIR/t13_deep_const_stack_100k.sdr" -o "$TMP_DIR/t13_100k_o2$EXE_EXT"
-assert_eq "t13_deep_100k_native_o2" "100000|100000|700000|700000|700000" "$("$TMP_DIR/t13_100k_o2$EXE_EXT")"
+assert_eq "t13_deep_100k_native_o2" "100000|100000|500000|500000|500000" "$("$TMP_DIR/t13_100k_o2$EXE_EXT")"
 
-# 14. S1 Direct-Style Slimming Regressions:
-#     (a) warning[deprecated] on legacy combinators & monadic operators, while user-defined shadows stay silent
-#     (b) Removed zero-usage APIs (`std.result.unwrapResultOr`, `std.result.andThenResult`) rejected
+# 14. S1 + W1-D Direct-Style Slimming Regressions:
+#     (a) warning[deprecated] on legacy option combinators, while user-defined shadows stay silent
+#     (b) Removed zero-usage & retired Monad/try* APIs rejected cleanly
 #     (c) Prelude constraint-only `(Mappable f) => ...` works without explicit `use std.control`
 cat > "$TMP_DIR/t14a_dep_warnings.sdr" << 'EOF'
 use std.option.{Option, Some, None, unwrapOr, andThenOption}
-use std.result.{Result, Ok, Err}
-use std.control.{Foldable, Monad, Applicative, pure, tryFoldl, tryForEach, tryMap, (>>=), (<$>), (<*>), (>>) as seqM}
 
 def main(): Void = {
     let a = unwrapOr(Some(1), 0);
-    let b = andThenOption(Some(a), x -> Some(x + 1));
-    let _ = tryFoldl([1, 2], 0, (s, x) -> Ok(s + x));
-    let _ = tryForEach([1, 2], _ -> Ok(()));
-    let _ = tryMap([1, 2], x -> Ok(x));
-    let _ = b >>= (x -> pure(x + 1));
-    let _ = ((x: Int) -> x + 1) <$> Some(2);
-    let _ = pure((x: Int) -> x + 1) <*> Some(2);
-    let _ = seqM(Some(1), Some(2));
+    let _ = andThenOption(Some(a), x -> Some(x + 1));
     ()
 }
 EOF
 dep_out="$("$ABS_SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/t14a_dep_warnings.sdr" 2>&1)"
 for sym in \
     "'std.option.unwrapOr' is deprecated" \
-    "'std.option.andThenOption' is deprecated" \
-    "'std.control.tryFoldl' is deprecated" \
-    "'std.control.tryForEach' is deprecated" \
-    "'std.control.tryMap' is deprecated" \
-    "'std.control.(>>=)' is deprecated" \
-    "'std.control.(<\$>)' is deprecated" \
-    "'std.control.(<*>)' is deprecated" \
-    "'std.control.(>>)' is deprecated"
+    "'std.option.andThenOption' is deprecated"
 do
     if ! printf '%s\n' "$dep_out" | grep -Fq "$sym"; then
         echo "FAIL [t14a_dep_warnings]: missing deprecation warning '$sym' in:\n$dep_out" >&2
@@ -1066,20 +1026,32 @@ echo "PASS [t14a_dep_warnings]"
 PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/t14b_user_shadow_no_warn.sdr" << 'EOF'
+concept Functor f { def fmap(fa: f a, g: a -> b): f b }
+data MyBox a { MyBox(a) }
+instance Functor MyBox { def fmap(b, g) = match b { MyBox(x) -> MyBox(g(x)) } }
 def unwrapOr(x: Int, y: Int): Int = x + y
 def tryForEach(x: Int): Int = x * 2
 def main(): Void = {
     let _ = unwrapOr(1, tryForEach(2));
+    let _ = fmap(MyBox(1), x -> x + 1);
     ()
 }
 EOF
 shadow_out="$("$ABS_SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/t14b_user_shadow_no_warn.sdr" 2>&1)"
-if printf '%s\n' "$shadow_out" | grep -q "warning\[deprecated\]"; then
-    echo "FAIL [t14b_user_shadow_no_warn]: unexpected deprecation warning for user shadow:\n$shadow_out" >&2
+if printf '%s\n' "$shadow_out" | grep -q "warning\[deprecated\]\|error\["; then
+    echo "FAIL [t14b_user_shadow_no_warn]: unexpected diagnostic for user shadow:\n$shadow_out" >&2
     exit 1
 fi
 echo "PASS [t14b_user_shadow_no_warn]"
 PASS=$((PASS + 1))
+
+for retired_sym in Functor Applicative Monad fmap pure ap tryFoldl tryForEach tryMap "(>>=)" "(<\$>)" "(<*>)" "(>>)"; do
+    cat > "$TMP_DIR/t14_retired.sdr" << EOF
+use std.control.{$retired_sym}
+def main(): Void = ()
+EOF
+    expect_check_err "t14_retired_${retired_sym}" "$TMP_DIR/t14_retired.sdr" "not found in module 'std\.control'"
+done
 
 cat > "$TMP_DIR/t14c_removed_unwrap_res_or.sdr" << 'EOF'
 use std.result.unwrapResultOr

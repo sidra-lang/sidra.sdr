@@ -264,7 +264,7 @@ run_all_modes "t02_diamond_dag" "$TMP_DIR/t02_diamond_dag.sdr" "48,24,1017"
 # 3. Tier B: HOF closure exits, polymorphic + recursive boundaries, LIFO defer, effects
 # ============================================================================
 cat > "$TMP_DIR/t03_tier_b_hof.sdr" << 'EOF'
-use std.control.{forEach, tryForEach, map, foldl}
+use std.control.{forEach, map, foldl}
 use std.eff.{State, Fail, runState, runFail}
 use std.str.intToStr
 

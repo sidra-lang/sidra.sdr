@@ -3696,13 +3696,13 @@ def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, re
         j_e19_p2e = json.loads(r_e19_p2e.stdout)
         assert j_e19_p2e["ok"] is True and j_e19_p2e["unknown"] == 0, f"E19 P2-E expected ok=true, unknown=0: {j_e19_p2e}"
 
-        # Task A.2: HKT (* -> *, e.g. Functor) & SIMD concept generic seeding
+        # Task A.2: HKT (* -> *, e.g. Mappable) & SIMD concept generic seeding
         e19_seed = tmp / "e19_poly_seed.sdr"
         e19_seed.write_text(
-            "use std.control.{Functor, fmap}\n"
+            "use std.control.{Mappable, map}\n"
             "use std.simd.{SimdLane, lanes}\n"
             "\n"
-            "verified def mapBump(fa: f Int): f Int = fmap(fa, (x: Int) -> x + 1)\n"
+            "verified def mapBump(fa: f Int): f Int = map(fa, (x: Int) -> x + 1)\n"
             "verified def (SimdLane n e) => simdLaneCnt(v: Simd n e): Int = lanes(v)\n",
             encoding="utf-8",
             newline="\n",
@@ -4777,9 +4777,9 @@ def test_d1_param_pat_verify(sidra: str, z3_bin: str) -> None:
 
 
 def test_stage1b_builtin_verify_collision(sidra: str, z3_bin: str) -> None:
-    """Stage 1B: `sidra verify std.actor` resolves deterministically to `<builtin>/std.actor` even when a local file `std.actor` exists."""
+    """Stage 1B: `sidra verify std.conc` resolves deterministically to `<builtin>/std.conc` even when a local file `std.conc` exists."""
     with tempfile.TemporaryDirectory(prefix="sidra_s1b_verify_col_") as td:
-        local_file = Path(td) / "std.actor"
+        local_file = Path(td) / "std.conc"
         local_file.write_text(
             "pub verified def localMarker(x: Int): Int\n"
             "    ensures r -> r == x\n"
@@ -4789,14 +4789,14 @@ def test_stage1b_builtin_verify_collision(sidra: str, z3_bin: str) -> None:
             newline="\n",
         )
         sidra_abs = str(Path(sidra).resolve())
-        r_mod = run([sidra_abs, "verify", "--json", "--solver", z3_bin, "std.actor"], cwd=td)
-        assert r_mod.returncode == 0, f"verify std.actor failed: {r_mod.stdout}\n{r_mod.stderr}"
+        r_mod = run([sidra_abs, "verify", "--json", "--solver", z3_bin, "std.conc"], cwd=td)
+        assert r_mod.returncode == 0, f"verify std.conc failed: {r_mod.stdout}\n{r_mod.stderr}"
         p_mod = json.loads(r_mod.stdout)
-        assert p_mod["file"] == "<builtin>/std.actor", f"expected <builtin>/std.actor, got {p_mod}"
-        r_rel = run([sidra_abs, "verify", "--json", "--solver", z3_bin, "./std.actor"], cwd=td)
-        assert r_rel.returncode == 0, f"verify ./std.actor failed: {r_rel.stdout}\n{r_rel.stderr}"
+        assert p_mod["file"] == "<builtin>/std.conc", f"expected <builtin>/std.conc, got {p_mod}"
+        r_rel = run([sidra_abs, "verify", "--json", "--solver", z3_bin, "./std.conc"], cwd=td)
+        assert r_rel.returncode == 0, f"verify ./std.conc failed: {r_rel.stdout}\n{r_rel.stderr}"
         p_rel = json.loads(r_rel.stdout)
-        assert p_rel["file"] == "./std.actor" and p_rel["functions"] == 1 and p_rel["proved"] >= 1, f"unexpected ./std.actor result: {p_rel}"
+        assert p_rel["file"] == "./std.conc" and p_rel["functions"] == 1 and p_rel["proved"] >= 1, f"unexpected ./std.conc result: {p_rel}"
         if os.name != "nt":
             bdir = Path(td) / "<builtin>"
             bdir.mkdir()
@@ -4813,7 +4813,7 @@ def test_stage1b_builtin_verify_collision(sidra: str, z3_bin: str) -> None:
             assert r_bdir.returncode == 0, f"verify <builtin>/local_ok.sdr failed: {r_bdir.stdout}\n{r_bdir.stderr}"
             p_bdir = json.loads(r_bdir.stdout)
             assert p_bdir["functions"] == 1 and p_bdir["proved"] >= 1, f"expected disk <builtin>/local_ok.sdr to be verified, got {p_bdir}"
-        print("PASS [stage1b_builtin_verify_collision]: `verify std.actor` resolves deterministically to <builtin>/std.actor while `./std.actor` and disk `<builtin>/local_ok.sdr` verify local functions")
+        print("PASS [stage1b_builtin_verify_collision]: `verify std.conc` resolves deterministically to <builtin>/std.conc while `./std.conc` and disk `<builtin>/local_ok.sdr` verify local functions")
 
 
 def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -> None:

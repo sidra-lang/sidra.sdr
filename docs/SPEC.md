@@ -80,7 +80,7 @@ Operator characters: `! # $ % & * + - / : < = > ? @ \ ^ | ~`.
   - `std.result`: `Result`, `Ok`, `Err` (also compatibility re-export of `std.convert.{From, from}`)
   - `std.convert`: `From`, `from` (used automatically by `?` when error types differ)
   - `std.iter`: `Iterable`, `Cursor`, `Range`, `range`, `iterInit`, `iterHasNext`, `iterElem`, `iterAdvance`
-  - `std.control`: `Len` (`len`, `isEmpty`), `Functor` (`fmap`, `map`), `Filterable` (`filter`), `Foldable` (`foldl`), and forward pipe `(|>)`
+  - `std.control`: `Len` (`len`, `isEmpty`), `Mappable` (`map`), `Filterable` (`filter`), `Foldable` (`foldl`), and forward pipe `(|>)`
 - All other operator sequences can be defined as custom functions using parenthesized names: `def (|>)(x, f) = f(x)`.
 
 ---
@@ -360,7 +360,7 @@ Escaping heap objects are managed by the pure Sidra `--freestanding` GC runtime 
 `Ptr`, `Cell a`, `MutArray a`, `ForeignPtr`, and `ScopedPtr` (via `!NoScoped ScopedPtr`) have negative `Send` instances and are **never `Send`**.
 
 ### 10.2 Concurrency Primitives
-`std.conc` provides the unified concurrency primitives (with `std.task`, `std.sync`, and `std.actor` preserved only as deprecated compatibility re-export shims):
+`std.conc` provides the unified concurrency primitives (`std.task`, `std.sync`, and `std.actor` compatibility shims have been removed):
 - **Structured tasks & data parallelism**: `Task a` (`spawn`, `await`, `waitAny`) and `parTabulate(n, i -> f(i)): ImmArray a` (requires `(Send a)` and `Int ->[Send] a`).
 - **Synchronization primitives**: `AtomicInt`, `MVar a`, and `Chan a`.
 - **Actors**: `Actor s` encapsulates arbitrary `!Send` (but `NoScoped`) state `s` on a dedicated sequential mailbox thread. Initializers `() ->[Send] s` and message handlers `s ->[Send] r` require `Send` captures, guaranteeing data-race freedom.
