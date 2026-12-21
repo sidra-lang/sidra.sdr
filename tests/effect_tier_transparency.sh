@@ -621,5 +621,179 @@ def main(): Int = useUnused()
     assert rt_b_over.returncode == 0, rt_b_over.stderr
     ok("lint_sidra_toml_and_cli_override")
 
+    # =========================================================================
+    # 4. R2 Regressions: P1-1 (Cache & Cross-Pkg Lint Consistency),
+    #    P1-2 (Delegated & Opaque Custom Reify), P1-3 (Distinct Promoted Sites),
+    #    P1-4 (Many-Arm Single-Op Linear LSP Summary)
+    # =========================================================================
+
+    # 4a. P1-1a: Repeated `build -Deffect-l3` and allow->deny/warn warm cache across targets
+    p11_proj = root / "p11_repeat"
+    (p11_proj / "src").mkdir(parents=True)
+    (p11_proj / "sidra.toml").write_text('name = "p11_repeat"\nversion = "0.1.0"\n', encoding="utf-8")
+    (p11_proj / "src" / "main.sdr").write_text(
+        "def main(): Int = {\n    let xs: List Int = reify { [1, 2]? };\n    match xs { Cons(n, _) -> n, Nil -> 0 }\n}\n",
+        encoding="utf-8",
+    )
+    p11_cache = root / "p11_cache"
+    p11_cache.mkdir()
+    p11_env = {"SIDRA_CACHE_DIR": str(p11_cache)}
+    for _ in range(3):
+        r_rep = run_cmd(["build", "-Deffect-l3", "-o", str(p11_proj / "app")], p11_proj, p11_env)
+        assert r_rep.returncode != 0 and "error[effect-l3]" in r_rep.stderr, r_rep.stderr
+    for tgt_args in [["build", "--dev", "-o", str(p11_proj / "app_dev")], ["build", "--target", "js", "-o", str(p11_proj / "app.mjs")]]:
+        tc_dir = root / ("p11_c_" + tgt_args[1].replace("-", "_"))
+        tc_dir.mkdir()
+        tenv = {"SIDRA_CACHE_DIR": str(tc_dir)}
+        assert run_cmd(tgt_args + ["-Wno-effect-l3"], p11_proj, tenv).returncode == 0
+        for _ in range(2):
+            rd = run_cmd(tgt_args + ["-Deffect-l3"], p11_proj, tenv)
+            assert rd.returncode != 0 and "error[effect-l3]" in rd.stderr, rd.stderr
+        rw = run_cmd(tgt_args + ["-Weffect-l3"], p11_proj, tenv)
+        assert rw.returncode == 0 and "warning[effect-l3]" in rw.stderr, rw.stderr
+        rw_nc = run_cmd(tgt_args + ["-Weffect-l3", "--no-cache"], p11_proj, tenv)
+        assert rw_nc.returncode == 0 and "warning[effect-l3]" in rw_nc.stderr, rw_nc.stderr
+    ok("p1_1_repeated_build_and_warm_cache_lint_consistency")
+
+    # 4b. P1-1b: Cross-package `-Wno-all` prewarm -> `-D` / `-W` check consistency
+    cross_proj = root / "cross_pkg"
+    (cross_proj / "src").mkdir(parents=True)
+    (cross_proj / "lib" / "dep_box" / "src").mkdir(parents=True)
+    (cross_proj / "sidra.toml").write_text(
+        'name = "cross_pkg"\nversion = "0.1.0"\n\n[deps]\ndep_box = { path = "lib/dep_box" }\n',
+        encoding="utf-8",
+    )
+    (cross_proj / "lib" / "dep_box" / "sidra.toml").write_text(
+        'name = "dep_box"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    (cross_proj / "src" / "main.sdr").write_text("use dep_box.work\ndef main(): Int = work()\n", encoding="utf-8")
+    for lkey, dep_body in [
+        ("effect-l3", "pub def work(): Int = {\n    let xs: List Int = reify { [1, 2]? };\n    match xs { Cons(n, _) -> n, Nil -> 0 }\n}\n"),
+        ("deprecated", "pub def work(): Int = cellGet(cellNew(3))\n"),
+        ("unused-result", "use std.result.{Result, Ok}\npub def work(): Int = { let ignored: Result Int String = Ok(1); 3 }\n"),
+        ("style", "pub data Box { MkBox(Int) }\npub def work(): Int = 3\n"),
+    ]:
+        (cross_proj / "lib" / "dep_box" / "src" / "dep_box.sdr").write_text(dep_body, encoding="utf-8")
+        cenv = {"SIDRA_CACHE_DIR": str(root / ("cross_c_" + lkey))}
+        os.makedirs(cenv["SIDRA_CACHE_DIR"], exist_ok=True)
+        assert run_cmd(["check", "--json", "-Wno-all"], cross_proj, cenv).returncode == 0
+        rd = run_cmd(["check", "--json", "-D" + lkey], cross_proj, cenv)
+        assert rd.returncode == 1 and any(f"error[{lkey}]" in e for e in json.loads(rd.stdout.strip())["errors"]), (lkey, rd.stdout)
+        rw = run_cmd(["check", "--json", "-W" + lkey], cross_proj, cenv)
+        assert rw.returncode == 0 and any(f"warning[{lkey}]" in w for w in json.loads(rw.stdout.strip())["warnings"]), (lkey, rw.stdout)
+    ok("p1_1_cross_pkg_meta_cache_lint_consistency")
+
+    # 4c. P1-2: Delegated custom `Reify` (stdlib `collectYield` & local helper) + opaque custom `Reify`
+    p12_dir = root / "p12_reify"
+    (p12_dir / "src").mkdir(parents=True)
+    (p12_dir / "sidra.toml").write_text('name = "p12_reify"\nversion = "0.1.0"\n', encoding="utf-8")
+    p12_src = """use std.eff.{Reify, Reflect, Yield, collectYield}
+data OutList (List Int)
+instance Reflect OutList Void (Yield Int) {
+    def reflect(w) = ()
+}
+instance Reify OutList Void (Yield Int) {
+    def reify(body) = OutList(collectYield(body))
+}
+effect Pick { def pick(): Int }
+data Wrap a (a)
+instance Reflect (Wrap a) a Pick {
+    def reflect(w) = match w { Wrap(x) -> x }
+}
+def runPick(body: () -> a / {Pick | e}): Wrap a / e =
+    match body() { v -> Wrap(v), effect Pick.pick(), k -> resumeWith(k, 7) }
+instance Reify (Wrap a) a Pick {
+    def reify(body) = runPick(body)
+}
+effect OpaqueEff { def op(): Int }
+data OpaqueBox (Int)
+instance Reflect OpaqueBox Int OpaqueEff {
+    def reflect(b) = match b { OpaqueBox(n) -> n }
+}
+instance Reify OpaqueBox Int OpaqueEff {
+    def reify(body) = OpaqueBox(0)
+}
+def tYield(): OutList = reify { Yield.yield(2) }
+def tWrap(): Wrap Int = reify { Pick.pick() }
+def tOpaque(): OpaqueBox = reify { 1 }
+def main(): Int = 0
+"""
+    p12_file = p12_dir / "src" / "main.sdr"
+    p12_file.write_text(p12_src, encoding="utf-8")
+    r_p12 = run_cmd(["check", "--no-cache", "--json", "-Deffect-l3", str(p12_file)], p12_dir, base_env)
+    assert r_p12.returncode == 1, r_p12.stdout
+    jp12 = json.loads(r_p12.stdout.strip())
+    assert any("reify 'OutList'" in e for e in jp12["errors"]), jp12["errors"]
+    assert any("reify 'Wrap'" in e for e in jp12["errors"]), jp12["errors"]
+    assert not any("OpaqueBox" in e for e in jp12["errors"]), jp12["errors"]
+    with LspClient(str(p12_dir)) as client:
+        uri = p12_file.as_uri()
+        client.request("initialize", {"rootUri": p12_dir.as_uri(), "capabilities": {}})
+        client.notify_raw("initialized", {})
+        client.notify_raw("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "sidra", "version": 1, "text": p12_src}})
+        client.sync()
+        def hov(needle: str) -> str:
+            ln, col = find_pos(p12_src, needle)
+            return client.request("textDocument/hover", {"textDocument": {"uri": uri}, "position": {"line": ln, "character": col + 2}})["result"]["contents"]["value"]
+        assert "L3-Fiber" in hov("reify { Yield.yield(2) }")
+        assert "L3-Fiber" in hov("reify { Pick.pick() }")
+        h_opq = hov("reify { 1 }")
+        assert "Unknown (Opaque Custom Reify)" in h_opq and "L2-Abort" not in h_opq, h_opq
+        inlays = client.request("textDocument/inlayHint", {
+            "textDocument": {"uri": uri},
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": p12_src.count("\n") + 1, "character": 0}},
+        })["result"]
+        opq_line = find_pos(p12_src, "reify { 1 }")[0]
+        assert not any(h["position"]["line"] == opq_line and "/* " in h.get("label", "") for h in inlays), inlays
+    ok("p1_2_delegated_and_opaque_custom_reify")
+
+    # 4d. P1-3: Two independent promoted handlers in the same function keep distinct `site` entries
+    twice_file = rep_dir / "twice.sdr"
+    twice_file.write_text(
+        "effect Ping { def ping(): Int }\n"
+        "def main(): Int = {\n"
+        "    let a = match Ping.ping() { v -> v, effect Ping.ping(), k -> resumeWith(k, 1) };\n"
+        "    let b = match Ping.ping() { v -> v, effect Ping.ping(), k -> resumeWith(k, 2) };\n"
+        "    a + b\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_tw_json = run_cmd(["build", "--target", "js", "--no-cache", "--report-effects=json", "-o", str(rep_dir / "twice.mjs"), str(twice_file)], rep_dir, base_env)
+    assert r_tw_json.returncode == 0, r_tw_json.stderr
+    jtw = json.loads(r_tw_json.stdout.strip())
+    assert len(jtw["promoted_handlers"]) == 2 and [p["site"] for p in jtw["promoted_handlers"]] == [0, 1], jtw
+    r_tw_txt = run_cmd(["build", "--target", "js", "--no-cache", "--report-effects", "-o", str(rep_dir / "twice.mjs"), str(twice_file)], rep_dir, base_env)
+    assert r_tw_txt.returncode == 0 and "2 promoted handler(s)" in r_tw_txt.stdout and "main#0:" in r_tw_txt.stdout and "main#1:" in r_tw_txt.stdout, r_tw_txt.stdout
+    ok("p1_3_distinct_promoted_handler_sites")
+
+    # 4e. P1-4: Many-arm single-operation handler stays linear in LSP Hover & Inlay Hints
+    p14_dir = root / "p14_many_arms"
+    (p14_dir / "src").mkdir(parents=True)
+    (p14_dir / "sidra.toml").write_text('name = "p14_many_arms"\nversion = "0.1.0"\n', encoding="utf-8")
+    p14_src = (
+        "effect Pick { def pick(n: Int): Int }\n"
+        "def main(): Int = match Pick.pick(42) {\n"
+        + "".join(f"    effect Pick.pick({i}) -> resume(1),\n" for i in range(256))
+        + "    effect Pick.pick(_) -> resume(2),\n}\n"
+    )
+    p14_file = p14_dir / "src" / "main.sdr"
+    p14_file.write_text(p14_src, encoding="utf-8")
+    with LspClient(str(p14_dir)) as client:
+        uri = p14_file.as_uri()
+        client.request("initialize", {"rootUri": p14_dir.as_uri(), "capabilities": {}})
+        client.notify_raw("initialized", {})
+        client.notify_raw("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "sidra", "version": 1, "text": p14_src}})
+        client.sync()
+        ln, col = find_pos(p14_src, "Pick.pick(_)")
+        h_last = client.request("textDocument/hover", {"textDocument": {"uri": uri}, "position": {"line": ln, "character": col}})["result"]["contents"]["value"]
+        assert "L1 (Tail-Resumptive)" in h_last, h_last
+        inlays = client.request("textDocument/inlayHint", {
+            "textDocument": {"uri": uri},
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": p14_src.count("\n") + 1, "character": 0}},
+        })["result"]
+        assert not any("/* " in h.get("label", "") for h in inlays), inlays
+    ok("p1_4_many_arm_single_op_linear_summary")
+
 print(f"PASS [effect_tier_transparency]: all {checks} checks passed!")
 PYEOF

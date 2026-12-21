@@ -25,15 +25,15 @@ use ast.{
     ExBoundary, ExMatch, ExHandle,
     eachChild, mapChildren
 }
-use infer.{InferOutput, EffectInfo, EffectOpInfo}
+use infer.{InferOutput, InstanceInfo, EffectInfo, EffectOpInfo}
 use core.boundary.canFuseReifyBody
 use infer.effects.{formMentionsFreeResume, formMentionsFreeVar}
 pub use infer.effects.findEscapingLoopCtrl
-use diag.{formatSpanDiag, formatSpanDiagHint, LintAllow, diagLintLevel, diagEmitLintSpanHint, diagIsBuiltinFile}
+use diag.{formatSpanDiag, formatSpanDiagHint, LintAllow, diagLintLevel, diagEmitLintSpanHint, diagIsBuiltinFile, diagWarnSeq}
 
 pub data ArmClass { AcL1(Form), AcL2(Form), AcL3OneShot, AcL3Multi }
 
-pub data EffectTier { TierL1, TierL2Lexical, TierL2Abort, TierL3Fiber, TierL3Cps }
+pub data EffectTier { TierL1, TierL2Lexical, TierL2Abort, TierL3Fiber, TierL3Cps, TierUnknown }
 instance Eq EffectTier
 
 pub data ArmTierSummary {
@@ -43,10 +43,10 @@ pub data ArmTierSummary {
 pub data HandlerTierSummary { htsTier: EffectTier, htsReason: String, htsArms: List ArmTierSummary }
 
 pub def effectTierRank(t: EffectTier): Int = match t {
-    TierL1 -> 0, TierL2Lexical -> 1, TierL2Abort -> 2, TierL3Fiber -> 3, TierL3Cps -> 4,
+    TierUnknown -> -1, TierL1 -> 0, TierL2Lexical -> 1, TierL2Abort -> 2, TierL3Fiber -> 3, TierL3Cps -> 4,
 }
 pub def effectTierName(t: EffectTier): String = match t {
-    TierL1 -> "L1", TierL2Lexical -> "L2-Lexical", TierL2Abort -> "L2-Abort", TierL3Fiber -> "L3-Fiber", TierL3Cps -> "L3-CPS",
+    TierL1 -> "L1", TierL2Lexical -> "L2-Lexical", TierL2Abort -> "L2-Abort", TierL3Fiber -> "L3-Fiber", TierL3Cps -> "L3-CPS", TierUnknown -> "Unknown",
 }
 pub def effectTierTitle(t: EffectTier): String = match t {
     TierL1 -> "L1 (Tail-Resumptive)",
@@ -54,9 +54,10 @@ pub def effectTierTitle(t: EffectTier): String = match t {
     TierL2Abort -> "L2-Abort (Abortive Effect)",
     TierL3Fiber -> "L3-Fiber (One-Shot Continuation)",
     TierL3Cps -> "L3-CPS (Multi-Shot Selective CPS)",
+    TierUnknown -> "Unknown (Opaque Custom Reify)",
 }
 pub def effectTierBadge(t: EffectTier): Option String = match t {
-    TierL1 -> None, TierL2Lexical -> None,
+    TierL1 -> None, TierL2Lexical -> None, TierUnknown -> None,
     TierL2Abort -> Some("/* L2 abort */"), TierL3Fiber -> Some("/* L3 fiber */"), TierL3Cps -> Some("/* L3 multi-shot CPS */"),
 }
 pub def effectTierCost(t: EffectTier): String = match t {
@@ -65,6 +66,7 @@ pub def effectTierCost(t: EffectTier): String = match t {
     TierL2Abort -> "Unboxed $EffRes abortive bubbling with LIFO defer cleanup; no continuation capture",
     TierL3Fiber -> "Pooled OS stack segment (Native Fiber) or one-shot CPS (WasmGC/JS/eval)",
     TierL3Cps -> "GC-heap CPS continuation closures; O(1) trampoline stack across all 4 backends",
+    TierUnknown -> "Depends on custom Reify handler implementation (not statically visible at AST level)",
 }
 
 data ArmCtx {
@@ -851,15 +853,21 @@ pub def classifyHandlerSummary(effArms: List EffectArm, effReg: Map String Effec
         }
     });
     let opGroups: Map String (Cell (List (EffectArm, ArmClass))) = mapNew();
+    let opGroupKeysRev: Cell (List String) = cell Nil;
     forEach(rawEntries, ((ea, cls, _, _, _)) -> {
         let k = ea.eaEffName + "." + ea.eaOpName;
-        match mapGet(opGroups, k) { Some(c) -> c <- Cons((ea, cls), @c), None -> mapInsert(opGroups, k, cell [(ea, cls)]) }
+        match mapGet(opGroups, k) {
+            Some(c) -> c <- Cons((ea, cls), @c),
+            None -> {
+                mapInsert(opGroups, k, cell [(ea, cls)]);
+                opGroupKeysRev <- Cons(k, @opGroupKeysRev)
+            },
+        }
     });
     let multiOps: Map String Bool = mapNew();
-    forEach(rawEntries, ((ea, _, _, _, _)) -> {
-        let k = ea.eaEffName + "." + ea.eaOpName;
+    forEach(@opGroupKeysRev, k ->
         forEach(mapGet(opGroups, k), c -> if (opArmsNeedMultiShot(listRev(@c))) mapInsert(multiOps, k, true))
-    });
+    );
     let arms = listMap(rawEntries, ((ea, _, tier0, reason0, acc0)) -> {
         let promoted = match mapGet(multiOps, ea.eaEffName + "." + ea.eaOpName) {
             Some(true) -> tier0 != TierL3Cps && (tier0 == TierL3Fiber || match ea.eaContVar { None -> true, Some(_) -> false }),
@@ -884,18 +892,50 @@ pub def classifyBoundarySummary(isTierB: Bool): (EffectTier, String) =
     if (isTierB) (TierL2Abort, "label captured in closure or crosses handler (L2 abortive effect)")
     else (TierL2Lexical, "non-escaping lexical boundary (zero-$EffRes CFG exit)")
 
-def maxHandleTierInForm(f: Form, effReg: Map String EffectInfo): Option (EffectTier, String) = {
+def buildDefFormMap(defs: List Def): Map String Form = {
+    let mp: Map String Form = mapNew();
+    forEach(defs, (d: Def) -> match d.item {
+        ItForm(f) -> mapInsert(mp, d.ident, f),
+        _ -> (),
+    });
+    mp
+}
+
+def maxHandleTierInFormBounded(
+    f: Form,
+    effReg: Map String EffectInfo,
+    defMap: Map String Form,
+    visited: Map String Bool,
+    depth: Int
+): Option (EffectTier, String) = {
     let best: Cell (Option (EffectTier, String)) = cell None;
+    let updateBest = (t: EffectTier, r: String) -> {
+        let better = match @best {
+            None -> true,
+            Some((pt, _)) -> effectTierRank(t) > effectTierRank(pt),
+        };
+        if (better) best <- Some((t, r))
+    };
+    let followCallee = (fnNm: String) ->
+        if (depth > 0 && !mapContains(visited, fnNm)) {
+            forEach(mapGet(defMap, fnNm), (calleeForm: Form) -> {
+                mapInsert(visited, fnNm, true);
+                forEach(maxHandleTierInFormBounded(calleeForm, effReg, defMap, visited, depth - 1), ((t, r)) ->
+                    updateBest(t, r)
+                )
+            })
+        };
     let rec = (cur: Form) -> {
         match cur.node {
             ExHandle(_, _, effArms) -> {
                 let hs = classifyHandlerSummary(effArms, effReg);
-                let better = match @best {
-                    None -> true,
-                    Some((pt, _)) -> effectTierRank(hs.htsTier) > effectTierRank(pt),
-                };
-                if (better) best <- Some((hs.htsTier, hs.htsReason))
+                updateBest(hs.htsTier, hs.htsReason)
             },
+            ExApply(callee, _) -> match callee.node {
+                ExVar(fnNm) -> followCallee(fnNm),
+                _ -> (),
+            },
+            ExVar(fnNm) -> followCallee(fnNm),
             _ -> (),
         };
         eachChild(cur, rec)
@@ -904,7 +944,11 @@ def maxHandleTierInForm(f: Form, effReg: Map String EffectInfo): Option (EffectT
     @best
 }
 
-pub def classifyReifySummary(f: Form, effReg: Map String EffectInfo, defs: List Def): Option (EffectTier, String) =
+def classifyReifySummaryWithCache(
+    f: Form,
+    inf: InferOutput,
+    defMapCache: Cell (Option (Map String Form))
+): Option (EffectTier, String) =
     match f.node {
         ExApply(callee, Cons(arg, Nil)) -> match callee.node {
             ExVar(nm) if (nm == "std.eff.reify") -> match tyHeadName(schemeBody(f.ty)) {
@@ -921,17 +965,41 @@ pub def classifyReifySummary(f: Form, effReg: Map String EffectInfo, defs: List 
                 Some("std.list.List") ->
                     Some((TierL3Cps, "reify 'List' via multi-shot 'Choice' handler (Selective CPS)")),
                 Some(headNm) -> {
-                    let instTier = findMap(defs, (d: Def) -> match d.item {
-                        ItInstance(_, cname, Cons(t0, _), _, impls)
-                            if ((cname == "std.eff.Reify" || shortSymName(cname) == "Reify") && tyHeadName(t0) == Some(headNm)) ->
-                            findMap(impls, (mi: MethodImpl) ->
-                                if (mi.implName == "reify") maxHandleTierInForm(mi.implBody, effReg) else None
-                            ),
-                        _ -> None,
-                    });
+                    let defMap = match @defMapCache {
+                        Some(m) -> m,
+                        None -> {
+                            let m = buildDefFormMap(inf.defs);
+                            defMapCache <- Some(m);
+                            m
+                        },
+                    };
+                    let implFormOpt: Option Form = match findMap(inf.instanceReg, (inst: InstanceInfo) ->
+                        if ((inst.conceptName == "std.eff.Reify" || shortSymName(inst.conceptName) == "Reify")
+                            && match inst.targetTypes { Cons(t0, _) -> tyHeadName(t0) == Some(headNm), _ -> false }) {
+                            let fnOpt = match mapGet(inst.methodImpls, "std.eff.reify") {
+                                Some(fnm) -> Some(fnm),
+                                None -> mapGet(inst.methodImpls, "reify"),
+                            };
+                            match fnOpt { Some(fnm) -> mapGet(defMap, fnm), None -> None }
+                        } else None
+                    ) {
+                        Some(fm) -> Some(fm),
+                        None -> findMap(inf.defs, (d: Def) -> match d.item {
+                            ItInstance(_, cname, Cons(t0, _), _, impls)
+                                if ((cname == "std.eff.Reify" || shortSymName(cname) == "Reify") && tyHeadName(t0) == Some(headNm)) ->
+                                findMap(impls, (mi: MethodImpl) ->
+                                    if (mi.implName == "reify") Some(mi.implBody) else None
+                                ),
+                            _ -> None,
+                        }),
+                    };
+                    let instTier = match implFormOpt {
+                        Some(implF) -> maxHandleTierInFormBounded(implF, inf.effectReg, defMap, mapNew(), 8),
+                        None -> None,
+                    };
                     match instTier {
                         Some((t, r)) -> Some((t, "reify '" + shortSymName(headNm) + "': " + r)),
-                        None -> Some((TierL2Abort, "reify '" + shortSymName(headNm) + "'")),
+                        None -> Some((TierUnknown, "custom 'Reify' for '" + shortSymName(headNm) + "' delegates to an opaque/unresolved handler")),
                     }
                 },
                 None -> None,
@@ -941,7 +1009,16 @@ pub def classifyReifySummary(f: Form, effReg: Map String EffectInfo, defs: List 
         _ -> None,
     }
 
-def checkEffectTierLintsInForm(f: Form, inf: InferOutput, checkAccL3: Bool, checkL3: Bool): Void = {
+pub def classifyReifySummary(f: Form, inf: InferOutput): Option (EffectTier, String) =
+    classifyReifySummaryWithCache(f, inf, cell None)
+
+def checkEffectTierLintsInForm(
+    f: Form,
+    inf: InferOutput,
+    defMapCache: Cell (Option (Map String Form)),
+    checkAccL3: Bool,
+    checkL3: Bool
+): Void = {
     match f.node {
         ExHandle(_, _, effArms) -> {
             let hs = classifyHandlerSummary(effArms, inf.effectReg);
@@ -965,7 +1042,7 @@ def checkEffectTierLintsInForm(f: Form, inf: InferOutput, checkAccL3: Bool, chec
             })
         },
         ExApply(callee, Cons(_, Nil)) if (checkL3 && match callee.node { ExVar("std.eff.reify") -> true, _ -> false }) ->
-            match classifyReifySummary(f, inf.effectReg, inf.defs) {
+            match classifyReifySummaryWithCache(f, inf, defMapCache) {
                 Some((tier, reason)) if (tier == TierL3Fiber || tier == TierL3Cps) ->
                     diagEmitLintSpanHint(
                         "effect-l3",
@@ -977,22 +1054,35 @@ def checkEffectTierLintsInForm(f: Form, inf: InferOutput, checkAccL3: Bool, chec
             },
         _ -> (),
     };
-    eachChild(f, c -> checkEffectTierLintsInForm(c, inf, checkAccL3, checkL3))
+    eachChild(f, c -> checkEffectTierLintsInForm(c, inf, defMapCache, checkAccL3, checkL3))
+}
+
+pub def checkEffectTierLintsCollect(inf: InferOutput): Map String Bool = {
+    let lintedDefs: Map String Bool = mapNew();
+    if (!@inf.effectLintsChecked) {
+        inf.effectLintsChecked <- true;
+        let checkAccL3 = diagLintLevel("effect-accidental-l3") != LintAllow;
+        let checkL3 = diagLintLevel("effect-l3") != LintAllow;
+        if (checkAccL3 || checkL3) {
+            let defMapCache: Cell (Option (Map String Form)) = cell None;
+            forEach(inf.defs, (d: Def) ->
+                if (d.dpos.fileId > 0 && !diagIsBuiltinFile(d.dpos.fileId) && !mapContains(inf.skippedDefs, d.ident)) {
+                    let wBefore = diagWarnSeq();
+                    match d.item {
+                        ItForm(f) -> checkEffectTierLintsInForm(f, inf, defMapCache, checkAccL3, checkL3),
+                        ItInstance(_, _, _, _, impls) ->
+                            forEach(impls, (mi: MethodImpl) -> checkEffectTierLintsInForm(mi.implBody, inf, defMapCache, checkAccL3, checkL3)),
+                        _ -> (),
+                    };
+                    if (diagWarnSeq() != wBefore) mapInsert(lintedDefs, d.ident, true)
+                }
+            )
+        }
+    };
+    lintedDefs
 }
 
 pub def checkEffectTierLints(inf: InferOutput): Void = {
-    let checkAccL3 = diagLintLevel("effect-accidental-l3") != LintAllow;
-    let checkL3 = diagLintLevel("effect-l3") != LintAllow;
-    if (checkAccL3 || checkL3) {
-        forEach(inf.defs, (d: Def) ->
-            if (d.dpos.fileId > 0 && !diagIsBuiltinFile(d.dpos.fileId) && !mapContains(inf.skippedDefs, d.ident)) {
-                match d.item {
-                    ItForm(f) -> checkEffectTierLintsInForm(f, inf, checkAccL3, checkL3),
-                    ItInstance(_, _, _, _, impls) ->
-                        forEach(impls, (mi: MethodImpl) -> checkEffectTierLintsInForm(mi.implBody, inf, checkAccL3, checkL3)),
-                    _ -> (),
-                }
-            }
-        )
-    }
+    let _ = checkEffectTierLintsCollect(inf);
+    ()
 }
