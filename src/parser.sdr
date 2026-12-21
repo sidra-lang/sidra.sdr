@@ -23,7 +23,7 @@ use ast.{
     MatchArm, EffectArm, EffectOpDecl,
     Form, mkForm,
     ExLit, ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock, ExApply,
-    ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExDefer, ExMatch, ExHandle, ExField, ExTry,
+    ExAbs, ExBin, ExUn, ExLet, ExLetElse, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExDefer, ExBoundary, ExExit, ExMatch, ExHandle, ExField, ExTry,
     ExContract, ExLoopContract, EnsuresClause, FnContract, hasFnContract,
     FieldDecl, VarUnit, VarTuple, VarStruct,
     VariantDef, MethodDecl, MethodImpl,
@@ -1115,6 +1115,7 @@ def parsePatternCur(s: SdrCursor): SdrResult Pattern = match peekTok(s) {
 data BlockStmtItem {
     BsLetVar(Span, VarDecl, Form),
     BsLetPat(Span, Pattern, Form),
+    BsLetElse(Span, Pattern, Form, Form),
     BsDefer(Span, Form),
     BsExpr(Form),
 }
@@ -1147,6 +1148,14 @@ def foldBlockRevLoop(revItems: List BlockStmtItem, curTail: List Form, tailExpr:
         let arm = MatchArm { pat: pat, guard: None, body: bodyForm };
         foldBlockRevLoop(r, [mkForm(unionSpan(sp, bodyForm.pos), ExMatch(val, [arm]))], tailExpr)
     },
+    Cons(BsLetElse(sp, pat, val, elseBody), r) -> {
+        let bodyForm = match curTail {
+            Cons(single, Nil) -> single,
+            Cons(first, _) -> mkForm(unionSpan(first.pos, tailExpr.pos), ExBlock(curTail)),
+            Nil -> tailExpr,
+        };
+        foldBlockRevLoop(r, [mkForm(unionSpan(sp, bodyForm.pos), ExLetElse(pat, val, elseBody, bodyForm))], tailExpr)
+    },
 }
 
 def foldBlockItems(s: SdrCursor, blockSp: Span, items: List BlockStmtItem): SdrResult Form = match items {
@@ -1164,6 +1173,10 @@ def foldBlockItems(s: SdrCursor, blockSp: Span, items: List BlockStmtItem): SdrR
                 ([u], u, rev)
             },
             Cons(BsLetPat(sp, _, _), _) -> {
+                let u = mkForm(sp, ExLit(LitUnit));
+                ([u], u, rev)
+            },
+            Cons(BsLetElse(sp, _, _, _), _) -> {
                 let u = mkForm(sp, ExLit(LitUnit));
                 ([u], u, rev)
             },
@@ -1401,8 +1414,20 @@ def parseLetBlockStmt(s: SdrCursor, state: ParseState, doCommit: Bool): SdrResul
     let (isVar, vd, pat) = parseLetBindingHead(s, state)?;
     let _ = eatSym(s, "=")?;
     let val: Form = parseExprCur(s, state)?;
-    let fullSp = unionSpan(letSp, val.pos);
-    Ok(if (isVar) BsLetVar(fullSp, vd, val) else BsLetPat(fullSp, pat, val))
+    if (tryEatTok(s, TkElse)) {
+        let elseBody: Form = parseExprCur(s, state)?;
+        let fullSp = unionSpan(letSp, elseBody.pos);
+        let bindPat = if (isVar) PatVar(vd.vname, letSp) else pat;
+        let annVal =
+            if (isVar) match vd.vscm {
+                ScmSlot -> val,
+                _ -> Form { pos: val.pos, ty: val.ty, annot: Some(vd.vscm), node: val.node },
+            } else val;
+        Ok(BsLetElse(fullSp, bindPat, annVal, elseBody))
+    } else {
+        let fullSp = unionSpan(letSp, val.pos);
+        Ok(if (isVar) BsLetVar(fullSp, vd, val) else BsLetPat(fullSp, pat, val))
+    }
 }
 
 def parseDeferBlockStmt(s: SdrCursor, state: ParseState, doCommit: Bool): SdrResult BlockStmtItem = {
@@ -1712,6 +1737,41 @@ def parseQuantifierHead(s: SdrCursor, state: ParseState): SdrResult (List VarDec
         None -> fail("quantifier binder")(s),
     }
 
+def isBoundaryLabelIdent(w: String): Bool =
+    strLen(w) > 0 && isLowerByte(strByteAt(w, 0)) && w != "_"
+
+def isExitLabelIdent(w: String): Bool =
+    isBoundaryLabelIdent(w) && w != "requires" && w != "ensures" && w != "invariant" && w != "decreases"
+
+def isExitValueTerminator(k: TokKind): Bool = match k {
+    TkSemi -> true,
+    TkRBrace -> true,
+    TkRParen -> true,
+    TkRBracket -> true,
+    TkComma -> true,
+    TkElse -> true,
+    TkEof -> true,
+    _ -> false,
+}
+
+def tryBoundaryLabelAfterKeyword(s: SdrCursor): Option String =
+    match (peekTok(s), peekNthTok(s, 1)) {
+        (Some(t0), Some(t1)) if (!t0.hadNewline) -> match (t0.kind, t1.kind) {
+            (TkIdent(lbl), TkLBrace) if (isBoundaryLabelIdent(lbl)) -> Some(lbl),
+            _ -> None,
+        },
+        _ -> None,
+    }
+
+def tryExitLabelAfterKeyword(s: SdrCursor): Option (String, Span) =
+    match peekTok(s) {
+        Some(t0) if (!t0.hadNewline) -> match t0.kind {
+            TkIdent(lbl) if (isExitLabelIdent(lbl)) -> Some((lbl, toAstSpan(t0.span))),
+            _ -> None,
+        },
+        _ -> None,
+    }
+
 def parseAtomExpr(s: SdrCursor, state: ParseState): SdrResult Form = match peekTok(s) {
     None -> fail("expression")(s),
     Some(e) -> {
@@ -1916,7 +1976,27 @@ def parseAtomExpr(s: SdrCursor, state: ParseState): SdrResult Form = match peekT
             },
             TkIdent(name) -> {
                 let _ = bumpTok(s)?;
-                if (name == "forall" || name == "exists") {
+                if (name == "boundary" && match tryBoundaryLabelAfterKeyword(s) { Some(_) -> true, None -> false }) {
+                    let lbl = match tryBoundaryLabelAfterKeyword(s) { Some(l) -> l, None -> "" };
+                    let _ = bumpTok(s)?;
+                    commit(s);
+                    let body = parseBlockExpr(s, state)?;
+                    Ok(mkForm(unionSpan(tSp, body.pos), ExBoundary(lbl, "", false, body)))
+                } else if (name == "exit" && match tryExitLabelAfterKeyword(s) { Some(_) -> true, None -> false }) {
+                    let (lbl, lblSp) = match tryExitLabelAfterKeyword(s) { Some(p) -> p, None -> ("", tSp) };
+                    let _ = bumpTok(s)?;
+                    commit(s);
+                    let hasVal = match peekTok(s) {
+                        Some(nt) -> !nt.hadNewline && !isExitValueTerminator(nt.kind),
+                        None -> false,
+                    };
+                    if (hasVal) {
+                        let val: Form = parseExprCur(s, state)?;
+                        Ok(mkForm(unionSpan(tSp, val.pos), ExExit(lbl, "", val)))
+                    } else {
+                        Ok(mkForm(unionSpan(tSp, lblSp), ExExit(lbl, "", mkForm(lblSp, ExLit(LitUnit)))))
+                    }
+                } else if (name == "forall" || name == "exists") {
                     let qOpt = opt(backtrackWithState(state, parseQuantifierHead))(s)?;
                     match qOpt {
                         Some(ps) -> {
@@ -2102,6 +2182,21 @@ def combineSidraInfix(state: ParseState, lhs: Form, opInfo: (String, Span), rhs:
         let eqForm = mkForm(sp, ExBin(OpEq, mkForm(lhs.pos, ExVar(lnm)), mkForm(rhs.pos, ExVar(rnm))));
         let innerLet = mkForm(sp, ExLet(VarDecl { vname: rnm, vscm: boolScm }, rhs, eqForm));
         mkForm(sp, ExLet(VarDecl { vname: lnm, vscm: boolScm }, lhs, innerLet))
+    } else if (op == "??") {
+        let id = @state.nextId;
+        state.nextId <- id + 1;
+        let vnm = ".coal_v_" + intToStr(id);
+        let someArm = MatchArm {
+            pat: PatCtor("std.option.Some", [PatVar(vnm, opSp)]),
+            guard: None,
+            body: mkForm(opSp, ExVar(vnm)),
+        };
+        let noneArm = MatchArm {
+            pat: PatCtor("std.option.None", Nil),
+            guard: None,
+            body: rhs,
+        };
+        mkForm(sp, ExMatch(lhs, [someArm, noneArm]))
     } else if (op == "||") mkForm(sp, ExBin(OpOr, lhs, rhs))
     else if (op == "&&") mkForm(sp, ExBin(OpAnd, lhs, rhs))
     else match builtinBinOpFromStr(op) {
@@ -3010,6 +3105,7 @@ def stmtsContainDirectTry(stmts: List BlockStmtItem): Bool =
         BsDefer(_, c) -> formContainsDirectTry(c),
         BsLetVar(_, _, v) -> formContainsDirectTry(v),
         BsLetPat(_, _, v) -> formContainsDirectTry(v),
+        BsLetElse(_, _, v, e) -> formContainsDirectTry(v) || formContainsDirectTry(e),
     })
 
 def normalizeScriptStmts(stmts: List BlockStmtItem, hasDirectTry: Bool): List BlockStmtItem = match listRev(stmts) {
@@ -3034,6 +3130,10 @@ def normalizeScriptStmts(stmts: List BlockStmtItem, hasDirectTry: Bool): List Bl
                     let wrapped = mkForm(sp, ExApply(mkForm(sp, ExVar(wrapName)), [mkForm(sp, ExLit(LitUnit))]));
                     listRev(Cons(BsExpr(wrapped), Cons(BsLetPat(sp, pat, val), restRev)))
                 },
+                BsLetElse(sp, pat, val, elseB) -> {
+                    let wrapped = mkForm(sp, ExApply(mkForm(sp, ExVar(wrapName)), [mkForm(sp, ExLit(LitUnit))]));
+                    listRev(Cons(BsExpr(wrapped), Cons(BsLetElse(sp, pat, val, elseB), restRev)))
+                },
             }
         } else {
             match lastItem {
@@ -3053,6 +3153,10 @@ def normalizeScriptStmts(stmts: List BlockStmtItem, hasDirectTry: Bool): List Bl
                 BsLetPat(sp, pat, val) -> {
                     let unitForm = mkForm(sp, ExLit(LitUnit));
                     listRev(Cons(BsExpr(unitForm), Cons(BsLetPat(sp, pat, val), restRev)))
+                },
+                BsLetElse(sp, pat, val, elseB) -> {
+                    let unitForm = mkForm(sp, ExLit(LitUnit));
+                    listRev(Cons(BsExpr(unitForm), Cons(BsLetElse(sp, pat, val, elseB), restRev)))
                 },
             }
         },

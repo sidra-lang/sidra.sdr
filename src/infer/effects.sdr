@@ -17,19 +17,19 @@ use ast.{
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
     tyEffEmpty, mkEffCons, isEffEmptyType, isModeVarName, isEffVarName, freshSlotName, mkOpaqueCapType,
     composeTypes, ftvOrdered, listContainsStr, addUniqueStr, typesEqual,
-    prettySymbolName, prettyType, formatEffRowBody,
+    prettySymbolName, extractBoundaryLabelName, prettyType, formatEffRowBody,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     ConstraintSpec, schemeBody, schemeTypeParams, schemeConstraints,
     LitUnit,
     VarDecl, Pattern, PatWild, PatVar, PatLit, PatTuple, MatchArm, EffectArm, EffectOpDecl, FieldDecl, VariantBody, VarUnit, VarTuple, VarStruct, VariantDef, MethodDecl, MethodImpl,
-    Form, Expr, ExVar, ExApply, ExAbs, ExLet, ExIf, ExBlock, ExWhile, ExFor, ExBreak, ExContinue, ExDefer, ExMatch, ExHandle, ExTry, ExContract, ExLoopContract,
+    Form, Expr, ExVar, ExApply, ExAbs, ExLet, ExLetElse, ExIf, ExBlock, ExWhile, ExFor, ExBreak, ExContinue, ExDefer, ExBoundary, ExExit, ExMatch, ExHandle, ExTry, ExContract, ExLoopContract,
     Item, ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance, ItEffect, Def,
     patBoundNames, patBindsName, eachChild, anyChild, findMapChild
 }
 use diag.{formatSpanDiag, formatSpanDiagHint}
 use infer.unify.{
     Kind, KStar, KEff, buildArrowKind,
-    EffectOpInfo, EffectInfo, EffConstraint, EffSub, EffSubMinus,
+    EffectOpInfo, EffectInfo, EffConstraint, EffSub, EffSubMinus, BoundaryEscapeCheck,
     InferCtx, TypeEnv, TySubst, WantedConstraint,
     ctxHasEffects, ctxGetEffect, freshVar, freshEffVar, isStrictStdlibSpan,
     zonkType, applyExplicitSubst, applyExplicitSubstList,
@@ -207,11 +207,93 @@ def sealEffectOpModesInType(capMap: Map String (List String), ty: Type): Type = 
     applyExplicitSubst(ty, sub)
 }
 
+pub def mkBoundaryEffId(sp: Span, lbl: String): String =
+    "$Boundary$" + intToStr(sp.fileId) + "_" + intToStr(sp.start) + "_" + intToStr(sp.end) + "$" + lbl
+
+def formHasExitLabel(lbl: String, f: Form): Bool = match f.node {
+    ExExit(l, _, v) -> l == lbl || formHasExitLabel(lbl, v),
+    ExBoundary(innerLbl, _, _, b) ->
+        if (innerLbl == lbl) false
+        else formHasExitLabel(lbl, b),
+    _ -> anyChild(f, c -> formHasExitLabel(lbl, c)),
+}
+
+def formExitCrossesClosure(lbl: String, f: Form): Bool = match f.node {
+    ExBoundary(innerLbl, _, _, b) ->
+        if (innerLbl == lbl) false
+        else formExitCrossesClosure(lbl, b),
+    ExAbs(_, _, _, b) -> formHasExitLabel(lbl, b),
+    ExHandle(s, va, ea) ->
+        formHasExitLabel(lbl, s)
+        || any(va, (a: MatchArm) -> (match a.guard { Some(g) -> formHasExitLabel(lbl, g), None -> false }) || formHasExitLabel(lbl, a.body))
+        || any(ea, (a: EffectArm) -> (match a.eaGuard { Some(g) -> formHasExitLabel(lbl, g), None -> false }) || formHasExitLabel(lbl, a.eaBody)),
+    _ -> anyChild(f, c -> formExitCrossesClosure(lbl, c)),
+}
+
+pub def boundaryEscapesToClosure(lbl: String, body: Form): Bool =
+    formExitCrossesClosure(lbl, body)
+
+def registerTierBBoundariesInForm(
+    ctx: InferCtx,
+    baseMap: Map String Scheme,
+    f: Form
+): Void = {
+    match f.node {
+        ExBoundary(lbl, _, _, body) if (boundaryEscapesToClosure(lbl, body)) -> {
+            let effId = mkBoundaryEffId(f.pos, lbl);
+            if (!mapContains(ctx.mutEffectReg, effId)) {
+                mapInsert(ctx.mutTyConKinds, effId, buildArrowKind([KStar], KEff));
+                let fullOp = effId + ".exit";
+                let modeVar = ".$m_eop";
+                let retVar = ".$r_never";
+                let effAtom = effAtomToType(effId, [TyVar("r")]);
+                let opScm = ScmPoly(
+                    [retVar, modeVar, "r"],
+                    TyArr(TyVar(modeVar), effAtom, [TyVar("r")], TyVar(retVar))
+                );
+                mapInsert(baseMap, fullOp, opScm);
+                let opInfo = EffectOpInfo {
+                    eoiName: "exit",
+                    eoiFullName: fullOp,
+                    eoiParamTys: [TyVar("r")],
+                    eoiRetTy: TyCon("Never"),
+                    eoiPos: f.pos,
+                };
+                mapInsert(ctx.mutEffectReg, effId, EffectInfo {
+                    eiName: effId,
+                    eiTypeParams: ["r"],
+                    eiOps: [opInfo],
+                    eiPos: f.pos,
+                })
+            }
+        },
+        _ -> (),
+    };
+    eachChild(f, c -> registerTierBBoundariesInForm(ctx, baseMap, c))
+}
+
+def registerTierBBoundariesInDefs(
+    ctx: InferCtx,
+    baseMap: Map String Scheme,
+    rawDefs: List Def
+): Void =
+    forEach(rawDefs, (d: Def) -> match d.item {
+        ItForm(f) -> registerTierBBoundariesInForm(ctx, baseMap, f),
+        ItConcept(_, _, _, _, ms) ->
+            forEach(ms, (m: MethodDecl) -> match m.mdefault {
+                Some(df) -> registerTierBBoundariesInForm(ctx, baseMap, df),
+                None -> (),
+            }),
+        ItInstance(_, _, _, _, ms) ->
+            forEach(ms, (mi: MethodImpl) -> registerTierBBoundariesInForm(ctx, baseMap, mi.implBody)),
+        _ -> (),
+    })
+
 pub def inferPass2bEffects(
     ctx: InferCtx,
     baseMap: Map String Scheme,
     rawDefs: List Def
-): Result Void String =
+): Result Void String = {
     tryForEach(rawDefs, (d: Def) -> match d.item {
         ItEffect(tparams, ops) -> {
             if (mapContains(ctx.mutEffectReg, d.ident)) {
@@ -304,7 +386,10 @@ pub def inferPass2bEffects(
             }
         },
         _ -> Ok(()),
-    })
+    })?;
+    registerTierBBoundariesInDefs(ctx, baseMap, rawDefs);
+    Ok(())
+}
 
 // ============================================================================
 // Pass 5 / Wave-0 O(AST) HOF Syntax Pre-Prediction & Flexible Param Injection
@@ -573,14 +658,56 @@ def mapGetOrNewBoolSet(m: Map String (Map String Bool), key: String): Map String
         },
     }
 
-def effErrorUnhandled(sp: Span, effId: String, targs: List Type): String = {
-    let effPretty = prettyType(effAtomToType(effId, targs));
-    formatSpanDiagHint(
-        "effect",
-        sp,
-        "unhandled effect '" + effPretty + "'",
-        "handle it with `match ... { effect " + prettySymbolName(effId) + ".<op>(...) -> ... }` or declare `/ " + effPretty + "` on the enclosing function"
-    )
+def effErrorUnhandled(sp: Span, effId: String, targs: List Type): String =
+    match extractBoundaryLabelName(effId) {
+        Some(lbl) -> formatSpanDiagHint(
+            "effect",
+            sp,
+            "boundary label '" + lbl + "' cannot escape its lexical scope or cross a pure callback",
+            "keep `exit " + lbl + " ...` inside `boundary " + lbl + " { ... }` and only pass it to effect-polymorphic (`/ e`) callbacks"
+        ),
+        None -> {
+            let effPretty = prettyType(effAtomToType(effId, targs));
+            formatSpanDiagHint(
+                "effect",
+                sp,
+                "unhandled effect '" + effPretty + "'",
+                "handle it with `match ... { effect " + prettySymbolName(effId) + ".<op>(...) -> ... }` or declare `/ " + effPretty + "` on the enclosing function"
+            )
+        },
+    }
+
+def typeMentionsConName(ty: Type, target: String): Bool = match ty {
+    TyCon(n) -> n == target,
+    TyArr(m, eff, ps, r) ->
+        typeMentionsConName(m, target)
+        || typeMentionsConName(eff, target)
+        || any(ps, p -> typeMentionsConName(p, target))
+        || typeMentionsConName(r, target),
+    TyTuple(es) -> any(es, e -> typeMentionsConName(e, target)),
+    TyComp(b, a) -> typeMentionsConName(b, target) || typeMentionsConName(a, target),
+    _ -> false,
+}
+
+def checkBoundaryEscapes(ctx: InferCtx): Result Void String = {
+    let checks = listRev(@ctx.boundaryEscapeChecks);
+    ctx.boundaryEscapeChecks <- Nil;
+    tryForEach(checks, (bec: BoundaryEscapeCheck) -> {
+        let escapedRet = typeMentionsConName(zonkType(ctx.subst, bec.becRetTy), bec.becEffId);
+        let escapedEff = typeMentionsConName(zonkType(ctx.subst, bec.becOuterEff), bec.becEffId);
+        let escapedEnv = any(bec.becOuterLocals, entry -> {
+            let (_, scm) = entry;
+            typeMentionsConName(zonkType(ctx.subst, schemeBody(scm)), bec.becEffId)
+        });
+        if (escapedRet || escapedEff || escapedEnv) {
+            Err(formatSpanDiagHint(
+                "effect",
+                bec.becSpan,
+                "boundary label '" + bec.becLabel + "' cannot escape its lexical scope",
+                "do not return a closure capturing `exit " + bec.becLabel + "` or store it in an outer `Cell`/`Vec`/`Map`"
+            ))
+        } else Ok(())
+    })
 }
 
 pub def collectEffConstraintFtvs(ctx: InferCtx): List String = match @ctx.effConstraints {
@@ -623,7 +750,10 @@ pub def solveDefEffConstraints(
     let cs = @ctx.effConstraints;
     let paramVars = listRev(@ctx.effParamVarsRev);
     match (cs, paramVars) {
-        (Nil, Nil) -> Ok(false),
+        (Nil, Nil) -> {
+            checkBoundaryEscapes(ctx)?;
+            Ok(false)
+        },
         (Nil, _) -> {
             let zeroSp = Span { fileId: 0, start: 0, end: 0 };
             let isFlex = (v: String) -> isEffVarName(v) && !listContainsStr(rigidEffVars, v);
@@ -638,6 +768,7 @@ pub def solveDefEffConstraints(
                 },
                 None -> Ok(()),
             }?;
+            checkBoundaryEscapes(ctx)?;
             Ok(false)
         },
         _ -> {
@@ -690,6 +821,7 @@ pub def solveDefEffConstraints(
                     },
                     None -> Ok(()),
                 }?;
+                checkBoundaryEscapes(ctx)?;
                 Ok(false)
             } else {
             let paramSet: Map String Bool = mapNew();
@@ -835,7 +967,7 @@ pub def solveDefEffConstraints(
                 }
             };
             forEach(@ctx.wanted, (wc: WantedConstraint) ->
-                if (wc.wcConcept != "$builtin.Cap") {
+                if (wc.wcConcept != "$builtin.Cap" && wc.wcConcept != "NoScoped") {
                     forEach(wc.wcArgs, a -> markWantedFlexArrEffs(a))
                 }
             );
@@ -1098,9 +1230,16 @@ pub def solveDefEffConstraints(
 
                     // Step 5: Materialize solved flexible effect variables into `ctx.subst`
                     let zeroSp = Span { fileId: 0, start: 0, end: 0 };
-                    tryForEach(vecToList(mapKeys(mustBeEmpty)), v ->
+                    tryForEach(vecToList(mapKeys(mustBeEmpty)), v -> {
+                        match mapGet(lowerEffs, v) {
+                            Some(vEffs) -> tryForEach(mapEntries(vEffs), entry -> {
+                                let (en, (ts, esp)) = entry;
+                                Err(effErrorUnhandled(esp, en, ts))
+                            })?,
+                            None -> (),
+                        };
                         unifyTypes(ctx.subst, TyVar(v), tyEffEmpty(), zeroSp)
-                    )?;
+                    })?;
                     let usedParams: Map String Bool = mapNew();
                     tryForEach(vecToList(mapKeys(allFlexVars)), v ->
                         if (!mapContains(mustBeEmpty, v) && !mapContains(paramSet, v) && !mapContains(deferredVars, v)) {
@@ -1140,7 +1279,21 @@ pub def solveDefEffConstraints(
                                     let solved = mkCanonicalEffRow(@cEntries, tailOpt);
                                     unifyTypes(ctx.subst, TyVar(v), solved, zeroSp)
                                 },
-                                _ -> Ok(()),
+                                boundTy -> match mapGet(lowerEffs, v) {
+                                    None -> Ok(()),
+                                    Some(vm) -> {
+                                        let (bEffs, _) = unrollEffRow(ctx, boundTy, zeroSp)?;
+                                        let bMap: Map String (List Type) = mapNew();
+                                        forEach(bEffs, entry -> { let (en, ts) = entry; mapInsert(bMap, en, ts) });
+                                        tryForEach(mapEntries(vm), entry -> {
+                                            let (en, (ts, esp)) = entry;
+                                            match mapGet(bMap, en) {
+                                                Some(bTs) -> unifyTypeLists(ctx.subst, bTs, ts, esp),
+                                                None -> Err(effErrorUnhandled(esp, en, ts)),
+                                            }
+                                        })
+                                    },
+                                },
                             }
                         } else Ok(())
                     )?;
@@ -1167,6 +1320,7 @@ pub def solveDefEffConstraints(
                             }
                         } else Ok(())
                     )?;
+                    checkBoundaryEscapes(ctx)?;
                     Ok(mapLen(deferredVars) > 0)
                 },
             }
@@ -1186,6 +1340,10 @@ pub def formMentionsFreeVar(f: Form, target: String): Bool = match f.node {
             _ -> formMentionsFreeVar(val, target),
         })
         || (if (vd.vname == target) false else formMentionsFreeVar(body, target)),
+    ExLetElse(pat, val, elseBody, body) ->
+        formMentionsFreeVar(val, target)
+        || formMentionsFreeVar(elseBody, target)
+        || (if (patBindsName(pat, target)) false else formMentionsFreeVar(body, target)),
     ExFor(pat, iter, body, stopOpt) ->
         formMentionsFreeVar(iter, target)
         || (if (patBindsName(pat, target)) false
@@ -1701,6 +1859,7 @@ def formMentionsRegisteredEffects(
     })
     || match f.node {
         ExHandle(_, _, _) -> true,
+        ExBoundary(lbl, _, _, body) -> boundaryEscapesToClosure(lbl, body) || formMentionsRegisteredEffects(effReg, effOpNames, effDefSet, body),
         ExVar(nm) ->
             nm == "resumeWith"
             || nm == "discontinue"

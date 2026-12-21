@@ -38030,5 +38030,9 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/stdlib_hof_effect_poly.sh
 PASS=$((PASS + 1))
 
+# 156. PR C: Lexical Zero-Overhead L2 Boundary (`boundary`/`exit`), Refutable `let ... else`, Lazy `??` & `core.layout` Dogfood
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/lexical_boundary_let_else.sh
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
