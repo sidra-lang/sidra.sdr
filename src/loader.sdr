@@ -20,7 +20,7 @@ use std.conc.{Task, spawn, chanUnbounded, chanSend, chanRecv, chanClose, waitAll
 use sys.env.{getEnv, hostOs}
 use sys.io.eprintLn
 use sys.gc.{pin, unpin}
-use sys.fs.{fileExists, readFile, readDir}
+use sys.fs.{fileExists, readFile, readDir, isDir}
 use host_ffi.{hostRealpath, resolveWorkerMaxJobs}
 use std.str.isUpperByte
 use ast.{
@@ -262,39 +262,35 @@ def extractModuleItems(
     (listRev(@defsRev), listRev(@impsRev), @subs)
 }
 
-def dirContainsExactEntry(dir: String, entry: String, useCache: Bool): Bool = {
-    let entriesOpt: Option (Map String Bool) =
-        if (useCache) {
-            match mapGet(@gLoaderDirEntriesCache, dir) {
-                Some(cached) -> cached,
-                None -> {
-                    let loaded: Option (Map String Bool) = match readDir(dir) {
-                        Ok(names) -> {
-                            let s: Map String Bool = mapNew();
-                            forEach(names, nm -> mapInsert(s, nm, true));
-                            Some(s)
-                        },
-                        Err(_) -> None,
-                    };
-                    mapInsert(@gLoaderDirEntriesCache, dir, loaded);
-                    loaded
-                },
-            }
-        } else {
-            match readDir(dir) {
+def dirContainsExactEntryInCache(
+    dirCache: Map String (Option (Map String Bool)),
+    dir: String,
+    entry: String
+): Bool = {
+    let entriesOpt: Option (Map String Bool) = match mapGet(dirCache, dir) {
+        Some(cached) -> cached,
+        None -> {
+            let loaded: Option (Map String Bool) = match readDir(dir) {
                 Ok(names) -> {
                     let s: Map String Bool = mapNew();
                     forEach(names, nm -> mapInsert(s, nm, true));
                     Some(s)
                 },
                 Err(_) -> None,
-            }
-        };
+            };
+            mapInsert(dirCache, dir, loaded);
+            loaded
+        },
+    };
     match entriesOpt {
         Some(s) -> mapContains(s, entry),
         None -> true,
     }
 }
+
+def dirContainsExactEntry(dir: String, entry: String, useCache: Bool): Bool =
+    if (useCache) dirContainsExactEntryInCache(@gLoaderDirEntriesCache, dir, entry)
+    else dirContainsExactEntryInCache(mapNew(), dir, entry)
 
 def exactCaseSegsExistRec(curDir: String, segs: List String): Bool = match segs {
     Nil -> false,
@@ -308,7 +304,51 @@ def exactCaseSegsExist(srcRoot: String, segs: List String): Bool =
     if (hostOs() != "macos" && hostOs() != "windows") true
     else exactCaseSegsExistRec(srcRoot, segs)
 
-pub def exactCaseFileExists(path: String): Bool =
+def exactCaseDirSegsExistRec(curDir: String, segs: List String): Bool = match segs {
+    Nil -> true,
+    Cons(seg, rest) -> {
+        let child = pathJoin(curDir, seg);
+        if (isDir(child) || fileExists(child)) {
+            if (!dirContainsExactEntry(curDir, seg, true)) false
+            else exactCaseDirSegsExistRec(child, rest)
+        } else true
+    },
+}
+
+def exactCaseDirSegsExist(srcRoot: String, segs: List String): Bool =
+    if (hostOs() != "macos" && hostOs() != "windows") true
+    else exactCaseDirSegsExistRec(srcRoot, segs)
+
+def exactCaseExistingAncestors(path: String): Bool =
+    if (hostOs() != "macos" && hostOs() != "windows") true
+    else {
+        let dirCache: Map String (Option (Map String Bool)) = mapNew();
+        let cur = cell (pathDirname(path));
+        let ok = cell true;
+        let running = cell true;
+        while (@ok && @running) {
+            let c = @cur;
+            let parent = pathDirname(c);
+            let base = pathBasename(c);
+            if (parent == c || strLen(base) == 0 || base == "." || base == "..") {
+                running <- false
+            } else if (isDir(c) || fileExists(c)) {
+                if (!dirContainsExactEntryInCache(dirCache, parent, base)) {
+                    ok <- false
+                } else {
+                    cur <- parent
+                }
+            } else {
+                cur <- parent
+            }
+        };
+        @ok
+    }
+
+pub def exactCaseFileExistsCached(
+    path: String,
+    dirCache: Map String (Option (Map String Bool))
+): Bool =
     if (!fileExists(path)) false
     else if (hostOs() != "macos" && hostOs() != "windows") true
     else {
@@ -321,7 +361,7 @@ pub def exactCaseFileExists(path: String): Bool =
             let base = pathBasename(c);
             if (parent == c || strLen(base) == 0 || base == "." || base == "..") {
                 running <- false
-            } else if (!dirContainsExactEntry(parent, base, false)) {
+            } else if (!dirContainsExactEntryInCache(dirCache, parent, base)) {
                 ok <- false
             } else {
                 cur <- parent
@@ -330,18 +370,29 @@ pub def exactCaseFileExists(path: String): Bool =
         @ok
     }
 
+pub def exactCaseFileExists(path: String): Bool =
+    exactCaseFileExistsCached(path, mapNew())
+
 pub def overlayExactFileExists(path: String): Bool =
-    if (!@gLoaderHasOverlays) exactCaseFileExists(path)
-    else mapContains(@gLoaderOverlays, loaderCanonicalPath(path)) || exactCaseFileExists(path)
+    if (fileExists(path)) exactCaseFileExists(path)
+    else @gLoaderHasOverlays
+        && mapContains(@gLoaderOverlays, loaderCanonicalPath(path))
+        && exactCaseExistingAncestors(path)
 
 def resolveModFilePathInDir(srcRoot: String, segs: List String): Option String = match segs {
     Nil -> None,
     _ -> {
         let p = foldl(segs, srcRoot, pathJoin);
         let directFile = p + ".sdr";
-        if (@gLoaderHasOverlays && mapContains(@gLoaderOverlays, loaderCanonicalPath(directFile))) {
-            Some(directFile)
-        } else if (fileExists(directFile) && exactCaseSegsExist(srcRoot, segs)) {
+        if (fileExists(directFile)) {
+            if (exactCaseSegsExist(srcRoot, segs)) Some(directFile)
+            else {
+                recordLoaderNegativeProbe(directFile);
+                None
+            }
+        } else if (@gLoaderHasOverlays
+            && mapContains(@gLoaderOverlays, loaderCanonicalPath(directFile))
+            && exactCaseDirSegsExist(srcRoot, listInit(segs))) {
             Some(directFile)
         } else {
             recordLoaderNegativeProbe(directFile);
@@ -776,11 +827,14 @@ def collectExprChainsInForm(
     f: Form,
     bound: List String,
     modShadowed: Map String Bool,
+    localEffectOps: Map String Bool,
     out: Cell (List (List String))
 ): Void = match f.node {
     ExField(base, fname) -> match flattenFieldChainPlain(base) {
         Some((root, segs0)) -> {
-            if (!listContainsStr(bound, root) && !mapContains(modShadowed, root)) {
+            let firstSeg = match segs0 { Cons(s, _) -> s, Nil -> fname };
+            let shadowedByEffectOp = mapContains(localEffectOps, root + "." + firstSeg);
+            if (!listContainsStr(bound, root) && !mapContains(modShadowed, root) && !shadowedByEffectOp) {
                 let modPrefix = listInit(Cons(root, listAppend(segs0, [fname])));
                 match modPrefix {
                     Nil -> (),
@@ -788,57 +842,69 @@ def collectExprChainsInForm(
                 }
             }
         },
-        None -> collectExprChainsInForm(base, bound, modShadowed, out),
+        None -> collectExprChainsInForm(base, bound, modShadowed, localEffectOps, out),
     },
     ExContract(fc, body) -> {
-        forEach(fc.fcRequires, entry -> { let (_, e) = entry; collectExprChainsInForm(e, bound, modShadowed, out) });
-        forEach(fc.fcDecreases, entry -> { let (_, e) = entry; collectExprChainsInForm(e, bound, modShadowed, out) });
+        forEach(fc.fcRequires, entry -> { let (_, e) = entry; collectExprChainsInForm(e, bound, modShadowed, localEffectOps, out) });
+        forEach(fc.fcDecreases, entry -> { let (_, e) = entry; collectExprChainsInForm(e, bound, modShadowed, localEffectOps, out) });
         forEach(fc.fcEnsures, (ec: EnsuresClause) -> {
             let eb = match ec.ecBind { Some(bn) -> Cons(bn, bound), None -> bound };
-            collectExprChainsInForm(ec.ecExpr, eb, modShadowed, out)
+            collectExprChainsInForm(ec.ecExpr, eb, modShadowed, localEffectOps, out)
         });
-        collectExprChainsInForm(body, bound, modShadowed, out)
+        collectExprChainsInForm(body, bound, modShadowed, localEffectOps, out)
     },
     ExAbs(ps, _, _, body) ->
-        collectExprChainsInForm(body, foldl(ps, bound, (acc, vd: VarDecl) -> Cons(vd.vname, acc)), modShadowed, out),
+        collectExprChainsInForm(body, foldl(ps, bound, (acc, vd: VarDecl) -> Cons(vd.vname, acc)), modShadowed, localEffectOps, out),
     ExLet(vd, val, body) -> {
-        collectExprChainsInForm(val, bound, modShadowed, out);
-        collectExprChainsInForm(body, Cons(vd.vname, bound), modShadowed, out)
+        let valBound = match val.node {
+            ExAbs(_, _, _, _) -> Cons(vd.vname, bound),
+            _ -> bound,
+        };
+        collectExprChainsInForm(val, valBound, modShadowed, localEffectOps, out);
+        collectExprChainsInForm(body, Cons(vd.vname, bound), modShadowed, localEffectOps, out)
     },
     ExLetElse(pat, val, elseBody, body) -> {
-        collectExprChainsInForm(val, bound, modShadowed, out);
-        collectExprChainsInForm(elseBody, bound, modShadowed, out);
-        collectExprChainsInForm(body, patBoundNames(pat, bound), modShadowed, out)
+        collectExprChainsInForm(val, bound, modShadowed, localEffectOps, out);
+        collectExprChainsInForm(elseBody, bound, modShadowed, localEffectOps, out);
+        collectExprChainsInForm(body, patBoundNames(pat, bound), modShadowed, localEffectOps, out)
     },
     ExFor(pat, iter, body, stopOpt) -> {
-        collectExprChainsInForm(iter, bound, modShadowed, out);
-        forEach(stopOpt, sc -> collectExprChainsInForm(sc, bound, modShadowed, out));
-        collectExprChainsInForm(body, patBoundNames(pat, bound), modShadowed, out)
+        collectExprChainsInForm(iter, bound, modShadowed, localEffectOps, out);
+        forEach(stopOpt, sc -> collectExprChainsInForm(sc, bound, modShadowed, localEffectOps, out));
+        let loopBound = patBoundNames(pat, bound);
+        match body.node {
+            ExLoopContract(invs, decs, innerBody) -> {
+                forEach(invs, entry -> { let (_, invF) = entry; collectExprChainsInForm(invF, bound, modShadowed, localEffectOps, out) });
+                forEach(decs, entry -> { let (_, decF) = entry; collectExprChainsInForm(decF, bound, modShadowed, localEffectOps, out) });
+                collectExprChainsInForm(innerBody, loopBound, modShadowed, localEffectOps, out)
+            },
+            _ -> collectExprChainsInForm(body, loopBound, modShadowed, localEffectOps, out),
+        }
     },
     ExMatch(scrut, arms) -> {
-        collectExprChainsInForm(scrut, bound, modShadowed, out);
+        collectExprChainsInForm(scrut, bound, modShadowed, localEffectOps, out);
         forEach(arms, (a: MatchArm) -> {
             let ab = patBoundNames(a.pat, bound);
-            forEach(a.guard, g -> collectExprChainsInForm(g, ab, modShadowed, out));
-            collectExprChainsInForm(a.body, ab, modShadowed, out)
+            forEach(a.guard, g -> collectExprChainsInForm(g, ab, modShadowed, localEffectOps, out));
+            collectExprChainsInForm(a.body, ab, modShadowed, localEffectOps, out)
         })
     },
     ExHandle(body, arms, earms) -> {
-        collectExprChainsInForm(body, bound, modShadowed, out);
+        collectExprChainsInForm(body, bound, modShadowed, localEffectOps, out);
         forEach(arms, (a: MatchArm) -> {
             let ab = patBoundNames(a.pat, bound);
-            forEach(a.guard, g -> collectExprChainsInForm(g, ab, modShadowed, out));
-            collectExprChainsInForm(a.body, ab, modShadowed, out)
+            forEach(a.guard, g -> collectExprChainsInForm(g, ab, modShadowed, localEffectOps, out));
+            collectExprChainsInForm(a.body, ab, modShadowed, localEffectOps, out)
         });
         forEach(earms, (ea: EffectArm) -> {
             let argBound = foldl(ea.eaArgPats, bound, (acc, p) -> patBoundNames(p, acc));
             let kName = match ea.eaContVar { Some(cv) -> cv, None -> "resume" };
             let eb = Cons(kName, argBound);
-            forEach(ea.eaGuard, g -> collectExprChainsInForm(g, eb, modShadowed, out));
-            collectExprChainsInForm(ea.eaBody, eb, modShadowed, out)
+            forEach(ea.eaGuard, g -> collectExprChainsInForm(g, eb, modShadowed, localEffectOps, out));
+            collectExprChainsInForm(ea.eaBody, eb, modShadowed, localEffectOps, out)
         })
     },
-    _ -> eachChild(f, c -> collectExprChainsInForm(c, bound, modShadowed, out)),
+    _ -> eachChild(f, c -> collectExprChainsInForm(c, bound, modShadowed, localEffectOps, out)),
 }
 
 def flattenFieldChainPlain(f: Form): Option (String, List String) = match f.node {
@@ -889,14 +955,27 @@ def collectCandidateModPathsFromMod(m: LoadedMod): List (List String) = {
         }
     });
 
+    // Mirror `rewriteFormInMod` precedence:
+    // - Explicit imports enter `valMap`+`tyMap` (or `modAliasMap`), shadowing both
+    //   `effDirectOpt` and `resolveChainInMod`.
+    // - Lowercase local value definitions (`ItForm`, `ItExtern`, `ItConcept` methods)
+    //   skip `effDirectOpt` and always intercept via `rootIsVal`.
+    // - Uppercase local constructors/functions are NOT in `tyMap`, so `effDirectOpt`
+    //   can still resolve `UpperMod.item`; do not shadow them here.
+    // - Local `ItEffect` declarations intercept exact `Eff.op` pairs via `effDirectOpt`.
+    let isLowerRoot = (s: String) -> strLen(s) > 0 && !isUpperByte(strByteAt(s, 0));
+    let localEffectOps: Map String Bool = mapNew();
     forEach(m.defs, entry -> {
         let (_, d) = entry;
         match d.item {
-            ItForm(_) -> mapInsert(modShadowed, d.ident, true),
-            ItExtern(_, _, _, _) -> mapInsert(modShadowed, d.ident, true),
-            ItEffect(_, _) -> mapInsert(modShadowed, d.ident, true),
-            ItAlg(_, variants) -> forEach(variants, (v: VariantDef) -> mapInsert(modShadowed, v.vname, true)),
-            ItConcept(_, _, _, _, ms) -> forEach(ms, (md: MethodDecl) -> mapInsert(modShadowed, md.mname, true)),
+            ItForm(_) -> if (isLowerRoot(d.ident)) mapInsert(modShadowed, d.ident, true),
+            ItExtern(_, _, _, _) -> if (isLowerRoot(d.ident)) mapInsert(modShadowed, d.ident, true),
+            ItConcept(_, _, _, _, ms) -> forEach(ms, (md: MethodDecl) ->
+                if (isLowerRoot(md.mname)) mapInsert(modShadowed, md.mname, true)
+            ),
+            ItEffect(_, ops) -> forEach(ops, (op: EffectOpDecl) ->
+                mapInsert(localEffectOps, d.ident + "." + op.eopName, true)
+            ),
             _ -> (),
         }
     });
@@ -905,12 +984,12 @@ def collectCandidateModPathsFromMod(m: LoadedMod): List (List String) = {
     forEach(m.defs, entry -> {
         let (_, d) = entry;
         match d.item {
-            ItForm(f) -> collectExprChainsInForm(f, Nil, modShadowed, exprChains),
+            ItForm(f) -> collectExprChainsInForm(f, Nil, modShadowed, localEffectOps, exprChains),
             ItConcept(_, _, _, _, ms) -> forEach(ms, (md: MethodDecl) ->
-                forEach(md.mdefault, body -> collectExprChainsInForm(body, Nil, modShadowed, exprChains))
+                forEach(md.mdefault, body -> collectExprChainsInForm(body, Nil, modShadowed, localEffectOps, exprChains))
             ),
             ItInstance(_, _, _, _, ms) ->
-                forEach(ms, (mi: MethodImpl) -> collectExprChainsInForm(mi.implBody, Nil, modShadowed, exprChains)),
+                forEach(ms, (mi: MethodImpl) -> collectExprChainsInForm(mi.implBody, Nil, modShadowed, localEffectOps, exprChains)),
             _ -> (),
         }
     });

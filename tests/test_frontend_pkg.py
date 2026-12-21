@@ -565,6 +565,180 @@ class Project(unittest.TestCase):
         err = self.cli("check", "--no-cache", status=1).stderr
         self.assertIn("item 'callRead' not found in module 'State'", err)
 
+    def test_upper_ctor_and_fn_do_not_shadow_implicit_module(self):
+        # Uppercase local constructors (`data Tag { State }`) and functions (`def State()`)
+        # are not in `tyMap`, so `State.value()` must consistently resolve module `State`
+        # regardless of whether another module also imports `State`.
+        runtime = str(Path(os.environ.get("SIDRA_RUNTIME", "build/libsidra_runtime.a")).resolve())
+        exe = self.app / ("out.exe" if os.name == "nt" else "out")
+        (self.src / "State.sdr").write_text("pub def value(): Int = 42\npub def other(): Int = 5\n")
+        for kind, decl in [("ctor", "data Tag { State }"), ("func", "def State(): Int = 1")]:
+            for imp in ("implicit", "other", "explicit"):
+                with self.subTest(kind=kind, imp=imp):
+                    (self.src / "helper.sdr").write_text(
+                        ("use State.other\n" if imp == "explicit" else "")
+                        + decl + "\n"
+                        + "pub def get(): Int = State.value()\n"
+                    )
+                    self.main.write_text(
+                        ("use State.other\n" if imp == "other" else "")
+                        + "use helper.get\n"
+                        + "def main(): Int = get()\n"
+                    )
+                    self.cli("check", "--no-cache")
+                    self.cli("build", "--no-cache", "--dev", "--runtime", runtime, "-o", str(exe))
+                    rc = subprocess.run([exe], cwd=self.app, timeout=10).returncode
+                    self.assertEqual(rc, 42)
+
+    def test_for_loop_invariant_outer_scope_module(self):
+        # `for state in ... invariant (state.ok())` evaluates `invariant` in the outer
+        # scope (matching `rewriteFormInMod`), so `state.ok()` still loads `src/state.sdr`.
+        runtime = str(Path(os.environ.get("SIDRA_RUNTIME", "build/libsidra_runtime.a")).resolve())
+        exe = self.app / ("out.exe" if os.name == "nt" else "out")
+        (self.src / "state.sdr").write_text("pub def ok(): Bool = true\n")
+        self.main.write_text(
+            "def main(): Int = {\n"
+            "    let acc = cell 0;\n"
+            "    for state in [1, 2] invariant (state.ok()) {\n"
+            "        acc <- @acc + state\n"
+            "    };\n"
+            "    @acc\n"
+            "}\n"
+        )
+        self.cli("check", "--no-cache")
+        self.cli("build", "--no-cache", "--dev", "--contracts=check", "--runtime", runtime, "-o", str(exe))
+        rc = subprocess.run([exe], cwd=self.app, timeout=10).returncode
+        self.assertEqual(rc, 3)
+
+    def test_lsp_overlay_case_exact_on_disk_and_unsaved(self):
+        # Opening an on-disk `src/state.sdr` in LSP must never satisfy `State` on
+        # case-insensitive filesystems, while truly unsaved exact-case overlays still work.
+        for case in ("wrong", "unsaved", "unsaved_wrong", "glob"):
+            with self.subTest(case=case):
+                proj = self.root / f"lsp_case_{case}"
+                src = proj / "src"
+                src.mkdir(parents=True)
+                (proj / "sidra.toml").write_text('name = "app"\nversion = "0.1.0"\n')
+                main_f = src / "main.sdr"
+                mod_f = src / "state.sdr"
+                if case == "glob":
+                    (src / "eff_def.sdr").write_text("pub effect State { def get(): Int }\n")
+                    (src / "helper.sdr").write_text(
+                        "use eff_def.*\npub def readState(): Int / State = State.get()\n"
+                    )
+                    mod_txt = "use helper.readState\nuse eff_def.State\npub def value(): Int / State = readState()\n"
+                    main_txt = (
+                        "use state.value\nuse eff_def.State\n"
+                        "def main(): Int = match value() { v -> v, effect State.get() -> resume(42) }\n"
+                    )
+                else:
+                    mod_txt = "pub def value(): Int = 42\n"
+                    mod_ref = "State" if case in ("wrong", "unsaved_wrong") else "state"
+                    main_txt = f"use {mod_ref}.value\ndef main(): Int = value()\n"
+                if not case.startswith("unsaved"):
+                    mod_f.write_text(mod_txt)
+                main_f.write_text(main_txt)
+
+                client = LspClient(SIDRA, str(proj), ["--stdio"])
+                def notify(kind, path, text, ver):
+                    item = {"uri": path.as_uri(), "version": ver}
+                    if kind == "didOpen":
+                        item.update({"text": text, "languageId": "sidra"})
+                    params = {"textDocument": item}
+                    if kind == "didChange":
+                        params["contentChanges"] = [{"text": text}]
+                    client.notifications.clear()
+                    client.notify("textDocument/" + kind, params)
+                    client.sync()
+                    batches = client.diags_for(main_f.as_uri())
+                    return [d["message"] for d in batches[-1]] if batches else None
+
+                try:
+                    client.request("initialize", {"rootUri": proj.as_uri(), "capabilities": {}})
+                    client.notify("initialized", {})
+                    d1 = notify("didOpen", main_f, main_txt, 1)
+                    d2 = notify("didOpen", mod_f, mod_txt, 1)
+                    d3 = notify("didChange", main_f, main_txt + "// edit1\n", 2)
+                    d4 = notify("didClose", mod_f, "", 2)
+                    d5 = notify("didChange", main_f, main_txt + "// edit2\n", 3)
+                finally:
+                    client.proc.terminate()
+                    client.proc.wait(timeout=5)
+                    for stream in (client.proc.stdin, client.proc.stdout, client.proc.stderr):
+                        stream.close()
+
+                if case == "glob":
+                    for msgs in (d1, d3, d5):
+                        self.assertEqual(msgs, [])
+                    for msgs in (d2, d4):
+                        if msgs is not None:
+                            self.assertEqual(msgs, [])
+                elif case in ("wrong", "unsaved_wrong"):
+                    for msgs in (d1, d3, d5):
+                        self.assertIsNotNone(msgs)
+                        self.assertTrue(any("not found in module 'State'" in m for m in msgs), msgs)
+                    for msgs in (d2, d4):
+                        if msgs is not None:
+                            self.assertTrue(any("not found in module 'State'" in m for m in msgs), msgs)
+                else:
+                    self.assertIsNotNone(d1)
+                    self.assertTrue(any("not found in module 'state'" in m for m in d1), d1)
+                    self.assertEqual(d2, [])
+                    self.assertEqual(d3, [])
+                    self.assertIsNotNone(d4)
+                    self.assertTrue(any("not found in module 'state'" in m for m in d4), d4)
+                    self.assertIsNotNone(d5)
+                    self.assertTrue(any("not found in module 'state'" in m for m in d5), d5)
+
+    def test_case_rename_invalidates_project_build_cache_and_neg_probe_hits(self):
+        # 1. Warm builds for glob `effect State` + lowercase `src/state.sdr` must hit
+        #    `project_hit=1` (negative probe `src/State.sdr` uses exact-case check).
+        runtime = str(Path(os.environ.get("SIDRA_RUNTIME", "build/libsidra_runtime.a")).resolve())
+        out_bin = self.app / ("out.exe" if os.name == "nt" else "out")
+        (self.src / "eff_def.sdr").write_text("pub effect State { def get(): Int }\n")
+        (self.src / "helper.sdr").write_text("use eff_def.*\npub def readState(): Int / State = State.get()\n")
+        (self.src / "state.sdr").write_text(
+            "use helper.readState\nuse eff_def.State\npub def value(): Int / State = readState()\n"
+        )
+        self.main.write_text(
+            "use state.value\nuse eff_def.State\n"
+            "def main(): Int = match value() { v -> v, effect State.get() -> resume(42) }\n"
+        )
+        modes = [
+            ("check", ["check"], "check=hit"),
+            ("dev", ["build", "--dev", "--runtime", runtime, "-o", str(out_bin)], "project_hit=1"),
+            ("opt", ["build", "-O2", "--runtime", runtime, "-o", str(out_bin)], "project_hit=1"),
+            ("js", ["build", "--target", "js", "-o", str(self.app / "out.mjs")], "project_hit=1"),
+            ("wgc", ["build", "--target", "wasm-gc", "-o", str(self.app / "out.wasm")], "project_hit=1"),
+        ]
+        for mode, args, expected_hit in modes:
+            with self.subTest(neg_probe_hit=mode):
+                self.cli(*args)
+                warm = self.cli(*args)
+                self.assertIn(expected_hit, warm.stderr)
+
+        # 2. Renaming only the case of a leaf module file or its parent directory must
+        #    invalidate all build/check caches instead of returning stale `project_hit=1`.
+        lib_dir = self.src / "lib"
+        lib_dir.mkdir()
+        target = lib_dir / "state.sdr"
+        target.write_text("pub def value(): Int = 42\n")
+        self.main.write_text("use lib.state.value\ndef main(): Int = value()\n")
+        for variant in ("leaf", "parent"):
+            old_p, new_p = (target, lib_dir / "State.sdr") if variant == "leaf" else (lib_dir, self.src / "Lib")
+            for mode, args, expected_hit in modes:
+                with self.subTest(rename=variant, mode=mode):
+                    self.cli(*args)
+                    warm = self.cli(*args)
+                    self.assertIn(expected_hit, warm.stderr)
+                    old_p.rename(new_p)
+                    try:
+                        self.cli(*args, status=1)
+                        self.cli(*args, "--no-cache", status=1)
+                    finally:
+                        new_p.rename(old_p)
+                    self.cli(*args)
+
 
 if __name__ == "__main__":
     SIDRA = str(Path(sys.argv.pop(1)).resolve())
