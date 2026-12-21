@@ -739,6 +739,76 @@ class Project(unittest.TestCase):
                         new_p.rename(old_p)
                     self.cli(*args)
 
+    def test_external_root_case_alias_preserves_cache_hits(self):
+        # Exact-case validation must stop at each package's `srcRoot` boundary so an
+        # external env/home prefix alias (e.g. `MK_SUB_HOME` vs `mk_sub_home` on APFS,
+        # or Windows 8.3 `RUNNER~1`) never breaks `sdri_hit` / `check=hit` / `project_hit=1`,
+        # while intra-package renames under `srcRoot` still invalidate cleanly.
+        dep = self.root / "extdep"
+        (dep / "src").mkdir(parents=True)
+        (dep / "sidra.toml").write_text('name = "extdep"\nversion = "0.1.0"\n')
+        (dep / "src" / "api.sdr").write_text("pub def readVal(): Int = 7\n")
+        subprocess.run(["git", "init", "-q"], cwd=dep, check=True)
+        subprocess.run(["git", "add", "."], cwd=dep, check=True)
+        subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.org",
+                        "commit", "--no-gpg-sign", "-qm", "init"], cwd=dep, check=True)
+        subprocess.run(["git", "tag", "v0.1.0"], cwd=dep, check=True)
+
+        # Create physical `SIDRA_HOME` directory with uppercase spelling and pass
+        # lowercase spelling in `SIDRA_HOME` when the filesystem is case-insensitive.
+        upper_home = self.root / "MK_SUB_HOME"
+        upper_home.mkdir()
+        lower_home = self.root / "mk_sub_home"
+        home_to_use = lower_home if lower_home.exists() else upper_home
+
+        (self.src / "lib").mkdir()
+        sub = self.src / "lib" / "state.sdr"
+        sub.write_text("pub def localVal(): Int = 35\n")
+        self.manifest.write_text(
+            'name = "app"\nversion = "0.1.0"\nentry = "src/main.sdr"\n'
+            f'[deps]\nextdep = {{ git = "{dep.as_uri()}", version = "0.1.0" }}\n'
+        )
+        self.main.write_text(
+            "use lib.state.localVal\n"
+            "use extdep.api.readVal\n"
+            "def main(): Int = localVal() + readVal()\n"
+        )
+        runtime = str(Path(os.environ.get("SIDRA_RUNTIME", "build/libsidra_runtime.a")).resolve())
+        out_bin = self.app / ("out.exe" if os.name == "nt" else "out")
+        env = dict(os.environ, SIDRA_HOME=str(home_to_use),
+                   SIDRA_CACHE_DIR=str(self.root / "cache_alias"),
+                   SIDRA_CACHE_STATS="1", SIDRA_JOBS="1")
+
+        def run_cmd(*args, status=0):
+            r = subprocess.run([SIDRA, *args], cwd=self.app, env=env,
+                               capture_output=True, encoding="utf-8", timeout=35)
+            self.assertEqual(r.returncode, status, r.stdout + r.stderr)
+            return r
+
+        run_cmd("check")
+        self.main.write_text(
+            "use lib.state.localVal\n"
+            "use extdep.api.readVal\n"
+            "def main(): Int = localVal() + readVal() + 0\n"
+        )
+        r_sdri = run_cmd("check")
+        self.assertIn("check=sdri_hit", r_sdri.stderr)
+        r_hit = run_cmd("check")
+        self.assertIn("check=hit", r_hit.stderr)
+
+        # Native dev build under aliased SIDRA_HOME hits `project_hit=1`, yet renaming
+        # `lib/state.sdr` inside `srcRoot` still invalidates cleanly.
+        run_cmd("build", "--dev", "--runtime", runtime, "-o", str(out_bin))
+        r_proj = run_cmd("build", "--dev", "--runtime", runtime, "-o", str(out_bin))
+        self.assertIn("project_hit=1", r_proj.stderr)
+        renamed = self.src / "lib" / "State.sdr"
+        sub.rename(renamed)
+        try:
+            run_cmd("build", "--dev", "--runtime", runtime, "-o", str(out_bin), status=1)
+        finally:
+            renamed.rename(sub)
+        run_cmd("build", "--dev", "--runtime", runtime, "-o", str(out_bin))
+
 
 if __name__ == "__main__":
     SIDRA = str(Path(sys.argv.pop(1)).resolve())
