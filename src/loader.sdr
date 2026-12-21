@@ -20,7 +20,7 @@ use std.conc.{Task, spawn, chanUnbounded, chanSend, chanRecv, chanClose, waitAll
 use sys.env.{getEnv, hostOs}
 use sys.io.eprintLn
 use sys.gc.{pin, unpin}
-use sys.fs.{fileExists, readFile}
+use sys.fs.{fileExists, readFile, readDir}
 use host_ffi.{hostRealpath, resolveWorkerMaxJobs}
 use std.str.isUpperByte
 use ast.{
@@ -102,6 +102,14 @@ def defaultRootPkg(srcRoots: List String): PkgSpec = PkgSpec {
     deps: Nil,
 }
 
+def stdlibPkg(): PkgSpec = PkgSpec {
+    entryLibraryId: "",
+    pkgId: "__stdlib",
+    pkgName: "",
+    srcRoots: Nil,
+    deps: Nil,
+}
+
 // ============================================================================
 // Optional In-Memory Source Overlays (used by `sidra lsp` for unsaved buffers)
 // ============================================================================
@@ -113,6 +121,7 @@ def gLoaderLastSnapMeta: Cell (Option LoaderSnapMeta) = cell None
 def gLoaderFilePkgOwners: Cell (Map Int String) = cell mapNew()
 def gLoaderNegativeProbes: Cell (List String) = cell Nil
 def gLoaderNegativeProbeSeen: Cell (Map String Bool) = cell mapNew()
+def gLoaderDirEntriesCache: Cell (Map String (Option (Map String Bool))) = cell mapNew()
 
 pub def loaderLastPublicExports(): Map String NameInfo = @gLoaderLastExports
 
@@ -131,7 +140,8 @@ def resetLoaderProbeState(): Void = {
     gLoaderLastSnapMeta <- None;
     gLoaderFilePkgOwners <- mapNew();
     gLoaderNegativeProbes <- Nil;
-    gLoaderNegativeProbeSeen <- mapNew()
+    gLoaderNegativeProbeSeen <- mapNew();
+    gLoaderDirEntriesCache <- mapNew()
 }
 
 def recordLoaderNegativeProbe(path: String): Void =
@@ -252,13 +262,88 @@ def extractModuleItems(
     (listRev(@defsRev), listRev(@impsRev), @subs)
 }
 
+def dirContainsExactEntry(dir: String, entry: String, useCache: Bool): Bool = {
+    let entriesOpt: Option (Map String Bool) =
+        if (useCache) {
+            match mapGet(@gLoaderDirEntriesCache, dir) {
+                Some(cached) -> cached,
+                None -> {
+                    let loaded: Option (Map String Bool) = match readDir(dir) {
+                        Ok(names) -> {
+                            let s: Map String Bool = mapNew();
+                            forEach(names, nm -> mapInsert(s, nm, true));
+                            Some(s)
+                        },
+                        Err(_) -> None,
+                    };
+                    mapInsert(@gLoaderDirEntriesCache, dir, loaded);
+                    loaded
+                },
+            }
+        } else {
+            match readDir(dir) {
+                Ok(names) -> {
+                    let s: Map String Bool = mapNew();
+                    forEach(names, nm -> mapInsert(s, nm, true));
+                    Some(s)
+                },
+                Err(_) -> None,
+            }
+        };
+    match entriesOpt {
+        Some(s) -> mapContains(s, entry),
+        None -> true,
+    }
+}
+
+def exactCaseSegsExistRec(curDir: String, segs: List String): Bool = match segs {
+    Nil -> false,
+    Cons(last, Nil) -> dirContainsExactEntry(curDir, last + ".sdr", true),
+    Cons(seg, rest) ->
+        if (!dirContainsExactEntry(curDir, seg, true)) false
+        else exactCaseSegsExistRec(pathJoin(curDir, seg), rest),
+}
+
+def exactCaseSegsExist(srcRoot: String, segs: List String): Bool =
+    if (hostOs() != "macos" && hostOs() != "windows") true
+    else exactCaseSegsExistRec(srcRoot, segs)
+
+pub def exactCaseFileExists(path: String): Bool =
+    if (!fileExists(path)) false
+    else if (hostOs() != "macos" && hostOs() != "windows") true
+    else {
+        let cur = cell path;
+        let ok = cell true;
+        let running = cell true;
+        while (@ok && @running) {
+            let c = @cur;
+            let parent = pathDirname(c);
+            let base = pathBasename(c);
+            if (parent == c || strLen(base) == 0 || base == "." || base == "..") {
+                running <- false
+            } else if (!dirContainsExactEntry(parent, base, false)) {
+                ok <- false
+            } else {
+                cur <- parent
+            }
+        };
+        @ok
+    }
+
+pub def overlayExactFileExists(path: String): Bool =
+    if (!@gLoaderHasOverlays) exactCaseFileExists(path)
+    else mapContains(@gLoaderOverlays, loaderCanonicalPath(path)) || exactCaseFileExists(path)
+
 def resolveModFilePathInDir(srcRoot: String, segs: List String): Option String = match segs {
     Nil -> None,
     _ -> {
         let p = foldl(segs, srcRoot, pathJoin);
         let directFile = p + ".sdr";
-        if (overlayFileExists(directFile)) Some(directFile)
-        else {
+        if (@gLoaderHasOverlays && mapContains(@gLoaderOverlays, loaderCanonicalPath(directFile))) {
+            Some(directFile)
+        } else if (fileExists(directFile) && exactCaseSegsExist(srcRoot, segs)) {
+            Some(directFile)
+        } else {
             recordLoaderNegativeProbe(directFile);
             None
         }
@@ -687,10 +772,15 @@ def isResolvedAutoConcept(conceptOwners: Map String String, qcn: String): Bool =
         None -> false,
     }
 
-def collectExprChainsInForm(f: Form, bound: List String, out: Cell (List (List String))): Void = match f.node {
+def collectExprChainsInForm(
+    f: Form,
+    bound: List String,
+    modShadowed: Map String Bool,
+    out: Cell (List (List String))
+): Void = match f.node {
     ExField(base, fname) -> match flattenFieldChainPlain(base) {
         Some((root, segs0)) -> {
-            if (!listContainsStr(bound, root)) {
+            if (!listContainsStr(bound, root) && !mapContains(modShadowed, root)) {
                 let modPrefix = listInit(Cons(root, listAppend(segs0, [fname])));
                 match modPrefix {
                     Nil -> (),
@@ -698,32 +788,57 @@ def collectExprChainsInForm(f: Form, bound: List String, out: Cell (List (List S
                 }
             }
         },
-        None -> collectExprChainsInForm(base, bound, out),
+        None -> collectExprChainsInForm(base, bound, modShadowed, out),
     },
     ExContract(fc, body) -> {
-        forEach(fc.fcRequires, entry -> { let (_, e) = entry; collectExprChainsInForm(e, bound, out) });
-        forEach(fc.fcDecreases, entry -> { let (_, e) = entry; collectExprChainsInForm(e, bound, out) });
+        forEach(fc.fcRequires, entry -> { let (_, e) = entry; collectExprChainsInForm(e, bound, modShadowed, out) });
+        forEach(fc.fcDecreases, entry -> { let (_, e) = entry; collectExprChainsInForm(e, bound, modShadowed, out) });
         forEach(fc.fcEnsures, (ec: EnsuresClause) -> {
             let eb = match ec.ecBind { Some(bn) -> Cons(bn, bound), None -> bound };
-            collectExprChainsInForm(ec.ecExpr, eb, out)
+            collectExprChainsInForm(ec.ecExpr, eb, modShadowed, out)
         });
-        collectExprChainsInForm(body, bound, out)
+        collectExprChainsInForm(body, bound, modShadowed, out)
     },
     ExAbs(ps, _, _, body) ->
-        collectExprChainsInForm(body, foldl(ps, bound, (acc, vd: VarDecl) -> Cons(vd.vname, acc)), out),
+        collectExprChainsInForm(body, foldl(ps, bound, (acc, vd: VarDecl) -> Cons(vd.vname, acc)), modShadowed, out),
     ExLet(vd, val, body) -> {
-        collectExprChainsInForm(val, bound, out);
-        collectExprChainsInForm(body, Cons(vd.vname, bound), out)
+        collectExprChainsInForm(val, bound, modShadowed, out);
+        collectExprChainsInForm(body, Cons(vd.vname, bound), modShadowed, out)
+    },
+    ExLetElse(pat, val, elseBody, body) -> {
+        collectExprChainsInForm(val, bound, modShadowed, out);
+        collectExprChainsInForm(elseBody, bound, modShadowed, out);
+        collectExprChainsInForm(body, patBoundNames(pat, bound), modShadowed, out)
+    },
+    ExFor(pat, iter, body, stopOpt) -> {
+        collectExprChainsInForm(iter, bound, modShadowed, out);
+        forEach(stopOpt, sc -> collectExprChainsInForm(sc, bound, modShadowed, out));
+        collectExprChainsInForm(body, patBoundNames(pat, bound), modShadowed, out)
     },
     ExMatch(scrut, arms) -> {
-        collectExprChainsInForm(scrut, bound, out);
+        collectExprChainsInForm(scrut, bound, modShadowed, out);
         forEach(arms, (a: MatchArm) -> {
             let ab = patBoundNames(a.pat, bound);
-            forEach(a.guard, g -> collectExprChainsInForm(g, ab, out));
-            collectExprChainsInForm(a.body, ab, out)
+            forEach(a.guard, g -> collectExprChainsInForm(g, ab, modShadowed, out));
+            collectExprChainsInForm(a.body, ab, modShadowed, out)
         })
     },
-    _ -> eachChild(f, c -> collectExprChainsInForm(c, bound, out)),
+    ExHandle(body, arms, earms) -> {
+        collectExprChainsInForm(body, bound, modShadowed, out);
+        forEach(arms, (a: MatchArm) -> {
+            let ab = patBoundNames(a.pat, bound);
+            forEach(a.guard, g -> collectExprChainsInForm(g, ab, modShadowed, out));
+            collectExprChainsInForm(a.body, ab, modShadowed, out)
+        });
+        forEach(earms, (ea: EffectArm) -> {
+            let argBound = foldl(ea.eaArgPats, bound, (acc, p) -> patBoundNames(p, acc));
+            let kName = match ea.eaContVar { Some(cv) -> cv, None -> "resume" };
+            let eb = Cons(kName, argBound);
+            forEach(ea.eaGuard, g -> collectExprChainsInForm(g, eb, modShadowed, out));
+            collectExprChainsInForm(ea.eaBody, eb, modShadowed, out)
+        })
+    },
+    _ -> eachChild(f, c -> collectExprChainsInForm(c, bound, modShadowed, out)),
 }
 
 def flattenFieldChainPlain(f: Form): Option (String, List String) = match f.node {
@@ -750,19 +865,39 @@ def collectCandidateModPathsFromMod(m: LoadedMod): List (List String) = {
         },
     };
 
+    let modShadowed: Map String Bool = mapNew();
     forEach(m.imports, entry -> {
         let (_, u) = entry;
         match u {
-            UseMulti(p, _, _) -> pushCand(p),
+            UseMulti(p, specs, _) -> {
+                pushCand(p);
+                forEach(specs, (sp: UseSpec) -> mapInsert(modShadowed, useSpecLocalName(sp), true))
+            },
             UseGlob(p, _, _) -> pushCand(p),
             UseSingle(p, _) -> {
-                if (listLen(p) >= 2) pushCand(listInit(p));
+                if (listLen(p) >= 2) {
+                    pushCand(listInit(p));
+                    mapInsert(modShadowed, listLastOr(p, ""), true)
+                };
                 pushCand(p)
             },
-            UseAlias(p, _, _) -> {
+            UseAlias(p, alias, _) -> {
                 if (listLen(p) >= 2) pushCand(listInit(p));
-                pushCand(p)
+                pushCand(p);
+                mapInsert(modShadowed, alias, true)
             },
+        }
+    });
+
+    forEach(m.defs, entry -> {
+        let (_, d) = entry;
+        match d.item {
+            ItForm(_) -> mapInsert(modShadowed, d.ident, true),
+            ItExtern(_, _, _, _) -> mapInsert(modShadowed, d.ident, true),
+            ItEffect(_, _) -> mapInsert(modShadowed, d.ident, true),
+            ItAlg(_, variants) -> forEach(variants, (v: VariantDef) -> mapInsert(modShadowed, v.vname, true)),
+            ItConcept(_, _, _, _, ms) -> forEach(ms, (md: MethodDecl) -> mapInsert(modShadowed, md.mname, true)),
+            _ -> (),
         }
     });
 
@@ -770,12 +905,12 @@ def collectCandidateModPathsFromMod(m: LoadedMod): List (List String) = {
     forEach(m.defs, entry -> {
         let (_, d) = entry;
         match d.item {
-            ItForm(f) -> collectExprChainsInForm(f, Nil, exprChains),
+            ItForm(f) -> collectExprChainsInForm(f, Nil, modShadowed, exprChains),
             ItConcept(_, _, _, _, ms) -> forEach(ms, (md: MethodDecl) ->
-                forEach(md.mdefault, body -> collectExprChainsInForm(body, Nil, exprChains))
+                forEach(md.mdefault, body -> collectExprChainsInForm(body, Nil, modShadowed, exprChains))
             ),
             ItInstance(_, _, _, _, ms) ->
-                forEach(ms, (mi: MethodImpl) -> collectExprChainsInForm(mi.implBody, Nil, exprChains)),
+                forEach(ms, (mi: MethodImpl) -> collectExprChainsInForm(mi.implBody, Nil, modShadowed, exprChains)),
             _ -> (),
         }
     });
@@ -840,6 +975,8 @@ def resolveDemandImportForPkg(
                 Some(_) -> Some(LoadBuiltin(joined)),
                 None -> None,
             }
+        } else if (curPkg.pkgId == "__stdlib") {
+            None
         } else {
             match assocLookup(curPkg.deps, s0) {
                 Some(targetPkgId) -> match mapGet(pkgMap, targetPkgId) {
@@ -1281,6 +1418,11 @@ def translateModSegsForPkg(
     Nil -> if (mapContains(cache, curModKey)) Some(curModKey) else None,
     Cons(s0, rest) -> {
         let joined = strJoin(segs, ".");
+        if (curPkg.pkgId == "__stdlib") {
+            if (s0 == "std" || s0 == "sys") {
+                if (mapContains(cache, joined)) Some(joined) else None
+            } else None
+        } else {
         let child = if (curModKey == "") None else localModuleKey(curPkg, joinKeyPrefix(curModKey, joined), cache);
         if (match child { Some(_) -> true, None -> false }) {
             child
@@ -1311,6 +1453,7 @@ def translateModSegsForPkg(
                     }
                 },
             }
+        }
         }
     },
 }
@@ -2763,7 +2906,7 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
                             forEach(listRev(@gOwnCRev), ((k, v)) -> mapInsert(gCtorMap, k, v));
                             let gErrs: Cell (List String) = cell Nil;
                             let gCtx = ModRewriteCtx {
-                                curPkg: fallbackRoot,
+                                curPkg: stdlibPkg(),
                                 curPrefix: "std.generic",
                                 valMap: gValMap,
                                 tyMap: gTyMap,
@@ -3213,6 +3356,7 @@ pub def qualifyDirtyModuleWithSdriEx(
 def buildPkgMap(rootPkg: PkgSpec, extPkgs: List PkgSpec): Map String PkgSpec = {
     let mp: Map String PkgSpec = mapNew();
     mapInsert(mp, "", rootPkg);
+    mapInsert(mp, "__stdlib", stdlibPkg());
     forEach(extPkgs, (p: PkgSpec) -> mapInsert(mp, p.pkgId, p));
     mp
 }

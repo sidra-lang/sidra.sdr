@@ -427,6 +427,144 @@ class Project(unittest.TestCase):
                 self.cli(*args, status=1)
                 self.assertEqual((self.manifest.read_bytes(), self.lock.read_bytes()), before)
 
+    def test_stdlib_hermetic_vs_user_state_module(self):
+        # Builtin std.* modules (e.g. std.eff via std.codec) must never resolve
+        # expression chains like `State.get()` against user srcRoots, [deps], or -L.
+        wire = self.root / "wire"
+        (wire / "src").mkdir(parents=True)
+        (wire / "sidra.toml").write_text('name = "wire"\nversion = "0.1.0"\nsrc_dir = "src"\n')
+        (wire / "src" / "node_protocol.sdr").write_text(
+            "use std.codec.{Value, VStr}\n"
+            "pub def show(v: Value): String = match v { VStr(s) -> s, _ -> \"\" }\n"
+        )
+        self.cli("add", "wire", "--path", "../wire")
+
+        # Exercise both lowercase `state.sdr` (case-collision on macOS/Windows APFS/NTFS)
+        # and exact-case `State.sdr` (on case-sensitive Linux filesystems).
+        for mod_name in ("state", "State"):
+            # On case-insensitive FS, removing the prior file keeps the directory clean.
+            for old in ("state.sdr", "State.sdr"):
+                p = self.src / old
+                if p.exists():
+                    p.unlink()
+            with self.subTest(mod_name=mod_name):
+                (self.src / f"{mod_name}.sdr").write_text(
+                    "use wire.node_protocol.show\n"
+                    "use std.codec.VStr\n"
+                    "pub def render(): String = show(VStr(\"ok\"))\n"
+                )
+                self.main.write_text(
+                    f"use {mod_name}.render\n"
+                    "def main(): String = render()\n"
+                )
+                for jobs in ("1", "4"):
+                    env = dict(os.environ, SIDRA_HOME=str(self.root / "home"),
+                               SIDRA_CACHE_DIR=str(self.root / "cache"),
+                               SIDRA_JOBS=jobs)
+                    res = subprocess.run([SIDRA, "check", "--no-cache"], cwd=self.app, env=env,
+                                         capture_output=True, encoding="utf-8", timeout=30)
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.cli("check")
+                warm = self.cli("check")
+                self.assertIn("check=hit", warm.stderr)
+                # Touch entry body to confirm .sdri incremental cache also hits cleanly.
+                self.main.write_text(
+                    f"use {mod_name}.render\n"
+                    "def main(): String = render() + \"!\"\n"
+                )
+                inc = self.cli("check")
+                self.assertIn("check=sdri_hit", inc.stderr)
+
+        # Builtin stdlib must also never resolve against root `[deps]` or `--src-root`
+        # even if a dependency or search root exposes a `State.sdr` file.
+        broken_dep = self.root / "broken_state"
+        (broken_dep / "src").mkdir(parents=True)
+        (broken_dep / "sidra.toml").write_text('name = "State"\nversion = "0.1.0"\nsrc_dir = "src"\n')
+        (broken_dep / "src" / "State.sdr").write_text("syntax error {{{{\n")
+        self.cli("add", "State", "--path", "../broken_state")
+        self.main.write_text(
+            "use std.codec.{Value, VStr}\n"
+            "def main(): String = match VStr(\"ok\") { VStr(s) -> s, _ -> \"\" }\n"
+        )
+        self.cli("check", "--no-cache")
+        self.cli("check", "--no-cache", "--no-project", "--src-root", str(broken_dep / "src"), "src/main.sdr")
+
+    def test_expr_chain_shadowing_no_false_cycle(self):
+        # Local bindings (ExFor, ExLetElse, ExHandle), module-level defs/effects,
+        # and explicit imports must not create phantom module dependencies on `src/state.sdr`.
+        (self.src / "helper.sdr").write_text(
+            "use std.eff.{State, runState}\n"
+            "pub data Rec { id: Int }\n"
+            "pub effect MyEff { def ping(r: Rec): Int }\n"
+            "def state: Rec = Rec { id: 1 }\n"
+            "pub def compute(): Int = {\n"
+            "    let a = state.id;\n"
+            "    let total = cell a;\n"
+            "    for state in [Rec { id: 2 }, Rec { id: 3 }] {\n"
+            "        total <- @total + state.id\n"
+            "    };\n"
+            "    let Some(state) = Some(Rec { id: 4 }) else { panic(\"none\") };\n"
+            "    total <- @total + state.id;\n"
+            "    let b = match MyEff.ping(Rec { id: 5 }) {\n"
+            "        x -> x,\n"
+            "        effect MyEff.ping(state) -> resume(state.id),\n"
+            "    };\n"
+            "    let (c, _) = runState(6, () -> State.get());\n"
+            "    @total + b + c\n"
+            "}\n"
+        )
+        (self.src / "state.sdr").write_text(
+            "use helper.compute\n"
+            "pub def value(): Int = compute()\n"
+        )
+        self.main.write_text(
+            "use state.value\n"
+            "def main(): Int = value()\n"
+        )
+        self.cli("check", "--no-cache")
+        self.cli("check")
+        self.assertIn("check=hit", self.cli("check").stderr)
+        self.main.write_text(
+            "use state.value\n"
+            "def main(): Int = value() + 1\n"
+        )
+        self.assertIn("check=sdri_hit", self.cli("check").stderr)
+
+    def test_case_exact_module_resolution_and_glob_effect(self):
+        # Glob-imported `effect State` calling `State.get()` must not case-insensitively
+        # resolve `src/state.sdr` as a ghost module `State` on macOS/Windows.
+        (self.src / "eff_def.sdr").write_text(
+            "pub effect State { def get(): Int }\n"
+        )
+        (self.src / "helper.sdr").write_text(
+            "use eff_def.*\n"
+            "pub def readState(): Int / State = State.get()\n"
+        )
+        (self.src / "state.sdr").write_text(
+            "use helper.readState\n"
+            "use eff_def.State\n"
+            "pub def callRead(): Int / State = readState()\n"
+        )
+        self.main.write_text(
+            "use state.callRead\n"
+            "use eff_def.State\n"
+            "def main(): Int = match callRead() {\n"
+            "    x -> x,\n"
+            "    effect State.get() -> resume(42),\n"
+            "}\n"
+        )
+        self.cli("check", "--no-cache")
+        self.cli("check")
+        warm = self.cli("check")
+        self.assertIn("check=hit", warm.stderr)
+        # Wrong-cased explicit import must fail with module not found on all platforms.
+        self.main.write_text(
+            "use State.callRead\n"
+            "def main(): Int = 0\n"
+        )
+        err = self.cli("check", "--no-cache", status=1).stderr
+        self.assertIn("item 'callRead' not found in module 'State'", err)
+
 
 if __name__ == "__main__":
     SIDRA = str(Path(sys.argv.pop(1)).resolve())
