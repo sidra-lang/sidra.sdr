@@ -643,4 +643,136 @@ assert_eq "oi827b_j4" "Ok(22)|Ok([3, 5, 7])|Err(neg)" "$out_j4"
 echo "PASS [oi827b_warm_sdrmeta_cache_j1_j4]"
 PASS=$((PASS + 1))
 
+# ============================================================================
+# 9. R1 Review Regressions (P1-1 Rule 1 priority in HOF/local lambdas under / Fail,
+#    P1-2 pure/named/nested/custom Reify.reify specialization, P1-3 parenthesized &
+#    call-arg reify inside match scrutinees, and P2 multi-effect reify ambiguity)
+# ============================================================================
+cat > "$TMP_DIR/t08_r1_rule1_priority.sdr" << 'EOF'
+use std.eff.{Fail, runFail}
+use std.show.show
+
+def done(x: Int): Result Int String = Ok(x + 1)
+def runHof(f: () -> a / e): a / e = f()
+
+def recoverHint(x: Result Int String): Int / Fail String = {
+    let r = runHof(() -> { let y = x?; Ok(y + 1) });
+    match r { Ok(n) -> n, Err(_) -> 17 }
+}
+
+def recoverNoHint(x: Result Int String): Int / Fail String = {
+    let r = runHof(() -> { let y = x?; done(y) });
+    match r { Ok(n) -> n, Err(_) -> 17 }
+}
+
+def recoverIdent(x: Result Int String): Int / Fail String = {
+    let r = runHof(() -> { let y = x?; let z = done(y); z });
+    match r { Ok(n) -> n, Err(_) -> 17 }
+}
+
+def recoverLocal(x: Result Int String): Int / Fail String = {
+    let f = () -> { let y = x?; done(y) };
+    let r = f();
+    match r { Ok(n) -> n, Err(_) -> 17 }
+}
+
+def recoverLocalRes(x: Result Int String): Result Int String / Fail String = {
+    let f = () -> { let y = x?; done(y) };
+    f()
+}
+
+def main(): Void = {
+    let a = runFail(() -> recoverHint(Err("bad")));
+    let b = runFail(() -> recoverHint(Ok(9)));
+    let c = runFail(() -> recoverNoHint(Err("bad")));
+    let d = runFail(() -> recoverIdent(Err("bad")));
+    let e = runFail(() -> recoverLocal(Err("bad")));
+    let f = runFail(() -> recoverLocalRes(Err("bad")));
+    printLn(show(a) + "|" + show(b) + "|" + show(c) + "|" + show(d) + "|" + show(e) + "|" + show(f))
+}
+EOF
+run_all_modes "t08_r1_rule1_priority" "$TMP_DIR/t08_r1_rule1_priority.sdr" "Ok(17)|Ok(10)|Ok(17)|Ok(17)|Ok(17)|Ok(Err(bad))"
+
+cat > "$TMP_DIR/t09_r1_pure_and_nested_reify.sdr" << 'EOF'
+use std.show.show
+use std.str.intToStr
+
+effect Ping { def ping(): Int }
+effect BoxAbort { def fail(): Never }
+data BoxVal a { BoxOk(a), BoxEmpty }
+
+instance Reflect (BoxVal a) a BoxAbort {
+    def reflect(b) = match b { BoxOk(v) -> v, BoxEmpty -> BoxAbort.fail() }
+}
+instance Reify (BoxVal a) a BoxAbort {
+    def reify(body) = match body() { v -> BoxOk(v), effect BoxAbort.fail() -> BoxEmpty }
+}
+
+def answer(): Int = 42
+
+def nestedOpt(x: Option Int): Option (Option Int) =
+    reify { let y = x?; Some(y + 1) }
+
+def nestedRes(x: Result Int String): Result (Result Int String) String =
+    reify { let y = x?; Ok(y + 1) }
+
+def idOpt(x: Option Int): Option Int = x
+
+def matchParenAndArg(x: Option Int): Int = {
+    let a = match (reify { x? + 1 }) { Some(n) -> n, None -> 0 };
+    let b = match idOpt(reify { x? + 2 }) { Some(n) -> n, None -> 0 };
+    a * 10 + b
+}
+
+def main(): Void = {
+    let l: List Int = reify { 42 };
+    let rFn: Result Int String = reify(answer);
+    let localAns = () -> 42;
+    let rLoc: Result Int String = reify(localAns);
+    let rH: Result Int String = reify { match Ping.ping() + 2 { effect Ping.ping() -> resume(40) } };
+    let bPure: BoxVal Int = reify { 42 };
+    let bStr = match bPure { BoxOk(v) -> intToStr(v), BoxEmpty -> "empty" };
+    let no1 = nestedOpt(Some(3));
+    let no2 = nestedOpt(None);
+    let nr1 = nestedRes(Ok(3));
+    let nr2 = nestedRes(Err("x"));
+    let mp = matchParenAndArg(Some(4));
+    let mp0 = matchParenAndArg(None);
+    printLn(
+        show(l) + "|" + show(rFn) + "|" + show(rLoc) + "|" + show(rH) + "|" + bStr
+        + "|" + show(no1) + "|" + show(no2) + "|" + show(nr1) + "|" + show(nr2)
+        + "|" + intToStr(mp) + "|" + intToStr(mp0)
+    )
+}
+EOF
+run_all_modes "t09_r1_pure_and_nested_reify" "$TMP_DIR/t09_r1_pure_and_nested_reify.sdr" "[42]|Ok(42)|Ok(42)|Ok(42)|42|Some(Some(4))|Some(None)|Ok(Ok(4))|Ok(Err(x))|56|0"
+
+cat > "$TMP_DIR/n07_r1_multi_effect_reify_ambig.sdr" << 'EOF'
+use std.eff.{State, Fail, runState, runFail}
+
+data Pack a { Packed(a), Bad(String) }
+
+instance Reflect (Pack a) a {Fail String, State Int} {
+    def reflect(p) = match p {
+        Packed(v) -> { State.put(State.get() + 1); v },
+        Bad(e) -> Fail.fail(e),
+    }
+}
+
+instance Reify (Pack a) a {State Int, Fail String} {
+    def reify(body) = match runFail(() -> runState(0, body)) {
+        Ok((v, _)) -> Packed(v),
+        Err(e) -> Bad(e),
+    }
+}
+
+def calc(p: Pack Int) = reify {
+    let x = p?;
+    x + State.get()
+}
+
+def main(): Void = ()
+EOF
+expect_check_fail "n07_r1_multi_effect_reify_ambig" "$TMP_DIR/n07_r1_multi_effect_reify_ambig.sdr" "error\[type\].*ambiguous target container type for 'reify'"
+
 echo "All $PASS monad reflection tests passed!"

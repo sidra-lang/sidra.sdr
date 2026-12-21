@@ -19,7 +19,7 @@ use sys.time.monotonicNanos
 use sys.gc.{pin, unpin}
 use ast.{
     Span, unionSpan, VisPublic,
-    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, tyEffEmpty, isEffEmptyType,
+    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, tyEffEmpty, mkEffCons, isEffEmptyType,
     isModeVarName, isEffVarName, freshSlotIsMode, freshSlotName, parseFreshTyVarSlot, parseCArrayLen,
     isOpaqueCapName, mkOpaqueCapType,
     materializeFreshVarsInType, materializeFreshVarsInConstraints,
@@ -1376,28 +1376,6 @@ def formTailSuggestsOption(f: Form): Bool = match f.node {
     _ -> false,
 }
 
-def formTailSuggestsResult(f: Form): Bool = match f.node {
-    ExApply(c, _) -> match c.node {
-        ExVar(v) -> v == "Ok" || v == "std.result.Ok" || v == "Err" || v == "std.result.Err",
-        _ -> false,
-    },
-    ExBlock(es) -> match listRev(es) {
-        Cons(last, _) -> formTailSuggestsResult(last),
-        Nil -> false,
-    },
-    ExLet(_, _, b) -> formTailSuggestsResult(b),
-    ExLetElse(_, _, _, b) -> formTailSuggestsResult(b),
-    ExDefer(_, b) -> formTailSuggestsResult(b),
-    ExBoundary(_, _, _, b) -> formTailSuggestsResult(b),
-    ExContract(_, b) -> formTailSuggestsResult(b),
-    ExIf(_, t, e) -> formTailSuggestsResult(t) || formTailSuggestsResult(e),
-    ExMatch(_, arms) -> any(arms, (a: MatchArm) -> formTailSuggestsResult(a.body)),
-    ExHandle(_, valArms, effArms) ->
-        any(valArms, (a: MatchArm) -> formTailSuggestsResult(a.body))
-        || any(effArms, (ea: EffectArm) -> formTailSuggestsResult(ea.eaBody)),
-    _ -> false,
-}
-
 def findEffAtomInRowRec(subst: TySubst, ty0: Type, targetEffId: String): Option (List Type) = {
     let ty = zonkType(subst, ty0);
     match ty {
@@ -1454,7 +1432,7 @@ def collectRowAtomsBestEffort(subst: TySubst, ty0: Type, out: Map String (List T
             let (head, args) = unrollTyComp(ty, Nil);
             match head {
                 TyCon(nm) if (nm != "" && nm != "$EffEmpty" && !strStartsWith(nm, "$effvar:")) -> {
-                    if (!mapContains(out, nm)) mapInsert(out, nm, args);
+                    if (!mapContains(out, nm)) mapInsert(out, nm, zonkTypeList(subst, args));
                     None
                 },
                 _ -> None,
@@ -1511,9 +1489,18 @@ def collectBodyConcreteEffAtoms(
                         let (en, ts) = entry;
                         let isSub = mapContains(dstAtoms, en)
                             || any(minus, me -> { let (mn, _) = me; mn == en });
-                        if (!isSub && !mapContains(found, en)) {
-                            mapInsert(found, en, ts);
-                            changed <- true
+                        if (!isSub) {
+                            match mapGet(found, en) {
+                                None -> {
+                                    mapInsert(found, en, ts);
+                                    changed <- true
+                                },
+                                Some(prevTs) if (any(prevTs, isTypeVarOrFresh) && !any(ts, isTypeVarOrFresh)) -> {
+                                    mapInsert(found, en, ts);
+                                    changed <- true
+                                },
+                                _ -> (),
+                            }
                         }
                     })
                 },
@@ -1694,6 +1681,54 @@ def emitTryReflectGeneric(
     let reflFnTy = TyArr(TyCon("$PureCap"), zEff, [zInner], zA);
     let reflCall = ExApply(mkTrySynthForm(sp, reflFnTy, ExVar("std.eff.reflect")), [infInner]);
     Ok(Form { pos: sp, ty: ScmMono(zA), annot: fAnnot, node: reflCall })
+}
+
+def resolveDeferredTriesInScope(
+    ctx: InferCtx,
+    resolvedBodyRet: Type,
+    absTryUsed: Cell Bool,
+    f: Form
+): Result Form String = match f.node {
+    ExAbs(_, _, _, _) -> Ok(f),
+    ExTry(rawInner) -> {
+        let rwInner = resolveDeferredTriesInScope(ctx, resolvedBodyRet, absTryUsed, rawInner)?;
+        let innerTy = expandType(ctx, zonkType(ctx.subst, schemeBody(rwInner.ty)), rwInner.pos)?;
+        match innerTy {
+            TyComp(TyComp(TyCon("std.result.Result"), okTy), errTy) -> match resolvedBodyRet {
+                TyComp(TyComp(TyCon("std.result.Result"), _), retErrTy) -> {
+                    absTryUsed <- true;
+                    ctx.wanted <- Cons(mkWantedWithCaps("$builtin.TryFrom", [errTy, retErrTy], f.pos, currentEnclosingCaps(ctx)), @ctx.wanted);
+                    Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExTry(rwInner) })
+                },
+                _ -> {
+                    let dstFailErr = match lookupEnclosingFailErrTy(ctx) { Some(e2) -> e2, None -> errTy };
+                    emitTryReflectFailFrom(ctx, rwInner, innerTy, okTy, errTy, dstFailErr, f.pos, f.annot, None)
+                },
+            },
+            TyComp(TyCon("std.option.Option"), okTy) -> match resolvedBodyRet {
+                TyComp(TyCon("std.option.Option"), _) -> {
+                    absTryUsed <- true;
+                    Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExTry(rwInner) })
+                },
+                _ -> emitTryReflectMissing(ctx, rwInner, innerTy, okTy, f.pos, f.annot, None),
+            },
+            _ -> Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExTry(rwInner) }),
+        }
+    },
+    _ -> {
+        let errCell: Cell (Option String) = cell None;
+        let mapped = mapChildren(f, c -> match @errCell {
+            Some(_) -> c,
+            None -> match resolveDeferredTriesInScope(ctx, resolvedBodyRet, absTryUsed, c) {
+                Ok(nc) -> nc,
+                Err(e) -> { errCell <- Some(e); c },
+            },
+        });
+        match @errCell {
+            Some(e) -> Err(e),
+            None -> Ok(mapped),
+        }
+    },
 }
 
 def materializeDiagNumLits(subst: TySubst, ty0: Type): Type = {
@@ -2242,13 +2277,10 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
             };
             let absTryUsed = cell false;
             let absHintOpt = match bodyExpOpt {
-                Some(_) -> false,
-                None -> formTailSuggestsOption(body),
+                Some(et) if (!isTypeVarOrFresh(et)) -> false,
+                _ -> formTailSuggestsOption(body),
             };
-            let absHintRes = match bodyExpOpt {
-                Some(_) -> false,
-                None -> formTailSuggestsResult(body),
-            };
+            let absDeferredTry = cell false;
             let savedEffRow = @ctx.curEffRow;
             let savedEncEffs = @ctx.enclosingEffRows;
             let savedAllowOnlyParam = @ctx.curEffAllowOnlyParamVars;
@@ -2301,10 +2333,20 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
             ctx.lamDepth <- savedLamDepth + 1;
             ctx.inLoop <- false;
             ctx.inDefer <- false;
-            ctx.tryTarget <- TtScope(absTryTarget, absTryUsed, absHintOpt, absHintRes);
+            ctx.tryTarget <- TtScope(absTryTarget, absTryUsed, absHintOpt, absDeferredTry);
             ctx.curEffRow <- bodyEff;
             ctx.enclosingEffRows <- Cons(savedEffRow, savedEncEffs);
-            let bodyRes = inferFormExpected(ctx, innerEnv, body, bodyExpOpt);
+            let bodyRes0 = inferFormExpected(ctx, innerEnv, body, bodyExpOpt);
+            let bodyRes = match bodyRes0 {
+                Err(e) -> Err(e),
+                Ok(ib) ->
+                    if (@absDeferredTry) {
+                        match expandType(ctx, zonkType(ctx.subst, schemeBody(ib.ty)), tailExprSpan(ib)) {
+                            Err(e) -> Err(e),
+                            Ok(resolvedBodyRet) -> resolveDeferredTriesInScope(ctx, resolvedBodyRet, absTryUsed, ib),
+                        }
+                    } else Ok(ib),
+            };
             ctx.lamStack <- savedLamStack;
             ctx.lamDepth <- savedLamDepth;
             ctx.inLoop <- savedInLoop;
@@ -2424,6 +2466,16 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                                         candsRev <- Cons(atomTy, @candsRev)
                                     }
                                 });
+                                let nonOuter = listRev(@nonOuterRev);
+                                match nonOuter {
+                                    Cons(_, Cons(_, _)) -> {
+                                        let fullRow = mkCanonicalEffRow(nonOuter, None);
+                                        if (anyConceptInstMatchesLhs(ctx, "std.eff.Reify", ["t", "a", "eff"], ["a", "eff"], [zA1, fullRow])) {
+                                            candsRev <- Cons(fullRow, @candsRev)
+                                        }
+                                    },
+                                    _ -> (),
+                                };
                                 let cands = listRev(@candsRev);
                                 let chosenRes: Result (Option Type) String = match cands {
                                     Cons(single, Nil) -> Ok(Some(single)),
@@ -2433,14 +2485,7 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                                         "ambiguous target container type for 'reify' (multiple reflectable effects performed)",
                                         "add a return type annotation (e.g. ': Result _ _', ': Option _', or ': List _') to specify which effect 'reify' handles"
                                     )),
-                                    Nil -> match listRev(@nonOuterRev) {
-                                        Cons(_, Cons(_, _)) -> {
-                                            let fullRow = mkCanonicalEffRow(listRev(@nonOuterRev), None);
-                                            if (anyConceptInstMatchesLhs(ctx, "std.eff.Reify", ["t", "a", "eff"], ["a", "eff"], [zA1, fullRow])) Ok(Some(fullRow))
-                                            else Ok(None)
-                                        },
-                                        _ -> Ok(None),
-                                    },
+                                    Nil -> Ok(None),
                                 };
                                 match chosenRes? {
                                     Some(chosenEff) -> {
@@ -2466,7 +2511,9 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                                 wcEnclosingCaps: currentEnclosingCaps(ctx),
                             }, @ctx.wanted);
                             let zT = zonkType(ctx.subst, tTy);
-                            let reifyFnTy = TyArr(TyCon("$PureCap"), outerEff, [zonkType(ctx.subst, schemeBody(infArg.ty))], zT);
+                            let zA = zonkType(ctx.subst, aTv);
+                            let zEff = zonkType(ctx.subst, effTv);
+                            let reifyFnTy = TyArr(TyCon("$PureCap"), outerEff, [TyArr(thunkMode, mkEffCons(zEff, outerEff), Nil, zA)], zT);
                             let reifyCallee = Form { pos: callee.pos, ty: ScmMono(reifyFnTy), annot: None, node: ExVar("std.eff.reify") };
                             Ok(Form { pos: sp, ty: ScmMono(zT), annot: f.annot, node: ExApply(reifyCallee, [infArg]) })
                         },
@@ -3956,7 +4003,7 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                         "use '?' inside a Result/Option-returning function, an effectful function, or a 'reify { ... }' block"
                     ))
                 } else Err(typeErr(sp, "'?' operator is only valid inside a Result- or Option-returning function")),
-            TtScope(rawTargetTy, usedCell, hintIsOpt, hintIsRes) -> {
+            TtScope(rawTargetTy, usedCell, hintIsOpt, deferredTryCell) -> {
                     let hasReflect = match ctxGetConceptSpec(ctx, "std.eff.Reflect") { Some(_) -> true, None -> false };
                     let targetTy0 = expandType(ctx, zonkType(ctx.subst, rawTargetTy), sp)?;
                     let expInnerOpt: Option Type =
@@ -4025,9 +4072,10 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                                         ))
                                     }
                                 } else if (targetIsVar) {
-                                    let preferRule2 = hasReflect && !hintIsOpt && (@ctx.inReifyDepth > 0 || hasEnclosingMissing(ctx));
-                                    if (preferRule2) {
-                                        emitTryReflectMissing(ctx, infInner, innerTy, okTy, sp, f.annot, expectedOpt)
+                                    if (hasReflect && (@ctx.inReifyDepth > 0 || hasEnclosingMissing(ctx))) {
+                                        deferredTryCell <- true;
+                                        applyRule1OkExp(okTy)?;
+                                        Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTy)), annot: f.annot, node: ExTry(infInner) })
                                     } else {
                                         usedCell <- true;
                                         let retOkTv = freshVar(ctx);
@@ -4059,10 +4107,10 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                                             }
                                         } else if (targetIsVar) {
                                             let encFailOpt = if (hasReflect) lookupEnclosingFailErrTy(ctx) else None;
-                                            let preferRule2 = hasReflect && !hintIsRes && (@ctx.inReifyDepth > 0 || match encFailOpt { Some(_) -> true, None -> false });
-                                            if (preferRule2) {
-                                                let dstFailErr = match encFailOpt { Some(e2) -> e2, None -> errTy };
-                                                emitTryReflectFailFrom(ctx, infInner, innerTy, okTy, errTy, dstFailErr, sp, f.annot, expectedOpt)
+                                            if (hasReflect && (@ctx.inReifyDepth > 0 || match encFailOpt { Some(_) -> true, None -> false })) {
+                                                deferredTryCell <- true;
+                                                applyRule1OkExp(okTy)?;
+                                                Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTy)), annot: f.annot, node: ExTry(infInner) })
                                             } else {
                                                 usedCell <- true;
                                                 let retOkTv = freshVar(ctx);
@@ -4099,7 +4147,7 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                                         if (!targetIsVar) {
                                             if (hasReflect) emitTryReflectGeneric(ctx, infInner, innerTy, sp, f.annot, expectedOpt)
                                             else noReflectDiag()
-                                        } else if (hasReflect && !hintIsOpt && !hintIsRes && (@ctx.inReifyDepth > 0 || hasEnclosingMissing(ctx) || match lookupEnclosingFailErrTy(ctx) { Some(_) -> true, None -> false })) {
+                                        } else if (hasReflect && !hintIsOpt && (@ctx.inReifyDepth > 0 || hasEnclosingMissing(ctx) || match lookupEnclosingFailErrTy(ctx) { Some(_) -> true, None -> false })) {
                                             emitTryReflectGeneric(ctx, infInner, innerTy, sp, f.annot, expectedOpt)
                                         } else if (hintIsOpt) {
                                             usedCell <- true;
