@@ -262,14 +262,42 @@ m_loop = re.search(r'^define [^\n]*@"?__sdr_fn_(?:\$root\.)?loopAlloc"?\([^\n]*\
 assert m_loop and re.search(r'@__sdr_tlab_alloc_\w+\([^\n]*\)\s*$', m_loop.group(1), re.M), f"expected inlineable TLAB call inside loopAlloc while loop:\n{m_loop.group(1) if m_loop else None}"
 PYEOF
 
-    # (e) Fiber program MUST preserve callee `noinline` on TLAB helpers (TLS safety!)
+    # (e) Fiber program: per-function suspension analysis omits callee `noinline` on TLAB helpers
+    #     while preserving call-site `noinline` inside suspending functions (TLS migration safety!)
+    #     and allowing TLAB inlining inside non-suspending loops.
     cat > "$TMP_DIR/fiber_tlab.sdr" << 'EOF'
-use std.conc.{fiberSpawn, fiberAwait}
-data BoxI { BI(Int) }
+use std.conc.{fiberSpawn, fiberAwait, fiberYield}
+data BoxI { BI(Int, BoxI), BNil }
+def pureAllocLoop(n: Int): BoxI = {
+    let i = cell 0;
+    let acc: Cell BoxI = cell BNil;
+    while (@i < n) {
+        let cur = @i;
+        acc <- BI(cur, @acc);
+        i <- cur + 1
+    };
+    @acc
+}
+def suspAllocLoop(n: Int): BoxI = {
+    let i = cell 0;
+    let acc: Cell BoxI = cell BNil;
+    while (@i < n) {
+        let cur = @i;
+        let b = BI(cur, @acc);
+        fiberYield();
+        acc <- BI(cur + 1, b);
+        i <- cur + 1
+    };
+    @acc
+}
 def main(): Void = {
     let f = fiberSpawn(() -> {
-        let b = BI(42);
-        match b { BI(x) -> x }
+        let a = pureAllocLoop(16);
+        let b = suspAllocLoop(4);
+        match (a, b) {
+            (BI(x, _), BI(y, _)) -> x + y,
+            _ -> 0,
+        }
     });
     let _ = fiberAwait(f);
     ()
@@ -282,7 +310,13 @@ import glob, os, re, sys
 ir = "\n".join(open(f, encoding="utf-8").read() for f in sorted(glob.glob(os.path.join(sys.argv[1], "*.ll"))))
 for sym in ["@__sdr_tlab_alloc_atomic", "@__sdr_tlab_alloc_masked"]:
     m = re.search(r'^define internal noalias nonnull ptr ' + re.escape(sym) + r'\([^\n]*$', ir, re.M)
-    assert m and " noinline " in m.group(0), f"fiber program MUST keep callee noinline on {sym}: {m.group(0) if m else None}"
+    assert m and "noinline" not in m.group(0), f"fiber program at -O2 should omit callee noinline on {sym}: {m.group(0) if m else None}"
+m_pure = re.search(r'^define [^\n]*@"?__sdr_fn_(?:\$root\.)?pureAllocLoop"?\([^\n]*\{(.*?)^\}', ir, re.M | re.S)
+assert m_pure and re.search(r'@__sdr_tlab_alloc_\w+\([^\n]*\)\s*$', m_pure.group(1), re.M), f"expected inlineable TLAB call in pureAllocLoop:\n{m_pure.group(1) if m_pure else None}"
+m_susp = re.search(r'^define [^\n]*@"?__sdr_fn_(?:\$root\.)?suspAllocLoop"?\([^\n]*\{(.*?)^\}', ir, re.M | re.S)
+assert m_susp and "@__sdr_tlab_alloc_" in m_susp.group(1), f"expected TLAB call in suspAllocLoop:\n{m_susp.group(1) if m_susp else None}"
+for call_ln in re.findall(r'[^\n]*@__sdr_tlab_alloc_\w+[^\n]*', m_susp.group(1)):
+    assert "noinline" in call_ln, f"suspAllocLoop TLAB call must keep call-site noinline: {call_ln}"
 PYEOF
 
     # (f) Lifetime markers + raw ptrOffset stays non-inbounds
