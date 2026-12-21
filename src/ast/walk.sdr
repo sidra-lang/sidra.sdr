@@ -1,0 +1,696 @@
+// Sharing-preserving mappers and lexical-scope walkers for `ast` (`ast.walk`)
+
+use std.option.{Option, Some, None}
+use std.list.{listRev}
+use std.control.{forEach, foldl, any}
+use std.map.{Map, mapNew}
+use ast.{
+    Span, Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
+    ConstraintSpec, Scheme, VarDecl, Pattern, MatchArm, EffectArm, EnsuresClause,
+    FnContract, Form, Expr, ExLit, ExVar, ExTuple, ExStructInit, ExStructUpdate,
+    ExList, ExBlock, ExApply, ExAbs, ExBin, ExUn, ExLet, ExLetElse, ExIf, ExWhile,
+    ExFor, ExBreak, ExContinue, ExDefer, ExBoundary, ExExit, ExMatch, ExHandle,
+    ExField, ExTry, ExContract, ExLoopContract,
+    patBoundNames, boundMapPush, boundMapPop, boundMapIsBound
+}
+
+// ============================================================================
+// Sharing-Preserving Option Mappers (DAG Pointer Sharing, Zero Extra Alloc)
+// ============================================================================
+
+/// Map `xs` left-to-right preserving list pointer sharing.
+/// Returns `None` with zero list allocations when `f` returns `None` for every element.
+pub def mapListOpt(xs: List a, f: a -> Option a): Option (List a) = {
+    let cur = cell xs;
+    let idx = cell 0;
+    let firstChanged: Cell (Option (Int, a)) = cell None;
+    while (match @firstChanged { None -> match @cur { Cons(_, _) -> true, Nil -> false }, Some(_) -> false }) {
+        match @cur {
+            Cons(x, rest) -> {
+                cur <- rest;
+                match f(x) {
+                    Some(x2) -> firstChanged <- Some((@idx, x2)),
+                    None -> idx <- @idx + 1,
+                }
+            },
+            Nil -> (),
+        }
+    };
+    match @firstChanged {
+        None -> None,
+        Some((chgIdx, chgVal)) -> {
+            let rev: Cell (List a) = cell Nil;
+            let p = cell xs;
+            let i = cell 0;
+            while (@i < chgIdx) {
+                match @p {
+                    Cons(h, t) -> { rev <- Cons(h, @rev); p <- t; i <- @i + 1 },
+                    Nil -> i <- chgIdx,
+                }
+            };
+            rev <- Cons(chgVal, @rev);
+            while (match @cur { Cons(_, _) -> true, Nil -> false }) {
+                match @cur {
+                    Cons(x, rest) -> {
+                        cur <- rest;
+                        match f(x) {
+                            Some(x2) -> rev <- Cons(x2, @rev),
+                            None -> rev <- Cons(x, @rev),
+                        }
+                    },
+                    Nil -> (),
+                }
+            };
+            Some(listRev(@rev))
+        },
+    }
+}
+
+/// Map the immediate child types of `ty`, returning `None` if no child changed.
+/// When `skipArrConstEff` is true, `TyArr` skips `TyVoid` and `TyCon(_)` effect rows.
+pub def mapTypeChildrenOpt(ty: Type, skipArrConstEff: Bool, f: Type -> Option Type): Option Type = match ty {
+    TyVoid -> None,
+    TyCon(_) -> None,
+    TyVar(_) -> None,
+    TyFresh(_) -> None,
+    TyComp(b, a) -> match (f(b), f(a)) {
+        (None, None) -> None,
+        (Some(b2), None) -> Some(TyComp(b2, a)),
+        (None, Some(a2)) -> Some(TyComp(b, a2)),
+        (Some(b2), Some(a2)) -> Some(TyComp(b2, a2)),
+    },
+    TyTuple(es) -> match mapListOpt(es, f) {
+        Some(es2) -> Some(TyTuple(es2)),
+        None -> None,
+    },
+    TyArr(m, eff, ps, r) -> {
+        let mo = f(m);
+        let eo = if (skipArrConstEff) {
+            match eff { TyVoid -> None, TyCon(_) -> None, _ -> f(eff) }
+        } else f(eff);
+        let pso = mapListOpt(ps, f);
+        let ro = f(r);
+        match (mo, eo, pso, ro) {
+            (None, None, None, None) -> None,
+            _ -> Some(TyArr(mo ?? m, eo ?? eff, pso ?? ps, ro ?? r)),
+        }
+    },
+}
+
+/// Recursively map a `Type` top-down while preserving sharing on unchanged subtrees.
+pub def mapTypeOpt(ty: Type, skipArrConstEff: Bool, leaf: Type -> Option Type): Option Type =
+    match leaf(ty) {
+        Some(t2) -> Some(t2),
+        None -> mapTypeChildrenOpt(ty, skipArrConstEff, c -> mapTypeOpt(c, skipArrConstEff, leaf)),
+    }
+
+/// How `mapFormOpt` handles `ExAbs`'s effect annotation field.
+pub data AbsEffMode {
+    /// Rewrite `ExAbs` effect annotation using `fmMapType`.
+    AemMap,
+    /// Clear `ExAbs` effect annotation to `None` when reconstructing an updated `ExAbs`.
+    AemDropOnRebuild,
+}
+
+/// Callbacks configuring a sharing-preserving `Form` traversal (`mapFormOpt`).
+pub data FormMapper {
+    fmMapType: Type -> Option Type,
+    fmMapScheme: Scheme -> Option Scheme,
+    /// Optional per-node override run before recursing into children.
+    /// - `None`: recurse into children normally.
+    /// - `Some(None)`: keep `f.node` unchanged and skip child recursion.
+    /// - `Some(Some(newExpr))`: replace `f.node` with `newExpr` and skip child recursion.
+    fmPreNode: Form -> Option (Option Expr),
+    /// Whether to rewrite `f.ty`.
+    fmMapFormTy: Bool,
+    /// Whether to rewrite `f.annot` on all nodes (`true`) or only `ExHandle`/`ExBoundary`/`ExFor` (`false`).
+    fmMapAllAnnots: Bool,
+    /// How to handle `ExAbs` effect annotation.
+    fmAbsEff: AbsEffMode,
+}
+
+def mapNamedFormsOpt(fs: List (String, Form), fm: FormMapper): Option (List (String, Form)) =
+    mapListOpt(fs, entry -> {
+        let (k, e) = entry;
+        match mapFormOpt(e, fm) {
+            Some(e2) -> Some((k, e2)),
+            None -> None,
+        }
+    })
+
+def mapSpannedFormsOpt(fs: List (Span, Form), fm: FormMapper): Option (List (Span, Form)) =
+    mapListOpt(fs, entry -> {
+        let (sp, e) = entry;
+        match mapFormOpt(e, fm) {
+            Some(e2) -> Some((sp, e2)),
+            None -> None,
+        }
+    })
+
+def mapVarDeclsOpt(ps: List VarDecl, fm: FormMapper): Option (List VarDecl) =
+    mapListOpt(ps, (vd: VarDecl) ->
+        match fm.fmMapScheme(vd.vscm) {
+            Some(s2) -> Some(VarDecl { vname: vd.vname, vscm: s2 }),
+            None -> None,
+        }
+    )
+
+def mapMatchArmsOpt(arms: List MatchArm, fm: FormMapper): Option (List MatchArm) =
+    mapListOpt(arms, (a: MatchArm) -> {
+        let go = match a.guard {
+            Some(g) -> mapFormOpt(g, fm),
+            None -> None,
+        };
+        let bo = mapFormOpt(a.body, fm);
+        match (go, bo) {
+            (None, None) -> None,
+            _ -> Some(MatchArm {
+                pat: a.pat,
+                guard: match go { Some(g2) -> Some(g2), None -> a.guard },
+                body: bo ?? a.body,
+            }),
+        }
+    })
+
+def mapEffectArmsOpt(earms: List EffectArm, fm: FormMapper): Option (List EffectArm) =
+    mapListOpt(earms, (ea: EffectArm) -> {
+        let go = match ea.eaGuard {
+            Some(g) -> mapFormOpt(g, fm),
+            None -> None,
+        };
+        let bo = mapFormOpt(ea.eaBody, fm);
+        match (go, bo) {
+            (None, None) -> None,
+            _ -> Some(EffectArm {
+                eaEffName: ea.eaEffName,
+                eaOpName: ea.eaOpName,
+                eaArgPats: ea.eaArgPats,
+                eaContVar: ea.eaContVar,
+                eaIsMulti: ea.eaIsMulti,
+                eaGuard: match go { Some(g2) -> Some(g2), None -> ea.eaGuard },
+                eaBody: bo ?? ea.eaBody,
+                eaPos: ea.eaPos,
+            }),
+        }
+    })
+
+def mapEnsuresOpt(ecs: List EnsuresClause, fm: FormMapper): Option (List EnsuresClause) =
+    mapListOpt(ecs, (ec: EnsuresClause) ->
+        match mapFormOpt(ec.ecExpr, fm) {
+            Some(e2) -> Some(EnsuresClause {
+                ecBind: ec.ecBind,
+                ecBindSpan: ec.ecBindSpan,
+                ecSpan: ec.ecSpan,
+                ecExpr: e2,
+            }),
+            None -> None,
+        }
+    )
+
+def mapFormNodeOpt(f: Form, fm: FormMapper): Option Expr = match fm.fmPreNode(f) {
+    Some(overrideOpt) -> overrideOpt,
+    None -> match f.node {
+        ExLit(_) -> None,
+        ExVar(_) -> None,
+        ExBreak -> None,
+        ExContinue -> None,
+        ExTuple(es) -> match mapListOpt(es, c -> mapFormOpt(c, fm)) {
+            Some(es2) -> Some(ExTuple(es2)),
+            None -> None,
+        },
+        ExStructInit(nm, fs) -> match mapNamedFormsOpt(fs, fm) {
+            Some(fs2) -> Some(ExStructInit(nm, fs2)),
+            None -> None,
+        },
+        ExStructUpdate(nm, base, fs) -> {
+            let bo = mapFormOpt(base, fm);
+            let fso = mapNamedFormsOpt(fs, fm);
+            match (bo, fso) {
+                (None, None) -> None,
+                _ -> Some(ExStructUpdate(nm, bo ?? base, fso ?? fs)),
+            }
+        },
+        ExList(es) -> match mapListOpt(es, c -> mapFormOpt(c, fm)) {
+            Some(es2) -> Some(ExList(es2)),
+            None -> None,
+        },
+        ExBlock(es) -> match mapListOpt(es, c -> mapFormOpt(c, fm)) {
+            Some(es2) -> Some(ExBlock(es2)),
+            None -> None,
+        },
+        ExApply(fnF, args) -> {
+            let fno = mapFormOpt(fnF, fm);
+            let ao = mapListOpt(args, c -> mapFormOpt(c, fm));
+            match (fno, ao) {
+                (None, None) -> None,
+                _ -> Some(ExApply(fno ?? fnF, ao ?? args)),
+            }
+        },
+        ExAbs(ps, rtOpt, effOpt, body) -> {
+            let pso = mapVarDeclsOpt(ps, fm);
+            let rto = match rtOpt { Some(t) -> fm.fmMapType(t), None -> None };
+            let eo = match (fm.fmAbsEff, effOpt) {
+                (AemMap, Some(t)) -> fm.fmMapType(t),
+                _ -> None,
+            };
+            let bo = mapFormOpt(body, fm);
+            match fm.fmAbsEff {
+                AemDropOnRebuild -> match (pso, rto, bo) {
+                    (None, None, None) -> None,
+                    _ -> Some(ExAbs(
+                        pso ?? ps,
+                        match rto { Some(t2) -> Some(t2), None -> rtOpt },
+                        None,
+                        bo ?? body
+                    )),
+                },
+                AemMap -> match (pso, rto, eo, bo) {
+                    (None, None, None, None) -> None,
+                    _ -> Some(ExAbs(
+                        pso ?? ps,
+                        match rto { Some(t2) -> Some(t2), None -> rtOpt },
+                        match eo { Some(t2) -> Some(t2), None -> effOpt },
+                        bo ?? body
+                    )),
+                },
+            }
+        },
+        ExBin(op, l, r) -> {
+            let lo = mapFormOpt(l, fm);
+            let ro = mapFormOpt(r, fm);
+            match (lo, ro) {
+                (None, None) -> None,
+                _ -> Some(ExBin(op, lo ?? l, ro ?? r)),
+            }
+        },
+        ExUn(op, e) -> match mapFormOpt(e, fm) {
+            Some(e2) -> Some(ExUn(op, e2)),
+            None -> None,
+        },
+        ExLet(vd, val, body) -> {
+            let vso = fm.fmMapScheme(vd.vscm);
+            let vo = mapFormOpt(val, fm);
+            let bo = mapFormOpt(body, fm);
+            match (vso, vo, bo) {
+                (None, None, None) -> None,
+                _ -> Some(ExLet(
+                    match vso { Some(s2) -> VarDecl { vname: vd.vname, vscm: s2 }, None -> vd },
+                    vo ?? val,
+                    bo ?? body
+                )),
+            }
+        },
+        ExLetElse(pat, v, e, b) -> {
+            let vo = mapFormOpt(v, fm);
+            let eo = mapFormOpt(e, fm);
+            let bo = mapFormOpt(b, fm);
+            match (vo, eo, bo) {
+                (None, None, None) -> None,
+                _ -> Some(ExLetElse(pat, vo ?? v, eo ?? e, bo ?? b)),
+            }
+        },
+        ExIf(c, t, e) -> {
+            let co = mapFormOpt(c, fm);
+            let to = mapFormOpt(t, fm);
+            let eo = mapFormOpt(e, fm);
+            match (co, to, eo) {
+                (None, None, None) -> None,
+                _ -> Some(ExIf(co ?? c, to ?? t, eo ?? e)),
+            }
+        },
+        ExWhile(c, b) -> {
+            let co = mapFormOpt(c, fm);
+            let bo = mapFormOpt(b, fm);
+            match (co, bo) {
+                (None, None) -> None,
+                _ -> Some(ExWhile(co ?? c, bo ?? b)),
+            }
+        },
+        ExDefer(c, b) -> {
+            let co = mapFormOpt(c, fm);
+            let bo = mapFormOpt(b, fm);
+            match (co, bo) {
+                (None, None) -> None,
+                _ -> Some(ExDefer(co ?? c, bo ?? b)),
+            }
+        },
+        ExBoundary(lbl, eid, tb, b) -> match mapFormOpt(b, fm) {
+            Some(b2) -> Some(ExBoundary(lbl, eid, tb, b2)),
+            None -> None,
+        },
+        ExExit(lbl, eid, v) -> match mapFormOpt(v, fm) {
+            Some(v2) -> Some(ExExit(lbl, eid, v2)),
+            None -> None,
+        },
+        ExFor(pat, iter, b, stopOpt) -> {
+            let io = mapFormOpt(iter, fm);
+            let bo = mapFormOpt(b, fm);
+            let so = match stopOpt {
+                Some(sc) -> mapFormOpt(sc, fm),
+                None -> None,
+            };
+            match (io, bo, so) {
+                (None, None, None) -> None,
+                _ -> Some(ExFor(
+                    pat,
+                    io ?? iter,
+                    bo ?? b,
+                    match so { Some(x) -> Some(x), None -> stopOpt }
+                )),
+            }
+        },
+        ExMatch(s, arms) -> {
+            let so = mapFormOpt(s, fm);
+            let ao = mapMatchArmsOpt(arms, fm);
+            match (so, ao) {
+                (None, None) -> None,
+                _ -> Some(ExMatch(so ?? s, ao ?? arms)),
+            }
+        },
+        ExHandle(s, arms, earms) -> {
+            let so = mapFormOpt(s, fm);
+            let ao = mapMatchArmsOpt(arms, fm);
+            let eao = mapEffectArmsOpt(earms, fm);
+            match (so, ao, eao) {
+                (None, None, None) -> None,
+                _ -> Some(ExHandle(so ?? s, ao ?? arms, eao ?? earms)),
+            }
+        },
+        ExField(e, fld) -> match mapFormOpt(e, fm) {
+            Some(e2) -> Some(ExField(e2, fld)),
+            None -> None,
+        },
+        ExTry(e) -> match mapFormOpt(e, fm) {
+            Some(e2) -> Some(ExTry(e2)),
+            None -> None,
+        },
+        ExContract(fc, body) -> {
+            let ro = mapSpannedFormsOpt(fc.fcRequires, fm);
+            let eo = mapEnsuresOpt(fc.fcEnsures, fm);
+            let dco = mapSpannedFormsOpt(fc.fcDecreases, fm);
+            let bo = mapFormOpt(body, fm);
+            match (ro, eo, dco, bo) {
+                (None, None, None, None) -> None,
+                _ -> {
+                    let nfc = match (ro, eo, dco) {
+                        (None, None, None) -> fc,
+                        _ -> FnContract {
+                            fcRequires: ro ?? fc.fcRequires,
+                            fcEnsures: eo ?? fc.fcEnsures,
+                            fcDecreases: dco ?? fc.fcDecreases,
+                        },
+                    };
+                    Some(ExContract(nfc, bo ?? body))
+                },
+            }
+        },
+        ExLoopContract(invs, decs, body) -> {
+            let io = mapSpannedFormsOpt(invs, fm);
+            let dco = mapSpannedFormsOpt(decs, fm);
+            let bo = mapFormOpt(body, fm);
+            match (io, dco, bo) {
+                (None, None, None) -> None,
+                _ -> Some(ExLoopContract(io ?? invs, dco ?? decs, bo ?? body)),
+            }
+        },
+    },
+}
+
+/// Rewrite a `Form` tree preserving physical sharing of every unchanged subtree.
+pub def mapFormOpt(f: Form, fm: FormMapper): Option Form = {
+    let nodeOpt = mapFormNodeOpt(f, fm);
+    let tyo = if (fm.fmMapFormTy) fm.fmMapScheme(f.ty) else None;
+    let anno = if (fm.fmMapAllAnnots) {
+        match f.annot { Some(s) -> fm.fmMapScheme(s), None -> None }
+    } else {
+        match (f.node, f.annot) {
+            (ExHandle(_, _, _), Some(ann)) -> fm.fmMapScheme(ann),
+            (ExBoundary(_, _, _, _), Some(ann)) -> fm.fmMapScheme(ann),
+            (ExFor(_, _, _, _), Some(ann)) -> fm.fmMapScheme(ann),
+            _ -> None,
+        }
+    };
+    match (nodeOpt, tyo, anno) {
+        (None, None, None) -> None,
+        _ -> Some(Form {
+            pos: f.pos,
+            ty: tyo ?? f.ty,
+            annot: match anno { Some(a2) -> Some(a2), None -> f.annot },
+            node: nodeOpt ?? f.node,
+        }),
+    }
+}
+
+// ============================================================================
+// Lexical-Scope Aware `Form` Walkers (`walkFormScoped` / `anyFormScoped`)
+// ============================================================================
+
+/// How `walkFormScoped` / `anyFormScoped` traverses `ExContract` and `ExLoopContract`.
+pub data ContractWalkMode {
+    /// Skip standalone contract clauses and walk only the wrapped body.
+    /// Note: when `ExLoopContract` is the direct body of `ExFor`, its invariants/decreases
+    /// are still walked in the outer scope before binding `pat`, matching `infer`/`repl` callers.
+    CwBodyOnly,
+    /// Walk contract clauses in the outer lexical scope (with `ecBind` in `ensures`).
+    CwOuter,
+    /// Walk `ExContract` clauses with the wrapped `ExAbs` parameter names in scope (plus `ecBind`).
+    CwWithAbsParams,
+}
+
+/// Lexical scoping options for `walkFormScoped` and `anyFormScoped`.
+pub data ScopeOpts {
+    /// If true, `ExLet(vd, ExAbs(...), b)` binds `vd.vname` inside its own RHS.
+    soRecLetAbs: Bool,
+    /// If true, an `EffectArm` without an explicit continuation variable binds `"resume"`.
+    soImplicitResume: Bool,
+    /// How `ExContract` and `ExLoopContract` clauses are visited.
+    soContracts: ContractWalkMode,
+}
+
+/// Control action returned by `onNode` during `walkFormScoped` / `anyFormScoped`.
+pub data ScopeAction {
+    /// Continue traversing children with updated lexical bindings.
+    SaContinue,
+    /// Skip children of the current node (e.g. caller pruned or handled them).
+    SaSkipChildren,
+    /// Immediately abort traversal and return `true` from `anyFormScoped`.
+    SaStop,
+}
+
+pub def mkScopeOpts(recLetAbs: Bool, implicitResume: Bool, contracts: ContractWalkMode): ScopeOpts =
+    ScopeOpts {
+        soRecLetAbs: recLetAbs,
+        soImplicitResume: implicitResume,
+        soContracts: contracts,
+    }
+
+def pushNames(bound: Map String Int, names: List String): Void =
+    forEach(names, nm -> boundMapPush(bound, nm))
+
+def popNames(bound: Map String Int, names: List String): Void =
+    forEach(names, nm -> boundMapPop(bound, nm))
+
+def anyFormListScoped(
+    fs: List Form, bound: Map String Int, opts: ScopeOpts, onNode: (Form, Map String Int) -> ScopeAction
+): Bool = any(fs, e -> anyFormScoped(e, bound, opts, onNode))
+
+def anyNamedFormsScoped(
+    fs: List (String, Form), bound: Map String Int, opts: ScopeOpts, onNode: (Form, Map String Int) -> ScopeAction
+): Bool = any(fs, entry -> { let (_, e) = entry; anyFormScoped(e, bound, opts, onNode) })
+
+def anySpannedFormsScoped(
+    fs: List (Span, Form), bound: Map String Int, opts: ScopeOpts, onNode: (Form, Map String Int) -> ScopeAction
+): Bool = any(fs, entry -> { let (_, e) = entry; anyFormScoped(e, bound, opts, onNode) })
+
+def anyEnsuresScoped(
+    ecs: List EnsuresClause, bound: Map String Int, opts: ScopeOpts, onNode: (Form, Map String Int) -> ScopeAction
+): Bool = any(ecs, (ec: EnsuresClause) -> {
+    match ec.ecBind { Some(bn) -> boundMapPush(bound, bn), None -> () };
+    let hit = anyFormScoped(ec.ecExpr, bound, opts, onNode);
+    match ec.ecBind { Some(bn) -> boundMapPop(bound, bn), None -> () };
+    hit
+})
+
+def anyMatchArmsScoped(
+    arms: List MatchArm, bound: Map String Int, opts: ScopeOpts, onNode: (Form, Map String Int) -> ScopeAction
+): Bool = any(arms, (a: MatchArm) -> {
+    let pvs = patBoundNames(a.pat, Nil);
+    pushNames(bound, pvs);
+    let hit = any(a.guard, g -> anyFormScoped(g, bound, opts, onNode)) || anyFormScoped(a.body, bound, opts, onNode);
+    popNames(bound, pvs);
+    hit
+})
+
+def anyEffectArmsScoped(
+    earms: List EffectArm, bound: Map String Int, opts: ScopeOpts, onNode: (Form, Map String Int) -> ScopeAction
+): Bool = any(earms, (ea: EffectArm) -> {
+    let pvs0 = foldl(ea.eaArgPats, Nil, (acc, p) -> patBoundNames(p, acc));
+    let pvs = match ea.eaContVar {
+        Some(k) -> Cons(k, pvs0),
+        None -> if (opts.soImplicitResume) Cons("resume", pvs0) else pvs0,
+    };
+    pushNames(bound, pvs);
+    let hit = any(ea.eaGuard, g -> anyFormScoped(g, bound, opts, onNode)) || anyFormScoped(ea.eaBody, bound, opts, onNode);
+    popNames(bound, pvs);
+    hit
+})
+
+/// Traverse `f` in pre-order maintaining active lexical bindings in `bound`.
+/// Returns `true` if `onNode` ever returned `SaStop`.
+pub def anyFormScoped(
+    f: Form,
+    bound: Map String Int,
+    opts: ScopeOpts,
+    onNode: (Form, Map String Int) -> ScopeAction
+): Bool = match onNode(f, bound) {
+    SaStop -> true,
+    SaSkipChildren -> false,
+    SaContinue -> match f.node {
+        ExLit(_) -> false,
+        ExVar(_) -> false,
+        ExBreak -> false,
+        ExContinue -> false,
+        ExTuple(es) -> anyFormListScoped(es, bound, opts, onNode),
+        ExList(es) -> anyFormListScoped(es, bound, opts, onNode),
+        ExBlock(es) -> anyFormListScoped(es, bound, opts, onNode),
+        ExStructInit(_, fs) -> anyNamedFormsScoped(fs, bound, opts, onNode),
+        ExStructUpdate(_, base, fs) ->
+            anyFormScoped(base, bound, opts, onNode)
+            || anyNamedFormsScoped(fs, bound, opts, onNode),
+        ExApply(fnF, args) ->
+            anyFormScoped(fnF, bound, opts, onNode)
+            || anyFormListScoped(args, bound, opts, onNode),
+        ExAbs(ps, _, _, body) -> {
+            forEach(ps, (vd: VarDecl) -> boundMapPush(bound, vd.vname));
+            let hit = anyFormScoped(body, bound, opts, onNode);
+            forEach(ps, (vd: VarDecl) -> boundMapPop(bound, vd.vname));
+            hit
+        },
+        ExBin(_, l, r) ->
+            anyFormScoped(l, bound, opts, onNode)
+            || anyFormScoped(r, bound, opts, onNode),
+        ExUn(_, e) -> anyFormScoped(e, bound, opts, onNode),
+        ExLet(vd, v, b) -> {
+            let isRec = opts.soRecLetAbs && match v.node { ExAbs(_, _, _, _) -> true, _ -> false };
+            if (isRec) { boundMapPush(bound, vd.vname) };
+            let vHit = anyFormScoped(v, bound, opts, onNode);
+            if (!isRec) { boundMapPush(bound, vd.vname) };
+            let bHit = if (vHit) true else anyFormScoped(b, bound, opts, onNode);
+            boundMapPop(bound, vd.vname);
+            bHit
+        },
+        ExLetElse(pat, v, e, b) -> {
+            if (anyFormScoped(v, bound, opts, onNode) || anyFormScoped(e, bound, opts, onNode)) true
+            else {
+                let pvs = patBoundNames(pat, Nil);
+                pushNames(bound, pvs);
+                let hit = anyFormScoped(b, bound, opts, onNode);
+                popNames(bound, pvs);
+                hit
+            }
+        },
+        ExIf(c, t, e) ->
+            anyFormScoped(c, bound, opts, onNode)
+            || anyFormScoped(t, bound, opts, onNode)
+            || anyFormScoped(e, bound, opts, onNode),
+        ExWhile(c, b) ->
+            anyFormScoped(c, bound, opts, onNode)
+            || anyFormScoped(b, bound, opts, onNode),
+        ExDefer(c, b) ->
+            anyFormScoped(c, bound, opts, onNode)
+            || anyFormScoped(b, bound, opts, onNode),
+        ExBoundary(_, _, _, b) -> anyFormScoped(b, bound, opts, onNode),
+        ExExit(_, _, v) -> anyFormScoped(v, bound, opts, onNode),
+        ExFor(pat, iter, b, stopOpt) -> {
+            let headHit =
+                anyFormScoped(iter, bound, opts, onNode)
+                || match stopOpt {
+                    Some(sc) -> anyFormScoped(sc, bound, opts, onNode),
+                    None -> false,
+                };
+            if (headHit) true
+            else {
+                let pvs = patBoundNames(pat, Nil);
+                match b.node {
+                    ExLoopContract(invs, decs, innerBody) -> match onNode(b, bound) {
+                        SaStop -> true,
+                        SaSkipChildren -> false,
+                        SaContinue -> {
+                            let cHit =
+                                anySpannedFormsScoped(invs, bound, opts, onNode)
+                                || anySpannedFormsScoped(decs, bound, opts, onNode);
+                            if (cHit) true
+                            else {
+                                pushNames(bound, pvs);
+                                let hit = anyFormScoped(innerBody, bound, opts, onNode);
+                                popNames(bound, pvs);
+                                hit
+                            }
+                        },
+                    },
+                    _ -> {
+                        pushNames(bound, pvs);
+                        let hit = anyFormScoped(b, bound, opts, onNode);
+                        popNames(bound, pvs);
+                        hit
+                    },
+                }
+            }
+        },
+        ExMatch(s, arms) ->
+            anyFormScoped(s, bound, opts, onNode)
+            || anyMatchArmsScoped(arms, bound, opts, onNode),
+        ExHandle(s, arms, earms) ->
+            anyFormScoped(s, bound, opts, onNode)
+            || anyMatchArmsScoped(arms, bound, opts, onNode)
+            || anyEffectArmsScoped(earms, bound, opts, onNode),
+        ExField(e, _) -> anyFormScoped(e, bound, opts, onNode),
+        ExTry(e) -> anyFormScoped(e, bound, opts, onNode),
+        ExContract(fc, body) -> match opts.soContracts {
+            CwBodyOnly -> anyFormScoped(body, bound, opts, onNode),
+            CwOuter ->
+                anySpannedFormsScoped(fc.fcRequires, bound, opts, onNode)
+                || anyEnsuresScoped(fc.fcEnsures, bound, opts, onNode)
+                || anySpannedFormsScoped(fc.fcDecreases, bound, opts, onNode)
+                || anyFormScoped(body, bound, opts, onNode),
+            CwWithAbsParams -> {
+                let cVars = match body.node {
+                    ExAbs(ps, _, _, _) -> ps,
+                    _ -> Nil,
+                };
+                forEach(cVars, (vd: VarDecl) -> boundMapPush(bound, vd.vname));
+                let cHit =
+                    anySpannedFormsScoped(fc.fcRequires, bound, opts, onNode)
+                    || anyEnsuresScoped(fc.fcEnsures, bound, opts, onNode)
+                    || anySpannedFormsScoped(fc.fcDecreases, bound, opts, onNode);
+                forEach(cVars, (vd: VarDecl) -> boundMapPop(bound, vd.vname));
+                cHit || anyFormScoped(body, bound, opts, onNode)
+            },
+        },
+        ExLoopContract(invs, decs, body) -> match opts.soContracts {
+            CwBodyOnly -> anyFormScoped(body, bound, opts, onNode),
+            _ ->
+                anySpannedFormsScoped(invs, bound, opts, onNode)
+                || anySpannedFormsScoped(decs, bound, opts, onNode)
+                || anyFormScoped(body, bound, opts, onNode),
+        },
+    },
+}
+
+/// Seed a fresh reference-counted binding map from an initial list of variable names.
+pub def boundMapFromList(names: List String): Map String Int = {
+    let m: Map String Int = mapNew();
+    pushNames(m, names);
+    m
+}
+
+/// Walk `f` in pre-order maintaining active lexical bindings in `bound`.
+pub def walkFormScoped(
+    f: Form,
+    bound: Map String Int,
+    opts: ScopeOpts,
+    onNode: (Form, Map String Int) -> ScopeAction
+): Void = {
+    let _ = anyFormScoped(f, bound, opts, onNode);
+    ()
+}

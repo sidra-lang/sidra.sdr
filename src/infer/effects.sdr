@@ -16,7 +16,7 @@ use ast.{
     Span,
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
     tyEffEmpty, isEffEmptyType, isModeVarName, isEffVarName, freshSlotName, mkOpaqueCapType,
-    ftvOrdered, listContainsStr, addUniqueStr, typesEqual,
+    ftvOrdered, listContainsStr, addUniqueStr, typesEqual, boundMapIsBound,
     prettySymbolName, extractBoundaryLabelName, prettyType, formatEffRowBody,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     ConstraintSpec, schemeBody, schemeTypeParams, schemeConstraints,
@@ -24,8 +24,9 @@ use ast.{
     VarDecl, Pattern, PatWild, PatVar, PatLit, PatTuple, MatchArm, EffectArm, EffectOpDecl, FieldDecl, VarUnit, VarTuple, VarStruct, VariantDef, MethodDecl, MethodImpl,
     Form, ExVar, ExApply, ExAbs, ExLet, ExLetElse, ExIf, ExBlock, ExWhile, ExFor, ExBreak, ExContinue, ExDefer, ExBoundary, ExExit, ExMatch, ExHandle, ExTry, ExContract, ExLoopContract,
     ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance, ItEffect, Def,
-    patBoundNames, patBindsName, eachChild, anyChild, findMapChild
+    patBoundNames, patBindsName, eachChild, anyChild, anyNode, findMapChild
 }
+use ast.walk.{mkScopeOpts, CwOuter, SaContinue, SaSkipChildren, walkFormScoped, boundMapFromList}
 use diag.{formatSpanDiag, formatSpanDiagHint}
 use infer.unify.{
     Kind, KStar, KEff, buildArrowKind,
@@ -421,15 +422,8 @@ pub def inferPass2bEffects(
 // Pass 5 / Wave-0 O(AST) HOF Syntax Pre-Prediction & Flexible Param Injection
 // ============================================================================
 
-pub def typeHasOmittedEffArrow(ty: Type): Bool = match ty {
-    TyArr(_, eff, ps, r) ->
-        (match eff { TyVoid -> true, _ -> false })
-        || any(ps, typeHasOmittedEffArrow)
-        || typeHasOmittedEffArrow(r),
-    TyTuple(es) -> any(es, typeHasOmittedEffArrow),
-    TyComp(b, a) -> typeHasOmittedEffArrow(b) || typeHasOmittedEffArrow(a),
-    _ -> false,
-}
+pub def typeHasOmittedEffArrow(ty: Type): Bool =
+    anyNode(ty, t -> match t { TyArr(_, TyVoid, _, _) -> true, _ -> false })
 
 pub def defIsOmittedEffHof(f: Form): Bool = {
     let inner = match f.node {
@@ -457,57 +451,39 @@ def isUpperCtorCallHead(f: Form): Bool = match f.node {
     _ -> false,
 }
 
+def scanDirectParamCallsScoped(
+    f: Form,
+    candParams: Map String Bool,
+    bound: Map String Int,
+    calledOut: Map String Bool
+): Void = {
+    let opts = mkScopeOpts(false, true, CwOuter);
+    walkFormScoped(f, bound, opts, (node, bnd) -> match node.node {
+        ExApply(fnF, args) -> {
+            match fnF.node {
+                ExVar(nm) if (!boundMapIsBound(bnd, nm) && mapContains(candParams, nm)) ->
+                    mapInsert(calledOut, nm, true),
+                _ -> scanDirectParamCallsScoped(fnF, candParams, bnd, calledOut),
+            };
+            let isFn = !isUpperCtorCallHead(fnF);
+            forEach(args, a -> match a.node {
+                ExVar(anm) if (isFn && !boundMapIsBound(bnd, anm) && mapContains(candParams, anm)) ->
+                    mapInsert(calledOut, anm, true),
+                _ -> scanDirectParamCallsScoped(a, candParams, bnd, calledOut),
+            });
+            SaSkipChildren
+        },
+        _ -> SaContinue,
+    })
+}
+
 def scanDirectParamCallsRec(
     f: Form,
     candParams: Map String Bool,
     shadowed: List String,
     calledOut: Map String Bool
-): Void = match f.node {
-    ExApply(fnF, args) -> {
-        match fnF.node {
-            ExVar(nm) if (!listContainsStr(shadowed, nm) && mapContains(candParams, nm)) ->
-                mapInsert(calledOut, nm, true),
-            _ -> scanDirectParamCallsRec(fnF, candParams, shadowed, calledOut),
-        };
-        let isFn = !isUpperCtorCallHead(fnF);
-        forEach(args, a -> match a.node {
-            ExVar(anm) if (isFn && !listContainsStr(shadowed, anm) && mapContains(candParams, anm)) ->
-                mapInsert(calledOut, anm, true),
-            _ -> scanDirectParamCallsRec(a, candParams, shadowed, calledOut),
-        })
-    },
-    ExAbs(ps, _, _, body) -> {
-        let nextSh = foldl(ps, shadowed, (acc, vd: VarDecl) -> Cons(vd.vname, acc));
-        scanDirectParamCallsRec(body, candParams, nextSh, calledOut)
-    },
-    ExLet(vd, v, b) -> {
-        scanDirectParamCallsRec(v, candParams, shadowed, calledOut);
-        scanDirectParamCallsRec(b, candParams, Cons(vd.vname, shadowed), calledOut)
-    },
-    ExMatch(s, arms) -> {
-        scanDirectParamCallsRec(s, candParams, shadowed, calledOut);
-        forEach(arms, (a: MatchArm) -> {
-            let ab = patBoundNames(a.pat, shadowed);
-            forEach(a.guard, g -> scanDirectParamCallsRec(g, candParams, ab, calledOut));
-            scanDirectParamCallsRec(a.body, candParams, ab, calledOut)
-        })
-    },
-    ExHandle(s, arms, earms) -> {
-        scanDirectParamCallsRec(s, candParams, shadowed, calledOut);
-        forEach(arms, (a: MatchArm) -> {
-            let ab = patBoundNames(a.pat, shadowed);
-            forEach(a.guard, g -> scanDirectParamCallsRec(g, candParams, ab, calledOut));
-            scanDirectParamCallsRec(a.body, candParams, ab, calledOut)
-        });
-        forEach(earms, (ea: EffectArm) -> {
-            let ab0 = foldl(ea.eaArgPats, shadowed, (acc, p) -> patBoundNames(p, acc));
-            let ab = match ea.eaContVar { Some(k) -> Cons(k, ab0), None -> Cons("resume", ab0) };
-            forEach(ea.eaGuard, g -> scanDirectParamCallsRec(g, candParams, ab, calledOut));
-            scanDirectParamCallsRec(ea.eaBody, candParams, ab, calledOut)
-        })
-    },
-    _ -> eachChild(f, c -> scanDirectParamCallsRec(c, candParams, shadowed, calledOut)),
-}
+): Void =
+    scanDirectParamCallsScoped(f, candParams, boundMapFromList(shadowed), calledOut)
 
 def replaceOmittedArrEff(ty: Type, replacement: Type): Type = match ty {
     TyArr(m, eff, ps, r) ->
@@ -727,17 +703,8 @@ def effErrorUnhandled(ctx: InferCtx, sp: Span, effId: String, targs: List Type):
         },
     }
 
-def typeMentionsConName(ty: Type, target: String): Bool = match ty {
-    TyCon(n) -> n == target,
-    TyArr(m, eff, ps, r) ->
-        typeMentionsConName(m, target)
-        || typeMentionsConName(eff, target)
-        || any(ps, p -> typeMentionsConName(p, target))
-        || typeMentionsConName(r, target),
-    TyTuple(es) -> any(es, e -> typeMentionsConName(e, target)),
-    TyComp(b, a) -> typeMentionsConName(b, target) || typeMentionsConName(a, target),
-    _ -> false,
-}
+def typeMentionsConName(ty: Type, target: String): Bool =
+    anyNode(ty, t -> match t { TyCon(n) -> n == target, _ -> false })
 
 def checkBoundaryEscapes(ctx: InferCtx): Result Void String = {
     let checks = listRev(@ctx.boundaryEscapeChecks);
@@ -1855,21 +1822,13 @@ pub def inferHandleExpr(
 // never touches any effect, `ExHandle`, `Resume`/`Never`, or effect-bearing
 // stdlib API preserves zero overhead and byte-identical output for pure programs.
 
-def typeHasAnyEffRec(ty: Type): Bool = match ty {
-    TyCon(n) -> n == "Resume" || n == "Never" || n == "$EffCons",
-    TyVar(v) -> isEffVarName(v),
-    TyArr(_, eff, ps, r) ->
-        (match eff {
-            TyVoid -> false,
-            TyCon("$EffEmpty") -> false,
-            _ -> true,
-        })
-        || any(ps, typeHasAnyEffRec)
-        || typeHasAnyEffRec(r),
-    TyTuple(es) -> any(es, typeHasAnyEffRec),
-    TyComp(b, a) -> typeHasAnyEffRec(b) || typeHasAnyEffRec(a),
-    _ -> false,
-}
+def typeHasAnyEffRec(ty: Type): Bool =
+    anyNode(ty, t -> match t {
+        TyCon(n) -> n == "Resume" || n == "Never" || n == "$EffCons",
+        TyVar(v) -> isEffVarName(v),
+        TyArr(_, eff, _, _) -> match eff { TyVoid -> false, TyCon("$EffEmpty") -> false, _ -> true },
+        _ -> false,
+    })
 
 pub def schemeHasAnyEff(scm: Scheme): Bool = match scm {
     ScmSlot -> false,
@@ -1881,22 +1840,13 @@ pub def schemeHasAnyEff(scm: Scheme): Bool = match scm {
         || any(cs, (c: ConstraintSpec) -> any(c.typeArgs, typeHasAnyEffRec)),
 }
 
-def typeMentionsRegisteredEffects(effReg: Map String EffectInfo, ty: Type): Bool = match ty {
-    TyCon(n) -> n == "Resume" || n == "Never" || n == "$EffCons" || mapContains(effReg, n),
-    TyVar(v) -> isEffVarName(v),
-    TyArr(_, eff, ps, r) ->
-        (match eff {
-            TyVoid -> false,
-            TyCon("$EffEmpty") -> false,
-            _ -> true,
-        })
-        || typeMentionsRegisteredEffects(effReg, eff)
-        || any(ps, p -> typeMentionsRegisteredEffects(effReg, p))
-        || typeMentionsRegisteredEffects(effReg, r),
-    TyTuple(es) -> any(es, e -> typeMentionsRegisteredEffects(effReg, e)),
-    TyComp(b, a) -> typeMentionsRegisteredEffects(effReg, b) || typeMentionsRegisteredEffects(effReg, a),
-    _ -> false,
-}
+def typeMentionsRegisteredEffects(effReg: Map String EffectInfo, ty: Type): Bool =
+    anyNode(ty, t -> match t {
+        TyCon(n) -> n == "Resume" || n == "Never" || n == "$EffCons" || mapContains(effReg, n),
+        TyVar(v) -> isEffVarName(v),
+        TyArr(_, eff, _, _) -> match eff { TyVoid -> false, TyCon("$EffEmpty") -> false, _ -> true },
+        _ -> false,
+    })
 
 def schemeMentionsRegisteredEffects(effReg: Map String EffectInfo, scm: Scheme): Bool = match scm {
     ScmSlot -> false,
