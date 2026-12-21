@@ -193,6 +193,7 @@ if (tocLinks.length > 0) {
 
 // 5. Mobile navigation drawer
 const menuBtn = document.getElementById("mobile-menu-btn");
+const drawerCloseBtn = document.getElementById("drawer-close-btn");
 const sidebar = document.getElementById("sidebar");
 const scrim = document.getElementById("drawer-scrim");
 function closeDrawer() {
@@ -211,6 +212,7 @@ function toggleDrawer() {
   document.body.style.overflow = open ? "hidden" : (!searchModal || searchModal.hidden ? "" : "hidden");
 }
 if (menuBtn) menuBtn.addEventListener("click", toggleDrawer);
+if (drawerCloseBtn) drawerCloseBtn.addEventListener("click", closeDrawer);
 if (scrim) scrim.addEventListener("click", closeDrawer);
 window.addEventListener("resize", () => {
   if (window.innerWidth > 860 && sidebar && sidebar.classList.contains("is-open")) {
