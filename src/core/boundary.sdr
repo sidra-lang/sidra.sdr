@@ -8,14 +8,14 @@
 //   `ExHandle` over the synthetic L2 abortive effect `$Boundary$...`, reusing `core.try_lower`
 //   and `core.effects` L2 abortive unwinding + LIFO `defer` across all 4 backends.
 
-use std.control.{forEach, foldl, any}
+use std.control.{forEach, foldl, any, all}
 use std.option.{Option, Some, None, mapOption}
 use std.list.{listRev, listAppend, listMap}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapRemove}
 use std.str.intToStr
 use ast.{
     Span, emptySpan, unionSpan,
-    Type, TyVoid, TyCon, TyArr, TyComp, tyEffEmpty, typesEqual,
+    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyComp, tyEffEmpty, typesEqual,
     Scheme, ScmMono, schemeBody,
     LitBool, LitUnit,
     OpAnd, OpOr,
@@ -86,7 +86,77 @@ def prependVoidStmt(sp: Span, first: Form, second: Form): Form =
 
 pub def formContainsBoundary(f: Form): Bool = match f.node {
     ExBoundary(_, _, _, _) -> true,
+    ExApply(callee, Cons(thunk, Nil)) ->
+        (match (callee.node, thunk.node) {
+            (ExVar("std.eff.reify"), ExAbs(Nil, _, _, _)) -> true,
+            _ -> false,
+        }) || anyChild(f, formContainsBoundary),
     _ -> anyChild(f, formContainsBoundary),
+}
+
+def effRowFreeOf(effName: String, effTy: Type): Bool = match effTy {
+    TyVoid -> true,
+    TyCon(n) -> n == "$EffEmpty" || n != effName,
+    TyVar(_) -> false,
+    TyFresh(_) -> false,
+    TyComp(TyComp(TyCon("$EffCons"), h), t) -> effRowFreeOf(effName, h) && effRowFreeOf(effName, t),
+    TyComp(b, _) -> effRowFreeOf(effName, b),
+    _ -> false,
+}
+
+def formMentionsVarName(target: String, f: Form): Bool = match f.node {
+    ExVar(nm) -> nm == target,
+    _ -> anyChild(f, c -> formMentionsVarName(target, c)),
+}
+
+def canFuseReifyBody(effName: String, opName: String, f: Form): Bool = match f.node {
+    ExHandle(_, _, _) -> false,
+    ExTry(_) -> false,
+    ExBoundary(_, _, isTierB, body) -> !isTierB && canFuseReifyBody(effName, opName, body),
+    ExAbs(_, _, _, _) ->
+        (match schemeBody(f.ty) {
+            TyArr(_, lamEff, _, _) -> effRowFreeOf(effName, lamEff),
+            _ -> false,
+        }) && !formMentionsVarName(opName, f),
+    ExVar(nm) -> nm != opName,
+    ExApply(callee, args) -> match callee.node {
+        ExVar(nm) if (nm == opName) -> all(args, a -> canFuseReifyBody(effName, opName, a)),
+        _ ->
+            (match schemeBody(callee.ty) {
+                TyArr(_, fnEff, _, _) -> effRowFreeOf(effName, fnEff),
+                _ -> false,
+            })
+            && canFuseReifyBody(effName, opName, callee)
+            && all(args, a -> canFuseReifyBody(effName, opName, a)),
+    },
+    _ -> !anyChild(f, c -> !canFuseReifyBody(effName, opName, c)),
+}
+
+def rewriteReifyAborts(
+    lbl: String,
+    effId: String,
+    opName: String,
+    isResult: Bool,
+    resTy: Type,
+    f: Form
+): Form = match f.node {
+    ExAbs(_, _, _, _) -> f,
+    ExApply(callee, args) -> match callee.node {
+        ExVar(nm) if (nm == opName) -> {
+            let rwArgs = listMap(args, a -> rewriteReifyAborts(lbl, effId, opName, isResult, resTy, a));
+            let exitVal =
+                if (isResult) match rwArgs {
+                    Cons(errArg, Nil) -> {
+                        let errCtorTy = TyArr(TyVoid, tyEffEmpty(), [schemeBody(errArg.ty)], resTy);
+                        mkTForm(f.pos, resTy, ExApply(mkTForm(f.pos, errCtorTy, ExVar("std.result.Err")), [errArg]))
+                    },
+                    _ -> mkTForm(f.pos, resTy, ExVar("std.option.None")),
+                } else mkTForm(f.pos, resTy, ExVar("std.option.None"));
+            mkTForm(f.pos, schemeBody(f.ty), ExExit(lbl, effId, exitVal))
+        },
+        _ -> mapChildren(f, c -> rewriteReifyAborts(lbl, effId, opName, isResult, resTy, c)),
+    },
+    _ -> mapChildren(f, c -> rewriteReifyAborts(lbl, effId, opName, isResult, resTy, c)),
 }
 
 def formHasDirectExit(effId: String, f: Form): Bool = match f.node {
@@ -1036,6 +1106,41 @@ def lowerFormBoundariesRec(ctx: BndCtx, f: Form): Form = {
                 let freshBody = freshenTierABinders(ctx, body);
                 rwTierA(ctx, effId, retTy, retTy, freshBody, true, v -> v, EmDirect, Nil)
             },
+        ExApply(callee, Cons(thunk, Nil)) -> match (callee.node, thunk.node) {
+            (ExVar("std.eff.reify"), ExAbs(Nil, _, _, body)) -> {
+                let resTy = schemeBody(lowered.ty);
+                match resTy {
+                    TyComp(TyComp(TyCon("std.result.Result"), okTy), _)
+                        if (canFuseReifyBody("std.eff.Fail", "std.eff.Fail.fail", body)) -> {
+                        let lbl = bndFresh(ctx, "reify_bnd");
+                        let effId = "$ReifyBnd$" + lbl;
+                        let rwBody = rewriteReifyAborts(lbl, effId, "std.eff.Fail.fail", true, resTy, body);
+                        let okCtorTy = TyArr(TyVoid, tyEffEmpty(), [okTy], resTy);
+                        let okWrap = mkTForm(lowered.pos, resTy, ExApply(mkTForm(lowered.pos, okCtorTy, ExVar("std.result.Ok")), [rwBody]));
+                        if (!formHasDirectExit(effId, okWrap)) okWrap
+                        else {
+                            let freshBody = freshenTierABinders(ctx, okWrap);
+                            rwTierA(ctx, effId, resTy, resTy, freshBody, true, v -> v, EmDirect, Nil)
+                        }
+                    },
+                    TyComp(TyCon("std.option.Option"), okTy)
+                        if (canFuseReifyBody("std.eff.Missing", "std.eff.Missing.missing", body)) -> {
+                        let lbl = bndFresh(ctx, "reify_bnd");
+                        let effId = "$ReifyBnd$" + lbl;
+                        let rwBody = rewriteReifyAborts(lbl, effId, "std.eff.Missing.missing", false, resTy, body);
+                        let someCtorTy = TyArr(TyVoid, tyEffEmpty(), [okTy], resTy);
+                        let someWrap = mkTForm(lowered.pos, resTy, ExApply(mkTForm(lowered.pos, someCtorTy, ExVar("std.option.Some")), [rwBody]));
+                        if (!formHasDirectExit(effId, someWrap)) someWrap
+                        else {
+                            let freshBody = freshenTierABinders(ctx, someWrap);
+                            rwTierA(ctx, effId, resTy, resTy, freshBody, true, v -> v, EmDirect, Nil)
+                        }
+                    },
+                    _ -> lowered,
+                }
+            },
+            _ -> lowered,
+        },
         _ -> lowered,
     }
 }
