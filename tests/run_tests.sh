@@ -38016,7 +38016,7 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/ml_syntax_cleanup.sh
 PASS=$((PASS + 1))
 
-# 150. S0-2: First-class typed `ExTry` inference & linear fail-closed Core `try_lower`
+# 150. S0-2 / W0-C: First-class typed `ExTry` inference, Tier-A boundary `?` lowering & `ExHandle` barrier diagnostics
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/core_try_lower.sh
 PASS=$((PASS + 1))
 
