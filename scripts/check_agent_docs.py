@@ -103,8 +103,15 @@ def check_prelude_ceiling(errors: list[str]) -> None:
             f"preludePrimSpecs() has {len(entries)} entries, exceeding ceiling {MAX_PRELUDE_PRIMS}; "
             "place new APIs in std.*/sys.* instead of growing the global prelude."
         )
-    dep_m = re.search(r"pub def deprecatedSymbolHint.*?^\s*else None", unify_src, flags=re.S | re.M)
-    dep_names = set(re.findall(r'rawName == "([^"]+)"', dep_m.group(0))) if dep_m else set()
+    tbl_m = re.search(r"def buildDeprecatedSymbolHints\(\):.*?\n\}", unify_src, flags=re.S)
+    if tbl_m:
+        tbl_text = tbl_m.group(0)
+        dep_names = set(re.findall(r'\("([^"]+)",\s*(?:"|\()', tbl_text))
+        for grp in re.findall(r"\(\[([^\]]+)\],", tbl_text):
+            dep_names.update(re.findall(r'"([^"]+)"', grp))
+    else:
+        dep_m = re.search(r"pub def deprecatedSymbolHint.*?^\s*else None", unify_src, flags=re.S | re.M)
+        dep_names = set(re.findall(r'rawName == "([^"]+)"', dep_m.group(0))) if dep_m else set()
     active = [
         nm for nm in entries
         if not nm.startswith("__") and not nm.startswith("$gs$") and nm not in dep_names

@@ -9,9 +9,8 @@ use std.list.{listRev, listAppend, listLen, listFilter, listMap}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecToList}
 use std.map.{Map, mapNew, mapWithCapacity, mapIsEmpty, mapGet, mapInsert, mapContains, mapRemove, mapLen, mapKeys}
 use std.str.{intToStr, strStartsWith, strContains}
-use std.conc.{Task, spawn, waitAll, chanUnbounded, chanSend, chanRecv, chanClose}
+use par_pool.{computeChunkLayout, parMapChunksWithInit}
 use host_ffi.resolveWorkerMaxJobs
-use sys.gc.{pin, unpin}
 use builtins.isFreestandingMode
 use ast.{
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
@@ -1901,26 +1900,6 @@ def analyzeOneFnEscape(
     }
 }
 
-def parEscapeSplitChunks(tasks: List (Int, String), chunkSz: Int): List (List (Int, String)) = {
-    let chunksRev: Cell (List (List (Int, String))) = cell Nil;
-    let curRev: Cell (List (Int, String)) = cell Nil;
-    let curLen = cell 0;
-    forEach(tasks, t -> {
-        curRev <- Cons(t, @curRev);
-        curLen <- @curLen + 1;
-        if (@curLen >= chunkSz) {
-            chunksRev <- Cons(listRev(@curRev), @chunksRev);
-            curRev <- Nil;
-            curLen <- 0
-        }
-    });
-    match @curRev {
-        Nil -> (),
-        xs -> chunksRev <- Cons(listRev(xs), @chunksRev),
-    };
-    listRev(@chunksRev)
-}
-
 def runEscapePhase2Parallel(
     fns: Map String FunDef,
     fnNames: List String,
@@ -1963,24 +1942,13 @@ def runEscapePhase2Parallel(
     });
     let tasks = listRev(@tasksRev);
     let nTasks = @idxCell;
-    let maxW = if (maxJobs > 8) 8 else maxJobs;
-    let byWork = (nTasks + 15) / 16;
-    let effWorkers = if (byWork < maxW) byWork else maxW;
-    let targetChunks = effWorkers * 6;
-    let rawChunkSz = nTasks / targetChunks;
-    let chunkSz = if (rawChunkSz < 16) 16 else if (rawChunkSz > 64) 64 else rawChunkSz;
-    let chunks = parEscapeSplitChunks(tasks, chunkSz);
-    let nChunks = listLen(chunks);
-    let workers = if (effWorkers > nChunks) nChunks else effWorkers;
-    let reqCh = chanUnbounded();
-    let resCh = chanUnbounded();
-    forEach(chunks, ch -> { let _ = chanSend(reqCh, ch); () });
-    chanClose(reqCh);
-    let workerTasksRev: Cell (List (Task Void)) = cell Nil;
-    let pinsRev = cell Nil;
-    let wi = cell 0;
-    while (@wi < workers) {
-        let t = spawn(() -> {
+    let (effWorkers, chunkSz) = computeChunkLayout(nTasks, maxJobs);
+    let results: MutArray (Option ParEscapeFnResult) = arrayNew(nTasks, None);
+    parMapChunksWithInit(
+        tasks,
+        effWorkers,
+        chunkSz,
+        _ -> {
             let wFns: Map String FunDef = mapWithCapacity(listLen(snap.pesFns) + 16);
             forEach(snap.pesFns, kv -> { let (k, v) = kv; mapInsert(wFns, k, v) });
             let wExt: Map String ExternDef = mapWithCapacity(listLen(snap.pesExterns) + 16);
@@ -1997,43 +1965,20 @@ def runEscapePhase2Parallel(
                 let (k, (immArr, immFvArr)) = kv;
                 mapInsert(wPe, k, EscapeTable { etRanks: thawIntArray(immArr), etFvRanks: thawIntArray(immFvArr) })
             });
-            let running = cell true;
-            while (@running) {
-                match chanRecv(reqCh) {
-                    None -> running <- false,
-                    Some(chunk) -> {
-                        let outRev: Cell (List ParEscapeFnResult) = cell Nil;
-                        forEach(chunk, item -> {
-                            let (idx, fnm) = item;
-                            forEach(mapGet(wFns, fnm), (fd: FunDef) ->
-                                outRev <- Cons(analyzeOneFnEscape(idx, fnm, fd, wFns, wExt, wRec, wLayoutEnv, wPe, snap.pesAllowCellOps, snap.pesAllowWithForeign, snap.pesAllowWithAlloca), @outRev)
-                            )
-                        });
-                        let _ = chanSend(resCh, listRev(@outRev));
-                        ()
-                    },
-                }
+            (wFns, wExt, wRec, wLayoutEnv, wPe)
+        },
+        (wEnv, item) -> {
+            let (wFns, wExt, wRec, wLayoutEnv, wPe) = wEnv;
+            let (idx, fnm) = item;
+            match mapGet(wFns, fnm) {
+                Some(fd) ->
+                    Some(analyzeOneFnEscape(idx, fnm, fd, wFns, wExt, wRec, wLayoutEnv, wPe, snap.pesAllowCellOps, snap.pesAllowWithForeign, snap.pesAllowWithAlloca)),
+                None -> None,
             }
-        });
-        let tp = pin(t);
-        pinsRev <- Cons(tp, @pinsRev);
-        workerTasksRev <- Cons(t, @workerTasksRev);
-        wi <- @wi + 1
-    };
-    let results: MutArray (Option ParEscapeFnResult) = arrayNew(nTasks, None);
-    let doneChunks = cell 0;
-    while (@doneChunks < nChunks) {
-        match chanRecv(resCh) {
-            Some(chunkRes) -> {
-                forEach(chunkRes, (r: ParEscapeFnResult) -> arraySet(results, r.pefIdx, Some(r)));
-                doneChunks <- @doneChunks + 1
-            },
-            None -> doneChunks <- nChunks,
-        }
-    };
-    let _ = waitAll(listRev(@workerTasksRev));
-    forEach(@pinsRev, p -> unpin(p));
-    chanClose(resCh);
+        },
+        (_, _) -> (),
+        rOpt -> forEach(rOpt, (r: ParEscapeFnResult) -> arraySet(results, r.pefIdx, Some(r)))
+    );
     let i = cell 0;
     while (@i < nTasks) {
         let idx = @i;

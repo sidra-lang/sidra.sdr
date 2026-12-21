@@ -1,0 +1,170 @@
+// Shared host path resolution, separator normalization, and `.sdr` tree walking (`host_path`).
+// Leaf module depending only on `std.*`, `sys.*`, and `host_ffi`.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.bytes.{bytesWithCap, bytesPushByte, bytesToString}
+use std.str.{strStartsWith, strEndsWith}
+use std.path.{pathJoin, pathDirname, pathBasename, isAbsPath}
+use sys.env.{getEnv, hostOs}
+use sys.fs.readDir
+use host_ffi.{hostRealpath, hostLstatKind}
+
+/// Resolve the user's home directory (`HOME`, falling back to `USERPROFILE`).
+pub def userHomeDir(): Option String = match getEnv("HOME") {
+    Some(h) if (strLen(h) > 0) -> Some(h),
+    _ -> match getEnv("USERPROFILE") {
+        Some(up) if (strLen(up) > 0) -> Some(up),
+        _ -> None,
+    },
+}
+
+/// Resolve Sidra's home directory (`SIDRA_HOME` > `$HOME/.sidra` > `$USERPROFILE/.sidra` > `$TEMP/.sidra`).
+pub def sidraHomeDir(): String = match getEnv("SIDRA_HOME") {
+    Some(h) if (strLen(h) > 0) -> h,
+    _ -> match userHomeDir() {
+        Some(home) -> pathJoin(home, ".sidra"),
+        None -> match getEnv("TEMP") {
+            Some(tmp) if (strLen(tmp) > 0) -> pathJoin(tmp, ".sidra"),
+            _ -> "/tmp/.sidra",
+        },
+    },
+}
+
+/// Convert all ASCII backslashes (`\`) in `p` to forward slashes (`/`), zero-alloc when none exist.
+pub def toForwardSepAlways(p: String): String = {
+    let n = strLen(p);
+    let hasBs = cell false;
+    let i = cell 0;
+    while (@i < n && !@hasBs) {
+        if (strByteAt(p, @i) == 92) { hasBs <- true };
+        i <- @i + 1
+    };
+    if (!@hasBs) p
+    else {
+        let out = bytesWithCap(n);
+        let j = cell 0;
+        while (@j < n) {
+            let b = strByteAt(p, @j);
+            bytesPushByte(out, if (b == 92) 47 else b);
+            j <- @j + 1
+        };
+        bytesToString(out)
+    }
+}
+
+/// Convert Windows path separators (`\`) to `/` on Windows; no-op on POSIX hosts.
+pub def toForwardSep(p: String): String =
+    if (hostOs() != "windows") p else toForwardSepAlways(p)
+
+/// Strip trailing `/` (and `\` on Windows) while preserving `/` and Windows drive roots (`C:\`, `C:/`).
+pub def stripTrailingSep(p: String): String = {
+    let isWin = hostOs() == "windows";
+    let endIdx = cell strLen(p);
+    while (@endIdx > 1) {
+        let idx = @endIdx - 1;
+        let b = strByteAt(p, idx);
+        let isWinDriveRoot = isWin && @endIdx == 3 && strByteAt(p, 1) == 58;
+        let isSep = b == 47 || (isWin && b == 92);
+        if (isSep && !isWinDriveRoot) endIdx <- idx
+        else endIdx <- -(@endIdx)
+    };
+    let finalLen = if (@endIdx < 0) -(@endIdx) else @endIdx;
+    if (finalLen < strLen(p)) strSlice(p, 0, finalLen) else p
+}
+
+/// Lowercase ASCII uppercase letters (`A`..`Z`) in `s`.
+pub def asciiLowerStr(s: String): String = {
+    let n = strLen(s);
+    let out = bytesWithCap(n);
+    let i = cell 0;
+    while (@i < n) {
+        let b = strByteAt(s, @i);
+        bytesPushByte(out, if (b >= 65 && b <= 90) b + 32 else b);
+        i <- @i + 1
+    };
+    bytesToString(out)
+}
+
+/// Recursively resolve the longest existing ancestor prefix of `p` via `hostRealpath`.
+/// When `resolveRelDot` is true, a bare relative file (`parent == "."`) is anchored at `hostRealpath(".")`.
+pub def resolveRealPathRec(p: String, resolveRelDot: Bool, maxDepth: Int): String =
+    if (maxDepth <= 0) p
+    else match hostRealpath(p) {
+        Some(res) -> res,
+        None -> {
+            let parent = pathDirname(p);
+            let base = pathBasename(p);
+            if (resolveRelDot && parent == "." && p != ".") {
+                match hostRealpath(".") {
+                    Some(cwd) -> pathJoin(cwd, base),
+                    None -> p,
+                }
+            } else if (parent != p && parent != "" && parent != "." && parent != "/") {
+                pathJoin(resolveRealPathRec(parent, resolveRelDot, maxDepth - 1), base)
+            } else p
+        },
+    }
+
+/// Canonicalize `p` with longest-existing ancestor resolution and forward slashes on Windows.
+pub def canonicalizePath(p: String): String =
+    toForwardSep(resolveRealPathRec(p, true, 64))
+
+/// Resolve `p` to an absolute canonical path, prepending `realpath(".")` or `PWD` for relative paths.
+pub def absPath(p: String): String = match hostRealpath(p) {
+    Some(res) -> res,
+    None -> {
+        let fullP =
+            if (isAbsPath(p)) p
+            else match hostRealpath(".") {
+                Some(cwdStr) -> pathJoin(cwdStr, p),
+                None -> match getEnv("PWD") {
+                    Some(pwd) -> pathJoin(pwd, p),
+                    None -> p,
+                },
+            };
+        let parent = pathDirname(fullP);
+        let base = pathBasename(fullP);
+        if (parent != fullP && parent != "." && parent != "/") {
+            pathJoin(absPath(parent), base)
+        } else fullP
+    },
+}
+
+/// Return true if directory entry `name` should be skipped while recursively walking Sidra source trees.
+pub def shouldSkipWalkName(name: String, skipBuildDirs: Bool): Bool =
+    name == "."
+    || name == ".."
+    || strStartsWith(name, ".")
+    || (skipBuildDirs && (name == "build" || name == "dist" || name == "target" || name == "node_modules"))
+
+/// Non-following recursive `.sdr` file collector (`lstat`): never follows symbolic links.
+pub def collectSdrFilesRec(
+    dir: String,
+    skipBuildDirs: Bool,
+    stripDotPrefix: Bool,
+    ignoreDirErrs: Bool,
+    outRev: Cell (List String)
+): Result Void String =
+    match readDir(dir) {
+        Err(e) -> if (ignoreDirErrs) Ok(()) else Err(e),
+        Ok(entries) -> {
+            for name in entries {
+                if (!shouldSkipWalkName(name, skipBuildDirs)) {
+                    let full = if (stripDotPrefix && dir == ".") name else pathJoin(dir, name);
+                    let kind = hostLstatKind(full);
+                    if (kind < 0) {
+                        if (!ignoreDirErrs) { Err("failed to stat path '" + full + "'")? }
+                    } else if (kind == 2) {
+                        match collectSdrFilesRec(full, skipBuildDirs, stripDotPrefix, ignoreDirErrs, outRev) {
+                            Ok(()) -> (),
+                            Err(e) -> if (!ignoreDirErrs) { Err(e)? },
+                        }
+                    } else if (kind == 1 && strEndsWith(name, ".sdr")) {
+                        outRev <- Cons(full, @outRev)
+                    }
+                }
+            };
+            Ok(())
+        },
+    }
