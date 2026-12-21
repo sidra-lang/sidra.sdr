@@ -11,17 +11,19 @@
 //    into Tier A via `BesResErr` / `BesOptNone` (zero `$EffRes` / `$EffSlot`).
 // 3. Rule 1 typed `?` (`ExTry`) in `Result` / `Option`-returning functions & lambdas:
 //    desugars direct `ExTry` to unwrap-or-`ExExit` (with `std.convert.from` when needed)
-//    and lowers via the exact same Tier A engine (`BesResErr` / `BesOptNone`), delegating
-//    only `ExHandle`-crossing `?` to `core.try_lower` fail-closed continuation lifting.
+//    and lowers via the exact same Tier A engine (`BesResErr` / `BesOptNone`).
+//    Rule 1 `?` crossing an `ExHandle` (`match ... effect` or Tier B `boundary`) is
+//    rejected with a 1D diagnostic guiding to Direct-Style `/ Fail E` / `/ Missing`
+//    with `reify { ... }`.
 
 use std.control.{forEach, foldl, any, all}
 use std.option.{Option, Some, None, mapOption}
 use std.list.{listRev, listAppend, listMap}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapRemove}
-use std.str.intToStr
+use std.str.{intToStr, strStartsWith}
 use ast.{
     Span, emptySpan, unionSpan,
-    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyComp, tyEffEmpty,
+    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyComp, tyEffEmpty, typesEqual,
     Scheme, ScmMono, schemeBody,
     LitBool, LitUnit,
     OpAnd, OpOr,
@@ -35,17 +37,11 @@ use ast.{
     ExBoundary, ExExit, ExMatch, ExHandle, ExField, ExTry,
     ExContract, ExLoopContract,
     patBoundNames,
-    anyChild, mapChildren, transform
+    anyChild, findMapChild, mapChildren, transform
 }
-use diag.formatSpanDiag
+use diag.{formatSpanDiag, formatSpanDiagHint}
+use parser.{formContainsTry, formContainsDirectTry}
 use infer.effects.formMentionsFreeVar
-use core.try_lower.{
-    TryKind, TkOption, TkResult, TryHandleOps,
-    formContainsTry, formContainsDirectTry,
-    shadowPrimName, shadowPrimNames, letRhsShadowedPrims,
-    mkTargetTy, mkWrapOk, mkConvertErr,
-    lowerTailHandle, liftNonTailHandle
-}
 
 data BndCtx {
     bcCounter: Cell Int,
@@ -1314,14 +1310,25 @@ def lowerFormBoundariesRec(ctx: BndCtx, f: Form): Form = {
 // Phase 2: Rule 1 `ExTry` Lowering via Unified Tier A Engine
 // ============================================================================
 
+data TryKind {
+    TkOption,
+    TkResult(Type),
+}
+
+def mkConvertErr(sp: Span, errExpr: Form, srcErrTy: Type, dstErrTy: Type): Form =
+    if (typesEqual(srcErrTy, dstErrTy)) errExpr
+    else {
+        let fromTy = TyArr(TyVoid, tyEffEmpty(), [srcErrTy], dstErrTy);
+        mkTForm(sp, dstErrTy, ExApply(mkTForm(sp, fromTy, ExVar("std.convert.from")), [errExpr]))
+    }
+
 def mkTryUnwrapOrExit(
     ctx: BndCtx,
     kind: TryKind,
     effId: String,
     sp: Span,
     okTy: Type,
-    inner: Form,
-    needFrom: Bool
+    inner: Form
 ): Form = {
     let okNm = bndFresh(ctx, "try_ok");
     let okVar = mkTForm(sp, okTy, ExVar(okNm));
@@ -1337,7 +1344,7 @@ def mkTryUnwrapOrExit(
                 _ -> e2,
             };
             let rawErr = mkTForm(sp, srcErrTy, ExVar(errNm));
-            let convErr = if (needFrom) mkConvertErr(sp, rawErr, srcErrTy, e2) else rawErr;
+            let convErr = mkConvertErr(sp, rawErr, srcErrTy, e2);
             mkTForm(sp, okTy, ExMatch(inner, [
                 MatchArm { pat: PatCtor("std.result.Ok", [PatVar(okNm, emptySpan())]), guard: None, body: okVar },
                 MatchArm { pat: PatCtor("std.result.Err", [PatVar(errNm, emptySpan())]), guard: None, body: mkTForm(sp, okTy, ExExit("$try", effId, convErr)) },
@@ -1348,168 +1355,89 @@ def mkTryUnwrapOrExit(
 
 data TryScope {
     tsKind: TryKind,
-    tsRetTy: Type,
     tsEffId: String,
-    tsEffRow: Type,
 }
 
-def mkTryHandleOps(ctx: BndCtx, kind: TryKind): TryHandleOps = TryHandleOps {
-    thoFresh: prefix -> bndFresh(ctx, prefix),
-    thoLowerScope: (retTy, effRow, sh, body) -> lowerTryScope(ctx, kind, retTy, effRow, sh, body),
-    thoLiftExpr: (effRow, sh, expr) -> liftTryExpr(ctx, kind, effRow, sh, expr),
-    thoLowerNested: (sh, f) -> walkTryForm(ctx, None, sh, false, f),
-    thoErrOut: ctx.bcErr,
+def findFirstDirectTrySpan(f: Form): Option Span = match f.node {
+    ExTry(_) -> Some(f.pos),
+    ExAbs(_, _, _, _) -> None,
+    ExContract(_, b) -> findFirstDirectTrySpan(b),
+    ExLoopContract(_, _, b) -> findFirstDirectTrySpan(b),
+    _ -> findMapChild(f, findFirstDirectTrySpan),
 }
+
+def isSyntheticBoundaryHandle(effArms: List EffectArm): Bool =
+    any(effArms, (ea: EffectArm) -> strStartsWith(ea.eaEffName, "$Boundary$"))
 
 def walkTryForm(
     ctx: BndCtx,
     scopeOpt: Option TryScope,
-    sh: List String,
-    isTail: Bool,
     f: Form
 ): Form =
     if (!formContainsTry(f)) f
     else match scopeOpt {
-        Some(_) if (!formContainsDirectTry(f)) -> walkTryForm(ctx, None, sh, false, f),
+        Some(_) if (!formContainsDirectTry(f)) -> walkTryForm(ctx, None, f),
         _ -> match f.node {
-            ExAbs(ps, rt, effOpt, body) -> lowerTryAbsForm(ctx, f, ps, rt, effOpt, body, sh),
+            ExAbs(ps, rt, effOpt, body) -> lowerTryAbsForm(ctx, f, ps, rt, effOpt, body),
             ExTry(inner) -> match scopeOpt {
                 Some(sc) -> {
-                    let cleanInner = walkTryForm(ctx, scopeOpt, sh, false, inner);
-                    mkTryUnwrapOrExit(ctx, sc.tsKind, sc.tsEffId, f.pos, schemeBody(f.ty), cleanInner, true)
+                    let cleanInner = walkTryForm(ctx, scopeOpt, inner);
+                    mkTryUnwrapOrExit(ctx, sc.tsKind, sc.tsEffId, f.pos, schemeBody(f.ty), cleanInner)
                 },
                 None -> {
                     recordBndErr(ctx.bcErr, formatSpanDiag("internal", f.pos, "internal error: direct '?' appeared outside a Result- or Option-returning scope"));
                     f
                 },
             },
-            ExHandle(scrut, valArms, effArms) -> match scopeOpt {
-                Some(sc) ->
-                    if (isTail) {
-                        lowerTailHandle(sc.tsKind, sc.tsRetTy, sc.tsEffRow, sh, mkTryHandleOps(ctx, sc.tsKind), f, scrut, valArms, effArms)
-                    } else {
-                        let liftedH = liftNonTailHandle(sc.tsKind, sc.tsEffRow, sh, mkTryHandleOps(ctx, sc.tsKind), f, scrut, valArms, effArms);
-                        mkTryUnwrapOrExit(ctx, sc.tsKind, sc.tsEffId, f.pos, schemeBody(f.ty), liftedH, false)
-                    },
-                None -> Form {
-                    pos: f.pos, ty: f.ty, annot: f.annot,
-                    node: ExHandle(
-                        walkTryForm(ctx, None, sh, false, scrut),
-                        listMap(valArms, (a: MatchArm) -> {
-                            let aSh = shadowPrimNames(sh, patBoundNames(a.pat, Nil));
-                            MatchArm {
-                                pat: a.pat,
-                                guard: mapOption(a.guard, g -> walkTryForm(ctx, None, aSh, false, g)),
-                                body: walkTryForm(ctx, None, aSh, false, a.body),
-                            }
-                        }),
-                        listMap(effArms, (ea: EffectArm) -> {
-                            let pns0 = foldl(ea.eaArgPats, Nil, (acc, p) -> patBoundNames(p, acc));
-                            let eSh = match ea.eaContVar {
-                                Some(k) -> shadowPrimName(shadowPrimNames(sh, pns0), k),
-                                None -> shadowPrimNames(sh, pns0),
-                            };
-                            EffectArm {
-                                eaGuard: mapOption(ea.eaGuard, g -> walkTryForm(ctx, None, eSh, false, g)),
-                                eaBody: walkTryForm(ctx, None, eSh, false, ea.eaBody),
-                                ..ea
-                            }
-                        })
-                    ),
+            ExHandle(_, _, effArms) -> match scopeOpt {
+                Some(_) -> {
+                    let errSp = findFirstDirectTrySpan(f) ?? f.pos;
+                    let diagMsg =
+                        if (isSyntheticBoundaryHandle(effArms))
+                            formatSpanDiagHint(
+                                "control-flow",
+                                errSp,
+                                "'?' cannot propagate across a closure-capturing 'boundary' block in a Result/Option-returning function",
+                                "use Direct-Style '/ Fail E' or '/ Missing' inside 'reify { ... }', or exit the boundary with an explicit Result/Option value"
+                            )
+                        else
+                            formatSpanDiagHint(
+                                "control-flow",
+                                errSp,
+                                "'?' cannot propagate across a 'match ... effect' handler in a Result/Option-returning function",
+                                "use Direct-Style '/ Fail E' or '/ Missing' inside 'reify { ... }', evaluate '?' outside the handler, or use a local 'boundary'/'exit'"
+                            );
+                    recordBndErr(ctx.bcErr, diagMsg);
+                    f
                 },
-            },
-            ExLet(vd, val, body) -> Form {
-                pos: f.pos, ty: f.ty, annot: f.annot,
-                node: ExLet(
-                    vd,
-                    walkTryForm(ctx, scopeOpt, letRhsShadowedPrims(sh, vd, val), false, val),
-                    walkTryForm(ctx, scopeOpt, shadowPrimName(sh, vd.vname), isTail, body)
-                ),
-            },
-            ExBlock(es) -> match listRev(es) {
-                Nil -> f,
-                Cons(last, restRev) -> {
-                    let nRest = listMap(listRev(restRev), st -> walkTryForm(ctx, scopeOpt, sh, false, st));
-                    let nLast = walkTryForm(ctx, scopeOpt, sh, isTail, last);
-                    Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExBlock(listAppend(nRest, [nLast])) }
-                },
-            },
-            ExIf(c, t, e) -> Form {
-                pos: f.pos, ty: f.ty, annot: f.annot,
-                node: ExIf(
-                    walkTryForm(ctx, scopeOpt, sh, false, c),
-                    walkTryForm(ctx, scopeOpt, sh, isTail, t),
-                    walkTryForm(ctx, scopeOpt, sh, isTail, e)
-                ),
-            },
-            ExMatch(scrut, arms) -> Form {
-                pos: f.pos, ty: f.ty, annot: f.annot,
-                node: ExMatch(
-                    walkTryForm(ctx, scopeOpt, sh, false, scrut),
-                    listMap(arms, (a: MatchArm) -> {
-                        let aSh = shadowPrimNames(sh, patBoundNames(a.pat, Nil));
-                        MatchArm {
-                            pat: a.pat,
-                            guard: mapOption(a.guard, g -> walkTryForm(ctx, scopeOpt, aSh, false, g)),
-                            body: walkTryForm(ctx, scopeOpt, aSh, isTail, a.body),
-                        }
-                    })
-                ),
+                None -> mapChildren(f, c -> walkTryForm(ctx, None, c)),
             },
             ExDefer(c, b) -> Form {
                 pos: f.pos, ty: f.ty, annot: f.annot,
-                node: ExDefer(
-                    walkTryForm(ctx, None, sh, false, c),
-                    walkTryForm(ctx, scopeOpt, sh, isTail, b)
-                ),
-            },
-            ExWhile(c, b) -> {
-                let nC = walkTryForm(ctx, scopeOpt, sh, false, c);
-                let nB = match b.node {
-                    ExLoopContract(invs, decs, ib) -> Form {
-                        pos: b.pos, ty: b.ty, annot: b.annot,
-                        node: ExLoopContract(
-                            listMap(invs, entry -> { let (csp, e) = entry; (csp, walkTryForm(ctx, None, sh, false, e)) }),
-                            listMap(decs, entry -> { let (csp, e) = entry; (csp, walkTryForm(ctx, None, sh, false, e)) }),
-                            walkTryForm(ctx, scopeOpt, sh, false, ib)
-                        ),
-                    },
-                    _ -> walkTryForm(ctx, scopeOpt, sh, false, b),
-                };
-                Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExWhile(nC, nB) }
-            },
-            ExFor(pat, iter, b, stopOpt) -> {
-                let nIter = walkTryForm(ctx, scopeOpt, sh, false, iter);
-                let nStop = mapOption(stopOpt, sc -> walkTryForm(ctx, scopeOpt, sh, false, sc));
-                let bSh = shadowPrimNames(sh, patBoundNames(pat, Nil));
-                let nB = match b.node {
-                    ExLoopContract(invs, decs, ib) -> Form {
-                        pos: b.pos, ty: b.ty, annot: b.annot,
-                        node: ExLoopContract(
-                            listMap(invs, entry -> { let (csp, e) = entry; (csp, walkTryForm(ctx, None, sh, false, e)) }),
-                            listMap(decs, entry -> { let (csp, e) = entry; (csp, walkTryForm(ctx, None, sh, false, e)) }),
-                            walkTryForm(ctx, scopeOpt, bSh, false, ib)
-                        ),
-                    },
-                    _ -> walkTryForm(ctx, scopeOpt, bSh, false, b),
-                };
-                Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExFor(pat, nIter, nB, nStop) }
+                node: ExDefer(walkTryForm(ctx, None, c), walkTryForm(ctx, scopeOpt, b)),
             },
             ExContract(fc, b) -> {
                 let cleanFc = FnContract {
-                    fcRequires: listMap(fc.fcRequires, entry -> { let (csp, e) = entry; (csp, walkTryForm(ctx, None, sh, false, e)) }),
-                    fcEnsures: listMap(fc.fcEnsures, (ec: EnsuresClause) -> {
-                        let eSh = match ec.ecBind { Some(bn) -> shadowPrimName(sh, bn), None -> sh };
-                        EnsuresClause { ecExpr: walkTryForm(ctx, None, eSh, false, ec.ecExpr), ..ec }
-                    }),
-                    fcDecreases: listMap(fc.fcDecreases, entry -> { let (csp, e) = entry; (csp, walkTryForm(ctx, None, sh, false, e)) }),
+                    fcRequires: listMap(fc.fcRequires, entry -> { let (csp, e) = entry; (csp, walkTryForm(ctx, None, e)) }),
+                    fcEnsures: listMap(fc.fcEnsures, (ec: EnsuresClause) ->
+                        EnsuresClause { ecExpr: walkTryForm(ctx, None, ec.ecExpr), ..ec }
+                    ),
+                    fcDecreases: listMap(fc.fcDecreases, entry -> { let (csp, e) = entry; (csp, walkTryForm(ctx, None, e)) }),
                 };
                 Form {
                     pos: f.pos, ty: f.ty, annot: f.annot,
-                    node: ExContract(cleanFc, walkTryForm(ctx, scopeOpt, sh, isTail, b)),
+                    node: ExContract(cleanFc, walkTryForm(ctx, scopeOpt, b)),
                 }
             },
-            _ -> mapChildren(f, c -> walkTryForm(ctx, scopeOpt, sh, false, c)),
+            ExLoopContract(invs, decs, ib) -> Form {
+                pos: f.pos, ty: f.ty, annot: f.annot,
+                node: ExLoopContract(
+                    listMap(invs, entry -> { let (csp, e) = entry; (csp, walkTryForm(ctx, None, e)) }),
+                    listMap(decs, entry -> { let (csp, e) = entry; (csp, walkTryForm(ctx, None, e)) }),
+                    walkTryForm(ctx, scopeOpt, ib)
+                ),
+            },
+            _ -> mapChildren(f, c -> walkTryForm(ctx, scopeOpt, c)),
         },
     }
 
@@ -1517,55 +1445,23 @@ def lowerTryScope(
     ctx: BndCtx,
     kind: TryKind,
     retTy: Type,
-    effRow: Type,
-    sh: List String,
     body: Form
 ): Form =
     if (!formContainsTry(body)) body
-    else if (!formContainsDirectTry(body)) walkTryForm(ctx, None, sh, false, body)
+    else if (!formContainsDirectTry(body)) walkTryForm(ctx, None, body)
     else {
         let effId = "$TryBnd$" + bndFresh(ctx, "try");
         let spec = match kind {
             TkOption -> BesOptNone(retTy),
             TkResult(e2) -> BesResErr(retTy, e2),
         };
-        let sc = TryScope { tsKind: kind, tsRetTy: retTy, tsEffId: effId, tsEffRow: effRow };
-        let desugared = walkTryForm(ctx, Some(sc), sh, true, body);
+        let sc = TryScope { tsKind: kind, tsEffId: effId };
+        let desugared = walkTryForm(ctx, Some(sc), body);
         if (!formHasDirectExit(effId, desugared)) desugared
         else {
             let freshBody = freshenTierABinders(ctx, desugared);
             rwTierA(ctx, effId, spec, retTy, freshBody, true, v -> v, EmDirect, Nil)
         }
-    }
-
-def liftTryExpr(
-    ctx: BndCtx,
-    kind: TryKind,
-    effRow: Type,
-    sh: List String,
-    expr: Form
-): Form =
-    if (!formContainsDirectTry(expr)) {
-        mkWrapOk(kind, walkTryForm(ctx, None, sh, false, expr))
-    } else match expr.node {
-        ExHandle(scrut, valArms, effArms) ->
-            liftNonTailHandle(kind, effRow, sh, mkTryHandleOps(ctx, kind), expr, scrut, valArms, effArms),
-        _ -> {
-            let valTy = schemeBody(expr.ty);
-            let targetTy = mkTargetTy(kind, valTy);
-            let effId = "$TryBnd$" + bndFresh(ctx, "try");
-            let spec = match kind {
-                TkOption -> BesOptNone(targetTy),
-                TkResult(e2) -> BesResErr(targetTy, e2),
-            };
-            let sc = TryScope { tsKind: kind, tsRetTy: targetTy, tsEffId: effId, tsEffRow: effRow };
-            let desugared = walkTryForm(ctx, Some(sc), sh, false, expr);
-            if (!formHasDirectExit(effId, desugared)) mkWrapOk(kind, desugared)
-            else {
-                let freshBody = freshenTierABinders(ctx, desugared);
-                rwTierA(ctx, effId, spec, targetTy, freshBody, true, v -> mkWrapOk(kind, v), EmDirect, Nil)
-            }
-        },
     }
 
 def lowerTryAbsForm(
@@ -1574,31 +1470,29 @@ def lowerTryAbsForm(
     ps: List VarDecl,
     rt: Option Type,
     effOpt: Option Type,
-    body: Form,
-    outerSh: List String
+    body: Form
 ): Form = {
-    let bodySh = shadowPrimNames(outerSh, listMap(ps, (p: VarDecl) -> p.vname));
-    let (absEff, retTyOpt) = match schemeBody(f.ty) {
-        TyArr(_, ef, _, r) -> (ef, Some(r)),
-        _ -> (tyEffEmpty(), None),
+    let retTyOpt = match schemeBody(f.ty) {
+        TyArr(_, _, _, r) -> Some(r),
+        _ -> None,
     };
     let newBody = match retTyOpt {
         Some(retTy) -> match retTy {
             TyComp(TyCon("std.option.Option"), _) ->
-                lowerTryScope(ctx, TkOption, retTy, absEff, bodySh, body),
+                lowerTryScope(ctx, TkOption, retTy, body),
             TyComp(TyComp(TyCon("std.result.Result"), _), e2) ->
-                lowerTryScope(ctx, TkResult(e2), retTy, absEff, bodySh, body),
-            _ -> walkTryForm(ctx, None, bodySh, false, body),
+                lowerTryScope(ctx, TkResult(e2), retTy, body),
+            _ -> walkTryForm(ctx, None, body),
         },
-        None -> walkTryForm(ctx, None, bodySh, false, body),
+        None -> walkTryForm(ctx, None, body),
     };
     Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExAbs(ps, rt, effOpt, newBody) }
 }
 
-pub def lowerFormBoundariesAndTries(f: Form, topShadowedPrims: List String, errOut: Cell (Option String)): Form =
+pub def lowerFormBoundariesAndTries(f: Form, errOut: Cell (Option String)): Form =
     if (!formContainsBoundaryOrTry(f)) f
     else {
         let ctx = BndCtx { bcCounter: cell 0, bcErr: errOut };
         let f1 = if (formContainsBoundary(f)) lowerFormBoundariesRec(ctx, f) else f;
-        if (formContainsTry(f1)) walkTryForm(ctx, None, topShadowedPrims, false, f1) else f1
+        if (formContainsTry(f1)) walkTryForm(ctx, None, f1) else f1
     }

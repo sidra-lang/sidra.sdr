@@ -1,11 +1,10 @@
 #!/bin/sh
-# Typed `ExTry` Inference & Core `try_lower` Comprehensive Test Suite
+# Typed `ExTry` Inference & Core Tier-A Boundary `?` Lowering Test Suite
 # Covers:
-# 1. Effect operation guard boundaries (direct `?` rejected; lifted-handler continuation in guard rejected;
-#    ordinary guard + defer cleanup + nested lambda `?` accepted).
-# 2. Type-driven, strictly fail-closed non-tail `ExHandle` lifting (homogeneous joins & aliases accepted;
-#    mixed branches, tuple-pack-unpack, nested-handle escape, closure capture, outer-k mix, defer use rejected
-#    consistently in both `sidra check` and `sidra build`).
+# 1. Effect operation guard boundaries (direct `?` rejected; ordinary guard + nested lambda `?` accepted).
+# 2. Rule 1 `?` across `ExHandle` / Tier B `boundary` rejected with 1D diagnostic guiding to
+#    Direct-Style `/ Fail E` / `/ Missing` + `reify { ... }`; Rule 1 `?` outside `ExHandle` and
+#    Direct-Style Rule 2 `?` across `ExHandle` (including L1/L2/L3 + `defer` + `From`) pass all backends.
 # 3. Linear O(n) consecutive refutable `?`-guard lowering (ordinary 8-arm, `for`+`break` 8-arm,
 #    `for`+`continue` 8-arm, pattern-binding 8-arm: exact Core match & `g` reference counts).
 # 4. Typed `ExTry` semantics: multi-hop type aliases, `std.convert.From`, `ExFor.annot` preservation,
@@ -139,68 +138,24 @@ def main(): Void = ()
 EOF
 assert_reject_check_and_build "t1a_eff_guard_try" "$TMP_DIR/t1a_eff_guard_try.sdr" "operation guard"
 
-# 1b. R3 P1-1: non-tail lifted handler guard calling implicit `resume(true)` rejected
-cat > "$TMP_DIR/t1b_lifted_guard_imp_resume.sdr" << 'EOF'
-effect Ask { def ask(): Bool }
-def choose(x: Option Bool): Option Bool = {
-    let n = match Ask.ask() && x? {
-        effect Ask.ask() if (resume(true)) -> true,
-        effect Ask.ask(), _k -> false,
-    };
-    Some(n)
-}
-def main(): Void = ()
-EOF
-assert_reject_check_and_build "t1b_lifted_guard_imp_resume" "$TMP_DIR/t1b_lifted_guard_imp_resume.sdr" "operation guard"
-
-# 1c. R3 P1-1: non-tail lifted handler guard calling explicit `resumeWith(k, true)` rejected
-cat > "$TMP_DIR/t1c_lifted_guard_exp_resume.sdr" << 'EOF'
-effect Ask { def ask(): Bool }
-def choose(x: Option Bool): Option Bool = {
-    let n = match Ask.ask() && x? {
-        effect Ask.ask(), k if (resumeWith(k, true)) -> true,
-        effect Ask.ask(), _k -> false,
-    };
-    Some(n)
-}
-def main(): Void = ()
-EOF
-assert_reject_check_and_build "t1c_lifted_guard_exp_resume" "$TMP_DIR/t1c_lifted_guard_exp_resume.sdr" "operation guard"
-
-# 1d. Nested inner handler guard calling outer lifted handler's continuation rejected
-cat > "$TMP_DIR/t1d_nested_guard_outer_resume.sdr" << 'EOF'
-effect Outer { def ask(): Bool }
-effect Inner { def ping(): Bool }
-def choose(x: Option Bool): Option Bool = {
-    let n = match Outer.ask() && x? {
-        effect Outer.ask(), kOuter -> match Inner.ping() {
-            effect Inner.ping(), _kInner if (resumeWith(kOuter, true)) -> true,
-            effect Inner.ping(), _kInner -> false,
-        },
-    };
-    Some(n)
-}
-def main(): Void = ()
-EOF
-assert_reject_check_and_build "t1d_nested_guard_outer_resume" "$TMP_DIR/t1d_nested_guard_outer_resume.sdr" "operation guard"
-
-# 1e. Positive: ordinary guard + defer cleanup + outer Fail + nested lambda `?` in guard
-cat > "$TMP_DIR/t1e_eff_guard_ok.sdr" << 'EOF'
+# 1b. Direct-Style `reify { ... }` equivalent of guarded handler + defer + outer Fail,
+#     plus nested lambda `?` inside an operation guard (no outer `?` crossing `ExHandle`)
+cat > "$TMP_DIR/t1b_eff_guard_reify_and_nested_lam_ok.sdr" << 'EOF'
 use std.str.intToStr
 effect Ask { def ask(v: Int): Int }
 effect Fail { def fail(msg: String): Never }
 
-def runMixedInner(flag: Bool, doFail: Bool, x: Option Int, log: Cell Int): Option Int / Fail = {
-    let n = match {
-        defer { log <- @log + 1 };
-        Ask.ask(10) + x?
-    } {
-        v -> v,
-        effect Ask.ask(v) if (if (doFail) Fail.fail("stop") else flag) -> @log * 10 + v,
-        effect Ask.ask(_), k -> resumeWith(k, 2),
-    };
-    Some(n)
-}
+def runMixedInner(flag: Bool, doFail: Bool, x: Option Int, log: Cell Int): Option Int / Fail =
+    reify {
+        match {
+            defer { log <- @log + 1 };
+            Ask.ask(10) + x?
+        } {
+            v -> v,
+            effect Ask.ask(v) if (if (doFail) Fail.fail("stop") else flag) -> @log * 10 + v,
+            effect Ask.ask(_), k -> resumeWith(k, 2),
+        }
+    }
 
 def runMixed(flag: Bool, doFail: Bool, x: Option Int): String = {
     let log = cell 0;
@@ -213,7 +168,8 @@ def runMixed(flag: Bool, doFail: Bool, x: Option Int): String = {
 }
 
 def nestedLamInGuard(x: Option Int): Option Int = {
-    let n = match Ask.ask(10) + x? {
+    let v0 = x?;
+    let n = match Ask.ask(10) + v0 {
         v -> v,
         effect Ask.ask(v) if (match ((o: Option Int) -> Some(o? + 1))(Some(v)) { Some(11) -> true, _ -> false }) -> resume(10),
         effect Ask.ask(_) -> resume(20),
@@ -232,28 +188,147 @@ def main(): Void = {
     printLn(a + "|" + b + "|" + c + "|" + d + "|" + e)
 }
 EOF
-run_all_backends "t1e_eff_guard_ok" "$TMP_DIR/t1e_eff_guard_ok.sdr" "20/1|7/1|N/1|stop/1|15,N"
+run_all_backends "t1b_eff_guard_reify_and_nested_lam_ok" "$TMP_DIR/t1b_eff_guard_reify_and_nested_lam_ok.sdr" "20/1|7/1|N/1|stop/1|15,N"
 
-echo "--- [core_try_lower] 2. Type-driven fail-closed non-tail ExHandle lifting ---"
+echo "--- [core_try_lower] 2. Rule 1 '?' across ExHandle rejection & Direct-Style reify parity ---"
 
-# 2a. Positive: direct resume (tail + non-tail), explicit k, saved alias, reverse order,
-#     discontinue/tryDiscontinue aliases, homogeneous if/match joins, shadowing
-cat > "$TMP_DIR/t2a_lifted_handle_pos.sdr" << 'EOF'
+# 2a. Negative: Rule 1 `?` crossing non-tail `ExHandle` (Option) rejected with 1D diagnostic + hint
+cat > "$TMP_DIR/t2a_rule1_nontail_handle_opt.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def run(x: Option Int): Option Int = {
+    let n = match Ask.ask() + x? {
+        v -> v,
+        effect Ask.ask() -> resume(10),
+    };
+    Some(n)
+}
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t2a_rule1_nontail_handle_opt_msg" "$TMP_DIR/t2a_rule1_nontail_handle_opt.sdr" "cannot propagate across a 'match ... effect' handler"
+assert_reject_check_and_build "t2a_rule1_nontail_handle_opt_hint" "$TMP_DIR/t2a_rule1_nontail_handle_opt.sdr" "reify { ... }"
+
+# 2b. Negative: Rule 1 `?` crossing non-tail `ExHandle` (Result) rejected across all 4 modes
+cat > "$TMP_DIR/t2b_rule1_nontail_handle_res.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def run(x: Result Int String): Result Int String = {
+    let n = match Ask.ask() + x? {
+        v -> v,
+        effect Ask.ask() -> resume(10),
+    };
+    Ok(n)
+}
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t2b_rule1_nontail_handle_res" "$TMP_DIR/t2b_rule1_nontail_handle_res.sdr" "cannot propagate across a 'match ... effect' handler"
+
+# 2c. Negative: Rule 1 `?` crossing tail `ExHandle` in scrutinee rejected
+cat > "$TMP_DIR/t2c_rule1_tail_handle_scrut.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def run(x: Option Int): Option Int =
+    match Ask.ask() + x? {
+        v -> Some(v),
+        effect Ask.ask() -> resume(10),
+    }
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t2c_rule1_tail_handle_scrut" "$TMP_DIR/t2c_rule1_tail_handle_scrut.sdr" "cannot propagate across a 'match ... effect' handler"
+
+# 2d. Negative: Rule 1 `?` inside `ExHandle` value arm rejected (tail & non-tail)
+cat > "$TMP_DIR/t2d_rule1_handle_val_arm.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def run(x: Option Int): Option Int =
+    match Ask.ask() {
+        v -> Some(v + x?),
+        effect Ask.ask() -> resume(10),
+    }
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t2d_rule1_handle_val_arm" "$TMP_DIR/t2d_rule1_handle_val_arm.sdr" "cannot propagate across a 'match ... effect' handler"
+
+# 2e. Negative: Rule 1 `?` inside `ExHandle` effect arm rejected (tail & non-tail)
+cat > "$TMP_DIR/t2e_rule1_handle_eff_arm.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def run(x: Option Int): Option Int =
+    match Ask.ask() {
+        v -> Some(v),
+        effect Ask.ask() -> {
+            let y = x?;
+            resume(y)
+        },
+    }
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t2e_rule1_handle_eff_arm" "$TMP_DIR/t2e_rule1_handle_eff_arm.sdr" "cannot propagate across a 'match ... effect' handler"
+
+# 2f. Negative: Rule 1 `?` crossing closure-capturing Tier B `boundary` rejected cleanly
+cat > "$TMP_DIR/t2f_rule1_tier_b_boundary.sdr" << 'EOF'
+use std.control.forEach
+def run(xs: List Int, x: Option Int): Option Int = {
+    let n = boundary done {
+        forEach(xs, i -> if (i == 0) exit done 99);
+        x?
+    };
+    Some(n)
+}
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t2f_rule1_tier_b_boundary_msg" "$TMP_DIR/t2f_rule1_tier_b_boundary.sdr" "closure-capturing 'boundary'"
+assert_reject_check_and_build "t2f_rule1_tier_b_boundary_hint" "$TMP_DIR/t2f_rule1_tier_b_boundary.sdr" "reify { ... }"
+
+# 2g. Order-independence invariant: swapped effect arm order rejects identically
+cat > "$TMP_DIR/t2g_order_indep_a.sdr" << 'EOF'
+effect A { def a(): Int }
+effect B { def b(): Int }
+def run(x: Option Int): Option Int = {
+    let n = match A.a() + B.b() + x? {
+        effect A.a() -> resume(1),
+        effect B.b() -> resume(2),
+    };
+    Some(n)
+}
+def main(): Void = ()
+EOF
+cat > "$TMP_DIR/t2g_order_indep_b.sdr" << 'EOF'
+effect B { def b(): Int }
+effect A { def a(): Int }
+def run(x: Option Int): Option Int = {
+    let n = match A.a() + B.b() + x? {
+        effect B.b() -> resume(2),
+        effect A.a() -> resume(1),
+    };
+    Some(n)
+}
+def main(): Void = ()
+EOF
+assert_reject_check_and_build "t2g_order_indep_a" "$TMP_DIR/t2g_order_indep_a.sdr" "cannot propagate across a 'match ... effect' handler"
+assert_reject_check_and_build "t2g_order_indep_b" "$TMP_DIR/t2g_order_indep_b.sdr" "cannot propagate across a 'match ... effect' handler"
+
+# 2h. Positive: Direct-Style `reify { ... }` (`Missing` & `Fail E` + `From`) crossing `ExHandle`
+#     with implicit `resume`, non-tail `resume`, explicit `, k`, `resumeWith`/`discontinue`/`tryDiscontinue`
+#     aliases, continuation joins, closure-captured `resume`, and LIFO `defer` across all 4 backends
+cat > "$TMP_DIR/t2h_reify_crossing_handle_pos.sdr" << 'EOF'
 use std.str.intToStr
+use std.eff.{Fail, Missing}
+
 effect Step { def get(): Int }
 
-def runImp(x: Option Int): Option Int = {
-    let n = match { let a = Step.get(); a + x? } {
+data LowE(Int)
+data HighE(Int)
+instance From LowE HighE {
+    def from(e: LowE): HighE = match e { LowE(n) -> HighE(n + 100) }
+}
+
+def runImp(x: Option Int): Option Int = reify {
+    match { let a = Step.get(); a + x? } {
         v -> v,
         effect Step.get() -> {
             let v = resume(10);
             v + 1
         },
-    };
-    Some(n)
+    }
 }
 
-def runExpAliasOrderA(x: Option Int): Option Int = {
+def runExpAlias(x: Option Int): Option Int = reify {
     let n = match { let a = Step.get(); a + x? } {
         v -> v,
         effect Step.get(), k -> {
@@ -262,24 +337,12 @@ def runExpAliasOrderA(x: Option Int): Option Int = {
             f(saved, 20)
         },
     };
-    Some(n + 1)
+    n + 1
 }
 
-def runExpAliasOrderB(x: Option Int): Option Int = {
-    let n = match { let a = Step.get(); a + x? } {
-        v -> v,
-        effect Step.get(), k -> {
-            let f = resumeWith;
-            let saved = k;
-            f(saved, 20)
-        },
-    };
-    Some(n + 1)
-}
-
-def runDiscAliases(useTry: Bool, x: Option Int): Option Int = {
+def runDiscAliases(useTry: Bool, x: Option Int): Option Int = reify {
     let log = cell 0;
-    let n = match {
+    match {
         defer { log <- @log + 1 };
         let a = Step.get();
         a + x?
@@ -296,288 +359,72 @@ def runDiscAliases(useTry: Bool, x: Option Int): Option Int = {
                 200 + @log
             }
         },
-    };
-    Some(n)
+    }
 }
 
-def runHomogeneousJoin(pick: Bool, tag: Int, x: Option Int): Option Int = {
-    let n = match Step.get() + x? {
+def runJoinAndClosure(pick: Bool, x: Option Int): Option Int = reify {
+    match Step.get() + x? {
         v -> v,
         effect Step.get() -> {
-            let s1 = resume;
-            let s2 = resume;
-            let g1 = if (pick) s1 else s2;
-            let g2 = match tag { 0 -> g1, _ -> s2 };
-            g2(60)
+            let g = if (pick) resume else ((y: Int) -> y + 10);
+            let th = () -> g(60);
+            th()
         },
-    };
-    Some(n)
+    }
 }
 
-def runShadowed(x: Option Int): Option Int = {
-    let n = match Step.get() + x? {
+def runResultFrom(x: Result Int LowE): Result Int HighE = reify {
+    let log = cell 0;
+    let n = match {
+        defer { log <- @log + 1 };
+        Step.get() + x?
+    } {
         v -> v,
-        effect Step.get() -> {
-            let resume = (y: Int) -> y + 10;
-            resume(5)
-        },
+        effect Step.get() -> resume(30),
     };
-    Some(n)
+    n + @log
 }
+
+def directStyleFail(x: Result Int HighE): Int / Fail HighE =
+    match Step.get() + x? {
+        v -> v,
+        effect Step.get() -> resume(40),
+    }
 
 def fmtOpt(o: Option Int): String = match o { Some(v) -> intToStr(v), None -> "N" }
+def fmtRes(r: Result Int HighE): String = match r { Ok(v) -> "O:" + intToStr(v), Err(HighE(e)) -> "E:" + intToStr(e) }
 
 def main(): Void = {
     let out =
         fmtOpt(runImp(Some(5))) + "," + fmtOpt(runImp(None)) + "|"
-        + fmtOpt(runExpAliasOrderA(Some(5))) + "," + fmtOpt(runExpAliasOrderB(Some(5))) + "," + fmtOpt(runExpAliasOrderB(None)) + "|"
+        + fmtOpt(runExpAlias(Some(5))) + "," + fmtOpt(runExpAlias(None)) + "|"
         + fmtOpt(runDiscAliases(true, Some(5))) + "," + fmtOpt(runDiscAliases(false, Some(5))) + "|"
-        + fmtOpt(runHomogeneousJoin(true, 0, Some(6))) + "," + fmtOpt(runHomogeneousJoin(false, 1, Some(6))) + "," + fmtOpt(runHomogeneousJoin(true, 0, None)) + "|"
-        + fmtOpt(runShadowed(Some(5)));
+        + fmtOpt(runJoinAndClosure(true, Some(6))) + "," + fmtOpt(runJoinAndClosure(false, Some(6))) + "," + fmtOpt(runJoinAndClosure(true, None)) + "|"
+        + fmtRes(runResultFrom(Ok(5))) + "," + fmtRes(runResultFrom(Err(LowE(7)))) + "|"
+        + fmtRes(reify { directStyleFail(Ok(2)) }) + "," + fmtRes(reify { directStyleFail(Err(HighE(109))) });
     printLn(out)
 }
 EOF
-run_all_backends "t2a_lifted_handle_pos" "$TMP_DIR/t2a_lifted_handle_pos.sdr" "16,N|26,26,N|101,201|66,66,N|15"
+run_all_backends "t2h_reify_crossing_handle_pos" "$TMP_DIR/t2h_reify_crossing_handle_pos.sdr" "16,N|26,N|101,201|66,70,N|O:36,E:107|O:42,E:109"
 
-# 2b. Negative (R2 split.sdr): mixing implicit resume with normal function in `if`
-cat > "$TMP_DIR/t2b_split_if.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def run(pick: Bool, x: Option Int): Option Int = {
-    let n = match Ask.ask() + x? {
-        v -> v,
-        effect Ask.ask() -> {
-            let g = if (pick) resume else ((y: Int) -> y + 10);
-            g(60)
-        },
-    };
-    Some(n + 1)
-}
-def main(): Void = ()
-EOF
-assert_reject_check_and_build "t2b_split_if" "$TMP_DIR/t2b_split_if.sdr" "cannot mix"
-
-# 2c. Negative (R3 tuplejoin.sdr): packing saved continuation into tuple and unpacking inside `if`
-cat > "$TMP_DIR/t2c_tuple_pack_if.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def run(pick: Bool, x: Option Int): Option Int = {
-    let n = match Ask.ask() + x? {
-        v -> v,
-        effect Ask.ask() -> {
-            let saved = resume;
-            let g = if (pick)
-                (match (saved, 1) { pair -> match pair { (h, _) -> h } })
-                else ((y: Int) -> y + 10);
-            g(60)
-        },
-    };
-    Some(n + 1)
-}
-def main(): Void = ()
-EOF
-assert_reject_check_and_build "t2c_tuple_pack_if" "$TMP_DIR/t2c_tuple_pack_if.sdr" "handler continuation"
-
-# 2d. Negative (R3 tuplematch.sdr): packing saved continuation into tuple inside `match`
-cat > "$TMP_DIR/t2d_tuple_pack_match.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def run(pick: Bool, x: Option Int): Option Int = {
-    let n = match Ask.ask() + x? {
-        v -> v,
-        effect Ask.ask() -> {
-            let saved = resume;
-            let g = match pick {
-                true -> match (saved, 1) { pair -> match pair { (h, _) -> h } },
-                false -> ((y: Int) -> y + 10),
-            };
-            g(60)
-        },
-    };
-    Some(n + 1)
-}
-def main(): Void = ()
-EOF
-assert_reject_check_and_build "t2d_tuple_pack_match" "$TMP_DIR/t2d_tuple_pack_match.sdr" "handler continuation"
-
-# 2e. Negative (R3 nestedjoin.sdr): returning saved continuation through inner handler
-cat > "$TMP_DIR/t2e_nested_handle_escape.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-effect Ping { def ping(): Int }
-def run(pick: Bool, x: Option Int): Option Int = {
-    let n = match Ask.ask() + x? {
-        v -> v,
-        effect Ask.ask() -> {
-            let saved = resume;
-            let g = if (pick)
-                (match Ping.ping() { _ -> saved, effect Ping.ping() -> saved })
-                else ((y: Int) -> y + 10);
-            g(60)
-        },
-    };
-    Some(n + 1)
-}
-def main(): Void = ()
-EOF
-assert_reject_check_and_build "t2e_nested_handle_escape" "$TMP_DIR/t2e_nested_handle_escape.sdr" "handler continuation"
-
-# 2f. Negative: closure capturing lifted continuation
-cat > "$TMP_DIR/t2f_closure_capture.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def run(x: Option Int): Option Int = {
-    let n = match Ask.ask() + x? {
-        v -> v,
-        effect Ask.ask() -> {
-            let th = () -> resume(60);
-            th()
-        },
-    };
-    Some(n)
-}
-def main(): Void = ()
-EOF
-assert_reject_check_and_build "t2f_closure_capture" "$TMP_DIR/t2f_closure_capture.sdr" "capture"
-
-# 2g. Negative: mixing lifted explicit `k` with outer non-lifted `kOuter` of same type
-cat > "$TMP_DIR/t2g_mix_outer_k.sdr" << 'EOF'
-effect Outer { def get(): Int }
-effect Inner { def get(): Int }
-def run(pick: Bool, x: Option Int): Option Int =
-    match Outer.get() {
-        v -> Some(v),
-        effect Outer.get(), kOuter -> {
-            let n = match Inner.get() + x? {
-                v -> v,
-                effect Inner.get(), kInner -> {
-                    let k2 = if (pick) kInner else kOuter;
-                    resumeWith(k2, 1)
-                },
-            };
-            Some(n)
-        },
-    }
-def main(): Void = ()
-EOF
-# Note: here kOuter has Resume Int (Option Int) while kInner has Resume Int Int, so infer already rejects;
-# also test same-answer-type outer non-lifted handler returning Int:
-cat > "$TMP_DIR/t2g_mix_outer_k_same_ty.sdr" << 'EOF'
-effect Outer { def get(): Int }
-effect Inner { def get(): Int }
-def outerHelper(pick: Bool, x: Option Int): Int =
-    match Outer.get() {
-        v -> v,
-        effect Outer.get(), kOuter -> {
-            let step = () -> {
-                let n = match Inner.get() + x? {
-                    v -> v,
-                    effect Inner.get(), kInner -> {
-                        let k2 = if (pick) kInner else kOuter;
-                        resumeWith(k2, 1)
-                    },
-                };
-                Some(n)
-            };
-            match step() { Some(v) -> v, None -> 0 }
-        },
-    }
-def main(): Void = ()
-EOF
-assert_reject_check_and_build "t2g_mix_outer_k_same_ty" "$TMP_DIR/t2g_mix_outer_k_same_ty.sdr" "cannot mix"
-
-# 2h. Negative: lifted continuation used in `defer` cleanup
-cat > "$TMP_DIR/t2h_defer_cont.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def run(x: Option Int): Option Int = {
-    let n = match Ask.ask() + x? {
-        v -> v,
-        effect Ask.ask() -> {
-            defer { let _ = resume(1); () };
-            2
-        },
-    };
-    Some(n)
-}
-def main(): Void = ()
-EOF
-assert_reject_check_and_build "t2h_defer_cont" "$TMP_DIR/t2h_defer_cont.sdr" "defer"
-
-# 2i-2m. R1 P1-1: locally shadowed `resumeWith` (direct, aliased, renamed, top-level, plain control)
-cat > "$TMP_DIR/t2i_shadowed_resume_neg.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def choose(x: Option Int): Option Int = {
-    let n = match Ask.ask() + x? {
-        effect Ask.ask(), k -> {
-            let resumeWith = (c: Resume Int Int {}, v: Int) -> { discontinue(c); v + 5 };
-            resumeWith(k, 10)
-        },
-    };
-    Some(n + 1)
-}
-def main(): Void = ()
-EOF
-assert_reject_check_and_build "t2i_shadowed_resume_neg" "$TMP_DIR/t2i_shadowed_resume_neg.sdr" "handler continuation"
-
-cat > "$TMP_DIR/t2j_shadowed_resume_alias_neg.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def choose(x: Option Int): Option Int = {
-    let n = match Ask.ask() + x? {
-        effect Ask.ask(), k -> {
-            let resumeWith = (c: Resume Int Int {}, v: Int) -> { discontinue(c); v + 5 };
-            let f = resumeWith;
-            f(k, 10)
-        },
-    };
-    Some(n + 1)
-}
-def main(): Void = ()
-EOF
-assert_reject_check_and_build "t2j_shadowed_resume_alias_neg" "$TMP_DIR/t2j_shadowed_resume_alias_neg.sdr" "handler continuation"
-
-cat > "$TMP_DIR/t2k_fake_resume_neg.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def choose(x: Option Int): Option Int = {
-    let n = match Ask.ask() + x? {
-        effect Ask.ask(), k -> {
-            let fake = (c: Resume Int Int {}, v: Int) -> { discontinue(c); v + 5 };
-            fake(k, 10)
-        },
-    };
-    Some(n + 1)
-}
-def main(): Void = ()
-EOF
-assert_reject_check_and_build "t2k_fake_resume_neg" "$TMP_DIR/t2k_fake_resume_neg.sdr" "handler continuation"
-
-cat > "$TMP_DIR/t2l_top_shadowed_resume_neg.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def resumeWith(c: Resume Int Int {}, v: Int): Int = { discontinue(c); v + 5 }
-def choose(x: Option Int): Option Int = {
-    let n = match Ask.ask() + x? {
-        effect Ask.ask(), k -> resumeWith(k, 10),
-    };
-    Some(n + 1)
-}
-def main(): Void = ()
-EOF
-assert_reject_check_and_build "t2l_top_shadowed_resume_neg" "$TMP_DIR/t2l_top_shadowed_resume_neg.sdr" "handler continuation"
-
-cat > "$TMP_DIR/t2m_shadowed_resume_plain_pos.sdr" << 'EOF'
+# 2i. Positive: Rule 1 `?` BEFORE/AFTER `ExHandle`, nested lambda `?` inside `ExHandle`,
+#     and active effect row preservation across `.try_join` + `reify`
+cat > "$TMP_DIR/t2i_rule1_around_handle_and_effect_row.sdr" << 'EOF'
 use std.str.intToStr
 effect Ask { def ask(): Int }
-def choose(): Int = {
-    let n = match Ask.ask() + 0 {
-        effect Ask.ask(), k -> {
-            let resumeWith = (c: Resume Int Int {}, v: Int) -> { discontinue(c); v + 5 };
-            resumeWith(k, 10)
+
+def aroundHandle(a: Option Int, b: Option Int): Option Int = {
+    let x = a?;
+    let h = match Ask.ask() {
+        v -> v,
+        effect Ask.ask() -> {
+            let local = (o: Option Int) -> Some(o? + 10);
+            match local(Some(5)) { Some(k) -> resume(k), None -> 0 }
         },
     };
-    n + 1
+    let y = b?;
+    Some(x + h + y)
 }
-def main(): Void = printLn(intToStr(choose()) + "," + intToStr(choose()))
-EOF
-run_all_backends "t2m_shadowed_resume_plain_pos" "$TMP_DIR/t2m_shadowed_resume_plain_pos.sdr" "16,16"
-
-# 2n. R1 P1-2: `.try_join` preserves active effect row for `if`, `match`, and `ExHandle.scrut`
-cat > "$TMP_DIR/t2n_try_join_effect_row.sdr" << 'EOF'
-use std.str.intToStr
-effect Ask { def ask(): Int }
 
 def testIf(x: Option Int, take: Bool): Option Int / Ask = {
     if (take) { let _ = x?; () } else ();
@@ -592,13 +439,15 @@ def testMatch(x: Option Int, take: Bool): Option Int / Ask = {
     Some(Ask.ask())
 }
 
-def testScrut(x: Option Int, take: Bool): Option Int =
-    match {
-        if (take) { let _ = x?; () } else ();
-        Ask.ask()
-    } {
-        v -> Some(v),
-        effect Ask.ask() -> resume(42),
+def testScrutReify(x: Option Int, take: Bool): Option Int =
+    reify {
+        match {
+            if (take) { let _ = x?; () } else ();
+            Ask.ask()
+        } {
+            v -> v,
+            effect Ask.ask() -> resume(42),
+        }
     }
 
 def runWithAsk(f: () -> Option Int / Ask): Option Int =
@@ -610,155 +459,31 @@ def runWithAsk(f: () -> Option Int / Ask): Option Int =
 def fmtOpt(o: Option Int): String = match o { Some(v) -> intToStr(v), None -> "N" }
 
 def main(): Void = {
+    let r = fmtOpt(aroundHandle(Some(1), Some(2))) + "," + fmtOpt(aroundHandle(None, Some(2))) + "," + fmtOpt(aroundHandle(Some(1), None));
     let a = fmtOpt(runWithAsk(() -> testIf(Some(1), true))) + "," + fmtOpt(runWithAsk(() -> testIf(None, true))) + "," + fmtOpt(runWithAsk(() -> testIf(None, false)));
     let b = fmtOpt(runWithAsk(() -> testMatch(Some(1), true))) + "," + fmtOpt(runWithAsk(() -> testMatch(None, true))) + "," + fmtOpt(runWithAsk(() -> testMatch(None, false)));
-    let c = fmtOpt(testScrut(Some(1), true)) + "," + fmtOpt(testScrut(None, true)) + "," + fmtOpt(testScrut(None, false));
-    printLn(a + "|" + b + "|" + c)
+    let c = fmtOpt(testScrutReify(Some(1), true)) + "," + fmtOpt(testScrutReify(None, true)) + "," + fmtOpt(testScrutReify(None, false));
+    printLn(r + "|" + a + "|" + b + "|" + c)
 }
 EOF
-run_all_backends "t2n_try_join_effect_row" "$TMP_DIR/t2n_try_join_effect_row.sdr" "42,N,42|42,N,42|42,N,42"
+run_all_backends "t2i_rule1_around_handle_and_effect_row" "$TMP_DIR/t2i_rule1_around_handle_and_effect_row.sdr" "18,N,N|42,N,42|42,N,42|42,N,42"
 
-# 2o-2r. R1 P1-3: lifted continuation forbidden inside unshadowed `assert`/`assume` (never hoisted under --contracts=erase)
-cat > "$TMP_DIR/t2o_assert_lifted_resume_neg.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def run(x: Option Int): Option Int = {
-    let calls = cell 0;
-    let n = match { let v = Ask.ask(); calls <- @calls + 1; v + x? } {
-        effect Ask.ask() -> { assert(resume(10) > 0); 33 },
-    };
-    Some(n + 1)
-}
-def main(): Void = ()
-EOF
-assert_reject_check_and_build "t2o_assert_lifted_resume_neg" "$TMP_DIR/t2o_assert_lifted_resume_neg.sdr" "assert"
-
-cat > "$TMP_DIR/t2p_assume_lifted_resume_neg.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def run(x: Option Int): Option Int = {
-    let calls = cell 0;
-    let n = match { let v = Ask.ask(); calls <- @calls + 1; v + x? } {
-        effect Ask.ask() -> { assume(resume(10) > 0); 33 },
-    };
-    Some(n + 1)
-}
-def main(): Void = ()
-EOF
-assert_reject_check_and_build "t2p_assume_lifted_resume_neg" "$TMP_DIR/t2p_assume_lifted_resume_neg.sdr" "assume"
-
-cat > "$TMP_DIR/t2q_assert_lifted_exp_k_neg.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def run(x: Option Int): Option Int = {
-    let n = match Ask.ask() + x? {
-        effect Ask.ask(), k -> { assert(resumeWith(k, 10) > 0); 33 },
-    };
-    Some(n + 1)
-}
-def main(): Void = ()
-EOF
-assert_reject_check_and_build "t2q_assert_lifted_exp_k_neg" "$TMP_DIR/t2q_assert_lifted_exp_k_neg.sdr" "assert"
-
-cat > "$TMP_DIR/t2r_shadowed_assert_lifted_pos.sdr" << 'EOF'
+# 2j. Plain ExHandle controls: shadowed `resumeWith`, recursive local `resumeWith`, and `assert` erasure
+cat > "$TMP_DIR/t2j_plain_handle_controls.sdr" << 'EOF'
 use std.str.intToStr
 effect Ask { def ask(): Int }
-def run(x: Option Int): String = {
-    let calls = cell 0;
-    let r = (() -> {
-        let n = match { let v = Ask.ask(); calls <- @calls + 1; v + x? } {
-            effect Ask.ask() -> {
-                let assert = (_: Bool) -> ();
-                assert(resume(10) > 0);
-                33
-            },
-        };
-        Some(n + 1)
-    })();
-    (match r { Some(v) -> intToStr(v), None -> "N" }) + "/" + intToStr(@calls)
-}
-def main(): Void = printLn(run(Some(0)) + "," + run(None))
-EOF
-"$SIDRA_BIN" -O2 --contracts=erase --no-project --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t2r_shadowed_assert_lifted_pos.sdr" -o "$TMP_DIR/t2r_erase$EXE_EXT"
-assert_eq "t2r_shadowed_assert_erase" "34/1,N/1" "$("$TMP_DIR/t2r_erase$EXE_EXT")"
-"$SIDRA_BIN" -O2 --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t2r_shadowed_assert_lifted_pos.sdr" -o "$TMP_DIR/t2r_check$EXE_EXT"
-assert_eq "t2r_shadowed_assert_check" "34/1,N/1" "$("$TMP_DIR/t2r_check$EXE_EXT")"
 
-cat > "$TMP_DIR/t2s_plain_assert_erase_ctrl.sdr" << 'EOF'
-use std.str.intToStr
-effect Ask { def ask(): Int }
-def run(): String = {
-    let calls = cell 0;
-    let n = match { let v = Ask.ask(); calls <- @calls + 1; v } {
-        effect Ask.ask() -> { assert(resume(10) > 0); 33 },
+def shadowedResumeWith(): Int = {
+    let n = match Ask.ask() + 0 {
+        effect Ask.ask(), k -> {
+            let resumeWith = (c: Resume Int Int {}, v: Int) -> { discontinue(c); v + 5 };
+            resumeWith(k, 10)
+        },
     };
-    intToStr(n + 1) + "/" + intToStr(@calls)
+    n + 1
 }
-def main(): Void = printLn(run())
-EOF
-"$SIDRA_BIN" -O2 --contracts=erase --no-project --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t2s_plain_assert_erase_ctrl.sdr" -o "$TMP_DIR/t2s_erase$EXE_EXT"
-assert_eq "t2s_plain_assert_erase_o2" "34/0" "$("$TMP_DIR/t2s_erase$EXE_EXT")"
-"$SIDRA_BIN" -O2 --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t2s_plain_assert_erase_ctrl.sdr" -o "$TMP_DIR/t2s_check$EXE_EXT"
-assert_eq "t2s_plain_assert_check_o2" "34/1" "$("$TMP_DIR/t2s_check$EXE_EXT")"
-if command -v node >/dev/null 2>&1; then
-    "$SIDRA_BIN" --contracts=erase --no-project --target js "$TMP_DIR/t2s_plain_assert_erase_ctrl.sdr" -o "$TMP_DIR/t2s_erase.mjs"
-    assert_eq "t2s_plain_assert_erase_js" "34/0" "$(node "$TMP_DIR/t2s_erase.mjs")"
-    "$SIDRA_BIN" --contracts=check --no-project --target js "$TMP_DIR/t2s_plain_assert_erase_ctrl.sdr" -o "$TMP_DIR/t2s_check.mjs"
-    assert_eq "t2s_plain_assert_check_js" "34/1" "$(node "$TMP_DIR/t2s_check.mjs")"
-fi
 
-# 2t. R2 P1: recursive local `let resumeWith = (c, v) -> ...` shadows builtin `resumeWith` inside its own RHS
-cat > "$TMP_DIR/t2t_recursive_local_resume_shadow.sdr" << 'EOF'
-use std.str.intToStr
-effect Ask { def ask(): Int }
-def run(): Int = {
-    let resumeWith = (c: Resume Int Int {}, v: Int) -> {
-        discontinue(c);
-        if (v == 0) 5 else {
-            let inner = (x: Option Int) -> {
-                let n = match Ask.ask() + x? {
-                    effect Ask.ask(), k -> resumeWith(k, 0),
-                };
-                Some(n + 1)
-            };
-            match inner(Some(1)) { Some(z) -> z, None -> -1 }
-        }
-    };
-    match Ask.ask() {
-        effect Ask.ask(), k -> resumeWith(k, 1),
-    }
-}
-def main(): Void = printLn(intToStr(run()))
-EOF
-assert_reject_check_and_build "t2t_recursive_local_resume_shadow" "$TMP_DIR/t2t_recursive_local_resume_shadow.sdr" "first-class value"
-
-# 2u. Renamed control (`myFn`) rejects identically across all 4 entry points
-cat > "$TMP_DIR/t2u_recursive_local_renamed_shadow.sdr" << 'EOF'
-use std.str.intToStr
-effect Ask { def ask(): Int }
-def run(): Int = {
-    let myFn = (c: Resume Int Int {}, v: Int) -> {
-        discontinue(c);
-        if (v == 0) 5 else {
-            let inner = (x: Option Int) -> {
-                let n = match Ask.ask() + x? {
-                    effect Ask.ask(), k -> myFn(k, 0),
-                };
-                Some(n + 1)
-            };
-            match inner(Some(1)) { Some(z) -> z, None -> -1 }
-        }
-    };
-    match Ask.ask() {
-        effect Ask.ask(), k -> myFn(k, 1),
-    }
-}
-def main(): Void = printLn(intToStr(run()))
-EOF
-assert_reject_check_and_build "t2u_recursive_local_renamed_shadow" "$TMP_DIR/t2u_recursive_local_renamed_shadow.sdr" "first-class value"
-
-# 2v. Non-`?` recursive local `resumeWith` control succeeds across all 5 backends
-cat > "$TMP_DIR/t2v_recursive_local_resume_ctrl.sdr" << 'EOF'
-use std.str.intToStr
-effect Ask { def ask(): Int }
-def run(): Int = {
+def recLocalResumeWith(): Int = {
     let resumeWith = (c: Resume Int Int {}, v: Int) -> {
         discontinue(c);
         if (v == 0) 5 else {
@@ -775,176 +500,33 @@ def run(): Int = {
         effect Ask.ask(), k -> resumeWith(k, 1),
     }
 }
-def main(): Void = printLn(intToStr(run()))
-EOF
-run_all_backends "t2v_recursive_local_resume_ctrl" "$TMP_DIR/t2v_recursive_local_resume_ctrl.sdr" "6"
 
-# 2w. R2 P1: recursive local `let assert = (b) -> ...` shadows builtin `assert` inside its own RHS (allowed)
-cat > "$TMP_DIR/t2w_recursive_local_assert_shadow.sdr" << 'EOF'
+def main(): Void = printLn(intToStr(shadowedResumeWith()) + "," + intToStr(recLocalResumeWith()))
+EOF
+run_all_backends "t2j_plain_handle_controls" "$TMP_DIR/t2j_plain_handle_controls.sdr" "16,6"
+
+cat > "$TMP_DIR/t2k_plain_assert_erase_ctrl.sdr" << 'EOF'
 use std.str.intToStr
 effect Ask { def ask(): Int }
-def run(n: Int): Int = {
-    let c = cell 0;
-    let assert = (b: Bool) -> {
-        if (b) { c <- @c + 1 } else {
-            let f = (x: Option Int) -> {
-                let v = match Ask.ask() + x? {
-                    effect Ask.ask() -> { assert(resume(2) > 0); 0 },
-                };
-                Some(v)
-            };
-            let _ = f(Some(n));
-            ()
-        }
+def run(): String = {
+    let calls = cell 0;
+    let n = match { let v = Ask.ask(); calls <- @calls + 1; v } {
+        effect Ask.ask() -> { assert(resume(10) > 0); 33 },
     };
-    assert(false);
-    @c
+    intToStr(n + 1) + "/" + intToStr(@calls)
 }
-def main(): Void = printLn(intToStr(run(1)))
+def main(): Void = printLn(run())
 EOF
-run_all_backends "t2w_recursive_local_assert_shadow" "$TMP_DIR/t2w_recursive_local_assert_shadow.sdr" "1"
-"$SIDRA_BIN" -O2 --contracts=erase --no-project --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t2w_recursive_local_assert_shadow.sdr" -o "$TMP_DIR/t2w_erase$EXE_EXT"
-assert_eq "t2w_recursive_local_assert_erase_o2" "1" "$("$TMP_DIR/t2w_erase$EXE_EXT")"
+"$SIDRA_BIN" -O2 --contracts=erase --no-project --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t2k_plain_assert_erase_ctrl.sdr" -o "$TMP_DIR/t2k_erase$EXE_EXT"
+assert_eq "t2k_plain_assert_erase_o2" "34/0" "$("$TMP_DIR/t2k_erase$EXE_EXT")"
+"$SIDRA_BIN" -O2 --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t2k_plain_assert_erase_ctrl.sdr" -o "$TMP_DIR/t2k_check$EXE_EXT"
+assert_eq "t2k_plain_assert_check_o2" "34/1" "$("$TMP_DIR/t2k_check$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$SIDRA_BIN" --contracts=erase --no-project --target js "$TMP_DIR/t2w_recursive_local_assert_shadow.sdr" -o "$TMP_DIR/t2w_erase.mjs"
-    assert_eq "t2w_recursive_local_assert_erase_js" "1" "$(node "$TMP_DIR/t2w_erase.mjs")"
+    "$SIDRA_BIN" --contracts=erase --no-project --target js "$TMP_DIR/t2k_plain_assert_erase_ctrl.sdr" -o "$TMP_DIR/t2k_erase.mjs"
+    assert_eq "t2k_plain_assert_erase_js" "34/0" "$(node "$TMP_DIR/t2k_erase.mjs")"
+    "$SIDRA_BIN" --contracts=check --no-project --target js "$TMP_DIR/t2k_plain_assert_erase_ctrl.sdr" -o "$TMP_DIR/t2k_check.mjs"
+    assert_eq "t2k_plain_assert_check_js" "34/1" "$(node "$TMP_DIR/t2k_check.mjs")"
 fi
-
-# 2x. Renamed recursive `checker` control matches `t2w` identically
-cat > "$TMP_DIR/t2x_recursive_local_assert_ctrl.sdr" << 'EOF'
-use std.str.intToStr
-effect Ask { def ask(): Int }
-def run(n: Int): Int = {
-    let c = cell 0;
-    let checker = (b: Bool) -> {
-        if (b) { c <- @c + 1 } else {
-            let f = (x: Option Int) -> {
-                let v = match Ask.ask() + x? {
-                    effect Ask.ask() -> { checker(resume(2) > 0); 0 },
-                };
-                Some(v)
-            };
-            let _ = f(Some(n));
-            ()
-        }
-    };
-    checker(false);
-    @c
-}
-def main(): Void = printLn(intToStr(run(1)))
-EOF
-run_all_backends "t2x_recursive_local_assert_ctrl" "$TMP_DIR/t2x_recursive_local_assert_ctrl.sdr" "1"
-
-# 2y. Recursive local `resumeWith` inside explicit-k lifted arm shadows builtin `resumeWith` in RHS & body
-cat > "$TMP_DIR/t2y_recursive_local_resume_in_arm.sdr" << 'EOF'
-use std.str.intToStr
-effect Ask { def ask(): Int }
-def run(x: Option Int): Option Int = {
-    let n = match Ask.ask() + x? {
-        effect Ask.ask(), k -> {
-            let resumeWith = (m: Int) -> if (m <= 0) 7 else resumeWith(m - 1);
-            discontinue(k);
-            resumeWith(3)
-        },
-    };
-    Some(n)
-}
-def fmtOpt(o: Option Int): String = match o { Some(v) -> intToStr(v), None -> "N" }
-def main(): Void = printLn(fmtOpt(run(Some(1))) + "," + fmtOpt(run(None)))
-EOF
-run_all_backends "t2y_recursive_local_resume_in_arm" "$TMP_DIR/t2y_recursive_local_resume_in_arm.sdr" "7,7"
-
-# 2z. Non-recursive `let resumeWith = resumeWith` (non-ExAbs RHS) preserves outer builtin `resumeWith`
-cat > "$TMP_DIR/t2z_nonrec_resume_alias.sdr" << 'EOF'
-use std.str.intToStr
-effect Ask { def ask(): Int }
-def run(x: Option Int): Option Int = {
-    let n = match Ask.ask() + x? {
-        effect Ask.ask(), k -> {
-            let resumeWith = resumeWith;
-            resumeWith(k, 10)
-        },
-    };
-    Some(n + 1)
-}
-def fmtOpt(o: Option Int): String = match o { Some(v) -> intToStr(v), None -> "N" }
-def main(): Void = printLn(fmtOpt(run(Some(5))) + "," + fmtOpt(run(None)))
-EOF
-run_all_backends "t2z_nonrec_resume_alias" "$TMP_DIR/t2z_nonrec_resume_alias.sdr" "16,N"
-
-# 2aa. R3 P1: implicit-resume arm with recursive local `let resume = (m) -> ...` (does not invoke outer continuation)
-cat > "$TMP_DIR/t2aa_implicit_arm_recursive_resume.sdr" << 'EOF'
-use std.str.intToStr
-effect Ask { def ask(): Int }
-def run(x: Option Int): Option Int = {
-    let n = match Ask.ask() + x? {
-        effect Ask.ask() -> {
-            let resume = (m: Int) -> if (m <= 0) 7 else resume(m - 1);
-            resume(3)
-        },
-    };
-    Some(n)
-}
-def fmtOpt(o: Option Int): String = match o { Some(v) -> intToStr(v), None -> "N" }
-def main(): Void = printLn(fmtOpt(run(Some(1))) + "," + fmtOpt(run(None)))
-EOF
-run_all_backends "t2aa_implicit_arm_recursive_resume" "$TMP_DIR/t2aa_implicit_arm_recursive_resume.sdr" "7,7"
-
-# 2ab. R3 P1: implicit-resume arm saving outer `resume` before shadowing with recursive local `resume`
-cat > "$TMP_DIR/t2ab_implicit_arm_saved_then_rec_resume.sdr" << 'EOF'
-use std.str.intToStr
-effect Ask { def ask(): Int }
-def run(x: Option Int): Option Int = {
-    let n = match Ask.ask() + x? {
-        effect Ask.ask() -> {
-            let saved = resume;
-            let resume = (m: Int) -> if (m <= 0) 7 else resume(m - 1);
-            saved(resume(3))
-        },
-    };
-    Some(n)
-}
-def fmtOpt(o: Option Int): String = match o { Some(v) -> intToStr(v), None -> "N" }
-def main(): Void = printLn(fmtOpt(run(Some(1))) + "," + fmtOpt(run(None)))
-EOF
-run_all_backends "t2ab_implicit_arm_saved_then_rec_resume" "$TMP_DIR/t2ab_implicit_arm_saved_then_rec_resume.sdr" "8,N"
-
-# 2ac. R3 P1: nested closure defining recursive local `k` does not falsely capture outer continuation `k`
-cat > "$TMP_DIR/t2ac_nested_closure_rec_k.sdr" << 'EOF'
-use std.str.intToStr
-effect Ask { def ask(): Int }
-def run(x: Option Int): Option Int = {
-    let n = match Ask.ask() + x? {
-        effect Ask.ask(), k -> {
-            discontinue(k);
-            let calc = () -> { let k = (m: Int) -> if (m <= 0) 7 else k(m - 1); k(3) };
-            calc()
-        },
-    };
-    Some(n)
-}
-def fmtOpt(o: Option Int): String = match o { Some(v) -> intToStr(v), None -> "N" }
-def main(): Void = printLn(fmtOpt(run(Some(1))) + "," + fmtOpt(run(None)))
-EOF
-run_all_backends "t2ac_nested_closure_rec_k" "$TMP_DIR/t2ac_nested_closure_rec_k.sdr" "7,7"
-
-# 2ad. Non-recursive `let k = k` preserves outer continuation `k`
-cat > "$TMP_DIR/t2ad_nonrec_k_alias.sdr" << 'EOF'
-use std.str.intToStr
-effect Ask { def ask(): Int }
-def run(x: Option Int): Option Int = {
-    let n = match Ask.ask() + x? {
-        effect Ask.ask(), k -> {
-            let k = k;
-            resumeWith(k, 10)
-        },
-    };
-    Some(n)
-}
-def fmtOpt(o: Option Int): String = match o { Some(v) -> intToStr(v), None -> "N" }
-def main(): Void = printLn(fmtOpt(run(Some(1))) + "," + fmtOpt(run(None)))
-EOF
-run_all_backends "t2ad_nonrec_k_alias" "$TMP_DIR/t2ad_nonrec_k_alias.sdr" "11,N"
 
 echo "--- [core_try_lower] 3. Linear O(n) consecutive refutable ?-guard matches ---"
 
