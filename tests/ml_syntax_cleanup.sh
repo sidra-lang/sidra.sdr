@@ -72,6 +72,7 @@ instance Tag (Option (f Int -> Int)) { def tagStr(_) = "HFN" }
 EOF
 
 cat > "$TMP_DIR/derive_pkg/src/hktmod.sdr" << 'EOF'
+use mytag
 // Explicit bodyless instances supply higher-kinded premises `Eq (f Int)` / `Eq (HktBox f)`
 pub data HktBox f {
     inner: f Int,

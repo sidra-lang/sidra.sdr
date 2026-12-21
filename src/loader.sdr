@@ -48,7 +48,7 @@ use ast.{
 use parser.{parseFileModuleInFile, parseFileModuleInFileMulti, parseFileModuleInFileMultiRaw, formatRawParseFailure, RawParseFailure, defContainsTry}
 use builtins.isFreestandingMode
 use infer.{preludePrimSpecs, runtimePrimSpecs}
-use diag.{DiagNote, diagRegisterFile, diagRegisterBuiltinStdlibFile, diagFileCount, diagEmitLintSpanHint, diagEmitLintNoSpan, diagGetFile, formatSpanDiag, formatSpanDiagNotes, diagSetErrors, diagTakeErrors, diagResolveErrors, diagFormatErrorList}
+use diag.{DiagNote, diagRegisterFile, diagRegisterBuiltinStdlibFile, diagFileCount, diagEmitLintSpanHint, diagEmitLintNoSpan, diagGetFile, formatSpanDiag, formatSpanDiagHint, formatSpanDiagNotes, diagSetErrors, diagTakeErrors, diagResolveErrors, diagFormatErrorList}
 use stdlib_bundle.builtinModuleSource
 
 pub data PkgSpec {
@@ -69,7 +69,6 @@ pub data LoadedMod {
     defs: List (Visibility, Def),
     imports: List (Visibility, UseItem),
     qualifiedTypes: List (List String, Span),
-    submodules: List String,
 }
 
 pub data NameInfo {
@@ -111,43 +110,77 @@ def stdlibPkg(): PkgSpec = PkgSpec {
 }
 
 // ============================================================================
-// Optional In-Memory Source Overlays (used by `sidra lsp` for unsaved buffers)
+// Optional In-Memory Source Overlays & Per-Run Probe Session
 // ============================================================================
+
+data LoaderProbeSession {
+    lpsNegProbesRev: Cell (List String),
+    lpsNegProbeSeen: Map String Bool,
+    lpsDirCache: Map String (Option (Map String Bool)),
+    lpsRecordProbes: Bool,
+}
+
+data LoaderLastRun {
+    llrExports: Map String NameInfo,
+    llrSnapMeta: Option LoaderSnapMeta,
+    llrFilePkgOwners: Map Int String,
+    llrNegProbes: List String,
+}
+
+def newLoaderProbeSession(recordProbes: Bool): LoaderProbeSession = LoaderProbeSession {
+    lpsNegProbesRev: cell Nil,
+    lpsNegProbeSeen: mapNew(),
+    lpsDirCache: mapNew(),
+    lpsRecordProbes: recordProbes,
+}
 
 def gLoaderOverlays: Cell (Map String String) = cell mapNew()
 def gLoaderHasOverlays: Cell Bool = cell false
-def gLoaderLastExports: Cell (Map String NameInfo) = cell mapNew()
-def gLoaderLastSnapMeta: Cell (Option LoaderSnapMeta) = cell None
-def gLoaderFilePkgOwners: Cell (Map Int String) = cell mapNew()
-def gLoaderNegativeProbes: Cell (List String) = cell Nil
-def gLoaderNegativeProbeSeen: Cell (Map String Bool) = cell mapNew()
-def gLoaderDirEntriesCache: Cell (Map String (Option (Map String Bool))) = cell mapNew()
+def gLoaderLastRun: Cell LoaderLastRun = cell LoaderLastRun {
+    llrExports: mapNew(),
+    llrSnapMeta: None,
+    llrFilePkgOwners: mapNew(),
+    llrNegProbes: Nil,
+}
 
-pub def loaderLastPublicExports(): Map String NameInfo = @gLoaderLastExports
+pub def loaderLastPublicExports(): Map String NameInfo = (@gLoaderLastRun).llrExports
 
-pub def loaderLastSnapMeta(): Option LoaderSnapMeta = @gLoaderLastSnapMeta
+pub def loaderLastSnapMeta(): Option LoaderSnapMeta = (@gLoaderLastRun).llrSnapMeta
 
 pub def loaderHasOverlays(): Bool = @gLoaderHasOverlays
 
-pub def loaderFilePkgOwner(fileId: Int): String = match mapGet(@gLoaderFilePkgOwners, fileId) {
+pub def loaderFilePkgOwner(fileId: Int): String = match mapGet((@gLoaderLastRun).llrFilePkgOwners, fileId) {
     Some(p) -> p,
     None -> "",
 }
 
-pub def loaderNegativeProbes(): List String = listRev(@gLoaderNegativeProbes)
+pub def loaderNegativeProbes(): List String = (@gLoaderLastRun).llrNegProbes
 
-def resetLoaderProbeState(): Void = {
-    gLoaderLastSnapMeta <- None;
-    gLoaderFilePkgOwners <- mapNew();
-    gLoaderNegativeProbes <- Nil;
-    gLoaderNegativeProbeSeen <- mapNew();
-    gLoaderDirEntriesCache <- mapNew()
+def resetLoaderRunState(): LoaderProbeSession = {
+    let prev = @gLoaderLastRun;
+    gLoaderLastRun <- LoaderLastRun {
+        llrExports: prev.llrExports,
+        llrSnapMeta: None,
+        llrFilePkgOwners: mapNew(),
+        llrNegProbes: Nil,
+    };
+    newLoaderProbeSession(true)
 }
 
-def recordLoaderNegativeProbe(path: String): Void =
-    if (strLen(path) > 0 && !mapContains(@gLoaderNegativeProbeSeen, path)) {
-        mapInsert(@gLoaderNegativeProbeSeen, path, true);
-        gLoaderNegativeProbes <- Cons(path, @gLoaderNegativeProbes)
+def publishLoaderNegProbes(pstate: LoaderProbeSession): Void = {
+    let cur = @gLoaderLastRun;
+    gLoaderLastRun <- LoaderLastRun {
+        llrExports: cur.llrExports,
+        llrSnapMeta: cur.llrSnapMeta,
+        llrFilePkgOwners: cur.llrFilePkgOwners,
+        llrNegProbes: listRev(@pstate.lpsNegProbesRev),
+    }
+}
+
+def recordLoaderNegativeProbe(pstate: LoaderProbeSession, path: String): Void =
+    if (pstate.lpsRecordProbes && strLen(path) > 0 && !mapContains(pstate.lpsNegProbeSeen, path)) {
+        mapInsert(pstate.lpsNegProbeSeen, path, true);
+        pstate.lpsNegProbesRev <- Cons(path, @pstate.lpsNegProbesRev)
     }
 
 def normalizeOverlayPath(path: String): String = {
@@ -245,21 +278,14 @@ def joinKeyPrefix(prefix: String, suffix: String): String =
     else if (suffix == "") prefix
     else prefix + "." + suffix
 
-def extractModuleItems(
-    pkgOwner: String,
-    modPath: List String,
-    items: List ModuleItem,
-    inlineOutRev: Cell (List LoadedMod)
-): (List (Visibility, Def), List (Visibility, UseItem), List String) = {
+def extractModuleItems(items: List ModuleItem): (List (Visibility, Def), List (Visibility, UseItem)) = {
     let defsRev = cell Nil;
     let impsRev = cell Nil;
-    let subs = cell Nil;
-    let curKey = strJoin(modPath, ".");
     forEach(items, item -> match item {
         ModDef(vis, d) -> defsRev <- Cons((vis, d), @defsRev),
         ModUse(vis, u) -> impsRev <- Cons((vis, u), @impsRev),
     });
-    (listRev(@defsRev), listRev(@impsRev), @subs)
+    (listRev(@defsRev), listRev(@impsRev))
 }
 
 def dirContainsExactEntryInCache(
@@ -288,36 +314,48 @@ def dirContainsExactEntryInCache(
     }
 }
 
-def dirContainsExactEntry(dir: String, entry: String, useCache: Bool): Bool =
-    if (useCache) dirContainsExactEntryInCache(@gLoaderDirEntriesCache, dir, entry)
-    else dirContainsExactEntryInCache(mapNew(), dir, entry)
-
-def exactCaseSegsExistRec(curDir: String, segs: List String): Bool = match segs {
+def exactCaseSegsExistRec(
+    dirCache: Map String (Option (Map String Bool)),
+    curDir: String,
+    segs: List String
+): Bool = match segs {
     Nil -> false,
-    Cons(last, Nil) -> dirContainsExactEntry(curDir, last + ".sdr", true),
+    Cons(last, Nil) -> dirContainsExactEntryInCache(dirCache, curDir, last + ".sdr"),
     Cons(seg, rest) ->
-        if (!dirContainsExactEntry(curDir, seg, true)) false
-        else exactCaseSegsExistRec(pathJoin(curDir, seg), rest),
+        if (!dirContainsExactEntryInCache(dirCache, curDir, seg)) false
+        else exactCaseSegsExistRec(dirCache, pathJoin(curDir, seg), rest),
 }
 
-def exactCaseSegsExist(srcRoot: String, segs: List String): Bool =
+def exactCaseSegsExist(
+    dirCache: Map String (Option (Map String Bool)),
+    srcRoot: String,
+    segs: List String
+): Bool =
     if (hostOs() != "macos" && hostOs() != "windows") true
-    else exactCaseSegsExistRec(srcRoot, segs)
+    else exactCaseSegsExistRec(dirCache, srcRoot, segs)
 
-def exactCaseDirSegsExistRec(curDir: String, segs: List String): Bool = match segs {
+def exactCaseDirSegsExistRec(
+    dirCache: Map String (Option (Map String Bool)),
+    curDir: String,
+    segs: List String
+): Bool = match segs {
     Nil -> true,
     Cons(seg, rest) -> {
         let child = pathJoin(curDir, seg);
         if (isDir(child) || fileExists(child)) {
-            if (!dirContainsExactEntry(curDir, seg, true)) false
-            else exactCaseDirSegsExistRec(child, rest)
+            if (!dirContainsExactEntryInCache(dirCache, curDir, seg)) false
+            else exactCaseDirSegsExistRec(dirCache, child, rest)
         } else true
     },
 }
 
-def exactCaseDirSegsExist(srcRoot: String, segs: List String): Bool =
+def exactCaseDirSegsExist(
+    dirCache: Map String (Option (Map String Bool)),
+    srcRoot: String,
+    segs: List String
+): Bool =
     if (hostOs() != "macos" && hostOs() != "windows") true
-    else exactCaseDirSegsExistRec(srcRoot, segs)
+    else exactCaseDirSegsExistRec(dirCache, srcRoot, segs)
 
 pub def buildCanonSrcRootSet(
     rootSpec: PkgSpec,
@@ -417,50 +455,50 @@ pub def overlayExactFileExistsUnderRootsCached(
         && mapContains(@gLoaderOverlays, loaderCanonicalPath(path))
         && exactCaseExistingAncestorsUnderRootsCached(path, canonRootSet, dirCache)
 
-def resolveModFilePathInDir(srcRoot: String, segs: List String): Option String = match segs {
+def resolveModFilePathInDir(pstate: LoaderProbeSession, srcRoot: String, segs: List String): Option String = match segs {
     Nil -> None,
     _ -> {
         let p = foldl(segs, srcRoot, pathJoin);
         let directFile = p + ".sdr";
         if (fileExists(directFile)) {
-            if (exactCaseSegsExist(srcRoot, segs)) Some(directFile)
+            if (exactCaseSegsExist(pstate.lpsDirCache, srcRoot, segs)) Some(directFile)
             else {
-                recordLoaderNegativeProbe(directFile);
+                recordLoaderNegativeProbe(pstate, directFile);
                 None
             }
         } else if (@gLoaderHasOverlays
             && mapContains(@gLoaderOverlays, loaderCanonicalPath(directFile))
-            && exactCaseDirSegsExist(srcRoot, listInit(segs))) {
+            && exactCaseDirSegsExist(pstate.lpsDirCache, srcRoot, listInit(segs))) {
             Some(directFile)
         } else {
-            recordLoaderNegativeProbe(directFile);
+            recordLoaderNegativeProbe(pstate, directFile);
             None
         }
     },
 }
 
-def resolveModFilePathInDirs(roots: List String, segs: List String): Option String =
-    findMap(roots, r -> resolveModFilePathInDir(r, segs))
+def resolveModFilePathInDirs(pstate: LoaderProbeSession, roots: List String, segs: List String): Option String =
+    findMap(roots, r -> resolveModFilePathInDir(pstate, r, segs))
 
-def resolvePkgRelModFile(pkg: PkgSpec, relSegs: List String): Option String = match relSegs {
+def resolvePkgRelModFile(pstate: LoaderProbeSession, pkg: PkgSpec, relSegs: List String): Option String = match relSegs {
     Nil -> {
-        let namedOpt = if (pkg.pkgName != "") resolveModFilePathInDirs(pkg.srcRoots, [pkg.pkgName]) else None;
+        let namedOpt = if (pkg.pkgName != "") resolveModFilePathInDirs(pstate, pkg.srcRoots, [pkg.pkgName]) else None;
         match namedOpt {
             Some(fp) -> Some(fp),
-            None -> resolveModFilePathInDirs(pkg.srcRoots, Nil),
+            None -> resolveModFilePathInDirs(pstate, pkg.srcRoots, Nil),
         }
     },
-    _ -> match resolveModFilePathInDirs(pkg.srcRoots, relSegs) {
+    _ -> match resolveModFilePathInDirs(pstate, pkg.srcRoots, relSegs) {
         Some(fp) -> Some(fp),
         None ->
-            if (pkg.pkgName != "") resolveModFilePathInDirs(pkg.srcRoots, Cons(pkg.pkgName, relSegs))
+            if (pkg.pkgName != "") resolveModFilePathInDirs(pstate, pkg.srcRoots, Cons(pkg.pkgName, relSegs))
             else None,
     },
 }
 
-def findLibRootForMod(libPaths: List String, segs: List String): Option String =
-    findMap(libPaths, root -> match resolveModFilePathInDir(root, segs) {
-        Some(_) -> Some(root),
+def findLibRootForMod(pstate: LoaderProbeSession, libPaths: List String, segs: List String): Option (String, String) =
+    findMap(libPaths, root -> match resolveModFilePathInDir(pstate, root, segs) {
+        Some(fp) -> Some((root, fp)),
         None -> None,
     })
 
@@ -483,9 +521,8 @@ def registerParsedModule(
     fm: FileModule,
     cache: Map String LoadedMod,
     orderKeys: Vec String
-): List String = {
-    let inlinesRev: Cell (List LoadedMod) = cell Nil;
-    let (defs, imps, subs) = extractModuleItems(pkgOwner, keySegs, fm.items, inlinesRev);
+): Void = {
+    let (defs, imps) = extractModuleItems(fm.items);
     mapInsert(cache, canonicalKey, LoadedMod {
         key: canonicalKey,
         pkgOwner: pkgOwner,
@@ -494,61 +531,29 @@ def registerParsedModule(
         defs: defs,
         imports: imps,
         qualifiedTypes: fm.qualifiedTypes,
-        submodules: subs,
     });
-    vecPush(orderKeys, canonicalKey);
-    forEach(listRev(@inlinesRev), (im: LoadedMod) -> {
-        mapInsert(cache, im.key, im);
-        vecPush(orderKeys, im.key)
-    });
-    subs
+    vecPush(orderKeys, canonicalKey)
 }
 
-def loadCanonicalFileModRec(
+def loadEntryFileMod(
     pkg: PkgSpec,
     canonicalKey: String,
     fpath: String,
-    pkgMap: Map String PkgSpec,
     cache: Map String LoadedMod,
-    orderKeys: Vec String,
-    loadingStack: List String
-): Result Void String =
-    if (mapContains(cache, canonicalKey)) Ok(())
-    else if (listContainsStr(loadingStack, canonicalKey)) {
-        Err("Circular module dependency involving '" + canonicalKey + "'")
-    } else {
-        let src = overlayReadFile(fpath)?;
-        let fid = diagRegisterFile(fpath, src);
-        mapInsert(@gLoaderFilePkgOwners, fid, pkg.pkgId);
-        let keySegs = if (canonicalKey == "") Nil else strSplitChar(canonicalKey, '.');
-        let fm = match parseFileModuleInFileMulti(src, keySegs, fid) {
-            Ok(m) -> Ok(m),
-            Err(errs) -> {
-                diagSetErrors(errs);
-                Err(diagFormatErrorList(errs))
-            },
-        }?;
-        let subs = registerParsedModule(pkg.pkgId, fid, canonicalKey, keySegs, fm, cache, orderKeys);
-        loadExplicitSubmodules(pkg, subs, pkgMap, cache, orderKeys, Cons(canonicalKey, loadingStack))
-    }
-
-def loadExplicitSubmodules(
-    pkg: PkgSpec,
-    subs: List String,
-    pkgMap: Map String PkgSpec,
-    cache: Map String LoadedMod,
-    orderKeys: Vec String,
-    loadingStack: List String
+    orderKeys: Vec String
 ): Result Void String = {
-    for childKey in subs {
-        if (!mapContains(cache, childKey)) {
-            let relSegs = stripPkgPrefixSegs(pkg.pkgId, childKey);
-            match resolvePkgRelModFile(pkg, relSegs) {
-                Some(fp) -> loadCanonicalFileModRec(pkg, childKey, fp, pkgMap, cache, orderKeys, loadingStack)?,
-                None -> Err("Module '" + childKey + "' not found for package '" + (if (pkg.pkgName == "") "<root>" else pkg.pkgName) + "'")?,
-            }
-        }
-    };
+    let src = overlayReadFile(fpath)?;
+    let fid = diagRegisterFile(fpath, src);
+    mapInsert((@gLoaderLastRun).llrFilePkgOwners, fid, pkg.pkgId);
+    let keySegs = if (canonicalKey == "") Nil else strSplitChar(canonicalKey, '.');
+    let fm = match parseFileModuleInFileMulti(src, keySegs, fid) {
+        Ok(m) -> Ok(m),
+        Err(errs) -> {
+            diagSetErrors(errs);
+            Err(diagFormatErrorList(errs))
+        },
+    }?;
+    registerParsedModule(pkg.pkgId, fid, canonicalKey, keySegs, fm, cache, orderKeys);
     Ok(())
 }
 
@@ -750,20 +755,20 @@ def moduleDefsUseFreeAnyName(defs: List (Visibility, Def), names: List String): 
     }
 }
 
+def defUsesFormPred(d: Def, pred: Form -> Bool): Bool = match d.item {
+    ItForm(f) -> pred(f),
+    ItConcept(_, _, _, _, ms) -> any(ms, (m: MethodDecl) -> match m.mdefault { Some(b) -> pred(b), None -> false }),
+    ItInstance(_, _, _, _, ms) -> any(ms, (m: MethodImpl) -> pred(m.implBody)),
+    _ -> false,
+}
+
+def moduleUsesFormPred(defs: List (Visibility, Def), pred: Form -> Bool): Bool =
+    any(defs, entry -> { let (_, d) = entry; defUsesFormPred(d, pred) })
+
 def formUsesFor(f: Form): Bool = match f.node {
     ExFor(_, _, _, _) -> true,
     _ -> anyChild(f, formUsesFor),
 }
-
-def defUsesFor(d: Def): Bool = match d.item {
-    ItForm(f) -> formUsesFor(f),
-    ItConcept(_, _, _, _, ms) -> any(ms, (m: MethodDecl) -> match m.mdefault { Some(b) -> formUsesFor(b), None -> false }),
-    ItInstance(_, _, _, _, ms) -> any(ms, (m: MethodImpl) -> formUsesFor(m.implBody)),
-    _ -> false,
-}
-
-def moduleUsesFor(defs: List (Visibility, Def)): Bool =
-    any(defs, entry -> { let (_, d) = entry; defUsesFor(d) })
 
 def isBelowStdIter(modKey: String): Bool =
     modKey == "std.iter" || modKey == "std.option" || modKey == "std.convert"
@@ -782,16 +787,6 @@ def formUsesReify(f: Form): Bool = match f.node {
     _ -> anyChild(f, formUsesReify),
 }
 
-def defUsesReify(d: Def): Bool = match d.item {
-    ItForm(f) -> formUsesReify(f),
-    ItConcept(_, _, _, _, ms) -> any(ms, (m: MethodDecl) -> match m.mdefault { Some(b) -> formUsesReify(b), None -> false }),
-    ItInstance(_, _, _, _, ms) -> any(ms, (m: MethodImpl) -> formUsesReify(m.implBody)),
-    _ -> false,
-}
-
-def moduleUsesReify(defs: List (Visibility, Def)): Bool =
-    any(defs, entry -> { let (_, d) = entry; defUsesReify(d) })
-
 def formUsesLoopTry(f: Form): Bool = match f.node {
     ExWhile(_, _) -> anyNode(f, n -> match n.node { ExTry(_) -> true, _ -> false }),
     ExFor(_, iter, b, stopOpt) ->
@@ -801,49 +796,29 @@ def formUsesLoopTry(f: Form): Bool = match f.node {
     _ -> anyChild(f, c -> formUsesLoopTry(c)),
 }
 
-def defUsesLoopTry(d: Def): Bool = match d.item {
-    ItForm(f) -> formUsesLoopTry(f),
-    ItConcept(_, _, _, _, ms) -> any(ms, (m: MethodDecl) -> match m.mdefault { Some(b) -> formUsesLoopTry(b), None -> false }),
-    ItInstance(_, _, _, _, ms) -> any(ms, (m: MethodImpl) -> formUsesLoopTry(m.implBody)),
-    _ -> false,
-}
-
-def moduleUsesLoopTry(defs: List (Visibility, Def)): Bool =
-    any(defs, entry -> { let (_, d) = entry; defUsesLoopTry(d) })
-
 def formUsesBoundary(f: Form): Bool = match f.node {
     ExBoundary(_, _, _, _) -> true,
     _ -> anyChild(f, formUsesBoundary),
 }
 
-def defUsesBoundary(d: Def): Bool = match d.item {
-    ItForm(f) -> formUsesBoundary(f),
-    ItConcept(_, _, _, _, ms) -> any(ms, (m: MethodDecl) -> match m.mdefault { Some(b) -> formUsesBoundary(b), None -> false }),
-    ItInstance(_, _, _, _, ms) -> any(ms, (m: MethodImpl) -> formUsesBoundary(m.implBody)),
-    _ -> false,
-}
-
-def moduleUsesBoundary(defs: List (Visibility, Def)): Bool =
-    any(defs, entry -> { let (_, d) = entry; defUsesBoundary(d) })
-
 def moduleNeedsStdOption(defs: List (Visibility, Def)): Bool =
-    moduleUsesLoopTry(defs)
-    || moduleUsesBoundary(defs)
+    moduleUsesFormPred(defs, formUsesLoopTry)
+    || moduleUsesFormPred(defs, formUsesBoundary)
     || moduleDefsUseAnyName(defs, ["std.option.Some", "std.option.None"])
     || (!moduleDefinesTypeName(defs, "Option") && moduleDefsUseAnyName(defs, ["Option", "Some", "None"]))
 
 def moduleNeedsStdConvert(modKey: String, defs: List (Visibility, Def)): Bool =
     modKey != "std.convert"
-    && (moduleUsesTry(defs) || moduleUsesBoundary(defs) || moduleDefsUseFreeAnyName(defs, ["From", "from"]))
+    && (moduleUsesTry(defs) || moduleUsesFormPred(defs, formUsesBoundary) || moduleDefsUseFreeAnyName(defs, ["From", "from"]))
 
 def moduleNeedsStdResult(defs: List (Visibility, Def)): Bool =
-    moduleUsesBoundary(defs)
+    moduleUsesFormPred(defs, formUsesBoundary)
     || (!moduleDefinesTypeName(defs, "Result")
         && (moduleUsesTry(defs) || moduleDefsUseAnyName(defs, ["Result", "Ok", "Err"])))
 
 def moduleNeedsStdIter(modKey: String, defs: List (Visibility, Def)): Bool =
     !isBelowStdIter(modKey)
-    && (moduleUsesFor(defs) || moduleDefsUseFreeAnyName(defs, ["Iterable", "Cursor", "Range", "range", "iterInit", "iterHasNext", "iterElem", "iterAdvance"]))
+    && (moduleUsesFormPred(defs, formUsesFor) || moduleDefsUseFreeAnyName(defs, ["Iterable", "Cursor", "Range", "range", "iterInit", "iterHasNext", "iterElem", "iterAdvance"]))
 
 def moduleNeedsStdControl(modKey: String, defs: List (Visibility, Def)): Bool =
     !isBelowStdControl(modKey)
@@ -851,7 +826,7 @@ def moduleNeedsStdControl(modKey: String, defs: List (Visibility, Def)): Bool =
 
 def moduleNeedsStdEff(modKey: String, defs: List (Visibility, Def)): Bool =
     !isBelowStdEff(modKey)
-    && (moduleUsesReify(defs)
+    && (moduleUsesFormPred(defs, formUsesReify)
         || moduleDefsUseFreeAnyName(defs, ["Reflect", "Reify", "reflect", "reify"]))
 
 def isResolvedAutoConcept(conceptOwners: Map String String, qcn: String): Bool =
@@ -861,100 +836,7 @@ def isResolvedAutoConcept(conceptOwners: Map String String, qcn: String): Bool =
         None -> false,
     }
 
-def collectExprChainsInForm(
-    f: Form,
-    bound: List String,
-    modShadowed: Map String Bool,
-    localEffectOps: Map String Bool,
-    out: Cell (List (List String))
-): Void = match f.node {
-    ExField(base, fname) -> match flattenFieldChainPlain(base) {
-        Some((root, segs0)) -> {
-            let firstSeg = match segs0 { Cons(s, _) -> s, Nil -> fname };
-            let shadowedByEffectOp = mapContains(localEffectOps, root + "." + firstSeg);
-            if (!listContainsStr(bound, root) && !mapContains(modShadowed, root) && !shadowedByEffectOp) {
-                let modPrefix = listInit(Cons(root, listAppend(segs0, [fname])));
-                match modPrefix {
-                    Nil -> (),
-                    _ -> out <- Cons(modPrefix, @out),
-                }
-            }
-        },
-        None -> collectExprChainsInForm(base, bound, modShadowed, localEffectOps, out),
-    },
-    ExContract(fc, body) -> {
-        forEach(fc.fcRequires, entry -> { let (_, e) = entry; collectExprChainsInForm(e, bound, modShadowed, localEffectOps, out) });
-        forEach(fc.fcDecreases, entry -> { let (_, e) = entry; collectExprChainsInForm(e, bound, modShadowed, localEffectOps, out) });
-        forEach(fc.fcEnsures, (ec: EnsuresClause) -> {
-            let eb = match ec.ecBind { Some(bn) -> Cons(bn, bound), None -> bound };
-            collectExprChainsInForm(ec.ecExpr, eb, modShadowed, localEffectOps, out)
-        });
-        collectExprChainsInForm(body, bound, modShadowed, localEffectOps, out)
-    },
-    ExAbs(ps, _, _, body) ->
-        collectExprChainsInForm(body, foldl(ps, bound, (acc, vd: VarDecl) -> Cons(vd.vname, acc)), modShadowed, localEffectOps, out),
-    ExLet(vd, val, body) -> {
-        let valBound = match val.node {
-            ExAbs(_, _, _, _) -> Cons(vd.vname, bound),
-            _ -> bound,
-        };
-        collectExprChainsInForm(val, valBound, modShadowed, localEffectOps, out);
-        collectExprChainsInForm(body, Cons(vd.vname, bound), modShadowed, localEffectOps, out)
-    },
-    ExLetElse(pat, val, elseBody, body) -> {
-        collectExprChainsInForm(val, bound, modShadowed, localEffectOps, out);
-        collectExprChainsInForm(elseBody, bound, modShadowed, localEffectOps, out);
-        collectExprChainsInForm(body, patBoundNames(pat, bound), modShadowed, localEffectOps, out)
-    },
-    ExFor(pat, iter, body, stopOpt) -> {
-        collectExprChainsInForm(iter, bound, modShadowed, localEffectOps, out);
-        forEach(stopOpt, sc -> collectExprChainsInForm(sc, bound, modShadowed, localEffectOps, out));
-        let loopBound = patBoundNames(pat, bound);
-        match body.node {
-            ExLoopContract(invs, decs, innerBody) -> {
-                forEach(invs, entry -> { let (_, invF) = entry; collectExprChainsInForm(invF, bound, modShadowed, localEffectOps, out) });
-                forEach(decs, entry -> { let (_, decF) = entry; collectExprChainsInForm(decF, bound, modShadowed, localEffectOps, out) });
-                collectExprChainsInForm(innerBody, loopBound, modShadowed, localEffectOps, out)
-            },
-            _ -> collectExprChainsInForm(body, loopBound, modShadowed, localEffectOps, out),
-        }
-    },
-    ExMatch(scrut, arms) -> {
-        collectExprChainsInForm(scrut, bound, modShadowed, localEffectOps, out);
-        forEach(arms, (a: MatchArm) -> {
-            let ab = patBoundNames(a.pat, bound);
-            forEach(a.guard, g -> collectExprChainsInForm(g, ab, modShadowed, localEffectOps, out));
-            collectExprChainsInForm(a.body, ab, modShadowed, localEffectOps, out)
-        })
-    },
-    ExHandle(body, arms, earms) -> {
-        collectExprChainsInForm(body, bound, modShadowed, localEffectOps, out);
-        forEach(arms, (a: MatchArm) -> {
-            let ab = patBoundNames(a.pat, bound);
-            forEach(a.guard, g -> collectExprChainsInForm(g, ab, modShadowed, localEffectOps, out));
-            collectExprChainsInForm(a.body, ab, modShadowed, localEffectOps, out)
-        });
-        forEach(earms, (ea: EffectArm) -> {
-            let argBound = foldl(ea.eaArgPats, bound, (acc, p) -> patBoundNames(p, acc));
-            let kName = match ea.eaContVar { Some(cv) -> cv, None -> "resume" };
-            let eb = Cons(kName, argBound);
-            forEach(ea.eaGuard, g -> collectExprChainsInForm(g, eb, modShadowed, localEffectOps, out));
-            collectExprChainsInForm(ea.eaBody, eb, modShadowed, localEffectOps, out)
-        })
-    },
-    _ -> eachChild(f, c -> collectExprChainsInForm(c, bound, modShadowed, localEffectOps, out)),
-}
-
-def flattenFieldChainPlain(f: Form): Option (String, List String) = match f.node {
-    ExVar(root) -> Some((root, Nil)),
-    ExField(inner, fname) -> match flattenFieldChainPlain(inner) {
-        Some((root, segs)) -> Some((root, listAppend(segs, [fname]))),
-        None -> None,
-    },
-    _ -> None,
-}
-
-def collectCandidateModPathsFromMod(m: LoadedMod): List (List String) = {
+def collectImportModPathsFromMod(m: LoadedMod): List (List String) = {
     let seen: Map String Bool = mapNew();
     let acc: Cell (List (List String)) = cell Nil;
 
@@ -969,76 +851,20 @@ def collectCandidateModPathsFromMod(m: LoadedMod): List (List String) = {
         },
     };
 
-    let modShadowed: Map String Bool = mapNew();
     forEach(m.imports, entry -> {
         let (_, u) = entry;
         match u {
-            UseMulti(p, specs, _) -> {
-                pushCand(p);
-                forEach(specs, (sp: UseSpec) -> mapInsert(modShadowed, useSpecLocalName(sp), true))
-            },
+            UseMulti(p, _, _) -> pushCand(p),
             UseGlob(p, _, _) -> pushCand(p),
             UseSingle(p, _) -> {
-                if (listLen(p) >= 2) {
-                    pushCand(listInit(p));
-                    mapInsert(modShadowed, listLastOr(p, ""), true)
-                };
+                if (listLen(p) >= 2) pushCand(listInit(p));
                 pushCand(p)
             },
-            UseAlias(p, alias, _) -> {
+            UseAlias(p, _, _) -> {
                 if (listLen(p) >= 2) pushCand(listInit(p));
-                pushCand(p);
-                mapInsert(modShadowed, alias, true)
+                pushCand(p)
             },
         }
-    });
-
-    // Mirror `rewriteFormInMod` precedence:
-    // - Explicit imports enter `valMap`+`tyMap` (or `modAliasMap`), shadowing both
-    //   `effDirectOpt` and `resolveChainInMod`.
-    // - Lowercase local value definitions (`ItForm`, `ItExtern`, `ItConcept` methods)
-    //   skip `effDirectOpt` and always intercept via `rootIsVal`.
-    // - Uppercase local constructors/functions are NOT in `tyMap`, so `effDirectOpt`
-    //   can still resolve `UpperMod.item`; do not shadow them here.
-    // - Local `ItEffect` declarations intercept exact `Eff.op` pairs via `effDirectOpt`.
-    let isLowerRoot = (s: String) -> strLen(s) > 0 && !isUpperByte(strByteAt(s, 0));
-    let localEffectOps: Map String Bool = mapNew();
-    forEach(m.defs, entry -> {
-        let (_, d) = entry;
-        match d.item {
-            ItForm(_) -> if (isLowerRoot(d.ident)) mapInsert(modShadowed, d.ident, true),
-            ItExtern(_, _, _, _) -> if (isLowerRoot(d.ident)) mapInsert(modShadowed, d.ident, true),
-            ItConcept(_, _, _, _, ms) -> forEach(ms, (md: MethodDecl) ->
-                if (isLowerRoot(md.mname)) mapInsert(modShadowed, md.mname, true)
-            ),
-            ItEffect(_, ops) -> forEach(ops, (op: EffectOpDecl) ->
-                mapInsert(localEffectOps, d.ident + "." + op.eopName, true)
-            ),
-            _ -> (),
-        }
-    });
-
-    let exprChains: Cell (List (List String)) = cell Nil;
-    forEach(m.defs, entry -> {
-        let (_, d) = entry;
-        match d.item {
-            ItForm(f) -> collectExprChainsInForm(f, Nil, modShadowed, localEffectOps, exprChains),
-            ItConcept(_, _, _, _, ms) -> forEach(ms, (md: MethodDecl) ->
-                forEach(md.mdefault, body -> collectExprChainsInForm(body, Nil, modShadowed, localEffectOps, exprChains))
-            ),
-            ItInstance(_, _, _, _, ms) ->
-                forEach(ms, (mi: MethodImpl) -> collectExprChainsInForm(mi.implBody, Nil, modShadowed, localEffectOps, exprChains)),
-            _ -> (),
-        }
-    });
-
-    forEach(@exprChains, segs -> {
-        let preRev = cell Nil;
-        forEach(segs, s -> {
-            let nextRev = Cons(s, @preRev);
-            preRev <- nextRev;
-            pushCand(listRev(nextRev))
-        })
     });
 
     listRev(@acc)
@@ -1047,22 +873,23 @@ def collectCandidateModPathsFromMod(m: LoadedMod): List (List String) = {
 data PendingLoad {
     LoadBuiltin(String),
     LoadPkgFile(PkgSpec, String, String),
-    LoadLegacyLib(String, List String, String),
+    LoadLegacyLib(String, List String, String, String),
 }
 
 // Resolve the entry and library scopes before checking the load queue.
 // The library lookup also searches src/<package>/, even when none of the
 // anonymous entry's source roots contain the short path directly.
 def resolveLocalModule(
+    pstate: LoaderProbeSession,
     pkg: PkgSpec,
     key: String,
     segs: List String,
     pkgMap: Map String PkgSpec
 ): Option PendingLoad = {
-    let local = resolvePkgRelModFile(pkg, segs);
+    let local = resolvePkgRelModFile(pstate, pkg, segs);
     let library = if (pkg.entryLibraryId == "") None else mapGet(pkgMap, pkg.entryLibraryId);
     match library {
-        Some(lib) -> match resolvePkgRelModFile(lib, segs) {
+        Some(lib) -> match resolvePkgRelModFile(pstate, lib, segs) {
             Some(src) -> match local {
                 // A distinct entry-local helper (e.g. tests/model.sdr) wins.
                 Some(fp) if (fp != src && loaderCanonicalPath(fp) != loaderCanonicalPath(src)) ->
@@ -1076,6 +903,7 @@ def resolveLocalModule(
 }
 
 def resolveDemandImportForPkg(
+    pstate: LoaderProbeSession,
     curPkg: PkgSpec,
     curModKey: String,
     segs: List String,
@@ -1100,7 +928,7 @@ def resolveDemandImportForPkg(
                     Some(targetPkg) -> {
                         let targetKey = joinKeyPrefix(targetPkg.pkgId, strJoin(rest, "."));
                         if (mapContains(cache, targetKey)) None
-                        else match resolvePkgRelModFile(targetPkg, rest) {
+                        else match resolvePkgRelModFile(pstate, targetPkg, rest) {
                             Some(fp) -> Some(LoadPkgFile(targetPkg, targetKey, fp)),
                             None -> None,
                         }
@@ -1112,7 +940,7 @@ def resolveDemandImportForPkg(
                         if (curPkg.pkgName != "" && s0 == curPkg.pkgName) {
                             let ownKey = joinKeyPrefix(curPkg.pkgId, strJoin(rest, "."));
                             if (mapContains(cache, ownKey)) None
-                            else match resolvePkgRelModFile(curPkg, rest) {
+                            else match resolvePkgRelModFile(pstate, curPkg, rest) {
                                 Some(fp) -> Some(LoadPkgFile(curPkg, ownKey, fp)),
                                 None -> None,
                             }
@@ -1125,7 +953,7 @@ def resolveDemandImportForPkg(
                             let relChildSegs = stripPkgPrefixSegs(curPkg.pkgId, childKey);
                             let childOpt: Option PendingLoad =
                                 if (curModKey != "" && curModKey != curPkg.pkgId && !cacheModOwnedBy(cache, childKey, curPkg.pkgId)) {
-                                    resolveLocalModule(curPkg, childKey, relChildSegs, pkgMap)
+                                    resolveLocalModule(pstate, curPkg, childKey, relChildSegs, pkgMap)
                                 } else None;
 
                             match childOpt {
@@ -1133,12 +961,12 @@ def resolveDemandImportForPkg(
                                 None -> {
                                     let pkgRelKey = joinKeyPrefix(curPkg.pkgId, joined);
                                     if (cacheModOwnedBy(cache, pkgRelKey, curPkg.pkgId)) None
-                                    else match resolveLocalModule(curPkg, pkgRelKey, segs, pkgMap) {
+                                    else match resolveLocalModule(pstate, curPkg, pkgRelKey, segs, pkgMap) {
                                         Some(pl) -> Some(pl),
                                         None -> {
                                             if (!mapContains(cache, joined)) {
-                                                match findLibRootForMod(libPaths, segs) {
-                                                    Some(lroot) -> Some(LoadLegacyLib(joined, segs, lroot)),
+                                                match findLibRootForMod(pstate, libPaths, segs) {
+                                                    Some((lroot, lfp)) -> Some(LoadLegacyLib(joined, segs, lroot, lfp)),
                                                     None -> None,
                                                 }
                                             } else None
@@ -1235,6 +1063,7 @@ def parseWaveParallel(
 }
 
 def loadAllReachableModules(
+    pstate: LoaderProbeSession,
     pkgMap: Map String PkgSpec,
     cache: Map String LoadedMod,
     orderKeys: Vec String,
@@ -1260,38 +1089,25 @@ def loadAllReachableModules(
             let k = vecGetOr(orderKeys, @i, "");
             match mapGet(cache, k) {
                 Some(m) -> {
-                    if (k != "std.option" && !mapContains(cache, "std.option") && !mapContains(queuedKeys, "std.option") && moduleNeedsStdOption(m.defs)) {
-                        mapInsert(queuedKeys, "std.option", true);
-                        pendingRev <- Cons(LoadBuiltin("std.option"), @pendingRev)
-                    };
-                    if (!mapContains(cache, "std.convert") && !mapContains(queuedKeys, "std.convert") && moduleNeedsStdConvert(k, m.defs)) {
-                        mapInsert(queuedKeys, "std.convert", true);
-                        pendingRev <- Cons(LoadBuiltin("std.convert"), @pendingRev)
-                    };
-                    if (k != "std.result" && !mapContains(cache, "std.result") && !mapContains(queuedKeys, "std.result") && moduleNeedsStdResult(m.defs)) {
-                        mapInsert(queuedKeys, "std.result", true);
-                        pendingRev <- Cons(LoadBuiltin("std.result"), @pendingRev)
-                    };
-                    if (!mapContains(cache, "std.iter") && !mapContains(queuedKeys, "std.iter") && moduleNeedsStdIter(k, m.defs)) {
-                        mapInsert(queuedKeys, "std.iter", true);
-                        pendingRev <- Cons(LoadBuiltin("std.iter"), @pendingRev)
-                    };
-                    if (!mapContains(cache, "std.control") && !mapContains(queuedKeys, "std.control") && moduleNeedsStdControl(k, m.defs)) {
-                        mapInsert(queuedKeys, "std.control", true);
-                        pendingRev <- Cons(LoadBuiltin("std.control"), @pendingRev)
-                    };
-                    if (!mapContains(cache, "std.eff") && !mapContains(queuedKeys, "std.eff") && moduleNeedsStdEff(k, m.defs)) {
-                        mapInsert(queuedKeys, "std.eff", true);
-                        pendingRev <- Cons(LoadBuiltin("std.eff"), @pendingRev)
-                    };
+                    let queueBuiltin = (bk: String) ->
+                        if (!mapContains(cache, bk) && !mapContains(queuedKeys, bk)) {
+                            mapInsert(queuedKeys, bk, true);
+                            pendingRev <- Cons(LoadBuiltin(bk), @pendingRev)
+                        };
+                    if (k != "std.option" && moduleNeedsStdOption(m.defs)) queueBuiltin("std.option");
+                    if (moduleNeedsStdConvert(k, m.defs)) queueBuiltin("std.convert");
+                    if (k != "std.result" && moduleNeedsStdResult(m.defs)) queueBuiltin("std.result");
+                    if (moduleNeedsStdIter(k, m.defs)) queueBuiltin("std.iter");
+                    if (moduleNeedsStdControl(k, m.defs)) queueBuiltin("std.control");
+                    if (moduleNeedsStdEff(k, m.defs)) queueBuiltin("std.eff");
 
                     let curPkg = match mapGet(pkgMap, m.pkgOwner) {
                         Some(p) -> p,
                         None -> fallbackRoot,
                     };
-                    let cands = collectCandidateModPathsFromMod(m);
+                    let cands = collectImportModPathsFromMod(m);
                     forEach(cands, segs -> {
-                        match resolveDemandImportForPkg(curPkg, m.key, segs, pkgMap, cache, libPaths) {
+                        match resolveDemandImportForPkg(pstate, curPkg, m.key, segs, pkgMap, cache, libPaths) {
                             Some(LoadBuiltin(bk)) ->
                                 if (!mapContains(queuedKeys, bk)) {
                                     mapInsert(queuedKeys, bk, true);
@@ -1302,10 +1118,10 @@ def loadAllReachableModules(
                                     mapInsert(queuedKeys, tk, true);
                                     pendingRev <- Cons(LoadPkgFile(tp, tk, fp), @pendingRev)
                                 },
-                            Some(LoadLegacyLib(lk, lsegs, lroot)) ->
+                            Some(LoadLegacyLib(lk, lsegs, lroot, lfp)) ->
                                 if (!mapContains(queuedKeys, lk)) {
                                     mapInsert(queuedKeys, lk, true);
-                                    pendingRev <- Cons(LoadLegacyLib(lk, lsegs, lroot), @pendingRev)
+                                    pendingRev <- Cons(LoadLegacyLib(lk, lsegs, lroot, lfp), @pendingRev)
                                 },
                             None -> (),
                         }
@@ -1321,183 +1137,96 @@ def loadAllReachableModules(
         match pending {
             Nil -> keepGoing <- false,
             _ -> {
-                let pendingLen = listLen(pending);
-                if (maxJobs > 1 && pendingLen >= 2) {
-                    let preparedRev: Cell (List PreparedWaveItem) = cell Nil;
-                    let parseReqsRev: Cell (List WaveParseReq) = cell Nil;
-                    let baseFid = diagFileCount();
-                    let reqIdx = cell 0;
-                    forEach(pending, item -> match item {
-                        LoadBuiltin(bkey) ->
-                            if (!mapContains(cache, bkey)) {
-                                match builtinModuleSource(bkey) {
-                                    None -> (),
-                                    Some(bsrc) -> {
-                                        let idx = @reqIdx;
-                                        let bfid = baseFid + idx + 1;
-                                        let bsegs = strSplitChar(bkey, '.');
-                                        reqIdx <- idx + 1;
-                                        parseReqsRev <- Cons(WaveParseReq { wprIdx: idx, wprSrc: bsrc, wprSegs: bsegs, wprFileId: bfid }, @parseReqsRev);
-                                        preparedRev <- Cons(PwiBuiltin(bkey, bsegs, idx, bsrc), @preparedRev)
-                                    },
-                                }
+                let preparedRev: Cell (List PreparedWaveItem) = cell Nil;
+                let parseReqsRev: Cell (List WaveParseReq) = cell Nil;
+                let baseFid = diagFileCount();
+                let reqIdx = cell 0;
+                let queueFile = (tpkg: PkgSpec, tkey: String, fp: String) ->
+                    if (!mapContains(cache, tkey)) {
+                        match overlayReadFile(fp) {
+                            Err(e) -> preparedRev <- Cons(PwiReadErr(e), @preparedRev),
+                            Ok(src) -> {
+                                let idx = @reqIdx;
+                                let fid = baseFid + idx + 1;
+                                let keySegs = if (tkey == "") Nil else strSplitChar(tkey, '.');
+                                reqIdx <- idx + 1;
+                                parseReqsRev <- Cons(WaveParseReq { wprIdx: idx, wprSrc: src, wprSegs: keySegs, wprFileId: fid }, @parseReqsRev);
+                                preparedRev <- Cons(PwiFile(tpkg, tkey, fp, keySegs, idx, src), @preparedRev)
                             },
-                        LoadPkgFile(tpkg, tkey, fp) ->
-                            if (!mapContains(cache, tkey)) {
-                                match overlayReadFile(fp) {
-                                    Err(e) -> preparedRev <- Cons(PwiReadErr(e), @preparedRev),
-                                    Ok(src) -> {
-                                        let idx = @reqIdx;
-                                        let fid = baseFid + idx + 1;
-                                        let keySegs = if (tkey == "") Nil else strSplitChar(tkey, '.');
-                                        reqIdx <- idx + 1;
-                                        parseReqsRev <- Cons(WaveParseReq { wprIdx: idx, wprSrc: src, wprSegs: keySegs, wprFileId: fid }, @parseReqsRev);
-                                        preparedRev <- Cons(PwiFile(tpkg, tkey, fp, keySegs, idx, src), @preparedRev)
-                                    },
-                                }
-                            },
-                        LoadLegacyLib(lkey, lsegs, lroot) -> {
-                            let rootSeg = match lsegs { Cons(h, _) -> h, Nil -> lkey };
-                            mapInsert(legacyLibRoots, rootSeg, true);
-                            if (!mapContains(cache, lkey)) {
-                                let legacyPkg = defaultRootPkg([lroot]);
-                                match resolveModFilePathInDir(lroot, lsegs) {
-                                    None -> (),
-                                    Some(fp) -> match overlayReadFile(fp) {
-                                        Err(e) -> preparedRev <- Cons(PwiReadErr(e), @preparedRev),
-                                        Ok(src) -> {
-                                            let idx = @reqIdx;
-                                            let fid = baseFid + idx + 1;
-                                            let keySegs = if (lkey == "") Nil else strSplitChar(lkey, '.');
-                                            reqIdx <- idx + 1;
-                                            parseReqsRev <- Cons(WaveParseReq { wprIdx: idx, wprSrc: src, wprSegs: keySegs, wprFileId: fid }, @parseReqsRev);
-                                            preparedRev <- Cons(PwiFile(legacyPkg, lkey, fp, keySegs, idx, src), @preparedRev)
-                                        },
-                                    },
-                                }
-                            }
-                        },
-                    });
-                    let nReqs = @reqIdx;
-                    let parsedArr =
-                        if (nReqs >= 2) parseWaveParallel(listRev(@parseReqsRev), nReqs, maxJobs)
-                        else {
-                            let arr: MutArray (Option (Result FileModule (List RawParseFailure))) = arrayNew(nReqs, None);
-                            forEach(listRev(@parseReqsRev), req -> {
-                                arraySet(arr, req.wprIdx, Some(parseFileModuleInFileMultiRaw(req.wprSrc, req.wprSegs, req.wprFileId)))
-                            });
-                            arr
-                        };
-                    let waveErrsRev: Cell (List String) = cell Nil;
-                    let waveErrCount = cell 0;
-                    let appendWaveErrs = (newErrs: List String) ->
-                        forEach(newErrs, em ->
-                            if (@waveErrCount < 20) {
-                                waveErrsRev <- Cons(em, @waveErrsRev);
-                                waveErrCount <- @waveErrCount + 1
-                            }
-                        );
-                    forEach(listRev(@preparedRev), pwi -> match pwi {
-                        PwiReadErr(e) -> appendWaveErrs([e]),
-                        PwiBuiltin(bkey, bsegs, idx, bsrc) ->
-                            if (!mapContains(cache, bkey)) {
-                                let bfid = diagRegisterBuiltinStdlibFile("<builtin>/" + bkey, bsrc);
-                                match arrayGet(parsedArr, idx) {
-                                    Some(Ok(fm)) -> {
-                                        let _ = registerParsedModule("__stdlib", bfid, bkey, bsegs, fm, cache, orderKeys);
-                                        ()
-                                    },
-                                    Some(Err(rpfs)) ->
-                                        appendWaveErrs(listMap(rpfs, rpf -> "Stdlib '" + bkey + "': " + formatRawParseFailure(rpf))),
-                                    None -> appendWaveErrs(["Stdlib '" + bkey + "': internal parallel parse missing result"]),
-                                }
-                            },
-                        PwiFile(tpkg, tkey, fp, keySegs, idx, src) ->
-                            if (!mapContains(cache, tkey)) {
-                                let fid = diagRegisterFile(fp, src);
-                                mapInsert(@gLoaderFilePkgOwners, fid, tpkg.pkgId);
-                                match arrayGet(parsedArr, idx) {
-                                    Some(Ok(fm)) -> {
-                                        let subs = registerParsedModule(tpkg.pkgId, fid, tkey, keySegs, fm, cache, orderKeys);
-                                        let _ = diagTakeErrors();
-                                        match loadExplicitSubmodules(tpkg, subs, pkgMap, cache, orderKeys, [tkey]) {
-                                            Ok(()) -> (),
-                                            Err(e) -> appendWaveErrs(diagResolveErrors(e, diagTakeErrors())),
-                                        }
-                                    },
-                                    Some(Err(rpfs)) ->
-                                        appendWaveErrs(listMap(rpfs, formatRawParseFailure)),
-                                    None -> appendWaveErrs(["Internal parallel parse missing result for module '" + tkey + "'"]),
-                                }
-                            },
-                    });
-                    match @waveErrsRev {
-                        Nil -> (),
-                        revErrs -> {
-                            let errs = listRev(revErrs);
-                            diagSetErrors(errs);
-                            errCell <- Some(diagFormatErrorList(errs))
-                        },
-                    }
-                } else {
-                    let waveErrsRev: Cell (List String) = cell Nil;
-                    let waveErrCount = cell 0;
-                    let appendWaveErrs = (newErrs: List String) ->
-                        forEach(newErrs, em ->
-                            if (@waveErrCount < 20) {
-                                waveErrsRev <- Cons(em, @waveErrsRev);
-                                waveErrCount <- @waveErrCount + 1
-                            }
-                        );
-                    forEach(pending, item -> match item {
-                        LoadBuiltin(bkey) ->
-                            if (!mapContains(cache, bkey)) {
-                                match builtinModuleSource(bkey) {
-                                    None -> (),
-                                    Some(bsrc) -> {
-                                        let bfid = diagRegisterBuiltinStdlibFile("<builtin>/" + bkey, bsrc);
-                                        let bsegs = strSplitChar(bkey, '.');
-                                        match parseFileModuleInFileMulti(bsrc, bsegs, bfid) {
-                                            Ok(fm) -> {
-                                                let _ = registerParsedModule("__stdlib", bfid, bkey, bsegs, fm, cache, orderKeys);
-                                                ()
-                                            },
-                                            Err(errs) -> appendWaveErrs(listMap(errs, em -> "Stdlib '" + bkey + "': " + em)),
-                                        }
-                                    },
-                                }
-                            },
-                        LoadPkgFile(tpkg, tkey, fp) -> {
-                            let _ = diagTakeErrors();
-                            match loadCanonicalFileModRec(tpkg, tkey, fp, pkgMap, cache, orderKeys, Nil) {
-                                Ok(()) -> (),
-                                Err(e) -> appendWaveErrs(diagResolveErrors(e, diagTakeErrors())),
-                            }
-                        },
-                        LoadLegacyLib(lkey, lsegs, lroot) -> {
-                            let rootSeg = match lsegs { Cons(h, _) -> h, Nil -> lkey };
-                            mapInsert(legacyLibRoots, rootSeg, true);
-                            let legacyPkg = defaultRootPkg([lroot]);
-                            match resolveModFilePathInDir(lroot, lsegs) {
-                                Some(fp) -> {
-                                    let _ = diagTakeErrors();
-                                    match loadCanonicalFileModRec(legacyPkg, lkey, fp, pkgMap, cache, orderKeys, Nil) {
-                                        Ok(()) -> (),
-                                        Err(e) -> appendWaveErrs(diagResolveErrors(e, diagTakeErrors())),
-                                    }
-                                },
+                        }
+                    };
+                forEach(pending, item -> match item {
+                    LoadBuiltin(bkey) ->
+                        if (!mapContains(cache, bkey)) {
+                            match builtinModuleSource(bkey) {
                                 None -> (),
+                                Some(bsrc) -> {
+                                    let idx = @reqIdx;
+                                    let bfid = baseFid + idx + 1;
+                                    let bsegs = strSplitChar(bkey, '.');
+                                    reqIdx <- idx + 1;
+                                    parseReqsRev <- Cons(WaveParseReq { wprIdx: idx, wprSrc: bsrc, wprSegs: bsegs, wprFileId: bfid }, @parseReqsRev);
+                                    preparedRev <- Cons(PwiBuiltin(bkey, bsegs, idx, bsrc), @preparedRev)
+                                },
                             }
                         },
-                    });
-                    match @waveErrsRev {
-                        Nil -> (),
-                        revErrs -> {
-                            let errs = listRev(revErrs);
-                            diagSetErrors(errs);
-                            errCell <- Some(diagFormatErrorList(errs))
+                    LoadPkgFile(tpkg, tkey, fp) -> queueFile(tpkg, tkey, fp),
+                    LoadLegacyLib(lkey, lsegs, lroot, lfp) -> {
+                        let rootSeg = match lsegs { Cons(h, _) -> h, Nil -> lkey };
+                        mapInsert(legacyLibRoots, rootSeg, true);
+                        queueFile(defaultRootPkg([lroot]), lkey, lfp)
+                    },
+                });
+                let nReqs = @reqIdx;
+                let parsedArr =
+                    if (maxJobs > 1 && nReqs >= 2) parseWaveParallel(listRev(@parseReqsRev), nReqs, maxJobs)
+                    else {
+                        let arr: MutArray (Option (Result FileModule (List RawParseFailure))) = arrayNew(nReqs, None);
+                        forEach(listRev(@parseReqsRev), req -> {
+                            arraySet(arr, req.wprIdx, Some(parseFileModuleInFileMultiRaw(req.wprSrc, req.wprSegs, req.wprFileId)))
+                        });
+                        arr
+                    };
+                let waveErrsRev: Cell (List String) = cell Nil;
+                let waveErrCount = cell 0;
+                let appendWaveErrs = (newErrs: List String) ->
+                    forEach(newErrs, em ->
+                        if (@waveErrCount < 20) {
+                            waveErrsRev <- Cons(em, @waveErrsRev);
+                            waveErrCount <- @waveErrCount + 1
+                        }
+                    );
+                forEach(listRev(@preparedRev), pwi -> match pwi {
+                    PwiReadErr(e) -> appendWaveErrs([e]),
+                    PwiBuiltin(bkey, bsegs, idx, bsrc) ->
+                        if (!mapContains(cache, bkey)) {
+                            let bfid = diagRegisterBuiltinStdlibFile("<builtin>/" + bkey, bsrc);
+                            match arrayGet(parsedArr, idx) {
+                                Some(Ok(fm)) -> registerParsedModule("__stdlib", bfid, bkey, bsegs, fm, cache, orderKeys),
+                                Some(Err(rpfs)) ->
+                                    appendWaveErrs(listMap(rpfs, rpf -> "Stdlib '" + bkey + "': " + formatRawParseFailure(rpf))),
+                                None -> appendWaveErrs(["Stdlib '" + bkey + "': internal parallel parse missing result"]),
+                            }
                         },
-                    }
+                    PwiFile(tpkg, tkey, fp, keySegs, idx, src) ->
+                        if (!mapContains(cache, tkey)) {
+                            let fid = diagRegisterFile(fp, src);
+                            mapInsert((@gLoaderLastRun).llrFilePkgOwners, fid, tpkg.pkgId);
+                            match arrayGet(parsedArr, idx) {
+                                Some(Ok(fm)) -> registerParsedModule(tpkg.pkgId, fid, tkey, keySegs, fm, cache, orderKeys),
+                                Some(Err(rpfs)) ->
+                                    appendWaveErrs(listMap(rpfs, formatRawParseFailure)),
+                                None -> appendWaveErrs(["Internal parallel parse missing result for module '" + tkey + "'"]),
+                            }
+                        },
+                });
+                match @waveErrsRev {
+                    Nil -> (),
+                    revErrs -> {
+                        let errs = listRev(revErrs);
+                        diagSetErrors(errs);
+                        errCell <- Some(diagFormatErrorList(errs))
+                    },
                 }
             },
         }
@@ -1657,7 +1386,7 @@ def resolveModuleImports(
     allExportKeys: Vec String,
     symIntern: Map String String,
     onExport: (String, NameInfo) -> Void
-): Result (List ImportBinding, List (String, String)) String = {
+): Result (List ImportBinding, List (String, String), List (String, String)) String = {
     let mappingsRev: Cell (List ImportBinding) = cell Nil;
     let bind = (vis: Visibility, u: UseItem, name: String, info: NameInfo, aliased: Bool) ->
         mappingsRev <- Cons(ImportBinding {
@@ -1668,6 +1397,7 @@ def resolveModuleImports(
             origin: u,
         }, @mappingsRev);
     let modAliasesRev: Cell (List (String, String)) = cell Nil;
+    let importedModsRev: Cell (List (String, String)) = cell Nil;
     let warnedMods: Map String Bool = mapNew();
     let maybeWarnDepMod = (modKey: String, spOpt: Option Span) -> {
         let isBuiltinTarget = match mapGet(cache, modKey) {
@@ -1696,7 +1426,10 @@ def resolveModuleImports(
             Some(info) ->
                 if (info.isPublic || info.definedInMod == curMod) {
                     match translateModSegsForPkg(curPkg, curMod, modSegs, cache, legacyLibRoots) {
-                        Some(canonMod) -> maybeWarnDepMod(canonMod, Some(sp)),
+                        Some(canonMod) -> {
+                            maybeWarnDepMod(canonMod, Some(sp));
+                            if (strLen(modStr) > 0) importedModsRev <- Cons((modStr, canonMod), @importedModsRev)
+                        },
                         None -> (),
                     };
                     bind(vis, u, localName, info, forceViaAlias);
@@ -1706,6 +1439,7 @@ def resolveModuleImports(
                 Some(canonMod) -> {
                     maybeWarnDepMod(canonMod, Some(sp));
                     modAliasesRev <- Cons((localName, canonMod), @modAliasesRev);
+                    importedModsRev <- Cons((strJoin(path, "."), canonMod), @importedModsRev);
                     Ok(())
                 },
                 None -> Err(formatSpanDiag("import", sp, "item '" + itemName + "' not found in module '" + modStr + "'")),
@@ -1724,6 +1458,7 @@ def resolveModuleImports(
                     Some(canonBase) -> {
                         let firstSp = match specs { Cons(s0, _) -> Some(s0.origSpan), Nil -> None };
                         maybeWarnDepMod(canonBase, firstSp);
+                        importedModsRev <- Cons((baseStr, canonBase), @importedModsRev);
                         for sp in specs {
                             let fullKey = joinKeyPrefix(canonBase, sp.orig);
                             match mapGet(avail, fullKey) {
@@ -1745,6 +1480,7 @@ def resolveModuleImports(
                     None -> Err(formatSpanDiag("import", baseSp, "module '" + baseStr + "' not found or not declared in [deps]"))?,
                     Some(canonBase) -> {
                         maybeWarnDepMod(canonBase, Some(starSp));
+                        importedModsRev <- Cons((baseStr, canonBase), @importedModsRev);
                         let pref = if (canonBase == "") "" else canonBase + ".";
                         forEach(allExportKeys, k -> {
                             if (pref == "") {
@@ -1784,7 +1520,7 @@ def resolveModuleImports(
             })
         }
     });
-    Ok((bindings, listRev(@modAliasesRev)))
+    Ok((bindings, listRev(@modAliasesRev), listRev(@importedModsRev)))
 }
 
 def collectOwnDefNames(defs: List (Visibility, Def)): Map String Bool = {
@@ -1810,13 +1546,21 @@ def collectOwnDefNames(defs: List (Visibility, Def)): Map String Bool = {
 def bindLocalImports(
     bindings: List ImportBinding,
     modAliases: List (String, String),
+    importedMods: List (String, String),
     ownNames: Map String Bool,
     valMap: Map String String,
     tyMap: Map String String,
     ctorMap: Map String String,
-    modAliasMap: Map String String
+    modAliasMap: Map String String,
+    importedModPaths: Map String String,
+    importedModRoots: Map String Bool
 ): Result Void String = {
     forEach(modAliases, ((al, cm)) -> mapInsert(modAliasMap, al, cm));
+    forEach(importedMods, ((mp, cm)) -> {
+        mapInsert(importedModPaths, mp, cm);
+        let rootSeg = match strSplitChar(mp, '.') { Cons(r, _) -> r, Nil -> mp };
+        if (strLen(rootSeg) > 0) mapInsert(importedModRoots, rootSeg, true)
+    });
     let explicitNames: Map String Bool = mapNew();
     forEach(bindings, (b: ImportBinding) -> match b.origin {
         UseGlob(_, _, _) -> (),
@@ -1873,17 +1617,34 @@ def bindLocalImports(
 data ModRewriteCtx {
     curPkg: PkgSpec,
     curPrefix: String,
+    pkgMap: Map String PkgSpec,
+    libPaths: List String,
     valMap: Map String String,
     tyMap: Map String String,
     ctorMap: Map String String,
     modAliasMap: Map String String,
+    importedModPaths: Map String String,
+    importedModRoots: Map String Bool,
     cache: Map String LoadedMod,
     legacyLibRoots: Map String Bool,
     avail: Map String NameInfo,
+    typeOwners: Map String String,
     conceptOwners: Map String String,
-    allExportKeys: Vec String,
+    preludePrimSet: Map String Bool,
+    diagProbe: LoaderProbeSession,
     errors: Cell (List String),
     rewriteCount: Cell Int,
+}
+
+def lookupImportedMod(ctx: ModRewriteCtx, modSegs: List String): Option String = match modSegs {
+    Nil -> None,
+    Cons(root, Nil) -> match mapGet(ctx.modAliasMap, root) {
+        Some(cm) -> Some(cm),
+        None -> mapGet(ctx.importedModPaths, root),
+    },
+    Cons(root, _) ->
+        if (mapContains(ctx.importedModRoots, root)) mapGet(ctx.importedModPaths, strJoin(modSegs, "."))
+        else None,
 }
 
 // Bind qualified source references once, before rewriting the semantic
@@ -1891,25 +1652,32 @@ data ModRewriteCtx {
 def resolveQualifiedTypeName(ctx: ModRewriteCtx, path: List String, sp: Span): Void = {
     let mods = listInit(path);
     let item = listLastOr(path, "");
-    let found = match mods {
-        Nil -> None,
-        Cons(root, tail) -> match mapGet(ctx.modAliasMap, root) {
-            Some(alias) -> {
-                let canon = joinKeyPrefix(alias, strJoin(tail, "."));
-                if (mapContains(ctx.cache, canon)) mapGet(ctx.avail, joinKeyPrefix(canon, item))
-                else None
+    let modStr = strJoin(mods, ".");
+    match lookupImportedMod(ctx, mods) {
+        Some(canon) -> match mapGet(ctx.avail, joinKeyPrefix(canon, item)) {
+            Some(info) -> {
+                if (!info.isPublic && info.definedInMod != ctx.curPrefix) {
+                    ctx.errors <- listAppend(@ctx.errors, [
+                        formatSpanDiag("import", sp, "cannot access private item '" + item + "' from module '" + info.definedInMod + "'")
+                    ])
+                };
+                mapInsert(ctx.tyMap, strJoin(path, "."), info.qualifiedName)
             },
-            None -> lookupScopedItem(ctx.curPkg, ctx.curPrefix, mods, item, ctx.cache, ctx.legacyLibRoots, ctx.avail),
+            None ->
+                ctx.errors <- listAppend(@ctx.errors, [
+                    formatSpanDiag("import", sp, "item '" + item + "' not found in module '" + modStr + "'")
+                ]),
         },
-    };
-    forEach(found, (info: NameInfo) -> {
-        if (!info.isPublic && info.definedInMod != ctx.curPrefix) {
+        None ->
             ctx.errors <- listAppend(@ctx.errors, [
-                formatSpanDiag("import", sp, "cannot access private item '" + item + "' from module '" + info.definedInMod + "'")
-            ])
-        };
-        mapInsert(ctx.tyMap, strJoin(path, "."), info.qualifiedName)
-    })
+                formatSpanDiagHint(
+                    "import",
+                    sp,
+                    "module '" + modStr + "' is not imported",
+                    "add 'use " + modStr + "' or 'use " + modStr + "." + item + "'"
+                )
+            ]),
+    }
 }
 
 def boundTypeName(ctx: ModRewriteCtx, name: String): String = match mapGet(ctx.tyMap, name) {
@@ -2005,35 +1773,39 @@ def collectChainPrefixSegs(segVec: Vec (Span, String), count: Int, fallbackPos: 
     listRev(@accRev)
 }
 
-def resolveChainModKeyInMod(
-    ctx: ModRewriteCtx,
-    root: String,
-    segVec: Vec (Span, String),
-    modSegCount: Int,
-    fallbackPos: Span
-): Option String = {
-    let extra = collectChainPrefixSegs(segVec, modSegCount, fallbackPos);
-    match mapGet(ctx.modAliasMap, root) {
-        Some(aliasedMod) -> {
-            let cm = strJoin(listAppend(strSplitChar(aliasedMod, '.'), extra), ".");
-            if (mapContains(ctx.cache, cm)) Some(cm) else None
-        },
-        None -> translateModSegsForPkg(ctx.curPkg, ctx.curPrefix, Cons(root, extra), ctx.cache, ctx.legacyLibRoots),
+def canResolveUnimportedMod(ctx: ModRewriteCtx, segs: List String): Bool = {
+    let loaded = match translateModSegsForPkg(ctx.curPkg, ctx.curPrefix, segs, ctx.cache, ctx.legacyLibRoots) {
+        Some(_) -> true,
+        None -> false,
+    };
+    if (loaded) true
+    else match resolveDemandImportForPkg(ctx.diagProbe, ctx.curPkg, ctx.curPrefix, segs, ctx.pkgMap, ctx.cache, ctx.libPaths) {
+        Some(_) -> true,
+        None -> false,
     }
 }
 
-def resolveChainInMod(
+// Error-only diagnostic helper: invoked only when `root` is already unbound in the
+// current module (zero work on valid programs, zero negative-probe recording).
+def findUnimportedModDiagnostic(
     ctx: ModRewriteCtx,
     root: String,
     segVec: Vec (Span, String),
-    k: Int,
+    startK: Int,
+    minK: Int,
     fallbackPos: Span
-): Option NameInfo = {
-    let (_, itemName) = vecGetOr(segVec, k, (fallbackPos, ""));
-    match resolveChainModKeyInMod(ctx, root, segVec, k, fallbackPos) {
-        Some(canonMod) -> mapGet(ctx.avail, joinKeyPrefix(canonMod, itemName)),
-        None -> None,
-    }
+): Option (Span, String, String) = {
+    let k = cell startK;
+    let found: Cell (Option (Span, String, String)) = cell None;
+    while (@k >= minK && match @found { None -> true, Some(_) -> false }) {
+        let candSegs = Cons(root, collectChainPrefixSegs(segVec, @k, fallbackPos));
+        if (canResolveUnimportedMod(ctx, candSegs)) {
+            let (itemSp, itemName) = vecGetOr(segVec, @k, (fallbackPos, ""));
+            found <- Some((itemSp, strJoin(candSegs, "."), itemName))
+        };
+        k <- @k - 1
+    };
+    @found
 }
 
 def rewriteFormInMod(ctx: ModRewriteCtx, f: Form, bound: List String): Form = {
@@ -2052,11 +1824,14 @@ def rewriteFormInMod(ctx: ModRewriteCtx, f: Form, bound: List String): Form = {
                     let segs = listAppend(segs0, [(f.pos, fname)]);
                     let effDirectOpt: Option Expr =
                         if (!listContainsStr(bound, root) && strLen(root) > 0 && isUpperByte(strByteAt(root, 0))) {
-                            match segs {
-                                Cons((opSp, opName), tailSegs) -> {
-                                    let qEff = boundTypeName(ctx, root);
+                            let qEffOpt = match mapGet(ctx.tyMap, root) {
+                                Some(q) -> Some(q),
+                                None -> if (ctx.curPrefix == "" && mapContains(ctx.typeOwners, root)) Some(root) else None,
+                            };
+                            match (qEffOpt, segs) {
+                                (Some(qEff), Cons((opSp, opName), tailSegs)) ->
                                     match mapGet(ctx.avail, qEff + "." + opName) {
-                                        Some(opInfo) -> {
+                                        Some(opInfo) if (opInfo.definedInMod != qEff) -> {
                                             if (!opInfo.isPublic && opInfo.definedInMod != ctx.curPrefix) {
                                                 ctx.errors <- listAppend(@ctx.errors, [
                                                     formatSpanDiag("import", opSp, "cannot access private effect operation '" + opName + "' from module '" + opInfo.definedInMod + "'")
@@ -2069,83 +1844,122 @@ def rewriteFormInMod(ctx: ModRewriteCtx, f: Form, bound: List String): Form = {
                                             });
                                             Some((@rebuilt).node)
                                         },
-                                        None -> None,
-                                    }
-                                },
-                                Nil -> None,
+                                        _ -> None,
+                                    },
+                                _ -> None,
                             }
                         } else None;
                     match effDirectOpt {
                         Some(en) -> Some(en),
                         None -> {
-                    let rootIsVal =
-                        listContainsStr(bound, root)
-                        || mapContains(ctx.valMap, root)
-                        || (ctx.curPrefix == "" && mapContains(ctx.avail, root));
-                    if (rootIsVal) {
-                        None
-                    } else {
-                        let segVec: Vec (Span, String) = vecNew();
-                        forEach(segs, pair -> vecPush(segVec, pair));
-                        let totalSegs = vecLen(segVec);
-                        let matchedK = cell (-1);
-                        let matchedInfo: Cell (Option NameInfo) = cell None;
-                        let k = cell (totalSegs - 1);
-                        while (@k >= 0 && @matchedK < 0) {
-                            match resolveChainInMod(ctx, root, segVec, @k, f.pos) {
-                                Some(info) -> {
-                                    matchedK <- @k;
-                                    matchedInfo <- Some(info)
-                                },
-                                None -> k <- @k - 1,
-                            }
-                        };
-
-                        match @matchedInfo {
-                            Some(info) -> {
-                                let mk = @matchedK;
-                                let (mkSp, mkName) = vecGetOr(segVec, mk, (f.pos, fname));
-                                if (!info.isPublic && info.definedInMod != ctx.curPrefix) {
-                                    ctx.errors <- listAppend(@ctx.errors, [
-                                        formatSpanDiag("import", mkSp, "cannot access private item '" + mkName + "' from module '" + info.definedInMod + "'")
-                                    ])
-                                };
-                                let rebuilt = cell (mkForm(mkSp, ExVar(info.qualifiedName)));
-                                let remIdx = cell (mk + 1);
-                                if (@remIdx < totalSegs) {
-                                    let (opSp, opName) = vecGetOr(segVec, @remIdx, (f.pos, ""));
-                                    match mapGet(ctx.avail, info.qualifiedName + "." + opName) {
-                                        Some(opInfo) -> {
-                                            if (!opInfo.isPublic && opInfo.definedInMod != ctx.curPrefix) {
-                                                ctx.errors <- listAppend(@ctx.errors, [
-                                                    formatSpanDiag("import", opSp, "cannot access private effect operation '" + opName + "' from module '" + opInfo.definedInMod + "'")
-                                                ])
-                                            };
-                                            rebuilt <- mkForm(opSp, ExVar(opInfo.qualifiedName));
-                                            remIdx <- @remIdx + 1
+                            let rootIsVal =
+                                listContainsStr(bound, root)
+                                || mapContains(ctx.valMap, root)
+                                || (ctx.curPrefix == "" && mapContains(ctx.avail, root));
+                            if (rootIsVal) None
+                            else {
+                                let segVec: Vec (Span, String) = vecNew();
+                                forEach(segs, pair -> vecPush(segVec, pair));
+                                let totalSegs = vecLen(segVec);
+                                let matchedK = cell (-1);
+                                let matchedInfo: Cell (Option NameInfo) = cell None;
+                                let missingMod: Cell (Option (Int, Span, String, String)) = cell None;
+                                let k = cell (totalSegs - 1);
+                                while (@k >= 0 && @matchedK < 0) {
+                                    let idx = @k;
+                                    let modSegs = Cons(root, collectChainPrefixSegs(segVec, idx, f.pos));
+                                    match lookupImportedMod(ctx, modSegs) {
+                                        Some(canonMod) -> {
+                                            let (itemSp, itemName) = vecGetOr(segVec, idx, (f.pos, fname));
+                                            match mapGet(ctx.avail, joinKeyPrefix(canonMod, itemName)) {
+                                                Some(info) -> {
+                                                    matchedK <- idx;
+                                                    matchedInfo <- Some(info)
+                                                },
+                                                None -> match @missingMod {
+                                                    None -> missingMod <- Some((idx, itemSp, itemName, strJoin(modSegs, "."))),
+                                                    Some(_) -> (),
+                                                },
+                                            }
                                         },
                                         None -> (),
-                                    }
+                                    };
+                                    k <- idx - 1
                                 };
-                                while (@remIdx < totalSegs) {
-                                    let (rsp, rname) = vecGetOr(segVec, @remIdx, (f.pos, ""));
-                                    rebuilt <- mkForm(rsp, ExField(@rebuilt, rname));
-                                    remIdx <- @remIdx + 1
-                                };
-                                Some((@rebuilt).node)
-                            },
-                            None -> match resolveChainModKeyInMod(ctx, root, segVec, totalSegs - 1, f.pos) {
-                                Some(modCand) -> {
-                                    ctx.errors <- listAppend(@ctx.errors, [
-                                        formatSpanDiag("import", f.pos, "item '" + fname + "' not found in module '" + modCand + "'")
-                                    ]);
-                                    Some(ExVar(fname))
-                                },
-                                None -> None,
-                            },
-                        }
-                    }
-                    },
+                                match @matchedInfo {
+                                    Some(info) -> {
+                                        let mk = @matchedK;
+                                        let (mkSp, mkName) = vecGetOr(segVec, mk, (f.pos, fname));
+                                        if (!info.isPublic && info.definedInMod != ctx.curPrefix) {
+                                            ctx.errors <- listAppend(@ctx.errors, [
+                                                formatSpanDiag("import", mkSp, "cannot access private item '" + mkName + "' from module '" + info.definedInMod + "'")
+                                            ])
+                                        };
+                                        let rebuilt = cell (mkForm(mkSp, ExVar(info.qualifiedName)));
+                                        let remIdx = cell (mk + 1);
+                                        if (@remIdx < totalSegs) {
+                                            let (opSp, opName) = vecGetOr(segVec, @remIdx, (f.pos, ""));
+                                            match mapGet(ctx.avail, info.qualifiedName + "." + opName) {
+                                                Some(opInfo) if (opInfo.definedInMod != info.qualifiedName) -> {
+                                                    if (!opInfo.isPublic && opInfo.definedInMod != ctx.curPrefix) {
+                                                        ctx.errors <- listAppend(@ctx.errors, [
+                                                            formatSpanDiag("import", opSp, "cannot access private effect operation '" + opName + "' from module '" + opInfo.definedInMod + "'")
+                                                        ])
+                                                    };
+                                                    rebuilt <- mkForm(opSp, ExVar(opInfo.qualifiedName));
+                                                    remIdx <- @remIdx + 1
+                                                },
+                                                _ -> (),
+                                            }
+                                        };
+                                        while (@remIdx < totalSegs) {
+                                            let (rsp, rname) = vecGetOr(segVec, @remIdx, (f.pos, ""));
+                                            rebuilt <- mkForm(rsp, ExField(@rebuilt, rname));
+                                            remIdx <- @remIdx + 1
+                                        };
+                                        Some((@rebuilt).node)
+                                    },
+                                    None -> match @missingMod {
+                                        Some((missK, itemSp, itemName, modStr)) ->
+                                            match findUnimportedModDiagnostic(ctx, root, segVec, totalSegs - 1, missK + 1, f.pos) {
+                                                Some((uSp, uMod, uItem)) -> {
+                                                    ctx.errors <- listAppend(@ctx.errors, [
+                                                        formatSpanDiagHint(
+                                                            "import",
+                                                            uSp,
+                                                            "module '" + uMod + "' is not imported",
+                                                            "add 'use " + uMod + "' or 'use " + uMod + "." + uItem + "'"
+                                                        )
+                                                    ]);
+                                                    Some(ExVar(uItem))
+                                                },
+                                                None -> {
+                                                    ctx.errors <- listAppend(@ctx.errors, [
+                                                        formatSpanDiag("import", itemSp, "item '" + itemName + "' not found in module '" + modStr + "'")
+                                                    ]);
+                                                    Some(ExVar(itemName))
+                                                },
+                                            },
+                                        None ->
+                                            if (mapContains(ctx.preludePrimSet, root)) None
+                                            else match findUnimportedModDiagnostic(ctx, root, segVec, totalSegs - 1, 0, f.pos) {
+                                                Some((uSp, uMod, uItem)) -> {
+                                                    ctx.errors <- listAppend(@ctx.errors, [
+                                                        formatSpanDiagHint(
+                                                            "import",
+                                                            uSp,
+                                                            "module '" + uMod + "' is not imported",
+                                                            "add 'use " + uMod + "' or 'use " + uMod + "." + uItem + "'"
+                                                        )
+                                                    ]);
+                                                    Some(ExVar(uItem))
+                                                },
+                                                None -> None,
+                                            },
+                                    },
+                                }
+                            }
+                        },
                     }
                 },
                 None -> None,
@@ -2710,10 +2524,138 @@ def registerModuleDefExports(
         }
     })
 
+def addAutoStdlibDeps(
+    mk: String,
+    defs: List (Visibility, Def),
+    cache: Map String LoadedMod,
+    onDep: String -> Void
+): Void = {
+    if (mapContains(cache, "std.option") && mk != "std.option" && moduleNeedsStdOption(defs)) onDep("std.option");
+    if (mapContains(cache, "std.convert") && moduleNeedsStdConvert(mk, defs)) onDep("std.convert");
+    if (mapContains(cache, "std.result") && mk != "std.result" && moduleNeedsStdResult(defs)) onDep("std.result");
+    if (mapContains(cache, "std.iter") && moduleNeedsStdIter(mk, defs)) onDep("std.iter");
+    if (mapContains(cache, "std.control") && moduleNeedsStdControl(mk, defs)) onDep("std.control");
+    if (mapContains(cache, "std.eff") && moduleNeedsStdEff(mk, defs)) onDep("std.eff")
+}
+
+// Prelude defaults for `Option`/`Some`/`None`, `Result`/`Ok`/`Err`, `From`/`from`,
+// `std.iter`, `std.control`, and `std.eff` (lowest precedence: never override
+// explicit `use` or local/root definitions).
+def seedPreludeBindings(
+    mk: String,
+    pref: String,
+    cache: Map String LoadedMod,
+    avail: Map String NameInfo,
+    symIntern: Map String String,
+    valMap: Map String String,
+    tyMap: Map String String,
+    ctorMap: Map String String
+): Void = {
+    let seedPreludeAdt = (modKey: String, tyName: String, ctors: List String) ->
+        if (mk != modKey && mapContains(cache, modKey)) {
+            let qty = internLoaderStr(symIntern, modKey + "." + tyName);
+            let shadowedTy = match mapGet(tyMap, tyName) {
+                Some(boundTy) -> boundTy != qty,
+                None -> pref == "" && mapContains(avail, tyName),
+            };
+            if (!shadowedTy) {
+                if (!(pref == "" && mapContains(avail, tyName)) && !mapContains(tyMap, tyName)) {
+                    mapInsert(tyMap, tyName, qty)
+                };
+                forEach(ctors, cn -> {
+                    let rootHas = pref == "" && mapContains(avail, cn);
+                    let qcn = internLoaderStr(symIntern, modKey + "." + cn);
+                    if (!rootHas && !mapContains(valMap, cn)) mapInsert(valMap, cn, qcn);
+                    if (!rootHas && !mapContains(ctorMap, cn)) mapInsert(ctorMap, cn, qcn)
+                })
+            }
+        };
+    seedPreludeAdt("std.option", "Option", ["Some", "None"]);
+    seedPreludeAdt("std.result", "Result", ["Ok", "Err"]);
+    let seedPreludeSym = (modKey: String, sym: String, isType: Bool) ->
+        if (mk != modKey && mapContains(cache, modKey)) {
+            let rootHas = pref == "" && mapContains(avail, sym);
+            let qsym = internLoaderStr(symIntern, modKey + "." + sym);
+            if (isType) {
+                if (!rootHas && !mapContains(tyMap, sym)) mapInsert(tyMap, sym, qsym)
+            } else {
+                if (!rootHas && !mapContains(valMap, sym)) mapInsert(valMap, sym, qsym)
+            }
+        };
+    seedPreludeSym("std.convert", "From", true);
+    seedPreludeSym("std.convert", "from", false);
+    if (!isBelowStdIter(mk)) {
+        seedPreludeAdt("std.iter", "Range", ["Range"]);
+        seedPreludeSym("std.iter", "range", false);
+        seedPreludeSym("std.iter", "Cursor", true);
+        seedPreludeSym("std.iter", "Iterable", true);
+        seedPreludeSym("std.iter", "iterInit", false);
+        seedPreludeSym("std.iter", "iterHasNext", false);
+        seedPreludeSym("std.iter", "iterElem", false);
+        seedPreludeSym("std.iter", "iterAdvance", false)
+    };
+    if (!isBelowStdControl(mk)) {
+        seedPreludeSym("std.control", "Len", true);
+        seedPreludeSym("std.control", "len", false);
+        seedPreludeSym("std.control", "isEmpty", false);
+        seedPreludeSym("std.control", "Functor", true);
+        seedPreludeSym("std.control", "fmap", false);
+        seedPreludeSym("std.control", "Mappable", true);
+        seedPreludeSym("std.control", "map", false);
+        seedPreludeSym("std.control", "Filterable", true);
+        seedPreludeSym("std.control", "filter", false);
+        seedPreludeSym("std.control", "Foldable", true);
+        seedPreludeSym("std.control", "foldl", false);
+        seedPreludeSym("std.control", "$op$bar_gt", false)
+    };
+    if (!isBelowStdEff(mk)) {
+        seedPreludeSym("std.eff", "Reflect", true);
+        seedPreludeSym("std.eff", "Reify", true);
+        seedPreludeSym("std.eff", "reflect", false);
+        seedPreludeSym("std.eff", "reify", false)
+    }
+}
+
+def rewriteAndCheckModuleDefs(
+    rctx: ModRewriteCtx,
+    pkgOwner: String,
+    qualifiedTypes: List (List String, Span),
+    defs: List (Visibility, Def),
+    aliasBodies: Map String (List String, Type)
+): List Def = {
+    forEach(qualifiedTypes, ((path, sp)) -> resolveQualifiedTypeName(rctx, path, sp));
+    let modRewrittenRev: Cell (List Def) = cell Nil;
+    forEach(defs, entry -> {
+        let (_, rawDef) = entry;
+        let rw = rewriteDefInMod(rctx, rawDef);
+        match rw.item {
+            ItAlias(tps, ScmMono(bodyTy)) -> mapInsert(aliasBodies, rw.ident, (tps, bodyTy)),
+            ItAlias(tps, ScmPoly(pvs, bodyTy)) -> mapInsert(aliasBodies, rw.ident, (match tps { Nil -> pvs, _ -> tps }, bodyTy)),
+            _ -> (),
+        };
+        modRewrittenRev <- Cons(rw, @modRewrittenRev)
+    });
+    let modRewritten = listRev(@modRewrittenRev);
+    forEach(modRewritten, (rw: Def) -> match rw.item {
+        ItInstance(isNeg, qcn, qtargs, _, _) ->
+            match checkOrphanInstance(pkgOwner, isNeg, qcn, qtargs, rw.dpos, rctx.conceptOwners, rctx.typeOwners, aliasBodies) {
+                Some(oerr) -> rctx.errors <- listAppend(@rctx.errors, [oerr]),
+                None -> (),
+            },
+        _ -> (),
+    });
+    match getEnv("SIDRA_TRACE_LOADER_REWRITE_COUNT") {
+        Some("1") -> eprintLn("[loader] mod=" + rctx.curPrefix + " rewrites=" + intToStr(@rctx.rewriteCount)),
+        _ -> (),
+    };
+    modRewritten
+}
+
 def compileLoadedCache(
     pkgMap: Map String PkgSpec,
     cache: Map String LoadedMod,
     orderKeys: Vec String,
+    libPaths: List String,
     legacyLibRoots: Map String Bool
 ): Result (List Def) String = {
     let fallbackRoot = match mapGet(pkgMap, "") {
@@ -2733,30 +2675,8 @@ def compileLoadedCache(
                     Some(p) -> p,
                     None -> fallbackRoot,
                 };
-                if (mapContains(cache, "std.option") && mk != "std.option" && moduleNeedsStdOption(m.defs)) {
-                    deps <- addUniqueStr(@deps, "std.option")
-                };
-                if (mapContains(cache, "std.convert") && moduleNeedsStdConvert(mk, m.defs)) {
-                    deps <- addUniqueStr(@deps, "std.convert")
-                };
-                if (mapContains(cache, "std.result") && mk != "std.result" && moduleNeedsStdResult(m.defs)) {
-                    deps <- addUniqueStr(@deps, "std.result")
-                };
-                if (mapContains(cache, "std.iter") && moduleNeedsStdIter(mk, m.defs)) {
-                    deps <- addUniqueStr(@deps, "std.iter")
-                };
-                if (mapContains(cache, "std.control") && moduleNeedsStdControl(mk, m.defs)) {
-                    deps <- addUniqueStr(@deps, "std.control")
-                };
-                if (mapContains(cache, "std.eff") && moduleNeedsStdEff(mk, m.defs)) {
-                    deps <- addUniqueStr(@deps, "std.eff")
-                };
-
-                forEach(m.submodules, ck -> {
-if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
-                });
-
-                let cands = collectCandidateModPathsFromMod(m);
+                addAutoStdlibDeps(mk, m.defs, cache, dk -> { deps <- addUniqueStr(@deps, dk) });
+                let cands = collectImportModPathsFromMod(m);
                 forEach(cands, segs -> {
                     match translateModSegsForPkg(curPkg, mk, segs, cache, legacyLibRoots) {
                         Some(tk) -> if (tk != mk) deps <- addUniqueStr(@deps, tk),
@@ -2830,6 +2750,7 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
     };
 
     let symIntern: Map String String = mapWithCapacity(2048);
+    let diagProbe = newLoaderProbeSession(false);
     let outDefsRev: Cell (List Def) = cell Nil;
     let errFinal: Cell (Option String) = cell None;
 
@@ -2840,7 +2761,7 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
                 Some(m) -> {
                     let pref = mk;
                     let curPkg = mapGet(pkgMap, m.pkgOwner) ?? fallbackRoot;
-                    let (bindings, modAliasPairs) = match resolveModuleImports(
+                    let (bindings, modAliasPairs, importedModPairs) = match resolveModuleImports(
                         m.imports, curPkg, m.pkgOwner, pref, cache, legacyLibRoots, avail, allExportKeys,
                         symIntern, (ek, ni) -> registerExport(avail, allExportKeys, ek, ni)
                     ) {
@@ -2852,125 +2773,47 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
                     let tyMap: Map String String = mapNew();
                     let ctorMap: Map String String = mapNew();
                     let modAliasMap: Map String String = mapNew();
+                    let importedModPaths: Map String String = mapNew();
+                    let importedModRoots: Map String Bool = mapNew();
 
                     let ownNames = collectOwnDefNames(m.defs);
-                    match bindLocalImports(bindings, modAliasPairs, ownNames, valMap, tyMap, ctorMap, modAliasMap) {
+                    match bindLocalImports(
+                        bindings, modAliasPairs, importedModPairs, ownNames,
+                        valMap, tyMap, ctorMap, modAliasMap, importedModPaths, importedModRoots
+                    ) {
                         Ok(()) -> (),
                         Err(e) -> exit done Err(e),
                     };
-            forEach(mapGet(modOwnVals, mk), ovs -> forEach(ovs, entry -> { let (k, v) = entry; mapInsert(valMap, k, internLoaderStr(symIntern, v)) }));
-            forEach(mapGet(modOwnTys, mk), ots -> forEach(ots, entry -> { let (k, v) = entry; mapInsert(tyMap, k, internLoaderStr(symIntern, v)) }));
-            forEach(mapGet(modOwnCtors, mk), ocs -> forEach(ocs, entry -> { let (k, v) = entry; mapInsert(ctorMap, k, internLoaderStr(symIntern, v)) }));
+                    forEach(mapGet(modOwnVals, mk), ovs -> forEach(ovs, entry -> { let (k, v) = entry; mapInsert(valMap, k, internLoaderStr(symIntern, v)) }));
+                    forEach(mapGet(modOwnTys, mk), ots -> forEach(ots, entry -> { let (k, v) = entry; mapInsert(tyMap, k, internLoaderStr(symIntern, v)) }));
+                    forEach(mapGet(modOwnCtors, mk), ocs -> forEach(ocs, entry -> { let (k, v) = entry; mapInsert(ctorMap, k, internLoaderStr(symIntern, v)) }));
 
-            // Prelude defaults for `Option`/`Some`/`None` and `Result`/`Ok`/`Err`
-            // (lowest precedence: never override explicit `use` or local/root definitions).
-            let seedPreludeAdt = (modKey: String, tyName: String, ctors: List String) ->
-                if (mk != modKey && mapContains(cache, modKey)) {
-                    let qty = internLoaderStr(symIntern, modKey + "." + tyName);
-                    let shadowedTy = match mapGet(tyMap, tyName) {
-                        Some(boundTy) -> boundTy != qty,
-                        None -> pref == "" && mapContains(avail, tyName),
+                    seedPreludeBindings(mk, pref, cache, avail, symIntern, valMap, tyMap, ctorMap);
+
+                    let errsCell: Cell (List String) = cell Nil;
+                    let rctx = ModRewriteCtx {
+                        curPkg: curPkg,
+                        curPrefix: pref,
+                        pkgMap: pkgMap,
+                        libPaths: libPaths,
+                        valMap: valMap,
+                        tyMap: tyMap,
+                        ctorMap: ctorMap,
+                        modAliasMap: modAliasMap,
+                        importedModPaths: importedModPaths,
+                        importedModRoots: importedModRoots,
+                        cache: cache,
+                        legacyLibRoots: legacyLibRoots,
+                        avail: avail,
+                        typeOwners: typeOwners,
+                        conceptOwners: conceptOwners,
+                        preludePrimSet: preludePrimSet,
+                        diagProbe: diagProbe,
+                        errors: errsCell,
+                        rewriteCount: cell 0,
                     };
-                    if (!shadowedTy) {
-                        if (!(pref == "" && mapContains(avail, tyName)) && !mapContains(tyMap, tyName)) {
-                            mapInsert(tyMap, tyName, qty)
-                        };
-                        forEach(ctors, cn -> {
-                            let rootHas = pref == "" && mapContains(avail, cn);
-                            let qcn = internLoaderStr(symIntern, modKey + "." + cn);
-                            if (!rootHas && !mapContains(valMap, cn)) mapInsert(valMap, cn, qcn);
-                            if (!rootHas && !mapContains(ctorMap, cn)) mapInsert(ctorMap, cn, qcn)
-                        })
-                    }
-                };
-            seedPreludeAdt("std.option", "Option", ["Some", "None"]);
-            seedPreludeAdt("std.result", "Result", ["Ok", "Err"]);
-            let seedPreludeSym = (modKey: String, sym: String, isType: Bool) ->
-                if (mk != modKey && mapContains(cache, modKey)) {
-                    let rootHas = pref == "" && mapContains(avail, sym);
-                    let qsym = internLoaderStr(symIntern, modKey + "." + sym);
-                    if (isType) {
-                        if (!rootHas && !mapContains(tyMap, sym)) mapInsert(tyMap, sym, qsym)
-                    } else {
-                        if (!rootHas && !mapContains(valMap, sym)) mapInsert(valMap, sym, qsym)
-                    }
-                };
-            seedPreludeSym("std.convert", "From", true);
-            seedPreludeSym("std.convert", "from", false);
-            if (!isBelowStdIter(mk)) {
-                seedPreludeAdt("std.iter", "Range", ["Range"]);
-                seedPreludeSym("std.iter", "range", false);
-                seedPreludeSym("std.iter", "Cursor", true);
-                seedPreludeSym("std.iter", "Iterable", true);
-                seedPreludeSym("std.iter", "iterInit", false);
-                seedPreludeSym("std.iter", "iterHasNext", false);
-                seedPreludeSym("std.iter", "iterElem", false);
-                seedPreludeSym("std.iter", "iterAdvance", false)
-            };
-            if (!isBelowStdControl(mk)) {
-                seedPreludeSym("std.control", "Len", true);
-                seedPreludeSym("std.control", "len", false);
-                seedPreludeSym("std.control", "isEmpty", false);
-                seedPreludeSym("std.control", "Functor", true);
-                seedPreludeSym("std.control", "fmap", false);
-                seedPreludeSym("std.control", "Mappable", true);
-                seedPreludeSym("std.control", "map", false);
-                seedPreludeSym("std.control", "Filterable", true);
-                seedPreludeSym("std.control", "filter", false);
-                seedPreludeSym("std.control", "Foldable", true);
-                seedPreludeSym("std.control", "foldl", false);
-                seedPreludeSym("std.control", "$op$bar_gt", false)
-            };
-            if (!isBelowStdEff(mk)) {
-                seedPreludeSym("std.eff", "Reflect", true);
-                seedPreludeSym("std.eff", "Reify", true);
-                seedPreludeSym("std.eff", "reflect", false);
-                seedPreludeSym("std.eff", "reify", false)
-            };
-
-            let errsCell: Cell (List String) = cell Nil;
-            let rctx = ModRewriteCtx {
-                curPkg: curPkg,
-                curPrefix: pref,
-                valMap: valMap,
-                tyMap: tyMap,
-                ctorMap: ctorMap,
-                modAliasMap: modAliasMap,
-                cache: cache,
-                legacyLibRoots: legacyLibRoots,
-                avail: avail,
-                conceptOwners: conceptOwners,
-                allExportKeys: allExportKeys,
-                errors: errsCell,
-                rewriteCount: cell 0,
-            };
-
-            forEach(m.qualifiedTypes, ((path, sp)) -> resolveQualifiedTypeName(rctx, path, sp));
-            let modRewrittenRev: Cell (List Def) = cell Nil;
-            forEach(m.defs, entry -> {
-                let (_, rawDef) = entry;
-                let rw = rewriteDefInMod(rctx, rawDef);
-                match rw.item {
-                    ItAlias(tps, ScmMono(bodyTy)) -> mapInsert(aliasBodies, rw.ident, (tps, bodyTy)),
-                    ItAlias(tps, ScmPoly(pvs, bodyTy)) -> mapInsert(aliasBodies, rw.ident, (match tps { Nil -> pvs, _ -> tps }, bodyTy)),
-                    _ -> (),
-                };
-                modRewrittenRev <- Cons(rw, @modRewrittenRev);
-                outDefsRev <- Cons(rw, @outDefsRev)
-            });
-            forEach(listRev(@modRewrittenRev), (rw: Def) -> match rw.item {
-                ItInstance(isNeg, qcn, qtargs, _, _) ->
-                    match checkOrphanInstance(m.pkgOwner, isNeg, qcn, qtargs, rw.dpos, conceptOwners, typeOwners, aliasBodies) {
-                        Some(oerr) -> errsCell <- listAppend(@errsCell, [oerr]),
-                        None -> (),
-                    },
-                _ -> (),
-            });
-
-            match getEnv("SIDRA_TRACE_LOADER_REWRITE_COUNT") {
-                Some("1") -> eprintLn("[loader] mod=" + pref + " rewrites=" + intToStr(@rctx.rewriteCount)),
-                _ -> (),
-            };
+                    let modRewritten = rewriteAndCheckModuleDefs(rctx, m.pkgOwner, m.qualifiedTypes, m.defs, aliasBodies);
+                    forEach(modRewritten, rw -> outDefsRev <- Cons(rw, @outDefsRev));
                     match @errsCell {
                         Nil -> (),
                         es -> { diagSetErrors(es); exit done Err(diagFormatErrorList(es)) },
@@ -3005,7 +2848,7 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
                         errFinal <- Some(diagFormatErrorList(prefixed))
                     },
                     Ok(fm) -> {
-                        let _ = registerParsedModule("__stdlib", bfid, "std.generic", bsegs, fm, cache, orderKeys);
+                        registerParsedModule("__stdlib", bfid, "std.generic", bsegs, fm, cache, orderKeys);
                         forEach(mapGet(cache, "std.generic"), (gm: LoadedMod) -> {
                             let gOwnVRev: Cell (List (String, String)) = cell Nil;
                             let gOwnTRev: Cell (List (String, String)) = cell Nil;
@@ -3025,15 +2868,21 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
                             let gCtx = ModRewriteCtx {
                                 curPkg: stdlibPkg(),
                                 curPrefix: "std.generic",
+                                pkgMap: pkgMap,
+                                libPaths: Nil,
                                 valMap: gValMap,
                                 tyMap: gTyMap,
                                 ctorMap: gCtorMap,
                                 modAliasMap: mapNew(),
+                                importedModPaths: mapNew(),
+                                importedModRoots: mapNew(),
                                 cache: cache,
                                 legacyLibRoots: legacyLibRoots,
                                 avail: avail,
+                                typeOwners: typeOwners,
                                 conceptOwners: conceptOwners,
-                                allExportKeys: allExportKeys,
+                                preludePrimSet: preludePrimSet,
+                                diagProbe: diagProbe,
                                 errors: gErrs,
                                 rewriteCount: cell 0,
                             };
@@ -3071,7 +2920,13 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
         },
         None -> (),
     });
-    gLoaderLastExports <- pubExp;
+    let curRun0 = @gLoaderLastRun;
+    gLoaderLastRun <- LoaderLastRun {
+        llrExports: pubExp,
+        llrSnapMeta: curRun0.llrSnapMeta,
+        llrFilePkgOwners: curRun0.llrFilePkgOwners,
+        llrNegProbes: curRun0.llrNegProbes,
+    };
 
     match @errFinal {
         Some(e) -> Err(e),
@@ -3108,15 +2963,21 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
             });
             let legRev: Cell (List String) = cell Nil;
             forEach(mapKeys(legacyLibRoots), k -> legRev <- Cons(k, @legRev));
-            gLoaderLastSnapMeta <- Some(LoaderSnapMeta {
-                lsmMods: listRev(@modSnapsRev),
-                lsmConceptOwners: listRev(@cOwnersRev),
-                lsmTypeOwners: listRev(@tOwnersRev),
-                lsmAliasBodies: listRev(@aBodiesRev),
-                lsmLegacyLibRoots: listRev(@legRev),
-                lsmHasStdOption: mapContains(cache, "std.option"),
-                lsmHasStdResult: mapContains(cache, "std.result"),
-            });
+            let curRun1 = @gLoaderLastRun;
+            gLoaderLastRun <- LoaderLastRun {
+                llrExports: curRun1.llrExports,
+                llrSnapMeta: Some(LoaderSnapMeta {
+                    lsmMods: listRev(@modSnapsRev),
+                    lsmConceptOwners: listRev(@cOwnersRev),
+                    lsmTypeOwners: listRev(@tOwnersRev),
+                    lsmAliasBodies: listRev(@aBodiesRev),
+                    lsmLegacyLibRoots: listRev(@legRev),
+                    lsmHasStdOption: mapContains(cache, "std.option"),
+                    lsmHasStdResult: mapContains(cache, "std.result"),
+                }),
+                llrFilePkgOwners: curRun1.llrFilePkgOwners,
+                llrNegProbes: curRun1.llrNegProbes,
+            };
             let finalOutDefs = match @stdGenericDefsRev {
                 Nil -> listRev(@outDefsRev),
                 gRev -> listAppend(listRev(gRev), listRev(@outDefsRev)),
@@ -3154,319 +3015,233 @@ pub def qualifyDirtyModuleWithSdriEx(
         None -> rootPkg,
     };
     let fid = diagRegisterFile(fpath, src);
-    mapInsert(@gLoaderFilePkgOwners, fid, pkgOwner);
+    mapInsert((@gLoaderLastRun).llrFilePkgOwners, fid, pkgOwner);
     let keySegs = if (mk == "") Nil else strSplitChar(mk, '.');
     let fm = parseFileModuleInFile(src, keySegs, fid)?;
-    let inlinesRev: Cell (List LoadedMod) = cell Nil;
-    let (defs, imps, subs) = extractModuleItems(pkgOwner, keySegs, fm.items, inlinesRev);
-    match (subs, @inlinesRev) {
-        (Nil, Nil) -> {
-            let cache: Map String LoadedMod = mapNew();
-            forEach(allModOwners, ((k, owner)) ->
-                mapInsert(cache, k, LoadedMod {
-                    key: k,
-                    pkgOwner: owner,
-                    fileId: 0,
-                    modPath: if (k == "") Nil else strSplitChar(k, '.'),
-                    defs: Nil,
-                    imports: Nil,
-                    qualifiedTypes: Nil,
-                    submodules: Nil,
-                })
-            );
-            let dirtyMod = LoadedMod {
-                key: mk,
-                pkgOwner: pkgOwner,
-                fileId: fid,
-                modPath: keySegs,
-                defs: defs,
-                imports: imps,
-                qualifiedTypes: fm.qualifiedTypes,
-                submodules: Nil,
+    let (defs, imps) = extractModuleItems(fm.items);
+    let cache: Map String LoadedMod = mapNew();
+    forEach(allModOwners, ((k, owner)) ->
+        mapInsert(cache, k, LoadedMod {
+            key: k,
+            pkgOwner: owner,
+            fileId: 0,
+            modPath: if (k == "") Nil else strSplitChar(k, '.'),
+            defs: Nil,
+            imports: Nil,
+            qualifiedTypes: Nil,
+        })
+    );
+    let dirtyMod = LoadedMod {
+        key: mk,
+        pkgOwner: pkgOwner,
+        fileId: fid,
+        modPath: keySegs,
+        defs: defs,
+        imports: imps,
+        qualifiedTypes: fm.qualifiedTypes,
+    };
+    mapInsert(cache, mk, dirtyMod);
+
+    let legacyLibRoots: Map String Bool = mapNew();
+    forEach(legacyLibRootKeys, k -> mapInsert(legacyLibRoots, k, true));
+
+    let hasStdConvert = mapContains(cache, "std.convert");
+    let hasStdIter = mapContains(cache, "std.iter");
+    let hasStdControl = mapContains(cache, "std.control");
+    let hasStdEff = mapContains(cache, "std.eff");
+
+    // Check that no newly-required auto-loaded stdlib module is missing
+    if (!hasStdOption && mk != "std.option" && moduleNeedsStdOption(defs)) Err("sdri:need_std_option")
+    else if (!hasStdConvert && moduleNeedsStdConvert(mk, defs)) Err("sdri:need_std_convert")
+    else if (!hasStdResult && mk != "std.result" && moduleNeedsStdResult(defs)) Err("sdri:need_std_result")
+    else if (!hasStdIter && moduleNeedsStdIter(mk, defs)) Err("sdri:need_std_iter")
+    else if (!hasStdControl && moduleNeedsStdControl(mk, defs)) Err("sdri:need_std_control")
+    else if (!hasStdEff && moduleNeedsStdEff(mk, defs)) Err("sdri:need_std_eff")
+    else {
+        // Verify that the module's resolved import dependency list matches the saved snapshot
+        // in exact declaration order (reordering, removing, or adding even a private import
+        // can change top-level init side-effect order, reachable instances, or warning order).
+        let diagProbe = newLoaderProbeSession(false);
+        let curDepsSeen: Map String Bool = mapNew();
+        let curDepsRev: Cell (List String) = cell Nil;
+        let addCurDep = (dk: String) ->
+            if (dk != mk && !mapContains(curDepsSeen, dk)) {
+                mapInsert(curDepsSeen, dk, true);
+                curDepsRev <- Cons(dk, @curDepsRev)
             };
-            mapInsert(cache, mk, dirtyMod);
-
-            let legacyLibRoots: Map String Bool = mapNew();
-            forEach(legacyLibRootKeys, k -> mapInsert(legacyLibRoots, k, true));
-
-            let hasStdConvert = mapContains(cache, "std.convert");
-            let hasStdIter = mapContains(cache, "std.iter");
-            let hasStdControl = mapContains(cache, "std.control");
-            let hasStdEff = mapContains(cache, "std.eff");
-
-            // Check that no newly-required auto-loaded stdlib module is missing
-            if (!hasStdOption && mk != "std.option" && moduleNeedsStdOption(defs)) Err("sdri:need_std_option")
-            else if (!hasStdConvert && moduleNeedsStdConvert(mk, defs)) Err("sdri:need_std_convert")
-            else if (!hasStdResult && mk != "std.result" && moduleNeedsStdResult(defs)) Err("sdri:need_std_result")
-            else if (!hasStdIter && moduleNeedsStdIter(mk, defs)) Err("sdri:need_std_iter")
-            else if (!hasStdControl && moduleNeedsStdControl(mk, defs)) Err("sdri:need_std_control")
-            else if (!hasStdEff && moduleNeedsStdEff(mk, defs)) Err("sdri:need_std_eff")
-            else {
-                // Verify that the module's resolved import dependency list matches the saved snapshot
-                // in exact declaration order (reordering, removing, or adding even a private import
-                // can change top-level init side-effect order, reachable instances, or warning order).
-                let curDepsSeen: Map String Bool = mapNew();
-                let curDepsRev: Cell (List String) = cell Nil;
-                let addCurDep = (dk: String) ->
-                    if (dk != mk && !mapContains(curDepsSeen, dk)) {
-                        mapInsert(curDepsSeen, dk, true);
-                        curDepsRev <- Cons(dk, @curDepsRev)
-                    };
-                if (hasStdOption && mk != "std.option" && moduleNeedsStdOption(defs)) addCurDep("std.option");
-                if (hasStdConvert && moduleNeedsStdConvert(mk, defs)) addCurDep("std.convert");
-                if (hasStdResult && mk != "std.result" && moduleNeedsStdResult(defs)) addCurDep("std.result");
-                if (hasStdIter && moduleNeedsStdIter(mk, defs)) addCurDep("std.iter");
-                if (hasStdControl && moduleNeedsStdControl(mk, defs)) addCurDep("std.control");
-                if (hasStdEff && moduleNeedsStdEff(mk, defs)) addCurDep("std.eff");
-                let cands = collectCandidateModPathsFromMod(dirtyMod);
-                let newDepFound = cell false;
-                forEach(cands, segs -> if (!@newDepFound) {
-                    match translateModSegsForPkg(curPkg, mk, segs, cache, legacyLibRoots) {
-                        Some(tk) -> addCurDep(tk),
-                        None -> match resolveDemandImportForPkg(curPkg, mk, segs, pkgMap, cache, Nil) {
-                            Some(_) -> { newDepFound <- true },
-                            None -> (),
-                        },
-                    }
-                });
-                let curDepsOrd = listRev(@curDepsRev);
-                if (@newDepFound || !strListsExactEqual(curDepsOrd, expectedModDeps)) Err("sdri:deps_changed")
-                else {
-                    // Build avail from all OTHER modules' exports, then add THIS module's fresh exports
-                let avail: Map String NameInfo = mapNew();
-                let allExportKeys: Vec String = vecNew();
-                forEach(allExports, ((ek, qn, isPub, defMod, viaAl)) ->
-                    if (defMod != mk) {
-                        registerExport(avail, allExportKeys, ek, NameInfo {
-                            qualifiedName: qn,
-                            isPublic: isPub,
-                            definedInMod: defMod,
-                            viaExplicitAlias: viaAl,
-                        })
-                    }
-                );
-                let conceptOwners: Map String String = mapNew();
-                forEach(conceptOwnerPairs, ((k, v)) -> mapInsert(conceptOwners, k, v));
-                let typeOwners: Map String String = mapNew();
-                forEach(typeOwnerPairs, ((k, v)) -> mapInsert(typeOwners, k, v));
-                let aliasBodies: Map String (List String, Type) = mapNew();
-                forEach(aliasBodyPairs, ((k, tps, bt)) -> mapInsert(aliasBodies, k, (tps, bt)));
-
-                let preludePrimSet = buildLoaderPreludePrimSet();
-
-                let pref = mk;
-                let ownVRev = cell Nil;
-                let ownTRev = cell Nil;
-                let ownCRev = cell Nil;
-                let newModExpsMap: Map String NameInfo = mapNew();
-                let newModExpKeys: Vec String = vecNew();
-                let regDirtyExp = (ek: String, ni: NameInfo) -> {
-                    registerExport(avail, allExportKeys, ek, ni);
-                    if (!mapContains(newModExpsMap, ek)) vecPush(newModExpKeys, ek);
-                    mapInsert(newModExpsMap, ek, ni)
-                };
-
-                registerModuleDefExports(
-                    defs, pref, pkgOwner, preludePrimSet, typeOwners, conceptOwners,
-                    ownVRev, ownTRev, ownCRev,
-                    regDirtyExp
-                );
-
-                let symIntern: Map String String = mapWithCapacity(512);
-                let (bindings, modAliasPairs) = resolveModuleImports(
-                    imps, curPkg, pkgOwner, pref, cache, legacyLibRoots, avail, allExportKeys,
-                    symIntern, regDirtyExp
-                )?;
-
-                // Verify that the module's PUBLIC export set is unchanged (private helpers may be added/removed freely!).
-                let expPubMap: Map String (String, Bool) = mapNew();
-                let expPubCnt = cell 0;
-                forEach(expectedModExports, ((ek, qn, isPub, _, viaAl)) ->
-                    if (isPub) {
-                        mapInsert(expPubMap, ek, (qn, viaAl));
-                        expPubCnt <- @expPubCnt + 1
-                    }
-                );
-                let gotPubCnt = cell 0;
-                let pubExpsOk = cell true;
-                forEach(newModExpKeys, ek -> match mapGet(newModExpsMap, ek) {
-                    Some(ni) if (ni.isPublic) -> {
-                        gotPubCnt <- @gotPubCnt + 1;
-                        match mapGet(expPubMap, ek) {
-                            Some((eq, ev)) if (eq == ni.qualifiedName && ev == ni.viaExplicitAlias) -> (),
-                            _ -> pubExpsOk <- false,
-                        }
-                    },
-                    _ -> (),
-                });
-                let allowPubExportDelta = allowExportChange && pkgOwner == "" && pref != "";
-                if (!allowPubExportDelta && (!@pubExpsOk || @gotPubCnt != @expPubCnt)) Err("sdri:exports_changed")
-                else {
-                    // For entry module (`pref == ""`), private unqualified names are also visible across files;
-                    // verify all expected entry-module exports match too.
-                    let entryPrivOk =
-                        if (pref != "") true
-                        else {
-                            let expAllMap: Map String (String, Bool, Bool) = mapNew();
-                            let expAllCnt = cell 0;
-                            forEach(expectedModExports, ((ek, qn, isPub, _, viaAl)) -> {
-                                mapInsert(expAllMap, ek, (qn, isPub, viaAl));
-                                expAllCnt <- @expAllCnt + 1
-                            });
-                            let okAll = cell true;
-                            let gotAllCnt = cell 0;
-                            forEach(newModExpKeys, ek -> match mapGet(newModExpsMap, ek) {
-                                Some(ni) -> {
-                                    gotAllCnt <- @gotAllCnt + 1;
-                                    match mapGet(expAllMap, ek) {
-                                        Some((eq, ep, ev)) if (eq == ni.qualifiedName && ep == ni.isPublic && ev == ni.viaExplicitAlias) -> (),
-                                        _ -> okAll <- false,
-                                    }
-                                },
-                                None -> (),
-                            });
-                            @okAll && @gotAllCnt == @expAllCnt
-                        };
-                    if (!entryPrivOk) Err("sdri:entry_exports_changed")
-                    else {
-                        let valMap: Map String String = mapNew();
-                        let tyMap: Map String String = mapNew();
-                        let ctorMap: Map String String = mapNew();
-                        let modAliasMap: Map String String = mapNew();
-                        let ownNames = collectOwnDefNames(defs);
-                        bindLocalImports(bindings, modAliasPairs, ownNames, valMap, tyMap, ctorMap, modAliasMap)?;
-                        forEach(listRev(@ownVRev), entry -> { let (k, v) = entry; mapInsert(valMap, k, internLoaderStr(symIntern, v)) });
-                        forEach(listRev(@ownTRev), entry -> { let (k, v) = entry; mapInsert(tyMap, k, internLoaderStr(symIntern, v)) });
-                        forEach(listRev(@ownCRev), entry -> { let (k, v) = entry; mapInsert(ctorMap, k, internLoaderStr(symIntern, v)) });
-
-                        let seedPreludeAdt = (modKey: String, tyName: String, ctors: List String) ->
-                            if (mk != modKey && mapContains(cache, modKey)) {
-                                let qty = internLoaderStr(symIntern, modKey + "." + tyName);
-                                let shadowedTy = match mapGet(tyMap, tyName) {
-                                    Some(boundTy) -> boundTy != qty,
-                                    None -> pref == "" && mapContains(avail, tyName),
-                                };
-                                if (!shadowedTy) {
-                                    if (!(pref == "" && mapContains(avail, tyName)) && !mapContains(tyMap, tyName)) {
-                                        mapInsert(tyMap, tyName, qty)
-                                    };
-                                    forEach(ctors, cn -> {
-                                        let rootHas = pref == "" && mapContains(avail, cn);
-                                        let qcn = internLoaderStr(symIntern, modKey + "." + cn);
-                                        if (!rootHas && !mapContains(valMap, cn)) mapInsert(valMap, cn, qcn);
-                                        if (!rootHas && !mapContains(ctorMap, cn)) mapInsert(ctorMap, cn, qcn)
-                                    })
-                                }
-                            };
-                        seedPreludeAdt("std.option", "Option", ["Some", "None"]);
-                        seedPreludeAdt("std.result", "Result", ["Ok", "Err"]);
-                        let seedPreludeSym = (modKey: String, sym: String, isType: Bool) ->
-                            if (mk != modKey && mapContains(cache, modKey)) {
-                                let rootHas = pref == "" && mapContains(avail, sym);
-                                let qsym = internLoaderStr(symIntern, modKey + "." + sym);
-                                if (isType) {
-                                    if (!rootHas && !mapContains(tyMap, sym)) mapInsert(tyMap, sym, qsym)
-                                } else {
-                                    if (!rootHas && !mapContains(valMap, sym)) mapInsert(valMap, sym, qsym)
-                                }
-                            };
-                        seedPreludeSym("std.convert", "From", true);
-                        seedPreludeSym("std.convert", "from", false);
-                        if (!isBelowStdIter(mk)) {
-                            seedPreludeAdt("std.iter", "Range", ["Range"]);
-                            seedPreludeSym("std.iter", "range", false);
-                            seedPreludeSym("std.iter", "Cursor", true);
-                            seedPreludeSym("std.iter", "Iterable", true);
-                            seedPreludeSym("std.iter", "iterInit", false);
-                            seedPreludeSym("std.iter", "iterHasNext", false);
-                            seedPreludeSym("std.iter", "iterElem", false);
-                            seedPreludeSym("std.iter", "iterAdvance", false)
-                        };
-                        if (!isBelowStdControl(mk)) {
-                            seedPreludeSym("std.control", "Len", true);
-                            seedPreludeSym("std.control", "len", false);
-                            seedPreludeSym("std.control", "isEmpty", false);
-                            seedPreludeSym("std.control", "Functor", true);
-                            seedPreludeSym("std.control", "fmap", false);
-                            seedPreludeSym("std.control", "Mappable", true);
-                            seedPreludeSym("std.control", "map", false);
-                            seedPreludeSym("std.control", "Filterable", true);
-                            seedPreludeSym("std.control", "filter", false);
-                            seedPreludeSym("std.control", "Foldable", true);
-                            seedPreludeSym("std.control", "foldl", false);
-                            seedPreludeSym("std.control", "$op$bar_gt", false)
-                        };
-                        if (!isBelowStdEff(mk)) {
-                            seedPreludeSym("std.eff", "Reflect", true);
-                            seedPreludeSym("std.eff", "Reify", true);
-                            seedPreludeSym("std.eff", "reflect", false);
-                            seedPreludeSym("std.eff", "reify", false)
-                        };
-
-                        let errsCell: Cell (List String) = cell Nil;
-                        let rctx = ModRewriteCtx {
-                            curPkg: curPkg,
-                            curPrefix: pref,
-                            valMap: valMap,
-                            tyMap: tyMap,
-                            ctorMap: ctorMap,
-                            modAliasMap: modAliasMap,
-                            cache: cache,
-                            legacyLibRoots: legacyLibRoots,
-                            avail: avail,
-                            conceptOwners: conceptOwners,
-                            allExportKeys: allExportKeys,
-                            errors: errsCell,
-                            rewriteCount: cell 0,
-                        };
-                        forEach(fm.qualifiedTypes, ((path, sp)) -> resolveQualifiedTypeName(rctx, path, sp));
-                        let outRev: Cell (List Def) = cell Nil;
-                        forEach(defs, entry -> {
-                            let (_, rawDef) = entry;
-                            let rw = rewriteDefInMod(rctx, rawDef);
-                            match rw.item {
-                                ItAlias(tps, ScmMono(bodyTy)) -> mapInsert(aliasBodies, rw.ident, (tps, bodyTy)),
-                                ItAlias(tps, ScmPoly(pvs, bodyTy)) -> mapInsert(aliasBodies, rw.ident, (match tps { Nil -> pvs, _ -> tps }, bodyTy)),
-                                _ -> (),
-                            };
-                            outRev <- Cons(rw, @outRev)
-                        });
-                        forEach(listRev(@outRev), (rw: Def) -> match rw.item {
-                            ItInstance(isNeg, qcn, qtargs, _, _) ->
-                                match checkOrphanInstance(pkgOwner, isNeg, qcn, qtargs, rw.dpos, conceptOwners, typeOwners, aliasBodies) {
-                                    Some(oerr) -> errsCell <- listAppend(@errsCell, [oerr]),
-                                    None -> (),
-                                },
-                            _ -> (),
-                        });
-                        match getEnv("SIDRA_TRACE_LOADER_REWRITE_COUNT") {
-                            Some("1") -> eprintLn("[loader] mod=" + pref + " rewrites=" + intToStr(@rctx.rewriteCount)),
-                            _ -> (),
-                        };
-                        let newModExpsRev: Cell (List (String, String, Bool, String, Bool)) = cell Nil;
-                        forEach(newModExpKeys, ek -> match mapGet(newModExpsMap, ek) {
-                            Some(ni) -> newModExpsRev <- Cons((ek, ni.qualifiedName, ni.isPublic, ni.definedInMod, ni.viaExplicitAlias), @newModExpsRev),
-                            None -> (),
-                        });
-                        let dirtyNeedsStdGeneric =
-                            !mapContains(cache, "std.generic")
-                            && mk != "std.generic"
-                            && any(@outRev, (rw: Def) -> match rw.item {
-                                ItInstance(false, qcn, _, _, Nil) -> !isResolvedAutoConcept(conceptOwners, qcn),
-                                _ -> false,
-                            });
-                        match @errsCell {
-                            Nil ->
-                                if (dirtyNeedsStdGeneric) Err("sdri:need_std_generic")
-                                else Ok((fid, listRev(@outRev), listRev(@newModExpsRev))),
-                            es -> { diagSetErrors(es); Err(diagFormatErrorList(es)) },
-                        }
-                    }
+        addAutoStdlibDeps(mk, defs, cache, addCurDep);
+        let cands = collectImportModPathsFromMod(dirtyMod);
+        let newDepFound = cell false;
+        forEach(cands, segs -> if (!@newDepFound) {
+            match translateModSegsForPkg(curPkg, mk, segs, cache, legacyLibRoots) {
+                Some(tk) -> addCurDep(tk),
+                None -> match resolveDemandImportForPkg(diagProbe, curPkg, mk, segs, pkgMap, cache, Nil) {
+                    Some(_) -> { newDepFound <- true },
+                    None -> (),
+                },
+            }
+        });
+        let curDepsOrd = listRev(@curDepsRev);
+        if (@newDepFound || !strListsExactEqual(curDepsOrd, expectedModDeps)) Err("sdri:deps_changed")
+        else {
+            // Build avail from all OTHER modules' exports, then add THIS module's fresh exports
+            let avail: Map String NameInfo = mapNew();
+            let allExportKeys: Vec String = vecNew();
+            forEach(allExports, ((ek, qn, isPub, defMod, viaAl)) ->
+                if (defMod != mk) {
+                    registerExport(avail, allExportKeys, ek, NameInfo {
+                        qualifiedName: qn,
+                        isPublic: isPub,
+                        definedInMod: defMod,
+                        viaExplicitAlias: viaAl,
+                    })
                 }
+            );
+            let conceptOwners: Map String String = mapNew();
+            forEach(conceptOwnerPairs, ((k, v)) -> mapInsert(conceptOwners, k, v));
+            let typeOwners: Map String String = mapNew();
+            forEach(typeOwnerPairs, ((k, v)) -> mapInsert(typeOwners, k, v));
+            let aliasBodies: Map String (List String, Type) = mapNew();
+            forEach(aliasBodyPairs, ((k, tps, bt)) -> mapInsert(aliasBodies, k, (tps, bt)));
+
+            let preludePrimSet = buildLoaderPreludePrimSet();
+
+            let pref = mk;
+            let ownVRev = cell Nil;
+            let ownTRev = cell Nil;
+            let ownCRev = cell Nil;
+            let newModExpsMap: Map String NameInfo = mapNew();
+            let newModExpKeys: Vec String = vecNew();
+            let regDirtyExp = (ek: String, ni: NameInfo) -> {
+                registerExport(avail, allExportKeys, ek, ni);
+                if (!mapContains(newModExpsMap, ek)) vecPush(newModExpKeys, ek);
+                mapInsert(newModExpsMap, ek, ni)
+            };
+
+            registerModuleDefExports(
+                defs, pref, pkgOwner, preludePrimSet, typeOwners, conceptOwners,
+                ownVRev, ownTRev, ownCRev,
+                regDirtyExp
+            );
+
+            let symIntern: Map String String = mapWithCapacity(512);
+            let (bindings, modAliasPairs, importedModPairs) = resolveModuleImports(
+                imps, curPkg, pkgOwner, pref, cache, legacyLibRoots, avail, allExportKeys,
+                symIntern, regDirtyExp
+            )?;
+
+            // Verify that the module's PUBLIC export set is unchanged (private helpers may be added/removed freely!).
+            let expPubMap: Map String (String, Bool) = mapNew();
+            let expPubCnt = cell 0;
+            forEach(expectedModExports, ((ek, qn, isPub, _, viaAl)) ->
+                if (isPub) {
+                    mapInsert(expPubMap, ek, (qn, viaAl));
+                    expPubCnt <- @expPubCnt + 1
+                }
+            );
+            let gotPubCnt = cell 0;
+            let pubExpsOk = cell true;
+            forEach(newModExpKeys, ek -> match mapGet(newModExpsMap, ek) {
+                Some(ni) if (ni.isPublic) -> {
+                    gotPubCnt <- @gotPubCnt + 1;
+                    match mapGet(expPubMap, ek) {
+                        Some((eq, ev)) if (eq == ni.qualifiedName && ev == ni.viaExplicitAlias) -> (),
+                        _ -> pubExpsOk <- false,
+                    }
+                },
+                _ -> (),
+            });
+            let allowPubExportDelta = allowExportChange && pkgOwner == "" && pref != "";
+            if (!allowPubExportDelta && (!@pubExpsOk || @gotPubCnt != @expPubCnt)) Err("sdri:exports_changed")
+            else {
+                // For entry module (`pref == ""`), private unqualified names are also visible across files;
+                // verify all expected entry-module exports match too.
+                let entryPrivOk =
+                    if (pref != "") true
+                    else {
+                        let expAllMap: Map String (String, Bool, Bool) = mapNew();
+                        let expAllCnt = cell 0;
+                        forEach(expectedModExports, ((ek, qn, isPub, _, viaAl)) -> {
+                            mapInsert(expAllMap, ek, (qn, isPub, viaAl));
+                            expAllCnt <- @expAllCnt + 1
+                        });
+                        let okAll = cell true;
+                        let gotAllCnt = cell 0;
+                        forEach(newModExpKeys, ek -> match mapGet(newModExpsMap, ek) {
+                            Some(ni) -> {
+                                gotAllCnt <- @gotAllCnt + 1;
+                                match mapGet(expAllMap, ek) {
+                                    Some((eq, ep, ev)) if (eq == ni.qualifiedName && ep == ni.isPublic && ev == ni.viaExplicitAlias) -> (),
+                                    _ -> okAll <- false,
+                                }
+                            },
+                            None -> (),
+                        });
+                        @okAll && @gotAllCnt == @expAllCnt
+                    };
+                if (!entryPrivOk) Err("sdri:entry_exports_changed")
+                else {
+                    let valMap: Map String String = mapNew();
+                    let tyMap: Map String String = mapNew();
+                    let ctorMap: Map String String = mapNew();
+                    let modAliasMap: Map String String = mapNew();
+                    let importedModPaths: Map String String = mapNew();
+                    let importedModRoots: Map String Bool = mapNew();
+                    let ownNames = collectOwnDefNames(defs);
+                    bindLocalImports(
+                        bindings, modAliasPairs, importedModPairs, ownNames,
+                        valMap, tyMap, ctorMap, modAliasMap, importedModPaths, importedModRoots
+                    )?;
+                    forEach(listRev(@ownVRev), entry -> { let (k, v) = entry; mapInsert(valMap, k, internLoaderStr(symIntern, v)) });
+                    forEach(listRev(@ownTRev), entry -> { let (k, v) = entry; mapInsert(tyMap, k, internLoaderStr(symIntern, v)) });
+                    forEach(listRev(@ownCRev), entry -> { let (k, v) = entry; mapInsert(ctorMap, k, internLoaderStr(symIntern, v)) });
+
+                    seedPreludeBindings(mk, pref, cache, avail, symIntern, valMap, tyMap, ctorMap);
+
+                    let errsCell: Cell (List String) = cell Nil;
+                    let rctx = ModRewriteCtx {
+                        curPkg: curPkg,
+                        curPrefix: pref,
+                        pkgMap: pkgMap,
+                        libPaths: Nil,
+                        valMap: valMap,
+                        tyMap: tyMap,
+                        ctorMap: ctorMap,
+                        modAliasMap: modAliasMap,
+                        importedModPaths: importedModPaths,
+                        importedModRoots: importedModRoots,
+                        cache: cache,
+                        legacyLibRoots: legacyLibRoots,
+                        avail: avail,
+                        typeOwners: typeOwners,
+                        conceptOwners: conceptOwners,
+                        preludePrimSet: preludePrimSet,
+                        diagProbe: diagProbe,
+                        errors: errsCell,
+                        rewriteCount: cell 0,
+                    };
+                    let outDefs = rewriteAndCheckModuleDefs(rctx, pkgOwner, fm.qualifiedTypes, defs, aliasBodies);
+                    let newModExpsRev: Cell (List (String, String, Bool, String, Bool)) = cell Nil;
+                    forEach(newModExpKeys, ek -> match mapGet(newModExpsMap, ek) {
+                        Some(ni) -> newModExpsRev <- Cons((ek, ni.qualifiedName, ni.isPublic, ni.definedInMod, ni.viaExplicitAlias), @newModExpsRev),
+                        None -> (),
+                    });
+                    let dirtyNeedsStdGeneric =
+                        !mapContains(cache, "std.generic")
+                        && mk != "std.generic"
+                        && any(outDefs, (rw: Def) -> match rw.item {
+                            ItInstance(false, qcn, _, _, Nil) -> !isResolvedAutoConcept(conceptOwners, qcn),
+                            _ -> false,
+                        });
+                    match @errsCell {
+                        Nil ->
+                            if (dirtyNeedsStdGeneric) Err("sdri:need_std_generic")
+                            else Ok((fid, outDefs, listRev(@newModExpsRev))),
+                        es -> { diagSetErrors(es); Err(diagFormatErrorList(es)) },
+                    }
                 }
             }
-        },
-        _ -> Err("sdri:submodules"),
+        }
     }
 }
 
@@ -3476,6 +3251,20 @@ def buildPkgMap(rootPkg: PkgSpec, extPkgs: List PkgSpec): Map String PkgSpec = {
     mapInsert(mp, "__stdlib", stdlibPkg());
     forEach(extPkgs, (p: PkgSpec) -> mapInsert(mp, p.pkgId, p));
     mp
+}
+
+def finishProgramLoad(
+    pstate: LoaderProbeSession,
+    pkgMap: Map String PkgSpec,
+    cache: Map String LoadedMod,
+    orderKeys: Vec String,
+    libPaths: List String,
+    legacyLibRoots: Map String Bool
+): Result (List Def) String = {
+    let loadRes = loadAllReachableModules(pstate, pkgMap, cache, orderKeys, libPaths, legacyLibRoots);
+    publishLoaderNegProbes(pstate);
+    loadRes?;
+    compileLoadedCache(pkgMap, cache, orderKeys, libPaths, legacyLibRoots)
 }
 
 pub def loadSingleSourceProgramWithPkgsNamed(
@@ -3490,9 +3279,9 @@ pub def loadSingleSourceProgramWithPkgsNamed(
     let orderKeys: Vec String = vecNew();
     let legacyLibRoots: Map String Bool = mapNew();
 
-    resetLoaderProbeState();
+    let pstate = resetLoaderRunState();
     let fid = diagRegisterFile(entryName, src);
-    mapInsert(@gLoaderFilePkgOwners, fid, "");
+    mapInsert((@gLoaderLastRun).llrFilePkgOwners, fid, "");
     let fm = match parseFileModuleInFileMulti(src, Nil, fid) {
         Ok(m) -> Ok(m),
         Err(errs) -> {
@@ -3500,11 +3289,8 @@ pub def loadSingleSourceProgramWithPkgsNamed(
             Err(diagFormatErrorList(errs))
         },
     }?;
-    let subs = registerParsedModule("", fid, "", Nil, fm, cache, orderKeys);
-
-    loadExplicitSubmodules(rootPkg, subs, pkgMap, cache, orderKeys, [""])?;
-    loadAllReachableModules(pkgMap, cache, orderKeys, libPaths, legacyLibRoots)?;
-    compileLoadedCache(pkgMap, cache, orderKeys, legacyLibRoots)
+    registerParsedModule("", fid, "", Nil, fm, cache, orderKeys);
+    finishProgramLoad(pstate, pkgMap, cache, orderKeys, libPaths, legacyLibRoots)
 }
 
 pub def loadBuiltinStdlibProgram(
@@ -3519,20 +3305,17 @@ pub def loadBuiltinStdlibProgram(
         let orderKeys: Vec String = vecNew();
         let legacyLibRoots: Map String Bool = mapNew();
 
-        resetLoaderProbeState();
+        let pstate = resetLoaderRunState();
         let fid = diagRegisterBuiltinStdlibFile("<builtin>/" + modName, src);
         let fm = match parseFileModuleInFileMulti(src, Nil, fid) {
-        Ok(m) -> Ok(m),
-        Err(errs) -> {
-            diagSetErrors(errs);
-            Err(diagFormatErrorList(errs))
-        },
-    }?;
-        let subs = registerParsedModule("", fid, "", Nil, fm, cache, orderKeys);
-
-        loadExplicitSubmodules(emptyRoot, subs, pkgMap, cache, orderKeys, [""])?;
-        loadAllReachableModules(pkgMap, cache, orderKeys, libPaths, legacyLibRoots)?;
-        compileLoadedCache(pkgMap, cache, orderKeys, legacyLibRoots)
+            Ok(m) -> Ok(m),
+            Err(errs) -> {
+                diagSetErrors(errs);
+                Err(diagFormatErrorList(errs))
+            },
+        }?;
+        registerParsedModule("", fid, "", Nil, fm, cache, orderKeys);
+        finishProgramLoad(pstate, pkgMap, cache, orderKeys, libPaths, legacyLibRoots)
     },
 }
 
@@ -3547,10 +3330,9 @@ pub def loadProjectProgramWithPkgs(
     let orderKeys: Vec String = vecNew();
     let legacyLibRoots: Map String Bool = mapNew();
 
-    resetLoaderProbeState();
-    loadCanonicalFileModRec(rootPkg, "", entryFile, pkgMap, cache, orderKeys, Nil)?;
-    loadAllReachableModules(pkgMap, cache, orderKeys, libPaths, legacyLibRoots)?;
-    compileLoadedCache(pkgMap, cache, orderKeys, legacyLibRoots)
+    let pstate = resetLoaderRunState();
+    loadEntryFileMod(rootPkg, "", entryFile, cache, orderKeys)?;
+    finishProgramLoad(pstate, pkgMap, cache, orderKeys, libPaths, legacyLibRoots)
 }
 
 def computeRootSrcDirs(entryFile: String, srcRoot: String): List String = {

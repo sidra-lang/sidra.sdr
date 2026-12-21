@@ -565,38 +565,120 @@ class Project(unittest.TestCase):
         err = self.cli("check", "--no-cache", status=1).stderr
         self.assertIn("item 'callRead' not found in module 'State'", err)
 
-    def test_upper_ctor_and_fn_do_not_shadow_implicit_module(self):
-        # Uppercase local constructors (`data Tag { State }`) and functions (`def State()`)
-        # are not in `tyMap`, so `State.value()` must consistently resolve module `State`
-        # regardless of whether another module also imports `State`.
+    def test_explicit_use_required_and_local_upper_shadowing(self):
+        # Cross-module references require explicit `use` in the referencing file;
+        # unimported module paths emit `error[import]` + `hint: add 'use ...'`
+        # regardless of whether another module imports them, and local uppercase
+        # constructors/functions shadow cleanly instead of resolving unimported modules.
         runtime = str(Path(os.environ.get("SIDRA_RUNTIME", "build/libsidra_runtime.a")).resolve())
         exe = self.app / ("out.exe" if os.name == "nt" else "out")
-        (self.src / "State.sdr").write_text("pub def value(): Int = 42\npub def other(): Int = 5\n")
-        for kind, decl in [("ctor", "data Tag { State }"), ("func", "def State(): Int = 1")]:
-            for imp in ("implicit", "other", "explicit"):
-                with self.subTest(kind=kind, imp=imp):
-                    (self.src / "helper.sdr").write_text(
-                        ("use State.other\n" if imp == "explicit" else "")
-                        + decl + "\n"
-                        + "pub def get(): Int = State.value()\n"
-                    )
-                    self.main.write_text(
-                        ("use State.other\n" if imp == "other" else "")
-                        + "use helper.get\n"
-                        + "def main(): Int = get()\n"
-                    )
-                    self.cli("check", "--no-cache")
-                    self.cli("build", "--no-cache", "--dev", "--runtime", runtime, "-o", str(exe))
-                    rc = subprocess.run([exe], cwd=self.app, timeout=10).returncode
-                    self.assertEqual(rc, 42)
+        (self.src / "sub").mkdir(exist_ok=True)
+        (self.src / "sub" / "mod.sdr").write_text(
+            "pub data Boxed { v: Int }\n"
+            "pub def mkBoxed(v: Int): Boxed = Boxed { v: v }\n"
+            "pub def value(): Int = 42\n"
+        )
+        (self.src / "State.sdr").write_text("pub data Flag { n: Int }\npub def value(): Int = 42\npub def other(): Int = 5\n")
+
+        # 1. Unimported local/stdlib module paths in expressions & types fail with `hint: add 'use ...'`
+        #    even when another module in the same project imports them.
+        for label, helper_src, main_src, exp_mod, exp_hint in [
+            (
+                "local_unimported",
+                "pub def get(): Int = State.value()\n",
+                "use helper.get\ndef main(): Int = get()\n",
+                "module 'State' is not imported",
+                "hint: add 'use State' or 'use State.value'",
+            ),
+            (
+                "local_imported_only_in_other_mod",
+                "pub def get(): Int = State.value()\n",
+                "use State.other\nuse helper.get\ndef main(): Int = get() + other()\n",
+                "module 'State' is not imported",
+                "hint: add 'use State' or 'use State.value'",
+            ),
+            (
+                "nested_submod_unimported",
+                "pub def get(): Int = sub.mod.value()\n",
+                "use helper.get\ndef main(): Int = get()\n",
+                "module 'sub.mod' is not imported",
+                "hint: add 'use sub.mod' or 'use sub.mod.value'",
+            ),
+            (
+                "stdlib_unimported",
+                "pub def get(): Int = std.list.listLen([1, 2])\n",
+                "use helper.get\ndef main(): Int = get()\n",
+                "module 'std.list' is not imported",
+                "hint: add 'use std.list' or 'use std.list.listLen'",
+            ),
+            (
+                "qual_type_unimported",
+                "pub def get(x: sub.mod.Boxed): Int = x.v\n",
+                "use helper.get\ndef main(): Int = 0\n",
+                "module 'sub.mod' is not imported",
+                "hint: add 'use sub.mod' or 'use sub.mod.Boxed'",
+            ),
+        ]:
+            with self.subTest(unimported=label):
+                (self.src / "helper.sdr").write_text(helper_src)
+                self.main.write_text(main_src)
+                for jobs in ("1", "4"):
+                    env = dict(os.environ, SIDRA_HOME=str(self.root / "home"),
+                               SIDRA_CACHE_DIR=str(self.root / "cache"),
+                               SIDRA_JOBS=jobs)
+                    res = subprocess.run([SIDRA, "check", "--no-cache"], cwd=self.app, env=env,
+                                         capture_output=True, encoding="utf-8", timeout=30)
+                    self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                    self.assertIn(exp_mod, res.stderr)
+                    self.assertIn(exp_hint, res.stderr)
+
+        # 2. Explicit `use sub.mod` enables both `mod.value()` and `sub.mod.value()` (and types),
+        #    while `use sub.mod as sm` enables `sm.value()` and `sub.mod.value()`, independent of `use` order.
+        for use_order in ("sub_first", "helper_first"):
+            with self.subTest(use_order=use_order):
+                (self.src / "helper.sdr").write_text(
+                    "use sub.mod\n"
+                    "pub def get(b: sub.mod.Boxed): Int = mod.value() + sub.mod.value() + b.v\n"
+                )
+                uses = ("use sub.mod as sm\nuse helper.get\n"
+                        if use_order == "sub_first" else
+                        "use helper.get\nuse sub.mod as sm\n")
+                self.main.write_text(uses + "def main(): Int = get(sm.mkBoxed(1)) - sm.value() - 1\n")
+                self.cli("check", "--no-cache")
+                self.cli("build", "--no-cache", "--dev", "--runtime", runtime, "-o", str(exe))
+                rc = subprocess.run([exe], cwd=self.app, timeout=10).returncode
+                self.assertEqual(rc, 42)
+
+        # 3. Cross-mode parity: `check`, `build -e`, and `eval` all reject unimported module paths identically.
+        (self.src / "helper.sdr").write_text("pub def get(): Int = std.list.listLen([1, 2])\n")
+        self.main.write_text("use helper.get\ndef main(): Int = get()\n")
+        for cmd in (["check", "--no-cache"], ["build", "--no-cache", "-e", "-o", str(self.app / "out.ll")]):
+            with self.subTest(cross_mode=cmd[0]):
+                err = self.cli(*cmd, status=1).stderr
+                self.assertIn("module 'std.list' is not imported", err)
+                self.assertIn("hint: add 'use std.list' or 'use std.list.listLen'", err)
+        ev = self.cli("eval", "std.list.listLen([1, 2])", status=1)
+        self.assertIn("module 'std.list' is not imported", ev.stderr)
+        self.assertIn("hint: add 'use std.list' or 'use std.list.listLen'", ev.stderr)
+
+        # 4. Local uppercase constructors/functions shadow cleanly instead of hijacking to State.sdr.
+        for kind, decl, exp_err in [
+            ("ctor", "data Tag { State }", "not a struct variant"),
+            ("func", "def State(): Int = 1", "non-struct type"),
+        ]:
+            with self.subTest(shadow=kind):
+                (self.src / "helper.sdr").write_text(decl + "\npub def get(): Int = State.value()\n")
+                self.main.write_text("use State.other\nuse helper.get\ndef main(): Int = get() + other()\n")
+                err = self.cli("check", "--no-cache", status=1).stderr
+                self.assertIn(exp_err, err)
 
     def test_for_loop_invariant_outer_scope_module(self):
-        # `for state in ... invariant (state.ok())` evaluates `invariant` in the outer
-        # scope (matching `rewriteFormInMod`), so `state.ok()` still loads `src/state.sdr`.
+        # `for state in ... invariant (state.ok())` requires explicit `use state`,
+        # and once imported evaluates `invariant` in the outer scope.
         runtime = str(Path(os.environ.get("SIDRA_RUNTIME", "build/libsidra_runtime.a")).resolve())
         exe = self.app / ("out.exe" if os.name == "nt" else "out")
         (self.src / "state.sdr").write_text("pub def ok(): Bool = true\n")
-        self.main.write_text(
+        body = (
             "def main(): Int = {\n"
             "    let acc = cell 0;\n"
             "    for state in [1, 2] invariant (state.ok()) {\n"
@@ -605,6 +687,12 @@ class Project(unittest.TestCase):
             "    @acc\n"
             "}\n"
         )
+        self.main.write_text(body)
+        err = self.cli("check", "--no-cache", status=1).stderr
+        self.assertIn("module 'state' is not imported", err)
+        self.assertIn("hint: add 'use state' or 'use state.ok'", err)
+
+        self.main.write_text("use state\n" + body)
         self.cli("check", "--no-cache")
         self.cli("build", "--no-cache", "--dev", "--contracts=check", "--runtime", runtime, "-o", str(exe))
         rc = subprocess.run([exe], cwd=self.app, timeout=10).returncode
