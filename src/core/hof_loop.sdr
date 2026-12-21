@@ -22,8 +22,11 @@ use core.{
     allocFreshCoreBinder, isConcSpawnIntrinsic, isSimpleTerm, isTypeConcrete, isUnitLitTerm, isVarTermNamed, listElemTypeOpt, listNthTerm, wrapCoreLets
 }
 use core.walk.{
-    mkCoreTerm, mkCoreVar, mkCoreLet, mkCoreCellNew, mkCoreCellGet, mkCoreCellSet,
-    typesEqMod, TermCostConfig, termCostBounded
+    mkCoreTerm, mkCoreVar, mkCoreBoolLit, mkCoreLet, mkCoreCellNew, mkCoreCellGet, mkCoreCellSet,
+    termAndPatNodesWithin, typesEqMod, TermCostConfig, termCostBounded
+}
+use core.loop_ir.{
+    ListWhileCfg, stopLoopGo, assembleListWhile, defaultListNilArm
 }
 
 pub data HofListLoopShape {
@@ -137,51 +140,8 @@ def hlIsClsCall2(tm: TaggedTerm, cbName: String, arg0: String, arg1: String): Bo
 def hlTermMentionsVar(tm: TaggedTerm, target: String): Bool =
     termMentionsFreeVar(tm, target)
 
-def hlCountPatListNodesBounded(ps: List Pattern, rem: Cell Int): Bool = match ps {
-    Nil -> true,
-    Cons(p, rest) -> hlCountPatNodesBounded(p, rem) && hlCountPatListNodesBounded(rest, rem),
-}
-
-def hlCountPatStructNodesBounded(fs: List (String, Pattern, Span, Bool), rem: Cell Int): Bool = match fs {
-    Nil -> true,
-    Cons((_, p, _, _), rest) -> hlCountPatNodesBounded(p, rem) && hlCountPatStructNodesBounded(rest, rem),
-}
-
-def hlCountPatNodesBounded(pat: Pattern, rem: Cell Int): Bool =
-    if (@rem <= 0) false
-    else {
-        rem <- @rem - 1;
-        match pat {
-            PatWild -> true,
-            PatVar(_, _) -> true,
-            PatLit(_) -> true,
-            PatTuple(ps) -> hlCountPatListNodesBounded(ps, rem),
-            PatCtor(_, ps) -> hlCountPatListNodesBounded(ps, rem),
-            PatStruct(_, fs) -> hlCountPatStructNodesBounded(fs, rem),
-        }
-    }
-
-def hlCountNodesBounded(tm: TaggedTerm, rem: Cell Int): Bool =
-    if (@rem <= 0) false
-    else {
-        rem <- @rem - 1;
-        match tm.tnode {
-            TmMatch(s, arms) ->
-                hlCountNodesBounded(s, rem)
-                && all(arms, (a: CoreArm) ->
-                    hlCountPatNodesBounded(a.caPat, rem)
-                    && (match a.caGuard { Some(g) -> hlCountNodesBounded(g, rem), None -> true })
-                    && hlCountNodesBounded(a.caBody, rem)
-                ),
-            TmMakeCls(_, _, b) -> hlCountNodesBounded(b, rem),
-            _ -> !anyChild(tm, c -> !hlCountNodesBounded(c, rem)),
-        }
-    }
-
-def hlNodesWithin(tm: TaggedTerm, limit: Int): Bool = {
-    let rem = cell limit;
-    hlCountNodesBounded(tm, rem)
-}
+def hlNodesWithin(tm: TaggedTerm, limit: Int): Bool =
+    termAndPatNodesWithin(tm, limit)
 
 def hlCtorMatches(ctorMap: Map String (String, VariantInfo), ctorName: String, adtName: String, tag: Int): Bool =
     match mapGet(ctorMap, ctorName) {
@@ -607,6 +567,39 @@ def hlDetectFoldOrTryFold(
         }
     } else None
 
+def hlMatchConsAccUpdate(
+    tm: TaggedTerm,
+    ctorMap: Map String (String, VariantInfo),
+    fnName: String,
+    xsIdx: Int,
+    accIdx: Int,
+    cbIdx: Int,
+    tNm: String,
+    pAccNm: String,
+    pCbNm: String,
+    hNm: String,
+    extraExclude: Option String,
+    hdPred: TaggedTerm -> Bool
+): Option (String, Int, List Type, List Type) = match tm.tnode {
+    TmLet(v2, cTm, callTm)
+        if (v2.vname != tNm && v2.vname != pCbNm && v2.vname != fnName
+            && v2.vname != pAccNm && v2.vname != hNm
+            && (match extraExclude { Some(ex) -> v2.vname != ex, None -> true })) ->
+        match hlExtractConsVarTail(ctorMap, cTm, pAccNm) {
+            Some((hd, adt, tag, ftys, targs))
+                if (hdPred(hd) && hlIsSelfCall3Var(callTm, fnName, xsIdx, accIdx, cbIdx, tNm, v2.vname, pCbNm)) ->
+                Some((adt, tag, ftys, targs)),
+            _ -> None,
+        },
+    _ -> match hlSelfCall3AccArg(tm, fnName, xsIdx, accIdx, cbIdx, tNm, pCbNm) {
+        Some(accArg) -> match hlExtractConsVarTail(ctorMap, accArg, pAccNm) {
+            Some((hd, adt, tag, ftys, targs)) if (hdPred(hd)) -> Some((adt, tag, ftys, targs)),
+            _ -> None,
+        },
+        None -> None,
+    },
+}
+
 def hlDetectMapOrFilterRev(
     fnName: String,
     ctorMap: Map String (String, VariantInfo),
@@ -646,24 +639,11 @@ def hlDetectMapOrFilterRev(
                             if (hlIsClsCall1(e1, pCbNm, hNm)
                                 && v1.vname != tNm && v1.vname != pCbNm && v1.vname != fnName
                                 && v1.vname != pAccNm && v1.vname != hNm) ->
-                            match e2.tnode {
-                                TmLet(v2, cTm, callTm)
-                                    if (v2.vname != tNm && v2.vname != pCbNm && v2.vname != fnName
-                                        && v2.vname != pAccNm && v2.vname != hNm && v2.vname != v1.vname) ->
-                                    match hlExtractConsVarTail(ctorMap, cTm, pAccNm) {
-                                        Some((hd, adt, tag, ftys, targs))
-                                            if (isVarTermNamed(hd, v1.vname) && hlIsSelfCall3Var(callTm, fnName, xsIdx, accIdx, cbIdx, tNm, v2.vname, pCbNm)) ->
-                                            Some((adt, tag, ftys, targs)),
-                                        _ -> None,
-                                    },
-                                _ -> match hlSelfCall3AccArg(e2, fnName, xsIdx, accIdx, cbIdx, tNm, pCbNm) {
-                                    Some(accArg) -> match hlExtractConsVarTail(ctorMap, accArg, pAccNm) {
-                                        Some((hd, adt, tag, ftys, targs)) if (isVarTermNamed(hd, v1.vname)) -> Some((adt, tag, ftys, targs)),
-                                        _ -> None,
-                                    },
-                                    None -> None,
-                                },
-                            },
+                            hlMatchConsAccUpdate(
+                                e2, ctorMap, fnName, xsIdx, accIdx, cbIdx,
+                                tNm, pAccNm, pCbNm, hNm, Some(v1.vname),
+                                hd -> isVarTermNamed(hd, v1.vname)
+                            ),
                         _ -> None,
                     },
                 };
@@ -689,24 +669,11 @@ def hlDetectMapOrFilterRev(
                         TmIf(cond, th, el)
                             if (hlIsClsCall1(cond, pCbNm, hNm)
                                 && hlIsSelfCall3Var(el, fnName, xsIdx, accIdx, cbIdx, tNm, pAccNm, pCbNm)) -> {
-                            let fOpt: Option (String, Int, List Type, List Type) = match th.tnode {
-                                TmLet(v2, cTm, callTm)
-                                    if (v2.vname != tNm && v2.vname != pCbNm && v2.vname != fnName
-                                        && v2.vname != pAccNm && v2.vname != hNm) ->
-                                    match hlExtractConsVarTail(ctorMap, cTm, pAccNm) {
-                                        Some((hd, adt, tag, ftys, targs))
-                                            if (isVarTermNamed(hd, hNm) && hlIsSelfCall3Var(callTm, fnName, xsIdx, accIdx, cbIdx, tNm, v2.vname, pCbNm)) ->
-                                            Some((adt, tag, ftys, targs)),
-                                        _ -> None,
-                                    },
-                                _ -> match hlSelfCall3AccArg(th, fnName, xsIdx, accIdx, cbIdx, tNm, pCbNm) {
-                                    Some(accArg) -> match hlExtractConsVarTail(ctorMap, accArg, pAccNm) {
-                                        Some((hd, adt, tag, ftys, targs)) if (isVarTermNamed(hd, hNm)) -> Some((adt, tag, ftys, targs)),
-                                        _ -> None,
-                                    },
-                                    None -> None,
-                                },
-                            };
+                            let fOpt = hlMatchConsAccUpdate(
+                                th, ctorMap, fnName, xsIdx, accIdx, cbIdx,
+                                tNm, pAccNm, pCbNm, hNm, None,
+                                hd -> isVarTermNamed(hd, hNm)
+                            );
                             match fOpt {
                                 Some((cAdt, cTag, cFTys, cTArgs)) -> Some(HlFilterRev {
                                     hlFrXsIdx: xsIdx,
@@ -824,15 +791,22 @@ pub def hlShapeCbIdx(shape: HofListLoopShape): Int = match shape {
 def hlFresh(idCnt: Cell Int, hint: String): String =
     allocFreshCoreBinder(idCnt, "co", hint)
 
-def hlMkTerm(sp: Span, ty: Type, nd: Term): TaggedTerm = mkCoreTerm(sp, ty, nd)
-def hlMkVar(sp: Span, ty: Type, nm: String): TaggedTerm = mkCoreVar(sp, ty, nm)
-def hlMkLet(sp: Span, nm: String, ty: Type, rhs: TaggedTerm, body: TaggedTerm): TaggedTerm = mkCoreLet(sp, nm, ty, rhs, body)
-def hlMkCellNew(sp: Span, elemTy: Type, initVal: TaggedTerm): TaggedTerm = mkCoreCellNew(sp, elemTy, initVal, true)
-def hlMkCellGet(sp: Span, elemTy: Type, cellNm: String): TaggedTerm = mkCoreCellGet(sp, elemTy, cellNm, true)
-def hlMkCellSet(sp: Span, elemTy: Type, cellNm: String, valTm: TaggedTerm): TaggedTerm = mkCoreCellSet(sp, elemTy, cellNm, valTm, true)
+def hlListCfg(listTy: Type, elemTy: Type, resTy: Type): ListWhileCfg = ListWhileCfg {
+    lwPrefix: "co",
+    lwListTy: listTy,
+    lwElemTy: elemTy,
+    lwNilCtor: "Nil",
+    lwConsCtor: "Cons",
+    lwHasEarlyStop: true,
+    lwResTy: resTy,
+    lwCurHint: "hl_cur",
+    lwGoHint: "hl_go",
+    lwHdHint: "hl_h",
+    lwTlHint: "hl_t",
+}
 
-def hlStopGo(sp: Span, goNm: String): TaggedTerm =
-    hlMkCellSet(sp, TyCon("Bool"), goNm, hlMkTerm(sp, TyCon("Bool"), TmLit(LitBool(false))))
+def hlStopGo(sp: Span, goOpt: Option String): TaggedTerm =
+    defaultListNilArm(sp, goOpt)
 
 /// Evaluate all non-simple call arguments in exact left-to-right order before loop entry.
 def hlBindArgsLeftToRight(
@@ -866,42 +840,6 @@ def hlBindArgsLeftToRight(
     (listRev(@letsRev), listRev(@outRev))
 }
 
-def hlAssembleListWhile(
-    sp: Span,
-    listTy: Type,
-    xsArg: TaggedTerm,
-    curNm: String,
-    goNm: String,
-    hNm: String,
-    tNm: String,
-    nilArmBody: TaggedTerm,
-    consUserBody: TaggedTerm,
-    afterLoop: Option TaggedTerm,
-    resTy: Type
-): TaggedTerm = {
-    let boolTy = TyCon("Bool");
-    let setCur = hlMkCellSet(sp, listTy, curNm, hlMkVar(sp, listTy, tNm));
-    let consBody = hlMkTerm(sp, TyVoid, TmBlock([setCur, consUserBody]));
-    let matchTm = hlMkTerm(sp, TyVoid, TmMatch(
-        hlMkCellGet(sp, listTy, curNm),
-        [
-            CoreArm { caPat: PatCtor("Nil", Nil), caGuard: None, caBody: nilArmBody },
-            CoreArm { caPat: PatCtor("Cons", [PatVar(hNm, sp), PatVar(tNm, sp)]), caGuard: None, caBody: consBody },
-        ]
-    ));
-    let whileTm = hlMkTerm(sp, TyVoid, TmWhile(hlMkCellGet(sp, boolTy, goNm), matchTm));
-    let bodyAfterGo = match afterLoop {
-        None -> whileTm,
-        Some(retTm) -> hlMkTerm(sp, resTy, TmBlock([whileTm, retTm])),
-    };
-    let withGo = hlMkLet(
-        sp, goNm, TyComp(TyCon("Cell"), boolTy),
-        hlMkCellNew(sp, boolTy, hlMkTerm(sp, boolTy, TmLit(LitBool(true)))),
-        bodyAfterGo
-    );
-    hlMkLet(sp, curNm, TyComp(TyCon("Cell"), listTy), hlMkCellNew(sp, listTy, xsArg), withGo)
-}
-
 pub def hlBuildExpandedListLoop(
     idCnt: Cell Int,
     cloneTerm: (TaggedTerm, List (String, String), Span) -> TaggedTerm,
@@ -912,47 +850,40 @@ pub def hlBuildExpandedListLoop(
     let cbIdx = hlShapeCbIdx(shape);
     let (preLets, simpleArgs) = hlBindArgsLeftToRight(idCnt, callArgs, cbIdx, sp);
     let boolTy = TyCon("Bool");
-    let unitTm = hlMkTerm(sp, TyVoid, TmLit(LitUnit));
+    let unitTm = mkCoreTerm(sp, TyVoid, TmLit(LitUnit));
+    let cellTy = (t: Type) -> TyComp(TyCon("Cell"), t);
     let coreOpt: Option TaggedTerm = match shape {
         HlForEach { hlFeXsIdx, hlFeCbIdx, hlFeListTy, hlFeElemTy } ->
             match (listNthTerm(simpleArgs, hlFeXsIdx), listNthTerm(simpleArgs, hlFeCbIdx)) {
-                (Some(xsArg), Some(cbArg)) -> {
-                    let curNm = hlFresh(idCnt, "hl_cur");
-                    let goNm = hlFresh(idCnt, "hl_go");
-                    let hNm = hlFresh(idCnt, "hl_h");
-                    let tNm = hlFresh(idCnt, "hl_t");
-                    let consUser = hlMkTerm(sp, TyVoid, TmApplyCls(cbArg, [hlMkVar(sp, hlFeElemTy, hNm)]));
-                    Some(hlAssembleListWhile(sp, hlFeListTy, xsArg, curNm, goNm, hNm, tNm, hlStopGo(sp, goNm), consUser, None, TyVoid))
-                },
+                (Some(xsArg), Some(cbArg)) ->
+                    Some(assembleListWhile(
+                        idCnt, sp, hlListCfg(hlFeListTy, hlFeElemTy, TyVoid), xsArg,
+                        goOpt -> hlStopGo(sp, goOpt),
+                        (hdVar, _) -> mkCoreTerm(sp, TyVoid, TmApplyCls(cbArg, [hdVar])),
+                        None
+                    )),
                 _ -> None,
             },
         HlShortBool { hlSbXsIdx, hlSbCbIdx, hlSbListTy, hlSbElemTy, hlSbIsAny } ->
             match (listNthTerm(simpleArgs, hlSbXsIdx), listNthTerm(simpleArgs, hlSbCbIdx)) {
                 (Some(xsArg), Some(cbArg)) -> {
                     let resNm = hlFresh(idCnt, "hl_res");
-                    let curNm = hlFresh(idCnt, "hl_cur");
-                    let goNm = hlFresh(idCnt, "hl_go");
-                    let hNm = hlFresh(idCnt, "hl_h");
-                    let tNm = hlFresh(idCnt, "hl_t");
-                    let initBool = !hlSbIsAny;
-                    let hitBool = hlSbIsAny;
-                    let cond = hlMkTerm(sp, boolTy, TmApplyCls(cbArg, [hlMkVar(sp, hlSbElemTy, hNm)]));
-                    let hitBlk = hlMkTerm(sp, TyVoid, TmBlock([
-                        hlMkCellSet(sp, boolTy, resNm, hlMkTerm(sp, boolTy, TmLit(LitBool(hitBool)))),
-                        hlStopGo(sp, goNm),
-                    ]));
-                    let consUser =
-                        if (hlSbIsAny) hlMkTerm(sp, TyVoid, TmIf(cond, hitBlk, unitTm))
-                        else hlMkTerm(sp, TyVoid, TmIf(cond, unitTm, hitBlk));
-                    let loopTm = hlAssembleListWhile(
-                        sp, hlSbListTy, xsArg, curNm, goNm, hNm, tNm,
-                        hlStopGo(sp, goNm), consUser, Some(hlMkCellGet(sp, boolTy, resNm)), boolTy
+                    let loopTm = assembleListWhile(
+                        idCnt, sp, hlListCfg(hlSbListTy, hlSbElemTy, boolTy), xsArg,
+                        goOpt -> hlStopGo(sp, goOpt),
+                        (hdVar, goOpt) -> {
+                            let goNm = match goOpt { Some(g) -> g, None -> "" };
+                            let cond = mkCoreTerm(sp, boolTy, TmApplyCls(cbArg, [hdVar]));
+                            let hitBlk = mkCoreTerm(sp, TyVoid, TmBlock([
+                                mkCoreCellSet(sp, boolTy, resNm, mkCoreBoolLit(sp, hlSbIsAny), true),
+                                stopLoopGo(sp, goNm),
+                            ]));
+                            if (hlSbIsAny) mkCoreTerm(sp, TyVoid, TmIf(cond, hitBlk, unitTm))
+                            else mkCoreTerm(sp, TyVoid, TmIf(cond, unitTm, hitBlk))
+                        },
+                        Some(mkCoreCellGet(sp, boolTy, resNm, true))
                     );
-                    Some(hlMkLet(
-                        sp, resNm, TyComp(TyCon("Cell"), boolTy),
-                        hlMkCellNew(sp, boolTy, hlMkTerm(sp, boolTy, TmLit(LitBool(initBool)))),
-                        loopTm
-                    ))
+                    Some(mkCoreLet(sp, resNm, cellTy(boolTy), mkCoreCellNew(sp, boolTy, mkCoreBoolLit(sp, !hlSbIsAny), true), loopTm))
                 },
                 _ -> None,
             },
@@ -960,26 +891,20 @@ pub def hlBuildExpandedListLoop(
             match (listNthTerm(simpleArgs, hlFlXsIdx), listNthTerm(simpleArgs, hlFlAccIdx), listNthTerm(simpleArgs, hlFlCbIdx)) {
                 (Some(xsArg), Some(accArg), Some(cbArg)) -> {
                     let accNm = hlFresh(idCnt, "hl_acc");
-                    let curNm = hlFresh(idCnt, "hl_cur");
-                    let goNm = hlFresh(idCnt, "hl_go");
-                    let hNm = hlFresh(idCnt, "hl_h");
-                    let tNm = hlFresh(idCnt, "hl_t");
-                    let curAccNm = hlFresh(idCnt, "hl_aval");
-                    let stepCall = hlMkTerm(sp, hlFlAccTy, TmApplyCls(cbArg, [
-                        hlMkVar(sp, hlFlAccTy, curAccNm),
-                        hlMkVar(sp, hlFlElemTy, hNm),
-                    ]));
-                    let consUser = hlMkLet(sp, curAccNm, hlFlAccTy, hlMkCellGet(sp, hlFlAccTy, accNm),
-                        hlMkCellSet(sp, hlFlAccTy, accNm, stepCall));
-                    let loopTm = hlAssembleListWhile(
-                        sp, hlFlListTy, xsArg, curNm, goNm, hNm, tNm,
-                        hlStopGo(sp, goNm), consUser, Some(hlMkCellGet(sp, hlFlAccTy, accNm)), hlFlAccTy
+                    let loopTm = assembleListWhile(
+                        idCnt, sp, hlListCfg(hlFlListTy, hlFlElemTy, hlFlAccTy), xsArg,
+                        goOpt -> hlStopGo(sp, goOpt),
+                        (hdVar, _) -> {
+                            let curAccNm = hlFresh(idCnt, "hl_aval");
+                            let stepCall = mkCoreTerm(sp, hlFlAccTy, TmApplyCls(cbArg, [
+                                mkCoreVar(sp, hlFlAccTy, curAccNm), hdVar,
+                            ]));
+                            mkCoreLet(sp, curAccNm, hlFlAccTy, mkCoreCellGet(sp, hlFlAccTy, accNm, true),
+                                mkCoreCellSet(sp, hlFlAccTy, accNm, stepCall, true))
+                        },
+                        Some(mkCoreCellGet(sp, hlFlAccTy, accNm, true))
                     );
-                    Some(hlMkLet(
-                        sp, accNm, TyComp(TyCon("Cell"), hlFlAccTy),
-                        hlMkCellNew(sp, hlFlAccTy, accArg),
-                        loopTm
-                    ))
+                    Some(mkCoreLet(sp, accNm, cellTy(hlFlAccTy), mkCoreCellNew(sp, hlFlAccTy, accArg, true), loopTm))
                 },
                 _ -> None,
             },
@@ -992,68 +917,59 @@ pub def hlBuildExpandedListLoop(
                     let accNm = hlFresh(idCnt, "hl_acc");
                     let resNm = hlFresh(idCnt, "hl_res");
                     let initOkNm = hlFresh(idCnt, "hl_ok0");
-                    let curNm = hlFresh(idCnt, "hl_cur");
-                    let goNm = hlFresh(idCnt, "hl_go");
-                    let hNm = hlFresh(idCnt, "hl_h");
-                    let tNm = hlFresh(idCnt, "hl_t");
-                    let finAccNm = hlFresh(idCnt, "hl_facc");
-                    let finOkNm = hlFresh(idCnt, "hl_fok");
-                    let curAccNm = hlFresh(idCnt, "hl_aval");
-                    let stepResNm = hlFresh(idCnt, "hl_sres");
-                    let nextNm = hlFresh(idCnt, "hl_next");
-                    let initOk = hlMkTerm(sp, hlTfResTy, TmMakeData(
+                    let initOk = mkCoreTerm(sp, hlTfResTy, TmMakeData(
                         hlTfAdtName, hlTfOkTag, [accArg], hlTfOkFieldTys, hlTfOkTypeArgs
                     ));
-                    let finOk = hlMkTerm(sp, hlTfResTy, TmMakeData(
-                        hlTfAdtName, hlTfOkTag, [hlMkVar(sp, hlTfAccTy, finAccNm)], hlTfOkFieldTys, hlTfOkTypeArgs
-                    ));
-                    let nilAct = hlMkLet(sp, finAccNm, hlTfAccTy, hlMkCellGet(sp, hlTfAccTy, accNm),
-                        hlMkLet(sp, finOkNm, hlTfResTy, finOk,
-                            hlMkTerm(sp, TyVoid, TmBlock([
-                                hlMkCellSet(sp, hlTfResTy, resNm, hlMkVar(sp, hlTfResTy, finOkNm)),
-                                hlStopGo(sp, goNm),
-                            ]))));
-                    let stepCall = hlMkTerm(sp, hlTfResTy, TmApplyCls(cbArg, [
-                        hlMkVar(sp, hlTfAccTy, curAccNm),
-                        hlMkVar(sp, hlTfElemTy, hNm),
-                    ]));
-                    let stepMatch = hlMkTerm(sp, TyVoid, TmMatch(
-                        hlMkVar(sp, hlTfResTy, stepResNm),
-                        [
-                            CoreArm {
-                                caPat: PatCtor(hlTfOkCtor, [PatVar(nextNm, sp)]),
-                                caGuard: None,
-                                caBody: hlMkCellSet(sp, hlTfAccTy, accNm, hlMkVar(sp, hlTfAccTy, nextNm)),
-                            },
-                            CoreArm {
-                                caPat: PatCtor(hlTfErrCtor, [PatWild]),
-                                caGuard: None,
-                                caBody: hlMkTerm(sp, TyVoid, TmBlock([
-                                    hlMkCellSet(sp, hlTfResTy, resNm, hlMkVar(sp, hlTfResTy, stepResNm)),
-                                    hlStopGo(sp, goNm),
-                                ])),
-                            },
-                        ]
-                    ));
-                    let consUser = hlMkLet(sp, curAccNm, hlTfAccTy, hlMkCellGet(sp, hlTfAccTy, accNm),
-                        hlMkLet(sp, stepResNm, hlTfResTy, stepCall, stepMatch));
-                    let loopTm = hlAssembleListWhile(
-                        sp, hlTfListTy, xsArg, curNm, goNm, hNm, tNm,
-                        nilAct, consUser, Some(hlMkCellGet(sp, hlTfResTy, resNm)), hlTfResTy
+                    let loopTm = assembleListWhile(
+                        idCnt, sp, hlListCfg(hlTfListTy, hlTfElemTy, hlTfResTy), xsArg,
+                        goOpt -> {
+                            let finAccNm = hlFresh(idCnt, "hl_facc");
+                            let finOkNm = hlFresh(idCnt, "hl_fok");
+                            let finOk = mkCoreTerm(sp, hlTfResTy, TmMakeData(
+                                hlTfAdtName, hlTfOkTag, [mkCoreVar(sp, hlTfAccTy, finAccNm)], hlTfOkFieldTys, hlTfOkTypeArgs
+                            ));
+                            mkCoreLet(sp, finAccNm, hlTfAccTy, mkCoreCellGet(sp, hlTfAccTy, accNm, true),
+                                mkCoreLet(sp, finOkNm, hlTfResTy, finOk,
+                                    mkCoreTerm(sp, TyVoid, TmBlock([
+                                        mkCoreCellSet(sp, hlTfResTy, resNm, mkCoreVar(sp, hlTfResTy, finOkNm), true),
+                                        hlStopGo(sp, goOpt),
+                                    ]))))
+                        },
+                        (hdVar, goOpt) -> {
+                            let curAccNm = hlFresh(idCnt, "hl_aval");
+                            let stepResNm = hlFresh(idCnt, "hl_sres");
+                            let nextNm = hlFresh(idCnt, "hl_next");
+                            let stepCall = mkCoreTerm(sp, hlTfResTy, TmApplyCls(cbArg, [
+                                mkCoreVar(sp, hlTfAccTy, curAccNm), hdVar,
+                            ]));
+                            let stepMatch = mkCoreTerm(sp, TyVoid, TmMatch(
+                                mkCoreVar(sp, hlTfResTy, stepResNm),
+                                [
+                                    CoreArm {
+                                        caPat: PatCtor(hlTfOkCtor, [PatVar(nextNm, sp)]),
+                                        caGuard: None,
+                                        caBody: mkCoreCellSet(sp, hlTfAccTy, accNm, mkCoreVar(sp, hlTfAccTy, nextNm), true),
+                                    },
+                                    CoreArm {
+                                        caPat: PatCtor(hlTfErrCtor, [PatWild]),
+                                        caGuard: None,
+                                        caBody: mkCoreTerm(sp, TyVoid, TmBlock([
+                                            mkCoreCellSet(sp, hlTfResTy, resNm, mkCoreVar(sp, hlTfResTy, stepResNm), true),
+                                            hlStopGo(sp, goOpt),
+                                        ])),
+                                    },
+                                ]
+                            ));
+                            mkCoreLet(sp, curAccNm, hlTfAccTy, mkCoreCellGet(sp, hlTfAccTy, accNm, true),
+                                mkCoreLet(sp, stepResNm, hlTfResTy, stepCall, stepMatch))
+                        },
+                        Some(mkCoreCellGet(sp, hlTfResTy, resNm, true))
                     );
-                    let withRes = hlMkLet(
+                    let withRes = mkCoreLet(
                         sp, initOkNm, hlTfResTy, initOk,
-                        hlMkLet(
-                            sp, resNm, TyComp(TyCon("Cell"), hlTfResTy),
-                            hlMkCellNew(sp, hlTfResTy, hlMkVar(sp, hlTfResTy, initOkNm)),
-                            loopTm
-                        )
+                        mkCoreLet(sp, resNm, cellTy(hlTfResTy), mkCoreCellNew(sp, hlTfResTy, mkCoreVar(sp, hlTfResTy, initOkNm), true), loopTm)
                     );
-                    Some(hlMkLet(
-                        sp, accNm, TyComp(TyCon("Cell"), hlTfAccTy),
-                        hlMkCellNew(sp, hlTfAccTy, accArg),
-                        withRes
-                    ))
+                    Some(mkCoreLet(sp, accNm, cellTy(hlTfAccTy), mkCoreCellNew(sp, hlTfAccTy, accArg, true), withRes))
                 },
                 _ -> None,
             },
@@ -1062,43 +978,34 @@ pub def hlBuildExpandedListLoop(
                 (Some(xsArg), Some(cbArg)) -> {
                     let resNm = hlFresh(idCnt, "hl_res");
                     let initNoneNm = hlFresh(idCnt, "hl_none");
-                    let curNm = hlFresh(idCnt, "hl_cur");
-                    let goNm = hlFresh(idCnt, "hl_go");
-                    let hNm = hlFresh(idCnt, "hl_h");
-                    let tNm = hlFresh(idCnt, "hl_t");
-                    let optNm = hlFresh(idCnt, "hl_opt");
                     let clonedNone = cloneTerm(hlFmNoneTerm, Nil, sp);
-                    let callTm = hlMkTerm(sp, hlFmResTy, TmApplyCls(cbArg, [hlMkVar(sp, hlFmElemTy, hNm)]));
-                    let matchOpt = hlMkTerm(sp, TyVoid, TmMatch(
-                        hlMkVar(sp, hlFmResTy, optNm),
-                        [
-                            CoreArm {
-                                caPat: PatCtor(hlFmSomeCtor, [PatWild]),
-                                caGuard: None,
-                                caBody: hlMkTerm(sp, TyVoid, TmBlock([
-                                    hlMkCellSet(sp, hlFmResTy, resNm, hlMkVar(sp, hlFmResTy, optNm)),
-                                    hlStopGo(sp, goNm),
-                                ])),
-                            },
-                            CoreArm {
-                                caPat: PatCtor(hlFmNoneCtor, Nil),
-                                caGuard: None,
-                                caBody: unitTm,
-                            },
-                        ]
-                    ));
-                    let consUser = hlMkLet(sp, optNm, hlFmResTy, callTm, matchOpt);
-                    let loopTm = hlAssembleListWhile(
-                        sp, hlFmListTy, xsArg, curNm, goNm, hNm, tNm,
-                        hlStopGo(sp, goNm), consUser, Some(hlMkCellGet(sp, hlFmResTy, resNm)), hlFmResTy
+                    let loopTm = assembleListWhile(
+                        idCnt, sp, hlListCfg(hlFmListTy, hlFmElemTy, hlFmResTy), xsArg,
+                        goOpt -> hlStopGo(sp, goOpt),
+                        (hdVar, goOpt) -> {
+                            let optNm = hlFresh(idCnt, "hl_opt");
+                            let callTm = mkCoreTerm(sp, hlFmResTy, TmApplyCls(cbArg, [hdVar]));
+                            let matchOpt = mkCoreTerm(sp, TyVoid, TmMatch(
+                                mkCoreVar(sp, hlFmResTy, optNm),
+                                [
+                                    CoreArm {
+                                        caPat: PatCtor(hlFmSomeCtor, [PatWild]),
+                                        caGuard: None,
+                                        caBody: mkCoreTerm(sp, TyVoid, TmBlock([
+                                            mkCoreCellSet(sp, hlFmResTy, resNm, mkCoreVar(sp, hlFmResTy, optNm), true),
+                                            hlStopGo(sp, goOpt),
+                                        ])),
+                                    },
+                                    CoreArm { caPat: PatCtor(hlFmNoneCtor, Nil), caGuard: None, caBody: unitTm },
+                                ]
+                            ));
+                            mkCoreLet(sp, optNm, hlFmResTy, callTm, matchOpt)
+                        },
+                        Some(mkCoreCellGet(sp, hlFmResTy, resNm, true))
                     );
-                    Some(hlMkLet(
+                    Some(mkCoreLet(
                         sp, initNoneNm, hlFmResTy, clonedNone,
-                        hlMkLet(
-                            sp, resNm, TyComp(TyCon("Cell"), hlFmResTy),
-                            hlMkCellNew(sp, hlFmResTy, hlMkVar(sp, hlFmResTy, initNoneNm)),
-                            loopTm
-                        )
+                        mkCoreLet(sp, resNm, cellTy(hlFmResTy), mkCoreCellNew(sp, hlFmResTy, mkCoreVar(sp, hlFmResTy, initNoneNm), true), loopTm)
                     ))
                 },
                 _ -> None,
@@ -1111,34 +1018,29 @@ pub def hlBuildExpandedListLoop(
                 (Some(xsArg), Some(accArg), Some(cbArg)) -> {
                     let accNm = hlFresh(idCnt, "hl_acc");
                     let finAccNm = hlFresh(idCnt, "hl_facc");
-                    let curNm = hlFresh(idCnt, "hl_cur");
-                    let goNm = hlFresh(idCnt, "hl_go");
-                    let hNm = hlFresh(idCnt, "hl_h");
-                    let tNm = hlFresh(idCnt, "hl_t");
-                    let mappedNm = hlFresh(idCnt, "hl_mval");
-                    let prevNm = hlFresh(idCnt, "hl_prev");
-                    let consNm = hlFresh(idCnt, "hl_cons");
                     let clonedNil = cloneTerm(hlMrNilBody, [(hlMrAccParam, finAccNm)], sp);
-                    let afterTm = hlMkLet(sp, finAccNm, hlMrAccTy, hlMkCellGet(sp, hlMrAccTy, accNm), clonedNil);
-                    let callTm = hlMkTerm(sp, hlMrOutElemTy, TmApplyCls(cbArg, [hlMkVar(sp, hlMrElemTy, hNm)]));
-                    let consTm = hlMkTerm(sp, hlMrAccTy, TmMakeData(
-                        hlMrConsAdt, hlMrConsTag,
-                        [hlMkVar(sp, hlMrOutElemTy, mappedNm), hlMkVar(sp, hlMrAccTy, prevNm)],
-                        hlMrConsFieldTys, hlMrConsTypeArgs
-                    ));
-                    let consUser = hlMkLet(sp, mappedNm, hlMrOutElemTy, callTm,
-                        hlMkLet(sp, prevNm, hlMrAccTy, hlMkCellGet(sp, hlMrAccTy, accNm),
-                            hlMkLet(sp, consNm, hlMrAccTy, consTm,
-                                hlMkCellSet(sp, hlMrAccTy, accNm, hlMkVar(sp, hlMrAccTy, consNm)))));
-                    let loopTm = hlAssembleListWhile(
-                        sp, hlMrListTy, xsArg, curNm, goNm, hNm, tNm,
-                        hlStopGo(sp, goNm), consUser, Some(afterTm), hlMrAccTy
+                    let afterTm = mkCoreLet(sp, finAccNm, hlMrAccTy, mkCoreCellGet(sp, hlMrAccTy, accNm, true), clonedNil);
+                    let loopTm = assembleListWhile(
+                        idCnt, sp, hlListCfg(hlMrListTy, hlMrElemTy, hlMrAccTy), xsArg,
+                        goOpt -> hlStopGo(sp, goOpt),
+                        (hdVar, _) -> {
+                            let mappedNm = hlFresh(idCnt, "hl_mval");
+                            let prevNm = hlFresh(idCnt, "hl_prev");
+                            let consNm = hlFresh(idCnt, "hl_cons");
+                            let callTm = mkCoreTerm(sp, hlMrOutElemTy, TmApplyCls(cbArg, [hdVar]));
+                            let consTm = mkCoreTerm(sp, hlMrAccTy, TmMakeData(
+                                hlMrConsAdt, hlMrConsTag,
+                                [mkCoreVar(sp, hlMrOutElemTy, mappedNm), mkCoreVar(sp, hlMrAccTy, prevNm)],
+                                hlMrConsFieldTys, hlMrConsTypeArgs
+                            ));
+                            mkCoreLet(sp, mappedNm, hlMrOutElemTy, callTm,
+                                mkCoreLet(sp, prevNm, hlMrAccTy, mkCoreCellGet(sp, hlMrAccTy, accNm, true),
+                                    mkCoreLet(sp, consNm, hlMrAccTy, consTm,
+                                        mkCoreCellSet(sp, hlMrAccTy, accNm, mkCoreVar(sp, hlMrAccTy, consNm), true))))
+                        },
+                        Some(afterTm)
                     );
-                    Some(hlMkLet(
-                        sp, accNm, TyComp(TyCon("Cell"), hlMrAccTy),
-                        hlMkCellNew(sp, hlMrAccTy, accArg),
-                        loopTm
-                    ))
+                    Some(mkCoreLet(sp, accNm, cellTy(hlMrAccTy), mkCoreCellNew(sp, hlMrAccTy, accArg, true), loopTm))
                 },
                 _ -> None,
             },
@@ -1150,33 +1052,28 @@ pub def hlBuildExpandedListLoop(
                 (Some(xsArg), Some(accArg), Some(cbArg)) -> {
                     let accNm = hlFresh(idCnt, "hl_acc");
                     let finAccNm = hlFresh(idCnt, "hl_facc");
-                    let curNm = hlFresh(idCnt, "hl_cur");
-                    let goNm = hlFresh(idCnt, "hl_go");
-                    let hNm = hlFresh(idCnt, "hl_h");
-                    let tNm = hlFresh(idCnt, "hl_t");
-                    let prevNm = hlFresh(idCnt, "hl_prev");
-                    let consNm = hlFresh(idCnt, "hl_cons");
                     let clonedNil = cloneTerm(hlFrNilBody, [(hlFrAccParam, finAccNm)], sp);
-                    let afterTm = hlMkLet(sp, finAccNm, hlFrAccTy, hlMkCellGet(sp, hlFrAccTy, accNm), clonedNil);
-                    let cond = hlMkTerm(sp, boolTy, TmApplyCls(cbArg, [hlMkVar(sp, hlFrElemTy, hNm)]));
-                    let consTm = hlMkTerm(sp, hlFrAccTy, TmMakeData(
-                        hlFrConsAdt, hlFrConsTag,
-                        [hlMkVar(sp, hlFrElemTy, hNm), hlMkVar(sp, hlFrAccTy, prevNm)],
-                        hlFrConsFieldTys, hlFrConsTypeArgs
-                    ));
-                    let keepBody = hlMkLet(sp, prevNm, hlFrAccTy, hlMkCellGet(sp, hlFrAccTy, accNm),
-                        hlMkLet(sp, consNm, hlFrAccTy, consTm,
-                            hlMkCellSet(sp, hlFrAccTy, accNm, hlMkVar(sp, hlFrAccTy, consNm))));
-                    let consUser = hlMkTerm(sp, TyVoid, TmIf(cond, keepBody, unitTm));
-                    let loopTm = hlAssembleListWhile(
-                        sp, hlFrListTy, xsArg, curNm, goNm, hNm, tNm,
-                        hlStopGo(sp, goNm), consUser, Some(afterTm), hlFrAccTy
+                    let afterTm = mkCoreLet(sp, finAccNm, hlFrAccTy, mkCoreCellGet(sp, hlFrAccTy, accNm, true), clonedNil);
+                    let loopTm = assembleListWhile(
+                        idCnt, sp, hlListCfg(hlFrListTy, hlFrElemTy, hlFrAccTy), xsArg,
+                        goOpt -> hlStopGo(sp, goOpt),
+                        (hdVar, _) -> {
+                            let prevNm = hlFresh(idCnt, "hl_prev");
+                            let consNm = hlFresh(idCnt, "hl_cons");
+                            let cond = mkCoreTerm(sp, boolTy, TmApplyCls(cbArg, [hdVar]));
+                            let consTm = mkCoreTerm(sp, hlFrAccTy, TmMakeData(
+                                hlFrConsAdt, hlFrConsTag,
+                                [hdVar, mkCoreVar(sp, hlFrAccTy, prevNm)],
+                                hlFrConsFieldTys, hlFrConsTypeArgs
+                            ));
+                            let keepBody = mkCoreLet(sp, prevNm, hlFrAccTy, mkCoreCellGet(sp, hlFrAccTy, accNm, true),
+                                mkCoreLet(sp, consNm, hlFrAccTy, consTm,
+                                    mkCoreCellSet(sp, hlFrAccTy, accNm, mkCoreVar(sp, hlFrAccTy, consNm), true)));
+                            mkCoreTerm(sp, TyVoid, TmIf(cond, keepBody, unitTm))
+                        },
+                        Some(afterTm)
                     );
-                    Some(hlMkLet(
-                        sp, accNm, TyComp(TyCon("Cell"), hlFrAccTy),
-                        hlMkCellNew(sp, hlFrAccTy, accArg),
-                        loopTm
-                    ))
+                    Some(mkCoreLet(sp, accNm, cellTy(hlFrAccTy), mkCoreCellNew(sp, hlFrAccTy, accArg, true), loopTm))
                 },
                 _ -> None,
             },
@@ -1193,19 +1090,19 @@ pub def hlBuildExpandedListLoop(
                     let yNm = hlFresh(idCnt, "hl_y");
                     let yrNm = hlFresh(idCnt, "hl_yr");
                     let tupTy = TyTuple([hlFzListXTy, hlFzListYTy]);
-                    let tupScrut = hlMkTerm(sp, tupTy, TmTuple([
-                        hlMkVar(sp, hlFzListXTy, cxNm),
-                        hlMkVar(sp, hlFzListYTy, cyNm),
+                    let tupScrut = mkCoreTerm(sp, tupTy, TmTuple([
+                        mkCoreVar(sp, hlFzListXTy, cxNm),
+                        mkCoreVar(sp, hlFzListYTy, cyNm),
                     ]));
-                    let stepBody = hlMkTerm(sp, TyVoid, TmBlock([
-                        hlMkCellSet(sp, hlFzListXTy, curXNm, hlMkVar(sp, hlFzListXTy, xrNm)),
-                        hlMkCellSet(sp, hlFzListYTy, curYNm, hlMkVar(sp, hlFzListYTy, yrNm)),
-                        hlMkTerm(sp, TyVoid, TmApplyCls(cbArg, [
-                            hlMkVar(sp, hlFzElemXTy, xNm),
-                            hlMkVar(sp, hlFzElemYTy, yNm),
+                    let stepBody = mkCoreTerm(sp, TyVoid, TmBlock([
+                        mkCoreCellSet(sp, hlFzListXTy, curXNm, mkCoreVar(sp, hlFzListXTy, xrNm), true),
+                        mkCoreCellSet(sp, hlFzListYTy, curYNm, mkCoreVar(sp, hlFzListYTy, yrNm), true),
+                        mkCoreTerm(sp, TyVoid, TmApplyCls(cbArg, [
+                            mkCoreVar(sp, hlFzElemXTy, xNm),
+                            mkCoreVar(sp, hlFzElemYTy, yNm),
                         ])),
                     ]));
-                    let matchTm = hlMkTerm(sp, TyVoid, TmMatch(
+                    let matchTm = mkCoreTerm(sp, TyVoid, TmMatch(
                         tupScrut,
                         [
                             CoreArm {
@@ -1216,23 +1113,15 @@ pub def hlBuildExpandedListLoop(
                                 caGuard: None,
                                 caBody: stepBody,
                             },
-                            CoreArm {
-                                caPat: PatWild,
-                                caGuard: None,
-                                caBody: hlStopGo(sp, goNm),
-                            },
+                            CoreArm { caPat: PatWild, caGuard: None, caBody: stopLoopGo(sp, goNm) },
                         ]
                     ));
-                    let loopBody = hlMkLet(sp, cxNm, hlFzListXTy, hlMkCellGet(sp, hlFzListXTy, curXNm),
-                        hlMkLet(sp, cyNm, hlFzListYTy, hlMkCellGet(sp, hlFzListYTy, curYNm), matchTm));
-                    let whileTm = hlMkTerm(sp, TyVoid, TmWhile(hlMkCellGet(sp, boolTy, goNm), loopBody));
-                    let withGo = hlMkLet(
-                        sp, goNm, TyComp(TyCon("Cell"), boolTy),
-                        hlMkCellNew(sp, boolTy, hlMkTerm(sp, boolTy, TmLit(LitBool(true)))),
-                        whileTm
-                    );
-                    let withY = hlMkLet(sp, curYNm, TyComp(TyCon("Cell"), hlFzListYTy), hlMkCellNew(sp, hlFzListYTy, ysArg), withGo);
-                    Some(hlMkLet(sp, curXNm, TyComp(TyCon("Cell"), hlFzListXTy), hlMkCellNew(sp, hlFzListXTy, xsArg), withY))
+                    let loopBody = mkCoreLet(sp, cxNm, hlFzListXTy, mkCoreCellGet(sp, hlFzListXTy, curXNm, true),
+                        mkCoreLet(sp, cyNm, hlFzListYTy, mkCoreCellGet(sp, hlFzListYTy, curYNm, true), matchTm));
+                    let whileTm = mkCoreTerm(sp, TyVoid, TmWhile(mkCoreCellGet(sp, boolTy, goNm, true), loopBody));
+                    let withGo = mkCoreLet(sp, goNm, cellTy(boolTy), mkCoreCellNew(sp, boolTy, mkCoreBoolLit(sp, true), true), whileTm);
+                    let withY = mkCoreLet(sp, curYNm, cellTy(hlFzListYTy), mkCoreCellNew(sp, hlFzListYTy, ysArg, true), withGo);
+                    Some(mkCoreLet(sp, curXNm, cellTy(hlFzListXTy), mkCoreCellNew(sp, hlFzListXTy, xsArg, true), withY))
                 },
                 _ -> None,
             },

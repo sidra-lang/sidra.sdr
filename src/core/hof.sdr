@@ -39,6 +39,16 @@ use core.walk.{
     TermCostConfig, termCostBounded
 }
 use core.purity.{isSyntacticallyPureValue}
+use core.loop_ir.{
+    ScopeAliasEnv, emptyScopeAliasEnv, resolveScopeAlias, evictScopeVar,
+    bindScopeCls, collectScrutVarsInTerm, markReachFn, drainReachWorklist
+}
+use core.sum.{ReaderFusionOps, fuseSumReader}
+use core.hof.prod_flatten.{
+    ProdFlattenState, ProdFlattenOps,
+    isStdGenericProdAdt, termDirectlyProducesGenericOrTuple,
+    tryFlattenProductCall, flattenSingleUseProducts
+}
 
 // ============================================================================
 // General Higher-Order Simplifier, Case-of-Known-Constructor, Closure
@@ -58,10 +68,9 @@ data CoPatMatch {
 }
 
 data CoEnv {
-    ceAliases: List (String, String),
+    ceScope: ScopeAliasEnv,
     ceVarTys: List (String, Scheme),
     ceKnownVals: List (String, CoKnownVal),
-    ceKnownCls: List (String, ClosureSpec),
 }
 
 data HofOptStats {
@@ -74,22 +83,6 @@ data HofOptStats {
         hsLoopExpanded: Cell Int,
         hsCaptureProp: Cell Int,
     },
-}
-
-data ProdFlattenState {
-    pfAdtCtorCount: Map String Int,
-    pfDirectRefs: Map String Int,
-    pfSoleCaller: Map String String,
-    pfEscaped: Map String Bool,
-    pfScrutVars: Map String Bool,
-    pfActive: Map String Bool,
-    pfSingleUseAllowed: Cell Bool,
-    pfBudget: Cell Int,
-    pfInlined: Cell Int,
-    pfUndoFns: Cell (List String),
-    pfUndoReserved: Cell (List String),
-    pfUndoFlatCls: Cell (List String),
-    pfUndoSpec: Cell (List String),
 }
 
 data CombOptCtx {
@@ -128,6 +121,14 @@ def coFreshId(cctx: CombOptCtx): Int
     let id = @cctx.coIdCnt;
     cctx.coIdCnt <- coFreshNextId(id);
     id
+}
+
+def coWithMatchScrut(cctx: CombOptCtx, val: Bool, f: () -> a): a = {
+    let prev = @cctx.coInMatchScrut;
+    cctx.coInMatchScrut <- val;
+    let res = f();
+    cctx.coInMatchScrut <- prev;
+    res
 }
 
 def coFreshBinder(cctx: CombOptCtx, hint: String): String =
@@ -190,28 +191,8 @@ def coInlineParamsMatchArgs(ps: List VarDecl, args: List TaggedTerm): Bool = mat
     _ -> false,
 }
 
-def coIsStdGenericProdAdt(adtName: String): Bool =
-    adtName == "std.generic.Prod"
-    || adtName == "std.generic.Field"
-    || adtName == "std.generic.Ctor"
-    || adtName == "std.generic.Unit"
-    || adtName == "std.generic.Meta"
-
-def coTermDirectlyProducesGenericOrTuple(tm: TaggedTerm): Bool = match tm.tnode {
-    TmMakeData(adt, _, _, _, _) -> coIsStdGenericProdAdt(adt),
-    TmTuple(_) -> true,
-    TmLet(v, rhs, b) ->
-        if (isVarTermNamed(b, v.vname)) coTermDirectlyProducesGenericOrTuple(rhs)
-        else coTermDirectlyProducesGenericOrTuple(b),
-    TmMakeCls(_, _, b) -> coTermDirectlyProducesGenericOrTuple(b),
-    TmMatch(_, Cons(arm, Nil)) ->
-        (match arm.caGuard { None -> coTermDirectlyProducesGenericOrTuple(arm.caBody), Some(_) -> false }),
-    TmBlock(es) -> match listRev(es) {
-        Cons(last, _) -> coTermDirectlyProducesGenericOrTuple(last),
-        Nil -> false,
-    },
-    _ -> false,
-}
+def coIsStdGenericProdAdt(adtName: String): Bool = isStdGenericProdAdt(adtName)
+def coTermDirectlyProducesGenericOrTuple(tm: TaggedTerm): Bool = termDirectlyProducesGenericOrTuple(tm)
 
 def coTermNeedsArgFloat(tm: TaggedTerm): Bool = match tm.tnode {
     TmLet(_, _, _) -> true,
@@ -251,27 +232,11 @@ def coKnownValMentionsVar(kv: CoKnownVal, target: String): Bool = match kv {
     CoValData(_, _, es, _, _) -> any(es, e -> coSimpleTermMentionsVar(e, target)),
 }
 
-def coFilterAliases(xs: List (String, String), v: String): List (String, String) = match xs {
-    Nil -> Nil,
-    _ ->
-        if (any(xs, entry -> { let (k, tgt) = entry; k == v || tgt == v }))
-            listFilter(xs, entry -> { let (k, tgt) = entry; k != v && tgt != v })
-        else xs,
-}
-
 def coFilterKnownVals(xs: List (String, CoKnownVal), v: String): List (String, CoKnownVal) = match xs {
     Nil -> Nil,
     _ ->
         if (any(xs, entry -> { let (k, kv) = entry; k == v || coKnownValMentionsVar(kv, v) }))
             listFilter(xs, entry -> { let (k, kv) = entry; k != v && !coKnownValMentionsVar(kv, v) })
-        else xs,
-}
-
-def coFilterKnownCls(xs: List (String, ClosureSpec), v: String): List (String, ClosureSpec) = match xs {
-    Nil -> Nil,
-    _ ->
-        if (any(xs, (entry: (String, ClosureSpec)) -> { let (k, cls) = entry; k == v || listContainsStr(cls.clsFvs, v) }))
-            listFilter(xs, (entry: (String, ClosureSpec)) -> { let (k, cls) = entry; k != v && !listContainsStr(cls.clsFvs, v) })
         else xs,
 }
 
@@ -302,22 +267,19 @@ def coCountTermNodesBounded(tm: TaggedTerm, rem: Cell Int): Bool = termAndPatNod
 def coTermNodesWithin(tm: TaggedTerm, limit: Int): Bool = termAndPatNodesWithin(tm, limit)
 def coTermPatNodesWithin(tm: TaggedTerm, limit: Int): Bool = termPatNodesWithin(tm, limit)
 
+def coResolveAlias(cenv: CoEnv, name: String): String =
+    resolveScopeAlias(cenv.ceScope, name)
+
 def coBindVarInEnv(cenv: CoEnv, v: String, scm: Scheme): CoEnv = CoEnv {
-    ceAliases: coFilterAliases(cenv.ceAliases, v),
+    ceScope: evictScopeVar(cenv.ceScope, v),
     ceVarTys: Cons((v, scm), cenv.ceVarTys),
     ceKnownVals: coFilterKnownVals(cenv.ceKnownVals, v),
-    ceKnownCls: coFilterKnownCls(cenv.ceKnownCls, v),
 }
 
-def coBindClsInEnv(cenv: CoEnv, vd: VarDecl, clsSpec: ClosureSpec): CoEnv = {
-    let base = coBindVarInEnv(cenv, vd.vname, vd.vscm);
-    if (listContainsStr(clsSpec.clsFvs, vd.vname)) base
-    else CoEnv {
-        ceAliases: base.ceAliases,
-        ceVarTys: base.ceVarTys,
-        ceKnownVals: base.ceKnownVals,
-        ceKnownCls: Cons((vd.vname, clsSpec), base.ceKnownCls),
-    }
+def coBindClsInEnv(cenv: CoEnv, vd: VarDecl, clsSpec: ClosureSpec): CoEnv = CoEnv {
+    ceScope: bindScopeCls(cenv.ceScope, vd, clsSpec),
+    ceVarTys: Cons((vd.vname, vd.vscm), cenv.ceVarTys),
+    ceKnownVals: coFilterKnownVals(cenv.ceKnownVals, vd.vname),
 }
 
 def coTypeBlocksInline(ty: Type): Bool =
@@ -546,6 +508,76 @@ def coResolveSmallConstAlloca(tm: TaggedTerm, cenv: CoEnv): Option Int =
         _ -> None,
     }
 
+def coInlineOrDevirtClosure(
+    cctx: CombOptCtx,
+    callerName: String,
+    cls: ClosureSpec,
+    clsFd: FunDef,
+    args1: List TaggedTerm,
+    cenv: CoEnv,
+    cExportSet: Map String Bool,
+    depth: Int,
+    sp: Span,
+    sc: Scheme,
+    costExterns: Map String ExternDef,
+    maxClsCost: Int,
+    zeroFvScm: Scheme,
+    restoreScrut: Option Bool
+): Option TaggedTerm = {
+    let cost = coCombinatorTermCost(clsFd.fnBody, costExterns);
+    let inlCnt = @cctx.coFnInlines;
+    let isSmallFvs = listLen(cls.clsFvs) <= 4;
+    let maxInl = if (cctx.coCompact) 20 else if (isSmallFvs && cost >= 0 && cost <= 18) 144 else 96;
+    let maxD = if (cctx.coCompact) 3 else 7;
+    let clsReachOk =
+        !coReachesTargetFn(cctx, cls.clsEntry, callerName)
+        || (cls.clsEntry != callerName && cost >= 1 && cost <= 18 && !coCalleeReachesTargetFn(cctx, cls.clsEntry, cls.clsEntry));
+    if (
+        coInlineBudgetAllows(cost, maxClsCost, inlCnt, maxInl, depth, maxD)
+        && !mapContains(cctx.coSkipFns, callerName)
+        && !mapContains(cctx.coSkipFns, cls.clsEntry)
+        && clsReachOk
+    ) {
+        cctx.coFnInlines <- inlCnt + 1;
+        cctx.coStats.hsClsInlined <- @cctx.coStats.hsClsInlined + 1;
+        let fvEnvRev: Cell (List (String, String)) = cell Nil;
+        forEachZip(clsFd.fnFvs, cls.clsFvs, (fvd: VarDecl, callerFv: String) ->
+            fvEnvRev <- Cons((fvd.vname, coResolveAlias(cenv, callerFv)), @fvEnvRev)
+        );
+        let inlined = coBuildCallArgsInline(cctx, clsFd.fnParams, args1, @fvEnvRev, sp, sc, clsFd.fnBody);
+        forEach(restoreScrut, ps -> cctx.coInMatchScrut <- ps);
+        Some(coOptTerm(cctx, callerName, inlined, cenv, cExportSet, depth + 1))
+    } else match cls.clsFvs {
+        Nil -> {
+            cctx.coStats.hsClsDevirt <- @cctx.coStats.hsClsDevirt + 1;
+            Some(TaggedTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(VarDecl { vname: cls.clsEntry, vscm: zeroFvScm }, args1) })
+        },
+        _ -> {
+            let flatName = coGetOrCreateFlatClsFn(cctx, clsFd, cExportSet);
+            match mapGet(cctx.coFns, flatName) {
+                Some(flatFd) -> {
+                    cctx.coStats.hsClsDevirt <- @cctx.coStats.hsClsDevirt + 1;
+                    let fvArgsRev: Cell (List TaggedTerm) = cell Nil;
+                    forEachZip(clsFd.fnFvs, cls.clsFvs, (fvd: VarDecl, callerFv: String) ->
+                        fvArgsRev <- Cons(TaggedTerm {
+                            tspan: sp,
+                            tscm: fvd.vscm,
+                            tnode: TmVar(coResolveAlias(cenv, callerFv)),
+                        }, @fvArgsRev)
+                    );
+                    let allArgs = listAppend(listRev(@fvArgsRev), args1);
+                    Some(TaggedTerm {
+                        tspan: sp,
+                        tscm: sc,
+                        tnode: TmApplyDir(VarDecl { vname: flatName, vscm: flatFd.fnScm }, allArgs),
+                    })
+                },
+                None -> None,
+            }
+        },
+    }
+}
+
 def coTryLowerScopedCallback(
     cctx: CombOptCtx,
     callerName: String,
@@ -561,8 +593,8 @@ def coTryLowerScopedCallback(
     else match args1 {
         Cons(resArg, Cons(cbArg, Nil)) -> match cbArg.tnode {
             TmVar(cv) -> {
-                let rcv = resolveInlineAlias(cenv.ceAliases, cv, 0);
-                match assocLookup(cenv.ceKnownCls, rcv) {
+                let rcv = coResolveAlias(cenv, cv);
+                match assocLookup(cenv.ceScope.saKnownCls, rcv) {
                     None -> None,
                     Some(cls) ->
                         if (listContainsStr(cls.clsFvs, rcv)) None
@@ -590,67 +622,12 @@ def coTryLowerScopedCallback(
                                         strStartsWith(cls.clsEntry, callerName + ".")
                                         || strContains(cls.clsEntry, ".inner.closure.");
                                     let costExterns = if (isLocalScopedCls) mapNew() else cctx.coExterns;
-                                    let cost = coCombinatorTermCost(clsFd.fnBody, costExterns);
-                                    let inlCnt = @cctx.coFnInlines;
                                     let maxClsCost = if (cctx.coCompact) 12 else 64;
-                                    let isSmallFvs = listLen(cls.clsFvs) <= 4;
-                                    let maxInl = if (cctx.coCompact) 20 else if (isSmallFvs && cost >= 0 && cost <= 18) 144 else 96;
-                                    let maxD = if (cctx.coCompact) 3 else 7;
-                                    let clsReachOk =
-                                        !coReachesTargetFn(cctx, cls.clsEntry, callerName)
-                                        || (cls.clsEntry != callerName && cost >= 1 && cost <= 18 && !coCalleeReachesTargetFn(cctx, cls.clsEntry, cls.clsEntry));
-                                    let bodyCallOpt: Option TaggedTerm =
-                                        if (
-                                            coInlineBudgetAllows(cost, maxClsCost, inlCnt, maxInl, depth, maxD)
-                                            && !mapContains(cctx.coSkipFns, callerName)
-                                            && !mapContains(cctx.coSkipFns, cls.clsEntry)
-                                            && clsReachOk
-                                        ) {
-                                            cctx.coFnInlines <- inlCnt + 1;
-                                            cctx.coStats.hsClsInlined <- @cctx.coStats.hsClsInlined + 1;
-                                            let fvEnvRev: Cell (List (String, String)) = cell Nil;
-                                            forEachZip(clsFd.fnFvs, cls.clsFvs, (fvd: VarDecl, callerFv: String) ->
-                                                fvEnvRev <- Cons((fvd.vname, resolveInlineAlias(cenv.ceAliases, callerFv, 0)), @fvEnvRev)
-                                            );
-                                            let inlined = coBuildCallArgsInline(
-                                                cctx, clsFd.fnParams, [rawPtrVar], @fvEnvRev, sp, sc, clsFd.fnBody
-                                            );
-                                            Some(coOptTerm(cctx, callerName, inlined, cenv, cExportSet, depth + 1))
-                                        } else {
-                                            match cls.clsFvs {
-                                                Nil -> {
-                                                    cctx.coStats.hsClsDevirt <- @cctx.coStats.hsClsDevirt + 1;
-                                                    let dirVd = VarDecl {
-                                                        vname: cls.clsEntry,
-                                                        vscm: ScmMono(TyArr(TyVoid, TyVoid, [rawPtrTy], schemeBody(sc))),
-                                                    };
-                                                    Some(TaggedTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(dirVd, [rawPtrVar]) })
-                                                },
-                                                _ -> {
-                                                    let flatName = coGetOrCreateFlatClsFn(cctx, clsFd, cExportSet);
-                                                    match mapGet(cctx.coFns, flatName) {
-                                                        Some(flatFd) -> {
-                                                            cctx.coStats.hsClsDevirt <- @cctx.coStats.hsClsDevirt + 1;
-                                                            let fvArgsRev: Cell (List TaggedTerm) = cell Nil;
-                                                            forEachZip(clsFd.fnFvs, cls.clsFvs, (fvd: VarDecl, callerFv: String) ->
-                                                                fvArgsRev <- Cons(TaggedTerm {
-                                                                    tspan: sp,
-                                                                    tscm: fvd.vscm,
-                                                                    tnode: TmVar(resolveInlineAlias(cenv.ceAliases, callerFv, 0)),
-                                                                }, @fvArgsRev)
-                                                            );
-                                                            let allArgs = listAppend(listRev(@fvArgsRev), [rawPtrVar]);
-                                                            Some(TaggedTerm {
-                                                                tspan: sp,
-                                                                tscm: sc,
-                                                                tnode: TmApplyDir(VarDecl { vname: flatName, vscm: flatFd.fnScm }, allArgs),
-                                                            })
-                                                        },
-                                                        None -> None,
-                                                    }
-                                                },
-                                            }
-                                        };
+                                    let zeroFvScm = ScmMono(TyArr(TyVoid, TyVoid, [rawPtrTy], schemeBody(sc)));
+                                    let bodyCallOpt: Option TaggedTerm = coInlineOrDevirtClosure(
+                                        cctx, callerName, cls, clsFd, [rawPtrVar], cenv, cExportSet,
+                                        depth, sp, sc, costExterns, maxClsCost, zeroFvScm, None
+                                    );
                                     match bodyCallOpt {
                                         None -> None,
                                         Some(bodyCall) ->
@@ -765,7 +742,7 @@ def coResolveTermKnownVal(tm: TaggedTerm, cenv: CoEnv): Option CoKnownVal = matc
     TmMakeData(adt, tag, fs, ftys, targs) ->
         if (coAllTermsSimple(fs)) Some(CoValData(adt, tag, fs, ftys, targs)) else None,
     TmVar(v) -> {
-        let rv = resolveInlineAlias(cenv.ceAliases, v, 0);
+        let rv = coResolveAlias(cenv, v);
         assocLookup(cenv.ceKnownVals, rv)
     },
     _ -> None,
@@ -875,13 +852,6 @@ def coWrapLetBindings(
     },
 }
 
-def coCollectScrutVarsInTerm(tm: TaggedTerm, out: Map String Bool): Void = match tm.tnode {
-    TmVar(v) -> mapInsert(out, v, true),
-    TmMakeData(_, _, fs, _, _) -> forEach(fs, f -> coCollectScrutVarsInTerm(f, out)),
-    TmTuple(es) -> forEach(es, e -> coCollectScrutVarsInTerm(e, out)),
-    _ -> (),
-}
-
 def coPatHasDistinctVars(pat: Pattern): Bool = {
     let seen: Map String Bool = mapNew();
     all(patBoundNames(pat, Nil), b ->
@@ -909,7 +879,7 @@ def coWrapPeelPats(
             },
             _ -> {
                 match @cctx.coProdState {
-                    Some(pf) -> coCollectScrutVarsInTerm(v, pf.pfScrutVars),
+                    Some(pf) -> collectScrutVarsInTerm(v, pf.pfScrutVars),
                     None -> (),
                 };
                 TaggedTerm {
@@ -1159,8 +1129,8 @@ def coResolveKnownArgClosure(
     cctx: CombOptCtx
 ): Option (ClosureSpec, FunDef) = match argTm.tnode {
     TmVar(v) -> {
-        let rv = resolveInlineAlias(cenv.ceAliases, v, 0);
-        match assocLookup(cenv.ceKnownCls, rv) {
+        let rv = coResolveAlias(cenv, v);
+        match assocLookup(cenv.ceScope.saKnownCls, rv) {
             Some(cls) ->
                 if (listContainsStr(cls.clsFvs, rv)) None
                 else match mapGet(cctx.coFns, cls.clsEntry) {
@@ -1527,7 +1497,7 @@ def coTrySpecializeHofLoop(
                 None -> siteArgsRev <- Cons(origArg, @siteArgsRev),
                 Some((cls, clsFd)) ->
                     forEachZip(clsFd.fnFvs, cls.clsFvs, (fvd: VarDecl, callerFv: String) -> {
-                        let rv = resolveInlineAlias(cenv.ceAliases, callerFv, 0);
+                        let rv = coResolveAlias(cenv, callerFv);
                         siteArgsRev <- Cons(TaggedTerm { tspan: sp, tscm: fvd.vscm, tnode: TmVar(rv) }, @siteArgsRev)
                     }),
             });
@@ -1754,8 +1724,8 @@ def coHasSmallKnownClosureArg(
     forEachZip(params, args, (p: VarDecl, a: TaggedTerm) -> if (@allSmall) match schemeBody(p.vscm) {
         TyArr(_, _, _, _) -> match a.tnode {
             TmVar(v) -> {
-                let rv = resolveInlineAlias(cenv.ceAliases, v, 0);
-                match assocLookup(cenv.ceKnownCls, rv) {
+                let rv = coResolveAlias(cenv, v);
+                match assocLookup(cenv.ceScope.saKnownCls, rv) {
                     Some(cls) ->
                         if (hlParamCalledAsClosure(body, p.vname)) {
                             match mapGet(cctx.coFns, cls.clsEntry) {
@@ -1859,8 +1829,8 @@ def coTryPropagateClosureCaptures(
             if (listLen(clsFd.fnFvs) != listLen(cls.clsFvs) || !coTermNodesWithin(clsFd.fnBody, maxNodes)) cls
             else {
                 let anyKnown = any(cls.clsFvs, rawFv -> {
-                    let rv = resolveInlineAlias(cenv.ceAliases, rawFv, 0);
-                    match assocLookup(cenv.ceKnownCls, rv) {
+                    let rv = coResolveAlias(cenv, rawFv);
+                    match assocLookup(cenv.ceScope.saKnownCls, rv) {
                         Some(icls) if (!listContainsStr(icls.clsFvs, rv)) -> true,
                         _ -> match assocLookup(cenv.ceKnownVals, rv) {
                             Some(CoValData(_, _, dFs, dFtys, dTargs))
@@ -1889,14 +1859,14 @@ def coTryPropagateClosureCaptures(
                         };
 
                     let tryPropagateKnownCls = (rvName: String, bindHint: String, bindScm: Scheme) ->
-                        match assocLookup(cenv.ceKnownCls, rvName) {
+                        match assocLookup(cenv.ceScope.saKnownCls, rvName) {
                             Some(icls) if (!listContainsStr(icls.clsFvs, rvName)) ->
                                 match mapGet(cctx.coFns, icls.clsEntry) {
                                     Some(ifd) if (listLen(ifd.fnFvs) == listLen(icls.clsFvs) && !varDeclsBlockOpt(ifd.fnFvs)) -> {
                                         let innerBoundNm = coFreshBinder(cctx, bindHint);
                                         let subEnvRev: Cell (List (String, String)) = cell Nil;
                                         forEachZip(ifd.fnFvs, icls.clsFvs, (ifvd: VarDecl, icallerFv: String) -> {
-                                            let irv = resolveInlineAlias(cenv.ceAliases, icallerFv, 0);
+                                            let irv = coResolveAlias(cenv, icallerFv);
                                             addCapturedCallerVar(irv, ifvd.vscm);
                                             subEnvRev <- Cons((ifvd.vname, irv), @subEnvRev)
                                         });
@@ -1916,7 +1886,7 @@ def coTryPropagateClosureCaptures(
                         };
 
                     forEachZip(clsFd.fnFvs, cls.clsFvs, (fvd: VarDecl, rawFv: String) -> {
-                        let rv = resolveInlineAlias(cenv.ceAliases, rawFv, 0);
+                        let rv = coResolveAlias(cenv, rawFv);
                         match tryPropagateKnownCls(rv, fvd.vname, fvd.vscm) {
                             Some(innerBoundNm) -> cloneEnvRev <- Cons((fvd.vname, innerBoundNm), @cloneEnvRev),
                             None -> match assocLookup(cenv.ceKnownVals, rv) {
@@ -1926,7 +1896,7 @@ def coTryPropagateClosureCaptures(
                                     cloneEnvRev <- Cons((fvd.vname, innerDataNm), @cloneEnvRev);
                                     let newFields = listMap(dFs, (ftm: TaggedTerm) -> match ftm.tnode {
                                         TmVar(fvField) -> {
-                                            let rvf = resolveInlineAlias(cenv.ceAliases, fvField, 0);
+                                            let rvf = coResolveAlias(cenv, fvField);
                                             addCapturedCallerVar(rvf, ftm.tscm);
                                             let fieldVar = match tryPropagateKnownCls(rvf, rvf, ftm.tscm) {
                                                 Some(subClsNm) -> subClsNm,
@@ -2009,52 +1979,50 @@ def coTryPropagateClosureCaptures(
 
 def coInitialEnvForFn(params: List VarDecl, fvs: List VarDecl): CoEnv =
     CoEnv {
-        ceAliases: Nil,
+        ceScope: emptyScopeAliasEnv(),
         ceVarTys: listMap(listAppend(params, fvs), (vd: VarDecl) -> (vd.vname, vd.vscm)),
         ceKnownVals: Nil,
-        ceKnownCls: Nil,
     }
 
 def coRecordLetBindingInEnv(cenv: CoEnv, vd: VarDecl, rhs: TaggedTerm): CoEnv = {
     let base = coBindVarInEnv(cenv, vd.vname, vd.vscm);
     match rhs.tnode {
         TmVar(src) -> {
-            let rsrc = resolveInlineAlias(base.ceAliases, src, 0);
+            let rsrc = coResolveAlias(base, src);
             if (rsrc == vd.vname) base
             else {
-                let nextKnownCls = match assocLookup(base.ceKnownCls, rsrc) {
-                    Some(cls) if (!listContainsStr(cls.clsFvs, vd.vname)) -> Cons((vd.vname, cls), base.ceKnownCls),
-                    _ -> base.ceKnownCls,
+                let nextKnownCls = match assocLookup(base.ceScope.saKnownCls, rsrc) {
+                    Some(cls) if (!listContainsStr(cls.clsFvs, vd.vname)) -> Cons((vd.vname, cls), base.ceScope.saKnownCls),
+                    _ -> base.ceScope.saKnownCls,
                 };
                 let nextKnownVals = match assocLookup(base.ceKnownVals, rsrc) {
                     Some(kv) if (!coKnownValMentionsVar(kv, vd.vname)) -> Cons((vd.vname, kv), base.ceKnownVals),
                     _ -> base.ceKnownVals,
                 };
                 CoEnv {
-                    ceAliases: Cons((vd.vname, rsrc), base.ceAliases),
+                    ceScope: ScopeAliasEnv {
+                        saAliases: Cons((vd.vname, rsrc), base.ceScope.saAliases),
+                        saKnownCls: nextKnownCls,
+                    },
                     ceVarTys: base.ceVarTys,
                     ceKnownVals: nextKnownVals,
-                    ceKnownCls: nextKnownCls,
                 }
             }
         },
         TmLit(l) -> CoEnv {
-            ceAliases: base.ceAliases,
+            ceScope: base.ceScope,
             ceVarTys: base.ceVarTys,
             ceKnownVals: Cons((vd.vname, CoValLit(l)), base.ceKnownVals),
-            ceKnownCls: base.ceKnownCls,
         },
         TmTuple(es) if (coAllTermsSimple(es) && !coTermListMentionsVar(es, vd.vname)) -> CoEnv {
-            ceAliases: base.ceAliases,
+            ceScope: base.ceScope,
             ceVarTys: base.ceVarTys,
             ceKnownVals: Cons((vd.vname, CoValTuple(es)), base.ceKnownVals),
-            ceKnownCls: base.ceKnownCls,
         },
         TmMakeData(adt, tag, fs, ftys, targs) if (coAllTermsSimple(fs) && !coTermListMentionsVar(fs, vd.vname)) -> CoEnv {
-            ceAliases: base.ceAliases,
+            ceScope: base.ceScope,
             ceVarTys: base.ceVarTys,
             ceKnownVals: Cons((vd.vname, CoValData(adt, tag, fs, ftys, targs)), base.ceKnownVals),
-            ceKnownCls: base.ceKnownCls,
         },
         _ -> base,
     }
@@ -2093,61 +2061,56 @@ def coBindFlatLetChain(
     depth: Int,
     sp: Span,
     sc: Scheme
-): TaggedTerm = match flatRhs.tnode {
-    TmLet(innerVd, innerRhs, innerBody) if (innerVd.vname != vd.vname && !coEnvHasVar(cenv, innerVd.vname) && !coTermMentionsVar(body0, innerVd.vname)) -> {
-        let cenv1 = coRecordLetBindingInEnv(cenv, innerVd, innerRhs);
-        let restOpt = coBindFlatLetChain(cctx, callerName, vd, innerBody, body0, cenv1, cExportSet, depth, sp, sc);
-        coFinishLetWithDeadElim(innerVd, innerRhs, restOpt, sp, sc)
-    },
-    TmMakeCls(clsVd, clsSpec, innerBody) if (clsVd.vname != vd.vname && !coEnvHasVar(cenv, clsVd.vname) && !coTermMentionsVar(body0, clsVd.vname)) -> {
-        let cenv1 = coBindClsInEnv(cenv, clsVd, clsSpec);
-        let restOpt = coBindFlatLetChain(cctx, callerName, vd, innerBody, body0, cenv1, cExportSet, depth, sp, sc);
-        coFinishMakeClsWithDeadElim(clsVd, clsSpec, restOpt, sp, sc)
-    },
-    TmMatch(ms, Cons(arm, Nil)) if (
-        (match arm.caGuard { None -> true, Some(_) -> false })
-        && leafPatOk(arm.caPat)
-        && coTermDirectlyProducesGenericOrTuple(arm.caBody)
-        && (match ms.tnode { TmVar(sv) -> !coTermMentionsVar(body0, sv), _ -> true })
-        && !patBindsName(arm.caPat, vd.vname)
-        && !any(patBoundNames(arm.caPat, Nil), b -> coEnvHasVar(cenv, b) || coTermMentionsVar(body0, b))
-    ) -> {
-        let cenv1 = coEvictPatVarsFromEnv(arm.caPat, cenv);
-        let restOpt = coBindFlatLetChain(cctx, callerName, vd, arm.caBody, body0, cenv1, cExportSet, depth, sp, sc);
-        TaggedTerm {
-            tspan: sp,
-            tscm: sc,
-            tnode: TmMatch(ms, [CoreArm { caPat: arm.caPat, caGuard: None, caBody: restOpt }]),
-        }
-    },
-    TmBlock(items) if (match listRev(items) { Cons(_, Cons(_, _)) -> true, _ -> false }) ->
-        match listRev(items) {
-            Cons(lastItem, revPrefix) -> match lastItem.tnode {
-                TmMakeCls(_, _, _) -> {
-                    let restOpt = coBindFlatLetChain(cctx, callerName, vd, lastItem, body0, cenv, cExportSet, depth, sp, sc);
-                    TaggedTerm { tspan: sp, tscm: sc, tnode: TmBlock(listRev(Cons(restOpt, revPrefix))) }
-                },
-                TmLet(_, _, _) -> {
-                    let restOpt = coBindFlatLetChain(cctx, callerName, vd, lastItem, body0, cenv, cExportSet, depth, sp, sc);
-                    TaggedTerm { tspan: sp, tscm: sc, tnode: TmBlock(listRev(Cons(restOpt, revPrefix))) }
-                },
-                _ -> {
-                    let cenvNext = coRecordLetBindingInEnv(cenv, vd, flatRhs);
-                    let body1 = coOptTerm(cctx, callerName, body0, cenvNext, cExportSet, depth);
-                    coFinishLetWithDeadElim(vd, flatRhs, body1, sp, sc)
-                },
-            },
-            _ -> {
-                let cenvNext = coRecordLetBindingInEnv(cenv, vd, flatRhs);
-                let body1 = coOptTerm(cctx, callerName, body0, cenvNext, cExportSet, depth);
-                coFinishLetWithDeadElim(vd, flatRhs, body1, sp, sc)
-            },
-        },
-    _ -> {
+): TaggedTerm = {
+    let finish = () -> {
         let cenvNext = coRecordLetBindingInEnv(cenv, vd, flatRhs);
         let body1 = coOptTerm(cctx, callerName, body0, cenvNext, cExportSet, depth);
         coFinishLetWithDeadElim(vd, flatRhs, body1, sp, sc)
-    },
+    };
+    match flatRhs.tnode {
+        TmLet(innerVd, innerRhs, innerBody) if (innerVd.vname != vd.vname && !coEnvHasVar(cenv, innerVd.vname) && !coTermMentionsVar(body0, innerVd.vname)) -> {
+            let cenv1 = coRecordLetBindingInEnv(cenv, innerVd, innerRhs);
+            let restOpt = coBindFlatLetChain(cctx, callerName, vd, innerBody, body0, cenv1, cExportSet, depth, sp, sc);
+            coFinishLetWithDeadElim(innerVd, innerRhs, restOpt, sp, sc)
+        },
+        TmMakeCls(clsVd, clsSpec, innerBody) if (clsVd.vname != vd.vname && !coEnvHasVar(cenv, clsVd.vname) && !coTermMentionsVar(body0, clsVd.vname)) -> {
+            let cenv1 = coBindClsInEnv(cenv, clsVd, clsSpec);
+            let restOpt = coBindFlatLetChain(cctx, callerName, vd, innerBody, body0, cenv1, cExportSet, depth, sp, sc);
+            coFinishMakeClsWithDeadElim(clsVd, clsSpec, restOpt, sp, sc)
+        },
+        TmMatch(ms, Cons(arm, Nil)) if (
+            (match arm.caGuard { None -> true, Some(_) -> false })
+            && leafPatOk(arm.caPat)
+            && coTermDirectlyProducesGenericOrTuple(arm.caBody)
+            && (match ms.tnode { TmVar(sv) -> !coTermMentionsVar(body0, sv), _ -> true })
+            && !patBindsName(arm.caPat, vd.vname)
+            && !any(patBoundNames(arm.caPat, Nil), b -> coEnvHasVar(cenv, b) || coTermMentionsVar(body0, b))
+        ) -> {
+            let cenv1 = coEvictPatVarsFromEnv(arm.caPat, cenv);
+            let restOpt = coBindFlatLetChain(cctx, callerName, vd, arm.caBody, body0, cenv1, cExportSet, depth, sp, sc);
+            TaggedTerm {
+                tspan: sp,
+                tscm: sc,
+                tnode: TmMatch(ms, [CoreArm { caPat: arm.caPat, caGuard: None, caBody: restOpt }]),
+            }
+        },
+        TmBlock(items) if (match listRev(items) { Cons(_, Cons(_, _)) -> true, _ -> false }) ->
+            match listRev(items) {
+                Cons(lastItem, revPrefix) -> match lastItem.tnode {
+                    TmMakeCls(_, _, _) -> {
+                        let restOpt = coBindFlatLetChain(cctx, callerName, vd, lastItem, body0, cenv, cExportSet, depth, sp, sc);
+                        TaggedTerm { tspan: sp, tscm: sc, tnode: TmBlock(listRev(Cons(restOpt, revPrefix))) }
+                    },
+                    TmLet(_, _, _) -> {
+                        let restOpt = coBindFlatLetChain(cctx, callerName, vd, lastItem, body0, cenv, cExportSet, depth, sp, sc);
+                        TaggedTerm { tspan: sp, tscm: sc, tnode: TmBlock(listRev(Cons(restOpt, revPrefix))) }
+                    },
+                    _ -> finish(),
+                },
+                _ -> finish(),
+            },
+        _ -> finish(),
+    }
 }
 
 def coSplitBlockInitLast(es: List TaggedTerm): Option (List TaggedTerm, TaggedTerm) =
@@ -2227,6 +2190,33 @@ def coCanPushMatchIntoIf(
         _ -> false,
     }
 
+def coOptMatchFallback(
+    cctx: CombOptCtx,
+    callerName: String,
+    scrut: TaggedTerm,
+    arms0: List CoreArm,
+    cenv: CoEnv,
+    cExportSet: Map String Bool,
+    depth: Int,
+    sp: Span,
+    sc: Scheme
+): TaggedTerm = match coTryReduceMatch(cctx, scrut, arms0, cenv, sp, sc) {
+    Some(reduced) -> coOptTerm(cctx, callerName, reduced, cenv, cExportSet, depth),
+    None -> {
+        let prevScrut = @cctx.coInMatchScrut;
+        let arms2 = listMap(arms0, (a: CoreArm) -> {
+            let armEnv = coEvictPatVarsFromEnv(a.caPat, cenv);
+            let gOpt = coWithMatchScrut(cctx, false, () ->
+                mapOption(a.caGuard, g -> coOptTerm(cctx, callerName, g, armEnv, cExportSet, depth))
+            );
+            let bOpt = coOptTerm(cctx, callerName, a.caBody, armEnv, cExportSet, depth);
+            CoreArm { caPat: a.caPat, caGuard: gOpt, caBody: bOpt }
+        });
+        cctx.coInMatchScrut <- prevScrut;
+        TaggedTerm { tspan: sp, tscm: sc, tnode: TmMatch(scrut, arms2) }
+    },
+}
+
 def coOptMatchWithFloatedScrut(
     cctx: CombOptCtx,
     callerName: String,
@@ -2270,52 +2260,14 @@ def coOptMatchWithFloatedScrut(
                 _ -> TaggedTerm { tspan: sp, tscm: sc, tnode: TmBlock(listAppend(prefix, [inner])) },
             }
         },
-        None -> match coTryReduceMatch(cctx, scrut, arms0, cenv, sp, sc) {
-            Some(reduced) -> coOptTerm(cctx, callerName, reduced, cenv, cExportSet, depth),
-            None -> {
-                let prevScrut = @cctx.coInMatchScrut;
-                let arms2 = listMap(arms0, (a: CoreArm) -> {
-                    let armEnv = coEvictPatVarsFromEnv(a.caPat, cenv);
-                    cctx.coInMatchScrut <- false;
-                    let gOpt = mapOption(a.caGuard, g -> coOptTerm(cctx, callerName, g, armEnv, cExportSet, depth));
-                    cctx.coInMatchScrut <- prevScrut;
-                    let bOpt = coOptTerm(cctx, callerName, a.caBody, armEnv, cExportSet, depth);
-                    CoreArm {
-                        caPat: a.caPat,
-                        caGuard: gOpt,
-                        caBody: bOpt,
-                    }
-                });
-                cctx.coInMatchScrut <- prevScrut;
-                TaggedTerm { tspan: sp, tscm: sc, tnode: TmMatch(scrut, arms2) }
-            },
-        },
+        None -> coOptMatchFallback(cctx, callerName, scrut, arms0, cenv, cExportSet, depth, sp, sc),
     },
     TmIf(ic, it, ie) if (coCanPushMatchIntoIf(cctx, it, ie, arms0, cenv)) -> {
         let t1 = coOptMatchWithFloatedScrut(cctx, callerName, it, arms0, cenv, cExportSet, depth, sp, sc);
         let e1 = coOptMatchWithFloatedScrut(cctx, callerName, ie, arms0, cenv, cExportSet, depth, sp, sc);
         TaggedTerm { tspan: sp, tscm: sc, tnode: TmIf(ic, t1, e1) }
     },
-    _ -> match coTryReduceMatch(cctx, scrut, arms0, cenv, sp, sc) {
-        Some(reduced) -> coOptTerm(cctx, callerName, reduced, cenv, cExportSet, depth),
-        None -> {
-            let prevScrut = @cctx.coInMatchScrut;
-            let arms2 = listMap(arms0, (a: CoreArm) -> {
-                let armEnv = coEvictPatVarsFromEnv(a.caPat, cenv);
-                cctx.coInMatchScrut <- false;
-                let gOpt = mapOption(a.caGuard, g -> coOptTerm(cctx, callerName, g, armEnv, cExportSet, depth));
-                cctx.coInMatchScrut <- prevScrut;
-                let bOpt = coOptTerm(cctx, callerName, a.caBody, armEnv, cExportSet, depth);
-                CoreArm {
-                    caPat: a.caPat,
-                    caGuard: gOpt,
-                    caBody: bOpt,
-                }
-            });
-            cctx.coInMatchScrut <- prevScrut;
-            TaggedTerm { tspan: sp, tscm: sc, tnode: TmMatch(scrut, arms2) }
-        },
-    },
+    _ -> coOptMatchFallback(cctx, callerName, scrut, arms0, cenv, cExportSet, depth, sp, sc),
 }
 
 def coTryFoldUn(op: UnOp, e: TaggedTerm, cenv: CoEnv, sp: Span, sc: Scheme): Option TaggedTerm =
@@ -2396,6 +2348,79 @@ def coFoldLabel(cctx: CombOptCtx, caller: String, fd: FunDef, args: List TaggedT
         _ -> None,
     }
 
+def coMakeProdOps(
+    cctx: CombOptCtx,
+    cenv: CoEnv,
+    cExportSet: Map String Bool
+): ProdFlattenOps = ProdFlattenOps {
+    pfoFns: cctx.coFns,
+    pfoExterns: cctx.coExterns,
+    pfoCtorMap: cctx.coCtorMap,
+    pfoSkipFns: cctx.coSkipFns,
+    pfoInMatchScrut: cctx.coInMatchScrut,
+    pfoProdState: cctx.coProdState,
+    pfoTypeBlocksInline: coTypeBlocksInline,
+    pfoInlineParamsMatchArgs: coInlineParamsMatchArgs,
+    pfoArgProducesKnownProduct: (adtCtorCount, tm) -> match coResolveTermKnownVal(tm, cenv) {
+        Some(CoValData(adt, _, _, _, _)) ->
+            if (match mapGet(adtCtorCount, adt) { Some(1) -> true, _ -> false }) (true, isStdGenericProdAdt(adt))
+            else (false, false),
+        Some(CoValTuple(_)) -> (true, true),
+        _ -> (false, false),
+    },
+    pfoCalleeReaches: (startFn, targetFn) -> coCalleeReachesTargetFn(cctx, startFn, targetFn),
+    pfoStoreFn: fd -> coStoreFn(cctx, fd),
+    pfoBuildCallArgsInline: (ps, args, sp, sc, body) -> coBuildCallArgsInline(cctx, ps, args, Nil, sp, sc, body),
+    pfoOptInlined: (callerNm, inlined, nextDepth) -> coOptTerm(cctx, callerNm, inlined, cenv, cExportSet, nextDepth),
+    pfoOptFnBody: (fnm, fd) -> coOptTerm(cctx, fnm, fd.fnBody, coInitialEnvForFn(fd.fnParams, fd.fnFvs), cExportSet, 0),
+    pfoRunWithRollback: (pf, bodyFn) -> {
+        let savedId = @cctx.coIdCnt;
+        let savedNewNames = @cctx.coNewNamesRev;
+        let savedSpecCount = @cctx.coSpecCount;
+        let savedDispatchSpecCount = @cctx.coDispatchSpecCount;
+        let savedDispatchSubSpecCount = @cctx.coDispatchSubSpecCount;
+        let savedFnInlines = @cctx.coFnInlines;
+        let st = cctx.coStats;
+        let sClsInl = @st.hsClsInlined;
+        let sClsDev = @st.hsClsDevirt;
+        let sHofInl = @st.hsHofInlined;
+        let sHofSpec = @st.hsHofSpec;
+        let sDisp = @st.hsDispatchSpec;
+        let sLoop = @st.hsLoopExpanded;
+        let sCap = @st.hsCaptureProp;
+        let (ok, newBody) = bodyFn();
+        if (ok) Some(newBody)
+        else {
+            // Roll back all speculative helper definitions, name reservations,
+            // specialization caches, counters, and binder IDs atomically.
+            forEach(@pf.pfUndoFns, ufn -> {
+                let _ = mapRemove(cctx.coFns, ufn);
+                forEach(symLookup(cctx.coNames, ufn), id -> { let _ = mapRemove(cctx.coEdges, id); () });
+                let _ = mapRemove(cctx.coShallowBodyCache, ufn);
+                let _ = mapRemove(cctx.coShallowParamCache, ufn);
+                ()
+            });
+            forEach(@pf.pfUndoReserved, urn -> { let _ = mapRemove(cctx.coReservedSyms, urn); () });
+            forEach(@pf.pfUndoFlatCls, ufk -> { let _ = mapRemove(cctx.coFlatClsMap, ufk); () });
+            forEach(@pf.pfUndoSpec, usk -> { let _ = mapRemove(cctx.coSpecMap, usk); () });
+            cctx.coNewNamesRev <- savedNewNames;
+            cctx.coIdCnt <- savedId;
+            cctx.coSpecCount <- savedSpecCount;
+            cctx.coDispatchSpecCount <- savedDispatchSpecCount;
+            cctx.coDispatchSubSpecCount <- savedDispatchSubSpecCount;
+            cctx.coFnInlines <- savedFnInlines;
+            st.hsClsInlined <- sClsInl;
+            st.hsClsDevirt <- sClsDev;
+            st.hsHofInlined <- sHofInl;
+            st.hsHofSpec <- sHofSpec;
+            st.hsDispatchSpec <- sDisp;
+            st.hsLoopExpanded <- sLoop;
+            st.hsCaptureProp <- sCap;
+            None
+        }
+    },
+}
+
 def coOptTerm(
     cctx: CombOptCtx,
     callerName: String,
@@ -2410,29 +2435,20 @@ def coOptTerm(
         TmLit(_) -> tm,
         TmGlobalVar(_) -> tm,
         TmVar(v) -> {
-            let rv = resolveInlineAlias(cenv.ceAliases, v, 0);
+            let rv = coResolveAlias(cenv, v);
             if (rv == v) tm else TaggedTerm { tspan: sp, tscm: sc, tnode: TmVar(rv) }
         },
         TmTuple(_) -> coAnfAggregate(cctx, callerName, tm, cenv, cExportSet, depth),
         TmMakeData(_, _, _, _, _) -> coAnfAggregate(cctx, callerName, tm, cenv, cExportSet, depth),
         TmBlock(es0) -> {
-            let prevScrut = @cctx.coInMatchScrut;
-            let es1 = if (prevScrut) {
+            let es1 = if (@cctx.coInMatchScrut) {
                 match coSplitBlockInitLast(es0) {
                     Some((prefix, last)) -> {
-                        cctx.coInMatchScrut <- false;
-                        let p1 = coOptTermList(cctx, callerName, prefix, cenv, cExportSet, depth);
-                        cctx.coInMatchScrut <- true;
-                        let l1 = coOptTerm(cctx, callerName, last, cenv, cExportSet, depth);
-                        cctx.coInMatchScrut <- prevScrut;
+                        let p1 = coWithMatchScrut(cctx, false, () -> coOptTermList(cctx, callerName, prefix, cenv, cExportSet, depth));
+                        let l1 = coWithMatchScrut(cctx, true, () -> coOptTerm(cctx, callerName, last, cenv, cExportSet, depth));
                         listAppend(p1, [l1])
                     },
-                    None -> {
-                        cctx.coInMatchScrut <- false;
-                        let r = coOptTermList(cctx, callerName, es0, cenv, cExportSet, depth);
-                        cctx.coInMatchScrut <- prevScrut;
-                        r
-                    },
+                    None -> coWithMatchScrut(cctx, false, () -> coOptTermList(cctx, callerName, es0, cenv, cExportSet, depth)),
                 }
             } else {
                 coOptTermList(cctx, callerName, es0, cenv, cExportSet, depth)
@@ -2443,7 +2459,6 @@ def coOptTerm(
             }
         },
         TmLet(vd, rhs0, body0) -> {
-            let prevScrut = @cctx.coInMatchScrut;
             let rhsForMatch =
                 (match @cctx.coProdState {
                     Some(pf) -> mapContains(pf.pfScrutVars, vd.vname),
@@ -2453,9 +2468,7 @@ def coOptTerm(
                     TmMatch(s, _) -> match s.tnode { TmVar(vn) -> vn == vd.vname, _ -> false },
                     _ -> false,
                 };
-            cctx.coInMatchScrut <- rhsForMatch;
-            let rhs1 = coOptTerm(cctx, callerName, rhs0, cenv, cExportSet, depth);
-            cctx.coInMatchScrut <- prevScrut;
+            let rhs1 = coWithMatchScrut(cctx, rhsForMatch, () -> coOptTerm(cctx, callerName, rhs0, cenv, cExportSet, depth));
             coBindFlatLetChain(cctx, callerName, vd, rhs1, body0, cenv, cExportSet, depth, sp, sc)
         },
         TmMakeCls(vd, cls0, body0) -> {
@@ -2465,11 +2478,8 @@ def coOptTerm(
             coFinishMakeClsWithDeadElim(vd, cls1, body1, sp, sc)
         },
         TmIf(cond0, then0, else0) -> {
-            let prevScrut = @cctx.coInMatchScrut;
-            cctx.coInMatchScrut <- false;
-            let cond1 = coOptTerm(cctx, callerName, cond0, cenv, cExportSet, depth);
-            cctx.coInMatchScrut <- prevScrut;
-            let res = if (coTermIsPure(cond1)) {
+            let cond1 = coWithMatchScrut(cctx, false, () -> coOptTerm(cctx, callerName, cond0, cenv, cExportSet, depth));
+            if (coTermIsPure(cond1)) {
                 match coResolveTermKnownVal(cond1, cenv) {
                     Some(CoValLit(LitBool(true))) -> coOptTerm(cctx, callerName, then0, cenv, cExportSet, depth),
                     Some(CoValLit(LitBool(false))) -> coOptTerm(cctx, callerName, else0, cenv, cExportSet, depth),
@@ -2483,23 +2493,16 @@ def coOptTerm(
                 let then1 = coOptTerm(cctx, callerName, then0, cenv, cExportSet, depth);
                 let else1 = coOptTerm(cctx, callerName, else0, cenv, cExportSet, depth);
                 TaggedTerm { tspan: sp, tscm: sc, tnode: TmIf(cond1, then1, else1) }
-            };
-            cctx.coInMatchScrut <- prevScrut;
-            res
+            }
         },
         TmUn(op, e0) -> {
-            let prevScrut = @cctx.coInMatchScrut;
-            cctx.coInMatchScrut <- false;
-            let e1 = coOptTerm(cctx, callerName, e0, cenv, cExportSet, depth);
-            cctx.coInMatchScrut <- prevScrut;
+            let e1 = coWithMatchScrut(cctx, false, () -> coOptTerm(cctx, callerName, e0, cenv, cExportSet, depth));
             match coTryFoldUn(op, e1, cenv, sp, sc) {
                 Some(folded) -> folded,
                 None -> TaggedTerm { tspan: sp, tscm: sc, tnode: TmUn(op, e1) },
             }
         },
-        TmBin(op, l0, r0) -> {
-            let prevScrut = @cctx.coInMatchScrut;
-            cctx.coInMatchScrut <- false;
+        TmBin(op, l0, r0) -> coWithMatchScrut(cctx, false, () -> {
             let l1 = coOptTerm(cctx, callerName, l0, cenv, cExportSet, depth);
             let shortOpt: Option TaggedTerm =
                 if (!coTermIsPure(l1)) None
@@ -2514,7 +2517,7 @@ def coOptTerm(
                         Some(coOptTerm(cctx, callerName, r0, cenv, cExportSet, depth)),
                     _ -> None,
                 };
-            let res = match shortOpt {
+            match shortOpt {
                 Some(shortRes) -> shortRes,
                 None -> {
                     let r1 = coOptTerm(cctx, callerName, r0, cenv, cExportSet, depth);
@@ -2523,15 +2526,10 @@ def coOptTerm(
                         None -> TaggedTerm { tspan: sp, tscm: sc, tnode: TmBin(op, l1, r1) },
                     }
                 },
-            };
-            cctx.coInMatchScrut <- prevScrut;
-            res
-        },
+            }
+        }),
         TmMatch(scrut0, arms0) -> {
-            let prevScrut = @cctx.coInMatchScrut;
-            cctx.coInMatchScrut <- true;
-            let scrut1 = coOptTerm(cctx, callerName, scrut0, cenv, cExportSet, depth);
-            cctx.coInMatchScrut <- prevScrut;
+            let scrut1 = coWithMatchScrut(cctx, true, () -> coOptTerm(cctx, callerName, scrut0, cenv, cExportSet, depth));
             coOptMatchWithFloatedScrut(cctx, callerName, scrut1, arms0, cenv, cExportSet, depth, sp, sc)
         },
         TmApplyCls(callee0, args0) -> {
@@ -2550,8 +2548,8 @@ def coOptTerm(
             } else {
                 let devirtOpt: Option TaggedTerm = match callee1.tnode {
                     TmVar(cv) -> {
-                        let rcv = resolveInlineAlias(cenv.ceAliases, cv, 0);
-                        match assocLookup(cenv.ceKnownCls, rcv) {
+                        let rcv = coResolveAlias(cenv, cv);
+                        match assocLookup(cenv.ceScope.saKnownCls, rcv) {
                             None -> None,
                             Some(cls) ->
                                 if (listContainsStr(cls.clsFvs, rcv)) None
@@ -2567,66 +2565,11 @@ def coOptTerm(
                                             || coVarDeclsBlockInline(clsFd.fnParams)
                                             || coVarDeclsBlockInline(clsFd.fnFvs)
                                         ) None
-                                        else {
-                                            let cost = coCombinatorTermCost(clsFd.fnBody, cctx.coExterns);
-                                            let inlCnt = @cctx.coFnInlines;
-                                            let maxClsCost = if (cctx.coCompact) 12 else 44;
-                                            let isSmallFvs = listLen(cls.clsFvs) <= 4;
-                                            let maxInl = if (cctx.coCompact) 20 else if (isSmallFvs && cost >= 0 && cost <= 18) 144 else 96;
-                                            let maxD = if (cctx.coCompact) 3 else 7;
-                                            let clsReachOk =
-                                                !coReachesTargetFn(cctx, cls.clsEntry, callerName)
-                                                || (cls.clsEntry != callerName && cost >= 1 && cost <= 18 && !coCalleeReachesTargetFn(cctx, cls.clsEntry, cls.clsEntry));
-                                            if (
-                                                coInlineBudgetAllows(cost, maxClsCost, inlCnt, maxInl, depth, maxD)
-                                                && !mapContains(cctx.coSkipFns, callerName)
-                                                && !mapContains(cctx.coSkipFns, cls.clsEntry)
-                                                && clsReachOk
-                                            ) {
-                                                cctx.coFnInlines <- inlCnt + 1;
-                                                cctx.coStats.hsClsInlined <- @cctx.coStats.hsClsInlined + 1;
-                                                let fvEnvRev: Cell (List (String, String)) = cell Nil;
-                                                forEachZip(clsFd.fnFvs, cls.clsFvs, (fvd: VarDecl, callerFv: String) ->
-                                                    fvEnvRev <- Cons((fvd.vname, resolveInlineAlias(cenv.ceAliases, callerFv, 0)), @fvEnvRev)
-                                                );
-                                                let inlined = coBuildCallArgsInline(
-                                                    cctx, clsFd.fnParams, args1, @fvEnvRev, sp, sc, clsFd.fnBody
-                                                );
-                                                cctx.coInMatchScrut <- prevScrut;
-                                                Some(coOptTerm(cctx, callerName, inlined, cenv, cExportSet, depth + 1))
-                                            } else {
-                                                match cls.clsFvs {
-                                                    Nil -> {
-                                                        cctx.coStats.hsClsDevirt <- @cctx.coStats.hsClsDevirt + 1;
-                                                        let dirVd = VarDecl { vname: cls.clsEntry, vscm: ScmMono(schemeBody(callee1.tscm)) };
-                                                        Some(TaggedTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(dirVd, args1) })
-                                                    },
-                                                    _ -> {
-                                                        let flatName = coGetOrCreateFlatClsFn(cctx, clsFd, cExportSet);
-                                                        match mapGet(cctx.coFns, flatName) {
-                                                            Some(flatFd) -> {
-                                                                cctx.coStats.hsClsDevirt <- @cctx.coStats.hsClsDevirt + 1;
-                                                                let fvArgsRev: Cell (List TaggedTerm) = cell Nil;
-                                                                forEachZip(clsFd.fnFvs, cls.clsFvs, (fvd: VarDecl, callerFv: String) ->
-                                                                    fvArgsRev <- Cons(TaggedTerm {
-                                                                        tspan: sp,
-                                                                        tscm: fvd.vscm,
-                                                                        tnode: TmVar(resolveInlineAlias(cenv.ceAliases, callerFv, 0)),
-                                                                    }, @fvArgsRev)
-                                                                );
-                                                                let allArgs = listAppend(listRev(@fvArgsRev), args1);
-                                                                Some(TaggedTerm {
-                                                                    tspan: sp,
-                                                                    tscm: sc,
-                                                                    tnode: TmApplyDir(VarDecl { vname: flatName, vscm: flatFd.fnScm }, allArgs),
-                                                                })
-                                                            },
-                                                            None -> None,
-                                                        }
-                                                    },
-                                                }
-                                            }
-                                        },
+                                        else coInlineOrDevirtClosure(
+                                            cctx, callerName, cls, clsFd, args1, cenv, cExportSet,
+                                            depth, sp, sc, cctx.coExterns, if (cctx.coCompact) 12 else 44,
+                                            ScmMono(schemeBody(callee1.tscm)), Some(prevScrut)
+                                        ),
                                 },
                         }
                     },
@@ -2681,8 +2624,8 @@ def coOptTerm(
                     None -> TaggedTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(vd, args1) },
                 },
                 Some(calleeFd) -> match @cctx.coProdState {
-                    Some(pf) -> match coTryFlattenProductCall(
-                        cctx, pf, callerName, calleeFd, args1, cenv, cExportSet, inMatchScrut, depth, sp, sc
+                    Some(pf) -> match tryFlattenProductCall(
+                        coMakeProdOps(cctx, cenv, cExportSet), pf, callerName, calleeFd, args1, cExportSet, inMatchScrut, depth, sp, sc
                     ) {
                         Some(flatRes) -> flatRes,
                         None -> TaggedTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(vd, args1) },
@@ -2787,13 +2730,7 @@ def coOptTerm(
             cctx.coInMatchScrut <- inMatchScrut;
             dirRes
         },
-        _ -> {
-            let prevScrut = @cctx.coInMatchScrut;
-            cctx.coInMatchScrut <- false;
-            let res = mapChildren(tm, c -> coOptTerm(cctx, callerName, c, cenv, cExportSet, depth));
-            cctx.coInMatchScrut <- prevScrut;
-            res
-        },
+        _ -> coWithMatchScrut(cctx, false, () -> mapChildren(tm, c -> coOptTerm(cctx, callerName, c, cenv, cExportSet, depth))),
     }
 }
 
@@ -2814,11 +2751,7 @@ def coScanLiveClosureRefs(
     wl: Cell (List String),
     tm: TaggedTerm
 ): Void = {
-    let mark = (nm: String) ->
-        if (!mapContains(live, nm) && mapContains(fns, nm)) {
-            mapInsert(live, nm, true);
-            wl <- Cons(nm, @wl)
-        };
+    let mark = (nm: String) -> { let _ = markReachFn(fns, live, wl, nm); () };
     match tm.tnode {
         TmApplyDir(vd, _) -> mark(vd.vname),
         TmMakeCls(_, cls, _) -> mark(cls.clsEntry),
@@ -2837,700 +2770,13 @@ def coCollectLiveClosures(
     let wl: Cell (List String) = cell Nil;
     forEach(rootNames, fnm -> forEach(mapGet(fns, fnm), (fd: FunDef) ->
         match fd.fnFvs {
-            Nil ->
-                if (!mapContains(live, fnm) && mapContains(fns, fnm)) {
-                    mapInsert(live, fnm, true);
-                    wl <- Cons(fnm, @wl)
-                },
+            Nil -> { let _ = markReachFn(fns, live, wl, fnm); () },
             _ -> (),
         }
     ));
     forEach(globs, (gv: GlobalValDef) -> coScanLiveClosureRefs(fns, live, wl, gv.gvInit));
-    while (match @wl { Nil -> false, _ -> true }) {
-        match @wl {
-            Cons(cur, rest) -> {
-                wl <- rest;
-                forEach(mapGet(fns, cur), (fd: FunDef) -> coScanLiveClosureRefs(fns, live, wl, fd.fnBody))
-            },
-            Nil -> (),
-        }
-    };
+    drainReachWorklist(fns, wl, body -> coScanLiveClosureRefs(fns, live, wl, body));
     live
-}
-
-// A reconstruction arm can move to a producer return site only when it
-// builds a result entirely from fields of this pattern. No guard, capture,
-// second lookup of the scrutinee or user computation crosses the boundary.
-def coRebuildArm(a: CoreArm): Bool = match (a.caGuard, a.caBody.tnode) {
-    (None, TmMakeData(_, _, fields, _, _)) -> all(fields, x -> match x.tnode {
-        TmVar(v) -> patBindsName(a.caPat, v),
-        _ -> false,
-    }),
-    _ -> false,
-}
-
-def coSumTag(cctx: CombOptCtx, pat: Pattern): Option (String, Int, Pattern) = match pat {
-    PatCtor(name, Cons(field, Nil)) -> {
-        let (owner, vi) = mapGet(cctx.coCtorMap, name)?;
-        Some((owner, vi.tag, field))
-    },
-    _ -> None,
-}
-
-// Consume one layer of constructor patterns. Keep the original order and
-// binders. The final Ctor match still evaluates the whole payload once.
-def coSelectSumArms(cctx: CombOptCtx, arms: List CoreArm, tag: Int): Option (List CoreArm) = {
-    let rev = cell Nil;
-    for a in arms {
-        let (owner, t, field) = coSumTag(cctx, a.caPat)?;
-        if (owner != "std.generic.Sum") None?
-        else if (t == tag) rev <- Cons(CoreArm { caPat: field, ..a }, @rev)
-    };
-    match @rev { Nil -> None, _ -> Some(listRev(@rev)) }
-}
-
-data ReaderFusion {
-    rfCtx: CombOptCtx,
-    rfResult: Scheme,
-    rfBudget: Cell Int,
-    rfSeen: Map String Bool,
-}
-
-def coReadPayload(
-    rf: ReaderFusion, payload: TaggedTerm, tag: Int, arms: List CoreArm, used: Cell Int
-): Option TaggedTerm = {
-    let bit = 1 << tag;
-    if ((@used & bit) != 0) None
-    else {
-        used <- @used | bit;
-        let selected = coSelectSumArms(rf.rfCtx, arms, tag)?;
-        let first = listNth(selected, 0)?;
-        let (owner, _, _) = coSumTag(rf.rfCtx, first.caPat)?;
-        if (owner == "std.generic.Sum") coReadTail(rf, payload, selected, cell 0)
-        else if (owner == "std.generic.Ctor" && listLen(selected) == 1)
-            Some(TaggedTerm { tscm: rf.rfResult, tnode: TmMatch(payload, selected), ..payload })
-        else None
-    }
-}
-
-def coHasCaptures(t: TaggedTerm): Bool = match t.tnode {
-    TmMakeCls(_, ClosureSpec(_, Cons(_, _)), _) -> true,
-    _ -> anyChild(t, coHasCaptures),
-}
-
-// The budget is shared across both branches. Each producer may be opened
-// once, each return tag consumed once per layer. Never follow calls inside
-// the leaf payload (which may itself be a recursive reader).
-def coReadTail(
-    rf: ReaderFusion, t: TaggedTerm, arms: List CoreArm, used: Cell Int
-): Option TaggedTerm = match t.tnode {
-    TmApplyDir(vd, args) -> {
-        let ctx = rf.rfCtx;
-        let name = vd.vname;
-        let fd = mapGet(ctx.coFns, name)?;
-        if (mapContains(rf.rfSeen, name) || mapContains(ctx.coSkipFns, name)
-            || !listIsEmpty(fd.fnFvs) || !coInlineParamsMatchArgs(fd.fnParams, args)
-            || !coTypesEqualModuloMode(schemeBody(t.tscm), schemeBody(fd.fnBody.tscm))
-            || !coCountTermNodesBounded(fd.fnBody, rf.rfBudget) || coHasCaptures(fd.fnBody)) None
-        else {
-            mapInsert(rf.rfSeen, name, true);
-            let body = coBuildCallArgsInline(ctx, fd.fnParams, args, Nil, t.tspan, t.tscm, fd.fnBody);
-            coReadTail(rf, body, arms, used)
-        }
-    },
-    TmMakeCls(v, cls, body) -> {
-        let out = coReadTail(rf, body, arms, used)?;
-        Some(TaggedTerm { tscm: rf.rfResult, tnode: TmMakeCls(v, cls, out), ..t })
-    },
-    TmIf(cond, yes, no) -> {
-        let a = coReadTail(rf, yes, arms, used)?;
-        let b = coReadTail(rf, no, arms, used)?;
-        Some(TaggedTerm { tscm: rf.rfResult, tnode: TmIf(cond, a, b), ..t })
-    },
-    TmLet(v, rhs, body) -> match body.tnode {
-        TmMakeData("std.generic.Sum", tag, Cons(x, Nil), _, _) if (isVarTermNamed(x, v.vname)) ->
-            coReadPayload(rf, rhs, tag, arms, used),
-        _ -> {
-            let out = coReadTail(rf, body, arms, used)?;
-            Some(TaggedTerm { tscm: rf.rfResult, tnode: TmLet(v, rhs, out), ..t })
-        },
-    },
-    TmMakeData("std.generic.Sum", tag, Cons(payload, Nil), _, _) ->
-        coReadPayload(rf, payload, tag, arms, used),
-    _ -> None,
-}
-
-def coFuseReader(ctx: CombOptCtx, t: TaggedTerm): Option TaggedTerm = match t.tnode {
-    TmLet(v, producer, body) -> match body.tnode {
-        TmMatch(s, arms) if (isVarTermNamed(s, v.vname)) -> {
-            let first = listNth(arms, 0)?;
-            let (owner, _, _) = coSumTag(ctx, first.caPat)?;
-            // Count the entire consumer (including patterns) and all
-            // producer bodies against one limit before opening each body.
-            let budget = cell 2048;
-            if (owner != "std.generic.Sum" || !coCountTermNodesBounded(t, budget)
-                || !all(arms, coRebuildArm)) None
-            else {
-                let rf = ReaderFusion {
-                    rfCtx: ctx, rfResult: t.tscm, rfBudget: budget, rfSeen: mapNew()
-                };
-                // Cloning closed bodies can only advance the fresh binder
-                // supply. Restore it on a declined rewrite.
-                let saved = @ctx.coIdCnt;
-                let out = coReadTail(rf, producer, arms, cell 0);
-                match out { None -> ctx.coIdCnt <- saved, _ -> () };
-                out
-            }
-        },
-        _ -> None,
-    },
-    _ -> None,
-}
-
-// ---- Single-Use & Structural Product Wrapper Contraction ----
-
-def coBuildAdtCtorCounts(ctorMap: Map String (String, VariantInfo)): Map String Int = {
-    let counts: Map String Int = mapNew();
-    let vals = mapValues(ctorMap);
-    let i = cell 0;
-    let n = vecLen(vals);
-    while (@i < n) {
-        forEach(vecGet(vals, @i), (entry: (String, VariantInfo)) -> {
-            let (adtName, vi) = entry;
-            let prev = match mapGet(counts, adtName) { Some(c) -> c, None -> 0 };
-            let delta = if (vi.tag > 0) 2 else 1;
-            mapInsert(counts, adtName, prev + delta)
-        });
-        i <- @i + 1
-    };
-    counts
-}
-
-def coIsSingleCtorAdt(adtCtorCount: Map String Int, adtName: String): Bool =
-    match mapGet(adtCtorCount, adtName) {
-        Some(1) -> true,
-        _ -> false,
-    }
-
-def coTypeIsSingleCtorOrTuple(adtCtorCount: Map String Int, ty: Type): Bool = match ty {
-    TyTuple(_) -> true,
-    TyCon(adt) -> coIsSingleCtorAdt(adtCtorCount, adt),
-    TyComp(base, _) -> coTypeIsSingleCtorOrTuple(adtCtorCount, base),
-    _ -> false,
-}
-
-def coTypeIsGenericOrTuple(ty: Type): Bool = match ty {
-    TyTuple(_) -> true,
-    TyCon(adt) -> coIsStdGenericProdAdt(adt),
-    TyComp(base, _) -> coTypeIsGenericOrTuple(base),
-    _ -> false,
-}
-
-def coTermCallsAnyIn(tm: TaggedTerm, targetSet: Map String Bool): Bool = match tm.tnode {
-    TmApplyDir(vd, args) ->
-        mapContains(targetSet, vd.vname) || any(args, a -> coTermCallsAnyIn(a, targetSet)),
-    _ -> anyChild(tm, c -> coTermCallsAnyIn(c, targetSet)),
-}
-
-def coTermDirectlyProducesProduct(adtCtorCount: Map String Int, tm: TaggedTerm): Bool = match tm.tnode {
-    TmMakeData(adt, _, _, _, _) -> coIsSingleCtorAdt(adtCtorCount, adt),
-    TmTuple(_) -> true,
-    TmLet(v, rhs, b) ->
-        if (isVarTermNamed(b, v.vname)) coTermDirectlyProducesProduct(adtCtorCount, rhs)
-        else coTermDirectlyProducesProduct(adtCtorCount, b),
-    TmMakeCls(_, _, b) -> coTermDirectlyProducesProduct(adtCtorCount, b),
-    TmMatch(_, Cons(arm, Nil)) ->
-        (match arm.caGuard { None -> coTermDirectlyProducesProduct(adtCtorCount, arm.caBody), Some(_) -> false }),
-    TmBlock(es) -> match listRev(es) {
-        Cons(last, _) -> coTermDirectlyProducesProduct(adtCtorCount, last),
-        Nil -> false,
-    },
-    _ -> false,
-}
-
-def coTermHasExternOrLoop(tm: TaggedTerm, externs: Map String ExternDef): Bool = match tm.tnode {
-    TmWhile(_, _) -> true,
-    TmApplyDir(vd, args) ->
-        mapContains(externs, vd.vname) || any(args, a -> coTermHasExternOrLoop(a, externs)),
-    _ -> anyChild(tm, c -> coTermHasExternOrLoop(c, externs)),
-}
-
-def coParamNameInList(ps: List VarDecl, nm: String): Bool =
-    any(ps, (p: VarDecl) -> p.vname == nm)
-
-def coClassifyKnownProductArg(adtCtorCount: Map String Int, tm: TaggedTerm, cenv: CoEnv): (Bool, Bool) =
-    match coResolveTermKnownVal(tm, cenv) {
-        Some(CoValData(adt, _, _, _, _)) ->
-            if (coIsSingleCtorAdt(adtCtorCount, adt)) (true, coIsStdGenericProdAdt(adt))
-            else (false, false),
-        Some(CoValTuple(_)) -> (true, true),
-        _ -> (false, false),
-    }
-
-def coBodyDestructuresParam(body: TaggedTerm, pName: String): Bool = match body.tnode {
-    TmMatch(s, Cons(arm, Nil)) if (
-        isVarTermNamed(s, pName)
-        && (match arm.caGuard { None -> true, Some(_) -> false })
-        && leafPatOk(arm.caPat)
-    ) -> true,
-    _ -> false,
-}
-
-def coFnIsSingleCtorInstWrapper(adtCtorCount: Map String Int, fd: FunDef): Bool =
-    coTermDirectlyProducesProduct(adtCtorCount, fd.fnBody)
-    || any(fd.fnParams, (p: VarDecl) ->
-        coTypeIsSingleCtorOrTuple(adtCtorCount, schemeBody(p.vscm))
-        && coBodyDestructuresParam(fd.fnBody, p.vname)
-    )
-
-def coCheckKnownProductArgs(
-    adtCtorCount: Map String Int,
-    ps: List VarDecl,
-    args: List TaggedTerm,
-    body: TaggedTerm,
-    cenv: CoEnv
-): (Bool, Bool, Bool) = match (ps, args) {
-    (Cons(p, rp), Cons(a, ra)) -> {
-        let (restAny, restDirect, restGenTup) = coCheckKnownProductArgs(adtCtorCount, rp, ra, body, cenv);
-        let (isProd, isGenTup) = coClassifyKnownProductArg(adtCtorCount, a, cenv);
-        if (coParamNameInList(rp, p.vname) || !isProd) (restAny, restDirect, restGenTup)
-        else {
-            let direct = restDirect || coBodyDestructuresParam(body, p.vname);
-            let used = restAny || direct || termMentionsFreeVar(body, p.vname);
-            let genUsed = restGenTup || (isGenTup && (direct || termMentionsFreeVar(body, p.vname)));
-            (used, direct, genUsed)
-        }
-    },
-    _ -> (false, false, false),
-}
-
-def coProdTermSafe(cctx: CombOptCtx, isSingleUse: Bool, tm: TaggedTerm): Bool = {
-    let ty = schemeBody(tm.tscm);
-    if (!isTypeConcrete(ty) || coTypeBlocksInline(ty)) false
-    else match tm.tnode {
-        TmWhile(cond, body) ->
-            isSingleUse && coProdTermSafe(cctx, isSingleUse, cond) && coProdTermSafe(cctx, isSingleUse, body),
-        TmMakeCls(vd, cls, body) ->
-            !listContainsStr(cls.clsFvs, vd.vname)
-            && !coTypeBlocksInline(schemeBody(vd.vscm))
-            && (match cls.clsFvs {
-                Nil -> true,
-                _ -> isSingleUse && match mapGet(cctx.coFns, cls.clsEntry) {
-                    Some(origFd) ->
-                        listLen(origFd.fnFvs) == listLen(cls.clsFvs)
-                        && !mapContains(cctx.coSkipFns, cls.clsEntry),
-                    None -> false,
-                },
-            })
-            && coProdTermSafe(cctx, isSingleUse, body),
-        TmApplyDir(vd, args) ->
-            if (
-                vd.vname == "$gs$contract_fail"
-                || vd.vname == "$gs$stackSave"
-                || vd.vname == "$gs$stackAlloca"
-                || vd.vname == "$gs$stackRestore"
-                || isConcSpawnIntrinsic(vd.vname)
-            ) false
-            else all(args, a -> coProdTermSafe(cctx, isSingleUse, a)),
-        TmLet(vd, v, b) ->
-            !coTypeBlocksInline(schemeBody(vd.vscm)) && coProdTermSafe(cctx, isSingleUse, v) && coProdTermSafe(cctx, isSingleUse, b),
-        TmMatch(s, arms) ->
-            all(arms, (a: CoreArm) -> leafPatOk(a.caPat))
-            && coProdTermSafe(cctx, isSingleUse, s)
-            && all(arms, (a: CoreArm) ->
-                (match a.caGuard { Some(g) -> coProdTermSafe(cctx, isSingleUse, g), None -> true })
-                && coProdTermSafe(cctx, isSingleUse, a.caBody)
-            ),
-        TmMakeData(_, _, fs, fTys, tArgs) ->
-            !coTypeListBlocksInline(fTys) && !coTypeListBlocksInline(tArgs) && all(fs, f -> coProdTermSafe(cctx, isSingleUse, f)),
-        _ -> !anyChild(tm, c -> !coProdTermSafe(cctx, isSingleUse, c)),
-    }
-}
-
-def coProdBodySafeToInline(cctx: CombOptCtx, isSingleUse: Bool, fd: FunDef): Bool = match fd.fnFvs {
-    Cons(_, _) -> false,
-    Nil -> match schemeBody(fd.fnScm) {
-        TyArr(_, _, _, retTy) ->
-            isTypeConcrete(schemeBody(fd.fnScm))
-            && !coTypeBlocksInline(retTy)
-            && !coVarDeclsBlockInline(fd.fnParams)
-            && coProdTermSafe(cctx, isSingleUse, fd.fnBody),
-        _ -> false,
-    },
-}
-
-def coTryFlattenProductCall(
-    cctx: CombOptCtx,
-    pf: ProdFlattenState,
-    callerName: String,
-    calleeFd: FunDef,
-    args1: List TaggedTerm,
-    cenv: CoEnv,
-    cExportSet: Map String Bool,
-    inMatchScrut: Bool,
-    depth: Int,
-    sp: Span,
-    sc: Scheme
-): Option TaggedTerm = {
-    let cname = calleeFd.fnName;
-    if (
-        depth >= 64
-        || callerName == cname
-        || mapContains(pf.pfActive, cname)
-        || mapContains(cctx.coSkipFns, callerName)
-        || mapContains(cctx.coSkipFns, cname)
-        || mapContains(cExportSet, cname)
-        || cname == "main"
-        || strStartsWith(cname, "__ctor_")
-        || termCallsFn(calleeFd.fnBody, cname)
-        || !coTypesEqualModuloMode(schemeBody(sc), schemeBody(calleeFd.fnBody.tscm))
-        || !coInlineParamsMatchArgs(calleeFd.fnParams, args1)
-        || !distinctParams(calleeFd.fnParams)
-    ) None
-    else {
-        let isSingleUse = @pf.pfSingleUseAllowed && !mapContains(pf.pfEscaped, cname) && match mapGet(pf.pfDirectRefs, cname) {
-            Some(1) -> true,
-            _ -> false,
-        };
-        if (!coProdBodySafeToInline(cctx, isSingleUse, calleeFd)) None
-        else {
-            let isInst = strStartsWith(cname, "__inst_");
-            let (hasKnownProdArg, directUnpack, hasKnownGenOrTupArg) =
-                coCheckKnownProductArgs(pf.pfAdtCtorCount, calleeFd.fnParams, args1, calleeFd.fnBody, cenv);
-            let isProdProducer = inMatchScrut && coTermDirectlyProducesProduct(pf.pfAdtCtorCount, calleeFd.fnBody);
-            let isGenOrTupProducer = inMatchScrut && coTermDirectlyProducesGenericOrTuple(calleeFd.fnBody);
-            let maxCalleeNodes =
-                if (isInst) {
-                    if (isSingleUse && (hasKnownProdArg || isProdProducer)) 640
-                    else if (isSingleUse && (
-                        coCalleeReachesTargetFn(cctx, cname, cname)
-                        || coFnIsSingleCtorInstWrapper(pf.pfAdtCtorCount, calleeFd)
-                    )) 80
-                    else if (directUnpack || isProdProducer) 28
-                    else if (hasKnownGenOrTupArg) 14
-                    else 0
-                } else {
-                    let userBoundary =
-                        (directUnpack && hasKnownGenOrTupArg)
-                        || (isSingleUse && (hasKnownGenOrTupArg || isGenOrTupProducer));
-                    if (userBoundary && !coTermHasExternOrLoop(calleeFd.fnBody, cctx.coExterns)) {
-                        if (isSingleUse) 128 else 28
-                    } else 0
-                };
-            if (maxCalleeNodes <= 0) None
-            else {
-                let limit = cell maxCalleeNodes;
-                if (!coCountTermNodesBounded(calleeFd.fnBody, limit)) None
-                else {
-                    let cost = maxCalleeNodes - @limit;
-                    if (cost > @pf.pfBudget) None
-                    else {
-                        pf.pfBudget <- @pf.pfBudget - cost;
-                        pf.pfInlined <- @pf.pfInlined + 1;
-                        if (isSingleUse) mapInsert(pf.pfEscaped, cname, true);
-                        let prevSingleUse = @pf.pfSingleUseAllowed;
-                        if (!isSingleUse) pf.pfSingleUseAllowed <- false;
-                        mapInsert(pf.pfActive, cname, true);
-                        let inlined = coBuildCallArgsInline(
-                            cctx, calleeFd.fnParams, args1, Nil, sp, sc, calleeFd.fnBody
-                        );
-                        cctx.coInMatchScrut <- inMatchScrut;
-                        let res = coOptTerm(cctx, callerName, inlined, cenv, cExportSet, depth + 1);
-                        let _ = mapRemove(pf.pfActive, cname);
-                        pf.pfSingleUseAllowed <- prevSingleUse;
-                        Some(res)
-                    }
-                }
-            }
-        }
-    }
-}
-
-def coCollectScrutVars(tm: TaggedTerm, out: Map String Bool): Void = {
-    match tm.tnode {
-        TmMatch(s, Cons(arm, Nil)) if (
-            (match arm.caGuard { None -> true, Some(_) -> false })
-            && leafPatOk(arm.caPat)
-        ) -> coCollectScrutVarsInTerm(s, out),
-        _ -> (),
-    };
-    eachChild(tm, c -> coCollectScrutVars(c, out))
-}
-
-def coScanProdReachTerm(
-    tm: TaggedTerm,
-    fns: Map String FunDef,
-    live: Map String Bool,
-    liveListRev: Cell (List String),
-    wl: Cell (List String)
-): Void = {
-    let mark = (nm: String) ->
-        if (!mapContains(live, nm) && mapContains(fns, nm)) {
-            mapInsert(live, nm, true);
-            liveListRev <- Cons(nm, @liveListRev);
-            wl <- Cons(nm, @wl)
-        };
-    match tm.tnode {
-        TmApplyDir(vd, args) -> {
-            mark(vd.vname);
-            if (isCFnPtrTypedIntrinsic(vd.vname)) {
-                match args {
-                    Cons(a0, _) -> match a0.tnode {
-                        TmLit(LitStr(targetFn)) -> mark(targetFn),
-                        _ -> (),
-                    },
-                    Nil -> (),
-                }
-            }
-        },
-        TmMakeCls(_, cls, _) -> {
-            mark(cls.clsEntry);
-            forEach(cls.clsFvs, fv -> mark(fv))
-        },
-        TmVar(v) -> if (mapContains(fns, v)) mark(v),
-        _ -> (),
-    };
-    eachChild(tm, c -> coScanProdReachTerm(c, fns, live, liveListRev, wl))
-}
-
-def coScanProdUsesInTerm(
-    curFn: String,
-    fromGlobal: Bool,
-    tm: TaggedTerm,
-    fns: Map String FunDef,
-    directRefs: Map String Int,
-    soleCaller: Map String String,
-    escaped: Map String Bool
-): Void = {
-    match tm.tnode {
-        TmApplyDir(vd, args) -> {
-            if (mapContains(fns, vd.vname)) {
-                if (fromGlobal) mapInsert(escaped, vd.vname, true)
-                else {
-                    let prev = match mapGet(directRefs, vd.vname) { Some(n) -> n, None -> 0 };
-                    let next = prev + 1;
-                    mapInsert(directRefs, vd.vname, next);
-                    if (next == 1) mapInsert(soleCaller, vd.vname, curFn)
-                }
-            };
-            if (isCFnPtrTypedIntrinsic(vd.vname)) {
-                match args {
-                    Cons(a0, _) -> match a0.tnode {
-                        TmLit(LitStr(targetFn)) -> if (mapContains(fns, targetFn)) mapInsert(escaped, targetFn, true),
-                        _ -> (),
-                    },
-                    Nil -> (),
-                }
-            }
-        },
-        TmMakeCls(_, cls, _) -> {
-            if (mapContains(fns, cls.clsEntry)) mapInsert(escaped, cls.clsEntry, true);
-            forEach(cls.clsFvs, fv -> if (mapContains(fns, fv)) mapInsert(escaped, fv, true))
-        },
-        TmVar(v) -> if (mapContains(fns, v)) mapInsert(escaped, v, true),
-        _ -> (),
-    };
-    eachChild(tm, c -> coScanProdUsesInTerm(curFn, fromGlobal, c, fns, directRefs, soleCaller, escaped))
-}
-
-def coFnIsProductWrapper(adtCtorCount: Map String Int, fd: FunDef): Bool =
-    coTermDirectlyProducesProduct(adtCtorCount, fd.fnBody)
-    || any(fd.fnParams, (p: VarDecl) -> coBodyDestructuresParam(fd.fnBody, p.vname))
-
-def coFnIsGenericWrapper(fd: FunDef): Bool =
-    coTermDirectlyProducesGenericOrTuple(fd.fnBody)
-
-def coBuildProdUseInfo(
-    cctx: CombOptCtx,
-    allNames: List String,
-    globals: List GlobalValDef,
-    cExportSet: Map String Bool
-): (Map String Bool, Map String Int, Map String String, Map String Bool) = {
-    let fns = cctx.coFns;
-    let live: Map String Bool = mapNew();
-    let liveListRev: Cell (List String) = cell Nil;
-    let wl: Cell (List String) = cell Nil;
-    let mark = (nm: String) ->
-        if (!mapContains(live, nm) && mapContains(fns, nm)) {
-            mapInsert(live, nm, true);
-            liveListRev <- Cons(nm, @liveListRev);
-            wl <- Cons(nm, @wl)
-        };
-    forEach(allNames, fnm -> forEach(mapGet(fns, fnm), (fd: FunDef) -> {
-        let isRoot =
-            fnm == "main"
-            || strStartsWith(fnm, "__ctor_")
-            || mapContains(cExportSet, fnm)
-            || mapContains(cctx.coSkipFns, fnm)
-            || match fd.fnFvs {
-                Cons(_, _) -> false,
-                Nil ->
-                    !strStartsWith(fnm, "__inst_")
-                    && !strContains(fnm, "$icls$")
-                    && !strContains(fnm, "$cprop$")
-                    && !strContains(fnm, "$spec$")
-                    && !strContains(fnm, "$flat$")
-                    && !strContains(fnm, "$fus$")
-                    && !strContains(fnm, "$cpr$")
-                    && !strContains(fnm, "$acc$"),
-            };
-        if (isRoot) mark(fnm)
-    }));
-    forEach(globals, (gv: GlobalValDef) -> coScanProdReachTerm(gv.gvInit, fns, live, liveListRev, wl));
-    while (match @wl { Nil -> false, _ -> true }) {
-        match @wl {
-            Cons(cur, rest) -> {
-                wl <- rest;
-                forEach(mapGet(fns, cur), (fd: FunDef) -> coScanProdReachTerm(fd.fnBody, fns, live, liveListRev, wl))
-            },
-            Nil -> (),
-        }
-    };
-    let directRefs: Map String Int = mapNew();
-    let soleCaller: Map String String = mapNew();
-    let escaped: Map String Bool = mapNew();
-    forEach(listRev(@liveListRev), fnm -> {
-        forEach(mapGet(fns, fnm), (fd: FunDef) -> {
-            if (
-                fnm == "main"
-                || strStartsWith(fnm, "__ctor_")
-                || mapContains(cExportSet, fnm)
-                || mapContains(cctx.coSkipFns, fnm)
-                || (match fd.fnFvs { Cons(_, _) -> true, Nil -> false })
-                || termCallsFn(fd.fnBody, fnm)
-            ) mapInsert(escaped, fnm, true);
-            coScanProdUsesInTerm(fnm, false, fd.fnBody, fns, directRefs, soleCaller, escaped)
-        })
-    });
-    forEach(globals, (gv: GlobalValDef) ->
-        coScanProdUsesInTerm("", true, gv.gvInit, fns, directRefs, soleCaller, escaped)
-    );
-    (live, directRefs, soleCaller, escaped)
-}
-
-def coFlattenSingleUseProducts(
-    cctx: CombOptCtx,
-    allNames: List String,
-    globals: List GlobalValDef,
-    cExportSet: Map String Bool
-): Void = {
-    let adtCtorCount = coBuildAdtCtorCounts(cctx.coCtorMap);
-    let eligible: Map String Bool = mapNew();
-    let hasEligible = cell false;
-    forEach(allNames, fnm -> forEach(mapGet(cctx.coFns, fnm), (fd: FunDef) -> {
-        if (
-            !mapContains(cctx.coSkipFns, fnm)
-            && !mapContains(cExportSet, fnm)
-            && fnm != "main"
-            && !strStartsWith(fnm, "__ctor_")
-            && (match fd.fnFvs { Nil -> true, _ -> false })
-            && (
-                strStartsWith(fnm, "__inst_")
-                || coTermDirectlyProducesGenericOrTuple(fd.fnBody)
-                || any(fd.fnParams, (p: VarDecl) -> coTypeIsGenericOrTuple(schemeBody(p.vscm)))
-            )
-        ) {
-            mapInsert(eligible, fnm, true);
-            hasEligible <- true
-        }
-    }));
-    if (@hasEligible) {
-    let runPhase = (deferWrappers: Bool) -> {
-        let (live, directRefs, soleCaller, escaped) = coBuildProdUseInfo(cctx, allNames, globals, cExportSet);
-        forEach(allNames, fnm -> if (mapContains(live, fnm) && !mapContains(cctx.coSkipFns, fnm)) {
-            forEach(mapGet(cctx.coFns, fnm), (fd0: FunDef) -> {
-                let deferFn =
-                    deferWrappers
-                    && !mapContains(escaped, fnm)
-                    && (match mapGet(directRefs, fnm) { Some(1) -> true, _ -> false })
-                    && (match mapGet(soleCaller, fnm) { Some(c) -> c != fnm && mapContains(live, c), None -> false })
-                    && ((strStartsWith(fnm, "__inst_") && coFnIsProductWrapper(adtCtorCount, fd0))
-                        || coFnIsGenericWrapper(fd0));
-                if (!deferFn && coTermCallsAnyIn(fd0.fnBody, eligible)) {
-                    let curFd = cell fd0;
-                    let budget = cell 4096;
-                    let round = cell 0;
-                    while (@round < 32 && @budget > 0) {
-                        let fd = @curFd;
-                        let savedId = @cctx.coIdCnt;
-                        let savedNewNames = @cctx.coNewNamesRev;
-                        let savedSpecCount = @cctx.coSpecCount;
-                        let savedDispatchSpecCount = @cctx.coDispatchSpecCount;
-                        let savedDispatchSubSpecCount = @cctx.coDispatchSubSpecCount;
-                        let savedFnInlines = @cctx.coFnInlines;
-                        let st = cctx.coStats;
-                        let savedClsInlined = @st.hsClsInlined;
-                        let savedClsDevirt = @st.hsClsDevirt;
-                        let savedHofInlined = @st.hsHofInlined;
-                        let savedHofSpec = @st.hsHofSpec;
-                        let savedDispatchSpec = @st.hsDispatchSpec;
-                        let savedLoopExpanded = @st.hsLoopExpanded;
-                        let savedCaptureProp = @st.hsCaptureProp;
-                        let scrutVars: Map String Bool = mapNew();
-                        coCollectScrutVars(fd.fnBody, scrutVars);
-                        let active: Map String Bool = mapNew();
-                        mapInsert(active, fnm, true);
-                        let inlined = cell 0;
-                        let pf = ProdFlattenState {
-                            pfAdtCtorCount: adtCtorCount,
-                            pfDirectRefs: directRefs,
-                            pfSoleCaller: soleCaller,
-                            pfEscaped: escaped,
-                            pfScrutVars: scrutVars,
-                            pfActive: active,
-                            pfSingleUseAllowed: cell true,
-                            pfBudget: budget,
-                            pfInlined: inlined,
-                            pfUndoFns: cell Nil,
-                            pfUndoReserved: cell Nil,
-                            pfUndoFlatCls: cell Nil,
-                            pfUndoSpec: cell Nil,
-                        };
-                        cctx.coProdState <- Some(pf);
-                        let env = coInitialEnvForFn(fd.fnParams, fd.fnFvs);
-                        let newBody = coOptTerm(cctx, fnm, fd.fnBody, env, cExportSet, 0);
-                        cctx.coProdState <- None;
-                        if (@inlined > 0) {
-                            let nextFd = withFunBody(fd, newBody);
-                            coStoreFn(cctx, nextFd);
-                            curFd <- nextFd;
-                            round <- @round + 1
-                        } else {
-                            // Roll back all speculative helper definitions, name reservations,
-                            // specialization caches, counters, and binder IDs atomically.
-                            forEach(@pf.pfUndoFns, ufn -> {
-                                let _ = mapRemove(cctx.coFns, ufn);
-                                forEach(symLookup(cctx.coNames, ufn), id -> { let _ = mapRemove(cctx.coEdges, id); () });
-                                let _ = mapRemove(cctx.coShallowBodyCache, ufn);
-                                let _ = mapRemove(cctx.coShallowParamCache, ufn);
-                                ()
-                            });
-                            forEach(@pf.pfUndoReserved, urn -> { let _ = mapRemove(cctx.coReservedSyms, urn); () });
-                            forEach(@pf.pfUndoFlatCls, ufk -> { let _ = mapRemove(cctx.coFlatClsMap, ufk); () });
-                            forEach(@pf.pfUndoSpec, usk -> { let _ = mapRemove(cctx.coSpecMap, usk); () });
-                            cctx.coNewNamesRev <- savedNewNames;
-                            cctx.coIdCnt <- savedId;
-                            cctx.coSpecCount <- savedSpecCount;
-                            cctx.coDispatchSpecCount <- savedDispatchSpecCount;
-                            cctx.coDispatchSubSpecCount <- savedDispatchSubSpecCount;
-                            cctx.coFnInlines <- savedFnInlines;
-                            st.hsClsInlined <- savedClsInlined;
-                            st.hsClsDevirt <- savedClsDevirt;
-                            st.hsHofInlined <- savedHofInlined;
-                            st.hsHofSpec <- savedHofSpec;
-                            st.hsDispatchSpec <- savedDispatchSpec;
-                            st.hsLoopExpanded <- savedLoopExpanded;
-                            st.hsCaptureProp <- savedCaptureProp;
-                            round <- 32
-                        }
-                    }
-                }
-            })
-        })
-    };
-    runPhase(true);
-    runPhase(false)
-    }
 }
 
 pub def optimizeCoreCombinatorsWithLabels(
@@ -3628,7 +2874,15 @@ pub def optimizeCoreCombinatorsWithLabels(
     // Simplify only successful rewrites, before match-tree compilation.
     if (mapContains(ctorMap, "std.generic.InL")) {
         forEach(fnNames, name -> if (!mapContains(skipOptFns, name)) {
-            forEach(mapGet(fns, name), (fd: FunDef) -> forEach(coFuseReader(cctx, fd.fnBody), body -> {
+            let readerOps = ReaderFusionOps {
+                rfoFns: cctx.coFns,
+                rfoCtorMap: cctx.coCtorMap,
+                rfoSkipFns: cctx.coSkipFns,
+                rfoIdCnt: cctx.coIdCnt,
+                rfoInlineParamsMatch: coInlineParamsMatchArgs,
+                rfoInlineCall: (cfd, cargs, csp, csc) -> coBuildCallArgsInline(cctx, cfd.fnParams, cargs, Nil, csp, csc, cfd.fnBody),
+            };
+            forEach(mapGet(fns, name), (fd: FunDef) -> forEach(fuseSumReader(readerOps, fd.fnBody), body -> {
                 coStoreFn(cctx, withFunBody(fd, body));
                 cctx.coFnInlines <- 0;
                 let env = coInitialEnvForFn(fd.fnParams, fd.fnFvs);
@@ -3640,7 +2894,7 @@ pub def optimizeCoreCombinatorsWithLabels(
     let allNamesPreProd = listAppend(allNames1, listRev(@cctx.coNewNamesRev));
     cctx.coNewNamesRev <- Nil;
     if (!compactMode) {
-        coFlattenSingleUseProducts(cctx, allNamesPreProd, outGlobs, cExportSet)
+        flattenSingleUseProducts(coMakeProdOps(cctx, emptyEnv, cExportSet), allNamesPreProd, outGlobs, cExportSet)
     };
     match getEnv("SIDRA_HOF_STATS") {
         Some("1") -> {
