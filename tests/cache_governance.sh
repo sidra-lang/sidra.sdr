@@ -1236,5 +1236,35 @@ with tempfile.TemporaryDirectory(prefix="sidra_cache_gov_") as tmp_s:
         assert not active_wbin.exists(), "P1-3: auto-GC failed to reclaim dead watch binary after SIGKILL!"
         assert not active_wlock.exists(), "P1-3: auto-GC failed to reclaim dead watch lock after SIGKILL!"
 
+    # (15d) Tier-2 unlink failure must NOT enqueue expired non-temp files into Tier-3 survivors
+    if os.name != "nt" and os.geteuid() != 0:
+        t2_home = tmp / "t2_fail_home"
+        t2_bcache = tmp / "t2_fail_build"
+        t2_nat_exp_dir = t2_bcache / "native" / "aa"
+        t2_nat_fresh_dir = t2_bcache / "native" / "bb"
+        t2_nat_exp_dir.mkdir(parents=True)
+        t2_nat_fresh_dir.mkdir(parents=True)
+        t2_exp_file = t2_nat_exp_dir / "nat_000000000000000000000001.o"
+        t2_fresh_file = t2_nat_fresh_dir / "nat_000000000000000000000002.o"
+        t2_exp_file.write_bytes(b"x" * (2 * 1024 * 1024))
+        old_ts = int(time.time()) - 2 * 86400
+        os.utime(t2_exp_file, (old_ts, old_ts))
+        env_t2 = make_xdg_env(t2_home, extra={"SIDRA_CACHE_DIR": str(t2_bcache), "SIDRA_CACHE_NO_AUTO_GC": "1"})
+        try:
+            t2_nat_exp_dir.chmod(0o555)
+            # Case A: only expired read-only 2 MiB object under 1 MiB cap -> Tier-2 fails, Tier-3 must NOT run
+            r_t2a = run_cmd([str(sidra_bin), "cache", "gc", "--max-age", "1d", "--max-mb", "1"], env=env_t2).stdout
+            assert "tier-3 (watermark/disk):" not in r_t2a, f"T2-fail (Case A): expired unlink-failed file entered Tier-3:\n{r_t2a}"
+            assert t2_exp_file.exists(), "T2-fail (Case A): read-only expired file should remain"
+            # Case B (control): add fresh 2 MiB object -> Tier-3 MUST enqueue & evict only the fresh file
+            t2_nat_fresh_dir.mkdir(parents=True, exist_ok=True)
+            t2_fresh_file.write_bytes(b"y" * (2 * 1024 * 1024))
+            r_t2b = run_cmd([str(sidra_bin), "cache", "gc", "--max-age", "1d", "--max-mb", "1"], env=env_t2).stdout
+            assert "tier-3 (watermark/disk): 1 file(s)" in r_t2b, f"T2-fail (Case B): expected Tier-3 to evict only the fresh file:\n{r_t2b}"
+            assert not t2_fresh_file.exists(), "T2-fail (Case B): fresh file should have been evicted by Tier-3"
+            assert t2_exp_file.exists(), "T2-fail (Case B): read-only expired file should remain"
+        finally:
+            t2_nat_exp_dir.chmod(0o755)
+
 print("PASS [cache_governance]: XDG resolution, 2-hex sharding, Tier-1 generations/installed protection, Tier-2 lazy-touch/TTL/watch-live, Tier-3 byte-cap/auto-GC/tie-break, O_NOFOLLOW symlinks, strict ownership/FIFO/custom-clean, OS RW lock fail-closed/in-flight safety, overflow checks, R1 regressions & concurrency verified")
 PYEOF

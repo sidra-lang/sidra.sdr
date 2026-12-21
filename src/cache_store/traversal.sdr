@@ -1,5 +1,6 @@
 // Path identity, directory handles, file statistics, survivor sorting and write locks (`cache_store.traversal`).
 
+use std.control.forEach
 use std.option.{Some, None}
 use std.result.{Result, Ok, Err}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapRemove}
@@ -100,6 +101,90 @@ pub def withSafeDirChain(startH: Ptr, segs: List String, f: Ptr -> Void): Void =
             },
     }
 
+/// Invoke `f` for every entry name returned by `hostSafeDirListNames(dirH)`.
+pub def forEachDirEntry(dirH: Ptr, f: String -> Void): Void =
+    match hostSafeDirListNames(dirH) {
+        None -> (),
+        Some(entries) -> forEach(entries, f),
+    }
+
+/// Invoke `onEntry(shH, shardName, entryName)` for every entry inside each 2-hex shard
+/// subdirectory of `catH`. `onEntry` returns `true` if the entry stays in the shard.
+/// When `rmdirEmpty` is true and a shard was listed successfully with zero remaining entries,
+/// removes the empty shard via `hostSafeDirRmdir(catH, shardName)`.
+pub def forEachShardedEntry(
+    catH: Ptr,
+    rmdirEmpty: Bool,
+    onEntry: (Ptr, String, String) -> Bool
+): Void =
+    forEachDirEntry(catH, sh ->
+        if (isTwoHexShardName(sh)) {
+            let kept = cell false;
+            let listed = cell false;
+            withSafeDirChild(catH, sh, shH ->
+                match hostSafeDirListNames(shH) {
+                    None -> (),
+                    Some(files) -> {
+                        listed <- true;
+                        forEach(files, nm ->
+                            if (onEntry(shH, sh, nm)) kept <- true
+                        )
+                    },
+                }
+            );
+            if (rmdirEmpty && @listed && !@kept) {
+                let _ = hostSafeDirRmdir(catH, sh);
+                ()
+            }
+        }
+    )
+
+/// Count (when `dryRun`) or unlink a verified regular file via pinned `O_NOFOLLOW` handle.
+/// Returns `true` iff the file was counted or successfully unlinked.
+pub def countOrUnlinkReg(
+    dirH: Ptr,
+    nm: String,
+    sz0: Int,
+    dryRun: Bool,
+    filesOut: Cell Int,
+    bytesOut: Cell Int
+): Bool = {
+    let sz = if (sz0 > 0) sz0 else 0;
+    if (dryRun || hostSafeDirUnlinkReg(dirH, nm)) {
+        filesOut <- @filesOut + 1;
+        bytesOut <- @bytesOut + sz;
+        true
+    } else false
+}
+
+/// Stat `nm` inside `dirH` and, if it is a regular file (`S_ISREG`), count or unlink it.
+pub def unlinkStatFileIfReg(
+    dirH: Ptr,
+    nm: String,
+    dryRun: Bool,
+    filesOut: Cell Int,
+    bytesOut: Cell Int
+): Bool = {
+    let (kind, sz0, _) = hostSafeDirStat(dirH, nm);
+    if (kind == 1) countOrUnlinkReg(dirH, nm, sz0, dryRun, filesOut, bytesOut)
+    else false
+}
+
+/// Count Sidra-allowlisted regular files under a 2-hex sharded category handle.
+pub def countShardedAllowlisted(
+    catH: Ptr,
+    cat: String,
+    filesOut: Cell Int,
+    bytesOut: Cell Int
+): Void =
+    forEachShardedEntry(catH, false, (shH, _, nm) -> {
+        if (isKnownCacheFile(cat, nm)) {
+            let _ = unlinkStatFileIfReg(shH, nm, true, filesOut, bytesOut);
+            ()
+        };
+        true
+    })
+
 /// Iteratively count regular (`S_ISREG`) files and total bytes under `rootDir` using
 /// directory-handle-bound `O_NOFOLLOW` traversal (never follows symlinks at any level).
 pub def dirStatsSafeIter(rootDir: String): (Int, Int) = {
@@ -119,130 +204,55 @@ pub def dirStatsSafeFromHandle(startH: Ptr, filesOut: Cell Int, bytesOut: Cell I
         let idx = @top - 1;
         top <- idx;
         let (curH, owned) = vecGetOr(stack, idx, (startH, false));
-        match hostSafeDirListNames(curH) {
-            None -> (),
-            Some(entries) -> {
-                let rem = cell entries;
-                while (match @rem { Nil -> false, _ -> true }) {
-                    match @rem {
-                        Cons(nm, tl) -> {
-                            rem <- tl;
-                            let (kind, sz0, _) = hostSafeDirStat(curH, nm);
-                            if (kind == 2) {
-                                match hostSafeDirOpenChild(curH, nm) {
-                                    Some(ch) -> {
-                                        if (@top < vecLen(stack)) {
-                                            vecSet(stack, @top, (ch, true));
-                                            top <- @top + 1
-                                        } else {
-                                            vecPush(stack, (ch, true));
-                                            top <- @top + 1
-                                        }
-                                    },
-                                    None -> (),
-                                }
-                            } else if (kind == 1) {
-                                filesOut <- @filesOut + 1;
-                                if (sz0 > 0) bytesOut <- @bytesOut + sz0
-                            }
-                        },
-                        Nil -> (),
-                    }
+        forEachDirEntry(curH, nm -> {
+            let (kind, sz0, _) = hostSafeDirStat(curH, nm);
+            if (kind == 2) {
+                match hostSafeDirOpenChild(curH, nm) {
+                    Some(ch) -> {
+                        if (@top < vecLen(stack)) {
+                            vecSet(stack, @top, (ch, true));
+                            top <- @top + 1
+                        } else {
+                            vecPush(stack, (ch, true));
+                            top <- @top + 1
+                        }
+                    },
+                    None -> (),
                 }
-            },
-        };
+            } else if (kind == 1) {
+                filesOut <- @filesOut + 1;
+                if (sz0 > 0) bytesOut <- @bytesOut + sz0
+            }
+        });
         if (owned) hostSafeDirClose(curH)
     }
 }
 
 /// Count only Sidra-allowlisted regular files under a generation handle (used for accurate status/GC stats).
 pub def countGenAllowlistedFiles(genH: Ptr, filesOut: Cell Int, bytesOut: Cell Int): Void = {
-    let countSharded = (cat: String, catH: Ptr) ->
-        match hostSafeDirListNames(catH) {
-            None -> (),
-            Some(shards) -> {
-                let sCur = cell shards;
-                while (match @sCur { Nil -> false, _ -> true }) {
-                    match @sCur {
-                        Cons(sh, stl) -> {
-                            sCur <- stl;
-                            if (isTwoHexShardName(sh)) {
-                                withSafeDirChild(catH, sh, shH ->
-                                    match hostSafeDirListNames(shH) {
-                                        None -> (),
-                                        Some(entries) -> {
-                                            let eCur = cell entries;
-                                            while (match @eCur { Nil -> false, _ -> true }) {
-                                                match @eCur {
-                                                    Cons(nm, etl) -> {
-                                                        eCur <- etl;
-                                                        if (isKnownCacheFile(cat, nm)) {
-                                                            let (kind, sz0, _) = hostSafeDirStat(shH, nm);
-                                                            if (kind == 1) {
-                                                                filesOut <- @filesOut + 1;
-                                                                if (sz0 > 0) bytesOut <- @bytesOut + sz0
-                                                            }
-                                                        }
-                                                    },
-                                                    Nil -> (),
-                                                }
-                                            }
-                                        },
-                                    }
-                                )
-                            }
-                        },
-                        Nil -> (),
-                    }
-                }
-            },
-        };
-    withSafeDirChild(genH, "cgu", cguH -> countSharded("cgu", cguH));
-    withSafeDirChild(genH, "proj", projH -> {
-        withSafeDirChild(projH, "deps", h -> countSharded("deps", h));
-        withSafeDirChild(projH, "sdrbuild", h -> countSharded("sdrbuild", h));
-        withSafeDirChild(projH, "sdri", h -> countSharded("sdri", h));
-        withSafeDirChild(projH, "sdrmeta", h -> countSharded("sdrmeta", h))
-    });
-    let (mk, msz, _) = hostSafeDirStat(genH, ".meta");
-    if (mk == 1) {
-        filesOut <- @filesOut + 1;
-        if (msz > 0) bytesOut <- @bytesOut + msz
-    };
-    let (hk, hsz, _) = hostSafeDirStat(genH, ".heartbeat");
-    if (hk == 1) {
-        filesOut <- @filesOut + 1;
-        if (hsz > 0) bytesOut <- @bytesOut + hsz
-    }
+    withSafeDirChild(genH, "cgu", cguH -> countShardedAllowlisted(cguH, "cgu", filesOut, bytesOut));
+    withSafeDirChild(genH, "proj", projH ->
+        forEach(["deps", "sdrbuild", "sdri", "sdrmeta"], cat ->
+            withSafeDirChild(projH, cat, h -> countShardedAllowlisted(h, cat, filesOut, bytesOut))
+        )
+    );
+    let _ = unlinkStatFileIfReg(genH, ".meta", true, filesOut, bytesOut);
+    let _ = unlinkStatFileIfReg(genH, ".heartbeat", true, filesOut, bytesOut);
+    ()
 }
 
 pub def removeRegularTreeNoFollow(dirH: Ptr, filesOut: Cell Int, bytesOut: Cell Int): Void =
-    match hostSafeDirListNames(dirH) {
-        None -> (),
-        Some(entries) -> {
-            let cur = cell entries;
-            while (match @cur { Nil -> false, _ -> true }) {
-                match @cur {
-                    Cons(nm, tl) -> {
-                        cur <- tl;
-                        let (kind, sz0, _) = hostSafeDirStat(dirH, nm);
-                        if (kind == 1) {
-                            let sz = if (sz0 > 0) sz0 else 0;
-                            if (hostSafeDirUnlinkReg(dirH, nm)) {
-                                filesOut <- @filesOut + 1;
-                                bytesOut <- @bytesOut + sz
-                            }
-                        } else if (kind == 2) {
-                            withSafeDirChild(dirH, nm, ch -> removeRegularTreeNoFollow(ch, filesOut, bytesOut));
-                            let _ = hostSafeDirRmdir(dirH, nm);
-                            ()
-                        }
-                    },
-                    Nil -> (),
-                }
-            }
-        },
-    }
+    forEachDirEntry(dirH, nm -> {
+        let (kind, sz0, _) = hostSafeDirStat(dirH, nm);
+        if (kind == 1) {
+            let _ = countOrUnlinkReg(dirH, nm, sz0, false, filesOut, bytesOut);
+            ()
+        } else if (kind == 2) {
+            withSafeDirChild(dirH, nm, ch -> removeRegularTreeNoFollow(ch, filesOut, bytesOut));
+            let _ = hostSafeDirRmdir(dirH, nm);
+            ()
+        }
+    })
 
 // ============================================================================
 // Survivor Tracking & Stack-Safe Bottom-Up Merge Sort
