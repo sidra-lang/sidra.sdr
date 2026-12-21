@@ -1,0 +1,618 @@
+// Unified Intra-Procedural & Verified-Contract Fact Propagation Engine (`core.facts`)
+//
+// Combines zero-Z3 relational bounds-check elimination (BCE) and bit-width-aware
+// scalar integer refinement (`Int`/`Int64` and `Int32`) into a single `FactFnState`,
+// single persistent `FactEnv`, single `FactCell` map, single write log, and unified
+// branch/loop/match lifecycle hooks for Native LLVM codegen.
+
+use std.control.{forEach, any}
+use std.option.{Option, Some, None}
+use std.list.{listRev, listMap}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys}
+use std.str.intToStr
+use ast.{
+    Type, TyCon, TyArr, schemeBody, patBoundNames, eachChild,
+    Lit, LitInt, LitInt32, LitPendingInt, LitBool, LitStr,
+    OpSub, VarDecl, Pattern, PatLit, PatWild, PatVar
+}
+use core.{
+    TaggedTerm, CoreProgram, FunDef, ExternDef,
+    TmLit, TmVar, TmBlock, TmApplyDir, TmBin,
+    isShadowedBuiltin
+}
+use core.walk.{
+    CoreEnsClause, termHasOldCall, extractFnContractSpec, extractWhileContractHeader
+}
+
+pub use core.facts.env.{
+    BceIntMap, BceINil, BceILeaf, BceIFork, bceIntMapGet, bceIntMapSet,
+    BceStrMap, bceStrMapEmpty, bceStrMapGet, bceStrMapSet,
+    BceWriteSummary, BceWritesList, BceWritesAll,
+    BceDirtyCells, BceDirtyNone, BceDirtySome, BceDirtyAll,
+    bceMakeDirtyCells, factMergeDirtyCells,
+    RefWidth, RefW64, RefW32, refMinBound, refMaxBound, refWidthOfType,
+    RefFact, VerifiedRetSummary,
+    refFactIsConst,
+    FactCell, FactEnv, FactFnState,
+    factClearWrittenFromCells, factGetEligibleSummary
+}
+pub use core.facts.scalar.{
+    factEvalBoolConst, factQueryFactAfterEval, factCheckDivFacts,
+    factCheckSimdDivOrRemSafety, factQueryCellFact,
+    factLitMatchesConstInt, factLitIsImpossibleFromFact,
+    factNarrowMatchExcludedIntLits
+}
+pub use core.facts.rel.{factIsSafeContainerIndex}
+pub use core.facts.loops.{factEnterWhile}
+
+use core.facts.env.{
+    i64Min, defaultWhileBudget, defaultCondBudget, defaultPurityBudget, defaultWriteReplayBudget,
+    singleWriteSliceCap, perGuardStepCap,
+    bceTakeCap, bceDirtyContains, consCap,
+    refWidthEqual, emptyRefFact, minFact, maxFact, nonNegI64Fact, refFactIsEmpty,
+    minOptMax, refNormalizeFact, refMeetFact, refJoinFact, refConstFact,
+    emptyFactEnv, emptyFactCell, allocFactId,
+    isCellNew, isCellGet, isLenBuiltin, isArrayAllocBuiltin,
+    intLitVal, splitAddLit, analyzeSafeCells,
+    getMin64, getMax64, idIsNonNeg, getVarFact,
+    addVarId, setIdFact, replaceIdFact, addMin64, addMax64,
+    addLt, addLe, addEq, addLenOf, addSub, addLtOff,
+    setBoolPred, setBoolConst, setSplatFact, ensureLenIdForVar,
+    replaceCellState, clearCell, cellAddLtOff
+}
+use core.facts.scalar.{evalFactRec, applyFactToTermTarget}
+use core.facts.rel.{
+    getValInfo, infoIsNonNeg, applyStoredPred, narrowByCondPair, extractPred
+}
+use core.facts.loops.exitWhileWithWrites
+
+// ============================================================================
+// Function Lifecycle & Snapshot/Restore API
+// ============================================================================
+
+def initFnStateCore(
+    params: List VarDecl,
+    fvs: List VarDecl,
+    fns: Map String FunDef,
+    externs: Map String ExternDef,
+    safeCells: Map String RefWidth,
+    verifiedSafe: Bool,
+    verifiedSafeFns: Map String Bool,
+    verifiedSummaries: Map String VerifiedRetSummary
+): FactFnState = {
+    let st = FactFnState {
+        ffNextId: cell 1,
+        ffSafeCells: safeCells,
+        ffFns: fns,
+        ffExterns: externs,
+        ffVerifiedSafe: verifiedSafe,
+        ffVerifiedSafeFns: verifiedSafeFns,
+        ffVerifiedSummaries: verifiedSummaries,
+        ffEnv: cell emptyFactEnv(),
+        ffCells: cell bceStrMapEmpty(),
+        ffWriteLog: cell Nil,
+        ffWriteLen: cell 0,
+        ffDiverged: cell false,
+        ffWhileBudget: cell defaultWhileBudget(),
+        ffCondBudget: cell defaultCondBudget(),
+        ffPurityBudget: cell defaultPurityBudget(),
+        ffWriteReplayBudget: cell defaultWriteReplayBudget(),
+        ffWhileCondDirty: cell BceDirtyNone,
+    };
+    let env = cell emptyFactEnv();
+    forEach(fvs, (vd: VarDecl) -> env <- addVarId(@env, vd.vname, allocFactId(st)));
+    forEach(params, (vd: VarDecl) -> env <- addVarId(@env, vd.vname, allocFactId(st)));
+    st.ffEnv <- @env;
+    st
+}
+
+pub def factInitFnState(
+    fnBody: TaggedTerm,
+    params: List VarDecl,
+    fvs: List VarDecl,
+    fns: Map String FunDef,
+    externs: Map String ExternDef,
+    verifiedSafe: Bool,
+    verifiedSafeFns: Map String Bool,
+    verifiedSummaries: Map String VerifiedRetSummary
+): FactFnState =
+    initFnStateCore(
+        params, fvs, fns, externs,
+        analyzeSafeCells(fnBody, params, fvs, fns, externs),
+        verifiedSafe, verifiedSafeFns, verifiedSummaries
+    )
+
+pub def factSnapshotEnv(st: FactFnState): FactEnv = @st.ffEnv
+pub def factRestoreEnv(st: FactFnState, env: FactEnv): Void = st.ffEnv <- env
+pub def factSnapshotCells(st: FactFnState): BceStrMap FactCell = @st.ffCells
+pub def factRestoreCells(st: FactFnState, cells: BceStrMap FactCell): Void = st.ffCells <- cells
+
+pub def factMarkWrites(st: FactFnState): Int = @st.ffWriteLen
+
+pub def factWritesSince(st: FactFnState, markLen: Int): BceWriteSummary = {
+    let delta = @st.ffWriteLen - markLen;
+    if (delta <= 0) BceWritesList(Nil)
+    else if (delta > singleWriteSliceCap() || @st.ffWriteReplayBudget < delta) BceWritesAll
+    else {
+        st.ffWriteReplayBudget <- @st.ffWriteReplayBudget - delta;
+        BceWritesList(bceTakeCap(@st.ffWriteLog, delta))
+    }
+}
+
+pub def factMarkDiverged(st: FactFnState): Void = { st.ffDiverged <- true }
+pub def factGetDiverged(st: FactFnState): Bool = @st.ffDiverged
+pub def factSetDiverged(st: FactFnState, div: Bool): Void = { st.ffDiverged <- div }
+
+pub def factMarkWritesOpt(stOpt: Option FactFnState): Int = match stOpt {
+    Some(st) -> factMarkWrites(st),
+    None -> 0,
+}
+
+pub def factWritesSinceOpt(stOpt: Option FactFnState, markLen: Int): BceWriteSummary = match stOpt {
+    Some(st) -> factWritesSince(st, markLen),
+    None -> BceWritesList(Nil),
+}
+
+pub data FactBranchSnap {
+    fbsState: FactFnState,
+    fbsEnv: FactEnv,
+    fbsCells: BceStrMap FactCell,
+    fbsLogStart: Int,
+    fbsEntryDiv: Bool,
+}
+
+pub def factSnapshotBranchOpt(stOpt: Option FactFnState): Option FactBranchSnap = match stOpt {
+    Some(st) -> Some(FactBranchSnap {
+        fbsState: st,
+        fbsEnv: factSnapshotEnv(st),
+        fbsCells: factSnapshotCells(st),
+        fbsLogStart: factMarkWrites(st),
+        fbsEntryDiv: factGetDiverged(st),
+    }),
+    None -> None,
+}
+
+pub def factRestoreBranchArm(snapOpt: Option FactBranchSnap): Option FactFnState = match snapOpt {
+    Some(sn) -> {
+        let st = sn.fbsState;
+        factRestoreEnv(st, sn.fbsEnv);
+        factRestoreCells(st, sn.fbsCells);
+        factSetDiverged(st, false);
+        Some(st)
+    },
+    None -> None,
+}
+
+pub def factFinishBranchOpt(snapOpt: Option FactBranchSnap, extraDiv: Bool): Void = match snapOpt {
+    Some(sn) -> {
+        let st = sn.fbsState;
+        factRestoreEnv(st, sn.fbsEnv);
+        factRestoreCells(st, factClearWrittenFromCells(sn.fbsCells, factWritesSince(st, sn.fbsLogStart)));
+        factSetDiverged(st, sn.fbsEntryDiv || extraDiv)
+    },
+    None -> (),
+}
+
+pub def factSetWhileCondDirty(st: FactFnState, dirty: BceWriteSummary): Void =
+    st.ffWhileCondDirty <- bceMakeDirtyCells(dirty)
+
+pub def factClearWhileCondDirty(st: FactFnState): Void =
+    st.ffWhileCondDirty <- BceDirtyNone
+
+pub def factExitWhile(
+    st: FactFnState,
+    savedEnv: FactEnv,
+    savedCells: BceStrMap FactCell,
+    logBeforeWhile: Int
+): Void =
+    exitWhileWithWrites(st, savedEnv, savedCells, factWritesSince(st, logBeforeWhile))
+
+pub def factExtractLeadingWhileInvariants(st: FactFnState, body: TaggedTerm): List TaggedTerm = {
+    let _ = st;
+    listMap(extractWhileContractHeader(body).wchInvs, ((_, e)) -> e)
+}
+
+pub def factBindFresh(st: FactFnState, varName: String): Void =
+    st.ffEnv <- addVarId(@st.ffEnv, varName, allocFactId(st))
+
+pub def factBindPatVars(st: FactFnState, pat: Pattern): Void =
+    forEach(patBoundNames(pat, Nil), nm -> factBindFresh(st, nm))
+
+// ============================================================================
+// Unified `let`, Cell Mutation, Cond Guard, Branch Join, & Match Narrowing
+// ============================================================================
+
+def collectRelTargets(pairs: List (Int, Int), idOpt: Option Int, init: List Int): List Int = match idOpt {
+    Some(id) -> {
+        let acc = cell init;
+        forEach(pairs, p -> {
+            let (x, y) = p;
+            if (x == id && !any(@acc, z -> z == y)) acc <- consCap(y, @acc)
+        });
+        @acc
+    },
+    None -> init,
+}
+
+def cellStateFromInitTerm(
+    st: FactFnState,
+    env: FactEnv,
+    cells: BceStrMap FactCell,
+    dirty: BceDirtyCells,
+    initTm: TaggedTerm,
+    w: RefWidth
+): (FactEnv, FactCell) = {
+    let scalar0 = evalFactRec(st, env, cells, dirty, initTm, w, 0);
+    if (!refWidthEqual(w, RefW64)) (env, FactCell { ..emptyFactCell(w), fcScalar: scalar0 })
+    else {
+        let (env1, vi) = getValInfo(st, env, cells, dirty, initTm);
+        let scalar1 = refMeetFact(scalar0, RefFact {
+            ..emptyRefFact(RefW64),
+            rfMin: if (infoIsNonNeg(env1, vi)) minOptMax(vi.viMin, Some(0)) else vi.viMin,
+            rfMax: vi.viMax,
+        });
+        let fc0 = FactCell {
+            fcScalar: scalar1,
+            fcLt: collectRelTargets(env1.feLt, vi.viId, vi.viLt),
+            fcLe: collectRelTargets(env1.feLe, vi.viId, vi.viLe),
+            fcLtOff: vi.viLtOff,
+        };
+        match splitAddLit(initTm) {
+            Some((baseTm, off)) if (off < 0 && off > i64Min()) -> {
+                let k = 0 - off;
+                let (env2, bvi) = getValInfo(st, env1, cells, dirty, baseTm);
+                if (infoIsNonNeg(env2, bvi)) {
+                    let fcRef = cell fc0;
+                    forEach(bvi.viId, bid -> fcRef <- cellAddLtOff(@fcRef, bid, k - 1));
+                    forEach(bvi.viMax, mx -> if (mx >= i64Min() + k) {
+                        let c = @fcRef;
+                        fcRef <- FactCell { ..c, fcScalar: refMeetFact(c.fcScalar, maxFact(RefW64, mx - k)) }
+                    });
+                    (env2, @fcRef)
+                } else (env2, fc0)
+            },
+            _ -> (env1, fc0),
+        }
+    }
+}
+
+def bindLetWithDirty(st: FactFnState, varName: String, varTy: Type, val: TaggedTerm, dirty: BceDirtyCells): Void = {
+    let env0 = @st.ffEnv;
+    let cells0 = @st.ffCells;
+    match val.tnode {
+        TmApplyDir(vd, Cons(initTm, Nil)) if (isCellNew(vd.vname, st.ffFns, st.ffExterns) && mapContains(st.ffSafeCells, varName)) -> {
+            match mapGet(st.ffSafeCells, varName) {
+                Some(w) -> {
+                    let (env1, fc) = cellStateFromInitTerm(st, env0, cells0, dirty, initTm, w);
+                    st.ffEnv <- addVarId(env1, varName, allocFactId(st));
+                    st.ffCells <- replaceCellState(cells0, varName, fc)
+                },
+                None -> st.ffEnv <- addVarId(env0, varName, allocFactId(st)),
+            }
+        },
+        TmVar(src) -> match bceStrMapGet(env0.feVarIds, src) {
+            Some(srcId) -> st.ffEnv <- addVarId(env0, varName, srcId),
+            None -> st.ffEnv <- addVarId(env0, varName, allocFactId(st)),
+        },
+        TmLit(LitStr(s)) -> {
+            let arrId = allocFactId(st);
+            let lenId = allocFactId(st);
+            let e1 = addLenOf(addVarId(env0, varName, arrId), arrId, lenId);
+            st.ffEnv <- replaceIdFact(e1, lenId, refConstFact(RefW64, strLen(s)))
+        },
+        TmApplyDir(vd, Cons(arg0, Nil)) if (isLenBuiltin(vd.vname, st.ffFns, st.ffExterns)) ->
+            match arg0.tnode {
+                TmVar(arr) -> {
+                    let (env1, lenIdOpt) = ensureLenIdForVar(st, env0, arr);
+                    match lenIdOpt {
+                        Some(lenId) -> st.ffEnv <- addVarId(env1, varName, lenId),
+                        None -> {
+                            let id = allocFactId(st);
+                            st.ffEnv <- setIdFact(addVarId(env1, varName, id), id, nonNegI64Fact())
+                        },
+                    }
+                },
+                _ -> {
+                    let id = allocFactId(st);
+                    st.ffEnv <- setIdFact(addVarId(env0, varName, id), id, nonNegI64Fact())
+                },
+            },
+        TmApplyDir(vd, Cons(lenArg, _)) if (isArrayAllocBuiltin(vd.vname, st.ffFns, st.ffExterns)) -> {
+            let arrId = allocFactId(st);
+            let e1 = addVarId(env0, varName, arrId);
+            match intLitVal(lenArg) {
+                Some(c) if (c >= 0) -> {
+                    let lenId = allocFactId(st);
+                    st.ffEnv <- replaceIdFact(addLenOf(e1, arrId, lenId), lenId, refConstFact(RefW64, c))
+                },
+                _ -> match lenArg.tnode {
+                    TmVar(lenVar) -> match bceStrMapGet(env0.feVarIds, lenVar) {
+                        Some(lenId) -> st.ffEnv <- addLenOf(e1, arrId, lenId),
+                        None -> st.ffEnv <- e1,
+                    },
+                    _ -> st.ffEnv <- e1,
+                },
+            }
+        },
+        TmApplyDir(vd, Cons(a0, Nil)) if (isCellGet(vd.vname, st.ffFns, st.ffExterns)) -> {
+            let id = allocFactId(st);
+            let eRef = cell addVarId(env0, varName, id);
+            match a0.tnode {
+                TmVar(c) if (mapContains(st.ffSafeCells, c) && !bceDirtyContains(dirty, c)) ->
+                    forEach(bceStrMapGet(cells0, c), (fc: FactCell) -> {
+                        if (!refFactIsEmpty(fc.fcScalar)) eRef <- setIdFact(@eRef, id, fc.fcScalar);
+                        if (refWidthEqual(fc.fcScalar.rfWidth, RefW64)) {
+                            forEach(fc.fcLt, lid -> eRef <- addLt(@eRef, id, lid));
+                            forEach(fc.fcLe, lid -> eRef <- addLe(@eRef, id, lid));
+                            forEach(fc.fcLtOff, t -> { let (lid, k) = t; eRef <- addLtOff(@eRef, id, lid, k) })
+                        }
+                    }),
+                _ -> (),
+            };
+            st.ffEnv <- @eRef
+        },
+        TmApplyDir(svd, Cons(sArg, Nil)) if (svd.vname == "__simdSplat" && !isShadowedBuiltin("__simdSplat", st.ffFns, st.ffExterns)) -> {
+            let id = allocFactId(st);
+            let env1 = addVarId(env0, varName, id);
+            st.ffEnv <- match refWidthOfType(schemeBody(sArg.tscm)) {
+                Some(sw) -> {
+                    let sf = evalFactRec(st, env0, cells0, dirty, sArg, sw, 0);
+                    if (!refFactIsEmpty(sf)) setSplatFact(env1, id, sf) else env1
+                },
+                None -> env1,
+            }
+        },
+        _ -> {
+            let id = allocFactId(st);
+            match refWidthOfType(varTy) {
+                Some(w) -> {
+                    let scalarF = evalFactRec(st, env0, cells0, dirty, val, w, 0);
+                    let (envRhs, subInfoOpt) =
+                        if (refWidthEqual(w, RefW64)) {
+                            match val.tnode {
+                                TmBin(OpSub, l, r) -> match intLitVal(r) {
+                                    Some(k) if (k >= 0) -> {
+                                        let (env2, lvi) = getValInfo(st, env0, cells0, dirty, l);
+                                        (env2, Some((lvi.viId, k)))
+                                    },
+                                    _ -> (env0, None),
+                                },
+                                _ -> (env0, None),
+                            }
+                        } else (env0, None);
+                    let env1 = addVarId(envRhs, varName, id);
+                    let eRef = cell (if (!refFactIsEmpty(scalarF)) replaceIdFact(env1, id, scalarF) else env1);
+                    forEach(subInfoOpt, ((xIdOpt, k)) -> match xIdOpt {
+                        Some(xId) if (idIsNonNeg(envRhs, xId)) -> {
+                            eRef <- addSub(@eRef, id, xId, k);
+                            eRef <- if (k > 0) addLt(@eRef, id, xId) else addEq(@eRef, id, xId);
+                            eRef <- match getMin64(envRhs, xId) {
+                                Some(mn) if (mn >= k) -> addMin64(@eRef, id, mn - k),
+                                _ -> addMin64(@eRef, id, 0 - k),
+                            };
+                            forEach(getMax64(envRhs, xId), mx ->
+                                if (mx >= i64Min() + k) eRef <- addMax64(@eRef, id, mx - k)
+                            )
+                        },
+                        _ -> (),
+                    });
+                    st.ffEnv <- @eRef
+                },
+                None -> match varTy {
+                    TyCon("Bool") -> {
+                        let constOpt = match dirty {
+                            BceDirtyNone -> factEvalBoolConst(Some(st), val),
+                            _ -> None,
+                        };
+                        let (envAfterPred, predOpt) = match extractPred(st, env0, val, cell perGuardStepCap()) {
+                            Some((env3, pred)) -> (env3, Some(pred)),
+                            None -> (env0, None),
+                        };
+                        let env1 = addVarId(envAfterPred, varName, id);
+                        let env2 = match constOpt { Some(b) -> setBoolConst(env1, id, b), None -> env1 };
+                        st.ffEnv <- match predOpt {
+                            Some(pred) -> setBoolPred(env2, id, pred),
+                            None -> env2,
+                        }
+                    },
+                    _ -> st.ffEnv <- addVarId(env0, varName, id),
+                },
+            }
+        },
+    }
+}
+
+pub def factBindLet(st: FactFnState, varName: String, varTy: Type, val: TaggedTerm, dirtyInVal: BceWriteSummary): Void =
+    bindLetWithDirty(st, varName, varTy, val, bceMakeDirtyCells(dirtyInVal))
+
+pub def factOnCellSet(st: FactFnState, cellName: String, newValTm: TaggedTerm, dirtyInVal: BceWriteSummary): Void =
+    if (mapContains(st.ffSafeCells, cellName)) {
+        let updated = match (refWidthOfType(schemeBody(newValTm.tscm)), dirtyInVal) {
+            (Some(w), BceWritesList(Nil)) -> {
+                let f = evalFactRec(st, @st.ffEnv, @st.ffCells, BceDirtyNone, newValTm, w, 0);
+                if (!refFactIsEmpty(f)) Some(f) else None
+            },
+            _ -> None,
+        };
+        st.ffCells <- match updated {
+            Some(f) -> replaceCellState(@st.ffCells, cellName, FactCell { ..emptyFactCell(f.rfWidth), fcScalar: f }),
+            None -> clearCell(@st.ffCells, cellName),
+        };
+        st.ffWriteLog <- Cons(cellName, @st.ffWriteLog);
+        st.ffWriteLen <- @st.ffWriteLen + 1
+    }
+
+pub def factApplyCondGuard(st: FactFnState, cond: TaggedTerm, truth: Bool, dirtyWrites: BceWriteSummary): Void = {
+    let (e1, c1) = narrowByCondPair(st, @st.ffEnv, @st.ffCells, bceMakeDirtyCells(dirtyWrites), cond, truth, cell perGuardStepCap());
+    st.ffEnv <- e1;
+    st.ffCells <- c1
+}
+
+pub def factApplyAssumeTerm(st: FactFnState, cond: TaggedTerm, isLoopInvariant: Bool): Void = {
+    let dirty = if (isLoopInvariant) @st.ffWhileCondDirty else BceDirtyNone;
+    let (e1, c1) = narrowByCondPair(st, @st.ffEnv, @st.ffCells, dirty, cond, true, cell perGuardStepCap());
+    st.ffEnv <- e1;
+    st.ffCells <- c1
+}
+
+pub def factJoinCellsAfterIf(
+    st: FactFnState,
+    baseCells: BceStrMap FactCell,
+    thenCells: BceStrMap FactCell,
+    elseCells: BceStrMap FactCell,
+    thenDiv: Bool,
+    elseDiv: Bool,
+    writesThen: BceWriteSummary,
+    writesElse: BceWriteSummary
+): Void =
+    if (thenDiv && !elseDiv) st.ffCells <- elseCells
+    else if (elseDiv && !thenDiv) st.ffCells <- thenCells
+    else match (writesThen, writesElse) {
+        (BceWritesAll, _) -> st.ffCells <- bceStrMapEmpty(),
+        (_, BceWritesAll) -> st.ffCells <- bceStrMapEmpty(),
+        (BceWritesList(wt), BceWritesList(we)) -> {
+            let joined = cell baseCells;
+            let seen: Map String Bool = mapNew();
+            let joinOne = (c: String) -> if (!mapContains(seen, c)) {
+                mapInsert(seen, c, true);
+                match (bceStrMapGet(thenCells, c), bceStrMapGet(elseCells, c)) {
+                    (Some(ft), Some(fe)) if (!refFactIsEmpty(ft.fcScalar) && !refFactIsEmpty(fe.fcScalar)) -> {
+                        let jf = refJoinFact(ft.fcScalar, fe.fcScalar);
+                        joined <- if (refFactIsEmpty(jf)) clearCell(@joined, c)
+                                  else replaceCellState(@joined, c, FactCell { ..emptyFactCell(jf.rfWidth), fcScalar: jf })
+                    },
+                    _ -> joined <- clearCell(@joined, c),
+                }
+            };
+            forEach(wt, joinOne);
+            forEach(we, joinOne);
+            st.ffCells <- @joined
+        },
+    }
+
+def narrowMatchLit(st: FactFnState, scrutTm: TaggedTerm, lit: Lit, dirty: BceDirtyCells): Void = {
+    let applyConst = (w: RefWidth, k: Int64) -> {
+        let envRef = cell (@st.ffEnv);
+        let cellsRef = cell (@st.ffCells);
+        applyFactToTermTarget(envRef, cellsRef, st, dirty, scrutTm, refConstFact(w, k));
+        st.ffEnv <- @envRef;
+        st.ffCells <- @cellsRef
+    };
+    match (refWidthOfType(schemeBody(scrutTm.tscm)), lit) {
+        (Some(RefW64), LitInt(k)) -> applyConst(RefW64, k),
+        (Some(RefW64), LitPendingInt(_, k, _)) -> applyConst(RefW64, k),
+        (Some(RefW32), LitInt32(k)) -> applyConst(RefW32, k),
+        _ -> match (schemeBody(scrutTm.tscm), lit, dirty) {
+            (TyCon("Bool"), LitBool(b), BceDirtyNone) -> match scrutTm.tnode {
+                TmVar(vn) -> match bceStrMapGet((@st.ffEnv).feVarIds, vn) {
+                    Some(bid) -> {
+                        let env1 = setBoolConst(@st.ffEnv, bid, b);
+                        st.ffEnv <- match bceIntMapGet(env1.feBoolPreds, bid) {
+                            Some(pred) -> applyStoredPred(st, env1, pred, b, cell perGuardStepCap()),
+                            None -> env1,
+                        }
+                    },
+                    None -> (),
+                },
+                _ -> (),
+            },
+            _ -> (),
+        },
+    }
+}
+
+pub def factBindMatchArmVar(
+    st: FactFnState,
+    scrutTm: TaggedTerm,
+    pat: Pattern,
+    dirty: BceDirtyCells
+): Void = match pat {
+    PatVar(vn, _) -> bindLetWithDirty(st, vn, schemeBody(scrutTm.tscm), scrutTm, dirty),
+    PatLit(lit) -> narrowMatchLit(st, scrutTm, lit, dirty),
+    PatWild -> (),
+    _ -> factBindPatVars(st, pat),
+}
+
+// ============================================================================
+// Interprocedural `--verified-opt` `ensures` Summary Extraction
+// ============================================================================
+
+def termHasRequires(tm: TaggedTerm): Bool = match tm.tnode {
+    TmApplyDir(vd, _) -> vd.vname == "__sdr_requires",
+    _ -> {
+        let found = cell false;
+        eachChild(tm, c -> if (!@found && termHasRequires(c)) found <- true);
+        @found
+    },
+}
+
+def extractFnContractClauses(body: TaggedTerm): (List TaggedTerm, List (String, TaggedTerm)) = {
+    let sp = extractFnContractSpec(body);
+    let reqs = listMap(sp.fcsReqs, ((_, e)) -> e);
+    let ensRev: Cell (List (String, TaggedTerm)) = cell Nil;
+    match sp.fcsEnsAfter {
+        Some((_, afterT)) -> match afterT.tnode {
+            TmBlock(_) -> forEach(sp.fcsEnsClauses, (cl: CoreEnsClause) ->
+                if (!termHasOldCall(cl.cecExpr)) {
+                    let bnm = match cl.cecBind { Some(bvd) -> bvd.vname, None -> "__sdr_res" };
+                    ensRev <- Cons((bnm, cl.cecExpr), @ensRev)
+                }
+            ),
+            _ -> (),
+        },
+        None -> (),
+    };
+    (reqs, listRev(@ensRev))
+}
+
+pub def collectVerifiedRetSummaries(prog: CoreProgram, safeFns: Map String Bool): Map String VerifiedRetSummary = {
+    let out: Map String VerifiedRetSummary = mapNew();
+    forEach(prog.coreFnNames, fnm -> if (mapContains(safeFns, fnm)) {
+        forEach(mapGet(prog.coreFns, fnm), (fd: FunDef) -> {
+            let retWOpt = match schemeBody(fd.fnScm) { TyArr(_, _, _, r) -> refWidthOfType(r), _ -> None };
+            forEach(retWOpt, retW -> {
+                let (reqs, ensList) = extractFnContractClauses(fd.fnBody);
+                let hasReqs = match reqs { Cons(_, _) -> true, Nil -> termHasRequires(fd.fnBody) };
+                match ensList {
+                    Nil -> (),
+                    _ -> {
+                        let st = initFnStateCore(
+                            fd.fnParams, fd.fnFvs, prog.coreFns, prog.coreExterns,
+                            mapNew(), true, safeFns, mapNew()
+                        );
+                        forEach(reqs, reqCond -> factApplyCondGuard(st, reqCond, true, BceWritesList(Nil)));
+                        let baseEnv = @st.ffEnv;
+                        let combined = cell (emptyRefFact(retW));
+                        forEach(ensList, ((bindName, ec)) -> {
+                            factRestoreEnv(st, baseEnv);
+                            factBindFresh(st, bindName);
+                            factApplyCondGuard(st, ec, true, BceWritesList(Nil));
+                            let rf = getVarFact(@st.ffEnv, bindName, retW);
+                            if (!refFactIsEmpty(rf)) combined <- refMeetFact(@combined, rf)
+                        });
+                        if (!refFactIsEmpty(@combined)) {
+                            mapInsert(out, fnm, VerifiedRetSummary { vrsHasRequires: hasReqs, vrsFact: @combined })
+                        }
+                    },
+                }
+            })
+        })
+    });
+    out
+}
+
+pub def verifiedRetSummaryFingerprint(m: Map String VerifiedRetSummary): List String = {
+    let rev: Cell (List String) = cell Nil;
+    forEach(mapKeys(m), k -> forEach(mapGet(m, k), (vrs: VerifiedRetSummary) -> {
+        let f = vrs.vrsFact;
+        let wTag = match f.rfWidth { RefW64 -> "64", RefW32 -> "32" };
+        let mnTag = match f.rfMin { Some(v) -> intToStr(v), None -> "_" };
+        let mxTag = match f.rfMax { Some(v) -> intToStr(v), None -> "_" };
+        let flags = (if (vrs.vrsHasRequires) "R" else "N")
+            + (if (f.rfNeZero) "Z" else "")
+            + (if (f.rfNeNeg1) "O" else "")
+            + (if (f.rfNeMin) "M" else "");
+        rev <- Cons("$p84$ret$" + k + "$" + wTag + ":" + mnTag + ":" + mxTag + ":" + flags, @rev)
+    }));
+    listRev(@rev)
+}

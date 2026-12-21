@@ -1,0 +1,771 @@
+// Scalar Abstract Evaluator, Constant Folding, & Div/SIMD/Match Queries (`core.facts.scalar`)
+
+use std.control.{forEach}
+use std.option.{Option, Some, None}
+use std.map.{Map, mapGet}
+use ast.{
+    Type, TyCon, schemeBody,
+    Lit, LitInt, LitInt32, LitPendingInt, LitBool,
+    BinOp, OpAdd, OpSub, OpDiv, OpRem, OpBitAnd, OpBitOr, OpShr, OpUshr,
+    OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr,
+    UnNot, UnNeg,
+    PatWild, PatVar, PatCtor
+}
+use core.{
+    TaggedTerm, FunDef, ExternDef,
+    TmLit, TmVar, TmApplyDir, TmBin, TmUn, TmMatch,
+    isShadowedBuiltin
+}
+use core.facts.env.{
+    BceStrMap, BceWriteSummary, BceWritesList, BceDirtyCells, BceDirtyNone,
+    RefWidth, RefW64, RefW32, RefFact,
+    FactCmpKind, CmpLt, CmpLe, CmpEq, CmpNe,
+    FactAtom, AtomConst, AtomVar,
+    FactPred, PredNot, PredAnd, PredOr, PredCmp,
+    FactCell, FactEnv, FactFnState,
+    i32Min, i32Max, evalDepthCap, purityNodeCap, perGuardStepCap,
+    bceIntMapGet, bceStrMapGet, bceMakeDirtyCells, bceDirtyContains, consumeBudget,
+    refWidthEqual, refMinBound, refMaxBound, refWidthOfType,
+    emptyRefFact, minFact, maxFact, nonNegI64Fact, refFactIsEmpty, refNormalizeFact, refMeetFact,
+    refConstFact, refRangeFact, refFactIsNonNeg, refFactIsConst,
+    refFactProvesNonZero, refFactProvesNotNeg1, refFactProvesNotMin,
+    refCheckedAdd, refCheckedSub,
+    isCellGet, isLenBuiltin, isBytesLenBuiltin, extractIntLit,
+    idIsNonNeg, getVarFact, getCellFact, setIdFact, setCellScalar, ensureLenIdForVar,
+    factGetEligibleSummary
+}
+
+// ============================================================================
+// Abstract Expression Evaluator (`evalFactRec`)
+// ============================================================================
+
+def evalBitAndFacts(w: RefWidth, lf: RefFact, rf: RefFact): RefFact = {
+    let lNonNeg = refFactIsNonNeg(lf);
+    let rNonNeg = refFactIsNonNeg(rf);
+    if (!lNonNeg && !rNonNeg) emptyRefFact(w)
+    else {
+        let upper = match (if (lNonNeg) lf.rfMax else None, if (rNonNeg) rf.rfMax else None) {
+            (Some(a), Some(b)) -> Some(if (a <= b) a else b),
+            (Some(a), None) -> Some(a),
+            (None, Some(b)) -> Some(b),
+            (None, None) -> None,
+        };
+        refNormalizeFact(RefFact {
+            rfWidth: w, rfMin: Some(0), rfMax: upper, rfNeZero: false, rfNeNeg1: true, rfNeMin: true,
+        })
+    }
+}
+
+def evalBitOrFacts(w: RefWidth, lf: RefFact, rf: RefFact): RefFact = {
+    let lNz = refFactProvesNonZero(lf);
+    let rNz = refFactProvesNonZero(rf);
+    let lNonNeg = refFactIsNonNeg(lf);
+    let rNonNeg = refFactIsNonNeg(rf);
+    let wMin = refMinBound(w);
+    let neMin =
+        (lNonNeg && rNonNeg)
+        || (match refFactIsConst(lf) { Some(k) -> k != 0 && k != wMin, None -> false })
+        || (match refFactIsConst(rf) { Some(k) -> k != 0 && k != wMin, None -> false });
+    if (lNonNeg && rNonNeg) {
+        let mn = match (lf.rfMin, rf.rfMin) {
+            (Some(a), Some(b)) -> Some(if (a >= b) a else b),
+            (Some(a), None) -> Some(a),
+            (None, Some(b)) -> Some(b),
+            (None, None) -> Some(0),
+        };
+        refNormalizeFact(RefFact {
+            rfWidth: w, rfMin: mn, rfMax: None, rfNeZero: lNz || rNz, rfNeNeg1: true, rfNeMin: true,
+        })
+    } else {
+        refNormalizeFact(RefFact {
+            rfWidth: w, rfMin: None, rfMax: None, rfNeZero: lNz || rNz, rfNeNeg1: false, rfNeMin: neMin,
+        })
+    }
+}
+
+def evalUshrFact(w: RefWidth, lf: RefFact, cntRaw: Int64): RefFact = {
+    let cnt = cntRaw & (if (refWidthEqual(w, RefW32)) 31 else 63);
+    if (cnt == 0) lf
+    else match refFactIsConst(lf) {
+        Some(k) ->
+            refConstFact(w, if (refWidthEqual(w, RefW32)) (k & 4294967295) >> cnt else k >>> cnt),
+        None -> if (refFactIsNonNeg(lf)) {
+            let lo = match lf.rfMin { Some(m) -> m >> cnt, None -> 0 };
+            let hi = match lf.rfMax { Some(m) -> m >> cnt, None -> refMaxBound(w) >> cnt };
+            refRangeFact(w, lo, hi)
+        } else {
+            let hi = if (refWidthEqual(w, RefW32)) 4294967295 >> cnt else (-1) >>> cnt;
+            refRangeFact(w, 0, hi)
+        },
+    }
+}
+
+def evalShrFact(w: RefWidth, lf: RefFact, cntRaw: Int64): RefFact = {
+    let cnt = cntRaw & (if (refWidthEqual(w, RefW32)) 31 else 63);
+    if (cnt == 0) lf
+    else {
+        let mn0 = match lf.rfMin { Some(m) -> m, None -> refMinBound(w) };
+        let mx0 = match lf.rfMax { Some(m) -> m, None -> refMaxBound(w) };
+        refRangeFact(w, mn0 >> cnt, mx0 >> cnt)
+    }
+}
+
+def evalBitBinOp(w: RefWidth, op: BinOp, lf: RefFact, rf: RefFact): RefFact = match op {
+    OpBitAnd -> evalBitAndFacts(w, lf, rf),
+    OpBitOr -> evalBitOrFacts(w, lf, rf),
+    OpUshr -> match refFactIsConst(rf) { Some(cnt) -> evalUshrFact(w, lf, cnt), None -> emptyRefFact(w) },
+    OpShr -> match refFactIsConst(rf) { Some(cnt) -> evalShrFact(w, lf, cnt), None -> emptyRefFact(w) },
+    _ -> emptyRefFact(w),
+}
+
+def evalShiftOrBitBuiltin(
+    st: FactFnState, env: FactEnv, cells: BceStrMap FactCell, dirty: BceDirtyCells,
+    op: BinOp, args: List TaggedTerm, depth: Int
+): RefFact = match args {
+    Cons(a0, Cons(a1, Nil)) -> evalBitBinOp(
+        RefW64, op,
+        evalFactRec(st, env, cells, dirty, a0, RefW64, depth + 1),
+        evalFactRec(st, env, cells, dirty, a1, RefW64, depth + 1)
+    ),
+    _ -> emptyRefFact(RefW64),
+}
+
+pub def evalFactRec(
+    st: FactFnState,
+    env: FactEnv,
+    cells: BceStrMap FactCell,
+    dirty: BceDirtyCells,
+    tm: TaggedTerm,
+    w: RefWidth,
+    depth: Int
+): RefFact =
+    if (depth > evalDepthCap() || !consumeBudget(st.ffCondBudget)) emptyRefFact(w)
+    else {
+        let typeOk = match refWidthOfType(schemeBody(tm.tscm)) {
+            Some(tw) -> refWidthEqual(tw, w),
+            None -> false,
+        };
+        if (!typeOk) emptyRefFact(w)
+        else match extractIntLit(tm, w) {
+            Some(k) -> refConstFact(w, k),
+            None -> match tm.tnode {
+                TmVar(v) -> getVarFact(env, v, w),
+                TmUn(UnNeg, inner) -> {
+                    let f = evalFactRec(st, env, cells, dirty, inner, w, depth + 1);
+                    let wMin = refMinBound(w);
+                    match f.rfMin {
+                        Some(mn) if (mn > wMin) -> {
+                            let newMin = match f.rfMax { Some(mx) -> Some(0 - mx), None -> Some(wMin + 1) };
+                            let neNeg1 = (mn > 1) || (match f.rfMax { Some(mx) -> mx < 1, None -> false });
+                            refNormalizeFact(RefFact {
+                                rfWidth: w, rfMin: newMin, rfMax: Some(0 - mn),
+                                rfNeZero: f.rfNeZero, rfNeNeg1: neNeg1, rfNeMin: true,
+                            })
+                        },
+                        _ -> emptyRefFact(w),
+                    }
+                },
+                TmBin(op, l, r) -> {
+                    let lf = evalFactRec(st, env, cells, dirty, l, w, depth + 1);
+                    let rf = evalFactRec(st, env, cells, dirty, r, w, depth + 1);
+                    match op {
+                        OpBitAnd -> evalBitBinOp(w, op, lf, rf),
+                        OpBitOr -> evalBitBinOp(w, op, lf, rf),
+                        OpUshr -> evalBitBinOp(w, op, lf, rf),
+                        OpShr -> evalBitBinOp(w, op, lf, rf),
+                        OpAdd -> {
+                            let exactOpt = match (lf.rfMin, lf.rfMax, rf.rfMin, rf.rfMax) {
+                                (Some(lmn), Some(lmx), Some(rmn), Some(rmx)) ->
+                                    match (refCheckedAdd(w, lmn, rmn), refCheckedAdd(w, lmx, rmx)) {
+                                        (Some(nmn), Some(nmx)) -> Some(refRangeFact(w, nmn, nmx)),
+                                        _ -> None,
+                                    },
+                                _ -> None,
+                            };
+                            match exactOpt {
+                                Some(f) -> f,
+                                None -> {
+                                    let lPos = match lf.rfMin { Some(m) -> m >= 1, None -> false };
+                                    let rPos = match rf.rfMin { Some(m) -> m >= 1, None -> false };
+                                    if ((refFactIsNonNeg(lf) && rPos) || (refFactIsNonNeg(rf) && lPos)) {
+                                        refNormalizeFact(RefFact {
+                                            rfWidth: w, rfMin: None, rfMax: None,
+                                            rfNeZero: true, rfNeNeg1: true, rfNeMin: false,
+                                        })
+                                    } else emptyRefFact(w)
+                                },
+                            }
+                        },
+                        OpSub -> match (lf.rfMin, lf.rfMax, rf.rfMin, rf.rfMax) {
+                            (Some(lmn), Some(lmx), Some(rmn), Some(rmx)) ->
+                                match (refCheckedSub(w, lmn, rmx), refCheckedSub(w, lmx, rmn)) {
+                                    (Some(nmn), Some(nmx)) -> refRangeFact(w, nmn, nmx),
+                                    _ -> emptyRefFact(w),
+                                },
+                            _ -> emptyRefFact(w),
+                        },
+                        OpDiv -> {
+                            let neMin =
+                                (match rf.rfMin { Some(rmn) -> rmn >= 2, None -> false })
+                                || (match rf.rfMax { Some(rmx) -> rmx <= -2, None -> false })
+                                || (refFactProvesNotMin(lf) && refFactIsNonNeg(rf));
+                            if (refFactIsNonNeg(lf) && match rf.rfMin { Some(rmn) -> rmn >= 1, None -> false }) {
+                                let mx = match (lf.rfMax, rf.rfMin) {
+                                    (Some(lmx), Some(rmn)) if (rmn >= 1) -> Some(lmx / rmn),
+                                    _ -> lf.rfMax,
+                                };
+                                refNormalizeFact(RefFact {
+                                    rfWidth: w, rfMin: Some(0), rfMax: mx,
+                                    rfNeZero: false, rfNeNeg1: true, rfNeMin: true,
+                                })
+                            } else if (neMin) {
+                                refNormalizeFact(RefFact {
+                                    rfWidth: w, rfMin: None, rfMax: None,
+                                    rfNeZero: false, rfNeNeg1: false, rfNeMin: true,
+                                })
+                            } else emptyRefFact(w)
+                        },
+                        OpRem -> {
+                            let rBound = match (rf.rfMin, rf.rfMax) {
+                                (Some(rmn), Some(rmx)) if (rmn >= 1 && rmx > 0) -> Some(rmx - 1),
+                                _ -> None,
+                            };
+                            let mn = if (refFactIsNonNeg(lf)) Some(0) else match rBound {
+                                Some(b) -> Some(0 - b),
+                                None -> None,
+                            };
+                            refNormalizeFact(RefFact {
+                                rfWidth: w, rfMin: mn, rfMax: rBound,
+                                rfNeZero: false, rfNeNeg1: refFactIsNonNeg(lf), rfNeMin: true,
+                            })
+                        },
+                        _ -> emptyRefFact(w),
+                    }
+                },
+                TmApplyDir(vd, args) -> {
+                    let nm = vd.vname;
+                    let isShad = isShadowedBuiltin(nm, st.ffFns, st.ffExterns);
+                    if (!isShad && isCellGet(nm, st.ffFns, st.ffExterns)) {
+                        match args {
+                            Cons(a0, Nil) -> match a0.tnode {
+                                TmVar(c) if (!bceDirtyContains(dirty, c) && match mapGet(st.ffSafeCells, c) { Some(cw) -> refWidthEqual(cw, w), None -> false }) ->
+                                    getCellFact(cells, c, w),
+                                _ -> emptyRefFact(w),
+                            },
+                            _ -> emptyRefFact(w),
+                        }
+                    } else if (!isShad && isLenBuiltin(nm, st.ffFns, st.ffExterns) && refWidthEqual(w, RefW64)) {
+                        match args {
+                            Cons(a0, Nil) -> match a0.tnode {
+                                TmVar(arr) -> match bceStrMapGet(env.feVarIds, arr) {
+                                    Some(arrId) -> match bceIntMapGet(env.feLenOf, arrId) {
+                                        Some(lenId) -> match bceIntMapGet(env.feFacts, lenId) {
+                                            Some(lf) if (refWidthEqual(lf.rfWidth, RefW64)) -> refMeetFact(lf, nonNegI64Fact()),
+                                            _ -> nonNegI64Fact(),
+                                        },
+                                        None -> nonNegI64Fact(),
+                                    },
+                                    None -> nonNegI64Fact(),
+                                },
+                                _ -> nonNegI64Fact(),
+                            },
+                            _ -> nonNegI64Fact(),
+                        }
+                    } else if (isBytesLenBuiltin(nm, st.ffFns) && refWidthEqual(w, RefW64)) {
+                        nonNegI64Fact()
+                    } else if (!isShad && (nm == "charToInt" || nm == "strByteAt") && refWidthEqual(w, RefW64)) {
+                        refRangeFact(RefW64, 0, 255)
+                    } else if (!isShad && (nm == "bitPopCount" || nm == "bitPopCount64" || nm == "bitCtz" || nm == "bitCtz64" || nm == "bitClz" || nm == "bitClz64") && refWidthEqual(w, RefW64)) {
+                        refRangeFact(RefW64, 0, 64)
+                    } else if (!isShad && (nm == "bitAnd" || nm == "bitAnd64") && refWidthEqual(w, RefW64)) {
+                        evalShiftOrBitBuiltin(st, env, cells, dirty, OpBitAnd, args, depth)
+                    } else if (!isShad && (nm == "bitOr" || nm == "bitOr64") && refWidthEqual(w, RefW64)) {
+                        evalShiftOrBitBuiltin(st, env, cells, dirty, OpBitOr, args, depth)
+                    } else if (!isShad && (nm == "bitUshr" || nm == "bitUshr64") && refWidthEqual(w, RefW64)) {
+                        evalShiftOrBitBuiltin(st, env, cells, dirty, OpUshr, args, depth)
+                    } else if (!isShad && (nm == "bitShr" || nm == "bitShr64") && refWidthEqual(w, RefW64)) {
+                        evalShiftOrBitBuiltin(st, env, cells, dirty, OpShr, args, depth)
+                    } else if (!isShad && (nm == "i32ToInt" || nm == "i32ToI64") && refWidthEqual(w, RefW64)) {
+                        match args {
+                            Cons(a0, Nil) -> {
+                                let f32 = evalFactRec(st, env, cells, dirty, a0, RefW32, depth + 1);
+                                let mn = match f32.rfMin { Some(m) -> m, None -> i32Min() };
+                                let mx = match f32.rfMax { Some(m) -> m, None -> i32Max() };
+                                refNormalizeFact(RefFact {
+                                    rfWidth: RefW64, rfMin: Some(mn), rfMax: Some(mx),
+                                    rfNeZero: f32.rfNeZero, rfNeNeg1: f32.rfNeNeg1, rfNeMin: true,
+                                })
+                            },
+                            _ -> emptyRefFact(RefW64),
+                        }
+                    } else if (!isShad && (nm == "intToI32" || nm == "i64ToI32") && refWidthEqual(w, RefW32)) {
+                        match args {
+                            Cons(a0, Nil) -> {
+                                let f64 = evalFactRec(st, env, cells, dirty, a0, RefW64, depth + 1);
+                                match (f64.rfMin, f64.rfMax) {
+                                    (Some(mn), Some(mx)) if (mn >= i32Min() && mx <= i32Max()) ->
+                                        refNormalizeFact(RefFact {
+                                            rfWidth: RefW32, rfMin: Some(mn), rfMax: Some(mx),
+                                            rfNeZero: f64.rfNeZero, rfNeNeg1: f64.rfNeNeg1, rfNeMin: mn > i32Min(),
+                                        }),
+                                    _ -> emptyRefFact(RefW32),
+                                }
+                            },
+                            _ -> emptyRefFact(RefW32),
+                        }
+                    } else {
+                        match factGetEligibleSummary(st, nm) {
+                            Some(vrs) if (refWidthEqual(vrs.vrsFact.rfWidth, w)) -> vrs.vrsFact,
+                            _ -> emptyRefFact(w),
+                        }
+                    }
+                },
+                TmMatch(scrut, Cons(arm, Nil)) if (refWidthEqual(w, RefW64)) ->
+                    match (schemeBody(scrut.tscm), arm.caGuard, arm.caPat, arm.caBody.tnode) {
+                        (TyCon("std.bytes.Bytes"), None, PatCtor("std.bytes.Bytes", Cons(PatWild, Cons(PatVar(lc, _), Cons(PatWild, Nil)))), TmApplyDir(gvd, Cons(ga0, Nil)))
+                            if (isCellGet(gvd.vname, st.ffFns, st.ffExterns) && match ga0.tnode { TmVar(gv) -> gv == lc, _ -> false }) ->
+                            nonNegI64Fact(),
+                        _ -> emptyRefFact(w),
+                    },
+                _ -> emptyRefFact(w),
+            },
+        }
+    }
+
+// ============================================================================
+// Scalar Comparison Narrowing Helpers
+// ============================================================================
+
+pub def checkCleanCellName(st: FactFnState, dirty: BceDirtyCells, tm: TaggedTerm, w: RefWidth): Option String = match tm.tnode {
+    TmApplyDir(vd, Cons(a0, Nil)) if (isCellGet(vd.vname, st.ffFns, st.ffExterns)) ->
+        match a0.tnode {
+            TmVar(cn) if (!bceDirtyContains(dirty, cn) && match mapGet(st.ffSafeCells, cn) { Some(cw) -> refWidthEqual(cw, w), None -> false }) -> Some(cn),
+            _ -> None,
+        },
+    _ -> None,
+}
+
+pub def applyFactToTermTarget(
+    envRef: Cell FactEnv,
+    cellsRef: Cell (BceStrMap FactCell),
+    st: FactFnState,
+    dirty: BceDirtyCells,
+    tm: TaggedTerm,
+    fact: RefFact
+): Void =
+    if (!refFactIsEmpty(fact)) {
+        match tm.tnode {
+            TmVar(vn) -> match bceStrMapGet((@envRef).feVarIds, vn) {
+                Some(id) -> envRef <- setIdFact(@envRef, id, fact),
+                None -> (),
+            },
+            TmApplyDir(vd, Cons(a0, Nil)) if (isLenBuiltin(vd.vname, st.ffFns, st.ffExterns) && refWidthEqual(fact.rfWidth, RefW64)) ->
+                match a0.tnode {
+                    TmVar(arr) -> {
+                        let (e1, lenOpt) = ensureLenIdForVar(st, @envRef, arr);
+                        envRef <- match lenOpt {
+                            Some(lenId) -> setIdFact(e1, lenId, fact),
+                            None -> e1,
+                        }
+                    },
+                    _ -> (),
+                },
+            _ -> forEach(checkCleanCellName(st, dirty, tm, fact.rfWidth), cn ->
+                cellsRef <- setCellScalar(@cellsRef, cn, fact)
+            ),
+        }
+    }
+
+def neConstFact(w: RefWidth, k: Int64, targetFact: RefFact): RefFact =
+    if (k == 0) RefFact { ..emptyRefFact(w), rfMin: if (refFactIsNonNeg(targetFact)) Some(1) else None, rfNeZero: true }
+    else if (k == -1) RefFact { ..emptyRefFact(w), rfNeNeg1: true }
+    else if (k == refMinBound(w)) RefFact { ..emptyRefFact(w), rfNeMin: true }
+    else emptyRefFact(w)
+
+def applyCmpNarrowFacts(
+    op: FactCmpKind, w: RefWidth, lf: RefFact, rf: RefFact,
+    applyLhs: RefFact -> Void, applyRhs: RefFact -> Void
+): Void = {
+    let wMin = refMinBound(w);
+    let wMax = refMaxBound(w);
+    match op {
+        CmpLt -> {
+            forEach(lf.rfMin, lmn -> if (lmn < wMax) applyRhs(minFact(w, lmn + 1)));
+            forEach(rf.rfMax, rmx -> if (rmx > wMin) applyLhs(maxFact(w, rmx - 1)))
+        },
+        CmpLe -> {
+            forEach(lf.rfMin, lmn -> applyRhs(minFact(w, lmn)));
+            forEach(rf.rfMax, rmx -> applyLhs(maxFact(w, rmx)))
+        },
+        CmpEq -> {
+            let joined = refMeetFact(lf, rf);
+            applyLhs(joined);
+            applyRhs(joined)
+        },
+        CmpNe -> {
+            forEach(refFactIsConst(rf), k -> applyLhs(neConstFact(w, k, lf)));
+            forEach(refFactIsConst(lf), k -> applyRhs(neConstFact(w, k, rf)))
+        },
+    }
+}
+
+pub def applyScalarRelCmp(
+    st: FactFnState,
+    env: FactEnv,
+    cells: BceStrMap FactCell,
+    dirty: BceDirtyCells,
+    op: FactCmpKind,
+    w: RefWidth,
+    lhsTm: TaggedTerm,
+    rhsTm: TaggedTerm
+): (FactEnv, BceStrMap FactCell) = {
+    let lf = evalFactRec(st, env, cells, dirty, lhsTm, w, 0);
+    let rf = evalFactRec(st, env, cells, dirty, rhsTm, w, 0);
+    let envRef = cell env;
+    let cellsRef = cell cells;
+    applyCmpNarrowFacts(op, w, lf, rf,
+        f -> applyFactToTermTarget(envRef, cellsRef, st, dirty, lhsTm, f),
+        f -> applyFactToTermTarget(envRef, cellsRef, st, dirty, rhsTm, f));
+    (@envRef, @cellsRef)
+}
+
+pub def atomFact(env: FactEnv, w: RefWidth, a: FactAtom): RefFact = match a {
+    AtomConst(k) -> refConstFact(w, k),
+    AtomVar(id, off) ->
+        if (off != 0) emptyRefFact(w)
+        else {
+            let base = match bceIntMapGet(env.feFacts, id) {
+                Some(f) if (refWidthEqual(f.rfWidth, w)) -> f,
+                _ -> emptyRefFact(w),
+            };
+            if (refWidthEqual(w, RefW64) && !refFactIsNonNeg(base) && idIsNonNeg(env, id))
+                refMeetFact(base, nonNegI64Fact())
+            else base
+        },
+}
+
+pub def applyAtomScalarRel(env: FactEnv, op: FactCmpKind, w: RefWidth, lhs: FactAtom, rhs: FactAtom): FactEnv = {
+    let lf = atomFact(env, w, lhs);
+    let rf = atomFact(env, w, rhs);
+    let envRef = cell env;
+    let applyAtom = (a: FactAtom, f: RefFact) -> match a {
+        AtomVar(id, 0) -> envRef <- setIdFact(@envRef, id, f),
+        _ -> (),
+    };
+    applyCmpNarrowFacts(op, w, lf, rf, f -> applyAtom(lhs, f), f -> applyAtom(rhs, f));
+    @envRef
+}
+
+// ============================================================================
+// Pure Scalar Purity Check & Static Constant Boolean / Comparison Folding
+// ============================================================================
+
+def isPureScalarType(ty: Type): Bool = match ty {
+    TyCon("Int") -> true,
+    TyCon("Int64") -> true,
+    TyCon("Int32") -> true,
+    TyCon("Bool") -> true,
+    TyCon("Char") -> true,
+    _ -> false,
+}
+
+def isPureScalarTermAcc(
+    fns: Map String FunDef,
+    externs: Map String ExternDef,
+    tm: TaggedTerm,
+    localBudget: Cell Int,
+    sharedBudget: Cell Int
+): Bool =
+    if (!consumeBudget(localBudget) || !consumeBudget(sharedBudget)) false
+    else match tm.tnode {
+        TmLit(_) -> isPureScalarType(schemeBody(tm.tscm)),
+        TmVar(_) -> isPureScalarType(schemeBody(tm.tscm)),
+        TmUn(_, a) -> isPureScalarType(schemeBody(tm.tscm)) && isPureScalarTermAcc(fns, externs, a, localBudget, sharedBudget),
+        TmBin(op, l, r) ->
+            (match op { OpDiv -> false, OpRem -> false, _ -> true })
+            && isPureScalarType(schemeBody(tm.tscm))
+            && isPureScalarType(schemeBody(l.tscm))
+            && isPureScalarType(schemeBody(r.tscm))
+            && isPureScalarTermAcc(fns, externs, l, localBudget, sharedBudget)
+            && isPureScalarTermAcc(fns, externs, r, localBudget, sharedBudget),
+        TmApplyDir(vd, args) -> {
+            let nm = vd.vname;
+            let isShad = isShadowedBuiltin(nm, fns, externs);
+            if (!isShad && (isCellGet(nm, fns, externs) || isLenBuiltin(nm, fns, externs))) {
+                match args { Cons(a0, Nil) -> match a0.tnode { TmVar(_) -> true, _ -> false }, _ -> false }
+            } else if (!isShad && (nm == "i32ToInt" || nm == "i32ToI64" || nm == "intToI32" || nm == "i64ToI32")) {
+                match args { Cons(a0, Nil) -> isPureScalarTermAcc(fns, externs, a0, localBudget, sharedBudget), _ -> false }
+            } else false
+        },
+        _ -> false,
+    }
+
+def evalCmpFactsKind(op: FactCmpKind, w: RefWidth, lf: RefFact, rf: RefFact): Option Bool = match op {
+    CmpLt -> match (lf.rfMin, lf.rfMax, rf.rfMin, rf.rfMax) {
+        (_, Some(lmx), Some(rmn), _) if (lmx < rmn) -> Some(true),
+        (Some(lmn), _, _, Some(rmx)) if (lmn >= rmx) -> Some(false),
+        _ -> None,
+    },
+    CmpLe -> match (lf.rfMin, lf.rfMax, rf.rfMin, rf.rfMax) {
+        (_, Some(lmx), Some(rmn), _) if (lmx <= rmn) -> Some(true),
+        (Some(lmn), _, _, Some(rmx)) if (lmn > rmx) -> Some(false),
+        _ -> None,
+    },
+    CmpEq -> match (refFactIsConst(lf), refFactIsConst(rf)) {
+        (Some(a), Some(b)) -> Some(a == b),
+        _ -> match (lf.rfMin, lf.rfMax, rf.rfMin, rf.rfMax) {
+            (_, Some(lmx), Some(rmn), _) if (lmx < rmn) -> Some(false),
+            (Some(lmn), _, _, Some(rmx)) if (rmx < lmn) -> Some(false),
+            _ -> {
+                let ne =
+                    (match refFactIsConst(rf) {
+                        Some(0) -> refFactProvesNonZero(lf),
+                        Some(-1) -> refFactProvesNotNeg1(lf),
+                        Some(k) if (k == refMinBound(w)) -> refFactProvesNotMin(lf),
+                        _ -> false,
+                    })
+                    || (match refFactIsConst(lf) {
+                        Some(0) -> refFactProvesNonZero(rf),
+                        Some(-1) -> refFactProvesNotNeg1(rf),
+                        Some(k) if (k == refMinBound(w)) -> refFactProvesNotMin(rf),
+                        _ -> false,
+                    });
+                if (ne) Some(false) else None
+            },
+        },
+    },
+    CmpNe -> match evalCmpFactsKind(CmpEq, w, lf, rf) { Some(b) -> Some(!b), None -> None },
+}
+
+def kleeneAnd(lv: Option Bool, evalR: () -> Option Bool): Option Bool = match lv {
+    Some(false) -> Some(false),
+    Some(true) -> evalR(),
+    None -> match evalR() { Some(false) -> Some(false), _ -> None },
+}
+
+def kleeneOr(lv: Option Bool, evalR: () -> Option Bool): Option Bool = match lv {
+    Some(true) -> Some(true),
+    Some(false) -> evalR(),
+    None -> match evalR() { Some(true) -> Some(true), _ -> None },
+}
+
+def evalPredConst(st: FactFnState, env: FactEnv, pred: FactPred, stepCap: Cell Int): Option Bool =
+    if (!consumeBudget(stepCap) || !consumeBudget(st.ffCondBudget)) None
+    else match pred {
+        PredNot(p) -> match evalPredConst(st, env, p, stepCap) { Some(b) -> Some(!b), None -> None },
+        PredAnd(l, r) -> kleeneAnd(evalPredConst(st, env, l, stepCap), () -> evalPredConst(st, env, r, stepCap)),
+        PredOr(l, r) -> kleeneOr(evalPredConst(st, env, l, stepCap), () -> evalPredConst(st, env, r, stepCap)),
+        PredCmp(op, w, la, ra) -> {
+            let hasOff = match (la, ra) {
+                (AtomVar(_, lo), _) if (lo != 0) -> true,
+                (_, AtomVar(_, ro)) if (ro != 0) -> true,
+                _ -> false,
+            };
+            if (hasOff) None
+            else evalCmpFactsKind(op, w, atomFact(env, w, la), atomFact(env, w, ra))
+        },
+    }
+
+def evalCmpBinOp(op: BinOp, w: RefWidth, lf: RefFact, rf: RefFact): Option Bool = match op {
+    OpLt -> evalCmpFactsKind(CmpLt, w, lf, rf),
+    OpLe -> evalCmpFactsKind(CmpLe, w, lf, rf),
+    OpGt -> evalCmpFactsKind(CmpLt, w, rf, lf),
+    OpGe -> evalCmpFactsKind(CmpLe, w, rf, lf),
+    OpEq -> evalCmpFactsKind(CmpEq, w, lf, rf),
+    OpNe -> evalCmpFactsKind(CmpNe, w, lf, rf),
+    _ -> None,
+}
+
+def evalBoolConstRec(
+    st: FactFnState,
+    env: FactEnv,
+    cells: BceStrMap FactCell,
+    tm: TaggedTerm,
+    stepCap: Cell Int
+): Option Bool =
+    if (!consumeBudget(stepCap) || !consumeBudget(st.ffCondBudget)) None
+    else match tm.tnode {
+        TmLit(LitBool(b)) -> Some(b),
+        TmVar(v) -> match bceStrMapGet(env.feVarIds, v) {
+            Some(id) -> match bceIntMapGet(env.feBoolConsts, id) {
+                Some(b) -> Some(b),
+                None -> match bceIntMapGet(env.feBoolPreds, id) {
+                    Some(pred) -> evalPredConst(st, env, pred, stepCap),
+                    None -> None,
+                },
+            },
+            None -> None,
+        },
+        TmUn(UnNot, sub) -> match evalBoolConstRec(st, env, cells, sub, stepCap) { Some(b) -> Some(!b), None -> None },
+        TmBin(OpAnd, l, r) -> kleeneAnd(evalBoolConstRec(st, env, cells, l, stepCap), () -> evalBoolConstRec(st, env, cells, r, stepCap)),
+        TmBin(OpOr, l, r) -> kleeneOr(evalBoolConstRec(st, env, cells, l, stepCap), () -> evalBoolConstRec(st, env, cells, r, stepCap)),
+        TmBin(op, l, r) -> match (schemeBody(l.tscm), schemeBody(r.tscm)) {
+            (TyCon("Bool"), TyCon("Bool")) -> match (op, evalBoolConstRec(st, env, cells, l, stepCap), evalBoolConstRec(st, env, cells, r, stepCap)) {
+                (OpEq, Some(a), Some(b)) -> Some(a == b),
+                (OpNe, Some(a), Some(b)) -> Some(a != b),
+                _ -> None,
+            },
+            (lt, rt) -> match (refWidthOfType(lt), refWidthOfType(rt)) {
+                (Some(lw), Some(rw)) if (refWidthEqual(lw, rw)) ->
+                    evalCmpBinOp(op, lw,
+                        evalFactRec(st, env, cells, BceDirtyNone, l, lw, 0),
+                        evalFactRec(st, env, cells, BceDirtyNone, r, lw, 0)),
+                _ -> None,
+            },
+        },
+        _ -> None,
+    }
+
+pub def factEvalBoolConst(stOpt: Option FactFnState, tm: TaggedTerm): Option Bool = match stOpt {
+    None -> None,
+    Some(st) ->
+        if (!isPureScalarTermAcc(st.ffFns, st.ffExterns, tm, cell purityNodeCap(), st.ffPurityBudget)) None
+        else evalBoolConstRec(st, @st.ffEnv, @st.ffCells, tm, cell perGuardStepCap()),
+}
+
+// ============================================================================
+// Consumption Queries: Div/Rem, SIMD Splat, Cell Range, & Match Lit Folding
+// ============================================================================
+
+pub def factQueryFactAfterEval(
+    stOpt: Option FactFnState,
+    tm: TaggedTerm,
+    ty: Type,
+    dirtyDuringEval: BceWriteSummary
+): Option RefFact = match (stOpt, refWidthOfType(ty)) {
+    (Some(st), Some(w)) -> Some(evalFactRec(st, @st.ffEnv, @st.ffCells, bceMakeDirtyCells(dirtyDuringEval), tm, w, 0)),
+    _ -> None,
+}
+
+pub def factCheckDivFacts(lhsOpt: Option RefFact, rhsOpt: Option RefFact): (Bool, Bool) = {
+    let rhsNonZero = match rhsOpt { Some(rf) -> refFactProvesNonZero(rf), None -> false };
+    let ovImpossible =
+        (match rhsOpt { Some(rf) -> refFactProvesNotNeg1(rf), None -> false })
+        || (match lhsOpt { Some(lf) -> refFactProvesNotMin(lf), None -> false });
+    (rhsNonZero, ovImpossible)
+}
+
+def resolveSimdSplatFact(st: FactFnState, vecTm: TaggedTerm): Option RefFact = match vecTm.tnode {
+    TmApplyDir(svd, Cons(sArg, Nil)) if (svd.vname == "__simdSplat" && !isShadowedBuiltin("__simdSplat", st.ffFns, st.ffExterns)) ->
+        match refWidthOfType(schemeBody(sArg.tscm)) {
+            Some(sw) -> {
+                let f = evalFactRec(st, @st.ffEnv, @st.ffCells, BceDirtyNone, sArg, sw, 0);
+                if (refFactIsEmpty(f)) None else Some(f)
+            },
+            None -> None,
+        },
+    TmVar(vn) -> match bceStrMapGet((@st.ffEnv).feVarIds, vn) {
+        Some(id) -> bceIntMapGet((@st.ffEnv).feSplatFacts, id),
+        None -> None,
+    },
+    _ -> None,
+}
+
+def laneFactProperties(f: RefFact, elemBytes: Int, isUnsigned: Bool): (Bool, Bool, Bool) =
+    if (elemBytes == 8) {
+        if (!refWidthEqual(f.rfWidth, RefW64)) (false, isUnsigned, false)
+        else (refFactProvesNonZero(f), isUnsigned || refFactProvesNotNeg1(f), isUnsigned || refFactProvesNotMin(f))
+    } else if (elemBytes == 4 && refWidthEqual(f.rfWidth, RefW32)) {
+        (refFactProvesNonZero(f), isUnsigned || refFactProvesNotNeg1(f), isUnsigned || refFactProvesNotMin(f))
+    } else match refFactIsConst(f) {
+        Some(k) -> {
+            let mask: Int64 = if (elemBytes == 1) 255 else if (elemBytes == 2) 65535 else 4294967295;
+            let signBit: Int64 = if (elemBytes == 1) 128 else if (elemBytes == 2) 32768 else 2147483648;
+            let kv = k & mask;
+            (kv != 0, isUnsigned || kv != mask, isUnsigned || kv != signBit)
+        },
+        None -> {
+            let (laneMin, laneMax) =
+                if (isUnsigned) (0, if (elemBytes == 1) 255 else if (elemBytes == 2) 65535 else 4294967295)
+                else (if (elemBytes == 1) -128 else if (elemBytes == 2) -32768 else -2147483648,
+                      if (elemBytes == 1) 127 else if (elemBytes == 2) 32767 else 2147483647);
+            match (f.rfMin, f.rfMax) {
+                (Some(mn), Some(mx)) if (mn >= laneMin && mx <= laneMax) ->
+                    (refFactProvesNonZero(f), isUnsigned || refFactProvesNotNeg1(f), isUnsigned || (mn > laneMin) || (mx < laneMin)),
+                _ -> (false, isUnsigned, false),
+            }
+        },
+    }
+
+pub def factCheckSimdDivOrRemSafety(
+    stOpt: Option FactFnState,
+    lhsVecTm: TaggedTerm,
+    rhsVecTm: TaggedTerm,
+    elemBytes: Int,
+    isUnsigned: Bool
+): (Bool, Bool) = match stOpt {
+    None -> (false, isUnsigned),
+    Some(st) -> match resolveSimdSplatFact(st, rhsVecTm) {
+        None -> (false, isUnsigned),
+        Some(rf) -> {
+            let (rhsNonZero, rhsNotNeg1, _) = laneFactProperties(rf, elemBytes, isUnsigned);
+            let ovImpossible =
+                if (isUnsigned || rhsNotNeg1) true
+                else match resolveSimdSplatFact(st, lhsVecTm) {
+                    Some(lf) -> { let (_, _, lhsNotMin) = laneFactProperties(lf, elemBytes, false); lhsNotMin },
+                    None -> false,
+                };
+            (rhsNonZero, ovImpossible)
+        },
+    },
+}
+
+pub def factQueryCellFact(stOpt: Option FactFnState, cellName: String, ty: Type): Option RefFact =
+    match (stOpt, refWidthOfType(ty)) {
+        (Some(st), Some(w)) if (match mapGet(st.ffSafeCells, cellName) { Some(cw) -> refWidthEqual(cw, w), None -> false }) -> {
+            let f = getCellFact(@st.ffCells, cellName, w);
+            if (refFactIsEmpty(f)) None else Some(f)
+        },
+        _ -> None,
+    }
+
+pub def factLitMatchesConstInt(ty: Type, lit: Lit, k: Int64): Bool = match (refWidthOfType(ty), lit) {
+    (Some(RefW64), LitInt(v)) -> v == k,
+    (Some(RefW64), LitPendingInt(_, v, _)) -> v == k,
+    (Some(RefW32), LitInt32(v)) -> v == k,
+    _ -> false,
+}
+
+def litImpossibleAgainstFact(f: RefFact, w: RefWidth, v: Int64): Bool =
+    (match f.rfMin { Some(mn) -> v < mn, None -> false })
+    || (match f.rfMax { Some(mx) -> v > mx, None -> false })
+    || (v == 0 && refFactProvesNonZero(f))
+    || (v == -1 && refFactProvesNotNeg1(f))
+    || (v == refMinBound(w) && refFactProvesNotMin(f))
+
+pub def factLitIsImpossibleFromFact(
+    scrutFactOpt: Option RefFact,
+    stOpt: Option FactFnState,
+    scrutTm: TaggedTerm,
+    lit: Lit,
+    dirtyScrut: BceWriteSummary
+): Bool = match (scrutFactOpt, refWidthOfType(schemeBody(scrutTm.tscm)), lit) {
+    (Some(f), Some(w), LitInt(v)) if (refWidthEqual(w, RefW64)) -> litImpossibleAgainstFact(f, w, v),
+    (Some(f), Some(w), LitPendingInt(_, v, _)) if (refWidthEqual(w, RefW64)) -> litImpossibleAgainstFact(f, w, v),
+    (Some(f), Some(w), LitInt32(v)) if (refWidthEqual(w, RefW32)) -> litImpossibleAgainstFact(f, w, v),
+    _ -> match (schemeBody(scrutTm.tscm), lit, dirtyScrut) {
+        (TyCon("Bool"), LitBool(b), BceWritesList(Nil)) -> match factEvalBoolConst(stOpt, scrutTm) {
+            Some(cb) -> cb != b,
+            None -> false,
+        },
+        _ -> false,
+    },
+}
+
+pub def factNarrowMatchExcludedIntLits(
+    st: FactFnState,
+    scrutTm: TaggedTerm,
+    excludedKeys: List Int64,
+    dirty: BceDirtyCells
+): Void = {
+    forEach(refWidthOfType(schemeBody(scrutTm.tscm)), w -> {
+        let curF = evalFactRec(st, @st.ffEnv, @st.ffCells, dirty, scrutTm, w, 0);
+        let envRef = cell (@st.ffEnv);
+        let cellsRef = cell (@st.ffCells);
+        forEach(excludedKeys, k ->
+            applyFactToTermTarget(envRef, cellsRef, st, dirty, scrutTm, neConstFact(w, k, curF))
+        );
+        st.ffEnv <- @envRef;
+        st.ffCells <- @cellsRef
+    })
+}

@@ -726,4 +726,94 @@ else
     echo "SKIP [p84_vopt]: z3 not found in PATH"
 fi
 
+# ==============================================================================
+# 5. PR-05 Unified `core.facts` Soundness Regressions:
+#    - Compound `cellGet`/`cellSet` target writes inside `while` (`scanWhileTermAcc`)
+#    - Same-name `let` shadowing on RHS (`let n = n - 1`, `let ok = ok && ...`)
+# ==============================================================================
+cat > "$TMP_DIR/p84_facts_soundness.sdr" << 'EOF'
+use std.str.intToStr
+
+pub def loopCompoundCellGet32(n: Int): Int = {
+    let x: Cell Int32 = cell 1;
+    let y = cell 0;
+    let i = cell 0;
+    let sum = cell 0;
+    while (@i < n) {
+        sum <- @sum + (if (@x == 1) 10 else 20);
+        let k = @({ x <- 2; y });
+        i <- @i + 1 + k
+    };
+    @sum
+}
+
+pub def loopCompoundCellGet64(n: Int): Int = {
+    let x = cell 0; x <- 1;
+    let y = cell 0;
+    let i = cell 0;
+    let sum = cell 0;
+    while (@i < n) {
+        sum <- @sum + (if (@x == 1) 10 else 20);
+        let k = @({ x <- 2; y });
+        i <- @i + 1 + k
+    };
+    @sum
+}
+
+pub def loopCompoundCellSetTarget(n: Int): Int = {
+    let x = cell 0; x <- 1;
+    let y = cell 0;
+    let i = cell 0;
+    let sum = cell 0;
+    while (@i < n) {
+        sum <- @sum + (if (@x == 1) 10 else 20);
+        ({ x <- 2; y }) <- 0;
+        i <- @i + 1 + @y
+    };
+    @sum
+}
+
+pub def sameNameSubShadow(): Int = {
+    let n = arrayGet(arrayNew(1, 5), 0);
+    if (n >= 1 && n <= (n & 5)) {
+        let n = n - 1;
+        if (n == 4) 10 else 20
+    } else 30
+}
+
+pub def renamedSubShadow(): Int = {
+    let n = arrayGet(arrayNew(1, 5), 0);
+    if (n >= 1 && n <= (n & 5)) {
+        let m = n - 1;
+        if (m == 4) 10 else 20
+    } else 30
+}
+
+pub def sameNameBoolPredShadow(x: Int, d: Int): Int = {
+    let ok = d != 0;
+    let ok = ok && d != -1;
+    if (ok) x / d else 0
+}
+
+def main(): Void = printLn(
+    intToStr(loopCompoundCellGet32(2)) + ":"
+    + intToStr(loopCompoundCellGet64(2)) + ":"
+    + intToStr(loopCompoundCellSetTarget(2)) + ":"
+    + intToStr(sameNameSubShadow()) + ":"
+    + intToStr(renamedSubShadow()) + ":"
+    + intToStr(sameNameBoolPredShadow(100, -4))
+)
+EOF
+
+"$ABS_SIDRA_BIN" -O2 -e -o "$TMP_DIR/p84_facts_soundness_o2.ll" "$TMP_DIR/p84_facts_soundness.sdr"
+verify_ir "$TMP_DIR/p84_facts_soundness_o2.ll"
+link_ir -O2 "$TMP_DIR/p84_facts_soundness_o2.ll" "$TMP_DIR/p84_facts_soundness_o2$EXE_EXT"
+"$ABS_SIDRA_BIN" -O0 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p84_facts_soundness_o0$EXE_EXT" "$TMP_DIR/p84_facts_soundness.sdr"
+OUT_FS_INTERP="$("$ABS_SIDRA_BIN" eval --no-project - < "$TMP_DIR/p84_facts_soundness.sdr")"
+OUT_FS_O0="$("$TMP_DIR/p84_facts_soundness_o0$EXE_EXT")"
+OUT_FS_O2="$("$TMP_DIR/p84_facts_soundness_o2$EXE_EXT")"
+assert_eq "p84_facts_soundness_interp" "30:30:30:10:10:-25" "$OUT_FS_INTERP"
+assert_eq "p84_facts_soundness_o0" "$OUT_FS_INTERP" "$OUT_FS_O0"
+assert_eq "p84_facts_soundness_o2" "$OUT_FS_INTERP" "$OUT_FS_O2"
+
 echo "All $PASS P8.4 refinement & contract propagation tests passed!"
