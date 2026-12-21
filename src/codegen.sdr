@@ -47,6 +47,7 @@ use core.reuse.{
 }
 use core.facts.{
     BceWriteSummary, BceWritesList, BceDirtyNone, bceMakeDirtyCells, factMergeDirtyCells,
+    FactFnState, FactBranchSnap,
     factInitFnState, factSnapshotEnv, factRestoreEnv, factSnapshotCells, factRestoreCells,
     factMarkWrites, factMarkWritesOpt, factWritesSince, factWritesSinceOpt, factClearWrittenFromCells,
     factGetDiverged, factSetDiverged,
@@ -1136,6 +1137,40 @@ def computeListSuffixPostNeeds(
     @out
 }
 
+data BranchFactsScope {
+    BranchFactsScope {
+        bfsSnap: Option FactBranchSnap,
+        bfsAllDiv: Cell Bool,
+    },
+}
+
+def withFactEnvScope(fctx: FnEmitCtx, bind: FactFnState -> Void, body: () -> a): a =
+    match @fctx.fcRefState {
+        Some(st) -> {
+            let sEnv = factSnapshotEnv(st);
+            bind(st);
+            let res = body();
+            factRestoreEnv(st, sEnv);
+            res
+        },
+        None -> body(),
+    }
+
+def beginBranchFactsScope(fctx: FnEmitCtx): BranchFactsScope =
+    BranchFactsScope {
+        bfsSnap: factSnapshotBranchOpt(@fctx.fcRefState),
+        bfsAllDiv: cell true,
+    }
+
+def enterBranchFactsArm(scope: BranchFactsScope, bind: FactFnState -> Void): Void =
+    forEach(factRestoreBranchArm(scope.bfsSnap), bind)
+
+def recordBranchFactsArmEnd(fctx: FnEmitCtx, scope: BranchFactsScope, isTerm: Bool): Void =
+    forEach(@fctx.fcRefState, st -> if (!(isTerm || factGetDiverged(st))) scope.bfsAllDiv <- false)
+
+def finishBranchFactsScope(scope: BranchFactsScope): Void =
+    factFinishBranchOpt(scope.bfsSnap, @scope.bfsAllDiv)
+
 def emitSelectOrPhi2(
     mctx: ModEmitCtx,
     fctx: FnEmitCtx,
@@ -1154,7 +1189,12 @@ def emitSelectOrPhi2(
     fTerm: Bool,
     fEmpty: Bool
 ): String =
-    if (!mctx.mcDebug && tEmpty && fEmpty) {
+    if (tTerm && fTerm) {
+        setInsertBlock(fctx, entryEndBlk);
+        emitCondBr(fctx, condVal, tBlk, fBlk);
+        setInsertBlock(fctx, fEndBlk);
+        llvmZeroValue(resLlvm)
+    } else if (!mctx.mcDebug && tEmpty && fEmpty) {
         setInsertBlock(fctx, entryEndBlk);
         if (tVal == fVal || resLlvm == "{}") tVal
         else emitAssign(fctx, "select i1 " + condVal + ", " + resLlvm + " " + tVal + ", " + resLlvm + " " + fVal)
@@ -1214,6 +1254,72 @@ def evalArgsWithPostCont(
         listRev(@valsRev)
     }
 
+def emitSwitchArmsAndMerge(
+    mctx: ModEmitCtx,
+    fctx: FnEmitCtx,
+    predBlk: Int,
+    resTy: Type,
+    arms: List CoreArm,
+    armBlks: Vec Int,
+    switchDefaultBlk: Int,
+    locals: List (String, VarSlot),
+    inTail: Bool,
+    pendingCellReuse: Option (String, String, List Type, Bool),
+    trmcOpt: Option NativeTrmcCtx,
+    bindArmFacts: (FactFnState, CoreArm) -> Void,
+    bindArmPat: (CoreArm, Cell (List (String, VarSlot))) -> Void,
+    emitSwitchTerm: (Int, Int) -> Void
+): String = {
+    let factScope = beginBranchFactsScope(fctx);
+    let armEndsRev: Cell (List (Int, Int, String, Bool, Bool)) = cell Nil;
+    let reuseMark = snapshotReuseConsumed(fctx);
+    let armReuseDeltasRev: Cell (List (List String)) = cell Nil;
+    eachListIndexed(arms, (i: Int, arm: CoreArm) -> {
+        enterBranchFactsArm(factScope, st -> bindArmFacts(st, arm));
+        let ablk = vecGetOr(armBlks, i, switchDefaultBlk);
+        setInsertBlock(fctx, ablk);
+        let armLocals = cell locals;
+        bindArmPat(arm, armLocals);
+        fctx.fcPendingCellReuse <- pendingCellReuse;
+        let bodyVal = genExprCore(mctx, fctx, arm.caBody, @armLocals, inTail, None, trmcOpt);
+        armReuseDeltasRev <- Cons(extractReuseConsumedDelta(fctx, reuseMark), @armReuseDeltasRev);
+        let bodyEnd = getInsertBlock(fctx);
+        let isTerm = curBlockHasTerm(fctx);
+        recordBranchFactsArmEnd(fctx, factScope, isTerm);
+        let isEmpty = isBlockEmptyOpen(fctx, ablk);
+        armEndsRev <- Cons((ablk, bodyEnd, bodyVal, isTerm, isEmpty), @armEndsRev)
+    });
+    forEach(listRev(@armReuseDeltasRev), delta -> commitReuseConsumedList(fctx, delta));
+    finishBranchFactsScope(factScope);
+
+    let armEnds = listRev(@armEndsRev);
+    let resLlvm = getValLlvmType(mctx.mcLayout, resTy);
+    if (all(armEnds, ((_, _, _, isTerm, _)) -> isTerm)) {
+        setInsertBlock(fctx, predBlk);
+        emitSwitchTerm(-1, -1);
+        llvmZeroValue(resLlvm)
+    } else {
+        let contBlk = appendBlock(fctx, "sw.cont");
+        let bypassBlkCell = cell (-1);
+        let incomingRev: Cell (List (String, String)) = cell Nil;
+        forEach(armEnds, item -> {
+            let (ablk, bodyEnd, bodyVal, isTerm, isEmpty) = item;
+            if (!mctx.mcDebug && @bypassBlkCell < 0 && isEmpty) {
+                bypassBlkCell <- ablk;
+                incomingRev <- Cons((bodyVal, blockLabel(fctx, predBlk)), @incomingRev)
+            } else if (!isTerm) {
+                setInsertBlock(fctx, bodyEnd);
+                emitBr(fctx, contBlk);
+                incomingRev <- Cons((bodyVal, blockLabel(fctx, bodyEnd)), @incomingRev)
+            }
+        });
+        setInsertBlock(fctx, predBlk);
+        emitSwitchTerm(@bypassBlkCell, contBlk);
+        setInsertBlock(fctx, contBlk);
+        emitMergedValue(fctx, resLlvm, @incomingRev)
+    }
+}
+
 def emitIntLitSwitchMatch(
     mctx: ModEmitCtx,
     fctx: FnEmitCtx,
@@ -1224,7 +1330,8 @@ def emitIntLitSwitchMatch(
     resTy: Type,
     arms: List CoreArm,
     locals: List (String, VarSlot),
-    inTail: Bool
+    inTail: Bool,
+    trmcOpt: Option NativeTrmcCtx
 ): String = {
     let pendingCellReuse = @fctx.fcPendingCellReuse;
     fctx.fcPendingCellReuse <- None;
@@ -1253,23 +1360,15 @@ def emitIntLitSwitchMatch(
     match staticFoldArm {
         Some(arm) -> {
             recordRefBranchFolded(mctx);
-            let factArmOpt = match @fctx.fcRefState {
-                Some(st) -> {
-                    let sEnv = factSnapshotEnv(st);
-                    factBindMatchArmVar(st, scrutTm, arm.caPat, dirtyCells);
-                    Some((st, sEnv))
-                },
-                None -> None,
-            };
-            let armLocals = cell locals;
-            match arm.caPat {
-                PatVar(vname, sp) -> emitPatternCheck(mctx, fctx, scrutVal, scrutTy, PatVar(vname, sp), armLocals, getOrCreateMatchFailBlk(fctx)),
-                _ -> (),
-            };
-            fctx.fcPendingCellReuse <- pendingCellReuse;
-            let res = genExpr(mctx, fctx, arm.caBody, @armLocals, inTail);
-            match factArmOpt { Some((st, sEnv)) -> factRestoreEnv(st, sEnv), None -> () };
-            res
+            withFactEnvScope(fctx, st -> factBindMatchArmVar(st, scrutTm, arm.caPat, dirtyCells), () -> {
+                let armLocals = cell locals;
+                match arm.caPat {
+                    PatVar(vname, sp) -> emitPatternCheck(mctx, fctx, scrutVal, scrutTy, PatVar(vname, sp), armLocals, getOrCreateMatchFailBlk(fctx)),
+                    _ -> (),
+                };
+                fctx.fcPendingCellReuse <- pendingCellReuse;
+                genExprCore(mctx, fctx, arm.caBody, @armLocals, inTail, None, trmcOpt)
+            })
         },
         None -> {
     let valLlvmTy = getValLlvmType(mctx.mcLayout, scrutTy);
@@ -1330,7 +1429,7 @@ def emitIntLitSwitchMatch(
                 _ -> (),
             };
             fctx.fcPendingCellReuse <- pendingCellReuse;
-            let res = genExpr(mctx, fctx, arm.caBody, @armLocals, inTail);
+            let res = genExprCore(mctx, fctx, arm.caBody, @armLocals, inTail, None, trmcOpt);
             match factArmOpt {
                 Some((st, sEnv, sCells, logStart)) -> {
                     factRestoreEnv(st, sEnv);
@@ -1360,71 +1459,35 @@ def emitIntLitSwitchMatch(
     let switchDefaultBlk =
         if (@defaultBlkCell >= 0) @defaultBlkCell
         else getOrCreateMatchFailBlk(fctx);
-    let factSnapOpt = factSnapshotBranchOpt(@fctx.fcRefState);
-    let allArmsDiv = cell true;
-    let armEndsRev: Cell (List (Int, Int, String, Bool, Bool)) = cell Nil;
-    let reuseMark = snapshotReuseConsumed(fctx);
-    let armReuseDeltasRev: Cell (List (List String)) = cell Nil;
-    eachListIndexed(effArms, (i: Int, arm: CoreArm) -> {
-        forEach(factRestoreBranchArm(factSnapOpt), st -> {
+    emitSwitchArmsAndMerge(
+        mctx, fctx, predBlk, resTy, effArms, armBlks, switchDefaultBlk, locals, inTail, pendingCellReuse, trmcOpt,
+        (st, arm) -> {
             factBindMatchArmVar(st, scrutTm, arm.caPat, dirtyCells);
             match arm.caPat {
                 PatLit(_) -> (),
                 _ -> factNarrowMatchExcludedIntLits(st, scrutTm, @allCaseKeysRev, dirtyCells),
             }
-        });
-        let ablk = vecGetOr(armBlks, i, switchDefaultBlk);
-        setInsertBlock(fctx, ablk);
-        let armLocals = cell locals;
-        match arm.caPat {
+        },
+        (arm, armLocals) -> match arm.caPat {
             PatVar(vname, sp) -> emitPatternCheck(mctx, fctx, scrutVal, scrutTy, PatVar(vname, sp), armLocals, switchDefaultBlk),
             _ -> (),
-        };
-        fctx.fcPendingCellReuse <- pendingCellReuse;
-        let bodyVal = genExpr(mctx, fctx, arm.caBody, @armLocals, inTail);
-        armReuseDeltasRev <- Cons(extractReuseConsumedDelta(fctx, reuseMark), @armReuseDeltasRev);
-        let bodyEnd = getInsertBlock(fctx);
-        let isTerm = curBlockHasTerm(fctx);
-        forEach(@fctx.fcRefState, st -> if (!(isTerm || factGetDiverged(st))) allArmsDiv <- false);
-        let isEmpty = isBlockEmptyOpen(fctx, ablk);
-        armEndsRev <- Cons((ablk, bodyEnd, bodyVal, isTerm, isEmpty), @armEndsRev)
-    });
-    forEach(listRev(@armReuseDeltasRev), delta -> commitReuseConsumedList(fctx, delta));
-    factFinishBranchOpt(factSnapOpt, @allArmsDiv);
-
-    let contBlk = appendBlock(fctx, "sw.cont");
-    let bypassBlkCell = cell (-1);
-    let incomingRev: Cell (List (String, String)) = cell Nil;
-    forEach(listRev(@armEndsRev), item -> {
-        let (ablk, bodyEnd, bodyVal, isTerm, isEmpty) = item;
-        if (!mctx.mcDebug && @bypassBlkCell < 0 && isEmpty) {
-            bypassBlkCell <- ablk;
-            incomingRev <- Cons((bodyVal, blockLabel(fctx, predBlk)), @incomingRev)
-        } else if (!isTerm) {
-            setInsertBlock(fctx, bodyEnd);
-            emitBr(fctx, contBlk);
-            incomingRev <- Cons((bodyVal, blockLabel(fctx, bodyEnd)), @incomingRev)
+        },
+        (bypassBlk, contBlk) -> {
+            let mapSwTarget = (blk: Int) -> if (blk == bypassBlk) contBlk else blk;
+            let swCases = bytesNew();
+            forEach(listRev(@casePairsRev), pair -> {
+                let (k, ablk) = pair;
+                bytesPushByte(swCases, 32);
+                bytesPushStr(swCases, valLlvmTy);
+                bytesPushByte(swCases, 32);
+                bytesPushStr(swCases, k);
+                bytesPushStr(swCases, ",label%");
+                bytesPushStr(swCases, blockLabel(fctx, mapSwTarget(ablk)))
+            });
+            let defaultLbl = blockLabel(fctx, mapSwTarget(switchDefaultBlk));
+            emitTermLine(fctx, "switch " + valLlvmTy + " " + scrutVal + ",label%" + defaultLbl + " [" + bytesToString(swCases) + " ]")
         }
-    });
-
-    let mapSwTarget = (blk: Int) -> if (blk == @bypassBlkCell) contBlk else blk;
-    let swCases = bytesNew();
-    forEach(listRev(@casePairsRev), pair -> {
-        let (k, ablk) = pair;
-        bytesPushByte(swCases, 32);
-        bytesPushStr(swCases, valLlvmTy);
-        bytesPushByte(swCases, 32);
-        bytesPushStr(swCases, k);
-        bytesPushStr(swCases, ",label%");
-        bytesPushStr(swCases, blockLabel(fctx, mapSwTarget(ablk)))
-    });
-    let defaultLbl = blockLabel(fctx, mapSwTarget(switchDefaultBlk));
-    setInsertBlock(fctx, predBlk);
-    emitTermLine(fctx, "switch " + valLlvmTy + " " + scrutVal + ",label%" + defaultLbl + " [" + bytesToString(swCases) + " ]");
-
-    setInsertBlock(fctx, contBlk);
-    let resLlvm = getValLlvmType(mctx.mcLayout, resTy);
-    emitMergedValue(fctx, resLlvm, @incomingRev)
+    )
         },
     }
         },
@@ -1583,7 +1646,8 @@ def emitAdtSwitchMatch(
     resTy: Type,
     arms: List CoreArm,
     locals: List (String, VarSlot),
-    inTail: Bool
+    inTail: Bool,
+    trmcOpt: Option NativeTrmcCtx
 ): String = {
     let (adtName, typeArgs) = extractAdtNameAndArgs(mctx.mcAdtReg, scrutTy, "");
     let pendingCellReuse = @fctx.fcPendingCellReuse;
@@ -1594,6 +1658,18 @@ def emitAdtSwitchMatch(
             let unboxSpecOpt = unboxedAdtSpec(mctx.mcLayout, scrutTy);
             let nullableSpecOpt = nullableBoxedAdtSpec(mctx.mcLayout, scrutTy);
             let scrutStructLlvm = getValLlvmType(mctx.mcLayout, scrutTy);
+            let bindAdtArmPat = (arm: CoreArm, armLocals: Cell (List (String, VarSlot)), failBlk: Int, isBorrowedHere: Bool, storageTyHere: String, isTaglessHere: Bool) ->
+                match arm.caPat {
+                    PatCtor(cname, subPats) -> match findVariantByName(ainfo.variants, cname) {
+                        Some(vinfo) -> match unboxSpecOpt {
+                            Some(spec) -> bindUnboxedCtorSubPats(mctx, fctx, scrutVal, scrutStructLlvm, spec, vinfo.tag, subPats, armLocals, failBlk),
+                            None -> bindCtorSubPats(mctx, fctx, scrutVal, scrutTy, isBorrowedHere, storageTyHere, isTaglessHere, ainfo, typeArgs, vinfo, subPats, armLocals, failBlk),
+                        },
+                        None -> (),
+                    },
+                    PatVar(vname, sp) -> emitPatternCheck(mctx, fctx, scrutVal, scrutTy, PatVar(vname, sp), armLocals, failBlk),
+                    _ -> (),
+                };
             let nullCheckSpecOpt = match unboxSpecOpt {
                 Some(spec) if (spec.uaNullNiche) -> Some((nullNicheSentinelVal(mctx.mcPtrSize, spec), spec.uaNullTag, spec.uaSomeTag)),
                 _ -> match nullableSpecOpt {
@@ -1620,7 +1696,7 @@ def emitAdtSwitchMatch(
                     let payloadArmEff = match @payloadArmCell { Some(a) -> Some(a), None -> @defaultArmCell };
                     let isNull = emitAssign(fctx, "icmp eq ptr " + scrutVal + ", " + sentinel);
                     let entryEndBlk = getInsertBlock(fctx);
-                    let factNullSnapOpt = factSnapshotBranchOpt(@fctx.fcRefState);
+                    let factScope = beginBranchFactsScope(fctx);
                     let emitNullableArm = (armOpt: Option CoreArm, blkPrefix: String) -> {
                         let ablk = appendBlock(fctx, blkPrefix);
                         setInsertBlock(fctx, ablk);
@@ -1631,35 +1707,24 @@ def emitAdtSwitchMatch(
                                 llvmZeroValue(getValLlvmType(mctx.mcLayout, resTy))
                             },
                             Some(arm) -> {
-                                forEach(factRestoreBranchArm(factNullSnapOpt), st -> factBindPatVars(st, arm.caPat));
+                                enterBranchFactsArm(factScope, st -> factBindPatVars(st, arm.caPat));
                                 let armLocals = cell locals;
-                                match arm.caPat {
-                                    PatCtor(cname, subPats) -> match findVariantByName(ainfo.variants, cname) {
-                                        Some(vinfo) -> match unboxSpecOpt {
-                                            Some(spec) -> bindUnboxedCtorSubPats(mctx, fctx, scrutVal, scrutStructLlvm, spec, vinfo.tag, subPats, armLocals, entryEndBlk),
-                                            None -> bindCtorSubPats(mctx, fctx, scrutVal, scrutTy, false, "", isTagless, ainfo, typeArgs, vinfo, subPats, armLocals, entryEndBlk),
-                                        },
-                                        None -> (),
-                                    },
-                                    PatVar(vname, sp) -> emitPatternCheck(mctx, fctx, scrutVal, scrutTy, PatVar(vname, sp), armLocals, entryEndBlk),
-                                    _ -> (),
-                                };
+                                bindAdtArmPat(arm, armLocals, entryEndBlk, false, "", isTagless);
                                 fctx.fcPendingCellReuse <- pendingCellReuse;
-                                genExpr(mctx, fctx, arm.caBody, @armLocals, inTail)
+                                genExprCore(mctx, fctx, arm.caBody, @armLocals, inTail, None, trmcOpt)
                             },
                         };
                         let endBlk = getInsertBlock(fctx);
                         let isTerm = curBlockHasTerm(fctx);
-                        let isDiv = isTerm
-                            || match @fctx.fcRefState { Some(st) -> factGetDiverged(st), None -> false };
-                        (ablk, resVal, endBlk, isTerm, isBlockEmptyOpen(fctx, ablk), isDiv)
+                        recordBranchFactsArmEnd(fctx, factScope, isTerm);
+                        (ablk, resVal, endBlk, isTerm, isBlockEmptyOpen(fctx, ablk))
                     };
                     let reuseMark = snapshotReuseConsumed(fctx);
-                    let (nBlk, nVal, nEnd, nTerm, nEmpty, nDiv) = emitNullableArm(nullArmEff, "br.null");
+                    let (nBlk, nVal, nEnd, nTerm, nEmpty) = emitNullableArm(nullArmEff, "br.null");
                     let nullReuseDelta = extractReuseConsumedDelta(fctx, reuseMark);
-                    let (pBlk, pVal, pEnd, pTerm, pEmpty, pDiv) = emitNullableArm(payloadArmEff, "br.some");
+                    let (pBlk, pVal, pEnd, pTerm, pEmpty) = emitNullableArm(payloadArmEff, "br.some");
                     commitReuseConsumedList(fctx, nullReuseDelta);
-                    factFinishBranchOpt(factNullSnapOpt, nDiv && pDiv);
+                    finishBranchFactsScope(factScope);
                     emitSelectOrPhi2(
                         mctx, fctx, entryEndBlk, isNull, getValLlvmType(mctx.mcLayout, resTy), "br.cont",
                         nBlk, nVal, nEnd, nTerm, nEmpty,
@@ -1706,59 +1771,12 @@ def emitAdtSwitchMatch(
                     Nil -> (getOrCreateMatchFailBlk(fctx), ctorPairs),
                 } else (getOrCreateMatchFailBlk(fctx), ctorPairs);
 
-            let factSnapOpt = factSnapshotBranchOpt(@fctx.fcRefState);
-            let allArmsDiv = cell true;
-            let armEndsRev: Cell (List (Int, Int, String, Bool, Bool)) = cell Nil;
-            let reuseMark = snapshotReuseConsumed(fctx);
-            let armReuseDeltasRev: Cell (List (List String)) = cell Nil;
-            eachListIndexed(arms, (i: Int, arm: CoreArm) -> {
-                forEach(factRestoreBranchArm(factSnapOpt), st -> factBindPatVars(st, arm.caPat));
-                let ablk = vecGetOr(armBlks, i, switchDefaultBlk);
-                setInsertBlock(fctx, ablk);
-                let armLocals = cell locals;
-                match arm.caPat {
-                    PatCtor(cname, subPats) -> match findVariantByName(ainfo.variants, cname) {
-                        Some(vinfo) -> match unboxSpecOpt {
-                            Some(spec) -> bindUnboxedCtorSubPats(mctx, fctx, scrutVal, scrutStructLlvm, spec, vinfo.tag, subPats, armLocals, switchDefaultBlk),
-                            None -> bindCtorSubPats(mctx, fctx, scrutVal, scrutTy, isBorrowedContainer, adtStorageTy, isTagless, ainfo, typeArgs, vinfo, subPats, armLocals, switchDefaultBlk),
-                        },
-                        None -> (),
-                    },
-                    PatVar(vname, sp) -> emitPatternCheck(mctx, fctx, scrutVal, scrutTy, PatVar(vname, sp), armLocals, switchDefaultBlk),
-                    _ -> (),
-                };
-                fctx.fcPendingCellReuse <- pendingCellReuse;
-                let bodyVal = genExpr(mctx, fctx, arm.caBody, @armLocals, inTail);
-                armReuseDeltasRev <- Cons(extractReuseConsumedDelta(fctx, reuseMark), @armReuseDeltasRev);
-                let bodyEnd = getInsertBlock(fctx);
-                let isTerm = curBlockHasTerm(fctx);
-                forEach(@fctx.fcRefState, st -> if (!(isTerm || factGetDiverged(st))) allArmsDiv <- false);
-                let isEmpty = isBlockEmptyOpen(fctx, ablk);
-                armEndsRev <- Cons((ablk, bodyEnd, bodyVal, isTerm, isEmpty), @armEndsRev)
-            });
-            forEach(listRev(@armReuseDeltasRev), delta -> commitReuseConsumedList(fctx, delta));
-            factFinishBranchOpt(factSnapOpt, @allArmsDiv);
-
-            let contBlk = appendBlock(fctx, "sw.cont");
-            let bypassBlkCell = cell (-1);
-            let incomingRev: Cell (List (String, String)) = cell Nil;
-            forEach(listRev(@armEndsRev), item -> {
-                let (ablk, bodyEnd, bodyVal, isTerm, isEmpty) = item;
-                if (!mctx.mcDebug && @bypassBlkCell < 0 && isEmpty) {
-                    bypassBlkCell <- ablk;
-                    incomingRev <- Cons((bodyVal, blockLabel(fctx, predBlk)), @incomingRev)
-                } else if (!isTerm) {
-                    setInsertBlock(fctx, bodyEnd);
-                    emitBr(fctx, contBlk);
-                    incomingRev <- Cons((bodyVal, blockLabel(fctx, bodyEnd)), @incomingRev)
-                }
-            });
-
-            setInsertBlock(fctx, predBlk);
-            emitAdtCases(fctx, tagVal, switchDefaultBlk, switchCasePairs, @bypassBlkCell, contBlk);
-            setInsertBlock(fctx, contBlk);
-            let resLlvm = getValLlvmType(mctx.mcLayout, resTy);
-            emitMergedValue(fctx, resLlvm, @incomingRev)
+            emitSwitchArmsAndMerge(
+                mctx, fctx, predBlk, resTy, arms, armBlks, switchDefaultBlk, locals, inTail, pendingCellReuse, trmcOpt,
+                (st, arm) -> factBindPatVars(st, arm.caPat),
+                (arm, armLocals) -> bindAdtArmPat(arm, armLocals, switchDefaultBlk, isBorrowedContainer, adtStorageTy, isTagless),
+                (bypassBlk, contBlk) -> emitAdtCases(fctx, tagVal, switchDefaultBlk, switchCasePairs, bypassBlk, contBlk)
+            )
                 },
             }
         },
@@ -1887,7 +1905,7 @@ def genExpr(
     tm: TaggedTerm,
     locals: List (String, VarSlot),
     inTail: Bool
-): String = genExprWithOwnedResult(mctx, fctx, tm, locals, inTail, None)
+): String = genExprCore(mctx, fctx, tm, locals, inTail, None, None)
 
 def genExprWithOwnedResult(
     mctx: ModEmitCtx,
@@ -1896,7 +1914,19 @@ def genExprWithOwnedResult(
     locals: List (String, VarSlot),
     inTail: Bool,
     ownedResult: Option (Cell (Option LoweredBytes))
+): String = genExprCore(mctx, fctx, tm, locals, inTail, ownedResult, None)
+
+def genExprCore(
+    mctx: ModEmitCtx,
+    fctx: FnEmitCtx,
+    tm: TaggedTerm,
+    locals: List (String, VarSlot),
+    inTail: Bool,
+    ownedResult: Option (Cell (Option LoweredBytes)),
+    trmcOpt: Option NativeTrmcCtx
 ): String = {
+    let isTrmc = match trmcOpt { Some(_) -> true, None -> false };
+    let effInTail = if (isTrmc) false else inTail;
     // Consume `fcPendingLet` & `fcPendingCellReuse` immediately so subexpressions never inherit outer strategy!
     let directLetVar = @fctx.fcPendingLet;
     fctx.fcPendingLet <- None;
@@ -1910,7 +1940,7 @@ def genExprWithOwnedResult(
         fctx.fcCurSpan <- tm.tspan
     };
 
-    let inlinedFmtOpt = match tm.tnode {
+    let inlinedFmtOpt = if (isTrmc) None else match tm.tnode {
         TmIf(_, _, _) -> {
             let storage = match ownedResult { Some(_) -> OwnedStorage, None -> GcStorage };
             tryEmitInlinedIntToStrAlloc(mctx, fctx, tm, locals, storage)
@@ -1969,9 +1999,9 @@ def genExprWithOwnedResult(
             }
         },
 
-        TmBin(OpAnd, lhs, rhs) -> emitShortCircuitBool(mctx, fctx, true, lhs, rhs, locals, inTail),
+        TmBin(OpAnd, lhs, rhs) -> emitShortCircuitBool(mctx, fctx, true, lhs, rhs, locals, effInTail),
 
-        TmBin(OpOr, lhs, rhs) -> emitShortCircuitBool(mctx, fctx, false, lhs, rhs, locals, inTail),
+        TmBin(OpOr, lhs, rhs) -> emitShortCircuitBool(mctx, fctx, false, lhs, rhs, locals, effInTail),
 
         TmBin(OpAdd, lhs, rhs) if (isStringTerm(lhs)) ->
             match flattenStrConcatPartsCounting(mctx, lhs, rhs) {
@@ -2033,7 +2063,21 @@ def genExprWithOwnedResult(
         },
 
         TmLet(vd, val, exp) -> {
-            let floatedBytesPushOpt = match exp.tnode {
+            let trmcLetStepOpt = match trmcOpt {
+                Some(tctx) -> match tryMatchTrmcLetCtor(tctx.ntcPlan.tpFnName, tctx.ntcPlan.tpParamCount, tctx.ntcPlan.tpRetTy, tctx.ntcPlan.tpSkipLets, tm) {
+                    Some(step) -> Some((tctx, step)),
+                    None -> None,
+                },
+                None -> None,
+            };
+            match trmcLetStepOpt {
+                Some((tctx, step)) -> { emitTrmcCtorStep(mctx, fctx, tctx, step, locals); "null" },
+                None -> {
+            let expTrmcOpt = match trmcOpt {
+                Some(tctx) if (!mapContains(tctx.ntcPlan.tpSkipLets, vd.vname)) -> trmcOpt,
+                _ -> None,
+            };
+            let floatedBytesPushOpt = if (isTrmc) None else match exp.tnode {
                 TmApplyDir(pvd, Cons(bArg, Cons(sVarTm, Nil)))
                     if (match sVarTm.tnode { TmVar(sv) -> sv == vd.vname, _ -> false }
                         && match bArg.tnode { TmVar(bv) -> bv != vd.vname, _ -> false }
@@ -2041,7 +2085,7 @@ def genExprWithOwnedResult(
                         && isStringTerm(val)) ->
                     match matchBuiltinBytesPushStrVariant(mctx, pvd.vname) {
                         Some((pushStrFn, ensureExtraFnOpt)) -> match flattenSingleStrTermPartsCounting(mctx, val) {
-                            Some(parts) -> emitBytesPushStrFusedParts(mctx, fctx, pushStrFn, ensureExtraFnOpt, bArg, parts, locals, inTail),
+                            Some(parts) -> emitBytesPushStrFusedParts(mctx, fctx, pushStrFn, ensureExtraFnOpt, bArg, parts, locals, effInTail),
                             None -> None,
                         },
                         None -> None,
@@ -2095,12 +2139,18 @@ def genExprWithOwnedResult(
                             let (slot, dbgLtOpt) =
                                 if (mctx.mcDebug) {
                                     let slotPtr = emitEntryAlloca(fctx, vLlvmTy);
-                                    let (szBytes, _) = typeSizeAndAlignFor(mctx.mcLayout, vSidraTy, mctx.mcPtrSize);
-                                    let ltSz = if (szBytes > 0) szBytes else 8;
-                                    emitLifetimeStart(fctx, ltSz, slotPtr);
+                                    let dbgLt = match expTrmcOpt {
+                                        Some(_) -> None,
+                                        None -> {
+                                            let (szBytes, _) = typeSizeAndAlignFor(mctx.mcLayout, vSidraTy, mctx.mcPtrSize);
+                                            let ltSz = if (szBytes > 0) szBytes else 8;
+                                            emitLifetimeStart(fctx, ltSz, slotPtr);
+                                            Some((slotPtr, ltSz))
+                                        },
+                                    };
                                     dbgEmitLocalVar(mctx, fctx, vd.vname, vSidraTy, slotPtr, tm.tspan, 0);
                                     emitStore(fctx, vLlvmTy, initVal, slotPtr);
-                                    (VarSlot { vsPtr: slotPtr, vsLlvmTy: vLlvmTy, vsSidraTy: vSidraTy, vsOwnedFlag: flag, vsIsSsa: false, vsInlineCell: inheritedInline }, Some((slotPtr, ltSz)))
+                                    (VarSlot { vsPtr: slotPtr, vsLlvmTy: vLlvmTy, vsSidraTy: vSidraTy, vsOwnedFlag: flag, vsIsSsa: false, vsInlineCell: inheritedInline }, dbgLt)
                                 } else {
                                     (VarSlot { vsPtr: initVal, vsLlvmTy: vLlvmTy, vsSidraTy: vSidraTy, vsOwnedFlag: flag, vsIsSsa: true, vsInlineCell: inheritedInline }, None)
                                 };
@@ -2108,39 +2158,33 @@ def genExprWithOwnedResult(
                             (ownedVal, scopedVal, dbgLtOpt, Cons((vd.vname, slot), shadowedLocals))
                         },
                     };
-                    let factLetSavedOpt = match @fctx.fcRefState {
-                        Some(st) -> {
-                            let sEnv = factSnapshotEnv(st);
-                            let dirtyInVal = factWritesSince(st, factLogBeforeVal);
-                            factBindLet(st, vd.vname, vSidraTy, val, dirtyInVal);
-                            Some((st, sEnv))
-                        },
-                        None -> None,
-                    };
-                    let result = match finalOwnedSlot(fctx, vd.vname) {
-                        Some((cellSlot, payloadTy)) -> {
-                            let result = genExprWithOwnedResult(mctx, fctx, exp, innerLocals, false, ownedResult);
-                            if (!curBlockHasTerm(fctx)) emitScopeRelease(mctx, fctx, loadOwnedBuffer(fctx, cellSlot), payloadTy);
-                            result
-                        },
-                        None -> match scoped {
-                            Some(alloc) if (!owned && (match alloc.lbReleaseCond { Some(_) -> true, None -> false } || (!inTail && match alloc.lbStackSlot { Some(_) -> true, None -> false }))) -> {
-                                let result = genExprWithOwnedResult(mctx, fctx, exp, innerLocals, false, ownedResult);
-                                if (!curBlockHasTerm(fctx)) emitScopeRelease(mctx, fctx, alloc, vSidraTy);
-                                result
-                            },
-                            _ -> {
-                                let expInTail = inTail && match region { Some(_) -> false, None -> true } && match dbgSlotLifetimeOpt { Some(_) -> false, None -> true };
-                                fctx.fcPendingCellReuse <- pendingCellReuse;
-                                genExprWithOwnedResult(mctx, fctx, exp, innerLocals, expInTail, ownedResult)
-                            },
-                        },
-                    };
-                    forEach(dbgSlotLifetimeOpt, ((slotPtr, ltSz)) -> emitLifetimeEnd(fctx, ltSz, slotPtr));
-                    match factLetSavedOpt {
-                        Some((st, sEnv)) -> factRestoreEnv(st, sEnv),
-                        None -> (),
-                    };
+                    let result = withFactEnvScope(
+                        fctx,
+                        st -> factBindLet(st, vd.vname, vSidraTy, val, factWritesSince(st, factLogBeforeVal)),
+                        () -> {
+                            let r = match finalOwnedSlot(fctx, vd.vname) {
+                                Some((cellSlot, payloadTy)) -> {
+                                    let r0 = genExprWithOwnedResult(mctx, fctx, exp, innerLocals, false, ownedResult);
+                                    if (!curBlockHasTerm(fctx)) emitScopeRelease(mctx, fctx, loadOwnedBuffer(fctx, cellSlot), payloadTy);
+                                    r0
+                                },
+                                None -> match scoped {
+                                    Some(alloc) if (!owned && (match alloc.lbReleaseCond { Some(_) -> true, None -> false } || (!effInTail && match alloc.lbStackSlot { Some(_) -> true, None -> false }))) -> {
+                                        let r0 = genExprWithOwnedResult(mctx, fctx, exp, innerLocals, false, ownedResult);
+                                        if (!curBlockHasTerm(fctx)) emitScopeRelease(mctx, fctx, alloc, vSidraTy);
+                                        r0
+                                    },
+                                    _ -> {
+                                        let expInTail = effInTail && match region { Some(_) -> false, None -> true } && match dbgSlotLifetimeOpt { Some(_) -> false, None -> true };
+                                        fctx.fcPendingCellReuse <- pendingCellReuse;
+                                        genExprCore(mctx, fctx, exp, innerLocals, expInTail, ownedResult, expTrmcOpt)
+                                    },
+                                },
+                            };
+                            forEach(dbgSlotLifetimeOpt, ((slotPtr, ltSz)) -> emitLifetimeEnd(fctx, ltSz, slotPtr));
+                            r
+                        }
+                    );
                     match region {
                         Some((scope, handle)) -> {
                             if (!curBlockHasTerm(fctx)) {
@@ -2152,6 +2196,8 @@ def genExprWithOwnedResult(
                         None -> (),
                     };
                     result
+                },
+            }
                 },
             }
         },
@@ -2176,7 +2222,7 @@ def genExprWithOwnedResult(
                 _ -> schemeBody(tm.tscm),
             };
             let retLlvm = getFnRetLlvmType(mctx.mcLayout, retTy);
-            let callPrefix = if (inTail && !@fctx.fcHasAllocaAddr) "tail call " else "call ";
+            let callPrefix = if (effInTail && !@fctx.fcHasAllocaAddr) "tail call " else "call ";
             let suspendNoInlineAttr = if (@fctx.fcMaySuspend) " noinline" else "";
             let clsRes = if (retLlvm == "void") {
                 emitLine(fctx, callPrefix + "void " + fnEntry + "(" + typedArgsStr + ")" + suspendNoInlineAttr);
@@ -2184,11 +2230,17 @@ def genExprWithOwnedResult(
             } else {
                 emitAssign(fctx, callPrefix + retLlvm + " " + fnEntry + "(" + typedArgsStr + ")" + suspendNoInlineAttr)
             };
-            if (!inTail && mapContains(@mctx.mcPostCallSafepointFns, fctx.fcName) && @fctx.fcPostContNeed) emitGcSafepointPoll(mctx, fctx);
+            if (!effInTail && mapContains(@mctx.mcPostCallSafepointFns, fctx.fcName) && @fctx.fcPostContNeed) emitGcSafepointPoll(mctx, fctx);
             clsRes
         },
 
-        TmApplyDir(funDecl, args) -> {
+        TmApplyDir(funDecl, args) -> match trmcOpt {
+            Some(tctx) if (funDecl.vname == tctx.ntcPlan.tpFnName && listLen(args) == tctx.ntcPlan.tpParamCount) -> {
+                let argVals = listMap(args, (a: TaggedTerm) -> genExpr(mctx, fctx, a, locals, false));
+                emitTrmcStoreParamsAndLoop(fctx, tctx, argVals);
+                "null"
+            },
+            _ -> {
             let calleeName = funDecl.vname;
             let retSidraTy = schemeBody(tm.tscm);
             let isShadowed = !strStartsWith(calleeName, "__sdr_")
@@ -2355,7 +2407,7 @@ def genExprWithOwnedResult(
                                 emitAssign(fctx, callHead)
                             };
                         if (useBlocking) emitLine(fctx, "notail call void " + gcCallee(mctx, "gc_leave_blocking") + "()")
-                        else if (!inTail && mapContains(@mctx.mcPostCallSafepointFns, fctx.fcName) && @fctx.fcPostContNeed) emitGcSafepointPoll(mctx, fctx);
+                        else if (!effInTail && mapContains(@mctx.mcPostCallSafepointFns, fctx.fcName) && @fctx.fcPostContNeed) emitGcSafepointPoll(mctx, fctx);
                         forEach(listRev(@keepAliveFpsRev), fpReg -> {
                             emitLine(fctx, "call void asm sideeffect \"\", \"r,~{memory}\"(ptr " + fpReg + ")")
                         });
@@ -2388,7 +2440,7 @@ def genExprWithOwnedResult(
                             _ -> emitWrapTransparentNewtype(mctx, fctx, extRetTy, innerResVal),
                         }
                     },
-                    None -> match tryEmitBuiltinDirectOverride(mctx, fctx, calleeName, args, retSidraTy, locals, inTail, ownedResult) {
+                    None -> match tryEmitBuiltinDirectOverride(mctx, fctx, calleeName, args, retSidraTy, locals, effInTail, ownedResult) {
                         Some(fastVal) -> fastVal,
                         None -> {
                             let savedDirPost = @fctx.fcPostContNeed;
@@ -2457,7 +2509,7 @@ def genExprWithOwnedResult(
                             let isNoTailTarget = mapContains(mctx.mcNoTailFns, calleeName);
                             let callPrefix =
                                 (if (isNoTailTarget) "notail call "
-                                 else if (inTail && !isIoFn && !@fctx.fcHasAllocaAddr) "tail call "
+                                 else if (effInTail && !isIoFn && !@fctx.fcHasAllocaAddr) "tail call "
                                  else "call ") + ccSuffix;
                             let suspendNoInlineAttr =
                                 if (@fctx.fcMaySuspend && !mapContains(@mctx.mcMaySuspendFns, calleeName)) " noinline"
@@ -2479,7 +2531,7 @@ def genExprWithOwnedResult(
                                 let rangeSuffix = if (strLen(callRangeMeta) > 0) ", !range " + callRangeMeta else "";
                                 emitAssign(fctx, callPrefix + retLlvm + " " + targetSym + "(" + typedArgsStr + ")" + suspendNoInlineAttr + rangeSuffix)
                             };
-                            if (!inTail && mapContains(@mctx.mcPostCallSafepointFns, fctx.fcName) && @fctx.fcPostContNeed
+                            if (!effInTail && mapContains(@mctx.mcPostCallSafepointFns, fctx.fcName) && @fctx.fcPostContNeed
                                 && (isSameCyclicScc(mctx, fctx.fcName, calleeName) || mapContains(@mctx.mcCanReachCallback, calleeName))) {
                                 emitGcSafepointPoll(mctx, fctx)
                             };
@@ -2488,45 +2540,37 @@ def genExprWithOwnedResult(
                     },
                 },
             }
+            },
         },
 
         TmBlock(items) -> {
             let n = listLen(items);
-            let ret = cell "0";
-            let savedPost = @fctx.fcPostContNeed;
-            if (shouldTrackPostCont(mctx, fctx)) {
-                let needs = computeListSuffixPostNeeds(mctx, @fctx.fcScopePlans, items, savedPost);
-                let curNeeds = cell needs;
-                eachListIndexed(items, (i: Int, it: TaggedTerm) -> {
-                    let itemNeed = match @curNeeds {
-                        Cons(x, xs) -> { curNeeds <- xs; x },
-                        Nil -> savedPost,
-                    };
-                    fctx.fcPostContNeed <- itemNeed;
-                    if (i + 1 == n) fctx.fcPendingCellReuse <- pendingCellReuse;
-                    ret <- genExpr(mctx, fctx, it, locals, inTail && (i + 1 == n))
-                });
-                fctx.fcPostContNeed <- savedPost
+            if (n == 0) {
+                if (isTrmc) "null" else "0"
             } else {
+                let ret = cell "0";
+                let savedPost = @fctx.fcPostContNeed;
+                let trackPost = shouldTrackPostCont(mctx, fctx);
+                let curNeeds = cell (if (trackPost) computeListSuffixPostNeeds(mctx, @fctx.fcScopePlans, items, savedPost) else Nil);
                 eachListIndexed(items, (i: Int, it: TaggedTerm) -> {
-                    if (i + 1 == n) fctx.fcPendingCellReuse <- pendingCellReuse;
-                    ret <- genExpr(mctx, fctx, it, locals, inTail && (i + 1 == n))
-                })
-            };
-            @ret
+                    if (trackPost) {
+                        fctx.fcPostContNeed <- match @curNeeds {
+                            Cons(x, xs) -> { curNeeds <- xs; x },
+                            Nil -> savedPost,
+                        }
+                    };
+                    let isLast = i + 1 == n;
+                    if (isLast) fctx.fcPendingCellReuse <- pendingCellReuse;
+                    ret <- genExprCore(mctx, fctx, it, locals, effInTail && isLast, None, if (isLast) trmcOpt else None)
+                });
+                if (trackPost) fctx.fcPostContNeed <- savedPost;
+                @ret
+            }
         },
 
         TmMakeCls(vd, cls, exp) -> {
             let clsTy = schemeBody(vd.vscm);
-            let factClsSavedOpt = match @fctx.fcRefState {
-                Some(st) -> {
-                    let sEnv = factSnapshotEnv(st);
-                    factBindFresh(st, vd.vname);
-                    Some((st, sEnv))
-                },
-                None -> None,
-            };
-            let res = match cls.clsFvs {
+            withFactEnvScope(fctx, st -> factBindFresh(st, vd.vname), () -> match cls.clsFvs {
                 Nil -> {
                     let staticCls = emitStaticClosureConst(mctx, cls.clsEntry);
                     let clsSlot =
@@ -2537,7 +2581,7 @@ def genExprWithOwnedResult(
                         } else {
                             VarSlot { vsPtr: staticCls, vsLlvmTy: "ptr", vsSidraTy: clsTy, vsOwnedFlag: None, vsIsSsa: true, vsInlineCell: None }
                         };
-                    genExpr(mctx, fctx, exp, Cons((vd.vname, clsSlot), locals), inTail)
+                    genExprCore(mctx, fctx, exp, Cons((vd.vname, clsSlot), locals), effInTail, None, trmcOpt)
                 },
                 _ -> {
                     let stackAlloc = isStackAlloc(mctx.mcEscape, fctx.fcName, vd.vname);
@@ -2592,22 +2636,17 @@ def genExprWithOwnedResult(
                         };
                         idx <- i + 1
                     });
-                    genExpr(mctx, fctx, exp, extLocals, inTail && !stackAlloc)
+                    genExprCore(mctx, fctx, exp, extLocals, effInTail && !stackAlloc, None, trmcOpt)
                 },
-            };
-            match factClsSavedOpt {
-                Some((st, sEnv)) -> factRestoreEnv(st, sEnv),
-                None -> (),
-            };
-            res
+            })
         },
 
         TmIf(c, t, e) ->
             match if (mctx.mcIsLayoutOnly) None else factEvalBoolConst(@fctx.fcRefState, c) {
                 Some(constCond) -> {
                     recordRefBranchFolded(mctx);
-                    if (constCond) genExprWithOwnedResult(mctx, fctx, t, locals, inTail, ownedResult)
-                    else genExprWithOwnedResult(mctx, fctx, e, locals, inTail, ownedResult)
+                    if (constCond) genExprCore(mctx, fctx, t, locals, effInTail, ownedResult, trmcOpt)
+                    else genExprCore(mctx, fctx, e, locals, effInTail, ownedResult, trmcOpt)
                 },
                 None -> {
             let savedPost = @fctx.fcPostContNeed;
@@ -2644,7 +2683,7 @@ def genExprWithOwnedResult(
                 },
                 None -> 0,
             };
-            let thenVal = genExpr(mctx, fctx, t, locals, inTail);
+            let thenVal = genExprCore(mctx, fctx, t, locals, effInTail, None, trmcOpt);
             let thenReuseDelta = extractReuseConsumedDelta(fctx, reuseMark);
             let factAfterT = match factIfSnapOpt {
                 Some((st, _, _, _, _)) -> Some((factSnapshotEnv(st), factSnapshotCells(st), factWritesSince(st, logBeforeT), factGetDiverged(st))),
@@ -2668,7 +2707,7 @@ def genExprWithOwnedResult(
                 },
                 None -> 0,
             };
-            let elseVal = genExpr(mctx, fctx, e, locals, inTail);
+            let elseVal = genExprCore(mctx, fctx, e, locals, effInTail, None, trmcOpt);
             commitReuseConsumedList(fctx, thenReuseDelta);
             let factAfterE = match factIfSnapOpt {
                 Some((st, _, _, _, _)) -> Some((factSnapshotEnv(st), factSnapshotCells(st), factWritesSince(st, logBeforeE), factGetDiverged(st))),
@@ -2698,18 +2737,11 @@ def genExprWithOwnedResult(
             };
 
             let resLlvm = getValLlvmType(mctx.mcLayout, schemeBody(tm.tscm));
-            if (thenTerm && elseTerm) {
-                setInsertBlock(fctx, entryEndBlk);
-                emitCondBr(fctx, condVal, thenBlk, elseBlk);
-                setInsertBlock(fctx, elseEnd);
-                llvmZeroValue(resLlvm)
-            } else {
-                emitSelectOrPhi2(
-                    mctx, fctx, entryEndBlk, condVal, resLlvm, "if.cont",
-                    thenBlk, thenVal, thenEnd, thenTerm, thenEmpty,
-                    elseBlk, elseVal, elseEnd, elseTerm, elseEmpty
-                )
-            }
+            emitSelectOrPhi2(
+                mctx, fctx, entryEndBlk, condVal, resLlvm, "if.cont",
+                thenBlk, thenVal, thenEnd, thenTerm, thenEmpty,
+                elseBlk, elseVal, elseEnd, elseTerm, elseEmpty
+            )
                 },
             },
 
@@ -2784,6 +2816,16 @@ def genExprWithOwnedResult(
         },
 
         TmMakeData(adtName, tag, fields, fieldTys, typeArgs) -> {
+            let trmcDirectOpt = match trmcOpt {
+                Some(tctx) -> match tryMatchTrmcDirectCtor(tctx.ntcPlan.tpFnName, tctx.ntcPlan.tpParamCount, tctx.ntcPlan.tpRetTy, tm) {
+                    Some(step) -> Some((tctx, step)),
+                    None -> None,
+                },
+                None -> None,
+            };
+            match trmcDirectOpt {
+                Some((tctx, step)) -> { emitTrmcCtorStep(mctx, fctx, tctx, step, locals); "null" },
+                None -> {
             let savedPost = @fctx.fcPostContNeed;
             let resTy = schemeBody(tm.tscm);
             match unboxedAdtSpec(mctx.mcLayout, resTy) {
@@ -2958,6 +3000,8 @@ def genExprWithOwnedResult(
                     },
                 },
             }
+                },
+            }
         },
 
         TmGetTag(node) -> {
@@ -3009,26 +3053,18 @@ def genExprWithOwnedResult(
             match staticBoolFoldOpt {
                 Some(arm) -> {
                     recordRefBranchFolded(mctx);
-                    let armLocals = cell locals;
-                    let factArmEnvOpt = match @fctx.fcRefState {
-                        Some(st) -> {
-                            let sEnv = factSnapshotEnv(st);
-                            factBindMatchArmVar(st, scrut, arm.caPat, BceDirtyNone);
-                            Some((st, sEnv))
-                        },
-                        None -> None,
-                    };
-                    match arm.caPat {
-                        PatVar(vname, _) -> {
-                            let scrutVal = genExpr(mctx, fctx, scrut, locals, false);
-                            let scrutTy = schemeBody(scrut.tscm);
-                            emitPatternCheckWithMode(mctx, fctx, scrutVal, scrutTy, arm.caPat, armLocals, -1, false)
-                        },
-                        _ -> (),
-                    };
-                    let res = genExpr(mctx, fctx, arm.caBody, @armLocals, inTail);
-                    match factArmEnvOpt { Some((st, sEnv)) -> factRestoreEnv(st, sEnv), None -> () };
-                    res
+                    withFactEnvScope(fctx, st -> factBindMatchArmVar(st, scrut, arm.caPat, BceDirtyNone), () -> {
+                        let armLocals = cell locals;
+                        match arm.caPat {
+                            PatVar(_, _) -> {
+                                let scrutVal = genExpr(mctx, fctx, scrut, locals, false);
+                                let scrutTy = schemeBody(scrut.tscm);
+                                emitPatternCheckWithMode(mctx, fctx, scrutVal, scrutTy, arm.caPat, armLocals, -1, false)
+                            },
+                            _ -> (),
+                        };
+                        genExprCore(mctx, fctx, arm.caBody, @armLocals, effInTail, None, trmcOpt)
+                    })
                 },
                 None -> {
             let savedPost = @fctx.fcPostContNeed;
@@ -3058,31 +3094,19 @@ def genExprWithOwnedResult(
             let scrutTy = schemeBody(scrut.tscm);
             let borrowedContainer = isContainerBorrowedScrut(fctx, mctx, scrut);
             match arms {
-                Cons(arm, Nil) if (isInfallibleArm(mctx, scrutTy, arm)) -> {
-                    let factArmEnvOpt = match @fctx.fcRefState {
-                        Some(st) -> {
-                            let sEnv = factSnapshotEnv(st);
-                            factBindMatchArmVar(st, scrut, arm.caPat, bceMakeDirtyCells(dirtyScrut));
-                            Some((st, sEnv))
-                        },
-                        None -> None,
-                    };
-                    let armLocals = cell locals;
-                    emitPatternCheckWithMode(mctx, fctx, scrutVal, scrutTy, arm.caPat, armLocals, -1, borrowedContainer);
-                    fctx.fcPendingCellReuse <- pendingCellReuse;
-                    let res = genExpr(mctx, fctx, arm.caBody, @armLocals, inTail);
-                    match factArmEnvOpt {
-                        Some((st, sEnv)) -> factRestoreEnv(st, sEnv),
-                        None -> (),
-                    };
-                    res
-                },
+                Cons(arm, Nil) if (isInfallibleArm(mctx, scrutTy, arm)) ->
+                    withFactEnvScope(fctx, st -> factBindMatchArmVar(st, scrut, arm.caPat, bceMakeDirtyCells(dirtyScrut)), () -> {
+                        let armLocals = cell locals;
+                        emitPatternCheckWithMode(mctx, fctx, scrutVal, scrutTy, arm.caPat, armLocals, -1, borrowedContainer);
+                        fctx.fcPendingCellReuse <- pendingCellReuse;
+                        genExprCore(mctx, fctx, arm.caBody, @armLocals, effInTail, None, trmcOpt)
+                    }),
                 _ -> if (canEmitAdtSwitch(mctx, scrutTy, arms)) {
                     fctx.fcPendingCellReuse <- pendingCellReuse;
-                    emitAdtSwitchMatch(mctx, fctx, scrutVal, scrutTy, borrowedContainer, schemeBody(tm.tscm), arms, locals, inTail)
+                    emitAdtSwitchMatch(mctx, fctx, scrutVal, scrutTy, borrowedContainer, schemeBody(tm.tscm), arms, locals, effInTail, trmcOpt)
                 } else if (canEmitIntLitSwitch(scrutTy, arms)) {
                     fctx.fcPendingCellReuse <- pendingCellReuse;
-                    emitIntLitSwitchMatch(mctx, fctx, scrut, dirtyScrut, scrutVal, scrutTy, schemeBody(tm.tscm), arms, locals, inTail)
+                    emitIntLitSwitchMatch(mctx, fctx, scrut, dirtyScrut, scrutVal, scrutTy, schemeBody(tm.tscm), arms, locals, effInTail, trmcOpt)
                 } else {
             let factMatchSnapOpt = match @fctx.fcRefState {
                 Some(st) -> {
@@ -3092,7 +3116,11 @@ def genExprWithOwnedResult(
                 None -> None,
             };
             let allArmsDiv = cell true;
-            let contBlk = appendBlock(fctx, "match.cont");
+            let contBlkCell = cell (-1);
+            let getContBlk = () -> {
+                if (@contBlkCell < 0) contBlkCell <- appendBlock(fctx, "match.cont");
+                @contBlkCell
+            };
             let lastInfallible = match lastCoreArm(arms) {
                 Some(la) -> isInfallibleArm(mctx, scrutTy, la),
                 None -> false,
@@ -3160,7 +3188,7 @@ def genExprWithOwnedResult(
 
                 fctx.fcPostContNeed <- savedPost;
                 fctx.fcPendingCellReuse <- pendingCellReuse;
-                let bodyVal = genExpr(mctx, fctx, arm.caBody, @armLocals, inTail);
+                let bodyVal = genExprCore(mctx, fctx, arm.caBody, @armLocals, effInTail, None, trmcOpt);
                 armReuseDeltasRev <- Cons(extractReuseConsumedDelta(fctx, reuseMark), @armReuseDeltasRev);
                 let bodyEnd = getInsertBlock(fctx);
                 let isTerm = curBlockHasTerm(fctx);
@@ -3169,7 +3197,7 @@ def genExprWithOwnedResult(
                     None -> (),
                 };
                 if (!isTerm) {
-                    emitBr(fctx, contBlk);
+                    emitBr(fctx, getContBlk());
                     incomingRev <- Cons((bodyVal, blockLabel(fctx, bodyEnd)), @incomingRev)
                 }
             });
@@ -3184,15 +3212,21 @@ def genExprWithOwnedResult(
             };
 
             fctx.fcPostContNeed <- savedPost;
-            setInsertBlock(fctx, contBlk);
             let resLlvm = getValLlvmType(mctx.mcLayout, schemeBody(tm.tscm));
-            emitMergedValue(fctx, resLlvm, @incomingRev)
+            if (@contBlkCell >= 0) {
+                setInsertBlock(fctx, @contBlkCell);
+                emitMergedValue(fctx, resLlvm, @incomingRev)
+            } else llvmZeroValue(resLlvm)
             },
             }
                 },
             }
         },
     },
+    };
+    match trmcOpt {
+        Some(tctx) -> emitTrmcBaseReturn(fctx, tctx, exprRes),
+        None -> (),
     };
     fctx.fcCurLocId <- prevLoc;
     fctx.fcCurSpan <- prevSpan;
@@ -4400,53 +4434,38 @@ def emitTrmcCtorStep(
     let numFields = listLen(step.tcsFields);
     let fieldVals: MutArray String = arrayNew(numFields, "null");
     let recArgValsCell: Cell (List String) = cell Nil;
-    if (step.tcsIsLetForm) {
-        recArgValsCell <- listMap(step.tcsRecArgs, (a: TaggedTerm) -> genExpr(mctx, fctx, a, locals, false));
-        eachListIndexed(step.tcsFields, (i: Int, f: TaggedTerm) -> {
-            if (i != step.tcsHoleIdx) {
-                arraySet(fieldVals, i, genExpr(mctx, fctx, f, locals, false))
-            }
-        })
-    } else {
-        eachListIndexed(step.tcsFields, (i: Int, f: TaggedTerm) -> {
-            if (i == step.tcsHoleIdx) {
-                recArgValsCell <- listMap(step.tcsRecArgs, (a: TaggedTerm) -> genExpr(mctx, fctx, a, locals, false))
-            } else {
-                arraySet(fieldVals, i, genExpr(mctx, fctx, f, locals, false))
-            }
-        })
-    };
+    let evalRecArgs = () -> recArgValsCell <- listMap(step.tcsRecArgs, (a: TaggedTerm) -> genExpr(mctx, fctx, a, locals, false));
+    if (step.tcsIsLetForm) evalRecArgs();
+    eachListIndexed(step.tcsFields, (i: Int, f: TaggedTerm) -> {
+        if (i == step.tcsHoleIdx) {
+            if (!step.tcsIsLetForm) evalRecArgs()
+        } else {
+            arraySet(fieldVals, i, genExpr(mctx, fctx, f, locals, false))
+        }
+    });
 
     // Allocate boxed ADT node and initialize ALL fields (setting hole slot to `null`
     // immediately so moving GC never observes uninitialized memory in that GC-pointer slot).
-    let nodePtr = match nullableBoxedAdtSpec(mctx.mcLayout, tctx.ntcPlan.tpRetTy) {
+    let (nodePtr, payloadStructTy, payloadBasePtr) = match nullableBoxedAdtSpec(mctx.mcLayout, tctx.ntcPlan.tpRetTy) {
         Some(nb) -> {
-            let (payloadStructTy, adtByteSz, _) = getNullableBoxedPayloadLayout(mctx.mcLayout, nb, mctx.mcPtrSize);
+            let (pStructTy, adtByteSz, _) = getNullableBoxedPayloadLayout(mctx.mcLayout, nb, mctx.mcPtrSize);
             let p = emitGcAllocForFields(mctx, fctx, adtByteSz, step.tcsFieldTys, 0);
-            eachListIndexed(step.tcsFieldTys, (i: Int, fgt: Type) -> {
-                let fPtr = emitStructFieldPtr(fctx, payloadStructTy, p, i);
-                if (i == step.tcsHoleIdx) emitStoreMeta(fctx, "ptr", "null", fPtr, tbaaAdtField(mctx, false))
-                else if (isNoscanElemType(mctx.mcLayout, fgt)) emitInvariantStoreMeta(fctx, getValLlvmType(mctx.mcLayout, fgt), arrayGet(fieldVals, i), fPtr, tbaaAdtField(mctx, true))
-                else emitStoreMeta(fctx, getValLlvmType(mctx.mcLayout, fgt), arrayGet(fieldVals, i), fPtr, tbaaAdtField(mctx, false))
-            });
-            p
+            (p, pStructTy, p)
         },
         None -> {
             let (adtStorageTy, adtByteSz) = emittedAdtStorage(mctx, step.tcsAdtName, step.tcsTypeArgs);
             let p = emitGcAllocForFields(mctx, fctx, adtByteSz, step.tcsFieldTys, 8);
             let tagPtr = emitStructFieldPtr(fctx, adtStorageTy, p, 0);
             emitInvariantStoreMeta(fctx, "i32", intToStr(step.tcsTag), tagPtr, tbaaAdtTag(mctx));
-            let payloadPtr = emitStructFieldPtr(fctx, adtStorageTy, p, 1);
-            let payloadStructTy = formatLlvmStructType(mapValLlvmTypes(mctx.mcLayout, step.tcsFieldTys));
-            eachListIndexed(step.tcsFieldTys, (i: Int, fgt: Type) -> {
-                let fPtr = emitStructFieldPtr(fctx, payloadStructTy, payloadPtr, i);
-                if (i == step.tcsHoleIdx) emitStoreMeta(fctx, "ptr", "null", fPtr, tbaaAdtField(mctx, false))
-                else if (isNoscanElemType(mctx.mcLayout, fgt)) emitInvariantStoreMeta(fctx, getValLlvmType(mctx.mcLayout, fgt), arrayGet(fieldVals, i), fPtr, tbaaAdtField(mctx, true))
-                else emitStoreMeta(fctx, getValLlvmType(mctx.mcLayout, fgt), arrayGet(fieldVals, i), fPtr, tbaaAdtField(mctx, false))
-            });
-            p
+            (p, formatLlvmStructType(mapValLlvmTypes(mctx.mcLayout, step.tcsFieldTys)), emitStructFieldPtr(fctx, adtStorageTy, p, 1))
         },
     };
+    eachListIndexed(step.tcsFieldTys, (i: Int, fgt: Type) -> {
+        let fPtr = emitStructFieldPtr(fctx, payloadStructTy, payloadBasePtr, i);
+        if (i == step.tcsHoleIdx) emitStoreMeta(fctx, "ptr", "null", fPtr, tbaaAdtField(mctx, false))
+        else if (isNoscanElemType(mctx.mcLayout, fgt)) emitInvariantStoreMeta(fctx, getValLlvmType(mctx.mcLayout, fgt), arrayGet(fieldVals, i), fPtr, tbaaAdtField(mctx, true))
+        else emitStoreMeta(fctx, getValLlvmType(mctx.mcLayout, fgt), arrayGet(fieldVals, i), fPtr, tbaaAdtField(mctx, false))
+    });
 
     let prevCur = emitLoad(fctx, "ptr", tctx.ntcPrevSlot);
     let isFirst = emitAssign(fctx, "icmp eq ptr " + prevCur + ", null");
@@ -4473,447 +4492,6 @@ def emitTrmcCtorStep(
         None -> (),
     };
     emitTrmcStoreParamsAndLoop(fctx, tctx, @recArgValsCell)
-}
-
-def emitTrmcAdtSwitchMatch(
-    mctx: ModEmitCtx,
-    fctx: FnEmitCtx,
-    tctx: NativeTrmcCtx,
-    scrutVal: String,
-    scrutTy: Type,
-    isBorrowedContainer: Bool,
-    arms: List CoreArm,
-    locals: List (String, VarSlot)
-): Void = {
-    let (adtName, typeArgs) = extractAdtNameAndArgs(mctx.mcAdtReg, scrutTy, "");
-    fctx.fcPendingCellReuse <- None;
-    match mapGet(mctx.mcAdtReg, adtName) {
-        None -> emitTermLine(fctx, "unreachable"),
-        Some(ainfo) -> {
-            let unboxSpecOpt = unboxedAdtSpec(mctx.mcLayout, scrutTy);
-            let nullableSpecOpt = nullableBoxedAdtSpec(mctx.mcLayout, scrutTy);
-            let scrutStructLlvm = getValLlvmType(mctx.mcLayout, scrutTy);
-            let nullCheckSpecOpt = match unboxSpecOpt {
-                Some(spec) if (spec.uaNullNiche) -> Some((nullNicheSentinelVal(mctx.mcPtrSize, spec), spec.uaNullTag, spec.uaSomeTag)),
-                _ -> match nullableSpecOpt {
-                    Some(nb) -> Some(("null", nb.nbNullTag, nb.nbPayloadTag)),
-                    None -> None,
-                },
-            };
-            match nullCheckSpecOpt {
-                Some((sentinel, nullTag, _)) -> {
-                    let isTagless = match nullableSpecOpt { Some(_) -> true, None -> false };
-                    let nullArmCell: Cell (Option CoreArm) = cell None;
-                    let payloadArmCell: Cell (Option CoreArm) = cell None;
-                    let defaultArmCell: Cell (Option CoreArm) = cell None;
-                    forEach(arms, (arm: CoreArm) -> match arm.caPat {
-                        PatCtor(cname, _) -> match findVariantByName(ainfo.variants, cname) {
-                            Some(vinfo) ->
-                                if (vinfo.tag == nullTag) nullArmCell <- Some(arm)
-                                else payloadArmCell <- Some(arm),
-                            None -> (),
-                        },
-                        _ -> defaultArmCell <- Some(arm),
-                    });
-                    let nullArmEff = match @nullArmCell { Some(a) -> Some(a), None -> @defaultArmCell };
-                    let payloadArmEff = match @payloadArmCell { Some(a) -> Some(a), None -> @defaultArmCell };
-                    let isNull = emitAssign(fctx, "icmp eq ptr " + scrutVal + ", " + sentinel);
-                    let nullBlk = match nullArmEff { Some(_) -> appendBlock(fctx, "trmc.br.null"), None -> getOrCreateMatchFailBlk(fctx) };
-                    let payloadBlk = match payloadArmEff { Some(_) -> appendBlock(fctx, "trmc.br.some"), None -> getOrCreateMatchFailBlk(fctx) };
-                    emitCondBr(fctx, isNull, nullBlk, payloadBlk);
-                    let factTrmcNullSnapOpt = factSnapshotBranchOpt(@fctx.fcRefState);
-                    let emitTrmcArm = (armOpt: Option CoreArm, ablk: Int) -> match armOpt {
-                        None -> (),
-                        Some(arm) -> {
-                            forEach(factRestoreBranchArm(factTrmcNullSnapOpt), st -> factBindPatVars(st, arm.caPat));
-                            setInsertBlock(fctx, ablk);
-                            let armLocals = cell locals;
-                            match arm.caPat {
-                                PatCtor(cname, subPats) -> match findVariantByName(ainfo.variants, cname) {
-                                    Some(vinfo) -> match unboxSpecOpt {
-                                        Some(spec) -> bindUnboxedCtorSubPats(mctx, fctx, scrutVal, scrutStructLlvm, spec, vinfo.tag, subPats, armLocals, ablk),
-                                        None -> bindCtorSubPats(mctx, fctx, scrutVal, scrutTy, false, "", isTagless, ainfo, typeArgs, vinfo, subPats, armLocals, ablk),
-                                    },
-                                    None -> (),
-                                },
-                                PatVar(vname, sp) -> emitPatternCheck(mctx, fctx, scrutVal, scrutTy, PatVar(vname, sp), armLocals, ablk),
-                                _ -> (),
-                            };
-                            emitTrmcTail(mctx, fctx, tctx, arm.caBody, @armLocals)
-                        },
-                    };
-                    emitTrmcArm(nullArmEff, nullBlk);
-                    emitTrmcArm(payloadArmEff, payloadBlk);
-                    factFinishBranchOpt(factTrmcNullSnapOpt, false)
-                },
-                None -> {
-            let (adtStorageTy, isTagless, tagVal) = match unboxSpecOpt {
-                Some(spec) -> ("", false, emitExtractUnboxedTag(mctx, fctx, spec, scrutStructLlvm, scrutVal)),
-                None -> {
-                    if (isBorrowedContainer && listLen(ainfo.variants) == 1) ("", true, "0")
-                    else {
-                        let (stTy, _) = emittedAdtStorage(mctx, adtName, typeArgs);
-                        let tagPtr = emitStructFieldPtr(fctx, stTy, scrutVal, 0);
-                        (stTy, false, emitInvariantLoadMeta(fctx, "i32", tagPtr, tbaaAdtTag(mctx), rangeMetaAdtTag(mctx, listLen(ainfo.variants))))
-                    }
-                },
-            };
-
-            let armBlks: Vec Int = vecNew();
-            let defaultBlkCell = cell (-1);
-            let ctorTagsRev: Cell (List (Int, Int)) = cell Nil;
-            forEach(arms, (arm: CoreArm) -> {
-                let ablk = appendBlock(fctx, "trmc.sw.arm");
-                vecPush(armBlks, ablk);
-                match arm.caPat {
-                    PatCtor(cname, _) -> match findVariantByName(ainfo.variants, cname) {
-                        Some(vinfo) -> ctorTagsRev <- Cons((vinfo.tag, ablk), @ctorTagsRev),
-                        None -> (),
-                    },
-                    _ -> defaultBlkCell <- ablk,
-                }
-            });
-
-            let hasDefault = @defaultBlkCell >= 0;
-            let ctorPairs = listRev(@ctorTagsRev);
-            let allVariantsCovered = !hasDefault && listLen(ctorPairs) == listLen(ainfo.variants) && listLen(ctorPairs) >= 2;
-            let (switchDefaultBlk, switchCasePairs) =
-                if (hasDefault) (@defaultBlkCell, ctorPairs)
-                else if (allVariantsCovered) match @ctorTagsRev {
-                    Cons((_, lastBlk), prevRev) -> (lastBlk, listRev(prevRev)),
-                    Nil -> (getOrCreateMatchFailBlk(fctx), ctorPairs),
-                } else (getOrCreateMatchFailBlk(fctx), ctorPairs);
-            emitAdtCases(fctx, tagVal, switchDefaultBlk, switchCasePairs, -1, -1);
-
-            let factTrmcSwSnapOpt = factSnapshotBranchOpt(@fctx.fcRefState);
-            eachListIndexed(arms, (i: Int, arm: CoreArm) -> {
-                forEach(factRestoreBranchArm(factTrmcSwSnapOpt), st -> factBindPatVars(st, arm.caPat));
-                setInsertBlock(fctx, vecGetOr(armBlks, i, switchDefaultBlk));
-                let armLocals = cell locals;
-                match arm.caPat {
-                    PatCtor(cname, subPats) -> match findVariantByName(ainfo.variants, cname) {
-                        Some(vinfo) -> match unboxSpecOpt {
-                            Some(spec) -> bindUnboxedCtorSubPats(mctx, fctx, scrutVal, scrutStructLlvm, spec, vinfo.tag, subPats, armLocals, switchDefaultBlk),
-                            None -> bindCtorSubPats(mctx, fctx, scrutVal, scrutTy, isBorrowedContainer, adtStorageTy, isTagless, ainfo, typeArgs, vinfo, subPats, armLocals, switchDefaultBlk),
-                        },
-                        None -> (),
-                    },
-                    PatVar(vname, sp) -> emitPatternCheck(mctx, fctx, scrutVal, scrutTy, PatVar(vname, sp), armLocals, switchDefaultBlk),
-                    _ -> (),
-                };
-                emitTrmcTail(mctx, fctx, tctx, arm.caBody, @armLocals)
-            });
-            factFinishBranchOpt(factTrmcSwSnapOpt, false)
-                },
-            }
-        },
-    }
-}
-
-def emitTrmcTail(
-    mctx: ModEmitCtx,
-    fctx: FnEmitCtx,
-    tctx: NativeTrmcCtx,
-    tm: TaggedTerm,
-    locals: List (String, VarSlot)
-): Void = {
-    let prevLoc = @fctx.fcCurLocId;
-    let prevSpan = @fctx.fcCurSpan;
-    if (fctx.fcDebug && tm.tspan.fileId != 0) {
-        fctx.fcCurLocId <- dbgGetOrCreateLoc(mctx, fctx, tm.tspan);
-        fctx.fcCurSpan <- tm.tspan
-    };
-    match tm.tnode {
-    TmBlock(items) -> {
-        let n = listLen(items);
-        if (n == 0) {
-            emitTrmcBaseReturn(fctx, tctx, "null")
-        } else {
-            eachListIndexed(items, (i: Int, it: TaggedTerm) -> {
-                if (i + 1 == n) emitTrmcTail(mctx, fctx, tctx, it, locals)
-                else { let _ = genExpr(mctx, fctx, it, locals, false); () }
-            })
-        }
-    },
-    TmLet(vd, val, exp) ->
-        match tryMatchTrmcLetCtor(tctx.ntcPlan.tpFnName, tctx.ntcPlan.tpParamCount, tctx.ntcPlan.tpRetTy, tctx.ntcPlan.tpSkipLets, tm) {
-            Some(step) -> emitTrmcCtorStep(mctx, fctx, tctx, step, locals),
-            None ->
-                if (mapContains(tctx.ntcPlan.tpSkipLets, vd.vname)) {
-                    let baseVal = genExpr(mctx, fctx, tm, locals, false);
-                    emitTrmcBaseReturn(fctx, tctx, baseVal)
-                } else {
-                    let factLogBeforeVal = factMarkWritesOpt(@fctx.fcRefState);
-                    let innerLocals = match tryEmitDeferredInlineCellSlot(mctx, fctx, vd.vname, val, locals) {
-                        Some(defSlot) -> Cons((vd.vname, defSlot), locals),
-                        None -> {
-                            fctx.fcPendingInlineHost <- None;
-                            fctx.fcPendingLet <- Some(vd.vname);
-                            let initVal = genExpr(mctx, fctx, val, locals, false);
-                            let pendingHostOpt = @fctx.fcPendingInlineHost;
-                            fctx.fcPendingInlineHost <- None;
-                            let vSidraTy = schemeBody(vd.vscm);
-                            let vLlvmTy = getValLlvmType(mctx.mcLayout, vSidraTy);
-                            let inheritedInline = match val.tnode {
-                                TmVar(sv) -> match lookupVarSlot(locals, mctx, sv) {
-                                    Some(s) -> s.vsInlineCell,
-                                    None -> None,
-                                },
-                                _ -> None,
-                            };
-                            let slot =
-                                if (mctx.mcDebug) {
-                                    let slotPtr = emitEntryAlloca(fctx, vLlvmTy);
-                                    dbgEmitLocalVar(mctx, fctx, vd.vname, vSidraTy, slotPtr, tm.tspan, 0);
-                                    emitStore(fctx, vLlvmTy, initVal, slotPtr);
-                                    VarSlot { vsPtr: slotPtr, vsLlvmTy: vLlvmTy, vsSidraTy: vSidraTy, vsOwnedFlag: None, vsIsSsa: false, vsInlineCell: inheritedInline }
-                                } else {
-                                    VarSlot { vsPtr: initVal, vsLlvmTy: vLlvmTy, vsSidraTy: vSidraTy, vsOwnedFlag: None, vsIsSsa: true, vsInlineCell: inheritedInline }
-                                };
-                            let shadowedLocals = applyPendingInlineHostShadows(mctx, val, pendingHostOpt, locals);
-                            Cons((vd.vname, slot), shadowedLocals)
-                        },
-                    };
-                    let factTrmcLetOpt = match @fctx.fcRefState {
-                        Some(st) -> {
-                            let sEnv = factSnapshotEnv(st);
-                            let dirtyInVal = factWritesSince(st, factLogBeforeVal);
-                            factBindLet(st, vd.vname, schemeBody(vd.vscm), val, dirtyInVal);
-                            Some((st, sEnv))
-                        },
-                        None -> None,
-                    };
-                    emitTrmcTail(mctx, fctx, tctx, exp, innerLocals);
-                    match factTrmcLetOpt {
-                        Some((st, sEnv)) -> factRestoreEnv(st, sEnv),
-                        None -> (),
-                    }
-                },
-        },
-    TmMakeCls(vd, cls, exp) -> {
-        let factTrmcClsOpt = match @fctx.fcRefState {
-            Some(st) -> {
-                let sEnv = factSnapshotEnv(st);
-                factBindFresh(st, vd.vname);
-                Some((st, sEnv))
-            },
-            None -> None,
-        };
-        let clsTy = schemeBody(vd.vscm);
-        match cls.clsFvs {
-            Nil -> {
-                let staticCls = emitStaticClosureConst(mctx, cls.clsEntry);
-                let clsSlot =
-                    if (mctx.mcDebug) {
-                        let clsSlotPtr = emitEntryAlloca(fctx, "ptr");
-                        emitStore(fctx, "ptr", staticCls, clsSlotPtr);
-                        VarSlot { vsPtr: clsSlotPtr, vsLlvmTy: "ptr", vsSidraTy: clsTy, vsOwnedFlag: None, vsIsSsa: false, vsInlineCell: None }
-                    } else {
-                        VarSlot { vsPtr: staticCls, vsLlvmTy: "ptr", vsSidraTy: clsTy, vsOwnedFlag: None, vsIsSsa: true, vsInlineCell: None }
-                    };
-                emitTrmcTail(mctx, fctx, tctx, exp, Cons((vd.vname, clsSlot), locals))
-            },
-            _ -> {
-                let placeholderSlot = VarSlot { vsPtr: "null", vsLlvmTy: "ptr", vsSidraTy: clsTy, vsOwnedFlag: None, vsIsSsa: true, vsInlineCell: None };
-                let tyLocals = Cons((vd.vname, placeholderSlot), locals);
-                let fvLlvmRev = cell Nil;
-                let fvSidraRev = cell Nil;
-                forEach(cls.clsFvs, fvName -> {
-                    match lookupVarSlot(tyLocals, mctx, fvName) {
-                        Some(s) -> {
-                            fvLlvmRev <- Cons(getStructFieldLlvmType(mctx.mcLayout, s.vsSidraTy), @fvLlvmRev);
-                            fvSidraRev <- Cons(s.vsSidraTy, @fvSidraRev)
-                        },
-                        None -> (),
-                    }
-                });
-                let fvLlvmTys = listRev(@fvLlvmRev);
-                let fvSidraTys = listRev(@fvSidraRev);
-                let envStructTy = formatLlvmStructType(fvLlvmTys);
-                let clsStructTy = "{ ptr, " + envStructTy + " }";
-                let (envSz, _) = structSizeAndAlignFor(mctx.mcLayout, fvSidraTys, mctx.mcPtrSize);
-                let clsByteSz = alignUp(8 + envSz, 8);
-                let clsObjPtr = emitGcAllocForFields(mctx, fctx, clsByteSz, fvSidraTys, 8);
-                let clsSlot =
-                    if (mctx.mcDebug) {
-                        let clsSlotPtr = emitEntryAlloca(fctx, "ptr");
-                        emitStore(fctx, "ptr", clsObjPtr, clsSlotPtr);
-                        VarSlot { vsPtr: clsSlotPtr, vsLlvmTy: "ptr", vsSidraTy: clsTy, vsOwnedFlag: None, vsIsSsa: false, vsInlineCell: None }
-                    } else {
-                        VarSlot { vsPtr: clsObjPtr, vsLlvmTy: "ptr", vsSidraTy: clsTy, vsOwnedFlag: None, vsIsSsa: true, vsInlineCell: None }
-                    };
-                let extLocals = Cons((vd.vname, clsSlot), locals);
-                let fnFieldPtr = emitStructFieldPtr(fctx, clsStructTy, clsObjPtr, 0);
-                emitInvariantStoreMeta(fctx, "ptr", sidraClosureEntrySym(mctx, cls.clsEntry), fnFieldPtr, tbaaClsField(mctx));
-                let clsFvPtr = emitStructFieldPtr(fctx, clsStructTy, clsObjPtr, 1);
-                let idx = cell 0;
-                forEach(cls.clsFvs, fvName -> {
-                    let i = @idx;
-                    match lookupVarSlot(extLocals, mctx, fvName) {
-                        Some(vs) -> {
-                            let fvVal = readVarSlot(fctx, vs);
-                            let fvSlot = emitStructFieldPtr(fctx, envStructTy, clsFvPtr, i);
-                            if (isNoscanElemType(mctx.mcLayout, vs.vsSidraTy)) emitInvariantStoreMeta(fctx, vs.vsLlvmTy, fvVal, fvSlot, tbaaClsField(mctx))
-                            else emitStoreMeta(fctx, vs.vsLlvmTy, fvVal, fvSlot, tbaaClsField(mctx))
-                        },
-                        None -> (),
-                    };
-                    idx <- i + 1
-                });
-                emitTrmcTail(mctx, fctx, tctx, exp, extLocals)
-            },
-        };
-        match factTrmcClsOpt {
-            Some((st, sEnv)) -> factRestoreEnv(st, sEnv),
-            None -> (),
-        }
-    },
-    TmIf(c, t, e) ->
-        match if (mctx.mcIsLayoutOnly) None else factEvalBoolConst(@fctx.fcRefState, c) {
-            Some(constCond) -> {
-                recordRefBranchFolded(mctx);
-                if (constCond) emitTrmcTail(mctx, fctx, tctx, t, locals)
-                else emitTrmcTail(mctx, fctx, tctx, e, locals)
-            },
-            None -> {
-        let factTrmcIfStart = match @fctx.fcRefState {
-            Some(st) -> Some((st, factMarkWrites(st), factGetDiverged(st))),
-            None -> None,
-        };
-        let condVal = genExpr(mctx, fctx, c, locals, false);
-        let factTrmcIfOpt = match factTrmcIfStart {
-            Some((st, logC, entryDiv)) -> Some((st, factSnapshotEnv(st), factSnapshotCells(st), factWritesSince(st, logC), entryDiv)),
-            None -> None,
-        };
-        let thenBlk = appendBlock(fctx, "trmc.if.then");
-        let elseBlk = appendBlock(fctx, "trmc.if.else");
-        emitCondBr(fctx, condVal, thenBlk, elseBlk);
-
-        setInsertBlock(fctx, thenBlk);
-        match factTrmcIfOpt {
-            Some((st, _, _, dirtyC, _)) -> {
-                factSetDiverged(st, false);
-                factApplyCondGuard(st, c, true, dirtyC)
-            },
-            None -> (),
-        };
-        emitTrmcTail(mctx, fctx, tctx, t, locals);
-
-        setInsertBlock(fctx, elseBlk);
-        match factTrmcIfOpt {
-            Some((st, envC, cellsC, dirtyC, _)) -> {
-                factRestoreEnv(st, envC);
-                factRestoreCells(st, cellsC);
-                factSetDiverged(st, false);
-                factApplyCondGuard(st, c, false, dirtyC)
-            },
-            None -> (),
-        };
-        emitTrmcTail(mctx, fctx, tctx, e, locals);
-        match factTrmcIfOpt {
-            Some((st, envC, cellsC, _, entryDiv)) -> {
-                factRestoreEnv(st, envC);
-                factRestoreCells(st, cellsC);
-                factSetDiverged(st, entryDiv)
-            },
-            None -> (),
-        }
-            },
-        },
-    TmMatch(scrut, arms) -> {
-        let factLogTrmcScrut = factMarkWritesOpt(@fctx.fcRefState);
-        let scrutVal = genExpr(mctx, fctx, scrut, locals, false);
-        let dirtyTrmcScrut = factWritesSinceOpt(@fctx.fcRefState, factLogTrmcScrut);
-        let scrutTy = schemeBody(scrut.tscm);
-        let borrowedContainer = isContainerBorrowedScrut(fctx, mctx, scrut);
-        if (canEmitAdtSwitch(mctx, scrutTy, arms)) {
-            emitTrmcAdtSwitchMatch(mctx, fctx, tctx, scrutVal, scrutTy, borrowedContainer, arms, locals)
-        } else {
-            let factTrmcMatchSnapOpt = match @fctx.fcRefState {
-                Some(st) -> {
-                    let sCells = factSnapshotCells(st);
-                    Some((st, factSnapshotEnv(st), sCells, cell sCells, factMarkWrites(st), factGetDiverged(st), cell (bceMakeDirtyCells(dirtyTrmcScrut))))
-                },
-                None -> None,
-            };
-            let lastInfallible = match lastCoreArm(arms) {
-                Some(la) -> isInfallibleArm(mctx, scrutTy, la),
-                None -> false,
-            };
-            let failBlk = if (lastInfallible) -1 else getOrCreateMatchFailBlk(fctx);
-            let testBlks: Vec Int = vecNew();
-            forEach(arms, _ -> vecPush(testBlks, appendNamedBlock(fctx, "trmc.match.test")));
-            let armCount = vecLen(testBlks);
-            if (armCount == 0) emitBr(fctx, failBlk)
-            else emitBr(fctx, vecGetOr(testBlks, 0, failBlk));
-
-            eachListIndexed(arms, (i: Int, arm: CoreArm) -> {
-                match factTrmcMatchSnapOpt {
-                    Some((st, sEnv, _, guardCells, _, _, scrutAndGuardDirty)) -> {
-                        factRestoreEnv(st, sEnv);
-                        factRestoreCells(st, @guardCells);
-                        factSetDiverged(st, false);
-                        factBindMatchArmVar(st, scrut, arm.caPat, @scrutAndGuardDirty)
-                    },
-                    None -> (),
-                };
-                let nextFail = if (i + 1 < armCount) vecGetOr(testBlks, i + 1, failBlk) else failBlk;
-                setInsertBlock(fctx, vecGetOr(testBlks, i, failBlk));
-                let armLocals = cell locals;
-                emitPatternCheckWithMode(mctx, fctx, scrutVal, scrutTy, arm.caPat, armLocals, nextFail, borrowedContainer);
-                match arm.caGuard {
-                    Some(gTerm) -> {
-                        let gLog = match factTrmcMatchSnapOpt {
-                            Some((st, _, _, _, _, _, _)) -> factMarkWrites(st),
-                            None -> 0,
-                        };
-                        let gVal = genExpr(mctx, fctx, gTerm, @armLocals, false);
-                        match factTrmcMatchSnapOpt {
-                            Some((st, _, _, guardCells, _, _, scrutAndGuardDirty)) -> {
-                                let gWrites = factWritesSince(st, gLog);
-                                guardCells <- factClearWrittenFromCells(@guardCells, gWrites);
-                                scrutAndGuardDirty <- factMergeDirtyCells(@scrutAndGuardDirty, gWrites);
-                                factApplyCondGuard(st, gTerm, true, gWrites)
-                            },
-                            None -> (),
-                        };
-                        let passBlk = appendBlock(fctx, "trmc.match.body");
-                        emitCondBr(fctx, gVal, passBlk, nextFail);
-                        setInsertBlock(fctx, passBlk)
-                    },
-                    None -> (),
-                };
-                emitTrmcTail(mctx, fctx, tctx, arm.caBody, @armLocals)
-            });
-            match factTrmcMatchSnapOpt {
-                Some((st, sEnv, sCells, _, logStart, entryDiv, _)) -> {
-                    factRestoreEnv(st, sEnv);
-                    factRestoreCells(st, factClearWrittenFromCells(sCells, factWritesSince(st, logStart)));
-                    factSetDiverged(st, entryDiv)
-                },
-                None -> (),
-            }
-        }
-    },
-    TmApplyDir(vd, args) if (vd.vname == tctx.ntcPlan.tpFnName && listLen(args) == tctx.ntcPlan.tpParamCount) -> {
-        let argVals = listMap(args, (a: TaggedTerm) -> genExpr(mctx, fctx, a, locals, false));
-        emitTrmcStoreParamsAndLoop(fctx, tctx, argVals)
-    },
-    TmMakeData(_, _, _, _, _) ->
-        match tryMatchTrmcDirectCtor(tctx.ntcPlan.tpFnName, tctx.ntcPlan.tpParamCount, tctx.ntcPlan.tpRetTy, tm) {
-            Some(step) -> emitTrmcCtorStep(mctx, fctx, tctx, step, locals),
-            None -> {
-                let baseVal = genExpr(mctx, fctx, tm, locals, false);
-                emitTrmcBaseReturn(fctx, tctx, baseVal)
-            },
-        },
-    _ -> {
-        let baseVal = genExpr(mctx, fctx, tm, locals, false);
-        emitTrmcBaseReturn(fctx, tctx, baseVal)
-    },
-    };
-    fctx.fcCurLocId <- prevLoc;
-    fctx.fcCurSpan <- prevSpan
 }
 
 def emitNativeTrmcBody(
@@ -4982,7 +4560,7 @@ def emitNativeTrmcBody(
         ntcRetIncoming: cell Nil,
     };
 
-    emitTrmcTail(mctx, fctx, tctx, fd.fnBody, listRev(@loopLocalsRev));
+    let _ = genExprCore(mctx, fctx, fd.fnBody, listRev(@loopLocalsRev), false, None, Some(tctx));
 
     setInsertBlock(fctx, retBlk);
     match listRev(@tctx.ntcRetIncoming) {
