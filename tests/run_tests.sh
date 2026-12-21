@@ -11455,7 +11455,7 @@ fi
 
 # 512. Generic maps (collision chains, tombstones, hash parity) & ForeignPtr -> ScopedPtr auto-borrow
 "$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/generic_map$EXE_EXT" tests/generic_map.sdr
-MAP_EXPECTED='1|1069304712'
+MAP_EXPECTED='1|1888449362'
 assert_eq "map_native" "$MAP_EXPECTED" "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/generic_map$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
     "$SIDRA_BIN" --contracts=check --target js -o "$TMP_DIR/generic_map_js.mjs" tests/generic_map.sdr
@@ -20869,25 +20869,87 @@ esac
 echo "PASS [compiler_p0_p1_invariants]: HOF DCE/alias-no-clone, user .inner.closure export, fast sidra check soundness, loader wave dedup, and parallel multi-target sidra test verified"
 PASS=$((PASS + 1))
 
-# 80. P2.1 hot-path invariants: 4-byte unrolled `std.hash.hashString` exact FNV-1a parity, `Map` cap-8 growth, & `TySubst` rollback/UIP
+# 80. P2.1 hot-path invariants: 64-bit word `std.hash.hashString` wyhash v4 parity, `Map` cap-8 growth, & `TySubst` rollback/UIP
 cat > "$TMP_DIR/t80_hash_and_subst.sdr" << 'EOF'
 use std.hash.hash
 use std.map.{Map, mapNew, mapInsert, mapGet, mapLen, mapRemove}
 use std.str.intToStr
 
+def refWyMumHi(a: Int, b: Int): Int = {
+    let a0 = a & 4294967295;
+    let a1 = a >>> 32;
+    let b0 = b & 4294967295;
+    let b1 = b >>> 32;
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid = (p00 >>> 32) + (p01 & 4294967295) + (p10 & 4294967295);
+    p11 + (p01 >>> 32) + (p10 >>> 32) + (mid >>> 32)
+}
+
+def refWyMix(a: Int, b: Int): Int = (a * b) ^ refWyMumHi(a, b)
+
+def refU32(s: String, off: Int): Int =
+    strByteAt(s, off)
+        | (strByteAt(s, off + 1) << 8)
+        | (strByteAt(s, off + 2) << 16)
+        | (strByteAt(s, off + 3) << 24)
+
+def refU64(s: String, off: Int): Int = refU32(s, off) | (refU32(s, off + 4) << 32)
+
 def refHashString(s: String): Int = {
     let len = strLen(s);
-    let h = cell (-2128831035);
-    let i = cell 0;
-    while (@i < len) {
-        let idx = @i;
-        h <- (@h ^ strByteAt(s, idx)) * 16777619;
-        i <- idx + 1
-    };
-    let x = @h;
-    let h1 = (x ^ (x >>> 16)) * 73244475;
-    let h2 = (h1 ^ (h1 >>> 16)) * 73244475;
-    (h2 ^ (h2 >>> 16)) & 2147483647
+    if (len <= 0) 534093817
+    else {
+        let s0 = -6884282663029611473;
+        let s1 = -1800455987208640293;
+        let s2 = -8161530843051276573;
+        let s3 = 6384245875588680899;
+        let seed0 = -4646624141741004541;
+        let a = cell 0;
+        let b = cell 0;
+        let seed = cell seed0;
+        if (len <= 16) {
+            if (len >= 4) {
+                let d = (len >>> 3) << 2;
+                a <- (refU32(s, 0) << 32) | refU32(s, d);
+                b <- (refU32(s, len - 4) << 32) | refU32(s, len - 4 - d)
+            } else {
+                let mid = if (len >= 2) 1 else 0;
+                a <- (strByteAt(s, 0) << 16) | (strByteAt(s, mid) << 8) | strByteAt(s, len - 1)
+            }
+        } else {
+            let pos = cell 0;
+            let rem = cell len;
+            if (@rem > 48) {
+                let see1 = cell seed0;
+                let see2 = cell seed0;
+                while (@rem > 48) {
+                    let p = @pos;
+                    seed <- refWyMix(refU64(s, p) ^ s1, refU64(s, p + 8) ^ @seed);
+                    see1 <- refWyMix(refU64(s, p + 16) ^ s2, refU64(s, p + 24) ^ @see1);
+                    see2 <- refWyMix(refU64(s, p + 32) ^ s3, refU64(s, p + 40) ^ @see2);
+                    pos <- p + 48;
+                    rem <- @rem - 48
+                };
+                seed <- @seed ^ @see1 ^ @see2
+            };
+            while (@rem > 16) {
+                let p = @pos;
+                seed <- refWyMix(refU64(s, p) ^ s1, refU64(s, p + 8) ^ @seed);
+                pos <- p + 16;
+                rem <- @rem - 16
+            };
+            a <- refU64(s, len - 16);
+            b <- refU64(s, len - 8)
+        };
+        let fa = @a ^ s1;
+        let fb = @b ^ @seed;
+        let lo = fa * fb;
+        let hi = refWyMumHi(fa, fb);
+        refWyMix((lo ^ s0) ^ len, hi ^ s1) & 2147483647
+    }
 }
 
 concept Pack a b | a -> b {
@@ -22118,7 +22180,7 @@ EOF
 (cd "$T84_ROOT/memcmp_exp" && "$ABS_SIDRA_84" build --release --no-cache --runtime "$ABS_RT_84" -o "$T84_ROOT/p31_mcexp_multi")
 (cd "$T84_ROOT/memcmp_exp" && "$ABS_SIDRA_84" build --release --single-cgu --no-cache --runtime "$ABS_RT_84" -o "$T84_ROOT/p31_mcexp_single")
 
-# 84e. Arbitrary user while loop with strLen/strByteAt retains GC safepoint poll, and >4096B hashString matches FNV-1a across chunks
+# 84e. Arbitrary user while loop with strLen/strByteAt retains GC safepoint poll, and >4096B hashString matches wyhash v4
 cat > "$T84_ROOT/str_loop_sp.sdr" << 'EOF'
 use std.hash.hash
 use std.bytes.{bytesNew, bytesPushByte, bytesToString}
@@ -22131,17 +22193,77 @@ def countA(s: String, limit: Int): Int = {
     };
     @c
 }
+def refWyMumHi(a: Int, b: Int): Int = {
+    let a0 = a & 4294967295;
+    let a1 = a >>> 32;
+    let b0 = b & 4294967295;
+    let b1 = b >>> 32;
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid = (p00 >>> 32) + (p01 & 4294967295) + (p10 & 4294967295);
+    p11 + (p01 >>> 32) + (p10 >>> 32) + (mid >>> 32)
+}
+def refWyMix(a: Int, b: Int): Int = (a * b) ^ refWyMumHi(a, b)
+def refU32(s: String, off: Int): Int =
+    strByteAt(s, off)
+        | (strByteAt(s, off + 1) << 8)
+        | (strByteAt(s, off + 2) << 16)
+        | (strByteAt(s, off + 3) << 24)
+def refU64(s: String, off: Int): Int = refU32(s, off) | (refU32(s, off + 4) << 32)
 def refHash(s: String): Int = {
-    let n = strLen(s);
-    let h = cell (-2128831035);
-    let i = cell 0;
-    while (@i < n) {
-        h <- (@h ^ strByteAt(s, @i)) * 16777619;
-        i <- @i + 1
-    };
-    let h1 = (@h ^ (@h >>> 16)) * 73244475;
-    let h2 = (h1 ^ (h1 >>> 16)) * 73244475;
-    (h2 ^ (h2 >>> 16)) & 2147483647
+    let len = strLen(s);
+    if (len <= 0) 534093817
+    else {
+        let s0 = -6884282663029611473;
+        let s1 = -1800455987208640293;
+        let s2 = -8161530843051276573;
+        let s3 = 6384245875588680899;
+        let seed0 = -4646624141741004541;
+        let a = cell 0;
+        let b = cell 0;
+        let seed = cell seed0;
+        if (len <= 16) {
+            if (len >= 4) {
+                let d = (len >>> 3) << 2;
+                a <- (refU32(s, 0) << 32) | refU32(s, d);
+                b <- (refU32(s, len - 4) << 32) | refU32(s, len - 4 - d)
+            } else {
+                let mid = if (len >= 2) 1 else 0;
+                a <- (strByteAt(s, 0) << 16) | (strByteAt(s, mid) << 8) | strByteAt(s, len - 1)
+            }
+        } else {
+            let pos = cell 0;
+            let rem = cell len;
+            if (@rem > 48) {
+                let see1 = cell seed0;
+                let see2 = cell seed0;
+                while (@rem > 48) {
+                    let p = @pos;
+                    seed <- refWyMix(refU64(s, p) ^ s1, refU64(s, p + 8) ^ @seed);
+                    see1 <- refWyMix(refU64(s, p + 16) ^ s2, refU64(s, p + 24) ^ @see1);
+                    see2 <- refWyMix(refU64(s, p + 32) ^ s3, refU64(s, p + 40) ^ @see2);
+                    pos <- p + 48;
+                    rem <- @rem - 48
+                };
+                seed <- @seed ^ @see1 ^ @see2
+            };
+            while (@rem > 16) {
+                let p = @pos;
+                seed <- refWyMix(refU64(s, p) ^ s1, refU64(s, p + 8) ^ @seed);
+                pos <- p + 16;
+                rem <- @rem - 16
+            };
+            a <- refU64(s, len - 16);
+            b <- refU64(s, len - 8)
+        };
+        let fa = @a ^ s1;
+        let fb = @b ^ @seed;
+        let lo = fa * fb;
+        let hi = refWyMumHi(fa, fb);
+        refWyMix((lo ^ s0) ^ len, hi ^ s1) & 2147483647
+    }
 }
 def main(): Void = {
     let b = bytesNew();
@@ -35333,8 +35455,8 @@ use std.hash.hash
 use std.option.{Some, None}
 
 def main(): Void = {
-    let a = "local37653";
-    let b = "local64608";
+    let a = "local28769";
+    let b = "local92761";
     if (hash(a) != hash(b)) panic("expected colliding names");
     let outer = bceStrMapSet(bceStrMapEmpty(), a, 1);
     let both = bceStrMapSet(outer, b, 2);
@@ -38054,6 +38176,10 @@ PASS=$((PASS + 1))
 
 # 159. Wave 0-B: std.map 1-byte SWAR 8-way probing & zero inner-loop bounds traps
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/map_swar_nobounds.sh
+PASS=$((PASS + 1))
+
+# 160. Wave 0-A: 64-bit word @__sdr_str_hash_len (wyhash_final4 + memory(argmem: read)), CSE, cross-backend parity & distribution
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/str_hash_perf.sh
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
