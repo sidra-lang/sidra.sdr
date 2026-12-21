@@ -1,0 +1,467 @@
+// Shared pure Core IR evaluation primitives for `core.ctfe` and `interp` (`core.pure_eval`).
+//
+// Parameterized by `strict: Bool`:
+// - `strict = true` (`core.ctfe`): rejects NaN/Inf/-0.0/div-by-zero/overflow/PatStruct/non-pure
+//   string comparisons with `PeFallback` so compile-time evaluation falls back to runtime code.
+// - `strict = false` (`interp`): matches runtime Sidra semantics (IEEE 754 floats, trapping
+//   div/rem by zero, wrapping INT_MIN / -1, full `PatStruct` matching).
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listLen, listRev}
+use std.str.intToStr
+use std.control.lookup
+use ast.{
+    Lit, LitInt, LitInt32, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
+    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
+    OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
+    OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
+    UnOp, UnNot, UnNeg, UnBitNot,
+    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct, Span
+}
+
+pub data PureVal {
+    PvUnit,
+    PvInt(Int64),
+    PvInt32(Int),
+    PvFloat(Float),
+    PvFloat32(Float32),
+    PvBool(Bool),
+    PvChar(Int),
+    PvStr(String),
+}
+
+pub data PureErr {
+    PeFallback,
+    PeDivByZero,
+    PeRemByZero,
+    PeRuntime(String),
+}
+
+pub def mapToPureList(vs: List a, f: a -> Option PureVal): Option (List PureVal) = {
+    let cur = cell vs;
+    let rev: Cell (List PureVal) = cell Nil;
+    let ok = cell true;
+    while (@ok && match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(v, rest) -> {
+                cur <- rest;
+                match f(v) {
+                    Some(pv) -> rev <- Cons(pv, @rev),
+                    None -> ok <- false,
+                }
+            },
+            Nil -> (),
+        }
+    };
+    if (@ok) Some(listRev(@rev)) else None
+}
+
+pub def wrapI32(n: Int): Int = i32ToInt(intToI32(n))
+pub def int64Min(): Int64 = (-9223372036854775807) - 1
+pub def int32Min(): Int = -2147483648
+
+pub def isFiniteF64(x: Float): Bool = (x - x) == 0.0
+pub def isFiniteNonZeroF64(x: Float): Bool = isFiniteF64(x) && x != 0.0
+pub def isFiniteF32(x: Float32): Bool = (x - x) == 0.0f32
+pub def isFiniteNonZeroF32(x: Float32): Bool = isFiniteF32(x) && x != 0.0f32
+
+pub def compareStrBytes(a: String, b: String): Int = {
+    let la = strLen(a);
+    let lb = strLen(b);
+    let m = if (la < lb) la else lb;
+    let i = cell 0;
+    let cmp = cell 0;
+    while (@i < m && @cmp == 0) {
+        let ba = strByteAt(a, @i);
+        let bb = strByteAt(b, @i);
+        if (ba < bb) cmp <- -1
+        else if (ba > bb) cmp <- 1;
+        i <- @i + 1
+    };
+    if (@cmp != 0) @cmp
+    else if (la < lb) -1
+    else if (la > lb) 1
+    else 0
+}
+
+def extractShiftAmt(v: PureVal): Option Int = match v {
+    PvInt(n) -> Some(n),
+    PvInt32(n) -> Some(wrapI32(n)),
+    _ -> None,
+}
+
+def pureFail(strict: Bool, msg: String): Result PureVal PureErr =
+    Err(if (strict) PeFallback else PeRuntime(msg))
+
+pub def evalPureUn(strict: Bool, op: UnOp, v: PureVal): Result PureVal PureErr = match (op, v) {
+    (UnNot, PvBool(b)) -> Ok(PvBool(!b)),
+    (UnBitNot, PvBool(b)) if (!strict) -> Ok(PvBool(!b)),
+    (UnNeg, PvInt32(n)) -> Ok(PvInt32(wrapI32(0 - n))),
+    (UnBitNot, PvInt32(n)) -> Ok(PvInt32(wrapI32(n ^ (-1)))),
+    (UnNeg, PvInt(n)) -> Ok(PvInt(0 - n)),
+    (UnBitNot, PvInt(n)) -> Ok(PvInt(n ^ (-1))),
+    (UnNeg, PvFloat(f)) ->
+        if (strict) {
+            if (isFiniteNonZeroF64(f)) Ok(PvFloat(0.0 - f)) else Err(PeFallback)
+        } else Ok(PvFloat(-f)),
+    (UnNeg, PvFloat32(f)) ->
+        if (strict) {
+            if (isFiniteNonZeroF32(f)) Ok(PvFloat32(0.0f32 - f)) else Err(PeFallback)
+        } else Ok(PvFloat32(-f)),
+    _ -> pureFail(strict, "unsupported unary operation in interpreter"),
+}
+
+def evalPureInt64Bin(strict: Bool, op: BinOp, a: Int64, b: Int64): Result PureVal PureErr = match op {
+    OpAdd -> Ok(PvInt(a + b)),
+    OpSub -> Ok(PvInt(a - b)),
+    OpMul -> Ok(PvInt(a * b)),
+    OpDiv ->
+        if (b == 0) Err(if (strict) PeFallback else PeDivByZero)
+        else if (a == int64Min() && b == -1) {
+            if (strict) Err(PeFallback) else Ok(PvInt(a))
+        } else Ok(PvInt(a / b)),
+    OpRem ->
+        if (b == 0) Err(if (strict) PeFallback else PeRemByZero)
+        else if (a == int64Min() && b == -1) {
+            if (strict) Err(PeFallback) else Ok(PvInt(0))
+        } else Ok(PvInt(a % b)),
+    OpBitAnd -> Ok(PvInt(a & b)),
+    OpBitOr -> Ok(PvInt(a | b)),
+    OpBitXor -> Ok(PvInt(a ^ b)),
+    OpEq -> Ok(PvBool(a == b)),
+    OpNe -> Ok(PvBool(a != b)),
+    OpLt -> Ok(PvBool(a < b)),
+    OpLe -> Ok(PvBool(a <= b)),
+    OpGt -> Ok(PvBool(a > b)),
+    OpGe -> Ok(PvBool(a >= b)),
+    _ -> pureFail(strict, "unsupported binary operation in interpreter"),
+}
+
+def evalPureInt32Bin(strict: Bool, op: BinOp, a0: Int, b0: Int): Result PureVal PureErr = {
+    let a = wrapI32(a0);
+    let b = wrapI32(b0);
+    match op {
+        OpAdd -> Ok(PvInt32(wrapI32(a + b))),
+        OpSub -> Ok(PvInt32(wrapI32(a - b))),
+        OpMul -> Ok(PvInt32(wrapI32(a * b))),
+        OpDiv ->
+            if (b == 0) Err(if (strict) PeFallback else PeDivByZero)
+            else if (a == int32Min() && b == -1) {
+                if (strict) Err(PeFallback) else Ok(PvInt32(a))
+            } else Ok(PvInt32(wrapI32(a / b))),
+        OpRem ->
+            if (b == 0) Err(if (strict) PeFallback else PeRemByZero)
+            else if (a == int32Min() && b == -1) {
+                if (strict) Err(PeFallback) else Ok(PvInt32(0))
+            } else Ok(PvInt32(wrapI32(a % b))),
+        OpBitAnd -> Ok(PvInt32(wrapI32(a & b))),
+        OpBitOr -> Ok(PvInt32(wrapI32(a | b))),
+        OpBitXor -> Ok(PvInt32(wrapI32(a ^ b))),
+        OpEq -> Ok(PvBool(a == b)),
+        OpNe -> Ok(PvBool(a != b)),
+        OpLt -> Ok(PvBool(a < b)),
+        OpLe -> Ok(PvBool(a <= b)),
+        OpGt -> Ok(PvBool(a > b)),
+        OpGe -> Ok(PvBool(a >= b)),
+        _ -> pureFail(strict, "unsupported Int32 binary operation in interpreter"),
+    }
+}
+
+def evalPureShiftBin(strict: Bool, op: BinOp, lv: PureVal, rv: PureVal): Result PureVal PureErr =
+    match extractShiftAmt(rv) {
+        None -> pureFail(strict, "unsupported binary operation in interpreter"),
+        Some(rawAmt) -> match lv {
+            PvInt32(a0) -> {
+                let a = intToI32(a0);
+                if (strict) {
+                    let ai = i32ToInt(a);
+                    let cnt = rawAmt & 31;
+                    match op {
+                        OpShl -> Ok(PvInt32(wrapI32(ai << cnt))),
+                        OpShr -> Ok(PvInt32(wrapI32(ai >> cnt))),
+                        OpUshr -> Ok(PvInt32(wrapI32((ai & 4294967295) >>> cnt))),
+                        _ -> Err(PeFallback),
+                    }
+                } else match op {
+                    OpShl -> Ok(PvInt32(i32ToInt(a << rawAmt))),
+                    OpShr -> Ok(PvInt32(i32ToInt(a >> rawAmt))),
+                    OpUshr -> Ok(PvInt32(i32ToInt(a >>> rawAmt))),
+                    _ -> Err(PeRuntime("unsupported Int32 binary operation in interpreter")),
+                }
+            },
+            PvInt(a) -> {
+                let cnt = if (strict) rawAmt & 63 else rawAmt;
+                match op {
+                    OpShl -> Ok(PvInt(a << cnt)),
+                    OpShr -> Ok(PvInt(a >> cnt)),
+                    OpUshr -> Ok(PvInt(a >>> cnt)),
+                    _ -> pureFail(strict, "unsupported binary operation in interpreter"),
+                }
+            },
+            _ -> pureFail(strict, "unsupported binary operation in interpreter"),
+        },
+    }
+
+def checkStrictF64(strict: Bool, r: Float): Result PureVal PureErr =
+    if (!strict || isFiniteNonZeroF64(r)) Ok(PvFloat(r)) else Err(PeFallback)
+
+def checkStrictF32(strict: Bool, r: Float32): Result PureVal PureErr =
+    if (!strict || isFiniteNonZeroF32(r)) Ok(PvFloat32(r)) else Err(PeFallback)
+
+def evalPureFloat64Bin(strict: Bool, op: BinOp, a: Float, b: Float): Result PureVal PureErr =
+    if (strict && (!isFiniteF64(a) || !isFiniteF64(b))) Err(PeFallback)
+    else match op {
+        OpEq -> Ok(PvBool(a == b)),
+        OpNe -> Ok(PvBool(a != b)),
+        OpLt -> Ok(PvBool(a < b)),
+        OpLe -> Ok(PvBool(a <= b)),
+        OpGt -> Ok(PvBool(a > b)),
+        OpGe -> Ok(PvBool(a >= b)),
+        OpAdd -> checkStrictF64(strict, a + b),
+        OpSub -> checkStrictF64(strict, a - b),
+        OpMul -> checkStrictF64(strict, a * b),
+        OpDiv -> if (strict && b == 0.0) Err(PeFallback) else checkStrictF64(strict, a / b),
+        _ -> pureFail(strict, "unsupported binary operation in interpreter"),
+    }
+
+def evalPureFloat32Bin(strict: Bool, op: BinOp, a: Float32, b: Float32): Result PureVal PureErr =
+    if (strict && (!isFiniteF32(a) || !isFiniteF32(b))) Err(PeFallback)
+    else match op {
+        OpEq -> Ok(PvBool(a == b)),
+        OpNe -> Ok(PvBool(a != b)),
+        OpLt -> Ok(PvBool(a < b)),
+        OpLe -> Ok(PvBool(a <= b)),
+        OpGt -> Ok(PvBool(a > b)),
+        OpGe -> Ok(PvBool(a >= b)),
+        OpAdd -> checkStrictF32(strict, a + b),
+        OpSub -> checkStrictF32(strict, a - b),
+        OpMul -> checkStrictF32(strict, a * b),
+        OpDiv -> if (strict && b == 0.0f32) Err(PeFallback) else checkStrictF32(strict, a / b),
+        _ -> pureFail(strict, "unsupported binary operation in interpreter"),
+    }
+
+def evalPureStrBin(strict: Bool, strCmpPure: Bool, op: BinOp, sa: String, sb: String): Result PureVal PureErr = match op {
+    OpAdd -> Ok(PvStr(sa + sb)),
+    OpEq -> if (strict && !strCmpPure) Err(PeFallback) else Ok(PvBool(sa == sb)),
+    OpNe -> if (strict && !strCmpPure) Err(PeFallback) else Ok(PvBool(sa != sb)),
+    OpLt -> if (strict && !strCmpPure) Err(PeFallback) else Ok(PvBool(if (strict) compareStrBytes(sa, sb) < 0 else sa < sb)),
+    OpLe -> if (strict && !strCmpPure) Err(PeFallback) else Ok(PvBool(if (strict) compareStrBytes(sa, sb) <= 0 else sa <= sb)),
+    OpGt -> if (strict && !strCmpPure) Err(PeFallback) else Ok(PvBool(if (strict) compareStrBytes(sa, sb) > 0 else sa > sb)),
+    OpGe -> if (strict && !strCmpPure) Err(PeFallback) else Ok(PvBool(if (strict) compareStrBytes(sa, sb) >= 0 else sa >= sb)),
+    _ -> pureFail(strict, "unsupported binary operation in interpreter"),
+}
+
+pub def evalPureBin(strict: Bool, strCmpPure: Bool, op: BinOp, lv: PureVal, rv: PureVal): Result PureVal PureErr =
+    match op {
+        OpShl -> evalPureShiftBin(strict, op, lv, rv),
+        OpShr -> evalPureShiftBin(strict, op, lv, rv),
+        OpUshr -> evalPureShiftBin(strict, op, lv, rv),
+        _ -> match (lv, rv) {
+            (PvStr(sa), PvStr(sb)) -> evalPureStrBin(strict, strCmpPure, op, sa, sb),
+            (PvInt32(a), PvInt32(b)) -> evalPureInt32Bin(strict, op, a, b),
+            (PvInt(a), PvInt(b)) -> evalPureInt64Bin(strict, op, a, b),
+            (PvBool(a), PvBool(b)) -> match op {
+                OpEq -> Ok(PvBool(a == b)),
+                OpNe -> Ok(PvBool(a != b)),
+                OpAnd -> Ok(PvBool(a && b)),
+                OpOr -> Ok(PvBool(a || b)),
+                OpBitAnd -> Ok(PvBool(a && b)),
+                OpBitOr -> Ok(PvBool(a || b)),
+                OpBitXor -> Ok(PvBool(a != b)),
+                OpLt if (!strict) -> Ok(PvBool((if (a) 1 else 0) < (if (b) 1 else 0))),
+                OpLe if (!strict) -> Ok(PvBool((if (a) 1 else 0) <= (if (b) 1 else 0))),
+                OpGt if (!strict) -> Ok(PvBool((if (a) 1 else 0) > (if (b) 1 else 0))),
+                OpGe if (!strict) -> Ok(PvBool((if (a) 1 else 0) >= (if (b) 1 else 0))),
+                _ -> pureFail(strict, "unsupported binary operation in interpreter"),
+            },
+            (PvChar(a0), PvChar(b0)) -> {
+                let a = if (strict) a0 & 255 else a0;
+                let b = if (strict) b0 & 255 else b0;
+                match op {
+                    OpEq -> Ok(PvBool(a == b)),
+                    OpNe -> Ok(PvBool(a != b)),
+                    OpLt -> Ok(PvBool(a < b)),
+                    OpLe -> Ok(PvBool(a <= b)),
+                    OpGt -> Ok(PvBool(a > b)),
+                    OpGe -> Ok(PvBool(a >= b)),
+                    _ -> pureFail(strict, "unsupported binary operation in interpreter"),
+                }
+            },
+            (PvFloat(a), PvFloat(b)) -> evalPureFloat64Bin(strict, op, a, b),
+            (PvFloat32(a), PvFloat32(b)) -> evalPureFloat32Bin(strict, op, a, b),
+            (PvUnit, PvUnit) if (!strict) -> match op {
+                OpEq -> Ok(PvBool(true)),
+                OpNe -> Ok(PvBool(false)),
+                _ -> pureFail(strict, "unsupported binary operation in interpreter"),
+            },
+            _ -> pureFail(strict, "unsupported binary operation in interpreter"),
+        },
+    }
+
+pub def isPureBuiltinName(name: String): Bool =
+    name == "strConcat" || name == "strSlice" || name == "strLen" || name == "strByteAt"
+    || name == "charToInt" || name == "intToChar"
+    || name == "intToI32" || name == "i64ToI32" || name == "i32ToInt"
+    || name == "i32ToI64" || name == "intToI64" || name == "i64ToInt"
+
+pub def evalPureBuiltin(strict: Bool, name: String, argVals: List PureVal): Option (Result PureVal PureErr) =
+    if (name == "strConcat") Some(match argVals {
+        Cons(PvStr(a), Cons(PvStr(b), Nil)) -> Ok(PvStr(a + b)),
+        _ -> pureFail(strict, "expected String argument"),
+    }) else if (name == "strSlice") Some(match argVals {
+        Cons(PvStr(s), Cons(PvInt(st), Cons(PvInt(en), Nil))) ->
+            if (st >= 0 && st <= en && en <= strLen(s)) Ok(PvStr(strSlice(s, st, en)))
+            else pureFail(strict, "strSlice out of bounds"),
+        _ -> pureFail(strict, "expected (String, Int, Int) arguments"),
+    }) else if (name == "strLen") Some(match argVals {
+        Cons(PvStr(s), Nil) -> Ok(PvInt(strLen(s))),
+        _ -> pureFail(strict, "expected String argument"),
+    }) else if (name == "strByteAt") Some(match argVals {
+        Cons(PvStr(s), Cons(PvInt(idx), Nil)) ->
+            if (idx >= 0 && idx < strLen(s)) Ok(PvInt(strByteAt(s, idx)))
+            else pureFail(strict, "string index out of bounds: " + intToStr(idx)),
+        _ -> pureFail(strict, "expected (String, Int) arguments"),
+    }) else if (name == "charToInt") Some(match argVals {
+        Cons(PvChar(c), Nil) -> Ok(PvInt(if (strict) c & 255 else c)),
+        _ -> pureFail(strict, "charToInt expects Char"),
+    }) else if (name == "intToChar") Some(match argVals {
+        Cons(PvInt(n), Nil) -> Ok(PvChar(n & 255)),
+        _ -> pureFail(strict, "expected Int argument"),
+    }) else if (name == "intToI32" || name == "i64ToI32") Some(match argVals {
+        Cons(PvInt(n), Nil) -> Ok(PvInt32(wrapI32(n))),
+        _ -> pureFail(strict, "expected Int argument"),
+    }) else if (name == "i32ToInt" || name == "i32ToI64") Some(match argVals {
+        Cons(PvInt32(n), Nil) -> Ok(PvInt(wrapI32(n))),
+        Cons(PvInt(n), Nil) if (!strict) -> Ok(PvInt(wrapI32(n))),
+        _ -> pureFail(strict, "expected Int argument"),
+    }) else if (name == "intToI64" || name == "i64ToInt") Some(match argVals {
+        Cons(PvInt(n), Nil) -> Ok(PvInt(n)),
+        _ -> pureFail(strict, "expected Int argument"),
+    }) else None
+
+// ============================================================================
+// Shared Core Pattern Matching
+// ============================================================================
+
+pub data PurePatRes v {
+    PprMatch(List (String, v)),
+    PprNoMatch,
+    PprAbort,
+}
+
+pub def matchPureLit(strict: Bool, patLit: Lit, valLit: Lit): Option Bool = match (patLit, valLit) {
+    (LitUnit, LitUnit) -> Some(true),
+    (LitBool(a), LitBool(b)) -> Some(a == b),
+    (LitChar(a), LitChar(b)) -> Some(if (strict) (a & 255) == (b & 255) else a == b),
+    (LitStr(a), LitStr(b)) -> Some(a == b),
+    (LitInt32(a), LitInt32(b)) -> Some(if (strict) wrapI32(a) == wrapI32(b) else a == b),
+    (LitInt(a), LitInt(b)) -> Some(a == b),
+    (LitInt(a), LitPendingInt(_, b, _)) -> Some(a == b),
+    (LitPendingInt(_, a, _), LitInt(b)) -> Some(a == b),
+    (LitPendingInt(_, a, _), LitPendingInt(_, b, _)) -> Some(a == b),
+    (LitInt32(a), LitInt(b)) if (!strict) -> Some(a == b),
+    (LitInt(a), LitInt32(b)) if (!strict) -> Some(a == b),
+    (LitPendingInt(_, a, _), LitInt32(b)) if (!strict) -> Some(a == b),
+    (LitFloat(a), LitFloat(b)) ->
+        if (strict && (!isFiniteF64(a) || !isFiniteF64(b))) None else Some(a == b),
+    (LitFloat32(a), LitFloat32(b)) ->
+        if (strict && (!isFiniteF32(a) || !isFiniteF32(b))) None else Some(a == b),
+    _ -> if (strict) None else Some(false),
+}
+
+def findFieldIdx(names: List String, target: String, idx: Int): Option Int = match names {
+    Nil -> None,
+    Cons(h, t) -> if (h == target) Some(idx) else findFieldIdx(t, target, idx + 1),
+}
+
+pub data PurePatHooks v {
+    pphStrict: Bool,
+    pphTick: () -> Bool,
+    pphAsLit: v -> Option Lit,
+    pphAsTuple: v -> Option (List v),
+    pphAsData: v -> Option (String, Int, List v),
+    pphMatchCtor: (String, String, Int, Int) -> Option Bool,
+    pphLookupStructFields: (String, Int, String) -> Option (List String),
+}
+
+def matchCorePatList(
+    h: PurePatHooks v,
+    pats: List Pattern,
+    vals: List v,
+    acc: List (String, v)
+): PurePatRes v = match (pats, vals) {
+    (Nil, Nil) -> PprMatch(acc),
+    (Cons(p, rp), Cons(v, rv)) ->
+        if (!(h.pphTick)()) PprAbort
+        else match matchCorePat(h, p, v, acc) {
+            PprMatch(acc2) -> matchCorePatList(h, rp, rv, acc2),
+            other -> other,
+        },
+    _ -> if (h.pphStrict) PprAbort else PprNoMatch,
+}
+
+def matchCoreStructFields(
+    h: PurePatHooks v,
+    fnames: List String,
+    fvals: List v,
+    pfList: List (String, Pattern, Span, Bool),
+    acc: List (String, v)
+): PurePatRes v = match pfList {
+    Nil -> PprMatch(acc),
+    Cons((fnm, fpat, _, _), rest) -> match findFieldIdx(fnames, fnm, 0) {
+        Some(idx) -> match lookup(fvals, idx) {
+            Some(fv) -> match matchCorePat(h, fpat, fv, acc) {
+                PprMatch(acc2) -> matchCoreStructFields(h, fnames, fvals, rest, acc2),
+                other -> other,
+            },
+            None -> PprNoMatch,
+        },
+        None -> PprNoMatch,
+    },
+}
+
+pub def matchCorePat(
+    h: PurePatHooks v,
+    pat: Pattern,
+    v: v,
+    acc: List (String, v)
+): PurePatRes v =
+    if (!(h.pphTick)()) PprAbort
+    else match pat {
+        PatWild -> PprMatch(acc),
+        PatVar(vn, _) ->
+            if (!h.pphStrict && vn == "_") PprMatch(acc)
+            else PprMatch(Cons((vn, v), acc)),
+        PatLit(lit) -> match (h.pphAsLit)(v) {
+            Some(vl) -> match matchPureLit(h.pphStrict, lit, vl) {
+                Some(true) -> PprMatch(acc),
+                Some(false) -> PprNoMatch,
+                None -> PprAbort,
+            },
+            None -> if (h.pphStrict) PprAbort else PprNoMatch,
+        },
+        PatTuple(subPats) -> match (h.pphAsTuple)(v) {
+            Some(elems) -> matchCorePatList(h, subPats, elems, acc),
+            None -> if (h.pphStrict) PprAbort else PprNoMatch,
+        },
+        PatCtor(ctorName, subPats) -> match (h.pphAsData)(v) {
+            Some((adtName, tag, fieldVals)) -> match (h.pphMatchCtor)(adtName, ctorName, tag, listLen(subPats)) {
+                None -> if (h.pphStrict) PprAbort else PprNoMatch,
+                Some(false) -> PprNoMatch,
+                Some(true) ->
+                    if (h.pphStrict && listLen(subPats) != listLen(fieldVals)) PprAbort
+                    else matchCorePatList(h, subPats, fieldVals, acc),
+            },
+            None -> if (h.pphStrict) PprAbort else PprNoMatch,
+        },
+        PatStruct(ctorName, pfs) ->
+            if (h.pphStrict) PprAbort
+            else match (h.pphAsData)(v) {
+                Some((adtName, tag, fieldVals)) -> match (h.pphLookupStructFields)(adtName, tag, ctorName) {
+                    Some(fnames) -> matchCoreStructFields(h, fnames, fieldVals, pfs, acc),
+                    None -> PprNoMatch,
+                },
+                None -> PprNoMatch,
+            },
+    }
