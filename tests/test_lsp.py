@@ -2410,20 +2410,12 @@ def main() -> int:
                 {"unwrapOr", "andThenOption"},
             ),
             (
-                "control_try.sdr",
-                "use std.control.tryMap\ndef main(): Void = ()\n",
-                0,
-                "std.control.try",
-                set(),
-                {"tryFoldl", "tryForEach", "tryMap"},
-            ),
-            (
                 "control_all.sdr",
                 "use std.control.map\ndef main(): Void = { let _ = std.control.map([1], x -> x); () }\n",
                 1,
                 "std.control.",
                 {"map", "foldl", "filter", "forEach", "Mappable", "Foldable"},
-                {"tryFoldl", "tryForEach", "tryMap", "$op$gt_gt_eq", "$op$lt_dollar_gt", "$op$lt_star_gt", "$op$gt_gt"},
+                {"Functor", "Applicative", "Monad", "fmap", "pure", "ap", "tryFoldl", "tryForEach", "tryMap", "$op$gt_gt_eq", "$op$lt_dollar_gt", "$op$lt_star_gt", "$op$gt_gt"},
             ),
             (
                 "shadow.sdr",

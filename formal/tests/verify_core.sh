@@ -172,9 +172,7 @@ echo "PASS [tampered_gc_masks_rejected]: Lean 4 LP64 GC layout oracle rejected w
 # 4. Full Concurrent Core Sidra program (`Task` + `par` + `MVar` + `Chan` + `!Send`-state `Actor` + recursive `Tree` ADT)
 cat > "$TMP_DIR/conc_demo.sdr" << 'EOF'
 use std.option.{Option, Some, None}
-use std.task.{Task, spawn, await, par}
-use std.sync.{MVar, mvarEmpty, mvarTake, mvarPut, Chan, chanNew, chanSend, chanRecv, chanClose}
-use std.actor.{Actor, actorSpawn, actorAsk, actorSend}
+use std.conc.{Task, spawn, await, par, MVar, mvarEmpty, mvarTake, mvarPut, Chan, chanNew, chanSend, chanRecv, chanClose, Actor, actorSpawn, actorAsk, actorSend}
 
 data Tree {
     Leaf(Int),

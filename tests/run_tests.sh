@@ -259,9 +259,7 @@ PASS=$((PASS + 1))
 
 # 5. Concurrency (`Task`, `Chan`, `Actor`)
 cat > "$TMP_DIR/t5_conc.sdr" << 'EOF'
-use std.task.{spawn, await}
-use std.sync.{chanNew, chanSend, chanRecv}
-use std.actor.{actorSpawn, actorSend, actorCall, actorStop}
+use std.conc.{spawn, await, chanNew, chanSend, chanRecv, actorSpawn, actorSend, actorCall, actorStop}
 use std.option.{Option, Some, None}
 use std.str.intToStr
 
@@ -469,7 +467,7 @@ assert_eq "sys_fs_time_and_std_rand_rename_noreplace" "11111" "$("$TMP_DIR/t8_sy
 # 9. `sys.net`: Concurrent Loopback TCP Echo
 cat > "$TMP_DIR/t9_tcp_loopback.sdr" << 'EOF'
 use std.result.{Ok, Err}
-use std.task.{spawn, await}
+use std.conc.{spawn, await}
 use sys.net.{tcpListen, tcpLocalPort, tcpAccept, tcpConnect, tcpRead, tcpWrite, tcpClose, tcpCloseListener}
 
 def main() = {
@@ -749,8 +747,7 @@ cat > "$TMP_DIR/t13_send_modes_ok.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.list.listMap
 use std.str.intToStr
-use std.sync.{chanNew, chanSend, chanRecv}
-use std.task.{Task, spawn, await, parMap}
+use std.conc.{Task, spawn, await, parMap, chanNew, chanSend, chanRecv}
 
 // Zero `=>` syntax: `Lens` automatically receives hidden capture-mode parameter!
 data Lens s a {
@@ -849,7 +846,7 @@ assert_compile_fails() {
 
 # 13a. Higher-order `runAsync(f)` wrapper around `spawn(f)` must reject `!Send` closure
 cat > "$TMP_DIR/t13_bad_hof.sdr" << 'EOF'
-use std.task.{Task, spawn, await}
+use std.conc.{Task, spawn, await}
 def runAsync(f: () -> Int): Task Int = spawn(f)
 def main() = {
     let c = cellNew(0);
@@ -861,7 +858,7 @@ assert_compile_fails "send_reject_higher_order_spawn" "$TMP_DIR/t13_bad_hof.sdr"
 
 # 13b. Sending a closure that captures `Cell` over `Chan` must be rejected
 cat > "$TMP_DIR/t13_bad_chan_fn.sdr" << 'EOF'
-use std.sync.{chanNew, chanSend}
+use std.conc.{chanNew, chanSend}
 def main() = {
     let c = cellNew(0);
     let ch = chanNew(2);
@@ -873,7 +870,7 @@ assert_compile_fails "send_reject_chan_dirty_closure" "$TMP_DIR/t13_bad_chan_fn.
 
 # 13c. Function-bearing ADT (`BoxFn`) holding a dirty closure must be rejected by `spawn`
 cat > "$TMP_DIR/t13_bad_adt_fn.sdr" << 'EOF'
-use std.task.{spawn, await}
+use std.conc.{spawn, await}
 data BoxFn { MkBox(() -> Int) }
 def runBox(b: BoxFn): Int = match b { MkBox(f) -> f() }
 def main() = {
@@ -887,7 +884,7 @@ assert_compile_fails "send_reject_dirty_mode_adt" "$TMP_DIR/t13_bad_adt_fn.sdr"
 
 # 13d. Conditional capture (`makeGetter`) instantiated with `Cell` must be rejected by `spawn`
 cat > "$TMP_DIR/t13_bad_cond_cap.sdr" << 'EOF'
-use std.task.{spawn, await}
+use std.conc.{spawn, await}
 def makeGetter(x: a): () -> a = () -> x
 def main() = {
     let c = cellNew(1);
@@ -900,7 +897,7 @@ assert_compile_fails "send_reject_conditional_capture_cell" "$TMP_DIR/t13_bad_co
 
 # 13e. Returning a closure that captures a thread-local `Cell` out of `spawn` must be rejected
 cat > "$TMP_DIR/t13_bad_return_cls.sdr" << 'EOF'
-use std.task.{spawn, await}
+use std.conc.{spawn, await}
 def main() = {
     let f = await(spawn(() -> {
         let c = cellNew(0);
@@ -912,13 +909,15 @@ def main() = {
 EOF
 assert_compile_fails "send_reject_returning_local_closure_from_spawn" "$TMP_DIR/t13_bad_return_cls.sdr"
 
-# 13f. HKT `State` tainted via `Functor.fmap` with a dirty closure must be rejected by `spawn`
+# 13f. HKT `State` tainted via custom `LocalFunctor.fmap` with a dirty closure must be rejected by `spawn`
 cat > "$TMP_DIR/t13_bad_hkt_state.sdr" << 'EOF'
-use std.control.{Functor, fmap}
-use std.task.{spawn, await}
+use std.conc.{spawn, await}
+concept LocalFunctor f {
+    def fmap(fa: f a, g: a -> b): f b
+}
 data State s a { MkState(s -> (a, s)) }
 def runState(st: State s a, init: s): (a, s) = match st { MkState(f) -> f(init) }
-instance Functor (State s) {
+instance LocalFunctor (State s) {
     def fmap(st, g) = MkState((s0) -> {
         let (a, s1) = runState(st, s0);
         (g(a), s1)
@@ -936,7 +935,7 @@ assert_compile_fails "send_reject_tainted_hkt_state" "$TMP_DIR/t13_bad_hkt_state
 
 # 13g. Forward/mutually-recursive top-level function touching `!Send` global passed to `runAsync`
 cat > "$TMP_DIR/t13_bad_global_mutrec.sdr" << 'EOF'
-use std.task.{Task, spawn, await}
+use std.conc.{Task, spawn, await}
 def runAsync(f: () -> Int): Task Int = spawn(f)
 def stepA(): Int = stepB()
 def stepB(): Int = cellGet(globalCell)
@@ -950,7 +949,7 @@ assert_compile_fails "send_reject_mutrec_global_cell_via_hof" "$TMP_DIR/t13_bad_
 
 # 13h. `parMap` callback capturing `Cell` must be rejected
 cat > "$TMP_DIR/t13_bad_parmap.sdr" << 'EOF'
-use std.task.parMap
+use std.conc.parMap
 def main() = {
     let c = cellNew(0);
     let _ = parMap([1, 2, 3], (x) -> { cellSet(c, x); x });
@@ -962,7 +961,7 @@ assert_compile_fails "send_reject_parmap_dirty_callback" "$TMP_DIR/t13_bad_parma
 # 14. Generational GC Stress Test: Old->Young Write Barriers (Cell & MutArray), Large Object Munmap, and Multicore STW + FFI
 cat > "$TMP_DIR/t14_gc_gen.sdr" << 'EOF'
 use std.str.intToStr
-use std.task.{spawn, await}
+use std.conc.{spawn, await}
 
 extern "gc_collect_major" def gcCollectMajor(): Void
 extern "gc_minor_collection_count" def gcMinorCount(): Int64
@@ -1986,7 +1985,7 @@ if "$SIDRA_BIN" -o "$TMP_DIR/t27_esc4" "$TMP_DIR/t27_esc4.sdr" 2>/dev/null; then
     exit 1
 fi
 cat > "$TMP_DIR/t27_esc5.sdr" << 'EOF'
-use std.task.{spawn, await}
+use std.conc.{spawn, await}
 def main(): Void = {
     let _ = withAlloca(64, (p) -> {
         let t = spawn(() -> scopedPtrByteAt(p, 0));
@@ -3187,7 +3186,7 @@ if [ "$OUT_MAX1_A" != "m1a" ] || [ "$OUT_MAX1_B" != "m1b" ]; then
     exit 1
 fi
 # 32k: Script Mode concurrency readLine, NUL-before-CR, & JS exit/error parity
-OUT_SEND_RL="$(printf 'from-bg\n' | HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --no-project --runtime "$SIDRA_RUNTIME" 'use sys.io.readLine; use std.task.{spawn, await}; let t = spawn(() -> readLine()); match await(t) { Some(s) -> printLn(s), None -> printLn("NONE") }')"
+OUT_SEND_RL="$(printf 'from-bg\n' | HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --no-project --runtime "$SIDRA_RUNTIME" 'use sys.io.readLine; use std.conc.{spawn, await}; let t = spawn(() -> readLine()); match await(t) { Some(s) -> printLn(s), None -> printLn("NONE") }')"
 if [ "$OUT_SEND_RL" != "from-bg" ]; then
     echo "FAIL [astra_send_readline]: expected 'from-bg', got '$OUT_SEND_RL'" >&2
     exit 1
@@ -3524,7 +3523,7 @@ EOF
 cat > "$TMP_DIR/t34_cabi.sdr" << 'EOF'
 use std.str.intToStr
 use std.option.{Option, Some, None}
-use std.sync.{Chan, chanNew, chanSend, chanRecv}
+use std.conc.{Chan, chanNew, chanSend, chanRecv}
 use sys.ffi.{dlOpenSelf, dlSym}
 
 extern "gc_collect_major" def gcCollectMajor(): Void
@@ -3636,7 +3635,7 @@ assert_eq "cabi_cstruct_export_ctor_cfnptr" "12|34|34|42|66|10|1|1|37|12|ctor-fi
 # Verify `--no-main` C-exported library initializes globals lazily & thread-safely even when C pthreads call exports without `__sidra_init()`
 cat > "$TMP_DIR/t34_lazy_glob.sdr" << 'EOF'
 use std.str.intToStr
-use std.sync.{AtomicInt, atomicNew, atomicAdd, atomicLoad}
+use std.conc.{AtomicInt, atomicNew, atomicAdd, atomicLoad}
 
 extern "gc_collect_major" def gcCollectMajor(): Void
 
@@ -3871,7 +3870,6 @@ fi
 
 # Deprecation & style lint warnings + hard-removed legacy syntax/APIs + opaque stdlib enforcement:
 cat > "$TMP_DIR/t34b_deprecations.sdr" << 'EOF'
-use std.task.sleepMs
 use sys.ffi.gcTryDeref
 use std.str.{strHash, i64ToHex16, floatToHex16}
 
@@ -3882,11 +3880,11 @@ def main(): Void = {
     let _ = gcTryDeref(h);
     gcUnpin(h);
     let _ = (strHash("a"), i64ToHex16(intToI64(1)), floatToHex16(1.0), MkLegacyBox(1));
-    sleepMs(0)
+    ()
 }
 EOF
 T34B_DEP=$("$SIDRA_BIN" check "$TMP_DIR/t34b_deprecations.sdr" 2>&1)
-for pat in "'std.task.sleepMs' is deprecated" "'sys.ffi.gcTryDeref' is deprecated" "'std.str.strHash' is deprecated" "'std.str.i64ToHex16' is deprecated" "'std.str.floatToHex16' is deprecated" "warning\[style\]: ADT constructor 'MkLegacyBox'"; do
+for pat in "'sys.ffi.gcTryDeref' is deprecated" "'std.str.strHash' is deprecated" "'std.str.i64ToHex16' is deprecated" "'std.str.floatToHex16' is deprecated" "warning\[style\]: ADT constructor 'MkLegacyBox'"; do
     if ! echo "$T34B_DEP" | grep -q "$pat"; then
         echo "FAIL [deprecations_lint]: expected '$pat', got: $T34B_DEP" >&2
         exit 1
@@ -8476,7 +8474,7 @@ assert_eq "wasmgc_module_instantiate" "1152|1152|true" "$WGC_MOD_RES"
 # 44b. WasmGC regression tests: i64 foreignPtrAlloc/arenaAlloc, extern init printLn ordering, and unsupported extern compile error
 cat > "$TMP_DIR/t44_reg.sdr" << 'EOF'
 use std.str.intToStr
-use std.sync.{atomicNew, atomicCas, atomicLoad}
+use std.conc.{atomicNew, atomicCas, atomicLoad}
 
 extern init def bootPrint(): Void = printLn("boot text")
 
@@ -9019,7 +9017,8 @@ use std.path.pathJoin
 use std.str.strTrim
 use sys.env.{argAt, getEnv}
 use sys.fs.{writeFile, readFile, fileExists, removeFile}
-use std.task.{sleepMs, spawn as spawnTask, await as awaitTask}
+use sys.time.sleepMs
+use std.conc.{spawn as spawnTask, await as awaitTask}
 use sys.proc.{
     Stdio, Null, Signal, SigTerm, ExitStatus, Exited,
     command, cmdStdio, cmdOwnGroup, spawn, run as procRun, childSignal, childWait
@@ -10226,7 +10225,7 @@ EOF
     assert_eq "std_simd_with_str_ptr_contracts_wasmgc" "162|6|88" "$(node "$TMP_DIR/t48_wgc_simd_str_contracts.mjs")"
 
     cat > "$TMP_DIR/t48_wgc_unsupported.sdr" << 'EOF'
-use std.task.sleepMs
+use sys.time.sleepMs
 def main(): Void = sleepMs(1)
 EOF
     WGC_UNSUP_ERR="$("$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t48_wgc_unsupported.wasm" "$TMP_DIR/t48_wgc_unsupported.sdr" 2>&1 || true)"
@@ -11984,7 +11983,7 @@ else
 fi
 
 cat > "$TMP_DIR/t_pr1_impure_contract.sdr" << 'EOF'
-use std.sync.{atomicNew, atomicStore}
+use std.conc.{atomicNew, atomicStore}
 def bad(a: Int): Int
     requires { let c = atomicNew(0); atomicStore(c, a); true }
 = a
@@ -13739,8 +13738,8 @@ console.log(ok + "|" + side + "|" + (errMsg.includes("does not support non-null 
     assert_eq "wave2b_foreign_ptr_wasmgc" "77|111|rejected" "$W2B_FP_WGC"
 
     cat > "$TMP_DIR/t_wave2b_js_conc.sdr" << 'EOF'
-use std.sync.{atomicNew, atomicAdd, atomicCas, atomicLoad, chanNew}
-use std.task.{numCpu, spawn, sleepMs}
+use std.conc.{atomicNew, atomicAdd, atomicCas, atomicLoad, chanNew, numCpu, spawn}
+use sys.time.sleepMs
 
 pub def testAtomics(): Int = {
     let a = atomicNew(5);
@@ -14423,7 +14422,7 @@ if [ "$D1_SKRC2" -eq 0 ] || printf '%s' "$D1_SKERR2" | grep -q '\$sk_' || ! prin
 fi
 
 cat > "$TMP_DIR/d1_concept_default_send_ok.sdr" << 'EOF'
-use std.task.{spawn, await}
+use std.conc.{spawn, await}
 use std.str.intToStr
 def (Send t) => demand(x: t): t = x
 concept (Send a) => Ship a {
@@ -14457,7 +14456,7 @@ EOF
 assert_eq "d1_concept_default_send_ok" "4|7|9|2|3" "$("$TMP_DIR/d1_concept_default_send_ok$EXE_EXT")"
 
 cat > "$TMP_DIR/d1_concept_default_send_err.sdr" << 'EOF'
-use std.task.{spawn, await}
+use std.conc.{spawn, await}
 concept BadShip a {
     def ship(x: a): a = await(spawn(() -> x))
 }
@@ -15271,7 +15270,7 @@ use sys.net.{
     tcpRead, tcpWrite, tcpSetReadTimeout, tcpSetWriteTimeout,
     tcpSetNoDelay, tcpShutdown, tcpClose, tcpCloseListener
 }
-use std.task.{spawn, await}
+use std.conc.{spawn, await}
 
 def readUntilEof(stream: TcpStream): Result String String = {
     let acc = cellNew("");
@@ -15534,9 +15533,9 @@ if command -v z3 >/dev/null 2>&1; then
     PASS=$((PASS + 1))
 fi
 
-# 64. std.control.Foldable (List, Option, Vec, MutArray, ImmArray + short-circuiting)
+# 64. std.control.Foldable & Mappable (List, Option, Vec, MutArray, ImmArray + short-circuiting)
 cat > "$TMP_DIR/t_foldable.sdr" << 'EOF'
-use std.control.{Functor, Foldable, Lookup, fmap, foldl, tryFoldl, forEach, any, all, findMap, contains, tryForEach, tryMap, lookup}
+use std.control.{Mappable, Foldable, Lookup, map, foldl, forEach, any, all, findMap, contains, lookup}
 use std.vec.{vecNew, vecPush}
 use std.map.{mapNew, mapInsert}
 use std.str.intToStr
@@ -15557,10 +15556,14 @@ def main(): Void = {
     let fmVal = match fm { Some(v) -> v, None -> -1 };
 
     let scTry = cell 0;
-    let tf = tryForEach(xs, x -> { scTry <- @scTry + 1; if (x == 3) Err("stop") else Ok(()) });
+    let tf: Result Void String = reify {
+        forEach(xs, x -> { scTry <- @scTry + 1; let _ = (if (x == 3) Err("stop") else Ok(()))?; () })
+    };
     let tfTag = match tf { Ok(_) -> "ok", Err(e) -> e };
 
-    let tm: Result (List Int) String = tryMap([10, 20, 30], x -> Ok(x + 1));
+    let tm: Result (List Int) String = reify {
+        map([10, 20, 30], x -> { let v: Int = Ok(x + 1)?; v })
+    };
     let tmSum = match tm { Ok(ys) -> foldl(ys, 0, (a, x) -> a + x), Err(_) -> -1 };
 
     let v = vecNew();
@@ -15574,16 +15577,16 @@ def main(): Void = {
     arraySet(ma, 1, 8);
     let ia = arrayFreeze(ma);
     let sumA = foldl(ma, 0, (a, x) -> a + x) + foldl(ia, 0, (a, x) -> a + x);
-    let sumFmap = foldl(fmap(v, x -> x * 2), 0, (a, x) -> a + x)
-        + foldl(fmap(ma, x -> x + 1), 0, (a, x) -> a + x)
-        + foldl(fmap(ia, x -> x + 1), 0, (a, x) -> a + x);
+    let sumMap = foldl(map(v, x -> x * 2), 0, (a, x) -> a + x)
+        + foldl(map(ma, x -> x + 1), 0, (a, x) -> a + x)
+        + foldl(map(ia, x -> x + 1), 0, (a, x) -> a + x);
     let m = mapNew();
     mapInsert(m, "k", 77);
     let lkOk = match (lookup(xs, 2), lookup(v, 1), lookup(ma, 1), lookup(ia, 0), lookup(m, "k"), lookup(xs, 9)) {
         (Some(3), Some(15), Some(8), Some(2), Some(77), None) -> true,
         _ -> false,
     };
-    let allPos = all(xs, x -> x > 0) && all(v, x -> x > 0) && all(ia, x -> x > 0) && all(noneInt, x -> x > 999) && sumFmap == 120 && lkOk;
+    let allPos = all(xs, x -> x > 0) && all(v, x -> x > 0) && all(ia, x -> x > 0) && all(noneInt, x -> x > 999) && sumMap == 120 && lkOk;
 
     printLn(
         intToStr(sumL)
@@ -17037,7 +17040,7 @@ PASS=$((PASS + 1))
 cat > "$TMP_DIR/t67_null_niche_and_unboxed_enums.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
-use std.task.{spawn, await}
+use std.conc.{spawn, await}
 use sys.gc.{pin, deref, unpin}
 
 extern "gc_collect_major" def gcCollectMajor(): Void
@@ -19096,34 +19099,38 @@ fi
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t74_std_conc$EXE_EXT" "$TMP_DIR/t74_std_conc.sdr"
 assert_eq "stage7_conc_native" "66" "$("$TMP_DIR/t74_std_conc$EXE_EXT")"
 
-# Deprecated shim module & std.codec wrapper warnings
+# Deprecated shim module & std.codec wrapper warnings (plus retired std.{task,sync,actor} rejection)
 cat > "$TMP_DIR/t74_dep_shims.sdr" << 'EOF'
-use std.task.{spawn, await}
-use std.sync.{atomicNew, atomicLoad}
-use std.actor.{actorSpawn, actorStop}
 use std.char.isDigitByte
 use std.len.len
 use std.codec.{object, strVal}
 def main(): Void = {
-    let t = spawn(() -> if (isDigitByte(48)) len("x") else 0);
-    let a = atomicNew(await(t));
-    let act = actorSpawn(() -> 1);
-    actorStop(act);
+    let _ = if (isDigitByte(48)) len("x") else 0;
     let _ = object([("k", strVal("v"))]);
-    let _ = atomicLoad(a);
     ()
 }
 EOF
 T74_DEP="$("$SIDRA_BIN" check "$TMP_DIR/t74_dep_shims.sdr" 2>&1)"
-for pat in "module 'std.task' is deprecated" "module 'std.sync' is deprecated" "module 'std.actor' is deprecated" "module 'std.char' is deprecated" "module 'std.len' is deprecated" "'std.codec.object' is deprecated" "'std.codec.strVal' is deprecated"; do
+for pat in "module 'std.char' is deprecated" "module 'std.len' is deprecated" "'std.codec.object' is deprecated" "'std.codec.strVal' is deprecated"; do
     if ! printf '%s' "$T74_DEP" | grep -q "$pat"; then
         echo "FAIL [stage7_dep_warn]: missing expected warning '$pat' in:\n$T74_DEP" >&2
         exit 1
     fi
 done
 
-# Regression: local `myapp.std.task` must NOT trigger stdlib deprecation warning, while local `src/std/helper.sdr`
-# importing genuine `std.task` MUST warn, and `use std.task.*` MUST include file:line:col span.
+for retired_mod in std.task std.sync std.actor; do
+    cat > "$TMP_DIR/t74_retired_mod.sdr" << EOF
+use ${retired_mod}.*
+def main(): Void = ()
+EOF
+    if "$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/t74_retired_mod.sdr" >/dev/null 2>&1; then
+        echo "FAIL [stage7_retired_mod_${retired_mod}]: expected compile error for retired module '${retired_mod}'" >&2
+        exit 1
+    fi
+done
+
+# Regression: local `myapp.std.char` must NOT trigger stdlib deprecation warning, while local `src/std/helper.sdr`
+# importing genuine `std.char` MUST warn, and `use std.char.*` MUST include file:line:col span.
 T74_SIDRA_ABS="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
 mkdir -p "$TMP_DIR/t74_myapp1/src/std" "$TMP_DIR/t74_myapp2/src/std"
 cat > "$TMP_DIR/t74_myapp1/sidra.toml" << 'EOF'
@@ -19131,16 +19138,16 @@ cat > "$TMP_DIR/t74_myapp1/sidra.toml" << 'EOF'
 name = "myapp"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/t74_myapp1/src/std/task.sdr" << 'EOF'
-pub def localTaskName(): Int = 17
+cat > "$TMP_DIR/t74_myapp1/src/std/char.sdr" << 'EOF'
+pub def localCharName(): Int = 17
 EOF
 cat > "$TMP_DIR/t74_myapp1/src/main.sdr" << 'EOF'
-use myapp.std.task.localTaskName
-def main(): Void = { let _ = localTaskName(); () }
+use myapp.std.char.localCharName
+def main(): Void = { let _ = localCharName(); () }
 EOF
 T74_MYAPP1_CHK="$(cd "$TMP_DIR/t74_myapp1" && "$T74_SIDRA_ABS" check 2>&1)"
 if printf '%s' "$T74_MYAPP1_CHK" | grep -q "warning\|error"; then
-    echo "FAIL [stage7_local_std_task_fp]: false positive diagnostic on myapp.std.task:\n$T74_MYAPP1_CHK" >&2
+    echo "FAIL [stage7_local_std_char_fp]: false positive diagnostic on myapp.std.char:\n$T74_MYAPP1_CHK" >&2
     exit 1
 fi
 cat > "$TMP_DIR/t74_myapp2/sidra.toml" << 'EOF'
@@ -19149,25 +19156,25 @@ name = "myapp2"
 version = "0.1.0"
 EOF
 cat > "$TMP_DIR/t74_myapp2/src/std/helper.sdr" << 'EOF'
-use std.task.numCpu
-pub def helperCpu(): Int = numCpu()
+use std.char.isDigitByte
+pub def helperDigit(): Bool = isDigitByte(48)
 EOF
 cat > "$TMP_DIR/t74_myapp2/src/main.sdr" << 'EOF'
-use myapp2.std.helper.helperCpu
-def main(): Void = { let _ = helperCpu(); () }
+use myapp2.std.helper.helperDigit
+def main(): Void = { let _ = helperDigit(); () }
 EOF
 T74_MYAPP2_CHK="$(cd "$TMP_DIR/t74_myapp2" && "$T74_SIDRA_ABS" check 2>&1)"
-if ! printf '%s' "$T74_MYAPP2_CHK" | grep -q "helper\.sdr:1:.*warning\[deprecated\]: module 'std.task' is deprecated"; then
+if ! printf '%s' "$T74_MYAPP2_CHK" | grep -q "helper\.sdr:1:.*warning\[deprecated\]: module 'std.char' is deprecated"; then
     echo "FAIL [stage7_local_std_helper_fn]: expected deprecation warning in src/std/helper.sdr:\n$T74_MYAPP2_CHK" >&2
     exit 1
 fi
 cat > "$TMP_DIR/t74_glob_warn.sdr" << 'EOF'
-use std.task.*
-def main(): Void = { let _ = numCpu(); () }
+use std.char.*
+def main(): Void = { let _ = isDigitByte(48); () }
 EOF
 T74_GLOB_CHK="$("$SIDRA_BIN" check "$TMP_DIR/t74_glob_warn.sdr" 2>&1)"
-if ! printf '%s' "$T74_GLOB_CHK" | grep -q "t74_glob_warn\.sdr:1:.*warning\[deprecated\]: module 'std.task' is deprecated"; then
-    echo "FAIL [stage7_glob_warn_span]: expected file:line:col span on use std.task.* warning:\n$T74_GLOB_CHK" >&2
+if ! printf '%s' "$T74_GLOB_CHK" | grep -q "t74_glob_warn\.sdr:1:.*warning\[deprecated\]: module 'std.char' is deprecated"; then
+    echo "FAIL [stage7_glob_warn_span]: expected file:line:col span on use std.char.* warning:\n$T74_GLOB_CHK" >&2
     exit 1
 fi
 
@@ -31479,11 +31486,11 @@ mkdir -p "$T99_DIR"
 "$SIDRA_BIN" --dev --src-root src --pkg "parsec=$PARSEC_PKG_SRC" -o "$T99_DIR/reach$EXE_EXT" tests/hof_reachability.sdr
 assert_eq "hof_dynamic_reachability" "entry|bridge|0" "$("$T99_DIR/reach$EXE_EXT")"
 "$SIDRA_BIN" check tests/hof_loop_inline.sdr > "$T99_DIR/check.out" 2>&1
-if grep -v "warning\[deprecated\]: 'std.control.tryFoldl' is deprecated" "$T99_DIR/check.out" | grep -q "warning\["; then
+if grep -q "warning\[" "$T99_DIR/check.out"; then
     echo "FAIL [p64_hof_loop_inline_check_clean]: unexpected warnings: $(cat "$T99_DIR/check.out")" >&2
     exit 1
 fi
-EXPECTED_T99="388|993|1223445667971|1015|456|45|533336|1|177|234"
+EXPECTED_T99="378|993|122344587|1015|456|45|533336|1|177|234"
 "$SIDRA_BIN" -O2 --dump-core "$T99_DIR/hof_loop_inline.sdrcore" -e tests/hof_loop_inline.sdr -o "$T99_DIR/hof_loop_inline.ll"
 "$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" tests/hof_loop_inline.sdr -o "$T99_DIR/hof_o2$EXE_EXT"
 "$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" tests/hof_loop_inline.sdr -o "$T99_DIR/hof_dev$EXE_EXT"
