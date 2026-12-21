@@ -29,7 +29,7 @@ use std.conc.{
     chanNew, chanUnbounded, chanSend, chanRecv, chanClose
 }
 use std.path.{pathStem, pathJoin, pathDirname, pathBasename}
-use std.codec.{VBool, VStr, VArr, VObj}
+use std.codec.{VBool, VInt as JsonVInt, VStr, VArr, VObj}
 use json.{stringify as jsonStringify, parse as jsonParse}
 use sys.env.{argCount, argAt, getEnv, hostOs, hostArch, exePath}
 use sys.fs.{readFileBytes, readFile, writeFile, removeFile, removeDirAll, fileExists, mkdirAll, isDir, readDir, withMmap, Mmap, mmapLen, mmapByteAt, fileSize, renameFile}
@@ -85,7 +85,9 @@ use dev_cgu_cache.{
 use unique_container.optimizeUniqueContainers
 use core.CoreProgram
 use core.escape.ParamEscapeSeed
-use core.pipeline.{lowerToNativeCorePruned, lowerToCoreMode, lowerToCoreOptMode, lowerToCoreOptModeCompact, lowerToCoreOptModePruned, lowerToCoreNativeDevModePruned, pruneNativeExecutable, lowerToCoreForCheck, prepareVerifiedOptCore}
+use core.pipeline.{lowerToNativeCorePruned, lowerToCoreMode, lowerToCoreOptMode, lowerToCoreOptModeCompact, lowerToCoreOptModePruned, lowerToCoreNativeDevModePruned, pruneNativeExecutable, lowerToCoreForCheck, lowerToCoreForCheckWithLinted, prepareVerifiedOptCore}
+use core.effects.arm.checkEffectTierLintsCollect
+use core.effects.plan.{EffPlanReport, EffInstanceReport, EffPromotedHandlerReport, effReportSetEnabled, effReportReset, effReportTake}
 use core.dump.{dumpCoreProgramSExpr, dumpCoreProgramSExprWithRoots}
 use builtins.{isFreestandingMode, setFreestandingMode}
 use core.refinement.{VerifiedRetSummary, collectVerifiedRetSummaries}
@@ -105,7 +107,12 @@ use interp.{
 use repl.runRepl
 use verify.solver.session.solverSession
 use verify.{verifyCoreProgramWithScopes, collectUserVerifyFnNamesWithScopes, computeVerifiedSafeFns}
-use diag.{isFormattedDiag, diagReset, diagRegisteredFiles, SourceFile, diagSetCaptureWarnings, diagTakeCapturedWarnings, diagBeginSpeculativeWarnings, diagCommitSpeculativeWarnings, diagDiscardSpeculativeWarnings, diagSetErrors, diagTakeErrors, diagClearErrors}
+use diag.{
+    isFormattedDiag, diagReset, diagRegisteredFiles, SourceFile, diagSetCaptureWarnings, diagTakeCapturedWarnings,
+    diagBeginSpeculativeWarnings, diagCommitSpeculativeWarnings, diagDiscardSpeculativeWarnings, diagSetErrors, diagTakeErrors, diagClearErrors,
+    diagTakeDeniedErrors, diagFormatErrorList,
+    LintLevel, LintAllow, LintWarn, LintDeny, diagLintKnown, diagValidLintsStr, diagSetCliLints, diagApplyManifestLints, diagLintFingerprint
+}
 use guide_bundle.embeddedAgentGuide
 use pkg.{
     NativeUnit, TargetCfg, AppleBundleCfg,
@@ -154,6 +161,8 @@ data CliOpts {
     optDebug: Bool,
     optLevel: Option String,
     optDumpCore: Option String,
+    optReportEffects: Option String,
+    optLintFlags: List (String, LintLevel),
     optCompileOnly: Bool,
     optTarget: String,
     optExports: List String,
@@ -196,6 +205,8 @@ def gGcVerify: Cell Bool = cell false
 def gDebugMode: Cell Bool = cell false
 def gVerifySolver: Cell String = cell "z3"
 def gVerifyTimeoutMs: Cell Int = cell 5000
+def gReportEffects: Cell (Option String) = cell None
+def gReportEffectsToStderr: Cell Bool = cell false
 
 def effectiveGcVerifyFlag(optGcVerify: Bool, optDebug: Bool, effOptLevel: String): Bool =
     optGcVerify || optDebug || effOptLevel == "0"
@@ -230,6 +241,10 @@ def initDriverState(opts: CliOpts, effOptLevel: String): Void = {
     gVerifySolver <- match opts.optSolver { Some(bin) -> bin, None -> "z3" };
     gVerifyTimeoutMs <- opts.optTimeoutMs;
     gOptLevel <- effOptLevel;
+    gReportEffects <- opts.optReportEffects;
+    gReportEffectsToStderr <- opts.optEmitIr && match opts.optOutPath { None -> true, Some(_) -> false };
+    effReportSetEnabled(match opts.optReportEffects { Some(_) -> true, None -> false });
+    effReportReset();
     setFreestandingMode(opts.optFreestanding)
 }
 
@@ -304,6 +319,8 @@ def parseCliArgs(): Result CliOpts String = {
     let watchFlag = cell false;
     let optLevel: Cell (Option String) = cell None;
     let dumpCore: Cell (Option String) = cell None;
+    let reportEffects: Cell (Option String) = cell None;
+    let lintFlagsRev: Cell (List (String, LintLevel)) = cell Nil;
     let compOnly = cell false;
     let target = cell "native";
     let exportsRev: Cell (List String) = cell Nil;
@@ -366,6 +383,27 @@ def parseCliArgs(): Result CliOpts String = {
         else if (a == "--slim-runtime") { errOpt <- Some("Flag '--slim-runtime' was removed with the wasm32 target"); Some(idx + 1) }
         else if (a == "--no-dts") { noDts <- true; Some(idx + 1) }
         else if (a == "--dump-core") takeArg("Missing output path after '--dump-core'", v -> dumpCore <- Some(v))
+        else if (a == "--report-effects" || a == "--report-effects=text") { reportEffects <- Some("text"); Some(idx + 1) }
+        else if (a == "--report-effects=json") { reportEffects <- Some("json"); Some(idx + 1) }
+        else if (strStartsWith(a, "--report-effects=")) {
+            errOpt <- Some("Invalid '--report-effects' format '" + strSlice(a, 17, strLen(a)) + "' (expected text|json)");
+            Some(idx + 1)
+        } else if (strStartsWith(a, "-Wno-")) {
+            let nm = strSlice(a, 5, strLen(a));
+            if (diagLintKnown(nm)) lintFlagsRev <- Cons((nm, LintAllow), @lintFlagsRev)
+            else errOpt <- Some("Unknown lint '" + nm + "' in '" + a + "' (valid lints: " + diagValidLintsStr() + ")");
+            Some(idx + 1)
+        } else if (strStartsWith(a, "-W") && strLen(a) > 2) {
+            let nm = strSlice(a, 2, strLen(a));
+            if (diagLintKnown(nm)) lintFlagsRev <- Cons((nm, LintWarn), @lintFlagsRev)
+            else errOpt <- Some("Unknown lint '" + nm + "' in '" + a + "' (valid lints: " + diagValidLintsStr() + ")");
+            Some(idx + 1)
+        } else if (strStartsWith(a, "-D") && strLen(a) > 2) {
+            let nm = strSlice(a, 2, strLen(a));
+            if (diagLintKnown(nm)) lintFlagsRev <- Cons((nm, LintDeny), @lintFlagsRev)
+            else errOpt <- Some("Unknown lint '" + nm + "' in '" + a + "' (valid lints: " + diagValidLintsStr() + ")");
+            Some(idx + 1)
+        }
         else if (a == "--target") {
             if (idx + 1 >= argc) { errOpt <- Some("Missing target name after '--target' (native | wasm-gc | js | ios | ios-sim | macos-app | ios-app | ios-sim-app)"); Some(idx + 1) }
             else {
@@ -447,6 +485,7 @@ def parseCliArgs(): Result CliOpts String = {
                             || a == "--runtime" || a == "--contracts" || strStartsWith(a, "--contracts=")
                             || a == "--verified-opt" || a == "--solver" || a == "--timeout"
                             || a == "--src-root" || a == "--pkg" || a == "--dep"
+                            || strStartsWith(a, "-W") || strStartsWith(a, "-D")
                         ) {
                             match tryParseCommon(a, idx) {
                                 Some(nextIdx) -> i <- nextIdx,
@@ -571,6 +610,8 @@ def parseCliArgs(): Result CliOpts String = {
             optDebug: @debugInfo,
             optLevel: @optLevel,
             optDumpCore: @dumpCore,
+            optReportEffects: @reportEffects,
+            optLintFlags: listRev(@lintFlagsRev),
             optCompileOnly: @compOnly,
             optTarget: @target,
             optExports: listRev(@exportsRev),
@@ -787,6 +828,56 @@ def shellQuoteArgs(xs: List String): String = match listMap(xs, shellQuote) {
     ps -> " " + strJoin(ps, " "),
 }
 
+def formatEffTargsSuffix(targs: List String): String =
+    match targs { Nil -> "", ts -> " [" + strJoin(ts, ", ") + "]" }
+
+def formatEffPlanReportText(rep: EffPlanReport): String = {
+    let b = bytesNew();
+    bytesPushStr(b, "Effect Report (" + intToStr(listLen(rep.eprInstances)) + " concrete instance(s), "
+        + intToStr(listLen(rep.eprPromoted)) + " promoted handler(s), budget_fallback: "
+        + (if (rep.eprBudgetFallback) "true" else "false") + ", spec_budget_limit: " + intToStr(rep.eprSpecLimit) + ")");
+    forEach(rep.eprInstances, (inst: EffInstanceReport) ->
+        bytesPushStr(b, "\n  " + inst.eirEffId + formatEffTargsSuffix(inst.eirTargs) + " -> " + inst.eirTier)
+    );
+    match rep.eprPromoted {
+        Nil -> (),
+        proms -> {
+            bytesPushStr(b, "\nPromoted Handlers:");
+            forEach(proms, (p: EffPromotedHandlerReport) ->
+                bytesPushStr(b, "\n  " + p.ephrFn + "#" + intToStr(p.ephrSite) + ": " + p.ephrEffId + formatEffTargsSuffix(p.ephrTargs)
+                    + " (" + p.ephrLocalTier + " -> " + p.ephrFinalTier + "): " + p.ephrReason)
+            )
+        },
+    };
+    bytesToString(b)
+}
+
+def formatEffPlanReportJson(rep: EffPlanReport): String =
+    jsonStringify(VObj([
+        ("instances", VArr(listMap(rep.eprInstances, (inst: EffInstanceReport) -> VObj([
+            ("effect", VStr(inst.eirEffId)), ("targs", VArr(listMap(inst.eirTargs, t -> VStr(t)))),
+            ("qualified_id", VStr(inst.eirQualEffId)), ("tier", VStr(inst.eirTier)),
+        ])))),
+        ("promoted_handlers", VArr(listMap(rep.eprPromoted, (p: EffPromotedHandlerReport) -> VObj([
+            ("function", VStr(p.ephrFn)), ("site", JsonVInt(p.ephrSite)), ("effect", VStr(p.ephrEffId)), ("targs", VArr(listMap(p.ephrTargs, t -> VStr(t)))),
+            ("local_tier", VStr(p.ephrLocalTier)), ("final_tier", VStr(p.ephrFinalTier)), ("reason", VStr(p.ephrReason)),
+        ])))),
+        ("budget_fallback", VBool(rep.eprBudgetFallback)),
+        ("spec_budget_limit", JsonVInt(rep.eprSpecLimit)),
+    ]))
+
+def maybePrintEffectReport(): Void =
+    match @gReportEffects {
+        None -> (),
+        Some(fmt) -> match effReportTake() {
+            None -> (),
+            Some(rep) -> {
+                let out = if (fmt == "json") formatEffPlanReportJson(rep) else formatEffPlanReportText(rep);
+                if (@gReportEffectsToStderr) eprintLn(out) else printLn(out)
+            },
+        },
+    }
+
 def maybeDumpCoreIr(coreProg: CoreProgram, dumpCoreOpt: Option String): Result Void String =
     match dumpCoreOpt {
         Some(dumpPath) -> {
@@ -843,6 +934,7 @@ def lowerInferOutToOptCore(
             pruneNativeExecutable(optimized, roots)
         } else optimized;
     maybeDumpCoreIr(coreProg, dumpCoreOpt)?;
+    maybePrintEffectReport();
     Ok(LoweredCore {
         lcProg: coreProg,
         lcSeed: seed,
@@ -1166,6 +1258,7 @@ def computeCheckCacheKey(
     pushLenStr(b, if (useProjLoader) normalizePathForCacheKey(entryLabel, cPkgPfx) else entryLabel);
     pushLenStr(b, if (useProjLoader) "1" else "0");
     pushLenStr(b, @gContractMode);
+    pushLenStr(b, diagLintFingerprint());
     let normLogicalLibs =
         if (useProjLoader) listMap(libPaths, lp -> normalizeLogicalPathForCacheKey(lp, cPkgPfx))
         else libPaths;
@@ -1938,8 +2031,9 @@ def checkLoadedDefsWithMeta(rawDefs: List ast.Def, extSpecs: List PkgSpec, useCa
             Ok(None)
         } else Ok(None)
     } else {
-        let compilerFp = sdrmetaCompilerFingerprint();
-        let buildCompilerFp = sdrbuildCompilerFp();
+        let lintFp = diagLintFingerprint();
+        let compilerFp = sdrmetaCompilerFingerprint() + "|lint:" + lintFp;
+        let buildCompilerFp = sdrbuildCompilerFp() + "|lint:" + lintFp;
         let graph = collectPkgFileGraph(extSpecs);
         let pkgClosureHashes: Map String String = mapNew();
         let pkgTagsCell: Cell (List String) = cell Nil;
@@ -2096,9 +2190,9 @@ def checkLoadedDefsWithMeta(rawDefs: List ast.Def, extSpecs: List PkgSpec, useCa
         let infRes = inferProgramForCheck(rawDefs, Some(cc));
         let checkRes = match infRes {
             Err(e) -> Err(e),
-            Ok(inf) -> match lowerToCoreForCheck(inf) {
+            Ok(inf) -> match lowerToCoreForCheckWithLinted(inf) {
                 Err(e) -> Err(e),
-                Ok(()) -> Ok(inf),
+                Ok(linted) -> Ok((inf, linted)),
             },
         };
         let infErrored = match checkRes { Err(_) -> true, Ok(_) -> false };
@@ -2113,7 +2207,7 @@ def checkLoadedDefsWithMeta(rawDefs: List ast.Def, extSpecs: List PkgSpec, useCa
             Ok(None)
         } else {
             diagCommitSpeculativeWarnings();
-            let _ = checkRes?;
+            let (_, lintedDefs) = checkRes?;
             let finalSnap = if (@cc.ccRootSigDiverged) None else @snapOpt;
             if (@didObserve && !@cc.ccRootSigDiverged) {
                 let unannMemo: Map String Bool = mapNew();
@@ -2125,7 +2219,8 @@ def checkLoadedDefsWithMeta(rawDefs: List ast.Def, extSpecs: List PkgSpec, useCa
                         match (mapGet(pkgClosureHashes, pt), mapGet(recordedDefs, pt), mapGet(conceptClean, pt)) {
                             (Some(ch), Some(recCell), Some(cleanCell)) -> {
                                 let pPath = shardedPath(cacheBase, ch, "pkg_" + strSlice(ch, 0, 24) + ".sdrmeta");
-                                writePkgSdrmeta(pPath, ch, @cleanCell, @recCell, recordedPurity)
+                                let cleanRecs = listFilter(@recCell, nm -> !mapContains(lintedDefs, nm));
+                                writePkgSdrmeta(pPath, ch, @cleanCell, cleanRecs, recordedPurity)
                             },
                             _ -> (),
                         }
@@ -2152,7 +2247,7 @@ def inferLoadedDefsWithBuildCache(
         Ok((inf, None))
     }
     else {
-        let compilerFp = sdrbuildCompilerFp();
+        let compilerFp = sdrbuildCompilerFp() + "|lint:" + diagLintFingerprint();
         let graph = collectPkgFileGraph(extSpecs);
         let rootFidSet: Map Int Bool = mapNew();
         forEach(graph.pfgRootFiles, ((fid, _, _, _, _)) -> mapInsert(rootFidSet, fid, true));
@@ -2356,7 +2451,20 @@ def inferLoadedDefsWithBuildCache(
         };
         diagBeginSpeculativeWarnings();
         let infRes = inferProgramForCheck(rawDefs, Some(cc));
-        let infErrored = match infRes { Err(_) -> true, Ok(_) -> false };
+        let lintRes = match infRes {
+            Err(e) -> Err(e),
+            Ok(inf) -> {
+                let linted = checkEffectTierLintsCollect(inf);
+                match diagTakeDeniedErrors() {
+                    Nil -> Ok((inf, linted)),
+                    denied -> {
+                        diagSetErrors(denied);
+                        Err(diagFormatErrorList(denied))
+                    },
+                }
+            },
+        };
+        let infErrored = match lintRes { Err(_) -> true, Ok(_) -> false };
         let needUncachedFallback =
             (@rootSigDiverged && (@pkgHits > 0 || @modHits > 0))
             || (infErrored && (@pkgHits > 0 || @modHits > 0));
@@ -2379,6 +2487,15 @@ def inferLoadedDefsWithBuildCache(
                 _ -> (),
             };
             let inf = inferProgram(rawDefs)?;
+            let _ = checkEffectTierLintsCollect(inf);
+            match diagTakeDeniedErrors() {
+                Nil -> (),
+                denied -> {
+                    diagSetErrors(denied);
+                    let _ = Err(diagFormatErrorList(denied))?;
+                    ()
+                },
+            };
             if ((@rootSigDiverged || infErrored) && @ifaceFpCell != "") {
                 let pubPath = shardedPath(cacheBase, @ifaceFpCell, "bpub_" + strSlice(@ifaceFpCell, 0, 24) + ".sdrpub");
                 let _ = removeFile(pubPath);
@@ -2388,7 +2505,7 @@ def inferLoadedDefsWithBuildCache(
         } else {
             let finalSnap = if (@rootSigDiverged) None else @snapOpt;
             diagCommitSpeculativeWarnings();
-            let inf = infRes?;
+            let (inf, lintedDefs) = lintRes?;
         if (@didObserve && !@rootSigDiverged) {
             let buildDefsFor = (recNames: List String, allowedFids: List Int) -> {
                 let fidSet: Map Int Bool = mapNew();
@@ -2396,7 +2513,7 @@ def inferLoadedDefsWithBuildCache(
                 let sortedNames = sortUniqueStrings(recNames);
                 let outRev = cell Nil;
                 forEach(sortedNames, nm ->
-                    if (!mapContains(dupErasedIdents, nm)) {
+                    if (!mapContains(dupErasedIdents, nm) && !mapContains(lintedDefs, nm)) {
                         match (mapGet(recordedPurity, nm), mapGet(erasedFormsByIdent, nm)) {
                             (Some((isImp, callees)), Some(fm)) if (formAllSpansAllowed(fm, fidSet)) ->
                                 outRev <- Cons(CachedBuildDef {
@@ -2570,6 +2687,9 @@ def resolveSubcmdTarget(opts: CliOpts, noProjectMsg: String): Result SubcmdTarge
             Some(projDir) -> match resolveProjectGraph(projDir, false, None, true) {
                 Err(e) -> Err((projDir, e)),
                 Ok((rootMf, rootPkg, resolvedPkgs)) -> {
+                    match diagApplyManifestLints(rootMf.mfLints) {
+                        Err(e) -> Err((projDir, e)),
+                        Ok(()) -> {
                     let (rootSpec, extSpecs) = buildProjectPkgGraph(rootPkg, resolvedPkgs);
                     match resolveDefaultEntryFile(projDir, rootMf) {
                         Ok(entryFile) ->
@@ -2584,6 +2704,8 @@ def resolveSubcmdTarget(opts: CliOpts, noProjectMsg: String): Result SubcmdTarge
                                     Ok(TargetMultiModule(projDir, scopeDir, rootSpec.srcRoots, sortedMods, rootSpec, extSpecs))
                                 },
                             },
+                        },
+                    }
                         },
                     }
                 },
@@ -3299,6 +3421,7 @@ def lowerTargetCoreForEmit(
     // `--dump-core` faithful to the exact lowered Core program without altering tail-rec lowering).
     let coreProg = lowerToCoreOptModeCompact(inf, false, effOpt != "0" && cm != "keep", compactOpt, cm)?;
     maybeDumpCoreIr(coreProg, dumpCoreOpt)?;
+    maybePrintEffectReport();
     let effExports = match tc.tcExports {
         Nil -> collectRootPubFnNames(rawDefs, coreProg),
         es -> es,
@@ -3322,6 +3445,7 @@ def computeNonNativeProjKey(
             tagPrefix + "|" + sdrmetaCompilerFingerprint()
             + "|O" + effOpt
             + "|contracts:" + @gContractMode
+            + "|lints:" + diagLintFingerprint()
             + "|vopt:" + (if (@gVerifiedOpt) "1" else "0")
             + "|dts:" + (if (tc.tcEmitDts) "1" else "0")
             + "|proj:" + (if (useProjectLoader) "1" else "0")
@@ -3361,6 +3485,7 @@ def compileWithPkgSpecsToJsCached(
     let canSkipWhole =
         useCache
         && match dumpCoreOpt { None -> true, Some(_) -> false }
+        && match @gReportEffects { None -> true, Some(_) -> false }
         && all(expectedOutputs, p -> fileExists(p))
         && verifyProjectDepsWithOutputs(projDepsPath, projKey, outJsPath, expectedOutputs);
     if (canSkipWhole) {
@@ -3434,6 +3559,7 @@ def compileWithPkgSpecsToWasmGcCached(
     let canSkipWhole =
         useCache
         && match dumpCoreOpt { None -> true, Some(_) -> false }
+        && match @gReportEffects { None -> true, Some(_) -> false }
         && all(expectedOutputs, p -> fileExists(p))
         && verifyProjectDepsWithOutputs(projDepsPath, projKey, outWasmPath, expectedOutputs);
     if (canSkipWhole) {
@@ -5209,6 +5335,7 @@ def computeDevCguKey(
     pushLenStr(b, effOpt);
     pushLenStr(b, if (debugInfo) "1" else "0");
     pushLenStr(b, @gContractMode);
+    pushLenStr(b, diagLintFingerprint());
     if (debugInfo || @gContractMode == "check") {
         pushLenStr(b, getActiveCacheWorktreeRootCanon())
     };
@@ -5372,7 +5499,7 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
                 + "|dbg" + (if (debugInfo) "1" else "0")
                 + "|strip" + (if (effectiveStripFlag(tc.tcStrip, @gStrip, debugInfo)) "1" else "0")
                 + "|gcv" + (if (effectiveGcVerifyFlag(@gGcVerify, debugInfo, effOpt)) "1" else "0")
-                + "|contracts:" + @gContractMode + "|vopt:" + (if (@gVerifiedOpt) "1" else "0")
+                + "|contracts:" + @gContractMode + "|lints:" + diagLintFingerprint() + "|vopt:" + (if (@gVerifiedOpt) "1" else "0")
                 + "|" + (if (singleCgu) "scgu" else "mcgu")
                 + "|" + toForwardSep(entryFile) + "|" + toForwardSep(absPath(entryFile)) + "|" + toForwardSep(absPath(outBin)) + "\n"
                 + serializeProjGraphForKey(rootSpec, extSpecs, tc)
@@ -5384,7 +5511,7 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
             if (debugInfo && hostOs() == "macos") {
                 fileExists(outBin + ".dSYM/Contents/Resources/DWARF/" + pathBasename(outBin))
             } else true;
-        let canSkipWhole = !noCache && !tc.tcRspUnverified && match dumpCoreOpt { None -> true, Some(_) -> false } && fileExists(outBin) && dsymReady && verifyProjectDeps(projDepsPath, projKey, outBin);
+        let canSkipWhole = !noCache && !tc.tcRspUnverified && match dumpCoreOpt { None -> true, Some(_) -> false } && match @gReportEffects { None -> true, Some(_) -> false } && fileExists(outBin) && dsymReady && verifyProjectDeps(projDepsPath, projKey, outBin);
         if (canSkipWhole) {
             lazyTouchCacheFile(projDepsPath);
             if (!noCache) statCacheFlush();
@@ -5398,7 +5525,8 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
             let canTryDevFast =
                 !noCache && effOpt == "0" && !singleCgu && !isFreestandingMode()
                 && !@gVerifiedOpt && !loaderHasOverlays()
-                && match dumpCoreOpt { None -> true, Some(_) -> false };
+                && match dumpCoreOpt { None -> true, Some(_) -> false }
+                && match @gReportEffects { None -> true, Some(_) -> false };
             let devKey = if (canTryDevFast) computeDevCguKey(entryFile, rootSpec, extSpecs, tc, targetArch, effOpt, debugInfo) else "";
             let sdriDir = genSdriDir(cacheDir, activeGenId());
             let cguDir = genCguDir(cacheDir, activeGenId());
@@ -5707,7 +5835,7 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
                     + "|O" + effLvl
                     + "|dbg" + (if (debugInfo) "1" else "0")
                     + "|gcv" + (if (effectiveGcVerifyFlag(@gGcVerify, debugInfo, effLvl)) "1" else "0")
-                    + "|contracts:" + @gContractMode + "|vopt:" + (if (@gVerifiedOpt) "1" else "0")
+                    + "|contracts:" + @gContractMode + "|lints:" + diagLintFingerprint() + "|vopt:" + (if (@gVerifiedOpt) "1" else "0")
                     + "|" + (if (singleCgu) "scgu" else "mcgu")
                     + "|" + toForwardSep(entryFile) + "|" + toForwardSep(absPath(entryFile)) + "|" + toForwardSep(absPath(outArc)) + "\n"
                     + serializeProjGraphForKey(rootSpec, extSpecs, tc)
@@ -5715,7 +5843,7 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
                 0, 24
             );
             let projDepsPath = shardedPath(projCacheDir, projKey, "pa_" + projKey + ".deps");
-            let canSkipWhole = !noCache && match dumpCoreOpt { None -> true, Some(_) -> false } && fileExists(outArc) && verifyProjectDepsWithOutputs(projDepsPath, projKey, outArc, [outArc]);
+            let canSkipWhole = !noCache && match dumpCoreOpt { None -> true, Some(_) -> false } && match @gReportEffects { None -> true, Some(_) -> false } && fileExists(outArc) && verifyProjectDepsWithOutputs(projDepsPath, projKey, outArc, [outArc]);
             if (canSkipWhole) {
                 lazyTouchCacheFile(projDepsPath);
                 if (!noCache) statCacheFlush();
@@ -7104,6 +7232,8 @@ def printUsage(): Void = {
     printLn("  -g, --debug                    Emit DWARF debug info (defaults to -O0, disables TCO, runs dsymutil on macOS)");
     printLn("  -O<0|1|2|3|s|z>, --opt <lvl>   Set LLVM optimization level (--dev=-O0, --release=-O2; default: -O2, or -O0 with -g)");
     printLn("  --dump-core <file>             Dump Core Sidra S-expression IR (.sdrcore) for Lean 4 verifier");
+    printLn("  --report-effects[=text|json]   Print post-specialization effect tiers & promotions (L1/L2/L3-Fiber/L3-CPS)");
+    printLn("  -W<lint> / -Wno-<lint> / -D<lint>  Set lint to warn / allow / deny (deprecated, style, unused-result, effect-accidental-l3, effect-l3, all)");
     printLn("  --contracts=<erase|check>      Contract compilation mode: erase (default, zero overhead) or check (runtime assertions)");
     printLn("  --verified-opt                 Enable SMT-verified safety-check elision & @llvm.assume (closed call graph, excludes assume)");
     printLn("  --target <target>              native | wasm-gc | js | ios | ios-sim | macos-app | ios-app | ios-sim-app");
@@ -7430,6 +7560,7 @@ def runDriver(): Result Int String = {
             None -> if (opts.optDebug || isDevDefaultSub) "0" else "2",
         };
         initDriverState(opts, effOptLevel);
+        diagSetCliLints(opts.optLintFlags)?;
         let optFlag = " -O" + effOptLevel;
         let hasExplicitOut = match opts.optOutPath { Some(_) -> true, None -> false };
         let cbs = makeCompileCallbacks(opts.optDebug, effOptLevel, opts.optSingleCgu, opts.optNoCache, opts.optEmitBc, hasExplicitOut);

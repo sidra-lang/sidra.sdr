@@ -9,25 +9,66 @@
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listMap}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use std.str.intToStr
-use std.control.{forEach, foldl, any}
+use std.control.{forEach, foldl, any, findMap}
 use ast.{
     Span,
     Type, TyVoid, TyCon, TyArr, TyTuple, TyComp,
-    ScmMono,
+    ScmMono, schemeBody, typesEqual, hasAnyTypeVar, shortSymName,
     LitUnit, LitBool,
     VarDecl, Pattern, PatWild, PatTuple, MatchArm, EffectArm, patBindsName,
+    Def, ItForm, ItInstance, MethodImpl,
     Form,
     ExLit, ExVar, ExTuple, ExBlock, ExApply,
     ExAbs, ExLet, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExDefer,
-    ExMatch, ExHandle,
+    ExBoundary, ExMatch, ExHandle,
     eachChild, mapChildren
 }
+use infer.{InferOutput, InstanceInfo, EffectInfo, EffectOpInfo}
+use core.boundary.canFuseReifyBody
 use infer.effects.{formMentionsFreeResume, formMentionsFreeVar}
+use infer.concepts.types.matchInstancePattern
 pub use infer.effects.findEscapingLoopCtrl
-use diag.{formatSpanDiag, formatSpanDiagHint}
+use diag.{formatSpanDiag, formatSpanDiagHint, LintAllow, diagLintLevel, diagEmitLintSpanHint, diagIsBuiltinFile, diagWarnSeq}
 
 pub data ArmClass { AcL1(Form), AcL2(Form), AcL3OneShot, AcL3Multi }
+
+pub data EffectTier { TierL1, TierL2Lexical, TierL2Abort, TierL3Fiber, TierL3Cps, TierUnknown }
+instance Eq EffectTier
+
+pub data ArmTierSummary {
+    atsSpan: Span, atsEffName: String, atsOpName: String,
+    atsTier: EffectTier, atsReason: String, atsIsAccidentalL3: Bool,
+}
+pub data HandlerTierSummary { htsTier: EffectTier, htsReason: String, htsArms: List ArmTierSummary }
+
+pub def effectTierRank(t: EffectTier): Int = match t {
+    TierUnknown -> -1, TierL1 -> 0, TierL2Lexical -> 1, TierL2Abort -> 2, TierL3Fiber -> 3, TierL3Cps -> 4,
+}
+pub def effectTierName(t: EffectTier): String = match t {
+    TierL1 -> "L1", TierL2Lexical -> "L2-Lexical", TierL2Abort -> "L2-Abort", TierL3Fiber -> "L3-Fiber", TierL3Cps -> "L3-CPS", TierUnknown -> "Unknown",
+}
+pub def effectTierTitle(t: EffectTier): String = match t {
+    TierL1 -> "L1 (Tail-Resumptive)",
+    TierL2Lexical -> "L2-Lexical (Zero-Overhead CFG Exit)",
+    TierL2Abort -> "L2-Abort (Abortive Effect)",
+    TierL3Fiber -> "L3-Fiber (One-Shot Continuation)",
+    TierL3Cps -> "L3-CPS (Multi-Shot Selective CPS)",
+    TierUnknown -> "Unknown (Opaque Custom Reify)",
+}
+pub def effectTierBadge(t: EffectTier): Option String = match t {
+    TierL1 -> None, TierL2Lexical -> None, TierUnknown -> None,
+    TierL2Abort -> Some("/* L2 abort */"), TierL3Fiber -> Some("/* L3 fiber */"), TierL3Cps -> Some("/* L3 multi-shot CPS */"),
+}
+pub def effectTierCost(t: EffectTier): String = match t {
+    TierL1 -> "Zero heap allocation; stack-allocated evidence record, devirtualizable",
+    TierL2Lexical -> "Zero heap allocation; direct local CFG exit (no $EffRes or $EffSlot)",
+    TierL2Abort -> "Unboxed $EffRes abortive bubbling with LIFO defer cleanup; no continuation capture",
+    TierL3Fiber -> "Pooled OS stack segment (Native Fiber) or one-shot CPS (WasmGC/JS/eval)",
+    TierL3Cps -> "GC-heap CPS continuation closures; O(1) trampoline stack across all 4 backends",
+    TierUnknown -> "Depends on custom Reify handler implementation (not statically visible at AST level)",
+}
 
 data ArmCtx {
     ArmCtx {
@@ -48,8 +89,13 @@ data ArmRes {
     ArLayer3(Span, String),
 }
 
-def layer3ResumeMsg(): String =
-    "non-tail, multiple, or first-class 'resume' in effect handler (Layer 3) is not yet supported (scheduled for PR 3)"
+def layer3NonTailReason(f: Form): String = match f.node {
+    ExAbs(_, _, _, _) -> "'resume' captured in closure",
+    ExWhile(_, _) -> "'resume' invoked inside loop",
+    ExFor(_, _, _, _) -> "'resume' invoked inside loop",
+    ExVar(nm) if (nm == "resume") -> "first-class 'resume' value",
+    _ -> "non-tail 'resume' in expression",
+}
 
 def retypeArmForm(f: Form, ty: Type): Form =
     Form { pos: f.pos, ty: ScmMono(ty), annot: f.annot, node: f.node }
@@ -85,7 +131,7 @@ def rewriteArmBlock(ac: ArmCtx, es: List Form, blkForm: Form, panicShadowed: Boo
     Nil -> ArAbort(blkForm),
     Cons(last, Nil) -> rewriteArmRec(ac, last, panicShadowed, stripResume),
     Cons(hd, tl) ->
-        if (formMentionsFreeResume(hd)) ArLayer3(hd.pos, layer3ResumeMsg())
+        if (formMentionsFreeResume(hd)) ArLayer3(hd.pos, "non-tail 'resume' before trailing statement")
         else {
             let tailBlk = Form { pos: blkForm.pos, ty: blkForm.ty, annot: None, node: ExBlock(tl) };
             match rewriteArmBlock(ac, tl, tailBlk, panicShadowed, stripResume) {
@@ -118,7 +164,7 @@ def rewriteArmMatchArms(ac: ArmCtx, arms: List MatchArm, panicShadowed: Bool, st
             sawAbort <- true;
             resultsRev <- Cons((a, ArAbort(a.body)), @resultsRev)
         } else if (match a.guard { Some(g) -> formMentionsFreeResume(g), None -> false }) {
-            sawL3 <- Some((a.body.pos, layer3ResumeMsg()))
+            sawL3 <- Some((a.body.pos, "'resume' used inside match arm guard"))
         } else {
             let r = rewriteArmRec(ac, a.body, panicShadowed || patBindsName(a.pat, "panic"), stripResume);
             match r {
@@ -157,15 +203,15 @@ def rewriteArmRec(ac: ArmCtx, f: Form, panicShadowed: Bool, stripResume: Bool): 
     ExApply(callee, args) -> match callee.node {
         ExVar(nm) if (nm == "resume") -> match args {
             Cons(arg0, Nil) ->
-                if (formMentionsFreeResume(arg0)) ArLayer3(f.pos, layer3ResumeMsg())
+                if (formMentionsFreeResume(arg0)) ArLayer3(f.pos, "nested 'resume' inside argument of 'resume'")
                 else if (stripResume) ArResume(arg0)
                 else ArResume(retypeArmForm(f, ac.acOpRetTy)),
-            _ -> ArLayer3(f.pos, layer3ResumeMsg()),
+            _ -> ArLayer3(f.pos, "non-tail 'resume' with unexpected arity"),
         },
         ExVar(nm) if (nm == "$builtin.panic" || (nm == "panic" && !panicShadowed)) ->
-            if (any(args, formMentionsFreeResume)) ArLayer3(f.pos, layer3ResumeMsg())
+            if (any(args, formMentionsFreeResume)) ArLayer3(f.pos, "non-tail 'resume' inside 'panic' argument")
             else ArDiverge(f),
-        _ -> if (formMentionsFreeResume(f)) ArLayer3(f.pos, layer3ResumeMsg()) else ArAbort(f),
+        _ -> if (formMentionsFreeResume(f)) ArLayer3(f.pos, "non-tail 'resume' inside call expression") else ArAbort(f),
     },
     ExBlock(es) -> rewriteArmBlock(ac, es, f, panicShadowed, stripResume),
     ExLet(vd, val, body) -> {
@@ -173,7 +219,7 @@ def rewriteArmRec(ac: ArmCtx, f: Form, panicShadowed: Bool, stripResume: Bool): 
             ExAbs(_, _, _, _) if (vd.vname == "resume") -> true,
             _ -> false,
         };
-        if (!shadowsRhs && formMentionsFreeResume(val)) ArLayer3(val.pos, layer3ResumeMsg())
+        if (!shadowsRhs && formMentionsFreeResume(val)) ArLayer3(val.pos, "non-tail 'resume' inside 'let' binding")
         else if (vd.vname == "resume") ArAbort(f)
         else match rewriteArmRec(ac, body, panicShadowed || vd.vname == "panic", stripResume) {
             ArAbort(_) -> ArAbort(f),
@@ -184,7 +230,7 @@ def rewriteArmRec(ac: ArmCtx, f: Form, panicShadowed: Bool, stripResume: Bool): 
         }
     },
     ExIf(cond, thenB, elseB) ->
-        if (formMentionsFreeResume(cond)) ArLayer3(cond.pos, layer3ResumeMsg())
+        if (formMentionsFreeResume(cond)) ArLayer3(cond.pos, "non-tail 'resume' inside 'if' condition")
         else {
             let rt = rewriteArmRec(ac, thenB, panicShadowed, stripResume);
             let re = rewriteArmRec(ac, elseB, panicShadowed, stripResume);
@@ -209,10 +255,10 @@ def rewriteArmRec(ac: ArmCtx, f: Form, panicShadowed: Bool, stripResume: Bool): 
     // A `defer` without free `resume` is a pure-abort body that runs after scrutinee unwind.
     ExDefer(cleanup, body) ->
         if (formMentionsFreeResume(cleanup) || formMentionsFreeResume(body))
-            ArLayer3(f.pos, "'defer' spanning 'resume(...)' in an effect handler arm (Layer 3) is not yet supported (scheduled for PR 3)")
+            ArLayer3(f.pos, "'defer' spanning 'resume(...)'")
         else ArAbort(f),
     ExMatch(scrut, arms) ->
-        if (formMentionsFreeResume(scrut)) ArLayer3(scrut.pos, layer3ResumeMsg())
+        if (formMentionsFreeResume(scrut)) ArLayer3(scrut.pos, "non-tail 'resume' inside 'match' scrutinee")
         else match rewriteArmMatchArms(ac, arms, panicShadowed, stripResume) {
             AmrResume(narms) -> ArResume(Form { pos: f.pos, ty: ScmMono(ac.acOpRetTy), annot: None, node: ExMatch(scrut, narms) }),
             AmrMixed(narms) -> ArMixed(Form { pos: f.pos, ty: ScmMono(ac.acOpRetTy), annot: None, node: ExMatch(scrut, narms) }),
@@ -222,9 +268,9 @@ def rewriteArmRec(ac: ArmCtx, f: Form, panicShadowed: Bool, stripResume: Bool): 
         },
     ExHandle(scrut, valArms, effArms) ->
         if (!formMentionsFreeResume(f)) ArAbort(f)
-        else if (formMentionsFreeResume(scrut)) ArLayer3(scrut.pos, layer3ResumeMsg())
+        else if (formMentionsFreeResume(scrut)) ArLayer3(scrut.pos, "non-tail 'resume' inside nested 'match ... effect' scrutinee")
         else match valArms {
-            Nil -> ArLayer3(f.pos, layer3ResumeMsg()),
+            Nil -> ArLayer3(f.pos, "non-tail 'resume' inside nested 'match ... effect'"),
             _ -> match rewriteArmMatchArms(ac, valArms, panicShadowed, stripResume) {
                 AmrLayer3(sp, msg) -> ArLayer3(sp, msg),
                 AmrAbort -> ArAbort(f),
@@ -233,7 +279,7 @@ def rewriteArmRec(ac: ArmCtx, f: Form, panicShadowed: Bool, stripResume: Bool): 
                 AmrMixed(narms) -> rewriteNestedHandleInArm(ac, f, scrut, narms, effArms, true, panicShadowed),
             },
         },
-    _ -> if (formMentionsFreeResume(f)) ArLayer3(f.pos, layer3ResumeMsg()) else ArAbort(f),
+    _ -> if (formMentionsFreeResume(f)) ArLayer3(f.pos, layer3NonTailReason(f)) else ArAbort(f),
 }
 
 def rewriteNestedHandleInArm(
@@ -250,7 +296,7 @@ def rewriteNestedHandleInArm(
     let errL3: Cell (Option (Span, String)) = cell None;
     forEach(effArms, (iea: EffectArm) -> if (match @errL3 { None -> true, Some(_) -> false }) {
         match iea.eaContVar {
-            Some(_) -> errL3 <- Some((iea.eaPos, layer3ResumeMsg())),
+            Some(_) -> errL3 <- Some((iea.eaPos, "nested effect arm binds continuation ', k'")),
             None -> {
                 let innerArgShadowsResume = any(iea.eaArgPats, p -> patBindsName(p, "resume"));
                 let mkArm = (nb: Form) -> EffectArm {
@@ -713,4 +759,363 @@ pub def buildL3OpHandlerForm(
             Form { pos: pos, ty: ScmMono(matchResTy), annot: None, node: ExLet(VarDecl { vname: kOsName, vscm: ScmMono(kTy) }, mkOs, finalForm0) }
         } else finalForm0;
     (synthPs, finalForm)
+}
+
+// ============================================================================
+// Single-Source Read-Only AST Tier Classification & Effect-Tier Lints
+// ============================================================================
+
+def tyHeadName(ty: Type): Option String = match ty {
+    TyCon(n) -> Some(n), TyComp(b, _) -> tyHeadName(b), _ -> None,
+}
+
+def findMultiResumeWitness(f: Form, varName: String): Option String = {
+    let rec = (x: Form) -> findMultiResumeWitness(x, varName);
+    match f.node {
+        ExVar(nm) if (nm == varName) -> Some("first-class 'resume' value"),
+        ExApply(callee, args) -> match callee.node {
+            ExVar(cn) if (cn == varName) -> findMap(args, rec),
+            _ -> match rec(callee) { Some(r) -> Some(r), None -> findMap(args, rec) },
+        },
+        ExAbs(ps, _, _, bd) ->
+            if (!any(ps, (p: VarDecl) -> p.vname == varName) && countFreeResumeUses(bd, varName) > 0)
+                Some("implicit 'resume' captured in closure")
+            else None,
+        ExLet(vd, val, body) -> {
+            let sh = match val.node { ExAbs(_, _, _, _) if (vd.vname == varName) -> true, _ -> false };
+            match (if (sh) None else rec(val)) { Some(r) -> Some(r), None -> if (vd.vname == varName) None else rec(body) }
+        },
+        ExWhile(c, b) -> if (addUse(countFreeResumeUses(c, varName), countFreeResumeUses(b, varName)) > 0) Some("implicit 'resume' invoked inside loop") else None,
+        ExFor(pat, iter, body, stopOpt) -> match rec(iter) {
+            Some(r) -> Some(r),
+            None -> if (!patBindsName(pat, varName) && addUse(countFreeResumeUses(body, varName), match stopOpt { Some(s) -> countFreeResumeUses(s, varName), None -> 0 }) > 0)
+                Some("implicit 'resume' invoked inside loop") else None,
+        },
+        ExHandle(_, _, eArms) if (innerEffArmsMayMultiResume(eArms) && countFreeResumeUses(f, varName) >= 2) ->
+            Some("implicit 'resume' inside nested multi-shot handler"),
+        _ -> {
+            let hit: Cell (Option String) = cell None;
+            eachChild(f, c -> match @hit { None -> hit <- rec(c), Some(_) -> () });
+            @hit
+        },
+    }
+}
+
+def multiResumeReason(ea: EffectArm): String =
+    match (match ea.eaGuard { Some(g) -> findMultiResumeWitness(g, "resume"), None -> None }) {
+        Some(r) -> r,
+        None -> match findMultiResumeWitness(ea.eaBody, "resume") {
+            Some(r) -> r,
+            None -> "implicit 'resume' called multiple times",
+        },
+    }
+
+def opReturnsNever(effReg: Map String EffectInfo, effName: String, opName: String): Bool =
+    match mapGet(effReg, effName) {
+        Some(ei) -> any(ei.eiOps, (op: EffectOpInfo) -> op.eoiName == opName && typesEqual(op.eoiRetTy, TyCon("Never"))),
+        None -> false,
+    }
+
+/// Read-only O(AST) effect-tier classifier reusing `rewriteArmRec`, `classifyL3ArmShot`,
+/// and `opArmsNeedMultiShot` as the single source of truth (zero monomorphization / Core lowering).
+pub def classifyHandlerSummary(effArms: List EffectArm, effReg: Map String EffectInfo): HandlerTierSummary = {
+    let dummyAc = ArmCtx { acOpRetTy: TyVoid, acMatchResTy: TyVoid, acOuterEff: TyVoid, acSlotVar: "", acPidVar: "", acSlotTy: TyVoid };
+    let rawEntries = listMap(effArms, (ea: EffectArm) -> {
+        let isNeverOp = opReturnsNever(effReg, ea.eaEffName, ea.eaOpName);
+        match ea.eaContVar {
+            Some(k) -> {
+                let cls = classifyL3ArmShot(ea, false);
+                match cls {
+                    AcL3Multi -> (ea, cls, TierL3Cps, "explicit ', multi " + k + "' continuation binder", false),
+                    _ -> (ea, cls, TierL3Fiber, "explicit continuation binder ', " + k + "'", false),
+                }
+            },
+            None -> {
+                let shRes = any(ea.eaArgPats, p -> patBindsName(p, "resume"));
+                if (!shRes && match ea.eaGuard { Some(g) -> formMentionsFreeResume(g), None -> false }) {
+                    let cls = classifyL3ArmShot(ea, true);
+                    match cls {
+                        AcL3Multi -> (ea, cls, TierL3Cps, multiResumeReason(ea), false),
+                        _ -> (ea, cls, TierL3Fiber, "'resume' used inside effect arm guard", true),
+                    }
+                } else if (shRes) (ea, AcL2(ea.eaBody), TierL2Abort, "aborts without calling 'resume' (parameter shadows 'resume')", false)
+                else match rewriteArmRec(dummyAc, ea.eaBody, any(ea.eaArgPats, p -> patBindsName(p, "panic")), true) {
+                    ArResume(sf) -> (ea, AcL1(sf), TierL1, "strictly tail-resumptive 'resume(...)'", false),
+                    ArDiverge(df) -> if (isNeverOp) (ea, AcL2(df), TierL2Abort, "operation returns 'Never' (abortive)", false)
+                        else (ea, AcL1(df), TierL1, "diverges without capturing continuation", false),
+                    ArAbort(af) -> (ea, AcL2(af), TierL2Abort, "aborts without calling 'resume'", false),
+                    ArMixed(mf) -> (ea, AcL2(mf), TierL2Abort, "conditionally aborts or tail-resumes", false),
+                    ArLayer3(_, why) -> {
+                        let cls = classifyL3ArmShot(ea, true);
+                        match cls { AcL3Multi -> (ea, cls, TierL3Cps, multiResumeReason(ea), false), _ -> (ea, cls, TierL3Fiber, why, true) }
+                    },
+                }
+            },
+        }
+    });
+    let opGroups: Map String (Cell (List (EffectArm, ArmClass))) = mapNew();
+    let opGroupKeysRev: Cell (List String) = cell Nil;
+    forEach(rawEntries, ((ea, cls, _, _, _)) -> {
+        let k = ea.eaEffName + "." + ea.eaOpName;
+        match mapGet(opGroups, k) {
+            Some(c) -> c <- Cons((ea, cls), @c),
+            None -> {
+                mapInsert(opGroups, k, cell [(ea, cls)]);
+                opGroupKeysRev <- Cons(k, @opGroupKeysRev)
+            },
+        }
+    });
+    let multiOps: Map String Bool = mapNew();
+    forEach(@opGroupKeysRev, k ->
+        forEach(mapGet(opGroups, k), c -> if (opArmsNeedMultiShot(listRev(@c))) mapInsert(multiOps, k, true))
+    );
+    let arms = listMap(rawEntries, ((ea, _, tier0, reason0, acc0)) -> {
+        let promoted = match mapGet(multiOps, ea.eaEffName + "." + ea.eaOpName) {
+            Some(true) -> tier0 != TierL3Cps && (tier0 == TierL3Fiber || match ea.eaContVar { None -> true, Some(_) -> false }),
+            _ -> false,
+        };
+        let (tier, reason, isAcc) =
+            if (promoted && tier0 == TierL3Fiber && match ea.eaContVar { None -> true, Some(_) -> false })
+                (TierL3Cps, "implicit 'resume' may replay across guarded sibling arms", false)
+            else if (promoted) (TierL3Cps, reason0 + " (co-handled with multi-shot sibling arm)", false)
+            else (tier0, reason0, acc0);
+        ArmTierSummary { atsSpan: ea.eaPos, atsEffName: ea.eaEffName, atsOpName: ea.eaOpName, atsTier: tier, atsReason: reason, atsIsAccidentalL3: isAcc }
+    });
+    let maxTier = cell TierL1;
+    let maxReason = cell "strictly tail-resumptive handler";
+    forEach(arms, (a: ArmTierSummary) ->
+        if (effectTierRank(a.atsTier) > effectTierRank(@maxTier)) { maxTier <- a.atsTier; maxReason <- a.atsReason }
+    );
+    HandlerTierSummary { htsTier: @maxTier, htsReason: @maxReason, htsArms: arms }
+}
+
+pub def classifyBoundarySummary(isTierB: Bool): (EffectTier, String) =
+    if (isTierB) (TierL2Abort, "label captured in closure or crosses handler (L2 abortive effect)")
+    else (TierL2Lexical, "non-escaping lexical boundary (zero-$EffRes CFG exit)")
+
+def buildDefFormMap(defs: List Def): Map String Form = {
+    let mp: Map String Form = mapNew();
+    forEach(defs, (d: Def) -> match d.item {
+        ItForm(f) -> mapInsert(mp, d.ident, f),
+        _ -> (),
+    });
+    mp
+}
+
+def maxHandleTierInFormBounded(
+    f: Form,
+    effReg: Map String EffectInfo,
+    defMap: Map String Form,
+    visited: Map String Bool,
+    depth: Int
+): Option (EffectTier, String) = {
+    let best: Cell (Option (EffectTier, String)) = cell None;
+    let updateBest = (t: EffectTier, r: String) -> {
+        let better = match @best {
+            None -> true,
+            Some((pt, _)) -> effectTierRank(t) > effectTierRank(pt),
+        };
+        if (better) best <- Some((t, r))
+    };
+    let followCallee = (fnNm: String) ->
+        if (depth > 0 && !mapContains(visited, fnNm)) {
+            forEach(mapGet(defMap, fnNm), (calleeForm: Form) -> {
+                mapInsert(visited, fnNm, true);
+                forEach(maxHandleTierInFormBounded(calleeForm, effReg, defMap, visited, depth - 1), ((t, r)) ->
+                    updateBest(t, r)
+                )
+            })
+        };
+    let rec = (cur: Form) -> {
+        match cur.node {
+            ExHandle(_, _, effArms) -> {
+                let hs = classifyHandlerSummary(effArms, effReg);
+                updateBest(hs.htsTier, hs.htsReason)
+            },
+            ExApply(callee, _) -> match callee.node {
+                ExVar(fnNm) -> followCallee(fnNm),
+                _ -> (),
+            },
+            ExVar(fnNm) -> followCallee(fnNm),
+            _ -> (),
+        };
+        eachChild(cur, rec)
+    };
+    rec(f);
+    @best
+}
+
+def isReifyConcept(cname: String): Bool = cname == "std.eff.Reify" || shortSymName(cname) == "Reify"
+def headMayMatch(t0: Type, headNm: String): Bool = match tyHeadName(t0) { Some(hn) -> hn == headNm, None -> true }
+
+def lookupUniqueReifyImpl(resTy: Type, headNm: String, inf: InferOutput, defMap: Map String Form): Option Form = {
+    let hasVar = hasAnyTypeVar(resTy);
+    let headCnt = cell 0;
+    let regMatched: Cell (List (Option Form)) = cell Nil;
+    let regSeen: Map String Bool = mapNew();
+    forEach(inf.instanceReg, (inst: InstanceInfo) ->
+        if (!inst.isNegative && isReifyConcept(inst.conceptName)) {
+            match inst.targetTypes {
+                Cons(t0, _) -> {
+                    if (headMayMatch(t0, headNm)) headCnt <- @headCnt + 1;
+                    if (matchInstancePattern(t0, resTy, mapNew())) {
+                        let fnOpt = match mapGet(inst.methodImpls, "std.eff.reify") { Some(fnm) -> Some(fnm), None -> mapGet(inst.methodImpls, "reify") };
+                        match fnOpt {
+                            Some(fnm) if (mapContains(regSeen, fnm)) -> (),
+                            Some(fnm) -> { mapInsert(regSeen, fnm, true); regMatched <- Cons(mapGet(defMap, fnm), @regMatched) },
+                            None -> regMatched <- Cons(None, @regMatched),
+                        }
+                    }
+                },
+                _ -> (),
+            }
+        }
+    );
+    if (hasVar && @headCnt > 1) None
+    else match @regMatched {
+        Cons(Some(fm), Nil) -> Some(fm),
+        Cons(_, Cons(_, _)) -> None,
+        _ -> {
+            let defHeadCnt = cell 0;
+            let defMatched: Cell (List Form) = cell Nil;
+            forEach(inf.defs, (d: Def) -> match d.item {
+                ItInstance(isNeg, cname, Cons(t0, _), _, impls) if (!isNeg && isReifyConcept(cname)) -> {
+                    if (headMayMatch(t0, headNm)) defHeadCnt <- @defHeadCnt + 1;
+                    if (matchInstancePattern(t0, resTy, mapNew())) {
+                        forEach(impls, (mi: MethodImpl) -> if (mi.implName == "reify") defMatched <- Cons(mi.implBody, @defMatched))
+                    }
+                },
+                _ -> (),
+            });
+            if (hasVar && @defHeadCnt > 1) None
+            else match @defMatched { Cons(fm, Nil) -> Some(fm), _ -> None }
+        },
+    }
+}
+
+def classifyReifySummaryWithCache(
+    f: Form,
+    inf: InferOutput,
+    defMapCache: Cell (Option (Map String Form))
+): Option (EffectTier, String) =
+    match f.node {
+        ExApply(callee, Cons(arg, Nil)) -> match callee.node {
+            ExVar(nm) if (nm == "std.eff.reify") -> {
+                let resTy = schemeBody(f.ty);
+                match tyHeadName(resTy) {
+                Some("std.result.Result") ->
+                    if (match arg.node { ExAbs(Nil, _, _, bd) -> canFuseReifyBody("std.eff.Fail", "std.eff.Fail.fail", bd), _ -> false })
+                        Some((TierL2Lexical, "reify 'Result' fused into lexical L2 boundary (zero-$EffRes)"))
+                    else Some((TierL2Abort, "reify 'Result' via L2 abortive 'Fail' handler")),
+                Some("std.option.Option") ->
+                    if (match arg.node { ExAbs(Nil, _, _, bd) -> canFuseReifyBody("std.eff.Missing", "std.eff.Missing.missing", bd), _ -> false })
+                        Some((TierL2Lexical, "reify 'Option' fused into lexical L2 boundary (zero-$EffRes)"))
+                    else Some((TierL2Abort, "reify 'Option' via L2 abortive 'Missing' handler")),
+                Some("List") ->
+                    Some((TierL3Cps, "reify 'List' via multi-shot 'Choice' handler (Selective CPS)")),
+                Some("std.list.List") ->
+                    Some((TierL3Cps, "reify 'List' via multi-shot 'Choice' handler (Selective CPS)")),
+                Some(headNm) -> {
+                    let defMap = match @defMapCache {
+                        Some(m) -> m,
+                        None -> {
+                            let m = buildDefFormMap(inf.defs);
+                            defMapCache <- Some(m);
+                            m
+                        },
+                    };
+                    let implFormOpt = lookupUniqueReifyImpl(resTy, headNm, inf, defMap);
+                    let instTier = match implFormOpt {
+                        Some(implF) -> maxHandleTierInFormBounded(implF, inf.effectReg, defMap, mapNew(), 8),
+                        None -> None,
+                    };
+                    match instTier {
+                        Some((t, r)) -> Some((t, "reify '" + shortSymName(headNm) + "': " + r)),
+                        None -> Some((TierUnknown, "custom 'Reify' for '" + shortSymName(headNm) + "' delegates to an opaque/unresolved handler")),
+                    }
+                },
+                None -> None,
+            }
+            },
+            _ -> None,
+        },
+        _ -> None,
+    }
+
+pub def classifyReifySummary(f: Form, inf: InferOutput): Option (EffectTier, String) =
+    classifyReifySummaryWithCache(f, inf, cell None)
+
+def checkEffectTierLintsInForm(
+    f: Form,
+    inf: InferOutput,
+    defMapCache: Cell (Option (Map String Form)),
+    checkAccL3: Bool,
+    checkL3: Bool
+): Void = {
+    match f.node {
+        ExHandle(_, _, effArms) -> {
+            let hs = classifyHandlerSummary(effArms, inf.effectReg);
+            forEach(hs.htsArms, (arm: ArmTierSummary) -> {
+                if (checkAccL3 && arm.atsIsAccidentalL3) {
+                    diagEmitLintSpanHint(
+                        "effect-accidental-l3",
+                        arm.atsSpan,
+                        "effect handler arm for '" + shortSymName(arm.atsEffName) + "." + arm.atsOpName + "' accidentally promotes from L1 to L3-Fiber (" + arm.atsReason + ")",
+                        "move 'resume(...)' into tail position (e.g. via 'defer'), or bind ', k' explicitly to opt into L3-Fiber"
+                    )
+                };
+                if (checkL3 && (arm.atsTier == TierL3Fiber || arm.atsTier == TierL3Cps)) {
+                    diagEmitLintSpanHint(
+                        "effect-l3",
+                        arm.atsSpan,
+                        "effect handler arm for '" + shortSymName(arm.atsEffName) + "." + arm.atsOpName + "' compiles to " + effectTierName(arm.atsTier) + " (" + arm.atsReason + ")",
+                        "use tail-resumptive 'resume(...)' (L1) or abortive handling (L2) to avoid L3 continuation overhead"
+                    )
+                }
+            })
+        },
+        ExApply(callee, Cons(_, Nil)) if (checkL3 && match callee.node { ExVar("std.eff.reify") -> true, _ -> false }) ->
+            match classifyReifySummaryWithCache(f, inf, defMapCache) {
+                Some((tier, reason)) if (tier == TierL3Fiber || tier == TierL3Cps) ->
+                    diagEmitLintSpanHint(
+                        "effect-l3",
+                        f.pos,
+                        "'reify' compiles to " + effectTierName(tier) + " (" + reason + ")",
+                        "use 'Result'/'Option' reification (L2) or direct L1/L2 handlers in latency-critical paths"
+                    ),
+                _ -> (),
+            },
+        _ -> (),
+    };
+    eachChild(f, c -> checkEffectTierLintsInForm(c, inf, defMapCache, checkAccL3, checkL3))
+}
+
+pub def checkEffectTierLintsCollect(inf: InferOutput): Map String Bool = {
+    let lintedDefs: Map String Bool = mapNew();
+    if (!@inf.effectLintsChecked) {
+        inf.effectLintsChecked <- true;
+        let checkAccL3 = diagLintLevel("effect-accidental-l3") != LintAllow;
+        let checkL3 = diagLintLevel("effect-l3") != LintAllow;
+        if (checkAccL3 || checkL3) {
+            let defMapCache: Cell (Option (Map String Form)) = cell None;
+            forEach(inf.defs, (d: Def) ->
+                if (d.dpos.fileId > 0 && !diagIsBuiltinFile(d.dpos.fileId) && !mapContains(inf.skippedDefs, d.ident)) {
+                    let wBefore = diagWarnSeq();
+                    match d.item {
+                        ItForm(f) -> checkEffectTierLintsInForm(f, inf, defMapCache, checkAccL3, checkL3),
+                        ItInstance(_, _, _, _, impls) ->
+                            forEach(impls, (mi: MethodImpl) -> checkEffectTierLintsInForm(mi.implBody, inf, defMapCache, checkAccL3, checkL3)),
+                        _ -> (),
+                    };
+                    if (diagWarnSeq() != wBefore) mapInsert(lintedDefs, d.ident, true)
+                }
+            )
+        }
+    };
+    lintedDefs
+}
+
+pub def checkEffectTierLints(inf: InferOutput): Void = {
+    let _ = checkEffectTierLintsCollect(inf);
+    ()
 }
