@@ -1,0 +1,1038 @@
+// Unified Pass 6 / Recheck / Default-Method Single-Definition Inference Kernel
+// and Parallel Worker Pool Primitives (`infer.pass6_core`)
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listAppend, listFilter, listLen, listMap, listRev}
+use std.control.{forEach, foldl, any, all}
+use std.vec.vecToList
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapLen, mapKeys}
+use std.str.intToStr
+use std.conc.{Task, spawn, chanUnbounded, chanSend, chanRecv, chanClose, waitAll}
+use sys.io.eprintLn
+use sys.time.monotonicNanos
+use sys.gc.{pin, unpin}
+use ast.{
+    Span,
+    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, isEffEmptyType,
+    isModeVarName, isEffVarName, freshSlotIsMode, freshSlotName,
+    isOpaqueCapName, mkOpaqueCapType, hasAnyTypeVar,
+    materializeFreshVarsInType, materializeFreshVarsInConstraints,
+    ftvOrdered, listContainsStr, addUniqueStr, strListsExactEqual, prettySymbolName, prettyType, typeToString, typesEqual,
+    ConstraintSpec,
+    Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
+    schemeBody, schemeTypeParams, schemeConstraints,
+    Form,
+    ExAbs, ExFor, ExHandle, ExBoundary, ExContract,
+    Def, hasAttrVerified, anyNode
+}
+use diag.{
+    formatSpanDiag, formatSpanDiagHint, diagEmitLintSpanHint,
+    diagWarnSeq, diagRestoreWarnSeq,
+    diagBeginSpeculativeWarnings, diagDiscardSpeculativeWarnings,
+    diagLastError, diagRestoreLastError
+}
+use infer.unify.{
+    WantedConstraint, mkWanted, EoAt, PendingReifyEff, EffSub, EffSubMinus,
+    TySubst, tySubstNew, substLen, substGetSlot, substRemove, PendingWarn,
+    ParInferSnapshot, InferCtx, EnvBase, TypeEnv,
+    freshVar, freshModeVar, typeErrHint, normalizeDiagTypeVars, applyExplicitSubst, applyExplicitSubstList,
+    zonkType, zonkTypeList, zonkConstraintsExcept, zonkScheme,
+    unifyTypes, flowTypes, flowTypesWithOrigin, warnDeprecatedOnce,
+    collectModeFtvsInType, expandPolyScheme, expandPolySchemeWithRetCaps, modeVarNameOpt,
+    collectMutableContainerModeVars, collectTypeModeAdtFieldCaps, checkSchemeKinds, returnPatErr,
+    ctxIsUnresolvedGlobal, ctxGetGlobalValType, ctxGetTopGlobalDeps, ctxGetDefExtraGlobalCaps,
+    ctxIsAutoConcept, ctxIsActiveUnannPlaceholderVar, typeContainsError
+}
+use infer.ctx.{
+    initWorkerInferCtx, resetDefEffScratchpad
+}
+use infer.concepts.{
+    typeIdentityKey, joinTypeListStr, applyFunDeps, expandGivenClosure,
+    buildGivenFunDepEqSubst, collectFtvsInTypeList, collectContravariantModeVars,
+    dischargeWantedFixedPoint, addUniqueConstraint
+}
+use infer.effects.{
+    unrollEffRow, injectFlexibleHofAnnotRaw, solveDefEffConstraints
+}
+
+// ============================================================================
+// Pure Scheme / Mode / Form Helpers Shared Across Pass 6, Recheck & Parallel
+// ============================================================================
+
+pub def isFlexEffVarType(ty: Type): Bool = match ty {
+    TyVar(v) -> isEffVarName(v),
+    TyFresh(_) -> true,
+    _ -> false,
+}
+
+pub def isFlexibleModeType(t: Type): Bool = match t {
+    TyFresh(slot) -> freshSlotIsMode(slot),
+    TyVar(v) -> isModeVarName(v),
+    _ -> false,
+}
+
+pub def isConcreteModeType(t: Type): Bool = match t {
+    TyCon(c) -> isOpaqueCapName(c) || c == "$PureCap",
+    _ -> false,
+}
+
+pub def isAnyModeType(t: Type): Bool = isFlexibleModeType(t) || isConcreteModeType(t)
+
+pub def renameConstraintList(cs: List ConstraintSpec, sub: Map String Type): List ConstraintSpec =
+    listMap(cs, (c: ConstraintSpec) -> ConstraintSpec {
+        conceptName: c.conceptName,
+        typeArgs: applyExplicitSubstList(c.typeArgs, sub),
+    })
+
+pub def collectModeAndEffFtvsInType(ty: Type, acc: List String): List String =
+    foldl(ftvOrdered(ty), acc, (out, fv) ->
+        if (isModeVarName(fv) || isEffVarName(fv)) addUniqueStr(out, fv) else out
+    )
+
+pub def typeListsExactEqual(a: List Type, b: List Type): Bool = match (a, b) {
+    (Nil, Nil) -> true,
+    (Cons(ha, ta), Cons(hb, tb)) -> typesEqual(ha, hb) && typeListsExactEqual(ta, tb),
+    _ -> false,
+}
+
+pub def constraintsExactEqual(a: List ConstraintSpec, b: List ConstraintSpec): Bool = match (a, b) {
+    (Nil, Nil) -> true,
+    (Cons(ha, ta), Cons(hb, tb)) ->
+        ha.conceptName == hb.conceptName
+        && typeListsExactEqual(ha.typeArgs, hb.typeArgs)
+        && constraintsExactEqual(ta, tb),
+    _ -> false,
+}
+
+/// Build a canonical `Scheme` materializing any fresh mode/effect slot names listed in `allVs`.
+pub def mkGeneralizedScheme(allVs: List String, allCs: List ConstraintSpec, body: Type): Scheme =
+    match (allVs, allCs) {
+        (Nil, Nil) -> ScmMono(body),
+        (_, Nil) -> ScmPoly(allVs, materializeFreshVarsInType(allVs, body)),
+        (_, cs) -> ScmPolyConstrained(allVs, materializeFreshVarsInConstraints(allVs, cs), materializeFreshVarsInType(allVs, body)),
+    }
+
+/// Preserve compiler-synthesized annotations on `ExHandle`, `ExBoundary`, and `ExFor`
+/// when finalizing a zonked top-level definition `Form`.
+pub def preserveZonkedFormAnnot(zonked: Form, origAnnot: Option Scheme): Option Scheme =
+    match zonked.node {
+        ExHandle(_, _, _) -> zonked.annot,
+        ExBoundary(_, _, _, _) -> zonked.annot,
+        ExFor(_, _, _, _) -> zonked.annot,
+        _ -> origAnnot,
+    }
+
+pub def mkFinalCheckedForm(zonked: Form, finalScm: Scheme, origAnnot: Option Scheme): Form =
+    Form {
+        pos: zonked.pos,
+        ty: finalScm,
+        annot: preserveZonkedFormAnnot(zonked, origAnnot),
+        node: zonked.node,
+    }
+
+pub def replayPendingWarns(ctx: InferCtx, warns: List PendingWarn): Void =
+    forEach(warns, (pw: PendingWarn) -> match pw.pwDepKeyOpt {
+        Some(depKey) -> warnDeprecatedOnce(ctx, pw.pwSpan, depKey, pw.pwMsg, pw.pwHint),
+        None -> diagEmitLintSpanHint(pw.pwKind, pw.pwSpan, pw.pwMsg, pw.pwHint),
+    })
+
+pub def defFormIsAbs(f: Form): Bool = match f.node {
+    ExAbs(_, _, _, _) -> true,
+    ExContract(_, inner) -> match inner.node { ExAbs(_, _, _, _) -> true, _ -> false },
+    _ -> false,
+}
+
+pub def isClosedExplicitScheme(scm: Scheme): Bool = {
+    let bound = schemeTypeParams(scm);
+    all(ftvOrdered(schemeBody(scm)), v -> isModeVarName(v) || isEffVarName(v) || listContainsStr(bound, v))
+}
+
+pub def parInferClearNamedSubst(sub: TySubst): Void =
+    if (mapLen(sub.tsNamed) > 0) {
+        forEach(vecToList(mapKeys(sub.tsNamed)), k -> substRemove(sub, k))
+    }
+
+pub def hasNonModeTypeParams(scm: Scheme): Bool =
+    any(schemeTypeParams(scm), v -> !isModeVarName(v))
+
+pub def typeHasAnyModeVar(ty: Type): Bool =
+    anyNode(ty, t -> match t { TyFresh(s) -> freshSlotIsMode(s), TyVar(v) -> isModeVarName(v), _ -> false })
+
+pub def schemeHasInnerModeVar(scm: Scheme): Bool = match schemeBody(scm) {
+    TyArr(_, eff, ps, r) -> typeHasAnyModeVar(eff) || any(ps, typeHasAnyModeVar) || typeHasAnyModeVar(r),
+    other -> typeHasAnyModeVar(other),
+}
+
+pub def typeHasNoVarsOrArr(ty: Type): Bool =
+    !anyNode(ty, t -> match t { TyVar(_) -> true, TyFresh(_) -> true, TyArr(_, _, _, _) -> true, _ -> false })
+
+pub def isScalarReturnType(ty: Type): Bool = match ty {
+    TyVoid -> true,
+    TyCon(n) -> n == "Int" || n == "Int32" || n == "Int64" || n == "Float" || n == "Float32" || n == "Char" || n == "Bool" || n == "String" || n == "Void",
+    _ -> false,
+}
+
+pub def isSimpleClosedMonoScheme(scm: Scheme): Bool =
+    match schemeConstraints(scm) {
+        Cons(_, _) -> false,
+        Nil ->
+            if (hasNonModeTypeParams(scm)) false
+            else match schemeBody(scm) {
+                TyArr(_, _, ps, rt) -> all(ps, typeHasNoVarsOrArr) && typeHasNoVarsOrArr(rt),
+                t -> typeHasNoVarsOrArr(t),
+            },
+    }
+
+pub def isScalarClosedMonoScheme(scm: Scheme): Bool =
+    match schemeBody(scm) {
+        TyArr(_, _, _, rt) -> isScalarReturnType(rt),
+        t -> isScalarReturnType(t),
+    }
+
+// ============================================================================
+// Mode Instantiation, Strict Mode Comparison, Global Caps & Effect Resolution
+// ============================================================================
+
+pub def typesEqStrictMode(subst: TySubst, givenEqSub: TySubst, modeSub: TySubst, cappedModes: Map String Bool, lhs0: Type, rhs: Type, sp: Span): Bool = {
+    let lhs = zonkType(givenEqSub, lhs0);
+    if (isAnyModeType(lhs) && isAnyModeType(rhs)) {
+        let zl = zonkType(subst, lhs);
+        let zr = zonkType(subst, rhs);
+        let zrCapped = match zr {
+            TyVar(mv) -> mapContains(cappedModes, mv),
+            TyFresh(slot) -> mapContains(cappedModes, freshSlotName(slot)),
+            TyCon(c) -> isOpaqueCapName(c) || c == "$PureCap",
+            _ -> false,
+        };
+        if (isFlexibleModeType(zl) && zrCapped) false
+        else if (typesEqual(zl, zr)) true
+        else match unifyTypes(modeSub, zl, zr, sp) { Ok(()) -> true, Err(_) -> false }
+    } else if (typesEqual(lhs, zonkType(givenEqSub, rhs))) true
+    else match (lhs, rhs) {
+        (TyVoid, TyVoid) -> true,
+        (TyCon(ca), TyCon(cb)) -> ca == cb,
+        (TyComp(b1, a1), TyComp(b2, a2)) ->
+            typesEqStrictMode(subst, givenEqSub, modeSub, cappedModes, b1, b2, sp)
+            && typesEqStrictMode(subst, givenEqSub, modeSub, cappedModes, a1, a2, sp),
+        (TyTuple(es1), TyTuple(es2)) ->
+            listLen(es1) == listLen(es2)
+            && typesEqStrictModeList(subst, givenEqSub, modeSub, cappedModes, es1, es2, sp),
+        (TyArr(m1, _, ps1, r1), TyArr(m2, _, ps2, r2)) ->
+            listLen(ps1) == listLen(ps2)
+            && typesEqStrictMode(subst, givenEqSub, modeSub, cappedModes, m1, m2, sp)
+            && typesEqStrictModeList(subst, givenEqSub, modeSub, cappedModes, ps1, ps2, sp)
+            && typesEqStrictMode(subst, givenEqSub, modeSub, cappedModes, r1, r2, sp),
+        _ -> false,
+    }
+}
+
+pub def typesEqStrictModeList(subst: TySubst, givenEqSub: TySubst, modeSub: TySubst, cappedModes: Map String Bool, xs: List Type, ys: List Type, sp: Span): Bool = match (xs, ys) {
+    (Nil, Nil) -> true,
+    (Cons(x, xr), Cons(y, yr)) ->
+        typesEqStrictMode(subst, givenEqSub, modeSub, cappedModes, x, y, sp)
+        && typesEqStrictModeList(subst, givenEqSub, modeSub, cappedModes, xr, yr, sp),
+    _ -> false,
+}
+
+pub def instOnlyModeVarsSub(ctx: InferCtx, vs: List String): (List String, Map String Type) = {
+    let sub: Map String Type = mapNew();
+    let userVsRev = cell Nil;
+    forEach(vs, v ->
+        if (isModeVarName(v)) mapInsert(sub, v, freshModeVar(ctx))
+        else userVsRev <- Cons(v, @userVsRev)
+    );
+    (listRev(@userVsRev), sub)
+}
+
+pub def instOnlyModeVars(ctx: InferCtx, scm: Scheme): (List String, List ConstraintSpec, Type) = {
+    let (vs, cs, ty, _) = instOnlyModeVarsWithRetCaps(ctx, scm, Nil);
+    (vs, cs, ty)
+}
+
+pub def instOnlyModeVarsWithRetCaps(ctx: InferCtx, scm: Scheme, retCaps: List ConstraintSpec): (List String, List ConstraintSpec, Type, List ConstraintSpec) = match scm {
+    ScmSlot -> (Nil, Nil, freshVar(ctx), Nil),
+    ScmMono(t) -> (Nil, Nil, t, retCaps),
+    ScmPoly(vs, t) -> {
+        let (userVs, sub) = instOnlyModeVarsSub(ctx, vs);
+        (userVs, Nil, applyExplicitSubst(t, sub), renameConstraintList(retCaps, sub))
+    },
+    ScmPolyConstrained(vs, cs, t) -> {
+        let (userVs, sub) = instOnlyModeVarsSub(ctx, vs);
+        (userVs, renameConstraintList(cs, sub), applyExplicitSubst(t, sub), renameConstraintList(retCaps, sub))
+    },
+}
+
+pub def expandOmittedHofAnnotForPass6(
+    ctx: InferCtx,
+    rawAnn: Scheme,
+    sp: Span
+): Result (List String, List ConstraintSpec, Type, List ConstraintSpec) String = {
+    let flexScm = injectFlexibleHofAnnotRaw(ctx, rawAnn);
+    let (expScm, retCaps) = expandPolySchemeWithRetCaps(ctx, flexScm, sp)?;
+    let expVs = listFilter(schemeTypeParams(expScm), v -> !isEffVarName(v));
+    let cleanScm = match (expVs, schemeConstraints(expScm)) {
+        (Nil, Nil) -> ScmMono(schemeBody(expScm)),
+        (_, Nil) -> ScmPoly(expVs, schemeBody(expScm)),
+        (_, cs) -> ScmPolyConstrained(expVs, cs, schemeBody(expScm)),
+    };
+    Ok(instOnlyModeVarsWithRetCaps(ctx, cleanScm, retCaps))
+}
+
+pub def attachOuterGlobalCaps(ctx: InferCtx, dIdent: String, outerTy: Type, sp: Span): Void = {
+    let bufferedCaps = listRev(@ctx.curDefOuterCapsRev);
+    ctx.curDefOuterCapsRev <- Nil;
+    ctx.curDefOuterSeenCaps <- mapNew();
+    match zonkType(ctx.subst, outerTy) {
+        TyArr(outerCap, _, _, _) -> {
+            let seenTys: Map String Bool = mapNew();
+            let emitOne = (gty: Type, csp: Span, chain: List String) -> {
+                let zgty = zonkType(ctx.subst, gty);
+                let tk = typeIdentityKey(zgty);
+                if (!mapContains(seenTys, tk)) {
+                    mapInsert(seenTys, tk, true);
+                    ctx.wanted <- Cons(WantedConstraint {
+                        wcConcept: "$builtin.Cap",
+                        wcArgs: [outerCap, zgty],
+                        wcSpan: csp,
+                        wcChain: chain,
+                        wcOrigin: -1,
+                        wcEnclosingCaps: Nil,
+                    }, @ctx.wanted)
+                }
+            };
+            forEach(ctxGetTopGlobalDeps(ctx, dIdent), gn ->
+                if (ctxIsUnresolvedGlobal(ctx, gn)) {
+                    ctx.parNeedSeq <- true
+                } else {
+                    forEach(ctxGetGlobalValType(ctx, gn), gty ->
+                        emitOne(gty, sp, ["global '" + prettySymbolName(gn) + "'"])
+                    )
+                }
+            );
+            forEach(ctxGetDefExtraGlobalCaps(ctx, dIdent), pair -> {
+                let (gn, gty) = pair;
+                emitOne(gty, sp, ["global '" + prettySymbolName(gn) + "'"])
+            });
+            forEach(bufferedCaps, entry -> {
+                let (cty, csp) = entry;
+                emitOne(cty, csp, Nil)
+            })
+        },
+        _ -> (),
+    }
+}
+
+pub def resolvePendingReflectReify(ctx: InferCtx, givenCs: List ConstraintSpec): Result Void String = {
+    let hasPendingReify = match @ctx.pendingReifyEffs { Cons(_, _) -> true, Nil -> false };
+    let hasWantedRR = any(@ctx.wanted, (wc: WantedConstraint) ->
+        wc.wcConcept == "std.eff.Reflect" || wc.wcConcept == "std.eff.Reify"
+    );
+    if (!hasPendingReify && !hasWantedRR) Ok(())
+    else {
+        let givenClosure = expandGivenClosure(ctx, givenCs);
+        let round = cell 0;
+        let progressed = cell true;
+        while (@progressed && @round < 4) {
+            let prevLen = substLen(ctx.subst);
+            { for wc in @ctx.wanted { let wc: WantedConstraint = wc; let _ = (if (wc.wcConcept == "std.eff.Reflect" || wc.wcConcept == "std.eff.Reify") {
+                    let zArgs = zonkTypeList(ctx.subst, wc.wcArgs);
+                    let _ = applyFunDeps(ctx, wc.wcConcept, zArgs, givenClosure, wc.wcSpan)?;
+                    Ok(())
+                } else Ok(()))?; }; () };
+            progressed <- substLen(ctx.subst) > prevLen;
+            round <- @round + 1
+        };
+        let pending = listRev(@ctx.pendingReifyEffs);
+        ctx.pendingReifyEffs <- Nil;
+        { for pre in pending { let pre: PendingReifyEff = pre; let _ = {
+            let zEff = zonkType(ctx.subst, pre.preEffTv);
+            if (isFlexEffVarType(zEff)) {
+                ctx.effConstraints <- Cons(EffSub(pre.preBodyEff, pre.preOuterEff, pre.preSpan), @ctx.effConstraints);
+                Ok(())
+            } else {
+                let (es, tOpt) = unrollEffRow(ctx, zEff, pre.preSpan)?;
+                let minusEs = match tOpt {
+                    Some(TyVar(rv)) if (!isEffVarName(rv)) -> Cons(("$effvar:" + rv, Nil), es),
+                    _ -> es,
+                };
+                ctx.effConstraints <- Cons(EffSubMinus(pre.preBodyEff, minusEs, pre.preOuterEff, pre.preSpan), @ctx.effConstraints);
+                Ok(())
+            }
+        }?; }; Ok(()) }
+    }
+}
+
+pub def checkVerifiedDefEff(d: Def, inf0: Form, subst: TySubst): Result Void String =
+    if (!hasAttrVerified(d.attrs)) Ok(())
+    else match zonkType(subst, schemeBody(inf0.ty)) {
+        TyArr(_, ef, ps, _) -> {
+            let isParamEffVar = match ef {
+                TyVar(v) -> any(ps, p -> listContainsStr(ftvOrdered(p), v)),
+                _ -> false,
+            };
+            if (!isEffEmptyType(ef) && !isParamEffVar)
+                Err(formatSpanDiag("effect", d.dpos, "verified function '" + prettySymbolName(d.ident) + "' must be pure (/ {})"))
+            else Ok(())
+        },
+        _ -> Ok(()),
+    }
+
+/// Resolve pending `Reflect`/`Reify` FunDeps, solve accumulated effect constraints,
+/// and unconditionally clear the per-def effect scratchpad cells.
+pub def solveAndClearDefEffects(
+    ctx: InferCtx,
+    givenCs: List ConstraintSpec,
+    annotVs: List String,
+    defRetEffOpt: Option Type,
+    allowOnlyParamVars: Bool,
+    activePhTys: List Type
+): Result Bool String = {
+    let effRes = match resolvePendingReflectReify(ctx, givenCs) {
+        Err(e) -> Err(e),
+        Ok(()) -> solveDefEffConstraints(ctx, annotVs, defRetEffOpt, allowOnlyParamVars, activePhTys),
+    };
+    resetDefEffScratchpad(ctx);
+    effRes
+}
+
+// ============================================================================
+// Residual Constraint Checking & Unannotated Value Sealing
+// ============================================================================
+
+pub def collectReachableCapModeVars(subst: TySubst, remRes: List WantedConstraint, seedVs: List String): List String = {
+    let vs = cell seedVs;
+    let grew = cell true;
+    while (@grew) {
+        grew <- false;
+        forEach(remRes, (rw: WantedConstraint) -> if (rw.wcConcept == "$builtin.Cap") {
+            let zArgs = zonkTypeList(subst, rw.wcArgs);
+            match zArgs {
+                Cons(cTy, Cons(tTy, Nil)) -> {
+                    let cKeyOpt = match cTy {
+                        TyVar(mv) -> Some(mv),
+                        TyFresh(slot) -> Some(freshSlotName(slot)),
+                        _ -> None,
+                    };
+                    match cKeyOpt {
+                        Some(ck) if (listContainsStr(@vs, ck)) ->
+                            forEach(ftvOrdered(tTy), fv ->
+                                if (isModeVarName(fv) && !listContainsStr(@vs, fv)) {
+                                    vs <- addUniqueStr(@vs, fv);
+                                    grew <- true
+                                }
+                            ),
+                        _ -> (),
+                    }
+                },
+                _ -> (),
+            }
+        })
+    };
+    @vs
+}
+
+pub def sealUnannValueMutModes(
+    ctx: InferCtx,
+    rawBodyTy: Type,
+    wantedList: List WantedConstraint,
+    sp: Span
+): Result (Type, List WantedConstraint) String = {
+    let zBodyPre = zonkType(ctx.subst, rawBodyTy);
+    let mutModes0 = collectMutableContainerModeVars(ctx, zBodyPre);
+    let savedExtCaps = @ctx.externalCaps;
+    ctx.externalCaps <- listAppend(listMap(mutModes0, mv -> TyVar(mv)), savedExtCaps);
+    let remRes0Res = dischargeWantedFixedPoint(ctx, wantedList, Nil, ftvOrdered(zBodyPre));
+    ctx.externalCaps <- savedExtCaps;
+    let remRes0 = remRes0Res?;
+    let zBody0 = zonkType(ctx.subst, zBodyPre);
+    let mutModes = collectMutableContainerModeVars(ctx, zBody0);
+    match mutModes {
+        Nil -> Ok((zBody0, remRes0)),
+        _ -> {
+            let conceptsByMode: Map String (List String) = mapNew();
+            let recordConcept = (wc: WantedConstraint) ->
+                if (ctxIsAutoConcept(ctx, wc.wcConcept)) match wc.wcArgs {
+                    Cons(ta, Nil) -> match modeVarNameOpt(zonkType(ctx.subst, ta)) {
+                        Some(mv) if (listContainsStr(mutModes, mv)) -> {
+                            let prev = match mapGet(conceptsByMode, mv) { Some(xs) -> xs, None -> Nil };
+                            mapInsert(conceptsByMode, mv, addUniqueStr(prev, wc.wcConcept))
+                        },
+                        _ -> (),
+                    },
+                    _ -> (),
+                };
+            forEach(remRes0, recordConcept);
+            if (listLen(mutModes) > listLen(mutModes0)) {
+                forEach(wantedList, recordConcept)
+            };
+            collectTypeModeAdtFieldCaps(ctx, zBody0, mutModes, conceptsByMode);
+            forEach(mutModes, mv -> {
+                let cs = match mapGet(conceptsByMode, mv) { Some(xs) -> xs, None -> Nil };
+                let _ = unifyTypes(ctx.subst, TyVar(mv), mkOpaqueCapType(cs), sp);
+                ()
+            });
+            let zBodySealed = zonkType(ctx.subst, zBody0);
+            let remRes = dischargeWantedFixedPoint(ctx, remRes0, Nil, ftvOrdered(zBodySealed))?;
+            Ok((zonkType(ctx.subst, zBodySealed), remRes))
+        },
+    }
+}
+
+pub def checkResidualAnnotatedWanted(
+    ctx: InferCtx,
+    remRes: List WantedConstraint,
+    allVs: List String,
+    keepCsOpt: Option (Cell (List ConstraintSpec)),
+    requireNonEmptyNoScoped: Bool,
+    deferTopOpt: Option (Cell (List (WantedConstraint, Int)), Int)
+): Result Void String =
+    { for unmet in remRes { let unmet: WantedConstraint = unmet; let _ = {
+        let zArgs = zonkTypeList(ctx.subst, unmet.wcArgs);
+        if (any(zArgs, typeContainsError)) Ok(())
+        else {
+        let canKeepCap =
+            if (unmet.wcConcept == "$builtin.Cap") match zArgs {
+                Cons(TyVar(mv), _) -> listContainsStr(allVs, mv),
+                Cons(TyFresh(slot), _) -> listContainsStr(allVs, freshSlotName(slot)),
+                _ -> false,
+            } else false;
+        let canKeepInstCap =
+            if (unmet.wcConcept == "$builtin.InstCap") match zArgs {
+                Cons(TyVar(mv), Cons(_, cArgs)) ->
+                    listContainsStr(allVs, mv) && all(collectFtvsInTypeList(cArgs), v -> isModeVarName(v) || listContainsStr(allVs, v)),
+                Cons(TyFresh(slot), Cons(_, cArgs)) ->
+                    listContainsStr(allVs, freshSlotName(slot)) && all(collectFtvsInTypeList(cArgs), v -> isModeVarName(v) || listContainsStr(allVs, v)),
+                _ -> false,
+            } else false;
+        let canKeepInstAuto =
+            if (unmet.wcConcept == "$builtin.InstAuto") match zArgs {
+                Cons(_, Cons(_, cArgs)) -> all(collectFtvsInTypeList(cArgs), v -> isModeVarName(v) || listContainsStr(allVs, v)),
+                _ -> false,
+            } else false;
+        let canKeepNoScoped =
+            if (unmet.wcConcept == "NoScoped") {
+                let fvs = collectFtvsInTypeList(zArgs);
+                let okEmpty = if (requireNonEmptyNoScoped) match fvs { Nil -> false, _ -> true } else true;
+                okEmpty && all(fvs, v -> listContainsStr(allVs, v))
+            } else false;
+        let canKeepAutoMode =
+            if (ctxIsAutoConcept(ctx, unmet.wcConcept)) match zArgs {
+                Cons(TyVar(mv), Nil) -> isModeVarName(mv) && listContainsStr(allVs, mv),
+                Cons(TyFresh(slot), Nil) -> freshSlotIsMode(slot) && listContainsStr(allVs, freshSlotName(slot)),
+                _ -> false,
+            } else false;
+        if (canKeepCap || canKeepInstCap || canKeepInstAuto || canKeepNoScoped || canKeepAutoMode) {
+            forEach(keepCsOpt, csCell ->
+                csCell <- addUniqueConstraint(@csCell, ConstraintSpec { conceptName: unmet.wcConcept, typeArgs: zArgs })
+            );
+            Ok(())
+        } else match deferTopOpt {
+            Some((deferCell, defFid)) if (any(collectFtvsInTypeList(zArgs), fv -> ctxIsActiveUnannPlaceholderVar(ctx, fv))) -> {
+                deferCell <- Cons((WantedConstraint {
+                    wcConcept: unmet.wcConcept,
+                    wcArgs: zArgs,
+                    wcSpan: unmet.wcSpan,
+                    wcChain: unmet.wcChain,
+                    wcOrigin: unmet.wcOrigin,
+                    wcEnclosingCaps: unmet.wcEnclosingCaps,
+                }, defFid), @deferCell);
+                Ok(())
+            },
+            _ ->
+                if (unmet.wcConcept == "$builtin.TryFrom") {
+                    if (unmet.wcOrigin == -2) {
+                        match zArgs {
+                            Cons(e1, Cons(e2, _)) -> {
+                                let e1s = prettyType(normalizeDiagTypeVars(e1));
+                                let e2s = prettyType(normalizeDiagTypeVars(e2));
+                                Err(formatSpanDiagHint(
+                                    "try",
+                                    unmet.wcSpan,
+                                    "cannot convert error type '" + e1s + "' to '" + e2s + "' via '?'",
+                                    "add 'instance From " + e1s + " " + e2s + "' or convert explicitly with 'mapErr'"
+                                ))
+                            },
+                            _ -> returnPatErr(unmet.wcSpan, "Cannot resolve 'From' error conversion for '?' (" + joinTypeListStr(listMap(zArgs, normalizeDiagTypeVars)) + ")"),
+                        }
+                    } else returnPatErr(unmet.wcSpan, "Cannot resolve 'From' error conversion for '?' (" + joinTypeListStr(listMap(zArgs, normalizeDiagTypeVars)) + ")")
+                } else if (unmet.wcConcept == "std.eff.Reify" && unmet.wcOrigin == -3) {
+                    Err(formatSpanDiagHint(
+                        "type",
+                        unmet.wcSpan,
+                        "cannot infer target container type for 'reify'",
+                        "add a return type annotation (e.g. ': Result Int Err' or ': List Int') or perform a reflectable effect inside the block"
+                    ))
+                } else if (unmet.wcConcept == "std.eff.Reflect" && unmet.wcOrigin == -2) {
+                    let tStr = match zArgs {
+                        Cons(ct, _) -> prettyType(normalizeDiagTypeVars(ct)),
+                        Nil -> joinTypeListStr(zArgs),
+                    };
+                    Err(formatSpanDiagHint(
+                        "try",
+                        unmet.wcSpan,
+                        "cannot apply '?' to value of type '" + tStr + "'",
+                        "'?' works on 'Result', 'Option', or any type implementing 'Reflect' (e.g. 'List', 'Decoder', 'Parser')"
+                    ))
+                } else returnPatErr(unmet.wcSpan, "Unsatisfied constraint '" + prettySymbolName(unmet.wcConcept) + "' for (" + joinTypeListStr(zArgs) + ")"),
+        }
+        }
+    }?; }; Ok(()) }
+
+/// Unified non-function unannotated value sealing (shared by Pass 6 and `inferCleanUnannSccs`).
+pub def sealUnannValueDef(
+    ctx: InferCtx,
+    bodyTy: Type,
+    wantedList: List WantedConstraint,
+    sp: Span,
+    checkTryFrom: Bool,
+    deferTopOpt: Option (Cell (List (WantedConstraint, Int)), Int)
+): Result Scheme String = {
+    let (zBody, remRes) = sealUnannValueMutModes(ctx, bodyTy, wantedList, sp)?;
+    let allModeVs = collectReachableCapModeVars(ctx.subst, remRes, collectModeFtvsInType(zBody, Nil));
+    let capCs: Cell (List ConstraintSpec) = cell Nil;
+    if (checkTryFrom) {
+        { for unmet in remRes { let unmet: WantedConstraint = unmet; let _ = (if (unmet.wcConcept == "$builtin.TryFrom") {
+            let zArgs = zonkTypeList(ctx.subst, unmet.wcArgs);
+            Err(typeErrHint(
+                unmet.wcSpan,
+                "Cannot infer error type for '?' (" + joinTypeListStr(listMap(zArgs, normalizeDiagTypeVars)) + ")",
+                "add an explicit return type annotation `: Result _ YourErr` and implement `From` instances if needed"
+            ))
+        } else Ok(()))?; }; () }
+    };
+    checkResidualAnnotatedWanted(ctx, remRes, allModeVs, Some(capCs), true, deferTopOpt)?;
+    Ok(mkGeneralizedScheme(allModeVs, @capCs, zBody))
+}
+
+/// Claim every wanted constraint in `sccWanted` mentioning any FTV in `targetFtvs`.
+pub def claimMatchingWanted(
+    subst: TySubst,
+    sccWanted: List WantedConstraint,
+    targetFtvs: List String,
+    claimedMap: Map Int Bool
+): List WantedConstraint = {
+    let matchedWRev: Cell (List WantedConstraint) = cell Nil;
+    let wi = cell 0;
+    forEach(sccWanted, (wc: WantedConstraint) -> {
+        let idx = @wi;
+        wi <- idx + 1;
+        let zArgs = zonkTypeList(subst, wc.wcArgs);
+        let zCaps = zonkTypeList(subst, wc.wcEnclosingCaps);
+        if (any(ftvOrdered(TyTuple(listAppend(zArgs, zCaps))), fv -> listContainsStr(targetFtvs, fv))) {
+            mapInsert(claimedMap, idx, true);
+            matchedWRev <- Cons(wc, @matchedWRev)
+        }
+    });
+    listRev(@matchedWRev)
+}
+
+// ============================================================================
+// 5→1 Unified Single-Definition Inference Kernel
+// ============================================================================
+
+/// Controls how quantified non-mode rigid type parameters are verified after discharging
+/// wanted constraints for an annotated definition.
+pub data RigidVerifyMode {
+    /// No rigid-var check needed (e.g. concept default methods already skolemized to `TyCon("$sk_...")`).
+    RvmNone,
+    /// Parallel worker check: any rigid binding outside `givenEqSub` yields `Err("rigid")` to fall back sequentially.
+    RvmPar,
+    /// Pass 7 clean recheck: permits flexible-mode strict equality (`typesEqStrictMode`) and formats original param names.
+    RvmCleanStrict(Map String String, Span),
+    /// Sequential Pass 6 check: records verified rigid params into `allRigChecksRev` for end-of-Pass-6 cross-def skolem checking.
+    RvmPass6(Map String String, Map String Type, Cell (List (String, String, Int, Span, TySubst, List ConstraintSpec)), Int, Span),
+}
+
+/// Controls how `inferDefBodyAndEffects` flows the inferred body type against an expected annotation type.
+pub data BodyFlowMode {
+    BfmNone,
+    BfmWithOrigin(Type, Span, String),
+    BfmPlain(Type, Span),
+}
+
+pub def outerCapOfAnnotBody(annotBodyOpt: Option Type): Option Type = match annotBodyOpt {
+    Some(TyArr(m, _, _, _)) -> Some(m),
+    _ -> None,
+}
+
+pub def seedDefWantedRetCaps(ctx: InferCtx, retCaps: List ConstraintSpec, sp: Span): Void =
+    forEach(retCaps, (rc: ConstraintSpec) ->
+        ctx.wanted <- Cons(mkWanted(rc.conceptName, rc.typeArgs, sp), @ctx.wanted)
+    )
+
+/// Expand either an omitted-effect HOF annotation or a pre-expanded annotated scheme into
+/// `(rawVs, rawGivenCs, annotBody, instRetCaps)`.
+pub def instAnnotatedDefSpec(
+    ctx: InferCtx,
+    f: Form,
+    annScm: Scheme,
+    rawRetCaps: List ConstraintSpec,
+    isOmittedHof: Bool,
+    sp: Span
+): Result (List String, List ConstraintSpec, Type, List ConstraintSpec) String =
+    if (isOmittedHof) match f.annot {
+        Some(rawAnn) -> expandOmittedHofAnnotForPass6(ctx, rawAnn, sp),
+        None -> Ok(instOnlyModeVarsWithRetCaps(ctx, annScm, rawRetCaps)),
+    } else Ok(instOnlyModeVarsWithRetCaps(ctx, annScm, rawRetCaps))
+
+/// Unified body inference + outer-cap attachment + optional placeholder unification +
+/// optional expected-type flow + effect constraint solve + `@verified` purity check.
+/// Shared by all 5 single-definition inference paths (`parInferOneDef`, `pass6Step`,
+/// `recheckAnnotatedDefInCleanCtx`, `inferCleanUnannSccs`, `validateConceptDefaultMethodsWithCache`).
+pub def inferDefBodyAndEffects(
+    ctx: InferCtx,
+    env: TypeEnv,
+    d: Def,
+    bodyForm: Form,
+    expectedOpt: Option Type,
+    attachGlobalCaps: Bool,
+    placeholderOpt: Option Type,
+    flowMode: BodyFlowMode,
+    solveEffects: Bool,
+    givenCs: List ConstraintSpec,
+    annotVs: List String,
+    activePhTysFn: () -> List Type,
+    checkVerified: Bool,
+    inferExpectedFn: (InferCtx, TypeEnv, Form, Option Type) -> Result Form String
+): Result (Form, Bool) String = {
+    let infRes = inferExpectedFn(ctx, env, bodyForm, expectedOpt);
+    ctx.curDefOuterCap <- None;
+    ctx.curDefIsVerified <- false;
+    ctx.curGiven <- Nil;
+    ctx.curAnnotVs <- Nil;
+    let inf0 = infRes?;
+    if (attachGlobalCaps) {
+        attachOuterGlobalCaps(ctx, d.ident, schemeBody(inf0.ty), d.dpos)
+    };
+    match placeholderOpt {
+        Some(ph) -> unifyTypes(ctx.subst, ph, schemeBody(inf0.ty), d.dpos)?,
+        None -> (),
+    };
+    match flowMode {
+        BfmNone -> (),
+        BfmWithOrigin(abody, sp, ident) ->
+            flowTypesWithOrigin(ctx, abody, schemeBody(inf0.ty), 1, sp, EoAt(sp, "expected because of type annotation on `" + prettySymbolName(ident) + "`"))?,
+        BfmPlain(abody, sp) ->
+            flowTypes(ctx, abody, schemeBody(inf0.ty), 1, sp)?,
+    };
+    let hadDeferredEff =
+        if (solveEffects) {
+            let defRetEffOpt = match zonkType(ctx.subst, schemeBody(inf0.ty)) {
+                TyArr(_, ef, _, _) -> Some(ef),
+                _ -> None,
+            };
+            let activePhTys = activePhTysFn();
+            solveAndClearDefEffects(ctx, givenCs, annotVs, defRetEffOpt, @ctx.curEffAllowOnlyParamVars, activePhTys)?
+        } else false;
+    if (checkVerified) {
+        checkVerifiedDefEff(d, inf0, ctx.subst)?
+    };
+    Ok((inf0, hadDeferredEff))
+}
+
+def verifyRigidAnnotatedParams(
+    ctx: InferCtx,
+    userAnnotVs: List String,
+    givenCs: List ConstraintSpec,
+    remW: List WantedConstraint,
+    mode: RigidVerifyMode
+): Result Void String = match mode {
+    RvmNone -> Ok(()),
+    _ -> {
+        let givenEqSub = buildGivenFunDepEqSubst(ctx, givenCs);
+        let strictStateOpt = match mode {
+            RvmCleanStrict(_, _) -> {
+                let cappedModes: Map String Bool = mapNew();
+                forEach(remW, (rw: WantedConstraint) ->
+                    if (rw.wcConcept == "$builtin.Cap") match rw.wcArgs {
+                        Cons(cRaw, _) -> match zonkType(ctx.subst, cRaw) {
+                            TyVar(mv) -> mapInsert(cappedModes, mv, true),
+                            TyFresh(slot) -> mapInsert(cappedModes, freshSlotName(slot), true),
+                            _ -> (),
+                        },
+                        _ -> (),
+                    }
+                );
+                Some((tySubstNew(), cappedModes))
+            },
+            _ -> None,
+        };
+        { for uv in userAnnotVs { let _ = (if (isModeVarName(uv)) Ok(())
+            else {
+                let zuv = zonkType(ctx.subst, TyVar(uv));
+                let eqL = zonkType(givenEqSub, TyVar(uv));
+                let eqR = zonkType(givenEqSub, zuv);
+                let eqOk = typesEqual(eqL, eqR);
+                match mode {
+                    RvmPar -> if (eqOk) Ok(()) else Err("rigid"),
+                    RvmCleanStrict(origByRig, sp) ->
+                        if (eqOk || match strictStateOpt { Some((ms, cm)) -> typesEqStrictMode(ctx.subst, givenEqSub, ms, cm, eqL, zuv, sp), None -> false }) Ok(())
+                        else returnPatErr(sp, "Cannot unify rigid type parameter '" + (mapGet(origByRig, uv) ?? uv) + "' with '" + typeToString(normalizeDiagTypeVars(zuv)) + "'"),
+                    RvmPass6(allRigOrig, allRigUnren, allRigChecksRev, curDefRigId, sp) -> {
+                        let dispUv = mapGet(allRigOrig, uv) ?? uv;
+                        if (eqOk) {
+                            allRigChecksRev <- Cons((uv, dispUv, curDefRigId, sp, givenEqSub, givenCs), @allRigChecksRev);
+                            Ok(())
+                        } else {
+                            let dispZuv = if (mapLen(allRigUnren) > 0) applyExplicitSubst(zuv, allRigUnren) else zuv;
+                            returnPatErr(sp, "Cannot unify rigid type parameter '" + dispUv + "' with '" + typeToString(normalizeDiagTypeVars(dispZuv)) + "'")
+                        }
+                    },
+                    RvmNone -> Ok(()),
+                }
+            })?; }; Ok(()) }
+    },
+}
+
+/// Unified annotated-definition constraint discharge, rigid parameter verification,
+/// residual capability/constraint validation, and scheme materialization.
+/// Shared by `parInferOneDef`, `pass6Step`, `recheckAnnotatedDefInCleanCtx`,
+/// and `validateConceptDefaultMethodsWithCache`.
+pub def finalizeAnnotatedDef(
+    ctx: InferCtx,
+    abody: Type,
+    userAnnotVs: List String,
+    givenCs: List ConstraintSpec,
+    defWanted: List WantedConstraint,
+    isOmittedHofAnnot: Bool,
+    rigidMode: RigidVerifyMode,
+    includeEffFtvs: Bool,
+    collectKeptCs: Bool,
+    requireNonEmptyNoScoped: Bool,
+    deferTopOpt: Option (Cell (List (WantedConstraint, Int)), Int)
+): Result (Scheme, Bool, Type, List ConstraintSpec) String = {
+    let zAbody0 = zonkType(ctx.subst, abody);
+    ctx.externalCaps <- collectContravariantModeVars(ctx, zAbody0, 1);
+    let remRes0 = dischargeWantedFixedPoint(ctx, defWanted, givenCs, ftvOrdered(zAbody0));
+    ctx.externalCaps <- Nil;
+    let remRes = remRes0?;
+    verifyRigidAnnotatedParams(ctx, userAnnotVs, givenCs, remRes, rigidMode)?;
+    let zAbody = zonkType(ctx.subst, zAbody0);
+    let seedVs = if (includeEffFtvs) collectModeAndEffFtvsInType(zAbody, userAnnotVs) else collectModeFtvsInType(zAbody, userAnnotVs);
+    let allVs = collectReachableCapModeVars(ctx.subst, remRes, seedVs);
+    if (collectKeptCs) {
+        let allCs = cell (zonkConstraintsExcept(ctx.subst, allVs, givenCs));
+        checkResidualAnnotatedWanted(ctx, remRes, allVs, Some(allCs), requireNonEmptyNoScoped, deferTopOpt)?;
+        let csFinal = @allCs;
+        let unchanged = !isOmittedHofAnnot && typesEqual(zAbody, abody) && strListsExactEqual(allVs, userAnnotVs) && constraintsExactEqual(csFinal, givenCs);
+        Ok((mkGeneralizedScheme(allVs, csFinal, zAbody), unchanged, zAbody, csFinal))
+    } else {
+        checkResidualAnnotatedWanted(ctx, remRes, allVs, None, requireNonEmptyNoScoped, deferTopOpt)?;
+        Ok((ScmMono(zAbody), false, zAbody, Nil))
+    }
+}
+
+/// Shared signature expansion helper unifying `expandExplicitSigQuiet` and `expandExplicitSigQuietPar`.
+pub def expandExplicitSigQuietEx(
+    ctx: InferCtx,
+    rawSigOpt: Option Scheme,
+    sp: Span,
+    speculative: Bool
+): Option Scheme = match rawSigOpt {
+    None -> None,
+    Some(rawSig) -> {
+        let wBefore = if (speculative) diagWarnSeq() else 0;
+        let prevDiag = if (speculative) diagLastError() else None;
+        let prevSuppress = @ctx.suppressWarnDep;
+        ctx.suppressWarnDep <- true;
+        if (speculative) { diagBeginSpeculativeWarnings() };
+        let expRes = match expandPolyScheme(ctx, rawSig, sp) {
+            Ok(exp0) -> match checkSchemeKinds(ctx, exp0, sp) {
+                Ok(()) -> Some(exp0),
+                Err(_) -> None,
+            },
+            Err(_) -> None,
+        };
+        if (speculative) {
+            diagDiscardSpeculativeWarnings();
+            diagRestoreLastError(prevDiag)
+        };
+        ctx.suppressWarnDep <- prevSuppress;
+        if (speculative) {
+            let emittedWarn = diagWarnSeq() != wBefore;
+            diagRestoreWarnSeq(wBefore);
+            if (emittedWarn) None else expRes
+        } else expRes
+    },
+}
+
+// ============================================================================
+// Shared Parallel Worker Pool & Recheck Utility Primitives
+// ============================================================================
+
+/// Partition `tasks` into chunks of at most `chunkSz` preserving order.
+pub def splitTaskChunks(tasks: List a, chunkSz: Int): List (List a) = {
+    let chunksRev: Cell (List (List a)) = cell Nil;
+    let curRev: Cell (List a) = cell Nil;
+    let curLen = cell 0;
+    forEach(tasks, t -> {
+        curRev <- Cons(t, @curRev);
+        curLen <- @curLen + 1;
+        if (@curLen >= chunkSz) {
+            chunksRev <- Cons(listRev(@curRev), @chunksRev);
+            curRev <- Nil;
+            curLen <- 0
+        }
+    });
+    match @curRev {
+        Nil -> (),
+        xs -> chunksRev <- Cons(listRev(xs), @chunksRev),
+    };
+    listRev(@chunksRev)
+}
+
+/// Generic bounded worker-pool executor over an immutable `ParInferSnapshot`,
+/// unifying `runInferBatch` and `parPrepRunBatch`.
+pub def (Send a, Send b) => runParWorkerPool(
+    snap: ParInferSnapshot,
+    tasks: List a,
+    workersCap: Int,
+    chunkSz: Int,
+    tPh: Bool,
+    runOne: (InferCtx, EnvBase, a) -> b,
+    onResult: (b) -> Void
+): Void = {
+    let chunks = splitTaskChunks(tasks, chunkSz);
+    let nChunks = listLen(chunks);
+    let workers = if (workersCap > nChunks) nChunks else workersCap;
+    let reqCh = chanUnbounded();
+    let resCh = chanUnbounded();
+    forEach(chunks, ch -> { let _ = chanSend(reqCh, ch); () });
+    chanClose(reqCh);
+    let workerTasksRev: Cell (List (Task Void)) = cell Nil;
+    let pinsRev = cell Nil;
+    let wi = cell 0;
+    while (@wi < workers) {
+        let wId = @wi;
+        let t = spawn(() -> {
+            let tw0 = if (tPh) monotonicNanos() else 0;
+            let (wCtx, wBase) = initWorkerInferCtx(snap);
+            let tw1 = if (tPh) monotonicNanos() else 0;
+            let running = cell true;
+            while (@running) {
+                match chanRecv(reqCh) {
+                    None -> running <- false,
+                    Some(chunk) -> {
+                        let outRev: Cell (List b) = cell Nil;
+                        forEach(chunk, item -> outRev <- Cons(runOne(wCtx, wBase, item), @outRev));
+                        let _ = chanSend(resCh, listRev(@outRev));
+                        ()
+                    },
+                }
+            };
+            if (tPh && wId == 0) eprintLn("[phase] worker0_init_ms=" + intToStr((tw1 - tw0) / 1000000) + " total_ms=" + intToStr((monotonicNanos() - tw0) / 1000000))
+        });
+        let tp = pin(t);
+        pinsRev <- Cons(tp, @pinsRev);
+        workerTasksRev <- Cons(t, @workerTasksRev);
+        wi <- @wi + 1
+    };
+    let doneChunks = cell 0;
+    while (@doneChunks < nChunks) {
+        match chanRecv(resCh) {
+            Some(chunkRes) -> {
+                forEach(chunkRes, onResult);
+                doneChunks <- @doneChunks + 1
+            },
+            None -> doneChunks <- nChunks,
+        }
+    };
+    let _ = waitAll(listRev(@workerTasksRev));
+    forEach(@pinsRev, p -> unpin(p));
+    chanClose(resCh)
+}
+
+/// Check whether a precomputed parallel Pass 6 result for `ident` at `defIdx` is still valid
+/// (neither its own unannotated placeholder nor any referenced callee's scheme changed sequentially).
+pub def parFastHitStaleCheck(
+    ctx: InferCtx,
+    ident: String,
+    defIdx: Int,
+    refsArr: MutArray (List String),
+    seqReferencedPh: Map String Bool,
+    unannPhSlot: Map String Int,
+    seqChangedSchemes: Map String Bool
+): (Bool, Bool) = {
+    let phTouched =
+        mapContains(seqReferencedPh, ident)
+        || match mapGet(unannPhSlot, ident) {
+            Some(s) if (s >= 0) -> match substGetSlot(ctx.subst, s) { Some(_) -> true, None -> false },
+            _ -> false,
+        };
+    let depChanged =
+        if (mapLen(seqChangedSchemes) == 0) false
+        else any(arrayGet(refsArr, defIdx), r -> mapContains(seqChangedSchemes, r));
+    (phTouched, depChanged)
+}
+
+/// Copy `baseMap` into a fresh `Map String Scheme`, optionally zonking each scheme under `subst`.
+pub def copyZonkedBaseMap(subst: TySubst, baseMap: Map String Scheme, doZonk: Bool): Map String Scheme = {
+    let out: Map String Scheme = mapWithCapacity(mapLen(baseMap) + 8);
+    forEach(vecToList(mapKeys(baseMap)), k ->
+        forEach(mapGet(baseMap, k), v ->
+            mapInsert(out, k, if (doZonk) zonkScheme(subst, v) else v)
+        )
+    );
+    out
+}
+
+/// Run a recheck body with suppressed deprecation warnings and speculative warning rollback.
+/// When `keepErrDiagOnErr` is true, any diagnostic error captured on `Err` is preserved.
+pub def withSpeculativeRecheck(
+    ctx: InferCtx,
+    keepErrDiagOnErr: Bool,
+    body: () -> Result a String
+): Result a String = {
+    let wSave = diagWarnSeq();
+    let prevSuppress = @ctx.suppressWarnDep;
+    ctx.suppressWarnDep <- true;
+    diagBeginSpeculativeWarnings();
+    let res = body();
+    let errDiagOpt = if (keepErrDiagOnErr) match res { Err(_) -> diagLastError(), Ok(_) -> None } else None;
+    diagDiscardSpeculativeWarnings();
+    if (keepErrDiagOnErr) { match res { Err(_) -> diagRestoreLastError(errDiagOpt), Ok(_) -> () } };
+    ctx.suppressWarnDep <- prevSuppress;
+    diagRestoreWarnSeq(wSave);
+    res
+}
+
+/// Record a canonical scheme encoding update for `name` in fixed-point recheck loops,
+/// returning `(changed, newlyUnseen)` while updating `lastPublishedEnc` and `seenEncByDef`.
+pub def recordSchemeEncChange(
+    lastPublishedEnc: Map String String,
+    seenEncByDef: Map String (Map String Bool),
+    name: String,
+    initPrevEnc: () -> String,
+    newEnc: String
+): (Bool, Bool) = {
+    let prevEnc = match mapGet(lastPublishedEnc, name) {
+        Some(pe) -> pe,
+        None -> {
+            let pe = initPrevEnc();
+            mapInsert(lastPublishedEnc, name, pe);
+            let sm: Map String Bool = mapNew();
+            mapInsert(sm, pe, true);
+            mapInsert(seenEncByDef, name, sm);
+            pe
+        },
+    };
+    let alreadySeen = match mapGet(seenEncByDef, name) {
+        Some(sm) -> mapContains(sm, newEnc),
+        None -> false,
+    };
+    let changed = newEnc != prevEnc;
+    let newlyUnseen = changed && !alreadySeen;
+    if (newlyUnseen) {
+        mapInsert(lastPublishedEnc, name, newEnc);
+        match mapGet(seenEncByDef, name) {
+            Some(sm) -> mapInsert(sm, newEnc, true),
+            None -> {
+                let sm: Map String Bool = mapNew();
+                mapInsert(sm, newEnc, true);
+                mapInsert(seenEncByDef, name, sm)
+            },
+        }
+    };
+    (changed, newlyUnseen)
+}

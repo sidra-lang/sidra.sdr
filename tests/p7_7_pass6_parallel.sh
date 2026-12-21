@@ -550,3 +550,76 @@ FOR_SH_J1="$(SIDRA_JOBS=1 "$SIDRA_BIN" run --no-cache --runtime "$SIDRA_RUNTIME"
 FOR_SH_J4="$(SIDRA_JOBS=4 "$SIDRA_BIN" run --no-cache --runtime "$SIDRA_RUNTIME" "$FOR_SHADOW_DIR/src/main.sdr")"
 assert_eq "p7_7_for_shadow_j1" "42:99" "$FOR_SH_J1"
 assert_eq "p7_7_for_shadow_j4" "42:99" "$FOR_SH_J4"
+
+# (g) Pass 7 recheckAnnotatedDefInCleanCtx must preserve synthesized ExFor (stateTy, elemTy)
+# annotation on top-level annotated `for` defs, and inferCleanUnannSccs must preserve
+# pending field/numeric constraints across multi-def unannotated SCCs (order- & job-independent).
+EXFOR_RECHECK_DIR="$TMP_DIR/exfor_recheck_par"
+mkdir -p "$EXFOR_RECHECK_DIR/src"
+cat > "$EXFOR_RECHECK_DIR/sidra.toml" << 'EOF'
+[package]
+name = "exfor_recheck_par"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$EXFOR_RECHECK_DIR/src/main.sdr" << 'EOF'
+use std.str.intToStr
+
+data PairBox { val: Int }
+
+def gAcc: Cell Int = cell 0
+
+def runTopFor: Void =
+    for x in [10, 20, 12] {
+        gAcc <- @gAcc + bumpFwd(x)
+    }
+
+def bumpFwd = n -> {
+    let cur = @gAcc;
+    let _ = cur;
+    sccEven(n, PairBox { val: 0 })
+}
+
+def sccEven = (n, b) -> if (n <= 0) b.val else sccOdd(n - 1, PairBox { val: b.val + 1 })
+def sccOdd = (n, b) -> if (n <= 0) b.val else sccEven(n - 1, PairBox { val: b.val + 1 })
+
+def main(): Void = {
+    let _ = runTopFor;
+    printLn(intToStr(@gAcc))
+}
+EOF
+EXFOR_J1="$(SIDRA_JOBS=1 "$SIDRA_BIN" run --no-cache --runtime "$SIDRA_RUNTIME" "$EXFOR_RECHECK_DIR/src/main.sdr")"
+EXFOR_J4="$(SIDRA_JOBS=4 "$SIDRA_BIN" run --no-cache --runtime "$SIDRA_RUNTIME" "$EXFOR_RECHECK_DIR/src/main.sdr")"
+assert_eq "p7_7_exfor_recheck_j1" "42" "$EXFOR_J1"
+assert_eq "p7_7_exfor_recheck_j4" "42" "$EXFOR_J4"
+
+cat > "$EXFOR_RECHECK_DIR/src/main_swapped.sdr" << 'EOF'
+use std.str.intToStr
+
+data PairBox { val: Int }
+
+def gAcc: Cell Int = cell 0
+
+def sccOdd = (n, b) -> if (n <= 0) b.val else sccEven(n - 1, PairBox { val: b.val + 1 })
+def sccEven = (n, b) -> if (n <= 0) b.val else sccOdd(n - 1, PairBox { val: b.val + 1 })
+
+def bumpFwd = n -> {
+    let cur = @gAcc;
+    let _ = cur;
+    sccEven(n, PairBox { val: 0 })
+}
+
+def runTopFor: Void =
+    for x in [10, 20, 12] {
+        gAcc <- @gAcc + bumpFwd(x)
+    }
+
+def main(): Void = {
+    let _ = runTopFor;
+    printLn(intToStr(@gAcc))
+}
+EOF
+EXFOR_SW_J1="$(SIDRA_JOBS=1 "$SIDRA_BIN" run --no-cache --runtime "$SIDRA_RUNTIME" "$EXFOR_RECHECK_DIR/src/main_swapped.sdr")"
+EXFOR_SW_J4="$(SIDRA_JOBS=4 "$SIDRA_BIN" run --no-cache --runtime "$SIDRA_RUNTIME" "$EXFOR_RECHECK_DIR/src/main_swapped.sdr")"
+assert_eq "p7_7_exfor_recheck_swapped_j1" "42" "$EXFOR_SW_J1"
+assert_eq "p7_7_exfor_recheck_swapped_j4" "42" "$EXFOR_SW_J4"
