@@ -3,9 +3,15 @@
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecWithCap, vecLen, vecPush, vecGetOr}
 use std.hash.{Hash, hash}
+use std.bits.trailingZeros
 
+// Control bytes are packed 8 slots per 64-bit `Int` word (1 byte per slot):
+//   0x00 (0)       = EMPTY (never occupied; `arrayNewZeroed` initializes all slots)
+//   0x40 (64)      = DELETED (tombstone; bit 7 = 0, bit 6 = 1)
+//   0x80..0xFF     = OCCUPIED (`0x80 | h2`, 7-bit hash fingerprint; bit 7 = 1)
+// Table capacity is always a power of two >= 8, so `groups = cap >>> 3 >= 1`.
 data Table k v {
-    tCtrl: MutArray Int32,
+    tCtrl: MutArray Int,
     tKeys: MutArray k,
     tVals: MutArray v,
 }
@@ -34,38 +40,87 @@ verified def usedCount(counts: Int): Int
         ==> ((r << 32) | (counts & 4294967295)) == counts
 = counts >>> 32
 
-// Ctrl slots: 0 = never occupied, 1 = deleted, 2 and above = cached hash tag.
-verified def hashTag(h: Int): Int
-    ensures r -> 2 <= r && r <= 1073741825 && r - 2 == (h & 1073741823)
-= (h & 1073741823) + 2
+verified def ctrlEmpty(): Int = 0
+verified def ctrlDeleted(): Int = 64
+verified def ctrlLoBits(): Int = 72340172838076673
+verified def ctrlLow7(): Int = 9187201950435737471
+verified def ctrlHiBits(): Int = -9187201950435737472
 
-verified def isOccupied(tag: Int): Bool
-    requires 0 <= tag && tag <= 1073741825
-    ensures r -> if (tag == 0 || tag == 1) !r else r
-= tag >= 2
+// High 7-bit H2 fingerprint (mixes bit 57..63 for 64-bit hashes while keeping
+// bits 24..30 independent of low group bits for 31-bit standard hashes).
+verified def h2Tag(h: Int): Int
+    ensures r -> 128 <= r && r <= 255
+= (((h >>> 24) ^ (h >>> 57)) & 127) | 128
 
-verified def homeSlot(tag: Int, cap: Int): Int
-    requires 2 <= tag && tag <= 1073741825
-    requires 0 < cap && cap <= 1073741824 && (cap & (cap - 1)) == 0
-    ensures r -> 0 <= r && r < cap
-= (tag - 2) & (cap - 1)
+verified def tagBroadcast(tag: Int): Int
+    requires 128 <= tag && tag <= 255
+= tag * ctrlLoBits()
 
-verified def nextSlot(i: Int, cap: Int): Int
-    requires 0 < cap && cap <= 1073741824 && (cap & (cap - 1)) == 0
-    requires 0 <= i && i < cap
-    ensures r -> 0 <= r && r < cap
-    ensures r -> r == (if (i + 1 == cap) 0 else i + 1)
-= (i + 1) & (cap - 1)
+// Fast 3-cycle SWAR 8-lane match for occupied `tag` (`0x80..0xFF`).
+// Formally proved in `swarMatchSound`: zero false negatives and never matches
+// EMPTY (`0x00`) or DELETED (`0x40`) slots because `~x` clears bit 7 on any
+// byte whose top bit differs from `tag` (bit 7 = 1).
+verified def matchTag(w: Int, broadcast: Int): Int
+    ensures r -> (r & ctrlLow7()) == 0
+= {
+    let x = w ^ broadcast;
+    (x - ctrlLoBits()) & ~x & ctrlHiBits()
+}
+
+// Exact SWAR 8-lane match for EMPTY (`0x00`) among `{0x00, 0x40, 0x80..0xFF}`.
+verified def matchEmpty(w: Int): Int
+    ensures r -> (r & ctrlLow7()) == 0
+= ~(w | (w << 1)) & ctrlHiBits()
+
+// Exact SWAR 8-lane match for EMPTY (`0x00`) or DELETED (`0x40`).
+verified def matchEmptyOrDeleted(w: Int): Int
+    ensures r -> (r & ctrlLow7()) == 0
+= ~w & ctrlHiBits()
+
+verified def setCtrlByte(w: Int, lane: Int, b: Int): Int
+    requires 0 <= lane && lane < 8
+    requires 0 <= b && b <= 255
+    ensures r -> ((r >>> (lane << 3)) & 255) == b
+= {
+    let shift = lane << 3;
+    (w & ~(255 << shift)) | (b << shift)
+}
+
+// Formal Z3 proof over all 64-bit control words, tags in `[128..255]`, and lanes `[0..7]`:
+//  - `matchTag` has zero false negatives and never matches EMPTY or DELETED slots.
+//  - `matchEmpty` and `matchEmptyOrDeleted` are bit-exact on all valid control bytes.
+verified def swarMatchSound(w: Int, tag: Int, lane: Int): Bool
+    requires 128 <= tag && tag <= 255
+    requires 0 <= lane && lane < 8
+    ensures r -> r
+= {
+    let shift = lane << 3;
+    let b = (w >>> shift) & 255;
+    let tagHit = ((matchTag(w, tagBroadcast(tag)) >>> (shift + 7)) & 1) == 1;
+    let emptyHit = ((matchEmpty(w) >>> (shift + 7)) & 1) == 1;
+    let availHit = ((matchEmptyOrDeleted(w) >>> (shift + 7)) & 1) == 1;
+    let tagNoMiss = !(b == tag) || tagHit;
+    let tagOnlyOccupied = !tagHit || (b >= 128);
+    let validCtrl = b == 0 || b == 64 || b >= 128;
+    let emptyOk = !validCtrl || (emptyHit == (b == 0));
+    let availOk = !validCtrl || (availHit == (b == 0 || b == 64));
+    tagNoMiss && tagOnlyOccupied && emptyOk && availOk
+}
+
+verified def groupCount(cap: Int): Int
+    requires 8 <= cap && cap <= 1073741824 && (cap & (cap - 1)) == 0
+    ensures r -> 1 <= r && r <= 134217728 && (r & (r - 1)) == 0 && (r << 3) == cap
+= cap >>> 3
 
 verified def loadLimit(cap: Int): Int
-    requires 4 <= cap && cap <= 1073741824 && (cap & (cap - 1)) == 0
+    requires 8 <= cap && cap <= 1073741824 && (cap & (cap - 1)) == 0
     ensures r -> 0 < r && r < cap && r + (cap >>> 2) == cap
 = cap - (cap >>> 2)
 
 // At the used-slot limit, a table at most half full has at least a quarter
 // of its slots occupied by tombstones.
 verified def canCompact(len: Int, cap: Int): Bool
-    requires 4 <= cap && cap <= 1073741824 && (cap & (cap - 1)) == 0
+    requires 8 <= cap && cap <= 1073741824 && (cap & (cap - 1)) == 0
     requires 0 <= len && len <= cap
     ensures r -> r ==> len + 1 <= cap - (cap >>> 2)
 = len <= (cap >>> 1)
@@ -74,7 +129,7 @@ verified def initialCapacity(): Int = 8
 
 verified def capacityFor(entries: Int, minimum: Int): Int
     requires 0 < entries && entries <= 805306368
-    requires minimum == 4 || minimum == 8
+    requires minimum == 8
     ensures r -> minimum <= r && r <= 1073741824 && (r & (r - 1)) == 0
     ensures r -> entries <= r - (r >>> 2)
     ensures r -> r > minimum ==> entries > (r >>> 1) - (r >>> 3)
@@ -91,10 +146,13 @@ verified def capacityFor(entries: Int, minimum: Int): Int
     @cap
 }
 
-def newTable(capacity: Int): Table k v = Table {
-    tCtrl: arrayNewZeroed(capacity),
-    tKeys: arrayNewZeroed(capacity),
-    tVals: arrayNewZeroed(capacity),
+def newTable(capacity: Int): Table k v = {
+    let groups = if (capacity <= 0) capacity else groupCount(capacity);
+    Table {
+        tCtrl: arrayNewZeroed(groups),
+        tKeys: arrayNewZeroed(capacity),
+        tVals: arrayNewZeroed(capacity),
+    }
 }
 
 /// Create an empty map. There is no table allocation until the first insertion.
@@ -121,68 +179,186 @@ pub verified def mapLen(m: Map k v): Int = match m {
 /// Return whether the map has no live entries.
 pub verified def mapIsEmpty(m: Map k v): Bool = mapLen(m) == 0
 
-def (Hash k) => probeSlot(ctrl: MutArray Int32, keys: MutArray k, key: k, tag: Int, trackDeleted: Bool): Int = {
-    let cap = arrayLen(ctrl);
-    let home = homeSlot(tag, cap);
-    let tag32 = intToI32(tag);
-    let i = cell home;
-    let firstDeleted = cell (-1);
-    let state = cell arrayGet(ctrl, home);
-    while (@state != 0i32 && !(@state == tag32 && arrayGet(keys, @i) == key)) {
-        let slot = @i;
-        if (trackDeleted && @state == 1i32 && @firstDeleted < 0) firstDeleted <- slot else ();
-        let next = nextSlot(slot, cap);
-        i <- next;
-        state <- arrayGet(ctrl, next)
-    };
-    let slot = @i;
-    if (@state != 0i32) slot
-    else if (!trackDeleted) -1
+// Look up the live slot of `key`, or return `-1` if absent.
+// Compact leaf function (zero safepoint polls, zero bounds traps): 8-way SWAR
+// matching + triangular group probing; exits directly on key hit or EMPTY.
+def (Hash k) => lookupSlot(ctrl: MutArray Int, keys: MutArray k, key: k, h: Int): Int = {
+    let groups = arrayLen(ctrl);
+    let kcap = arrayLen(keys);
+    if (groups <= 0 || kcap <= 0) -1
     else {
-        let deleted = @firstDeleted;
-        ~(if (deleted < 0) slot else deleted)
+        let gMask = groups - 1;
+        let kMask = kcap - 1;
+        let broadcast = tagBroadcast(h2Tag(h));
+        let g0 = h & gMask;
+        let w0 = arrayGet(ctrl, g0 & gMask);
+        let curG = cell g0;
+        let curW = cell w0;
+        let hits = cell matchTag(w0, broadcast);
+        let step = cell 0;
+        let found = cell (-1);
+        while ({
+            let m = @hits;
+            if (m != 0) {
+                let s = (@curG << 3) | (trailingZeros(m) >>> 3);
+                if (arrayGet(keys, s & kMask) == key) {
+                    found <- s;
+                    false
+                } else {
+                    hits <- m & (m - 1);
+                    true
+                }
+            } else if (matchEmpty(@curW) != 0) {
+                false
+            } else {
+                let nextStep = @step + 1;
+                if (nextStep >= groups) false
+                else {
+                    step <- nextStep;
+                    let ng = (@curG + nextStep) & gMask;
+                    curG <- ng;
+                    let nw = arrayGet(ctrl, ng & gMask);
+                    curW <- nw;
+                    hits <- matchTag(nw, broadcast);
+                    true
+                }
+            }
+        }) { () };
+        @found
     }
 }
 
-def (Hash k) => lookupSlot(ctrl: MutArray Int32, keys: MutArray k, key: k, tag: Int): Int =
-    probeSlot(ctrl, keys, key, tag, false)
-
-// Return the live slot, or the complement of the first reusable slot.
-def (Hash k) => findSlot(ctrl: MutArray Int32, keys: MutArray k, key: k, tag: Int): Int =
-    probeSlot(ctrl, keys, key, tag, true)
-
-def emptySlot(ctrl: MutArray Int32, tag: Int): Int = {
-    let cap = arrayLen(ctrl);
-    let i = cell homeSlot(tag, cap);
-    while (arrayGet(ctrl, @i) != 0i32) {
-        i <- nextSlot(@i, cap)
-    };
-    @i
+// Return the live slot, or the complement of the first reusable slot (DELETED or EMPTY).
+// Compact leaf function (zero safepoint polls, zero bounds traps).
+def (Hash k) => findSlot(ctrl: MutArray Int, keys: MutArray k, key: k, h: Int): Int = {
+    let groups = arrayLen(ctrl);
+    let kcap = arrayLen(keys);
+    if (groups <= 0 || kcap <= 0) -1
+    else {
+        let gMask = groups - 1;
+        let kMask = kcap - 1;
+        let broadcast = tagBroadcast(h2Tag(h));
+        let g0 = h & gMask;
+        let w0 = arrayGet(ctrl, g0 & gMask);
+        let curG = cell g0;
+        let curW = cell w0;
+        let hits = cell matchTag(w0, broadcast);
+        let step = cell 0;
+        let firstAvail = cell (-1);
+        let result = cell (-1);
+        while ({
+            let m = @hits;
+            if (m != 0) {
+                let s = (@curG << 3) | (trailingZeros(m) >>> 3);
+                if (arrayGet(keys, s & kMask) == key) {
+                    result <- s;
+                    false
+                } else {
+                    hits <- m & (m - 1);
+                    true
+                }
+            } else {
+                let w = @curW;
+                if (@firstAvail < 0) {
+                    let avail = matchEmptyOrDeleted(w);
+                    if (avail != 0) {
+                        firstAvail <- (@curG << 3) | (trailingZeros(avail) >>> 3)
+                    } else ()
+                } else ();
+                if (matchEmpty(w) != 0) {
+                    result <- ~(@firstAvail);
+                    false
+                } else {
+                    let nextStep = @step + 1;
+                    if (nextStep >= groups) {
+                        result <- ~(@firstAvail);
+                        false
+                    } else {
+                        step <- nextStep;
+                        let ng = (@curG + nextStep) & gMask;
+                        curG <- ng;
+                        let nw = arrayGet(ctrl, ng & gMask);
+                        curW <- nw;
+                        hits <- matchTag(nw, broadcast);
+                        true
+                    }
+                }
+            }
+        }) { () };
+        @result
+    }
 }
 
-def putSlot(ctrl: MutArray Int32, keys: MutArray k, vals: MutArray v, slot: Int, tag: Int, key: k, val: v): Void = {
-    arraySet(keys, slot, key);
-    arraySet(vals, slot, val);
-    arraySet(ctrl, slot, intToI32(tag))
+def emptySlot(ctrl: MutArray Int, h: Int): Int = {
+    let groups = arrayLen(ctrl);
+    if (groups <= 0) 0
+    else {
+        let gMask = groups - 1;
+        let g0 = h & gMask;
+        let curG = cell g0;
+        let curEmpty = cell matchEmpty(arrayGet(ctrl, g0 & gMask));
+        let step = cell 0;
+        while (@curEmpty == 0 && @step + 1 < groups) {
+            let nextStep = @step + 1;
+            step <- nextStep;
+            let ng = (@curG + nextStep) & gMask;
+            curG <- ng;
+            curEmpty <- matchEmpty(arrayGet(ctrl, ng & gMask))
+        };
+        let e = @curEmpty;
+        if (e != 0) (@curG << 3) | (trailingZeros(e) >>> 3) else 0
+    }
 }
 
-def rehash(old: Table k v, capacity: Int): Table k v = match old {
+def putSlot(ctrl: MutArray Int, keys: MutArray k, vals: MutArray v, slot: Int, tag: Int, key: k, val: v): Void = {
+    let groups = arrayLen(ctrl);
+    let kcap = arrayLen(keys);
+    let vcap = arrayLen(vals);
+    if (groups > 0 && kcap > 0 && vcap > 0) {
+        let kMask = kcap - 1;
+        let vMask = vcap - 1;
+        arraySet(keys, slot & kMask, key);
+        arraySet(vals, slot & vMask, val);
+        let gi = (slot >>> 3) & (groups - 1);
+        if (gi >= 0 && gi < groups) {
+            let w = arrayGet(ctrl, gi);
+            arraySet(ctrl, gi, setCtrlByte(w, slot & 7, tag))
+        } else ()
+    } else ()
+}
+
+def (Hash k) => rehash(old: Table k v, capacity: Int): Table k v = match old {
     Table { tCtrl: oldCtrl, tKeys: oldKeys, tVals: oldVals } -> {
-        let ctrl: MutArray Int32 = arrayNewZeroed(capacity);
+        let groups = if (capacity <= 0) capacity else groupCount(capacity);
+        let ctrl: MutArray Int = arrayNewZeroed(groups);
         let keys = arrayNewZeroed(capacity);
         let vals = arrayNewZeroed(capacity);
-        let oldCapacity = arrayLen(oldCtrl);
-        let i = cell 0;
-        while (@i < oldCapacity) {
-            let index = @i;
-            let tag32 = arrayGet(oldCtrl, index);
-            if (tag32 >= 2i32) {
-                let tag = i32ToInt(tag32);
-                let slot = emptySlot(ctrl, tag);
-                putSlot(ctrl, keys, vals, slot, tag, arrayGet(oldKeys, index), arrayGet(oldVals, index))
-            } else ();
-            i <- index + 1
-        };
+        let oldGroups = arrayLen(oldCtrl);
+        let oldKCap = arrayLen(oldKeys);
+        let oldVCap = arrayLen(oldVals);
+        if (oldGroups > 0 && oldKCap > 0 && oldVCap > 0) {
+            let ogMask = oldGroups - 1;
+            let okMask = oldKCap - 1;
+            let ovMask = oldVCap - 1;
+            let gi = cell 0;
+            let occ = cell (arrayGet(oldCtrl, 0 & ogMask) & ctrlHiBits());
+            while (@occ != 0 || @gi + 1 < oldGroups) {
+                let m = @occ;
+                if (m != 0) {
+                    let oldSlot = (@gi << 3) | (trailingZeros(m) >>> 3);
+                    let k = arrayGet(oldKeys, oldSlot & okMask);
+                    let v = arrayGet(oldVals, oldSlot & ovMask);
+                    let h = hash(k);
+                    let dest = emptySlot(ctrl, h);
+                    putSlot(ctrl, keys, vals, dest, h2Tag(h), k, v);
+                    occ <- m & (m - 1)
+                } else {
+                    let ng = @gi + 1;
+                    gi <- ng;
+                    occ <- arrayGet(oldCtrl, ng & ogMask) & ctrlHiBits()
+                }
+            }
+        } else ();
         Table { tCtrl: ctrl, tKeys: keys, tVals: vals }
     },
 }
@@ -194,8 +370,8 @@ pub def (Hash k) => mapGet(m: Map k v, key: k): Option v = match m {
         else match @table {
             None -> None,
             Some(Table { tCtrl: ctrl, tKeys: keys, tVals: vals }) -> {
-                let slot = lookupSlot(ctrl, keys, key, hashTag(hash(key)));
-                if (slot < 0) None else Some(arrayGet(vals, slot))
+                let slot = lookupSlot(ctrl, keys, key, hash(key));
+                if (slot >= 0 && slot < arrayLen(vals)) Some(arrayGet(vals, slot)) else None
             },
         },
 }
@@ -205,36 +381,47 @@ pub def (Hash k) => mapContains(m: Map k v, key: k): Bool = match m {
     Map { table: table, counts: counts } ->
         liveCount(@counts) != 0 && match @table {
             None -> false,
-            Some(Table { tCtrl: ctrl, tKeys: keys }) -> lookupSlot(ctrl, keys, key, hashTag(hash(key))) >= 0,
+            Some(Table { tCtrl: ctrl, tKeys: keys }) -> lookupSlot(ctrl, keys, key, hash(key)) >= 0,
         },
 }
 
 /// Insert a key and value, replacing the value if the key is present.
 pub def (Hash k) => mapInsert(m: Map k v, key: k, val: v): Void = match m {
     Map { table: table, counts: counts } -> {
-        let tag = hashTag(hash(key));
+        let h = hash(key);
+        let tag = h2Tag(h);
         match @table {
             None -> {
                 let capacity = initialCapacity();
                 let t = newTable(capacity);
-                putSlot(t.tCtrl, t.tKeys, t.tVals, homeSlot(tag, capacity), tag, key, val);
+                putSlot(t.tCtrl, t.tKeys, t.tVals, 0, tag, key, val);
                 table <- Some(t);
                 counts <- packCounts(1, 1)
             },
             Some(t) -> match t {
                 Table { tCtrl: ctrl, tKeys: keys, tVals: vals } -> {
-                    let slot = findSlot(ctrl, keys, key, tag);
+                    let slot = findSlot(ctrl, keys, key, h);
                     if (slot >= 0) {
-                        arraySet(vals, slot, val)
+                        if (slot < arrayLen(vals)) arraySet(vals, slot, val) else ()
                     } else {
-                        let cap = arrayLen(ctrl);
+                        let target = ~slot;
+                        let cap = arrayLen(keys);
+                        let groups = arrayLen(ctrl);
+                        let vcap = arrayLen(vals);
                         let oldCounts = @counts;
                         let len = liveCount(oldCounts);
                         let used = usedCount(oldCounts);
                         let limit = loadLimit(cap);
-                        let fresh = arrayGet(ctrl, ~slot) == 0i32;
+                        let gi = if (groups > 0) (target >>> 3) & (groups - 1) else -1;
+                        let lane = target & 7;
+                        let w = if (gi >= 0 && gi < groups) arrayGet(ctrl, gi) else 0;
+                        let fresh = ((w >>> (lane << 3)) & 255) == ctrlEmpty();
                         if (!fresh || used < limit) {
-                            putSlot(ctrl, keys, vals, ~slot, tag, key, val);
+                            if (cap > 0 && vcap > 0 && gi >= 0 && gi < groups) {
+                                arraySet(keys, target & (cap - 1), key);
+                                arraySet(vals, target & (vcap - 1), val);
+                                arraySet(ctrl, gi, setCtrlByte(w, lane, tag))
+                            } else ();
                             counts <- packCounts(len + 1, if (fresh) used + 1 else used)
                         } else {
                             let capacity = if (canCompact(len, cap)) cap
@@ -242,7 +429,7 @@ pub def (Hash k) => mapInsert(m: Map k v, key: k, val: v): Void = match m {
                                 else if (len < limit) cap
                                 else -1;
                             let grown = rehash(t, capacity);
-                            let dest = emptySlot(grown.tCtrl, tag);
+                            let dest = emptySlot(grown.tCtrl, h);
                             putSlot(grown.tCtrl, grown.tKeys, grown.tVals, dest, tag, key, val);
                             table <- Some(grown);
                             counts <- packCounts(len + 1, len + 1)
@@ -263,13 +450,27 @@ pub def (Hash k) => mapRemove(m: Map k v, key: k): Bool = match m {
         else match @table {
             None -> false,
             Some(Table { tCtrl: ctrl, tKeys: keys, tVals: vals }) -> {
-                let slot = lookupSlot(ctrl, keys, key, hashTag(hash(key)));
+                let slot = lookupSlot(ctrl, keys, key, hash(key));
                 if (slot < 0) false
                 else {
-                    arraySet(ctrl, slot, 1i32);
+                    let groups = arrayLen(ctrl);
+                    let nextUsed = if (groups > 0) {
+                        let gi = (slot >>> 3) & (groups - 1);
+                        if (gi >= 0 && gi < groups) {
+                            let w = arrayGet(ctrl, gi);
+                            let lane = slot & 7;
+                            if (matchEmpty(w) != 0) {
+                                arraySet(ctrl, gi, setCtrlByte(w, lane, ctrlEmpty()));
+                                usedCount(oldCounts) - 1
+                            } else {
+                                arraySet(ctrl, gi, setCtrlByte(w, lane, ctrlDeleted()));
+                                usedCount(oldCounts)
+                            }
+                        } else usedCount(oldCounts)
+                    } else usedCount(oldCounts);
                     __arrayClearSlot(keys, slot);
                     __arrayClearSlot(vals, slot);
-                    counts <- packCounts(len - 1, usedCount(oldCounts));
+                    counts <- packCounts(len - 1, nextUsed);
                     true
                 }
             },
@@ -291,13 +492,20 @@ def mapWalk(m: Map k v, reverse: Bool, visit: (MutArray k, MutArray v, Int) -> B
     Map { table: table } -> if (mapLen(m) > 0) match @table {
         None -> (),
         Some(Table { tCtrl: ctrl, tKeys: keys, tVals: vals }) -> {
-            let capacity = arrayLen(ctrl);
-            let i = cell 0;
-            while (@i < capacity) {
-                let slot = if (reverse) capacity - 1 - @i else @i;
-                if (arrayGet(ctrl, slot) >= 2i32 && !visit(keys, vals, slot)) { break };
-                i <- @i + 1
-            }
+            let groups = arrayLen(ctrl);
+            let cap = arrayLen(keys);
+            let vcap = arrayLen(vals);
+            if (groups > 0 && cap > 0 && vcap == cap) {
+                let gMask = groups - 1;
+                let i = cell 0;
+                while (@i < cap) {
+                    let idx = @i;
+                    let slot = if (reverse) cap - 1 - idx else idx;
+                    let w = arrayGet(ctrl, (slot >>> 3) & gMask);
+                    if (((w >>> ((slot & 7) << 3)) & 128) != 0 && !visit(keys, vals, slot)) { break };
+                    i <- idx + 1
+                }
+            } else ()
         },
     } else (),
 }
@@ -325,40 +533,67 @@ pub def mapValues(m: Map k v): Vec v =
 
 /// Return a new map with the same keys and each value transformed by `f` (zero rehashing).
 pub def mapMapValues(m: Map k v, f: v -> v2 / e): Map k v2 / e = match m {
-    Map { table: table, counts: counts } ->
-        if (liveCount(@counts) == 0) mapNew()
+    Map { table: table, counts: counts } -> {
+        let snapCounts = @counts;
+        if (liveCount(snapCounts) == 0) mapNew()
         else match @table {
             None -> mapNew(),
             Some(Table { tCtrl: oldCtrl, tKeys: oldKeys, tVals: oldVals }) -> {
-                let cap = arrayLen(oldCtrl);
-                let ctrl: MutArray Int32 = arrayNewZeroed(cap);
-                let keys = arrayNewZeroed(cap);
-                let vals = arrayNewZeroed(cap);
-                let live = cell 0;
-                let used = cell 0;
-                let i = cell 0;
-                while (@i < cap) {
-                    let idx = @i;
-                    let tag32 = arrayGet(oldCtrl, idx);
-                    if (tag32 >= 2i32) {
-                        arraySet(ctrl, idx, tag32);
-                        arraySet(keys, idx, arrayGet(oldKeys, idx));
-                        arraySet(vals, idx, f(arrayGet(oldVals, idx)));
-                        live <- @live + 1;
-                        used <- @used + 1
-                    } else if (tag32 == 1i32) {
-                        arraySet(ctrl, idx, 1i32);
-                        used <- @used + 1
-                    } else ();
-                    i <- idx + 1
-                };
-                if (@live == 0) mapNew()
-                else Map {
-                    table: cell Some(Table { tCtrl: ctrl, tKeys: keys, tVals: vals }),
-                    counts: cell packCounts(@live, @used),
+                let groups = arrayLen(oldCtrl);
+                let cap = arrayLen(oldKeys);
+                let vcap = arrayLen(oldVals);
+                if (groups <= 0 || cap <= 0 || vcap != cap) mapNew()
+                else {
+                    let ctrl: MutArray Int = arrayNewZeroed(groups);
+                    let keys = arrayNewZeroed(cap);
+                    let snapVals = arrayNewZeroed(cap);
+                    let kMask = cap - 1;
+                    // Snapshot control words, keys, and values before invoking `f` so
+                    // re-entrant mutation of `m` cannot break output probe chains,
+                    // duplicate keys, or invalidate `counts`.
+                    let gi = cell 0;
+                    while (@gi < groups) {
+                        let g = @gi;
+                        let w = arrayGet(oldCtrl, g);
+                        if (w != 0) {
+                            arraySet(ctrl, g, w);
+                            let occ = cell (w & ctrlHiBits());
+                            let base = g << 3;
+                            while (@occ != 0) {
+                                let mBits = @occ;
+                                let lane = trailingZeros(mBits) >>> 3;
+                                let idx = base | lane;
+                                arraySet(keys, idx & kMask, arrayGet(oldKeys, idx & kMask));
+                                arraySet(snapVals, idx & kMask, arrayGet(oldVals, idx & kMask));
+                                occ <- mBits & (mBits - 1)
+                            }
+                        } else ();
+                        gi <- g + 1
+                    };
+                    let vals = arrayNewZeroed(cap);
+                    gi <- 0;
+                    while (@gi < groups) {
+                        let g = @gi;
+                        let w = arrayGet(ctrl, g);
+                        let occ = cell (w & ctrlHiBits());
+                        let base = g << 3;
+                        while (@occ != 0) {
+                            let mBits = @occ;
+                            let lane = trailingZeros(mBits) >>> 3;
+                            let idx = base | lane;
+                            arraySet(vals, idx & kMask, f(arrayGet(snapVals, idx & kMask)));
+                            occ <- mBits & (mBits - 1)
+                        };
+                        gi <- g + 1
+                    };
+                    Map {
+                        table: cell Some(Table { tCtrl: ctrl, tKeys: keys, tVals: vals }),
+                        counts: cell snapCounts,
+                    }
                 }
             },
-        },
+        }
+    },
 }
 
 /// Return a new map containing only entries `(k, v)` for which `pred(k, v)` returns `true`.
@@ -369,17 +604,31 @@ pub def (Hash k) => mapFilter(m: Map k v, pred: (k, v) -> Bool / e): Map k v / e
             if (liveCount(@counts) > 0) match @table {
                 None -> (),
                 Some(Table { tCtrl: ctrl, tKeys: keys, tVals: vals }) -> {
-                    let cap = arrayLen(ctrl);
-                    let i = cell 0;
-                    while (@i < cap) {
-                        let idx = @i;
-                        if (arrayGet(ctrl, idx) >= 2i32) {
-                            let k = arrayGet(keys, idx);
-                            let v = arrayGet(vals, idx);
-                            if (pred(k, v)) mapInsert(out, k, v) else ()
-                        } else ();
-                        i <- idx + 1
-                    }
+                    let groups = arrayLen(ctrl);
+                    let cap = arrayLen(keys);
+                    let vcap = arrayLen(vals);
+                    if (groups > 0 && cap > 0 && vcap == cap) {
+                        let kMask = cap - 1;
+                        let gi = cell 0;
+                        while (@gi < groups) {
+                            let g = @gi;
+                            let w = arrayGet(ctrl, g);
+                            let occ = cell (w & ctrlHiBits());
+                            let base = g << 3;
+                            while (@occ != 0) {
+                                let mBits = @occ;
+                                let lane = trailingZeros(mBits) >>> 3;
+                                let idx = base | lane;
+                                if (((arrayGet(ctrl, g) >>> (lane << 3)) & 128) != 0) {
+                                    let k = arrayGet(keys, idx & kMask);
+                                    let v = arrayGet(vals, idx & kMask);
+                                    if (pred(k, v)) mapInsert(out, k, v) else ()
+                                } else ();
+                                occ <- mBits & (mBits - 1)
+                            };
+                            gi <- g + 1
+                        }
+                    } else ()
                 },
             } else (),
     };
