@@ -552,6 +552,14 @@ pub verified def coalesceClamp(opt: Option Int, lo: Int, hi: Int): Int
     let x = opt ?? lo;
     if (x < lo) lo else if (x > hi) hi else x
 }
+
+pub verified def shadowHygiene(flag: Bool): Int
+    ensures r -> r == (if (flag) 99 else 30)
+= boundary done {
+    let x = 10;
+    let y = { let x = 20; if (flag) exit done 99; x };
+    x + y
+}
 EOF
 if [ "${SIDRA_SKIP_VERIFY:-0}" != "1" ] && command -v z3 >/dev/null 2>&1; then
     vout="$("$ABS_SIDRA_BIN" verify --no-project --no-cache "$TMP_DIR/t07_verify_tier_a.sdr")"
@@ -577,7 +585,7 @@ def main(): Void = {
     ()
 }
 EOF
-expect_check_fail "neg_escape_ret" "$TMP_DIR/neg_escape_ret.sdr" "Infinite type|cannot escape"
+expect_check_fail "neg_escape_ret" "$TMP_DIR/neg_escape_ret.sdr" "boundary label 'done' cannot escape its lexical scope"
 
 cat > "$TMP_DIR/neg_escape_cell.sdr" << 'EOF'
 def main(): Void = {
@@ -668,6 +676,19 @@ verified def f(xs: List Int): Int = boundary done {
 EOF
 expect_check_fail "neg_tier_b_verified" "$TMP_DIR/neg_tier_b_verified.sdr" "verified function cannot contain"
 
+cat > "$TMP_DIR/neg_tier_b_nested_verified.sdr" << 'EOF'
+use std.control.forEach
+verified def f(flag: Bool): Int = boundary out {
+    let u = boundary inner {
+        forEach([2], x -> if (x == 1) exit inner 40);
+        if (flag) exit out 78;
+        1
+    };
+    u + 1
+}
+EOF
+expect_check_fail "neg_tier_b_nested_verified" "$TMP_DIR/neg_tier_b_nested_verified.sdr" "verified function cannot contain"
+
 cat > "$TMP_DIR/neg_coalesce_non_opt.sdr" << 'EOF'
 def f(): Int = 42 ?? 0
 EOF
@@ -725,5 +746,218 @@ assert_eq "t09_jobs1_out" "7:119" "$out1"
 (cd "$PROJ" && SIDRA_JOBS=4 SIDRA_CACHE_DIR="$TMP_DIR/cache4" "$ABS_SIDRA_BIN" build --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/proj_j4$EXE_EXT")
 out4="$("$TMP_DIR/proj_j4$EXE_EXT")"
 assert_eq "t09_jobs4_out" "7:119" "$out4"
+
+# ============================================================================
+# 10. R2 Regressions: Hygiene/Shadowing, Void Loop Exit Side Effects, Loop Non-Tail Defer,
+#     Outer-in-Inner Tier B Nesting, and O(N) Linear Guarded Match IR
+# ============================================================================
+cat > "$TMP_DIR/t10_hygiene_and_loops.sdr" << 'EOF'
+use std.str.intToStr
+use std.control.forEach
+
+def testShadowLet(): Int = boundary done {
+    let x = 10;
+    let v = { let x = 20; if (false) exit done 99; x };
+    x + v
+}
+
+def testShadowOrder(): Int = boundary done {
+    let x = 10;
+    x + { let x = 22; if (false) exit done 8; x }
+}
+
+def testShadowPat(): Int = boundary done {
+    let x = 10;
+    let v = match Some(20) { Some(x) -> x, None -> exit done 99 };
+    x + v
+}
+
+def testShadowGuard(): Int = boundary done {
+    let x = 10;
+    match 20 {
+        x if (if (false) exit done 5 else false) -> 7,
+        _ -> x,
+    }
+}
+
+def testDeferShadow(doExit: Bool): String = {
+    let log = cell "";
+    let x = "outer";
+    let r = boundary done {
+        let v = {
+            defer { log <- @log + x };
+            let x = "inner";
+            if (doExit) exit done 5;
+            0
+        };
+        v + 1
+    };
+    intToStr(r) + "|" + @log
+}
+
+def testVoidLoopExits(): String = {
+    let log = cell "";
+    let bump = (tag: String) -> { log <- @log + tag; () };
+    boundary w1 {
+        while (true) { exit w1 (bump("W")) };
+        log <- @log + "BAD"
+    };
+    boundary f1 {
+        for _ in [1, 2] { exit f1 (bump("F")) };
+        log <- @log + "BAD"
+    };
+    boundary w2 {
+        while (true) { defer { log <- @log + "D" }; exit w2 (bump("X")) };
+        log <- @log + "BAD"
+    };
+    boundary f2 {
+        for _ in [1, 2] { defer { log <- @log + "E" }; exit f2 (bump("Y")) };
+        log <- @log + "BAD"
+    };
+    @log
+}
+
+def testLoopNonTailDefer(mode: Int): String = {
+    let log = cell "";
+    let r = boundary done {
+        let i = cell 0;
+        while (@i < 2) {
+            i <- @i + 1;
+            let x = {
+                defer { log <- @log + "A" };
+                defer { log <- @log + "B" };
+                if (mode == 1 && @i == 1) exit done 8;
+                if (mode == 2 && @i == 1) break;
+                if (mode == 3 && @i == 1) continue;
+                7
+            };
+            log <- @log + intToStr(x)
+        };
+        9
+    };
+    intToStr(r) + "|" + @log
+}
+
+def testNestedOuterInTierB(flag: Bool): String = {
+    let r1 = boundary out {
+        let u = boundary inner {
+            forEach([2], x -> if (x == 1) exit inner 40);
+            if (flag) exit out 78;
+            1
+        };
+        u + 1
+    };
+    let r2 = boundary out {
+        let u = boundary inner {
+            if (flag) exit out 77;
+            forEach([2], x -> if (x == 1) exit inner 40);
+            1
+        };
+        u + 1
+    };
+    let r3 = boundary out {
+        let m = boundary mid {
+            let u = boundary inner {
+                forEach([2], x -> if (x == 1) exit inner 40);
+                if (flag) exit out 79;
+                1
+            };
+            if (u == 99) exit mid 55;
+            u + 10
+        };
+        m + 1
+    };
+    intToStr(r1) + "," + intToStr(r2) + "," + intToStr(r3)
+}
+
+def testGuardedMatchVariants(x: Int, opt: Option Int, b: Bool): String = {
+    let g1 = boundary done {
+        match x {
+            0 if (if (b) exit done 3 else false) -> 0,
+            1 if (if (b) exit done 4 else false) -> 1,
+            2 if (if (b) exit done 5 else false) -> 2,
+            3 if (if (b) exit done 6 else false) -> 3,
+            4 if (if (b) exit done 7 else false) -> 4,
+            5 if (if (b) exit done 8 else false) -> 5,
+            6 if (if (b) exit done 9 else false) -> 6,
+            7 if (if (b) exit done 10 else false) -> 7,
+            8 if (if (b) exit done 11 else false) -> 8,
+            9 if (if (b) exit done 12 else false) -> 9,
+            _ -> 42,
+        }
+    };
+    let g2 = boundary done {
+        match opt {
+            None -> 0,
+            Some(v) if (if (b) exit done 90 else v > 5) -> v,
+            Some(v) -> v + 1,
+        }
+    };
+    let log = cell "";
+    let g3 = boundary done {
+        let i = cell 0;
+        while (@i < 3) {
+            let cur = @i;
+            i <- cur + 1;
+            match cur {
+                0 if (if (b) exit done 70 else true) -> { log <- @log + "0" },
+                1 if (if (b) exit done 71 else true) -> { log <- @log + "1"; break },
+                _ -> { log <- @log + "2" },
+            }
+        };
+        99
+    };
+    intToStr(g1) + "," + intToStr(g2) + "," + intToStr(g3) + ":" + @log
+}
+
+def main(): Void = {
+    printLn(intToStr(testShadowLet()) + "," + intToStr(testShadowOrder()) + "," + intToStr(testShadowPat()) + "," + intToStr(testShadowGuard()));
+    printLn(testDeferShadow(true) + ";" + testDeferShadow(false));
+    printLn(testVoidLoopExits());
+    printLn(testLoopNonTailDefer(0) + ";" + testLoopNonTailDefer(1) + ";" + testLoopNonTailDefer(2) + ";" + testLoopNonTailDefer(3));
+    printLn(testNestedOuterInTierB(true) + ";" + testNestedOuterInTierB(false));
+    printLn(testGuardedMatchVariants(5, Some(3), false) + ";" + testGuardedMatchVariants(5, Some(3), true) + ";" + testGuardedMatchVariants(99, None, false))
+}
+EOF
+run_all_modes "t10_r2_regressions" "$TMP_DIR/t10_hygiene_and_loops.sdr" "30,32,30,10
+5|outer;1|outer
+WFXDYE
+9|BA7BA7;8|BA;9|BA;9|BABA7
+78,77,79;2,2,12
+42,4,99:01;8,90,70:;42,0,99:01"
+
+# P1-5 Linearity check: 10-arm guarded match with exit must stay O(N) in dev LLVM IR (zero EffRes/EffSlot)
+cat > "$TMP_DIR/t10_guard10_linear.sdr" << 'EOF'
+pub def probeGuard10(x: Int, b: Bool): Int = boundary done {
+    match x {
+        0 if (if (b) exit done 3 else false) -> 0,
+        1 if (if (b) exit done 4 else false) -> 1,
+        2 if (if (b) exit done 5 else false) -> 2,
+        3 if (if (b) exit done 6 else false) -> 3,
+        4 if (if (b) exit done 7 else false) -> 4,
+        5 if (if (b) exit done 8 else false) -> 5,
+        6 if (if (b) exit done 9 else false) -> 6,
+        7 if (if (b) exit done 10 else false) -> 7,
+        8 if (if (b) exit done 11 else false) -> 8,
+        9 if (if (b) exit done 12 else false) -> 9,
+        _ -> 42,
+    }
+}
+EOF
+"$ABS_SIDRA_BIN" build -c -e --dev --no-project --no-cache "$TMP_DIR/t10_guard10_linear.sdr" -o "$TMP_DIR/t10_guard10.ll"
+"$PYTHON" - "$TMP_DIR/t10_guard10.ll" << 'PY'
+import re, sys
+ll = open(sys.argv[1]).read()
+fns = [m.group(0) for m in re.finditer(r'^define [^\n]*probeGuard10[^\n]*\{.*?^\}', ll, re.M | re.S)]
+assert len(fns) >= 1, "Could not find probeGuard10 definition in dev LLVM IR"
+lines = sum(len(fn.splitlines()) for fn in fns)
+assert lines < 1000, f"probeGuard10 dev LLVM IR blew up non-linearly: {lines} lines (expected < 1000)"
+for fn in fns:
+    assert "EffRes" not in fn, "probeGuard10 IR unexpectedly contains EffRes"
+    assert "EffSlot" not in fn, "probeGuard10 IR unexpectedly contains EffSlot"
+    assert "sdr_eff_" not in fn, "probeGuard10 IR unexpectedly calls sdr_eff_*"
+print(f"PASS [t10_guard10_linear_ir]: {lines} lines (O(N), zero EffRes/EffSlot)")
+PY
+PASS=$((PASS + 1))
 
 echo "PASS [lexical_boundary_let_else]: all $PASS checks passed!"

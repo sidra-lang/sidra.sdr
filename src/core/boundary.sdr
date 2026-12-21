@@ -11,6 +11,7 @@
 use std.control.{forEach, foldl, any}
 use std.option.{Option, Some, None, mapOption}
 use std.list.{listRev, listAppend, listMap}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapRemove}
 use std.str.intToStr
 use ast.{
     Span, emptySpan, unionSpan,
@@ -20,14 +21,14 @@ use ast.{
     OpAnd, OpOr,
     UnNot,
     VarDecl,
-    Pattern, PatVar, PatWild, PatCtor,
-    MatchArm, EffectArm,
+    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
+    MatchArm, EffectArm, EnsuresClause, FnContract,
     Form, Expr,
     ExLit, ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock, ExApply,
-    ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExDefer,
+    ExAbs, ExBin, ExUn, ExLet, ExLetElse, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExDefer,
     ExBoundary, ExExit, ExMatch, ExHandle, ExField, ExTry,
     ExContract, ExLoopContract,
-    anyChild, mapChildren
+    anyChild, mapChildren, transform
 }
 use diag.formatSpanDiag
 
@@ -212,15 +213,197 @@ def mkLoopRetTriggeredCond(sp: Span, retTy: Type, cellNm: String): Form = {
     ]))
 }
 
+def mkOptionTy(elemTy: Type): Type =
+    TyComp(TyCon("std.option.Option"), elemTy)
+
+def mkOptionSome(sp: Span, elemTy: Type, val: Form): Form = {
+    let oTy = mkOptionTy(elemTy);
+    let cTy = TyArr(TyVoid, tyEffEmpty(), [elemTy], oTy);
+    mkTForm(sp, oTy, ExApply(mkTForm(sp, cTy, ExVar("std.option.Some")), [val]))
+}
+
+def mkOptionNone(sp: Span, elemTy: Type): Form =
+    mkTForm(sp, mkOptionTy(elemTy), ExVar("std.option.None"))
+
+def wildPat(p: Pattern): Pattern =
+    transform(p, sub -> match sub { PatVar(_, _) -> PatWild, _ -> sub })
+
+def isIrrefutablePat(p: Pattern): Bool = match p {
+    PatVar(_, _) -> true,
+    PatWild -> true,
+    _ -> false,
+}
+
+def armsHaveIrrefutableUnguarded(arms: List MatchArm): Bool =
+    any(arms, (a: MatchArm) -> match a.guard { None -> isIrrefutablePat(a.pat), Some(_) -> false })
+
+def mkUnreachWrap(ctx: BndCtx, sp: Span, ty: Type, buildBody: Form -> Form): Form = {
+    let unreachName = bndFresh(ctx, "bnd_unreach");
+    let fnTy = TyArr(TyVoid, tyEffEmpty(), Nil, ty);
+    let fnVar = mkTForm(sp, fnTy, ExVar(unreachName));
+    let callUnreach = mkTForm(sp, ty, ExApply(fnVar, Nil));
+    let unreachLam = mkTForm(sp, fnTy, ExAbs(Nil, Some(ty), None, callUnreach));
+    mkTForm(sp, ty, ExLet(VarDecl { vname: unreachName, vscm: ScmMono(fnTy) }, unreachLam, buildBody(callUnreach)))
+}
+
 def mkLoopRetSetForm(sp: Span, retTy: Type, cellNm: String, val: Form): Form = {
     let elemTy = loopRetCellElemTy(retTy);
-    let stored =
-        if (isVoidTy(retTy)) mkBoolForm(sp, true)
-        else {
-            let someTy = TyArr(TyVoid, tyEffEmpty(), [retTy], elemTy);
-            mkTForm(sp, elemTy, ExApply(mkTForm(sp, someTy, ExVar("std.option.Some")), [val]))
+    if (isVoidTy(retTy)) {
+        prependVoidStmt(sp, val, mkCellSetForm(sp, elemTy, cellNm, mkBoolForm(sp, true)))
+    } else {
+        let someTy = TyArr(TyVoid, tyEffEmpty(), [retTy], elemTy);
+        let stored = mkTForm(sp, elemTy, ExApply(mkTForm(sp, someTy, ExVar("std.option.Some")), [val]));
+        mkCellSetForm(sp, elemTy, cellNm, stored)
+    }
+}
+
+// ============================================================================
+// Single-Pass Alpha-Freshening for Tier A Boundary Bodies
+// ============================================================================
+// Gives every `ExLet`, `ExMatch`, and `ExFor` binder inside a Tier A boundary
+// body a globally fresh name before continuation/defer splicing so outer
+// continuations and `defer` cleanups can never be captured by inner shadowing.
+
+def withSavedEnvBindings(env: Map String String, pairs: List (String, String), f: () -> a): a = {
+    let savedRev: Cell (List (String, Option String)) = cell Nil;
+    forEach(pairs, entry -> {
+        let (orig, fresh) = entry;
+        savedRev <- Cons((orig, mapGet(env, orig)), @savedRev);
+        mapInsert(env, orig, fresh)
+    });
+    let res = f();
+    forEach(@savedRev, entry -> {
+        let (orig, prevOpt) = entry;
+        match prevOpt {
+            Some(prev) -> mapInsert(env, orig, prev),
+            None -> { let _ = mapRemove(env, orig); () },
+        }
+    });
+    res
+}
+
+def collectPatNamesRev(p: Pattern, acc: List String): List String = match p {
+    PatVar(nm, _) -> Cons(nm, acc),
+    PatWild -> acc,
+    PatLit(_) -> acc,
+    PatTuple(ps) -> foldl(ps, acc, (a, sp) -> collectPatNamesRev(sp, a)),
+    PatCtor(_, ps) -> foldl(ps, acc, (a, sp) -> collectPatNamesRev(sp, a)),
+    PatStruct(_, fs) -> foldl(fs, acc, (a, entry) -> { let (_, sp, _, _) = entry; collectPatNamesRev(sp, a) }),
+}
+
+def freshenPat(ctx: BndCtx, p: Pattern, acc: Cell (List (String, String))): Pattern = match p {
+    PatVar(nm, sp) -> {
+        let fresh = bndFresh(ctx, "bnd_p");
+        acc <- Cons((nm, fresh), @acc);
+        PatVar(fresh, sp)
+    },
+    PatWild -> PatWild,
+    PatLit(l) -> PatLit(l),
+    PatTuple(ps) -> PatTuple(listMap(ps, sp -> freshenPat(ctx, sp, acc))),
+    PatCtor(cn, ps) -> PatCtor(cn, listMap(ps, sp -> freshenPat(ctx, sp, acc))),
+    PatStruct(sn, fs) -> PatStruct(sn, listMap(fs, entry -> {
+        let (fnm, sp, pos, _) = entry;
+        (fnm, freshenPat(ctx, sp, acc), pos, false)
+    })),
+}
+
+def freshenTierABindersRec(ctx: BndCtx, env: Map String String, f: Form): Form = match f.node {
+    ExVar(v) -> match mapGet(env, v) {
+        Some(nv) -> Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExVar(nv) },
+        None -> f,
+    },
+    ExLet(vd, rhs, b) -> {
+        let nrhs = freshenTierABindersRec(ctx, env, rhs);
+        let fresh = bndFresh(ctx, "bnd_l");
+        let nb = withSavedEnvBindings(env, [(vd.vname, fresh)], () -> freshenTierABindersRec(ctx, env, b));
+        Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExLet(VarDecl { vname: fresh, vscm: vd.vscm }, nrhs, nb) }
+    },
+    ExLetElse(pat, rhs, elseB, body) -> {
+        let nrhs = freshenTierABindersRec(ctx, env, rhs);
+        let nelse = freshenTierABindersRec(ctx, env, elseB);
+        let binds: Cell (List (String, String)) = cell Nil;
+        let npat = freshenPat(ctx, pat, binds);
+        let nb = withSavedEnvBindings(env, listRev(@binds), () -> freshenTierABindersRec(ctx, env, body));
+        Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExLetElse(npat, nrhs, nelse, nb) }
+    },
+    ExMatch(scrut, arms) -> {
+        let nsc = freshenTierABindersRec(ctx, env, scrut);
+        let narms = listMap(arms, (a: MatchArm) -> {
+            let binds: Cell (List (String, String)) = cell Nil;
+            let npat = freshenPat(ctx, a.pat, binds);
+            withSavedEnvBindings(env, listRev(@binds), () -> MatchArm {
+                pat: npat,
+                guard: mapOption(a.guard, g -> freshenTierABindersRec(ctx, env, g)),
+                body: freshenTierABindersRec(ctx, env, a.body),
+            })
+        });
+        Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExMatch(nsc, narms) }
+    },
+    ExFor(pat, iter, b, stopOpt) -> {
+        let nIter = freshenTierABindersRec(ctx, env, iter);
+        let nStop = mapOption(stopOpt, sc -> freshenTierABindersRec(ctx, env, sc));
+        let binds: Cell (List (String, String)) = cell Nil;
+        let npat = freshenPat(ctx, pat, binds);
+        let nb = match b.node {
+            ExLoopContract(invs, decs, innerB) -> {
+                let nInvs = listMap(invs, entry -> { let (sp, e) = entry; (sp, freshenTierABindersRec(ctx, env, e)) });
+                let nDecs = listMap(decs, entry -> { let (sp, e) = entry; (sp, freshenTierABindersRec(ctx, env, e)) });
+                let nInner = withSavedEnvBindings(env, listRev(@binds), () -> freshenTierABindersRec(ctx, env, innerB));
+                Form { pos: b.pos, ty: b.ty, annot: b.annot, node: ExLoopContract(nInvs, nDecs, nInner) }
+            },
+            _ -> withSavedEnvBindings(env, listRev(@binds), () -> freshenTierABindersRec(ctx, env, b)),
         };
-    mkCellSetForm(sp, elemTy, cellNm, stored)
+        Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExFor(npat, nIter, nb, nStop) }
+    },
+    ExAbs(params, retOpt, effOpt, b) -> {
+        let shadows = listMap(params, (p: VarDecl) -> (p.vname, p.vname));
+        let nb = withSavedEnvBindings(env, shadows, () -> freshenTierABindersRec(ctx, env, b));
+        Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExAbs(params, retOpt, effOpt, nb) }
+    },
+    ExHandle(scrut, valArms, effArms) -> {
+        let nsc = freshenTierABindersRec(ctx, env, scrut);
+        let nValArms = listMap(valArms, (a: MatchArm) -> {
+            let shadows = listMap(listRev(collectPatNamesRev(a.pat, Nil)), nm -> (nm, nm));
+            withSavedEnvBindings(env, shadows, () -> MatchArm {
+                pat: a.pat,
+                guard: mapOption(a.guard, g -> freshenTierABindersRec(ctx, env, g)),
+                body: freshenTierABindersRec(ctx, env, a.body),
+            })
+        });
+        let nEffArms = listMap(effArms, (ea: EffectArm) -> {
+            let argNames = foldl(ea.eaArgPats, Nil, (acc, p) -> collectPatNamesRev(p, acc));
+            let allNames = match ea.eaContVar { Some(cn) -> Cons(cn, argNames), None -> argNames };
+            let shadows = listMap(listRev(allNames), nm -> (nm, nm));
+            withSavedEnvBindings(env, shadows, () -> EffectArm {
+                eaEffName: ea.eaEffName,
+                eaOpName: ea.eaOpName,
+                eaArgPats: ea.eaArgPats,
+                eaContVar: ea.eaContVar,
+                eaIsMulti: ea.eaIsMulti,
+                eaGuard: mapOption(ea.eaGuard, g -> freshenTierABindersRec(ctx, env, g)),
+                eaBody: freshenTierABindersRec(ctx, env, ea.eaBody),
+                eaPos: ea.eaPos,
+            })
+        });
+        Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExHandle(nsc, nValArms, nEffArms) }
+    },
+    ExContract(fc, b) -> {
+        let nReq = listMap(fc.fcRequires, entry -> { let (sp, e) = entry; (sp, freshenTierABindersRec(ctx, env, e)) });
+        let nDec = listMap(fc.fcDecreases, entry -> { let (sp, e) = entry; (sp, freshenTierABindersRec(ctx, env, e)) });
+        let nEns = listMap(fc.fcEnsures, (ec: EnsuresClause) -> {
+            let shadows = match ec.ecBind { Some(nm) -> [(nm, nm)], None -> Nil };
+            let ne = withSavedEnvBindings(env, shadows, () -> freshenTierABindersRec(ctx, env, ec.ecExpr));
+            EnsuresClause { ecBind: ec.ecBind, ecBindSpan: ec.ecBindSpan, ecSpan: ec.ecSpan, ecExpr: ne }
+        });
+        let nb = freshenTierABindersRec(ctx, env, b);
+        Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExContract(FnContract { fcRequires: nReq, fcEnsures: nEns, fcDecreases: nDec }, nb) }
+    },
+    _ -> mapChildren(f, c -> freshenTierABindersRec(ctx, env, c)),
+}
+
+def freshenTierABinders(ctx: BndCtx, f: Form): Form = {
+    let env: Map String String = mapNew();
+    freshenTierABindersRec(ctx, env, f)
 }
 
 // ============================================================================
@@ -453,12 +636,15 @@ def rwTierAGuardedMatchArms(
     sp: Span,
     scrutVar: Form,
     arms: List MatchArm,
+    handledPatsRev: List Pattern,
     isTail: Bool,
     k: Form -> Form,
     mode: BndExitMode,
     defers: List (String, Form)
 ): Form = match arms {
-    Nil -> mkTForm(sp, outTy, ExMatch(scrutVar, Nil)),
+    Nil ->
+        if (isVoidTy(outTy)) mkUnitForm(sp)
+        else mkUnreachWrap(ctx, sp, outTy, callUnreach -> callUnreach),
     Cons(arm, restArms) -> match arm.guard {
         Some(g) if (formHasDirectExit(effId, g)) -> {
             let boolTy = TyCon("Bool");
@@ -470,41 +656,110 @@ def rwTierAGuardedMatchArms(
             );
             let okNm = bndFresh(ctx, "bnd_gok");
             let errNm = bndFresh(ctx, "bnd_gerr");
-            let fallbackF = rwTierAGuardedMatchArms(ctx, effId, retTy, outTy, sp, scrutVar, restArms, isTail, k, mode, defers);
+            let fallbackF = rwTierAGuardedMatchArms(ctx, effId, retTy, outTy, sp, scrutVar, restArms, handledPatsRev, isTail, k, mode, defers);
             let bodyF = rwTierA(ctx, effId, retTy, outTy, arm.body, isTail, k, mode, defers);
-            let gBranch = mkTForm(g.pos, outTy, ExMatch(liftedG, [
-                MatchArm {
-                    pat: PatCtor("std.result.Ok", [PatVar(okNm, g.pos)]),
-                    guard: None,
-                    body: mkTForm(g.pos, outTy, ExIf(mkTForm(g.pos, boolTy, ExVar(okNm)), bodyF, fallbackF)),
-                },
-                MatchArm {
-                    pat: PatCtor("std.result.Err", [PatVar(errNm, g.pos)]),
-                    guard: None,
-                    body: emitTierAExit(ctx, g.pos, retTy, outTy, mode, defers, mkTForm(g.pos, retTy, ExVar(errNm))),
-                },
-            ]));
-            mkTForm(sp, outTy, ExMatch(scrutVar, [
-                MatchArm { pat: arm.pat, guard: None, body: gBranch },
-                MatchArm { pat: PatWild, guard: None, body: fallbackF },
-            ]))
+            let irref = isIrrefutablePat(arm.pat);
+            let stepNm = bndFresh(ctx, "bnd_gm");
+            if (isVoidTy(outTy)) {
+                let exitF = prependVoidStmt(g.pos, emitTierAExit(ctx, g.pos, retTy, TyVoid, mode, defers, mkTForm(g.pos, retTy, ExVar(errNm))), mkBoolForm(g.pos, true));
+                let hitF = prependVoidStmt(arm.body.pos, bodyF, mkBoolForm(arm.body.pos, true));
+                let gBranch = mkTForm(g.pos, boolTy, ExMatch(liftedG, [
+                    MatchArm {
+                        pat: PatCtor("std.result.Ok", [PatVar(okNm, g.pos)]),
+                        guard: None,
+                        body: mkTForm(g.pos, boolTy, ExIf(mkTForm(g.pos, boolTy, ExVar(okNm)), hitF, mkBoolForm(g.pos, false))),
+                    },
+                    MatchArm {
+                        pat: PatCtor("std.result.Err", [PatVar(errNm, g.pos)]),
+                        guard: None,
+                        body: exitF,
+                    },
+                ]));
+                let stepArms =
+                    if (irref) [MatchArm { pat: arm.pat, guard: None, body: gBranch }]
+                    else [
+                        MatchArm { pat: arm.pat, guard: None, body: gBranch },
+                        MatchArm { pat: PatWild, guard: None, body: mkBoolForm(sp, false) },
+                    ];
+                let stepMatch = mkTForm(sp, boolTy, ExMatch(scrutVar, stepArms));
+                let dispatch = mkTForm(sp, outTy, ExIf(mkTForm(sp, boolTy, ExVar(stepNm)), mkUnitForm(sp), fallbackF));
+                mkTForm(sp, outTy, ExLet(VarDecl { vname: stepNm, vscm: ScmMono(boolTy) }, stepMatch, dispatch))
+            } else {
+                let optTy = mkOptionTy(outTy);
+                let noneF = mkOptionNone(sp, outTy);
+                let exitF = mkOptionSome(g.pos, outTy, emitTierAExit(ctx, g.pos, retTy, outTy, mode, defers, mkTForm(g.pos, retTy, ExVar(errNm))));
+                let hitF = mkOptionSome(arm.body.pos, outTy, bodyF);
+                let gBranch = mkTForm(g.pos, optTy, ExMatch(liftedG, [
+                    MatchArm {
+                        pat: PatCtor("std.result.Ok", [PatVar(okNm, g.pos)]),
+                        guard: None,
+                        body: mkTForm(g.pos, optTy, ExIf(mkTForm(g.pos, boolTy, ExVar(okNm)), hitF, noneF)),
+                    },
+                    MatchArm {
+                        pat: PatCtor("std.result.Err", [PatVar(errNm, g.pos)]),
+                        guard: None,
+                        body: exitF,
+                    },
+                ]));
+                let stepArms =
+                    if (irref) [MatchArm { pat: arm.pat, guard: None, body: gBranch }]
+                    else [
+                        MatchArm { pat: arm.pat, guard: None, body: gBranch },
+                        MatchArm { pat: PatWild, guard: None, body: noneF },
+                    ];
+                let stepMatch = mkTForm(sp, optTy, ExMatch(scrutVar, stepArms));
+                let resNm = bndFresh(ctx, "bnd_gr");
+                let dispatch = mkTForm(sp, outTy, ExMatch(mkTForm(sp, optTy, ExVar(stepNm)), [
+                    MatchArm { pat: PatCtor("std.option.Some", [PatVar(resNm, sp)]), guard: None, body: mkTForm(sp, outTy, ExVar(resNm)) },
+                    MatchArm { pat: PatCtor("std.option.None", Nil), guard: None, body: fallbackF },
+                ]));
+                mkTForm(sp, outTy, ExLet(VarDecl { vname: stepNm, vscm: ScmMono(optTy) }, stepMatch, dispatch))
+            }
         },
         _ -> {
             let bodyF = rwTierA(ctx, effId, retTy, outTy, arm.body, isTail, k, mode, defers);
             let restHasGuardExit = any(restArms, (ra: MatchArm) -> match ra.guard { Some(g) -> formHasDirectExit(effId, g), None -> false });
             if (restHasGuardExit) {
-                let fallbackF = rwTierAGuardedMatchArms(ctx, effId, retTy, outTy, sp, scrutVar, restArms, isTail, k, mode, defers);
-                mkTForm(sp, outTy, ExMatch(scrutVar, [
-                    MatchArm { pat: arm.pat, guard: arm.guard, body: bodyF },
-                    MatchArm { pat: PatWild, guard: None, body: fallbackF },
-                ]))
+                if (match arm.guard { None -> isIrrefutablePat(arm.pat), Some(_) -> false }) {
+                    mkTForm(sp, outTy, ExMatch(scrutVar, [MatchArm { pat: arm.pat, guard: None, body: bodyF }]))
+                } else {
+                    let nextHandled = match arm.guard {
+                        None -> Cons(wildPat(arm.pat), handledPatsRev),
+                        Some(_) -> handledPatsRev,
+                    };
+                    let fallbackF = rwTierAGuardedMatchArms(ctx, effId, retTy, outTy, sp, scrutVar, restArms, nextHandled, isTail, k, mode, defers);
+                    mkTForm(sp, outTy, ExMatch(scrutVar, [
+                        MatchArm { pat: arm.pat, guard: arm.guard, body: bodyF },
+                        MatchArm { pat: PatWild, guard: None, body: fallbackF },
+                    ]))
+                }
             } else {
-                let tailArms = listMap(restArms, (ra: MatchArm) -> MatchArm {
-                    pat: ra.pat,
-                    guard: ra.guard,
-                    body: rwTierA(ctx, effId, retTy, outTy, ra.body, isTail, k, mode, defers),
-                });
-                mkTForm(sp, outTy, ExMatch(scrutVar, Cons(MatchArm { pat: arm.pat, guard: arm.guard, body: bodyF }, tailArms)))
+                let tailArms = Cons(
+                    MatchArm { pat: arm.pat, guard: arm.guard, body: bodyF },
+                    listMap(restArms, (ra: MatchArm) -> MatchArm {
+                        pat: ra.pat,
+                        guard: ra.guard,
+                        body: rwTierA(ctx, effId, retTy, outTy, ra.body, isTail, k, mode, defers),
+                    })
+                );
+                let needHandled = match handledPatsRev {
+                    Nil -> false,
+                    _ -> !armsHaveIrrefutableUnguarded(tailArms),
+                };
+                if (!needHandled) {
+                    mkTForm(sp, outTy, ExMatch(scrutVar, tailArms))
+                } else {
+                    let hPats = listRev(handledPatsRev);
+                    if (isVoidTy(outTy)) {
+                        let extraArms = listMap(hPats, hp -> MatchArm { pat: hp, guard: None, body: mkUnitForm(sp) });
+                        mkTForm(sp, outTy, ExMatch(scrutVar, listAppend(tailArms, extraArms)))
+                    } else {
+                        mkUnreachWrap(ctx, sp, outTy, callUnreach -> {
+                            let extraArms = listMap(hPats, hp -> MatchArm { pat: hp, guard: None, body: callUnreach });
+                            mkTForm(sp, outTy, ExMatch(scrutVar, listAppend(tailArms, extraArms)))
+                        })
+                    }
+                }
             }
         },
     },
@@ -633,11 +888,11 @@ def rwTierA(
                 } else if (anyGuardExit) {
                     let sTy = schemeBody(nsc.ty);
                     if (isSimpleAtomic(nsc)) {
-                        rwTierAGuardedMatchArms(ctx, effId, retTy, outTy, f.pos, nsc, arms, isTail, k, mode, defers)
+                        rwTierAGuardedMatchArms(ctx, effId, retTy, outTy, f.pos, nsc, arms, Nil, isTail, k, mode, defers)
                     } else {
                         let sNm = bndFresh(ctx, "bnd_ms");
                         let sVar = mkTForm(nsc.pos, sTy, ExVar(sNm));
-                        let mBody = rwTierAGuardedMatchArms(ctx, effId, retTy, outTy, f.pos, sVar, arms, isTail, k, mode, defers);
+                        let mBody = rwTierAGuardedMatchArms(ctx, effId, retTy, outTy, f.pos, sVar, arms, Nil, isTail, k, mode, defers);
                         mkTForm(f.pos, outTy, ExLet(VarDecl { vname: sNm, vscm: ScmMono(sTy) }, nsc, mBody))
                     }
                 } else {
@@ -650,8 +905,7 @@ def rwTierA(
                 }
             }),
         ExDefer(cleanup, b) -> {
-            let isLoopMode = match mode { EmLoopCell(_) -> true, _ -> false };
-            if (isLoopMode || (isTail && match defers { Nil -> true, _ -> false })) {
+            if (isTail && match defers { Nil -> true, _ -> false }) {
                 let nb = rwTierA(ctx, effId, retTy, outTy, b, isTail, k, mode, defers);
                 mkTForm(f.pos, outTy, ExDefer(cleanup, nb))
             } else {
@@ -776,7 +1030,8 @@ def lowerFormBoundariesRec(ctx: BndCtx, f: Form): Form = {
                 body
             } else {
                 let retTy = schemeBody(lowered.ty);
-                rwTierA(ctx, effId, retTy, retTy, body, true, v -> v, EmDirect, Nil)
+                let freshBody = freshenTierABinders(ctx, body);
+                rwTierA(ctx, effId, retTy, retTy, freshBody, true, v -> v, EmDirect, Nil)
             },
         _ -> lowered,
     }
