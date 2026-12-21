@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -317,6 +318,62 @@ def _run_m1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
         assert "    requires x > -100\n    ensures r -> r >= 0\n" in r_fmt.stdout, f"fmt mangled contracts:\n{r_fmt.stdout}"
         r_fmt_chk = run([sidra, "fmt", "--check", str(fmt_src)])
         assert r_fmt_chk.returncode == 0, f"fmt not idempotent on contracts:\n{r_fmt.stdout}"
+
+        # Paired deep tail-recursion regression under `-O2 --contracts=check`:
+        # `hasSelfTailCall` must stop at `TmMakeCls` to match `rewriteTailSelfCalls`
+        # so local-closure tail recursion keeps LLVM `tail call` TCO (no 1-trip while wrap),
+        # while direct tail recursion without a closure rewrites cleanly to a loop.
+        deep_cls = tmp / "deep_tail_cls.sdr"
+        deep_cls.write_text(
+            "use std.str.intToStr\n\n"
+            "def down(n: Int): Int\n"
+            "    requires n >= 0\n"
+            "= {\n"
+            "    let step = (x: Int) -> x - 1;\n"
+            "    if (n == 0) 0 else down(step(n))\n"
+            "}\n\n"
+            "def main(): Void = printLn(intToStr(down(2000000)))\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        deep_cls_ll = tmp / "deep_tail_cls.ll"
+        r_dcl = run([sidra, "--no-project", "--no-cache", "-O2", "--contracts=check", "-e", "-o", str(deep_cls_ll), str(deep_cls)])
+        assert r_dcl.returncode == 0, f"deep_tail_cls IR failed:\n{r_dcl.stderr}"
+        dcl_ir = deep_cls_ll.read_text(encoding="utf-8")
+        assert "tail call" in dcl_ir, f"deep_tail_cls lost LLVM tail call TCO under --contracts=check:\n{dcl_ir}"
+        deep_cls_bin = tmp / ("deep_tail_cls" + (".exe" if os.name == "nt" else ""))
+        r_dcb = run([sidra, "--no-project", "--no-cache", "-O2", "--contracts=check", "--runtime", runtime, "-o", str(deep_cls_bin), str(deep_cls)])
+        assert r_dcb.returncode == 0, f"deep_tail_cls build failed:\n{r_dcb.stderr}"
+        r_dcr = run([str(deep_cls_bin)])
+        assert r_dcr.returncode == 0 and r_dcr.stdout.strip() == "0", (
+            f"deep_tail_cls failed (stack overflow?): rc={r_dcr.returncode} out={r_dcr.stdout!r} err={r_dcr.stderr!r}"
+        )
+
+        deep_dir = tmp / "deep_tail_direct.sdr"
+        deep_dir.write_text(
+            "use std.str.intToStr\n\n"
+            "def downDirect(n: Int): Int\n"
+            "    requires n >= 0\n"
+            "= if (n == 0) 0 else downDirect(n - 1)\n\n"
+            "def main(): Void = printLn(intToStr(downDirect(2000000)))\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        deep_dir_ll = tmp / "deep_tail_direct.ll"
+        r_ddl = run([sidra, "--no-project", "--no-cache", "-O2", "--contracts=check", "-e", "-o", str(deep_dir_ll), str(deep_dir)])
+        assert r_ddl.returncode == 0, f"deep_tail_direct IR failed:\n{r_ddl.stderr}"
+        ddl_ir = deep_dir_ll.read_text(encoding="utf-8")
+        dd_def = re.search(r"define [^\n]*@[^\n]*downDirect\([^\n]*\n(.*?)\n\}", ddl_ir, re.S)
+        assert dd_def is not None and "downDirect(" not in dd_def.group(1), (
+            f"deep_tail_direct should rewrite to a loop without self-call:\n{dd_def.group(0) if dd_def else ddl_ir}"
+        )
+        deep_dir_bin = tmp / ("deep_tail_direct" + (".exe" if os.name == "nt" else ""))
+        r_ddb = run([sidra, "--no-project", "--no-cache", "-O2", "--contracts=check", "--runtime", runtime, "-o", str(deep_dir_bin), str(deep_dir)])
+        assert r_ddb.returncode == 0, f"deep_tail_direct build failed:\n{r_ddb.stderr}"
+        r_ddr = run([str(deep_dir_bin)])
+        assert r_ddr.returncode == 0 and r_ddr.stdout.strip() == "0", (
+            f"deep_tail_direct failed: rc={r_ddr.returncode} out={r_ddr.stdout!r} err={r_ddr.stderr!r}"
+        )
 
         # sidra doc displays contracts
         r_doc = run([sidra, "doc", str(fmt_src)])

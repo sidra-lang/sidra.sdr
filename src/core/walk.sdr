@@ -1,0 +1,754 @@
+// Core IR Traversal, Constructors, Equality, Substitution, Cloning, Cost & Contract Extraction (`core.walk`)
+
+use std.control.{forEach, foldl, any, all}
+use std.option.{Option, Some, None, mapOption}
+use std.list.{listRev, listLen, listMap, listAppend}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use ast.{
+    Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
+    ScmMono, schemeBody, listContainsStr, assocLookup, forEachZip,
+    Lit, LitInt, LitInt32, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
+    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
+    OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
+    OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
+    UnOp, UnNot, UnNeg, UnBitNot,
+    VarDecl,
+    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
+    Span, anyChild, mapChildren
+}
+use core.ir.{
+    ClosureSpec, TaggedTerm, CoreArm,
+    Term, TmLit, TmVar, TmTuple, TmBlock,
+    TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmUn,
+    TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
+    FunDef, ExternDef,
+    mapTermChildrenScoped, sumChildCosts
+}
+
+// ============================================================================
+// Reverse-Order Child Traversal, Pattern/Node Counting & Common Predicates
+// ============================================================================
+
+/// Visit immediate child terms of `tm` in exact reverse evaluation order.
+pub def eachChildRev(tm: TaggedTerm, f: TaggedTerm -> Void): Void = match tm.tnode {
+    TmTuple(es) -> forEach(listRev(es), f),
+    TmBlock(es) -> forEach(listRev(es), f),
+    TmMakeCls(_, _, body) -> f(body),
+    TmApplyCls(c, args) -> { forEach(listRev(args), f); f(c) },
+    TmApplyDir(_, args) -> forEach(listRev(args), f),
+    TmBin(_, l, r) -> { f(r); f(l) },
+    TmUn(_, e) -> f(e),
+    TmGetTag(e) -> f(e),
+    TmLet(_, v, b) -> { f(b); f(v) },
+    TmIf(c, t, e) -> { f(e); f(t); f(c) },
+    TmWhile(c, b) -> { f(b); f(c) },
+    TmMatch(s, arms) -> {
+        forEach(listRev(arms), (a: CoreArm) -> { f(a.caBody); forEach(a.caGuard, f) });
+        f(s)
+    },
+    TmMakeData(_, _, fs, _, _) -> forEach(listRev(fs), f),
+    _ -> (),
+}
+
+pub def termHasWhile(tm: TaggedTerm): Bool = match tm.tnode {
+    TmWhile(_, _) -> true,
+    _ -> anyChild(tm, termHasWhile),
+}
+
+pub def leafPatOk(pat: Pattern): Bool = match pat {
+    PatWild -> true,
+    PatLit(_) -> true,
+    PatVar(_, _) -> true,
+    PatTuple(ps) -> all(ps, leafPatOk),
+    PatCtor(_, ps) -> all(ps, leafPatOk),
+    PatStruct(_, _) -> false,
+}
+
+pub def patNodeCount(pat: Pattern): Int = match pat {
+    PatTuple(ps) -> foldl(ps, 1, (acc, p) -> acc + patNodeCount(p)),
+    PatCtor(_, ps) -> foldl(ps, 1, (acc, p) -> acc + patNodeCount(p)),
+    PatStruct(_, fs) -> foldl(fs, 1, (acc, entry) -> { let (_, p, _, _) = entry; acc + patNodeCount(p) }),
+    _ -> 1,
+}
+
+pub def patNodesBounded(pat: Pattern, rem: Cell Int): Bool =
+    if (@rem <= 0) false
+    else {
+        rem <- @rem - 1;
+        match pat {
+            PatTuple(ps) -> all(ps, p -> patNodesBounded(p, rem)),
+            PatCtor(_, ps) -> all(ps, p -> patNodesBounded(p, rem)),
+            PatStruct(_, fs) -> all(fs, entry -> { let (_, p, _, _) = entry; patNodesBounded(p, rem) }),
+            _ -> true,
+        }
+    }
+
+def termNodesBoundedMode(tm: TaggedTerm, rem: Cell Int, countTerms: Bool): Bool =
+    if (countTerms && @rem <= 0) false
+    else {
+        if (countTerms) rem <- @rem - 1;
+        match tm.tnode {
+            TmMatch(s, arms) ->
+                termNodesBoundedMode(s, rem, countTerms)
+                && all(arms, (a: CoreArm) ->
+                    patNodesBounded(a.caPat, rem)
+                    && (match a.caGuard { Some(g) -> termNodesBoundedMode(g, rem, countTerms), None -> true })
+                    && termNodesBoundedMode(a.caBody, rem, countTerms)
+                ),
+            _ -> !anyChild(tm, c -> !termNodesBoundedMode(c, rem, countTerms)),
+        }
+    }
+
+pub def termAndPatNodesBounded(tm: TaggedTerm, rem: Cell Int): Bool = termNodesBoundedMode(tm, rem, true)
+pub def termAndPatNodesWithin(tm: TaggedTerm, limit: Int): Bool = termNodesBoundedMode(tm, cell limit, true)
+pub def termPatNodesWithin(tm: TaggedTerm, limit: Int): Bool = termNodesBoundedMode(tm, cell limit, false)
+
+// ============================================================================
+// Unified Core IR & Cell Constructors
+// ============================================================================
+
+pub def mkCoreTerm(sp: Span, ty: Type, nd: Term): TaggedTerm = TaggedTerm { tspan: sp, tscm: ScmMono(ty), tnode: nd }
+pub def mkCoreVar(sp: Span, ty: Type, nm: String): TaggedTerm = mkCoreTerm(sp, ty, TmVar(nm))
+pub def mkCoreBoolLit(sp: Span, b: Bool): TaggedTerm = mkCoreTerm(sp, TyCon("Bool"), TmLit(LitBool(b)))
+pub def mkCoreIntLit(sp: Span, v: Int64): TaggedTerm = mkCoreTerm(sp, TyCon("Int"), TmLit(LitInt(v)))
+pub def mkCoreBin(sp: Span, ty: Type, op: BinOp, l: TaggedTerm, r: TaggedTerm): TaggedTerm = mkCoreTerm(sp, ty, TmBin(op, l, r))
+pub def mkCoreNot(sp: Span, e: TaggedTerm): TaggedTerm = mkCoreTerm(sp, TyCon("Bool"), TmUn(UnNot, e))
+pub def mkCoreIf(sp: Span, ty: Type, c: TaggedTerm, t: TaggedTerm, e: TaggedTerm): TaggedTerm = mkCoreTerm(sp, ty, TmIf(c, t, e))
+pub def mkCoreLet(sp: Span, nm: String, ty: Type, rhs: TaggedTerm, body: TaggedTerm): TaggedTerm =
+    TaggedTerm { tspan: sp, tscm: body.tscm, tnode: TmLet(VarDecl { vname: nm, vscm: ScmMono(ty) }, rhs, body) }
+pub def mkCoreDirCall(sp: Span, nm: String, argTys: List Type, retTy: Type, args: List TaggedTerm): TaggedTerm =
+    mkCoreTerm(sp, retTy, TmApplyDir(VarDecl { vname: nm, vscm: ScmMono(TyArr(TyVoid, TyVoid, argTys, retTy)) }, args))
+
+pub def mkCoreCellNew(sp: Span, elemTy: Type, initVal: TaggedTerm, useGs: Bool): TaggedTerm =
+    mkCoreDirCall(sp, if (useGs) "$gs$cellNew" else "cellNew", [elemTy], TyComp(TyCon("Cell"), elemTy), [initVal])
+pub def mkCoreCellGetTerm(sp: Span, elemTy: Type, cellTm: TaggedTerm, useGs: Bool): TaggedTerm =
+    mkCoreDirCall(sp, if (useGs) "$gs$cellGet" else "cellGet", [TyComp(TyCon("Cell"), elemTy)], elemTy, [cellTm])
+pub def mkCoreCellGet(sp: Span, elemTy: Type, cellNm: String, useGs: Bool): TaggedTerm =
+    mkCoreCellGetTerm(sp, elemTy, mkCoreVar(sp, TyComp(TyCon("Cell"), elemTy), cellNm), useGs)
+pub def mkCoreCellSetTerm(sp: Span, elemTy: Type, cellTm: TaggedTerm, valTm: TaggedTerm, useGs: Bool): TaggedTerm =
+    mkCoreDirCall(sp, if (useGs) "$gs$cellSet" else "cellSet", [TyComp(TyCon("Cell"), elemTy), elemTy], TyVoid, [cellTm, valTm])
+pub def mkCoreCellSet(sp: Span, elemTy: Type, cellNm: String, valTm: TaggedTerm, useGs: Bool): TaggedTerm =
+    mkCoreCellSetTerm(sp, elemTy, mkCoreVar(sp, TyComp(TyCon("Cell"), elemTy), cellNm), valTm, useGs)
+
+// ============================================================================
+// Literal, Operator, Type Equality & Bounded Type Substitution
+// ============================================================================
+
+pub def litsEqual(a: Lit, b: Lit, matchFloats: Bool): Bool = match (a, b) {
+    (LitInt(x), LitInt(y)) -> x == y,
+    (LitInt32(x), LitInt32(y)) -> x == y,
+    (LitPendingInt(_, x, _), LitPendingInt(_, y, _)) -> x == y,
+    (LitChar(x), LitChar(y)) -> x == y,
+    (LitStr(x), LitStr(y)) -> x == y,
+    (LitBool(x), LitBool(y)) -> x == y,
+    (LitUnit, LitUnit) -> true,
+    (LitFloat(x), LitFloat(y)) ->
+        matchFloats && x == x && y == y && x == y && (if (x == 0.0) (1.0 / x == 1.0 / y) else true),
+    (LitFloat32(x), LitFloat32(y)) ->
+        if (!matchFloats) false
+        else {
+            let fx = f32ToFloat(x);
+            let fy = f32ToFloat(y);
+            fx == fx && fy == fy && fx == fy && (if (fx == 0.0) (1.0 / fx == 1.0 / fy) else true)
+        },
+    _ -> false,
+}
+
+def binOpTag(op: BinOp): Int = match op {
+    OpAdd -> 0, OpSub -> 1, OpMul -> 2, OpDiv -> 3, OpRem -> 4,
+    OpAnd -> 5, OpOr -> 6, OpBitAnd -> 7, OpBitOr -> 8, OpBitXor -> 9,
+    OpShl -> 10, OpShr -> 11, OpUshr -> 12,
+    OpEq -> 13, OpNe -> 14, OpLt -> 15, OpLe -> 16, OpGt -> 17, OpGe -> 18,
+}
+
+pub def binOpsEqual(a: BinOp, b: BinOp): Bool = binOpTag(a) == binOpTag(b)
+
+pub def unOpsEqual(a: UnOp, b: UnOp): Bool = match (a, b) {
+    (UnNot, UnNot) -> true,
+    (UnNeg, UnNeg) -> true,
+    (UnBitNot, UnBitNot) -> true,
+    _ -> false,
+}
+
+pub def typesEqMod(a: Type, b: Type): Bool = match (a, b) {
+    (TyVoid, TyVoid) -> true,
+    (TyVar(x), TyVar(y)) -> x == y,
+    (TyCon(x), TyCon(y)) -> x == y,
+    (TyComp(b1, a1), TyComp(b2, a2)) -> typesEqMod(b1, b2) && typesEqMod(a1, a2),
+    (TyTuple(es1), TyTuple(es2)) -> typeListsEqMod(es1, es2),
+    (TyArr(_, _, ps1, r1), TyArr(_, _, ps2, r2)) -> typeListsEqMod(ps1, ps2) && typesEqMod(r1, r2),
+    _ -> false,
+}
+
+pub def typeListsEqMod(xs: List Type, ys: List Type): Bool = match (xs, ys) {
+    (Nil, Nil) -> true,
+    (Cons(x, xr), Cons(y, yr)) -> typesEqMod(x, y) && typeListsEqMod(xr, yr),
+    _ -> false,
+}
+
+pub def typeFitsBudget(ty: Type, budget: Cell Int): Bool =
+    if (@budget <= 0) false
+    else {
+        budget <- @budget - 1;
+        match ty {
+            TyComp(b, a) -> typeFitsBudget(b, budget) && typeFitsBudget(a, budget),
+            TyTuple(es) -> all(es, e -> typeFitsBudget(e, budget)),
+            TyArr(m, _, ps, r) ->
+                typeFitsBudget(m, budget) && all(ps, p -> typeFitsBudget(p, budget)) && typeFitsBudget(r, budget),
+            _ -> true,
+        }
+    }
+
+def applyTypeListSubstBounded(ts: List Type, sub: Map String Type, budget: Cell Int): Option (List Type) = {
+    let rev = cell Nil;
+    let ok = cell true;
+    forEach(ts, t -> if (@ok) match applyTypeSubstBounded(t, sub, budget) {
+        Some(t2) -> rev <- Cons(t2, @rev),
+        None -> ok <- false,
+    });
+    if (@ok) Some(listRev(@rev)) else None
+}
+
+pub def applyTypeSubstBounded(ft: Type, sub: Map String Type, budget: Cell Int): Option Type =
+    if (@budget <= 0) None
+    else {
+        budget <- @budget - 1;
+        match ft {
+            TyVar(v) -> match mapGet(sub, v) {
+                Some(rep) -> if (typeFitsBudget(rep, budget)) Some(rep) else None,
+                None -> Some(ft),
+            },
+            TyComp(b, a) -> match applyTypeSubstBounded(b, sub, budget) {
+                Some(b2) -> mapOption(applyTypeSubstBounded(a, sub, budget), a2 -> TyComp(b2, a2)),
+                None -> None,
+            },
+            TyTuple(es) -> mapOption(applyTypeListSubstBounded(es, sub, budget), TyTuple),
+            TyArr(m, _, ps, r) -> match applyTypeSubstBounded(m, sub, budget) {
+                Some(m2) -> match applyTypeListSubstBounded(ps, sub, budget) {
+                    Some(ps2) -> mapOption(applyTypeSubstBounded(r, sub, budget), r2 -> TyArr(m2, TyVoid, ps2, r2)),
+                    None -> None,
+                },
+                None -> None,
+            },
+            _ -> Some(ft),
+        }
+    }
+
+// ============================================================================
+// Alpha-Renaming, Free-Variable Substitution & Closure Entry Cloning
+// ============================================================================
+
+pub def lookupInlineEnv(env: List (String, String), name: String): String =
+    assocLookup(env, name) ?? name
+
+pub def resolveInlineAlias(aliases: List (String, String), name: String, hops: Int): String =
+    if (hops > 24) name
+    else match assocLookup(aliases, name) {
+        Some(nxt) -> if (nxt == name) name else resolveInlineAlias(aliases, nxt, hops + 1),
+        None -> name,
+    }
+
+pub def fvsIdentityMapped(fnFvs: List VarDecl, callFvs: List String, env: List (String, String)): Bool = match (fnFvs, callFvs) {
+    (Nil, Nil) -> true,
+    (Cons(fvd, frest), Cons(cfv, crest)) ->
+        lookupInlineEnv(env, cfv) == fvd.vname && fvsIdentityMapped(frest, crest, env),
+    _ -> false,
+}
+
+pub data CoreCloneOps {
+    ccSpan: Option Span,
+    ccFreshBinder: (String) -> String,
+    ccLookupVar: (TaggedTerm, List (String, String), String) -> TaggedTerm,
+    ccRewriteApplyDir: Option ((TaggedTerm, VarDecl, List TaggedTerm, List (String, String), (TaggedTerm, List (String, String)) -> TaggedTerm) -> Option TaggedTerm),
+    ccRewriteMakeCls: Option ((VarDecl, ClosureSpec, TaggedTerm, List (String, String), (TaggedTerm, List (String, String)) -> TaggedTerm) -> Term),
+}
+
+pub def alphaRenamePattern(
+    pat: Pattern,
+    freshBinder: (String) -> String,
+    env: List (String, String)
+): (Pattern, List (String, String)) = match pat {
+    PatWild -> (PatWild, env),
+    PatLit(l) -> (PatLit(l), env),
+    PatVar(v, sp) -> {
+        let fv = freshBinder(v);
+        (PatVar(fv, sp), Cons((v, fv), env))
+    },
+    PatTuple(ps) -> {
+        let (ps2, env2) = alphaRenamePatternList(ps, freshBinder, env);
+        (PatTuple(ps2), env2)
+    },
+    PatCtor(cn, ps) -> {
+        let (ps2, env2) = alphaRenamePatternList(ps, freshBinder, env);
+        (PatCtor(cn, ps2), env2)
+    },
+    PatStruct(cn, named) -> {
+        let rev: Cell (List (String, Pattern, Span, Bool)) = cell Nil;
+        let curEnv = cell env;
+        forEach(named, entry -> {
+            let (fnm, p, sp, pun) = entry;
+            let (np, ns) = alphaRenamePattern(p, freshBinder, @curEnv);
+            rev <- Cons((fnm, np, sp, pun), @rev);
+            curEnv <- ns
+        });
+        (PatStruct(cn, listRev(@rev)), @curEnv)
+    },
+}
+
+def alphaRenamePatternList(
+    ps: List Pattern,
+    freshBinder: (String) -> String,
+    env: List (String, String)
+): (List Pattern, List (String, String)) = {
+    let rev: Cell (List Pattern) = cell Nil;
+    let curEnv = cell env;
+    forEach(ps, p -> {
+        let (p2, env1) = alphaRenamePattern(p, freshBinder, @curEnv);
+        rev <- Cons(p2, @rev);
+        curEnv <- env1
+    });
+    (listRev(@rev), @curEnv)
+}
+
+pub def coreCloneTerm(ops: CoreCloneOps, tm: TaggedTerm, env: List (String, String)): TaggedTerm = {
+    let outSpan = ops.ccSpan ?? tm.tspan;
+    match tm.tnode {
+        TmVar(v) -> (ops.ccLookupVar)(tm, env, v),
+        TmMakeCls(vd, cls, body) -> {
+            let nd = match ops.ccRewriteMakeCls {
+                Some(fn) -> fn(vd, cls, body, env, (subTm, subEnv) -> coreCloneTerm(ops, subTm, subEnv)),
+                None -> {
+                    let fv = (ops.ccFreshBinder)(vd.vname);
+                    let envBody = Cons((vd.vname, fv), env);
+                    let cls2 = ClosureSpec { clsEntry: cls.clsEntry, clsFvs: listMap(cls.clsFvs, x -> lookupInlineEnv(envBody, x)) };
+                    TmMakeCls(VarDecl { vname: fv, vscm: vd.vscm }, cls2, coreCloneTerm(ops, body, envBody))
+                },
+            };
+            TaggedTerm { tspan: outSpan, tscm: tm.tscm, tnode: nd }
+        },
+        TmApplyDir(vd, args) -> {
+            let custom = match ops.ccRewriteApplyDir {
+                Some(fn) -> fn(tm, vd, args, env, (subTm, subEnv) -> coreCloneTerm(ops, subTm, subEnv)),
+                None -> None,
+            };
+            custom ?? TaggedTerm { tspan: outSpan, tscm: tm.tscm, tnode: TmApplyDir(vd, listMap(args, a -> coreCloneTerm(ops, a, env))) }
+        },
+        TmLet(vd, e1, e2) -> {
+            let e1c = coreCloneTerm(ops, e1, env);
+            let fv = (ops.ccFreshBinder)(vd.vname);
+            TaggedTerm {
+                tspan: outSpan,
+                tscm: tm.tscm,
+                tnode: TmLet(VarDecl { vname: fv, vscm: vd.vscm }, e1c, coreCloneTerm(ops, e2, Cons((vd.vname, fv), env))),
+            }
+        },
+        TmMatch(s, arms) -> TaggedTerm {
+            tspan: outSpan,
+            tscm: tm.tscm,
+            tnode: TmMatch(coreCloneTerm(ops, s, env), listMap(arms, (a: CoreArm) -> {
+                let (pat2, envArm) = alphaRenamePattern(a.caPat, ops.ccFreshBinder, env);
+                CoreArm {
+                    caPat: pat2,
+                    caGuard: mapOption(a.caGuard, g -> coreCloneTerm(ops, g, envArm)),
+                    caBody: coreCloneTerm(ops, a.caBody, envArm),
+                }
+            })),
+        },
+        _ -> {
+            let mapped = mapChildren(tm, c -> coreCloneTerm(ops, c, env));
+            TaggedTerm { tspan: outSpan, tscm: mapped.tscm, tnode: mapped.tnode }
+        },
+    }
+}
+
+pub def renamePatVars(renames: List (String, String), p: Pattern): Pattern = match p {
+    PatVar(v, sp) -> PatVar(lookupInlineEnv(renames, v), sp),
+    PatTuple(ps) -> PatTuple(listMap(ps, cp -> renamePatVars(renames, cp))),
+    PatCtor(c, ps) -> PatCtor(c, listMap(ps, cp -> renamePatVars(renames, cp))),
+    PatStruct(c, fs) -> PatStruct(c, listMap(fs, entry -> {
+        let (fn, fp, fsp, isPun) = entry;
+        (fn, renamePatVars(renames, fp), fsp, isPun)
+    })),
+    _ -> p,
+}
+
+pub def substFreeVars(
+    tm: TaggedTerm,
+    env: List (String, String),
+    shadowed: List String,
+    shadowSelfFv: Bool
+): TaggedTerm = match env {
+    Nil -> tm,
+    _ -> match tm.tnode {
+        TmVar(v) ->
+            if (listContainsStr(shadowed, v)) tm
+            else match assocLookup(env, v) {
+                Some(target) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmVar(target) },
+                None -> tm,
+            },
+        TmMakeCls(vd, cls, body) -> {
+            let fvShadow = if (shadowSelfFv) Cons(vd.vname, shadowed) else shadowed;
+            let newFvs = listMap(cls.clsFvs, fv -> if (listContainsStr(fvShadow, fv)) fv else lookupInlineEnv(env, fv));
+            let cls2 = ClosureSpec { clsEntry: cls.clsEntry, clsFvs: newFvs };
+            TaggedTerm {
+                tspan: tm.tspan,
+                tscm: tm.tscm,
+                tnode: TmMakeCls(vd, cls2, substFreeVars(body, env, Cons(vd.vname, shadowed), shadowSelfFv)),
+            }
+        },
+        _ -> mapTermChildrenScoped(tm, shadowed, (c, sh) -> substFreeVars(c, env, sh, shadowSelfFv)),
+    },
+}
+
+def substSingleVarRec(cur: TaggedTerm, target: String, rep: TaggedTerm, shadowed: List String): TaggedTerm =
+    if (listContainsStr(shadowed, target)) cur
+    else match cur.tnode {
+        TmVar(v) -> if (v == target) rep else cur,
+        _ -> mapTermChildrenScoped(cur, shadowed, (c, sh) -> substSingleVarRec(c, target, rep, sh)),
+    }
+
+pub def substSingleVarTerm(tm: TaggedTerm, target: String, rep: TaggedTerm): TaggedTerm =
+    substSingleVarRec(tm, target, rep, Nil)
+
+pub def alphaRenameShadowedTerm(
+    tm: TaggedTerm,
+    initBound: List String,
+    allocFresh: String -> String
+): TaggedTerm = {
+    let seen: Map String Bool = mapNew();
+    forEach(initBound, nm -> mapInsert(seen, nm, true));
+    let bindOne = (nm: String) ->
+        if (!mapContains(seen, nm)) { mapInsert(seen, nm, true); nm }
+        else { let fresh = allocFresh(nm); mapInsert(seen, fresh, true); fresh };
+    coreCloneTerm(
+        CoreCloneOps {
+            ccSpan: None,
+            ccFreshBinder: bindOne,
+            ccLookupVar: (origTm: TaggedTerm, curEnv: List (String, String), v: String) -> {
+                let nnm = lookupInlineEnv(curEnv, v);
+                if (nnm == v) origTm else TaggedTerm { tspan: origTm.tspan, tscm: origTm.tscm, tnode: TmVar(nnm) }
+            },
+            ccRewriteApplyDir: None,
+            ccRewriteMakeCls: None,
+        },
+        tm,
+        Nil
+    )
+}
+
+pub data CloneClosureEnv {
+    cceLookupFn: String -> Option FunDef,
+    cceAllocFnName: String -> String,
+    cceFreshBinder: String -> String,
+    cceRegisterFn: FunDef -> Void,
+}
+
+pub def cloneClosureEntryForEnv(
+    cce: CloneClosureEnv,
+    origEntry: String,
+    origCallFvs: List String,
+    env: List (String, String),
+    sp: Span
+): Option (String, List String) =
+    match (cce.cceLookupFn)(origEntry) {
+        None -> None,
+        Some(origFd) ->
+            if (listLen(origFd.fnFvs) != listLen(origCallFvs)) None
+            else if (fvsIdentityMapped(origFd.fnFvs, origCallFvs, env))
+                Some((origEntry, listMap(origFd.fnFvs, (vd: VarDecl) -> vd.vname)))
+            else {
+                let newEntry = (cce.cceAllocFnName)(origEntry);
+                let newFnFvsRev: Cell (List VarDecl) = cell Nil;
+                let newCallFvsRev: Cell (List String) = cell Nil;
+                let seenCallerFvs: Cell (List String) = cell Nil;
+                let clsEnv: Cell (List (String, String)) = cell Nil;
+                forEachZip(origFd.fnFvs, origCallFvs, (fvd: VarDecl, callerFv: String) -> {
+                    let mappedFv = lookupInlineEnv(env, callerFv);
+                    clsEnv <- Cons((fvd.vname, mappedFv), @clsEnv);
+                    if (!listContainsStr(@seenCallerFvs, mappedFv)) {
+                        seenCallerFvs <- Cons(mappedFv, @seenCallerFvs);
+                        newCallFvsRev <- Cons(mappedFv, @newCallFvsRev);
+                        newFnFvsRev <- Cons(VarDecl { vname: mappedFv, vscm: fvd.vscm }, @newFnFvsRev)
+                    }
+                });
+                let newParamsRev: Cell (List VarDecl) = cell Nil;
+                forEach(origFd.fnParams, (pvd: VarDecl) -> {
+                    let np = (cce.cceFreshBinder)(pvd.vname);
+                    clsEnv <- Cons((pvd.vname, np), @clsEnv);
+                    newParamsRev <- Cons(VarDecl { vname: np, vscm: pvd.vscm }, @newParamsRev)
+                });
+                let newFd = FunDef {
+                    fnName: newEntry,
+                    fnSpan: sp,
+                    fnScm: origFd.fnScm,
+                    fnParams: listRev(@newParamsRev),
+                    fnFvs: listRev(@newFnFvsRev),
+                    fnBody: cloneTermWithClosures(cce, origFd.fnBody, @clsEnv, sp),
+                };
+                (cce.cceRegisterFn)(newFd);
+                Some((newEntry, listRev(@newCallFvsRev)))
+            },
+    }
+
+pub def cloneTermWithClosures(
+    cce: CloneClosureEnv,
+    tm: TaggedTerm,
+    env: List (String, String),
+    sp: Span
+): TaggedTerm =
+    coreCloneTerm(
+        CoreCloneOps {
+            ccSpan: Some(sp),
+            ccFreshBinder: cce.cceFreshBinder,
+            ccLookupVar: (origTm: TaggedTerm, curEnv: List (String, String), v: String) ->
+                TaggedTerm { tspan: sp, tscm: origTm.tscm, tnode: TmVar(lookupInlineEnv(curEnv, v)) },
+            ccRewriteApplyDir: None,
+            ccRewriteMakeCls: Some((vd: VarDecl, cls: ClosureSpec, body: TaggedTerm, curEnv: List (String, String), recurse: (TaggedTerm, List (String, String)) -> TaggedTerm) -> {
+                let fv = (cce.cceFreshBinder)(vd.vname);
+                let vd2 = VarDecl { vname: fv, vscm: vd.vscm };
+                let envBody = Cons((vd.vname, fv), curEnv);
+                match cls.clsFvs {
+                    Nil -> TmMakeCls(vd2, cls, recurse(body, envBody)),
+                    _ -> match cloneClosureEntryForEnv(cce, cls.clsEntry, cls.clsFvs, envBody, sp) {
+                        Some((newEntry, newFvs)) ->
+                            TmMakeCls(vd2, ClosureSpec { clsEntry: newEntry, clsFvs: newFvs }, recurse(body, envBody)),
+                        None -> TmMakeCls(vd, cls, recurse(body, curEnv)),
+                    },
+                }
+            }),
+        },
+        tm,
+        env
+    )
+
+pub def cloneBodyWithFreshParams(
+    fd: FunDef,
+    extraParams: List VarDecl,
+    freshBinder: String -> String
+): (List VarDecl, TaggedTerm) = {
+    let envRev: Cell (List (String, String)) = cell Nil;
+    let paramsRev: Cell (List VarDecl) = cell Nil;
+    forEach(fd.fnParams, (p: VarDecl) -> {
+        let np = freshBinder(p.vname);
+        envRev <- Cons((p.vname, np), @envRev);
+        paramsRev <- Cons(VarDecl { vname: np, vscm: p.vscm }, @paramsRev)
+    });
+    let cloned = coreCloneTerm(
+        CoreCloneOps {
+            ccSpan: None,
+            ccFreshBinder: freshBinder,
+            ccLookupVar: (origTm: TaggedTerm, curEnv: List (String, String), v: String) ->
+                TaggedTerm { tspan: origTm.tspan, tscm: origTm.tscm, tnode: TmVar(lookupInlineEnv(curEnv, v)) },
+            ccRewriteApplyDir: None,
+            ccRewriteMakeCls: None,
+        },
+        fd.fnBody,
+        listRev(@envRev)
+    );
+    (listAppend(listRev(@paramsRev), extraParams), cloned)
+}
+
+// ============================================================================
+// Unified Term Cost Estimator
+// ============================================================================
+
+pub data TermCostConfig {
+    tcTypeBlocks: Type -> Bool,
+    tcAllowWhile: Bool,
+    tcSingleArmVarZeroCost: Bool,
+    tcMaxMatchArms: Int,
+    tcApplyDirCost: (String, Map String ExternDef) -> Int,
+}
+
+pub def termCostBounded(cfg: TermCostConfig, tm: TaggedTerm, externs: Map String ExternDef): Int =
+    if ((cfg.tcTypeBlocks)(schemeBody(tm.tscm))) -1
+    else match tm.tnode {
+        TmWhile(_, _) ->
+            if (!cfg.tcAllowWhile) -1 else sumChildCosts(tm, 4, c -> termCostBounded(cfg, c, externs)),
+        TmMakeCls(vd, cls, _) ->
+            if (listContainsStr(cls.clsFvs, vd.vname) || (cfg.tcTypeBlocks)(schemeBody(vd.vscm))) -1
+            else sumChildCosts(tm, 2, c -> termCostBounded(cfg, c, externs)),
+        TmApplyCls(_, _) -> sumChildCosts(tm, 2, c -> termCostBounded(cfg, c, externs)),
+        TmApplyDir(vd, _) -> {
+            let baseCost = (cfg.tcApplyDirCost)(vd.vname, externs);
+            if (baseCost <= 0) baseCost else sumChildCosts(tm, baseCost, c -> termCostBounded(cfg, c, externs))
+        },
+        TmLet(vd, _, _) ->
+            if ((cfg.tcTypeBlocks)(schemeBody(vd.vscm))) -1
+            else sumChildCosts(tm, 1, c -> termCostBounded(cfg, c, externs)),
+        TmMatch(s, arms) -> {
+            let singleVarOpt = cfg.tcSingleArmVarZeroCost && match arms {
+                Cons(a, Nil) ->
+                    leafPatOk(a.caPat)
+                    && (match a.caGuard { None -> true, Some(_) -> false })
+                    && (match a.caBody.tnode { TmVar(_) -> true, _ -> false }),
+                _ -> false,
+            };
+            if (singleVarOpt) termCostBounded(cfg, s, externs)
+            else if (listLen(arms) > cfg.tcMaxMatchArms || !all(arms, (a: CoreArm) -> leafPatOk(a.caPat))) -1
+            else {
+                let patCost = foldl(arms, 1 + listLen(arms), (acc, a: CoreArm) -> acc + patNodeCount(a.caPat));
+                sumChildCosts(tm, patCost, c -> termCostBounded(cfg, c, externs))
+            }
+        },
+        TmMakeData(_, _, _, fTys, tArgs) ->
+            if (any(fTys, cfg.tcTypeBlocks) || any(tArgs, cfg.tcTypeBlocks)) -1
+            else sumChildCosts(tm, 1, c -> termCostBounded(cfg, c, externs)),
+        _ -> sumChildCosts(tm, 1, c -> termCostBounded(cfg, c, externs)),
+    }
+
+// ============================================================================
+// Single Source of Truth for Core Contract Spec & While Header Extraction
+// ============================================================================
+
+pub def termHasOldCall(tm: TaggedTerm): Bool = match tm.tnode {
+    TmApplyDir(vd, args) -> vd.vname == "$gs$old" || any(args, termHasOldCall),
+    _ -> anyChild(tm, termHasOldCall),
+}
+
+pub data CoreEnsClause {
+    cecBind: Option VarDecl,
+    cecSpan: Span,
+    cecExpr: TaggedTerm,
+}
+
+pub data FnContractSpec {
+    fcsHadBlock: Bool,
+    fcsReqStmts: List TaggedTerm,
+    fcsDecStmts: List TaggedTerm,
+    fcsReqs: List (Span, TaggedTerm),
+    fcsDecs: List (Span, TaggedTerm),
+    fcsCand: TaggedTerm,
+    fcsValBody: TaggedTerm,
+    fcsEnsAfter: Option (VarDecl, TaggedTerm),
+    fcsEnsClauses: List CoreEnsClause,
+    fcsEnsStrictOk: Bool,
+}
+
+def matchEnsStmt(st: TaggedTerm): Option CoreEnsClause = match st.tnode {
+    TmApplyDir(vd, Cons(ec, _)) if (vd.vname == "__sdr_ensures") ->
+        Some(CoreEnsClause { cecBind: None, cecSpan: st.tspan, cecExpr: ec }),
+    TmLet(bvd, v, innerSt) -> match (v.tnode, innerSt.tnode) {
+        (TmVar("__sdr_res"), TmApplyDir(vd, Cons(ec, _))) if (vd.vname == "__sdr_ensures") ->
+            Some(CoreEnsClause { cecBind: Some(bvd), cecSpan: st.tspan, cecExpr: ec }),
+        _ -> None,
+    },
+    _ -> None,
+}
+
+def extractCoreEnsClauses(
+    stmts: List TaggedTerm,
+    accRev: List CoreEnsClause,
+    strictOk: Bool
+): (List CoreEnsClause, Bool) = match stmts {
+    Nil -> (listRev(accRev), false),
+    Cons(st, Nil) -> match st.tnode {
+        TmVar("__sdr_res") -> (listRev(accRev), strictOk),
+        _ -> match matchEnsStmt(st) {
+            Some(cl) -> (listRev(Cons(cl, accRev)), false),
+            None -> (listRev(accRev), false),
+        },
+    },
+    Cons(st, r) -> match matchEnsStmt(st) {
+        Some(cl) -> extractCoreEnsClauses(r, Cons(cl, accRev), strictOk && !termHasOldCall(cl.cecExpr)),
+        None -> extractCoreEnsClauses(r, accRev, false),
+    },
+}
+
+pub def extractFnContractSpec(body: TaggedTerm): FnContractSpec = {
+    let reqStmtsRev: Cell (List TaggedTerm) = cell Nil;
+    let decStmtsRev: Cell (List TaggedTerm) = cell Nil;
+    let reqsRev: Cell (List (Span, TaggedTerm)) = cell Nil;
+    let decsRev: Cell (List (Span, TaggedTerm)) = cell Nil;
+    let hadBlock = cell false;
+    let cand = match body.tnode {
+        TmBlock(stmts) -> {
+            hadBlock <- true;
+            let restRev: Cell (List TaggedTerm) = cell Nil;
+            let inHdr = cell true;
+            forEach(stmts, (st: TaggedTerm) -> {
+                let isHdr = if (@inHdr) {
+                    match st.tnode {
+                        TmApplyDir(vd, args) if (vd.vname == "__sdr_requires") -> {
+                            reqStmtsRev <- Cons(st, @reqStmtsRev);
+                            match args { Cons(e, _) -> reqsRev <- Cons((st.tspan, e), @reqsRev), Nil -> () };
+                            true
+                        },
+                        TmApplyDir(vd, args) if (vd.vname == "__sdr_decreases") -> {
+                            decStmtsRev <- Cons(st, @decStmtsRev);
+                            match args { Cons(e, _) -> decsRev <- Cons((st.tspan, e), @decsRev), Nil -> () };
+                            true
+                        },
+                        _ -> { inHdr <- false; false },
+                    }
+                } else false;
+                if (!isHdr) restRev <- Cons(st, @restRev)
+            });
+            match listRev(@restRev) {
+                Cons(single, Nil) -> single,
+                rest -> TaggedTerm { tspan: body.tspan, tscm: body.tscm, tnode: TmBlock(rest) },
+            }
+        },
+        _ -> body,
+    };
+    let (valBody, ensAfter, ensClauses, ensStrictOk) = match cand.tnode {
+        TmLet(vd, valT, afterT) if (vd.vname == "__sdr_res") -> match afterT.tnode {
+            TmVar("__sdr_res") -> (valT, Some((vd, afterT)), Nil, true),
+            TmBlock(ensStmts) -> {
+                let (cs, ok) = extractCoreEnsClauses(ensStmts, Nil, true);
+                (valT, Some((vd, afterT)), cs, ok)
+            },
+            _ -> (valT, Some((vd, afterT)), Nil, false),
+        },
+        _ -> (cand, None, Nil, true),
+    };
+    FnContractSpec {
+        fcsHadBlock: @hadBlock,
+        fcsReqStmts: listRev(@reqStmtsRev),
+        fcsDecStmts: listRev(@decStmtsRev),
+        fcsReqs: listRev(@reqsRev),
+        fcsDecs: listRev(@decsRev),
+        fcsCand: cand,
+        fcsValBody: valBody,
+        fcsEnsAfter: ensAfter,
+        fcsEnsClauses: ensClauses,
+        fcsEnsStrictOk: ensStrictOk,
+    }
+}
+
+pub data WhileContractHeader {
+    wchInvs: List (Span, TaggedTerm),
+    wchDec: Option (Span, TaggedTerm),
+    wchRestBody: TaggedTerm,
+}
+
+pub def extractWhileContractHeader(body: TaggedTerm): WhileContractHeader = match body.tnode {
+    TmBlock(stmts) -> {
+        let invsRev: Cell (List (Span, TaggedTerm)) = cell Nil;
+        let decOpt: Cell (Option (Span, TaggedTerm)) = cell None;
+        let cur = cell stmts;
+        let taking = cell true;
+        while (@taking) {
+            match @cur {
+                Cons(s, r) -> match s.tnode {
+                    TmApplyDir(vd, args) if (vd.vname == "__sdr_invariant") -> {
+                        match args { Cons(ie, _) -> invsRev <- Cons((s.tspan, ie), @invsRev), Nil -> () };
+                        cur <- r
+                    },
+                    TmApplyDir(vd, args) if (vd.vname == "__sdr_decreases") -> {
+                        match args { Cons(de, _) -> decOpt <- Some((s.tspan, de)), Nil -> () };
+                        cur <- r
+                    },
+                    _ -> taking <- false,
+                },
+                Nil -> taking <- false,
+            }
+        };
+        WhileContractHeader {
+            wchInvs: listRev(@invsRev),
+            wchDec: @decOpt,
+            wchRestBody: TaggedTerm { tspan: body.tspan, tscm: body.tscm, tnode: TmBlock(@cur) },
+        }
+    },
+    _ -> WhileContractHeader { wchInvs: Nil, wchDec: None, wchRestBody: body },
+}

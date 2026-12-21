@@ -33,12 +33,14 @@ use ast.{
 use infer.{AdtInfo, VariantInfo}
 use core.{
     ClosureSpec, CoreArm, ExternDef, FunDef, GlobalValDef,
-    CoreCloneOps, TaggedTerm,
+    TaggedTerm,
     TmApplyCls, TmApplyDir, TmBin, TmBlock, TmIf,
     TmLet, TmLit, TmMakeCls, TmMakeData, TmMatch, TmTuple, TmVar, TmWhile,
-    withFunBody, allocFreshCoreBinder, coreCloneTerm, isShadowedBuiltin, isTypeConcrete,
-    lookupInlineEnv, coreBuildReservedSyms, isSimpleTerm
+    withFunBody, allocFreshCoreBinder, isShadowedBuiltin, isTypeConcrete,
+    coreBuildReservedSyms, isSimpleTerm, typeContainsBlocked
 }
+use core.walk.{binOpsEqual, cloneBodyWithFreshParams}
+use core.purity.{DivPosOnly, TotalPurityPolicy, isTermTotalPure}
 
 // ============================================================================
 // Context & Reserved Symbol Allocation
@@ -98,29 +100,8 @@ def caCloneBodyWithFreshParams(
     tag: String,
     fd: FunDef,
     extraParams: List VarDecl
-): (List VarDecl, TaggedTerm) = {
-    let envRev: Cell (List (String, String)) = cell Nil;
-    let paramsRev: Cell (List VarDecl) = cell Nil;
-    forEach(fd.fnParams, (p: VarDecl) -> {
-        let np = caFreshBinder(ctx, tag, p.vname);
-        envRev <- Cons((p.vname, np), @envRev);
-        paramsRev <- Cons(VarDecl { vname: np, vscm: p.vscm }, @paramsRev)
-    });
-    let env = listRev(@envRev);
-    let cloned = coreCloneTerm(
-        CoreCloneOps {
-            ccSpan: None,
-            ccFreshBinder: hint -> caFreshBinder(ctx, tag, hint),
-            ccLookupVar: (origTm: TaggedTerm, curEnv: List (String, String), v: String) ->
-                TaggedTerm { tspan: origTm.tspan, tscm: origTm.tscm, tnode: TmVar(lookupInlineEnv(curEnv, v)) },
-            ccRewriteApplyDir: None,
-            ccRewriteMakeCls: None,
-        },
-        fd.fnBody,
-        env
-    );
-    (listAppend(listRev(@paramsRev), extraParams), cloned)
-}
+): (List VarDecl, TaggedTerm) =
+    cloneBodyWithFreshParams(fd, extraParams, hint -> caFreshBinder(ctx, tag, hint))
 
 def caIsDivergingCall(ctx: CprAccumCtx, vdName: String): Bool =
     (vdName == "panic" || vdName == "$gs$contract_fail")
@@ -140,42 +121,6 @@ def caTermMentionsFn(tm: TaggedTerm, targetFn: String): Bool = {
 // Strict Purity & Totality Analysis (for `f(args) op rhs` in Sub-opt A)
 // ============================================================================
 
-def caIsPureTotalIntrinsic(name: String): Bool =
-    isTotalIntrinsicForBound(name) && !isCellGetBuiltin(name)
-
-def caIsSafePositiveDivisor(tm: TaggedTerm): Bool = match tm.tnode {
-    TmLit(LitInt(k)) -> k > 0,
-    TmLit(LitInt32(k)) -> k > 0,
-    _ -> false,
-}
-
-def caPatHasStrLit(pat: Pattern): Bool = match pat {
-    PatLit(LitStr(_)) -> true,
-    PatTuple(ps) -> any(ps, p -> caPatHasStrLit(p)),
-    PatCtor(_, ps) -> any(ps, p -> caPatHasStrLit(p)),
-    PatStruct(_, fs) -> any(fs, entry -> {
-        let (_, sub, _, _) = entry;
-        caPatHasStrLit(sub)
-    }),
-    _ -> false,
-}
-
-def caIsStringBinUnsafe(op: BinOp, lty: Type, strCmpPure: Bool): Bool = match lty {
-    TyCon("String") -> match op {
-        // String concatenation allocates on the heap; when `!strCmpPure` (freestanding or user `memcmp`/`sdr_str_cmp_len`),
-        // comparisons invoke user/extern comparator code with observable effects or traps.
-        OpAdd -> true,
-        OpEq -> !strCmpPure,
-        OpNe -> !strCmpPure,
-        OpLt -> !strCmpPure,
-        OpLe -> !strCmpPure,
-        OpGt -> !strCmpPure,
-        OpGe -> !strCmpPure,
-        _ -> false,
-    },
-    _ -> false,
-}
-
 def caIsTermPureTotal(
     ctx: CprAccumCtx,
     tm: TaggedTerm,
@@ -183,75 +128,28 @@ def caIsTermPureTotal(
     depth: Int,
     hitLimit: Cell Bool
 ): Bool =
-    if (depth > 16) {
-        hitLimit <- true;
-        false
-    }
-    else match tm.tnode {
-        TmMakeCls(_, _, _) -> false,
-        TmWhile(_, _) -> false,
-        TmApplyCls(_, _) -> false,
-        TmBin(op, l, r) -> {
-            let strUnsafe = caIsStringBinUnsafe(op, schemeBody(l.tscm), ctx.caStrCmpPure);
-            let divSafe = match op {
-                OpDiv -> match schemeBody(tm.tscm) {
-                    TyCon("Float") -> true,
-                    TyCon("Float32") -> true,
-                    _ -> caIsSafePositiveDivisor(r),
-                },
-                OpRem -> caIsSafePositiveDivisor(r),
-                _ -> true,
-            };
-            !strUnsafe
-            && divSafe
-            && caIsTermPureTotal(ctx, l, visiting, depth, hitLimit)
-            && caIsTermPureTotal(ctx, r, visiting, depth, hitLimit)
+    isTermTotalPure(
+        TotalPurityPolicy {
+            tpAllowMakeCls: false,
+            tpAllowMatch: true,
+            tpAllowMatchGuards: false,
+            tpRejectStringAdd: true,
+            tpStrCmpPure: ctx.caStrCmpPure,
+            tpDivPolicy: DivPosOnly,
+            tpMaxTermDepth: 16,
+            tpMaxFnDepth: 12,
+            tpRequireNoFvs: false,
+            tpCheckCycle: true,
+            tpIsTotalIntrinsic: nm -> !isShadowedBuiltin(nm, ctx.caFns, ctx.caExterns) && isTotalIntrinsicForBound(nm) && !isCellGetBuiltin(nm),
+            tpIsExtern: nm -> mapContains(ctx.caExterns, nm),
+            tpLookupFn: nm -> mapGet(ctx.caFns, nm),
         },
-        TmMatch(s, arms) -> {
-            let strPatUnsafe = !ctx.caStrCmpPure;
-            caIsTermPureTotal(ctx, s, visiting, depth, hitLimit)
-            && all(arms, (a: CoreArm) -> match a.caGuard {
-                // Guarded match arms can trap via `sdr_match_fail` or guard effects; when `!caStrCmpPure`, `PatLit(LitStr)` invokes `sdr_str_cmp_len`/`memcmp`.
-                Some(_) -> false,
-                None ->
-                    (!strPatUnsafe || !caPatHasStrLit(a.caPat))
-                    && caIsTermPureTotal(ctx, a.caBody, visiting, depth, hitLimit),
-            })
-        },
-        TmApplyDir(vd, args) ->
-            all(args, a -> caIsTermPureTotal(ctx, a, visiting, depth, hitLimit))
-            && (if (!isShadowedBuiltin(vd.vname, ctx.caFns, ctx.caExterns) && caIsPureTotalIntrinsic(vd.vname)) true
-                else if (mapContains(ctx.caExterns, vd.vname)) false
-                else caIsFnPureTotal(ctx, vd.vname, visiting, depth + 1, hitLimit)),
-        _ -> !anyChild(tm, c -> !caIsTermPureTotal(ctx, c, visiting, depth, hitLimit)),
-    }
-
-def caIsFnPureTotal(
-    ctx: CprAccumCtx,
-    fnName: String,
-    visiting: Map String Bool,
-    depth: Int,
-    hitLimit: Cell Bool
-): Bool =
-    if (depth > 12 || mapContains(visiting, fnName)) {
-        hitLimit <- true;
-        false
-    }
-    else match mapGet(ctx.caPureTotalMemo, fnName) {
-        Some(cached) -> cached,
-        None -> match mapGet(ctx.caFns, fnName) {
-            None -> false,
-            Some(fd) -> {
-                let localHit = cell false;
-                mapInsert(visiting, fnName, true);
-                let ok = caIsTermPureTotal(ctx, fd.fnBody, visiting, depth, localHit);
-                let _ = mapRemove(visiting, fnName);
-                if (@localHit) hitLimit <- true
-                else mapInsert(ctx.caPureTotalMemo, fnName, ok);
-                ok
-            },
-        },
-    }
+        tm,
+        Some(ctx.caPureTotalMemo),
+        visiting,
+        depth,
+        Some(hitLimit)
+    )
 
 // ============================================================================
 // Sub-optimization B: CPR (Constructed Product Result) Worker-Wrapper
@@ -284,30 +182,14 @@ data CprFnInfo {
     },
 }
 
-def cprTypeBlocksOpt(ty: Type): Bool = match ty {
-    TyVoid -> false,
-    TyVar(_) -> true,
-    TyFresh(_) -> true,
-    TyCon(n) ->
+def cprTypeBlocksOpt(ty: Type): Bool =
+    typeContainsBlocked(ty, false, false, n ->
         n == "ScopedPtr" || n == "Task"
         || n == "ForeignPtr" || n == "Ptr" || n == "AtomicInt" || n == "CancelHandle"
-        || n == "GCHandle" || n == "CFnPtr" || n == "CArray"
+        || n == "GCHandle" || n == "CFnPtr" || n == "CArray" || n == "Simd"
         || n == "Cell" || n == "MutArray" || n == "MVar" || n == "Chan" || n == "Actor"
-        || match parseCArrayLen(n) { Some(_) -> true, None -> false },
-    TyArr(_, _, ps, r) -> any(ps, cprTypeBlocksOpt) || cprTypeBlocksOpt(r),
-    TyTuple(es) -> any(es, cprTypeBlocksOpt),
-    TyComp(b, a) -> {
-        let blockedHead = match b {
-            TyCon(bn) ->
-                bn == "ScopedPtr" || bn == "Task"
-                || bn == "ForeignPtr" || bn == "Ptr" || bn == "CArray"
-                || bn == "Simd" || bn == "GCHandle" || bn == "CFnPtr"
-                || bn == "Cell" || bn == "MutArray" || bn == "MVar" || bn == "Chan" || bn == "Actor",
-            _ -> false,
-        };
-        blockedHead || cprTypeBlocksOpt(b) || cprTypeBlocksOpt(a)
-    },
-}
+        || match parseCArrayLen(n) { Some(_) -> true, None -> false }
+    )
 
 def cprAdtFieldHasMutContainer(
     adtReg: Map String AdtInfo,
@@ -1134,17 +1016,6 @@ def accIsSupportedType(ty: Type): Bool = match ty {
     _ -> false,
 }
 
-def accBinOpsEqual(a: BinOp, b: BinOp): Bool = match (a, b) {
-    (OpAdd, OpAdd) -> true,
-    (OpMul, OpMul) -> true,
-    (OpBitAnd, OpBitAnd) -> true,
-    (OpBitOr, OpBitOr) -> true,
-    (OpBitXor, OpBitXor) -> true,
-    (OpAnd, OpAnd) -> true,
-    (OpOr, OpOr) -> true,
-    _ -> false,
-}
-
 def accIsAssocOpForType(op: BinOp, ty: Type): Bool = match ty {
     TyCon("Bool") -> match op {
         OpAnd -> true,
@@ -1218,7 +1089,7 @@ def accRecordOp(st: AccAnalysis, op: BinOp): Bool =
     if (!accIsAssocOpForType(op, st.aaRetTy)) false
     else match @st.aaOp {
         None -> { st.aaOp <- Some(op); true },
-        Some(prev) -> accBinOpsEqual(prev, op),
+        Some(prev) -> binOpsEqual(prev, op),
     }
 
 data AccMarkedArm {

@@ -12,7 +12,6 @@
 //      `printLn`, allocations, and `Cell`/`MutArray` mutations, with exact lexical
 //      shadowing eviction and branch dominance isolation.
 
-use call_graph.foldScc
 use std.control.{forEach, foldl, any, all}
 use std.option.{Option, Some, None}
 use std.list.{listRev, listLen, listMap, listFilter, listAppend}
@@ -22,529 +21,42 @@ use std.map.{Map, mapLen, mapNew, mapWithCapacity, mapGet, mapInsert, mapContain
 use std.str.{intToStr}
 use sys.env.getEnv
 use sys.io.eprintLn
-use diag.diagGetFile
-use builtins.{isFreestandingMode, isMutableAllocCallee, isTotalPureIntrinsic, isReadOnlyPureIntrinsic}
+use builtins.{isTotalPureIntrinsic}
 use ast.{
-    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
-    ScmMono, schemeBody, typeToString, listContainsStr, addUniqueStr, isOpaqueCapName,
+    Type, TyVoid, TyCon,
+    ScmMono, schemeBody, listContainsStr, addUniqueStr,
     assocLookup, patBoundNames,
-    patHasStrLit,
     Lit, LitInt, LitInt32, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
     OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
     OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
     UnOp, UnNot, UnNeg, UnBitNot,
     VarDecl,
-    Span, Plate, anyChild, eachChild, mapChildren
+    Span, anyChild, eachChild, mapChildren
 }
-use infer.{AdtInfo, VariantInfo, applyExplicitSubst, buildPairMap, mangleType}
-use codegen.ir.{parseSimdType}
+use infer.{AdtInfo, mangleType}
 use core.{
     TaggedTerm, CoreArm,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock,
     TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmUn,
     TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
     FunDef, GlobalValDef, ExternDef,
-    withFunBody, adtHeadAndArgs, isTypeConcrete, isShadowedBuiltin,
+    withFunBody, isShadowedBuiltin,
     allocFreshCoreBinder, termMentionsFreeVar, termNodeCountBounded
 }
-
-// ============================================================================
-// Purity Lattice & Type Safety Predicates
-// ============================================================================
-
-data Purity {
-    PureTotal,
-    PureReadOnly,
-    Impure,
+use core.walk.{termHasWhile, substSingleVarTerm}
+use core.purity.{
+    Purity, PureTotal, PureReadOnly, Impure,
+    purityIsTotal, purityIsPure,
+    typeBlocksPureOpt, typeHasMutableOrUnsafe,
+    isCellNewName, isCellGetName, isCellSetName,
+    isPureStdlibFormatter, isHeapAllocBuiltinName,
+    computeAllFnPurity, classifyExprPurityWith
 }
-
-def joinPurity(a: Purity, b: Purity): Purity = match (a, b) {
-    (Impure, _) -> Impure,
-    (_, Impure) -> Impure,
-    (PureReadOnly, _) -> PureReadOnly,
-    (_, PureReadOnly) -> PureReadOnly,
-    (PureTotal, PureTotal) -> PureTotal,
-}
-
-def purityIsTotal(p: Purity): Bool = match p {
-    PureTotal -> true,
-    _ -> false,
-}
-
-def purityIsPure(p: Purity): Bool = match p {
-    Impure -> false,
-    _ -> true,
-}
-
-def typeBlocksPureOpt(ty: Type): Bool = match ty {
-    TyVar(_) -> true,
-    TyFresh(_) -> true,
-    TyArr(_, _, _, _) -> true,
-    TyVoid -> false,
-    TyCon(n) ->
-        n == "ScopedPtr" || isOpaqueCapName(n)
-        || n == "CArray" || n == "Task" || n == "Ptr" || n == "ForeignPtr"
-        || n == "AtomicInt" || n == "CancelHandle" || n == "MVar" || n == "Chan" || n == "Actor"
-        || n == "Cell" || n == "MutArray",
-    TyTuple(es) -> any(es, typeBlocksPureOpt),
-    TyComp(b, a) -> typeBlocksPureOpt(b) || typeBlocksPureOpt(a),
-}
-
-def typeIsImmutablePrim(name: String): Bool =
-    name == "Int" || name == "Int32" || name == "Int64"
-    || name == "Float" || name == "Float32"
-    || name == "Bool" || name == "Char" || name == "String"
-
-def typeHasMutableOrUnsafeRec(
-    adtReg: Map String AdtInfo,
-    cache: Map String Bool,
-    ty: Type,
-    visited: List String,
-    depth: Int
-): Bool =
-    if (depth > 16) true
-    else if (typeBlocksPureOpt(ty)) true
-    else match ty {
-        TyVoid -> false,
-        TyTuple(es) -> any(es, e -> typeHasMutableOrUnsafeRec(adtReg, cache, e, visited, depth + 1)),
-        TyCon(n) ->
-            if (typeIsImmutablePrim(n)) false
-            else match mapGet(adtReg, n) {
-                None -> true,
-                Some(ainfo) ->
-                    if (ainfo.isCStruct) true
-                    else if (listContainsStr(visited, n)) false
-                    else {
-                        let nextVis = Cons(n, visited);
-                        any(ainfo.variants, (vi: VariantInfo) ->
-                            any(vi.fieldTypes, ft -> typeHasMutableOrUnsafeRec(adtReg, cache, ft, nextVis, depth + 1))
-                        )
-                    },
-            },
-        TyComp(_, _) -> {
-            let (hOpt, targs) = adtHeadAndArgs(ty);
-            match hOpt {
-                Some("Simd") -> match parseSimdType(ty) {
-                    Some(_) -> false,
-                    None -> true,
-                },
-                Some("ImmArray") ->
-                    any(targs, ta -> typeHasMutableOrUnsafeRec(adtReg, cache, ta, visited, depth + 1)),
-                Some(adtNm) ->
-                    if (any(targs, ta -> typeHasMutableOrUnsafeRec(adtReg, cache, ta, visited, depth + 1))) true
-                    else match mapGet(adtReg, adtNm) {
-                        None -> true,
-                        Some(ainfo) ->
-                            if (ainfo.isCStruct) true
-                            else if (listContainsStr(visited, adtNm)) false
-                            else {
-                                let sub = buildPairMap(ainfo.typeParams, targs);
-                                let nextVis = Cons(adtNm, visited);
-                                any(ainfo.variants, (vi: VariantInfo) ->
-                                    any(vi.fieldTypes, ft ->
-                                        typeHasMutableOrUnsafeRec(adtReg, cache, applyExplicitSubst(ft, sub), nextVis, depth + 1)
-                                    )
-                                )
-                            },
-                    },
-                None -> true,
-            }
-        },
-        _ -> true,
-    }
-
-def typeHasMutableOrUnsafe(adtReg: Map String AdtInfo, cache: Map String Bool, ty: Type): Bool = {
-    let key = typeToString(ty);
-    match mapGet(cache, key) {
-        Some(b) -> b,
-        None -> {
-            let res = typeHasMutableOrUnsafeRec(adtReg, cache, ty, Nil, 0);
-            mapInsert(cache, key, res);
-            res
-        },
-    }
-}
-
-def varDeclBlocksPureOpt(vd: VarDecl): Bool =
-    typeBlocksPureOpt(schemeBody(vd.vscm))
 
 def isKnownVoidType(ty: Type): Bool = match ty {
     TyVoid -> true,
     _ -> false,
-}
-
-// ============================================================================
-// Builtin / Intrinsic Classification
-// ============================================================================
-
-def isCellNewName(nm: String, fns: Map String FunDef, externs: Map String ExternDef): Bool =
-    nm == "$gs$cellNew" || (!isShadowedBuiltin(nm, fns, externs) && nm == "cellNew")
-
-def isCellGetName(nm: String, fns: Map String FunDef, externs: Map String ExternDef): Bool =
-    nm == "$gs$cellGet" || (!isShadowedBuiltin(nm, fns, externs) && nm == "cellGet")
-
-def isCellSetName(nm: String, fns: Map String FunDef, externs: Map String ExternDef): Bool =
-    nm == "$gs$cellSet" || (!isShadowedBuiltin(nm, fns, externs) && nm == "cellSet")
-
-def isKnownPositiveIntConst(tm: TaggedTerm): Bool = match tm.tnode {
-    TmLit(LitInt(n)) -> n > 0,
-    TmLit(LitInt32(n)) -> n > 0,
-    TmLit(LitPendingInt(_, n, _)) -> n > 0,
-    _ -> false,
-}
-
-def isPureStdlibFormatter(name: String, fd: FunDef): Bool =
-    (name == "std.str.intToStr" || name == "std.str.i32ToStr" || name == "std.str.i64ToStr"
-        || name == "std.str.boolToStr")
-    && match diagGetFile(fd.fnSpan.fileId) {
-        Some(sf) -> sf.sfIsBuiltinStdlib,
-        None -> false,
-    }
-
-def classifyDirectCalleeIntrinsic(
-    nm: String,
-    args: List TaggedTerm,
-    fns: Map String FunDef,
-    externs: Map String ExternDef
-): Option Purity =
-    if (mapContains(externs, nm)) Some(Impure)
-    else match mapGet(fns, nm) {
-        Some(fd) -> if (isPureStdlibFormatter(nm, fd)) Some(PureReadOnly) else None,
-        None ->
-            if (isFreestandingMode() && (nm == "__rtUDiv" || nm == "__rtURem")) {
-                let safeConst = match args {
-                    Cons(_, Cons(r, Nil)) -> isKnownPositiveIntConst(r),
-                    _ -> false,
-                };
-                Some(if (safeConst) PureTotal else PureReadOnly)
-            } else if (isTotalPureIntrinsic(nm)) Some(PureTotal)
-            else if (isReadOnlyPureIntrinsic(nm)) Some(PureReadOnly)
-            else Some(Impure),
-    }
-
-// ============================================================================
-// Interprocedural Function Purity Analysis (Tarjan SCC, Cycle-Safe)
-// ============================================================================
-
-def isHeapAllocBuiltinName(nm: String, fns: Map String FunDef, externs: Map String ExternDef): Bool =
-    isCellNewName(nm, fns, externs)
-    || (!isShadowedBuiltin(nm, fns, externs) && (
-        nm == "strConcat" || nm == "strSlice" || nm == "__floatToStr" || isMutableAllocCallee(nm)
-    ))
-
-def termLocallyAllocates(tm: TaggedTerm, fns: Map String FunDef, externs: Map String ExternDef): Bool = match tm.tnode {
-    TmMakeData(_, _, Cons(_, _), _, _) -> true,
-    TmTuple(Cons(_, _)) -> true,
-    TmMakeCls(_, _, _) -> true,
-    TmBin(OpAdd, l, r) ->
-        (match schemeBody(tm.tscm) { TyCon("String") -> true, _ -> false })
-        || termLocallyAllocates(l, fns, externs)
-        || termLocallyAllocates(r, fns, externs),
-    TmApplyDir(vd, args) ->
-        isHeapAllocBuiltinName(vd.vname, fns, externs)
-        || match mapGet(fns, vd.vname) {
-            Some(fd) -> isPureStdlibFormatter(vd.vname, fd),
-            None -> false,
-        }
-        || any(args, a -> termLocallyAllocates(a, fns, externs)),
-    _ -> anyChild(tm, c -> termLocallyAllocates(c, fns, externs)),
-}
-
-def isStringCmpOp(op: BinOp): Bool = match op {
-    OpEq -> true, OpNe -> true, OpLt -> true, OpLe -> true, OpGt -> true, OpGe -> true,
-    _ -> false,
-}
-
-def binOpPurity(op: BinOp, resTy: Type, lTy: Type, rTm: TaggedTerm, baseP: Purity, strCmpPure: Bool): Purity =
-    if (!purityIsPure(baseP)) Impure
-    else match op {
-        OpDiv -> if (isKnownPositiveIntConst(rTm)) baseP else joinPurity(PureReadOnly, baseP),
-        OpRem -> if (isKnownPositiveIntConst(rTm)) baseP else joinPurity(PureReadOnly, baseP),
-        OpAdd -> match resTy {
-            TyCon("String") -> joinPurity(PureReadOnly, baseP),
-            _ -> baseP,
-        },
-        _ -> match lTy {
-            TyCon("String") if (isStringCmpOp(op) && !strCmpPure) -> Impure,
-            _ -> baseP,
-        },
-    }
-
-def analyzeFnLocalBody(
-    tm: TaggedTerm,
-    localCells: List String,
-    allowMutRef: Bool,
-    fns: Map String FunDef,
-    externs: Map String ExternDef,
-    adtReg: Map String AdtInfo,
-    tyCache: Map String Bool,
-    strCmpPure: Bool,
-    calleesOut: Cell (List String)
-): Purity =
-    if (!isTypeConcrete(schemeBody(tm.tscm))) Impure
-    else match tm.tnode {
-        TmLit(_) -> PureTotal,
-        TmVar(v) ->
-            if (listContainsStr(localCells, v)) Impure
-            else if (!allowMutRef && typeBlocksPureOpt(schemeBody(tm.tscm))) Impure
-            else PureTotal,
-        TmGlobalVar(_) -> Impure,
-        TmMakeCls(_, _, _) -> Impure,
-        TmApplyCls(_, _) -> Impure,
-        TmWhile(c, b) -> {
-            let pc = analyzeFnLocalBody(c, localCells, false, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
-            let pb = analyzeFnLocalBody(b, localCells, false, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
-            joinPurity(PureReadOnly, joinPurity(pc, pb))
-        },
-        TmUn(_, e) ->
-            if (!allowMutRef && typeHasMutableOrUnsafe(adtReg, tyCache, schemeBody(tm.tscm))) Impure
-            else analyzeFnLocalBody(e, localCells, false, fns, externs, adtReg, tyCache, strCmpPure, calleesOut),
-        TmGetTag(e) ->
-            analyzeFnLocalBody(e, localCells, false, fns, externs, adtReg, tyCache, strCmpPure, calleesOut),
-        TmBin(op, l, r) -> {
-            let pl = analyzeFnLocalBody(l, localCells, false, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
-            let pr = analyzeFnLocalBody(r, localCells, false, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
-            binOpPurity(op, schemeBody(tm.tscm), schemeBody(l.tscm), r, joinPurity(pl, pr), strCmpPure)
-        },
-        TmTuple(es) ->
-            if (!allowMutRef && typeHasMutableOrUnsafe(adtReg, tyCache, schemeBody(tm.tscm))) Impure
-            else foldl(es, PureTotal, (acc, e) ->
-                joinPurity(acc, analyzeFnLocalBody(e, localCells, allowMutRef, fns, externs, adtReg, tyCache, strCmpPure, calleesOut))
-            ),
-        TmMakeData(_, _, fs, _, _) ->
-            if (!allowMutRef && typeHasMutableOrUnsafe(adtReg, tyCache, schemeBody(tm.tscm))) Impure
-            else foldl(fs, PureTotal, (acc, f) ->
-                joinPurity(acc, analyzeFnLocalBody(f, localCells, allowMutRef, fns, externs, adtReg, tyCache, strCmpPure, calleesOut))
-            ),
-        TmBlock(es) ->
-            foldl(es, PureTotal, (acc, e) ->
-                joinPurity(acc, analyzeFnLocalBody(e, localCells, allowMutRef, fns, externs, adtReg, tyCache, strCmpPure, calleesOut))
-            ),
-        TmIf(c, t, e) -> {
-            let pc = analyzeFnLocalBody(c, localCells, false, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
-            let pt = analyzeFnLocalBody(t, localCells, allowMutRef, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
-            let pe = analyzeFnLocalBody(e, localCells, allowMutRef, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
-            joinPurity(pc, joinPurity(pt, pe))
-        },
-        TmLet(vd, val, body) ->
-            if (listContainsStr(localCells, vd.vname)) Impure
-            else match val.tnode {
-                TmApplyDir(cvd, Cons(initTm, Nil)) if (isCellNewName(cvd.vname, fns, externs)) ->
-                    if (typeHasMutableOrUnsafe(adtReg, tyCache, schemeBody(initTm.tscm))) Impure
-                    else {
-                        let pInit = analyzeFnLocalBody(initTm, localCells, false, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
-                        if (!purityIsPure(pInit)) Impure
-                        else {
-                            let pBody = analyzeFnLocalBody(body, Cons(vd.vname, localCells), allowMutRef, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
-                            joinPurity(PureReadOnly, pBody)
-                        }
-                    },
-                _ ->
-                    if (varDeclBlocksPureOpt(vd)) Impure
-                    else {
-                        let pVal = analyzeFnLocalBody(val, localCells, allowMutRef, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
-                        let pBody = analyzeFnLocalBody(body, localCells, allowMutRef, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
-                        joinPurity(pVal, pBody)
-                    },
-            },
-        TmMatch(s, arms) ->
-            if (!strCmpPure && any(arms, (arm: CoreArm) -> patHasStrLit(arm.caPat))) Impure
-            else {
-                let ps = analyzeFnLocalBody(s, localCells, allowMutRef, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
-                foldl(arms, ps, (acc, arm: CoreArm) -> {
-                    let pvs = patBoundNames(arm.caPat, Nil);
-                    if (any(pvs, pv -> listContainsStr(localCells, pv))) Impure
-                    else {
-                        let pg = match arm.caGuard {
-                            Some(g) -> analyzeFnLocalBody(g, localCells, false, fns, externs, adtReg, tyCache, strCmpPure, calleesOut),
-                            None -> PureTotal,
-                        };
-                        let pb = analyzeFnLocalBody(arm.caBody, localCells, allowMutRef, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
-                        joinPurity(acc, joinPurity(pg, pb))
-                    }
-                })
-            },
-        TmApplyDir(vd, args) ->
-            if (isCellGetName(vd.vname, fns, externs)) {
-                match args {
-                    Cons(a0, Nil) -> match a0.tnode {
-                        TmVar(cNm) if (listContainsStr(localCells, cNm)) -> PureReadOnly,
-                        _ -> Impure,
-                    },
-                    _ -> Impure,
-                }
-            } else if (isCellSetName(vd.vname, fns, externs)) {
-                match args {
-                    Cons(a0, Cons(valTm, Nil)) -> match a0.tnode {
-                        TmVar(cNm) if (listContainsStr(localCells, cNm)) -> {
-                            let pv = analyzeFnLocalBody(valTm, localCells, false, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
-                            joinPurity(PureReadOnly, pv)
-                        },
-                        _ -> Impure,
-                    },
-                    _ -> Impure,
-                }
-            } else if (isCellNewName(vd.vname, fns, externs)) {
-                Impure
-            } else if (!allowMutRef && typeHasMutableOrUnsafe(adtReg, tyCache, schemeBody(tm.tscm))) {
-                Impure
-            } else {
-                let argMutRef = vd.vname == "arrayLen" && !isShadowedBuiltin(vd.vname, fns, externs);
-                let pArgs = foldl(args, PureTotal, (acc, a) ->
-                    joinPurity(acc, analyzeFnLocalBody(a, localCells, argMutRef, fns, externs, adtReg, tyCache, strCmpPure, calleesOut))
-                );
-                if (!purityIsPure(pArgs)) Impure
-                else match classifyDirectCalleeIntrinsic(vd.vname, args, fns, externs) {
-                    Some(ip) -> joinPurity(ip, pArgs),
-                    None -> {
-                        calleesOut <- addUniqueStr(@calleesOut, vd.vname);
-                        pArgs
-                    },
-                }
-            },
-    }
-
-def computeFnLocalPurity(
-    fd: FunDef,
-    fns: Map String FunDef,
-    externs: Map String ExternDef,
-    adtReg: Map String AdtInfo,
-    tyCache: Map String Bool,
-    strCmpPure: Bool
-): (Purity, List String) = {
-    let fnTy = schemeBody(fd.fnScm);
-    let sigOk = match fd.fnFvs {
-        Nil -> isTypeConcrete(fnTy) && match fnTy {
-            TyArr(_, _, _, retTy) ->
-                !typeHasMutableOrUnsafe(adtReg, tyCache, retTy)
-                && !any(fd.fnParams, p ->
-                    match schemeBody(p.vscm) {
-                        TyComp(TyCon("MutArray"), _) -> false,
-                        pt -> typeHasMutableOrUnsafe(adtReg, tyCache, pt),
-                    }
-                ),
-            _ -> false,
-        },
-        Cons(_, _) -> false,
-    };
-    if (!sigOk) (Impure, Nil)
-    else {
-        let calleesOut: Cell (List String) = cell Nil;
-        let p = analyzeFnLocalBody(fd.fnBody, Nil, false, fns, externs, adtReg, tyCache, strCmpPure, calleesOut);
-        if (!purityIsPure(p)) (Impure, Nil)
-        else (p, @calleesOut)
-    }
-}
-
-data FnPuritySummary {
-    fpsPurity: Map String Purity,
-    fpsAllocates: Map String Bool,
-}
-
-def computeAllFnPurity(
-    fns: Map String FunDef,
-    fnNames: List String,
-    externs: Map String ExternDef,
-    adtReg: Map String AdtInfo,
-    tyCache: Map String Bool,
-    strCmpPure: Bool
-): FnPuritySummary = {
-    let fnPurity: Map String Purity = mapWithCapacity(listLen(fnNames) + 16);
-    let fnAllocates: Map String Bool = mapWithCapacity(listLen(fnNames) + 16);
-    let fnNamesVec: Vec String = vecNew();
-    let fnIdMap: Map String Int = mapWithCapacity(listLen(fnNames) + 16);
-
-    forEach(fnNames, fnm ->
-        if (!mapContains(fnIdMap, fnm)) {
-            match mapGet(fns, fnm) {
-                Some(_) -> {
-                    let idx = vecLen(fnNamesVec);
-                    vecPush(fnNamesVec, fnm);
-                    mapInsert(fnIdMap, fnm, idx)
-                },
-                None -> (),
-            }
-        }
-    );
-
-    let n = vecLen(fnNamesVec);
-    if (n > 0) {
-        let localPurityArr: MutArray Purity = arrayNew(n, Impure);
-        let localAllocArr: MutArray Bool = arrayNew(n, true);
-        let adj: MutArray (List Int) = arrayNew(n, Nil);
-        let hasSelfArr: MutArray Int = arrayNew(n, 0);
-
-        let i = cell 0;
-        while (@i < n) {
-            let idx = @i;
-            let fnm = vecGetOr(fnNamesVec, idx, "");
-            match mapGet(fns, fnm) {
-                Some(fd) -> {
-                    let (lp, callees) = computeFnLocalPurity(fd, fns, externs, adtReg, tyCache, strCmpPure);
-                    arraySet(localPurityArr, idx, lp);
-                    arraySet(localAllocArr, idx, !purityIsPure(lp) || termLocallyAllocates(fd.fnBody, fns, externs));
-                    if (purityIsPure(lp)) {
-                        let edgeRev: Cell (List Int) = cell Nil;
-                        let badEdge = cell false;
-                        forEach(callees, cnm -> match mapGet(fnIdMap, cnm) {
-                            Some(cid) ->
-                                if (cid == idx) arraySet(hasSelfArr, idx, 1)
-                                else edgeRev <- Cons(cid, @edgeRev),
-                            None -> badEdge <- true,
-                        });
-                        if (@badEdge) {
-                            arraySet(localPurityArr, idx, Impure);
-                            arraySet(localAllocArr, idx, true);
-                            arraySet(adj, idx, Nil)
-                        } else {
-                            arraySet(adj, idx, listRev(@edgeRev))
-                        }
-                    }
-                },
-                None -> (),
-            };
-            i <- idx + 1
-        };
-
-        foldScc(adj, (), (_, sccNodes, sccLen) -> {
-            let sccSet: Map Int Bool = mapNew();
-            forEach(sccNodes, u -> mapInsert(sccSet, u, true));
-            let isRec = sccLen > 1 || match sccNodes {
-                Cons(u, Nil) -> arrayGet(hasSelfArr, u) != 0,
-                _ -> false,
-            };
-            let agg = cell (if (isRec) PureReadOnly else PureTotal);
-            let allocAcc = cell false;
-            forEach(sccNodes, u -> {
-                agg <- joinPurity(@agg, arrayGet(localPurityArr, u));
-                if (arrayGet(localAllocArr, u)) allocAcc <- true;
-                forEach(arrayGet(adj, u), v ->
-                    if (!mapContains(sccSet, v)) {
-                        let vName = vecGetOr(fnNamesVec, v, "");
-                        let vp = match mapGet(fnPurity, vName) {
-                            Some(p) -> p,
-                            None -> Impure,
-                        };
-                        agg <- joinPurity(@agg, vp);
-                        let va = match mapGet(fnAllocates, vName) {
-                            Some(b) -> b,
-                            None -> true,
-                        };
-                        if (va) allocAcc <- true
-                    }
-                )
-            });
-            let finalP = @agg;
-            let finalAlloc = @allocAcc || !purityIsPure(finalP);
-            forEach(sccNodes, u -> {
-                let uName = vecGetOr(fnNamesVec, u, "");
-                mapInsert(fnPurity, uName, finalP);
-                mapInsert(fnAllocates, uName, finalAlloc)
-            })
-        })
-    };
-    FnPuritySummary { fpsPurity: fnPurity, fpsAllocates: fnAllocates }
 }
 
 // ============================================================================
@@ -567,54 +79,10 @@ data PureOptCtx {
     poKeyHits: Cell Int,
 }
 
-def classifyExprPurity(ctx: PureOptCtx, tm: TaggedTerm, allowMutRef: Bool): Purity = {
-    let ty = schemeBody(tm.tscm);
-    if (!isTypeConcrete(ty)) Impure
-    else match tm.tnode {
-        TmLit(_) -> PureTotal,
-        TmVar(_) ->
-            if (!allowMutRef && typeHasMutableOrUnsafe(ctx.poAdtReg, ctx.poTyCache, ty)) Impure
-            else PureTotal,
-        TmUn(_, e) ->
-            if (!allowMutRef && typeHasMutableOrUnsafe(ctx.poAdtReg, ctx.poTyCache, ty)) Impure
-            else classifyExprPurity(ctx, e, false),
-        TmGetTag(e) ->
-            classifyExprPurity(ctx, e, false),
-        TmBin(op, l, r) ->
-            if (!allowMutRef && typeHasMutableOrUnsafe(ctx.poAdtReg, ctx.poTyCache, ty)) Impure
-            else {
-                let pl = classifyExprPurity(ctx, l, false);
-                let pr = classifyExprPurity(ctx, r, false);
-                binOpPurity(op, ty, schemeBody(l.tscm), r, joinPurity(pl, pr), ctx.poStrCmpPure)
-            },
-        TmTuple(es) ->
-            if (!allowMutRef && typeHasMutableOrUnsafe(ctx.poAdtReg, ctx.poTyCache, ty)) Impure
-            else foldl(es, PureTotal, (acc, e) -> joinPurity(acc, classifyExprPurity(ctx, e, allowMutRef))),
-        TmMakeData(_, _, fs, _, _) ->
-            if (!allowMutRef && typeHasMutableOrUnsafe(ctx.poAdtReg, ctx.poTyCache, ty)) Impure
-            else foldl(fs, PureTotal, (acc, f) -> joinPurity(acc, classifyExprPurity(ctx, f, allowMutRef))),
-        TmApplyDir(vd, args) ->
-            if (isCellNewName(vd.vname, ctx.poFns, ctx.poExterns)
-                || isCellGetName(vd.vname, ctx.poFns, ctx.poExterns)
-                || isCellSetName(vd.vname, ctx.poFns, ctx.poExterns)) Impure
-            else if (!allowMutRef && typeHasMutableOrUnsafe(ctx.poAdtReg, ctx.poTyCache, ty)) Impure
-            else {
-                let argMutRef = vd.vname == "arrayLen" && !isShadowedBuiltin(vd.vname, ctx.poFns, ctx.poExterns);
-                let pArgs = foldl(args, PureTotal, (acc, a) ->
-                    joinPurity(acc, classifyExprPurity(ctx, a, argMutRef))
-                );
-                if (!purityIsPure(pArgs)) Impure
-                else match classifyDirectCalleeIntrinsic(vd.vname, args, ctx.poFns, ctx.poExterns) {
-                    Some(ip) -> joinPurity(ip, pArgs),
-                    None -> match mapGet(ctx.poFnPurity, vd.vname) {
-                        Some(fp) -> joinPurity(fp, pArgs),
-                        None -> Impure,
-                    },
-                }
-            },
-        _ -> Impure,
-    }
-}
+def classifyExprPurity(ctx: PureOptCtx, tm: TaggedTerm, allowMutRef: Bool): Purity =
+    classifyExprPurityWith(
+        ctx.poFnPurity, ctx.poFns, ctx.poExterns, ctx.poAdtReg, ctx.poTyCache, ctx.poStrCmpPure, tm, allowMutRef
+    )
 
 def lenTag(tag: String, s: String): String =
     tag + intToStr(strLen(s)) + ":" + s
@@ -742,11 +210,6 @@ def isCheapO1TotalLicm(ctx: PureOptCtx, tm: TaggedTerm): Bool = match tm.tnode {
         !isShadowedBuiltin(vd.vname, ctx.poFns, ctx.poExterns)
         && isTotalPureIntrinsic(vd.vname),
     _ -> false,
-}
-
-def termHasWhile(tm: TaggedTerm): Bool = match tm.tnode {
-    TmWhile(_, _) -> true,
-    _ -> anyChild(tm, termHasWhile),
 }
 
 // ============================================================================
@@ -1146,31 +609,6 @@ def csePreCountTerm(env: CseScan, tm: TaggedTerm): Void = {
     }
 }
 
-def substSingleVar(tm: TaggedTerm, target: String, rep: TaggedTerm): TaggedTerm = match tm.tnode {
-    TmVar(v) -> if (v == target) rep else tm,
-    TmMakeCls(vd, cls, body) ->
-        if (vd.vname == target) tm
-        else TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMakeCls(vd, cls, substSingleVar(body, target, rep)) },
-    TmLet(vd, v, b) -> {
-        let v2 = substSingleVar(v, target, rep);
-        let b2 = if (vd.vname == target) b else substSingleVar(b, target, rep);
-        TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmLet(vd, v2, b2) }
-    },
-    TmMatch(s, arms) -> {
-        let s2 = substSingleVar(s, target, rep);
-        let arms2 = listMap(arms, (a: CoreArm) ->
-            if (listContainsStr(patBoundNames(a.caPat, Nil), target)) a
-            else CoreArm {
-                caPat: a.caPat,
-                caGuard: match a.caGuard { Some(g) -> Some(substSingleVar(g, target, rep)), None -> None },
-                caBody: substSingleVar(a.caBody, target, rep),
-            }
-        );
-        TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMatch(s2, arms2) }
-    },
-    _ -> mapChildren(tm, c -> substSingleVar(c, target, rep)),
-}
-
 def cseWrapFloats(sp: Span, floats: List CseFloat, body: TaggedTerm): TaggedTerm = {
     // Any surviving real `$cse$` float activates preceding `$ord$` and un-reused `$cse$`
     // bindings so strict left-to-right trap / evaluation order is preserved.
@@ -1180,14 +618,14 @@ def cseWrapFloats(sp: Span, floats: List CseFloat, body: TaggedTerm): TaggedTerm
             if (@seenRealKept) {
                 TaggedTerm { tspan: sp, tscm: acc.tscm, tnode: TmLet(fl.cfDecl, fl.cfRhs, acc) }
             } else {
-                substSingleVar(acc, fl.cfDecl.vname, fl.cfRhs)
+                substSingleVarTerm(acc, fl.cfDecl.vname, fl.cfRhs)
             }
         } else {
             if (@fl.cfUseCount > 0 || @seenRealKept) {
                 seenRealKept <- true;
                 TaggedTerm { tspan: sp, tscm: acc.tscm, tnode: TmLet(fl.cfDecl, fl.cfRhs, acc) }
             } else {
-                substSingleVar(acc, fl.cfDecl.vname, fl.cfRhs)
+                substSingleVarTerm(acc, fl.cfDecl.vname, fl.cfRhs)
             }
         }
     )
@@ -1418,32 +856,23 @@ def cseRewriteTerm(env: CseEnv, tm: TaggedTerm, allowFloat: Bool): (TaggedTerm, 
                 cseTrailRollback(env.ceScan, mark);
                 (TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMatch(s2, arms2) }, sFloats)
             },
-            TmBin(OpAnd, l, r) -> {
-                let (l2, lFloats) = cseRewriteTerm(env, l, allowFloat);
-                let mark = cseTrailMark(env.ceScan);
-                let (r2, rFloats) = cseRewriteTerm(env, r, true);
-                let r3 = cseWrapFloats(r.tspan, rFloats, r2);
-                cseTrailRollback(env.ceScan, mark);
-                let rebuilt = TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpAnd, l2, r3) };
-                cseFinish(env, rebuilt, lFloats, allowFloat)
-            },
-            TmBin(OpOr, l, r) -> {
-                let (l2, lFloats) = cseRewriteTerm(env, l, allowFloat);
-                let mark = cseTrailMark(env.ceScan);
-                let (r2, rFloats) = cseRewriteTerm(env, r, true);
-                let r3 = cseWrapFloats(r.tspan, rFloats, r2);
-                cseTrailRollback(env.ceScan, mark);
-                let rebuilt = TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpOr, l2, r3) };
-                cseFinish(env, rebuilt, lFloats, allowFloat)
-            },
-            TmBin(op, l, r) -> {
-                let (newArgs, argFloats) = cseRewriteArgList(env, [l, r], allowFloat);
-                let rebuilt = match newArgs {
-                    Cons(l2, Cons(r2, Nil)) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(op, l2, r2) },
-                    _ -> tm,
-                };
-                cseFinish(env, rebuilt, argFloats, allowFloat)
-            },
+            TmBin(op, l, r) ->
+                if (match op { OpAnd -> true, OpOr -> true, _ -> false }) {
+                    let (l2, lFloats) = cseRewriteTerm(env, l, allowFloat);
+                    let mark = cseTrailMark(env.ceScan);
+                    let (r2, rFloats) = cseRewriteTerm(env, r, true);
+                    let r3 = cseWrapFloats(r.tspan, rFloats, r2);
+                    cseTrailRollback(env.ceScan, mark);
+                    let rebuilt = TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(op, l2, r3) };
+                    cseFinish(env, rebuilt, lFloats, allowFloat)
+                } else {
+                    let (newArgs, argFloats) = cseRewriteArgList(env, [l, r], allowFloat);
+                    let rebuilt = match newArgs {
+                        Cons(l2, Cons(r2, Nil)) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(op, l2, r2) },
+                        _ -> tm,
+                    };
+                    cseFinish(env, rebuilt, argFloats, allowFloat)
+                },
             TmUn(op, e) -> {
                 let (e2, eFloats) = cseRewriteTerm(env, e, allowFloat);
                 let rebuilt = TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmUn(op, e2) };
