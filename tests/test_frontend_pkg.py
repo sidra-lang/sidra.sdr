@@ -815,6 +815,31 @@ class Project(unittest.TestCase):
         self.assertIn('=> ("4", 42) : (String, Int)', o5, o5 + e5)
         self.assertIn("module 'std.str' is not imported", e5, o5 + e5)
 
+        # 6. Saving a declaration whose type annotation uses a module alias (`spare.Box`)
+        #    must NEVER probe or load an unrelated same-named file `spare.sdr` from disk.
+        alias_dir = self.root / "repl_alias_no_probe"
+        alias_dir.mkdir()
+        (alias_dir / "hidden.sdr").write_text(
+            "pub data Box { v: Int }\n"
+            "pub def make(): Box = Box { v: 42 }\n"
+            "pub concept Marker a { def mark(x: a): Int }\n"
+        )
+        (alias_dir / "spare.sdr").write_text(
+            "use hidden.{Box, Marker}\n"
+            "instance Marker Box { def mark(x: Box): Int = 71 }\n"
+        )
+        o6, e6 = run_repl([
+            "use hidden as spare",
+            "use hidden.mark",
+            "mark(spare.make())",
+            "def get(x: spare.Box): Int = x.v",
+            "get(spare.make())",
+            "mark(spare.make())",
+        ], alias_dir, ("--no-project",))
+        self.assertIn("=> 42 : Int", o6, o6 + e6)
+        self.assertNotIn("=> 71 : Int", o6, o6 + e6)
+        self.assertGreaterEqual(e6.count("No instance of"), 2, o6 + e6)
+
     def test_for_loop_invariant_outer_scope_module(self):
         # `for state in ... invariant (state.ok())` requires explicit `use state`,
         # and once imported evaluates `invariant` in the outer scope.
