@@ -32,8 +32,19 @@ data CliOpts {
     repoRoot: String,
     outDir: String,
     sidraBin: String,
+    basePath: String,
     skipWebJs: Bool,
     verifyLinks: Bool,
+}
+
+def normalizeBasePath(raw: String): String = {
+    let t = std.str.strTrim(raw);
+    if (strLen(t) == 0) ""
+    else if (t == "/") "/"
+    else {
+        let withLead = if (strStartsWith(t, "/")) t else "/" + t;
+        if (strEndsWith(withLead, "/")) withLead else withLead + "/"
+    }
 }
 
 def parseCliOpts(): CliOpts = {
@@ -42,13 +53,15 @@ def parseCliOpts(): CliOpts = {
     let s1 = withOpt(s0, optHelp(optDefault(stringOpt("repo-root"), defaultRepo), "Path to sidra.sdr repository root"));
     let s2 = withOpt(s1, optHelp(optDefault(optShort(stringOpt("out"), "o"), "_site"), "Output directory for static site"));
     let s3 = withOpt(s2, optHelp(optDefault(stringOpt("sidra"), "sidra"), "Path to sidra compiler binary"));
-    let s4 = withFlag(s3, flagHelp(flag("skip-web-js"), "Skip building site/web/ --target js bundle"));
-    let spec = withFlag(s4, flagHelp(flag("verify-links"), "Verify every generated relative link and #anchor"));
+    let s4 = withOpt(s3, optHelp(optDefault(stringOpt("base-path"), ""), "Optional deployment base path for 404.html (e.g. /sidra.sdr/ or /)"));
+    let s5 = withFlag(s4, flagHelp(flag("skip-web-js"), "Skip building site/web/ --target js bundle"));
+    let spec = withFlag(s5, flagHelp(flag("verify-links"), "Verify every generated relative link, #anchor, duplicate id, and search index target"));
     let m = runOrExit(spec);
     CliOpts {
         repoRoot: match getString(m, "repo-root") { Some(v) -> v, None -> defaultRepo },
         outDir: match getString(m, "out") { Some(v) -> v, None -> "_site" },
         sidraBin: match getString(m, "sidra") { Some(v) -> v, None -> "sidra" },
+        basePath: normalizeBasePath(match getString(m, "base-path") { Some(v) -> v, None -> "" }),
         skipWebJs: getFlag(m, "skip-web-js"),
         verifyLinks: getFlag(m, "verify-links"),
     }
@@ -157,7 +170,7 @@ def extractHtmlRefs(htmlSrc: String): List String = {
     listRev(@refsRev)
 }
 
-def extractHtmlIds(htmlSrc: String): Map String Bool = {
+def extractHtmlIds(relHtml: String, htmlSrc: String, dupErrsRev: Cell (List String)): Map String Bool = {
     let ids: Map String Bool = mapNew();
     let n = strLen(htmlSrc);
     let i = cell 0;
@@ -168,7 +181,12 @@ def extractHtmlIds(htmlSrc: String): Map String Bool = {
             let j = cell (p + 4);
             while (@j < n && strByteAt(htmlSrc, @j) != 34) j <- @j + 1;
             if (@j < n) {
-                mapInsert(ids, strSlice(htmlSrc, p + 4, @j), true);
+                let idVal = strSlice(htmlSrc, p + 4, @j);
+                if (mapContains(ids, idVal)) {
+                    dupErrsRev <- Cons(relHtml + " -> duplicate id=\"" + idVal + "\"", @dupErrsRev)
+                } else {
+                    mapInsert(ids, idVal, true)
+                };
                 i <- @j + 1
             } else i <- n
         } else i <- p + 1
@@ -190,20 +208,21 @@ def collectHtmlFilesRec(rootDir: String, relPrefix: String, outRev: Cell (List S
     Ok(())
 }
 
-def verifyGeneratedLinks(outDir: String): Result Int String = {
+def verifyGeneratedLinks(outDir: String, basePath: String, searchRecords: List SearchRecord): Result Int String = {
     let htmlFilesRev: Cell (List String) = cell Nil;
     collectHtmlFilesRec(outDir, "", htmlFilesRev)?;
     let htmlFiles = listRev(@htmlFilesRev);
     let fileIds: Map String (Map String Bool) = mapNew();
     let fileBodies: Map String String = mapNew();
+    let brokenRev: Cell (List String) = cell Nil;
+
     for relHtml in htmlFiles {
         let content = readFile(pathJoin(outDir, relHtml))?;
         mapInsert(fileBodies, relHtml, content);
-        mapInsert(fileIds, relHtml, extractHtmlIds(content))
+        mapInsert(fileIds, relHtml, extractHtmlIds(relHtml, content, brokenRev))
     };
 
     let checkedLinks = cell 0;
-    let brokenRev: Cell (List String) = cell Nil;
     for relHtml in htmlFiles {
         let content = match mapGet(fileBodies, relHtml) { Some(c) -> c, None -> "" };
         let baseDir = match strSplitChar(relHtml, '/') { Cons(_, Nil) -> "", _ -> pathDirname(relHtml) };
@@ -212,7 +231,17 @@ def verifyGeneratedLinks(outDir: String): Result Int String = {
                 || strStartsWith(rawRef, "mailto:") || strStartsWith(rawRef, "data:")) {
                 ()
             } else if (strStartsWith(rawRef, "/")) {
-                brokenRev <- Cons(relHtml + " -> root-absolute ref '" + rawRef + "'", @brokenRev)
+                // Allow explicit `--base-path` prefixed links on `404.html` and verify their site target.
+                if (relHtml == "404.html" && strLen(basePath) > 0 && strStartsWith(rawRef, basePath)) {
+                    let stripped = strSlice(rawRef, strLen(basePath), strLen(rawRef));
+                    checkedLinks <- @checkedLinks + 1;
+                    let (pathPart, _) = splitHrefFragment(stripped);
+                    if (strLen(pathPart) > 0 && !fileExists(pathJoin(outDir, pathPart))) {
+                        brokenRev <- Cons(relHtml + " -> missing '" + rawRef + "' (" + pathPart + ")", @brokenRev)
+                    }
+                } else {
+                    brokenRev <- Cons(relHtml + " -> root-absolute ref '" + rawRef + "'", @brokenRev)
+                }
             } else {
                 checkedLinks <- @checkedLinks + 1;
                 let (pathPart, frag) = splitHrefFragment(rawRef);
@@ -238,9 +267,33 @@ def verifyGeneratedLinks(outDir: String): Result Int String = {
             }
         }
     };
+
+    // Verify every search-index.json entry points to a unique, existing file & anchor.
+    let seenSearchHrefs: Map String String = mapNew();
+    for rec in searchRecords {
+        checkedLinks <- @checkedLinks + 1;
+        match mapGet(seenSearchHrefs, rec.href) {
+            Some(prevTitle) ->
+                brokenRev <- Cons("search-index.json -> duplicate target '" + rec.href + "' shared by '" + prevTitle + "' and '" + rec.title + "'", @brokenRev),
+            None -> mapInsert(seenSearchHrefs, rec.href, rec.title),
+        };
+        let (pathPart, frag) = splitHrefFragment(rec.href);
+        if (!fileExists(pathJoin(outDir, pathPart))) {
+            brokenRev <- Cons("search-index.json -> missing target '" + rec.href + "' for '" + rec.title + "'", @brokenRev)
+        } else if (strLen(frag) > 0) {
+            match mapGet(fileIds, pathPart) {
+                Some(idMap) ->
+                    if (!mapContains(idMap, frag)) {
+                        brokenRev <- Cons("search-index.json -> missing anchor '#" + frag + "' in " + pathPart + " for '" + rec.title + "'", @brokenRev)
+                    },
+                None -> (),
+            }
+        }
+    };
+
     match listRev(@brokenRev) {
         Nil -> Ok(@checkedLinks),
-        errs -> Err("Found " + intToStr(listLen(errs)) + " broken internal link(s):\n  - " + strJoin(errs, "\n  - ")),
+        errs -> Err("Site verification failed (" + intToStr(listLen(errs)) + " issue(s)):\n  - " + strJoin(errs, "\n  - ")),
     }
 }
 
@@ -330,15 +383,15 @@ def generateSite(opts: CliOpts): Result Void String = {
 
     // 6. Render Homepage, 404 & unified search-index.json
     writeFile(pathJoin(opts.outDir, "index.html"), renderHomePage(guides, apiNav, @totalApiSymbols))?;
-    writeFile(pathJoin(opts.outDir, "404.html"), renderNotFoundPage(guides, apiNav))?;
+    writeFile(pathJoin(opts.outDir, "404.html"), renderNotFoundPage(opts.basePath))?;
     let allRecords = listAppend(listRev(@guideSearchRev), collectApiSearchRecords(apiMods));
     writeFile(pathJoin(opts.outDir, "search-index.json"), searchRecordsToJson(allRecords))?;
 
-    // 7. Optional built-in static link & #anchor verifier
+    // 7. Optional built-in static link, duplicate-id & search-index integrity verifier
     let linkSummary =
         if (opts.verifyLinks) {
-            let nLinks = verifyGeneratedLinks(opts.outDir)?;
-            ", verified " + intToStr(nLinks) + " internal links (0 broken)"
+            let nLinks = verifyGeneratedLinks(opts.outDir, opts.basePath, allRecords)?;
+            ", verified " + intToStr(nLinks) + " links/index targets (0 broken, 0 duplicate IDs)"
         } else "";
 
     printLn(
