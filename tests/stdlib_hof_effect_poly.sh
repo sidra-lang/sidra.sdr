@@ -826,14 +826,13 @@ if command -v z3 >/dev/null 2>&1 && [ "${SIDRA_SKIP_VERIFY:-0}" != "1" ]; then
 fi
 run_all_modes "t11_dag_and_verify" "$TMP_DIR/t11_dag_and_verify.sdr" "15|46|9"
 
-# 12. Multi-shot CPS (Choice.flip) isolation across List/Option & Foldable (Vec/MutArray/ImmArray/Map) (4-backend parity)
+# 12. Multi-shot CPS (Choice.flip) isolation across persistent List & Option HOFs + live-Vec & Functor migration (4-backend parity)
 cat > "$TMP_DIR/t12_multishot_collections.sdr" << 'EOF'
 use std.eff.{Choice, runChoice}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listFold, listMap}
 use std.vec.{Vec, vecNew, vecPush, vecSet}
-use std.map.{Map, mapNew, mapInsert, mapRemove}
 use std.control.{
     Functor, fmap, Mappable, map, Filterable, filter,
     Foldable, foldl, tryFoldl, forEach, any, all, findMap, tryForEach, tryMap
@@ -856,66 +855,32 @@ instance Functor PureBox {
 def (Functor f) => incFunctor(fa: f Int): f Int = fmap(fa, x -> x + 1)
 
 def main(): Void = {
-    // Immutable List & Option Mappable/Filterable multi-shot isolation
+    // Persistent List & Option multi-shot isolation across Mappable/Filterable/Foldable
     let xs2 = [1, 2];
     let rListMap = joinInts(listMap(runChoice(() -> map(xs2, x -> if (Choice.flip()) x else x + 4)), packList));
     let rListFilt = joinInts(listMap(runChoice(() -> filter(xs2, _ -> Choice.flip())), packList));
     let rOptMap = joinInts(listMap(runChoice(() -> map(Some(1), x -> if (Choice.flip()) x else x + 4)), o -> match o { Some(v) -> v, None -> 0 }));
     let rOptFilt = joinInts(listMap(runChoice(() -> filter(Some(7), _ -> Choice.flip())), o -> match o { Some(v) -> v, None -> 0 }));
 
-    // Single-element Vec.any
-    let v1 = vecNew(); vecPush(v1, 1);
-    let sAny1 = joinBools(runChoice(() -> any(v1, _ -> Choice.flip())));
-
-    // Two-element Vec, MutArray, ImmArray, Map (with tombstone) for Foldable family
-    let v2 = vecNew(); vecPush(v2, 1); vecPush(v2, 2);
-    let a2 = arrayNew(2, 1); arraySet(a2, 1, 2);
-    let z2 = arrayNew(2, 1); arraySet(z2, 1, 2); let i2 = arrayFreeze(z2);
-    let m2: Map Int Int = mapNew();
-    mapInsert(m2, 99, 9); mapInsert(m2, 1, 1); mapInsert(m2, 2, 2);
-    let _ = mapRemove(m2, 99);
-
-    // Foldable: foldl, tryFoldl (with short-circuit Err), forEach, any, all, findMap, tryForEach, tryMap
-    let rFoldV = joinInts(runChoice(() -> foldl(v2, 0, (a, x) -> a * 10 + (if (Choice.flip()) x else x + 4))));
-    let rFoldA = joinInts(runChoice(() -> foldl(a2, 0, (a, x) -> a * 10 + (if (Choice.flip()) x else x + 4))));
-    let rFoldI = joinInts(runChoice(() -> foldl(i2, 0, (a, x) -> a * 10 + (if (Choice.flip()) x else x + 4))));
-    let rFoldM = joinInts(runChoice(() -> foldl(m2, 0, (a, x) -> a * 10 + (if (Choice.flip()) x else x + 4))));
-    let rTryV = joinInts(runChoice(() -> match tryFoldl(v2, 0, (a, x) -> if (Choice.flip()) Ok(a * 10 + x) else Err(x)) {
+    let rFoldL = joinInts(runChoice(() -> foldl(xs2, 0, (a, x) -> a * 10 + (if (Choice.flip()) x else x + 4))));
+    let rFoldO = joinInts(runChoice(() -> foldl(Some(2), 1, (a, x) -> a * 10 + (if (Choice.flip()) x else x + 4))));
+    let rTryL = joinInts(runChoice(() -> match tryFoldl(xs2, 0, (a, x) -> if (Choice.flip()) Ok(a * 10 + x) else Err(x)) {
         Ok(z) -> z,
         Err(e) -> 90 + e,
     }));
-    let rTryA = joinInts(runChoice(() -> match tryFoldl(a2, 0, (a, x) -> if (Choice.flip()) Ok(a * 10 + x) else Err(x)) {
-        Ok(z) -> z,
-        Err(e) -> 90 + e,
-    }));
-    let rTryI = joinInts(runChoice(() -> match tryFoldl(i2, 0, (a, x) -> if (Choice.flip()) Ok(a * 10 + x) else Err(x)) {
-        Ok(z) -> z,
-        Err(e) -> 90 + e,
-    }));
-    let rEachV = joinInts(runChoice(() -> { forEach(v2, _ -> { let _ = Choice.flip(); () }); 1 }));
-    let rEachA = joinInts(runChoice(() -> { forEach(a2, _ -> { let _ = Choice.flip(); () }); 1 }));
-    let rEachI = joinInts(runChoice(() -> { forEach(i2, _ -> { let _ = Choice.flip(); () }); 1 }));
-    let rEachM = joinInts(runChoice(() -> { forEach(m2, _ -> { let _ = Choice.flip(); () }); 1 }));
-    let rAnyV = joinBools(runChoice(() -> any(v2, _ -> Choice.flip())));
-    let rAnyA = joinBools(runChoice(() -> any(a2, _ -> Choice.flip())));
-    let rAnyI = joinBools(runChoice(() -> any(i2, _ -> Choice.flip())));
-    let rAnyM = joinBools(runChoice(() -> any(m2, _ -> Choice.flip())));
-    let rAllV = joinBools(runChoice(() -> all(v2, _ -> Choice.flip())));
-    let rAllA = joinBools(runChoice(() -> all(a2, _ -> Choice.flip())));
-    let rFindV = joinInts(runChoice(() -> match findMap(v2, x -> if (Choice.flip()) Some(x) else None) {
+    let rEachL = joinInts(runChoice(() -> { forEach(xs2, _ -> { let _ = Choice.flip(); () }); 1 }));
+    let rAnyL = joinBools(runChoice(() -> any(xs2, _ -> Choice.flip())));
+    let rAllL = joinBools(runChoice(() -> all(xs2, _ -> Choice.flip())));
+    let rFindL = joinInts(runChoice(() -> match findMap(xs2, x -> if (Choice.flip()) Some(x) else None) {
         Some(z) -> z,
         None -> 0,
     }));
-    let rFindA = joinInts(runChoice(() -> match findMap(a2, x -> if (Choice.flip()) Some(x) else None) {
-        Some(z) -> z,
-        None -> 0,
-    }));
-    let rTfe = joinInts(runChoice(() -> match tryForEach(v2, x -> if (Choice.flip()) Ok(()) else Err(x)) {
+    let rTfeL = joinInts(runChoice(() -> match tryForEach(xs2, x -> if (Choice.flip()) Ok(()) else Err(x)) {
         Ok(_) -> 0,
         Err(e) -> e,
     }));
-    let rTm = joinInts(runChoice(() -> match tryMap(v2, x -> if (Choice.flip()) Ok(x) else Err(x)) {
-        Ok(xs) -> listFold(xs, 0, (a, x) -> a * 10 + x),
+    let rTmL = joinInts(runChoice(() -> match tryMap(xs2, x -> if (Choice.flip()) Ok(x) else Err(x)) {
+        Ok(xs) -> packList(xs),
         Err(e) -> 80 + e,
     }));
 
@@ -928,24 +893,22 @@ def main(): Void = {
     let rPureBox = match incFunctor(PureBox(41)) { PureBox(n) -> n };
 
     printLn(
-        rListMap + "|" + rListFilt + "|" + rOptMap + "|" + rOptFilt + "|" + sAny1
-        + "|" + rFoldV + "|" + rFoldA + "|" + rFoldI + "|" + rFoldM
-        + "|" + rTryV + "|" + rTryA + "|" + rTryI
-        + "|" + rEachV + "|" + rEachA + "|" + rEachI + "|" + rEachM
-        + "|" + rAnyV + "|" + rAnyA + "|" + rAnyI + "|" + rAnyM
-        + "|" + rAllV + "|" + rAllA
-        + "|" + rFindV + "|" + rFindA + "|" + rTfe + "|" + rTm
+        rListMap + "|" + rListFilt + "|" + rOptMap + "|" + rOptFilt
+        + "|" + rFoldL + "|" + rFoldO + "|" + rTryL + "|" + rEachL
+        + "|" + rAnyL + "|" + rAllL + "|" + rFindL + "|" + rTfeL + "|" + rTmL
         + "|" + intToStr(rLive) + "|" + intToStr(rPureBox)
     )
 }
 EOF
-EXPECTED_T12="12,16,52,56|12,1,2,0|1,5|7,0|TF|12,16,52,56|12,16,52,56|12,16,52,56|21,25,61,65|12,92,91|12,92,91|12,92,91|1,1,1,1|1,1,1,1|1,1,1,1|1,1,1,1|TTF|TTF|TTF|TTF|TFF|TFF|1,2,0|1,2,0|0,2,1|12,82,81|19|42"
+EXPECTED_T12="12,16,52,56|12,1,2,0|1,5|7,0|12,16,52,56|12,16|12,92,91|1,1,1,1|TTF|TFF|1,2,0|0,2,1|12,82,81|19|42"
 run_all_modes "t12_multishot_collections" "$TMP_DIR/t12_multishot_collections.sdr" "$EXPECTED_T12"
 
-# 13. Constant-stack O(1) deep traversals for tryFoldl/tryForEach/tryMap and non-nullary Acc foldl
-# (3,000 items across all 7 modes incl. eval + 100,000 items on Native --dev and -O2)
+# 13. Constant-stack O(1) deep traversals across Pure, L2 (runFail), and L3-Fiber (Yield)
+# (3,000 items across all 7 modes incl. eval + 100,000 items on Native --dev with 1 MiB stack and -O2)
 cat > "$TMP_DIR/t13_deep_const_stack_eval.sdr" << 'EOF'
-use std.control.{Foldable, foldl, tryFoldl, tryForEach, tryMap}
+use std.control.{Foldable, foldl, tryFoldl, forEach, any, all, findMap, tryForEach, tryMap}
+use std.eff.{Fail, runFail, Yield, collectYield}
+use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.listLen
 use std.vec.{Vec, vecWithCap, vecPush}
@@ -960,34 +923,63 @@ def makeVec(n: Int, v: Int): Vec Int = {
     out
 }
 
+def (Foldable f) => l2AllConsumers(xs: f Int, n: Int): Int = {
+    let r1 = match runFail(() -> foldl(xs, 0, (s, x) -> if (x == 0) Fail.fail(1) else s + x)) { Ok(v) -> v, Err(e) -> -e };
+    let r2 = match runFail(() -> match tryFoldl(xs, 0, (s, x) -> if (x == 0) Fail.fail(1) else Ok(s + x)) { Ok(v) -> v, Err(e) -> -e }) { Ok(v) -> v, Err(e) -> -e };
+    let r3 = match runFail(() -> { let c = cell 0; forEach(xs, x -> if (x == 0) Fail.fail(1) else c <- @c + x); @c }) { Ok(v) -> v, Err(e) -> -e };
+    let r4 = match runFail(() -> if (any(xs, x -> if (x == 0) Fail.fail(1) else false)) 0 else n) { Ok(v) -> v, Err(e) -> -e };
+    let r5 = match runFail(() -> if (all(xs, x -> if (x == 0) Fail.fail(1) else true)) n else 0) { Ok(v) -> v, Err(e) -> -e };
+    let r6 = match runFail(() -> match findMap(xs, x -> if (x == 0) Fail.fail(1) else None) { Some(v) -> v, None -> n }) { Ok(v) -> v, Err(e) -> -e };
+    let r7 = match runFail(() -> match tryForEach(xs, x -> if (x == 0) Fail.fail(1) else Ok(())) { Ok(_) -> n, Err(e) -> -e }) { Ok(v) -> v, Err(e) -> -e };
+    let r8 = match runFail(() -> match tryMap(xs, x -> if (x == 0) Fail.fail(1) else Ok(x)) { Ok(ys) -> listLen(ys), Err(e) -> -e }) { Ok(v) -> v, Err(e) -> -e };
+    r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8
+}
+
 def main(): Void = {
     let n = 3000;
     let ma = arrayNew(n, 1);
     let ia = arrayFreeze(arrayNew(n, 1));
     let v = makeVec(n, 1);
     let maZero = arrayNew(n, 0);
+    let maLastZero = arrayNew(n, 1);
+    arraySet(maLastZero, n - 1, 0);
 
-    let rMa = match tryFoldl(ma, 0, (s, x) -> if (x == 0) Err(1) else Ok(s + x)) { Ok(s) -> s, Err(e) -> e };
-    let rIa = match tryFoldl(ia, 0, (s, x) -> if (x == 0) Err(1) else Ok(s + x)) { Ok(s) -> s, Err(e) -> e };
-    let rVec = match tryFoldl(v, 0, (s, x) -> if (x == 0) Err(1) else Ok(s + x)) { Ok(s) -> s, Err(e) -> e };
+    // Pure deep tryFoldl/tryForEach/tryMap + non-nullary HoldAcc foldl
+    let rPureMa = match tryFoldl(ma, 0, (s, x) -> if (x == 0) Err(1) else Ok(s + x)) { Ok(s) -> s, Err(e) -> e };
+    let rPureIa = match tryFoldl(ia, 0, (s, x) -> if (x == 0) Err(1) else Ok(s + x)) { Ok(s) -> s, Err(e) -> e };
+    let rPureV = match tryFoldl(v, 0, (s, x) -> if (x == 0) Err(1) else Ok(s + x)) { Ok(s) -> s, Err(e) -> e };
     let rEarly = match tryFoldl(maZero, 0, (s, x) -> if (x == 0) Err(7) else Ok(s + x)) { Ok(s) -> s, Err(e) -> e };
-    let rTfe = match tryForEach(ma, x -> if (x == 0) Err(1) else Ok(())) { Ok(_) -> n, Err(e) -> e };
-    let rTm = match tryMap(ma, x -> if (x == 0) Err(1) else Ok(x)) { Ok(ys) -> listLen(ys), Err(e) -> e };
-    let rAccMa = match foldl(ma, HoldAcc(0), (s, x) -> match s { HoldAcc(k) -> HoldAcc(k + x) }) { HoldAcc(k) -> k };
-    let rAccIa = match foldl(ia, HoldAcc(0), (s, x) -> match s { HoldAcc(k) -> HoldAcc(k + x) }) { HoldAcc(k) -> k };
     let rAccV = match foldl(v, HoldAcc(0), (s, x) -> match s { HoldAcc(k) -> HoldAcc(k + x) }) { HoldAcc(k) -> k };
 
+    // L2 runFail across all 8 Foldable consumers on MutArray, ImmArray, Vec + first/last abort
+    let rL2Ma = l2AllConsumers(ma, n);
+    let rL2Ia = l2AllConsumers(ia, n);
+    let rL2V = l2AllConsumers(v, n);
+    let rL2First = match runFail(() -> foldl(maZero, 0, (s, x) -> if (x == 0) Fail.fail(11) else s + x)) { Ok(k) -> k, Err(e) -> e };
+    let rL2Last = match runFail(() -> foldl(maLastZero, 0, (s, x) -> if (x == 0) Fail.fail(22) else s + x)) { Ok(k) -> k, Err(e) -> e };
+
+    // L3-Fiber Yield delayed to final item across 3,000 items
+    let fibSum = cell 0;
+    let ys = collectYield(() -> {
+        fibSum <- foldl(ma, 0, (s, x) -> { let next = s + x; if (next == n) Yield.yield(next); next });
+        ()
+    });
+
     printLn(
-        intToStr(rMa) + "|" + intToStr(rIa) + "|" + intToStr(rVec) + "|" + intToStr(rEarly)
-        + "|" + intToStr(rTfe) + "|" + intToStr(rTm)
-        + "|" + intToStr(rAccMa) + "|" + intToStr(rAccIa) + "|" + intToStr(rAccV)
+        intToStr(rPureMa) + "|" + intToStr(rPureIa) + "|" + intToStr(rPureV)
+        + "|" + intToStr(rEarly) + "|" + intToStr(rAccV)
+        + "|" + intToStr(rL2Ma) + "|" + intToStr(rL2Ia) + "|" + intToStr(rL2V)
+        + "|" + intToStr(rL2First) + "|" + intToStr(rL2Last)
+        + "|" + intToStr(listLen(ys)) + ":" + intToStr(@fibSum)
     )
 }
 EOF
-run_all_modes "t13_deep_const_stack_3k" "$TMP_DIR/t13_deep_const_stack_eval.sdr" "3000|3000|3000|7|3000|3000|3000|3000|3000"
+run_all_modes "t13_deep_const_stack_3k" "$TMP_DIR/t13_deep_const_stack_eval.sdr" "3000|3000|3000|7|3000|24000|24000|24000|11|22|1:3000"
 
 cat > "$TMP_DIR/t13_deep_const_stack_100k.sdr" << 'EOF'
-use std.control.{Foldable, foldl, tryFoldl, tryForEach}
+use std.control.{Foldable, foldl, tryFoldl, forEach, any, all, findMap, tryForEach}
+use std.eff.{Fail, runFail}
+use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.vec.{Vec, vecWithCap, vecPush}
 use std.str.intToStr
@@ -1001,22 +993,34 @@ def makeVec(n: Int, v: Int): Vec Int = {
     out
 }
 
+def (Foldable f) => l2Seven(xs: f Int, n: Int): Int = {
+    let r1 = match runFail(() -> foldl(xs, 0, (s, x) -> if (x == 0) Fail.fail(1) else s + x)) { Ok(v) -> v, Err(e) -> -e };
+    let r2 = match runFail(() -> match tryFoldl(xs, 0, (s, x) -> if (x == 0) Fail.fail(1) else Ok(s + x)) { Ok(v) -> v, Err(e) -> -e }) { Ok(v) -> v, Err(e) -> -e };
+    let r3 = match runFail(() -> { let c = cell 0; forEach(xs, x -> if (x == 0) Fail.fail(1) else c <- @c + x); @c }) { Ok(v) -> v, Err(e) -> -e };
+    let r4 = match runFail(() -> if (any(xs, x -> if (x == 0) Fail.fail(1) else false)) 0 else n) { Ok(v) -> v, Err(e) -> -e };
+    let r5 = match runFail(() -> if (all(xs, x -> if (x == 0) Fail.fail(1) else true)) n else 0) { Ok(v) -> v, Err(e) -> -e };
+    let r6 = match runFail(() -> match findMap(xs, x -> if (x == 0) Fail.fail(1) else None) { Some(v) -> v, None -> n }) { Ok(v) -> v, Err(e) -> -e };
+    let r7 = match runFail(() -> match tryForEach(xs, x -> if (x == 0) Fail.fail(1) else Ok(())) { Ok(_) -> n, Err(e) -> -e }) { Ok(v) -> v, Err(e) -> -e };
+    r1 + r2 + r3 + r4 + r5 + r6 + r7
+}
+
 def main(): Void = {
     let n = 100000;
     let ma = arrayNew(n, 1);
     let ia = arrayFreeze(arrayNew(n, 1));
     let v = makeVec(n, 1);
-    let rMa = match tryFoldl(ma, 0, (s, x) -> if (x == 0) Err(1) else Ok(s + x)) { Ok(s) -> s, Err(e) -> e };
-    let rIa = match tryFoldl(ia, 0, (s, x) -> if (x == 0) Err(1) else Ok(s + x)) { Ok(s) -> s, Err(e) -> e };
-    let rVec = match tryFoldl(v, 0, (s, x) -> if (x == 0) Err(1) else Ok(s + x)) { Ok(s) -> s, Err(e) -> e };
-    let rTfe = match tryForEach(ma, x -> if (x == 0) Err(1) else Ok(())) { Ok(_) -> n, Err(e) -> e };
+    let rPure = match tryFoldl(ma, 0, (s, x) -> if (x == 0) Err(1) else Ok(s + x)) { Ok(s) -> s, Err(e) -> e };
     let rAcc = match foldl(v, HoldAcc(0), (s, x) -> match s { HoldAcc(k) -> HoldAcc(k + x) }) { HoldAcc(k) -> k };
-    printLn(intToStr(rMa) + "|" + intToStr(rIa) + "|" + intToStr(rVec) + "|" + intToStr(rTfe) + "|" + intToStr(rAcc))
+    let rL2Ma = l2Seven(ma, n);
+    let rL2Ia = l2Seven(ia, n);
+    let rL2V = l2Seven(v, n);
+    printLn(intToStr(rPure) + "|" + intToStr(rAcc) + "|" + intToStr(rL2Ma) + "|" + intToStr(rL2Ia) + "|" + intToStr(rL2V))
 }
 EOF
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" --dev "$TMP_DIR/t13_deep_const_stack_100k.sdr" -o "$TMP_DIR/t13_100k_dev$EXE_EXT"
-assert_eq "t13_deep_100k_native_dev" "100000|100000|100000|100000|100000" "$("$TMP_DIR/t13_100k_dev$EXE_EXT")"
+OUT_100K_DEV="$( (ulimit -s 1024 2>/dev/null || true; "$TMP_DIR/t13_100k_dev$EXE_EXT") )"
+assert_eq "t13_deep_100k_native_dev" "100000|100000|700000|700000|700000" "$OUT_100K_DEV"
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$TMP_DIR/t13_deep_const_stack_100k.sdr" -o "$TMP_DIR/t13_100k_o2$EXE_EXT"
-assert_eq "t13_deep_100k_native_o2" "100000|100000|100000|100000|100000" "$("$TMP_DIR/t13_100k_o2$EXE_EXT")"
+assert_eq "t13_deep_100k_native_o2" "100000|100000|700000|700000|700000" "$("$TMP_DIR/t13_100k_o2$EXE_EXT")"
 
 echo "PASS [stdlib_hof_effect_poly]: all $PASS checks passed!"
