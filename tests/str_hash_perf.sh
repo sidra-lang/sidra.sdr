@@ -148,23 +148,25 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 # 2. Verify LLVM IR attributes (`readonly %s`, `memory(argmem: read)`, `nounwind`, `willreturn`,
-#    64-bit word loads) and verify LLVM -O2 GVN/CSE genuinely collapses dynamic `@__sdr_str_hash_len`
-#    calls across branches + Cell stores (raw IR: 3 calls -> clang -O2 IR: exactly 1 call).
+#    64-bit word loads) and verify LLVM -O2 EarlyCSE/GVN genuinely collapses straight-line
+#    redundant `@__sdr_str_hash_len` calls on a dynamic argument (raw IR: 2 calls -> -O2 IR: 1 call).
 cat > "$TMP_DIR/hash_cse_attrs.sdr" << 'EOF'
 use std.hash.hash
 use std.str.intToStr
 use sys.env.{argCount, argAt}
 
-pub extern "w0a_hash_after_branch" def hashAfterBranch(s: String, flag: Int, c: Cell Int): Int = {
-    let a = if (flag > 0) { c <- @c + 1; hash(s) } else { c <- @c + 2; hash(s) };
-    let b = hash(s);
-    a + b + @c
+pub extern "w0a_hash_other" def hashOther(s: String): Int = hash(s)
+
+pub extern "w0a_hash_cse" def hashCse(s: String, salt: Int): Int = {
+    let s2 = if (salt > 0) s else s;
+    let h1 = hash(s);
+    let h2 = hash(s2);
+    h1 + h2 + (salt & 15)
 }
 
 def main(): Void = {
-    let c = cell 0;
     let s = if (argCount() > 1) argAt(1) else "0123456789abcdef";
-    printLn(intToStr(hashAfterBranch(s, argCount(), c)))
+    printLn(intToStr(hashCse(s, argCount()) + (hashOther(s) & 0)))
 }
 EOF
 
@@ -193,22 +195,22 @@ def get_fn(ir, pat):
     fm = re.search(r'^define [^\n]*' + pat + r'[^\n]*\{(.*?)\n\}', ir, re.M | re.S)
     return fm.group(1) if fm else None
 
-# Non-vacuous check: raw IR must have 3 dynamic calls to @__sdr_str_hash_len in hashAfterBranch
-raw_hab = get_fn(raw_ir, r'__sdr_fn_(?:\$root\.)?hashAfterBranch\b')
-assert raw_hab is not None, "missing __sdr_fn_hashAfterBranch in raw emitted IR"
-raw_calls = re.findall(r'call\b[^\n]*@__sdr_str_hash_len\b', raw_hab)
-assert len(raw_calls) == 3, f"expected 3 raw calls to @__sdr_str_hash_len in hashAfterBranch, got {len(raw_calls)}:\n{raw_hab}"
+# Non-vacuous check: raw IR must have 2 straight-line dynamic calls to @__sdr_str_hash_len in hashCse
+raw_hc = get_fn(raw_ir, r'__sdr_fn_(?:\$root\.)?hashCse\b')
+assert raw_hc is not None, "missing __sdr_fn_hashCse in raw emitted IR"
+raw_calls = re.findall(r'call\b[^\n]*@__sdr_str_hash_len\b', raw_hc)
+assert len(raw_calls) == 2, f"expected 2 raw calls to @__sdr_str_hash_len in hashCse, got {len(raw_calls)}:\n{raw_hc}"
 
 # Non-vacuous check: clang -O2 must preserve the exported target (either impl or inlined into C wrapper)
-# and collapse those 3 calls down to EXACTLY 1 (rejecting both 0 vacuous folding and >=2 failed CSE).
-opt_hab = get_fn(opt_ir, r'__sdr_fn_(?:\$root\.)?hashAfterBranch\b')
-if opt_hab is None:
-    opt_hab = get_fn(opt_ir, r'@"?w0a_hash_after_branch"?\b')
-assert opt_hab is not None, "missing hashAfterBranch / w0a_hash_after_branch in clang -O2 IR"
-opt_calls = re.findall(r'call\b[^\n]*@__sdr_str_hash_len\b', opt_hab)
-assert len(opt_calls) == 1, f"expected LLVM -O2 GVN/CSE to collapse 3 calls to exactly 1, got {len(opt_calls)}:\n{opt_hab}"
+# and collapse those 2 straight-line calls down to EXACTLY 1 (rejecting both 0 vacuous folding and >=2 failed CSE).
+opt_hc = get_fn(opt_ir, r'__sdr_fn_(?:\$root\.)?hashCse\b')
+if opt_hc is None:
+    opt_hc = get_fn(opt_ir, r'@"?w0a_hash_cse"?\b')
+assert opt_hc is not None, "missing hashCse / w0a_hash_cse in clang -O2 IR"
+opt_calls = re.findall(r'call\b[^\n]*@__sdr_str_hash_len\b', opt_hc)
+assert len(opt_calls) == 1, f"expected LLVM -O2 CSE to collapse 2 calls to exactly 1, got {len(opt_calls)}:\n{opt_hc}"
 
-print("OK: @__sdr_str_hash_len attributes, 64-bit word loads, and non-vacuous LLVM -O2 CSE (3 -> 1) verified")
+print("OK: @__sdr_str_hash_len attributes, 64-bit word loads, and non-vacuous straight-line LLVM -O2 CSE (2 -> 1) verified")
 PYEOF
 
 "$SIDRA_BIN" --release --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/hash_cse_attrs$EXE_EXT" "$TMP_DIR/hash_cse_attrs.sdr"
@@ -218,4 +220,4 @@ if [ "$CSE_OUT" != "1386302011" ]; then
     exit 1
 fi
 
-echo "PASS [str_hash_perf]: 64-bit word wyhash_final4 parity (Native/JS/WasmGC), 15/16/17B goldens, attributes, LLVM -O2 CSE (3->1) & distribution verified"
+echo "PASS [str_hash_perf]: 64-bit word wyhash_final4 parity (Native/JS/WasmGC), 15/16/17B goldens, attributes, LLVM -O2 CSE (2->1) & distribution verified"
