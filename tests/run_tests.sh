@@ -32478,7 +32478,7 @@ EOF
 "$SIDRA_BIN" --single-cgu -e "$T100_DIR/trmc_deep_wrap.sdr" -o "$T100_DIR/trmc_deep_wrap.ll"
 "$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/trmc_deep_wrap.sdr" -o "$T100_DIR/trmc_deep_wrap_o2$EXE_EXT"
 assert_eq "p65_trmc_deep_wrap_native_o2" "ok:ok" "$("$T100_DIR/trmc_deep_wrap_o2$EXE_EXT")"
-if [ "$HAS_NODE" = "1" ]; then
+if command -v node >/dev/null 2>&1; then
     "$SIDRA_BIN" --target js -o "$T100_DIR/trmc_deep_wrap_js.mjs" "$T100_DIR/trmc_deep_wrap.sdr"
     assert_eq "p65_trmc_deep_wrap_js" "ok:ok" "$(node "$T100_DIR/trmc_deep_wrap_js.mjs")"
     "$SIDRA_BIN" --target wasm-gc -o "$T100_DIR/trmc_deep_wrap_wgc.wasm" "$T100_DIR/trmc_deep_wrap.sdr"
