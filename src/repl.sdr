@@ -12,7 +12,7 @@ use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listLen, listMap, listFilter}
 use std.hash.Hash
 use std.map.{Map, mapNew, mapGet, mapInsert, mapRemove, mapContains, mapIsEmpty, mapKeys, mapEntries}
-use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesPushByte, bytesToString}
+use std.bytes.{Bytes, bytesNew, bytesLen, bytesPushStr, bytesPushByte, bytesToString}
 use std.str.{isIdentContByte, isSpaceByte}
 use std.str.{strStartsWith, strEndsWith, strTrim, strIndexOfByte, strSplitChar, strJoin, intToStr}
 use sys.fs.readFile
@@ -30,7 +30,7 @@ use ast.{
 }
 use stdlib_bundle.builtinModuleSource
 use parser.{parseFileModule}
-use loader.{PkgSpec, loadSingleSourceProgramWithPkgsNamed}
+use loader.{PkgSpec, loadReplSourceProgramWithPkgs}
 use infer.{inferProgram, VariantInfo, AdtInfo, ConceptInfo}
 use core.{FunDef, isTypeConcrete, isTypeListConcrete}
 use core.ir.{unifyTypesInto, MonoReplCtx, newMonoReplCtx}
@@ -956,29 +956,49 @@ def stripShadowedNamesFromUseLine(sess: ReplSession, u: String, shadowed: Map St
         Err(_) -> Some(u),
     }
 
+data ReplSource {
+    rsSrc: String,
+    rsSynthSpans: List (Int, Int),
+}
+
+def appendReplUser(base: ReplSource, text: String): ReplSource =
+    ReplSource { rsSrc: base.rsSrc + text, rsSynthSpans: base.rsSynthSpans }
+
+def appendReplSynth(base: ReplSource, text: String): ReplSource = {
+    let lo = strLen(base.rsSrc);
+    let hi = lo + strLen(text);
+    let spans = if (hi > lo) Cons((lo, hi), base.rsSynthSpans) else base.rsSynthSpans;
+    ReplSource { rsSrc: base.rsSrc + text, rsSynthSpans: spans }
+}
+
 def buildReplPreambleWithDecls(
     sess: ReplSession,
     decls: List (Option String, String),
     vars: List (String, List ConstraintSpec, Type, Val),
     extraUseOpt: Option String,
     extraDeclOpt: Option String
-): String = {
+): ReplSource = {
     let b = bytesNew();
-    bytesPushStr(b, "use std.option as __repl_opt\n");
-    bytesPushStr(b, "use std.result as __repl_res\n");
+    let synthRev: Cell (List (Int, Int)) = cell Nil;
+    let mkStart = bytesLen(b);
     bytesPushStr(b, "def __repl_mk_tv(): std.option.Option a = std.option.None\n");
+    let mkEnd = bytesLen(b);
+    synthRev <- Cons((mkStart, mkEnd), @synthRev);
     let shadowed: Map String Bool = mapNew();
     forEach(vars, entry -> { let (nm, _, _, _) = entry; mapInsert(shadowed, nm, true) });
     forEach(decls, entry -> { let (dnOpt, _) = entry; forEach(dnOpt, dn -> mapInsert(shadowed, dn, true)) });
     forEach(@sess.rsUses, u -> forEach(stripShadowedNamesFromUseLine(sess, u, shadowed), u2 -> { bytesPushStr(b, u2); bytesPushByte(b, 10) }));
     forEach(extraUseOpt, u -> { bytesPushStr(b, u); bytesPushByte(b, 10) });
     forEach(decls, entry -> { let (_, d) = entry; bytesPushStr(b, d); bytesPushByte(b, 10) });
+    let liveStart = bytesLen(b);
     appendLiveVarDecls(b, vars, @sess.rsWeakTvList);
+    let liveEnd = bytesLen(b);
+    if (liveEnd > liveStart) synthRev <- Cons((liveStart, liveEnd), @synthRev);
     forEach(extraDeclOpt, d -> { bytesPushStr(b, d); bytesPushByte(b, 10) });
-    bytesToString(b)
+    ReplSource { rsSrc: bytesToString(b), rsSynthSpans: listRev(@synthRev) }
 }
 
-def buildReplPreamble(sess: ReplSession, extraUseOpt: Option String, extraDeclOpt: Option String): String =
+def buildReplPreamble(sess: ReplSession, extraUseOpt: Option String, extraDeclOpt: Option String): ReplSource =
     buildReplPreambleWithDecls(sess, @sess.rsDecls, @sess.rsVars, extraUseOpt, extraDeclOpt)
 
 def mainStubForSession(sess: ReplSession): String =
@@ -988,9 +1008,9 @@ def reportReplErr(msg: String): Void =
     if (isFormattedDiag(msg)) eprintLn(msg)
     else eprintLn("error: " + msg)
 
-def checkReplSource(sess: ReplSession, src: String): Result infer.InferOutput String = {
+def checkReplSource(sess: ReplSession, rsrc: ReplSource): Result infer.InferOutput String = {
     diagReset();
-    let rawDefs = loadSingleSourceProgramWithPkgsNamed("<repl>", src, sess.rsRootSpec, sess.rsExtSpecs, sess.rsLibPaths)?;
+    let rawDefs = loadReplSourceProgramWithPkgs("<repl>", rsrc.rsSrc, rsrc.rsSynthSpans, sess.rsRootSpec, sess.rsExtSpecs, sess.rsLibPaths)?;
     inferProgram(rawDefs)
 }
 
@@ -1196,7 +1216,7 @@ def precheckBindingsBeforeEval(
             _ -> (),
         }
     };
-    let testSrc = buildReplPreambleWithDecls(sess, @nextDecls, @nextVars, None, None) + mainStubForSession(sess);
+    let testSrc = appendReplUser(buildReplPreambleWithDecls(sess, @nextDecls, @nextVars, None, None), mainStubForSession(sess));
     match checkReplSource(sess, testSrc) {
         Ok(_) -> Ok(()),
         Err(e) -> Err(e),
@@ -3380,15 +3400,18 @@ def checkReplExprWithWitnesses(
     fnName: String,
     retPart: String,
     evalBody: String
-): Result (String, String, String, String, infer.InferOutput, List ConstraintSpec) String = {
+): Result (ReplSource, String, String, String, infer.InferOutput, List ConstraintSpec) String = {
     let preamble = buildReplPreamble(sess, None, None);
-    let fullSrc = preamble + "def " + fnName + "()" + retPart + " = {\n" + evalBody + "\n}\n" + mainStubForSession(sess);
+    let fullSrc = appendReplUser(preamble, "def " + fnName + "()" + retPart + " = {\n" + evalBody + "\n}\n" + mainStubForSession(sess));
     let inf0 = checkReplSource(sess, fullSrc)?;
     let (cwDeclsEff, cwCallsEff, cwMainEff, infBase) = match buildWeakConstraintWitnessSnippets(sess, inf0) {
         None -> ("", "", mainStubForSession(sess), inf0),
         Some((cwDecls, cwCalls)) -> {
             let cwMain = if (@sess.rsHasMain) "" else "def main(): Void = { let _ = " + fnName + "(); () }\n";
-            let fullSrc2 = preamble + cwDecls + "def " + fnName + "()" + retPart + " = {\nlet __repl_res = {\n" + evalBody + "\n};\n" + cwCalls + "__repl_res\n}\n" + cwMain;
+            let fullSrc2 = appendReplUser(
+                appendReplSynth(preamble, cwDecls),
+                "def " + fnName + "()" + retPart + " = {\nlet __repl_res = {\n" + evalBody + "\n};\n" + cwCalls + "__repl_res\n}\n" + cwMain
+            );
             let inf2 = checkReplSource(sess, fullSrc2)?;
             (cwDecls, cwCalls, cwMain, inf2)
         },
@@ -3426,11 +3449,16 @@ def evalReplExpr(
                 let (wid, wty) = entry;
                 bytesPushStr(ub, "let __repl_uniq_" + intToStr(wid) + ": std.option.Option (" + formatReplTypeAnnot(wty) + ") = __repl_tv_" + intToStr(wid) + ";\n")
             });
-            let fullSrc3 =
-                preamble
-                + cwDeclsEff
-                + "def " + fnName + "()" + retPart + " = {\n" + bytesToString(ub) + "let __repl_res = {\n" + evalBody + "\n};\n" + cwCallsEff + "__repl_res\n}\n"
-                + cwMainEff;
+            let fullSrc3 = appendReplUser(
+                appendReplSynth(
+                    appendReplUser(
+                        appendReplSynth(preamble, cwDeclsEff),
+                        "def " + fnName + "()" + retPart + " = {\n"
+                    ),
+                    bytesToString(ub)
+                ),
+                "let __repl_res = {\n" + evalBody + "\n};\n" + cwCallsEff + "__repl_res\n}\n" + cwMainEff
+            );
             checkReplSource(sess, fullSrc3)?
         },
     };
@@ -3586,7 +3614,7 @@ def cmdReplType(sess: ReplSession, exprSrc: String): Void = match checkReplTypeE
 }
 
 def cmdReplInfo(sess: ReplSession, sym: String): Void = {
-    let src = buildReplPreamble(sess, None, None) + mainStubForSession(sess);
+    let src = appendReplUser(buildReplPreamble(sess, None, None), mainStubForSession(sess));
     match checkReplSource(sess, src) {
         Err(e) -> reportReplErr(e),
         Ok(inf) -> {
@@ -3626,11 +3654,11 @@ def checkPinnedDeclWithWitnesses(
     let buildSrc = (vs: List (String, List ConstraintSpec, Type, Val), bodySrc: String) ->
         buildReplPreambleWithDecls(sess, priorDecls, vs, None, Some(bodySrc));
     let base0 = buildSrc(vars, pinnedSrc);
-    let firstRes = match checkReplSource(sess, base0 + stub) {
+    let firstRes = match checkReplSource(sess, appendReplUser(base0, stub)) {
         Ok(i0) -> Ok((pinnedSrc, base0, i0)),
         Err(e0) -> if (pinnedSrc != rawSrc) {
             let fbBase = buildSrc(vars, rawSrc);
-            match checkReplSource(sess, fbBase + stub) {
+            match checkReplSource(sess, appendReplUser(fbBase, stub)) {
                 Ok(i1) -> Ok((rawSrc, fbBase, i1)),
                 Err(e1) -> Err(e1),
             }
@@ -3642,7 +3670,7 @@ def checkPinnedDeclWithWitnesses(
     match uniqRefs0 {
         Cons(_, _) -> {
             let refinedVars = substVarsWithWeakRefs(vars, uniqRefs0);
-            let infU = checkReplSource(sess, buildSrc(refinedVars, activeSrc) + stub)?;
+            let infU = checkReplSource(sess, appendReplUser(buildSrc(refinedVars, activeSrc), stub))?;
             Ok((activeSrc, infU, uniqRefs0))
         },
         Nil -> match buildWeakConstraintWitnessSnippets(sess, inf0) {
@@ -3651,7 +3679,7 @@ def checkPinnedDeclWithWitnesses(
                 let cwFn =
                     if (useMainCwIfAbsent && match findDefSchemeInDefs(inf0.defs, "main") { Some(_) -> false, None -> true }) "main"
                     else "__repl_decl_cw";
-                let cwSrc = activeBase + cwDecls + "def " + cwFn + "(): Void = {\n" + cwCalls + "()\n}\n" + stub;
+                let cwSrc = appendReplUser(appendReplSynth(activeBase, cwDecls), "def " + cwFn + "(): Void = {\n" + cwCalls + "()\n}\n" + stub);
                 let inf2 = checkReplSource(sess, cwSrc)?;
                 let _ = verifyActiveWeakConstraintsWithExtra(sess, inf2, extraCs, false)?;
                 Ok((activeSrc, inf2, Nil))
@@ -3797,7 +3825,7 @@ def handleReplInput(sess: ReplSession, rawInput: String): Bool = {
             },
         }
     } else if (startsWithKeyword(trimmed, "use")) {
-        let testSrc = buildReplPreamble(sess, Some(trimmed), None) + mainStubForSession(sess);
+        let testSrc = appendReplUser(buildReplPreamble(sess, Some(trimmed), None), mainStubForSession(sess));
         match checkReplSource(sess, testSrc) {
             Err(e) -> reportReplErr(e),
             Ok(_) -> sess.rsUses <- listAppend(@sess.rsUses, [trimmed]),
@@ -3937,7 +3965,7 @@ def handleReplInput(sess: ReplSession, rawInput: String): Bool = {
                                     let nextDecls = removeDeclByName(@sess.rsDecls, "it");
                                     let isConc = isTypeConcrete(retTy);
                                     let nextVars = if (isConc) upsertVar(@sess.rsVars, "it", Nil, retTy, v) else removeVarByName(@sess.rsVars, "it");
-                                    let testSrc = buildReplPreambleWithDecls(sess, nextDecls, nextVars, None, None) + mainStubForSession(sess);
+                                    let testSrc = appendReplUser(buildReplPreambleWithDecls(sess, nextDecls, nextVars, None, None), mainStubForSession(sess));
                                     match checkReplSource(sess, testSrc) {
                                         Ok(_) -> {
                                             if (isConc) {

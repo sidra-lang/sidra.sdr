@@ -672,6 +672,95 @@ class Project(unittest.TestCase):
                 err = self.cli("check", "--no-cache", status=1).stderr
                 self.assertIn(exp_err, err)
 
+        # 5. Retired `Functor`/`fmap` are no longer mapped into `std.control.*` in prelude.
+        (self.src / "helper.sdr").write_text("pub def get(x: Int): Int = fmap(x)\n")
+        self.main.write_text("use helper.get\ndef main(): Int = get(1)\n")
+        err_fmap = self.cli("check", "--no-cache", status=1).stderr
+        self.assertIn("undefined name `fmap`", err_fmap)
+        self.assertNotIn("std.control.fmap", err_fmap)
+
+    def test_repl_synthetic_scope_isolation(self):
+        # REPL synthetic declarations/type annotations must resolve prelude and
+        # transitively re-exported canonical types without leaking unimported
+        # module paths into user input.
+        env = dict(os.environ, SIDRA_HOME=str(self.root / "home"),
+                   SIDRA_CACHE_DIR=str(self.root / "cache"))
+
+        def run_repl(lines, cwd, extra_args=()):
+            script = "\n".join(lines) + "\n:q\n"
+            res = subprocess.run(
+                [SIDRA, "repl", *extra_args],
+                cwd=cwd,
+                env=env,
+                input=script,
+                capture_output=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            return res.stdout, res.stderr
+
+        # 1. Prelude `range` / `Range` round-trips across REPL lines, while explicit
+        #    user reference to unimported `std.iter.Range` is still rejected.
+        out1, err1 = run_repl([
+            "let xs = range(0, 3)",
+            "xs",
+            "let y: std.iter.Range = xs",
+        ], self.app, ("--no-project",))
+        self.assertIn("Range {", out1, out1 + err1)
+        self.assertIn("module 'std.iter' is not imported", err1, out1 + err1)
+        self.assertIn("hint: add 'use std.iter'", err1, out1 + err1)
+
+        # 2. Transitively re-exported type `hidden.Box` via `use facade.make` works
+        #    for saved bindings (even after shadowing `make` or aliasing `other as hidden`),
+        #    while direct user references to `hidden` are rejected before `use`.
+        sess_dir = self.root / "repl_facade"
+        sess_dir.mkdir()
+        (sess_dir / "hidden.sdr").write_text(
+            "pub data Box { v: Int }\n"
+            "pub def make(): Box = Box { v: 42 }\n"
+        )
+        (sess_dir / "other.sdr").write_text(
+            "pub data Box { label: String }\n"
+            "pub def mkOther(): Box = Box { label: \"other\" }\n"
+        )
+        (sess_dir / "facade.sdr").write_text("pub use hidden.{Box, make}\n")
+        out2, err2 = run_repl([
+            "use facade.make",
+            "let box = make()",
+            "box.v",
+            "hidden.make()",
+            "let b: hidden.Box = box",
+            "def make(): Int = 99",
+            "box.v",
+            "use other as hidden",
+            "let ob: hidden.Box = hidden.mkOther()",
+            "(box.v, ob.label)",
+        ], sess_dir, ("--no-project",))
+        self.assertIn("=> 42 : Int", out2, out2 + err2)
+        self.assertIn("=> (42, \"other\") : (Int, String)", out2, out2 + err2)
+        self.assertIn("module 'hidden' is not imported", err2, out2 + err2)
+        self.assertIn("hint: add 'use hidden' or 'use hidden.make'", err2, out2 + err2)
+        self.assertIn("hint: add 'use hidden' or 'use hidden.Box'", err2, out2 + err2)
+
+        # 3. Unimported `std.option.isSome` and `std.result.isOk` are rejected before `use`
+        #    and succeed after explicit `use`.
+        out3, err3 = run_repl([
+            "std.option.isSome(Some(2))",
+            "std.result.isOk(Ok(3))",
+            "let opt: std.option.Option Int = None",
+            "use std.option",
+            "use std.result",
+            "std.option.isSome(Some(2))",
+            "std.result.isOk(Ok(3))",
+        ], self.app, ("--no-project",))
+        self.assertIn("module 'std.option' is not imported", err3, out3 + err3)
+        self.assertIn("hint: add 'use std.option' or 'use std.option.isSome'", err3, out3 + err3)
+        self.assertIn("module 'std.result' is not imported", err3, out3 + err3)
+        self.assertIn("hint: add 'use std.result' or 'use std.result.isOk'", err3, out3 + err3)
+        self.assertIn("hint: add 'use std.option' or 'use std.option.Option'", err3, out3 + err3)
+        self.assertEqual(out3.count("=> true : Bool"), 2, out3 + err3)
+
     def test_for_loop_invariant_outer_scope_module(self):
         # `for state in ... invariant (state.ok())` requires explicit `use state`,
         # and once imported evaluates `invariant` in the outer scope.
