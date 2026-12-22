@@ -78,8 +78,10 @@ use infer.unify.{
     TtNone, TtScope, TtDefer, TtContract, TtAssert, PendingReifyEff,
     EffConstraint, EffSub, EffSubMinus, BoundaryScope, BoundaryEscapeCheck,
     ConceptQueryDep, recordConceptQuery, TySubst, tySubstNew,
-    substGet, substGetSlot, substInsert, substRemove, substHasNamedLeak, substHasGlobalModeLeak, typeHasNonModeOrFreshVar, renameGlobalModeVarsForPar, tySubstSetWatched, tySubstWatchSlot, tySubstTakeTouchedSlots, tySubstResetFast,
-    tySubstBeginTxn, tySubstCommitTxn, tySubstRollbackTxn, tySubstMarkNumLit, UnannFtvTracker, PendingWarn,
+    substGet, substGetSlot, substInsert, substRemove, substHasNamedLeak, substHasGlobalModeLeak, typeHasNonModeOrFreshVar, renameGlobalModeVarsForPar, tySubstSetWatched, tySubstWatchSlot, tySubstTakeTouchedSlots, tySubstWatchNamed, tySubstTakeTouchedNamed, tySubstResetFast,
+    tySubstBeginTxn, tySubstCommitTxn, tySubstRollbackTxn, tySubstMarkNumLit,
+    OwnerRope, OrEmpty, OrOne, OrCat, OrList, ownerRopeCat, forEachOwnerRope, anyOwnerRope, ownerRopeCompactFind,
+    UnannFtvTracker, PendingWarn,
     FrozenMap, freezeMap, freezeMapWithOverlay, freezeSet, frozenMapEmpty, frozenSetEmpty,
     ParFrozenCtx, ParInferSnapshot, emitInferWarn, LamFrame, InferCtx, currentEnclosingCaps,
     modulePrefixOf, instancesForConcept, TypeEnv, EnvBase, EnvBaseMap,
@@ -132,23 +134,70 @@ def trackerSchemeHasFreeVar(ctx: InferCtx, tr: UnannFtvTracker, nm: String, targ
         None -> false,
     }
 
+def followFreshSlot(subst: TySubst, slot: Int): Int = {
+    let cur = cell slot;
+    let res = cell -1;
+    let done = cell false;
+    while (!@done) {
+        match substGetSlot(subst, @cur) {
+            None -> {
+                res <- @cur;
+                done <- true
+            },
+            Some(TyFresh(nxt)) -> cur <- nxt,
+            Some(_) -> done <- true,
+        }
+    };
+    @res
+}
+
+def ownerRopeListMerge(a: List OwnerRope, b: List OwnerRope): List OwnerRope = match (a, b) {
+    (Nil, _) -> b,
+    (_, Nil) -> a,
+    _ -> Cons(OrList(b), a),
+}
+
 def trackerIndexBoundUnann(ctx: InferCtx, tr: UnannFtvTracker, nm: String): Void =
     if (mapContains(tr.utUnannActive, nm)) {
         forEach(mapGet(tr.utBaseMap, nm), oscm -> {
             let obound = schemeTypeParams(oscm);
             let zbody = zonkSchemeBodyReadOnly(ctx.subst, oscm);
+            let isNonDelayed = !mapContains(tr.utDelayedUnannSet, nm);
             forEach(ftvOrdered(zbody), fv ->
                 if (!listContainsStr(obound, fv)) {
                     let s = parseFreshTyVarSlot(fv);
                     if (s >= 0) {
                         tySubstWatchSlot(ctx.subst, s);
-                        let cur = match mapGet(tr.utBoundSlotOwners, s) { Some(xs) -> xs, None -> Nil };
-                        if (!listContainsStr(cur, nm)) {
-                            mapInsert(tr.utBoundSlotOwners, s, Cons(nm, cur))
+                        let cur = match mapGet(tr.utBoundSlotOwners, s) { Some(xs) -> xs, None -> OrEmpty };
+                        let alreadyHead = match cur {
+                            OrOne(existing) -> existing == nm,
+                            OrCat(OrOne(existing), _) -> existing == nm,
+                            _ -> false,
+                        };
+                        if (!alreadyHead) {
+                            mapInsert(tr.utBoundSlotOwners, s, ownerRopeCat(OrOne(nm), cur));
+                            if (isNonDelayed) {
+                                match mapGet(tr.utDelayedSlotBlockers, s) {
+                                    Some(dbs) -> mapInsert(tr.utDelayedSlotBlockers, s, Cons(OrOne(nm), dbs)),
+                                    None -> (),
+                                }
+                            }
                         }
-                    } else if (!mapContains(tr.utInBoundNamedUsers, nm)) {
-                        mapInsert(tr.utInBoundNamedUsers, nm, true);
-                        tr.utBoundNamedUsers <- Cons(nm, @tr.utBoundNamedUsers)
+                    } else {
+                        tySubstWatchNamed(ctx.subst, fv);
+                        let cur = match mapGet(tr.utBoundNamedOwners, fv) { Some(xs) -> xs, None -> OrEmpty };
+                        let alreadyHead = match cur {
+                            OrOne(existing) -> existing == nm,
+                            OrCat(OrOne(existing), _) -> existing == nm,
+                            _ -> false,
+                        };
+                        if (!alreadyHead) {
+                            mapInsert(tr.utBoundNamedOwners, fv, ownerRopeCat(OrOne(nm), cur))
+                        };
+                        if (!mapContains(tr.utInBoundNamedUsers, nm)) {
+                            mapInsert(tr.utInBoundNamedUsers, nm, true);
+                            tr.utBoundNamedUsers <- Cons(nm, @tr.utBoundNamedUsers)
+                        }
                     }
                 }
             )
@@ -181,36 +230,81 @@ def trackerFlushTouchedUnann(ctx: InferCtx, tr: UnannFtvTracker): Void = {
     };
     let keepDraining = cell true;
     while (@keepDraining) {
+        let didAny = cell false;
         match tySubstTakeTouchedSlots(ctx.subst) {
-            Nil -> keepDraining <- false,
-            slots -> forEach(slots, slot -> {
-                forEach(mapGet(tr.utActivePhOwner, slot), owner -> trackerIndexBoundUnann(ctx, tr, owner));
-                match mapGet(tr.utBoundSlotOwners, slot) {
-                    Some(owners) -> {
-                        let _ = mapRemove(tr.utBoundSlotOwners, slot);
-                        forEach(owners, owner -> trackerIndexBoundUnann(ctx, tr, owner))
-                    },
-                    None -> (),
-                }
-            }),
-        }
-    };
-    // Re-index any active unannotated defs that depend on named type variables (`tsNamed` writes/removals).
-    match @tr.utBoundNamedUsers {
-        Nil -> (),
-        namedOwners -> {
-            let nextNamedRev: Cell (List String) = cell Nil;
-            forEach(namedOwners, owner ->
-                if (mapContains(tr.utUnannActive, owner)) {
-                    trackerIndexBoundUnann(ctx, tr, owner);
-                    nextNamedRev <- Cons(owner, @nextNamedRev)
-                } else {
-                    let _ = mapRemove(tr.utInBoundNamedUsers, owner);
-                    ()
-                }
-            );
-            tr.utBoundNamedUsers <- listRev(@nextNamedRev)
-        },
+            Nil -> (),
+            slots -> {
+                didAny <- true;
+                forEach(slots, slot -> {
+                    if (mapContains(tr.utDelayedSlotBlockers, slot)) {
+                        tr.utDelayedTouchedSlots <- Cons(slot, @tr.utDelayedTouchedSlots)
+                    };
+                    forEach(mapGet(tr.utActivePhOwner, slot), owner -> trackerIndexBoundUnann(ctx, tr, owner));
+                    match mapGet(tr.utBoundSlotOwners, slot) {
+                        Some(ownersRope) -> {
+                            let _ = mapRemove(tr.utBoundSlotOwners, slot);
+                            let rootSlot = followFreshSlot(ctx.subst, slot);
+                            if (rootSlot >= 0 && rootSlot != slot) {
+                                tySubstWatchSlot(ctx.subst, rootSlot);
+                                let oldRoot = match mapGet(tr.utBoundSlotOwners, rootSlot) { Some(r) -> r, None -> OrEmpty };
+                                mapInsert(tr.utBoundSlotOwners, rootSlot, ownerRopeCat(oldRoot, ownersRope))
+                            } else {
+                                let seen: Map String Bool = mapNew();
+                                forEachOwnerRope(ownersRope, owner ->
+                                    if (!mapContains(seen, owner)) {
+                                        mapInsert(seen, owner, true);
+                                        trackerIndexBoundUnann(ctx, tr, owner)
+                                    }
+                                )
+                            }
+                        },
+                        None -> (),
+                    }
+                })
+            },
+        };
+        match tySubstTakeTouchedNamed(ctx.subst) {
+            Nil -> (),
+            names -> {
+                didAny <- true;
+                forEach(names, fv ->
+                    match mapGet(tr.utBoundNamedOwners, fv) {
+                        Some(ownersRope) -> {
+                            let _ = mapRemove(tr.utBoundNamedOwners, fv);
+                            match substGet(ctx.subst, fv) {
+                                Some(TyFresh(nxt)) -> {
+                                    let rootSlot = followFreshSlot(ctx.subst, nxt);
+                                    if (rootSlot >= 0) {
+                                        tySubstWatchSlot(ctx.subst, rootSlot);
+                                        let oldRoot = match mapGet(tr.utBoundSlotOwners, rootSlot) { Some(r) -> r, None -> OrEmpty };
+                                        mapInsert(tr.utBoundSlotOwners, rootSlot, ownerRopeCat(oldRoot, ownersRope))
+                                    } else {
+                                        let seen: Map String Bool = mapNew();
+                                        forEachOwnerRope(ownersRope, owner ->
+                                            if (!mapContains(seen, owner)) {
+                                                mapInsert(seen, owner, true);
+                                                trackerIndexBoundUnann(ctx, tr, owner)
+                                            }
+                                        )
+                                    }
+                                },
+                                _ -> {
+                                    let seen: Map String Bool = mapNew();
+                                    forEachOwnerRope(ownersRope, owner ->
+                                        if (!mapContains(seen, owner)) {
+                                            mapInsert(seen, owner, true);
+                                            trackerIndexBoundUnann(ctx, tr, owner)
+                                        }
+                                    )
+                                },
+                            }
+                        },
+                        None -> (),
+                    }
+                )
+            },
+        };
+        if (!@didAny) { keepDraining <- false }
     }
 }
 
@@ -235,11 +329,36 @@ def trackerCollectBlockedFtvs(
                     None -> false,
                 };
                 hitPh || match mapGet(tr.utBoundSlotOwners, s) {
-                    Some(owners) -> any(owners, onm -> !isExcluded(onm) && mapContains(tr.utUnannActive, onm) && trackerSchemeHasFreeVar(ctx, tr, onm, fv)),
+                    Some(owners) -> {
+                        let (hit, nextOwners) = ownerRopeCompactFind(
+                            owners,
+                            onm -> mapContains(tr.utUnannActive, onm),
+                            onm -> !isExcluded(onm) && trackerSchemeHasFreeVar(ctx, tr, onm, fv)
+                        );
+                        match nextOwners {
+                            OrEmpty -> { let _ = mapRemove(tr.utBoundSlotOwners, s); () },
+                            _ -> mapInsert(tr.utBoundSlotOwners, s, nextOwners),
+                        };
+                        hit
+                    },
                     None -> false,
                 }
             } else {
-                any(@tr.utBoundNamedUsers, onm -> !isExcluded(onm) && mapContains(tr.utUnannActive, onm) && trackerSchemeHasFreeVar(ctx, tr, onm, fv))
+                match mapGet(tr.utBoundNamedOwners, fv) {
+                    Some(owners) -> {
+                        let (hit, nextOwners) = ownerRopeCompactFind(
+                            owners,
+                            onm -> mapContains(tr.utUnannActive, onm),
+                            onm -> !isExcluded(onm) && trackerSchemeHasFreeVar(ctx, tr, onm, fv)
+                        );
+                        match nextOwners {
+                            OrEmpty -> { let _ = mapRemove(tr.utBoundNamedOwners, fv); () },
+                            _ -> mapInsert(tr.utBoundNamedOwners, fv, nextOwners),
+                        };
+                        hit
+                    },
+                    None -> false,
+                }
             };
         if (blockedByOther) {
             mapInsert(seenFtv, fv, true);
@@ -304,17 +423,19 @@ def trackerCheckLetExAbs(
                 }
             );
             forEach(mapGet(tr.utBoundSlotOwners, s), owners ->
-                forEach(owners, onm ->
+                forEachOwnerRope(owners, onm ->
                     if (mapContains(tr.utUnannActive, onm) && trackerSchemeHasFreeVar(ctx, tr, onm, fv)) {
                         ownersRev <- Cons(onm, @ownersRev)
                     }
                 )
             )
         } else {
-            forEach(@tr.utBoundNamedUsers, onm ->
-                if (mapContains(tr.utUnannActive, onm) && trackerSchemeHasFreeVar(ctx, tr, onm, fv)) {
-                    ownersRev <- Cons(onm, @ownersRev)
-                }
+            forEach(mapGet(tr.utBoundNamedOwners, fv), owners ->
+                forEachOwnerRope(owners, onm ->
+                    if (mapContains(tr.utUnannActive, onm) && trackerSchemeHasFreeVar(ctx, tr, onm, fv)) {
+                        ownersRev <- Cons(onm, @ownersRev)
+                    }
+                )
             )
         };
         match @ownersRev {
@@ -11259,9 +11380,13 @@ def inferProgramPass6And7(
     let unannActive: Map String Bool = mapNew();
     let unannPhSlot: Map String Int = mapNew();
     let activePhOwner: Map Int String = mapNew();
-    let boundSlotOwners: Map Int (List String) = mapNew();
+    let boundSlotOwners: Map Int OwnerRope = mapNew();
+    let boundNamedOwners: Map String OwnerRope = mapNew();
     let boundNamedUsers: Cell (List String) = cell Nil;
     let inBoundNamedUsers: Map String Bool = mapNew();
+    let delayedUnannSet: Map String Bool = mapNew();
+    let delayedTouchedSlots: Cell (List Int) = cell Nil;
+    let delayedSlotBlockers: Map Int (List OwnerRope) = mapNew();
     let curDefIdentCell: Cell String = cell "";
     let letFwdDefsRev: Cell (List String) = cell Nil;
     let letFwdDefsSet: Map String Bool = mapNew();
@@ -11274,8 +11399,12 @@ def inferProgramPass6And7(
         utUnannPhSlot: unannPhSlot,
         utActivePhOwner: activePhOwner,
         utBoundSlotOwners: boundSlotOwners,
+        utBoundNamedOwners: boundNamedOwners,
         utBoundNamedUsers: boundNamedUsers,
         utInBoundNamedUsers: inBoundNamedUsers,
+        utDelayedUnannSet: delayedUnannSet,
+        utDelayedTouchedSlots: delayedTouchedSlots,
+        utDelayedSlotBlockers: delayedSlotBlockers,
         utActuallySkipped: actuallySkipped,
         utLetFwdDefsRev: letFwdDefsRev,
         utLetFwdDefsSet: letFwdDefsSet,
@@ -12233,6 +12362,116 @@ def inferProgramPass6And7(
     let deferredTopWanted: Cell (List (WantedConstraint, Int)) = cell Nil;
     let deferredTopTailRev: Cell (List (WantedConstraint, Int)) = cell Nil;
     let delayedUnann: Cell (List String) = cell Nil;
+    let delayedUnannCount: Cell Int = cell 0;
+    let delayedSlotBlocker: Map Int String = mapNew();
+    let delayedSlotWaiters: Map Int OwnerRope = mapNew();
+    let delayedOwnerBlockedSlots: Map String (List Int) = mapNew();
+    let delayedNamedBlocker: Map String String = mapNew();
+    let delayedNamedWaiters: Map String (List String) = mapNew();
+    let delayedOwnerBlockedNamed: Map String (List String) = mapNew();
+    let delayedNamedWaiterCount: Cell Int = cell 0;
+    let delayedDirtyLeftBOwners: Cell (List String) = cell Nil;
+    let delayedIsBlocker = (onm: String) ->
+        mapContains(unannActive, onm) && !mapContains(delayedUnannSet, onm);
+    let delayedPushLeftBOwner = (onm: String) ->
+        if (mapContains(delayedOwnerBlockedSlots, onm) || mapContains(delayedOwnerBlockedNamed, onm)) {
+            delayedDirtyLeftBOwners <- Cons(onm, @delayedDirtyLeftBOwners)
+        };
+    let delayedAttachSlotOwner = (slot: Int, onm: String) -> {
+        mapInsert(delayedSlotBlocker, slot, onm);
+        let cur = match mapGet(delayedOwnerBlockedSlots, onm) { Some(xs) -> xs, None -> Nil };
+        mapInsert(delayedOwnerBlockedSlots, onm, Cons(slot, cur))
+    };
+    let delayedAttachNamedOwner = (fv: String, onm: String) -> {
+        mapInsert(delayedNamedBlocker, fv, onm);
+        let cur = match mapGet(delayedOwnerBlockedNamed, onm) { Some(xs) -> xs, None -> Nil };
+        mapInsert(delayedOwnerBlockedNamed, onm, Cons(fv, cur))
+    };
+    let delayedFindBlockerForSlot = (slot: Int, fv: String) -> {
+        let phHit = match mapGet(activePhOwner, slot) {
+            Some(onm) ->
+                if (delayedIsBlocker(onm) && match substGetSlot(ctx.subst, slot) { None -> true, Some(_) -> false }) {
+                    if (!mapContains(delayedSlotBlockers, slot)) {
+                        mapInsert(delayedSlotBlockers, slot, Nil)
+                    };
+                    tySubstWatchSlot(ctx.subst, slot);
+                    Some(onm)
+                } else None,
+            None -> None,
+        };
+        match phHit {
+            Some(onm) -> Some(onm),
+            None -> {
+                let rawStack = match mapGet(delayedSlotBlockers, slot) {
+                    Some(xs) -> xs,
+                    None -> {
+                        let init = match mapGet(boundSlotOwners, slot) {
+                            Some(r) -> Cons(r, Nil),
+                            None -> Nil,
+                        };
+                        mapInsert(delayedSlotBlockers, slot, init);
+                        tySubstWatchSlot(ctx.subst, slot);
+                        init
+                    },
+                };
+                let stack: Cell (List (List OwnerRope)) = cell Cons(rawStack, Nil);
+                let keptRev: Cell (List OwnerRope) = cell Nil;
+                let found = cell None;
+                let done = cell false;
+                while (!@done) {
+                    match @stack {
+                        Nil -> done <- true,
+                        Cons(Nil, outer) -> stack <- outer,
+                        Cons(Cons(node, rest), outer) -> {
+                            stack <- Cons(rest, outer);
+                            match node {
+                                OrEmpty -> (),
+                                OrCat(l, rt) -> stack <- Cons(Cons(l, Cons(rt, Nil)), Cons(rest, outer)),
+                                OrList(xs) -> stack <- Cons(xs, Cons(rest, outer)),
+                                OrOne(onm) ->
+                                    if (delayedIsBlocker(onm)) {
+                                        if (trackerSchemeHasFreeVar(ctx, unannTr, onm, fv)) {
+                                            found <- Some(onm);
+                                            let nextStack: Cell (List OwnerRope) = cell (@keptRev);
+                                            forEach(Cons(rest, outer), xs -> match xs {
+                                                Nil -> (),
+                                                _ -> nextStack <- Cons(OrList(xs), @nextStack),
+                                            });
+                                            mapInsert(delayedSlotBlockers, slot, Cons(OrOne(onm), @nextStack));
+                                            done <- true
+                                        } else {
+                                            keptRev <- Cons(OrOne(onm), @keptRev)
+                                        }
+                                    },
+                            }
+                        },
+                    }
+                };
+                match @found {
+                    Some(onm) -> Some(onm),
+                    None -> {
+                        mapInsert(delayedSlotBlockers, slot, listRev(@keptRev));
+                        None
+                    },
+                }
+            },
+        }
+    };
+    let delayedFindBlockerForNamed = (fv: String) -> {
+        match mapGet(boundNamedOwners, fv) {
+            Some(owners) -> {
+                let found = cell None;
+                let _ = anyOwnerRope(owners, onm ->
+                    if (delayedIsBlocker(onm) && trackerSchemeHasFreeVar(ctx, unannTr, onm, fv)) {
+                        found <- Some(onm);
+                        true
+                    } else false
+                );
+                @found
+            },
+            None -> None,
+        }
+    };
     let rigCounter: Cell Int = cell 0;
     let rigDefCounter: Cell Int = cell 0;
     let allRigUnren: Map String Type = mapNew();
@@ -12322,6 +12561,7 @@ def inferProgramPass6And7(
             } else { match mapGet(pass5ErrsByIdent, d.ident) {
             Some(p5Err) -> {
                 let _ = mapRemove(unannActive, d.ident);
+                delayedPushLeftBOwner(d.ident);
                 let _ = mapRemove(placeholders, d.ident);
                 let fallbackScm = ScmMono(tyError());
                 mapInsert(baseMap, d.ident, fallbackScm);
@@ -12371,6 +12611,7 @@ def inferProgramPass6And7(
                     );
                     recordDefConceptDeps(d.ident, ok.pdiMatchedInsts, ok.pdiUnresolvedConcepts);
                     let _ = mapRemove(unannActive, d.ident);
+                    delayedPushLeftBOwner(d.ident);
                     mapInsert(baseMap, d.ident, ok.pdiGeneralScm);
                     if (mapContains(ctx.mutGlobalValSet, d.ident)) {
                         let zBody = zonkType(ctx.subst, schemeBody(ok.pdiGeneralScm));
@@ -12594,10 +12835,12 @@ def inferProgramPass6And7(
                     let annotSchemeUnchanged = cell false;
                     trackerFlushTouchedUnann(ctx, unannTr);
                     let savedTouched = tySubstBeginTxn(ctx.subst);
+                    let savedTouchedNamed = @ctx.subst.tsTouchedNamed;
                     let savedRigChecks = @allRigChecksRev;
                     let savedDeferredTopWanted = @deferredTopWanted;
                     let savedDeferredTopTailRev = @deferredTopTailRev;
                     let savedDelayedUnann = @delayedUnann;
+                    let addedDelayed = cell false;
                     let savedPass6Constraints = @pass6Constraints;
                     let savedInstAutoChecks = @ctx.deferredInstAutoChecksRev;
                     let flushedInTxn = cell false;
@@ -12614,7 +12857,7 @@ def inferProgramPass6And7(
                                 trackerFlushTouchedUnann(ctx, unannTr);
                                 let seenPh: Map String Bool = mapNew();
                                 let pushActivePh = (unm: String) ->
-                                    if (unm != d.ident && mapContains(unannActive, unm) && !listContainsStr(@delayedUnann, unm) && !mapContains(seenPh, unm)) {
+                                    if (unm != d.ident && mapContains(unannActive, unm) && !mapContains(delayedUnannSet, unm) && !mapContains(seenPh, unm)) {
                                         mapInsert(seenPh, unm, true);
                                         forEach(mapGet(placeholders, unm), uph -> activePhTysRev <- Cons(uph, @activePhTysRev))
                                     };
@@ -12677,23 +12920,25 @@ def inferProgramPass6And7(
                                             mapInsert(baseMap, d.ident, gscm);
                                             trackerIndexBoundUnann(ctx, unannTr, d.ident);
                                             match otherFtvsList {
-                                                Cons(_, _) -> delayedUnann <- Cons(d.ident, @delayedUnann),
+                                                Cons(_, _) -> {
+                                                    delayedUnann <- Cons(d.ident, @delayedUnann);
+                                                    mapInsert(delayedUnannSet, d.ident, true);
+                                                    delayedUnannCount <- @delayedUnannCount + 1;
+                                                    addedDelayed <- true
+                                                },
                                                 Nil -> (),
                                             }
                                         } else {
                                             let _ = mapRemove(unannActive, d.ident);
                                             ()
                                         };
-                                        match @delayedUnann {
-                                            Cons(_, _) -> {
-                                                forEach(schemeConstraints(gscm), (pc: ConstraintSpec) ->
-                                                    pass6Constraints <- Cons(pc, @pass6Constraints)
-                                                );
-                                                forEach(ow, (wc: WantedConstraint) ->
-                                                    pass6Constraints <- Cons(ConstraintSpec { conceptName: wc.wcConcept, typeArgs: wc.wcArgs }, @pass6Constraints)
-                                                )
-                                            },
-                                            Nil -> (),
+                                        if (@delayedUnannCount > 0) {
+                                            forEach(schemeConstraints(gscm), (pc: ConstraintSpec) ->
+                                                pass6Constraints <- Cons(pc, @pass6Constraints)
+                                            );
+                                            forEach(ow, (wc: WantedConstraint) ->
+                                                pass6Constraints <- Cons(ConstraintSpec { conceptName: wc.wcConcept, typeArgs: wc.wcArgs }, @pass6Constraints)
+                                            )
                                         };
                                         gscm
                                     },
@@ -12712,7 +12957,10 @@ def inferProgramPass6And7(
                                         match otherFtvsList {
                                             Cons(_, _) -> {
                                                 if (any(mFree, fv -> !listContainsStr(mbound, fv) && mapContains(seenFtv, fv))) {
-                                                    delayedUnann <- Cons(d.ident, @delayedUnann)
+                                                    delayedUnann <- Cons(d.ident, @delayedUnann);
+                                                    mapInsert(delayedUnannSet, d.ident, true);
+                                                    delayedUnannCount <- @delayedUnannCount + 1;
+                                                    addedDelayed <- true
                                                 }
                                             },
                                             Nil -> (),
@@ -12731,6 +12979,7 @@ def inferProgramPass6And7(
                                 Err(seqErr)
                             } else {
                                 tySubstRollbackTxn(ctx.subst, savedTouched);
+                                ctx.subst.tsTouchedNamed <- savedTouchedNamed;
                                 clearDefPostScratchpad(ctx);
                                 resetDefControlScratchpad(ctx);
                                 ctx.wanted <- Nil;
@@ -12739,6 +12988,11 @@ def inferProgramPass6And7(
                                 allRigChecksRev <- savedRigChecks;
                                 deferredTopWanted <- savedDeferredTopWanted;
                                 deferredTopTailRev <- savedDeferredTopTailRev;
+                                if (@addedDelayed) {
+                                    if (mapRemove(delayedUnannSet, d.ident)) {
+                                        delayedUnannCount <- @delayedUnannCount - 1
+                                    }
+                                };
                                 delayedUnann <- savedDelayedUnann;
                                 pass6Constraints <- savedPass6Constraints;
                                 ctx.deferredInstAutoChecksRev <- savedInstAutoChecks;
@@ -12752,6 +13006,7 @@ def inferProgramPass6And7(
                                     forEach(vecToList(mapKeys(unannActive)), onm -> trackerIndexBoundUnann(ctx, unannTr, onm))
                                 };
                                 let _ = mapRemove(unannActive, d.ident);
+                                delayedPushLeftBOwner(d.ident);
                                 let fallbackScm = match expAnnot {
                                     Some(escm) -> escm,
                                     None -> match expandExplicitSigQuiet(ctx, d, f) {
@@ -12817,7 +13072,7 @@ def inferProgramPass6And7(
                     };
                     let checkSigMatchesExplicit = () ->
                         if (@annotSchemeUnchanged) true
-                        else if (listContainsStr(@delayedUnann, d.ident)) false
+                        else if (mapContains(delayedUnannSet, d.ident)) false
                         else match expandExplicitSigQuiet(ctx, d, f) {
                             Some(expSig) -> schemesAlphaEqModModes(generalScm, expSig),
                             None -> false,
@@ -12835,77 +13090,285 @@ def inferProgramPass6And7(
                         )
                     };
                     // Backfill any earlier unannotated forward-referencing defs once their shared
-                    // type vars are no longer in `unannActive`, propagating constraints too.
+                    // type vars are no longer in `unannActive \ delayedUnannSet`, propagating constraints too.
                     trackerFlushTouchedUnann(ctx, unannTr);
-                    match @delayedUnann {
-                        Cons(_, _) -> {
-                            let stillDelayedRev = cell Nil;
-                            forEach(@delayedUnann, dnm -> {
-                                let upgraded = cell false;
-                                match mapGet(baseMap, dnm) {
-                                    Some(dscm) -> {
-                                        let zds = zonkScheme(ctx.subst, dscm);
-                                        let zbound = schemeTypeParams(zds);
-                                        let zbody = schemeBody(zds);
-                                        let dfvs = listFilter(ftvOrdered(zbody), fv -> !listContainsStr(zbound, fv));
-                                        let blocked = any(dfvs, fv -> {
-                                            let s = parseFreshTyVarSlot(fv);
-                                            if (s >= 0) {
-                                                let hitPh = match mapGet(activePhOwner, s) {
-                                                    Some(onm) ->
-                                                        onm != dnm
-                                                        && mapContains(unannActive, onm)
-                                                        && !listContainsStr(@delayedUnann, onm)
-                                                        && match substGetSlot(ctx.subst, s) { None -> true, Some(_) -> false },
-                                                    None -> false,
-                                                };
-                                                hitPh || match mapGet(boundSlotOwners, s) {
-                                                    Some(owners) -> any(owners, onm -> onm != dnm && mapContains(unannActive, onm) && !listContainsStr(@delayedUnann, onm) && trackerSchemeHasFreeVar(ctx, unannTr, onm, fv)),
-                                                    None -> false,
-                                                }
-                                            } else {
-                                                any(@boundNamedUsers, onm -> onm != dnm && mapContains(unannActive, onm) && !listContainsStr(@delayedUnann, onm) && trackerSchemeHasFreeVar(ctx, unannTr, onm, fv))
-                                            }
-                                        });
-                                        if (!blocked) {
-                                            upgraded <- true;
-                                            let _ = mapRemove(unannActive, dnm);
-                                            match dfvs {
-                                                Cons(_, _) -> {
-                                                    let matchedCsRev = cell Nil;
-                                                    forEach(@pass6Constraints, (pc: ConstraintSpec) -> {
-                                                        let zargs = zonkTypeList(ctx.subst, pc.typeArgs);
-                                                        if (any(ftvOrdered(TyTuple(zargs)), cfv -> listContainsStr(dfvs, cfv))) {
-                                                            matchedCsRev <- Cons(ConstraintSpec { conceptName: pc.conceptName, typeArgs: zargs }, @matchedCsRev)
-                                                        }
-                                                    });
-                                                    let allTps = listAppend(zbound, dfvs);
-                                                    let allCs = listAppend(schemeConstraints(zds), listRev(@matchedCsRev));
-                                                    let upScm = mkGeneralizedScheme(allTps, allCs, zbody);
-                                                    mapInsert(baseMap, dnm, upScm);
-                                                    if (mapContains(ctx.mutGlobalValSet, dnm)) {
-                                                        mapInsert(ctx.mutGlobalValTypes, dnm, zonkType(ctx.subst, schemeBody(upScm)))
-                                                    }
-                                                },
-                                                Nil ->
-                                                    if (mapContains(ctx.mutGlobalValSet, dnm)) {
-                                                        mapInsert(ctx.mutGlobalValTypes, dnm, zbody)
+                    if (@delayedUnannCount > 0) {
+                        let recheckRev: Cell (List String) = cell Nil;
+                        let unblockedSlots: Map Int Bool = mapNew();
+                        let unblockedNamed: Map String Bool = mapNew();
+                        let drainLeftBOwner = (onm: String) -> {
+                            match mapGet(delayedOwnerBlockedSlots, onm) {
+                                Some(slots) -> {
+                                    let _ = mapRemove(delayedOwnerBlockedSlots, onm);
+                                    forEach(slots, slot ->
+                                        if (mapContains(delayedSlotWaiters, slot)) {
+                                            let stillMine = match mapGet(delayedSlotBlocker, slot) {
+                                                Some(cur) -> cur == onm,
+                                                None -> false,
+                                            };
+                                            if (stillMine) {
+                                                match delayedFindBlockerForSlot(slot, freshSlotName(slot)) {
+                                                    Some(newOnm) -> delayedAttachSlotOwner(slot, newOnm),
+                                                    None -> {
+                                                        mapInsert(unblockedSlots, slot, true);
+                                                        let _ = mapRemove(delayedSlotBlocker, slot);
+                                                        let _ = mapRemove(delayedSlotBlockers, slot);
+                                                        forEach(mapGet(delayedSlotWaiters, slot), rw ->
+                                                            forEachOwnerRope(rw, w -> recheckRev <- Cons(w, @recheckRev))
+                                                        );
+                                                        let _ = mapRemove(delayedSlotWaiters, slot);
+                                                        ()
                                                     },
+                                                }
                                             }
                                         }
-                                    },
-                                    None -> upgraded <- true,
-                                };
-                                if (!@upgraded) { stillDelayedRev <- Cons(dnm, @stillDelayedRev) }
-                            });
-                            let remDelayed = listRev(@stillDelayedRev);
-                            delayedUnann <- remDelayed;
-                            match remDelayed {
-                                Nil -> pass6Constraints <- Nil,
-                                _ -> (),
+                                    )
+                                },
+                                None -> (),
+                            };
+                            match mapGet(delayedOwnerBlockedNamed, onm) {
+                                Some(fvs) -> {
+                                    let _ = mapRemove(delayedOwnerBlockedNamed, onm);
+                                    forEach(fvs, fv ->
+                                        if (mapContains(delayedNamedWaiters, fv)) {
+                                            let stillMine = match mapGet(delayedNamedBlocker, fv) {
+                                                Some(cur) -> cur == onm,
+                                                None -> false,
+                                            };
+                                            if (stillMine) {
+                                                match delayedFindBlockerForNamed(fv) {
+                                                    Some(newOnm) -> delayedAttachNamedOwner(fv, newOnm),
+                                                    None -> {
+                                                        mapInsert(unblockedNamed, fv, true);
+                                                        let _ = mapRemove(delayedNamedBlocker, fv);
+                                                        let ws = mapGet(delayedNamedWaiters, fv) ?? Nil;
+                                                        forEach(ws, w -> {
+                                                            recheckRev <- Cons(w, @recheckRev);
+                                                            delayedNamedWaiterCount <- @delayedNamedWaiterCount - 1
+                                                        });
+                                                        let _ = mapRemove(delayedNamedWaiters, fv);
+                                                        ()
+                                                    },
+                                                }
+                                            }
+                                        }
+                                    )
+                                },
+                                None -> (),
                             }
-                        },
-                        Nil -> (),
+                        };
+                        // First transfer pure `TyFresh -> TyFresh` redirects in O(1) without waking waiters.
+                        match @delayedTouchedSlots {
+                            Nil -> (),
+                            touchedSlots -> {
+                                delayedTouchedSlots <- Nil;
+                                forEach(touchedSlots, slot ->
+                                    if (mapContains(delayedSlotWaiters, slot)) {
+                                        let rootSlot = followFreshSlot(ctx.subst, slot);
+                                        if (rootSlot == slot) {
+                                            ()
+                                        } else if (rootSlot >= 0) {
+                                            let ws = mapGet(delayedSlotWaiters, slot) ?? OrEmpty;
+                                            let _ = mapRemove(delayedSlotWaiters, slot);
+                                            let _ = mapRemove(delayedSlotBlocker, slot);
+                                            let oldRootWs = mapGet(delayedSlotWaiters, rootSlot) ?? OrEmpty;
+                                            mapInsert(delayedSlotWaiters, rootSlot, ownerRopeCat(oldRootWs, ws));
+                                            match mapGet(delayedSlotBlockers, slot) {
+                                                Some(sbs) -> {
+                                                    let _ = mapRemove(delayedSlotBlockers, slot);
+                                                    match mapGet(delayedSlotBlockers, rootSlot) {
+                                                        Some(rbs) -> mapInsert(delayedSlotBlockers, rootSlot, ownerRopeListMerge(rbs, sbs)),
+                                                        None -> (),
+                                                    }
+                                                },
+                                                None -> (),
+                                            };
+                                            tySubstWatchSlot(ctx.subst, rootSlot);
+                                            if (!mapContains(delayedSlotBlocker, rootSlot)) {
+                                                match delayedFindBlockerForSlot(rootSlot, freshSlotName(rootSlot)) {
+                                                    Some(newOnm) -> delayedAttachSlotOwner(rootSlot, newOnm),
+                                                    None -> {
+                                                        mapInsert(unblockedSlots, rootSlot, true);
+                                                        let _ = mapRemove(delayedSlotBlocker, rootSlot);
+                                                        let _ = mapRemove(delayedSlotBlockers, rootSlot);
+                                                        forEach(mapGet(delayedSlotWaiters, rootSlot), rw ->
+                                                            forEachOwnerRope(rw, w -> recheckRev <- Cons(w, @recheckRev))
+                                                        );
+                                                        let _ = mapRemove(delayedSlotWaiters, rootSlot);
+                                                        ()
+                                                    },
+                                                }
+                                            }
+                                        } else {
+                                            let _ = mapRemove(delayedSlotBlocker, slot);
+                                            let _ = mapRemove(delayedSlotBlockers, slot);
+                                            forEach(mapGet(delayedSlotWaiters, slot), rw ->
+                                                forEachOwnerRope(rw, w -> recheckRev <- Cons(w, @recheckRev))
+                                            );
+                                            let _ = mapRemove(delayedSlotWaiters, slot);
+                                            ()
+                                        }
+                                    }
+                                )
+                            },
+                        };
+                        drainLeftBOwner(d.ident);
+                        match @delayedDirtyLeftBOwners {
+                            Nil -> (),
+                            dirtyOwners -> {
+                                delayedDirtyLeftBOwners <- Nil;
+                                forEach(dirtyOwners, drainLeftBOwner)
+                            },
+                        };
+                        if (@delayedNamedWaiterCount > 0 && mapLen(ctx.subst.tsNamed) != prevNamedLen) {
+                            forEach(vecToList(mapKeys(delayedNamedWaiters)), fv -> {
+                                forEach(mapGet(delayedNamedWaiters, fv) ?? Nil, w -> recheckRev <- Cons(w, @recheckRev))
+                            });
+                            mapClear(delayedNamedWaiters);
+                            mapClear(delayedNamedBlocker);
+                            delayedNamedWaiterCount <- 0
+                        };
+                        if (@addedDelayed) {
+                            recheckRev <- Cons(d.ident, @recheckRev)
+                        };
+                        match @recheckRev {
+                            Nil -> (),
+                            worklistRev -> {
+                                let seenRecheck: Map String Bool = mapNew();
+                                forEach(worklistRev, dnm ->
+                                    if (!mapContains(seenRecheck, dnm) && mapContains(delayedUnannSet, dnm)) {
+                                        mapInsert(seenRecheck, dnm, true);
+                                        match mapGet(baseMap, dnm) {
+                                            Some(dscm) -> {
+                                                let zds = zonkScheme(ctx.subst, dscm);
+                                                let zbound = schemeTypeParams(zds);
+                                                let zbody = schemeBody(zds);
+                                                let dfvs = listFilter(ftvOrdered(zbody), fv -> !listContainsStr(zbound, fv));
+                                                let remFvs = cell dfvs;
+                                                let foundBlocker = cell false;
+                                                let scanDone = cell false;
+                                                while (!@scanDone) {
+                                                    match @remFvs {
+                                                        Nil -> scanDone <- true,
+                                                        Cons(fv, restFvs) -> {
+                                                            remFvs <- restFvs;
+                                                            let s = parseFreshTyVarSlot(fv);
+                                                            if (s >= 0) {
+                                                                if (!mapContains(unblockedSlots, s)) {
+                                                                    let cachedHit = match mapGet(delayedSlotBlocker, s) {
+                                                                        Some(cached) ->
+                                                                            delayedIsBlocker(cached)
+                                                                            && (match mapGet(activePhOwner, s) {
+                                                                                Some(onm) -> onm == cached && match substGetSlot(ctx.subst, s) { None -> true, Some(_) -> false },
+                                                                                None -> false,
+                                                                            } || trackerSchemeHasFreeVar(ctx, unannTr, cached, fv)),
+                                                                        None -> false,
+                                                                    };
+                                                                    let blockerOpt = if (cachedHit) mapGet(delayedSlotBlocker, s) else {
+                                                                        let b = delayedFindBlockerForSlot(s, fv);
+                                                                        match b {
+                                                                            Some(newOnm) -> delayedAttachSlotOwner(s, newOnm),
+                                                                            None -> {
+                                                                                mapInsert(unblockedSlots, s, true);
+                                                                                let _ = mapRemove(delayedSlotBlocker, s);
+                                                                                let _ = mapRemove(delayedSlotBlockers, s);
+                                                                                ()
+                                                                            },
+                                                                        };
+                                                                        b
+                                                                    };
+                                                                    match blockerOpt {
+                                                                        Some(_) -> {
+                                                                            let ws = match mapGet(delayedSlotWaiters, s) { Some(xs) -> xs, None -> OrEmpty };
+                                                                            mapInsert(delayedSlotWaiters, s, ownerRopeCat(OrOne(dnm), ws));
+                                                                            foundBlocker <- true;
+                                                                            scanDone <- true
+                                                                        },
+                                                                        None -> (),
+                                                                    }
+                                                                }
+                                                            } else if (!mapContains(unblockedNamed, fv)) {
+                                                                let cachedHit = match mapGet(delayedNamedBlocker, fv) {
+                                                                    Some(cached) -> delayedIsBlocker(cached) && trackerSchemeHasFreeVar(ctx, unannTr, cached, fv),
+                                                                    None -> false,
+                                                                };
+                                                                let blockerOpt = if (cachedHit) mapGet(delayedNamedBlocker, fv) else {
+                                                                    let b = delayedFindBlockerForNamed(fv);
+                                                                    match b {
+                                                                        Some(newOnm) -> delayedAttachNamedOwner(fv, newOnm),
+                                                                        None -> {
+                                                                            mapInsert(unblockedNamed, fv, true);
+                                                                            let _ = mapRemove(delayedNamedBlocker, fv);
+                                                                            ()
+                                                                        },
+                                                                    };
+                                                                    b
+                                                                };
+                                                                match blockerOpt {
+                                                                    Some(_) -> {
+                                                                        let ws = match mapGet(delayedNamedWaiters, fv) { Some(xs) -> xs, None -> Nil };
+                                                                        mapInsert(delayedNamedWaiters, fv, Cons(dnm, ws));
+                                                                        delayedNamedWaiterCount <- @delayedNamedWaiterCount + 1;
+                                                                        foundBlocker <- true;
+                                                                        scanDone <- true
+                                                                    },
+                                                                    None -> (),
+                                                                }
+                                                            }
+                                                        },
+                                                    }
+                                                };
+                                                if (!@foundBlocker) {
+                                                    let _ = mapRemove(unannActive, dnm);
+                                                    if (mapRemove(delayedUnannSet, dnm)) {
+                                                        delayedUnannCount <- @delayedUnannCount - 1
+                                                    };
+                                                    match dfvs {
+                                                        Cons(_, _) -> {
+                                                            let matchedCsRev = cell Nil;
+                                                            match @pass6Constraints {
+                                                                Nil -> (),
+                                                                pcs -> {
+                                                                    let dfvsSet: Map String Bool = mapNew();
+                                                                    forEach(dfvs, fv -> mapInsert(dfvsSet, fv, true));
+                                                                    forEach(pcs, (pc: ConstraintSpec) -> {
+                                                                        let zargs = zonkTypeList(ctx.subst, pc.typeArgs);
+                                                                        if (any(ftvOrdered(TyTuple(zargs)), cfv -> mapContains(dfvsSet, cfv))) {
+                                                                            matchedCsRev <- Cons(ConstraintSpec { conceptName: pc.conceptName, typeArgs: zargs }, @matchedCsRev)
+                                                                        }
+                                                                    })
+                                                                },
+                                                            };
+                                                            let allTps = listAppend(zbound, dfvs);
+                                                            let allCs = listAppend(schemeConstraints(zds), listRev(@matchedCsRev));
+                                                            let upScm = mkGeneralizedScheme(allTps, allCs, zbody);
+                                                            mapInsert(baseMap, dnm, upScm);
+                                                            if (mapContains(ctx.mutGlobalValSet, dnm)) {
+                                                                mapInsert(ctx.mutGlobalValTypes, dnm, zonkType(ctx.subst, schemeBody(upScm)))
+                                                            }
+                                                        },
+                                                        Nil ->
+                                                            if (mapContains(ctx.mutGlobalValSet, dnm)) {
+                                                                mapInsert(ctx.mutGlobalValTypes, dnm, zbody)
+                                                            },
+                                                    }
+                                                }
+                                            },
+                                            None -> {
+                                                let _ = mapRemove(unannActive, dnm);
+                                                if (mapRemove(delayedUnannSet, dnm)) {
+                                                    delayedUnannCount <- @delayedUnannCount - 1
+                                                }
+                                            },
+                                        }
+                                    }
+                                );
+                                if (@delayedUnannCount == 0) {
+                                    delayedUnann <- Nil;
+                                    pass6Constraints <- Nil
+                                }
+                            },
+                        }
                     };
                     if (!@ctxNamedLeak && mapLen(ctx.subst.tsNamed) != prevNamedLen && substHasNamedLeak(ctx.subst)) {
                         ctxNamedLeak <- true
