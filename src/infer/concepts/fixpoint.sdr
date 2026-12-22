@@ -24,10 +24,10 @@ use infer.concepts.auto.buildCapAdjacency
 use infer.concepts.discharge.dischargeConstraint
 use infer.concepts.given.checkGivenAutoAgainstWantedCaps
 use infer.concepts.pending.{
-    solvePendingFieldsStep, dischargePendingFieldsProgress, reportFirstUnresolvedPendingField,
-    validatePendingNumLitsStep, validateOnePendingNumLit, NumLitVarEnv, numLitVarEnvNew,
-    isBinaryArithConcept, propagateNumLitKinds, improveSingleArithWanted,
-    improvePendingNumLitsFromWanted, defaultPendingNumLits
+    solveOnePendingField, solvePendingFieldsStep, dischargePendingFieldsProgress,
+    reportFirstUnresolvedPendingField, validatePendingNumLitsStep, validateOnePendingNumLit,
+    NumLitVarEnv, numLitVarEnvNew, isBinaryArithConcept, propagateNumLitKinds,
+    improveSingleArithWanted, improvePendingNumLitsFromWanted, defaultPendingNumLits
 }
 use infer.concepts.caps.finalizeCapsAndLocalAuto
 
@@ -279,11 +279,25 @@ def dischargeWantedWorklistRound(
         let hasPnls = vecLen(pnlArr) > 0;
         if (hasPnls) propagateNumLitKinds(ctx, numEnv, pnlSeedKeys, ws);
 
-        // Index pending fields by base fresh var so field resolution wakes chained arithmetic in O(N).
+        // Index pending fields by base fresh var so field resolution is O(dirty) instead of O(N^2)
+        // and wakes chained arithmetic / nested field projections directly.
+        let pfcArr: Vec PendingFieldConstraint = vecNew();
+        let pfcAlive: Vec Bool = vecNew();
+        let pfcInQueue: Vec Bool = vecNew();
         let pfcByBaseVar: Map Int (List Int) = mapNew();
         let pfcResVarTys: Vec (List (Int, Type)) = vecNew();
+        let dummyPfc = match @ctx.pendingFields {
+            Cons(p, _) -> p,
+            Nil -> PendingFieldConstraint {
+                pfcBaseTy: TyCon("Int"), pfcField: "", pfcResTy: TyCon("Int"),
+                pfcSpan: emptySpan(), pfcBaseSpan: emptySpan(), pfcCurMod: "", pfcIsCellProj: false,
+            },
+        };
         forEach(@ctx.pendingFields, (pfc: PendingFieldConstraint) -> {
-            let fi = vecLen(pfcResVarTys);
+            let fi = vecLen(pfcArr);
+            vecPush(pfcArr, pfc);
+            vecPush(pfcAlive, true);
+            vecPush(pfcInQueue, false);
             let resRev: Cell (List (Int, Type)) = cell Nil;
             collectFreshSlotVarTysRec(numEnv, zonkType(ctx.subst, pfc.pfcResTy), resRev);
             vecPush(pfcResVarTys, @resRev);
@@ -291,6 +305,7 @@ def dischargeWantedWorklistRound(
             collectFreshSlotVarTysRec(numEnv, zonkType(ctx.subst, pfc.pfcBaseTy), bRev);
             forEach(@bRev, ((bvk, _)) -> pushIntMapList(pfcByBaseVar, bvk, fi))
         });
+        let hasPfcs = vecLen(pfcArr) > 0;
 
         // Index active wanted constraints by all fresh slot keys they mention.
         let wArr: Vec WantedConstraint = vecNew();
@@ -413,7 +428,16 @@ def dischargeWantedWorklistRound(
                     };
                     if (didImp || substLen(ctx.subst) != prevSubLen) {
                         anyChanged <- true;
-                        let dirtyFieldIdxsRev: Cell (List Int) = cell Nil;
+                        let dirtyFieldQueue: Vec Int = vecNew();
+                        let enqueueDirtyFields = (vk: Int) -> match mapGet(pfcByBaseVar, vk) {
+                            Some(fis) -> forEach(fis, fi ->
+                                if (vecGetOr(pfcAlive, fi, false) && !vecGetOr(pfcInQueue, fi, false)) {
+                                    vecSet(pfcInQueue, fi, true);
+                                    vecPush(dirtyFieldQueue, fi)
+                                }
+                            ),
+                            None -> (),
+                        };
                         { for entry in vecGetOr(wVarTys, wi, Nil) { let _ = {
                             let (vk, vty) = entry;
                             let z = zonkType(ctx.subst, vty);
@@ -422,40 +446,65 @@ def dischargeWantedWorklistRound(
                                     let _ = validatePnlsForVar(vk)?;
                                 };
                                 wakeVar(vk);
-                                match mapGet(pfcByBaseVar, vk) {
-                                    Some(fis) -> forEach(fis, fi -> dirtyFieldIdxsRev <- Cons(fi, @dirtyFieldIdxsRev)),
-                                    None -> (),
+                                if (hasPfcs) enqueueDirtyFields(vk);
+                                let zvk = slotKeyForAnyFresh(numEnv, z);
+                                if (zvk != -1 && zvk != vk) {
+                                    wakeVar(zvk);
+                                    if (hasPfcs) enqueueDirtyFields(zvk)
                                 }
                             };
                             Ok(())
                         }?; }; () };
-                        match @dirtyFieldIdxsRev {
-                            Nil -> (),
-                            dfis -> {
-                                let preFieldSubLen = substLen(ctx.subst);
-                                let _ = solvePendingFieldsStep(ctx)?;
-                                if (substLen(ctx.subst) != preFieldSubLen) {
-                                    { for fi in dfis { let _ = {
-                                        for entry in vecGetOr(pfcResVarTys, fi, Nil) { let _ = {
-                                            let (rvk, rvty) = entry;
-                                            if (!typesEqual(zonkType(ctx.subst, rvty), rvty)) {
-                                                if (hasPnls) {
-                                                    let _ = validatePnlsForVar(rvk)?;
-                                                };
-                                                wakeVar(rvk)
+                        let dfqHead = cell 0;
+                        while (@dfqHead < vecLen(dirtyFieldQueue)) {
+                            let fi = vecGetOr(dirtyFieldQueue, @dfqHead, -1);
+                            dfqHead <- @dfqHead + 1;
+                            vecSet(pfcInQueue, fi, false);
+                            if (vecGetOr(pfcAlive, fi, false)) {
+                                let resolved = solveOnePendingField(ctx, vecGetOr(pfcArr, fi, dummyPfc))?;
+                                if (resolved) {
+                                    vecSet(pfcAlive, fi, false);
+                                    anyChanged <- true;
+                                    { for entry in vecGetOr(pfcResVarTys, fi, Nil) { let _ = {
+                                        let (rvk, rvty) = entry;
+                                        let rz = zonkType(ctx.subst, rvty);
+                                        if (!typesEqual(rz, rvty)) {
+                                            if (hasPnls) {
+                                                let _ = validatePnlsForVar(rvk)?;
                                             };
-                                            Ok(())
-                                        }?; };
+                                            wakeVar(rvk);
+                                            enqueueDirtyFields(rvk);
+                                            let rzvk = slotKeyForAnyFresh(numEnv, rz);
+                                            if (rzvk != -1 && rzvk != rvk) {
+                                                wakeVar(rzvk);
+                                                enqueueDirtyFields(rzvk)
+                                            }
+                                        };
                                         Ok(())
                                     }?; }; () }
                                 }
-                            },
+                            }
                         }
                     }
                 }
             }
         };
         let hitLimit = @steps >= maxWorkSteps;
+
+        // Write back surviving pending fields in exact original order.
+        if (hasPfcs) {
+            let remPfcsRev: Cell (List PendingFieldConstraint) = cell Nil;
+            let fi = cell 0;
+            let fn0 = vecLen(pfcArr);
+            while (@fi < fn0) {
+                let idx = @fi;
+                fi <- idx + 1;
+                if (vecGetOr(pfcAlive, idx, false)) {
+                    remPfcsRev <- Cons(vecGetOr(pfcArr, idx, dummyPfc), @remPfcsRev)
+                }
+            };
+            ctx.pendingFields <- listRev(@remPfcsRev)
+        };
 
         // Write back surviving pending numeric literals in exact original order.
         if (hasPnls) {
@@ -525,12 +574,18 @@ def dischargeWantedUntilStable(
             let next = dischargeWantedPass(ctx, workWs, given, originLogsOpt, autoOkCache)?;
             let passSubChanged = substLen(ctx.subst) != afterWorkSubLen;
             let didFieldAfter = if (workChanged || didField || passSubChanged) solvePendingFieldsStep(ctx)? else false;
+            let hasPnlsAfter = match @ctx.pendingNumLits { Nil -> false, _ -> true };
+            let didImpAfter =
+                if (hasPnlsAfter && (didField || didValNum || workChanged || passSubChanged || didFieldAfter))
+                    improvePendingNumLitsFromWanted(ctx, next)?
+                else false;
+            let didValAfter = if (didImpAfter) validatePendingNumLitsStep(ctx)? else false;
             cur <- next;
             round <- @round + 1;
-            if (!hitLimit && !passSubChanged && !didValNum2 && !didFieldAfter && wantedListsStructEqual(ctx.subst, workWs, next)) {
+            if (!hitLimit && !passSubChanged && !didValNum2 && !didFieldAfter && !didImpAfter && !didValAfter && wantedListsStructEqual(ctx.subst, workWs, next)) {
                 keepGoing <- false
             } else {
-                keepGoing <- didField || didValNum || workChanged || didValNum2 || didFieldAfter || !wantedListsStructEqual(ctx.subst, workWs, next) || substLen(ctx.subst) != prevSubLen
+                keepGoing <- didField || didValNum || workChanged || didValNum2 || didFieldAfter || didImpAfter || didValAfter || !wantedListsStructEqual(ctx.subst, workWs, next) || substLen(ctx.subst) != prevSubLen
             }
         } else {
             let didImpNum = improvePendingNumLitsFromWanted(ctx, prev)?;
