@@ -137,6 +137,7 @@ fi
 "$PYTHON" - "$ABS_SIDRA_BIN" "$TMP_DIR" "$EXE_EXT" "$SIDRA_RUNTIME" "$REPO_ROOT" <<'PYEOF'
 import importlib.util
 import json
+import re
 import os
 from pathlib import Path
 import subprocess
@@ -452,8 +453,9 @@ for mode_name, sub_src, expect_rc in [("chain_err", chain_err_sub, 1), ("chain_g
         )
         assert chk.returncode == expect_rc, f"{mode_name} J={jobs} rc={chk.returncode}: {chk.stdout} {chk.stderr}"
         if jobs in ("4", "8"):
-            # Verify parallel pads still hit cleanly without triggering a whole-program fallback retry
-            assert "hits=76" in chk.stderr, f"expected clean parallel pad hits=76 for {mode_name} J={jobs}, got:\n{chk.stderr}"
+            # Verify parallel pads (plus backward-caller `main`) still hit cleanly without triggering a whole-program fallback retry
+            m_hits = re.search(r"\bhits=(\d+)\b", chk.stderr)
+            assert m_hits and int(m_hits.group(1)) >= 77, f"expected clean parallel pad hits>=77 for {mode_name} J={jobs}, got:\n{chk.stderr}"
         chk_errs = json.loads(chk.stdout).get("errors", [])
 
         old_env = {k: os.environ.get(k) for k in ("SIDRA_JOBS", "SIDRA_HOME", "SIDRA_CACHE_DIR", "SIDRA_NO_COLOR")}

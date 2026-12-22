@@ -77,7 +77,7 @@ use infer.unify.{
     TtNone, TtScope, TtDefer, TtContract, TtAssert, PendingReifyEff,
     EffConstraint, EffSub, EffSubMinus, BoundaryScope, BoundaryEscapeCheck,
     ConceptQueryDep, recordConceptQuery, TySubst, tySubstNew,
-    substGet, substGetSlot, substInsert, substRemove, substHasNamedLeak, substHasGlobalModeLeak, typeHasNonModeOrFreshVar, renameGlobalModeVarsForPar, tySubstSetWatched, tySubstWatchSlot, tySubstTakeTouchedSlots,
+    substGet, substGetSlot, substInsert, substRemove, substHasNamedLeak, substHasGlobalModeLeak, typeHasNonModeOrFreshVar, renameGlobalModeVarsForPar, tySubstSetWatched, tySubstWatchSlot, tySubstTakeTouchedSlots, tySubstResetFast,
     tySubstBeginTxn, tySubstCommitTxn, tySubstRollbackTxn, tySubstMarkNumLit, prettyTypeForOrigin, UnannFtvTracker, PendingWarn,
     FrozenMap, freezeMap, freezeMapWithOverlay, freezeSet, frozenMapEmpty, frozenSetEmpty,
     ParFrozenCtx, ParInferSnapshot, emitInferWarn, LamFrame, InferCtx, currentEnclosingCaps,
@@ -103,7 +103,7 @@ use infer.pass6_core.{
     isFlexEffVarType, isFlexibleModeType, isAnyModeType,
     renameConstraintList, collectModeAndEffFtvsInType, typeListsExactEqual,
     mkGeneralizedScheme, mkFinalCheckedForm, replayPendingWarns, defFormIsAbs,
-    isClosedExplicitScheme, parInferClearNamedSubst,
+    isClosedExplicitScheme,
     hasNonModeTypeParams, isSimpleClosedMonoScheme, isScalarClosedMonoScheme,
     instOnlyModeVars,
     solveAndClearDefEffects,
@@ -7248,6 +7248,26 @@ def syncInstanceCapsFromBaseMap(
     }
 }
 
+def prepareCleanParSnapshot(
+    ctx: InferCtx,
+    fwdFrozenCtx: Cell ParFrozenCtx,
+    fwdBaseFrozen: FrozenMap Scheme,
+    fwdBaseDelta: Map String Scheme,
+    fwdGlobalValsDirty: Cell Bool,
+    fwdInstsDirty: Cell Bool
+): ParInferSnapshot = {
+    if (@fwdGlobalValsDirty) {
+        fwdFrozenCtx <- ParFrozenCtx { ..@fwdFrozenCtx, pfcGlobalValTypes: freezeGlobalValTypesSafe(ctx) };
+        fwdGlobalValsDirty <- false
+    };
+    if (@fwdInstsDirty) {
+        fwdFrozenCtx <- ParFrozenCtx { ..@fwdFrozenCtx, pfcInstByConcept: freezeInstByConceptForPar(ctx) };
+        fwdInstsDirty <- false
+    };
+    let deltaOpt = if (mapLen(fwdBaseDelta) > 0) Some(freezeMap(fwdBaseDelta)) else None;
+    buildParInferSnapshot(@fwdFrozenCtx, fwdBaseFrozen, deltaOpt)
+}
+
 def runCleanParBatch(
     ctx: InferCtx,
     fwdFrozenCtx: Cell ParFrozenCtx,
@@ -7259,20 +7279,64 @@ def runCleanParBatch(
     n: Int,
     jobs: Int
 ): MutArray (Option ParInferDefResult) = {
-    if (@fwdGlobalValsDirty) {
-        fwdFrozenCtx <- ParFrozenCtx { ..@fwdFrozenCtx, pfcGlobalValTypes: freezeGlobalValTypesSafe(ctx) };
-        fwdGlobalValsDirty <- false
-    };
-    if (@fwdInstsDirty) {
-        fwdFrozenCtx <- ParFrozenCtx { ..@fwdFrozenCtx, pfcInstByConcept: freezeInstByConceptForPar(ctx) };
-        fwdInstsDirty <- false
-    };
-    let deltaOpt = if (mapLen(fwdBaseDelta) > 0) Some(freezeMap(fwdBaseDelta)) else None;
-    let snap = buildParInferSnapshot(@fwdFrozenCtx, fwdBaseFrozen, deltaOpt);
+    let snap = prepareCleanParSnapshot(ctx, fwdFrozenCtx, fwdBaseFrozen, fwdBaseDelta, fwdGlobalValsDirty, fwdInstsDirty);
     let results = arrayNew(n, None);
     let diag = diagSnapshotErrorState();
     diagSetParallelActive(true);
     let _ = runInferBatch(snap, tasks, results, jobs, true);
+    diagSetParallelActive(false);
+    diagRestoreErrorState(diag);
+    results
+}
+
+def runCleanSccParBatch(
+    ctx: InferCtx,
+    fwdFrozenCtx: Cell ParFrozenCtx,
+    fwdBaseFrozen: FrozenMap Scheme,
+    fwdBaseDelta: Map String Scheme,
+    fwdGlobalValsDirty: Cell Bool,
+    fwdInstsDirty: Cell Bool,
+    tasks: List (Int, List Def),
+    n: Int,
+    jobs: Int
+): MutArray (Option (Option (List (String, Form)))) = {
+    let snap = prepareCleanParSnapshot(ctx, fwdFrozenCtx, fwdBaseFrozen, fwdBaseDelta, fwdGlobalValsDirty, fwdInstsDirty);
+    let results: MutArray (Option (Option (List (String, Form)))) = arrayNew(n, None);
+    let diag = diagSnapshotErrorState();
+    diagSetParallelActive(true);
+    let maxW = if (jobs > 8) 8 else jobs;
+    let effW = if (n < maxW) n else maxW;
+    let tPh = match getEnv("SIDRA_TIME_PHASES") { Some("1") -> true, _ -> false };
+    runParWorkerPool(
+        snap, tasks, effW, 1, tPh,
+        (wCtx, wBase, task: (Int, List Def)) -> {
+            let (tIdx, sccDefs) = task;
+            let sccCtx = cloneInferCtxForRecheckFast(wCtx);
+            let sccNames = listMap(sccDefs, (d: Def) -> d.ident);
+            let defsMap: Map String Def = mapWithCapacity(listLen(sccDefs) + 2);
+            forEach(sccDefs, (d: Def) -> mapInsert(defsMap, d.ident, d));
+            let formsMap: Map String Form = mapNew();
+            let resOpt = match inferCleanUnannSccs(sccCtx, mapNew(), formsMap, defsMap, sccNames, [sccNames], wBase) {
+                Ok(()) ->
+                    if (@sccCtx.parNeedSeq) None
+                    else {
+                        let outRev: Cell (List (String, Form)) = cell Nil;
+                        let allPresent = cell true;
+                        forEach(sccNames, unm -> match mapGet(formsMap, unm) {
+                            Some(nf) -> outRev <- Cons((unm, nf), @outRev),
+                            None -> allPresent <- false,
+                        });
+                        if (@allPresent) Some(listRev(@outRev)) else None
+                    },
+                Err(_) -> None,
+            };
+            (tIdx, resOpt)
+        },
+        (r: (Int, Option (List (String, Form)))) -> {
+            let (tIdx, resOpt) = r;
+            arraySet(results, tIdx, Some(resOpt))
+        }
+    );
     diagSetParallelActive(false);
     diagRestoreErrorState(diag);
     results
@@ -7439,10 +7503,10 @@ def recheckForwardCapCallers(
                     || mapContains(effFwdRecheckDefs, d.ident)
                     || match mapGet(expandedAnnots, d.ident) {
                         Some(escm) ->
-                            if (canonicalSchemeEncoding(finalScm) == canonicalSchemeEncoding(escm)) false
+                            if (schemesAlphaEqFast(finalScm, escm)) false
                             else {
                                 let stripped = stripPrePass6KnownCaps(ctx, placeholders, d.ident, finalScm);
-                                canonicalSchemeEncoding(stripped) != canonicalSchemeEncoding(escm)
+                                !schemesAlphaEqFast(stripped, escm)
                             },
                         None ->
                             if (mapContains(placeholders, d.ident)) unannSchemeNeedsFwdCapRecheck(ctx, placeholders, d.ident, finalScm)
@@ -7535,8 +7599,8 @@ def recheckForwardCapCallers(
                             };
                         let ranBeforeOrStale =
                             seedPostChg
-                            || (callerIdx >= 0 && seedIdx >= 0 && callerIdx < seedIdx)
-                            || callerSawStalePar;
+                            || if (mapContains(parRanDef, caller)) callerSawStalePar
+                               else (callerIdx >= 0 && seedIdx >= 0 && callerIdx < seedIdx);
                         if (ranBeforeOrStale) { enqueueEligible(caller) }
                     };
                 forEach(mapGet(callersOf, seedNm) ?? Nil, maybeEnq);
@@ -7792,43 +7856,54 @@ def recheckForwardCapCallers(
                                         while (@lIdx < nLvls) {
                                             let sccsInLvl = listRev(arrayGet(lvlBuckets, @lIdx));
                                             lIdx <- @lIdx + 1;
-                                            let parTasksRev: Cell (List ParInferTask) = cell Nil;
+                                            let parSccTasksRev: Cell (List (Int, List Def)) = cell Nil;
                                             let serialSccsRev: Cell (List (List String)) = cell Nil;
                                             let parN = cell 0;
-                                            forEach(sccsInLvl, sccNodes ->
-                                                match sccNodes {
-                                                    Cons(unm, Nil)
-                                                        if (!mapContains(ctx.mutGlobalValSet, unm)
-                                                            && !mapContains(implToInsts, unm)
-                                                            && !mapContains(effFwdRecheckDefs, unm)) ->
-                                                        match mapGet(defByIdent, unm) {
-                                                            Some(d) -> match d.item {
-                                                                ItForm(f) -> {
-                                                                    parTasksRev <- Cons(ParInferTask {
-                                                                        pitIdx: @parN, pitDef: d, pitForm: f, pitSeedScm: ScmSlot,
-                                                                        pitRetCaps: Nil, pitAnnotScmOpt: None, pitRecordQueries: false,
-                                                                    }, @parTasksRev);
-                                                                    parN <- @parN + 1
-                                                                },
-                                                                _ -> serialSccsRev <- Cons(sccNodes, @serialSccsRev),
-                                                            },
-                                                            None -> serialSccsRev <- Cons(sccNodes, @serialSccsRev),
+                                            let hasMultiPar = cell false;
+                                            forEach(sccsInLvl, sccNodes -> {
+                                                let hasGlobalOrImpl = any(sccNodes, unm ->
+                                                    mapContains(ctx.mutGlobalValSet, unm) || mapContains(implToInsts, unm)
+                                                );
+                                                if (hasGlobalOrImpl) {
+                                                    serialSccsRev <- Cons(sccNodes, @serialSccsRev)
+                                                } else {
+                                                    let defsRev: Cell (List Def) = cell Nil;
+                                                    let allOk = cell true;
+                                                    forEach(sccNodes, unm -> match mapGet(defByIdent, unm) {
+                                                        Some(d) -> match d.item {
+                                                            ItForm(_) -> defsRev <- Cons(d, @defsRev),
+                                                            _ -> allOk <- false,
                                                         },
-                                                    _ -> serialSccsRev <- Cons(sccNodes, @serialSccsRev),
+                                                        None -> allOk <- false,
+                                                    });
+                                                    if (@allOk) {
+                                                        match sccNodes {
+                                                            Cons(_, Cons(_, _)) -> hasMultiPar <- true,
+                                                            _ -> (),
+                                                        };
+                                                        parSccTasksRev <- Cons((@parN, listRev(@defsRev)), @parSccTasksRev);
+                                                        parN <- @parN + 1
+                                                    } else {
+                                                        serialSccsRev <- Cons(sccNodes, @serialSccsRev)
+                                                    }
                                                 }
-                                            );
-                                            if (@parN >= 4) {
+                                            });
+                                            if (@parN >= 4 || (@parN >= 2 && @hasMultiPar)) {
                                                 let (fcCell, fbMap) = ensureFwdFrozen();
-                                                let tasks = listRev(@parTasksRev);
-                                                let results = runCleanParBatch(cleanCtx, fcCell, fbMap, fwdBaseDelta, fwdGlobalValsDirty, fwdInstsDirty, tasks, @parN, jobs);
-                                                forEach(tasks, (task: ParInferTask) -> {
-                                                    let unm = task.pitDef.ident;
-                                                    match arrayGet(results, task.pitIdx) {
-                                                        Some(ParCleanForm(_, nf)) -> {
-                                                            mapInsert(preLoopCleanSkip, unm, true);
-                                                            publishAndPropagate(unm, nf.ty, Some(nf))
+                                                let sccTasks = listRev(@parSccTasksRev);
+                                                let results = runCleanSccParBatch(cleanCtx, fcCell, fbMap, fwdBaseDelta, fwdGlobalValsDirty, fwdInstsDirty, sccTasks, @parN, jobs);
+                                                forEach(sccTasks, sccTask -> {
+                                                    let (tIdx, sccDefs) = sccTask;
+                                                    let sccNames = listMap(sccDefs, (d: Def) -> d.ident);
+                                                    match arrayGet(results, tIdx) {
+                                                        Some(Some(nfs)) -> {
+                                                            forEach(nfs, pair -> {
+                                                                let (unm, nf) = pair;
+                                                                mapInsert(preLoopCleanSkip, unm, true);
+                                                                publishAndPropagate(unm, nf.ty, Some(nf))
+                                                            })
                                                         },
-                                                        _ -> runOneSccSerial([unm]),
+                                                        _ -> runOneSccSerial(sccNames),
                                                     }
                                                 });
                                                 forEach(listRev(@serialSccsRev), runOneSccSerial)
@@ -10318,7 +10393,8 @@ def parInferOneDef(
     };
     clearDefPostScratchpad(wCtx);
     wCtx.deferredInstAutoChecksRev <- Nil;
-    parInferClearNamedSubst(wCtx.subst);
+    tySubstResetFast(wCtx.subst, @wCtx.unique);
+    wCtx.unique <- 0;
     res
 }
 
@@ -10517,7 +10593,7 @@ def scanFormRecForPar(
             };
             SaSkipChildren
         },
-        ExContract(_, _) -> { hasContract <- true; SaContinue },
+        ExContract(_, _) -> SaContinue,
         ExLoopContract(_, _, _) -> { hasContract <- true; SaContinue },
         ExApply(callee, args) -> match callee.node {
             ExVar(nm) -> {
@@ -11377,6 +11453,23 @@ def inferProgramPass6And7(
         let freeRefsArr: MutArray (List String) = arrayNew(totalAllDefs, Nil);
         let simpleMonoOk: Map String Bool = mapWithCapacity(totalAllDefs);
         let scalarRetOk: Map String Bool = mapWithCapacity(totalAllDefs);
+        let typeHasNoNonModeVarsOrArr = (ty: Type) ->
+            !anyNode(ty, t -> match t {
+                TyVar(v) -> !isModeVarName(v),
+                TyFresh(s) -> !freshSlotIsMode(s),
+                TyArr(_, _, _, _) -> true,
+                _ -> false,
+            });
+        let typeHasNoVarsOrArrLocal = (ty: Type) ->
+            !anyNode(ty, t -> match t { TyVar(_) -> true, TyFresh(_) -> true, TyArr(_, _, _, _) -> true, _ -> false });
+        let isSimpleMonoNoRetMode = (scm: Scheme) ->
+            match schemeConstraints(scm) {
+                Cons(_, _) -> false,
+                Nil -> !hasNonModeTypeParams(scm) && match schemeBody(scm) {
+                    TyArr(_, _, ps, rt) -> typeHasNoVarsOrArrLocal(rt) && all(ps, typeHasNoNonModeVarsOrArr),
+                    t -> typeHasNoVarsOrArrLocal(t),
+                },
+            };
         let popIdx = cell 0;
         forEach(allDefs, (d: Def) -> {
             let idx = @popIdx;
@@ -11390,7 +11483,7 @@ def inferProgramPass6And7(
                                 let escm = enrichSeedWithPass5GlobalCaps(ctx, placeholders, d.ident, escm0);
                                 mapInsert(parSeedSchemes, d.ident, escm);
                                 mapInsert(parOrigSeedSchemes, d.ident, escm);
-                                if (isSimpleClosedMonoScheme(escm0)) {
+                                if (isSimpleClosedMonoScheme(escm0) || isSimpleMonoNoRetMode(escm0)) {
                                     mapInsert(simpleMonoOk, d.ident, true);
                                     if (isScalarClosedMonoScheme(escm0)) {
                                         mapInsert(scalarRetOk, d.ident, true)
@@ -11491,15 +11584,15 @@ def inferProgramPass6And7(
                                             Some(gty) -> hasAnyTypeVar(zonkType(ctx.subst, gty)),
                                             None -> true,
                                         };
-                                    let returnsModeFn = match schemeBody(seedScm) {
-                                        TyArr(_, _, _, TyArr(rm, _, _, _)) -> isFlexibleModeType(rm),
-                                        _ -> false,
+                                    let retHasFlexMode = match schemeBody(seedScm) {
+                                        TyArr(_, _, _, rt) -> anyNode(rt, t -> isFlexibleModeType(t)),
+                                        t -> anyNode(t, n -> isFlexibleModeType(n)),
                                     };
                                     if (isUnresGlobalVal) {
                                         globalValTasksRev <- Cons(task, @globalValTasksRev)
                                     } else if (pr.pprIsOmittedEffHof) {
                                         hofTasksRev <- Cons(task, @hofTasksRev)
-                                    } else if (hasNonModeTypeParams(seedScm) || returnsModeFn) {
+                                    } else if (hasNonModeTypeParams(seedScm) || retHasFlexMode) {
                                         polyTasksRev <- Cons(task, @polyTasksRev)
                                     } else {
                                         monoTasksRev <- Cons(task, @monoTasksRev)
@@ -11829,7 +11922,82 @@ def inferProgramPass6And7(
                     Nil -> (),
                     _ -> {
                         let tMono0 = if (tPh) monotonicNanos() else 0;
-                        let _ = runWave(monoTasks, baseFrozen, waveOverlay);
+                        let monoWId = runWave(monoTasks, baseFrozen, waveOverlay);
+                        let runMonoRetryRound = (roundTasks: List ParInferTask, curWId: Int) -> {
+                            let monoDirty: Map String Bool = mapNew();
+                            forEach(roundTasks, (task: ParInferTask) ->
+                                match arrayGet(resArr, task.pitIdx) {
+                                    Some(ParDefOk(ok)) if (ok.pdiSchemeChanged) -> mapInsert(monoDirty, task.pitDef.ident, true),
+                                    _ -> (),
+                                }
+                            );
+                            if (mapLen(monoDirty) == 0) (Nil, 0)
+                            else {
+                                let retryRev: Cell (List ParInferTask) = cell Nil;
+                                forEach(roundTasks, (task: ParInferTask) -> {
+                                    let idx = task.pitIdx;
+                                    let nm = task.pitDef.ident;
+                                    let refs = arrayGet(freeRefsArr, idx);
+                                    if (mapContains(monoDirty, nm)) {
+                                        match arrayGet(resArr, idx) {
+                                            Some(ParDefOk(ok)) if (ok.pdiSchemeChanged) -> {
+                                                mapInsert(waveOverlay, nm, ok.pdiGeneralScm);
+                                                mapInsert(parSeedSchemes, nm, ok.pdiGeneralScm);
+                                                mapInsert(waveUpdatedIdx, nm, idx);
+                                                mapInsert(parUpdatedWave, nm, curWId);
+                                                let isSelfRec = any(refs, r -> r == nm);
+                                                let hasOtherDirtyDep = any(refs, r -> r != nm && mapContains(monoDirty, r));
+                                                if (!isSelfRec && !hasOtherDirtyDep) {
+                                                    arraySet(resArr, idx, Some(ParDefOk(ParInferDefOk { ..ok, pdiSchemeChanged: false })))
+                                                } else {
+                                                    arraySet(resArr, idx, None);
+                                                    retryRev <- Cons(ParInferTask { ..task, pitSeedScm: ok.pdiGeneralScm }, @retryRev)
+                                                }
+                                            },
+                                            _ -> (),
+                                        }
+                                    }
+                                });
+                                let scanCallers = (ts: List ParInferTask) ->
+                                    forEach(ts, (task: ParInferTask) -> {
+                                        let nm = task.pitDef.ident;
+                                        if (!mapContains(monoDirty, nm)) {
+                                            match arrayGet(resArr, task.pitIdx) {
+                                                Some(ParDefOk(_)) -> {
+                                                    let refs = arrayGet(freeRefsArr, task.pitIdx);
+                                                    if (any(refs, r -> r != nm && mapContains(monoDirty, r))) {
+                                                        arraySet(resArr, task.pitIdx, None);
+                                                        let updatedSeed = mapGet(parSeedSchemes, nm) ?? task.pitSeedScm;
+                                                        retryRev <- Cons(ParInferTask { ..task, pitSeedScm: updatedSeed }, @retryRev)
+                                                    }
+                                                },
+                                                _ -> (),
+                                            }
+                                        }
+                                    });
+                                scanCallers(gvalWaveTasks);
+                                scanCallers(hofTasks);
+                                scanCallers(polyTasks);
+                                scanCallers(monoTasks);
+                                (listRev(@retryRev), mapLen(monoDirty))
+                            }
+                        };
+                        let mRound = cell 0;
+                        let curMTasks: Cell (List ParInferTask) = cell monoTasks;
+                        let curMWId = cell monoWId;
+                        while (!@parSawNamedLeak && @mRound < 3) {
+                            let (mRetry, nDirty) = runMonoRetryRound(@curMTasks, @curMWId);
+                            match mRetry {
+                                Nil -> mRound <- 3,
+                                _ -> {
+                                    mRound <- @mRound + 1;
+                                    let nextWId = runWave(mRetry, baseFrozen, waveOverlay);
+                                    if (tPh) eprintLn("[phase] mono_retry_r" + intToStr(@mRound) + "_n=" + intToStr(listLen(mRetry)) + " dirty=" + intToStr(nDirty));
+                                    curMTasks <- mRetry;
+                                    curMWId <- nextWId
+                                },
+                            }
+                        };
                         if (tPh) eprintLn("[phase] mono_wave_ms=" + intToStr((monotonicNanos() - tMono0) / 1000000))
                     },
                 }
@@ -11954,25 +12122,47 @@ def inferProgramPass6And7(
                             }
                         }
                     });
+                    let canDeferAt = (nm: String, idx: Int) ->
+                        !mapContains(promotedGlobals, nm)
+                        && !mapContains(ctx.mutGlobalValSet, nm)
+                        && !mapContains(waveUpdatedIdx, nm)
+                        && !mapContains(wave0UpdatedIdx, nm)
+                        && mapContains(parSeedSchemes, nm)
+                        && match arrayGet(resArr, idx) {
+                            Some(ParDefOk(ok)) -> !ok.pdiSchemeChanged,
+                            None -> true,
+                            _ -> false,
+                        };
+                    let fwdOnlySeen: Map String Bool = mapNew();
+                    let fwdOnlyQ: Cell (List (Int, String)) = cell Nil;
                     let q: Cell (List String) = cell seeds;
                     let fwdQ: Cell (List Int) = cell initFwds;
-                    while (match @q { Cons(_, _) -> true, Nil -> false } || match @fwdQ { Cons(_, _) -> true, Nil -> false }) {
+                    let invalFwdCaller = (cIdx: Int, cNm: String) -> {
+                        let deferC = canDeferAt(cNm, cIdx);
+                        arraySet(resArr, cIdx, None);
+                        if (!arrayGet(fwdScannedArr, cIdx)) {
+                            arraySet(fwdScannedArr, cIdx, true);
+                            fwdQ <- Cons(cIdx, @fwdQ)
+                        };
+                        if (deferC) {
+                            if (mapContains(allPhIdx, cNm) && !mapContains(fwdOnlySeen, cNm)) {
+                                mapInsert(fwdOnlySeen, cNm, true);
+                                fwdOnlyQ <- Cons((cIdx, cNm), @fwdOnlyQ)
+                            }
+                        } else if (!mapContains(dirtySet, cNm)) {
+                            mapInsert(dirtySet, cNm, true);
+                            q <- Cons(cNm, @q)
+                        }
+                    };
+                    while (match @q { Cons(_, _) -> true, Nil -> false }
+                           || match @fwdQ { Cons(_, _) -> true, Nil -> false }
+                           || match @fwdOnlyQ { Cons(_, _) -> true, Nil -> false }) {
                         match @fwdQ {
                             Cons(sIdx, fRest) -> {
                                 fwdQ <- fRest;
                                 forEach(arrayGet(freeRefsArr, sIdx), r2 -> match mapGet(allPhIdx, r2) {
                                     Some(pIdx2) if (sIdx < pIdx2) -> {
-                                        let canDeferBackwardCheck =
-                                            !mapContains(promotedGlobals, r2)
-                                            && !mapContains(ctx.mutGlobalValSet, r2)
-                                            && !mapContains(waveUpdatedIdx, r2)
-                                            && !mapContains(wave0UpdatedIdx, r2)
-                                            && mapContains(parSeedSchemes, r2)
-                                            && match arrayGet(resArr, pIdx2) {
-                                                Some(ParDefOk(ok)) -> !ok.pdiSchemeChanged,
-                                                None -> true,
-                                                _ -> false,
-                                            };
+                                        let canDeferBackwardCheck = canDeferAt(r2, pIdx2);
                                         arraySet(resArr, pIdx2, None);
                                         if (!arrayGet(fwdScannedArr, pIdx2)) {
                                             arraySet(fwdScannedArr, pIdx2, true);
@@ -11987,17 +12177,7 @@ def inferProgramPass6And7(
                                             // must be eagerly invalidated so they cannot commit `parCommittedFwdTargets[r2]`.
                                             forEach(mapGet(revEdges, r2) ?? Nil, pair -> {
                                                 let (cIdx, cNm) = pair;
-                                                if (cIdx < pIdx2) {
-                                                    arraySet(resArr, cIdx, None);
-                                                    if (!arrayGet(fwdScannedArr, cIdx)) {
-                                                        arraySet(fwdScannedArr, cIdx, true);
-                                                        fwdQ <- Cons(cIdx, @fwdQ)
-                                                    };
-                                                    if (!mapContains(dirtySet, cNm)) {
-                                                        mapInsert(dirtySet, cNm, true);
-                                                        q <- Cons(cNm, @q)
-                                                    }
-                                                }
+                                                if (cIdx < pIdx2) { invalFwdCaller(cIdx, cNm) }
                                             })
                                         } else if (!mapContains(dirtySet, r2)) {
                                             mapInsert(dirtySet, r2, true);
@@ -12007,23 +12187,33 @@ def inferProgramPass6And7(
                                     _ -> (),
                                 })
                             },
-                            Nil -> match @q {
-                                Cons(nm, rest) -> {
-                                    q <- rest;
-                                    forEach(mapGet(revEdges, nm) ?? Nil, pair -> {
+                            Nil -> match @fwdOnlyQ {
+                                Cons(foPair, foRest) -> {
+                                    fwdOnlyQ <- foRest;
+                                    let (pIdx2, r2) = foPair;
+                                    forEach(mapGet(revEdges, r2) ?? Nil, pair -> {
                                         let (cIdx, cNm) = pair;
-                                        arraySet(resArr, cIdx, None);
-                                        if (!arrayGet(fwdScannedArr, cIdx)) {
-                                            arraySet(fwdScannedArr, cIdx, true);
-                                            fwdQ <- Cons(cIdx, @fwdQ)
-                                        };
-                                        if (!mapContains(dirtySet, cNm)) {
-                                            mapInsert(dirtySet, cNm, true);
-                                            q <- Cons(cNm, @q)
-                                        }
+                                        if (cIdx < pIdx2) { invalFwdCaller(cIdx, cNm) }
                                     })
                                 },
-                                Nil -> (),
+                                Nil -> match @q {
+                                    Cons(nm, rest) -> {
+                                        q <- rest;
+                                        forEach(mapGet(revEdges, nm) ?? Nil, pair -> {
+                                            let (cIdx, cNm) = pair;
+                                            arraySet(resArr, cIdx, None);
+                                            if (!arrayGet(fwdScannedArr, cIdx)) {
+                                                arraySet(fwdScannedArr, cIdx, true);
+                                                fwdQ <- Cons(cIdx, @fwdQ)
+                                            };
+                                            if (!mapContains(dirtySet, cNm)) {
+                                                mapInsert(dirtySet, cNm, true);
+                                                q <- Cons(cNm, @q)
+                                            }
+                                        })
+                                    },
+                                    Nil -> (),
+                                },
                             },
                         }
                     }
@@ -12151,10 +12341,12 @@ def inferProgramPass6And7(
                         let (phTouched, depChanged) = parFastHitStaleCheck(ctx, d.ident, curDefIdx, refsArr, seqReferencedPh, unannPhSlot, seqChangedSchemes);
                         if (phTouched) parPass6PhTouchedCnt <- @parPass6PhTouchedCnt + 1;
                         if (depChanged) parPass6DepChangedCnt <- @parPass6DepChangedCnt + 1;
+                        arraySet(resArr, curDefIdx, None);
                         if (!phTouched && !depChanged) Some(PfOk(ok)) else None
                     },
                     Some(ParDefErr(pe)) -> {
                         let (phTouched, depChanged) = parFastHitStaleCheck(ctx, d.ident, curDefIdx, refsArr, seqReferencedPh, unannPhSlot, seqChangedSchemes);
+                        arraySet(resArr, curDefIdx, None);
                         if (!phTouched && !depChanged) Some(PfErr(pe)) else None
                     },
                     Some(ParDefNeedSeq(_)) -> { parPass6NeedSeqCnt <- @parPass6NeedSeqCnt + 1; None },
@@ -12214,7 +12406,7 @@ def inferProgramPass6And7(
                             )
                         )
                     );
-                    if (diagWarnSeq() == warnSeqBefore) {
+                    if (diagWarnSeq() == warnSeqBefore && !formHasContractOrAssert(f)) {
                         forEach(ccOpt, (cc: CheckCacheCtx) ->
                             forEach(mapGet(cc.ccFilePkgTags, d.dpos.fileId), pt ->
                                 if (mapContains(cc.ccWatchPkgs, pt) && !mapContains(cc.ccPkgHasUnann, pt)) {
@@ -12360,40 +12552,49 @@ def inferProgramPass6And7(
                     // to a globally unique scoped name `$rig_<id>_<uv>`, isolating it from both
                     // earlier and later `tsNamed` bindings (e.g. `let _t: a = 42`) and enabling
                     // exact end-of-Pass-6 skolem-escape checking.
-                    let renSub: Map String Type = mapNew();
-                    let curDefRigId = @rigDefCounter + 1;
-                    rigDefCounter <- curDefRigId;
-                    mapInsert(defRigIdByIdent, d.ident, curDefRigId);
-                    mapInsert(defByRigId, curDefRigId, d);
-                    let ownRigsRev: Cell (List (String, String)) = cell Nil;
-                    let userAnnotVs = listMap(rawAnnotVs, uv ->
-                        if (isModeVarName(uv)) uv
-                        else {
-                            let rid = @rigCounter + 1;
-                            rigCounter <- rid;
-                            let rnm = "$rig_" + intToStr(rid) + "_" + uv;
-                            let foreignNm = uv + "$" + intToStr(rid);
-                            mapInsert(renSub, uv, TyVar(rnm));
-                            mapInsert(allRigUnren, rnm, TyVar(uv));
-                            mapInsert(allRigOrig, rnm, uv);
-                            mapInsert(allRigForeignUnren, rnm, TyVar(foreignNm));
-                            mapInsert(allRigForeignOrig, rnm, foreignNm);
-                            mapInsert(allRigDefOwner, rnm, curDefRigId);
-                            ownRigsRev <- Cons((rnm, uv), @ownRigsRev);
-                            rnm
-                        }
-                    );
-                    match @ownRigsRev {
-                        Nil -> (),
-                        xs -> mapInsert(defOwnRigs, curDefRigId, xs),
-                    };
-                    let hasRen = mapLen(renSub) > 0;
-                    let givenCs = if (hasRen) renameConstraintList(rawGivenCs, renSub) else rawGivenCs;
-                    let instRetCaps = if (hasRen) renameConstraintList(rawRetCaps, renSub) else rawRetCaps;
-                    let annotBodyOpt = match rawAnnotBodyOpt {
-                        Some(abody) -> Some(if (hasRen) applyExplicitSubst(abody, renSub) else abody),
-                        None -> None,
-                    };
+                    let hasNonModeRig = any(rawAnnotVs, uv -> !isModeVarName(uv));
+                    let unannotatedForm0 = Form { pos: f.pos, ty: f.ty, annot: None, node: f.node };
+                    let (curDefRigId, userAnnotVs, givenCs, instRetCaps, annotBodyOpt, unannotatedForm) =
+                        if (!hasNonModeRig) {
+                            (0, rawAnnotVs, rawGivenCs, rawRetCaps, rawAnnotBodyOpt, unannotatedForm0)
+                        } else {
+                            let renSub: Map String Type = mapNew();
+                            let ridDef = @rigDefCounter + 1;
+                            rigDefCounter <- ridDef;
+                            mapInsert(defRigIdByIdent, d.ident, ridDef);
+                            mapInsert(defByRigId, ridDef, d);
+                            let ownRigsRev: Cell (List (String, String)) = cell Nil;
+                            let uavs = listMap(rawAnnotVs, uv ->
+                                if (isModeVarName(uv)) uv
+                                else {
+                                    let rid = @rigCounter + 1;
+                                    rigCounter <- rid;
+                                    let rnm = "$rig_" + intToStr(rid) + "_" + uv;
+                                    let foreignNm = uv + "$" + intToStr(rid);
+                                    mapInsert(renSub, uv, TyVar(rnm));
+                                    mapInsert(allRigUnren, rnm, TyVar(uv));
+                                    mapInsert(allRigOrig, rnm, uv);
+                                    mapInsert(allRigForeignUnren, rnm, TyVar(foreignNm));
+                                    mapInsert(allRigForeignOrig, rnm, foreignNm);
+                                    mapInsert(allRigDefOwner, rnm, ridDef);
+                                    ownRigsRev <- Cons((rnm, uv), @ownRigsRev);
+                                    rnm
+                                }
+                            );
+                            match @ownRigsRev {
+                                Nil -> (),
+                                xs -> mapInsert(defOwnRigs, ridDef, xs),
+                            };
+                            let hasRen = mapLen(renSub) > 0;
+                            let gcs = if (hasRen) renameConstraintList(rawGivenCs, renSub) else rawGivenCs;
+                            let irc = if (hasRen) renameConstraintList(rawRetCaps, renSub) else rawRetCaps;
+                            let abOpt = match rawAnnotBodyOpt {
+                                Some(abody) -> Some(if (hasRen) applyExplicitSubst(abody, renSub) else abody),
+                                None -> None,
+                            };
+                            let uf = if (hasRen) substFormTypeAnnotsRespectBound(unannotatedForm0, renSub) else unannotatedForm0;
+                            (ridDef, uavs, gcs, irc, abOpt, uf)
+                        };
                     let dMod = mapGet(ctx.mutDefModOwner, d.ident) ?? modulePrefixOf(d.ident);
                     resetDefScratchpad(ctx, dMod, d.ident, givenCs, userAnnotVs, outerCapOfAnnotBody(annotBodyOpt), ctxDefUsesEffects(ctx, d.ident), seqOmittedHofAnnot, hasAttrVerified(d.attrs), seqOmittedHofAnnot);
                     let seqTvKinds: Map String Kind = mapNew();
@@ -12404,8 +12605,6 @@ def inferProgramPass6And7(
                     });
                     seedDefWantedRetCaps(ctx, instRetCaps, d.dpos);
                     curDefIdentCell <- d.ident;
-                    let unannotatedForm0 = Form { pos: f.pos, ty: f.ty, annot: None, node: f.node };
-                    let unannotatedForm = if (hasRen) substFormTypeAnnotsRespectBound(unannotatedForm0, renSub) else unannotatedForm0;
                     let env0 = TypeEnv { locals: Nil, localDepths: Nil, base: EnvBaseMap(baseMap) };
                     let annotSchemeUnchanged = cell false;
                     trackerFlushTouchedUnann(ctx, unannTr);
@@ -12788,6 +12987,7 @@ def inferProgramPass6And7(
         + " dep_chg=" + intToStr(@parPass6DepChangedCnt)
         + " ph_touch=" + intToStr(@parPass6PhTouchedCnt));
     diagClearParallelRecords();
+    parResults <- None;
     ctx.unannTracker <- None;
     forEach(vecToList(mapKeys(ctx.mutGlobalValTypes)), gn ->
         forEach(mapGet(ctx.mutGlobalValTypes, gn), gv ->
