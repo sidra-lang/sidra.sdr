@@ -7652,7 +7652,7 @@ def makePreCtx(cp: core.ir.CoreProgram, debugInfo: Bool): build_cache.CguPreCach
         mapNew(), mapNew(), mapNew(), mapNew(), mapNew(),
         false, None, debugInfo, "/tmp",
         false, false, false, "", false, false, false,
-        mapNew(), mapNew(), false, None, mapNew(), None,
+        mapNew(), mapNew(), false, None, mapNew(), mapNew(), mapNew(), None,
         mapNew(), mapNew(), mapNew(), mapNew(), mapNew(), mapNew(), mapNew(),
         emptyInlineCellPlan(), mapNew()
     )
@@ -29531,7 +29531,7 @@ for fn_sub in ["pureMath", "colorCode"]:
 
 for fn_sub in ["sumBigRec", "exprTagScore", "unwrapSmall", "readGlobalCell"]:
     hdr = get_fn(fn_sub).splitlines()[0]
-    assert "willreturn memory(read)" in hdr, f"{fn_sub} missing willreturn memory(read): {hdr}"
+    assert "willreturn memory(read)" in hdr or "willreturn memory(argmem: read)" in hdr, f"{fn_sub} missing willreturn memory(read|argmem: read): {hdr}"
     assert "memory(none)" not in hdr, f"{fn_sub} must NOT have memory(none): {hdr}"
 
 for fn_sub in ["safeDiv", "bumpGlobalCell", "twoSharedFail", "callShadowedStrLen"]:
@@ -30429,7 +30429,7 @@ assert 'notail call void @.poll()' in wc_body[wcr:wct], f"walkClosure must poll 
 #      and walkLoopCond must poll between recursive call in while-condition and shortWrap in while-body while preserving tail call
 assert has_entry_poll(fn_body('arrFilledTwice')), "arrFilledTwice calling arrayNew fill loop must retain entry poll"
 assert has_entry_poll(fn_body('bulkCopiedTwice')), "bulkCopiedTwice calling copyBytes must retain entry poll"
-assert has_entry_poll(fn_body('compareTwice')), "compareTwice calling runtime string comparisons must retain entry poll"
+assert not has_entry_poll(fn_body('compareTwice')) and "willreturn memory(argmem: read)" in fn_body('compareTwice').splitlines()[0], f"compareTwice calling pure argmem:read string comparisons should elide entry poll:\n{fn_body('compareTwice')}"
 assert has_entry_poll(fn_body('readArgTwice')), "readArgTwice calling sys.env.argAt/sysArgv must retain entry poll"
 cb_body = fn_body('__sdr_cb_shortWrap')
 assert 'notail call void @.poll()' in cb_body, f"C callback trampoline for elided shortWrap must poll: {cb_body}"
@@ -30685,14 +30685,17 @@ for nm in ['pureLeaf', 'pureMid', 'pureTop']:
 # (b) Interprocedural memory(read) across caller/callee (incl. direct-memcmp String ==/!=) + slimmed fastcc
 for nm in ['readLeaf', 'readCaller', 'strEqLeaf', 'strEqCaller']:
     hdr = fn_header(ir, r'@"?__sdr_fn_(?:\$root\.)?' + nm + r'"?\(')
-    assert 'willreturn memory(read)' in hdr, f"{nm} expected willreturn memory(read): {hdr}"
+    assert 'willreturn memory(read)' in hdr or 'willreturn memory(argmem: read)' in hdr, f"{nm} expected willreturn memory(read|argmem: read): {hdr}"
     assert 'fastcc ' in hdr and '%fvs' not in hdr, f"{nm} expected fastcc without dead %fvs: {hdr}"
 
-# (c) Trapping / mutating / allocating / hashString callers must NOT get willreturn memory(...); stay fastcc without %fvs
-for nm in ['divCaller', 'mutCaller', 'allocCaller', 'hashCaller']:
+# (c) Trapping / mutating / allocating callers must NOT get willreturn memory(...); stay fastcc without %fvs
+for nm in ['divCaller', 'mutCaller', 'allocCaller']:
     hdr = fn_header(ir, r'@"?__sdr_fn_(?:\$root\.)?' + nm + r'"?\(')
     assert 'willreturn' not in hdr and 'memory(' not in hdr, f"{nm} must NOT get willreturn/memory: {hdr}"
     assert 'fastcc ' in hdr and '%fvs' not in hdr, f"{nm} (fnFvs==Nil, non-region) should get fastcc without %fvs: {hdr}"
+hash_hdr = fn_header(ir, r'@"?__sdr_fn_(?:\$root\.)?hashCaller"?\(')
+assert 'willreturn memory(argmem: read)' in hash_hdr or 'willreturn memory(read)' in hash_hdr, f"hashCaller expected willreturn memory(argmem: read|read): {hash_hdr}"
+assert 'fastcc ' in hash_hdr and '%fvs' not in hash_hdr, f"hashCaller should get fastcc without %fvs: {hash_hdr}"
 
 # (d) GC-free captured closure gets ptr readonly %fvs + willreturn memory(read); mutating closure keeps %fvs without readonly/readnone
 pure_cls_hdr = fn_header(ir, r'makePureClosure\.inner\.closure\.')
@@ -30701,7 +30704,7 @@ assert re.search(r'ptr [^,)]*\breadonly\b[^,)]*%fvs\)', pure_cls_hdr), f"pure cl
 
 mut_cls_hdr = fn_header(ir, r'makeMutClosure\.inner\.closure\.')
 assert 'willreturn' not in mut_cls_hdr and 'memory(' not in mut_cls_hdr, f"mut closure must NOT get willreturn/memory: {mut_cls_hdr}"
-assert re.search(r'ptr (?:noundef )?%fvs\)', mut_cls_hdr), f"mut closure must keep %fvs without readonly/readnone: {mut_cls_hdr}"
+assert re.search(r'ptr (?:noundef )?(?:nocapture )?%fvs\)', mut_cls_hdr), f"mut closure must keep %fvs without readonly/readnone: {mut_cls_hdr}"
 assert not re.search(r'read(?:only|none)[^,)]*%fvs\)', mut_cls_hdr), f"mut closure must NOT get readonly/readnone on %fvs: {mut_cls_hdr}"
 
 # (e) Debug -g mode withholds willreturn/memory and ptr readonly %fvs
@@ -35407,7 +35410,7 @@ hdr_imm = fn_def(ir, "sumImm").splitlines()[0]
 assert "dereferenceable_or_null(8) align 8 readonly" in hdr_imm and "nonnull" not in hdr_imm, f"ImmArray Int param expected dereferenceable_or_null(8) align 8 readonly: {hdr_imm}"
 
 hdr_lmut = fn_def(ir, "lenMutNoCap").splitlines()[0]
-assert "dereferenceable_or_null(8) align 8 nocapture %arg0" in hdr_lmut and "nonnull" not in hdr_lmut and "readonly" not in hdr_lmut.split("%arg0")[0], f"MutArray lenMutNoCap expected dereferenceable_or_null(8) align 8 nocapture without readonly: {hdr_lmut}"
+assert "dereferenceable_or_null(8) align 8 readonly nocapture %arg0" in hdr_lmut and "nonnull" not in hdr_lmut and "willreturn memory(argmem: read)" in hdr_lmut, f"MutArray lenMutNoCap expected dereferenceable_or_null(8) align 8 readonly nocapture + memory(argmem: read): {hdr_lmut}"
 
 hdr_mut = fn_def(ir, "touchMut").splitlines()[0]
 assert "dereferenceable_or_null(8) align 8" in hdr_mut and "nonnull" not in hdr_mut and "readonly" not in hdr_mut.split("%arg0")[0], f"MutArray param must NOT get readonly or nonnull: {hdr_mut}"
@@ -35455,7 +35458,7 @@ for wb_fn in ("setFirstStr", "wrapSetFirstStr"):
 
 hdr_nr_imm = fn_def(ir, "takeImmNonReg").splitlines()[0]
 p0_nr_imm = fn_params(hdr_nr_imm)[0]
-assert "readonly" not in p0_nr_imm, f"non-regular recursive ImmArray param0 must drop readonly cleanly without stack overflow: {hdr_nr_imm}"
+assert "willreturn memory(argmem: read)" in hdr_nr_imm and "readonly" in p0_nr_imm, f"non-regular recursive ImmArray param0 in pure argmem:read fn should compile without overflow and get readonly: {hdr_nr_imm}"
 
 for ret_str_fn in ("emptyIdentityLeft", "concatEmptyStr", "wrapSomeEmptyConcat"):
     hdr_rs = fn_def(ir, ret_str_fn).splitlines()[0]
@@ -35596,7 +35599,7 @@ for d in decls:
     params_d = d.split("(", 1)[1].rsplit(")", 1)[0].split(", ")
     assert "dereferenceable_or_null(8) align 8 readonly nocapture" in params_d[0] and "nonnull" not in params_d[0], f"declare bad String attrs: {d}"
     assert "dereferenceable_or_null(20) align 8 readonly nocapture" in params_d[1] and "nonnull" not in params_d[1], f"declare bad PairBox attrs: {d}"
-    assert "willreturn memory(read)" in d, f"declare missing willreturn memory(read): {d}"
+    assert "willreturn memory(read)" in d or "willreturn memory(argmem: read)" in d, f"declare missing willreturn memory(read|argmem: read): {d}"
 PYEOF
 else
     (cd "$T102_MC" && SIDRA_CACHE_DIR="$T102_MC/cache" "$T102_SIDRA_ABS" build -O2 --runtime "$T102_RT_ABS" -o "$T102_MC/app$EXE_EXT")
@@ -35667,6 +35670,7 @@ PASS=$((PASS + 1))
 
 # 106. P7.6 LLVM Internal ABI, CFG Simplification, Stack Ptr Cell & Safepoint Pruning
 SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p7_6_llvm_abi_cfg.sh
+SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/llvm_attrs_safepoint_elision.sh
 PASS=$((PASS + 1))
 
 # 107. P7.7 Pass 6 FrozenMap Snapshots & Relaxed Parallel Inference
@@ -36175,7 +36179,9 @@ m_sh = re.search(r"define [^\n]*@__sdr_fn_shadowedWithForeign\([^\n]*\n(.*?)\n\}
 assert m_sh, "missing shadowedWithForeign"
 assert "launder.invariant.group" not in m_sh.group(1), "shadowed withForeignPtr must NOT stack-promote escaping closure"
 m_wf = re.search(r'define [^\n]*@"?__sdr_fn_(?:\$root\.)?withForeignPtr"?\(([^\n]*)\)', neg_ir)
-assert m_wf and "nocapture" not in m_wf.group(1), f"shadowed withForeignPtr param must NOT be nocapture: {m_wf.group(1) if m_wf else None}"
+assert m_wf, "missing shadowed withForeignPtr"
+wf_params = [p.strip() for p in m_wf.group(1).split(",")]
+assert len(wf_params) >= 2 and "nocapture" not in wf_params[1], f"shadowed withForeignPtr callback param must NOT be nocapture: {m_wf.group(1)}"
 PYEOF
 assert_eq "sys_poll_all" "SYS_POLL_ALL_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 SIDRA_THREADS=4 "$T122_DIR/sys_poll_test$EXE_EXT")"
 if [ "$(uname -s)" = "Darwin" ]; then
