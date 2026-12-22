@@ -46,7 +46,7 @@ use ast.{
     Plate, eachChild, anyChild, anyNode, mapChildren
 }
 use ast.walk.{CwOuter, mkScopeOpts, SaContinue, SaStop, boundMapFromList, anyFormScoped}
-use parser.{parseFileModuleInFile, parseFileModuleInFileMulti, parseFileModuleInFileMultiRaw, formatRawParseFailure, RawParseFailure, defContainsTry}
+use parser.{parseFileModuleInFile, parseFileModuleInFileMulti, parseFileModuleInFileMultiRaw, formatRawParseFailure, RawParseFailure}
 use builtins.isFreestandingMode
 use infer.{preludePrimSpecs, runtimePrimSpecs}
 use diag.{DiagNote, diagRegisterFile, diagRegisterBuiltinStdlibFile, diagFileCount, diagEmitLintSpanHint, diagEmitLintNoSpan, diagGetFile, formatSpanDiag, formatSpanDiagHint, formatSpanDiagNotes, diagSetErrors, diagFormatErrorList}
@@ -547,61 +547,168 @@ def loadEntryFileMod(
     Ok(())
 }
 
-def moduleUsesTry(defs: List (Visibility, Def)): Bool =
-    any(defs, entry -> { let (_, d) = entry; defContainsTry(d) })
-
-def typeUsesAnyName(ty: Type, names: List String): Bool = match ty {
-    TyCon(n) -> listContainsStr(names, n),
-    _ -> anyChild(ty, c -> typeUsesAnyName(c, names)),
+// Packed auto-import trigger mask for a single identifier (zero-alloc, thread-safe O(1) lookup).
+// Layout:
+//   bits 0..5  (`mask & 63`):      unconditional `any` triggers (1=option, 2=convert, 4=result, 8=iter, 16=control, 32=eff)
+//   bit  6     (`64`):             unqualified Option/Some/None (`1` when module does not define `Option`)
+//   bit  7     (`128`):            unqualified Result/Ok/Err (`4` when module does not define `Result`)
+//   bits 8..13 (`(mask >> 8)&63`): `free` triggers (only when not defined by module and not lexically bound)
+def autoNamePackedMask(n: String): Int = {
+    let len = strLen(n);
+    if (len < 2 || len > 15) 0
+    else match strByteAt(n, 0) {
+        36 -> if (n == "$op$bar_gt") 4096 else 0,
+        67 -> if (n == "Cursor") 2048 else 0,
+        69 -> if (n == "Err") 128 else 0,
+        70 ->
+            if (n == "From") 512
+            else if (n == "Filterable" || n == "Foldable") 4096
+            else 0,
+        73 -> if (n == "Iterable") 2048 else 0,
+        76 -> if (n == "Len") 4096 else 0,
+        77 -> if (n == "Mappable") 4096 else 0,
+        78 -> if (n == "None") 64 else 0,
+        79 ->
+            if (n == "Ok") 128
+            else if (n == "Option") 64
+            else 0,
+        82 ->
+            if (n == "Result") 128
+            else if (n == "Range") 2048
+            else if (n == "Reflect" || n == "Reify") 8192
+            else 0,
+        83 -> if (n == "Some") 64 else 0,
+        102 ->
+            if (n == "from") 512
+            else if (n == "filter" || n == "foldl") 4096
+            else 0,
+        105 ->
+            if (n == "isEmpty") 4096
+            else if (n == "iterInit" || n == "iterHasNext" || n == "iterElem" || n == "iterAdvance") 2048
+            else 0,
+        108 -> if (n == "len") 4096 else 0,
+        109 -> if (n == "map") 4096 else 0,
+        114 ->
+            if (n == "range") 2048
+            else if (n == "reflect" || n == "reify") 8192
+            else 0,
+        115 ->
+            if (n == "std.option.Some" || n == "std.option.None") 1
+            else 0,
+        _ -> 0,
+    }
 }
 
-def constraintUsesAnyName(c: ConstraintSpec, names: List String): Bool =
-    listContainsStr(names, c.conceptName)
-    || any(c.typeArgs, a -> typeUsesAnyName(a, names))
-
-def schemeUsesAnyName(scm: Scheme, names: List String): Bool = match scm {
-    ScmSlot -> false,
-    ScmMono(t) -> typeUsesAnyName(t, names),
-    ScmPoly(_, t) -> typeUsesAnyName(t, names),
-    ScmPolyConstrained(_, cs, t) ->
-        any(cs, (c: ConstraintSpec) -> constraintUsesAnyName(c, names))
-        || typeUsesAnyName(t, names),
+def resolveAutoNameMask(n: String, wantMask: Int, unqualOptBit: Int, unqualResBit: Int, own: Map String Bool, allowFree: Bool): Int = {
+    let packed = autoNamePackedMask(n);
+    if (packed == 0) 0
+    else {
+        let baseAny =
+            (packed & 63)
+            | (if ((packed & 64) != 0) unqualOptBit else 0)
+            | (if ((packed & 128) != 0) unqualResBit else 0);
+        let matchedAny = baseAny & wantMask;
+        let matchedFree =
+            if (allowFree) {
+                let f = (packed >> 8) & wantMask;
+                if (f != 0 && !mapContains(own, n)) f else 0
+            } else 0;
+        matchedAny | matchedFree
+    }
 }
 
-def patUsesAnyName(p: Pattern, names: List String): Bool =
-    anyNode(p, sub -> match sub {
-        PatCtor(n, _) -> listContainsStr(names, n),
-        PatStruct(n, _) -> listContainsStr(names, n),
-        _ -> false,
-    })
-
-def formNodeUsesAnyName(node: Form, names: List String, checkForPat: Bool, checkVar: String -> Bool): Bool =
-    (match node.annot { Some(s) -> schemeUsesAnyName(s, names), None -> false })
-    || match node.node {
-        ExVar(n) -> checkVar(n) && listContainsStr(names, n),
-        ExStructInit(n, _) -> listContainsStr(names, n),
-        ExStructUpdate(n, _, _) -> listContainsStr(names, n),
-        ExAbs(ps, retOpt, effOpt, _) ->
-            (match retOpt { Some(rt) -> typeUsesAnyName(rt, names), None -> false })
-            || (match effOpt { Some(ef) -> typeUsesAnyName(ef, names), None -> false })
-            || any(ps, (vd: VarDecl) -> schemeUsesAnyName(vd.vscm, names)),
-        ExLet(vd, _, _) -> schemeUsesAnyName(vd.vscm, names),
-        ExLetElse(pat, _, _, _) -> patUsesAnyName(pat, names),
-        ExFor(pat, _, _, _) -> checkForPat && patUsesAnyName(pat, names),
-        ExMatch(_, arms) -> any(arms, (a: MatchArm) -> patUsesAnyName(a.pat, names)),
-        ExHandle(_, arms, earms) ->
-            any(arms, (a: MatchArm) -> patUsesAnyName(a.pat, names))
-            || any(earms, (ea: EffectArm) -> listContainsStr(names, ea.eaEffName) || any(ea.eaArgPats, p -> patUsesAnyName(p, names))),
-        _ -> false,
+def scanTypeAutoMask(
+    ty: Type,
+    wantMask: Int,
+    unqualOptBit: Int,
+    unqualResBit: Int,
+    own: Map String Bool,
+    found: Cell Int
+): Void =
+    if ((@found & wantMask) == wantMask) ()
+    else match ty {
+        TyCon(n) -> found <- @found | resolveAutoNameMask(n, wantMask, unqualOptBit, unqualResBit, own, true),
+        _ -> eachChild(ty, c -> scanTypeAutoMask(c, wantMask, unqualOptBit, unqualResBit, own, found)),
     }
 
-def formUsesAnyName(f: Form, names: List String): Bool =
-    formNodeUsesAnyName(f, names, false, _ -> true) || anyChild(f, c -> formUsesAnyName(c, names))
+def scanConstraintAutoMask(
+    c: ConstraintSpec,
+    wantMask: Int,
+    unqualOptBit: Int,
+    unqualResBit: Int,
+    own: Map String Bool,
+    found: Cell Int
+): Void =
+    if ((@found & wantMask) == wantMask) ()
+    else {
+        found <- @found | resolveAutoNameMask(c.conceptName, wantMask, unqualOptBit, unqualResBit, own, true);
+        forEach(c.typeArgs, a -> scanTypeAutoMask(a, wantMask, unqualOptBit, unqualResBit, own, found))
+    }
 
-def formUsesFreeAnyName(f: Form, bound: List String, names: List String): Bool =
-    anyFormScoped(f, boundMapFromList(bound), mkScopeOpts(false, false, CwOuter), (node, bnd) ->
-        if (formNodeUsesAnyName(node, names, true, n -> !boundMapIsBound(bnd, n))) SaStop else SaContinue
-    )
+def scanSchemeAutoMask(
+    scm: Scheme,
+    wantMask: Int,
+    unqualOptBit: Int,
+    unqualResBit: Int,
+    own: Map String Bool,
+    found: Cell Int
+): Void =
+    if ((@found & wantMask) == wantMask) ()
+    else match scm {
+        ScmSlot -> (),
+        ScmMono(t) -> scanTypeAutoMask(t, wantMask, unqualOptBit, unqualResBit, own, found),
+        ScmPoly(_, t) -> scanTypeAutoMask(t, wantMask, unqualOptBit, unqualResBit, own, found),
+        ScmPolyConstrained(_, cs, t) -> {
+            forEach(cs, (c: ConstraintSpec) -> scanConstraintAutoMask(c, wantMask, unqualOptBit, unqualResBit, own, found));
+            scanTypeAutoMask(t, wantMask, unqualOptBit, unqualResBit, own, found)
+        },
+    }
+
+def scanPatAutoMask(
+    p: Pattern,
+    onlyFree: Bool,
+    wantMask: Int,
+    unqualOptBit: Int,
+    unqualResBit: Int,
+    own: Map String Bool,
+    found: Cell Int
+): Void =
+    if ((@found & wantMask) == wantMask) ()
+    else {
+        let _ = anyNode(p, sub -> {
+            match sub {
+                PatCtor(n, _) -> {
+                    let packed = autoNamePackedMask(n);
+                    if (packed != 0) {
+                        let anyB = if (onlyFree) 0 else (
+                            (packed & 63)
+                            | (if ((packed & 64) != 0) unqualOptBit else 0)
+                            | (if ((packed & 128) != 0) unqualResBit else 0)
+                        );
+                        let f = (packed >> 8) & wantMask;
+                        let freeB = if (f != 0 && !mapContains(own, n)) f else 0;
+                        found <- @found | (anyB & wantMask) | freeB
+                    }
+                },
+                PatStruct(n, _) -> {
+                    let packed = autoNamePackedMask(n);
+                    if (packed != 0) {
+                        let anyB = if (onlyFree) 0 else (
+                            (packed & 63)
+                            | (if ((packed & 64) != 0) unqualOptBit else 0)
+                            | (if ((packed & 128) != 0) unqualResBit else 0)
+                        );
+                        let f = (packed >> 8) & wantMask;
+                        let freeB = if (f != 0 && !mapContains(own, n)) f else 0;
+                        found <- @found | (anyB & wantMask) | freeB
+                    }
+                },
+                _ -> (),
+            };
+            (@found & wantMask) == wantMask
+        });
+        ()
+    }
 
 def defAnyForm(d: Def, checkForm: Form -> Bool): Bool = match d.item {
     ItForm(f) -> checkForm(f),
@@ -610,59 +717,8 @@ def defAnyForm(d: Def, checkForm: Form -> Bool): Bool = match d.item {
     _ -> false,
 }
 
-def defUsesNamesWith(d: Def, names: List String, checkForm: Form -> Bool): Bool =
-    defAnyForm(d, checkForm) || match d.item {
-        ItExtern(_, scm, _, _) -> schemeUsesAnyName(scm, names),
-        ItAlias(_, scm) -> schemeUsesAnyName(scm, names),
-        ItAlg(_, vs) -> any(vs, (v: VariantDef) -> match v.vbody {
-            VarUnit -> false,
-            VarTuple(fs) -> any(fs, (fd: FieldDecl) -> typeUsesAnyName(fd.fty, names)),
-            VarStruct(fs) -> any(fs, (fd: FieldDecl) -> typeUsesAnyName(fd.fty, names)),
-        }),
-        ItConcept(_, _, supers, _, ms) ->
-            any(supers, (c: ConstraintSpec) -> constraintUsesAnyName(c, names))
-            || any(ms, (m: MethodDecl) -> schemeUsesAnyName(m.mty, names)),
-        ItInstance(_, cn, tys, cs, _) ->
-            listContainsStr(names, cn)
-            || any(tys, t -> typeUsesAnyName(t, names))
-            || any(cs, (c: ConstraintSpec) -> constraintUsesAnyName(c, names)),
-        ItEffect(_, ops) ->
-            any(ops, (op: EffectOpDecl) ->
-                typeUsesAnyName(op.eopRetTy, names)
-                || any(op.eopParams, (vd: VarDecl) -> schemeUsesAnyName(vd.vscm, names))),
-        ItForm(_) -> false,
-    }
-
-def moduleDefsUseAnyName(defs: List (Visibility, Def), names: List String): Bool =
-    any(defs, entry -> { let (_, d) = entry; defUsesNamesWith(d, names, f -> formUsesAnyName(f, names)) })
-
-def moduleDefinesTypeName(defs: List (Visibility, Def), target: String): Bool =
-    any(defs, entry -> {
-        let (_, d) = entry;
-        match d.item {
-            ItAlg(_, _) -> d.ident == target,
-            ItAlias(_, _) -> d.ident == target,
-            ItEffect(_, _) -> d.ident == target,
-            _ -> false,
-        }
-    })
-
-def moduleDefsUseFreeAnyName(defs: List (Visibility, Def), names: List String): Bool = {
-    let own = collectOwnDefNames(defs);
-    let active = listFilter(names, nm -> !mapContains(own, nm));
-    match active {
-        Nil -> false,
-        _ -> any(defs, entry -> { let (_, d) = entry; defUsesNamesWith(d, active, f -> formUsesFreeAnyName(f, Nil, active)) }),
-    }
-}
-
 def moduleUsesFormPred(defs: List (Visibility, Def), pred: Form -> Bool): Bool =
     any(defs, entry -> { let (_, d) = entry; defAnyForm(d, pred) })
-
-def formUsesFor(f: Form): Bool = match f.node {
-    ExFor(_, _, _, _) -> true,
-    _ -> anyChild(f, formUsesFor),
-}
 
 def isBelowStdIter(modKey: String): Bool =
     modKey == "std.iter" || modKey == "std.option" || modKey == "std.convert"
@@ -676,11 +732,6 @@ def isBelowStdEff(modKey: String): Bool =
     modKey == "std.eff" || modKey == "std.option" || modKey == "std.convert"
     || modKey == "std.result" || modKey == "std.list" || modKey == "std.vec"
 
-def formUsesReify(f: Form): Bool = match f.node {
-    ExVar("$gs$reify") -> true,
-    _ -> anyChild(f, formUsesReify),
-}
-
 def formUsesLoopTry(f: Form): Bool = match f.node {
     ExWhile(_, _) -> anyNode(f, n -> match n.node { ExTry(_) -> true, _ -> false }),
     ExFor(_, iter, b, stopOpt) ->
@@ -690,38 +741,156 @@ def formUsesLoopTry(f: Form): Bool = match f.node {
     _ -> anyChild(f, c -> formUsesLoopTry(c)),
 }
 
-def formUsesBoundary(f: Form): Bool = match f.node {
-    ExBoundary(_, _, _, _) -> true,
-    _ -> anyChild(f, formUsesBoundary),
-}
+def autoImportWantMask(
+    modKey: String,
+    incOpt: Bool,
+    incConv: Bool,
+    incRes: Bool,
+    incIter: Bool,
+    incCtrl: Bool,
+    incEff: Bool
+): Int =
+    (if (incOpt && modKey != "std.option") 1 else 0)
+    | (if (incConv && modKey != "std.convert") 2 else 0)
+    | (if (incRes && modKey != "std.result") 4 else 0)
+    | (if (incIter && !isBelowStdIter(modKey)) 8 else 0)
+    | (if (incCtrl && !isBelowStdControl(modKey)) 16 else 0)
+    | (if (incEff && !isBelowStdEff(modKey)) 32 else 0)
 
-def moduleNeedsStdOption(defs: List (Visibility, Def)): Bool =
-    moduleUsesFormPred(defs, formUsesLoopTry)
-    || moduleUsesFormPred(defs, formUsesBoundary)
-    || moduleDefsUseAnyName(defs, ["std.option.Some", "std.option.None"])
-    || (!moduleDefinesTypeName(defs, "Option") && moduleDefsUseAnyName(defs, ["Option", "Some", "None"]))
-
-def moduleNeedsStdConvert(modKey: String, defs: List (Visibility, Def)): Bool =
-    modKey != "std.convert"
-    && (moduleUsesTry(defs) || moduleUsesFormPred(defs, formUsesBoundary) || moduleDefsUseFreeAnyName(defs, ["From", "from"]))
-
-def moduleNeedsStdResult(defs: List (Visibility, Def)): Bool =
-    moduleUsesFormPred(defs, formUsesBoundary)
-    || (!moduleDefinesTypeName(defs, "Result")
-        && (moduleUsesTry(defs) || moduleDefsUseAnyName(defs, ["Result", "Ok", "Err"])))
-
-def moduleNeedsStdIter(modKey: String, defs: List (Visibility, Def)): Bool =
-    !isBelowStdIter(modKey)
-    && (moduleUsesFormPred(defs, formUsesFor) || moduleDefsUseFreeAnyName(defs, ["Iterable", "Cursor", "Range", "range", "iterInit", "iterHasNext", "iterElem", "iterAdvance"]))
-
-def moduleNeedsStdControl(modKey: String, defs: List (Visibility, Def)): Bool =
-    !isBelowStdControl(modKey)
-    && moduleDefsUseFreeAnyName(defs, ["Len", "len", "isEmpty", "Mappable", "map", "Filterable", "filter", "Foldable", "foldl", "$op$bar_gt"])
-
-def moduleNeedsStdEff(modKey: String, defs: List (Visibility, Def)): Bool =
-    !isBelowStdEff(modKey)
-    && (moduleUsesFormPred(defs, formUsesReify)
-        || moduleDefsUseFreeAnyName(defs, ["Reflect", "Reify", "reflect", "reify"]))
+// Single-pass bitmask scan replacing 6 separate `moduleNeedsStd*` passes (14+ AST walks).
+def computeAutoImportMask(defs: List (Visibility, Def), wantMask: Int): Int =
+    if (wantMask == 0) 0
+    else {
+        let hasOwnOption = cell false;
+        let hasOwnResult = cell false;
+        let needOwn = (wantMask & (2 | 8 | 16 | 32)) != 0;
+        let own: Map String Bool = mapNew();
+        forEach(defs, entry -> {
+            let (_, d) = entry;
+            match d.item {
+                ItInstance(_, _, _, _, _) -> (),
+                ItAlg(_, vs) -> {
+                    if (d.ident == "Option") hasOwnOption <- true
+                    else if (d.ident == "Result") hasOwnResult <- true;
+                    if (needOwn) {
+                        mapInsert(own, d.ident, true);
+                        forEach(vs, (vd: VariantDef) -> mapInsert(own, vd.vname, true))
+                    }
+                },
+                ItAlias(_, _) -> {
+                    if (d.ident == "Option") hasOwnOption <- true
+                    else if (d.ident == "Result") hasOwnResult <- true;
+                    if (needOwn) mapInsert(own, d.ident, true)
+                },
+                ItEffect(_, _) -> {
+                    if (d.ident == "Option") hasOwnOption <- true
+                    else if (d.ident == "Result") hasOwnResult <- true;
+                    if (needOwn) mapInsert(own, d.ident, true)
+                },
+                ItConcept(_, _, _, _, ms) -> if (needOwn) {
+                    mapInsert(own, d.ident, true);
+                    forEach(ms, (md: MethodDecl) -> mapInsert(own, md.mname, true))
+                },
+                _ -> if (needOwn) mapInsert(own, d.ident, true),
+            }
+        });
+        let unqualOptBit = if ((wantMask & 1) != 0 && !@hasOwnOption) 1 else 0;
+        let unqualResBit = if ((wantMask & 4) != 0 && !@hasOwnResult) 4 else 0;
+        let found = cell 0;
+        let sawLoop = cell false;
+        let sawTry = cell false;
+        let scanForm = (f: Form) -> {
+            let _ = anyFormScoped(f, boundMapFromList(Nil), mkScopeOpts(false, false, CwOuter), (node, bnd) -> {
+                match node.annot {
+                    Some(s) -> scanSchemeAutoMask(s, wantMask, unqualOptBit, unqualResBit, own, found),
+                    None -> (),
+                };
+                match node.node {
+                    ExVar(n) -> {
+                        if (n == "$gs$reify") {
+                            found <- @found | (wantMask & 32)
+                        };
+                        let packed = autoNamePackedMask(n);
+                        if (packed != 0) {
+                            let anyB = (
+                                (packed & 63)
+                                | (if ((packed & 64) != 0) unqualOptBit else 0)
+                                | (if ((packed & 128) != 0) unqualResBit else 0)
+                            ) & wantMask;
+                            let f = (packed >> 8) & wantMask;
+                            let freeB = if (f != 0 && !mapContains(own, n) && !boundMapIsBound(bnd, n)) f else 0;
+                            found <- @found | anyB | freeB
+                        }
+                    },
+                    ExStructInit(n, _) -> found <- @found | resolveAutoNameMask(n, wantMask, unqualOptBit, unqualResBit, own, true),
+                    ExStructUpdate(n, _, _) -> found <- @found | resolveAutoNameMask(n, wantMask, unqualOptBit, unqualResBit, own, true),
+                    ExAbs(ps, retOpt, effOpt, _) -> {
+                        match retOpt { Some(rt) -> scanTypeAutoMask(rt, wantMask, unqualOptBit, unqualResBit, own, found), None -> () };
+                        match effOpt { Some(ef) -> scanTypeAutoMask(ef, wantMask, unqualOptBit, unqualResBit, own, found), None -> () };
+                        forEach(ps, (vd: VarDecl) -> scanSchemeAutoMask(vd.vscm, wantMask, unqualOptBit, unqualResBit, own, found))
+                    },
+                    ExLet(vd, _, _) -> scanSchemeAutoMask(vd.vscm, wantMask, unqualOptBit, unqualResBit, own, found),
+                    ExLetElse(pat, _, _, _) -> scanPatAutoMask(pat, false, wantMask, unqualOptBit, unqualResBit, own, found),
+                    ExWhile(_, _) -> sawLoop <- true,
+                    ExFor(pat, _, _, _) -> {
+                        sawLoop <- true;
+                        found <- @found | (wantMask & 8);
+                        scanPatAutoMask(pat, true, wantMask, unqualOptBit, unqualResBit, own, found)
+                    },
+                    ExBoundary(_, _, _, _) -> found <- @found | (wantMask & (1 | 2 | 4)),
+                    ExTry(_) -> {
+                        sawTry <- true;
+                        found <- @found | (wantMask & (2 | unqualResBit))
+                    },
+                    ExMatch(_, arms) -> forEach(arms, (a: MatchArm) -> scanPatAutoMask(a.pat, false, wantMask, unqualOptBit, unqualResBit, own, found)),
+                    ExHandle(_, arms, earms) -> {
+                        forEach(arms, (a: MatchArm) -> scanPatAutoMask(a.pat, false, wantMask, unqualOptBit, unqualResBit, own, found));
+                        forEach(earms, (ea: EffectArm) -> {
+                            found <- @found | resolveAutoNameMask(ea.eaEffName, wantMask, unqualOptBit, unqualResBit, own, true);
+                            forEach(ea.eaArgPats, p -> scanPatAutoMask(p, false, wantMask, unqualOptBit, unqualResBit, own, found))
+                        })
+                    },
+                    _ -> (),
+                };
+                if ((@found & wantMask) == wantMask) SaStop else SaContinue
+            });
+            ()
+        };
+        forEach(defs, entry -> if ((@found & wantMask) != wantMask) {
+            let (_, d) = entry;
+            match d.item {
+                ItForm(f) -> scanForm(f),
+                ItExtern(_, scm, _, _) -> scanSchemeAutoMask(scm, wantMask, unqualOptBit, unqualResBit, own, found),
+                ItAlias(_, scm) -> scanSchemeAutoMask(scm, wantMask, unqualOptBit, unqualResBit, own, found),
+                ItAlg(_, vs) -> forEach(vs, (v: VariantDef) -> match v.vbody {
+                    VarUnit -> (),
+                    VarTuple(fs) -> forEach(fs, (fd: FieldDecl) -> scanTypeAutoMask(fd.fty, wantMask, unqualOptBit, unqualResBit, own, found)),
+                    VarStruct(fs) -> forEach(fs, (fd: FieldDecl) -> scanTypeAutoMask(fd.fty, wantMask, unqualOptBit, unqualResBit, own, found)),
+                }),
+                ItConcept(_, _, supers, _, ms) -> {
+                    forEach(supers, (c: ConstraintSpec) -> scanConstraintAutoMask(c, wantMask, unqualOptBit, unqualResBit, own, found));
+                    forEach(ms, (m: MethodDecl) -> {
+                        scanSchemeAutoMask(m.mty, wantMask, unqualOptBit, unqualResBit, own, found);
+                        match m.mdefault { Some(b) -> scanForm(b), None -> () }
+                    })
+                },
+                ItInstance(_, cn, tys, cs, ms) -> {
+                    found <- @found | resolveAutoNameMask(cn, wantMask, unqualOptBit, unqualResBit, own, true);
+                    forEach(tys, t -> scanTypeAutoMask(t, wantMask, unqualOptBit, unqualResBit, own, found));
+                    forEach(cs, (c: ConstraintSpec) -> scanConstraintAutoMask(c, wantMask, unqualOptBit, unqualResBit, own, found));
+                    forEach(ms, (m: MethodImpl) -> scanForm(m.implBody))
+                },
+                ItEffect(_, ops) -> forEach(ops, (op: EffectOpDecl) -> {
+                    scanTypeAutoMask(op.eopRetTy, wantMask, unqualOptBit, unqualResBit, own, found);
+                    forEach(op.eopParams, (vd: VarDecl) -> scanSchemeAutoMask(vd.vscm, wantMask, unqualOptBit, unqualResBit, own, found))
+                }),
+            }
+        });
+        if ((wantMask & 1) != 0 && (@found & 1) == 0 && @sawLoop && @sawTry && moduleUsesFormPred(defs, formUsesLoopTry)) {
+            found <- @found | 1
+        };
+        @found & wantMask
+    }
 
 def isResolvedAutoConcept(conceptOwners: Map String String, qcn: String): Bool =
     qcn == "Send" || qcn == "NoScoped"
@@ -996,12 +1165,14 @@ def loadAllReachableModules(
                             mapInsert(queuedKeys, bk, true);
                             pendingRev <- Cons(LoadBuiltin(bk), @pendingRev)
                         };
-                    if (k != "std.option" && moduleNeedsStdOption(m.defs)) queueBuiltin("std.option");
-                    if (moduleNeedsStdConvert(k, m.defs)) queueBuiltin("std.convert");
-                    if (k != "std.result" && moduleNeedsStdResult(m.defs)) queueBuiltin("std.result");
-                    if (moduleNeedsStdIter(k, m.defs)) queueBuiltin("std.iter");
-                    if (moduleNeedsStdControl(k, m.defs)) queueBuiltin("std.control");
-                    if (moduleNeedsStdEff(k, m.defs)) queueBuiltin("std.eff");
+                    let autoWant = autoImportWantMask(k, true, true, true, true, true, true);
+                    let autoMask = computeAutoImportMask(m.defs, autoWant);
+                    if ((autoMask & 1) != 0) queueBuiltin("std.option");
+                    if ((autoMask & 2) != 0) queueBuiltin("std.convert");
+                    if ((autoMask & 4) != 0) queueBuiltin("std.result");
+                    if ((autoMask & 8) != 0) queueBuiltin("std.iter");
+                    if ((autoMask & 16) != 0) queueBuiltin("std.control");
+                    if ((autoMask & 32) != 0) queueBuiltin("std.eff");
 
                     let curPkg = match mapGet(pkgMap, m.pkgOwner) {
                         Some(p) -> p,
@@ -2506,12 +2677,22 @@ def addAutoStdlibDeps(
     cache: Map String LoadedMod,
     onDep: String -> Void
 ): Void = {
-    if (mapContains(cache, "std.option") && mk != "std.option" && moduleNeedsStdOption(defs)) onDep("std.option");
-    if (mapContains(cache, "std.convert") && moduleNeedsStdConvert(mk, defs)) onDep("std.convert");
-    if (mapContains(cache, "std.result") && mk != "std.result" && moduleNeedsStdResult(defs)) onDep("std.result");
-    if (mapContains(cache, "std.iter") && moduleNeedsStdIter(mk, defs)) onDep("std.iter");
-    if (mapContains(cache, "std.control") && moduleNeedsStdControl(mk, defs)) onDep("std.control");
-    if (mapContains(cache, "std.eff") && moduleNeedsStdEff(mk, defs)) onDep("std.eff")
+    let autoWant = autoImportWantMask(
+        mk,
+        mapContains(cache, "std.option"),
+        mapContains(cache, "std.convert"),
+        mapContains(cache, "std.result"),
+        mapContains(cache, "std.iter"),
+        mapContains(cache, "std.control"),
+        mapContains(cache, "std.eff")
+    );
+    let autoMask = computeAutoImportMask(defs, autoWant);
+    if ((autoMask & 1) != 0) onDep("std.option");
+    if ((autoMask & 2) != 0) onDep("std.convert");
+    if ((autoMask & 4) != 0) onDep("std.result");
+    if ((autoMask & 8) != 0) onDep("std.iter");
+    if ((autoMask & 16) != 0) onDep("std.control");
+    if ((autoMask & 32) != 0) onDep("std.eff")
 }
 
 // Prelude defaults for `Option`/`Some`/`None`, `Result`/`Ok`/`Err`, `From`/`from`,
@@ -3089,12 +3270,14 @@ pub def qualifyDirtyModuleWithSdriEx(
     let hasStdEff = mapContains(cache, "std.eff");
 
     // Check that no newly-required auto-loaded stdlib module is missing
-    if (!hasStdOption && mk != "std.option" && moduleNeedsStdOption(defs)) Err("sdri:need_std_option")
-    else if (!hasStdConvert && moduleNeedsStdConvert(mk, defs)) Err("sdri:need_std_convert")
-    else if (!hasStdResult && mk != "std.result" && moduleNeedsStdResult(defs)) Err("sdri:need_std_result")
-    else if (!hasStdIter && moduleNeedsStdIter(mk, defs)) Err("sdri:need_std_iter")
-    else if (!hasStdControl && moduleNeedsStdControl(mk, defs)) Err("sdri:need_std_control")
-    else if (!hasStdEff && moduleNeedsStdEff(mk, defs)) Err("sdri:need_std_eff")
+    let autoWant = autoImportWantMask(mk, !hasStdOption, !hasStdConvert, !hasStdResult, !hasStdIter, !hasStdControl, !hasStdEff);
+    let autoMask = computeAutoImportMask(defs, autoWant);
+    if ((autoMask & 1) != 0) Err("sdri:need_std_option")
+    else if ((autoMask & 2) != 0) Err("sdri:need_std_convert")
+    else if ((autoMask & 4) != 0) Err("sdri:need_std_result")
+    else if ((autoMask & 8) != 0) Err("sdri:need_std_iter")
+    else if ((autoMask & 16) != 0) Err("sdri:need_std_control")
+    else if ((autoMask & 32) != 0) Err("sdri:need_std_eff")
     else {
         // Verify that the module's resolved import dependency list matches the saved snapshot
         // in exact declaration order (reordering, removing, or adding even a private import

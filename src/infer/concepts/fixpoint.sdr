@@ -4,16 +4,18 @@ use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listLen}
 use std.control.{forEach, any}
-use std.map.{Map, mapNew, mapInsert}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}
 use ast.{
-    Span, emptySpan, Type, TyVar, TyCon, isModeVarName, ftvOrdered, listContainsStr, typesEqual,
-    typeListsEqual, ConstraintSpec, anyChild
+    Span, emptySpan, Type, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, isModeVarName,
+    parseFreshTyVarSlot, ftvOrdered, listContainsStr, typesEqual, typeListsEqual,
+    ConstraintSpec, anyChild
 }
 use infer.unify.{
-    InstanceInfo, WantedConstraint, ConceptQueryDep, AutoOkEntry, TySubst, tySubstNew, substLen, InferCtx,
-    FrozenInstanceInfo, ctxIsAutoConcept, ctxFrozenInstancesForConcept, instancesForConcept,
-    recordConceptQuery, typeErr, applyExplicitSubstList, zonkType, zonkTypeList, unifyTypeLists,
-    unifyTypes
+    InstanceInfo, WantedConstraint, PendingNumLit, PendingFieldConstraint, ConceptQueryDep, AutoOkEntry,
+    TySubst, tySubstNew, substLen, InferCtx, FrozenInstanceInfo, ctxIsAutoConcept,
+    ctxFrozenInstancesForConcept, instancesForConcept, recordConceptQuery, typeErr,
+    applyExplicitSubstList, zonkType, zonkTypeList, unifyTypeLists, unifyTypes
 }
 use infer.concepts.types.hasNonVarInList
 use infer.concepts.residual.residualBagWithAutoOk
@@ -23,9 +25,45 @@ use infer.concepts.discharge.dischargeConstraint
 use infer.concepts.given.checkGivenAutoAgainstWantedCaps
 use infer.concepts.pending.{
     solvePendingFieldsStep, dischargePendingFieldsProgress, reportFirstUnresolvedPendingField,
-    validatePendingNumLitsStep, improvePendingNumLitsFromWanted, defaultPendingNumLits
+    validatePendingNumLitsStep, validateOnePendingNumLit, NumLitVarEnv, numLitVarEnvNew,
+    isBinaryArithConcept, propagateNumLitKinds, improveSingleArithWanted,
+    improvePendingNumLitsFromWanted, defaultPendingNumLits
 }
 use infer.concepts.caps.finalizeCapsAndLocalAuto
+
+def withOriginLog(
+    ctx: InferCtx,
+    wc: WantedConstraint,
+    originLogsOpt: Option (MutArray (Option (Cell (List ConceptQueryDep)))),
+    originReplayedOpt: Option (MutArray (Option (Map String Bool))),
+    act: () -> Result Void String
+): Result Void String = match originLogsOpt {
+    Some(logs) -> {
+        let savedLog = @ctx.queryLogRev;
+        let savedReplayed = @ctx.queryLogReplayedAuto;
+        if (wc.wcOrigin >= 0 && wc.wcOrigin < arrayLen(logs)) {
+            ctx.queryLogRev <- arrayGet(logs, wc.wcOrigin);
+            match originReplayedOpt {
+                Some(repArr) -> match arrayGet(repArr, wc.wcOrigin) {
+                    Some(rm) -> ctx.queryLogReplayedAuto <- rm,
+                    None -> {
+                        let rm: Map String Bool = mapNew();
+                        arraySet(repArr, wc.wcOrigin, Some(rm));
+                        ctx.queryLogReplayedAuto <- rm
+                    },
+                },
+                None -> (),
+            }
+        } else {
+            ctx.queryLogRev <- None
+        };
+        let res = act();
+        ctx.queryLogRev <- savedLog;
+        ctx.queryLogReplayedAuto <- savedReplayed;
+        res
+    },
+    None -> act(),
+}
 
 def dischargeWantedPass(
     ctx: InferCtx,
@@ -40,33 +78,9 @@ def dischargeWantedPass(
         Some(logs) -> Some(arrayNew(arrayLen(logs), None)),
         None -> None,
     };
-    { for wc in ws { let _ = (match originLogsOpt {
-        Some(logs) -> {
-            let savedLog = @ctx.queryLogRev;
-            let savedReplayed = @ctx.queryLogReplayedAuto;
-            if (wc.wcOrigin >= 0 && wc.wcOrigin < arrayLen(logs)) {
-                ctx.queryLogRev <- arrayGet(logs, wc.wcOrigin);
-                match originReplayedOpt {
-                    Some(repArr) -> match arrayGet(repArr, wc.wcOrigin) {
-                        Some(rm) -> ctx.queryLogReplayedAuto <- rm,
-                        None -> {
-                            let rm: Map String Bool = mapNew();
-                            arraySet(repArr, wc.wcOrigin, Some(rm));
-                            ctx.queryLogReplayedAuto <- rm
-                        },
-                    },
-                    None -> (),
-                }
-            } else {
-                ctx.queryLogRev <- None
-            };
-            let res = dischargeConstraint(ctx, wc, given, allAdj, residual, 0);
-            ctx.queryLogRev <- savedLog;
-            ctx.queryLogReplayedAuto <- savedReplayed;
-            res
-        },
-        None -> dischargeConstraint(ctx, wc, given, allAdj, residual, 0),
-    })?; }; () };
+    { for wc in ws { let _ = withOriginLog(ctx, wc, originLogsOpt, originReplayedOpt, () ->
+        dischargeConstraint(ctx, wc, given, allAdj, residual, 0)
+    )?; }; () };
     checkGivenAutoAgainstWantedCaps(ctx, given, wantedAdj, allAdj, residual)?;
     Ok(listRev(@residual.rbRev))
 }
@@ -166,6 +180,328 @@ def wantedListsStructEqual(subst: TySubst, xs: List WantedConstraint, ys: List W
     _ -> false,
 }
 
+def isWorklistEligible(ctx: InferCtx, wc: WantedConstraint): Bool =
+    wc.wcConcept != "$builtin.Cap"
+    && wc.wcConcept != "$builtin.InstCap"
+    && wc.wcConcept != "$builtin.InstAuto"
+    && wc.wcConcept != "$builtin.KnownLabel"
+    && wc.wcConcept != "$builtin.TryFrom"
+    && !ctxIsAutoConcept(ctx, wc.wcConcept)
+
+def slotKeyForAnyFresh(env: NumLitVarEnv, ty: Type): Int = match ty {
+    TyFresh(slot) -> slot,
+    TyVar(v) ->
+        if (strLen(v) > 0 && strByteAt(v, 0) == 46) {
+            let slot = parseFreshTyVarSlot(v);
+            if (slot >= 0) slot
+            else match mapGet(env.nleNonCanon, v) {
+                Some(id) -> id,
+                None -> {
+                    let id = @env.nleNonCanonNext;
+                    env.nleNonCanonNext <- id - 1;
+                    mapInsert(env.nleNonCanon, v, id);
+                    id
+                },
+            }
+        } else -1,
+    _ -> -1,
+}
+
+def collectFreshSlotVarTysRec(env: NumLitVarEnv, ty: Type, outRev: Cell (List (Int, Type))): Void = match ty {
+    TyFresh(slot) -> outRev <- Cons((slot, ty), @outRev),
+    TyVar(_) -> {
+        let vk = slotKeyForAnyFresh(env, ty);
+        if (vk != -1) outRev <- Cons((vk, ty), @outRev)
+    },
+    TyComp(b, a) -> {
+        collectFreshSlotVarTysRec(env, b, outRev);
+        collectFreshSlotVarTysRec(env, a, outRev)
+    },
+    TyTuple(es) -> forEach(es, e -> collectFreshSlotVarTysRec(env, e, outRev)),
+    TyArr(m, eff, ps, r) -> {
+        collectFreshSlotVarTysRec(env, m, outRev);
+        collectFreshSlotVarTysRec(env, eff, outRev);
+        forEach(ps, p -> collectFreshSlotVarTysRec(env, p, outRev));
+        collectFreshSlotVarTysRec(env, r, outRev)
+    },
+    _ -> (),
+}
+
+def collectFreshSlotVarTysInList(subst: TySubst, env: NumLitVarEnv, ts: List Type): List (Int, Type) = {
+    let outRev: Cell (List (Int, Type)) = cell Nil;
+    forEach(ts, t -> collectFreshSlotVarTysRec(env, zonkType(subst, t), outRev));
+    @outRev
+}
+
+def pushIntMapList(m: Map Int (List Int), key: Int, val: Int): Void = {
+    let prev = mapGet(m, key) ?? Nil;
+    mapInsert(m, key, Cons(val, prev))
+}
+
+def dischargeWantedWorklistRound(
+    ctx: InferCtx,
+    ws: List WantedConstraint,
+    given: List ConstraintSpec,
+    originLogsOpt: Option (MutArray (Option (Cell (List ConceptQueryDep)))),
+    autoOkCache: Map String AutoOkEntry
+): Result (List WantedConstraint, Bool, Bool) String = match ws {
+    Nil -> Ok((Nil, false, false)),
+    _ -> {
+        let (_, allAdj) = buildCapAdjacency(ctx, ws, given);
+        let originReplayedOpt: Option (MutArray (Option (Map String Bool))) = match originLogsOpt {
+            Some(logs) -> Some(arrayNew(arrayLen(logs), None)),
+            None -> None,
+        };
+        let numEnv = numLitVarEnvNew();
+
+        // Index pending numeric literals by fresh non-mode slot key.
+        let pnlArr: Vec PendingNumLit = vecNew();
+        let pnlAlive: Vec Bool = vecNew();
+        let pnlsByVar: Map Int (List Int) = mapNew();
+        let pnlSeedKeys: Vec Int = vecNew();
+        let dummyPnl = match @ctx.pendingNumLits {
+            Cons(p, _) -> p,
+            Nil -> PendingNumLit { pnlTy: TyCon("Int"), pnlIsFloat: false, pnlRawDisp: "", pnlVal64: 0, pnlOpt32: None, pnlSpan: emptySpan() },
+        };
+        forEach(@ctx.pendingNumLits, (pnl: PendingNumLit) -> {
+            let pi = vecLen(pnlArr);
+            vecPush(pnlArr, pnl);
+            vecPush(pnlAlive, true);
+            let zt = zonkType(ctx.subst, pnl.pnlTy);
+            let vk = slotKeyForAnyFresh(numEnv, zt);
+            if (vk != -1 && !isModeVarName(match zt { TyVar(v) -> v, _ -> "" }) && match zt { TyFresh(s) -> (s & 1) == 0, _ -> true }) {
+                pushIntMapList(pnlsByVar, vk, pi);
+                if (!mapContains(numEnv.nleKindByVar, vk)) vecPush(pnlSeedKeys, vk);
+                mapInsert(numEnv.nleKindByVar, vk, pnl.pnlIsFloat);
+                mapInsert(numEnv.nleSpanByVar, vk, pnl.pnlSpan)
+            }
+        });
+        let hasPnls = vecLen(pnlArr) > 0;
+        if (hasPnls) propagateNumLitKinds(ctx, numEnv, pnlSeedKeys, ws);
+
+        // Index pending fields by base fresh var so field resolution wakes chained arithmetic in O(N).
+        let pfcByBaseVar: Map Int (List Int) = mapNew();
+        let pfcResVarTys: Vec (List (Int, Type)) = vecNew();
+        forEach(@ctx.pendingFields, (pfc: PendingFieldConstraint) -> {
+            let fi = vecLen(pfcResVarTys);
+            let resRev: Cell (List (Int, Type)) = cell Nil;
+            collectFreshSlotVarTysRec(numEnv, zonkType(ctx.subst, pfc.pfcResTy), resRev);
+            vecPush(pfcResVarTys, @resRev);
+            let bRev: Cell (List (Int, Type)) = cell Nil;
+            collectFreshSlotVarTysRec(numEnv, zonkType(ctx.subst, pfc.pfcBaseTy), bRev);
+            forEach(@bRev, ((bvk, _)) -> pushIntMapList(pfcByBaseVar, bvk, fi))
+        });
+
+        // Index active wanted constraints by all fresh slot keys they mention.
+        let wArr: Vec WantedConstraint = vecNew();
+        let wAlive: Vec Bool = vecNew();
+        let wInQueue: Vec Bool = vecNew();
+        let wVarTys: Vec (List (Int, Type)) = vecNew();
+        let byVar: Map Int (List Int) = mapNew();
+        let queue: Vec Int = vecNew();
+        let dummyWc = match ws {
+            Cons(w, _) -> w,
+            Nil -> WantedConstraint { wcConcept: "", wcArgs: Nil, wcSpan: emptySpan(), wcChain: Nil, wcOrigin: -1, wcEnclosingCaps: Nil },
+        };
+        let registerVars = (wi: Int, vts: List (Int, Type)) ->
+            forEach(vts, ((vk, _)) -> pushIntMapList(byVar, vk, wi));
+        forEach(ws, (wc: WantedConstraint) -> {
+            let wi = vecLen(wArr);
+            let vts = collectFreshSlotVarTysInList(ctx.subst, numEnv, wc.wcArgs);
+            vecPush(wArr, wc);
+            vecPush(wAlive, true);
+            vecPush(wVarTys, vts);
+            registerVars(wi, vts);
+            if (isWorklistEligible(ctx, wc)) {
+                vecPush(wInQueue, true);
+                vecPush(queue, wi)
+            } else {
+                vecPush(wInQueue, false)
+            }
+        });
+
+        let validatePnlsForVar = (vk: Int) -> match mapGet(pnlsByVar, vk) {
+            None -> Ok(false),
+            Some(pis) -> {
+                let anyVal = cell false;
+                { for pi in pis { let _ = (if (vecGetOr(pnlAlive, pi, false)) {
+                    let resolved = validateOnePendingNumLit(ctx, vecGetOr(pnlArr, pi, dummyPnl))?;
+                    if (resolved) {
+                        vecSet(pnlAlive, pi, false);
+                        anyVal <- true
+                    };
+                    Ok(())
+                } else Ok(()))?; }; () };
+                Ok(@anyVal)
+            },
+        };
+        let wakeVar = (vk: Int) -> match mapGet(byVar, vk) {
+            Some(wjs) -> forEach(wjs, wj ->
+                if (vecGetOr(wAlive, wj, false) && !vecGetOr(wInQueue, wj, false)) {
+                    vecSet(wInQueue, wj, true);
+                    vecPush(queue, wj)
+                }
+            ),
+            None -> (),
+        };
+
+        let anyChanged = cell false;
+        let maxWorkSteps = (vecLen(wArr) + vecLen(pnlArr) + vecLen(pfcResVarTys) + 1) * 8 + 256;
+        let steps = cell 0;
+        let qHead = cell 0;
+        while (@qHead < vecLen(queue) && @steps < maxWorkSteps) {
+            let wi = vecGetOr(queue, @qHead, -1);
+            qHead <- @qHead + 1;
+            vecSet(wInQueue, wi, false);
+            if (vecGetOr(wAlive, wi, false)) {
+                let wc = vecGetOr(wArr, wi, dummyWc);
+                if (isWorklistEligible(ctx, wc)) {
+                    steps <- @steps + 1;
+                    let prevSubLen = substLen(ctx.subst);
+                    let didImp = if (hasPnls && isBinaryArithConcept(wc.wcConcept)) {
+                        let (imp, impVars) = improveSingleArithWanted(ctx, numEnv, wc)?;
+                        if (imp) {
+                            anyChanged <- true;
+                            { for iv in impVars { let _ = validatePnlsForVar(iv)?; }; () }
+                        };
+                        imp
+                    } else false;
+                    let localResidual = residualBagWithAutoOk(autoOkCache);
+                    withOriginLog(ctx, wc, originLogsOpt, originReplayedOpt, () ->
+                        dischargeConstraint(ctx, wc, given, allAdj, localResidual, 0)
+                    )?;
+                    match @localResidual.rbRev {
+                        Nil -> {
+                            vecSet(wAlive, wi, false);
+                            anyChanged <- true
+                        },
+                        Cons(single, Nil) -> {
+                            let same =
+                                single.wcConcept == wc.wcConcept
+                                && single.wcOrigin == wc.wcOrigin
+                                && typeListsEqual(zonkTypeList(ctx.subst, single.wcArgs), zonkTypeList(ctx.subst, wc.wcArgs));
+                            if (!same) {
+                                anyChanged <- true;
+                                vecSet(wArr, wi, single);
+                                let newVts = collectFreshSlotVarTysInList(ctx.subst, numEnv, single.wcArgs);
+                                vecSet(wVarTys, wi, newVts);
+                                registerVars(wi, newVts);
+                                if (!isWorklistEligible(ctx, single)) {
+                                    // Deferred to verification pass (`dischargeWantedPass`)
+                                    ()
+                                }
+                            }
+                        },
+                        manyRev -> {
+                            vecSet(wAlive, wi, false);
+                            anyChanged <- true;
+                            forEach(listRev(manyRev), (nr: WantedConstraint) -> {
+                                let nj = vecLen(wArr);
+                                let nvts = collectFreshSlotVarTysInList(ctx.subst, numEnv, nr.wcArgs);
+                                vecPush(wArr, nr);
+                                vecPush(wAlive, true);
+                                vecPush(wVarTys, nvts);
+                                registerVars(nj, nvts);
+                                if (isWorklistEligible(ctx, nr)) {
+                                    vecPush(wInQueue, true);
+                                    vecPush(queue, nj)
+                                } else {
+                                    vecPush(wInQueue, false)
+                                }
+                            })
+                        },
+                    };
+                    if (didImp || substLen(ctx.subst) != prevSubLen) {
+                        anyChanged <- true;
+                        let dirtyFieldIdxsRev: Cell (List Int) = cell Nil;
+                        { for entry in vecGetOr(wVarTys, wi, Nil) { let _ = {
+                            let (vk, vty) = entry;
+                            let z = zonkType(ctx.subst, vty);
+                            if (!typesEqual(z, vty)) {
+                                if (hasPnls) {
+                                    let _ = validatePnlsForVar(vk)?;
+                                };
+                                wakeVar(vk);
+                                match mapGet(pfcByBaseVar, vk) {
+                                    Some(fis) -> forEach(fis, fi -> dirtyFieldIdxsRev <- Cons(fi, @dirtyFieldIdxsRev)),
+                                    None -> (),
+                                }
+                            };
+                            Ok(())
+                        }?; }; () };
+                        match @dirtyFieldIdxsRev {
+                            Nil -> (),
+                            dfis -> {
+                                let preFieldSubLen = substLen(ctx.subst);
+                                let _ = solvePendingFieldsStep(ctx)?;
+                                if (substLen(ctx.subst) != preFieldSubLen) {
+                                    { for fi in dfis { let _ = {
+                                        for entry in vecGetOr(pfcResVarTys, fi, Nil) { let _ = {
+                                            let (rvk, rvty) = entry;
+                                            if (!typesEqual(zonkType(ctx.subst, rvty), rvty)) {
+                                                if (hasPnls) {
+                                                    let _ = validatePnlsForVar(rvk)?;
+                                                };
+                                                wakeVar(rvk)
+                                            };
+                                            Ok(())
+                                        }?; };
+                                        Ok(())
+                                    }?; }; () }
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+        };
+        let hitLimit = @steps >= maxWorkSteps;
+
+        // Write back surviving pending numeric literals in exact original order.
+        if (hasPnls) {
+            let remPnlsRev: Cell (List PendingNumLit) = cell Nil;
+            let pi = cell 0;
+            let pn = vecLen(pnlArr);
+            while (@pi < pn) {
+                let idx = @pi;
+                pi <- idx + 1;
+                if (vecGetOr(pnlAlive, idx, false)) {
+                    remPnlsRev <- Cons(vecGetOr(pnlArr, idx, dummyPnl), @remPnlsRev)
+                }
+            };
+            ctx.pendingNumLits <- listRev(@remPnlsRev)
+        };
+
+        // Collect surviving wanted constraints in exact index order.
+        let remWsRev: Cell (List WantedConstraint) = cell Nil;
+        let wi = cell 0;
+        let wn = vecLen(wArr);
+        while (@wi < wn) {
+            let idx = @wi;
+            wi <- idx + 1;
+            if (vecGetOr(wAlive, idx, false)) {
+                remWsRev <- Cons(vecGetOr(wArr, idx, dummyWc), @remWsRev)
+            }
+        };
+        Ok((listRev(@remWsRev), @anyChanged, hitLimit))
+    },
+}
+
+def hasWorklistThreshold(ctx: InferCtx, ws: List WantedConstraint, threshold: Int): Bool = {
+    let cur = cell ws;
+    let cnt = cell 0;
+    while (@cnt < threshold && match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(wc, rest) -> {
+                cur <- rest;
+                if (isWorklistEligible(ctx, wc)) cnt <- @cnt + 1
+            },
+            Nil -> (),
+        }
+    };
+    @cnt >= threshold
+}
+
 def dischargeWantedUntilStable(
     ctx: InferCtx,
     ws: List WantedConstraint,
@@ -182,12 +518,28 @@ def dischargeWantedUntilStable(
         let prevSubLen = substLen(ctx.subst);
         let didField = solvePendingFieldsStep(ctx)?;
         let didValNum = validatePendingNumLitsStep(ctx)?;
-        let didImpNum = improvePendingNumLitsFromWanted(ctx, prev)?;
-        let didValNum2 = if (didImpNum) validatePendingNumLitsStep(ctx)? else false;
-        let next = dischargeWantedPass(ctx, prev, given, originLogsOpt, autoOkCache)?;
-        cur <- next;
-        round <- @round + 1;
-        keepGoing <- didField || didValNum || didImpNum || didValNum2 || !wantedListsStructEqual(ctx.subst, prev, next) || substLen(ctx.subst) != prevSubLen
+        if (hasWorklistThreshold(ctx, prev, 8)) {
+            let (workWs, workChanged, hitLimit) = dischargeWantedWorklistRound(ctx, prev, given, originLogsOpt, autoOkCache)?;
+            let didValNum2 = if (workChanged) validatePendingNumLitsStep(ctx)? else false;
+            let afterWorkSubLen = substLen(ctx.subst);
+            let next = dischargeWantedPass(ctx, workWs, given, originLogsOpt, autoOkCache)?;
+            let passSubChanged = substLen(ctx.subst) != afterWorkSubLen;
+            let didFieldAfter = if (workChanged || didField || passSubChanged) solvePendingFieldsStep(ctx)? else false;
+            cur <- next;
+            round <- @round + 1;
+            if (!hitLimit && !passSubChanged && !didValNum2 && !didFieldAfter && wantedListsStructEqual(ctx.subst, workWs, next)) {
+                keepGoing <- false
+            } else {
+                keepGoing <- didField || didValNum || workChanged || didValNum2 || didFieldAfter || !wantedListsStructEqual(ctx.subst, workWs, next) || substLen(ctx.subst) != prevSubLen
+            }
+        } else {
+            let didImpNum = improvePendingNumLitsFromWanted(ctx, prev)?;
+            let didValNum2 = if (didImpNum) validatePendingNumLitsStep(ctx)? else false;
+            let next = dischargeWantedPass(ctx, prev, given, originLogsOpt, autoOkCache)?;
+            cur <- next;
+            round <- @round + 1;
+            keepGoing <- didField || didValNum || didImpNum || didValNum2 || !wantedListsStructEqual(ctx.subst, prev, next) || substLen(ctx.subst) != prevSubLen
+        }
     };
     if (@keepGoing) {
         let sp = match @cur { Cons(w, _) -> w.wcSpan, Nil -> emptySpan() };

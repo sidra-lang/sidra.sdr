@@ -5,11 +5,13 @@ use std.result.{Result, Ok, Err}
 use std.list.{listRev, listLen, listMap}
 use std.control.{lookup, forEach, any}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapLen}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
 use std.str.strJoin
 use builtins.isFreestandingMode
 use ast.{
-    Span, Type, TyVoid, TyVar, TyFresh, TyCon, TyComp, isModeVarName, composeTypes, listContainsStr,
-    findStrIndex, typeToString, prettySymbolName, prettyType
+    Span, Type, TyVoid, TyVar, TyFresh, TyCon, TyComp, isModeVarName, freshSlotIsMode,
+    parseFreshTyVarSlot, composeTypes, findStrIndex, typeToString,
+    prettySymbolName, prettyType
 }
 use diag.findClosestName
 use infer.unify.{
@@ -20,7 +22,7 @@ use infer.unify.{
     isTyError
 }
 use infer.concepts.types.{ctxDecomposeAdtType, canMatchInstancePattern, matchInstancePattern}
-use infer.concepts.ftv.{anyVarInList, collectFtvsInTypeList, freshUnifNonModeVarName}
+use infer.concepts.ftv.{collectFtvsInTypeList, freshUnifNonModeVarName}
 
 pub def fieldNotFoundHint(fieldName: String, declNames: List String): String = {
     let availStr = "available fields: " + strJoin(declNames, ", ");
@@ -238,7 +240,7 @@ def altWidthNumLitTy(isFloat: Bool, ty: Type): Type = match ty {
     _ -> if (isFloat) TyCon("Float") else TyCon("Int"),
 }
 
-def isBinaryArithConcept(cname: String): Bool =
+pub def isBinaryArithConcept(cname: String): Bool =
     cname == "Add" || cname == "Sub" || cname == "Mul" || cname == "Div"
 
 def matchInstArgOpt(pat: Type, argOpt: Option Type, sub: Map String Type): Bool = match argOpt {
@@ -260,164 +262,265 @@ def hasArithInst3(ctx: InferCtx, cname: String, aOpt: Option Type, bOpt: Option 
     }
 }
 
+/// Shared variable-key state for numeric-literal propagation and the concept worklist.
+/// Canonical `TyFresh(slot)` / `.<N>` variables map directly to non-negative `Int` slot keys
+/// (zero string allocation); rare non-canonical `.name` variables get stable negative IDs `<= -2`.
+pub data NumLitVarEnv {
+    nleKindByVar: Map Int Bool,
+    nleSpanByVar: Map Int Span,
+    nleNonCanon: Map String Int,
+    nleNonCanonNext: Cell Int,
+}
+
+pub def numLitVarEnvNew(): NumLitVarEnv = NumLitVarEnv {
+    nleKindByVar: mapNew(),
+    nleSpanByVar: mapNew(),
+    nleNonCanon: mapNew(),
+    nleNonCanonNext: cell -2,
+}
+
+pub def freshUnifNonModeKeyOpt(env: NumLitVarEnv, ty: Type, create: Bool): Int = match ty {
+    TyFresh(slot) -> if (!freshSlotIsMode(slot)) slot else -1,
+    TyVar(v) ->
+        if (strLen(v) > 0 && strByteAt(v, 0) == 46 && !isModeVarName(v)) {
+            let slot = parseFreshTyVarSlot(v);
+            if (slot >= 0) slot
+            else match mapGet(env.nleNonCanon, v) {
+                Some(id) -> id,
+                None ->
+                    if (create) {
+                        let id = @env.nleNonCanonNext;
+                        env.nleNonCanonNext <- id - 1;
+                        mapInsert(env.nleNonCanon, v, id);
+                        id
+                    } else -1,
+            }
+        } else -1,
+    _ -> -1,
+}
+
+pub def validateOnePendingNumLit(ctx: InferCtx, pnl: PendingNumLit): Result Bool String = {
+    let zt = zonkType(ctx.subst, pnl.pnlTy);
+    match freshUnifNonModeVarName(zt) {
+        Some(_) -> Ok(false),
+        None -> {
+            (if (isTyError(zt)) Ok(())
+            else match zt {
+                TyVar(_) -> {
+                    let defTy = if (pnl.pnlIsFloat) TyCon("Float") else TyCon("Int");
+                    unifyTypes(ctx.subst, zt, defTy, pnl.pnlSpan)
+                },
+                TyCon("Int") if (!pnl.pnlIsFloat) -> Ok(()),
+                TyCon("Int32") if (!pnl.pnlIsFloat) -> match pnl.pnlOpt32 {
+                    Some(_) -> Ok(()),
+                    None -> Err(typeErrHint(
+                        pnl.pnlSpan,
+                        "integer literal '" + pnl.pnlRawDisp + "' out of 32-bit Int32 range (-2147483648..2147483647)",
+                        "use Int (64-bit) instead"
+                    )),
+                },
+                TyCon("Float") if (pnl.pnlIsFloat) -> Ok(()),
+                TyCon("Float32") if (pnl.pnlIsFloat) -> Ok(()),
+                _ ->
+                    if (pnl.pnlIsFloat) Err(typeErr(pnl.pnlSpan, "Type mismatch: expected '" + prettyType(zt) + "', got 'Float'"))
+                    else Err(typeErr(pnl.pnlSpan, "Type mismatch: expected '" + prettyType(zt) + "', got 'Int'")),
+            })?;
+            Ok(true)
+        },
+    }
+}
+
 pub def validatePendingNumLitsStep(ctx: InferCtx): Result Bool String = match @ctx.pendingNumLits {
     Nil -> Ok(false),
     pnls -> {
         let progressed = cell false;
         let remRev: Cell (List PendingNumLit) = cell Nil;
         { for pnl in pnls { let pnl: PendingNumLit = pnl; let _ = {
-            let zt = zonkType(ctx.subst, pnl.pnlTy);
-            match freshUnifNonModeVarName(zt) {
-                Some(_) -> {
-                    remRev <- Cons(pnl, @remRev);
-                    Ok(())
-                },
-                None -> {
-                    progressed <- true;
-                    if (isTyError(zt)) Ok(())
-                    else match zt {
-                        TyVar(_) -> {
-                            let defTy = if (pnl.pnlIsFloat) TyCon("Float") else TyCon("Int");
-                            unifyTypes(ctx.subst, zt, defTy, pnl.pnlSpan)
-                        },
-                        TyCon("Int") if (!pnl.pnlIsFloat) -> Ok(()),
-                        TyCon("Int32") if (!pnl.pnlIsFloat) -> match pnl.pnlOpt32 {
-                            Some(_) -> Ok(()),
-                            None -> Err(typeErrHint(
-                                pnl.pnlSpan,
-                                "integer literal '" + pnl.pnlRawDisp + "' out of 32-bit Int32 range (-2147483648..2147483647)",
-                                "use Int (64-bit) instead"
-                            )),
-                        },
-                        TyCon("Float") if (pnl.pnlIsFloat) -> Ok(()),
-                        TyCon("Float32") if (pnl.pnlIsFloat) -> Ok(()),
-                        _ ->
-                            if (pnl.pnlIsFloat) Err(typeErr(pnl.pnlSpan, "Type mismatch: expected '" + prettyType(zt) + "', got 'Float'"))
-                            else Err(typeErr(pnl.pnlSpan, "Type mismatch: expected '" + prettyType(zt) + "', got 'Int'")),
-                    }
-                },
-            }
+            let resolved = validateOnePendingNumLit(ctx, pnl)?;
+            if (resolved) progressed <- true else remRev <- Cons(pnl, @remRev);
+            Ok(())
         }?; }; () };
         ctx.pendingNumLits <- listRev(@remRev);
         Ok(@progressed)
     },
 }
 
-pub def improvePendingNumLitsFromWanted(ctx: InferCtx, ws: List WantedConstraint): Result Bool String = match @ctx.pendingNumLits {
-    Nil -> Ok(false),
-    pnls -> {
-        let litKindByVar: Map String Bool = mapNew();
-        let litSpanByVar: Map String Span = mapNew();
-        forEach(pnls, (pnl: PendingNumLit) -> {
-            let zt = zonkType(ctx.subst, pnl.pnlTy);
-            match freshUnifNonModeVarName(zt) {
-                Some(vn) -> {
-                    mapInsert(litKindByVar, vn, pnl.pnlIsFloat);
-                    mapInsert(litSpanByVar, vn, pnl.pnlSpan)
+/// Propagate derived numeric-literal result vars across nested literal arithmetic
+/// (e.g. `(1 + 2) + x.amount`) in O(|ws| + |seedKeys|) using a BFS work-queue.
+pub def propagateNumLitKinds(
+    ctx: InferCtx,
+    env: NumLitVarEnv,
+    seedKeys: Vec Int,
+    ws: List WantedConstraint
+): Void =
+    if (mapLen(env.nleKindByVar) == 0) ()
+    else {
+        let edges: Vec (Int, Int, Int, Span) = vecNew();
+        let byArg: Map Int (List Int) = mapNew();
+        let pushEdge = (vk: Int, ei: Int) -> {
+            let prev = mapGet(byArg, vk) ?? Nil;
+            mapInsert(byArg, vk, Cons(ei, prev))
+        };
+        forEach(ws, (wc: WantedConstraint) -> if (isBinaryArithConcept(wc.wcConcept)) {
+            match zonkTypeList(ctx.subst, wc.wcArgs) {
+                Cons(a, Cons(b, Cons(c, Nil))) -> {
+                    let va = freshUnifNonModeKeyOpt(env, a, true);
+                    let vb = freshUnifNonModeKeyOpt(env, b, true);
+                    let vc = freshUnifNonModeKeyOpt(env, c, true);
+                    if (va != -1 && vb != -1 && vc != -1 && !mapContains(env.nleKindByVar, vc)) {
+                        let ei = vecLen(edges);
+                        vecPush(edges, (va, vb, vc, wc.wcSpan));
+                        pushEdge(va, ei);
+                        if (vb != va) pushEdge(vb, ei)
+                    }
                 },
-                None -> (),
+                _ -> (),
             }
         });
-        if (mapLen(litKindByVar) == 0) Ok(false)
-        else {
-            // Propagate derived numeric literal result vars across nested literal arithmetic (e.g. `(1 + 2) + x.amount`)
-            let grew = cell true;
-            while (@grew) {
-                grew <- false;
-                forEach(ws, (wc: WantedConstraint) -> if (isBinaryArithConcept(wc.wcConcept)) {
-                    match zonkTypeList(ctx.subst, wc.wcArgs) {
-                        Cons(a, Cons(b, Cons(c, Nil))) -> match (freshUnifNonModeVarName(a), freshUnifNonModeVarName(b), freshUnifNonModeVarName(c)) {
-                            (Some(va), Some(vb), Some(vc)) if (!mapContains(litKindByVar, vc)) ->
-                                match (mapGet(litKindByVar, va), mapGet(litKindByVar, vb)) {
-                                    (Some(ka), Some(kb)) if (ka == kb) -> {
-                                        mapInsert(litKindByVar, vc, ka);
-                                        mapInsert(litSpanByVar, vc, wc.wcSpan);
-                                        grew <- true
-                                    },
-                                    _ -> (),
+        if (vecLen(edges) > 0) {
+            let queue: Vec Int = vecNew();
+            let si = cell 0;
+            let sn = vecLen(seedKeys);
+            while (@si < sn) {
+                vecPush(queue, vecGetOr(seedKeys, @si, -1));
+                si <- @si + 1
+            };
+            let qHead = cell 0;
+            let dummySpan = match ws { Cons(w, _) -> w.wcSpan, Nil -> Span { fileId: 0, start: 0, end: 0 } };
+            while (@qHead < vecLen(queue)) {
+                let v = vecGetOr(queue, @qHead, -1);
+                qHead <- @qHead + 1;
+                match mapGet(byArg, v) {
+                    Some(eis) -> forEach(eis, ei -> {
+                        let (va, vb, vc, sp) = vecGetOr(edges, ei, (-1, -1, -1, dummySpan));
+                        if (!mapContains(env.nleKindByVar, vc)) {
+                            match (mapGet(env.nleKindByVar, va), mapGet(env.nleKindByVar, vb)) {
+                                (Some(ka), Some(kb)) if (ka == kb) -> {
+                                    mapInsert(env.nleKindByVar, vc, ka);
+                                    mapInsert(env.nleSpanByVar, vc, sp);
+                                    vecPush(queue, vc)
                                 },
-                            _ -> (),
+                                _ -> (),
+                            }
+                        }
+                    }),
+                    None -> (),
+                }
+            }
+        }
+    }
+
+/// Attempt to narrow pending numeric-literal operands of a single binary arithmetic
+/// constraint from any concrete operand/result type. Returns `(progressed, boundVarKeys)`.
+pub def improveSingleArithWanted(
+    ctx: InferCtx,
+    env: NumLitVarEnv,
+    wc: WantedConstraint
+): Result (Bool, List Int) String =
+    if (!isBinaryArithConcept(wc.wcConcept)) Ok((false, Nil))
+    else match zonkTypeList(ctx.subst, wc.wcArgs) {
+        Cons(a, Cons(b, Cons(c, Nil))) -> {
+            let progressed = cell false;
+            let improved = cell false;
+            let boundKeysRev: Cell (List Int) = cell Nil;
+            let vb0 = freshUnifNonModeKeyOpt(env, b, false);
+            if (vb0 != -1) {
+                match mapGet(env.nleKindByVar, vb0) {
+                    Some(isFl) if (isCompatNumLitTy(isFl, a)) -> {
+                        let alt = altWidthNumLitTy(isFl, a);
+                        if (hasArithInst3(ctx, wc.wcConcept, Some(a), Some(a), None)
+                            && !hasArithInst3(ctx, wc.wcConcept, Some(a), Some(alt), None)) {
+                            let sp = mapGet(env.nleSpanByVar, vb0) ?? wc.wcSpan;
+                            unifyTypes(ctx.subst, b, a, sp)?;
+                            progressed <- true;
+                            improved <- true;
+                            boundKeysRev <- Cons(vb0, @boundKeysRev)
+                        }
+                    },
+                    _ -> (),
+                }
+            };
+            if (!@improved) {
+                let va0 = freshUnifNonModeKeyOpt(env, a, false);
+                if (va0 != -1) {
+                    match mapGet(env.nleKindByVar, va0) {
+                        Some(isFl) if (isCompatNumLitTy(isFl, b)) -> {
+                            let alt = altWidthNumLitTy(isFl, b);
+                            if (hasArithInst3(ctx, wc.wcConcept, Some(b), Some(b), None)
+                                && !hasArithInst3(ctx, wc.wcConcept, Some(alt), Some(b), None)) {
+                                let sp = mapGet(env.nleSpanByVar, va0) ?? wc.wcSpan;
+                                unifyTypes(ctx.subst, a, b, sp)?;
+                                progressed <- true;
+                                improved <- true;
+                                boundKeysRev <- Cons(va0, @boundKeysRev)
+                            }
                         },
                         _ -> (),
                     }
-                })
-            };
-            let progressed = cell false;
-            { for wc in ws { let wc: WantedConstraint = wc; let _ = (if (isBinaryArithConcept(wc.wcConcept)) {
-                match zonkTypeList(ctx.subst, wc.wcArgs) {
-                    Cons(a, Cons(b, Cons(c, Nil))) -> {
-                        let improved = cell false;
-                        match freshUnifNonModeVarName(b) {
-                            Some(vb) -> match mapGet(litKindByVar, vb) {
-                                Some(isFl) if (isCompatNumLitTy(isFl, a)) -> {
-                                    let alt = altWidthNumLitTy(isFl, a);
-                                    if (hasArithInst3(ctx, wc.wcConcept, Some(a), Some(a), None)
-                                        && !hasArithInst3(ctx, wc.wcConcept, Some(a), Some(alt), None)) {
-                                        let sp = mapGet(litSpanByVar, vb) ?? wc.wcSpan;
-                                        unifyTypes(ctx.subst, b, a, sp)?;
-                                        progressed <- true;
-                                        improved <- true
-                                    }
-                                },
-                                _ -> (),
-                            },
-                            None -> (),
-                        };
-                        if (!@improved) {
-                            match freshUnifNonModeVarName(a) {
-                                Some(va) -> match mapGet(litKindByVar, va) {
-                                    Some(isFl) if (isCompatNumLitTy(isFl, b)) -> {
-                                        let alt = altWidthNumLitTy(isFl, b);
-                                        if (hasArithInst3(ctx, wc.wcConcept, Some(b), Some(b), None)
-                                            && !hasArithInst3(ctx, wc.wcConcept, Some(alt), Some(b), None)) {
-                                            let sp = mapGet(litSpanByVar, va) ?? wc.wcSpan;
-                                            unifyTypes(ctx.subst, a, b, sp)?;
-                                            progressed <- true;
-                                            improved <- true
-                                        }
-                                    },
-                                    _ -> (),
-                                },
-                                None -> (),
-                            }
-                        };
-                        if (!@improved) {
-                            match freshUnifNonModeVarName(a) {
-                                Some(va) -> match mapGet(litKindByVar, va) {
-                                    Some(isFl) if (isCompatNumLitTy(isFl, c)) -> {
-                                        let alt = altWidthNumLitTy(isFl, c);
-                                        if (hasArithInst3(ctx, wc.wcConcept, Some(c), None, Some(c))
-                                            && !hasArithInst3(ctx, wc.wcConcept, Some(alt), None, Some(c))) {
-                                            let sp = mapGet(litSpanByVar, va) ?? wc.wcSpan;
-                                            unifyTypes(ctx.subst, a, c, sp)?;
-                                            progressed <- true
-                                        }
-                                    },
-                                    _ -> (),
-                                },
-                                None -> (),
-                            };
-                            match freshUnifNonModeVarName(b) {
-                                Some(vb) -> match mapGet(litKindByVar, vb) {
-                                    Some(isFl) if (isCompatNumLitTy(isFl, c)) -> {
-                                        let alt = altWidthNumLitTy(isFl, c);
-                                        if (hasArithInst3(ctx, wc.wcConcept, None, Some(c), Some(c))
-                                            && !hasArithInst3(ctx, wc.wcConcept, None, Some(alt), Some(c))) {
-                                            let sp = mapGet(litSpanByVar, vb) ?? wc.wcSpan;
-                                            unifyTypes(ctx.subst, b, c, sp)?;
-                                            progressed <- true
-                                        }
-                                    },
-                                    _ -> (),
-                                },
-                                None -> (),
-                            }
-                        };
-                        Ok(())
-                    },
-                    _ -> Ok(()),
                 }
-            } else Ok(()))?; }; () };
+            };
+            if (!@improved) {
+                let va1 = freshUnifNonModeKeyOpt(env, a, false);
+                if (va1 != -1) {
+                    match mapGet(env.nleKindByVar, va1) {
+                        Some(isFl) if (isCompatNumLitTy(isFl, c)) -> {
+                            let alt = altWidthNumLitTy(isFl, c);
+                            if (hasArithInst3(ctx, wc.wcConcept, Some(c), None, Some(c))
+                                && !hasArithInst3(ctx, wc.wcConcept, Some(alt), None, Some(c))) {
+                                let sp = mapGet(env.nleSpanByVar, va1) ?? wc.wcSpan;
+                                unifyTypes(ctx.subst, a, c, sp)?;
+                                progressed <- true;
+                                boundKeysRev <- Cons(va1, @boundKeysRev)
+                            }
+                        },
+                        _ -> (),
+                    }
+                };
+                let vb1 = freshUnifNonModeKeyOpt(env, b, false);
+                if (vb1 != -1) {
+                    match mapGet(env.nleKindByVar, vb1) {
+                        Some(isFl) if (isCompatNumLitTy(isFl, c)) -> {
+                            let alt = altWidthNumLitTy(isFl, c);
+                            if (hasArithInst3(ctx, wc.wcConcept, None, Some(c), Some(c))
+                                && !hasArithInst3(ctx, wc.wcConcept, None, Some(alt), Some(c))) {
+                                let sp = mapGet(env.nleSpanByVar, vb1) ?? wc.wcSpan;
+                                unifyTypes(ctx.subst, b, c, sp)?;
+                                progressed <- true;
+                                boundKeysRev <- Cons(vb1, @boundKeysRev)
+                            }
+                        },
+                        _ -> (),
+                    }
+                }
+            };
+            Ok((@progressed, @boundKeysRev))
+        },
+        _ -> Ok((false, Nil)),
+    }
+
+pub def improvePendingNumLitsFromWanted(ctx: InferCtx, ws: List WantedConstraint): Result Bool String = match @ctx.pendingNumLits {
+    Nil -> Ok(false),
+    pnls -> {
+        let env = numLitVarEnvNew();
+        let seedKeys: Vec Int = vecNew();
+        forEach(pnls, (pnl: PendingNumLit) -> {
+            let zt = zonkType(ctx.subst, pnl.pnlTy);
+            let vk = freshUnifNonModeKeyOpt(env, zt, true);
+            if (vk != -1) {
+                if (!mapContains(env.nleKindByVar, vk)) vecPush(seedKeys, vk);
+                mapInsert(env.nleKindByVar, vk, pnl.pnlIsFloat);
+                mapInsert(env.nleSpanByVar, vk, pnl.pnlSpan)
+            }
+        });
+        if (mapLen(env.nleKindByVar) == 0) Ok(false)
+        else {
+            propagateNumLitKinds(ctx, env, seedKeys, ws);
+            let progressed = cell false;
+            { for wc in ws { let wc: WantedConstraint = wc; let _ = {
+                let (did, _) = improveSingleArithWanted(ctx, env, wc)?;
+                if (did) progressed <- true;
+                Ok(())
+            }?; }; () };
             Ok(@progressed)
         }
     },
@@ -431,34 +534,55 @@ pub def defaultPendingNumLits(
 ): Result Bool String = match @ctx.pendingNumLits {
     Nil -> Ok(false),
     pnls -> {
-        let blocked = cell (if (allowDefaultAll) Nil else envFtvs);
+        let blockedSet: Map String Bool = mapNew();
         if (!allowDefaultAll) {
+            let queue: Vec String = vecNew();
+            let markBlocked = (fv: String) ->
+                if (!isModeVarName(fv) && !mapContains(blockedSet, fv)) {
+                    mapInsert(blockedSet, fv, true);
+                    vecPush(queue, fv)
+                };
+            forEach(envFtvs, fv -> if (!mapContains(blockedSet, fv)) {
+                mapInsert(blockedSet, fv, true);
+                vecPush(queue, fv)
+            });
             forEach(@ctx.pendingFields, (pfc: PendingFieldConstraint) -> {
                 let pfvs = collectFtvsInTypeList([zonkType(ctx.subst, pfc.pfcBaseTy), zonkType(ctx.subst, pfc.pfcResTy)]);
-                forEach(pfvs, fv -> if (!isModeVarName(fv) && !listContainsStr(@blocked, fv)) {
-                    blocked <- Cons(fv, @blocked)
-                })
+                forEach(pfvs, markBlocked)
             });
-            let grew = cell true;
-            while (@grew) {
-                grew <- false;
-                forEach(ws, (rw: WantedConstraint) -> if (rw.wcConcept != "$builtin.Cap" && !ctxIsAutoConcept(ctx, rw.wcConcept)) {
-                    let fvs = collectFtvsInTypeList(zonkTypeList(ctx.subst, rw.wcArgs));
-                    if (anyVarInList(fvs, @blocked)) {
-                        forEach(fvs, fv -> if (!isModeVarName(fv) && !listContainsStr(@blocked, fv)) {
-                            blocked <- Cons(fv, @blocked);
-                            grew <- true
+            let wsVars: Vec (List String) = vecNew();
+            let wsByVar: Map String (List Int) = mapNew();
+            forEach(ws, (rw: WantedConstraint) -> if (rw.wcConcept != "$builtin.Cap" && !ctxIsAutoConcept(ctx, rw.wcConcept)) {
+                let fvs = collectFtvsInTypeList(zonkTypeList(ctx.subst, rw.wcArgs));
+                match fvs {
+                    Nil -> (),
+                    _ -> {
+                        let wi = vecLen(wsVars);
+                        vecPush(wsVars, fvs);
+                        forEach(fvs, fv -> {
+                            let prev = mapGet(wsByVar, fv) ?? Nil;
+                            mapInsert(wsByVar, fv, Cons(wi, prev))
                         })
-                    }
-                })
+                    },
+                }
+            });
+            let qHead = cell 0;
+            while (@qHead < vecLen(queue)) {
+                let bv = vecGetOr(queue, @qHead, "");
+                qHead <- @qHead + 1;
+                match mapGet(wsByVar, bv) {
+                    Some(wis) -> forEach(wis, wi ->
+                        forEach(vecGetOr(wsVars, wi, Nil), markBlocked)
+                    ),
+                    None -> (),
+                }
             }
         };
-        let blockedList = @blocked;
         let defaultedAny = cell false;
         { for pnl in pnls { let pnl: PendingNumLit = pnl; let _ = {
             let zt = zonkType(ctx.subst, pnl.pnlTy);
             match freshUnifNonModeVarName(zt) {
-                Some(vn) if (allowDefaultAll || !listContainsStr(blockedList, vn)) -> {
+                Some(vn) if (allowDefaultAll || !mapContains(blockedSet, vn)) -> {
                     let defTy = if (pnl.pnlIsFloat) TyCon("Float") else TyCon("Int");
                     unifyTypes(ctx.subst, zt, defTy, pnl.pnlSpan)?;
                     defaultedAny <- true;
