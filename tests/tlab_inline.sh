@@ -950,7 +950,8 @@ import re, sys
 pre_ir = open(sys.argv[1], encoding="utf-8").read()
 opt_ir = open(sys.argv[2], encoding="utf-8").read()
 
-# All 6 unified TLAB helpers exist without function-level noinline at -O2
+# All 6 unified TLAB helpers exist without function-level noinline at -O2,
+# and NONE may compute `getelementptr inbounds ... %cur` before the capacity branch (LLVM 20 poison soundness).
 for fn in (
     "__sdr_tlab_alloc_atomic",
     "__sdr_tlab_alloc_atomic_thr",
@@ -959,9 +960,22 @@ for fn in (
     "__sdr_tlab_alloc_masked",
     "__sdr_tlab_alloc_masked_thr",
 ):
-    m = re.search(rf'^define [^\n]*@{fn}\([^\n]*', pre_ir, re.M)
+    m = re.search(rf'^(define [^\n]*@{fn}\([^\n]*\n(?:.*?)^\}})', pre_ir, re.M | re.S)
     assert m, f"missing TLAB helper @{fn}"
-    assert "noinline" not in m.group(0), f"unexpected noinline on @{fn}: {m.group(0)}"
+    hdr_line = m.group(1).splitlines()[0]
+    assert "noinline" not in hdr_line, f"unexpected noinline on @{fn}: {hdr_line}"
+    m_nurs = re.search(r'\nnurs_ok:\n(.*?)\nfast:\n(.*?)\nslow:\n', m.group(1), re.S)
+    assert m_nurs, f"missing nurs_ok/fast/slow structure in @{fn}:\n{m.group(1)}"
+    nurs_ok_blk, fast_blk = m_nurs.group(1), m_nurs.group(2)
+    assert not re.search(r'getelementptr inbounds[^\n]*%cur\b', nurs_ok_blk), (
+        f"@{fn} computes getelementptr inbounds on %cur before capacity check:\n{nurs_ok_blk}"
+    )
+    assert "icmp uge i64 %rem, %totalBytes" in nurs_ok_blk and "icmp ule i64 %cur_i, %end_i" in nurs_ok_blk, (
+        f"@{fn} missing integer capacity check in nurs_ok:\n{nurs_ok_blk}"
+    )
+    assert "%next = getelementptr inbounds i8, ptr %cur, i64 %totalBytes" in fast_blk, (
+        f"@{fn} missing inbounds %next update inside fast block:\n{fast_blk}"
+    )
 
 # Non-suspending loop & recursive functions inline dynamic atomic TLAB and hoist TLS once to entry:
 for name in ("dynAtomicLoop", "dynAtomicRec"):
@@ -1177,6 +1191,143 @@ echo "  $PCE_OUT"
 case "$PCE_OUT" in
     OK:\ pinned_conc_evac*) ;;
     *) echo "FAIL [pinned_conc_evac]: $PCE_OUT" >&2; exit 1 ;;
+esac
+
+echo "=== 11. Exact nursery-end boundary (494->495 x 504B + remaining-8B min request) ==="
+cat > "$TMP_DIR/nursery_end_boundary.sdr" << 'EOF'
+use std.str.intToStr
+use sys.ffi.{allocBytes, setByte, byteAt}
+
+// Repeatedly allocate 504B payloads (512B slots with 8B header) across multiple full 256KiB nurseries
+// (data area = 252KiB = 494 * 512B exact fill; 495th hits cur == end), then check 0B/8B tail requests.
+pub def stressFullNursery(rounds: Int): Int = {
+    let ok = cell 1;
+    let i = cell 0;
+    let keep: MutArray Ptr = arrayNew(16, allocBytes(0));
+    while (@i < rounds) {
+        let k = @i;
+        let p = allocBytes(504);
+        let mark = k % 251;
+        setByte(p, 0, mark);
+        setByte(p, 503, (mark + 17) % 251);
+        if (byteAt(p, 0) != mark || byteAt(p, 503) != (mark + 17) % 251) {
+            ok <- 0
+        };
+        arraySet(keep, k % 16, p);
+        if (k % 17 == 0) {
+            let m = allocBytes(8);
+            setByte(m, 0, mark);
+            setByte(m, 7, (mark + 3) % 251);
+            if (byteAt(m, 0) != mark || byteAt(m, 7) != (mark + 3) % 251) {
+                ok <- 0
+            }
+        };
+        i <- k + 1
+    };
+    @ok
+}
+
+def main(): Void = {
+    let r = stressFullNursery(1200);
+    printLn("END_BOUNDARY:" + intToStr(r))
+}
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" "$TMP_DIR/nursery_end_boundary.sdr" -o "$TMP_DIR/nursery_end_boundary$EXE_EXT"
+EB_OUT="$("$TMP_DIR/nursery_end_boundary$EXE_EXT")"
+if [ "$EB_OUT" != "END_BOUNDARY:1" ]; then
+    echo "FAIL [nursery_end_boundary]: got $EB_OUT" >&2
+    exit 1
+fi
+# Also verify with exact-end C probe calling extracted TLAB helpers directly at cur == end and cur + 8 == end
+"$SIDRA_BIN" --no-project --no-cache -O2 -e "$TMP_DIR/atomic_tlab.sdr" -o "$TMP_DIR/atomic_tlab_r2.ll"
+"$PYTHON" - "$TMP_DIR/atomic_tlab_r2.ll" "$TMP_DIR/tlab_helpers_pub.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+# Expose the 4 atomic TLAB helpers for direct boundary testing
+for fn in (
+    "__sdr_tlab_alloc_atomic",
+    "__sdr_tlab_alloc_atomic_thr",
+    "__sdr_tlab_alloc_atomic_dyn",
+    "__sdr_tlab_alloc_atomic_dyn_thr",
+):
+    ir = ir.replace(f"define internal noalias nonnull ptr @{fn}(", f"define noalias nonnull ptr @{fn}(")
+    if re.search(r'^define .*@main\(', ir, re.M):
+        ir = re.sub(r'^(define .*?)@main\(', r'\1@sidra_unused_main(', ir, flags=re.M)
+open(sys.argv[2], "w", encoding="utf-8").write(ir)
+PYEOF
+cat > "$TMP_DIR/tlab_end_probe.c" << 'EOF'
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "gc.h"
+
+extern void *__sdr_tlab_alloc_atomic(int64_t totalBytes, int64_t hdrConst, int64_t byteSz);
+extern void *__sdr_tlab_alloc_atomic_thr(void *self, int64_t totalBytes, int64_t hdrConst, int64_t byteSz);
+extern void *__sdr_tlab_alloc_atomic_dyn(int64_t byteSz);
+extern void *__sdr_tlab_alloc_atomic_dyn_thr(void *self, int64_t byteSz);
+extern _Thread_local void *__sdr_tls_thread;
+
+struct NurseryHead { uint8_t *cur; uint8_t *end; };
+struct ThreadHead { struct NurseryHead *nursery; };
+
+static void fill_to_exact_end_and_overflow(int mode) {
+    struct ThreadHead *thr = (struct ThreadHead *)__sdr_tls_thread;
+    assert(thr != NULL);
+    /* Force a fresh nursery */
+    (void)gc_alloc_atomic_uninit(504);
+    struct NurseryHead *n = thr->nursery;
+    assert(n != NULL);
+    /* Reset via fresh nursery by allocating until cur == end using the exact helper under test */
+    uint8_t *start_n = (uint8_t *)thr->nursery;
+    int count = 0;
+    /* Advance to exact end (494 x 512B on a fresh 252KiB nursery) and force the 495th overflow call */
+    while ((uint8_t *)thr->nursery == start_n && (uintptr_t)(thr->nursery->end - thr->nursery->cur) >= 512) {
+        void *p = NULL;
+        if (mode == 0) p = __sdr_tlab_alloc_atomic(512, (63LL << 3) | 1LL, 504);
+        else if (mode == 1) p = __sdr_tlab_alloc_atomic_thr(thr, 512, (63LL << 3) | 1LL, 504);
+        else if (mode == 2) p = __sdr_tlab_alloc_atomic_dyn(504);
+        else p = __sdr_tlab_alloc_atomic_dyn_thr(thr, 504);
+        assert(p != NULL);
+        count++;
+    }
+    assert(count > 0);
+    /* Remaining bytes < 512 (cur == end on an exact-fit 252KiB block): must switch nursery cleanly */
+    assert((uintptr_t)(thr->nursery->end - thr->nursery->cur) < 512);
+    uint8_t *before = (uint8_t *)thr->nursery;
+    void *overflow_p = NULL;
+    if (mode == 0) overflow_p = __sdr_tlab_alloc_atomic(512, (63LL << 3) | 1LL, 504);
+    else if (mode == 1) overflow_p = __sdr_tlab_alloc_atomic_thr(thr, 512, (63LL << 3) | 1LL, 504);
+    else if (mode == 2) overflow_p = __sdr_tlab_alloc_atomic_dyn(504);
+    else overflow_p = __sdr_tlab_alloc_atomic_dyn_thr(thr, 504);
+    assert(overflow_p != NULL && (uint8_t *)thr->nursery != before);
+
+    /* Remaining 8B request for minimum 16B object (8B header + 8B payload) must also roll cleanly */
+    n = thr->nursery;
+    n->cur = n->end - 8;
+    uint8_t *rem8_before = (uint8_t *)thr->nursery;
+    void *rem8_p = NULL;
+    if (mode == 0) rem8_p = __sdr_tlab_alloc_atomic(16, (1LL << 3) | 1LL, 8);
+    else if (mode == 1) rem8_p = __sdr_tlab_alloc_atomic_thr(thr, 16, (1LL << 3) | 1LL, 8);
+    else if (mode == 2) rem8_p = __sdr_tlab_alloc_atomic_dyn(8);
+    else rem8_p = __sdr_tlab_alloc_atomic_dyn_thr(thr, 8);
+    assert(rem8_p != NULL && (uint8_t *)thr->nursery != rem8_before);
+}
+
+int main(void) {
+    int anchor = 0;
+    gc_init_with_stack(131072, &anchor);
+    gc_enable_generational();
+    for (int m = 0; m < 4; ++m) fill_to_exact_end_and_overflow(m);
+    printf("OK: tlab_end_probe all 4 atomic helpers\n");
+    return 0;
+}
+EOF
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -Iruntime/include -x ir "$TMP_DIR/tlab_helpers_pub.ll" -x c "$TMP_DIR/tlab_end_probe.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/tlab_end_probe$EXE_EXT"
+TEP_OUT="$("$TMP_DIR/tlab_end_probe$EXE_EXT")"
+echo "  $TEP_OUT"
+case "$TEP_OUT" in
+    OK:\ tlab_end_probe*) ;;
+    *) echo "FAIL [tlab_end_probe]: $TEP_OUT" >&2; exit 1 ;;
 esac
 
 echo "PASS [tlab_inline]: all per-function Fiber suspension & TLAB inlining tests passed"
