@@ -12337,6 +12337,29 @@ fi
 echo "PASS [null_gep_runtime]: forged C null ptrOffset64 trapped cleanly under --contracts=check"
 PASS=$((PASS + 1))
 
+# Regression: --contracts=check synthetic temps for ptrOffset/ptrOffset64/ptrCopyBytes must not shadow user params
+cat > "$TMP_DIR/ptr_check_hygiene.sdr" << 'EOF'
+pub def shiftNarg(p: Ptr, __sdr_narg_100000: Int): Ptr =
+    ptrOffset(p, __sdr_narg_100000)
+pub def shiftNptr(p: Ptr, __sdr_nptr_100000: Int): Ptr =
+    ptrOffset(p, __sdr_nptr_100000)
+pub def shiftNarg64(p: Ptr, __sdr_narg_100000: Int64): Ptr =
+    ptrOffset64(p, __sdr_narg_100000)
+pub def shiftControl(p: Ptr, distance: Int): Ptr =
+    ptrOffset(p, distance)
+EOF
+for _opt in --dev -O2; do
+    "$SIDRA_BIN" build "$_opt" --no-project --no-cache --no-main --export shiftNarg --export shiftNptr --export shiftNarg64 --export shiftControl \
+        --contracts=check -e "$TMP_DIR/ptr_check_hygiene.sdr" --dump-core "$TMP_DIR/ptr_check_hygiene.core" -o "$TMP_DIR/ptr_check_hygiene.ll"
+    $CC $HOST_CC_TARGET -Wno-override-module -x ir -c "$TMP_DIR/ptr_check_hygiene.ll" -o "$TMP_DIR/ptr_check_hygiene.o"
+    if grep -qE '\(apply-dir "ptrOffset(64)?" \(var "p"\) \(var "p"\)\)' "$TMP_DIR/ptr_check_hygiene.core"; then
+        echo "FAIL [ptr_check_hygiene $_opt]: synthetic binder shadowed Int parameter into ptrOffset(p, p)" >&2
+        exit 1
+    fi
+done
+echo "PASS [ptr_check_hygiene]: --contracts=check internal temp prefix avoids shadowing user __sdr_narg_100000/__sdr_nptr_100000 params"
+PASS=$((PASS + 1))
+
 # Wave 0: `?` left-to-right argument evaluation order (native + JS), `use foo.*`, `check --json` warnings,
 # single-arg unparenthesized lambda `x -> e`, auto-loaded `std.generic` deriving, clean `sidra doc`, and `sys.io` stdin
 cat > "$TMP_DIR/t_wave0_try_order.sdr" << 'EOF'
