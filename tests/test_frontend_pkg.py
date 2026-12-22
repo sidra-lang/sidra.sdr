@@ -964,6 +964,84 @@ class Project(unittest.TestCase):
                 "error[type]: Ambiguous constraint 'Conv'",
             ),
             (
+                "local_let_nested_option_ambig",
+                [
+                    "let ticks = cell 0",
+                    "let f = { let k = () -> { c <- Some(Some(conv(1))); () }; ticks <- 1; k }",
+                    "f()",
+                    "@ticks",
+                ],
+                "=> 0 : Int",
+                "error[type]: Ambiguous constraint 'Conv'",
+            ),
+            (
+                "local_let_nested_type_ambig",
+                [":type { let k = () -> { c <- Some(Some(conv(1))); () }; k }"],
+                None,
+                "error[type]: Ambiguous constraint 'Conv'",
+            ),
+            (
+                "local_let_nested_call_ambig",
+                [
+                    "let ticks = cell 0",
+                    "{ let k = () -> { c <- Some(Some(conv(1))); () }; ticks <- 1; k() }",
+                    "@ticks",
+                ],
+                "=> 0 : Int",
+                "error[type]: Ambiguous constraint 'Conv'",
+            ),
+            (
+                "local_let_nested_list_ambig",
+                [
+                    "let ticks = cell 0",
+                    "let f = { let k = () -> { c <- Some([conv(1)]); () }; ticks <- 1; k }",
+                    "@ticks",
+                ],
+                "=> 0 : Int",
+                "error[type]: Ambiguous constraint 'Conv'",
+            ),
+            (
+                "local_let_nested_pair_ambig",
+                [
+                    "let ticks = cell 0",
+                    "let f = { let k = () -> { c <- Some((conv(1), 1)); () }; ticks <- 1; k }",
+                    "@ticks",
+                ],
+                "=> 0 : Int",
+                "error[type]: Ambiguous constraint 'Conv'",
+            ),
+            (
+                "self_rec_nested_option_ambig",
+                [
+                    "let ticks = cell 0",
+                    "let rec = (n: Int) -> if (n == 0) { ticks <- 1; c <- Some(Some(conv(1))); () } else rec(n - 1)",
+                    "rec(0)",
+                    "@ticks",
+                ],
+                "=> 0 : Int",
+                "error[type]: Ambiguous constraint 'Conv'",
+            ),
+            (
+                "self_rec_nested_list_ambig",
+                [
+                    "let ticks = cell 0",
+                    "let rec = (n: Int) -> if (n == 0) { ticks <- 1; c <- Some([conv(1)]); () } else rec(n - 1)",
+                    "@ticks",
+                ],
+                "=> 0 : Int",
+                "error[type]: Ambiguous constraint 'Conv'",
+            ),
+            (
+                "self_rec_nested_pair_ambig",
+                [
+                    "let ticks = cell 0",
+                    "let rec = (n: Int) -> if (n == 0) { ticks <- 1; c <- Some((conv(1), 1)); () } else rec(n - 1)",
+                    "@ticks",
+                ],
+                "=> 0 : Int",
+                "error[type]: Ambiguous constraint 'Conv'",
+            ),
+            (
                 "grouped_multi_def_ambig",
                 [
                     "let ticks = cell 0",
@@ -991,9 +1069,14 @@ class Project(unittest.TestCase):
                     self.assertIn(expected_out, o1, o1 + e1)
                 if label == "grouped_multi_def_ambig":
                     self.assertIn("undefined name `tag`", e1, o1 + e1)
+                if label == "local_let_nested_option_ambig":
+                    self.assertIn("undefined name `f`", e1, o1 + e1)
+                if label == "self_rec_nested_option_ambig":
+                    self.assertIn("undefined name `rec`", e1, o1 + e1)
 
-        # Unaffected valid weak-var, nested annotated/unique-instance, multi-cell
-        # weak-tv isolation, multi-def, and polymorphic-def workflows.
+        # Unaffected valid weak-var, nested annotated/unique-instance (including
+        # local `let` closures and self-recursive lambdas), multi-cell weak-tv
+        # isolation, local polymorphic `let`, multi-def, and polymorphic-def workflows.
         ok_script = ambig_prefix + [
             "{ let s: String = conv(1); c <- Some(s) }",
             "@c",
@@ -1001,6 +1084,14 @@ class Project(unittest.TestCase):
             "let fnAnn = () -> { let v: Bool = conv(1); cn <- Some(Some(v)); () }",
             "fnAnn()",
             "@cn",
+            "let cnLoc = cell None",
+            "let fnLocAnn = { let k = () -> { let v: Bool = conv(1); cnLoc <- Some(Some(v)); () }; k }",
+            "fnLocAnn()",
+            "@cnLoc",
+            "let cnRec = cell None",
+            "let recAnn = (n: Int) -> if (n == 0) { let v: Bool = conv(1); cnRec <- Some(Some(v)); () } else recAnn(n - 1)",
+            "recAnn(1)",
+            "@cnRec",
             "concept Solo a b { def solo(x: a): b }",
             'instance Solo Int String { def solo(x: Int): String = "uniq" }',
             "let sc = cell None",
@@ -1011,8 +1102,17 @@ class Project(unittest.TestCase):
             "let fnUniq = () -> { scn <- Some(Some(solo(1))); () }",
             "fnUniq()",
             "@scn",
+            "let scnLoc = cell None",
+            "let fnLocUniq = { let k = () -> { scnLoc <- Some(Some(solo(1))); () }; k }",
+            "fnLocUniq()",
+            "@scnLoc",
+            "let scnRec = cell None",
+            "let recUniq = (n: Int) -> if (n == 0) { scnRec <- Some(Some(solo(1))); () } else recUniq(n - 1)",
+            "recUniq(1)",
+            "@scnRec",
             "other <- Some(42)",
             "@other",
+            'let locPoly = { let m = (x) -> x == x; (m(1), m("a")) }',
             "def (Conv Int b) => polyConv(): b = conv(1)",
             "let ps: String = polyConv()",
             "let pb: Bool = polyConv()",
@@ -1024,10 +1124,11 @@ class Project(unittest.TestCase):
         self.assertEqual((o_ok1, e_ok1), (o_ok4, e_ok4))
         self.assertEqual(e_ok1.strip(), "", o_ok1 + e_ok1)
         self.assertIn('=> Some("s")', o_ok1, o_ok1)
-        self.assertIn("=> Some(Some(true))", o_ok1, o_ok1)
+        self.assertEqual(o_ok1.count("=> Some(Some(true))"), 3, o_ok1)
         self.assertIn('=> Some("uniq")', o_ok1, o_ok1)
-        self.assertIn('=> Some(Some("uniq"))', o_ok1, o_ok1)
+        self.assertEqual(o_ok1.count('=> Some(Some("uniq"))'), 3, o_ok1)
         self.assertIn("=> Some(42) : std.option.Option Int", o_ok1, o_ok1)
+        self.assertIn("let locPoly : (Bool, Bool) = (true, true)", o_ok1, o_ok1)
         self.assertIn('let ps : String = "s"', o_ok1, o_ok1)
         self.assertIn("let pb : Bool = true", o_ok1, o_ok1)
         self.assertIn("=> (5, 6) : (Int, Int)", o_ok1, o_ok1)

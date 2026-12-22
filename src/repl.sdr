@@ -18,11 +18,11 @@ use sys.fs.readFile
 use sys.io.{print, eprintLn, readLine}
 use ast.{
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, freshSlotName,
-    Def, Scheme, ConstraintSpec, ScmPolyConstrained, ItForm, ItExtern, ItAlg, ItAlias, ItInstance, MethodImpl,
+    Def, Scheme, ConstraintSpec, ScmPoly, ScmPolyConstrained, ItForm, ItExtern, ItAlg, ItAlias, ItInstance, MethodImpl,
     ModDef, ModUse, UseSingle, UseMulti, UseGlob, UseAlias, UseSpec, useSpecLocalName, decodeOpName,
-    Form, binOpConceptConstraint, unOpConceptConstraint, ExVar, ExBlock, ExAbs, ExBin, ExUn, ExLet,
-    schemeBody, prettyType,
-    boundMapIsBound,
+    Form, VarDecl, binOpConceptConstraint, unOpConceptConstraint, ExVar, ExBlock, ExAbs, ExBin, ExUn, ExLet,
+    schemeBody, schemeTypeParams, prettyType,
+    boundMapIsBound, boundMapPush, boundMapPop,
     eachChild, anyChild, mapChildren
 }
 use ast.walk.{CwBodyOnly, mkScopeOpts, SaContinue, SaSkipChildren, SaStop, anyFormScoped, walkFormScoped}
@@ -1322,31 +1322,41 @@ def buildInfWeakTvMaps(sess: ReplSession, inf: infer.InferOutput): (Map String T
     (tvToWeak, weakSub)
 }
 
-def filterWeakReachableConstraints(cs: List ConstraintSpec): List ConstraintSpec = match cs {
-    Nil -> Nil,
-    _ -> {
-        let reachable: Cell (List String) = cell Nil;
-        collectWeakVarNamesInConstraints(cs, reachable);
-        match @reachable {
-            Nil -> Nil,
-            _ -> {
-                let changed = cell true;
-                while (@changed) {
-                    changed <- false;
-                    forEach(cs, (c: ConstraintSpec) -> {
-                        if (constraintTouchesAnyVar(c, @reachable)) {
-                            let before = listLen(@reachable);
-                            forEach(c.typeArgs, ta -> collectAllTyVarsInType(ta, reachable));
-                            if (listLen(@reachable) > before) { changed <- true }
-                        }
-                    })
-                };
-                let vars = @reachable;
-                listFilter(cs, (c: ConstraintSpec) -> constraintTouchesAnyVar(c, vars) && typeListHasAnyTypeVar(c.typeArgs))
-            },
-        }
+/// Return the quantified type parameters of `scm` that are instantiable via `schemeBody(scm)`
+/// (excluding REPL weak type variables `w_*`).
+def quantifiedBodyVars(scm: Scheme): List String = match scm {
+    ScmPoly(vs, body) -> {
+        let bodyVars: Cell (List String) = cell Nil;
+        collectAllTyVarsInType(body, bodyVars);
+        listFilter(vs, v -> !strStartsWith(v, "w_") && ast.listContainsStr(@bodyVars, v))
     },
+    ScmPolyConstrained(vs, _, body) -> {
+        let bodyVars: Cell (List String) = cell Nil;
+        collectAllTyVarsInType(body, bodyVars);
+        listFilter(vs, v -> !strStartsWith(v, "w_") && ast.listContainsStr(@bodyVars, v))
+    },
+    _ -> Nil,
 }
+
+def defQuantifiedVars(ff: Form): List String = match ff.annot {
+    Some(_) -> listFilter(schemeTypeParams(ff.ty), v -> !strStartsWith(v, "w_")),
+    None -> quantifiedBodyVars(ff.ty),
+}
+
+def constraintAllVarsQuantified(c: ConstraintSpec, qVars: List String): Bool = {
+    let tvs: Cell (List String) = cell Nil;
+    forEach(c.typeArgs, ta -> collectAllTyVarsInType(ta, tvs));
+    all(@tvs, v -> !strStartsWith(v, "w_") && ast.listContainsStr(qVars, v))
+}
+
+def pushIfUnquantifiedConstraint(
+    spec: ConstraintSpec,
+    qVars: List String,
+    outRev: Cell (List ConstraintSpec)
+): Void =
+    if (typeListHasAnyTypeVar(spec.typeArgs) && !constraintAllVarsQuantified(spec, qVars)) {
+        outRev <- Cons(spec, @outRev)
+    }
 
 def verifyActiveWeakConstraintsWithExtra(
     sess: ReplSession,
@@ -1354,8 +1364,8 @@ def verifyActiveWeakConstraintsWithExtra(
     extraCs: List ConstraintSpec
 ): Result (List (Int, Type)) String = {
     let (tvToWeak, sub) = buildInfWeakTvMaps(sess, inf);
-    let extraWeakCs = filterWeakReachableConstraints(substWeakConstraints(extraCs, tvToWeak));
-    let allCs = listAppend(@sess.rsWeakCs, extraWeakCs);
+    let extraMapped = substWeakConstraints(extraCs, tvToWeak);
+    let allCs = listAppend(@sess.rsWeakCs, extraMapped);
     let activeRev: Cell (List (ConstraintSpec, Int)) = cell Nil;
     let firstConcept = cell "";
     forEach(allCs, (c: ConstraintSpec) -> {
@@ -1432,9 +1442,26 @@ def collectFormConceptConstraintsInto(
     f: Form,
     inf: infer.InferOutput,
     tvToWeak: Map String Type,
+    qVars: List String,
+    initBound: Map String Int,
     outRev: Cell (List ConstraintSpec)
 ): Void =
-    walkFormScoped(f, mapNew(), mkScopeOpts(true, false, CwBodyOnly), (node, bnd) -> match node.node {
+    walkFormScoped(f, initBound, mkScopeOpts(true, false, CwBodyOnly), (node, bnd) -> match node.node {
+        ExLet(vd, v, b) -> {
+            let letQVars = quantifiedBodyVars(vd.vscm);
+            match letQVars {
+                Nil -> SaContinue,
+                _ -> {
+                    let isRec = match v.node { ExAbs(_, _, _, _) -> true, _ -> false };
+                    if (isRec) { boundMapPush(bnd, vd.vname) };
+                    collectFormConceptConstraintsInto(v, inf, tvToWeak, listAppend(qVars, letQVars), bnd, outRev);
+                    if (!isRec) { boundMapPush(bnd, vd.vname) };
+                    collectFormConceptConstraintsInto(b, inf, tvToWeak, qVars, bnd, outRev);
+                    boundMapPop(bnd, vd.vname);
+                    SaSkipChildren
+                },
+            }
+        },
         ExVar(nm) -> {
             if (!boundMapIsBound(bnd, nm)) {
                 match findDefSchemeInDefs(inf.defs, nm) {
@@ -1443,7 +1470,7 @@ def collectFormConceptConstraintsInto(
                         unifyTypesInto(defTy, schemeBody(node.ty), sub);
                         forEach(defCs, (c: ConstraintSpec) -> {
                             let mappedArgs = substWeakTypeList(substWeakTypeList(c.typeArgs, sub), tvToWeak);
-                            outRev <- Cons(ConstraintSpec { conceptName: c.conceptName, typeArgs: mappedArgs }, @outRev)
+                            pushIfUnquantifiedConstraint(ConstraintSpec { conceptName: c.conceptName, typeArgs: mappedArgs }, qVars, outRev)
                         })
                     },
                     Some(_) -> (),
@@ -1458,7 +1485,7 @@ def collectFormConceptConstraintsInto(
                                     Some(at) -> { targsRev <- Cons(substWeakType(at, tvToWeak), @targsRev); true },
                                     None -> false,
                                 });
-                                if (ok) outRev <- Cons(ConstraintSpec { conceptName: cName, typeArgs: listRev(@targsRev) }, @outRev)
+                                if (ok) pushIfUnquantifiedConstraint(ConstraintSpec { conceptName: cName, typeArgs: listRev(@targsRev) }, qVars, outRev)
                             }))
                     }),
                 }
@@ -1468,14 +1495,14 @@ def collectFormConceptConstraintsInto(
         ExBin(op, l, r) -> {
             forEach(
                 binOpConceptConstraint(op, substWeakType(schemeBody(l.ty), tvToWeak), substWeakType(schemeBody(r.ty), tvToWeak), substWeakType(schemeBody(node.ty), tvToWeak)),
-                (entry: (ConstraintSpec, String)) -> { let (spec, _) = entry; outRev <- Cons(spec, @outRev) }
+                (entry: (ConstraintSpec, String)) -> { let (spec, _) = entry; pushIfUnquantifiedConstraint(spec, qVars, outRev) }
             );
             SaContinue
         },
         ExUn(op, e) -> {
             forEach(unOpConceptConstraint(op, substWeakType(schemeBody(e.ty), tvToWeak)), (entry: (ConstraintSpec, String)) -> {
                 let (spec, _) = entry;
-                outRev <- Cons(spec, @outRev)
+                pushIfUnquantifiedConstraint(spec, qVars, outRev)
             });
             SaContinue
         },
@@ -1495,29 +1522,52 @@ def collectConstraintsForSourceDefs(
             if (any(srcNames, nm -> matchesSourceDefIdent(d.ident, nm))) {
                 match d.item {
                     ItForm(ff) -> {
+                        let defQVars = defQuantifiedVars(ff);
                         match ff.ty {
                             ScmPolyConstrained(_, cs, _) ->
                                 forEach(cs, (c: ConstraintSpec) ->
-                                    rawRev <- Cons(ConstraintSpec { conceptName: c.conceptName, typeArgs: substWeakTypeList(c.typeArgs, tvToWeak) }, @rawRev)
+                                    pushIfUnquantifiedConstraint(
+                                        ConstraintSpec { conceptName: c.conceptName, typeArgs: substWeakTypeList(c.typeArgs, tvToWeak) },
+                                        defQVars,
+                                        rawRev
+                                    )
                                 ),
                             _ -> (),
                         };
+                        let initBnd: Map String Int = mapNew();
                         match ff.node {
-                            ExAbs(_, _, _, bd) -> collectFormConceptConstraintsInto(unwrapReplEvalBodyForm(bd), inf, tvToWeak, rawRev),
-                            _ -> collectFormConceptConstraintsInto(ff, inf, tvToWeak, rawRev),
+                            ExAbs(ps, _, _, bd) -> {
+                                forEach(ps, (vd: VarDecl) -> boundMapPush(initBnd, vd.vname));
+                                collectFormConceptConstraintsInto(unwrapReplEvalBodyForm(bd), inf, tvToWeak, defQVars, initBnd, rawRev)
+                            },
+                            _ -> collectFormConceptConstraintsInto(ff, inf, tvToWeak, defQVars, initBnd, rawRev),
                         }
                     },
-                    ItExtern(_, ScmPolyConstrained(_, cs, _), _, _) ->
-                        forEach(cs, (c: ConstraintSpec) ->
-                            rawRev <- Cons(ConstraintSpec { conceptName: c.conceptName, typeArgs: substWeakTypeList(c.typeArgs, tvToWeak) }, @rawRev)
-                        ),
-                    ItInstance(_, _, _, _, impls) ->
-                        forEach(impls, (mi: MethodImpl) -> collectFormConceptConstraintsInto(mi.implBody, inf, tvToWeak, rawRev)),
+                    ItExtern(_, scm, _, _) -> match scm {
+                        ScmPolyConstrained(_, cs, _) -> {
+                            let extQVars = listFilter(schemeTypeParams(scm), v -> !strStartsWith(v, "w_"));
+                            forEach(cs, (c: ConstraintSpec) ->
+                                pushIfUnquantifiedConstraint(
+                                    ConstraintSpec { conceptName: c.conceptName, typeArgs: substWeakTypeList(c.typeArgs, tvToWeak) },
+                                    extQVars,
+                                    rawRev
+                                )
+                            )
+                        },
+                        _ -> (),
+                    },
+                    ItInstance(_, _, targs, cs, impls) -> {
+                        let instTvs: Cell (List String) = cell Nil;
+                        forEach(targs, ta -> collectAllTyVarsInType(ta, instTvs));
+                        forEach(cs, (c: ConstraintSpec) -> forEach(c.typeArgs, ta -> collectAllTyVarsInType(ta, instTvs)));
+                        let instQVars = listFilter(@instTvs, v -> !strStartsWith(v, "w_"));
+                        forEach(impls, (mi: MethodImpl) -> collectFormConceptConstraintsInto(mi.implBody, inf, tvToWeak, instQVars, mapNew(), rawRev))
+                    },
                     _ -> (),
                 }
             }
         });
-        filterWeakReachableConstraints(listRev(@rawRev))
+        listRev(@rawRev)
     },
 }
 
@@ -1561,11 +1611,7 @@ def checkReplExprWithWitnesses(
             (cwDecls, cwCalls, cwMain, inf2)
         },
     };
-    let exprCsBase = match findDefSchemeInDefs(infBase.defs, fnName) {
-        Some(ScmPolyConstrained(_, cs, _)) -> cs,
-        _ -> Nil,
-    };
-    let exprCs0 = listAppend(exprCsBase, collectConstraintsForSourceDefs(sess, infBase, [fnName]));
+    let exprCs0 = collectConstraintsForSourceDefs(sess, infBase, [fnName]);
     Ok((preamble, cwDeclsEff, cwCallsEff, cwMainEff, infBase, exprCs0))
 }
 
