@@ -517,7 +517,55 @@ for mode_name, sub_src, expect_rc in [("chain_err", chain_err_sub, 1), ("chain_g
         else:
             assert cur_sig == serial_lsp, f"LSP parity mismatch for {mode_name} J={jobs}: {cur_sig} != {serial_lsp}"
 
-print("PASS [p7_7_pass6_parallel]: FrozenMap/FrozenSet unit, closed self/fwd recursion parallel Pass 6, J=1/4/8 determinism, multi-error/leak fallback, intervening fwd-ph, LSP Pass5+6 chain & .sdri parity verified")
+# ---------------------------------------------------------------------------
+# (f) Parallel error diagnostic parity for explicit-mode contract & non-contract defs
+#     (including 63 vs 64 pad-def threshold boundary and `!Pod` negative instance)
+# ---------------------------------------------------------------------------
+def build_mode_err_src(with_contract, n_pads):
+    req = "\n    requires true" if with_contract else ""
+    body = (
+        f"def (Send c) => bad(x: () ->[c] Int): Int{req}\n= x\n"
+        f"def (Send c) => another(x: () ->[c] Int): () ->[c] Int{req}\n= x()\n"
+        "def main(): Void = ()\n"
+    )
+    return body + "".join(f"def p{i}(x: Int): Int = x\n" for i in range(n_pads))
+
+diag_cases = [
+    ("contract_63", build_mode_err_src(True, 60)),
+    ("contract_64", build_mode_err_src(True, 64)),
+    ("nocontract_64", build_mode_err_src(False, 64)),
+    (
+        "neg_pod_contract_64",
+        "auto concept Pod a {}\n"
+        "instance !Pod Void\n"
+        "def (Pod a) => needPod(x: a): Int = 0\n"
+        "def (Send c) => badNeg(x: () ->[c] Int): Int\n    requires true\n= {\n    let _ = needPod(());\n    needPod(x)\n}\n"
+        "def main(): Void = ()\n"
+        + "".join(f"def p{i}(x: Int): Int = x\n" for i in range(64)),
+    ),
+]
+diag_dir = Path(TMP_DIR) / "mode_err_diag"
+diag_dir.mkdir(parents=True, exist_ok=True)
+for case_name, src_txt in diag_cases:
+    src_path = diag_dir / f"{case_name}.sdr"
+    src_path.write_text(src_txt)
+    for mode, cmd in [("check", ["check", "--json"]), ("emit", ["build", "-e", "-o", str(diag_dir / f"{case_name}.ll")]), ("verify", ["verify"])]:
+        msgs = {}
+        for jobs in ("1", "4", "8"):
+            r = run_sidra(
+                cmd + ["--no-project", "--no-cache", str(src_path)],
+                str(diag_dir),
+                os.path.join(TMP_DIR, f"c_merr_{case_name}_{mode}_{jobs}"),
+                {"SIDRA_JOBS": jobs},
+            )
+            assert r.returncode == 1, f"{case_name}/{mode} J={jobs} expected rc=1, got {r.returncode}: {r.stdout} {r.stderr}"
+            msgs[jobs] = r.stdout + r.stderr
+        assert msgs["1"] == msgs["4"] == msgs["8"], (
+            f"diagnostic parity mismatch for {case_name}/{mode}:\n"
+            f"J1={msgs['1']!r}\nJ4={msgs['4']!r}\nJ8={msgs['8']!r}"
+        )
+
+print("PASS [p7_7_pass6_parallel]: FrozenMap/FrozenSet unit, closed self/fwd recursion parallel Pass 6, J=1/4/8 determinism, multi-error/leak fallback, intervening fwd-ph, mode-var contract error parity, LSP Pass5+6 chain & .sdri parity verified")
 PYEOF
 
 # (f) ExFor binder shadowing a top-level mutable global must not leak a spurious dep in scanFormRecForPar

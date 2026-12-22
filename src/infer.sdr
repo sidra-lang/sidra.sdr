@@ -54,7 +54,7 @@ use diag.{
     didYouMeanHint,
     formatSpanDiag, formatSpanDiagHint, diagEmitLintSpanHint, diagGetFile, diagWarnSeq, diagRestoreWarnSeq,
     diagBeginSpeculativeWarnings, diagCommitSpeculativeWarnings, diagDiscardSpeculativeWarnings,
-    diagRestoreParallelLastError, diagClearParallelRecords,
+    diagClearParallelRecords,
     diagSnapshotErrorState, diagRestoreErrorState,
     diagSetErrors, diagClearErrors, diagFormatErrorList,
     diagPrebuildLineTables, diagSetParallelActive, diagIsBuiltinFile
@@ -104,7 +104,7 @@ use infer.pass6_core.{
     renameConstraintList, collectModeAndEffFtvsInType, typeListsExactEqual,
     mkGeneralizedScheme, mkFinalCheckedForm, replayPendingWarns, defFormIsAbs,
     isClosedExplicitScheme,
-    hasNonModeTypeParams, isSimpleClosedMonoScheme, isScalarClosedMonoScheme,
+    hasNonModeTypeParams, typeHasNoVarsOrArr, isSimpleClosedMonoScheme, isScalarClosedMonoScheme,
     instOnlyModeVars,
     solveAndClearDefEffects,
     sealUnannValueDef, claimMatchingWanted,
@@ -7809,9 +7809,9 @@ def recheckForwardCapCallers(
                                     if (!@parallel || listLen(orderedSccs) < 8) {
                                         forEach(orderedSccs, runOneSccSerial)
                                     } else {
-                                        // Group singleton SCCs into Kahn topological waves (independent singletons
-                                        // run in parallel; multi-node SCCs, globals, impls, and effect-recheck defs
-                                        // run sequentially in exact topological order).
+                                        // Group SCCs into Kahn topological waves (independent singleton and
+                                        // multi-node SCCs, including `effFwdRecheckDefs`, run in parallel;
+                                        // SCCs touching `mutGlobalValSet` or `implToInsts` run sequentially).
                                         let sccIdByNode: Map String Int = mapWithCapacity(listLen(reachNodes) + 4);
                                         let nSccs = listLen(orderedSccs);
                                         let sccNodesArr: MutArray (List String) = arrayNew(nSccs, Nil);
@@ -11115,11 +11115,6 @@ def dischargeDeferredTopWantedWithCache(
     },
 }
 
-data ParFastHit {
-    PfOk(ParInferDefOk),
-    PfErr(ParInferDefErr),
-}
-
 def enrichSeedWithResolvedGlobals(
     ctx: InferCtx,
     placeholders: Map String Type,
@@ -11460,14 +11455,12 @@ def inferProgramPass6And7(
                 TyArr(_, _, _, _) -> true,
                 _ -> false,
             });
-        let typeHasNoVarsOrArrLocal = (ty: Type) ->
-            !anyNode(ty, t -> match t { TyVar(_) -> true, TyFresh(_) -> true, TyArr(_, _, _, _) -> true, _ -> false });
         let isSimpleMonoNoRetMode = (scm: Scheme) ->
             match schemeConstraints(scm) {
                 Cons(_, _) -> false,
                 Nil -> !hasNonModeTypeParams(scm) && match schemeBody(scm) {
-                    TyArr(_, _, ps, rt) -> typeHasNoVarsOrArrLocal(rt) && all(ps, typeHasNoNonModeVarsOrArr),
-                    t -> typeHasNoVarsOrArrLocal(t),
+                    TyArr(_, _, ps, rt) -> typeHasNoVarsOrArr(rt) && all(ps, typeHasNoNonModeVarsOrArr),
+                    t -> typeHasNoVarsOrArr(t),
                 },
             };
         let popIdx = cell 0;
@@ -12342,12 +12335,13 @@ def inferProgramPass6And7(
                         if (phTouched) parPass6PhTouchedCnt <- @parPass6PhTouchedCnt + 1;
                         if (depChanged) parPass6DepChangedCnt <- @parPass6DepChangedCnt + 1;
                         arraySet(resArr, curDefIdx, None);
-                        if (!phTouched && !depChanged) Some(PfOk(ok)) else None
+                        if (!phTouched && !depChanged) Some(ok) else None
                     },
-                    Some(ParDefErr(pe)) -> {
-                        let (phTouched, depChanged) = parFastHitStaleCheck(ctx, d.ident, curDefIdx, refsArr, seqReferencedPh, unannPhSlot, seqChangedSchemes);
+                    Some(ParDefErr(_)) -> {
+                        // Re-run failing parallel defs sequentially so diagnostics match `SIDRA_JOBS=1`
+                        // byte-for-byte (same rigid renaming, fresh counter, and declaration-order context).
                         arraySet(resArr, curDefIdx, None);
-                        if (!phTouched && !depChanged) Some(PfErr(pe)) else None
+                        None
                     },
                     Some(ParDefNeedSeq(_)) -> { parPass6NeedSeqCnt <- @parPass6NeedSeqCnt + 1; None },
                     None -> { parNonEligibleCnt <- @parNonEligibleCnt + 1; None },
@@ -12356,7 +12350,7 @@ def inferProgramPass6And7(
                 _ -> None,
             };
             match parFastHitOpt {
-                Some(PfOk(ok)) -> {
+                Some(ok) -> {
                     parHitCnt <- @parHitCnt + 1;
                     mapInsert(parRanDef, d.ident, true);
                     parUsedAny <- true;
@@ -12429,24 +12423,6 @@ def inferProgramPass6And7(
                         vis: d.vis,
                         attrs: d.attrs,
                         item: ItForm(ok.pdiForm),
-                    })
-                },
-                Some(PfErr(pe)) -> {
-                    parUsedAny <- true;
-                    replayPendingWarns(ctx, pe.pdeWarns);
-                    forEach(pe.pdeFieldInferFids, fid -> mapInsert(ctx.usedGlobalFieldInferFids, fid, true));
-                    let _ = mapRemove(unannActive, d.ident);
-                    let _ = mapRemove(placeholders, d.ident);
-                    let fallbackScm = mapGet(expandedAnnots, d.ident) ?? mapGet(parSeedSchemes, d.ident) ?? ScmMono(tyError());
-                    mapInsert(baseMap, d.ident, fallbackScm);
-                    diagRestoreParallelLastError(pe.pdeErr);
-                    recordDefErr(curDefIdx, pe.pdeErr);
-                    Ok(Def {
-                        ident: d.ident,
-                        dpos: d.dpos,
-                        vis: d.vis,
-                        attrs: d.attrs,
-                        item: ItForm(Form { pos: f.pos, ty: fallbackScm, annot: f.annot, node: f.node }),
                     })
                 },
                 None -> {
