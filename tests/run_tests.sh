@@ -23913,36 +23913,67 @@ if ! printf "%s\n" "$T87_MASKED_IR" | grep -q "tail call ptr @gc_alloc_masked_un
     printf "%s\n" "$T87_MASKED_IR" >&2
     exit 1
 fi
-# Verify @__sdr_tlab_alloc_atomic emits unified inline nursery bump-pointer fast path and @gc_alloc_atomic_uninit slow path
+if ! printf "%s\n" "$T87_MASKED_IR" | grep -q "%fits = and i1 %cur_le_end, %fits_rem"; then
+    echo "FAIL [p41_masked_int_cap_check]: @__sdr_tlab_alloc_masked must check nursery capacity in integer space before inbounds GEP" >&2
+    printf "%s\n" "$T87_MASKED_IR" >&2
+    exit 1
+fi
+# Verify @__sdr_tlab_alloc_atomic emits inline noscan slab fast path and versioned ABI slow-path symbol
 T87_ATOMIC_IR="$(awk '/^define internal noalias nonnull ptr @__sdr_tlab_alloc_atomic\(/,/^}/' "$T87_ROOT/p41_alloc.ll")"
-if ! printf "%s\n" "$T87_ATOMIC_IR" | grep -q "%fits = and i1 %cur_le_end, %fits_rem" || ! printf "%s\n" "$T87_ATOMIC_IR" | grep -q "store i64 %hdrConst, ptr %cur, align 8"; then
-    echo "FAIL [p41_atomic_inline_nursery]: expected unified nursery bump-pointer fast path in @__sdr_tlab_alloc_atomic" >&2
+if ! printf "%s\n" "$T87_ATOMIC_IR" | grep -q "llvm.cttz.i64" || ! printf "%s\n" "$T87_ATOMIC_IR" | grep -q "getelementptr inbounds i8, ptr %page, i64 48"; then
+    echo "FAIL [p41_atomic_inline_slab]: expected inline noscan slab fast path in @__sdr_tlab_alloc_atomic" >&2
     printf "%s\n" "$T87_ATOMIC_IR" >&2
     exit 1
 fi
-if ! printf "%s\n" "$T87_ATOMIC_IR" | grep -q "tail call ptr @gc_alloc_atomic_uninit("; then
-    echo "FAIL [p41_atomic_slow_path]: @__sdr_tlab_alloc_atomic must fall back to @gc_alloc_atomic_uninit" >&2
+if ! printf "%s\n" "$T87_ATOMIC_IR" | grep -q "tail call ptr @gc_alloc_atomic_uninit_slab_v1("; then
+    echo "FAIL [p41_atomic_versioned_abi]: @__sdr_tlab_alloc_atomic must fall back to versioned @gc_alloc_atomic_uninit_slab_v1" >&2
     printf "%s\n" "$T87_ATOMIC_IR" >&2
     exit 1
 fi
-# Verify constant-size noscan ADT call sites emit exact (totalBytes, hdrConst, byteSz) arguments
-# NoscanPair: { i32 tag, [4 x i64] } = 40B payload (5 words) -> 48B total, hdr = (5<<3)|1 = 41
-if ! awk '/^define .*@__sdr_fn_makeNoscanPair\(/,/^}/' "$T87_ROOT/p41_alloc.ll" | grep -qE '@__sdr_tlab_alloc_atomic\([^)]*i64 48, i64 41, i64 40\)'; then
-    echo "FAIL [p41_noscan_pair_nursery]: expected NoscanPair (40B payload -> 48B total, hdr=41)" >&2
+# Verify constant-size noscan ADT call sites emit exact (bucketOff, slotSz) arguments
+# NoscanPair: { i32 tag, [4 x i64] } = 40B payload -> 48B total -> cls 4 -> bucketOff = 256 + 4*8 = 288, slotSz = 48
+if ! awk '/^define .*@__sdr_fn_makeNoscanPair\(/,/^}/' "$T87_ROOT/p41_alloc.ll" | grep -qE '@__sdr_tlab_alloc_atomic(_thr)?\((ptr [^,]+, )?i64 288, i64 48, i64 41, i64 40\)'; then
+    echo "FAIL [p41_noscan_pair_bucket]: expected NoscanPair (40B payload -> 48B total, cls=4, off=288, slot=48, hdr=41)" >&2
     awk '/^define .*@__sdr_fn_makeNoscanPair\(/,/^}/' "$T87_ROOT/p41_alloc.ll" >&2
     exit 1
 fi
-# NoscanWide: { i32 tag, [12 x i64] } = 104B payload (13 words) -> 112B total, hdr = (13<<3)|1 = 105
-if ! awk '/^define .*@__sdr_fn_makeNoscanWide\(/,/^}/' "$T87_ROOT/p41_alloc.ll" | grep -qE '@__sdr_tlab_alloc_atomic\([^)]*i64 112, i64 105, i64 104\)'; then
-    echo "FAIL [p41_noscan_wide_nursery]: expected NoscanWide (104B payload -> 112B total, hdr=105)" >&2
+# NoscanWide: { i32 tag, [12 x i64] } = 104B payload -> 112B total -> cls 9 -> bucketOff = 256 + 9*8 = 328, slotSz = 112
+if ! awk '/^define .*@__sdr_fn_makeNoscanWide\(/,/^}/' "$T87_ROOT/p41_alloc.ll" | grep -qE '@__sdr_tlab_alloc_atomic(_thr)?\((ptr [^,]+, )?i64 328, i64 112, i64 105, i64 104\)'; then
+    echo "FAIL [p41_noscan_wide_bucket]: expected NoscanWide (104B payload -> 112B total, cls=9, off=328, slot=112, hdr=105)" >&2
     awk '/^define .*@__sdr_fn_makeNoscanWide\(/,/^}/' "$T87_ROOT/p41_alloc.ll" >&2
     exit 1
 fi
-# Verify @__sdr_tlab_alloc_atomic_dyn handles dynamic byte sizes with <= 504B nursery threshold
-T87_ATOMIC_DYN_IR="$(awk '/^define internal noalias nonnull ptr @__sdr_tlab_alloc_atomic_dyn\(/,/^}/' "$T87_ROOT/p41_alloc.ll")"
-if ! printf "%s\n" "$T87_ATOMIC_DYN_IR" | grep -q "icmp ule i64 %byteSz, 504" || ! printf "%s\n" "$T87_ATOMIC_DYN_IR" | grep -q "tail call ptr @gc_alloc_atomic_uninit("; then
-    echo "FAIL [p41_atomic_dyn_threshold]: expected <= 504B nursery threshold and slow fallback in @__sdr_tlab_alloc_atomic_dyn" >&2
-    printf "%s\n" "$T87_ATOMIC_DYN_IR" >&2
+# Negative ABI link test: a noscan-only object MUST fail to link against a legacy runtime lacking gc_alloc_atomic_uninit_slab_v1
+cat > "$T87_ROOT/noscan_only.sdr" << 'EOF'
+data SmallPair {
+    SP(Int, Int),
+    SP2(Int, Int, Int, Int)
+}
+pub def mkPair(a: Int, b: Int): SmallPair = SP(a, b)
+def main(): Void = {
+    let _ = mkPair(1, 2);
+    ()
+}
+EOF
+"$SIDRA_BIN" -c --no-main --export mkPair -o "$T87_ROOT/noscan_only.o" "$T87_ROOT/noscan_only.sdr"
+cat > "$T87_ROOT/legacy_rt_stub.c" << 'EOF'
+#include <stddef.h>
+#include <stdint.h>
+_Thread_local void *__sdr_tls_thread = NULL;
+int32_t __sdr_gc_stw_requested = 0;
+void *gc_alloc_atomic_uninit(size_t n) { (void)n; return NULL; }
+void gc_safepoint_slow(void) {}
+void sdr_match_fail(void) {}
+extern void *mkPair(int64_t a, int64_t b);
+int main(void) { return mkPair(1, 2) != NULL ? 0 : 1; }
+EOF
+set +e
+T87_LINK_ERR="$("$CC" $HOST_CC_TARGET -O2 "$T87_ROOT/legacy_rt_stub.c" "$T87_ROOT/noscan_only.o" -o "$T87_ROOT/legacy_link_should_fail$EXE_EXT" 2>&1)"
+T87_LINK_RC=$?
+set -e
+if [ "$T87_LINK_RC" -eq 0 ] || ! printf "%s\n" "$T87_LINK_ERR" | grep -q "gc_alloc_atomic_uninit_slab_v1"; then
+    echo "FAIL [p41_legacy_rt_link_rejected]: expected undefined symbol gc_alloc_atomic_uninit_slab_v1 when linking against legacy runtime stub (rc=$T87_LINK_RC)" >&2
+    printf "%s\n" "$T87_LINK_ERR" >&2
     exit 1
 fi
 
@@ -26608,7 +26639,7 @@ set +e
 T89_NEG17="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_freeze_with_extern.sdr" -o "$T89_DIR/neg_freeze_with_extern.ll" 2>&1)"
 T89_NEG17_RC=$?
 set -e
-if [ "$T89_NEG17_RC" -eq 0 ] || ! printf '%s' "$T89_NEG17" | grep -qE "forbidden GC/runtime call '@(gc_alloc_atomic_uninit|__sdr_tlab_alloc_atomic_dyn)\('"; then
+if [ "$T89_NEG17_RC" -eq 0 ] || ! printf '%s' "$T89_NEG17" | grep -q "forbidden GC/runtime call '@gc_alloc_atomic_uninit('"; then
     echo "FAIL [t89_neg_freeze_with_extern]: implicit arrayFreeze must still be rejected even when gc_alloc_atomic_uninit extern is declared, got rc=$T89_NEG17_RC: $T89_NEG17" >&2
     exit 1
 fi
@@ -26630,7 +26661,7 @@ pub extern "t89_mixed_freeze_ptr" def mixedFreezePtr(a: MutArray Int): ImmArray 
 }
 EOF
 for input in mixed_freeze mixed_freeze_ptr; do
-    t89_expect_forbidden __sdr_tlab_alloc_atomic_dyn "$SIDRA_BIN" --freestanding -g -e "$T89_DIR/$input.sdr" -o "$T89_DIR/$input.ll"
+    t89_expect_forbidden gc_alloc_atomic_uninit "$SIDRA_BIN" --freestanding -g -e "$T89_DIR/$input.sdr" -o "$T89_DIR/$input.ll"
 done
 
 # 89y. `--dump-core` handles `__rtKeepAlive` cleanly (registered in `isRuntimeIntrinsic`)
