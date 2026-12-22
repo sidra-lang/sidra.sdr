@@ -23781,7 +23781,7 @@ if ! printf "%s\n" "$T87_MASKED_IR" | grep -q "tail call ptr @gc_alloc_masked_un
 fi
 # Verify @__sdr_tlab_alloc_atomic emits unified inline nursery bump-pointer fast path and @gc_alloc_atomic_uninit slow path
 T87_ATOMIC_IR="$(awk '/^define internal noalias nonnull ptr @__sdr_tlab_alloc_atomic\(/,/^}/' "$T87_ROOT/p41_alloc.ll")"
-if ! printf "%s\n" "$T87_ATOMIC_IR" | grep -q "icmp ule ptr %next, %end" || ! printf "%s\n" "$T87_ATOMIC_IR" | grep -q "store i64 %hdrConst, ptr %cur, align 8"; then
+if ! printf "%s\n" "$T87_ATOMIC_IR" | grep -q "%fits = and i1 %cur_le_end, %fits_rem" || ! printf "%s\n" "$T87_ATOMIC_IR" | grep -q "store i64 %hdrConst, ptr %cur, align 8"; then
     echo "FAIL [p41_atomic_inline_nursery]: expected unified nursery bump-pointer fast path in @__sdr_tlab_alloc_atomic" >&2
     printf "%s\n" "$T87_ATOMIC_IR" >&2
     exit 1
