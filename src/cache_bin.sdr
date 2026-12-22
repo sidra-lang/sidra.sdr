@@ -1,24 +1,27 @@
-// Shared String-Pooled Binary Cache Codec (`cache_bin`).
-// Provides `CacheWriter`, `CacheReader`, header/string-pool framing, and shared
-// AST/Type/Scheme/Lit/Pattern encoders & decoders for `build_cache`, `sdri_cache`, and `dev_cgu_cache`.
+// Shared String-Pooled Binary Cache Codec, Signed Framing & Path Relocator (`cache_bin`).
+// Provides `CacheWriter`, `CacheReader`, `BinCodec`, `ArtifactSpec`, `PathRelocator`,
+// keyed signed-frame / pooled / content-addressed I/O, and shared AST `FastHash` primitives.
 
 use std.control.forEach
 use std.option.{Option, Some, None}
 use std.list.{listRev, listLen}
-use std.map.{Map, mapNew, mapGet, mapInsert}
+use std.vec.vecToList
+use std.map.{Map, mapNew, mapGet, mapInsert, mapKeys}
 use std.bytes.{Bytes, bytesWithCap, bytesPushByte, bytesPushStr, bytesToString}
-use std.str.{strSplitChar, strJoin}
+use std.str.{strSplitChar, strJoin, parseInt}
 use sys.fs.{readFile, fileSize}
 use host_ffi.writeFileAtomicQuiet
 use cache_store.{shardedPath, lazyTouchCacheFile}
 use fast_hash.{
     FastHash, fhUpdateByte, fhUpdateBool, fhUpdateInt, fhUpdateStr,
-    fastHash128Hex, fastHash128PairHex, isValidImmutableFile
+    fastHash128Hex, fastHash128PairHex, isValidImmutableFile,
+    normalizePathForCacheKey, normalizeLogicalPathForCacheKey, expandPathFromCacheKey,
+    encodeWarningForCache, decodeWarningFromCache
 }
 use ast.{
     Span, emptySpan, Visibility, VisPublic, VisPrivate,
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, freshSlotName,
-    ConstraintSpec, FunDep, FieldDecl, EffectOpDecl,
+    ConstraintSpec, FunDep, FieldDecl, EffectOpDecl, VariantDef, VarUnit, VarTuple, VarStruct,
     DefAttr, AttrExport, AttrCtor, AttrCStruct, AttrVerified, AttrOpaque, AttrDerived,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     Lit, LitInt, LitInt32, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
@@ -26,9 +29,84 @@ use ast.{
     OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
     OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
     UnOp, UnNot, UnNeg, UnBitNot,
-    VarDecl,
-    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct
+    VarDecl, Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
+    sortUniqueStrings
 }
+
+// ============================================================================
+// Common Utilities & Worktree Path Relocator
+// ============================================================================
+
+pub def sortedMapKeys(m: Map String a): List String =
+    sortUniqueStrings(vecToList(mapKeys(m)))
+
+pub def parseNonNegInt(s: String): Option Int = match parseInt(s) {
+    Ok(n) if (n >= 0) -> Some(n),
+    _ -> None,
+}
+
+pub def consumeCountedLines(cur: Cell (List String), count: Int, parseLine: String -> Option a): Option (List a) = {
+    let outRev: Cell (List a) = cell Nil;
+    let ok = cell true;
+    let i = cell 0;
+    while (@ok && @i < count) {
+        match @cur {
+            Cons(ln, tl) -> {
+                cur <- tl;
+                match parseLine(ln) {
+                    Some(v) -> outRev <- Cons(v, @outRev),
+                    None -> ok <- false,
+                }
+            },
+            Nil -> ok <- false,
+        };
+        i <- @i + 1
+    };
+    if (@ok) Some(listRev(@outRev)) else None
+}
+
+pub def hasOnlyTrailingEmpty(cur: Cell (List String)): Bool = match @cur {
+    Nil -> true,
+    Cons("", Nil) -> true,
+    _ -> false,
+}
+
+pub data PathRelocator {
+    prPkgPfx: String,
+    prRelocate: Bool,
+}
+
+pub def mkPathRelocator(relocate: Bool, pkgPfx: String): PathRelocator =
+    PathRelocator { prPkgPfx: pkgPfx, prRelocate: relocate }
+
+pub def prLogical(r: PathRelocator, path: String): String =
+    if (r.prRelocate) normalizeLogicalPathForCacheKey(path, r.prPkgPfx) else path
+
+pub def prCanon(r: PathRelocator, canonPath: String): String =
+    if (r.prRelocate) normalizePathForCacheKey(canonPath, r.prPkgPfx) else canonPath
+
+pub def prExpand(r: PathRelocator, storedPath: String): String =
+    if (r.prRelocate) expandPathFromCacheKey(storedPath, r.prPkgPfx) else storedPath
+
+pub def prEncodeWarn(r: PathRelocator, w: String): String =
+    if (r.prRelocate) encodeWarningForCache(w) else w
+
+pub def prDecodeWarn(r: PathRelocator, w: String): String =
+    if (r.prRelocate) decodeWarningFromCache(w) else w
+
+// ============================================================================
+// Artifact Descriptor & Byte-Level Framing Primitives
+// ============================================================================
+
+pub data ArtifactSpec {
+    asPrefix: String,
+    asExt: String,
+    asMagic: String,
+    asMaxBytes: Int,
+}
+
+pub def artifactPath(dir: String, spec: ArtifactSpec, key: String): String =
+    shardedPath(dir, key, spec.asPrefix + strSlice(key, 0, 24) + spec.asExt)
 
 pub def splitCacheHeaderAndBody(raw: String): Option (String, String) = {
     let n = strLen(raw);
@@ -47,28 +125,28 @@ pub def putUvarintBytes(b: Bytes, v0: Int): Void = {
     let done = cell false;
     while (!@done) {
         let cur = @v;
-        let lo = cur & 127;
         let hi = cur >>> 7;
-        if (hi == 0) {
-            bytesPushByte(b, lo);
-            done <- true
-        } else {
-            bytesPushByte(b, lo | 128);
-            v <- hi
-        }
+        if (hi == 0) { bytesPushByte(b, cur & 127); done <- true }
+        else { bytesPushByte(b, (cur & 127) | 128); v <- hi }
     }
 }
 
 pub def putI64Bytes(b: Bytes, v: Int): Void = {
-    bytesPushByte(b, v & 255);
-    bytesPushByte(b, (v >>> 8) & 255);
-    bytesPushByte(b, (v >>> 16) & 255);
-    bytesPushByte(b, (v >>> 24) & 255);
-    bytesPushByte(b, (v >>> 32) & 255);
-    bytesPushByte(b, (v >>> 40) & 255);
-    bytesPushByte(b, (v >>> 48) & 255);
-    bytesPushByte(b, (v >>> 56) & 255)
+    let sh = cell 0;
+    while (@sh < 64) {
+        bytesPushByte(b, (v >>> @sh) & 255);
+        sh <- @sh + 8
+    }
 }
+
+pub def putStrBytes(b: Bytes, s: String): Void = {
+    putUvarintBytes(b, strLen(s));
+    bytesPushStr(b, s)
+}
+
+// ============================================================================
+// `CacheWriter` & `CacheReader`
+// ============================================================================
 
 pub data CacheWriter {
     cwBuf: Bytes,
@@ -80,24 +158,16 @@ pub data CacheWriter {
 }
 
 pub def newCacheWriterWithFids(bufCap: Int, fidMap: Map Int Int): CacheWriter = CacheWriter {
-    cwBuf: bytesWithCap(bufCap),
-    cwPool: mapNew(),
-    cwStrsRev: cell Nil,
-    cwStrCnt: cell 0,
-    cwFidMap: fidMap,
-    cwOk: cell true,
+    cwBuf: bytesWithCap(bufCap), cwPool: mapNew(), cwStrsRev: cell Nil,
+    cwStrCnt: cell 0, cwFidMap: fidMap, cwOk: cell true,
 }
 
 pub def newCacheWriter(): CacheWriter = newCacheWriterWithFids(8192, mapNew())
 
 pub def cwFinishStrPoolPayload(w: CacheWriter, poolCap: Int): String = {
     let poolBuf = bytesWithCap(poolCap);
-    let strs = listRev(@w.cwStrsRev);
     putUvarintBytes(poolBuf, @w.cwStrCnt);
-    forEach(strs, s -> {
-        putUvarintBytes(poolBuf, strLen(s));
-        bytesPushStr(poolBuf, s)
-    });
+    forEach(listRev(@w.cwStrsRev), s -> putStrBytes(poolBuf, s));
     bytesPushStr(poolBuf, bytesToString(w.cwBuf));
     bytesToString(poolBuf)
 }
@@ -136,10 +206,7 @@ pub def putSpan(w: CacheWriter, sp: Span): Void = {
         if (sp.fileId == 0) 0
         else match mapGet(w.cwFidMap, sp.fileId) {
             Some(lf) -> lf,
-            None -> {
-                w.cwOk <- false;
-                0
-            },
+            None -> { w.cwOk <- false; 0 },
         };
     putUvarint(w, localFid);
     putUvarint(w, if (sp.start >= 0) sp.start else 0);
@@ -164,12 +231,7 @@ pub def putConstraint(w: CacheWriter, c: ConstraintSpec): Void = {
 pub def putScheme(w: CacheWriter, scm: Scheme): Void = match scm {
     ScmMono(t) -> { putTag(w, 0); putType(w, t) },
     ScmPoly(vs, t) -> { putTag(w, 1); putBin(w, vs); putType(w, t) },
-    ScmPolyConstrained(vs, cs, t) -> {
-        putTag(w, 2);
-        putBin(w, vs);
-        putBin(w, cs);
-        putType(w, t)
-    },
+    ScmPolyConstrained(vs, cs, t) -> { putTag(w, 2); putBin(w, vs); putBin(w, cs); putType(w, t) },
     ScmSlot -> putTag(w, 3),
 }
 
@@ -181,12 +243,7 @@ pub def putVarDecl(w: CacheWriter, vd: VarDecl): Void = {
 pub def putLit(w: CacheWriter, lit: Lit): Void = match lit {
     LitInt(v) -> { putTag(w, 0); putI64(w, v) },
     LitInt32(v) -> { putTag(w, 1); putI64(w, v) },
-    LitPendingInt(raw, v, o) -> {
-        putTag(w, 3);
-        putSym(w, raw);
-        putI64(w, v);
-        putOpt(w, o, n -> putI64(w, n))
-    },
+    LitPendingInt(raw, v, o) -> { putTag(w, 3); putSym(w, raw); putI64(w, v); putOpt(w, o, n -> putI64(w, n)) },
     LitFloat(f) -> { putTag(w, 4); putI64(w, floatToBits64(f)) },
     LitFloat32(f) -> { putTag(w, 5); putI64(w, f32ToBits32(f)) },
     LitChar(c) -> { putTag(w, 6); putI64(w, c) },
@@ -239,63 +296,27 @@ pub data CacheReader {
 }
 
 pub def newCacheReaderRaw(payload: String, budget: Int): CacheReader = CacheReader {
-    crData: payload,
-    crLen: strLen(payload),
-    crPos: cell 0,
-    crOk: cell true,
-    crBudget: cell budget,
-    crDepth: cell 0,
-    crStrs: arrayNew(0, ""),
-    crStrLen: 0,
-    crFidMap: arrayNew(0, 0),
-    crFidMaxLens: arrayNew(0, 0),
-    crFidLen: 0,
-}
-
-pub def putStrBytes(b: Bytes, s: String): Void = {
-    putUvarintBytes(b, strLen(s));
-    bytesPushStr(b, s)
+    crData: payload, crLen: strLen(payload), crPos: cell 0, crOk: cell true,
+    crBudget: cell budget, crDepth: cell 0, crStrs: arrayNew(0, ""), crStrLen: 0,
+    crFidMap: arrayNew(0, 0), crFidMaxLens: arrayNew(0, 0), crFidLen: 0,
 }
 
 pub def openCachePoolReaderWithFids(
-    payload: String,
-    budget: Int,
-    fidArr: MutArray Int,
-    fidLens: MutArray Int,
-    nFids: Int
+    payload: String, budget: Int, fidArr: MutArray Int, fidLens: MutArray Int, nFids: Int
 ): Option CacheReader = {
     let r0 = newCacheReaderRaw(payload, budget);
     let strCnt = getUvarint(r0);
-    let rem = r0.crLen - @r0.crPos;
-    if (!@r0.crOk || strCnt < 0 || strCnt > 500000 || strCnt > rem) None
+    if (!@r0.crOk || strCnt < 0 || strCnt > 500000 || strCnt > r0.crLen - @r0.crPos) None
     else {
         let strs = arrayNew(strCnt, "");
         let si = cell 0;
         while (@si < strCnt && @r0.crOk) {
-            let slen = getUvarint(r0);
-            let p = @r0.crPos;
-            if (!@r0.crOk || slen < 0 || slen > r0.crLen - p) {
-                r0.crOk <- false
-            } else {
-                arraySet(strs, @si, strSlice(payload, p, p + slen));
-                r0.crPos <- p + slen
-            };
+            let s = getLenPrefixedStr(r0);
+            if (@r0.crOk) arraySet(strs, @si, s);
             si <- @si + 1
         };
         if (!@r0.crOk) None
-        else Some(CacheReader {
-            crData: payload,
-            crLen: r0.crLen,
-            crPos: r0.crPos,
-            crOk: r0.crOk,
-            crBudget: r0.crBudget,
-            crDepth: r0.crDepth,
-            crStrs: strs,
-            crStrLen: strCnt,
-            crFidMap: fidArr,
-            crFidMaxLens: fidLens,
-            crFidLen: nFids,
-        })
+        else Some(CacheReader { ..r0, crStrs: strs, crStrLen: strCnt, crFidMap: fidArr, crFidMaxLens: fidLens, crFidLen: nFids })
     }
 }
 
@@ -304,24 +325,14 @@ pub def openCachePoolReader(payload: String, budget: Int): Option CacheReader =
 
 pub def chargeNode(r: CacheReader): Bool = {
     let rem = @r.crBudget;
-    if (!@r.crOk || rem <= 0) {
-        r.crOk <- false;
-        false
-    } else {
-        r.crBudget <- rem - 1;
-        true
-    }
+    if (!@r.crOk || rem <= 0) { r.crOk <- false; false }
+    else { r.crBudget <- rem - 1; true }
 }
 
 pub def enterDepth(r: CacheReader): Bool = {
     let d = @r.crDepth;
-    if (!@r.crOk || d >= 512) {
-        r.crOk <- false;
-        false
-    } else {
-        r.crDepth <- d + 1;
-        true
-    }
+    if (!@r.crOk || d >= 512) { r.crOk <- false; false }
+    else { r.crDepth <- d + 1; true }
 }
 
 pub def leaveDepth(r: CacheReader): Void = {
@@ -331,13 +342,8 @@ pub def leaveDepth(r: CacheReader): Void = {
 
 pub def getByte(r: CacheReader): Int = {
     let p = @r.crPos;
-    if (p < r.crLen) {
-        r.crPos <- p + 1;
-        strByteAt(r.crData, p)
-    } else {
-        r.crOk <- false;
-        0
-    }
+    if (p < r.crLen) { r.crPos <- p + 1; strByteAt(r.crData, p) }
+    else { r.crOk <- false; 0 }
 }
 
 pub def getUvarint(r: CacheReader): Int = {
@@ -347,13 +353,10 @@ pub def getUvarint(r: CacheReader): Int = {
     while (!@done && @r.crOk) {
         let b = getByte(r);
         let sh = @shift;
-        if (sh > 56) {
-            r.crOk <- false;
-            done <- true
-        } else {
+        if (sh > 56) { r.crOk <- false; done <- true }
+        else {
             res <- @res | ((b & 127) << sh);
-            if ((b & 128) == 0) done <- true
-            else shift <- sh + 7
+            if ((b & 128) == 0) done <- true else shift <- sh + 7
         }
     };
     @res
@@ -364,25 +367,20 @@ pub def getI64(r: CacheReader): Int = {
     if (r.crLen - p >= 8) {
         let d = r.crData;
         r.crPos <- p + 8;
-        strByteAt(d, p)
-            | (strByteAt(d, p + 1) << 8)
-            | (strByteAt(d, p + 2) << 16)
-            | (strByteAt(d, p + 3) << 24)
-            | (strByteAt(d, p + 4) << 32)
-            | (strByteAt(d, p + 5) << 40)
-            | (strByteAt(d, p + 6) << 48)
-            | (strByteAt(d, p + 7) << 56)
-    } else {
-        r.crOk <- false;
-        0
-    }
+        let acc = cell 0;
+        let i = cell 0;
+        while (@i < 8) {
+            let k = @i;
+            acc <- @acc | (strByteAt(d, p + k) << (k * 8));
+            i <- k + 1
+        };
+        @acc
+    } else { r.crOk <- false; 0 }
 }
 
 pub def getBool(r: CacheReader): Bool = {
     let b = getByte(r);
-    if (b == 0) false
-    else if (b == 1) true
-    else { r.crOk <- false; false }
+    if (b == 0) false else if (b == 1) true else { r.crOk <- false; false }
 }
 
 pub def getSym(r: CacheReader): String = {
@@ -394,22 +392,14 @@ pub def getSym(r: CacheReader): String = {
 pub def getLenPrefixedStr(r: CacheReader): String = {
     let slen = getUvarint(r);
     let p = @r.crPos;
-    if (!@r.crOk || slen < 0 || slen > r.crLen - p) {
-        r.crOk <- false;
-        ""
-    } else {
-        r.crPos <- p + slen;
-        strSlice(r.crData, p, p + slen)
-    }
+    if (!@r.crOk || slen < 0 || slen > r.crLen - p) { r.crOk <- false; "" }
+    else { r.crPos <- p + slen; strSlice(r.crData, p, p + slen) }
 }
 
 pub def getList(r: CacheReader, f: () -> a): List a = {
     let n = getUvarint(r);
-    let remBytes = r.crLen - @r.crPos;
-    if (!@r.crOk || n < 0 || n > 500000 || n > remBytes) {
-        r.crOk <- false;
-        Nil
-    } else {
+    if (!@r.crOk || n < 0 || n > 500000 || n > r.crLen - @r.crPos) { r.crOk <- false; Nil }
+    else {
         let rev = cell Nil;
         let i = cell 0;
         while (@i < n && @r.crOk && chargeNode(r)) {
@@ -422,9 +412,7 @@ pub def getList(r: CacheReader, f: () -> a): List a = {
 
 pub def getOpt(r: CacheReader, f: () -> a): Option a = {
     let tag = getByte(r);
-    if (tag == 0) None
-    else if (tag == 1) Some(f())
-    else { r.crOk <- false; None }
+    if (tag == 0) None else if (tag == 1) Some(f()) else { r.crOk <- false; None }
 }
 
 pub def getSpan(r: CacheReader): Span = {
@@ -436,10 +424,8 @@ pub def getSpan(r: CacheReader): Span = {
             if (st < 0 || en < st) { r.crOk <- false; 0 } else 0
         } else if (localFid > 0 && localFid <= r.crFidLen) {
             let maxLen = arrayGet(r.crFidMaxLens, localFid - 1);
-            if (st < 0 || en < st || en > maxLen) {
-                r.crOk <- false;
-                0
-            } else arrayGet(r.crFidMap, localFid - 1)
+            if (st < 0 || en < st || en > maxLen) { r.crOk <- false; 0 }
+            else arrayGet(r.crFidMap, localFid - 1)
         } else { r.crOk <- false; 0 };
     Span { fileId: fid, start: st, end: en }
 }
@@ -452,18 +438,10 @@ pub def getType(r: CacheReader): Type =
             if (tag == 0) TyVoid
             else if (tag == 1) TyVar(getSym(r))
             else if (tag == 2) TyCon(getSym(r))
-            else if (tag == 3) {
-                let m = getType(r);
-                let eff = getType(r);
-                let ps = getBin(r);
-                let ret = getType(r);
-                TyArr(m, eff, ps, ret)
-            } else if (tag == 4) TyTuple(getBin(r))
-            else if (tag == 5) {
-                let b = getType(r);
-                let a = getType(r);
-                TyComp(b, a)
-            } else { r.crOk <- false; TyVoid };
+            else if (tag == 3) { let m = getType(r); let eff = getType(r); let ps = getBin(r); TyArr(m, eff, ps, getType(r)) }
+            else if (tag == 4) TyTuple(getBin(r))
+            else if (tag == 5) { let b = getType(r); TyComp(b, getType(r)) }
+            else { r.crOk <- false; TyVoid };
         leaveDepth(r);
         res
     }
@@ -487,12 +465,8 @@ pub def getLit(r: CacheReader): Lit = {
     let tag = getByte(r);
     if (tag == 0) LitInt(getI64(r))
     else if (tag == 1) LitInt32(getI64(r))
-    else if (tag == 3) {
-        let raw = getSym(r);
-        let v = getI64(r);
-        let o = getOpt(r, () -> getI64(r));
-        LitPendingInt(raw, v, o)
-    } else if (tag == 4) LitFloat(bits64ToFloat(getI64(r)))
+    else if (tag == 3) { let raw = getSym(r); let v = getI64(r); LitPendingInt(raw, v, getOpt(r, () -> getI64(r))) }
+    else if (tag == 4) LitFloat(bits64ToFloat(getI64(r)))
     else if (tag == 5) LitFloat32(bits32ToF32(getI64(r)))
     else if (tag == 6) LitChar(getI64(r))
     else if (tag == 7) LitStr(getSym(r))
@@ -520,25 +494,18 @@ pub def getPattern(r: CacheReader, withSpan: Bool): Pattern =
         let zsp = emptySpan();
         let tag = getByte(r);
         let res =
-            if (tag == 0) {
-                let nm = getSym(r);
-                let sp = if (withSpan) getSpan(r) else zsp;
-                PatVar(nm, sp)
-            } else if (tag == 1) PatWild
+            if (tag == 0) { let nm = getSym(r); PatVar(nm, if (withSpan) getSpan(r) else zsp) }
+            else if (tag == 1) PatWild
             else if (tag == 2) PatLit(getLit(r))
             else if (tag == 3) PatTuple(getList(r, () -> getPattern(r, withSpan)))
-            else if (tag == 4) {
-                let cn = getSym(r);
-                let ps = getList(r, () -> getPattern(r, withSpan));
-                PatCtor(cn, ps)
-            } else if (tag == 5) {
+            else if (tag == 4) { let cn = getSym(r); PatCtor(cn, getList(r, () -> getPattern(r, withSpan))) }
+            else if (tag == 5) {
                 let sn = getSym(r);
                 let fs = getList(r, () -> {
                     let fnm = getSym(r);
                     let fp = getPattern(r, withSpan);
                     let fsp = if (withSpan) getSpan(r) else zsp;
-                    let fpun = getBool(r);
-                    (fnm, fp, fsp, fpun)
+                    (fnm, fp, fsp, getBool(r))
                 });
                 PatStruct(sn, fs)
             } else { r.crOk <- false; PatWild };
@@ -547,7 +514,7 @@ pub def getPattern(r: CacheReader, withSpan: Bool): Pattern =
     }
 
 // ============================================================================
-// Typed Streaming Codec Combinators (`BinCodec`) & Pooled Snapshot Framing
+// Typed Streaming Codec Combinators (`BinCodec`)
 // ============================================================================
 
 /// Zero-allocation streaming binary codec over `CacheWriter` / `CacheReader`.
@@ -557,45 +524,14 @@ pub concept BinCodec a {
     def getBin(r: CacheReader): a,
 }
 
-instance BinCodec Bool {
-    def putBin(w, x) = putBool(w, x)
-    def getBin(r) = getBool(r)
-}
-
-instance BinCodec String {
-    def putBin(w, x) = putSym(w, x)
-    def getBin(r) = getSym(r)
-}
-
-instance BinCodec Span {
-    def putBin(w, x) = putSpan(w, x)
-    def getBin(r) = getSpan(r)
-}
-
-instance BinCodec Type {
-    def putBin(w, x) = putType(w, x)
-    def getBin(r) = getType(r)
-}
-
-instance BinCodec ConstraintSpec {
-    def putBin(w, x) = putConstraint(w, x)
-    def getBin(r) = getConstraint(r)
-}
-
-instance BinCodec Scheme {
-    def putBin(w, x) = putScheme(w, x)
-    def getBin(r) = getScheme(r)
-}
-
-instance BinCodec VarDecl {
-    def putBin(w, x) = putVarDecl(w, x)
-    def getBin(r) = getVarDecl(r)
-}
-
-instance BinCodec Lit {
-    def putBin(w, x) = putLit(w, x)
-    def getBin(r) = getLit(r)
-}
+instance BinCodec Bool { def putBin(w, x) = putBool(w, x) def getBin(r) = getBool(r) }
+instance BinCodec String { def putBin(w, x) = putSym(w, x) def getBin(r) = getSym(r) }
+instance BinCodec Span { def putBin(w, x) = putSpan(w, x) def getBin(r) = getSpan(r) }
+instance BinCodec Type { def putBin(w, x) = putType(w, x) def getBin(r) = getType(r) }
+instance BinCodec ConstraintSpec { def putBin(w, x) = putConstraint(w, x) def getBin(r) = getConstraint(r) }
+instance BinCodec Scheme { def putBin(w, x) = putScheme(w, x) def getBin(r) = getScheme(r) }
+instance BinCodec VarDecl { def putBin(w, x) = putVarDecl(w, x) def getBin(r) = getVarDecl(r) }
+instance BinCodec Lit { def putBin(w, x) = putLit(w, x) def getBin(r) = getLit(r) }
 
 instance BinCodec FieldDecl {
     def putBin(w, fd) = { putBin(w, fd.fname); putType(w, fd.fty) }
@@ -605,6 +541,48 @@ instance BinCodec FieldDecl {
 instance BinCodec FunDep {
     def putBin(w, fd) = { putBin(w, fd.fdLhs); putBin(w, fd.fdRhs) }
     def getBin(r) = FunDep { fdLhs: getBin(r), fdRhs: getBin(r) }
+}
+
+instance BinCodec DefAttr {
+    def putBin(w, a) = match a {
+        AttrExport(o) -> { putTag(w, 0); putBin(w, o) },
+        AttrCtor(p) -> { putTag(w, 1); putI64(w, p) },
+        AttrCStruct -> putTag(w, 2),
+        AttrVerified -> putTag(w, 3),
+        AttrOpaque -> putTag(w, 4),
+        AttrDerived -> putTag(w, 5),
+    }
+    def getBin(r) = {
+        let tag = getByte(r);
+        if (tag == 0) AttrExport(getBin(r))
+        else if (tag == 1) AttrCtor(getI64(r))
+        else if (tag == 2) AttrCStruct
+        else if (tag == 3) AttrVerified
+        else if (tag == 4) AttrOpaque
+        else if (tag == 5) AttrDerived
+        else { r.crOk <- false; AttrOpaque }
+    }
+}
+
+instance BinCodec VariantDef {
+    def putBin(w, v) = {
+        putSym(w, v.vname);
+        match v.vbody {
+            VarUnit -> putTag(w, 0),
+            VarTuple(fs) -> { putTag(w, 1); putBin(w, fs) },
+            VarStruct(fs) -> { putTag(w, 2); putBin(w, fs) },
+        }
+    }
+    def getBin(r) = {
+        let vnm = getSym(r);
+        let bt = getByte(r);
+        let vb =
+            if (bt == 0) VarUnit
+            else if (bt == 1) VarTuple(getBin(r))
+            else if (bt == 2) VarStruct(getBin(r))
+            else { r.crOk <- false; VarUnit };
+        VariantDef { vname: vnm, vbody: vb }
+    }
 }
 
 instance (BinCodec a) => BinCodec (Option a) {
@@ -619,36 +597,76 @@ instance (BinCodec a) => BinCodec (List a) {
 
 instance (BinCodec a, BinCodec b) => BinCodec (a, b) {
     def putBin(w, (a, b)) = { putBin(w, a); putBin(w, b) }
-    def getBin(r) = { let a = getBin(r); let b = getBin(r); (a, b) }
+    def getBin(r) = { let a = getBin(r); (a, getBin(r)) }
 }
 
 instance (BinCodec a, BinCodec b, BinCodec c) => BinCodec (a, b, c) {
     def putBin(w, (a, b, c)) = { putBin(w, a); putBin(w, b); putBin(w, c) }
-    def getBin(r) = { let a = getBin(r); let b = getBin(r); let c = getBin(r); (a, b, c) }
+    def getBin(r) = { let a = getBin(r); let b = getBin(r); (a, b, getBin(r)) }
 }
 
 instance (BinCodec a, BinCodec b, BinCodec c, BinCodec d, BinCodec e) => BinCodec (a, b, c, d, e) {
-    def putBin(w, (a, b, c, d, e)) = {
-        putBin(w, a); putBin(w, b); putBin(w, c); putBin(w, d); putBin(w, e)
-    }
-    def getBin(r) = {
-        let a = getBin(r); let b = getBin(r); let c = getBin(r);
-        let d = getBin(r); let e = getBin(r);
-        (a, b, c, d, e)
-    }
+    def putBin(w, (a, b, c, d, e)) = { putBin(w, a); putBin(w, b); putBin(w, c); putBin(w, d); putBin(w, e) }
+    def getBin(r) = { let a = getBin(r); let b = getBin(r); let c = getBin(r); let d = getBin(r); (a, b, c, d, getBin(r)) }
 }
 
 instance (BinCodec a, BinCodec b, BinCodec c, BinCodec d, BinCodec e, BinCodec f) => BinCodec (a, b, c, d, e, f) {
-    def putBin(w, (a, b, c, d, e, f)) = {
-        putBin(w, a); putBin(w, b); putBin(w, c);
-        putBin(w, d); putBin(w, e); putBin(w, f)
-    }
-    def getBin(r) = {
-        let a = getBin(r); let b = getBin(r); let c = getBin(r);
-        let d = getBin(r); let e = getBin(r); let f = getBin(r);
-        (a, b, c, d, e, f)
-    }
+    def putBin(w, (a, b, c, d, e, f)) = { putBin(w, a); putBin(w, b); putBin(w, c); putBin(w, d); putBin(w, e); putBin(w, f) }
+    def getBin(r) = { let a = getBin(r); let b = getBin(r); let c = getBin(r); let d = getBin(r); let e = getBin(r); (a, b, c, d, e, getBin(r)) }
 }
+
+// ============================================================================
+// Unified Signed-Frame, Pooled & Content-Addressed Artifact I/O
+// ============================================================================
+
+pub def readBoundedCacheFile(path: String, maxBytes: Int): Option String =
+    match fileSize(path) {
+        Some(sz) if (sz > 0 && sz <= maxBytes) -> match readFile(path) { Ok(raw) -> Some(raw), Err(_) -> None },
+        _ -> None,
+    }
+
+pub def writeHeaderFramed(path: String, fields: List String, body: String): Void =
+    writeFileAtomicQuiet(path, strJoin(fields, "\t") + "\n" + body)
+
+pub def readHeaderFramed(path: String, maxBytes: Int, parse: (String, String) -> Option a): Option a =
+    match readBoundedCacheFile(path, maxBytes) {
+        None -> None,
+        Some(raw) -> match splitCacheHeaderAndBody(raw) {
+            Some((hdr, body)) -> match parse(hdr, body) {
+                Some(v) -> { lazyTouchCacheFile(path); Some(v) },
+                None -> None,
+            },
+            None -> None,
+        },
+    }
+
+pub def readHeaderFieldsFramed(path: String, maxBytes: Int, parse: (List String, String) -> Option a): Option a =
+    readHeaderFramed(path, maxBytes, (hdr, body) -> parse(strSplitChar(hdr, '\t'), body))
+
+def keyedSignedFrameSha(magic: String, key: String, metaFields: List String, body: String): String =
+    fastHash128PairHex(strJoin(Cons(magic, Cons(key, metaFields)), "\t") + "\n", body)
+
+/// Write a keyed signed-frame artifact (`#<magic>\t<key>\t<sha>\t<meta...>\n<body>`).
+/// Byte-identical wire protocol for `#sdrmeta-check-v6`, `#sdrmeta-pkg-v4`, and `#sdrbuild-v5`.
+pub def writeKeyedSignedFrame(
+    path: String, magic: String, key: String, metaFields: List String, body: String
+): Void = {
+    let sha = keyedSignedFrameSha(magic, key, metaFields, body);
+    writeHeaderFramed(path, Cons("#" + magic, Cons(key, Cons(sha, metaFields))), body)
+}
+
+/// Read, verify magic/key/checksum, and lazy-touch a keyed signed-frame artifact.
+pub def readKeyedSignedFrame(
+    path: String, magic: String, expectedKey: String, maxBytes: Int,
+    parse: (List String, String) -> Option a
+): Option a =
+    readHeaderFieldsFramed(path, maxBytes, (fields, body) -> match fields {
+        Cons(tag, Cons(keyGot, Cons(shaGot, metaFields)))
+            if (tag == "#" + magic && keyGot == expectedKey && strLen(shaGot) == 32
+                && keyedSignedFrameSha(magic, keyGot, metaFields, body) == shaGot) ->
+            parse(metaFields, body),
+        _ -> None,
+    })
 
 pub def poolFramedHash(magic: String, key: String, payload: String): String =
     fastHash128PairHex(magic + "\t" + key + "\n", payload)
@@ -665,11 +683,7 @@ pub def encodePoolFramed(magic: String, key: String, poolCap: Int, writeBody: Ca
 }
 
 pub def decodePoolFramed(
-    raw: String,
-    magic: String,
-    expectedKey: String,
-    budget: Int,
-    readBody: CacheReader -> Option a
+    raw: String, magic: String, expectedKey: String, budget: Int, readBody: CacheReader -> Option a
 ): Option a =
     match splitCacheHeaderAndBody(raw) {
         None -> None,
@@ -678,108 +692,74 @@ pub def decodePoolFramed(
                 if (tag == "#" + magic && keyGot == expectedKey && strLen(hashGot) == 32
                     && poolFramedHash(magic, keyGot, payload) == hashGot) ->
                 match openCachePoolReader(payload, budget) {
-                    None -> None,
                     Some(r) -> match readBody(r) {
                         Some(v) if (@r.crOk && @r.crPos == r.crLen) -> Some(v),
                         _ -> None,
                     },
+                    None -> None,
                 },
             _ -> None,
         },
     }
 
-// ============================================================================
-// Content-Addressed & Header-Framed Cache File I/O
-// ============================================================================
+pub def writePooledArtifact(
+    path: String, magic: String, key: String, poolCap: Int, writeBody: CacheWriter -> Void
+): Void =
+    forEach(encodePoolFramed(magic, key, poolCap, writeBody), raw -> writeFileAtomicQuiet(path, raw))
 
-pub def readBoundedCacheFile(path: String, maxBytes: Int): Option String =
-    match fileSize(path) {
-        None -> None,
-        Some(sz) if (sz <= 0 || sz > maxBytes) -> None,
-        Some(_) -> match readFile(path) {
-            Err(_) -> None,
-            Ok(raw) -> Some(raw),
-        },
-    }
-
-pub def writeHeaderFramed(path: String, fields: List String, body: String): Void =
-    writeFileAtomicQuiet(path, strJoin(fields, "\t") + "\n" + body)
-
-pub def readHeaderFramed(
-    path: String,
-    maxBytes: Int,
-    parse: (String, String) -> Option a
+pub def readPooledArtifact(
+    path: String, magic: String, expectedKey: String, maxBytes: Int, budget: Int, readBody: CacheReader -> Option a
 ): Option a =
     match readBoundedCacheFile(path, maxBytes) {
         None -> None,
-        Some(raw) -> match splitCacheHeaderAndBody(raw) {
+        Some(raw) -> match decodePoolFramed(raw, magic, expectedKey, budget, readBody) {
+            Some(v) -> { lazyTouchCacheFile(path); Some(v) },
             None -> None,
-            Some((hdr, body)) -> match parse(hdr, body) {
-                Some(v) -> {
-                    lazyTouchCacheFile(path);
-                    Some(v)
-                },
-                None -> None,
-            },
         },
     }
 
-pub def readHeaderFieldsFramed(
-    path: String,
-    maxBytes: Int,
-    parse: (List String, String) -> Option a
-): Option a =
-    readHeaderFramed(path, maxBytes, (hdr, body) ->
-        parse(strSplitChar(hdr, '\t'), body)
-    )
-
 /// Write an immutable content-addressed artifact under `<dir>/<xx>/<prefix><24hex><ext>`
 /// and return its 128-bit hex hash (or `""` if `rawOpt` is `None`).
-pub def writeContentAddressed(
-    dir: String,
-    filePrefix: String,
-    fileExt: String,
-    rawOpt: Option String
-): String =
+pub def writeContentAddressed(dir: String, filePrefix: String, fileExt: String, rawOpt: Option String): String =
     match rawOpt {
         None -> "",
         Some(raw) -> {
             let h = fastHash128Hex(raw);
             let dst = shardedPath(dir, h, filePrefix + strSlice(h, 0, 24) + fileExt);
-            if (!isValidImmutableFile(dst, h, strLen(raw))) {
-                writeFileAtomicQuiet(dst, raw)
-            } else {
-                lazyTouchCacheFile(dst)
-            };
+            if (!isValidImmutableFile(dst, h, strLen(raw))) writeFileAtomicQuiet(dst, raw)
+            else lazyTouchCacheFile(dst);
             h
         },
     }
 
 /// Read and hash-verify an immutable content-addressed artifact by its 128-bit hex hash.
 pub def readContentAddressed(
-    dir: String,
-    filePrefix: String,
-    fileExt: String,
-    expectedHash: String,
-    maxBytes: Int,
-    decode: String -> Option a
+    dir: String, filePrefix: String, fileExt: String, expectedHash: String, maxBytes: Int, decode: String -> Option a
 ): Option a =
     if (strLen(expectedHash) != 32) None
     else {
         let p = shardedPath(dir, expectedHash, filePrefix + strSlice(expectedHash, 0, 24) + fileExt);
         match readBoundedCacheFile(p, maxBytes) {
-            None -> None,
-            Some(raw) ->
-                if (fastHash128Hex(raw) != expectedHash) None
-                else match decode(raw) {
-                    Some(v) -> {
-                        lazyTouchCacheFile(p);
-                        Some(v)
-                    },
-                    None -> None,
-                },
+            Some(raw) if (fastHash128Hex(raw) == expectedHash) -> match decode(raw) {
+                Some(v) -> { lazyTouchCacheFile(p); Some(v) },
+                None -> None,
+            },
+            _ -> None,
         }
     }
+
+pub def writePooledCaArtifact(
+    dir: String, spec: ArtifactSpec, key: String, poolCap: Int, writeBody: CacheWriter -> Void
+): String =
+    writeContentAddressed(dir, spec.asPrefix, spec.asExt, encodePoolFramed(spec.asMagic, key, poolCap, writeBody))
+
+pub def readPooledCaArtifact(
+    dir: String, spec: ArtifactSpec, expectedKey: String, expectedHash: String, budget: Int,
+    readBody: CacheReader -> Option a
+): Option a =
+    readContentAddressed(dir, spec.asPrefix, spec.asExt, expectedHash, spec.asMaxBytes, raw ->
+        decodePoolFramed(raw, spec.asMagic, expectedKey, budget, readBody)
+    )
 
 // ============================================================================
 // Shared `FastHash` AST / Type / Scheme / Attrs / Lit Primitives
@@ -803,17 +783,8 @@ pub def hashType(h: FastHash, ty: Type): Void = match ty {
     TyVar(v) -> { fhUpdateByte(h, 1); fhUpdateStr(h, v) },
     TyFresh(slot) -> { fhUpdateByte(h, 1); fhUpdateStr(h, freshSlotName(slot)) },
     TyCon(c) -> { fhUpdateByte(h, 2); fhUpdateStr(h, c) },
-    TyArr(m, eff, ps, r) -> {
-        fhUpdateByte(h, 3);
-        hashType(h, m);
-        hashType(h, eff);
-        hashList(h, ps, p -> hashType(h, p));
-        hashType(h, r)
-    },
-    TyTuple(es) -> {
-        fhUpdateByte(h, 4);
-        hashList(h, es, e -> hashType(h, e))
-    },
+    TyArr(m, eff, ps, r) -> { fhUpdateByte(h, 3); hashType(h, m); hashType(h, eff); hashList(h, ps, p -> hashType(h, p)); hashType(h, r) },
+    TyTuple(es) -> { fhUpdateByte(h, 4); hashList(h, es, e -> hashType(h, e)) },
     TyComp(a, b) -> { fhUpdateByte(h, 5); hashType(h, a); hashType(h, b) },
 }
 
@@ -824,18 +795,14 @@ pub def hashConstraint(h: FastHash, c: ConstraintSpec): Void = {
 
 pub def hashScheme(h: FastHash, scm: Scheme): Void = match scm {
     ScmMono(t) -> { fhUpdateByte(h, 0); hashType(h, t) },
-    ScmPoly(vs, t) -> {
-        fhUpdateByte(h, 1);
-        hashStrList(h, vs);
-        hashType(h, t)
-    },
-    ScmPolyConstrained(vs, cs, t) -> {
-        fhUpdateByte(h, 2);
-        hashStrList(h, vs);
-        hashList(h, cs, c -> hashConstraint(h, c));
-        hashType(h, t)
-    },
+    ScmPoly(vs, t) -> { fhUpdateByte(h, 1); hashStrList(h, vs); hashType(h, t) },
+    ScmPolyConstrained(vs, cs, t) -> { fhUpdateByte(h, 2); hashStrList(h, vs); hashList(h, cs, c -> hashConstraint(h, c)); hashType(h, t) },
     ScmSlot -> fhUpdateByte(h, 3),
+}
+
+pub def hashVarDecl(h: FastHash, vd: VarDecl): Void = {
+    fhUpdateStr(h, vd.vname);
+    hashScheme(h, vd.vscm)
 }
 
 pub def hashVis(h: FastHash, v: Visibility): Void =
@@ -843,10 +810,7 @@ pub def hashVis(h: FastHash, v: Visibility): Void =
 
 pub def hashAttrs(h: FastHash, attrs: List DefAttr): Void =
     hashList(h, attrs, a -> match a {
-        AttrExport(o) -> {
-            fhUpdateByte(h, 0);
-            hashOpt(h, o, s -> fhUpdateStr(h, s))
-        },
+        AttrExport(o) -> { fhUpdateByte(h, 0); hashOpt(h, o, s -> fhUpdateStr(h, s)) },
         AttrCtor(p) -> { fhUpdateByte(h, 1); fhUpdateInt(h, p) },
         AttrCStruct -> fhUpdateByte(h, 2),
         AttrVerified -> fhUpdateByte(h, 3),
@@ -857,12 +821,7 @@ pub def hashAttrs(h: FastHash, attrs: List DefAttr): Void =
 pub def hashLit(h: FastHash, lit: Lit): Void = match lit {
     LitInt(v) -> { fhUpdateByte(h, 0); fhUpdateInt(h, v) },
     LitInt32(v) -> { fhUpdateByte(h, 1); fhUpdateInt(h, v) },
-    LitPendingInt(raw, v, o) -> {
-        fhUpdateByte(h, 3);
-        fhUpdateStr(h, raw);
-        fhUpdateInt(h, v);
-        hashOpt(h, o, n -> fhUpdateInt(h, n))
-    },
+    LitPendingInt(raw, v, o) -> { fhUpdateByte(h, 3); fhUpdateStr(h, raw); fhUpdateInt(h, v); hashOpt(h, o, n -> fhUpdateInt(h, n)) },
     LitFloat(f) -> { fhUpdateByte(h, 4); fhUpdateInt(h, floatToBits64(f)) },
     LitFloat32(f) -> { fhUpdateByte(h, 5); fhUpdateInt(h, f32ToBits32(f)) },
     LitChar(c) -> { fhUpdateByte(h, 6); fhUpdateInt(h, c) },
@@ -872,25 +831,28 @@ pub def hashLit(h: FastHash, lit: Lit): Void = match lit {
 }
 
 pub def hashFieldDecls(h: FastHash, fs: List FieldDecl): Void =
-    hashList(h, fs, (fd: FieldDecl) -> {
-        hashOpt(h, fd.fname, nm -> fhUpdateStr(h, nm));
-        hashType(h, fd.fty)
-    })
+    hashList(h, fs, (fd: FieldDecl) -> { hashOpt(h, fd.fname, nm -> fhUpdateStr(h, nm)); hashType(h, fd.fty) })
 
 pub def hashFunDeps(h: FastHash, fds: List FunDep): Void =
-    hashList(h, fds, (fd: FunDep) -> {
-        hashStrList(h, fd.fdLhs);
-        hashStrList(h, fd.fdRhs)
-    })
+    hashList(h, fds, (fd: FunDep) -> { hashStrList(h, fd.fdLhs); hashStrList(h, fd.fdRhs) })
+
+pub def hashExternFields(h: FastHash, lnk: String, scm: Scheme, noAlloc: Bool, isFnPtr: Bool): Void = {
+    fhUpdateStr(h, lnk);
+    hashScheme(h, scm);
+    fhUpdateBool(h, noAlloc);
+    fhUpdateBool(h, isFnPtr)
+}
+
+pub def hashAliasFields(h: FastHash, tps: List String, scm: Scheme): Void = {
+    hashStrList(h, tps);
+    hashScheme(h, scm)
+}
 
 pub def hashEffectDecls(h: FastHash, tps: List String, ops: List EffectOpDecl): Void = {
     hashStrList(h, tps);
     hashList(h, ops, (op: EffectOpDecl) -> {
         fhUpdateStr(h, op.eopName);
-        hashList(h, op.eopParams, (vd: VarDecl) -> {
-            fhUpdateStr(h, vd.vname);
-            hashScheme(h, vd.vscm)
-        });
+        hashList(h, op.eopParams, vd -> hashVarDecl(h, vd));
         hashType(h, op.eopRetTy)
     })
 }
