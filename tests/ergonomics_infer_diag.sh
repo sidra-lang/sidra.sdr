@@ -1813,6 +1813,81 @@ def main(): Void = {
 }
 EOF
 assert_diag "neg_while_paren_cont" "$TMP_DIR/neg_while_paren_cont.sdr" "error[syntax]:"
+
+# Worklist fixpoint regression tests: FunDep / deferred field projection + numeric-literal propagation
+cat > "$TMP_DIR/wl_fundep_num_chain.sdr" << 'EOF'
+data Rec a { amount: a }
+data Box a { Box(a) }
+concept Get x y | x -> y { def get(x: x): y }
+instance Get (Box a) a { def get(Box(x)) = x }
+
+// 7-constraint control (below worklist threshold)
+def (Eq a) => chainEq5(x: a, y: Int32): Int32 =
+    get(Box(1)) + 2 + 3 + 4 + 5 + 6 + y
+
+// 8-constraint FunDep + forward Int32 literal chain
+def (Eq a) => chainEq6(x: a, y: Int32): Int32 =
+    get(Box(1)) + 2 + 3 + 4 + 5 + 6 + 7 + y
+
+// Float32 counterpart across worklist threshold
+def (Eq a) => floatEq5(x: a, y: Float32): Float32 = {
+    let _ = 0i32 + 1i32;
+    let _ = 1i32 + 2i32;
+    let _ = 2i32 + 3i32;
+    let _ = 3i32 + 4i32;
+    let _ = 4i32 + 5i32;
+    (get(Box(1.0)) + 2.0) + y
+}
+
+// Deferred `.amount` field projection chained through FunDep
+def (Eq a) => recAmount5(x: a, y: Int32): Int32 = {
+    let _ = 0i32 + 1i32;
+    let _ = 1i32 + 2i32;
+    let _ = 2i32 + 3i32;
+    let _ = 3i32 + 4i32;
+    let _ = 4i32 + 5i32;
+    (get(Box(Rec { amount: 1 })).amount + 2) + y
+}
+
+// Reverse propagation: inner `1 + 2` wrapped in Box before outer `+ y`
+def (Eq a) => fieldDelay5(x: a, y: Int32): Int32 = {
+    let _ = 0i32 + 1i32;
+    let _ = 1i32 + 2i32;
+    let _ = 2i32 + 3i32;
+    let _ = 3i32 + 4i32;
+    let _ = 4i32 + 5i32;
+    get(Box(1 + 2)) + y
+}
+
+def main(): Void = {
+    let a = chainEq5(true, 1i32);
+    let b = chainEq6(true, 1i32);
+    let c = floatEq5(true, 1.0f32);
+    let d = recAmount5(true, 1i32);
+    let e = fieldDelay5(true, 1i32);
+    if (a == 22i32 && b == 29i32 && c == 4.0f32 && d == 4i32 && e == 4i32) ()
+    else panic("wl_fundep_num_chain mismatch")
+}
+EOF
+SIDRA_JOBS=1 "$ABS_SIDRA" check --no-project --no-cache "$TMP_DIR/wl_fundep_num_chain.sdr" >/dev/null
+SIDRA_JOBS=4 "$ABS_SIDRA" check --no-project --no-cache "$TMP_DIR/wl_fundep_num_chain.sdr" >/dev/null
+"$ABS_SIDRA" build --no-project --no-cache --runtime "$ABS_RT" -O2 "$TMP_DIR/wl_fundep_num_chain.sdr" -o "$TMP_DIR/wl_fundep_num_chain$EXE_EXT"
+"$TMP_DIR/wl_fundep_num_chain$EXE_EXT"
+echo "PASS [wl_fundep_num_chain]: FunDep/Float32/deferred-field/reverse num-lit worklist cases passed"
+
+cat > "$TMP_DIR/wl_fundep_num_overflow.sdr" << 'EOF'
+data Box a { Box(a) }
+concept Get x y | x -> y { def get(x: x): y }
+instance Get (Box a) a { def get(Box(x)) = x }
+def (Eq a) => test(x: a, y: Int32): Void = {
+    let _ = get(Box(2147483648)) + 2 + 3 + 4 + 5 + 6 + 7 + y;
+    ()
+}
+def main(): Void = test(true, 1i32)
+EOF
+assert_diag "wl_fundep_num_overflow" "$TMP_DIR/wl_fundep_num_overflow.sdr" \
+    "integer literal '2147483648' out of 32-bit Int32 range" \
+    "use Int (64-bit) instead"
 fi
 
 if [ "$SIDRA_TEST_PART" = "all" ]; then
