@@ -924,6 +924,34 @@ def coAnfAtom(cctx: CombOptCtx, e: TaggedTerm, letsRev: Cell (List (VarDecl, Tag
         TaggedTerm { tspan: e.tspan, tscm: sc, tnode: TmVar(nm) }
     }
 
+def coIsFreshCoBinder(name: String, id0: Int, id1: Int): Bool =
+    if (id0 >= id1 || !strStartsWith(name, "$co$")) false
+    else match strIndexOfByte(name, 36, 4) {
+        None -> false,
+        Some(endPos) ->
+            if (endPos <= 4 || endPos - 4 > 18) false
+            else {
+                let id = cell 0;
+                let ok = cell true;
+                let i = cell 4;
+                while (@i < endPos && @ok) {
+                    let b = strByteAt(name, @i);
+                    if (b >= 48 && b <= 57) id <- @id * 10 + (b - 48)
+                    else ok <- false;
+                    i <- @i + 1
+                };
+                @ok && @id >= id0 && @id < id1
+            },
+    }
+
+def coNeedsOuterReoptNode(tm: TaggedTerm): Bool = match tm.tnode {
+    TmLet(_, _, _) -> true,
+    TmMakeCls(_, _, _) -> true,
+    TmMatch(_, _) -> true,
+    TmBlock(_) -> true,
+    _ -> false,
+}
+
 // A closed constructor tree has no calls, binders or variables to simplify.
 // Collect its bindings in evaluation order in one traversal. Re-entering
 // coOptTerm for every suffix repeatedly flattens the same growing let chain.
@@ -931,6 +959,72 @@ def coAnfTree(cctx: CombOptCtx, tm: TaggedTerm, letsRev: Cell (List (VarDecl, Ta
     mapChildren(tm, child ->
         if (isSimpleTerm(child)) child
         else coAnfAtom(cctx, coAnfTree(cctx, child, letsRev), letsRev)
+    )
+
+def coAnfTreeFlag(
+    cctx: CombOptCtx,
+    tm: TaggedTerm,
+    letsRev: Cell (List (VarDecl, TaggedTerm)),
+    needsReopt: Cell Bool
+): TaggedTerm =
+    mapChildren(tm, child ->
+        if (isSimpleTerm(child)) child
+        else match child.tnode {
+            TmTuple(_) -> coAnfAtom(cctx, coAnfTreeFlag(cctx, child, letsRev, needsReopt), letsRev),
+            TmMakeData(_, _, _, _, _) -> coAnfAtom(cctx, coAnfTreeFlag(cctx, child, letsRev, needsReopt), letsRev),
+            _ -> {
+                if (coNeedsOuterReoptNode(child)) needsReopt <- true;
+                coAnfAtom(cctx, child, letsRev)
+            },
+        }
+    )
+
+def coPeelFreshLetsInto(
+    cctx: CombOptCtx,
+    tm: TaggedTerm,
+    id0: Int,
+    id1: Int,
+    letsRev: Cell (List (VarDecl, TaggedTerm)),
+    needsReopt: Cell Bool
+): TaggedTerm = match tm.tnode {
+    TmLet(vd, rhs, body) if (coIsFreshCoBinder(vd.vname, id0, id1)) -> {
+        letsRev <- Cons((vd, rhs), @letsRev);
+        coPeelFreshLetsInto(cctx, body, id0, id1, letsRev, needsReopt)
+    },
+    TmTuple(_) -> coAnfTreeFlag(cctx, tm, letsRev, needsReopt),
+    TmMakeData(_, _, _, _, _) -> coAnfTreeFlag(cctx, tm, letsRev, needsReopt),
+    _ -> {
+        if (coNeedsOuterReoptNode(tm)) needsReopt <- true;
+        tm
+    },
+}
+
+// Optimize nested aggregate trees (tuples/constructors/list literals) in a single
+// O(N) pass sharing `letsRev`, peeling freshly minted `$co$` let bindings produced
+// by inlining helper constructors (e.g. `bd(...)`) instead of re-entering `coOptTerm`
+// on the growing tail let-chain at every constructor node.
+def coOptAggregateInto(
+    cctx: CombOptCtx,
+    callerName: String,
+    tm: TaggedTerm,
+    cenv: CoEnv,
+    cExportSet: Map String Bool,
+    depth: Int,
+    letsRev: Cell (List (VarDecl, TaggedTerm)),
+    needsReopt: Cell Bool
+): TaggedTerm =
+    mapChildren(tm, e ->
+        if (isSimpleTerm(e)) coOptTerm(cctx, callerName, e, cenv, cExportSet, depth)
+        else match e.tnode {
+            TmTuple(_) -> coAnfAtom(cctx, coOptAggregateInto(cctx, callerName, e, cenv, cExportSet, depth, letsRev, needsReopt), letsRev),
+            TmMakeData(_, _, _, _, _) -> coAnfAtom(cctx, coOptAggregateInto(cctx, callerName, e, cenv, cExportSet, depth, letsRev, needsReopt), letsRev),
+            _ -> {
+                let id0 = @cctx.coIdCnt;
+                let e1 = coOptTerm(cctx, callerName, e, cenv, cExportSet, depth);
+                let id1 = @cctx.coIdCnt;
+                coAnfAtom(cctx, coPeelFreshLetsInto(cctx, e1, id0, id1, letsRev, needsReopt), letsRev)
+            },
+        }
     )
 
 def coAnfAggregate(
@@ -942,13 +1036,14 @@ def coAnfAggregate(
         let core = coAnfTree(cctx, tm, letsRev);
         coWrapLetBindings(listRev(@letsRev), core, tm.tspan, tm.tscm)
     } else {
-        let optimized = mapChildren(tm, e -> coOptTerm(cctx, callerName, e, cenv, cExportSet, depth));
-        let core = mapChildren(optimized, e -> coAnfAtom(cctx, e, letsRev));
+        let needsReopt = cell false;
+        let core = coOptAggregateInto(cctx, callerName, tm, cenv, cExportSet, depth, letsRev, needsReopt);
         match @letsRev {
             Nil -> core,
             binds -> {
                 let lifted = coWrapLetBindings(listRev(binds), core, tm.tspan, tm.tscm);
-                coOptTerm(cctx, callerName, lifted, cenv, cExportSet, depth)
+                if (@needsReopt) coOptTerm(cctx, callerName, lifted, cenv, cExportSet, depth)
+                else lifted
             },
         }
     }
