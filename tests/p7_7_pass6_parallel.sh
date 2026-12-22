@@ -792,5 +792,99 @@ for name, src, expected_substr in cases:
             assert len(set(runs)) == 1, f"{name} {mode} {fp.name} DIFF across SIDRA_JOBS=1/4/8:\n{runs}"
             normed.append(norm_loc(runs[0][0] + runs[0][1], fp))
         assert normed[0] == normed[1], f"{name} {mode} DIFF after prepending unrelated defs:\nBASE:\n{normed[0]}\nPERT:\n{normed[1]}"
+
+# P1-1 regressions: main error and origin note must share a single DiagTypeNorm
+# (g explicitly has `/ e0`, so f must consistently be `e1` in both main error and note).
+p1_1_cases = [
+    (
+        "operand_short",
+        "def (Send c) => bad(f: () ->[c] Int, g: () ->[c] Int / e0): Bool = f == (g, 1)\ndef main(): Void = ()\n",
+        "left operand has type `() ->[c] Int / e1`",
+        "expected `() ->[c] Int / e1`",
+        "(() ->[c] Int / e0, _)",
+    ),
+    (
+        "list_short",
+        "def (Send c) => bad(f: () ->[c] Int, g: () ->[c] Int / e0): Int = { let _ = [f, (g, 1)]; 1 }\ndef main(): Void = ()\n",
+        "first element has type `() -> Int / e1`",
+        "expected `() -> Int / e1`",
+        "(() ->[c] Int / e0, _)",
+    ),
+    (
+        "branch_short",
+        "def (Send c) => bad(f: () ->[c] Int, g: () ->[c] Int / e0): Int = if (true) f else (g, 1)\ndef main(): Void = ()\n",
+        "`then` branch has type `() -> Int / e1`",
+        "expected `() -> Int / e1`",
+        "(() ->[c] Int / e0, _)",
+    ),
+    (
+        "match_short",
+        "def (Send c) => bad(f: () ->[c] Int, g: () ->[c] Int / e0): Int = match true { true -> f, false -> (g, 1) }\ndef main(): Void = ()\n",
+        "first arm has type `() -> Int / e1`",
+        "expected `() -> Int / e1`",
+        "(() ->[c] Int / e0, _)",
+    ),
+]
+for name, src, note_needle, exp_needle, found_needle in p1_1_cases:
+    fp = diag_dir / f"{name}.sdr"
+    fp.write_text(src, encoding="utf-8")
+    for mode, args in [
+        ("check", ["check", "--json"]),
+        ("emit", ["build", "-e", "-o", str(ll_out)]),
+        ("verify", ["verify"]),
+    ]:
+        runs = []
+        for j in ("1", "4", "8"):
+            env = dict(os.environ, SIDRA_CACHE_DIR=str(cache_dir), SIDRA_NO_COLOR="1", SIDRA_JOBS=j)
+            p = subprocess.run([SIDRA_BIN, *args, "--no-cache", "--no-project", str(fp)], env=env, text=True, capture_output=True)
+            assert p.returncode == 1, f"{name} {mode} J={j} unexpected rc={p.returncode}: {p.stdout} {p.stderr}"
+            combined = p.stdout + p.stderr
+            assert note_needle in combined, f"{name} {mode} J={j} missing note {note_needle!r}:\n{combined}"
+            assert exp_needle in combined, f"{name} {mode} J={j} missing expected {exp_needle!r}:\n{combined}"
+            assert found_needle in combined, f"{name} {mode} J={j} missing found {found_needle!r}:\n{combined}"
+            runs.append((p.stdout, p.stderr))
+        assert len(set(runs)) == 1, f"{name} {mode} DIFF across SIDRA_JOBS=1/4/8:\n{runs}"
+
+# P1-2 regression: auto-concept constraint chain (`!Pod Void`) note must normalize
+# deterministically across SIDRA_JOBS=1/4/8 and equal-line prefixes.
+pod_body = (
+    "auto concept Pod a {}\n"
+    "instance !Pod Void\n"
+    "def (Pod a) => need(x: a): Int = 1\n"
+    "def (Send c) => bad(f: () ->[c] Int): Int = {\n"
+    "    let h = () -> need(((), f));\n"
+    "    h()\n"
+    "}\n"
+    "def main(): Void = ()\n"
+    + "".join(f"def pad{i}(q: Int): Int = q\n" for i in range(68))
+)
+pod_blank = "\n\n\n\n\n\n" + pod_body
+pod_prior = (
+    "def (Eq a) => prior(x: a): a\n    requires true\n= x\n"
+    "def prior2(x: Int): Int\n    requires true\n= x + 2\n"
+    + pod_body
+)
+pod_f_blank = diag_dir / "pod_blank.sdr"
+pod_f_prior = diag_dir / "pod_prior.sdr"
+pod_f_blank.write_text(pod_blank, encoding="utf-8")
+pod_f_prior.write_text(pod_prior, encoding="utf-8")
+for mode, args in [
+    ("check", ["check", "--json"]),
+    ("emit", ["build", "-e", "-o", str(ll_out)]),
+    ("verify", ["verify"]),
+]:
+    outs = []
+    for fp in (pod_f_blank, pod_f_prior):
+        runs = []
+        for j in ("1", "4", "8"):
+            env = dict(os.environ, SIDRA_CACHE_DIR=str(cache_dir), SIDRA_NO_COLOR="1", SIDRA_JOBS=j)
+            p = subprocess.run([SIDRA_BIN, *args, "--no-cache", "--no-project", str(fp)], env=env, text=True, capture_output=True)
+            assert p.returncode == 1, f"pod {mode} {fp.name} J={j} unexpected rc={p.returncode}: {p.stdout} {p.stderr}"
+            combined = p.stdout + p.stderr
+            assert "required for `Pod (Void, () -> Int / e0)`" in combined, f"pod {mode} {fp.name} J={j} unnormalized chain:\n{combined}"
+            runs.append((p.stdout, p.stderr))
+        assert len(set(runs)) == 1, f"pod {mode} {fp.name} DIFF across SIDRA_JOBS=1/4/8:\n{runs}"
+        outs.append(norm_loc(runs[0][0] + runs[0][1], fp))
+    assert outs[0] == outs[1], f"pod {mode} DIFF between blank and prior prefix:\nBLANK:\n{outs[0]}\nPRIOR:\n{outs[1]}"
 print("p7_7_diag_var_norm_ok")
 PYEOF
