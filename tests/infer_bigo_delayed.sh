@@ -187,7 +187,7 @@ run_sidra(["build", "-e", "--no-cache", "-o", ir1_h, src_h1024], jobs="1")
 run_sidra(["build", "-e", "--no-cache", "-o", ir4_h, src_h1024], jobs="4")
 assert open(ir1_h, "rb").read() == open(ir4_h, "rb").read(), "onlyhof_1024 IR mismatch between JOBS=1 and JOBS=4"
 
-def median_check_ms(path, runs=3):
+def median_check_ms(path, runs=5):
     ts = []
     run_sidra(["check", "--no-cache", path], jobs="1")
     for _ in range(runs):
@@ -199,7 +199,8 @@ def median_check_ms(path, runs=3):
 
 t_1024 = median_check_ms(src_h1024)
 t_4096 = median_check_ms(src_h4096)
-assert t_4096 / max(t_1024, 1.0) < 10.0, f"onlyhof scaling looks superlinear: T(1024)={t_1024:.1f}ms, T(4096)={t_4096:.1f}ms"
+ratio = t_4096 / max(t_1024, 1.0)
+assert ratio < 5.5, f"onlyhof scaling looks superlinear: T(1024)={t_1024:.1f}ms, T(4096)={t_4096:.1f}ms (ratio={ratio:.2f})"
 
 print("infer_bigo_delayed: all checks passed")
 PY
