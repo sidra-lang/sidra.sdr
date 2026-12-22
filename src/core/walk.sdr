@@ -3,7 +3,8 @@
 use std.control.{forEach, foldl, any, all}
 use std.option.{Option, Some, None, mapOption}
 use std.list.{listRev, listLen, listMap}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove}
+use std.vec.{Vec, vecNew, vecLen, vecPush, vecPop}
 use ast.{
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
     ScmMono, schemeBody, listContainsStr, assocLookup, forEachZip,
@@ -443,30 +444,109 @@ pub data CloneClosureEnv {
     cceRegisterFn: FunDef -> Void,
 }
 
-pub def cloneClosureEntryForEnv(
+def buildInlineEnvMap(env: List (String, String)): Map String String = match env {
+    Nil -> mapNew(),
+    _ -> {
+        let m: Map String String = mapWithCapacity(listLen(env));
+        forEach(env, entry -> {
+            let (k, v) = entry;
+            if (!mapContains(m, k)) mapInsert(m, k, v)
+        });
+        m
+    },
+}
+
+def lookupEnvMap(envMap: Map String String, name: String): String =
+    mapGet(envMap, name) ?? name
+
+def bindEnvMap(
+    envMap: Map String String,
+    undo: Vec (String, Option String),
+    k: String,
+    v: String
+): Void = {
+    vecPush(undo, (k, mapGet(envMap, k)));
+    mapInsert(envMap, k, v)
+}
+
+def restoreEnvMap(
+    envMap: Map String String,
+    undo: Vec (String, Option String),
+    mark: Int
+): Void = {
+    while (vecLen(undo) > mark) {
+        match vecPop(undo) {
+            Some((k, Some(prev))) -> mapInsert(envMap, k, prev),
+            Some((k, None)) -> { let _ = mapRemove(envMap, k); () },
+            None -> (),
+        }
+    }
+}
+
+def alphaRenamePatternMap(
+    pat: Pattern,
+    freshBinder: String -> String,
+    envMap: Map String String,
+    undo: Vec (String, Option String)
+): Pattern = match pat {
+    PatWild -> PatWild,
+    PatLit(l) -> PatLit(l),
+    PatVar(v, sp) -> {
+        let fv = freshBinder(v);
+        bindEnvMap(envMap, undo, v, fv);
+        PatVar(fv, sp)
+    },
+    PatTuple(ps) -> PatTuple(listMap(ps, p -> alphaRenamePatternMap(p, freshBinder, envMap, undo))),
+    PatCtor(cn, ps) -> PatCtor(cn, listMap(ps, p -> alphaRenamePatternMap(p, freshBinder, envMap, undo))),
+    PatStruct(cn, named) -> PatStruct(cn, listMap(named, entry -> {
+        let (fnm, p, sp, pun) = entry;
+        (fnm, alphaRenamePatternMap(p, freshBinder, envMap, undo), sp, pun)
+    })),
+}
+
+def fvsIdentityMappedMap(fnFvs: List VarDecl, callFvs: List String, envMap: Map String String): Bool =
+    match (fnFvs, callFvs) {
+        (Nil, Nil) -> true,
+        (Cons(fvd, frest), Cons(cfv, crest)) ->
+            lookupEnvMap(envMap, cfv) == fvd.vname && fvsIdentityMappedMap(frest, crest, envMap),
+        _ -> false,
+    }
+
+def cloneClosureEntryForEnvMap(
     cce: CloneClosureEnv,
     origEntry: String,
     origCallFvs: List String,
-    env: List (String, String),
+    envMap: Map String String,
     sp: Span
 ): Option (String, List String) =
     match (cce.cceLookupFn)(origEntry) {
         None -> None,
-        Some(origFd) ->
-            if (listLen(origFd.fnFvs) != listLen(origCallFvs)) None
-            else if (fvsIdentityMapped(origFd.fnFvs, origCallFvs, env))
+        Some(origFd) -> {
+            let fvCount = listLen(origFd.fnFvs);
+            if (fvCount != listLen(origCallFvs)) None
+            else if (fvsIdentityMappedMap(origFd.fnFvs, origCallFvs, envMap))
                 Some((origEntry, listMap(origFd.fnFvs, (vd: VarDecl) -> vd.vname)))
             else {
                 let newEntry = (cce.cceAllocFnName)(origEntry);
                 let newFnFvsRev: Cell (List VarDecl) = cell Nil;
                 let newCallFvsRev: Cell (List String) = cell Nil;
-                let seenCallerFvs: Cell (List String) = cell Nil;
-                let clsEnv: Cell (List (String, String)) = cell Nil;
+                let useSeenMap = fvCount > 8;
+                let seenMap: Map String Bool = if (useSeenMap) mapWithCapacity(fvCount) else mapNew();
+                let seenList: Cell (List String) = cell Nil;
+                let clsEnvMap: Map String String = mapWithCapacity(fvCount + listLen(origFd.fnParams) + 2);
+                let clsUndo: Vec (String, Option String) = vecNew();
                 forEachZip(origFd.fnFvs, origCallFvs, (fvd: VarDecl, callerFv: String) -> {
-                    let mappedFv = lookupInlineEnv(env, callerFv);
-                    clsEnv <- Cons((fvd.vname, mappedFv), @clsEnv);
-                    if (!listContainsStr(@seenCallerFvs, mappedFv)) {
-                        seenCallerFvs <- Cons(mappedFv, @seenCallerFvs);
+                    let mappedFv = lookupEnvMap(envMap, callerFv);
+                    mapInsert(clsEnvMap, fvd.vname, mappedFv);
+                    let alreadySeen =
+                        if (useSeenMap) {
+                            if (mapContains(seenMap, mappedFv)) true
+                            else { mapInsert(seenMap, mappedFv, true); false }
+                        } else {
+                            if (listContainsStr(@seenList, mappedFv)) true
+                            else { seenList <- Cons(mappedFv, @seenList); false }
+                        };
+                    if (!alreadySeen) {
                         newCallFvsRev <- Cons(mappedFv, @newCallFvsRev);
                         newFnFvsRev <- Cons(VarDecl { vname: mappedFv, vscm: fvd.vscm }, @newFnFvsRev)
                     }
@@ -474,7 +554,7 @@ pub def cloneClosureEntryForEnv(
                 let newParamsRev: Cell (List VarDecl) = cell Nil;
                 forEach(origFd.fnParams, (pvd: VarDecl) -> {
                     let np = (cce.cceFreshBinder)(pvd.vname);
-                    clsEnv <- Cons((pvd.vname, np), @clsEnv);
+                    mapInsert(clsEnvMap, pvd.vname, np);
                     newParamsRev <- Cons(VarDecl { vname: np, vscm: pvd.vscm }, @newParamsRev)
                 });
                 let newFd = FunDef {
@@ -483,12 +563,75 @@ pub def cloneClosureEntryForEnv(
                     fnScm: origFd.fnScm,
                     fnParams: listRev(@newParamsRev),
                     fnFvs: listRev(@newFnFvsRev),
-                    fnBody: cloneTermWithClosures(cce, origFd.fnBody, @clsEnv, sp),
+                    fnBody: cloneTermWithClosuresMap(cce, origFd.fnBody, clsEnvMap, clsUndo, sp),
                 };
                 (cce.cceRegisterFn)(newFd);
                 Some((newEntry, listRev(@newCallFvsRev)))
-            },
+            }
+        },
     }
+
+def cloneTermWithClosuresMap(
+    cce: CloneClosureEnv,
+    tm: TaggedTerm,
+    envMap: Map String String,
+    undo: Vec (String, Option String),
+    sp: Span
+): TaggedTerm = {
+    let nd = match tm.tnode {
+        TmVar(v) -> TmVar(lookupEnvMap(envMap, v)),
+        TmMakeCls(vd, cls, body) -> {
+            let fv = (cce.cceFreshBinder)(vd.vname);
+            let vd2 = VarDecl { vname: fv, vscm: vd.vscm };
+            let mark = vecLen(undo);
+            bindEnvMap(envMap, undo, vd.vname, fv);
+            let res = match cls.clsFvs {
+                Nil -> TmMakeCls(vd2, cls, cloneTermWithClosuresMap(cce, body, envMap, undo, sp)),
+                _ -> match cloneClosureEntryForEnvMap(cce, cls.clsEntry, cls.clsFvs, envMap, sp) {
+                    Some((newEntry, newFvs)) ->
+                        TmMakeCls(vd2, ClosureSpec { clsEntry: newEntry, clsFvs: newFvs }, cloneTermWithClosuresMap(cce, body, envMap, undo, sp)),
+                    None -> {
+                        restoreEnvMap(envMap, undo, mark);
+                        TmMakeCls(vd, cls, cloneTermWithClosuresMap(cce, body, envMap, undo, sp))
+                    },
+                },
+            };
+            restoreEnvMap(envMap, undo, mark);
+            res
+        },
+        TmLet(vd, e1, e2) -> {
+            let e1c = cloneTermWithClosuresMap(cce, e1, envMap, undo, sp);
+            let fv = (cce.cceFreshBinder)(vd.vname);
+            let mark = vecLen(undo);
+            bindEnvMap(envMap, undo, vd.vname, fv);
+            let e2c = cloneTermWithClosuresMap(cce, e2, envMap, undo, sp);
+            restoreEnvMap(envMap, undo, mark);
+            TmLet(VarDecl { vname: fv, vscm: vd.vscm }, e1c, e2c)
+        },
+        TmMatch(s, arms) -> TmMatch(
+            cloneTermWithClosuresMap(cce, s, envMap, undo, sp),
+            listMap(arms, (a: CoreArm) -> {
+                let mark = vecLen(undo);
+                let pat2 = alphaRenamePatternMap(a.caPat, cce.cceFreshBinder, envMap, undo);
+                let g2 = mapOption(a.caGuard, g -> cloneTermWithClosuresMap(cce, g, envMap, undo, sp));
+                let b2 = cloneTermWithClosuresMap(cce, a.caBody, envMap, undo, sp);
+                restoreEnvMap(envMap, undo, mark);
+                CoreArm { caPat: pat2, caGuard: g2, caBody: b2 }
+            })
+        ),
+        _ -> (mapChildren(tm, c -> cloneTermWithClosuresMap(cce, c, envMap, undo, sp))).tnode,
+    };
+    TaggedTerm { tspan: sp, tscm: tm.tscm, tnode: nd }
+}
+
+pub def cloneClosureEntryForEnv(
+    cce: CloneClosureEnv,
+    origEntry: String,
+    origCallFvs: List String,
+    env: List (String, String),
+    sp: Span
+): Option (String, List String) =
+    cloneClosureEntryForEnvMap(cce, origEntry, origCallFvs, buildInlineEnvMap(env), sp)
 
 pub def cloneTermWithClosures(
     cce: CloneClosureEnv,
@@ -496,30 +639,7 @@ pub def cloneTermWithClosures(
     env: List (String, String),
     sp: Span
 ): TaggedTerm =
-    coreCloneTerm(
-        CoreCloneOps {
-            ccSpan: Some(sp),
-            ccFreshBinder: cce.cceFreshBinder,
-            ccLookupVar: (origTm: TaggedTerm, curEnv: List (String, String), v: String) ->
-                TaggedTerm { tspan: sp, tscm: origTm.tscm, tnode: TmVar(lookupInlineEnv(curEnv, v)) },
-            ccRewriteApplyDir: None,
-            ccRewriteMakeCls: Some((vd: VarDecl, cls: ClosureSpec, body: TaggedTerm, curEnv: List (String, String), recurse: (TaggedTerm, List (String, String)) -> TaggedTerm) -> {
-                let fv = (cce.cceFreshBinder)(vd.vname);
-                let vd2 = VarDecl { vname: fv, vscm: vd.vscm };
-                let envBody = Cons((vd.vname, fv), curEnv);
-                match cls.clsFvs {
-                    Nil -> TmMakeCls(vd2, cls, recurse(body, envBody)),
-                    _ -> match cloneClosureEntryForEnv(cce, cls.clsEntry, cls.clsFvs, envBody, sp) {
-                        Some((newEntry, newFvs)) ->
-                            TmMakeCls(vd2, ClosureSpec { clsEntry: newEntry, clsFvs: newFvs }, recurse(body, envBody)),
-                        None -> TmMakeCls(vd, cls, recurse(body, curEnv)),
-                    },
-                }
-            }),
-        },
-        tm,
-        env
-    )
+    cloneTermWithClosuresMap(cce, tm, buildInlineEnvMap(env), vecNew(), sp)
 
 // ============================================================================
 // Unified Term Cost Estimator

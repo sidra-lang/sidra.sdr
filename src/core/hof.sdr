@@ -13,7 +13,7 @@ use sys.io.eprintLn
 use ast.{
     Type, TyVoid, TyCon, TyArr, TyComp,
     Scheme, ScmMono, ScmSlot,
-    schemeBody, isInt64Type, listContainsStr, assocLookup, forEachZip, patBindsName, patBoundNames,
+    schemeBody, isInt64Type, listContainsStr, forEachZip, patBindsName, patBoundNames,
     Lit, LitInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool,
     BinOp, OpAdd, OpSub, OpMul, OpAnd, OpOr, OpBitAnd, OpBitOr, OpBitXor,
     OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
@@ -25,7 +25,7 @@ use ast.{
 }
 use infer.{VariantInfo}
 use core.{
-    ClosureSpec, CoreArm, ExternDef, FunDef, GlobalValDef, TaggedTerm, Term, TmApplyCls, TmApplyDir, TmBin, TmBlock, TmGlobalVar, TmIf, TmLet, TmLit, TmMakeCls, TmMakeData, TmMatch, TmTuple, TmUn, TmVar, withFunBody, allocFreshCoreBinder, alphaRenamePattern, coAnfInFloatPrefix, coComputeDirectCallees, coFlatTotalArity, coInlineBudgetAllows, coPatSeqStatus, coSpecSlotStepArity, coreBuildReservedSyms, isConcSpawnIntrinsic, isShadowedBuiltin, isSimpleTerm, isTermAlreadyConstTree, isTypeConcrete, isVarTermNamed, leafPatOk, listNthTerm, typeContainsBlocked, typeBlocksOpt, varDeclsBlockOpt, termCallsFn, termMentionsFreeVar
+    ClosureSpec, CoreArm, ExternDef, FunDef, GlobalValDef, TaggedTerm, Term, TmApplyCls, TmApplyDir, TmBin, TmBlock, TmGetTag, TmGlobalVar, TmIf, TmLet, TmLit, TmMakeCls, TmMakeData, TmMatch, TmTuple, TmUn, TmVar, TmWhile, withFunBody, allocFreshCoreBinder, alphaRenamePattern, coAnfInFloatPrefix, coComputeDirectCallees, coFlatTotalArity, coInlineBudgetAllows, coPatSeqStatus, coSpecSlotStepArity, coreBuildReservedSyms, isConcSpawnIntrinsic, isShadowedBuiltin, isSimpleTerm, isTermAlreadyConstTree, isTypeConcrete, isVarTermNamed, leafPatOk, listNthTerm, typeContainsBlocked, typeBlocksOpt, varDeclsBlockOpt, termCallsFn, termMentionsFreeVar
 }
 use core.fusion.{
     hlDetectListHofShape, hlBuildExpandedListLoop
@@ -38,9 +38,9 @@ use core.walk.{
     TermCostConfig, termCostBounded
 }
 use core.purity.{isSyntacticallyPureValue}
+use core.ir.collectTermFreeVars
 use core.loop_ir.{
-    ScopeAliasEnv, emptyScopeAliasEnv, resolveScopeAlias, evictScopeVar,
-    bindScopeCls, collectScrutVarsInTerm, markReachFn, drainReachWorklist,
+    collectScrutVarsInTerm, markReachFn, drainReachWorklist,
     mapVarDeclTypes, allocUniqueCoreFnName, mkCoreFunDef
 }
 use core.sum.{ReaderFusionOps, fuseSumReader}
@@ -67,10 +67,30 @@ data CoPatMatch {
     CoPatUnknown,
 }
 
+data CoScopeUndo {
+    CuVarInc(String),
+    CuAlias(String, Option String),
+    CuAliasRev(String, List String),
+    CuCls(String, Option ClosureSpec),
+    CuClsFvRev(String, List String),
+    CuVal(String, Option CoKnownVal),
+    CuValRev(String, List String),
+}
+
 data CoEnv {
-    ceScope: ScopeAliasEnv,
-    ceVarTys: List (String, Scheme),
-    ceKnownVals: List (String, CoKnownVal),
+    ceAliases: Map String String,
+    ceAliasRev: Map String (List String),
+    ceKnownCls: Map String ClosureSpec,
+    ceClsFvRev: Map String (List String),
+    ceKnownVals: Map String CoKnownVal,
+    ceValRev: Map String (List String),
+    ceVarCounts: Map String Int,
+    ceUndo: Vec CoScopeUndo,
+}
+
+data CoChainFrame {
+    CfLet(VarDecl, TaggedTerm, Span, Scheme),
+    CfCls(VarDecl, ClosureSpec, Span, Scheme),
 }
 
 data HofOptStats {
@@ -92,6 +112,16 @@ data CombOptCtx {
     coSeen: Vec Int,
     coEpoch: Cell Int,
     coWork: Vec Int,
+    coSccGen: Cell Int,
+    coSccMaxRank: Cell Int,
+    coSccAnalyzed: Vec Int,
+    coSccRank: Vec Int,
+    coSccCyclic: Vec Int,
+    coSccVisit: Vec Int,
+    coSccDisc: Vec Int,
+    coSccLow: Vec Int,
+    coSccOnStack: Vec Int,
+    coSccEpoch: Cell Int,
     coShallowBodyCache: Map String Bool,
     coShallowParamCache: Map String (Map Int Bool),
     coNewNamesRev: Cell (List String),
@@ -134,11 +164,44 @@ def coAllocUniqueFnName(cctx: CombOptCtx, base: String, tag: String): String = {
     finalName
 }
 
+def coResetSccCache(cctx: CombOptCtx): Void = {
+    if (@cctx.coSccGen == 9223372036854775807) {
+        let i = cell 0;
+        while (@i < vecLen(cctx.coSccAnalyzed)) {
+            vecSet(cctx.coSccAnalyzed, @i, 0);
+            i <- @i + 1
+        };
+        cctx.coSccGen <- 0
+    };
+    cctx.coSccGen <- @cctx.coSccGen + 1;
+    cctx.coSccMaxRank <- 0
+}
+
 def coStoreFn(cctx: CombOptCtx, fd: FunDef): Void = {
     mapInsert(cctx.coFns, fd.fnName, fd);
     // An external leaf or a specialization placeholder may now have a body.
     // Incoming edges keep their IDs. Only this body's direct edges go stale.
-    forEach(symLookup(cctx.coNames, fd.fnName), id -> { let _ = mapRemove(cctx.coEdges, id); () });
+    forEach(symLookup(cctx.coNames, fd.fnName), id -> {
+        let _ = mapRemove(cctx.coEdges, id);
+        let gen = @cctx.coSccGen;
+        if (gen > 0 && vecGetOr(cctx.coSccAnalyzed, id, 0) == gen) {
+            if (vecGetOr(cctx.coSccCyclic, id, 2) != 1) {
+                coResetSccCache(cctx)
+            } else {
+                let myRank = vecGetOr(cctx.coSccRank, id, 0);
+                let newEdges = listMap(coComputeDirectCallees(fd.fnBody), name -> coFnId(cctx, name));
+                if (all(newEdges, next ->
+                    next != id
+                    && vecGetOr(cctx.coSccAnalyzed, next, 0) == gen
+                    && vecGetOr(cctx.coSccRank, next, 0) < myRank
+                )) {
+                    mapInsert(cctx.coEdges, id, newEdges)
+                } else {
+                    coResetSccCache(cctx)
+                }
+            }
+        }
+    });
     let _ = mapRemove(cctx.coShallowBodyCache, fd.fnName);
     let _ = mapRemove(cctx.coShallowParamCache, fd.fnName);
     ()
@@ -206,12 +269,17 @@ def coKnownValMentionsVar(kv: CoKnownVal, target: String): Bool = match kv {
     CoValData(_, _, es, _, _) -> any(es, e -> coSimpleTermMentionsVar(e, target)),
 }
 
-def coFilterKnownVals(xs: List (String, CoKnownVal), v: String): List (String, CoKnownVal) = match xs {
-    Nil -> Nil,
-    _ ->
-        if (any(xs, entry -> { let (k, kv) = entry; k == v || coKnownValMentionsVar(kv, v) }))
-            listFilter(xs, entry -> { let (k, kv) = entry; k != v && !coKnownValMentionsVar(kv, v) })
-        else xs,
+def coKnownValAddDeps(cenv: CoEnv, key: String, kv: CoKnownVal): Void = {
+    let addDep = (dep: String) -> {
+        let prev = match mapGet(cenv.ceValRev, dep) { Some(xs) -> xs, None -> Nil };
+        vecPush(cenv.ceUndo, CuValRev(dep, prev));
+        mapInsert(cenv.ceValRev, dep, Cons(key, prev))
+    };
+    match kv {
+        CoValLit(_) -> (),
+        CoValTuple(es) -> forEach(es, e -> match e.tnode { TmVar(v) -> addDep(v), _ -> () }),
+        CoValData(_, _, es, _, _) -> forEach(es, e -> match e.tnode { TmVar(v) -> addDep(v), _ -> () }),
+    }
 }
 
 def coCountSpecTags(name: String): Int = {
@@ -237,19 +305,156 @@ def coCountSpecTags(name: String): Int = {
     @cnt
 }
 
-def coResolveAlias(cenv: CoEnv, name: String): String =
-    resolveScopeAlias(cenv.ceScope, name)
+def coScopeMark(cenv: CoEnv): Int = vecLen(cenv.ceUndo)
 
-def coBindVarInEnv(cenv: CoEnv, v: String, scm: Scheme): CoEnv = CoEnv {
-    ceScope: evictScopeVar(cenv.ceScope, v),
-    ceVarTys: Cons((v, scm), cenv.ceVarTys),
-    ceKnownVals: coFilterKnownVals(cenv.ceKnownVals, v),
+def coScopeRestore(cenv: CoEnv, mark: Int): Void = {
+    while (vecLen(cenv.ceUndo) > mark) {
+        match vecPop(cenv.ceUndo) {
+            Some(CuVarInc(v)) -> match mapGet(cenv.ceVarCounts, v) {
+                Some(n) if (n > 1) -> mapInsert(cenv.ceVarCounts, v, n - 1),
+                Some(_) -> { let _ = mapRemove(cenv.ceVarCounts, v); () },
+                None -> (),
+            },
+            Some(CuAlias(k, Some(prev))) -> mapInsert(cenv.ceAliases, k, prev),
+            Some(CuAlias(k, None)) -> { let _ = mapRemove(cenv.ceAliases, k); () },
+            Some(CuAliasRev(k, Nil)) -> { let _ = mapRemove(cenv.ceAliasRev, k); () },
+            Some(CuAliasRev(k, prev)) -> mapInsert(cenv.ceAliasRev, k, prev),
+            Some(CuCls(k, Some(prev))) -> mapInsert(cenv.ceKnownCls, k, prev),
+            Some(CuCls(k, None)) -> { let _ = mapRemove(cenv.ceKnownCls, k); () },
+            Some(CuClsFvRev(k, Nil)) -> { let _ = mapRemove(cenv.ceClsFvRev, k); () },
+            Some(CuClsFvRev(k, prev)) -> mapInsert(cenv.ceClsFvRev, k, prev),
+            Some(CuVal(k, Some(prev))) -> mapInsert(cenv.ceKnownVals, k, prev),
+            Some(CuVal(k, None)) -> { let _ = mapRemove(cenv.ceKnownVals, k); () },
+            Some(CuValRev(k, Nil)) -> { let _ = mapRemove(cenv.ceValRev, k); () },
+            Some(CuValRev(k, prev)) -> mapInsert(cenv.ceValRev, k, prev),
+            None -> (),
+        }
+    }
 }
 
-def coBindClsInEnv(cenv: CoEnv, vd: VarDecl, clsSpec: ClosureSpec): CoEnv = CoEnv {
-    ceScope: bindScopeCls(cenv.ceScope, vd, clsSpec),
-    ceVarTys: Cons((vd.vname, vd.vscm), cenv.ceVarTys),
-    ceKnownVals: coFilterKnownVals(cenv.ceKnownVals, vd.vname),
+def coResolveAliasHops(aliases: Map String String, name: String, hops: Int): String =
+    if (hops > 24) name
+    else match mapGet(aliases, name) {
+        Some(nxt) -> if (nxt == name) name else coResolveAliasHops(aliases, nxt, hops + 1),
+        None -> name,
+    }
+
+def coResolveAlias(cenv: CoEnv, name: String): String =
+    coResolveAliasHops(cenv.ceAliases, name, 0)
+
+def coEvictVarInEnv(cenv: CoEnv, v: String): Void = {
+    match mapGet(cenv.ceAliases, v) {
+        Some(oldTgt) -> {
+            vecPush(cenv.ceUndo, CuAlias(v, Some(oldTgt)));
+            let _ = mapRemove(cenv.ceAliases, v);
+            ()
+        },
+        None -> (),
+    };
+    match mapGet(cenv.ceAliasRev, v) {
+        Some(keys) -> {
+            vecPush(cenv.ceUndo, CuAliasRev(v, keys));
+            let _ = mapRemove(cenv.ceAliasRev, v);
+            forEach(keys, k -> match mapGet(cenv.ceAliases, k) {
+                Some(tgt) if (tgt == v) -> {
+                    vecPush(cenv.ceUndo, CuAlias(k, Some(tgt)));
+                    let _ = mapRemove(cenv.ceAliases, k);
+                    ()
+                },
+                _ -> (),
+            })
+        },
+        None -> (),
+    };
+    match mapGet(cenv.ceKnownCls, v) {
+        Some(oldCls) -> {
+            vecPush(cenv.ceUndo, CuCls(v, Some(oldCls)));
+            let _ = mapRemove(cenv.ceKnownCls, v);
+            ()
+        },
+        None -> (),
+    };
+    match mapGet(cenv.ceClsFvRev, v) {
+        Some(keys) -> {
+            vecPush(cenv.ceUndo, CuClsFvRev(v, keys));
+            let _ = mapRemove(cenv.ceClsFvRev, v);
+            forEach(keys, k -> match mapGet(cenv.ceKnownCls, k) {
+                Some(cls) if (listContainsStr(cls.clsFvs, v)) -> {
+                    vecPush(cenv.ceUndo, CuCls(k, Some(cls)));
+                    let _ = mapRemove(cenv.ceKnownCls, k);
+                    ()
+                },
+                _ -> (),
+            })
+        },
+        None -> (),
+    };
+    match mapGet(cenv.ceKnownVals, v) {
+        Some(oldKv) -> {
+            vecPush(cenv.ceUndo, CuVal(v, Some(oldKv)));
+            let _ = mapRemove(cenv.ceKnownVals, v);
+            ()
+        },
+        None -> (),
+    };
+    match mapGet(cenv.ceValRev, v) {
+        Some(keys) -> {
+            vecPush(cenv.ceUndo, CuValRev(v, keys));
+            let _ = mapRemove(cenv.ceValRev, v);
+            forEach(keys, k -> match mapGet(cenv.ceKnownVals, k) {
+                Some(kv) if (coKnownValMentionsVar(kv, v)) -> {
+                    vecPush(cenv.ceUndo, CuVal(k, Some(kv)));
+                    let _ = mapRemove(cenv.ceKnownVals, k);
+                    ()
+                },
+                _ -> (),
+            })
+        },
+        None -> (),
+    }
+}
+
+def coIncVarCount(cenv: CoEnv, v: String): Void = {
+    let prev = match mapGet(cenv.ceVarCounts, v) { Some(n) -> n, None -> 0 };
+    vecPush(cenv.ceUndo, CuVarInc(v));
+    mapInsert(cenv.ceVarCounts, v, prev + 1)
+}
+
+def coSetAliasEntry(cenv: CoEnv, k: String, rsrc: String): Void = {
+    vecPush(cenv.ceUndo, CuAlias(k, mapGet(cenv.ceAliases, k)));
+    mapInsert(cenv.ceAliases, k, rsrc);
+    let prevRev = match mapGet(cenv.ceAliasRev, rsrc) { Some(xs) -> xs, None -> Nil };
+    vecPush(cenv.ceUndo, CuAliasRev(rsrc, prevRev));
+    mapInsert(cenv.ceAliasRev, rsrc, Cons(k, prevRev))
+}
+
+def coSetKnownClsEntry(cenv: CoEnv, k: String, clsSpec: ClosureSpec): Void = {
+    vecPush(cenv.ceUndo, CuCls(k, mapGet(cenv.ceKnownCls, k)));
+    mapInsert(cenv.ceKnownCls, k, clsSpec);
+    forEach(clsSpec.clsFvs, fv -> {
+        let prevRev = match mapGet(cenv.ceClsFvRev, fv) { Some(xs) -> xs, None -> Nil };
+        vecPush(cenv.ceUndo, CuClsFvRev(fv, prevRev));
+        mapInsert(cenv.ceClsFvRev, fv, Cons(k, prevRev))
+    })
+}
+
+def coSetKnownValEntry(cenv: CoEnv, k: String, kv: CoKnownVal): Void = {
+    vecPush(cenv.ceUndo, CuVal(k, mapGet(cenv.ceKnownVals, k)));
+    mapInsert(cenv.ceKnownVals, k, kv);
+    coKnownValAddDeps(cenv, k, kv)
+}
+
+def coBindVarInEnv(cenv: CoEnv, v: String, _: Scheme): Void = {
+    coEvictVarInEnv(cenv, v);
+    coIncVarCount(cenv, v)
+}
+
+def coBindClsInEnv(cenv: CoEnv, vd: VarDecl, clsSpec: ClosureSpec): Void = {
+    coEvictVarInEnv(cenv, vd.vname);
+    if (!listContainsStr(clsSpec.clsFvs, vd.vname)) {
+        coSetKnownClsEntry(cenv, vd.vname, clsSpec)
+    };
+    coIncVarCount(cenv, vd.vname)
 }
 
 def coTypeBlocksInline(ty: Type): Bool =
@@ -297,7 +502,7 @@ def coWhileHofTermCost(tm: TaggedTerm, externs: Map String ExternDef): Int =
 
 def coLookupKnownCls(cctx: CombOptCtx, cenv: CoEnv, v: String): Option (String, ClosureSpec, FunDef) = {
     let rv = coResolveAlias(cenv, v);
-    let cls = assocLookup(cenv.ceScope.saKnownCls, rv)?;
+    let cls = mapGet(cenv.ceKnownCls, rv)?;
     if (listContainsStr(cls.clsFvs, rv)) None
     else {
         let clsFd = mapGet(cctx.coFns, cls.clsEntry)?;
@@ -351,7 +556,16 @@ def coCombinatorTermCost(tm: TaggedTerm, externs: Map String ExternDef): Int =
 // IDs are local to one simplifier pass. Interning a callee never visits its body.
 def coFnId(cctx: CombOptCtx, name: String): Int = {
     let id = symIntern(cctx.coNames, name);
-    if (id == vecLen(cctx.coSeen)) vecPush(cctx.coSeen, 0);
+    if (id == vecLen(cctx.coSeen)) {
+        vecPush(cctx.coSeen, 0);
+        vecPush(cctx.coSccAnalyzed, 0);
+        vecPush(cctx.coSccRank, 0);
+        vecPush(cctx.coSccCyclic, 0);
+        vecPush(cctx.coSccVisit, 0);
+        vecPush(cctx.coSccDisc, 0);
+        vecPush(cctx.coSccLow, 0);
+        vecPush(cctx.coSccOnStack, 0)
+    };
     id
 }
 
@@ -368,42 +582,149 @@ def coDirectEdges(cctx: CombOptCtx, id: Int): List Int =
         },
     }
 
+def coEnsureSccFrom(cctx: CombOptCtx, root: Int): Void = {
+    let gen = @cctx.coSccGen;
+    if (vecGetOr(cctx.coSccAnalyzed, root, 0) == gen) ()
+    else {
+        if (@cctx.coSccEpoch == 9223372036854775807) {
+            let i = cell 0;
+            while (@i < vecLen(cctx.coSccVisit)) {
+                vecSet(cctx.coSccVisit, @i, 0);
+                vecSet(cctx.coSccOnStack, @i, 0);
+                i <- @i + 1
+            };
+            cctx.coSccEpoch <- 0
+        };
+        let ep = @cctx.coSccEpoch + 1;
+        cctx.coSccEpoch <- ep;
+        let nextDisc = cell 1;
+        let tarjanStack: Vec Int = vecNew();
+        let callNodes: Vec Int = vecNew();
+        let callRest: Cell (List (List Int)) = cell Nil;
+        let pushNode = (u: Int) -> {
+            let d = @nextDisc;
+            nextDisc <- d + 1;
+            vecSet(cctx.coSccVisit, u, ep);
+            vecSet(cctx.coSccDisc, u, d);
+            vecSet(cctx.coSccLow, u, d);
+            vecSet(cctx.coSccCyclic, u, 1);
+            vecSet(cctx.coSccOnStack, u, ep);
+            vecPush(tarjanStack, u);
+            vecPush(callNodes, u);
+            callRest <- Cons(coDirectEdges(cctx, u), @callRest)
+        };
+        pushNode(root);
+        while (vecLen(callNodes) > 0) {
+            let topIdx = vecLen(callNodes) - 1;
+            let u = vecGetOr(callNodes, topIdx, -1);
+            match @callRest {
+                Cons(Cons(v, vrest), parentRests) -> {
+                    callRest <- Cons(vrest, parentRests);
+                    if (v == u) {
+                        vecSet(cctx.coSccCyclic, u, 2)
+                    } else if (vecGetOr(cctx.coSccAnalyzed, v, 0) == gen) {
+                        ()
+                    } else if (vecGetOr(cctx.coSccVisit, v, 0) == ep) {
+                        if (vecGetOr(cctx.coSccOnStack, v, 0) == ep) {
+                            let dv = vecGetOr(cctx.coSccDisc, v, 0);
+                            if (dv < vecGetOr(cctx.coSccLow, u, 0)) {
+                                vecSet(cctx.coSccLow, u, dv)
+                            }
+                        }
+                    } else {
+                        pushNode(v)
+                    }
+                },
+                Cons(Nil, parentRests) -> {
+                    let _ = vecPop(callNodes);
+                    callRest <- parentRests;
+                    let lowU = vecGetOr(cctx.coSccLow, u, 0);
+                    let discU = vecGetOr(cctx.coSccDisc, u, 0);
+                    if (lowU == discU) {
+                        let rank = @cctx.coSccMaxRank + 1;
+                        cctx.coSccMaxRank <- rank;
+                        let members: Cell (List Int) = cell Nil;
+                        let done = cell false;
+                        while (!@done) {
+                            match vecPop(tarjanStack) {
+                                None -> done <- true,
+                                Some(w) -> {
+                                    vecSet(cctx.coSccOnStack, w, 0);
+                                    members <- Cons(w, @members);
+                                    if (w == u) done <- true
+                                },
+                            }
+                        };
+                        let isMulti = match @members { Cons(_, Cons(_, _)) -> true, _ -> false };
+                        forEach(@members, w -> {
+                            vecSet(cctx.coSccAnalyzed, w, gen);
+                            vecSet(cctx.coSccRank, w, rank);
+                            if (isMulti) vecSet(cctx.coSccCyclic, w, 2)
+                        })
+                    };
+                    if (vecLen(callNodes) > 0) {
+                        let p = vecGetOr(callNodes, vecLen(callNodes) - 1, -1);
+                        if (lowU < vecGetOr(cctx.coSccLow, p, 0)) {
+                            vecSet(cctx.coSccLow, p, lowU)
+                        }
+                    }
+                },
+                Nil -> { let _ = vecPop(callNodes); () },
+            }
+        }
+    }
+}
+
 def coReachesTargetFn(cctx: CombOptCtx, curFn: String, targetFn: String): Bool =
     curFn == targetFn || coCalleeReachesTargetFn(cctx, curFn, targetFn)
 
-// Require a nonempty path, even for start == target. Test the destination
-// before the mark so a back edge to the already scheduled root still counts.
+// Require a nonempty path, even for start == target. Use lazy Tarjan SCC +
+// reverse topological ranks to answer cycles and unreachable pairs in O(1).
 def coCalleeReachesTargetFn(cctx: CombOptCtx, startFn: String, targetFn: String): Bool = {
     let start = coFnId(cctx, startFn);
     let target = coFnId(cctx, targetFn);
-    if (@cctx.coEpoch == 9223372036854775807) {
-        let i = cell 0;
-        while (@i < vecLen(cctx.coSeen)) {
-            vecSet(cctx.coSeen, @i, 0);
-            i <- @i + 1
-        };
-        cctx.coEpoch <- 0
-    };
-    let epoch = @cctx.coEpoch + 1;
-    cctx.coEpoch <- epoch;
-    let work = cctx.coWork;
-    vecClear(work);
-    vecSet(cctx.coSeen, start, epoch);
-    vecPush(work, start);
-    let found = cell false;
-    while (!@found) {
-        match vecPop(work) {
-            None -> break,
-            Some(id) -> for next in coDirectEdges(cctx, id) {
-                if (next == target) { found <- true; break };
-                if (vecGetOr(cctx.coSeen, next, 0) != epoch) {
-                    vecSet(cctx.coSeen, next, epoch);
-                    vecPush(work, next)
+    coEnsureSccFrom(cctx, start);
+    let gen = @cctx.coSccGen;
+    if (start == target) {
+        vecGetOr(cctx.coSccCyclic, start, 2) == 2
+    } else if (vecGetOr(cctx.coSccAnalyzed, target, 0) != gen) {
+        false
+    } else {
+        let rStart = vecGetOr(cctx.coSccRank, start, 0);
+        let rTarget = vecGetOr(cctx.coSccRank, target, 0);
+        if (rStart < rTarget) false
+        else if (rStart == rTarget) true
+        else {
+            if (@cctx.coEpoch == 9223372036854775807) {
+                let i = cell 0;
+                while (@i < vecLen(cctx.coSeen)) {
+                    vecSet(cctx.coSeen, @i, 0);
+                    i <- @i + 1
+                };
+                cctx.coEpoch <- 0
+            };
+            let epoch = @cctx.coEpoch + 1;
+            cctx.coEpoch <- epoch;
+            let work = cctx.coWork;
+            vecClear(work);
+            vecSet(cctx.coSeen, start, epoch);
+            vecPush(work, start);
+            let found = cell false;
+            while (!@found) {
+                match vecPop(work) {
+                    None -> break,
+                    Some(id) -> for next in coDirectEdges(cctx, id) {
+                        if (next == target) { found <- true; break };
+                        if (vecGetOr(cctx.coSeen, next, 0) != epoch && vecGetOr(cctx.coSccRank, next, 0) >= rTarget) {
+                            vecSet(cctx.coSeen, next, epoch);
+                            vecPush(work, next)
+                        }
+                    },
                 }
-            },
+            };
+            @found
         }
-    };
-    @found
+    }
 }
 
 def coIsEligibleGeneralInlineFnWithMax(cctx: CombOptCtx, fd: FunDef, cExportSet: Map String Bool, maxCostNonCompact: Int): Bool =
@@ -685,7 +1006,7 @@ def coResolveTermKnownVal(tm: TaggedTerm, cenv: CoEnv): Option CoKnownVal = matc
         if (coAllTermsSimple(fs)) Some(CoValData(adt, tag, fs, ftys, targs)) else None,
     TmVar(v) -> {
         let rv = coResolveAlias(cenv, v);
-        assocLookup(cenv.ceKnownVals, rv)
+        mapGet(cenv.ceKnownVals, rv)
     },
     _ -> None,
 }
@@ -1027,6 +1348,142 @@ def coOptAggregateInto(
         }
     )
 
+def coAdjustVarCount(counts: Map String Int, nm: String, delta: Int): Void = {
+    let prev = match mapGet(counts, nm) { Some(n) -> n, None -> 0 };
+    let next = prev + delta;
+    if (next <= 0) {
+        let _ = mapRemove(counts, nm);
+        ()
+    } else {
+        mapInsert(counts, nm, next)
+    }
+}
+
+def coAddTermVarCounts(tm: TaggedTerm, counts: Map String Int, delta: Int): Void = match tm.tnode {
+    TmVar(v) -> coAdjustVarCount(counts, v, delta),
+    TmLit(_) -> (),
+    TmGlobalVar(_) -> (),
+    TmTuple(es) -> forEach(es, e -> coAddTermVarCounts(e, counts, delta)),
+    TmBlock(es) -> forEach(es, e -> coAddTermVarCounts(e, counts, delta)),
+    TmMakeCls(vd, cls, body) -> {
+        coAdjustVarCount(counts, vd.vname, delta);
+        forEach(cls.clsFvs, fv -> coAdjustVarCount(counts, fv, delta));
+        coAddTermVarCounts(body, counts, delta)
+    },
+    TmApplyCls(c, args) -> {
+        coAddTermVarCounts(c, counts, delta);
+        forEach(args, a -> coAddTermVarCounts(a, counts, delta))
+    },
+    TmApplyDir(_, args) -> forEach(args, a -> coAddTermVarCounts(a, counts, delta)),
+    TmBin(_, l, r) -> {
+        coAddTermVarCounts(l, counts, delta);
+        coAddTermVarCounts(r, counts, delta)
+    },
+    TmUn(_, e) -> coAddTermVarCounts(e, counts, delta),
+    TmGetTag(e) -> coAddTermVarCounts(e, counts, delta),
+    TmLet(vd, v, b) -> {
+        coAdjustVarCount(counts, vd.vname, delta);
+        coAddTermVarCounts(v, counts, delta);
+        coAddTermVarCounts(b, counts, delta)
+    },
+    TmIf(c, t, e) -> {
+        coAddTermVarCounts(c, counts, delta);
+        coAddTermVarCounts(t, counts, delta);
+        coAddTermVarCounts(e, counts, delta)
+    },
+    TmWhile(c, b) -> {
+        coAddTermVarCounts(c, counts, delta);
+        coAddTermVarCounts(b, counts, delta)
+    },
+    TmMatch(s, arms) -> {
+        coAddTermVarCounts(s, counts, delta);
+        forEach(arms, (a: CoreArm) -> {
+            forEach(patBoundNames(a.caPat, Nil), nm -> coAdjustVarCount(counts, nm, delta));
+            forEach(a.caGuard, g -> coAddTermVarCounts(g, counts, delta));
+            coAddTermVarCounts(a.caBody, counts, delta)
+        })
+    },
+    TmMakeData(_, _, fs, _, _) -> forEach(fs, f -> coAddTermVarCounts(f, counts, delta)),
+}
+
+def coReoptLiftedBinds(
+    cctx: CombOptCtx,
+    callerName: String,
+    binds: List (VarDecl, TaggedTerm),
+    core: TaggedTerm,
+    cenv: CoEnv,
+    cExportSet: Map String Bool,
+    depth: Int,
+    sp: Span,
+    sc: Scheme
+): TaggedTerm = {
+    let rem: Map String Int = mapNew();
+    coAddTermVarCounts(core, rem, 1);
+    forEach(binds, entry -> {
+        let (vd, rhs) = entry;
+        coAdjustVarCount(rem, vd.vname, 1);
+        coAddTermVarCounts(rhs, rem, 1)
+    });
+    let mark = coScopeMark(cenv);
+    let framesRev: Cell (List CoChainFrame) = cell Nil;
+    let restBinds = cell binds;
+    let tailRes: Cell (Option TaggedTerm) = cell None;
+    let looping = cell true;
+    while (@looping) {
+        match @restBinds {
+            Nil -> {
+                tailRes <- Some(coOptTerm(cctx, callerName, core, cenv, cExportSet, depth));
+                looping <- false
+            },
+            Cons((vd, rhs0), tail) -> {
+                restBinds <- tail;
+                coAdjustVarCount(rem, vd.vname, -1);
+                coAddTermVarCounts(rhs0, rem, -1);
+                let rhs1 = coOptTerm(cctx, callerName, rhs0, cenv, cExportSet, depth);
+                let curRhs = cell rhs1;
+                let draining = cell true;
+                while (@draining) {
+                    let cr = @curRhs;
+                    match cr.tnode {
+                        TmLet(innerVd, innerRhs, innerBody)
+                            if (innerVd.vname != vd.vname && !coEnvHasVar(cenv, innerVd.vname) && !mapContains(rem, innerVd.vname)) -> {
+                            coRecordLetBindingInEnv(cenv, innerVd, innerRhs);
+                            framesRev <- Cons(CfLet(innerVd, innerRhs, sp, sc), @framesRev);
+                            curRhs <- innerBody
+                        },
+                        TmMakeCls(clsVd, clsSpec, innerBody)
+                            if (clsVd.vname != vd.vname && !coEnvHasVar(cenv, clsVd.vname) && !mapContains(rem, clsVd.vname)) -> {
+                            coBindClsInEnv(cenv, clsVd, clsSpec);
+                            framesRev <- Cons(CfCls(clsVd, clsSpec, sp, sc), @framesRev);
+                            curRhs <- innerBody
+                        },
+                        _ -> draining <- false,
+                    }
+                };
+                let finalRhs = @curRhs;
+                let needFallback = match finalRhs.tnode {
+                    TmLet(_, _, _) -> true,
+                    TmMakeCls(_, _, _) -> true,
+                    TmMatch(_, _) -> true,
+                    TmBlock(_) -> true,
+                    _ -> false,
+                };
+                if (needFallback) {
+                    let body0 = coWrapLetBindings(tail, core, sp, sc);
+                    tailRes <- Some(coBindFlatLetChain(cctx, callerName, vd, finalRhs, body0, cenv, cExportSet, depth, sp, sc));
+                    looping <- false
+                } else {
+                    coRecordLetBindingInEnv(cenv, vd, finalRhs);
+                    framesRev <- Cons(CfLet(vd, finalRhs, sp, sc), @framesRev)
+                }
+            },
+        }
+    };
+    let finalTail = match @tailRes { Some(t) -> t, None -> core };
+    coScopeRestore(cenv, mark);
+    coUnwindChainFrames(@framesRev, finalTail)
+}
+
 def coAnfAggregate(
     cctx: CombOptCtx, callerName: String, tm: TaggedTerm, cenv: CoEnv,
     cExportSet: Map String Bool, depth: Int
@@ -1041,9 +1498,13 @@ def coAnfAggregate(
         match @letsRev {
             Nil -> core,
             binds -> {
-                let lifted = coWrapLetBindings(listRev(binds), core, tm.tspan, tm.tscm);
-                if (@needsReopt) coOptTerm(cctx, callerName, lifted, cenv, cExportSet, depth)
-                else lifted
+                let fwdBinds = listRev(binds);
+                if (@needsReopt) {
+                    match fwdBinds {
+                        Cons(_, Cons(_, _)) -> coReoptLiftedBinds(cctx, callerName, fwdBinds, core, cenv, cExportSet, depth, tm.tspan, tm.tscm),
+                        _ -> coOptTerm(cctx, callerName, coWrapLetBindings(fwdBinds, core, tm.tspan, tm.tscm), cenv, cExportSet, depth),
+                    }
+                } else coWrapLetBindings(fwdBinds, core, tm.tspan, tm.tscm)
             },
         }
     }
@@ -1181,8 +1642,13 @@ def coResolvesBranchKnownClosure(
             Some(_) -> true,
             None -> false,
         },
-        TmMakeCls(vd, cls, body) ->
-            coResolvesBranchKnownClosure(body, coBindClsInEnv(cenv, vd, cls), cctx, hops + 1),
+        TmMakeCls(vd, cls, body) -> {
+            let mark = coScopeMark(cenv);
+            coBindClsInEnv(cenv, vd, cls);
+            let res = coResolvesBranchKnownClosure(body, cenv, cctx, hops + 1);
+            coScopeRestore(cenv, mark);
+            res
+        },
         _ -> false,
     }
 
@@ -1740,7 +2206,7 @@ def coHasSmallKnownClosureArg(
         TyArr(_, _, _, _) -> match a.tnode {
             TmVar(v) -> {
                 let rv = coResolveAlias(cenv, v);
-                match assocLookup(cenv.ceScope.saKnownCls, rv) {
+                match mapGet(cenv.ceKnownCls, rv) {
                     Some(cls) ->
                         if (coParamCalledAsClosure(body, p.vname)) {
                             match mapGet(cctx.coFns, cls.clsEntry) {
@@ -1845,9 +2311,9 @@ def coTryPropagateClosureCaptures(
             else {
                 let anyKnown = any(cls.clsFvs, rawFv -> {
                     let rv = coResolveAlias(cenv, rawFv);
-                    match assocLookup(cenv.ceScope.saKnownCls, rv) {
+                    match mapGet(cenv.ceKnownCls, rv) {
                         Some(icls) if (!listContainsStr(icls.clsFvs, rv)) -> true,
-                        _ -> match assocLookup(cenv.ceKnownVals, rv) {
+                        _ -> match mapGet(cenv.ceKnownVals, rv) {
                             Some(CoValData(_, _, dFs, dFtys, dTargs))
                                 if (listLen(dFs) <= 4 && !coTypeListBlocksOpt(dFtys) && !coTypeListBlocksOpt(dTargs)) -> true,
                             _ -> false,
@@ -1861,14 +2327,14 @@ def coTryPropagateClosureCaptures(
 
                     let newFnFvsRev: Cell (List VarDecl) = cell Nil;
                     let newCallFvsRev: Cell (List String) = cell Nil;
-                    let seenCallerFvs: Cell (List String) = cell Nil;
+                    let seenCallerFvs: Map String Bool = mapNew();
                     let cloneEnvRev: Cell (List (String, String)) = cell Nil;
                     let reconClsRev: Cell (List (VarDecl, ClosureSpec)) = cell Nil;
                     let reconLetRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
 
                     let addCapturedCallerVar = (callerVar: String, varScm: Scheme) ->
-                        if (!listContainsStr(@seenCallerFvs, callerVar)) {
-                            seenCallerFvs <- Cons(callerVar, @seenCallerFvs);
+                        if (!mapContains(seenCallerFvs, callerVar)) {
+                            mapInsert(seenCallerFvs, callerVar, true);
                             newCallFvsRev <- Cons(callerVar, @newCallFvsRev);
                             newFnFvsRev <- Cons(VarDecl { vname: callerVar, vscm: varScm }, @newFnFvsRev)
                         };
@@ -1900,7 +2366,7 @@ def coTryPropagateClosureCaptures(
                         let rv = coResolveAlias(cenv, rawFv);
                         match tryPropagateKnownCls(rv, fvd.vname, fvd.vscm) {
                             Some(innerBoundNm) -> cloneEnvRev <- Cons((fvd.vname, innerBoundNm), @cloneEnvRev),
-                            None -> match assocLookup(cenv.ceKnownVals, rv) {
+                            None -> match mapGet(cenv.ceKnownVals, rv) {
                                 Some(CoValData(dAdt, dTag, dFs, dFtys, dTargs))
                                     if (listLen(dFs) <= 4 && !coTypeListBlocksOpt(dFtys) && !coTypeListBlocksOpt(dTargs)) -> {
                                     let innerDataNm = coFreshBinder(cctx, fvd.vname);
@@ -1960,12 +2426,23 @@ def coTryPropagateClosureCaptures(
                     // Prune any captured free variables that became dead after simplifying `optInnerBody`!
                     let liveFnFvsRev: Cell (List VarDecl) = cell Nil;
                     let liveCallFvsRev: Cell (List String) = cell Nil;
-                    forEachZip(newFnFvs0, newCallFvs0, (fvd: VarDecl, cfv: String) ->
-                        if (termMentionsFreeVar(optInnerBody, fvd.vname)) {
-                            liveFnFvsRev <- Cons(fvd, @liveFnFvsRev);
-                            liveCallFvsRev <- Cons(cfv, @liveCallFvsRev)
-                        }
-                    );
+                    if (coListLenAtMost(newFnFvs0, 4)) {
+                        forEachZip(newFnFvs0, newCallFvs0, (fvd: VarDecl, cfv: String) ->
+                            if (termMentionsFreeVar(optInnerBody, fvd.vname)) {
+                                liveFnFvsRev <- Cons(fvd, @liveFnFvsRev);
+                                liveCallFvsRev <- Cons(cfv, @liveCallFvsRev)
+                            }
+                        )
+                    } else {
+                        let bodyFvs: Map String Bool = mapNew();
+                        collectTermFreeVars(optInnerBody, bodyFvs);
+                        forEachZip(newFnFvs0, newCallFvs0, (fvd: VarDecl, cfv: String) ->
+                            if (mapContains(bodyFvs, fvd.vname)) {
+                                liveFnFvsRev <- Cons(fvd, @liveFnFvsRev);
+                                liveCallFvsRev <- Cons(cfv, @liveCallFvsRev)
+                            }
+                        )
+                    };
 
                     let finalFnFvs = listRev(@liveFnFvsRev);
                     let finalCallFvs = listRev(@liveCallFvsRev);
@@ -1986,54 +2463,53 @@ def coTryPropagateClosureCaptures(
 
 // ---- Main Recursive Term Optimizer (`coOptTerm`) ----
 
-def coInitialEnvForFn(params: List VarDecl, fvs: List VarDecl): CoEnv =
+def coInitialEnvForFn(params: List VarDecl, fvs: List VarDecl): CoEnv = {
+    let counts: Map String Int = mapNew();
+    forEach(params, (vd: VarDecl) -> {
+        let prev = match mapGet(counts, vd.vname) { Some(n) -> n, None -> 0 };
+        mapInsert(counts, vd.vname, prev + 1)
+    });
+    forEach(fvs, (vd: VarDecl) -> {
+        let prev = match mapGet(counts, vd.vname) { Some(n) -> n, None -> 0 };
+        mapInsert(counts, vd.vname, prev + 1)
+    });
     CoEnv {
-        ceScope: emptyScopeAliasEnv(),
-        ceVarTys: listMap(listAppend(params, fvs), (vd: VarDecl) -> (vd.vname, vd.vscm)),
-        ceKnownVals: Nil,
+        ceAliases: mapNew(),
+        ceAliasRev: mapNew(),
+        ceKnownCls: mapNew(),
+        ceClsFvRev: mapNew(),
+        ceKnownVals: mapNew(),
+        ceValRev: mapNew(),
+        ceVarCounts: counts,
+        ceUndo: vecNew(),
     }
+}
 
-def coRecordLetBindingInEnv(cenv: CoEnv, vd: VarDecl, rhs: TaggedTerm): CoEnv = {
-    let base = coBindVarInEnv(cenv, vd.vname, vd.vscm);
+def coRecordLetBindingInEnv(cenv: CoEnv, vd: VarDecl, rhs: TaggedTerm): Void = {
+    coBindVarInEnv(cenv, vd.vname, vd.vscm);
     match rhs.tnode {
         TmVar(src) -> {
-            let rsrc = coResolveAlias(base, src);
-            if (rsrc == vd.vname) base
-            else {
-                let nextKnownCls = match assocLookup(base.ceScope.saKnownCls, rsrc) {
-                    Some(cls) if (!listContainsStr(cls.clsFvs, vd.vname)) -> Cons((vd.vname, cls), base.ceScope.saKnownCls),
-                    _ -> base.ceScope.saKnownCls,
+            let rsrc = coResolveAlias(cenv, src);
+            if (rsrc != vd.vname) {
+                coSetAliasEntry(cenv, vd.vname, rsrc);
+                match mapGet(cenv.ceKnownCls, rsrc) {
+                    Some(cls) if (!listContainsStr(cls.clsFvs, vd.vname)) ->
+                        coSetKnownClsEntry(cenv, vd.vname, cls),
+                    _ -> (),
                 };
-                let nextKnownVals = match assocLookup(base.ceKnownVals, rsrc) {
-                    Some(kv) if (!coKnownValMentionsVar(kv, vd.vname)) -> Cons((vd.vname, kv), base.ceKnownVals),
-                    _ -> base.ceKnownVals,
-                };
-                CoEnv {
-                    ceScope: ScopeAliasEnv {
-                        saAliases: Cons((vd.vname, rsrc), base.ceScope.saAliases),
-                        saKnownCls: nextKnownCls,
-                    },
-                    ceVarTys: base.ceVarTys,
-                    ceKnownVals: nextKnownVals,
+                match mapGet(cenv.ceKnownVals, rsrc) {
+                    Some(kv) if (!coKnownValMentionsVar(kv, vd.vname)) ->
+                        coSetKnownValEntry(cenv, vd.vname, kv),
+                    _ -> (),
                 }
             }
         },
-        TmLit(l) -> CoEnv {
-            ceScope: base.ceScope,
-            ceVarTys: base.ceVarTys,
-            ceKnownVals: Cons((vd.vname, CoValLit(l)), base.ceKnownVals),
-        },
-        TmTuple(es) if (coAllTermsSimple(es) && !coTermListMentionsVar(es, vd.vname)) -> CoEnv {
-            ceScope: base.ceScope,
-            ceVarTys: base.ceVarTys,
-            ceKnownVals: Cons((vd.vname, CoValTuple(es)), base.ceKnownVals),
-        },
-        TmMakeData(adt, tag, fs, ftys, targs) if (coAllTermsSimple(fs) && !coTermListMentionsVar(fs, vd.vname)) -> CoEnv {
-            ceScope: base.ceScope,
-            ceVarTys: base.ceVarTys,
-            ceKnownVals: Cons((vd.vname, CoValData(adt, tag, fs, ftys, targs)), base.ceKnownVals),
-        },
-        _ -> base,
+        TmLit(l) -> coSetKnownValEntry(cenv, vd.vname, CoValLit(l)),
+        TmTuple(es) if (coAllTermsSimple(es) && !coTermListMentionsVar(es, vd.vname)) ->
+            coSetKnownValEntry(cenv, vd.vname, CoValTuple(es)),
+        TmMakeData(adt, tag, fs, ftys, targs) if (coAllTermsSimple(fs) && !coTermListMentionsVar(fs, vd.vname)) ->
+            coSetKnownValEntry(cenv, vd.vname, CoValData(adt, tag, fs, ftys, targs)),
+        _ -> (),
     }
 }
 
@@ -2045,18 +2521,41 @@ def coFinishMakeClsWithDeadElim(vd: VarDecl, cls: ClosureSpec, body: TaggedTerm,
     if (!termMentionsFreeVar(body, vd.vname)) body
     else TaggedTerm { tspan: sp, tscm: sc, tnode: TmMakeCls(vd, cls, body) }
 
-def coEvictPatVarsFromEnv(pat: Pattern, cenv: CoEnv): CoEnv = match pat {
-    PatWild -> cenv,
-    PatLit(_) -> cenv,
+def coEvictPatVarsFromEnv(pat: Pattern, cenv: CoEnv): Void = match pat {
+    PatWild -> (),
+    PatLit(_) -> (),
     PatVar(v, _) -> coBindVarInEnv(cenv, v, ScmSlot),
-    PatTuple(ps) -> foldl(ps, cenv, (e, p) -> coEvictPatVarsFromEnv(p, e)),
-    PatCtor(_, ps) -> foldl(ps, cenv, (e, p) -> coEvictPatVarsFromEnv(p, e)),
-    PatStruct(_, _) -> cenv,
+    PatTuple(ps) -> forEach(ps, p -> coEvictPatVarsFromEnv(p, cenv)),
+    PatCtor(_, ps) -> forEach(ps, p -> coEvictPatVarsFromEnv(p, cenv)),
+    PatStruct(_, _) -> (),
 }
 
-def coEnvHasVar(cenv: CoEnv, v: String): Bool = match assocLookup(cenv.ceVarTys, v) {
-    Some(_) -> true,
-    None -> false,
+def coEnvHasVar(cenv: CoEnv, v: String): Bool = mapContains(cenv.ceVarCounts, v)
+
+def coUnwindChainFrames(framesRev: List CoChainFrame, tail0: TaggedTerm): TaggedTerm = match framesRev {
+    Nil -> tail0,
+    Cons(CfLet(vd, rhs, sp, sc), Nil) -> coFinishLetWithDeadElim(vd, rhs, tail0, sp, sc),
+    Cons(CfCls(vd, cls, sp, sc), Nil) -> coFinishMakeClsWithDeadElim(vd, cls, tail0, sp, sc),
+    _ -> {
+        let live: Map String Bool = mapNew();
+        collectTermFreeVars(tail0, live);
+        let cur = cell tail0;
+        forEach(framesRev, fr -> match fr {
+            CfLet(vd, rhs, sp, sc) ->
+                if (!(isSyntacticallyPureValue(rhs) && !mapContains(live, vd.vname))) {
+                    let _ = mapRemove(live, vd.vname);
+                    collectTermFreeVars(rhs, live);
+                    cur <- TaggedTerm { tspan: sp, tscm: sc, tnode: TmLet(vd, rhs, @cur) }
+                },
+            CfCls(vd, cls, sp, sc) ->
+                if (mapContains(live, vd.vname)) {
+                    let _ = mapRemove(live, vd.vname);
+                    forEach(cls.clsFvs, fv -> mapInsert(live, fv, true));
+                    cur <- TaggedTerm { tspan: sp, tscm: sc, tnode: TmMakeCls(vd, cls, @cur) }
+                },
+        });
+        @cur
+    },
 }
 
 def coBindFlatLetChain(
@@ -2072,31 +2571,65 @@ def coBindFlatLetChain(
     sc: Scheme
 ): TaggedTerm = {
     let finish = () -> {
-        let cenvNext = coRecordLetBindingInEnv(cenv, vd, flatRhs);
-        let body1 = coOptTerm(cctx, callerName, body0, cenvNext, cExportSet, depth);
+        let mark = coScopeMark(cenv);
+        coRecordLetBindingInEnv(cenv, vd, flatRhs);
+        let body1 = coOptTerm(cctx, callerName, body0, cenv, cExportSet, depth);
+        coScopeRestore(cenv, mark);
         coFinishLetWithDeadElim(vd, flatRhs, body1, sp, sc)
     };
-    match flatRhs.tnode {
-        TmLet(innerVd, innerRhs, innerBody) if (innerVd.vname != vd.vname && !coEnvHasVar(cenv, innerVd.vname) && !termMentionsFreeVar(body0, innerVd.vname)) -> {
-            let cenv1 = coRecordLetBindingInEnv(cenv, innerVd, innerRhs);
-            let restOpt = coBindFlatLetChain(cctx, callerName, vd, innerBody, body0, cenv1, cExportSet, depth, sp, sc);
-            coFinishLetWithDeadElim(innerVd, innerRhs, restOpt, sp, sc)
+    let body0FvsOpt: Cell (Option (Map String Bool)) = cell None;
+    let body0CheckCnt = cell 0;
+    let body0Mentions = (nm: String) -> match @body0FvsOpt {
+        Some(fvs) -> mapContains(fvs, nm),
+        None -> {
+            let cnt = @body0CheckCnt;
+            if (cnt >= 1) {
+                let fvs: Map String Bool = mapNew();
+                collectTermFreeVars(body0, fvs);
+                body0FvsOpt <- Some(fvs);
+                mapContains(fvs, nm)
+            } else {
+                body0CheckCnt <- cnt + 1;
+                termMentionsFreeVar(body0, nm)
+            }
         },
-        TmMakeCls(clsVd, clsSpec, innerBody) if (clsVd.vname != vd.vname && !coEnvHasVar(cenv, clsVd.vname) && !termMentionsFreeVar(body0, clsVd.vname)) -> {
-            let cenv1 = coBindClsInEnv(cenv, clsVd, clsSpec);
-            let restOpt = coBindFlatLetChain(cctx, callerName, vd, innerBody, body0, cenv1, cExportSet, depth, sp, sc);
-            coFinishMakeClsWithDeadElim(clsVd, clsSpec, restOpt, sp, sc)
-        },
+    };
+    let mark = coScopeMark(cenv);
+    let framesRev: Cell (List CoChainFrame) = cell Nil;
+    let curRhs = cell flatRhs;
+    let draining = cell true;
+    while (@draining) {
+        let cr = @curRhs;
+        match cr.tnode {
+            TmLet(innerVd, innerRhs, innerBody)
+                if (innerVd.vname != vd.vname && !coEnvHasVar(cenv, innerVd.vname) && !body0Mentions(innerVd.vname)) -> {
+                coRecordLetBindingInEnv(cenv, innerVd, innerRhs);
+                framesRev <- Cons(CfLet(innerVd, innerRhs, sp, sc), @framesRev);
+                curRhs <- innerBody
+            },
+            TmMakeCls(clsVd, clsSpec, innerBody)
+                if (clsVd.vname != vd.vname && !coEnvHasVar(cenv, clsVd.vname) && !body0Mentions(clsVd.vname)) -> {
+                coBindClsInEnv(cenv, clsVd, clsSpec);
+                framesRev <- Cons(CfCls(clsVd, clsSpec, sp, sc), @framesRev);
+                curRhs <- innerBody
+            },
+            _ -> draining <- false,
+        }
+    };
+    let finalRhs = @curRhs;
+    let tailRes = match finalRhs.tnode {
         TmMatch(ms, Cons(arm, Nil)) if (
             (match arm.caGuard { None -> true, Some(_) -> false })
             && leafPatOk(arm.caPat)
             && termDirectlyProducesGenericOrTuple(arm.caBody)
-            && (match ms.tnode { TmVar(sv) -> !termMentionsFreeVar(body0, sv), _ -> true })
+            && (match ms.tnode { TmVar(sv) -> !body0Mentions(sv), _ -> true })
             && !patBindsName(arm.caPat, vd.vname)
-            && !any(patBoundNames(arm.caPat, Nil), b -> coEnvHasVar(cenv, b) || termMentionsFreeVar(body0, b))
+            && !any(patBoundNames(arm.caPat, Nil), b -> coEnvHasVar(cenv, b) || body0Mentions(b))
         ) -> {
-            let cenv1 = coEvictPatVarsFromEnv(arm.caPat, cenv);
-            let restOpt = coBindFlatLetChain(cctx, callerName, vd, arm.caBody, body0, cenv1, cExportSet, depth, sp, sc);
+            let m2 = coScopeMark(cenv);
+            coEvictPatVarsFromEnv(arm.caPat, cenv);
+            let restOpt = coBindFlatLetChain(cctx, callerName, vd, arm.caBody, body0, cenv, cExportSet, depth, sp, sc);
+            coScopeRestore(cenv, m2);
             TaggedTerm {
                 tspan: sp,
                 tscm: sc,
@@ -2114,12 +2647,26 @@ def coBindFlatLetChain(
                         let restOpt = coBindFlatLetChain(cctx, callerName, vd, lastItem, body0, cenv, cExportSet, depth, sp, sc);
                         TaggedTerm { tspan: sp, tscm: sc, tnode: TmBlock(listRev(Cons(restOpt, revPrefix))) }
                     },
-                    _ -> finish(),
+                    _ -> {
+                        let m2 = coScopeMark(cenv);
+                        coRecordLetBindingInEnv(cenv, vd, finalRhs);
+                        let body1 = coOptTerm(cctx, callerName, body0, cenv, cExportSet, depth);
+                        coScopeRestore(cenv, m2);
+                        coFinishLetWithDeadElim(vd, finalRhs, body1, sp, sc)
+                    },
                 },
                 _ -> finish(),
             },
-        _ -> finish(),
-    }
+        _ -> {
+            let m2 = coScopeMark(cenv);
+            coRecordLetBindingInEnv(cenv, vd, finalRhs);
+            let body1 = coOptTerm(cctx, callerName, body0, cenv, cExportSet, depth);
+            coScopeRestore(cenv, m2);
+            coFinishLetWithDeadElim(vd, finalRhs, body1, sp, sc)
+        },
+    };
+    coScopeRestore(cenv, mark);
+    coUnwindChainFrames(@framesRev, tailRes)
 }
 
 def coSplitBlockInitLast(es: List TaggedTerm): Option (List TaggedTerm, TaggedTerm) =
@@ -2159,10 +2706,20 @@ def coFindReducibleArmIdx(
 ): Option Int =
     if (depth >= 16) None
     else match br.tnode {
-        TmLet(svd, srhs, sbody) if (!coEnvHasVar(cenv, svd.vname) && !coArmListMentionsVar(arms, svd.vname)) ->
-            coFindReducibleArmIdx(cctx, sbody, arms, coRecordLetBindingInEnv(cenv, svd, srhs), depth + 1),
-        TmMakeCls(cvd, cspec, sbody) if (!coEnvHasVar(cenv, cvd.vname) && !coArmListMentionsVar(arms, cvd.vname)) ->
-            coFindReducibleArmIdx(cctx, sbody, arms, coBindClsInEnv(cenv, cvd, cspec), depth + 1),
+        TmLet(svd, srhs, sbody) if (!coEnvHasVar(cenv, svd.vname) && !coArmListMentionsVar(arms, svd.vname)) -> {
+            let mark = coScopeMark(cenv);
+            coRecordLetBindingInEnv(cenv, svd, srhs);
+            let res = coFindReducibleArmIdx(cctx, sbody, arms, cenv, depth + 1);
+            coScopeRestore(cenv, mark);
+            res
+        },
+        TmMakeCls(cvd, cspec, sbody) if (!coEnvHasVar(cenv, cvd.vname) && !coArmListMentionsVar(arms, cvd.vname)) -> {
+            let mark = coScopeMark(cenv);
+            coBindClsInEnv(cenv, cvd, cspec);
+            let res = coFindReducibleArmIdx(cctx, sbody, arms, cenv, depth + 1);
+            coScopeRestore(cenv, mark);
+            res
+        },
         TmBlock(es) -> match coSplitBlockInitLast(es) {
             Some((_, last)) -> coFindReducibleArmIdx(cctx, last, arms, cenv, depth + 1),
             None -> None,
@@ -2214,11 +2771,13 @@ def coOptMatchFallback(
     None -> {
         let prevScrut = @cctx.coInMatchScrut;
         let arms2 = listMap(arms0, (a: CoreArm) -> {
-            let armEnv = coEvictPatVarsFromEnv(a.caPat, cenv);
+            let mark = coScopeMark(cenv);
+            coEvictPatVarsFromEnv(a.caPat, cenv);
             let gOpt = coWithMatchScrut(cctx, false, () ->
-                mapOption(a.caGuard, g -> coOptTerm(cctx, callerName, g, armEnv, cExportSet, depth))
+                mapOption(a.caGuard, g -> coOptTerm(cctx, callerName, g, cenv, cExportSet, depth))
             );
-            let bOpt = coOptTerm(cctx, callerName, a.caBody, armEnv, cExportSet, depth);
+            let bOpt = coOptTerm(cctx, callerName, a.caBody, cenv, cExportSet, depth);
+            coScopeRestore(cenv, mark);
             CoreArm { caPat: a.caPat, caGuard: gOpt, caBody: bOpt }
         });
         cctx.coInMatchScrut <- prevScrut;
@@ -2238,13 +2797,17 @@ def coOptMatchWithFloatedScrut(
     sc: Scheme
 ): TaggedTerm = match scrut.tnode {
     TmLet(svd, srhs, sbody) if (!coEnvHasVar(cenv, svd.vname) && !coArmListMentionsVar(arms0, svd.vname)) -> {
-        let cenv1 = coRecordLetBindingInEnv(cenv, svd, srhs);
-        let inner = coOptMatchWithFloatedScrut(cctx, callerName, sbody, arms0, cenv1, cExportSet, depth, sp, sc);
+        let mark = coScopeMark(cenv);
+        coRecordLetBindingInEnv(cenv, svd, srhs);
+        let inner = coOptMatchWithFloatedScrut(cctx, callerName, sbody, arms0, cenv, cExportSet, depth, sp, sc);
+        coScopeRestore(cenv, mark);
         coFinishLetWithDeadElim(svd, srhs, inner, sp, sc)
     },
     TmMakeCls(cvd, cspec, sbody) if (!coEnvHasVar(cenv, cvd.vname) && !coArmListMentionsVar(arms0, cvd.vname)) -> {
-        let cenv1 = coBindClsInEnv(cenv, cvd, cspec);
-        let inner = coOptMatchWithFloatedScrut(cctx, callerName, sbody, arms0, cenv1, cExportSet, depth, sp, sc);
+        let mark = coScopeMark(cenv);
+        coBindClsInEnv(cenv, cvd, cspec);
+        let inner = coOptMatchWithFloatedScrut(cctx, callerName, sbody, arms0, cenv, cExportSet, depth, sp, sc);
+        coScopeRestore(cenv, mark);
         coFinishMakeClsWithDeadElim(cvd, cspec, inner, sp, sc)
     },
     TmMatch(ms, Cons(arm, Nil)) if (
@@ -2253,8 +2816,10 @@ def coOptMatchWithFloatedScrut(
         && (match ms.tnode { TmVar(sv) -> !coArmListMentionsVar(arms0, sv), _ -> true })
         && !any(patBoundNames(arm.caPat, Nil), b -> coEnvHasVar(cenv, b) || coArmListMentionsVar(arms0, b))
     ) -> {
-        let cenv1 = coEvictPatVarsFromEnv(arm.caPat, cenv);
-        let inner = coOptMatchWithFloatedScrut(cctx, callerName, arm.caBody, arms0, cenv1, cExportSet, depth, sp, sc);
+        let mark = coScopeMark(cenv);
+        coEvictPatVarsFromEnv(arm.caPat, cenv);
+        let inner = coOptMatchWithFloatedScrut(cctx, callerName, arm.caBody, arms0, cenv, cExportSet, depth, sp, sc);
+        coScopeRestore(cenv, mark);
         TaggedTerm {
             tspan: sp,
             tscm: sc,
@@ -2404,7 +2969,12 @@ def coMakeProdOps(
             // specialization caches, counters, and binder IDs atomically.
             forEach(@pf.pfUndoFns, ufn -> {
                 let _ = mapRemove(cctx.coFns, ufn);
-                forEach(symLookup(cctx.coNames, ufn), id -> { let _ = mapRemove(cctx.coEdges, id); () });
+                forEach(symLookup(cctx.coNames, ufn), id -> {
+                    let _ = mapRemove(cctx.coEdges, id);
+                    if (@cctx.coSccGen > 0 && vecGetOr(cctx.coSccAnalyzed, id, 0) == @cctx.coSccGen) {
+                        coResetSccCache(cctx)
+                    }
+                });
                 let _ = mapRemove(cctx.coShallowBodyCache, ufn);
                 let _ = mapRemove(cctx.coShallowParamCache, ufn);
                 ()
@@ -2428,6 +2998,72 @@ def coMakeProdOps(
             None
         }
     },
+}
+
+def coOptBindingChain(
+    cctx: CombOptCtx,
+    callerName: String,
+    tm: TaggedTerm,
+    cenv: CoEnv,
+    cExportSet: Map String Bool,
+    depth: Int
+): TaggedTerm = {
+    let mark = coScopeMark(cenv);
+    let framesRev: Cell (List CoChainFrame) = cell Nil;
+    let cur = cell tm;
+    let looping = cell true;
+    while (@looping) {
+        let ct = @cur;
+        match ct.tnode {
+            TmMakeCls(vd, cls0, body0) -> {
+                let cls1 = coTryPropagateClosureCaptures(cctx, vd, cls0, cenv, cExportSet, ct.tspan, depth);
+                coBindClsInEnv(cenv, vd, cls1);
+                framesRev <- Cons(CfCls(vd, cls1, ct.tspan, ct.tscm), @framesRev);
+                cur <- body0
+            },
+            TmLet(vd, rhs0, body0) -> {
+                let rhsForMatch =
+                    (match @cctx.coProdState {
+                        Some(pf) -> mapContains(pf.pfScrutVars, vd.vname),
+                        None -> false,
+                    })
+                    || match body0.tnode {
+                        TmMatch(s, _) -> match s.tnode { TmVar(vn) -> vn == vd.vname, _ -> false },
+                        _ -> false,
+                    };
+                let rhs1 = coWithMatchScrut(cctx, rhsForMatch, () -> coOptTerm(cctx, callerName, rhs0, cenv, cExportSet, depth));
+                match rhs1.tnode {
+                    TmLet(_, _, _) -> {
+                        cur <- coBindFlatLetChain(cctx, callerName, vd, rhs1, body0, cenv, cExportSet, depth, ct.tspan, ct.tscm);
+                        looping <- false
+                    },
+                    TmMakeCls(_, _, _) -> {
+                        cur <- coBindFlatLetChain(cctx, callerName, vd, rhs1, body0, cenv, cExportSet, depth, ct.tspan, ct.tscm);
+                        looping <- false
+                    },
+                    TmMatch(_, _) -> {
+                        cur <- coBindFlatLetChain(cctx, callerName, vd, rhs1, body0, cenv, cExportSet, depth, ct.tspan, ct.tscm);
+                        looping <- false
+                    },
+                    TmBlock(_) -> {
+                        cur <- coBindFlatLetChain(cctx, callerName, vd, rhs1, body0, cenv, cExportSet, depth, ct.tspan, ct.tscm);
+                        looping <- false
+                    },
+                    _ -> {
+                        coRecordLetBindingInEnv(cenv, vd, rhs1);
+                        framesRev <- Cons(CfLet(vd, rhs1, ct.tspan, ct.tscm), @framesRev);
+                        cur <- body0
+                    },
+                }
+            },
+            _ -> {
+                cur <- coOptTerm(cctx, callerName, ct, cenv, cExportSet, depth);
+                looping <- false
+            },
+        }
+    };
+    coScopeRestore(cenv, mark);
+    coUnwindChainFrames(@framesRev, @cur)
 }
 
 def coOptTerm(
@@ -2467,25 +3103,8 @@ def coOptTerm(
                 _ -> TaggedTerm { tspan: sp, tscm: sc, tnode: TmBlock(es1) },
             }
         },
-        TmLet(vd, rhs0, body0) -> {
-            let rhsForMatch =
-                (match @cctx.coProdState {
-                    Some(pf) -> mapContains(pf.pfScrutVars, vd.vname),
-                    None -> false,
-                })
-                || match body0.tnode {
-                    TmMatch(s, _) -> match s.tnode { TmVar(vn) -> vn == vd.vname, _ -> false },
-                    _ -> false,
-                };
-            let rhs1 = coWithMatchScrut(cctx, rhsForMatch, () -> coOptTerm(cctx, callerName, rhs0, cenv, cExportSet, depth));
-            coBindFlatLetChain(cctx, callerName, vd, rhs1, body0, cenv, cExportSet, depth, sp, sc)
-        },
-        TmMakeCls(vd, cls0, body0) -> {
-            let cls1 = coTryPropagateClosureCaptures(cctx, vd, cls0, cenv, cExportSet, sp, depth);
-            let cenvNext = coBindClsInEnv(cenv, vd, cls1);
-            let body1 = coOptTerm(cctx, callerName, body0, cenvNext, cExportSet, depth);
-            coFinishMakeClsWithDeadElim(vd, cls1, body1, sp, sc)
-        },
+        TmLet(_, _, _) -> coOptBindingChain(cctx, callerName, tm, cenv, cExportSet, depth),
+        TmMakeCls(_, _, _) -> coOptBindingChain(cctx, callerName, tm, cenv, cExportSet, depth),
         TmIf(cond0, then0, else0) -> {
             let cond1 = coWithMatchScrut(cctx, false, () -> coOptTerm(cctx, callerName, cond0, cenv, cExportSet, depth));
             if (isSyntacticallyPureValue(cond1)) {
@@ -2801,6 +3420,16 @@ pub def optimizeCoreCombinatorsWithLabels(
         coSeen: vecNew(),
         coEpoch: cell 0,
         coWork: vecNew(),
+        coSccGen: cell 1,
+        coSccMaxRank: cell 0,
+        coSccAnalyzed: vecNew(),
+        coSccRank: vecNew(),
+        coSccCyclic: vecNew(),
+        coSccVisit: vecNew(),
+        coSccDisc: vecNew(),
+        coSccLow: vecNew(),
+        coSccOnStack: vecNew(),
+        coSccEpoch: cell 0,
         coShallowBodyCache: mapNew(),
         coShallowParamCache: mapNew(),
         coNewNamesRev: cell Nil,
