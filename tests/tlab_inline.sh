@@ -841,7 +841,7 @@ if [ "$EFF_RC" -ne 42 ]; then
     exit 1
 fi
 
-echo "=== 9. Unified atomic TLAB (dynamic atomic, TLS cache, boundary sizes & suspending safety) ==="
+echo "=== 9. Segregated noscan slab TLAB + masked nursery TLAB + TLS cache & suspending safety ==="
 cat > "$TMP_DIR/atomic_tlab.sdr" << 'EOF'
 use std.conc.{fiberScope, scopeSpawn, fiberAwait, fiberYield}
 use std.str.intToStr
@@ -849,19 +849,33 @@ use sys.ffi.{allocBytes, setByte, byteAt, toInt}
 
 extern "gc_collect_major" def c_gc_collect_major(): Void
 
-// Non-suspending loop with multiple escaping dynamic atomic allocations:
-// MUST route through __sdr_tlab_alloc_atomic_dyn* without noinline and hoist %__tlab_tls/%__tlab_self to entry.
+data PairBox {
+    PBEmpty,
+    PBVal(Int, PairBox),
+}
+
+// Non-suspending loop with multiple escaping constant-size + dynamic atomic allocations:
+// MUST hoist %__tlab_tls/%__tlab_self once to entry and route constant-size allocs through *_thr.
 pub def dynAtomicLoop(n: Int, tag: String): Int = {
     let ring: MutArray String = arrayNew(8, "");
+    let pring: MutArray PairBox = arrayNew(8, PBEmpty);
     let i = cell 0;
     let acc = cell 0;
     while (@i < n) {
         let cur = @i;
         let s1 = strConcat(tag, intToStr(cur));
         let s2 = strSlice(s1, 0, if (strLen(s1) > 4) 4 else strLen(s1));
+        let p1 = PBVal(cur, PBEmpty);
+        let p2 = PBVal(cur + 1, p1);
         arraySet(ring, cur % 8, s1);
         arraySet(ring, (cur + 1) % 8, s2);
-        acc <- @acc + strLen(arrayGet(ring, cur % 8)) + strLen(arrayGet(ring, (cur + 1) % 8));
+        arraySet(pring, cur % 8, p1);
+        arraySet(pring, (cur + 1) % 8, p2);
+        let pv = match (arrayGet(pring, cur % 8), arrayGet(pring, (cur + 1) % 8)) {
+            (PBVal(a, _), PBVal(b, _)) -> a + b,
+            _ -> 0,
+        };
+        acc <- @acc + strLen(arrayGet(ring, cur % 8)) + strLen(arrayGet(ring, (cur + 1) % 8)) + (pv % 7);
         i <- cur + 1
     };
     @acc
@@ -950,13 +964,10 @@ import re, sys
 pre_ir = open(sys.argv[1], encoding="utf-8").read()
 opt_ir = open(sys.argv[2], encoding="utf-8").read()
 
-# All 6 unified TLAB helpers exist without function-level noinline at -O2,
-# and NONE may compute `getelementptr inbounds ... %cur` before the capacity branch (LLVM 20 poison soundness).
+# All 4 TLAB helpers exist without function-level noinline at -O2:
+# - masked nursery helpers MUST check capacity in integer space before `getelementptr inbounds ... %cur` (LLVM 20 poison soundness)
+# - atomic helpers MUST use the segregated noscan slab pop fast path (`llvm.cttz.i64`) falling back to `@gc_alloc_atomic_uninit_slab_v1`
 for fn in (
-    "__sdr_tlab_alloc_atomic",
-    "__sdr_tlab_alloc_atomic_thr",
-    "__sdr_tlab_alloc_atomic_dyn",
-    "__sdr_tlab_alloc_atomic_dyn_thr",
     "__sdr_tlab_alloc_masked",
     "__sdr_tlab_alloc_masked_thr",
 ):
@@ -977,22 +988,34 @@ for fn in (
         f"@{fn} missing inbounds %next update inside fast block:\n{fast_blk}"
     )
 
-# Non-suspending loop & recursive functions inline dynamic atomic TLAB and hoist TLS once to entry:
-for name in ("dynAtomicLoop", "dynAtomicRec"):
-    m = re.search(rf'^(define [^\n]*@"?__sdr_fn_{name}"?\([^\n]*\{{(?:.*?)^\}})', pre_ir, re.M | re.S)
-    assert m, f"missing {name} in pre-O2 IR"
-    body = m.group(1)
-    calls = re.findall(r'[^\n]*@__sdr_tlab_alloc_atomic_dyn(?:_thr)?\([^\n]*', body)
-    assert calls, f"expected dynamic atomic TLAB call in {name}:\n{body}"
-    assert all("noinline" not in c for c in calls), f"unexpected noinline on dynamic atomic TLAB in {name}:\n{calls}"
-    assert "%__tlab_tls = call ptr @llvm.threadlocal.address.p0(ptr @__sdr_tls_thread)" in body, f"expected hoisted %__tlab_tls in {name}"
-    assert body.count("%__tlab_tls =") == 1, f"expected exactly 1 hoisted %__tlab_tls in {name}"
+for fn in (
+    "__sdr_tlab_alloc_atomic",
+    "__sdr_tlab_alloc_atomic_thr",
+):
+    m = re.search(rf'^(define [^\n]*@{fn}\([^\n]*\n(?:.*?)^\}})', pre_ir, re.M | re.S)
+    assert m, f"missing TLAB helper @{fn}"
+    hdr_line = m.group(1).splitlines()[0]
+    assert "noinline" not in hdr_line, f"unexpected noinline on @{fn}: {hdr_line}"
+    assert "llvm.cttz.i64" in m.group(1) and "tail call ptr @gc_alloc_atomic_uninit_slab_v1(" in m.group(1), (
+        f"@{fn} missing segregated slab pop fast path or versioned slow path:\n{m.group(1)}"
+    )
 
-# Suspending dynamic atomic function keeps noinline on ALL TLAB calls
+assert "@__sdr_tlab_alloc_atomic_dyn" not in pre_ir, "unexpected removed _dyn helper in IR"
+
+# Non-suspending loop inlines TLAB and hoists TLS once to entry:
+m_loop = re.search(r'^(define [^\n]*@"?__sdr_fn_dynAtomicLoop"?\([^\n]*\{(?:.*?)^\})', pre_ir, re.M | re.S)
+assert m_loop, "missing dynAtomicLoop in pre-O2 IR"
+body = m_loop.group(1)
+calls = re.findall(r'[^\n]*@__sdr_tlab_alloc_(?:atomic|masked)(?:_thr)?\([^\n]*', body)
+assert calls, f"expected TLAB call in dynAtomicLoop:\n{body}"
+assert all("noinline" not in c for c in calls), f"unexpected noinline on TLAB call in dynAtomicLoop:\n{calls}"
+assert "%__tlab_tls = call ptr @llvm.threadlocal.address.p0(ptr @__sdr_tls_thread)" in body, "expected hoisted %__tlab_tls in dynAtomicLoop"
+assert body.count("%__tlab_tls =") == 1, "expected exactly 1 hoisted %__tlab_tls in dynAtomicLoop"
+
+# Suspending dynamic atomic function keeps noinline on ALL TLAB calls (if any) and leaks zero TLS post-O2
 m_susp = re.search(r'^(define [^\n]*@"?__sdr_fn_suspDynAtomic"?\([^\n]*\{(?:.*?)^\})', pre_ir, re.M | re.S)
 assert m_susp, "missing suspDynAtomic in pre-O2 IR"
 s_calls = re.findall(r'[^\n]*@__sdr_tlab_alloc_\w+\([^\n]*', m_susp.group(1))
-assert s_calls, f"expected TLAB calls in suspDynAtomic:\n{m_susp.group(1)}"
 assert all("noinline" in c for c in s_calls), f"suspDynAtomic MUST keep noinline on all TLAB calls:\n{s_calls}"
 
 # Post-O2 soundness: zero TLS leak in any suspending function + single entry TLS hoist in dynAtomicLoop
@@ -1046,7 +1069,7 @@ static void fp_cleanup(void *arg) {
 
 __attribute__((noinline)) static void fill_sparse_nursery(void) {
     for (int g = 0; g < 1100; ++g) {
-        uintptr_t *dead = (uintptr_t *)gc_alloc_atomic_uninit(224);
+        uintptr_t *dead = (uintptr_t *)gc_alloc_masked(224, 0);
         dead[0] = (uintptr_t)g;
     }
 }
@@ -1140,7 +1163,7 @@ int main(void) {
     pin_handles[3] = gc_handle_new(pin_holder4);
     for (int i = 0; i < 96; ++i) {
         fill_sparse_nursery();
-        uintptr_t *pin = (uintptr_t *)gc_alloc_atomic_uninit(24);
+        uintptr_t *pin = (uintptr_t *)gc_alloc_masked(24, 0);
         pin[0] = (uintptr_t)(0xcafe0000 + i);
         if (i < 64) pin_holder3[i] = pin;
         else pin_holder4[i - 64] = pin;
@@ -1243,12 +1266,10 @@ fi
 "$PYTHON" - "$TMP_DIR/atomic_tlab_r2.ll" "$TMP_DIR/tlab_helpers_pub.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
-# Expose the 4 atomic TLAB helpers for direct boundary testing
+# Expose the 2 masked nursery TLAB helpers for direct boundary testing
 for fn in (
-    "__sdr_tlab_alloc_atomic",
-    "__sdr_tlab_alloc_atomic_thr",
-    "__sdr_tlab_alloc_atomic_dyn",
-    "__sdr_tlab_alloc_atomic_dyn_thr",
+    "__sdr_tlab_alloc_masked",
+    "__sdr_tlab_alloc_masked_thr",
 ):
     ir = ir.replace(f"define internal noalias nonnull ptr @{fn}(", f"define noalias nonnull ptr @{fn}(")
     if re.search(r'^define .*@main\(', ir, re.M):
@@ -1261,10 +1282,8 @@ cat > "$TMP_DIR/tlab_end_probe.c" << 'EOF'
 #include <stdio.h>
 #include "gc.h"
 
-extern void *__sdr_tlab_alloc_atomic(int64_t totalBytes, int64_t hdrConst, int64_t byteSz);
-extern void *__sdr_tlab_alloc_atomic_thr(void *self, int64_t totalBytes, int64_t hdrConst, int64_t byteSz);
-extern void *__sdr_tlab_alloc_atomic_dyn(int64_t byteSz);
-extern void *__sdr_tlab_alloc_atomic_dyn_thr(void *self, int64_t byteSz);
+extern void *__sdr_tlab_alloc_masked(int64_t totalBytes, int64_t hdrConst, int64_t byteSz, int64_t ptrMask);
+extern void *__sdr_tlab_alloc_masked_thr(void *self, int64_t totalBytes, int64_t hdrConst, int64_t byteSz, int64_t ptrMask);
 extern _Thread_local void *__sdr_tls_thread;
 
 struct NurseryHead { uint8_t *cur; uint8_t *end; };
@@ -1274,19 +1293,16 @@ static void fill_to_exact_end_and_overflow(int mode) {
     struct ThreadHead *thr = (struct ThreadHead *)__sdr_tls_thread;
     assert(thr != NULL);
     /* Force a fresh nursery */
-    (void)gc_alloc_atomic_uninit(504);
+    (void)gc_alloc_masked_uninit(504, 0);
     struct NurseryHead *n = thr->nursery;
     assert(n != NULL);
-    /* Reset via fresh nursery by allocating until cur == end using the exact helper under test */
     uint8_t *start_n = (uint8_t *)thr->nursery;
     int count = 0;
     /* Advance to exact end (494 x 512B on a fresh 252KiB nursery) and force the 495th overflow call */
     while ((uint8_t *)thr->nursery == start_n && (uintptr_t)(thr->nursery->end - thr->nursery->cur) >= 512) {
         void *p = NULL;
-        if (mode == 0) p = __sdr_tlab_alloc_atomic(512, (63LL << 3) | 1LL, 504);
-        else if (mode == 1) p = __sdr_tlab_alloc_atomic_thr(thr, 512, (63LL << 3) | 1LL, 504);
-        else if (mode == 2) p = __sdr_tlab_alloc_atomic_dyn(504);
-        else p = __sdr_tlab_alloc_atomic_dyn_thr(thr, 504);
+        if (mode == 0) p = __sdr_tlab_alloc_masked(512, (63LL << 3) | 4LL, 504, 0);
+        else p = __sdr_tlab_alloc_masked_thr(thr, 512, (63LL << 3) | 4LL, 504, 0);
         assert(p != NULL);
         count++;
     }
@@ -1295,10 +1311,8 @@ static void fill_to_exact_end_and_overflow(int mode) {
     assert((uintptr_t)(thr->nursery->end - thr->nursery->cur) < 512);
     uint8_t *before = (uint8_t *)thr->nursery;
     void *overflow_p = NULL;
-    if (mode == 0) overflow_p = __sdr_tlab_alloc_atomic(512, (63LL << 3) | 1LL, 504);
-    else if (mode == 1) overflow_p = __sdr_tlab_alloc_atomic_thr(thr, 512, (63LL << 3) | 1LL, 504);
-    else if (mode == 2) overflow_p = __sdr_tlab_alloc_atomic_dyn(504);
-    else overflow_p = __sdr_tlab_alloc_atomic_dyn_thr(thr, 504);
+    if (mode == 0) overflow_p = __sdr_tlab_alloc_masked(512, (63LL << 3) | 4LL, 504, 0);
+    else overflow_p = __sdr_tlab_alloc_masked_thr(thr, 512, (63LL << 3) | 4LL, 504, 0);
     assert(overflow_p != NULL && (uint8_t *)thr->nursery != before);
 
     /* Remaining 8B request for minimum 16B object (8B header + 8B payload) must also roll cleanly */
@@ -1306,10 +1320,8 @@ static void fill_to_exact_end_and_overflow(int mode) {
     n->cur = n->end - 8;
     uint8_t *rem8_before = (uint8_t *)thr->nursery;
     void *rem8_p = NULL;
-    if (mode == 0) rem8_p = __sdr_tlab_alloc_atomic(16, (1LL << 3) | 1LL, 8);
-    else if (mode == 1) rem8_p = __sdr_tlab_alloc_atomic_thr(thr, 16, (1LL << 3) | 1LL, 8);
-    else if (mode == 2) rem8_p = __sdr_tlab_alloc_atomic_dyn(8);
-    else rem8_p = __sdr_tlab_alloc_atomic_dyn_thr(thr, 8);
+    if (mode == 0) rem8_p = __sdr_tlab_alloc_masked(16, (1LL << 3) | 4LL, 8, 0);
+    else rem8_p = __sdr_tlab_alloc_masked_thr(thr, 16, (1LL << 3) | 4LL, 8, 0);
     assert(rem8_p != NULL && (uint8_t *)thr->nursery != rem8_before);
 }
 
@@ -1317,8 +1329,8 @@ int main(void) {
     int anchor = 0;
     gc_init_with_stack(131072, &anchor);
     gc_enable_generational();
-    for (int m = 0; m < 4; ++m) fill_to_exact_end_and_overflow(m);
-    printf("OK: tlab_end_probe all 4 atomic helpers\n");
+    for (int m = 0; m < 2; ++m) fill_to_exact_end_and_overflow(m);
+    printf("OK: tlab_end_probe both masked nursery helpers\n");
     return 0;
 }
 EOF
