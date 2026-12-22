@@ -38443,5 +38443,9 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/builtins_registry_parity.sh
 PASS=$((PASS + 1))
 
+# 164. Physical-offset fieldHelper canonicalization & conservative dedup header attribute meet
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/field_helper_dedup_norm.sh
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

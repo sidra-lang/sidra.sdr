@@ -1125,21 +1125,32 @@ pub def getAdtStorageTypeAndSize(lc: CodegenLayoutCtx, adtReg: Map String AdtInf
     (st, sz)
 }
 
+def adtStorageWithPayloadOff(lc: CodegenLayoutCtx, adtReg: Map String AdtInfo, adtName: String, typeArgs: List Type, ptrSize: Int): (String, Int, Int) = {
+    let (st, sz, ma) = getAdtStorageLayout(lc, adtReg, adtName, typeArgs, ptrSize);
+    let payloadOff = if (sz <= 4) 0 else if (ma >= 8) 8 else 4;
+    (st, sz, payloadOff)
+}
+
 // The module fixes the ADT registry, pointer width and inline-cell plan.
 // Only a non-applied ADT has a single storage representation per name.
 // Freestanding validation can report errors, so never skip it on a hit.
-pub def emittedAdtStorage(mctx: ModEmitCtx, name: String, args: List Type): (String, Int) =
+pub def emittedAdtStorageWithOff(mctx: ModEmitCtx, name: String, args: List Type): (String, Int, Int) =
     match args {
         Nil if (!isFreestandingMode()) -> match mapGet(mctx.mcAdtStorage, name) {
             Some(storage) -> storage,
             None -> {
-                let storage = getAdtStorageTypeAndSize(mctx.mcLayout, mctx.mcAdtReg, name, Nil, mctx.mcPtrSize);
+                let storage = adtStorageWithPayloadOff(mctx.mcLayout, mctx.mcAdtReg, name, Nil, mctx.mcPtrSize);
                 mapInsert(mctx.mcAdtStorage, name, storage);
                 storage
             },
         },
-        _ -> getAdtStorageTypeAndSize(mctx.mcLayout, mctx.mcAdtReg, name, args, mctx.mcPtrSize),
+        _ -> adtStorageWithPayloadOff(mctx.mcLayout, mctx.mcAdtReg, name, args, mctx.mcPtrSize),
     }
+
+pub def emittedAdtStorage(mctx: ModEmitCtx, name: String, args: List Type): (String, Int) = {
+    let (st, sz, _) = emittedAdtStorageWithOff(mctx, name, args);
+    (st, sz)
+}
 
 pub def computeInlineAdtPayloadLayout(
     lc: CodegenLayoutCtx,
@@ -1503,7 +1514,7 @@ pub data ModEmitCtx {
     mcParamAttrs: Map String String,
     mcRetAttrs: Map String String,
     mcAppAttrs: Map String (Type, String),
-    mcAdtStorage: Map String (String, Int),
+    mcAdtStorage: Map String (String, Int, Int),
     mcMultiCgu: Bool,
     mcIsBootCgu: Bool,
     mcDefinedInCgu: Map String Bool,
@@ -2753,33 +2764,97 @@ def isRawPtrOrHandleType(ty: Type): Bool = match ty {
     _ -> false,
 }
 
+// Canonical LLVM parameter/return attribute lattice for Sidra functions.
+// Used directly for IR emission and conservative semilattice meet during dedup.
+pub data PtrAttrSet {
+    PtrAttrSet {
+        paNoUndef: Bool,
+        paNonNull: Bool,
+        paDerefKind: Int,   // 0 = none, 1 = dereferenceable_or_null, 2 = dereferenceable
+        paDerefSz: Int,     // valid when paDerefKind > 0
+        paAlign: Int,       // 0 = none, otherwise power-of-2 byte alignment
+        paMemMode: Int,     // 0 = none, 1 = readonly, 2 = readnone
+        paNoCapture: Bool,
+    },
+}
+
+pub def emptyPtrAttrSet(): PtrAttrSet = PtrAttrSet {
+    paNoUndef: false,
+    paNonNull: false,
+    paDerefKind: 0,
+    paDerefSz: 0,
+    paAlign: 0,
+    paMemMode: 0,
+    paNoCapture: false,
+}
+
+pub def meetPtrAttrSet(a: PtrAttrSet, b: PtrAttrSet): PtrAttrSet = {
+    let dk = if (a.paDerefKind == 0 || b.paDerefKind == 0) 0
+        else if (a.paDerefKind < b.paDerefKind) a.paDerefKind
+        else b.paDerefKind;
+    let ds = if (dk == 0) 0
+        else if (a.paDerefSz < b.paDerefSz) a.paDerefSz
+        else b.paDerefSz;
+    let al = if (a.paAlign == 0 || b.paAlign == 0) 0
+        else if (a.paAlign < b.paAlign) a.paAlign
+        else b.paAlign;
+    let mm = if (a.paMemMode < b.paMemMode) a.paMemMode else b.paMemMode;
+    PtrAttrSet {
+        paNoUndef: a.paNoUndef && b.paNoUndef,
+        paNonNull: a.paNonNull && b.paNonNull,
+        paDerefKind: dk,
+        paDerefSz: ds,
+        paAlign: al,
+        paMemMode: mm,
+        paNoCapture: a.paNoCapture && b.paNoCapture,
+    }
+}
+
+pub def meetPtrAttrSetList(lhs: List PtrAttrSet, rhs: List PtrAttrSet): List PtrAttrSet = match (lhs, rhs) {
+    (Cons(a, ra), Cons(b, rb)) -> Cons(meetPtrAttrSet(a, b), meetPtrAttrSetList(ra, rb)),
+    _ -> Nil,
+}
+
+pub def formatPtrAttrSet(llvmTy: String, pa: PtrAttrSet, param: Bool): String =
+    if (llvmTy == "void") "void"
+    else {
+        let attrsRev = cell Nil;
+        if (pa.paNoUndef) attrsRev <- Cons("noundef", @attrsRev);
+        if (pa.paNonNull) attrsRev <- Cons("nonnull", @attrsRev);
+        if (pa.paDerefKind == 2) attrsRev <- Cons("dereferenceable(" + intToStr(pa.paDerefSz) + ")", @attrsRev)
+        else if (pa.paDerefKind == 1) attrsRev <- Cons("dereferenceable_or_null(" + intToStr(pa.paDerefSz) + ")", @attrsRev);
+        if (pa.paAlign > 0) attrsRev <- Cons("align " + intToStr(pa.paAlign), @attrsRev);
+        if (pa.paMemMode == 2) attrsRev <- Cons("readnone", @attrsRev)
+        else if (pa.paMemMode == 1) attrsRev <- Cons("readonly", @attrsRev);
+        if (pa.paNoCapture) attrsRev <- Cons("nocapture", @attrsRev);
+        match listRev(@attrsRev) {
+            Nil -> llvmTy,
+            attrs -> if (param) llvmTy + " " + strJoin(attrs, " ") else strJoin(attrs, " ") + " " + llvmTy,
+        }
+    }
+
 // Only a completed root query is independent of the recursion path and
 // depth budget. Plain pointer names suffice for TyCon. Applied types
 // also require an exact structural check. Never memoize recursive visits.
-def renderTypeAttrs(mctx: ModEmitCtx, ty: Type, llvmTy: String, param: Bool): String = {
+def computeTypeAttrSet(mctx: ModEmitCtx, ty: Type, llvmTy: String, param: Bool): PtrAttrSet = {
     let lc = mctx.mcLayout;
-    let attrsRev = cell Nil;
-    if (isSidraNoUndefType(lc, ty)) attrsRev <- Cons("noundef", @attrsRev);
-    if (llvmTy == "ptr") {
-        match heapPtrDerefSpec(mctx, ty) {
-            Some((sz, isNonNull)) -> {
-                if (isNonNull) {
-                    attrsRev <- Cons("nonnull", @attrsRev);
-                    attrsRev <- Cons("dereferenceable(" + intToStr(sz) + ")", @attrsRev)
-                } else {
-                    attrsRev <- Cons("dereferenceable_or_null(" + intToStr(sz) + ")", @attrsRev)
-                };
-                attrsRev <- Cons("align 8", @attrsRev)
-            },
-            None -> (),
+    let nu = isSidraNoUndefType(lc, ty);
+    if (llvmTy != "ptr") {
+        PtrAttrSet { paNoUndef: nu, paNonNull: false, paDerefKind: 0, paDerefSz: 0, paAlign: 0, paMemMode: 0, paNoCapture: false }
+    } else {
+        let (nn, dk, ds, al) = match heapPtrDerefSpec(mctx, ty) {
+            Some((sz, isNonNull)) ->
+                if (isNonNull) (true, 2, sz, 8)
+                else (false, 1, sz, 8),
+            None -> (false, 0, 0, 0),
         };
-        if (param && isDeeplyImmutableType(lc, mctx.mcAdtReg, ty)) attrsRev <- Cons("readonly", @attrsRev)
-    };
-    match listRev(@attrsRev) {
-        Nil -> llvmTy,
-        attrs -> if (param) llvmTy + " " + strJoin(attrs, " ") else strJoin(attrs, " ") + " " + llvmTy,
+        let mm = if (param && isDeeplyImmutableType(lc, mctx.mcAdtReg, ty)) 1 else 0;
+        PtrAttrSet { paNoUndef: nu, paNonNull: nn, paDerefKind: dk, paDerefSz: ds, paAlign: al, paMemMode: mm, paNoCapture: false }
     }
 }
+
+def renderTypeAttrs(mctx: ModEmitCtx, ty: Type, llvmTy: String, param: Bool): String =
+    formatPtrAttrSet(llvmTy, computeTypeAttrSet(mctx, ty, llvmTy, param), param)
 
 def formattedType(mctx: ModEmitCtx, ty: Type, llvmTy: String, param: Bool): String =
     if (mctx.mcDebug) llvmTy
@@ -2811,6 +2886,51 @@ def formattedType(mctx: ModEmitCtx, ty: Type, llvmTy: String, param: Bool): Stri
         _ -> renderTypeAttrs(mctx, ty, llvmTy, param),
     }
 
+pub def sidraRetAttrSet(mctx: ModEmitCtx, retSidraTy: Type): PtrAttrSet =
+    if (mctx.mcDebug || isVoidSidraType(retSidraTy)) emptyPtrAttrSet()
+    else computeTypeAttrSet(mctx, retSidraTy, getFnRetLlvmType(mctx.mcLayout, retSidraTy), false)
+
+def isParamNoCapture(
+    mctx: ModEmitCtx, fnName: String, paramIdx: Int, pSidraTy: Type, pLlvmTy: String
+): Bool =
+    pLlvmTy == "ptr" && !mctx.mcDebug && !mctx.mcIsLayoutOnly
+        && !isRawPtrOrHandleType(pSidraTy) && lookupParamEscapeRank(mctx.mcParamEscapes, fnName, paramIdx) == 0
+
+pub def sidraParamAttrSet(
+    mctx: ModEmitCtx, fnName: String, paramIdx: Int, pSidraTy: Type, pLlvmTy: String
+): PtrAttrSet =
+    if (mctx.mcDebug) emptyPtrAttrSet()
+    else {
+        let base = computeTypeAttrSet(mctx, pSidraTy, pLlvmTy, true);
+        if (!isParamNoCapture(mctx, fnName, paramIdx, pSidraTy, pLlvmTy)) base
+        else PtrAttrSet {
+            paNoUndef: base.paNoUndef,
+            paNonNull: base.paNonNull,
+            paDerefKind: base.paDerefKind,
+            paDerefSz: base.paDerefSz,
+            paAlign: base.paAlign,
+            paMemMode: base.paMemMode,
+            paNoCapture: true,
+        }
+    }
+
+pub def sidraFvsAttrSet(mctx: ModEmitCtx, fd: FunDef, fnMemEff: Int, isExportedFn: Bool): PtrAttrSet =
+    if (mctx.mcDebug) {
+        let mm = if (!isExportedFn && match fd.fnFvs { Nil -> !mapContains(mctx.mcEscape.escRegionCallees, fd.fnName), _ -> false }) 2 else 0;
+        PtrAttrSet { paNoUndef: false, paNonNull: false, paDerefKind: 0, paDerefSz: 0, paAlign: 0, paMemMode: mm, paNoCapture: false }
+    } else if (isExportedFn) {
+        PtrAttrSet { paNoUndef: true, paNonNull: false, paDerefKind: 0, paDerefSz: 0, paAlign: 0, paMemMode: 0, paNoCapture: false }
+    } else match fd.fnFvs {
+        Nil ->
+            if (!mapContains(mctx.mcEscape.escRegionCallees, fd.fnName))
+                PtrAttrSet { paNoUndef: true, paNonNull: false, paDerefKind: 0, paDerefSz: 0, paAlign: 0, paMemMode: 2, paNoCapture: !mctx.mcIsLayoutOnly }
+            else PtrAttrSet { paNoUndef: true, paNonNull: false, paDerefKind: 0, paDerefSz: 0, paAlign: 0, paMemMode: 0, paNoCapture: false },
+        Cons(_, _) ->
+            if (fnMemEff < 2)
+                PtrAttrSet { paNoUndef: true, paNonNull: false, paDerefKind: 0, paDerefSz: 0, paAlign: 0, paMemMode: 1, paNoCapture: !mctx.mcIsLayoutOnly }
+            else PtrAttrSet { paNoUndef: true, paNonNull: false, paDerefKind: 0, paDerefSz: 0, paAlign: 0, paMemMode: 0, paNoCapture: false },
+    }
+
 pub def formatSidraRetPrefix(mctx: ModEmitCtx, retSidraTy: Type): String =
     if (isVoidSidraType(retSidraTy)) "void"
     else formattedType(mctx, retSidraTy, getFnRetLlvmType(mctx.mcLayout, retSidraTy), false)
@@ -2820,35 +2940,12 @@ pub def formatSidraParamTypeAndAttrs(
 ): String = {
     let base = formattedType(mctx, pSidraTy, pLlvmTy, true);
     // Escape rank belongs to the particular function and parameter.
-    if (pLlvmTy == "ptr" && !mctx.mcDebug && !mctx.mcIsLayoutOnly
-        && !isRawPtrOrHandleType(pSidraTy) && lookupParamEscapeRank(mctx.mcParamEscapes, fnName, paramIdx) == 0)
-        base + " nocapture"
+    if (isParamNoCapture(mctx, fnName, paramIdx, pSidraTy, pLlvmTy)) base + " nocapture"
     else base
 }
 
 pub def formatSidraFvsParam(mctx: ModEmitCtx, fd: FunDef, fnMemEff: Int, isExportedFn: Bool): String =
-    if (mctx.mcDebug) {
-        if (!isExportedFn && match fd.fnFvs { Nil -> !mapContains(mctx.mcEscape.escRegionCallees, fd.fnName), _ -> false }) {
-            "ptr readnone"
-        } else "ptr"
-    } else {
-        let attrsRev = cell ["noundef"];
-        if (!isExportedFn) {
-            match fd.fnFvs {
-                Nil ->
-                    if (!mapContains(mctx.mcEscape.escRegionCallees, fd.fnName)) {
-                        attrsRev <- Cons("readnone", @attrsRev);
-                        if (!mctx.mcIsLayoutOnly) attrsRev <- Cons("nocapture", @attrsRev)
-                    },
-                Cons(_, _) ->
-                    if (fnMemEff < 2) {
-                        attrsRev <- Cons("readonly", @attrsRev);
-                        if (!mctx.mcIsLayoutOnly) attrsRev <- Cons("nocapture", @attrsRev)
-                    },
-            }
-        };
-        "ptr " + strJoin(listRev(@attrsRev), " ")
-    }
+    formatPtrAttrSet("ptr", sidraFvsAttrSet(mctx, fd, fnMemEff, isExportedFn), true)
 
 pub def dbgAllocId(mctx: ModEmitCtx): Int = {
     let id = @mctx.mcDbgNextId;
@@ -3692,6 +3789,12 @@ pub def emitStructFieldPtr(fctx: FnEmitCtx, structTy: String, basePtr: String, f
         addressOperand(fctx, tyRef, basePtr, ",i32 0,i32 " + intToStr(fieldIdx), fieldIdx == 1)
     }
 
+// Emit a pointer to a tagged ADT's payload at its layout-computed byte offset
+// (returned by `emittedAdtStorageWithOff`, never inferred from LLVM type spelling).
+pub def emitAdtPayloadPtr(fctx: FnEmitCtx, adtStorageTy: String, adtPtr: String, payloadOff: Int): String =
+    if (payloadOff > 0) addressOperand(fctx, "i8", adtPtr, ",i64 " + intToStr(payloadOff), true)
+    else emitStructFieldPtr(fctx, adtStorageTy, adtPtr, 1)
+
 pub def emitLifetimeStart(fctx: FnEmitCtx, sizeBytes: Int, ptrReg: String): Void =
     if (sizeBytes > 0) {
         emitLine(fctx, "call void @llvm.lifetime.start.p0(i64 " + intToStr(sizeBytes) + ", ptr " + ptrReg + ")")
@@ -4109,15 +4212,51 @@ def gcHelper(mctx: ModEmitCtx, name: String, params: String, body: FnEmitCtx -> 
 // For tagless objects and callers already holding the payload, start there.
 // Fold the outer GEP into an accessor only when the payload has a single
 // use. Otherwise compute it once in the caller, as in direct emission.
-pub data PayloadBase { address: String, outer: String, fields: String }
+// Field byte offsets come directly from `core.layout` (single source of truth).
+pub data PayloadBase {
+    address: String,
+    outer: String,
+    outerOff: Int,
+    fields: String,
+    fieldOffs: Option (MutArray Int),
+    fieldAligns: Option (MutArray Int),
+}
 
-pub def payloadBase(mctx: ModEmitCtx, fctx: FnEmitCtx, ptr: String, outer: String, fields: String, singleUse: Bool): PayloadBase =
-    if (outer == "") PayloadBase { address: ptr, outer: "", fields: fields }
-    else if (singleUse && shareMemoryOps(mctx)) {
-        PayloadBase { address: ptr, outer: internLlvmStructTypeMin(fctx, outer, 8), fields: fields }
+def computePayloadFieldLayouts(
+    lc: CodegenLayoutCtx, fieldTys: List Type, ptrSize: Int
+): (MutArray Int, MutArray Int) = {
+    let n = listLen(fieldTys);
+    let offs: MutArray Int = arrayNew(n, 0);
+    let aligns: MutArray Int = arrayNew(n, 1);
+    let cur = cell 0;
+    let i = cell 0;
+    for ft in fieldTys {
+        let (sz, al) = typeSizeAndAlignFor(lc, ft, ptrSize);
+        let aligned = alignUp(@cur, al);
+        let idx = @i;
+        arraySet(offs, idx, aligned);
+        arraySet(aligns, idx, al);
+        cur <- aligned + sz;
+        i <- idx + 1
+    };
+    (offs, aligns)
+}
+
+pub def payloadBase(
+    mctx: ModEmitCtx, fctx: FnEmitCtx, ptr: String, outer: String, outerOff: Int, fields: String, fieldTys: List Type, singleUse: Bool
+): PayloadBase = {
+    let shared = shareMemoryOps(mctx);
+    let (addr, effOuter, effOuterOff) =
+        if (outer == "") (ptr, "", 0)
+        else if (singleUse && shared) (ptr, internLlvmStructTypeMin(fctx, outer, 8), outerOff)
+        else (emitAdtPayloadPtr(fctx, outer, ptr, outerOff), "", 0);
+    if (!shared || effOuterOff < 0) {
+        PayloadBase { address: addr, outer: effOuter, outerOff: effOuterOff, fields: fields, fieldOffs: None, fieldAligns: None }
     } else {
-        PayloadBase { address: emitStructFieldPtr(fctx, outer, ptr, 1), outer: "", fields: fields }
+        let (offs, aligns) = computePayloadFieldLayouts(mctx.mcLayout, fieldTys, mctx.mcPtrSize);
+        PayloadBase { address: addr, outer: effOuter, outerOff: effOuterOff, fields: fields, fieldOffs: Some(offs), fieldAligns: Some(aligns) }
     }
+}
 
 def payloadMemberPtr(fctx: FnEmitCtx, ptr: String, outer: String, fields: String, index: Int): String = {
     let base = if (outer == "") ptr else emitStructFieldPtr(fctx, outer, ptr, 1);
@@ -4126,26 +4265,28 @@ def payloadMemberPtr(fctx: FnEmitCtx, ptr: String, outer: String, fields: String
 
 // Only ordinary payload accesses participate. Inline cells, atomic updates,
 // tag loads with range metadata and address-taken slots keep their own paths.
-// The key includes both GEP source types (if used), the member, exact LLVM
-// value type and scan class. These are LLVM type spellings, never user names.
+// Canonicalize helpers by exact physical `(op, byteOffset, alignClass, invGroup, tbaaTag, valTy)`
+// so structurally distinct `%t*` wrappers with identical memory semantics share one `#0` helper,
+// enabling fixed-point deduplication of polymorphic functions (e.g. `std.list.lenLoop`).
 def fieldHelper(
     mctx: ModEmitCtx, fctx: FnEmitCtx, store: Bool, base: PayloadBase, index: Int, ty: String, scalar: Bool
 ): Option String =
     if (!shareMemoryOps(mctx) || (index == 0 && base.outer == "")) None
     else {
-        let fields = if (index == 0) "" else internLlvmStructTypeMin(fctx, base.fields, 8);
-        let key = (if (store) "store:" else "load:") + base.outer + ":" + fields + ":" + intToStr(index)
-            + (if (scalar) ":scalar:" else ":ptr:") + ty;
-        match mapGet(mctx.mcInlineHelpers, key) {
-            // Uniform spellings matter for exact function-body deduplication.
-            // Never base this decision on the order of callers.
-            Some(sym) -> Some(sym),
-            None -> {
-                let name = if (mctx.mcCompact) "" else ordinalName(".f", mapLen(mctx.mcSynthSet));
-                let params = if (store) "ptr %p," + ty + " %v" else "ptr %p";
-                Some(defineInlineHelper(mctx, key, name, if (store) "void" else ty, params, h -> {
-                    let ptr = payloadMemberPtr(h, "%p", base.outer, fields, index);
-                    let tag = tbaaAdtField(mctx, scalar);
+        let tag = tbaaAdtField(mctx, scalar);
+        let op = if (store) "store:" else "load:";
+        let invKey = if (scalar) "inv:" else "mut:";
+        let params = if (store) "ptr %p," + ty + " %v" else "ptr %p";
+        let name = if (mctx.mcCompact) "" else ordinalName(".f", mapLen(mctx.mcSynthSet));
+        let emitPhys = (totalOff: Int, fieldAlign: Int) -> {
+            let vecAlign = if (isLlvmVectorType(ty)) "v" + intToStr(mctx.mcPtrSize) else "abi";
+            let key = op + "off" + intToStr(totalOff) + ":" + vecAlign + ":a" + intToStr(fieldAlign)
+                + ":" + invKey + tag + ":" + ty;
+            match mapGet(mctx.mcInlineHelpers, key) {
+                Some(sym) -> Some(sym),
+                None -> Some(defineInlineHelper(mctx, key, name, if (store) "void" else ty, params, h -> {
+                    let ptr = if (totalOff == 0) "%p"
+                        else emitAssign(h, "getelementptr inbounds i8, ptr %p, i64 " + intToStr(totalOff));
                     if (store) {
                         emitStoreOperand(h, ty, "%v", ptr, scalar, tag);
                         emitTermLine(h, "ret void")
@@ -4153,7 +4294,28 @@ def fieldHelper(
                         let value = emitLoadOperand(h, ty, ptr, scalar, tag, "");
                         emitTermLine(h, "ret " + ty + " " + value)
                     }
-                }))
+                })),
+            }
+        };
+        match (base.fieldOffs, base.fieldAligns) {
+            (Some(offs), Some(aligns)) if (base.outerOff >= 0 && index >= 0 && index < arrayLen(offs)) ->
+                emitPhys(base.outerOff + arrayGet(offs, index), arrayGet(aligns, index)),
+            _ -> {
+                let fields = if (index == 0) "" else internLlvmStructTypeMin(fctx, base.fields, 8);
+                let key = op + base.outer + ":" + fields + ":" + intToStr(index) + ":" + invKey + tag + ":" + ty;
+                match mapGet(mctx.mcInlineHelpers, key) {
+                    Some(sym) -> Some(sym),
+                    None -> Some(defineInlineHelper(mctx, key, name, if (store) "void" else ty, params, h -> {
+                        let ptr = payloadMemberPtr(h, "%p", base.outer, fields, index);
+                        if (store) {
+                            emitStoreOperand(h, ty, "%v", ptr, scalar, tag);
+                            emitTermLine(h, "ret void")
+                        } else {
+                            let value = emitLoadOperand(h, ty, ptr, scalar, tag, "");
+                            emitTermLine(h, "ret " + ty + " " + value)
+                        }
+                    })),
+                }
             },
         }
     }
