@@ -21118,6 +21118,7 @@ cp src/host_ffi.sdr "$T80_UNIT/src/host_ffi.sdr"
 cp src/host_path.sdr "$T80_UNIT/src/host_path.sdr"
 cp src/diag.sdr "$T80_UNIT/src/diag.sdr"
 cp src/sym.sdr "$T80_UNIT/src/sym.sdr"
+cp src/builtins.sdr "$T80_UNIT/src/builtins.sdr"
 cp src/infer/unify.sdr "$T80_UNIT/src/infer/unify.sdr"
 cat > "$T80_UNIT/src/parser.sdr" << 'EOF'
 use ast.{Scheme, ScmMono, TyVoid}
@@ -24992,6 +24993,7 @@ cp src/ast/walk.sdr "$T89_SYM/src/ast/walk.sdr"
 cp src/host_ffi.sdr "$T89_SYM/src/host_ffi.sdr"
 cp src/host_path.sdr "$T89_SYM/src/host_path.sdr"
 cp src/diag.sdr "$T89_SYM/src/diag.sdr"
+cp src/builtins.sdr "$T89_SYM/src/builtins.sdr"
 cp src/infer/unify.sdr "$T89_SYM/src/infer/unify.sdr"
 cat > "$T89_SYM/src/parser.sdr" << 'EOF'
 use ast.{Scheme, ScmMono, TyVoid}
@@ -38489,6 +38491,10 @@ PASS=$((PASS + 1))
 
 # 162. Wave 1-B: Pass 6 parallel mode-ADT global resolution, fwdCap waves & JOBS=1/4 determinism
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/infer_par_perf.sh
+PASS=$((PASS + 1))
+
+# 163. Declarative builtin registry: eval fallback, query/suffix parity & fail-closed prelude ceiling
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/builtins_registry_parity.sh
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"

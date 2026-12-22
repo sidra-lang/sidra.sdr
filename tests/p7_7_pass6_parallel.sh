@@ -17,6 +17,7 @@ cp src/host_ffi.sdr "$FM_UNIT/src/host_ffi.sdr"
 cp src/host_path.sdr "$FM_UNIT/src/host_path.sdr"
 cp src/diag.sdr "$FM_UNIT/src/diag.sdr"
 cp src/sym.sdr "$FM_UNIT/src/sym.sdr"
+cp src/builtins.sdr "$FM_UNIT/src/builtins.sdr"
 cp src/infer/unify.sdr "$FM_UNIT/src/infer/unify.sdr"
 cat > "$FM_UNIT/src/parser.sdr" << 'EOF'
 use ast.{Scheme, ScmMono, TyVoid}
