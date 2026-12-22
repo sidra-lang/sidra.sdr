@@ -906,6 +906,75 @@ class Project(unittest.TestCase):
                 "error[type]: Ambiguous constraint 'Conv'",
             ),
             (
+                "def_prim_shadow_ambig_weak_tv",
+                [
+                    "let ticks = cell 0",
+                    "def strLen(): Void = { ticks <- 1; c <- Some(conv(1)); () }",
+                    '@ticks',
+                ],
+                "=> 0 : Int",
+                "error[type]: Ambiguous constraint 'Conv'",
+            ),
+            (
+                "nested_option_lambda_ambig",
+                [
+                    "let ticks = cell 0",
+                    "let f = { ticks <- 1; () -> { c <- Some(Some(conv(1))); () } }",
+                    "@ticks",
+                ],
+                "=> 0 : Int",
+                "error[type]: Ambiguous constraint 'Conv'",
+            ),
+            (
+                "nested_list_lambda_ambig",
+                [
+                    "let ticks = cell 0",
+                    "let f = { ticks <- 1; () -> { c <- Some([conv(1)]); () } }",
+                    "@ticks",
+                ],
+                "=> 0 : Int",
+                "error[type]: Ambiguous constraint 'Conv'",
+            ),
+            (
+                "nested_tuple_lambda_ambig",
+                [
+                    "let ticks = cell 0",
+                    "let f = { ticks <- 1; () -> { c <- Some((conv(1), 1)); () } }",
+                    "@ticks",
+                ],
+                "=> 0 : Int",
+                "error[type]: Ambiguous constraint 'Conv'",
+            ),
+            (
+                "nested_direct_ambig",
+                ["c <- Some(Some(conv(1)))"],
+                None,
+                "error[type]: Ambiguous constraint 'Conv'",
+            ),
+            (
+                "nested_type_cmd_ambig",
+                [":type (() -> { c <- Some(Some(conv(1))); () })"],
+                None,
+                "error[type]: Ambiguous constraint 'Conv'",
+            ),
+            (
+                "nested_def_ambig",
+                ["def f(): Void = { c <- Some(Some(conv(1))); () }"],
+                None,
+                "error[type]: Ambiguous constraint 'Conv'",
+            ),
+            (
+                "grouped_multi_def_ambig",
+                [
+                    "let ticks = cell 0",
+                    "def bad(): Void = { ticks <- 1; c <- Some(conv(1)); () } def tag(): Int = 11",
+                    "tag()",
+                    "@ticks",
+                ],
+                "=> 0 : Int",
+                "error[type]: Ambiguous constraint 'Conv'",
+            ),
+            (
                 "unsatisfied_weak_constraint",
                 ['c <- Some(conv("a"))'],
                 None,
@@ -920,28 +989,48 @@ class Project(unittest.TestCase):
                 self.assertNotIn("unknown function", e1, o1 + e1)
                 if expected_out is not None:
                     self.assertIn(expected_out, o1, o1 + e1)
+                if label == "grouped_multi_def_ambig":
+                    self.assertIn("undefined name `tag`", e1, o1 + e1)
 
-        # Unaffected valid weak-var, unique-instance, and polymorphic-def workflows.
+        # Unaffected valid weak-var, nested annotated/unique-instance, multi-cell
+        # weak-tv isolation, multi-def, and polymorphic-def workflows.
         ok_script = ambig_prefix + [
             "{ let s: String = conv(1); c <- Some(s) }",
             "@c",
+            "let cn = cell None",
+            "let fnAnn = () -> { let v: Bool = conv(1); cn <- Some(Some(v)); () }",
+            "fnAnn()",
+            "@cn",
             "concept Solo a b { def solo(x: a): b }",
             'instance Solo Int String { def solo(x: Int): String = "uniq" }',
             "let sc = cell None",
             "sc <- Some(solo(1))",
             "@sc",
+            "let other = cell None",
+            "let scn = cell None",
+            "let fnUniq = () -> { scn <- Some(Some(solo(1))); () }",
+            "fnUniq()",
+            "@scn",
+            "other <- Some(42)",
+            "@other",
             "def (Conv Int b) => polyConv(): b = conv(1)",
             "let ps: String = polyConv()",
             "let pb: Bool = polyConv()",
+            "def multiA(): Int = 5 def multiB(): Int = 6",
+            "(multiA(), multiB())",
         ]
         o_ok1, e_ok1 = run_repl(ok_script, self.app, jobs="1")
         o_ok4, e_ok4 = run_repl(ok_script, self.app, jobs="4")
         self.assertEqual((o_ok1, e_ok1), (o_ok4, e_ok4))
         self.assertEqual(e_ok1.strip(), "", o_ok1 + e_ok1)
         self.assertIn('=> Some("s")', o_ok1, o_ok1)
+        self.assertIn("=> Some(Some(true))", o_ok1, o_ok1)
         self.assertIn('=> Some("uniq")', o_ok1, o_ok1)
+        self.assertIn('=> Some(Some("uniq"))', o_ok1, o_ok1)
+        self.assertIn("=> Some(42) : std.option.Option Int", o_ok1, o_ok1)
         self.assertIn('let ps : String = "s"', o_ok1, o_ok1)
         self.assertIn("let pb : Bool = true", o_ok1, o_ok1)
+        self.assertIn("=> (5, 6) : (Int, Int)", o_ok1, o_ok1)
 
         # 2. P1-1: saved `def` and pure-def `:load` shadow prelude (`len`, `map`, `range`).
         sess_dir = self.root / "repl_saved_defs"
@@ -970,6 +1059,64 @@ class Project(unittest.TestCase):
         o_ll, e_ll = run_repl([f":load {len_load}", "len([1, 2])"], sess_dir, jobs="4")
         self.assertEqual(e_ll.strip(), "", o_ll + e_ll)
         self.assertIn("=> 81 : Int", o_ll)
+
+        # R2 P1-1: `:load` files defining primitive-shadowing defs (`strLen`) and
+        # callers work across `:load`, `:info`, and `:reload`; `:load` with nested
+        # ambiguous weak constraint is rejected atomically.
+        str_load = sess_dir / "stringSize.sdr"
+        str_load.write_text("def strLen(x: String): Int = 99\n")
+        o_sl, e_sl = run_repl([
+            f":load {str_load}",
+            'strLen("abc")',
+            ":info strLen",
+            ":reload",
+            'strLen("abc")',
+        ], sess_dir, jobs="4")
+        self.assertEqual(e_sl.strip(), "", o_sl + e_sl)
+        self.assertEqual(o_sl.count("=> 99 : Int"), 2, o_sl)
+        self.assertIn("def strLen : (String) -> Int", o_sl)
+
+        pair_load = sess_dir / "pairString.sdr"
+        pair_load.write_text('def strLen(x: String): Int = 99\ndef probe(): Int = strLen("abc")\n')
+        o_pl, e_pl = run_repl([f":load {pair_load}", "probe()"], sess_dir, jobs="4")
+        self.assertEqual(e_pl.strip(), "", o_pl + e_pl)
+        self.assertIn("=> 99 : Int", o_pl)
+
+        bad_nested = sess_dir / "badNested.sdr"
+        bad_nested.write_text("def f(): Void = { c <- Some(Some(conv(1))); () }\n")
+        o_bn, e_bn = run_repl(ambig_prefix + [f":load {bad_nested}", ":reload"], sess_dir, jobs="4")
+        self.assertNotIn("Loaded ", o_bn, o_bn + e_bn)
+        self.assertIn("error[type]: Ambiguous constraint 'Conv'", e_bn, o_bn + e_bn)
+        self.assertIn("no file loaded yet", e_bn, o_bn + e_bn)
+
+        # R2 P1-2: `def` followed by multi-import `use` (`std.str` and local module)
+        # keeps the user's `def` without leaking any synthetic placeholder.
+        o_um, e_um = run_repl([
+            'def intToStr(n: Int): String = "my"',
+            "use std.str.{intToStr, strTrim}",
+            '(intToStr(2), strTrim("  hi "))',
+        ], sess_dir, jobs="4")
+        self.assertEqual(e_um.strip(), "", o_um + e_um)
+        self.assertIn('=> ("my", "hi") : (String, String)', o_um)
+
+        (self.src / "mylib.sdr").write_text("pub def f(): Int = 1\npub def g(): Int = 2\n")
+        o_ug = subprocess.run(
+            [SIDRA, "repl"],
+            cwd=self.app,
+            env=dict(
+                os.environ,
+                SIDRA_HOME=str(self.root / "home"),
+                SIDRA_CACHE_DIR=str(self.root / "cache"),
+                SIDRA_JOBS="4",
+            ),
+            input="def f(): Int = 99\nuse mylib.{f, g}\n(f(), g())\n:q\n",
+            capture_output=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        self.assertEqual(o_ug.returncode, 0, o_ug.stdout + o_ug.stderr)
+        self.assertEqual(o_ug.stderr.strip(), "", o_ug.stdout + o_ug.stderr)
+        self.assertIn("=> (99, 2) : (Int, Int)", o_ug.stdout)
 
         # 3. P1-2: `:load` validates new file definitions without stale-AST override
         #    and commits atomically (rejected files keep prior state and lastFile).
