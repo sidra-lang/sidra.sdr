@@ -10816,6 +10816,52 @@ if command -v node >/dev/null 2>&1; then
     assert_eq "hof_adversarial_wasmgc_dev" "$EXPECTED_ADV50" "$(node "$TMP_DIR/t50_adv_wgc_dev.mjs")"
 fi
 
+# Large aggregate/list literals with inlineable constructor calls, side effects, and shadowed user `let`
+# (regression for O(N^3) re-entry into coOptTerm inside coAnfAggregate).
+python3 - <<PYEOF > "$TMP_DIR/t50_anf_agg_inline.sdr"
+print("""use std.str.intToStr
+use std.option.{Some, None}
+use std.list.listLen
+use std.control.foldl
+
+data ItemKind { KAlpha, KBeta, KGamma }
+data Item { Item { ik: ItemKind, iname: String, ival: Int } }
+
+def mkItem(k: ItemKind, nm: String, v: Int): Item = Item { ik: k, iname: nm, ival: v }
+
+def bigItems(): List Item = [""")
+kinds = ["KAlpha", "KBeta", "KGamma"]
+for i in range(150):
+    comma = "," if i < 149 else ""
+    print(f'    mkItem({kinds[i % 3]}, "i{i}", {i}){comma}')
+print("""]
+
+def mixedOrderTest(): String = {
+    let log = cell "";
+    let rec = (s: String, v: Int) -> { log <- @log + s; v };
+    let x = 100;
+    let xs = [
+        mkItem(KAlpha, "a", rec("1", x)),
+        mkItem(KBeta, "b", { let x = 7; rec("2", x) }),
+        mkItem(KGamma, "c", match Some(rec("3", 9)) { Some(n) -> n + x, None -> 0 }),
+        mkItem(KAlpha, "d", { let f = (k: Int) -> k + x; rec("4", f(5)) }),
+    ];
+    let sum = foldl(xs, 0, (acc, it) -> acc + it.ival);
+    @log + ":" + intToStr(sum)
+}
+
+def main(): Void = {
+    let items = bigItems();
+    let total = foldl(items, 0, (acc, it) -> acc + it.ival);
+    printLn(intToStr(listLen(items)) + ":" + intToStr(total) + "|" + mixedOrderTest())
+}
+""")
+PYEOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t50_anf_agg_rel$EXE_EXT" "$TMP_DIR/t50_anf_agg_inline.sdr"
+assert_eq "anf_agg_inline_release" "150:11175|1234:321" "$("$TMP_DIR/t50_anf_agg_rel$EXE_EXT")"
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t50_anf_agg_dev$EXE_EXT" "$TMP_DIR/t50_anf_agg_inline.sdr"
+assert_eq "anf_agg_inline_dev" "150:11175|1234:321" "$("$TMP_DIR/t50_anf_agg_dev$EXE_EXT")"
+
 # Trap order: non-inlined callee with side-effecting right arg must trap on left arg div-by-zero BEFORE right arg prints "B"
 cat > "$TMP_DIR/t50_trap_order.sdr" << 'EOF'
 use std.str.intToStr
