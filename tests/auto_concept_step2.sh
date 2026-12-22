@@ -22,8 +22,9 @@ if _lt_want_part 1; then
 # Single-argument auto obligations must keep the general formatter's grouping and chain order.
 cat > "$TMP_DIR/unary_chain.sdr" << 'EOF'
 use ast.{TyCon, TyComp, TyArr, TyVoid, TyTuple, tyEffEmpty}
-use infer.concepts.auto.{AcStr, AcObl, autoChainToStrings}
-use infer.concepts.residual.formatConceptObligation
+use infer.unify.{CceStr, CceUnary, CceObl}
+use infer.concepts.residual.conceptChainToNotes
+use std.list.listMap
 use std.str.strJoin
 
 def main(): Void = {
@@ -31,11 +32,11 @@ def main(): Void = {
     let b = TyComp(TyCon("List"), a);
     let f = TyArr(TyVoid, tyEffEmpty(), [a], b);
     let t = TyTuple([b, f]);
-    let chain = [AcStr("origin"), AcObl("Pod", a), AcObl("pkg.Pod", b), AcObl("Send", f), AcObl("Send", t)];
-    let expected = ["origin", formatConceptObligation("Pod", [a]),
-        formatConceptObligation("pkg.Pod", [b]), formatConceptObligation("Send", [f]),
-        formatConceptObligation("Send", [t])];
-    printLn(if (strJoin(autoChainToStrings(chain), "|") == strJoin(expected, "|")) "ok" else "changed")
+    let unary = [CceStr("origin"), CceUnary("Pod", a), CceUnary("pkg.Pod", b), CceUnary("Send", f), CceUnary("Send", t)];
+    let general = [CceStr("origin"), CceObl("Pod", [a]), CceObl("pkg.Pod", [b]), CceObl("Send", [f]), CceObl("Send", [t])];
+    let got = strJoin(listMap(conceptChainToNotes(unary), n -> n.dnMsg), "|");
+    let expected = strJoin(listMap(conceptChainToNotes(general), n -> n.dnMsg), "|");
+    printLn(if (got == expected) "ok" else "changed")
 }
 EOF
 "$SIDRA_BIN" build --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/unary_chain$EXE_EXT" "$TMP_DIR/unary_chain.sdr"
