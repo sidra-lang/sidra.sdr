@@ -239,7 +239,7 @@ assert "ptrtoint" not in fmt_ir, f"Unexpected ptrtoint in @__sdr_fmt_i64_tail\n{
 cf_ir = fn_body("hotConcatFmt")
 assert "@std.str.intToStr" not in cf_ir and "@std.str.i32ToStr" not in cf_ir and "@std.str.i64ToStr" not in cf_ir and "@std.str.boolToStr" not in cf_ir, f"hotConcatFmt still calls std.str formatters:\n{cf_ir}"
 assert "@__sdr_fmt_i64_tail" in cf_ir and "!range !" in cf_ir, f"hotConcatFmt should call @__sdr_fmt_i64_tail with !range:\n{cf_ir}"
-allocs = re.findall(r'@(?:gc_alloc_atomic_uninit|__sdr_tlab_alloc_atomic)\(', cf_ir)
+allocs = re.findall(r'@(?:gc_alloc_atomic_uninit|__sdr_tlab_alloc_atomic(?:_dyn)?(?:_thr)?)\(', cf_ir)
 assert len(allocs) == 1, f"Expected single string allocation in hotConcatFmt, got {len(allocs)}:\n{cf_ir}"
 
 sc_ir = fn_body("hotStrConcatFn")
@@ -270,7 +270,7 @@ ensure_calls = [m.start() for m in re.finditer(r'call\b[^\n]*ensureExtra"?\(', r
 push_calls = [m.start() for m in re.finditer(r'call\b[^\n]*bytesPushStr"?\(', res_ir)]
 assert len(ensure_calls) == 1 and len(push_calls) == 4, f"hotBytesPushReserve expected 1 pre-reserve ensureExtra + 4 pushes:\n{res_ir}"
 assert push_calls[0] < ensure_calls[0] < push_calls[1] < push_calls[2] < push_calls[3], f"ensureExtra must execute strictly before the 3 fused segment pushes:\n{res_ir}"
-assert "bytesToString" not in res_ir or len(re.findall(r'@gc_alloc_atomic_uninit\(', res_ir)) <= 2, f"Unexpected temporary concat allocations in hotBytesPushReserve:\n{res_ir}"
+assert "bytesToString" not in res_ir or len(re.findall(r'@(?:gc_alloc_atomic_uninit|__sdr_tlab_alloc_atomic(?:_dyn)?(?:_thr)?)\(', res_ir)) <= 2, f"Unexpected temporary concat allocations in hotBytesPushReserve:\n{res_ir}"
 
 exact_int_ir = fn_body("hotBytesPushExactIntReserve")
 assert "@__sdr_fmt_i64_tail" in exact_int_ir and "bytesPushInt" not in exact_int_ir, f"hotBytesPushExactIntReserve should format int via @__sdr_fmt_i64_tail:\n{exact_int_ir}"
@@ -283,7 +283,8 @@ single_int_ir = fn_body("hotBytesPushSingleIntExact")
 assert "@__sdr_fmt_i64_tail" in single_int_ir and "bytesPushInt" not in single_int_ir, f"hotBytesPushSingleIntExact must use @__sdr_fmt_i64_tail without bytesPushInt:\n{single_int_ir}"
 single_pushes = re.findall(r'call\b[^\n]*bytesPushStr"?\(', single_int_ir)
 assert len(single_pushes) == 1, f"hotBytesPushSingleIntExact should call bytesPushStr once:\n{single_int_ir}"
-assert "@__sdr_tlab" not in single_int_ir, f"Unexpected TLAB alloc in hotBytesPushSingleIntExact:\n{single_int_ir}"
+single_allocs = re.findall(r'@(?:gc_alloc_atomic_uninit|__sdr_tlab_alloc_atomic(?:_dyn)?(?:_thr)?)\(', single_int_ir)
+assert len(single_allocs) == 1, f"Expected single final concat alloc in hotBytesPushSingleIntExact, got {len(single_allocs)}:\n{single_int_ir}"
 
 scoped_ir = fn_body("hotScopedFmt")
 assert "@__sdr_fmt_i64_tail" in scoped_ir, f"hotScopedFmt should call @__sdr_fmt_i64_tail:\n{scoped_ir}"

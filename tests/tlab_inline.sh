@@ -841,4 +841,173 @@ if [ "$EFF_RC" -ne 42 ]; then
     exit 1
 fi
 
+echo "=== 9. Unified atomic TLAB (dynamic atomic, TLS cache, boundary sizes & suspending safety) ==="
+cat > "$TMP_DIR/atomic_tlab.sdr" << 'EOF'
+use std.conc.{fiberScope, scopeSpawn, fiberAwait, fiberYield}
+use std.str.intToStr
+use sys.ffi.{allocBytes, setByte, byteAt, toInt}
+
+extern "gc_collect_major" def c_gc_collect_major(): Void
+
+// Non-suspending loop with multiple escaping dynamic atomic allocations:
+// MUST route through __sdr_tlab_alloc_atomic_dyn* without noinline and hoist %__tlab_tls/%__tlab_self to entry.
+pub def dynAtomicLoop(n: Int, tag: String): Int = {
+    let ring: MutArray String = arrayNew(8, "");
+    let i = cell 0;
+    let acc = cell 0;
+    while (@i < n) {
+        let cur = @i;
+        let s1 = strConcat(tag, intToStr(cur));
+        let s2 = strSlice(s1, 0, if (strLen(s1) > 4) 4 else strLen(s1));
+        arraySet(ring, cur % 8, s1);
+        arraySet(ring, (cur + 1) % 8, s2);
+        acc <- @acc + strLen(arrayGet(ring, cur % 8)) + strLen(arrayGet(ring, (cur + 1) % 8));
+        i <- cur + 1
+    };
+    @acc
+}
+
+// Recursive non-suspending helper (exercises mcCyclicScc TLAB inline heuristic + TLS caching)
+pub def dynAtomicRec(d: Int, seed: Int): String =
+    if (d <= 0) strConcat("r", intToStr(seed % 97))
+    else {
+        let l = dynAtomicRec(d - 1, seed * 2 + 1);
+        let r = dynAtomicRec(d - 1, seed * 2 + 2);
+        let s = strConcat(l, r);
+        if (strLen(s) > 48) strSlice(s, 0, 48) else s
+    }
+
+// Boundary check: 0, 1, 8, 9, 504 (exact nursery limit), 505 (slow path), 1024 (slow path), -1 (legacy wrap)
+pub def checkBoundaries(): Int = {
+    let mkStr = (n: Int) -> {
+        let p = allocBytes(n);
+        let i = cell 0;
+        while (@i < n) {
+            setByte(p, @i, 65 + (@i % 26));
+            i <- @i + 1
+        };
+        p
+    };
+    let b0 = mkStr(0);
+    let b1 = mkStr(1);
+    let b8 = mkStr(8);
+    let b9 = mkStr(9);
+    let b504 = mkStr(504);
+    let b505 = mkStr(505);
+    let b1024 = mkStr(1024);
+    let bneg = allocBytes(-1);
+    c_gc_collect_major();
+    let ok =
+        byteAt(b1, 0) == 65
+        && byteAt(b8, 7) == 65 + 7
+        && byteAt(b9, 8) == 65 + 8
+        && byteAt(b504, 0) == 65
+        && byteAt(b504, 503) == 65 + (503 % 26)
+        && byteAt(b505, 0) == 65
+        && byteAt(b505, 504) == 65 + (504 % 26)
+        && byteAt(b1024, 1023) == 65 + (1023 % 26)
+        && toInt(b0) != 0 && toInt(bneg) != 0;
+    if (ok) 1 else 0
+}
+
+// Suspending function performing dynamic atomic allocations across fiberYield():
+// MUST keep `noinline` on all TLAB calls and leak zero TLS into post-O2 IR.
+pub def suspDynAtomic(n: Int, tag: String): String = {
+    let i = cell 0;
+    let curStr = cell tag;
+    while (@i < n) {
+        let k = @i;
+        let a = strConcat(@curStr, intToStr(k));
+        fiberYield();
+        let b = strSlice(a, 0, if (strLen(a) > 20) 20 else strLen(a));
+        curStr <- strConcat(b, "x");
+        i <- k + 1
+    };
+    @curStr
+}
+
+def main(): Void = {
+    let bOk = checkBoundaries();
+    let r = fiberScope(s -> {
+        let f1 = scopeSpawn(s, () -> dynAtomicLoop(200, "t-"));
+        let f2 = scopeSpawn(s, () -> strLen(dynAtomicRec(5, 3)));
+        let f3 = scopeSpawn(s, () -> strLen(suspDynAtomic(40, "s")));
+        let f4 = scopeSpawn(s, () -> dynAtomicLoop(150, "u-"));
+        fiberAwait(f1) + fiberAwait(f2) + fiberAwait(f3) + fiberAwait(f4)
+    });
+    if (bOk != 1) {
+        printLn("BOUNDARY_FAIL")
+    } else {
+        printLn("OK:" + intToStr(r))
+    }
+}
+EOF
+
+"$SIDRA_BIN" --no-project --no-cache -O2 -e "$TMP_DIR/atomic_tlab.sdr" -o "$TMP_DIR/atomic_tlab.ll"
+"$CC" -O2 -S -emit-llvm -Wno-override-module -x ir "$TMP_DIR/atomic_tlab.ll" -o "$TMP_DIR/atomic_tlab_opt.ll"
+"$PYTHON" - "$TMP_DIR/atomic_tlab.ll" "$TMP_DIR/atomic_tlab_opt.ll" << 'PYEOF'
+import re, sys
+pre_ir = open(sys.argv[1], encoding="utf-8").read()
+opt_ir = open(sys.argv[2], encoding="utf-8").read()
+
+# All 6 unified TLAB helpers exist without function-level noinline at -O2
+for fn in (
+    "__sdr_tlab_alloc_atomic",
+    "__sdr_tlab_alloc_atomic_thr",
+    "__sdr_tlab_alloc_atomic_dyn",
+    "__sdr_tlab_alloc_atomic_dyn_thr",
+    "__sdr_tlab_alloc_masked",
+    "__sdr_tlab_alloc_masked_thr",
+):
+    m = re.search(rf'^define [^\n]*@{fn}\([^\n]*', pre_ir, re.M)
+    assert m, f"missing TLAB helper @{fn}"
+    assert "noinline" not in m.group(0), f"unexpected noinline on @{fn}: {m.group(0)}"
+
+# Non-suspending loop & recursive functions inline dynamic atomic TLAB and hoist TLS once to entry:
+for name in ("dynAtomicLoop", "dynAtomicRec"):
+    m = re.search(rf'^(define [^\n]*@"?__sdr_fn_{name}"?\([^\n]*\{{(?:.*?)^\}})', pre_ir, re.M | re.S)
+    assert m, f"missing {name} in pre-O2 IR"
+    body = m.group(1)
+    calls = re.findall(r'[^\n]*@__sdr_tlab_alloc_atomic_dyn(?:_thr)?\([^\n]*', body)
+    assert calls, f"expected dynamic atomic TLAB call in {name}:\n{body}"
+    assert all("noinline" not in c for c in calls), f"unexpected noinline on dynamic atomic TLAB in {name}:\n{calls}"
+    assert "%__tlab_tls = call ptr @llvm.threadlocal.address.p0(ptr @__sdr_tls_thread)" in body, f"expected hoisted %__tlab_tls in {name}"
+    assert body.count("%__tlab_tls =") == 1, f"expected exactly 1 hoisted %__tlab_tls in {name}"
+
+# Suspending dynamic atomic function keeps noinline on ALL TLAB calls
+m_susp = re.search(r'^(define [^\n]*@"?__sdr_fn_suspDynAtomic"?\([^\n]*\{(?:.*?)^\})', pre_ir, re.M | re.S)
+assert m_susp, "missing suspDynAtomic in pre-O2 IR"
+s_calls = re.findall(r'[^\n]*@__sdr_tlab_alloc_\w+\([^\n]*', m_susp.group(1))
+assert s_calls, f"expected TLAB calls in suspDynAtomic:\n{m_susp.group(1)}"
+assert all("noinline" in c for c in s_calls), f"suspDynAtomic MUST keep noinline on all TLAB calls:\n{s_calls}"
+
+# Post-O2 soundness: zero TLS leak in any suspending function + single entry TLS hoist in dynAtomicLoop
+fns = re.findall(r'^(define [^\n]+\{(?:.*?)^\})', opt_ir, re.M | re.S)
+for fn in fns:
+    header = fn.splitlines()[0]
+    if "@sdr_fiber_yield(" in fn:
+        assert "@__sdr_tls_thread" not in fn and "@llvm.threadlocal.address" not in fn, (
+            f"TLS leaked into suspending function post-O2:\n{fn}"
+        )
+    if "@__sdr_fn_dynAtomicLoop(" in header:
+        blocks = re.split(r'\n(?=[A-Za-z0-9_.-]+:)', fn)
+        entry_blk = next((b for b in blocks if b.startswith("entry:")), "")
+        assert "@llvm.threadlocal.address.p0(ptr @__sdr_tls_thread)" in entry_blk, f"dynAtomicLoop did not hoist TLS to entry:\n{fn}"
+        non_entry = "\n".join(b for b in blocks[1:] if not b.startswith("entry:"))
+        assert "@llvm.threadlocal.address" not in non_entry, f"dynAtomicLoop has TLS call outside entry:\n{fn}"
+PYEOF
+
+"$SIDRA_BIN" --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" "$TMP_DIR/atomic_tlab.sdr" -o "$TMP_DIR/atomic_tlab$EXE_EXT"
+AT_OUT="$("$TMP_DIR/atomic_tlab$EXE_EXT")"
+case "$AT_OUT" in
+    OK:*) ;;
+    *) echo "FAIL [atomic_tlab_run]: unexpected output: $AT_OUT" >&2; exit 1 ;;
+esac
+# Cross-check under GC stress (every few allocs triggers GC)
+AT_STRESS="$(SIDRA_GC_STRESS=7 "$TMP_DIR/atomic_tlab$EXE_EXT")"
+if [ "$AT_STRESS" != "$AT_OUT" ]; then
+    echo "FAIL [atomic_tlab_gc_stress]: mismatch under SIDRA_GC_STRESS=7: $AT_STRESS vs $AT_OUT" >&2
+    exit 1
+fi
+
 echo "PASS [tlab_inline]: all per-function Fiber suspension & TLAB inlining tests passed"
