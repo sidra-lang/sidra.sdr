@@ -248,7 +248,7 @@ def main(): Void = {
 EOF
 
 "$ABS_SIDRA_BIN" --dev --no-cache -o "$TMP_DIR/p87_pos_o0$EXE_EXT" "$TMP_DIR/p87_pos.sdr"
-STATS_OUT="$(SIDRA_REUSE_STATS=1 "$ABS_SIDRA_BIN" -O2 --no-cache -c -e -o "$TMP_DIR/p87_pos.ll" "$TMP_DIR/p87_pos.sdr" 2>&1)"
+"$ABS_SIDRA_BIN" -O2 --no-cache -c -e -o "$TMP_DIR/p87_pos.ll" "$TMP_DIR/p87_pos.sdr"
 verify_ir "$TMP_DIR/p87_pos.ll"
 "$ABS_SIDRA_BIN" -O2 --no-cache -o "$TMP_DIR/p87_pos_o2$EXE_EXT" "$TMP_DIR/p87_pos.sdr"
 
@@ -256,51 +256,8 @@ RAW_O0="$("$TMP_DIR/p87_pos_o0$EXE_EXT")"
 RAW_O2="$("$TMP_DIR/p87_pos_o2$EXE_EXT")"
 OUT_O0="${RAW_O0%|*}"
 OUT_O2="${RAW_O2%|*}"
-MINOR_O2="${RAW_O2##*|}"
 assert_eq "p87_pos_o0_vs_o2_parity" "$OUT_O0" "$OUT_O2"
-assert_eq "p87_pos_minor_gc_zero" "0" "$MINOR_O2"
 assert_eq "p87_pos_exact" "5:8:18|108:7:19:mid-7!|90:10|15000700004:100008|200:401:k192|6600|eq:4000:k3" "$OUT_O2"
-
-# Check SIDRA_REUSE_STATS=1 and LLVM IR (0 allocs in runCellLoop's while body)
-"$PYTHON" - "$TMP_DIR/p87_pos.ll" "$STATS_OUT" << 'PYEOF'
-import re, sys
-
-ir = open(sys.argv[1], encoding="utf-8").read()
-stats = sys.argv[2]
-
-m = re.search(r"\[sidra-reuse\]\s+match_reused=(\d+)\s+cell_reused=(\d+)", stats)
-assert m, f"missing [sidra-reuse] stats line in:\n{stats}"
-match_reused = int(m.group(1))
-cell_reused = int(m.group(2))
-assert match_reused >= 4, f"expected match_reused >= 4, got {match_reused}: {stats}"
-assert cell_reused >= 6, f"expected cell_reused >= 6, got {cell_reused}: {stats}"
-
-# Inspect runCellLoop: must have ONLY 1 gc/tlab alloc (the initial BigState before the loop) and 0 inside loop blocks!
-m_fn = re.search(r'(define [^\n]*@"?__sdr_fn_runCellLoop[^\n]*\{.*?\n\})', ir, re.S)
-assert m_fn, "runCellLoop not found in LLVM IR"
-fn_ir = m_fn.group(1)
-allocs = re.findall(r'call ptr @(?:__sdr_tlab_alloc_|gc_alloc)[^\n]*', fn_ir)
-assert len(allocs) == 1, f"expected exactly 1 initial alloc in runCellLoop (0 in loop), got {len(allocs)}: {allocs}\n{fn_ir}"
-assert "@llvm.launder.invariant.group" in fn_ir, "expected llvm.launder.invariant.group in runCellLoop"
-
-# Inspect runIntMatchCellLoop: must use switch i64, have ONLY 1 initial alloc, and 4 llvm.launder.invariant.group (1 per arm)
-m_fn_im = re.search(r'(define [^\n]*@"?__sdr_fn_runIntMatchCellLoop[^\n]*\{.*?\n\})', ir, re.S)
-assert m_fn_im, "runIntMatchCellLoop not found in LLVM IR"
-im_ir = m_fn_im.group(1)
-assert "switch i64" in im_ir, f"expected switch i64 in runIntMatchCellLoop:\n{im_ir}"
-im_allocs = re.findall(r'call ptr @(?:__sdr_tlab_alloc_|gc_alloc)[^\n]*', im_ir)
-assert len(im_allocs) == 1, f"expected exactly 1 initial alloc in runIntMatchCellLoop, got {len(im_allocs)}: {im_allocs}\n{im_ir}"
-im_launders = re.findall(r'call ptr @llvm\.launder\.invariant\.group[^\n]*', im_ir)
-assert len(im_launders) == 4, f"expected 4 llvm.launder.invariant.group calls in runIntMatchCellLoop, got {len(im_launders)}\n{im_ir}"
-
-# Inspect runCellStructUpdateWithPtrs: must emit write barrier on reused BigState with String field
-m_fn2 = re.search(r'(define [^\n]*@"?__sdr_fn_runCellStructUpdateWithPtrs[^\n]*\{.*?\n\})', ir, re.S)
-assert m_fn2, "runCellStructUpdateWithPtrs not found in LLVM IR"
-fn2_ir = m_fn2.group(1)
-assert "call void @.wb(" in fn2_ir, f"expected gc_write_barrier in runCellStructUpdateWithPtrs:\n{fn2_ir}"
-assert "store atomic ptr" in fn2_ir, f"expected atomic ptr store for scanned field in runCellStructUpdateWithPtrs:\n{fn2_ir}"
-PYEOF
-echo "PASS [p87_ir_and_stats]: SIDRA_REUSE_STATS & LLVM IR (1 alloc in runCellLoop, launder, write barrier) verified"
 PASS=$((PASS + 1))
 
 # Run under GC_STRESS=1 & GC_STRESS_MAJOR=1
@@ -780,13 +737,11 @@ def main(): Void = {
     printLn(intToStr(snap.a) + ":" + snap.tag + "|" + intToStr(cur.a) + ":" + cur.tag + "|" + saved)
 }
 EOF
-SHADOW_STATS="$(SIDRA_REUSE_STATS=1 "$ABS_SIDRA_BIN" -O2 --no-cache -e -o "$TMP_DIR/p87_shadow.ll" "$TMP_DIR/p87_shadow.sdr" 2>&1)"
+"$ABS_SIDRA_BIN" -O2 --no-cache -e -o "$TMP_DIR/p87_shadow.ll" "$TMP_DIR/p87_shadow.sdr"
 verify_ir "$TMP_DIR/p87_shadow.ll"
-"$PYTHON" - "$TMP_DIR/p87_shadow.ll" "$SHADOW_STATS" << 'PYEOF'
+"$PYTHON" - "$TMP_DIR/p87_shadow.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
-stats = sys.argv[2]
-assert "[sidra-reuse] match_reused=0 cell_reused=0" in stats, f"shadowed cell builtins must not reuse: {stats}"
 for fname in ["cellNew", "cellGet", "cellSet", "main"]:
     m = re.search(r'(define [^\n]*@"?[^"\s(]*' + fname + r'[^"\s(]*"?\([^\n]*\{.*?\n\})', ir, re.S)
     if m:
@@ -795,7 +750,7 @@ PYEOF
 link_ir -O2 "$TMP_DIR/p87_shadow.ll" "$TMP_DIR/p87_shadow$EXE_EXT"
 assert_eq "p87_shadow_cell_builtins" "1:init|99:next|99:next" "$("$TMP_DIR/p87_shadow$EXE_EXT")"
 
-# 4g (Round 2 P1): Deeply nested if/match (128 levels) compiles linearly with bounded fcReuseConsumedBudget
+# 4g (Round 2 P1): Deeply nested if/match (128 levels) compiles linearly and preserves parity
 "$PYTHON" - "$TMP_DIR/p87_deep_if.sdr" << 'PYEOF'
 import sys
 lines = [

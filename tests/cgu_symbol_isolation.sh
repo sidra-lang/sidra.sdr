@@ -24,6 +24,7 @@ EOF
 cat > "$PROJ1/src/helper.sdr" << 'EOF'
 pub def bump(x: Int): Int = x * 2 + 1
 pub def tagStr(s: String): String = "[" + s + "]"
+pub def keepMod(n: Int): Int = if (n <= 0) 0 else 1 + keepMod(n - 1)
 EOF
 
 cat > "$PROJ1/src/main.sdr" << 'EOF'
@@ -32,7 +33,7 @@ use std.option.{Some, None}
 use std.result.{Ok, Err}
 use sys.env.{argCount, argAt, getEnv}
 use sys.fs.{writeFile, readFile}
-use helper.{bump, tagStr}
+use helper.{bump, tagStr, keepMod}
 
 // All of these names collide with POSIX / libc / Sidra runtime symbols if emitted bare!
 // Use non-trivial recursive or String-dereferencing bodies so neither -O0 nor -O2 can hide
@@ -86,7 +87,7 @@ def main(): Void = {
     let mc = memcmp(2, 2);
     let ga = gc_alloc(3);
     let sp = sdr_print_ln("ok");
-    let ab = abort(1);
+    let ab = abort(1) + keepMod(0);
 
     // Exercise real runtime I/O (writeFile/readFile -> open/read/write/close/free),
     // env lookup (getEnv -> getenv/strlen), GC heap allocation, and String == (memcmp).
@@ -180,6 +181,7 @@ assert_eq "cgu_sym_iso_inc_cold" "$EXPECTED_1" "$(SIDRA_SYM_ISO_PROBE=probe-valu
 cat > "$PROJ1/src/helper.sdr" << 'EOF'
 pub def bump(x: Int): Int = x * 2 + 101
 pub def tagStr(s: String): String = "[" + s + "]"
+pub def keepMod(n: Int): Int = if (n <= 0) 0 else 1 + keepMod(n - 1)
 EOF
 STATS_INC2="$(cd "$PROJ1" && SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$CACHE_DEV" "$ABS_SIDRA_BIN" build --dev --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/posix_inc_2$EXE_EXT" 2>&1)"
 "$PYTHON" - "$STATS_INC1" "$STATS_INC2" << 'PYEOF'
