@@ -2,28 +2,26 @@
 //
 // Pairs with `sdri_cache` so a 1-line body edit in ANY module during `sidra build --dev`
 // parses, qualifies, typechecks, and Core-lowers ONLY the edited module, merges with cached
-// untouched bucket `FunDef`s (for coalesced `$small_k` or buckets with auxiliary mono/instance
-// functions), and emits LLVM IR + `clang -O0` ONLY for the single affected CGU bucket,
-// reusing all remaining cached `.o` files (including across fresh git worktrees!).
+// untouched bucket `FunDef`s, and emits LLVM IR + `clang -O0` ONLY for the single affected
+// CGU bucket, reusing all remaining cached `.o` files (including across fresh git worktrees).
 
 use std.control.{forEach, all}
 use std.option.{Option, Some, None}
 use std.list.{listRev, listLen, listMap, listFilter, listAppend}
-use std.vec.{vecToList}
+use std.vec.vecToList
 use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapKeys, mapLen}
 use std.str.{intToStr, strStartsWith}
 use sys.fs.{readFile, fileExists}
-use cache_store.{shardedPath, shardedCguObjPath, lazyTouchCacheFile, isSafeCguObjBasename}
+use cache_store.{shardedCguObjPath, lazyTouchCacheFile, isSafeCguObjBasename}
 use ast.{
-    Span, Type, TyVoid, TyArr, Scheme, ScmMono, LitUnit,
+    Span, emptySpan, Type, TyVoid, TyArr, Scheme, ScmMono, LitUnit,
     VarDecl, ItForm, Def, sortUniqueStrings
 }
 use diag.{diagGetFile, diagRegisterFile, diagRegisterBuiltinStdlibFile, diagRegisteredFiles}
-use infer.{canonicalUnifyPath, cachedPkgPrefix}
-use loader.{PkgSpec, buildCanonSrcRootSet, exactCaseFileExistsUnderRootsCached}
+use infer.cachedPkgPrefix
+use loader.{PkgSpec, buildCanonSrcRootSet}
 use core.ir.{
-    CoreProgram, FunDef, GlobalValDef,
-    ExternDef, ClosureSpec, TaggedTerm,
+    CoreProgram, FunDef, GlobalValDef, ExternDef, ClosureSpec, TaggedTerm,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls,
     TmApplyDir, TmBin, TmUn, TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
     CoreArm, EscapeInfo
@@ -33,16 +31,14 @@ use codegen.shared.{cguHashStr, resolveFnOwnerName, cguUserModKey, estimateTermW
 use codegen.{collectCallbackFnsInTerm, collectCallbackFnsInProg}
 use sdri_cache.{
     SdriModEntry, SdriSnapshot, SdriInferHit,
-    computeOutBucketHashesForModEx, tryIncrementalSdriInfer, isEditableModOwner
+    mkFreshnessVerifier, scanSdriModFreshness,
+    computeOutBucketHashesForModEx, tryIncrementalSdriInfer
 }
-use fast_hash.{
-    fastHash128Hex, statCachedFileHash128,
-    normalizePathForCacheKey, normalizeLogicalPathForCacheKey, expandPathFromCacheKey
-}
+use fast_hash.fastHash128Hex
 use cache_bin.{
-    CacheWriter, CacheReader,
-    BinCodec, putBin, getBin, encodePoolFramed, decodePoolFramed,
-    writeHeaderFramed, readHeaderFieldsFramed, writeContentAddressed, readContentAddressed,
+    CacheWriter, CacheReader, BinCodec, putBin, getBin, sortedMapKeys,
+    ArtifactSpec, artifactPath, PathRelocator, mkPathRelocator, prLogical, prExpand,
+    writeHeaderFramed, readHeaderFieldsFramed, writePooledCaArtifact, readPooledCaArtifact,
     putTag, putBool, putI64, putSym, putList, putOpt, putScheme, putVarDecl,
     putLit, binOpCode, unOpCode, putPattern,
     chargeNode, enterDepth, leaveDepth, getByte, getI64, getBool, getSym,
@@ -98,228 +94,146 @@ pub data DevCguSnapshot {
 pub data DevFastPlan {
     DevFastZeroEdit(List String),
     DevFastDirtyBucket(
-        SdriSnapshot,
-        SdriInferHit,
-        DevCguSnapshot,
-        DevCguBucketEntry,
-        CoreProgram,
-        List String,
-        Map String Bool,
-        Option (List DevBucketCoreFn)
+        SdriSnapshot, SdriInferHit, DevCguSnapshot, DevCguBucketEntry,
+        CoreProgram, List String, Map String Bool, Option (List DevBucketCoreFn)
     ),
 }
 
 def dcModKeyFromUserMod(m: String): String =
-    if (m == "$entry") ""
-    else if (strStartsWith(m, "mod:")) strSlice(m, 4, strLen(m))
-    else m
+    if (m == "$entry") "" else if (strStartsWith(m, "mod:")) strSlice(m, 4, strLen(m)) else m
+
+def addModWeight(weights: Map String Int, key: String, fd: FunDef): Void =
+    mapInsert(weights, key, (mapGet(weights, key) ?? 0) + 4 + estimateTermWeight(fd.fnBody))
 
 // ============================================================================
 // Build `DevCguSnapshot` & Per-Bucket Core Files After a Full `--dev` Build
+// ============================================================================
 
 pub def buildDevCguSnapshot(
-    devKey: String,
-    prog: CoreProgram,
-    emittedBuckets: List (String, String)
+    devKey: String, prog: CoreProgram, emittedBuckets: List (String, String)
 ): Option (DevCguSnapshot, Map String (List DevBucketCoreFn)) =
     if (listLen(emittedBuckets) <= 1) None
     else {
         let userModWeights: Map String Int = mapNew();
         forEach(prog.coreFnNames, fnm -> if (fnm != "main") {
-            let fw = match mapGet(prog.coreFns, fnm) {
-                Some(fd) -> 4 + estimateTermWeight(fd.fnBody),
-                None -> 4,
-            };
-            forEach(cguUserModKey(fnm, prog.coreLiftedFns), m -> {
-                let prev = match mapGet(userModWeights, m) { Some(v) -> v, None -> 0 };
-                mapInsert(userModWeights, m, prev + fw)
-            })
+            let fw = match mapGet(prog.coreFns, fnm) { Some(fd) -> 4 + estimateTermWeight(fd.fnBody), None -> 4 };
+            forEach(cguUserModKey(fnm, prog.coreLiftedFns), m -> mapInsert(userModWeights, m, (mapGet(userModWeights, m) ?? 0) + fw))
         });
         let coalesceSmallMods = mapLen(userModWeights) > 12;
         let globalValSet: Map String Bool = mapNew();
         forEach(prog.coreGlobals, (g: GlobalValDef) -> mapInsert(globalValSet, g.gvName, true));
-        let monoClsOwners = prog.coreMonoClsOwner;
-
         let bucketModKeys: Map String (Cell (List String)) = mapNew();
         let bucketHasAux: Map String Bool = mapNew();
         let bucketCoreFnsRev: Map String (Cell (List DevBucketCoreFn)) = mapNew();
 
         forEach(prog.coreFnNames, fnm -> if (fnm != "main") {
-            match cguUserModKey(fnm, prog.coreLiftedFns) {
-                Some(m) -> {
-                    let b =
-                        if (coalesceSmallMods) {
-                            let mw = match mapGet(userModWeights, m) { Some(v) -> v, None -> 0 };
-                            if (mw < 8000) "$small_" + intToStr(cguHashStr(m) % 6)
-                            else m
-                        } else m;
-                    let modKey = dcModKeyFromUserMod(m);
-                    let owner = resolveFnOwnerName(fnm, prog.coreLiftedFns);
-                    let isAux =
-                        strStartsWith(fnm, "__inst_")
-                        || owner == "main"
-                        || mapContains(globalValSet, owner)
-                        || mapContains(prog.coreOrigFnNames, fnm)
-                        || mapContains(prog.coreOrigFnNames, owner)
-                        || mapContains(monoClsOwners, fnm);
-                    if (isAux) {
-                        mapInsert(bucketHasAux, b, true)
-                    } else {
-                        let c = match mapGet(bucketModKeys, b) {
-                            Some(x) -> x,
-                            None -> { let x = cell Nil; mapInsert(bucketModKeys, b, x); x },
-                        };
-                        c <- Cons(modKey, @c)
-                    };
-                    forEach(mapGet(prog.coreFns, fnm), (fd: FunDef) -> {
-                        let fc = match mapGet(bucketCoreFnsRev, b) {
-                            Some(x) -> x,
-                            None -> { let x = cell Nil; mapInsert(bucketCoreFnsRev, b, x); x },
-                        };
-                        fc <- Cons(DevBucketCoreFn {
-                            dbfDef: fd,
-                            dbfIsLifted: mapContains(prog.coreLiftedFns, fnm),
-                            dbfIsAux: isAux,
-                            dbfOwnerMod: if (isAux) "" else modKey,
-                        }, @fc)
-                    })
-                },
-                None -> (),
-            }
+            forEach(cguUserModKey(fnm, prog.coreLiftedFns), m -> {
+                let b =
+                    if (coalesceSmallMods && (mapGet(userModWeights, m) ?? 0) < 8000) "$small_" + intToStr(cguHashStr(m) % 6)
+                    else m;
+                let modKey = dcModKeyFromUserMod(m);
+                let owner = resolveFnOwnerName(fnm, prog.coreLiftedFns);
+                let isAux =
+                    strStartsWith(fnm, "__inst_") || owner == "main" || mapContains(globalValSet, owner)
+                    || mapContains(prog.coreOrigFnNames, fnm) || mapContains(prog.coreOrigFnNames, owner)
+                    || mapContains(prog.coreMonoClsOwner, fnm);
+                if (isAux) mapInsert(bucketHasAux, b, true)
+                else {
+                    let c = match mapGet(bucketModKeys, b) { Some(x) -> x, None -> { let x = cell Nil; mapInsert(bucketModKeys, b, x); x } };
+                    c <- Cons(modKey, @c)
+                };
+                forEach(mapGet(prog.coreFns, fnm), (fd: FunDef) -> {
+                    let fc = match mapGet(bucketCoreFnsRev, b) { Some(x) -> x, None -> { let x = cell Nil; mapInsert(bucketCoreFnsRev, b, x); x } };
+                    fc <- Cons(DevBucketCoreFn {
+                        dbfDef: fd, dbfIsLifted: mapContains(prog.coreLiftedFns, fnm),
+                        dbfIsAux: isAux, dbfOwnerMod: if (isAux) "" else modKey,
+                    }, @fc)
+                })
+            })
         });
 
         let coreMapToWrite: Map String (List DevBucketCoreFn) = mapNew();
         let buckets = listMap(emittedBuckets, ((bName, objBase)) -> {
-            let mks = match mapGet(bucketModKeys, bName) {
-                Some(c) -> sortUniqueStrings(@c),
-                None -> Nil,
-            };
+            let mks = match mapGet(bucketModKeys, bName) { Some(c) -> sortUniqueStrings(@c), None -> Nil };
             let isCoal = strStartsWith(bName, "$small_");
             let needsCore = bName != "__boot" && (isCoal || mapContains(bucketHasAux, bName) || listLen(mks) > 1);
-            if (needsCore) {
-                forEach(mapGet(bucketCoreFnsRev, bName), fc -> mapInsert(coreMapToWrite, bName, listRev(@fc)))
-            };
+            if (needsCore) forEach(mapGet(bucketCoreFnsRev, bName), fc -> mapInsert(coreMapToWrite, bName, listRev(@fc)));
             DevCguBucketEntry {
-                dbeName: bName,
-                dbeObjBase: objBase,
-                dbeIsBoot: bName == "__boot",
-                dbeModKeys: mks,
-                dbeCoalesced: isCoal,
-                dbeHasCachedCore: needsCore,
-                dbeCoreHash: "",
+                dbeName: bName, dbeObjBase: objBase, dbeIsBoot: bName == "__boot",
+                dbeModKeys: mks, dbeCoalesced: isCoal, dbeHasCachedCore: needsCore, dbeCoreHash: "",
             }
         });
 
         let sigsRev: Cell (List DevCoreFnSig) = cell Nil;
-        forEach(prog.coreFnNames, fnm -> forEach(mapGet(prog.coreFns, fnm), (fd: FunDef) -> {
-            let bPath = match diagGetFile(fd.fnSpan.fileId) {
-                Some(sf) if (sf.sfIsBuiltinStdlib) -> sf.sfPath,
-                _ -> "",
-            };
-            sigsRev <- Cons(DevCoreFnSig {
-                dfsName: fd.fnName,
-                dfsScm: fd.fnScm,
-                dfsParams: fd.fnParams,
-                dfsFvs: fd.fnFvs,
-                dfsIsLifted: mapContains(prog.coreLiftedFns, fd.fnName),
-                dfsBuiltinPath: bPath,
-            }, @sigsRev)
-        }));
+        let fnNameSet: Map String Bool = mapNew();
+        forEach(prog.coreFnNames, fnm -> {
+            mapInsert(fnNameSet, fnm, true);
+            forEach(mapGet(prog.coreFns, fnm), (fd: FunDef) -> {
+                let bPath = match diagGetFile(fd.fnSpan.fileId) { Some(sf) if (sf.sfIsBuiltinStdlib) -> sf.sfPath, _ -> "" };
+                sigsRev <- Cons(DevCoreFnSig {
+                    dfsName: fd.fnName, dfsScm: fd.fnScm, dfsParams: fd.fnParams, dfsFvs: fd.fnFvs,
+                    dfsIsLifted: mapContains(prog.coreLiftedFns, fd.fnName), dfsBuiltinPath: bPath,
+                }, @sigsRev)
+            })
+        });
 
-        let globs = listMap(prog.coreGlobals, (g: GlobalValDef) -> (g.gvName, g.gvTy));
         let extsRev: Cell (List (String, String, Type, Bool, Bool, Bool)) = cell Nil;
         forEach(prog.coreExternNames, enm -> forEach(mapGet(prog.coreExterns, enm), (ex: ExternDef) ->
             extsRev <- Cons((ex.extName, ex.extLink, ex.extTy, ex.extNoAlloc, ex.extIsFnPtr, ex.extIsStdlib), @extsRev)
         ));
-        let fnNameSet: Map String Bool = mapNew();
-        forEach(prog.coreFnNames, fnm -> mapInsert(fnNameSet, fnm, true));
-        let extraLiftedRev: Cell (List String) = cell Nil;
-        forEach(vecToList(mapKeys(prog.coreLiftedFns)), lk ->
-            if (!mapContains(fnNameSet, lk)) extraLiftedRev <- Cons(lk, @extraLiftedRev)
-        );
+        let extraLifted = sortUniqueStrings(listFilter(vecToList(mapKeys(prog.coreLiftedFns)), lk -> !mapContains(fnNameSet, lk)));
         let esc = prog.coreEscape;
-        let snap = DevCguSnapshot {
-            dcsKey: devKey,
-            dcsBuckets: buckets,
-            dcsCoalesceSmallMods: coalesceSmallMods,
+        Some((DevCguSnapshot {
+            dcsKey: devKey, dcsBuckets: buckets, dcsCoalesceSmallMods: coalesceSmallMods,
             dcsFnSigs: listRev(@sigsRev),
-            dcsGlobals: globs,
-            dcsExterns: listRev(@extsRev),
-            dcsCExports: prog.coreCExports,
-            dcsCtors: prog.coreCtors,
-            dcsRecAdts: sortUniqueStrings(vecToList(mapKeys(esc.escRecAdts))),
-            dcsInlineCycleAdts: sortUniqueStrings(vecToList(mapKeys(esc.escInlineCycleAdts))),
-            dcsExtraLifted: sortUniqueStrings(@extraLiftedRev),
-            dcsCallbackFns: collectCallbackFnsInProg(prog),
+            dcsGlobals: listMap(prog.coreGlobals, (g: GlobalValDef) -> (g.gvName, g.gvTy)),
+            dcsExterns: listRev(@extsRev), dcsCExports: prog.coreCExports, dcsCtors: prog.coreCtors,
+            dcsRecAdts: sortedMapKeys(esc.escRecAdts), dcsInlineCycleAdts: sortedMapKeys(esc.escInlineCycleAdts),
+            dcsExtraLifted: extraLifted, dcsCallbackFns: collectCallbackFnsInProg(prog),
             dcsPrunedGlobDeps: prog.corePrunedGlobDeps,
+        }, coreMapToWrite))
+    }
+
+// ============================================================================
+// Compact String-Pooled Binary Codec (`#sdrcgu-v10`, `#sdrcore-bkt-v3`, `#devman-v1`)
+// ============================================================================
+
+def dwPutSpan(w: CacheWriter, sp: Span, reloc: PathRelocator): Void = {
+    let key =
+        if (sp.fileId <= 0) ""
+        else match diagGetFile(sp.fileId) {
+            Some(sf) if (sf.sfIsBuiltinStdlib) -> "B:" + sf.sfPath,
+            Some(sf) -> "F:" + prLogical(reloc, sf.sfPath),
+            None -> "",
         };
-        Some((snap, coreMapToWrite))
-    }
+    putSym(w, key);
+    putI64(w, if (strLen(key) == 0) 0 else sp.start);
+    putI64(w, if (strLen(key) == 0) 0 else sp.end)
+}
 
-// ============================================================================
-// Compact String-Pooled Binary Codec (`#sdrcgu-v4` & `#sdrcore-bkt-v1`)
-// ============================================================================
-
-def dwPutSpan(w: CacheWriter, sp: Span, cPkgPfx: String): Void =
-    if (sp.fileId <= 0) {
-        putSym(w, "");
-        putI64(w, 0);
-        putI64(w, 0)
-    } else match diagGetFile(sp.fileId) {
-        Some(sf) if (sf.sfIsBuiltinStdlib) -> {
-            putSym(w, "B:" + sf.sfPath);
-            putI64(w, sp.start);
-            putI64(w, sp.end)
-        },
-        Some(sf) -> {
-            putSym(w, "F:" + normalizeLogicalPathForCacheKey(sf.sfPath, cPkgPfx));
-            putI64(w, sp.start);
-            putI64(w, sp.end)
-        },
-        None -> {
-            putSym(w, "");
-            putI64(w, 0);
-            putI64(w, 0)
-        },
-    }
-
-def drGetSpan(r: CacheReader, pathToFid: Map String Int, cPkgPfx: String): Span = {
-    let key = getSym(r);
-    let st = getI64(r);
-    let en = getI64(r);
-    if (strLen(key) == 0) Span { fileId: 0, start: 0, end: 0 }
+def drGetSpan(r: CacheReader, pathToFid: Map String Int, reloc: PathRelocator): Span = {
+    let key = getSym(r); let st = getI64(r); let en = getI64(r);
+    if (strLen(key) == 0) emptySpan()
     else match mapGet(pathToFid, key) {
         Some(fid) -> Span { fileId: fid, start: st, end: en },
         None ->
             if (strStartsWith(key, "B:")) {
-                let bp = strSlice(key, 2, strLen(key));
-                let fid = diagRegisterBuiltinStdlibFile(bp, "");
+                let fid = diagRegisterBuiltinStdlibFile(strSlice(key, 2, strLen(key)), "");
                 mapInsert(pathToFid, key, fid);
                 Span { fileId: fid, start: st, end: en }
             } else if (strStartsWith(key, "F:")) {
-                let rel = strSlice(key, 2, strLen(key));
-                let rp = expandPathFromCacheKey(rel, cPkgPfx);
+                let rp = prExpand(reloc, strSlice(key, 2, strLen(key)));
                 match readFile(rp) {
-                    Ok(src) -> {
-                        let fid = diagRegisterFile(rp, src);
-                        mapInsert(pathToFid, key, fid);
-                        Span { fileId: fid, start: st, end: en }
-                    },
-                    Err(_) -> {
-                        r.crOk <- false;
-                        Span { fileId: 0, start: 0, end: 0 }
-                    },
+                    Ok(src) -> { let fid = diagRegisterFile(rp, src); mapInsert(pathToFid, key, fid); Span { fileId: fid, start: st, end: en } },
+                    Err(_) -> { r.crOk <- false; emptySpan() },
                 }
-            } else {
-                r.crOk <- false;
-                Span { fileId: 0, start: 0, end: 0 }
-            },
+            } else { r.crOk <- false; emptySpan() },
     }
 }
 
-def dwPutTerm(w: CacheWriter, tm: TaggedTerm, withSpans: Bool, cPkgPfx: String): Void = {
-    let go = t -> dwPutTerm(w, t, withSpans, cPkgPfx);
-    if (withSpans) dwPutSpan(w, tm.tspan, cPkgPfx);
+def dwPutTerm(w: CacheWriter, tm: TaggedTerm, withSpans: Bool, reloc: PathRelocator): Void = {
+    let go = t -> dwPutTerm(w, t, withSpans, reloc);
+    if (withSpans) dwPutSpan(w, tm.tspan, reloc);
     putScheme(w, tm.tscm);
     match tm.tnode {
         TmLit(l) -> { putTag(w, 0); putLit(w, l) },
@@ -327,13 +241,7 @@ def dwPutTerm(w: CacheWriter, tm: TaggedTerm, withSpans: Bool, cPkgPfx: String):
         TmGlobalVar(nm) -> { putTag(w, 2); putSym(w, nm) },
         TmTuple(ts) -> { putTag(w, 3); putList(w, ts, go) },
         TmBlock(ts) -> { putTag(w, 4); putList(w, ts, go) },
-        TmMakeCls(vd, cs, bd) -> {
-            putTag(w, 5);
-            putVarDecl(w, vd);
-            putSym(w, cs.clsEntry);
-            putBin(w, cs.clsFvs);
-            go(bd)
-        },
+        TmMakeCls(vd, cs, bd) -> { putTag(w, 5); putVarDecl(w, vd); putSym(w, cs.clsEntry); putBin(w, cs.clsFvs); go(bd) },
         TmApplyCls(c, args) -> { putTag(w, 6); go(c); putList(w, args, go) },
         TmApplyDir(vd, args) -> { putTag(w, 7); putVarDecl(w, vd); putList(w, args, go) },
         TmBin(op, l, r) -> { putTag(w, 8); putTag(w, binOpCode(op)); go(l); go(r) },
@@ -342,41 +250,20 @@ def dwPutTerm(w: CacheWriter, tm: TaggedTerm, withSpans: Bool, cPkgPfx: String):
         TmIf(c, t, e) -> { putTag(w, 11); go(c); go(t); go(e) },
         TmWhile(c, b) -> { putTag(w, 12); go(c); go(b) },
         TmMatch(s, arms) -> {
-            putTag(w, 13);
-            go(s);
-            putList(w, arms, (a: CoreArm) -> {
-                putPattern(w, a.caPat, false);
-                putOpt(w, a.caGuard, go);
-                go(a.caBody)
-            })
+            putTag(w, 13); go(s);
+            putList(w, arms, (a: CoreArm) -> { putPattern(w, a.caPat, false); putOpt(w, a.caGuard, go); go(a.caBody) })
         },
-        TmMakeData(adt, tag, args, fTys, tArgs) -> {
-            putTag(w, 14);
-            putSym(w, adt);
-            putI64(w, tag);
-            putList(w, args, go);
-            putBin(w, fTys);
-            putBin(w, tArgs)
-        },
+        TmMakeData(adt, tag, args, fTys, tArgs) -> { putTag(w, 14); putSym(w, adt); putI64(w, tag); putList(w, args, go); putBin(w, fTys); putBin(w, tArgs) },
         TmGetTag(e) -> { putTag(w, 15); go(e) },
     }
 }
 
-def dwPutFunDef(w: CacheWriter, fd: FunDef, withSpans: Bool, cPkgPfx: String): Void = {
-    if (withSpans) dwPutSpan(w, fd.fnSpan, cPkgPfx);
-    putSym(w, fd.fnName);
-    putScheme(w, fd.fnScm);
-    putBin(w, fd.fnParams);
-    putBin(w, fd.fnFvs);
-    dwPutTerm(w, fd.fnBody, withSpans, cPkgPfx)
-}
-
-def drGetTerm(r: CacheReader, withSpans: Bool, pathToFid: Map String Int, cPkgPfx: String): TaggedTerm = {
-    let zsp = Span { fileId: 0, start: 0, end: 0 };
+def drGetTerm(r: CacheReader, withSpans: Bool, pathToFid: Map String Int, reloc: PathRelocator): TaggedTerm = {
+    let zsp = emptySpan();
     if (!chargeNode(r) || !enterDepth(r)) TaggedTerm { tspan: zsp, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) }
     else {
-        let go = () -> drGetTerm(r, withSpans, pathToFid, cPkgPfx);
-        let sp = if (withSpans) drGetSpan(r, pathToFid, cPkgPfx) else zsp;
+        let go = () -> drGetTerm(r, withSpans, pathToFid, reloc);
+        let sp = if (withSpans) drGetSpan(r, pathToFid, reloc) else zsp;
         let scm = getScheme(r);
         let tag = getByte(r);
         let node =
@@ -385,46 +272,19 @@ def drGetTerm(r: CacheReader, withSpans: Bool, pathToFid: Map String Int, cPkgPf
             else if (tag == 2) TmGlobalVar(getSym(r))
             else if (tag == 3) TmTuple(getList(r, go))
             else if (tag == 4) TmBlock(getList(r, go))
-            else if (tag == 5) {
-                let vd = getVarDecl(r);
-                let ent = getSym(r);
-                let fvs = getBin(r);
-                TmMakeCls(vd, ClosureSpec { clsEntry: ent, clsFvs: fvs }, go())
-            } else if (tag == 6) {
-                let c = go();
-                TmApplyCls(c, getList(r, go))
-            } else if (tag == 7) {
-                let vd = getVarDecl(r);
-                TmApplyDir(vd, getList(r, go))
-            } else if (tag == 8) {
-                let op = decodeBinOp(r, getByte(r));
-                let l = go();
-                TmBin(op, l, go())
-            } else if (tag == 9) TmUn(decodeUnOp(r, getByte(r)), go())
-            else if (tag == 10) {
-                let vd = getVarDecl(r);
-                let v = go();
-                TmLet(vd, v, go())
-            } else if (tag == 11) {
-                let c = go();
-                let t = go();
-                TmIf(c, t, go())
-            } else if (tag == 12) {
-                let c = go();
-                TmWhile(c, go())
-            } else if (tag == 13) {
+            else if (tag == 5) { let vd = getVarDecl(r); let ent = getSym(r); let fvs = getBin(r); TmMakeCls(vd, ClosureSpec { clsEntry: ent, clsFvs: fvs }, go()) }
+            else if (tag == 6) { let c = go(); TmApplyCls(c, getList(r, go)) }
+            else if (tag == 7) { let vd = getVarDecl(r); TmApplyDir(vd, getList(r, go)) }
+            else if (tag == 8) { let op = decodeBinOp(r, getByte(r)); let l = go(); TmBin(op, l, go()) }
+            else if (tag == 9) TmUn(decodeUnOp(r, getByte(r)), go())
+            else if (tag == 10) { let vd = getVarDecl(r); let v = go(); TmLet(vd, v, go()) }
+            else if (tag == 11) { let c = go(); let t = go(); TmIf(c, t, go()) }
+            else if (tag == 12) { let c = go(); TmWhile(c, go()) }
+            else if (tag == 13) {
                 let s = go();
-                let arms = getList(r, () -> {
-                    let pat = getPattern(r, false);
-                    let gd = getOpt(r, go);
-                    CoreArm { caPat: pat, caGuard: gd, caBody: go() }
-                });
-                TmMatch(s, arms)
+                TmMatch(s, getList(r, () -> { let pat = getPattern(r, false); let gd = getOpt(r, go); CoreArm { caPat: pat, caGuard: gd, caBody: go() } }))
             } else if (tag == 14) {
-                let adt = getSym(r);
-                let dtag = getI64(r);
-                let args = getList(r, go);
-                let fTys = getBin(r);
+                let adt = getSym(r); let dtag = getI64(r); let args = getList(r, go); let fTys = getBin(r);
                 TmMakeData(adt, dtag, args, fTys, getBin(r))
             } else if (tag == 15) TmGetTag(go())
             else { r.crOk <- false; TmLit(LitUnit) };
@@ -433,183 +293,119 @@ def drGetTerm(r: CacheReader, withSpans: Bool, pathToFid: Map String Int, cPkgPf
     }
 }
 
-def drGetFunDef(r: CacheReader, withSpans: Bool, pathToFid: Map String Int, cPkgPfx: String): FunDef = {
-    let zsp = Span { fileId: 0, start: 0, end: 0 };
-    let sp = if (withSpans) drGetSpan(r, pathToFid, cPkgPfx) else zsp;
-    let nm = getSym(r);
-    let scm = getScheme(r);
-    let ps = getBin(r);
-    let fvs = getBin(r);
-    let bd = drGetTerm(r, withSpans, pathToFid, cPkgPfx);
-    FunDef { fnName: nm, fnSpan: sp, fnScm: scm, fnParams: ps, fnFvs: fvs, fnBody: bd }
-}
+def devBucketCoreSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "bkt_", asExt: ".sdrcore", asMagic: "sdrcore-bkt-v3", asMaxBytes: 67108864 }
+def devCguSnapSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "devcgu_", asExt: ".sdrcgu", asMagic: "sdrcgu-v10", asMaxBytes: 67108864 }
+def devManifestSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "devman_", asExt: ".man", asMagic: "devman-v1", asMaxBytes: 4096 }
 
-def devManifestPayloadHash(devKey: String, sdriHash: String, devHash: String): String =
-    fastHash128Hex("devman-v1\t" + devKey + "\t" + sdriHash + "\t" + devHash + "\n")
-
-def encodeDevBucketCoreBytes(devKey: String, bName: String, fns: List DevBucketCoreFn, withSpans: Bool): Option String = {
-    let cPkgPfx = cachedPkgPrefix();
-    encodePoolFramed("sdrcore-bkt-v3", devKey + "|" + bName, 2048, w -> {
+pub def writeDevBucketCoreContentAddressed(
+    sdriDir: String, devKey: String, bName: String, fns: List DevBucketCoreFn, withSpans: Bool
+): String = {
+    let reloc = mkPathRelocator(true, cachedPkgPrefix());
+    writePooledCaArtifact(sdriDir, devBucketCoreSpec(), devKey + "|" + bName, 2048, w -> {
         putBool(w, withSpans);
         putList(w, fns, (e: DevBucketCoreFn) -> {
-            dwPutFunDef(w, e.dbfDef, withSpans, cPkgPfx);
-            putBool(w, e.dbfIsLifted);
-            putBool(w, e.dbfIsAux);
-            putSym(w, e.dbfOwnerMod)
+            let fd = e.dbfDef;
+            if (withSpans) dwPutSpan(w, fd.fnSpan, reloc);
+            putSym(w, fd.fnName); putScheme(w, fd.fnScm); putBin(w, fd.fnParams); putBin(w, fd.fnFvs);
+            dwPutTerm(w, fd.fnBody, withSpans, reloc);
+            putBool(w, e.dbfIsLifted); putBool(w, e.dbfIsAux); putSym(w, e.dbfOwnerMod)
         })
     })
 }
 
-def decodeDevBucketCoreBytes(raw: String, devKey: String, bName: String, expectSpans: Bool): Option (List DevBucketCoreFn) =
-    decodePoolFramed(raw, "sdrcore-bkt-v3", devKey + "|" + bName, 8000000, r -> {
+pub def tryReadDevBucketCoreByHash(
+    sdriDir: String, devKey: String, bName: String, expectedHash: String, expectSpans: Bool
+): Option (List DevBucketCoreFn) =
+    readPooledCaArtifact(sdriDir, devBucketCoreSpec(), devKey + "|" + bName, expectedHash, 8000000, r -> {
         let withSpans = getBool(r);
         if (withSpans != expectSpans) None
         else {
-            let cPkgPfx = cachedPkgPrefix();
+            let reloc = mkPathRelocator(true, cachedPkgPrefix());
             let pathToFid: Map String Int = mapNew();
             if (withSpans) {
                 let fid = cell 1;
                 forEach(vecToList(diagRegisteredFiles()), sf -> {
-                    let k =
-                        if (sf.sfIsBuiltinStdlib) "B:" + sf.sfPath
-                        else "F:" + normalizeLogicalPathForCacheKey(sf.sfPath, cPkgPfx);
+                    let k = if (sf.sfIsBuiltinStdlib) "B:" + sf.sfPath else "F:" + prLogical(reloc, sf.sfPath);
                     if (!mapContains(pathToFid, k)) mapInsert(pathToFid, k, @fid);
                     fid <- @fid + 1
                 })
             };
             Some(getList(r, () -> {
-                let fd = drGetFunDef(r, withSpans, pathToFid, cPkgPfx);
-                let il = getBool(r);
-                let ia = getBool(r);
-                let om = getSym(r);
-                DevBucketCoreFn { dbfDef: fd, dbfIsLifted: il, dbfIsAux: ia, dbfOwnerMod: om }
+                let sp = if (withSpans) drGetSpan(r, pathToFid, reloc) else emptySpan();
+                let nm = getSym(r); let scm = getScheme(r); let ps = getBin(r); let fvs = getBin(r);
+                let bd = drGetTerm(r, withSpans, pathToFid, reloc);
+                let il = getBool(r); let ia = getBool(r);
+                DevBucketCoreFn {
+                    dbfDef: FunDef { fnName: nm, fnSpan: sp, fnScm: scm, fnParams: ps, fnFvs: fvs, fnBody: bd },
+                    dbfIsLifted: il, dbfIsAux: ia, dbfOwnerMod: getSym(r),
+                }
             }))
         }
     })
 
-/// Write an immutable content-addressed bucket Core IR file under `sdriDir` and return its 128-bit hex hash.
-pub def writeDevBucketCoreContentAddressed(sdriDir: String, devKey: String, bName: String, fns: List DevBucketCoreFn, withSpans: Bool): String =
-    writeContentAddressed(sdriDir, "bkt_", ".sdrcore", encodeDevBucketCoreBytes(devKey, bName, fns, withSpans))
-
-/// Read and hash-verify an immutable content-addressed bucket Core IR file by its expected 128-bit hex hash.
-pub def tryReadDevBucketCoreByHash(
-    sdriDir: String,
-    devKey: String,
-    bName: String,
-    expectedHash: String,
-    expectSpans: Bool
-): Option (List DevBucketCoreFn) =
-    readContentAddressed(sdriDir, "bkt_", ".sdrcore", expectedHash, 67108864, raw ->
-        decodeDevBucketCoreBytes(raw, devKey, bName, expectSpans)
-    )
-
-/// Attach content-addressed bucket core hashes (`dbeCoreHash`) to a freshly constructed `DevCguSnapshot`.
-pub def attachDevBucketCoreHashes(snap: DevCguSnapshot, coreHashByBkt: Map String String): DevCguSnapshot = {
-    let newBuckets = listMap(snap.dcsBuckets, (b: DevCguBucketEntry) -> {
-        let h = mapGet(coreHashByBkt, b.dbeName) ?? b.dbeCoreHash;
-        DevCguBucketEntry { ..b, dbeCoreHash: h }
-    });
-    DevCguSnapshot { ..snap, dcsBuckets: newBuckets }
-}
+pub def attachDevBucketCoreHashes(snap: DevCguSnapshot, coreHashByBkt: Map String String): DevCguSnapshot =
+    DevCguSnapshot {
+        ..snap,
+        dcsBuckets: listMap(snap.dcsBuckets, (b: DevCguBucketEntry) ->
+            DevCguBucketEntry { ..b, dbeCoreHash: mapGet(coreHashByBkt, b.dbeName) ?? b.dbeCoreHash }
+        ),
+    }
 
 instance BinCodec DevCguBucketEntry {
     def putBin(w, b) = {
-        putBin(w, b.dbeName);
-        putBin(w, b.dbeObjBase);
-        putBin(w, b.dbeIsBoot);
-        putBin(w, b.dbeModKeys);
-        putBin(w, b.dbeCoalesced);
-        putBin(w, b.dbeHasCachedCore);
-        putBin(w, b.dbeCoreHash)
+        putBin(w, b.dbeName); putBin(w, b.dbeObjBase); putBin(w, b.dbeIsBoot);
+        putBin(w, b.dbeModKeys); putBin(w, b.dbeCoalesced); putBin(w, b.dbeHasCachedCore); putBin(w, b.dbeCoreHash)
     }
-    def getBin(r) = DevCguBucketEntry {
-        dbeName: getBin(r),
-        dbeObjBase: getBin(r),
-        dbeIsBoot: getBin(r),
-        dbeModKeys: getBin(r),
-        dbeCoalesced: getBin(r),
-        dbeHasCachedCore: getBin(r),
-        dbeCoreHash: getBin(r),
+    def getBin(r) = {
+        let nm = getBin(r); let ob = getBin(r); let ib = getBin(r);
+        let mk = getBin(r); let co = getBin(r); let hc = getBin(r);
+        DevCguBucketEntry { dbeName: nm, dbeObjBase: ob, dbeIsBoot: ib, dbeModKeys: mk, dbeCoalesced: co, dbeHasCachedCore: hc, dbeCoreHash: getBin(r) }
     }
 }
 
 instance BinCodec DevCoreFnSig {
     def putBin(w, fs) = {
-        putBin(w, fs.dfsName);
-        putBin(w, fs.dfsScm);
-        putBin(w, fs.dfsParams);
-        putBin(w, fs.dfsFvs);
-        putBin(w, fs.dfsIsLifted);
-        putBin(w, fs.dfsBuiltinPath)
+        putBin(w, fs.dfsName); putBin(w, fs.dfsScm); putBin(w, fs.dfsParams);
+        putBin(w, fs.dfsFvs); putBin(w, fs.dfsIsLifted); putBin(w, fs.dfsBuiltinPath)
     }
-    def getBin(r) = DevCoreFnSig {
-        dfsName: getBin(r),
-        dfsScm: getBin(r),
-        dfsParams: getBin(r),
-        dfsFvs: getBin(r),
-        dfsIsLifted: getBin(r),
-        dfsBuiltinPath: getBin(r),
+    def getBin(r) = {
+        let nm = getBin(r); let scm = getBin(r); let ps = getBin(r); let fvs = getBin(r); let il = getBin(r);
+        DevCoreFnSig { dfsName: nm, dfsScm: scm, dfsParams: ps, dfsFvs: fvs, dfsIsLifted: il, dfsBuiltinPath: getBin(r) }
     }
 }
 
-def encodeDevCguSnapshotBytes(snap: DevCguSnapshot): Option String =
-    encodePoolFramed("sdrcgu-v10", snap.dcsKey, 2048, w -> {
-        putBin(w, snap.dcsBuckets);
-        putBin(w, snap.dcsCoalesceSmallMods);
-        putBin(w, snap.dcsFnSigs);
-        putBin(w, snap.dcsGlobals);
-        putBin(w, snap.dcsExterns);
-        putBin(w, snap.dcsCExports);
+pub def writeDevCguSnapshotContentAddressed(sdriDir: String, snap: DevCguSnapshot): String =
+    writePooledCaArtifact(sdriDir, devCguSnapSpec(), snap.dcsKey, 2048, w -> {
+        putBin(w, snap.dcsBuckets); putBin(w, snap.dcsCoalesceSmallMods); putBin(w, snap.dcsFnSigs);
+        putBin(w, snap.dcsGlobals); putBin(w, snap.dcsExterns); putBin(w, snap.dcsCExports);
         putList(w, snap.dcsCtors, ((a, p)) -> { putSym(w, a); putI64(w, p) });
-        putBin(w, snap.dcsRecAdts);
-        putBin(w, snap.dcsInlineCycleAdts);
-        putBin(w, snap.dcsExtraLifted);
-        putBin(w, snap.dcsCallbackFns);
-        putBin(w, snap.dcsPrunedGlobDeps)
+        putBin(w, snap.dcsRecAdts); putBin(w, snap.dcsInlineCycleAdts); putBin(w, snap.dcsExtraLifted);
+        putBin(w, snap.dcsCallbackFns); putBin(w, snap.dcsPrunedGlobDeps)
     })
 
-def decodeDevCguSnapshotBytes(raw: String, expectedKey: String): Option DevCguSnapshot =
-    decodePoolFramed(raw, "sdrcgu-v10", expectedKey, 8000000, r ->
-        Some(DevCguSnapshot {
-            dcsKey: expectedKey,
-            dcsBuckets: getBin(r),
-            dcsCoalesceSmallMods: getBin(r),
-            dcsFnSigs: getBin(r),
-            dcsGlobals: getBin(r),
-            dcsExterns: getBin(r),
-            dcsCExports: getBin(r),
-            dcsCtors: getList(r, () -> { let a = getSym(r); let p = getI64(r); (a, p) }),
-            dcsRecAdts: getBin(r),
-            dcsInlineCycleAdts: getBin(r),
-            dcsExtraLifted: getBin(r),
-            dcsCallbackFns: getBin(r),
-            dcsPrunedGlobDeps: getBin(r),
-        })
-    )
-
-/// Write an immutable content-addressed `.sdrcgu` snapshot under `sdriDir` and return its 128-bit hex hash.
-pub def writeDevCguSnapshotContentAddressed(sdriDir: String, snap: DevCguSnapshot): String =
-    writeContentAddressed(sdriDir, "devcgu_", ".sdrcgu", encodeDevCguSnapshotBytes(snap))
-
-/// Read and hash-verify an immutable content-addressed `.sdrcgu` snapshot by its expected 128-bit hex hash.
 pub def tryReadDevCguSnapshotByHash(sdriDir: String, expectedKey: String, expectedHash: String): Option DevCguSnapshot =
-    readContentAddressed(sdriDir, "devcgu_", ".sdrcgu", expectedHash, 67108864, raw ->
-        decodeDevCguSnapshotBytes(raw, expectedKey)
-    )
+    readPooledCaArtifact(sdriDir, devCguSnapSpec(), expectedKey, expectedHash, 8000000, r -> {
+        let bkts = getBin(r); let coal = getBin(r); let sigs = getBin(r);
+        let globs = getBin(r); let exts = getBin(r); let cexp = getBin(r);
+        let ctors = getList(r, () -> { let a = getSym(r); (a, getI64(r)) });
+        let radts = getBin(r); let iadts = getBin(r); let elif = getBin(r); let cbs = getBin(r);
+        Some(DevCguSnapshot {
+            dcsKey: expectedKey, dcsBuckets: bkts, dcsCoalesceSmallMods: coal, dcsFnSigs: sigs,
+            dcsGlobals: globs, dcsExterns: exts, dcsCExports: cexp, dcsCtors: ctors,
+            dcsRecAdts: radts, dcsInlineCycleAdts: iadts, dcsExtraLifted: elif,
+            dcsCallbackFns: cbs, dcsPrunedGlobDeps: getBin(r),
+        })
+    })
 
-def devManifestPath(sdriDir: String, devKey: String): String =
-    shardedPath(sdriDir, devKey, "devman_" + strSlice(devKey, 0, 24) + ".man")
+def devManifestPayloadHash(devKey: String, sdriHash: String, devHash: String): String =
+    fastHash128Hex("devman-v1\t" + devKey + "\t" + sdriHash + "\t" + devHash + "\n")
 
-/// Atomically publish a consistent `(sdriHash, devHash)` snapshot pair via a single manifest file.
 pub def writeDevManifest(sdriDir: String, devKey: String, sdriHash: String, devHash: String): Void =
-    if (strLen(sdriHash) == 32 && strLen(devHash) == 32) {
-        let chk = devManifestPayloadHash(devKey, sdriHash, devHash);
-        writeHeaderFramed(devManifestPath(sdriDir, devKey), ["#devman-v1", devKey, sdriHash, devHash, chk], "")
-    }
+    if (strLen(sdriHash) == 32 && strLen(devHash) == 32)
+        writeHeaderFramed(artifactPath(sdriDir, devManifestSpec(), devKey), ["#devman-v1", devKey, sdriHash, devHash, devManifestPayloadHash(devKey, sdriHash, devHash)], "")
 
-/// Read and checksum-verify the atomic manifest for `devKey`, returning `Some((sdriHash, devHash))`.
 pub def tryReadDevManifest(sdriDir: String, devKey: String): Option (String, String) =
-    readHeaderFieldsFramed(devManifestPath(sdriDir, devKey), 4096, (fields, _) -> match fields {
+    readHeaderFieldsFramed(artifactPath(sdriDir, devManifestSpec(), devKey), 4096, (fields, _) -> match fields {
         Cons("#devman-v1", Cons(keyGot, Cons(sh, Cons(dh, Cons(chk, Nil)))))
             if (keyGot == devKey && strLen(sh) == 32 && strLen(dh) == 32 && devManifestPayloadHash(keyGot, sh, dh) == chk) ->
             Some((sh, dh)),
@@ -626,419 +422,254 @@ def pairsExactEqual(a: List (String, String), b: List (String, String)): Bool = 
     _ -> false,
 }
 
-def pickDummyModulesExcludingShard(excludeShard: Int): List String = {
-    let rev = cell Nil;
-    let cnt = cell 0;
-    let i = cell 0;
-    while (@cnt < 17) {
-        let modNm = "__p42d" + intToStr(@i);
-        let shard = cguHashStr("mod:" + modNm) % 6;
-        if (shard != excludeShard) {
-            rev <- Cons(modNm + ".f", @rev);
-            cnt <- @cnt + 1
-        };
-        i <- @i + 1
-    };
-    listRev(@rev)
-}
-
-def parseSmallShardIdx(bName: String): Option Int =
-    if (!strStartsWith(bName, "$small_")) None
-    else {
-        let s = strSlice(bName, 7, strLen(bName));
-        if (s == "0") Some(0)
-        else if (s == "1") Some(1)
-        else if (s == "2") Some(2)
-        else if (s == "3") Some(3)
-        else if (s == "4") Some(4)
-        else if (s == "5") Some(5)
-        else None
+def makeDummyModNames(targetBkt: DevCguBucketEntry): Option (List String) =
+    if (targetBkt.dbeCoalesced) {
+        let shOpt =
+            if (!strStartsWith(targetBkt.dbeName, "$small_")) None
+            else {
+                let s = strSlice(targetBkt.dbeName, 7, strLen(targetBkt.dbeName));
+                if (s == "0") Some(0) else if (s == "1") Some(1) else if (s == "2") Some(2)
+                else if (s == "3") Some(3) else if (s == "4") Some(4) else if (s == "5") Some(5) else None
+            };
+        match shOpt {
+            None -> None,
+            Some(excludeShard) -> {
+                let rev = cell Nil; let cnt = cell 0; let i = cell 0;
+                while (@cnt < 17) {
+                    let modNm = "__p42d" + intToStr(@i);
+                    if (cguHashStr("mod:" + modNm) % 6 != excludeShard) { rev <- Cons(modNm + ".f", @rev); cnt <- @cnt + 1 };
+                    i <- @i + 1
+                };
+                Some(listRev(@rev))
+            },
+        }
+    } else {
+        let rev = cell Nil; let k = cell 0;
+        while (@k < 17) { rev <- Cons("__p42$" + intToStr(@k), @rev); k <- @k + 1 };
+        Some(listRev(@rev))
     }
 
-pub def tryPrepareIncrementalDevBuild(
-    devSnap: DevCguSnapshot,
-    sdriSnap: SdriSnapshot,
-    rootSpec: PkgSpec,
-    extSpecs: List PkgSpec,
-    cguDir: String,
-    sdriDir: String,
-    contractMode: String,
-    debugInfo: Bool
-): Option DevFastPlan = {
-    let cPkgPfx = cachedPkgPrefix();
-    let resolvePath = (rel: String) -> expandPathFromCacheKey(rel, cPkgPfx);
-    let includeOutSpans = contractMode == "check" || debugInfo;
-    let canonRootSet = buildCanonSrcRootSet(rootSpec, extSpecs, Nil);
-    let dirCache: Map String (Option (Map String Bool)) = mapNew();
+def findSingleDirtyBucket(buckets: List DevCguBucketEntry, dirtyKeys: List String): Option DevCguBucketEntry = {
+    let modToBucket: Map String DevCguBucketEntry = mapNew();
+    forEach(buckets, (b: DevCguBucketEntry) -> if (!b.dbeIsBoot) forEach(b.dbeModKeys, mk -> mapInsert(modToBucket, mk, b)));
+    let targetOpt: Cell (Option DevCguBucketEntry) = cell None;
+    let ok = cell true;
+    forEach(dirtyKeys, dk -> if (@ok) match mapGet(modToBucket, dk) {
+        None -> { ok <- false },
+        Some(b) -> match @targetOpt {
+            None -> targetOpt <- Some(b),
+            Some(prev) -> if (prev.dbeName != b.dbeName) { ok <- false },
+        },
+    });
+    if (@ok) @targetOpt else None
+}
 
-    // 1. Verify every cached `.o` file in `devSnap.dcsBuckets` exists and has safe basename
+def prepareDirtyBucketCorePlan(
+    devSnap: DevCguSnapshot, sdriSnap: SdriSnapshot, hit: SdriInferHit,
+    targetBkt: DevCguBucketEntry, cachedBktCore: List DevBucketCoreFn,
+    contractMode: String
+): Option DevFastPlan = {
+    let zsp = emptySpan();
+    let dummyBody = TaggedTerm { tspan: zsp, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) };
+    let builtinFidByPath: Map String Int = mapNew();
+    let savedConcreteFns: Map String FunDef = mapWithCapacity(listLen(devSnap.dcsFnSigs) + 32);
+    let liftedSet: Map String Bool = mapNew();
+    forEach(devSnap.dcsExtraLifted, lk -> mapInsert(liftedSet, lk, true));
+    forEach(devSnap.dcsFnSigs, (fs: DevCoreFnSig) -> {
+        let fid =
+            if (strLen(fs.dfsBuiltinPath) == 0) 0
+            else match mapGet(builtinFidByPath, fs.dfsBuiltinPath) {
+                Some(f) -> f,
+                None -> { let f = diagRegisterBuiltinStdlibFile(fs.dfsBuiltinPath, ""); mapInsert(builtinFidByPath, fs.dfsBuiltinPath, f); f },
+            };
+        if (fs.dfsIsLifted) mapInsert(liftedSet, fs.dfsName, true);
+        mapInsert(savedConcreteFns, fs.dfsName, FunDef {
+            fnName: fs.dfsName, fnSpan: Span { fileId: fid, start: 0, end: 0 },
+            fnScm: fs.dfsScm, fnParams: fs.dfsParams, fnFvs: fs.dfsFvs, fnBody: dummyBody,
+        })
+    });
+    let savedGlobals = listMap(devSnap.dcsGlobals, ((nm, ty)) -> GlobalValDef { gvName: nm, gvSpan: zsp, gvTy: ty, gvInit: dummyBody });
+    let savedExterns: Map String ExternDef = mapNew();
+    let savedExtNames = listMap(devSnap.dcsExterns, ((en, el, et, na, fp, isS)) -> {
+        mapInsert(savedExterns, en, ExternDef { extName: en, extLink: el, extTy: et, extNoAlloc: na, extIsFnPtr: fp, extIsStdlib: isS });
+        en
+    });
+
+    match lowerDirtyDefsToCoreIncremental(
+        hit.sihInferOut, hit.sihDirtyFids, savedConcreteFns, savedGlobals, savedExterns, savedExtNames,
+        devSnap.dcsPrunedGlobDeps, contractMode
+    ) {
+        Err(_) -> None,
+        Ok((dirtyFns, dirtyNames, dirtyLifted, extraPrunedGlobDeps)) -> {
+            let dirtyKeySet: Map String Bool = mapNew();
+            forEach(hit.sihDirtyKeys, dk -> mapInsert(dirtyKeySet, dk, true));
+            let targetModSet: Map String Bool = mapNew();
+            forEach(targetBkt.dbeModKeys, mk -> mapInsert(targetModSet, mk, true));
+
+            let mergedEntriesRev: Cell (List DevBucketCoreFn) = cell Nil;
+            let mergedNamesRev: Cell (List String) = cell Nil;
+            let mergedSeen: Map String Bool = mapNew();
+            let modW: Map String Int = mapNew();
+            let mergeOk = cell true;
+
+            forEach(cachedBktCore, (e: DevBucketCoreFn) -> if (e.dbfIsAux || !mapContains(dirtyKeySet, e.dbfOwnerMod)) {
+                let fnm = e.dbfDef.fnName;
+                mapInsert(mergedSeen, fnm, true);
+                mapInsert(savedConcreteFns, fnm, e.dbfDef);
+                if (e.dbfIsLifted) mapInsert(liftedSet, fnm, true);
+                mergedNamesRev <- Cons(fnm, @mergedNamesRev);
+                mergedEntriesRev <- Cons(e, @mergedEntriesRev);
+                if (!e.dbfIsAux) addModWeight(modW, e.dbfOwnerMod, e.dbfDef)
+            });
+
+            forEach(dirtyNames, fnm -> if (@mergeOk) {
+                if (mapContains(mergedSeen, fnm)) mergeOk <- false
+                else match (mapGet(dirtyFns, fnm), cguUserModKey(fnm, dirtyLifted)) {
+                    (Some(fd), Some(m)) -> {
+                        let mk = dcModKeyFromUserMod(m);
+                        if (!mapContains(dirtyKeySet, mk) || !mapContains(targetModSet, mk)) mergeOk <- false
+                        else {
+                            mapInsert(mergedSeen, fnm, true);
+                            mapInsert(savedConcreteFns, fnm, fd);
+                            let isL = mapContains(dirtyLifted, fnm);
+                            if (isL) mapInsert(liftedSet, fnm, true);
+                            mergedNamesRev <- Cons(fnm, @mergedNamesRev);
+                            mergedEntriesRev <- Cons(DevBucketCoreFn { dbfDef: fd, dbfIsLifted: isL, dbfIsAux: false, dbfOwnerMod: mk }, @mergedEntriesRev);
+                            addModWeight(modW, mk, fd)
+                        }
+                    },
+                    _ -> { mergeOk <- false },
+                }
+            });
+
+            let mergedNames = sortUniqueStrings(@mergedNamesRev);
+            let weightStable = !devSnap.dcsCoalesceSmallMods || all(hit.sihDirtyKeys, dk -> match mapGet(modW, dk) {
+                Some(w) -> if (targetBkt.dbeCoalesced) w < 8000 else w >= 8000,
+                None -> targetBkt.dbeCoalesced,
+            });
+            if (!@mergeOk || !weightStable || listLen(mergedNames) == 0) None
+            else match makeDummyModNames(targetBkt) {
+                None -> None,
+                Some(dummyNames) -> {
+                    forEach(dummyNames, dnm -> mapInsert(savedConcreteFns, dnm, FunDef {
+                        fnName: dnm, fnSpan: zsp, fnScm: ScmMono(TyArr(TyVoid, TyVoid, Nil, TyVoid)),
+                        fnParams: Nil, fnFvs: Nil, fnBody: dummyBody,
+                    }));
+                    let recMap: Map String Bool = mapNew();
+                    forEach(devSnap.dcsRecAdts, k -> mapInsert(recMap, k, true));
+                    let cycMap: Map String Bool = mapNew();
+                    forEach(devSnap.dcsInlineCycleAdts, k -> mapInsert(cycMap, k, true));
+                    let partialProg = CoreProgram {
+                        coreFns: savedConcreteFns, coreFnNames: listAppend(mergedNames, dummyNames),
+                        coreGlobals: savedGlobals, coreExterns: savedExterns, coreExternNames: savedExtNames,
+                        coreCExports: devSnap.dcsCExports, coreCtors: devSnap.dcsCtors,
+                        coreAdtReg: hit.sihInferOut.adtReg, coreAdtNames: vecToList(hit.sihInferOut.adtNames),
+                        coreEscape: EscapeInfo {
+                            escRecAdts: recMap, escInlineCycleAdts: cycMap,
+                            escFnStackVars: mapNew(), escFnHasStack: mapNew(), escFnScopedAllocs: mapNew(),
+                            escContainerPlans: mapNew(), escRegionScopes: mapNew(), escRegionCallees: mapNew(),
+                        },
+                        coreVerifiedFns: mapNew(), coreOrigFnNames: mapNew(), coreLiftedFns: liftedSet,
+                        coreMonoClsOwner: mapNew(), coreUnseededPolyFns: Nil, coreAliasTys: Nil, coreCtfeFolded: 0,
+                        corePrunedGlobDeps: match extraPrunedGlobDeps {
+                            Nil -> devSnap.dcsPrunedGlobDeps,
+                            _ -> sortUniqueStrings(listAppend(devSnap.dcsPrunedGlobDeps, extraPrunedGlobDeps)),
+                        },
+                    };
+                    let prevCbSet: Map String Bool = mapNew();
+                    forEach(devSnap.dcsCallbackFns, s -> mapInsert(prevCbSet, s, true));
+                    let ownMergedSet: Map String Bool = mapNew();
+                    forEach(mergedNames, s -> mapInsert(ownMergedSet, s, true));
+                    let dirtyCbSet: Map String Bool = mapNew();
+                    forEach(dirtyNames, fnm -> forEach(mapGet(savedConcreteFns, fnm), fd -> collectCallbackFnsInTerm(fd.fnBody, savedConcreteFns, dirtyCbSet)));
+                    let needExtCb = !all(vecToList(mapKeys(dirtyCbSet)), cbTarget -> mapContains(ownMergedSet, cbTarget) || mapContains(prevCbSet, cbTarget));
+                    if (needExtCb) None
+                    else Some(DevFastDirtyBucket(
+                        sdriSnap, hit, devSnap, targetBkt, partialProg, dirtyNames, dirtyLifted,
+                        if (targetBkt.dbeHasCachedCore) Some(listRev(@mergedEntriesRev)) else None
+                    ))
+                },
+            }
+        },
+    }
+}
+
+pub def tryPrepareIncrementalDevBuild(
+    devSnap: DevCguSnapshot, sdriSnap: SdriSnapshot, rootSpec: PkgSpec, extSpecs: List PkgSpec,
+    cguDir: String, sdriDir: String, contractMode: String, debugInfo: Bool
+): Option DevFastPlan = {
     let allObjsExist = all(devSnap.dcsBuckets, (b: DevCguBucketEntry) ->
         isSafeCguObjBasename(b.dbeObjBase) && fileExists(shardedCguObjPath(cguDir, b.dbeObjBase))
     );
-    // 2. Verify all negative probes remain absent
-    let negOk = all(sdriSnap.ssNegProbes, np -> !exactCaseFileExistsUnderRootsCached(resolvePath(np), canonRootSet, dirCache));
-    if (!allObjsExist || !negOk) None
-    else {
-        // 3. Fast stat-hash scan to detect dirty modules
-        let dirtyKeysRev: Cell (List String) = cell Nil;
-        let scanOk = cell true;
-        forEach(sdriSnap.ssMods, (m: SdriModEntry) -> if (@scanOk && !m.smIsBuiltin && !m.smIsSynthetic) {
-            let rp = resolvePath(m.smFileRelPath);
-            let curCanonNorm = normalizePathForCacheKey(canonicalUnifyPath(rp), cPkgPfx);
-            if (curCanonNorm != m.smCanonNorm || !exactCaseFileExistsUnderRootsCached(rp, canonRootSet, dirCache)) {
-                scanOk <- false
-            } else match statCachedFileHash128(rp, true) {
-                None -> { scanOk <- false },
-                Some(h) ->
-                    if (h != m.smContentHash) {
-                        if (!isEditableModOwner(m.smPkgOwner, rootSpec)) scanOk <- false
-                        else dirtyKeysRev <- Cons(m.smKey, @dirtyKeysRev)
-                    },
-            }
-        });
-        let dirtyKeys = listRev(@dirtyKeysRev);
-        if (!@scanOk) None
-        else match dirtyKeys {
-            Nil -> {
-                // Zero-edit fast-path (e.g., brand-new worktree B linking cached `.o` files from worktree A!)
-                let objs = listMap(devSnap.dcsBuckets, (b: DevCguBucketEntry) -> {
-                    let op = shardedCguObjPath(cguDir, b.dbeObjBase);
-                    lazyTouchCacheFile(op);
-                    op
-                });
-                Some(DevFastZeroEdit(objs))
-            },
-            _ -> {
-                // Find the unique non-boot bucket owning ALL dirty modules
-                let modToBucket: Map String DevCguBucketEntry = mapNew();
-                forEach(devSnap.dcsBuckets, (b: DevCguBucketEntry) ->
-                    if (!b.dbeIsBoot) {
-                        forEach(b.dbeModKeys, mk -> mapInsert(modToBucket, mk, b))
-                    }
-                );
-                let targetOpt: Cell (Option DevCguBucketEntry) = cell None;
-                let sameBucketOk = cell true;
-                forEach(dirtyKeys, dk -> if (@sameBucketOk) {
-                    match mapGet(modToBucket, dk) {
-                        None -> { sameBucketOk <- false },
-                        Some(b) -> match @targetOpt {
-                            None -> targetOpt <- Some(b),
-                            Some(prev) -> if (prev.dbeName != b.dbeName) { sameBucketOk <- false },
-                        },
-                    }
-                });
-                match (@sameBucketOk, @targetOpt) {
-                    (true, Some(targetBkt)) ->
-                        // Parse & typecheck ONLY the edited module(s)!
-                        match tryIncrementalSdriInfer(sdriSnap, rootSpec, extSpecs, true, 8, 1, mapNew(), false, false) {
+    let fv = mkFreshnessVerifier(true, buildCanonSrcRootSet(rootSpec, extSpecs, Nil), false);
+    if (!allObjsExist) None
+    else match scanSdriModFreshness(fv, sdriSnap, rootSpec) {
+        None -> None,
+        Some(scan) -> match scan.mfsDirty {
+            Nil -> Some(DevFastZeroEdit(listMap(devSnap.dcsBuckets, (b: DevCguBucketEntry) -> {
+                let op = shardedCguObjPath(cguDir, b.dbeObjBase);
+                lazyTouchCacheFile(op);
+                op
+            }))),
+            dirtyEntries -> match findSingleDirtyBucket(devSnap.dcsBuckets, listMap(dirtyEntries, ((m, _, _)) -> m.smKey)) {
+                None -> None,
+                Some(targetBkt) -> match tryIncrementalSdriInfer(sdriSnap, rootSpec, extSpecs, true, 8, 1, mapNew(), false, false) {
+                    None -> None,
+                    Some(hit) -> {
+                        let dirtySchemes: Map String Scheme = mapNew();
+                        forEach(hit.sihInferOut.defs, (d: Def) -> match d.item { ItForm(f) -> mapInsert(dirtySchemes, d.ident, f.ty), _ -> () });
+                        let modSnapByKey: Map String SdriModEntry = mapNew();
+                        forEach(sdriSnap.ssMods, (m: SdriModEntry) -> mapInsert(modSnapByKey, m.smKey, m));
+                        let includeOutSpans = contractMode == "check" || debugInfo;
+                        let outBktOk = all(hit.sihDirtyKeys, dk -> match (mapGet(modSnapByKey, dk), mapGet(hit.sihLoadedModRawDefs, dk)) {
+                            (Some(ms), Some(qDefs)) -> pairsExactEqual(computeOutBucketHashesForModEx(qDefs, dirtySchemes, includeOutSpans), ms.smOutBucketHashes),
+                            _ -> false,
+                        });
+                        let cachedBktCoreOpt =
+                            if (!outBktOk) None
+                            else if (targetBkt.dbeHasCachedCore) tryReadDevBucketCoreByHash(sdriDir, devSnap.dcsKey, targetBkt.dbeName, targetBkt.dbeCoreHash, debugInfo)
+                            else Some(Nil);
+                        match cachedBktCoreOpt {
                             None -> None,
-                            Some(hit) -> {
-                                // Verify out-of-bucket AST shape hashes (globals, main, poly templates including
-                                // private unannotated ones inferred polymorphic, and instance impls).
-                                // Under `--contracts=check` or `-g`, `(line, col)` locations are hashed too so
-                                // comment-only line shifts above out-of-bucket templates fall back cleanly.
-                                let dirtyInferredSchemes: Map String Scheme = mapNew();
-                                forEach(hit.sihInferOut.defs, (d: Def) -> match d.item {
-                                    ItForm(f) -> mapInsert(dirtyInferredSchemes, d.ident, f.ty),
-                                    _ -> (),
-                                });
-                                let modSnapByKey: Map String SdriModEntry = mapNew();
-                                forEach(sdriSnap.ssMods, (m: SdriModEntry) -> mapInsert(modSnapByKey, m.smKey, m));
-                                let outBktOk = all(hit.sihDirtyKeys, dk ->
-                                    match (mapGet(modSnapByKey, dk), mapGet(hit.sihLoadedModRawDefs, dk)) {
-                                        (Some(ms), Some(qDefs)) ->
-                                            pairsExactEqual(computeOutBucketHashesForModEx(qDefs, dirtyInferredSchemes, includeOutSpans), ms.smOutBucketHashes),
-                                        _ -> false,
-                                    }
-                                );
-                                // Load immutable content-addressed bucket Core IR AFTER `tryIncrementalSdriInfer`
-                                // (which calls `diagReset()`) so debug span fileIds stay registered in `diag`.
-                                let cachedBktCoreOpt: Option (List DevBucketCoreFn) =
-                                    if (!outBktOk) None
-                                    else if (targetBkt.dbeHasCachedCore)
-                                        tryReadDevBucketCoreByHash(sdriDir, devSnap.dcsKey, targetBkt.dbeName, targetBkt.dbeCoreHash, debugInfo)
-                                    else Some(Nil);
-                                match cachedBktCoreOpt {
-                                    None -> None,
-                                    Some(cachedBktCore) -> {
-                                            // Reconstruct saved concrete FunDef stubs (with exact builtin stdlib fids)
-                                            let zsp = Span { fileId: 0, start: 0, end: 0 };
-                                            let dummyBody = TaggedTerm { tspan: zsp, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) };
-                                            let builtinFidByPath: Map String Int = mapNew();
-                                            let savedConcreteFns: Map String FunDef = mapWithCapacity(listLen(devSnap.dcsFnSigs) + 32);
-                                            let liftedSet: Map String Bool = mapNew();
-                                            forEach(devSnap.dcsExtraLifted, lk -> mapInsert(liftedSet, lk, true));
-                                            forEach(devSnap.dcsFnSigs, (fs: DevCoreFnSig) -> {
-                                                let fid =
-                                                    if (strLen(fs.dfsBuiltinPath) == 0) 0
-                                                    else match mapGet(builtinFidByPath, fs.dfsBuiltinPath) {
-                                                        Some(f) -> f,
-                                                        None -> {
-                                                            let f = diagRegisterBuiltinStdlibFile(fs.dfsBuiltinPath, "");
-                                                            mapInsert(builtinFidByPath, fs.dfsBuiltinPath, f);
-                                                            f
-                                                        },
-                                                    };
-                                                if (fs.dfsIsLifted) mapInsert(liftedSet, fs.dfsName, true);
-                                                mapInsert(savedConcreteFns, fs.dfsName, FunDef {
-                                                    fnName: fs.dfsName,
-                                                    fnSpan: Span { fileId: fid, start: 0, end: 0 },
-                                                    fnScm: fs.dfsScm,
-                                                    fnParams: fs.dfsParams,
-                                                    fnFvs: fs.dfsFvs,
-                                                    fnBody: dummyBody,
-                                                })
-                                            });
-                                            let savedGlobals = listMap(devSnap.dcsGlobals, ((nm, ty)) ->
-                                                GlobalValDef { gvName: nm, gvSpan: zsp, gvTy: ty, gvInit: dummyBody }
-                                            );
-                                            let savedExterns: Map String ExternDef = mapNew();
-                                            let savedExtNamesRev: Cell (List String) = cell Nil;
-                                            forEach(devSnap.dcsExterns, ((en, el, et, na, fp, isS)) -> {
-                                                mapInsert(savedExterns, en, ExternDef {
-                                                    extName: en, extLink: el, extTy: et,
-                                                    extNoAlloc: na, extIsFnPtr: fp, extIsStdlib: isS,
-                                                });
-                                                savedExtNamesRev <- Cons(en, @savedExtNamesRev)
-                                            });
-                                            let savedExtNames = listRev(@savedExtNamesRev);
-
-                                            match lowerDirtyDefsToCoreIncremental(
-                                                hit.sihInferOut, hit.sihDirtyFids,
-                                                savedConcreteFns, savedGlobals, savedExterns, savedExtNames,
-                                                devSnap.dcsPrunedGlobDeps, contractMode
-                                            ) {
-                                                Err(_) -> None,
-                                                Ok((dirtyFns, dirtyNames, dirtyLifted, extraPrunedGlobDeps)) -> {
-                                                    let dirtyKeySet: Map String Bool = mapNew();
-                                                    forEach(hit.sihDirtyKeys, dk -> mapInsert(dirtyKeySet, dk, true));
-                                                    let targetModSet: Map String Bool = mapNew();
-                                                    forEach(targetBkt.dbeModKeys, mk -> mapInsert(targetModSet, mk, true));
-
-                                                    // Merge kept untouched/aux bucket fns + freshly lowered dirty fns
-                                                    let mergedEntriesRev: Cell (List DevBucketCoreFn) = cell Nil;
-                                                    let mergedNamesRev: Cell (List String) = cell Nil;
-                                                    let mergedSeen: Map String Bool = mapNew();
-                                                    let modW: Map String Int = mapNew();
-                                                    let mergeOk = cell true;
-
-                                                    forEach(cachedBktCore, (e: DevBucketCoreFn) -> {
-                                                        let keep = e.dbfIsAux || !mapContains(dirtyKeySet, e.dbfOwnerMod);
-                                                        if (keep) {
-                                                            let fnm = e.dbfDef.fnName;
-                                                            mapInsert(mergedSeen, fnm, true);
-                                                            mapInsert(savedConcreteFns, fnm, e.dbfDef);
-                                                            if (e.dbfIsLifted) mapInsert(liftedSet, fnm, true);
-                                                            mergedNamesRev <- Cons(fnm, @mergedNamesRev);
-                                                            mergedEntriesRev <- Cons(e, @mergedEntriesRev);
-                                                            if (!e.dbfIsAux) {
-                                                                let fw = 4 + estimateTermWeight(e.dbfDef.fnBody);
-                                                                let prev = match mapGet(modW, e.dbfOwnerMod) { Some(v) -> v, None -> 0 };
-                                                                mapInsert(modW, e.dbfOwnerMod, prev + fw)
-                                                            }
-                                                        }
-                                                    });
-
-                                                    forEach(dirtyNames, fnm -> if (@mergeOk) {
-                                                        if (mapContains(mergedSeen, fnm)) {
-                                                            mergeOk <- false
-                                                        } else match (mapGet(dirtyFns, fnm), cguUserModKey(fnm, dirtyLifted)) {
-                                                            (Some(fd), Some(m)) -> {
-                                                                let mk = dcModKeyFromUserMod(m);
-                                                                if (!mapContains(dirtyKeySet, mk) || !mapContains(targetModSet, mk)) {
-                                                                    mergeOk <- false
-                                                                } else {
-                                                                    mapInsert(mergedSeen, fnm, true);
-                                                                    mapInsert(savedConcreteFns, fnm, fd);
-                                                                    let isL = mapContains(dirtyLifted, fnm);
-                                                                    if (isL) mapInsert(liftedSet, fnm, true);
-                                                                    mergedNamesRev <- Cons(fnm, @mergedNamesRev);
-                                                                    mergedEntriesRev <- Cons(DevBucketCoreFn {
-                                                                        dbfDef: fd,
-                                                                        dbfIsLifted: isL,
-                                                                        dbfIsAux: false,
-                                                                        dbfOwnerMod: mk,
-                                                                    }, @mergedEntriesRev);
-                                                                    let fw = 4 + estimateTermWeight(fd.fnBody);
-                                                                    let prev = match mapGet(modW, mk) { Some(v) -> v, None -> 0 };
-                                                                    mapInsert(modW, mk, prev + fw)
-                                                                }
-                                                            },
-                                                            _ -> { mergeOk <- false },
-                                                        }
-                                                    });
-
-                                                    let mergedNames = sortUniqueStrings(@mergedNamesRev);
-                                                    let weightStable =
-                                                        if (!devSnap.dcsCoalesceSmallMods) true
-                                                        else if (targetBkt.dbeCoalesced) {
-                                                            all(hit.sihDirtyKeys, dk -> match mapGet(modW, dk) {
-                                                                Some(w) -> w < 8000,
-                                                                None -> true,
-                                                            })
-                                                        } else {
-                                                            all(hit.sihDirtyKeys, dk -> match mapGet(modW, dk) {
-                                                                Some(w) -> w >= 8000,
-                                                                None -> false,
-                                                            })
-                                                        };
-
-                                                    if (!@mergeOk || !weightStable || listLen(mergedNames) == 0) None
-                                                    else {
-                                                        let dummyNamesOpt: Option (List String) =
-                                                            if (targetBkt.dbeCoalesced) {
-                                                                match parseSmallShardIdx(targetBkt.dbeName) {
-                                                                    Some(shIdx) -> Some(pickDummyModulesExcludingShard(shIdx)),
-                                                                    None -> None,
-                                                                }
-                                                            } else {
-                                                                let sRev = cell Nil;
-                                                                let k = cell 0;
-                                                                while (@k < 17) {
-                                                                    sRev <- Cons("__p42$" + intToStr(@k), @sRev);
-                                                                    k <- @k + 1
-                                                                };
-                                                                Some(listRev(@sRev))
-                                                            };
-                                                        match dummyNamesOpt {
-                                                            None -> None,
-                                                            Some(dummyNames) -> {
-                                                                forEach(dummyNames, dnm ->
-                                                                    mapInsert(savedConcreteFns, dnm, FunDef {
-                                                                        fnName: dnm, fnSpan: zsp,
-                                                                        fnScm: ScmMono(TyArr(TyVoid, TyVoid, Nil, TyVoid)),
-                                                                        fnParams: Nil, fnFvs: Nil, fnBody: dummyBody,
-                                                                    })
-                                                                );
-                                                                let recMap: Map String Bool = mapNew();
-                                                                forEach(devSnap.dcsRecAdts, k -> mapInsert(recMap, k, true));
-                                                                let cycMap: Map String Bool = mapNew();
-                                                                forEach(devSnap.dcsInlineCycleAdts, k -> mapInsert(cycMap, k, true));
-                                                                let adtNamesRev = cell Nil;
-                                                                forEach(hit.sihInferOut.adtNames, nm -> adtNamesRev <- Cons(nm, @adtNamesRev));
-                                                                let partialProg = CoreProgram {
-                                                                    coreFns: savedConcreteFns,
-                                                                    coreFnNames: listAppend(mergedNames, dummyNames),
-                                                                    coreGlobals: savedGlobals,
-                                                                    coreExterns: savedExterns,
-                                                                    coreExternNames: savedExtNames,
-                                                                    coreCExports: devSnap.dcsCExports,
-                                                                    coreCtors: devSnap.dcsCtors,
-                                                                    coreAdtReg: hit.sihInferOut.adtReg,
-                                                                    coreAdtNames: listRev(@adtNamesRev),
-                                                                    coreEscape: EscapeInfo {
-                                                                        escRecAdts: recMap,
-                                                                        escInlineCycleAdts: cycMap,
-                                                                        escFnStackVars: mapNew(),
-                                                                        escFnHasStack: mapNew(),
-                                                                        escFnScopedAllocs: mapNew(),
-                                                                        escContainerPlans: mapNew(),
-                                                                        escRegionScopes: mapNew(),
-                                                                        escRegionCallees: mapNew(),
-                                                                    },
-                                                                    coreVerifiedFns: mapNew(),
-                                                                    coreOrigFnNames: mapNew(),
-                                                                    coreLiftedFns: liftedSet,
-                                                                    coreMonoClsOwner: mapNew(),
-                                                                    coreUnseededPolyFns: Nil,
-                                                                    coreAliasTys: Nil,
-                                                                    coreCtfeFolded: 0,
-                                                                    corePrunedGlobDeps: match extraPrunedGlobDeps {
-                                                                        Nil -> devSnap.dcsPrunedGlobDeps,
-                                                                        _ -> sortUniqueStrings(listAppend(devSnap.dcsPrunedGlobDeps, extraPrunedGlobDeps)),
-                                                                    },
-                                                                };
-                                                                let prevCbSet: Map String Bool = mapNew();
-                                                                forEach(devSnap.dcsCallbackFns, s -> mapInsert(prevCbSet, s, true));
-                                                                let ownMergedSet: Map String Bool = mapNew();
-                                                                forEach(mergedNames, s -> mapInsert(ownMergedSet, s, true));
-                                                                let dirtyCbSet: Map String Bool = mapNew();
-                                                                forEach(dirtyNames, fnm -> match mapGet(savedConcreteFns, fnm) {
-                                                                    Some(fd) -> collectCallbackFnsInTerm(fd.fnBody, savedConcreteFns, dirtyCbSet),
-                                                                    None -> (),
-                                                                });
-                                                                let needExtCb = cell false;
-                                                                forEach(vecToList(mapKeys(dirtyCbSet)), cbTarget ->
-                                                                    if (!mapContains(ownMergedSet, cbTarget) && !mapContains(prevCbSet, cbTarget)) {
-                                                                        needExtCb <- true
-                                                                    }
-                                                                );
-                                                                if (@needExtCb) None
-                                                                else {
-                                                                    let updatedCoreOpt =
-                                                                        if (targetBkt.dbeHasCachedCore) Some(listRev(@mergedEntriesRev))
-                                                                        else None;
-                                                                    Some(DevFastDirtyBucket(
-                                                                        sdriSnap, hit, devSnap, targetBkt, partialProg,
-                                                                        dirtyNames, dirtyLifted, updatedCoreOpt
-                                                                    ))
-                                                                }
-                                                            },
-                                                        }
-                                                    }
-                                                },
-                                            }
-                                    },
-                                }
-                            },
-                        },
-                    _ -> None,
-                }
+                            Some(cachedBktCore) -> prepareDirtyBucketCorePlan(devSnap, sdriSnap, hit, targetBkt, cachedBktCore, contractMode),
+                        }
+                    },
+                },
             },
-        }
+        },
     }
 }
 
-/// Update `DevCguSnapshot` after replacing `targetBucket`'s `.o` with `newObjBase`
-/// and refreshing `dcsFnSigs` for the edited modules in `dirtyKeys`.
 pub def updateDevCguSnapshotAfterHit(
-    devSnap: DevCguSnapshot,
-    targetBucket: DevCguBucketEntry,
-    newObjBase: String,
-    newCoreHash: String,
-    partialProg: CoreProgram,
-    dirtyKeys: List String,
-    dirtyNames: List String,
-    dirtyLifted: Map String Bool,
-    updatedCoreOpt: Option (List DevBucketCoreFn)
+    devSnap: DevCguSnapshot, targetBucket: DevCguBucketEntry, newObjBase: String, newCoreHash: String,
+    partialProg: CoreProgram, dirtyKeys: List String, dirtyNames: List String,
+    dirtyLifted: Map String Bool, updatedCoreOpt: Option (List DevBucketCoreFn)
 ): DevCguSnapshot = {
     let newBuckets = listMap(devSnap.dcsBuckets, (b: DevCguBucketEntry) ->
-        if (b.dbeName == targetBucket.dbeName) {
-            DevCguBucketEntry { ..b, dbeObjBase: newObjBase, dbeCoreHash: newCoreHash }
-        } else b
+        if (b.dbeName == targetBucket.dbeName) DevCguBucketEntry { ..b, dbeObjBase: newObjBase, dbeCoreHash: newCoreHash } else b
     );
     let dirtyKeySet: Map String Bool = mapNew();
     forEach(dirtyKeys, dk -> mapInsert(dirtyKeySet, dk, true));
     let dirtyNameSet: Map String Bool = mapNew();
     forEach(dirtyNames, fnm -> mapInsert(dirtyNameSet, fnm, true));
     let auxNameSet: Map String Bool = mapNew();
-    forEach(updatedCoreOpt, entries ->
-        forEach(entries, (e: DevBucketCoreFn) -> if (e.dbfIsAux) mapInsert(auxNameSet, e.dbfDef.fnName, true))
-    );
+    forEach(updatedCoreOpt, entries -> forEach(entries, (e: DevBucketCoreFn) -> if (e.dbfIsAux) mapInsert(auxNameSet, e.dbfDef.fnName, true)));
     let oldLifted: Map String Bool = mapNew();
     forEach(devSnap.dcsFnSigs, (fs: DevCoreFnSig) -> if (fs.dfsIsLifted) mapInsert(oldLifted, fs.dfsName, true));
     let keptSigs = listFilter(devSnap.dcsFnSigs, (fs: DevCoreFnSig) ->
         if (mapContains(dirtyNameSet, fs.dfsName)) false
         else if (mapContains(auxNameSet, fs.dfsName) || fs.dfsName == "main" || strStartsWith(fs.dfsName, "__inst_")) true
-        else match cguUserModKey(fs.dfsName, oldLifted) {
-            Some(m) -> !mapContains(dirtyKeySet, dcModKeyFromUserMod(m)),
-            None -> true,
-        }
+        else match cguUserModKey(fs.dfsName, oldLifted) { Some(m) -> !mapContains(dirtyKeySet, dcModKeyFromUserMod(m)), None -> true }
     );
     let addedRev: Cell (List DevCoreFnSig) = cell Nil;
     forEach(dirtyNames, fnm -> forEach(mapGet(partialProg.coreFns, fnm), (fd: FunDef) ->
         addedRev <- Cons(DevCoreFnSig {
-            dfsName: fd.fnName,
-            dfsScm: fd.fnScm,
-            dfsParams: fd.fnParams,
-            dfsFvs: fd.fnFvs,
-            dfsIsLifted: mapContains(dirtyLifted, fd.fnName),
-            dfsBuiltinPath: "",
+            dfsName: fd.fnName, dfsScm: fd.fnScm, dfsParams: fd.fnParams, dfsFvs: fd.fnFvs,
+            dfsIsLifted: mapContains(dirtyLifted, fd.fnName), dfsBuiltinPath: "",
         }, @addedRev)
     ));
     DevCguSnapshot {
-        ..devSnap,
-        dcsBuckets: newBuckets,
+        ..devSnap, dcsBuckets: newBuckets,
         dcsFnSigs: listAppend(keptSigs, listRev(@addedRev)),
         dcsPrunedGlobDeps: partialProg.corePrunedGlobDeps,
     }

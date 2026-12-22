@@ -1,14 +1,11 @@
 // Compact Module Interface Snapshot Cache (`.sdri`) & Incremental Check Driver (`sdri_cache`).
 //
-// Enables per-module incremental `sidra check` (and feeds Step 4's incremental `build --dev`)
-// by caching a string-pooled, worktree-path-independent program interface snapshot (`#sdri-v1`):
-// - Untouched modules are represented only by stripped interface stubs (no function/instance bodies).
-// - On a warm edit touching 1..K root modules, only those dirty modules are re-parsed, re-qualified,
-//   and re-typechecked. If their exported interface, post-Pass-6 visible schemes, taint, and purity
-//   all match the snapshot (and no stub was touched or named tyvar leaked), downstream modules are
-//   skipped completely.
-// - On ANY error, interface change, or soundness-guard trip, the caller discards speculative state
-//   and falls back seamlessly to full load + check for 100% byte-identical diagnostics & warnings.
+// Provides:
+// 1. Unified worktree-relocated freshness & negative-probe verifier (`FreshnessVerifier`,
+//    `scanSdriModFreshness`) shared with `dev_cgu_cache` and `query_cache`.
+// 2. Compact string-pooled `.sdri` snapshot codec (`#sdri-v10`) & stub-stripping engine.
+// 3. Per-module incremental `sidra check` / `sidra build --dev` fast-path with BFS cascade
+//    and full soundness guards.
 
 use std.control.{forEach, all, any}
 use std.option.{Option, Some, None}
@@ -16,48 +13,53 @@ use std.list.{listRev, listLen, listMap}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecToList}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapRemove, mapContains, mapKeys, mapLen}
 use std.str.{intToStr, strContains, strStartsWith, strSplitChar, strJoin}
-use host_ffi.writeFileAtomicQuiet
-use cache_store.lazyTouchCacheFile
 use ast.{
     Span, VisPublic, VisPrivate,
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, freshSlotName,
-    ConstraintSpec,
-    Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
-    LitUnit,
-    Form, ExLit, ExAbs, ExContract,
-    DefAttr, AttrExport, AttrCtor, AttrCStruct, AttrVerified, AttrOpaque, AttrDerived,
+    ConstraintSpec, Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
+    LitUnit, Form, ExLit, ExAbs, ExContract,
+    DefAttr, AttrExport, AttrCtor,
     ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance, ItEffect,
-    VariantDef, VarUnit, VarTuple, VarStruct,
-    MethodDecl, MethodImpl, EffectOpDecl,
-    Def, sortUniqueStrings, addUniqueStr, schemeBody, schemeConstraints, typeToString, isModeVarName, isEffVarName, isEffEmptyType, isOpaqueCapName
+    VariantDef, VarUnit, VarTuple, VarStruct, MethodDecl, MethodImpl, EffectOpDecl,
+    Def, sortUniqueStrings, addUniqueStr, schemeBody, schemeConstraints, typeToString,
+    isModeVarName, isEffVarName, isEffEmptyType, isOpaqueCapName
 }
-use diag.{diagGetFile, diagRegisterFile, diagSpanLineCol, diagReset, diagBeginSpeculativeWarnings, diagCommitSpeculativeWarnings, diagDiscardSpeculativeWarnings, diagTakeCapturedWarnings, diagSetCaptureWarnings, diagSetErrors, diagTakeErrors, diagTakeDeniedErrors, diagFormatErrorList, diagResolveErrors}
+use ast.walk.mapTypeOpt
+use diag.{
+    diagGetFile, diagRegisterFile, diagSpanLineCol, diagReset,
+    diagBeginSpeculativeWarnings, diagCommitSpeculativeWarnings, diagDiscardSpeculativeWarnings,
+    diagTakeCapturedWarnings, diagSetCaptureWarnings, diagSetErrors, diagTakeErrors,
+    diagTakeDeniedErrors, diagFormatErrorList, diagResolveErrors
+}
 use parser.parseFileModuleInFileMulti
 use infer.{
     formHasContractOrAssert, canonicalUnifyPath, cachedPkgPrefix,
     InferOutput, CheckCacheCtx, inferProgramForCheck
 }
-use loader.{PkgSpec, LoaderModSnap, LoaderSnapMeta, loaderGetOverlay, buildCanonSrcRootSet, overlayExactFileExistsUnderRootsCached, overlayReadFile, qualifyDirtyModuleWithSdriEx}
+use loader.{
+    PkgSpec, LoaderModSnap, LoaderSnapMeta, loaderGetOverlay, buildCanonSrcRootSet,
+    exactCaseFileExistsUnderRootsCached, overlayExactFileExistsUnderRootsCached,
+    overlayReadFile, qualifyDirtyModuleWithSdriEx
+}
 use core.pipeline.lowerToCoreForCheck
 use core.effects.arm.checkEffectTierLints
 use build_cache.{hashFormShape, hashFormShapeEx, explicitSigUnwrapped}
 use cache_bin.{
-    CacheWriter, CacheReader, BinCodec, putBin, getBin, encodePoolFramed, decodePoolFramed,
-    putTag, putBool, putI64, putSym, putList, putType, putScheme,
-    getByte, getI64, getBool, getSym, getList, getType, getScheme,
-    readBoundedCacheFile, writeContentAddressed, readContentAddressed,
+    CacheWriter, CacheReader, BinCodec, putBin, getBin, sortedMapKeys,
+    ArtifactSpec, PathRelocator, mkPathRelocator, prLogical, prCanon, prExpand, prEncodeWarn, prDecodeWarn,
+    writePooledArtifact, readPooledArtifact, writePooledCaArtifact, readPooledCaArtifact,
+    putTag, putBool, putSym, putList, putType, putScheme,
+    getByte, getBool, getSym, getList, getType, getScheme,
     hashList, hashStrList, hashType, hashConstraint, hashScheme,
-    hashAttrs, hashFieldDecls, hashFunDeps, hashEffectDecls
+    hashAttrs, hashFieldDecls, hashFunDeps, hashExternFields, hashAliasFields, hashEffectDecls
 }
 use fast_hash.{
     FastHash, fhNew, fhUpdateByte, fhUpdateBool, fhUpdateInt, fhUpdateStr, fhFinishHex,
-    fastHash128Hex, statCacheRecordContentHash, statCachedFileHash128,
-    normalizePathForCacheKey, normalizeLogicalPathForCacheKey, expandPathFromCacheKey,
-    encodeWarningForCache, decodeWarningFromCache
+    fastHash128Hex, statCacheRecordContentHash, statCachedFileHash128
 }
 
 // ============================================================================
-// Public Snapshot Types (No `Mk*` Constructor Prefixes)
+// Public Snapshot Types & Shared Worktree Freshness Verifier
 // ============================================================================
 
 pub data SdriModEntry {
@@ -93,990 +95,6 @@ pub data SdriSnapshot {
     ssHasStdResult: Bool,
 }
 
-// ============================================================================
-// Interface Hashing & Stub Stripping
-// ============================================================================
-
-def zeroStubSpan(): Span = Span { fileId: -1, start: 0, end: 0 }
-
-def isVisibleDef(d: Def): Bool = match d.vis {
-    VisPublic -> true,
-    VisPrivate -> !strContains(d.ident, "."),
-}
-
-def stubNodeForForm(f: Form): Form = {
-    let zsp = zeroStubSpan();
-    let unit = Form { pos: zsp, ty: ScmSlot, annot: None, node: ExLit(LitUnit) };
-    let isAbs = match f.node {
-        ExAbs(_, _, _, _) -> true,
-        ExContract(_, inner) -> match inner.node { ExAbs(_, _, _, _) -> true, _ -> false },
-        _ -> false,
-    };
-    if (isAbs) Form { pos: zsp, ty: ScmSlot, annot: None, node: ExAbs(Nil, None, None, unit) }
-    else unit
-}
-
-def isSimpleStubForm(f: Form): Option Form = {
-    let zsp = zeroStubSpan();
-    match f.annot {
-        Some(ann) -> {
-            let s = stubNodeForForm(f);
-            Some(Form { ..s, annot: Some(ann) })
-        },
-        None -> match explicitSigUnwrapped(f) {
-            Some(_) -> {
-                let innerNode = match f.node {
-                    ExContract(_, inner) -> inner.node,
-                    other -> other,
-                };
-                match innerNode {
-                    ExAbs(ps, rt, effOpt, _) ->
-                        Some(Form {
-                            pos: zsp,
-                            ty: ScmSlot,
-                            annot: None,
-                            node: ExAbs(ps, rt, effOpt, Form { pos: zsp, ty: ScmSlot, annot: None, node: ExLit(LitUnit) }),
-                        }),
-                    _ -> None,
-                }
-            },
-            None -> None,
-        },
-    }
-}
-
-def normStubModeVar(v: String, ren: Map String String, nextM: Cell Int, nextE: Cell Int): String = {
-    let alloc = (pfx: String, ctr: Cell Int) ->
-        match mapGet(ren, v) {
-            Some(nm) -> nm,
-            None -> {
-                let i = @ctr;
-                ctr <- i + 1;
-                let nm = pfx + intToStr(i);
-                mapInsert(ren, v, nm);
-                nm
-            },
-        };
-    if (isModeVarName(v)) alloc(".$m", nextM)
-    else if (isEffVarName(v)) alloc(".$e", nextE)
-    else v
-}
-
-def normStubModeTy(ty: Type, ren: Map String String, nextM: Cell Int, nextE: Cell Int): Type = {
-    let go = t -> normStubModeTy(t, ren, nextM, nextE);
-    match ty {
-        TyVoid -> TyVoid,
-        TyCon(n) -> TyCon(n),
-        TyFresh(s) -> go(TyVar(freshSlotName(s))),
-        TyVar(v) -> TyVar(normStubModeVar(v, ren, nextM, nextE)),
-        TyArr(m, eff, ps, r) -> TyArr(go(m), go(eff), listMap(ps, go), go(r)),
-        TyTuple(es) -> TyTuple(listMap(es, go)),
-        TyComp(b, a) -> TyComp(go(b), go(a)),
-    }
-}
-
-def stubTypeFullKey(ty: Type): String = match ty {
-    TyVoid -> "V",
-    TyVar(v) -> "v:" + v,
-    TyFresh(s) -> "v:" + freshSlotName(s),
-    TyCon(c) -> "c:" + c,
-    TyTuple(es) -> "T(" + strJoin(listMap(es, stubTypeFullKey), ",") + ")",
-    TyArr(m, eff, ps, r) -> "A[" + stubTypeFullKey(m) + "/" + stubTypeFullKey(eff) + "](" + strJoin(listMap(ps, stubTypeFullKey), ",") + ")->" + stubTypeFullKey(r),
-    TyComp(b, a) -> "C(" + stubTypeFullKey(b) + "," + stubTypeFullKey(a) + ")",
-}
-
-def stubConstraintKey(c: ConstraintSpec): String =
-    c.conceptName + "(" + strJoin(listMap(c.typeArgs, stubTypeFullKey), ",") + ")"
-
-def insertSortedConstraint(sorted: List (String, ConstraintSpec), key: String, c: ConstraintSpec): List (String, ConstraintSpec) = match sorted {
-    Nil -> Cons((key, c), Nil),
-    Cons((k, cur), rest) ->
-        if (key == k) sorted
-        else if (key < k) Cons((key, c), sorted)
-        else Cons((k, cur), insertSortedConstraint(rest, key, c)),
-}
-
-def sortConstraintsCanon(cs: List ConstraintSpec): List ConstraintSpec = {
-    let acc = cell Nil;
-    forEach(cs, (c: ConstraintSpec) -> {
-        acc <- insertSortedConstraint(@acc, stubConstraintKey(c), c)
-    });
-    listMap(@acc, entry -> { let (_, c) = entry; c })
-}
-
-def normalizeStubSchemeModeVars(scm: Scheme): Scheme = {
-    let ren: Map String String = mapNew();
-    let nextM = cell 0;
-    let nextE = cell 0;
-    let mapVar = (v: String) -> normStubModeVar(v, ren, nextM, nextE);
-    let dedupVars = (vs: List String) -> {
-        let acc = cell Nil;
-        forEach(vs, v -> { acc <- addUniqueStr(@acc, mapVar(v)) });
-        sortUniqueStrings(@acc)
-    };
-    match scm {
-        ScmSlot -> ScmSlot,
-        ScmMono(t) -> ScmMono(normStubModeTy(t, ren, nextM, nextE)),
-        ScmPoly(vs, t) -> {
-            let nt = normStubModeTy(t, ren, nextM, nextE);
-            ScmPoly(dedupVars(vs), nt)
-        },
-        ScmPolyConstrained(vs, cs, t) -> {
-            let nt = normStubModeTy(t, ren, nextM, nextE);
-            let ncs0 = listMap(cs, (c: ConstraintSpec) -> ConstraintSpec {
-                conceptName: c.conceptName,
-                typeArgs: listMap(c.typeArgs, a -> normStubModeTy(a, ren, nextM, nextE)),
-            });
-            let ncs = sortConstraintsCanon(ncs0);
-            ScmPolyConstrained(dedupVars(vs), ncs, nt)
-        },
-    }
-}
-
-def stubFormWithAnnot(f: Form, ann: Scheme): Form = {
-    let s = stubNodeForForm(f);
-    Form { ..s, annot: Some(normalizeStubSchemeModeVars(ann)) }
-}
-
-def typeHasSharedModeOrOpaqueCap(ty: Type, seenModes: Map String Bool): Bool = match ty {
-    TyCon(n) -> isOpaqueCapName(n) || n == "$PureCap",
-    TyVar(v) ->
-        if (isEffVarName(v)) true
-        else if (isModeVarName(v)) {
-            if (mapContains(seenModes, v)) true
-            else { mapInsert(seenModes, v, true); false }
-        } else false,
-    TyFresh(s) -> {
-        let v = freshSlotName(s);
-        if (isModeVarName(v)) {
-            if (mapContains(seenModes, v)) true
-            else { mapInsert(seenModes, v, true); false }
-        } else false
-    },
-    TyArr(m, eff, ps, r) ->
-        !isEffEmptyType(eff)
-        || typeHasSharedModeOrOpaqueCap(m, seenModes)
-        || typeHasSharedModeOrOpaqueCap(eff, seenModes)
-        || any(ps, p -> typeHasSharedModeOrOpaqueCap(p, seenModes))
-        || typeHasSharedModeOrOpaqueCap(r, seenModes),
-    TyTuple(es) -> any(es, e -> typeHasSharedModeOrOpaqueCap(e, seenModes)),
-    TyComp(b, a) -> typeHasSharedModeOrOpaqueCap(b, seenModes) || typeHasSharedModeOrOpaqueCap(a, seenModes),
-    TyVoid -> false,
-}
-
-def inferredSchemeNeedsFullStub(scm: Scheme): Bool =
-    match schemeConstraints(scm) {
-        Cons(_, _) -> true,
-        Nil -> typeHasSharedModeOrOpaqueCap(schemeBody(scm), mapNew()),
-    }
-
-def stripDefToStub(d: Def, inferredSchemes: Map String Scheme): (Option Def, Bool) = {
-    let zsp = zeroStubSpan();
-    let attrs = d.attrs;
-    match d.item {
-        ItForm(f) -> {
-            let needsFull = match mapGet(inferredSchemes, d.ident) {
-                Some(scm) -> inferredSchemeNeedsFullStub(scm),
-                None -> false,
-            };
-            if (needsFull) {
-                if (!isVisibleDef(d)) (None, true)
-                else match mapGet(inferredSchemes, d.ident) {
-                    Some(scm) -> (Some(Def { ident: d.ident, dpos: zsp, vis: d.vis, attrs: attrs, item: ItForm(stubFormWithAnnot(f, scm)) }), true),
-                    None -> (None, false),
-                }
-            } else match isSimpleStubForm(f) {
-                Some(sf) -> (Some(Def { ident: d.ident, dpos: zsp, vis: d.vis, attrs: attrs, item: ItForm(sf) }), true),
-                None ->
-                    if (!isVisibleDef(d)) (None, true)
-                    else match mapGet(inferredSchemes, d.ident) {
-                        Some(scm) -> (Some(Def { ident: d.ident, dpos: zsp, vis: d.vis, attrs: attrs, item: ItForm(stubFormWithAnnot(f, scm)) }), true),
-                        None -> (None, false),
-                    },
-            }
-        },
-        ItExtern(lnk, scm, noAlloc, isFnPtr) ->
-            (Some(Def { ident: d.ident, dpos: zsp, vis: d.vis, attrs: attrs, item: ItExtern(lnk, scm, noAlloc, isFnPtr) }), true),
-        ItAlias(ps, scm) ->
-            (Some(Def { ident: d.ident, dpos: zsp, vis: d.vis, attrs: attrs, item: ItAlias(ps, scm) }), true),
-        ItAlg(ps, vs) ->
-            (Some(Def { ident: d.ident, dpos: zsp, vis: d.vis, attrs: attrs, item: ItAlg(ps, vs) }), true),
-        ItConcept(isAuto, ps, supers, fundeps, ms) -> {
-            let stubMs = listMap(ms, (m: MethodDecl) -> MethodDecl {
-                mname: m.mname,
-                mty: m.mty,
-                mdefault: match m.mdefault {
-                    None -> None,
-                    Some(_) -> Some(Form { pos: zsp, ty: ScmSlot, annot: None, node: ExLit(LitUnit) }),
-                },
-                mparams: m.mparams,
-                mpos: zsp,
-            });
-            (Some(Def { ident: d.ident, dpos: zsp, vis: d.vis, attrs: attrs, item: ItConcept(isAuto, ps, supers, fundeps, stubMs) }), true)
-        },
-        ItInstance(isNeg, cn, targs, cs, impls) -> {
-            let stubImpls = listMap(impls, (mi: MethodImpl) -> MethodImpl {
-                implName: mi.implName,
-                implBody: Form { pos: zsp, ty: ScmSlot, annot: None, node: ExLit(LitUnit) },
-            });
-            (Some(Def { ident: d.ident, dpos: zsp, vis: d.vis, attrs: attrs, item: ItInstance(isNeg, cn, targs, cs, stubImpls) }), true)
-        },
-        ItEffect(ps, ops) -> {
-            let stubOps = listMap(ops, (op: EffectOpDecl) -> EffectOpDecl {
-                eopName: op.eopName,
-                eopParams: op.eopParams,
-                eopRetTy: op.eopRetTy,
-                eopPos: zsp,
-            });
-            (Some(Def { ident: d.ident, dpos: zsp, vis: d.vis, attrs: attrs, item: ItEffect(ps, stubOps) }), true)
-        },
-    }
-}
-
-def sHashTypeConceptAliasItem(h: FastHash, d: Def, includeConceptDefaultBody: Bool): Void = {
-    let vis = isVisibleDef(d);
-    let attrs = d.attrs;
-    match d.item {
-        ItAlias(ps, scm) -> {
-            fhUpdateByte(h, 3);
-            fhUpdateStr(h, d.ident);
-            fhUpdateBool(h, vis);
-            hashAttrs(h, attrs);
-            hashStrList(h, ps);
-            hashScheme(h, scm)
-        },
-        ItAlg(ps, vs) -> {
-            fhUpdateByte(h, 4);
-            fhUpdateStr(h, d.ident);
-            fhUpdateBool(h, vis);
-            hashAttrs(h, attrs);
-            hashStrList(h, ps);
-            hashList(h, vs, (v: VariantDef) -> {
-                fhUpdateStr(h, v.vname);
-                match v.vbody {
-                    VarUnit -> fhUpdateByte(h, 0),
-                    VarTuple(fs) -> { fhUpdateByte(h, 1); hashFieldDecls(h, fs) },
-                    VarStruct(fs) -> { fhUpdateByte(h, 2); hashFieldDecls(h, fs) },
-                }
-            })
-        },
-        ItConcept(isAuto, ps, supers, fundeps, ms) -> {
-            fhUpdateByte(h, 5);
-            fhUpdateBool(h, isAuto);
-            fhUpdateStr(h, d.ident);
-            fhUpdateBool(h, vis);
-            hashAttrs(h, attrs);
-            hashStrList(h, ps);
-            hashList(h, supers, sc -> hashConstraint(h, sc));
-            hashFunDeps(h, fundeps);
-            hashList(h, ms, (m: MethodDecl) -> {
-                fhUpdateStr(h, m.mname);
-                hashScheme(h, m.mty);
-                if (!includeConceptDefaultBody) hashStrList(h, m.mparams);
-                match m.mdefault {
-                    None -> fhUpdateByte(h, 0),
-                    Some(df) ->
-                        if (includeConceptDefaultBody) { fhUpdateByte(h, 1); hashFormShape(h, df) }
-                        else fhUpdateByte(h, 1),
-                }
-            })
-        },
-        ItInstance(isNeg, cn, targs, cs, impls) -> {
-            fhUpdateByte(h, 6);
-            fhUpdateBool(h, isNeg);
-            fhUpdateStr(h, d.ident);
-            fhUpdateBool(h, vis);
-            hashAttrs(h, attrs);
-            fhUpdateStr(h, cn);
-            hashList(h, targs, t -> hashType(h, t));
-            hashList(h, cs, c -> hashConstraint(h, c));
-            hashList(h, impls, (mi: MethodImpl) -> fhUpdateStr(h, mi.implName))
-        },
-        ItEffect(ps, ops) -> {
-            fhUpdateByte(h, 7);
-            fhUpdateStr(h, d.ident);
-            fhUpdateBool(h, vis);
-            hashAttrs(h, attrs);
-            hashEffectDecls(h, ps, ops)
-        },
-        _ -> (),
-    }
-}
-
-/// Compute a structural interface hash for a module's qualified `Def`s.
-/// Any change to ADTs, aliases, concepts, instance headers, externs, visible `ItForm` explicit
-/// signatures, `isTopVal` classification, or `hasContractOrAssert` flags changes this hash.
-pub def computeModDefsIfaceHash(modDefs: List Def): Option String = {
-    let h = fhNew();
-    fhUpdateStr(h, "sdri-mod-iface-v3");
-    let ok = cell true;
-    forEach(modDefs, (d: Def) -> if (@ok) {
-        let vis = isVisibleDef(d);
-        match d.item {
-            ItForm(f) -> {
-                if (vis) {
-                    fhUpdateByte(h, 1);
-                    fhUpdateStr(h, d.ident);
-                    fhUpdateBool(h, match d.vis { VisPublic -> true, VisPrivate -> false });
-                    hashAttrs(h, d.attrs);
-                    fhUpdateBool(h, formHasContractOrAssert(f));
-                    let isTopVal = match f.node {
-                        ExAbs(_, _, _, _) -> false,
-                        ExContract(_, inner) -> match inner.node { ExAbs(_, _, _, _) -> false, _ -> true },
-                        _ -> true,
-                    };
-                    fhUpdateBool(h, isTopVal);
-                    match f.annot {
-                        Some(ann) -> { fhUpdateByte(h, 1); hashScheme(h, ann) },
-                        None -> match explicitSigUnwrapped(f) {
-                            Some(rs) -> { fhUpdateByte(h, 2); hashScheme(h, rs) },
-                            None -> { ok <- false },
-                        },
-                    }
-                } else {
-                    // Private module-qualified defs can be edited/added/removed freely unless
-                    // they carry `extern` export/ctor attributes affecting the whole program.
-                    if (any(d.attrs, a -> match a { AttrExport(_) -> true, AttrCtor(_) -> true, _ -> false })) {
-                        fhUpdateByte(h, 11);
-                        fhUpdateStr(h, d.ident);
-                        hashAttrs(h, d.attrs)
-                    }
-                }
-            },
-            ItExtern(lnk, scm, noAlloc, isFnPtr) -> {
-                fhUpdateByte(h, 2);
-                fhUpdateStr(h, d.ident);
-                fhUpdateBool(h, vis);
-                hashAttrs(h, d.attrs);
-                fhUpdateStr(h, lnk);
-                hashScheme(h, scm);
-                fhUpdateBool(h, noAlloc);
-                fhUpdateBool(h, isFnPtr)
-            },
-            _ -> sHashTypeConceptAliasItem(h, d, true),
-        }
-    });
-    if (@ok) Some(fhFinishHex(h)) else None
-}
-
-def hasNonModeTyVarSdri(ty: Type): Bool = match ty {
-    TyVoid -> false,
-    TyCon(_) -> false,
-    TyVar(_) -> true,
-    TyFresh(_) -> true,
-    TyComp(b, a) -> hasNonModeTyVarSdri(b) || hasNonModeTyVarSdri(a),
-    TyTuple(es) -> any(es, e -> hasNonModeTyVarSdri(e)),
-    TyArr(_, eff, ps, r) -> hasNonModeTyVarSdri(eff) || any(ps, p -> hasNonModeTyVarSdri(p)) || hasNonModeTyVarSdri(r),
-}
-
-def isSchemePolySdri(scm: Scheme): Bool = match scm {
-    ScmSlot -> false,
-    ScmPolyConstrained(_, Cons(_, _), _) -> true,
-    _ -> hasNonModeTyVarSdri(schemeBody(scm)),
-}
-
-pub def isEditableModOwner(pkgOwner: String, rootSpec: PkgSpec): Bool =
-    pkgOwner == "" || (rootSpec.entryLibraryId != "" && pkgOwner == rootSpec.entryLibraryId)
-
-/// Compute shape hashes for out-of-bucket defs (`GlobalValDef`, `main`, polymorphic functions —
-/// including private unannotated ones inferred polymorphic — and `ItInstance` method impls)
-/// so Step 4's incremental `build --dev` can verify none of them changed.
-/// When `includeSpans` is true (`--contracts=check` or `-g`), exact `(line, col)` locations are
-/// hashed too so even comment-only line shifts on out-of-bucket templates invalidate stale CGUs.
-pub def computeOutBucketHashesForModEx(
-    modDefs: List Def,
-    inferredSchemes: Map String Scheme,
-    includeSpans: Bool
-): List (String, String) = {
-    let rev: Cell (List (String, String)) = cell Nil;
-    let instIdx = cell 0;
-    forEach(modDefs, (d: Def) -> match d.item {
-        ItForm(f) -> {
-            let isTopVal = match f.node {
-                ExAbs(_, _, _, _) -> false,
-                ExContract(_, inner) -> match inner.node { ExAbs(_, _, _, _) -> false, _ -> true },
-                _ -> true,
-            };
-            let isPoly =
-                match mapGet(inferredSchemes, d.ident) {
-                    Some(infScm) -> isSchemePolySdri(infScm),
-                    None -> false,
-                }
-                || match f.annot {
-                    Some(ScmPoly(_, _)) -> true,
-                    Some(ScmPolyConstrained(_, _, _)) -> true,
-                    _ -> match explicitSigUnwrapped(f) {
-                        Some(ScmPoly(_, _)) -> true,
-                        Some(ScmPolyConstrained(_, _, _)) -> true,
-                        _ -> false,
-                    },
-                };
-            let hasExpOrCtor = any(d.attrs, a -> match a { AttrExport(_) -> true, AttrCtor(_) -> true, _ -> false });
-            if (isTopVal || isPoly || d.ident == "main" || hasExpOrCtor) {
-                let h = fhNew();
-                if (includeSpans) {
-                    let (ln, col) = diagSpanLineCol(d.dpos);
-                    fhUpdateInt(h, ln);
-                    fhUpdateInt(h, col)
-                };
-                hashFormShapeEx(h, f, includeSpans);
-                rev <- Cons(("F:" + d.ident, fhFinishHex(h)), @rev)
-            }
-        },
-        ItInstance(_, cn, _, _, impls) -> {
-            let idx = @instIdx;
-            instIdx <- idx + 1;
-            forEach(impls, (mi: MethodImpl) -> {
-                let h = fhNew();
-                if (includeSpans) {
-                    let (ln, col) = diagSpanLineCol(d.dpos);
-                    fhUpdateInt(h, ln);
-                    fhUpdateInt(h, col)
-                };
-                hashFormShapeEx(h, mi.implBody, includeSpans);
-                rev <- Cons(("I:" + intToStr(idx) + ":" + cn + ":" + mi.implName, fhFinishHex(h)), @rev)
-            })
-        },
-        _ -> (),
-    });
-    listRev(@rev)
-}
-
-pub def computeOutBucketHashesForMod(
-    modDefs: List Def,
-    inferredSchemes: Map String Scheme
-): List (String, String) =
-    computeOutBucketHashesForModEx(modDefs, inferredSchemes, false)
-
-// ============================================================================
-// Compact String-Pooled Binary Codec (`#sdri-v1`)
-// ============================================================================
-
-def swPutAttrs(w: CacheWriter, attrs: List DefAttr): Void =
-    putList(w, attrs, a -> match a {
-        AttrExport(o) -> { putTag(w, 0); putBin(w, o) },
-        AttrCtor(p) -> { putTag(w, 1); putI64(w, p) },
-        AttrCStruct -> putTag(w, 2),
-        AttrVerified -> putTag(w, 3),
-        AttrOpaque -> putTag(w, 4),
-        AttrDerived -> putTag(w, 5),
-    })
-
-def swPutStubDef(w: CacheWriter, d: Def): Void = {
-    putSym(w, d.ident);
-    putBool(w, match d.vis { VisPublic -> true, VisPrivate -> false });
-    swPutAttrs(w, d.attrs);
-    match d.item {
-        ItForm(f) -> {
-            putTag(w, 0);
-            putBin(w, f.annot);
-            match f.node {
-                ExAbs(ps, rt, effOpt, _) -> {
-                    putTag(w, 1);
-                    putBin(w, ps);
-                    putBin(w, rt);
-                    putBin(w, effOpt)
-                },
-                _ -> putTag(w, 0),
-            }
-        },
-        ItExtern(lnk, scm, noAlloc, isFnPtr) -> {
-            putTag(w, 1);
-            putSym(w, lnk);
-            putScheme(w, scm);
-            putBool(w, noAlloc);
-            putBool(w, isFnPtr)
-        },
-        ItAlias(ps, scm) -> {
-            putTag(w, 2);
-            putBin(w, ps);
-            putScheme(w, scm)
-        },
-        ItAlg(ps, vs) -> {
-            putTag(w, 3);
-            putBin(w, ps);
-            putList(w, vs, (v: VariantDef) -> {
-                putSym(w, v.vname);
-                match v.vbody {
-                    VarUnit -> putTag(w, 0),
-                    VarTuple(fs) -> { putTag(w, 1); putBin(w, fs) },
-                    VarStruct(fs) -> { putTag(w, 2); putBin(w, fs) },
-                }
-            })
-        },
-        ItConcept(isAuto, ps, supers, fundeps, ms) -> {
-            putTag(w, 4);
-            putBool(w, isAuto);
-            putBin(w, ps);
-            putBin(w, supers);
-            putBin(w, fundeps);
-            putList(w, ms, (m: MethodDecl) -> {
-                putSym(w, m.mname);
-                putScheme(w, m.mty);
-                putBool(w, match m.mdefault { Some(_) -> true, None -> false });
-                putBin(w, m.mparams)
-            })
-        },
-        ItInstance(isNeg, cn, targs, cs, impls) -> {
-            putTag(w, 5);
-            putBool(w, isNeg);
-            putSym(w, cn);
-            putBin(w, targs);
-            putBin(w, cs);
-            putList(w, impls, (mi: MethodImpl) -> putSym(w, mi.implName))
-        },
-        ItEffect(ps, ops) -> {
-            putTag(w, 6);
-            putBin(w, ps);
-            putList(w, ops, (op: EffectOpDecl) -> {
-                putSym(w, op.eopName);
-                putBin(w, op.eopParams);
-                putType(w, op.eopRetTy)
-            })
-        },
-    }
-}
-
-def srGetAttrs(r: CacheReader): List DefAttr =
-    getList(r, () -> {
-        let tag = getByte(r);
-        if (tag == 0) AttrExport(getBin(r))
-        else if (tag == 1) AttrCtor(getI64(r))
-        else if (tag == 2) AttrCStruct
-        else if (tag == 3) AttrVerified
-        else if (tag == 4) AttrOpaque
-        else if (tag == 5) AttrDerived
-        else { r.crOk <- false; AttrOpaque }
-    })
-
-def srGetStubDef(r: CacheReader): Def = {
-    let zsp = zeroStubSpan();
-    let id = getSym(r);
-    let vis = if (getBool(r)) VisPublic else VisPrivate;
-    let attrs = srGetAttrs(r);
-    let tag = getByte(r);
-    let item =
-        if (tag == 0) {
-            let ann = getBin(r);
-            let kind = getByte(r);
-            let node =
-                if (kind == 1) {
-                    let ps = getBin(r);
-                    let rt = getBin(r);
-                    let effOpt = getBin(r);
-                    ExAbs(ps, rt, effOpt, Form { pos: zsp, ty: ScmSlot, annot: None, node: ExLit(LitUnit) })
-                } else if (kind == 0) ExLit(LitUnit)
-                else { r.crOk <- false; ExLit(LitUnit) };
-            ItForm(Form { pos: zsp, ty: ScmSlot, annot: ann, node: node })
-        } else if (tag == 1) {
-            let lnk = getSym(r);
-            let scm = getScheme(r);
-            let noAlloc = getBool(r);
-            let isFnPtr = getBool(r);
-            ItExtern(lnk, scm, noAlloc, isFnPtr)
-        } else if (tag == 2) {
-            let ps = getBin(r);
-            let scm = getScheme(r);
-            ItAlias(ps, scm)
-        } else if (tag == 3) {
-            let ps = getBin(r);
-            let vs = getList(r, () -> {
-                let vnm = getSym(r);
-                let bt = getByte(r);
-                let vb =
-                    if (bt == 0) VarUnit
-                    else if (bt == 1) VarTuple(getBin(r))
-                    else if (bt == 2) VarStruct(getBin(r))
-                    else { r.crOk <- false; VarUnit };
-                VariantDef { vname: vnm, vbody: vb }
-            });
-            ItAlg(ps, vs)
-        } else if (tag == 4) {
-            let isAuto = getBool(r);
-            let ps = getBin(r);
-            let supers = getBin(r);
-            let fds = getBin(r);
-            let ms = getList(r, () -> {
-                let mnm = getSym(r);
-                let mty = getScheme(r);
-                let hasDef = getBool(r);
-                let mps = getBin(r);
-                let mdef =
-                    if (hasDef) Some(Form { pos: zsp, ty: ScmSlot, annot: None, node: ExLit(LitUnit) })
-                    else None;
-                MethodDecl { mname: mnm, mty: mty, mdefault: mdef, mparams: mps, mpos: zsp }
-            });
-            ItConcept(isAuto, ps, supers, fds, ms)
-        } else if (tag == 5) {
-            let isNeg = getBool(r);
-            let cn = getSym(r);
-            let targs = getBin(r);
-            let cs = getBin(r);
-            let impls = getList(r, () -> MethodImpl {
-                implName: getSym(r),
-                implBody: Form { pos: zsp, ty: ScmSlot, annot: None, node: ExLit(LitUnit) },
-            });
-            ItInstance(isNeg, cn, targs, cs, impls)
-        } else if (tag == 6) {
-            let ps = getBin(r);
-            let ops = getList(r, () -> EffectOpDecl {
-                eopName: getSym(r),
-                eopParams: getBin(r),
-                eopRetTy: getType(r),
-                eopPos: zsp,
-            });
-            ItEffect(ps, ops)
-        } else {
-            r.crOk <- false;
-            ItAlias(Nil, ScmSlot)
-        };
-    Def { ident: id, dpos: zsp, vis: vis, attrs: attrs, item: item }
-}
-
-instance BinCodec SdriModEntry {
-    def putBin(w, m) = {
-        putBin(w, m.smKey);
-        putBin(w, m.smPkgOwner);
-        putBin(w, m.smFileRelPath);
-        putBin(w, m.smCanonNorm);
-        putBin(w, m.smIsBuiltin);
-        putBin(w, m.smIsSynthetic);
-        putBin(w, m.smContentHash);
-        putBin(w, m.smModIfaceHash);
-        putBin(w, m.smDeps);
-        putBin(w, m.smExports);
-        putList(w, m.smStubDefs, d -> swPutStubDef(w, d));
-        putBin(w, m.smPubSigs);
-        putBin(w, m.smTransImpure);
-        putBin(w, m.smOutBucketHashes)
-    }
-    def getBin(r) = SdriModEntry {
-        smKey: getBin(r),
-        smPkgOwner: getBin(r),
-        smFileRelPath: getBin(r),
-        smCanonNorm: getBin(r),
-        smIsBuiltin: getBin(r),
-        smIsSynthetic: getBin(r),
-        smContentHash: getBin(r),
-        smModIfaceHash: getBin(r),
-        smDeps: getBin(r),
-        smExports: getBin(r),
-        smStubDefs: getList(r, () -> srGetStubDef(r)),
-        smPubSigs: getBin(r),
-        smTransImpure: getBin(r),
-        smOutBucketHashes: getBin(r),
-    }
-}
-
-def encodeSdriSnapshotBytes(snap: SdriSnapshot): Option String =
-    encodePoolFramed("sdri-v10", snap.ssSnapKey, 2048, w -> {
-        putBin(w, snap.ssMods);
-        putBin(w, snap.ssNegProbes);
-        putBin(w, snap.ssWarnings);
-        putBin(w, snap.ssDefGlobalCaps);
-        putBin(w, snap.ssInstGlobalCaps);
-        putBin(w, snap.ssDefPurity);
-        putBin(w, snap.ssConceptOwners);
-        putBin(w, snap.ssTypeOwners);
-        putBin(w, snap.ssAliasBodies);
-        putBin(w, snap.ssLegacyLibRoots);
-        putBin(w, snap.ssHasStdOption);
-        putBin(w, snap.ssHasStdResult)
-    })
-
-def decodeSdriSnapshotBytes(raw: String, expectedKey: String): Option SdriSnapshot =
-    decodePoolFramed(raw, "sdri-v10", expectedKey, 4000000, r ->
-        Some(SdriSnapshot {
-            ssSnapKey: expectedKey,
-            ssMods: getBin(r),
-            ssNegProbes: getBin(r),
-            ssWarnings: getBin(r),
-            ssDefGlobalCaps: getBin(r),
-            ssInstGlobalCaps: getBin(r),
-            ssDefPurity: getBin(r),
-            ssConceptOwners: getBin(r),
-            ssTypeOwners: getBin(r),
-            ssAliasBodies: getBin(r),
-            ssLegacyLibRoots: getBin(r),
-            ssHasStdOption: getBin(r),
-            ssHasStdResult: getBin(r),
-        })
-    )
-
-pub def writeSdriSnapshot(path: String, snap: SdriSnapshot): Void =
-    forEach(encodeSdriSnapshotBytes(snap), raw -> writeFileAtomicQuiet(path, raw))
-
-pub def tryReadSdriSnapshot(path: String, expectedKey: String): Option SdriSnapshot =
-    match readBoundedCacheFile(path, 67108864) {
-        None -> None,
-        Some(raw) -> match decodeSdriSnapshotBytes(raw, expectedKey) {
-            Some(snap) -> {
-                lazyTouchCacheFile(path);
-                Some(snap)
-            },
-            None -> None,
-        },
-    }
-
-/// Write an immutable content-addressed `.sdri` snapshot under `sdriDir` and return its 128-bit hex hash.
-pub def writeSdriSnapshotContentAddressed(sdriDir: String, snap: SdriSnapshot): String =
-    writeContentAddressed(sdriDir, "sdri_", ".sdri", encodeSdriSnapshotBytes(snap))
-
-/// Read and hash-verify an immutable content-addressed `.sdri` snapshot by its expected 128-bit hex hash.
-pub def tryReadSdriSnapshotByHash(sdriDir: String, expectedKey: String, expectedHash: String): Option SdriSnapshot =
-    readContentAddressed(sdriDir, "sdri_", ".sdri", expectedHash, 67108864, raw ->
-        decodeSdriSnapshotBytes(raw, expectedKey)
-    )
-
-// ============================================================================
-// Build `SdriSnapshot` After a Successful Full Load + Infer
-// ============================================================================
-
-def purityMapToSortedList(m: Map String (Bool, List String)): List (String, Bool, List String) = {
-    let rev: Cell (List (String, Bool, List String)) = cell Nil;
-    forEach(sortUniqueStrings(vecToList(mapKeys(m))), k ->
-        forEach(mapGet(m, k), ((imp, cs)) -> rev <- Cons((k, imp, cs), @rev))
-    );
-    listRev(@rev)
-}
-
-def collectTransImpureForPubSigs(pubSigs: List (String, String), impureSet: Map String Bool): List String = {
-    let rev: Cell (List String) = cell Nil;
-    forEach(pubSigs, ((id, _)) -> if (mapContains(impureSet, id)) rev <- Cons(id, @rev));
-    sortUniqueStrings(@rev)
-}
-
-def stripDefsToStubs(defs: List Def, inferredSchemes: Map String Scheme): Option (List Def) = {
-    let rev: Cell (List Def) = cell Nil;
-    let ok = cell true;
-    forEach(defs, (d: Def) -> if (@ok) {
-        let (sdOpt, sOk) = stripDefToStub(d, inferredSchemes);
-        if (!sOk) { ok <- false }
-        else forEach(sdOpt, sd -> rev <- Cons(sd, @rev))
-    });
-    if (@ok) Some(listRev(@rev)) else None
-}
-
-def capMapToSortedList(m: Map String (List (String, Type))): List (String, List (String, Type)) = {
-    let keys = sortUniqueStrings(vecToList(mapKeys(m)));
-    let rev: Cell (List (String, List (String, Type))) = cell Nil;
-    forEach(keys, k -> match mapGet(m, k) {
-        Some(ps) -> rev <- Cons((k, ps), @rev),
-        None -> (),
-    });
-    listRev(@rev)
-}
-
-def capPairsFingerprint(pairs: List (String, Type)): String = {
-    let h = fhNew();
-    let strs = sortUniqueStrings(listMap(pairs, ((gn, gty)) -> gn + "=" + typeToString(gty)));
-    fhUpdateInt(h, listLen(strs));
-    forEach(strs, s -> fhUpdateStr(h, s));
-    fhFinishHex(h)
-}
-
-def capMapsEqualOnKey(a: Map String (List (String, Type)), b: Map String (List (String, Type)), k: String): Bool =
-    match (mapGet(a, k), mapGet(b, k)) {
-        (None, None) -> true,
-        (Some(pa), Some(pb)) -> capPairsFingerprint(pa) == capPairsFingerprint(pb),
-        _ -> false,
-    }
-
-pub def buildSdriSnapshotFromRunEx(
-    snapKey: String,
-    meta: LoaderSnapMeta,
-    rawDefs: List Def,
-    skipSyntheticRootFid: Bool,
-    useProjLoader: Bool,
-    negProbes: List String,
-    postWarns: List String,
-    defGlobalCaps: Map String (List (String, Type)),
-    instGlobalCaps: Map String (List (String, Type)),
-    transImpureSet: Map String Bool,
-    actualPubSigsByFid: Map Int (List (String, String)),
-    recordedPurity: Map String (Bool, List String),
-    inferredSchemes: Map String Scheme,
-    includeOutBucketSpans: Bool
-): Option SdriSnapshot = {
-    let cPkgPfx = cachedPkgPrefix();
-    // Group rawDefs by fileId (preserving exact within-file order)
-    let defsByFid: Map Int (Cell (List Def)) = mapNew();
-    forEach(rawDefs, (d: Def) -> {
-        let fid = d.dpos.fileId;
-        let c = match mapGet(defsByFid, fid) {
-            Some(x) -> x,
-            None -> { let x = cell Nil; mapInsert(defsByFid, fid, x); x },
-        };
-        c <- Cons(d, @c)
-    });
-
-    let modsRev: Cell (List SdriModEntry) = cell Nil;
-    let allOk = cell true;
-    forEach(meta.lsmMods, (lms: LoaderModSnap) -> if (@allOk) {
-        let fid = lms.lmsFileId;
-        let isSyn = skipSyntheticRootFid && fid == 1;
-        match diagGetFile(fid) {
-            None -> { allOk <- false },
-            Some(sf) -> {
-                let mDefs = match mapGet(defsByFid, fid) {
-                    Some(c) -> listRev(@c),
-                    None -> Nil,
-                };
-                // Empty `smModIfaceHash` marks modules with unannotated visible defs: they can still
-                // serve as typed stubs when UNTOUCHED, while editing them falls back to full check.
-                let ifaceH = match computeModDefsIfaceHash(mDefs) {
-                    Some(h) -> h,
-                    None -> "",
-                };
-                let stubsOpt = stripDefsToStubs(mDefs, inferredSchemes);
-                match stubsOpt {
-                    None -> { allOk <- false },
-                    Some(stubs) -> {
-                        let modPubSigs = mapGet(actualPubSigsByFid, fid) ?? Nil;
-                        let canon = if (sf.sfIsBuiltinStdlib || isSyn) sf.sfPath else canonicalUnifyPath(sf.sfPath);
-                        let relPath =
-                            if (sf.sfIsBuiltinStdlib || isSyn) sf.sfPath
-                            else if (useProjLoader) normalizeLogicalPathForCacheKey(sf.sfPath, cPkgPfx)
-                            else sf.sfPath;
-                        let canonNorm =
-                            if (sf.sfIsBuiltinStdlib || isSyn) sf.sfPath
-                            else if (useProjLoader) normalizePathForCacheKey(canon, cPkgPfx)
-                            else canon;
-                        let cHash = fastHash128Hex(sf.sfContent);
-                        if (!sf.sfIsBuiltinStdlib && !isSyn && match loaderGetOverlay(sf.sfPath) { Some(_) -> false, None -> true }) {
-                            statCacheRecordContentHash(sf.sfPath, canon, cHash, true)
-                        };
-                        modsRev <- Cons(SdriModEntry {
-                            smKey: lms.lmsKey,
-                            smPkgOwner: lms.lmsPkgOwner,
-                            smFileRelPath: relPath,
-                            smCanonNorm: canonNorm,
-                            smIsBuiltin: sf.sfIsBuiltinStdlib,
-                            smIsSynthetic: isSyn,
-                            smContentHash: cHash,
-                            smModIfaceHash: ifaceH,
-                            smDeps: lms.lmsDeps,
-                            smExports: lms.lmsExports,
-                            smStubDefs: stubs,
-                            smPubSigs: modPubSigs,
-                            smTransImpure: collectTransImpureForPubSigs(modPubSigs, transImpureSet),
-                            smOutBucketHashes: computeOutBucketHashesForModEx(mDefs, inferredSchemes, includeOutBucketSpans),
-                        }, @modsRev)
-                    },
-                }
-            },
-        }
-    });
-
-    if (!@allOk) None
-    else {
-        let normNegs = sortUniqueStrings(
-            listMap(negProbes, np -> if (useProjLoader) normalizeLogicalPathForCacheKey(np, cPkgPfx) else np)
-        );
-        let encWarns = listMap(postWarns, w -> if (useProjLoader) encodeWarningForCache(w) else w);
-        let defCapsList = capMapToSortedList(defGlobalCaps);
-        let instCapsList = capMapToSortedList(instGlobalCaps);
-        Some(SdriSnapshot {
-            ssSnapKey: snapKey,
-            ssMods: listRev(@modsRev),
-            ssNegProbes: normNegs,
-            ssWarnings: encWarns,
-            ssDefGlobalCaps: defCapsList,
-            ssInstGlobalCaps: instCapsList,
-            ssDefPurity: purityMapToSortedList(recordedPurity),
-            ssConceptOwners: meta.lsmConceptOwners,
-            ssTypeOwners: meta.lsmTypeOwners,
-            ssAliasBodies: meta.lsmAliasBodies,
-            ssLegacyLibRoots: meta.lsmLegacyLibRoots,
-            ssHasStdOption: meta.lsmHasStdOption,
-            ssHasStdResult: meta.lsmHasStdResult,
-        })
-    }
-}
-
-pub def buildSdriSnapshotFromRun(
-    snapKey: String,
-    meta: LoaderSnapMeta,
-    rawDefs: List Def,
-    skipSyntheticRootFid: Bool,
-    useProjLoader: Bool,
-    negProbes: List String,
-    postWarns: List String,
-    defGlobalCaps: Map String (List (String, Type)),
-    instGlobalCaps: Map String (List (String, Type)),
-    transImpureSet: Map String Bool,
-    actualPubSigsByFid: Map Int (List (String, String)),
-    recordedPurity: Map String (Bool, List String),
-    inferredSchemes: Map String Scheme
-): Option SdriSnapshot =
-    buildSdriSnapshotFromRunEx(
-        snapKey, meta, rawDefs, skipSyntheticRootFid, useProjLoader, negProbes, postWarns,
-        defGlobalCaps, instGlobalCaps, transImpureSet, actualPubSigsByFid, recordedPurity, inferredSchemes, false
-    )
-
-/// Update dirty modules' content hashes, purity table, and warning list in an existing `SdriSnapshot`.
-pub def updateSdriSnapshotAfterHit(
-    snap: SdriSnapshot,
-    updatedModHashes: Map String String,
-    recordedPurity: Map String (Bool, List String),
-    useProjLoader: Bool,
-    newPostWarns: List String
-): SdriSnapshot = {
-    let newMods = listMap(snap.ssMods, (m: SdriModEntry) -> match mapGet(updatedModHashes, m.smKey) {
-        Some(nh) -> SdriModEntry { ..m, smContentHash: nh },
-        None -> m,
-    });
-    let encWarns = listMap(newPostWarns, w -> if (useProjLoader) encodeWarningForCache(w) else w);
-    SdriSnapshot { ..snap, ssMods: newMods, ssWarnings: encWarns, ssDefPurity: purityMapToSortedList(recordedPurity) }
-}
-
-/// Update an existing `SdriSnapshot` after an incremental `sidra check` hit (including BFS
-/// interface/export updates, refreshed stubs/pubSigs/outBucketHashes, global caps, and purity).
-pub def updateSdriSnapshotAfterCheckHit(
-    snap: SdriSnapshot,
-    hit: SdriInferHit,
-    useProjLoader: Bool
-): SdriSnapshot = {
-    let newMods = listMap(snap.ssMods, (m: SdriModEntry) ->
-        match mapGet(hit.sihLoadedModRawDefs, m.smKey) {
-            None -> m,
-            Some(qDefs) -> {
-                let nh = mapGet(hit.sihUpdatedHashes, m.smKey) ?? m.smContentHash;
-                let newIfaceH = computeModDefsIfaceHash(qDefs) ?? "";
-                let newExps = mapGet(hit.sihUpdatedExports, m.smKey) ?? m.smExports;
-                let newStubs = mapGet(hit.sihUpdatedStubs, m.smKey) ?? m.smStubDefs;
-                let newPubSigs = mapGet(hit.sihUpdatedPubSigs, m.smKey) ?? m.smPubSigs;
-                SdriModEntry {
-                    ..m,
-                    smContentHash: nh,
-                    smModIfaceHash: newIfaceH,
-                    smExports: newExps,
-                    smStubDefs: newStubs,
-                    smPubSigs: newPubSigs,
-                    smTransImpure: collectTransImpureForPubSigs(newPubSigs, hit.sihFinalImpure),
-                    smOutBucketHashes: computeOutBucketHashesForMod(qDefs, hit.sihFinalSchemes),
-                }
-            },
-        }
-    );
-    let encWarns = listMap(hit.sihFinalWarnings, w -> if (useProjLoader) encodeWarningForCache(w) else w);
-    SdriSnapshot {
-        ..snap,
-        ssMods: newMods,
-        ssWarnings: encWarns,
-        ssDefGlobalCaps: capMapToSortedList(hit.sihFinalDefGlobalCaps),
-        ssInstGlobalCaps: capMapToSortedList(hit.sihFinalInstGlobalCaps),
-        ssDefPurity: purityMapToSortedList(hit.sihRecordedPurity),
-    }
-}
-
-pub def sdriDecodeWarnings(snap: SdriSnapshot, useProjLoader: Bool): List String =
-    listMap(snap.ssWarnings, w -> if (useProjLoader) decodeWarningFromCache(w) else w)
-
-// ============================================================================
-// Incremental Module Check / Infer Fast-Path Using `.sdri` Snapshot
-// ============================================================================
-
 pub data SdriInferHit {
     sihDirtyKeys: List String,
     sihLoadedKeys: List String,
@@ -1103,14 +121,722 @@ pub data SdriCheckResult {
     SdriFallback,
 }
 
+/// Unified worktree-relocated file & negative-probe freshness verifier shared by
+/// `#sdrmeta-check-v6`, `#sdri-v10`, and `#sdrcgu-v10`.
+pub data FreshnessVerifier {
+    fvReloc: PathRelocator,
+    fvCanonRoots: Map String Bool,
+    fvDirCache: Map String (Option (Map String Bool)),
+    fvUseOverlay: Bool,
+}
+
+pub data ModFreshnessScan {
+    mfsDirty: List (SdriModEntry, String, String),
+    mfsCleanRootCount: Int,
+    mfsTotalRootCount: Int,
+}
+
+pub def mkFreshnessVerifier(
+    relocate: Bool, canonRoots: Map String Bool, useOverlay: Bool
+): FreshnessVerifier = FreshnessVerifier {
+    fvReloc: mkPathRelocator(relocate, cachedPkgPrefix()),
+    fvCanonRoots: canonRoots,
+    fvDirCache: mapNew(),
+    fvUseOverlay: useOverlay,
+}
+
+pub def fvFileExists(fv: FreshnessVerifier, realPath: String): Bool =
+    if (fv.fvUseOverlay) overlayExactFileExistsUnderRootsCached(realPath, fv.fvCanonRoots, fv.fvDirCache)
+    else exactCaseFileExistsUnderRootsCached(realPath, fv.fvCanonRoots, fv.fvDirCache)
+
+pub def fvVerifyNegProbes(fv: FreshnessVerifier, negProbes: List String): Bool =
+    all(negProbes, np -> !fvFileExists(fv, prExpand(fv.fvReloc, np)))
+
+pub def fvCheckFileHash(
+    fv: FreshnessVerifier, storedPath: String, storedCanon: String
+): Option (String, String) = {
+    let realPath = prExpand(fv.fvReloc, storedPath);
+    if (prCanon(fv.fvReloc, canonicalUnifyPath(realPath)) != storedCanon || !fvFileExists(fv, realPath)) None
+    else {
+        let hashOpt =
+            if (fv.fvUseOverlay) match loaderGetOverlay(realPath) {
+                Some(ovSrc) -> Some(fastHash128Hex(ovSrc)),
+                None -> statCachedFileHash128(realPath, true),
+            } else statCachedFileHash128(realPath, true);
+        match hashOpt {
+            Some(h) -> Some((realPath, h)),
+            None -> None,
+        }
+    }
+}
+
+pub def isEditableModOwner(pkgOwner: String, rootSpec: PkgSpec): Bool =
+    pkgOwner == "" || (rootSpec.entryLibraryId != "" && pkgOwner == rootSpec.entryLibraryId)
+
+/// Verify all negative probes and classify editable vs untouched modules in `snap`.
+pub def scanSdriModFreshness(
+    fv: FreshnessVerifier, snap: SdriSnapshot, rootSpec: PkgSpec
+): Option ModFreshnessScan =
+    if (!fvVerifyNegProbes(fv, snap.ssNegProbes)) None
+    else {
+        let dirtyRev: Cell (List (SdriModEntry, String, String)) = cell Nil;
+        let cleanRoot = cell 0;
+        let totalRoot = cell 0;
+        let scanOk = cell true;
+        forEach(snap.ssMods, (m: SdriModEntry) -> if (@scanOk && !m.smIsBuiltin && !m.smIsSynthetic) {
+            let isEditable = isEditableModOwner(m.smPkgOwner, rootSpec);
+            if (isEditable) totalRoot <- @totalRoot + 1;
+            match fvCheckFileHash(fv, m.smFileRelPath, m.smCanonNorm) {
+                None -> { scanOk <- false },
+                Some((realPath, curHash)) ->
+                    if (curHash == m.smContentHash) { if (isEditable) cleanRoot <- @cleanRoot + 1 }
+                    else if (!isEditable) { scanOk <- false }
+                    else dirtyRev <- Cons((m, realPath, curHash), @dirtyRev),
+            }
+        });
+        if (!@scanOk) None
+        else Some(ModFreshnessScan { mfsDirty: listRev(@dirtyRev), mfsCleanRootCount: @cleanRoot, mfsTotalRootCount: @totalRoot })
+    }
+
+/// Base `CheckCacheCtx` constructor shared by `sdri_cache` and `query_cache`.
+pub def mkBaseCheckCacheCtx(
+    filePkgTags: Map Int String, rootFiles: Map Int Bool, requireCachedForm: Bool
+): CheckCacheCtx = CheckCacheCtx {
+    ccFilePkgTags: filePkgTags,
+    ccOnInstancesReady: (_, _) -> (),
+    ccOnPass5Ready: (_, _, _, _, _, _) -> (),
+    ccOnErasedDefs: _ -> (),
+    ccRequireCachedForm: requireCachedForm,
+    ccCachedForms: mapNew(),
+    ccRootFiles: rootFiles,
+    ccHasExpectedPubSigs: cell false,
+    ccExpectedPubSigs: mapNew(),
+    ccActualPubSigs: mapNew(),
+    ccRootSigDiverged: cell false,
+    ccSkipDefs: mapNew(),
+    ccSkipPurity: mapNew(),
+    ccSkipConceptFiles: mapNew(),
+    ccWatchPkgs: mapNew(),
+    ccPkgHasUnann: mapNew(),
+    ccRecordedDefs: mapNew(),
+    ccRecordedQueries: mapNew(),
+    ccRecordedPurity: mapNew(),
+    ccConceptClean: mapNew(),
+    ccDidObserve: cell false,
+    ccStubDefs: mapNew(),
+    ccStubTouched: cell false,
+    ccExtraDefGlobalCaps: mapNew(),
+    ccExtraInstGlobalCaps: mapNew(),
+    ccRecordAllPurity: true,
+    ccOnInferSnapshot: (_, _, _, _, _, _) -> (),
+}
+
+// ============================================================================
+// Interface Hashing & Stub Stripping
+// ============================================================================
+
+def zeroStubSpan(): Span = Span { fileId: -1, start: 0, end: 0 }
+
+def isVisibleDef(d: Def): Bool = match d.vis {
+    VisPublic -> true,
+    VisPrivate -> !strContains(d.ident, "."),
+}
+
+def isFormAbsNode(f: Form): Bool = match f.node {
+    ExAbs(_, _, _, _) -> true,
+    ExContract(_, inner) -> match inner.node { ExAbs(_, _, _, _) -> true, _ -> false },
+    _ -> false,
+}
+
+def stubNodeForForm(f: Form): Form = {
+    let zsp = zeroStubSpan();
+    let unit = Form { pos: zsp, ty: ScmSlot, annot: None, node: ExLit(LitUnit) };
+    if (isFormAbsNode(f)) Form { pos: zsp, ty: ScmSlot, annot: None, node: ExAbs(Nil, None, None, unit) }
+    else unit
+}
+
+def isSimpleStubForm(f: Form): Option Form = {
+    let zsp = zeroStubSpan();
+    match f.annot {
+        Some(ann) -> { let s = stubNodeForForm(f); Some(Form { ..s, annot: Some(ann) }) },
+        None -> match explicitSigUnwrapped(f) {
+            Some(_) -> match (match f.node { ExContract(_, inner) -> inner.node, other -> other }) {
+                ExAbs(ps, rt, effOpt, _) ->
+                    Some(Form { pos: zsp, ty: ScmSlot, annot: None, node: ExAbs(ps, rt, effOpt, Form { pos: zsp, ty: ScmSlot, annot: None, node: ExLit(LitUnit) }) }),
+                _ -> None,
+            },
+            None -> None,
+        },
+    }
+}
+
+def normStubModeVar(v: String, ren: Map String String, nextM: Cell Int, nextE: Cell Int): String = {
+    let alloc = (pfx: String, ctr: Cell Int) -> match mapGet(ren, v) {
+        Some(nm) -> nm,
+        None -> { let i = @ctr; ctr <- i + 1; let nm = pfx + intToStr(i); mapInsert(ren, v, nm); nm },
+    };
+    if (isModeVarName(v)) alloc(".$m", nextM)
+    else if (isEffVarName(v)) alloc(".$e", nextE)
+    else v
+}
+
+def normStubModeTy(ty: Type, ren: Map String String, nextM: Cell Int, nextE: Cell Int): Type =
+    mapTypeOpt(ty, false, t -> match t {
+        TyFresh(s) -> Some(TyVar(normStubModeVar(freshSlotName(s), ren, nextM, nextE))),
+        TyVar(v) -> { let nv = normStubModeVar(v, ren, nextM, nextE); if (nv == v) None else Some(TyVar(nv)) },
+        _ -> None,
+    }) ?? ty
+
+def stubTypeFullKey(ty: Type): String = match ty {
+    TyVoid -> "V",
+    TyVar(v) -> "v:" + v,
+    TyFresh(s) -> "v:" + freshSlotName(s),
+    TyCon(c) -> "c:" + c,
+    TyTuple(es) -> "T(" + strJoin(listMap(es, stubTypeFullKey), ",") + ")",
+    TyArr(m, eff, ps, r) -> "A[" + stubTypeFullKey(m) + "/" + stubTypeFullKey(eff) + "](" + strJoin(listMap(ps, stubTypeFullKey), ",") + ")->" + stubTypeFullKey(r),
+    TyComp(b, a) -> "C(" + stubTypeFullKey(b) + "," + stubTypeFullKey(a) + ")",
+}
+
+def sortConstraintsCanon(cs: List ConstraintSpec): List ConstraintSpec = {
+    let insert = (sorted: List (String, ConstraintSpec), key: String, c: ConstraintSpec) -> {
+        let rev = cell Nil;
+        let cur = cell sorted;
+        let inserted = cell false;
+        while (match @cur { Nil -> false, _ -> true }) {
+            match @cur {
+                Cons((k, v), rest) -> {
+                    cur <- rest;
+                    if (!@inserted && key == k) { rev <- Cons((k, v), @rev); inserted <- true }
+                    else if (!@inserted && key < k) { rev <- Cons((k, v), Cons((key, c), @rev)); inserted <- true }
+                    else rev <- Cons((k, v), @rev)
+                },
+                Nil -> (),
+            }
+        };
+        listRev(if (@inserted) @rev else Cons((key, c), @rev))
+    };
+    let acc: Cell (List (String, ConstraintSpec)) = cell Nil;
+    forEach(cs, (c: ConstraintSpec) -> acc <- insert(@acc, c.conceptName + "(" + strJoin(listMap(c.typeArgs, stubTypeFullKey), ",") + ")", c));
+    listMap(@acc, ((_, c)) -> c)
+}
+
+def normalizeStubSchemeModeVars(scm: Scheme): Scheme = {
+    let ren: Map String String = mapNew();
+    let nextM = cell 0;
+    let nextE = cell 0;
+    let ntOf = t -> normStubModeTy(t, ren, nextM, nextE);
+    let dedupVars = (vs: List String) -> {
+        let acc = cell Nil;
+        forEach(vs, v -> acc <- addUniqueStr(@acc, normStubModeVar(v, ren, nextM, nextE)));
+        sortUniqueStrings(@acc)
+    };
+    match scm {
+        ScmSlot -> ScmSlot,
+        ScmMono(t) -> ScmMono(ntOf(t)),
+        ScmPoly(vs, t) -> { let nt = ntOf(t); ScmPoly(dedupVars(vs), nt) },
+        ScmPolyConstrained(vs, cs, t) -> {
+            let nt = ntOf(t);
+            let ncs = sortConstraintsCanon(listMap(cs, (c: ConstraintSpec) -> ConstraintSpec {
+                conceptName: c.conceptName, typeArgs: listMap(c.typeArgs, ntOf),
+            }));
+            ScmPolyConstrained(dedupVars(vs), ncs, nt)
+        },
+    }
+}
+
+def stubFormWithAnnot(f: Form, ann: Scheme): Form = {
+    let s = stubNodeForForm(f);
+    Form { ..s, annot: Some(normalizeStubSchemeModeVars(ann)) }
+}
+
+def typeHasSharedModeOrOpaqueCap(ty: Type, seenModes: Map String Bool): Bool = {
+    let checkMode = (v: String) ->
+        if (isModeVarName(v)) { if (mapContains(seenModes, v)) true else { mapInsert(seenModes, v, true); false } }
+        else false;
+    match ty {
+        TyCon(n) -> isOpaqueCapName(n) || n == "$PureCap",
+        TyVar(v) -> isEffVarName(v) || checkMode(v),
+        TyFresh(s) -> checkMode(freshSlotName(s)),
+        TyArr(m, eff, ps, r) ->
+            !isEffEmptyType(eff)
+            || typeHasSharedModeOrOpaqueCap(m, seenModes)
+            || typeHasSharedModeOrOpaqueCap(eff, seenModes)
+            || any(ps, p -> typeHasSharedModeOrOpaqueCap(p, seenModes))
+            || typeHasSharedModeOrOpaqueCap(r, seenModes),
+        TyTuple(es) -> any(es, e -> typeHasSharedModeOrOpaqueCap(e, seenModes)),
+        TyComp(b, a) -> typeHasSharedModeOrOpaqueCap(b, seenModes) || typeHasSharedModeOrOpaqueCap(a, seenModes),
+        TyVoid -> false,
+    }
+}
+
+def stripDefToStub(d: Def, inferredSchemes: Map String Scheme): (Option Def, Bool) = {
+    let zsp = zeroStubSpan();
+    let unit = Form { pos: zsp, ty: ScmSlot, annot: None, node: ExLit(LitUnit) };
+    let mkStub = (item) -> (Some(Def { ident: d.ident, dpos: zsp, vis: d.vis, attrs: d.attrs, item: item }), true);
+    match d.item {
+        ItForm(f) -> {
+            let needsFull = match mapGet(inferredSchemes, d.ident) {
+                Some(scm) -> match schemeConstraints(scm) { Cons(_, _) -> true, Nil -> typeHasSharedModeOrOpaqueCap(schemeBody(scm), mapNew()) },
+                None -> false,
+            };
+            let fromInferred = () ->
+                if (!isVisibleDef(d)) (None, true)
+                else match mapGet(inferredSchemes, d.ident) {
+                    Some(scm) -> mkStub(ItForm(stubFormWithAnnot(f, scm))),
+                    None -> (None, false),
+                };
+            if (needsFull) fromInferred()
+            else match isSimpleStubForm(f) { Some(sf) -> mkStub(ItForm(sf)), None -> fromInferred() }
+        },
+        ItExtern(lnk, scm, noAlloc, isFnPtr) -> mkStub(ItExtern(lnk, scm, noAlloc, isFnPtr)),
+        ItAlias(ps, scm) -> mkStub(ItAlias(ps, scm)),
+        ItAlg(ps, vs) -> mkStub(ItAlg(ps, vs)),
+        ItConcept(isAuto, ps, supers, fundeps, ms) -> mkStub(ItConcept(isAuto, ps, supers, fundeps, listMap(ms, (m: MethodDecl) ->
+            MethodDecl { mname: m.mname, mty: m.mty, mdefault: match m.mdefault { None -> None, Some(_) -> Some(unit) }, mparams: m.mparams, mpos: zsp }
+        ))),
+        ItInstance(isNeg, cn, targs, cs, impls) -> mkStub(ItInstance(isNeg, cn, targs, cs, listMap(impls, (mi: MethodImpl) ->
+            MethodImpl { implName: mi.implName, implBody: unit }
+        ))),
+        ItEffect(ps, ops) -> mkStub(ItEffect(ps, listMap(ops, (op: EffectOpDecl) ->
+            EffectOpDecl { eopName: op.eopName, eopParams: op.eopParams, eopRetTy: op.eopRetTy, eopPos: zsp }
+        ))),
+    }
+}
+
+def sHashTypeConceptAliasItem(h: FastHash, d: Def, includeConceptDefaultBody: Bool): Void = {
+    let vis = isVisibleDef(d);
+    let hashMeta = () -> { fhUpdateStr(h, d.ident); fhUpdateBool(h, vis); hashAttrs(h, d.attrs) };
+    match d.item {
+        ItAlias(ps, scm) -> { fhUpdateByte(h, 3); hashMeta(); hashAliasFields(h, ps, scm) },
+        ItAlg(ps, vs) -> {
+            fhUpdateByte(h, 4); hashMeta(); hashStrList(h, ps);
+            hashList(h, vs, (v: VariantDef) -> {
+                fhUpdateStr(h, v.vname);
+                match v.vbody {
+                    VarUnit -> fhUpdateByte(h, 0),
+                    VarTuple(fs) -> { fhUpdateByte(h, 1); hashFieldDecls(h, fs) },
+                    VarStruct(fs) -> { fhUpdateByte(h, 2); hashFieldDecls(h, fs) },
+                }
+            })
+        },
+        ItConcept(isAuto, ps, supers, fundeps, ms) -> {
+            fhUpdateByte(h, 5); fhUpdateBool(h, isAuto); hashMeta(); hashStrList(h, ps);
+            hashList(h, supers, sc -> hashConstraint(h, sc));
+            hashFunDeps(h, fundeps);
+            hashList(h, ms, (m: MethodDecl) -> {
+                fhUpdateStr(h, m.mname); hashScheme(h, m.mty);
+                if (!includeConceptDefaultBody) hashStrList(h, m.mparams);
+                match m.mdefault {
+                    None -> fhUpdateByte(h, 0),
+                    Some(df) -> { fhUpdateByte(h, 1); if (includeConceptDefaultBody) hashFormShape(h, df) },
+                }
+            })
+        },
+        ItInstance(isNeg, cn, targs, cs, impls) -> {
+            fhUpdateByte(h, 6); fhUpdateBool(h, isNeg); hashMeta(); fhUpdateStr(h, cn);
+            hashList(h, targs, t -> hashType(h, t));
+            hashList(h, cs, c -> hashConstraint(h, c));
+            hashList(h, impls, (mi: MethodImpl) -> fhUpdateStr(h, mi.implName))
+        },
+        ItEffect(ps, ops) -> { fhUpdateByte(h, 7); hashMeta(); hashEffectDecls(h, ps, ops) },
+        _ -> (),
+    }
+}
+
+pub def computeModDefsIfaceHash(modDefs: List Def): Option String = {
+    let h = fhNew();
+    fhUpdateStr(h, "sdri-mod-iface-v3");
+    let ok = cell true;
+    forEach(modDefs, (d: Def) -> if (@ok) {
+        let vis = isVisibleDef(d);
+        match d.item {
+            ItForm(f) ->
+                if (vis) {
+                    fhUpdateByte(h, 1); fhUpdateStr(h, d.ident);
+                    fhUpdateBool(h, match d.vis { VisPublic -> true, VisPrivate -> false });
+                    hashAttrs(h, d.attrs);
+                    fhUpdateBool(h, formHasContractOrAssert(f));
+                    fhUpdateBool(h, !isFormAbsNode(f));
+                    match f.annot {
+                        Some(ann) -> { fhUpdateByte(h, 1); hashScheme(h, ann) },
+                        None -> match explicitSigUnwrapped(f) {
+                            Some(rs) -> { fhUpdateByte(h, 2); hashScheme(h, rs) },
+                            None -> { ok <- false },
+                        },
+                    }
+                } else if (any(d.attrs, a -> match a { AttrExport(_) -> true, AttrCtor(_) -> true, _ -> false })) {
+                    fhUpdateByte(h, 11); fhUpdateStr(h, d.ident); hashAttrs(h, d.attrs)
+                },
+            ItExtern(lnk, scm, noAlloc, isFnPtr) -> {
+                fhUpdateByte(h, 2); fhUpdateStr(h, d.ident); fhUpdateBool(h, vis);
+                hashAttrs(h, d.attrs); hashExternFields(h, lnk, scm, noAlloc, isFnPtr)
+            },
+            _ -> sHashTypeConceptAliasItem(h, d, true),
+        }
+    });
+    if (@ok) Some(fhFinishHex(h)) else None
+}
+
+def hasNonModeTyVarSdri(ty: Type): Bool = match ty {
+    TyVoid -> false,
+    TyCon(_) -> false,
+    TyVar(_) -> true,
+    TyFresh(_) -> true,
+    TyComp(b, a) -> hasNonModeTyVarSdri(b) || hasNonModeTyVarSdri(a),
+    TyTuple(es) -> any(es, hasNonModeTyVarSdri),
+    TyArr(_, eff, ps, r) -> hasNonModeTyVarSdri(eff) || any(ps, hasNonModeTyVarSdri) || hasNonModeTyVarSdri(r),
+}
+
+def isSchemePolySdri(scm: Scheme): Bool = match scm {
+    ScmSlot -> false,
+    ScmPolyConstrained(_, Cons(_, _), _) -> true,
+    _ -> hasNonModeTyVarSdri(schemeBody(scm)),
+}
+
+def hashFormOutBucket(sp: Span, f: Form, includeSpans: Bool): String = {
+    let h = fhNew();
+    if (includeSpans) { let (ln, col) = diagSpanLineCol(sp); fhUpdateInt(h, ln); fhUpdateInt(h, col) };
+    hashFormShapeEx(h, f, includeSpans);
+    fhFinishHex(h)
+}
+
+pub def computeOutBucketHashesForModEx(
+    modDefs: List Def, inferredSchemes: Map String Scheme, includeSpans: Bool
+): List (String, String) = {
+    let rev: Cell (List (String, String)) = cell Nil;
+    let instIdx = cell 0;
+    forEach(modDefs, (d: Def) -> match d.item {
+        ItForm(f) -> {
+            let isPoly =
+                (match mapGet(inferredSchemes, d.ident) { Some(infScm) -> isSchemePolySdri(infScm), None -> false })
+                || match (match f.annot { Some(a) -> Some(a), None -> explicitSigUnwrapped(f) }) {
+                    Some(ScmPoly(_, _)) -> true, Some(ScmPolyConstrained(_, _, _)) -> true, _ -> false,
+                };
+            let hasExpOrCtor = any(d.attrs, a -> match a { AttrExport(_) -> true, AttrCtor(_) -> true, _ -> false });
+            if (!isFormAbsNode(f) || isPoly || d.ident == "main" || hasExpOrCtor)
+                rev <- Cons(("F:" + d.ident, hashFormOutBucket(d.dpos, f, includeSpans)), @rev)
+        },
+        ItInstance(_, cn, _, _, impls) -> {
+            let idx = @instIdx; instIdx <- idx + 1;
+            forEach(impls, (mi: MethodImpl) ->
+                rev <- Cons(("I:" + intToStr(idx) + ":" + cn + ":" + mi.implName, hashFormOutBucket(d.dpos, mi.implBody, includeSpans)), @rev)
+            )
+        },
+        _ -> (),
+    });
+    listRev(@rev)
+}
+
+pub def computeOutBucketHashesForMod(modDefs: List Def, inferredSchemes: Map String Scheme): List (String, String) =
+    computeOutBucketHashesForModEx(modDefs, inferredSchemes, false)
+
+// ============================================================================
+// Compact String-Pooled Binary Codec (`#sdri-v10`)
+// ============================================================================
+
+def swPutStubDef(w: CacheWriter, d: Def): Void = {
+    putSym(w, d.ident);
+    putBool(w, match d.vis { VisPublic -> true, VisPrivate -> false });
+    putBin(w, d.attrs);
+    match d.item {
+        ItForm(f) -> {
+            putTag(w, 0); putBin(w, f.annot);
+            match f.node {
+                ExAbs(ps, rt, effOpt, _) -> { putTag(w, 1); putBin(w, ps); putBin(w, rt); putBin(w, effOpt) },
+                _ -> putTag(w, 0),
+            }
+        },
+        ItExtern(lnk, scm, noAlloc, isFnPtr) -> { putTag(w, 1); putSym(w, lnk); putScheme(w, scm); putBool(w, noAlloc); putBool(w, isFnPtr) },
+        ItAlias(ps, scm) -> { putTag(w, 2); putBin(w, ps); putScheme(w, scm) },
+        ItAlg(ps, vs) -> { putTag(w, 3); putBin(w, ps); putBin(w, vs) },
+        ItConcept(isAuto, ps, supers, fundeps, ms) -> {
+            putTag(w, 4); putBool(w, isAuto); putBin(w, ps); putBin(w, supers); putBin(w, fundeps);
+            putList(w, ms, (m: MethodDecl) -> {
+                putSym(w, m.mname); putScheme(w, m.mty);
+                putBool(w, match m.mdefault { Some(_) -> true, None -> false });
+                putBin(w, m.mparams)
+            })
+        },
+        ItInstance(isNeg, cn, targs, cs, impls) -> {
+            putTag(w, 5); putBool(w, isNeg); putSym(w, cn); putBin(w, targs); putBin(w, cs);
+            putList(w, impls, (mi: MethodImpl) -> putSym(w, mi.implName))
+        },
+        ItEffect(ps, ops) -> {
+            putTag(w, 6); putBin(w, ps);
+            putList(w, ops, (op: EffectOpDecl) -> { putSym(w, op.eopName); putBin(w, op.eopParams); putType(w, op.eopRetTy) })
+        },
+    }
+}
+
+def srGetStubDef(r: CacheReader): Def = {
+    let zsp = zeroStubSpan();
+    let unit = Form { pos: zsp, ty: ScmSlot, annot: None, node: ExLit(LitUnit) };
+    let id = getSym(r);
+    let vis = if (getBool(r)) VisPublic else VisPrivate;
+    let attrs = getBin(r);
+    let tag = getByte(r);
+    let item =
+        if (tag == 0) {
+            let ann = getBin(r);
+            let kind = getByte(r);
+            let node =
+                if (kind == 1) { let ps = getBin(r); let rt = getBin(r); ExAbs(ps, rt, getBin(r), unit) }
+                else if (kind == 0) ExLit(LitUnit)
+                else { r.crOk <- false; ExLit(LitUnit) };
+            ItForm(Form { pos: zsp, ty: ScmSlot, annot: ann, node: node })
+        } else if (tag == 1) { let lnk = getSym(r); let scm = getScheme(r); let na = getBool(r); ItExtern(lnk, scm, na, getBool(r)) }
+        else if (tag == 2) { let ps = getBin(r); ItAlias(ps, getScheme(r)) }
+        else if (tag == 3) { let ps = getBin(r); ItAlg(ps, getBin(r)) }
+        else if (tag == 4) {
+            let isAuto = getBool(r); let ps = getBin(r); let supers = getBin(r); let fds = getBin(r);
+            let ms = getList(r, () -> {
+                let mnm = getSym(r); let mty = getScheme(r); let hasDef = getBool(r);
+                MethodDecl { mname: mnm, mty: mty, mdefault: if (hasDef) Some(unit) else None, mparams: getBin(r), mpos: zsp }
+            });
+            ItConcept(isAuto, ps, supers, fds, ms)
+        } else if (tag == 5) {
+            let isNeg = getBool(r); let cn = getSym(r); let targs = getBin(r); let cs = getBin(r);
+            ItInstance(isNeg, cn, targs, cs, getList(r, () -> MethodImpl { implName: getSym(r), implBody: unit }))
+        } else if (tag == 6) {
+            let ps = getBin(r);
+            ItEffect(ps, getList(r, () -> {
+                let en = getSym(r); let ep = getBin(r);
+                EffectOpDecl { eopName: en, eopParams: ep, eopRetTy: getType(r), eopPos: zsp }
+            }))
+        } else { r.crOk <- false; ItAlias(Nil, ScmSlot) };
+    Def { ident: id, dpos: zsp, vis: vis, attrs: attrs, item: item }
+}
+
+instance BinCodec SdriModEntry {
+    def putBin(w, m) = {
+        putBin(w, m.smKey); putBin(w, m.smPkgOwner); putBin(w, m.smFileRelPath); putBin(w, m.smCanonNorm);
+        putBin(w, m.smIsBuiltin); putBin(w, m.smIsSynthetic); putBin(w, m.smContentHash); putBin(w, m.smModIfaceHash);
+        putBin(w, m.smDeps); putBin(w, m.smExports); putList(w, m.smStubDefs, d -> swPutStubDef(w, d));
+        putBin(w, m.smPubSigs); putBin(w, m.smTransImpure); putBin(w, m.smOutBucketHashes)
+    }
+    def getBin(r) = {
+        let k = getBin(r); let po = getBin(r); let rp = getBin(r); let cn = getBin(r);
+        let ib = getBin(r); let isy = getBin(r); let ch = getBin(r); let ih = getBin(r);
+        let ds = getBin(r); let ex = getBin(r); let st = getList(r, () -> srGetStubDef(r));
+        let ps = getBin(r); let ti = getBin(r);
+        SdriModEntry {
+            smKey: k, smPkgOwner: po, smFileRelPath: rp, smCanonNorm: cn, smIsBuiltin: ib, smIsSynthetic: isy,
+            smContentHash: ch, smModIfaceHash: ih, smDeps: ds, smExports: ex, smStubDefs: st,
+            smPubSigs: ps, smTransImpure: ti, smOutBucketHashes: getBin(r),
+        }
+    }
+}
+
+def sdriArtifactSpec(): ArtifactSpec =
+    ArtifactSpec { asPrefix: "sdri_", asExt: ".sdri", asMagic: "sdri-v10", asMaxBytes: 67108864 }
+
+def writeSdriBody(w: CacheWriter, snap: SdriSnapshot): Void = {
+    putBin(w, snap.ssMods); putBin(w, snap.ssNegProbes); putBin(w, snap.ssWarnings);
+    putBin(w, snap.ssDefGlobalCaps); putBin(w, snap.ssInstGlobalCaps); putBin(w, snap.ssDefPurity);
+    putBin(w, snap.ssConceptOwners); putBin(w, snap.ssTypeOwners); putBin(w, snap.ssAliasBodies);
+    putBin(w, snap.ssLegacyLibRoots); putBin(w, snap.ssHasStdOption); putBin(w, snap.ssHasStdResult)
+}
+
+def readSdriBody(r: CacheReader, expectedKey: String): Option SdriSnapshot = {
+    let mods = getBin(r); let negs = getBin(r); let warns = getBin(r);
+    let dcaps = getBin(r); let icaps = getBin(r); let pur = getBin(r);
+    let cown = getBin(r); let town = getBin(r); let als = getBin(r);
+    let legs = getBin(r); let hopt = getBin(r);
+    Some(SdriSnapshot {
+        ssSnapKey: expectedKey, ssMods: mods, ssNegProbes: negs, ssWarnings: warns,
+        ssDefGlobalCaps: dcaps, ssInstGlobalCaps: icaps, ssDefPurity: pur,
+        ssConceptOwners: cown, ssTypeOwners: town, ssAliasBodies: als,
+        ssLegacyLibRoots: legs, ssHasStdOption: hopt, ssHasStdResult: getBin(r),
+    })
+}
+
+pub def writeSdriSnapshot(path: String, snap: SdriSnapshot): Void =
+    writePooledArtifact(path, "sdri-v10", snap.ssSnapKey, 2048, w -> writeSdriBody(w, snap))
+
+pub def tryReadSdriSnapshot(path: String, expectedKey: String): Option SdriSnapshot =
+    readPooledArtifact(path, "sdri-v10", expectedKey, 67108864, 4000000, r -> readSdriBody(r, expectedKey))
+
+pub def writeSdriSnapshotContentAddressed(sdriDir: String, snap: SdriSnapshot): String =
+    writePooledCaArtifact(sdriDir, sdriArtifactSpec(), snap.ssSnapKey, 2048, w -> writeSdriBody(w, snap))
+
+pub def tryReadSdriSnapshotByHash(sdriDir: String, expectedKey: String, expectedHash: String): Option SdriSnapshot =
+    readPooledCaArtifact(sdriDir, sdriArtifactSpec(), expectedKey, expectedHash, 4000000, r -> readSdriBody(r, expectedKey))
+
+// ============================================================================
+// Build & Update `SdriSnapshot`
+// ============================================================================
+
+def purityMapToSortedList(m: Map String (Bool, List String)): List (String, Bool, List String) = {
+    let rev: Cell (List (String, Bool, List String)) = cell Nil;
+    forEach(sortedMapKeys(m), k -> forEach(mapGet(m, k), ((imp, cs)) -> rev <- Cons((k, imp, cs), @rev)));
+    listRev(@rev)
+}
+
+def capMapToSortedList(m: Map String (List (String, Type))): List (String, List (String, Type)) = {
+    let rev: Cell (List (String, List (String, Type))) = cell Nil;
+    forEach(sortedMapKeys(m), k -> forEach(mapGet(m, k), ps -> rev <- Cons((k, ps), @rev)));
+    listRev(@rev)
+}
+
+def collectTransImpureForPubSigs(pubSigs: List (String, String), impureSet: Map String Bool): List String = {
+    let rev: Cell (List String) = cell Nil;
+    forEach(pubSigs, ((id, _)) -> if (mapContains(impureSet, id)) rev <- Cons(id, @rev));
+    sortUniqueStrings(@rev)
+}
+
+def stripDefsToStubs(defs: List Def, inferredSchemes: Map String Scheme): Option (List Def) = {
+    let rev: Cell (List Def) = cell Nil;
+    let ok = cell true;
+    forEach(defs, (d: Def) -> if (@ok) {
+        let (sdOpt, sOk) = stripDefToStub(d, inferredSchemes);
+        if (!sOk) { ok <- false } else forEach(sdOpt, sd -> rev <- Cons(sd, @rev))
+    });
+    if (@ok) Some(listRev(@rev)) else None
+}
+
+def capPairsFingerprint(pairs: List (String, Type)): String = {
+    let h = fhNew();
+    hashStrList(h, sortUniqueStrings(listMap(pairs, ((gn, gty)) -> gn + "=" + typeToString(gty))));
+    fhFinishHex(h)
+}
+
+def capMapsEqualOnKey(a: Map String (List (String, Type)), b: Map String (List (String, Type)), k: String): Bool =
+    match (mapGet(a, k), mapGet(b, k)) {
+        (None, None) -> true,
+        (Some(pa), Some(pb)) -> capPairsFingerprint(pa) == capPairsFingerprint(pb),
+        _ -> false,
+    }
+
+pub def buildSdriSnapshotFromRunEx(
+    snapKey: String, meta: LoaderSnapMeta, rawDefs: List Def,
+    skipSyntheticRootFid: Bool, useProjLoader: Bool, negProbes: List String, postWarns: List String,
+    defGlobalCaps: Map String (List (String, Type)), instGlobalCaps: Map String (List (String, Type)),
+    transImpureSet: Map String Bool, actualPubSigsByFid: Map Int (List (String, String)),
+    recordedPurity: Map String (Bool, List String), inferredSchemes: Map String Scheme,
+    includeOutBucketSpans: Bool
+): Option SdriSnapshot = {
+    let reloc = mkPathRelocator(useProjLoader, cachedPkgPrefix());
+    let defsByFid: Map Int (Cell (List Def)) = mapNew();
+    forEach(rawDefs, (d: Def) -> {
+        let fid = d.dpos.fileId;
+        let c = match mapGet(defsByFid, fid) { Some(x) -> x, None -> { let x = cell Nil; mapInsert(defsByFid, fid, x); x } };
+        c <- Cons(d, @c)
+    });
+    let modsRev: Cell (List SdriModEntry) = cell Nil;
+    let allOk = cell true;
+    forEach(meta.lsmMods, (lms: LoaderModSnap) -> if (@allOk) {
+        let fid = lms.lmsFileId;
+        let isSyn = skipSyntheticRootFid && fid == 1;
+        match diagGetFile(fid) {
+            None -> { allOk <- false },
+            Some(sf) -> {
+                let mDefs = match mapGet(defsByFid, fid) { Some(c) -> listRev(@c), None -> Nil };
+                match stripDefsToStubs(mDefs, inferredSchemes) {
+                    None -> { allOk <- false },
+                    Some(stubs) -> {
+                        let modPubSigs = mapGet(actualPubSigsByFid, fid) ?? Nil;
+                        let isSpecial = sf.sfIsBuiltinStdlib || isSyn;
+                        let canon = if (isSpecial) sf.sfPath else canonicalUnifyPath(sf.sfPath);
+                        let cHash = fastHash128Hex(sf.sfContent);
+                        if (!isSpecial && match loaderGetOverlay(sf.sfPath) { Some(_) -> false, None -> true })
+                            statCacheRecordContentHash(sf.sfPath, canon, cHash, true);
+                        modsRev <- Cons(SdriModEntry {
+                            smKey: lms.lmsKey, smPkgOwner: lms.lmsPkgOwner,
+                            smFileRelPath: if (isSpecial) sf.sfPath else prLogical(reloc, sf.sfPath),
+                            smCanonNorm: if (isSpecial) sf.sfPath else prCanon(reloc, canon),
+                            smIsBuiltin: sf.sfIsBuiltinStdlib, smIsSynthetic: isSyn,
+                            smContentHash: cHash, smModIfaceHash: computeModDefsIfaceHash(mDefs) ?? "",
+                            smDeps: lms.lmsDeps, smExports: lms.lmsExports, smStubDefs: stubs,
+                            smPubSigs: modPubSigs, smTransImpure: collectTransImpureForPubSigs(modPubSigs, transImpureSet),
+                            smOutBucketHashes: computeOutBucketHashesForModEx(mDefs, inferredSchemes, includeOutBucketSpans),
+                        }, @modsRev)
+                    },
+                }
+            },
+        }
+    });
+    if (!@allOk) None
+    else Some(SdriSnapshot {
+        ssSnapKey: snapKey, ssMods: listRev(@modsRev),
+        ssNegProbes: sortUniqueStrings(listMap(negProbes, np -> prLogical(reloc, np))),
+        ssWarnings: listMap(postWarns, w -> prEncodeWarn(reloc, w)),
+        ssDefGlobalCaps: capMapToSortedList(defGlobalCaps),
+        ssInstGlobalCaps: capMapToSortedList(instGlobalCaps),
+        ssDefPurity: purityMapToSortedList(recordedPurity),
+        ssConceptOwners: meta.lsmConceptOwners, ssTypeOwners: meta.lsmTypeOwners,
+        ssAliasBodies: meta.lsmAliasBodies, ssLegacyLibRoots: meta.lsmLegacyLibRoots,
+        ssHasStdOption: meta.lsmHasStdOption, ssHasStdResult: meta.lsmHasStdResult,
+    })
+}
+
+pub def buildSdriSnapshotFromRun(
+    snapKey: String, meta: LoaderSnapMeta, rawDefs: List Def,
+    skipSyntheticRootFid: Bool, useProjLoader: Bool, negProbes: List String, postWarns: List String,
+    defGlobalCaps: Map String (List (String, Type)), instGlobalCaps: Map String (List (String, Type)),
+    transImpureSet: Map String Bool, actualPubSigsByFid: Map Int (List (String, String)),
+    recordedPurity: Map String (Bool, List String), inferredSchemes: Map String Scheme
+): Option SdriSnapshot =
+    buildSdriSnapshotFromRunEx(
+        snapKey, meta, rawDefs, skipSyntheticRootFid, useProjLoader, negProbes, postWarns,
+        defGlobalCaps, instGlobalCaps, transImpureSet, actualPubSigsByFid, recordedPurity, inferredSchemes, false
+    )
+
+pub def updateSdriSnapshotAfterHit(
+    snap: SdriSnapshot, updatedModHashes: Map String String,
+    recordedPurity: Map String (Bool, List String), useProjLoader: Bool, newPostWarns: List String
+): SdriSnapshot = {
+    let reloc = mkPathRelocator(useProjLoader, cachedPkgPrefix());
+    let newMods = listMap(snap.ssMods, (m: SdriModEntry) -> match mapGet(updatedModHashes, m.smKey) {
+        Some(nh) -> SdriModEntry { ..m, smContentHash: nh }, None -> m,
+    });
+    SdriSnapshot {
+        ..snap, ssMods: newMods,
+        ssWarnings: listMap(newPostWarns, w -> prEncodeWarn(reloc, w)),
+        ssDefPurity: purityMapToSortedList(recordedPurity),
+    }
+}
+
+pub def updateSdriSnapshotAfterCheckHit(snap: SdriSnapshot, hit: SdriInferHit, useProjLoader: Bool): SdriSnapshot = {
+    let reloc = mkPathRelocator(useProjLoader, cachedPkgPrefix());
+    let newMods = listMap(snap.ssMods, (m: SdriModEntry) -> match mapGet(hit.sihLoadedModRawDefs, m.smKey) {
+        None -> m,
+        Some(qDefs) -> {
+            let newPubSigs = mapGet(hit.sihUpdatedPubSigs, m.smKey) ?? m.smPubSigs;
+            SdriModEntry {
+                ..m,
+                smContentHash: mapGet(hit.sihUpdatedHashes, m.smKey) ?? m.smContentHash,
+                smModIfaceHash: computeModDefsIfaceHash(qDefs) ?? "",
+                smExports: mapGet(hit.sihUpdatedExports, m.smKey) ?? m.smExports,
+                smStubDefs: mapGet(hit.sihUpdatedStubs, m.smKey) ?? m.smStubDefs,
+                smPubSigs: newPubSigs,
+                smTransImpure: collectTransImpureForPubSigs(newPubSigs, hit.sihFinalImpure),
+                smOutBucketHashes: computeOutBucketHashesForMod(qDefs, hit.sihFinalSchemes),
+            }
+        },
+    });
+    SdriSnapshot {
+        ..snap, ssMods: newMods,
+        ssWarnings: listMap(hit.sihFinalWarnings, w -> prEncodeWarn(reloc, w)),
+        ssDefGlobalCaps: capMapToSortedList(hit.sihFinalDefGlobalCaps),
+        ssInstGlobalCaps: capMapToSortedList(hit.sihFinalInstGlobalCaps),
+        ssDefPurity: purityMapToSortedList(hit.sihRecordedPurity),
+    }
+}
+
+pub def sdriDecodeWarnings(snap: SdriSnapshot, useProjLoader: Bool): List String = {
+    let reloc = mkPathRelocator(useProjLoader, cachedPkgPrefix());
+    listMap(snap.ssWarnings, w -> prDecodeWarn(reloc, w))
+}
+
+// ============================================================================
+// Incremental Module Check / Infer Fast-Path Using `.sdri` Snapshot
+// ============================================================================
+
 def immediateModPrefixOfIdent(id: String): String = {
     let n = strLen(id);
     let lastDot = cell (-1);
     let i = cell 0;
-    while (@i < n) {
-        if (strByteAt(id, @i) == 46) lastDot <- @i;
-        i <- @i + 1
-    };
+    while (@i < n) { if (strByteAt(id, @i) == 46) lastDot <- @i; i <- @i + 1 };
     let d = @lastDot;
     if (d < 0) "" else strSlice(id, 0, d)
 }
@@ -1132,8 +858,7 @@ def modHasConceptDefaultMethod(defs: List Def): Bool =
     })
 
 def exportsListsEqual(
-    xs: List (String, String, Bool, String, Bool),
-    ys: List (String, String, Bool, String, Bool)
+    xs: List (String, String, Bool, String, Bool), ys: List (String, String, Bool, String, Bool)
 ): Bool = match (xs, ys) {
     (Nil, Nil) -> true,
     (Cons((a1, b1, c1, d1, e1), t1), Cons((a2, b2, c2, d2, e2), t2)) ->
@@ -1141,499 +866,303 @@ def exportsListsEqual(
     _ -> false,
 }
 
-def tryIncrementalSdriCheckCore(
+def verifyNonCascadedSoundness(
     snap: SdriSnapshot,
-    rootSpec: PkgSpec,
-    extSpecs: List PkgSpec,
-    useProjLoader: Bool,
-    maxDirtyMods: Int,
-    minCleanRootMods: Int,
-    extraForceMods: Map String Bool,
-    captureWarnings: Bool,
-    needCoreCheck: Bool,
-    allowCascade: Bool
-): SdriCheckResult = {
-    let cPkgPfx = cachedPkgPrefix();
-    let resolvePath = (rel: String) -> if (useProjLoader) expandPathFromCacheKey(rel, cPkgPfx) else rel;
-    let canonRootSet = buildCanonSrcRootSet(rootSpec, extSpecs, Nil);
-    let dirCache: Map String (Option (Map String Bool)) = mapNew();
-
-    // 1. Negative probes must still be absent
-    let negOk = all(snap.ssNegProbes, np -> !overlayExactFileExistsUnderRootsCached(resolvePath(np), canonRootSet, dirCache));
-    if (!negOk) SdriFallback
-    else {
-        // 2. Stat-hash scan of all modules in snapshot
-        let dirtyModsRev: Cell (List (SdriModEntry, String, String)) = cell Nil;
-        let cleanRootCnt0 = cell 0;
-        let totalRootMods = cell 0;
-        let scanOk = cell true;
-        forEach(snap.ssMods, (m: SdriModEntry) -> if (@scanOk) {
-            let isEditable = !m.smIsBuiltin && !m.smIsSynthetic && isEditableModOwner(m.smPkgOwner, rootSpec);
-            if (isEditable) {
-                totalRootMods <- @totalRootMods + 1
-            };
-            if (m.smIsBuiltin || m.smIsSynthetic) ()
-            else {
-                let realPath = resolvePath(m.smFileRelPath);
-                let curCanonNorm =
-                    if (useProjLoader) normalizePathForCacheKey(canonicalUnifyPath(realPath), cPkgPfx)
-                    else canonicalUnifyPath(realPath);
-                if (curCanonNorm != m.smCanonNorm || !overlayExactFileExistsUnderRootsCached(realPath, canonRootSet, dirCache)) {
-                    scanOk <- false
-                } else {
-                    let curHashOpt = match loaderGetOverlay(realPath) {
-                        Some(ovSrc) -> Some(fastHash128Hex(ovSrc)),
-                        None -> statCachedFileHash128(realPath, true),
-                    };
-                    match curHashOpt {
-                    None -> { scanOk <- false },
-                    Some(curHash) ->
-                        if (curHash == m.smContentHash) {
-                            if (isEditable) cleanRootCnt0 <- @cleanRootCnt0 + 1
-                        } else if (!isEditable) {
-                            scanOk <- false
-                        } else {
-                            dirtyModsRev <- Cons((m, realPath, curHash), @dirtyModsRev)
-                        },
-                    }
-                }
+    cascadedModSet: Map String Bool,
+    loadedDefsByKey: Map String (List Def),
+    actualPubSigs: Map String String,
+    finalDefCaps: Map String (List (String, Type)),
+    savedDefCaps: Map String (List (String, Type)),
+    finalInstCaps: Map String (List (String, Type)),
+    savedInstCaps: Map String (List (String, Type)),
+    finalImpure: Map String Bool,
+    dirtyInstIdents: List String,
+    recordedPurity: Map String (Bool, List String)
+): Bool = {
+    let nonCascPubSigs: Map String String = mapNew();
+    let nonCascPubCnt = cell 0;
+    let nonCascIdents: Map String Bool = mapNew();
+    let nonCascTransImp: Map String Bool = mapNew();
+    forEach(snap.ssMods, (m: SdriModEntry) -> if (!mapContains(cascadedModSet, m.smKey)) {
+        forEach(mapGet(loadedDefsByKey, m.smKey), qDefs -> {
+            forEach(qDefs, (d: Def) -> mapInsert(nonCascIdents, d.ident, true));
+            forEach(m.smPubSigs, ((id, enc)) -> { mapInsert(nonCascPubSigs, id, enc); nonCascPubCnt <- @nonCascPubCnt + 1 });
+            forEach(m.smTransImpure, id -> mapInsert(nonCascTransImp, id, true))
+        })
+    });
+    let nonCascActualOk = cell true;
+    let nonCascActualSeen = cell 0;
+    forEach(vecToList(mapKeys(actualPubSigs)), id -> if (@nonCascActualOk) {
+        let isNonCasc =
+            mapContains(nonCascIdents, id) || mapContains(nonCascPubSigs, id)
+            || (!mapContains(cascadedModSet, immediateModPrefixOfIdent(id)) && mapContains(loadedDefsByKey, immediateModPrefixOfIdent(id)));
+        if (isNonCasc) {
+            nonCascActualSeen <- @nonCascActualSeen + 1;
+            match (mapGet(nonCascPubSigs, id), mapGet(actualPubSigs, id)) {
+                (Some(expEnc), Some(actEnc)) if (expEnc == actEnc) -> (),
+                _ -> { nonCascActualOk <- false },
             }
-        });
-        let dirtyList = listRev(@dirtyModsRev);
-        let nDirty = listLen(dirtyList);
-        if (!@scanOk || nDirty < 1 || nDirty > maxDirtyMods || @cleanRootCnt0 < minCleanRootMods) SdriFallback
-        else {
-            let dirtyKeySet: Map String Bool = mapNew();
-            let updatedHashes: Map String String = mapNew();
-            forEach(dirtyList, ((m, _, ch)) -> {
-                mapInsert(dirtyKeySet, m.smKey, true);
-                mapInsert(updatedHashes, m.smKey, ch)
-            });
+        }
+    });
+    let savedInstImp: Map String Bool = mapNew();
+    forEach(snap.ssDefPurity, ((id, imp, _)) -> if (imp) mapInsert(savedInstImp, id, true));
+    @nonCascActualOk
+    && @nonCascActualSeen == @nonCascPubCnt
+    && all(vecToList(mapKeys(nonCascIdents)), id -> capMapsEqualOnKey(finalDefCaps, savedDefCaps, id))
+    && all(vecToList(mapKeys(finalInstCaps)), ik -> capMapsEqualOnKey(finalInstCaps, savedInstCaps, ik))
+    && all(vecToList(mapKeys(savedInstCaps)), ik -> capMapsEqualOnKey(finalInstCaps, savedInstCaps, ik))
+    && all(vecToList(mapKeys(nonCascPubSigs)), id -> mapContains(finalImpure, id) == mapContains(nonCascTransImp, id))
+    && all(dirtyInstIdents, id -> match mapGet(recordedPurity, id) {
+        Some((nowImp, _)) -> nowImp == mapContains(savedInstImp, id),
+        None -> false,
+    })
+}
 
-            // Build reverse dependency graph (dep -> root-package importers) for BFS cascade
-            let revDeps: Map String (Cell (List String)) = mapNew();
-            let modByKey: Map String SdriModEntry = mapNew();
-            let allModOwnersRev: Cell (List (String, String)) = cell Nil;
-            let exportsByMod: Map String (List (String, String, Bool, String, Bool)) = mapNew();
-            let forceLoadSet: Map String Bool = mapNew();
-            forEach(snap.ssMods, (m: SdriModEntry) -> {
-                mapInsert(modByKey, m.smKey, m);
-                allModOwnersRev <- Cons((m.smKey, m.smPkgOwner), @allModOwnersRev);
-                mapInsert(exportsByMod, m.smKey, m.smExports);
-                if (mapContains(dirtyKeySet, m.smKey) || (mapContains(extraForceMods, m.smKey) && !m.smIsBuiltin && !m.smIsSynthetic)) {
-                    mapInsert(forceLoadSet, m.smKey, true)
-                };
-                if (!m.smIsBuiltin && !m.smIsSynthetic && isEditableModOwner(m.smPkgOwner, rootSpec)) {
-                    forEach(m.smDeps, dep -> {
-                        let c = match mapGet(revDeps, dep) {
-                            Some(x) -> x,
-                            None -> { let x = cell Nil; mapInsert(revDeps, dep, x); x },
-                        };
-                        c <- Cons(m.smKey, @c)
-                    })
-                }
-            });
-            let allModOwners = listRev(@allModOwnersRev);
+def tryIncrementalSdriCheckCore(
+    snap: SdriSnapshot, rootSpec: PkgSpec, extSpecs: List PkgSpec, useProjLoader: Bool,
+    maxDirtyMods: Int, minCleanRootMods: Int, extraForceMods: Map String Bool,
+    captureWarnings: Bool, needCoreCheck: Bool, allowCascade: Bool
+): SdriCheckResult = {
+    let fv = mkFreshnessVerifier(useProjLoader, buildCanonSrcRootSet(rootSpec, extSpecs, Nil), true);
+    match scanSdriModFreshness(fv, snap, rootSpec) {
+        None -> SdriFallback,
+        Some(scan) -> {
+            let nDirty = listLen(scan.mfsDirty);
+            if (nDirty < 1 || nDirty > maxDirtyMods || scan.mfsCleanRootCount < minCleanRootMods) SdriFallback
+            else {
+                let dirtyKeySet: Map String Bool = mapNew();
+                let updatedHashes: Map String String = mapNew();
+                forEach(scan.mfsDirty, ((m, _, ch)) -> { mapInsert(dirtyKeySet, m.smKey, true); mapInsert(updatedHashes, m.smKey, ch) });
 
-            let cascadedModSet: Map String Bool = mapNew();
-            let expandReverseBfs = (startKey: String) -> {
-                mapInsert(cascadedModSet, startKey, true);
-                let q: Vec String = vecNew();
-                vecPush(q, startKey);
-                let qh = cell 0;
-                while (@qh < vecLen(q)) {
-                    let cur = vecGetOr(q, @qh, "");
-                    qh <- @qh + 1;
-                    forEach(mapGet(revDeps, cur), impsCell ->
-                        forEach(@impsCell, impKey ->
+                let revDeps: Map String (Cell (List String)) = mapNew();
+                let allModOwnersRev: Cell (List (String, String)) = cell Nil;
+                let exportsByMod: Map String (List (String, String, Bool, String, Bool)) = mapNew();
+                let forceLoadSet: Map String Bool = mapNew();
+                forEach(snap.ssMods, (m: SdriModEntry) -> {
+                    allModOwnersRev <- Cons((m.smKey, m.smPkgOwner), @allModOwnersRev);
+                    mapInsert(exportsByMod, m.smKey, m.smExports);
+                    if (mapContains(dirtyKeySet, m.smKey) || (mapContains(extraForceMods, m.smKey) && !m.smIsBuiltin && !m.smIsSynthetic))
+                        mapInsert(forceLoadSet, m.smKey, true);
+                    if (!m.smIsBuiltin && !m.smIsSynthetic && isEditableModOwner(m.smPkgOwner, rootSpec)) {
+                        forEach(m.smDeps, dep -> {
+                            let c = match mapGet(revDeps, dep) { Some(x) -> x, None -> { let x = cell Nil; mapInsert(revDeps, dep, x); x } };
+                            c <- Cons(m.smKey, @c)
+                        })
+                    }
+                });
+                let allModOwners = listRev(@allModOwnersRev);
+                let cascadedModSet: Map String Bool = mapNew();
+                let expandReverseBfs = (startKey: String) -> {
+                    mapInsert(cascadedModSet, startKey, true);
+                    let q: Vec String = vecNew();
+                    vecPush(q, startKey);
+                    let qh = cell 0;
+                    while (@qh < vecLen(q)) {
+                        let cur = vecGetOr(q, @qh, "");
+                        qh <- @qh + 1;
+                        forEach(mapGet(revDeps, cur), impsCell -> forEach(@impsCell, impKey ->
                             if (!mapContains(cascadedModSet, impKey)) {
                                 mapInsert(cascadedModSet, impKey, true);
                                 mapInsert(forceLoadSet, impKey, true);
                                 vecPush(q, impKey)
                             }
-                        )
-                    )
-                }
-            };
-
-            diagReset();
-            if (captureWarnings) diagSetCaptureWarnings(true);
-            diagBeginSpeculativeWarnings();
-
-            // 3. Parse + qualify dirty (+ extraForce + BFS-cascaded dependent) modules in exact topological order
-            let loadedDefsByKey: Map String (List Def) = mapNew();
-            let loadedFids: Map Int Bool = mapNew();
-            let loadedFidToKey: Map Int String = mapNew();
-            let loadedKeysRev: Cell (List String) = cell Nil;
-            let dirtyKeysRev: Cell (List String) = cell Nil;
-            let loadedRealPathsRev: Cell (List String) = cell Nil;
-            let updatedExportsByKey: Map String (List (String, String, Bool, String, Bool)) = mapNew();
-            let expectedPubSigs: Map String String = mapNew();
-            let expectedPubCnt = cell 0;
-            let expectedTransImp: Map String Bool = mapNew();
-            let dirtyOwnedIdents: Map String Bool = mapNew();
-            let oldLoadedIdents: Map String Bool = mapNew();
-            let cleanRootAfter = cell 0;
-            let cleanTotalAfter = cell 0;
-            let cascadeActive = cell false;
-            let loadOk = cell true;
-            let earlyParseErr: Cell (Option (List String)) = cell None;
-
-            forEach(snap.ssMods, (m: SdriModEntry) -> if (@loadOk) {
-                if (!mapContains(forceLoadSet, m.smKey)) {
-                    cleanTotalAfter <- @cleanTotalAfter + 1;
-                    if (!m.smIsBuiltin && !m.smIsSynthetic && isEditableModOwner(m.smPkgOwner, rootSpec)) {
-                        cleanRootAfter <- @cleanRootAfter + 1
+                        ))
                     }
-                } else if (m.smIsBuiltin || m.smIsSynthetic || !isEditableModOwner(m.smPkgOwner, rootSpec)) {
-                    loadOk <- false
-                } else {
-                    let rp = resolvePath(m.smFileRelPath);
-                    loadedRealPathsRev <- Cons(rp, @loadedRealPathsRev);
-                    match overlayReadFile(rp) {
-                        Err(_) -> { loadOk <- false },
-                        Ok(src) -> {
-                            // Rebuild current `allExports` reflecting any already-qualified upstream export updates
-                            let curExportsRev: Cell (List (String, String, Bool, String, Bool)) = cell Nil;
-                            forEach(snap.ssMods, (em: SdriModEntry) ->
-                                match mapGet(exportsByMod, em.smKey) {
-                                    Some(es) -> forEach(es, e -> curExportsRev <- Cons(e, @curExportsRev)),
-                                    None -> (),
-                                }
-                            );
-                            let curAllExports = listRev(@curExportsRev);
-                            match qualifyDirtyModuleWithSdriEx(
-                                m.smKey, m.smPkgOwner, rp, src, rootSpec, extSpecs,
-                                allModOwners, curAllExports, m.smExports, m.smDeps,
-                                snap.ssConceptOwners, snap.ssTypeOwners, snap.ssAliasBodies,
-                                snap.ssLegacyLibRoots, snap.ssHasStdOption, snap.ssHasStdResult,
-                                allowCascade
-                            ) {
-                                Err(qErr) -> {
-                                    if (needCoreCheck && nDirty == 1 && !@cascadeActive && mapLen(extraForceMods) == 0 && !strStartsWith(qErr, "sdri:")) {
-                                        diagDiscardSpeculativeWarnings();
-                                        diagReset();
-                                        let pFid = diagRegisterFile(rp, src);
-                                        let keySegs = if (m.smKey == "") Nil else strSplitChar(m.smKey, '.');
-                                        match parseFileModuleInFileMulti(src, keySegs, pFid) {
-                                            Err(pes) -> { earlyParseErr <- Some(pes) },
-                                            Ok(_) -> (),
-                                        }
-                                    };
-                                    loadOk <- false
-                                },
-                                Ok((fid, qDefs, newModExps)) ->
-                                    if (modTypeConceptAliasSig(qDefs) != modTypeConceptAliasSig(m.smStubDefs)) {
-                                        loadOk <- false
-                                    } else {
-                                        let gotIfaceOpt = computeModDefsIfaceHash(qDefs);
-                                        let exportsChanged = !exportsListsEqual(newModExps, m.smExports);
-                                        let ifaceMatches = match gotIfaceOpt {
-                                            Some(gotH) -> strLen(m.smModIfaceHash) > 0 && gotH == m.smModIfaceHash && !exportsChanged,
-                                            None -> false,
+                };
+
+                diagReset();
+                if (captureWarnings) diagSetCaptureWarnings(true);
+                diagBeginSpeculativeWarnings();
+
+                let loadedDefsByKey: Map String (List Def) = mapNew();
+                let loadedFids: Map Int Bool = mapNew();
+                let loadedFidToKey: Map Int String = mapNew();
+                let loadedKeysRev: Cell (List String) = cell Nil;
+                let dirtyKeysRev: Cell (List String) = cell Nil;
+                let loadedRealPathsRev: Cell (List String) = cell Nil;
+                let updatedExportsByKey: Map String (List (String, String, Bool, String, Bool)) = mapNew();
+                let expectedPubSigs: Map String String = mapNew();
+                let dirtyOwnedIdents: Map String Bool = mapNew();
+                let oldLoadedIdents: Map String Bool = mapNew();
+                let cleanRootAfter = cell 0;
+                let cleanTotalAfter = cell 0;
+                let cascadeActive = cell false;
+                let loadOk = cell true;
+                let earlyParseErr: Cell (Option (List String)) = cell None;
+
+                forEach(snap.ssMods, (m: SdriModEntry) -> if (@loadOk) {
+                    if (!mapContains(forceLoadSet, m.smKey)) {
+                        cleanTotalAfter <- @cleanTotalAfter + 1;
+                        if (!m.smIsBuiltin && !m.smIsSynthetic && isEditableModOwner(m.smPkgOwner, rootSpec))
+                            cleanRootAfter <- @cleanRootAfter + 1
+                    } else if (m.smIsBuiltin || m.smIsSynthetic || !isEditableModOwner(m.smPkgOwner, rootSpec)) {
+                        loadOk <- false
+                    } else {
+                        let rp = prExpand(fv.fvReloc, m.smFileRelPath);
+                        loadedRealPathsRev <- Cons(rp, @loadedRealPathsRev);
+                        match overlayReadFile(rp) {
+                            Err(_) -> { loadOk <- false },
+                            Ok(src) -> {
+                                let curExportsRev: Cell (List (String, String, Bool, String, Bool)) = cell Nil;
+                                forEach(snap.ssMods, (em: SdriModEntry) ->
+                                    forEach(mapGet(exportsByMod, em.smKey), es -> forEach(es, e -> curExportsRev <- Cons(e, @curExportsRev)))
+                                );
+                                match qualifyDirtyModuleWithSdriEx(
+                                    m.smKey, m.smPkgOwner, rp, src, rootSpec, extSpecs,
+                                    allModOwners, listRev(@curExportsRev), m.smExports, m.smDeps,
+                                    snap.ssConceptOwners, snap.ssTypeOwners, snap.ssAliasBodies,
+                                    snap.ssLegacyLibRoots, snap.ssHasStdOption, snap.ssHasStdResult, allowCascade
+                                ) {
+                                    Err(qErr) -> {
+                                        if (needCoreCheck && nDirty == 1 && !@cascadeActive && mapLen(extraForceMods) == 0 && !strStartsWith(qErr, "sdri:")) {
+                                            diagDiscardSpeculativeWarnings();
+                                            diagReset();
+                                            let pFid = diagRegisterFile(rp, src);
+                                            let keySegs = if (m.smKey == "") Nil else strSplitChar(m.smKey, '.');
+                                            match parseFileModuleInFileMulti(src, keySegs, pFid) { Err(pes) -> earlyParseErr <- Some(pes), Ok(_) -> () }
                                         };
-                                        if (!ifaceMatches && (!allowCascade || modHasConceptDefaultMethod(qDefs))) {
-                                            loadOk <- false
-                                        } else if (m.smKey == "" && (match gotIfaceOpt { None -> true, Some(_) -> exportsChanged })) {
-                                            loadOk <- false
-                                        } else {
-                                            if (!ifaceMatches) {
-                                                cascadeActive <- true;
-                                                mapInsert(exportsByMod, m.smKey, newModExps);
-                                                expandReverseBfs(m.smKey);
-                                                let nForced = mapLen(forceLoadSet);
-                                                if (@totalRootMods >= 12 && nForced * 2 > @totalRootMods) {
-                                                    loadOk <- false
-                                                }
-                                            };
-                                            if (@loadOk) {
-                                                mapInsert(loadedDefsByKey, m.smKey, qDefs);
-                                                mapInsert(loadedFids, fid, true);
-                                                mapInsert(loadedFidToKey, fid, m.smKey);
-                                                mapInsert(updatedExportsByKey, m.smKey, newModExps);
-                                                loadedKeysRev <- Cons(m.smKey, @loadedKeysRev);
-                                                if (mapContains(dirtyKeySet, m.smKey)) {
-                                                    dirtyKeysRev <- Cons(m.smKey, @dirtyKeysRev)
-                                                };
-                                                forEach(m.smStubDefs, (sd: Def) -> mapInsert(oldLoadedIdents, sd.ident, true));
-                                                forEach(qDefs, (d: Def) -> mapInsert(dirtyOwnedIdents, d.ident, true));
-                                                forEach(m.smPubSigs, ((id, enc)) -> {
-                                                    mapInsert(expectedPubSigs, id, enc);
-                                                    expectedPubCnt <- @expectedPubCnt + 1
-                                                });
-                                                forEach(m.smTransImpure, id -> mapInsert(expectedTransImp, id, true))
-                                            }
-                                        }
+                                        loadOk <- false
                                     },
-                            }
-                        },
-                    }
-                }
-            });
-
-            match @earlyParseErr {
-                Some(pes) -> {
-                    diagSetErrors(pes);
-                    SdriHitErr(diagFormatErrorList(pes), pes, Nil)
-                },
-                None -> if (!@loadOk || @cleanRootAfter < minCleanRootMods) {
-                    diagDiscardSpeculativeWarnings();
-                    SdriFallback
-                } else {
-                    // 4. Assemble full def stream in exact topological order (loaded real defs + untouched stubs)
-                    let assembledRev: Cell (List Def) = cell Nil;
-                    let untouchedRootFns: Map String Bool = mapNew();
-                    forEach(snap.ssMods, (m: SdriModEntry) ->
-                        match mapGet(loadedDefsByKey, m.smKey) {
-                            Some(qDefs) -> forEach(qDefs, d -> assembledRev <- Cons(d, @assembledRev)),
-                            None -> {
-                                forEach(m.smStubDefs, d -> {
-                                    assembledRev <- Cons(d, @assembledRev);
-                                    if (!m.smIsBuiltin && !m.smIsSynthetic && isEditableModOwner(m.smPkgOwner, rootSpec)) {
-                                        match d.item {
-                                            ItForm(_) -> mapInsert(untouchedRootFns, d.ident, true),
-                                            _ -> (),
-                                        }
-                                    }
-                                })
+                                    Ok((fid, qDefs, newModExps)) ->
+                                        if (modTypeConceptAliasSig(qDefs) != modTypeConceptAliasSig(m.smStubDefs)) { loadOk <- false }
+                                        else {
+                                            let gotIfaceOpt = computeModDefsIfaceHash(qDefs);
+                                            let exportsChanged = !exportsListsEqual(newModExps, m.smExports);
+                                            let ifaceMatches = match gotIfaceOpt {
+                                                Some(gotH) -> strLen(m.smModIfaceHash) > 0 && gotH == m.smModIfaceHash && !exportsChanged,
+                                                None -> false,
+                                            };
+                                            if ((!ifaceMatches && (!allowCascade || modHasConceptDefaultMethod(qDefs)))
+                                                || (m.smKey == "" && (match gotIfaceOpt { None -> true, Some(_) -> exportsChanged }))) {
+                                                loadOk <- false
+                                            } else {
+                                                if (!ifaceMatches) {
+                                                    cascadeActive <- true;
+                                                    mapInsert(exportsByMod, m.smKey, newModExps);
+                                                    expandReverseBfs(m.smKey);
+                                                    if (scan.mfsTotalRootCount >= 12 && mapLen(forceLoadSet) * 2 > scan.mfsTotalRootCount) loadOk <- false
+                                                };
+                                                if (@loadOk) {
+                                                    mapInsert(loadedDefsByKey, m.smKey, qDefs);
+                                                    mapInsert(loadedFids, fid, true);
+                                                    mapInsert(loadedFidToKey, fid, m.smKey);
+                                                    mapInsert(updatedExportsByKey, m.smKey, newModExps);
+                                                    loadedKeysRev <- Cons(m.smKey, @loadedKeysRev);
+                                                    if (mapContains(dirtyKeySet, m.smKey)) dirtyKeysRev <- Cons(m.smKey, @dirtyKeysRev);
+                                                    forEach(m.smStubDefs, (sd: Def) -> mapInsert(oldLoadedIdents, sd.ident, true));
+                                                    forEach(qDefs, (d: Def) -> mapInsert(dirtyOwnedIdents, d.ident, true));
+                                                    forEach(m.smPubSigs, ((id, enc)) -> mapInsert(expectedPubSigs, id, enc))
+                                                }
+                                            }
+                                        },
+                                }
                             },
                         }
-                    );
-                    let assembledDefs = listRev(@assembledRev);
+                    }
+                });
 
-                    // 5. Prepare CheckCacheCtx with stub-skip + purity + global-cap + pubSig guards
-                    let skipDefs: Map String Bool = mapNew();
-                    let stubDefs: Map String Bool = mapNew();
-                    let stubTouched = cell false;
-                    let skipPurity: Map String (Bool, List String) = mapNew();
-                    forEach(snap.ssDefPurity, ((id, imp, cs)) -> {
-                        let modPfx = immediateModPrefixOfIdent(id);
-                        if (!mapContains(dirtyOwnedIdents, id) && !mapContains(oldLoadedIdents, id) && !mapContains(loadedDefsByKey, modPfx)) {
-                            mapInsert(skipPurity, id, (imp, cs))
-                        }
-                    });
-                    let skipConceptFiles: Map Int Bool = mapNew();
-                    mapInsert(skipConceptFiles, -1, true);
-                    let savedDefCaps: Map String (List (String, Type)) = mapNew();
-                    let extraDefCaps: Map String (List (String, Type)) = mapNew();
-                    forEach(snap.ssDefGlobalCaps, ((dk, pairs)) -> {
-                        mapInsert(savedDefCaps, dk, pairs);
-                        let modPfx = immediateModPrefixOfIdent(dk);
-                        if (!mapContains(dirtyOwnedIdents, dk) && !mapContains(oldLoadedIdents, dk) && !mapContains(loadedDefsByKey, modPfx)) {
-                            mapInsert(extraDefCaps, dk, pairs)
-                        }
-                    });
-                    let savedInstCaps: Map String (List (String, Type)) = mapNew();
-                    let extraInstCaps: Map String (List (String, Type)) = mapNew();
-                    forEach(snap.ssInstGlobalCaps, ((ik, pairs)) -> {
-                        mapInsert(savedInstCaps, ik, pairs);
-                        mapInsert(extraInstCaps, ik, pairs)
-                    });
+                match @earlyParseErr {
+                    Some(pes) -> { diagSetErrors(pes); SdriHitErr(diagFormatErrorList(pes), pes, Nil) },
+                    None -> if (!@loadOk || @cleanRootAfter < minCleanRootMods) { diagDiscardSpeculativeWarnings(); SdriFallback }
+                    else {
+                        let assembledRev: Cell (List Def) = cell Nil;
+                        forEach(snap.ssMods, (m: SdriModEntry) ->
+                            forEach(mapGet(loadedDefsByKey, m.smKey) ?? m.smStubDefs, d -> assembledRev <- Cons(d, @assembledRev))
+                        );
 
-                    let actualPubSigs: Map String String = mapNew();
-                    let rootSigDiverged = cell false;
-                    let didObserve = cell false;
-                    let snapDefCapsCell: Cell (Map String (List (String, Type))) = cell mapNew();
-                    let snapInstCapsCell: Cell (Map String (List (String, Type))) = cell mapNew();
-                    let snapImpureCell: Cell (Map String Bool) = cell mapNew();
-                    let snapPubSigsByFidCell: Cell (Map Int (List (String, String))) = cell mapNew();
-                    let snapSchemesCell: Cell (Map String Scheme) = cell mapNew();
-                    let snapObserved = cell false;
-                    let dirtyInstIdentsRev: Cell (List String) = cell Nil;
-
-                    let onPass5Ready = (allDefs: List Def, _, _, _, _, _) ->
-                        forEach(allDefs, (d: Def) -> match d.item {
-                            ItForm(f) ->
-                                if (d.dpos.fileId == -1) {
-                                    mapInsert(skipDefs, d.ident, true);
-                                    mapInsert(stubDefs, d.ident, true)
-                                } else if (f.pos.fileId == -1) {
-                                    stubTouched <- true
-                                } else if (mapContains(loadedFids, d.dpos.fileId) && strStartsWith(d.ident, "__inst_")) {
-                                    let _ = mapRemove(skipPurity, d.ident);
-                                    dirtyInstIdentsRev <- Cons(d.ident, @dirtyInstIdentsRev)
-                                },
-                            _ -> (),
+                        let baseCc = mkBaseCheckCacheCtx(mapNew(), loadedFids, false);
+                        mapInsert(baseCc.ccSkipConceptFiles, -1, true);
+                        baseCc.ccHasExpectedPubSigs <- !@cascadeActive;
+                        forEach(vecToList(mapKeys(expectedPubSigs)), k -> forEach(mapGet(expectedPubSigs, k), v -> mapInsert(baseCc.ccExpectedPubSigs, k, v)));
+                        let isUntouchedIdent = (id: String) ->
+                            !mapContains(dirtyOwnedIdents, id) && !mapContains(oldLoadedIdents, id) && !mapContains(loadedDefsByKey, immediateModPrefixOfIdent(id));
+                        forEach(snap.ssDefPurity, ((id, imp, cs)) -> if (isUntouchedIdent(id)) mapInsert(baseCc.ccSkipPurity, id, (imp, cs)));
+                        let savedDefCaps: Map String (List (String, Type)) = mapNew();
+                        forEach(snap.ssDefGlobalCaps, ((dk, pairs)) -> {
+                            mapInsert(savedDefCaps, dk, pairs);
+                            if (isUntouchedIdent(dk)) mapInsert(baseCc.ccExtraDefGlobalCaps, dk, pairs)
+                        });
+                        let savedInstCaps: Map String (List (String, Type)) = mapNew();
+                        forEach(snap.ssInstGlobalCaps, ((ik, pairs)) -> {
+                            mapInsert(savedInstCaps, ik, pairs);
+                            mapInsert(baseCc.ccExtraInstGlobalCaps, ik, pairs)
                         });
 
-                    let cc = CheckCacheCtx {
-                        ccFilePkgTags: mapNew(),
-                        ccOnInstancesReady: (_, _) -> (),
-                        ccOnPass5Ready: onPass5Ready,
-                        ccOnErasedDefs: _ -> (),
-                        ccRequireCachedForm: false,
-                        ccCachedForms: mapNew(),
-                        ccRootFiles: loadedFids,
-                        ccHasExpectedPubSigs: cell (!@cascadeActive),
-                        ccExpectedPubSigs: expectedPubSigs,
-                        ccActualPubSigs: actualPubSigs,
-                        ccRootSigDiverged: rootSigDiverged,
-                        ccSkipDefs: skipDefs,
-                        ccSkipPurity: skipPurity,
-                        ccSkipConceptFiles: skipConceptFiles,
-                        ccWatchPkgs: mapNew(),
-                        ccPkgHasUnann: mapNew(),
-                        ccRecordedDefs: mapNew(),
-                        ccRecordedQueries: mapNew(),
-                        ccRecordedPurity: mapNew(),
-                        ccConceptClean: mapNew(),
-                        ccDidObserve: didObserve,
-                        ccStubDefs: stubDefs,
-                        ccStubTouched: stubTouched,
-                        ccExtraDefGlobalCaps: extraDefCaps,
-                        ccExtraInstGlobalCaps: extraInstCaps,
-                        ccRecordAllPurity: true,
-                        ccOnInferSnapshot: (defCaps, instCaps, impSet, pubSigsByFid, _, allScms) -> {
-                            snapDefCapsCell <- defCaps;
-                            snapInstCapsCell <- instCaps;
-                            snapImpureCell <- impSet;
-                            snapPubSigsByFidCell <- pubSigsByFid;
-                            snapSchemesCell <- allScms;
-                            snapObserved <- true
-                        },
-                    };
+                        let snapDefCapsCell: Cell (Map String (List (String, Type))) = cell mapNew();
+                        let snapInstCapsCell: Cell (Map String (List (String, Type))) = cell mapNew();
+                        let snapImpureCell: Cell (Map String Bool) = cell mapNew();
+                        let snapPubSigsByFidCell: Cell (Map Int (List (String, String))) = cell mapNew();
+                        let snapSchemesCell: Cell (Map String Scheme) = cell mapNew();
+                        let snapObserved = cell false;
+                        let dirtyInstIdentsRev: Cell (List String) = cell Nil;
 
-                    let savedWarnsDec = sdriDecodeWarnings(snap, useProjLoader);
-                    let allSavedWarnsInLoaded = all(savedWarnsDec, w -> errStartsWithAnyPathColon(w, @loadedRealPathsRev));
-                    let canFastReturnErrList = (errs: List String) ->
-                        needCoreCheck
-                        && nDirty == 1
-                        && !@stubTouched
-                        && !@rootSigDiverged
-                        && allSavedWarnsInLoaded
-                        && match errs {
-                            Cons(_, _) -> all(errs, (errMsg: String) ->
-                                errMsg != "__sdri_stub_touched__"
-                                && errMsg != "__par_named_leak_retry__"
-                                && errStartsWithAnyPathColon(errMsg, @loadedRealPathsRev)
-                            ),
-                            Nil -> false,
+                        let cc = CheckCacheCtx {
+                            ..baseCc,
+                            ccOnPass5Ready: (allDefs, _, _, _, _, _) -> forEach(allDefs, (d: Def) -> match d.item {
+                                ItForm(f) ->
+                                    if (d.dpos.fileId == -1) { mapInsert(baseCc.ccSkipDefs, d.ident, true); mapInsert(baseCc.ccStubDefs, d.ident, true) }
+                                    else if (f.pos.fileId == -1) { baseCc.ccStubTouched <- true }
+                                    else if (mapContains(loadedFids, d.dpos.fileId) && strStartsWith(d.ident, "__inst_")) {
+                                        let _ = mapRemove(baseCc.ccSkipPurity, d.ident);
+                                        dirtyInstIdentsRev <- Cons(d.ident, @dirtyInstIdentsRev)
+                                    },
+                                _ -> (),
+                            }),
+                            ccOnInferSnapshot: (defCaps, instCaps, impSet, pubSigsByFid, _, allScms) -> {
+                                snapDefCapsCell <- defCaps; snapInstCapsCell <- instCaps; snapImpureCell <- impSet;
+                                snapPubSigsByFidCell <- pubSigsByFid; snapSchemesCell <- allScms; snapObserved <- true
+                            },
                         };
 
-                    match inferProgramForCheck(assembledDefs, Some(cc)) {
-                        Err(infErr) -> {
-                            let errs = diagResolveErrors(infErr, diagTakeErrors());
-                            if (canFastReturnErrList(errs)) {
+                        let savedWarnsDec = sdriDecodeWarnings(snap, useProjLoader);
+                        let allSavedWarnsInLoaded = all(savedWarnsDec, w -> errStartsWithAnyPathColon(w, @loadedRealPathsRev));
+                        let tryFastErr = (firstErr: String, errs: List String) ->
+                            if (needCoreCheck && nDirty == 1 && !@cc.ccStubTouched && !@cc.ccRootSigDiverged && allSavedWarnsInLoaded
+                                && match errs {
+                                    Cons(_, _) -> all(errs, (e: String) -> e != "__sdri_stub_touched__" && e != "__par_named_leak_retry__" && errStartsWithAnyPathColon(e, @loadedRealPathsRev)),
+                                    Nil -> false,
+                                }) {
                                 diagCommitSpeculativeWarnings();
-                                let dirtyWarns = if (captureWarnings) vecToList(diagTakeCapturedWarnings()) else Nil;
-                                SdriHitErr(infErr, errs, dirtyWarns)
-                            } else {
-                                diagDiscardSpeculativeWarnings();
-                                SdriFallback
-                            }
-                        },
-                        Ok(infOut) -> {
-                            if (@stubTouched || @rootSigDiverged || !@didObserve || !@snapObserved) {
-                                diagDiscardSpeculativeWarnings();
-                                SdriFallback
-                            } else {
-                                let finalDefCaps = @snapDefCapsCell;
-                                let finalInstCaps = @snapInstCapsCell;
-                                let finalImpure = @snapImpureCell;
-                                // Strictly verify signatures, global caps, and transitive impurity for every loaded
-                                // module that did NOT trigger/participate in a reverse-dep BFS cascade
-                                // (even when another dirty module in the same check triggered a cascade).
-                                let nonCascPubSigs: Map String String = mapNew();
-                                let nonCascPubCnt = cell 0;
-                                let nonCascIdents: Map String Bool = mapNew();
-                                let nonCascTransImp: Map String Bool = mapNew();
-                                forEach(snap.ssMods, (m: SdriModEntry) ->
-                                    if (!mapContains(cascadedModSet, m.smKey)) {
-                                        forEach(mapGet(loadedDefsByKey, m.smKey), qDefs -> {
-                                            forEach(qDefs, (d: Def) -> mapInsert(nonCascIdents, d.ident, true));
-                                            forEach(m.smPubSigs, ((id, enc)) -> {
-                                                mapInsert(nonCascPubSigs, id, enc);
-                                                nonCascPubCnt <- @nonCascPubCnt + 1
-                                            });
-                                            forEach(m.smTransImpure, id -> mapInsert(nonCascTransImp, id, true))
-                                        })
-                                    }
-                                );
-                                let nonCascActualOk = cell true;
-                                let nonCascActualSeen = cell 0;
-                                forEach(vecToList(mapKeys(actualPubSigs)), id -> if (@nonCascActualOk) {
-                                    let isNonCasc =
-                                        mapContains(nonCascIdents, id)
-                                        || mapContains(nonCascPubSigs, id)
-                                        || (!mapContains(cascadedModSet, immediateModPrefixOfIdent(id)) && mapContains(loadedDefsByKey, immediateModPrefixOfIdent(id)));
-                                    if (isNonCasc) {
-                                        nonCascActualSeen <- @nonCascActualSeen + 1;
-                                        match (mapGet(nonCascPubSigs, id), mapGet(actualPubSigs, id)) {
-                                            (Some(expEnc), Some(actEnc)) if (expEnc == actEnc) -> (),
-                                            _ -> { nonCascActualOk <- false },
-                                        }
-                                    }
-                                });
-                                let nonCascPubOk = @nonCascActualOk && @nonCascActualSeen == @nonCascPubCnt;
-                                let nonCascDefCapsOk = all(vecToList(mapKeys(nonCascIdents)), id ->
-                                    capMapsEqualOnKey(finalDefCaps, savedDefCaps, id)
-                                );
-                                let instCapsOk =
-                                    all(vecToList(mapKeys(finalInstCaps)), ik -> capMapsEqualOnKey(finalInstCaps, savedInstCaps, ik))
-                                    && all(vecToList(mapKeys(savedInstCaps)), ik -> capMapsEqualOnKey(finalInstCaps, savedInstCaps, ik));
-                                let nonCascImpOk = all(vecToList(mapKeys(nonCascPubSigs)), id ->
-                                    mapContains(finalImpure, id) == mapContains(nonCascTransImp, id)
-                                );
-                                let sigTaintImpOk = nonCascPubOk && nonCascDefCapsOk && instCapsOk && nonCascImpOk;
-                                let savedInstImp: Map String Bool = mapNew();
-                                forEach(snap.ssDefPurity, ((id, imp, _)) -> if (imp) mapInsert(savedInstImp, id, true));
-                                let instImpOk = all(@dirtyInstIdentsRev, id ->
-                                    match mapGet(cc.ccRecordedPurity, id) {
-                                        Some((nowImp, _)) -> nowImp == mapContains(savedInstImp, id),
-                                        None -> false,
-                                    }
-                                );
+                                SdriHitErr(firstErr, errs, if (captureWarnings) vecToList(diagTakeCapturedWarnings()) else Nil)
+                            } else { diagDiscardSpeculativeWarnings(); SdriFallback };
 
-                                if (!sigTaintImpOk || !instImpOk) {
+                        match inferProgramForCheck(listRev(@assembledRev), Some(cc)) {
+                            Err(infErr) -> tryFastErr(infErr, diagResolveErrors(infErr, diagTakeErrors())),
+                            Ok(infOut) ->
+                                if (@cc.ccStubTouched || @cc.ccRootSigDiverged || !@cc.ccDidObserve || !@snapObserved
+                                    || !verifyNonCascadedSoundness(
+                                        snap, cascadedModSet, loadedDefsByKey, cc.ccActualPubSigs,
+                                        @snapDefCapsCell, savedDefCaps, @snapInstCapsCell, savedInstCaps,
+                                        @snapImpureCell, @dirtyInstIdentsRev, cc.ccRecordedPurity
+                                    )) {
                                     diagDiscardSpeculativeWarnings();
                                     SdriFallback
                                 } else {
                                     let coreCheckRes =
                                         if (!needCoreCheck) {
                                             checkEffectTierLints(infOut);
-                                            match diagTakeDeniedErrors() {
-                                                Nil -> Ok(()),
-                                                Cons(e, _) -> Err(e),
-                                            }
-                                        }
-                                        else lowerToCoreForCheck(infOut);
+                                            match diagTakeDeniedErrors() { Nil -> Ok(()), Cons(e, _) -> Err(e) }
+                                        } else lowerToCoreForCheck(infOut);
                                     match coreCheckRes {
-                                        Err(coreErr) ->
-                                            if (canFastReturnErrList([coreErr])) {
-                                                diagCommitSpeculativeWarnings();
-                                                let dirtyWarns = if (captureWarnings) vecToList(diagTakeCapturedWarnings()) else Nil;
-                                                SdriHitErr(coreErr, [coreErr], dirtyWarns)
-                                            } else {
-                                                diagDiscardSpeculativeWarnings();
-                                                SdriFallback
-                                            },
+                                        Err(coreErr) -> tryFastErr(coreErr, [coreErr]),
                                         Ok(()) -> {
-                                            // Build updated stubs for loaded modules and verify all stubs strip cleanly
                                             let finalSchemes = @snapSchemesCell;
                                             let updatedStubsByKey: Map String (List Def) = mapNew();
                                             let stubsOk = cell true;
                                             forEach(snap.ssMods, (m: SdriModEntry) -> if (@stubsOk) {
-                                                forEach(mapGet(loadedDefsByKey, m.smKey), qDefs ->
-                                                    match stripDefsToStubs(qDefs, finalSchemes) {
-                                                        None -> { stubsOk <- false },
-                                                        Some(stubs) -> mapInsert(updatedStubsByKey, m.smKey, stubs),
-                                                    }
-                                                )
+                                                forEach(mapGet(loadedDefsByKey, m.smKey), qDefs -> match stripDefsToStubs(qDefs, finalSchemes) {
+                                                    None -> { stubsOk <- false },
+                                                    Some(stubs) -> mapInsert(updatedStubsByKey, m.smKey, stubs),
+                                                })
                                             });
-                                            if (!@stubsOk) {
-                                                diagDiscardSpeculativeWarnings();
-                                                SdriFallback
-                                            } else {
+                                            if (!@stubsOk) { diagDiscardSpeculativeWarnings(); SdriFallback }
+                                            else {
                                                 diagCommitSpeculativeWarnings();
                                                 let dirtyWarns = if (captureWarnings) vecToList(diagTakeCapturedWarnings()) else Nil;
-                                                let warnsOpt: Option (List String) = match (savedWarnsDec, dirtyWarns) {
+                                                let warnsOpt = match (savedWarnsDec, dirtyWarns) {
                                                     (Nil, dw) -> Some(dw),
-                                                    (sw, Nil) ->
-                                                        if (any(sw, w -> errStartsWithAnyPathColon(w, @loadedRealPathsRev))) None
-                                                        else Some(sw),
-                                                    (sw, dw) ->
-                                                        if (allSavedWarnsInLoaded) Some(dw)
-                                                        else None,
+                                                    (sw, Nil) -> if (any(sw, w -> errStartsWithAnyPathColon(w, @loadedRealPathsRev))) None else Some(sw),
+                                                    (_, dw) -> if (allSavedWarnsInLoaded) Some(dw) else None,
                                                 };
                                                 match warnsOpt {
                                                     None -> SdriFallback,
@@ -1641,78 +1170,45 @@ def tryIncrementalSdriCheckCore(
                                                         let updatedPubSigsByKey: Map String (List (String, String)) = mapNew();
                                                         let pubMap = @snapPubSigsByFidCell;
                                                         forEach(vecToList(mapKeys(loadedFidToKey)), fid ->
-                                                            forEach(mapGet(loadedFidToKey, fid), mk ->
-                                                                match mapGet(pubMap, fid) {
-                                                                    Some(ps) -> mapInsert(updatedPubSigsByKey, mk, ps),
-                                                                    None -> mapInsert(updatedPubSigsByKey, mk, Nil),
-                                                                }
-                                                            )
+                                                            forEach(mapGet(loadedFidToKey, fid), mk -> mapInsert(updatedPubSigsByKey, mk, mapGet(pubMap, fid) ?? Nil))
                                                         );
                                                         SdriHitOk(SdriInferHit {
-                                                            sihDirtyKeys: listRev(@dirtyKeysRev),
-                                                            sihLoadedKeys: listRev(@loadedKeysRev),
-                                                            sihDirtyFids: loadedFids,
-                                                            sihUpdatedHashes: updatedHashes,
-                                                            sihLoadedModRawDefs: loadedDefsByKey,
-                                                            sihInferOut: infOut,
+                                                            sihDirtyKeys: listRev(@dirtyKeysRev), sihLoadedKeys: listRev(@loadedKeysRev),
+                                                            sihDirtyFids: loadedFids, sihUpdatedHashes: updatedHashes,
+                                                            sihLoadedModRawDefs: loadedDefsByKey, sihInferOut: infOut,
                                                             sihRecordedPurity: cc.ccRecordedPurity,
-                                                            sihCleanRootCount: @cleanRootAfter,
-                                                            sihCleanTotalCount: @cleanTotalAfter,
-                                                            sihFinalWarnings: finalWarns,
-                                                            sihUpdatedExports: updatedExportsByKey,
-                                                            sihUpdatedStubs: updatedStubsByKey,
-                                                            sihUpdatedPubSigs: updatedPubSigsByKey,
-                                                            sihFinalDefGlobalCaps: finalDefCaps,
-                                                            sihFinalInstGlobalCaps: finalInstCaps,
-                                                            sihFinalImpure: finalImpure,
-                                                            sihFinalSchemes: finalSchemes,
+                                                            sihCleanRootCount: @cleanRootAfter, sihCleanTotalCount: @cleanTotalAfter,
+                                                            sihFinalWarnings: finalWarns, sihUpdatedExports: updatedExportsByKey,
+                                                            sihUpdatedStubs: updatedStubsByKey, sihUpdatedPubSigs: updatedPubSigsByKey,
+                                                            sihFinalDefGlobalCaps: @snapDefCapsCell, sihFinalInstGlobalCaps: @snapInstCapsCell,
+                                                            sihFinalImpure: @snapImpureCell, sihFinalSchemes: finalSchemes,
                                                         })
                                                     },
                                                 }
                                             }
                                         },
                                     }
-                                }
-                            }
-                        },
-                    }
-                },
+                                },
+                        }
+                    },
+                }
             }
-        }
+        },
     }
 }
 
 pub def tryIncrementalSdriCheck(
-    snap: SdriSnapshot,
-    rootSpec: PkgSpec,
-    extSpecs: List PkgSpec,
-    useProjLoader: Bool,
-    maxDirtyMods: Int,
-    minCleanRootMods: Int,
-    captureWarnings: Bool
+    snap: SdriSnapshot, rootSpec: PkgSpec, extSpecs: List PkgSpec, useProjLoader: Bool,
+    maxDirtyMods: Int, minCleanRootMods: Int, captureWarnings: Bool
 ): SdriCheckResult =
-    tryIncrementalSdriCheckCore(
-        snap, rootSpec, extSpecs, useProjLoader, maxDirtyMods, minCleanRootMods,
-        mapNew(), captureWarnings, true, true
-    )
+    tryIncrementalSdriCheckCore(snap, rootSpec, extSpecs, useProjLoader, maxDirtyMods, minCleanRootMods, mapNew(), captureWarnings, true, true)
 
 pub def tryIncrementalSdriInfer(
-    snap: SdriSnapshot,
-    rootSpec: PkgSpec,
-    extSpecs: List PkgSpec,
-    useProjLoader: Bool,
-    maxDirtyMods: Int,
-    minCleanRootMods: Int,
-    extraForceMods: Map String Bool,
-    captureWarnings: Bool,
-    needCoreCheck: Bool
+    snap: SdriSnapshot, rootSpec: PkgSpec, extSpecs: List PkgSpec, useProjLoader: Bool,
+    maxDirtyMods: Int, minCleanRootMods: Int, extraForceMods: Map String Bool,
+    captureWarnings: Bool, needCoreCheck: Bool
 ): Option SdriInferHit =
-    match tryIncrementalSdriCheckCore(
-        snap, rootSpec, extSpecs, useProjLoader, maxDirtyMods, minCleanRootMods,
-        extraForceMods, captureWarnings, needCoreCheck, false
-    ) {
+    match tryIncrementalSdriCheckCore(snap, rootSpec, extSpecs, useProjLoader, maxDirtyMods, minCleanRootMods, extraForceMods, captureWarnings, needCoreCheck, false) {
         SdriHitOk(hit) -> Some(hit),
-        SdriHitErr(_, _, _) -> None,
-        SdriFallback -> None,
+        _ -> None,
     }
-
