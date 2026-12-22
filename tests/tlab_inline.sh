@@ -841,4 +841,493 @@ if [ "$EFF_RC" -ne 42 ]; then
     exit 1
 fi
 
+echo "=== 9. Unified atomic TLAB (dynamic atomic, TLS cache, boundary sizes & suspending safety) ==="
+cat > "$TMP_DIR/atomic_tlab.sdr" << 'EOF'
+use std.conc.{fiberScope, scopeSpawn, fiberAwait, fiberYield}
+use std.str.intToStr
+use sys.ffi.{allocBytes, setByte, byteAt, toInt}
+
+extern "gc_collect_major" def c_gc_collect_major(): Void
+
+// Non-suspending loop with multiple escaping dynamic atomic allocations:
+// MUST route through __sdr_tlab_alloc_atomic_dyn* without noinline and hoist %__tlab_tls/%__tlab_self to entry.
+pub def dynAtomicLoop(n: Int, tag: String): Int = {
+    let ring: MutArray String = arrayNew(8, "");
+    let i = cell 0;
+    let acc = cell 0;
+    while (@i < n) {
+        let cur = @i;
+        let s1 = strConcat(tag, intToStr(cur));
+        let s2 = strSlice(s1, 0, if (strLen(s1) > 4) 4 else strLen(s1));
+        arraySet(ring, cur % 8, s1);
+        arraySet(ring, (cur + 1) % 8, s2);
+        acc <- @acc + strLen(arrayGet(ring, cur % 8)) + strLen(arrayGet(ring, (cur + 1) % 8));
+        i <- cur + 1
+    };
+    @acc
+}
+
+// Recursive non-suspending helper (exercises mcCyclicScc TLAB inline heuristic + TLS caching)
+pub def dynAtomicRec(d: Int, seed: Int): String =
+    if (d <= 0) strConcat("r", intToStr(seed % 97))
+    else {
+        let l = dynAtomicRec(d - 1, seed * 2 + 1);
+        let r = dynAtomicRec(d - 1, seed * 2 + 2);
+        let s = strConcat(l, r);
+        if (strLen(s) > 48) strSlice(s, 0, 48) else s
+    }
+
+// Boundary check: 0, 1, 8, 9, 504 (exact nursery limit), 505 (slow path), 1024 (slow path), -1 (legacy wrap)
+pub def checkBoundaries(): Int = {
+    let mkStr = (n: Int) -> {
+        let p = allocBytes(n);
+        let i = cell 0;
+        while (@i < n) {
+            setByte(p, @i, 65 + (@i % 26));
+            i <- @i + 1
+        };
+        p
+    };
+    let b0 = mkStr(0);
+    let b1 = mkStr(1);
+    let b8 = mkStr(8);
+    let b9 = mkStr(9);
+    let b504 = mkStr(504);
+    let b505 = mkStr(505);
+    let b1024 = mkStr(1024);
+    let bneg = allocBytes(-1);
+    c_gc_collect_major();
+    let ok =
+        byteAt(b1, 0) == 65
+        && byteAt(b8, 7) == 65 + 7
+        && byteAt(b9, 8) == 65 + 8
+        && byteAt(b504, 0) == 65
+        && byteAt(b504, 503) == 65 + (503 % 26)
+        && byteAt(b505, 0) == 65
+        && byteAt(b505, 504) == 65 + (504 % 26)
+        && byteAt(b1024, 1023) == 65 + (1023 % 26)
+        && toInt(b0) != 0 && toInt(bneg) != 0;
+    if (ok) 1 else 0
+}
+
+// Suspending function performing dynamic atomic allocations across fiberYield():
+// MUST keep `noinline` on all TLAB calls and leak zero TLS into post-O2 IR.
+pub def suspDynAtomic(n: Int, tag: String): String = {
+    let i = cell 0;
+    let curStr = cell tag;
+    while (@i < n) {
+        let k = @i;
+        let a = strConcat(@curStr, intToStr(k));
+        fiberYield();
+        let b = strSlice(a, 0, if (strLen(a) > 20) 20 else strLen(a));
+        curStr <- strConcat(b, "x");
+        i <- k + 1
+    };
+    @curStr
+}
+
+def main(): Void = {
+    let bOk = checkBoundaries();
+    let r = fiberScope(s -> {
+        let f1 = scopeSpawn(s, () -> dynAtomicLoop(200, "t-"));
+        let f2 = scopeSpawn(s, () -> strLen(dynAtomicRec(5, 3)));
+        let f3 = scopeSpawn(s, () -> strLen(suspDynAtomic(40, "s")));
+        let f4 = scopeSpawn(s, () -> dynAtomicLoop(150, "u-"));
+        fiberAwait(f1) + fiberAwait(f2) + fiberAwait(f3) + fiberAwait(f4)
+    });
+    if (bOk != 1) {
+        printLn("BOUNDARY_FAIL")
+    } else {
+        printLn("OK:" + intToStr(r))
+    }
+}
+EOF
+
+"$SIDRA_BIN" --no-project --no-cache -O2 -e "$TMP_DIR/atomic_tlab.sdr" -o "$TMP_DIR/atomic_tlab.ll"
+"$CC" -O2 -S -emit-llvm -Wno-override-module -x ir "$TMP_DIR/atomic_tlab.ll" -o "$TMP_DIR/atomic_tlab_opt.ll"
+"$PYTHON" - "$TMP_DIR/atomic_tlab.ll" "$TMP_DIR/atomic_tlab_opt.ll" << 'PYEOF'
+import re, sys
+pre_ir = open(sys.argv[1], encoding="utf-8").read()
+opt_ir = open(sys.argv[2], encoding="utf-8").read()
+
+# All 6 unified TLAB helpers exist without function-level noinline at -O2,
+# and NONE may compute `getelementptr inbounds ... %cur` before the capacity branch (LLVM 20 poison soundness).
+for fn in (
+    "__sdr_tlab_alloc_atomic",
+    "__sdr_tlab_alloc_atomic_thr",
+    "__sdr_tlab_alloc_atomic_dyn",
+    "__sdr_tlab_alloc_atomic_dyn_thr",
+    "__sdr_tlab_alloc_masked",
+    "__sdr_tlab_alloc_masked_thr",
+):
+    m = re.search(rf'^(define [^\n]*@{fn}\([^\n]*\n(?:.*?)^\}})', pre_ir, re.M | re.S)
+    assert m, f"missing TLAB helper @{fn}"
+    hdr_line = m.group(1).splitlines()[0]
+    assert "noinline" not in hdr_line, f"unexpected noinline on @{fn}: {hdr_line}"
+    m_nurs = re.search(r'\nnurs_ok:\n(.*?)\nfast:\n(.*?)\nslow:\n', m.group(1), re.S)
+    assert m_nurs, f"missing nurs_ok/fast/slow structure in @{fn}:\n{m.group(1)}"
+    nurs_ok_blk, fast_blk = m_nurs.group(1), m_nurs.group(2)
+    assert not re.search(r'getelementptr inbounds[^\n]*%cur\b', nurs_ok_blk), (
+        f"@{fn} computes getelementptr inbounds on %cur before capacity check:\n{nurs_ok_blk}"
+    )
+    assert "icmp uge i64 %rem, %totalBytes" in nurs_ok_blk and "icmp ule i64 %cur_i, %end_i" in nurs_ok_blk, (
+        f"@{fn} missing integer capacity check in nurs_ok:\n{nurs_ok_blk}"
+    )
+    assert "%next = getelementptr inbounds i8, ptr %cur, i64 %totalBytes" in fast_blk, (
+        f"@{fn} missing inbounds %next update inside fast block:\n{fast_blk}"
+    )
+
+# Non-suspending loop & recursive functions inline dynamic atomic TLAB and hoist TLS once to entry:
+for name in ("dynAtomicLoop", "dynAtomicRec"):
+    m = re.search(rf'^(define [^\n]*@"?__sdr_fn_{name}"?\([^\n]*\{{(?:.*?)^\}})', pre_ir, re.M | re.S)
+    assert m, f"missing {name} in pre-O2 IR"
+    body = m.group(1)
+    calls = re.findall(r'[^\n]*@__sdr_tlab_alloc_atomic_dyn(?:_thr)?\([^\n]*', body)
+    assert calls, f"expected dynamic atomic TLAB call in {name}:\n{body}"
+    assert all("noinline" not in c for c in calls), f"unexpected noinline on dynamic atomic TLAB in {name}:\n{calls}"
+    assert "%__tlab_tls = call ptr @llvm.threadlocal.address.p0(ptr @__sdr_tls_thread)" in body, f"expected hoisted %__tlab_tls in {name}"
+    assert body.count("%__tlab_tls =") == 1, f"expected exactly 1 hoisted %__tlab_tls in {name}"
+
+# Suspending dynamic atomic function keeps noinline on ALL TLAB calls
+m_susp = re.search(r'^(define [^\n]*@"?__sdr_fn_suspDynAtomic"?\([^\n]*\{(?:.*?)^\})', pre_ir, re.M | re.S)
+assert m_susp, "missing suspDynAtomic in pre-O2 IR"
+s_calls = re.findall(r'[^\n]*@__sdr_tlab_alloc_\w+\([^\n]*', m_susp.group(1))
+assert s_calls, f"expected TLAB calls in suspDynAtomic:\n{m_susp.group(1)}"
+assert all("noinline" in c for c in s_calls), f"suspDynAtomic MUST keep noinline on all TLAB calls:\n{s_calls}"
+
+# Post-O2 soundness: zero TLS leak in any suspending function + single entry TLS hoist in dynAtomicLoop
+fns = re.findall(r'^(define [^\n]+\{(?:.*?)^\})', opt_ir, re.M | re.S)
+for fn in fns:
+    header = fn.splitlines()[0]
+    if "@sdr_fiber_yield(" in fn:
+        assert "@__sdr_tls_thread" not in fn and "@llvm.threadlocal.address" not in fn, (
+            f"TLS leaked into suspending function post-O2:\n{fn}"
+        )
+    if "@__sdr_fn_dynAtomicLoop(" in header:
+        blocks = re.split(r'\n(?=[A-Za-z0-9_.-]+:)', fn)
+        entry_blk = next((b for b in blocks if b.startswith("entry:")), "")
+        assert "@llvm.threadlocal.address.p0(ptr @__sdr_tls_thread)" in entry_blk, f"dynAtomicLoop did not hoist TLS to entry:\n{fn}"
+        non_entry = "\n".join(b for b in blocks[1:] if not b.startswith("entry:"))
+        assert "@llvm.threadlocal.address" not in non_entry, f"dynAtomicLoop has TLS call outside entry:\n{fn}"
+PYEOF
+
+"$SIDRA_BIN" --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" "$TMP_DIR/atomic_tlab.sdr" -o "$TMP_DIR/atomic_tlab$EXE_EXT"
+AT_OUT="$("$TMP_DIR/atomic_tlab$EXE_EXT")"
+case "$AT_OUT" in
+    OK:*) ;;
+    *) echo "FAIL [atomic_tlab_run]: unexpected output: $AT_OUT" >&2; exit 1 ;;
+esac
+# Cross-check under GC stress (every few allocs triggers GC)
+AT_STRESS="$(SIDRA_GC_STRESS=7 "$TMP_DIR/atomic_tlab$EXE_EXT")"
+if [ "$AT_STRESS" != "$AT_OUT" ]; then
+    echo "FAIL [atomic_tlab_gc_stress]: mismatch under SIDRA_GC_STRESS=7: $AT_STRESS vs $AT_OUT" >&2
+    exit 1
+fi
+
+echo "=== 10. Pinned non-moving slab invariant for CancelHandle/MVar/ForeignPtr under nursery evacuation ==="
+cat > "$TMP_DIR/pinned_conc_evac.c" << 'EOF'
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "gc.h"
+#include "sdr_conc.h"
+
+extern void *sdr_cancel_new(void);
+extern int64_t sdr_cancel_live_count(void);
+extern void *sdr_mvar_new(void *init_box, int32_t is_full);
+
+static volatile int fp_cleanup_count = 0;
+static void fp_cleanup(void *arg) {
+    (void)arg;
+    fp_cleanup_count++;
+}
+
+__attribute__((noinline)) static void fill_sparse_nursery(void) {
+    for (int g = 0; g < 1100; ++g) {
+        uintptr_t *dead = (uintptr_t *)gc_alloc_atomic_uninit(224);
+        dead[0] = (uintptr_t)g;
+    }
+}
+
+__attribute__((noinline)) static void scrub_stack(void) {
+    volatile uint64_t pad[512];
+    for (int i = 0; i < 512; ++i) pad[i] = 0;
+    (void)pad[0];
+}
+
+__attribute__((noinline)) static void alloc_handles_in_holders(
+    void **cancel_holder,
+    void **mvar_holder,
+    void **fp_holder,
+    uintptr_t *expected_cancel,
+    uintptr_t *expected_mvar,
+    uintptr_t *expected_fp
+) {
+    for (int i = 0; i < 24; ++i) {
+        fill_sparse_nursery();
+        void *ch = sdr_cancel_new();
+        assert(ch != NULL);
+        cancel_holder[i] = ch;
+        expected_cancel[i] = (uintptr_t)ch ^ 0x5a5a5a5a5a5a5a5aULL;
+
+        fill_sparse_nursery();
+        void *mv = sdr_mvar_new(NULL, 0);
+        assert(mv != NULL);
+        mvar_holder[i] = mv;
+        expected_mvar[i] = (uintptr_t)mv ^ 0xa5a5a5a5a5a5a5a5ULL;
+
+        fill_sparse_nursery();
+        void *fp = gc_foreign_ptr_new((void *)(uintptr_t)(0x1000 + i), fp_cleanup, 64);
+        assert(fp != NULL);
+        fp_holder[i] = fp;
+        expected_fp[i] = (uintptr_t)fp ^ 0x3c3c3c3c3c3c3c3cULL;
+    }
+    gc_write_barrier(cancel_holder);
+    gc_write_barrier(mvar_holder);
+    gc_write_barrier(fp_holder);
+}
+
+int main(void) {
+    int anchor = 0;
+    gc_init_with_stack(131072, &anchor);
+    gc_enable_generational();
+
+    /* Exact pointer masks keeping 24 CancelHandles, 24 MVars, and 24 ForeignPtrs alive */
+    uint64_t mask24 = (1ULL << 24) - 1ULL;
+    void **cancel_holder = (void **)gc_alloc_masked(24 * sizeof(void *), mask24);
+    void **mvar_holder = (void **)gc_alloc_masked(24 * sizeof(void *), mask24);
+    void **fp_holder = (void **)gc_alloc_masked(24 * sizeof(void *), mask24);
+    int64_t h_cancel = gc_handle_new(cancel_holder);
+    int64_t h_mvar = gc_handle_new(mvar_holder);
+    int64_t h_fp = gc_handle_new(fp_holder);
+
+    uintptr_t expected_cancel[24];
+    uintptr_t expected_mvar[24];
+    uintptr_t expected_fp[24];
+    alloc_handles_in_holders(cancel_holder, mvar_holder, fp_holder, expected_cancel, expected_mvar, expected_fp);
+    cancel_holder = NULL;
+    mvar_holder = NULL;
+    fp_holder = NULL;
+
+    /* Create 96 retained sparse nurseries (>64 threshold, >=16 MiB reclaim) so evacuation MUST trigger */
+    int64_t pin_handles[96];
+    void **pin_holder = (void **)gc_alloc_masked(64 * sizeof(void *), UINT64_MAX);
+    void **pin_holder2 = (void **)gc_alloc_masked(32 * sizeof(void *), (1ULL << 32) - 1ULL);
+    pin_handles[0] = gc_handle_new(pin_holder);
+    pin_handles[1] = gc_handle_new(pin_holder2);
+    for (int i = 0; i < 96; ++i) {
+        fill_sparse_nursery();
+        uintptr_t *pin = (uintptr_t *)gc_alloc_masked(24, 0);
+        pin[0] = (uintptr_t)(0xfeed0000 + i);
+        if (i < 64) pin_holder[i] = pin;
+        else pin_holder2[i - 64] = pin;
+    }
+    gc_write_barrier(pin_holder);
+    gc_write_barrier(pin_holder2);
+    pin_holder = NULL;
+    pin_holder2 = NULL;
+    scrub_stack();
+
+    assert(sdr_cancel_live_count() == 24);
+    gc_collect_major();
+    assert(sdr_cancel_live_count() == 24);
+    /* Force a second round with 96 more sparse nurseries so evac definitely moves movable objects */
+    void **pin_holder3 = (void **)gc_alloc_masked(64 * sizeof(void *), UINT64_MAX);
+    void **pin_holder4 = (void **)gc_alloc_masked(32 * sizeof(void *), (1ULL << 32) - 1ULL);
+    pin_handles[2] = gc_handle_new(pin_holder3);
+    pin_handles[3] = gc_handle_new(pin_holder4);
+    for (int i = 0; i < 96; ++i) {
+        fill_sparse_nursery();
+        uintptr_t *pin = (uintptr_t *)gc_alloc_atomic_uninit(24);
+        pin[0] = (uintptr_t)(0xcafe0000 + i);
+        if (i < 64) pin_holder3[i] = pin;
+        else pin_holder4[i - 64] = pin;
+    }
+    gc_write_barrier(pin_holder3);
+    gc_write_barrier(pin_holder4);
+    pin_holder3 = NULL;
+    pin_holder4 = NULL;
+    scrub_stack();
+    gc_collect_major();
+    assert(sdr_cancel_live_count() == 24);
+    gc_collect_major();
+    assert(sdr_cancel_live_count() == 24);
+    /* Assert movable objects were genuinely evacuated during the run */
+    assert(gc_evac_nurseries_reclaimed() > 0 && gc_evac_objects_moved() > 0);
+    for (int k = 0; k < 4; ++k) gc_handle_free(pin_handles[k]);
+
+    void **ch_arr = (void **)gc_handle_get(h_cancel);
+    void **mv_arr = (void **)gc_handle_get(h_mvar);
+    void **fp_arr = (void **)gc_handle_get(h_fp);
+    for (int i = 0; i < 24; ++i) {
+        uintptr_t orig_ch = expected_cancel[i] ^ 0x5a5a5a5a5a5a5a5aULL;
+        uintptr_t orig_mv = expected_mvar[i] ^ 0xa5a5a5a5a5a5a5a5ULL;
+        uintptr_t orig_fp = expected_fp[i] ^ 0x3c3c3c3c3c3c3c3cULL;
+        /* Handles MUST stay at their original non-moving slab addresses and match ConcHdr.gc_handle */
+        assert((uintptr_t)ch_arr[i] == orig_ch);
+        assert((uintptr_t)mv_arr[i] == orig_mv);
+        assert((uintptr_t)fp_arr[i] == orig_fp);
+        void *raw_ch = *(void **)ch_arr[i];
+        void *raw_mv = *(void **)mv_arr[i];
+        assert(raw_ch != NULL && *(void **)((uintptr_t)raw_ch + 8) == ch_arr[i]);
+        assert(raw_mv != NULL && *(void **)((uintptr_t)raw_mv + 8) == mv_arr[i]);
+        assert((uintptr_t)gc_foreign_ptr_get(fp_arr[i]) == (uintptr_t)(0x1000 + i));
+    }
+    assert(fp_cleanup_count == 0);
+    gc_handle_free(h_cancel);
+    gc_handle_free(h_mvar);
+    gc_handle_free(h_fp);
+    printf("OK: pinned_conc_evac cancel=24 mvar=24 fp=24 evac_recl=%lld evac_moved=%lld\n",
+           (long long)gc_evac_nurseries_reclaimed(), (long long)gc_evac_objects_moved());
+    return 0;
+}
+EOF
+# shellcheck disable=SC2086
+"$CC" $HOST_CC_TARGET -O2 -Iruntime/include "$TMP_DIR/pinned_conc_evac.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/pinned_conc_evac$EXE_EXT"
+PCE_OUT="$("$TMP_DIR/pinned_conc_evac$EXE_EXT")"
+echo "  $PCE_OUT"
+case "$PCE_OUT" in
+    OK:\ pinned_conc_evac*) ;;
+    *) echo "FAIL [pinned_conc_evac]: $PCE_OUT" >&2; exit 1 ;;
+esac
+
+echo "=== 11. Exact nursery-end boundary (494->495 x 504B + remaining-8B min request) ==="
+cat > "$TMP_DIR/nursery_end_boundary.sdr" << 'EOF'
+use std.str.intToStr
+use sys.ffi.{allocBytes, setByte, byteAt}
+
+// Repeatedly allocate 504B payloads (512B slots with 8B header) across multiple full 256KiB nurseries
+// (data area = 252KiB = 494 * 512B exact fill; 495th hits cur == end), then check 0B/8B tail requests.
+pub def stressFullNursery(rounds: Int): Int = {
+    let ok = cell 1;
+    let i = cell 0;
+    let keep: MutArray Ptr = arrayNew(16, allocBytes(0));
+    while (@i < rounds) {
+        let k = @i;
+        let p = allocBytes(504);
+        let mark = k % 251;
+        setByte(p, 0, mark);
+        setByte(p, 503, (mark + 17) % 251);
+        if (byteAt(p, 0) != mark || byteAt(p, 503) != (mark + 17) % 251) {
+            ok <- 0
+        };
+        arraySet(keep, k % 16, p);
+        if (k % 17 == 0) {
+            let m = allocBytes(8);
+            setByte(m, 0, mark);
+            setByte(m, 7, (mark + 3) % 251);
+            if (byteAt(m, 0) != mark || byteAt(m, 7) != (mark + 3) % 251) {
+                ok <- 0
+            }
+        };
+        i <- k + 1
+    };
+    @ok
+}
+
+def main(): Void = {
+    let r = stressFullNursery(1200);
+    printLn("END_BOUNDARY:" + intToStr(r))
+}
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" "$TMP_DIR/nursery_end_boundary.sdr" -o "$TMP_DIR/nursery_end_boundary$EXE_EXT"
+EB_OUT="$("$TMP_DIR/nursery_end_boundary$EXE_EXT")"
+if [ "$EB_OUT" != "END_BOUNDARY:1" ]; then
+    echo "FAIL [nursery_end_boundary]: got $EB_OUT" >&2
+    exit 1
+fi
+# Also verify with exact-end C probe calling extracted TLAB helpers directly at cur == end and cur + 8 == end
+"$SIDRA_BIN" --no-project --no-cache -O2 -e "$TMP_DIR/atomic_tlab.sdr" -o "$TMP_DIR/atomic_tlab_r2.ll"
+"$PYTHON" - "$TMP_DIR/atomic_tlab_r2.ll" "$TMP_DIR/tlab_helpers_pub.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+# Expose the 4 atomic TLAB helpers for direct boundary testing
+for fn in (
+    "__sdr_tlab_alloc_atomic",
+    "__sdr_tlab_alloc_atomic_thr",
+    "__sdr_tlab_alloc_atomic_dyn",
+    "__sdr_tlab_alloc_atomic_dyn_thr",
+):
+    ir = ir.replace(f"define internal noalias nonnull ptr @{fn}(", f"define noalias nonnull ptr @{fn}(")
+    if re.search(r'^define .*@main\(', ir, re.M):
+        ir = re.sub(r'^(define .*?)@main\(', r'\1@sidra_unused_main(', ir, flags=re.M)
+open(sys.argv[2], "w", encoding="utf-8").write(ir)
+PYEOF
+cat > "$TMP_DIR/tlab_end_probe.c" << 'EOF'
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "gc.h"
+
+extern void *__sdr_tlab_alloc_atomic(int64_t totalBytes, int64_t hdrConst, int64_t byteSz);
+extern void *__sdr_tlab_alloc_atomic_thr(void *self, int64_t totalBytes, int64_t hdrConst, int64_t byteSz);
+extern void *__sdr_tlab_alloc_atomic_dyn(int64_t byteSz);
+extern void *__sdr_tlab_alloc_atomic_dyn_thr(void *self, int64_t byteSz);
+extern _Thread_local void *__sdr_tls_thread;
+
+struct NurseryHead { uint8_t *cur; uint8_t *end; };
+struct ThreadHead { struct NurseryHead *nursery; };
+
+static void fill_to_exact_end_and_overflow(int mode) {
+    struct ThreadHead *thr = (struct ThreadHead *)__sdr_tls_thread;
+    assert(thr != NULL);
+    /* Force a fresh nursery */
+    (void)gc_alloc_atomic_uninit(504);
+    struct NurseryHead *n = thr->nursery;
+    assert(n != NULL);
+    /* Reset via fresh nursery by allocating until cur == end using the exact helper under test */
+    uint8_t *start_n = (uint8_t *)thr->nursery;
+    int count = 0;
+    /* Advance to exact end (494 x 512B on a fresh 252KiB nursery) and force the 495th overflow call */
+    while ((uint8_t *)thr->nursery == start_n && (uintptr_t)(thr->nursery->end - thr->nursery->cur) >= 512) {
+        void *p = NULL;
+        if (mode == 0) p = __sdr_tlab_alloc_atomic(512, (63LL << 3) | 1LL, 504);
+        else if (mode == 1) p = __sdr_tlab_alloc_atomic_thr(thr, 512, (63LL << 3) | 1LL, 504);
+        else if (mode == 2) p = __sdr_tlab_alloc_atomic_dyn(504);
+        else p = __sdr_tlab_alloc_atomic_dyn_thr(thr, 504);
+        assert(p != NULL);
+        count++;
+    }
+    assert(count > 0);
+    /* Remaining bytes < 512 (cur == end on an exact-fit 252KiB block): must switch nursery cleanly */
+    assert((uintptr_t)(thr->nursery->end - thr->nursery->cur) < 512);
+    uint8_t *before = (uint8_t *)thr->nursery;
+    void *overflow_p = NULL;
+    if (mode == 0) overflow_p = __sdr_tlab_alloc_atomic(512, (63LL << 3) | 1LL, 504);
+    else if (mode == 1) overflow_p = __sdr_tlab_alloc_atomic_thr(thr, 512, (63LL << 3) | 1LL, 504);
+    else if (mode == 2) overflow_p = __sdr_tlab_alloc_atomic_dyn(504);
+    else overflow_p = __sdr_tlab_alloc_atomic_dyn_thr(thr, 504);
+    assert(overflow_p != NULL && (uint8_t *)thr->nursery != before);
+
+    /* Remaining 8B request for minimum 16B object (8B header + 8B payload) must also roll cleanly */
+    n = thr->nursery;
+    n->cur = n->end - 8;
+    uint8_t *rem8_before = (uint8_t *)thr->nursery;
+    void *rem8_p = NULL;
+    if (mode == 0) rem8_p = __sdr_tlab_alloc_atomic(16, (1LL << 3) | 1LL, 8);
+    else if (mode == 1) rem8_p = __sdr_tlab_alloc_atomic_thr(thr, 16, (1LL << 3) | 1LL, 8);
+    else if (mode == 2) rem8_p = __sdr_tlab_alloc_atomic_dyn(8);
+    else rem8_p = __sdr_tlab_alloc_atomic_dyn_thr(thr, 8);
+    assert(rem8_p != NULL && (uint8_t *)thr->nursery != rem8_before);
+}
+
+int main(void) {
+    int anchor = 0;
+    gc_init_with_stack(131072, &anchor);
+    gc_enable_generational();
+    for (int m = 0; m < 4; ++m) fill_to_exact_end_and_overflow(m);
+    printf("OK: tlab_end_probe all 4 atomic helpers\n");
+    return 0;
+}
+EOF
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -Iruntime/include -x ir "$TMP_DIR/tlab_helpers_pub.ll" -x c "$TMP_DIR/tlab_end_probe.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/tlab_end_probe$EXE_EXT"
+TEP_OUT="$("$TMP_DIR/tlab_end_probe$EXE_EXT")"
+echo "  $TEP_OUT"
+case "$TEP_OUT" in
+    OK:\ tlab_end_probe*) ;;
+    *) echo "FAIL [tlab_end_probe]: $TEP_OUT" >&2; exit 1 ;;
+esac
+
 echo "PASS [tlab_inline]: all per-function Fiber suspension & TLAB inlining tests passed"
