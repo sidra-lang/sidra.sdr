@@ -94,20 +94,42 @@ MAX_ACTIVE_PRELUDE_PRIMS = 37
 def check_prelude_ceiling(errors: list[str]) -> None:
     builtins_src = (ROOT / "src" / "builtins.sdr").read_text(encoding="utf-8")
     unify_src = (ROOT / "src" / "infer" / "unify.sdr").read_text(encoding="utf-8")
-    bm_d = re.search(r"def builtinDescs\(\):.*?\n\]", builtins_src, flags=re.S)
-    bm_a = re.search(r"def builtinAliases\(\):.*?\n\]", builtins_src, flags=re.S)
+    bm_d = re.search(r"def builtinDescs\(\):[^\n]*=\s*\[\n(.*?)\n\]", builtins_src, flags=re.S)
+    bm_a = re.search(r"def builtinAliases\(\):[^\n]*=\s*\[\n(.*?)\n\]", builtins_src, flags=re.S)
     if not bm_d or not bm_a:
         errors.append("Could not locate `builtinDescs()` / `builtinAliases()` in src/builtins.sdr.")
         return
     prelude_canons: set[str] = set()
     entries: list[str] = []
-    for nm, fl_s in re.findall(r'^\s*bd\(\w+,\s*"([^"]+)",\s*"[^"]*",\s*\d+,\s*(\d+)\)', bm_d.group(0), flags=re.M):
+    desc_pat = re.compile(r'^bd\(\w+,\s*"([^"]+)",\s*"[^"]*",\s*\d+,\s*(\d+)\)$')
+    for raw_line in bm_d.group(1).splitlines():
+        line = re.sub(r"//.*", "", raw_line).strip().rstrip(",").strip()
+        if not line:
+            continue
+        m = desc_pat.match(line)
+        if not m:
+            errors.append(
+                f"Unrecognized `builtinDescs()` entry in src/builtins.sdr (use decimal literals): {raw_line.strip()}"
+            )
+            continue
+        nm, fl_s = m.group(1), m.group(2)
         if int(fl_s) & 1:
             prelude_canons.add(nm)
             entries.append(nm)
-    for alias_nm, canon_nm in re.findall(r'\("([^"]+)",\s*"([^"]+)"\)', bm_a.group(0)):
-        if canon_nm in prelude_canons:
-            entries.append(alias_nm)
+    pair_pat = re.compile(r'\("([^"]+)",\s*"([^"]+)"\)')
+    for raw_line in bm_a.group(1).splitlines():
+        line = re.sub(r"//.*", "", raw_line).strip().rstrip(",").strip()
+        if not line:
+            continue
+        rem = pair_pat.sub("", line).replace(",", "").strip()
+        if rem:
+            errors.append(
+                f"Unrecognized `builtinAliases()` entry in src/builtins.sdr: {raw_line.strip()}"
+            )
+            continue
+        for alias_nm, canon_nm in pair_pat.findall(line):
+            if canon_nm in prelude_canons:
+                entries.append(alias_nm)
     if len(entries) > MAX_PRELUDE_PRIMS:
         errors.append(
             f"preludePrimSpecs() has {len(entries)} entries, exceeding ceiling {MAX_PRELUDE_PRIMS}; "
