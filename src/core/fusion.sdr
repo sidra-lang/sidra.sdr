@@ -1,13 +1,15 @@
-// Core IR Stream Fusion & Deforestation Pass (`core.fusion`)
+// Core IR Stream Fusion, Deforestation & 1-Stage List HOF Expansion (`core.fusion`)
 //
-// Eliminates intermediate `List` and `Vec` heap allocations across collection/HOF
-// pipelines right before `optimizeCoreCombinatorsMode`, while strictly preserving
-// Sidra's left-to-right evaluation order, side-effect ordering, panic/trap
-// behavior, and Lean 4 Core IR well-typedness invariants.
+// Eliminates intermediate `List` and `Vec` heap allocations across multi-stage
+// collection/HOF pipelines (`fuseCoreStreams`) and expands 1-stage self-tail-recursive
+// List HOFs (`hlDetectListHofShape` / `hlBuildExpandedListLoop`) through a single
+// shared set of ANF-clean consumer loop emitters (`fusEmit*Loop`), strictly preserving
+// Sidra's left-to-right evaluation order, side-effect ordering, panic/trap behavior,
+// and Lean 4 Core IR well-typedness invariants.
 
 use std.control.{Foldable, forEach, foldl, any, all}
 use std.option.{Option, Some, None}
-use std.list.{listRev, listAppend, listLen, listMap, listFilter}
+use std.list.{listRev, listAppend, listLen, listMap}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove}
 use std.str.{intToStr, strStartsWith, strContains}
 use sys.env.getEnv
@@ -21,9 +23,9 @@ use ast.{
     ScmMono,
     schemeBody, listContainsStr, forEachZip, patBindsName, typesEqual,
     LitInt, LitBool, LitUnit,
-    BinOp, OpAdd, OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpAnd,
+    BinOp, OpAdd, OpSub, OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpAnd,
     VarDecl,
-    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
+    Pattern, PatVar, PatWild, PatTuple, PatCtor, PatStruct,
     Span,
     Plate, eachChild, anyChild, mapChildren
 }
@@ -33,14 +35,16 @@ use core.{
     ClosureSpec, CoreArm, ExternDef, FunDef, GlobalValDef,
     TaggedTerm, Term,
     TmApplyCls, TmApplyDir, TmBin, TmBlock, TmGlobalVar, TmIf,
-    TmLet, TmLit, TmMakeCls, TmMakeData, TmMatch, TmVar, TmWhile,
-    withFunBody, allocFreshCoreBinder, isShadowedBuiltin,
-    listNthTerm, lookupInlineEnv, inlineParamsMatchArgs,
+    TmLet, TmLit, TmMakeCls, TmMakeData, TmMatch, TmTuple, TmVar, TmWhile,
+    withFunBody, allocFreshCoreBinder, isShadowedBuiltin, isSimpleTerm, isTypeConcrete,
+    isUnitLitTerm, listNthTerm, lookupInlineEnv, inlineParamsMatchArgs,
     typeBlocksOpt, typeBlocksCell, termNodeCountBounded, termCallsFn,
-    coreBuildReservedSyms, wrapCoreLets, listElemTypeOpt, isVarTermNamed
+    termMentionsFreeVar, coreBuildReservedSyms, wrapCoreLets, listElemTypeOpt, isVarTermNamed
 }
 use core.walk.{
-    mkCoreTerm, mkCoreVar, mkCoreLet, mkCoreCellNew, mkCoreCellGet, mkCoreCellSet,
+    mkCoreTerm, mkCoreVar, mkCoreBoolLit, mkCoreIntLit, mkCoreLet, mkCoreDirCall,
+    mkCoreCellNew, mkCoreCellGet, mkCoreCellSet,
+    termAndPatNodesWithin, typesEqMod,
     CloneClosureEnv, cloneTermWithClosures
 }
 use core.purity.{
@@ -49,7 +53,8 @@ use core.purity.{
 use core.loop_ir.{
     ScopeAliasEnv, emptyScopeAliasEnv, resolveScopeAlias, resolveScopeKnownCls,
     bindScopeLet, bindScopeCls, evictScopePatVars, bindTermToVar,
-    ListWhileCfg, assembleListWhile, defaultListNilArm
+    ListWhileCfg, stopLoopGo, assembleListWhile, defaultListNilArm,
+    allocUniqueCoreFnName, mkCoreFunDef
 }
 
 // ============================================================================
@@ -84,14 +89,12 @@ data FusAdtMeta {
     FusAdtMeta {
         faListNilCtor: String,
         faListConsCtor: String,
-        faListInfoOpt: Option AdtInfo,
         faVecCtor: String,
         faVecInfoOpt: Option AdtInfo,
         faMapCtor: String,
         faTableCtor: String,
         faOptNoneCtor: String,
         faOptSomeCtor: String,
-        faOptInfoOpt: Option AdtInfo,
     },
 }
 
@@ -118,7 +121,6 @@ data FusCtx {
         fuMapFns: Map String FunDef,
         fuExterns: Map String ExternDef,
         fuReservedSyms: Map String Bool,
-        fuAdtReg: Map String AdtInfo,
         fuAdts: FusAdtMeta,
         fuSkipFns: Map String Bool,
         fuIdCnt: Cell Int,
@@ -133,17 +135,16 @@ data FusCtx {
 
 type FusEnv = ScopeAliasEnv
 
+// `fsmKind`: 0 = mapKeys, 1 = mapValues, 2 = mapEntries
 data FusSource {
     FsList { fslTerm: TaggedTerm, fslElemTy: Type },
     FsVec { fsvTerm: TaggedTerm, fsvElemTy: Type, fsvIsFresh: Bool },
-    FsMapKeys { fsmTerm: TaggedTerm, fsmKeyTy: Type, fsmValTy: Type, fsmFromVecToList: Bool, fsmVecTerm: Option TaggedTerm },
-    FsMapValues { fsmTerm: TaggedTerm, fsmKeyTy: Type, fsmValTy: Type, fsmFromVecToList: Bool, fsmVecTerm: Option TaggedTerm },
-    FsMapEntries { fsmTerm: TaggedTerm, fsmKeyTy: Type, fsmValTy: Type, fsmFromVecToList: Bool, fsmVecTerm: Option TaggedTerm },
+    FsMap { fsmKind: Int, fsmTerm: TaggedTerm, fsmKeyTy: Type, fsmValTy: Type, fsmVecTerm: Option TaggedTerm },
 }
 
 data FusStage {
-    FsStageMap { fstCbSpec: ClosureSpec, fstCbFd: FunDef, fstInTy: Type, fstOutTy: Type },
-    FsStageFilter { fstCbSpec: ClosureSpec, fstCbFd: FunDef, fstElemTy: Type },
+    FsStageMap { fstCbSpec: ClosureSpec, fstCbFd: FunDef, fstOutTy: Type },
+    FsStageFilter { fstCbSpec: ClosureSpec, fstCbFd: FunDef },
 }
 
 data FusStream {
@@ -166,20 +167,16 @@ def fusCtorNameByTag(adtOpt: Option AdtInfo, tag: Int, fallback: String): String
 def fusBuildAdtMeta(adtReg: Map String AdtInfo): FusAdtMeta = {
     let listInfo = mapGet(adtReg, "List");
     let vecInfo = mapGet(adtReg, "std.vec.Vec");
-    let mapInfo = mapGet(adtReg, "std.map.Map");
-    let tableInfo = mapGet(adtReg, "std.map.Table");
     let optInfo = mapGet(adtReg, "std.option.Option");
     FusAdtMeta {
         faListNilCtor: fusCtorNameByTag(listInfo, 0, "Nil"),
         faListConsCtor: fusCtorNameByTag(listInfo, 1, "Cons"),
-        faListInfoOpt: listInfo,
         faVecCtor: fusCtorNameByTag(vecInfo, 0, "Vec"),
         faVecInfoOpt: vecInfo,
-        faMapCtor: fusCtorNameByTag(mapInfo, 0, "Map"),
-        faTableCtor: fusCtorNameByTag(tableInfo, 0, "Table"),
+        faMapCtor: fusCtorNameByTag(mapGet(adtReg, "std.map.Map"), 0, "Map"),
+        faTableCtor: fusCtorNameByTag(mapGet(adtReg, "std.map.Table"), 0, "Table"),
         faOptNoneCtor: fusCtorNameByTag(optInfo, 0, "None"),
         faOptSomeCtor: fusCtorNameByTag(optInfo, 1, "Some"),
-        faOptInfoOpt: optInfo,
     }
 }
 
@@ -193,6 +190,16 @@ def fusMapKeyValTys(ty: Type): Option (Type, Type) = match ty {
     _ -> None,
 }
 
+def fusMapElemTy(kind: Int, kTy: Type, vTy: Type): Type =
+    if (kind == 0) kTy else if (kind == 1) vTy else TyTuple([kTy, vTy])
+
+def fusMapOpKind(op: Option FusStdOp): Option Int = match op {
+    Some(FusMapKeys) -> Some(0),
+    Some(FusMapValues) -> Some(1),
+    Some(FusMapEntries) -> Some(2),
+    _ -> None,
+}
+
 def fusIsBuiltinStdlibFile(fd: FunDef, modKey: String, fileRel: String): Bool =
     match diagGetFile(fd.fnSpan.fileId) {
         Some(sf) -> sf.sfIsBuiltinStdlib && (sf.sfPath == "<builtin>/" + modKey || sf.sfPath == fileRel),
@@ -203,83 +210,79 @@ def fusClassifyStdlibRaw(fctx: FusCtx, fnName: String): Option FusStdOp =
     if (mapContains(fctx.fuExterns, fnName)) None
     else match mapGet(fctx.fuFns, fnName) {
         None -> None,
-        Some(fd) ->
-            match fd.fnFvs {
-                Cons(_, _) -> None,
-                Nil ->
-                    if (strStartsWith(fnName, "std.list.") && fusIsBuiltinStdlibFile(fd, "std.list", "std/list.sdr")) {
-                        if (strStartsWith(fnName, "std.list.listMap_")) Some(FusListMap)
-                        else if (strStartsWith(fnName, "std.list.listFilter_")) Some(FusListFilter)
-                        else if (strStartsWith(fnName, "std.list.listLen_")) Some(FusListLen)
-                        else if (strStartsWith(fnName, "std.list.listRev_")) Some(FusListRev)
-                        else if (strStartsWith(fnName, "std.list.listAppend_")) Some(FusListAppend)
-                        else if (strStartsWith(fnName, "std.list.listFold_")) Some(FusListFold)
-                        else if (strStartsWith(fnName, "std.list.listAny_")) Some(FusListAny)
-                        else if (strStartsWith(fnName, "std.list.listAll_")) Some(FusListAll)
-                        else None
-                    } else if (strStartsWith(fnName, "std.vec.") && fusIsBuiltinStdlibFile(fd, "std.vec", "std/vec.sdr")) {
-                        if (strStartsWith(fnName, "std.vec.vecToList_")) Some(FusVecToList)
-                        else if (strStartsWith(fnName, "std.vec.vecLen_")) Some(FusVecLen)
-                        else None
-                    } else if (strStartsWith(fnName, "std.map.") && fusIsBuiltinStdlibFile(fd, "std.map", "std/map.sdr")) {
-                        let origin = match mapGet(fctx.fuOrigins, fnName) { Some(n) -> n, None -> fnName };
-                        if (origin == "std.map.mapKeys") Some(FusMapKeys)
-                        else if (origin == "std.map.mapValues") Some(FusMapValues)
-                        else if (origin == "std.map.mapEntries") Some(FusMapEntries)
-                        else None
-                    } else if (strStartsWith(fnName, "__inst_std$control$") && fusIsBuiltinStdlibFile(fd, "std.control", "std/control.sdr")) {
-                        let vec = mangleType(TyCon("std.vec.Vec"));
-                        if (strStartsWith(fnName, "__inst_std$control$Foldable_List_std.control.forEach_")) Some(FusListForEach)
-                        else if (strStartsWith(fnName, "__inst_std$control$Foldable_List_std.control.foldl_")) Some(FusListFold)
-                        else if (strStartsWith(fnName, "__inst_std$control$Foldable_List_std.control.any_")) Some(FusListAny)
-                        else if (strStartsWith(fnName, "__inst_std$control$Foldable_List_std.control.all_")) Some(FusListAll)
-                        else if (strStartsWith(fnName, "__inst_std$control$Foldable_List_std.control.findMap_")) Some(FusListFindMap)
-                        else if (strStartsWith(fnName, "__inst_std$control$Functor_List_std.control.fmap_")
-                            || strStartsWith(fnName, "__inst_std$control$Mappable_List_std.control.map_")) Some(FusListMap)
-                        else if (strStartsWith(fnName, "__inst_std$control$Len_")) {
-                            // Follow the built-in instance's forwarding edge. Its
-                            // mangled type argument includes a type variable.
-                            match (fd.fnParams, fd.fnBody.tnode) {
-                                (Cons(p, Nil), TmApplyDir(target, Cons(arg, Nil))) if (isVarTermNamed(arg, p.vname)) ->
-                                    match mapGet(fctx.fuOrigins, target.vname) {
-                                        Some("std.list.listLen") if (!mapContains(fctx.fuSkipFns, target.vname)) -> Some(FusListLen),
-                                        _ -> None,
-                                    },
-                                _ -> None,
-                            }
-                        }
-                        else if (strStartsWith(fnName, "__inst_std$control$Foldable_" + vec + "_std.control.forEach_")) Some(FusVecForEach)
-                        else if (strStartsWith(fnName, "__inst_std$control$Foldable_" + vec + "_std.control.foldl_")) Some(FusVecFold)
-                        else if (strStartsWith(fnName, "__inst_std$control$Foldable_" + vec + "_std.control.any_")) Some(FusVecAny)
-                        else if (strStartsWith(fnName, "__inst_std$control$Foldable_" + vec + "_std.control.all_")) Some(FusVecAll)
-                        else if (strStartsWith(fnName, "__inst_std$control$Foldable_" + vec + "_std.control.findMap_")) Some(FusVecFindMap)
-                        else if (strStartsWith(fnName, "__inst_std$control$Functor_" + vec + "_std.control.fmap_")
-                            || strStartsWith(fnName, "__inst_std$control$Mappable_" + vec + "_std.control.map_")) Some(FusVecMap)
-                        else if (strStartsWith(fnName, "__inst_std$control$Filterable_")) {
-                            match (fd.fnParams, fd.fnBody.tnode) {
-                                (Cons(p0, Cons(p1, Nil)), TmApplyDir(target, Cons(a0, Cons(a1, Nil))))
-                                    if (isVarTermNamed(a0, p0.vname) && isVarTermNamed(a1, p1.vname)) ->
-                                    match mapGet(fctx.fuOrigins, target.vname) {
-                                        Some("std.list.listFilter") if (!mapContains(fctx.fuSkipFns, target.vname)) -> Some(FusListFilter),
-                                        _ -> None,
-                                    },
-                                _ -> None,
-                            }
-                        }
-                        else None
-                    } else if (strStartsWith(fnName, "std.control.map_") && fusIsBuiltinStdlibFile(fd, "std.control", "std/control.sdr")) {
+        Some(fd) -> match fd.fnFvs {
+            Cons(_, _) -> None,
+            Nil ->
+                if (strStartsWith(fnName, "std.list.") && fusIsBuiltinStdlibFile(fd, "std.list", "std/list.sdr")) {
+                    if (strStartsWith(fnName, "std.list.listMap_")) Some(FusListMap)
+                    else if (strStartsWith(fnName, "std.list.listFilter_")) Some(FusListFilter)
+                    else if (strStartsWith(fnName, "std.list.listLen_")) Some(FusListLen)
+                    else if (strStartsWith(fnName, "std.list.listRev_")) Some(FusListRev)
+                    else if (strStartsWith(fnName, "std.list.listAppend_")) Some(FusListAppend)
+                    else if (strStartsWith(fnName, "std.list.listFold_")) Some(FusListFold)
+                    else if (strStartsWith(fnName, "std.list.listAny_")) Some(FusListAny)
+                    else if (strStartsWith(fnName, "std.list.listAll_")) Some(FusListAll)
+                    else None
+                } else if (strStartsWith(fnName, "std.vec.") && fusIsBuiltinStdlibFile(fd, "std.vec", "std/vec.sdr")) {
+                    if (strStartsWith(fnName, "std.vec.vecToList_")) Some(FusVecToList)
+                    else if (strStartsWith(fnName, "std.vec.vecLen_")) Some(FusVecLen)
+                    else None
+                } else if (strStartsWith(fnName, "std.map.") && fusIsBuiltinStdlibFile(fd, "std.map", "std/map.sdr")) {
+                    match mapGet(fctx.fuOrigins, fnName) {
+                        Some("std.map.mapKeys") -> Some(FusMapKeys),
+                        Some("std.map.mapValues") -> Some(FusMapValues),
+                        Some("std.map.mapEntries") -> Some(FusMapEntries),
+                        _ -> None,
+                    }
+                } else if (strStartsWith(fnName, "__inst_std$control$") && fusIsBuiltinStdlibFile(fd, "std.control", "std/control.sdr")) {
+                    let vec = mangleType(TyCon("std.vec.Vec"));
+                    if (strStartsWith(fnName, "__inst_std$control$Foldable_List_std.control.forEach_")) Some(FusListForEach)
+                    else if (strStartsWith(fnName, "__inst_std$control$Foldable_List_std.control.foldl_")) Some(FusListFold)
+                    else if (strStartsWith(fnName, "__inst_std$control$Foldable_List_std.control.any_")) Some(FusListAny)
+                    else if (strStartsWith(fnName, "__inst_std$control$Foldable_List_std.control.all_")) Some(FusListAll)
+                    else if (strStartsWith(fnName, "__inst_std$control$Foldable_List_std.control.findMap_")) Some(FusListFindMap)
+                    else if (strStartsWith(fnName, "__inst_std$control$Functor_List_std.control.fmap_")
+                        || strStartsWith(fnName, "__inst_std$control$Mappable_List_std.control.map_")) Some(FusListMap)
+                    else if (strStartsWith(fnName, "__inst_std$control$Len_")) {
                         match (fd.fnParams, fd.fnBody.tnode) {
-                            (Cons(p0, Cons(p1, Nil)), TmApplyDir(target, Cons(a0, Cons(a1, Nil))))
-                                if (isVarTermNamed(a0, p0.vname) && isVarTermNamed(a1, p1.vname) && !mapContains(fctx.fuSkipFns, target.vname)) -> {
-                                let vec = mangleType(TyCon("std.vec.Vec"));
-                                if (strStartsWith(target.vname, "__inst_std$control$Functor_List_std.control.fmap_")) Some(FusListMap)
-                                else if (strStartsWith(target.vname, "__inst_std$control$Functor_" + vec + "_std.control.fmap_")) Some(FusVecMap)
-                                else None
-                            },
+                            (Cons(p, Nil), TmApplyDir(target, Cons(arg, Nil))) if (isVarTermNamed(arg, p.vname)) ->
+                                match mapGet(fctx.fuOrigins, target.vname) {
+                                    Some("std.list.listLen") if (!mapContains(fctx.fuSkipFns, target.vname)) -> Some(FusListLen),
+                                    _ -> None,
+                                },
                             _ -> None,
                         }
-                    } else None,
-            },
+                    } else if (strStartsWith(fnName, "__inst_std$control$Foldable_" + vec + "_std.control.forEach_")) Some(FusVecForEach)
+                    else if (strStartsWith(fnName, "__inst_std$control$Foldable_" + vec + "_std.control.foldl_")) Some(FusVecFold)
+                    else if (strStartsWith(fnName, "__inst_std$control$Foldable_" + vec + "_std.control.any_")) Some(FusVecAny)
+                    else if (strStartsWith(fnName, "__inst_std$control$Foldable_" + vec + "_std.control.all_")) Some(FusVecAll)
+                    else if (strStartsWith(fnName, "__inst_std$control$Foldable_" + vec + "_std.control.findMap_")) Some(FusVecFindMap)
+                    else if (strStartsWith(fnName, "__inst_std$control$Functor_" + vec + "_std.control.fmap_")
+                        || strStartsWith(fnName, "__inst_std$control$Mappable_" + vec + "_std.control.map_")) Some(FusVecMap)
+                    else if (strStartsWith(fnName, "__inst_std$control$Filterable_")) {
+                        match (fd.fnParams, fd.fnBody.tnode) {
+                            (Cons(p0, Cons(p1, Nil)), TmApplyDir(target, Cons(a0, Cons(a1, Nil))))
+                                if (isVarTermNamed(a0, p0.vname) && isVarTermNamed(a1, p1.vname)) ->
+                                match mapGet(fctx.fuOrigins, target.vname) {
+                                    Some("std.list.listFilter") if (!mapContains(fctx.fuSkipFns, target.vname)) -> Some(FusListFilter),
+                                    _ -> None,
+                                },
+                            _ -> None,
+                        }
+                    } else None
+                } else if (strStartsWith(fnName, "std.control.map_") && fusIsBuiltinStdlibFile(fd, "std.control", "std/control.sdr")) {
+                    match (fd.fnParams, fd.fnBody.tnode) {
+                        (Cons(p0, Cons(p1, Nil)), TmApplyDir(target, Cons(a0, Cons(a1, Nil))))
+                            if (isVarTermNamed(a0, p0.vname) && isVarTermNamed(a1, p1.vname) && !mapContains(fctx.fuSkipFns, target.vname)) -> {
+                            let vec = mangleType(TyCon("std.vec.Vec"));
+                            if (strStartsWith(target.vname, "__inst_std$control$Functor_List_std.control.fmap_")) Some(FusListMap)
+                            else if (strStartsWith(target.vname, "__inst_std$control$Functor_" + vec + "_std.control.fmap_")) Some(FusVecMap)
+                            else None
+                        },
+                        _ -> None,
+                    }
+                } else None,
+        },
     }
 
 def fusClassifyStdlibOp(fctx: FusCtx, fnName: String): Option FusStdOp =
@@ -303,20 +306,8 @@ def fusCanEmitArrayOps(fctx: FusCtx): Bool =
 def fusFreshBinder(fctx: FusCtx, hint: String): String =
     allocFreshCoreBinder(fctx.fuIdCnt, "fus", hint)
 
-def fusFreshId(fctx: FusCtx): Int = {
-    let id = @fctx.fuIdCnt;
-    fctx.fuIdCnt <- id + 1;
-    id
-}
-
-def fusAllocUniqueFnName(fctx: FusCtx, base: String): String = {
-    let cid = fusFreshId(fctx);
-    let cand = base + "$fus$" + intToStr(cid);
-    if (!mapContains(fctx.fuReservedSyms, cand)) {
-        mapInsert(fctx.fuReservedSyms, cand, true);
-        cand
-    } else fusAllocUniqueFnName(fctx, base)
-}
+def fusAllocUniqueFnName(fctx: FusCtx, base: String): String =
+    allocUniqueCoreFnName(fctx.fuReservedSyms, fctx.fuIdCnt, base + "$fus$")
 
 def fusRegisterFn(fctx: FusCtx, fd: FunDef): Void = {
     if (!mapContains(fctx.fuFns, fd.fnName)) {
@@ -326,23 +317,8 @@ def fusRegisterFn(fctx: FusCtx, fd: FunDef): Void = {
     mapInsert(fctx.fuFns, fd.fnName, fd)
 }
 
-def fusMkTerm(sp: Span, ty: Type, nd: Term): TaggedTerm = mkCoreTerm(sp, ty, nd)
-def fusMkVar(sp: Span, ty: Type, nm: String): TaggedTerm = mkCoreVar(sp, ty, nm)
-def fusMkLet(sp: Span, nm: String, ty: Type, rhs: TaggedTerm, body: TaggedTerm): TaggedTerm = mkCoreLet(sp, nm, ty, rhs, body)
-def fusMkCellNew(sp: Span, elemTy: Type, initVal: TaggedTerm): TaggedTerm = mkCoreCellNew(sp, elemTy, initVal, true)
-def fusMkCellGet(sp: Span, elemTy: Type, cellNm: String): TaggedTerm = mkCoreCellGet(sp, elemTy, cellNm, true)
-def fusMkCellSet(sp: Span, elemTy: Type, cellNm: String, valTm: TaggedTerm): TaggedTerm = mkCoreCellSet(sp, elemTy, cellNm, valTm, true)
-
-def fusMkArrayGet(sp: Span, arrTy: Type, elemTy: Type, arrNm: String, idxTm: TaggedTerm): TaggedTerm =
-    fusMkTerm(sp, elemTy, TmApplyDir(
-        VarDecl { vname: "arrayGet", vscm: ScmMono(TyArr(TyVoid, TyVoid, [arrTy, TyCon("Int")], elemTy)) },
-        [fusMkVar(sp, arrTy, arrNm), idxTm]
-    ))
-
 def fusBindToVar(fctx: FusCtx, hint: String, tm: TaggedTerm, letsRev: Cell (List (VarDecl, TaggedTerm)), sp: Span): (String, TaggedTerm) =
     bindTermToVar(fctx.fuIdCnt, "fus", hint, tm, letsRev, sp)
-
-def fusEvictPatVars(pat: Pattern, fenv: FusEnv): FusEnv = evictScopePatVars(pat, fenv, true)
 
 def fusResolveClosureArg(fctx: FusCtx, tm: TaggedTerm, fenv: FusEnv): Option (ClosureSpec, FunDef) =
     match tm.tnode {
@@ -368,17 +344,10 @@ def fusResolveClosureArg(fctx: FusCtx, tm: TaggedTerm, fenv: FusEnv): Option (Cl
         _ -> None,
     }
 
-def fusNodesWithin(tm: TaggedTerm, limit: Int): Bool = {
-    let rem = cell limit;
-    termNodeCountBounded(tm, rem)
-}
+def fusNodesWithin(tm: TaggedTerm, limit: Int): Bool =
+    termNodeCountBounded(tm, cell limit)
 
-def fusCloneTerm(
-    fctx: FusCtx,
-    tm: TaggedTerm,
-    env: List (String, String),
-    sp: Span
-): TaggedTerm =
+def fusCloneTerm(fctx: FusCtx, tm: TaggedTerm, env: List (String, String), sp: Span): TaggedTerm =
     cloneTermWithClosures(
         CloneClosureEnv {
             cceLookupFn: nm -> mapGet(fctx.fuFns, nm),
@@ -413,12 +382,8 @@ def fusInlineClosureBody(
 // Purity, Totality & Mutation Safety Predicates
 // ============================================================================
 
-def fusIsPrintIntrinsic(name: String): Bool =
-    name == "printLn" || name == "putNumber" || name == "putFloat" || name == "putF32" || name == "putChar"
-
 def fusIsPureTotalIntrinsic(name: String): Bool =
-    isTotalIntrinsicForBound(name)
-    && !isCellGetBuiltin(name)
+    (isTotalIntrinsicForBound(name) && !isCellGetBuiltin(name))
     || name == "strConcat"
     || name == "i32ToFloat" || name == "floatToI32"
     || name == "i64ToFloat" || name == "floatToI64"
@@ -444,32 +409,19 @@ def fusPurityPolicy(fctx: FusCtx): TotalPurityPolicy = TotalPurityPolicy {
     tpLookupFn: nm -> mapGet(fctx.fuFns, nm),
 }
 
-def fusIsTermPureTotal(
-    fctx: FusCtx,
-    tm: TaggedTerm,
-    visiting: Map String Bool,
-    depth: Int
-): Bool =
-    isTermTotalPure(fusPurityPolicy(fctx), tm, Some(fctx.fuPureMemo), visiting, depth, None)
-
-def fusIsFnPureTotal(fctx: FusCtx, fnName: String, visiting: Map String Bool, depth: Int): Bool =
-    isFnTotalPure(fusPurityPolicy(fctx), fnName, Some(fctx.fuPureMemo), visiting, depth, None)
-
 def fusIsClosurePureTotal(fctx: FusCtx, cls: ClosureSpec, fd: FunDef): Bool =
     !typeBlocksOpt(schemeBody(fd.fnScm))
     && fusNodesWithin(fd.fnBody, 160)
-    && fusIsFnPureTotal(fctx, cls.clsEntry, mapNew(), 0)
+    && isFnTotalPure(fusPurityPolicy(fctx), cls.clsEntry, Some(fctx.fuPureMemo), mapNew(), 0, None)
 
 def fusPatContainsCtor(pat: Pattern, ctorName: String): Bool = match pat {
-    PatWild -> false,
-    PatVar(_, _) -> false,
-    PatLit(_) -> false,
     PatTuple(ps) -> any(ps, p -> fusPatContainsCtor(p, ctorName)),
     PatCtor(cn, ps) -> cn == ctorName || any(ps, p -> fusPatContainsCtor(p, ctorName)),
     PatStruct(cn, fs) -> cn == ctorName || any(fs, entry -> { let (_, p, _, _) = entry; fusPatContainsCtor(p, ctorName) }),
+    _ -> false,
 }
 
-def fusIsReadOnlyVecFn(fctx: FusCtx, fd: FunDef): Bool =
+def fusIsReadOnlyVecFn(fd: FunDef): Bool =
     fusIsBuiltinStdlibFile(fd, "std.vec", "std/vec.sdr")
     && (strStartsWith(fd.fnName, "std.vec.vecLen_")
         || strStartsWith(fd.fnName, "std.vec.vecIsEmpty_")
@@ -500,7 +452,7 @@ def fusIsBuiltinVecOnlyFn(fctx: FusCtx, fnName: String): Bool =
     }
 
 def fusIsMutFreeIntrinsic(name: String): Bool =
-    fusIsPrintIntrinsic(name)
+    name == "printLn" || name == "putNumber" || name == "putFloat" || name == "putF32" || name == "putChar"
     || isCellNewBuiltin(name) || isCellGetBuiltin(name) || isCellSetBuiltin(name)
     || fusIsPureTotalIntrinsic(name)
     || name == "arrayGet" || name == "immArrayGet"
@@ -547,9 +499,6 @@ def fusStdHofCbIdx(fctx: FusCtx, fnName: String): Option Int =
                     else None
                 } else if (fusIsBuiltinStdlibFile(fd, "std.control", "std/control.sdr")
                     && strStartsWith(fnName, "std.control.map_")) {
-                    // Only summarize `std.control.map` via its callback when it directly forwards
-                    // to a verified built-in `std.control` `Functor.fmap` / `Mappable.map` instance;
-                    // open user instances fall through to full mutability analysis of the target.
                     match (fd.fnParams, fd.fnBody.tnode) {
                         (Cons(p0, Cons(p1, Nil)), TmApplyDir(target, Cons(a0, Cons(a1, Nil))))
                             if (isVarTermNamed(a0, p0.vname) && isVarTermNamed(a1, p1.vname)
@@ -585,25 +534,17 @@ def fusCheckCallMutFree(
     hitCycle: Cell Bool,
     depth: Int
 ): Bool =
-    if (!isShadowedBuiltin(fnName, fctx.fuFns, fctx.fuExterns) && fusIsMutFreeIntrinsic(fnName)) {
-        true
-    } else if (checkVec && (
-        strStartsWith(fnName, "std.vec.vecPush_")
-        || strStartsWith(fnName, "std.vec.vecPop_")
-        || strStartsWith(fnName, "std.vec.vecSet_")
-        || strStartsWith(fnName, "std.vec.vecClear_")
-    )) {
-        false
-    } else if (!checkVec && (
-        strStartsWith(fnName, "std.map.mapInsert_")
-        || strStartsWith(fnName, "std.map.mapRemove_")
+    if (!isShadowedBuiltin(fnName, fctx.fuFns, fctx.fuExterns) && fusIsMutFreeIntrinsic(fnName)) true
+    else if (checkVec && (
+        strStartsWith(fnName, "std.vec.vecPush_") || strStartsWith(fnName, "std.vec.vecPop_")
+        || strStartsWith(fnName, "std.vec.vecSet_") || strStartsWith(fnName, "std.vec.vecClear_")
+    )) false
+    else if (!checkVec && (
+        strStartsWith(fnName, "std.map.mapInsert_") || strStartsWith(fnName, "std.map.mapRemove_")
         || strStartsWith(fnName, "std.map.mapClear_")
-    )) {
-        false
-    } else if (!checkVec && fusIsBuiltinVecOnlyFn(fctx, fnName)) {
-        // Builtin `std.vec` mutators only touch `Vec`, never `Map`.
-        true
-    } else match fusStdHofCbIdx(fctx, fnName) {
+    )) false
+    else if (!checkVec && fusIsBuiltinVecOnlyFn(fctx, fnName)) true
+    else match fusStdHofCbIdx(fctx, fnName) {
         Some(cbIdx) -> match listNthTerm(args, cbIdx) {
             Some(cbTm) -> match fusResolveClosureArg(fctx, cbTm, fenv) {
                 Some((_, cbFd)) -> fusIsFnMutFree(fctx, cbFd.fnName, checkVec, visiting, hitCycle, depth + 1),
@@ -627,11 +568,9 @@ def fusIsTermMutFree(
 ): Bool =
     if (depth > 24) false
     else match tm.tnode {
-        TmLet(vd, v, b) -> {
-            let env2 = bindScopeLet(fenv, vd, v);
+        TmLet(vd, v, b) ->
             fusIsTermMutFree(fctx, v, fenv, checkVec, allowVecPat, allowMapPat, visiting, hitCycle, depth)
-            && fusIsTermMutFree(fctx, b, env2, checkVec, allowVecPat, allowMapPat, visiting, hitCycle, depth)
-        },
+            && fusIsTermMutFree(fctx, b, bindScopeLet(fenv, vd, v), checkVec, allowVecPat, allowMapPat, visiting, hitCycle, depth),
         TmMatch(s, arms) ->
             fusIsTermMutFree(fctx, s, fenv, checkVec, allowVecPat, allowMapPat, visiting, hitCycle, depth)
             && all(arms, (a: CoreArm) -> {
@@ -643,15 +582,13 @@ def fusIsTermMutFree(
                     ));
                 if (patBlocked) false
                 else {
-                    let armEnv = fusEvictPatVars(a.caPat, fenv);
+                    let armEnv = evictScopePatVars(a.caPat, fenv, true);
                     (match a.caGuard { Some(g) -> fusIsTermMutFree(fctx, g, armEnv, checkVec, allowVecPat, allowMapPat, visiting, hitCycle, depth), None -> true })
                     && fusIsTermMutFree(fctx, a.caBody, armEnv, checkVec, allowVecPat, allowMapPat, visiting, hitCycle, depth)
                 }
             }),
-        TmMakeCls(vd, cls, body) -> {
-            let env2 = bindScopeCls(fenv, vd, cls);
-            fusIsTermMutFree(fctx, body, env2, checkVec, allowVecPat, allowMapPat, visiting, hitCycle, depth)
-        },
+        TmMakeCls(vd, cls, body) ->
+            fusIsTermMutFree(fctx, body, bindScopeCls(fenv, vd, cls), checkVec, allowVecPat, allowMapPat, visiting, hitCycle, depth),
         TmApplyCls(callee, args) ->
             all(args, a -> fusIsTermMutFree(fctx, a, fenv, checkVec, allowVecPat, allowMapPat, visiting, hitCycle, depth))
             && match fusResolveClosureArg(fctx, callee, fenv) {
@@ -673,10 +610,8 @@ def fusIsFnMutFree(
     depth: Int
 ): Bool =
     if (depth > 24) false
-    else if (mapContains(visiting, fnName)) {
-        hitCycle <- true;
-        false
-    } else {
+    else if (mapContains(visiting, fnName)) { hitCycle <- true; false }
+    else {
         let memo = if (checkVec) fctx.fuVecMutFreeMemo else fctx.fuMapMutFreeMemo;
         match mapGet(memo, fnName) {
             Some(cached) -> cached,
@@ -685,9 +620,11 @@ def fusIsFnMutFree(
                 Some(fd) -> {
                     mapInsert(visiting, fnName, true);
                     let localCycle = cell false;
-                    let allowVecPat = fusIsReadOnlyVecFn(fctx, fd);
-                    let allowMapPat = fusIsReadOnlyMapFn(fctx, fd);
-                    let ok = fusIsTermMutFree(fctx, fd.fnBody, emptyScopeAliasEnv(), checkVec, allowVecPat, allowMapPat, visiting, localCycle, depth);
+                    let ok = fusIsTermMutFree(
+                        fctx, fd.fnBody, emptyScopeAliasEnv(), checkVec,
+                        fusIsReadOnlyVecFn(fd), fusIsReadOnlyMapFn(fctx, fd),
+                        visiting, localCycle, depth
+                    );
                     let _ = mapRemove(visiting, fnName);
                     if (@localCycle) hitCycle <- true;
                     if (ok || !@localCycle) mapInsert(memo, fnName, ok);
@@ -697,14 +634,28 @@ def fusIsFnMutFree(
         }
     }
 
-def fusIsTermExprMutFree(fctx: FusCtx, tm: TaggedTerm, fenv: FusEnv, checkVec: Bool): Bool =
-    fusIsTermMutFree(fctx, tm, fenv, checkVec, false, false, mapNew(), cell false, 0)
-
-def fusIsClosureExprMutFree(fctx: FusCtx, cbTm: TaggedTerm, fenv: FusEnv, checkVec: Bool): Bool =
-    match fusResolveClosureArg(fctx, cbTm, fenv) {
-        Some((_, fd)) -> fusIsFnMutFree(fctx, fd.fnName, checkVec, mapNew(), cell false, 0),
-        None -> false,
-    }
+def fusArgsMutFree(
+    fctx: FusCtx,
+    fenv: FusEnv,
+    initArgOpt: Option TaggedTerm,
+    cbArgOpt: Option TaggedTerm,
+    checkVec: Bool
+): Bool = {
+    let initOk = match initArgOpt {
+        None -> true,
+        Some(it) -> fusIsTermMutFree(fctx, it, fenv, checkVec, false, false, mapNew(), cell false, 0),
+    };
+    let cbOk = match cbArgOpt {
+        None -> true,
+        Some(cbTm) ->
+            fusIsTermMutFree(fctx, cbTm, fenv, checkVec, false, false, mapNew(), cell false, 0)
+            && match fusResolveClosureArg(fctx, cbTm, fenv) {
+                Some((_, fd)) -> fusIsFnMutFree(fctx, fd.fnName, checkVec, mapNew(), cell false, 0),
+                None -> false,
+            },
+    };
+    initOk && cbOk
+}
 
 // ============================================================================
 // Staged Pipeline Extraction & ANF `let` Unwrapping
@@ -753,31 +704,17 @@ def fusIsFusableProducerExpr(fctx: FusCtx, tm: TaggedTerm): Bool = match tm.tnod
 }
 
 def fusProducerIsPureImmutable(fctx: FusCtx, tm: TaggedTerm, fenv: FusEnv): Bool = match tm.tnode {
-    TmApplyDir(vd, args) -> match fusClassifyStdlibOp(fctx, vd.vname) {
-        Some(FusListMap) -> match args {
-            Cons(xsTm, Cons(cbTm, Nil)) ->
-                (match xsTm.tnode { TmVar(_) -> true, _ -> fusProducerIsPureImmutable(fctx, xsTm, fenv) })
-                && match fusResolveClosureArg(fctx, cbTm, fenv) {
-                    Some((cls, fd)) -> fusIsClosurePureTotal(fctx, cls, fd),
-                    None -> false,
-                },
-            _ -> false,
-        },
-        Some(FusListFilter) -> match args {
-            Cons(xsTm, Cons(cbTm, Nil)) ->
-                (match xsTm.tnode { TmVar(_) -> true, _ -> fusProducerIsPureImmutable(fctx, xsTm, fenv) })
-                && match fusResolveClosureArg(fctx, cbTm, fenv) {
-                    Some((cls, fd)) -> fusIsClosurePureTotal(fctx, cls, fd),
-                    None -> false,
-                },
-            _ -> false,
-        },
-        Some(FusListRev) -> match args {
-            Cons(xsTm, Nil) -> match xsTm.tnode {
-                TmVar(_) -> true,
-                _ -> fusProducerIsPureImmutable(fctx, xsTm, fenv),
+    TmApplyDir(vd, args) -> match (fusClassifyStdlibOp(fctx, vd.vname), args) {
+        (Some(op), Cons(xsTm, Cons(cbTm, Nil)))
+            if (match op { FusListMap -> true, FusListFilter -> true, _ -> false }) ->
+            (match xsTm.tnode { TmVar(_) -> true, _ -> fusProducerIsPureImmutable(fctx, xsTm, fenv) })
+            && match fusResolveClosureArg(fctx, cbTm, fenv) {
+                Some((cls, fd)) -> fusIsClosurePureTotal(fctx, cls, fd),
+                None -> false,
             },
-            _ -> false,
+        (Some(FusListRev), Cons(xsTm, Nil)) -> match xsTm.tnode {
+            TmVar(_) -> true,
+            _ -> fusProducerIsPureImmutable(fctx, xsTm, fenv),
         },
         _ -> false,
     },
@@ -794,12 +731,8 @@ def fusIsFusableConsumerOp(fctx: FusCtx, op: FusStdOp, producer: TaggedTerm): Bo
     FusListMap -> true,
     FusListFilter -> true,
     FusListRev -> true,
-    // Avoid speculative ANF sinking of unrelated producers into append.
     FusListAppend -> match producer.tnode {
-        TmApplyDir(vd, _) -> match fusClassifyStdlibOp(fctx, vd.vname) {
-            Some(FusListRev) -> true,
-            _ -> false,
-        },
+        TmApplyDir(vd, _) -> match fusClassifyStdlibOp(fctx, vd.vname) { Some(FusListRev) -> true, _ -> false },
         _ -> false,
     },
     FusVecToList -> true,
@@ -825,47 +758,47 @@ def fusIsFreshVecSource(fctx: FusCtx, tm: TaggedTerm): Bool = match tm.tnode {
 
 def fusWrapStreamStage(fctx: FusCtx, xsTm: TaggedTerm, elemTy: Type, outTy: Type, st: FusStage, fenv: FusEnv): FusStream =
     match fusExtractStream(fctx, xsTm, fenv) {
-        Some(inner) -> FusStream {
-            fsSource: inner.fsSource,
-            fsStages: listAppend(inner.fsStages, [st]),
-            fsOutElemTy: outTy,
-        },
-        None -> FusStream {
-            fsSource: FsList { fslTerm: xsTm, fslElemTy: elemTy },
-            fsStages: [st],
-            fsOutElemTy: outTy,
-        },
+        Some(inner) -> FusStream { fsSource: inner.fsSource, fsStages: listAppend(inner.fsStages, [st]), fsOutElemTy: outTy },
+        None -> FusStream { fsSource: FsList { fslTerm: xsTm, fslElemTy: elemTy }, fsStages: [st], fsOutElemTy: outTy },
     }
+
+def fusExtractMapVecStream(fctx: FusCtx, vTm: TaggedTerm, vecFallback: Option TaggedTerm): Option FusStream = match vTm.tnode {
+    TmApplyDir(mvd, Cons(mTm, Nil)) -> {
+        let kind = fusMapOpKind(fusClassifyStdlibOp(fctx, mvd.vname))?;
+        let (kTy, vTy) = fusMapKeyValTys(schemeBody(mTm.tscm))?;
+        Some(FusStream {
+            fsSource: FsMap { fsmKind: kind, fsmTerm: mTm, fsmKeyTy: kTy, fsmValTy: vTy, fsmVecTerm: vecFallback },
+            fsStages: Nil,
+            fsOutElemTy: fusMapElemTy(kind, kTy, vTy),
+        })
+    },
+    _ -> None,
+}
 
 def fusExtractStream(fctx: FusCtx, tm: TaggedTerm, fenv: FusEnv): Option FusStream =
     match tm.tnode {
         TmApplyDir(vd, args) -> match (fusClassifyStdlibOp(fctx, vd.vname), args) {
-            (Some(FusVecToList), Cons(vTm, Nil)) ->
-                match fusVecElemTy(schemeBody(vTm.tscm)) {
-                    None -> None,
-                    Some(elemTy) -> match vTm.tnode {
-                        TmApplyDir(mvd, Cons(mTm, Nil)) -> match (fusClassifyStdlibOp(fctx, mvd.vname), fusMapKeyValTys(schemeBody(mTm.tscm))) {
-                            (Some(FusMapKeys), Some((kTy, vTy))) ->
-                                Some(FusStream { fsSource: FsMapKeys { fsmTerm: mTm, fsmKeyTy: kTy, fsmValTy: vTy, fsmFromVecToList: true, fsmVecTerm: Some(vTm) }, fsStages: Nil, fsOutElemTy: kTy }),
-                            (Some(FusMapValues), Some((kTy, vTy))) ->
-                                Some(FusStream { fsSource: FsMapValues { fsmTerm: mTm, fsmKeyTy: kTy, fsmValTy: vTy, fsmFromVecToList: true, fsmVecTerm: Some(vTm) }, fsStages: Nil, fsOutElemTy: vTy }),
-                            (Some(FusMapEntries), Some((kTy, vTy))) ->
-                                Some(FusStream { fsSource: FsMapEntries { fsmTerm: mTm, fsmKeyTy: kTy, fsmValTy: vTy, fsmFromVecToList: true, fsmVecTerm: Some(vTm) }, fsStages: Nil, fsOutElemTy: TyTuple([kTy, vTy]) }),
-                            _ -> Some(FusStream { fsSource: FsVec { fsvTerm: vTm, fsvElemTy: elemTy, fsvIsFresh: fusIsFreshVecSource(fctx, vTm) }, fsStages: Nil, fsOutElemTy: elemTy }),
-                        },
-                        _ -> Some(FusStream { fsSource: FsVec { fsvTerm: vTm, fsvElemTy: elemTy, fsvIsFresh: fusIsFreshVecSource(fctx, vTm) }, fsStages: Nil, fsOutElemTy: elemTy }),
-                    },
-                },
+            (Some(FusVecToList), Cons(vTm, Nil)) -> {
+                let elemTy = fusVecElemTy(schemeBody(vTm.tscm))?;
+                match fusExtractMapVecStream(fctx, vTm, Some(vTm)) {
+                    Some(ms) -> Some(ms),
+                    None -> Some(FusStream {
+                        fsSource: FsVec { fsvTerm: vTm, fsvElemTy: elemTy, fsvIsFresh: fusIsFreshVecSource(fctx, vTm) },
+                        fsStages: Nil,
+                        fsOutElemTy: elemTy,
+                    }),
+                }
+            },
             (Some(FusListMap), Cons(xsTm, Cons(cbTm, Nil))) ->
                 match (listElemTypeOpt(schemeBody(xsTm.tscm)), listElemTypeOpt(schemeBody(tm.tscm)), fusResolveClosureArg(fctx, cbTm, fenv)) {
                     (Some(inTy), Some(outTy), Some((cls, fd))) if (fusIsClosurePureTotal(fctx, cls, fd)) ->
-                        Some(fusWrapStreamStage(fctx, xsTm, inTy, outTy, FsStageMap { fstCbSpec: cls, fstCbFd: fd, fstInTy: inTy, fstOutTy: outTy }, fenv)),
+                        Some(fusWrapStreamStage(fctx, xsTm, inTy, outTy, FsStageMap { fstCbSpec: cls, fstCbFd: fd, fstOutTy: outTy }, fenv)),
                     _ -> None,
                 },
             (Some(FusListFilter), Cons(xsTm, Cons(cbTm, Nil))) ->
                 match (listElemTypeOpt(schemeBody(xsTm.tscm)), fusResolveClosureArg(fctx, cbTm, fenv)) {
                     (Some(elemTy), Some((cls, fd))) if (fusIsClosurePureTotal(fctx, cls, fd)) ->
-                        Some(fusWrapStreamStage(fctx, xsTm, elemTy, elemTy, FsStageFilter { fstCbSpec: cls, fstCbFd: fd, fstElemTy: elemTy }, fenv)),
+                        Some(fusWrapStreamStage(fctx, xsTm, elemTy, elemTy, FsStageFilter { fstCbSpec: cls, fstCbFd: fd }, fenv)),
                     _ -> None,
                 },
             _ -> None,
@@ -883,28 +816,191 @@ def fusBuildStagedBody(
     leafBuilder: TaggedTerm -> TaggedTerm
 ): TaggedTerm = match stages {
     Nil -> leafBuilder(elemTm),
-    Cons(st, rest) -> match st {
-        FsStageMap { fstCbSpec, fstCbFd, fstInTy, fstOutTy } -> {
-            let argLetsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
-            let (inNm, _) = fusBindToVar(fctx, "st_in", elemTm, argLetsRev, sp);
-            let inlined = fusInlineClosureBody(fctx, fstCbSpec, fstCbFd, [inNm], fvRenameMap, sp);
-            let outNm = fusFreshBinder(fctx, "st_out");
-            let restTm = fusBuildStagedBody(fctx, sp, fusMkVar(sp, fstOutTy, outNm), rest, fvRenameMap, mkSkip, leafBuilder);
-            let withOut = fusMkLet(sp, outNm, fstOutTy, inlined, restTm);
-            wrapCoreLets(listRev(@argLetsRev), withOut, sp)
-        },
-        FsStageFilter { fstCbSpec, fstCbFd, fstElemTy } -> {
-            let argLetsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
-            let (inNm, inVar) = fusBindToVar(fctx, "flt_in", elemTm, argLetsRev, sp);
-            let predBody = fusInlineClosureBody(fctx, fstCbSpec, fstCbFd, [inNm], fvRenameMap, sp);
-            let condNm = fusFreshBinder(fctx, "flt_ok");
-            let thenTm = fusBuildStagedBody(fctx, sp, inVar, rest, fvRenameMap, mkSkip, leafBuilder);
-            let elseTm = mkSkip();
-            let ifTm = TaggedTerm { tspan: sp, tscm: thenTm.tscm, tnode: TmIf(fusMkVar(sp, TyCon("Bool"), condNm), thenTm, elseTm) };
-            let withCond = fusMkLet(sp, condNm, TyCon("Bool"), predBody, ifTm);
-            wrapCoreLets(listRev(@argLetsRev), withCond, sp)
-        },
+    Cons(st, rest) -> {
+        let argLetsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
+        let (inNm, inVar) = fusBindToVar(fctx, "st_in", elemTm, argLetsRev, sp);
+        let body = match st {
+            FsStageMap { fstCbSpec, fstCbFd, fstOutTy } -> {
+                let inlined = fusInlineClosureBody(fctx, fstCbSpec, fstCbFd, [inNm], fvRenameMap, sp);
+                let outNm = fusFreshBinder(fctx, "st_out");
+                let restTm = fusBuildStagedBody(fctx, sp, mkCoreVar(sp, fstOutTy, outNm), rest, fvRenameMap, mkSkip, leafBuilder);
+                mkCoreLet(sp, outNm, fstOutTy, inlined, restTm)
+            },
+            FsStageFilter { fstCbSpec, fstCbFd } -> {
+                let predBody = fusInlineClosureBody(fctx, fstCbSpec, fstCbFd, [inNm], fvRenameMap, sp);
+                let condNm = fusFreshBinder(fctx, "flt_ok");
+                let thenTm = fusBuildStagedBody(fctx, sp, inVar, rest, fvRenameMap, mkSkip, leafBuilder);
+                let ifTm = TaggedTerm { tspan: sp, tscm: thenTm.tscm, tnode: TmIf(mkCoreVar(sp, TyCon("Bool"), condNm), thenTm, mkSkip()) };
+                mkCoreLet(sp, condNm, TyCon("Bool"), predBody, ifTm)
+            },
+        };
+        wrapCoreLets(listRev(@argLetsRev), body, sp)
     },
+}
+
+// ============================================================================
+// Unified Consumer Loop Emitters (Shared by Multi-Stage Fusion & 1-Stage HOFs)
+// ============================================================================
+
+type FusLoopDrive = (
+    Bool,
+    (TaggedTerm, Option String) -> TaggedTerm,
+    Option TaggedTerm,
+    Type
+) -> Option TaggedTerm
+
+type FusInvokeCb = (List TaggedTerm, Type) -> TaggedTerm
+
+def fusEmitFoldLoop(
+    idCnt: Cell Int,
+    prefix: String,
+    sp: Span,
+    accTy: Type,
+    initVal: TaggedTerm,
+    invokeCb: FusInvokeCb,
+    drive: FusLoopDrive
+): Option TaggedTerm = {
+    let accNm = allocFreshCoreBinder(idCnt, prefix, "fl_acc");
+    let loopTm = drive(
+        false,
+        (elemVar, _) -> {
+            let curNm = allocFreshCoreBinder(idCnt, prefix, "fl_cur");
+            let stepTm = invokeCb([mkCoreVar(sp, accTy, curNm), elemVar], accTy);
+            mkCoreLet(sp, curNm, accTy, mkCoreCellGet(sp, accTy, accNm, true),
+                mkCoreCellSet(sp, accTy, accNm, stepTm, true))
+        },
+        Some(mkCoreCellGet(sp, accTy, accNm, true)),
+        accTy
+    )?;
+    Some(mkCoreLet(sp, accNm, TyComp(TyCon("Cell"), accTy), mkCoreCellNew(sp, accTy, initVal, true), loopTm))
+}
+
+def fusEmitShortBoolLoop(
+    idCnt: Cell Int,
+    prefix: String,
+    sp: Span,
+    isAny: Bool,
+    invokeCb: FusInvokeCb,
+    drive: FusLoopDrive
+): Option TaggedTerm = {
+    let boolTy = TyCon("Bool");
+    let unitTm = mkCoreTerm(sp, TyVoid, TmLit(LitUnit));
+    let resNm = allocFreshCoreBinder(idCnt, prefix, "sb_res");
+    let loopTm = drive(
+        true,
+        (elemVar, goOpt) -> match goOpt {
+            None -> unitTm,
+            Some(goNm) -> {
+                let predTm = invokeCb([elemVar], boolTy);
+                let hitBlk = mkCoreTerm(sp, TyVoid, TmBlock([
+                    mkCoreCellSet(sp, boolTy, resNm, mkCoreBoolLit(sp, isAny), true),
+                    stopLoopGo(sp, goNm),
+                ]));
+                if (isAny) mkCoreTerm(sp, TyVoid, TmIf(predTm, hitBlk, unitTm))
+                else mkCoreTerm(sp, TyVoid, TmIf(predTm, unitTm, hitBlk))
+            },
+        },
+        Some(mkCoreCellGet(sp, boolTy, resNm, true)),
+        boolTy
+    )?;
+    Some(mkCoreLet(sp, resNm, TyComp(TyCon("Cell"), boolTy), mkCoreCellNew(sp, boolTy, mkCoreBoolLit(sp, !isAny), true), loopTm))
+}
+
+def fusEmitFindMapLoop(
+    idCnt: Cell Int,
+    prefix: String,
+    sp: Span,
+    resTy: Type,
+    initNone: TaggedTerm,
+    someCtor: String,
+    noneCtor: String,
+    invokeCb: FusInvokeCb,
+    drive: FusLoopDrive
+): Option TaggedTerm = {
+    let unitTm = mkCoreTerm(sp, TyVoid, TmLit(LitUnit));
+    let resNm = allocFreshCoreBinder(idCnt, prefix, "fm_res");
+    let noneNm = allocFreshCoreBinder(idCnt, prefix, "fm_none");
+    let loopTm = drive(
+        true,
+        (elemVar, goOpt) -> match goOpt {
+            None -> unitTm,
+            Some(goNm) -> {
+                let optNm = allocFreshCoreBinder(idCnt, prefix, "fm_opt");
+                let callTm = invokeCb([elemVar], resTy);
+                let matchOpt = mkCoreTerm(sp, TyVoid, TmMatch(
+                    mkCoreVar(sp, resTy, optNm),
+                    [
+                        CoreArm {
+                            caPat: PatCtor(someCtor, [PatWild]),
+                            caGuard: None,
+                            caBody: mkCoreTerm(sp, TyVoid, TmBlock([
+                                mkCoreCellSet(sp, resTy, resNm, mkCoreVar(sp, resTy, optNm), true),
+                                stopLoopGo(sp, goNm),
+                            ])),
+                        },
+                        CoreArm { caPat: PatCtor(noneCtor, Nil), caGuard: None, caBody: unitTm },
+                    ]
+                ));
+                mkCoreLet(sp, optNm, resTy, callTm, matchOpt)
+            },
+        },
+        Some(mkCoreCellGet(sp, resTy, resNm, true)),
+        resTy
+    )?;
+    Some(mkCoreLet(
+        sp, noneNm, resTy, initNone,
+        mkCoreLet(sp, resNm, TyComp(TyCon("Cell"), resTy), mkCoreCellNew(sp, resTy, mkCoreVar(sp, resTy, noneNm), true), loopTm)
+    ))
+}
+
+def fusEmitAccumConsLoop(
+    idCnt: Cell Int,
+    prefix: String,
+    sp: Span,
+    isMap: Bool,
+    outElemTy: Type,
+    accTy: Type,
+    initAcc: TaggedTerm,
+    consAdt: String,
+    consTag: Int,
+    consFTys: List Type,
+    consTArgs: List Type,
+    invokeCb: FusInvokeCb,
+    afterAcc: String -> TaggedTerm,
+    drive: FusLoopDrive
+): Option TaggedTerm = {
+    let boolTy = TyCon("Bool");
+    let accNm = allocFreshCoreBinder(idCnt, prefix, "ac_acc");
+    let loopTm = drive(
+        false,
+        (elemVar, _) -> {
+            let prevNm = allocFreshCoreBinder(idCnt, prefix, "ac_prev");
+            let consNm = allocFreshCoreBinder(idCnt, prefix, "ac_cons");
+            let mkSetCons = (hdVar: TaggedTerm) -> {
+                let consTm = mkCoreTerm(sp, accTy, TmMakeData(
+                    consAdt, consTag, [hdVar, mkCoreVar(sp, accTy, prevNm)], consFTys, consTArgs
+                ));
+                mkCoreLet(sp, prevNm, accTy, mkCoreCellGet(sp, accTy, accNm, true),
+                    mkCoreLet(sp, consNm, accTy, consTm,
+                        mkCoreCellSet(sp, accTy, accNm, mkCoreVar(sp, accTy, consNm), true)))
+            };
+            if (isMap) {
+                let hdNm = allocFreshCoreBinder(idCnt, prefix, "ac_hd");
+                mkCoreLet(sp, hdNm, outElemTy, invokeCb([elemVar], outElemTy), mkSetCons(mkCoreVar(sp, outElemTy, hdNm)))
+            } else {
+                let condNm = allocFreshCoreBinder(idCnt, prefix, "ac_ok");
+                let ifTm = mkCoreTerm(sp, TyVoid, TmIf(
+                    mkCoreVar(sp, boolTy, condNm),
+                    mkSetCons(elemVar),
+                    mkCoreTerm(sp, TyVoid, TmLit(LitUnit))
+                ));
+                mkCoreLet(sp, condNm, boolTy, invokeCb([elemVar], boolTy), ifTm)
+            }
+        },
+        Some(afterAcc(accNm)),
+        accTy
+    )?;
+    Some(mkCoreLet(sp, accNm, TyComp(TyCon("Cell"), accTy), mkCoreCellNew(sp, accTy, initAcc, true), loopTm))
 }
 
 // ============================================================================
@@ -929,7 +1025,7 @@ def fusBuildCallbackLeaf(
         let body = fusInlineClosureBody(fctx, cls, fd, listRev(@argNmsRev), Nil, sp);
         wrapCoreLets(listRev(@letsRev), body, sp)
     },
-    _ -> fusMkTerm(sp, retTy, TmApplyCls(cbArgTm, argTms)),
+    _ -> mkCoreTerm(sp, retTy, TmApplyCls(cbArgTm, argTms)),
 }
 
 def fusAssembleListWhile(
@@ -975,88 +1071,74 @@ def fusAssembleVecWhile(
     bodyBuilder: (TaggedTerm, Option String) -> TaggedTerm,
     afterLoop: Option TaggedTerm,
     resTy: Type
-): Option TaggedTerm = match fctx.fuAdts.faVecInfoOpt {
-    None -> None,
-    Some(vecAi) -> match fusVariantByTag(vecAi.variants, 0) {
-        None -> None,
-        Some(vecVi) -> match vecVi.fieldTypes {
-            Cons(rawArrCellTy, Cons(rawLenCellTy, Nil)) -> {
-                let sub = buildPairMap(vecAi.typeParams, [elemTy]);
-                let arrCellTy = applyExplicitSubst(rawArrCellTy, sub);
-                let lenCellTy = applyExplicitSubst(rawLenCellTy, sub);
-                let mutArrTy = TyComp(TyCon("MutArray"), elemTy);
-                let intTy = TyCon("Int");
-                let boolTy = TyCon("Bool");
-                let arrCellNm = fusFreshBinder(fctx, "varr_c");
-                let lenCellNm = fusFreshBinder(fctx, "vlen_c");
-                let arrNm = fusFreshBinder(fctx, "varr");
-                let lenNm = fusFreshBinder(fctx, "vlen");
-                let idxCellNm = fusFreshBinder(fctx, "vidx");
-                let slotNm = fusFreshBinder(fctx, "vslot");
-                let goNmOpt: Option String = if (hasEarlyStop) Some(fusFreshBinder(fctx, "vgo")) else None;
-                let elemExpr = fusMkArrayGet(sp, mutArrTy, elemTy, arrNm, fusMkVar(sp, intTy, slotNm));
-                let elemNm = fusFreshBinder(fctx, "vel");
-                let stepBody = fusMkLet(sp, elemNm, elemTy, elemExpr, bodyBuilder(fusMkVar(sp, elemTy, elemNm), goNmOpt));
-                let stepOp = if (reverseOrder) ast.OpSub else OpAdd;
-                let nextIdx = fusMkTerm(sp, intTy, TmBin(stepOp, fusMkVar(sp, intTy, slotNm), fusMkTerm(sp, intTy, TmLit(LitInt(1)))));
-                let loopStep = fusMkLet(sp, slotNm, intTy, fusMkCellGet(sp, intTy, idxCellNm),
-                    fusMkTerm(sp, TyVoid, TmBlock([
-                        fusMkCellSet(sp, intTy, idxCellNm, nextIdx),
-                        stepBody,
-                    ]))
-                );
-                let boundCond =
-                    if (reverseOrder) fusMkTerm(sp, boolTy, TmBin(OpGe, fusMkCellGet(sp, intTy, idxCellNm), fusMkTerm(sp, intTy, TmLit(LitInt(0)))))
-                    else fusMkTerm(sp, boolTy, TmBin(OpLt, fusMkCellGet(sp, intTy, idxCellNm), fusMkVar(sp, intTy, lenNm)));
-                let whileCond = match goNmOpt {
-                    Some(goNm) -> fusMkTerm(sp, boolTy, TmBin(OpAnd, fusMkCellGet(sp, boolTy, goNm), boundCond)),
-                    None -> boundCond,
-                };
-                let whileTm = fusMkTerm(sp, TyVoid, TmWhile(whileCond, loopStep));
-                let afterTm = match afterLoop {
-                    None -> whileTm,
-                    Some(retTm) -> fusMkTerm(sp, resTy, TmBlock([whileTm, retTm])),
-                };
-                let initIdx =
-                    if (reverseOrder) fusMkTerm(sp, intTy, TmBin(ast.OpSub, fusMkVar(sp, intTy, lenNm), fusMkTerm(sp, intTy, TmLit(LitInt(1)))))
-                    else fusMkTerm(sp, intTy, TmLit(LitInt(0)));
-                let withIdx = fusMkLet(sp, idxCellNm, TyComp(TyCon("Cell"), intTy), fusMkCellNew(sp, intTy, initIdx), afterTm);
-                let withGo = match goNmOpt {
-                    Some(goNm) -> fusMkLet(sp, goNm, TyComp(TyCon("Cell"), boolTy), fusMkCellNew(sp, boolTy, fusMkTerm(sp, boolTy, TmLit(LitBool(true)))), withIdx),
-                    None -> withIdx,
-                };
-                let withLen = fusMkLet(sp, lenNm, intTy, fusMkTerm(sp, intTy, TmApplyDir(
-                    VarDecl { vname: "$gs$cellGet", vscm: ScmMono(TyArr(TyVoid, TyVoid, [lenCellTy], intTy)) },
-                    [fusMkVar(sp, lenCellTy, lenCellNm)]
-                )), withGo);
-                let withArr = fusMkLet(sp, arrNm, mutArrTy, fusMkTerm(sp, mutArrTy, TmApplyDir(
-                    VarDecl { vname: "$gs$cellGet", vscm: ScmMono(TyArr(TyVoid, TyVoid, [arrCellTy], mutArrTy)) },
-                    [fusMkVar(sp, arrCellTy, arrCellNm)]
-                )), withLen);
-                let _ = arrCellTy;
-                Some(fusMkTerm(sp, resTy, TmMatch(
-                    vecTm,
-                    [CoreArm {
-                        caPat: PatCtor(vecVi.vname, [PatVar(arrCellNm, sp), PatVar(lenCellNm, sp)]),
-                        caGuard: None,
-                        caBody: withArr,
-                    }]
-                )))
-            },
-            _ -> None,
+): Option TaggedTerm = {
+    let vecAi = fctx.fuAdts.faVecInfoOpt?;
+    let vecVi = fusVariantByTag(vecAi.variants, 0)?;
+    match vecVi.fieldTypes {
+        Cons(rawArrCellTy, Cons(rawLenCellTy, Nil)) -> {
+            let sub = buildPairMap(vecAi.typeParams, [elemTy]);
+            let arrCellTy = applyExplicitSubst(rawArrCellTy, sub);
+            let lenCellTy = applyExplicitSubst(rawLenCellTy, sub);
+            let mutArrTy = TyComp(TyCon("MutArray"), elemTy);
+            let intTy = TyCon("Int");
+            let boolTy = TyCon("Bool");
+            let arrCellNm = fusFreshBinder(fctx, "varr_c");
+            let lenCellNm = fusFreshBinder(fctx, "vlen_c");
+            let arrNm = fusFreshBinder(fctx, "varr");
+            let lenNm = fusFreshBinder(fctx, "vlen");
+            let idxCellNm = fusFreshBinder(fctx, "vidx");
+            let slotNm = fusFreshBinder(fctx, "vslot");
+            let goNmOpt: Option String = if (hasEarlyStop) Some(fusFreshBinder(fctx, "vgo")) else None;
+            let elemExpr = mkCoreDirCall(sp, "arrayGet", [mutArrTy, intTy], elemTy, [mkCoreVar(sp, mutArrTy, arrNm), mkCoreVar(sp, intTy, slotNm)]);
+            let elemNm = fusFreshBinder(fctx, "vel");
+            let stepBody = mkCoreLet(sp, elemNm, elemTy, elemExpr, bodyBuilder(mkCoreVar(sp, elemTy, elemNm), goNmOpt));
+            let stepOp = if (reverseOrder) OpSub else OpAdd;
+            let nextIdx = mkCoreTerm(sp, intTy, TmBin(stepOp, mkCoreVar(sp, intTy, slotNm), mkCoreIntLit(sp, 1)));
+            let loopStep = mkCoreLet(sp, slotNm, intTy, mkCoreCellGet(sp, intTy, idxCellNm, true),
+                mkCoreTerm(sp, TyVoid, TmBlock([mkCoreCellSet(sp, intTy, idxCellNm, nextIdx, true), stepBody]))
+            );
+            let boundCond =
+                if (reverseOrder) mkCoreTerm(sp, boolTy, TmBin(OpGe, mkCoreCellGet(sp, intTy, idxCellNm, true), mkCoreIntLit(sp, 0)))
+                else mkCoreTerm(sp, boolTy, TmBin(OpLt, mkCoreCellGet(sp, intTy, idxCellNm, true), mkCoreVar(sp, intTy, lenNm)));
+            let whileCond = match goNmOpt {
+                Some(goNm) -> mkCoreTerm(sp, boolTy, TmBin(OpAnd, mkCoreCellGet(sp, boolTy, goNm, true), boundCond)),
+                None -> boundCond,
+            };
+            let whileTm = mkCoreTerm(sp, TyVoid, TmWhile(whileCond, loopStep));
+            let afterTm = match afterLoop {
+                None -> whileTm,
+                Some(retTm) -> mkCoreTerm(sp, resTy, TmBlock([whileTm, retTm])),
+            };
+            let initIdx =
+                if (reverseOrder) mkCoreTerm(sp, intTy, TmBin(OpSub, mkCoreVar(sp, intTy, lenNm), mkCoreIntLit(sp, 1)))
+                else mkCoreIntLit(sp, 0);
+            let withIdx = mkCoreLet(sp, idxCellNm, TyComp(TyCon("Cell"), intTy), mkCoreCellNew(sp, intTy, initIdx, true), afterTm);
+            let withGo = match goNmOpt {
+                Some(goNm) -> mkCoreLet(sp, goNm, TyComp(TyCon("Cell"), boolTy), mkCoreCellNew(sp, boolTy, mkCoreBoolLit(sp, true), true), withIdx),
+                None -> withIdx,
+            };
+            let withLen = mkCoreLet(sp, lenNm, intTy, mkCoreDirCall(sp, "$gs$cellGet", [lenCellTy], intTy, [mkCoreVar(sp, lenCellTy, lenCellNm)]), withGo);
+            let withArr = mkCoreLet(sp, arrNm, mutArrTy, mkCoreDirCall(sp, "$gs$cellGet", [arrCellTy], mutArrTy, [mkCoreVar(sp, arrCellTy, arrCellNm)]), withLen);
+            Some(mkCoreTerm(sp, resTy, TmMatch(
+                vecTm,
+                [CoreArm {
+                    caPat: PatCtor(vecVi.vname, [PatVar(arrCellNm, sp), PatVar(lenCellNm, sp)]),
+                    caGuard: None,
+                    caBody: withArr,
+                }]
+            )))
         },
-    },
+        _ -> None,
+    }
 }
 
-// Index actual instances before fusion rewrites any bodies. Neither the
-// specialization suffix nor the private representation of Map is an API.
 def fusIndexMapFns(
     fns: Map String FunDef, origins: Map String String, names: List String, skip: Map String Bool
 ): Map String FunDef = {
     let index: Map String FunDef = mapNew();
-    forEach(names, name -> {
+    forEach(names, name ->
         if (strStartsWith(name, "std.map.") && !mapContains(skip, name)) {
-            forEach(mapGet(origins, name), origin -> {
+            forEach(mapGet(origins, name), origin ->
                 if (origin == "std.map.mapWalk" || origin == "std.map.mapLen"
                     || origin == "std.map.mapKeys" || origin == "std.map.mapValues" || origin == "std.map.mapEntries") {
                     forEach(mapGet(fns, name), (fd: FunDef) -> match (fd.fnParams, fd.fnFvs) {
@@ -1065,19 +1147,17 @@ def fusIndexMapFns(
                         _ -> (),
                     })
                 }
-            })
+            )
         }
-    });
+    );
     index
 }
 
 def fusMapSourceLenTerm(fctx: FusCtx, sp: Span, mapTm: TaggedTerm): Option TaggedTerm = {
     let fd = mapGet(fctx.fuMapFns, "std.map.mapLen:" + mangleType(schemeBody(mapTm.tscm)))?;
-    Some(fusMkTerm(sp, TyCon("Int"), TmApplyDir(VarDecl { vname: fd.fnName, vscm: fd.fnScm }, [mapTm])))
+    Some(mkCoreTerm(sp, TyCon("Int"), TmApplyDir(VarDecl { vname: fd.fnName, vscm: fd.fnScm }, [mapTm])))
 }
 
-// Inline only the producer's own projection into the visitor. A changed
-// producer protocol must leave the original snapshot intact.
 def fusMapProjection(fctx: FusCtx, producer: FunDef): Option (ClosureSpec, FunDef) =
     match (producer.fnParams, producer.fnBody.tnode) {
         (Cons(m, Nil), TmApplyDir(project, Cons(arg, Cons(cb, Nil)))) -> {
@@ -1120,7 +1200,7 @@ def fusAssembleMapWhile(
             let visit = fusFreshBinder(fctx, "visit");
             let loop = fusCloneTerm(fctx, walk.fnBody, [(m.vname, mapName), (rev.vname, dir), (visitor.vname, visit)], sp);
             let boolTy = TyCon("Bool");
-            let yes = fusMkTerm(sp, boolTy, TmLit(LitBool(true)));
+            let yes = mkCoreBoolLit(sp, true);
             let go = if (hasEarlyStop) Some(fusFreshBinder(fctx, "mgo")) else None;
             let fused = fusSpliceVisit(loop, visit, fd.fnParams, args -> {
                 let binds: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
@@ -1130,19 +1210,19 @@ def fusAssembleMapWhile(
                 });
                 let elem = fusInlineClosureBody(fctx, cls, fd, vars, Nil, sp);
                 let (_, value) = fusBindToVar(fctx, "elem", elem, binds, sp);
-                let more = match go { Some(n) -> fusMkCellGet(sp, boolTy, n), None -> yes };
-                wrapCoreLets(listRev(@binds), fusMkTerm(sp, boolTy, TmBlock([bodyBuilder(value, go), more])), sp)
+                let more = match go { Some(n) -> mkCoreCellGet(sp, boolTy, n, true), None -> yes };
+                wrapCoreLets(listRev(@binds), mkCoreTerm(sp, boolTy, TmBlock([bodyBuilder(value, go), more])), sp)
             });
             if (fusCountVarUses(loop, visit) != 1 || fusCountVarUses(fused, visit) != 0) None
             else {
-                let run = fusMkLet(sp, dir, boolTy, fusMkTerm(sp, boolTy, TmLit(LitBool(reverseOrder))), fused);
+                let run = mkCoreLet(sp, dir, boolTy, mkCoreBoolLit(sp, reverseOrder), fused);
                 let result = match afterLoop {
                     None -> run,
-                    Some(ret) -> fusMkTerm(sp, resTy, TmBlock([run, ret])),
+                    Some(ret) -> mkCoreTerm(sp, resTy, TmBlock([run, ret])),
                 };
                 match go {
                     None -> Some(result),
-                    Some(n) -> Some(fusMkLet(sp, n, TyComp(TyCon("Cell"), boolTy), fusMkCellNew(sp, boolTy, yes), result)),
+                    Some(n) -> Some(mkCoreLet(sp, n, TyComp(TyCon("Cell"), boolTy), mkCoreCellNew(sp, boolTy, yes, true), result)),
                 }
             }
         },
@@ -1150,78 +1230,27 @@ def fusAssembleMapWhile(
     }
 }
 
-def fusVecLenTerm(fctx: FusCtx, sp: Span, vecTm: TaggedTerm, elemTy: Type): Option TaggedTerm =
-    match fctx.fuAdts.faVecInfoOpt {
-        None -> None,
-        Some(vecAi) -> match fusVariantByTag(vecAi.variants, 0) {
-            None -> None,
-            Some(vecVi) -> match vecVi.fieldTypes {
-                Cons(_, Cons(rawLenCellTy, Nil)) -> {
-                    let sub = buildPairMap(vecAi.typeParams, [elemTy]);
-                    let lenCellTy = applyExplicitSubst(rawLenCellTy, sub);
-                    let intTy = TyCon("Int");
-                    let lenCellNm = fusFreshBinder(fctx, "vlen_c");
-                    let lenGet = fusMkTerm(sp, intTy, TmApplyDir(
-                        VarDecl { vname: "$gs$cellGet", vscm: ScmMono(TyArr(TyVoid, TyVoid, [lenCellTy], intTy)) },
-                        [fusMkVar(sp, lenCellTy, lenCellNm)]
-                    ));
-                    Some(fusMkTerm(sp, intTy, TmMatch(
-                        vecTm,
-                        [CoreArm { caPat: PatCtor(vecVi.vname, [PatWild, PatVar(lenCellNm, sp)]), caGuard: None, caBody: lenGet }]
-                    )))
-                },
-                _ -> None,
-            },
-        },
-    }
-
-// ============================================================================
-// Consumer Fusion Builders (Loops + TRMC List Pipelines)
-// ============================================================================
-
-def fusPrepareMapSource(
-    fctx: FusCtx,
-    sp: Span,
-    stream: FusStream,
-    mapTm: TaggedTerm,
-    kTy: Type,
-    vTy: Type,
-    projKind: Int,
-    vecFallbackOpt: Option TaggedTerm,
-    fenv: FusEnv,
-    initArgOpt: Option TaggedTerm,
-    cbArgOpt: Option TaggedTerm,
-    preLetsRev: Cell (List (VarDecl, TaggedTerm))
-): Option FusStream = {
-    let initSafe = match initArgOpt {
-        None -> true,
-        Some(it) -> fusIsTermExprMutFree(fctx, it, fenv, false),
-    };
-    let cbSafe = match cbArgOpt {
-        None -> true,
-        Some(cbTm) -> fusIsTermExprMutFree(fctx, cbTm, fenv, false) && fusIsClosureExprMutFree(fctx, cbTm, fenv, false),
-    };
-    if (initSafe && cbSafe) {
-        let (_, mVar) = fusBindToVar(fctx, "m_src", mapTm, preLetsRev, sp);
-        let src1 = match projKind {
-            0 -> FsMapKeys { fsmTerm: mVar, fsmKeyTy: kTy, fsmValTy: vTy, fsmFromVecToList: false, fsmVecTerm: None },
-            1 -> FsMapValues { fsmTerm: mVar, fsmKeyTy: kTy, fsmValTy: vTy, fsmFromVecToList: false, fsmVecTerm: None },
-            _ -> FsMapEntries { fsmTerm: mVar, fsmKeyTy: kTy, fsmValTy: vTy, fsmFromVecToList: false, fsmVecTerm: None },
-        };
-        Some(FusStream { fsSource: src1, fsStages: stream.fsStages, fsOutElemTy: stream.fsOutElemTy })
-    } else match vecFallbackOpt {
-        Some(vTm) if (fusCanEmitArrayOps(fctx)) -> {
-            let elemTy = if (projKind == 0) kTy else if (projKind == 1) vTy else TyTuple([kTy, vTy]);
-            let (_, vVar) = fusBindToVar(fctx, "mv_src", vTm, preLetsRev, sp);
-            Some(FusStream {
-                fsSource: FsVec { fsvTerm: vVar, fsvElemTy: elemTy, fsvIsFresh: true },
-                fsStages: stream.fsStages,
-                fsOutElemTy: stream.fsOutElemTy,
-            })
+def fusVecLenTerm(fctx: FusCtx, sp: Span, vecTm: TaggedTerm, elemTy: Type): Option TaggedTerm = {
+    let vecAi = fctx.fuAdts.faVecInfoOpt?;
+    let vecVi = fusVariantByTag(vecAi.variants, 0)?;
+    match vecVi.fieldTypes {
+        Cons(_, Cons(rawLenCellTy, Nil)) -> {
+            let lenCellTy = applyExplicitSubst(rawLenCellTy, buildPairMap(vecAi.typeParams, [elemTy]));
+            let intTy = TyCon("Int");
+            let lenCellNm = fusFreshBinder(fctx, "vlen_c");
+            let lenGet = mkCoreDirCall(sp, "$gs$cellGet", [lenCellTy], intTy, [mkCoreVar(sp, lenCellTy, lenCellNm)]);
+            Some(mkCoreTerm(sp, intTy, TmMatch(
+                vecTm,
+                [CoreArm { caPat: PatCtor(vecVi.vname, [PatWild, PatVar(lenCellNm, sp)]), caGuard: None, caBody: lenGet }]
+            )))
         },
         _ -> None,
     }
 }
+
+// ============================================================================
+// Consumer Fusion Builders (Loops + TRMC List Pipelines)
+// ============================================================================
 
 // Bind the root stream data source BEFORE `initArg`/`cbArg` (preserving left-to-right order)
 // and enforce snapshot/mutation safety across `initArg` and `cbArg`.
@@ -1238,150 +1267,76 @@ def fusPrepareStreamSource(
         if (typeBlocksCell(schemeBody(fslTerm.tscm))) None
         else {
             let (_, xsVar) = fusBindToVar(fctx, "xs_src", fslTerm, preLetsRev, sp);
-            Some(FusStream {
-                fsSource: FsList { fslTerm: xsVar, fslElemTy: fslElemTy },
-                fsStages: stream.fsStages,
-                fsOutElemTy: stream.fsOutElemTy,
-            })
+            Some(FusStream { fsSource: FsList { fslTerm: xsVar, fslElemTy: fslElemTy }, fsStages: stream.fsStages, fsOutElemTy: stream.fsOutElemTy })
         },
-    FsVec { fsvTerm, fsvElemTy, fsvIsFresh } -> {
-        let initMutFree = match initArgOpt {
-            None -> true,
-            Some(it) -> fusIsTermExprMutFree(fctx, it, fenv, true),
-        };
-        let cbMutFree = match cbArgOpt {
-            None -> true,
-            Some(cbTm) -> fusIsTermExprMutFree(fctx, cbTm, fenv, true) && fusIsClosureExprMutFree(fctx, cbTm, fenv, true),
-        };
-        let safe = fsvIsFresh || (initMutFree && cbMutFree);
-        if (!safe || !fusCanEmitArrayOps(fctx)) None
+    FsVec { fsvTerm, fsvElemTy, fsvIsFresh } ->
+        if ((!fsvIsFresh && !fusArgsMutFree(fctx, fenv, initArgOpt, cbArgOpt, true)) || !fusCanEmitArrayOps(fctx)) None
         else {
             let (_, vVar) = fusBindToVar(fctx, "v_src", fsvTerm, preLetsRev, sp);
+            Some(FusStream { fsSource: FsVec { fsvTerm: vVar, fsvElemTy: fsvElemTy, fsvIsFresh: fsvIsFresh }, fsStages: stream.fsStages, fsOutElemTy: stream.fsOutElemTy })
+        },
+    FsMap { fsmKind, fsmTerm, fsmKeyTy, fsmValTy, fsmVecTerm } ->
+        if (fusArgsMutFree(fctx, fenv, initArgOpt, cbArgOpt, false)) {
+            let (_, mVar) = fusBindToVar(fctx, "m_src", fsmTerm, preLetsRev, sp);
             Some(FusStream {
-                fsSource: FsVec { fsvTerm: vVar, fsvElemTy: fsvElemTy, fsvIsFresh: fsvIsFresh },
+                fsSource: FsMap { fsmKind: fsmKind, fsmTerm: mVar, fsmKeyTy: fsmKeyTy, fsmValTy: fsmValTy, fsmVecTerm: None },
                 fsStages: stream.fsStages,
                 fsOutElemTy: stream.fsOutElemTy,
             })
-        }
-    },
-    FsMapKeys { fsmTerm, fsmKeyTy, fsmValTy, fsmVecTerm, fsmFromVecToList: _ } ->
-        fusPrepareMapSource(fctx, sp, stream, fsmTerm, fsmKeyTy, fsmValTy, 0, fsmVecTerm, fenv, initArgOpt, cbArgOpt, preLetsRev),
-    FsMapValues { fsmTerm, fsmKeyTy, fsmValTy, fsmVecTerm, fsmFromVecToList: _ } ->
-        fusPrepareMapSource(fctx, sp, stream, fsmTerm, fsmKeyTy, fsmValTy, 1, fsmVecTerm, fenv, initArgOpt, cbArgOpt, preLetsRev),
-    FsMapEntries { fsmTerm, fsmKeyTy, fsmValTy, fsmVecTerm, fsmFromVecToList: _ } ->
-        fusPrepareMapSource(fctx, sp, stream, fsmTerm, fsmKeyTy, fsmValTy, 2, fsmVecTerm, fenv, initArgOpt, cbArgOpt, preLetsRev),
+        } else match fsmVecTerm {
+            Some(vTm) if (fusCanEmitArrayOps(fctx)) -> {
+                let (_, vVar) = fusBindToVar(fctx, "mv_src", vTm, preLetsRev, sp);
+                Some(FusStream {
+                    fsSource: FsVec { fsvTerm: vVar, fsvElemTy: fusMapElemTy(fsmKind, fsmKeyTy, fsmValTy), fsvIsFresh: true },
+                    fsStages: stream.fsStages,
+                    fsOutElemTy: stream.fsOutElemTy,
+                })
+            },
+            _ -> None,
+        },
 }
 
 def fusDriveStreamLoop(
     fctx: FusCtx,
     sp: Span,
     stream: FusStream,
-    fenv: FusEnv,
-    cbArgOpt: Option TaggedTerm,
     reverseOrder: Bool,
     hasEarlyStop: Bool,
     bodyBuilder: (TaggedTerm, Option String) -> TaggedTerm,
     afterLoop: Option TaggedTerm,
     resTy: Type
 ): Option TaggedTerm = {
-    let unitSkip = () -> fusMkTerm(sp, TyVoid, TmLit(LitUnit));
+    let unitSkip = () -> mkCoreTerm(sp, TyVoid, TmLit(LitUnit));
     let stagedBody = (rawElem: TaggedTerm, goOpt: Option String) ->
         fusBuildStagedBody(fctx, sp, rawElem, stream.fsStages, Nil, unitSkip, (finalElem: TaggedTerm) -> bodyBuilder(finalElem, goOpt));
     match stream.fsSource {
         FsList { fslTerm, fslElemTy } ->
-            if (reverseOrder) None
-            else match stream.fsStages {
-                Nil -> None,
-                _ -> if (typeBlocksCell(schemeBody(fslTerm.tscm))) None
-                     else {
-                         let preLetsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
-                         let (_, xsVar) = fusBindToVar(fctx, "xs_src", fslTerm, preLetsRev, sp);
-                         let loopTm = fusAssembleListWhile(
-                             fctx, sp, schemeBody(fslTerm.tscm), fslElemTy, xsVar,
-                             hasEarlyStop, stagedBody, afterLoop, resTy
-                         );
-                         Some(wrapCoreLets(listRev(@preLetsRev), loopTm, sp))
-                     },
-            },
-        FsVec { fsvTerm, fsvElemTy, fsvIsFresh } -> {
-            let safe = fsvIsFresh || match cbArgOpt {
-                None -> true,
-                Some(cbTm) -> fusIsTermExprMutFree(fctx, cbTm, fenv, true) && fusIsClosureExprMutFree(fctx, cbTm, fenv, true),
-            };
-            if (!safe || !fusCanEmitArrayOps(fctx)) None
-            else {
-                let preLetsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
-                let (_, vVar) = fusBindToVar(fctx, "v_src", fsvTerm, preLetsRev, sp);
-                match fusAssembleVecWhile(fctx, sp, fsvElemTy, vVar, reverseOrder, hasEarlyStop, stagedBody, afterLoop, resTy) {
-                    Some(loopTm) -> Some(wrapCoreLets(listRev(@preLetsRev), loopTm, sp)),
-                    None -> None,
-                }
-            }
-        },
-        FsMapKeys { fsmTerm, fsmKeyTy, fsmValTy, fsmVecTerm, fsmFromVecToList: _ } ->
-            fusDriveMapSourceLoop(fctx, sp, fsmTerm, fsmKeyTy, fsmValTy, 0, fsmVecTerm, fenv, cbArgOpt, reverseOrder, hasEarlyStop, stagedBody, afterLoop, resTy),
-        FsMapValues { fsmTerm, fsmKeyTy, fsmValTy, fsmVecTerm, fsmFromVecToList: _ } ->
-            fusDriveMapSourceLoop(fctx, sp, fsmTerm, fsmKeyTy, fsmValTy, 1, fsmVecTerm, fenv, cbArgOpt, reverseOrder, hasEarlyStop, stagedBody, afterLoop, resTy),
-        FsMapEntries { fsmTerm, fsmKeyTy, fsmValTy, fsmVecTerm, fsmFromVecToList: _ } ->
-            fusDriveMapSourceLoop(fctx, sp, fsmTerm, fsmKeyTy, fsmValTy, 2, fsmVecTerm, fenv, cbArgOpt, reverseOrder, hasEarlyStop, stagedBody, afterLoop, resTy),
-    }
-}
-
-def fusDriveMapSourceLoop(
-    fctx: FusCtx,
-    sp: Span,
-    mapTm: TaggedTerm,
-    kTy: Type,
-    vTy: Type,
-    projKind: Int,
-    vecFallbackOpt: Option TaggedTerm,
-    fenv: FusEnv,
-    cbArgOpt: Option TaggedTerm,
-    reverseOrder: Bool,
-    hasEarlyStop: Bool,
-    stagedBody: (TaggedTerm, Option String) -> TaggedTerm,
-    afterLoop: Option TaggedTerm,
-    resTy: Type
-): Option TaggedTerm = {
-    let mapMutFree = match cbArgOpt {
-        None -> true,
-        Some(cbTm) -> fusIsTermExprMutFree(fctx, cbTm, fenv, false) && fusIsClosureExprMutFree(fctx, cbTm, fenv, false),
-    };
-    if (mapMutFree) {
-        let preLetsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
-        let (_, mVar) = fusBindToVar(fctx, "m_src", mapTm, preLetsRev, sp);
-        match fusAssembleMapWhile(fctx, sp, projKind, mVar, reverseOrder, hasEarlyStop, stagedBody, afterLoop, resTy) {
-            Some(loopTm) -> {
-                fctx.fuStats.fsMapIter <- @fctx.fuStats.fsMapIter + 1;
-                Some(wrapCoreLets(listRev(@preLetsRev), loopTm, sp))
-            },
-            None -> None,
-        }
-    } else match vecFallbackOpt {
-        Some(vTm) if (fusCanEmitArrayOps(fctx)) -> {
-            let elemTy = if (projKind == 0) kTy else if (projKind == 1) vTy else TyTuple([kTy, vTy]);
-            let preLetsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
-            let (_, vVar) = fusBindToVar(fctx, "mv_src", vTm, preLetsRev, sp);
-            match fusAssembleVecWhile(fctx, sp, elemTy, vVar, reverseOrder, hasEarlyStop, stagedBody, afterLoop, resTy) {
-                Some(loopTm) -> Some(wrapCoreLets(listRev(@preLetsRev), loopTm, sp)),
+            if (reverseOrder || match stream.fsStages { Nil -> true, _ -> false }) None
+            else Some(fusAssembleListWhile(
+                fctx, sp, schemeBody(fslTerm.tscm), fslElemTy, fslTerm,
+                hasEarlyStop, stagedBody, afterLoop, resTy
+            )),
+        FsVec { fsvTerm, fsvElemTy, fsvIsFresh: _ } ->
+            fusAssembleVecWhile(fctx, sp, fsvElemTy, fsvTerm, reverseOrder, hasEarlyStop, stagedBody, afterLoop, resTy),
+        FsMap { fsmKind, fsmTerm, fsmKeyTy: _, fsmValTy: _, fsmVecTerm: _ } ->
+            match fusAssembleMapWhile(fctx, sp, fsmKind, fsmTerm, reverseOrder, hasEarlyStop, stagedBody, afterLoop, resTy) {
+                Some(loopTm) -> {
+                    fctx.fuStats.fsMapIter <- @fctx.fuStats.fsMapIter + 1;
+                    Some(loopTm)
+                },
                 None -> None,
-            }
-        },
-        _ -> None,
+            },
     }
 }
 
 def fusCountStreamStats(fctx: FusCtx, stream: FusStream): Void = {
     match stream.fsSource {
-        FsVec { fsvTerm: _ } -> fctx.fuStats.fsVecToList <- @fctx.fuStats.fsVecToList + 1,
-        FsMapKeys { fsmTerm: _ } -> fctx.fuStats.fsVecToList <- @fctx.fuStats.fsVecToList + 1,
-        FsMapValues { fsmTerm: _ } -> fctx.fuStats.fsVecToList <- @fctx.fuStats.fsVecToList + 1,
-        FsMapEntries { fsmTerm: _ } -> fctx.fuStats.fsVecToList <- @fctx.fuStats.fsVecToList + 1,
         FsList { fslTerm: _ } -> (),
+        _ -> fctx.fuStats.fsVecToList <- @fctx.fuStats.fsVecToList + 1,
     };
     forEach(stream.fsStages, st -> match st {
-        FsStageMap { fstInTy: _ } -> fctx.fuStats.fsListMap <- @fctx.fuStats.fsListMap + 1,
-        FsStageFilter { fstElemTy: _ } -> fctx.fuStats.fsListFilter <- @fctx.fuStats.fsListFilter + 1,
+        FsStageMap { fstOutTy: _ } -> fctx.fuStats.fsListMap <- @fctx.fuStats.fsListMap + 1,
+        FsStageFilter { fstCbFd: _ } -> fctx.fuStats.fsListFilter <- @fctx.fuStats.fsListFilter + 1,
     })
 }
 
@@ -1400,6 +1355,25 @@ def fusBindCbVar(
     },
 }
 
+def fusPrepareStreamDriver(
+    fctx: FusCtx,
+    sp: Span,
+    stream: FusStream,
+    reverseOrder: Bool,
+    fenv: FusEnv,
+    initArgOpt: Option TaggedTerm,
+    cbArg: TaggedTerm,
+    cbHint: String,
+    preLetsRev: Cell (List (VarDecl, TaggedTerm))
+): Option (FusInvokeCb, FusLoopDrive) = {
+    let cbOpt = fusResolveClosureArg(fctx, cbArg, fenv);
+    let stream1 = fusPrepareStreamSource(fctx, sp, stream, fenv, initArgOpt, Some(cbArg), preLetsRev)?;
+    let cbVarTm = fusBindCbVar(fctx, sp, cbHint, cbArg, cbOpt, preLetsRev);
+    let invokeCb: FusInvokeCb = (args, retTy) -> fusBuildCallbackLeaf(fctx, sp, cbVarTm, cbOpt, args, retTy);
+    let drive: FusLoopDrive = (early, step, after, rty) -> fusDriveStreamLoop(fctx, sp, stream1, reverseOrder, early, step, after, rty);
+    Some((invokeCb, drive))
+}
+
 def fusTryFuseForEach(
     fctx: FusCtx,
     sp: Span,
@@ -1408,15 +1382,9 @@ def fusTryFuseForEach(
     reverseOrder: Bool,
     fenv: FusEnv
 ): Option TaggedTerm = {
-    let cbOpt = fusResolveClosureArg(fctx, cbArg, fenv);
     let preLetsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
-    let stream1 = fusPrepareStreamSource(fctx, sp, stream, fenv, None, Some(cbArg), preLetsRev)?;
-    let cbVarTm = fusBindCbVar(fctx, sp, "fe_cb", cbArg, cbOpt, preLetsRev);
-    let loopTm = fusDriveStreamLoop(
-        fctx, sp, stream1, fenv, None, reverseOrder, false,
-        (finalElem, _) -> fusBuildCallbackLeaf(fctx, sp, cbVarTm, cbOpt, [finalElem], TyVoid),
-        None, TyVoid
-    )?;
+    let (invokeCb, drive) = fusPrepareStreamDriver(fctx, sp, stream, reverseOrder, fenv, None, cbArg, "fe_cb", preLetsRev)?;
+    let loopTm = drive(false, (el, _) -> invokeCb([el], TyVoid), None, TyVoid)?;
     fusCountStreamStats(fctx, stream);
     Some(wrapCoreLets(listRev(@preLetsRev), loopTm, sp))
 }
@@ -1437,21 +1405,14 @@ def fusTryFuseFold(
         let stream1 = fusPrepareStreamSource(fctx, sp, stream, fenv, Some(initArg), Some(cbArg), preLetsRev)?;
         let (_, initVar) = fusBindToVar(fctx, "fl_init", initArg, preLetsRev, sp);
         let cbVarTm = fusBindCbVar(fctx, sp, "fl_cb", cbArg, cbOpt, preLetsRev);
-        let accCellNm = fusFreshBinder(fctx, "fl_acc");
-        let loopTm = fusDriveStreamLoop(
-            fctx, sp, stream1, fenv, None, false, false,
-            (finalElem, _) -> {
-                let curAccNm = fusFreshBinder(fctx, "fl_cur");
-                let stepTm = fusBuildCallbackLeaf(fctx, sp, cbVarTm, cbOpt, [fusMkVar(sp, accTy, curAccNm), finalElem], accTy);
-                fusMkLet(sp, curAccNm, accTy, fusMkCellGet(sp, accTy, accCellNm),
-                    fusMkCellSet(sp, accTy, accCellNm, stepTm))
-            },
-            Some(fusMkCellGet(sp, accTy, accCellNm)), accTy
+        let loopTm = fusEmitFoldLoop(
+            fctx.fuIdCnt, "fus", sp, accTy, initVar,
+            (args, retTy) -> fusBuildCallbackLeaf(fctx, sp, cbVarTm, cbOpt, args, retTy),
+            (early, step, after, rty) -> fusDriveStreamLoop(fctx, sp, stream1, false, early, step, after, rty)
         )?;
         fusCountStreamStats(fctx, stream);
         fctx.fuStats.fsListFold <- @fctx.fuStats.fsListFold + 1;
-        let withAcc = fusMkLet(sp, accCellNm, TyComp(TyCon("Cell"), accTy), fusMkCellNew(sp, accTy, initVar), loopTm);
-        Some(wrapCoreLets(listRev(@preLetsRev), withAcc, sp))
+        Some(wrapCoreLets(listRev(@preLetsRev), loopTm, sp))
     }
 
 def fusTryFuseAnyAll(
@@ -1462,37 +1423,18 @@ def fusTryFuseAnyAll(
     isAny: Bool,
     fenv: FusEnv
 ): Option TaggedTerm = {
-    let boolTy = TyCon("Bool");
-    let cbOpt = fusResolveClosureArg(fctx, cbArg, fenv);
     let preLetsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
-    let stream1 = fusPrepareStreamSource(fctx, sp, stream, fenv, None, Some(cbArg), preLetsRev)?;
-    let cbVarTm = fusBindCbVar(fctx, sp, "sb_cb", cbArg, cbOpt, preLetsRev);
-    let resCellNm = fusFreshBinder(fctx, "sb_res");
-    let loopTm = fusDriveStreamLoop(
-        fctx, sp, stream1, fenv, None, false, true,
-        (finalElem, goOpt) -> match goOpt {
-            None -> fusMkTerm(sp, TyVoid, TmLit(LitUnit)),
-            Some(goNm) -> {
-                let predTm = fusBuildCallbackLeaf(fctx, sp, cbVarTm, cbOpt, [finalElem], boolTy);
-                let hitBlk = fusMkTerm(sp, TyVoid, TmBlock([
-                    fusMkCellSet(sp, boolTy, resCellNm, fusMkTerm(sp, boolTy, TmLit(LitBool(isAny)))),
-                    fusMkCellSet(sp, boolTy, goNm, fusMkTerm(sp, boolTy, TmLit(LitBool(false)))),
-                ]));
-                let unitTm = fusMkTerm(sp, TyVoid, TmLit(LitUnit));
-                if (isAny) fusMkTerm(sp, TyVoid, TmIf(predTm, hitBlk, unitTm))
-                else fusMkTerm(sp, TyVoid, TmIf(predTm, unitTm, hitBlk))
-            },
-        },
-        Some(fusMkCellGet(sp, boolTy, resCellNm)), boolTy
-    )?;
+    let (invokeCb, drive) = fusPrepareStreamDriver(fctx, sp, stream, false, fenv, None, cbArg, "sb_cb", preLetsRev)?;
+    let loopTm = fusEmitShortBoolLoop(fctx.fuIdCnt, "fus", sp, isAny, invokeCb, drive)?;
     fusCountStreamStats(fctx, stream);
     fctx.fuStats.fsAnyAll <- @fctx.fuStats.fsAnyAll + 1;
-    let withRes = fusMkLet(
-        sp, resCellNm, TyComp(TyCon("Cell"), boolTy),
-        fusMkCellNew(sp, boolTy, fusMkTerm(sp, boolTy, TmLit(LitBool(!isAny)))),
-        loopTm
-    );
-    Some(wrapCoreLets(listRev(@preLetsRev), withRes, sp))
+    Some(wrapCoreLets(listRev(@preLetsRev), loopTm, sp))
+}
+
+def adtOutElemTyFromOption(ty: Type): Option Type = match ty {
+    TyComp(TyCon("std.option.Option"), inner) -> Some(inner),
+    TyComp(TyCon("Option"), inner) -> Some(inner),
+    _ -> None,
 }
 
 def fusTryFuseFindMap(
@@ -1506,70 +1448,32 @@ def fusTryFuseFindMap(
     if (typeBlocksCell(resTy)) None
     else {
         let outInnerTy = adtOutElemTyFromOption(resTy)?;
-        let cbOpt = fusResolveClosureArg(fctx, cbArg, fenv);
         let preLetsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
-        let stream1 = fusPrepareStreamSource(fctx, sp, stream, fenv, None, Some(cbArg), preLetsRev)?;
-        let cbVarTm = fusBindCbVar(fctx, sp, "fm_cb", cbArg, cbOpt, preLetsRev);
-        let resCellNm = fusFreshBinder(fctx, "fm_res");
-        let loopTm = fusDriveStreamLoop(
-            fctx, sp, stream1, fenv, None, false, true,
-            (finalElem, goOpt) -> match goOpt {
-                None -> fusMkTerm(sp, TyVoid, TmLit(LitUnit)),
-                Some(goNm) -> {
-                    let optNm = fusFreshBinder(fctx, "fm_opt");
-                    let callTm = fusBuildCallbackLeaf(fctx, sp, cbVarTm, cbOpt, [finalElem], resTy);
-                    let someArm = CoreArm {
-                        caPat: PatCtor(fctx.fuAdts.faOptSomeCtor, [PatWild]),
-                        caGuard: None,
-                        caBody: fusMkTerm(sp, TyVoid, TmBlock([
-                            fusMkCellSet(sp, resTy, resCellNm, fusMkVar(sp, resTy, optNm)),
-                            fusMkCellSet(sp, TyCon("Bool"), goNm, fusMkTerm(sp, TyCon("Bool"), TmLit(LitBool(false)))),
-                        ])),
-                    };
-                    let noneArm = CoreArm {
-                        caPat: PatCtor(fctx.fuAdts.faOptNoneCtor, Nil),
-                        caGuard: None,
-                        caBody: fusMkTerm(sp, TyVoid, TmLit(LitUnit)),
-                    };
-                    fusMkLet(sp, optNm, resTy, callTm, fusMkTerm(sp, TyVoid, TmMatch(fusMkVar(sp, resTy, optNm), [someArm, noneArm])))
-                },
-            },
-            Some(fusMkCellGet(sp, resTy, resCellNm)), resTy
+        let (invokeCb, drive) = fusPrepareStreamDriver(fctx, sp, stream, false, fenv, None, cbArg, "fm_cb", preLetsRev)?;
+        let initNone = mkCoreTerm(sp, resTy, TmMakeData("std.option.Option", 0, Nil, Nil, [outInnerTy]));
+        let loopTm = fusEmitFindMapLoop(
+            fctx.fuIdCnt, "fus", sp, resTy, initNone,
+            fctx.fuAdts.faOptSomeCtor, fctx.fuAdts.faOptNoneCtor, invokeCb, drive
         )?;
         fusCountStreamStats(fctx, stream);
         fctx.fuStats.fsFindMap <- @fctx.fuStats.fsFindMap + 1;
-        let initNone = fusMkTerm(sp, resTy, TmMakeData("std.option.Option", 0, Nil, Nil, [outInnerTy]));
-        let withRes = fusMkLet(sp, resCellNm, TyComp(TyCon("Cell"), resTy), fusMkCellNew(sp, resTy, initNone), loopTm);
-        Some(wrapCoreLets(listRev(@preLetsRev), withRes, sp))
+        Some(wrapCoreLets(listRev(@preLetsRev), loopTm, sp))
     }
 
-def adtOutElemTyFromOption(ty: Type): Option Type = match ty {
-    TyComp(TyCon("std.option.Option"), inner) -> Some(inner),
-    TyComp(TyCon("Option"), inner) -> Some(inner),
-    _ -> None,
-}
-
 def fusStreamHasFilter(stages: List FusStage): Bool =
-    any(stages, st -> match st { FsStageFilter { fstElemTy: _ } -> true, _ -> false })
-
-def fusMapListLen(fctx: FusCtx, sp: Span, stream: FusStream, mapTm: TaggedTerm): Option TaggedTerm = {
-    let len = fusMapLenStat(fctx, sp, mapTm)?;
-    fusCountStreamStats(fctx, stream);
-    fctx.fuStats.fsListLen <- @fctx.fuStats.fsListLen + 1;
-    Some(len)
-}
+    any(stages, st -> match st { FsStageFilter { fstCbFd: _ } -> true, _ -> false })
 
 def fusMkLenIncBody(fctx: FusCtx, sp: Span, cntCellNm: String): TaggedTerm = {
     let intTy = TyCon("Int");
     let curNm = fusFreshBinder(fctx, "len_cur");
-    let curVar = fusMkVar(sp, intTy, curNm);
-    let ltMax = fusMkTerm(sp, TyCon("Bool"), TmBin(OpLt, curVar, fusMkTerm(sp, intTy, TmLit(LitInt(9223372036854775807)))));
-    let incTm = fusMkTerm(sp, TyVoid, TmIf(
+    let curVar = mkCoreVar(sp, intTy, curNm);
+    let ltMax = mkCoreTerm(sp, TyCon("Bool"), TmBin(OpLt, curVar, mkCoreIntLit(sp, 9223372036854775807)));
+    let incTm = mkCoreTerm(sp, TyVoid, TmIf(
         ltMax,
-        fusMkCellSet(sp, intTy, cntCellNm, fusMkTerm(sp, intTy, TmBin(OpAdd, curVar, fusMkTerm(sp, intTy, TmLit(LitInt(1)))))),
-        fusMkTerm(sp, TyVoid, TmLit(LitUnit))
+        mkCoreCellSet(sp, intTy, cntCellNm, mkCoreTerm(sp, intTy, TmBin(OpAdd, curVar, mkCoreIntLit(sp, 1))), true),
+        mkCoreTerm(sp, TyVoid, TmLit(LitUnit))
     ));
-    fusMkLet(sp, curNm, intTy, fusMkCellGet(sp, intTy, cntCellNm), incTm)
+    mkCoreLet(sp, curNm, intTy, mkCoreCellGet(sp, intTy, cntCellNm, true), incTm)
 }
 
 def fusFinishLenLoop(
@@ -1583,8 +1487,14 @@ def fusFinishLenLoop(
     let intTy = TyCon("Int");
     fusCountStreamStats(fctx, stream);
     fctx.fuStats.fsListLen <- @fctx.fuStats.fsListLen + 1;
-    let withCnt = fusMkLet(sp, cntCellNm, TyComp(TyCon("Cell"), intTy), fusMkCellNew(sp, intTy, fusMkTerm(sp, intTy, TmLit(LitInt(0)))), loopTm);
+    let withCnt = mkCoreLet(sp, cntCellNm, TyComp(TyCon("Cell"), intTy), mkCoreCellNew(sp, intTy, mkCoreIntLit(sp, 0), true), loopTm);
     wrapCoreLets(listRev(@preLetsRev), withCnt, sp)
+}
+
+def fusMapLenStat(fctx: FusCtx, sp: Span, mapTm: TaggedTerm): Option TaggedTerm = {
+    let lenTm = fusMapSourceLenTerm(fctx, sp, mapTm)?;
+    fctx.fuStats.fsMapIter <- @fctx.fuStats.fsMapIter + 1;
+    Some(lenTm)
 }
 
 def fusTryFuseListLen(fctx: FusCtx, sp: Span, stream: FusStream): Option TaggedTerm = {
@@ -1597,12 +1507,26 @@ def fusTryFuseListLen(fctx: FusCtx, sp: Span, stream: FusStream): Option TaggedT
                 fctx.fuStats.fsListLen <- @fctx.fuStats.fsListLen + 1;
                 Some(lenTm)
             },
-            FsMapKeys { fsmTerm } -> fusMapListLen(fctx, sp, stream, fsmTerm),
-            FsMapValues { fsmTerm } -> fusMapListLen(fctx, sp, stream, fsmTerm),
-            FsMapEntries { fsmTerm } -> fusMapListLen(fctx, sp, stream, fsmTerm),
+            FsMap { fsmTerm, fsmKind: _, fsmKeyTy: _, fsmValTy: _, fsmVecTerm: _ } -> {
+                let len = fusMapLenStat(fctx, sp, fsmTerm)?;
+                fusCountStreamStats(fctx, stream);
+                fctx.fuStats.fsListLen <- @fctx.fuStats.fsListLen + 1;
+                Some(len)
+            },
             FsList { fslTerm, fslElemTy } -> match stream.fsStages {
                 Nil -> None,
-                _ -> fusBuildListLenLoop(fctx, sp, fslTerm, fslElemTy, stream),
+                _ -> if (typeBlocksCell(schemeBody(fslTerm.tscm))) None
+                     else {
+                         let cntCellNm = fusFreshBinder(fctx, "len_acc");
+                         let preLetsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
+                         let (_, xsVar) = fusBindToVar(fctx, "xs_src", fslTerm, preLetsRev, sp);
+                         let loopTm = fusAssembleListWhile(
+                             fctx, sp, schemeBody(fslTerm.tscm), fslElemTy, xsVar, false,
+                             (_, _) -> fusMkLenIncBody(fctx, sp, cntCellNm),
+                             Some(mkCoreCellGet(sp, intTy, cntCellNm, true)), intTy
+                         );
+                         Some(fusFinishLenLoop(fctx, sp, stream, cntCellNm, preLetsRev, loopTm))
+                     },
             },
         }
     } else {
@@ -1610,30 +1534,15 @@ def fusTryFuseListLen(fctx: FusCtx, sp: Span, stream: FusStream): Option TaggedT
         let stream1 = fusPrepareStreamSource(fctx, sp, stream, emptyScopeAliasEnv(), None, None, preLetsRev)?;
         let cntCellNm = fusFreshBinder(fctx, "len_acc");
         let loopTm = fusDriveStreamLoop(
-            fctx, sp, stream1, emptyScopeAliasEnv(), None, false, false,
+            fctx, sp, stream1, false, false,
             (_, _) -> fusMkLenIncBody(fctx, sp, cntCellNm),
-            Some(fusMkCellGet(sp, intTy, cntCellNm)), intTy
+            Some(mkCoreCellGet(sp, intTy, cntCellNm, true)), intTy
         )?;
         Some(fusFinishLenLoop(fctx, sp, stream, cntCellNm, preLetsRev, loopTm))
     }
 }
 
-def fusBuildListLenLoop(fctx: FusCtx, sp: Span, xsTerm: TaggedTerm, elemTy: Type, stream: FusStream): Option TaggedTerm =
-    if (typeBlocksCell(schemeBody(xsTerm.tscm))) None
-    else {
-        let intTy = TyCon("Int");
-        let cntCellNm = fusFreshBinder(fctx, "len_acc");
-        let preLetsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
-        let (_, xsVar) = fusBindToVar(fctx, "xs_src", xsTerm, preLetsRev, sp);
-        let loopTm = fusAssembleListWhile(
-            fctx, sp, schemeBody(xsTerm.tscm), elemTy, xsVar, false,
-            (_, _) -> fusMkLenIncBody(fctx, sp, cntCellNm),
-            Some(fusMkCellGet(sp, intTy, cntCellNm)), intTy
-        );
-        Some(fusFinishLenLoop(fctx, sp, stream, cntCellNm, preLetsRev, loopTm))
-    }
-
-// Synthesize a TRMC-friendly recursive List->List pipeline function (`$fus$pipe$<id>`)
+// Synthesize a TRMC-friendly recursive List->List pipeline function (`$fus$`)
 // for `listMap(stream, g)` / `listFilter(stream, p)` over `FsList`.
 def fusBuildListPipeHelper(
     fctx: FusCtx,
@@ -1656,21 +1565,18 @@ def fusBuildListPipeHelper(
         let pXsNm = fusFreshBinder(fctx, "xs");
         let paramDeclsRev: Cell (List VarDecl) = cell [VarDecl { vname: pXsNm, vscm: ScmMono(inListTy) }];
         let callArgsRev: Cell (List TaggedTerm) = cell [xsVar];
-        let recArgsRev: Cell (List TaggedTerm) = cell [fusMkVar(sp, inListTy, "__REC_TAIL__")];
+        let recArgsRev: Cell (List TaggedTerm) = cell [mkCoreVar(sp, inListTy, "__REC_TAIL__")];
         let fvMapRev: Cell (List (String, String)) = cell Nil;
         let addedCallerFvs: Map String String = mapNew();
 
         let addExtraParam = (callerVar: String, vTy: Type) ->
-            match mapGet(addedCallerFvs, callerVar) {
-                Some(_) -> (),
-                None -> {
-                    let pNm = fusFreshBinder(fctx, callerVar);
-                    mapInsert(addedCallerFvs, callerVar, pNm);
-                    fvMapRev <- Cons((callerVar, pNm), @fvMapRev);
-                    paramDeclsRev <- Cons(VarDecl { vname: pNm, vscm: ScmMono(vTy) }, @paramDeclsRev);
-                    callArgsRev <- Cons(fusMkVar(sp, vTy, callerVar), @callArgsRev);
-                    recArgsRev <- Cons(fusMkVar(sp, vTy, pNm), @recArgsRev)
-                },
+            if (!mapContains(addedCallerFvs, callerVar)) {
+                let pNm = fusFreshBinder(fctx, callerVar);
+                mapInsert(addedCallerFvs, callerVar, pNm);
+                fvMapRev <- Cons((callerVar, pNm), @fvMapRev);
+                paramDeclsRev <- Cons(VarDecl { vname: pNm, vscm: ScmMono(vTy) }, @paramDeclsRev);
+                callArgsRev <- Cons(mkCoreVar(sp, vTy, callerVar), @callArgsRev);
+                recArgsRev <- Cons(mkCoreVar(sp, vTy, pNm), @recArgsRev)
             };
 
         let collectClsFvs = (cls: ClosureSpec, fd: FunDef) ->
@@ -1679,8 +1585,8 @@ def fusBuildListPipeHelper(
             );
 
         forEach(stream.fsStages, st -> match st {
-            FsStageMap { fstCbSpec, fstCbFd, fstInTy: _, fstOutTy: _ } -> collectClsFvs(fstCbSpec, fstCbFd),
-            FsStageFilter { fstCbSpec, fstCbFd, fstElemTy: _ } -> collectClsFvs(fstCbSpec, fstCbFd),
+            FsStageMap { fstCbSpec, fstCbFd, fstOutTy: _ } -> collectClsFvs(fstCbSpec, fstCbFd),
+            FsStageFilter { fstCbSpec, fstCbFd } -> collectClsFvs(fstCbSpec, fstCbFd),
         });
 
         let inlineOuterCb = match cbOpt {
@@ -1698,87 +1604,66 @@ def fusBuildListPipeHelper(
                 let pNm = fusFreshBinder(fctx, "cb");
                 paramDeclsRev <- Cons(VarDecl { vname: pNm, vscm: ScmMono(cbTy) }, @paramDeclsRev);
                 callArgsRev <- Cons(cbVar, @callArgsRev);
-                recArgsRev <- Cons(fusMkVar(sp, cbTy, pNm), @recArgsRev);
+                recArgsRev <- Cons(mkCoreVar(sp, cbTy, pNm), @recArgsRev);
                 pNm
             };
 
         let paramDecls = listRev(@paramDeclsRev);
-        let helperScm = ScmMono(TyArr(TyVoid, TyVoid, listMap(paramDecls, (vd: VarDecl) -> schemeBody(vd.vscm)), outListTy));
         let hNm = fusFreshBinder(fctx, "h");
         let tNm = fusFreshBinder(fctx, "t");
+        let helperDummy = mkCoreFunDef(helperName, sp, paramDecls, Nil, outListTy, mkCoreTerm(sp, outListTy, TmLit(LitUnit)));
+        let helperScm = helperDummy.fnScm;
         let mkRecCall = () -> {
             let rArgs = listMap(listRev(@recArgsRev), (a: TaggedTerm) -> match a.tnode {
-                TmVar("__REC_TAIL__") -> fusMkVar(sp, inListTy, tNm),
+                TmVar("__REC_TAIL__") -> mkCoreVar(sp, inListTy, tNm),
                 _ -> a,
             });
-            fusMkTerm(sp, outListTy, TmApplyDir(VarDecl { vname: helperName, vscm: helperScm }, rArgs))
+            mkCoreTerm(sp, outListTy, TmApplyDir(VarDecl { vname: helperName, vscm: helperScm }, rArgs))
         };
-        let nilTm = fusMkTerm(sp, outListTy, TmMakeData("List", 0, Nil, Nil, [outElemTy]));
+        let evalOuterCb = (finalElem: TaggedTerm, hint: String, retTy: Type) ->
+            if (inlineOuterCb) match cbOpt {
+                Some((gCls, gFd)) -> {
+                    let letsR: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
+                    let (inNm, _) = fusBindToVar(fctx, hint, finalElem, letsR, sp);
+                    wrapCoreLets(listRev(@letsR), fusInlineClosureBody(fctx, gCls, gFd, [inNm], @fvMapRev, sp), sp)
+                },
+                None -> mkCoreTerm(sp, retTy, TmLit(LitUnit)),
+            } else {
+                mkCoreTerm(sp, retTy, TmApplyCls(mkCoreVar(sp, schemeBody(cbArg.tscm), outerCbParamNm), [finalElem]))
+            };
+        let nilTm = mkCoreTerm(sp, outListTy, TmMakeData("List", 0, Nil, Nil, [outElemTy]));
         let consBody = fusBuildStagedBody(
-            fctx, sp, fusMkVar(sp, fslElemTy, hNm), stream.fsStages, @fvMapRev, mkRecCall,
+            fctx, sp, mkCoreVar(sp, fslElemTy, hNm), stream.fsStages, @fvMapRev, mkRecCall,
             (finalElem: TaggedTerm) -> {
                 let tlNm = fusFreshBinder(fctx, "tl");
                 let hdNm = fusFreshBinder(fctx, "hd");
-                let mkCons = (hdVarNm: String) -> fusMkLet(
+                let mkCons = (hdVarNm: String) -> mkCoreLet(
                     sp, tlNm, outListTy, mkRecCall(),
-                    fusMkTerm(sp, outListTy, TmMakeData("List", 1, [fusMkVar(sp, outElemTy, hdVarNm), fusMkVar(sp, outListTy, tlNm)], [outElemTy, outListTy], [outElemTy]))
+                    mkCoreTerm(sp, outListTy, TmMakeData("List", 1, [mkCoreVar(sp, outElemTy, hdVarNm), mkCoreVar(sp, outListTy, tlNm)], [outElemTy, outListTy], [outElemTy]))
                 );
                 if (isOuterMap) {
-                    let mappedExpr =
-                        if (inlineOuterCb) match cbOpt {
-                            Some((gCls, gFd)) -> {
-                                let letsR: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
-                                let (inNm, _) = fusBindToVar(fctx, "m_in", finalElem, letsR, sp);
-                                wrapCoreLets(listRev(@letsR), fusInlineClosureBody(fctx, gCls, gFd, [inNm], @fvMapRev, sp), sp)
-                            },
-                            None -> fusMkTerm(sp, outElemTy, TmLit(LitUnit)),
-                        } else {
-                            fusMkTerm(sp, outElemTy, TmApplyCls(fusMkVar(sp, schemeBody(cbArg.tscm), outerCbParamNm), [finalElem]))
-                        };
-                    fusMkLet(sp, hdNm, outElemTy, mappedExpr, mkCons(hdNm))
+                    mkCoreLet(sp, hdNm, outElemTy, evalOuterCb(finalElem, "m_in", outElemTy), mkCons(hdNm))
                 } else {
-                    let keepExpr =
-                        if (inlineOuterCb) match cbOpt {
-                            Some((gCls, gFd)) -> {
-                                let letsR: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
-                                let (inNm, _) = fusBindToVar(fctx, "f_in", finalElem, letsR, sp);
-                                wrapCoreLets(listRev(@letsR), fusInlineClosureBody(fctx, gCls, gFd, [inNm], @fvMapRev, sp), sp)
-                            },
-                            None -> fusMkTerm(sp, TyCon("Bool"), TmLit(LitBool(false))),
-                        } else {
-                            fusMkTerm(sp, TyCon("Bool"), TmApplyCls(fusMkVar(sp, schemeBody(cbArg.tscm), outerCbParamNm), [finalElem]))
-                        };
-                    let (keptVarNm, _) = match finalElem.tnode {
-                        TmVar(vn) -> (vn, finalElem),
-                        _ -> (hdNm, finalElem),
-                    };
-                    let thenBranch = mkCons(keptVarNm);
-                    let ifTm = TaggedTerm { tspan: sp, tscm: ScmMono(outListTy), tnode: TmIf(keepExpr, thenBranch, mkRecCall()) };
-                    if (keptVarNm == hdNm) fusMkLet(sp, hdNm, outElemTy, finalElem, ifTm)
+                    let keepExpr = evalOuterCb(finalElem, "f_in", TyCon("Bool"));
+                    let keptVarNm = match finalElem.tnode { TmVar(vn) -> vn, _ -> hdNm };
+                    let ifTm = mkCoreTerm(sp, outListTy, TmIf(keepExpr, mkCons(keptVarNm), mkRecCall()));
+                    if (keptVarNm == hdNm) mkCoreLet(sp, hdNm, outElemTy, finalElem, ifTm)
                     else ifTm
                 }
             }
         );
-        let bodyMatch = fusMkTerm(sp, outListTy, TmMatch(
-            fusMkVar(sp, inListTy, pXsNm),
+        let bodyMatch = mkCoreTerm(sp, outListTy, TmMatch(
+            mkCoreVar(sp, inListTy, pXsNm),
             [
                 CoreArm { caPat: PatCtor(fctx.fuAdts.faListNilCtor, Nil), caGuard: None, caBody: nilTm },
                 CoreArm { caPat: PatCtor(fctx.fuAdts.faListConsCtor, [PatVar(hNm, sp), PatVar(tNm, sp)]), caGuard: None, caBody: consBody },
             ]
         ));
-        let helperFd = FunDef {
-            fnName: helperName,
-            fnSpan: sp,
-            fnScm: helperScm,
-            fnParams: paramDecls,
-            fnFvs: Nil,
-            fnBody: bodyMatch,
-        };
-        fusRegisterFn(fctx, helperFd);
+        fusRegisterFn(fctx, withFunBody(helperDummy, bodyMatch));
         fusCountStreamStats(fctx, stream);
         if (isOuterMap) fctx.fuStats.fsListMap <- @fctx.fuStats.fsListMap + 1
         else fctx.fuStats.fsListFilter <- @fctx.fuStats.fsListFilter + 1;
-        let callTm = fusMkTerm(sp, outListTy, TmApplyDir(VarDecl { vname: helperName, vscm: helperScm }, listRev(@callArgsRev)));
+        let callTm = mkCoreTerm(sp, outListTy, TmApplyDir(VarDecl { vname: helperName, vscm: helperScm }, listRev(@callArgsRev)));
         Some(wrapCoreLets(listRev(@preLetsRev), callTm, sp))
     },
     _ -> None,
@@ -1798,52 +1683,19 @@ def fusTryFuseVecMapFilter(
     else match fusResolveClosureArg(fctx, cbArg, fenv) {
         Some((gCls, gFd)) if (fusIsClosurePureTotal(fctx, gCls, gFd) && fusNodesWithin(gFd.fnBody, 96)) -> {
             let preLetsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
-            match fusPrepareStreamSource(fctx, sp, stream, fenv, None, None, preLetsRev) {
-                None -> None,
-                Some(stream1) -> {
-                    let accCellNm = fusFreshBinder(fctx, "vl_acc");
-                    let nilTm = fusMkTerm(sp, outListTy, TmMakeData("List", 0, Nil, Nil, [outElemTy]));
-                    let resOpt = fusDriveStreamLoop(
-                        fctx, sp, stream1, fenv, None, true, false,
-                        (finalElem, _) -> {
-                            let tailNm = fusFreshBinder(fctx, "vl_tl");
-                            let tailVar = fusMkVar(sp, outListTy, tailNm);
-                            let mkSetCons = (hdVar: TaggedTerm) -> fusMkLet(
-                                sp, tailNm, outListTy, fusMkCellGet(sp, outListTy, accCellNm),
-                                fusMkCellSet(sp, outListTy, accCellNm, fusMkTerm(sp, outListTy, TmMakeData("List", 1, [hdVar, tailVar], [outElemTy, outListTy], [outElemTy])))
-                            );
-                            let inLetsR: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
-                            let (inNm, inVar) = fusBindToVar(fctx, "vl_in", finalElem, inLetsR, sp);
-                            let cbBody = fusInlineClosureBody(fctx, gCls, gFd, [inNm], Nil, sp);
-                            let bodyTm =
-                                if (isMap) {
-                                    let hdNm = fusFreshBinder(fctx, "vl_hd");
-                                    fusMkLet(sp, hdNm, outElemTy, cbBody, mkSetCons(fusMkVar(sp, outElemTy, hdNm)))
-                                } else {
-                                    let condNm = fusFreshBinder(fctx, "vl_ok");
-                                    let ifTm = fusMkTerm(sp, TyVoid, TmIf(
-                                        fusMkVar(sp, TyCon("Bool"), condNm),
-                                        mkSetCons(inVar),
-                                        fusMkTerm(sp, TyVoid, TmLit(LitUnit))
-                                    ));
-                                    fusMkLet(sp, condNm, TyCon("Bool"), cbBody, ifTm)
-                                };
-                            wrapCoreLets(listRev(@inLetsR), bodyTm, sp)
-                        },
-                        Some(fusMkCellGet(sp, outListTy, accCellNm)), outListTy
-                    );
-                    match resOpt {
-                        Some(loopTm) -> {
-                            fusCountStreamStats(fctx, stream);
-                            if (isMap) fctx.fuStats.fsListMap <- @fctx.fuStats.fsListMap + 1
-                            else fctx.fuStats.fsListFilter <- @fctx.fuStats.fsListFilter + 1;
-                            let withAcc = fusMkLet(sp, accCellNm, TyComp(TyCon("Cell"), outListTy), fusMkCellNew(sp, outListTy, nilTm), loopTm);
-                            Some(wrapCoreLets(listRev(@preLetsRev), withAcc, sp))
-                        },
-                        None -> None,
-                    }
-                },
-            }
+            let stream1 = fusPrepareStreamSource(fctx, sp, stream, fenv, None, None, preLetsRev)?;
+            let nilTm = mkCoreTerm(sp, outListTy, TmMakeData("List", 0, Nil, Nil, [outElemTy]));
+            let loopTm = fusEmitAccumConsLoop(
+                fctx.fuIdCnt, "fus", sp, isMap, outElemTy, outListTy, nilTm,
+                "List", 1, [outElemTy, outListTy], [outElemTy],
+                (args, retTy) -> fusBuildCallbackLeaf(fctx, sp, cbArg, Some((gCls, gFd)), args, retTy),
+                accNm -> mkCoreCellGet(sp, outListTy, accNm, true),
+                (early, step, after, rty) -> fusDriveStreamLoop(fctx, sp, stream1, true, early, step, after, rty)
+            )?;
+            fusCountStreamStats(fctx, stream);
+            if (isMap) fctx.fuStats.fsListMap <- @fctx.fuStats.fsListMap + 1
+            else fctx.fuStats.fsListFilter <- @fctx.fuStats.fsListFilter + 1;
+            Some(wrapCoreLets(listRev(@preLetsRev), loopTm, sp))
         },
         _ -> None,
     }
@@ -1853,16 +1705,9 @@ def fusTryFuseVecMapFilter(
 // Top-Level Call & `let` Fusion Dispatch
 // ============================================================================
 
-// append(reverse(xs), ys) = revLoop(xs, ys). Follow the actual monomorphic
-// wrapper edge, never reconstruct a symbol or duplicate the list traversal.
-// Only the immutable spine walk moves past ys. Both argument expressions
-// still run exactly once, xs first, even when they share mutable captures.
 def fusRevWorker(wrapper: FunDef): Option VarDecl = match (wrapper.fnParams, wrapper.fnBody.tnode) {
     (Cons(p, Nil), TmApplyDir(loop, Cons(arg, Cons(seed, Nil)))) if (isVarTermNamed(arg, p.vname)) ->
-        match seed.tnode {
-            TmMakeData("List", 0, Nil, _, _) -> Some(loop),
-            _ -> None,
-        },
+        match seed.tnode { TmMakeData("List", 0, Nil, _, _) -> Some(loop), _ -> None },
     _ -> None,
 }
 
@@ -1885,9 +1730,36 @@ def fusTryRevAppend(
                 && inlineParamsMatchArgs(worker.fnParams, args)
                 && typesEqual(schemeBody(worker.fnBody.tscm), resTy)) {
                 fctx.fuStats.fsListRev <- @fctx.fuStats.fsListRev + 1;
-                Some(fusMkTerm(sp, resTy, TmApplyDir(loop, args)))
+                Some(mkCoreTerm(sp, resTy, TmApplyDir(loop, args)))
             } else None
         }
+    },
+    _ -> None,
+}
+
+def fusTryFuseListAnyAllCall(
+    fctx: FusCtx, sp: Span, resTy: Type, vd: VarDecl, xsTm: TaggedTerm, cbTm: TaggedTerm, isAny: Bool, fenv: FusEnv
+): Option TaggedTerm = match fusExtractStream(fctx, xsTm, fenv) {
+    Some(stream) -> fusTryFuseAnyAll(fctx, sp, stream, cbTm, isAny, fenv),
+    None -> match xsTm.tnode {
+        TmApplyDir(ivd, Cons(innerXs, Nil)) -> match (fusClassifyStdlibOp(fctx, ivd.vname), fusResolveClosureArg(fctx, cbTm, fenv)) {
+            (Some(FusListRev), Some((cls, fd))) if (fusIsClosurePureTotal(fctx, cls, fd)) -> {
+                fctx.fuStats.fsListRev <- @fctx.fuStats.fsListRev + 1;
+                fctx.fuStats.fsAnyAll <- @fctx.fuStats.fsAnyAll + 1;
+                Some(mkCoreTerm(sp, resTy, TmApplyDir(vd, [innerXs, cbTm])))
+            },
+            _ -> None,
+        },
+        _ -> None,
+    },
+}
+
+def fusTryFuseListMapFilterCall(
+    fctx: FusCtx, callerName: String, sp: Span, resTy: Type, xsTm: TaggedTerm, cbTm: TaggedTerm, isMap: Bool, fenv: FusEnv
+): Option TaggedTerm = match (fusExtractStream(fctx, xsTm, fenv), listElemTypeOpt(resTy)) {
+    (Some(stream), Some(outElemTy)) -> match stream.fsSource {
+        FsList { fslTerm: _ } -> fusBuildListPipeHelper(fctx, callerName, sp, stream, isMap, cbTm, outElemTy, fenv),
+        _ -> fusTryFuseVecMapFilter(fctx, sp, stream, isMap, cbTm, outElemTy, fenv),
     },
     _ -> None,
 }
@@ -1910,18 +1782,16 @@ def fusTryFuseCall(
                 Some(stream) -> fusTryFuseForEach(fctx, sp, stream, cbTm, false, fenv),
                 None -> match xsTm.tnode {
                     TmApplyDir(ivd, Cons(innerXs, Nil)) -> match fusClassifyStdlibOp(fctx, ivd.vname) {
-                        Some(FusListRev) -> match fusExtractStream(fctx, innerXs, fenv) {
-                            Some(stream) -> match stream.fsSource {
+                        Some(FusListRev) -> {
+                            let stream = fusExtractStream(fctx, innerXs, fenv)?;
+                            match stream.fsSource {
                                 FsList { fslTerm: _ } -> None,
-                                _ -> match fusTryFuseForEach(fctx, sp, stream, cbTm, true, fenv) {
-                                    Some(res) -> {
-                                        fctx.fuStats.fsListRev <- @fctx.fuStats.fsListRev + 1;
-                                        Some(res)
-                                    },
-                                    None -> None,
+                                _ -> {
+                                    let res = fusTryFuseForEach(fctx, sp, stream, cbTm, true, fenv)?;
+                                    fctx.fuStats.fsListRev <- @fctx.fuStats.fsListRev + 1;
+                                    Some(res)
                                 },
-                            },
-                            None -> None,
+                            }
                         },
                         _ -> None,
                     },
@@ -1929,45 +1799,13 @@ def fusTryFuseCall(
                 },
             },
         (Some(FusListFold), Cons(xsTm, Cons(initTm, Cons(cbTm, Nil)))) ->
-            match fusExtractStream(fctx, xsTm, fenv) {
-                Some(stream) -> fusTryFuseFold(fctx, sp, stream, initTm, cbTm, resTy, fenv),
-                None -> None,
-            },
+            fusTryFuseFold(fctx, sp, fusExtractStream(fctx, xsTm, fenv)?, initTm, cbTm, resTy, fenv),
         (Some(FusListAny), Cons(xsTm, Cons(cbTm, Nil))) ->
-            match fusExtractStream(fctx, xsTm, fenv) {
-                Some(stream) -> fusTryFuseAnyAll(fctx, sp, stream, cbTm, true, fenv),
-                None -> match xsTm.tnode {
-                    TmApplyDir(ivd, Cons(innerXs, Nil)) -> match (fusClassifyStdlibOp(fctx, ivd.vname), fusResolveClosureArg(fctx, cbTm, fenv)) {
-                        (Some(FusListRev), Some((cls, fd))) if (fusIsClosurePureTotal(fctx, cls, fd)) -> {
-                            fctx.fuStats.fsListRev <- @fctx.fuStats.fsListRev + 1;
-                            fctx.fuStats.fsAnyAll <- @fctx.fuStats.fsAnyAll + 1;
-                            Some(fusMkTerm(sp, resTy, TmApplyDir(vd, [innerXs, cbTm])))
-                        },
-                        _ -> None,
-                    },
-                    _ -> None,
-                },
-            },
+            fusTryFuseListAnyAllCall(fctx, sp, resTy, vd, xsTm, cbTm, true, fenv),
         (Some(FusListAll), Cons(xsTm, Cons(cbTm, Nil))) ->
-            match fusExtractStream(fctx, xsTm, fenv) {
-                Some(stream) -> fusTryFuseAnyAll(fctx, sp, stream, cbTm, false, fenv),
-                None -> match xsTm.tnode {
-                    TmApplyDir(ivd, Cons(innerXs, Nil)) -> match (fusClassifyStdlibOp(fctx, ivd.vname), fusResolveClosureArg(fctx, cbTm, fenv)) {
-                        (Some(FusListRev), Some((cls, fd))) if (fusIsClosurePureTotal(fctx, cls, fd)) -> {
-                            fctx.fuStats.fsListRev <- @fctx.fuStats.fsListRev + 1;
-                            fctx.fuStats.fsAnyAll <- @fctx.fuStats.fsAnyAll + 1;
-                            Some(fusMkTerm(sp, resTy, TmApplyDir(vd, [innerXs, cbTm])))
-                        },
-                        _ -> None,
-                    },
-                    _ -> None,
-                },
-            },
+            fusTryFuseListAnyAllCall(fctx, sp, resTy, vd, xsTm, cbTm, false, fenv),
         (Some(FusListFindMap), Cons(xsTm, Cons(cbTm, Nil))) ->
-            match fusExtractStream(fctx, xsTm, fenv) {
-                Some(stream) -> fusTryFuseFindMap(fctx, sp, stream, cbTm, resTy, fenv),
-                None -> None,
-            },
+            fusTryFuseFindMap(fctx, sp, fusExtractStream(fctx, xsTm, fenv)?, cbTm, resTy, fenv),
         (Some(FusListLen), Cons(xsTm, Nil)) ->
             match fusExtractStream(fctx, xsTm, fenv) {
                 Some(stream) -> fusTryFuseListLen(fctx, sp, stream),
@@ -1976,7 +1814,7 @@ def fusTryFuseCall(
                         Some(FusListRev) -> {
                             fctx.fuStats.fsListRev <- @fctx.fuStats.fsListRev + 1;
                             fctx.fuStats.fsListLen <- @fctx.fuStats.fsListLen + 1;
-                            Some(fusMkTerm(sp, resTy, TmApplyDir(vd, [innerXs])))
+                            Some(mkCoreTerm(sp, resTy, TmApplyDir(vd, [innerXs])))
                         },
                         _ -> None,
                     },
@@ -1985,98 +1823,40 @@ def fusTryFuseCall(
             },
         (Some(FusListRev), Cons(xsTm, Nil)) -> match xsTm.tnode {
             TmApplyDir(ivd, Cons(innerXs, Nil)) -> match fusClassifyStdlibOp(fctx, ivd.vname) {
-                Some(FusListRev) -> {
-                    fctx.fuStats.fsListRev <- @fctx.fuStats.fsListRev + 1;
-                    Some(innerXs)
-                },
+                Some(FusListRev) -> { fctx.fuStats.fsListRev <- @fctx.fuStats.fsListRev + 1; Some(innerXs) },
                 _ -> None,
             },
             _ -> None,
         },
         (Some(FusListMap), Cons(xsTm, Cons(cbTm, Nil))) ->
-            match (fusExtractStream(fctx, xsTm, fenv), listElemTypeOpt(resTy)) {
-                (Some(stream), Some(outElemTy)) ->
-                    match stream.fsSource {
-                        FsList { fslTerm: _ } -> fusBuildListPipeHelper(fctx, callerName, sp, stream, true, cbTm, outElemTy, fenv),
-                        _ -> fusTryFuseVecMapFilter(fctx, sp, stream, true, cbTm, outElemTy, fenv),
-                    },
-                _ -> None,
-            },
+            fusTryFuseListMapFilterCall(fctx, callerName, sp, resTy, xsTm, cbTm, true, fenv),
         (Some(FusListFilter), Cons(xsTm, Cons(cbTm, Nil))) ->
-            match (fusExtractStream(fctx, xsTm, fenv), listElemTypeOpt(resTy)) {
-                (Some(stream), Some(outElemTy)) ->
-                    match stream.fsSource {
-                        FsList { fslTerm: _ } -> fusBuildListPipeHelper(fctx, callerName, sp, stream, false, cbTm, outElemTy, fenv),
-                        _ -> fusTryFuseVecMapFilter(fctx, sp, stream, false, cbTm, outElemTy, fenv),
-                    },
-                _ -> None,
-            },
-        // Also eliminate `mapKeys`/`mapValues`/`mapEntries` allocation on direct `Vec` consumers!
+            fusTryFuseListMapFilterCall(fctx, callerName, sp, resTy, xsTm, cbTm, false, fenv),
         (Some(FusVecForEach), Cons(vTm, Cons(cbTm, Nil))) ->
-            match fusExtractMapVecStream(fctx, vTm) {
-                Some(stream) -> fusTryFuseForEach(fctx, sp, stream, cbTm, false, fenv),
-                None -> None,
-            },
+            fusTryFuseForEach(fctx, sp, fusExtractMapVecStream(fctx, vTm, None)?, cbTm, false, fenv),
         (Some(FusVecFold), Cons(vTm, Cons(initTm, Cons(cbTm, Nil)))) ->
-            match fusExtractMapVecStream(fctx, vTm) {
-                Some(stream) -> fusTryFuseFold(fctx, sp, stream, initTm, cbTm, resTy, fenv),
-                None -> None,
-            },
+            fusTryFuseFold(fctx, sp, fusExtractMapVecStream(fctx, vTm, None)?, initTm, cbTm, resTy, fenv),
         (Some(FusVecAny), Cons(vTm, Cons(cbTm, Nil))) ->
-            match fusExtractMapVecStream(fctx, vTm) {
-                Some(stream) -> fusTryFuseAnyAll(fctx, sp, stream, cbTm, true, fenv),
-                None -> None,
-            },
+            fusTryFuseAnyAll(fctx, sp, fusExtractMapVecStream(fctx, vTm, None)?, cbTm, true, fenv),
         (Some(FusVecAll), Cons(vTm, Cons(cbTm, Nil))) ->
-            match fusExtractMapVecStream(fctx, vTm) {
-                Some(stream) -> fusTryFuseAnyAll(fctx, sp, stream, cbTm, false, fenv),
-                None -> None,
-            },
+            fusTryFuseAnyAll(fctx, sp, fusExtractMapVecStream(fctx, vTm, None)?, cbTm, false, fenv),
         (Some(FusVecFindMap), Cons(vTm, Cons(cbTm, Nil))) ->
-            match fusExtractMapVecStream(fctx, vTm) {
-                Some(stream) -> fusTryFuseFindMap(fctx, sp, stream, cbTm, resTy, fenv),
-                None -> None,
-            },
-        (Some(FusVecLen), Cons(vTm, Nil)) ->
-            match fusExtractMapVecStream(fctx, vTm) {
-                Some(stream) -> match stream.fsSource {
-                    FsMapKeys { fsmTerm } -> fusMapLenStat(fctx, sp, fsmTerm),
-                    FsMapValues { fsmTerm } -> fusMapLenStat(fctx, sp, fsmTerm),
-                    FsMapEntries { fsmTerm } -> fusMapLenStat(fctx, sp, fsmTerm),
-                    _ -> None,
-                },
-                None -> None,
-            },
-        _ -> None,
-    }
-
-def fusMapLenStat(fctx: FusCtx, sp: Span, mapTm: TaggedTerm): Option TaggedTerm =
-    match fusMapSourceLenTerm(fctx, sp, mapTm) {
-        Some(lenTm) -> {
-            fctx.fuStats.fsMapIter <- @fctx.fuStats.fsMapIter + 1;
-            Some(lenTm)
+            fusTryFuseFindMap(fctx, sp, fusExtractMapVecStream(fctx, vTm, None)?, cbTm, resTy, fenv),
+        (Some(FusVecLen), Cons(vTm, Nil)) -> {
+            let stream = fusExtractMapVecStream(fctx, vTm, None)?;
+            match stream.fsSource {
+                FsMap { fsmTerm, fsmKind: _, fsmKeyTy: _, fsmValTy: _, fsmVecTerm: _ } -> fusMapLenStat(fctx, sp, fsmTerm),
+                _ -> None,
+            }
         },
-        None -> None,
+        _ -> None,
     }
 
-def fusExtractMapVecStream(fctx: FusCtx, vTm: TaggedTerm): Option FusStream = match vTm.tnode {
-    TmApplyDir(mvd, Cons(mTm, Nil)) -> match (fusClassifyStdlibOp(fctx, mvd.vname), fusMapKeyValTys(schemeBody(mTm.tscm))) {
-        (Some(FusMapKeys), Some((kTy, vTy))) ->
-            Some(FusStream { fsSource: FsMapKeys { fsmTerm: mTm, fsmKeyTy: kTy, fsmValTy: vTy, fsmFromVecToList: false, fsmVecTerm: None }, fsStages: Nil, fsOutElemTy: kTy }),
-        (Some(FusMapValues), Some((kTy, vTy))) ->
-            Some(FusStream { fsSource: FsMapValues { fsmTerm: mTm, fsmKeyTy: kTy, fsmValTy: vTy, fsmFromVecToList: false, fsmVecTerm: None }, fsStages: Nil, fsOutElemTy: vTy }),
-        (Some(FusMapEntries), Some((kTy, vTy))) ->
-            Some(FusStream { fsSource: FsMapEntries { fsmTerm: mTm, fsmKeyTy: kTy, fsmValTy: vTy, fsmFromVecToList: false, fsmVecTerm: None }, fsStages: Nil, fsOutElemTy: TyTuple([kTy, vTy]) }),
-        _ -> None,
-    },
-    _ -> None,
-}
-
-def fusIsPureStmt(fctx: FusCtx, tm: TaggedTerm, fenv: FusEnv): Bool = match tm.tnode {
+def fusIsPureStmt(fctx: FusCtx, tm: TaggedTerm): Bool = match tm.tnode {
     TmLit(_) -> true,
     TmVar(_) -> true,
     TmGlobalVar(_) -> true,
-    _ -> fusIsTermPureTotal(fctx, tm, mapNew(), 0) && { let _ = fenv; true },
+    _ -> isTermTotalPure(fusPurityPolicy(fctx), tm, Some(fctx.fuPureMemo), mapNew(), 0, None),
 }
 
 // Sink a single-use ANF producer `let tmp = prod in body` into a consumer `C(tmp, ...)`
@@ -2098,63 +1878,51 @@ def fusTrySinkSingleUseInBody(
             },
         _ -> None,
     },
-    TmMakeCls(cvd, cls, rest) if (cvd.vname != targetVar && !listContainsStr(cls.clsFvs, targetVar) && fusCountVarUses(prodExpr, cvd.vname) == 0) ->
-        match fusTrySinkSingleUseInBody(fctx, targetVar, prodExpr, prodIsPureImmut, rest, bindScopeCls(fenv, cvd, cls)) {
-            Some(rewrittenRest) -> Some(TaggedTerm { tspan: body.tspan, tscm: body.tscm, tnode: TmMakeCls(cvd, cls, rewrittenRest) }),
-            None -> None,
-        },
+    TmMakeCls(cvd, cls, rest) if (cvd.vname != targetVar && !listContainsStr(cls.clsFvs, targetVar) && fusCountVarUses(prodExpr, cvd.vname) == 0) -> {
+        let rewrittenRest = fusTrySinkSingleUseInBody(fctx, targetVar, prodExpr, prodIsPureImmut, rest, bindScopeCls(fenv, cvd, cls))?;
+        Some(TaggedTerm { tspan: body.tspan, tscm: body.tscm, tnode: TmMakeCls(cvd, cls, rewrittenRest) })
+    },
     TmLet(lvd, lrhs, lrest) if (lvd.vname != targetVar) ->
         if (fusCountVarUses(lrest, targetVar) == 0) {
-            match fusTrySinkSingleUseInBody(fctx, targetVar, prodExpr, prodIsPureImmut, lrhs, fenv) {
-                Some(rewrittenRhs) -> Some(TaggedTerm { tspan: body.tspan, tscm: body.tscm, tnode: TmLet(lvd, rewrittenRhs, lrest) }),
-                None -> None,
-            }
+            let rewrittenRhs = fusTrySinkSingleUseInBody(fctx, targetVar, prodExpr, prodIsPureImmut, lrhs, fenv)?;
+            Some(TaggedTerm { tspan: body.tspan, tscm: body.tscm, tnode: TmLet(lvd, rewrittenRhs, lrest) })
         } else if (
             fusCountVarUses(lrhs, targetVar) == 0
             && fusCountVarUses(prodExpr, lvd.vname) == 0
-            && (prodIsPureImmut || fusIsPureStmt(fctx, lrhs, fenv))
+            && (prodIsPureImmut || fusIsPureStmt(fctx, lrhs))
         ) {
-            match fusTrySinkSingleUseInBody(fctx, targetVar, prodExpr, prodIsPureImmut, lrest, bindScopeLet(fenv, lvd, lrhs)) {
-                Some(rewrittenRest) -> Some(TaggedTerm { tspan: body.tspan, tscm: body.tscm, tnode: TmLet(lvd, lrhs, rewrittenRest) }),
-                None -> None,
-            }
+            let rewrittenRest = fusTrySinkSingleUseInBody(fctx, targetVar, prodExpr, prodIsPureImmut, lrest, bindScopeLet(fenv, lvd, lrhs))?;
+            Some(TaggedTerm { tspan: body.tspan, tscm: body.tscm, tnode: TmLet(lvd, lrhs, rewrittenRest) })
         } else None,
     TmBlock(Cons(firstStmt, restStmts)) ->
         if (all(restStmts, s -> fusCountVarUses(s, targetVar) == 0)) {
-            match fusTrySinkSingleUseInBody(fctx, targetVar, prodExpr, prodIsPureImmut, firstStmt, fenv) {
-                Some(rewrittenFirst) -> Some(TaggedTerm { tspan: body.tspan, tscm: body.tscm, tnode: TmBlock(Cons(rewrittenFirst, restStmts)) }),
-                None -> None,
-            }
-        } else if (fusCountVarUses(firstStmt, targetVar) == 0 && (prodIsPureImmut || fusIsPureStmt(fctx, firstStmt, fenv))) {
-            match fusTrySinkSingleUseInBody(fctx, targetVar, prodExpr, prodIsPureImmut, TaggedTerm { tspan: body.tspan, tscm: body.tscm, tnode: TmBlock(restStmts) }, fenv) {
-                Some(rewrittenRestBlk) -> match rewrittenRestBlk.tnode {
-                    TmBlock(rs2) -> Some(TaggedTerm { tspan: body.tspan, tscm: body.tscm, tnode: TmBlock(Cons(firstStmt, rs2)) }),
-                    _ -> None,
-                },
-                None -> None,
+            let rewrittenFirst = fusTrySinkSingleUseInBody(fctx, targetVar, prodExpr, prodIsPureImmut, firstStmt, fenv)?;
+            Some(TaggedTerm { tspan: body.tspan, tscm: body.tscm, tnode: TmBlock(Cons(rewrittenFirst, restStmts)) })
+        } else if (fusCountVarUses(firstStmt, targetVar) == 0 && (prodIsPureImmut || fusIsPureStmt(fctx, firstStmt))) {
+            let rewrittenRestBlk = fusTrySinkSingleUseInBody(fctx, targetVar, prodExpr, prodIsPureImmut, TaggedTerm { tspan: body.tspan, tscm: body.tscm, tnode: TmBlock(restStmts) }, fenv)?;
+            match rewrittenRestBlk.tnode {
+                TmBlock(rs2) -> Some(TaggedTerm { tspan: body.tspan, tscm: body.tscm, tnode: TmBlock(Cons(firstStmt, rs2)) }),
+                _ -> None,
             }
         } else None,
     _ -> None,
 }
 
-// Only distinguish Nil, a singleton and two-or-more. No test inspects more
-// than two tags, even for an arbitrarily large source literal. The Bool is
-// the comparison result when the pattern matches.
-def fusLenBelow(meta: FusAdtMeta, bound: Int, below: Bool): Option (Pattern, Bool) =
-    match bound {
-        1 -> Some((PatCtor(meta.faListNilCtor, Nil), below)),
-        2 -> {
-            let cons = meta.faListConsCtor;
-            Some((PatCtor(cons, [PatWild, PatCtor(cons, [PatWild, PatWild])]), !below))
-        },
-        _ -> None,
-    }
+def fusLenBelow(meta: FusAdtMeta, bound: Int, below: Bool): Option (Pattern, Bool) = match bound {
+    1 -> Some((PatCtor(meta.faListNilCtor, Nil), below)),
+    2 -> Some((PatCtor(meta.faListConsCtor, [PatWild, PatCtor(meta.faListConsCtor, [PatWild, PatWild])]), !below)),
+    _ -> None,
+}
 
 def fusLenPattern(meta: FusAdtMeta, op: BinOp, n: Int, flipped: Bool): Option (Pattern, Bool) =
     if (n < 0 || n > 2) None
     else match op {
-        OpEq -> fusLenExact(meta, n, true),
-        OpNe -> fusLenExact(meta, n, false),
+        OpEq -> if (n == 0) fusLenBelow(meta, 1, true)
+                else if (n == 1) Some((PatCtor(meta.faListConsCtor, [PatWild, PatCtor(meta.faListNilCtor, Nil)]), true))
+                else None,
+        OpNe -> if (n == 0) fusLenBelow(meta, 1, false)
+                else if (n == 1) Some((PatCtor(meta.faListConsCtor, [PatWild, PatCtor(meta.faListNilCtor, Nil)]), false))
+                else None,
         OpLt -> if (flipped) fusLenBelow(meta, n + 1, false) else fusLenBelow(meta, n, true),
         OpGe -> if (flipped) fusLenBelow(meta, n + 1, true) else fusLenBelow(meta, n, false),
         OpGt -> if (flipped) fusLenBelow(meta, n, true) else fusLenBelow(meta, n + 1, false),
@@ -2162,24 +1930,15 @@ def fusLenPattern(meta: FusAdtMeta, op: BinOp, n: Int, flipped: Bool): Option (P
         _ -> None,
     }
 
-def fusLenExact(meta: FusAdtMeta, n: Int, equal: Bool): Option (Pattern, Bool) = match n {
-    0 -> fusLenBelow(meta, 1, equal),
-    1 -> Some((PatCtor(meta.faListConsCtor, [PatWild, PatCtor(meta.faListNilCtor, Nil)]), equal)),
-    _ -> None,
-}
-
-// Keep the entire producer as the scrutinee. A short length test must not
-// short-circuit a map/filter callback or duplicate a read of a mutable cell.
 def fusTryLenCmp(fctx: FusCtx, sp: Span, op: BinOp, call: TaggedTerm, n: Int, flipped: Bool): Option TaggedTerm =
     match call.tnode {
         TmApplyDir(vd, Cons(xs, Nil)) -> match fusClassifyStdlibOp(fctx, vd.vname) {
             Some(FusListLen) if (!mapContains(fctx.fuSkipFns, vd.vname)) -> {
                 let (pat, result) = fusLenPattern(fctx.fuAdts, op, n, flipped)?;
-                let ty = TyCon("Bool");
                 fctx.fuStats.fsLenCmp <- @fctx.fuStats.fsLenCmp + 1;
-                Some(fusMkTerm(sp, ty, TmMatch(xs, [
-                    CoreArm { caPat: pat, caGuard: None, caBody: fusMkTerm(sp, ty, TmLit(LitBool(result))) },
-                    CoreArm { caPat: PatWild, caGuard: None, caBody: fusMkTerm(sp, ty, TmLit(LitBool(!result))) },
+                Some(mkCoreTerm(sp, TyCon("Bool"), TmMatch(xs, [
+                    CoreArm { caPat: pat, caGuard: None, caBody: mkCoreBoolLit(sp, result) },
+                    CoreArm { caPat: PatWild, caGuard: None, caBody: mkCoreBoolLit(sp, !result) },
                 ])))
             },
             _ -> None,
@@ -2214,19 +1973,14 @@ def fusOptTerm(fctx: FusCtx, callerName: String, tm: TaggedTerm, fenv: FusEnv): 
         TmLit(_) -> tm,
         TmVar(_) -> tm,
         TmGlobalVar(_) -> tm,
-        TmMakeCls(vd, cls, body0) -> {
-            let envNext = bindScopeCls(fenv, vd, cls);
-            let body1 = fusOptTerm(fctx, callerName, body0, envNext);
-            TaggedTerm { tspan: sp, tscm: sc, tnode: TmMakeCls(vd, cls, body1) }
-        },
+        TmMakeCls(vd, cls, body0) ->
+            TaggedTerm { tspan: sp, tscm: sc, tnode: TmMakeCls(vd, cls, fusOptTerm(fctx, callerName, body0, bindScopeCls(fenv, vd, cls))) },
         TmLet(vd, rhs0, body0) ->
-            // Try sinking single-use raw producer `rhs0` before bottom-up collapsing `rhs0` into `$fus$`
             match fusTrySinkLet(fctx, callerName, vd, rhs0, body0, fenv) {
                 Some(res) -> res,
                 None -> {
                     let rhs1 = fusOptTerm(fctx, callerName, rhs0, fenv);
-                    let envNext = bindScopeLet(fenv, vd, rhs1);
-                    let body1 = fusOptTerm(fctx, callerName, body0, envNext);
+                    let body1 = fusOptTerm(fctx, callerName, body0, bindScopeLet(fenv, vd, rhs1));
                     match fusTrySinkLet(fctx, callerName, vd, rhs1, body1, fenv) {
                         Some(res) -> res,
                         None -> TaggedTerm { tspan: sp, tscm: sc, tnode: TmLet(vd, rhs1, body1) },
@@ -2236,7 +1990,7 @@ def fusOptTerm(fctx: FusCtx, callerName: String, tm: TaggedTerm, fenv: FusEnv): 
         TmMatch(scrut0, arms0) -> {
             let scrut1 = fusOptTerm(fctx, callerName, scrut0, fenv);
             let arms1 = listMap(arms0, (a: CoreArm) -> {
-                let armEnv = fusEvictPatVars(a.caPat, fenv);
+                let armEnv = evictScopePatVars(a.caPat, fenv, true);
                 CoreArm {
                     caPat: a.caPat,
                     caGuard: match a.caGuard { Some(g) -> Some(fusOptTerm(fctx, callerName, g, armEnv)), None -> None },
@@ -2246,7 +2000,6 @@ def fusOptTerm(fctx: FusCtx, callerName: String, tm: TaggedTerm, fenv: FusEnv): 
             TaggedTerm { tspan: sp, tscm: sc, tnode: TmMatch(scrut1, arms1) }
         },
         TmBin(op, l, r) -> {
-            // Let existing producer/length fusion run first.
             let left = fusOptTerm(fctx, callerName, l, fenv);
             let right = fusOptTerm(fctx, callerName, r, fenv);
             let cmp = match right.tnode {
@@ -2303,7 +2056,6 @@ pub def fuseCoreStreams(
         fuMapFns: fusIndexMapFns(fns, origins, fnNames, skipFns),
         fuExterns: externs,
         fuReservedSyms: coreBuildReservedSyms(fns, fnNames, externs, cExports),
-        fuAdtReg: adtReg,
         fuAdts: fusBuildAdtMeta(adtReg),
         fuSkipFns: skipFns,
         fuIdCnt: nextBinderId,
@@ -2313,31 +2065,22 @@ pub def fuseCoreStreams(
         fuVecMutFreeMemo: mapNew(),
         fuMapMutFreeMemo: mapNew(),
         fuStats: FusStats {
-            fsVecToList: cell 0,
-            fsMapIter: cell 0,
-            fsListMap: cell 0,
-            fsListFilter: cell 0,
-            fsListLen: cell 0,
-            fsLenCmp: cell 0,
-            fsListFold: cell 0,
-            fsAnyAll: cell 0,
-            fsFindMap: cell 0,
-            fsListRev: cell 0,
-            fsAnfLet: cell 0,
+            fsVecToList: cell 0, fsMapIter: cell 0, fsListMap: cell 0, fsListFilter: cell 0,
+            fsListLen: cell 0, fsLenCmp: cell 0, fsListFold: cell 0, fsAnyAll: cell 0,
+            fsFindMap: cell 0, fsListRev: cell 0, fsAnfLet: cell 0,
         },
     };
     let emptyEnv = emptyScopeAliasEnv();
     forEach(fnNames, fnm ->
         if (!mapContains(skipFns, fnm) && !strContains(fnm, "$fus$")) {
-            forEach(mapGet(fns, fnm), (fd: FunDef) -> {
-                let fusedBody = fusOptTerm(fctx, fnm, fd.fnBody, emptyEnv);
-                mapInsert(fns, fnm, withFunBody(fd, fusedBody))
-            })
+            forEach(mapGet(fns, fnm), (fd: FunDef) ->
+                mapInsert(fns, fnm, withFunBody(fd, fusOptTerm(fctx, fnm, fd.fnBody, emptyEnv)))
+            )
         }
     );
-    let outGlobals = listMap(globals, (gv: GlobalValDef) -> {
-        let fusedInit = fusOptTerm(fctx, "$global$" + gv.gvName, gv.gvInit, emptyEnv);
-        GlobalValDef { gvName: gv.gvName, gvSpan: gv.gvSpan, gvTy: gv.gvTy, gvInit: fusedInit }
+    let outGlobals = listMap(globals, (gv: GlobalValDef) -> GlobalValDef {
+        gvName: gv.gvName, gvSpan: gv.gvSpan, gvTy: gv.gvTy,
+        gvInit: fusOptTerm(fctx, "$global$" + gv.gvName, gv.gvInit, emptyEnv),
     });
     match getEnv("SIDRA_FUSION_STATS") {
         Some("1") -> {
@@ -2363,4 +2106,553 @@ pub def fuseCoreStreams(
         _ -> (),
     };
     (listAppend(fnNames, listRev(@fctx.fuNewNamesRev)), outGlobals)
+}
+
+// ============================================================================
+// 1-Stage Self-Tail-Recursive List HOF Recognition & Expansion
+// (Degenerate 0-stage List consumer special case, sharing `fusEmit*Loop`)
+// ============================================================================
+
+pub data HofListLoopKind {
+    HlkForEach,
+    HlkShortBool(Bool),
+    HlkFoldl { hlkAccIdx: Int, hlkAccTy: Type },
+    HlkTryFoldl {
+        hlkAccIdx: Int, hlkAccTy: Type, hlkResTy: Type,
+        hlkAdtName: String, hlkOkCtor: String, hlkOkTag: Int,
+        hlkOkFieldTys: List Type, hlkOkTypeArgs: List Type, hlkErrCtor: String,
+    },
+    HlkFindMap { hlkResTy: Type, hlkNoneTerm: TaggedTerm, hlkSomeCtor: String, hlkNoneCtor: String },
+    HlkAccumCons {
+        hlkIsMap: Bool, hlkAccIdx: Int, hlkAccTy: Type, hlkOutElemTy: Type,
+        hlkAccParam: String, hlkNilBody: TaggedTerm,
+        hlkConsAdt: String, hlkConsTag: Int, hlkConsFieldTys: List Type, hlkConsTypeArgs: List Type,
+    },
+    HlkForEachZip { hlkYsIdx: Int, hlkListYTy: Type, hlkElemYTy: Type },
+}
+
+pub data HofListLoopShape {
+    HofListLoopShape {
+        hlXsIdx: Int,
+        hlCbIdx: Int,
+        hlListTy: Type,
+        hlElemTy: Type,
+        hlKind: HofListLoopKind,
+    },
+}
+
+def hlIsBoolLit(tm: TaggedTerm, expected: Bool): Bool = match tm.tnode {
+    TmLit(LitBool(b)) -> b == expected,
+    _ -> false,
+}
+
+def hlIsClsCall1(tm: TaggedTerm, cbName: String, arg0: String): Bool = match tm.tnode {
+    TmApplyCls(c, Cons(a0, Nil)) -> isVarTermNamed(c, cbName) && isVarTermNamed(a0, arg0),
+    _ -> false,
+}
+
+def hlIsClsCall2(tm: TaggedTerm, cbName: String, arg0: String, arg1: String): Bool = match tm.tnode {
+    TmApplyCls(c, Cons(a0, Cons(a1, Nil))) -> isVarTermNamed(c, cbName) && isVarTermNamed(a0, arg0) && isVarTermNamed(a1, arg1),
+    _ -> false,
+}
+
+def hlCtorMatches(ctorMap: Map String (String, VariantInfo), ctorName: String, adtName: String, tag: Int): Bool =
+    match mapGet(ctorMap, ctorName) {
+        Some((cAdt, vi)) -> cAdt == adtName && vi.tag == tag,
+        None -> false,
+    }
+
+def hlUnguardedPair(arms: List CoreArm): Option (CoreArm, CoreArm) = match arms {
+    Cons(a0, Cons(a1, Nil))
+        if (match a0.caGuard { None -> true, Some(_) -> false }
+            && match a1.caGuard { None -> true, Some(_) -> false }) -> Some((a0, a1)),
+    _ -> None,
+}
+
+def hlSplitNilConsArms(arms: List CoreArm): Option (TaggedTerm, String, String, TaggedTerm) = {
+    let (a0, a1) = hlUnguardedPair(arms)?;
+    match (a0.caPat, a1.caPat) {
+        (PatCtor("Nil", Nil), PatCtor("Cons", Cons(PatVar(h, _), Cons(PatVar(t, _), Nil)))) if (h != t) ->
+            Some((a0.caBody, h, t, a1.caBody)),
+        (PatCtor("Cons", Cons(PatVar(h, _), Cons(PatVar(t, _), Nil))), PatCtor("Nil", Nil)) if (h != t) ->
+            Some((a1.caBody, h, t, a0.caBody)),
+        _ -> None,
+    }
+}
+
+def hlIsSelfCall2(tm: TaggedTerm, fnName: String, xsIdx: Int, cbIdx: Int, tNm: String, cbNm: String): Bool =
+    match tm.tnode {
+        TmApplyDir(vd, Cons(a0, Cons(a1, Nil))) if (vd.vname == fnName) ->
+            if (xsIdx == 0 && cbIdx == 1) isVarTermNamed(a0, tNm) && isVarTermNamed(a1, cbNm)
+            else if (xsIdx == 1 && cbIdx == 0) isVarTermNamed(a1, tNm) && isVarTermNamed(a0, cbNm)
+            else false,
+        _ -> false,
+    }
+
+def hlSelfCall3AccArg(
+    tm: TaggedTerm, fnName: String, xsIdx: Int, accIdx: Int, cbIdx: Int, tNm: String, cbNm: String
+): Option TaggedTerm = match tm.tnode {
+    TmApplyDir(vd, args) if (vd.vname == fnName && listLen(args) == 3) -> {
+        let xsOk = match listNthTerm(args, xsIdx) { Some(a) -> isVarTermNamed(a, tNm), None -> false };
+        let cbOk = match listNthTerm(args, cbIdx) { Some(a) -> isVarTermNamed(a, cbNm), None -> false };
+        if (xsOk && cbOk) listNthTerm(args, accIdx) else None
+    },
+    _ -> None,
+}
+
+def hlIsSelfCall3Var(
+    tm: TaggedTerm, fnName: String, xsIdx: Int, accIdx: Int, cbIdx: Int, tNm: String, accVarNm: String, cbNm: String
+): Bool = match hlSelfCall3AccArg(tm, fnName, xsIdx, accIdx, cbIdx, tNm, cbNm) {
+    Some(a) -> isVarTermNamed(a, accVarNm),
+    None -> false,
+}
+
+def hlExtractConsVarTail(
+    ctorMap: Map String (String, VariantInfo), tm: TaggedTerm, tailName: String
+): Option (TaggedTerm, String, Int, List Type, List Type) = match tm.tnode {
+    TmMakeData(adt, tag, Cons(f0, Cons(f1, Nil)), ftys, targs)
+        if (adt == "List" && hlCtorMatches(ctorMap, "Cons", adt, tag) && isVarTermNamed(f1, tailName)) ->
+        Some((f0, adt, tag, ftys, targs)),
+    _ -> None,
+}
+
+def hlMatchLetOrDirect2Arms(
+    body: TaggedTerm,
+    isScrutCall: TaggedTerm -> Bool,
+    banned: List String,
+    checkPair: (CoreArm, CoreArm) -> Option a
+): Option a = {
+    let arms = match body.tnode {
+        TmMatch(sc2, arms2) if (isScrutCall(sc2)) -> Some(arms2),
+        TmLet(lvd, e1, e2) if (isScrutCall(e1) && !listContainsStr(banned, lvd.vname)) ->
+            match e2.tnode {
+                TmMatch(sc2, arms2) if (isVarTermNamed(sc2, lvd.vname)) -> Some(arms2),
+                _ -> None,
+            },
+        _ -> None,
+    }?;
+    let (a0, a1) = hlUnguardedPair(arms)?;
+    match checkPair(a0, a1) {
+        Some(r) -> Some(r),
+        None -> checkPair(a1, a0),
+    }
+}
+
+def hlMatchConsAccUpdate(
+    tm: TaggedTerm,
+    ctorMap: Map String (String, VariantInfo),
+    fnName: String,
+    xsIdx: Int, accIdx: Int, cbIdx: Int,
+    tNm: String, pAccNm: String, pCbNm: String,
+    banned: List String,
+    hdPred: TaggedTerm -> Bool
+): Option (String, Int, List Type, List Type) = match tm.tnode {
+    TmLet(v2, cTm, callTm) if (!listContainsStr(banned, v2.vname)) -> {
+        let (hd, adt, tag, ftys, targs) = hlExtractConsVarTail(ctorMap, cTm, pAccNm)?;
+        if (hdPred(hd) && hlIsSelfCall3Var(callTm, fnName, xsIdx, accIdx, cbIdx, tNm, v2.vname, pCbNm))
+            Some((adt, tag, ftys, targs))
+        else None
+    },
+    _ -> {
+        let accArg = hlSelfCall3AccArg(tm, fnName, xsIdx, accIdx, cbIdx, tNm, pCbNm)?;
+        let (hd, adt, tag, ftys, targs) = hlExtractConsVarTail(ctorMap, accArg, pAccNm)?;
+        if (hdPred(hd)) Some((adt, tag, ftys, targs)) else None
+    },
+}
+
+def hlDetect2ParamListHof(
+    fd: FunDef, ctorMap: Map String (String, VariantInfo), p0: VarDecl, p1: VarDecl, retTy: Type
+): Option HofListLoopShape = match fd.fnBody.tnode {
+    TmMatch(scrut, arms) -> match scrut.tnode {
+        TmVar(scrutNm) -> {
+            let (xsIdx, pXs, cbIdx, pCb) = (
+                if (scrutNm == p0.vname) Some((0, p0, 1, p1))
+                else if (scrutNm == p1.vname) Some((1, p1, 0, p0))
+                else None
+            )?;
+            let listTy = schemeBody(pXs.vscm);
+            match (listElemTypeOpt(listTy), schemeBody(pCb.vscm)) {
+                (Some(elemTy), TyArr(_, TyVoid, Cons(cbArg0, Nil), cbRet))
+                    if (typesEqMod(cbArg0, elemTy) && !typeBlocksCell(listTy)) -> {
+                    let (nilBody, hNm, tNm, consBody) = hlSplitNilConsArms(arms)?;
+                    if (hNm == pCb.vname || tNm == pCb.vname || hNm == fd.fnName || tNm == fd.fnName) None
+                    else {
+                        let banned = [tNm, pCb.vname, fd.fnName, hNm];
+                        let kindOpt: Option HofListLoopKind = match (retTy, cbRet) {
+                            (TyVoid, TyVoid) if (isUnitLitTerm(nilBody)) -> {
+                                let consOk = match consBody.tnode {
+                                    TmBlock(Cons(st0, Cons(st1, Nil))) ->
+                                        hlIsClsCall1(st0, pCb.vname, hNm) && hlIsSelfCall2(st1, fd.fnName, xsIdx, cbIdx, tNm, pCb.vname),
+                                    TmLet(lvd, e1, e2) ->
+                                        hlIsClsCall1(e1, pCb.vname, hNm) && !listContainsStr(banned, lvd.vname)
+                                        && !termMentionsFreeVar(e2, lvd.vname) && hlIsSelfCall2(e2, fd.fnName, xsIdx, cbIdx, tNm, pCb.vname),
+                                    _ -> false,
+                                };
+                                if (consOk) Some(HlkForEach) else None
+                            },
+                            (TyCon("Bool"), TyCon("Bool")) -> match consBody.tnode {
+                                TmIf(cond, th, el) if (hlIsClsCall1(cond, pCb.vname, hNm)) ->
+                                    if (hlIsBoolLit(nilBody, false) && hlIsBoolLit(th, true) && hlIsSelfCall2(el, fd.fnName, xsIdx, cbIdx, tNm, pCb.vname))
+                                        Some(HlkShortBool(true))
+                                    else if (hlIsBoolLit(nilBody, true) && hlIsBoolLit(el, false) && hlIsSelfCall2(th, fd.fnName, xsIdx, cbIdx, tNm, pCb.vname))
+                                        Some(HlkShortBool(false))
+                                    else None,
+                                _ -> None,
+                            },
+                            _ ->
+                                if (!typesEqMod(retTy, cbRet) || typeBlocksCell(retTy)) None
+                                else match nilBody.tnode {
+                                    TmMakeData(optAdt, noneTag, Nil, Nil, _) ->
+                                        hlMatchLetOrDirect2Arms(consBody, t -> hlIsClsCall1(t, pCb.vname, hNm), banned, (someArm, noneArm) ->
+                                            match (someArm.caPat, noneArm.caPat) {
+                                                (PatCtor(sCtor, Cons(PatVar(vNm, _), Nil)), PatCtor(nCtor, Nil))
+                                                    if (sCtor != nCtor && !listContainsStr(banned, vNm) && hlCtorMatches(ctorMap, nCtor, optAdt, noneTag)) ->
+                                                    match someArm.caBody.tnode {
+                                                        TmMakeData(sAdt, sTag, Cons(sf0, Nil), _, _)
+                                                            if (sAdt == optAdt && hlCtorMatches(ctorMap, sCtor, sAdt, sTag)
+                                                                && isVarTermNamed(sf0, vNm)
+                                                                && hlIsSelfCall2(noneArm.caBody, fd.fnName, xsIdx, cbIdx, tNm, pCb.vname)) ->
+                                                            Some(HlkFindMap { hlkResTy: retTy, hlkNoneTerm: nilBody, hlkSomeCtor: sCtor, hlkNoneCtor: nCtor }),
+                                                        _ -> None,
+                                                    },
+                                                _ -> None,
+                                            }
+                                        ),
+                                    _ -> None,
+                                },
+                        };
+                        let kind = kindOpt?;
+                        Some(HofListLoopShape { hlXsIdx: xsIdx, hlCbIdx: cbIdx, hlListTy: listTy, hlElemTy: elemTy, hlKind: kind })
+                    }
+                },
+                _ -> None,
+            }
+        },
+        _ -> None,
+    },
+    _ -> None,
+}
+
+def hlDetect3ParamListHof(
+    fd: FunDef, ctorMap: Map String (String, VariantInfo), p0: VarDecl, p1: VarDecl, p2: VarDecl, retTy: Type
+): Option HofListLoopShape = match fd.fnBody.tnode {
+    TmMatch(scrut, arms) -> match scrut.tnode {
+        TmTuple(Cons(sc0, Cons(sc1, Nil))) ->
+            match (sc0.tnode, sc1.tnode, retTy) {
+                (TmVar(vx), TmVar(vy), TyVoid) if (vx == p0.vname && vy == p1.vname) -> {
+                    let lxTy = schemeBody(p0.vscm);
+                    let lyTy = schemeBody(p1.vscm);
+                    match (listElemTypeOpt(lxTy), listElemTypeOpt(lyTy), schemeBody(p2.vscm)) {
+                        (Some(exTy), Some(eyTy), TyArr(_, TyVoid, Cons(ca0, Cons(ca1, Nil)), TyVoid))
+                            if (typesEqMod(ca0, exTy) && typesEqMod(ca1, eyTy) && !typeBlocksCell(lxTy) && !typeBlocksCell(lyTy)) -> {
+                            let (a0, a1) = hlUnguardedPair(arms)?;
+                            match (a0.caPat, a1.caPat) {
+                                (PatTuple(Cons(PatCtor("Cons", Cons(PatVar(x, _), Cons(PatVar(xr, _), Nil))),
+                                               Cons(PatCtor("Cons", Cons(PatVar(y, _), Cons(PatVar(yr, _), Nil))), Nil))),
+                                 PatWild)
+                                    if (x != xr && x != y && x != yr && xr != y && xr != yr && y != yr
+                                        && !listContainsStr([x, xr, y, yr], p2.vname)
+                                        && !listContainsStr([x, xr, y, yr], fd.fnName)
+                                        && isUnitLitTerm(a1.caBody)) ->
+                                    match a0.caBody.tnode {
+                                        TmBlock(Cons(st0, Cons(st1, Nil)))
+                                            if (hlIsClsCall2(st0, p2.vname, x, y)
+                                                && match st1.tnode {
+                                                    TmApplyDir(rvd, Cons(ra0, Cons(ra1, Cons(ra2, Nil)))) ->
+                                                        rvd.vname == fd.fnName && isVarTermNamed(ra0, xr) && isVarTermNamed(ra1, yr) && isVarTermNamed(ra2, p2.vname),
+                                                    _ -> false,
+                                                }) ->
+                                            Some(HofListLoopShape {
+                                                hlXsIdx: 0, hlCbIdx: 2, hlListTy: lxTy, hlElemTy: exTy,
+                                                hlKind: HlkForEachZip { hlkYsIdx: 1, hlkListYTy: lyTy, hlkElemYTy: eyTy },
+                                            }),
+                                        _ -> None,
+                                    },
+                                _ -> None,
+                            }
+                        },
+                        _ -> None,
+                    }
+                },
+                _ -> None,
+            },
+        TmVar(scrutNm) if (scrutNm == p0.vname) -> {
+            let (xsIdx, pXs, accIdx, pAcc, cbIdx, pCb) = (match (schemeBody(p1.vscm), schemeBody(p2.vscm)) {
+                (TyArr(_, _, _, _), _) -> Some((0, p0, 2, p2, 1, p1)),
+                (_, TyArr(_, _, _, _)) -> Some((0, p0, 1, p1, 2, p2)),
+                _ -> None,
+            })?;
+            let listTy = schemeBody(pXs.vscm);
+            let accTy = schemeBody(pAcc.vscm);
+            match (listElemTypeOpt(listTy), schemeBody(pCb.vscm)) {
+                (Some(elemTy), TyArr(_, TyVoid, cbArgs, cbRet))
+                    if (!typeBlocksCell(listTy) && !typeBlocksCell(accTy)) -> {
+                    let (nilBody, hNm, tNm, consBody) = hlSplitNilConsArms(arms)?;
+                    let bannedBase = [tNm, pCb.vname, fd.fnName, hNm];
+                    if (hNm == pAcc.vname || tNm == pAcc.vname || hNm == pCb.vname || tNm == pCb.vname || hNm == fd.fnName || tNm == fd.fnName) None
+                    else {
+                        let banned = Cons(pAcc.vname, bannedBase);
+                        let kindOpt: Option HofListLoopKind = match cbArgs {
+                            Cons(ca0, Cons(ca1, Nil)) if (typesEqMod(ca0, accTy) && typesEqMod(ca1, elemTy)) ->
+                                if (typesEqMod(cbRet, accTy) && typesEqMod(retTy, accTy) && isVarTermNamed(nilBody, pAcc.vname)) {
+                                    let foldOk = match hlSelfCall3AccArg(consBody, fd.fnName, xsIdx, accIdx, cbIdx, tNm, pCb.vname) {
+                                        Some(a) -> hlIsClsCall2(a, pCb.vname, pAcc.vname, hNm),
+                                        None -> match consBody.tnode {
+                                            TmLet(lvd, e1, e2) if (hlIsClsCall2(e1, pCb.vname, pAcc.vname, hNm) && !listContainsStr(banned, lvd.vname)) ->
+                                                hlIsSelfCall3Var(e2, fd.fnName, xsIdx, accIdx, cbIdx, tNm, lvd.vname, pCb.vname),
+                                            _ -> false,
+                                        },
+                                    };
+                                    if (foldOk) Some(HlkFoldl { hlkAccIdx: accIdx, hlkAccTy: accTy }) else None
+                                } else if (typesEqMod(cbRet, retTy) && !typeBlocksCell(retTy)) {
+                                    match nilBody.tnode {
+                                        TmMakeData(resAdt, okTag, Cons(nf0, Nil), okFTys, okTArgs) if (isVarTermNamed(nf0, pAcc.vname)) ->
+                                            hlMatchLetOrDirect2Arms(consBody, t -> hlIsClsCall2(t, pCb.vname, pAcc.vname, hNm), banned, (okArm, errArm) ->
+                                                match (okArm.caPat, errArm.caPat) {
+                                                    (PatCtor(okCtor, Cons(PatVar(nextNm, _), Nil)), PatCtor(errCtor, Cons(PatVar(errNm, _), Nil)))
+                                                        if (okCtor != errCtor && !listContainsStr(bannedBase, nextNm) && !listContainsStr(bannedBase, errNm)
+                                                            && hlCtorMatches(ctorMap, okCtor, resAdt, okTag)) ->
+                                                        match errArm.caBody.tnode {
+                                                            TmMakeData(eAdt, eTag, Cons(ef0, Nil), _, _)
+                                                                if (eAdt == resAdt && hlCtorMatches(ctorMap, errCtor, eAdt, eTag)
+                                                                    && isVarTermNamed(ef0, errNm)
+                                                                    && hlIsSelfCall3Var(okArm.caBody, fd.fnName, xsIdx, accIdx, cbIdx, tNm, nextNm, pCb.vname)) ->
+                                                                Some(HlkTryFoldl {
+                                                                    hlkAccIdx: accIdx, hlkAccTy: accTy, hlkResTy: retTy,
+                                                                    hlkAdtName: resAdt, hlkOkCtor: okCtor, hlkOkTag: okTag,
+                                                                    hlkOkFieldTys: okFTys, hlkOkTypeArgs: okTArgs, hlkErrCtor: errCtor,
+                                                                }),
+                                                            _ -> None,
+                                                        },
+                                                    _ -> None,
+                                                }
+                                            ),
+                                        _ -> None,
+                                    }
+                                } else None,
+                            Cons(ca0, Nil) if (typesEqMod(ca0, elemTy) && typesEqMod(retTy, accTy)) -> {
+                                let nilSafe = !termCallsFn(nilBody, fd.fnName)
+                                    && !termMentionsFreeVar(nilBody, pXs.vname)
+                                    && !termMentionsFreeVar(nilBody, pCb.vname)
+                                    && termAndPatNodesWithin(nilBody, 24);
+                                if (!nilSafe) None
+                                else {
+                                    let accElemTy = listElemTypeOpt(accTy)?;
+                                    let mapOpt =
+                                        if (!typesEqMod(cbRet, accElemTy)) None
+                                        else match hlSelfCall3AccArg(consBody, fd.fnName, xsIdx, accIdx, cbIdx, tNm, pCb.vname) {
+                                            Some(accArg) -> match hlExtractConsVarTail(ctorMap, accArg, pAcc.vname) {
+                                                Some((hd, adt, tag, ftys, targs)) if (hlIsClsCall1(hd, pCb.vname, hNm)) -> Some((adt, tag, ftys, targs)),
+                                                _ -> None,
+                                            },
+                                            None -> match consBody.tnode {
+                                                TmLet(v1, e1, e2) if (hlIsClsCall1(e1, pCb.vname, hNm) && !listContainsStr(banned, v1.vname)) ->
+                                                    hlMatchConsAccUpdate(
+                                                        e2, ctorMap, fd.fnName, xsIdx, accIdx, cbIdx,
+                                                        tNm, pAcc.vname, pCb.vname, Cons(v1.vname, banned),
+                                                        hd -> isVarTermNamed(hd, v1.vname)
+                                                    ),
+                                                _ -> None,
+                                            },
+                                        };
+                                    match mapOpt {
+                                        Some((cAdt, cTag, cFTys, cTArgs)) -> Some(HlkAccumCons {
+                                            hlkIsMap: true, hlkAccIdx: accIdx, hlkAccTy: accTy, hlkOutElemTy: cbRet,
+                                            hlkAccParam: pAcc.vname, hlkNilBody: nilBody,
+                                            hlkConsAdt: cAdt, hlkConsTag: cTag, hlkConsFieldTys: cFTys, hlkConsTypeArgs: cTArgs,
+                                        }),
+                                        None ->
+                                            if (!typesEqMod(cbRet, TyCon("Bool")) || !typesEqMod(accElemTy, elemTy)) None
+                                            else match consBody.tnode {
+                                                TmIf(cond, th, el)
+                                                    if (hlIsClsCall1(cond, pCb.vname, hNm)
+                                                        && hlIsSelfCall3Var(el, fd.fnName, xsIdx, accIdx, cbIdx, tNm, pAcc.vname, pCb.vname)) -> {
+                                                    let (cAdt, cTag, cFTys, cTArgs) = hlMatchConsAccUpdate(
+                                                        th, ctorMap, fd.fnName, xsIdx, accIdx, cbIdx,
+                                                        tNm, pAcc.vname, pCb.vname, banned,
+                                                        hd -> isVarTermNamed(hd, hNm)
+                                                    )?;
+                                                    Some(HlkAccumCons {
+                                                        hlkIsMap: false, hlkAccIdx: accIdx, hlkAccTy: accTy, hlkOutElemTy: elemTy,
+                                                        hlkAccParam: pAcc.vname, hlkNilBody: nilBody,
+                                                        hlkConsAdt: cAdt, hlkConsTag: cTag, hlkConsFieldTys: cFTys, hlkConsTypeArgs: cTArgs,
+                                                    })
+                                                },
+                                                _ -> None,
+                                            },
+                                    }
+                                }
+                            },
+                            _ -> None,
+                        };
+                        let kind = kindOpt?;
+                        Some(HofListLoopShape { hlXsIdx: xsIdx, hlCbIdx: cbIdx, hlListTy: listTy, hlElemTy: elemTy, hlKind: kind })
+                    }
+                },
+                _ -> None,
+            }
+        },
+        _ -> None,
+    },
+    _ -> None,
+}
+
+pub def hlDetectListHofShape(
+    fd: FunDef,
+    ctorMap: Map String (String, VariantInfo)
+): Option HofListLoopShape = match fd.fnFvs {
+    Cons(_, _) -> None,
+    Nil -> match schemeBody(fd.fnScm) {
+        TyArr(_, _, _, retTy) if (isTypeConcrete(schemeBody(fd.fnScm)) && !typeBlocksOpt(schemeBody(fd.fnScm))) ->
+            match fd.fnParams {
+                Cons(p0, Cons(p1, Nil)) -> hlDetect2ParamListHof(fd, ctorMap, p0, p1, retTy),
+                Cons(p0, Cons(p1, Cons(p2, Nil))) -> hlDetect3ParamListHof(fd, ctorMap, p0, p1, p2, retTy),
+                _ -> None,
+            },
+        _ -> None,
+    },
+}
+
+def hlBindArgsLeftToRight(
+    idCnt: Cell Int,
+    args: List TaggedTerm,
+    cbIdx: Int,
+    sp: Span
+): (List (VarDecl, TaggedTerm), List TaggedTerm) = {
+    let letsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
+    let outRev: Cell (List TaggedTerm) = cell Nil;
+    let idx = cell 0;
+    forEach(args, a -> {
+        let i = @idx;
+        if (i == cbIdx || isSimpleTerm(a)) {
+            outRev <- Cons(a, @outRev)
+        } else {
+            let nm = allocFreshCoreBinder(idCnt, "co", "hlarg");
+            let sc = ScmMono(schemeBody(a.tscm));
+            letsRev <- Cons((VarDecl { vname: nm, vscm: sc }, a), @letsRev);
+            outRev <- Cons(TaggedTerm { tspan: sp, tscm: sc, tnode: TmVar(nm) }, @outRev)
+        };
+        idx <- i + 1
+    });
+    (listRev(@letsRev), listRev(@outRev))
+}
+
+pub def hlBuildExpandedListLoop(
+    idCnt: Cell Int,
+    cloneTerm: (TaggedTerm, List (String, String), Span) -> TaggedTerm,
+    shape: HofListLoopShape,
+    callArgs: List TaggedTerm,
+    sp: Span
+): Option TaggedTerm = {
+    let (preLets, simpleArgs) = hlBindArgsLeftToRight(idCnt, callArgs, shape.hlCbIdx, sp);
+    let xsArg = listNthTerm(simpleArgs, shape.hlXsIdx)?;
+    let cbArg = listNthTerm(simpleArgs, shape.hlCbIdx)?;
+    let fresh = (hint: String) -> allocFreshCoreBinder(idCnt, "co", hint);
+    let boolTy = TyCon("Bool");
+    let cellTy = (t: Type) -> TyComp(TyCon("Cell"), t);
+    let mkCfg = (resTy: Type) -> ListWhileCfg {
+        lwPrefix: "co", lwListTy: shape.hlListTy, lwElemTy: shape.hlElemTy,
+        lwNilCtor: "Nil", lwConsCtor: "Cons", lwHasEarlyStop: true, lwResTy: resTy,
+        lwCurHint: "hl_cur", lwGoHint: "hl_go", lwHdHint: "hl_h", lwTlHint: "hl_t",
+    };
+    let invokeCb: FusInvokeCb = (args, retTy) -> mkCoreTerm(sp, retTy, TmApplyCls(cbArg, args));
+    let drive: FusLoopDrive = (_, step, after, resTy) ->
+        Some(assembleListWhile(idCnt, sp, mkCfg(resTy), xsArg, goOpt -> defaultListNilArm(sp, goOpt), step, after));
+    let coreTm = match shape.hlKind {
+        HlkForEach -> drive(true, (el, _) -> invokeCb([el], TyVoid), None, TyVoid)?,
+        HlkShortBool(isAny) -> fusEmitShortBoolLoop(idCnt, "co", sp, isAny, invokeCb, drive)?,
+        HlkFoldl { hlkAccIdx, hlkAccTy } -> {
+            let accArg = listNthTerm(simpleArgs, hlkAccIdx)?;
+            fusEmitFoldLoop(idCnt, "co", sp, hlkAccTy, accArg, invokeCb, drive)?
+        },
+        HlkFindMap { hlkResTy, hlkNoneTerm, hlkSomeCtor, hlkNoneCtor } ->
+            fusEmitFindMapLoop(idCnt, "co", sp, hlkResTy, cloneTerm(hlkNoneTerm, Nil, sp), hlkSomeCtor, hlkNoneCtor, invokeCb, drive)?,
+        HlkAccumCons {
+            hlkIsMap, hlkAccIdx, hlkAccTy, hlkOutElemTy, hlkAccParam, hlkNilBody,
+            hlkConsAdt, hlkConsTag, hlkConsFieldTys, hlkConsTypeArgs
+        } -> {
+            let accArg = listNthTerm(simpleArgs, hlkAccIdx)?;
+            fusEmitAccumConsLoop(
+                idCnt, "co", sp, hlkIsMap, hlkOutElemTy, hlkAccTy, accArg,
+                hlkConsAdt, hlkConsTag, hlkConsFieldTys, hlkConsTypeArgs, invokeCb,
+                accNm -> {
+                    let finAccNm = fresh("hl_facc");
+                    mkCoreLet(sp, finAccNm, hlkAccTy, mkCoreCellGet(sp, hlkAccTy, accNm, true), cloneTerm(hlkNilBody, [(hlkAccParam, finAccNm)], sp))
+                },
+                drive
+            )?
+        },
+        HlkTryFoldl {
+            hlkAccIdx, hlkAccTy, hlkResTy, hlkAdtName, hlkOkCtor, hlkOkTag, hlkOkFieldTys, hlkOkTypeArgs, hlkErrCtor
+        } -> {
+            let accArg = listNthTerm(simpleArgs, hlkAccIdx)?;
+            let accNm = fresh("hl_acc");
+            let resNm = fresh("hl_res");
+            let initOkNm = fresh("hl_ok0");
+            let mkOk = (v: TaggedTerm) -> mkCoreTerm(sp, hlkResTy, TmMakeData(hlkAdtName, hlkOkTag, [v], hlkOkFieldTys, hlkOkTypeArgs));
+            let loopTm = assembleListWhile(
+                idCnt, sp, mkCfg(hlkResTy), xsArg,
+                goOpt -> {
+                    let finAccNm = fresh("hl_facc");
+                    let finOkNm = fresh("hl_fok");
+                    mkCoreLet(sp, finAccNm, hlkAccTy, mkCoreCellGet(sp, hlkAccTy, accNm, true),
+                        mkCoreLet(sp, finOkNm, hlkResTy, mkOk(mkCoreVar(sp, hlkAccTy, finAccNm)),
+                            mkCoreTerm(sp, TyVoid, TmBlock([
+                                mkCoreCellSet(sp, hlkResTy, resNm, mkCoreVar(sp, hlkResTy, finOkNm), true),
+                                defaultListNilArm(sp, goOpt),
+                            ]))))
+                },
+                (hdVar, goOpt) -> {
+                    let curAccNm = fresh("hl_aval");
+                    let stepResNm = fresh("hl_sres");
+                    let nextNm = fresh("hl_next");
+                    let stepMatch = mkCoreTerm(sp, TyVoid, TmMatch(
+                        mkCoreVar(sp, hlkResTy, stepResNm),
+                        [
+                            CoreArm { caPat: PatCtor(hlkOkCtor, [PatVar(nextNm, sp)]), caGuard: None, caBody: mkCoreCellSet(sp, hlkAccTy, accNm, mkCoreVar(sp, hlkAccTy, nextNm), true) },
+                            CoreArm {
+                                caPat: PatCtor(hlkErrCtor, [PatWild]), caGuard: None,
+                                caBody: mkCoreTerm(sp, TyVoid, TmBlock([mkCoreCellSet(sp, hlkResTy, resNm, mkCoreVar(sp, hlkResTy, stepResNm), true), defaultListNilArm(sp, goOpt)])),
+                            },
+                        ]
+                    ));
+                    mkCoreLet(sp, curAccNm, hlkAccTy, mkCoreCellGet(sp, hlkAccTy, accNm, true),
+                        mkCoreLet(sp, stepResNm, hlkResTy, invokeCb([mkCoreVar(sp, hlkAccTy, curAccNm), hdVar], hlkResTy), stepMatch))
+                },
+                Some(mkCoreCellGet(sp, hlkResTy, resNm, true))
+            );
+            mkCoreLet(sp, accNm, cellTy(hlkAccTy), mkCoreCellNew(sp, hlkAccTy, accArg, true),
+                mkCoreLet(sp, initOkNm, hlkResTy, mkOk(accArg),
+                    mkCoreLet(sp, resNm, cellTy(hlkResTy), mkCoreCellNew(sp, hlkResTy, mkCoreVar(sp, hlkResTy, initOkNm), true), loopTm)))
+        },
+        HlkForEachZip { hlkYsIdx, hlkListYTy, hlkElemYTy } -> {
+            let ysArg = listNthTerm(simpleArgs, hlkYsIdx)?;
+            let curXNm = fresh("hl_curx");
+            let curYNm = fresh("hl_cury");
+            let goNm = fresh("hl_go");
+            let cxNm = fresh("hl_cx");
+            let cyNm = fresh("hl_cy");
+            let xNm = fresh("hl_x");
+            let xrNm = fresh("hl_xr");
+            let yNm = fresh("hl_y");
+            let yrNm = fresh("hl_yr");
+            let tupScrut = mkCoreTerm(sp, TyTuple([shape.hlListTy, hlkListYTy]), TmTuple([mkCoreVar(sp, shape.hlListTy, cxNm), mkCoreVar(sp, hlkListYTy, cyNm)]));
+            let stepBody = mkCoreTerm(sp, TyVoid, TmBlock([
+                mkCoreCellSet(sp, shape.hlListTy, curXNm, mkCoreVar(sp, shape.hlListTy, xrNm), true),
+                mkCoreCellSet(sp, hlkListYTy, curYNm, mkCoreVar(sp, hlkListYTy, yrNm), true),
+                invokeCb([mkCoreVar(sp, shape.hlElemTy, xNm), mkCoreVar(sp, hlkElemYTy, yNm)], TyVoid),
+            ]));
+            let matchTm = mkCoreTerm(sp, TyVoid, TmMatch(tupScrut, [
+                CoreArm { caPat: PatTuple([PatCtor("Cons", [PatVar(xNm, sp), PatVar(xrNm, sp)]), PatCtor("Cons", [PatVar(yNm, sp), PatVar(yrNm, sp)])]), caGuard: None, caBody: stepBody },
+                CoreArm { caPat: PatWild, caGuard: None, caBody: stopLoopGo(sp, goNm) },
+            ]));
+            let loopBody = mkCoreLet(sp, cxNm, shape.hlListTy, mkCoreCellGet(sp, shape.hlListTy, curXNm, true),
+                mkCoreLet(sp, cyNm, hlkListYTy, mkCoreCellGet(sp, hlkListYTy, curYNm, true), matchTm));
+            let whileTm = mkCoreTerm(sp, TyVoid, TmWhile(mkCoreCellGet(sp, boolTy, goNm, true), loopBody));
+            mkCoreLet(sp, curXNm, cellTy(shape.hlListTy), mkCoreCellNew(sp, shape.hlListTy, xsArg, true),
+                mkCoreLet(sp, curYNm, cellTy(hlkListYTy), mkCoreCellNew(sp, hlkListYTy, ysArg, true),
+                    mkCoreLet(sp, goNm, cellTy(boolTy), mkCoreCellNew(sp, boolTy, mkCoreBoolLit(sp, true), true), whileTm)))
+        },
+    };
+    Some(wrapCoreLets(preLets, coreTm, sp))
 }
