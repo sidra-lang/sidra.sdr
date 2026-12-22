@@ -886,5 +886,86 @@ for mode, args in [
         assert len(set(runs)) == 1, f"pod {mode} {fp.name} DIFF across SIDRA_JOBS=1/4/8:\n{runs}"
         outs.append(norm_loc(runs[0][0] + runs[0][1], fp))
     assert outs[0] == outs[1], f"pod {mode} DIFF between blank and prior prefix:\nBLANK:\n{outs[0]}\nPRIOR:\n{outs[1]}"
+
+# R2 regression: explicit instance sub-constraints (`target10` explicit Pod instance,
+# `target20` structural derivation control, `target00` ordinary Need -> Pod instance)
+# must retain structured `ConceptChainEntry` types so the same underlying effect var
+# keeps the same name in both the main error and every `note: required for ...` line.
+r2_chain_cases = [
+    (
+        "target10",
+        "auto concept Pod a {}\n"
+        "data Bad a { Bad(a) }\n"
+        "instance !Pod (Bad a)\n"
+        "data Duo a b { Duo(a, b) }\n"
+        "instance (Pod b) => Pod (Duo a b)\n"
+        "def (Pod a) => need(x: a): Int = 1\n"
+        "def (Send c) => bad(f: () ->[c] Bool, g: () ->[c] Int): Int = {\n"
+        "    let h = () -> need(Duo(f, Bad(g)));\n"
+        "    h()\n"
+        "}\n"
+        "def main(): Void = ()\n",
+        "Type 'Bad (() -> Int / e0)' does not satisfy auto concept 'Pod'",
+        "required for `Pod (Duo (() -> Bool / e1) (Bad (() -> Int / e0)))`",
+    ),
+    (
+        "target20",
+        "auto concept Pod a {}\n"
+        "data Bad a { Bad(a) }\n"
+        "instance !Pod (Bad a)\n"
+        "data Duo a b { Duo(a, b) }\n"
+        "def (Pod a) => need(x: a): Int = 1\n"
+        "def (Send c) => bad(f: () ->[c] Bool, g: () ->[c] Int): Int = {\n"
+        "    let h = () -> need(Duo(f, Bad(g)));\n"
+        "    h()\n"
+        "}\n"
+        "def main(): Void = ()\n",
+        "Type 'Bad (() -> Int / e0)' does not satisfy auto concept 'Pod'",
+        "required for `Pod (Duo (() -> Bool / e1) (Bad (() -> Int / e0)))`",
+    ),
+    (
+        "target00",
+        "auto concept Pod a {}\n"
+        "data Bad a { Bad(a) }\n"
+        "instance !Pod (Bad a)\n"
+        "data Duo a b { Duo(a, b) }\n"
+        "concept Need a { def useNeed(x: a): Int }\n"
+        "instance (Pod b) => Need (Duo a b) { def useNeed(x: Duo a b): Int = 1 }\n"
+        "def (Need a) => need(x: a): Int = useNeed(x)\n"
+        "def (Send c) => bad(f: () ->[c] Bool, g: () ->[c] Int): Int = {\n"
+        "    let h = () -> need(Duo(f, Bad(g)));\n"
+        "    h()\n"
+        "}\n"
+        "def main(): Void = ()\n",
+        "Type 'Bad (() -> Int / e0)' does not satisfy auto concept 'Pod'",
+        "required for `Need (Duo (() -> Bool / e1) (Bad (() -> Int / e0)))`",
+    ),
+]
+pad68 = "".join(f"def pad{i}(q: Int): Int = q\n" for i in range(68))
+for name, body, main_needle, note_needle in r2_chain_cases:
+    for ptag, pfx in [("short", ""), ("blank", "\n\n\n\n\n\n"), ("prior", "def (Eq a) => prior(x: a): a\n    requires true\n= x\ndef prior2(x: Int): Int\n    requires true\n= x + 2\n")]:
+        fp = diag_dir / f"{name}_{ptag}.sdr"
+        fp.write_text(pfx + body + ("" if ptag == "short" else pad68), encoding="utf-8")
+    for mode, args in [
+        ("check", ["check", "--json"]),
+        ("emit", ["build", "-e", "-o", str(ll_out)]),
+        ("verify", ["verify"]),
+    ]:
+        blank_prior = []
+        for ptag in ("short", "blank", "prior"):
+            fp = diag_dir / f"{name}_{ptag}.sdr"
+            runs = []
+            for j in ("1", "4", "8"):
+                env = dict(os.environ, SIDRA_CACHE_DIR=str(cache_dir), SIDRA_NO_COLOR="1", SIDRA_JOBS=j)
+                p = subprocess.run([SIDRA_BIN, *args, "--no-cache", "--no-project", str(fp)], env=env, text=True, capture_output=True)
+                assert p.returncode == 1, f"{name} {ptag} {mode} J={j} unexpected rc={p.returncode}: {p.stdout} {p.stderr}"
+                combined = p.stdout + p.stderr
+                assert main_needle in combined, f"{name} {ptag} {mode} J={j} missing main {main_needle!r}:\n{combined}"
+                assert note_needle in combined, f"{name} {ptag} {mode} J={j} missing note {note_needle!r}:\n{combined}"
+                runs.append((p.stdout, p.stderr))
+            assert len(set(runs)) == 1, f"{name} {ptag} {mode} DIFF across SIDRA_JOBS=1/4/8:\n{runs}"
+            if ptag in ("blank", "prior"):
+                blank_prior.append(norm_loc(runs[0][0] + runs[0][1], fp))
+        assert blank_prior[0] == blank_prior[1], f"{name} {mode} DIFF between blank and prior:\nBLANK:\n{blank_prior[0]}\nPRIOR:\n{blank_prior[1]}"
 print("p7_7_diag_var_norm_ok")
 PYEOF
