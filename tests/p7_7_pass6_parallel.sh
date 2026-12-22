@@ -37,8 +37,10 @@ use sys.io.print
 use infer.unify.{
     FrozenMap, FrozenSet,
     frozenMapEmpty, freezeMap, freezeMapWithOverlay, frozenMapLen, frozenMapGet, frozenMapContains,
-    frozenSetEmpty, freezeSet, frozenSetLen, frozenSetContains
+    frozenSetEmpty, freezeSet, frozenSetLen, frozenSetContains,
+    normalizeDiagTypePair, normalizeDiagTypeList
 }
+use ast.{TyVar, TyCon, TyArr, TyVoid, prettyType, typeToString}
 
 def checkOptInt(opt: Option Int, expect: Int): Bool = match opt {
     Some(v) -> v == expect,
@@ -121,7 +123,34 @@ def main(): Void = {
         Cons(a, Cons(b, Nil)) -> emptyOk && a && b,
         _ -> false,
     };
-    if (allOk) print("FROZEN_OK") else print("FROZEN_FAIL")
+    let (rA1, rA2) = normalizeDiagTypePair(TyVar("$rig_10_a"), TyVar("$rig_3_a"));
+    let (rB1, rB2) = normalizeDiagTypePair(TyVar("$rig_3_a"), TyVar("$rig_10_a"));
+    let rigPairOk =
+        typeToString(rA1) == "a" && typeToString(rA2) == "a1"
+        && typeToString(rB1) == "a" && typeToString(rB2) == "a1";
+    let (u1, u2) = normalizeDiagTypePair(TyVar("a"), TyVar("$rig_2_a"));
+    let (u3, u4) = normalizeDiagTypePair(TyVar("$rig_2_a"), TyVar("a"));
+    let userProtectOk =
+        typeToString(u1) == "a" && typeToString(u2) == "a1"
+        && typeToString(u3) == "a1" && typeToString(u4) == "a";
+    let (e1, e2) = normalizeDiagTypePair(
+        TyArr(TyVoid, TyVar(".$e71"), Nil, TyCon("Int")),
+        TyArr(TyVoid, TyVar("$rig_chk_9_e0"), Nil, TyCon("Int"))
+    );
+    let effClashOk =
+        prettyType(e1) == "() -> Int / e1" && prettyType(e2) == "() -> Int / e0";
+    let (f1, f2) = normalizeDiagTypePair(
+        TyArr(TyVoid, TyVar(".$e71"), Nil, TyCon("Int")),
+        TyArr(TyVoid, TyVar(".$e66"), Nil, TyCon("Int"))
+    );
+    let effOrderOk =
+        prettyType(f1) == "() -> Int / e0" && prettyType(f2) == "() -> Int / e1";
+    let listNormOk = match normalizeDiagTypeList([TyVar("$rig_8_t"), TyVar("$rig_2_t"), TyVar("t")]) {
+        Cons(x, Cons(y, Cons(z, Nil))) ->
+            typeToString(x) == "t1" && typeToString(y) == "t2" && typeToString(z) == "t",
+        _ -> false,
+    };
+    if (allOk && rigPairOk && userProtectOk && effClashOk && effOrderOk && listNormOk) print("FROZEN_OK") else print("FROZEN_FAIL")
 }
 EOF
 FM_HOME="$TMP_DIR/fm_home"
@@ -675,3 +704,93 @@ EXFOR_SW_J1="$(SIDRA_JOBS=1 "$SIDRA_BIN" run --no-cache --runtime "$SIDRA_RUNTIM
 EXFOR_SW_J4="$(SIDRA_JOBS=4 "$SIDRA_BIN" run --no-cache --runtime "$SIDRA_RUNTIME" "$EXFOR_RECHECK_DIR/src/main_swapped.sdr")"
 assert_eq "p7_7_exfor_recheck_swapped_j1" "42" "$EXFOR_SW_J1"
 assert_eq "p7_7_exfor_recheck_swapped_j4" "42" "$EXFOR_SW_J4"
+
+# ---------------------------------------------------------------------------
+# (f) Diagnostic type/effect/rigid variable normalization across SIDRA_JOBS=1/4/8
+#     and preceding-definition perturbations (first64, rigid64, eff e0 collision)
+# ---------------------------------------------------------------------------
+"$PYTHON" - "$ABS_SIDRA_BIN" "$TMP_DIR" <<'PYEOF'
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+SIDRA_BIN = sys.argv[1]
+TMP_DIR = Path(sys.argv[2])
+diag_dir = TMP_DIR / "diag_var_norm"
+diag_dir.mkdir(parents=True, exist_ok=True)
+cache_dir = diag_dir / "cache"
+cache_dir.mkdir(parents=True, exist_ok=True)
+ll_out = diag_dir / "out.ll"
+
+pad60 = "".join(f"def p{i}(x: Int): Int = x\n" for i in range(60))
+first64_src = (
+    "def first(x: Int): Int\n    requires true\n= x + 1\n"
+    "def (Send c) => bad(x: () ->[c] Int): Int\n    requires true\n= x\n"
+    "def (Send c) => another(x: () ->[c] Int): () ->[c] Int\n    requires true\n= x()\n"
+    "def main(): Void = ()\n"
+    + pad60
+)
+rigid64_src = (
+    "def (Eq a) => first(x: a): a\n    requires true\n= x\n"
+    "def (Eq a) => bad(x: a): a\n    requires true\n= [x]\n"
+    "def main(): Void = ()\n"
+    + pad60
+    + "def p60(x: Int): Int = x\n"
+)
+eff_clash_src = (
+    "def (Send c) => bad(x: () ->[c] Int, f: () -> Int / e0): (Int, () -> Int / e0)\n"
+    "    requires true\n= x\n"
+    "def main(): Void = ()\n"
+    + pad60
+)
+extra_prefix = (
+    "def (Eq z) => extra0(v: z): z\n    requires true\n= v\n"
+    "def (Send k) => extra1(f: () ->[k] Int): Int\n    requires true\n= f()\n"
+    "def extra2(x: Int): Int = x + 1\n"
+    "def extra3(x: Int): Int = x + 2\n"
+)
+
+def norm_loc(text, file_path):
+    text = text.replace(str(file_path), "FILE").replace(file_path.name, "FILE")
+    text = re.sub(r"line \d+:", "line L:", text)
+    text = re.sub(r":\d+:\d+", ":L:C", text)
+    return text
+
+cases = [
+    ("first64", first64_src, "() ->[c] Int / e0"),
+    ("rigid64", rigid64_src, "Infinite type: 'a' occurs in 'List (a)'"),
+    ("eff_clash", eff_clash_src, "`x` has type `() ->[c] Int / e1`, expected `(Int, () -> Int / e0)`"),
+]
+
+for name, src, expected_substr in cases:
+    f_base = diag_dir / f"{name}.sdr"
+    f_pert = diag_dir / f"{name}_pert.sdr"
+    f_base.write_text(src, encoding="utf-8")
+    f_pert.write_text(extra_prefix + src, encoding="utf-8")
+    for mode, args in [
+        ("check", ["check", "--json"]),
+        ("emit", ["build", "-e", "-o", str(ll_out)]),
+        ("verify", ["verify"]),
+    ]:
+        normed = []
+        for fp in (f_base, f_pert):
+            runs = []
+            for j in ("1", "4", "8"):
+                env = dict(os.environ, SIDRA_CACHE_DIR=str(cache_dir), SIDRA_NO_COLOR="1", SIDRA_JOBS=j)
+                p = subprocess.run([SIDRA_BIN, *args, "--no-cache", "--no-project", str(fp)], env=env, text=True, capture_output=True)
+                assert p.returncode == 1, f"{name} {mode} {fp.name} J={j} unexpected rc={p.returncode}: {p.stdout} {p.stderr}"
+                combined = p.stdout + p.stderr
+                assert "$rig_" not in combined, f"{name} {mode} J={j} leaked $rig_:\n{combined}"
+                assert expected_substr in combined, f"{name} {mode} J={j} missing {expected_substr!r}:\n{combined}"
+                if mode == "check":
+                    payload = json.loads(p.stdout)
+                    assert payload["ok"] is False and len(payload["errors"]) >= 1
+                runs.append((p.stdout, p.stderr))
+            assert len(set(runs)) == 1, f"{name} {mode} {fp.name} DIFF across SIDRA_JOBS=1/4/8:\n{runs}"
+            normed.append(norm_loc(runs[0][0] + runs[0][1], fp))
+        assert normed[0] == normed[1], f"{name} {mode} DIFF after prepending unrelated defs:\nBASE:\n{normed[0]}\nPERT:\n{normed[1]}"
+print("p7_7_diag_var_norm_ok")
+PYEOF

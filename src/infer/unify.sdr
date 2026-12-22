@@ -15,7 +15,7 @@ use ast.{
     Span,
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, tyEffEmpty, mkEffCons, isEffEmptyType,
     isModeVarName, isEffVarName, freshSlotIsMode, freshSlotName, parseFreshTyVarSlot, parseCArrayLen, validateSimdArgsPartial,
-    isOpaqueCapName, mkOpaqueCapType,
+    isOpaqueCapName, mkOpaqueCapType, extractRigDisplayName,
     hasAnyTypeVar, materializeFreshVarsInType, materializeFreshVarsInConstraints,
     extractLabelTypeName, extractBoundaryLabelName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, sortUniqueStrings, assocLookup, forEachZip, tryZipForEach, typeToString, prettySymbolName, prettyType, typesEqual,
     ConstraintSpec, FunDep,
@@ -149,6 +149,7 @@ pub data PendingNumLit {
 pub data ExpectedOrigin {
     EoNone,
     EoAt(Span, String),
+    EoAtType(Span, String, Type, String),
 }
 
 /// Recorded concept/instance lookup performed by the solver while inferring a definition.
@@ -420,11 +421,11 @@ pub def prettyTypeForOrigin(sub: TySubst, ty: Type): String = {
         match zt {
             TyFresh(slot) -> match mapGet(sub.tsNumLitKind, slot) {
                 Some(isFl) -> if (isFl) "Float" else "Int",
-                None -> prettyType(zt),
+                None -> prettyType(normalizeDiagTypeVars(zt)),
             },
-            _ -> prettyType(zt),
+            _ -> prettyType(normalizeDiagTypeVars(zt)),
         }
-    } else prettyType(zt)
+    } else prettyType(normalizeDiagTypeVars(zt))
 }
 
 def tySubstUnwindAll(sub: TySubst): Void = {
@@ -1656,9 +1657,27 @@ pub def typeErrHint(sp: Span, msg: String, hint: String): String =
 pub def typeErrNotes(sp: Span, msg: String, notes: List DiagNote, hintOpt: Option String): String =
     formatSpanDiagNotes("Type error", sp, msg, notes, hintOpt)
 
+def originToNotesNorm(origin: ExpectedOrigin, norm: DiagTypeNorm): List DiagNote = match origin {
+    EoNone -> Nil,
+    EoAt(osp, omsg) -> [DiagNote { dnSpan: osp, dnMsg: omsg }],
+    EoAtType(osp, prefix, ty, suffix) -> [DiagNote {
+        dnSpan: osp,
+        dnMsg: prefix + prettyType(normalizeDiagTypeVarsWith(norm, ty)) + suffix,
+    }],
+}
+
+def originReserveUserVars(origin: ExpectedOrigin, norm: DiagTypeNorm): Void = match origin {
+    EoAtType(_, _, ty, _) -> diagTypeNormReserveUserVars(norm, ty),
+    _ -> (),
+}
+
 def originToNotes(origin: ExpectedOrigin): List DiagNote = match origin {
     EoNone -> Nil,
     EoAt(osp, omsg) -> [DiagNote { dnSpan: osp, dnMsg: omsg }],
+    EoAtType(osp, prefix, ty, suffix) -> [DiagNote {
+        dnSpan: osp,
+        dnMsg: prefix + prettyType(normalizeDiagTypeVars(ty)) + suffix,
+    }],
 }
 
 def typeMismatchErrWithOrigin(sp: Span, expected: String, found: String, origin: ExpectedOrigin): String = {
@@ -1666,6 +1685,27 @@ def typeMismatchErrWithOrigin(sp: Span, expected: String, found: String, origin:
     match diagSpanTerm(sp) {
         Some(term) -> formatSpanDiagNoNearNotes("Type error", sp, "`" + term + "` has type `" + found + "`, expected `" + expected + "`", notes, None),
         None -> formatSpanDiagNotes("Type error", sp, "expected `" + expected + "`, found `" + found + "`", notes, None),
+    }
+}
+
+def typeMismatchErrWithOriginTypes(sp: Span, expectedTy: Type, foundTy: Type, origin: ExpectedOrigin): String = {
+    let norm = diagTypeNormNew();
+    diagTypeNormReserveUserVars(norm, expectedTy);
+    diagTypeNormReserveUserVars(norm, foundTy);
+    originReserveUserVars(origin, norm);
+    match diagSpanTerm(sp) {
+        Some(term) -> {
+            let found = prettyType(normalizeDiagTypeVarsWith(norm, foundTy));
+            let expected = prettyType(normalizeDiagTypeVarsWith(norm, expectedTy));
+            let notes = originToNotesNorm(origin, norm);
+            formatSpanDiagNoNearNotes("Type error", sp, "`" + term + "` has type `" + found + "`, expected `" + expected + "`", notes, None)
+        },
+        None -> {
+            let expected = prettyType(normalizeDiagTypeVarsWith(norm, expectedTy));
+            let found = prettyType(normalizeDiagTypeVarsWith(norm, foundTy));
+            let notes = originToNotesNorm(origin, norm);
+            formatSpanDiagNotes("Type error", sp, "expected `" + expected + "`, found `" + found + "`", notes, None)
+        },
     }
 }
 
@@ -1933,63 +1973,159 @@ def occursInSlot(slot: Int, ty: Type): Bool = match ty {
     TyArr(m, eff, ps, r) -> occursInSlot(slot, m) || (match eff { TyVoid -> false, TyCon(_) -> false, _ -> occursInSlot(slot, eff) }) || occursInSlotList(slot, ps) || occursInSlot(slot, r),
 }
 
-def normalizeDiagTypeVarsRec(ty: Type, ren: Map String String, nextIdx: Cell Int, nextModeIdx: Cell Int, nextEffIdx: Cell Int): Type = match ty {
-    TyFresh(slot) -> normalizeDiagTypeVarsRec(TyVar(freshSlotName(slot)), ren, nextIdx, nextModeIdx, nextEffIdx),
-    TyVar(v) if (isModeVarName(v) && (parseFreshTyVarSlot(v) >= 0 || strStartsWith(v, ".$mg_"))) -> match mapGet(ren, v) {
+pub data DiagTypeNorm {
+    dtnRen: Map String String,
+    dtnUsed: Map String Bool,
+    dtnRigBases: Map String Bool,
+    dtnNextType: Cell Int,
+    dtnNextMode: Cell Int,
+    dtnNextEff: Cell Int,
+}
+
+pub def diagTypeNormNew(): DiagTypeNorm = DiagTypeNorm {
+    dtnRen: mapNew(),
+    dtnUsed: mapNew(),
+    dtnRigBases: mapNew(),
+    dtnNextType: cell 0,
+    dtnNextMode: cell 0,
+    dtnNextEff: cell 0,
+}
+
+def diagTypeNormReserveUserVars(norm: DiagTypeNorm, ty: Type): Void = match ty {
+    TyVar(v) -> {
+        let isGenFresh = strLen(v) > 0 && strByteAt(v, 0) == 46;
+        match extractRigDisplayName(v) {
+            Some(base) -> mapInsert(norm.dtnRigBases, base, true),
+            None ->
+                if (!isGenFresh) {
+                    mapInsert(norm.dtnUsed, v, true)
+                },
+        }
+    },
+    TyArr(mo, eff, ps, r) -> {
+        diagTypeNormReserveUserVars(norm, mo);
+        diagTypeNormReserveUserVars(norm, eff);
+        forEach(ps, p -> diagTypeNormReserveUserVars(norm, p));
+        diagTypeNormReserveUserVars(norm, r)
+    },
+    TyTuple(ts) -> forEach(ts, t -> diagTypeNormReserveUserVars(norm, t)),
+    TyComp(f, a) -> {
+        diagTypeNormReserveUserVars(norm, f);
+        diagTypeNormReserveUserVars(norm, a)
+    },
+    _ -> (),
+}
+
+def allocDiagFreshName(norm: DiagTypeNorm, prefix: String, displayPrefix: String, counter: Cell Int): String = {
+    let chosen = cell "";
+    while (@chosen == "") {
+        let idx = @counter;
+        counter <- idx + 1;
+        let idxStr = intToStr(idx);
+        let cand = prefix + idxStr;
+        let disp = displayPrefix + idxStr;
+        if (
+            !mapContains(norm.dtnUsed, cand)
+            && !mapContains(norm.dtnUsed, disp)
+            && !mapContains(norm.dtnRigBases, cand)
+            && !mapContains(norm.dtnRigBases, disp)
+        ) {
+            mapInsert(norm.dtnUsed, cand, true);
+            if (disp != cand) { mapInsert(norm.dtnUsed, disp, true) };
+            chosen <- cand
+        }
+    };
+    @chosen
+}
+
+def allocDiagRigName(norm: DiagTypeNorm, base: String): String =
+    if (!mapContains(norm.dtnUsed, base)) {
+        mapInsert(norm.dtnUsed, base, true);
+        base
+    } else {
+        let chosen = cell "";
+        let k = cell 1;
+        while (@chosen == "") {
+            let cand = base + intToStr(@k);
+            k <- @k + 1;
+            if (!mapContains(norm.dtnUsed, cand)) {
+                mapInsert(norm.dtnUsed, cand, true);
+                chosen <- cand
+            }
+        };
+        @chosen
+    }
+
+def normalizeDiagTypeVarsWith(norm: DiagTypeNorm, ty: Type): Type = match ty {
+    TyFresh(slot) -> normalizeDiagTypeVarsWith(norm, TyVar(freshSlotName(slot))),
+    TyVar(v) if (isModeVarName(v) && (parseFreshTyVarSlot(v) >= 0 || strStartsWith(v, ".$mg_"))) -> match mapGet(norm.dtnRen, v) {
         Some(nm) -> TyVar(nm),
         None -> {
-            let idx = @nextModeIdx;
-            nextModeIdx <- idx + 1;
-            let nm = "$m" + intToStr(idx);
-            mapInsert(ren, v, nm);
+            let nm = allocDiagFreshName(norm, "$m", "$m", norm.dtnNextMode);
+            mapInsert(norm.dtnRen, v, nm);
             TyVar(nm)
         },
     },
-    TyVar(v) if (isEffVarName(v) && strStartsWith(v, ".$e")) -> match mapGet(ren, v) {
+    TyVar(v) if (isEffVarName(v) && strStartsWith(v, ".$e")) -> match mapGet(norm.dtnRen, v) {
         Some(nm) -> TyVar(nm),
         None -> {
-            let idx = @nextEffIdx;
-            nextEffIdx <- idx + 1;
-            let nm = ".$e" + intToStr(idx);
-            mapInsert(ren, v, nm);
+            let nm = allocDiagFreshName(norm, ".$e", "e", norm.dtnNextEff);
+            mapInsert(norm.dtnRen, v, nm);
             TyVar(nm)
         },
     },
-    TyVar(v) if (strStartsWith(v, ".")) -> match mapGet(ren, v) {
+    TyVar(v) if (strStartsWith(v, ".")) -> match mapGet(norm.dtnRen, v) {
         Some(nm) -> TyVar(nm),
         None -> {
-            let idx = @nextIdx;
-            nextIdx <- idx + 1;
-            let nm = ".t" + intToStr(idx);
-            mapInsert(ren, v, nm);
+            let nm = allocDiagFreshName(norm, ".t", ".t", norm.dtnNextType);
+            mapInsert(norm.dtnRen, v, nm);
             TyVar(nm)
         },
+    },
+    TyVar(v) -> match extractRigDisplayName(v) {
+        Some(base) -> match mapGet(norm.dtnRen, v) {
+            Some(nm) -> TyVar(nm),
+            None -> {
+                let nm = allocDiagRigName(norm, base);
+                mapInsert(norm.dtnRen, v, nm);
+                TyVar(nm)
+            },
+        },
+        None -> ty,
     },
     TyArr(mo, eff, ps, r) -> TyArr(
-        normalizeDiagTypeVarsRec(mo, ren, nextIdx, nextModeIdx, nextEffIdx),
-        normalizeDiagTypeVarsRec(eff, ren, nextIdx, nextModeIdx, nextEffIdx),
-        listMap(ps, p -> normalizeDiagTypeVarsRec(p, ren, nextIdx, nextModeIdx, nextEffIdx)),
-        normalizeDiagTypeVarsRec(r, ren, nextIdx, nextModeIdx, nextEffIdx)
+        normalizeDiagTypeVarsWith(norm, mo),
+        normalizeDiagTypeVarsWith(norm, eff),
+        listMap(ps, p -> normalizeDiagTypeVarsWith(norm, p)),
+        normalizeDiagTypeVarsWith(norm, r)
     ),
-    TyTuple(ts) -> TyTuple(listMap(ts, t -> normalizeDiagTypeVarsRec(t, ren, nextIdx, nextModeIdx, nextEffIdx))),
+    TyTuple(ts) -> TyTuple(listMap(ts, t -> normalizeDiagTypeVarsWith(norm, t))),
     TyComp(f, a) -> TyComp(
-        normalizeDiagTypeVarsRec(f, ren, nextIdx, nextModeIdx, nextEffIdx),
-        normalizeDiagTypeVarsRec(a, ren, nextIdx, nextModeIdx, nextEffIdx)
+        normalizeDiagTypeVarsWith(norm, f),
+        normalizeDiagTypeVarsWith(norm, a)
     ),
     _ -> ty,
 }
 
-pub def normalizeDiagTypeVars(ty: Type): Type =
-    normalizeDiagTypeVarsRec(ty, mapNew(), cell 0, cell 0, cell 0)
+pub def normalizeDiagTypeVars(ty: Type): Type = {
+    let norm = diagTypeNormNew();
+    diagTypeNormReserveUserVars(norm, ty);
+    normalizeDiagTypeVarsWith(norm, ty)
+}
 
 pub def normalizeDiagTypePair(t1: Type, t2: Type): (Type, Type) = {
-    let ren: Map String String = mapNew();
-    let nextIdx = cell 0;
-    let nextModeIdx = cell 0;
-    let nextEffIdx = cell 0;
-    let n1 = normalizeDiagTypeVarsRec(t1, ren, nextIdx, nextModeIdx, nextEffIdx);
-    let n2 = normalizeDiagTypeVarsRec(t2, ren, nextIdx, nextModeIdx, nextEffIdx);
+    let norm = diagTypeNormNew();
+    diagTypeNormReserveUserVars(norm, t1);
+    diagTypeNormReserveUserVars(norm, t2);
+    let n1 = normalizeDiagTypeVarsWith(norm, t1);
+    let n2 = normalizeDiagTypeVarsWith(norm, t2);
     (n1, n2)
+}
+
+pub def normalizeDiagTypeList(tys: List Type): List Type = {
+    let norm = diagTypeNormNew();
+    forEach(tys, t -> diagTypeNormReserveUserVars(norm, t));
+    listMap(tys, t -> normalizeDiagTypeVarsWith(norm, t))
 }
 
 def bindFreshVarWithOrigin(
@@ -2034,10 +2170,9 @@ def bindFreshVarWithOrigin(
                     Ok(())
                 },
                 _ -> {
-                    let litDisp = if (isFl) "Float" else "Int";
-                    let otherDisp = prettyType(z);
-                    if (slotIsExpected) Err(typeMismatchErrWithOrigin(sp, litDisp, otherDisp, origin))
-                    else Err(typeMismatchErrWithOrigin(sp, otherDisp, litDisp, origin))
+                    let litTy = if (isFl) TyCon("Float") else TyCon("Int");
+                    if (slotIsExpected) Err(typeMismatchErrWithOriginTypes(sp, litTy, z, origin))
+                    else Err(typeMismatchErrWithOriginTypes(sp, z, litTy, origin))
                 },
             }
         },
@@ -2176,11 +2311,11 @@ pub def unifyTypesWithOrigin(subst: TySubst, a0: Type, b0: Type, sp: Span, origi
             Ok(())
         },
         (TyVoid, TyVoid) -> Ok(()),
-        (TyCon(voidA), TyVoid) -> if (voidA == "Void") Ok(()) else Err(typeMismatchErrWithOrigin(sp, prettyType(a), "Void", origin)),
-        (TyVoid, TyCon(voidB)) -> if (voidB == "Void") Ok(()) else Err(typeMismatchErrWithOrigin(sp, "Void", prettyType(b), origin)),
+        (TyCon(voidA), TyVoid) -> if (voidA == "Void") Ok(()) else Err(typeMismatchErrWithOriginTypes(sp, a, TyVoid, origin)),
+        (TyVoid, TyCon(voidB)) -> if (voidB == "Void") Ok(()) else Err(typeMismatchErrWithOriginTypes(sp, TyVoid, b, origin)),
         (TyCon(na), TyCon(nb)) ->
             if (na == nb) Ok(())
-            else Err(typeMismatchErrWithOrigin(sp, prettyType(a), prettyType(b), origin)),
+            else Err(typeMismatchErrWithOriginTypes(sp, a, b, origin)),
         (TyFresh(sa), TyFresh(sb)) ->
             if (sa == sb) Ok(())
             else bindFreshVarWithOrigin(subst, sa, b, sp, origin, true),
@@ -2226,7 +2361,7 @@ pub def unifyTypesWithOrigin(subst: TySubst, a0: Type, b0: Type, sp: Span, origi
             unifyTypesWithOrigin(subst, b1, b2, sp, origin)?;
             unifyTypesWithOrigin(subst, a1, a2, sp, origin)
         },
-        _ -> Err(typeMismatchErrWithOrigin(sp, prettyType(a), prettyType(b), origin)),
+        _ -> Err(typeMismatchErrWithOriginTypes(sp, a, b, origin)),
     }
 }
 
@@ -2320,13 +2455,16 @@ def unrollEffRowRec(
                 let prev = zonkType(subst, prev0);
                 if (isEffEmptyType(prev)) { tailOut <- Some(ty); Ok(()) }
                 else if (sameEffTailVar(prev, ty)) { tailOut <- Some(prev); Ok(()) }
-                else Err(formatSpanDiag("effect", sp, "effect row supports at most one row tail variable (found '" + prettyType(prev) + "' and '" + prettyType(ty) + "')"))
+                else {
+                    let (np, nt) = normalizeDiagTypePair(prev, ty);
+                    Err(formatSpanDiag("effect", sp, "effect row supports at most one row tail variable (found '" + prettyType(np) + "' and '" + prettyType(nt) + "')"))
+                }
             },
         },
         _ -> {
             let (en, ts) = unrollEffAtom(ty);
             if (en == "$EffEmpty") Ok(())
-            else if (en == "") Err(typeMismatchErrWithOrigin(sp, "effect row", prettyType(ty), origin))
+            else if (en == "") Err(typeMismatchErrWithOrigin(sp, "effect row", prettyType(normalizeDiagTypeVars(ty)), origin))
             else match mapGet(entriesAcc, en) {
                 Some(prevTs) -> unifyTypeListsWithOrigin(subst, prevTs, ts, sp, origin),
                 None -> { mapInsert(entriesAcc, en, ts); Ok(()) },
@@ -2405,10 +2543,10 @@ pub def unifyEffRowsWithOrigin(
             partitionEffEntries(subst, es1, es2, only1Rev, only2Rev, sp, origin)?;
             let only1 = listRev(@only1Rev);
             let only2 = listRev(@only2Rev);
-            let rowErr = () -> Err(typeMismatchErrWithOrigin(
+            let rowErr = () -> Err(typeMismatchErrWithOriginTypes(
                 sp,
-                prettyType(mkCanonicalEffRow(es1, t1Opt)),
-                prettyType(mkCanonicalEffRow(es2, t2Opt)),
+                mkCanonicalEffRow(es1, t1Opt),
+                mkCanonicalEffRow(es2, t2Opt),
                 origin
             ));
             match (only1, only2) {
@@ -2966,12 +3104,12 @@ def flowTypesWithOriginDirs(
                 Ok(())
             },
             (TyVoid, TyVoid) -> Ok(()),
-            (TyCon(voidA), TyVoid) -> if (voidA == "Void") Ok(()) else Err(typeMismatchErrWithOrigin(sp, prettyType(a), "Void", origin)),
-            (TyVoid, TyCon(voidB)) -> if (voidB == "Void") Ok(()) else Err(typeMismatchErrWithOrigin(sp, "Void", prettyType(b), origin)),
+            (TyCon(voidA), TyVoid) -> if (voidA == "Void") Ok(()) else Err(typeMismatchErrWithOriginTypes(sp, a, TyVoid, origin)),
+            (TyVoid, TyCon(voidB)) -> if (voidB == "Void") Ok(()) else Err(typeMismatchErrWithOriginTypes(sp, TyVoid, b, origin)),
             (TyCon(na), TyCon(nb)) ->
                 if (na == nb) Ok(())
                 else if (isModeTypeArg(a) && isModeTypeArg(b)) flowCap(ctx, a, b, capDir, sp)
-                else Err(typeMismatchErrWithOrigin(sp, prettyType(a), prettyType(b), origin)),
+                else Err(typeMismatchErrWithOriginTypes(sp, a, b, origin)),
             (TyFresh(sa), TyFresh(sb)) ->
                 if (sa == sb) Ok(())
                 else if (freshSlotIsMode(sa) || freshSlotIsMode(sb)) flowCap(ctx, a, b, capDir, sp)
@@ -3054,7 +3192,7 @@ def flowTypesWithOriginDirs(
                 } else flowTypeListsWithOriginDirs(ctx, es1, es2, capDir, effDir, sp, origin)
             },
             (TyComp(TyCon(nm1), arg1), TyComp(TyCon(nm2), arg2)) ->
-                if (nm1 != nm2) Err(typeMismatchErrWithOrigin(sp, prettyType(a), prettyType(b), origin))
+                if (nm1 != nm2) Err(typeMismatchErrWithOriginTypes(sp, a, b, origin))
                 else {
                     let vCap = match builtinTyConArgVariance(nm1, 0) {
                         Some(bv) -> bv,
@@ -3120,7 +3258,7 @@ def flowTypesWithOriginDirs(
                     })
                 }
             },
-            _ -> Err(typeMismatchErrWithOrigin(sp, prettyType(a), prettyType(b), origin)),
+            _ -> Err(typeMismatchErrWithOriginTypes(sp, a, b, origin)),
         }
     }
 
