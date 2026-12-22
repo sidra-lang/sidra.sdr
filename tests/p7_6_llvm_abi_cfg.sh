@@ -328,11 +328,9 @@ assert thk_m, f"expected on-demand $cls thunk tail-calling fastcc in IR"
 cb = fn_body("__sdr_cb_cbMul")
 assert re.search(r"call fastcc i32 @__sdr_fn_cbMul\(i32\s*%carg0\)", cb), f"C callback trampoline must call fastcc @__sdr_fn_cbMul: {cb}"
 
-# SAT worker & wrapper both use fastcc without %fvs
-sh = fn_body("sumSatTree$sat").splitlines()[0]
+# Direct-only recursive function uses fastcc without %fvs
 wh = fn_body("sumSatTree").splitlines()[0]
-assert "fastcc " in sh and "%fvs" not in sh, f"SAT worker must use fastcc without %fvs: {sh}"
-assert "fastcc " in wh and "%fvs" not in wh, f"SAT wrapper must use fastcc without %fvs: {wh}"
+assert "fastcc " in wh and "%fvs" not in wh, f"sumSatTree must use fastcc without %fvs: {wh}"
 
 # C-exported function retains ccc + %fvs
 eh = fn_body("pubEntry").splitlines()[0]

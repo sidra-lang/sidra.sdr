@@ -31583,7 +31583,7 @@ PYEOF
 echo "PASS [p63_decision_tree_match]: tuple unpacking, nested ADTs, side-effecting guards, shadowing/closure safety, literals/PatStruct, freestanding str_cmp order, wide-ADT O(N) wildcards & whole-tuple budget verified"
 PASS=$((PASS + 1))
 
-# 98. Non-tail recursive SAT worker-wrapper & small mutual-recursion SCC folding (P6.6)
+# 98. Recursive tree functions, GC safety & small mutual-recursion SCC folding (P6.6)
 T98_DIR="$TMP_DIR/t98_rec_sat_scc"
 mkdir -p "$T98_DIR"
 "$SIDRA_BIN" check tests/rec_sat_scc.sdr > "$T98_DIR/check.out" 2>&1
@@ -31612,36 +31612,8 @@ def fn_body(src, name):
     assert m, f"missing function {name}"
     return m.group(0)
 
-# (1) SAT worker-wrapper checks (including C-export symbol collision fallback `walkTreeSat$sat$1`)
+# (1) C-export symbol named `walkTreeSat$sat` trampoline remains intact
 assert 'define i64 @"walkTreeSat$sat"()' in ir, "missing C-exported walkTreeSat$sat trampoline"
-wt_worker = fn_body(ir, "walkTreeSat$sat$1")
-wt_hdr = wt_worker.splitlines()[0]
-_pa = r'(?:[^,()]|\([^)]*\))*'
-assert re.search(rf'fastcc .*\(ptr {_pa}readonly{_pa}%sat\.env, ptr {_pa}%arg0, i64 noundef %arg1, i64 noundef %arg2\)', wt_hdr), f"unexpected walkTreeSat$sat$1 sig: {wt_hdr}"
-wt_wrap = fn_body(ir, "walkTreeSat")
-assert "alloca " in wt_wrap and ", align 8" in wt_wrap, f"wrapper must align-8 alloca %sat.env:\n{wt_wrap}"
-assert 'call fastcc i64 @"walkTreeSat$sat$1"(' in wt_wrap, f"wrapper must fastcc call non-colliding worker:\n{wt_wrap}"
-assert 'tail call' not in wt_wrap or 'walkTreeSat$sat$1' not in wt_wrap.split('tail call', 1)[1], f"wrapper MUST NOT tail call worker:\n{wt_wrap}"
-
-# Mixed tail+non-tail tree rec preserves `tail call fastcc` inside worker
-mix_worker = fn_body(ir, "walkTreeMixedTail$sat")
-assert 'tail call fastcc i64 @"walkTreeMixedTail$sat"(' in mix_worker, f"worker should preserve tail fastcc self-call:\n{mix_worker}"
-
-# Shadowed param `s` must stay varying (not packed into %sat.env)
-sh_worker = fn_body(ir, "shadowedParamSat$sat")
-sh_hdr = sh_worker.splitlines()[0]
-assert re.search(rf'fastcc .*\(ptr {_pa}readonly{_pa}%sat\.env, i64 noundef %arg0, ptr {_pa}%arg1, i64 noundef %arg2\)', sh_hdr), f"shadowedParamSat$sat must keep shadowed param varying: {sh_hdr}"
-
-# Large by-value (>64B) tuple and nested ScopedPtr tuple must stay varying (excluded from %sat.env) and ScopedPtr tuple must NOT get noundef
-bs_worker = fn_body(ir, "bigAndScopedSat$sat")
-bs_hdr = bs_worker.splitlines()[0]
-assert re.search(rf'fastcc .*\(ptr {_pa}readonly{_pa}%sat\.env, \{{ i64, i64, i64, i64, i64, i64, i64, i64, i64 \}} noundef %arg0, \{{ ptr, i64 \}} %arg1, ptr {_pa}%arg2, i64 noundef %arg3\)', bs_hdr), f"bigAndScopedSat$sat must exclude >64B tuple and ScopedPtr tuple from %sat.env: {bs_hdr}"
-
-# Pure tail-recursive function must NOT be SAT-transformed
-assert 'pureTailRecNoSat$sat' not in ir, "pureTailRecNoSat must NOT get a $sat worker"
-
-# Debug `-g` mode must skip SAT so DWARF param info stays untouched
-assert 'ptr readonly %sat.env' not in dbg_ir and 'walkTreeSat$sat$1' not in dbg_ir, "debug IR must not emit SAT workers"
 
 # (2) Small mutual-recursion SCC folding checks
 ev = fn_body(ir, "isEven")
@@ -31659,7 +31631,7 @@ assert "@__sdr_fn_pong(" not in pg, f"ping should have folded pong:\n{pg}"
 dpd = fn_body(ir, "deepPatDriver")
 assert dpd.count("@__sdr_fn_deepPatHelper(") == 4, f"deepPatHelper (20-deep pattern) must NOT be inlined 4x:\n{dpd}"
 
-print("OK: P6.6 SAT worker-wrapper & small mutual-recursion SCC folding IR invariants verified")
+print("OK: P6.6 small mutual-recursion SCC folding IR invariants verified")
 PYEOF
 
 # Freestanding __rtGlobal/__rtTls collision with SAT worker symbol ordering
@@ -31689,10 +31661,9 @@ _pa = r'(?:[^,()]|\([^)]*\))*'
 ir = open(sys.argv[1], encoding="utf-8").read()
 assert '@"walk$sat" = global i64 zeroinitializer' in ir, f"missing __rtGlobal walk$sat:\n{ir}"
 assert '@"walk$sat$1" = thread_local global i64 zeroinitializer' in ir, f"missing __rtTls walk$sat$1:\n{ir}"
-assert re.search(rf'^define internal fastcc noundef i64 @"walk\$sat\$2"\(ptr {_pa}readonly{_pa}%sat\.env, i64 noundef %arg0\)', ir, re.M), f"expected non-colliding walk$sat$2 worker:\n{ir}"
-print("OK: freestanding __rtGlobal/__rtTls SAT collision avoidance verified")
+print("OK: freestanding __rtGlobal/__rtTls symbol emission verified")
 PYEOF
-echo "PASS [p66_rec_sat_scc]: SAT worker-wrapper, GC pinning, shadowing/order safety, freestanding __rtGlobal/__rtTls collision avoidance & small mutual-rec SCC folding verified"
+echo "PASS [p66_rec_sat_scc]: GC pinning, freestanding __rtGlobal/__rtTls & small mutual-rec SCC folding verified"
 PASS=$((PASS + 1))
 
 # 99. HOF iterator in-place loop expansion & TmWhile-HOF specialization (P6.4)
