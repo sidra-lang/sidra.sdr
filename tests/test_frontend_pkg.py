@@ -840,6 +840,125 @@ class Project(unittest.TestCase):
         self.assertNotIn("=> 71 : Int", o6, o6 + e6)
         self.assertGreaterEqual(e6.count("No instance of"), 2, o6 + e6)
 
+    def test_repl_weak_var_and_saved_def_session(self):
+        # Verify REPL weak-variable ambiguous constraint deferral/rejection against
+        # the real runtime heap (without a parallel abstract interpreter), glob-use
+        # shadowing via loader exports, mixed `:load` + orphan-instance ownership,
+        # self-recursive `let` lambdas, multiline input, panic recovery, and
+        # SIDRA_JOBS=1 vs 4 determinism.
+        def run_repl(lines, cwd, jobs="1"):
+            env = dict(
+                os.environ,
+                SIDRA_HOME=str(self.root / "home"),
+                SIDRA_CACHE_DIR=str(self.root / "cache"),
+                SIDRA_JOBS=jobs,
+            )
+            res = subprocess.run(
+                [SIDRA, "repl", "--no-project"],
+                cwd=cwd,
+                env=env,
+                input="\n".join(lines) + "\n:q\n",
+                capture_output=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            return res.stdout, res.stderr
+
+        # 1. Ambiguous weak constraints: lazy deferral vs eager rejection (incl.
+        #    closures inside Cells, real-heap strong update clearing a weak closure,
+        #    mutating an existing cell, local lambdas, IIFE, top-level defs, and :type).
+        weak_script = [
+            "concept Conv a b { def conv(x: a): b }",
+            'instance Conv Int String { def conv(x: Int): String = "s" }',
+            "instance Conv Int Bool { def conv(x: Int): Bool = true }",
+            "let c = cell None",
+            "c <- Some(conv(1))",
+            "let f = () -> { c <- Some(conv(1)); () }",
+            ":t f",
+            "let g = (x: Int) -> x + 1",
+            "g(41)",
+            "f()",
+            ":t f()",
+            "let h = () -> f()",
+            "h()",
+            "let box = cell Some(f)",
+            "match @box { Some(k) -> k(), None -> () }",
+            "let safe = () -> ()",
+            "let box2 = cell f",
+            "box2 <- safe",
+            "(@box2)()",
+            "let slot = cell (() -> ())",
+            "slot <- (() -> { c <- Some(conv(1)); () })",
+            "(@slot)()",
+            "{ let lfn = () -> { c <- Some(conv(1)); () }; 99 }",
+            "{ let lfn = () -> { c <- Some(conv(1)); () }; lfn() }",
+            "(() -> { c <- Some(conv(1)); () })()",
+            "def callConv(): Void = { c <- Some(conv(1)); () }",
+            "callConv()",
+            'let bad = () -> { c <- Some(conv("a")); () }',
+        ]
+        o_j1, e_j1 = run_repl(weak_script, self.app, jobs="1")
+        o_j4, e_j4 = run_repl(weak_script, self.app, jobs="4")
+        self.assertEqual((o_j1, e_j1), (o_j4, e_j4))
+        self.assertIn("=> 42 : Int", o_j1, o_j1 + e_j1)
+        self.assertIn("=> 99 : Int", o_j1, o_j1 + e_j1)
+        self.assertIn("f : () -> Void", o_j1, o_j1 + e_j1)
+        self.assertEqual(e_j1.count("Ambiguous constraint 'Conv'"), 9, o_j1 + e_j1)
+        self.assertIn("Unsatisfied constraint 'Conv'", e_j1, o_j1 + e_j1)
+        self.assertNotIn("unknown function", e_j1, o_j1 + e_j1)
+
+        # 2. Glob shadowing, mixed `:load` (data + aliased def) surviving shadow +
+        #    orphan check + `:reload`, self-recursive `let` lambda, multiline comment,
+        #    panic recovery, and `:reset`.
+        sess_dir = self.root / "repl_saved_defs"
+        sess_dir.mkdir()
+        mixed = sess_dir / "mixed.sdr"
+        mixed.write_text(
+            "pub data Tag { v: Int }\n"
+            "pub def showTag(t: Tag): String = txt(t.v)\n"
+        )
+        o2, e2 = run_repl([
+            "use std.str.*",
+            "let intToStr = 99",
+            'strLen("hello")',
+            "use std.str.intToStr as txt",
+            f":load {mixed}",
+            "let txt = 42",
+            "(showTag(Tag { v: 7 }), txt)",
+            "use std.show.{Show, show}",
+            "instance Show Tag { def show(t: Tag): String = showTag(t) }",
+            "show(Tag { v: 8 })",
+            "let fact = (n: Int) -> if (n <= 1) 1 else n * fact(n - 1)",
+            "fact(5)",
+            "/* multiline",
+            "   comment */ 10 + 20",
+            "def sumFor(xs: List Int): Int = { let s = cell 0; for k in xs { s <- @s + k }; @s }",
+            "sumFor([1, 2, 3, 4])",
+            "def tryOk(r: Result Int String): Result Int String = Ok(r? + 1)",
+            "tryOk(Ok(41))",
+            "def bndVal(): Int = boundary done { exit done 77 }",
+            "bndVal()",
+            "std.iter.range(0, 2)",
+            "let mc = cell 1",
+            '{ mc <- 5; panic("boom") }',
+            "@mc",
+            ":reset",
+            "mc",
+        ], sess_dir, jobs="4")
+        self.assertIn("=> 5 : Int", o2, o2 + e2)
+        self.assertIn('=> ("7", 42) : (String, Int)', o2, o2 + e2)
+        self.assertIn('=> "8" : String', o2, o2 + e2)
+        self.assertIn("=> 120 : Int", o2, o2 + e2)
+        self.assertIn("=> 30 : Int", o2, o2 + e2)
+        self.assertIn("=> 10 : Int", o2, o2 + e2)
+        self.assertIn("=> Ok(42) : std.result.Result Int String", o2, o2 + e2)
+        self.assertIn("=> 77 : Int", o2, o2 + e2)
+        self.assertIn("module 'std.iter' is not imported", e2, o2 + e2)
+        self.assertIn("Session reset.", o2, o2 + e2)
+        self.assertIn("boom", e2, o2 + e2)
+        self.assertIn("undefined name `mc`", e2, o2 + e2)
+
     def test_for_loop_invariant_outer_scope_module(self):
         # `for state in ... invariant (state.ok())` requires explicit `use state`,
         # and once imported evaluates `invariant` in the outer scope.
