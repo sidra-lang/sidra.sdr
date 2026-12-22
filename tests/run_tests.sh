@@ -10862,6 +10862,94 @@ assert_eq "anf_agg_inline_release" "150:11175|1234:321" "$("$TMP_DIR/t50_anf_agg
 "$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t50_anf_agg_dev$EXE_EXT" "$TMP_DIR/t50_anf_agg_inline.sdr"
 assert_eq "anf_agg_inline_dev" "150:11175|1234:321" "$("$TMP_DIR/t50_anf_agg_dev$EXE_EXT")"
 
+# Regression suite for core Big-O fixes:
+# - CoEnv undo-trail shadowing (alias target, closure fv, known data, sibling match arms)
+# - Binding-chain dead-elim & large lifted closure list
+# - Lazy Tarjan SCC reachability (forward chain, self-loop, mutual recursion, DAG diamond)
+# - Deep nested lambda cloning with shadowed/duplicate free vars
+# - Single-pass escape cell classification (stack vs captured/rebound/escaping/sibling branches)
+python3 - <<PYEOF > "$TMP_DIR/t50_core_bigo_regress.sdr"
+lines = []
+lines.append("use std.str.intToStr")
+lines.append("use std.option.{Some, None}")
+lines.append("use std.control.foldl")
+lines.append("")
+lines.append("def shadowAliasAndCls(): Int = {")
+lines.append("    let x = 10;")
+lines.append("    let a = x;")
+lines.append("    let f = (k: Int) -> k + x;")
+lines.append("    let p = (x, 4);")
+lines.append("    let inner = { let x = 99; a + f(1) + (match p { (u, v) -> u + v }) };")
+lines.append("    let armVal = match Some(3) {")
+lines.append("        Some(x) -> x + 100,")
+lines.append("        None -> x,")
+lines.append("    };")
+lines.append("    let dead = 1;")
+lines.append("    let dead2 = dead;")
+lines.append("    let log = cell 0;")
+lines.append("    let _ = { log <- 5; dead2 };")
+lines.append("    inner + armVal + a + f(2) + @log")
+lines.append("}")
+lines.append("")
+lines.append("def closureListSum(): Int = {")
+items = ", ".join(f"(v: Int) -> v + {i}" for i in range(180))
+lines.append(f"    let fs: List (Int -> Int) = [{items}];")
+lines.append("    foldl(fs, 0, (acc, g) -> acc + g(1))")
+lines.append("}")
+lines.append("")
+for i in range(40):
+    if i < 39:
+        lines.append(f"def ch{i}(n: Int): Int = ch{i+1}(n + 1)")
+    else:
+        lines.append(f"def ch{i}(n: Int): Int = n + 1")
+lines.append("def selfLoop(n: Int): Int = if (n <= 0) 0 else n + selfLoop(n - 1)")
+lines.append("def mutEven(n: Int): Int = if (n == 0) 1 else mutOdd(n - 1)")
+lines.append("def mutOdd(n: Int): Int = if (n == 0) 0 else mutEven(n - 1)")
+lines.append("def reachesCycle(n: Int): Int = mutEven(n) + selfLoop(n)")
+lines.append("def dagLeaf(n: Int): Int = n * 2")
+lines.append("def dagMidA(n: Int): Int = dagLeaf(n + 1)")
+lines.append("def dagMidB(n: Int): Int = dagLeaf(n + 2)")
+lines.append("def dagTop(n: Int): Int = dagMidA(n) + dagMidB(n)")
+lines.append("")
+lam = " -> ".join(f"(x{i}: Int)" for i in range(36))
+body = " + ".join(f"x{i}" for i in range(36))
+args = "".join(f"({i})" for i in range(36))
+lines.append(f"def deepLam(): Int = ({lam} -> {body}){args}")
+lines.append("")
+lines.append("def leakCell(c: Cell Int): Int = @c + 1")
+lines.append("def escapeCellsTest(k: Int, flag: Bool): Int = {")
+lines.append("    let acc = cell 0;")
+for i in range(32):
+    lines.append(f"    let c{i} = cell 0;")
+    lines.append(f"    while (@c{i} < k) {{ acc <- @acc + @c{i}; c{i} <- @c{i} + 1 }};")
+lines.append("    let cap = cell 7;")
+lines.append("    let capFn = () -> @cap + 3;")
+lines.append("    let leaked = cell 11;")
+lines.append("    let leakedV = leakCell(leaked);")
+lines.append("    let sib = if (flag) { let s = cell 2; s <- @s + 1; @s } else { let s = cell 9; s <- @s + 2; @s };")
+lines.append("    @acc + capFn() + leakedV + sib")
+lines.append("}")
+lines.append("")
+lines.append("def main(): Void = {")
+lines.append("    printLn(")
+lines.append('        intToStr(shadowAliasAndCls()) + ":"')
+lines.append('        + intToStr(closureListSum()) + ":"')
+lines.append('        + intToStr(ch0(0)) + ":"')
+lines.append('        + intToStr(reachesCycle(4)) + ":"')
+lines.append('        + intToStr(dagTop(3)) + ":"')
+lines.append('        + intToStr(deepLam()) + ":"')
+lines.append('        + intToStr(escapeCellsTest(3, true)) + ":"')
+lines.append('        + intToStr(escapeCellsTest(3, false))')
+lines.append("    )")
+lines.append("}")
+print("\n".join(lines))
+PYEOF
+EXPECTED_BIGO_CORE="165:16290:40:11:18:630:121:129"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t50_core_bigo_rel$EXE_EXT" "$TMP_DIR/t50_core_bigo_regress.sdr"
+assert_eq "core_bigo_regress_release" "$EXPECTED_BIGO_CORE" "$("$TMP_DIR/t50_core_bigo_rel$EXE_EXT")"
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t50_core_bigo_dev$EXE_EXT" "$TMP_DIR/t50_core_bigo_regress.sdr"
+assert_eq "core_bigo_regress_dev" "$EXPECTED_BIGO_CORE" "$("$TMP_DIR/t50_core_bigo_dev$EXE_EXT")"
+
 # Trap order: non-inlined callee with side-effecting right arg must trap on left arg div-by-zero BEFORE right arg prints "B"
 cat > "$TMP_DIR/t50_trap_order.sdr" << 'EOF'
 use std.str.intToStr
