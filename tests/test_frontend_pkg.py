@@ -841,11 +841,12 @@ class Project(unittest.TestCase):
         self.assertGreaterEqual(e6.count("No instance of"), 2, o6 + e6)
 
     def test_repl_weak_var_and_saved_def_session(self):
-        # Verify REPL weak-variable ambiguous constraint deferral/rejection against
-        # the real runtime heap (without a parallel abstract interpreter), glob-use
-        # shadowing via loader exports, mixed `:load` + orphan-instance ownership,
-        # self-recursive `let` lambdas, multiline input, panic recovery, and
-        # SIDRA_JOBS=1 vs 4 determinism.
+        # Verify REPL Option B tightened ambiguous weak-constraint rejection,
+        # saved-def root-scope precedence over prelude (P1-1), atomic `:load` /
+        # `:reload` validation without stale-AST shadowing (P1-2), multiline
+        # lex-error block integrity (P1-3), glob shadowing, private stdlib
+        # isolation for saved `for`/`?`/`boundary` defs, self-recursive `let`
+        # lambdas, panic recovery, and SIDRA_JOBS=1 vs 4 determinism.
         def run_repl(lines, cwd, jobs="1"):
             env = dict(
                 os.environ,
@@ -865,54 +866,167 @@ class Project(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             return res.stdout, res.stderr
 
-        # 1. Ambiguous weak constraints: lazy deferral vs eager rejection (incl.
-        #    closures inside Cells, real-heap strong update clearing a weak closure,
-        #    mutating an existing cell, local lambdas, IIFE, top-level defs, and :type).
-        weak_script = [
+        # 1. Option B: ambiguous active weak constraints are rejected immediately
+        #    at expression / `let` / `:type` / `def` prompts (zero side-effect
+        #    leakage), while `let c = cell None`, explicit type disambiguation,
+        #    unique weak constraint resolution, and polymorphic `def`s keep working.
+        ambig_prefix = [
             "concept Conv a b { def conv(x: a): b }",
             'instance Conv Int String { def conv(x: Int): String = "s" }',
             "instance Conv Int Bool { def conv(x: Int): Bool = true }",
             "let c = cell None",
-            "c <- Some(conv(1))",
-            "let f = () -> { c <- Some(conv(1)); () }",
-            ":t f",
-            "let g = (x: Int) -> x + 1",
-            "g(41)",
-            "f()",
-            ":t f()",
-            "let h = () -> f()",
-            "h()",
-            "let box = cell Some(f)",
-            "match @box { Some(k) -> k(), None -> () }",
-            "let safe = () -> ()",
-            "let box2 = cell f",
-            "box2 <- safe",
-            "(@box2)()",
-            "let slot = cell (() -> ())",
-            "slot <- (() -> { c <- Some(conv(1)); () })",
-            "(@slot)()",
-            "{ let lfn = () -> { c <- Some(conv(1)); () }; 99 }",
-            "{ let lfn = () -> { c <- Some(conv(1)); () }; lfn() }",
-            "(() -> { c <- Some(conv(1)); () })()",
-            "def callConv(): Void = { c <- Some(conv(1)); () }",
-            "callConv()",
-            'let bad = () -> { c <- Some(conv("a")); () }',
         ]
-        o_j1, e_j1 = run_repl(weak_script, self.app, jobs="1")
-        o_j4, e_j4 = run_repl(weak_script, self.app, jobs="4")
-        self.assertEqual((o_j1, e_j1), (o_j4, e_j4))
-        self.assertIn("=> 42 : Int", o_j1, o_j1 + e_j1)
-        self.assertIn("=> 99 : Int", o_j1, o_j1 + e_j1)
-        self.assertIn("f : () -> Void", o_j1, o_j1 + e_j1)
-        self.assertEqual(e_j1.count("Ambiguous constraint 'Conv'"), 9, o_j1 + e_j1)
-        self.assertIn("Unsatisfied constraint 'Conv'", e_j1, o_j1 + e_j1)
-        self.assertNotIn("unknown function", e_j1, o_j1 + e_j1)
+        for label, extra_lines, expected_out, expected_err in [
+            (
+                "eager_ambig",
+                ["c <- Some(conv(1))"],
+                None,
+                "error[type]: Ambiguous constraint 'Conv'",
+            ),
+            (
+                "deferred_lambda_rejected_immediately",
+                [
+                    "let ticks = cell 0",
+                    "let f = { ticks <- 1; () -> { c <- Some(conv(1)); () } }",
+                    "@ticks",
+                ],
+                "=> 0 : Int",
+                "error[type]: Ambiguous constraint 'Conv'",
+            ),
+            (
+                "type_cmd_ambig_lambda",
+                [":type (() -> { c <- Some(conv(1)); () })"],
+                None,
+                "error[type]: Ambiguous constraint 'Conv'",
+            ),
+            (
+                "def_capturing_ambig_weak_tv",
+                ["def callConv(): Void = { c <- Some(conv(1)); () }"],
+                None,
+                "error[type]: Ambiguous constraint 'Conv'",
+            ),
+            (
+                "unsatisfied_weak_constraint",
+                ['c <- Some(conv("a"))'],
+                None,
+                "error[type]: Unsatisfied constraint 'Conv'",
+            ),
+        ]:
+            with self.subTest(option_b=label):
+                o1, e1 = run_repl(ambig_prefix + extra_lines, self.app, jobs="1")
+                o4, e4 = run_repl(ambig_prefix + extra_lines, self.app, jobs="4")
+                self.assertEqual((o1, e1), (o4, e4))
+                self.assertIn(expected_err, e1, o1 + e1)
+                self.assertNotIn("unknown function", e1, o1 + e1)
+                if expected_out is not None:
+                    self.assertIn(expected_out, o1, o1 + e1)
 
-        # 2. Glob shadowing, mixed `:load` (data + aliased def) surviving shadow +
-        #    orphan check + `:reload`, self-recursive `let` lambda, multiline comment,
-        #    panic recovery, and `:reset`.
+        # Unaffected valid weak-var, unique-instance, and polymorphic-def workflows.
+        ok_script = ambig_prefix + [
+            "{ let s: String = conv(1); c <- Some(s) }",
+            "@c",
+            "concept Solo a b { def solo(x: a): b }",
+            'instance Solo Int String { def solo(x: Int): String = "uniq" }',
+            "let sc = cell None",
+            "sc <- Some(solo(1))",
+            "@sc",
+            "def (Conv Int b) => polyConv(): b = conv(1)",
+            "let ps: String = polyConv()",
+            "let pb: Bool = polyConv()",
+        ]
+        o_ok1, e_ok1 = run_repl(ok_script, self.app, jobs="1")
+        o_ok4, e_ok4 = run_repl(ok_script, self.app, jobs="4")
+        self.assertEqual((o_ok1, e_ok1), (o_ok4, e_ok4))
+        self.assertEqual(e_ok1.strip(), "", o_ok1 + e_ok1)
+        self.assertIn('=> Some("s")', o_ok1, o_ok1)
+        self.assertIn('=> Some("uniq")', o_ok1, o_ok1)
+        self.assertIn('let ps : String = "s"', o_ok1, o_ok1)
+        self.assertIn("let pb : Bool = true", o_ok1, o_ok1)
+
+        # 2. P1-1: saved `def` and pure-def `:load` shadow prelude (`len`, `map`, `range`).
         sess_dir = self.root / "repl_saved_defs"
         sess_dir.mkdir()
+        o_len, e_len = run_repl([
+            "def len(xs: List Int): Int = 99",
+            "len([1, 2])",
+            ":info len",
+            ":type len",
+            "def wrap(): Int = len([3])",
+            "wrap()",
+            "def map(): Int = 101",
+            "map()",
+            "def range(): Int = 202",
+            "range()",
+        ], sess_dir, jobs="4")
+        self.assertEqual(e_len.strip(), "", o_len + e_len)
+        self.assertEqual(o_len.count("=> 99 : Int"), 2, o_len)
+        self.assertIn("def len : (List Int) -> Int", o_len)
+        self.assertIn("len : (List Int) -> Int", o_len)
+        self.assertIn("=> 101 : Int", o_len)
+        self.assertIn("=> 202 : Int", o_len)
+
+        len_load = sess_dir / "lenload.sdr"
+        len_load.write_text("def len(xs: List Int): Int = 81\n")
+        o_ll, e_ll = run_repl([f":load {len_load}", "len([1, 2])"], sess_dir, jobs="4")
+        self.assertEqual(e_ll.strip(), "", o_ll + e_ll)
+        self.assertIn("=> 81 : Int", o_ll)
+
+        # 3. P1-2: `:load` validates new file definitions without stale-AST override
+        #    and commits atomically (rejected files keep prior state and lastFile).
+        bad_type = sess_dir / "badtype.sdr"
+        bad_type.write_text("def pick(): Int = false\ndef extra(): Int = 42\n")
+        o_bt, e_bt = run_repl([
+            "def pick(): Int = 1",
+            f":load {bad_type}",
+            "pick()",
+            "extra()",
+            ":reload",
+        ], sess_dir, jobs="4")
+        self.assertNotIn("Loaded ", o_bt, o_bt + e_bt)
+        self.assertIn("=> 1 : Int", o_bt, o_bt + e_bt)
+        self.assertIn("has type `Bool`, expected `Int`", e_bt, o_bt + e_bt)
+        self.assertIn("undefined name `extra`", e_bt, o_bt + e_bt)
+        self.assertIn("no file loaded yet", e_bt, o_bt + e_bt)
+
+        dup_load = sess_dir / "dupreload.sdr"
+        dup_load.write_text("def pick(): Int = 20\n")
+        o_dup, e_dup = run_repl([
+            "def pick(): Int = 1",
+            f":load {dup_load}",
+            "pick()",
+            ":reload",
+            "pick()",
+        ], sess_dir, jobs="4")
+        self.assertEqual(e_dup.strip(), "", o_dup + e_dup)
+        self.assertEqual(o_dup.count("=> 20 : Int"), 2, o_dup)
+
+        # 4. P1-3: lex errors inside multiline blocks never execute subsequent body
+        #    lines as standalone top-level statements; invalid string escapes recover.
+        for label, bad_stmt in [
+            ("defBlock", "  let n = 12x;"),
+            ("escapeBlock", '  let s = "bad\\q";'),
+        ]:
+            with self.subTest(multiline_lex=label):
+                o_ml, e_ml = run_repl([
+                    "let x = cell 0",
+                    "def demo(): Void = {",
+                    bad_stmt,
+                    "  x <- 99",
+                    "}",
+                    "@x",
+                ], sess_dir, jobs="4")
+                self.assertIn("=> 0 : Int", o_ml, o_ml + e_ml)
+                self.assertNotIn("=> 99 : Int", o_ml, o_ml + e_ml)
+                self.assertIn("error[lex]:", e_ml, o_ml + e_ml)
+
+        o_esc, e_esc = run_repl(['"bad\\z"', "42"], sess_dir, jobs="4")
+        self.assertIn("=> 42 : Int", o_esc, o_esc + e_esc)
+        self.assertIn("error[lex]:", e_esc, o_esc + e_esc)
+
+        # 5. Glob shadowing, mixed `:load` (data + aliased def) surviving shadow +
+        #    orphan check + `:reload`, saved `for`/`?`/`boundary` defs with private
+        #    stdlib isolation, self-recursive `let` lambda, multiline comment,
+        #    panic recovery (distinct sentinel 777), and `:reset`.
         mixed = sess_dir / "mixed.sdr"
         mixed.write_text(
             "pub data Tag { v: Int }\n"
@@ -929,6 +1043,8 @@ class Project(unittest.TestCase):
             "use std.show.{Show, show}",
             "instance Show Tag { def show(t: Tag): String = showTag(t) }",
             "show(Tag { v: 8 })",
+            ":reload",
+            "showTag(Tag { v: 9 })",
             "let fact = (n: Int) -> if (n <= 1) 1 else n * fact(n - 1)",
             "fact(5)",
             "/* multiline",
@@ -941,7 +1057,7 @@ class Project(unittest.TestCase):
             "bndVal()",
             "std.iter.range(0, 2)",
             "let mc = cell 1",
-            '{ mc <- 5; panic("boom") }',
+            '{ mc <- 777; panic("boom") }',
             "@mc",
             ":reset",
             "mc",
@@ -949,11 +1065,14 @@ class Project(unittest.TestCase):
         self.assertIn("=> 5 : Int", o2, o2 + e2)
         self.assertIn('=> ("7", 42) : (String, Int)', o2, o2 + e2)
         self.assertIn('=> "8" : String', o2, o2 + e2)
+        self.assertIn('=> "9" : String', o2, o2 + e2)
         self.assertIn("=> 120 : Int", o2, o2 + e2)
         self.assertIn("=> 30 : Int", o2, o2 + e2)
         self.assertIn("=> 10 : Int", o2, o2 + e2)
         self.assertIn("=> Ok(42) : std.result.Result Int String", o2, o2 + e2)
         self.assertIn("=> 77 : Int", o2, o2 + e2)
+        self.assertIn("=> 777 : Int", o2, o2 + e2)
+        self.assertIn("`txt(t.v)` has type `(Int) -> _`, expected `Int`", e2, o2 + e2)
         self.assertIn("module 'std.iter' is not imported", e2, o2 + e2)
         self.assertIn("Session reset.", o2, o2 + e2)
         self.assertIn("boom", e2, o2 + e2)
