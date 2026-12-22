@@ -1010,4 +1010,173 @@ if [ "$AT_STRESS" != "$AT_OUT" ]; then
     exit 1
 fi
 
+echo "=== 10. Pinned non-moving slab invariant for CancelHandle/MVar/ForeignPtr under nursery evacuation ==="
+cat > "$TMP_DIR/pinned_conc_evac.c" << 'EOF'
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "gc.h"
+#include "sdr_conc.h"
+
+extern void *sdr_cancel_new(void);
+extern int64_t sdr_cancel_live_count(void);
+extern void *sdr_mvar_new(void *init_box, int32_t is_full);
+
+static volatile int fp_cleanup_count = 0;
+static void fp_cleanup(void *arg) {
+    (void)arg;
+    fp_cleanup_count++;
+}
+
+__attribute__((noinline)) static void fill_sparse_nursery(void) {
+    for (int g = 0; g < 1100; ++g) {
+        uintptr_t *dead = (uintptr_t *)gc_alloc_atomic_uninit(224);
+        dead[0] = (uintptr_t)g;
+    }
+}
+
+__attribute__((noinline)) static void scrub_stack(void) {
+    volatile uint64_t pad[512];
+    for (int i = 0; i < 512; ++i) pad[i] = 0;
+    (void)pad[0];
+}
+
+__attribute__((noinline)) static void alloc_handles_in_holders(
+    void **cancel_holder,
+    void **mvar_holder,
+    void **fp_holder,
+    uintptr_t *expected_cancel,
+    uintptr_t *expected_mvar,
+    uintptr_t *expected_fp
+) {
+    for (int i = 0; i < 24; ++i) {
+        fill_sparse_nursery();
+        void *ch = sdr_cancel_new();
+        assert(ch != NULL);
+        cancel_holder[i] = ch;
+        expected_cancel[i] = (uintptr_t)ch ^ 0x5a5a5a5a5a5a5a5aULL;
+
+        fill_sparse_nursery();
+        void *mv = sdr_mvar_new(NULL, 0);
+        assert(mv != NULL);
+        mvar_holder[i] = mv;
+        expected_mvar[i] = (uintptr_t)mv ^ 0xa5a5a5a5a5a5a5a5ULL;
+
+        fill_sparse_nursery();
+        void *fp = gc_foreign_ptr_new((void *)(uintptr_t)(0x1000 + i), fp_cleanup, 64);
+        assert(fp != NULL);
+        fp_holder[i] = fp;
+        expected_fp[i] = (uintptr_t)fp ^ 0x3c3c3c3c3c3c3c3cULL;
+    }
+    gc_write_barrier(cancel_holder);
+    gc_write_barrier(mvar_holder);
+    gc_write_barrier(fp_holder);
+}
+
+int main(void) {
+    int anchor = 0;
+    gc_init_with_stack(131072, &anchor);
+    gc_enable_generational();
+
+    /* Exact pointer masks keeping 24 CancelHandles, 24 MVars, and 24 ForeignPtrs alive */
+    uint64_t mask24 = (1ULL << 24) - 1ULL;
+    void **cancel_holder = (void **)gc_alloc_masked(24 * sizeof(void *), mask24);
+    void **mvar_holder = (void **)gc_alloc_masked(24 * sizeof(void *), mask24);
+    void **fp_holder = (void **)gc_alloc_masked(24 * sizeof(void *), mask24);
+    int64_t h_cancel = gc_handle_new(cancel_holder);
+    int64_t h_mvar = gc_handle_new(mvar_holder);
+    int64_t h_fp = gc_handle_new(fp_holder);
+
+    uintptr_t expected_cancel[24];
+    uintptr_t expected_mvar[24];
+    uintptr_t expected_fp[24];
+    alloc_handles_in_holders(cancel_holder, mvar_holder, fp_holder, expected_cancel, expected_mvar, expected_fp);
+    cancel_holder = NULL;
+    mvar_holder = NULL;
+    fp_holder = NULL;
+
+    /* Create 96 retained sparse nurseries (>64 threshold, >=16 MiB reclaim) so evacuation MUST trigger */
+    int64_t pin_handles[96];
+    void **pin_holder = (void **)gc_alloc_masked(64 * sizeof(void *), UINT64_MAX);
+    void **pin_holder2 = (void **)gc_alloc_masked(32 * sizeof(void *), (1ULL << 32) - 1ULL);
+    pin_handles[0] = gc_handle_new(pin_holder);
+    pin_handles[1] = gc_handle_new(pin_holder2);
+    for (int i = 0; i < 96; ++i) {
+        fill_sparse_nursery();
+        uintptr_t *pin = (uintptr_t *)gc_alloc_masked(24, 0);
+        pin[0] = (uintptr_t)(0xfeed0000 + i);
+        if (i < 64) pin_holder[i] = pin;
+        else pin_holder2[i - 64] = pin;
+    }
+    gc_write_barrier(pin_holder);
+    gc_write_barrier(pin_holder2);
+    pin_holder = NULL;
+    pin_holder2 = NULL;
+    scrub_stack();
+
+    assert(sdr_cancel_live_count() == 24);
+    gc_collect_major();
+    assert(sdr_cancel_live_count() == 24);
+    /* Force a second round with 96 more sparse nurseries so evac definitely moves movable objects */
+    void **pin_holder3 = (void **)gc_alloc_masked(64 * sizeof(void *), UINT64_MAX);
+    void **pin_holder4 = (void **)gc_alloc_masked(32 * sizeof(void *), (1ULL << 32) - 1ULL);
+    pin_handles[2] = gc_handle_new(pin_holder3);
+    pin_handles[3] = gc_handle_new(pin_holder4);
+    for (int i = 0; i < 96; ++i) {
+        fill_sparse_nursery();
+        uintptr_t *pin = (uintptr_t *)gc_alloc_atomic_uninit(24);
+        pin[0] = (uintptr_t)(0xcafe0000 + i);
+        if (i < 64) pin_holder3[i] = pin;
+        else pin_holder4[i - 64] = pin;
+    }
+    gc_write_barrier(pin_holder3);
+    gc_write_barrier(pin_holder4);
+    pin_holder3 = NULL;
+    pin_holder4 = NULL;
+    scrub_stack();
+    gc_collect_major();
+    assert(sdr_cancel_live_count() == 24);
+    gc_collect_major();
+    assert(sdr_cancel_live_count() == 24);
+    /* Assert movable objects were genuinely evacuated during the run */
+    assert(gc_evac_nurseries_reclaimed() > 0 && gc_evac_objects_moved() > 0);
+    for (int k = 0; k < 4; ++k) gc_handle_free(pin_handles[k]);
+
+    void **ch_arr = (void **)gc_handle_get(h_cancel);
+    void **mv_arr = (void **)gc_handle_get(h_mvar);
+    void **fp_arr = (void **)gc_handle_get(h_fp);
+    for (int i = 0; i < 24; ++i) {
+        uintptr_t orig_ch = expected_cancel[i] ^ 0x5a5a5a5a5a5a5a5aULL;
+        uintptr_t orig_mv = expected_mvar[i] ^ 0xa5a5a5a5a5a5a5a5ULL;
+        uintptr_t orig_fp = expected_fp[i] ^ 0x3c3c3c3c3c3c3c3cULL;
+        /* Handles MUST stay at their original non-moving slab addresses and match ConcHdr.gc_handle */
+        assert((uintptr_t)ch_arr[i] == orig_ch);
+        assert((uintptr_t)mv_arr[i] == orig_mv);
+        assert((uintptr_t)fp_arr[i] == orig_fp);
+        void *raw_ch = *(void **)ch_arr[i];
+        void *raw_mv = *(void **)mv_arr[i];
+        assert(raw_ch != NULL && *(void **)((uintptr_t)raw_ch + 8) == ch_arr[i]);
+        assert(raw_mv != NULL && *(void **)((uintptr_t)raw_mv + 8) == mv_arr[i]);
+        assert((uintptr_t)gc_foreign_ptr_get(fp_arr[i]) == (uintptr_t)(0x1000 + i));
+    }
+    assert(fp_cleanup_count == 0);
+    gc_handle_free(h_cancel);
+    gc_handle_free(h_mvar);
+    gc_handle_free(h_fp);
+    printf("OK: pinned_conc_evac cancel=24 mvar=24 fp=24 evac_recl=%lld evac_moved=%lld\n",
+           (long long)gc_evac_nurseries_reclaimed(), (long long)gc_evac_objects_moved());
+    return 0;
+}
+EOF
+# shellcheck disable=SC2086
+"$CC" $HOST_CC_TARGET -O2 -Iruntime/include "$TMP_DIR/pinned_conc_evac.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/pinned_conc_evac$EXE_EXT"
+PCE_OUT="$("$TMP_DIR/pinned_conc_evac$EXE_EXT")"
+echo "  $PCE_OUT"
+case "$PCE_OUT" in
+    OK:\ pinned_conc_evac*) ;;
+    *) echo "FAIL [pinned_conc_evac]: $PCE_OUT" >&2; exit 1 ;;
+esac
+
 echo "PASS [tlab_inline]: all per-function Fiber suspension & TLAB inlining tests passed"
