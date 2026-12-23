@@ -9,9 +9,14 @@ PYTHON="${PYTHON:-python3}"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_tagged_union_zst.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+HOST_CC_TARGET=""
 case "$(uname -s)" in
     Darwin)
         export MACOSX_DEPLOYMENT_TARGET=14.0
+        case "$(uname -m)" in
+            arm64|aarch64) HOST_CC_TARGET="-target arm64-apple-macosx14.0" ;;
+            x86_64|amd64)  HOST_CC_TARGET="-target x86_64-apple-macosx14.0" ;;
+        esac
         ;;
 esac
 
@@ -22,7 +27,7 @@ cmp_out() {
     diff -u "$expected_file" "$actual_file.lf"
 }
 
-echo "[1/5] Checking LLVM IR layout, zero-alloc, newtype transparency, ZST, 1B enum, tagless boxed ADT & rodata..."
+echo "[1/8] Checking LLVM IR layout, zero-alloc, newtype transparency, ZST, 1B enum, tagless boxed ADT & rodata..."
 cat > "$TMP_DIR/tu_layout.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
@@ -349,7 +354,7 @@ assert re.search(r"\bptr\s+@", sig_hs), f"HugeSum (>32B) should stay boxed ptr, 
 print("PASS [tu_ir_layout_and_zero_alloc]")
 PY
 
-echo "[2/5] Running mixed pointer+scalar GC stress & evacuating soundness test..."
+echo "[2/8] Running mixed pointer+scalar GC stress & evacuating soundness test..."
 cat > "$TMP_DIR/tu_gc_stress.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
@@ -561,7 +566,7 @@ GC_OUT="$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_EVAC
 test "$GC_OUT" = "GC_STRESS_OK"
 echo "PASS [tu_gc_stress_evac_soundness]"
 
-echo "[3/5] Running 4-backend & opt-level parity (Native -O2/-O0/-g, Eval, JS, WasmGC)..."
+echo "[3/8] Running 4-backend & opt-level parity (Native -O2/-O0/-g, Eval, JS, WasmGC)..."
 cat > "$TMP_DIR/tu_parity.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
@@ -680,7 +685,7 @@ else
     echo "PASS [tu_native_and_eval_parity]: Native(-O2/-O0/-g) + Eval (node not found)"
 fi
 
-echo "[4/5] Checking compiler invariants (order independence, DAG sharing, JOBS=1 vs JOBS=4)..."
+echo "[4/8] Checking compiler invariants (order independence, DAG sharing, JOBS=1 vs JOBS=4)..."
 # 4a. Declaration/variant/field order independence
 cat > "$TMP_DIR/tu_ord_a.sdr" << 'EOF'
 use std.str.intToStr
@@ -764,7 +769,7 @@ SIDRA_JOBS=4 "$SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/tu_j
 diff -u "$TMP_DIR/tu_j1.ll" "$TMP_DIR/tu_j4.ll"
 echo "PASS [tu_jobs_1_vs_4_determinism]"
 
-echo "[5/5] Checking cross-mode consistency (sidra check + --dump-core + Lean sidra-check)..."
+echo "[5/8] Checking cross-mode consistency (sidra check + --dump-core + Lean sidra-check)..."
 "$SIDRA_BIN" check --no-project "$TMP_DIR/tu_layout.sdr" >/dev/null
 "$SIDRA_BIN" check --no-project "$TMP_DIR/tu_gc_stress.sdr" >/dev/null
 "$SIDRA_BIN" build --no-project --no-cache --dump-core "$TMP_DIR/tu_layout.sdrcore" -e -o "$TMP_DIR/tu_layout_dc.ll" "$TMP_DIR/tu_layout.sdr"
@@ -774,5 +779,369 @@ if [ -x "formal/.lake/build/bin/sidra-check" ]; then
 else
     echo "PASS [tu_dump_core_ok] (formal sidra-check binary not present)"
 fi
+
+echo "[6/8] Checking freestanding P1-1 (4B C ABI pure enum in extern data) & P1-2 (CArray Ptr in UaTaggedOverlap)..."
+cat > "$TMP_DIR/fs_enum_carray.sdr" << 'EOF'
+pub data Mode { M0, M1, M2 }
+pub extern data Pair { m: Mode, c: Char }
+pub data ArrPtrUnion { AuPtrs(CArray N2 Ptr), AuInt(Int) }
+pub data ArrMixUnion { AmMix(CArray N2 (Int32, Ptr)), AmInt(Int) }
+
+extern "c_bump_pair" def cBumpPair(p: Pair): Pair
+
+pub extern "sdr_test_enum_cabi" def testEnumCAbi(mRaw: Int32, cIn: Char): Pair = {
+    let m = if (mRaw == 0i32) M0 else if (mRaw == 1i32) M1 else M2;
+    let p = Pair { m: m, c: cIn };
+    cBumpPair(p)
+}
+
+pub extern "sdr_test_carray_overlap" def testCArrayOverlap(useArr: Bool, p0: Ptr, p1: Ptr, n: Int): Int = {
+    let u1: ArrPtrUnion = if (useArr) {
+        let a: Cell (CArray N2 Ptr) = __rtAlloca();
+        __rtArrayElem(a, 0) <- p0;
+        __rtArrayElem(a, 1) <- p1;
+        AuPtrs(@a)
+    } else AuInt(n);
+    let r1 = match u1 {
+        AuPtrs(arr) -> {
+            let ca: Cell (CArray N2 Ptr) = __rtAlloca();
+            ca <- arr;
+            let q0: Cell Int = __rtPtrToCell(@__rtArrayElem(ca, 0));
+            let q1: Cell Int = __rtPtrToCell(@__rtArrayElem(ca, 1));
+            @q0 + @q1
+        },
+        AuInt(k) -> k * 10,
+    };
+    let u2: ArrMixUnion = if (useArr) {
+        let a: Cell (CArray N2 (Int32, Ptr)) = __rtAlloca();
+        __rtArrayElem(a, 0) <- (100i32, p0);
+        __rtArrayElem(a, 1) <- (200i32, p1);
+        AmMix(@a)
+    } else AmInt(n);
+    let r2 = match u2 {
+        AmMix(arr) -> {
+            let ca: Cell (CArray N2 (Int32, Ptr)) = __rtAlloca();
+            ca <- arr;
+            let (k0, raw0) = @__rtArrayElem(ca, 0);
+            let (k1, raw1) = @__rtArrayElem(ca, 1);
+            let q0: Cell Int = __rtPtrToCell(raw0);
+            let q1: Cell Int = __rtPtrToCell(raw1);
+            i32ToInt(k0) + i32ToInt(k1) + @q0 + @q1
+        },
+        AmInt(k) -> k * 20,
+    };
+    r1 + r2
+}
+EOF
+
+cat > "$TMP_DIR/fs_enum_carray_probe.c" << 'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+enum Mode { M0 = 0, M1 = 1, M2 = 2 };
+struct Pair { enum Mode m; unsigned char c; };
+
+struct Pair c_bump_pair(struct Pair p) {
+    struct Pair out;
+    out.m = (enum Mode)((p.m + 1) % 3);
+    out.c = (unsigned char)(p.c + 1);
+    return out;
+}
+
+extern struct Pair sdr_test_enum_cabi(int32_t mRaw, unsigned char cIn);
+extern int64_t sdr_test_carray_overlap(uint8_t useArr, void *p0, void *p1, int64_t n);
+
+int main(void) {
+    if (sizeof(struct Pair) != 8 || offsetof(struct Pair, c) != 4) {
+        fprintf(stderr, "unexpected C Pair layout: sz=%zu off=%zu\n", sizeof(struct Pair), offsetof(struct Pair, c));
+        return 1;
+    }
+    struct Pair p = sdr_test_enum_cabi(1, 'A');
+    int64_t a = 11, b = 22;
+    int64_t rArr = sdr_test_carray_overlap(1, &a, &b, 7);
+    int64_t rInt = sdr_test_carray_overlap(0, &a, &b, 7);
+    printf("%d:%c|%lld|%lld\n", (int)p.m, (char)p.c, (long long)rArr, (long long)rInt);
+    return 0;
+}
+EOF
+
+"$SIDRA_BIN" --freestanding --no-project -e "$TMP_DIR/fs_enum_carray.sdr" -o "$TMP_DIR/fs_enum_carray.ll"
+"$PYTHON" - "$TMP_DIR/fs_enum_carray.ll" << 'PY'
+import sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+assert "{ i32, i8 }" in ir, "freestanding Pair { m: Mode, c: Char } must lower to { i32, i8 } (8B, align 4)"
+print("PASS [tu_fs_enum_ir_4b]")
+PY
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/fs_enum_carray.ll" -x c "$TMP_DIR/fs_enum_carray_probe.c" -o "$TMP_DIR/fs_enum_carray_bin"
+FS_OUT="$("$TMP_DIR/fs_enum_carray_bin")"
+test "$FS_OUT" = "2:B|366|210"
+echo "PASS [tu_fs_enum_cabi_and_carray_overlap]: $FS_OUT"
+
+echo "[7/8] Checking P1-4 (Lean GC.lean rejects forged >64B tuple newtype) & P2-1 (tagless BigBoxed DWARF/LLDB)..."
+cat > "$TMP_DIR/tu_p14_p21.sdr" << 'EOF'
+use std.str.intToStr
+
+pub extern data BigCStruct {
+    c0: Int, c1: Int, c2: Int, c3: Int, c4: Int,
+    c5: Int, c6: Int, c7: Int, c8: Int,
+}
+pub data WrapBigC(BigCStruct)
+pub data WrapBigTuple((Int, Int, Int, Int, Int, Int, Int, Int, Int))
+pub data BigBoxed {
+    b0: Int, b1: Int, b2: Int, b3: Int, b4: Int,
+    b5: Int, b6: Int, b7: Int, b8: Int, b9: Int,
+}
+
+pub def useTypes(x: Int): Int = {
+    let wc = WrapBigC(BigCStruct { c0: x, c1: 1, c2: 2, c3: 3, c4: 4, c5: 5, c6: 6, c7: 7, c8: 8 });
+    let wt = WrapBigTuple((x, 1, 2, 3, 4, 5, 6, 7, 8));
+    let bb = BigBoxed { b0: 42, b1: 43, b2: 44, b3: 45, b4: 46, b5: 47, b6: 48, b7: 49, b8: 50, b9: 51 };
+    let v1 = match wc { WrapBigC(c) -> c.c0 + c.c8 };
+    let v2 = match wt { WrapBigTuple((a, _, _, _, _, _, _, _, z)) -> a + z };
+    v1 + v2 + bb.b0 + bb.b9
+}
+
+def main(): Void = printLn(intToStr(useTypes(10)))
+EOF
+
+"$SIDRA_BIN" build --no-project --no-cache --dump-core "$TMP_DIR/tu_p14_p21.sdrcore" -g --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/tu_p14_p21_dbg" "$TMP_DIR/tu_p14_p21.sdr"
+"$SIDRA_BIN" build --no-project --no-cache -g -e -o "$TMP_DIR/tu_p14_p21_dbg.ll" "$TMP_DIR/tu_p14_p21.sdr"
+test "$("$TMP_DIR/tu_p14_p21_dbg")" = "129"
+grep -q 'sdr_tagless_adt<BigBoxed>' "$TMP_DIR/tu_p14_p21_dbg.ll"
+
+if [ -x "formal/.lake/build/bin/sidra-check" ]; then
+    formal/.lake/build/bin/sidra-check "$TMP_DIR/tu_p14_p21.sdrcore" >/dev/null
+    "$PYTHON" - "$TMP_DIR/tu_p14_p21.sdrcore" "$TMP_DIR/tu_p14_forged.sdrcore" << 'PY'
+from pathlib import Path
+import re, sys
+core = Path(sys.argv[1]).read_text()
+assert '(adt-masks "WrapBigC" (vmask 0 unboxed))' in core, f"WrapBigC should be unboxed:\n{core}"
+forged = re.sub(r'\(adt-masks "WrapBigTuple"\s+\(vmask 0 \(tagless-mask 0\)\)\)', '(adt-masks "WrapBigTuple" (vmask 0 unboxed))', core, count=1)
+assert forged != core, f"expected WrapBigTuple boxed tagless-mask 0:\n{core}"
+Path(sys.argv[2]).write_text(forged)
+PY
+    if formal/.lake/build/bin/sidra-check "$TMP_DIR/tu_p14_forged.sdrcore" >"$TMP_DIR/tu_p14_forged.log" 2>&1; then
+        echo "FAIL [tu_p14_forged_tuple_newtype]: Lean sidra-check accepted forged unboxed 72B WrapBigTuple!" >&2
+        exit 1
+    fi
+    grep -q 'exceeds unboxed ABI limit' "$TMP_DIR/tu_p14_forged.log"
+    echo "PASS [tu_p14_lean_cstruct_vs_tuple_newtype]"
+fi
+
+if command -v lldb >/dev/null 2>&1; then
+    LLDB_SCRIPT="$(pwd)/tools/sidra_lldb.py"
+    LLDB_P21="$(lldb -b \
+        -o "command script import $LLDB_SCRIPT" \
+        -o "b tu_p14_p21.sdr:19" \
+        -o "run" \
+        -o "frame variable bb" \
+        "$TMP_DIR/tu_p14_p21_dbg" 2>&1 || true)"
+    if ! printf '%s' "$LLDB_P21" | grep -Fq 'b0=42'; then
+        echo "FAIL [tu_p21_lldb_tagless_bigboxed]: expected b0=42 in LLDB output:" >&2
+        printf '%s\n' "$LLDB_P21" >&2
+        exit 1
+    fi
+    if printf '%s' "$LLDB_P21" | grep -Fq 'tag=42'; then
+        echo "FAIL [tu_p21_lldb_tagless_bigboxed]: BigBoxed offset 0 misread as tag=42:" >&2
+        printf '%s\n' "$LLDB_P21" >&2
+        exit 1
+    fi
+    echo "PASS [tu_p21_lldb_tagless_bigboxed]: BigBoxed(b0=42, ...) verified"
+else
+    echo "PASS [tu_p21_dwarf_tagless_ir]: sdr_tagless_adt<BigBoxed> verified (lldb not installed)"
+fi
+
+echo "[8/8] Checking P2-2 (dynamic global union root, arrayNewZeroed, ImmArray, Vec/Map & tag 255)..."
+"$PYTHON" - "$TMP_DIR/tu_p22.sdr" << 'PY'
+import sys
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    f.write('''use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.str.intToStr
+use std.vec.{Vec, vecNew, vecPush, vecGet, vecLen}
+use std.map.{Map, mapNew, mapInsert, mapGet}
+
+pub data Marker { Marker }
+pub data Color6 { Red, Green, Blue, Cyan, Magenta, Yellow }
+pub data WrapStr(String)
+pub data BigBoxed {
+    b0: Int, b1: Int, b2: Int, b3: Int, b4: Int,
+    b5: Int, b6: Int, b7: Int, b8: Int, b9: Int,
+}
+pub data Token {
+    TokEof,
+    TokInt(Int),
+    TokFloat(Float),
+    TokIdent(String),
+    TokStr(String),
+    TokPair(String, Int),
+}
+''')
+    # 256-variant pure enum (tags 0..255)
+    enum_ctors = ", ".join(f"E{i}" for i in range(256))
+    f.write(f"pub data Enum256 {{ {enum_ctors} }}\n")
+    # 256-variant overlapping tagged union (tags 0..255, with payloads on 0, 127, 128, 254, 255)
+    u_ctors = []
+    for i in range(256):
+        if i == 0: u_ctors.append("U0")
+        elif i == 127: u_ctors.append("U127(Int)")
+        elif i == 128: u_ctors.append("U128(String)")
+        elif i == 254: u_ctors.append("U254(String, Int)")
+        elif i == 255: u_ctors.append("U255(String, Int)")
+        else: u_ctors.append(f"U{i}")
+    f.write("pub data Union256 { " + ", ".join(u_ctors) + " }\n")
+    f.write('''
+def mkDynTok(): Token = TokPair("dyn_global_" + intToStr(999), 0x10000A000)
+def gDynTok: Token = mkDynTok()
+
+def churn(n: Int): Int = {
+    let i = cell 0;
+    let s = cell 0;
+    while (@i < n) {
+        let t = "churn_" + intToStr(@i) + "_evac_pad";
+        s <- @s + strLen(t);
+        i <- @i + 1
+    };
+    @s
+}
+
+def evalE256(e: Enum256): Int = match e {
+    E0 -> 0,
+    E127 -> 127,
+    E128 -> 128,
+    E254 -> 254,
+    E255 -> 255,
+    _ -> -1,
+}
+
+def evalU256(u: Union256): String = match u {
+    U0 -> "u0",
+    U127(n) -> "u127:" + intToStr(n),
+    U128(s) -> "u128:" + s,
+    U254(s, n) -> "u254:" + s + ":" + intToStr(n),
+    U255(s, n) -> "u255:" + s + ":" + intToStr(n),
+    _ -> "other",
+}
+
+def main(): Void = {
+    let ok = cell true;
+
+    // 1. arrayNewZeroed on Token (all-zero tag 0), Result BigBoxed Int (non-zero default llvmZeroOverlapConst!),
+    //    and Result String Int (scanned pointer array, write-before-read String slot)
+    let zTok: MutArray Token = arrayNewZeroed(8);
+    let zBox: MutArray (Result BigBoxed Int) = arrayNewZeroed(8);
+    let zRes: MutArray (Result String Int) = arrayNewZeroed(8);
+    let _ = match arrayGet(zTok, 3) { TokEof -> (), _ -> { ok <- false } };
+    let _ = match arrayGet(zBox, 5) { Ok(bb) -> if (bb.b0 != 0 || bb.b9 != 0) { ok <- false }, Err(_) -> { ok <- false } };
+    arraySet(zRes, 5, Ok("zres_" + intToStr(55)));
+    arraySet(zRes, 6, Err(0x100007000));
+
+    // 2. ImmArray copy via arrayFreeze
+    let mArr: MutArray Token = arrayNew(64, TokEof);
+    let i = cell 0;
+    while (@i < 64) {
+        let idx = @i;
+        let tok = if (idx % 2 == 0) TokPair("imm_" + intToStr(idx), 0x100004000 + idx) else TokInt(0x1234560000 + idx);
+        arraySet(mArr, idx, tok);
+        i <- idx + 1
+    };
+    let imm: ImmArray Token = arrayFreeze(mArr);
+
+    // 3. Vec & Map storing overlapping unions, newtypes, ZST, enums
+    let vTok: Vec Token = vecNew();
+    let mTok: Map String Token = mapNew();
+    let mOpt: Map String (Option WrapStr) = mapNew();
+    let vZst: Vec Marker = vecNew();
+    let vCol: Vec Color6 = vecNew();
+    let j = cell 0;
+    while (@j < 64) {
+        let idx = @j;
+        let key = "k_" + intToStr(idx);
+        let tok = if (idx % 3 == 0) TokPair("v_" + intToStr(idx), 0x100008000 + idx)
+            else if (idx % 3 == 1) TokInt(0x10000B000 + idx)
+            else TokIdent("id_" + intToStr(idx));
+        vecPush(vTok, tok);
+        mapInsert(mTok, key, tok);
+        mapInsert(mOpt, key, if (idx % 2 == 0) Some(WrapStr("ws_" + intToStr(idx))) else None);
+        vecPush(vZst, Marker);
+        vecPush(vCol, if (idx % 2 == 0) Cyan else Yellow);
+        j <- idx + 1
+    };
+
+    // 4. Tag 255 (256-variant pure enum & overlapping union)
+    let e255: Enum256 = E255;
+    let u255: Union256 = U255("max_tag_" + intToStr(255), 0x10000F000);
+    let u128: Union256 = U128("mid_tag_" + intToStr(128));
+    let u127: Union256 = U127(12700);
+
+    // Force heavy evacuating GC cycles
+    let _ = churn(2000);
+
+    // Verify dynamic top-level global union root & arrayNewZeroed slots survived GC evacuation
+    let _ = match arrayGet(zRes, 5) { Ok(s) -> if (s != "zres_55") { ok <- false }, Err(_) -> { ok <- false } };
+    let _ = match arrayGet(zRes, 6) { Err(n) -> if (n != 0x100007000) { ok <- false }, Ok(_) -> { ok <- false } };
+    let _ = match arrayGet(zBox, 5) { Ok(bb) -> if (bb.b0 != 0 || bb.b9 != 0) { ok <- false }, Err(_) -> { ok <- false } };
+    let _ = match gDynTok {
+        TokPair(s, n) -> if (s != "dyn_global_999" || n != 0x10000A000) { ok <- false },
+        _ -> { ok <- false },
+    };
+
+    // Verify ImmArray survived GC evacuation
+    if (immArrayLen(imm) != 64) { ok <- false };
+    let k = cell 0;
+    while (@k < 64) {
+        let idx = @k;
+        let _ = match immArrayGet(imm, idx) {
+            TokPair(s, n) -> if (idx % 2 != 0 || s != "imm_" + intToStr(idx) || n != 0x100004000 + idx) { ok <- false },
+            TokInt(n) -> if (idx % 2 != 1 || n != 0x1234560000 + idx) { ok <- false },
+            _ -> { ok <- false },
+        };
+        k <- idx + 1
+    };
+
+    // Verify Vec & Map survived GC evacuation
+    if (vecLen(vTok) != 64 || vecLen(vZst) != 64 || vecLen(vCol) != 64) { ok <- false };
+    let m = cell 0;
+    while (@m < 64) {
+        let idx = @m;
+        let key = "k_" + intToStr(idx);
+        let checkTok = (t: Token) -> match t {
+            TokPair(s, n) -> idx % 3 == 0 && s == "v_" + intToStr(idx) && n == 0x100008000 + idx,
+            TokInt(n) -> idx % 3 == 1 && n == 0x10000B000 + idx,
+            TokIdent(s) -> idx % 3 == 2 && s == "id_" + intToStr(idx),
+            _ -> false,
+        };
+        let _ = match vecGet(vTok, idx) {
+            Some(t) -> if (!checkTok(t)) { ok <- false },
+            None -> { ok <- false },
+        };
+        let _ = match mapGet(mTok, key) {
+            Some(t) -> if (!checkTok(t)) { ok <- false },
+            None -> { ok <- false },
+        };
+        let _ = match mapGet(mOpt, key) {
+            Some(Some(WrapStr(s))) -> if (idx % 2 != 0 || s != "ws_" + intToStr(idx)) { ok <- false },
+            Some(None) -> if (idx % 2 != 1) { ok <- false },
+            None -> { ok <- false },
+        };
+        m <- idx + 1
+    };
+
+    // Verify tag 255 / 128 / 127
+    if (evalE256(E0) != 0 || evalE256(E127) != 127 || evalE256(E128) != 128 || evalE256(e255) != 255) { ok <- false };
+    if (evalU256(u255) != "u255:max_tag_255:4295028736") { ok <- false };
+    if (evalU256(u128) != "u128:mid_tag_128") { ok <- false };
+    if (evalU256(u127) != "u127:12700") { ok <- false };
+
+    printLn(if (@ok) "P22_ALL_OK" else "P22_FAIL")
+}
+''')
+PY
+"$SIDRA_BIN" build --no-project --no-cache -O2 --gc-verify --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/tu_p22_bin" "$TMP_DIR/tu_p22.sdr"
+P22_OUT="$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_EVAC_ALWAYS=1 "$TMP_DIR/tu_p22_bin")"
+test "$P22_OUT" = "P22_ALL_OK"
+echo "PASS [tu_p22_dyn_global_zeroed_imm_vec_map_tag255]"
 
 echo "All tagged-union + newtype/ZST/enum/tagless-ADT tests passed!"

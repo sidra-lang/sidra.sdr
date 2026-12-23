@@ -34,10 +34,10 @@ private def adtParityReg : FsAdtReg :=
 -- Overlapping unboxed 2-payload sum: 16 B (align 8); 20000 x 4096 = 1,250 MiB > 1 GiB -> rejected
 #guard fsTypeLayout adtParityReg 8 [] (.adt "Choice" []) == { size := 16, align := 8, overflow := false }
 #guard (fsTypeLayout adtParityReg 8 [] (.carray 20000 (.carray 4096 (.adt "Choice" [])))).overflow == true
--- Pure 2-variant nullary enum: 1 B (align 1); 20000 x 8192 = 156.25 MiB <= 1 GiB -> accepted
-#guard fsTypeLayout adtParityReg 8 [] (.adt "Shade" []) == { size := 1, align := 1, overflow := false }
+-- Pure 2-variant nullary enum in freestanding C ABI: 4 B (align 4); 20000 x 8192 = 625 MiB <= 1 GiB -> accepted
+#guard fsTypeLayout adtParityReg 8 [] (.adt "Shade" []) == { size := 4, align := 4, overflow := false }
 #guard fsTypeLayout adtParityReg 8 [] (.carray 20000 (.carray 8192 (.adt "Shade" []))) ==
-  { size := 163840000, align := 1, overflow := false }
+  { size := 655360000, align := 4, overflow := false }
 -- ZST single-ctor nullary ADT: 1 B (align 1)
 #guard fsTypeLayout adtParityReg 8 [] (.adt "Marker" []) == { size := 1, align := 1, overflow := false }
 -- Null-niche Option Ptr (8 B), Option (Wrap Ptr) (8 B via transparent newtype),
@@ -66,6 +66,23 @@ private def adtParityReg2 : FsAdtReg :=
   { size := 536870912, align := 2, overflow := false }
 #guard fsTypeLayout adtParityReg2 8 [] (.adt "BigSum" []) == { size := 24, align := 8, overflow := false }
 #guard fsTypeLayout adtParityReg2 8 [] (.adt "HugeSum" []) == { size := 8, align := 8, overflow := false }
+
+-- P1-4 parity: transparent newtype wrapping a >64B @repr(C) struct stays unboxed (72 B),
+-- while a transparent newtype wrapping a >64B ordinary tuple stays boxed (8 B).
+private def bigCStructReg : FsAdtReg :=
+  [ { name := "BigCStruct", typeParams := [], isCStruct := true,
+      variants := [List.replicate 9 (.scalar .int64)] },
+    { name := "WrapBigC", typeParams := [],
+      variants := [[.adt "BigCStruct" []]] },
+    { name := "WrapBigC2", typeParams := [],
+      variants := [[.adt "WrapBigC" []]] },
+    { name := "WrapBigTuple", typeParams := [],
+      variants := [[.tuple (List.replicate 9 (.scalar .int64))]] } ]
+
+#guard fsTypeLayout bigCStructReg 8 [] (.adt "BigCStruct" []) == { size := 72, align := 8, overflow := false }
+#guard fsTypeLayout bigCStructReg 8 [] (.adt "WrapBigC" []) == { size := 72, align := 8, overflow := false }
+#guard fsTypeLayout bigCStructReg 8 [] (.adt "WrapBigC2" []) == { size := 72, align := 8, overflow := false }
+#guard fsTypeLayout bigCStructReg 8 [] (.adt "WrapBigTuple" []) == { size := 8, align := 8, overflow := false }
 
 -- Candidate-unbox 1 GiB boundary parity:
 -- `OneBlock(Block)` (exact 1 GiB) boxes cleanly; `Package(Block, UInt16)` and `OptBlock = Empty | Full(Block)`

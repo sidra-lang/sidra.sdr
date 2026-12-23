@@ -333,10 +333,11 @@ structure LayoutResult where
     in one structural pass so nested generic instantiations (e.g. `Option (Option Ptr)`)
     evaluate type arguments before entering the outer ADT constructor. -/
 structure FsLayoutInfo where
-  lay64         : LayoutResult
-  layPtr        : LayoutResult
-  isNullable    : Bool
-  overlapLeaves : Option (List FsScalar) := none
+  lay64                : LayoutResult
+  layPtr               : LayoutResult
+  isNullable           : Bool
+  isTransparentCStruct : Bool := false
+  overlapLeaves        : Option (List FsScalar) := none
   deriving Repr, BEq, DecidableEq
 
 abbrev FsLayoutEnv := List (String × FsLayoutInfo)
@@ -546,15 +547,17 @@ theorem zstLayoutInfo_sound : FsLayoutInfoSound zstLayoutInfo :=
   ⟨⟨isPow2_one, fun _ => ⟨Nat.dvd_refl 1, by decide⟩⟩,
    ⟨isPow2_one, fun _ => ⟨Nat.dvd_refl 1, by decide⟩⟩⟩
 
+/-- Pure nullary enum layout in freestanding mode (`Int32`: 4 B, align 4), matching
+    freestanding C ABI `cAbiSizeAlignChecked` (`src/infer.sdr:9870`) and `layout.sdr`. -/
 def enumLayoutInfo : FsLayoutInfo :=
-  { lay64 := { size := 1, align := 1, overflow := false },
-    layPtr := { size := 1, align := 1, overflow := false },
+  { lay64 := { size := 4, align := 4, overflow := false },
+    layPtr := { size := 4, align := 4, overflow := false },
     isNullable := false,
-    overlapLeaves := some [.char] }
+    overlapLeaves := some [.int32] }
 
 theorem enumLayoutInfo_sound : FsLayoutInfoSound enumLayoutInfo :=
-  ⟨⟨isPow2_one, fun _ => ⟨Nat.dvd_refl 1, by decide⟩⟩,
-   ⟨isPow2_one, fun _ => ⟨Nat.dvd_refl 1, by decide⟩⟩⟩
+  ⟨⟨isPow2_four, fun _ => ⟨Nat.dvd_refl 4, by decide⟩⟩,
+   ⟨isPow2_four, fun _ => ⟨Nat.dvd_refl 4, by decide⟩⟩⟩
 
 private theorem list_sizeOf_lt_adt (name : String) (args : List FsTy) :
     sizeOf args < sizeOf (FsTy.adt name args) := by
@@ -624,12 +627,14 @@ def fsTypeLayoutInfo (reg : FsAdtReg) (ptrSize : Nat) (visiting : List String)
             if fsTyHasFreeVar boundNames ft then boxedLayoutInfo ptrSize
             else
               let inner := fsTypeLayoutInfo reg ptrSize (name :: visiting) nextEnv ft
+              let wrapsC := !d.isCStruct && inner.isTransparentCStruct
               if inner.lay64.overflow || inner.layPtr.overflow then
                 overflowLayoutInfo ptrSize
-              else if d.isCStruct || (decide (0 < inner.lay64.size) && decide (inner.lay64.size ≤ maxStructUnboxBytes d.isRecursive)) then
+              else if d.isCStruct || wrapsC || (decide (0 < inner.lay64.size) && decide (inner.lay64.size ≤ maxStructUnboxBytes d.isRecursive)) then
                 { lay64 := inner.lay64,
                   layPtr := inner.layPtr,
                   isNullable := if d.isCStruct then false else inner.isNullable,
+                  isTransparentCStruct := d.isCStruct || inner.isTransparentCStruct,
                   overlapLeaves := inner.overlapLeaves }
               else boxedLayoutInfo ptrSize
           | [fields] =>
@@ -643,6 +648,7 @@ def fsTypeLayoutInfo (reg : FsAdtReg) (ptrSize : Nat) (visiting : List String)
                 overflowLayoutInfo ptrSize
               else if d.isCStruct || (decide (0 < l64.size) && decide (l64.size ≤ maxStructUnboxBytes d.isRecursive)) then
                 { lay64 := l64, layPtr := lP, isNullable := false,
+                  isTransparentCStruct := d.isCStruct,
                   overlapLeaves := concatOverlapLeaves (fis.map (·.overlapLeaves)) }
               else boxedLayoutInfo ptrSize
           | v0 :: v1 :: vrest =>
@@ -2038,9 +2044,9 @@ def multiVariantReg : FsAdtReg :=
 theorem multivariant_bidirectional_1gib_parity :
     fsTypeLayout multiVariantReg 8 [] (.adt "Choice" []) = { size := 16, align := 8, overflow := false } ∧
     (fsTypeLayout multiVariantReg 8 [] (.carray 20000 (.carray 4096 (.adt "Choice" [])))).overflow = true ∧
-    fsTypeLayout multiVariantReg 8 [] (.adt "Shade" []) = { size := 1, align := 1, overflow := false } ∧
+    fsTypeLayout multiVariantReg 8 [] (.adt "Shade" []) = { size := 4, align := 4, overflow := false } ∧
     fsTypeLayout multiVariantReg 8 [] (.carray 20000 (.carray 8192 (.adt "Shade" []))) =
-      { size := 163840000, align := 1, overflow := false } ∧
+      { size := 655360000, align := 4, overflow := false } ∧
     fsTypeLayout multiVariantReg 8 [] (.adt "Marker" []) = { size := 1, align := 1, overflow := false } ∧
     fsTypeLayout multiVariantReg 8 [] (.adt "Tok4" []) = { size := 24, align := 8, overflow := false } ∧
     fsTypeLayout multiVariantReg 8 [] (.adt "Option" [.scalar .ptr]) = { size := 8, align := 8, overflow := false } ∧
@@ -2073,7 +2079,7 @@ theorem multivariant_bidirectional_1gib_parity :
         rfl
     · rename_i hfalse; exact False.elim (hfalse rfl)
   have hShade : fsTypeLayout multiVariantReg 8 [] (.adt "Shade" []) =
-      { size := 1, align := 1, overflow := false } := by
+      { size := 4, align := 4, overflow := false } := by
     have hlu : lookupAdt multiVariantReg "Shade" =
         some { name := "Shade", typeParams := [], variants := [[], []] } := rfl
     unfold fsTypeLayout
@@ -2191,7 +2197,7 @@ theorem multivariant_bidirectional_1gib_parity :
       { size := 65536, align := 8, overflow := false } := by
     rw [fsTypeLayout_carray]; simp [hChoice, carrayLayoutStep, alignUp, maxCArrayLen, maxFreestandingBytes]
   have hShadeInner : fsTypeLayout multiVariantReg 8 [] (.carray 8192 (.adt "Shade" [])) =
-      { size := 8192, align := 1, overflow := false } := by
+      { size := 32768, align := 4, overflow := false } := by
     rw [fsTypeLayout_carray]; simp [hShade, carrayLayoutStep, alignUp, maxCArrayLen, maxFreestandingBytes]
   have hOptOptInner : fsTypeLayout multiVariantReg 8 [] (.carray 4096 (.adt "Option" [.adt "Option" [.scalar .ptr]])) =
       { size := 65536, align := 8, overflow := false } := by

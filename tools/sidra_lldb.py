@@ -461,6 +461,34 @@ def sidra_nullable_adt_summary(valobj, internal_dict):
     return f"{inner}(tag={pay_tag})"
 
 
+def sidra_tagless_adt_summary(valobj, internal_dict):
+    adt_ptr = valobj.GetValueAsUnsigned(0)
+    if adt_ptr == 0:
+        return "null"
+
+    tname = valobj.GetTypeName()
+    lt = tname.find("<")
+    gt = tname.rfind(">")
+    inner = tname[lt + 1 : gt].strip() if lt != -1 and gt > lt else tname
+
+    deref = valobj.Dereference()
+    if deref and deref.IsValid():
+        n = deref.GetNumChildren()
+        if n > 0:
+            fields = []
+            for i in range(min(n, 8)):
+                ch = deref.GetChildAtIndex(i)
+                cname = ch.GetName() or f"_{i}"
+                val_s = _format_sbvalue(ch)
+                if cname == f"_{i}":
+                    fields.append(val_s)
+                else:
+                    fields.append(f"{cname}={val_s}")
+            suffix = ", ..." if n > 8 else ""
+            return f"{inner}({', '.join(fields)}{suffix})"
+    return f"{inner} @ 0x{adt_ptr:x}"
+
+
 def __lldb_init_module(debugger, internal_dict):
     debugger.HandleCommand(
         'type summary add -F sidra_lldb.sidra_string_summary -w sidra "String"'
@@ -473,6 +501,9 @@ def __lldb_init_module(debugger, internal_dict):
     )
     debugger.HandleCommand(
         'type summary add -F sidra_lldb.sidra_adt_summary -w sidra -x "^sdr_adt<.*> \\*$"'
+    )
+    debugger.HandleCommand(
+        'type summary add -F sidra_lldb.sidra_tagless_adt_summary -w sidra -x "^sdr_tagless_adt<.*> \\*$"'
     )
     debugger.HandleCommand(
         'type summary add -F sidra_lldb.sidra_nullable_adt_summary -w sidra -x "^sdr_nullable_adt<.*> \\*$"'

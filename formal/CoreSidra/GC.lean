@@ -1826,13 +1826,15 @@ private def abiDecomposeOverlapTy (adts : List AdtDef) (unboxedSet cstructSet : 
   | _, .simd128 _, st => abiOverlapAddScalar 16 8 st
   | _, .simd256 _, st => abiOverlapAddScalar 32 8 st
   | fuel, .tuple es, st => abiDecomposeOverlapList adts unboxedSet cstructSet fuel es st
-  | 0, .adt _, st => abiOverlapAddPtr st
+  | 0, .adt n, st =>
+    if !(unboxedSet.contains n) then abiOverlapAddPtr st
+    else (st.1, st.2.1, st.2.2.1, true)
   | fuel + 1, .adt n, st =>
     if !(unboxedSet.contains n) then abiOverlapAddPtr st
     else
       match abiUnboxedFieldsFromSet adts unboxedSet cstructSet fuel n with
       | some fs => abiDecomposeOverlapList adts unboxedSet cstructSet fuel fs st
-      | none => abiOverlapAddPtr st
+      | none => (st.1, st.2.1, st.2.2.1, true)
   | _, _, st => abiOverlapAddPtr st
 termination_by fuel ty _ => (fuel, sizeOf ty, 2)
 
@@ -1934,10 +1936,11 @@ private def abiInlineCycleLoop (adts : List AdtDef) (unboxedSet : List Ident) (t
 def abiHasInlineUnboxCycle (adts : List AdtDef) (unboxedSet : List Ident) (nm : Ident) : Bool :=
   abiInlineCycleLoop adts unboxedSet nm (adts.length + 1) [nm] []
 
-/-- The GC ABI checker rejects inline cycles, so an inline path can visit
-    at most one instance of each certified unboxed ADT. Tuples and field
-    lists recurse structurally and need no additional fuel. -/
-def abiLayoutFuel (unboxed : List Ident) : Nat := unboxed.length + 1
+/-- The GC ABI checker rejects inline cycles, so an inline path visits at most
+    `unboxed.length` distinct ADTs. Each nested overlapping sum consumes 2 fuel steps
+    (`abiDecomposeOverlapTy` + `abiUnboxedFieldsFromSet`), plus outer layout calls,
+    so `4 * unboxed.length + 8` strictly dominates the deepest acyclic chain. -/
+def abiLayoutFuel (unboxed : List Ident) : Nat := 4 * unboxed.length + 8
 
 mutual
 /-- Exact LP64 `(byteSize, abiAlign)` layout matching `typeSizeAndAlignRec(..., 8)` in `src/codegen.sdr`. -/
@@ -2027,6 +2030,101 @@ def abiArrayFieldOffsets (adts : List AdtDef) (unboxed : List Ident) (cstructSet
       abiArrayFieldOffsets adts unboxed cstructSet fuel fields (start + size)
 termination_by fuel fields _ => (fuel, sizeOf fields, 0)
 end
+
+mutual
+/-- Fail-closed LP64 `(byteSize, abiAlign)` layout: returns `none` if fuel is exhausted
+    or an `unboxedSet` ADT fails field resolution (never silently treats an unboxed ADT as a `ptr`). -/
+def abiTypeSizeAlignOpt (adts : List AdtDef) (unboxedSet : List Ident)
+    (fuel : Nat) (ty : Ty) (cstructSet : List Ident := []) : Option (Nat × Nat) :=
+  match fuel, ty with
+  | _, .void => some (1, 1)
+  | _, .bool => some (1, 1)
+  | _, .char => some (1, 1)
+  | _, .int => some (8, 8)
+  | _, .float32 => some (4, 4)
+  | _, .int64 => some (8, 8)
+  | _, .float => some (8, 8)
+  | _, .simd128 _ => some (16, 8)
+  | _, .simd256 _ => some (32, 8)
+  | f, .tuple elems => abiStructSizeAlignOpt adts unboxedSet f elems cstructSet
+  | 0, .adt n => if unboxedSet.contains n then none else some (8, 8)
+  | fuel' + 1, .adt n =>
+    if !(unboxedSet.contains n) then some (8, 8)
+    else
+      match abiUnboxedFieldsFromSet adts unboxedSet cstructSet fuel' n with
+      | some fs => abiStructSizeAlignOpt adts unboxedSet fuel' fs cstructSet
+      | none => none
+  | _, _ => some (8, 8)
+termination_by (fuel, sizeOf ty, 2)
+
+def abiStructSizeAlignOpt (adts : List AdtDef) (unboxedSet : List Ident)
+    (fuel : Nat) (elems : List Ty) (cstructSet : List Ident := []) : Option (Nat × Nat) :=
+  if elems.isEmpty then some (0, 1)
+  else
+    match abiStructFieldsLoopOpt adts unboxedSet fuel elems 0 1 cstructSet with
+    | some (endOff, maxAl) => some (abiAlignUp endOff maxAl, maxAl)
+    | none => none
+termination_by (fuel, sizeOf elems, 1)
+
+def abiStructFieldsLoopOpt (adts : List AdtDef) (unboxedSet : List Ident)
+    (fuel : Nat) (list : List Ty) (off maxAl : Nat) (cstructSet : List Ident := []) : Option (Nat × Nat) :=
+  match list with
+  | [] => some (off, maxAl)
+  | el :: rest =>
+    match abiTypeSizeAlignOpt adts unboxedSet fuel el cstructSet with
+    | none => none
+    | some (sz, al) =>
+      let aligned := abiAlignUp off al
+      let maxAl' := if al > maxAl then al else maxAl
+      abiStructFieldsLoopOpt adts unboxedSet fuel rest (aligned + sz) maxAl' cstructSet
+termination_by (fuel, sizeOf list, 0)
+end
+
+mutual
+/-- Fail-closed pointer-offset decomposition for array elements: returns `none` if fuel is
+    exhausted or an `unboxedSet` ADT cannot be expanded cleanly. -/
+def abiArrayPointerOffsetsOpt (adts : List AdtDef) (unboxed : List Ident) (cstructSet : List Ident := []) :
+    Nat → Ty → Nat → Option (List Nat)
+  | fuel, .tuple fields, offset => abiArrayFieldOffsetsOpt adts unboxed cstructSet fuel fields offset
+  | 0, .adt name, offset => if unboxed.contains name then none else some [offset]
+  | fuel + 1, .adt name, offset =>
+    if !(unboxed.contains name) then some [offset]
+    else
+      match abiUnboxedFieldsFromSet adts unboxed cstructSet fuel name with
+      | some fields => abiArrayFieldOffsetsOpt adts unboxed cstructSet fuel fields offset
+      | none => none
+  | fuel, ty, offset => some (if abiIsNoscan adts unboxed cstructSet fuel ty then [] else [offset])
+termination_by fuel ty _ => (fuel, sizeOf ty, 1)
+
+def abiArrayFieldOffsetsOpt (adts : List AdtDef) (unboxed : List Ident) (cstructSet : List Ident := []) :
+    Nat → List Ty → Nat → Option (List Nat)
+  | _, [], _ => some []
+  | fuel, field :: fields, offset =>
+    match abiTypeSizeAlignOpt adts unboxed fuel field cstructSet with
+    | none => none
+    | some (size, alignment) =>
+      let start := abiAlignUp offset alignment
+      match abiArrayPointerOffsetsOpt adts unboxed cstructSet fuel field start,
+            abiArrayFieldOffsetsOpt adts unboxed cstructSet fuel fields (start + size) with
+      | some xs, some ys => some (xs ++ ys)
+      | _, _ => none
+termination_by fuel fields _ => (fuel, sizeOf fields, 0)
+end
+
+/-- True iff `ty` is an `@repr(C)` struct or a chain of single-field non-`@repr(C)` newtypes
+    terminating in an `@repr(C)` struct (mirrors `isTransparentCStructIn` in `src/core/layout.sdr`). -/
+private def abiIsTransparentCStruct (adts : List AdtDef) (cstructSet : List Ident) : Nat → Ty → Bool
+  | 0, _ => false
+  | fuel + 1, .adt n =>
+    if cstructSet.contains n then true
+    else
+      match adts.find? (·.name == n) with
+      | some { variants := [v], .. } =>
+        match v.fields with
+        | [inner] => abiIsTransparentCStruct adts cstructSet fuel inner
+        | _ => false
+      | _ => false
+  | _, _ => false
 
 def abiUnboxedAdts (specs : List AdtGcMaskSpec) : List Ident :=
   (specs.filter (fun spec =>
@@ -2383,20 +2481,29 @@ def checkEmittedGcMasks (adts : List AdtDef) (hasGcMasks : Bool)
                     | none =>
                       .error s!"invalid unboxed ADT '{adt.name}': unsupported variant shape for value unboxing"
                     | some flatFields =>
-                      let (sz, _) := abiStructSizeAlign adts unboxedSet fuel flatFields cstructSet
-                      let okSize :=
-                        if adt.variants.length == 1 then
-                          if v.fields.isEmpty then !spec.isCStruct && sz == 1
-                          else if v.fields.length == 1 && !spec.isCStruct then 0 < sz
-                          else spec.isCStruct || (0 < sz && sz ≤ 64)
+                      match abiStructSizeAlignOpt adts unboxedSet fuel flatFields cstructSet with
+                      | none =>
+                        .error s!"invalid unboxed ADT '{adt.name}': failed to compute unboxed ABI size"
+                      | some (sz, _) =>
+                        let okSize :=
+                          if adt.variants.length == 1 then
+                            if v.fields.isEmpty then !spec.isCStruct && sz == 1
+                            else
+                              let wrapsCStruct :=
+                                if !spec.isCStruct then
+                                  match v.fields with
+                                  | [inner] => abiIsTransparentCStruct adts cstructSet fuel inner
+                                  | _ => false
+                                else false
+                              spec.isCStruct || wrapsCStruct || (0 < sz && sz ≤ 64)
+                          else
+                            let payloadVars := (adt.variants.filter (fun vi => !vi.fields.isEmpty)).length
+                            let maxBytes := if payloadVars == 1 then 48 else 32
+                            !spec.isCStruct && 0 < sz && sz ≤ maxBytes
+                        if !okSize then
+                          .error s!"invalid unboxed ADT '{adt.name}': byte size {sz} exceeds unboxed ABI limit"
                         else
-                          let payloadVars := (adt.variants.filter (fun vi => !vi.fields.isEmpty)).length
-                          let maxBytes := if payloadVars == 1 then 48 else 32
-                          !spec.isCStruct && 0 < sz && sz ≤ maxBytes
-                      if !okSize then
-                        .error s!"invalid unboxed ADT '{adt.name}': byte size {sz} exceeds unboxed ABI limit"
-                      else
-                        checkVars vs
+                          checkVars vs
                 | some (_, actual) =>
                   if unboxedSet.contains adt.name then
                     .error s!"inconsistent unboxed status on ADT '{adt.name}'"

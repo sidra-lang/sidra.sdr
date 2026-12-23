@@ -506,7 +506,7 @@ def main() -> int:
     boundaries = [
         ("option_int", "", "Option Int", 1024, 1025),
         ("option_ptr", "", "Option Ptr", 2048, 2049),
-        ("flag_enum", "data Flag { Red, Blue }\n", "Flag", 16384, 16385),
+        ("flag_enum", "data Flag { Red, Blue }\n", "Flag", 4096, 4097),
         ("rec_node", "data Node { x: Int, y: Int, next: Cell (Option Node) }\n", "Node", 2048, 2049),
         ("uint16", "", "UInt16", 8192, 8193),
         ("int", "", "Int", 2048, 2049),

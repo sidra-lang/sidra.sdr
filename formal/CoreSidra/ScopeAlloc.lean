@@ -694,15 +694,17 @@ structure ScopeArrayContext where
   layouts : List ScopeArrayLayoutSpec
 
 /-- Compute stride and all pointer slots from the types and the separately
-    checked ADT representation declarations in the GC ABI section. -/
-def expectedScopeArrayLayout (ctx : ScopeArrayContext) (element : Ty) : ScopeArrayLayout :=
+    checked ADT representation declarations in the GC ABI section (fail-closed
+    on fuel exhaustion or invalid unboxed ADT declarations). -/
+def expectedScopeArrayLayout (ctx : ScopeArrayContext) (element : Ty) : Option ScopeArrayLayout := do
   let unboxed := abiUnboxedAdts ctx.gcMasks
   let cstructs := abiCStructAdts ctx.gcMasks
   let fuel := abiLayoutFuel unboxed
-  let stride := max 1 (abiTypeSizeAlign ctx.adts unboxed fuel element cstructs).1
-  let offsets := abiArrayPointerOffsets ctx.adts unboxed cstructs fuel element 0
-  if offsets.isEmpty then ⟨.noscanArray, stride, []⟩
-  else ⟨.pointerArray, stride, offsets⟩
+  let (sz, _) ← abiTypeSizeAlignOpt ctx.adts unboxed fuel element cstructs
+  let stride := max 1 sz
+  let offsets ← abiArrayPointerOffsetsOpt ctx.adts unboxed cstructs fuel element 0
+  if offsets.isEmpty then some ⟨.noscanArray, stride, []⟩
+  else some ⟨.pointerArray, stride, offsets⟩
 
 def ScopeArrayLayout.scanFlags (layout : ScopeArrayLayout) : List Bool :=
   (List.range ((layout.stride + 7) / 8)).map fun index => layout.offsets.contains (index * 8)
@@ -712,9 +714,29 @@ def expectedScopeAllocatorLayout (ctx : ScopeArrayContext) (name : Ident) : Opti
   let .mutArray element := decl.retTy | none
   match scopeBuiltin name, decl.params.map Prod.snd with
   | some "arrayNew", [.int, value] =>
-    if value == element then some (expectedScopeArrayLayout ctx element) else none
-  | some "arrayNewZeroed", [.int] => some (expectedScopeArrayLayout ctx element)
+    if value == element then expectedScopeArrayLayout ctx element else none
+  | some "arrayNewZeroed", [.int] => expectedScopeArrayLayout ctx element
   | _, _ => none
+
+-- Regression check (P1-3): 3-level nested pure-scalar overlapping unions (`S0`/`S1`/`S2`)
+-- must compute `noscanArray` stride 4 (zero pointer offsets), and fuel exhaustion must fail closed (`none`).
+private def nestedScalarOverlapCtx : ScopeArrayContext :=
+  { adts := [
+      { name := "S0", variants := [{ tag := 0, fields := [.char] }, { tag := 1, fields := [.bool] }] },
+      { name := "S1", variants := [{ tag := 0, fields := [.adt "S0"] }, { tag := 1, fields := [.char] }] },
+      { name := "S2", variants := [{ tag := 0, fields := [.adt "S1"] }, { tag := 1, fields := [.char] }] }
+    ],
+    gcMasks := [
+      { adtName := "S0", variants := [(0, .unboxedValue), (1, .unboxedValue)] },
+      { adtName := "S1", variants := [(0, .unboxedValue), (1, .unboxedValue)] },
+      { adtName := "S2", variants := [(0, .unboxedValue), (1, .unboxedValue)] }
+    ],
+    externs := [],
+    layouts := [] }
+
+#guard expectedScopeArrayLayout nestedScalarOverlapCtx (.adt "S2") == some ⟨.noscanArray, 4, []⟩
+#guard abiTypeSizeAlignOpt nestedScalarOverlapCtx.adts ["S0", "S1", "S2"] 0 (.adt "S2") [] == none
+#guard abiArrayPointerOffsetsOpt nestedScalarOverlapCtx.adts ["S0", "S1", "S2"] [] 0 (.adt "S2") 0 == none
 
 def checkedScopeArrayLayout (ctx : ScopeArrayContext) (name : Ident) : Option ScopeArrayLayout := do
   let expected ← expectedScopeAllocatorLayout ctx name
