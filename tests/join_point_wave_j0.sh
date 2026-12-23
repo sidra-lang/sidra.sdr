@@ -68,7 +68,19 @@ cp tests/join_point_driver.sdr "$TMP_DIR/join_point_driver.sdr"
 "$SIDRA_BIN" --dev --contracts=check --no-cache --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/jp_driver" "$TMP_DIR/join_point_driver.sdr"
 "$TMP_DIR/jp_driver" "$TMP_DIR" "$TARGET_ARCH" "$TARGET_OS"
 
-echo "[2/5] Checking LLVM IR phi + 0-safepoint on pure numeric joinrec..."
+echo "[2/5] Checking LLVM IR verify + phi + 0-safepoint on pure numeric joinrec..."
+OPT_BIN=""
+for cand in opt /opt/homebrew/opt/llvm@20/bin/opt /opt/homebrew/opt/llvm/bin/opt /usr/lib/llvm-20/bin/opt; do
+    if command -v "$cand" >/dev/null 2>&1; then
+        OPT_BIN="$cand"
+        break
+    fi
+done
+if [ -n "$OPT_BIN" ]; then
+    "$OPT_BIN" -passes=verify -disable-output "$TMP_DIR/out_debug.ll"
+    "$OPT_BIN" -passes=verify -disable-output "$TMP_DIR/out_opt.ll"
+    echo "PASS [llvm_opt_verify]"
+fi
 python3 - "$TMP_DIR/out_opt.ll" <<'PY'
 import re, sys
 ir = open(sys.argv[1]).read()

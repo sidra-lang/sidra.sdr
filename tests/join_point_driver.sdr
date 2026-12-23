@@ -15,6 +15,8 @@ use std.vec.{vecNew, vecPush}
 use std.str.{intToStr, strContains}
 use sys.env.{argAt}
 use sys.fs.{writeFile}
+use diag.{diagRegisterFile}
+use dev_cgu_cache.{DevBucketCoreFn, writeDevBucketCoreContentAddressed, tryReadDevBucketCoreByHash}
 use ast.{
     Span, emptySpan,
     Type, TyVoid, TyCon, TyArr, TyComp, tyEffEmpty,
@@ -291,6 +293,89 @@ def buildStackReuseJumpFn(): FunDef = {
     mkFn("stack_reuse_jump", [vd("n", intTy())], intTy(), body)
 }
 
+// 7. Regression tests for Round 1 review findings (shadow, dead joinrec, cache roundtrip)
+def buildShadowJoinFn(): FunDef = {
+    let label = ".same";
+    let inner = tJoin(intTy(), label, [vd("k", intTy())],
+        tJump(label, [tVar("k", intTy())], intTy()), false,
+        tJump(label, [tVar("n", intTy())], intTy()));
+    mkFn("jp_shadow", [vd("n", intTy())], intTy(),
+        tJoin(intTy(), label, [vd("outer", intTy())],
+            tBin(OpAdd, tVar("outer", intTy()), tInt(100), intTy()), false, inner))
+}
+
+def buildDeadJoinRecFn(): FunDef =
+    mkFn("jp_dead", [vd("n", intTy())], intTy(),
+        tJoin(intTy(), ".dead", [vd("x", intTy())], tVar("x", intTy()), true, tInt(42)))
+
+def testDevCacheRoundtrip(outDir: String): Void = {
+    let fid = diagRegisterFile(outDir + "/nonexistent-probe-spans.sdr", "abc");
+    let esp = Span { fileId: fid, start: 1, end: 2 };
+    let label = ".roundtrip";
+    let fd = mkFn("cache_case", Nil, intTy(),
+        tm(intTy(), TmJoin(JoinSpec {
+            jsName: label,
+            jsParams: [vd("x", intTy()), vd("u", voidTy())],
+            jsBody: tVar("x", intTy()),
+            jsIsRec: true,
+            jsContract: Some(JoinContract {
+                jcInvariants: [(esp, tBool(true)), (esp, tBool(false))],
+                jcDecreases: Some((esp, tVar("x", intTy()))),
+            }),
+        }, tJump(label, [tInt(7), tUnit()], intTy()))));
+    forEach([false, true], withSpans -> {
+        let fnsIn = [DevBucketCoreFn { dbfDef: fd, dbfIsLifted: false, dbfIsAux: false, dbfOwnerMod: "probe" }];
+        let h1 = writeDevBucketCoreContentAddressed(outDir, "jp_j0", "bucket", fnsIn, withSpans);
+        assertTrue("cache_hash", h1 != "");
+        match tryReadDevBucketCoreByHash(outDir, "jp_j0", "bucket", h1, withSpans) {
+            Some(Cons(entry, Nil)) -> {
+                match entry.dbfDef.fnBody.tnode {
+                    TmJoin(js, eb) -> {
+                        assertTrue("cache_join", js.jsName == label && js.jsIsRec);
+                        match js.jsParams {
+                            Cons(a, Cons(b, Nil)) -> assertTrue("cache_params", a.vname == "x" && b.vname == "u"),
+                            _ -> panic("FAIL [cache_params shape]"),
+                        };
+                        match js.jsContract {
+                            Some(jc) -> match (jc.jcInvariants, jc.jcDecreases) {
+                                (Cons((s1, t1), Cons((s2, t2), Nil)), Some((s3, d))) -> {
+                                    if (withSpans) {
+                                        assertTrue("cache_contract_spans_debug", s1.fileId == fid && s2.start == 1 && s3.end == 2)
+                                    } else {
+                                        assertTrue("cache_contract_spans_release", s1.fileId == 0 && s2.start == 0 && s3.end == 0)
+                                    };
+                                    match (t1.tnode, t2.tnode, d.tnode) {
+                                        (TmLit(LitBool(true)), TmLit(LitBool(false)), TmVar(n)) -> assertTrue("cache_dec_var", n == "x"),
+                                        _ -> panic("FAIL [cache_contract_terms]"),
+                                    }
+                                },
+                                _ -> panic("FAIL [cache_contract_shape]"),
+                            },
+                            None -> panic("FAIL [cache_missing_contract]"),
+                        };
+                        match eb.tnode {
+                            TmJump(k, Cons(a, Cons(b, Nil))) -> {
+                                assertTrue("cache_target", k == label);
+                                match (a.tnode, b.tnode) {
+                                    (TmLit(LitInt(7)), TmLit(LitUnit)) -> (),
+                                    _ -> panic("FAIL [cache_args]"),
+                                }
+                            },
+                            _ -> panic("FAIL [cache_jump]"),
+                        }
+                    },
+                    _ -> panic("FAIL [cache_join_tag]"),
+                };
+                let h2 = writeDevBucketCoreContentAddressed(outDir, "jp_j0", "bucket", [entry], withSpans);
+                assertTrue("cache_rehash_stable", h1 == h2)
+            },
+            _ -> panic("FAIL [cache_read]"),
+        };
+        assertTrue("cache_span_flag_mismatch",
+            match tryReadDevBucketCoreByHash(outDir, "jp_j0", "bucket", h1, !withSpans) { None -> true, Some(_) -> false })
+    })
+}
+
 // Void join test (verifies zero-phi / void block handling across all 4 backends)
 def emitLine(v: TaggedTerm): List TaggedTerm = [
     tCallDir("putNumber", [intTy()], voidTy(), [v]),
@@ -313,6 +398,8 @@ def buildMainFn(): FunDef = {
     pushAll(emitLine(tCallDir("jp_fib", [intTy()], intTy(), [tInt(10)])));
     pushAll(emitLine(tCallDir("stack_reuse_cell", [intTy()], intTy(), [tInt(5)])));
     pushAll(emitLine(tCallDir("stack_reuse_jump", [intTy()], intTy(), [tInt(5)])));
+    pushAll(emitLine(tCallDir("jp_shadow", [intTy()], intTy(), [tInt(7)])));
+    pushAll(emitLine(tCallDir("jp_dead", [intTy()], intTy(), [tInt(0)])));
     pushAll([tUnit()]);
     let revList = (xs: List TaggedTerm, acc: List TaggedTerm) -> match xs {
         Nil -> acc,
@@ -332,6 +419,8 @@ def buildProgram(): CoreProgram = {
         buildStackReuseCellFn(),
         buildStackReuseJumpFn(),
         buildNonRecPairFn(),
+        buildShadowJoinFn(),
+        buildDeadJoinRecFn(),
         buildMainFn(),
     ];
     let fns: Map String FunDef = mapNew();
@@ -516,6 +605,11 @@ def main(): Void = {
     assertEq("interp_fib_10", mustEvalInt(prog, "jp_fib", [tInt(10)]), 55);
     assertEq("interp_sc_5", mustEvalInt(prog, "stack_reuse_cell", [tInt(5)]), 165);
     assertEq("interp_sj_5", mustEvalInt(prog, "stack_reuse_jump", [tInt(5)]), 15);
+    assertEq("interp_shadow_7", mustEvalInt(prog, "jp_shadow", [tInt(7)]), 107);
+    assertEq("interp_dead_0", mustEvalInt(prog, "jp_dead", [tInt(0)]), 42);
+
+    // 4b. dev_cgu_cache roundtrip (both withSpans=false and withSpans=true)
+    testDevCacheRoundtrip(outDir);
 
     // 5. Emit LLVM IR (debug & opt)
     let arch = if (archArg == "") "arm64" else archArg;
@@ -551,6 +645,6 @@ def main(): Void = {
     };
 
     // Also emit expected stdout file matching `main`
-    mustWrite(outDir + "/expected.txt", "11\n21\n77\n5050\n999\n55\n1100\n6\n20\n10\n55\n165\n15\n");
+    mustWrite(outDir + "/expected.txt", "11\n21\n77\n5050\n999\n55\n1100\n6\n20\n10\n55\n165\n15\n107\n42\n");
     printLn("PASS [join_point_driver]")
 }
