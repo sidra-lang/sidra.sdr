@@ -143,6 +143,15 @@ use smt.{
     smtDeclListContainsSym
 }
 use verify.solver.session.{SolverSession, solverSession}
+use verify.protocol.runProtocolVerify
+use verify.lean_bridge.{
+    LeanEmitEntry,
+    findProofLockPath,
+    applyLeanProofLock,
+    emitLeanProofSkeleton,
+    emitLeanEntriesJson,
+    checkLeanProofLock
+}
 use verify.solver.{
     EnsClause,
     FnSpec,
@@ -4150,7 +4159,7 @@ pub def collectUserVerifyFnNamesWithScopes(
     });
     expandSelectedFnsForOpaqueInvariants(pm, prog, entryFile, scopeDirs, fnFilters, listRev(@outRev))
 }
-pub def verifyCoreProgramWithScopes(
+pub def verifyCoreProgramWithOptions(
     prog: CoreProgram,
     entryFile: String,
     scopeDirs: List String,
@@ -4159,8 +4168,15 @@ pub def verifyCoreProgramWithScopes(
     timeoutMs: Int,
     checkImplicit: Bool,
     fnFilters: List String,
-    verifyAll: Bool
+    verifyAll: Bool,
+    protocolMode: Bool,
+    protocolSteps: Int,
+    emitLeanDir: Option String,
+    checkLeanLock: Bool
 ): Result Int String = {
+    if (checkLeanLock) {
+        checkLeanProofLock(prog, entryFile, scopeDirs, jsonOut)
+    } else {
     let pm = newVerifyPathMatcher();
     let hasMarked = scopeHasMarkedVerifiedFn(pm, prog, entryFile, scopeDirs);
     let specs: Map String FnSpec = mapNew();
@@ -4175,13 +4191,26 @@ pub def verifyCoreProgramWithScopes(
                 mapInsert(callGraph, nm, collectDirectCallees(sp.fsBody, Nil));
                 let isVer = isMarkedOrNestedVerifiedFn(prog, nm);
                 if (isUserFnToVerify(pm, fd, entryFile, scopeDirs)
-                    && shouldSelectFnForVerify(prog, nm, isVer, fnFilters, verifyAll, hasMarked)) {
+                    && (protocolMode || shouldSelectFnForVerify(prog, nm, isVer, fnFilters, verifyAll, hasMarked))) {
                     initSelectedRev <- Cons(nm, @initSelectedRev)
                 }
             },
             None -> (),
         }
     });
+    if (protocolMode) {
+        let adtMaps = buildAdtVerifyMaps(prog.coreAdtNames, prog.coreAdtReg);
+        let facts = analyzeCalls(prog, specs, callGraph);
+        let blocked = blockedByRecursion(facts, _ -> false);
+        let protoCtx = newVerifyCtx(
+            prog, specs, adtMaps, callGraph, facts,
+            mapNew(), None, blocked, session, timeoutMs, checkImplicit, None
+        );
+        runProtocolVerify(
+            protoCtx, specs, listRev(@initSelectedRev), entryFile, protocolSteps, jsonOut,
+            evalTerm, evalContractTerm
+        )
+    } else {
     let selectedNames = expandSelectedFnsForOpaqueInvariants(
         pm, prog, entryFile, scopeDirs, fnFilters, listRev(@initSelectedRev)
     );
@@ -4261,7 +4290,29 @@ pub def verifyCoreProgramWithScopes(
     match @ctx.vcSolverErr {
         Some(e) -> Err(e),
         None -> {
-            let results = listRev(@ctx.vcResultsRev);
+            let lockPathOpt = findProofLockPath(entryFile, scopeDirs);
+            let results = applyLeanProofLock(prog, lockPathOpt, listRev(@ctx.vcResultsRev));
+            let leanEmittedRev: Cell (List LeanEmitEntry) = cell Nil;
+            let leanEmitErr: Cell (Option String) = cell None;
+            match emitLeanDir {
+                None -> (),
+                Some(outDir) -> {
+                    let seenEmit: Map String Bool = mapNew();
+                    forEach(results, (ob: ObResult) -> {
+                        if (ob.obStatus == ObUnknown && match @leanEmitErr { None -> true, Some(_) -> false }) {
+                            let eKey = ob.obFn + "::" + ob.obKind;
+                            if (!mapContains(seenEmit, eKey)) {
+                                mapInsert(seenEmit, eKey, true);
+                                match emitLeanProofSkeleton(prog, ob, outDir) {
+                                    Ok(em) -> leanEmittedRev <- Cons(em, @leanEmittedRev),
+                                    Err(le) -> leanEmitErr <- Some(le),
+                                }
+                            }
+                        }
+                    })
+                },
+            };
+            let leanEmitted = listRev(@leanEmittedRev);
             let provedCnt = cell 0;
             let failedCnt = cell 0;
             let unknownCnt = cell 0;
@@ -4270,7 +4321,7 @@ pub def verifyCoreProgramWithScopes(
                 ObFailed -> failedCnt <- @failedCnt + 1,
                 ObUnknown -> unknownCnt <- @unknownCnt + 1,
             });
-            let okAll = @failedCnt == 0 && @unknownCnt == 0;
+            let okAll = @failedCnt == 0 && @unknownCnt == 0 && match @leanEmitErr { None -> true, Some(_) -> false };
             if (jsonOut) {
                 let sourceLineForSpan = (sp: Span) -> match diagGetFile(sp.fileId) {
                     None -> None,
@@ -4480,20 +4531,36 @@ pub def verifyCoreProgramWithScopes(
                     };
                     VObj(@fields)
                 });
-                let rootObj = VObj([
-                    ("schema_version", VInt(2)),
-                    ("ok", VBool(okAll)),
-                    ("file", VStr(entryFile)),
-                    ("functions", VInt(totalFnCnt)),
-                    ("proved", VInt(@provedCnt)),
-                    ("failed", VInt(@failedCnt)),
-                    ("unknown", VInt(@unknownCnt)),
-                    ("fn_summaries", VArr(fnSummaries)),
+                let rootFieldsRev: Cell (List (String, Value)) = cell [
                     ("obligations", VArr(obsVals)),
-                ]);
+                    ("fn_summaries", VArr(fnSummaries)),
+                    ("unknown", VInt(@unknownCnt)),
+                    ("failed", VInt(@failedCnt)),
+                    ("proved", VInt(@provedCnt)),
+                    ("functions", VInt(totalFnCnt)),
+                    ("file", VStr(entryFile)),
+                    ("ok", VBool(okAll)),
+                    ("schema_version", VInt(2)),
+                ];
+                match emitLeanDir {
+                    Some(_) -> rootFieldsRev <- Cons(("lean_emitted", emitLeanEntriesJson(leanEmitted)), @rootFieldsRev),
+                    None -> (),
+                };
+                match @leanEmitErr {
+                    Some(le) -> rootFieldsRev <- Cons(("lean_emit_error", VStr(le)), @rootFieldsRev),
+                    None -> (),
+                };
+                let rootObj = VObj(listRev(@rootFieldsRev));
                 printLn(stringify(rootObj));
                 Ok(if (okAll) 0 else 1)
             } else {
+                match @leanEmitErr {
+                    Some(le) -> printLn("error[emit-lean]: " + le),
+                    None -> (),
+                };
+                forEach(leanEmitted, (em: LeanEmitEntry) ->
+                    printLn("EMITTED LEAN: " + em.leeLeanFile + " (fn: " + em.leeFn + ", ir_hash: " + em.leeIrHash + ", theorem: " + em.leeTheorem + ")")
+                );
                 if (okAll) {
                     printLn(
                         "VERIFIED: " + entryFile
@@ -4523,7 +4590,25 @@ pub def verifyCoreProgramWithScopes(
         },
     }
     }
+    }
+    }
 }
+
+pub def verifyCoreProgramWithScopes(
+    prog: CoreProgram,
+    entryFile: String,
+    scopeDirs: List String,
+    jsonOut: Bool,
+    session: SolverSession,
+    timeoutMs: Int,
+    checkImplicit: Bool,
+    fnFilters: List String,
+    verifyAll: Bool
+): Result Int String =
+    verifyCoreProgramWithOptions(
+        prog, entryFile, scopeDirs, jsonOut, session, timeoutMs,
+        checkImplicit, fnFilters, verifyAll, false, 6, None, false
+    )
 
 // ============================================================================
 // Verification-Driven Optimization (`--verified-opt`) Closed Call-Graph Analysis
