@@ -2592,22 +2592,702 @@ if "$CHECKER_BIN" "$TMP_DIR/jp_neg_deep_nested_let.sdrcore" > "$TMP_DIR/jp_neg_d
     exit 1
 fi
 grep -q "unbound variable 'undefined'" "$TMP_DIR/jp_neg_deep_nested_let.log"
-# VCG fail-closed regression: VCG explicitly rejects join/jump rather than emitting unsound VCs
-cat > "$TMP_DIR/jp_vcg_failclosed.sdrcore" << 'EOF'
+# VCG join/joinrec/jump verification suite (aligned with Wave J2 lowered loop/control-flow IR)
+# 1. Positive: forward `join` with parameter & multi-path SSA phi merge
+cat > "$TMP_DIR/jp_vcg_phi.sdrcore" << 'EOF'
 (program
   (vcg-format 2)
   (adts)
   (funs
-    (fun "main" () int (join "$j" ("x") (var "x") (jump "$j" (lit-int 42))))
+    (fun "joinPhi" (("b" bool)) int
+      (block
+        (let "__sdr_res"
+          (join "$j" ("x") (bin add (var "x") (lit-int 1))
+            (if (var "b") (jump "$j" (lit-int 10)) (jump "$j" (lit-int 20))))
+          (block (apply-dir "__sdr_ensures" (bin geInt (var "__sdr_res") (lit-int 11)))))))
   )
   (stack-allocs)
   (gc-masks)
 )
 EOF
-if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/jp_vcg_failclosed.sdrcore" > "$TMP_DIR/jp_vcg_failclosed.log" 2>&1; then
-    echo "FAIL [jp_vcg_failclosed]: Lean sidra-check --verify-vcg accepted join-point IR" >&2
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/jp_vcg_phi.sdrcore" >/dev/null
+
+# 2. Positive: `joinrec` local `Cell<Int>` (`vcg_local_cell` Wave J2 shape)
+cat > "$TMP_DIR/jp_vcg_local_cell.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs
+    (fun "localCellJoin" () int
+      (block
+        (let "__sdr_res"
+          (let "c" (cell-new (lit-int 0))
+            (block
+              (joinrec "$loop" ()
+                (if (lit-bool false) (block (lit-unit) (jump "$loop")) (lit-unit))
+                (jump "$loop"))
+              (cell-get (var "c"))))
+          (block (apply-dir "__sdr_ensures" (bin eqInt (var "__sdr_res") (var "__sdr_res")))))))
+  )
+  (stack-allocs)
+  (gc-masks)
+  (join-contracts
+    (fn-joins "localCellJoin"
+      (join-contract "$loop" (invariants (lit-bool true)))))
+)
+EOF
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/jp_vcg_local_cell.sdrcore" >/dev/null
+
+# 3. Positive: 3-layer `$after`/`$brk`/`$loop` `joinrec` with valid `break` + `decreases` (`vcg_break_inv_valid` shape)
+cat > "$TMP_DIR/jp_vcg_break_valid.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs
+    (fun "observeOk" () int
+      (block
+        (let "__sdr_res"
+          (let "x" (cell-new (lit-int 0))
+            (block
+              (join "$after" () (lit-unit)
+                (join "$brk" () (jump "$after")
+                  (joinrec "$loop" ()
+                    (if (bin ltInt (cell-get (var "x")) (lit-int 10))
+                      (block
+                        (cell-set (var "x") (bin add (cell-get (var "x")) (lit-int 1)))
+                        (if (bin eqInt (cell-get (var "x")) (lit-int 1))
+                          (jump "$brk")
+                          (jump "$loop")))
+                      (jump "$after"))
+                    (jump "$loop"))))
+              (cell-get (var "x"))))
+          (block (apply-dir "__sdr_ensures" (bin geInt (var "__sdr_res") (lit-int 0)))))))
+  )
+  (stack-allocs)
+  (gc-masks)
+  (join-contracts
+    (fn-joins "observeOk"
+      (join-contract "$loop"
+        (invariants (bin geInt (cell-get (var "x")) (lit-int 0)))
+        (decreases (bin sub (lit-int 10) (cell-get (var "x")))))))
+)
+EOF
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/jp_vcg_break_valid.sdrcore" >/dev/null
+
+# 4. Negative (refuted): 3-layer `joinrec` where `break` violates `invariant` (`vcg_break_inv_unsound` shape)
+cat > "$TMP_DIR/jp_vcg_break_unsound.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs
+    (fun "observeBad" () int
+      (block
+        (let "__sdr_res"
+          (let "x" (cell-new (lit-int 0))
+            (block
+              (join "$after" () (lit-unit)
+                (join "$brk" () (jump "$after")
+                  (joinrec "$loop" ()
+                    (if (bin eqInt (cell-get (var "x")) (lit-int 0))
+                      (block
+                        (cell-set (var "x") (lit-int 1))
+                        (jump "$brk"))
+                      (jump "$after"))
+                    (jump "$loop"))))
+              (cell-get (var "x"))))
+          (block (apply-dir "__sdr_ensures" (lit-bool true))))))
+  )
+  (stack-allocs)
+  (gc-masks)
+  (join-contracts
+    (fn-joins "observeBad"
+      (join-contract "$loop"
+        (invariants (bin eqInt (cell-get (var "x")) (lit-int 0))))))
+)
+EOF
+if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/jp_vcg_break_unsound.sdrcore" > "$TMP_DIR/jp_vcg_break_unsound.log" 2>&1; then
+    echo "FAIL [jp_vcg_break_unsound]: Lean sidra-check --verify-vcg accepted broken break-invariant joinrec" >&2
     exit 1
 fi
-grep -q 'VCG FAIL-CLOSED' "$TMP_DIR/jp_vcg_failclosed.log"
-echo "PASS [join_points_lean]: Lean sidra-check verified join/joinrec/jump (basic, fallthrough, loop sum, nested break, same-label non-rec shadowing, closed diverging spin/lambda/let-rhs/ensures/use-order/shared-tuple/contra-cov-meet, stack-promoted cell + --eval), rejected all 11 invalid join-point programs (incl. fast 25-deep nested diverging let), and verified VCG fail-closed on join"
+grep -qE "VCG REFUTED \(Lean kernel\)|VCG REFUTED/UNKNOWN \(Z3: 'sat'" "$TMP_DIR/jp_vcg_break_unsound.log"
+
+# 5. Positive: `joinrec` cond-`break` with 0-trip `decreases` (`vcg_break_cond_dec` shape)
+cat > "$TMP_DIR/jp_vcg_break_cond_dec.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs
+    (fun "condBrkDec" (("b" bool)) void
+      (let "i" (cell-new (lit-int -1))
+        (join "$after" () (lit-unit)
+          (join "$brk" () (jump "$after")
+            (joinrec "$loop" ()
+              (join "$cd" ("cv")
+                (if (var "cv")
+                  (block
+                    (cell-set (var "i") (bin sub (cell-get (var "i")) (lit-int 1)))
+                    (jump "$loop"))
+                  (jump "$after"))
+                (if (var "b")
+                  (jump "$brk")
+                  (jump "$cd" (bin geInt (cell-get (var "i")) (lit-int 0)))))
+              (jump "$loop"))))))
+  )
+  (stack-allocs)
+  (gc-masks)
+  (join-contracts
+    (fn-joins "condBrkDec"
+      (join-contract "$loop"
+        (invariants (bin eqInt (cell-get (var "i")) (lit-int -1)))
+        (decreases (cell-get (var "i"))))))
+)
+EOF
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/jp_vcg_break_cond_dec.sdrcore" >/dev/null
+
+# 6. Positive: `joinrec` cond-`continue` + post-cond mutation where loop-header `@i` strictly decreases `4 -> 3 -> 2 -> 1`
+cat > "$TMP_DIR/jp_vcg_r3_gate.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs
+    (fun "gate" () void
+      (let "i" (cell-new (lit-int 4))
+        (joinrec "$loop" ()
+          (join "$cd" ("cv")
+            (if (var "cv")
+              (block
+                (cell-set (var "i") (bin add (cell-get (var "i")) (lit-int 1)))
+                (jump "$loop"))
+              (lit-unit))
+            (if (bin ltInt (cell-get (var "i")) (lit-int 0))
+              (jump "$loop")
+              (if (bin gtInt (cell-get (var "i")) (lit-int 1))
+                (block
+                  (cell-set (var "i") (bin sub (cell-get (var "i")) (lit-int 2)))
+                  (jump "$cd" (lit-bool true)))
+                (jump "$cd" (lit-bool false)))))
+          (jump "$loop"))))
+  )
+  (stack-allocs)
+  (gc-masks)
+  (join-contracts
+    (fn-joins "gate"
+      (join-contract "$loop"
+        (invariants (bin and (bin geInt (cell-get (var "i")) (lit-int 0))
+                             (bin leInt (cell-get (var "i")) (lit-int 4))))
+        (decreases (cell-get (var "i"))))))
+)
+EOF
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/jp_vcg_r3_gate.sdrcore" >/dev/null
+
+# 7. Positive: `joinrec` cond-`continue` with `requires !b` / 0-trip (`vcg_r3_gatezero` shape)
+cat > "$TMP_DIR/jp_vcg_r3_gatezero.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs
+    (fun "gatezero" (("b" bool)) void
+      (block
+        (apply-dir "__sdr_requires" (un not (var "b")))
+        (let "i" (cell-new (lit-int -1))
+          (joinrec "$loop" ()
+            (join "$cd" ("cv")
+              (if (var "cv")
+                (block
+                  (cell-set (var "i") (bin sub (cell-get (var "i")) (lit-int 1)))
+                  (jump "$loop"))
+                (lit-unit))
+              (if (var "b")
+                (jump "$loop")
+                (jump "$cd" (bin geInt (cell-get (var "i")) (lit-int 0)))))
+            (jump "$loop")))))
+  )
+  (stack-allocs)
+  (gc-masks)
+  (join-contracts
+    (fn-joins "gatezero"
+      (join-contract "$loop"
+        (invariants (bin eqInt (cell-get (var "i")) (lit-int -1)))
+        (decreases (cell-get (var "i"))))))
+)
+EOF
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/jp_vcg_r3_gatezero.sdrcore" >/dev/null
+
+# 8. Positive: `joinrec` cond-`continue` loop-back + false exit with decreasing measure `2 - @i`
+cat > "$TMP_DIR/jp_vcg_r3_contexit.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs
+    (fun "contexit" () int
+      (let "i" (cell-new (lit-int 0))
+        (block
+          (joinrec "$loop" ()
+            (join "$cd" ("cv")
+              (if (var "cv")
+                (block (lit-unit) (jump "$loop"))
+                (lit-unit))
+              (if (bin ltInt (cell-get (var "i")) (lit-int 2))
+                (block
+                  (cell-set (var "i") (bin add (cell-get (var "i")) (lit-int 1)))
+                  (jump "$loop"))
+                (jump "$cd" (lit-bool false))))
+            (jump "$loop"))
+          (cell-get (var "i")))))
+  )
+  (stack-allocs)
+  (gc-masks)
+  (join-contracts
+    (fn-joins "contexit"
+      (join-contract "$loop"
+        (invariants (bin and (bin geInt (cell-get (var "i")) (lit-int 0))
+                             (bin leInt (cell-get (var "i")) (lit-int 2))))
+        (decreases (bin sub (lit-int 2) (cell-get (var "i")))))))
+)
+EOF
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/jp_vcg_r3_contexit.sdrcore" >/dev/null
+
+# 9. Positive: 3-layer `joinrec` normal `cond == false` preserving post-cond mutation (`vcg_r4_normalfalse` shape)
+cat > "$TMP_DIR/jp_vcg_r4_normalfalse.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs
+    (fun "normalfalse" (("b" bool)) int
+      (block
+        (apply-dir "__sdr_requires" (un not (var "b")))
+        (let "__sdr_res"
+          (let "x" (cell-new (lit-int 0))
+            (block
+              (join "$after" () (lit-unit)
+                (join "$brk" () (jump "$after")
+                  (joinrec "$loop" ()
+                    (join "$cd" ("cv")
+                      (if (var "cv") (block (lit-unit) (jump "$loop")) (jump "$after"))
+                      (if (var "b")
+                        (jump "$brk")
+                        (block
+                          (cell-set (var "x") (lit-int 1))
+                          (jump "$cd" (lit-bool false)))))
+                    (jump "$loop"))))
+              (cell-get (var "x"))))
+          (block (apply-dir "__sdr_ensures" (bin eqInt (var "__sdr_res") (lit-int 1)))))))
+  )
+  (stack-allocs)
+  (gc-masks)
+  (join-contracts
+    (fn-joins "normalfalse"
+      (join-contract "$loop"
+        (invariants (bin eqInt (cell-get (var "x")) (lit-int 0))))))
+)
+EOF
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/jp_vcg_r4_normalfalse.sdrcore" >/dev/null
+
+# 10. Positive: `joinrec` local frame cell preservation across cond `continue`/`break` (`vcg_r5_frame_vcg` shape)
+cat > "$TMP_DIR/jp_vcg_r5_frame.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs
+    (fun "readSaved" (("b" bool)) int
+      (block
+        (apply-dir "__sdr_requires" (un not (var "b")))
+        (let "__sdr_res"
+          (let "saved" (cell-new (lit-int 42))
+            (block
+              (join "$after" () (lit-unit)
+                (join "$brk" () (jump "$after")
+                  (joinrec "$loop" ()
+                    (join "$cd" ("cv")
+                      (if (var "cv") (block (lit-unit) (jump "$loop")) (jump "$after"))
+                      (if (var "b")
+                        (jump "$loop")
+                        (if (var "b")
+                          (jump "$brk")
+                          (jump "$cd" (lit-bool false)))))
+                    (jump "$loop"))))
+              (cell-get (var "saved"))))
+          (block (apply-dir "__sdr_ensures" (bin eqInt (var "__sdr_res") (lit-int 42)))))))
+  )
+  (stack-allocs)
+  (gc-masks)
+  (join-contracts
+    (fn-joins "readSaved"
+      (join-contract "$loop"
+        (invariants (bin eqInt (cell-get (var "saved")) (lit-int 42)))
+        (decreases (lit-int 0)))))
+)
+EOF
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/jp_vcg_r5_frame.sdrcore" >/dev/null
+
+# 11. Positive: parameterized `joinrec` with scalar loop parameter (`param-tys int`), invariant, and decreases
+cat > "$TMP_DIR/jp_vcg_param_loop.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs
+    (fun "countDown" (("n" int)) int
+      (block
+        (apply-dir "__sdr_requires" (bin geInt (var "n") (lit-int 0)))
+        (let "__sdr_res"
+          (joinrec "$loop" ("i")
+            (if (bin gtInt (var "i") (lit-int 0))
+              (jump "$loop" (bin sub (var "i") (lit-int 1)))
+              (var "i"))
+            (jump "$loop" (var "n")))
+          (block (apply-dir "__sdr_ensures" (bin eqInt (var "__sdr_res") (lit-int 0)))))))
+  )
+  (stack-allocs)
+  (gc-masks)
+  (join-contracts
+    (fn-joins "countDown"
+      (join-contract "$loop"
+        (invariants (bin geInt (var "i") (lit-int 0)))
+        (decreases (var "i"))
+        (param-tys int))))
+)
+EOF
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/jp_vcg_param_loop.sdrcore" >/dev/null
+
+# 12. Positive (P1-5): outer `if` wrapping nested `join` phi preserves phi symbol types & constraints
+cat > "$TMP_DIR/jp_vcg_if_nested_join_phi.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs
+    (fun "ifNestedJoinPhi" (("a" bool) ("b" bool)) int
+      (block
+        (let "__sdr_res"
+          (if (var "a")
+            (join "$j" ("x") (bin add (var "x") (lit-int 1))
+              (if (var "b") (jump "$j" (lit-int 10)) (jump "$j" (lit-int 20))))
+            (lit-int 30))
+          (block (apply-dir "__sdr_ensures" (bin geInt (var "__sdr_res") (lit-int 11)))))))
+  )
+  (stack-allocs)
+  (gc-masks)
+)
+EOF
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/jp_vcg_if_nested_join_phi.sdrcore" >/dev/null
+
+# 13. Negative (refuted, P1-1): `else`-branch back-edge with constant `decreases 0` MUST be refuted
+cat > "$TMP_DIR/jp_vcg_else_backedge_nondec.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs
+    (fun "elseSpin" () void
+      (joinrec "$loop" ()
+        (if (lit-bool false) (lit-unit) (jump "$loop"))
+        (jump "$loop")))
+  )
+  (stack-allocs)
+  (gc-masks)
+  (join-contracts
+    (fn-joins "elseSpin"
+      (join-contract "$loop"
+        (invariants (lit-bool true))
+        (decreases (lit-int 0)))))
+)
+EOF
+if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/jp_vcg_else_backedge_nondec.sdrcore" > "$TMP_DIR/jp_vcg_else_backedge_nondec.log" 2>&1; then
+    echo "FAIL [jp_vcg_else_backedge_nondec]: Lean sidra-check accepted non-decreasing else back-edge" >&2
+    exit 1
+fi
+grep -qE "VCG REFUTED \(Lean kernel\)|VCG REFUTED/UNKNOWN \(Z3: 'sat'" "$TMP_DIR/jp_vcg_else_backedge_nondec.log"
+
+# 14. Negative (refuted, P1-1): condition trampoline direct `continue` with constant `decreases 0` MUST be refuted
+cat > "$TMP_DIR/jp_vcg_r3_contexit_nondec.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs
+    (fun "contexitNonDec" () int
+      (let "i" (cell-new (lit-int 0))
+        (block
+          (joinrec "$loop" ()
+            (join "$cd" ("cv")
+              (if (var "cv") (block (lit-unit) (jump "$loop")) (lit-unit))
+              (if (bin ltInt (cell-get (var "i")) (lit-int 2))
+                (block
+                  (cell-set (var "i") (bin add (cell-get (var "i")) (lit-int 1)))
+                  (jump "$loop"))
+                (jump "$cd" (lit-bool false))))
+            (jump "$loop"))
+          (cell-get (var "i")))))
+  )
+  (stack-allocs)
+  (gc-masks)
+  (join-contracts
+    (fn-joins "contexitNonDec"
+      (join-contract "$loop"
+        (invariants (bin and (bin geInt (cell-get (var "i")) (lit-int 0))
+                             (bin leInt (cell-get (var "i")) (lit-int 2))))
+        (decreases (lit-int 0)))))
+)
+EOF
+if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/jp_vcg_r3_contexit_nondec.sdrcore" > "$TMP_DIR/jp_vcg_r3_contexit_nondec.log" 2>&1; then
+    echo "FAIL [jp_vcg_r3_contexit_nondec]: Lean sidra-check accepted constant decreases on cond-continue back-edge" >&2
+    exit 1
+fi
+grep -qE "VCG REFUTED \(Lean kernel\)|VCG REFUTED/UNKNOWN \(Z3: 'sat'" "$TMP_DIR/jp_vcg_r3_contexit_nondec.log"
+
+# 15. Negative (refuted, P1-2): cond mutates `i: 0 -> 1` and body restores `1 -> 0` (header stays 0!) MUST be refuted
+cat > "$TMP_DIR/jp_vcg_cond_restore_nondec.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs
+    (fun "condRestoreSpin" () void
+      (let "i" (cell-new (lit-int 0))
+        (joinrec "$loop" ()
+          (join "$cd" ("cv")
+            (if (var "cv")
+              (block
+                (cell-set (var "i") (lit-int 0))
+                (jump "$loop"))
+              (lit-unit))
+            (block
+              (cell-set (var "i") (lit-int 1))
+              (jump "$cd" (lit-bool true))))
+          (jump "$loop"))))
+  )
+  (stack-allocs)
+  (gc-masks)
+  (join-contracts
+    (fn-joins "condRestoreSpin"
+      (join-contract "$loop"
+        (invariants (bin eqInt (cell-get (var "i")) (lit-int 0)))
+        (decreases (cell-get (var "i"))))))
+)
+EOF
+if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/jp_vcg_cond_restore_nondec.sdrcore" > "$TMP_DIR/jp_vcg_cond_restore_nondec.log" 2>&1; then
+    echo "FAIL [jp_vcg_cond_restore_nondec]: Lean sidra-check accepted cond-mutated/body-restored infinite loop" >&2
+    exit 1
+fi
+grep -qE "VCG REFUTED \(Lean kernel\)|VCG REFUTED/UNKNOWN \(Z3: 'sat'" "$TMP_DIR/jp_vcg_cond_restore_nondec.log"
+
+# 16. Negative (refuted, P1-2): condition `join` param shadowing loop param `i` MUST NOT hijack header `decreases`
+cat > "$TMP_DIR/jp_vcg_cond_shadow_nondec.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs
+    (fun "shadowDecSpin" () int
+      (joinrec "$loop" ("i")
+        (join "$cd" ("i")
+          (jump "$loop" (lit-int 0))
+          (jump "$cd" (lit-int 10)))
+        (jump "$loop" (lit-int 0))))
+  )
+  (stack-allocs)
+  (gc-masks)
+  (join-contracts
+    (fn-joins "shadowDecSpin"
+      (join-contract "$loop"
+        (invariants (bin geInt (var "i") (lit-int 0)))
+        (decreases (var "i"))
+        (param-tys int))))
+)
+EOF
+if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/jp_vcg_cond_shadow_nondec.sdrcore" > "$TMP_DIR/jp_vcg_cond_shadow_nondec.log" 2>&1; then
+    echo "FAIL [jp_vcg_cond_shadow_nondec]: Lean sidra-check allowed shadowed cond-join param to hijack loop decreases" >&2
+    exit 1
+fi
+grep -qE "VCG REFUTED \(Lean kernel\)|VCG REFUTED/UNKNOWN \(Z3: 'sat'" "$TMP_DIR/jp_vcg_cond_shadow_nondec.log"
+
+# 17. Negative (fail-closed, P1-3 + P1-4 + base): unannotated `joinrec`, empty `(invariants)`, escaping `jump`,
+#     `jump` arity mismatch, conflicting explicit `(break "$after")`, duplicate `joinrec` label in same fn,
+#     mismatched `param-tys`, and conflicting forward `join` arg types
+cat > "$TMP_DIR/jp_vcg_unann_joinrec.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs
+    (fun "unann" () void (joinrec "$loop" () (jump "$loop") (jump "$loop")))
+  )
+  (stack-allocs)
+  (gc-masks)
+)
+EOF
+cat > "$TMP_DIR/jp_vcg_empty_inv.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs
+    (fun "emptyInv" () void (joinrec "$loop" () (jump "$loop") (jump "$loop")))
+  )
+  (stack-allocs)
+  (gc-masks)
+  (join-contracts
+    (fn-joins "emptyInv"
+      (join-contract "$loop" (invariants))))
+)
+EOF
+cat > "$TMP_DIR/jp_vcg_escape_jump.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs
+    (fun "esc" () int (jump "$out" (lit-int 1)))
+  )
+  (stack-allocs)
+  (gc-masks)
+)
+EOF
+cat > "$TMP_DIR/jp_vcg_arity_mismatch.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs
+    (fun "badArity" () int (join "$j" ("x") (var "x") (jump "$j" (lit-int 1) (lit-int 2))))
+  )
+  (stack-allocs)
+  (gc-masks)
+)
+EOF
+cat > "$TMP_DIR/jp_vcg_conflict_break_label.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs
+    (fun "observeBadOverride" () int
+      (block
+        (let "__sdr_res"
+          (let "x" (cell-new (lit-int 0))
+            (block
+              (join "$after" () (lit-unit)
+                (join "$brk" () (jump "$after")
+                  (joinrec "$loop" ()
+                    (if (bin eqInt (cell-get (var "x")) (lit-int 0))
+                      (block (cell-set (var "x") (lit-int 1)) (jump "$brk"))
+                      (jump "$after"))
+                    (jump "$loop"))))
+              (cell-get (var "x"))))
+          (block (apply-dir "__sdr_ensures" (lit-bool true))))))
+  )
+  (stack-allocs)
+  (gc-masks)
+  (join-contracts
+    (fn-joins "observeBadOverride"
+      (join-contract "$loop"
+        (invariants (bin eqInt (cell-get (var "x")) (lit-int 0)))
+        (break "$after"))))
+)
+EOF
+cat > "$TMP_DIR/jp_vcg_dup_loop_label.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs
+    (fun "twoLoopsSameLabel" () int
+      (let "x" (cell-new (lit-int 0))
+        (block
+          (join "$after1" () (lit-unit)
+            (join "$brk1" () (jump "$after1")
+              (joinrec "$loop" ()
+                (if (lit-bool false) (jump "$brk1") (jump "$after1"))
+                (jump "$loop"))))
+          (join "$after2" () (lit-unit)
+            (join "$brk2" () (jump "$after2")
+              (joinrec "$loop" ()
+                (if (bin eqInt (cell-get (var "x")) (lit-int 0))
+                  (block (cell-set (var "x") (lit-int 1)) (jump "$brk2"))
+                  (jump "$after2"))
+                (jump "$loop"))))
+          (cell-get (var "x")))))
+  )
+  (stack-allocs)
+  (gc-masks)
+  (join-contracts
+    (fn-joins "twoLoopsSameLabel"
+      (join-contract "$loop"
+        (invariants (bin eqInt (cell-get (var "x")) (lit-int 0))))))
+)
+EOF
+cat > "$TMP_DIR/jp_vcg_param_ty_mismatch.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs
+    (fun "badParamTy" (("x" int)) int
+      (joinrec "$loop" ("b")
+        (lit-int 0)
+        (jump "$loop" (var "x"))))
+  )
+  (stack-allocs)
+  (gc-masks)
+  (join-contracts
+    (fn-joins "badParamTy"
+      (join-contract "$loop"
+        (invariants (lit-bool true))
+        (param-tys bool))))
+)
+EOF
+cat > "$TMP_DIR/jp_vcg_fwd_join_ty_conflict.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs
+    (fun "badFwdJoin" (("b" bool)) int
+      (join "$j" ("x") (lit-int 1)
+        (if (var "b") (jump "$j" (lit-int 10)) (jump "$j" (lit-bool true)))))
+  )
+  (stack-allocs)
+  (gc-masks)
+)
+EOF
+for fc_case in unann_joinrec empty_inv escape_jump arity_mismatch conflict_break_label dup_loop_label param_ty_mismatch fwd_join_ty_conflict; do
+    if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/jp_vcg_${fc_case}.sdrcore" > "$TMP_DIR/jp_vcg_${fc_case}.log" 2>&1; then
+        echo "FAIL [jp_vcg_${fc_case}]: Lean sidra-check --verify-vcg accepted invalid/unannotated join-point IR" >&2
+        exit 1
+    fi
+    grep -q 'VCG FAIL-CLOSED' "$TMP_DIR/jp_vcg_${fc_case}.log"
+done
+
+# 18. Negative (parse error, P2-2): duplicate `(decreases ...)`, `(break ...)`, or `(param-tys ...)` clauses
+cat > "$TMP_DIR/jp_vcg_dup_dec.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs (fun "f" () void (joinrec "$loop" () (lit-unit) (jump "$loop"))))
+  (stack-allocs)
+  (gc-masks)
+  (join-contracts
+    (fn-joins "f"
+      (join-contract "$loop" (invariants (lit-bool true)) (decreases (lit-int 1)) (decreases (lit-int 0)))))
+)
+EOF
+cat > "$TMP_DIR/jp_vcg_dup_brk.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs (fun "f" () void (joinrec "$loop" () (lit-unit) (jump "$loop"))))
+  (stack-allocs)
+  (gc-masks)
+  (join-contracts
+    (fn-joins "f"
+      (join-contract "$loop" (invariants (lit-bool true)) (break "$b1") (break "$b2"))))
+)
+EOF
+cat > "$TMP_DIR/jp_vcg_dup_param_tys.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs (fun "f" () void (joinrec "$loop" ("i") (lit-unit) (jump "$loop" (lit-int 0)))))
+  (stack-allocs)
+  (gc-masks)
+  (join-contracts
+    (fn-joins "f"
+      (join-contract "$loop" (invariants (lit-bool true)) (param-tys int) (param-tys bool))))
+)
+EOF
+for dup_case in dup_dec dup_brk dup_param_tys; do
+    if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/jp_vcg_${dup_case}.sdrcore" > "$TMP_DIR/jp_vcg_${dup_case}.log" 2>&1; then
+        echo "FAIL [jp_vcg_${dup_case}]: Lean sidra-check accepted duplicate join-contract clause" >&2
+        exit 1
+    fi
+    grep -q 'duplicate (' "$TMP_DIR/jp_vcg_${dup_case}.log"
+done
+echo "PASS [join_points_lean]: Lean sidra-check verified join/joinrec/jump (type/escape/eval + 16 VCG positive/refutation cases covering SSA phi, outer-if nested joinPhi, local cell, break/continue, header-sampled decreases, framing, param-loop + 8 VCG fail-closed + 3 duplicate-clause parse regressions) and rejected all 11 invalid join-point IR programs"
 echo "PASS [vcg_live_cross_verification]: sidra verify --dump-core <-> Lean sidra-check --verify-vcg cross-checked (positive + fail-closed + violated ensures/divZero/entryInv + T1 local cell + T2 Int64 shift/casts + T3 mutual-rec decreases + Z6b shadowed assume + in-place compiler kernels + mixed verified def)"

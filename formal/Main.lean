@@ -19,7 +19,9 @@ def main (args : List String) : IO UInt32 := do
       IO.eprintln s!"PARSE ERROR ({path}): {err}"
       return 1
     | .ok prog =>
-      match verifySdrcoreProgram prog.funs prog.externs prog.vcgFormat with
+      let jcs := prog.joinContracts.map (fun jc =>
+        (jc.fnName, jc.label, jc.invariants, jc.decreases, jc.brkLabel, jc.paramTys))
+      match verifySdrcoreProgram prog.funs prog.externs prog.vcgFormat jcs with
       | .error err =>
         IO.eprintln s!"VCG ERROR ({path}): {err}"
         return 1
