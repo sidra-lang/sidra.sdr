@@ -26,6 +26,7 @@ use std.option.{Option, Some, None}
 use std.list.{listMap, listAppend}
 use std.vec.{Vec, vecWithCap, vecPush, vecSet, vecGetOr, vecLen}
 use std.str.{intToStr, floatToStr}
+use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesLen}
 use sys.gc.{trim, setThresholds}
 
 extern "gc_minor_collection_count" def minorGcCount(): Int
@@ -97,6 +98,24 @@ pub def gcTrimAndFloatToStr(f: Float): MutArray String = {
     let dst: MutArray String = arrayNewZeroed(4);
     trim();
     arraySet(dst, 0, floatToStr(f));
+    dst
+}
+
+// Round 2 regression 1: `inlinedFmtOpt` / `tryEmitInlinedIntToStrAlloc` emits `@gc_alloc_atomic_uninit`
+// directly via `emitAtomicBytes`; `emitBlockLine` must automatically invalidate `dst`.
+pub def inlinedIntToStrFreshWrite(x: Int): MutArray String = {
+    let dst: MutArray String = arrayNewZeroed(4);
+    arraySet(dst, 0, intToStr(x));
+    dst
+}
+
+// Round 2 regression 2: `floatedBytesPushOpt` emits `ensureExtra`/`bytesPushStr` via
+// `emitDirectVoidCall2`; `emitBlockLine` must automatically invalidate `dst`.
+pub def floatedBytesPushFreshWrite(buf: Bytes, x: Int, dyn: String): MutArray String = {
+    let dst: MutArray String = arrayNewZeroed(4);
+    let tmp = "pfx-" + intToStr(x);
+    bytesPushStr(buf, tmp);
+    arraySet(dst, 0, dyn);
     dst
 }
 
@@ -293,6 +312,9 @@ def main(): Void = {
     forcePromote();
 
     let trimArr = gcTrimAndFloatToStr(3.5);
+    let inlIntArr = inlinedIntToStrFreshWrite(123456);
+    let fbuf = bytesNew();
+    let floatPushArr = floatedBytesPushFreshWrite(fbuf, 789, "fp-" + intToStr(55));
     let gDyn = "gdyn-" + intToStr(42);
     let guardArr = guardFailFreshWrite(7, gDyn);
     let shadowLoopArr = shadowedLeafInLoop(src, 16);
@@ -341,6 +363,9 @@ def main(): Void = {
     let okRest = arrayGet(copied, 63) == "seed"
         && scopedLen == 64
         && arrayGet(trimArr, 0) == "3.5"
+        && arrayGet(inlIntArr, 0) == "123456"
+        && arrayGet(floatPushArr, 0) == "fp-55"
+        && bytesLen(fbuf) == 7
         && arrayGet(guardArr, 0) == gDyn
         && arrayGet(shadowLoopArr, 15) == "seed"
         && nullRes == "null-dyn-9"
@@ -388,6 +413,8 @@ done
 for keep_fn in \
     "@__sdr_fn_freshAllocRhs" \
     "@__sdr_fn_gcTrimAndFloatToStr" \
+    "@__sdr_fn_inlinedIntToStrFreshWrite" \
+    "@__sdr_fn_floatedBytesPushFreshWrite" \
     "@__sdr_fn_guardFailFreshWrite" \
     "@__sdr_fn_shadowedLeafInLoop" \
     "@__sdr_fn_shadowedStaticWrite" \
@@ -409,6 +436,20 @@ SW_CNT="$(printf '%s\n' "$SW_IR" | grep -c "call void @\.wbs(" || true)"
 if [ "$SW_CNT" -lt 2 ]; then
     echo "FAIL [wb_keep_switch_both_arms]: expected >=2 @.wbs calls in switchShadowDirectWrite, got $SW_CNT" >&2
     printf '%s\n' "$SW_IR" >&2
+    exit 1
+fi
+
+# Verify Round 2 regression IR shapes really hit the two direct-emit paths
+INL_INT_IR="$(extract_fn_ir "$TMP_DIR/wb_suite.ll" "@__sdr_fn_inlinedIntToStrFreshWrite")"
+if ! printf '%s\n' "$INL_INT_IR" | grep -q "@gc_alloc_atomic_uninit("; then
+    echo "FAIL [r2_inlined_int_shape]: expected direct @gc_alloc_atomic_uninit in inlinedIntToStrFreshWrite" >&2
+    printf '%s\n' "$INL_INT_IR" >&2
+    exit 1
+fi
+FLT_PUSH_IR="$(extract_fn_ir "$TMP_DIR/wb_suite.ll" "@__sdr_fn_floatedBytesPushFreshWrite")"
+if ! printf '%s\n' "$FLT_PUSH_IR" | grep -qE "bytesPushStr|bytesEnsureExtra"; then
+    echo "FAIL [r2_floated_push_shape]: expected bytesPushStr/bytesEnsureExtra call in floatedBytesPushFreshWrite" >&2
+    printf '%s\n' "$FLT_PUSH_IR" >&2
     exit 1
 fi
 

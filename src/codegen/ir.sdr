@@ -6,7 +6,7 @@ use std.list.{listRev, listLen, listMap, listAppend}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecToList}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove, mapLen}
 use std.bytes.{Bytes, bytesNew, bytesLen, bytesPushStr, bytesPushByte, bytesPushBytes, bytesToString}
-use std.str.{intToStr, strJoin, strStartsWith, strEndsWith, strIndexOfByte}
+use std.str.{intToStr, strJoin, strStartsWith, strEndsWith, strIndexOfByte, strContains}
 use sys.env.getEnv
 use sys.io.eprintLn
 use codegen.alloc_layout.{
@@ -728,7 +728,6 @@ def emitInlineNurseryAlloc(
     noscan: Bool,
     ptrMask: Int64
 ): String = {
-    clearFreshAllocs(fctx);
     let word = allocWordBytes();
     let payloadWords = if (byteSz <= 0) 1 else (byteSz + word - 1) / word;
     let totalBytes = payloadWords * word + allocHeaderBytes();
@@ -940,7 +939,6 @@ pub def validateFreestandingState(fs: FreestandingState): Result Void String = {
 }
 
 pub def emitGcArrayAlloc(mctx: ModEmitCtx, fctx: FnEmitCtx, elemTy: Type, totalBytes: String): String = {
-    clearFreshAllocs(fctx);
     if (isFreestandingMode()) {
         recordFreestandingError(mctx.mcFreestanding, "freestanding mode forbids GC array allocation in '" + fctx.fcName + "'")
     };
@@ -950,8 +948,7 @@ pub def emitGcArrayAlloc(mctx: ModEmitCtx, fctx: FnEmitCtx, elemTy: Type, totalB
     }
 }
 
-def emitWideGcAllocOrFallback(mctx: ModEmitCtx, fctx: FnEmitCtx, byteSz: Int, bmap: MutArray Int64, bwords: Int, ok: Bool): String = {
-    clearFreshAllocs(fctx);
+def emitWideGcAllocOrFallback(mctx: ModEmitCtx, fctx: FnEmitCtx, byteSz: Int, bmap: MutArray Int64, bwords: Int, ok: Bool): String =
     if (!ok || bwords <= 0) emitAssign(fctx, "call ptr " + gcCallee(mctx, "gc_alloc") + "(i64 " + intToStr(byteSz) + ")")
     else if (!any(bmap, w -> w != 0)) {
         emitInlineNurseryAlloc(mctx, fctx, byteSz, true, 0)
@@ -959,7 +956,6 @@ def emitWideGcAllocOrFallback(mctx: ModEmitCtx, fctx: FnEmitCtx, byteSz: Int, bm
         let sym = emitWideTypeDescGlobal(mctx, bmap, bwords);
         emitAssign(fctx, "call ptr " + gcCallee(mctx, "gc_alloc_typed") + "(i64 " + intToStr(byteSz) + ", ptr " + sym + ")")
     }
-}
 
 def emitGcAllocByMask(
     mctx: ModEmitCtx,
@@ -3662,6 +3658,57 @@ pub def isBlockEmptyOpen(fctx: FnEmitCtx, blkIdx: Int): Bool = {
     !@bb.bbTerm && bytesLen(bb.bbInstrs) == 0 && bytesLen(bb.bbPhis) == 0
 }
 
+def irLineIsCallOrInvoke(line: String): Bool =
+    strStartsWith(line, "call ")
+    || strStartsWith(line, "tail call ")
+    || strStartsWith(line, "notail call ")
+    || strStartsWith(line, "musttail call ")
+    || strStartsWith(line, "invoke ")
+
+def extractIrCalleeSym(line: String): Option String =
+    match (strIndexOfByte(line, 64, 0), strIndexOfByte(line, 40, 0)) {
+        (None, _) -> None,
+        (Some(atIdx), parenOpt) -> {
+            let n = strLen(line);
+            let afterParen = match parenOpt {
+                Some(p) -> atIdx > p,
+                None -> false,
+            };
+            if (atIdx + 1 >= n || afterParen || strByteAt(line, atIdx + 1) == 34) None
+            else {
+                let endPos = cell n;
+                let i = cell (atIdx + 1);
+                while (@i < @endPos) {
+                    let b = strByteAt(line, @i);
+                    if (b == 40 || b == 32 || b == 9 || b == 44) endPos <- @i
+                    else i <- @i + 1
+                };
+                Some(strSlice(line, atIdx, @endPos))
+            }
+        },
+    }
+
+// Closed whitelist of calls emitted through `emitBlockLine` that are strictly
+// guaranteed never to allocate, trigger GC, run a safepoint, or suspend.
+def isNonGcSafeCallLine(line: String): Bool = match extractIrCalleeSym(line) {
+    None -> false,
+    Some(sym) ->
+        if (strStartsWith(sym, "@llvm.")) {
+            !strStartsWith(sym, "@llvm.experimental.")
+            && !strStartsWith(sym, "@llvm.coro.")
+            && !strContains(sym, ".gc")
+            && !strContains(sym, "statepoint")
+            && !strContains(sym, "gcroot")
+            && !strContains(sym, "gcwrite")
+            && !strContains(sym, "gcread")
+        } else {
+            sym == "@.wb"
+            || sym == "@.wbs"
+            || sym == "@gc_write_barrier"
+            || sym == "@gc_write_barrier_slot"
+        },
+}
+
 def emitBlockLine(fctx: FnEmitCtx, reg: String, line: String, terminate: Bool): Void = {
     let bb = vecGetOr(fctx.fcBlocks, @fctx.fcCurBlk, fctx.fcDummyBlk);
     if (!@bb.bbTerm) {
@@ -3679,7 +3726,13 @@ def emitBlockLine(fctx: FnEmitCtx, reg: String, line: String, terminate: Bool): 
             }
         };
         bytesPushByte(bb.bbInstrs, 10);
-        if (terminate) bb.bbTerm <- true
+        if (terminate) bb.bbTerm <- true;
+        match @fctx.fcFreshAllocs {
+            Nil -> (),
+            _ -> if (irLineIsCallOrInvoke(line) && !isNonGcSafeCallLine(line)) {
+                fctx.fcFreshAllocs <- Nil
+            },
+        }
     }
 }
 
@@ -4111,8 +4164,7 @@ pub def emitSidraStringToCStr(fctx: FnEmitCtx, gsStrPtr: String): String = {
     emitAssign(fctx, "select i1 " + isNull + ", ptr null, ptr " + dataPtr)
 }
 
-pub def emitCStrToSidraString(mctx: ModEmitCtx, fctx: FnEmitCtx, cstrPtr: String, allowNull: Bool): String = {
-    clearFreshAllocs(fctx);
+pub def emitCStrToSidraString(mctx: ModEmitCtx, fctx: FnEmitCtx, cstrPtr: String, allowNull: Bool): String =
     if (allowNull) {
         let nullBlk = appendBlock(fctx, "cstr.null");
         let nonNullBlk = appendBlock(fctx, "cstr.nonnull");
@@ -4152,7 +4204,6 @@ pub def emitCStrToSidraString(mctx: ModEmitCtx, fctx: FnEmitCtx, cstrPtr: String
         emitStoreMeta(fctx, "i8", "0", emitGep(fctx, "i8", dstData, len64), tbaaStrBytes(mctx));
         dst
     }
-}
 
 pub def emitNullaryAdtConst(mctx: ModEmitCtx, tag: Int): String = {
     let tagStr = intToStr(tag);
@@ -4575,6 +4626,9 @@ def emitBarrierBody(mctx: ModEmitCtx, fctx: FnEmitCtx, base: String, slotOpt: Op
 
 def emitBarrier(mctx: ModEmitCtx, fctx: FnEmitCtx, base: String, slotOpt: Option (String, String)): Void =
     if (!isFreestandingMode()) {
+        // Write barriers never allocate or trigger GC; preserve `fcFreshAllocs`
+        // even when `mcCompact` renames `.wb`/`.wbs` helpers to short symbols.
+        let savedFresh = @fctx.fcFreshAllocs;
         if (!shareMemoryOps(mctx)) emitBarrierBody(mctx, fctx, base, slotOpt)
         else match slotOpt {
             None -> {
@@ -4591,7 +4645,8 @@ def emitBarrier(mctx: ModEmitCtx, fctx: FnEmitCtx, base: String, slotOpt: Option
                 });
                 emitLine(fctx, "call void " + sym + "(ptr " + base + ", ptr " + slotPtr + ", i64 " + elemBytes + ")")
             },
-        }
+        };
+        fctx.fcFreshAllocs <- savedFresh
     }
 
 pub def emitInlineWriteBarrier(mctx: ModEmitCtx, fctx: FnEmitCtx, containerPtr: String): Void =
@@ -4600,8 +4655,7 @@ pub def emitInlineWriteBarrier(mctx: ModEmitCtx, fctx: FnEmitCtx, containerPtr: 
 pub def emitInlineSlotWriteBarrier(mctx: ModEmitCtx, fctx: FnEmitCtx, containerPtr: String, slotPtr: String, elemBytes: Int): Void =
     emitBarrier(mctx, fctx, containerPtr, Some((slotPtr, intToStr(elemBytes))))
 
-pub def emitGcSafepointPoll(mctx: ModEmitCtx, fctx: FnEmitCtx): Void = {
-    clearFreshAllocs(fctx);
+pub def emitGcSafepointPoll(mctx: ModEmitCtx, fctx: FnEmitCtx): Void =
     if (!isFreestandingMode()) {
         if (!shareMemoryOps(mctx)) emitPollBody(mctx, fctx)
         else {
@@ -4613,7 +4667,6 @@ pub def emitGcSafepointPoll(mctx: ModEmitCtx, fctx: FnEmitCtx): Void = {
             emitLine(fctx, "notail call void " + sym + "()")
         }
     }
-}
 
 def emitPollBody(mctx: ModEmitCtx, fctx: FnEmitCtx): Void = {
     let flag = emitAssign(fctx, "load atomic i32, ptr @__sdr_gc_stw_requested monotonic, align 4, !tbaa " + tbaaGcFlag(mctx));
@@ -4759,7 +4812,6 @@ pub def emitClosureFvsPtr(fctx: FnEmitCtx, clsPtr: String): String =
     emitStructFieldPtr(fctx, "{ ptr, ptr }", clsPtr, 1)
 
 def emitCallRetOrVoid(fctx: FnEmitCtx, retLlvm: String, fnRef: String, argsStr: String): String = {
-    clearFreshAllocs(fctx);
     let attr = if (@fctx.fcMaySuspend) " noinline" else "";
     if (retLlvm == "void") {
         emitLine(fctx, "call void " + fnRef + "(" + argsStr + ")" + attr);
@@ -6132,8 +6184,7 @@ def emitRegisteredArray(
 pub def emitArrayAllocation(
     mctx: ModEmitCtx, fctx: FnEmitCtx, storage: BindingStorage, elemTy: Type,
     length: String, totalBytes: String, gcAllocator: String
-): LoweredBytes = {
-    clearFreshAllocs(fctx);
+): LoweredBytes =
     if (isNoscanElemType(mctx.mcLayout, elemTy)) {
         emitAtomicBytes(mctx, fctx, storage, totalBytes, gcAllocator)
     } else if (!isScopedStorage(storage)) {
@@ -6147,7 +6198,6 @@ pub def emitArrayAllocation(
         },
         None -> unmanagedBytes(emitGcArrayAlloc(mctx, fctx, elemTy, totalBytes)),
     }
-}
 
 
 pub def formatTypedArgs(argTys: List String, argVals: List String): String = {
