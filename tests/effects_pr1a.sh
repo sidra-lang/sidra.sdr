@@ -493,8 +493,8 @@ PASS=$((PASS + 1))
 # verify real cross-module `.sdri` v10 partial hit (`dirty_mods=1`) and `#sdri-v10` header
 mkdir -p "$TMP_DIR/sdri_cache"
 (cd "$TMP_DIR/cache_pkg" && SIDRA_CACHE_DIR="$TMP_DIR/sdri_cache" SIDRA_JOBS=4 "$SIDRA_ABS" check >/dev/null)
-if ! grep -r -q -a "#sdri-v11" "$TMP_DIR/sdri_cache" 2>/dev/null; then
-    echo "FAIL [t06b_sdri_v11_header]: expected #sdri-v11 header in $TMP_DIR/sdri_cache" >&2
+if ! grep -r -q -a "#sdri-v12" "$TMP_DIR/sdri_cache" 2>/dev/null; then
+    echo "FAIL [t06b_sdri_v12_header]: expected #sdri-v12 header in $TMP_DIR/sdri_cache" >&2
     exit 1
 fi
 printf '\n// touch main only to exercise cross-module sdri v10 load of effs.sdr\n' >> "$TMP_DIR/cache_pkg/src/main.sdr"

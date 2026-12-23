@@ -4549,6 +4549,7 @@ def main() -> int:
             pool.submit(test_d1_param_pat_verify, sidra, z3_bin),
             pool.submit(test_verify_v2_phase1_qffp_and_json, sidra, runtime, z3_bin),
             pool.submit(test_verify_v2_phase2_type_invariants, sidra_abs, runtime_abs, z3_bin),
+            pool.submit(test_verify_v2_phase3_vec_map_modifies, sidra_abs, runtime_abs, z3_bin),
         ]
         stdlib_futs = [
             pool.submit(_verify_one_stdlib, sidra, z3_bin, sf)
@@ -6575,6 +6576,454 @@ def test_verify_v2_phase2_type_invariants(sidra: str, runtime: str, z3_bin: str)
         assert "type invariant" not in deep_era_ll.read_text(encoding="utf-8")
 
     print("PASS [verify_v2_phase2_type_invariants]: pub opaque data invariants + soundness + runtime + JSON v2 verified")
+
+
+def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_p3_") as td:
+        tmp = Path(td)
+
+        # ------------------------------------------------------------------
+        # 1. `std.vec.Vec` axiomatized SMT model (positive & negative)
+        # ------------------------------------------------------------------
+        vec_ok = tmp / "p3_vec_ok.sdr"
+        vec_ok.write_text(
+            "use std.vec.{Vec, vecNew, vecWithCap, vecLen, vecIsEmpty, vecPush, vecPop, vecGet, vecGetOr, vecAt, vecSet, vecClear}\n"
+            "use std.option.{Some, None}\n"
+            "\n"
+            "verified def vecLifecycle(): Int\n"
+            "    ensures r -> r == 42\n"
+            "= {\n"
+            "    let v: Vec Int = vecNew();\n"
+            "    assert(vecLen(v) == 0 && vecIsEmpty(v));\n"
+            "    vecPush(v, 10);\n"
+            "    vecPush(v, 20);\n"
+            "    assert(vecLen(v) == 2 && !vecIsEmpty(v));\n"
+            "    assert(vecAt(v, 0) == 10 && vecAt(v, 1) == 20);\n"
+            "    assert(vecGetOr(v, 1, -1) == 20 && vecGetOr(v, 5, -1) == -1);\n"
+            "    vecSet(v, 1, 42);\n"
+            "    assert(match vecGet(v, 1) { Some(x) -> x == 42, None -> false });\n"
+            "    assert(match vecGet(v, 9) { Some(_) -> false, None -> true });\n"
+            "    let popped = vecPop(v);\n"
+            "    assert(vecLen(v) == 1);\n"
+            "    let out = match popped { Some(x) -> x, None -> 0 };\n"
+            "    vecClear(v);\n"
+            "    assert(vecLen(v) == 0 && vecIsEmpty(v));\n"
+            "    let popped2 = vecPop(v);\n"
+            "    assert(match popped2 { Some(_) -> false, None -> true });\n"
+            "    out\n"
+            "}\n"
+            "\n"
+            "verified def vecWithCapEmpty(): Bool\n"
+            "    ensures r -> r\n"
+            "= {\n"
+            "    let v: Vec Int = vecWithCap(16);\n"
+            "    vecLen(v) == 0 && vecIsEmpty(v)\n"
+            "}\n"
+            "\n"
+            "verified def vecPushNonNeg(v: Vec Int, x: Int): Int\n"
+            "    ensures r -> r > 0\n"
+            "= {\n"
+            "    vecPush(v, x);\n"
+            "    vecLen(v)\n"
+            "}\n"
+            "\n"
+            "verified def vecFloatOps(): Float\n"
+            "    ensures r -> r == 3.5\n"
+            "= {\n"
+            "    let v: Vec Float = vecNew();\n"
+            "    vecPush(v, 3.5);\n"
+            "    vecAt(v, 0)\n"
+            "}\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_vok = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(vec_ok)])
+        assert r_vok.returncode == 0 and json.loads(r_vok.stdout)["ok"] is True, (
+            f"P3 vec_ok failed:\n{r_vok.stdout}\n{r_vok.stderr}"
+        )
+
+        # Negative: out-of-bounds `vecAt` and `vecSet` MUST fail `bounds`!
+        vec_oob = tmp / "p3_vec_oob.sdr"
+        vec_oob.write_text(
+            "use std.vec.{Vec, vecNew, vecPush, vecAt, vecSet}\n"
+            "verified def badAt(): Int = {\n"
+            "    let v: Vec Int = vecNew();\n"
+            "    vecPush(v, 1);\n"
+            "    vecAt(v, 1)\n"
+            "}\n"
+            "verified def badSet(): Void = {\n"
+            "    let v: Vec Int = vecNew();\n"
+            "    vecSet(v, 0, 99)\n"
+            "}\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_voob = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(vec_oob)])
+        assert r_voob.returncode == 1, r_voob.stdout
+        d_voob = json.loads(r_voob.stdout)
+        assert d_voob["schema_version"] == 2
+        v_voob = {s["fn"]: s["verdict"] for s in d_voob["fn_summaries"]}
+        assert v_voob["badAt"] == "refuted" and v_voob["badSet"] == "refuted", v_voob
+        assert any(o["kind"] == "bounds" and o["verdict"] == "refuted" for o in d_voob["obligations"]), d_voob["obligations"]
+
+        # ------------------------------------------------------------------
+        # 2. `std.map.Map` axiomatized SMT model (positive, negative, Float/String fail-closed)
+        # ------------------------------------------------------------------
+        map_ok = tmp / "p3_map_ok.sdr"
+        map_ok.write_text(
+            "use std.map.{Map, mapNew, mapWithCapacity, mapLen, mapIsEmpty, mapContains, mapGet, mapInsert, mapRemove, mapClear}\n"
+            "use std.option.{Some, None}\n"
+            "\n"
+            "verified def mapLifecycle(): Int\n"
+            "    ensures r -> r == 200\n"
+            "= {\n"
+            "    let m: Map Int Int = mapNew();\n"
+            "    assert(mapLen(m) == 0 && mapIsEmpty(m) && !mapContains(m, 1));\n"
+            "    mapInsert(m, 1, 100);\n"
+            "    assert(mapLen(m) == 1 && mapContains(m, 1));\n"
+            "    // Overwriting an existing key does NOT increase size\n"
+            "    mapInsert(m, 1, 200);\n"
+            "    assert(mapLen(m) == 1);\n"
+            "    // New key increments size\n"
+            "    mapInsert(m, 2, 300);\n"
+            "    assert(mapLen(m) == 2);\n"
+            "    let got = match mapGet(m, 1) { Some(v) -> v, None -> 0 };\n"
+            "    // Removing missing key returns false and preserves size\n"
+            "    let rMiss = mapRemove(m, 9);\n"
+            "    assert(!rMiss && mapLen(m) == 2);\n"
+            "    // Removing existing key returns true and decrements size\n"
+            "    let rHit = mapRemove(m, 2);\n"
+            "    assert(rHit && mapLen(m) == 1 && !mapContains(m, 2));\n"
+            "    assert(match mapGet(m, 2) { Some(_) -> false, None -> true });\n"
+            "    mapClear(m);\n"
+            "    assert(mapLen(m) == 0 && mapIsEmpty(m) && !mapContains(m, 1));\n"
+            "    got\n"
+            "}\n"
+            "\n"
+            "verified def mapEmptyNotContains(m: Map Int Int, k: Int): Bool\n"
+            "    requires mapIsEmpty(m)\n"
+            "    ensures r -> !r\n"
+            "= mapContains(m, k)\n"
+            "\n"
+            "verified def mapInsertNonEmpty(m: Map Int Int, k: Int, v: Int): Int\n"
+            "    ensures r -> r >= 1\n"
+            "= {\n"
+            "    mapInsert(m, k, v);\n"
+            "    mapLen(m)\n"
+            "}\n"
+            "\n"
+            "verified def mapWithCapEmpty(): Bool\n"
+            "    ensures r -> r\n"
+            "= {\n"
+            "    let m: Map Bool Int = mapWithCapacity(8);\n"
+            "    mapLen(m) == 0 && !mapContains(m, true)\n"
+            "}\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_mok = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(map_ok)])
+        assert r_mok.returncode == 0 and json.loads(r_mok.stdout)["ok"] is True, (
+            f"P3 map_ok failed:\n{r_mok.stdout}\n{r_mok.stderr}"
+        )
+
+        # Negative: wrong overwrite size expectation refuted
+        map_bad = tmp / "p3_map_bad.sdr"
+        map_bad.write_text(
+            "use std.map.{Map, mapNew, mapLen, mapInsert}\n"
+            "verified def wrongOverwriteSize(): Int\n"
+            "    ensures r -> r == 2\n"
+            "= {\n"
+            "    let m: Map Int Int = mapNew();\n"
+            "    mapInsert(m, 7, 1);\n"
+            "    mapInsert(m, 7, 2);\n"
+            "    mapLen(m)\n"
+            "}\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_mbad = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(map_bad)])
+        assert r_mbad.returncode == 1 and json.loads(r_mbad.stdout)["failed"] >= 1, r_mbad.stdout
+
+        # Soundness: `Map Float Int` and `Map String Int` MUST fail closed (NOT falsely prove!)
+        map_unmodeled = tmp / "p3_map_unmodeled.sdr"
+        map_unmodeled.write_text(
+            "use std.map.{Map, mapNew, mapContains, mapInsert}\n"
+            "use std.hash.{Hash}\n"
+            "instance Hash Float { def hash(x) = floatToBits64(x) }\n"
+            "verified def floatKeyFailClosed(): Bool\n"
+            "    ensures r -> r\n"
+            "= {\n"
+            "    let m: Map Float Int = mapNew();\n"
+            "    mapInsert(m, 0.0, 1);\n"
+            "    mapContains(m, -0.0)\n"
+            "}\n"
+            "verified def stringKeyFailClosed(s1: String, s2: String): Bool\n"
+            "    ensures r -> r\n"
+            "= {\n"
+            "    let m: Map String Int = mapNew();\n"
+            "    mapInsert(m, s1, 1);\n"
+            "    mapContains(m, s2)\n"
+            "}\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_munm = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(map_unmodeled)])
+        assert r_munm.returncode == 1, f"Float/String Map keys must fail closed!\n{r_munm.stdout}\n{r_munm.stderr}"
+        d_munm = json.loads(r_munm.stdout)
+        assert d_munm["proved"] == 0 and (d_munm["unknown"] + d_munm["failed"]) >= 2, d_munm
+
+        # ------------------------------------------------------------------
+        # 3. `Vec`/`Map` + PR-V2 `pub opaque data` `invariant` synergy
+        # ------------------------------------------------------------------
+        inv_proj = tmp / "p3_inv_col"
+        (inv_proj / "src").mkdir(parents=True)
+        (inv_proj / "sidra.toml").write_text('[package]\nname = "p3_inv"\nversion = "0.1.0"\n', encoding="utf-8", newline="\n")
+        (inv_proj / "src" / "pos.sdr").write_text(
+            "use std.vec.{Vec, vecPush, vecSet}\n"
+            "use std.map.{Map, mapInsert}\n"
+            "pub opaque data Pos { v: Int }\n"
+            "    invariant p -> p.v > 0\n"
+            "pub def mkPos(x: Int): Pos\n"
+            "    requires x > 0\n"
+            "= Pos { v: x }\n"
+            "pub def getVal(p: Pos): Int = p.v\n"
+            "pub def pushGood(vs: Vec Pos): Void = vecPush(vs, Pos { v: 5 })\n"
+            "pub def pushBad(vs: Vec Pos): Void = vecPush(vs, Pos { v: -1 })\n"
+            "pub def insertBad(ms: Map Int Pos): Void = mapInsert(ms, 1, Pos { v: 0 })\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (inv_proj / "src" / "main.sdr").write_text(
+            "use std.vec.{Vec, vecAt, vecGet, vecPop}\n"
+            "use std.map.{Map, mapGet}\n"
+            "use std.option.{Some, None}\n"
+            "use pos.{Pos, getVal}\n"
+            "verified def readVecAt(vs: Vec Pos): Int\n"
+            "    requires std.vec.vecLen(vs) > 0\n"
+            "    ensures r -> r > 0\n"
+            "= getVal(vecAt(vs, 0))\n"
+            "verified def readMapGet(ms: Map Int Pos, k: Int): Int\n"
+            "    ensures r -> r > 0\n"
+            "= match mapGet(ms, k) { Some(p) -> getVal(p), None -> 1 }\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_inv = run([sidra, "verify", "--json", "--no-cache", "--solver", z3_bin], cwd=inv_proj)
+        assert r_inv.returncode == 1, r_inv.stdout
+        d_inv = json.loads(r_inv.stdout)
+        v_inv = {s["fn"]: s["verdict"] for s in d_inv["fn_summaries"]}
+        assert v_inv.get("pos.pushGood") == "proved", v_inv
+        assert v_inv.get("pos.pushBad") == "refuted", v_inv
+        assert v_inv.get("pos.insertBad") == "refuted", v_inv
+        assert v_inv.get("readVecAt") == "proved", v_inv
+        assert v_inv.get("readMapGet") == "proved", v_inv
+
+        # ------------------------------------------------------------------
+        # 4. User-defined shadowing & unmodeled op fail-closed havoc
+        # ------------------------------------------------------------------
+        shadow = tmp / "p3_shadow_and_unmodeled.sdr"
+        shadow.write_text(
+            "use std.map.{Map as StdMap, mapNew as stdMapNew, mapInsert as stdMapInsert, mapLen as stdMapLen, mapMapValues as stdMapMapValues}\n"
+            "data Vec a { dummy: Int }\n"
+            "def vecNew(): Vec Int = Vec { dummy: 9 }\n"
+            "def vecLen(v: Vec Int): Int = match v { Vec { dummy: d } -> d }\n"
+            "verified def shadowNotConfused(): Bool\n"
+            "    ensures r -> r\n"
+            "= vecLen(vecNew()) == 9\n"
+            "\n"
+            "verified def unmodeledCallbackHavocs(): Bool\n"
+            "    ensures r -> r\n"
+            "= {\n"
+            "    let m: StdMap Int Int = stdMapNew();\n"
+            "    stdMapInsert(m, 1, 10);\n"
+            "    let _ = stdMapMapValues(m, x -> { stdMapInsert(m, 2, 20); x });\n"
+            "    stdMapLen(m) == 1\n"
+            "}\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_sh = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(shadow)])
+        assert r_sh.returncode == 1 and r_sh.stdout.strip(), f"shadow failed:\nOUT:{r_sh.stdout}\nERR:{r_sh.stderr}"
+        v_sh = {s["fn"]: s["verdict"] for s in json.loads(r_sh.stdout)["fn_summaries"]}
+        assert v_sh["shadowNotConfused"] == "proved", v_sh
+        assert v_sh["unmodeledCallbackHavocs"] == "refuted", v_sh
+
+        # ------------------------------------------------------------------
+        # 5. Lightweight `modifies` frame conditions (positive, negative, alias, JSON v2)
+        # ------------------------------------------------------------------
+        mod_f = tmp / "p3_modifies.sdr"
+        mod_f.write_text(
+            "use std.vec.{Vec, vecNew, vecLen, vecPush}\n"
+            "use std.map.{Map, mapNew, mapLen, mapInsert}\n"
+            "\n"
+            "verified def incFirst(a: Cell Int, b: Cell Int): Void\n"
+            "    modifies a\n"
+            "= cellSet(a, cellGet(a) + 1)\n"
+            "\n"
+            "verified def badWriteB(a: Cell Int, b: Cell Int): Void\n"
+            "    modifies a\n"
+            "= cellSet(b, 42)\n"
+            "\n"
+            "verified def badNothing(a: Cell Int): Void\n"
+            "    modifies nothing\n"
+            "= cellSet(a, 1)\n"
+            "\n"
+            "verified def okUnitLocal(a: Cell Int): Int\n"
+            "    modifies ()\n"
+            "= {\n"
+            "    let tmp = cellNew(0);\n"
+            "    cellSet(tmp, cellGet(a) + 1);\n"
+            "    let v: Vec Int = vecNew();\n"
+            "    vecPush(v, cellGet(tmp));\n"
+            "    vecLen(v)\n"
+            "}\n"
+            "\n"
+            "verified def badTransitive(a: Cell Int, b: Cell Int): Void\n"
+            "    modifies a\n"
+            "= incFirst(b, a)\n"
+            "\n"
+            "verified def okTransitive(a: Cell Int, b: Cell Int): Void\n"
+            "    modifies a\n"
+            "= incFirst(a, b)\n"
+            "\n"
+            "verified def preservesUnmodifiedCell(a: Cell Int, b: Cell Int): Int\n"
+            "    requires cellGet(b) == 77\n"
+            "    ensures r -> r == 77\n"
+            "= {\n"
+            "    incFirst(a, b);\n"
+            "    cellGet(b)\n"
+            "}\n"
+            "\n"
+            "verified def pushFirstVec(a: Vec Int, b: Vec Int): Void\n"
+            "    modifies a\n"
+            "= vecPush(a, 1)\n"
+            "\n"
+            "verified def preservesUnmodifiedVec(a: Vec Int, b: Vec Int): Int\n"
+            "    requires vecLen(b) == 3\n"
+            "    ensures r -> r == 3\n"
+            "= {\n"
+            "    pushFirstVec(a, b);\n"
+            "    vecLen(b)\n"
+            "}\n"
+            "\n"
+            "verified def insertFirstMap(a: Map Int Int, b: Map Int Int): Void\n"
+            "    modifies a\n"
+            "= mapInsert(a, 1, 10)\n"
+            "\n"
+            "verified def preservesUnmodifiedMap(a: Map Int Int, b: Map Int Int): Int\n"
+            "    requires mapLen(b) == 4\n"
+            "    ensures r -> r == 4\n"
+            "= {\n"
+            "    insertFirstMap(a, b);\n"
+            "    mapLen(b)\n"
+            "}\n"
+            "\n"
+            "verified def aliasCallRefuted(c: Cell Int): Int\n"
+            "    requires cellGet(c) == 10\n"
+            "    ensures r -> r == 10\n"
+            "= {\n"
+            "    incFirst(c, c);\n"
+            "    cellGet(c)\n"
+            "}\n"
+            "\n"
+            "verified def condAliasRefuted(a: Cell Int, b: Cell Int, flag: Bool): Int\n"
+            "    requires cellGet(b) == 10\n"
+            "    ensures r -> r == 10\n"
+            "= {\n"
+            "    let tgt = if (flag) a else b;\n"
+            "    incFirst(tgt, b);\n"
+            "    cellGet(b)\n"
+            "}\n"
+            "\n"
+            "def unannotatedWrite(a: Cell Int, b: Cell Int): Void = cellSet(a, 1)\n"
+            "verified def unannotatedKeepsHavoc(a: Cell Int, b: Cell Int): Int\n"
+            "    requires cellGet(b) == 10\n"
+            "    ensures r -> r == 10\n"
+            "= {\n"
+            "    unannotatedWrite(a, b);\n"
+            "    cellGet(b)\n"
+            "}\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_mod = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(mod_f)])
+        assert r_mod.returncode == 1, r_mod.stdout
+        d_mod = json.loads(r_mod.stdout)
+        v_mod = {s["fn"]: s["verdict"] for s in d_mod["fn_summaries"]}
+        assert v_mod["incFirst"] == "proved", v_mod
+        assert v_mod["badWriteB"] == "refuted", v_mod
+        assert v_mod["badNothing"] == "refuted", v_mod
+        assert v_mod["okUnitLocal"] == "proved", v_mod
+        assert v_mod["badTransitive"] == "refuted", v_mod
+        assert v_mod["okTransitive"] == "proved", v_mod
+        assert v_mod["preservesUnmodifiedCell"] == "proved", v_mod
+        assert v_mod["preservesUnmodifiedVec"] == "proved", v_mod
+        assert v_mod["preservesUnmodifiedMap"] == "proved", v_mod
+        assert v_mod["aliasCallRefuted"] == "refuted", v_mod
+        assert v_mod["condAliasRefuted"] == "refuted", v_mod
+        assert v_mod["unannotatedKeepsHavoc"] == "refuted", v_mod
+        frame_obs = [o for o in d_mod["obligations"] if o["kind"] == "frame_violation"]
+        assert len(frame_obs) >= 3, d_mod["obligations"]
+        for fo in frame_obs:
+            assert fo["status"] == "failed" and fo["verdict"] == "refuted" and fo["reason"] == "frame_violation", fo
+            assert fo["suggested_action"]["kind"] == "add_modifies_clause_or_remove_mutation", fo
+
+        # Frontend rejects unknown parameter name & duplicate `modifies` clause
+        bad_param = tmp / "p3_mod_bad_param.sdr"
+        bad_param.write_text("def f(a: Cell Int): Void modifies nope = ()\ndef main(): Void = ()\n", encoding="utf-8")
+        assert run([sidra, "check", "--no-project", "--no-cache", str(bad_param)]).returncode != 0
+        dup_mod = tmp / "p3_mod_dup.sdr"
+        dup_mod.write_text("def f(a: Cell Int, b: Cell Int): Void modifies a modifies b = ()\ndef main(): Void = ()\n", encoding="utf-8")
+        assert run([sidra, "check", "--no-project", "--no-cache", str(dup_mod)]).returncode != 0
+
+        # ------------------------------------------------------------------
+        # 6. Cross-wave invariants: order independence, SIDRA_JOBS=1 vs 4, .sdri invalidation
+        # ------------------------------------------------------------------
+        env1 = os.environ.copy()
+        env1["SIDRA_JOBS"] = "1"
+        env4 = os.environ.copy()
+        env4["SIDRA_JOBS"] = "4"
+        r_j1 = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(mod_f)], env=env1)
+        r_j4 = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(mod_f)], env=env4)
+        v_j1 = {s["fn"]: s["verdict"] for s in json.loads(r_j1.stdout)["fn_summaries"]}
+        v_j4 = {s["fn"]: s["verdict"] for s in json.loads(r_j4.stdout)["fn_summaries"]}
+        assert v_j1 == v_j4, (v_j1, v_j4)
+
+        # Cross-module `.sdri` cache invalidation when `modifies` clause changes
+        sdri_proj = tmp / "p3_sdri"
+        (sdri_proj / "src").mkdir(parents=True)
+        (sdri_proj / "sidra.toml").write_text('[package]\nname = "p3_sdri"\nversion = "0.1.0"\n', encoding="utf-8", newline="\n")
+        lib_f = sdri_proj / "src" / "lib.sdr"
+        lib_f.write_text("pub verified def bump(a: Cell Int, b: Cell Int): Void modifies a = cellSet(a, 1)\n", encoding="utf-8", newline="\n")
+        (sdri_proj / "src" / "main.sdr").write_text(
+            "use lib.bump\n"
+            "verified def client(a: Cell Int, b: Cell Int): Int\n"
+            "    requires cellGet(b) == 5\n"
+            "    ensures r -> r == 5\n"
+            "= { bump(a, b); cellGet(b) }\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        assert run([sidra, "check"], cwd=sdri_proj).returncode == 0
+        r_s1 = run([sidra, "verify", "--json", "--solver", z3_bin], cwd=sdri_proj)
+        assert r_s1.returncode == 0 and json.loads(r_s1.stdout)["ok"] is True, r_s1.stdout
+        lib_f.write_text("pub verified def bump(a: Cell Int, b: Cell Int): Void modifies a, b = cellSet(a, 1)\n", encoding="utf-8", newline="\n")
+        assert run([sidra, "check"], cwd=sdri_proj).returncode == 0
+        r_s2 = run([sidra, "verify", "--json", "--solver", z3_bin], cwd=sdri_proj)
+        assert r_s2.returncode == 1, r_s2.stdout
+        v_s2 = {s["fn"]: s["verdict"] for s in json.loads(r_s2.stdout)["fn_summaries"]}
+        assert v_s2["client"] == "refuted", v_s2
+
+    print("PASS [verify_v2_phase3_vec_map_modifies]: Vec/Map SMT models + modifies frame conditions + soundness + JSON v2 verified")
 
 
 if __name__ == "__main__":
