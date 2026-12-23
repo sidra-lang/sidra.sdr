@@ -1888,6 +1888,11 @@ def vcgenPure (st : SymState) (e : Expr) : Option (SymState × SVal) :=
     match vcgenPure st e1 with
     | none => none
     | some (st1, sv1) => some (st1, .getTag sv1)
+  -- Fail-closed: `vcgen` does not currently generate verification conditions for
+  -- second-class `join`/`joinrec`/`jump` terms (`verifyFn` rejects verified functions
+  -- containing join points rather than emitting unsound obligations, while `StepUnchecked`
+  -- and `AssertEq` cover the full `Expr` grammar for runtime soundness).
+  | .join _ _ _ _ _ | .jump _ _ => none
   | _ => none
 termination_by sizeOf e
 
@@ -2179,6 +2184,11 @@ def vcgen (env : VcgEnv) (st : SymState) (e : Expr) : Option (SymState × SVal) 
                           path := .and (.and stHav.path (.hasTy (.sym retId) fc.retTy)) (.isTrue svEns),
                           obs := stEns.obs }
                       some (stPost, .sym retId)
+  -- Fail-closed: `vcgen` does not currently generate verification conditions for
+  -- second-class `join`/`joinrec`/`jump` terms (`verifyFn` rejects verified functions
+  -- containing join points rather than emitting unsound obligations, while `StepUnchecked`
+  -- and `AssertEq` cover the full `Expr` grammar for runtime soundness).
+  | .join _ _ _ _ _ | .jump _ _ => none
   | _ => none
 termination_by sizeOf e
 

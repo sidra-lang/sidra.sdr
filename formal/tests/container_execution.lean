@@ -673,3 +673,90 @@ private def scopeEpochInput : OwnershipInput :=
 
 #guard (checkOwnedExpr 16 scopeEpochInput layout 0 false
   (.applyDir readName [.var "snapshot", .applyDir "$gs$owned$0$0$touch" [.var "record"]])).isNone
+
+-- First-class join / joinrec / jump regression checks:
+-- `OwnershipFlow` / `ExecuteOwnership` preserves Core `Step` semantics exactly rather
+-- than projecting joins into `seq` or `loop`, and rejects stale aliases across jumps.
+private def joinNonRecUnusedExpr : Expr :=
+  .join false "$unused" [] (i 99) (i 7)
+private def joinRecUnusedExpr : Expr :=
+  .join true "$unused" [] (.lit (.bool true)) (.lit (.bool false))
+private def joinJumpArgExpr : Expr :=
+  .join false "$j" ["x"] (.var "x") (.jump "$j" [i 42])
+
+#guard (checkOwnedExpr 16 input layout 0 false joinNonRecUnusedExpr).isSome
+#guard (checkOwnedExpr 16 input layout 0 false joinRecUnusedExpr).isSome
+#guard (checkOwnedExpr 16 input layout 0 false joinJumpArgExpr).isSome
+
+-- Stale alias rejection across join/joinrec replacement boundaries:
+#guard (checkOwnershipFlow [("fresh", true), ("snapshot", false)]
+  (.join false "$j" [] lengthFlow (.replace "fresh"))).isNone
+#guard (checkOwnershipFlow [("fresh", true), ("snapshot", false)]
+  (.join true "$loop" [] (.seq (.replace "fresh") lengthFlow) .pure)).isNone
+
+private def joinNonRecUnusedFlow : OwnershipFlow :=
+  .join false "$unused" [] (.atom (i 99)) (.atom (i 7))
+private def joinRecUnusedFlow : OwnershipFlow :=
+  .join true "$unused" [] (.atom (.lit (.bool true))) (.atom (.lit (.bool false)))
+private def joinJumpArgFlow : OwnershipFlow :=
+  .join false "$j" ["x"] (.atom (.var "x")) (.jump "$j" (.args [.atom (i 42)]))
+
+example : Steps (fun _ => none) (fun _ => none) joinNonRecUnusedExpr [] (i 7) [] :=
+  (runSteps_sound (fuel := 32) (by cbv)).2
+
+example : Steps (fun _ => none) (fun _ => none) joinRecUnusedExpr [] (.lit (.bool false)) [] :=
+  (runSteps_sound (fuel := 32) (by cbv)).2
+
+example : Steps (fun _ => none) (fun _ => none) joinJumpArgExpr [] (i 42) [] :=
+  (runSteps_sound (fuel := 32) (by cbv)).2
+
+example : ExecuteOwnership coreValues noCalls ⟨[], []⟩ joinNonRecUnusedFlow
+    (state [] 0 #[i 1]) (state [] 0 #[i 1]) 0 0 (i 7) [] :=
+  .joinVal (.atom (evalLiteral [] [] (.int 7))) (.lit (.int 7))
+
+example {finish m actions} :
+    ¬ ExecuteOwnership coreValues noCalls ⟨[], []⟩ joinNonRecUnusedFlow
+      (state [] 0 #[i 1]) finish 0 m (i 99) actions := by
+  intro run
+  cases run with
+  | joinVal h _ => cases h with
+    | atom hev =>
+      have h0 := evalLiteral [] [] (.int 7)
+      have eq := h0.symm.trans hev
+      cases eq
+  | joinJumpHitNonRec h _ _ _ => cases h with
+    | atom hev =>
+      have h0 := evalLiteral [] [] (.int 7)
+      have eq := h0.symm.trans hev
+      cases eq
+
+example : ExecuteOwnership coreValues noCalls ⟨[], []⟩ joinRecUnusedFlow
+    (state [] 0 #[i 1]) (state [] 0 #[i 1]) 0 0 (.lit (.bool false)) [] :=
+  .joinVal (.atom (evalLiteral [] [] (.bool false))) (.lit (.bool false))
+
+example {finish m actions} :
+    ¬ ExecuteOwnership coreValues noCalls ⟨[], []⟩ joinRecUnusedFlow
+      (state [] 0 #[i 1]) finish 0 m unitValue actions := by
+  intro run
+  cases run with
+  | joinVal h _ => cases h with
+    | atom hev =>
+      have h0 := evalLiteral [] [] (.bool false)
+      have eq := h0.symm.trans hev
+      cases eq
+  | joinJumpHitRec h _ _ _ => cases h with
+    | atom hev =>
+      have h0 := evalLiteral [] [] (.bool false)
+      have eq := h0.symm.trans hev
+      cases eq
+
+example : ExecuteOwnership coreValues noCalls ⟨[], []⟩ joinJumpArgFlow
+    (state [] 0 #[i 1]) (state [] 0 #[i 1]) 0 0 (i 42) [] := by
+  apply ExecuteOwnership.joinJumpHitNonRec (actual := [i 42]) (first := []) (rest := [])
+    (middle := state [] 0 #[i 1])
+  · exact .jump
+      (.argsCons (a := []) (b := []) (.atom (evalLiteral [] [] (.int 42))) (.lit _) .argsNil)
+      (.tuple (by intro v mem; simp at mem; subst v; exact .lit _))
+  · exact .tuple (by intro v mem; simp at mem; subst v; exact .lit _)
+  · rfl
+  · exact .atom (by cbv)

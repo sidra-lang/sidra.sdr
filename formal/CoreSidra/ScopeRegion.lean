@@ -95,6 +95,14 @@ def environmentValue (env : RegionBindings) (name : Ident) : RegionValue :=
 private def capturesRegion (env : RegionBindings) (names : List Ident) : Bool :=
   names.any (fun x => environmentValue env x != .ordinary)
 
+theorem capturesRegion_congr {env1 env2 : RegionBindings}
+    (same : ∀ x, environmentValue env1 x = environmentValue env2 x) (names : List Ident) :
+    capturesRegion env1 names = capturesRegion env2 names := by
+  unfold capturesRegion
+  induction names with
+  | nil => rfl
+  | cons n ns ih => simp [same n, ih]
+
 def ordinaryValues (values : List RegionValue) : Bool :=
   values.all (· == .ordinary)
 
@@ -163,13 +171,11 @@ def inferRegion (fuel : Nat) (input : RegionInput) (active : List Ident)
       let left ← inferRegion n input active env a
       let right ← inferRegion n input active env b
       if left == .ordinary && right == .ordinary then some .ordinary else none
-    | .join isRec _ ps jsBody entryBody => do
-      let bound := ps.map (fun p => (p, .ordinary))
-      let left ← inferRegion n input active (bound ++ env) jsBody
+    | .join _ _ ps jsBody entryBody => do
+      let env' := ps.map (fun x => (x, RegionValue.ordinary)) ++ env
+      let left ← inferRegion n input active env' jsBody
       let right ← inferRegion n input active env entryBody
-      if isRec then
-        if left == .ordinary && right == .ordinary then some .ordinary else none
-      else if left == right then some left else none
+      if left == right then some left else none
     | .jump _ items => do
       let values ← inferRegionArgs n input active env items
       if ordinaryValues values then some .ordinary else none
@@ -327,6 +333,8 @@ inductive RegionCode where
   | branch (condition yes no : RegionCode)
   | match_ (scrutinee : RegionCode) (arms : List (Pat × RegionCode))
   | loop (test body : RegionCode)
+  | join (isRec : Bool) (label : Ident) (params : List Ident) (jsBody entryBody : RegionCode)
+  | jump (label : Ident) (args : RegionCode)
   | out (callee family : Ident) (args : RegionCode)
   | trap (fault : Trap)
   deriving Inhabited
@@ -356,12 +364,10 @@ def projectRegion (fuel : Nat) (scopes callees : List (Ident × Ident)) : Expr �
     | .apply funExpr args => operation .apply (funExpr :: args)
     | .if_ cond yes no => do return .branch (← child cond) (← child yes) (← child no)
     | .while_ cond body => do return .loop (← child cond) (← child body)
-    | .join isRec _ ps jsBody entryBody => do
-      let entry ← child entryBody
-      let js ← child jsBody
-      let boundJs := ps.foldr (fun p acc => .bind p (.atom (.lit .unit)) acc) js
-      return if isRec then .loop entry boundJs else .branch (.atom (.lit (.bool true))) entry boundJs
-    | .jump lbl items => operation (.jump lbl) items
+    | .join isRec lbl ps jsBody entryBody => do
+      return .join isRec lbl ps (← child jsBody) (← child entryBody)
+    | .jump lbl items =>
+      (projectRegionList n scopes callees items).map (fun args => .jump lbl (.args args))
     | .match_ scrutinee arms => do
       return .match_ (← child scrutinee) (← projectRegionArms n scopes callees arms)
     | .block items => projectRegionBlock n scopes callees items
@@ -478,6 +484,14 @@ inductive RegionalTyping (input : RegionInput) :
       RegionalTyping input active env test [.ordinary] →
       RegionalTyping input active env body [.ordinary] →
       RegionalTyping input active env (.loop test body) [.ordinary]
+  | join :
+      RegionalTyping input active (params.map (fun x => (x, RegionValue.ordinary)) ++ env) jsBody results →
+      RegionalTyping input active env entryBody results →
+      RegionalTyping input active env (.join isRec label params jsBody entryBody) results
+  | jump :
+      RegionalTyping input active env args argsTypes →
+      ordinaryValues argsTypes = true →
+      RegionalTyping input active env (.jump label args) [.ordinary]
   | out :
       family ∈ active →
       input.callees.lookup name = some family →
@@ -592,6 +606,16 @@ def inferRegionCode (fuel : Nat) (input : RegionInput) (active : List Ident) (en
         if stable : bodyTypes = [.ordinary] then some ⟨_, .loop (ordinary ▸ cond) (stable ▸ body)⟩
         else none
       else none
+    | .join _ _ ps jsBody entryBody => do
+      let ⟨jsTypes, js⟩ ← inferRegionCode n input active
+        (ps.map (fun x => (x, RegionValue.ordinary)) ++ env) jsBody
+      let ⟨entryTypes, entry⟩ ← child entryBody
+      if same : entryTypes = jsTypes then
+        some ⟨jsTypes, .join js (same ▸ entry)⟩
+      else none
+    | .jump _ args => do
+      let ⟨types, args⟩ ← child args
+      if plain : ordinaryValues types = true then some ⟨_, .jump args plain⟩ else none
     | .out name family args =>
       if member : family ∈ active then
         if callee : input.callees.lookup name = some family then

@@ -353,17 +353,18 @@ def inferOwnedExpr (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext
       let done := { mergeReport test body with effects := .loop test.effects body.effects }
       if done.epoch != epoch && (freeVars (.while_ c b)).any (fun name => (bufferNamed env name).isSome)
         then none else some done
-    | .join isRec _ ps jsBody entryBody => do
+    | .join isRec lbl ps jsBody entryBody => do
       if ps.any ((capturedNames env).contains ·) then none else do
         let entry ← inferOwnedExpr n input env epoch tailPosition entryBody
         let js ← inferOwnedExpr n input env entry.epoch tailPosition jsBody
-        if isRec then
-          let done := { mergeReport entry js with effects := .loop entry.effects js.effects }
-          if done.epoch != epoch && (freeVars work).any (fun name => (bufferNamed env name).isSome)
-            then none else some done
-        else
-          some { mergeReport entry js with effects := .seq entry.effects js.effects }
-    | .jump lbl es => checkOwnedOperation n input env epoch (.jump lbl) es
+        let done := { mergeReport entry js with
+          effects := .join isRec lbl ps js.effects entry.effects }
+        if isRec && done.epoch != epoch &&
+            (freeVars (.join isRec lbl ps jsBody entryBody)).any (fun name => (bufferNamed env name).isSome)
+          then none else some done
+    | .jump lbl args => do
+      let (report, flows) ← checkOwnedElements n input env epoch args
+      return { report with effects := .jump lbl (.args flows) }
     | .block es => checkOwnedList n input env epoch tailPosition es
     | .tuple es => checkOwnedOperation n input env epoch .tuple es
     | .makeData adt tag es => checkOwnedOperation n input env epoch (.makeData adt tag) es

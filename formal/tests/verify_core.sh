@@ -2374,6 +2374,9 @@ echo "PASS [freestanding_layout_lean]: Lean 4 verified UInt16/CArray/struct 1 Gi
 cat > "$TMP_DIR/jp_positive.sdrcore" << 'EOF'
 (program
   (adts)
+  (externs
+    (extern "$gs$contract_fail" (("p0" str)) void)
+  )
   (funs
     (fun "jp_basic" () int
       (join "$done" ("x") (bin add (var "x") (lit-int 2))
@@ -2393,6 +2396,23 @@ cat > "$TMP_DIR/jp_positive.sdrcore" << 'EOF'
             (jump "$brk" (var "acc"))
             (jump "$loop" (bin add (var "i") (lit-int 1)) (bin add (var "acc") (var "i"))))
           (jump "$loop" (lit-int 1) (lit-int 0)))))
+    (fun "jp_shadow_same_label" () int
+      (join "$j" ("x") (var "x")
+        (join "$j" () (jump "$j" (lit-int 42)) (jump "$j"))))
+    (fun "jp_spin" (("n" int)) int
+      (joinrec ".tr_loop_300001" ("__tr_lp_n_300002")
+        (block
+          (if (bin geInt (var "__tr_lp_n_300002") (lit-int 0))
+            (lit-unit)
+            (apply-dir "$gs$contract_fail" (lit-str "requires violated")))
+          (jump ".tr_loop_300001" (bin add (var "__tr_lp_n_300002") (lit-int 1))))
+        (jump ".tr_loop_300001" (var "n"))))
+    (fun "jp_lam_diverging" () int
+      (let "f" (lam local (("n" int)) int
+        (joinrec "$inf" ("k")
+          (jump "$inf" (bin add (var "k") (lit-int 1)))
+          (jump "$inf" (var "n"))))
+        (lit-int 1)))
     (fun "jp_stack_cell" () int
       (let "c" (cell-new (lit-int 0))
         (block
@@ -2417,6 +2437,8 @@ EOF
 [ "$("$CHECKER_BIN" --eval jp_fallthrough "$TMP_DIR/jp_positive.sdrcore")" = "7" ] || { echo "FAIL [jp_fallthrough_eval]" >&2; exit 1; }
 [ "$("$CHECKER_BIN" --eval jp_loop_sum "$TMP_DIR/jp_positive.sdrcore")" = "55" ] || { echo "FAIL [jp_loop_sum_eval]" >&2; exit 1; }
 [ "$("$CHECKER_BIN" --eval jp_nested_break "$TMP_DIR/jp_positive.sdrcore")" = "15" ] || { echo "FAIL [jp_nested_break_eval]" >&2; exit 1; }
+[ "$("$CHECKER_BIN" --eval jp_shadow_same_label "$TMP_DIR/jp_positive.sdrcore")" = "42" ] || { echo "FAIL [jp_shadow_same_label_eval]" >&2; exit 1; }
+[ "$("$CHECKER_BIN" --eval jp_lam_diverging "$TMP_DIR/jp_positive.sdrcore")" = "1" ] || { echo "FAIL [jp_lam_diverging_eval]" >&2; exit 1; }
 [ "$("$CHECKER_BIN" --eval jp_stack_cell "$TMP_DIR/jp_positive.sdrcore")" = "10" ] || { echo "FAIL [jp_stack_cell_eval]" >&2; exit 1; }
 
 # Negative 1: non-tail jump inside binary operator
@@ -2474,11 +2496,40 @@ cat > "$TMP_DIR/jp_neg_escape_stack.sdrcore" << 'EOF'
       (join "$j" ("p") (var "p") (jump "$j" (var "c")))))
 ) (stack-allocs (fn-stack "main" "c")) (gc-masks))
 EOF
-for neg in nontail_bin nontail_let nonrec_self out_of_scope lam_capture arity arg_type escape_stack; do
+# Negative 9: empty join label must be rejected (matches src/core/join_lint.sdr)
+cat > "$TMP_DIR/jp_neg_empty_label.sdrcore" << 'EOF'
+(program (adts) (funs
+  (fun "main" () int (join "" () (lit-int 42) (jump "")))
+) (stack-allocs) (gc-masks))
+EOF
+# Negative 10: duplicate join parameter names must be rejected (matches src/core/join_lint.sdr)
+cat > "$TMP_DIR/jp_neg_dup_params.sdrcore" << 'EOF'
+(program (adts) (funs
+  (fun "main" () int (join "$j" ("x" "x") (var "x") (jump "$j" (lit-int 7) (lit-int 99))))
+) (stack-allocs) (gc-masks))
+EOF
+for neg in nontail_bin nontail_let nonrec_self out_of_scope lam_capture arity arg_type escape_stack empty_label dup_params; do
     if "$CHECKER_BIN" "$TMP_DIR/jp_neg_${neg}.sdrcore" > "$TMP_DIR/jp_neg_${neg}.log" 2>&1; then
         echo "FAIL [jp_neg_${neg}]: Lean sidra-check accepted invalid join-point IR" >&2
         exit 1
     fi
 done
-echo "PASS [join_points_lean]: Lean sidra-check verified join/joinrec/jump (basic, fallthrough, loop sum, nested break forwarding, stack-promoted cell + --eval) and rejected all 8 invalid join-point programs"
+# VCG fail-closed regression: VCG explicitly rejects join/jump rather than emitting unsound VCs
+cat > "$TMP_DIR/jp_vcg_failclosed.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs
+    (fun "main" () int (join "$j" ("x") (var "x") (jump "$j" (lit-int 42))))
+  )
+  (stack-allocs)
+  (gc-masks)
+)
+EOF
+if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/jp_vcg_failclosed.sdrcore" > "$TMP_DIR/jp_vcg_failclosed.log" 2>&1; then
+    echo "FAIL [jp_vcg_failclosed]: Lean sidra-check --verify-vcg accepted join-point IR" >&2
+    exit 1
+fi
+grep -q 'VCG FAIL-CLOSED' "$TMP_DIR/jp_vcg_failclosed.log"
+echo "PASS [join_points_lean]: Lean sidra-check verified join/joinrec/jump (basic, fallthrough, loop sum, nested break, same-label non-rec shadowing, closed diverging spin & lambda, stack-promoted cell + --eval), rejected all 10 invalid join-point programs, and verified VCG fail-closed on join"
 echo "PASS [vcg_live_cross_verification]: sidra verify --dump-core <-> Lean sidra-check --verify-vcg cross-checked (positive + fail-closed + violated ensures/divZero/entryInv + T1 local cell + T2 Int64 shift/casts + T3 mutual-rec decreases + Z6b shadowed assume + in-place compiler kernels + mixed verified def)"

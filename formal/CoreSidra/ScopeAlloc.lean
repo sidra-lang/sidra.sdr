@@ -382,6 +382,10 @@ private def scopeAdvance (kind : ScopeAllocKind) (x : Ident) (decision : ScopeDe
   | .expression (.while_ c b) =>
       (.silent, if decision.takeBranch then [.expression c, .expression b, .expression (.while_ c b)]
                 else [.expression c])
+  -- Abstract stepper over `ScopeDecision` traces: for `Expr.join`/`joinrec`, `scopeAdvance`
+  -- conservatively visits both `entryBody` and `jsBody` (even when a jump does not take
+  -- `jsBody`) to verify non-escape across all subterms; it does not establish a direct
+  -- trace correspondence from Core `Step` to `ScopeDecision`.
   | .expression (.join isRec lbl ps jsBody entryBody) =>
       (.silent, if isRec then
           if decision.takeBranch then [.expression entryBody, .expression jsBody, .expression (.join true lbl ps jsBody entryBody)]
@@ -559,9 +563,13 @@ private theorem runCoreScope_simulates {kind : ScopeAllocKind} {x : Ident}
     exact ⟨a', b', by simp [runCoreScope, ha, ha', Bind.bind, Except.bind],
       by simp [runCoreScope, hb, hb', Bind.bind, Except.bind], related⟩
 
-/-- The actual serialized Core continuation drives each microstep. Every
-    finite prefix is free of dangling and repeated release faults, and the
-    heap execution has the same byte observations. -/
+/-- The actual serialized Core continuation drives each abstract `ScopeDecision`
+    microstep (`scopeAdvance`). Every finite `ScopeDecision` prefix is free of dangling
+    and repeated release faults, and `.lexical` and `.gcHeap` produce identical byte
+    observations. Coverage boundary: this theorem relates the two storage models over
+    arbitrary `ScopeDecision` traces (conservatively traversing `jsBody` on `Expr.join`
+    and `Expr.joinrec`), without asserting a step-by-step trace projection from Core
+    `Step` to `ScopeDecision`. -/
 theorem checkScopeLet_core_simulation {externs : List ExternDecl}
     {kind : ScopeAllocKind} {strategy : ScopeAllocStrategy} {x : Ident}
     {init body : Expr} (checked : checkScopeLet externs kind strategy x init body = true)

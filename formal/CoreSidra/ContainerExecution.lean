@@ -23,7 +23,6 @@ inductive OwnershipOperator where
   | spawn
   | await
   | concPrim (op : ConcPrim)
-  | jump (lbl : Ident)
 
 def OwnershipOperator.expression (op : OwnershipOperator) (args : List Expr) : Option Expr :=
   match op, args with
@@ -40,7 +39,6 @@ def OwnershipOperator.expression (op : OwnershipOperator) (args : List Expr) : O
   | .spawn, [a] => some (.spawn a)
   | .await, [a] => some (.await a)
   | .concPrim op, es => some (.concPrim op es)
-  | .jump lbl, es => some (.jump lbl es)
   | _, _ => none
 
 /-- The ownership projection keeps one value-producing node for each
@@ -57,6 +55,8 @@ inductive OwnershipFlow where
   | branch (condition yes no : OwnershipFlow)
   | match_ (scrutinee : OwnershipFlow) (arms : List (Pat × OwnershipFlow))
   | loop (condition body : OwnershipFlow)
+  | join (isRec : Bool) (label : Ident) (params : List Ident) (jsBody entryBody : OwnershipFlow)
+  | jump (label : Ident) (args : OwnershipFlow)
   | call (callee : Ident) (args : OwnershipFlow)
   deriving Inhabited
 
@@ -64,7 +64,7 @@ inductive OwnershipFlow where
 def OwnershipFlow.firstOperand : OwnershipFlow → Option OwnershipFlow
   | .seq first _ | .args (first :: _) | .ordinary _ first | .bind _ first _ _
   | .primitive _ _ first | .branch first _ _ | .match_ first _ | .loop first _
-  | .call _ first => some first
+  | .jump _ first | .call _ first => some first
   | _ => none
 
 abbrev LiveAliases := List (Ident × Bool)
@@ -119,6 +119,17 @@ def checkOwnershipFlow (aliases : LiveAliases) : OwnershipFlow → Option Bool
       let _ ← checkOwnershipFlow [] condition
       let _ ← checkOwnershipFlow [] body
       return false
+  | .join isRec _ _ jsBody entryBody => do
+    let e ← checkOwnershipFlow aliases entryBody
+    let j ← checkOwnershipFlow (aliasesAfter e aliases) jsBody
+    if !isRec then
+      return e && j
+    else if e && j then
+      return true
+    else do
+      let _ ← checkOwnershipFlow [] jsBody
+      return false
+  | .jump _ args => checkOwnershipFlow aliases args
   | .call _ args => do
     let _ ← checkOwnershipFlow aliases args
     return false
@@ -752,6 +763,41 @@ inductive ExecuteOwnership (values : OwnershipValues σ) (callees : OwnershipCal
       IsValue value →
       ExecuteOwnership values callees env (.loop condition body) afterBody finish k l result c →
       ExecuteOwnership values callees env (.loop condition body) start finish n l result (a ++ b ++ c)
+  | jump :
+      ExecuteOwnership values callees env args start finish n m (.tuple actual) actions →
+      IsValue (.tuple actual) →
+      ExecuteOwnership values callees env (.jump label args) start finish n m (.jump label actual) actions
+  | joinVal :
+      ExecuteOwnership values callees env entryBody start finish n m value actions →
+      IsValue value →
+      ExecuteOwnership values callees env (.join isRec label params jsBody entryBody)
+        start finish n m value actions
+  | joinTrap :
+      ExecuteOwnership values callees env entryBody start finish n m (.trap trap) actions →
+      ExecuteOwnership values callees env (.join isRec label params jsBody entryBody)
+        start finish n m (.trap trap) actions
+  | joinJumpHitNonRec :
+      ExecuteOwnership values callees env entryBody start middle n m (.jump label actual) first →
+      IsValue (.tuple actual) →
+      actual.length = params.length →
+      ExecuteOwnership values callees { env with values := params.zip actual ++ env.values }
+        jsBody middle finish m k result rest →
+      ExecuteOwnership values callees env (.join false label params jsBody entryBody)
+        start finish n k result (first ++ rest)
+  | joinJumpHitRec :
+      ExecuteOwnership values callees env entryBody start middle n m (.jump label actual) first →
+      IsValue (.tuple actual) →
+      actual.length = params.length →
+      ExecuteOwnership values callees { env with values := params.zip actual ++ env.values }
+        (.join true label params jsBody jsBody) middle finish m k result rest →
+      ExecuteOwnership values callees env (.join true label params jsBody entryBody)
+        start finish n k result (first ++ rest)
+  | joinJumpMiss :
+      lbl' ≠ label →
+      ExecuteOwnership values callees env entryBody start finish n m (.jump lbl' actual) actions →
+      IsValue (.tuple actual) →
+      ExecuteOwnership values callees env (.join isRec label params jsBody entryBody)
+        start finish n m (.jump lbl' actual) actions
   | call :
       callees target = some (params, body) →
       ExecuteOwnership values callees env args start middle n m (.tuple actual) first →
@@ -940,6 +986,33 @@ private theorem checkLoop_empty {test body} (t : (checkOwnershipFlow [] test).is
     | none => simp [hb] at b
     | some bv => cases tv <;> cases bv <;> simp [checkOwnershipFlow, ht, hb, aliasesAfter]
 
+private theorem checkJoin {aliases isRec lbl ps jsBody entryBody stable}
+    (checked : checkOwnershipFlow aliases (.join isRec lbl ps jsBody entryBody) = some stable) :
+    ∃ e j, checkOwnershipFlow aliases entryBody = some e ∧
+      checkOwnershipFlow (aliasesAfter e aliases) jsBody = some j ∧
+      (if !isRec then stable = (e && j)
+       else if e && j then stable = true
+       else stable = false ∧ (checkOwnershipFlow [] jsBody).isSome) := by
+  cases he : checkOwnershipFlow aliases entryBody with
+  | none => simp [checkOwnershipFlow, he] at checked
+  | some ev =>
+    cases hj : checkOwnershipFlow (aliasesAfter ev aliases) jsBody with
+    | none => simp [checkOwnershipFlow, he, hj] at checked
+    | some jv =>
+      refine ⟨ev, jv, rfl, hj, ?_⟩
+      cases isRec with
+      | false => simpa [checkOwnershipFlow, he, hj] using checked.symm
+      | true =>
+        cases ev <;> cases jv <;> simp_all [checkOwnershipFlow, aliasesAfter]
+        all_goals
+          cases h0 : checkOwnershipFlow [] jsBody <;> simp_all
+
+private theorem checkJoinRec_empty {lbl ps jsBody} (h : (checkOwnershipFlow [] jsBody).isSome) :
+    (checkOwnershipFlow [] (.join true lbl ps jsBody jsBody)).isSome := by
+  cases hj : checkOwnershipFlow [] jsBody with
+  | none => simp [hj] at h
+  | some jv => cases jv <;> simp [checkOwnershipFlow, hj, aliasesAfter]
+
 private theorem stages_bind {live stages} (ok : HasStagedAliases live stages) (name : Ident)
     (fresh : Bool) :
     HasStagedAliases ((name, fresh) :: live) (if fresh then name :: stages else stages) := by
@@ -1002,7 +1075,7 @@ private theorem checkedFirst {flow child live stable}
     (checked : checkOwnershipFlow live flow = some stable) :
     ∃ status, checkOwnershipFlow live child = some status ∧ (stable = true → status = true) := by
   cases flow with
-  | pure | atom _ | replace _ => simp [OwnershipFlow.firstOperand] at first
+  | pure | atom _ | replace _ | join _ _ _ _ _ => simp [OwnershipFlow.firstOperand] at first
   | seq _ _ | bind _ _ _ _ | match_ _ _ =>
     simp [OwnershipFlow.firstOperand] at first
     subst child
@@ -1017,7 +1090,7 @@ private theorem checkedFirst {flow child live stable}
       obtain ⟨status, _, got, _, rfl⟩ :=
         splitChecked (by simpa only [checkOwnershipFlow, checkOwnershipArgs] using checked)
       exact ⟨status, got, fun h => (bothTrue h).1⟩
-  | ordinary _ args =>
+  | ordinary _ args | jump _ args =>
     simp [OwnershipFlow.firstOperand] at first
     subst child
     exact ⟨stable, by simpa only [checkOwnershipFlow] using checked, id⟩
@@ -1181,6 +1254,46 @@ private theorem executeOwnership_live {σ : Type} {values : OwnershipValues σ}
     · obtain ⟨a, ha⟩ := ih1 initial staged ctl.1
       obtain ⟨b, hb⟩ := ih2 (by rw [← ha rfl]; exact initial) staged ctl.2
       exact ⟨a.append b, fun _ => (ha rfl).trans (hb rfl)⟩
+  | jump _ _ ih =>
+    exact ih initial staged (by simpa only [checkOwnershipFlow] using checked)
+  | joinVal _ _ ih | joinTrap _ ih | joinJumpMiss _ _ _ ih =>
+    obtain ⟨e, j, he, _, hst⟩ := checkJoin checked
+    obtain ⟨first, same⟩ := ih initial staged he
+    refine ⟨first, fun h => ?_⟩
+    subst h
+    apply same
+    split at hst
+    · exact (bothTrue hst.symm).1
+    · split at hst
+      · exact (bothTrue (by assumption)).1
+      · exact False.elim (Bool.noConfusion hst.1)
+  | joinJumpHitNonRec _ _ _ _ ih1 ih2 =>
+    obtain ⟨e, j, he, hj, hst⟩ := checkJoin checked
+    simp only [Bool.not_false, ↓reduceIte] at hst
+    subst hst
+    obtain ⟨first, same⟩ := ih1 initial staged he
+    obtain ⟨next, present⟩ := advanceAliases initial staged same
+    obtain ⟨rest, sameRest⟩ := ih2 next present hj
+    exact ⟨first.append rest, fun h => (same (bothTrue h).1).trans (sameRest (bothTrue h).2)⟩
+  | joinJumpHitRec _ _ _ _ ih1 ih2 =>
+    obtain ⟨e, j, he, hj, hst⟩ := checkJoin checked
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hst
+    by_cases hboth : (e && j) = true
+    · obtain ⟨rfl, rfl⟩ := bothTrue hboth
+      simp only [hboth, ↓reduceIte] at hst
+      subst hst
+      simp only [aliasesAfter, ↓reduceIte] at hj
+      obtain ⟨first, same⟩ := ih1 initial staged he
+      obtain ⟨rest, sameRest⟩ := ih2 (stable := true) (by rw [← same rfl]; exact initial) staged
+        (by simp [checkOwnershipFlow, hj, aliasesAfter])
+      exact ⟨first.append rest, fun _ => (same rfl).trans (sameRest rfl)⟩
+    · simp only [hboth, Bool.false_eq_true, ↓reduceIte] at hst
+      obtain ⟨rfl, hjs0⟩ := hst
+      obtain ⟨first, _⟩ := ih1 initial staged he
+      obtain ⟨ok, recCheck⟩ := Option.isSome_iff_exists.mp (checkJoinRec_empty hjs0)
+      have empty : HasStagedAliases [] stages := by simp [HasStagedAliases]
+      obtain ⟨rest, _⟩ := ih2 (live := []) (by simp [RealizesLiveAliases]) empty recCheck
+      exact ⟨first.append rest, by simp⟩
   | @call target params body _ args _ _ _ _ _ _ _ _ _ _ found _ _ _ _ ih1 ih2 =>
     cases argCheck : checkOwnershipFlow live args with
     | none => simp [checkOwnershipFlow, argCheck] at checked

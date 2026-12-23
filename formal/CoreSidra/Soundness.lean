@@ -307,8 +307,8 @@ theorem typing_sub {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} {J :
   | while_ hc hb =>
     cases hsub
     exact .while_ hc hb
-  | join hlen hjs hentry =>
-    exact .join hlen (typing_sub hsub hjs) (typing_sub hsub hentry)
+  | join hne hnd hlen hjs hentry =>
+    exact .join hne hnd hlen (typing_sub hsub hjs) (typing_sub hsub hentry)
   | jump _ hlbl hargs =>
     exact .jump τ2 hlbl hargs
   | match_ hs harms =>
@@ -516,7 +516,7 @@ theorem exprLocs_empty_of_empty_store {Δ : AdtEnv} {Φ : FunEnv} {Θ : TaskTy} 
       exprLocs_empty_of_empty_store h1, exprLocs_empty_of_empty_store h2]
   | while_ hc hb =>
     simp [exprLocs, exprLocs_empty_of_empty_store hc, exprLocs_empty_of_empty_store hb]
-  | join _ hjs hentry =>
+  | join _ _ _ hjs hentry =>
     simp [exprLocs, exprLocs_empty_of_empty_store hjs, exprLocs_empty_of_empty_store hentry]
   | jump _ _ hargs =>
     simp only [exprLocs]; exact exprLocsList_empty_of_empty_store hargs
@@ -601,7 +601,7 @@ theorem exprLocs_empty_of_isValue_isSend {Δ : AdtEnv} {Φ : FunEnv} {Ψ : Store
   | let_ _ _ => cases hv
   | if_ _ _ _ => cases hv
   | while_ _ _ => cases hv
-  | join _ _ _ => cases hv
+  | join _ _ _ _ _ => cases hv
   | jump _ _ _ => cases hv
   | match_ _ _ => cases hv
   | getTag _ => cases hv
@@ -734,7 +734,7 @@ theorem freeVars_typed {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} 
     rcases hz with hzc | hzb
     · exact freeVars_typed hc z hzc
     · exact freeVars_typed hb z hzb
-  | @join _ _ _ _ ps paramTys _ _ _ hlen hjs hentry =>
+  | @join _ _ _ _ ps paramTys _ _ _ _ _ hlen hjs hentry =>
     intro z hz
     simp only [freeVars, List.mem_append, List.mem_filter, Bool.not_eq_true',
       List.contains_eq_mem, decide_eq_false_iff_not] at hz
@@ -1225,8 +1225,8 @@ theorem typing_ctx_weaken {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskT
   | if_ hc h1 h2 =>
     exact .if_ (typing_ctx_weaken hsub hc) (typing_ctx_weaken hsub h1) (typing_ctx_weaken hsub h2)
   | while_ hc hb => exact .while_ (typing_ctx_weaken hsub hc) (typing_ctx_weaken hsub hb)
-  | join hlen hjs hentry =>
-    exact .join hlen (typing_ctx_weaken (extMany_mono hsub _) hjs) (typing_ctx_weaken hsub hentry)
+  | join hne hnd hlen hjs hentry =>
+    exact .join hne hnd hlen (typing_ctx_weaken (extMany_mono hsub _) hjs) (typing_ctx_weaken hsub hentry)
   | jump τ hlbl hargs => exact .jump τ hlbl (typingList_ctx_weaken hsub hargs)
   | match_ hs harms => exact .match_ (typing_ctx_weaken hsub hs) (typingArms_ctx_weaken hsub harms)
   | makeData hv hts => exact .makeData hv (typingList_ctx_weaken hsub hts)
@@ -1308,12 +1308,12 @@ theorem typing_join_weaken {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : Task
   | let_ h1 h2 => exact .let_ h1 (typing_join_weaken hsub h2)
   | if_ hc h1 h2 => exact .if_ hc (typing_join_weaken hsub h1) (typing_join_weaken hsub h2)
   | while_ hc hb => exact .while_ hc hb
-  | @join _ _ isRec lbl ps paramTys jsBody entryBody _ hlen hjs hentry =>
+  | @join _ _ isRec lbl ps paramTys jsBody entryBody _ hne hnd hlen hjs hentry =>
     cases isRec
     · simp only [Bool.false_eq_true, ↓reduceIte] at hjs ⊢
-      exact .join hlen (typing_join_weaken hsub hjs) (typing_join_weaken (extJoin_mono hsub lbl paramTys) hentry)
+      exact .join hne hnd hlen (typing_join_weaken hsub hjs) (typing_join_weaken (extJoin_mono hsub lbl paramTys) hentry)
     · simp only [↓reduceIte] at hjs ⊢
-      exact .join hlen (typing_join_weaken (extJoin_mono hsub lbl paramTys) hjs)
+      exact .join hne hnd hlen (typing_join_weaken (extJoin_mono hsub lbl paramTys) hjs)
         (typing_join_weaken (extJoin_mono hsub lbl paramTys) hentry)
   | jump τ hlbl hargs => exact .jump τ (hsub _ _ hlbl) hargs
   | match_ hs harms => exact .match_ hs (typingArms_join_weaken hsub harms)
@@ -1374,8 +1374,8 @@ theorem typing_env_weaken {Δ : AdtEnv} {Φ : FunEnv} {Ψ Ψ' : StoreTy} {Θ Θ'
   | if_ hc h1 h2 =>
     exact .if_ (typing_env_weaken hs htk hc) (typing_env_weaken hs htk h1) (typing_env_weaken hs htk h2)
   | while_ hc hb => exact .while_ (typing_env_weaken hs htk hc) (typing_env_weaken hs htk hb)
-  | join hlen hjs hentry =>
-    exact .join hlen (typing_env_weaken hs htk hjs) (typing_env_weaken hs htk hentry)
+  | join hne hnd hlen hjs hentry =>
+    exact .join hne hnd hlen (typing_env_weaken hs htk hjs) (typing_env_weaken hs htk hentry)
   | jump τ hlbl hargs => exact .jump τ hlbl (typingList_env_weaken hs htk hargs)
   | match_ hscr harms => exact .match_ (typing_env_weaken hs htk hscr) (typingArms_env_weaken hs htk harms)
   | makeData hv hts => exact .makeData hv (typingList_env_weaken hs htk hts)
@@ -1512,7 +1512,7 @@ theorem subst_typing {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} {J
       exact .let_ (subst_typing h1 hvVal hv) (subst_typing h2 hvVal hv)
   | if_ hc h1 h2 => exact .if_ (subst_typing hc hvVal hv) (subst_typing h1 hvVal hv) (subst_typing h2 hvVal hv)
   | while_ hc hb => exact .while_ (subst_typing hc hvVal hv) (subst_typing hb hvVal hv)
-  | @join _ _ isRec lbl ps paramTys jsBody entryBody _ hlen hjs hentry =>
+  | @join _ _ isRec lbl ps paramTys jsBody entryBody _ hne hnd hlen hjs hentry =>
     simp only [subst]
     have hfst : (ps.zip paramTys).map Prod.fst = ps := List.map_fst_zip (Nat.le_of_eq hlen)
     by_cases hcont : ps.contains x = true
@@ -1520,14 +1520,14 @@ theorem subst_typing {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} {J
       have hmem : x ∈ (ps.zip paramTys).map Prod.fst := by
         rw [hfst]; exact List.contains_iff_mem.mp hcont
       rw [extendMany_shadow Γ x τx (ps.zip paramTys) hmem] at hjs
-      exact .join hlen hjs (subst_typing hentry hvVal hv)
+      exact .join hne hnd hlen hjs (subst_typing hentry hvVal hv)
     · simp only [hcont, Bool.false_eq_true, ↓reduceIte]
       have hnot : x ∉ (ps.zip paramTys).map Prod.fst := by
         rw [hfst]
         intro hm
         exact hcont (List.contains_iff_mem.mpr hm)
       rw [extendMany_comm Γ x τx (ps.zip paramTys) hnot] at hjs
-      exact .join hlen (subst_typing hjs hvVal hv) (subst_typing hentry hvVal hv)
+      exact .join hne hnd hlen (subst_typing hjs hvVal hv) (subst_typing hentry hvVal hv)
   | jump τ hlbl hargs => exact .jump τ hlbl (substList_typing hargs hvVal hv)
   | match_ hs harms => exact .match_ (subst_typing hs hvVal hv) (substArms_typing harms hvVal hv)
   | makeData hlv hts => exact .makeData hlv (substList_typing hts hvVal hv)
@@ -2199,7 +2199,7 @@ theorem progressJ {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} {J : 
     · exact Or.inr (Or.inr (Or.inl (.if_ hblk)))
     · exact Or.inr (Or.inr (Or.inr ⟨_, σ', eff, .ifStep hsc⟩))
   | while_ _ _ => exact Or.inr (Or.inr (Or.inr ⟨_, σ, .none, .whileUnfold⟩))
-  | @join _ _ isRec lbl ps paramTys jsBody entryBody _ hlen _ hentry =>
+  | @join _ _ isRec lbl ps paramTys jsBody entryBody _ _ _ hlen _ hentry =>
     rcases progressJ hΦ hentry hσ hpool with (hve | ⟨t, rfl⟩) | ⟨lbl', vs, pTys', rfl, hlbl', hvs, hvlen⟩ | hblk | ⟨e', σ', eff, hse⟩
     · exact Or.inr (Or.inr (Or.inr ⟨_, σ, .none, .joinVal hve⟩))
     · exact Or.inr (Or.inr (Or.inr ⟨.trap t, σ, .none, .joinTrap⟩))
@@ -2664,18 +2664,18 @@ theorem preservation {Δ : AdtEnv} {Φ : FunEnv} (hΦ : FunEnvTyped Δ Φ)
   | jumpTrap _ => exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl, .trap _ τ, hσ⟩
   | joinStep hs =>
     cases ht with
-    | join hlen hjs hentry =>
+    | join hne hnd hlen hjs hentry =>
       rcases preservation hΦ hentry hs hσ hpool with ⟨Ψ', Θ', hext, heff, hentry', hσ'⟩
       exact ⟨Ψ', Θ', hext, heff,
-        .join hlen (typing_env_weaken hext (effTyped_extends heff) hjs) hentry', hσ'⟩
+        .join hne hnd hlen (typing_env_weaken hext (effTyped_extends heff) hjs) hentry', hσ'⟩
   | joinVal hv =>
     cases ht with
-    | join _ _ hentry =>
+    | join _ _ _ _ hentry =>
       exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl, typing_value_join_change hv hentry, hσ⟩
   | joinTrap => exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl, .trap _ τ, hσ⟩
   | joinJumpHitNonRec hvs _ =>
     cases ht with
-    | join hlen hjs hentry =>
+    | join _ _ hlen hjs hentry =>
       cases hentry with
       | jump _ hlbl hargs =>
         simp only [extendJoinCtx, beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hlbl
@@ -2685,7 +2685,7 @@ theorem preservation {Δ : AdtEnv} {Φ : FunEnv} (hΦ : FunEnvTyped Δ Φ)
         exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl, substMany_typing hmatch hjs, hσ⟩
   | joinJumpHitRec hvs _ =>
     cases ht with
-    | join hlen hjs hentry =>
+    | join hne hnd hlen hjs hentry =>
       cases hentry with
       | jump _ hlbl hargs =>
         simp only [extendJoinCtx, beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hlbl
@@ -2693,10 +2693,10 @@ theorem preservation {Δ : AdtEnv} {Φ : FunEnv} (hΦ : FunEnvTyped Δ Φ)
         simp only [↓reduceIte] at hjs
         have hmatch := zipIdents_match hlen hargs hvs
         exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl,
-          .join hlen hjs (substMany_typing hmatch hjs), hσ⟩
+          .join hne hnd hlen hjs (substMany_typing hmatch hjs), hσ⟩
   | joinJumpMiss hne _ =>
     cases ht with
-    | join _ _ hentry =>
+    | join _ _ _ _ hentry =>
       cases hentry with
       | jump _ hlbl hargs =>
         have hne' : (_ == _) = false := beq_false_of_ne hne

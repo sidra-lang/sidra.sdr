@@ -430,6 +430,8 @@ inductive HasTypeJ (Δ : AdtEnv) (Φ : FunEnv) (Ψ : StoreTy) (Θ : TaskTy) :
       HasTypeJ Δ Φ Ψ Θ J Γ (.while_ c b) .void
   | join {J : JoinCtx} {Γ : Ctx} {isRec : Bool} {lbl : Ident}
       {params : List Ident} {paramTys : List Ty} {jsBody entryBody : Expr} {τ : Ty} :
+      lbl ≠ "" →
+      params.Nodup →
       params.length = paramTys.length →
       HasTypeJ Δ Φ Ψ Θ (if isRec then extendJoinCtx J lbl paramTys else J)
         (extendMany Γ (params.zip paramTys)) jsBody τ →

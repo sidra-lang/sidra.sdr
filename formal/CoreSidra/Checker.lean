@@ -786,6 +786,19 @@ theorem checkPats_sound {Δ : AdtEnv} {ps : List Pat} {τs : List Ty} {bs : List
         exact .cons (checkPat_sound h1) (checkPats_sound h2)
 end
 
+private def identListNoDup : List Ident → Bool
+  | [] => true
+  | x :: xs => !(xs.contains x) && identListNoDup xs
+
+private theorem identListNoDup_sound : {xs : List Ident} → identListNoDup xs = true → xs.Nodup
+  | [], _ => .nil
+  | x :: xs, h => by
+    simp only [identListNoDup, Bool.and_eq_true, Bool.not_eq_true'] at h
+    refine List.nodup_cons.mpr ⟨?_, identListNoDup_sound h.2⟩
+    intro hm
+    rw [List.contains_iff_mem.mpr hm] at h
+    cases h.1
+
 /-! ## Expression Type Checker -/
 
 /-- Synthesized result type of an expression under a join context `J`:
@@ -897,20 +910,25 @@ def inferJoinParamTys (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (lbl :
     match checkExprJ Δ Φ sendAdts emptyJoinCtx Γ scrut with
     | .ok (.concrete τs) => inferJoinParamTysArms Δ Φ sendAdts lbl Γ τs arms
     | _ => none
-  | .join _ l2 ps2 jsBody2 entryBody2 =>
-    if l2 == lbl then none
-    else
-      let fromEntry := inferJoinParamTys Δ Φ sendAdts lbl Γ entryBody2
-      let fromJs :=
-        if ps2.isEmpty then inferJoinParamTys Δ Φ sendAdts lbl Γ jsBody2
-        else
-          match inferJoinParamTys Δ Φ sendAdts l2 Γ entryBody2 with
-          | some pTys2 =>
-            if pTys2.length == ps2.length then
-              inferJoinParamTys Δ Φ sendAdts lbl (extendMany Γ (ps2.zip pTys2)) jsBody2
-            else none
-          | none => none
-      mergeParamTysOpt fromEntry fromJs
+  | .join isRec2 l2 ps2 jsBody2 entryBody2 =>
+    -- Match lexical join shadowing (`Typing.HasTypeJ.join`, `src/core/join_lint.sdr`):
+    -- `l2` always shadows an outer `lbl` in `entryBody2`, but only shadows `lbl` in
+    -- `jsBody2` when `isRec2 == true`. A non-recursive inner `join` with the same name
+    -- may still jump to the outer `lbl` from its continuation `jsBody2`.
+    let fromEntry :=
+      if l2 == lbl then none
+      else inferJoinParamTys Δ Φ sendAdts lbl Γ entryBody2
+    let fromJs :=
+      if isRec2 && l2 == lbl then none
+      else if ps2.isEmpty then inferJoinParamTys Δ Φ sendAdts lbl Γ jsBody2
+      else
+        match inferJoinParamTys Δ Φ sendAdts l2 Γ entryBody2 with
+        | some pTys2 =>
+          if pTys2.length == ps2.length then
+            inferJoinParamTys Δ Φ sendAdts lbl (extendMany Γ (ps2.zip pTys2)) jsBody2
+          else none
+        | none => none
+    mergeParamTysOpt fromEntry fromJs
   | _ => none
 termination_by e => sizeOf e
 
@@ -949,16 +967,18 @@ def checkExprJ (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (J : JoinCtx)
   | .lam m ps ret body =>
     match checkExprJ Δ Φ sendAdts emptyJoinCtx (extendMany Γ ps) body with
     | .error err => .error err
-    | .ok .diverging => .error "diverging jump not allowed inside lambda body"
-    | .ok (.concrete τb) =>
-      if tySub τb ret then
+    | .ok ctb =>
+      let bodyOk := match ctb with
+        | .diverging => true
+        | .concrete τb => tySub τb ret
+      if bodyOk then
         match m with
         | .local => .ok (.concrete (.fn .local (ps.map Prod.snd) ret))
         | .shared =>
           match checkSharedFvs sendAdts Γ (freeVars (.lam .shared ps ret body)) with
           | .error err => .error err
           | .ok () => .ok (.concrete (.fn .shared (ps.map Prod.snd) ret))
-      else .error s!"lambda return type mismatch: expected {repr ret}, got {repr τb}"
+      else .error s!"lambda return type mismatch: expected {repr ret}, got {repr ctb}"
   | .apply fn args =>
     match checkExprJ Δ Φ sendAdts emptyJoinCtx Γ fn with
     | .error err => .error err
@@ -1024,23 +1044,33 @@ def checkExprJ (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (J : JoinCtx)
       | .ok .diverging => .error "non-tail jump in while body"
     | .ok other => .error s!"while condition must be Bool, got {repr other}"
   | .join isRec lbl ps jsBody entryBody =>
-    let paramTysOpt : Option (List Ty) :=
-      if ps.isEmpty then some []
-      else inferJoinParamTys Δ Φ sendAdts lbl Γ entryBody
-    match paramTysOpt with
-    | none => .error s!"join '{lbl}': cannot infer parameter types (no reachable jump in entry body)"
-    | some paramTys =>
-      if ps.length == paramTys.length then
-        let extJ := extendJoinCtx J lbl paramTys
-        let rhsJ := if isRec then extJ else J
-        match checkExprJ Δ Φ sendAdts rhsJ (extendMany Γ (ps.zip paramTys)) jsBody with
-        | .error err => .error err
-        | .ok cjs =>
-          match checkExprJ Δ Φ sendAdts extJ Γ entryBody with
+    -- Enforce structural join-binding invariants (`src/core/join_lint.sdr:224-230`):
+    -- non-empty label and duplicate-free parameter names.
+    -- Note: serialized `.sdrcore` omits `JoinSpec` parameter type annotations, so
+    -- non-empty parameter lists infer their types from reachable jumps in `entryBody`
+    -- (dead parameterized joins with no reachable jumps are rejected fail-closed).
+    if lbl == "" then
+      .error "join point label must not be empty"
+    else if !identListNoDup ps then
+      .error s!"join '{lbl}': duplicate parameter names {repr ps}"
+    else
+      let paramTysOpt : Option (List Ty) :=
+        if ps.isEmpty then some []
+        else inferJoinParamTys Δ Φ sendAdts lbl Γ entryBody
+      match paramTysOpt with
+      | none => .error s!"join '{lbl}': cannot infer parameter types (no reachable jump in entry body)"
+      | some paramTys =>
+        if ps.length == paramTys.length then
+          let extJ := extendJoinCtx J lbl paramTys
+          let rhsJ := if isRec then extJ else J
+          match checkExprJ Δ Φ sendAdts rhsJ (extendMany Γ (ps.zip paramTys)) jsBody with
           | .error err => .error err
-          | .ok centry => joinCheckTy cjs centry s!"join '{lbl}' result mismatch"
-      else
-        .error s!"join '{lbl}': parameter arity mismatch ({ps.length} vs {paramTys.length})"
+          | .ok cjs =>
+            match checkExprJ Δ Φ sendAdts extJ Γ entryBody with
+            | .error err => .error err
+            | .ok centry => joinCheckTy cjs centry s!"join '{lbl}' result mismatch"
+        else
+          .error s!"join '{lbl}': parameter arity mismatch ({ps.length} vs {paramTys.length})"
   | .jump lbl args =>
     match J lbl with
     | none => .error s!"jump to out-of-scope or non-recursive join label '{lbl}'"
@@ -1209,31 +1239,40 @@ theorem checkExprJ_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {J 
     cases hb : checkExprJ Δ Φ sendAdts emptyJoinCtx (extendMany Γ ps) body with
     | error _ => rw [hb] at h; cases h
     | ok ctb =>
-      cases ctb with
-      | diverging => rw [hb] at h; cases h
-      | concrete τb =>
-        rw [hb] at h
-        dsimp only at h
-        split at h
-        · rename_i hsub
-          have hbody0 : HasType Δ Φ [] emptyTaskTy (extendMany Γ ps) body τb := checkExprJ_sound hcl hb
-          have hbody : HasType Δ Φ [] emptyTaskTy (extendMany Γ ps) body ret :=
-            typing_sub (tySub_sound hsub) hbody0
-          cases m
-          · dsimp only at h
-            cases h
-            exact .lam (.refl .local) (TyListSub.refl _) (TySub.refl _) hbody (fun hm => by cases hm)
-          · dsimp only at h
-            cases hfv : checkSharedFvs sendAdts Γ (freeVars (.lam .shared ps ret body)) with
-            | error _ => rw [hfv] at h; cases h
-            | ok u =>
-              cases u
-              rw [hfv] at h
-              dsimp only at h
-              cases h
-              exact .lam (.refl .shared) (TyListSub.refl _) (TySub.refl _) hbody
-                (fun _ => ⟨checkSharedFvs_sound hcl hfv, exprLocs_empty_of_empty_store hbody⟩)
-        · cases h
+      rw [hb] at h
+      dsimp only at h
+      have hbody : HasType Δ Φ [] emptyTaskTy (extendMany Γ ps) body ret ∧
+          (match m with
+           | .local => Except.ok (CheckTy.concrete (.fn .local (ps.map Prod.snd) ret))
+           | .shared =>
+             match checkSharedFvs sendAdts Γ (freeVars (.lam .shared ps ret body)) with
+             | .error err => .error err
+             | .ok () => .ok (.concrete (.fn .shared (ps.map Prod.snd) ret))) = .ok ct := by
+        cases ctb with
+        | diverging =>
+          dsimp only at h
+          exact ⟨checkExprJ_sound hcl hb ret, h⟩
+        | concrete τb =>
+          dsimp only at h
+          split at h
+          · rename_i hsub
+            exact ⟨typing_sub (tySub_sound hsub) (checkExprJ_sound hcl hb), h⟩
+          · cases h
+      rcases hbody with ⟨hbody, hm⟩
+      cases m
+      · dsimp only at hm
+        cases hm
+        exact .lam (.refl .local) (TyListSub.refl _) (TySub.refl _) hbody (fun hmod => by cases hmod)
+      · dsimp only at hm
+        cases hfv : checkSharedFvs sendAdts Γ (freeVars (.lam .shared ps ret body)) with
+        | error _ => rw [hfv] at hm; cases hm
+        | ok u =>
+          cases u
+          rw [hfv] at hm
+          dsimp only at hm
+          cases hm
+          exact .lam (.refl .shared) (TyListSub.refl _) (TySub.refl _) hbody
+            (fun _ => ⟨checkSharedFvs_sound hcl hfv, exprLocs_empty_of_empty_store hbody⟩)
   | apply fn args =>
     simp only [checkExprJ] at h
     cases hfn : checkExprJ Δ Φ sendAdts emptyJoinCtx Γ fn with
@@ -1366,27 +1405,35 @@ theorem checkExprJ_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {J 
   | join isRec lbl ps jsBody entryBody =>
     unfold checkExprJ at h
     dsimp only at h
-    cases hopt : (if ps.isEmpty then some [] else inferJoinParamTys Δ Φ sendAdts lbl Γ entryBody) with
-    | none => rw [hopt] at h; cases h
-    | some paramTys =>
-      rw [hopt] at h; dsimp only at h
-      split at h
-      · rename_i hlen
-        have hlenEq : ps.length = paramTys.length := beq_iff_eq.mp hlen
-        cases hjs : checkExprJ Δ Φ sendAdts (if isRec then extendJoinCtx J lbl paramTys else J)
-            (extendMany Γ (ps.zip paramTys)) jsBody with
-        | error _ => rw [hjs] at h; cases h
-        | ok cjs =>
-          rw [hjs] at h; dsimp only at h
-          cases hent : checkExprJ Δ Φ sendAdts (extendJoinCtx J lbl paramTys) Γ entryBody with
-          | error _ => rw [hent] at h; cases h
-          | ok cent =>
-            rw [hent] at h; dsimp only at h
-            have hjoined := joinCheckTy_sound h (checkExprJ_sound hcl hjs) (checkExprJ_sound hcl hent)
-            cases ct with
-            | concrete τ => exact .join hlenEq hjoined.1 hjoined.2
-            | diverging => intro τ; exact .join hlenEq (hjoined τ).1 (hjoined τ).2
-      · cases h
+    cases hlbl : (lbl == "")
+    · simp only [hlbl, Bool.false_eq_true, ↓reduceIte] at h
+      have hlblNe : lbl ≠ "" := ne_of_beq_false hlbl
+      cases hnd : identListNoDup ps
+      · simp only [hnd, Bool.not_false, ↓reduceIte] at h; cases h
+      · simp only [hnd, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+        have hpsNd : ps.Nodup := identListNoDup_sound hnd
+        cases hopt : (if ps.isEmpty then some [] else inferJoinParamTys Δ Φ sendAdts lbl Γ entryBody) with
+        | none => rw [hopt] at h; cases h
+        | some paramTys =>
+          rw [hopt] at h; dsimp only at h
+          split at h
+          · rename_i hlen
+            have hlenEq : ps.length = paramTys.length := beq_iff_eq.mp hlen
+            cases hjs : checkExprJ Δ Φ sendAdts (if isRec then extendJoinCtx J lbl paramTys else J)
+                (extendMany Γ (ps.zip paramTys)) jsBody with
+            | error _ => rw [hjs] at h; cases h
+            | ok cjs =>
+              rw [hjs] at h; dsimp only at h
+              cases hent : checkExprJ Δ Φ sendAdts (extendJoinCtx J lbl paramTys) Γ entryBody with
+              | error _ => rw [hent] at h; cases h
+              | ok cent =>
+                rw [hent] at h; dsimp only at h
+                have hjoined := joinCheckTy_sound h (checkExprJ_sound hcl hjs) (checkExprJ_sound hcl hent)
+                cases ct with
+                | concrete τ => exact .join hlblNe hpsNd hlenEq hjoined.1 hjoined.2
+                | diverging => intro τ; exact .join hlblNe hpsNd hlenEq (hjoined τ).1 (hjoined τ).2
+          · cases h
+    · rw [hlbl] at h; cases h
   | jump lbl args =>
     simp only [checkExprJ] at h
     cases hlbl : J lbl with
@@ -1707,9 +1754,13 @@ def Program.toFunEnv (p : Program) : FunEnv :=
 
 def checkFunDef (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (fd : FunDef) :
     Except String Unit :=
-  match checkExpr Δ Φ sendAdts (extendMany emptyCtx fd.params) fd.body with
+  -- Function bodies enter with `emptyJoinCtx`, so any unbound/escaping jump is rejected
+  -- at `Expr.jump`, while a closed diverging body (e.g. a non-terminating `joinrec` loop)
+  -- legitimately inhabits the declared return type `fd.retTy`.
+  match checkExprJ Δ Φ sendAdts emptyJoinCtx (extendMany emptyCtx fd.params) fd.body with
   | .error err => .error s!"in function '{fd.name}': {err}"
-  | .ok τb =>
+  | .ok .diverging => .ok ()
+  | .ok (.concrete τb) =>
     if tySub τb fd.retTy then .ok ()
     else .error s!"in function '{fd.name}': body type {repr τb} </: declared return type {repr fd.retTy}"
 
@@ -1753,14 +1804,17 @@ theorem checkFunDef_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {f
     (h : checkFunDef Δ Φ sendAdts fd = .ok ()) :
     HasType Δ Φ [] emptyTaskTy (extendMany emptyCtx fd.params) fd.body fd.retTy := by
   simp only [checkFunDef] at h
-  cases hb : checkExpr Δ Φ sendAdts (extendMany emptyCtx fd.params) fd.body with
+  cases hb : checkExprJ Δ Φ sendAdts emptyJoinCtx (extendMany emptyCtx fd.params) fd.body with
   | error _ => simp only [hb] at h; cases h
-  | ok τb =>
-    simp only [hb] at h
-    split at h
-    · rename_i hsub
-      exact typing_sub (tySub_sound hsub) (checkExpr_sound hcl hb)
-    · cases h
+  | ok ctb =>
+    cases ctb with
+    | diverging => exact checkExprJ_sound hcl hb fd.retTy
+    | concrete τb =>
+      simp only [hb] at h
+      split at h
+      · rename_i hsub
+        exact typing_sub (tySub_sound hsub) (checkExprJ_sound hcl hb)
+      · cases h
 
 theorem checkFunList_mem {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident}
     {fds : List FunDef} {fd : FunDef}

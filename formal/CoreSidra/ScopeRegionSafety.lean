@@ -25,6 +25,7 @@ def RegionEnvironmentFits (adts : List AdtDef) (handles : RegionHandles)
 def RegionResultFits (adts : List AdtDef) (handles : RegionHandles)
     (types : List RegionValue) : RegionResult → Prop
   | .trap _ => True
+  | .jump _ values => ∀ v ∈ values, RegionOperandFits adts handles .ordinary v
   | .values values => RegionValuesFit adts handles types values
 
 def LiveRegionHandles (state : RegionLive σ) (handles : RegionHandles) : Prop :=
@@ -99,6 +100,10 @@ private theorem fit_outsideScope {adts handles family handle types result}
     (confined : .regional family ∉ types) : RegionResultFits adts handles types result := by
   cases result with
   | trap _ => trivial
+  | jump _ values =>
+    intro v mem
+    have h := fit v mem
+    cases v <;> exact h
   | values values =>
     unfold RegionResultFits at fit ⊢
     induction fit with
@@ -222,14 +227,16 @@ theorem executeRegion_extends {σ : Type} {host : RegionHost σ}
   | readVar _ | argsNil | trap => exact regionExtends_refl _
   | argsCons _ _ first rest | seq _ _ first rest | bind _ _ first rest
   | yes _ _ first rest | no _ _ first rest | match_ _ _ _ first rest
-  | loopTrap _ _ first rest | out _ _ _ _ _ first rest
+  | loopTrap _ _ first rest | joinJumpHitNonRec _ _ _ first rest
+  | joinJumpHitRec _ _ _ first rest | out _ _ _ _ _ first rest
   | argsTrapRest _ _ first rest => exact regionExtends_trans first rest
   | scope _ body => exact regionExtends_scope body
   | allocate _ _ _ _ _ _ assigned earlier =>
     exact regionExtends_trans earlier (regionExtends_allocate assigned)
   | ordinary _ _ _ earlier => exact regionExtends_trans earlier (regionExtends_ordinary _ _ _ _)
   | nullary _ _ _ earlier | ordinaryConstructor _ _ _ earlier | tag _ _ earlier
-  | loopDone _ earlier | trapFirst _ _ earlier => exact earlier
+  | loopDone _ earlier | jump _ earlier | joinVal _ earlier | joinTrap _ earlier
+  | joinJumpMiss _ _ earlier | trapFirst _ _ earlier => exact earlier
   | loopMore _ _ _ test body rest =>
     exact regionExtends_trans (regionExtends_trans test body) rest
 
@@ -642,6 +649,123 @@ private theorem onlyFamilyArgs {adts handles family h params vals}
     | cons head tail =>
       exact .cons ⟨rfl, narrowOperand known (fun _ => parameterKind) head⟩ (ih tail)
 
+private theorem ordinaryValues_fit {adts handles types values}
+    (plain : ordinaryValues types = true)
+    (fit : RegionValuesFit adts handles types values) :
+    ∀ v ∈ values, RegionOperandFits adts handles .ordinary v := by
+  induction fit with
+  | nil => intro v mem; cases mem
+  | @cons ty val tys vals head _ ih =>
+    simp only [ordinaryValues, List.all_cons, Bool.and_eq_true, beq_iff_eq] at plain
+    obtain ⟨rfl, rest⟩ := plain
+    intro v mem
+    rcases List.mem_cons.mp mem with rfl | later
+    · exact head
+    · exact ih rest v later
+
+private theorem ordinaryJoinParams_fit {adts handles} {ps : List Ident} {vs : List RegionOperand}
+    (hlen : ps.length = vs.length)
+    (ordinary : ∀ v ∈ vs, RegionOperandFits adts handles .ordinary v) :
+    RegionEnvironmentFits adts handles (ps.map fun x => (x, RegionValue.ordinary)) (ps.zip vs) := by
+  induction ps generalizing vs with
+  | nil => cases vs <;> exact .nil
+  | cons p ps ih =>
+    cases vs with
+    | nil => simp at hlen
+    | cons v vs =>
+      exact .cons ⟨rfl, ordinary v (by simp)⟩
+        (ih (by simpa using hlen) (fun w mem => ordinary w (List.mem_cons_of_mem _ mem)))
+
+private theorem environmentValue_append_congr {prefixEnv env1 env2 : RegionBindings}
+    (same : ∀ x, environmentValue env1 x = environmentValue env2 x) :
+    ∀ x, environmentValue (prefixEnv ++ env1) x = environmentValue (prefixEnv ++ env2) x := by
+  intro x
+  induction prefixEnv with
+  | nil => exact same x
+  | cons entry rest ih =>
+    rcases entry with ⟨k, v⟩
+    by_cases eq : x = k
+    · subst x
+      simp [environmentValue]
+    · have neq : (x == k) = false := by simp [eq]
+      simpa [environmentValue, List.lookup, neq] using ih
+
+private theorem environmentValue_append_ordinary (ps : List Ident) (env : RegionBindings) (x : Ident) :
+    environmentValue (ps.map (fun n => (n, RegionValue.ordinary)) ++ env) x =
+      if x ∈ ps then .ordinary else environmentValue env x := by
+  induction ps with
+  | nil => simp [environmentValue]
+  | cons p ps ih =>
+    by_cases eq : x = p
+    · subst x
+      simp [environmentValue]
+    · have neq : (x == p) = false := by simp [eq]
+      simpa [environmentValue, List.lookup, neq, eq] using ih
+
+private theorem environmentValue_dupPrefix (ps : List Ident) (env : RegionBindings) (x : Ident) :
+    environmentValue (ps.map (fun n => (n, RegionValue.ordinary)) ++
+      (ps.map (fun n => (n, RegionValue.ordinary)) ++ env)) x =
+    environmentValue (ps.map (fun n => (n, RegionValue.ordinary)) ++ env) x := by
+  rw [environmentValue_append_ordinary, environmentValue_append_ordinary]
+  split <;> rfl
+
+mutual
+private theorem regionalTyping_env_congr {input active env1 env2 code types}
+    (typed : RegionalTyping input active env1 code types)
+    (same : ∀ x, environmentValue env1 x = environmentValue env2 x) :
+    RegionalTyping input active env2 code types := by
+  cases typed with
+  | atom h =>
+    apply RegionalTyping.atom
+    rw [← capturesRegion_congr same]
+    exact h
+  | readVar =>
+    rw [same]
+    exact .readVar
+  | argsNil => exact .argsNil
+  | argsCons a b => exact .argsCons (regionalTyping_env_congr a same) (regionalTyping_env_congr b same)
+  | seq a b => exact .seq (regionalTyping_env_congr a same) (regionalTyping_env_congr b same)
+  | bind init good body =>
+    exact .bind (regionalTyping_env_congr init same) good
+      (regionalTyping_env_congr body (environmentValue_append_congr (prefixEnv := [(_, _)]) same))
+  | scope fresh closed body confined =>
+    exact .scope fresh closed (regionalTyping_env_congr body same) confined
+  | regionalCtor mem closed layout args =>
+    exact .regionalCtor mem closed layout (regionalTyping_env_congr args same)
+  | ordinaryCtor mem args plain =>
+    exact .ordinaryCtor mem (regionalTyping_env_congr args same) plain
+  | ordinary args plain =>
+    exact .ordinary (regionalTyping_env_congr args same) plain
+  | tag e => exact .tag (regionalTyping_env_congr e same)
+  | branch c y n =>
+    exact .branch (regionalTyping_env_congr c same) (regionalTyping_env_congr y same)
+      (regionalTyping_env_congr n same)
+  | match_ s arms =>
+    exact .match_ (regionalTyping_env_congr s same) (regionalArmTyping_env_congr arms same)
+  | loop t b =>
+    exact .loop (regionalTyping_env_congr t same) (regionalTyping_env_congr b same)
+  | join js entry =>
+    exact .join
+      (regionalTyping_env_congr js (environmentValue_append_congr same))
+      (regionalTyping_env_congr entry same)
+  | jump args plain =>
+    exact .jump (regionalTyping_env_congr args same) plain
+  | out mem callee found args =>
+    exact .out mem callee found (regionalTyping_env_congr args same)
+  | trap => exact .trap
+
+private theorem regionalArmTyping_env_congr {input active env1 env2 val arms types}
+    (typed : RegionalArmTyping input active env1 val arms types)
+    (same : ∀ x, environmentValue env1 x = environmentValue env2 x) :
+    RegionalArmTyping input active env2 val arms types := by
+  cases typed with
+  | nil => exact .nil
+  | cons pat body rest =>
+    exact .cons pat
+      (regionalTyping_env_congr body (environmentValue_append_congr same))
+      (regionalArmTyping_env_congr rest same)
+end
+
 private theorem checkedEntryTyping {input : RegionInput} {name family params body fn}
     (callee : input.callees.lookup name = some family)
     (found : input.functions.find? (·.name == name) = some fn)
@@ -822,6 +946,44 @@ theorem typedRegionExecution_simulates {masks : List AdtGcMaskSpec} {σ : Type} 
       obtain ⟨w2, _, b⟩ := ih2 tb usesAdts usesFns usesCallees envFit w1
         (live_preserved wf live (executeRegion_extends test))
       exact ⟨w2, trivial, .loopTrap t b⟩
+  | jump args ih =>
+    cases typed with
+    | jump ta plain =>
+      obtain ⟨w1, fits, lowered⟩ := ih ta usesAdts usesFns usesCallees envFit wf live
+      exact ⟨w1, ordinaryValues_fit plain fits, .jump lowered⟩
+  | joinVal entry ih =>
+    cases typed with
+    | join _ te =>
+      obtain ⟨w1, fits, lowered⟩ := ih te usesAdts usesFns usesCallees envFit wf live
+      exact ⟨w1, fits, .joinVal lowered⟩
+  | joinTrap entry ih =>
+    cases typed with
+    | join _ te =>
+      obtain ⟨w1, _, lowered⟩ := ih te usesAdts usesFns usesCallees envFit wf live
+      exact ⟨w1, trivial, .joinTrap lowered⟩
+  | joinJumpHitNonRec entry hlen js ih1 ih2 =>
+    cases typed with
+    | join tj te =>
+      obtain ⟨w1, fits, lowerEntry⟩ := ih1 te usesAdts usesFns usesCallees envFit wf live
+      have psFit := ordinaryJoinParams_fit hlen fits
+      obtain ⟨w2, fits2, lowerJs⟩ := ih2 tj usesAdts usesFns usesCallees
+        (pairs_append psFit envFit) w1 (live_preserved wf live (executeRegion_extends entry))
+      exact ⟨w2, fits2, .joinJumpHitNonRec lowerEntry hlen lowerJs⟩
+  | joinJumpHitRec entry hlen recRun ih1 ih2 =>
+    cases typed with
+    | join tj te =>
+      obtain ⟨w1, fits, lowerEntry⟩ := ih1 te usesAdts usesFns usesCallees envFit wf live
+      have psFit := ordinaryJoinParams_fit hlen fits
+      have tjDup : RegionalTyping input _ (_ ++ (_ ++ kinds)) _ types :=
+        regionalTyping_env_congr tj (fun x => (environmentValue_dupPrefix _ kinds x).symm)
+      obtain ⟨w2, fits2, lowerRec⟩ := ih2 (.join tjDup tj) usesAdts usesFns usesCallees
+        (pairs_append psFit envFit) w1 (live_preserved wf live (executeRegion_extends entry))
+      exact ⟨w2, fits2, .joinJumpHitRec lowerEntry hlen lowerRec⟩
+  | joinJumpMiss neq entry ih =>
+    cases typed with
+    | join _ te =>
+      obtain ⟨w1, fits, lowered⟩ := ih te usesAdts usesFns usesCallees envFit wf live
+      exact ⟨w1, fits, .joinJumpMiss neq lowered⟩
   | @out hs env arg start mid vals before name params code family generation finish returned after
       args entry arity handle called ih1 ih2 =>
     cases typed with
@@ -856,6 +1018,10 @@ theorem typedRegionExecution_simulates {masks : List AdtGcMaskSpec} {σ : Type} 
           RegionResultFits adts hs types returned := by
         cases returned with
         | trap _ => intros; trivial
+        | jump _ values =>
+          intro _ fits v mem
+          have h := fits v mem
+          cases v <;> exact h
         | values _ =>
           intro types fits
           exact pairs_map fits (fun _ _ => operand_weaken widen)

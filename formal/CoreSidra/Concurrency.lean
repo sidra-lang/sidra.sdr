@@ -488,7 +488,7 @@ theorem step_preserves_ownership {Δ : AdtEnv} {Φ : FunEnv} (hΦ : FunEnvTyped 
     exact ⟨owners, OwnersExtend.refl _, hlen, (fun _ h => nomatch h), hstore_own, trivial⟩
   | joinStep hs =>
     cases ht with
-    | join _ _ hentry =>
+    | join _ _ _ _ hentry =>
       rcases step_preserves_ownership hΦ hentry hs hpool hmvar_locs hchan_locs hlen
         (fun l hl => he_own l (by simp [exprLocs, hl])) hstore_own with
         ⟨owners', hext, hlen', he', hst', hclean⟩

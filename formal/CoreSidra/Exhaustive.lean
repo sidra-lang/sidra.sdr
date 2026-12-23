@@ -1552,7 +1552,7 @@ theorem step_preserves_exhSafe {Δ : AdtEnv} {Φ : FunEnv} (hΦ_exh : FunEnvExhS
     exact ⟨listFirstTrap_exhSafe hexh htr, hpool_exh, trivial⟩
   | joinStep hs =>
     cases ht with
-    | join _ _ hentry =>
+    | join _ _ _ _ hentry =>
       rcases step_preserves_exhSafe hΦ_exh hentry hexh.2 hpool_exh hs with ⟨he', hp', heff'⟩
       exact ⟨⟨hexh.1, he'⟩, hp', heff'⟩
   | joinVal _ =>
