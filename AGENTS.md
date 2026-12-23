@@ -30,6 +30,8 @@ Because Sidra is a custom language not present in LLM pretraining corpora, **kee
      3. **Explicit negative instances & user-defined shadowing** (e.g., `!Pod Void`, user-defined types/functions shadowing existing names).
      4. **Concurrency & incremental cache consistency** (`SIDRA_JOBS=1` vs. `SIDRA_JOBS=4` and cross-module `.sdri` cache hits match).
      5. **Cross-mode semantic consistency** (`check`, `-e`, and `verify` agree with Core semantics as the single source of truth).
+4. **Verify-First Maintenance Principle**:
+   - When adding or modifying pure-invariant compiler passes, layout/slice/cache bounds, freestanding runtime modules, or pure stdlib algorithms, prefer adding `verified def` contracts (`requires`/`ensures`/`invariant`/`modifies`) and passing `sidra verify` (run `sidra verify --freestanding` for freestanding runtime code).
 
 ## Mandatory Sync Rules When Changing Language Features
 
