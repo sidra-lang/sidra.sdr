@@ -562,14 +562,24 @@ def mergeGuardedStepPath(
 
 // Convert pending proof obligations emitted while evaluating a guard/body/inv
 // into a single SMT boolean (`true` iff ALL obligations hold under their local path).
+// When multiple obligations exist, also emits per-obligation trigger booleans so
+// error reporting picks the ACTUAL failing obligation from the Z3 model (P2-1).
 def pendingObsOkFormula(
     stBase: SymState,
     basePathLen: Int,
-    pending: List PendingOb
-): (SymState, String, Option String) = {
+    pending: List PendingOb,
+    obTag: String,
+    gateExpr: String,
+    triggerExpr: String
+): (SymState, String, Option String, List (String, String)) = {
     let curDecls = cell stBase.stDecls;
+    let curPath = cell stBase.stPath;
+    let curUvars = cell stBase.stUserVars;
     let condsRev = cell Nil;
     let firstDesc = cell None;
+    let taggedErrsRev = cell Nil;
+    let multi = listLen(pending) > 1;
+    let idx = cell 0;
     forEach(pending, (po: PendingOb) -> {
         forEach(po.poSt.stDecls, d -> curDecls <- ensureDeclOnce(@curDecls, d));
         let extraPathLen = listLen(po.poSt.stPath) - basePathLen;
@@ -582,17 +592,46 @@ def pendingObsOkFormula(
                 Nil -> k <- extraPathLen,
             }
         };
-        let impl = match @extraConds {
+        let localImpl = match @extraConds {
             Nil -> po.poGoal,
             cs -> guardImplies(conjList(cs), po.poGoal),
         };
+        let impl = guardImplies(gateExpr, localImpl);
+        let desc = po.poKind + ": " + po.poMsg;
         condsRev <- Cons(impl, @condsRev);
         match @firstDesc {
-            None -> firstDesc <- Some(po.poKind + ": " + po.poMsg),
+            None -> firstDesc <- Some(desc),
             Some(_) -> (),
-        }
+        };
+        if (multi) {
+            let obSym = "v_proto_ob_" + obTag + "_" + intToStr(@idx);
+            curDecls <- Cons(SmtDeclConst(obSym, SmtBool), @curDecls);
+            curPath <- Cons("(= " + obSym + " (and " + triggerExpr + " " + smtNot(impl) + "))", @curPath);
+            curUvars <- assocSet(@curUvars, obSym, obSym);
+            taggedErrsRev <- Cons((obSym, desc), @taggedErrsRev)
+        };
+        idx <- @idx + 1
     });
-    (stWithDeclsAndPath(stBase, @curDecls, stBase.stPath), conjList(listRev(@condsRev)), @firstDesc)
+    (stWithDeclsPathUsers(stBase, @curDecls, @curPath, @curUvars), conjList(listRev(@condsRev)), @firstDesc, listRev(@taggedErrsRev))
+}
+
+def pickObDetail(
+    mmap: Map String String,
+    taggedObs: List (String, String),
+    fallback: String
+): String = match taggedObs {
+    Nil -> fallback,
+    _ -> {
+        let hit = cell None;
+        forEach(taggedObs, ((sym, desc)) -> match (@hit, mapGet(mmap, sym)) {
+            (None, Some("true")) -> hit <- Some(desc),
+            _ -> (),
+        });
+        match @hit {
+            Some(d) -> d,
+            None -> fallback,
+        }
+    },
 }
 
 def hasUnknownResult(results: List ObResult): Bool =
@@ -801,8 +840,10 @@ pub def runProtocolVerify(
                         };
 
                         let stepErrMetas: Map String StepErrMeta = mapNew();
+                        let stepErrObs: Map String (List (String, String)) = mapNew();
                         let initErrSym = "v_proto_init_err_0";
                         let initErrDetail = cell None;
+                        let initErrObs = cell Nil;
 
                         // Step 0: evaluate protocolInit()
                         let (stInit0, initValOpt) = evalBody(ctx, emptySt, initSpec.fsBody, true);
@@ -823,12 +864,14 @@ pub def runProtocolVerify(
                         match @failReason {
                             Some(_) -> (),
                             None -> {
-                                let (stIOk, initOkFormula, iDescOpt) = pendingObsOkFormula(@curSt, 0, initPending);
+                                let (stIOk, initOkFormula, iDescOpt, iObs) = pendingObsOkFormula(@curSt, 0, initPending, "init", "true", "true");
                                 initErrDetail <- iDescOpt;
+                                initErrObs <- iObs;
                                 let declsI = Cons(SmtDeclConst(initErrSym, SmtBool), stIOk.stDecls);
                                 let initErrDef = smtNot(initOkFormula);
-                                let safeInitPath = mergeGuardedStepPath(Nil, stIOk.stPath, "(not " + initErrSym + ")");
-                                let pathI = Cons("(= " + initErrSym + " " + initErrDef + ")", safeInitPath);
+                                let safeInitPath = mergeGuardedStepPath(Nil, (@curSt).stPath, "(not " + initErrSym + ")");
+                                let obInitPath = mergeGuardedStepPath(safeInitPath, stIOk.stPath, "true");
+                                let pathI = Cons("(= " + initErrSym + " " + initErrDef + ")", obInitPath);
                                 let uvarsI = assocSet(stIOk.stUserVars, initErrSym, initErrSym);
                                 let stI = stWithDeclsPathUsers(stIOk, declsI, pathI, uvarsI);
                                 match declareAndRegisterProtoVal(ctx, stI, "proto_s_0", stateTy) {
@@ -865,15 +908,17 @@ pub def runProtocolVerify(
                                         ("false", "false")
                                     } else {
                                         let invVal = match invValOpt { Some(v) -> v, None -> "false" };
-                                        let (stInvObs, invOkFormula, invDescOpt) = pendingObsOkFormula(stAfterInv, invBasePathLen, invPending);
+                                        let (stInvObs, invOkFormula, invDescOpt, invObs) = pendingObsOkFormula(stAfterInv, invBasePathLen, invPending, "inv_" + intToStr(stepIdx), "true", aliveSym);
                                         match invDescOpt {
                                             Some(d) -> mapInsert(stepErrMetas, invErrSym, StepErrMeta {
                                                 semIsGuard: false, semActIdx: -1, semActName: "protocolInvariant", semDetail: d,
                                             }),
                                             None -> (),
                                         };
+                                        mapInsert(stepErrObs, invErrSym, invObs);
                                         let invExecGuard = "(and " + aliveSym + " " + invOkFormula + ")";
-                                        let safePath = mergeGuardedStepPath(invBasePath, stInvObs.stPath, invExecGuard);
+                                        let baseInvSafe = mergeGuardedStepPath(invBasePath, stAfterInv.stPath, invExecGuard);
+                                        let safePath = mergeGuardedStepPath(baseInvSafe, stInvObs.stPath, "true");
                                         let invErrDef = "(and " + aliveSym + " " + smtNot(invOkFormula) + ")";
                                         let invViolDef = "(and " + aliveSym + " " + invOkFormula + " " + smtNot(invVal) + ")";
                                         let allViols = listAppend(prevStepErrs, [invErrSym, invViolSym]);
@@ -969,11 +1014,20 @@ pub def runProtocolVerify(
                                                 let bOkSym = "v_proto_bok_" + intToStr(stepT) + "_" + intToStr(actIdx);
                                                 let bErrSym = "v_proto_berr_" + intToStr(stepT) + "_" + intToStr(actIdx);
 
-                                                // Evaluate `requires` guards while capturing guard safety obligations (P1-4!)
+                                                // Evaluate `requires` guards sequentially so prior guards short-circuit
+                                                // later guards' safety obligations (matching `&&` and runtime contracts, P1-1!).
                                                 let stG = cell (stWithVars(@curSt, @actVars));
-                                                let guardTermsRev = cell Nil;
-                                                let guardPendingRev = cell Nil;
+                                                let prevGuardVal = cell "true";
+                                                let guardOkPartsRev = cell Nil;
+                                                let guardFirstDesc = cell None;
+                                                let guardObsRev = cell Nil;
+                                                let gClauseIdx = cell 0;
+                                                let gTagBase = "g_" + intToStr(stepT) + "_" + intToStr(actIdx);
                                                 forEach(asp.fsRequires, ((_, reqTm)) -> {
+                                                    let curPrev = @prevGuardVal;
+                                                    let prevOkSoFar = conjList(listRev(@guardOkPartsRev));
+                                                    let gate = if (curPrev == "true") prevOkSoFar else if (prevOkSoFar == "true") curPrev else "(and " + prevOkSoFar + " " + curPrev + ")";
+                                                    let reqBaseLen = listLen((@stG).stPath);
                                                     let (stG1, rvOpt) = evalGuard(ctx, @stG, reqTm);
                                                     let gPending = listRev(@ctx.vcPendingObsRev);
                                                     ctx.vcPendingObsRev <- Nil;
@@ -982,26 +1036,58 @@ pub def runProtocolVerify(
                                                     if (gUnk || match rvOpt { None -> true, Some(_) -> false }) {
                                                         failReason <- Some("`requires` guard in `protocolStep_" + actNm + "` contains unmodeled expressions")
                                                     } else {
-                                                        stG <- stG1;
-                                                        guardTermsRev <- Cons(match rvOpt { Some(r) -> r, None -> "false" }, @guardTermsRev);
-                                                        guardPendingRev <- listAppend(gPending, @guardPendingRev)
-                                                    }
+                                                        let rv = match rvOpt { Some(r) -> r, None -> "false" };
+                                                        let (stGC, cOkFormula, cDescOpt, cObs) = pendingObsOkFormula(
+                                                            stG1, reqBaseLen, gPending,
+                                                            gTagBase + "_" + intToStr(@gClauseIdx),
+                                                            gate, stepLiveT
+                                                        );
+                                                        let cSafeBase = mergeGuardedStepPath((@stG).stPath, stG1.stPath, "(and " + stepLiveT + " " + gOkSym + " " + (if (gate == "true") "true" else gate) + ")");
+                                                        let cSafePath = mergeGuardedStepPath(cSafeBase, stGC.stPath, "true");
+                                                        let stGNext = stWithDeclsPathUsers(stGC, stGC.stDecls, cSafePath, stGC.stUserVars);
+                                                        // If single-ob clauses exist across multiple `requires`, track per-clause tag
+                                                        match cObs {
+                                                            Nil -> match (cDescOpt, gPending) {
+                                                                (Some(cd), Cons(_, Nil)) if (cOkFormula != "true") -> {
+                                                                    let obSym = "v_proto_ob_" + gTagBase + "_" + intToStr(@gClauseIdx);
+                                                                    let d2 = Cons(SmtDeclConst(obSym, SmtBool), stGNext.stDecls);
+                                                                    let p2 = Cons("(= " + obSym + " (and " + stepLiveT + " " + smtNot(cOkFormula) + "))", stGNext.stPath);
+                                                                    let u2 = assocSet(stGNext.stUserVars, obSym, obSym);
+                                                                    stG <- stWithDeclsPathUsers(stGNext, d2, p2, u2);
+                                                                    guardObsRev <- Cons((obSym, cd), @guardObsRev)
+                                                                },
+                                                                _ -> stG <- stGNext,
+                                                            },
+                                                            _ -> {
+                                                                stG <- stGNext;
+                                                                guardObsRev <- listAppend(listRev(cObs), @guardObsRev)
+                                                            },
+                                                        };
+                                                        match (@guardFirstDesc, cDescOpt) {
+                                                            (None, Some(cd)) -> guardFirstDesc <- Some(cd),
+                                                            _ -> (),
+                                                        };
+                                                        if (cOkFormula != "true") guardOkPartsRev <- Cons(cOkFormula, @guardOkPartsRev);
+                                                        prevGuardVal <- if (curPrev == "true") rv else "(and " + curPrev + " " + rv + ")"
+                                                    };
+                                                    gClauseIdx <- @gClauseIdx + 1
                                                 });
                                                 match @failReason {
                                                     Some(_) -> (),
                                                     None -> {
-                                                        let actGuard = conjList(listRev(@guardTermsRev));
+                                                        let actGuard = @prevGuardVal;
                                                         let gEndSt = @stG;
-                                                        let (stGObs, gOkFormula, gDescOpt) = pendingObsOkFormula(gEndSt, guardBaseLen, listRev(@guardPendingRev));
-                                                        let gErrDetail = match gDescOpt { Some(d) -> d, None -> "guard safety check failed" };
+                                                        let gOkFormula = conjList(listRev(@guardOkPartsRev));
+                                                        let gErrDetail = match @guardFirstDesc { Some(d) -> d, None -> "guard safety check failed" };
                                                         mapInsert(stepErrMetas, gErrSym, StepErrMeta {
                                                             semIsGuard: true, semActIdx: actIdx, semActName: actNm, semDetail: gErrDetail,
                                                         });
-                                                        let gSafePath = mergeGuardedStepPath(stepBasePath, stGObs.stPath, "(and " + stepLiveT + " " + gOkSym + ")");
+                                                        mapInsert(stepErrObs, gErrSym, listRev(@guardObsRev));
+                                                        let gSafePath = gEndSt.stPath;
                                                         let effGuard = "(and " + gOkSym + " " + actGuard + ")";
 
                                                         // Evaluate transition body ONLY under `stepLiveT && actCond && effGuard`
-                                                        let bodyInBase = stWithDeclsAndPath(stGObs, stGObs.stDecls, gSafePath);
+                                                        let bodyInBase = stWithDeclsAndPath(gEndSt, gEndSt.stDecls, gSafePath);
                                                         let bodyIn = if (actGuard == "true") bodyInBase else stWithPath(bodyInBase, actGuard);
                                                         let bodyBaseLen = listLen(gSafePath);
                                                         let (stAfterB, bValOpt) = evalBody(ctx, bodyIn, asp.fsBody, true);
@@ -1014,15 +1100,18 @@ pub def runProtocolVerify(
                                                         } else if (match stAfterB.stCells { Nil -> false, _ -> true } || match stAfterB.stArrMems { Nil -> false, _ -> true }) {
                                                             failReason <- Some("`protocolStep_" + actNm + "` must be pure (no mutable heap mutation)")
                                                         } else {
-                                                            let (stBObs, bOkFormula, bDescOpt) = pendingObsOkFormula(stAfterB, bodyBaseLen, bPending);
+                                                            let bodyTrigger = "(and " + stepLiveT + " " + actCond + " " + effGuard + ")";
+                                                            let (stBObs, bOkFormula, bDescOpt, bObs) = pendingObsOkFormula(stAfterB, bodyBaseLen, bPending, "b_" + intToStr(stepT) + "_" + intToStr(actIdx), "true", bodyTrigger);
                                                             let bErrDetail = match bDescOpt { Some(d) -> d, None -> "step assertion or safety check failed" };
                                                             mapInsert(stepErrMetas, bErrSym, StepErrMeta {
                                                                 semIsGuard: false, semActIdx: actIdx, semActName: actNm, semDetail: bErrDetail,
                                                             });
+                                                            mapInsert(stepErrObs, bErrSym, bObs);
                                                             // P1-1 root fix: body path facts (incl. `assert`) ONLY hold when prior trace is live,
                                                             // this action is chosen & enabled, AND the body itself succeeds!
                                                             let bodyExecOk = "(and " + stepLiveT + " " + actCond + " " + effGuard + " " + bOkSym + ")";
-                                                            let safeStepPath = mergeGuardedStepPath(gSafePath, stBObs.stPath, bodyExecOk);
+                                                            let bodySafeBase = mergeGuardedStepPath(gSafePath, stAfterB.stPath, bodyExecOk);
+                                                            let safeStepPath = mergeGuardedStepPath(bodySafeBase, stBObs.stPath, "true");
                                                             let declsB =
                                                                 Cons(SmtDeclConst(bErrSym, SmtBool),
                                                                     Cons(SmtDeclConst(bOkSym, SmtBool),
@@ -1171,9 +1260,15 @@ pub def runProtocolVerify(
                                         };
 
                                         let isTrueInModel = (sym: String) -> match mapGet(mmap, sym) { Some("true") -> true, _ -> false };
+                                        let resolveDetail = (errSym: String, fallback: String) ->
+                                            match mapGet(stepErrObs, errSym) {
+                                                Some(obs) -> pickObDetail(mmap, obs, fallback),
+                                                None -> fallback,
+                                            };
                                         let errStepMetaOpt: Option (Bool, String, String, Int) =
                                             if (k == 0 && isTrueInModel(initErrSym)) {
-                                                Some((false, "protocolInit", match @initErrDetail { Some(d) -> d, None -> "initial state error" }, 0))
+                                                let fb = match @initErrDetail { Some(d) -> d, None -> "initial state error" };
+                                                Some((false, "protocolInit", pickObDetail(mmap, @initErrObs, fb), 0))
                                             } else if (k > 0) {
                                                 let hit = cell None;
                                                 let prevT = k - 1;
@@ -1184,12 +1279,12 @@ pub def runProtocolVerify(
                                                     let bSym = "v_proto_berr_" + intToStr(prevT) + "_" + intToStr(ai);
                                                     match @hit {
                                                         None if (isTrueInModel(gSym)) -> {
-                                                            let det = match mapGet(stepErrMetas, gSym) { Some(m) -> m.semDetail, None -> "guard safety error" };
-                                                            hit <- Some((true, actNm, det, ai))
+                                                            let fb = match mapGet(stepErrMetas, gSym) { Some(m) -> m.semDetail, None -> "guard safety error" };
+                                                            hit <- Some((true, actNm, resolveDetail(gSym, fb), ai))
                                                         },
                                                         None if (isTrueInModel(bSym)) -> {
-                                                            let det = match mapGet(stepErrMetas, bSym) { Some(m) -> m.semDetail, None -> "step safety error" };
-                                                            hit <- Some((false, actNm, det, ai))
+                                                            let fb = match mapGet(stepErrMetas, bSym) { Some(m) -> m.semDetail, None -> "step safety error" };
+                                                            hit <- Some((false, actNm, resolveDetail(bSym, fb), ai))
                                                         },
                                                         _ -> (),
                                                     };
@@ -1200,16 +1295,16 @@ pub def runProtocolVerify(
                                                     None -> {
                                                         let ieSym = "v_proto_inv_err_" + intToStr(k);
                                                         if (isTrueInModel(ieSym)) {
-                                                            let det = match mapGet(stepErrMetas, ieSym) { Some(m) -> m.semDetail, None -> "invariant evaluation error" };
-                                                            Some((false, "protocolInvariant", det, -1))
+                                                            let fb = match mapGet(stepErrMetas, ieSym) { Some(m) -> m.semDetail, None -> "invariant evaluation error" };
+                                                            Some((false, "protocolInvariant", resolveDetail(ieSym, fb), -1))
                                                         } else None
                                                     },
                                                 }
                                             } else {
                                                 let ieSym = "v_proto_inv_err_0";
                                                 if (isTrueInModel(ieSym)) {
-                                                    let det = match mapGet(stepErrMetas, ieSym) { Some(m) -> m.semDetail, None -> "invariant evaluation error" };
-                                                    Some((false, "protocolInvariant", det, -1))
+                                                    let fb = match mapGet(stepErrMetas, ieSym) { Some(m) -> m.semDetail, None -> "invariant evaluation error" };
+                                                    Some((false, "protocolInvariant", resolveDetail(ieSym, fb), -1))
                                                 } else None
                                             };
 
@@ -1320,10 +1415,19 @@ pub def runProtocolVerify(
                                                 )
                                             },
                                         };
-                                        let hintMsg =
-                                            if (!@decodeComplete) "could not decode complete counterexample witness; omitting repro_snippet"
-                                            else if (@isMinimal) "inspect `protocol_counterexample` and run `repro_snippet` to reproduce (proven shortest)"
-                                            else "inspect `protocol_counterexample` and run `repro_snippet` to reproduce (minimization incomplete; shorter trace may exist)";
+                                        let minSuffix =
+                                            if (@isMinimal) " (proven shortest)"
+                                            else " (minimization incomplete; shorter trace may exist)";
+                                        let hintMsg = match (traceOutOpt, reproOpt) {
+                                            (Some(_), Some(_)) -> "inspect `protocol_counterexample` and run `repro_snippet` to reproduce" + minSuffix,
+                                            (Some(_), None) ->
+                                                if (!@decodeComplete) "could not decode complete counterexample witness; omitting repro_snippet"
+                                                else "inspect `protocol_counterexample` to review the failing step" + minSuffix,
+                                            (None, Some(_)) -> "run `repro_snippet` to reproduce" + minSuffix,
+                                            (None, None) ->
+                                                if (!@decodeComplete) "could not decode complete counterexample witness"
+                                                else "review the reported error above" + minSuffix,
+                                        };
                                         emitProtocolResult(
                                             ObFailed, obKind, obReason, obMsg,
                                             Some(hintMsg), Some(logic), traceOutOpt, reproOpt, Some(@isMinimal)
