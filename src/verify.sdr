@@ -14,7 +14,7 @@ use std.str.{intToStr, strStartsWith, strJoin, strTrim}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys, mapLen}
 use std.codec.{Value, VBool, VInt, VStr, VArr, VObj}
 use builtins.{
-    isFreestandingMode, lookupBuiltinId, BuiltinId,
+    isFreestandingMode, isContractMarkerIntrinsic, lookupBuiltinId, BuiltinId,
     BiGsOld, BiGsForall, BiGsExists, BiCellNew, BiCellGet, BiCellSet,
     BiArrayNew, BiArrayNewZeroed, BiParTabulate, BiArrayLen, BiImmArrayLen, BiArrayGet, BiImmArrayGet, BiArraySet,
     BiStrLen, BiStrByteAt, BiStrSlice, BiStrConcat,
@@ -112,12 +112,15 @@ use smt.{
     SmtSort,
     SmtBv,
     SmtFp,
+    SmtBool,
+    SmtArray,
     smtSortHasFp,
     LocSort,
     LocScalar,
     LocNonScalar,
     CellKnown,
     CellUnknownNonScalar,
+    ArrMemVal,
     ArrMemKnown,
     ArrMemNonScalar,
     SmtSymKind,
@@ -170,12 +173,22 @@ use verify.solver.{
     isArrayType,
     isMutArrayType,
     isCellType,
+    isVecType,
+    isMapType,
+    mapKeyTypeOf,
+    mapValTypeOf,
+    isModeledMapKeySort,
+    encodeMapKeyExpr,
+    isMutableContainerType,
+    vecMaxCapBv,
+    mapMaxEntriesBv,
     elemTypeOf,
     elemSortForContainer,
     zeroValForElemTy,
     isStringType,
     stWithHeapFrom,
     stWithHeapCellsArrs,
+    stWithContainerHeap,
     stWithData,
     stWithVars,
     stWithVar,
@@ -239,6 +252,11 @@ use verify.analysis.{
     buildAdtVerifyMaps,
     newVerifyPathMatcher,
     registerStructFieldUserVars,
+    canonStdlibVecMapOp,
+    isModeledVecMapAllocOp,
+    isModeledVecMapReadOp,
+    isModeledVecMapMutOp,
+    isModeledVecMapOp,
     isSpanInVerifyScopes,
     isUserFnToVerify,
     isMarkedOrNestedVerifiedFn,
@@ -291,6 +309,7 @@ def newVerifyCtx(
         vcCtorTags: ctorTags, vcCtorAdt: ctorAdt, vcCtorFieldTypes: ctorFtys,
         vcAdtVariantCount: adtCounts, vcAdtTypeParams: adtTps, vcAdtReg: prog.coreAdtReg,
         vcAdtInvs: prog.coreAdtInvs, vcPubFns: prog.corePubFns, vcFnModOwner: prog.coreFnModOwner,
+        vcFnModifies: prog.coreFnModifies,
         vcOrigFnNames: prog.coreOrigFnNames, vcLiftedFns: prog.coreLiftedFns,
         vcCallGraph: callGraph, vcFacts: facts,
         vcAliasRiskCallees: aliasRiskCallees, vcProvedFns: provedFns,
@@ -926,11 +945,28 @@ def evalTermNode(ctx: VerifyCtx, st: SymState, t: TaggedTerm, emitObs: Bool): (S
                     },
                     Nil -> evalTerm(ctx, st, bodyT, emitObs),
                 },
+                TmApplyDir(vmvd, _) if (
+                    match canonStdlibVecMapOp(ctx.vcSpecs, ctx.vcFnModOwner, ctx.vcOrigFnNames, vmvd.vname) {
+                        Some(orig) ->
+                            isModeledVecMapAllocOp(orig)
+                            && !(strStartsWith(orig, "std.vec.") && ctx.vcCurFnMod == "std.vec")
+                            && !(strStartsWith(orig, "std.map.") && ctx.vcCurFnMod == "std.map"),
+                        None -> false,
+                    }
+                ) -> {
+                    let (st1, locOpt) = evalTerm(ctx, st, valT, emitObs);
+                    let st2 = match locOpt {
+                        Some(loc) -> stWithVar(st1, vname, SymModeled(loc)),
+                        None -> stWithVar(st1, vname, SymUnmodeled),
+                    };
+                    let (stOut, rv) = evalTerm(ctx, st2, bodyT, emitObs);
+                    (stWithVars(stOut, st1.stVars), rv)
+                },
                 _ -> {
                     let (st1, vv) = evalTerm(ctx, st, valT, emitObs);
                     let st2 = match vv {
                         Some(exprStr) ->
-                            if (inQuantifier(ctx) || isCellType(vty) || isArrayType(vty)) {
+                            if (inQuantifier(ctx) || isMutableContainerType(vty)) {
                                 // Inside quantifiers (inline substitution) or mutable containers (exact locId alias)
                                 stWithVar(st1, vname, SymModeled(exprStr))
                             } else match typeToSmtSort(vty) {
@@ -1003,6 +1039,44 @@ def (Eq a) => collectModifiedBranchLocs(
     });
     listRev(@modRev)
 }
+def mergeBranchLens(
+    baseLens: List (String, String),
+    mutLocs: List String,
+    thenLens: List (String, String),
+    elseLens: List (String, String),
+    cs: String
+): List (String, String) = {
+    let merged = cell baseLens;
+    forEach(mutLocs, loc -> {
+        match (assocLookup(thenLens, loc), assocLookup(elseLens, loc)) {
+            (Some(lt), Some(le)) if (lt != le) ->
+                merged <- assocSet(@merged, loc, "(ite " + cs + " " + lt + " " + le + ")"),
+            (Some(lt), Some(_)) ->
+                merged <- assocSet(@merged, loc, lt),
+            _ -> (),
+        }
+    });
+    @merged
+}
+def mergeBranchMapDoms(
+    baseDoms: List (String, ArrMemVal),
+    thenDoms: List (String, ArrMemVal),
+    elseDoms: List (String, ArrMemVal),
+    cs: String
+): List (String, ArrMemVal) = {
+    let merged = cell baseDoms;
+    forEach(assocKeysUnique(baseDoms), loc -> {
+        match (assocLookup(thenDoms, loc), assocLookup(elseDoms, loc)) {
+            (Some(ArrMemKnown(dt)), Some(ArrMemKnown(de))) if (dt != de) ->
+                merged <- assocSet(@merged, loc, ArrMemKnown("(ite " + cs + " " + dt + " " + de + ")")),
+            (Some(ArrMemKnown(dt)), Some(ArrMemKnown(_))) ->
+                merged <- assocSet(@merged, loc, ArrMemKnown(dt)),
+            _ ->
+                merged <- assocSet(@merged, loc, ArrMemNonScalar),
+        }
+    });
+    @merged
+}
 def evalIf(
     ctx: VerifyCtx,
     st: SymState,
@@ -1020,7 +1094,7 @@ def evalIf(
             let stElseIn = stWithHeapFrom(stThenOut, st1, st1.stVars, stThenOut.stDecls, Cons(smtNot(cs), st1.stPath));
             let (stElseOut, ev) = evalTerm(ctx, stElseIn, el, emitObs);
 
-            // Merge BOTH modified Cells and modified MutArrays with `(ite cs thenVal elseVal)`
+            // Merge modified Cells, MutArrays, Vecs (len+mem), and Maps (dom+vals+size)
             let mergedCells = mergeBranchLocs(
                 st1.stCells, st1.stLocSorts, stThenOut.stCells, stElseOut.stCells, cs,
                 v -> match v { CellKnown(s) -> Some(s), CellUnknownNonScalar -> None },
@@ -1031,6 +1105,9 @@ def evalIf(
                 v -> match v { ArrMemKnown(s) -> Some(s), ArrMemNonScalar -> None },
                 ArrMemKnown, ArrMemNonScalar
             );
+            let mutLenLocs = listAppend(st1.stVecLocs, assocKeysUnique(st1.stMapDoms));
+            let mergedLens = mergeBranchLens(st1.stArrLens, mutLenLocs, stThenOut.stArrLens, stElseOut.stArrLens, cs);
+            let mergedDoms = mergeBranchMapDoms(st1.stMapDoms, stThenOut.stMapDoms, stElseOut.stMapDoms, cs);
 
             // Propagate branch-local facts guarded by branch condition
             let baseLen = listLen(st1.stPath);
@@ -1038,7 +1115,8 @@ def evalIf(
             let mergedPath = prependGuardedPrefix(stElseOut.stPath, listLen(stElseOut.stPath) - (baseLen + 1), smtNot(cs), path1);
 
             let stMergedBase = stWithHeapFrom(stElseOut, st1, st1.stVars, stElseOut.stDecls, mergedPath);
-            let stMerged = stWithHeapCellsArrs(stMergedBase, stElseOut.stDecls, mergedCells, mergedArrs, mergedPath, stElseOut.stUserVars);
+            let stMerged0 = stWithHeapCellsArrs(stMergedBase, stElseOut.stDecls, mergedCells, mergedArrs, mergedPath, stElseOut.stUserVars);
+            let stMerged = stWithContainerHeap(stMerged0, stElseOut.stDecls, mergedLens, mergedArrs, mergedDoms, mergedPath);
             let isBoolRes = match resTy { TyCon("Bool") -> true, _ -> false };
             match (tv, ev) {
                 (Some(ts), Some(es)) ->
@@ -1071,7 +1149,10 @@ def evalIf(
             let (stT, _) = evalTerm(ctx, st1, th, emitObs);
             let (stE, _) = evalTerm(ctx, stWithHeapFrom(stT, st1, st1.stVars, stT.stDecls, st1.stPath), el, emitObs);
             let modCells = collectModifiedBranchLocs(st1.stCells, stT.stCells, stE.stCells);
-            let modArrs = collectModifiedBranchLocs(st1.stArrMems, stT.stArrMems, stE.stArrMems);
+            let modArrs0 = collectModifiedBranchLocs(st1.stArrMems, stT.stArrMems, stE.stArrMems);
+            let modLens = collectModifiedBranchLocs(st1.stArrLens, stT.stArrLens, stE.stArrLens);
+            let modDoms = collectModifiedBranchLocs(st1.stMapDoms, stT.stMapDoms, stE.stMapDoms);
+            let modArrs = foldl(listAppend(modLens, modDoms), modArrs0, addUnique);
             let stHavoc = havocLocs(ctx, stWithHeapFrom(stE, st1, st1.stVars, stE.stDecls, st1.stPath), modCells, modArrs, "if");
             (stHavoc, None)
         },
@@ -1370,6 +1451,7 @@ def allocSymCell(
         stCells: assocSet(st1.stCells, loc, initSym),
         stLocSorts: assocSet(st1.stLocSorts, loc, eSort),
         stArrLens: st1.stArrLens, stArrMems: st1.stArrMems,
+        stVecLocs: st1.stVecLocs, stMapDoms: st1.stMapDoms, stMapKeySorts: st1.stMapKeySorts,
         stDataTags: st1.stDataTags, stDataCtorTags: st1.stDataCtorTags,
         stDataFields: st1.stDataFields,
         stPath: st1.stPath, stUserVars: st1.stUserVars,
@@ -1549,6 +1631,7 @@ def allocSymArray(
         stLocSorts: assocSet(st2.stLocSorts, loc, eSort),
         stArrLens: assocSet(st2.stArrLens, loc, lenSym),
         stArrMems: assocSet(st2.stArrMems, loc, memExpr),
+        stVecLocs: st2.stVecLocs, stMapDoms: st2.stMapDoms, stMapKeySorts: st2.stMapKeySorts,
         stDataTags: st2.stDataTags, stDataCtorTags: st2.stDataCtorTags,
         stDataFields: st2.stDataFields,
         stPath: Cons("(bvsge " + lenSym + " #x0000000000000000)", st2.stPath),
@@ -2174,6 +2257,859 @@ def assumeCalleeEnsures(
         }
     )
 }
+def allocSymVec(ctx: VerifyCtx, st: SymState, label: String, vecTy: Type): (SymState, String) = {
+    let loc = freshLoc(ctx, label);
+    let eSort = elemSortForContainer(ctx, vecTy);
+    let (decls1, memVal) = match eSort {
+        LocNonScalar -> (st.stDecls, ArrMemNonScalar),
+        LocScalar(srt) -> {
+            let ms = freshSym(ctx, label + "_mem");
+            (Cons(SmtDeclConst(ms, smtSortArr32(srt)), st.stDecls), ArrMemKnown(ms))
+        },
+    };
+    let st1 = SymState {
+        stDecls: decls1,
+        stVars: st.stVars,
+        stCells: st.stCells,
+        stLocSorts: assocSet(st.stLocSorts, loc, eSort),
+        stArrLens: assocSet(st.stArrLens, loc, "#x0000000000000000"),
+        stArrMems: assocSet(st.stArrMems, loc, memVal),
+        stVecLocs: Cons(loc, st.stVecLocs),
+        stMapDoms: st.stMapDoms,
+        stMapKeySorts: st.stMapKeySorts,
+        stDataTags: st.stDataTags, stDataCtorTags: st.stDataCtorTags,
+        stDataFields: st.stDataFields,
+        stPath: st.stPath, stUserVars: st.stUserVars,
+        stTrustedOpaque: st.stTrustedOpaque,
+    };
+    (st1, loc)
+}
+
+def allocSymMap(ctx: VerifyCtx, st: SymState, label: String, mapTy: Type): (SymState, String) = {
+    let loc = freshLoc(ctx, label);
+    let kTy = mapKeyTypeOf(mapTy);
+    let kSortOpt = isModeledMapKeySort(kTy);
+    let vSort = elemSortForContainer(ctx, mapTy);
+    let (decls1, domVal, memVal, keySorts1) = match kSortOpt {
+        Some(kSrt) -> {
+            let emptyDom = ArrMemKnown(renderSmtTerm(SmtAsConst(kSrt, SmtBool, SmtRaw("false"))));
+            let (d1, mv) = match vSort {
+                LocNonScalar -> (st.stDecls, ArrMemNonScalar),
+                LocScalar(vSrt) -> {
+                    let vs = freshSym(ctx, label + "_vals");
+                    (Cons(SmtDeclConst(vs, SmtArray(kSrt, vSrt)), st.stDecls), ArrMemKnown(vs))
+                },
+            };
+            (d1, emptyDom, mv, assocSet(st.stMapKeySorts, loc, kSrt))
+        },
+        None -> (st.stDecls, ArrMemNonScalar, ArrMemNonScalar, st.stMapKeySorts),
+    };
+    let st1 = SymState {
+        stDecls: decls1,
+        stVars: st.stVars,
+        stCells: st.stCells,
+        stLocSorts: assocSet(st.stLocSorts, loc, vSort),
+        stArrLens: assocSet(st.stArrLens, loc, "#x0000000000000000"),
+        stArrMems: assocSet(st.stArrMems, loc, memVal),
+        stVecLocs: st.stVecLocs,
+        stMapDoms: assocSet(st.stMapDoms, loc, domVal),
+        stMapKeySorts: keySorts1,
+        stDataTags: st.stDataTags, stDataCtorTags: st.stDataCtorTags,
+        stDataFields: st.stDataFields,
+        stPath: st.stPath, stUserVars: st.stUserVars,
+        stTrustedOpaque: st.stTrustedOpaque,
+    };
+    (st1, loc)
+}
+
+def mkOptionResult(
+    ctx: VerifyCtx,
+    st: SymState,
+    retTy: Type,
+    elemTy: Type,
+    presentCond: String,
+    elemValOpt: Option String
+): (SymState, Option String) =
+    if (inQuantifier(ctx)) (st, None)
+    else {
+        let someTag = mapGet(ctx.vcCtorTags, "std.option.Some") ?? (mapGet(ctx.vcCtorTags, "Some") ?? 0);
+        let noneTag = mapGet(ctx.vcCtorTags, "std.option.None") ?? (mapGet(ctx.vcCtorTags, "None") ?? 1);
+        let someBv = bvLitForBits(someTag, 32);
+        let noneBv = bvLitForBits(noneTag, 32);
+        let resSym = freshSym(ctx, "opt");
+        let decls0 = Cons(SmtDeclConst(resSym, SmtBv(32)), st.stDecls);
+        let (decls1, path1) = addTypeRangeInvariants(ctx, resSym, retTy, decls0, st.stPath);
+        let tagEq = "(= " + resSym + " (ite " + presentCond + " " + someBv + " " + noneBv + "))";
+        let st0 = stWithData(
+            st, decls1, Cons(tagEq, path1),
+            assocSet(st.stDataTags, resSym, resSym),
+            st.stDataCtorTags, st.stDataFields
+        );
+        let (st1, projOpt) = projectCompositeField(ctx, st0, resSym, someTag, 0, elemTy);
+        let st2 = match projOpt {
+            None -> st1,
+            Some(ps) -> match elemValOpt {
+                Some(es) ->
+                    if (isPureSmtIteType(ctx, elemTy) || isStringType(elemTy)) {
+                        stWithPath(st1, guardImplies(presentCond, "(= " + ps + " " + es + ")"))
+                    } else if (isModeledValueType(ctx, elemTy, Nil)) {
+                        equateCompositeUnderGuard(ctx, st1, presentCond, ps, es, elemTy)
+                    } else st1,
+                None ->
+                    if (typeContainsAnyOpaqueInv(ctx, elemTy, None)) {
+                        assumeOpaqueInvariantsForValueRec(ctx, st1, presentCond, ps, elemTy, TrustEntry, Nil)
+                    } else st1,
+            },
+        };
+        (st2, Some(resSym))
+    }
+
+def checkVecBounds(
+    ctx: VerifyCtx,
+    st: SymState,
+    sp: Span,
+    vecLabel: String,
+    loc: String,
+    idxS: String,
+    emitObs: Bool
+): Void =
+    if (emitObs && ctx.vcCheckImplicit) {
+        match assocLookup(st.stArrLens, loc) {
+            Some(lenS) -> dischargeObligation(
+                ctx, st, "bounds", sp,
+                "Vec index out of bounds on `" + vecLabel + "` in `" + ctx.vcCurFn + "`",
+                "(and (bvsge " + idxS + " #x0000000000000000) (bvslt " + idxS + " " + lenS + "))",
+                None
+            ),
+            None -> recordUnknownReason(ctx, "bounds", sp, "Vec bounds on `" + vecLabel + "` could not be verified", "unmodeled_bounds", "Vec length is unknown"),
+        }
+    }
+
+def evalVecMapOp(
+    ctx: VerifyCtx,
+    st: SymState,
+    sp: Span,
+    retTy: Type,
+    orig: String,
+    args: List TaggedTerm,
+    argVals: List (Option String),
+    emitObs: Bool
+): (SymState, Option String) = {
+    let firstArgLabel = (fallback: String) -> match args {
+        Cons(a0, _) -> match a0.tnode { TmVar(vn) -> vn, _ -> fallback },
+        Nil -> fallback,
+    };
+    let readVecElemFallback = (s0: SymState, elemTy: Type, presentGuard: String) ->
+        if (!inQuantifier(ctx) && typeContainsAnyOpaqueInv(ctx, elemTy, None)) {
+            match smtRepSortForType(ctx, elemTy) {
+                Some(rsort) -> {
+                    let rsym = freshSym(ctx, "vec_val");
+                    let (decls1, path1) = addTypeRangeInvariants(ctx, rsym, elemTy, Cons(SmtDeclConst(rsym, rsort), s0.stDecls), s0.stPath);
+                    let s1 = assumeOpaqueInvariantsForValueRec(ctx, stWithDeclsAndPath(s0, decls1, path1), presentGuard, rsym, elemTy, TrustEntry, Nil);
+                    (s1, Some(rsym))
+                },
+                None -> (s0, None),
+            }
+        } else (s0, None);
+    let freshArrMemForLoc = (s0: SymState, loc: String, tag: String) ->
+        match assocLookup(s0.stLocSorts, loc) {
+            Some(LocScalar(eSrt)) -> {
+                let ms = freshSym(ctx, loc + "_" + tag);
+                (Cons(SmtDeclConst(ms, smtSortArr32(eSrt)), s0.stDecls), ArrMemKnown(ms))
+            },
+            _ -> (s0.stDecls, ArrMemNonScalar),
+        };
+    let freshMapValsForLoc = (s0: SymState, loc: String, kSrt: SmtSort, tag: String) ->
+        match assocLookup(s0.stLocSorts, loc) {
+            Some(LocScalar(vSrt)) -> {
+                let vs = freshSym(ctx, loc + "_" + tag);
+                (Cons(SmtDeclConst(vs, SmtArray(kSrt, vSrt)), s0.stDecls), ArrMemKnown(vs))
+            },
+            _ -> (s0.stDecls, ArrMemNonScalar),
+        };
+    let checkArgInv = (s0: SymState, argIdx: Int, desc: String) ->
+        match (args, argVals) {
+            (Cons(a0, _), Cons(v0, _)) if (argIdx == 0) ->
+                checkOpaqueInvariantsForValue(ctx, s0, sp, "true", v0, schemeBody(a0.tscm), desc, emitObs, Nil, Nil, 0),
+            (Cons(_, Cons(a1, _)), Cons(_, Cons(v1, _))) if (argIdx == 1) ->
+                checkOpaqueInvariantsForValue(ctx, s0, sp, "true", v1, schemeBody(a1.tscm), desc, emitObs, Nil, Nil, 0),
+            (Cons(_, Cons(_, Cons(a2, _))), Cons(_, Cons(_, Cons(v2, _)))) if (argIdx == 2) ->
+                checkOpaqueInvariantsForValue(ctx, s0, sp, "true", v2, schemeBody(a2.tscm), desc, emitObs, Nil, Nil, 0),
+            _ -> s0,
+        };
+    let vecElemTy = () -> match args {
+        Cons(a0, _) -> elemTypeOf(schemeBody(a0.tscm)),
+        Nil -> TyCon("Int"),
+    };
+    let mapValTy = () -> match args {
+        Cons(a0, _) -> mapValTypeOf(schemeBody(a0.tscm)),
+        Nil -> TyCon("Int"),
+    };
+    match orig {
+        "std.vec.vecNew" -> {
+            let (st1, loc) = allocSymVec(ctx, st, "vec", retTy);
+            (st1, Some(loc))
+        },
+        "std.vec.vecWithCap" -> {
+            let (st1, loc) = allocSymVec(ctx, st, "vec", retTy);
+            (st1, Some(loc))
+        },
+        "std.vec.vecLen" -> match argVals {
+            Cons(Some(loc), _) ->
+                if (listContainsStr(st.stVecLocs, loc)) (st, assocLookup(st.stArrLens, loc))
+                else (st, None),
+            _ -> (st, None),
+        },
+        "std.vec.vecIsEmpty" -> match argVals {
+            Cons(Some(loc), _) ->
+                if (listContainsStr(st.stVecLocs, loc)) match assocLookup(st.stArrLens, loc) {
+                    Some(lenS) -> (st, Some("(= " + lenS + " #x0000000000000000)")),
+                    None -> (st, None),
+                } else (st, None),
+            _ -> (st, None),
+        },
+        "std.vec.vecPush" -> {
+            let stChk = checkArgInv(st, 1, "Vec write");
+            match argVals {
+                Cons(Some(loc), Cons(valOpt, _)) ->
+                    if (listContainsStr(stChk.stVecLocs, loc)) match assocLookup(stChk.stArrLens, loc) {
+                        Some(oldLen) ->
+                            if (inQuantifier(ctx)) (havocLocs(ctx, stChk, Nil, [loc], "vpush"), Some("#x00000000"))
+                            else {
+                                let newLen = freshSym(ctx, "vec_len");
+                                let (decls1, nextMem) = match (assocLookup(stChk.stArrMems, loc), valOpt) {
+                                    (Some(ArrMemKnown(memS)), Some(vS)) ->
+                                        (Cons(SmtDeclConst(newLen, SmtBv(64)), stChk.stDecls), ArrMemKnown("(store " + memS + " " + oldLen + " " + vS + ")")),
+                                    (Some(ArrMemNonScalar), _) ->
+                                        (Cons(SmtDeclConst(newLen, SmtBv(64)), stChk.stDecls), ArrMemNonScalar),
+                                    _ -> {
+                                        let (d0, mv) = freshArrMemForLoc(stChk, loc, "vpush_mem");
+                                        (Cons(SmtDeclConst(newLen, SmtBv(64)), d0), mv)
+                                    },
+                                };
+                                // Normal return from `vecPush` guarantees `oldLen < maxCap = (1<<62)-1`,
+                                // so `newLen = oldLen + 1` cannot overflow signed or unsigned 64-bit BV.
+                                let path1 = Cons(
+                                    "(= " + newLen + " (bvadd " + oldLen + " #x0000000000000001))",
+                                    Cons(
+                                        "(and (bvsge " + newLen + " #x0000000000000001) (bvsle " + newLen + " " + vecMaxCapBv() + "))",
+                                        Cons("(bvslt " + oldLen + " " + vecMaxCapBv() + ")", stChk.stPath)
+                                    )
+                                );
+                                let stOut = stWithContainerHeap(
+                                    stChk, decls1,
+                                    assocSet(stChk.stArrLens, loc, newLen),
+                                    assocSet(stChk.stArrMems, loc, nextMem),
+                                    stChk.stMapDoms, path1
+                                );
+                                (stOut, Some("#x00000000"))
+                            },
+                        None -> (havocLocs(ctx, stChk, Nil, [loc], "vpush"), Some("#x00000000")),
+                    } else (havocLocs(ctx, stChk, Nil, assocKeysUnique(stChk.stArrMems), "vpush"), Some("#x00000000")),
+                _ -> (havocLocs(ctx, stChk, Nil, assocKeysUnique(stChk.stArrMems), "vpush"), Some("#x00000000")),
+            }
+        },
+        "std.vec.vecPop" -> match argVals {
+            Cons(Some(loc), _) ->
+                if (listContainsStr(st.stVecLocs, loc)) match assocLookup(st.stArrLens, loc) {
+                    Some(oldLen) ->
+                        if (inQuantifier(ctx)) (havocLocs(ctx, st, Nil, [loc], "vpop"), None)
+                        else {
+                            let isEmpty = "(= " + oldLen + " #x0000000000000000)";
+                            let notEmpty = "(not " + isEmpty + ")";
+                            let lastIdx = "(bvsub " + oldLen + " #x0000000000000001)";
+                            let newLen = freshSym(ctx, "vec_len");
+                            let decls1 = Cons(SmtDeclConst(newLen, SmtBv(64)), st.stDecls);
+                            let path1 = Cons(
+                                "(= " + newLen + " (ite " + isEmpty + " #x0000000000000000 " + lastIdx + "))",
+                                Cons("(and (bvsge " + newLen + " #x0000000000000000) (bvsle " + newLen + " " + vecMaxCapBv() + "))", st.stPath)
+                            );
+                            let stLen = stWithContainerHeap(
+                                st, decls1,
+                                assocSet(st.stArrLens, loc, newLen),
+                                st.stArrMems, st.stMapDoms, path1
+                            );
+                            let elemOpt = match assocLookup(st.stArrMems, loc) {
+                                Some(ArrMemKnown(memS)) -> Some("(select " + memS + " " + lastIdx + ")"),
+                                _ -> None,
+                            };
+                            mkOptionResult(ctx, stLen, retTy, vecElemTy(), notEmpty, elemOpt)
+                        },
+                    None -> (havocLocs(ctx, st, Nil, [loc], "vpop"), None),
+                } else (havocLocs(ctx, st, Nil, assocKeysUnique(st.stArrMems), "vpop"), None),
+            _ -> (havocLocs(ctx, st, Nil, assocKeysUnique(st.stArrMems), "vpop"), None),
+        },
+        "std.vec.vecGet" -> match argVals {
+            Cons(Some(loc), Cons(Some(idxS), _)) ->
+                if (listContainsStr(st.stVecLocs, loc)) match assocLookup(st.stArrLens, loc) {
+                    Some(lenS) -> {
+                        let inBounds = "(and (bvsge " + idxS + " #x0000000000000000) (bvslt " + idxS + " " + lenS + "))";
+                        let elemOpt = match assocLookup(st.stArrMems, loc) {
+                            Some(ArrMemKnown(memS)) -> Some("(select " + memS + " " + idxS + ")"),
+                            _ -> None,
+                        };
+                        mkOptionResult(ctx, st, retTy, vecElemTy(), inBounds, elemOpt)
+                    },
+                    None -> (st, None),
+                } else (st, None),
+            _ -> (st, None),
+        },
+        "std.vec.vecGetOr" -> match argVals {
+            Cons(Some(loc), Cons(Some(idxS), Cons(fbOpt, _))) ->
+                if (listContainsStr(st.stVecLocs, loc)) match assocLookup(st.stArrLens, loc) {
+                    Some(lenS) -> {
+                        let inBounds = "(and (bvsge " + idxS + " #x0000000000000000) (bvslt " + idxS + " " + lenS + "))";
+                        match (assocLookup(st.stArrMems, loc), fbOpt) {
+                            (Some(ArrMemKnown(memS)), Some(fbS)) ->
+                                if (isPureSmtIteType(ctx, retTy) || isStringType(retTy)) {
+                                    (st, Some("(ite " + inBounds + " (select " + memS + " " + idxS + ") " + fbS + ")"))
+                                } else (st, None),
+                            _ -> (st, None),
+                        }
+                    },
+                    None -> (st, None),
+                } else (st, None),
+            _ -> (st, None),
+        },
+        "std.vec.vecAt" -> {
+            let label = firstArgLabel("vec");
+            match argVals {
+                Cons(Some(loc), Cons(Some(idxS), _)) ->
+                    if (listContainsStr(st.stVecLocs, loc)) {
+                        checkVecBounds(ctx, st, sp, label, loc, idxS, emitObs);
+                        match assocLookup(st.stArrMems, loc) {
+                            Some(ArrMemKnown(memS)) -> (st, Some("(select " + memS + " " + idxS + ")")),
+                            _ -> readVecElemFallback(st, retTy, "true"),
+                        }
+                    } else {
+                        if (emitObs && ctx.vcCheckImplicit) {
+                            recordUnknownReason(ctx, "bounds", sp, "Vec index bounds on `" + label + "` could not be verified", "unmodeled_bounds", "Vec location is unknown")
+                        };
+                        (st, None)
+                    },
+                _ -> {
+                    if (emitObs && ctx.vcCheckImplicit) {
+                        recordUnknownReason(ctx, "bounds", sp, "Vec index bounds on `" + label + "` could not be verified", "unmodeled_bounds", "Vec or index expression is not modeled in SMT")
+                    };
+                    (st, None)
+                },
+            }
+        },
+        "std.vec.vecSet" -> {
+            let stChk = checkArgInv(st, 2, "Vec write");
+            let label = firstArgLabel("vec");
+            match argVals {
+                Cons(Some(loc), Cons(Some(idxS), Cons(valOpt, _))) ->
+                    if (listContainsStr(stChk.stVecLocs, loc)) {
+                        checkVecBounds(ctx, stChk, sp, label, loc, idxS, emitObs);
+                        match (assocLookup(stChk.stArrMems, loc), valOpt) {
+                            (Some(ArrMemNonScalar), _) -> (stChk, Some("#x00000000")),
+                            (Some(ArrMemKnown(memS)), Some(vS)) -> (
+                                stWithArrMems(stChk, assocSet(stChk.stArrMems, loc, ArrMemKnown("(store " + memS + " " + idxS + " " + vS + ")"))),
+                                Some("#x00000000")
+                            ),
+                            _ -> {
+                                let (d1, mv) = freshArrMemForLoc(stChk, loc, "vset_mem");
+                                (stWithContainerHeap(stChk, d1, stChk.stArrLens, assocSet(stChk.stArrMems, loc, mv), stChk.stMapDoms, stChk.stPath), Some("#x00000000"))
+                            },
+                        }
+                    } else {
+                        if (emitObs && ctx.vcCheckImplicit) {
+                            recordUnknownReason(ctx, "bounds", sp, "Vec index bounds on `" + label + "` could not be verified", "unmodeled_bounds", "Vec location is unknown")
+                        };
+                        (havocLocs(ctx, stChk, Nil, assocKeysUnique(stChk.stArrMems), "vset"), Some("#x00000000"))
+                    },
+                _ -> {
+                    if (emitObs && ctx.vcCheckImplicit) {
+                        recordUnknownReason(ctx, "bounds", sp, "Vec index bounds on `" + label + "` could not be verified", "unmodeled_bounds", "Vec or index expression is not modeled in SMT")
+                    };
+                    (havocLocs(ctx, stChk, Nil, assocKeysUnique(stChk.stArrMems), "vset"), Some("#x00000000"))
+                },
+            }
+        },
+        "std.vec.vecClear" -> match argVals {
+            Cons(Some(loc), _) ->
+                if (listContainsStr(st.stVecLocs, loc)) {
+                    let (d1, mv) = freshArrMemForLoc(st, loc, "vclear_mem");
+                    let stOut = stWithContainerHeap(
+                        st, d1,
+                        assocSet(st.stArrLens, loc, "#x0000000000000000"),
+                        assocSet(st.stArrMems, loc, mv),
+                        st.stMapDoms, st.stPath
+                    );
+                    (stOut, Some("#x00000000"))
+                } else (havocLocs(ctx, st, Nil, assocKeysUnique(st.stArrMems), "vclear"), Some("#x00000000")),
+            _ -> (havocLocs(ctx, st, Nil, assocKeysUnique(st.stArrMems), "vclear"), Some("#x00000000")),
+        },
+        "std.map.mapNew" -> {
+            let (st1, loc) = allocSymMap(ctx, st, "map", retTy);
+            (st1, Some(loc))
+        },
+        "std.map.mapWithCapacity" -> {
+            let (st1, loc) = allocSymMap(ctx, st, "map", retTy);
+            (st1, Some(loc))
+        },
+        "std.map.mapLen" -> match argVals {
+            Cons(Some(loc), _) -> match assocLookup(st.stMapDoms, loc) {
+                Some(_) -> (st, assocLookup(st.stArrLens, loc)),
+                None -> (st, None),
+            },
+            _ -> (st, None),
+        },
+        "std.map.mapIsEmpty" -> match argVals {
+            Cons(Some(loc), _) -> match (assocLookup(st.stMapDoms, loc), assocLookup(st.stArrLens, loc)) {
+                (Some(_), Some(sizeS)) -> (st, Some("(= " + sizeS + " #x0000000000000000)")),
+                _ -> (st, None),
+            },
+            _ -> (st, None),
+        },
+        "std.map.mapContains" -> match argVals {
+            Cons(Some(loc), Cons(Some(kRaw), _)) ->
+                match (assocLookup(st.stMapKeySorts, loc), assocLookup(st.stMapDoms, loc), assocLookup(st.stArrLens, loc)) {
+                    (Some(kSrt), Some(ArrMemKnown(domS)), Some(sizeS)) -> {
+                        let kS = encodeMapKeyExpr(kSrt, kRaw);
+                        let hasK = "(select " + domS + " " + kS + ")";
+                        let domSizeAx = "(=> " + hasK + " (bvsge " + sizeS + " #x0000000000000001))";
+                        (stWithPath(st, domSizeAx), Some(hasK))
+                    },
+                    _ -> (st, None),
+                },
+            _ -> (st, None),
+        },
+        "std.map.mapGet" -> match argVals {
+            Cons(Some(loc), Cons(Some(kRaw), _)) ->
+                match (assocLookup(st.stMapKeySorts, loc), assocLookup(st.stMapDoms, loc), assocLookup(st.stArrLens, loc)) {
+                    (Some(kSrt), Some(ArrMemKnown(domS)), Some(sizeS)) -> {
+                        let kS = encodeMapKeyExpr(kSrt, kRaw);
+                        let hasK = "(select " + domS + " " + kS + ")";
+                        let domSizeAx = "(=> " + hasK + " (bvsge " + sizeS + " #x0000000000000001))";
+                        let st1 = stWithPath(st, domSizeAx);
+                        let elemOpt = match assocLookup(st1.stArrMems, loc) {
+                            Some(ArrMemKnown(valS)) -> Some("(select " + valS + " " + kS + ")"),
+                            _ -> None,
+                        };
+                        mkOptionResult(ctx, st1, retTy, mapValTy(), hasK, elemOpt)
+                    },
+                    _ -> (st, None),
+                },
+            _ -> (st, None),
+        },
+        "std.map.mapInsert" -> {
+            let stChk0 = checkArgInv(st, 1, "Map key write");
+            let stChk = checkArgInv(stChk0, 2, "Map value write");
+            match argVals {
+                Cons(Some(loc), Cons(Some(kRaw), Cons(vOpt, _))) ->
+                    match (assocLookup(stChk.stMapKeySorts, loc), assocLookup(stChk.stMapDoms, loc), assocLookup(stChk.stArrLens, loc)) {
+                        (Some(kSrt), Some(ArrMemKnown(domS)), Some(oldSize)) ->
+                            if (inQuantifier(ctx)) (havocLocs(ctx, stChk, Nil, [loc], "minsert"), Some("#x00000000"))
+                            else {
+                                let kS = encodeMapKeyExpr(kSrt, kRaw);
+                                let hasK = "(select " + domS + " " + kS + ")";
+                                let newSize = freshSym(ctx, "map_size");
+                                let (decls1, nextVals) = match (assocLookup(stChk.stArrMems, loc), vOpt) {
+                                    (Some(ArrMemKnown(valS)), Some(vS)) ->
+                                        (Cons(SmtDeclConst(newSize, SmtBv(64)), stChk.stDecls), ArrMemKnown("(store " + valS + " " + kS + " " + vS + ")")),
+                                    (Some(ArrMemNonScalar), _) ->
+                                        (Cons(SmtDeclConst(newSize, SmtBv(64)), stChk.stDecls), ArrMemNonScalar),
+                                    _ -> {
+                                        let (d0, mv) = freshMapValsForLoc(stChk, loc, kSrt, "minsert_vals");
+                                        (Cons(SmtDeclConst(newSize, SmtBv(64)), d0), mv)
+                                    },
+                                };
+                                let nextDom = ArrMemKnown("(store " + domS + " " + kS + " true)");
+                                let path1 = Cons(
+                                    "(= " + newSize + " (ite " + hasK + " " + oldSize + " (bvadd " + oldSize + " #x0000000000000001)))",
+                                    Cons(
+                                        "(and (bvsge " + newSize + " #x0000000000000001) (bvsle " + newSize + " " + mapMaxEntriesBv() + "))",
+                                        Cons(
+                                            "(=> (not " + hasK + ") (bvslt " + oldSize + " " + mapMaxEntriesBv() + "))",
+                                            Cons("(=> " + hasK + " (bvsge " + oldSize + " #x0000000000000001))", stChk.stPath)
+                                        )
+                                    )
+                                );
+                                let stOut = stWithContainerHeap(
+                                    stChk, decls1,
+                                    assocSet(stChk.stArrLens, loc, newSize),
+                                    assocSet(stChk.stArrMems, loc, nextVals),
+                                    assocSet(stChk.stMapDoms, loc, nextDom),
+                                    path1
+                                );
+                                (stOut, Some("#x00000000"))
+                            },
+                        _ -> {
+                            let hLocs = match assocLookup(stChk.stMapDoms, loc) {
+                                Some(_) -> [loc],
+                                None -> assocKeysUnique(stChk.stArrMems),
+                            };
+                            (havocLocs(ctx, stChk, Nil, hLocs, "minsert"), Some("#x00000000"))
+                        },
+                    },
+                Cons(Some(loc), _) -> {
+                    let hLocs = match assocLookup(stChk.stMapDoms, loc) {
+                        Some(_) -> [loc],
+                        None -> assocKeysUnique(stChk.stArrMems),
+                    };
+                    (havocLocs(ctx, stChk, Nil, hLocs, "minsert"), Some("#x00000000"))
+                },
+                _ -> (havocLocs(ctx, stChk, Nil, assocKeysUnique(stChk.stArrMems), "minsert"), Some("#x00000000")),
+            }
+        },
+        "std.map.mapRemove" -> match argVals {
+            Cons(Some(loc), Cons(Some(kRaw), _)) ->
+                match (assocLookup(st.stMapKeySorts, loc), assocLookup(st.stMapDoms, loc), assocLookup(st.stArrLens, loc)) {
+                    (Some(kSrt), Some(ArrMemKnown(domS)), Some(oldSize)) ->
+                        if (inQuantifier(ctx)) (havocLocs(ctx, st, Nil, [loc], "mremove"), None)
+                        else {
+                            let kS = encodeMapKeyExpr(kSrt, kRaw);
+                            let hasK = "(select " + domS + " " + kS + ")";
+                            let wasSym = freshSym(ctx, "map_rem");
+                            let newSize = freshSym(ctx, "map_size");
+                            let decls1 = Cons(SmtDeclConst(wasSym, SmtBool), Cons(SmtDeclConst(newSize, SmtBv(64)), st.stDecls));
+                            let nextDom = ArrMemKnown("(store " + domS + " " + kS + " false)");
+                            let path1 = Cons(
+                                "(= " + wasSym + " " + hasK + ")",
+                                Cons(
+                                    "(= " + newSize + " (ite " + wasSym + " (bvsub " + oldSize + " #x0000000000000001) " + oldSize + "))",
+                                    Cons(
+                                        "(and (bvsge " + newSize + " #x0000000000000000) (bvsle " + newSize + " " + mapMaxEntriesBv() + "))",
+                                        Cons("(=> " + hasK + " (bvsge " + oldSize + " #x0000000000000001))", st.stPath)
+                                    )
+                                )
+                            );
+                            let stOut = stWithContainerHeap(
+                                st, decls1,
+                                assocSet(st.stArrLens, loc, newSize),
+                                st.stArrMems,
+                                assocSet(st.stMapDoms, loc, nextDom),
+                                path1
+                            );
+                            (stOut, Some(wasSym))
+                        },
+                    _ -> {
+                        let hLocs = match assocLookup(st.stMapDoms, loc) {
+                            Some(_) -> [loc],
+                            None -> assocKeysUnique(st.stArrMems),
+                        };
+                        (havocLocs(ctx, st, Nil, hLocs, "mremove"), None)
+                    },
+                },
+            Cons(Some(loc), _) -> {
+                let hLocs = match assocLookup(st.stMapDoms, loc) {
+                    Some(_) -> [loc],
+                    None -> assocKeysUnique(st.stArrMems),
+                };
+                (havocLocs(ctx, st, Nil, hLocs, "mremove"), None)
+            },
+            _ -> (havocLocs(ctx, st, Nil, assocKeysUnique(st.stArrMems), "mremove"), None),
+        },
+        "std.map.mapClear" -> match argVals {
+            Cons(Some(loc), _) -> match assocLookup(st.stMapDoms, loc) {
+                Some(_) -> match assocLookup(st.stMapKeySorts, loc) {
+                    Some(kSrt) -> {
+                        let emptyDom = ArrMemKnown(renderSmtTerm(SmtAsConst(kSrt, SmtBool, SmtRaw("false"))));
+                        let (d1, mv) = freshMapValsForLoc(st, loc, kSrt, "mclear_vals");
+                        let stOut = stWithContainerHeap(
+                            st, d1,
+                            assocSet(st.stArrLens, loc, "#x0000000000000000"),
+                            assocSet(st.stArrMems, loc, mv),
+                            assocSet(st.stMapDoms, loc, emptyDom),
+                            st.stPath
+                        );
+                        (stOut, Some("#x00000000"))
+                    },
+                    None -> {
+                        let stOut = stWithContainerHeap(
+                            st, st.stDecls,
+                            assocSet(st.stArrLens, loc, "#x0000000000000000"),
+                            assocSet(st.stArrMems, loc, ArrMemNonScalar),
+                            assocSet(st.stMapDoms, loc, ArrMemNonScalar),
+                            st.stPath
+                        );
+                        (stOut, Some("#x00000000"))
+                    },
+                },
+                None -> (havocLocs(ctx, st, Nil, assocKeysUnique(st.stArrMems), "mclear"), Some("#x00000000")),
+            },
+            _ -> (havocLocs(ctx, st, Nil, assocKeysUnique(st.stArrMems), "mclear"), Some("#x00000000")),
+        },
+        _ -> (havocLocs(ctx, st, assocKeysUnique(st.stCells), assocKeysUnique(st.stArrMems), "vmunk"), None),
+    }
+}
+
+def verifyFnModifies(ctx: VerifyCtx, fnName: String): Option (Span, List String) =
+    match mapGet(ctx.vcFnModifies, fnName) {
+        Some(m) -> Some(m),
+        None -> match mapGet(ctx.vcOrigFnNames, fnName) {
+            Some(orig) -> mapGet(ctx.vcFnModifies, orig),
+            None -> None,
+        },
+    }
+
+def checkFrameTargetLoc(
+    ctx: VerifyCtx,
+    fnName: String,
+    sp: Span,
+    actionDesc: String,
+    targetArg: TaggedTerm,
+    varOrigins: List (String, SmtSymKind),
+    paramLocOwners: Map String String,
+    allowedLocs: Map String Bool,
+    reported: Map String Bool
+): Void = {
+    let reportOnce = (key: String, msg: String, hint: String) ->
+        if (!mapContains(reported, key)) {
+            mapInsert(reported, key, true);
+            recordFailed(ctx, "frame_violation", sp, msg, Some(hint))
+        };
+    match targetArg.tnode {
+        TmVar(vn) -> match assocLookup(varOrigins, vn) {
+            Some(SymModeled(loc)) ->
+                if (strStartsWith(loc, "__fresh_")) ()
+                else if (mapContains(allowedLocs, loc)) ()
+                else match mapGet(paramLocOwners, loc) {
+                    Some(pOwner) ->
+                        reportOnce(
+                            "param:" + pOwner,
+                            "function `" + fnName + "` mutates `" + pOwner + "` (" + actionDesc + ") which is not listed in `modifies`",
+                            "add `" + pOwner + "` to the `modifies` clause or remove the mutation"
+                        ),
+                    None ->
+                        reportOnce(
+                            "unk:" + vn,
+                            "function `" + fnName + "` may mutate an undeclared or global location (" + actionDesc + ") outside `modifies`",
+                            "list all modified parameters in `modifies` or avoid mutating global/aliased references"
+                        ),
+                },
+            _ ->
+                reportOnce(
+                    "unk:" + vn,
+                    "function `" + fnName + "` may mutate an undeclared or global location (" + actionDesc + ") outside `modifies`",
+                    "list all modified parameters in `modifies` or avoid mutating global/aliased references"
+                ),
+        },
+        _ ->
+            reportOnce(
+                "expr:" + actionDesc,
+                "function `" + fnName + "` may mutate an undeclared or global location (" + actionDesc + ") outside `modifies`",
+                "list all modified parameters in `modifies` or bind mutable targets directly to parameters"
+            ),
+    }
+}
+
+def checkFrameViolationsRec(
+    ctx: VerifyCtx,
+    fnName: String,
+    t: TaggedTerm,
+    varOrigins: List (String, SmtSymKind),
+    paramLocOwners: Map String String,
+    allowedLocs: Map String Bool,
+    reported: Map String Bool
+): Void = {
+    let reportOnce = (key: String, sp: Span, msg: String, hint: String) ->
+        if (!mapContains(reported, key)) {
+            mapInsert(reported, key, true);
+            recordFailed(ctx, "frame_violation", sp, msg, Some(hint))
+        };
+    let rec = (sub: TaggedTerm) ->
+        checkFrameViolationsRec(ctx, fnName, sub, varOrigins, paramLocOwners, allowedLocs, reported);
+    match t.tnode {
+        TmGlobalVar(_) -> (),
+        TmApplyCls(c, args) -> {
+            rec(c);
+            forEach(args, rec);
+            forEach(args, (a: TaggedTerm) -> {
+                if (typeContainsMutableRec(ctx, schemeBody(a.tscm), Nil)) {
+                    checkFrameTargetLoc(ctx, fnName, t.tspan, "closure call", a, varOrigins, paramLocOwners, allowedLocs, reported)
+                }
+            });
+            reportOnce(
+                "cls", t.tspan,
+                "function `" + fnName + "` invokes an unknown closure while declaring a restricted `modifies` frame",
+                "avoid invoking unannotated closures inside functions with `modifies`"
+            )
+        },
+        TmApplyDir(vd, args) -> {
+            let nm = vd.vname;
+            let shadowed = isShadowedByDecl(ctx.vcSpecs, ctx.vcExterns, nm);
+            let vecMapOpt = canonStdlibVecMapOp(ctx.vcSpecs, ctx.vcFnModOwner, ctx.vcOrigFnNames, nm);
+            let isVecMapRead = match vecMapOpt { Some(orig) -> isModeledVecMapReadOp(orig) || isModeledVecMapAllocOp(orig), None -> false };
+            let isVecMapMut = match vecMapOpt { Some(orig) -> isModeledVecMapMutOp(orig), None -> false };
+            let isPureRead =
+                !shadowed && (nm == "cellGet" || nm == "$gs$cellGet" || nm == "cellNew" || nm == "$gs$cellNew"
+                    || nm == "arrayLen" || nm == "immArrayLen" || nm == "arrayGet" || nm == "immArrayGet"
+                    || nm == "arrayNew" || nm == "arrayNewZeroed"
+                    || nm == "assert" || nm == "assume" || nm == "$gs$assert" || nm == "$gs$assume"
+                    || isContractMarkerIntrinsic(nm));
+            forEach(args, rec);
+            if (mapContains(ctx.vcExterns, nm)) {
+                forEach(args, (a: TaggedTerm) -> {
+                    if (typeContainsMutableRec(ctx, schemeBody(a.tscm), Nil)) {
+                        checkFrameTargetLoc(ctx, fnName, t.tspan, "extern call `" + prettySymbolName(nm) + "`", a, varOrigins, paramLocOwners, allowedLocs, reported)
+                    }
+                })
+            } else if (!shadowed && (nm == "cellSet" || nm == "$gs$cellSet")) {
+                match args {
+                    Cons(a0, _) -> checkFrameTargetLoc(ctx, fnName, t.tspan, "cell write", a0, varOrigins, paramLocOwners, allowedLocs, reported),
+                    Nil -> (),
+                }
+            } else if (!shadowed && nm == "arraySet") {
+                match args {
+                    Cons(a0, _) -> checkFrameTargetLoc(ctx, fnName, t.tspan, "array write", a0, varOrigins, paramLocOwners, allowedLocs, reported),
+                    Nil -> (),
+                }
+            } else if (isVecMapMut) {
+                match args {
+                    Cons(a0, _) -> checkFrameTargetLoc(ctx, fnName, t.tspan, "call `" + prettySymbolName(nm) + "`", a0, varOrigins, paramLocOwners, allowedLocs, reported),
+                    Nil -> (),
+                }
+            } else if (isVecMapRead || isPureRead || isKnownLocalOnlyIntrinsic(ctx.vcSpecs, ctx.vcExterns, nm)) {
+                ()
+            } else {
+                match mapGet(ctx.vcSpecs, nm) {
+                    Some(callee) -> match verifyFnModifies(ctx, nm) {
+                        Some((_, calleeModNames)) -> {
+                            forEachZip(callee.fsParams, args, (pvd: VarDecl, a: TaggedTerm) -> {
+                                if (listContainsStr(calleeModNames, pvd.vname)) {
+                                    checkFrameTargetLoc(
+                                        ctx, fnName, t.tspan,
+                                        "call to `" + prettySymbolName(nm) + "`", a,
+                                        varOrigins, paramLocOwners, allowedLocs, reported
+                                    )
+                                }
+                            });
+                            if (mapContains(ctx.vcFacts.ambient, nm)) {
+                                reportOnce(
+                                    "amb:" + nm, t.tspan,
+                                    "function `" + fnName + "` calls `" + prettySymbolName(nm) + "` which has ambient heap effects outside `modifies`",
+                                    "restrict `" + prettySymbolName(nm) + "` or remove the ambient call"
+                                )
+                            }
+                        },
+                        None ->
+                            if (!mapContains(ctx.vcFacts.impure, nm) && !mapContains(ctx.vcFacts.ambient, nm)) ()
+                            else {
+                                forEach(args, (a: TaggedTerm) -> {
+                                    if (typeContainsMutableRec(ctx, schemeBody(a.tscm), Nil)) {
+                                        checkFrameTargetLoc(
+                                            ctx, fnName, t.tspan,
+                                            "call to `" + prettySymbolName(nm) + "`", a,
+                                            varOrigins, paramLocOwners, allowedLocs, reported
+                                        )
+                                    }
+                                });
+                                if (mapContains(ctx.vcFacts.ambient, nm)) {
+                                    reportOnce(
+                                        "amb:" + nm, t.tspan,
+                                        "function `" + fnName + "` calls `" + prettySymbolName(nm) + "` which has ambient heap effects outside `modifies`",
+                                        "add a `modifies` clause to `" + prettySymbolName(nm) + "` or remove the call"
+                                    )
+                                }
+                            },
+                    },
+                    None -> {
+                        forEach(args, (a: TaggedTerm) -> {
+                            if (typeContainsMutableRec(ctx, schemeBody(a.tscm), Nil)) {
+                                checkFrameTargetLoc(
+                                    ctx, fnName, t.tspan,
+                                    "call to `" + prettySymbolName(nm) + "`", a,
+                                    varOrigins, paramLocOwners, allowedLocs, reported
+                                )
+                            }
+                        })
+                    },
+                }
+            }
+        },
+        TmLet(vd, v, b) -> {
+            rec(v);
+            let isFreshAlloc = match v.tnode {
+                TmApplyDir(avd, _) ->
+                    avd.vname == "cellNew" || avd.vname == "$gs$cellNew" || avd.vname == "arrayNew" || avd.vname == "arrayNewZeroed"
+                    || match canonStdlibVecMapOp(ctx.vcSpecs, ctx.vcFnModOwner, ctx.vcOrigFnNames, avd.vname) {
+                        Some(orig) -> isModeledVecMapAllocOp(orig),
+                        None -> false,
+                    },
+                _ -> false,
+            };
+            let originOfTerm = (tm: TaggedTerm) -> match tm.tnode {
+                TmVar(src) -> match assocLookup(varOrigins, src) {
+                    Some(k) -> k,
+                    None -> SymUnmodeled,
+                },
+                TmApplyDir(pvd, Cons(srcArg, _)) -> {
+                    let pnm = pvd.vname;
+                    let pShad = isShadowedByDecl(ctx.vcSpecs, ctx.vcExterns, pnm);
+                    let isProj =
+                        (!pShad && (pnm == "cellGet" || pnm == "$gs$cellGet" || pnm == "arrayGet" || pnm == "immArrayGet"))
+                        || match canonStdlibVecMapOp(ctx.vcSpecs, ctx.vcFnModOwner, ctx.vcOrigFnNames, pnm) {
+                            Some("std.vec.vecAt") -> true,
+                            Some("std.vec.vecGet") -> true,
+                            Some("std.vec.vecGetOr") -> true,
+                            Some("std.vec.vecPop") -> true,
+                            Some("std.map.mapGet") -> true,
+                            _ -> false,
+                        };
+                    if (isProj) match srcArg.tnode {
+                        TmVar(src) -> match assocLookup(varOrigins, src) {
+                            Some(SymModeled(orig)) if (!strStartsWith(orig, "__fresh_")) -> SymModeled(orig),
+                            _ -> SymUnmodeled,
+                        },
+                        _ -> SymUnmodeled,
+                    } else SymUnmodeled
+                },
+                _ -> SymUnmodeled,
+            };
+            let nextOrigin = if (isFreshAlloc) SymModeled("__fresh_" + vd.vname) else originOfTerm(v);
+            checkFrameViolationsRec(ctx, fnName, b, assocSet(varOrigins, vd.vname, nextOrigin), paramLocOwners, allowedLocs, reported)
+        },
+        TmMatch(s, arms) -> {
+            rec(s);
+            forEach(arms, (a: CoreArm) -> {
+                let armVars = bindPatEffectVars(a.caPat, varOrigins);
+                forEach(a.caGuard, g -> checkFrameViolationsRec(ctx, fnName, g, armVars, paramLocOwners, allowedLocs, reported));
+                checkFrameViolationsRec(ctx, fnName, a.caBody, armVars, paramLocOwners, allowedLocs, reported)
+            })
+        },
+        _ -> eachChild(t, rec),
+    }
+}
+
+def checkFnFrameCondition(ctx: VerifyCtx, spec: FnSpec, entrySt: SymState): Void =
+    match verifyFnModifies(ctx, spec.fsName) {
+        None -> (),
+        Some((_, allowedParams)) -> {
+            let paramLocOwners: Map String String = mapNew();
+            let allowedLocs: Map String Bool = mapNew();
+            forEach(listAppend(spec.fsParams, spec.fsFvs), (pvd: VarDecl) -> {
+                let pty = schemeBody(pvd.vscm);
+                let isAllowed = listContainsStr(allowedParams, pvd.vname);
+                if (typeContainsMutableRec(ctx, pty, Nil)) {
+                    match assocLookup(entrySt.stVars, pvd.vname) {
+                        Some(SymModeled(psym)) -> {
+                            let embCells: Cell (List String) = cell Nil;
+                            let embArrs: Cell (List String) = cell Nil;
+                            let embImm: Cell (List String) = cell Nil;
+                            let subUnk = cell false;
+                            collectMutAndImmLocsFromSym(ctx, entrySt, psym, pty, embCells, embArrs, embImm, subUnk, Nil);
+                            mapInsert(paramLocOwners, psym, pvd.vname);
+                            if (isAllowed) mapInsert(allowedLocs, psym, true);
+                            forEach(listAppend(@embCells, @embArrs), loc -> {
+                                mapInsert(paramLocOwners, loc, pvd.vname);
+                                if (isAllowed) mapInsert(allowedLocs, loc, true)
+                            })
+                        },
+                        _ -> (),
+                    }
+                }
+            });
+            let reported: Map String Bool = mapNew();
+            checkFrameViolationsRec(
+                ctx, spec.fsName, spec.fsBody, entrySt.stVars,
+                paramLocOwners, allowedLocs, reported
+            )
+        },
+    }
+
 def evalUserOrUnknownCallDir(
     ctx: VerifyCtx,
     st: SymState,
@@ -2207,6 +3143,15 @@ def evalUserOrUnknownCallDir(
                 match builtinMathDirectOpt {
                     Some(resOpt) -> (st1, resOpt),
                     None -> {
+                let vecMapDirectOpt = match canonStdlibVecMapOp(ctx.vcSpecs, ctx.vcFnModOwner, ctx.vcOrigFnNames, nm) {
+                    Some(orig) if (isModeledVecMapOp(orig)
+                        && !(strStartsWith(orig, "std.vec.") && ctx.vcCurFnMod == "std.vec")
+                        && !(strStartsWith(orig, "std.map.") && ctx.vcCurFnMod == "std.map")) -> Some(orig),
+                    _ -> None,
+                };
+                match vecMapDirectOpt {
+                    Some(orig) -> evalVecMapOp(ctx, st1, sp, retTy, orig, args, argVals, emitObs),
+                    None -> {
                 let calleeVars: Cell (List (String, SmtSymKind)) = cell Nil;
                 let seenMutLocs: Cell (List String) = cell Nil;
                 let seenImmLocs: Cell (List String) = cell Nil;
@@ -2230,7 +3175,7 @@ def evalUserOrUnknownCallDir(
                 };
                 forEachZip(callee.fsParams, argVals, (pvd: VarDecl, avOpt: Option String) -> {
                     let pty = schemeBody(pvd.vscm);
-                    let isMutParam = isCellType(pty) || isMutArrayType(pty);
+                    let isMutParam = isCellType(pty) || isMutArrayType(pty) || isVecType(pty) || isMapType(pty);
                     let isImmArrParam = isArrayType(pty) && !isMutArrayType(pty);
                     let hasNestedMut = !isMutParam && !isImmArrParam && typeContainsMutableRec(ctx, pty, Nil);
                     let hasNestedImmOrMut = !isMutParam && !isImmArrParam && typeContainsMutOrImmRec(ctx, pty, Nil);
@@ -2242,6 +3187,7 @@ def evalUserOrUnknownCallDir(
                             if (isMutParam) {
                                 let knownLoc =
                                     if (isCellType(pty)) match assocLookup(st1.stCells, asmt) { Some(_) -> true, None -> false }
+                                    else if (isMapType(pty)) match assocLookup(st1.stMapDoms, asmt) { Some(_) -> true, None -> false }
                                     else match assocLookup(st1.stArrMems, asmt) { Some(_) -> true, None -> false };
                                 if (!knownLoc) {
                                     unknownMutContainer <- true;
@@ -2249,7 +3195,7 @@ def evalUserOrUnknownCallDir(
                                 } else {
                                     if (listContainsStr(@seenMutLocs, asmt) || listContainsStr(@seenImmLocs, asmt)) knownMutAlias <- true
                                     else seenMutLocs <- Cons(asmt, @seenMutLocs);
-                                    let eTy = elemTypeOf(pty);
+                                    let eTy = if (isMapType(pty)) mapValTypeOf(pty) else elemTypeOf(pty);
                                     if (isCellType(pty)) {
                                         passedCellLocs <- addUnique(@passedCellLocs, asmt);
                                         if (typeContainsMutOrImmRec(ctx, eTy, Nil)) {
@@ -2260,7 +3206,8 @@ def evalUserOrUnknownCallDir(
                                         }
                                     } else {
                                         passedMutArrLocs <- addUnique(@passedMutArrLocs, asmt);
-                                        if (typeContainsMutOrImmRec(ctx, eTy, Nil)) {
+                                        if (typeContainsMutOrImmRec(ctx, eTy, Nil)
+                                            || (isMapType(pty) && typeContainsMutOrImmRec(ctx, mapKeyTypeOf(pty), Nil))) {
                                             unknownMutContainer <- true;
                                             paramHasUnknownSlot <- true
                                         }
@@ -2378,11 +3325,47 @@ def evalUserOrUnknownCallDir(
                     }
                 };
 
-                // Conservatively havoc any passed Cell or MutArray parameters (including wrapped in Tuple/ADT),
-                // and full-havoc whenever callee has transitive ambient heap effects (Z1: globals / gcHandleGet / FVs / closures)
-                let fullHavoc = @unknownMutContainer || mapContains(ctx.vcFacts.ambient, nm);
-                let havocCellList = if (fullHavoc) assocKeysUnique(stAfterArgInv.stCells) else @passedCellLocs;
-                let havocArrList = if (fullHavoc) assocKeysUnique(stAfterArgInv.stArrMems) else @passedMutArrLocs;
+                // Conservatively havoc any passed Cell, MutArray, Vec, or Map parameters (including wrapped in Tuple/ADT),
+                // EXCEPT when the callee declares an explicit `modifies` frame (and has no ambient heap effects):
+                // then havoc ONLY the declared modified parameter locations (and any potentially aliasing locations
+                // if a modified argument is unmodeled/ambiguous).
+                let isAmbientCallee = mapContains(ctx.vcFacts.ambient, nm);
+                let (havocCellList, havocArrList) = match (isAmbientCallee, verifyFnModifies(ctx, nm)) {
+                    (false, Some((_, calleeModNames))) -> {
+                        let modCellLocs: Cell (List String) = cell Nil;
+                        let modArrLocs: Cell (List String) = cell Nil;
+                        let modArgUnknown = cell false;
+                        forEachZip(callee.fsParams, argVals, (pvd: VarDecl, avOpt: Option String) -> {
+                            if (listContainsStr(calleeModNames, pvd.vname)) {
+                                let pty = schemeBody(pvd.vscm);
+                                let isMutParam = isCellType(pty) || isMutArrayType(pty) || isVecType(pty) || isMapType(pty);
+                                if (isMutParam || typeContainsMutableRec(ctx, pty, Nil)) {
+                                    match avOpt {
+                                        Some(asmt) -> {
+                                            let ec: Cell (List String) = cell Nil;
+                                            let ea: Cell (List String) = cell Nil;
+                                            let ei: Cell (List String) = cell Nil;
+                                            let su = cell false;
+                                            collectMutAndImmLocsFromSym(ctx, stAfterArgInv, asmt, pty, ec, ea, ei, su, Nil);
+                                            if (@su) modArgUnknown <- true;
+                                            forEach(@ec, l -> modCellLocs <- addUnique(@modCellLocs, l));
+                                            forEach(@ea, l -> modArrLocs <- addUnique(@modArrLocs, l))
+                                        },
+                                        None -> modArgUnknown <- true,
+                                    }
+                                }
+                            }
+                        });
+                        if (@modArgUnknown) (assocKeysUnique(stAfterArgInv.stCells), assocKeysUnique(stAfterArgInv.stArrMems))
+                        else (@modCellLocs, @modArrLocs)
+                    },
+                    _ -> {
+                        let fullHavoc = @unknownMutContainer || isAmbientCallee;
+                        let hCells = if (fullHavoc) assocKeysUnique(stAfterArgInv.stCells) else @passedCellLocs;
+                        let hArrs = if (fullHavoc) assocKeysUnique(stAfterArgInv.stArrMems) else @passedMutArrLocs;
+                        (hCells, hArrs)
+                    },
+                };
                 let stAfterMut = havocLocs(ctx, stAfterArgInv, havocCellList, havocArrList, "call");
 
                 // Pure helper reflection eligibility: side-effect-free, assertion/loop-free, no mutable aliasing,
@@ -2607,6 +3590,8 @@ def evalUserOrUnknownCallDir(
                             (assumeCalleeEnsures(ctx, calleeSt, stAfterMut, stAfterMut, @calleeVars, ensList, SymUnmodeled), None)
                         },
                     }
+                }
+                },
                 }
                 },
                 }
@@ -2893,6 +3878,9 @@ def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
     let locSorts = cell Nil;
     let arrLens = cell Nil;
     let arrMems = cell Nil;
+    let vecLocs = cell Nil;
+    let mapDoms = cell Nil;
+    let mapKeySorts = cell Nil;
     let path = cell Nil;
     let uvars = cell Nil;
     let entryOpaqueAssumesRev: Cell (List (String, Type)) = cell Nil;
@@ -2919,6 +3907,61 @@ def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
             arrMems <- assocSet(@arrMems, loc, memSym);
             if (!isInternalVarName(pvd.vname)) {
                 uvars <- assocSet(@uvars, "len(" + pvd.vname + ")", lenSym)
+            }
+        } else if (isVecType(pty)) {
+            let loc = freshLoc(ctx, pvd.vname);
+            let lenSym = freshSym(ctx, pvd.vname + "_len");
+            let eSort = elemSortForContainer(ctx, pty);
+            decls <- Cons(SmtDeclConst(lenSym, SmtBv(64)), @decls);
+            let memSym = match eSort {
+                LocNonScalar -> ArrMemNonScalar,
+                LocScalar(srt) -> {
+                    let ms = freshSym(ctx, pvd.vname + "_mem");
+                    decls <- Cons(SmtDeclConst(ms, smtSortArr32(srt)), @decls);
+                    ArrMemKnown(ms)
+                },
+            };
+            path <- Cons("(and (bvsge " + lenSym + " #x0000000000000000) (bvsle " + lenSym + " " + vecMaxCapBv() + "))", @path);
+            vars <- assocSet(@vars, pvd.vname, SymModeled(loc));
+            locSorts <- assocSet(@locSorts, loc, eSort);
+            arrLens <- assocSet(@arrLens, loc, lenSym);
+            arrMems <- assocSet(@arrMems, loc, memSym);
+            vecLocs <- Cons(loc, @vecLocs);
+            if (!isInternalVarName(pvd.vname)) {
+                uvars <- assocSet(@uvars, "len(" + pvd.vname + ")", lenSym)
+            }
+        } else if (isMapType(pty)) {
+            let loc = freshLoc(ctx, pvd.vname);
+            let sizeSym = freshSym(ctx, pvd.vname + "_size");
+            let kTy = mapKeyTypeOf(pty);
+            let kSortOpt = isModeledMapKeySort(kTy);
+            let vSort = elemSortForContainer(ctx, pty);
+            decls <- Cons(SmtDeclConst(sizeSym, SmtBv(64)), @decls);
+            let (domSym, memSym) = match kSortOpt {
+                Some(kSrt) -> {
+                    let ds = freshSym(ctx, pvd.vname + "_dom");
+                    decls <- Cons(SmtDeclConst(ds, SmtArray(kSrt, SmtBool)), @decls);
+                    mapKeySorts <- assocSet(@mapKeySorts, loc, kSrt);
+                    let mv = match vSort {
+                        LocNonScalar -> ArrMemNonScalar,
+                        LocScalar(vSrt) -> {
+                            let vs = freshSym(ctx, pvd.vname + "_vals");
+                            decls <- Cons(SmtDeclConst(vs, SmtArray(kSrt, vSrt)), @decls);
+                            ArrMemKnown(vs)
+                        },
+                    };
+                    (ArrMemKnown(ds), mv)
+                },
+                None -> (ArrMemNonScalar, ArrMemNonScalar),
+            };
+            path <- Cons("(and (bvsge " + sizeSym + " #x0000000000000000) (bvsle " + sizeSym + " " + mapMaxEntriesBv() + "))", @path);
+            vars <- assocSet(@vars, pvd.vname, SymModeled(loc));
+            locSorts <- assocSet(@locSorts, loc, vSort);
+            arrLens <- assocSet(@arrLens, loc, sizeSym);
+            arrMems <- assocSet(@arrMems, loc, memSym);
+            mapDoms <- assocSet(@mapDoms, loc, domSym);
+            if (!isInternalVarName(pvd.vname)) {
+                uvars <- assocSet(@uvars, "len(" + pvd.vname + ")", sizeSym)
             }
         } else if (isCellType(pty)) {
             let loc = freshLoc(ctx, pvd.vname);
@@ -2989,6 +4032,9 @@ def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
         stLocSorts: @locSorts,
         stArrLens: @arrLens,
         stArrMems: @arrMems,
+        stVecLocs: @vecLocs,
+        stMapDoms: @mapDoms,
+        stMapKeySorts: @mapKeySorts,
         stDataTags: Nil,
         stDataCtorTags: Nil,
         stDataFields: Nil,
@@ -3040,6 +4086,9 @@ def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
     // Pre-state snapshot for `old(...)` in `ensures`
     let entrySnapshot = @curSt;
     let fnCtx = ctxForFn(ctx, spec.fsName, decExprOpt, decValOpt);
+
+    // Check declared `modifies` frame condition (callee side)
+    checkFnFrameCondition(fnCtx, spec, entrySnapshot);
 
     // Symbolically verify function body
     let (stAfter0, retValOpt) = evalTerm(fnCtx, entrySnapshot, spec.fsBody, true);
@@ -3303,6 +4352,11 @@ pub def verifyCoreProgramWithScopes(
                         Some(VObj([
                             ("kind", VStr("establish_type_invariant")),
                             ("hint", VStr("ensure constructed or mutated values satisfy the type's `invariant` (add a `requires` precondition, validate before constructing, or fix the body)")),
+                        ]))
+                    } else if (ob.obKind == "frame_violation" || ob.obReason == "frame_violation") {
+                        Some(VObj([
+                            ("kind", VStr("add_modifies_clause_or_remove_mutation")),
+                            ("hint", VStr("add the mutated parameter to the function's `modifies` clause, or remove the mutation to preserve the declared frame")),
                         ]))
                     } else if (ob.obStatus == ObFailed) {
                         Some(VObj([
@@ -3660,7 +4714,7 @@ pub def computeVerifiedSafeFns(
                 let nestedMutCnt = cell 0;
                 forEach(params, (pvd: VarDecl) -> {
                     let pty = schemeBody(pvd.vscm);
-                    let isMut = isCellType(pty) || isMutArrayType(pty);
+                    let isMut = isCellType(pty) || isMutArrayType(pty) || isVecType(pty) || isMapType(pty);
                     let isImm = isArrayType(pty) && !isMutArrayType(pty);
                     let hasNested = !isMut && typeContainsMutableRec(aliasCtx, pty, Nil);
                     let hasNestedImm = !isMut && !isImm && !hasNested && typeContainsMutOrImmRec(aliasCtx, pty, Nil);
