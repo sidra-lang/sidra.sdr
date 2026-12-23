@@ -34048,7 +34048,7 @@ def test(): String = {
             k if ({ if (k == 2) continue; k == 4 }) -> { break; true },
             k -> k < 7,
         }
-    }) invariant (@i >= @n) decreases (7 - @n) {
+    }) invariant (@i >= @n) decreases (7 - @i) {
         n <- @n + 1;
         log <- @log + "B" + intToStr(@i);
         if (@i == 3) continue
