@@ -29,7 +29,7 @@ use ast.{
     Span,
     Type, TyVoid, TyCon, TyArr, TyTuple, TyComp,
     tyEffEmpty, isEffEmptyType,
-    ScmMono, schemeBody, sortUniqueStrings, typesEqual, forEachZip, patBoundNames,
+    ScmMono, schemeBody, sortUniqueStrings, typesEqual, forEachZip, patBoundNames, listContainsStr, anyChild,
     LitStr, BinOp, OpAdd, OpEq, OpNe, OpAnd, OpOr,
     VarDecl, Pattern, PatVar, PatWild, PatCtor
 }
@@ -298,6 +298,60 @@ def lowerWhileUnified(ep: EffPassCtx, sp: Span, cRes: EffResult, bRes: EffResult
             }, false);
             loopCall
         })),
+    }
+
+def termHasFreeJumpEff(tm: TaggedTerm, bound: List String): Bool = match tm.tnode {
+    TmJump(lbl, args) -> !listContainsStr(bound, lbl) || any(args, a -> termHasFreeJumpEff(a, bound)),
+    TmMakeCls(_, _, cont) -> termHasFreeJumpEff(cont, bound),
+    TmJoin(js, entry) ->
+        termHasFreeJumpEff(entry, Cons(js.jsName, bound))
+        || termHasFreeJumpEff(js.jsBody, if (js.jsIsRec) Cons(js.jsName, bound) else bound),
+    _ -> anyChild(tm, c -> termHasFreeJumpEff(c, bound)),
+}
+
+def wrapDeferAbortLeaves(tm: TaggedTerm, wrap: TaggedTerm -> TaggedTerm): TaggedTerm = match tm.tnode {
+    TmJump(_, _) -> tm,
+    TmLet(vd, v, b) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmLet(vd, v, wrapDeferAbortLeaves(b, wrap)) },
+    TmMakeCls(vd, cls, cont) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMakeCls(vd, cls, wrapDeferAbortLeaves(cont, wrap)) },
+    TmBlock(stmts) -> match listRev(stmts) {
+        Nil -> wrap(tm),
+        Cons(last, revRest) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBlock(listRev(Cons(wrapDeferAbortLeaves(last, wrap), revRest))) },
+    },
+    TmIf(c, t, e) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmIf(c, wrapDeferAbortLeaves(t, wrap), wrapDeferAbortLeaves(e, wrap)) },
+    TmMatch(s, arms) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMatch(s, listMap(arms, (a: CoreArm) ->
+        CoreArm { caPat: a.caPat, caGuard: a.caGuard, caBody: wrapDeferAbortLeaves(a.caBody, wrap) })) },
+    TmJoin(js, entry) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmJoin(JoinSpec {
+        jsName: js.jsName,
+        jsParams: js.jsParams,
+        jsBody: wrapDeferAbortLeaves(js.jsBody, wrap),
+        jsIsRec: js.jsIsRec,
+        jsContract: js.jsContract,
+    }, wrapDeferAbortLeaves(entry, wrap)) },
+    _ -> wrap(tm),
+}
+
+def lowerDeferWithJumpsUnified(ep: EffPassCtx, sp: Span, bRes: EffResult, cRes: EffResult, erasedTy: Type, inScopeLocals: List String): EffResult =
+    match (bRes, cRes) {
+        // Pure body with jumps: `lower.sdr` already wired `cleanup` onto `$def_norm` and `$def_j`.
+        (ErDirect(nBody, false), ErDirect(_, false)) -> ErDirect(nBody, false),
+        (ErDirect(nBody, false), ErDirect(_, true)) -> ErDirect(nBody, false),
+        // Effectful L2 body with jumps: wrap only non-jump `$EffRes` exits (dynamic `$EffAbort`s).
+        (ErDirect(nBody, true), ErDirect(nClean, cleanW)) -> {
+            let resTy = mkEffResTy(erasedTy);
+            let runCleanOnExit = (leaf: TaggedTerm) -> {
+                let rn = "$eff$dr$" + intToStr(epNextId(ep));
+                let afterTm =
+                    if (!cleanW) mkTm(sp, resTy, TmBlock([nClean, mkVarTm(sp, resTy, rn)]))
+                    else {
+                        let pidNm = "$eff$dpid$" + intToStr(epNextId(ep));
+                        mkEffMatchRes(sp, resTy, nClean, PatWild, mkVarTm(sp, resTy, rn),
+                            pidNm, mkEffAbortTm(ep, sp, mkVarTm(sp, TyCon("Int"), pidNm), erasedTy))
+                    };
+                mkLet(sp, rn, resTy, leaf, afterTm)
+            };
+            ErDirect(wrapDeferAbortLeaves(nBody, runCleanOnExit), true)
+        },
+        _ -> lowerDeferUnified(ep, sp, bRes, cRes, erasedTy, inScopeLocals),
     }
 
 def lowerDeferUnified(ep: EffPassCtx, sp: Span, bRes: EffResult, cRes: EffResult, erasedTy: Type, inScopeLocals: List String): EffResult =
@@ -950,9 +1004,14 @@ def transformTerm(
         TmApplyDir(vd, args) ->
             if (vd.vname == "$eff$defer") {
                 match args {
-                    Cons(tCleanup, Cons(tBody, Nil)) ->
-                        lowerDeferUnified(ep, sp, transformTerm(ep, env, tBody, Some(rawTy), inScopeLocals),
-                            transformTerm(ep, env, tCleanup, None, inScopeLocals), erasedTy, inScopeLocals),
+                    Cons(tCleanup, Cons(tBody, Nil)) -> {
+                        let bodyRes = transformTerm(ep, env, tBody, Some(rawTy), inScopeLocals);
+                        let cleanRes = transformTerm(ep, env, tCleanup, None, inScopeLocals);
+                        if (termHasFreeJumpEff(tBody, Nil))
+                            lowerDeferWithJumpsUnified(ep, sp, bodyRes, cleanRes, erasedTy, inScopeLocals)
+                        else
+                            lowerDeferUnified(ep, sp, bodyRes, cleanRes, erasedTy, inScopeLocals)
+                    },
                     _ -> ErDirect(mkUnitTm(sp), false),
                 }
             } else if (vd.vname == "$eff$prompt_id") {

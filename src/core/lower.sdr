@@ -24,7 +24,7 @@ use ast.{
     ExAbs, ExBin, ExUn, ExLet, ExLetElse, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExDefer, ExBoundary, ExExit, ExMatch, ExHandle, ExField, ExTry,
     ExContract, ExLoopContract, EnsuresClause,
     Span, emptySpan,
-    Plate, eachChild
+    Plate, eachChild, anyChild
 }
 use infer.{
     VariantInfo, EffectOpInfo,
@@ -34,13 +34,14 @@ use infer.unify.modulePrefixOf
 use builtins.{isCFnPtrTypedIntrinsic}
 use diag.{formatSpanDiag, formatSpanDiagHint}
 use core.ir.{
-    ClosureSpec, TaggedTerm, CoreArm,
+    ClosureSpec, TaggedTerm, CoreArm, JoinContract, JoinSpec,
     Term, TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock,
     TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmUn,
     TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch, TmMakeData, TmGetTag,
     FunDef,
     ContractErase, ContractCheck, ContractKeep,
-    KCtx, typeHeadName, adtHeadAndArgs, extractTypeArgs, unrollEffRowCore, mkContractCheckTerm, isSimpleTerm, isUnitLitTerm
+    KCtx, typeHeadName, adtHeadAndArgs, extractTypeArgs, unrollEffRowCore, mkContractCheckTerm, isSimpleTerm, isUnitLitTerm,
+    eachJoinContract, mapJoinContract
 }
 use core.walk.{renamePatVars, substFreeVars}
 use core.dsl.{
@@ -675,22 +676,99 @@ def termIsVoidScm(scm: Scheme): Bool = match schemeBody(scm) {
     _ -> false,
 }
 
-def mkLoopNotCell(sp: Span, cellName: String): TaggedTerm =
-    tmNot(sp, tmCellGet(sp, TyCon("Bool"), cellName))
+// ============================================================================
+// Unified Join-Point Control Flow Lowering (`while`/`for`/`break`/`continue`/`defer`/`boundary`/`exit`)
+// ============================================================================
+// Emits zero synthetic control Cells (`Cell Bool` / `Cell (Option E)`) and zero
+// pseudo-builtins (`$gs$loop_break`, `$gs$loop_continue`, `$gs$defer`, `$gs$inv_brk`,
+// `$gs$dec_nonneg`, `$gs$dec_step`).
 
-def mkLoopCtrlOkTerm(sp: Span, brkCellOpt: Option String, contCellOpt: Option String): TaggedTerm =
-    match (brkCellOpt, contCellOpt) {
-        (Some(bn), Some(cn)) -> tmBoolBin(sp, OpAnd, mkLoopNotCell(sp, bn), mkLoopNotCell(sp, cn)),
-        (Some(bn), None) -> mkLoopNotCell(sp, bn),
-        (None, Some(cn)) -> mkLoopNotCell(sp, cn),
-        (None, None) -> tmBoolLit(sp, true),
+data CtrlTarget {
+    ctPlaceholder: String,
+    ctTarget: String,
+    ctParamTys: List Type,
+}
+
+def freshJp(ctx: KCtx, prefix: String): String =
+    ".jp_" + prefix + "_" + intToStr(kUnique(ctx))
+
+def tmJump(sp: Span, scm: Scheme, lbl: String, args: List TaggedTerm): TaggedTerm =
+    tt(sp, scm, TmJump(lbl, args))
+
+def tmJoin(
+    sp: Span,
+    scm: Scheme,
+    name: String,
+    params: List VarDecl,
+    jsBody: TaggedTerm,
+    isRec: Bool,
+    contract: Option JoinContract,
+    entryBody: TaggedTerm
+): TaggedTerm =
+    tt(sp, scm, TmJoin(JoinSpec {
+        jsName: name,
+        jsParams: params,
+        jsBody: jsBody,
+        jsIsRec: isRec,
+        jsContract: contract,
+    }, entryBody))
+
+def lookupCtrlTarget(targets: List CtrlTarget, nm: String): Option CtrlTarget = match targets {
+    Nil -> None,
+    Cons(t, rest) -> if (t.ctPlaceholder == nm) Some(t) else lookupCtrlTarget(rest, nm),
+}
+
+def prependVoidBefore(sp: Span, first: TaggedTerm, second: TaggedTerm): TaggedTerm =
+    if (isUnitLitTerm(first)) second
+    else if (isUnitLitTerm(second) && termIsVoidScm(first.tscm)) first
+    else match second.tnode {
+        TmBlock(xs) -> tmBlock(sp, second.tscm, Cons(first, xs)),
+        _ -> tmBlock(sp, second.tscm, [first, second]),
     }
 
+def termHasJumpIn(tm: TaggedTerm, names: List String): Bool = match tm.tnode {
+    TmJump(lbl, args) -> listContainsStr(names, lbl) || any(args, a -> termHasJumpIn(a, names)),
+    TmMakeCls(_, _, cont) -> termHasJumpIn(cont, names),
+    TmJoin(js, entry) -> {
+        let restNames = listFilter(names, n -> n != js.jsName);
+        let rhsNames = if (js.jsIsRec) restNames else names;
+        termHasJumpIn(entry, restNames)
+        || (match rhsNames { Nil -> false, _ -> termHasJumpIn(js.jsBody, rhsNames) })
+    },
+    _ -> anyChild(tm, c -> termHasJumpIn(c, names)),
+}
+
+def termHasAnyCtrlJump(tm: TaggedTerm): Bool = match tm.tnode {
+    TmJump(lbl, args) -> strStartsWith(lbl, "$ctrl$") || any(args, termHasAnyCtrlJump),
+    TmMakeCls(_, _, cont) -> termHasAnyCtrlJump(cont),
+    TmJoin(js, entry) -> termHasAnyCtrlJump(entry) || termHasAnyCtrlJump(js.jsBody),
+    _ -> anyChild(tm, termHasAnyCtrlJump),
+}
+
+def termHasFreeAnyJump(tm: TaggedTerm, bound: List String): Bool = match tm.tnode {
+    TmJump(lbl, args) -> !listContainsStr(bound, lbl) || any(args, a -> termHasFreeAnyJump(a, bound)),
+    TmMakeCls(_, _, cont) -> termHasFreeAnyJump(cont, bound),
+    TmJoin(js, entry) ->
+        termHasFreeAnyJump(entry, Cons(js.jsName, bound))
+        || termHasFreeAnyJump(js.jsBody, if (js.jsIsRec) Cons(js.jsName, bound) else bound),
+    _ -> anyChild(tm, c -> termHasFreeAnyJump(c, bound)),
+}
+
+def termHasCtrlDefer(tm: TaggedTerm): Bool = match tm.tnode {
+    TmApplyDir(vd, _) if (vd.vname == "$ctrl$defer") -> true,
+    TmMakeCls(_, _, cont) -> termHasCtrlDefer(cont),
+    TmJoin(js, entry) -> termHasCtrlDefer(entry) || termHasCtrlDefer(js.jsBody),
+    _ -> anyChild(tm, termHasCtrlDefer),
+}
+
 def termHasLoopCtrlAcc(tm: TaggedTerm, sawBrk: Cell Bool, sawCont: Cell Bool): Void = match tm.tnode {
-    TmWhile(_, _) -> (),
     TmMakeCls(_, _, cont) -> termHasLoopCtrlAcc(cont, sawBrk, sawCont),
-    TmApplyDir(vd, Nil) if (vd.vname == "$gs$loop_break") -> sawBrk <- true,
-    TmApplyDir(vd, Nil) if (vd.vname == "$gs$loop_continue") -> sawCont <- true,
+    TmJoin(js, entry) -> { termHasLoopCtrlAcc(entry, sawBrk, sawCont); termHasLoopCtrlAcc(js.jsBody, sawBrk, sawCont) },
+    TmJump(lbl, args) -> {
+        if (lbl == "$ctrl$break") sawBrk <- true
+        else if (lbl == "$ctrl$cont") sawCont <- true;
+        forEach(args, a -> termHasLoopCtrlAcc(a, sawBrk, sawCont))
+    },
     _ -> eachChild(tm, c -> termHasLoopCtrlAcc(c, sawBrk, sawCont)),
 }
 
@@ -701,472 +779,814 @@ def termHasLoopCtrl(tm: TaggedTerm): (Bool, Bool) = {
     (@b, @c)
 }
 
-def termContainsAnyLoopCtrl(tm: TaggedTerm): Bool = {
-    let (b, c) = termHasLoopCtrl(tm);
-    b || c
+def clamp2(n: Int): Int = if (n >= 2) 2 else n
+
+def combineJumpInfo(a: (Bool, Int, Bool), b: (Bool, Int, Bool)): (Bool, Int, Bool) = {
+    let (h1, e1, d1) = a;
+    let (h2, e2, d2) = b;
+    let exits = if (e1 == 0 || e2 == 0) 0 else clamp2(e1 + e2 - 1);
+    (h1 || h2, exits, d1 || d2)
 }
 
-def guardWithLoopCtrlOk(
-    sp: Span,
-    brkCellOpt: Option String,
-    contCellOpt: Option String,
-    thenTm: TaggedTerm,
-    fallbackTm: TaggedTerm
-): TaggedTerm =
-    if (isUnitLitTerm(thenTm) && isUnitLitTerm(fallbackTm)) fallbackTm
-    else match (brkCellOpt, contCellOpt) {
-        (None, None) -> thenTm,
-        _ -> tmIf(sp, fallbackTm.tscm, mkLoopCtrlOkTerm(sp, brkCellOpt, contCellOpt), thenTm, fallbackTm),
-    }
+def termJumpInfoList(es: List TaggedTerm, names: List String): (Bool, Int, Bool) = match es {
+    Nil -> (false, 1, false),
+    Cons(e, Nil) -> termJumpInfo(e, names),
+    Cons(e, rest) -> combineJumpInfo(termJumpInfo(e, names), termJumpInfoList(rest, names)),
+}
 
-def prependVoidBefore(sp: Span, first: TaggedTerm, second: TaggedTerm): TaggedTerm =
-    if (isUnitLitTerm(first)) second
-    else if (isUnitLitTerm(second) && termIsVoidScm(first.tscm)) first
-    else match second.tnode {
-        TmBlock(xs) -> tmBlock(sp, second.tscm, Cons(first, xs)),
-        _ -> tmBlock(sp, second.tscm, [first, second]),
-    }
+def termJumpInfoSeq(es: List TaggedTerm, names: List String): (Bool, Int, Bool) = {
+    let hasJ = cell false;
+    let anyZero = cell false;
+    let anyMulti = cell false;
+    let hasD = cell false;
+    forEach(es, (e: TaggedTerm) -> {
+        let (hj, ex, hd) = termJumpInfo(e, names);
+        if (hj) hasJ <- true;
+        if (ex == 0) anyZero <- true
+        else if (ex >= 2) anyMulti <- true;
+        if (hd) hasD <- true
+    });
+    (@hasJ, if (@anyZero) 0 else if (@anyMulti) 2 else 1, @hasD)
+}
 
-def rewriteLoopCtrlListCpsWithPre(
+/// Single-pass bottom-up summary `(hasJumpInNames, clampedNormalExits, hasReadyDefer)`.
+def termJumpInfo(tm: TaggedTerm, names: List String): (Bool, Int, Bool) = match tm.tnode {
+    TmJump(lbl, args) -> {
+        let (ah, ae, ad) = termJumpInfoSeq(args, names);
+        if (listContainsStr(names, lbl)) (true, 0, ad)
+        else (ah, ae, ad)
+    },
+    TmBlock(stmts) -> termJumpInfoList(stmts, names),
+    TmLet(_, rhs, body) -> {
+        let (rh, re, rd) = termJumpInfo(rhs, names);
+        let (bh, be, bd) = termJumpInfo(body, names);
+        let exits = if (re == 0 || be == 0) 0 else be;
+        (rh || bh, exits, rd || bd)
+    },
+    TmMakeCls(_, _, cont) -> termJumpInfo(cont, names),
+    TmIf(c, t, e) -> {
+        let (ch, ce, cd) = termJumpInfo(c, names);
+        let (th, te, td) = termJumpInfo(t, names);
+        let (eh, ee, ed) = termJumpInfo(e, names);
+        let exits = if (ce == 0) 0 else clamp2(te + ee);
+        (ch || th || eh, exits, cd || td || ed)
+    },
+    TmMatch(s, arms) -> {
+        let (sh, se, sd) = termJumpInfo(s, names);
+        let hasJ = cell sh;
+        let hasD = cell sd;
+        let armEx = cell 0;
+        forEach(arms, (a: CoreArm) -> {
+            forEach(a.caGuard, g -> {
+                let (gh, _, gd) = termJumpInfo(g, names);
+                if (gh) hasJ <- true;
+                if (gd) hasD <- true
+            });
+            let (bh, be, bd) = termJumpInfo(a.caBody, names);
+            if (bh) hasJ <- true;
+            if (bd) hasD <- true;
+            armEx <- clamp2(@armEx + be)
+        });
+        (@hasJ, if (se == 0) 0 else @armEx, @hasD)
+    },
+    TmBin(OpAnd, l, r) -> {
+        let (lh, le, ld) = termJumpInfo(l, names);
+        let (rh, re, rd) = termJumpInfo(r, names);
+        let exits = if (le == 0) 0 else clamp2(1 + re);
+        (lh || rh, exits, ld || rd)
+    },
+    TmBin(OpOr, l, r) -> {
+        let (lh, le, ld) = termJumpInfo(l, names);
+        let (rh, re, rd) = termJumpInfo(r, names);
+        let exits = if (le == 0) 0 else clamp2(1 + re);
+        (lh || rh, exits, ld || rd)
+    },
+    TmJoin(js, entry) -> {
+        let restNames = listFilter(names, n -> n != js.jsName);
+        let rhsNames = if (js.jsIsRec) restNames else names;
+        let (eh, ee, ed) = termJumpInfo(entry, restNames);
+        let (rh, re, rd) = termJumpInfo(js.jsBody, rhsNames);
+        (eh || rh, clamp2(ee + re), ed || rd)
+    },
+    TmApplyDir(vd, Cons(tc, Cons(tb, Nil))) if (vd.vname == "$ctrl$ready_defer") -> {
+        let (ch, _, _) = termJumpInfo(tc, names);
+        let (bh, be, _) = termJumpInfo(tb, names);
+        (ch || bh, be, true)
+    },
+    TmApplyDir(vd, Cons(tc, Cons(tb, Nil))) if (vd.vname == "$ctrl$defer") -> {
+        let (ch, _, cd) = termJumpInfo(tc, names);
+        let (bh, be, bd) = termJumpInfo(tb, names);
+        (ch || bh, be, cd || bd)
+    },
+    _ -> {
+        let hasJ = cell false;
+        let anyZero = cell false;
+        let anyMulti = cell false;
+        let hasD = cell false;
+        eachChild(tm, ch -> {
+            let (hj, ex, hd) = termJumpInfo(ch, names);
+            if (hj) hasJ <- true;
+            if (ex == 0) anyZero <- true
+            else if (ex >= 2) anyMulti <- true;
+            if (hd) hasD <- true
+        });
+        (@hasJ, if (@anyZero) 0 else if (@anyMulti) 2 else 1, @hasD)
+    },
+}
+
+def countNormalExitsIn(tm: TaggedTerm, names: List String): Int = {
+    let (_, ex, _) = termJumpInfo(tm, names);
+    ex
+}
+
+def isIrrefutableCorePat(p: Pattern): Bool = match p {
+    PatVar(_, _) -> true,
+    PatWild -> true,
+    _ -> false,
+}
+
+def lowerDeferRaw(ctx: KCtx, sp: Span, tCleanup: TaggedTerm, tBody: TaggedTerm): TaggedTerm = {
+    let bodyTy = schemeBody(tBody.tscm);
+    if (mapLen(ctx.kEffectReg) > 0) tmDirArr(sp, "$eff$defer", [TyVoid, bodyTy], bodyTy, [tCleanup, tBody])
+    else if (termIsVoidScm(tBody.tscm)) prependVoidBefore(sp, tBody, tCleanup)
+    else {
+        let resName = ".defer_res_" + intToStr(kUnique(ctx));
+        tmLetS(sp, vds(resName, tBody.tscm), tBody, prependVoidBefore(sp, tCleanup, tmVarS(tBody.tspan, tBody.tscm, resName)))
+    }
+}
+
+def wrapContJoin(
     ctx: KCtx,
     sp: Span,
+    valScm: Scheme,
+    outScm: Scheme,
+    k: TaggedTerm -> TaggedTerm,
+    buildWithJump: (TaggedTerm -> TaggedTerm) -> TaggedTerm
+): TaggedTerm =
+    if (termIsVoidScm(valScm)) {
+        let kn = freshJp(ctx, "k");
+        let used = cell false;
+        let entry = buildWithJump(v -> {
+            used <- true;
+            prependVoidBefore(sp, v, tmJump(sp, outScm, kn, Nil))
+        });
+        if (!@used) entry
+        else tmJoin(sp, outScm, kn, Nil, k(tmUnit(sp)), false, None, entry)
+    } else {
+        let kn = freshJp(ctx, "k");
+        let pn = ".jp_kp_" + intToStr(kUnique(ctx));
+        let pVd = vds(pn, valScm);
+        let used = cell false;
+        let entry = buildWithJump(v -> {
+            used <- true;
+            tmJump(sp, outScm, kn, [v])
+        });
+        if (!@used) entry
+        else tmJoin(sp, outScm, kn, [pVd], k(tmVarS(sp, valScm, pn)), false, None, entry)
+    }
+
+def wrapSeqJoin(
+    ctx: KCtx,
+    sp: Span,
+    outScm: Scheme,
+    tailTm: TaggedTerm,
+    buildWithJump: (TaggedTerm -> TaggedTerm) -> TaggedTerm
+): TaggedTerm = {
+    let kn = freshJp(ctx, "seq");
+    let used = cell false;
+    let entry = buildWithJump(v -> {
+        used <- true;
+        prependVoidBefore(sp, v, tmJump(sp, outScm, kn, Nil))
+    });
+    if (!@used) entry
+    else tmJoin(sp, outScm, kn, Nil, tailTm, false, None, entry)
+}
+
+def wrapDeferShadowJoins(
+    ctx: KCtx,
+    sp: Span,
+    outScm: Scheme,
+    cleanup: TaggedTerm,
+    usedTargets: List (CtrlTarget, String),
+    inner: TaggedTerm
+): TaggedTerm =
+    foldl(usedTargets, inner, (acc, pair) -> {
+        let (tgt, dj) = pair;
+        let paramDeclsRev: Cell (List VarDecl) = cell Nil;
+        let paramVarsRev: Cell (List TaggedTerm) = cell Nil;
+        forEach(tgt.ctParamTys, pty -> {
+            let pnm = ".jp_dp_" + intToStr(kUnique(ctx));
+            paramDeclsRev <- Cons(vd(pnm, pty), @paramDeclsRev);
+            paramVarsRev <- Cons(tmVar(sp, pty, pnm), @paramVarsRev)
+        });
+        let pDecls = listRev(@paramDeclsRev);
+        let pVars = listRev(@paramVarsRev);
+        let djBody = prependVoidBefore(sp, cleanup, tmJump(sp, outScm, tgt.ctTarget, pVars));
+        tmJoin(sp, outScm, dj, pDecls, djBody, false, None, acc)
+    })
+
+def collectFreeJumpNames(tm: TaggedTerm, bound: List String, acc: Cell (List String)): Void = match tm.tnode {
+    TmJump(lbl, args) -> {
+        if (!listContainsStr(bound, lbl)) acc <- addUniqueStr(@acc, lbl);
+        forEach(args, a -> collectFreeJumpNames(a, bound, acc))
+    },
+    TmMakeCls(_, _, cont) -> collectFreeJumpNames(cont, bound, acc),
+    TmJoin(js, entry) -> {
+        collectFreeJumpNames(entry, Cons(js.jsName, bound), acc);
+        collectFreeJumpNames(js.jsBody, if (js.jsIsRec) Cons(js.jsName, bound) else bound, acc)
+    },
+    _ -> eachChild(tm, c -> collectFreeJumpNames(c, bound, acc)),
+}
+
+def floatReadyDefer(
+    ctx: KCtx,
+    sp: Span,
+    tCleanup: TaggedTerm,
+    resolvedBody: TaggedTerm,
+    names: List String,
+    outScm: Scheme,
+    isIdK: Bool,
+    isJumpK: Bool,
+    k: TaggedTerm -> TaggedTerm
+): TaggedTerm = {
+    let freeCell: Cell (List String) = cell names;
+    collectFreeJumpNames(resolvedBody, Nil, freeCell);
+    let effNames = @freeCell;
+    let bodyHasFree = termHasFreeAnyJump(resolvedBody, Nil);
+    let bodyScm = resolvedBody.tscm;
+    let normExits = countNormalExitsIn(resolvedBody, effNames);
+    let needEffDefer = mapLen(ctx.kEffectReg) > 0 && bodyHasFree;
+    let buildWithNorm = (normK: TaggedTerm -> TaggedTerm) -> {
+        let floated = floatJumps(ctx, resolvedBody, effNames, outScm, false, true, normK);
+        if (needEffDefer)
+            tmDirArr(sp, "$eff$defer", [TyVoid, schemeBody(outScm)], schemeBody(outScm), [tCleanup, floated])
+        else floated
+    };
+    if (normExits == 0) {
+        buildWithNorm(_ -> tmUnit(sp))
+    } else if (termIsVoidScm(bodyScm)) {
+        let dn = freshJp(ctx, "dn");
+        let used = cell false;
+        let inner = buildWithNorm(v -> {
+            used <- true;
+            prependVoidBefore(sp, v, tmJump(sp, outScm, dn, Nil))
+        });
+        if (!@used) inner
+        else {
+            let dnBody = prependVoidBefore(sp, tCleanup, k(tmUnit(sp)));
+            tmJoin(sp, outScm, dn, Nil, dnBody, false, None, inner)
+        }
+    } else {
+        let dn = freshJp(ctx, "dn");
+        let pn = ".jp_dr_" + intToStr(kUnique(ctx));
+        let pVd = vds(pn, bodyScm);
+        let used = cell false;
+        let inner = buildWithNorm(v -> {
+            used <- true;
+            tmJump(sp, outScm, dn, [v])
+        });
+        if (!@used) inner
+        else {
+            let dnBody = prependVoidBefore(sp, tCleanup, k(tmVarS(sp, bodyScm, pn)));
+            tmJoin(sp, outScm, dn, [pVd], dnBody, false, None, inner)
+        }
+    }
+}
+
+def renameCtrlPass(
+    ctx: KCtx,
+    tm: TaggedTerm,
+    targets: List CtrlTarget,
+    extraUsed: Cell (List String)
+): TaggedTerm =
+    if (!termHasCtrlMatch(tm, targets)) tm
+    else {
+        let sp = tm.tspan;
+        match tm.tnode {
+            TmJump(lbl, args) -> {
+                let rwArgs = listMap(args, a -> renameCtrlPass(ctx, a, targets, extraUsed));
+                match lookupCtrlTarget(targets, lbl) {
+                    Some(tgt) -> {
+                        extraUsed <- addUniqueStr(@extraUsed, tgt.ctTarget);
+                        rewrapNode(tm, TmJump(tgt.ctTarget, rwArgs))
+                    },
+                    None -> rewrapNode(tm, TmJump(lbl, rwArgs)),
+                }
+            },
+            TmApplyDir(vd, Cons(tClean0, Cons(tBody0, Nil))) if (vd.vname == "$ctrl$defer") -> {
+                let tCleanup = renameCtrlPass(ctx, tClean0, targets, extraUsed);
+                let usedPairsRev: Cell (List (CtrlTarget, String)) = cell Nil;
+                let innerTargets = listMap(targets, (t: CtrlTarget) -> {
+                    if (termHasJumpIn(tBody0, [t.ctPlaceholder])) {
+                        let dj = freshJp(ctx, "def");
+                        usedPairsRev <- Cons((t, dj), @usedPairsRev);
+                        extraUsed <- addUniqueStr(@extraUsed, dj);
+                        CtrlTarget { ctPlaceholder: t.ctPlaceholder, ctTarget: dj, ctParamTys: t.ctParamTys }
+                    } else t
+                });
+                let usedPairs = listRev(@usedPairsRev);
+                let innerUsed: Cell (List String) = cell Nil;
+                let resolvedBody = renameCtrlPass(ctx, tBody0, innerTargets, innerUsed);
+                let hasRemCtrl = termHasAnyCtrlJump(resolvedBody) || termHasCtrlDefer(resolvedBody);
+                match usedPairs {
+                    Nil ->
+                        if (hasRemCtrl)
+                            tmDirArr(sp, "$ctrl$defer", [TyVoid, schemeBody(tBody0.tscm)], schemeBody(tBody0.tscm), [tCleanup, resolvedBody])
+                        else
+                            lowerDeferRaw(ctx, sp, tCleanup, resolvedBody),
+                    _ -> {
+                        let tag = if (hasRemCtrl) "$ctrl$defer" else "$ctrl$ready_defer";
+                        let dTm = tmDirArr(sp, tag, [TyVoid, schemeBody(tBody0.tscm)], schemeBody(tBody0.tscm), [tCleanup, resolvedBody]);
+                        wrapDeferShadowJoins(ctx, sp, dTm.tscm, tCleanup, usedPairs, dTm)
+                    },
+                }
+            },
+            TmApplyDir(vd, Cons(tClean0, Cons(tBody0, Nil))) if (vd.vname == "$ctrl$ready_defer") -> {
+                let tCleanup = renameCtrlPass(ctx, tClean0, targets, extraUsed);
+                let tBody = renameCtrlPass(ctx, tBody0, targets, extraUsed);
+                tmDirArr(sp, "$ctrl$ready_defer", [TyVoid, schemeBody(tBody.tscm)], schemeBody(tBody.tscm), [tCleanup, tBody])
+            },
+            _ -> {
+                let rec = (sub: TaggedTerm) -> renameCtrlPass(ctx, sub, targets, extraUsed);
+                match tm.tnode {
+                    TmJoin(js, entry) -> {
+                        let nEntry = rec(entry);
+                        let nJsBody = rec(js.jsBody);
+                        tmJoin(sp, tm.tscm, js.jsName, js.jsParams, nJsBody, js.jsIsRec, js.jsContract, nEntry)
+                    },
+                    TmMakeCls(vd, cls, cont) ->
+                        tt(sp, tm.tscm, TmMakeCls(vd, cls, rec(cont))),
+                    TmLet(vd, rhs, body) ->
+                        tt(sp, tm.tscm, TmLet(vd, rec(rhs), rec(body))),
+                    TmBlock(stmts) ->
+                        tmBlock(sp, tm.tscm, listMap(stmts, rec)),
+                    TmIf(c, t, e) ->
+                        tmIf(sp, tm.tscm, rec(c), rec(t), rec(e)),
+                    TmMatch(sc, arms) ->
+                        tmMatch(sp, tm.tscm, rec(sc), listMap(arms, (a: CoreArm) -> CoreArm {
+                            caPat: a.caPat,
+                            caGuard: mapOption(a.caGuard, rec),
+                            caBody: rec(a.caBody),
+                        })),
+                    TmBin(op, l, r) -> rewrapNode(tm, TmBin(op, rec(l), rec(r))),
+                    TmUn(op, e) -> rewrapNode(tm, TmUn(op, rec(e))),
+                    TmGetTag(e) -> rewrapNode(tm, TmGetTag(rec(e))),
+                    TmTuple(es) -> rewrapNode(tm, TmTuple(listMap(es, rec))),
+                    TmApplyDir(vd, args) -> rewrapNode(tm, TmApplyDir(vd, listMap(args, rec))),
+                    TmApplyCls(c, args) -> rewrapNode(tm, TmApplyCls(rec(c), listMap(args, rec))),
+                    TmMakeData(an, tag, fs, ftys, tas) -> rewrapNode(tm, TmMakeData(an, tag, listMap(fs, rec), ftys, tas)),
+                    _ -> tm,
+                }
+            },
+        }
+    }
+
+def floatJumpsList(
+    ctx: KCtx,
     es: List TaggedTerm,
-    brkCellOpt: Option String,
-    contCellOpt: Option String,
-    brkPreStmts: List TaggedTerm,
-    fallbackTm: TaggedTerm,
+    names: List String,
+    outScm: Scheme,
     kList: List TaggedTerm -> TaggedTerm
 ): TaggedTerm = match es {
     Nil -> kList(Nil),
     Cons(a, rest) -> {
-        let aCtrl = termContainsAnyLoopCtrl(a);
-        let restCtrl = any(rest, termContainsAnyLoopCtrl);
-        let contWithArg = (av: TaggedTerm) ->
-            if (!isSimpleTerm(av) && restCtrl) {
-                let nm = ".lc_arg_" + intToStr(kUnique(ctx));
+        let aHas = termHasJumpIn(a, names);
+        let restHas = any(rest, r -> termHasJumpIn(r, names));
+        let contArg = (av: TaggedTerm) ->
+            if (!isSimpleTerm(av) && restHas) {
+                let nm = ".jf_arg_" + intToStr(kUnique(ctx));
                 let vr = tmVarS(av.tspan, av.tscm, nm);
-                let tailTm = rewriteLoopCtrlListCpsWithPre(ctx, sp, rest, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, rvs -> kList(Cons(vr, rvs)));
-                tt(sp, tailTm.tscm, TmLet(vds(nm, av.tscm), av, tailTm))
+                let tailTm = floatJumpsList(ctx, rest, names, outScm, rvs -> kList(Cons(vr, rvs)));
+                tt(av.tspan, outScm, TmLet(vds(nm, av.tscm), av, tailTm))
             } else {
-                rewriteLoopCtrlListCpsWithPre(ctx, sp, rest, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, rvs -> kList(Cons(av, rvs)))
+                floatJumpsList(ctx, rest, names, outScm, rvs -> kList(Cons(av, rvs)))
             };
-        if (aCtrl) rewriteLoopCtrlCpsWithBreakPre(ctx, sp, a, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, contWithArg)
-        else contWithArg(a)
+        if (aHas) floatJumps(ctx, a, names, outScm, false, false, contArg)
+        else contArg(a)
     },
 }
 
-def rewriteLoopCtrlBlockCpsWithPre(
+def mkUnreachJoin(ctx: KCtx, sp: Span, outScm: Scheme): TaggedTerm = {
+    let un = freshJp(ctx, "unreach");
+    tmJoin(sp, outScm, un, Nil, tmJump(sp, outScm, un, Nil), true, None, tmJump(sp, outScm, un, Nil))
+}
+
+def floatJumpsGuardedMatch(
+    ctx: KCtx,
+    sp: Span,
+    scrutVar: TaggedTerm,
+    arms: List CoreArm,
+    names: List String,
+    outScm: Scheme,
+    isIdK: Bool,
+    isJumpK: Bool,
+    hasPriorArms: Bool,
+    k: TaggedTerm -> TaggedTerm
+): TaggedTerm = match arms {
+    Nil ->
+        if (termIsVoidScm(outScm)) k(tmUnit(sp))
+        else mkUnreachJoin(ctx, sp, outScm),
+    Cons(arm, restArms) -> {
+        let gHas = match arm.caGuard { Some(g) -> termHasJumpIn(g, names), None -> false };
+        let restHasGuardJump = any(restArms, (ra: CoreArm) -> match ra.caGuard { Some(rg) -> termHasJumpIn(rg, names), None -> false });
+        if (gHas) {
+            let g = match arm.caGuard { Some(gg) -> gg, None -> tmBoolLit(sp, true) };
+            let irref = isIrrefutableCorePat(arm.caPat);
+            let nextNm = freshJp(ctx, "mnxt");
+            let fallback = floatJumpsGuardedMatch(ctx, sp, scrutVar, restArms, names, outScm, isIdK, isJumpK, hasPriorArms, k);
+            let armBody = floatJumps(ctx, arm.caBody, names, outScm, isIdK, isJumpK, k);
+            let gFloat = floatJumps(ctx, g, names, outScm, false, false, gv ->
+                tmIf(sp, outScm, gv, armBody, tmJump(sp, outScm, nextNm, Nil))
+            );
+            let mArms =
+                if (irref) [CoreArm { caPat: arm.caPat, caGuard: None, caBody: gFloat }]
+                else [
+                    CoreArm { caPat: arm.caPat, caGuard: None, caBody: gFloat },
+                    CoreArm { caPat: PatWild, caGuard: None, caBody: tmJump(sp, outScm, nextNm, Nil) },
+                ];
+            tmJoin(sp, outScm, nextNm, Nil, fallback, false, None, tmMatch(sp, outScm, scrutVar, mArms))
+        } else if (restHasGuardJump) {
+            let irrefUnguarded = match arm.caGuard { None -> isIrrefutableCorePat(arm.caPat), Some(_) -> false };
+            if (irrefUnguarded) {
+                tmMatch(sp, outScm, scrutVar, [CoreArm {
+                    caPat: arm.caPat,
+                    caGuard: None,
+                    caBody: floatJumps(ctx, arm.caBody, names, outScm, isIdK, isJumpK, k),
+                }])
+            } else {
+                let nextNm = freshJp(ctx, "mnxt");
+                let nextHasPrior = hasPriorArms || match arm.caGuard { None -> true, Some(_) -> false };
+                let fallback = floatJumpsGuardedMatch(ctx, sp, scrutVar, restArms, names, outScm, isIdK, isJumpK, nextHasPrior, k);
+                let armBody = floatJumps(ctx, arm.caBody, names, outScm, isIdK, isJumpK, k);
+                tmJoin(sp, outScm, nextNm, Nil, fallback, false, None, tmMatch(sp, outScm, scrutVar, [
+                    CoreArm { caPat: arm.caPat, caGuard: arm.caGuard, caBody: armBody },
+                    CoreArm { caPat: PatWild, caGuard: None, caBody: tmJump(sp, outScm, nextNm, Nil) },
+                ]))
+            }
+        } else {
+            let narms = Cons(
+                CoreArm { caPat: arm.caPat, caGuard: arm.caGuard, caBody: floatJumps(ctx, arm.caBody, names, outScm, isIdK, isJumpK, k) },
+                listMap(restArms, (ra: CoreArm) -> CoreArm {
+                    caPat: ra.caPat,
+                    caGuard: ra.caGuard,
+                    caBody: floatJumps(ctx, ra.caBody, names, outScm, isIdK, isJumpK, k),
+                })
+            );
+            let hasIrrefUnguarded = any(narms, (na: CoreArm) -> match na.caGuard { None -> isIrrefutableCorePat(na.caPat), Some(_) -> false });
+            let finalArms =
+                if (hasPriorArms && !hasIrrefUnguarded) {
+                    let fallbackBody =
+                        if (termIsVoidScm(outScm)) k(tmUnit(sp))
+                        else mkUnreachJoin(ctx, sp, outScm);
+                    listAppend(narms, [CoreArm { caPat: PatWild, caGuard: None, caBody: fallbackBody }])
+                } else narms;
+            tmMatch(sp, outScm, scrutVar, finalArms)
+        }
+    },
+}
+
+def floatJumpsBlock(
     ctx: KCtx,
     sp: Span,
     stmts: List TaggedTerm,
-    brkCellOpt: Option String,
-    contCellOpt: Option String,
-    brkPreStmts: List TaggedTerm,
-    fallbackTm: TaggedTerm,
+    names: List String,
+    outScm: Scheme,
+    isIdK: Bool,
+    isJumpK: Bool,
     k: TaggedTerm -> TaggedTerm
 ): TaggedTerm = match stmts {
-    Nil -> k(TaggedTerm { tspan: sp, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) }),
-    Cons(s, Nil) -> rewriteLoopCtrlCpsWithBreakPre(ctx, sp, s, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, k),
-    Cons(s, rest) ->
-        if (!termContainsAnyLoopCtrl(s)) {
-            let tailTm = rewriteLoopCtrlBlockCpsWithPre(ctx, sp, rest, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, k);
-            prependVoidBefore(sp, s, tailTm)
+    Nil -> k(tmUnit(sp)),
+    Cons(s, Nil) -> floatJumps(ctx, s, names, outScm, isIdK, isJumpK, k),
+    Cons(s, rest) -> {
+        let (sHas, sExits, sDef) = termJumpInfo(s, names);
+        if (!sHas && !sDef) {
+            prependVoidBefore(sp, s, floatJumpsBlock(ctx, sp, rest, names, outScm, isIdK, isJumpK, k))
+        } else if (sExits == 0) {
+            floatJumps(ctx, s, names, outScm, false, false, _ -> tmUnit(sp))
+        } else if (sExits >= 2 || sDef) {
+            let tailFloated = floatJumpsBlock(ctx, sp, rest, names, outScm, isIdK, isJumpK, k);
+            wrapSeqJoin(ctx, sp, outScm, tailFloated, seqK ->
+                floatJumps(ctx, s, names, outScm, false, true, seqK)
+            )
         } else {
-            rewriteLoopCtrlCpsWithBreakPre(ctx, sp, s, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, sv -> {
-                let tailTm = rewriteLoopCtrlBlockCpsWithPre(ctx, sp, rest, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, k);
-                prependVoidBefore(sp, sv, tailTm)
-            })
-        },
-}
-
-def renameFreeVarsInTerm(renames: List (String, String), tm: TaggedTerm): TaggedTerm =
-    substFreeVars(tm, renames, Nil, true)
-
-def alphaRenameCoreArm(ctx: KCtx, a: CoreArm): CoreArm = {
-    let seenRev = cell Nil;
-    forEach(patBoundNames(a.caPat, Nil), vn ->
-        if (!strStartsWith(vn, ".")) seenRev <- addUniqueStr(@seenRev, vn)
-    );
-    let bvs = listRev(@seenRev);
-    match bvs {
-        Nil -> a,
-        _ -> {
-            let renames = listMap(bvs, vn -> (vn, ".lc_p_" + intToStr(kUnique(ctx))));
-            CoreArm {
-                caPat: renamePatVars(renames, a.caPat),
-                caGuard: mapOption(a.caGuard, g -> renameFreeVarsInTerm(renames, g)),
-                caBody: renameFreeVarsInTerm(renames, a.caBody),
-            }
-        },
-    }
-}
-
-def rewriteLoopCtrlCpsWithBreakPre(
-    ctx: KCtx,
-    sp: Span,
-    tm: TaggedTerm,
-    brkCellOpt: Option String,
-    contCellOpt: Option String,
-    brkPreStmts: List TaggedTerm,
-    fallbackTm: TaggedTerm,
-    k: TaggedTerm -> TaggedTerm
-): TaggedTerm =
-    if (!termContainsAnyLoopCtrl(tm)) k(tm)
-    else {
-    let rec = (sub: TaggedTerm, k2: TaggedTerm -> TaggedTerm) ->
-        rewriteLoopCtrlCpsWithBreakPre(ctx, sp, sub, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, k2);
-    let recFb = (sub: TaggedTerm, fb: TaggedTerm, k2: TaggedTerm -> TaggedTerm) ->
-        rewriteLoopCtrlCpsWithBreakPre(ctx, sp, sub, brkCellOpt, contCellOpt, brkPreStmts, fb, k2);
-    let recList = (es: List TaggedTerm, kList: List TaggedTerm -> TaggedTerm) ->
-        rewriteLoopCtrlListCpsWithPre(ctx, sp, es, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, kList);
-    let voidUnit = tmUnit(tm.tspan);
-    match tm.tnode {
-        TmWhile(_, _) -> k(tm),
-        TmJoin(_, _) -> k(tm),
-        TmJump(_, _) -> k(tm),
-        TmMakeCls(vd, cls, cont) -> {
-            let (nVd, nCls, nCont) =
-                if (!strStartsWith(vd.vname, ".")) {
-                    let fresh = ".lc_cls_" + intToStr(kUnique(ctx));
-                    let nFvs = listMap(cls.clsFvs, fv -> if (fv == vd.vname) fresh else fv);
-                    (vds(fresh, vd.vscm), ClosureSpec { clsEntry: cls.clsEntry, clsFvs: nFvs }, renameFreeVarsInTerm([(vd.vname, fresh)], cont))
-                } else (vd, cls, cont);
-            let nb = rec(nCont, k);
-            tt(tm.tspan, nb.tscm, TmMakeCls(nVd, nCls, nb))
-        },
-        TmLit(_) -> k(tm),
-        TmVar(_) -> k(tm),
-        TmGlobalVar(_) -> k(tm),
-        TmApplyDir(vd, Nil) if (vd.vname == "$gs$loop_break") -> match brkCellOpt {
-            Some(bn) -> {
-                let tailTm = prependVoidBefore(sp, tmCellSet(tm.tspan, TyCon("Bool"), bn, tmBoolLit(tm.tspan, true)), fallbackTm);
-                match brkPreStmts { Nil -> tailTm, _ -> tmBlock(sp, tailTm.tscm, listAppend(brkPreStmts, [tailTm])) }
-            },
-            None -> guardWithLoopCtrlOk(tm.tspan, brkCellOpt, contCellOpt, k(voidUnit), fallbackTm),
-        },
-        TmApplyDir(vd, Nil) if (vd.vname == "$gs$loop_continue") -> match contCellOpt {
-            Some(cn) -> prependVoidBefore(sp, tmCellSet(tm.tspan, TyCon("Bool"), cn, tmBoolLit(tm.tspan, true)), fallbackTm),
-            None -> guardWithLoopCtrlOk(tm.tspan, brkCellOpt, contCellOpt, k(voidUnit), fallbackTm),
-        },
-        TmApplyDir(vd, Cons(tCleanup, Cons(tBody, Nil))) if (vd.vname == "$gs$defer") -> {
-            let wrapResCleanup = (cleanup: TaggedTerm, v: TaggedTerm) -> {
-                let resName = ".defer_res_" + intToStr(kUnique(ctx));
-                let after = prependVoidBefore(tm.tspan, cleanup, k(tmVarS(v.tspan, v.tscm, resName)));
-                tt(tm.tspan, after.tscm, TmLet(vds(resName, v.tscm), v, after))
-            };
-            let wrapVoidAfter = (doneTm: TaggedTerm) -> {
-                let afterTm = guardWithLoopCtrlOk(tm.tspan, brkCellOpt, contCellOpt, k(voidUnit), fallbackTm);
-                if (isUnitLitTerm(afterTm) && termIsVoidScm(fallbackTm.tscm)) doneTm
-                else prependVoidBefore(sp, doneTm, afterTm)
-            };
-            if (mapLen(ctx.kEffectReg) > 0) {
-                if (termIsVoidScm(tm.tscm)) {
-                    let rewrittenBody = recFb(tBody, voidUnit, v -> v);
-                    wrapVoidAfter(tmDirArr(tm.tspan, "$eff$defer", [TyVoid, TyVoid], TyVoid, [tCleanup, rewrittenBody]))
-                } else {
-                    let ranName = ".defer_ran_" + intToStr(kUnique(ctx));
-                    let boolTy = TyCon("Bool");
-                    let runOnceCleanup = prependVoidBefore(tm.tspan, tmCellSet(tm.tspan, boolTy, ranName, tmBoolLit(tm.tspan, true)), tCleanup);
-                    let innerRewritten = recFb(tBody, prependVoidBefore(tm.tspan, runOnceCleanup, fallbackTm), v -> wrapResCleanup(runOnceCleanup, v));
-                    let abortCleanup = tmIfVoid(tm.tspan, mkLoopNotCell(tm.tspan, ranName), tCleanup, voidUnit);
-                    let resTy = schemeBody(innerRewritten.tscm);
-                    let wrapped = tmDirArr(tm.tspan, "$eff$defer", [TyVoid, resTy], resTy, [abortCleanup, innerRewritten]);
-                    tmLet(tm.tspan, ranName, TyComp(TyCon("Cell"), boolTy), tmCellNew(tm.tspan, boolTy, tmBoolLit(tm.tspan, false)), wrapped)
-                }
-            } else if (termIsVoidScm(tm.tscm)) {
-                wrapVoidAfter(prependVoidBefore(tm.tspan, recFb(tBody, voidUnit, v -> v), tCleanup))
-            } else {
-                recFb(tBody, prependVoidBefore(tm.tspan, tCleanup, fallbackTm), v -> wrapResCleanup(tCleanup, v))
-            }
-        },
-        TmBlock(stmts) ->
-            rewriteLoopCtrlBlockCpsWithPre(ctx, sp, stmts, brkCellOpt, contCellOpt, brkPreStmts, fallbackTm, k),
-        TmLet(vd, rhs, body) -> {
-            let (nVd, nBody) =
-                if (!strStartsWith(vd.vname, ".")) {
-                    let fresh = ".lc_v_" + intToStr(kUnique(ctx));
-                    (vds(fresh, vd.vscm), renameFreeVarsInTerm([(vd.vname, fresh)], body))
-                } else (vd, body);
-            if (!termContainsAnyLoopCtrl(rhs)) {
-                let nb = rec(nBody, k);
-                tt(tm.tspan, nb.tscm, TmLet(nVd, rhs, nb))
-            } else rec(rhs, rVal -> {
-                let nb = rec(nBody, k);
-                tt(tm.tspan, nb.tscm, TmLet(nVd, rVal, nb))
-            })
-        },
-        TmIf(c, t, e) -> rec(c, nc -> {
-            let brHasCtrl = termContainsAnyLoopCtrl(t) || termContainsAnyLoopCtrl(e);
-            if (termIsVoidScm(tm.tscm)) {
-                let ifTm = rewrapNode(tm, TmIf(nc, recFb(t, voidUnit, v -> v), recFb(e, voidUnit, v -> v)));
-                let afterTm = if (brHasCtrl) guardWithLoopCtrlOk(tm.tspan, brkCellOpt, contCellOpt, k(voidUnit), fallbackTm) else k(voidUnit);
-                if (isUnitLitTerm(afterTm) && termIsVoidScm(fallbackTm.tscm)) ifTm else prependVoidBefore(sp, ifTm, afterTm)
-            } else if (!brHasCtrl) k(rewrapNode(tm, TmIf(nc, t, e)))
-            else {
-                let nt = rec(t, k);
-                tt(tm.tspan, nt.tscm, TmIf(nc, nt, rec(e, k)))
-            }
-        }),
-        TmMatch(sc, arms) -> rec(sc, nsc -> {
-            let isVoidNode = termIsVoidScm(tm.tscm);
-            let trueLit = tmBoolLit(tm.tspan, true);
-            let anyArmOrGuardCtrl = any(arms, (ar: CoreArm) ->
-                (match ar.caGuard { Some(g) -> termContainsAnyLoopCtrl(g), None -> false })
-                || termContainsAnyLoopCtrl(ar.caBody)
-            );
-            let narms = listMap(arms, (rawArm: CoreArm) -> {
-                let a = if (anyArmOrGuardCtrl) alphaRenameCoreArm(ctx, rawArm) else rawArm;
-                let (ngOpt, gHasCtrl) = match a.caGuard {
-                    Some(g) ->
-                        if (termContainsAnyLoopCtrl(g)) (Some(recFb(g, trueLit, gv -> gv)), true)
-                        else (Some(g), false),
-                    None -> (None, false),
-                };
-                let armFb = if (isVoidNode) voidUnit else fallbackTm;
-                let nb0 =
-                    if (isVoidNode) recFb(a.caBody, voidUnit, v -> v)
-                    else if (!anyArmOrGuardCtrl) a.caBody
-                    else recFb(a.caBody, armFb, k);
-                CoreArm { caPat: a.caPat, caGuard: ngOpt, caBody: if (gHasCtrl) guardWithLoopCtrlOk(a.caBody.tspan, brkCellOpt, contCellOpt, nb0, armFb) else nb0 }
-            });
-            if (isVoidNode) {
-                let mTm = rewrapNode(tm, TmMatch(nsc, narms));
-                let afterTm = if (anyArmOrGuardCtrl) guardWithLoopCtrlOk(tm.tspan, brkCellOpt, contCellOpt, k(voidUnit), fallbackTm) else k(voidUnit);
-                if (isUnitLitTerm(afterTm) && termIsVoidScm(fallbackTm.tscm)) mTm else prependVoidBefore(sp, mTm, afterTm)
-            } else if (!anyArmOrGuardCtrl) k(rewrapNode(tm, TmMatch(nsc, narms)))
-            else tt(tm.tspan, fallbackTm.tscm, TmMatch(nsc, narms))
-        }),
-        TmTuple(es) -> recList(es, nes -> k(rewrapNode(tm, TmTuple(nes)))),
-        TmBin(op, l, r) -> match op {
-            OpAnd -> rec(rewrapNode(tm, TmIf(l, r, tmBoolLit(r.tspan, false))), k),
-            OpOr -> rec(rewrapNode(tm, TmIf(l, tmBoolLit(r.tspan, true), r)), k),
-            _ -> recList([l, r], vals -> match vals {
-                Cons(nl, Cons(nr, Nil)) -> k(rewrapNode(tm, TmBin(op, nl, nr))),
-                _ -> k(tm),
-            }),
-        },
-        TmUn(op, e) -> rec(e, ne -> k(rewrapNode(tm, TmUn(op, ne)))),
-        TmApplyDir(vd, args) -> recList(args, nargs -> k(rewrapNode(tm, TmApplyDir(vd, nargs)))),
-        TmApplyCls(c, args) -> recList(Cons(c, args), nvals -> match nvals {
-            Cons(nc, nargs) -> k(rewrapNode(tm, TmApplyCls(nc, nargs))),
-            _ -> k(tm),
-        }),
-        TmMakeData(an, tag, fs, ftys, tas) -> recList(fs, nfs -> k(rewrapNode(tm, TmMakeData(an, tag, nfs, ftys, tas)))),
-        TmGetTag(e) -> rec(e, ne -> k(rewrapNode(tm, TmGetTag(ne)))),
-    }
-    }
-
-def rewriteLoopCtrlCps(
-    ctx: KCtx,
-    sp: Span,
-    tm: TaggedTerm,
-    brkCellOpt: Option String,
-    contCellOpt: Option String,
-    fallbackTm: TaggedTerm,
-    k: TaggedTerm -> TaggedTerm
-): TaggedTerm =
-    rewriteLoopCtrlCpsWithBreakPre(ctx, sp, tm, brkCellOpt, contCellOpt, Nil, fallbackTm, k)
-
-def rewriteLoopCtrl(
-    ctx: KCtx,
-    sp: Span,
-    tm: TaggedTerm,
-    brkCellOpt: Option String,
-    contCellOpt: Option String
-): (TaggedTerm, Bool) =
-    if (!termContainsAnyLoopCtrl(tm)) (tm, false)
-    else (rewriteLoopCtrlCps(ctx, sp, tm, brkCellOpt, contCellOpt, tmUnit(sp), v -> v), true)
-
-def resetBoolCellBefore(sp: Span, cellOpt: Option String, bodyTm: TaggedTerm): TaggedTerm = match cellOpt {
-    None -> bodyTm,
-    Some(cn) -> prependVoidBefore(sp, tmCellSet(sp, TyCon("Bool"), cn, tmBoolLit(sp, false)), bodyTm),
-}
-
-def wrapBoolCellOutsideLoop(sp: Span, tform: Scheme, cellOpt: Option String, inner: TaggedTerm): TaggedTerm = match cellOpt {
-    None -> inner,
-    Some(cn) -> tt(sp, tform, TmLet(vd(cn, TyComp(TyCon("Cell"), TyCon("Bool"))), tmCellNew(sp, TyCon("Bool"), tmBoolLit(sp, false)), inner)),
-}
-
-def wrapCtrlCellsOutsideLoop(
-    sp: Span,
-    tform: Scheme,
-    brkCellOpt: Option String,
-    condBrkCellOpt: Option String,
-    contCellOpt: Option String,
-    loopTm: TaggedTerm
-): TaggedTerm =
-    wrapBoolCellOutsideLoop(
-        sp, tform, brkCellOpt,
-        wrapBoolCellOutsideLoop(sp, tform, condBrkCellOpt, wrapBoolCellOutsideLoop(sp, tform, contCellOpt, loopTm))
-    )
-
-def findMapTermChild(tm: TaggedTerm, f: TaggedTerm -> Option a): Option a = {
-    let hit: Cell (Option a) = cell None;
-    eachChild(tm, c -> match @hit {
-        None -> hit <- f(c),
-        Some(_) -> (),
-    });
-    @hit
-}
-
-def findTryRetCellInTermBound(tm: TaggedTerm, localTryCells: List String): Option (String, Type) = match tm.tnode {
-    TmMakeCls(vd, _, cont) ->
-        findTryRetCellInTermBound(
-            cont,
-            if (strStartsWith(vd.vname, ".try_ret_")) Cons(vd.vname, localTryCells) else localTryCells
-        ),
-    TmLet(vd, rhs, body) -> match findTryRetCellInTermBound(rhs, localTryCells) {
-        Some(hit) -> Some(hit),
-        None -> findTryRetCellInTermBound(
-            body,
-            if (strStartsWith(vd.vname, ".try_ret_")) Cons(vd.vname, localTryCells) else localTryCells
-        ),
+            floatJumps(ctx, s, names, outScm, false, false, sv ->
+                prependVoidBefore(sp, sv, floatJumpsBlock(ctx, sp, rest, names, outScm, isIdK, isJumpK, k))
+            )
+        }
     },
-    TmApplyDir(vd, Cons(cArg, _)) if (vd.vname == "cellSet" || vd.vname == "$gs$cellSet") ->
-        match (cArg.tnode, schemeBody(cArg.tscm)) {
-            (TmVar(nm), TyComp(TyCon("Cell"), elemTy))
-                if (strStartsWith(nm, ".try_ret_") && !listContainsStr(localTryCells, nm)) ->
-                Some((nm, elemTy)),
-            _ -> findMapTermChild(tm, c -> findTryRetCellInTermBound(c, localTryCells)),
-        },
-    _ -> findMapTermChild(tm, c -> findTryRetCellInTermBound(c, localTryCells)),
 }
 
-def findTryRetCellInTerm(tm: TaggedTerm): Option (String, Type) =
-    findTryRetCellInTermBound(tm, Nil)
+def floatJumps(
+    ctx: KCtx,
+    tm: TaggedTerm,
+    names: List String,
+    outScm: Scheme,
+    isIdK: Bool,
+    isJumpK: Bool,
+    k: TaggedTerm -> TaggedTerm
+): TaggedTerm = match tm.tnode {
+    TmBlock(stmts) ->
+        floatJumpsBlock(ctx, tm.tspan, stmts, names, outScm, isIdK, isJumpK, k),
+    _ -> {
+        let (tmHas, tmExits, tmDef) = termJumpInfo(tm, names);
+        if (!tmHas && !tmDef) k(tm)
+        else {
+            let sp = tm.tspan;
+            let isSimpleK = isIdK || isJumpK;
+            match tm.tnode {
+                TmJump(lbl, args) ->
+                    floatJumpsList(ctx, args, names, outScm, nargs -> tmJump(sp, outScm, lbl, nargs)),
+                TmLet(vd, rhs, body) ->
+                    if (!isSimpleK) {
+                        wrapContJoin(ctx, sp, tm.tscm, outScm, k, jk -> floatJumps(ctx, tm, names, outScm, false, true, jk))
+                    } else {
+                        let (rHas, rExits, rDef) = termJumpInfo(rhs, names);
+                        if (!rHas && !rDef) {
+                            tt(sp, outScm, TmLet(vd, rhs, floatJumps(ctx, body, names, outScm, isIdK, isJumpK, k)))
+                        } else if (rExits == 0) {
+                            floatJumps(ctx, rhs, names, outScm, false, false, _ -> tmUnit(sp))
+                        } else if (rExits >= 2 || rDef) {
+                            let nb = floatJumps(ctx, body, names, outScm, isIdK, isJumpK, k);
+                            let ln = freshJp(ctx, "lk");
+                            let pn = ".jp_lp_" + intToStr(kUnique(ctx));
+                            let pVd = vds(pn, vd.vscm);
+                            let used = cell false;
+                            let entry = floatJumps(ctx, rhs, names, outScm, false, true, rv -> {
+                                used <- true;
+                                tmJump(sp, outScm, ln, [rv])
+                            });
+                            if (!@used) entry
+                            else tmJoin(sp, outScm, ln, [pVd], tt(sp, outScm, TmLet(vd, tmVarS(sp, vd.vscm, pn), nb)), false, None, entry)
+                        } else {
+                            floatJumps(ctx, rhs, names, outScm, false, false, rv ->
+                                tt(sp, outScm, TmLet(vd, rv, floatJumps(ctx, body, names, outScm, isIdK, isJumpK, k)))
+                            )
+                        }
+                    },
+                TmMakeCls(vd, cls, cont) ->
+                    if (!isSimpleK) {
+                        wrapContJoin(ctx, sp, tm.tscm, outScm, k, jk -> floatJumps(ctx, tm, names, outScm, false, true, jk))
+                    } else {
+                        tt(sp, outScm, TmMakeCls(vd, cls, floatJumps(ctx, cont, names, outScm, isIdK, isJumpK, k)))
+                    },
+                TmJoin(js, entry) -> {
+                    if (!isSimpleK) {
+                        wrapContJoin(ctx, sp, tm.tscm, outScm, k, jk -> floatJumps(ctx, tm, names, outScm, false, true, jk))
+                    } else {
+                        // Include `js.jsName` so jumps targeting this join are never wrapped in `k`.
+                        let entryNames = addUniqueStr(names, js.jsName);
+                        let rhsNames = if (js.jsIsRec) entryNames else names;
+                        let nEntry = floatJumps(ctx, entry, entryNames, outScm, isIdK, isJumpK, k);
+                        let nJsBody = floatJumps(ctx, js.jsBody, rhsNames, outScm, isIdK, isJumpK, k);
+                        tmJoin(sp, outScm, js.jsName, js.jsParams, nJsBody, js.jsIsRec, js.jsContract, nEntry)
+                    }
+                },
+                TmIf(c, t, e) ->
+                    if (!isSimpleK && tmExits >= 2) {
+                        wrapContJoin(ctx, sp, tm.tscm, outScm, k, jk -> floatJumps(ctx, tm, names, outScm, false, true, jk))
+                    } else {
+                        let (cHas, cExits, cDef) = termJumpInfo(c, names);
+                        if (cHas || cDef) {
+                            if (cExits == 0) floatJumps(ctx, c, names, outScm, false, false, _ -> tmUnit(sp))
+                            else {
+                                let nt = floatJumps(ctx, t, names, outScm, isIdK, isJumpK, k);
+                                let ne = floatJumps(ctx, e, names, outScm, isIdK, isJumpK, k);
+                                floatJumps(ctx, c, names, outScm, false, false, cv -> tmIf(sp, outScm, cv, nt, ne))
+                            }
+                        } else {
+                            let nt = floatJumps(ctx, t, names, outScm, isIdK, isJumpK, k);
+                            let ne = floatJumps(ctx, e, names, outScm, isIdK, isJumpK, k);
+                            tmIf(sp, outScm, c, nt, ne)
+                        }
+                    },
+                TmMatch(sc, arms) -> {
+                    if (!isSimpleK) {
+                        wrapContJoin(ctx, sp, tm.tscm, outScm, k, jk -> floatJumps(ctx, tm, names, outScm, false, true, jk))
+                    } else {
+                        let anyGuardJump = any(arms, (a: CoreArm) -> match a.caGuard { Some(g) -> termHasJumpIn(g, names), None -> false });
+                        let buildMatch = (sVal: TaggedTerm) ->
+                            if (anyGuardJump) {
+                                if (isSimpleTerm(sVal)) floatJumpsGuardedMatch(ctx, sp, sVal, arms, names, outScm, isIdK, isJumpK, false, k)
+                                else {
+                                    let sn = ".jf_ms_" + intToStr(kUnique(ctx));
+                                    let sv = tmVarS(sVal.tspan, sVal.tscm, sn);
+                                    tt(sp, outScm, TmLet(vds(sn, sVal.tscm), sVal, floatJumpsGuardedMatch(ctx, sp, sv, arms, names, outScm, isIdK, isJumpK, false, k)))
+                                }
+                            } else {
+                                let narms = listMap(arms, (a: CoreArm) -> CoreArm {
+                                    caPat: a.caPat,
+                                    caGuard: a.caGuard,
+                                    caBody: floatJumps(ctx, a.caBody, names, outScm, isIdK, isJumpK, k),
+                                });
+                                tmMatch(sp, outScm, sVal, narms)
+                            };
+                        if (termHasJumpIn(sc, names)) floatJumps(ctx, sc, names, outScm, false, false, buildMatch)
+                        else buildMatch(sc)
+                    }
+                },
+                TmBin(OpAnd, l, r) ->
+                    if (termHasJumpIn(r, names))
+                        floatJumps(ctx, rewrapNode(tm, TmIf(l, r, tmBoolLit(r.tspan, false))), names, outScm, isIdK, isJumpK, k)
+                    else
+                        floatJumps(ctx, l, names, outScm, false, false, nl -> k(rewrapNode(tm, TmBin(OpAnd, nl, r)))),
+                TmBin(OpOr, l, r) ->
+                    if (termHasJumpIn(r, names))
+                        floatJumps(ctx, rewrapNode(tm, TmIf(l, tmBoolLit(r.tspan, true), r)), names, outScm, isIdK, isJumpK, k)
+                    else
+                        floatJumps(ctx, l, names, outScm, false, false, nl -> k(rewrapNode(tm, TmBin(OpOr, nl, r)))),
+                TmBin(op, l, r) -> floatJumpsList(ctx, [l, r], names, outScm, vals -> match vals {
+                    Cons(nl, Cons(nr, Nil)) -> k(rewrapNode(tm, TmBin(op, nl, nr))),
+                    _ -> k(tm),
+                }),
+                TmUn(op, e) -> floatJumps(ctx, e, names, outScm, false, false, ne -> k(rewrapNode(tm, TmUn(op, ne)))),
+                TmGetTag(e) -> floatJumps(ctx, e, names, outScm, false, false, ne -> k(rewrapNode(tm, TmGetTag(ne)))),
+                TmTuple(es) -> floatJumpsList(ctx, es, names, outScm, nes -> k(rewrapNode(tm, TmTuple(nes)))),
+                TmApplyDir(vd, _) if (vd.vname == "$ctrl$defer" || vd.vname == "$eff$defer") -> k(tm),
+                TmApplyDir(vd, Cons(tClean, Cons(tBody, Nil))) if (vd.vname == "$ctrl$ready_defer") ->
+                    floatReadyDefer(ctx, sp, tClean, tBody, names, outScm, isIdK, isJumpK, k),
+                TmApplyDir(vd, args) -> floatJumpsList(ctx, args, names, outScm, nargs -> k(rewrapNode(tm, TmApplyDir(vd, nargs)))),
+                TmApplyCls(c, args) -> floatJumpsList(ctx, Cons(c, args), names, outScm, nvals -> match nvals {
+                    Cons(nc, nargs) -> k(rewrapNode(tm, TmApplyCls(nc, nargs))),
+                    _ -> k(tm),
+                }),
+                TmMakeData(an, tag, fs, ftys, tas) -> floatJumpsList(ctx, fs, names, outScm, nfs -> k(rewrapNode(tm, TmMakeData(an, tag, nfs, ftys, tas)))),
+                _ -> k(tm),
+            }
+        }
+    },
+}
 
-def mkTryRetNotStoppedCond(ctx: KCtx, sp: Span, rcName: String, cellElemTy: Type): TaggedTerm =
-    match cellElemTy {
-        TyCon("Bool") -> mkLoopNotCell(sp, rcName),
-        _ -> {
-            let noneCtor = match mapGet(ctx.kCtorMap, "std.option.None") {
-                Some((_, vi)) -> vi.vname,
-                None -> "std.option.None",
-            };
-            let someCtor = match mapGet(ctx.kCtorMap, "std.option.Some") {
-                Some((_, vi)) -> vi.vname,
-                None -> "std.option.Some",
-            };
-            tmMatch(sp, ScmMono(TyCon("Bool")), tmCellGet(sp, cellElemTy, rcName), [
-                arm(PatCtor(noneCtor, Nil), tmBoolLit(sp, true)),
-                arm(PatCtor(someCtor, [PatWild]), tmBoolLit(sp, false)),
-            ])
-        },
-    }
+def termHasCtrlMatch(tm: TaggedTerm, targets: List CtrlTarget): Bool = match tm.tnode {
+    TmJump(lbl, args) ->
+        (match lookupCtrlTarget(targets, lbl) { Some(_) -> true, None -> false })
+        || any(args, a -> termHasCtrlMatch(a, targets)),
+    TmApplyDir(vd, args) ->
+        ((vd.vname == "$ctrl$defer" || vd.vname == "$ctrl$ready_defer") && any(args, a -> termHasCtrlMatch(a, targets)))
+        || any(args, a -> termHasCtrlMatch(a, targets)),
+    TmMakeCls(_, _, cont) -> termHasCtrlMatch(cont, targets),
+    TmJoin(js, entry) -> termHasCtrlMatch(entry, targets) || termHasCtrlMatch(js.jsBody, targets),
+    _ -> anyChild(tm, c -> termHasCtrlMatch(c, targets)),
+}
 
-def combineBackEdgeOkOpt(sp: Span, aOpt: Option TaggedTerm, bOpt: Option TaggedTerm): Option TaggedTerm =
-    match (aOpt, bOpt) {
-        (Some(a), Some(b)) -> Some(tmBoolBin(sp, OpAnd, a, b)),
-        (Some(a), None) -> Some(a),
-        (None, Some(b)) -> Some(b),
-        (None, None) -> None,
-    }
+def termHasReadyDefer(tm: TaggedTerm): Bool = match tm.tnode {
+    TmApplyDir(vd, _) if (vd.vname == "$ctrl$ready_defer") -> true,
+    TmMakeCls(_, _, cont) -> termHasReadyDefer(cont),
+    TmJoin(js, entry) -> termHasReadyDefer(entry) || termHasReadyDefer(js.jsBody),
+    _ -> anyChild(tm, termHasReadyDefer),
+}
 
-def lowerWhileWithCtrlAndContracts(
+def resolveCtrlAndFloat(
+    ctx: KCtx,
+    tm: TaggedTerm,
+    targets: List CtrlTarget,
+    outScm: Scheme,
+    isIdK: Bool,
+    isJumpK: Bool,
+    k: TaggedTerm -> TaggedTerm
+): TaggedTerm = {
+    let usedNamesCell: Cell (List String) = cell (listMap(targets, (t: CtrlTarget) -> t.ctTarget));
+    let renamed = renameCtrlPass(ctx, tm, targets, usedNamesCell);
+    floatJumps(ctx, renamed, @usedNamesCell, outScm, isIdK, isJumpK, k)
+}
+
+def lowerWhileJoin(
     ctx: KCtx,
     loopSpan: Span,
     bodySpan: Span,
     tform: Scheme,
-    tc0: TaggedTerm,
-    rawBody: TaggedTerm,
+    tcRaw: TaggedTerm,
+    tbRaw: TaggedTerm,
     hasLoopSpec: Bool,
     invs: List (Span, Form),
-    decs: List (Span, Form),
-    brkCellOpt: Option String,
-    contCellOpt: Option String,
-    condCtrlOpt: Option (Span, Option String, TaggedTerm)
+    decs: List (Span, Form)
 ): TaggedTerm = {
+    let (hasBrkC, hasContC) = termHasLoopCtrl(tcRaw);
+    let (hasBrkB, hasContB) = termHasLoopCtrl(tbRaw);
+    let hasBrk = hasBrkC || hasBrkB;
+    let hasInvs = match invs { Nil -> false, _ -> true };
+    let hasDecs = match decs { Nil -> false, _ -> true };
+    let loopNm = freshJp(ctx, "loop");
+    let brkNm = if (hasBrk) freshJp(ctx, "brk") else "";
     let boolTy = TyCon("Bool");
-    let mkCondHeader = (condBreakPre: List TaggedTerm) -> match condCtrlOpt {
-        None -> tc0,
-        Some((cSp, condBrkOpt, tcRaw)) -> {
-            let condFallback = match condBrkOpt { Some(cbn) -> mkLoopNotCell(cSp, cbn), None -> tmBoolLit(cSp, true) };
-            let cpsCond = rewriteLoopCtrlCpsWithBreakPre(ctx, cSp, tcRaw, condBrkOpt, contCellOpt, Nil, condFallback, condVal -> condVal);
-            let cpsWithBreakInv = match (condBrkOpt, condBreakPre) {
-                (Some(cbn), Cons(_, _)) -> {
-                    let resName = ".cond_res_" + intToStr(kUnique(ctx));
-                    let chkIfBrk = tmIfVoid(cSp, tmCellGet(cSp, boolTy, cbn), tmBlockVoid(cSp, condBreakPre), tmUnit(cSp));
-                    tmLet(cSp, resName, boolTy, cpsCond, tmBlockTy(cSp, boolTy, [chkIfBrk, tmVar(cSp, boolTy, resName)]))
-                },
-                _ -> cpsCond,
-            };
-            resetBoolCellBefore(cSp, condBrkOpt, resetBoolCellBefore(cSp, contCellOpt, cpsWithBreakInv))
-        },
+    let voidScm = tform;
+
+    let buildTargets = (brkTgt: String, contTgt: String) -> {
+        let ts0 = [CtrlTarget { ctPlaceholder: "$ctrl$cont", ctTarget: contTgt, ctParamTys: Nil }];
+        if (hasBrk) Cons(CtrlTarget { ctPlaceholder: "$ctrl$break", ctTarget: brkTgt, ctParamTys: Nil }, ts0) else ts0
     };
-    let effCondForChecks = mkCondHeader(Nil);
-    let buildCond = (condBreakPre: List TaggedTerm) -> {
-        let condExpr = mkCondHeader(condBreakPre);
-        match brkCellOpt { Some(bn) -> tmBoolBin(loopSpan, OpAnd, mkLoopNotCell(loopSpan, bn), condExpr), None -> condExpr }
-    };
-    let gateBodyWithNotCont = (innerTm: TaggedTerm) -> match (condCtrlOpt, contCellOpt) {
-        (Some(_), Some(cn)) -> tmIfVoid(bodySpan, mkLoopNotCell(bodySpan, cn), innerTm, tmUnit(bodySpan)),
-        _ -> innerTm,
-    };
-    let resetContInBody = (innerTm: TaggedTerm) -> match condCtrlOpt {
-        Some(_) -> innerTm,
-        None -> resetBoolCellBefore(bodySpan, contCellOpt, innerTm),
-    };
-    let effBody = resetContInBody(gateBodyWithNotCont(rawBody));
-    let notRetOpt = match findTryRetCellInTerm(effBody) {
-        Some((rcName, rcElemTy)) -> Some(mkTryRetNotStoppedCond(ctx, bodySpan, rcName, rcElemTy)),
-        None -> mapOption(findTryRetCellInTerm(effCondForChecks), entry -> {
-            let (rcName, rcElemTy) = entry;
-            mkTryRetNotStoppedCond(ctx, bodySpan, rcName, rcElemTy)
-        }),
-    };
-    let notBrkOpt = mapOption(brkCellOpt, bn -> mkLoopNotCell(bodySpan, bn));
-    let backEdgeOkOpt = combineBackEdgeOkOpt(bodySpan, notBrkOpt, notRetOpt);
-    let guardTailChecksWith = (condOpt: Option TaggedTerm, checks: List TaggedTerm) -> match condOpt {
-        None -> checks,
-        Some(okCond) -> match checks {
-            Nil -> Nil,
-            _ -> [tmIfVoid(bodySpan, okCond, tmBlockVoid(bodySpan, checks), tmUnit(bodySpan))],
-        },
-    };
-    let wrapDecWithBody = (isCheck: Bool) -> match decs {
-        Nil -> rawBody,
-        Cons((dsp, de), _) -> {
-            let dName = ".sdr_dec_" + intToStr(kUnique(ctx));
-            let dVar = tmVar(dsp, TyCon("Int"), dName);
-            let dBefore = transformForm(ctx, de);
-            let dAfter = transformForm(ctx, de);
-            let ge0Cond = tmBoolBin(dsp, OpGe, dVar, tmIntLit(dsp, 0));
-            let ltCond = tmBoolBin(dsp, OpLt, dAfter, dVar);
-            let mkDecChk = (marker: String, cond: TaggedTerm) ->
-                if (isCheck) mkContractCheckTerm(dsp, "decreases", cond)
-                else tmDirVoid(dsp, marker, [boolTy], [cond]);
-            let decInner = tmBlockVoid(bodySpan, listAppend([mkDecChk("$gs$dec_nonneg", ge0Cond), rawBody], guardTailChecksWith(backEdgeOkOpt, [mkDecChk("$gs$dec_step", ltCond)])));
-            tmLet(bodySpan, dName, TyCon("Int"), dBefore, decInner)
-        },
-    };
-    let mkMarkerCalls = (marker: String, argTy: Type, items: List (Span, Form)) ->
-        listMap(items, entry -> { let (isp, ie) = entry; tmDirVoid(isp, marker, [argTy], [transformForm(ctx, ie)]) });
-    let coreWhile =
-        if (!hasLoopSpec) tt(loopSpan, tform, TmWhile(buildCond(Nil), effBody))
-        else match ctx.kContractMode {
-            ContractErase -> tt(loopSpan, tform, TmWhile(buildCond(Nil), effBody)),
-            ContractCheck -> {
-                let mkInvChecks = () -> listMap(invs, entry -> { let (isp, ie) = entry; mkContractCheckTerm(isp, "invariant", transformForm(ctx, ie)) });
-                let entryInvChecks = mkInvChecks();
-                let condBreakInvChecks = mkInvChecks();
-                let tailInvChecks = mkInvChecks();
-                let gatedBody = match decs { Nil -> effBody, Cons(_, _) -> resetContInBody(gateBodyWithNotCont(wrapDecWithBody(true))) };
-                let bodyWithDec = tmBlockVoid(bodySpan, listAppend([gatedBody], guardTailChecksWith(notRetOpt, tailInvChecks)));
-                let wTerm = tt(loopSpan, tform, TmWhile(buildCond(condBreakInvChecks), bodyWithDec));
-                match entryInvChecks { Nil -> wTerm, _ -> tmBlock(loopSpan, tform, listAppend(entryInvChecks, [wTerm])) }
+
+    let buildBodyWithBack = (bodyTarget: String, backTarget: String, isCheck: Bool) -> {
+        let condTargets = buildTargets(brkNm, loopNm);
+        let bodyTargets = buildTargets(brkNm, backTarget);
+        let rwCond = resolveCtrlAndFloat(ctx, tcRaw, condTargets, ScmMono(boolTy), true, false, v -> v);
+        let condRealNames = listMap(condTargets, (t: CtrlTarget) -> t.ctTarget);
+        let mkInvChecks = () -> listMap(invs, entry -> { let (isp, ie) = entry; mkContractCheckTerm(isp, "invariant", transformForm(ctx, ie)) });
+        // Header-sample `decreases` before condition evaluation (matching `verify.sdr` & `CoreSidra.VCG`
+        // `sampleLoopHeaderDec`): 0-trip/break exits do not check `>= 0`; every back-edge checks
+        // `dHeader >= 0 && dAfter < dHeader`.
+        let decCheckOpt = if (!isCheck) None else match decs {
+            Cons((dsp, de), _) -> {
+                let dName = ".sdr_dec_" + intToStr(kUnique(ctx));
+                Some((dsp, de, dName, tmVar(dsp, TyCon("Int"), dName)))
             },
-            ContractKeep -> {
-                let invStmts = mkMarkerCalls("__sdr_invariant", boolTy, invs);
-                let condBreakPre = match condCtrlOpt { None -> Nil, Some(_) -> mkMarkerCalls("$gs$inv_brk", boolTy, invs) };
-                let (hdrStmts, keepBody) = match condCtrlOpt {
-                    None -> (listAppend(invStmts, mkMarkerCalls("__sdr_decreases", TyCon("Int"), decs)), effBody),
-                    Some(_) -> (invStmts, resetContInBody(gateBodyWithNotCont(wrapDecWithBody(false)))),
-                };
-                tt(loopSpan, tform, TmWhile(buildCond(condBreakPre), tmBlockVoid(bodySpan, listAppend(hdrStmts, [keepBody]))))
+            Nil -> None,
+        };
+        let mkBackChecks = () -> match decCheckOpt {
+            None -> mkInvChecks(),
+            Some((dsp, de, _, dVar)) -> {
+                let ge0 = mkContractCheckTerm(dsp, "decreases", tmBoolBin(dsp, OpGe, dVar, tmIntLit(dsp, 0)));
+                let lt = mkContractCheckTerm(dsp, "decreases", tmBoolBin(dsp, OpLt, transformForm(ctx, de), dVar));
+                Cons(ge0, Cons(lt, mkInvChecks()))
             },
         };
-    let condBrkCellOpt = match condCtrlOpt { Some((_, cbOpt, _)) -> cbOpt, None -> None };
-    wrapCtrlCellsOutsideLoop(loopSpan, tform, brkCellOpt, condBrkCellOpt, contCellOpt, coreWhile)
+        let buildThen = () -> {
+            let jumpBackK = (v: TaggedTerm) -> prependVoidBefore(bodySpan, v, tmJump(bodySpan, voidScm, backTarget, Nil));
+            let bodyFloated = resolveCtrlAndFloat(ctx, tbRaw, bodyTargets, voidScm, false, true, jumpBackK);
+            if (!isCheck || (!hasInvs && !hasDecs)) bodyFloated
+            else if (!hasContB) {
+                let backLoop = tmBlockVoid(bodySpan, listAppend(mkBackChecks(), [tmJump(bodySpan, voidScm, loopNm, Nil)]));
+                resolveCtrlAndFloat(ctx, tbRaw, buildTargets(brkNm, loopNm), voidScm, false, false, v -> prependVoidBefore(bodySpan, v, backLoop))
+            } else {
+                let backBody = tmBlockVoid(bodySpan, listAppend(mkBackChecks(), [tmJump(bodySpan, voidScm, loopNm, Nil)]));
+                tmJoin(bodySpan, voidScm, backTarget, Nil, backBody, false, None, bodyFloated)
+            }
+        };
+        let elseTm =
+            if (hasBrk) tmJump(loopSpan, voidScm, bodyTarget, Nil)
+            else tmUnit(loopSpan);
+        let thenTm = buildThen();
+        let ifTm = (cv: TaggedTerm) -> tmIf(loopSpan, voidScm, cv, thenTm, elseTm);
+        let condWithInv =
+            if (isCheck && hasContC && (hasInvs || hasDecs)) {
+                let ccNm = freshJp(ctx, "cc");
+                let ccTargets = buildTargets(brkNm, ccNm);
+                let rwC = resolveCtrlAndFloat(ctx, tcRaw, ccTargets, ScmMono(boolTy), true, false, v -> v);
+                let ccNames = listMap(ccTargets, (t: CtrlTarget) -> t.ctTarget);
+                let floated = wrapContJoin(ctx, loopSpan, ScmMono(boolTy), voidScm, ifTm, ck -> floatJumps(ctx, rwC, ccNames, voidScm, false, true, ck));
+                tmJoin(loopSpan, voidScm, ccNm, Nil, tmBlockVoid(loopSpan, listAppend(mkBackChecks(), [tmJump(loopSpan, voidScm, loopNm, Nil)])), false, None, floated)
+            } else if (hasBrkC || hasContC) {
+                wrapContJoin(ctx, loopSpan, ScmMono(boolTy), voidScm, ifTm, ck -> floatJumps(ctx, rwCond, condRealNames, voidScm, false, true, ck))
+            } else {
+                floatJumps(ctx, rwCond, condRealNames, voidScm, false, false, ifTm)
+            };
+        match decCheckOpt {
+            None -> condWithInv,
+            Some((dsp, de, dName, _)) ->
+                tmLet(dsp, dName, TyCon("Int"), transformForm(ctx, de), condWithInv),
+        }
+    };
+
+    if (!hasLoopSpec || (match ctx.kContractMode { ContractErase -> true, _ -> false })) {
+        let jsBody = buildBodyWithBack(brkNm, loopNm, false);
+        let loopTm = tmJoin(loopSpan, voidScm, loopNm, Nil, jsBody, true, None, tmJump(loopSpan, voidScm, loopNm, Nil));
+        if (hasBrk) tmJoin(loopSpan, voidScm, brkNm, Nil, tmUnit(loopSpan), false, None, loopTm)
+        else loopTm
+    } else match ctx.kContractMode {
+        ContractCheck -> {
+            let backNm = if (hasContB && (hasInvs || hasDecs)) freshJp(ctx, "back") else loopNm;
+            let entryInvs = listMap(invs, entry -> { let (isp, ie) = entry; mkContractCheckTerm(isp, "invariant", transformForm(ctx, ie)) });
+            let entryTm = match entryInvs {
+                Nil -> tmJump(loopSpan, voidScm, loopNm, Nil),
+                _ -> tmBlock(loopSpan, voidScm, listAppend(entryInvs, [tmJump(loopSpan, voidScm, loopNm, Nil)])),
+            };
+            if (!hasBrk) {
+                let jsBody = buildBodyWithBack(brkNm, backNm, true);
+                tmJoin(loopSpan, voidScm, loopNm, Nil, jsBody, true, None, entryTm)
+            } else {
+                let afterNm = freshJp(ctx, "after");
+                let jsBody = buildBodyWithBack(afterNm, backNm, true);
+                let loopTm = tmJoin(loopSpan, voidScm, loopNm, Nil, jsBody, true, None, entryTm);
+                let brkInvs = listMap(invs, entry -> { let (isp, ie) = entry; mkContractCheckTerm(isp, "invariant", transformForm(ctx, ie)) });
+                let brkBody = match brkInvs {
+                    Nil -> tmJump(loopSpan, voidScm, afterNm, Nil),
+                    _ -> tmBlock(loopSpan, voidScm, listAppend(brkInvs, [tmJump(loopSpan, voidScm, afterNm, Nil)])),
+                };
+                let brkWrap = tmJoin(loopSpan, voidScm, brkNm, Nil, brkBody, false, None, loopTm);
+                tmJoin(loopSpan, voidScm, afterNm, Nil, tmUnit(loopSpan), false, None, brkWrap)
+            }
+        },
+        ContractKeep -> {
+            let invsTm = listMap(invs, entry -> { let (isp, ie) = entry; (isp, transformForm(ctx, ie)) });
+            let decOpt = match decs {
+                Cons((dsp, de), _) -> Some((dsp, transformForm(ctx, de))),
+                Nil -> None,
+            };
+            let contract = JoinContract { jcInvariants: invsTm, jcDecreases: decOpt };
+            if (hasBrk && hasInvs) {
+                let afterNm = freshJp(ctx, "after");
+                let jsBody = buildBodyWithBack(afterNm, loopNm, false);
+                let loopTm = tmJoin(loopSpan, voidScm, loopNm, Nil, jsBody, true, Some(contract), tmJump(loopSpan, voidScm, loopNm, Nil));
+                let brkWrap = tmJoin(loopSpan, voidScm, brkNm, Nil, tmJump(loopSpan, voidScm, afterNm, Nil), false, None, loopTm);
+                tmJoin(loopSpan, voidScm, afterNm, Nil, tmUnit(loopSpan), false, None, brkWrap)
+            } else {
+                let jsBody = buildBodyWithBack(brkNm, loopNm, false);
+                let loopTm = tmJoin(loopSpan, voidScm, loopNm, Nil, jsBody, true, Some(contract), tmJump(loopSpan, voidScm, loopNm, Nil));
+                if (hasBrk) tmJoin(loopSpan, voidScm, brkNm, Nil, tmUnit(loopSpan), false, None, loopTm)
+                else loopTm
+            }
+        },
+        ContractErase -> tmUnit(loopSpan),
+    }
 }
 
 def lowerForExpr(
@@ -1190,11 +1610,6 @@ def lowerForExpr(
     };
     let (normPat, patBinds) = normalizeAndCollectPattern(ctx, pat, elemTy);
     let rawInner = withExtendedLocals(ctx, patBinds, () -> transformForm(ctx, innerBodyForm));
-    let (hasBrk, hasCont) = termHasLoopCtrl(rawInner);
-    let brkOpt = if (hasBrk) Some(".for_brk_" + intToStr(kUnique(ctx))) else None;
-    let contOpt = if (hasCont) Some(".for_cont_" + intToStr(kUnique(ctx))) else None;
-    let cleanInner = if (hasBrk || hasCont) { let (rw, _) = rewriteLoopCtrl(ctx, sp, rawInner, brkOpt, contOpt); rw } else rawInner;
-
     let curName = ".for_cur_" + intToStr(kUnique(ctx));
     let curVar = tmVar(sp, stateTy, curName);
     let initCall = tmDirArr(sp, "std.iter.iterInit", [iterTy], stateTy, [iterTerm]);
@@ -1204,13 +1619,13 @@ def lowerForExpr(
     let elName = ".for_el_" + intToStr(kUnique(ctx));
     let elVar = tmVar(sp, elemTy, elName);
     let stepWithElem = match normPat {
-        PatWild -> cleanInner,
-        PatVar(vn, _) -> tmLet(sp, vn, elemTy, elVar, cleanInner),
-        _ -> tmMatch(sp, ScmMono(TyVoid), elVar, [arm(normPat, cleanInner)]),
+        PatWild -> rawInner,
+        PatVar(vn, _) -> tmLet(sp, vn, elemTy, elVar, rawInner),
+        _ -> tmMatch(sp, ScmMono(TyVoid), elVar, [arm(normPat, rawInner)]),
     };
     let iterStep = tmLet(sp, elName, elemTy, elemCall, tmBlockVoid(sp, [advCall, stepWithElem]));
     let cond = match stopTermOpt { Some(sc) -> tmBoolBin(sp, OpAnd, sc, hasNextCall), None -> hasNextCall };
-    let loopCore = lowerWhileWithCtrlAndContracts(ctx, sp, b.pos, tform, cond, iterStep, hasSpec, invs, decs, brkOpt, contOpt, None);
+    let loopCore = lowerWhileJoin(ctx, sp, b.pos, tform, cond, iterStep, hasSpec, invs, decs);
     tmLetS(sp, vd(curName, stateTy), initCall, loopCore)
 }
 
@@ -1235,31 +1650,18 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
             let tc = transformForm(ctx, c);
             let (hasSpec, invs, decs, innerBodyForm) = splitLoopContract(b);
             let rawTb = transformForm(ctx, innerBodyForm);
-            let (hasBrkC, hasContC) = termHasLoopCtrl(tc);
-            let (hasBrkB, hasContB) = termHasLoopCtrl(rawTb);
-            let hasCondCtrl = hasBrkC || hasContC;
-            let brkOpt = if (hasBrkB) Some(".loop_brk_" + intToStr(kUnique(ctx))) else None;
-            let condBrkOpt = if (hasBrkC) Some(".cond_brk_" + intToStr(kUnique(ctx))) else None;
-            let contOpt = if (hasContC || hasContB) Some(".loop_cont_" + intToStr(kUnique(ctx))) else None;
-            let (cleanTb, _) = rewriteLoopCtrl(ctx, if (hasCondCtrl) b.pos else form.pos, rawTb, brkOpt, contOpt);
-            let (condTm, condCtrlOpt) =
-                if (hasCondCtrl) (tmBoolLit(c.pos, true), Some((c.pos, condBrkOpt, tc)))
-                else (tc, None);
-            lowerWhileWithCtrlAndContracts(ctx, form.pos, b.pos, tform, condTm, cleanTb, hasSpec, invs, decs, brkOpt, contOpt, condCtrlOpt)
+            lowerWhileJoin(ctx, form.pos, b.pos, tform, tc, rawTb, hasSpec, invs, decs)
         },
-        ExBreak -> tt(form.pos, tform, TmApplyDir(vds("$gs$loop_break", scmArr0(Nil, TyVoid)), Nil)),
-        ExContinue -> tt(form.pos, tform, TmApplyDir(vds("$gs$loop_continue", scmArr0(Nil, TyVoid)), Nil)),
+        ExBreak -> tmJump(form.pos, tform, "$ctrl$break", Nil),
+        ExContinue -> tmJump(form.pos, tform, "$ctrl$cont", Nil),
         ExDefer(cleanup, body) -> {
             let tCleanup = transformForm(ctx, cleanup);
             let tBody = transformForm(ctx, body);
             let bodyTy = schemeBody(tBody.tscm);
-            if (termContainsAnyLoopCtrl(tBody)) tmDirArr(form.pos, "$gs$defer", [TyVoid, bodyTy], bodyTy, [tCleanup, tBody])
-            else if (mapLen(ctx.kEffectReg) > 0) tmDirArr(form.pos, "$eff$defer", [TyVoid, bodyTy], bodyTy, [tCleanup, tBody])
-            else if (termIsVoidScm(tBody.tscm)) prependVoidBefore(form.pos, tBody, tCleanup)
-            else {
-                let resName = ".defer_res_" + intToStr(kUnique(ctx));
-                tmLetS(form.pos, vds(resName, tBody.tscm), tBody, prependVoidBefore(form.pos, tCleanup, tmVarS(body.pos, tBody.tscm, resName)))
-            }
+            if (termHasAnyCtrlJump(tBody) || termHasCtrlDefer(tBody))
+                tmDirArr(form.pos, "$ctrl$defer", [TyVoid, bodyTy], bodyTy, [tCleanup, tBody])
+            else
+                lowerDeferRaw(ctx, form.pos, tCleanup, tBody)
         },
         ExFor(pat, iter, b, stopOpt) ->
             lowerForExpr(ctx, form.pos, tform, form.annot, pat, iter, b, stopOpt),
@@ -1294,8 +1696,27 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
         ExLoopContract(_, _, innerBody) -> transformForm(ctx, innerBody),
         ExTry(e) -> lowerUnloweredErr(ctx, form, "?", e),
         ExLetElse(_, e, _, _) -> lowerUnloweredErr(ctx, form, "let ... else", e),
-        ExBoundary(_, _, _, b) -> lowerUnloweredErr(ctx, form, "boundary", b),
-        ExExit(_, _, v) -> lowerUnloweredErr(ctx, form, "exit", v),
+        ExBoundary(_, effId, isTierB, body) ->
+            if (isTierB) lowerUnloweredErr(ctx, form, "boundary", body)
+            else {
+                let tBody = transformForm(ctx, body);
+                let bndTy = schemeBody(tform);
+                let ph = "$ctrl$exit$" + effId;
+                if (!termHasJumpIn(tBody, [ph])) tBody
+                else {
+                    let jName = freshJp(ctx, "bnd");
+                    let pName = ".jp_bp_" + intToStr(kUnique(ctx));
+                    let pVar = tmVarS(form.pos, tform, pName);
+                    let targets = [CtrlTarget { ctPlaceholder: ph, ctTarget: jName, ctParamTys: [bndTy] }];
+                    let floated = resolveCtrlAndFloat(ctx, tBody, targets, tform, true, false, v -> v);
+                    if (!termHasJumpIn(floated, [jName])) floated
+                    else tmJoin(form.pos, tform, jName, [vds(pName, tform)], pVar, false, None, floated)
+                }
+            },
+        ExExit(_, effId, val) -> {
+            let tVal = transformForm(ctx, val);
+            tmJump(form.pos, tform, "$ctrl$exit$" + effId, [tVal])
+        },
 
         ExStructInit(cname, namedFields) -> match mapGet(ctx.kCtorMap, cname) {
             None -> tmIntLit(form.pos, 0),

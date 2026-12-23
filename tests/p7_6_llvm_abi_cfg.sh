@@ -366,7 +366,9 @@ assert re.search(r'call fastcc i64 @__sdr_fn_callerWithPrunedPostCall\(i64\s*%\w
 assert re.search(r'call fastcc i64 @__sdr_fn_callerWithPrunedPostCall\(i64\s*%\w+,\s*i64 2,[^\n]+\n\s*notail call void @\.poll\(\)', cpp), f"expected post-call poll on pure arithmetic unwind chain (mode 2):\n{cpp}"
 assert re.search(r'call fastcc i64 @__sdr_fn_callerWithPrunedPostCall\(i64\s*%\w+,\s*i64 1,[^\n]+\n\s*%[^\n]*call fastcc i64 @__sdr_fn_prunedWhileLoop', cpp), f"expected NO post-call poll before entry-polled prunedWhileLoop:\n{cpp}"
 slc = fn_body("sccLoopCaller")
-assert re.search(r'call fastcc i64 @__sdr_fn_sccLoopCallee\(i64 0\)(?: noinline)?\n\s*br label\s*%while\.cond\.', slc), f"expected NO post-call poll at end of polled while.body before back-edge:\n{slc}"
+assert re.search(r'notail call void @\.poll\(\)', slc), f"expected loop header poll in sccLoopCaller:\n{slc}"
+assert not re.search(r'call fastcc i64 @__sdr_fn_sccLoopCallee\(i64 0\)(?: noinline)?\n\s*notail call void @\.poll\(\)', slc), f"expected NO post-call poll at end of polled loop body before back-edge:\n{slc}"
+assert re.search(r'br label\s*%(?:while\.cond|joinrec)\.', slc), f"expected loop back-edge in sccLoopCaller:\n{slc}"
 blc = fn_body("boundedLoopCond")
 assert "notail call void @.poll()" in blc, f"boundedLoopCond must keep safepoint polls:\n{blc}"
 

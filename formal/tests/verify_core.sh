@@ -1307,6 +1307,8 @@ if [ "$R3_CAP_LEAN" != "30" ]; then
 fi
 
 # 3. gate.sdr, gatezero.sdr, contexit.sdr, invhead.sdr, invheadcont.sdr cross-check (`verify` <-> `sidra-check --verify-vcg`)
+# Under header-sampled `joinrec` decreases (CoreSidra.VCG `sampleLoopHeaderDec`), `gate.sdr`
+# strictly decreases at the loop header (4 -> 3 -> 2 -> 1) and must be verified by BOTH sides.
 cat > "$TMP_DIR/vcg_r3_gate.sdr" << 'EOF'
 verified def run(): Void = {
     let i = cell 4;
@@ -1316,15 +1318,8 @@ verified def run(): Void = {
 }
 def main(): Void = run()
 EOF
-if "$SIDRA_BIN" verify --no-project --dump-core "$TMP_DIR/vcg_r3_gate.sdrcore" "$TMP_DIR/vcg_r3_gate.sdr" >"$TMP_DIR/vcg_r3_gate.vfy" 2>&1; then
-    echo "FAIL [vcg_r3_gate_compiler]: sidra verify accepted gate.sdr" >&2
-    exit 1
-fi
-if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_r3_gate.sdrcore" >"$TMP_DIR/vcg_r3_gate.lean" 2>&1; then
-    echo "FAIL [vcg_r3_gate_lean]: Lean sidra-check accepted gate.sdr" >&2
-    exit 1
-fi
-grep -q 'VCG REFUTED/UNKNOWN' "$TMP_DIR/vcg_r3_gate.lean"
+"$SIDRA_BIN" verify --no-project --dump-core "$TMP_DIR/vcg_r3_gate.sdrcore" "$TMP_DIR/vcg_r3_gate.sdr" >/dev/null
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_r3_gate.sdrcore" >/dev/null
 
 cat > "$TMP_DIR/vcg_r3_gatezero.sdr" << 'EOF'
 verified def run(b: Bool): Void
@@ -1342,7 +1337,7 @@ cat > "$TMP_DIR/vcg_r3_contexit.sdr" << 'EOF'
 verified def run(): Int = {
     let i = cell 0;
     while ({ if (@i < 2) { i <- @i + 1; continue }; false })
-        invariant (@i >= 0 && @i <= 2) decreases (0) { () };
+        invariant (@i >= 0 && @i <= 2) decreases (2 - @i) { () };
     @i
 }
 def main(): Void = ()

@@ -4210,8 +4210,9 @@ def _run_shared_calls(sidra: str, z3_bin: str) -> None:
                               f"        decreases @i{padding}\n"
                               f"    {{ i <- @i - {step} }}; @i\n}}")
                 assert [(o["kind"], o["status"]) for o in loop["obligations"]] == [
-                    ("invariant_init", "proved"), ("decreases", "proved"),
-                    ("decreases", "proved" if step else "failed"), ("invariant_preserve", "proved"),
+                    ("invariant_init", "proved"),
+                    ("decreases", "proved" if step else "failed"),
+                    ("invariant_preserve", "proved"),
                 ], loop
 
         # A measure helper can allocate a return symbol even for a small
@@ -4222,7 +4223,7 @@ def _run_shared_calls(sidra: str, z3_bin: str) -> None:
                         "    let i = cell 4;\n"
                         "    while (@i > 0) invariant @i >= 0 decreases measure(@i, i)\n"
                         "    { assert(@i > 0); i <- @i - 1 }; @i\n}")
-        assert helper["ok"] and helper["proved"] == 5, helper
+        assert helper["ok"] and helper["proved"] == 4, helper
 
         # A guard may name a large subexpression too. Its definition is
         # needed both when the guard fails and when the match result merges.
@@ -5257,9 +5258,10 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
         assert r_vc.returncode == 0, f"verifiedcond verify failed:\n{r_vc.stdout}\n{r_vc.stderr}"
 
         # PR #187 R3 regressions:
-        # 1. gate.sdr: cond sets i <- 2 and returns true, body sets i <- 3; decreases must fail (2 -> 3)
-        gate_bad = tmp / "r3_gate.sdr"
-        gate_bad.write_text(
+        # 1. gate.sdr: under header-sampled `joinrec` decreases (CoreSidra.VCG `sampleLoopHeaderDec`),
+        # loop-header @i strictly decreases (4 -> 3 -> 2 -> 1) and verifies cleanly.
+        gate_ok = tmp / "r3_gate.sdr"
+        gate_ok.write_text(
             "verified def run(): Void = {\n"
             "    let i = cell 4;\n"
             "    while ({ if (@i < 0) continue; if (@i > 1) { i <- @i - 2; true } else false })\n"
@@ -5271,13 +5273,14 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
             newline="\n",
         )
         r_gate = run(
-            [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(gate_bad)],
+            [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(gate_ok)],
         )
-        assert r_gate.returncode != 0 and "decreases" in (r_gate.stdout + r_gate.stderr), (
-            f"r3_gate must fail decreases check (2 -> 3), got:\n{r_gate.stdout}\n{r_gate.stderr}"
+        assert r_gate.returncode == 0, (
+            f"r3_gate must verify under header-sampled decreases (4 -> 3), got:\n{r_gate.stdout}\n{r_gate.stderr}"
         )
 
-        # 2. gatezero.sdr & contexit.sdr: decreases is only checked when cond evaluates to true (not continue/false)
+        # 2. gatezero.sdr & contexit.sdr: 0-trip exits do not check decreases >= 0;
+        # cond-continue back-edges check header-sampled decreases (`2 - @i` passes, `0` fails).
         gate_zero = tmp / "r3_gatezero.sdr"
         gate_zero.write_text(
             "verified def run(b: Bool): Void\n"
@@ -5300,7 +5303,7 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
             "verified def run(): Int = {\n"
             "    let i = cell 0;\n"
             "    while ({ if (@i < 2) { i <- @i + 1; continue }; false })\n"
-            "        invariant (@i >= 0 && @i <= 2) decreases (0) { () };\n"
+            "        invariant (@i >= 0 && @i <= 2) decreases (2 - @i) { () };\n"
             "    @i\n"
             "}\n"
             "def main(): Void = ()\n",
@@ -5311,6 +5314,25 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
             [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(cont_exit)],
         )
         assert r_ce.returncode == 0, f"r3_contexit verify failed:\n{r_ce.stdout}\n{r_ce.stderr}"
+
+        cont_exit_bad = tmp / "r3_contexit_nondec.sdr"
+        cont_exit_bad.write_text(
+            "verified def run(): Int = {\n"
+            "    let i = cell 0;\n"
+            "    while ({ if (@i < 2) { i <- @i + 1; continue }; false })\n"
+            "        invariant (@i >= 0 && @i <= 2) decreases (0) { () };\n"
+            "    @i\n"
+            "}\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_ce_bad = run(
+            [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(cont_exit_bad)],
+        )
+        assert r_ce_bad.returncode != 0 and "decreases" in (r_ce_bad.stdout + r_ce_bad.stderr), (
+            f"r3_contexit_nondec must fail decreases check (0 -> 0), got:\n{r_ce_bad.stdout}\n{r_ce_bad.stderr}"
+        )
 
         # 3. invhead.sdr & invheadcont.sdr: both must identically reject invariant after x <- 1; break in cond,
         # and a valid cond-break keeping invariant must still verify with post-loop ensures.

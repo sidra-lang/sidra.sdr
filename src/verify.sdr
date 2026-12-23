@@ -101,6 +101,8 @@ use core.{
     TmMatch,
     TmMakeData,
     TmGetTag,
+    JoinContract,
+    JoinSpec,
     FunDef,
     GlobalValDef,
     CoreProgram,
@@ -158,6 +160,11 @@ use verify.solver.{
     ObResult,
     ObProved, ObFailed, ObUnknown, obStatusStr, obVerdictStr,
     SymState,
+    JoinIncoming,
+    JoinVerifyKind,
+    JvkForward,
+    JvkLoopRec,
+    JoinVerifyEntry,
     VerifyCtx, CallFacts,
     isInternalVarName,
     eachWhileNoErr,
@@ -327,6 +334,8 @@ def newVerifyCtx(
         vcUnfoldStack: Nil, vcOldState: None, vcQuantLets: None,
         vcCurFn: "", vcCurFnMod: "", vcCurFnIsPub: false, vcCurDecExpr: None, vcCurDecVal: None,
         vcActiveInvAdts: Nil,
+        vcJoins: cell Nil,
+        vcLastJumped: cell false,
         vcSolver: session, vcTimeoutMs: if (timeoutMs < 100) 100 else timeoutMs,
         vcCheckImplicit: checkImplicit,
         vcNextSym: cell 0, vcPendingObsRev: cell Nil,
@@ -892,35 +901,7 @@ def evalTermNode(ctx: VerifyCtx, st: SymState, t: TaggedTerm, emitObs: Bool): (S
                 None -> (st1, None),
             }
         },
-        TmMakeCls(vd, cls, body) -> {
-            if (strStartsWith(vd.vname, ".try_while_") && emitObs && ctx.vcCurFn != cls.clsEntry) {
-                let hasExplicitInv = match mapGet(ctx.vcSpecs, cls.clsEntry) {
-                    Some(cspec) -> {
-                        let inner = match cspec.fsBody.tnode {
-                            TmMakeCls(_, _, b) -> b,
-                            _ -> cspec.fsBody,
-                        };
-                        match inner.tnode {
-                            TmBlock(Cons(firstStmt, _)) -> match firstStmt.tnode {
-                                TmApplyDir(avd, _) -> avd.vname == "assume" || avd.vname == "$gs$assume",
-                                _ -> false,
-                            },
-                            _ -> false,
-                        }
-                    },
-                    None -> false,
-                };
-                if (!hasExplicitInv) {
-                    recordUnknownReason(
-                        ctx, "invariant", t.tspan,
-                        "while loop containing `?` in `" + ctx.vcCurFn + "` has no `invariant`",
-                        "missing_loop_invariant",
-                        "add an explicit `invariant` clause to verify loops containing `?`"
-                    )
-                }
-            };
-            evalTerm(ctx, st, body, emitObs)
-        },
+        TmMakeCls(_, _, body) -> evalTerm(ctx, st, body, emitObs),
         TmApplyCls(callee, args) -> {
             let (st1, _) = evalTerm(ctx, st, callee, emitObs);
             let (st2, argVals) = evalArgs(ctx, st1, args, emitObs, false);
@@ -1002,8 +983,8 @@ def evalTermNode(ctx: VerifyCtx, st: SymState, t: TaggedTerm, emitObs: Bool): (S
         TmIf(c, th, el) -> evalIf(ctx, st, schemeBody(t.tscm), c, th, el, emitObs),
         TmMatch(scrut, arms) -> evalMatch(ctx, st, schemeBody(t.tscm), scrut, arms, emitObs),
         TmWhile(cond, body) -> evalWhile(ctx, st, t.tspan, cond, body, emitObs),
-        TmJoin(_, _) -> (st, None),
-        TmJump(_, _) -> (st, None),
+        TmJoin(js, entryBody) -> evalJoin(ctx, st, t.tspan, schemeBody(t.tscm), js, entryBody, emitObs),
+        TmJump(jnm, args) -> evalJump(ctx, st, t.tspan, jnm, args, emitObs),
         TmApplyDir(vd, args) -> evalApplyDir(ctx, st, t.tspan, schemeBody(t.tscm), vd.vname, args, emitObs),
     }
 def mergeBranchLocs(
@@ -1095,13 +1076,30 @@ def evalIf(
     el: TaggedTerm,
     emitObs: Bool
 ): (SymState, Option String) = {
-    let (st1, cv) = evalTerm(ctx, st, c, emitObs);
-    match cv {
+    let (st1, cv) = { ctx.vcLastJumped <- false; evalTerm(ctx, st, c, emitObs) };
+    if (@ctx.vcLastJumped) (st1, None)
+    else match cv {
         Some(cs) -> {
+            ctx.vcLastJumped <- false;
             let stThenIn = stWithPath(st1, cs);
             let (stThenOut, tv) = evalTerm(ctx, stThenIn, th, emitObs);
+            let thenJumped = @ctx.vcLastJumped;
+            ctx.vcLastJumped <- false;
             let stElseIn = stWithHeapFrom(stThenOut, st1, st1.stVars, stThenOut.stDecls, Cons(smtNot(cs), st1.stPath));
             let (stElseOut, ev) = evalTerm(ctx, stElseIn, el, emitObs);
+            let elseJumped = @ctx.vcLastJumped;
+            if (thenJumped && elseJumped) {
+                ctx.vcLastJumped <- true;
+                (stElseOut, None)
+            } else if (thenJumped) {
+                ctx.vcLastJumped <- false;
+                (stElseOut, ev)
+            } else if (elseJumped) {
+                ctx.vcLastJumped <- false;
+                let stKeep = stWithHeapFrom(stElseOut, stThenOut, st1.stVars, stElseOut.stDecls, stThenOut.stPath);
+                (stKeep, tv)
+            } else {
+            ctx.vcLastJumped <- false;
 
             // Merge modified Cells, MutArrays, Vecs (len+mem), and Maps (dom+vals+size)
             let mergedCells = mergeBranchLocs(
@@ -1151,19 +1149,36 @@ def evalIf(
                     } else (stMerged, None),
                 _ -> (stMerged, None),
             }
+            }
         },
         None -> {
             // Even when condition is unmodeled, verify BOTH branches so no obligations are missed;
             // only havoc Cells/MutArrays actually mutated in at least one branch!
-            let (stT, _) = evalTerm(ctx, st1, th, emitObs);
-            let (stE, _) = evalTerm(ctx, stWithHeapFrom(stT, st1, st1.stVars, stT.stDecls, st1.stPath), el, emitObs);
-            let modCells = collectModifiedBranchLocs(st1.stCells, stT.stCells, stE.stCells);
-            let modArrs0 = collectModifiedBranchLocs(st1.stArrMems, stT.stArrMems, stE.stArrMems);
-            let modLens = collectModifiedBranchLocs(st1.stArrLens, stT.stArrLens, stE.stArrLens);
-            let modDoms = collectModifiedBranchLocs(st1.stMapDoms, stT.stMapDoms, stE.stMapDoms);
-            let modArrs = foldl(listAppend(modLens, modDoms), modArrs0, addUnique);
-            let stHavoc = havocLocs(ctx, stWithHeapFrom(stE, st1, st1.stVars, stE.stDecls, st1.stPath), modCells, modArrs, "if");
-            (stHavoc, None)
+            ctx.vcLastJumped <- false;
+            let (stT, tv) = evalTerm(ctx, st1, th, emitObs);
+            let tJumped = @ctx.vcLastJumped;
+            ctx.vcLastJumped <- false;
+            let (stE, ev) = evalTerm(ctx, stWithHeapFrom(stT, st1, st1.stVars, stT.stDecls, st1.stPath), el, emitObs);
+            let eJumped = @ctx.vcLastJumped;
+            if (tJumped && eJumped) {
+                ctx.vcLastJumped <- true;
+                (stE, None)
+            } else if (tJumped) {
+                ctx.vcLastJumped <- false;
+                (stE, ev)
+            } else if (eJumped) {
+                ctx.vcLastJumped <- false;
+                (stWithHeapFrom(stE, stT, st1.stVars, stE.stDecls, stT.stPath), tv)
+            } else {
+                ctx.vcLastJumped <- false;
+                let modCells = collectModifiedBranchLocs(st1.stCells, stT.stCells, stE.stCells);
+                let modArrs0 = collectModifiedBranchLocs(st1.stArrMems, stT.stArrMems, stE.stArrMems);
+                let modLens = collectModifiedBranchLocs(st1.stArrLens, stT.stArrLens, stE.stArrLens);
+                let modDoms = collectModifiedBranchLocs(st1.stMapDoms, stT.stMapDoms, stE.stMapDoms);
+                let modArrs = foldl(listAppend(modLens, modDoms), modArrs0, addUnique);
+                let stHavoc = havocLocs(ctx, stWithHeapFrom(stE, st1, st1.stVars, stE.stDecls, st1.stPath), modCells, modArrs, "if");
+                (stHavoc, None)
+            }
         },
     }
 }
@@ -1195,6 +1210,7 @@ def evalMatch(
             None -> None,
         };
     let armResultsRev: Cell (List (Option String, Option String, Option String)) = cell Nil;
+    let liveArmsRev: Cell (List (SymState, Option String, Option String)) = cell Nil;
     let anyMut = cell false;
 
     forEach(arms, (arm: CoreArm) -> {
@@ -1208,6 +1224,7 @@ def evalMatch(
             None -> stPat,
         };
         let armVars = bindPatEffectVars(arm.caPat, st1.stVars);
+        ctx.vcLastJumped <- false;
         let (stAfterGuard, guardCondOpt) = match arm.caGuard {
             Some(g) -> {
                 let (sg, gv) = evalTerm(ctx, stAfterPat, g, emitObs);
@@ -1246,29 +1263,41 @@ def evalMatch(
             },
             None -> (stAfterPat, Some("true")),
         };
+        let guardJumped = @ctx.vcLastJumped;
         let fullArmCond = andOptCond(patCondOpt, guardCondOpt);
         let reachCondOpt = reach(fullArmCond);
-        let armPrePathLen = listLen(stAfterGuard.stPath);
-        let (stBodyOut, bodyVal) = evalTerm(ctx, stAfterGuard, arm.caBody, emitObs);
-        metaSt <- stBodyOut;
-        // Propagate branch-local facts (e.g. `let` equalities & callee `ensures`) guarded by arm reach condition
-        let extraCnt = listLen(stBodyOut.stPath) - armPrePathLen;
-        if (extraCnt > 0) {
-            match reachCondOpt {
-                Some(rcond) -> bodyFacts <- prependGuardedPrefix(stBodyOut.stPath, extraCnt, rcond, @bodyFacts),
-                None -> (),
+        if (guardJumped) {
+            metaSt <- stAfterGuard;
+            ctx.vcLastJumped <- false
+        } else {
+            let armPrePathLen = listLen(stAfterGuard.stPath);
+            ctx.vcLastJumped <- false;
+            let (stBodyOut, bodyVal) = evalTerm(ctx, stAfterGuard, arm.caBody, emitObs);
+            let armJumped = @ctx.vcLastJumped;
+            ctx.vcLastJumped <- false;
+            metaSt <- stBodyOut;
+            if (!armJumped) {
+                liveArmsRev <- Cons((stBodyOut, reachCondOpt, bodyVal), @liveArmsRev);
+                // Propagate branch-local facts (e.g. `let` equalities & callee `ensures`) guarded by arm reach condition
+                let extraCnt = listLen(stBodyOut.stPath) - armPrePathLen;
+                if (extraCnt > 0) {
+                    match reachCondOpt {
+                        Some(rcond) -> bodyFacts <- prependGuardedPrefix(stBodyOut.stPath, extraCnt, rcond, @bodyFacts),
+                        None -> (),
+                    }
+                };
+                // Check if arm modified cells or arrays
+                let mc: Cell (List String) = cell Nil;
+                let ma: Cell (List String) = cell Nil;
+                let oc = cell false;
+                match arm.caGuard { Some(g) -> scanEffectsInTerm(ctx, g, armVars, mc, ma, oc), None -> () };
+                scanEffectsInTerm(ctx, arm.caBody, armVars, mc, ma, oc);
+                if (@oc || match (@mc, @ma) { (Nil, Nil) -> false, _ -> true }) {
+                    anyMut <- true
+                };
+                armResultsRev <- Cons((fullArmCond, reachCondOpt, bodyVal), @armResultsRev)
             }
         };
-        // Check if arm modified cells or arrays
-        let mc: Cell (List String) = cell Nil;
-        let ma: Cell (List String) = cell Nil;
-        let oc = cell false;
-        match arm.caGuard { Some(g) -> scanEffectsInTerm(ctx, g, armVars, mc, ma, oc), None -> () };
-        scanEffectsInTerm(ctx, arm.caBody, armVars, mc, ma, oc);
-        if (@oc || match (@mc, @ma) { (Nil, Nil) -> false, _ -> true }) {
-            anyMut <- true
-        };
-        armResultsRev <- Cons((fullArmCond, reachCondOpt, bodyVal), @armResultsRev);
         // Even an unconditional match must exclude later arms. Their
         // guards were never evaluated and cannot contribute facts.
         match fullArmCond {
@@ -1278,6 +1307,18 @@ def evalMatch(
     });
 
     let finalMeta = @metaSt;
+    match @liveArmsRev {
+        Nil -> {
+            ctx.vcLastJumped <- true;
+            (finalMeta, None)
+        },
+        Cons((onlySt, _, onlyVal), Nil) -> {
+            ctx.vcLastJumped <- false;
+            let stSingle = stWithHeapFrom(finalMeta, onlySt, st1.stVars, finalMeta.stDecls, onlySt.stPath);
+            (stSingle, onlyVal)
+        },
+        _ -> {
+    ctx.vcLastJumped <- false;
     let stBaseOut = stWithHeapFrom(finalMeta, st1, st1.stVars, finalMeta.stDecls, listAppend(@bodyFacts, @guardPath));
     let stOut0 =
         if (@anyMut) havocLocs(ctx, stBaseOut, assocKeysUnique(st1.stCells), assocKeysUnique(st1.stArrMems), "match")
@@ -1326,14 +1367,18 @@ def evalMatch(
             (stMerged, Some(dstSym))
         } else (stOut0, None)
     } else (stOut0, None)
+        },
+    }
 }
 def evalBlock(ctx: VerifyCtx, st: SymState, stmts: List TaggedTerm, emitObs: Bool): (SymState, Option String) =
     match stmts {
         Nil -> (st, Some("#x00000000")),
         Cons(last, Nil) -> evalTerm(ctx, st, last, emitObs),
         Cons(h, r) -> {
+            ctx.vcLastJumped <- false;
             let (st1, _) = evalTerm(ctx, st, h, emitObs);
-            evalBlock(ctx, st1, r, emitObs)
+            if (@ctx.vcLastJumped) (st1, None)
+            else evalBlock(ctx, st1, r, emitObs)
         },
     }
 def evalArgs(
@@ -3687,70 +3732,576 @@ def assumeLoopInvariants(ctx: VerifyCtx, st: SymState, invs: List (Span, TaggedT
         let (stOut, iv) = evalTerm(ctx, cur, ie, false);
         match iv { Some(is) -> stWithPath(stOut, is), None -> stOut }
     })
-def extractLoopBackEdgeGuardsAcc(tm: TaggedTerm, includeBreak: Bool, outRev: Cell (List TaggedTerm)): Void = match tm.tnode {
-    TmBin(OpAnd, l, r) -> {
-        extractLoopBackEdgeGuardsAcc(l, includeBreak, outRev);
-        extractLoopBackEdgeGuardsAcc(r, includeBreak, outRev)
-    },
-    TmUn(UnNot, inner) -> match inner.tnode {
-        TmApplyDir(vd, Cons(cArg, Nil)) if (vd.vname == "cellGet" || vd.vname == "$gs$cellGet") -> match cArg.tnode {
-            TmVar(nm) if (
-                strStartsWith(nm, ".try_ret_")
-                || (includeBreak && (strStartsWith(nm, ".loop_brk_") || strStartsWith(nm, ".for_brk_")))
-            ) ->
-                outRev <- Cons(tm, @outRev),
-            _ -> (),
-        },
-        _ -> (),
-    },
-    TmMatch(scrut, _) -> match scrut.tnode {
-        TmApplyDir(vd, Cons(cArg, Nil)) if (vd.vname == "cellGet" || vd.vname == "$gs$cellGet") -> match cArg.tnode {
-            TmVar(nm) if (strStartsWith(nm, ".try_ret_")) ->
-                outRev <- Cons(tm, @outRev),
-            _ -> (),
-        },
-        _ -> (),
-    },
-    _ -> (),
+def lookupVerifyJoin(joins: List JoinVerifyEntry, nm: String): Option JoinVerifyEntry = match joins {
+    Nil -> None,
+    Cons(e, rest) -> if (e.jvName == nm) Some(e) else lookupVerifyJoin(rest, nm),
 }
 
-def extractLoopBackEdgeGuards(cond: TaggedTerm, includeBreak: Bool): List TaggedTerm = {
-    let outRev = cell Nil;
-    extractLoopBackEdgeGuardsAcc(cond, includeBreak, outRev);
-    listRev(@outRev)
+def findEnclosingLoopForJump(joins: List JoinVerifyEntry, targetNm: String): Option JoinVerifyEntry = {
+    let seenTarget = cell false;
+    let hit: Cell (Option JoinVerifyEntry) = cell None;
+    forEach(joins, (e: JoinVerifyEntry) -> match @hit {
+        Some(_) -> (),
+        None ->
+            if (!@seenTarget) {
+                if (e.jvName == targetNm) seenTarget <- true
+                else match e.jvKind {
+                    JvkLoopRec { jrParams: _, jrInvs: _, jrDecOpt: _, jrDecBefore: _, jrBrkJoinOpt: _, jrAfterJoinOpt: _, jrSawEarlyExit: _, jrModCells: _, jrModArrs: _, jrMissingInvHint: _, jrEntrySt: _ } -> hit <- Some(e),
+                    _ -> (),
+                }
+            },
+    });
+    // Only return the loop if `targetNm` actually sits strictly outside that loop!
+    let targetOutside = cell false;
+    let passedLoop = cell false;
+    match @hit {
+        None -> None,
+        Some(lp) -> {
+            forEach(joins, (e: JoinVerifyEntry) -> {
+                if (@passedLoop && e.jvName == targetNm) targetOutside <- true;
+                if (e.jvName == lp.jvName) passedLoop <- true
+            });
+            if (@targetOutside) Some(lp) else None
+        },
+    }
 }
 
-def narrowStateWithGuards(ctx: VerifyCtx, st0: SymState, guards: List TaggedTerm): SymState =
-    foldl(guards, st0, (curSt, gTm) -> {
-        let (stNext, gValOpt) = evalTerm(ctx, curSt, gTm, false);
-        match gValOpt {
-            Some(gs) -> stWithPath(stNext, gs),
-            None -> stNext,
+def takePathDelta(path: List String, baseLen: Int): List String = {
+    let n = listLen(path) - baseLen;
+    if (n <= 0) Nil
+    else {
+        let rev = cell Nil;
+        let cur = cell path;
+        let rem = cell n;
+        while (@rem > 0) {
+            match @cur {
+                Cons(h, t) -> { rev <- Cons(h, @rev); cur <- t; rem <- @rem - 1 },
+                Nil -> rem <- 0,
+            }
+        };
+        listRev(@rev)
+    }
+}
+
+def conjPathList(items: List String): String = match items {
+    Nil -> "true",
+    Cons(x, Nil) -> x,
+    xs -> "(and " + strJoin(xs, " ") + ")",
+}
+
+def disjPathList(items: List String): String = match items {
+    Nil -> "false",
+    Cons(x, Nil) -> x,
+    xs -> "(or " + strJoin(xs, " ") + ")",
+}
+
+def bindJoinParamsInSym(ctx: VerifyCtx, st: SymState, params: List VarDecl, args: List (Option String)): SymState = {
+    let cur = cell st;
+    forEachZip(params, args, (vd: VarDecl, avOpt: Option String) -> {
+        let vty = schemeBody(vd.vscm);
+        cur <- match avOpt {
+            Some(exprStr) ->
+                if (inQuantifier(ctx) || isMutableContainerType(vty)) {
+                    stWithVar(@cur, vd.vname, SymModeled(exprStr))
+                } else match typeToSmtSort(vty) {
+                    Some(sort) -> {
+                        let sym = freshSym(ctx, vd.vname);
+                        let decl = SmtDeclConst(sym, sort);
+                        let eq = "(= " + sym + " " + exprStr + ")";
+                        stWithVar(
+                            stWithDeclsAndPath(@cur, Cons(decl, (@cur).stDecls), Cons(eq, (@cur).stPath)),
+                            vd.vname, SymModeled(sym)
+                        )
+                    },
+                    None -> stWithVar(@cur, vd.vname, SymModeled(exprStr)),
+                },
+            None -> stWithVar(@cur, vd.vname, SymUnmodeled),
         }
-    })
-
-def termWritesTryRetCellBound(tm: TaggedTerm, localTryCells: List String): Bool = match tm.tnode {
-    TmMakeCls(vd, _, cont) ->
-        termWritesTryRetCellBound(
-            cont,
-            if (strStartsWith(vd.vname, ".try_ret_")) Cons(vd.vname, localTryCells) else localTryCells
-        ),
-    TmLet(vd, rhs, body) ->
-        termWritesTryRetCellBound(rhs, localTryCells)
-        || termWritesTryRetCellBound(
-            body,
-            if (strStartsWith(vd.vname, ".try_ret_")) Cons(vd.vname, localTryCells) else localTryCells
-        ),
-    TmApplyDir(vd, Cons(cArg, _)) if (vd.vname == "cellSet" || vd.vname == "$gs$cellSet") ->
-        match cArg.tnode {
-            TmVar(nm) if (strStartsWith(nm, ".try_ret_") && !listContainsStr(localTryCells, nm)) -> true,
-            _ -> anyChild(tm, c -> termWritesTryRetCellBound(c, localTryCells)),
-        },
-    _ -> anyChild(tm, c -> termWritesTryRetCellBound(c, localTryCells)),
+    });
+    @cur
 }
 
-def termWritesTryRetCell(tm: TaggedTerm): Bool =
-    termWritesTryRetCellBound(tm, Nil)
+def bindFreshJoinParamsInSym(ctx: VerifyCtx, st: SymState, params: List VarDecl): SymState = {
+    let cur = cell st;
+    forEach(params, (vd: VarDecl) -> {
+        let vty = schemeBody(vd.vscm);
+        cur <- match typeToSmtSort(vty) {
+            Some(sort) -> {
+                let sym = freshSym(ctx, vd.vname);
+                let decl = SmtDeclConst(sym, sort);
+                let (d1, p1) = addTypeRangeInvariants(ctx, sym, vty, Cons(decl, (@cur).stDecls), (@cur).stPath);
+                stWithVar(stWithDeclsAndPath(@cur, d1, p1), vd.vname, SymModeled(sym))
+            },
+            None -> stWithVar(@cur, vd.vname, SymUnmodeled),
+        }
+    });
+    @cur
+}
+
+def buildIteChainOpt(deltasAndVals: List (String, Option String), isBoolTy: Bool): Option String = match deltasAndVals {
+    Nil -> None,
+    Cons((_, vLast), Nil) -> vLast,
+    Cons((d, vOpt), rest) -> match (vOpt, buildIteChainOpt(rest, isBoolTy)) {
+        (Some(v), Some(vr)) ->
+            if (v == vr) Some(v)
+            else if (isBoolTy) Some(smtBoolIte(d, v, vr))
+            else Some("(ite " + d + " " + v + " " + vr + ")"),
+        _ -> None,
+    },
+}
+
+def listNthOptStr(xs: List (Option String), idx: Int): Option String = match xs {
+    Nil -> None,
+    Cons(x, rest) -> if (idx == 0) x else listNthOptStr(rest, idx - 1),
+}
+
+def mergeIncomingJoinStates(
+    ctx: VerifyCtx,
+    baseSt: SymState,
+    latestDecls: List SmtDecl,
+    latestUserVars: List (String, String),
+    params: List VarDecl,
+    incomingRev: List JoinIncoming
+): SymState = {
+    let incoming = listRev(incomingRev);
+    match incoming {
+        Nil -> baseSt,
+        Cons(only, Nil) -> {
+            let st1 = stWithHeapFrom(only.jiSt, only.jiSt, baseSt.stVars, latestDecls, only.jiSt.stPath);
+            bindJoinParamsInSym(ctx, st1, params, only.jiArgs)
+        },
+        _ -> {
+            let allKnown = all(incoming, (ji: JoinIncoming) -> ji.jiIsKnownReach);
+            if (!allKnown) {
+                let stH = havocLocs(ctx, stWithDeclsPathUsers(baseSt, latestDecls, baseSt.stPath, latestUserVars), assocKeysUnique(baseSt.stCells), assocKeysUnique(baseSt.stArrMems), "join");
+                bindFreshJoinParamsInSym(ctx, stH, params)
+            } else {
+                let deltas = listMap(incoming, (ji: JoinIncoming) -> conjPathList(takePathDelta(ji.jiSt.stPath, ji.jiBasePathLen)));
+                let mergedCells = cell baseSt.stCells;
+                forEach(assocKeysUnique(baseSt.stCells), loc -> {
+                    let isNonScalar = match assocLookup(baseSt.stLocSorts, loc) { Some(LocNonScalar) -> true, _ -> false };
+                    let vals = listMap(incoming, (ji: JoinIncoming) -> match assocLookup(ji.jiSt.stCells, loc) {
+                        Some(CellKnown(s)) -> Some(s),
+                        _ -> None,
+                    });
+                    let pairs = listMap(incoming, (ji: JoinIncoming) ->
+                        (conjPathList(takePathDelta(ji.jiSt.stPath, ji.jiBasePathLen)), match assocLookup(ji.jiSt.stCells, loc) { Some(CellKnown(s)) -> Some(s), _ -> None })
+                    );
+                    let allSame = match vals {
+                        Cons(Some(v0), rest) -> all(rest, vo -> match vo { Some(v) -> v == v0, None -> false }),
+                        _ -> false,
+                    };
+                    if (allSame) {
+                        match vals {
+                            Cons(Some(v0), _) -> mergedCells <- assocSet(@mergedCells, loc, CellKnown(v0)),
+                            _ -> (),
+                        }
+                    } else if (isNonScalar) {
+                        mergedCells <- assocSet(@mergedCells, loc, CellUnknownNonScalar)
+                    } else {
+                        match buildIteChainOpt(pairs, false) {
+                            Some(expr) -> mergedCells <- assocSet(@mergedCells, loc, CellKnown(expr)),
+                            None -> mergedCells <- assocSet(@mergedCells, loc, CellUnknownNonScalar),
+                        }
+                    }
+                });
+                let mergedArrs = cell baseSt.stArrMems;
+                forEach(assocKeysUnique(baseSt.stArrMems), loc -> {
+                    let isNonScalar = match assocLookup(baseSt.stLocSorts, loc) { Some(LocNonScalar) -> true, _ -> false };
+                    let pairs = listMap(incoming, (ji: JoinIncoming) ->
+                        (conjPathList(takePathDelta(ji.jiSt.stPath, ji.jiBasePathLen)), match assocLookup(ji.jiSt.stArrMems, loc) { Some(ArrMemKnown(s)) -> Some(s), _ -> None })
+                    );
+                    if (isNonScalar) mergedArrs <- assocSet(@mergedArrs, loc, ArrMemNonScalar)
+                    else match buildIteChainOpt(pairs, false) {
+                        Some(expr) -> mergedArrs <- assocSet(@mergedArrs, loc, ArrMemKnown(expr)),
+                        None -> mergedArrs <- assocSet(@mergedArrs, loc, ArrMemNonScalar),
+                    }
+                });
+                let mergedPath = Cons(disjPathList(deltas), baseSt.stPath);
+                let mTags = foldl(incoming, baseSt.stDataTags, (acc, ji: JoinIncoming) -> listAppend(ji.jiSt.stDataTags, acc));
+                let mCtorTags = foldl(incoming, baseSt.stDataCtorTags, (acc, ji: JoinIncoming) -> listAppend(ji.jiSt.stDataCtorTags, acc));
+                let mFields = foldl(incoming, baseSt.stDataFields, (acc, ji: JoinIncoming) -> listAppend(ji.jiSt.stDataFields, acc));
+                let stBase0 = stWithHeapCellsArrs(baseSt, latestDecls, @mergedCells, @mergedArrs, mergedPath, latestUserVars);
+                let stBase = stWithData(stBase0, latestDecls, mergedPath, mTags, mCtorTags, mFields);
+                let cur = cell stBase;
+                let pIdx = cell 0;
+                forEach(params, (vd: VarDecl) -> {
+                    let idx = @pIdx;
+                    pIdx <- idx + 1;
+                    let vty = schemeBody(vd.vscm);
+                    let isBoolTy = match vty { TyCon("Bool") -> true, _ -> false };
+                    let pairs = listMap(incoming, (ji: JoinIncoming) ->
+                        (conjPathList(takePathDelta(ji.jiSt.stPath, ji.jiBasePathLen)), listNthOptStr(ji.jiArgs, idx))
+                    );
+                    cur <-
+                        if (!inQuantifier(ctx) && !isPureSmtIteType(ctx, vty) && !isStringType(vty) && isModeledValueType(ctx, vty, Nil)) {
+                            let dstSym = freshSym(ctx, vd.vname);
+                            let decls0 = Cons(SmtDeclConst(dstSym, SmtBv(32)), (@cur).stDecls);
+                            let (decls1, path1) = addTypeRangeInvariants(ctx, dstSym, vty, decls0, (@cur).stPath);
+                            let stC0 = stWithDeclsAndPath(@cur, decls1, path1);
+                            let stC1 = foldl(pairs, stC0, (accSt: SymState, (gCond, argOpt)) -> match argOpt {
+                                Some(argSym) -> equateCompositeUnderGuard(ctx, accSt, gCond, dstSym, argSym, vty),
+                                None -> accSt,
+                            });
+                            stWithVar(stC1, vd.vname, SymModeled(dstSym))
+                        } else match buildIteChainOpt(pairs, isBoolTy) {
+                            Some(exprStr) ->
+                                if (inQuantifier(ctx) || isMutableContainerType(vty)) stWithVar(@cur, vd.vname, SymModeled(exprStr))
+                                else match typeToSmtSort(vty) {
+                                    Some(sort) -> {
+                                        let sym = freshSym(ctx, vd.vname);
+                                        stWithVar(stWithDeclsAndPath(@cur, Cons(SmtDeclConst(sym, sort), (@cur).stDecls), Cons("(= " + sym + " " + exprStr + ")", (@cur).stPath)), vd.vname, SymModeled(sym))
+                                    },
+                                    None -> stWithVar(@cur, vd.vname, SymModeled(exprStr)),
+                                },
+                            None -> stWithVar(@cur, vd.vname, SymUnmodeled),
+                        }
+                });
+                @cur
+            }
+        },
+    }
+}
+
+def evalJump(
+    ctx: VerifyCtx,
+    st: SymState,
+    sp: Span,
+    jnm: String,
+    args: List TaggedTerm,
+    emitObs: Bool
+): (SymState, Option String) = {
+    let (st1, argVals) = evalArgs(ctx, st, args, emitObs, false);
+    let joins = @ctx.vcJoins;
+    match lookupVerifyJoin(joins, jnm) {
+        None -> { ctx.vcLastJumped <- true; (st1, None) },
+        Some(entry) -> match entry.jvKind {
+            JvkForward { jfIncoming, jfBaseSt } -> {
+                // If jumping strictly out of an enclosing loop, apply loop break / early-exit contract rules.
+                let baseLen = match findEnclosingLoopForJump(joins, jnm) {
+                    Some(lp) -> match lp.jvKind {
+                        JvkLoopRec { jrParams: _, jrInvs, jrDecOpt: _, jrDecBefore: _, jrBrkJoinOpt, jrAfterJoinOpt, jrSawEarlyExit, jrModCells: _, jrModArrs: _, jrMissingInvHint: _, jrEntrySt } -> {
+                            let isBrk = match jrBrkJoinOpt { Some(bn) -> bn == jnm, None -> false };
+                            let isAfter = match jrAfterJoinOpt { Some(an) -> an == jnm, None -> false };
+                            if (isBrk) {
+                                ctx.vcLastJumped <- false;
+                                let _ = checkLoopInvariants(
+                                    ctx, st1, jrInvs, "invariant_preserve",
+                                    "loop invariant may not be preserved by loop body in `" + ctx.vcCurFn + "`", emitObs
+                                );
+                                ()
+                            } else if (!isAfter) {
+                                jrSawEarlyExit <- true
+                            };
+                            listLen(jrEntrySt.stPath)
+                        },
+                        _ -> listLen(jfBaseSt.stPath),
+                    },
+                    None -> listLen(jfBaseSt.stPath),
+                };
+                jfIncoming <- Cons(JoinIncoming {
+                    jiSt: st1,
+                    jiArgs: argVals,
+                    jiBasePathLen: baseLen,
+                    jiIsKnownReach: true,
+                }, @jfIncoming);
+                ctx.vcLastJumped <- true;
+                (st1, None)
+            },
+            JvkLoopRec { jrParams, jrInvs, jrDecOpt, jrDecBefore, jrBrkJoinOpt: _, jrAfterJoinOpt: _, jrSawEarlyExit: _, jrModCells: _, jrModArrs: _, jrMissingInvHint, jrEntrySt: _ } -> {
+                let stBound = bindJoinParamsInSym(ctx, st1, jrParams, argVals);
+                ctx.vcLastJumped <- false;
+                match @jrDecBefore {
+                    Some((dsp, de, dvBefore)) -> {
+                        let (stD1, dvAfter) = evalTerm(ctx, stBound, de, false);
+                        let decZero = bvZero(typeBitWidth(schemeBody(de.tscm)));
+                        let stepGoal = match (dvBefore, dvAfter) {
+                            (Some(db), Some(da)) -> Some("(and (bvsge " + db + " " + decZero + ") (bvslt " + da + " " + db + "))"),
+                            _ -> None,
+                        };
+                        if (emitObs) {
+                            dischargeOptGoal(
+                                ctx, stD1, "decreases", dsp,
+                                "loop `decreases` measure may be negative or may not strictly decrease in `" + ctx.vcCurFn + "`",
+                                stepGoal, jrMissingInvHint
+                            )
+                        }
+                    },
+                    None -> match jrDecOpt {
+                        Some((dsp, _)) if (emitObs) ->
+                            // Prove the back-edge unreachable; otherwise fail closed because no `decreases` snapshot is active.
+                            dischargeObligation(
+                                ctx, stBound, "decreases", dsp,
+                                "loop `decreases` measure could not be checked on back-edge in `" + ctx.vcCurFn + "`",
+                                "false",
+                                Some("back-edge reached without an active `decreases` snapshot")
+                            ),
+                        _ -> (),
+                    },
+                };
+                ctx.vcLastJumped <- false;
+                let _ = checkLoopInvariants(
+                    ctx, stBound, jrInvs, "invariant_preserve",
+                    "loop invariant may not be preserved by loop body in `" + ctx.vcCurFn + "`", emitObs
+                );
+                ctx.vcLastJumped <- true;
+                (st1, None)
+            },
+        },
+    }
+}
+
+def evalJoinLoopRec(
+    ctx: VerifyCtx,
+    st: SymState,
+    sp: Span,
+    resTy: Type,
+    loopSpec: JoinSpec,
+    entryBody: TaggedTerm,
+    brkJoinOpt: Option String,
+    afterJoinOpt: Option String,
+    emitObs: Bool
+): (SymState, Option String) = {
+    let _ = resTy;
+    let (invs, decOpt) = match loopSpec.jsContract {
+        Some(jc) -> (jc.jcInvariants, jc.jcDecreases),
+        None -> (Nil, None),
+    };
+    let modCellsCell: Cell (List String) = cell Nil;
+    let modArrsCell: Cell (List String) = cell Nil;
+    let hasOpaque = cell false;
+    scanEffectsInTerm(ctx, loopSpec.jsBody, st.stVars, modCellsCell, modArrsCell, hasOpaque);
+    let modCells = if (@hasOpaque) assocKeysUnique(st.stCells) else @modCellsCell;
+    let modArrs = if (@hasOpaque) assocKeysUnique(st.stArrMems) else @modArrsCell;
+    let missingInvHint: Option String = match (invs, modCells, modArrs) {
+        (Nil, Cons(_, _), _) -> Some("loop modifies mutable state without an `invariant`"),
+        (Nil, _, Cons(_, _)) -> Some("loop modifies a `MutArray` without an `invariant`"),
+        _ -> None,
+    };
+
+    // 1. Base case: invariants hold on entry.
+    let stInitEnd = match entryBody.tnode {
+        TmJump(jnm, initArgs) if (jnm == loopSpec.jsName) -> {
+            let (stA, aVals) = evalArgs(ctx, st, initArgs, emitObs, false);
+            let stB = bindJoinParamsInSym(ctx, stA, loopSpec.jsParams, aVals);
+            checkLoopInvariants(
+                ctx, stB, invs, "invariant_init",
+                "loop invariant may not hold on entry in `" + ctx.vcCurFn + "`", emitObs
+            )
+        },
+        _ -> checkLoopInvariants(
+            ctx, st, invs, "invariant_init",
+            "loop invariant may not hold on entry in `" + ctx.vcCurFn + "`", emitObs
+        ),
+    };
+
+    // 2. Inductive step: havoc modified cells/arrays, bind fresh SSA params, assume invariants.
+    let stStep0 = havocLocs(ctx, stWithDeclsPathUsers(st, stInitEnd.stDecls, st.stPath, stInitEnd.stUserVars), modCells, modArrs, "loop");
+    let stStep1 = assumeLoopInvariants(ctx, bindFreshJoinParamsInSym(ctx, stStep0, loopSpec.jsParams), invs);
+    // Sample `decreases` once at loop header (matching CoreSidra.VCG `sampleLoopHeaderDec`)
+    // without requiring non-negativity on 0-trip exits; every reachable back-edge enforces
+    // `dec_header >= 0 && dec_next < dec_header`.
+    let (stStepD, decHeaderOpt) = match decOpt {
+        None -> (stStep1, None),
+        Some((dsp, de)) -> {
+            let (stD0, dv) = evalContractTerm(ctx, stStep1, de);
+            (stWithDeclsAndPath(stStep1, stD0.stDecls, stD0.stPath), Some((dsp, de, dv)))
+        },
+    };
+    let decBeforeCell: Cell (Option (Span, TaggedTerm, Option String)) = cell decHeaderOpt;
+    let sawEarlyExit: Cell Bool = cell false;
+    let savedJoins = @ctx.vcJoins;
+    ctx.vcJoins <- Cons(JoinVerifyEntry {
+        jvName: loopSpec.jsName,
+        jvKind: JvkLoopRec {
+            jrParams: loopSpec.jsParams,
+            jrInvs: invs,
+            jrDecOpt: decOpt,
+            jrDecBefore: decBeforeCell,
+            jrBrkJoinOpt: brkJoinOpt,
+            jrAfterJoinOpt: afterJoinOpt,
+            jrSawEarlyExit: sawEarlyExit,
+            jrModCells: modCells,
+            jrModArrs: modArrs,
+            jrMissingInvHint: missingInvHint,
+            jrEntrySt: stStep0,
+        },
+    }, savedJoins);
+    ctx.vcLastJumped <- false;
+    let (stAfterBody, bodyVal) = evalTerm(ctx, stStepD, loopSpec.jsBody, emitObs);
+    let bodyJumped = @ctx.vcLastJumped;
+    ctx.vcJoins <- savedJoins;
+    match invs {
+        Nil if (emitObs && @sawEarlyExit) ->
+            recordUnknownReason(
+                ctx, "invariant", sp,
+                "while loop containing `?` in `" + ctx.vcCurFn + "` has no `invariant`",
+                "missing_loop_invariant",
+                "add an explicit `invariant` clause to verify loops containing `?`"
+            ),
+        _ -> (),
+    };
+    ctx.vcLastJumped <- bodyJumped;
+    (stAfterBody, bodyVal)
+}
+
+def evalJoin(
+    ctx: VerifyCtx,
+    st: SymState,
+    sp: Span,
+    resTy: Type,
+    js: JoinSpec,
+    entryBody: TaggedTerm,
+    emitObs: Bool
+): (SymState, Option String) = {
+    let savedJoins = @ctx.vcJoins;
+    if (js.jsIsRec) {
+        evalJoinLoopRec(ctx, st, sp, resTy, js, entryBody, None, None, emitObs)
+    } else {
+        // Recognize `join $after = ... in join $brk = jump $after in joinrec $loop ...` (from `lowerWhileJoin` ContractKeep).
+        let isAfterBrkLoop = match js.jsParams {
+            Nil -> match entryBody.tnode {
+                TmJoin(brkSpec, inner) if (!brkSpec.jsIsRec && match brkSpec.jsParams { Nil -> true, _ -> false }) ->
+                    match (brkSpec.jsBody.tnode, inner.tnode) {
+                        (TmJump(tgtNm, Nil), TmJoin(loopSpec, _)) if (tgtNm == js.jsName && loopSpec.jsIsRec) -> true,
+                        _ -> false,
+                    },
+                _ -> false,
+            },
+            _ -> false,
+        };
+        let isBrkLoop = !isAfterBrkLoop && match entryBody.tnode {
+            TmJoin(loopSpec, _) if (loopSpec.jsIsRec) ->
+                (match js.jsParams { Nil -> true, _ -> false }),
+            _ -> false,
+        };
+        if (isAfterBrkLoop) {
+            match entryBody.tnode {
+                TmJoin(brkSpec, inner) -> match inner.tnode {
+                    TmJoin(loopSpec, loopEntry) -> {
+                        let afterIn: Cell (List JoinIncoming) = cell Nil;
+                        let brkIn: Cell (List JoinIncoming) = cell Nil;
+                        let e1 = JoinVerifyEntry { jvName: js.jsName, jvKind: JvkForward { jfIncoming: afterIn, jfBaseSt: st } };
+                        let e2 = JoinVerifyEntry { jvName: brkSpec.jsName, jvKind: JvkForward { jfIncoming: brkIn, jfBaseSt: st } };
+                        ctx.vcJoins <- Cons(e2, Cons(e1, savedJoins));
+                        let (stLoop, _) = evalJoinLoopRec(ctx, st, sp, resTy, loopSpec, loopEntry, Some(brkSpec.jsName), Some(js.jsName), emitObs);
+                        // Forward all break arrivals to `$after` (skipping double invariant check).
+                        forEach(listRev(@brkIn), (ji: JoinIncoming) -> {
+                            afterIn <- Cons(ji, @afterIn)
+                        });
+                        ctx.vcJoins <- savedJoins;
+                        match @afterIn {
+                            Nil -> { ctx.vcLastJumped <- true; (stLoop, None) },
+                            inc -> {
+                                let stMerged = mergeIncomingJoinStates(ctx, st, stLoop.stDecls, stLoop.stUserVars, js.jsParams, inc);
+                                ctx.vcLastJumped <- false;
+                                evalTerm(ctx, stMerged, js.jsBody, emitObs)
+                            },
+                        }
+                    },
+                    _ -> (st, None),
+                },
+                _ -> (st, None),
+            }
+        } else if (isBrkLoop) {
+            match entryBody.tnode {
+                TmJoin(loopSpec, loopEntry) -> {
+                    let brkIn: Cell (List JoinIncoming) = cell Nil;
+                    ctx.vcJoins <- Cons(JoinVerifyEntry { jvName: js.jsName, jvKind: JvkForward { jfIncoming: brkIn, jfBaseSt: st } }, savedJoins);
+                    let (stLoop, loopVal) = evalJoinLoopRec(ctx, st, sp, resTy, loopSpec, loopEntry, Some(js.jsName), None, emitObs);
+                    let loopJumped = @ctx.vcLastJumped;
+                    ctx.vcJoins <- savedJoins;
+                    match @brkIn {
+                        Nil -> { ctx.vcLastJumped <- loopJumped; (stLoop, loopVal) },
+                        inc -> {
+                            let stMerged = mergeIncomingJoinStates(ctx, st, stLoop.stDecls, stLoop.stUserVars, js.jsParams, inc);
+                            ctx.vcLastJumped <- false;
+                            evalTerm(ctx, stMerged, js.jsBody, emitObs)
+                        },
+                    }
+                },
+                _ -> (st, None),
+            }
+        } else {
+            let incoming: Cell (List JoinIncoming) = cell Nil;
+            ctx.vcJoins <- Cons(JoinVerifyEntry { jvName: js.jsName, jvKind: JvkForward { jfIncoming: incoming, jfBaseSt: st } }, savedJoins);
+            ctx.vcLastJumped <- false;
+            let (stEntry, entryVal) = evalTerm(ctx, st, entryBody, emitObs);
+            let entryJumped = @ctx.vcLastJumped;
+            ctx.vcJoins <- savedJoins;
+            match @incoming {
+                Nil -> {
+                    ctx.vcLastJumped <- entryJumped;
+                    (stEntry, entryVal)
+                },
+                inc -> {
+                    let stMerged = mergeIncomingJoinStates(ctx, st, stEntry.stDecls, stEntry.stUserVars, js.jsParams, inc);
+                    ctx.vcLastJumped <- false;
+                    let (stJs, jsVal) = evalTerm(ctx, stMerged, js.jsBody, emitObs);
+                    let jsJumped = @ctx.vcLastJumped;
+                    if (entryJumped && jsJumped) {
+                        ctx.vcLastJumped <- true;
+                        (stJs, None)
+                    } else if (entryJumped) {
+                        ctx.vcLastJumped <- false;
+                        (stJs, jsVal)
+                    } else if (jsJumped) {
+                        ctx.vcLastJumped <- false;
+                        (stWithHeapFrom(stJs, stEntry, st.stVars, stJs.stDecls, stEntry.stPath), entryVal)
+                    } else {
+                        ctx.vcLastJumped <- false;
+                        let baseLen = listLen(st.stPath);
+                        let incDeltas = listMap(listRev(inc), (ji: JoinIncoming) -> conjPathList(takePathDelta(ji.jiSt.stPath, ji.jiBasePathLen)));
+                        let incCond = disjPathList(incDeltas);
+                        let entryDelta = conjPathList(takePathDelta(stEntry.stPath, baseLen));
+                        let mergedCells = mergeBranchLocs(
+                            st.stCells, st.stLocSorts, stJs.stCells, stEntry.stCells, incCond,
+                            v -> match v { CellKnown(s) -> Some(s), CellUnknownNonScalar -> None },
+                            CellKnown, CellUnknownNonScalar
+                        );
+                        let mergedArrs = mergeBranchLocs(
+                            st.stArrMems, st.stLocSorts, stJs.stArrMems, stEntry.stArrMems, incCond,
+                            v -> match v { ArrMemKnown(s) -> Some(s), ArrMemNonScalar -> None },
+                            ArrMemKnown, ArrMemNonScalar
+                        );
+                        let mutLenLocs = listAppend(st.stVecLocs, assocKeysUnique(st.stMapDoms));
+                        let mergedLens = mergeBranchLens(st.stArrLens, mutLenLocs, stJs.stArrLens, stEntry.stArrLens, incCond);
+                        let mergedDoms = mergeBranchMapDoms(st.stMapDoms, stJs.stMapDoms, stEntry.stMapDoms, incCond);
+                        let mergedPath0 = Cons(disjPathList([incCond, entryDelta]), st.stPath);
+                        let mergedPath = prependGuardedPrefix(stJs.stPath, listLen(stJs.stPath) - baseLen, incCond, mergedPath0);
+                        let stOutBase = stWithHeapFrom(stJs, st, st.stVars, stJs.stDecls, mergedPath);
+                        let stOut0 = stWithHeapCellsArrs(stOutBase, stJs.stDecls, mergedCells, mergedArrs, mergedPath, stJs.stUserVars);
+                        let stOut1 = stWithContainerHeap(stOut0, stJs.stDecls, mergedLens, mergedArrs, mergedDoms, mergedPath);
+                        let stOut = stWithData(
+                            stOut1, stJs.stDecls, mergedPath,
+                            listAppend(stJs.stDataTags, stEntry.stDataTags),
+                            listAppend(stJs.stDataCtorTags, stEntry.stDataCtorTags),
+                            listAppend(stJs.stDataFields, stEntry.stDataFields)
+                        );
+                        let isBoolRes = match resTy { TyCon("Bool") -> true, _ -> false };
+                        match (jsVal, entryVal) {
+                            (Some(jsS), Some(enS)) ->
+                                if (jsS == enS) (stOut, Some(jsS))
+                                else if (isBoolRes) (stOut, Some(smtBoolIte(incCond, jsS, enS)))
+                                else if (isPureSmtIteType(ctx, resTy) || isStringType(resTy)) (stOut, Some("(ite " + incCond + " " + jsS + " " + enS + ")"))
+                                else if (!inQuantifier(ctx) && isModeledValueType(ctx, resTy, Nil)) {
+                                    let dstSym = freshSym(ctx, "join_comp");
+                                    let decls0 = Cons(SmtDeclConst(dstSym, SmtBv(32)), stOut.stDecls);
+                                    let (decls1, path1c) = addTypeRangeInvariants(ctx, dstSym, resTy, decls0, stOut.stPath);
+                                    let stC0 = stWithDeclsAndPath(stOut, decls1, path1c);
+                                    let stC1 = equateCompositeUnderGuard(ctx, stC0, incCond, dstSym, jsS, resTy);
+                                    let stC2 = equateCompositeUnderGuard(ctx, stC1, smtNot(incCond), dstSym, enS, resTy);
+                                    let stC3 = propagateTrustedJoin(ctx, stC2, dstSym, [jsS, enS], resTy);
+                                    (stC3, Some(dstSym))
+                                } else (stOut, None),
+                            _ -> (stOut, None),
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
 
 def evalWhile(
     ctx: VerifyCtx,
@@ -3778,16 +4329,6 @@ def evalWhile(
         (Nil, _, Cons(_, _)) -> Some("loop modifies a `MutArray` without an `invariant`"),
         _ -> None,
     };
-    match invs {
-        Nil if (emitObs && (termWritesTryRetCell(cond) || termWritesTryRetCell(actualBody))) ->
-            recordUnknownReason(
-                ctx, "invariant", sp,
-                "while loop containing `?` in `" + ctx.vcCurFn + "` has no `invariant`",
-                "missing_loop_invariant",
-                "add an explicit `invariant` clause to verify loops containing `?`"
-            ),
-        _ -> (),
-    };
 
     // 1. Base case: invariants hold on entry (also check invariant well-formedness, chaining proved invariants sequentially)
     let stInitEnd = checkLoopInvariants(
@@ -3804,9 +4345,6 @@ def evalWhile(
         None -> stStep2,
     };
 
-    // Carry the measure together with its defining state. A contract can
-    // introduce fresh symbols (including shared scalar expressions), but
-    // evaluating it must not change the loop body's heap or bindings.
     let (stBodyIn, decBeforeOpt) = match @decOpt {
         Some((dsp, de)) -> {
             let (stD0, dv) = evalContractTerm(ctx, stStep3, de);
@@ -3826,18 +4364,11 @@ def evalWhile(
 
     // Execute loop body symbolically
     let (stAfterBody, _) = evalTerm(ctx, stBodyIn, actualBody, emitObs);
-    // `decreases` only applies when taking the back-edge (exclude both `?` early-return and `break`).
-    let backEdgeGuards = extractLoopBackEdgeGuards(cond, true);
-    let stBackEdge = narrowStateWithGuards(ctx, stAfterBody, backEdgeGuards);
-    // `break` exits to the post-loop path where `invs` are assumed, so ONLY `?` early-return
-    // (which immediately returns from the enclosing function) may skip `invariant_preserve`.
-    let tryRetGuards = extractLoopBackEdgeGuards(cond, false);
-    let stNoEarlyRet = narrowStateWithGuards(ctx, stAfterBody, tryRetGuards);
 
-    // Check decreases strictly decreased after iteration (only when taking the back-edge)
+    // Check decreases strictly decreased after iteration
     match decBeforeOpt {
         Some((dsp, de, dvBefore)) -> {
-            let (stD1, dvAfter) = evalTerm(ctx, stBackEdge, de, false);
+            let (stD1, dvAfter) = evalTerm(ctx, stAfterBody, de, false);
             let stepGoal = match (dvBefore, dvAfter) {
                 (Some(db), Some(da)) -> Some("(bvslt " + da + " " + db + ")"),
                 _ -> None,
@@ -3853,9 +4384,9 @@ def evalWhile(
         None -> (),
     };
 
-    // Check invariants preserved after iteration (across both back-edge and `break` exit paths)
+    // Check invariants preserved after iteration
     let stPresEnd = checkLoopInvariants(
-        ctx, stNoEarlyRet, invs, "invariant_preserve",
+        ctx, stAfterBody, invs, "invariant_preserve",
         "loop invariant may not be preserved by loop body in `" + ctx.vcCurFn + "`", emitObs
     );
 
@@ -3867,6 +4398,7 @@ def evalWhile(
         Some(cs) -> stWithPath(stPost2, "(not " + cs + ")"),
         None -> stPost2,
     };
+    let _ = sp;
     (stPost3, Some("#x00000000"))
 }
 
