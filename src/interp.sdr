@@ -31,7 +31,7 @@ use infer.{AdtInfo, buildPairMap}
 use core.{
     TaggedTerm, CoreArm,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
-    TmBin, TmUn, TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
+    TmBin, TmUn, TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch, TmMakeData, TmGetTag,
     FunDef, ExternDef, CoreProgram, isTypeConcrete
 }
 use core.ir.{unifyTypesInto, RstSpec, RstRejected, MonoReplCtx}
@@ -1006,26 +1006,163 @@ pub def evalFnCall(
     }
 }
 
-def evalArms(
+data EvalRes {
+    EvVal(Val),
+    EvJump(String, List Val),
+}
+
+def bindJoinParams(
+    params: List VarDecl,
+    argVals: List Val,
+    acc: List (String, Val)
+): Result (List (String, Val)) InterpErr = match (params, argVals) {
+    (Nil, Nil) -> Ok(acc),
+    (Cons(vd, ps), Cons(v, vs)) -> bindJoinParams(ps, vs, Cons((vd.vname, v), acc)),
+    _ -> Err(InterpRuntimeErr("join jump arity mismatch")),
+}
+
+def evalArmsFlow(
     st: InterpState,
     locals: List (String, Val),
     scrut: Val,
     arms: List CoreArm
-): Result Val InterpErr = match arms {
+): Result EvalRes InterpErr = match arms {
     Nil -> Err(InterpRuntimeErr("non-exhaustive match failure")),
     Cons(arm, rest) -> match matchCorePat(interpPatHooks(st), arm.caPat, scrut, locals) {
         PprMatch(armLocals) -> match arm.caGuard {
-            None -> evalTerm(st, armLocals, arm.caBody),
+            None -> evalTermFlow(st, armLocals, arm.caBody),
             Some(g) -> match evalTerm(st, armLocals, g)? {
-                VBool(true) -> evalTerm(st, armLocals, arm.caBody),
-                _ -> evalArms(st, locals, scrut, rest),
+                VBool(true) -> evalTermFlow(st, armLocals, arm.caBody),
+                _ -> evalArmsFlow(st, locals, scrut, rest),
             },
         },
-        _ -> evalArms(st, locals, scrut, rest),
+        _ -> evalArmsFlow(st, locals, scrut, rest),
     },
 }
 
 pub def evalTerm(st: InterpState, locals: List (String, Val), tm: TaggedTerm): Result Val InterpErr =
+    match evalTermFlow(st, locals, tm)? {
+        EvVal(v) -> Ok(v),
+        EvJump(lbl, _) -> Err(InterpRuntimeErr("non-tail or uncaught jump to join label '" + lbl + "'")),
+    }
+
+def evalBlockFlow(
+    st: InterpState,
+    locals: List (String, Val),
+    es: List TaggedTerm
+): Result EvalRes InterpErr = match es {
+    Nil -> Ok(EvVal(VUnit)),
+    Cons(last, Nil) -> evalTermFlow(st, locals, last),
+    Cons(h, rest) -> {
+        let _ = evalTerm(st, locals, h)?;
+        evalBlockFlow(st, locals, rest)
+    },
+}
+
+def evalTermFlow(st: InterpState, locals: List (String, Val), tm: TaggedTerm): Result EvalRes InterpErr =
+    match tm.tnode {
+        TmBlock(es) -> evalBlockFlow(st, locals, es),
+        TmMakeCls(vd, spec, body) -> {
+            let capCell: Cell (List (String, Val)) = cell Nil;
+            let snap = if (isReplActive(st)) Some((cloneValMap(st.isGlobals), snapshotFnMap(st), snapshotExternMap(st))) else None;
+            let preCap = captureFvs(spec.clsFvs, locals, st);
+            let clsFdOpt = lookupInterpFn(st, spec.clsEntry);
+            let staticFvTys =
+                if (isReplActive(st)) {
+                    let fvdList = match clsFdOpt { Some(cfd) -> cfd.fnFvs, None -> Nil };
+                    let outRev: Cell (List (String, Type)) = cell Nil;
+                    let usePosCap = listLen(fvdList) == listLen(preCap);
+                    let posIdx = cell 0;
+                    forEach(fvdList, fvd -> {
+                        let stTy = schemeBody(fvd.vscm);
+                        let vOpt =
+                            if (usePosCap) {
+                                let targetIdx = @posIdx;
+                                posIdx <- targetIdx + 1;
+                                let curI = cell 0;
+                                findMap(preCap, entry -> {
+                                    let i = @curI;
+                                    curI <- i + 1;
+                                    if (i == targetIdx) { let (_, vv) = entry; Some(vv) } else None
+                                })
+                            } else assocLookup(preCap, fvd.vname);
+                        let chosen =
+                            if (isTypeConcrete(stTy)) {
+                                match stTy {
+                                    TyVoid -> match vOpt {
+                                        Some(VUnit) -> Some(TyVoid),
+                                        Some(vv) -> valRuntimeTypeOptDepth(st.isProg.coreAdtReg, vv, 0),
+                                        None -> Some(TyVoid),
+                                    },
+                                    _ -> Some(stTy),
+                                }
+                            } else match vOpt {
+                                Some(vv) -> valRuntimeTypeOptDepth(st.isProg.coreAdtReg, vv, 0),
+                                None -> None,
+                            };
+                        match chosen {
+                            Some(t) -> outRev <- Cons((fvd.vname, t), @outRev),
+                            None -> (),
+                        }
+                    });
+                    listRev(@outRev)
+                } else Nil;
+            let clsVal = VClosure(spec.clsEntry, clsFdOpt, capCell, snap, st.isCurGen, staticFvTys);
+            let localsWithSelf = Cons((vd.vname, clsVal), locals);
+            capCell <- captureFvs(spec.clsFvs, localsWithSelf, st);
+            evalTermFlow(st, localsWithSelf, body)
+        },
+        TmLet(vd, valTerm, body) -> {
+            let v = evalTerm(st, locals, valTerm)?;
+            if (vd.vname == ".script_last") {
+                st.isScriptLast <- Some((v, schemeBody(valTerm.tscm)))
+            };
+            evalTermFlow(st, Cons((vd.vname, v), locals), body)
+        },
+        TmIf(c, t, e) -> match evalTerm(st, locals, c)? {
+            VBool(true) -> evalTermFlow(st, locals, t),
+            VBool(false) -> evalTermFlow(st, locals, e),
+            _ -> Err(InterpRuntimeErr("if condition did not evaluate to Bool")),
+        },
+        TmMatch(scrut, arms) -> {
+            let sv = evalTerm(st, locals, scrut)?;
+            evalArmsFlow(st, locals, sv, arms)
+        },
+        TmJoin(js, entryBody) -> {
+            // Iterative join/joinrec evaluation with O(1) host stack depth.
+            let curTerm = cell entryBody;
+            let curLocals = cell locals;
+            let enteredRhs = cell false;
+            let done = cell false;
+            let outRes: Cell (Result EvalRes InterpErr) = cell Ok(EvVal(VUnit));
+            while (!@done) {
+                match evalTermFlow(st, @curLocals, @curTerm) {
+                    Ok(EvJump(lbl, argVals)) if (lbl == js.jsName && (js.jsIsRec || !@enteredRhs)) -> {
+                        match bindJoinParams(js.jsParams, argVals, locals) {
+                            Ok(nextLocals) -> {
+                                enteredRhs <- true;
+                                curLocals <- nextLocals;
+                                curTerm <- js.jsBody
+                            },
+                            Err(e) -> { outRes <- Err(e); done <- true },
+                        }
+                    },
+                    other -> { outRes <- other; done <- true },
+                }
+            };
+            @outRes
+        },
+        TmJump(lbl, args) -> {
+            let avs = evalTermList(st, locals, args)?;
+            Ok(EvJump(lbl, avs))
+        },
+        _ -> match evalTermVal(st, locals, tm) {
+            Ok(v) -> Ok(EvVal(v)),
+            Err(e) -> Err(e),
+        },
+    }
+
+def evalTermVal(st: InterpState, locals: List (String, Val), tm: TaggedTerm): Result Val InterpErr =
     match tm.tnode {
         TmLit(l) -> match l {
             LitInt(n) -> Ok(VInt(n)),
@@ -1236,9 +1373,14 @@ pub def evalTerm(st: InterpState, locals: List (String, Val), tm: TaggedTerm): R
                 None -> Ok(VUnit),
             }
         },
+        TmJoin(_, _) -> evalTerm(st, locals, tm),
+        TmJump(lbl, _) -> Err(InterpRuntimeErr("non-tail jump to join label '" + lbl + "'")),
         TmMatch(scrut, arms) -> {
             let sv = evalTerm(st, locals, scrut)?;
-            evalArms(st, locals, sv, arms)
+            match evalArmsFlow(st, locals, sv, arms)? {
+                EvVal(v) -> Ok(v),
+                EvJump(lbl, _) -> Err(InterpRuntimeErr("non-tail jump to join label '" + lbl + "'")),
+            }
         },
         TmMakeData(adtName, tag, fields, _, _) -> {
             let fvs = evalTermList(st, locals, fields)?;
