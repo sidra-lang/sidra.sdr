@@ -1421,7 +1421,11 @@ assert m_entry, "missing @__sdr_fn_entryState in l1_exported_eff post-O2 IR"
 entry_body = m_entry.group(1)
 eff_op_calls = re.findall(r'[^\n]*call [^\n]*eff_op[^\n]*', entry_body)
 assert not eff_op_calls, f"exported L1 entryState must inline away all eff_op calls post-O2:\n{eff_op_calls}\n{entry_body}"
-assert all(not call_has_noinline(c, opt_ni) for c in re.findall(r'call [^\n]*', entry_body) if "gc_safepoint_slow" not in c and "gc_alloc_" not in c), (
+assert all(
+    not call_has_noinline(c, opt_ni)
+    for c in re.findall(r'call [^\n]*', entry_body)
+    if "gc_safepoint_slow" not in c and "gc_alloc_" not in c and "__sdr_tlab_alloc_" not in c
+), (
     f"exported L1 entryState kept unexpected noinline call (inline or #attr) post-O2:\n{entry_body}"
 )
 PYEOF
@@ -1976,5 +1980,257 @@ if [ "$NST_OUT" != "NESTED:42" ]; then
     echo "FAIL [nested_two_cu]: got $NST_OUT" >&2
     exit 1
 fi
+
+echo "=== 13. Preserve noalias on fcLoopDepth == 0 TLAB allocs across safepoints ==="
+cat > "$TMP_DIR/tlab_noalias_hoist.sdr" << 'EOF'
+use std.eff.{State, runState}
+use std.conc.{fiberScope, scopeSpawn, fiberAwait, fiberYield}
+use std.str.intToStr
+
+extern "gc_minor_collection_count" def minorCount(): Int
+extern "gc_major_collection_count" def majorCount(): Int
+
+data BoxNode {
+    BNEmpty,
+    BNVal(Int, BoxNode),
+}
+
+// Pure leaf constructor with pure intrinsic arithmetic: MUST still inline TLAB.
+pub def mkPairArith(a: Int, b: Int): BoxNode = BNVal(a + 1, BNVal(b * 2, BNEmpty))
+
+// Small non-tail self-recursive helper with a stack-allocated `cell`:
+// stack/container `cellNew` MUST NOT disable inlineable masked TLAB for `BNVal`.
+pub def recurNode(n: Int, acc: BoxNode): BoxNode =
+    if (n <= 0) acc
+    else {
+        let k = cell n;
+        let next = BNVal(@k, acc);
+        let result = recurNode(n - 1, next);
+        if (n == 42) next else result
+    }
+
+// Small heap Cell allocator: MUST keep noinline on TLAB so callers preserve `noalias`.
+pub def makeCell(x: Int): Cell Int = cell x
+
+def hotStateNoAlloc(n: Int): Int / {State Int} = {
+    let i = cell 0;
+    while (@i < n) {
+        let cur = State.get();
+        State.put(cur + @i);
+        i <- @i + 1
+    };
+    State.get()
+}
+
+pub def entryStateNoAlloc(n: Int): Int = {
+    let (res, _) = runState(0, () -> hotStateNoAlloc(n));
+    res
+}
+
+// Scannable Cell<BoxNode> allocated outside loop, mutated alongside concurrent nursery GC pressure.
+pub def entryScannableState(n: Int): Int = {
+    let init = BNVal(0, BNEmpty);
+    let (res, finalNode) = runState(init, () -> {
+        let i = cell 0;
+        while (@i < n) {
+            let cur = State.get();
+            let v = match cur { BNVal(x, _) -> x, BNEmpty -> 0 };
+            State.put(BNVal(v + @i, cur));
+            i <- @i + 1
+        };
+        let endNode = State.get();
+        match endNode { BNVal(x, _) -> x, BNEmpty -> 0 }
+    });
+    let fv = match finalNode { BNVal(x, _) -> x, BNEmpty -> 0 };
+    res + fv
+}
+
+def main(): Void = {
+    let p = match mkPairArith(2, 3) { BNVal(a, BNVal(b, _)) -> a + b, _ -> 0 };
+    let rn = match recurNode(60, BNEmpty) { BNVal(v, _) -> v, BNEmpty -> 0 };
+    let c = makeCell(5);
+    let r1 = entryStateNoAlloc(200);
+    let m0 = minorCount();
+    let g0 = majorCount();
+    let r2 = fiberScope(s -> {
+        let f1 = scopeSpawn(s, () -> {
+            fiberYield();
+            entryScannableState(120)
+        });
+        let f2 = scopeSpawn(s, () -> {
+            let k = cell 0;
+            let acc = cell BNEmpty;
+            while (@k < 120) {
+                acc <- BNVal(@k, @acc);
+                if ((@k % 17) == 0) { fiberYield() };
+                k <- @k + 1
+            };
+            match @acc { BNVal(v, _) -> v, BNEmpty -> 0 }
+        });
+        fiberAwait(f1) + fiberAwait(f2)
+    });
+    let dm = minorCount() - m0;
+    let dg = majorCount() - g0;
+    printLn("NA_HOIST:" + intToStr(p) + ":" + intToStr(rn) + ":" + intToStr(@c) + ":" + intToStr(r1) + ":" + intToStr(r2) + ":gc=" + intToStr(dm) + ":" + intToStr(dg))
+}
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 --export entryStateNoAlloc --export entryScannableState -e "$TMP_DIR/tlab_noalias_hoist.sdr" -o "$TMP_DIR/tlab_noalias_hoist.ll"
+"$CC" -O2 -S -emit-llvm -Wno-override-module -x ir "$TMP_DIR/tlab_noalias_hoist.ll" -o "$TMP_DIR/tlab_noalias_hoist_opt.ll"
+"$PYTHON" - "$TMP_DIR/tlab_noalias_hoist.ll" "$TMP_DIR/tlab_noalias_hoist_opt.ll" << 'PYEOF'
+import re, sys
+pre_ir = open(sys.argv[1], encoding="utf-8").read()
+opt_ir = open(sys.argv[2], encoding="utf-8").read()
+
+def parse_noinline_attrs(ir):
+    return {
+        m.group(1)
+        for m in re.finditer(r'^attributes\s+(#\d+)\s*=\s*\{([^}]*)\}', ir, re.M)
+        if re.search(r'\bnoinline\b', m.group(2))
+    }
+
+def line_has_noinline(line, ni_attrs):
+    return bool(re.search(r'\bnoinline\b', line)) or any(r in ni_attrs for r in re.findall(r'(#\d+)\b', line))
+
+pre_ni = parse_noinline_attrs(pre_ir)
+
+# 1. Pure leaf constructor with arithmetic MUST still omit noinline
+m_leaf = re.search(r'^(define [^\n]*@"?__sdr_fn_mkPairArith"?\([^\n]*\{(?:.*?)^\})', pre_ir, re.M | re.S)
+assert m_leaf, "missing @__sdr_fn_mkPairArith in pre-O2 IR"
+leaf_tlab = re.findall(r'[^\n]*@__sdr_tlab_alloc_\w+[^\n]*', m_leaf.group(1))
+assert leaf_tlab and all(not line_has_noinline(c, pre_ni) for c in leaf_tlab), (
+    f"pure leaf mkPairArith MUST keep TLAB inlineable:\n{m_leaf.group(1)}"
+)
+
+# 1b. Non-tail self-recursive helper with stack-allocated `cell k` MUST keep masked TLAB inlineable
+m_rn = re.search(r'^(define [^\n]*@"?__sdr_fn_recurNode"?\([^\n]*\{(?:.*?)^\})', pre_ir, re.M | re.S)
+assert m_rn, "missing @__sdr_fn_recurNode in pre-O2 IR"
+rn_body = m_rn.group(1)
+assert "alloca i64" in rn_body, f"expected stack-allocated cell `alloca i64` in recurNode:\n{rn_body}"
+rn_tlab = re.findall(r'[^\n]*@__sdr_tlab_alloc_masked\w*[^\n]*', rn_body)
+assert rn_tlab and all(not line_has_noinline(c, pre_ni) for c in rn_tlab), (
+    f"recurNode with stack-allocated cell MUST keep masked TLAB inlineable:\n{rn_body}"
+)
+
+# 2. Small `makeCell` allocator MUST keep noinline so callers retain `noalias`
+m_mc = re.search(r'^(define [^\n]*@"?__sdr_fn_makeCell"?\([^\n]*\{(?:.*?)^\})', pre_ir, re.M | re.S)
+assert m_mc, "missing @__sdr_fn_makeCell in pre-O2 IR"
+mc_tlab = re.findall(r'[^\n]*@__sdr_tlab_alloc_\w+[^\n]*', m_mc.group(1))
+assert mc_tlab and all(line_has_noinline(c, pre_ni) for c in mc_tlab), (
+    f"makeCell MUST keep call-site noinline on TLAB:\n{m_mc.group(1)}"
+)
+
+# 3. Exported L1 State entryStateNoAlloc: pre-O2 keeps noinline on outer TLAB call,
+#    post-O2 preserves `noalias nonnull ptr` on @__sdr_tlab_alloc_atomic, inlines hotStateNoAlloc,
+#    and promotes `st: Cell Int` load to a loop PHI register across @gc_safepoint_slow().
+m_pre_entry = re.search(r'^(define [^\n]*@"?__sdr_fn_entryStateNoAlloc"?\([^\n]*\{(?:.*?)^\})', pre_ir, re.M | re.S)
+assert m_pre_entry, "missing @__sdr_fn_entryStateNoAlloc in pre-O2 IR"
+pre_entry_tlab = re.findall(r'[^\n]*@__sdr_tlab_alloc_\w+[^\n]*', m_pre_entry.group(1))
+assert pre_entry_tlab and all(line_has_noinline(c, pre_ni) for c in pre_entry_tlab), (
+    f"entryStateNoAlloc fcLoopDepth==0 TLAB calls MUST keep noinline:\n{m_pre_entry.group(1)}"
+)
+
+m_tlab_def = re.search(r'^define internal fastcc noalias nonnull ptr @__sdr_tlab_alloc_atomic\([^\n]*$', opt_ir, re.M)
+assert m_tlab_def, f"post-O2 IR lost `noalias nonnull ptr` on @__sdr_tlab_alloc_atomic:\n{opt_ir[:4000]}"
+
+m_opt_entry = re.search(r'^(define [^\n]*@"?__sdr_fn_entryStateNoAlloc"?\([^\n]*\{(?:.*?)^\})', opt_ir, re.M | re.S)
+assert m_opt_entry, "missing @__sdr_fn_entryStateNoAlloc in post-O2 IR"
+opt_entry = m_opt_entry.group(1)
+assert not re.search(r'call[^\n]*@"?__sdr_fn_hotStateNoAlloc', opt_entry), f"entryStateNoAlloc should inline hotStateNoAlloc:\n{opt_entry}"
+assert re.search(r'@__sdr_tlab_alloc_atomic\([^\n]*\)', opt_entry), f"expected @__sdr_tlab_alloc_atomic call in entryStateNoAlloc:\n{opt_entry}"
+assert re.search(r'phi i64\b', opt_entry), f"expected register-promoted phi i64 in entryStateNoAlloc:\n{opt_entry}"
+assert "load i64" not in opt_entry, f"unexpected load i64 in post-O2 entryStateNoAlloc (expected register PHI promotion):\n{opt_entry}"
+PYEOF
+
+check_na_out() {
+    _label="$1"
+    _out="$2"
+    _require_gc="$3"
+    case "$_out" in
+        NA_HOIST:9:42:5:19900:14399:gc=*:*)
+            _gc_part="${_out##*:gc=}"
+            _dm="${_gc_part%%:*}"
+            _dg="${_gc_part##*:}"
+            if [ "$_require_gc" = "1" ]; then
+                if [ "$_dm" -le 0 ] || [ "$_dg" -le 0 ]; then
+                    echo "FAIL [$_label]: expected minor>0 and major>0 GC cycles under stress, got $_out" >&2
+                    exit 1
+                fi
+            fi
+            ;;
+        *)
+            echo "FAIL [$_label]: unexpected output $_out" >&2
+            exit 1
+            ;;
+    esac
+}
+
+"$SIDRA_BIN" --no-project --no-cache -O2 --export entryStateNoAlloc --export entryScannableState --runtime "$SIDRA_RUNTIME" "$TMP_DIR/tlab_noalias_hoist.sdr" -o "$TMP_DIR/tlab_noalias_hoist$EXE_EXT"
+NA_OUT="$("$TMP_DIR/tlab_noalias_hoist$EXE_EXT")"
+check_na_out "tlab_noalias_hoist" "$NA_OUT" 0
+
+# Real ThinLTO link path (no --runtime, SIDRA_RUNTIME unset) when sibling libsidra_runtime_bc.a exists
+SIDRA_BIN_DIR="$(dirname "$SIDRA_BIN")"
+if [ "${IS_WIN:-0}" != "1" ] && [ -f "$SIDRA_BIN_DIR/libsidra_runtime_bc.a" ] && [ -f "$SIDRA_BIN_DIR/libsidra_runtime_bc.meta" ]; then
+    cat > "$TMP_DIR/clang-cap-lto.sh" << 'EOF'
+#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "$LTO_CMD_LOG"
+exec "$REAL_CC" "$@"
+EOF
+    chmod +x "$TMP_DIR/clang-cap-lto.sh"
+    : > "$TMP_DIR/lto_cmds.log"
+    env -u SIDRA_RUNTIME REAL_CC="$CC" LTO_CMD_LOG="$TMP_DIR/lto_cmds.log" CC="$TMP_DIR/clang-cap-lto.sh" \
+        "$SIDRA_BIN" --no-project --no-cache --release --export entryStateNoAlloc --export entryScannableState \
+        "$TMP_DIR/tlab_noalias_hoist.sdr" -o "$TMP_DIR/tlab_noalias_hoist_lto$EXE_EXT"
+    if ! grep -q "libsidra_runtime_bc.a" "$TMP_DIR/lto_cmds.log"; then
+        echo "FAIL [tlab_noalias_hoist_lto]: expected ThinLTO link against sibling libsidra_runtime_bc.a:" >&2
+        cat "$TMP_DIR/lto_cmds.log" >&2
+        exit 1
+    fi
+    if ! grep -q -- "-flto=thin" "$TMP_DIR/lto_cmds.log"; then
+        echo "FAIL [tlab_noalias_hoist_lto]: expected -flto=thin on ThinLTO compile/link command:" >&2
+        cat "$TMP_DIR/lto_cmds.log" >&2
+        exit 1
+    fi
+    NA_LTO_OUT="$("$TMP_DIR/tlab_noalias_hoist_lto$EXE_EXT")"
+    check_na_out "tlab_noalias_hoist_lto" "$NA_LTO_OUT" 0
+    # Verify ThinLTO binary kept the non-inlined TLAB call and promoted `st: Cell Int` load out of the loop.
+    DISASM_FILE="$TMP_DIR/tlab_noalias_hoist_lto.dis"
+    : > "$DISASM_FILE"
+    if command -v otool >/dev/null 2>&1; then
+        otool -tvV "$TMP_DIR/tlab_noalias_hoist_lto$EXE_EXT" > "$DISASM_FILE" 2>/dev/null || true
+    elif command -v objdump >/dev/null 2>&1; then
+        objdump -d "$TMP_DIR/tlab_noalias_hoist_lto$EXE_EXT" > "$DISASM_FILE" 2>/dev/null || true
+    elif command -v llvm-objdump >/dev/null 2>&1; then
+        llvm-objdump -d "$TMP_DIR/tlab_noalias_hoist_lto$EXE_EXT" > "$DISASM_FILE" 2>/dev/null || true
+    fi
+    if [ -s "$DISASM_FILE" ]; then
+        "$PYTHON" - "$DISASM_FILE" << 'PYEOF'
+import re, sys
+txt = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+m = re.search(r'(?:^[0-9a-f]+\s+<_*__sdr_fn_entryStateNoAlloc>:|^_*__sdr_fn_entryStateNoAlloc:)\n(.*?)(?=^(?:[0-9a-f]+\s+<|_*__sdr_|\Z))', txt, re.M | re.S)
+assert m, "missing __sdr_fn_entryStateNoAlloc in ThinLTO disassembly"
+fn = m.group(1)
+assert re.search(r'__sdr_tlab_alloc_atomic\b', fn), f"ThinLTO entryStateNoAlloc lost noinline __sdr_tlab_alloc_atomic call:\n{fn}"
+assert not re.search(r'__sdr_fn_hotStateNoAlloc\b', fn), f"ThinLTO entryStateNoAlloc failed to inline hotStateNoAlloc:\n{fn}"
+# Verify no 64-bit Cell payload reload inside entryStateNoAlloc (arm64 `ldr x*, [x0]` / x86_64 `mov (%reg), %reg`
+# after excluding the 32-bit `stw_requested` poll load).
+assert not re.search(r'\bldr\s+x\d+,\s*\[x0\]', fn), (
+    f"ThinLTO arm64 entryStateNoAlloc reloaded Cell payload from memory:\n{fn}"
+)
+# x86_64: `stw_requested` is loaded as 32-bit `mov (%rip), %e..`; a 64-bit reload from the Cell pointer uses `%r..`.
+after_tlab = fn.split("__sdr_tlab_alloc_atomic", 1)[1]
+assert not re.search(r'\bmovq?\s+\(%r(?:ax|bx|cx|dx|si|di|bp|8|9|10|11|12|13|14|15)\),\s*%r', after_tlab), (
+    f"ThinLTO x86_64 entryStateNoAlloc reloaded Cell payload from memory:\n{fn}"
+)
+PYEOF
+    fi
+fi
+
+# Force minor/major GC and nursery evacuation every loop iteration under --gc-verify + SIDRA_GC_STRESS
+"$SIDRA_BIN" --no-project --no-cache -O2 --gc-verify --export entryStateNoAlloc --export entryScannableState --runtime "$SIDRA_RUNTIME" "$TMP_DIR/tlab_noalias_hoist.sdr" -o "$TMP_DIR/tlab_noalias_hoist_gcv$EXE_EXT"
+NA_GCV_OUT="$(SIDRA_GC_STRESS=1 SIDRA_GC_STRESS_MAJOR=2 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$TMP_DIR/tlab_noalias_hoist_gcv$EXE_EXT")"
+check_na_out "tlab_noalias_hoist_gcv_stress" "$NA_GCV_OUT" 1
+echo "  $NA_GCV_OUT"
 
 echo "PASS [tlab_inline]: all per-function Fiber suspension & TLAB inlining tests passed"

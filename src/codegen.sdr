@@ -3150,12 +3150,15 @@ def genExprCore(
 
 // Pure numerical leaf loops (no calls, no heap allocations, no nested loops) omit the inner-loop
 // atomic safepoint poll so LLVM LoopVectorizer can auto-vectorize (NEON / AVX SIMD).
+def isStackOrContainerCellBind(mctx: ModEmitCtx, fctx: FnEmitCtx, bindName: String): Bool =
+    isStackAlloc(mctx.mcEscape, fctx.fcName, bindName) || isContainerCell(fctx, bindName)
+
 def isFreshAllocRhs(mctx: ModEmitCtx, fctx: FnEmitCtx, bindName: String, rhs: TaggedTerm): Bool = match rhs.tnode {
     TmApplyDir(fvd, _) if (!isShadowedBuiltinCall(mctx, fvd.vname)) -> match lookupBuiltinId(fvd.vname) {
         Some(BiArrayNew) -> true,
         Some(BiArrayNewZeroed) -> true,
         Some(BiArrayFreeze) -> true,
-        Some(BiCellNew) -> !isStackAlloc(mctx.mcEscape, fctx.fcName, bindName) && !isContainerCell(fctx, bindName),
+        Some(BiCellNew) -> !isStackOrContainerCellBind(mctx, fctx, bindName),
         _ -> false,
     },
     _ -> false,
@@ -3473,6 +3476,44 @@ def termHasCall(tm: TaggedTerm): Bool = match tm.tnode {
     TmApplyCls(_, _) -> true,
     TmApplyDir(vd, args) -> if (isPureBuiltinIntrinsic(vd.vname)) any(args, termHasCall) else true,
     _ -> anyChild(tm, termHasCall),
+}
+
+def isNonHeapCellNewRhs(mctx: ModEmitCtx, fctx: FnEmitCtx, bindName: String, rhs: TaggedTerm): Bool =
+    isStackOrContainerCellBind(mctx, fctx, bindName)
+    && match rhs.tnode {
+        TmApplyDir(fvd, _) if (!isShadowedBuiltinCall(mctx, fvd.vname)) ->
+            match lookupBuiltinId(fvd.vname) {
+                Some(BiCellNew) -> true,
+                _ -> false,
+            },
+        _ -> false,
+    }
+
+// Keep TLAB calls outside loops `noinline` when the enclosing function contains any
+// loop or non-self call / heap-allocating intrinsic (including heap `cellNew`), preserving
+// callee `noalias` return attributes across `@gc_safepoint_slow()` and cross-function inlining
+// while keeping small leaf constructors, stack/container `cell`s, and pure self-recursive
+// allocators (e.g. `mkChain`, `recurNode`) inlineable.
+def termHasNonSelfLoopOrCall(mctx: ModEmitCtx, fctx: FnEmitCtx, selfName: String, tm: TaggedTerm): Bool = match tm.tnode {
+    TmWhile(_, _) -> true,
+    TmJoin(js, _) -> js.jsIsRec || anyChild(tm, c -> termHasNonSelfLoopOrCall(mctx, fctx, selfName, c)),
+    TmLet(vd, val, body) ->
+        if (isNonHeapCellNewRhs(mctx, fctx, vd.vname, val)) {
+            let valHas = match val.tnode {
+                TmApplyDir(_, args) -> any(args, c -> termHasNonSelfLoopOrCall(mctx, fctx, selfName, c)),
+                _ -> termHasNonSelfLoopOrCall(mctx, fctx, selfName, val),
+            };
+            valHas || termHasNonSelfLoopOrCall(mctx, fctx, selfName, body)
+        } else {
+            termHasNonSelfLoopOrCall(mctx, fctx, selfName, val)
+            || termHasNonSelfLoopOrCall(mctx, fctx, selfName, body)
+        },
+    TmApplyCls(_, _) -> true,
+    TmApplyDir(vd, args) ->
+        if (vd.vname == selfName || (!isShadowedBuiltinCall(mctx, vd.vname) && isNonAllocLeafIntrinsic(vd.vname)))
+            any(args, c -> termHasNonSelfLoopOrCall(mctx, fctx, selfName, c))
+        else true,
+    _ -> anyChild(tm, c -> termHasNonSelfLoopOrCall(mctx, fctx, selfName, c)),
 }
 
 def isKnownNonCallbackRuntimeIntrinsic(name: String): Bool =
@@ -5003,11 +5044,13 @@ def emitTopLevelFunctionCore(
         if (mctx.mcUsesFibers) (mctx.mcIsLayoutOnly || mctx.mcDebug || mapContains(@mctx.mcMaySuspendFns, fd.fnName))
         else mapContains(@mctx.mcMaySuspendFns, fd.fnName);
     fctx.fcMaySuspend <- fnMaySuspend;
-    if (!mctx.mcIsLayoutOnly && !mctx.mcDebug && !fnMaySuspend && estimateTermWeight(fd.fnBody) <= 40) {
+    installContainerPlan(mctx, fctx, fd.fnName);
+    if (!mctx.mcIsLayoutOnly && !mctx.mcDebug && !fnMaySuspend
+        && estimateTermWeight(fd.fnBody) <= 40
+        && !termHasNonSelfLoopOrCall(mctx, fctx, fd.fnName, fd.fnBody)) {
         fctx.fcAllowTlabInline <- true
     };
     let emitExitSp = mapContains(@mctx.mcExitSafepoints, fd.fnName);
-    installContainerPlan(mctx, fctx, fd.fnName);
     installRegionPlans(mctx, fctx, fd.fnName);
     if (!mctx.mcIsLayoutOnly) {
         fctx.fcRefState <- Some(factInitFnState(
