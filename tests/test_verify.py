@@ -2212,12 +2212,13 @@ def _run_e1_e8(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_
         e4_j = json.loads(r_e4.stdout)
         assert e4_j["ok"] is True and e4_j["failed"] == 0 and e4_j["unknown"] == 0 and e4_j["proved"] >= 7, f"E4 unexpected: {e4_j}"
 
-        # Unmodeled Float return MUST report `unknown` without a fabricated counterexample, and failed counterexamples hide `.tmp*`/`.iff_*`
+        # Unmodeled return (transcendental `sin`) MUST report `unknown` without a fabricated counterexample, and failed counterexamples hide `.tmp*`/`.iff_*`
         e4_unmod = tmp / "e4_unmod_no_fake_ce.sdr"
         e4_unmod.write_text(
+            "use std.math.sin\n"
             "def halfFloat(x: Float): Float\n"
             "    ensures r -> r == x\n"
-            "= x\n"
+            "= sin(x)\n"
             "def main(): Void = ()\n",
             encoding="utf-8",
             newline="\n",
@@ -4545,6 +4546,7 @@ def main() -> int:
             pool.submit(_run_stdlib_list_fn_verify, sidra, z3_bin, repo_root),
             pool.submit(test_stage1b_builtin_verify_collision, sidra, z3_bin),
             pool.submit(test_d1_param_pat_verify, sidra, z3_bin),
+            pool.submit(test_verify_v2_phase1_qffp_and_json, sidra, runtime, z3_bin),
         ]
         stdlib_futs = [
             pool.submit(_verify_one_stdlib, sidra, z3_bin, sf)
@@ -5452,6 +5454,424 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
         )
         assert r_fw.returncode != 0, f"r6_framewrite unexpectedly passed verify:\n{r_fw.stdout}\n{r_fw.stderr}"
     print("PASS [ergonomics_break_invariant_soundness]: break/cond-break/continue invariant & decreases soundness verified")
+
+
+def test_verify_v2_phase1_qffp_and_json(sidra: str, runtime: str, z3_bin: str) -> None:
+    """PR-V1: QF_FP IEEE-754 SMT theory + AI-native --json schema v2 + invariant checklist."""
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_v2_p1_") as td:
+        tmp = Path(td)
+
+        # 1. Positive IEEE-754 Float/Float32, RNE rounding, predicates, casts, arrays, and structs
+        pos_f = tmp / "fp_positive.sdr"
+        pos_f.write_text(
+            "use std.math.{abs, sqrt, floor, ceil, fma, isNaN, isInfinite, isFinite, isNaNF32, isInfiniteF32, isFiniteF32}\n"
+            "\n"
+            "data Rect { x: Float, y: Float, w: Float, h: Float }\n"
+            "\n"
+            "verified def minFloat(a: Float, b: Float): Float\n"
+            "    requires !isNaN(a) && !isNaN(b)\n"
+            "    ensures r -> r <= a && r <= b && !isNaN(r)\n"
+            "= if (a <= b) a else b\n"
+            "\n"
+            "verified def maxFloat(a: Float, b: Float): Float\n"
+            "    requires !isNaN(a) && !isNaN(b)\n"
+            "    ensures r -> r >= a && r >= b && !isNaN(r)\n"
+            "= if (a >= b) a else b\n"
+            "\n"
+            "verified def clampFloat(lo: Float, hi: Float, x: Float): Float\n"
+            "    requires !isNaN(lo) && !isNaN(hi) && !isNaN(x) && lo <= hi\n"
+            "    ensures r -> lo <= r && r <= hi\n"
+            "= maxFloat(lo, minFloat(hi, x))\n"
+            "\n"
+            "verified def absManual(x: Float): Float\n"
+            "    requires !isNaN(x)\n"
+            "    ensures r -> r >= 0.0\n"
+            "= if (x < 0.0) -x else x\n"
+            "\n"
+            "verified def mathOps(x: Float): Bool\n"
+            "    requires isFinite(x)\n"
+            "    ensures r -> r\n"
+            "= abs(x) >= 0.0 && floor(x) <= x && x <= ceil(x)\n"
+            "\n"
+            "verified def sqrtNonNeg(x: Float): Float\n"
+            "    requires x >= 0.0\n"
+            "    ensures r -> r >= 0.0\n"
+            "= sqrt(x)\n"
+            "\n"
+            "verified def ieeeRneAndSignedZero(): Bool\n"
+            "    ensures r -> r\n"
+            "= {\n"
+            "    let zEq = (0.0 == -0.0);\n"
+            "    let zBitsDiff = (floatToBits64(0.0) != floatToBits64(-0.0));\n"
+            "    let rneDec = (0.1 + 0.2 != 0.3);\n"
+            "    let rneAbsorb = (1.0 + 1.0e-20 == 1.0);\n"
+            "    let f32TieEven = (floatToF32(16777217.0) == 16777216.0f32);\n"
+            "    let fmaExact = (fma(2.0, 3.0, 4.0) == 10.0);\n"
+            "    zEq && zBitsDiff && rneDec && rneAbsorb && f32TieEven && fmaExact\n"
+            "}\n"
+            "\n"
+            "verified def intFloatRoundTrip(n: Int): Int\n"
+            "    requires 0 <= n && n <= 1000\n"
+            "    ensures r -> r == n\n"
+            "= floatToInt(intToFloat(n))\n"
+            "\n"
+            "verified def bitsRoundTrip(x: Float): Bool\n"
+            "    requires !isNaN(x)\n"
+            "    ensures r -> r\n"
+            "= bits64ToFloat(floatToBits64(x)) == x\n"
+            "\n"
+            "verified def f32Preds(x: Float32): Bool\n"
+            "    requires isFiniteF32(x)\n"
+            "    ensures r -> r\n"
+            "= !isNaNF32(x) && !isInfiniteF32(x) && (x == x)\n"
+            "\n"
+            "verified def fpArrayZeroAndStore(x: Float): Float\n"
+            "    requires isFinite(x)\n"
+            "    ensures r -> r == x\n"
+            "= {\n"
+            "    let a: MutArray Float = arrayNewZeroed(2);\n"
+            "    assert(arrayGet(a, 0) == 0.0);\n"
+            "    arraySet(a, 1, x);\n"
+            "    arrayGet(a, 1)\n"
+            "}\n"
+            "\n"
+            "verified def makeRect(x: Float, y: Float, w: Float, h: Float): Rect\n"
+            "    requires !isNaN(w) && !isNaN(h)\n"
+            "    ensures r -> r.w >= 0.0 && r.h >= 0.0\n"
+            "= Rect { x: x, y: y, w: maxFloat(0.0, w), h: maxFloat(0.0, h) }\n"
+            "\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_pos = run([sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(pos_f)])
+        assert r_pos.returncode == 0, f"fp_positive failed:\n{r_pos.stdout}\n{r_pos.stderr}"
+        jp = json.loads(r_pos.stdout)
+        assert jp["schema_version"] == 2, f"expected schema_version 2: {jp}"
+        assert jp["ok"] is True and jp["failed"] == 0 and jp["unknown"] == 0 and jp["proved"] >= 14, jp
+        assert len(jp["fn_summaries"]) == jp["functions"], jp
+        assert all(fs["verdict"] == "proved" and fs["status"] == "proved" for fs in jp["fn_summaries"]), jp
+        logics_seen = {ob.get("logic") for ob in jp["obligations"]}
+        assert "QF_FP" in logics_seen, f"expected pure QF_FP logic in {logics_seen}"
+        assert "QF_BVFP" in logics_seen, f"expected QF_BVFP logic in {logics_seen}"
+        assert "QF_ABVFP" in logics_seen, f"expected QF_ABVFP logic in {logics_seen}"
+        for ob in jp["obligations"]:
+            assert ob["verdict"] == "proved" and ob["reason"] == "proved", ob
+            assert "span" in ob and ob["span"]["line"] == ob["line"] and ob["span"]["end_byte"] >= ob["span"]["start_byte"], ob
+            assert "source_line" in ob and len(ob["source_line"]) > 0, ob
+            assert "suggested_action" not in ob, ob
+
+        # 2. Negative soundness cases + structured JSON counterexamples & suggested_action
+        neg_nan = tmp / "fp_neg_nan.sdr"
+        neg_nan.write_text(
+            "verified def badAbs(x: Float): Float\n"
+            "    ensures r -> r >= 0.0\n"
+            "= if (x < 0.0) -x else x\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_nan = run([sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(neg_nan)])
+        assert r_nan.returncode == 1, f"badAbs must fail on NaN:\n{r_nan.stdout}\n{r_nan.stderr}"
+        j_nan = json.loads(r_nan.stdout)
+        assert j_nan["ok"] is False and j_nan["failed"] == 1, j_nan
+        ob_nan = j_nan["obligations"][0]
+        assert ob_nan["status"] == "failed" and ob_nan["verdict"] == "refuted", ob_nan
+        assert ob_nan["reason"] == "counterexample_found" and ob_nan["logic"] == "QF_FP", ob_nan
+        assert ob_nan.get("counterexample", {}).get("x") == "NaN", ob_nan
+        typed_nan = ob_nan.get("counterexample_typed", [])
+        assert any(e["name"] == "x" and e["type"] == "Float" and e["value"] == "NaN" and e.get("is_special_float") is True for e in typed_nan), ob_nan
+        assert ob_nan.get("suggested_action", {}).get("kind") == "add_float_precondition", ob_nan
+        assert "x" in ob_nan["suggested_action"].get("vars", []), ob_nan
+        assert j_nan["fn_summaries"][0]["verdict"] == "refuted", j_nan
+
+        # IEEE-754 absorption counterexample (finite float where x + 1.0 == x!)
+        neg_absorb = tmp / "fp_neg_absorb.sdr"
+        neg_absorb.write_text(
+            "use std.math.isFinite\n"
+            "verified def badInc(x: Float): Float\n"
+            "    requires isFinite(x)\n"
+            "    ensures r -> r > x\n"
+            "= x + 1.0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_abs = run([sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(neg_absorb)])
+        assert r_abs.returncode == 1, f"badInc must be refuted by IEEE-754 absorption/overflow:\n{r_abs.stdout}"
+        j_abs = json.loads(r_abs.stdout)
+        assert j_abs["failed"] == 1 and "x" in j_abs["obligations"][0].get("counterexample", {}), j_abs
+
+        # IEEE-754 overflow to +inf from finite x
+        neg_ovf = tmp / "fp_neg_overflow.sdr"
+        neg_ovf.write_text(
+            "use std.math.isFinite\n"
+            "verified def badDouble(x: Float): Float\n"
+            "    requires isFinite(x)\n"
+            "    ensures r -> isFinite(r)\n"
+            "= x * 2.0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_ovf = run([sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(neg_ovf)])
+        assert r_ovf.returncode == 1, f"badDouble must be refuted by float overflow:\n{r_ovf.stdout}"
+        assert json.loads(r_ovf.stdout)["failed"] == 1
+
+        # Unspecified floatToInt on NaN/out-of-range must NOT falsely prove
+        neg_ftoi = tmp / "fp_neg_ftoi.sdr"
+        neg_ftoi.write_text(
+            "verified def badFtoi(x: Float): Int\n"
+            "    ensures r -> r == 0\n"
+            "= floatToInt(x)\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_ftoi = run([sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(neg_ftoi)])
+        assert r_ftoi.returncode == 1 and json.loads(r_ftoi.stdout)["failed"] == 1, r_ftoi.stdout
+
+        # Round 2 P1-1 regression: NaN bit-patterns (payload/sign) must NOT collapse under floatToBits64 / f32ToBits32
+        neg_nan_bits = tmp / "fp_neg_nan_bits.sdr"
+        neg_nan_bits.write_text(
+            "use std.math.{isNaN, isNaNF32, abs}\n"
+            "verified def negNanSameBits(x: Float): Bool\n"
+            "    requires isNaN(x)\n"
+            "    ensures r -> r\n"
+            "= floatToBits64(x) == floatToBits64(-x)\n"
+            "\n"
+            "verified def twoNanSameBits(x: Float, y: Float): Bool\n"
+            "    requires isNaN(x) && isNaN(y)\n"
+            "    ensures r -> r\n"
+            "= floatToBits64(x) == floatToBits64(y)\n"
+            "\n"
+            "verified def absNanBits(x: Float): Bool\n"
+            "    requires isNaN(x)\n"
+            "    ensures r -> r\n"
+            "= floatToBits64(abs(x)) == floatToBits64(x)\n"
+            "\n"
+            "verified def negNanF32(x: Float32): Bool\n"
+            "    requires isNaNF32(x)\n"
+            "    ensures r -> r\n"
+            "= f32ToBits32(x) == f32ToBits32(-x)\n"
+            "\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_nb = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(neg_nan_bits)])
+        assert r_nb.returncode == 1, f"NaN bit-equality cases must be refuted, got rc={r_nb.returncode}:\n{r_nb.stdout}"
+        j_nb = json.loads(r_nb.stdout)
+        assert j_nb["ok"] is False and j_nb["proved"] == 0 and j_nb["failed"] == 4, j_nb
+        assert all(ob["verdict"] == "refuted" and ob["logic"] == "QF_BVFP" for ob in j_nb["obligations"]), j_nb
+
+        # Round 3 P1-2 regression: pure helpers taking Float/Float32 must NOT get UF congruence over NaN payloads/signs
+        neg_nan_uf = tmp / "fp_neg_nan_uf.sdr"
+        neg_nan_uf.write_text(
+            "use std.math.{isNaN, isNaNF32}\n"
+            "def bitsOf(x: Float): Int = floatToBits64(x)\n"
+            "def signOf(x: Float): Bool = floatToBits64(x) < 0\n"
+            "def bitsOfF32(x: Float32): Int = f32ToBits32(x)\n"
+            "\n"
+            "verified def helperTwoNan(x: Float, y: Float): Bool\n"
+            "    requires isNaN(x) && isNaN(y)\n"
+            "    ensures r -> r\n"
+            "= bitsOf(x) == bitsOf(y)\n"
+            "\n"
+            "verified def helperNegNan(x: Float): Bool\n"
+            "    requires isNaN(x)\n"
+            "    ensures r -> r\n"
+            "= signOf(x) == signOf(-x)\n"
+            "\n"
+            "verified def helperNegNanF32(x: Float32): Bool\n"
+            "    requires isNaNF32(x)\n"
+            "    ensures r -> r\n"
+            "= bitsOfF32(x) == bitsOfF32(-x)\n"
+            "\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_nuf = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(neg_nan_uf)])
+        assert r_nuf.returncode == 1, f"NaN helper UF cases must be refuted, got rc={r_nuf.returncode}:\n{r_nuf.stdout}"
+        j_nuf = json.loads(r_nuf.stdout)
+        assert j_nuf["ok"] is False and j_nuf["proved"] == 0 and j_nuf["failed"] == 3, j_nuf
+        assert all(ob["verdict"] == "refuted" and ob["logic"] == "QF_BVFP" for ob in j_nuf["obligations"]), j_nuf
+
+        # Quantified floatToBits64 must stay fail-closed (`unknown`, no bound-var leak)
+        q_bits = tmp / "fp_quant_bits.sdr"
+        q_bits.write_text(
+            "verified def quantBits(): Void\n"
+            "    ensures forall (x: Float) -> floatToBits64(x) == floatToBits64(x)\n"
+            "= ()\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_qb = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(q_bits)])
+        assert r_qb.returncode == 1, f"{r_qb.stdout}\n{r_qb.stderr}"
+        j_qb = json.loads(r_qb.stdout)
+        assert j_qb["proved"] == 0 and j_qb["unknown"] == 1, j_qb
+
+        # Round 2 P2-5 regression: Float32 NaN suggested_action must recommend isFiniteF32 / isNaNF32
+        neg_f32_hint = tmp / "fp_neg_f32_hint.sdr"
+        neg_f32_hint.write_text(
+            "verified def badAbsF32(x: Float32): Float32\n"
+            "    ensures r -> r >= 0.0f32\n"
+            "= if (x < 0.0f32) -x else x\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_f32h = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(neg_f32_hint)])
+        assert r_f32h.returncode == 1, r_f32h.stdout
+        j_f32h = json.loads(r_f32h.stdout)
+        act_f32 = j_f32h["obligations"][0].get("suggested_action", {})
+        assert act_f32.get("kind") == "add_float_precondition" and "isFiniteF32(x)" in act_f32.get("hint", "") and "isNaNF32(x)" in act_f32.get("hint", ""), j_f32h
+
+        # Struct field counterexample (`r.w` reported directly in counterexample!)
+        neg_struct = tmp / "fp_neg_struct.sdr"
+        neg_struct.write_text(
+            "data Rect { x: Float, y: Float, w: Float, h: Float }\n"
+            "verified def badRectW(r: Rect): Float\n"
+            "    ensures res -> res >= 0.0\n"
+            "= r.w\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_st = run([sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(neg_struct)])
+        assert r_st.returncode == 1, r_st.stdout
+        j_st = json.loads(r_st.stdout)
+        assert "r.w" in j_st["obligations"][0].get("counterexample", {}), f"expected r.w in struct counterexample: {j_st}"
+
+        # Transcendental stays fail-closed (`unknown` / `unmodeled_expr`)
+        neg_trans = tmp / "fp_neg_trans.sdr"
+        neg_trans.write_text(
+            "use std.math.sin\n"
+            "verified def transSin(x: Float): Float\n"
+            "    ensures r -> r >= -1.0\n"
+            "= sin(x)\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_tr = run([sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(neg_trans)])
+        assert r_tr.returncode == 1, r_tr.stdout
+        j_tr = json.loads(r_tr.stdout)
+        assert j_tr["unknown"] == 1 and j_tr["obligations"][0]["verdict"] == "unknown", j_tr
+        assert j_tr["obligations"][0]["reason"] == "unmodeled_expr", j_tr
+
+        # Missing loop invariant structured reason + suggested_action
+        neg_loop = tmp / "json_missing_inv.sdr"
+        neg_loop.write_text(
+            "verified def loopNoInv(n: Int): Int\n"
+            "    requires n >= 0\n"
+            "    ensures r -> r == n\n"
+            "= {\n"
+            "    let i = cell 0;\n"
+            "    while (@i < n) decreases n - @i { i <- @i + 1 };\n"
+            "    @i\n"
+            "}\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_lp = run([sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(neg_loop)])
+        assert r_lp.returncode == 1, r_lp.stdout
+        j_lp = json.loads(r_lp.stdout)
+        assert any(o["reason"] == "missing_loop_invariant" and o.get("suggested_action", {}).get("kind") == "add_loop_invariant" for o in j_lp["obligations"]), j_lp
+
+        # 3. Pre-Round-1 Invariant Checklist:
+        # 3a. User-defined shadowing of `isNaN` MUST NOT be intercepted by builtin `std.math.isNaN`
+        shadow_f = tmp / "fp_shadow_isnan.sdr"
+        shadow_f.write_text(
+            "verified def isNaN(x: Float): Bool = false\n"
+            "verified def checkShadow(x: Float): Bool\n"
+            "    requires !isNaN(x)\n"
+            "    ensures r -> r\n"
+            "= (x == x)\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_sh = run([sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(shadow_f)])
+        assert r_sh.returncode == 1 and json.loads(r_sh.stdout)["failed"] == 1, (
+            f"user-defined isNaN shadow must not behave as builtin fp.isNaN: {r_sh.stdout}"
+        )
+
+        # 3b. Field/declaration order independence
+        order_a = tmp / "fp_order_a.sdr"
+        order_b = tmp / "fp_order_b.sdr"
+        order_a.write_text(
+            "use std.math.isNaN\n"
+            "data Box2 { w: Float, h: Float }\n"
+            "verified def checkBox(b: Box2): Bool\n"
+            "    requires !isNaN(b.w) && !isNaN(b.h) && b.w >= 0.0 && b.h >= 0.0\n"
+            "    ensures r -> r\n"
+            "= (b.w + b.h >= 0.0)\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        order_b.write_text(
+            "use std.math.isNaN\n"
+            "data Box2 { h: Float, w: Float }\n"
+            "verified def checkBox(b: Box2): Bool\n"
+            "    requires b.h >= 0.0 && b.w >= 0.0 && !isNaN(b.h) && !isNaN(b.w)\n"
+            "    ensures r -> r\n"
+            "= (b.w + b.h >= 0.0)\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        ra = json.loads(run([sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(order_a)]).stdout)
+        rb = json.loads(run([sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(order_b)]).stdout)
+        assert ra["ok"] is True and rb["ok"] is True and ra["proved"] == rb["proved"], (ra, rb)
+
+        # 3c. Concurrency & proof-cache consistency (`SIDRA_JOBS=1` vs `SIDRA_JOBS=4`, cold vs warm cache)
+        env1 = {**os.environ, "SIDRA_JOBS": "1", "XDG_CACHE_HOME": str(tmp / "cache")}
+        env4 = {**os.environ, "SIDRA_JOBS": "4", "XDG_CACHE_HOME": str(tmp / "cache")}
+        r_j1 = run([sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(pos_f)], env=env1)
+        r_j4 = run([sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(pos_f)], env=env4)
+        r_nc = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(pos_f)], env=env4)
+        assert r_j1.returncode == 0 and r_j4.returncode == 0 and r_nc.returncode == 0
+        j1, j4, jnc = json.loads(r_j1.stdout), json.loads(r_j4.stdout), json.loads(r_nc.stdout)
+        assert j1["proved"] == j4["proved"] == jnc["proved"] and j1["obligations"] == j4["obligations"], (j1, j4, jnc)
+
+        # 3d. Cross-mode consistency: runtime execution under `--contracts=check` matches SMT predicates
+        rt_f = tmp / "fp_runtime_consistency.sdr"
+        rt_f.write_text(
+            "use std.math.{isNaN, isInfinite, isFinite, isNaNF32, isInfiniteF32, isFiniteF32}\n"
+            "def main(): Void = {\n"
+            "    let nan64 = 0.0 / 0.0;\n"
+            "    let inf64 = 1.0 / 0.0;\n"
+            "    let ninf64 = -1.0 / 0.0;\n"
+            "    assert(isNaN(nan64) && !isFinite(nan64) && !isInfinite(nan64));\n"
+            "    assert(isInfinite(inf64) && isInfinite(ninf64) && !isFinite(inf64) && !isNaN(inf64));\n"
+            "    assert(isFinite(0.0) && isFinite(-0.0) && isFinite(1.5) && !isNaN(1.5) && !isInfinite(1.5));\n"
+            "    let nan32 = 0.0f32 / 0.0f32;\n"
+            "    let inf32 = 1.0f32 / 0.0f32;\n"
+            "    assert(isNaNF32(nan32) && !isFiniteF32(nan32) && !isInfiniteF32(nan32));\n"
+            "    assert(isInfiniteF32(inf32) && !isFiniteF32(inf32));\n"
+            "    assert(isFiniteF32(1.5f32) && !isNaNF32(1.5f32));\n"
+            "    assert(floatToBits64(nan64) != floatToBits64(-nan64));\n"
+            "    assert(f32ToBits32(nan32) != f32ToBits32(-nan32));\n"
+            "    let bitsOf = (v: Float) -> floatToBits64(v);\n"
+            "    let signOf = (v: Float) -> floatToBits64(v) < 0;\n"
+            "    assert(bitsOf(nan64) != bitsOf(-nan64));\n"
+            "    assert(signOf(nan64) != signOf(-nan64));\n"
+            "    printLn(\"FP_OK\")\n"
+            "}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        rt_bin = tmp / ("fp_rt.exe" if sys.platform == "win32" else "fp_rt")
+        rb_rt = run([sidra, "build", "--no-project", "--contracts=check", "--runtime", runtime, "-o", str(rt_bin), str(rt_f)])
+        assert rb_rt.returncode == 0, f"fp_runtime_consistency build failed:\n{rb_rt.stdout}\n{rb_rt.stderr}"
+        rr_rt = run([str(rt_bin)])
+        assert rr_rt.returncode == 0 and rr_rt.stdout.strip() == "FP_OK", f"fp_runtime_consistency run failed:\n{rr_rt.stdout}\n{rr_rt.stderr}"
+    print("PASS [verify_v2_phase1_qffp_and_json]: QF_FP/QF_BVFP/QF_ABVFP IEEE-754 + JSON schema v2 + invariants verified")
 
 
 if __name__ == "__main__":

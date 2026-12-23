@@ -3,12 +3,12 @@
 // Extracted from `verify.sdr` to keep verification data types, BitVec/SymState
 // helpers, obligation pruning, solver dispatch, and model decoding acyclic.
 
-use std.control.{Foldable, forEach, all}
+use std.control.{Foldable, forEach, all, any}
 use std.option.{Option, Some, None}
 use std.result.{Ok, Err}
 use std.list.{listRev, listMap}
 use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesPushByte, bytesToString}
-use std.str.{intToStr, strStartsWith, strIndexOfByte, strSplitChar, strJoin, strTrim}
+use std.str.{intToStr, floatToStr, strStartsWith, strIndexOfByte, strSplitChar, strJoin, strTrim}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use verify.solver.session.{SolverSession, ProofEntry, selectSolver, proofEntry, hasProof, publishProof}
 use verify.solver.workers.{Query, Answer, Unsat, Sat, Unknown, InvocationError, solve}
@@ -30,6 +30,7 @@ use diag.{hexDigitUpperByte, hexNibbleVal}
 use smt.{
     SmtSort,
     SmtBv,
+    SmtFp,
     SmtBool,
     LocSort,
     LocScalar,
@@ -46,6 +47,9 @@ use smt.{
     SmtDeclFun,
     SmtArray,
     smtSortArr32,
+    smtSortHasFp,
+    smtSortHasBv,
+    smtSortHasArray,
     smtDeclSym,
     renderSmtDecl,
     scanSmtIdentEnd,
@@ -82,6 +86,12 @@ pub def obStatusStr(st: ObStatus): String = match st {
     ObUnknown -> "unknown",
 }
 
+pub def obVerdictStr(st: ObStatus): String = match st {
+    ObProved -> "proved",
+    ObFailed -> "refuted",
+    ObUnknown -> "unknown",
+}
+
 pub data ObResult {
     obFn: String,
     obKind: String,
@@ -90,6 +100,9 @@ pub data ObResult {
     obMsg: String,
     obHint: Option String,
     obModel: List (String, String),
+    obTypedModel: List (String, String, String),
+    obReason: String,
+    obLogic: Option String,
 }
 pub data SymState {
     stDecls: List SmtDecl,
@@ -297,6 +310,34 @@ pub def bvZero(bits: Int): String =
     if (bits == 64) "#x0000000000000000"
     else if (bits == 16) "#x0000"
     else "#x00000000"
+
+def bitsToBinStr(v: Int64, width: Int): String = {
+    let b = bytesNew();
+    let i = cell (width - 1);
+    while (@i >= 0) {
+        let bit = (v >>> @i) & 1;
+        bytesPushByte(b, if (bit != 0) 49 else 48);
+        i <- @i - 1
+    };
+    bytesToString(b)
+}
+
+pub def fpLit64(f: Float): String = {
+    let bits = floatToBits64(f);
+    let sign = (bits >>> 63) & 1;
+    let exp = (bits >>> 52) & 2047;
+    let sig = bits & 4503599627370495;
+    "(fp #b" + (if (sign != 0) "1" else "0") + " #b" + bitsToBinStr(exp, 11) + " #b" + bitsToBinStr(sig, 52) + ")"
+}
+
+pub def fpLit32(f: Float32): String = {
+    let bits = f32ToBits32(f);
+    let sign = (bits >>> 31) & 1;
+    let exp = (bits >>> 23) & 255;
+    let sig = bits & 8388607;
+    "(fp #b" + (if (sign != 0) "1" else "0") + " #b" + bitsToBinStr(exp, 8) + " #b" + bitsToBinStr(sig, 23) + ")"
+}
+
 pub def typeBitWidth(ty: Type): Int = match ty {
     TyCon("Int") -> 64,
     TyCon("Int64") -> 64,
@@ -308,6 +349,8 @@ pub def typeToSmtSort(ty: Type): Option SmtSort = match ty {
     TyCon("Int32") -> Some(SmtBv(32)),
     TyCon("Int64") -> Some(SmtBv(64)),
     TyCon("UInt16") if (isFreestandingMode()) -> Some(SmtBv(16)),
+    TyCon("Float") -> Some(SmtFp(11, 53)),
+    TyCon("Float32") -> Some(SmtFp(8, 24)),
     TyCon("Bool") -> Some(SmtBool),
     TyCon("Char") -> Some(SmtBv(32)),
     TyVoid -> Some(SmtBv(32)),
@@ -345,6 +388,8 @@ pub def zeroValForElemTy(ctx: VerifyCtx, ty: Type): Option String = {
         TyCon("Bool") -> Some("false"),
         TyCon("Int") -> Some("#x0000000000000000"),
         TyCon("Int64") -> Some("#x0000000000000000"),
+        TyCon("Float") -> Some("(_ +zero 11 53)"),
+        TyCon("Float32") -> Some("(_ +zero 8 24)"),
         TyCon("UInt16") if (isFreestandingMode()) -> Some("#x0000"),
         _ -> Some("#x00000000"),
     }
@@ -492,17 +537,31 @@ pub def havocLocs(ctx: VerifyCtx, st: SymState, cellLocs: List String, arrLocs: 
 // SMT-LIB2 Obligation Pruning, Script Generation, Solver & Model Decoding
 // ============================================================================
 def countSmtSymsInStr(s: String, counts: Map String Int): Void = {
+    let bump = (k: String) -> {
+        let prevCnt = match mapGet(counts, k) { Some(c) -> c, None -> 0 };
+        mapInsert(counts, k, prevCnt + 1)
+    };
     let _ = forEachSmtIdent(s, (curI, endJ) -> {
         let ch = strByteAt(s, curI);
-        // The renderer emits only BV/Bool/Array sorts. Classify exact
-        // term tokens too, including arrays without a declaration (as const).
         let sym = ch == 118 || ch == 95; // v_* and __uf_*
         let len = endJ - curI;
-        if ((sym && len >= 2) || len == 6 || len == 5) {
+        if (sym && len >= 2) {
+            bump(strSlice(s, curI, endJ))
+        } else if (len >= 2) {
             let tok = strSlice(s, curI, endJ);
-            if (sym || tok == "forall" || tok == "exists" || tok == "Array") {
-                let prevCnt = match mapGet(counts, tok) { Some(c) -> c, None -> 0 };
-                mapInsert(counts, tok, prevCnt + 1)
+            if (tok == "forall" || tok == "exists" || tok == "Array") {
+                bump(tok)
+            } else if (
+                tok == "fp" || tok == "FloatingPoint" || tok == "to_fp"
+                || tok == "NaN" || tok == "RNE" || tok == "RTZ" || tok == "RTN" || tok == "RTP"
+            ) {
+                bump("__has_fp")
+            } else if (
+                strStartsWith(tok, "bv")
+                || tok == "BitVec" || tok == "extract" || tok == "zero_extend" || tok == "sign_extend"
+                || tok == "to_sbv"
+            ) {
+                bump("__has_bv")
             }
         };
         false
@@ -572,20 +631,28 @@ def pruneObligationSmt(
 
     let hasQuant = mapContains(finalCounts, "forall") || mapContains(finalCounts, "exists");
     let hasArray = cell mapContains(finalCounts, "Array");
+    let hasFp = cell mapContains(finalCounts, "__has_fp");
+    let hasBv = cell mapContains(finalCounts, "__has_bv");
     let hasUf = cell false;
     let hasString = cell false;
     let declsRev: Cell (List SmtDecl) = cell Nil;
     let modelDecls = bytesNew();
     let userSyms = mapNew();
     forEach(userVars, ((_, sym)) -> mapInsert(userSyms, sym, true));
+    let noteSort = (srt: SmtSort) -> {
+        if (smtSortHasArray(srt)) hasArray <- true;
+        if (smtSortHasFp(srt)) hasFp <- true;
+        if (smtSortHasBv(srt)) hasBv <- true
+    };
     forEach(declsIn, d -> {
         let sym = smtDeclSym(d);
         if (mapContains(finalCounts, sym)) {
             match d {
-                SmtDeclConst(_, SmtArray(_, _)) -> hasArray <- true,
-                SmtDeclConst(_, _) -> (),
-                SmtDeclFun(_, args, _) -> {
+                SmtDeclConst(_, srt) -> noteSort(srt),
+                SmtDeclFun(_, args, ret) -> {
                     if (sym == "__uf_strLen" || sym == "__uf_strByteAt") hasString <- true;
+                    forEach(args, noteSort);
+                    noteSort(ret);
                     match args { Nil -> (), _ -> hasUf <- true }
                 },
             };
@@ -595,8 +662,16 @@ def pruneObligationSmt(
             bytesPushStr(modelDecls, renderSmtDecl(d) + "\n")
         }
     });
-    let logic = if (hasQuant || @hasString) "ALL"
-        else if (@hasUf) "QF_AUFBV" else if (@hasArray) "QF_ABV" else "QF_BV";
+    let logic =
+        if (hasQuant || @hasString) "ALL"
+        else if (@hasFp) {
+            if (@hasUf) "QF_AUFBVFP"
+            else if (@hasArray) "QF_ABVFP"
+            else if (@hasBv) "QF_BVFP"
+            else "QF_FP"
+        } else if (@hasUf) "QF_AUFBV"
+        else if (@hasArray) "QF_ABV"
+        else "QF_BV";
     let b = bytesNew();
     emitDeclsAndPath(b, listRev(@declsRev), pathOut, goalExpr);
     (logic, bytesToString(b), bytesToString(modelDecls))
@@ -638,12 +713,14 @@ def signedBv32ToStr(u: Int64): String = {
 def decodeBvLiteral(s: String): String =
     if (strStartsWith(s, "#x")) {
         let hex = strSlice(s, 2, strLen(s));
-        if (strLen(hex) == 8) match parseRadixU64(hex, 16) { Some(u) -> signedBv32ToStr(u), None -> s }
+        if (strLen(hex) == 16) match parseRadixU64(hex, 16) { Some(u) -> intToStr(u), None -> s }
+        else if (strLen(hex) == 8) match parseRadixU64(hex, 16) { Some(u) -> signedBv32ToStr(u), None -> s }
         else if (strLen(hex) == 4) match parseRadixU64(hex, 16) { Some(u) -> intToStr(u), None -> s }
         else s
     } else if (strStartsWith(s, "#b")) {
         let bin = strSlice(s, 2, strLen(s));
-        if (strLen(bin) == 32) match parseRadixU64(bin, 2) { Some(u) -> signedBv32ToStr(u), None -> s }
+        if (strLen(bin) == 64) match parseRadixU64(bin, 2) { Some(u) -> intToStr(u), None -> s }
+        else if (strLen(bin) == 32) match parseRadixU64(bin, 2) { Some(u) -> signedBv32ToStr(u), None -> s }
         else if (strLen(bin) == 16) match parseRadixU64(bin, 2) { Some(u) -> intToStr(u), None -> s }
         else s
     } else if (strStartsWith(s, "(_ bv")) {
@@ -660,22 +737,134 @@ def decodeBvLiteral(s: String): String =
             None -> s,
         }
     } else s
-def cleanSmtVal(raw: String): String = {
+
+def parseBvToken(tok: String): Option (Int64, Int) =
+    if (strStartsWith(tok, "#b")) {
+        let bin = strSlice(tok, 2, strLen(tok));
+        match parseRadixU64(bin, 2) {
+            Some(v) -> Some((v, strLen(bin))),
+            None -> None,
+        }
+    } else if (strStartsWith(tok, "#x")) {
+        let hex = strSlice(tok, 2, strLen(tok));
+        match parseRadixU64(hex, 16) {
+            Some(v) -> Some((v, strLen(hex) * 4)),
+            None -> None,
+        }
+    } else None
+
+def splitWsTokens(s: String): List String = {
+    let n = strLen(s);
+    let rev: Cell (List String) = cell Nil;
+    let i = cell 0;
+    while (@i < n) {
+        while (@i < n && (strByteAt(s, @i) == 32 || strByteAt(s, @i) == 9 || strByteAt(s, @i) == 13)) {
+            i <- @i + 1
+        };
+        let st = @i;
+        while (@i < n && strByteAt(s, @i) != 32 && strByteAt(s, @i) != 9 && strByteAt(s, @i) != 13) {
+            i <- @i + 1
+        };
+        if (@i > st) rev <- Cons(strSlice(s, st, @i), @rev)
+    };
+    listRev(@rev)
+}
+
+def decodeFpLiteral(s: String): Option String =
+    if (strStartsWith(s, "(_ NaN ")) Some("NaN")
+    else if (strStartsWith(s, "(_ +oo ")) Some("+inf")
+    else if (strStartsWith(s, "(_ -oo ")) Some("-inf")
+    else if (strStartsWith(s, "(_ +zero ")) Some("0.0")
+    else if (strStartsWith(s, "(_ -zero ")) Some("-0.0")
+    else if (strStartsWith(s, "(fp ") && strLen(s) > 5 && strByteAt(s, strLen(s) - 1) == 41) {
+        let inner = strTrim(strSlice(s, 4, strLen(s) - 1));
+        match splitWsTokens(inner) {
+            Cons(tSign, Cons(tExp, Cons(tSig, Nil))) ->
+                match (parseBvToken(tSign), parseBvToken(tExp), parseBvToken(tSig)) {
+                    (Some((sign, 1)), Some((exp, 11)), Some((sig, 52))) ->
+                        if (exp == 2047) Some(if (sig != 0) "NaN" else if (sign != 0) "-inf" else "+inf")
+                        else if (exp == 0 && sig == 0) Some(if (sign != 0) "-0.0" else "0.0")
+                        else {
+                            let bits = (sign << 63) | (exp << 52) | sig;
+                            Some(floatToStr(bits64ToFloat(bits)))
+                        },
+                    (Some((sign, 1)), Some((exp, 8)), Some((sig, 23))) ->
+                        if (exp == 255) Some(if (sig != 0) "NaN" else if (sign != 0) "-inf" else "+inf")
+                        else if (exp == 0 && sig == 0) Some(if (sign != 0) "-0.0" else "0.0")
+                        else {
+                            let bits32 = (sign << 31) | (exp << 23) | sig;
+                            Some(floatToStr(f32ToFloat(bits32ToF32(bits32))))
+                        },
+                    _ -> None,
+                },
+            _ -> None,
+        }
+    } else None
+
+def stripUnmatchedTrailingParens(raw: String): String = {
     let t = strTrim(raw);
     let n = strLen(t);
-    let end = cell n;
-    while (@end > 0 && strByteAt(t, @end - 1) == 41) {
-        end <- @end - 1
+    let opens = cell 0;
+    let i = cell 0;
+    while (@i < n) {
+        let ch = strByteAt(t, @i);
+        if (ch == 40) opens <- @opens + 1;
+        i <- @i + 1
     };
-    let s = strTrim(strSlice(t, 0, @end));
-    if (strStartsWith(s, "(- ")) {
-        "-" + strTrim(strSlice(s, 3, strLen(s)))
-    } else if (strStartsWith(s, "#x") || strStartsWith(s, "#b") || strStartsWith(s, "(_ bv")) {
-        decodeBvLiteral(s)
-    } else s
+    let closes = cell 0;
+    let j = cell 0;
+    while (@j < n) {
+        let ch = strByteAt(t, @j);
+        if (ch == 41) closes <- @closes + 1;
+        j <- @j + 1
+    };
+    let excess = cell (@closes - @opens);
+    let end = cell n;
+    while (@excess > 0 && @end > 0 && strByteAt(t, @end - 1) == 41) {
+        end <- @end - 1;
+        excess <- @excess - 1
+    };
+    strTrim(strSlice(t, 0, @end))
 }
-def parseSmtModel(out: String, userVars: List (String, String)): List (String, String) = {
+
+def cleanSmtVal(raw: String): String = {
+    let s = stripUnmatchedTrailingParens(raw);
+    match decodeFpLiteral(s) {
+        Some(fpStr) -> fpStr,
+        None ->
+            if (strStartsWith(s, "(- ") && strLen(s) > 4 && strByteAt(s, strLen(s) - 1) == 41) {
+                "-" + strTrim(strSlice(s, 3, strLen(s) - 1))
+            } else if (strStartsWith(s, "(_ bv") && strLen(s) > 6 && strByteAt(s, strLen(s) - 1) == 41) {
+                decodeBvLiteral(strSlice(s, 0, strLen(s) - 1))
+            } else if (strStartsWith(s, "#x") || strStartsWith(s, "#b") || strStartsWith(s, "(_ bv")) {
+                decodeBvLiteral(s)
+            } else s,
+    }
+}
+
+def smtSortDisplayType(s: SmtSort): String = match s {
+    SmtFp(11, 53) -> "Float",
+    SmtFp(8, 24) -> "Float32",
+    SmtFp(_, _) -> "Float",
+    SmtBv(64) -> "Int",
+    SmtBv(32) -> "Int32",
+    SmtBv(16) -> "UInt16",
+    SmtBv(bits) -> "BitVec" + intToStr(bits),
+    SmtBool -> "Bool",
+    SmtArray(_, _) -> "Array",
+}
+
+def parseSmtModelTyped(
+    out: String,
+    userVars: List (String, String),
+    decls: List SmtDecl
+): (List (String, String), List (String, String, String)) = {
     let symVals: Map String String = mapNew();
+    let symTypes: Map String String = mapNew();
+    forEach(decls, d -> match d {
+        SmtDeclConst(sym, sort) -> mapInsert(symTypes, sym, smtSortDisplayType(sort)),
+        _ -> (),
+    });
     let pendingSym: Cell (Option String) = cell None;
     let tryBindInline = (sym: String, rawVal: String) -> {
         let v = cleanSmtVal(rawVal);
@@ -717,24 +906,46 @@ def parseSmtModel(out: String, userVars: List (String, String)): List (String, S
         }
     });
     let outModelRev: Cell (List (String, String)) = cell Nil;
+    let outTypedRev: Cell (List (String, String, String)) = cell Nil;
     let seenNames: Map String Bool = mapNew();
     forEach(listRev(userVars), ((srcName, smtSym)) -> {
         if (!mapContains(seenNames, srcName) && !isInternalVarName(srcName)) {
             match mapGet(symVals, smtSym) {
                 Some(v) -> {
                     mapInsert(seenNames, srcName, true);
-                    outModelRev <- Cons((srcName, v), @outModelRev)
+                    let tyStr = match mapGet(symTypes, smtSym) { Some(ts) -> ts, None -> "unknown" };
+                    outModelRev <- Cons((srcName, v), @outModelRev);
+                    outTypedRev <- Cons((srcName, tyStr, v), @outTypedRev)
                 },
                 None -> (),
             }
         }
     });
-    listRev(@outModelRev)
+    (listRev(@outModelRev), listRev(@outTypedRev))
 }
 def formatModelSummary(model: List (String, String)): Option String = match model {
     Nil -> None,
     _ -> Some("counterexample: " + strJoin(listMap(model, ((k, v)) -> k + " = " + v), ", ")),
 }
+pub def recordObResultEx(
+    ctx: VerifyCtx,
+    fnNm: String,
+    kind: String,
+    status: ObStatus,
+    sp: Span,
+    msg: String,
+    hint: Option String,
+    model: List (String, String),
+    typedModel: List (String, String, String),
+    reason: String,
+    logic: Option String
+): Void =
+    ctx.vcResultsRev <- Cons(ObResult {
+        obFn: fnNm, obKind: kind, obStatus: status, obSpan: sp,
+        obMsg: msg, obHint: hint, obModel: model, obTypedModel: typedModel,
+        obReason: reason, obLogic: logic,
+    }, @ctx.vcResultsRev)
+
 pub def recordObResult(
     ctx: VerifyCtx,
     fnNm: String,
@@ -744,32 +955,41 @@ pub def recordObResult(
     msg: String,
     hint: Option String,
     model: List (String, String)
-): Void =
-    ctx.vcResultsRev <- Cons(ObResult {
-        obFn: fnNm, obKind: kind, obStatus: status, obSpan: sp,
-        obMsg: msg, obHint: hint, obModel: model,
-    }, @ctx.vcResultsRev)
+): Void = {
+    let reason = match status {
+        ObProved -> "proved",
+        ObFailed -> if (kind == "aliasing") "mutable_aliasing" else if (kind == "decreases") "missing_decreases" else "counterexample_found",
+        ObUnknown -> if (kind == "polymorphic") "uninstantiated_polymorphic" else "unmodeled_expr",
+    };
+    recordObResultEx(ctx, fnNm, kind, status, sp, msg, hint, model, Nil, reason, None)
+}
+pub def recordUnknownReason(ctx: VerifyCtx, kind: String, sp: Span, msg: String, reasonCode: String, reasonText: String): Void =
+    recordObResultEx(ctx, ctx.vcCurFn, kind, ObUnknown, sp, msg, Some(reasonText), Nil, Nil, reasonCode, None)
 pub def recordUnknown(ctx: VerifyCtx, kind: String, sp: Span, msg: String, reason: String): Void =
-    recordObResult(ctx, ctx.vcCurFn, kind, ObUnknown, sp, msg, Some(reason), Nil)
+    recordUnknownReason(ctx, kind, sp, msg, "unmodeled_expr", reason)
 pub def recordFailed(ctx: VerifyCtx, kind: String, sp: Span, msg: String, hint: Option String): Void =
     recordObResult(ctx, ctx.vcCurFn, kind, ObFailed, sp, msg, hint, Nil)
-def recordAnswer(ctx: VerifyCtx, po: PendingOb, answer: Answer, entry: Option ProofEntry): Void =
+def recordAnswer(ctx: VerifyCtx, po: PendingOb, logic: String, answer: Answer, entry: Option ProofEntry): Void =
     match answer {
         InvocationError(e) -> ctx.vcSolverErr <- Some(e),
         Unsat -> {
             publishProof(entry);
-            recordObResult(ctx, po.poFn, po.poKind, ObProved, po.poSpan, po.poMsg, None, Nil)
+            recordObResultEx(ctx, po.poFn, po.poKind, ObProved, po.poSpan, po.poMsg, None, Nil, Nil, "proved", Some(logic))
         },
-        Unknown -> recordObResult(ctx, po.poFn, po.poKind, ObUnknown, po.poSpan, po.poMsg,
-            Some("SMT solver returned unknown or timed out"), Nil),
+        Unknown -> recordObResultEx(ctx, po.poFn, po.poKind, ObUnknown, po.poSpan, po.poMsg,
+            Some("SMT solver returned unknown or timed out"), Nil, Nil, "solver_unknown_or_timeout", Some(logic)),
         Sat(raw) -> {
-            let model = parseSmtModel(raw, po.poSt.stUserVars);
+            let (model, typedModel) = parseSmtModelTyped(raw, po.poSt.stUserVars, po.poSt.stDecls);
             let hint = match (formatModelSummary(model), po.poExtraHint) {
                 (Some(ce), Some(eh)) -> Some(ce + "; " + eh),
                 (Some(ce), None) -> Some(ce),
                 (None, eh) -> eh,
             };
-            recordObResult(ctx, po.poFn, po.poKind, ObFailed, po.poSpan, po.poMsg, hint, model)
+            let failReason = match po.poExtraHint {
+                Some(eh) if (strStartsWith(eh, "loop modifies ")) -> "missing_loop_invariant",
+                _ -> "counterexample_found",
+            };
+            recordObResultEx(ctx, po.poFn, po.poKind, ObFailed, po.poSpan, po.poMsg, hint, model, typedModel, failReason, Some(logic))
         },
     }
 
@@ -792,15 +1012,15 @@ pub def flushPendingObligations(ctx: VerifyCtx): Void = {
                 if (!hit) pending <- Cons(Query {
                     index: @idx, logic: logic, bin: bin, body: body, modelDecls: extra,
                 }, @pending);
-                replay <- Cons((po, @idx, hit, entry), @replay);
+                replay <- Cons((po, @idx, logic, hit, entry), @replay);
                 idx <- @idx + 1
             });
             match solve(listRev(@pending), ctx.vcTimeoutMs) {
                 Err(e) -> ctx.vcSolverErr <- Some(e),
-                Ok(results) -> eachWhileNoErr(listRev(@replay), ctx.vcSolverErr, ((po, i, hit, entry)) -> {
-                    if (hit) recordAnswer(ctx, po, Unsat, None)
+                Ok(results) -> eachWhileNoErr(listRev(@replay), ctx.vcSolverErr, ((po, i, logic, hit, entry)) -> {
+                    if (hit) recordAnswer(ctx, po, logic, Unsat, None)
                     else match mapGet(results, i) {
-                        Some(a) -> recordAnswer(ctx, po, a, entry),
+                        Some(a) -> recordAnswer(ctx, po, logic, a, entry),
                         None -> ctx.vcSolverErr <- Some("missing SMT solver result"),
                     }
                 }),
