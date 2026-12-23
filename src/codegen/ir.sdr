@@ -11,6 +11,8 @@ use sys.env.getEnv
 use sys.io.eprintLn
 use codegen.alloc_layout.{
     allocWordBytes, allocHeaderBytes, allocInlineLimit, allocNoscanBucket, allocOldBit, allocRememberedBit,
+    allocLargeCardBit, allocLargeHdrOffset, allocCardShift,
+    allocLargeCardsOff, allocLargeCardCountOff, allocLargeCardQueuedOff,
     allocNoscanHeader, allocMaskedHeader, allocSlotBytes, allocNoscanClass
 }
 use builtins.{isFreestandingMode, builtinConcDeclSpecs}
@@ -1320,6 +1322,8 @@ pub data FnEmitCtx {
     fcMaySuspend: Cell Bool,
     fcTlabCount: Cell Int,
     fcTlabSelfReg: Cell (Option String),
+    fcFreshAllocs: Cell (List String),
+    fcStaticPtrs: Cell (List String),
     fcJoins: Cell (List (String, LlvmJoinTarget)),
     fcLayout: CodegenLayoutCtx,
 }
@@ -3506,6 +3510,8 @@ def buildFnEmitCtx(
         fcMaySuspend: cell mctx.mcUsesFibers,
         fcTlabCount: cell 0,
         fcTlabSelfReg: cell None,
+        fcFreshAllocs: cell Nil,
+        fcStaticPtrs: cell Nil,
         fcJoins: cell Nil,
         fcLayout: mctx.mcLayout,
     }
@@ -3652,6 +3658,93 @@ pub def isBlockEmptyOpen(fctx: FnEmitCtx, blkIdx: Int): Bool = {
     !@bb.bbTerm && bytesLen(bb.bbInstrs) == 0 && bytesLen(bb.bbPhis) == 0
 }
 
+def irLineIsCallOrInvoke(line: String): Bool =
+    strStartsWith(line, "call ")
+    || strStartsWith(line, "tail call ")
+    || strStartsWith(line, "notail call ")
+    || strStartsWith(line, "musttail call ")
+    || strStartsWith(line, "invoke ")
+
+def extractIrCalleeSym(line: String): Option String =
+    match (strIndexOfByte(line, 64, 0), strIndexOfByte(line, 40, 0)) {
+        (None, _) -> None,
+        (Some(atIdx), parenOpt) -> {
+            let n = strLen(line);
+            let afterParen = match parenOpt {
+                Some(p) -> atIdx > p,
+                None -> false,
+            };
+            if (atIdx + 1 >= n || afterParen || strByteAt(line, atIdx + 1) == 34) None
+            else {
+                let endPos = cell n;
+                let i = cell (atIdx + 1);
+                while (@i < @endPos) {
+                    let b = strByteAt(line, @i);
+                    if (b == 40 || b == 32 || b == 9 || b == 44) endPos <- @i
+                    else i <- @i + 1
+                };
+                Some(strSlice(line, atIdx, @endPos))
+            }
+        },
+    }
+
+def isKnownSafeLlvmIntrinsic(sym: String): Bool =
+    sym == "@llvm.assume"
+    || sym == "@llvm.expect.i1"
+    || sym == "@llvm.launder.invariant.group.p0"
+    || sym == "@llvm.threadlocal.address.p0"
+    || sym == "@llvm.frameaddress.p0"
+    || sym == "@llvm.stacksave.p0"
+    || sym == "@llvm.stackrestore.p0"
+    || sym == "@llvm.lifetime.start.p0"
+    || sym == "@llvm.lifetime.end.p0"
+    || sym == "@llvm.dbg.declare"
+    || sym == "@llvm.memcpy.p0.p0.i64"
+    || sym == "@llvm.memmove.p0.p0.i64"
+    || sym == "@llvm.memset.p0.i64"
+    || sym == "@llvm.ctpop.i64"
+    || sym == "@llvm.ctlz.i64"
+    || sym == "@llvm.cttz.i64"
+    || sym == "@llvm.aarch64.neon.tbl1.v16i8"
+    || sym == "@llvm.x86.ssse3.pshuf.b.128"
+    || strStartsWith(sym, "@llvm.fabs.")
+    || strStartsWith(sym, "@llvm.abs.")
+    || strStartsWith(sym, "@llvm.sqrt.")
+    || strStartsWith(sym, "@llvm.floor.")
+    || strStartsWith(sym, "@llvm.ceil.")
+    || strStartsWith(sym, "@llvm.roundeven.")
+    || strStartsWith(sym, "@llvm.sin.")
+    || strStartsWith(sym, "@llvm.cos.")
+    || strStartsWith(sym, "@llvm.exp.")
+    || strStartsWith(sym, "@llvm.log.")
+    || strStartsWith(sym, "@llvm.pow.")
+    || strStartsWith(sym, "@llvm.fma.")
+    || strStartsWith(sym, "@llvm.minnum.")
+    || strStartsWith(sym, "@llvm.maxnum.")
+    || strStartsWith(sym, "@llvm.umin.")
+    || strStartsWith(sym, "@llvm.umax.")
+    || strStartsWith(sym, "@llvm.smin.")
+    || strStartsWith(sym, "@llvm.smax.")
+    || strStartsWith(sym, "@llvm.uadd.sat.")
+    || strStartsWith(sym, "@llvm.sadd.sat.")
+    || strStartsWith(sym, "@llvm.usub.sat.")
+    || strStartsWith(sym, "@llvm.ssub.sat.")
+    || strStartsWith(sym, "@llvm.fptoui.sat.")
+    || strStartsWith(sym, "@llvm.fptosi.sat.")
+    || strStartsWith(sym, "@llvm.vector.reduce.")
+
+// Closed whitelist of calls emitted through `emitBlockLine` that are strictly
+// guaranteed never to allocate, trigger GC, run a safepoint, or suspend.
+def isNonGcSafeCallLine(line: String): Bool = match extractIrCalleeSym(line) {
+    None -> false,
+    Some(sym) ->
+        isKnownSafeLlvmIntrinsic(sym)
+        || sym == "@.wb"
+        || sym == "@.wbs"
+        || sym == "@gc_write_barrier"
+        || sym == "@gc_write_barrier_slot",
+}
+
 def emitBlockLine(fctx: FnEmitCtx, reg: String, line: String, terminate: Bool): Void = {
     let bb = vecGetOr(fctx.fcBlocks, @fctx.fcCurBlk, fctx.fcDummyBlk);
     if (!@bb.bbTerm) {
@@ -3669,7 +3762,13 @@ def emitBlockLine(fctx: FnEmitCtx, reg: String, line: String, terminate: Bool): 
             }
         };
         bytesPushByte(bb.bbInstrs, 10);
-        if (terminate) bb.bbTerm <- true
+        if (terminate) bb.bbTerm <- true;
+        match @fctx.fcFreshAllocs {
+            Nil -> (),
+            _ -> if (irLineIsCallOrInvoke(line) && !isNonGcSafeCallLine(line)) {
+                fctx.fcFreshAllocs <- Nil
+            },
+        }
     }
 }
 
@@ -4373,6 +4472,93 @@ pub def emitPayloadStore(
     }
 }
 
+def filterOutStr(xs: List String, target: String): List String = match xs {
+    Nil -> Nil,
+    Cons(x, rest) ->
+        if (x == target) filterOutStr(rest, target)
+        else Cons(x, filterOutStr(rest, target)),
+}
+
+def intersectStrLists(a: List String, b: List String): List String = match a {
+    Nil -> Nil,
+    Cons(x, rest) ->
+        if (any(b, y -> y == x)) Cons(x, intersectStrLists(rest, b))
+        else intersectStrLists(rest, b),
+}
+
+pub def clearFreshAllocs(fctx: FnEmitCtx): Void = {
+    fctx.fcFreshAllocs <- Nil
+}
+
+pub def removeFreshAlloc(fctx: FnEmitCtx, name: String): Void =
+    match @fctx.fcFreshAllocs {
+        Nil -> (),
+        xs -> fctx.fcFreshAllocs <- filterOutStr(xs, name),
+    }
+
+pub def addFreshAlloc(fctx: FnEmitCtx, name: String): Void = {
+    let cur = @fctx.fcFreshAllocs;
+    if (!any(cur, x -> x == name)) fctx.fcFreshAllocs <- Cons(name, cur)
+}
+
+pub def isFreshAllocName(fctx: FnEmitCtx, name: String): Bool =
+    any(@fctx.fcFreshAllocs, x -> x == name)
+
+pub def intersectFreshAllocs(a: List String, b: List String): List String =
+    match (a, b) {
+        (Nil, _) -> Nil,
+        (_, Nil) -> Nil,
+        _ -> intersectStrLists(a, b),
+    }
+
+pub def addStaticPtr(fctx: FnEmitCtx, name: String): Void = {
+    let cur = @fctx.fcStaticPtrs;
+    if (!any(cur, x -> x == name)) fctx.fcStaticPtrs <- Cons(name, cur)
+}
+
+pub def removeStaticPtr(fctx: FnEmitCtx, name: String): Void =
+    match @fctx.fcStaticPtrs {
+        Nil -> (),
+        xs -> fctx.fcStaticPtrs <- filterOutStr(xs, name),
+    }
+
+pub def isStaticPtrName(fctx: FnEmitCtx, name: String): Bool =
+    any(@fctx.fcStaticPtrs, x -> x == name)
+
+pub def isKnownNonYoungLlvmVal(val: String): Bool =
+    val == "null"
+    || val == "0"
+    || val == "inttoptr (i64 1 to ptr)"
+    || strStartsWith(val, "@.str.")
+    || strStartsWith(val, "@.adt.tag.")
+    || strStartsWith(val, "@.cls.")
+    || strStartsWith(val, "@.adt.zero.")
+
+def lastTermOfList(items: List TaggedTerm, fallback: TaggedTerm): TaggedTerm = match items {
+    Nil -> fallback,
+    Cons(x, Nil) -> x,
+    Cons(_, rest) -> lastTermOfList(rest, fallback),
+}
+
+pub def isNonYoungValueTerm(mctx: ModEmitCtx, fctx: FnEmitCtx, tm: TaggedTerm): Bool =
+    if (isNoscanElemType(mctx.mcLayout, schemeBody(tm.tscm))) true
+    else match tm.tnode {
+        TmLit(_) -> true,
+        TmVar(vn) -> isStaticPtrName(fctx, vn),
+        TmMakeData(_, _, Nil, _, _) -> true,
+        TmMakeData(_, _, es, _, _) -> match unboxedAdtFields(mctx.mcLayout, schemeBody(tm.tscm)) {
+            Some(_) -> all(es, e -> isNonYoungValueTerm(mctx, fctx, e)),
+            None -> false,
+        },
+        TmTuple(es) -> all(es, e -> isNonYoungValueTerm(mctx, fctx, e)),
+        TmIf(_, t, e) -> isNonYoungValueTerm(mctx, fctx, t) && isNonYoungValueTerm(mctx, fctx, e),
+        TmBlock(items) -> match items {
+            Nil -> true,
+            _ -> isNonYoungValueTerm(mctx, fctx, lastTermOfList(items, tm)),
+        },
+        _ -> false,
+    }
+
 def emitInlineWriteBarrierCall(mctx: ModEmitCtx, fctx: FnEmitCtx, containerPtr: String, callInstr: String): Void = {
     let hdrPtr = emitAssign(fctx, "getelementptr i8, ptr " + containerPtr + ", i64 -" + intToStr(allocHeaderBytes()));
     let hdrVal = emitAssign(fctx, "load atomic i64, ptr " + hdrPtr + " monotonic, align 8, !tbaa " + tbaaGcFlag(mctx));
@@ -4387,31 +4573,123 @@ def emitInlineWriteBarrierCall(mctx: ModEmitCtx, fctx: FnEmitCtx, containerPtr: 
     setInsertBlock(fctx, doneBlk)
 }
 
-def emitBarrierBody(mctx: ModEmitCtx, fctx: FnEmitCtx, base: String, slotArgs: String): Void = {
-    let target = if (slotArgs == "") "gc_write_barrier" else "gc_write_barrier_slot";
-    emitInlineWriteBarrierCall(mctx, fctx, base, "call void " + gcCallee(mctx, target) + "(ptr " + base + slotArgs + ")")
+def emitInlineSlotWriteBarrierBody(
+    mctx: ModEmitCtx, fctx: FnEmitCtx, containerPtr: String, slotPtr: String, elemBytes: String
+): Void = {
+    let hdrOff = intToStr(allocHeaderBytes());
+    let oldBit = intToStr(allocOldBit());
+    let oldRemMask = intToStr(allocOldBit() | allocRememberedBit());
+    let lcBit = intToStr(allocLargeCardBit());
+    let cardShift = intToStr(allocCardShift());
+    let cardsRelOff = intToStr(allocLargeCardsOff() - allocLargeHdrOffset());
+    let cntRelOff = intToStr(allocLargeCardCountOff() - allocLargeHdrOffset());
+    let queuedRelOff = intToStr(allocLargeCardQueuedOff() - allocLargeHdrOffset());
+    let gcTbaa = tbaaGcFlag(mctx);
+
+    let hdrPtr = emitAssign(fctx, "getelementptr i8, ptr " + containerPtr + ", i64 -" + hdrOff);
+    let hdrVal = emitAssign(fctx, "load atomic i64, ptr " + hdrPtr + " monotonic, align 8, !tbaa " + gcTbaa);
+    let bits = emitAssign(fctx, "and i64 " + hdrVal + ", " + oldRemMask);
+    let need = emitAssign(fctx, "icmp eq i64 " + bits + ", " + oldBit);
+    let oldBlk = appendBlock(fctx, "wb.old");
+    let lcBlk = appendBlock(fctx, "wb.lc");
+    let lcIdxBlk = appendBlock(fctx, "wb.lc.idx");
+    let lcCardBlk = appendBlock(fctx, "wb.lc.card");
+    let lcMarkBlk = appendBlock(fctx, "wb.lc.mark");
+    let lcSetBlk = appendBlock(fctx, "wb.lc.set");
+    let lcChkQBlk = appendBlock(fctx, "wb.lc.chkq");
+    let slowBlk = appendBlock(fctx, "wb.slow");
+    let doneBlk = appendBlock(fctx, "wb.done");
+    emitCondBrProf(fctx, need, oldBlk, doneBlk, profColdTrue(mctx));
+
+    setInsertBlock(fctx, oldBlk);
+    let lcBits = emitAssign(fctx, "and i64 " + hdrVal + ", " + lcBit);
+    let isLc = emitAssign(fctx, "icmp ne i64 " + lcBits + ", 0");
+    emitCondBr(fctx, isLc, lcBlk, slowBlk);
+
+    setInsertBlock(fctx, lcBlk);
+    let pInt = emitAssign(fctx, "ptrtoint ptr " + containerPtr + " to i64");
+    let sInt = emitAssign(fctx, "ptrtoint ptr " + slotPtr + " to i64");
+    let off = emitAssign(fctx, "sub i64 " + sInt + ", " + pInt);
+    let nM1 = emitAssign(fctx, "sub i64 " + elemBytes + ", 1");
+    let endOff = emitAssign(fctx, "add i64 " + off + ", " + nM1);
+    let cLo = emitAssign(fctx, "lshr i64 " + off + ", " + cardShift);
+    let cHi = emitAssign(fctx, "lshr i64 " + endOff + ", " + cardShift);
+    let sameCard = emitAssign(fctx, "icmp eq i64 " + cLo + ", " + cHi);
+    let noWrap = emitAssign(fctx, "icmp uge i64 " + endOff + ", " + off);
+    let rangeOk = emitAssign(fctx, "and i1 " + sameCard + ", " + noWrap);
+    emitCondBr(fctx, rangeOk, lcIdxBlk, slowBlk);
+
+    setInsertBlock(fctx, lcIdxBlk);
+    let cntPtr = emitAssign(fctx, "getelementptr i8, ptr " + containerPtr + ", i64 " + cntRelOff);
+    let ccnt = emitAssign(fctx, "load i64, ptr " + cntPtr + ", align 8, !tbaa " + gcTbaa);
+    let inBounds = emitAssign(fctx, "icmp ult i64 " + cLo + ", " + ccnt);
+    emitCondBr(fctx, inBounds, lcCardBlk, slowBlk);
+
+    setInsertBlock(fctx, lcCardBlk);
+    let cardsPtrPtr = emitAssign(fctx, "getelementptr i8, ptr " + containerPtr + ", i64 " + cardsRelOff);
+    let cardsPtr = emitAssign(fctx, "load ptr, ptr " + cardsPtrPtr + ", align 8, !tbaa " + gcTbaa);
+    let hasCards = emitAssign(fctx, "icmp ne ptr " + cardsPtr + ", null");
+    emitCondBr(fctx, hasCards, lcMarkBlk, slowBlk);
+
+    setInsertBlock(fctx, lcMarkBlk);
+    let cardPtr = emitAssign(fctx, "getelementptr i8, ptr " + cardsPtr + ", i64 " + cLo);
+    let cVal = emitAssign(fctx, "load atomic i8, ptr " + cardPtr + " monotonic, align 1, !tbaa " + gcTbaa);
+    let cDirty = emitAssign(fctx, "icmp ne i8 " + cVal + ", 0");
+    emitCondBrProf(fctx, cDirty, lcChkQBlk, lcSetBlk, profHotTrue(mctx));
+
+    setInsertBlock(fctx, lcSetBlk);
+    emitLine(fctx, "store atomic i8 1, ptr " + cardPtr + " monotonic, align 1, !tbaa " + gcTbaa);
+    emitBr(fctx, lcChkQBlk);
+
+    setInsertBlock(fctx, lcChkQBlk);
+    let qPtr = emitAssign(fctx, "getelementptr i8, ptr " + containerPtr + ", i64 " + queuedRelOff);
+    let qVal = emitAssign(fctx, "load atomic i8, ptr " + qPtr + " monotonic, align 1, !tbaa " + gcTbaa);
+    let qSet = emitAssign(fctx, "icmp ne i8 " + qVal + ", 0");
+    emitCondBrProf(fctx, qSet, doneBlk, slowBlk, profHotTrue(mctx));
+
+    setInsertBlock(fctx, slowBlk);
+    emitLine(fctx, "call void " + gcCallee(mctx, "gc_write_barrier_slot") + "(ptr " + containerPtr + ", ptr " + slotPtr + ", i64 " + elemBytes + ")");
+    emitBr(fctx, doneBlk);
+
+    setInsertBlock(fctx, doneBlk)
 }
 
-def emitBarrier(mctx: ModEmitCtx, fctx: FnEmitCtx, base: String, slotArgs: String): Void =
+def emitBarrierBody(mctx: ModEmitCtx, fctx: FnEmitCtx, base: String, slotOpt: Option (String, String)): Void =
+    match slotOpt {
+        None -> emitInlineWriteBarrierCall(mctx, fctx, base, "call void " + gcCallee(mctx, "gc_write_barrier") + "(ptr " + base + ")"),
+        Some((slotPtr, elemBytes)) -> emitInlineSlotWriteBarrierBody(mctx, fctx, base, slotPtr, elemBytes),
+    }
+
+def emitBarrier(mctx: ModEmitCtx, fctx: FnEmitCtx, base: String, slotOpt: Option (String, String)): Void =
     if (!isFreestandingMode()) {
-        if (!shareMemoryOps(mctx)) emitBarrierBody(mctx, fctx, base, slotArgs)
-        else {
-            let slot = slotArgs != "";
-            let name = if (slot) ".wbs" else ".wb";
-            let params = if (slot) "ptr %p,ptr %s,i64 %n" else "ptr %p";
-            let sym = gcHelper(mctx, name, params, h -> {
-                emitBarrierBody(mctx, h, "%p", if (slot) ", ptr %s, i64 %n" else "");
-                emitTermLine(h, "ret void")
-            });
-            emitLine(fctx, "call void " + sym + "(ptr " + base + slotArgs + ")")
-        }
+        // Write barriers never allocate or trigger GC; preserve `fcFreshAllocs`
+        // even when `mcCompact` renames `.wb`/`.wbs` helpers to short symbols.
+        let savedFresh = @fctx.fcFreshAllocs;
+        if (!shareMemoryOps(mctx)) emitBarrierBody(mctx, fctx, base, slotOpt)
+        else match slotOpt {
+            None -> {
+                let sym = gcHelper(mctx, ".wb", "ptr %p", h -> {
+                    emitBarrierBody(mctx, h, "%p", None);
+                    emitTermLine(h, "ret void")
+                });
+                emitLine(fctx, "call void " + sym + "(ptr " + base + ")")
+            },
+            Some((slotPtr, elemBytes)) -> {
+                let sym = gcHelper(mctx, ".wbs", "ptr %p,ptr %s,i64 %n", h -> {
+                    emitBarrierBody(mctx, h, "%p", Some(("%s", "%n")));
+                    emitTermLine(h, "ret void")
+                });
+                emitLine(fctx, "call void " + sym + "(ptr " + base + ", ptr " + slotPtr + ", i64 " + elemBytes + ")")
+            },
+        };
+        fctx.fcFreshAllocs <- savedFresh
     }
 
 pub def emitInlineWriteBarrier(mctx: ModEmitCtx, fctx: FnEmitCtx, containerPtr: String): Void =
-    emitBarrier(mctx, fctx, containerPtr, "")
+    emitBarrier(mctx, fctx, containerPtr, None)
 
 pub def emitInlineSlotWriteBarrier(mctx: ModEmitCtx, fctx: FnEmitCtx, containerPtr: String, slotPtr: String, elemBytes: Int): Void =
-    emitBarrier(mctx, fctx, containerPtr, ", ptr " + slotPtr + ", i64 " + intToStr(elemBytes))
+    emitBarrier(mctx, fctx, containerPtr, Some((slotPtr, intToStr(elemBytes))))
 
 pub def emitGcSafepointPoll(mctx: ModEmitCtx, fctx: FnEmitCtx): Void =
     if (!isFreestandingMode()) {
@@ -4650,7 +4928,9 @@ pub def getOrEmitTabulateRunner(mctx: ModEmitCtx, elemTy: Type): String =
             let slotPtr = emitGep(rf, elemLlvm, elemsBase, curI);
             emitAtomicPtrSafeStoreMeta(rf, elemTy, elemLlvm, callVal, slotPtr, tbaaArrElem(mctx, elemTy));
             if (!isNoscanElemType(lc, elemTy)) {
-                emitInlineWriteBarrier(mctx, rf, "%arr_ptr")
+                let (rawSz, _) = typeSizeAndAlignFor(lc, elemTy, mctx.mcPtrSize);
+                let elemBytes = if (rawSz < 8) 8 else rawSz;
+                emitInlineSlotWriteBarrier(mctx, rf, "%arr_ptr", slotPtr, elemBytes)
             };
             let nextI = emitAssign(rf, "add i64 " + curI + ", 1");
             emitStore(rf, "i64", nextI, idxSlot);
