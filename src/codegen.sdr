@@ -12,7 +12,8 @@ use std.hash.{Hash, hash}
 use sys.env.getEnv
 use sys.io.eprintLn
 use ast.{
-    Span, Type, TyVoid, TyCon, TyArr, TyTuple, TyComp,
+    Span, Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
+    parseCArrayType,
     ScmMono, schemeBody, sortUniqueStrings,
     Lit, LitInt, LitInt32, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
     OpAdd, OpDiv, OpRem, OpAnd, OpOr, OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, UnNot, UnNeg, UnBitNot,
@@ -3509,12 +3510,356 @@ def isVariableLengthIntrinsic(name: String): Bool =
     || name == "ptrSliceFromStr" || name == "ptrSliceToString" || name == "ptrToString"
     || name == "strSlice" || name == "strConcat" || name == "sysArgv"
 
+// ============================================================================
+// Precise Interprocedural Suspension Graph (Known Closures & `$EffRec$` Slots)
+// ============================================================================
+
+data EffVarSrc {
+    EvsUnknown,
+    EvsKnown(List Int, List Int), // (fnIds, effSlotIds)
+}
+
+data SuspGraphCtx {
+    sgFnIdMap: Map String Int,
+    sgSlotIds: Map String Int,
+    sgSlotAdtsRev: Cell (List (String, Int)),
+    sgSlotProdFns: Map Int (List Int),
+    sgSlotProdSlots: Map Int (List Int),
+    sgSlotTainted: Map Int Bool,
+    sgFnClsEdges: MutArray (List Int),
+    sgFnSlotEdges: MutArray (List Int),
+}
+
+def isEffRecAdtName(nm: String): Bool = strStartsWith(nm, "$EffRec$")
+
+def effSlotKey(adtName: String, fieldIdx: Int): String =
+    adtName + "#" + intToStr(fieldIdx)
+
+def ensureSuspSlot(sg: SuspGraphCtx, adtName: String, fieldIdx: Int): Int = {
+    let key = effSlotKey(adtName, fieldIdx);
+    match mapGet(sg.sgSlotIds, key) {
+        Some(id) -> id,
+        None -> {
+            let id = mapLen(sg.sgSlotIds);
+            mapInsert(sg.sgSlotIds, key, id);
+            sg.sgSlotAdtsRev <- Cons((adtName, id), @sg.sgSlotAdtsRev);
+            id
+        },
+    }
+}
+
+def listContainsInt(xs: List Int, target: Int): Bool = match xs {
+    Nil -> false,
+    Cons(x, rest) -> if (x == target) true else listContainsInt(rest, target),
+}
+
+def dedupIntsInto(xs: List Int, acc: List Int, accLen: Int, limit: Int): (List Int, Int, Bool) = match xs {
+    Nil -> (acc, accLen, false),
+    Cons(x, rest) ->
+        if (listContainsInt(acc, x)) dedupIntsInto(rest, acc, accLen, limit)
+        else if (accLen >= limit) (Nil, accLen, true)
+        else dedupIntsInto(rest, Cons(x, acc), accLen + 1, limit),
+}
+
+def evsJoin(a: EffVarSrc, b: EffVarSrc): EffVarSrc = match (a, b) {
+    (EvsUnknown, _) -> EvsUnknown,
+    (_, EvsUnknown) -> EvsUnknown,
+    (EvsKnown(f1, s1), EvsKnown(f2, s2)) -> {
+        let (fs0, len0, ov0) = dedupIntsInto(f1, Nil, 0, 16);
+        if (ov0) EvsUnknown
+        else {
+            let (fs1, len1, ov1) = dedupIntsInto(f2, fs0, len0, 16);
+            if (ov1) EvsUnknown
+            else {
+                let (ss0, len2, ov2) = dedupIntsInto(s1, Nil, len1, 16);
+                if (ov2) EvsUnknown
+                else {
+                    let (ss1, _, ov3) = dedupIntsInto(s2, ss0, len2, 16);
+                    if (ov3) EvsUnknown else EvsKnown(fs1, ss1)
+                }
+            }
+        }
+    },
+}
+
+def clsEntryEffVarSrc(sg: SuspGraphCtx, clsEntry: String): EffVarSrc =
+    match mapGet(sg.sgFnIdMap, clsEntry) {
+        Some(cid) -> EvsKnown([cid], Nil),
+        None -> EvsUnknown,
+    }
+
+def saveAndBindEffVar(
+    vsEnv: Map String EffVarSrc,
+    name: String,
+    val: EffVarSrc,
+    savedRev: Cell (List (String, Option EffVarSrc))
+): Void = {
+    savedRev <- Cons((name, mapGet(vsEnv, name)), @savedRev);
+    match val {
+        EvsUnknown -> {
+            // Absent key is semantically identical to EvsUnknown, avoiding unnecessary map entries.
+            if (mapContains(vsEnv, name)) { let _ = mapRemove(vsEnv, name); () }
+        },
+        _ -> mapInsert(vsEnv, name, val),
+    }
+}
+
+def restoreEffVars(vsEnv: Map String EffVarSrc, saved: List (String, Option EffVarSrc)): Void =
+    forEach(saved, pair -> {
+        let (name, prevOpt) = pair;
+        match prevOpt {
+            Some(prev) -> mapInsert(vsEnv, name, prev),
+            None -> { if (mapContains(vsEnv, name)) { let _ = mapRemove(vsEnv, name); () } },
+        }
+    })
+
+def bindPatEffVarSrc(
+    sg: SuspGraphCtx,
+    pat: Pattern,
+    vsEnv: Map String EffVarSrc,
+    savedRev: Cell (List (String, Option EffVarSrc))
+): Void = match pat {
+    PatWild -> (),
+    PatLit(_) -> (),
+    PatVar(vn, _) -> saveAndBindEffVar(vsEnv, vn, EvsUnknown, savedRev),
+    PatTuple(ps) -> forEach(ps, p -> bindPatEffVarSrc(sg, p, vsEnv, savedRev)),
+    PatCtor(adtName, ps) ->
+        if (isEffRecAdtName(adtName)) {
+            eachListIndexed(ps, (fi: Int, fp: Pattern) -> match fp {
+                PatVar(vn, _) -> {
+                    let slotId = ensureSuspSlot(sg, adtName, fi);
+                    saveAndBindEffVar(vsEnv, vn, EvsKnown(Nil, [slotId]), savedRev)
+                },
+                PatWild -> (),
+                PatLit(_) -> (),
+                _ -> forEach(patBoundNames(fp, Nil), vn -> saveAndBindEffVar(vsEnv, vn, EvsUnknown, savedRev)),
+            })
+        } else {
+            forEach(ps, p -> bindPatEffVarSrc(sg, p, vsEnv, savedRev))
+        },
+    PatStruct(_, fs) -> forEach(fs, entry -> {
+        let (_, sub, _, _) = entry;
+        bindPatEffVarSrc(sg, sub, vsEnv, savedRev)
+    }),
+}
+
+def resolveEffVarSrc(sg: SuspGraphCtx, vsEnv: Map String EffVarSrc, tm: TaggedTerm): EffVarSrc = match tm.tnode {
+    TmVar(vn) -> match mapGet(vsEnv, vn) { Some(v) -> v, None -> EvsUnknown },
+    TmIf(_, t, e) -> {
+        let lt = resolveEffVarSrc(sg, vsEnv, t);
+        match lt {
+            EvsUnknown -> EvsUnknown,
+            _ -> evsJoin(lt, resolveEffVarSrc(sg, vsEnv, e)),
+        }
+    },
+    TmBlock(items) -> {
+        let lastOpt: Cell (Option TaggedTerm) = cell None;
+        forEach(items, it -> lastOpt <- Some(it));
+        match @lastOpt { Some(last) -> resolveEffVarSrc(sg, vsEnv, last), None -> EvsUnknown }
+    },
+    TmLet(vd, v, b) -> {
+        let src = match schemeBody(vd.vscm) {
+            TyArr(_, _, _, _) -> resolveEffVarSrc(sg, vsEnv, v),
+            _ -> EvsUnknown,
+        };
+        let savedRev: Cell (List (String, Option EffVarSrc)) = cell Nil;
+        saveAndBindEffVar(vsEnv, vd.vname, src, savedRev);
+        let res = resolveEffVarSrc(sg, vsEnv, b);
+        restoreEffVars(vsEnv, @savedRev);
+        res
+    },
+    TmMakeCls(vd, cls, b) -> {
+        let savedRev: Cell (List (String, Option EffVarSrc)) = cell Nil;
+        saveAndBindEffVar(vsEnv, vd.vname, clsEntryEffVarSrc(sg, cls.clsEntry), savedRev);
+        let res = resolveEffVarSrc(sg, vsEnv, b);
+        restoreEffVars(vsEnv, @savedRev);
+        res
+    },
+    TmMatch(_, arms) -> match arms {
+        Nil -> EvsUnknown,
+        Cons(first, rest) -> {
+            let resolveArm = (a: CoreArm) -> {
+                let savedRev: Cell (List (String, Option EffVarSrc)) = cell Nil;
+                bindPatEffVarSrc(sg, a.caPat, vsEnv, savedRev);
+                let r = resolveEffVarSrc(sg, vsEnv, a.caBody);
+                restoreEffVars(vsEnv, @savedRev);
+                r
+            };
+            let acc = cell (resolveArm(first));
+            forEach(rest, a -> match @acc {
+                EvsUnknown -> (),
+                cur -> acc <- evsJoin(cur, resolveArm(a)),
+            });
+            @acc
+        },
+    },
+    _ -> EvsUnknown,
+}
+
+def recordEffRecProducer(sg: SuspGraphCtx, vsEnv: Map String EffVarSrc, adtName: String, args: List TaggedTerm): Void =
+    eachListIndexed(args, (fi: Int, arg: TaggedTerm) -> {
+        let slotId = ensureSuspSlot(sg, adtName, fi);
+        match resolveEffVarSrc(sg, vsEnv, arg) {
+            EvsKnown(fids, slotIds) -> {
+                match fids {
+                    Nil -> (),
+                    _ -> {
+                        let prev = mapGet(sg.sgSlotProdFns, slotId) ?? Nil;
+                        mapInsert(sg.sgSlotProdFns, slotId, listAppend(fids, prev))
+                    },
+                };
+                match slotIds {
+                    Nil -> (),
+                    _ -> {
+                        let prev = mapGet(sg.sgSlotProdSlots, slotId) ?? Nil;
+                        mapInsert(sg.sgSlotProdSlots, slotId, listAppend(slotIds, prev))
+                    },
+                }
+            },
+            EvsUnknown -> mapInsert(sg.sgSlotTainted, slotId, true),
+        }
+    })
+
+def collectGlobalEffRecProducers(sg: SuspGraphCtx, vsEnv: Map String EffVarSrc, tm: TaggedTerm): Void = {
+    let rec = (c: TaggedTerm) -> collectGlobalEffRecProducers(sg, vsEnv, c);
+    match tm.tnode {
+        TmLet(vd, v, b) -> {
+            rec(v);
+            let src = match schemeBody(vd.vscm) {
+                TyArr(_, _, _, _) -> resolveEffVarSrc(sg, vsEnv, v),
+                _ -> EvsUnknown,
+            };
+            let savedRev: Cell (List (String, Option EffVarSrc)) = cell Nil;
+            saveAndBindEffVar(vsEnv, vd.vname, src, savedRev);
+            rec(b);
+            restoreEffVars(vsEnv, @savedRev)
+        },
+        TmMakeCls(vd, cls, b) -> {
+            let savedRev: Cell (List (String, Option EffVarSrc)) = cell Nil;
+            saveAndBindEffVar(vsEnv, vd.vname, clsEntryEffVarSrc(sg, cls.clsEntry), savedRev);
+            rec(b);
+            restoreEffVars(vsEnv, @savedRev)
+        },
+        TmMatch(s, arms) -> {
+            rec(s);
+            forEach(arms, (a: CoreArm) -> {
+                let savedRev: Cell (List (String, Option EffVarSrc)) = cell Nil;
+                bindPatEffVarSrc(sg, a.caPat, vsEnv, savedRev);
+                forEach(a.caGuard, rec);
+                rec(a.caBody);
+                restoreEffVars(vsEnv, @savedRev)
+            })
+        },
+        TmJoin(js, b) -> {
+            rec(b);
+            let savedRev: Cell (List (String, Option EffVarSrc)) = cell Nil;
+            forEach(js.jsParams, (pv: VarDecl) -> saveAndBindEffVar(vsEnv, pv.vname, EvsUnknown, savedRev));
+            rec(js.jsBody);
+            restoreEffVars(vsEnv, @savedRev)
+        },
+        TmMakeData(adtName, _, args, _, _) -> {
+            if (isEffRecAdtName(adtName)) recordEffRecProducer(sg, vsEnv, adtName, args);
+            forEach(args, rec)
+        },
+        _ -> eachChild(tm, rec),
+    }
+}
+
+def isKnownNonEffRecTyCon(nm: String): Bool =
+    nm == "Int" || nm == "Int32" || nm == "Int64" || nm == "UInt16"
+    || nm == "Float" || nm == "Float32" || nm == "Bool" || nm == "Char"
+    || nm == "String" || nm == "Bytes" || nm == "Unit" || nm == "Void" || nm == "Never"
+    || nm == "Ptr" || nm == "ScopedPtr" || nm == "ForeignPtr" || nm == "CFnPtr"
+    || nm == "MutArray" || nm == "ImmArray" || nm == "Cell"
+    || nm == "MVar" || nm == "Chan" || nm == "Task" || nm == "Actor" || nm == "AtomicInt"
+    || nm == "$EffEmpty" || nm == "$EffCons"
+
+def typeTaintEffRecs(
+    adtReg: Map String AdtInfo,
+    ty: Type,
+    visited: Map String Bool,
+    taintedAdts: Map String Bool,
+    taintAll: Cell Bool
+): Void =
+    if (@taintAll) ()
+    else match parseCArrayType(ty) {
+        Some((elemTy, _)) -> typeTaintEffRecs(adtReg, elemTy, visited, taintedAdts, taintAll),
+        None -> match parseSimdType(ty) {
+            Some(_) -> (),
+            None -> match ty {
+                TyVoid -> (),
+                TyVar(_) -> taintAll <- true,
+                TyFresh(_) -> taintAll <- true,
+                TyCon(nm) -> {
+                    if (isEffRecAdtName(nm)) mapInsert(taintedAdts, nm, true);
+                    if (mapContains(adtReg, nm)) {
+                        if (!mapContains(visited, nm)) {
+                            mapInsert(visited, nm, true);
+                            forEach(mapGet(adtReg, nm), (info: AdtInfo) ->
+                                forEach(info.variants, (v: VariantInfo) ->
+                                    forEach(v.fieldTypes, ft -> typeTaintEffRecs(adtReg, ft, visited, taintedAdts, taintAll))
+                                )
+                            )
+                        }
+                    } else if (!isKnownNonEffRecTyCon(nm)) {
+                        taintAll <- true
+                    }
+                },
+                TyTuple(es) -> forEach(es, e -> typeTaintEffRecs(adtReg, e, visited, taintedAdts, taintAll)),
+                TyArr(_, ef, ps, r) -> {
+                    typeTaintEffRecs(adtReg, ef, visited, taintedAdts, taintAll);
+                    forEach(ps, p -> typeTaintEffRecs(adtReg, p, visited, taintedAdts, taintAll));
+                    typeTaintEffRecs(adtReg, r, visited, taintedAdts, taintAll)
+                },
+                TyComp(b, a) -> {
+                    typeTaintEffRecs(adtReg, b, visited, taintedAdts, taintAll);
+                    typeTaintEffRecs(adtReg, a, visited, taintedAdts, taintAll)
+                },
+            },
+        },
+    }
+
+def propagateSuspendReverse(
+    revAdj: MutArray (List Int),
+    totalNodes: Int,
+    fnCount: Int,
+    fnNamesVec: Vec String,
+    seeds: List Int,
+    outMap: Map String Bool
+): Void = {
+    let seen: MutArray Int = arrayNew(totalNodes, 0);
+    let workRev: Cell (List Int) = cell Nil;
+    forEach(seeds, u -> {
+        if (u >= 0 && u < totalNodes && arrayGet(seen, u) == 0) {
+            arraySet(seen, u, 1);
+            workRev <- Cons(u, @workRev)
+        }
+    });
+    while (match @workRev { Nil -> false, Cons(_, _) -> true }) {
+        match @workRev {
+            Cons(v, rest) -> {
+                workRev <- rest;
+                if (v < fnCount) mapInsert(outMap, vecGetOr(fnNamesVec, v, ""), true);
+                forEach(arrayGet(revAdj, v), u -> {
+                    if (arrayGet(seen, u) == 0) {
+                        arraySet(seen, u, 1);
+                        workRev <- Cons(u, @workRev)
+                    }
+                })
+            },
+            Nil -> (),
+        }
+    }
+}
+
 // Collect direct Sidra callees and local safepoint/callback requirements for single-CGU bounded-DAG elision.
 def collectSafepointConcatParts(
     mctx: ModEmitCtx,
     scopePlans: Option (Map String ScopedAllocPlan),
     selfId: Int,
     fnIdMap: Map String Int,
+    sg: SuspGraphCtx,
+    vsEnv: Map String EffVarSrc,
     calleesRev: Cell (List Int),
     seenCallee: Map Int Bool,
     hasSelfEdge: Cell Bool,
@@ -3527,22 +3872,22 @@ def collectSafepointConcatParts(
 ): Void = match parts {
     Nil -> (),
     Cons(ConcatLit(_), rest) ->
-        collectSafepointConcatParts(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, rest),
+        collectSafepointConcatParts(mctx, scopePlans, selfId, fnIdMap, sg, vsEnv, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, rest),
     Cons(ConcatExpr(e), rest) -> {
-        collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, e);
-        collectSafepointConcatParts(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, rest)
+        collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, sg, vsEnv, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, e);
+        collectSafepointConcatParts(mctx, scopePlans, selfId, fnIdMap, sg, vsEnv, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, rest)
     },
     Cons(ConcatInt(e), rest) -> {
-        collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, e);
-        collectSafepointConcatParts(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, rest)
+        collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, sg, vsEnv, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, e);
+        collectSafepointConcatParts(mctx, scopePlans, selfId, fnIdMap, sg, vsEnv, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, rest)
     },
     Cons(ConcatI32(e), rest) -> {
-        collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, e);
-        collectSafepointConcatParts(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, rest)
+        collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, sg, vsEnv, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, e);
+        collectSafepointConcatParts(mctx, scopePlans, selfId, fnIdMap, sg, vsEnv, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, rest)
     },
     Cons(ConcatBool(e), rest) -> {
-        collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, e);
-        collectSafepointConcatParts(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, rest)
+        collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, sg, vsEnv, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, e);
+        collectSafepointConcatParts(mctx, scopePlans, selfId, fnIdMap, sg, vsEnv, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, rest)
     },
 }
 
@@ -3551,6 +3896,8 @@ def collectSafepointInfo(
     scopePlans: Option (Map String ScopedAllocPlan),
     selfId: Int,
     fnIdMap: Map String Int,
+    sg: SuspGraphCtx,
+    vsEnv: Map String EffVarSrc,
     calleesRev: Cell (List Int),
     seenCallee: Map Int Bool,
     hasSelfEdge: Cell Bool,
@@ -3561,7 +3908,7 @@ def collectSafepointInfo(
     localDirectSuspend: Cell Bool,
     tm: TaggedTerm
 ): Void = {
-    let rec = (c: TaggedTerm) -> collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, c);
+    let rec = (c: TaggedTerm) -> collectSafepointInfo(mctx, scopePlans, selfId, fnIdMap, sg, vsEnv, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, c);
     match tm.tnode {
         TmBin(OpAdd, l, r) if (isStringTerm(l)) -> {
             let parts = flattenStrConcatParts(mctx, l, r);
@@ -3575,7 +3922,7 @@ def collectSafepointInfo(
                 Cons(ConcatBool(e), Nil) -> rec(e),
                 _ -> {
                     forceKeepSp <- true;
-                    collectSafepointConcatParts(mctx, scopePlans, selfId, fnIdMap, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, parts)
+                    collectSafepointConcatParts(mctx, scopePlans, selfId, fnIdMap, sg, vsEnv, calleesRev, seenCallee, hasSelfEdge, hasNonLeafCall, forceKeepSp, localHasCallback, localMaySuspend, localDirectSuspend, parts)
                 },
             }
         },
@@ -3594,17 +3941,65 @@ def collectSafepointInfo(
             forceKeepSp <- true;
             eachChild(tm, rec)
         },
-        TmJoin(js, _) -> {
+        TmLet(vd, v, b) -> {
+            rec(v);
+            let src = match schemeBody(vd.vscm) {
+                TyArr(_, _, _, _) -> resolveEffVarSrc(sg, vsEnv, v),
+                _ -> EvsUnknown,
+            };
+            let savedRev: Cell (List (String, Option EffVarSrc)) = cell Nil;
+            saveAndBindEffVar(vsEnv, vd.vname, src, savedRev);
+            rec(b);
+            restoreEffVars(vsEnv, @savedRev)
+        },
+        TmMakeCls(vd, cls, b) -> {
+            let savedRev: Cell (List (String, Option EffVarSrc)) = cell Nil;
+            saveAndBindEffVar(vsEnv, vd.vname, clsEntryEffVarSrc(sg, cls.clsEntry), savedRev);
+            rec(b);
+            restoreEffVars(vsEnv, @savedRev)
+        },
+        TmMatch(s, arms) -> {
+            rec(s);
+            forEach(arms, (a: CoreArm) -> {
+                let savedRev: Cell (List (String, Option EffVarSrc)) = cell Nil;
+                bindPatEffVarSrc(sg, a.caPat, vsEnv, savedRev);
+                forEach(a.caGuard, rec);
+                rec(a.caBody);
+                restoreEffVars(vsEnv, @savedRev)
+            })
+        },
+        TmJoin(js, b) -> {
             if (js.jsIsRec) forceKeepSp <- true;
-            eachChild(tm, rec)
+            rec(b);
+            let savedRev: Cell (List (String, Option EffVarSrc)) = cell Nil;
+            forEach(js.jsParams, (pv: VarDecl) -> saveAndBindEffVar(vsEnv, pv.vname, EvsUnknown, savedRev));
+            rec(js.jsBody);
+            restoreEffVars(vsEnv, @savedRev)
         },
         TmJump(_, _) -> eachChild(tm, rec),
-        TmApplyCls(_, _) -> {
+        TmMakeData(adtName, _, args, _, _) -> {
+            if (isEffRecAdtName(adtName)) recordEffRecProducer(sg, vsEnv, adtName, args);
+            forEach(args, rec)
+        },
+        TmApplyCls(callee, args) -> {
             hasNonLeafCall <- true;
             forceKeepSp <- true;
             localHasCallback <- true;
-            localMaySuspend <- true;
-            eachChild(tm, rec)
+            match resolveEffVarSrc(sg, vsEnv, callee) {
+                EvsKnown(fids, slotIds) -> {
+                    match fids {
+                        Nil -> (),
+                        _ -> arraySet(sg.sgFnClsEdges, selfId, listAppend(fids, arrayGet(sg.sgFnClsEdges, selfId))),
+                    };
+                    match slotIds {
+                        Nil -> (),
+                        _ -> arraySet(sg.sgFnSlotEdges, selfId, listAppend(slotIds, arrayGet(sg.sgFnSlotEdges, selfId))),
+                    }
+                },
+                EvsUnknown -> localMaySuspend <- true,
+            };
+            rec(callee);
+            forEach(args, rec)
         },
         TmApplyDir(vd, args) -> {
             forEach(args, rec);
@@ -3893,7 +4288,7 @@ def scanTailAndUnwindCalls(
 //     transitive callback reachability are recorded so non-tail recursive/indirect unwinds also poll
 //     without disabling constant-stack tail transfers).
 //  2) Interprocedural `willreturn memory(none|read)` effects for acyclic safepoint-free functions.
-def initSingleCguAnalysis(mctx: ModEmitCtx, prog: CoreProgram): Void = {
+def initSingleCguAnalysis(mctx: ModEmitCtx, prog: CoreProgram, callbackFns: Map String Bool): Void = {
     let keepSpMap: Map String Bool = mapNew();
     let elidedFnMap: Map String Bool = mapNew();
     let effMap: Map String Int = mapNew();
@@ -3920,9 +4315,17 @@ def initSingleCguAnalysis(mctx: ModEmitCtx, prog: CoreProgram): Void = {
         let localCbArr: MutArray Int = arrayNew(n, 0);
         let reachCbArr: MutArray Int = arrayNew(n, 0);
         let localSuspArr: MutArray Int = arrayNew(n, 0);
-        let reachSuspArr: MutArray Int = arrayNew(n, 0);
         let localDirectSuspArr: MutArray Int = arrayNew(n, 0);
-        let reachDirectSuspArr: MutArray Int = arrayNew(n, 0);
+        let sg = SuspGraphCtx {
+            sgFnIdMap: fnIdMap,
+            sgSlotIds: mapNew(),
+            sgSlotAdtsRev: cell Nil,
+            sgSlotProdFns: mapNew(),
+            sgSlotProdSlots: mapNew(),
+            sgSlotTainted: mapNew(),
+            sgFnClsEdges: arrayNew(n, Nil),
+            sgFnSlotEdges: arrayNew(n, Nil),
+        };
         let i = cell 0;
         while (@i < n) {
             let idx = @i;
@@ -3938,7 +4341,8 @@ def initSingleCguAnalysis(mctx: ModEmitCtx, prog: CoreProgram): Void = {
                     let localSusp = cell false;
                     let localDirectSusp = cell false;
                     let scopePlans = mapGet(mctx.mcEscape.escFnScopedAllocs, fnm);
-                    collectSafepointInfo(mctx, scopePlans, idx, fnIdMap, calleesRev, seenCallee, hasSelf, hasCall, forceSp, localCb, localSusp, localDirectSusp, fd.fnBody);
+                    let vsEnv: Map String EffVarSrc = mapNew();
+                    collectSafepointInfo(mctx, scopePlans, idx, fnIdMap, sg, vsEnv, calleesRev, seenCallee, hasSelf, hasCall, forceSp, localCb, localSusp, localDirectSusp, fd.fnBody);
                     arraySet(adj, idx, listRev(@calleesRev));
                     if (@hasSelf) arraySet(hasSelfArr, idx, 1);
                     if (@hasCall) arraySet(hasCallArr, idx, 1);
@@ -3951,43 +4355,91 @@ def initSingleCguAnalysis(mctx: ModEmitCtx, prog: CoreProgram): Void = {
             };
             i <- idx + 1
         };
+        forEach(prog.coreGlobals, (g: GlobalValDef) -> {
+            let vsEnv: Map String EffVarSrc = mapNew();
+            collectGlobalEffRecProducers(sg, vsEnv, g.gvInit)
+        });
+
+        let slotCount = mapLen(sg.sgSlotIds);
+        let totalSuspNodes = n + slotCount;
+        let revSuspAdj: MutArray (List Int) = arrayNew(totalSuspNodes, Nil);
+        let uIdx = cell 0;
+        while (@uIdx < n) {
+            let u = @uIdx;
+            forEach(arrayGet(adj, u), v -> arraySet(revSuspAdj, v, Cons(u, arrayGet(revSuspAdj, v))));
+            forEach(arrayGet(sg.sgFnClsEdges, u), v -> arraySet(revSuspAdj, v, Cons(u, arrayGet(revSuspAdj, v))));
+            forEach(arrayGet(sg.sgFnSlotEdges, u), sid -> {
+                let sn = n + sid;
+                arraySet(revSuspAdj, sn, Cons(u, arrayGet(revSuspAdj, sn)))
+            });
+            uIdx <- u + 1
+        };
+        let sIdx = cell 0;
+        while (@sIdx < slotCount) {
+            let sid = @sIdx;
+            let sn = n + sid;
+            forEach(mapGet(sg.sgSlotProdFns, sid) ?? Nil, fid ->
+                arraySet(revSuspAdj, fid, Cons(sn, arrayGet(revSuspAdj, fid)))
+            );
+            forEach(mapGet(sg.sgSlotProdSlots, sid) ?? Nil, srcSid -> {
+                let srcNode = n + srcSid;
+                arraySet(revSuspAdj, srcNode, Cons(sn, arrayGet(revSuspAdj, srcNode)))
+            });
+            sIdx <- sid + 1
+        };
+
+        let suspSeedsRev: Cell (List Int) = cell Nil;
+        let directSeedsRev: Cell (List Int) = cell Nil;
+        let k = cell 0;
+        while (@k < n) {
+            let u = @k;
+            if (arrayGet(localSuspArr, u) != 0) suspSeedsRev <- Cons(u, @suspSeedsRev);
+            if (arrayGet(localDirectSuspArr, u) != 0) directSeedsRev <- Cons(u, @directSeedsRev);
+            k <- u + 1
+        };
+        if (slotCount > 0) {
+            let taintedAdts: Map String Bool = mapNew();
+            let visitedTys: Map String Bool = mapNew();
+            let taintAll = cell false;
+            forEach(prog.coreFnNames, fnm -> {
+                if (isExportedSidraFn(mctx, fnm) || mapContains(mctx.mcCExportFns, fnm) || mapContains(callbackFns, fnm)) {
+                    forEach(mapGet(prog.coreFns, fnm), (fd: FunDef) -> {
+                        forEach(fd.fnParams, (pv: VarDecl) ->
+                            typeTaintEffRecs(prog.coreAdtReg, schemeBody(pv.vscm), visitedTys, taintedAdts, taintAll)
+                        );
+                        typeTaintEffRecs(prog.coreAdtReg, schemeBody(fd.fnScm), visitedTys, taintedAdts, taintAll)
+                    })
+                }
+            });
+            forEach(prog.coreExternNames, ename ->
+                forEach(mapGet(prog.coreExterns, ename), (ed: ExternDef) ->
+                    typeTaintEffRecs(prog.coreAdtReg, ed.extTy, visitedTys, taintedAdts, taintAll)
+                )
+            );
+            forEach(@sg.sgSlotAdtsRev, pair -> {
+                let (adtName, sid) = pair;
+                if (@taintAll || mapContains(sg.sgSlotTainted, sid) || mapContains(taintedAdts, adtName)) {
+                    suspSeedsRev <- Cons(n + sid, @suspSeedsRev)
+                }
+            })
+        };
+        propagateSuspendReverse(revSuspAdj, totalSuspNodes, n, fnNamesVec, @suspSeedsRev, maySuspendMap);
+        propagateSuspendReverse(revSuspAdj, totalSuspNodes, n, fnNamesVec, @directSeedsRev, directSuspendMap);
 
         let stepsMap: Map String Int = mapNew();
         foldScc(adj, (), (_, sccNodes, _) -> {
-            // Propagate transitive callback reachability and Fiber/L3-effect suspension across the SCC and outgoing SCCs.
+            // Propagate transitive callback reachability across the SCC and outgoing SCCs.
             let sccReachesCb = cell false;
-            let sccMaySuspend = cell false;
-            let sccDirectSuspend = cell false;
             forEach(sccNodes, u -> {
                 if (!@sccReachesCb) {
                     if (arrayGet(localCbArr, u) != 0) sccReachesCb <- true
                     else if (any(arrayGet(adj, u), v -> arrayGet(reachCbArr, v) != 0)) sccReachesCb <- true
-                };
-                if (!@sccMaySuspend) {
-                    if (arrayGet(localSuspArr, u) != 0) sccMaySuspend <- true
-                    else if (any(arrayGet(adj, u), v -> arrayGet(reachSuspArr, v) != 0)) sccMaySuspend <- true
-                };
-                if (!@sccDirectSuspend) {
-                    if (arrayGet(localDirectSuspArr, u) != 0) sccDirectSuspend <- true
-                    else if (any(arrayGet(adj, u), v -> arrayGet(reachDirectSuspArr, v) != 0)) sccDirectSuspend <- true
                 }
             });
             if (@sccReachesCb) {
                 forEach(sccNodes, u -> {
                     arraySet(reachCbArr, u, 1);
                     mapInsert(canReachCbMap, vecGetOr(fnNamesVec, u, ""), true)
-                })
-            };
-            if (@sccMaySuspend) {
-                forEach(sccNodes, u -> {
-                    arraySet(reachSuspArr, u, 1);
-                    mapInsert(maySuspendMap, vecGetOr(fnNamesVec, u, ""), true)
-                })
-            };
-            if (@sccDirectSuspend) {
-                forEach(sccNodes, u -> {
-                    arraySet(reachDirectSuspArr, u, 1);
-                    mapInsert(directSuspendMap, vecGetOr(fnNamesVec, u, ""), true)
                 })
             };
             let isCyclic = match sccNodes {
@@ -5601,7 +6053,7 @@ def initCodegenModuleEnv(
                 targetArch, targetOs, ptrSize, hasGlobals, debugInfo, dbgCwd,
                 isLayoutOnly, paramEscapes, inlineCellPlan, mapNew(), false, false, mapNew(), mapNew(), usesFibers, envLayout, envFs, opts
             );
-            initSingleCguAnalysis(actx, prog);
+            initSingleCguAnalysis(actx, prog, callbackFns);
             (
                 @actx.mcEntrySafepoints,
                 @actx.mcElidedFns,
@@ -6352,7 +6804,7 @@ pub def emitLoweredLlvmIr(
     let mctx = newModEmitCtx(env, false, true, mapNew(), mapNew());
     match @mctx.mcEntrySafepoints {
         Some(_) -> (),
-        None -> initSingleCguAnalysis(mctx, prog),
+        None -> initSingleCguAnalysis(mctx, prog, env.cmeCallbackFns),
     };
     let useMemcmp = canUseDirectMemcmp(prog);
     emitCguRuntimePreamble(globalsBuf, mctx, useMemcmp, freeMode, false, true, env.cmeUseGlobalsOnce);
