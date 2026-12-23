@@ -201,6 +201,25 @@ def effectiveGcVerifyFlag(optGcVerify: Bool, optDebug: Bool, effOptLevel: String
 def effectiveStripFlag(tcStrip: Bool, cliStrip: Bool, optDebug: Bool): Bool =
     (tcStrip || cliStrip) && !optDebug
 
+def buildCodegenOptsWithLto(
+    effOptLevel: String,
+    layoutOnly: Bool,
+    portableSimd: Bool,
+    extraCallbackFns: List String,
+    verifiedSafeFns: Map String Bool,
+    verifiedRetSummaries: Map String VerifiedRetSummary,
+    thinLto: Bool
+): CodegenOpts = CodegenOpts {
+    coLayoutOnly: layoutOnly,
+    coPortableSimd: portableSimd,
+    coLinkGcVerify: effectiveGcVerifyFlag(@gGcVerify, @gDebugMode, effOptLevel),
+    coThinLto: thinLto,
+    coX64TargetFeatures: x64FeaturesForCpuMode(resolveTargetCpuMode()),
+    coExtraCallbackFns: extraCallbackFns,
+    coVerifiedSafeFns: verifiedSafeFns,
+    coVerifiedRetSummaries: verifiedRetSummaries,
+}
+
 def buildCodegenOpts(
     effOptLevel: String,
     layoutOnly: Bool,
@@ -208,15 +227,8 @@ def buildCodegenOpts(
     extraCallbackFns: List String,
     verifiedSafeFns: Map String Bool,
     verifiedRetSummaries: Map String VerifiedRetSummary
-): CodegenOpts = CodegenOpts {
-    coLayoutOnly: layoutOnly,
-    coPortableSimd: portableSimd,
-    coLinkGcVerify: effectiveGcVerifyFlag(@gGcVerify, @gDebugMode, effOptLevel),
-    coX64TargetFeatures: x64FeaturesForCpuMode(resolveTargetCpuMode()),
-    coExtraCallbackFns: extraCallbackFns,
-    coVerifiedSafeFns: verifiedSafeFns,
-    coVerifiedRetSummaries: verifiedRetSummaries,
-}
+): CodegenOpts =
+    buildCodegenOptsWithLto(effOptLevel, layoutOnly, portableSimd, extraCallbackFns, verifiedSafeFns, verifiedRetSummaries, false)
 
 def initDriverState(opts: CliOpts, effOptLevel: String): Void = {
     gContractMode <- opts.optContracts;
@@ -703,6 +715,20 @@ def resolveRuntimeArchive(explicitOpt: Option String): Result String String =
         "Could not locate libsidra_runtime.a; run 'make install', pass --runtime <path>, or set SIDRA_RUNTIME"
     )
 
+def resolveRuntimeArchiveForLink(explicitOpt: Option String, useThinLto: Bool): Result String String =
+    if (!useThinLto) resolveRuntimeArchive(explicitOpt)
+    else match (explicitOpt, getEnv("SIDRA_RUNTIME")) {
+        (None, None) -> match resolveRuntimeAsset(
+            None, "SIDRA_RUNTIME", "libsidra_runtime_bc.a",
+            "Runtime bitcode archive", "bitcode archive",
+            "libsidra_runtime_bc.a not found"
+        ) {
+            Ok(p) -> Ok(p),
+            Err(_) -> resolveRuntimeArchive(None),
+        },
+        _ -> resolveRuntimeArchive(explicitOpt),
+    }
+
 def resolveNativeCc(): String =
     match getEnv("CC") {
         Some(c) if (strLen(c) > 0) -> c,
@@ -773,18 +799,54 @@ def nativeSectionCompileArgsForHost(hostOsStr: String): List String =
     if (hostOsStr == "macos" || hostOsStr == "ios") Nil
     else ["-ffunction-sections", "-fdata-sections"]
 
+def isClangLikeCc(ccBin: String): Bool = {
+    let b = compilerBaseNoExe(ccBin);
+    b == "clang" || b == "clang++" || strStartsWith(b, "clang-") || strStartsWith(b, "clang++-")
+    || (hostOs() == "macos" && (b == "cc" || b == "c++"))
+}
+
+def linuxHasLld(): Bool =
+    fileExists("/usr/bin/ld.lld")
+    || fileExists("/usr/local/bin/ld.lld")
+    || match searchPathForExec("ld.lld") { Some(_) -> true, None -> false }
+
+def shouldUseThinLto(
+    target: String,
+    optLevel: String,
+    optDebug: Bool,
+    singleCgu: Bool,
+    linkFlags: List String,
+    ccBin: String
+): Bool =
+    if (target != "native" || optDebug || optLevel == "0" || singleCgu || isFreestandingMode()) false
+    else if (any(linkFlags, f ->
+        f == "-fno-lto" || f == "-flto" || f == "-flto=full" || f == "-fuse-ld=bfd" || f == "-fuse-ld=gold"
+    )) false
+    else {
+        let envMode = match getEnv("SIDRA_LTO") {
+            Some(v) -> v,
+            None -> "",
+        };
+        if (envMode == "0" || envMode == "none" || envMode == "off" || envMode == "false") false
+        else {
+            let forceThin = envMode == "thin" || envMode == "1" || envMode == "on" || envMode == "true";
+            let ccOk = forceThin || isClangLikeCc(ccBin);
+            if (!ccOk) false
+            else if (hostOs() == "linux") {
+                any(linkFlags, f -> f == "-fuse-ld=lld") || linuxHasLld()
+            } else true
+        }
+    }
+
 def nativeFastLdArgs(linkFlags: List String): (List String, Bool) = {
-    let hasCustomCc = match getEnv("CC") {
-        Some(c) if (strLen(c) > 0) -> true,
-        _ -> false,
-    };
+    let ccBin = resolveNativeCc();
+    let userLld = any(linkFlags, f -> f == "-fuse-ld=lld");
     if (hostOs() == "linux"
-        && !hasCustomCc
+        && isClangLikeCc(ccBin)
         && !any(linkFlags, f -> strStartsWith(f, "-fuse-ld="))
-        && (fileExists("/usr/bin/ld.lld") || fileExists("/usr/local/bin/ld.lld"))) {
+        && linuxHasLld()) {
         (["-fuse-ld=lld"], true)
     } else {
-        let userLld = any(linkFlags, f -> f == "-fuse-ld=lld");
         (Nil, userLld)
     }
 }
@@ -1562,7 +1624,7 @@ def recordMakeDepfileDeps(depPath: String, record: String -> Void): Void =
         }
     }
 
-def linkNativeBinary(
+def linkNativeBinaryEx(
     ccProg: String,
     envVars: List (String, String),
     cwdOpt: Option String,
@@ -1572,6 +1634,7 @@ def linkNativeBinary(
     effOptArg: String,
     debugInfo: Bool,
     effStrip: Bool,
+    useThinLto: Bool,
     inputArgs: List String,
     linkFlags: List String,
     outBin: String,
@@ -1579,12 +1642,14 @@ def linkNativeBinary(
     onLinkOk: () -> Void
 ): Result Void String = {
     let dbgArgs = if (debugInfo) ["-g"] else Nil;
+    let ltoArgs = if (useThinLto) ["-flto=thin"] else Nil;
     let (fastLdArgs, useLld) = nativeFastLdArgs(linkFlags);
     let deadStripArgs = nativeDeadStripLinkArgs(hostOs(), effOptLevel, debugInfo, useLld, effStrip);
     let linkArgs = concatArgLists([
         targetArgs,
         secArgs,
         [effOptArg],
+        ltoArgs,
         dbgArgs,
         fastLdArgs,
         nativePthreadArgs(),
@@ -1606,6 +1671,27 @@ def linkNativeBinary(
     else if (rcDsym != 0) Err("dsymutil failed while generating dSYM bundle for '" + outBin + "'")
     else Ok(())
 }
+
+def linkNativeBinary(
+    ccProg: String,
+    envVars: List (String, String),
+    cwdOpt: Option String,
+    targetArgs: List String,
+    secArgs: List String,
+    effOptLevel: String,
+    effOptArg: String,
+    debugInfo: Bool,
+    effStrip: Bool,
+    inputArgs: List String,
+    linkFlags: List String,
+    outBin: String,
+    linkErrMsg: String,
+    onLinkOk: () -> Void
+): Result Void String =
+    linkNativeBinaryEx(
+        ccProg, envVars, cwdOpt, targetArgs, secArgs, effOptLevel, effOptArg,
+        debugInfo, effStrip, false, inputArgs, linkFlags, outBin, linkErrMsg, onLinkOk
+    )
 
 def emitNativeExecutableFromIrDebug(
     llText: String,
@@ -2821,6 +2907,7 @@ def makeCompileIrJobWithHost(
     target: String,
     optLevel: String,
     optDebug: Bool,
+    useThinLto: Bool,
     minOs: String,
     isExt: Bool,
     ccBin: String,
@@ -2832,6 +2919,7 @@ def makeCompileIrJobWithHost(
 ): PendingCcJob = {
     let optFlag = optFlagForLevel(optLevel);
     let dbgArgs = if (optDebug) ["-g"] else Nil;
+    let ltoArgs = if (useThinLto) ["-flto=thin"] else Nil;
     let mkJob = (prog: String, args: List String, env: List (String, String)) -> PendingCcJob {
         pjIr: cguIr,
         pjTmpObj: tmpObjPath,
@@ -2847,11 +2935,11 @@ def makeCompileIrJobWithHost(
         let extArgs = if (isExt) ["-fapplication-extension"] else Nil;
         let iosEnv = [("DEVELOPER_DIR", iosDevDir), ("IPHONEOS_DEPLOYMENT_TARGET", minOs)];
         if (strLen(iosClangBin) > 0) {
-            mkJob(iosClangBin, concatArgLists([["-target", triple], extArgs, [optFlag], dbgArgs, irTail]), iosEnv)
+            mkJob(iosClangBin, concatArgLists([["-target", triple], extArgs, [optFlag], ltoArgs, dbgArgs, irTail]), iosEnv)
         } else {
             mkJob(
                 "xcrun",
-                concatArgLists([["--sdk", iosSdk, "clang", "-target", triple], extArgs, [optFlag], dbgArgs, irTail]),
+                concatArgLists([["--sdk", iosSdk, "clang", "-target", triple], extArgs, [optFlag], ltoArgs, dbgArgs, irTail]),
                 iosEnv
             )
         }
@@ -2865,14 +2953,15 @@ def makeCompileIrJobWithHost(
             let tgtFlag = if (isMac && (hostArchStr == "arm64" || hostArchStr == "x86_64")) " -target " + hostArchStr + "-apple-macosx" + minOs else "";
             let cpuFlag = match cpuArgs { Cons(f, _) -> " " + f, Nil -> "" };
             let secStr = match secArgs { Nil -> "", xs -> " " + strJoin(xs, " ") };
+            let ltoStr = if (useThinLto) " -flto=thin" else "";
             let dbgStr = if (optDebug) " -g" else "";
-            let shCmd = ccBin + tgtFlag + cpuFlag + secStr + " " + optFlag + dbgStr + " -Wno-override-module -x ir - -c -o " + shellQuote(tmpObjPath);
+            let shCmd = ccBin + tgtFlag + cpuFlag + secStr + " " + optFlag + ltoStr + dbgStr + " -Wno-override-module -x ir - -c -o " + shellQuote(tmpObjPath);
             mkJob("/bin/sh", ["-c", shCmd], macEnv)
         } else {
             let macPrefix =
                 if (isMac && (hostArchStr == "arm64" || hostArchStr == "x86_64")) ["-target", hostArchStr + "-apple-macosx" + minOs]
                 else Nil;
-            mkJob(ccBin, concatArgLists([macPrefix, cpuArgs, secArgs, [optFlag], dbgArgs, irTail]), macEnv)
+            mkJob(ccBin, concatArgLists([macPrefix, cpuArgs, secArgs, [optFlag], ltoArgs, dbgArgs, irTail]), macEnv)
         }
     }
 }
@@ -2941,7 +3030,7 @@ def sha256PairPrefix24(prefix: String, body: String): String =
 
 def cguCacheKeyPrefix(
     target: String, targetArch: String, targetOs: String, optLevel: String, optDebug: Bool,
-    minOs: String, isExt: Bool,
+    useThinLto: Bool, minOs: String, isExt: Bool,
     ccBin: String, iosDevDir: String, iosSdk: String, iosClangBin: String,
     hostOsStr: String, hostArchStr: String
 ): String = {
@@ -2953,8 +3042,9 @@ def cguCacheKeyPrefix(
             ccBin + "|" + fileIdentityOrEmpty(ccBin) + "|" + hostOsStr + "|" + hostArchStr;
     let voptTag = if (@gVerifiedOpt) "1" else "0";
     let fsTag = if (isFreestandingMode()) "1" else "0";
+    let fmtTag = if (useThinLto) "bc-thinlto" else "obj";
     let wtScope = if (optDebug || @gContractMode == "check") "|" + getActiveCacheWorktreeRootCanon() else "";
-    "cgu-v10|" + target + "|arch:" + targetArch + "|os:" + targetOs + "|ptr:8|fs:" + fsTag + "|fmt:obj"
+    "cgu-v11|" + target + "|arch:" + targetArch + "|os:" + targetOs + "|ptr:8|fs:" + fsTag + "|fmt:" + fmtTag
         + "|cpu:" + resolveTargetCpuMode() + "|O" + optLevel + "|dbg" + (if (optDebug) "1" else "0")
         + "|contracts:" + @gContractMode + wtScope + "|vopt:" + voptTag
         + "|gcv:" + (if (effectiveGcVerifyFlag(@gGcVerify, optDebug, optLevel)) "1" else "0")
@@ -2968,6 +3058,7 @@ def compileCoreProgToCachedObjs(
     noMain: Bool,
     bootSymOpt: Option String,
     singleCgu: Bool,
+    useThinLto: Bool,
     cacheDir: String,
     noCache: Bool,
     target: String,
@@ -2987,7 +3078,7 @@ def compileCoreProgToCachedObjs(
             let isIosTgt = target == "ios" || target == "ios-app" || target == "ios-sim" || target == "ios-sim-app";
             let (iosDevDir, iosSdk, iosClangBin) = if (isIosTgt) resolveIosClangInfo(target) else ("", "", "");
             let keyPrefix = cguCacheKeyPrefix(
-                target, targetArch, targetOsStr, optLevel, optDebug, minOs, isExt,
+                target, targetArch, targetOsStr, optLevel, optDebug, useThinLto, minOs, isExt,
                 ccBin, iosDevDir, iosSdk, iosClangBin, hostOsStr, hostArchStr
             );
             let preKeyPrefix = sdrmetaCompilerFingerprint() + "\n" + keyPrefix;
@@ -3054,9 +3145,9 @@ def compileCoreProgToCachedObjs(
             };
 
             let enablePreCache = !noCache && !singleCgu;
-            let cgOpts = buildCodegenOpts(
+            let cgOpts = buildCodegenOptsWithLto(
                 optLevel, optLevel == "0" || optDebug, false, Nil,
-                lowered.lcVerifiedSafeFns, lowered.lcVerifiedRetSummaries
+                lowered.lcVerifiedSafeFns, lowered.lcVerifiedRetSummaries, useThinLto
             );
             emitProgramLlvmIrCgusStreamCached(
                 lowered.lcProg, lowered.lcSeed, targetArch, targetOsStr, exports, noMain, bootSymOpt, optDebug, singleCgu, enablePreCache, cgOpts,
@@ -3095,7 +3186,7 @@ def compileCoreProgToCachedObjs(
                         totalEmitted <- @totalEmitted + 1;
                         let (objBase, objPath, jobOpt) = prepareCguObjJob(
                             cgu.cguIr, cguDir, keyPrefix, pidStr, i, noCache,
-                            target, optLevel, optDebug, minOs, isExt,
+                            target, optLevel, optDebug, useThinLto, minOs, isExt,
                             ccBin, iosDevDir, iosSdk, iosClangBin, hostOsStr, hostArchStr
                         );
                         objsRev <- Cons(objPath, @objsRev);
@@ -3326,6 +3417,7 @@ def linkNativeExecutableFromObjs(
     cacheDir: String,
     optLevel: String,
     optDebug: Bool,
+    useThinLto: Bool,
     noCache: Bool
 ): Result (Bool, List String) String = {
     let ccBin = resolveNativeCcBin();
@@ -3336,9 +3428,9 @@ def linkNativeExecutableFromObjs(
     maybePrintCacheStats(cguCount, cguHit, cguMiss, natHit, natMiss, optLevel);
 
     let effStrip = tc.tcStrip || @gStrip;
-    let res = linkNativeBinary(
+    let res = linkNativeBinaryEx(
         ccBin, nativeEnvVars(), None, targetArgs, Nil, optLevel, optFlag,
-        optDebug, effStrip,
+        optDebug, effStrip, useThinLto,
         concatArgLists([natObjs, cguObjs, [rtArchive]]),
         tc.tcLinkFlags, outBin,
         "C/LLVM backend failed while linking executable '" + outBin + "'",
@@ -3388,7 +3480,7 @@ def emitStaticLibFromCoreProgCached(
     let minOs = if (target == "ios" || target == "ios-sim") "16.0" else "14.0";
     let effCacheDir = if (noCache) makeNoCacheWorkDir() else cacheDir;
     let res = match compileCoreProgToCachedObjs(
-        lowered, targetArch, exports, true, bootSymOpt, singleCgu,
+        lowered, targetArch, exports, true, bootSymOpt, singleCgu, false,
         effCacheDir, noCache, target, optLevel, optDebug, minOs, false
     ) {
         Err(e) -> Err(e),
@@ -3408,6 +3500,7 @@ def emitNativeExecutableFromCoreProg(
     noMain: Bool,
     bootSymOpt: Option String,
     singleCgu: Bool,
+    useThinLto: Bool,
     outBin: String,
     tc: TargetCfg,
     rtOverrideOpt: Option String,
@@ -3416,14 +3509,14 @@ def emitNativeExecutableFromCoreProg(
     optDebug: Bool,
     noCache: Bool
 ): Result (Bool, List String, List (String, String)) String = {
-    let rtArchive = resolveRuntimeArchive(rtOverrideOpt)?;
+    let rtArchive = resolveRuntimeArchiveForLink(rtOverrideOpt, useThinLto)?;
     let effCacheDir = if (noCache) makeNoCacheWorkDir() else cacheDir;
     let res = match compileCoreProgToCachedObjs(
-        lowered, targetArch, exports, noMain, bootSymOpt, singleCgu, effCacheDir, noCache, "native", optLevel, optDebug, "14.0", false
+        lowered, targetArch, exports, noMain, bootSymOpt, singleCgu, useThinLto, effCacheDir, noCache, "native", optLevel, optDebug, "14.0", false
     ) {
         Err(e) -> Err(e),
         Ok((cguObjs, cguHit, cguMiss, cguCount, emittedBuckets)) ->
-            match linkNativeExecutableFromObjs(cguCount, cguObjs, cguHit, cguMiss, outBin, tc, rtArchive, effCacheDir, optLevel, optDebug, noCache) {
+            match linkNativeExecutableFromObjs(cguCount, cguObjs, cguHit, cguMiss, outBin, tc, rtArchive, effCacheDir, optLevel, optDebug, useThinLto, noCache) {
                 Ok((natCacheable, natDepPaths)) -> Ok((natCacheable, natDepPaths, emittedBuckets)),
                 Err(e) -> Err(e),
             },
@@ -3648,7 +3741,7 @@ def emitAppleBundleFromCoreProg(
     let optFlag = optFlagForLevel(optLevel);
     let effCacheDir = if (noCache) work else cacheDir;
     match compileCoreProgToCachedObjs(
-        lowered, targetArch, exports, noMain, bootSymOpt, singleCgu, effCacheDir, noCache, target, optLevel, optDebug, lay.ablMinOs, lay.ablIsExt
+        lowered, targetArch, exports, noMain, bootSymOpt, singleCgu, false, effCacheDir, noCache, target, optLevel, optDebug, lay.ablMinOs, lay.ablIsExt
     ) {
         Err(e) -> Err(e),
         Ok((cguObjs, cguHit, cguMiss, cguCount, _)) -> {
@@ -3730,6 +3823,7 @@ def prepareCguObjJob(
     target: String,
     optLevel: String,
     optDebug: Bool,
+    useThinLto: Bool,
     minOs: String,
     isExt: Bool,
     ccBin: String,
@@ -3749,7 +3843,7 @@ def prepareCguObjJob(
         let _ = mkdirAll(pathDirname(objPath));
         let tmpObj = objPath + ".tmp." + pidStr + "." + intToStr(idx) + ".o";
         let job = makeCompileIrJobWithHost(
-            cguIr, tmpObj, objPath, target, optLevel, optDebug, minOs, isExt,
+            cguIr, tmpObj, objPath, target, optLevel, optDebug, useThinLto, minOs, isExt,
             ccBin, iosDevDir, iosSdk, iosClangBin, hostOsStr, hostArchStr
         );
         (objBase, objPath, Some(job))
@@ -3774,7 +3868,7 @@ def emitSingleDirtyBucketForDev(
     let hostOsStr = hostOs();
     let hostArchStr = resolveNativeTargetArch();
     let keyPrefix = cguCacheKeyPrefix(
-        "native", targetArch, hostOsStr, optLevel, debugInfo, "14.0", false,
+        "native", targetArch, hostOsStr, optLevel, debugInfo, false, "14.0", false,
         ccBin, "", "", "", hostOsStr, hostArchStr
     );
     let pidStr = intToStr(currentPid());
@@ -3790,7 +3884,7 @@ def emitSingleDirtyBucketForDev(
             if (match @errOpt { Some(_) -> true, None -> false }) false
             else if (cgu.cguName != targetBkt.dbeName) true
             else match prepareCguObjJob(
-                cgu.cguIr, cguDir, keyPrefix, pidStr, 0, false, "native", optLevel, debugInfo, "14.0", false,
+                cgu.cguIr, cguDir, keyPrefix, pidStr, 0, false, "native", optLevel, debugInfo, false, "14.0", false,
                 ccBin, "", "", "", hostOsStr, hostArchStr
             ) {
                 (objBase, _, None) -> {
@@ -3865,14 +3959,16 @@ def makeCompileCallbacksEx(
         let cacheDir = effectiveCacheDir(cacheDirOpt);
         setWorktreeRootForEntry(entryFile, useProjectLoader);
         withCacheReadScope(!noCache, cacheDir, () -> {
-        let rtArchive = resolveRuntimeArchive(rtOpt)?;
+        let useThinLto = shouldUseThinLto("native", effOpt, debugInfo, singleCgu, tc.tcLinkFlags, resolveNativeCcBin());
+        let rtArchive = resolveRuntimeArchiveForLink(rtOpt, useThinLto)?;
         let projCacheDir = genProjDepsDir(cacheDir, activeGenId());
         let projKey = if (allowWholeProjCache) strSlice(
             fastHash128Hex(
-                "proj-native-v10|fs:" + (if (isFreestandingMode()) "1" else "0") + "|" + scriptCompilerFingerprint(rtArchive)
+                "proj-native-v11|fs:" + (if (isFreestandingMode()) "1" else "0") + "|" + scriptCompilerFingerprint(rtArchive)
                 + "|" + resolveNativeCcBin() + "|" + fileIdentityOrEmpty(resolveNativeCcBin())
                 + "|" + resolveNativeTargetArch() + "|cpu:" + resolveTargetCpuMode()
                 + "|O" + effOpt
+                + "|lto:" + (if (useThinLto) "thin" else "none")
                 + "|dbg" + (if (debugInfo) "1" else "0")
                 + "|strip" + (if (effectiveStripFlag(tc.tcStrip, @gStrip, debugInfo)) "1" else "0")
                 + "|gcv" + (if (effectiveGcVerifyFlag(@gGcVerify, debugInfo, effOpt)) "1" else "0")
@@ -3907,7 +4003,7 @@ def makeCompileCallbacksEx(
                 Some((sdriSnap, DevFastZeroEdit(cguObjs))) -> {
                     match linkNativeExecutableFromObjs(
                         listLen(cguObjs), cguObjs, listLen(cguObjs), 0,
-                        outBin, tc, rtArchive, cacheDir, effOpt, debugInfo, false
+                        outBin, tc, rtArchive, cacheDir, effOpt, debugInfo, false, false
                     ) {
                         Err(e) -> Some(Err(e)),
                         Ok((natCacheable, natDepPaths)) -> {
@@ -3937,7 +4033,7 @@ def makeCompileCallbacksEx(
                             let missCnt = if (wasObjHit) 0 else 1;
                             match linkNativeExecutableFromObjs(
                                 nObjs, cguObjs, hitCnt, missCnt,
-                                outBin, tc, rtArchive, cacheDir, effOpt, debugInfo, false
+                                outBin, tc, rtArchive, cacheDir, effOpt, debugInfo, false, false
                             ) {
                                 Err(e) -> Some(Err(e)),
                                 Ok((natCacheable, natDepPaths)) -> {
@@ -3971,7 +4067,7 @@ def makeCompileCallbacksEx(
                         !noCache, cacheDir
                     )?;
                     let (natCacheable, natDepPaths, emittedCguBuckets) = emitNativeExecutableFromCoreProg(
-                        lowered, targetArch, tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, singleCgu,
+                        lowered, targetArch, tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, singleCgu, useThinLto,
                         outBin, tc, rtOpt, cacheDir, effOpt, debugInfo, noCache
                     )?;
                     if (allowWholeProjCache && natCacheable && !tc.tcRspUnverified && match dumpCoreOpt { None -> true, Some(_) -> false }) {

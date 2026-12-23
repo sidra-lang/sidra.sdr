@@ -231,7 +231,7 @@ EOF
     chmod +x "$TMP_DIR/cc_cap.sh"
 
     CAP_DIR="$TMP_DIR/ir_mcgu"
-    (cd "$APP" && SIDRA_CACHE_DIR="$TMP_DIR/cache_cap" REAL_CC="$CC" CAP_IR_DIR="$CAP_DIR" CC="$TMP_DIR/cc_cap.sh" "$ABS_SIDRA" build --release --no-cache --runtime "$ABS_RT" -o "$TMP_DIR/app_cap")
+    (cd "$APP" && SIDRA_LTO=0 SIDRA_CACHE_DIR="$TMP_DIR/cache_cap" REAL_CC="$CC" CAP_IR_DIR="$CAP_DIR" CC="$TMP_DIR/cc_cap.sh" "$ABS_SIDRA" build --release --no-cache --runtime "$ABS_RT" -o "$TMP_DIR/app_cap")
 
     "$PYTHON" - "$CAP_DIR" << 'PYEOF'
 import glob, os, re, sys
@@ -239,11 +239,11 @@ files = sorted(glob.glob(os.path.join(sys.argv[1], "*.ll")))
 assert len(files) >= 4, f"expected >= 4 CGUs, got {len(files)}"
 ir = "\n".join(open(f, encoding="utf-8").read() for f in files)
 
-# (a) Cross-CGU available_externally hidden fastcc emitted
-assert re.search(r'^define available_externally hidden fastcc\b', ir, re.M), "expected available_externally hidden fastcc in multi-CGU --release IR"
+# (a) Cross-CGU available_externally hidden fastcc emitted in non-LTO fallback (SIDRA_LTO=0)
+assert re.search(r'^define available_externally hidden fastcc\b', ir, re.M), "expected available_externally hidden fastcc in non-LTO multi-CGU --release IR"
 
 # (b) Bounded-DAG entry safepoint elision active in multi-CGU (dagAlloc_0 allocates Cell + calls helper_0, bounded DAG -> ZERO gc_safepoint_slow!)
-m_dag = re.search(r'^define hidden fastcc[^\n]*@"?__sdr_fn_m0\.dagAlloc_0"?\([^\n]*\{(.*?)^\}', ir, re.M | re.S)
+m_dag = re.search(r'^define (?:dso_local )?hidden fastcc[^\n]*@"?__sdr_fn_m0\.dagAlloc_0"?\([^\n]*\{(.*?)^\}', ir, re.M | re.S)
 assert m_dag, f"missing m0.dagAlloc_0 in multi-CGU IR; defs={re.findall(r'^define [^\n]*', ir, re.M)[:20]}"
 assert "@gc_safepoint_slow()" not in m_dag.group(1) and "@.poll(" not in m_dag.group(1), f"bounded-DAG m0.dagAlloc_0 should elide entry safepoint in multi-CGU:\n{m_dag.group(1)}"
 
@@ -260,6 +260,80 @@ m_cold = re.search(r'^define [^\n]*@"?__sdr_fn_(?:\$root\.)?coldAlloc\$cpr\$0"?\
 assert m_cold and re.search(r'@__sdr_tlab_alloc_\w+\([^\n]*\)\s+noinline', m_cold.group(1)), f"expected call-site noinline in coldAlloc:\n{m_cold.group(1) if m_cold else None}"
 m_loop = re.search(r'^define [^\n]*@"?__sdr_fn_(?:\$root\.)?loopAlloc"?\([^\n]*\{(.*?)^\}', ir, re.M | re.S)
 assert m_loop and re.search(r'@__sdr_tlab_alloc_\w+\([^\n]*\)\s*$', m_loop.group(1), re.M), f"expected inlineable TLAB call inside loopAlloc while loop:\n{m_loop.group(1) if m_loop else None}"
+PYEOF
+
+    # (a2) ThinLTO multi-CGU capture: passes `-flto=thin`, drops redundant `available_externally`,
+    #      emits `dso_local`, `nosync nofree`, `nocapture readonly`, and separates cache from SIDRA_LTO=0.
+    CAP_LTO_DIR="$TMP_DIR/ir_mcgu_lto"
+    CAP_LTO_ARGS="$TMP_DIR/lto_cc_args.log"
+    cat > "$TMP_DIR/cc_cap_lto.sh" << 'EOF'
+#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "${CAP_ARGS_LOG}"
+is_ir=0
+ir_src=""
+for arg in "$@"; do
+    if [ "$is_ir" -eq 1 ]; then ir_src="$arg"; is_ir=0
+    elif [ "$arg" = "ir" ]; then is_ir=1; fi
+done
+if [ -n "$ir_src" ] && [ -n "${CAP_IR_DIR:-}" ]; then
+    mkdir -p "$CAP_IR_DIR"
+    tmp_ir="$CAP_IR_DIR/cgu_$$_${RANDOM:-0}.ll"
+    while [ -e "$tmp_ir" ]; do tmp_ir="${tmp_ir}.next.ll"; done
+    if [ "$ir_src" = "-" ]; then
+        cat > "$tmp_ir"
+        exec "$REAL_CC" "$@" < "$tmp_ir"
+    elif [ -f "$ir_src" ]; then
+        cp "$ir_src" "$tmp_ir"
+    fi
+fi
+exec "$REAL_CC" "$@"
+EOF
+    chmod +x "$TMP_DIR/cc_cap_lto.sh"
+    if [ "$UNAME_S" = Darwin ] || command -v ld.lld >/dev/null 2>&1 || [ -x /usr/bin/ld.lld ] || [ -x /usr/local/bin/ld.lld ]; then
+        LTO_STATS="$(cd "$APP" && SIDRA_LTO=thin SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$TMP_DIR/cache_cap" REAL_CC="$CC" CAP_IR_DIR="$CAP_LTO_DIR" CAP_ARGS_LOG="$CAP_LTO_ARGS" CC="$TMP_DIR/cc_cap_lto.sh" "$ABS_SIDRA" build --release --runtime "$ABS_RT" -o "$TMP_DIR/app_cap_lto" 2>&1)"
+        "$PYTHON" - "$CAP_LTO_DIR" "$CAP_LTO_ARGS" "$LTO_STATS" << 'PYEOF'
+import glob, os, re, sys
+files = sorted(glob.glob(os.path.join(sys.argv[1], "*.ll")))
+assert len(files) >= 4, f"expected >= 4 CGUs under ThinLTO, got {len(files)}"
+ir = "\n".join(open(f, encoding="utf-8").read() for f in files)
+args_log = open(sys.argv[2], encoding="utf-8").read()
+stats = sys.argv[3]
+assert "project_hit=1" not in stats, f"ThinLTO build must not false-hit SIDRA_LTO=0 cache: {stats}"
+assert "-flto=thin" in args_log, f"expected -flto=thin passed to compiler/linker:\n{args_log}"
+assert not re.search(r'^define available_externally\b', ir, re.M), "ThinLTO CGU IR must not emit redundant available_externally copies"
+assert re.search(r'^define dso_local hidden fastcc\b', ir, re.M), "expected dso_local hidden fastcc in ThinLTO multi-CGU IR"
+assert re.search(r'^declare dso_local fastcc\b', ir, re.M), "expected declare dso_local fastcc in ThinLTO multi-CGU IR"
+assert re.search(r'willreturn memory\(none\) nosync nofree', ir), "expected nosync nofree on pure acyclic functions"
+assert re.search(r'^define internal i64 @__sdr_str_hash_len\(ptr nocapture readonly %s\) nounwind willreturn memory\(argmem: read\) nosync nofree', ir, re.M), "expected nocapture readonly nosync nofree on __sdr_str_hash_len"
+assert re.search(r'^declare i64 @strlen\(ptr nocapture readonly\) nounwind willreturn memory\(argmem: read\) nosync nofree', ir, re.M), "expected nocapture readonly nosync nofree on @strlen"
+assert re.search(r'^declare i32 @sdr_str_cmp_len\(ptr nocapture readonly, ptr nocapture readonly\) nounwind willreturn memory\(argmem: read\) nosync nofree', ir, re.M), "expected nocapture readonly nosync nofree on @sdr_str_cmp_len"
+PYEOF
+    fi
+
+    # (a3) Freestanding pure cyclic recursive function gets `memory(none) nosync nofree` WITHOUT `willreturn`,
+    #      an acyclic caller must NOT inherit `willreturn`, and trapping recursion (`%`) stays impure.
+    cat > "$TMP_DIR/fs_cyclic_pure.sdr" << 'EOF'
+pub def cycFib(n: Int): Int =
+    if (n <= 1) n else cycFib(n - 1) + cycFib(n - 2)
+
+pub def callFib(n: Int): Int =
+    cycFib(n) + 1
+
+pub def cycGcdTrap(a: Int, b: Int): Int =
+    if (b == 0) a else cycGcdTrap(b, a % b)
+EOF
+    "$ABS_SIDRA" --freestanding --no-project -e "$TMP_DIR/fs_cyclic_pure.sdr" -o "$TMP_DIR/fs_cyclic_pure.ll"
+    "$PYTHON" - "$TMP_DIR/fs_cyclic_pure.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+m_fib = re.search(r'^define [^\n]*@"?__sdr_fn_(?:\$root\.)?cycFib"?\([^\n]*$', ir, re.M)
+m_call = re.search(r'^define [^\n]*@"?__sdr_fn_(?:\$root\.)?callFib"?\([^\n]*$', ir, re.M)
+m_gcd = re.search(r'^define [^\n]*@"?__sdr_fn_(?:\$root\.)?cycGcdTrap"?\([^\n]*$', ir, re.M)
+assert m_fib and "memory(none) nosync nofree" in m_fib.group(0), f"expected memory(none) nosync nofree on freestanding cycFib: {m_fib}"
+assert "willreturn" not in m_fib.group(0), f"cyclic cycFib must NOT get willreturn: {m_fib.group(0)}"
+assert m_call and "willreturn" not in m_call.group(0), f"acyclic caller of cyclic cycFib must NOT inherit willreturn: {m_call.group(0)}"
+assert m_gcd and "memory(" not in m_gcd.group(0) and "nosync" not in m_gcd.group(0), f"trapping cycGcdTrap must NOT get memory(none)/nosync: {m_gcd}"
 PYEOF
 
     # (e) Fiber program: per-function suspension analysis omits callee `noinline` on TLAB helpers

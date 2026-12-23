@@ -68,6 +68,9 @@ package_one() {
     cp "$bin_path" "$stage_root/bin/sidra${pkg_ext}"
     chmod 0755 "$stage_root/bin/sidra${pkg_ext}" || true
     cp "$rt_path" "$stage_root/lib/libsidra_runtime.a"
+    if [ -f "$BUILD_DIR/libsidra_runtime_bc.a" ] && [ "$pkg_os" = "$OS_NAME" ] && [ "$pkg_arch" = "$ARCH_NAME" ]; then
+        cp "$BUILD_DIR/libsidra_runtime_bc.a" "$stage_root/lib/libsidra_runtime_bc.a"
+    fi
     if [ -f "tools/sidra_lldb.py" ]; then
         cp "tools/sidra_lldb.py" "$stage_root/lib/sidra_lldb.py"
     fi
