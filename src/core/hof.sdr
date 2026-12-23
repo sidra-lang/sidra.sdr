@@ -38,7 +38,7 @@ use core.walk.{
     TermCostConfig, termCostBounded
 }
 use core.purity.{isSyntacticallyPureValue}
-use core.ir.{JoinSpec, collectTermFreeVars, mapJoinContract, termHasJumpTo}
+use core.ir.{JoinSpec, collectTermFreeVars, eachJoinContract, mapJoinContract, termHasJumpTo}
 use core.loop_ir.{
     collectScrutVarsInTerm, markReachFn, drainReachWorklist,
     mapVarDeclTypes, allocUniqueCoreFnName, mkCoreFunDef
@@ -473,6 +473,9 @@ def coParamCalledAsClosure(tm: TaggedTerm, paramName: String): Bool = match tm.t
         || (vd.vname != paramName && coParamCalledAsClosure(e2, paramName)),
     TmMakeCls(vd, _, body) ->
         vd.vname != paramName && coParamCalledAsClosure(body, paramName),
+    TmJoin(js, entry) ->
+        coParamCalledAsClosure(entry, paramName)
+        || (!any(js.jsParams, (p: VarDecl) -> p.vname == paramName) && coParamCalledAsClosure(js.jsBody, paramName)),
     TmMatch(s, arms) ->
         coParamCalledAsClosure(s, paramName)
         || any(arms, (a: CoreArm) ->
@@ -1396,6 +1399,8 @@ def coAddTermVarCounts(tm: TaggedTerm, counts: Map String Int, delta: Int): Void
         coAddTermVarCounts(b, counts, delta)
     },
     TmJoin(js, body) -> {
+        forEach(js.jsParams, (vd: VarDecl) -> coAdjustVarCount(counts, vd.vname, delta));
+        eachJoinContract(js.jsContract, c -> coAddTermVarCounts(c, counts, delta));
         coAddTermVarCounts(js.jsBody, counts, delta);
         coAddTermVarCounts(body, counts, delta)
     },
@@ -1588,6 +1593,10 @@ def coParamInvariantAndOnlyCalledInTerm(
     TmLet(vd, e1, e2) ->
         coParamInvariantAndOnlyCalledInTerm(e1, selfFnName, paramName, paramIdx)
         && (if (vd.vname == paramName) !termCallsFn(e2, selfFnName) else coParamInvariantAndOnlyCalledInTerm(e2, selfFnName, paramName, paramIdx)),
+    TmJoin(js, entry) ->
+        coParamInvariantAndOnlyCalledInTerm(entry, selfFnName, paramName, paramIdx)
+        && (if (any(js.jsParams, (p: VarDecl) -> p.vname == paramName)) !termCallsFn(js.jsBody, selfFnName)
+            else coParamInvariantAndOnlyCalledInTerm(js.jsBody, selfFnName, paramName, paramIdx)),
     TmMatch(s, arms) ->
         coParamInvariantAndOnlyCalledInTerm(s, selfFnName, paramName, paramIdx)
         && all(arms, (a: CoreArm) ->
@@ -3287,10 +3296,15 @@ def coOptTerm(
                             TyComp(TyComp(TyCon(h), _), _) -> h == "Result" || h == "std.result.Result",
                             _ -> false,
                         };
+                        let isStdContainerAccessor =
+                            strStartsWith(calleeFd.fnName, "std.bytes.")
+                            || strStartsWith(calleeFd.fnName, "$gs$borrow$0$std.bytes.")
+                            || strStartsWith(calleeFd.fnName, "std.vec.")
+                            || strStartsWith(calleeFd.fnName, "$gs$borrow$0$std.vec.");
                         let maxDirCost =
                             if (cctx.coCompact) 8
                             else if (retIsResultOrOpt && inMatchScrut && coTermDirectlyProducesCtor(calleeFd.fnBody)) 56
-                            else if (hasSmallCls && termAndPatNodesWithin(calleeFd.fnBody, 48)) 32
+                            else if ((hasSmallCls && termAndPatNodesWithin(calleeFd.fnBody, 48)) || isStdContainerAccessor) 32
                             else 28;
                         let calleeSmallCost =
                             if (hasSmallCls) {
@@ -3358,18 +3372,45 @@ def coOptTerm(
             let entry1 = coOptTerm(cctx, callerName, entry0, cenv, cExportSet, depth);
             if (!termHasJumpTo(entry1, js.jsName)) entry1
             else {
-                let jsBody1 = coOptTerm(cctx, callerName, js.jsBody, cenv, cExportSet, depth);
-                let jc1 = mapJoinContract(js.jsContract, c -> coOptTerm(cctx, callerName, c, cenv, cExportSet, depth));
-                TaggedTerm {
-                    tspan: sp,
-                    tscm: sc,
-                    tnode: TmJoin(JoinSpec {
-                        jsName: js.jsName,
-                        jsParams: js.jsParams,
-                        jsBody: jsBody1,
-                        jsIsRec: js.jsIsRec,
-                        jsContract: jc1,
-                    }, entry1),
+                let directBeta =
+                    if (!js.jsIsRec && (match js.jsContract { None -> true, Some(_) -> false }) && !termHasJumpTo(js.jsBody, js.jsName)) {
+                        match entry1.tnode {
+                            TmJump(jn, jargs) if (
+                                jn == js.jsName
+                                && listLen(jargs) == listLen(js.jsParams)
+                                && !any(jargs, a -> any(js.jsParams, (p: VarDecl) -> termMentionsFreeVar(a, p.vname)))
+                            ) -> {
+                                let pairsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
+                                forEachZip(js.jsParams, jargs, (p: VarDecl, a: TaggedTerm) -> pairsRev <- Cons((p, a), @pairsRev));
+                                let wrapped = foldl(@pairsRev, js.jsBody, (acc, pair) -> {
+                                    let (pvd, pa) = pair;
+                                    TaggedTerm { tspan: sp, tscm: sc, tnode: TmLet(pvd, pa, acc) }
+                                });
+                                Some(coOptTerm(cctx, callerName, wrapped, cenv, cExportSet, depth))
+                            },
+                            _ -> None,
+                        }
+                    } else None;
+                match directBeta {
+                    Some(reduced) -> reduced,
+                    None -> {
+                        let mark = coScopeMark(cenv);
+                        forEach(js.jsParams, (p: VarDecl) -> coBindVarInEnv(cenv, p.vname, p.vscm));
+                        let jsBody1 = coOptTerm(cctx, callerName, js.jsBody, cenv, cExportSet, depth);
+                        let jc1 = mapJoinContract(js.jsContract, c -> coOptTerm(cctx, callerName, c, cenv, cExportSet, depth));
+                        coScopeRestore(cenv, mark);
+                        TaggedTerm {
+                            tspan: sp,
+                            tscm: sc,
+                            tnode: TmJoin(JoinSpec {
+                                jsName: js.jsName,
+                                jsParams: js.jsParams,
+                                jsBody: jsBody1,
+                                jsIsRec: js.jsIsRec,
+                                jsContract: jc1,
+                            }, entry1),
+                        }
+                    },
                 }
             }
         }),

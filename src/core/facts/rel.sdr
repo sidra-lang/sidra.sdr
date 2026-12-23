@@ -5,11 +5,11 @@ use std.option.{Option, Some, None}
 use std.map.mapGet
 use ast.{
     schemeBody, listContainsStr, anyChild,
-    OpAdd, OpSub, OpBitAnd, OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr,
+    BinOp, OpAdd, OpSub, OpBitAnd, OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr,
     UnNot
 }
 use core.{
-    TaggedTerm, TmVar, TmApplyDir, TmBin, TmUn
+    TaggedTerm, TmVar, TmBlock, TmLet, TmMatch, TmApplyDir, TmBin, TmUn
 }
 use core.facts.env.{
     BceStrMap, BceDirtyCells, BceDirtyNone,
@@ -21,14 +21,15 @@ use core.facts.env.{
     i64Max, i64Min,
     bceIntMapGet, bceStrMapGet, bceDirtyContains, consumeBudget,
     refWidthEqual, refWidthOfType, refFactIsEmpty, refJoinFact,
-    isCellGet, isCellSet, isLenBuiltin, intLitVal, extractIntLit, splitAddLit,
+    allocFactId,
+    isCellGet, isCellSet, isLenBuiltin, matchStdVecFieldRead, matchStdBytesLenRead, intLitVal, extractIntLit, splitAddLit,
     getMin64, getMax64, idGe, idIsNonNeg, getCellState,
-    setIdFact, replaceIdFact, addLt, addLe, addEq, addLtOff,
+    addVarId, setIdFact, replaceIdFact, addLt, addLe, addEq, addLtOff,
     setBoolConst, ensureLenIdForVar,
     replaceCellState, setCellScalar, cellAddLt, cellAddLe, cellAddLtOff
 }
 use core.facts.scalar.{
-    checkCleanCellName, applyScalarRelCmp, applyAtomScalarRel
+    checkCleanCellName, applyScalarRelCmp, applyAtomScalarRel, factEvalBoolConstWithRel
 }
 
 // ============================================================================
@@ -108,6 +109,24 @@ pub def getValInfo(
                             viLt: fc.fcLt, viLe: fc.fcLe, viLtOff: fc.fcLtOff,
                         })
                     },
+                    TmVar(c) -> {
+                        let cidOpt = match bceStrMapGet(env.feVecLenCell, c) {
+                            Some(id) if (id > 0) -> Some(id),
+                            _ -> match bceStrMapGet(env.feBytesLenCell, c) {
+                                Some(id) if (id > 0) -> Some(id),
+                                _ -> None,
+                            },
+                        };
+                        match cidOpt {
+                            Some(cid) -> match bceIntMapGet(@st.ffContainerLen, cid) {
+                                Some(lenId) -> (env, ValInfo {
+                                    ..emptyValInfo(), viId: Some(lenId), viMin: getMin64(env, lenId), viMax: getMax64(env, lenId),
+                                }),
+                                None -> (env, ValInfo { ..emptyValInfo(), viMin: Some(0) }),
+                            },
+                            None -> (env, emptyValInfo()),
+                        }
+                    },
                     _ -> (env, emptyValInfo()),
                 },
             TmApplyDir(vd, Cons(arg0, Nil)) if (isLenBuiltin(vd.vname, st.ffFns, st.ffExterns)) ->
@@ -123,6 +142,24 @@ pub def getValInfo(
                     },
                     _ -> (env, ValInfo { ..emptyValInfo(), viMin: Some(0) }),
                 },
+            TmMatch(_, Cons(_, Nil)) -> {
+                let cNameOpt = match matchStdVecFieldRead(tm, st.ffFns, st.ffExterns) {
+                    Some((vn, 1)) -> Some(vn),
+                    _ -> matchStdBytesLenRead(tm, st.ffFns, st.ffExterns),
+                };
+                match cNameOpt {
+                    Some(cName) -> match bceStrMapGet(env.feVarIds, cName) {
+                        Some(cid) -> match bceIntMapGet(@st.ffContainerLen, cid) {
+                            Some(lenId) -> (env, ValInfo {
+                                ..emptyValInfo(), viId: Some(lenId), viMin: getMin64(env, lenId), viMax: getMax64(env, lenId),
+                            }),
+                            None -> (env, ValInfo { ..emptyValInfo(), viMin: Some(0) }),
+                        },
+                        None -> (env, ValInfo { ..emptyValInfo(), viMin: Some(0) }),
+                    },
+                    None -> (env, emptyValInfo()),
+                }
+            },
             _ -> (env, emptyValInfo()),
         },
     }
@@ -377,6 +414,17 @@ def joinDisjunctionEnvs(
     (@outEnv, @outCells)
 }
 
+def termWritesSpecificCell(st: FactFnState, tm: TaggedTerm, cellNm: String, cap: Cell Int): Bool =
+    if (!consumeBudget(cap)) true
+    else {
+        let hit = match tm.tnode {
+            TmApplyDir(vd, Cons(a0, _)) if (isCellSet(vd.vname, st.ffFns, st.ffExterns)) ->
+                match a0.tnode { TmVar(c) -> c == cellNm, _ -> true },
+            _ -> false,
+        };
+        hit || anyChild(tm, c -> termWritesSpecificCell(st, c, cellNm, cap))
+    }
+
 pub def narrowByCondPair(
     st: FactFnState,
     env: FactEnv,
@@ -388,6 +436,49 @@ pub def narrowByCondPair(
 ): (FactEnv, BceStrMap FactCell) =
     if (!consumeBudget(stepCap) || !consumeBudget(st.ffCondBudget)) (env, cells)
     else match cond.tnode {
+        TmBlock(Cons(only, Nil)) -> narrowByCondPair(st, env, cells, dirty, only, truth, stepCap),
+        TmLet(vd, val, body) -> match val.tnode {
+            TmApplyDir(gvd, Cons(ga0, Nil)) if (isCellGet(gvd.vname, st.ffFns, st.ffExterns)) ->
+                match ga0.tnode {
+                    TmVar(cn) if (!bceDirtyContains(dirty, cn) && !termWritesSpecificCell(st, body, cn, cell 64)) ->
+                        match mapGet(st.ffSafeCells, cn) {
+                            Some(w) -> {
+                                let tid = allocFactId(st);
+                                let fc0 = getCellState(cells, cn, w);
+                                let eRef = cell addVarId(env, vd.vname, tid);
+                                if (!refFactIsEmpty(fc0.fcScalar)) eRef <- setIdFact(@eRef, tid, fc0.fcScalar);
+                                if (refWidthEqual(w, RefW64)) {
+                                    forEach(fc0.fcLt, lid -> eRef <- addLt(@eRef, tid, lid));
+                                    forEach(fc0.fcLe, lid -> eRef <- addLe(@eRef, tid, lid));
+                                    forEach(fc0.fcLtOff, t -> { let (lid, k) = t; eRef <- addLtOff(@eRef, tid, lid, k) })
+                                };
+                                let (e1, c1) = narrowByCondPair(st, @eRef, cells, dirty, body, truth, stepCap);
+                                let cRef = cell c1;
+                                forEach(bceIntMapGet(e1.feFacts, tid), tf ->
+                                    if (refWidthEqual(tf.rfWidth, w)) cRef <- setCellScalar(@cRef, cn, tf)
+                                );
+                                if (refWidthEqual(w, RefW64)) {
+                                    let fcRef = cell getCellState(@cRef, cn, RefW64);
+                                    forEach(e1.feLt, p -> { let (x, y) = p; if (x == tid) fcRef <- cellAddLt(@fcRef, y) });
+                                    forEach(e1.feLe, p -> { let (x, y) = p; if (x == tid) fcRef <- cellAddLe(@fcRef, y) });
+                                    forEach(e1.feLtOff, t -> { let (x, y, k) = t; if (x == tid) fcRef <- cellAddLtOff(@fcRef, y, k) });
+                                    cRef <- replaceCellState(@cRef, cn, @fcRef)
+                                };
+                                (FactEnv { ..e1, feVarIds: env.feVarIds }, @cRef)
+                            },
+                            None -> (env, cells),
+                        },
+                    _ -> (env, cells),
+                },
+            TmVar(src) -> match bceStrMapGet(env.feVarIds, src) {
+                Some(srcId) -> {
+                    let (e1, c1) = narrowByCondPair(st, addVarId(env, vd.vname, srcId), cells, dirty, body, truth, stepCap);
+                    (FactEnv { ..e1, feVarIds: env.feVarIds }, c1)
+                },
+                None -> (env, cells),
+            },
+            _ -> (env, cells),
+        },
         TmVar(b) -> match bceStrMapGet(env.feVarIds, b) {
             Some(bid) -> {
                 let env1 = setBoolConst(env, bid, truth);
@@ -636,17 +727,61 @@ pub def factIsSafeContainerIndex(
     idxTm: TaggedTerm
 ): Bool = match stOpt {
     None -> false,
-    Some(st) -> match containerTm.tnode {
-        TmVar(arrName) -> {
-            let env = @st.ffEnv;
-            match bceStrMapGet(env.feVarIds, arrName) {
+    Some(st) -> {
+        let env = @st.ffEnv;
+        match containerTm.tnode {
+            TmVar(arrName) -> match bceStrMapGet(env.feVarIds, arrName) {
                 None -> false,
                 Some(arrId) -> match bceIntMapGet(env.feLenOf, arrId) {
                     None -> false,
                     Some(lenId) -> checkSafeIdxTerm(st, env, @st.ffCells, lenId, idxTm),
                 },
-            }
-        },
-        _ -> false,
+            },
+            TmApplyDir(gvd, Cons(ga0, Nil)) if (isCellGet(gvd.vname, st.ffFns, st.ffExterns)) ->
+                match ga0.tnode {
+                    TmVar(arrCell) -> match bceStrMapGet(env.feVecArrCell, arrCell) {
+                        Some(vecId) if (vecId > 0) -> match bceIntMapGet(@st.ffContainerLen, vecId) {
+                            Some(lenId) -> checkSafeIdxTerm(st, env, @st.ffCells, lenId, idxTm),
+                            None -> false,
+                        },
+                        _ -> false,
+                    },
+                    _ -> false,
+                },
+            _ -> false,
+        }
     },
 }
+
+// ============================================================================
+// Relational Boolean Constant Folding (`factEvalBoolConstRel`)
+// ============================================================================
+
+def evalRelCmpConst64(
+    st: FactFnState,
+    env: FactEnv,
+    cells: BceStrMap FactCell,
+    op: BinOp,
+    lhsTm: TaggedTerm,
+    rhsTm: TaggedTerm
+): Option Bool = {
+    let (env1, lvi) = getValInfo(st, env, cells, BceDirtyNone, lhsTm);
+    let (env2, rvi) = getValInfo(st, env1, cells, BceDirtyNone, rhsTm);
+    let lt = match rvi.viId { Some(rid) -> infoLtId(env2, lvi, rid), None -> false };
+    let le = lt || (match rvi.viId { Some(rid) -> infoLeId(env2, lvi, rid), None -> false });
+    let gt = match lvi.viId { Some(lid) -> infoLtId(env2, rvi, lid), None -> false };
+    let ge = gt || (match lvi.viId { Some(lid) -> infoLeId(env2, rvi, lid), None -> false });
+    let eq = match (lvi.viId, rvi.viId) { (Some(lid), Some(rid)) -> idsEq(env2, lid, rid), _ -> false };
+    match op {
+        OpLt -> if (lt) Some(true) else if (ge) Some(false) else None,
+        OpLe -> if (le) Some(true) else if (gt) Some(false) else None,
+        OpGt -> if (gt) Some(true) else if (le) Some(false) else None,
+        OpGe -> if (ge) Some(true) else if (lt) Some(false) else None,
+        OpEq -> if (eq) Some(true) else if (lt || gt) Some(false) else None,
+        OpNe -> if (eq) Some(false) else if (lt || gt) Some(true) else None,
+        _ -> None,
+    }
+}
+
+pub def factEvalBoolConstRel(stOpt: Option FactFnState, tm: TaggedTerm): Option Bool =
+    factEvalBoolConstWithRel(stOpt, tm, Some(evalRelCmpConst64))

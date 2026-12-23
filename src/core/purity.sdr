@@ -5,16 +5,16 @@ use std.control.{forEach, foldl, any, all}
 use std.option.{Option, Some, None}
 use std.list.{listRev, listLen}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
-use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove, mapKeys}
 use diag.diagGetFile
-use builtins.{isFreestandingMode, isMutableAllocCallee, isTotalPureIntrinsic, isReadOnlyPureIntrinsic}
+use builtins.{isFreestandingMode, isMutableAllocCallee, isTotalPureIntrinsic, isReadOnlyPureIntrinsic, isNonAllocLeafIntrinsic}
 use ast.{
-    Type, TyVoid, TyCon, TyArr, TyTuple, TyComp,
+    Type, TyVoid, TyCon, TyArr, TyTuple, TyComp, VarDecl,
     schemeBody, typeToString, listContainsStr, addUniqueStr, isOpaqueCapName,
     patBoundNames, patHasStrLit, parseSimdShape,
     LitInt, LitInt32, LitPendingInt,
     BinOp, OpAdd, OpDiv, OpRem, OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
-    anyChild
+    anyChild, eachChild
 }
 use infer.{AdtInfo, VariantInfo, applyExplicitSubst, buildPairMap}
 use core.ir.{
@@ -439,6 +439,230 @@ pub def computeAllFnPurity(
         })
     };
     FnPuritySummary { fpsPurity: fnPurity, fpsAllocates: fnAllocates }
+}
+
+// ============================================================================
+// Interprocedural Non-Local Cell Mutation Summary (for Sound Container LICM)
+// ============================================================================
+
+def incCellBindCount(counts: Map String Int, nm: String): Void = {
+    let prev = match mapGet(counts, nm) { Some(n) -> n, None -> 0 };
+    mapInsert(counts, nm, prev + 1)
+}
+
+def collectLocalCellBinds(
+    tm: TaggedTerm,
+    fns: Map String FunDef,
+    externs: Map String ExternDef,
+    bindCounts: Map String Int,
+    cands: Map String Bool
+): Void = match tm.tnode {
+    TmLet(vd, val, exp) -> {
+        incCellBindCount(bindCounts, vd.vname);
+        match val.tnode {
+            TmApplyDir(fvd, Cons(_, Nil)) if (isCellNewName(fvd.vname, fns, externs)) ->
+                mapInsert(cands, vd.vname, true),
+            _ -> (),
+        };
+        collectLocalCellBinds(val, fns, externs, bindCounts, cands);
+        collectLocalCellBinds(exp, fns, externs, bindCounts, cands)
+    },
+    TmMakeCls(vd, _, body) -> {
+        incCellBindCount(bindCounts, vd.vname);
+        collectLocalCellBinds(body, fns, externs, bindCounts, cands)
+    },
+    TmJoin(js, entry) -> {
+        forEach(js.jsParams, (p: VarDecl) -> incCellBindCount(bindCounts, p.vname));
+        collectLocalCellBinds(entry, fns, externs, bindCounts, cands);
+        collectLocalCellBinds(js.jsBody, fns, externs, bindCounts, cands)
+    },
+    TmMatch(scrut, arms) -> {
+        collectLocalCellBinds(scrut, fns, externs, bindCounts, cands);
+        forEach(arms, (arm: CoreArm) -> {
+            forEach(patBoundNames(arm.caPat, Nil), nm -> incCellBindCount(bindCounts, nm));
+            forEach(arm.caGuard, g -> collectLocalCellBinds(g, fns, externs, bindCounts, cands));
+            collectLocalCellBinds(arm.caBody, fns, externs, bindCounts, cands)
+        })
+    },
+    _ -> eachChild(tm, c -> collectLocalCellBinds(c, fns, externs, bindCounts, cands)),
+}
+
+def markEscapedLocalCells(
+    tm: TaggedTerm,
+    fns: Map String FunDef,
+    externs: Map String ExternDef,
+    escaped: Map String Bool
+): Void = match tm.tnode {
+    TmVar(v) -> mapInsert(escaped, v, true),
+    TmMakeCls(_, cls, body) -> {
+        forEach(cls.clsFvs, fv -> mapInsert(escaped, fv, true));
+        markEscapedLocalCells(body, fns, externs, escaped)
+    },
+    TmApplyDir(vd, Cons(a0, Nil)) if (isCellGetName(vd.vname, fns, externs)) ->
+        match a0.tnode {
+            TmVar(_) -> (),
+            _ -> markEscapedLocalCells(a0, fns, externs, escaped),
+        },
+    TmApplyDir(vd, Cons(a0, Cons(a1, Nil))) if (isCellSetName(vd.vname, fns, externs)) -> {
+        match a0.tnode {
+            TmVar(_) -> (),
+            _ -> markEscapedLocalCells(a0, fns, externs, escaped),
+        };
+        markEscapedLocalCells(a1, fns, externs, escaped)
+    },
+    _ -> eachChild(tm, c -> markEscapedLocalCells(c, fns, externs, escaped)),
+}
+
+pub def collectNonEscapingLocalCells(
+    body: TaggedTerm,
+    params: List VarDecl,
+    fvs: List VarDecl,
+    fns: Map String FunDef,
+    externs: Map String ExternDef
+): Map String Bool = {
+    let bindCounts: Map String Int = mapNew();
+    forEach(params, (vd: VarDecl) -> incCellBindCount(bindCounts, vd.vname));
+    forEach(fvs, (vd: VarDecl) -> incCellBindCount(bindCounts, vd.vname));
+    let cands: Map String Bool = mapNew();
+    collectLocalCellBinds(body, fns, externs, bindCounts, cands);
+    let escaped: Map String Bool = mapNew();
+    markEscapedLocalCells(body, fns, externs, escaped);
+    let safe: Map String Bool = mapNew();
+    forEach(mapKeys(cands), c -> {
+        let cnt = match mapGet(bindCounts, c) { Some(n) -> n, None -> 0 };
+        if (cnt == 1 && !mapContains(escaped, c)) mapInsert(safe, c, true)
+    });
+    safe
+}
+
+pub def isSafeNonCellWriteIntrinsic(nm: String, fns: Map String FunDef, externs: Map String ExternDef): Bool =
+    !isCellSetName(nm, fns, externs)
+    && !isShadowedBuiltin(nm, fns, externs)
+    && (isTotalPureIntrinsic(nm)
+        || isReadOnlyPureIntrinsic(nm)
+        || isNonAllocLeafIntrinsic(nm)
+        || nm == "panic"
+        || nm == "$gs$contract_fail"
+        || nm == "__sdr_invariant"
+        || nm == "__sdr_requires"
+        || nm == "__sdr_ensures"
+        || nm == "__sdr_decreases")
+
+def scanTermCellWrites(
+    tm: TaggedTerm,
+    localSafeCells: Map String Bool,
+    fns: Map String FunDef,
+    externs: Map String ExternDef,
+    calleesOut: Cell (List String)
+): Bool = match tm.tnode {
+    TmApplyCls(_, _) -> true,
+    TmApplyDir(vd, args) ->
+        if (isCellSetName(vd.vname, fns, externs)) {
+            match args {
+                Cons(a0, Cons(a1, Nil)) -> match a0.tnode {
+                    TmVar(c) if (mapContains(localSafeCells, c)) ->
+                        scanTermCellWrites(a1, localSafeCells, fns, externs, calleesOut),
+                    _ -> true,
+                },
+                _ -> true,
+            }
+        } else if (isCellNewName(vd.vname, fns, externs) || isCellGetName(vd.vname, fns, externs) || isSafeNonCellWriteIntrinsic(vd.vname, fns, externs)) {
+            any(args, a -> scanTermCellWrites(a, localSafeCells, fns, externs, calleesOut))
+        } else if (mapContains(externs, vd.vname)) {
+            true
+        } else if (mapContains(fns, vd.vname)) {
+            calleesOut <- addUniqueStr(@calleesOut, vd.vname);
+            any(args, a -> scanTermCellWrites(a, localSafeCells, fns, externs, calleesOut))
+        } else true,
+    TmMakeCls(_, _, body) -> scanTermCellWrites(body, localSafeCells, fns, externs, calleesOut),
+    _ -> anyChild(tm, c -> scanTermCellWrites(c, localSafeCells, fns, externs, calleesOut)),
+}
+
+pub def computeFnMayWriteNonLocalCell(
+    fns: Map String FunDef,
+    fnNames: List String,
+    externs: Map String ExternDef
+): Map String Bool = {
+    let out: Map String Bool = mapWithCapacity(listLen(fnNames) + 16);
+    let fnNamesVec: Vec String = vecNew();
+    let fnIdMap: Map String Int = mapWithCapacity(listLen(fnNames) + 16);
+    forEach(fnNames, fnm ->
+        if (!mapContains(fnIdMap, fnm) && mapContains(fns, fnm)) {
+            mapInsert(fnIdMap, fnm, vecLen(fnNamesVec));
+            vecPush(fnNamesVec, fnm)
+        }
+    );
+    let n = vecLen(fnNamesVec);
+    if (n > 0) {
+        let localWriteArr: MutArray Bool = arrayNew(n, true);
+        let adj: MutArray (List Int) = arrayNew(n, Nil);
+        let i = cell 0;
+        while (@i < n) {
+            let idx = @i;
+            forEach(mapGet(fns, vecGetOr(fnNamesVec, idx, "")), (fd: FunDef) -> {
+                let safeCells = collectNonEscapingLocalCells(fd.fnBody, fd.fnParams, fd.fnFvs, fns, externs);
+                let callees: Cell (List String) = cell Nil;
+                let directWrite = scanTermCellWrites(fd.fnBody, safeCells, fns, externs, callees);
+                arraySet(localWriteArr, idx, directWrite);
+                if (!directWrite) {
+                    let edgeRev: Cell (List Int) = cell Nil;
+                    let badEdge = cell false;
+                    forEach(@callees, cnm -> match mapGet(fnIdMap, cnm) {
+                        Some(cid) -> if (cid != idx) edgeRev <- Cons(cid, @edgeRev),
+                        None -> badEdge <- true,
+                    });
+                    if (@badEdge) arraySet(localWriteArr, idx, true)
+                    else arraySet(adj, idx, listRev(@edgeRev))
+                }
+            });
+            i <- idx + 1
+        };
+        foldScc(adj, (), (_, sccNodes, _) -> {
+            let sccSet: Map Int Bool = mapNew();
+            forEach(sccNodes, u -> mapInsert(sccSet, u, true));
+            let sccWrites = cell false;
+            forEach(sccNodes, u -> if (!@sccWrites) {
+                if (arrayGet(localWriteArr, u)) sccWrites <- true
+                else forEach(arrayGet(adj, u), v -> if (!@sccWrites && !mapContains(sccSet, v)) {
+                    let vName = vecGetOr(fnNamesVec, v, "");
+                    if (mapGet(out, vName) ?? true) sccWrites <- true
+                })
+            });
+            let res = @sccWrites;
+            forEach(sccNodes, u -> mapInsert(out, vecGetOr(fnNamesVec, u, ""), res))
+        })
+    };
+    out
+}
+
+pub def termMayWriteNonLocalCell(
+    tm: TaggedTerm,
+    localSafeCells: Map String Bool,
+    fnMayWrite: Map String Bool,
+    fns: Map String FunDef,
+    externs: Map String ExternDef
+): Bool = match tm.tnode {
+    TmApplyCls(_, _) -> true,
+    TmApplyDir(vd, args) ->
+        if (isCellSetName(vd.vname, fns, externs)) {
+            match args {
+                Cons(a0, Cons(a1, Nil)) -> match a0.tnode {
+                    TmVar(c) if (mapContains(localSafeCells, c)) ->
+                        termMayWriteNonLocalCell(a1, localSafeCells, fnMayWrite, fns, externs),
+                    _ -> true,
+                },
+                _ -> true,
+            }
+        } else if (isCellNewName(vd.vname, fns, externs) || isCellGetName(vd.vname, fns, externs) || isSafeNonCellWriteIntrinsic(vd.vname, fns, externs)) {
+            any(args, a -> termMayWriteNonLocalCell(a, localSafeCells, fnMayWrite, fns, externs))
+        } else if (mapContains(externs, vd.vname)) {
+            true
+        } else if (mapContains(fns, vd.vname)) {
+            (mapGet(fnMayWrite, vd.vname) ?? true)
+            || any(args, a -> termMayWriteNonLocalCell(a, localSafeCells, fnMayWrite, fns, externs))
+        } else true,
+    TmMakeCls(_, _, body) -> termMayWriteNonLocalCell(body, localSafeCells, fnMayWrite, fns, externs),
+    _ -> anyChild(tm, c -> termMayWriteNonLocalCell(c, localSafeCells, fnMayWrite, fns, externs)),
 }
 
 // ============================================================================

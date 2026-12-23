@@ -30,7 +30,7 @@ use core.facts.env.{
     refConstFact, refRangeFact, refFactIsNonNeg, refFactIsConst,
     refFactProvesNonZero, refFactProvesNotNeg1, refFactProvesNotMin,
     refCheckedAdd, refCheckedSub,
-    isCellGet, isLenBuiltin, isBytesLenBuiltin, extractIntLit,
+    isCellGet, isLenBuiltin, isBytesLenBuiltin, isVecLenBuiltin, matchStdVecFieldRead, matchStdBytesLenRead, extractIntLit,
     idIsNonNeg, getVarFact, getCellFact, setIdFact, setCellScalar, ensureLenIdForVar,
     factGetEligibleSummary
 }
@@ -271,7 +271,7 @@ pub def evalFactRec(
                             },
                             _ -> nonNegI64Fact(),
                         }
-                    } else if (isBytesLenBuiltin(nm, st.ffFns) && refWidthEqual(w, RefW64)) {
+                    } else if ((isBytesLenBuiltin(nm, st.ffFns) || isVecLenBuiltin(nm, st.ffFns)) && refWidthEqual(w, RefW64)) {
                         nonNegI64Fact()
                     } else if (!isShad && (nm == "charToInt" || nm == "strByteAt") && refWidthEqual(w, RefW64)) {
                         refRangeFact(RefW64, 0, 255)
@@ -320,12 +320,13 @@ pub def evalFactRec(
                         }
                     }
                 },
-                TmMatch(scrut, Cons(arm, Nil)) if (refWidthEqual(w, RefW64)) ->
-                    match (schemeBody(scrut.tscm), arm.caGuard, arm.caPat, arm.caBody.tnode) {
-                        (TyCon("std.bytes.Bytes"), None, PatCtor("std.bytes.Bytes", Cons(PatWild, Cons(PatVar(lc, _), Cons(PatWild, Nil)))), TmApplyDir(gvd, Cons(ga0, Nil)))
-                            if (isCellGet(gvd.vname, st.ffFns, st.ffExterns) && match ga0.tnode { TmVar(gv) -> gv == lc, _ -> false }) ->
-                            nonNegI64Fact(),
-                        _ -> emptyRefFact(w),
+                TmMatch(_, Cons(_, Nil)) if (refWidthEqual(w, RefW64)) ->
+                    match matchStdBytesLenRead(tm, st.ffFns, st.ffExterns) {
+                        Some(_) -> nonNegI64Fact(),
+                        None -> match matchStdVecFieldRead(tm, st.ffFns, st.ffExterns) {
+                            Some((_, 1)) -> nonNegI64Fact(),
+                            _ -> emptyRefFact(w),
+                        },
                     },
                 _ -> emptyRefFact(w),
             },
@@ -390,8 +391,10 @@ def applyCmpNarrowFacts(
     let wMax = refMaxBound(w);
     match op {
         CmpLt -> {
-            forEach(lf.rfMin, lmn -> if (lmn < wMax) applyRhs(minFact(w, lmn + 1)));
-            forEach(rf.rfMax, rmx -> if (rmx > wMin) applyLhs(maxFact(w, rmx - 1)))
+            let lmnEff = match lf.rfMin { Some(m) -> m, None -> wMin };
+            if (lmnEff < wMax) applyRhs(minFact(w, lmnEff + 1));
+            let rmxEff = match rf.rfMax { Some(m) -> m, None -> wMax };
+            if (rmxEff > wMin) applyLhs(maxFact(w, rmxEff - 1))
         },
         CmpLe -> {
             forEach(lf.rfMin, lmn -> applyRhs(minFact(w, lmn)));
@@ -576,12 +579,13 @@ def evalCmpBinOp(op: BinOp, w: RefWidth, lf: RefFact, rf: RefFact): Option Bool 
     _ -> None,
 }
 
-def evalBoolConstRec(
+pub def evalBoolConstRecWithRel(
     st: FactFnState,
     env: FactEnv,
     cells: BceStrMap FactCell,
     tm: TaggedTerm,
-    stepCap: Cell Int
+    stepCap: Cell Int,
+    relCmpOpt: Option ((BinOp, TaggedTerm, TaggedTerm) -> Option Bool)
 ): Option Bool =
     if (!consumeBudget(stepCap) || !consumeBudget(st.ffCondBudget)) None
     else match tm.tnode {
@@ -596,32 +600,59 @@ def evalBoolConstRec(
             },
             None -> None,
         },
-        TmUn(UnNot, sub) -> match evalBoolConstRec(st, env, cells, sub, stepCap) { Some(b) -> Some(!b), None -> None },
-        TmBin(OpAnd, l, r) -> kleeneAnd(evalBoolConstRec(st, env, cells, l, stepCap), () -> evalBoolConstRec(st, env, cells, r, stepCap)),
-        TmBin(OpOr, l, r) -> kleeneOr(evalBoolConstRec(st, env, cells, l, stepCap), () -> evalBoolConstRec(st, env, cells, r, stepCap)),
+        TmUn(UnNot, sub) -> match evalBoolConstRecWithRel(st, env, cells, sub, stepCap, relCmpOpt) { Some(b) -> Some(!b), None -> None },
+        TmBin(OpAnd, l, r) -> kleeneAnd(
+            evalBoolConstRecWithRel(st, env, cells, l, stepCap, relCmpOpt),
+            () -> evalBoolConstRecWithRel(st, env, cells, r, stepCap, relCmpOpt)
+        ),
+        TmBin(OpOr, l, r) -> kleeneOr(
+            evalBoolConstRecWithRel(st, env, cells, l, stepCap, relCmpOpt),
+            () -> evalBoolConstRecWithRel(st, env, cells, r, stepCap, relCmpOpt)
+        ),
         TmBin(op, l, r) -> match (schemeBody(l.tscm), schemeBody(r.tscm)) {
-            (TyCon("Bool"), TyCon("Bool")) -> match (op, evalBoolConstRec(st, env, cells, l, stepCap), evalBoolConstRec(st, env, cells, r, stepCap)) {
+            (TyCon("Bool"), TyCon("Bool")) -> match (op, evalBoolConstRecWithRel(st, env, cells, l, stepCap, relCmpOpt), evalBoolConstRecWithRel(st, env, cells, r, stepCap, relCmpOpt)) {
                 (OpEq, Some(a), Some(b)) -> Some(a == b),
                 (OpNe, Some(a), Some(b)) -> Some(a != b),
                 _ -> None,
             },
             (lt, rt) -> match (refWidthOfType(lt), refWidthOfType(rt)) {
                 (Some(lw), Some(rw)) if (refWidthEqual(lw, rw)) ->
-                    evalCmpBinOp(op, lw,
+                    match evalCmpBinOp(op, lw,
                         evalFactRec(st, env, cells, BceDirtyNone, l, lw, 0),
-                        evalFactRec(st, env, cells, BceDirtyNone, r, lw, 0)),
+                        evalFactRec(st, env, cells, BceDirtyNone, r, lw, 0)) {
+                        Some(b) -> Some(b),
+                        None -> match (lw, relCmpOpt) {
+                            (RefW64, Some(relCmp)) -> relCmp(op, l, r),
+                            _ -> None,
+                        },
+                    },
                 _ -> None,
             },
         },
         _ -> None,
     }
 
-pub def factEvalBoolConst(stOpt: Option FactFnState, tm: TaggedTerm): Option Bool = match stOpt {
+pub def factEvalBoolConstWithRel(
+    stOpt: Option FactFnState,
+    tm: TaggedTerm,
+    relCmpOpt: Option ((FactFnState, FactEnv, BceStrMap FactCell, BinOp, TaggedTerm, TaggedTerm) -> Option Bool)
+): Option Bool = match stOpt {
     None -> None,
     Some(st) ->
         if (!isPureScalarTermAcc(st.ffFns, st.ffExterns, tm, cell purityNodeCap(), st.ffPurityBudget)) None
-        else evalBoolConstRec(st, @st.ffEnv, @st.ffCells, tm, cell perGuardStepCap()),
+        else {
+            let env = @st.ffEnv;
+            let cells = @st.ffCells;
+            let boundRel = match relCmpOpt {
+                Some(fnRel) -> Some((op: BinOp, l: TaggedTerm, r: TaggedTerm) -> fnRel(st, env, cells, op, l, r)),
+                None -> None,
+            };
+            evalBoolConstRecWithRel(st, env, cells, tm, cell perGuardStepCap(), boundRel)
+        },
 }
+
+pub def factEvalBoolConst(stOpt: Option FactFnState, tm: TaggedTerm): Option Bool =
+    factEvalBoolConstWithRel(stOpt, tm, None)
 
 // ============================================================================
 // Consumption Queries: Div/Rem, SIMD Splat, Cell Range, & Match Lit Folding

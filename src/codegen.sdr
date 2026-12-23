@@ -27,7 +27,7 @@ use infer.{
 use diag.diagGetFile
 use builtins.{isPureBuiltinIntrinsic, isNonAllocLeafIntrinsic, isPureNoMemIntrinsic, isPureReadOnlyIntrinsic, lookupBuiltinId, BiArrayNew, BiArrayNewZeroed, BiArrayFreeze, BiCellNew, BiArraySet, BiArrayGet, BiImmArrayGet, BiArrayLen, BiImmArrayLen, BiArrayClearSlot}
 use core.{
-    TaggedTerm, CoreArm,
+    TaggedTerm, CoreArm, JoinSpec,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
     TmBin, TmUn, TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch, TmMakeData, TmGetTag,
     anyJoinContract, eachJoinContract,
@@ -45,8 +45,10 @@ use core.walk.eachChildRev
 use core.escape.{EscapeTable, ParamEscapeSeed, finalParamEscapeTables, InlineCellPlan, emptyInlineCellPlan, computeInlineCellPlan}
 use core.facts.{
     BceWriteSummary, BceWritesList, BceDirtyNone, bceMakeDirtyCells, factMergeDirtyCells,
-    FactFnState, FactBranchSnap,
+    FactFnState, FactBranchSnap, RefWidth, analyzeSafeCells,
     factInitFnState, factSnapshotEnv, factRestoreEnv, factSnapshotCells, factRestoreCells,
+    factSnapshotContainers, factRestoreContainers, factMergeContainersAfterBranch, factFinishContainersAfterLoop,
+    factOnContainerMutationOpt,
     factMarkWrites, factMarkWritesOpt, factWritesSince, factWritesSinceOpt, factClearWrittenFromCells,
     factGetDiverged, factSetDiverged,
     factSnapshotBranchOpt, factRestoreBranchArm, factFinishBranchOpt,
@@ -54,6 +56,8 @@ use core.facts.{
     factBindFresh, factBindPatVars, factBindLet,
     factApplyCondGuard, factJoinCellsAfterIf,
     factEnterWhile, factEnterJoin, factExitWhile,
+    isProvablyFiniteWhileLoop, isProvablyFiniteJoinLoop,
+    isProvablyFiniteWhileLoopCells, isProvablyFiniteJoinLoopCells,
     factBindMatchArmVar, factNarrowMatchExcludedIntLits,
     refFactIsConst, factLitMatchesConstInt, factLitIsImpossibleFromFact,
     factQueryFactAfterEval, factCheckDivFacts, factEvalBoolConst, factGetEligibleSummary,
@@ -807,9 +811,9 @@ def termNeedsPostPollAfter(
                 let re = go(e, contAfter);
                 go(c, rt || re)
             },
-            TmWhile(c, b) -> !(termNeedsSafepoint(mctx, scopePlans, c) || termNeedsSafepoint(mctx, scopePlans, b)),
+            TmWhile(c, b) -> !(termNeedsHotPathSafepoint(mctx, scopePlans, c) || termNeedsHotPathSafepoint(mctx, scopePlans, b)),
             TmJoin(js, body) ->
-                if (js.jsIsRec) !(termNeedsSafepoint(mctx, scopePlans, js.jsBody) || termNeedsSafepoint(mctx, scopePlans, body))
+                if (js.jsIsRec) !(termNeedsHotPathSafepoint(mctx, scopePlans, js.jsBody) || termNeedsHotPathSafepoint(mctx, scopePlans, body))
                 else (go(body, contAfter) && go(js.jsBody, contAfter)),
             TmJump(_, args) -> {
                 let need = cell false;
@@ -2407,6 +2411,7 @@ def genExprCore(
                 emitAssign(fctx, callPrefix + retLlvm + " " + fnEntry + "(" + typedArgsStr + ")" + suspendNoInlineAttr)
             };
             if (!effInTail && mapContains(@mctx.mcPostCallSafepointFns, fctx.fcName) && @fctx.fcPostContNeed) emitGcSafepointPoll(mctx, fctx);
+            factOnContainerMutationOpt(@fctx.fcRefState);
             clsRes
         },
 
@@ -2606,6 +2611,7 @@ def genExprCore(
                                 None -> "0",
                             },
                         };
+                        factOnContainerMutationOpt(@fctx.fcRefState);
                         match retMode {
                             CAbiRetVoid -> "0",
                             _ -> emitWrapTransparentNewtype(mctx, fctx, extRetTy, innerResVal),
@@ -2683,6 +2689,7 @@ def genExprCore(
                                 && (isSameCyclicScc(mctx, fctx.fcName, calleeName) || mapContains(@mctx.mcCanReachCallback, calleeName))) {
                                 emitGcSafepointPoll(mctx, fctx)
                             };
+                            factOnContainerMutationOpt(@fctx.fcRefState);
                             dirRes
                         },
                     },
@@ -2819,7 +2826,7 @@ def genExprCore(
                 Some((st, logC, entryDiv)) -> {
                     let dirtyC = factWritesSince(st, logC);
                     let cDiv = factGetDiverged(st);
-                    Some((st, factSnapshotEnv(st), factSnapshotCells(st), dirtyC, entryDiv || cDiv))
+                    Some((st, factSnapshotEnv(st), factSnapshotCells(st), factSnapshotContainers(st), dirtyC, entryDiv || cDiv))
                 },
                 None -> None,
             };
@@ -2828,7 +2835,7 @@ def genExprCore(
             let thenBlk = appendBlock(fctx, "if.then");
             setInsertBlock(fctx, thenBlk);
             let logBeforeT = match factIfSnapOpt {
-                Some((st, _, _, dirtyC, _)) -> {
+                Some((st, _, _, _, dirtyC, _)) -> {
                     let l = factMarkWrites(st);
                     factSetDiverged(st, false);
                     factApplyCondGuard(st, c, true, dirtyC);
@@ -2839,7 +2846,7 @@ def genExprCore(
             let thenVal = genExprCore(mctx, fctx, t, locals, effInTail, None, trmcOpt);
             let freshAfterT = @fctx.fcFreshAllocs;
             let factAfterT = match factIfSnapOpt {
-                Some((st, _, _, _, _)) -> Some((factSnapshotEnv(st), factSnapshotCells(st), factWritesSince(st, logBeforeT), factGetDiverged(st))),
+                Some((st, _, _, _, _, _)) -> Some((factSnapshotEnv(st), factSnapshotCells(st), factSnapshotContainers(st), factWritesSince(st, logBeforeT), factGetDiverged(st))),
                 None -> None,
             };
             let thenEnd = getInsertBlock(fctx);
@@ -2850,9 +2857,10 @@ def genExprCore(
             setInsertBlock(fctx, elseBlk);
             fctx.fcFreshAllocs <- freshSnap;
             let logBeforeE = match factIfSnapOpt {
-                Some((st, envC, cellsC, dirtyC, _)) -> {
+                Some((st, envC, cellsC, contC, dirtyC, _)) -> {
                     factRestoreEnv(st, envC);
                     factRestoreCells(st, cellsC);
+                    factRestoreContainers(st, contC);
                     factSetDiverged(st, false);
                     let l = factMarkWrites(st);
                     factApplyCondGuard(st, c, false, dirtyC);
@@ -2863,7 +2871,7 @@ def genExprCore(
             let elseVal = genExprCore(mctx, fctx, e, locals, effInTail, None, trmcOpt);
             let freshAfterE = @fctx.fcFreshAllocs;
             let factAfterE = match factIfSnapOpt {
-                Some((st, _, _, _, _)) -> Some((factSnapshotEnv(st), factSnapshotCells(st), factWritesSince(st, logBeforeE), factGetDiverged(st))),
+                Some((st, _, _, _, _, _)) -> Some((factSnapshotEnv(st), factSnapshotCells(st), factSnapshotContainers(st), factWritesSince(st, logBeforeE), factGetDiverged(st))),
                 None -> None,
             };
             let elseEnd = getInsertBlock(fctx);
@@ -2875,10 +2883,11 @@ def genExprCore(
                 else intersectFreshAllocs(freshAfterT, freshAfterE);
 
             match (factIfSnapOpt, factAfterT, factAfterE) {
-                (Some((st, envC, cellsC, _, baseDiv)), Some((envT, cellsT, writesT, divT0)), Some((envE, cellsE, writesE, divE0))) -> {
+                (Some((st, envC, cellsC, contC, _, baseDiv)), Some((envT, cellsT, contT, writesT, divT0)), Some((envE, cellsE, contE, writesE, divE0))) -> {
                     let tDiv = thenTerm || divT0;
                     let eDiv = elseTerm || divE0;
                     factSetDiverged(st, baseDiv || (tDiv && eDiv));
+                    factMergeContainersAfterBranch(st, contC, contT, contE, tDiv, eDiv);
                     if (tDiv && !eDiv) {
                         factRestoreEnv(st, envE);
                         factRestoreCells(st, cellsE)
@@ -2912,10 +2921,11 @@ def genExprCore(
                     && !termMayUseFreshOutsideContainer(mctx, xs, body),
             };
             if (!keepFreshWhile) clearFreshAllocs(fctx);
-            let hasHeaderPoll = termNeedsSafepoint(mctx, @fctx.fcScopePlans, cond) || termNeedsSafepoint(mctx, @fctx.fcScopePlans, body);
+            let hasHeaderPoll = whileLoopNeedsHeaderPoll(mctx, @fctx.fcScopePlans, @fctx.fcRefState, cond, body);
             let factWhileOpt = match @fctx.fcRefState {
                 Some(st) -> {
                     let savedDiv = factGetDiverged(st);
+                    let savedCont = factSnapshotContainers(st);
                     factSetDiverged(st, false);
                     let (sEnv, sCells, logBeforeWhile) = factEnterWhile(st, cond, body);
                     if (fctx.fcVerifiedSafe) {
@@ -2923,7 +2933,7 @@ def genExprCore(
                             factApplyAssumeTerm(st, invCond, false)
                         )
                     };
-                    Some((st, sEnv, sCells, logBeforeWhile, savedDiv))
+                    Some((st, sEnv, sCells, savedCont, logBeforeWhile, savedDiv))
                 },
                 None -> None,
             };
@@ -2940,13 +2950,13 @@ def genExprCore(
                 fctx.fcPostContNeed <- savedPost || termNeedsPostPollAfter(mctx, @fctx.fcScopePlans, body, !hasHeaderPoll, cell 128)
             };
             let logBeforeCond = match factWhileOpt {
-                Some((st, _, _, _, _)) -> factMarkWrites(st),
+                Some((st, _, _, _, _, _)) -> factMarkWrites(st),
                 None -> 0,
             };
             fctx.fcLoopDepth <- @fctx.fcLoopDepth + 1;
             let cval = genExpr(mctx, fctx, cond, locals, false);
             let (condDiv, dirtyCondWrites) = match factWhileOpt {
-                Some((st, _, _, _, _)) -> (factGetDiverged(st), factWritesSince(st, logBeforeCond)),
+                Some((st, _, _, _, _, _)) -> (factGetDiverged(st), factWritesSince(st, logBeforeCond)),
                 None -> (false, BceWritesList(Nil)),
             };
             fctx.fcPostContNeed <- savedPost;
@@ -2954,7 +2964,7 @@ def genExprCore(
 
             setInsertBlock(fctx, bodyBlk);
             match factWhileOpt {
-                Some((st, _, _, _, _)) -> {
+                Some((st, _, _, _, _, _)) -> {
                     factSetDiverged(st, false);
                     factSetWhileCondDirty(st, dirtyCondWrites);
                     factApplyCondGuard(st, cond, true, dirtyCondWrites)
@@ -2968,9 +2978,10 @@ def genExprCore(
             if (!curBlockHasTerm(fctx)) emitBr(fctx, condBlk);
 
             match factWhileOpt {
-                Some((st, sEnv, sCells, logBeforeWhile, savedDiv)) -> {
+                Some((st, sEnv, sCells, savedCont, logBeforeWhile, savedDiv)) -> {
                     factClearWhileCondDirty(st);
                     factExitWhile(st, sEnv, sCells, logBeforeWhile);
+                    factFinishContainersAfterLoop(st, savedCont);
                     factSetDiverged(st, savedDiv || condDiv)
                 },
                 None -> (),
@@ -2992,6 +3003,7 @@ def genExprCore(
                     st,
                     factSnapshotEnv(st),
                     factSnapshotCells(st),
+                    factSnapshotContainers(st),
                     factMarkWrites(st),
                     factGetDiverged(st)
                 )),
@@ -3061,16 +3073,16 @@ def genExprCore(
                     removeFreshAlloc(fctx, vd.vname)
                 });
                 match factJoinOpt {
-                    Some((st, savedEnv, savedCells, _, _)) -> {
+                    Some((st, savedEnv, savedCells, savedCont, _, _)) -> {
                         factRestoreEnv(st, savedEnv);
                         factRestoreCells(st, savedCells);
+                        factRestoreContainers(st, savedCont);
                         factSetDiverged(st, false);
-                        factEnterJoin(st, entryBody, js.jsBody, js.jsIsRec);
-                        forEach(js.jsParams, (vd: VarDecl) -> factBindFresh(st, vd.vname))
+                        factEnterJoin(st, js, entryBody)
                     },
                     None -> (),
                 };
-                let hasHeaderPoll = js.jsIsRec && termNeedsSafepoint(mctx, @fctx.fcScopePlans, js.jsBody);
+                let hasHeaderPoll = js.jsIsRec && joinLoopNeedsHeaderPoll(mctx, @fctx.fcScopePlans, @fctx.fcRefState, js);
                 if (hasHeaderPoll) emitGcSafepointPoll(mctx, fctx);
                 if (js.jsIsRec) {
                     if (shouldTrackPostCont(mctx, fctx)) fctx.fcPostContNeed <- !hasHeaderPoll;
@@ -3124,9 +3136,10 @@ def genExprCore(
             if (keepFreshJoin) fctx.fcFreshAllocs <- entryFreshSnap
             else clearFreshAllocs(fctx);
             match factJoinOpt {
-                Some((st, savedEnv, savedCells, logBeforeJoin, savedDiv)) -> {
+                Some((st, savedEnv, savedCells, savedCont, logBeforeJoin, savedDiv)) -> {
                     factRestoreEnv(st, savedEnv);
                     factRestoreCells(st, factClearWrittenFromCells(savedCells, factWritesSince(st, logBeforeJoin)));
+                    factFinishContainersAfterLoop(st, savedCont);
                     factSetDiverged(st, savedDiv || match @ljAfterIn { Nil -> true, _ -> false })
                 },
                 None -> (),
@@ -3677,6 +3690,154 @@ def termNeedsSafepoint(mctx: ModEmitCtx, scopePlans: Option (Map String ScopedAl
     },
     _ -> anyChild(tm, c -> termNeedsSafepoint(mctx, scopePlans, c)),
 }
+
+def termHasLoopOrUnknownCall(mctx: ModEmitCtx, tm: TaggedTerm): Bool = match tm.tnode {
+    TmWhile(_, _) -> true,
+    TmJoin(js, body) -> js.jsIsRec || termHasLoopOrUnknownCall(mctx, js.jsBody) || termHasLoopOrUnknownCall(mctx, body),
+    TmApplyCls(_, _) -> true,
+    TmApplyDir(vd, args) ->
+        if (!isShadowedBuiltinCall(mctx, vd.vname) && (isNonAllocLeafIntrinsic(vd.vname) || isPureBuiltinIntrinsic(vd.vname) || vd.vname == "panic" || vd.vname == "$gs$contract_fail"))
+            any(args, a -> termHasLoopOrUnknownCall(mctx, a))
+        else true,
+    _ -> anyChild(tm, c -> termHasLoopOrUnknownCall(mctx, c)),
+}
+
+def isColdTrapTerm(mctx: ModEmitCtx, tm: TaggedTerm): Bool = match tm.tnode {
+    TmApplyDir(vd, args) ->
+        !isShadowedBuiltinCall(mctx, vd.vname)
+        && (vd.vname == "panic" || vd.vname == "$gs$contract_fail")
+        && !any(args, a -> termHasLoopOrUnknownCall(mctx, a)),
+    TmLet(_, v, b) -> !termHasLoopOrUnknownCall(mctx, v) && (isColdTrapTerm(mctx, v) || isColdTrapTerm(mctx, b)),
+    TmBlock(es) -> {
+        let hitTrap = cell false;
+        let bad = cell false;
+        forEach(es, e -> if (!@hitTrap && !@bad) {
+            if (isColdTrapTerm(mctx, e)) hitTrap <- true
+            else if (termHasLoopOrUnknownCall(mctx, e)) bad <- true
+        });
+        @hitTrap && !@bad
+    },
+    TmIf(c, t, e) -> !termHasLoopOrUnknownCall(mctx, c) && isColdTrapTerm(mctx, t) && isColdTrapTerm(mctx, e),
+    TmMatch(s, arms) ->
+        !termHasLoopOrUnknownCall(mctx, s)
+        && (match arms { Nil -> false, _ -> all(arms, (a: CoreArm) -> (match a.caGuard { None -> true, Some(g) -> !termHasLoopOrUnknownCall(mctx, g) }) && isColdTrapTerm(mctx, a.caBody)) }),
+    _ -> false,
+}
+
+def termNeedsHotPathSafepoint(mctx: ModEmitCtx, scopePlans: Option (Map String ScopedAllocPlan), tm: TaggedTerm): Bool = match tm.tnode {
+    TmApplyCls(_, _) -> true,
+    TmMakeCls(_, _, _) -> true,
+    TmWhile(_, _) -> true,
+    TmJoin(js, body) ->
+        js.jsIsRec
+        || termNeedsHotPathSafepoint(mctx, scopePlans, js.jsBody)
+        || termNeedsHotPathSafepoint(mctx, scopePlans, body),
+    TmJump(_, args) -> any(args, a -> termNeedsHotPathSafepoint(mctx, scopePlans, a)),
+    TmIf(c, t, e) ->
+        termNeedsHotPathSafepoint(mctx, scopePlans, c)
+        || (!isColdTrapTerm(mctx, t) && termNeedsHotPathSafepoint(mctx, scopePlans, t))
+        || (!isColdTrapTerm(mctx, e) && termNeedsHotPathSafepoint(mctx, scopePlans, e)),
+    TmMatch(s, arms) ->
+        termNeedsHotPathSafepoint(mctx, scopePlans, s)
+        || any(arms, (a: CoreArm) ->
+            (match a.caGuard { Some(g) -> termNeedsHotPathSafepoint(mctx, scopePlans, g), None -> false })
+            || (!isColdTrapTerm(mctx, a.caBody) && termNeedsHotPathSafepoint(mctx, scopePlans, a.caBody))
+        ),
+    TmLet(_, v, b) ->
+        termNeedsHotPathSafepoint(mctx, scopePlans, v)
+        || (!isColdTrapTerm(mctx, v) && termNeedsHotPathSafepoint(mctx, scopePlans, b)),
+    TmBlock(es) -> {
+        let need = cell false;
+        let trapped = cell false;
+        forEach(es, e -> if (!@need && !@trapped) {
+            if (isColdTrapTerm(mctx, e)) trapped <- true
+            else if (termNeedsHotPathSafepoint(mctx, scopePlans, e)) need <- true
+        });
+        @need
+    },
+    TmApplyDir(vd, args) ->
+        if (isUnshadowedLeafIntrinsic(mctx, vd.vname)) any(args, a -> termNeedsHotPathSafepoint(mctx, scopePlans, a))
+        else true,
+    TmMakeData(_, _, es, _, _) -> match es {
+        Nil -> false,
+        _ -> match unboxedAdtFields(mctx.mcLayout, schemeBody(tm.tscm)) {
+            Some(_) -> any(es, e -> termNeedsHotPathSafepoint(mctx, scopePlans, e)),
+            None -> true,
+        },
+    },
+    TmBin(op, l, r) -> match (op, schemeBody(l.tscm)) {
+        (OpAdd, TyCon("String")) -> match flattenStrAddParts(l, r) {
+            Nil -> false,
+            Cons(ConcatLit(_), Nil) -> false,
+            Cons(ConcatExpr(e), Nil) -> termUsesScopedPlans(scopePlans, e) || termNeedsHotPathSafepoint(mctx, scopePlans, e),
+            _ -> true,
+        },
+        _ -> termNeedsHotPathSafepoint(mctx, scopePlans, l) || termNeedsHotPathSafepoint(mctx, scopePlans, r),
+    },
+    _ -> anyChild(tm, c -> termNeedsHotPathSafepoint(mctx, scopePlans, c)),
+}
+
+def whileLoopNeedsHeaderPoll(
+    mctx: ModEmitCtx,
+    scopePlans: Option (Map String ScopedAllocPlan),
+    refStateOpt: Option FactFnState,
+    cond: TaggedTerm,
+    body: TaggedTerm
+): Bool =
+    if (!(termNeedsSafepoint(mctx, scopePlans, cond) || termNeedsSafepoint(mctx, scopePlans, body))) false
+    else if (termNeedsHotPathSafepoint(mctx, scopePlans, cond) || termNeedsHotPathSafepoint(mctx, scopePlans, body)) true
+    else match refStateOpt {
+        Some(st) -> !isProvablyFiniteWhileLoop(st, cond, body),
+        None -> true,
+    }
+
+def joinLoopNeedsHeaderPoll(
+    mctx: ModEmitCtx,
+    scopePlans: Option (Map String ScopedAllocPlan),
+    refStateOpt: Option FactFnState,
+    js: JoinSpec
+): Bool =
+    if (!js.jsIsRec) false
+    else if (!termNeedsSafepoint(mctx, scopePlans, js.jsBody)) false
+    else if (termNeedsHotPathSafepoint(mctx, scopePlans, js.jsBody)) true
+    else match refStateOpt {
+        Some(st) -> !isProvablyFiniteJoinLoop(st, js),
+        None -> true,
+    }
+
+def whileLoopNeedsHeaderPollForFn(
+    mctx: ModEmitCtx,
+    scopePlans: Option (Map String ScopedAllocPlan),
+    fnName: String,
+    cond: TaggedTerm,
+    body: TaggedTerm
+): Bool =
+    if (!(termNeedsSafepoint(mctx, scopePlans, cond) || termNeedsSafepoint(mctx, scopePlans, body))) false
+    else if (termNeedsHotPathSafepoint(mctx, scopePlans, cond) || termNeedsHotPathSafepoint(mctx, scopePlans, body)) true
+    else match mapGet(mctx.mcFns, fnName) {
+        Some(fd) -> !isProvablyFiniteWhileLoopCells(
+            analyzeSafeCells(fd.fnBody, fd.fnParams, fd.fnFvs, mctx.mcFns, mctx.mcExterns),
+            mctx.mcFns, mctx.mcExterns, cond, body
+        ),
+        None -> true,
+    }
+
+def joinLoopNeedsHeaderPollForFn(
+    mctx: ModEmitCtx,
+    scopePlans: Option (Map String ScopedAllocPlan),
+    fnName: String,
+    js: JoinSpec
+): Bool =
+    if (!js.jsIsRec) false
+    else if (!termNeedsSafepoint(mctx, scopePlans, js.jsBody)) false
+    else if (termNeedsHotPathSafepoint(mctx, scopePlans, js.jsBody)) true
+    else match mapGet(mctx.mcFns, fnName) {
+        Some(fd) -> !isProvablyFiniteJoinLoopCells(
+            analyzeSafeCells(fd.fnBody, fd.fnParams, fd.fnFvs, mctx.mcFns, mctx.mcExterns),
+            mctx.mcFns, mctx.mcExterns, js
+        ),
+        None -> true,
+    }
 
 def patReadsMemoryForTy(mctx: ModEmitCtx, valTy: Type, pat: Pattern): Bool = match pat {
     PatWild -> false,
@@ -4511,7 +4672,7 @@ def collectSafepointInfo(
         TmApplyDir(vd, args) -> {
             forEach(args, rec);
             let isShadowed = isShadowedBuiltinCall(mctx, vd.vname);
-            if (!isShadowed && vd.vname == "__sdr_invariant") ()
+            if (!isShadowed && (vd.vname == "__sdr_invariant" || vd.vname == "panic" || vd.vname == "$gs$contract_fail")) ()
             else if (!isShadowed && isPureBuiltinIntrinsic(vd.vname)) {
                 if (isVariableLengthIntrinsic(vd.vname)) forceKeepSp <- true
             } else {
@@ -4688,7 +4849,7 @@ def scanTailAndUnwindCalls(
         TmWhile(c, b) -> {
             // Emitter places the loop safepoint poll at the top of `while.cond`, BEFORE evaluating `c`.
             let scopePlans = mapGet(mctx.mcEscape.escFnScopedAllocs, fnName);
-            let hasHeaderPoll = termNeedsSafepoint(mctx, scopePlans, c) || termNeedsSafepoint(mctx, scopePlans, b);
+            let hasHeaderPoll = whileLoopNeedsHeaderPollForFn(mctx, scopePlans, fnName, c, b);
             let condIn0 = if (hasHeaderPoll) false else reentIn;
             let rc1 = go(c, false, condIn0);
             let rb = go(b, false, rc1);
@@ -4701,7 +4862,7 @@ def scanTailAndUnwindCalls(
         TmJoin(js, body) ->
             if (js.jsIsRec) {
                 let scopePlans = mapGet(mctx.mcEscape.escFnScopedAllocs, fnName);
-                let hasHeaderPoll = termNeedsSafepoint(mctx, scopePlans, js.jsBody);
+                let hasHeaderPoll = joinLoopNeedsHeaderPollForFn(mctx, scopePlans, fnName, js);
                 let rb = go(body, false, reentIn);
                 let hdrIn = if (hasHeaderPoll) false else (reentIn || rb);
                 let rj1 = go(js.jsBody, false, hdrIn);
