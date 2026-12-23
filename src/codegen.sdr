@@ -949,6 +949,17 @@ def evalArgsWithPostCont(
         listRev(@valsRev)
     }
 
+def withPatBindersShielded(fctx: FnEmitCtx, pat: Pattern, body: () -> String): String = {
+    let savedStatic = @fctx.fcStaticPtrs;
+    forEach(patBoundNames(pat, Nil), bn -> {
+        removeStaticPtr(fctx, bn);
+        removeFreshAlloc(fctx, bn)
+    });
+    let res = body();
+    fctx.fcStaticPtrs <- savedStatic;
+    res
+}
+
 def emitSwitchArmsAndMerge(
     mctx: ModEmitCtx,
     fctx: FnEmitCtx,
@@ -965,21 +976,37 @@ def emitSwitchArmsAndMerge(
     emitSwitchTerm: (Int, Int) -> Void
 ): String = {
     let factScope = beginBranchFactsScope(fctx);
+    let freshSnap = @fctx.fcFreshAllocs;
+    let freshMerged: Cell (Option (List String)) = cell None;
     let armEndsRev: Cell (List (Int, Int, String, Bool, Bool)) = cell Nil;
     eachListIndexed(arms, (i: Int, arm: CoreArm) -> {
         enterBranchFactsArm(factScope, st -> bindArmFacts(st, arm));
         let ablk = vecGetOr(armBlks, i, switchDefaultBlk);
         setInsertBlock(fctx, ablk);
+        fctx.fcFreshAllocs <- freshSnap;
         let armLocals = cell locals;
-        bindArmPat(arm, armLocals);
-        let bodyVal = genExprCore(mctx, fctx, arm.caBody, @armLocals, inTail, None, trmcOpt);
+        let bodyVal = withPatBindersShielded(fctx, arm.caPat, () -> {
+            bindArmPat(arm, armLocals);
+            genExprCore(mctx, fctx, arm.caBody, @armLocals, inTail, None, trmcOpt)
+        });
         let bodyEnd = getInsertBlock(fctx);
         let isTerm = curBlockHasTerm(fctx);
         recordBranchFactsArmEnd(fctx, factScope, isTerm);
+        if (!isTerm) {
+            let armFresh = @fctx.fcFreshAllocs;
+            freshMerged <- match @freshMerged {
+                None -> Some(armFresh),
+                Some(prev) -> Some(intersectFreshAllocs(prev, armFresh)),
+            }
+        };
         let isEmpty = isBlockEmptyOpen(fctx, ablk);
         armEndsRev <- Cons((ablk, bodyEnd, bodyVal, isTerm, isEmpty), @armEndsRev)
     });
     finishBranchFactsScope(factScope);
+    fctx.fcFreshAllocs <- match @freshMerged {
+        None -> Nil,
+        Some(merged) -> merged,
+    };
 
     let armEnds = listRev(@armEndsRev);
     let resLlvm = getValLlvmType(mctx.mcLayout, resTy);
@@ -1381,9 +1408,12 @@ def emitAdtSwitchMatch(
                     let isNull = emitAssign(fctx, "icmp eq ptr " + scrutVal + ", " + sentinel);
                     let entryEndBlk = getInsertBlock(fctx);
                     let factScope = beginBranchFactsScope(fctx);
+                    let freshSnap = @fctx.fcFreshAllocs;
+                    let freshMerged: Cell (Option (List String)) = cell None;
                     let emitNullableArm = (armOpt: Option CoreArm, blkPrefix: String) -> {
                         let ablk = appendBlock(fctx, blkPrefix);
                         setInsertBlock(fctx, ablk);
+                        fctx.fcFreshAllocs <- freshSnap;
                         let resVal = match armOpt {
                             None -> {
                                 forEach(@fctx.fcRefState, st -> factSetDiverged(st, true));
@@ -1393,18 +1423,31 @@ def emitAdtSwitchMatch(
                             Some(arm) -> {
                                 enterBranchFactsArm(factScope, st -> factBindPatVars(st, arm.caPat));
                                 let armLocals = cell locals;
-                                bindAdtArmPat(arm, armLocals, entryEndBlk, false, "", 0, isTagless);
-                                genExprCore(mctx, fctx, arm.caBody, @armLocals, inTail, None, trmcOpt)
+                                withPatBindersShielded(fctx, arm.caPat, () -> {
+                                    bindAdtArmPat(arm, armLocals, entryEndBlk, false, "", 0, isTagless);
+                                    genExprCore(mctx, fctx, arm.caBody, @armLocals, inTail, None, trmcOpt)
+                                })
                             },
                         };
                         let endBlk = getInsertBlock(fctx);
                         let isTerm = curBlockHasTerm(fctx);
                         recordBranchFactsArmEnd(fctx, factScope, isTerm);
+                        if (!isTerm) {
+                            let armFresh = @fctx.fcFreshAllocs;
+                            freshMerged <- match @freshMerged {
+                                None -> Some(armFresh),
+                                Some(prev) -> Some(intersectFreshAllocs(prev, armFresh)),
+                            }
+                        };
                         (ablk, resVal, endBlk, isTerm, isBlockEmptyOpen(fctx, ablk))
                     };
                     let (nBlk, nVal, nEnd, nTerm, nEmpty) = emitNullableArm(nullArmEff, "br.null");
                     let (pBlk, pVal, pEnd, pTerm, pEmpty) = emitNullableArm(payloadArmEff, "br.some");
                     finishBranchFactsScope(factScope);
+                    fctx.fcFreshAllocs <- match @freshMerged {
+                        None -> Nil,
+                        Some(merged) -> merged,
+                    };
                     emitSelectOrPhi2(
                         mctx, fctx, entryEndBlk, isNull, getValLlvmType(mctx.mcLayout, resTy), "br.cont",
                         nBlk, nVal, nEnd, nTerm, nEmpty,
@@ -1937,9 +1980,7 @@ def genExprCore(
             _ -> {
             let calleeName = funDecl.vname;
             let retSidraTy = schemeBody(tm.tscm);
-            let isShadowed = !strStartsWith(calleeName, "__sdr_")
-                && !strStartsWith(calleeName, "$gs$")
-                && (mapContains(mctx.mcExterns, calleeName) || mapContains(mctx.mcFns, calleeName));
+            let isShadowed = isShadowedBuiltinCall(mctx, calleeName);
             let storage = match ownedResult { Some(_) -> OwnedStorage, None -> GcStorage };
             let intrinRes = if (isShadowed) None else
                 match tryEmitByteAllocation(codegenBuiltinHooks(), mctx, fctx, calleeName, args, retSidraTy, locals, storage) {
@@ -2956,40 +2997,19 @@ def genExprCore(
             let borrowedContainer = isContainerBorrowedScrut(fctx, mctx, scrut);
             match arms {
                 Cons(arm, Nil) if (isInfallibleArm(mctx, scrutTy, arm)) ->
-                    withFactEnvScope(fctx, st -> factBindMatchArmVar(st, scrut, arm.caPat, bceMakeDirtyCells(dirtyScrut)), () -> {
-                        let savedArmStatic = @fctx.fcStaticPtrs;
-                        forEach(patBoundNames(arm.caPat, Nil), bn -> {
-                            removeStaticPtr(fctx, bn);
-                            removeFreshAlloc(fctx, bn)
-                        });
-                        let armLocals = cell locals;
-                        emitPatternCheckWithMode(mctx, fctx, scrutVal, scrutTy, arm.caPat, armLocals, -1, borrowedContainer);
-                        let armRes = genExprCore(mctx, fctx, arm.caBody, @armLocals, effInTail, None, trmcOpt);
-                        fctx.fcStaticPtrs <- savedArmStatic;
-                        armRes
-                    }),
+                    withFactEnvScope(fctx, st -> factBindMatchArmVar(st, scrut, arm.caPat, bceMakeDirtyCells(dirtyScrut)), () ->
+                        withPatBindersShielded(fctx, arm.caPat, () -> {
+                            let armLocals = cell locals;
+                            emitPatternCheckWithMode(mctx, fctx, scrutVal, scrutTy, arm.caPat, armLocals, -1, borrowedContainer);
+                            genExprCore(mctx, fctx, arm.caBody, @armLocals, effInTail, None, trmcOpt)
+                        })
+                    ),
                 _ -> if (canEmitAdtSwitch(mctx, scrutTy, arms)) {
-                    let keepSwitchFresh = match @fctx.fcFreshAllocs {
-                        Nil -> false,
-                        xs -> all(arms, arm -> !termNeedsSafepoint(mctx, @fctx.fcScopePlans, arm.caBody)
-                            && !termMayUseFreshOutsideContainer(mctx, xs, arm.caBody)),
-                    };
-                    if (!keepSwitchFresh) clearFreshAllocs(fctx);
-                    let swRes = emitAdtSwitchMatch(mctx, fctx, scrutVal, scrutTy, borrowedContainer, schemeBody(tm.tscm), arms, locals, effInTail, trmcOpt);
-                    if (!keepSwitchFresh) clearFreshAllocs(fctx);
-                    swRes
+                    emitAdtSwitchMatch(mctx, fctx, scrutVal, scrutTy, borrowedContainer, schemeBody(tm.tscm), arms, locals, effInTail, trmcOpt)
                 } else if (canEmitIntLitSwitch(scrutTy, arms)) {
-                    let keepSwitchFresh = match @fctx.fcFreshAllocs {
-                        Nil -> false,
-                        xs -> all(arms, arm -> !termNeedsSafepoint(mctx, @fctx.fcScopePlans, arm.caBody)
-                            && !termMayUseFreshOutsideContainer(mctx, xs, arm.caBody)),
-                    };
-                    if (!keepSwitchFresh) clearFreshAllocs(fctx);
-                    let swRes = emitIntLitSwitchMatch(mctx, fctx, scrut, dirtyScrut, scrutVal, scrutTy, schemeBody(tm.tscm), arms, locals, effInTail, trmcOpt);
-                    if (!keepSwitchFresh) clearFreshAllocs(fctx);
-                    swRes
+                    emitIntLitSwitchMatch(mctx, fctx, scrut, dirtyScrut, scrutVal, scrutTy, schemeBody(tm.tscm), arms, locals, effInTail, trmcOpt)
                 } else {
-            let matchFreshSnap = @fctx.fcFreshAllocs;
+            let curFailFresh = cell @fctx.fcFreshAllocs;
             let matchFreshMerged: Cell (Option (List String)) = cell None;
             let factMatchSnapOpt = match @fctx.fcRefState {
                 Some(st) -> {
@@ -3038,59 +3058,57 @@ def genExprCore(
                 };
                 let nextFail = if (i + 1 < armCount) vecGetOr(testBlks, i + 1, failBlk) else failBlk;
                 setInsertBlock(fctx, vecGetOr(testBlks, i, failBlk));
-                fctx.fcFreshAllocs <- matchFreshSnap;
-                let savedArmStatic = @fctx.fcStaticPtrs;
-                forEach(patBoundNames(arm.caPat, Nil), bn -> {
-                    removeStaticPtr(fctx, bn);
-                    removeFreshAlloc(fctx, bn)
-                });
+                fctx.fcFreshAllocs <- @curFailFresh;
+                let _ = withPatBindersShielded(fctx, arm.caPat, () -> {
+                    let armLocals = cell locals;
+                    emitPatternCheckWithMode(mctx, fctx, scrutVal, scrutTy, arm.caPat, armLocals, nextFail, borrowedContainer);
 
-                let armLocals = cell locals;
-                emitPatternCheckWithMode(mctx, fctx, scrutVal, scrutTy, arm.caPat, armLocals, nextFail, borrowedContainer);
-
-                match arm.caGuard {
-                    Some(gTerm) -> {
-                        let gLog = match factMatchSnapOpt {
-                            Some((st, _, _, _, _, _, _)) -> factMarkWrites(st),
-                            None -> 0,
-                        };
-                        if (trackMatchCont) fctx.fcPostContNeed <- gNeed;
-                        let gVal = genExpr(mctx, fctx, gTerm, @armLocals, false);
-                        match factMatchSnapOpt {
-                            Some((st, _, _, guardCells, _, _, scrutAndGuardDirty)) -> {
-                                let gWrites = factWritesSince(st, gLog);
-                                guardCells <- factClearWrittenFromCells(@guardCells, gWrites);
-                                scrutAndGuardDirty <- factMergeDirtyCells(@scrutAndGuardDirty, gWrites);
-                                factApplyCondGuard(st, gTerm, true, gWrites)
-                            },
-                            None -> (),
-                        };
-                        fctx.fcPostContNeed <- savedPost;
-                        let passBlk = appendBlock(fctx, "match.body");
-                        emitCondBr(fctx, gVal, passBlk, nextFail);
-                        setInsertBlock(fctx, passBlk)
-                    },
-                    None -> (),
-                };
-
-                fctx.fcPostContNeed <- savedPost;
-                let bodyVal = genExprCore(mctx, fctx, arm.caBody, @armLocals, effInTail, None, trmcOpt);
-                fctx.fcStaticPtrs <- savedArmStatic;
-                let bodyEnd = getInsertBlock(fctx);
-                let isTerm = curBlockHasTerm(fctx);
-                match factMatchSnapOpt {
-                    Some((st, _, _, _, _, _, _)) -> if (!(isTerm || factGetDiverged(st))) allArmsDiv <- false,
-                    None -> (),
-                };
-                if (!isTerm) {
-                    let armFresh = @fctx.fcFreshAllocs;
-                    matchFreshMerged <- match @matchFreshMerged {
-                        None -> Some(armFresh),
-                        Some(prev) -> Some(intersectFreshAllocs(prev, armFresh)),
+                    match arm.caGuard {
+                        Some(gTerm) -> {
+                            let gLog = match factMatchSnapOpt {
+                                Some((st, _, _, _, _, _, _)) -> factMarkWrites(st),
+                                None -> 0,
+                            };
+                            if (trackMatchCont) fctx.fcPostContNeed <- gNeed;
+                            let gVal = genExpr(mctx, fctx, gTerm, @armLocals, false);
+                            curFailFresh <- intersectFreshAllocs(@curFailFresh, @fctx.fcFreshAllocs);
+                            match factMatchSnapOpt {
+                                Some((st, _, _, guardCells, _, _, scrutAndGuardDirty)) -> {
+                                    let gWrites = factWritesSince(st, gLog);
+                                    guardCells <- factClearWrittenFromCells(@guardCells, gWrites);
+                                    scrutAndGuardDirty <- factMergeDirtyCells(@scrutAndGuardDirty, gWrites);
+                                    factApplyCondGuard(st, gTerm, true, gWrites)
+                                },
+                                None -> (),
+                            };
+                            fctx.fcPostContNeed <- savedPost;
+                            let passBlk = appendBlock(fctx, "match.body");
+                            emitCondBr(fctx, gVal, passBlk, nextFail);
+                            setInsertBlock(fctx, passBlk)
+                        },
+                        None -> (),
                     };
-                    emitBr(fctx, getContBlk());
-                    incomingRev <- Cons((bodyVal, blockLabel(fctx, bodyEnd)), @incomingRev)
-                }
+
+                    fctx.fcPostContNeed <- savedPost;
+                    let bodyVal = genExprCore(mctx, fctx, arm.caBody, @armLocals, effInTail, None, trmcOpt);
+                    let bodyEnd = getInsertBlock(fctx);
+                    let isTerm = curBlockHasTerm(fctx);
+                    match factMatchSnapOpt {
+                        Some((st, _, _, _, _, _, _)) -> if (!(isTerm || factGetDiverged(st))) allArmsDiv <- false,
+                        None -> (),
+                    };
+                    if (!isTerm) {
+                        let armFresh = @fctx.fcFreshAllocs;
+                        matchFreshMerged <- match @matchFreshMerged {
+                            None -> Some(armFresh),
+                            Some(prev) -> Some(intersectFreshAllocs(prev, armFresh)),
+                        };
+                        emitBr(fctx, getContBlk());
+                        incomingRev <- Cons((bodyVal, blockLabel(fctx, bodyEnd)), @incomingRev)
+                    };
+                    bodyVal
+                });
+                ()
             });
             fctx.fcFreshAllocs <- match @matchFreshMerged {
                 None -> Nil,
@@ -3169,6 +3187,9 @@ def termMayUseFreshOutsideContainer(mctx: ModEmitCtx, freshNames: List String, t
         },
     }
 
+def isUnshadowedLeafIntrinsic(mctx: ModEmitCtx, name: String): Bool =
+    !isShadowedBuiltinCall(mctx, name) && (name == "__sdr_invariant" || isNonAllocLeafIntrinsic(name))
+
 def termNeedsSafepoint(mctx: ModEmitCtx, scopePlans: Option (Map String ScopedAllocPlan), tm: TaggedTerm): Bool = match tm.tnode {
     TmApplyCls(_, _) -> true,
     TmMakeCls(_, _, _) -> true,
@@ -3179,7 +3200,7 @@ def termNeedsSafepoint(mctx: ModEmitCtx, scopePlans: Option (Map String ScopedAl
         || termNeedsSafepoint(mctx, scopePlans, body),
     TmJump(_, args) -> any(args, a -> termNeedsSafepoint(mctx, scopePlans, a)),
     TmApplyDir(vd, args) ->
-        if ((!isShadowedBuiltinCall(mctx, vd.vname) && vd.vname == "__sdr_invariant") || isNonAllocLeafIntrinsic(vd.vname)) any(args, a -> termNeedsSafepoint(mctx, scopePlans, a))
+        if (isUnshadowedLeafIntrinsic(mctx, vd.vname)) any(args, a -> termNeedsSafepoint(mctx, scopePlans, a))
         else true,
     TmMakeData(_, _, es, _, _) -> match es {
         Nil -> false,
