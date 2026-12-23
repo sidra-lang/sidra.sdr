@@ -5665,6 +5665,39 @@ def test_verify_v2_phase1_qffp_and_json(sidra: str, runtime: str, z3_bin: str) -
         assert j_nb["ok"] is False and j_nb["proved"] == 0 and j_nb["failed"] == 4, j_nb
         assert all(ob["verdict"] == "refuted" and ob["logic"] == "QF_BVFP" for ob in j_nb["obligations"]), j_nb
 
+        # Round 3 P1-2 regression: pure helpers taking Float/Float32 must NOT get UF congruence over NaN payloads/signs
+        neg_nan_uf = tmp / "fp_neg_nan_uf.sdr"
+        neg_nan_uf.write_text(
+            "use std.math.{isNaN, isNaNF32}\n"
+            "def bitsOf(x: Float): Int = floatToBits64(x)\n"
+            "def signOf(x: Float): Bool = floatToBits64(x) < 0\n"
+            "def bitsOfF32(x: Float32): Int = f32ToBits32(x)\n"
+            "\n"
+            "verified def helperTwoNan(x: Float, y: Float): Bool\n"
+            "    requires isNaN(x) && isNaN(y)\n"
+            "    ensures r -> r\n"
+            "= bitsOf(x) == bitsOf(y)\n"
+            "\n"
+            "verified def helperNegNan(x: Float): Bool\n"
+            "    requires isNaN(x)\n"
+            "    ensures r -> r\n"
+            "= signOf(x) == signOf(-x)\n"
+            "\n"
+            "verified def helperNegNanF32(x: Float32): Bool\n"
+            "    requires isNaNF32(x)\n"
+            "    ensures r -> r\n"
+            "= bitsOfF32(x) == bitsOfF32(-x)\n"
+            "\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_nuf = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(neg_nan_uf)])
+        assert r_nuf.returncode == 1, f"NaN helper UF cases must be refuted, got rc={r_nuf.returncode}:\n{r_nuf.stdout}"
+        j_nuf = json.loads(r_nuf.stdout)
+        assert j_nuf["ok"] is False and j_nuf["proved"] == 0 and j_nuf["failed"] == 3, j_nuf
+        assert all(ob["verdict"] == "refuted" and ob["logic"] == "QF_BVFP" for ob in j_nuf["obligations"]), j_nuf
+
         # Quantified floatToBits64 must stay fail-closed (`unknown`, no bound-var leak)
         q_bits = tmp / "fp_quant_bits.sdr"
         q_bits.write_text(
@@ -5824,6 +5857,10 @@ def test_verify_v2_phase1_qffp_and_json(sidra: str, runtime: str, z3_bin: str) -
             "    assert(isFiniteF32(1.5f32) && !isNaNF32(1.5f32));\n"
             "    assert(floatToBits64(nan64) != floatToBits64(-nan64));\n"
             "    assert(f32ToBits32(nan32) != f32ToBits32(-nan32));\n"
+            "    let bitsOf = (v: Float) -> floatToBits64(v);\n"
+            "    let signOf = (v: Float) -> floatToBits64(v) < 0;\n"
+            "    assert(bitsOf(nan64) != bitsOf(-nan64));\n"
+            "    assert(signOf(nan64) != signOf(-nan64));\n"
             "    printLn(\"FP_OK\")\n"
             "}\n",
             encoding="utf-8",
