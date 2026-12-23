@@ -35,11 +35,41 @@ eff=48
 uniform=F,32|T,16
 EOF
 
-echo "[1/6] Running join_point_j1_e2e.sdr on Native -O0 (--contracts=check & erase) and -O2..."
-"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" --contracts=check --dev -o "$TMP_DIR/j1_dev_chk" tests/join_point_j1_e2e.sdr
-"$TMP_DIR/j1_dev_chk" > "$TMP_DIR/out_dev_chk.txt"
-cmp_out "$TMP_DIR/expected.txt" "$TMP_DIR/out_dev_chk.txt"
+cat > "$TMP_DIR/j1_chk_deep.sdr" << 'EOF'
+use std.str.{intToStr}
 
+def sumToNonNeg(n: Int, acc: Int): Int
+    requires n >= 0
+    ensures r -> r >= 0
+    decreases n
+=
+    if (n == 0) acc
+    else sumToNonNeg(n - 1, acc + n)
+
+def drainNonNeg(target: Cell Int, n: Int): Void
+    requires n >= 0
+    decreases n
+=
+    if (n == 0) ()
+    else {
+        target <- @target + 1;
+        drainNonNeg(target, n - 1)
+    }
+
+def main(): Void = {
+    let n = 1000000;
+    let s = sumToNonNeg(n, 7);
+    if (s != 500000500007) panic("sumToNonNeg mismatch: " + intToStr(s));
+    let t: Cell Int = cell 42;
+    drainNonNeg(t, n);
+    if (@t != 1000042) panic("drainNonNeg mismatch: " + intToStr(@t));
+    printLn("ok=" + intToStr(s) + "," + intToStr(@t))
+}
+EOF
+
+echo "ok=500000500007,1000042" > "$TMP_DIR/expected_chk_deep.txt"
+
+echo "[1/6] Running join_point_j1_e2e.sdr (--contracts=erase, 10^6) and j1_chk_deep.sdr (--contracts=check, 10^6) on Native..."
 "$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" --contracts=erase --dev -o "$TMP_DIR/j1_dev_erase" tests/join_point_j1_e2e.sdr
 "$TMP_DIR/j1_dev_erase" > "$TMP_DIR/out_dev_erase.txt"
 cmp_out "$TMP_DIR/expected.txt" "$TMP_DIR/out_dev_erase.txt"
@@ -48,9 +78,17 @@ cmp_out "$TMP_DIR/expected.txt" "$TMP_DIR/out_dev_erase.txt"
 "$TMP_DIR/j1_o2" > "$TMP_DIR/out_o2.txt"
 cmp_out "$TMP_DIR/expected.txt" "$TMP_DIR/out_o2.txt"
 
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" --contracts=check --dev -o "$TMP_DIR/j1_chk_deep_dev" "$TMP_DIR/j1_chk_deep.sdr"
+"$TMP_DIR/j1_chk_deep_dev" > "$TMP_DIR/out_chk_deep_dev.txt"
+cmp_out "$TMP_DIR/expected_chk_deep.txt" "$TMP_DIR/out_chk_deep_dev.txt"
+
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" --contracts=check -O2 -o "$TMP_DIR/j1_chk_deep_o2" "$TMP_DIR/j1_chk_deep.sdr"
+"$TMP_DIR/j1_chk_deep_o2" > "$TMP_DIR/out_chk_deep_o2.txt"
+cmp_out "$TMP_DIR/expected_chk_deep.txt" "$TMP_DIR/out_chk_deep_o2.txt"
+
 echo "[2/6] Checking LLVM IR has zero legacy __tr_* / \$eff\$wab\$ cells and reporting alloca count..."
 "$SIDRA_BIN" build --no-project --no-cache --contracts=erase -e -o "$TMP_DIR/j1.ll" tests/join_point_j1_e2e.sdr
-"$SIDRA_BIN" build --no-project --no-cache --contracts=check -e -o "$TMP_DIR/j1_chk.ll" tests/join_point_j1_e2e.sdr
+"$SIDRA_BIN" build --no-project --no-cache --contracts=check -e -o "$TMP_DIR/j1_chk.ll" "$TMP_DIR/j1_chk_deep.sdr"
 python3 - "$TMP_DIR/j1.ll" "$TMP_DIR/j1_chk.ll" <<'PY'
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
@@ -71,8 +109,8 @@ assert found >= 3, f"expected at least 3 standalone tailrec functions in j1.ll, 
 assert user_allocas == 0, f"expected 0 allocas in lowered tailrec functions (erase), got {user_allocas}"
 total_allocas = ir.count(" alloca ") + ir.count("=alloca ")
 chk_allocas = ir_chk.count(" alloca ") + ir_chk.count("=alloca ")
-print(f"  alloca[tailrec_erase] = {user_allocas}, alloca[module_erase] = {total_allocas}, alloca[module_check] = {chk_allocas}")
-for fn in ("sumTo", "bumpCounter", "drainInto"):
+print(f"  alloca[tailrec_erase] = {user_allocas}, alloca[module_erase] = {total_allocas}, alloca[chk_deep_module] = {chk_allocas}")
+for fn in ("sumToNonNeg", "drainNonNeg"):
     m = re.search(rf'define\b[^{{]*@"?[^"\s]*{fn}[^"\s]*"?[^{{]*\{{(.*?)\n\}}', ir_chk, re.S)
     assert m, f"missing function {fn} in j1_chk.ll"
     body = m.group(1)
@@ -82,13 +120,13 @@ print("  PASS [contracted_joinrec_phi_no_selfcall]")
 PY
 
 if command -v node >/dev/null 2>&1; then
-    echo "[3/6] Running WasmGC backend under Node (--contracts=erase & check) and checking struct.new count..."
+    echo "[3/6] Running WasmGC backend under Node (--contracts=erase & check deep) and checking struct.new count..."
     "$SIDRA_BIN" build --no-project --no-cache --contracts=erase --target wasm-gc -O2 -o "$TMP_DIR/j1.wasm" tests/join_point_j1_e2e.sdr
-    "$SIDRA_BIN" build --no-project --no-cache --contracts=check --target wasm-gc -O2 -o "$TMP_DIR/j1_chk.wasm" tests/join_point_j1_e2e.sdr
+    "$SIDRA_BIN" build --no-project --no-cache --contracts=check --target wasm-gc -O2 -o "$TMP_DIR/j1_chk.wasm" "$TMP_DIR/j1_chk_deep.sdr"
     # Count WasmGC struct.new (0xFB 0x00) / struct.new_default (0xFB 0x01) opcodes in binary
     python3 - "$TMP_DIR/j1.wasm" "$TMP_DIR/j1_chk.wasm" <<'PY'
 import sys
-for label, path in (("erase", sys.argv[1]), ("check", sys.argv[2])):
+for label, path in (("erase", sys.argv[1]), ("chk_deep", sys.argv[2])):
     b = open(path, "rb").read()
     snew = sum(1 for i in range(len(b) - 1) if b[i] == 0xFB and b[i + 1] in (0x00, 0x01))
     print(f"  wasm-gc[{label}] binary bytes={len(b)} struct.new*={snew}")
@@ -100,21 +138,21 @@ PY
         exit 1
     fi
     cmp_out "$TMP_DIR/expected.txt" "$TMP_DIR/out_wgc.txt"
-    cmp_out "$TMP_DIR/expected.txt" "$TMP_DIR/out_wgc_chk.txt"
+    cmp_out "$TMP_DIR/expected_chk_deep.txt" "$TMP_DIR/out_wgc_chk.txt"
     echo "PASS [wasmgc_node]"
 
-    echo "[4/6] Running JS ES Module backend under Node (--contracts=erase & check)..."
+    echo "[4/6] Running JS ES Module backend under Node (--contracts=erase & check deep)..."
     "$SIDRA_BIN" build --no-project --no-cache --contracts=erase --target js -O2 -o "$TMP_DIR/j1_es.mjs" tests/join_point_j1_e2e.sdr
-    "$SIDRA_BIN" build --no-project --no-cache --contracts=check --target js -O2 -o "$TMP_DIR/j1_es_chk.mjs" tests/join_point_j1_e2e.sdr
+    "$SIDRA_BIN" build --no-project --no-cache --contracts=check --target js -O2 -o "$TMP_DIR/j1_es_chk.mjs" "$TMP_DIR/j1_chk_deep.sdr"
     (cd "$TMP_DIR" && node j1_es.mjs > out_js.txt && node j1_es_chk.mjs > out_js_chk.txt)
     cmp_out "$TMP_DIR/expected.txt" "$TMP_DIR/out_js.txt"
-    cmp_out "$TMP_DIR/expected.txt" "$TMP_DIR/out_js_chk.txt"
+    cmp_out "$TMP_DIR/expected_chk_deep.txt" "$TMP_DIR/out_js_chk.txt"
     echo "PASS [js_node]"
 else
     echo "SKIP [node not found]"
 fi
 
-echo "[5/6] Testing contracted tailrec failure paths (--contracts=check)..."
+echo "[5/6] Testing contracted tailrec failure paths & per-frame ensNeedsPerFrame equivalence (--contracts=check)..."
 cat > "$TMP_DIR/j1_req_fail.sdr" << 'EOF'
 def sumTo(n: Int, acc: Int): Int
     requires n >= 0
@@ -159,6 +197,63 @@ if [ "$old_rc" -eq 0 ] || ! printf '%s\n' "$old_out" | grep -q "ensures"; then
     echo "FAIL [old_fail]: expected ensures panic, got rc=$old_rc out=$old_out" >&2
     exit 1
 fi
+
+cat > "$TMP_DIR/contract_mid.sdr" << 'EOF'
+def f(n: Int): Int
+    ensures r -> n != 1
+= if (n == 0) 0 else f(n - 1)
+
+def main(): Void = {
+    let _ = f(2);
+    printLn("returned")
+}
+EOF
+
+cat > "$TMP_DIR/contract_old_mid.sdr" << 'EOF'
+def f(c: Cell Int, n: Int): Int
+    ensures r -> old(@c) != 1
+= if (n == 0) @c else { c <- @c + 1; f(c, n - 1) }
+
+def main(): Void = {
+    let c = cell 0;
+    let _ = f(c, 2);
+    printLn("returned")
+}
+EOF
+
+check_ens_fail_all() {
+    case_name="$1"
+    src_file="$2"
+    "$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" --contracts=check --dev -o "$TMP_DIR/${case_name}_dev" "$src_file"
+    set +e; out="$("$TMP_DIR/${case_name}_dev" 2>&1)"; rc=$?; set -e
+    if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -q "Contract error: ensures violated"; then
+        echo "FAIL [${case_name}_dev]: expected ensures violated, got rc=$rc out=$out" >&2
+        exit 1
+    fi
+    "$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" --contracts=check -O2 -o "$TMP_DIR/${case_name}_o2" "$src_file"
+    set +e; out="$("$TMP_DIR/${case_name}_o2" 2>&1)"; rc=$?; set -e
+    if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -q "Contract error: ensures violated"; then
+        echo "FAIL [${case_name}_o2]: expected ensures violated, got rc=$rc out=$out" >&2
+        exit 1
+    fi
+    if command -v node >/dev/null 2>&1; then
+        "$SIDRA_BIN" build --no-project --no-cache --contracts=check --target js -O2 -o "$TMP_DIR/${case_name}_js.mjs" "$src_file"
+        set +e; out="$(cd "$TMP_DIR" && node "${case_name}_js.mjs" 2>&1)"; rc=$?; set -e
+        if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -q "Contract error: ensures violated"; then
+            echo "FAIL [${case_name}_js]: expected ensures violated, got rc=$rc out=$out" >&2
+            exit 1
+        fi
+        "$SIDRA_BIN" build --no-project --no-cache --contracts=check --target wasm-gc -O2 -o "$TMP_DIR/${case_name}_wgc.wasm" "$src_file"
+        set +e; out="$(cd "$TMP_DIR" && node "${case_name}_wgc.mjs" 2>&1)"; rc=$?; set -e
+        if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -q "Contract error: ensures violated"; then
+            echo "FAIL [${case_name}_wasmgc]: expected ensures violated, got rc=$rc out=$out" >&2
+            exit 1
+        fi
+    fi
+}
+check_ens_fail_all "contract_mid" "$TMP_DIR/contract_mid.sdr"
+check_ens_fail_all "contract_old_mid" "$TMP_DIR/contract_old_mid.sdr"
+echo "  PASS [contract_mid_and_old_mid_all_backends]"
 
 echo "[6/6] Building and running join_point_j1_eff_driver (direct L2/L3 effects on TmJoin/TmJump)..."
 PARSEC_PKG_SRC="${PARSEC_PKG_SRC:-}"

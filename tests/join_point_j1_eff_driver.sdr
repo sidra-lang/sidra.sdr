@@ -35,7 +35,9 @@ use core.{
 use core.escape.{runEscapeAnalysisWithTables}
 use core.join_lint.{lintJoinProgram}
 use core.effects.{lowerEffectsInCoreMode}
-use interp.{newInterpState, evalTerm, VInt, VData}
+use interp.{newInterpState, evalTerm, VInt, VData, InterpRuntimeErr, formatVal}
+use ast.{PatVar, PatCtor, PatWild, LitBool, schemeBody}
+use core.effects.ev.{mkCpsContTy, mkCpsStepTy, mkEffResTy, mkCpsThunkTy}
 
 def sp(): Span = emptySpan()
 def intTy(): Type = TyCon("Int")
@@ -129,6 +131,7 @@ def mkCtx(effReg: Map String EffectInfo, fns: Map String FunDef): KCtx = KCtx {
     kAdtInvs: mapNew(),
     kPubFns: mapNew(),
     kFnModOwner: mapNew(),
+    kFnModifies: mapNew(),
     kCtorMap: mapNew(),
     kConceptReg: mapNew(),
     kInstanceReg: Nil,
@@ -166,6 +169,7 @@ def mkProg(fns: Map String FunDef, fnNames: List String, adtReg: Map String AdtI
         coreAdtInvs: mapNew(),
         corePubFns: mapNew(),
         coreFnModOwner: mapNew(),
+        coreFnModifies: mapNew(),
         coreEscape: escInfo,
         coreVerifiedFns: mapNew(),
         coreOrigFnNames: mapNew(),
@@ -176,6 +180,77 @@ def mkProg(fns: Map String FunDef, fnNames: List String, adtReg: Map String AdtI
         coreCtfeFolded: 0,
         corePrunedGlobDeps: Nil,
     }
+}
+
+def inspectCps(fns: Map String FunDef, names: List String, ctx: KCtx): Void = {
+    let stepTy = mkCpsStepTy();
+    let contInt = mkCpsContTy(intTy());
+    let contBool = mkCpsContTy(boolTy());
+    let flipTy = TyArr(TyVoid, TyVoid, [intTy(), contBool], stepTy);
+    let markTy = TyArr(TyVoid, TyVoid, [TyCon("Resume"), intTy(), mkCpsContTy(TyVoid)], stepTy);
+    let evTy = TyCon("$EffRec$Choice");
+    let litBool = (b: Bool) -> tm(boolTy(), TmLit(LitBool(b)));
+    let doneVal = (v: TaggedTerm) -> tm(stepTy, TmMakeData("$EffCpsStep", 1, [v], [intTy()], Nil));
+    let drain = (v: TaggedTerm) -> tm(stepTy, TmApplyDir(vd("$eff$cps$drain", TyArr(TyVoid, TyVoid, [stepTy], stepTy)), [v]));
+    let member = (b: Bool) -> drain(tm(stepTy, TmApplyCls(tVar("resume", contBool), [
+        tm(mkEffResTy(boolTy()), TmMakeData("$EffRes", 0, [litBool(b)], [boolTy()], [boolTy()]))
+    ])));
+    let appendResult = (v: TaggedTerm, name: String, body: TaggedTerm) ->
+        tm(stepTy, TmMatch(v, [CoreArm { caPat: PatCtor("$CpsAbort", [PatVar(name, sp())]), caGuard: None, caBody: body }]));
+    let addResult = tBin(OpAdd, tVar("a", intTy()), tVar("b", intTy()), intTy());
+    let flipBody = appendResult(member(true), "a", appendResult(member(false), "b", doneVal(addResult)));
+    let terminalBody = tm(stepTy, TmMatch(tVar("ret", mkEffResTy(intTy())), [
+        CoreArm { caPat: PatCtor("$EffOk", [PatVar("value", sp())]), caGuard: None, caBody: doneVal(tVar("value", intTy())) },
+        CoreArm { caPat: PatWild, caGuard: None, caBody: doneVal(tInt(-999)) },
+    ]));
+    let rt = mapNew();
+    forEach(names, nm -> forEach(mapGet(fns, nm), f -> mapInsert(rt, nm, f)));
+    let flipParams = [vd("depth", intTy()), vd("resume", contBool)];
+    let terminal = mkEffFn("terminal", TyVoid, [vd("ret", mkEffResTy(intTy()))], stepTy, terminalBody);
+    let twice = mkEffFn("twice", TyVoid, flipParams, stepTy, flipBody);
+    let stop = mkEffFn("stop", TyVoid, flipParams, stepTy, doneVal(tInt(909)));
+    let mark = mkEffFn("mark", TyVoid, [vd("r", TyCon("Resume")), vd("depth", intTy()), vd("resume", mkCpsContTy(TyVoid))], stepTy, doneVal(tInt(-909)));
+    forEach([terminal, twice, stop, mark], f -> mapInsert(rt, f.fnName, f));
+    let rtNames = Cons("terminal", Cons("twice", Cons("stop", Cons("mark", names))));
+    let rtNames = match mapGet(rt, "$eff$cps$drain") {
+        Some(_) -> rtNames,
+        None -> {
+            let curr = tVar("current", stepTy);
+            let force = tm(stepTy, TmApplyCls(tVar("thunk", mkCpsThunkTy()), Nil));
+            let loop = tJoin(stepTy, ".drain", [vd("current", stepTy)],
+                tm(stepTy, TmMatch(curr, [
+                    CoreArm { caPat: PatCtor("$CpsMore", [PatVar("thunk", sp())]), caGuard: None, caBody: tJump(".drain", [force], stepTy) },
+                    CoreArm { caPat: PatWild, caGuard: None, caBody: curr },
+                ])), true, tJump(".drain", [tVar("init", stepTy)], stepTy));
+            mapInsert(rt, "$eff$cps$drain", mkEffFn("$eff$cps$drain", TyVoid, [vd("init", stepTy)], stepTy, loop));
+            Cons("$eff$cps$drain", rtNames)
+        },
+    };
+    let st = newInterpState(mkProg(rt, rtNames, ctx.kAdtReg,
+        ["$EffRes", "$EffSlot", "$EffCpsStep", "$EffRec$Choice"]), Nil);
+    let bindCls = (fn: String, nm: String, ty: Type, body: TaggedTerm) ->
+        tm(stepTy, TmMakeCls(vd(nm, ty), ClosureSpec { clsEntry: fn, clsFvs: Nil }, body));
+    let execute = (fun: String, handler: String, n: Int, expected: Int) -> {
+        let evidence = tm(evTy, TmMakeData("$EffRec$Choice", 0, [tVar("onFlip", flipTy), tVar("onMark", markTy)], [flipTy, markTy], Nil));
+        let fd = mapGet(rt, fun) ?? panic("missing fn");
+        let call = tm(stepTy, TmApplyDir(vd(fun, schemeBody(fd.fnScm)), [tInt(n), evidence, tInt(7), tVar("k", contInt)]));
+        let body = bindCls(handler, "onFlip", flipTy, bindCls("mark", "onMark", markTy, bindCls("terminal", "k", contInt, drain(call))));
+        match evalTerm(st, Nil, body) {
+            Ok(VData("$EffCpsStep", 1, Cons(VInt(result), Nil))) ->
+                assertTrue(fun + "_" + handler + "_" + intToStr(n), result == expected),
+            Ok(other) -> panic(fun + ": " + formatVal(ctx.kAdtReg, other)),
+            Err(InterpRuntimeErr(msg)) -> panic(fun + ": " + msg),
+            _ -> panic("unexpected CPS result for " + fun),
+        }
+    };
+    execute("l3_pure_join", "twice", 4, 10);
+    execute("l3_eff_join", "twice", 3, 24);
+    execute("l3_eff_join", "stop", 3, 909);
+    execute("l3_eff_join", "stop", 0, 0);
+    execute("l3_jump_arg", "twice", 3, 12);
+    execute("l3_jump_arg", "stop", 3, 909);
+    execute("l3_shadow", "twice", 3, 111);
+    execute("l3_shadow", "stop", 3, 909)
 }
 
 def main(): Void = {
@@ -392,6 +467,26 @@ def main(): Void = {
             true,
             tJump(".lp_eff", [tVar("n", intTy()), tInt(0)], intTy())));
 
+    let argStep = tIf(tEffOp("Choice.flip", "Choice", Nil, boolTy()), tInt(1), tInt(0), intTy());
+    let fnCpsJumpArg = mkEffFn("l3_jump_arg", effRow("Choice"), [vd("n", intTy())], intTy(),
+        tJoin(intTy(), ".arg", [vd("i", intTy()), vd("acc", intTy())],
+            tIf(tBin(OpLe, tVar("i", intTy()), tInt(0), boolTy()),
+                tVar("acc", intTy()),
+                tJump(".arg", [
+                    tBin(OpSub, tVar("i", intTy()), tInt(1), intTy()),
+                    tBin(OpAdd, tVar("acc", intTy()), argStep, intTy()),
+                ], intTy()), intTy()),
+            true,
+            tJump(".arg", [tVar("n", intTy()), tInt(0)], intTy())));
+
+    let fnShadow = mkEffFn("l3_shadow", effRow("Choice"), [vd("n", intTy())], intTy(),
+        tJoin(intTy(), ".single", [vd("n", intTy())],
+            tIf(tEffOp("Choice.flip", "Choice", Nil, boolTy()),
+                tBin(OpAdd, tVar("n", intTy()), tInt(100), intTy()),
+                tBin(OpAdd, tVar("n", intTy()), tInt(1), intTy()), intTy()),
+            false,
+            tJump(".single", [tBin(OpAdd, tVar("n", intTy()), tInt(2), intTy())], intTy())));
+
     // 2c. Nested join $outer + joinrec $inner with CPS op and outer jump
     let fnCpsNested = mkEffFn("l3_nested_join", effRow("Choice"), [vd("n", intTy())], intTy(),
         tJoin(intTy(), ".outer", [vd("r", intTy())],
@@ -414,8 +509,10 @@ def main(): Void = {
     let fnsL3: Map String FunDef = mapNew();
     mapInsert(fnsL3, "l3_pure_join", fnCpsPureJoin);
     mapInsert(fnsL3, "l3_eff_join", fnCpsEffJoin);
+    mapInsert(fnsL3, "l3_jump_arg", fnCpsJumpArg);
+    mapInsert(fnsL3, "l3_shadow", fnShadow);
     mapInsert(fnsL3, "l3_nested_join", fnCpsNested);
-    let namesL3 = ["l3_pure_join", "l3_eff_join", "l3_nested_join"];
+    let namesL3 = ["l3_pure_join", "l3_eff_join", "l3_jump_arg", "l3_shadow", "l3_nested_join"];
     let ctxL3 = mkCtx(effRegL3, fnsL3);
     let (lowFnsL3, lowNamesL3, _) = lowerEffectsInCoreMode(ctxL3, fnsL3, namesL3, Nil, true);
     match @ctxL3.kErr { Some(e) -> panic("FAIL [ctxL3.kErr]: " + e), None -> () };
@@ -441,5 +538,6 @@ def main(): Void = {
         },
         None -> (),
     };
+    inspectCps(lowFnsL3, lowNamesL3, ctxL3);
     printLn("PASS [join_point_j1_eff_driver]")
 }
