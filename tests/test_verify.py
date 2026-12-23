@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -4547,6 +4548,7 @@ def main() -> int:
             pool.submit(test_stage1b_builtin_verify_collision, sidra, z3_bin),
             pool.submit(test_d1_param_pat_verify, sidra, z3_bin),
             pool.submit(test_verify_v2_phase1_qffp_and_json, sidra, runtime, z3_bin),
+            pool.submit(test_verify_v2_phase2_type_invariants, sidra_abs, runtime_abs, z3_bin),
         ]
         stdlib_futs = [
             pool.submit(_verify_one_stdlib, sidra, z3_bin, sf)
@@ -5872,6 +5874,707 @@ def test_verify_v2_phase1_qffp_and_json(sidra: str, runtime: str, z3_bin: str) -
         rr_rt = run([str(rt_bin)])
         assert rr_rt.returncode == 0 and rr_rt.stdout.strip() == "FP_OK", f"fp_runtime_consistency run failed:\n{rr_rt.stdout}\n{rr_rt.stderr}"
     print("PASS [verify_v2_phase1_qffp_and_json]: QF_FP/QF_BVFP/QF_ABVFP IEEE-754 + JSON schema v2 + invariants verified")
+
+
+def test_verify_v2_phase2_type_invariants(sidra: str, runtime: str, z3_bin: str) -> None:
+    """PR-V2: `pub opaque data` type-level `invariant` contracts, soundness, runtime checks & invariants."""
+    with tempfile.TemporaryDirectory(prefix="sidra_v2_p2_inv_") as td:
+        tmp = Path(td)
+
+        # 1. Cross-module Carafe-style Arena & NonEmptyRect (external automatic inheritance, zero manual requires)
+        proj = tmp / "carafe_proj"
+        (proj / "src").mkdir(parents=True)
+        (proj / "sidra.toml").write_text('[package]\nname = "carafe_inv"\nversion = "0.1.0"\n', encoding="utf-8", newline="\n")
+        (proj / "src" / "geom.sdr").write_text(
+            "use std.math.isFinite\n\n"
+            "pub opaque data Arena {\n"
+            "    len: Int,\n"
+            "    cap: Int,\n"
+            "} : Eq\n"
+            "    invariant a -> 0 <= a.len\n"
+            "    invariant a -> a.len <= a.cap\n\n"
+            "pub opaque data NonEmptyRect {\n"
+            "    x: Float,\n"
+            "    y: Float,\n"
+            "    w: Float,\n"
+            "    h: Float,\n"
+            "} : Eq\n"
+            "    invariant r -> isFinite(r.w) && isFinite(r.h) && r.w > 0.0 && r.h > 0.0\n\n"
+            "pub def arenaEmpty(cap: Int): Arena\n"
+            "    requires cap >= 0\n"
+            "= Arena { len: 0, cap: cap }\n\n"
+            "pub def arenaPush(a: Arena): Option Arena =\n"
+            "    if (a.len < a.cap) Some(Arena { len: a.len + 1, cap: a.cap })\n"
+            "    else None\n\n"
+            "pub def arenaLen(a: Arena): Int = a.len\n"
+            "pub def arenaCap(a: Arena): Int = a.cap\n\n"
+            "pub def makeRect(x: Float, y: Float, w: Float, h: Float): NonEmptyRect\n"
+            "    requires isFinite(w) && isFinite(h) && w > 0.0 && h > 0.0\n"
+            "= NonEmptyRect { x: x, y: y, w: w, h: h }\n\n"
+            "pub def rectWidth(r: NonEmptyRect): Float = r.w\n"
+            "pub def rectHeight(r: NonEmptyRect): Float = r.h\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (proj / "src" / "main.sdr").write_text(
+            "use geom.{Arena, NonEmptyRect, arenaEmpty, arenaPush, arenaLen, arenaCap, makeRect, rectWidth, rectHeight}\n"
+            "use std.math.isNaN\n\n"
+            "pub def remaining(a: Arena): Int\n"
+            "    ensures r -> r >= 0\n"
+            "= arenaCap(a) - arenaLen(a)\n\n"
+            "pub def remainingOpt(oa: Option Arena): Int\n"
+            "    ensures r -> r >= 0\n"
+            "= match oa {\n"
+            "    Some(a) -> arenaCap(a) - arenaLen(a),\n"
+            "    None -> 0,\n"
+            "}\n\n"
+            "pub def remainingCell(c: Cell Arena): Int\n"
+            "    ensures r -> r >= 0\n"
+            "= {\n"
+            "    let a = @c;\n"
+            "    arenaCap(a) - arenaLen(a)\n"
+            "}\n\n"
+            "pub def aspect(r: NonEmptyRect): Float\n"
+            "    ensures a -> !isNaN(a)\n"
+            "= rectWidth(r) / rectHeight(r)\n\n"
+            "pub def main(): Void = {\n"
+            "    let a = arenaEmpty(8);\n"
+            "    let _ = remaining(a);\n"
+            "    let _ = remainingOpt(arenaPush(a));\n"
+            "    let _ = remainingCell(cell a);\n"
+            "    let r = makeRect(0.0, 0.0, 10.0, 5.0);\n"
+            "    let _ = aspect(r)\n"
+            "}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_proj = run([sidra, "verify", "--json", "--no-cache", "--solver", z3_bin], cwd=proj)
+        assert r_proj.returncode == 0, f"Carafe-style cross-module verify failed:\n{r_proj.stdout}\n{r_proj.stderr}"
+        j_proj = json.loads(r_proj.stdout)
+        assert j_proj["schema_version"] == 2 and j_proj["ok"] is True and j_proj["failed"] == 0 and j_proj["unknown"] == 0, j_proj
+        assert j_proj["proved"] >= 10, j_proj
+
+        # `sidra fmt` idempotence and `sidra doc` opaque hiding
+        r_fmt = run([sidra, "fmt", "--stdout", str(proj / "src" / "geom.sdr")])
+        assert r_fmt.returncode == 0, r_fmt.stderr
+        fmt_copy = tmp / "geom_fmt.sdr"
+        fmt_copy.write_text(r_fmt.stdout, encoding="utf-8", newline="\n")
+        r_fmt_chk = run([sidra, "fmt", "--check", str(fmt_copy)])
+        assert r_fmt_chk.returncode == 0, f"fmt not idempotent on opaque invariant:\n{r_fmt_chk.stderr}"
+        r_doc = run([sidra, "doc", str(proj / "src" / "geom.sdr")], cwd=proj)
+        assert r_doc.returncode == 0 and "pub opaque data Arena" in r_doc.stdout and "len:" not in r_doc.stdout, r_doc.stdout
+
+        # 2. Soundness: anti-circular self-proof, invalid return/call/Cell/MutArray writes, JSON v2 schema
+        atk_f = tmp / "opaque_soundness.sdr"
+        atk_f.write_text(
+            "use std.math.isFinite\n\n"
+            "pub opaque data Pos { val: Int }\n"
+            "    invariant p -> p.val > 0\n\n"
+            "pub opaque data PosF { w: Float }\n"
+            "    invariant f -> isFinite(f.w) && f.w > 0.0\n\n"
+            "def privId(p: Pos): Pos = p\n"
+            "def privRaw(x: Int): Pos = Pos { val: x }\n"
+            "def privDiv(p: Pos): Int = 100 / p.val\n"
+            "pub def pubId(p: Pos): Pos = p\n"
+            "pub def pubDiv(p: Pos): Int = 100 / p.val\n"
+            "pub def badViaPub(): Pos = pubId(Pos { val: -1 })\n"
+            "pub def badViaPriv(): Pos = privRaw(-5)\n"
+            "pub def badCellWrite(c: Cell Pos): Void = { c <- Pos { val: 0 } }\n"
+            "pub def badArrWrite(a: MutArray Pos): Void\n"
+            "    requires arrayLen(a) > 0\n"
+            "= arraySet(a, 0, Pos { val: -2 })\n"
+            "pub def badOpt(x: Int): Option Pos = if (x >= 0) Some(Pos { val: x }) else None\n"
+            "pub def goodOpt(x: Int): Option Pos = if (x > 0) Some(Pos { val: x }) else None\n"
+            "pub def goodFixup(x: Int): Pos = {\n"
+            "    let raw = Pos { val: x };\n"
+            "    if (raw.val > 0) raw else Pos { val: 1 }\n"
+            "}\n"
+            "pub def badFloatNoGuard(w: Float): PosF = PosF { w: w }\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_atk = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(atk_f)])
+        assert r_atk.returncode == 1, r_atk.stdout
+        j_atk = json.loads(r_atk.stdout)
+        v_by_fn = {s["fn"]: s["verdict"] for s in j_atk["fn_summaries"]}
+        assert v_by_fn["privId"] == "refuted", f"private helper must NOT self-prove: {v_by_fn}"
+        assert v_by_fn["privRaw"] == "refuted", v_by_fn
+        assert v_by_fn["privDiv"] == "refuted", f"private helper must NOT assume own opaque invariant: {v_by_fn}"
+        assert v_by_fn["pubId"] == "proved", v_by_fn
+        assert v_by_fn["pubDiv"] == "proved", v_by_fn
+        assert v_by_fn["badViaPub"] == "refuted", v_by_fn
+        assert v_by_fn["badViaPriv"] == "refuted", v_by_fn
+        assert v_by_fn["badCellWrite"] == "refuted", v_by_fn
+        assert v_by_fn["badArrWrite"] == "refuted", v_by_fn
+        assert v_by_fn["badOpt"] == "refuted", v_by_fn
+        assert v_by_fn["goodOpt"] == "proved", v_by_fn
+        assert v_by_fn["goodFixup"] == "proved", v_by_fn
+        assert v_by_fn["badFloatNoGuard"] == "refuted", v_by_fn
+
+        # JSON v2 obligation kind, reason, counterexample, suggested_action
+        ti_obs = [o for o in j_atk["obligations"] if o["kind"] == "type_invariant" and o["verdict"] == "refuted"]
+        assert len(ti_obs) >= 7, ti_obs
+        assert all(o["reason"] == "type_invariant_violated" for o in ti_obs), ti_obs
+        bad_opt_ob = [o for o in ti_obs if o["fn"] == "badOpt"][0]
+        assert bad_opt_ob.get("counterexample", {}).get("x") == "0", bad_opt_ob
+        assert bad_opt_ob.get("suggested_action", {}).get("kind") == "establish_type_invariant", bad_opt_ob
+
+        # Isolated `--fn badViaPriv` without verifying `privRaw` must still refute
+        r_iso = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, "--fn", "badViaPriv", str(atk_f)])
+        assert r_iso.returncode == 1 and json.loads(r_iso.stdout)["failed"] >= 1, r_iso.stdout
+
+        # Unmodeled invariant fails closed (`unknown` / `unmodeled_type_invariant`)
+        unk_f = tmp / "opaque_unmodeled.sdr"
+        unk_f.write_text(
+            "use std.math.sin\n"
+            "pub opaque data Wave { x: Float }\n"
+            "    invariant w -> sin(w.x) >= -1.0\n"
+            "pub def mkWave(x: Float): Wave = Wave { x: x }\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_unk = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(unk_f)])
+        assert r_unk.returncode == 1, r_unk.stdout
+        j_unk = json.loads(r_unk.stdout)
+        assert j_unk["unknown"] >= 1 and any(o["kind"] == "type_invariant" and o["reason"] == "unmodeled_type_invariant" for o in j_unk["obligations"]), j_unk
+
+        # 3. Generic, nested, and recursive `pub opaque data` types
+        gnr_f = tmp / "opaque_gen_nested_rec.sdr"
+        gnr_f.write_text(
+            "pub opaque data Tagged a {\n"
+            "    payload: a,\n"
+            "    weight: Int,\n"
+            "} invariant t -> t.weight > 0\n\n"
+            "pub opaque data Outer {\n"
+            "    inner: Tagged Int,\n"
+            "    bonus: Int,\n"
+            "} invariant o -> o.bonus >= 0\n\n"
+            "pub opaque data PosList {\n"
+            "    head: Int,\n"
+            "    tail: Option PosList,\n"
+            "} invariant n -> n.head > 0\n\n"
+            "pub def mkTaggedInt(x: Int, w: Int): Tagged Int\n"
+            "    requires w > 0\n"
+            "= Tagged { payload: x, weight: w }\n\n"
+            "pub def mkTaggedFloat(x: Float, w: Int): Tagged Float\n"
+            "    requires w > 0\n"
+            "= Tagged { payload: x, weight: w }\n\n"
+            "pub def badTaggedFloat(x: Float): Tagged Float = Tagged { payload: x, weight: 0 }\n\n"
+            "pub def mkOuter(x: Int, w: Int, b: Int): Outer\n"
+            "    requires w > 0 && b >= 0\n"
+            "= Outer { inner: Tagged { payload: x, weight: w }, bonus: b }\n\n"
+            "pub def badOuterInner(x: Int): Outer = Outer { inner: Tagged { payload: x, weight: 0 }, bonus: 5 }\n\n"
+            "pub def consPos(h: Int, rest: Option PosList): PosList\n"
+            "    requires h > 0\n"
+            "= PosList { head: h, tail: rest }\n\n"
+            "pub def pickPosList(b: Bool, x: PosList, y: PosList): PosList = if (b) x else y\n\n"
+            "pub def badRecDeep(): PosList = PosList { head: 1, tail: Some(PosList { head: -1, tail: None }) }\n\n"
+            "def privConsPos(h: Int, rest: Option PosList): PosList\n"
+            "    requires h > 0\n"
+            "= PosList { head: h, tail: rest }\n\n"
+            "pub def main(): Void = {\n"
+            "    let _ = mkTaggedInt(1, 2);\n"
+            "    let _ = mkTaggedFloat(1.0, 2);\n"
+            "    ()\n"
+            "}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_gnr = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(gnr_f)])
+        assert r_gnr.returncode == 1, r_gnr.stdout
+        v_gnr = {s["fn"]: s["verdict"] for s in json.loads(r_gnr.stdout)["fn_summaries"]}
+        assert v_gnr["mkTaggedInt"] == "proved", v_gnr
+        assert v_gnr["mkTaggedFloat"] == "proved", v_gnr
+        assert v_gnr["badTaggedFloat"] == "refuted", v_gnr
+        assert v_gnr["mkOuter"] == "proved", v_gnr
+        assert v_gnr["badOuterInner"] == "refuted", v_gnr
+        assert v_gnr["consPos"] == "proved", v_gnr
+        assert v_gnr["pickPosList"] == "proved", v_gnr
+        assert v_gnr["badRecDeep"] == "refuted", v_gnr
+        assert v_gnr["privConsPos"] == "refuted", v_gnr
+
+        # 4. Frontend syntax, type, purity, and immutability rejections
+        bad_frontend = [
+            ("non_opaque", "pub data Foo { x: Int } invariant f -> f.x > 0\n", "only allowed on `pub opaque data`"),
+            ("no_binder", "pub opaque data Foo { x: Int } invariant x > 0\n", "expected `<name> -> <expr>`"),
+            ("derive_after_inv", "pub opaque data Foo { x: Int } invariant f -> f.x > 0 : Eq\n", "must appear before `invariant`"),
+            ("mut_cell_read", "pub opaque data Bad { c: Cell Int } invariant b -> @b.c > 0\n", "Purity error"),
+            ("mut_field_ref", "pub opaque data Bad { c: Cell Int } invariant b -> { let _ = b.c; true }\n", "Purity error"),
+            ("mut_global", "def g: Cell Int = cell 1\npub opaque data Bad { x: Int } invariant b -> @g + b.x > 0\n", "Purity error"),
+            ("old_in_inv", "pub opaque data Bad { x: Int } invariant b -> old(b.x) > 0\n", "Contract error"),
+            ("impure_call", 'def noisy(x: Int): Bool = { printLn("x"); x > 0 }\npub opaque data Bad { x: Int } invariant b -> noisy(b.x)\n', "Purity error"),
+            ("try_in_inv", "pub opaque data Bad { x: Option Int } invariant b -> { let v = b.x?; v > 0 }\n", "error"),
+            ("non_bool", "pub opaque data Bad { x: Int } invariant b -> b.x + 1\n", "error"),
+            ("unconstrained_generic", "pub opaque data Bad a { x: a } invariant b -> b.x == b.x\n", "error"),
+        ]
+        for nm, src, needle in bad_frontend:
+            fp = tmp / f"bad_fe_{nm}.sdr"
+            fp.write_text(src + "def main(): Void = ()\n", encoding="utf-8", newline="\n")
+            rb = run([sidra, "check", "--no-project", "--no-cache", str(fp)])
+            assert rb.returncode != 0 and needle in rb.stderr, (nm, rb.returncode, rb.stderr)
+
+        # 5. Runtime `--contracts=check` vs `--contracts=erase` consistency (direct, Cell, generic, recursive)
+        rt_cases = [
+            ("bad_ret", "let _ = mkPos(-1); ()", True),
+            ("good_ret", "let _ = mkPos(5); printLn(\"OK\")", False),
+            ("bad_cell", "let c = cell mkPos(1); badCell(c)", True),
+            ("bad_gen", "let _ = mkTagged(1.5, 0); ()", True),
+            ("bad_rec", "let _ = mkBadRec(); ()", True),
+            ("bad_pub_call", "let _ = idPub(Pos { val: -2 }); ()", True),
+        ]
+        rt_hdr = (
+            "pub opaque data Pos { val: Int } invariant p -> p.val > 0\n"
+            "pub opaque data Tagged a { v: a, w: Int } invariant t -> t.w > 0\n"
+            "pub opaque data PosList { head: Int, tail: Option PosList } invariant n -> n.head > 0\n"
+            "pub def mkPos(x: Int): Pos = Pos { val: x }\n"
+            "pub def idPub(p: Pos): Pos = p\n"
+            "pub def badCell(c: Cell Pos): Void = { c <- Pos { val: -1 } }\n"
+            "pub def mkTagged(v: Float, w: Int): Tagged Float = Tagged { v: v, w: w }\n"
+            "pub def mkBadRec(): PosList = PosList { head: 1, tail: Some(PosList { head: -3, tail: None }) }\n"
+        )
+        for cname, body, should_trap in rt_cases:
+            rf = tmp / f"rt_inv_{cname}.sdr"
+            rf.write_text(rt_hdr + f"def main(): Void = {{ {body} }}\n", encoding="utf-8", newline="\n")
+            bin_chk = tmp / (f"rt_inv_{cname}_chk.exe" if sys.platform == "win32" else f"rt_inv_{cname}_chk")
+            r_b = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(bin_chk), str(rf)])
+            assert r_b.returncode == 0, f"build failed for {cname}:\n{r_b.stderr}"
+            r_r = run([str(bin_chk)])
+            if should_trap:
+                assert r_r.returncode != 0 and "type invariant violated" in r_r.stderr, (cname, r_r.returncode, r_r.stderr)
+            else:
+                assert r_r.returncode == 0 and r_r.stdout.strip() == "OK", (cname, r_r.returncode, r_r.stdout, r_r.stderr)
+        # Under `--contracts=erase`, invalid value does not trap (zero runtime overhead)
+        bin_era = tmp / ("rt_inv_era.exe" if sys.platform == "win32" else "rt_inv_era")
+        assert run([sidra, "--contracts=erase", "--runtime", runtime, "-o", str(bin_era), str(tmp / "rt_inv_bad_ret.sdr")]).returncode == 0
+        assert run([str(bin_era)]).returncode == 0
+
+        # 6. `--verified-opt` soundness: unverified bad constructor prevents eliding div guard in sibling `pub def`
+        vopt_f = tmp / "vopt_opaque_unsound.sdr"
+        vopt_f.write_text(
+            "use std.str.intToStr\n"
+            "pub opaque data Pos { val: Int } invariant p -> p.val > 0\n"
+            "pub def divByPos(n: Int, p: Pos): Int = n / p.val\n"
+            "pub def badMk(): Pos = Pos { val: 0 }\n"
+            "def main(): Void = printLn(intToStr(divByPos(10, badMk())))\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        vopt_ll = tmp / "vopt_opaque_unsound.ll"
+        r_vopt = run([sidra, "--verified-opt", "-e", "-o", str(vopt_ll), str(vopt_f)])
+        assert r_vopt.returncode == 0, r_vopt.stderr
+        ir_div = fn_ir_block(vopt_ll.read_text(encoding="utf-8"), "divByPos")
+        assert "sdr_panic" in ir_div or "div_by_zero" in ir_div or "icmp eq i64" in ir_div, (
+            f"--verified-opt must NOT elide div guard when sibling badMk fails verification:\n{ir_div}"
+        )
+
+        # 7. Pre-Round-1 Invariants:
+        # 7a. Field & invariant clause order independence
+        ord_a = tmp / "inv_ord_a.sdr"
+        ord_b = tmp / "inv_ord_b.sdr"
+        ord_a.write_text(
+            "pub opaque data Arena { len: Int, cap: Int }\n"
+            "    invariant a -> 0 <= a.len\n"
+            "    invariant a -> a.len <= a.cap\n"
+            "pub def mk(n: Int): Arena\n"
+            "    requires n >= 0\n"
+            "= Arena { len: 0, cap: n }\n"
+            "pub def rem(a: Arena): Int\n"
+            "    ensures r -> r >= 0\n"
+            "= a.cap - a.len\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        ord_b.write_text(
+            "pub opaque data Arena { cap: Int, len: Int }\n"
+            "    invariant a -> a.len <= a.cap\n"
+            "    invariant a -> 0 <= a.len\n"
+            "pub def rem(a: Arena): Int\n"
+            "    ensures r -> r >= 0\n"
+            "= a.cap - a.len\n"
+            "pub def mk(n: Int): Arena\n"
+            "    requires n >= 0\n"
+            "= Arena { cap: n, len: 0 }\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        ja = json.loads(run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(ord_a)]).stdout)
+        jb = json.loads(run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(ord_b)]).stdout)
+        assert ja["ok"] is True and jb["ok"] is True and ja["proved"] == jb["proved"], (ja, jb)
+
+        # 7b. Concurrency & proof-cache consistency (`SIDRA_JOBS=1` vs `SIDRA_JOBS=4`, cold vs warm)
+        env1 = {**os.environ, "SIDRA_JOBS": "1", "XDG_CACHE_HOME": str(tmp / "inv_cache")}
+        env4 = {**os.environ, "SIDRA_JOBS": "4", "XDG_CACHE_HOME": str(tmp / "inv_cache")}
+        r1 = run([sidra, "verify", "--json", "--solver", z3_bin], cwd=proj, env=env1)
+        r4 = run([sidra, "verify", "--json", "--solver", z3_bin], cwd=proj, env=env4)
+        assert r1.returncode == 0 and r4.returncode == 0
+        assert json.loads(r1.stdout)["proved"] == json.loads(r4.stdout)["proved"]
+
+        # 7c. `.sdri` incremental check cache invalidation when editing a type-level invariant
+        sdri_proj = tmp / "sdri_inv_proj"
+        (sdri_proj / "src").mkdir(parents=True)
+        (sdri_proj / "sidra.toml").write_text('[package]\nname = "sdri_inv"\nversion = "0.1.0"\n', encoding="utf-8", newline="\n")
+        (sdri_proj / "src" / "a.sdr").write_text(
+            "pub opaque data Pos { val: Int }\n    invariant p -> p.val > 0\n"
+            "pub def mk(x: Int): Pos = Pos { val: x }\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (sdri_proj / "src" / "main.sdr").write_text("use a.{Pos, mk}\ndef main(): Void = { let _ = mk(1); () }\n", encoding="utf-8", newline="\n")
+        assert run([sidra, "check"], cwd=sdri_proj).returncode == 0
+        # Edit invariant in a.sdr to an invalid non-Bool expression; cached incremental check must catch it
+        (sdri_proj / "src" / "a.sdr").write_text(
+            "pub opaque data Pos { val: Int }\n    invariant p -> p.val + 1\n"
+            "pub def mk(x: Int): Pos = Pos { val: x }\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_inv_edit = run([sidra, "check"], cwd=sdri_proj)
+        assert r_inv_edit.returncode != 0, f".sdri incremental check missed broken invariant edit:\n{r_inv_edit.stdout}\n{r_inv_edit.stderr}"
+
+        # 7d. User-defined shadowing of `isFinite` inside a module
+        sh_f = tmp / "inv_shadow.sdr"
+        sh_f.write_text(
+            "use std.math\n"
+            "def isFinite(x: Float): Bool = true\n"
+            "pub opaque data BadF { w: Float }\n"
+            "    invariant f -> isFinite(f.w) && f.w > 0.0\n"
+            "pub def mk(w: Float): BadF\n"
+            "    requires w > 0.0\n"
+            "= BadF { w: w }\n"
+            "pub def useBad(b: BadF): Bool\n"
+            "    ensures r -> r\n"
+            "= std.math.isFinite(b.w)\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        # Local `isFinite` always returns `true`, so `b.w` can be `+inf`, refuting `std.math.isFinite(b.w)`
+        r_sh = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(sh_f)])
+        assert r_sh.returncode == 1, r_sh.stdout
+        v_sh = {s["fn"]: s["verdict"] for s in json.loads(r_sh.stdout)["fn_summaries"]}
+        assert v_sh["useBad"] == "refuted", f"shadowed local isFinite must not act as builtin std.math.isFinite: {v_sh}"
+
+        # 8. Round 1 review regressions (P1-1..P1-4 & P2-1):
+        # 8a (P1-1): `arrayNewZeroed` statically forbidden on types reaching any invariant-bearing opaque ADT
+        # (cold check, warm `.sdri` check, and polymorphic wrapper at mono/verify), while stdlib `Vec Pos` still works.
+        p1_proj = tmp / "r1_p1_zeroed"
+        (p1_proj / "src").mkdir(parents=True)
+        (p1_proj / "sidra.toml").write_text('[package]\nname = "r1_p1"\nversion = "0.1.0"\n', encoding="utf-8", newline="\n")
+        (p1_proj / "src" / "m.sdr").write_text(
+            "pub opaque data Pos(Int)\n"
+            "    invariant p -> match p { Pos(v) -> v > 0 }\n"
+            "pub def mk(v: Int): Option Pos = if (v > 0) Some(Pos(v)) else None\n"
+            "pub def value(p: Pos): Int\n"
+            "    ensures r -> r > 0\n"
+            "= match p { Pos(v) -> v }\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (p1_proj / "src" / "main.sdr").write_text(
+            "use m.{Pos, mk, value}\n"
+            "use std.vec.{Vec, vecNew, vecPush, vecGetOr}\n"
+            "def main(): Void = {\n"
+            "    let xs: Vec Pos = vecNew();\n"
+            "    match mk(5) { Some(p) -> { vecPush(xs, p); let _ = value(vecGetOr(xs, 0, p)); () }, None -> () }\n"
+            "}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        # First pass warms `.sdri` cache and proves stdlib `Vec Pos` still works
+        assert run([sidra, "check"], cwd=p1_proj).returncode == 0
+        # Now edit consumer to call `arrayNewZeroed(1): MutArray Pos` and verify warm `.sdri` rejects it
+        (p1_proj / "src" / "main.sdr").write_text(
+            "use m.{Pos, value}\n"
+            "verified def zeroedArr(): Bool\n"
+            "    ensures r -> r\n"
+            "= { let a: MutArray Pos = arrayNewZeroed(1); value(arrayGet(a, 0)) > 0 }\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_p1_chk = run([sidra, "check"], cwd=p1_proj)
+        assert r_p1_chk.returncode != 0 and "arrayNewZeroed" in r_p1_chk.stderr, (r_p1_chk.returncode, r_p1_chk.stderr)
+        # Polymorphic user wrapper around `arrayNewZeroed` rejected at monomorphization
+        p1_poly = tmp / "r1_p1_poly.sdr"
+        p1_poly.write_text(
+            "pub opaque data Pos { v: Int }\n"
+            "    invariant p -> p.v > 0\n"
+            "def sneakyZero(n: Int): MutArray a = arrayNewZeroed(n)\n"
+            "pub def bad(): Int = { let a: MutArray Pos = sneakyZero(1); arrayGet(a, 0).v }\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_p1_poly = run([sidra, "verify", "--no-project", "--no-cache", "--solver", z3_bin, str(p1_poly)])
+        assert r_p1_poly.returncode != 0 and "arrayNewZeroed" in r_p1_poly.stderr, (r_p1_poly.returncode, r_p1_poly.stderr)
+
+        # 8b (P1-2): Lifted closures (return, L1 & L3 effect arms, parTabulate, fiberSpawn) own defining module `m`,
+        # produce obligations in default `sidra verify` (no `--all`) AND trap at escape under `--contracts=check`,
+        # while M-internal lambdas do NOT assume M's own type invariants.
+        p5_proj = tmp / "r1_p5_closures"
+        (p5_proj / "src").mkdir(parents=True)
+        (p5_proj / "sidra.toml").write_text('[package]\nname = "r1_p5"\nversion = "0.1.0"\n', encoding="utf-8", newline="\n")
+        (p5_proj / "src" / "m.sdr").write_text(
+            "use std.eff.{Ask}\n"
+            "use std.conc.{fiberSpawn, fiberToTask, await}\n"
+            "pub opaque data Pos { v: Int }\n"
+            "    invariant p -> p.v > 0\n"
+            "pub def mkF(): () -> Pos = () -> Pos { v: -1 }\n"
+            "pub def withPosL1(body: () -> Int / Ask Pos): Int =\n"
+            "    match body() { r -> r, effect Ask.ask() -> resume(Pos { v: -9 }) }\n"
+            "pub def withPosL3(body: () -> Int / Ask Pos): Int =\n"
+            "    match body() { r -> r, effect Ask.ask(), k -> { let x = resumeWith(k, Pos { v: -8 }); x + 1 } }\n"
+            "pub def tabBad(): ImmArray Pos = parTabulate(2, (i: Int) -> Pos { v: i - 5 })\n"
+            "pub def spawnBad(): Int = { let t = fiberSpawn(() -> Pos { v: -4 }); await(fiberToTask(t)).v }\n"
+            "pub def value(p: Pos): Int\n"
+            "    ensures r -> r > 0\n"
+            "= p.v\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (p5_proj / "src" / "main.sdr").write_text(
+            "use m.{Pos, value, mkF, withPosL1, withPosL3, tabBad, spawnBad}\n"
+            "use std.eff.{Ask}\n"
+            "verified def viaClosure(): Bool\n"
+            "    ensures r -> r\n"
+            "= { let f = mkF(); value(f()) > 0 }\n"
+            "def main(): Void = { let f = mkF(); let _ = f(); () }\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_p5_v = run([sidra, "verify", "--json", "--no-cache", "--solver", z3_bin], cwd=p5_proj)
+        assert r_p5_v.returncode == 1, r_p5_v.stdout
+        j_p5 = json.loads(r_p5_v.stdout)
+        refuted_p5 = {s["fn"] for s in j_p5["fn_summaries"] if s["verdict"] == "refuted"}
+        for prefix in ("m.mkF.", "m.withPosL1.", "m.withPosL3.", "m.tabBad.", "m.spawnBad."):
+            assert any(fn.startswith(prefix) for fn in refuted_p5), f"expected lifted closure under {prefix} to be refuted, got {refuted_p5}"
+        # Runtime `--contracts=check` traps inside defining module for closure, L1 resume, L3 resumeWith, parTabulate, fiberSpawn
+        for tag, call_body in [
+            ("cls", "let f = mkF(); let _ = f(); ()"),
+            ("l1", "let _ = withPosL1(() -> value(Ask.ask())); ()"),
+            ("l3", "let _ = withPosL3(() -> value(Ask.ask())); ()"),
+            ("tab", "let _ = tabBad(); ()"),
+            ("fib", "let _ = spawnBad(); ()"),
+        ]:
+            (p5_proj / "src" / "main.sdr").write_text(
+                "use m.{Pos, value, mkF, withPosL1, withPosL3, tabBad, spawnBad}\n"
+                "use std.eff.{Ask}\n"
+                f"def main(): Void = {{ {call_body} }}\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            p5_bin = tmp / (f"r1_p5_{tag}.exe" if sys.platform == "win32" else f"r1_p5_{tag}")
+            r_b5 = run([sidra, "build", "--contracts=check", "--runtime", runtime, "-o", str(p5_bin)], cwd=p5_proj)
+            assert r_b5.returncode == 0, (tag, r_b5.stderr)
+            r_r5 = run([str(p5_bin)])
+            assert r_r5.returncode != 0 and "type invariant violated" in r_r5.stderr and "m.sdr" in r_r5.stderr, (tag, r_r5.returncode, r_r5.stderr)
+
+        # M-internal lambda must NOT assume M's own type invariant (no circular self-proof)
+        lam_f = tmp / "r1_lam_self.sdr"
+        lam_f.write_text(
+            "pub opaque data Pos { v: Int }\n"
+            "    invariant p -> p.v > 0\n"
+            "pub def lamAssumes(): Int = { let f = (p: Pos) -> { assert(p.v > 0); p.v }; 0 }\n"
+            "pub def lamReturns(): () -> Pos = () -> Pos { v: -1 }\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_lam = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(lam_f)])
+        assert r_lam.returncode == 1, r_lam.stdout
+        j_lam = json.loads(r_lam.stdout)
+        refuted_lam = {s["fn"] for s in j_lam["fn_summaries"] if s["verdict"] == "refuted"}
+        assert any(fn.startswith("lamAssumes.") for fn in refuted_lam), refuted_lam
+        assert any(fn.startswith("lamReturns.") for fn in refuted_lam), refuted_lam
+
+        # 8c (P1-3): Invariant calling boundary function taking own type rejected cleanly (no SIGSEGV);
+        # private helper with `ensures r -> r` refuted without circular self-proof; private recursive helper safe.
+        for cname, csrc in [
+            ("direct", "pub opaque data Pos { v: Int }\n    invariant p -> check(p)\npub def check(p: Pos): Bool = p.v > 0\ndef main(): Void = ()\n"),
+            ("ensures", "pub opaque data Pos { v: Int }\n    invariant p -> check(p)\npub def check(p: Pos): Bool\n    ensures r -> r\n= p.v > 0\ndef main(): Void = ()\n"),
+            ("transitive", "pub opaque data Pos { v: Int }\n    invariant p -> privH(p)\ndef privH(p: Pos): Bool = pubC(p)\npub def pubC(p: Pos): Bool = p.v > 0\ndef main(): Void = ()\n"),
+        ]:
+            cf = tmp / f"r1_circ_{cname}.sdr"
+            cf.write_text(csrc, encoding="utf-8", newline="\n")
+            rc_chk = run([sidra, "check", "--no-project", "--no-cache", str(cf)])
+            assert rc_chk.returncode == 1 and "cannot call boundary function" in rc_chk.stderr, (cname, rc_chk.returncode, rc_chk.stderr)
+            rc_ver = run([sidra, "verify", "--no-project", "--no-cache", "--solver", z3_bin, str(cf)])
+            assert rc_ver.returncode == 1, (cname, rc_ver.returncode, rc_ver.stderr)
+
+        circ_priv = tmp / "r1_circ_priv.sdr"
+        circ_priv.write_text(
+            "pub opaque data Pos { v: Int }\n"
+            "    invariant p -> check(p)\n"
+            "def check(p: Pos): Bool\n"
+            "    ensures r -> r\n"
+            "= p.v > 0\n"
+            "pub def mkBad(): Pos = Pos { v: -3 }\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        assert run([sidra, "check", "--no-project", "--no-cache", str(circ_priv)]).returncode == 0
+        r_cp = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(circ_priv)])
+        assert r_cp.returncode == 1, r_cp.stdout
+        v_cp = {s["fn"]: s["verdict"] for s in json.loads(r_cp.stdout)["fn_summaries"]}
+        assert v_cp["check"] == "refuted" and v_cp["mkBad"] == "refuted", v_cp
+
+        rec_inv = tmp / "r1_rec_inv.sdr"
+        rec_inv.write_text(
+            "pub opaque data Pos { v: Int }\n"
+            "    invariant p -> recCheck(p)\n"
+            "def recCheck(p: Pos): Bool = if (p.v <= 0) false else recCheck(p)\n"
+            "pub def mkBad(): Pos = Pos { v: -1 }\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_ri = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(rec_inv)])
+        assert r_ri.returncode == 1, r_ri.stdout
+        v_ri = {s["fn"]: s["verdict"] for s in json.loads(r_ri.stdout)["fn_summaries"]}
+        assert v_ri["mkBad"] == "refuted", v_ri
+
+        # 8c-2 (P1-5): Multi-type mutual boundary call cycles (2-type T<->U `mut4` & 3-type T->U->V->T)
+        # rejected cleanly by frontend, and private 2-type mutual `ensures r -> r` refuted without circular self-proof.
+        for cname, csrc in [
+            (
+                "mut2_pub",
+                "pub opaque data T { v: Int }\n"
+                "    invariant t -> uOk(U { w: t.v })\n"
+                "pub opaque data U { w: Int }\n"
+                "    invariant u -> tOk(T { v: u.w })\n"
+                "pub def uOk(u: U): Bool\n"
+                "    ensures r -> r\n"
+                "= u.w > 0\n"
+                "pub def tOk(t: T): Bool\n"
+                "    ensures r -> r\n"
+                "= t.v > 0\n"
+                "pub def mkBad(): T = T { v: -5 }\n"
+                "def main(): Void = ()\n",
+            ),
+            (
+                "mut3_pub",
+                "pub opaque data T { v: Int }\n"
+                "    invariant t -> uOk(U { w: t.v })\n"
+                "pub opaque data U { w: Int }\n"
+                "    invariant u -> vOk(V { z: u.w })\n"
+                "pub opaque data V { z: Int }\n"
+                "    invariant v -> tOk(T { v: v.z })\n"
+                "pub def uOk(u: U): Bool\n"
+                "    ensures r -> r\n"
+                "= u.w > 0\n"
+                "pub def vOk(v: V): Bool\n"
+                "    ensures r -> r\n"
+                "= v.z > 0\n"
+                "pub def tOk(t: T): Bool\n"
+                "    ensures r -> r\n"
+                "= t.v > 0\n"
+                "pub def mkBad(): T = T { v: -5 }\n"
+                "def main(): Void = ()\n",
+            ),
+        ]:
+            mf = tmp / f"r2_p15_{cname}.sdr"
+            mf.write_text(csrc, encoding="utf-8", newline="\n")
+            rm_chk = run([sidra, "check", "--no-project", "--no-cache", str(mf)])
+            assert rm_chk.returncode == 1 and "cannot call boundary function" in rm_chk.stderr, (cname, rm_chk.returncode, rm_chk.stderr)
+            rm_ver = run([sidra, "verify", "--no-project", "--no-cache", "--all", "--solver", z3_bin, str(mf)])
+            assert rm_ver.returncode == 1, (cname, rm_ver.returncode, rm_ver.stderr)
+
+        mut2_priv = tmp / "r2_p15_mut2_priv.sdr"
+        mut2_priv.write_text(
+            "pub opaque data T { v: Int }\n"
+            "    invariant t -> uOk(U { w: t.v })\n"
+            "pub opaque data U { w: Int }\n"
+            "    invariant u -> tOk(T { v: u.w })\n"
+            "def uOk(u: U): Bool\n"
+            "    ensures r -> r\n"
+            "= u.w > 0\n"
+            "def tOk(t: T): Bool\n"
+            "    ensures r -> r\n"
+            "= t.v > 0\n"
+            "pub def mkBad(): T = T { v: -5 }\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        assert run([sidra, "check", "--no-project", "--no-cache", str(mut2_priv)]).returncode == 0
+        r_m2p = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--all", "--solver", z3_bin, str(mut2_priv)])
+        assert r_m2p.returncode == 1, r_m2p.stdout
+        v_m2p = {s["fn"]: s["verdict"] for s in json.loads(r_m2p.stdout)["fn_summaries"]}
+        assert v_m2p["uOk"] == "refuted" and v_m2p["tOk"] == "refuted" and v_m2p["mkBad"] == "refuted", v_m2p
+
+        # 8d (P1-4): Default selective `sidra verify` (NO `--all`) automatically includes defining-module
+        # producers/mutators/global-readers/effect-emitters of in-scope or relied-upon opaque invariants.
+        p4_proj = tmp / "r1_p4_selective"
+        (p4_proj / "src").mkdir(parents=True)
+        (p4_proj / "sidra.toml").write_text('[package]\nname = "r1_p4"\nversion = "0.1.0"\n', encoding="utf-8", newline="\n")
+        (p4_proj / "src" / "m.sdr").write_text(
+            "use std.eff.{Emit}\n"
+            "pub opaque data Pos { v: Int }\n"
+            "    invariant p -> p.v > 0\n"
+            "def badGlobal: Pos = Pos { v: -1 }\n"
+            "pub def getGlobal(): Pos = badGlobal\n"
+            "pub def mkBad(): Pos = Pos { v: -3 }\n"
+            "pub def emitBad(): Void / Emit Pos = Emit.emit(Pos { v: -7 })\n"
+            "pub verified def value(p: Pos): Int\n"
+            "    ensures r -> r > 0\n"
+            "= p.v\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (p4_proj / "src" / "main.sdr").write_text(
+            "use m.{Pos, value, mkBad, getGlobal, emitBad}\n"
+            "verified def useIt(): Bool\n"
+            "    ensures r -> r\n"
+            "= value(mkBad()) > 0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        # Default project `sidra verify` (no `--all`) must catch mkBad, emitBad (refuted) and getGlobal (unknown)
+        r_p4_proj = run([sidra, "verify", "--json", "--no-cache", "--solver", z3_bin], cwd=p4_proj)
+        assert r_p4_proj.returncode == 1, r_p4_proj.stdout
+        v_p4 = {s["fn"]: s["verdict"] for s in json.loads(r_p4_proj.stdout)["fn_summaries"]}
+        assert v_p4.get("m.mkBad") == "refuted" and v_p4.get("m.emitBad") == "refuted" and v_p4.get("m.getGlobal") == "unknown", v_p4
+        # Default single-file `sidra verify src/m.sdr` (no `--all`) must ALSO catch mkBad/emitBad/getGlobal
+        r_p4_mod = run([sidra, "verify", "--json", "--no-cache", "--solver", z3_bin, "src/m.sdr"], cwd=p4_proj)
+        assert r_p4_mod.returncode == 1, r_p4_mod.stdout
+        v_p4m = {s["fn"]: s["verdict"] for s in json.loads(r_p4_mod.stdout)["fn_summaries"]}
+        assert v_p4m.get("mkBad") == "refuted" and v_p4m.get("emitBad") == "refuted" and v_p4m.get("getGlobal") == "unknown", v_p4m
+
+        # 8e (P2-1): O(1)-per-node recursive invariant checks under `--contracts=check` (20k nodes runs fast/linear)
+        deep_f = tmp / "r1_deep_rec.sdr"
+        deep_f.write_text(
+            "pub opaque data PosList { head: Int, tail: Option PosList }\n"
+            "    invariant n -> n.head > 0\n"
+            "pub def cons(h: Int, t: Option PosList): Option PosList =\n"
+            "    if (h > 0) Some(PosList { head: h, tail: t }) else None\n"
+            "def main(): Void = {\n"
+            "    let acc: Cell (Option PosList) = cell None;\n"
+            "    let i = cell 1;\n"
+            "    while (@i <= 20000) { acc <- cons(@i, @acc); i <- @i + 1 };\n"
+            "    printLn(\"built\")\n"
+            "}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        deep_bin = tmp / ("r1_deep_rec.exe" if sys.platform == "win32" else "r1_deep_rec")
+        assert run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(deep_bin), str(deep_f)]).returncode == 0
+        t0 = time.monotonic()
+        r_deep = run([str(deep_bin)])
+        dt = time.monotonic() - t0
+        assert r_deep.returncode == 0 and r_deep.stdout.strip() == "built", (r_deep.returncode, r_deep.stdout, r_deep.stderr)
+        assert dt < 5.0, f"recursive --contracts=check appears super-linear: 20k nodes took {dt:.2f}s"
+        # Erase mode emits zero `type invariant` checks
+        deep_era_ll = tmp / "r1_deep_era.ll"
+        assert run([sidra, "--contracts=erase", "-e", "-o", str(deep_era_ll), str(deep_f)]).returncode == 0
+        assert "type invariant" not in deep_era_ll.read_text(encoding="utf-8")
+
+    print("PASS [verify_v2_phase2_type_invariants]: pub opaque data invariants + soundness + runtime + JSON v2 verified")
 
 
 if __name__ == "__main__":

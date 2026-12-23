@@ -9,7 +9,7 @@ use std.option.{Option, Some, None}
 use std.list.{listRev, listLen, listMap, listFilter}
 use std.bytes.{bytesNew, bytesPushByte, bytesToString}
 use std.str.{intToStr, strStartsWith, strIndexOfByte, strJoin}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapLen}
 use sys.env.hostOs
 use host_ffi.hostRealpath
 use builtins.{isFreestandingMode, isPureRuntimeMathIntrinsic, isSideEffectFreeBuiltinIntrinsic, isLocalOnlyIntrinsic, isContractMarkerIntrinsic}
@@ -35,12 +35,15 @@ use ast.{
     PatTuple,
     PatCtor,
     PatStruct,
+    VarDecl,
     patBoundNames,
     assocLookup,
     listContainsStr,
     Plate, eachChild, anyChild
 }
-use infer.{AdtInfo, VariantInfo, applyExplicitSubst, buildPairMap}
+use infer.{AdtInfo, VariantInfo, TypeInvMeta, isTypeInvFnName, applyExplicitSubst, buildPairMap}
+use infer.unify.modulePrefixOf
+use core.ir.mkInst
 use core.{
     TaggedTerm,
     CoreArm,
@@ -298,7 +301,7 @@ def adtVariantCountForType(ctx: VerifyCtx, ty: Type): Option Int =
         (Some(nm), _) -> mapGet(ctx.vcAdtVariantCount, nm),
         _ -> None,
     }
-def instantiateCtorFieldTypes(ctx: VerifyCtx, cname: String, scrutTy: Type): List Type =
+pub def instantiateCtorFieldTypes(ctx: VerifyCtx, cname: String, scrutTy: Type): List Type =
     match mapGet(ctx.vcCtorFieldTypes, cname) {
         None -> Nil,
         Some(rawFtys) -> match (mapGet(ctx.vcCtorAdt, cname), adtHeadAndArgs(scrutTy)) {
@@ -385,7 +388,83 @@ pub def addTypeRangeInvariants(
     };
     (decls1, path1)
 }
-def getSymTagExpr(st: SymState, sym: String): String =
+pub def verifyFnModOwner(ctx: VerifyCtx, fnName: String): String =
+    match mapGet(ctx.vcFnModOwner, fnName) {
+        Some(m) -> m,
+        None -> {
+            let orig = match mapGet(ctx.vcOrigFnNames, fnName) { Some(o) -> o, None -> fnName };
+            match mapGet(ctx.vcFnModOwner, orig) { Some(m2) -> m2, None -> modulePrefixOf(orig) }
+        },
+    }
+pub def verifyIsPubBoundaryFn(ctx: VerifyCtx, fnName: String): Bool =
+    if (mapContains(ctx.vcLiftedFns, fnName)) false
+    else {
+        let orig = match mapGet(ctx.vcOrigFnNames, fnName) { Some(o) -> o, None -> fnName };
+        mapContains(ctx.vcPubFns, orig)
+    }
+pub def canAssumeOpaqueInvInCurFn(ctx: VerifyCtx, adtNm: String): Bool =
+    if (modulePrefixOf(adtNm) != ctx.vcCurFnMod) true
+    else ctx.vcCurFnIsPub
+pub def lookupVerifyTypeInvSpec(ctx: VerifyCtx, targs: List Type, tim: TypeInvMeta): Option FnSpec = {
+    let cand = match targs {
+        Nil -> tim.timFn,
+        _ -> mkInst(tim.timFn, targs).instMangled,
+    };
+    mapGet(ctx.vcSpecs, cand)
+}
+pub def symHasTrustedOpaque(st: SymState, sym: String, adtNm: String): Bool =
+    any(st.stTrustedOpaque, ((s, a)) -> s == sym && a == adtNm)
+pub def addTrustedOpaqueOnce(trusted: List (String, String), sym: String, adtNm: String): List (String, String) =
+    if (any(trusted, ((s, a)) -> s == sym && a == adtNm)) trusted
+    else Cons((sym, adtNm), trusted)
+pub def collectReachableOpaqueAdtsInType(
+    ctx: VerifyCtx,
+    ty: Type,
+    onlyOwnedByMod: Option String,
+    visited: List String,
+    acc: List String
+): List String =
+    if (mapLen(ctx.vcAdtInvs) == 0) acc
+    else if (isCellType(ty) || isArrayType(ty)) acc
+    else match ty {
+        TyVoid -> acc,
+        TyArr(_, _, _, _) -> acc,
+        TyTuple(ts) -> foldl(ts, acc, (a, t) -> collectReachableOpaqueAdtsInType(ctx, t, onlyOwnedByMod, visited, a)),
+        _ -> {
+            let (hOpt, targs) = adtHeadAndArgs(ty);
+            let acc1 = foldl(targs, acc, (a, ta) -> collectReachableOpaqueAdtsInType(ctx, ta, onlyOwnedByMod, visited, a));
+            match hOpt {
+                Some(adtNm) -> {
+                    let matchesMod = match onlyOwnedByMod {
+                        None -> true,
+                        Some(m) -> modulePrefixOf(adtNm) == m,
+                    };
+                    let acc2 =
+                        if (matchesMod && mapContains(ctx.vcAdtInvs, adtNm)) addUnique(acc1, adtNm)
+                        else acc1;
+                    if (listContainsStr(visited, adtNm)) acc2
+                    else match mapGet(ctx.vcAdtReg, adtNm) {
+                        Some(info) -> {
+                            let nextVis = Cons(adtNm, visited);
+                            foldl(info.variants, acc2, (a, vi: VariantInfo) ->
+                                foldl(instantiateCtorFieldTypes(ctx, vi.vname, ty), a, (a2, ft) ->
+                                    collectReachableOpaqueAdtsInType(ctx, ft, onlyOwnedByMod, nextVis, a2)
+                                )
+                            )
+                        },
+                        None -> acc2,
+                    }
+                },
+                None -> acc1,
+            }
+        },
+    }
+pub def typeContainsAnyOpaqueInv(ctx: VerifyCtx, ty: Type, onlyOwnedByMod: Option String): Bool =
+    match collectReachableOpaqueAdtsInType(ctx, ty, onlyOwnedByMod, Nil, Nil) {
+        Cons(_, _) -> true,
+        Nil -> false,
+    }
+pub def getSymTagExpr(st: SymState, sym: String): String =
     match assocLookup(st.stDataTags, sym) {
         Some(te) -> te,
         None -> sym,
@@ -403,7 +482,7 @@ def compositeVariantsOfType(ctx: VerifyCtx, ty: Type): List (Int, List Type) =
             _ -> Nil,
         },
     }
-def projectCompositeField(
+pub def projectCompositeField(
     ctx: VerifyCtx,
     st: SymState,
     sym: String,
@@ -1150,6 +1229,7 @@ pub def isSpanInVerifyScopes(pm: VerifyPathMatcher, sp: Span, entryFile: String,
     }
 pub def isUserFnToVerify(pm: VerifyPathMatcher, fd: FunDef, entryFile: String, scopeDirs: List String): Bool =
     if ((strStartsWith(fd.fnName, "__") && !strStartsWith(fd.fnName, "__inst_"))
+        || isTypeInvFnName(fd.fnName)
         || strStartsWith(fd.fnName, "$derive")
         || strStartsWith(fd.fnName, "std.")
         || strStartsWith(fd.fnName, "sys.")) false
@@ -1212,4 +1292,218 @@ pub def shouldSelectFnForVerify(
             if (verifyAll) true
             else if (hasMarkedInScope) isVer
             else true,
+    }
+
+def progFnModOwner(prog: CoreProgram, fnName: String): String =
+    match mapGet(prog.coreFnModOwner, fnName) {
+        Some(m) -> m,
+        None -> {
+            let orig = match mapGet(prog.coreOrigFnNames, fnName) { Some(o) -> o, None -> fnName };
+            match mapGet(prog.coreFnModOwner, orig) { Some(m2) -> m2, None -> modulePrefixOf(orig) }
+        },
+    }
+
+def progIsPubBoundaryFn(prog: CoreProgram, fnName: String): Bool =
+    if (mapContains(prog.coreLiftedFns, fnName)) false
+    else {
+        let orig = match mapGet(prog.coreOrigFnNames, fnName) { Some(o) -> o, None -> fnName };
+        mapContains(prog.corePubFns, orig)
+    }
+
+def progTypeContainsOpaqueInv(prog: CoreProgram, ty: Type, onlyOwnedByMod: Option String, visited: List String): Bool =
+    if (mapLen(prog.coreAdtInvs) == 0) false
+    else if (isCellType(ty) || isArrayType(ty)) false
+    else match ty {
+        TyVoid -> false,
+        TyArr(_, _, _, _) -> false,
+        TyTuple(ts) -> any(ts, t -> progTypeContainsOpaqueInv(prog, t, onlyOwnedByMod, visited)),
+        _ -> {
+            let (hOpt, targs) = adtHeadAndArgs(ty);
+            if (any(targs, ta -> progTypeContainsOpaqueInv(prog, ta, onlyOwnedByMod, visited))) true
+            else match hOpt {
+                Some(adtNm) -> {
+                    let matchesMod = match onlyOwnedByMod {
+                        None -> true,
+                        Some(m) -> modulePrefixOf(adtNm) == m,
+                    };
+                    if (matchesMod && mapContains(prog.coreAdtInvs, adtNm)) true
+                    else if (listContainsStr(visited, adtNm)) false
+                    else match mapGet(prog.coreAdtReg, adtNm) {
+                        Some(ai) -> {
+                            let sub = buildPairMap(ai.typeParams, targs);
+                            let nextVis = Cons(adtNm, visited);
+                            any(ai.variants, (vi: VariantInfo) ->
+                                any(vi.fieldTypes, ft ->
+                                    progTypeContainsOpaqueInv(prog, applyExplicitSubst(ft, sub), onlyOwnedByMod, nextVis)
+                                )
+                            )
+                        },
+                        None -> false,
+                    }
+                },
+                None -> false,
+            }
+        },
+    }
+
+def collectOpaqueModsInTypeDeep(prog: CoreProgram, ty: Type, visited: List String, acc: List String): List String =
+    if (mapLen(prog.coreAdtInvs) == 0) acc
+    else match ty {
+        TyVoid -> acc,
+        TyArr(_, _, ps, r) -> {
+            let acc1 = foldl(ps, acc, (a, p) -> collectOpaqueModsInTypeDeep(prog, p, visited, a));
+            collectOpaqueModsInTypeDeep(prog, r, visited, acc1)
+        },
+        TyTuple(ts) -> foldl(ts, acc, (a, t) -> collectOpaqueModsInTypeDeep(prog, t, visited, a)),
+        _ ->
+            if (isCellType(ty) || isArrayType(ty)) {
+                collectOpaqueModsInTypeDeep(prog, elemTypeOf(ty), visited, acc)
+            } else {
+                let (hOpt, targs) = adtHeadAndArgs(ty);
+                let acc1 = foldl(targs, acc, (a, ta) -> collectOpaqueModsInTypeDeep(prog, ta, visited, a));
+                match hOpt {
+                    Some(adtNm) -> {
+                        let acc2 =
+                            if (mapContains(prog.coreAdtInvs, adtNm)) addUnique(acc1, modulePrefixOf(adtNm))
+                            else acc1;
+                        if (listContainsStr(visited, adtNm)) acc2
+                        else match mapGet(prog.coreAdtReg, adtNm) {
+                            Some(ai) -> {
+                                let sub = buildPairMap(ai.typeParams, targs);
+                                let nextVis = Cons(adtNm, visited);
+                                foldl(ai.variants, acc2, (a, vi: VariantInfo) ->
+                                    foldl(vi.fieldTypes, a, (a2, ft) ->
+                                        collectOpaqueModsInTypeDeep(prog, applyExplicitSubst(ft, sub), nextVis, a2)
+                                    )
+                                )
+                            },
+                            None -> acc2,
+                        }
+                    },
+                    None -> acc1,
+                }
+            },
+    }
+
+def collectTermReliedOpaqueMods(prog: CoreProgram, t: TaggedTerm, acc: Cell (List String)): Void = {
+    acc <- collectOpaqueModsInTypeDeep(prog, schemeBody(t.tscm), Nil, @acc);
+    eachChild(t, c -> collectTermReliedOpaqueMods(prog, c, acc))
+}
+
+def collectFnReliedOpaqueMods(prog: CoreProgram, fd: FunDef): List String = {
+    let acc: Cell (List String) = cell Nil;
+    acc <- collectOpaqueModsInTypeDeep(prog, schemeBody(fd.fnScm), Nil, @acc);
+    forEach(fd.fnParams, (pvd: VarDecl) -> acc <- collectOpaqueModsInTypeDeep(prog, schemeBody(pvd.vscm), Nil, @acc));
+    forEach(fd.fnFvs, (fvd: VarDecl) -> acc <- collectOpaqueModsInTypeDeep(prog, schemeBody(fvd.vscm), Nil, @acc));
+    collectTermReliedOpaqueMods(prog, fd.fnBody, acc);
+    @acc
+}
+
+def termTouchesOwnedOpaqueBoundary(prog: CoreProgram, ownerMod: String, t: TaggedTerm): Bool = match t.tnode {
+    TmApplyCls(callee, args) ->
+        any(args, (a: TaggedTerm) -> progTypeContainsOpaqueInv(prog, schemeBody(a.tscm), Some(ownerMod), Nil))
+        || termTouchesOwnedOpaqueBoundary(prog, ownerMod, callee)
+        || any(args, a -> termTouchesOwnedOpaqueBoundary(prog, ownerMod, a)),
+    TmApplyDir(vd, args) -> {
+        let nm = vd.vname;
+        let isMutStore =
+            (nm == "cellNew" || nm == "$gs$cellNew" || nm == "cellSet" || nm == "$gs$cellSet"
+             || nm == "arrayNew" || nm == "arrayNewZeroed" || nm == "arraySet")
+            && !mapContains(prog.coreExterns, nm) && !mapContains(prog.coreFns, nm);
+        let touchesMutStore =
+            if (isMutStore) {
+                let resTy = schemeBody(t.tscm);
+                (if (isCellType(resTy) || isArrayType(resTy)) progTypeContainsOpaqueInv(prog, elemTypeOf(resTy), Some(ownerMod), Nil) else false)
+                || any(args, (a: TaggedTerm) -> progTypeContainsOpaqueInv(prog, schemeBody(a.tscm), Some(ownerMod), Nil))
+            } else false;
+        let isBoundaryCall =
+            !strStartsWith(nm, "__sdr_") && !strStartsWith(nm, "$gs$")
+            && (mapContains(prog.coreExterns, nm)
+                || (mapContains(prog.coreFns, nm) && (progFnModOwner(prog, nm) != ownerMod || progIsPubBoundaryFn(prog, nm))));
+        let touchesBoundaryArg =
+            isBoundaryCall && any(args, (a: TaggedTerm) -> progTypeContainsOpaqueInv(prog, schemeBody(a.tscm), Some(ownerMod), Nil));
+        touchesMutStore || touchesBoundaryArg || any(args, a -> termTouchesOwnedOpaqueBoundary(prog, ownerMod, a))
+    },
+    _ -> anyChild(t, c -> termTouchesOwnedOpaqueBoundary(prog, ownerMod, c)),
+}
+
+def fnTouchesOwnedOpaqueBoundary(prog: CoreProgram, fd: FunDef, ownerMod: String): Bool = {
+    let retTy = match schemeBody(fd.fnScm) {
+        TyArr(_, _, _, rt) -> rt,
+        other -> other,
+    };
+    progTypeContainsOpaqueInv(prog, retTy, Some(ownerMod), Nil)
+    || termTouchesOwnedOpaqueBoundary(prog, ownerMod, fd.fnBody)
+}
+
+def isEligibleOpaqueProducerFn(fd: FunDef): Bool =
+    if ((strStartsWith(fd.fnName, "__") && !strStartsWith(fd.fnName, "__inst_"))
+        || isTypeInvFnName(fd.fnName)
+        || strStartsWith(fd.fnName, "$derive")
+        || strStartsWith(fd.fnName, "std.")
+        || strStartsWith(fd.fnName, "sys.")) false
+    else match diagGetFile(fd.fnSpan.fileId) {
+        Some(sf) -> !sf.sfIsBuiltinStdlib,
+        None -> false,
+    }
+
+/// Expand the selected verification function set (when `fnFilters == Nil`) to automatically
+/// include every defining-module function (including lifted closures & effect arms) that may
+/// construct, mutate, or pass out an opaque type with a declared `invariant`, whenever that
+/// opaque type is declared in scope or relied upon by any selected function (P1-4).
+pub def expandSelectedFnsForOpaqueInvariants(
+    pm: VerifyPathMatcher,
+    prog: CoreProgram,
+    entryFile: String,
+    scopeDirs: List String,
+    fnFilters: List String,
+    initialSelected: List String
+): List String =
+    if (mapLen(prog.coreAdtInvs) == 0 || match fnFilters { Cons(_, _) -> true, Nil -> false }) initialSelected
+    else {
+        let selectedMap: Map String Bool = mapNew();
+        forEach(initialSelected, nm -> mapInsert(selectedMap, nm, true));
+        let reqMods: Map String Bool = mapNew();
+        // 1. Any invariant-bearing opaque type declared in the current verify scope
+        forEach(prog.coreAdtNames, adtNm ->
+            forEach(mapGet(prog.coreAdtInvs, adtNm), (metas: List TypeInvMeta) ->
+                if (any(metas, (tim: TypeInvMeta) -> isSpanInVerifyScopes(pm, tim.timSpan, entryFile, scopeDirs))) {
+                    mapInsert(reqMods, modulePrefixOf(adtNm), true)
+                }
+            )
+        );
+        // 2. Any invariant-bearing opaque type relied upon by initially selected functions
+        forEach(initialSelected, nm ->
+            forEach(mapGet(prog.coreFns, nm), (fd: FunDef) ->
+                forEach(collectFnReliedOpaqueMods(prog, fd), om -> mapInsert(reqMods, om, true))
+            )
+        );
+        // 3. Fixed-point: pull in all defining-module producers/mutators/boundary-passers for `reqMods`
+        let changed = cell true;
+        while (@changed) {
+            changed <- false;
+            forEach(prog.coreFnNames, nm ->
+                if (!mapContains(selectedMap, nm)) {
+                    forEach(mapGet(prog.coreFns, nm), (fd: FunDef) -> {
+                        if (isEligibleOpaqueProducerFn(fd)) {
+                            let fMod = progFnModOwner(prog, nm);
+                            if (mapContains(reqMods, fMod) && fnTouchesOwnedOpaqueBoundary(prog, fd, fMod)) {
+                                mapInsert(selectedMap, nm, true);
+                                changed <- true;
+                                forEach(collectFnReliedOpaqueMods(prog, fd), om ->
+                                    if (!mapContains(reqMods, om)) {
+                                        mapInsert(reqMods, om, true)
+                                    }
+                                )
+                            }
+                        }
+                    })
+                }
+            )
+        };
+        let outRev: Cell (List String) = cell Nil;
+        forEach(prog.coreFnNames, nm ->
+            if (mapContains(selectedMap, nm)) outRev <- Cons(nm, @outRev)
+        );
+        listRev(@outRev)
     }

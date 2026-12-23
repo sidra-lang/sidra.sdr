@@ -24,7 +24,8 @@ use ast.{
     assocLookup,
     listContainsStr
 }
-use infer.{AdtInfo, VariantInfo}
+use infer.{AdtInfo, VariantInfo, TypeInvMeta}
+use infer.unify.modulePrefixOf
 use core.{TaggedTerm, ExternDef, adtHeadAndArgs}
 use diag.{hexDigitUpperByte, hexNibbleVal}
 use smt.{
@@ -126,6 +127,8 @@ pub data SymState {
     stPath: List String,
     // (displayName, smtSymbol) for counterexample decoding
     stUserVars: List (String, String),
+    // (smtSymbol, adtName) pairs known to satisfy deep type invariants
+    stTrustedOpaque: List (String, String),
 }
 data PendingOb {
     poFn: String,
@@ -155,6 +158,11 @@ pub data VerifyCtx {
     vcAdtVariantCount: Map String Int,
     vcAdtTypeParams: Map String (List String),
     vcAdtReg: Map String AdtInfo,
+    vcAdtInvs: Map String (List TypeInvMeta),
+    vcPubFns: Map String Bool,
+    vcFnModOwner: Map String String,
+    vcOrigFnNames: Map String String,
+    vcLiftedFns: Map String Bool,
     vcCallGraph: Map String (List String),
     vcFacts: CallFacts,
     vcAliasRiskCallees: Map String Bool,
@@ -169,8 +177,11 @@ pub data VerifyCtx {
     // Bindings are local to the innermost quantifier, newest first.
     vcQuantLets: Option (Cell (List (String, String))),
     vcCurFn: String,
+    vcCurFnMod: String,
+    vcCurFnIsPub: Bool,
     vcCurDecExpr: Option TaggedTerm,
     vcCurDecVal: Option String,
+    vcActiveInvAdts: List String,
     vcSolver: SolverSession,
     vcTimeoutMs: Int,
     vcCheckImplicit: Bool,
@@ -204,32 +215,51 @@ def ctxUpdateScope(
     oldState: Option SymState,
     quantLets: Option (Cell (List (String, String))),
     curFn: String,
+    curFnMod: String,
+    curFnIsPub: Bool,
     curDecExpr: Option TaggedTerm,
-    curDecVal: Option String
+    curDecVal: Option String,
+    activeInvAdts: List String
 ): VerifyCtx = VerifyCtx {
     vcSpecs: ctx.vcSpecs, vcExterns: ctx.vcExterns,
     vcCtorTags: ctx.vcCtorTags, vcCtorAdt: ctx.vcCtorAdt,
     vcCtorFieldTypes: ctx.vcCtorFieldTypes, vcAdtVariantCount: ctx.vcAdtVariantCount,
     vcAdtTypeParams: ctx.vcAdtTypeParams, vcAdtReg: ctx.vcAdtReg,
+    vcAdtInvs: ctx.vcAdtInvs, vcPubFns: ctx.vcPubFns, vcFnModOwner: ctx.vcFnModOwner,
+    vcOrigFnNames: ctx.vcOrigFnNames, vcLiftedFns: ctx.vcLiftedFns,
     vcCallGraph: ctx.vcCallGraph, vcFacts: ctx.vcFacts, vcAliasRiskCallees: ctx.vcAliasRiskCallees,
     vcProvedFns: ctx.vcProvedFns, vcBlockedByCycle: ctx.vcBlockedByCycle, vcUnfoldStack: unfoldStack,
     vcUnfoldFuel: ctx.vcUnfoldFuel, vcUnfoldMemo: memo,
     vcAssumeDepth: ctx.vcAssumeDepth, vcExprBytes: ctx.vcExprBytes,
     vcOldState: oldState, vcQuantLets: quantLets,
-    vcCurFn: curFn, vcCurDecExpr: curDecExpr, vcCurDecVal: curDecVal,
+    vcCurFn: curFn, vcCurFnMod: curFnMod, vcCurFnIsPub: curFnIsPub,
+    vcCurDecExpr: curDecExpr, vcCurDecVal: curDecVal,
+    vcActiveInvAdts: activeInvAdts,
     vcSolver: ctx.vcSolver, vcTimeoutMs: ctx.vcTimeoutMs, vcCheckImplicit: ctx.vcCheckImplicit,
     vcNextSym: ctx.vcNextSym, vcPendingObsRev: ctx.vcPendingObsRev,
     vcResultsRev: ctx.vcResultsRev, vcSolverErr: ctx.vcSolverErr,
 }
 pub def ctxWithOldState(ctx: VerifyCtx, oldOpt: Option SymState): VerifyCtx =
-    ctxUpdateScope(ctx, ctx.vcUnfoldStack, ctx.vcUnfoldMemo, oldOpt, ctx.vcQuantLets, ctx.vcCurFn, ctx.vcCurDecExpr, ctx.vcCurDecVal)
+    ctxUpdateScope(ctx, ctx.vcUnfoldStack, ctx.vcUnfoldMemo, oldOpt, ctx.vcQuantLets, ctx.vcCurFn, ctx.vcCurFnMod, ctx.vcCurFnIsPub, ctx.vcCurDecExpr, ctx.vcCurDecVal, ctx.vcActiveInvAdts)
 pub def ctxPushUnfold(ctx: VerifyCtx, fnNm: String): VerifyCtx =
-    ctxUpdateScope(ctx, Cons(fnNm, ctx.vcUnfoldStack), mapNew(), None, ctx.vcQuantLets, ctx.vcCurFn, ctx.vcCurDecExpr, ctx.vcCurDecVal)
+    ctxUpdateScope(ctx, Cons(fnNm, ctx.vcUnfoldStack), mapNew(), None, ctx.vcQuantLets, ctx.vcCurFn, ctx.vcCurFnMod, ctx.vcCurFnIsPub, ctx.vcCurDecExpr, ctx.vcCurDecVal, ctx.vcActiveInvAdts)
+pub def ctxPushActiveInv(ctx: VerifyCtx, adtNm: String): VerifyCtx =
+    ctxUpdateScope(ctx, ctx.vcUnfoldStack, ctx.vcUnfoldMemo, ctx.vcOldState, ctx.vcQuantLets, ctx.vcCurFn, ctx.vcCurFnMod, ctx.vcCurFnIsPub, ctx.vcCurDecExpr, ctx.vcCurDecVal, Cons(adtNm, ctx.vcActiveInvAdts))
 pub def inQuantifier(ctx: VerifyCtx): Bool = match ctx.vcQuantLets { Some(_) -> true, None -> false }
 pub def ctxEnterQuantifier(ctx: VerifyCtx, bindings: Cell (List (String, String))): VerifyCtx =
-    ctxUpdateScope(ctx, ctx.vcUnfoldStack, mapNew(), ctx.vcOldState, Some(bindings), ctx.vcCurFn, ctx.vcCurDecExpr, ctx.vcCurDecVal)
-pub def ctxForFn(ctx: VerifyCtx, fnName: String, decExpr: Option TaggedTerm, decVal: Option String): VerifyCtx =
-    ctxUpdateScope(ctx, Nil, mapNew(), None, None, fnName, decExpr, decVal)
+    ctxUpdateScope(ctx, ctx.vcUnfoldStack, mapNew(), ctx.vcOldState, Some(bindings), ctx.vcCurFn, ctx.vcCurFnMod, ctx.vcCurFnIsPub, ctx.vcCurDecExpr, ctx.vcCurDecVal, ctx.vcActiveInvAdts)
+pub def ctxForFn(ctx: VerifyCtx, fnName: String, decExpr: Option TaggedTerm, decVal: Option String): VerifyCtx = {
+    let orig = match mapGet(ctx.vcOrigFnNames, fnName) { Some(o) -> o, None -> fnName };
+    let fnMod = match mapGet(ctx.vcFnModOwner, fnName) {
+        Some(m) -> m,
+        None -> match mapGet(ctx.vcFnModOwner, orig) {
+            Some(m2) -> m2,
+            None -> modulePrefixOf(orig),
+        },
+    };
+    let isPub = !mapContains(ctx.vcLiftedFns, fnName) && mapContains(ctx.vcPubFns, orig);
+    ctxUpdateScope(ctx, Nil, mapNew(), None, None, fnName, fnMod, isPub, decExpr, decVal, Nil)
+}
 
 pub def assocSet(xs: List (String, a), key: String, val: a): List (String, a) =
     Cons((key, val), xs)
@@ -415,6 +445,7 @@ pub def stWithHeapFrom(
     stDataTags: meta.stDataTags, stDataCtorTags: meta.stDataCtorTags,
     stDataFields: meta.stDataFields,
     stPath: path, stUserVars: meta.stUserVars,
+    stTrustedOpaque: meta.stTrustedOpaque,
 }
 pub def stWithHeapCellsArrs(
     st: SymState,
@@ -430,6 +461,7 @@ pub def stWithHeapCellsArrs(
     stDataTags: st.stDataTags, stDataCtorTags: st.stDataCtorTags,
     stDataFields: st.stDataFields,
     stPath: path, stUserVars: uvars,
+    stTrustedOpaque: st.stTrustedOpaque,
 }
 pub def stWithData(
     st: SymState,
@@ -444,6 +476,16 @@ pub def stWithData(
     stArrLens: st.stArrLens, stArrMems: st.stArrMems,
     stDataTags: tags, stDataCtorTags: ctorTags, stDataFields: fields,
     stPath: path, stUserVars: st.stUserVars,
+    stTrustedOpaque: st.stTrustedOpaque,
+}
+pub def stWithTrustedOpaque(st: SymState, trusted: List (String, String)): SymState = SymState {
+    stDecls: st.stDecls, stVars: st.stVars,
+    stCells: st.stCells, stLocSorts: st.stLocSorts,
+    stArrLens: st.stArrLens, stArrMems: st.stArrMems,
+    stDataTags: st.stDataTags, stDataCtorTags: st.stDataCtorTags,
+    stDataFields: st.stDataFields,
+    stPath: st.stPath, stUserVars: st.stUserVars,
+    stTrustedOpaque: trusted,
 }
 pub def stWithVars(st: SymState, vars: List (String, SmtSymKind)): SymState =
     stWithHeapFrom(st, st, vars, st.stDecls, st.stPath)
@@ -958,8 +1000,15 @@ pub def recordObResult(
 ): Void = {
     let reason = match status {
         ObProved -> "proved",
-        ObFailed -> if (kind == "aliasing") "mutable_aliasing" else if (kind == "decreases") "missing_decreases" else "counterexample_found",
-        ObUnknown -> if (kind == "polymorphic") "uninstantiated_polymorphic" else "unmodeled_expr",
+        ObFailed ->
+            if (kind == "aliasing") "mutable_aliasing"
+            else if (kind == "decreases") "missing_decreases"
+            else if (kind == "type_invariant") "type_invariant_violated"
+            else "counterexample_found",
+        ObUnknown ->
+            if (kind == "polymorphic") "uninstantiated_polymorphic"
+            else if (kind == "type_invariant") "unmodeled_type_invariant"
+            else "unmodeled_expr",
     };
     recordObResultEx(ctx, fnNm, kind, status, sp, msg, hint, model, Nil, reason, None)
 }
@@ -985,10 +1034,12 @@ def recordAnswer(ctx: VerifyCtx, po: PendingOb, logic: String, answer: Answer, e
                 (Some(ce), None) -> Some(ce),
                 (None, eh) -> eh,
             };
-            let failReason = match po.poExtraHint {
-                Some(eh) if (strStartsWith(eh, "loop modifies ")) -> "missing_loop_invariant",
-                _ -> "counterexample_found",
-            };
+            let failReason =
+                if (po.poKind == "type_invariant") "type_invariant_violated"
+                else match po.poExtraHint {
+                    Some(eh) if (strStartsWith(eh, "loop modifies ")) -> "missing_loop_invariant",
+                    _ -> "counterexample_found",
+                };
             recordObResultEx(ctx, po.poFn, po.poKind, ObFailed, po.poSpan, po.poMsg, hint, model, typedModel, failReason, Some(logic))
         },
     }
