@@ -18,12 +18,12 @@ use ast.{
     Span, anyChild, mapChildren, TyEqPolicy, typesEqualWith
 }
 use core.ir.{
-    ClosureSpec, TaggedTerm, CoreArm,
+    ClosureSpec, JoinSpec, TaggedTerm, CoreArm,
     Term, TmLit, TmVar, TmTuple, TmBlock,
     TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmUn,
     TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch, TmMakeData, TmGetTag,
     FunDef, ExternDef,
-    mapTermChildrenScoped, sumChildCosts, anyJoinContract, eachJoinContract
+    mapTermChildrenScoped, sumChildCosts, anyJoinContract, eachJoinContract, mapJoinContract
 }
 
 // ============================================================================
@@ -313,56 +313,97 @@ def alphaRenamePatternList(
     (listRev(@rev), @curEnv)
 }
 
-pub def coreCloneTerm(ops: CoreCloneOps, tm: TaggedTerm, env: List (String, String)): TaggedTerm = {
+def coreCloneTermWithJoins(
+    ops: CoreCloneOps,
+    tm: TaggedTerm,
+    env: List (String, String),
+    jenv: List (String, String)
+): TaggedTerm = {
     let outSpan = ops.ccSpan ?? tm.tspan;
     match tm.tnode {
         TmVar(v) -> (ops.ccLookupVar)(tm, env, v),
         TmMakeCls(vd, cls, body) -> {
             let nd = match ops.ccRewriteMakeCls {
-                Some(fn) -> fn(vd, cls, body, env, (subTm, subEnv) -> coreCloneTerm(ops, subTm, subEnv)),
+                Some(fn) -> fn(vd, cls, body, env, (subTm, subEnv) -> coreCloneTermWithJoins(ops, subTm, subEnv, jenv)),
                 None -> {
                     let fv = (ops.ccFreshBinder)(vd.vname);
                     let envBody = Cons((vd.vname, fv), env);
                     let cls2 = ClosureSpec { clsEntry: cls.clsEntry, clsFvs: listMap(cls.clsFvs, x -> lookupInlineEnv(envBody, x)) };
-                    TmMakeCls(VarDecl { vname: fv, vscm: vd.vscm }, cls2, coreCloneTerm(ops, body, envBody))
+                    TmMakeCls(VarDecl { vname: fv, vscm: vd.vscm }, cls2, coreCloneTermWithJoins(ops, body, envBody, jenv))
                 },
             };
             TaggedTerm { tspan: outSpan, tscm: tm.tscm, tnode: nd }
         },
         TmApplyDir(vd, args) -> {
             let custom = match ops.ccRewriteApplyDir {
-                Some(fn) -> fn(tm, vd, args, env, (subTm, subEnv) -> coreCloneTerm(ops, subTm, subEnv)),
+                Some(fn) -> fn(tm, vd, args, env, (subTm, subEnv) -> coreCloneTermWithJoins(ops, subTm, subEnv, Nil)),
                 None -> None,
             };
-            custom ?? TaggedTerm { tspan: outSpan, tscm: tm.tscm, tnode: TmApplyDir(vd, listMap(args, a -> coreCloneTerm(ops, a, env))) }
+            custom ?? TaggedTerm { tspan: outSpan, tscm: tm.tscm, tnode: TmApplyDir(vd, listMap(args, a -> coreCloneTermWithJoins(ops, a, env, Nil))) }
         },
         TmLet(vd, e1, e2) -> {
-            let e1c = coreCloneTerm(ops, e1, env);
+            let e1c = coreCloneTermWithJoins(ops, e1, env, Nil);
             let fv = (ops.ccFreshBinder)(vd.vname);
             TaggedTerm {
                 tspan: outSpan,
                 tscm: tm.tscm,
-                tnode: TmLet(VarDecl { vname: fv, vscm: vd.vscm }, e1c, coreCloneTerm(ops, e2, Cons((vd.vname, fv), env))),
+                tnode: TmLet(VarDecl { vname: fv, vscm: vd.vscm }, e1c, coreCloneTermWithJoins(ops, e2, Cons((vd.vname, fv), env), jenv)),
             }
+        },
+        TmJoin(js, entryBody) -> {
+            let newJName = (ops.ccFreshBinder)(js.jsName);
+            let extJenv = Cons((js.jsName, newJName), jenv);
+            let rhsEnvRev: Cell (List (String, String)) = cell env;
+            let newParamsRev: Cell (List VarDecl) = cell Nil;
+            forEach(js.jsParams, (vd: VarDecl) -> {
+                let fv = (ops.ccFreshBinder)(vd.vname);
+                rhsEnvRev <- Cons((vd.vname, fv), @rhsEnvRev);
+                newParamsRev <- Cons(VarDecl { vname: fv, vscm: vd.vscm }, @newParamsRev)
+            });
+            let rhsEnv = @rhsEnvRev;
+            let newParams = listRev(@newParamsRev);
+            let newContract = mapJoinContract(js.jsContract, c -> coreCloneTermWithJoins(ops, c, rhsEnv, Nil));
+            let rhsJenv = if (js.jsIsRec) extJenv else jenv;
+            let newJsBody = coreCloneTermWithJoins(ops, js.jsBody, rhsEnv, rhsJenv);
+            let newEntryBody = coreCloneTermWithJoins(ops, entryBody, env, extJenv);
+            TaggedTerm {
+                tspan: outSpan,
+                tscm: tm.tscm,
+                tnode: TmJoin(JoinSpec {
+                    jsName: newJName,
+                    jsParams: newParams,
+                    jsBody: newJsBody,
+                    jsIsRec: js.jsIsRec,
+                    jsContract: newContract,
+                }, newEntryBody),
+            }
+        },
+        TmJump(lbl, args) -> TaggedTerm {
+            tspan: outSpan,
+            tscm: tm.tscm,
+            tnode: TmJump(lookupInlineEnv(jenv, lbl), listMap(args, a -> coreCloneTermWithJoins(ops, a, env, Nil))),
         },
         TmMatch(s, arms) -> TaggedTerm {
             tspan: outSpan,
             tscm: tm.tscm,
-            tnode: TmMatch(coreCloneTerm(ops, s, env), listMap(arms, (a: CoreArm) -> {
+            tnode: TmMatch(coreCloneTermWithJoins(ops, s, env, Nil), listMap(arms, (a: CoreArm) -> {
                 let (pat2, envArm) = alphaRenamePattern(a.caPat, ops.ccFreshBinder, env);
                 CoreArm {
                     caPat: pat2,
-                    caGuard: mapOption(a.caGuard, g -> coreCloneTerm(ops, g, envArm)),
-                    caBody: coreCloneTerm(ops, a.caBody, envArm),
+                    caGuard: mapOption(a.caGuard, g -> coreCloneTermWithJoins(ops, g, envArm, Nil)),
+                    caBody: coreCloneTermWithJoins(ops, a.caBody, envArm, jenv),
                 }
             })),
         },
         _ -> {
-            let mapped = mapChildren(tm, c -> coreCloneTerm(ops, c, env));
+            let mapped = mapChildren(tm, c -> coreCloneTermWithJoins(ops, c, env, jenv));
             TaggedTerm { tspan: outSpan, tscm: mapped.tscm, tnode: mapped.tnode }
         },
     }
 }
+
+pub def coreCloneTerm(ops: CoreCloneOps, tm: TaggedTerm, env: List (String, String)): TaggedTerm =
+    coreCloneTermWithJoins(ops, tm, env, Nil)
 
 pub def renamePatVars(renames: List (String, String), p: Pattern): Pattern = match p {
     PatVar(v, sp) -> PatVar(lookupInlineEnv(renames, v), sp),
@@ -609,6 +650,26 @@ def cloneTermWithClosuresMap(
             let e2c = cloneTermWithClosuresMap(cce, e2, envMap, undo, sp);
             restoreEnvMap(envMap, undo, mark);
             TmLet(VarDecl { vname: fv, vscm: vd.vscm }, e1c, e2c)
+        },
+        TmJoin(js, entryBody) -> {
+            let mark = vecLen(undo);
+            let newParamsRev: Cell (List VarDecl) = cell Nil;
+            forEach(js.jsParams, (vd: VarDecl) -> {
+                let fv = (cce.cceFreshBinder)(vd.vname);
+                bindEnvMap(envMap, undo, vd.vname, fv);
+                newParamsRev <- Cons(VarDecl { vname: fv, vscm: vd.vscm }, @newParamsRev)
+            });
+            let newContract = mapJoinContract(js.jsContract, c -> cloneTermWithClosuresMap(cce, c, envMap, undo, sp));
+            let newJsBody = cloneTermWithClosuresMap(cce, js.jsBody, envMap, undo, sp);
+            restoreEnvMap(envMap, undo, mark);
+            let newEntryBody = cloneTermWithClosuresMap(cce, entryBody, envMap, undo, sp);
+            TmJoin(JoinSpec {
+                jsName: js.jsName,
+                jsParams: listRev(@newParamsRev),
+                jsBody: newJsBody,
+                jsIsRec: js.jsIsRec,
+                jsContract: newContract,
+            }, newEntryBody)
         },
         TmMatch(s, arms) -> TmMatch(
             cloneTermWithClosuresMap(cce, s, envMap, undo, sp),

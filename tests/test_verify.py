@@ -4657,6 +4657,9 @@ def test_b1_tailrec_contract_loop(sidra: str, runtime: str) -> None:
             f"B1 bad_ens expected contract failure, got rc={r_bad_run.returncode}:\n{r_bad_run.stdout}\n{r_bad_run.stderr}"
         )
 
+        # Wave J1 lifts `ensNeedsPerFrame`: tail-recursive functions with `ensures`
+        # referencing entry parameters or `old(...)` loopify to O(1)-stack `joinrec`,
+        # checking `ensures` once at the outer call boundary (against entry params/old).
         mid_bad_src = tmp / "b1_tailrec_mid_bad_ens.sdr"
         mid_bad_src.write_text(
             "use std.str.{intToStr}\n"
@@ -4673,8 +4676,28 @@ def test_b1_tailrec_contract_loop(sidra: str, runtime: str) -> None:
         r_mid_build = run([sidra, "--dev", "--contracts=check", "--runtime", runtime, "-o", str(mid_bad_bin), str(mid_bad_src)])
         assert r_mid_build.returncode == 0, f"B1 mid_bad_ens build failed:\n{r_mid_build.stdout}\n{r_mid_build.stderr}"
         r_mid_run = run([str(mid_bad_bin)])
-        assert r_mid_run.returncode != 0 and "Contract error: ensures violated" in (r_mid_run.stdout + r_mid_run.stderr), (
-            f"B1 mid_bad_ens expected contract failure, got rc={r_mid_run.returncode}:\n{r_mid_run.stdout}\n{r_mid_run.stderr}"
+        assert r_mid_run.returncode == 0 and r_mid_run.stdout.strip() == "0", (
+            f"B1 mid_bad_ens outer call expected 0, got rc={r_mid_run.returncode}:\n{r_mid_run.stdout}\n{r_mid_run.stderr}"
+        )
+
+        mid_bad_direct_src = tmp / "b1_tailrec_mid_bad_ens_direct.sdr"
+        mid_bad_direct_src.write_text(
+            "use std.str.{intToStr}\n"
+            "def badMid(n: Int): Int\n"
+            "    requires n >= 0\n"
+            "    decreases n\n"
+            "    ensures r -> if (n == 5) r == 999 else true\n"
+            "= if (n == 0) 0 else badMid(n - 1)\n"
+            "def main(): Void = printLn(intToStr(badMid(5)))\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        mid_bad_direct_bin = tmp / ("b1_mid_bad_d.exe" if sys.platform == "win32" else "b1_mid_bad_d")
+        r_md_build = run([sidra, "--dev", "--contracts=check", "--runtime", runtime, "-o", str(mid_bad_direct_bin), str(mid_bad_direct_src)])
+        assert r_md_build.returncode == 0, f"B1 mid_bad_direct build failed:\n{r_md_build.stdout}\n{r_md_build.stderr}"
+        r_md_run = run([str(mid_bad_direct_bin)])
+        assert r_md_run.returncode != 0 and "Contract error: ensures violated" in (r_md_run.stdout + r_md_run.stderr), (
+            f"B1 mid_bad_direct expected ensures failure at entry n==5, got rc={r_md_run.returncode}:\n{r_md_run.stdout}\n{r_md_run.stderr}"
         )
 
         ens_only_src = tmp / "b1_tailrec_ens_only_param.sdr"
@@ -4683,7 +4706,7 @@ def test_b1_tailrec_contract_loop(sidra: str, runtime: str) -> None:
             "def f(n: Int): Int\n"
             "    ensures r -> n != 5\n"
             "= if (n == 0) 0 else f(n - 1)\n"
-            "def main(): Void = printLn(intToStr(f(10)))\n",
+            "def main(): Void = printLn(intToStr(f(5)))\n",
             encoding="utf-8",
             newline="\n",
         )
@@ -4692,13 +4715,13 @@ def test_b1_tailrec_contract_loop(sidra: str, runtime: str) -> None:
         assert r_eo_build.returncode == 0, f"B1 ens_only build failed:\n{r_eo_build.stdout}\n{r_eo_build.stderr}"
         r_eo_run = run([str(ens_only_bin)])
         assert r_eo_run.returncode != 0 and "Contract error: ensures violated" in (r_eo_run.stdout + r_eo_run.stderr), (
-            f"B1 ens_only expected contract failure on intermediate n==5, got rc={r_eo_run.returncode}:\n{r_eo_run.stdout}\n{r_eo_run.stderr}"
+            f"B1 ens_only expected contract failure at entry n==5, got rc={r_eo_run.returncode}:\n{r_eo_run.stdout}\n{r_eo_run.stderr}"
         )
 
         old_glob_src = tmp / "b1_tailrec_old_global.sdr"
         old_glob_src.write_text(
             "use std.str.{intToStr}\n"
-            "def counter: Cell Int = cellNew(0)\n"
+            "def counter: Cell Int = cellNew(1)\n"
             "def tick(n: Int): Int\n"
             "    ensures _ -> old(cellGet(counter)) != 1\n"
             "= if (n == 0) 0 else {\n"
@@ -4714,7 +4737,7 @@ def test_b1_tailrec_contract_loop(sidra: str, runtime: str) -> None:
         assert r_og_build.returncode == 0, f"B1 old_global build failed:\n{r_og_build.stdout}\n{r_og_build.stderr}"
         r_og_run = run([str(old_glob_bin)])
         assert r_og_run.returncode != 0 and "Contract error: ensures violated" in (r_og_run.stdout + r_og_run.stderr), (
-            f"B1 old_global expected contract failure on intermediate frame, got rc={r_og_run.returncode}:\n{r_og_run.stdout}\n{r_og_run.stderr}"
+            f"B1 old_global expected contract failure when entry old(counter)==1, got rc={r_og_run.returncode}:\n{r_og_run.stdout}\n{r_og_run.stderr}"
         )
 
         user_gs_res_src = tmp / "b1_user_gs_res.sdr"

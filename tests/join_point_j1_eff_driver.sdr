@@ -1,0 +1,445 @@
+// Wave J1 direct Core IR regression driver for `core.effects.lowerEffectsInCoreMode` on `TmJoin` / `TmJump`.
+// Exercises:
+//   1. L2 Abort inside `joinrec` body (`rw = true, bw = false`): zero `$eff$wab$` cells, `lintJoinProgram` Ok
+//   2. L2 Abort inside `TmJump` argument (`jump .loop(Fail.fail(), acc)`): zero `$eff$wab$` cells, strict tail position
+//   3. L2 Abort inside `entryBody` only (`rw = false, bw = true`): `wrapTailEffOk` preserves strict tail `TmJump`
+//   4. L3 Selective CPS (`useCps = true`):
+//      a. Pure `joinrec` inside a `ModeCpsCapable` function stays native `TmJoin` (no `eff_cps_jp` closure)
+//      b. CPS-effectful `joinrec` lifts to `eff_cps_jp` with `$CpsMore` trampoline and passes `lintJoinProgram`
+//      c. Nested `join $outer + joinrec $inner` with CPS op + outer jump passes `lintJoinProgram`
+
+use std.control.{forEach, any}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listMap}
+use std.map.{Map, mapNew, mapGet, mapInsert}
+use std.vec.{vecNew, vecPush}
+use std.str.{strContains, intToStr}
+use sym.{symTableNew}
+use ast.{
+    Span, emptySpan,
+    Type, TyVoid, TyCon, TyArr, TyComp, tyEffEmpty,
+    ScmMono,
+    LitInt,
+    BinOp, OpAdd, OpSub, OpEq, OpLe,
+    VarDecl
+}
+use infer.{EffectInfo, EffectOpInfo, AdtInfo}
+use core.{
+    CoreProgram, FunDef, KCtx, TaggedTerm, CoreArm,
+    ContractErase,
+    JoinSpec, ClosureSpec, Term,
+    TmLit, TmVar, TmBlock, TmApplyDir, TmApplyCls, TmMakeCls,
+    TmBin, TmLet, TmIf, TmJoin, TmJump, TmMatch, TmMakeData
+}
+use core.escape.{runEscapeAnalysisWithTables}
+use core.join_lint.{lintJoinProgram}
+use core.effects.{lowerEffectsInCoreMode}
+use interp.{newInterpState, evalTerm, VInt, VData}
+
+def sp(): Span = emptySpan()
+def intTy(): Type = TyCon("Int")
+def boolTy(): Type = TyCon("Bool")
+def voidTy(): Type = TyVoid
+def effRow(effId: String): Type = TyComp(TyComp(TyCon("$EffCons"), TyCon(effId)), TyVoid)
+
+def tm(ty: Type, node: Term): TaggedTerm =
+    TaggedTerm { tspan: sp(), tscm: ScmMono(ty), tnode: node }
+
+def vd(nm: String, ty: Type): VarDecl =
+    VarDecl { vname: nm, vscm: ScmMono(ty) }
+
+def tInt(n: Int): TaggedTerm = tm(intTy(), TmLit(LitInt(n)))
+def tVar(nm: String, ty: Type): TaggedTerm = tm(ty, TmVar(nm))
+def tBin(op: BinOp, l: TaggedTerm, r: TaggedTerm, ty: Type): TaggedTerm =
+    tm(ty, TmBin(op, l, r))
+def tIf(c: TaggedTerm, t: TaggedTerm, e: TaggedTerm, ty: Type): TaggedTerm =
+    tm(ty, TmIf(c, t, e))
+def tJoin(resTy: Type, nm: String, ps: List VarDecl, body: TaggedTerm, isRec: Bool, entry: TaggedTerm): TaggedTerm =
+    tm(resTy, TmJoin(JoinSpec {
+        jsName: nm,
+        jsParams: ps,
+        jsBody: body,
+        jsIsRec: isRec,
+        jsContract: None,
+    }, entry))
+def tJump(lbl: String, args: List TaggedTerm, ty: Type): TaggedTerm =
+    tm(ty, TmJump(lbl, args))
+
+def tEffOp(opName: String, effId: String, ps: List Type, retTy: Type): TaggedTerm =
+    tm(retTy, TmApplyDir(vd(opName, TyArr(TyVoid, TyCon(effId), ps, retTy)), Nil))
+
+def mkEffFn(nm: String, effTy: Type, ps: List VarDecl, retTy: Type, body: TaggedTerm): FunDef = {
+    let pTys = listMap(ps, (v: VarDecl) -> match v.vscm { ScmMono(t) -> t, _ -> intTy() });
+    FunDef {
+        fnName: nm,
+        fnSpan: sp(),
+        fnScm: ScmMono(TyArr(TyVoid, effTy, pTys, retTy)),
+        fnParams: ps,
+        fnFvs: Nil,
+        fnBody: body,
+    }
+}
+
+def assertTrue(label: String, cond: Bool): Void =
+    if (!cond) panic("FAIL [" + label + "]")
+
+def termMentionsVarSubstr(t: TaggedTerm, sub: String): Bool = match t.tnode {
+    TmVar(nm) -> strContains(nm, sub),
+    TmLet(v, rhs, body) -> strContains(v.vname, sub) || termMentionsVarSubstr(rhs, sub) || termMentionsVarSubstr(body, sub),
+    TmIf(c, th, el) -> termMentionsVarSubstr(c, sub) || termMentionsVarSubstr(th, sub) || termMentionsVarSubstr(el, sub),
+    TmBlock(es) -> any(es, e -> termMentionsVarSubstr(e, sub)),
+    TmBin(_, l, r) -> termMentionsVarSubstr(l, sub) || termMentionsVarSubstr(r, sub),
+    TmApplyDir(v, args) -> strContains(v.vname, sub) || any(args, a -> termMentionsVarSubstr(a, sub)),
+    TmApplyCls(c, args) -> termMentionsVarSubstr(c, sub) || any(args, a -> termMentionsVarSubstr(a, sub)),
+    TmMakeData(_, _, fs, _, _) -> any(fs, f -> termMentionsVarSubstr(f, sub)),
+    TmMatch(s, arms) -> termMentionsVarSubstr(s, sub) || any(arms, (a: CoreArm) -> termMentionsVarSubstr(a.caBody, sub)),
+    TmJoin(js, eb) -> termMentionsVarSubstr(js.jsBody, sub) || termMentionsVarSubstr(eb, sub),
+    TmJump(_, args) -> any(args, a -> termMentionsVarSubstr(a, sub)),
+    _ -> false,
+}
+
+def termHasJoinRec(t: TaggedTerm): Bool = match t.tnode {
+    TmJoin(js, eb) -> js.jsIsRec || termHasJoinRec(js.jsBody) || termHasJoinRec(eb),
+    TmLet(_, rhs, body) -> termHasJoinRec(rhs) || termHasJoinRec(body),
+    TmIf(c, th, el) -> termHasJoinRec(c) || termHasJoinRec(th) || termHasJoinRec(el),
+    TmBlock(es) -> any(es, termHasJoinRec),
+    TmMatch(s, arms) -> termHasJoinRec(s) || any(arms, (a: CoreArm) -> termHasJoinRec(a.caBody)),
+    _ -> false,
+}
+
+def mkCtx(effReg: Map String EffectInfo, fns: Map String FunDef): KCtx = KCtx {
+    kCount: cell 0,
+    kCurrentFn: cell "",
+    kLocalEnv: cell Nil,
+    kLocalDirect: cell Nil,
+    kPolyLifted: cell Nil,
+    kLocalRenames: cell Nil,
+    kGlobalFns: fns,
+    kAllFnNames: vecNew(),
+    kGlobalValsRev: cell Nil,
+    kGlobalValSet: mapNew(),
+    kExterns: mapNew(),
+    kExternNamesRev: cell Nil,
+    kTopDirect: mapNew(),
+    kLiftedClosures: mapNew(),
+    kLiftedFnSet: mapNew(),
+    kAdtReg: mapNew(),
+    kAdtNames: vecNew(),
+    kAdtInvs: mapNew(),
+    kPubFns: mapNew(),
+    kFnModOwner: mapNew(),
+    kCtorMap: mapNew(),
+    kConceptReg: mapNew(),
+    kInstanceReg: Nil,
+    kConstraintInstances: Nil,
+    kDefAutoConstraints: mapNew(),
+    kQueryCtx: cell None,
+    kSyms: symTableNew(),
+    kInstanceByConcept: mapNew(),
+    kConceptMethods: mapNew(),
+    kEffectReg: effReg,
+    kContractMode: ContractErase,
+    kVerifiedFns: mapNew(),
+    kOrigFnNames: mapNew(),
+    kMonoClsOwner: mapNew(),
+    kReplCtx: None,
+    kInstantiatedPoly: mapNew(),
+    kUnseededPolyRev: cell Nil,
+    kErr: cell None,
+}
+
+def mkProg(fns: Map String FunDef, fnNames: List String, adtReg: Map String AdtInfo, adtNames: List String): CoreProgram = {
+    let adtVec = vecNew();
+    forEach(adtNames, nm -> vecPush(adtVec, nm));
+    let (escInfo, _) = runEscapeAnalysisWithTables(fns, fnNames, mapNew(), adtReg, adtVec);
+    CoreProgram {
+        coreFns: fns,
+        coreFnNames: fnNames,
+        coreGlobals: Nil,
+        coreExterns: mapNew(),
+        coreExternNames: Nil,
+        coreCExports: Nil,
+        coreCtors: Nil,
+        coreAdtReg: adtReg,
+        coreAdtNames: adtNames,
+        coreAdtInvs: mapNew(),
+        corePubFns: mapNew(),
+        coreFnModOwner: mapNew(),
+        coreEscape: escInfo,
+        coreVerifiedFns: mapNew(),
+        coreOrigFnNames: mapNew(),
+        coreLiftedFns: mapNew(),
+        coreMonoClsOwner: mapNew(),
+        coreUnseededPolyFns: Nil,
+        coreAliasTys: Nil,
+        coreCtfeFolded: 0,
+        corePrunedGlobDeps: Nil,
+    }
+}
+
+def main(): Void = {
+    // ------------------------------------------------------------------
+    // Part 1: L2 Abort effect + TmJoin/TmJump (zero `$eff$wab$` cells)
+    // ------------------------------------------------------------------
+    let effRegL2: Map String EffectInfo = mapNew();
+    mapInsert(effRegL2, "Fail", EffectInfo {
+        eiName: "Fail",
+        eiTypeParams: Nil,
+        eiOps: [EffectOpInfo {
+            eoiName: "fail",
+            eoiFullName: "Fail.fail",
+            eoiParamTys: Nil,
+            eoiRetTy: TyCon("Never"),
+            eoiPos: sp(),
+        }],
+        eiPos: sp(),
+    });
+
+    // 1a. Abort inside joinrec body (rw = true, bw = false)
+    let fnAbortBody = mkEffFn("l2_abort_body", effRow("Fail"), [vd("n", intTy()), vd("bad", intTy())], intTy(),
+        tJoin(intTy(), ".lp_ab", [vd("i", intTy()), vd("acc", intTy())],
+            tIf(tBin(OpLe, tVar("i", intTy()), tInt(0), boolTy()),
+                tVar("acc", intTy()),
+                tIf(tBin(OpEq, tVar("i", intTy()), tVar("bad", intTy()), boolTy()),
+                    tEffOp("Fail.fail", "Fail", Nil, intTy()),
+                    tJump(".lp_ab", [
+                        tBin(OpSub, tVar("i", intTy()), tInt(1), intTy()),
+                        tBin(OpAdd, tVar("acc", intTy()), tVar("i", intTy()), intTy()),
+                    ], intTy()),
+                    intTy()),
+                intTy()),
+            true,
+            tJump(".lp_ab", [tVar("n", intTy()), tInt(0)], intTy())));
+
+    // 1b. Abort inside TmJump argument
+    let fnAbortArg = mkEffFn("l2_abort_arg", effRow("Fail"), [vd("n", intTy()), vd("bad", intTy())], intTy(),
+        tJoin(intTy(), ".lp_aa", [vd("i", intTy()), vd("acc", intTy())],
+            tIf(tBin(OpLe, tVar("i", intTy()), tInt(0), boolTy()),
+                tVar("acc", intTy()),
+                tJump(".lp_aa", [
+                    tIf(tBin(OpEq, tVar("i", intTy()), tVar("bad", intTy()), boolTy()),
+                        tEffOp("Fail.fail", "Fail", Nil, intTy()),
+                        tBin(OpSub, tVar("i", intTy()), tInt(1), intTy()),
+                        intTy()),
+                    tBin(OpAdd, tVar("acc", intTy()), tVar("i", intTy()), intTy()),
+                ], intTy()),
+                intTy()),
+            true,
+            tJump(".lp_aa", [tVar("n", intTy()), tInt(0)], intTy())));
+
+    // 1c. Abort inside entryBody only (rw = false, bw = true)
+    let fnAbortEntry = mkEffFn("l2_abort_entry", effRow("Fail"), [vd("n", intTy())], intTy(),
+        tJoin(intTy(), ".lp_ae", [vd("i", intTy()), vd("acc", intTy())],
+            tIf(tBin(OpLe, tVar("i", intTy()), tInt(0), boolTy()),
+                tVar("acc", intTy()),
+                tJump(".lp_ae", [
+                    tBin(OpSub, tVar("i", intTy()), tInt(1), intTy()),
+                    tBin(OpAdd, tVar("acc", intTy()), tVar("i", intTy()), intTy()),
+                ], intTy()),
+                intTy()),
+            true,
+            tIf(tBin(OpLe, tVar("n", intTy()), tInt(0), boolTy()),
+                tEffOp("Fail.fail", "Fail", Nil, intTy()),
+                tJump(".lp_ae", [tVar("n", intTy()), tInt(0)], intTy()),
+                intTy())));
+
+    let fnsL2: Map String FunDef = mapNew();
+    mapInsert(fnsL2, "l2_abort_body", fnAbortBody);
+    mapInsert(fnsL2, "l2_abort_arg", fnAbortArg);
+    mapInsert(fnsL2, "l2_abort_entry", fnAbortEntry);
+    let namesL2 = ["l2_abort_body", "l2_abort_arg", "l2_abort_entry"];
+    let ctxL2 = mkCtx(effRegL2, fnsL2);
+    let (lowFnsL2, lowNamesL2, _) = lowerEffectsInCoreMode(ctxL2, fnsL2, namesL2, Nil, true);
+    match @ctxL2.kErr { Some(e) -> panic("FAIL [ctxL2.kErr]: " + e), None -> () };
+    let progL2 = mkProg(lowFnsL2, lowNamesL2, ctxL2.kAdtReg, match ctxL2.kAdtNames { _ -> {
+        let namesRev: Cell (List String) = cell Nil;
+        forEach(lowNamesL2, _ -> ());
+        namesRev <- ["$EffRes", "$EffRec$Fail"];
+        @namesRev
+    }});
+
+    match lintJoinProgram(progL2) {
+        Ok(_) -> (),
+        Err(msg) -> panic("FAIL [L2 join_lint]: " + msg),
+    };
+    forEach(lowNamesL2, nm -> match mapGet(lowFnsL2, nm) {
+        Some(fd) -> {
+            assertTrue("l2_zero_wab_" + nm, !termMentionsVarSubstr(fd.fnBody, "$eff$wab$"));
+            assertTrue("l2_keeps_joinrec_" + nm, termHasJoinRec(fd.fnBody))
+        },
+        None -> (),
+    });
+
+    // Runtime check via Core IR interpreter using a Fail evidence record returning $EffAbort(7)
+    let failOpFnTy = TyArr(tyEffEmpty(), TyVoid, [intTy()], TyComp(TyCon("$EffRes"), TyVoid));
+    let failOpClsFn = FunDef {
+        fnName: "$test_fail_op", fnSpan: sp(),
+        fnScm: ScmMono(failOpFnTy),
+        fnParams: [vd("p", intTy())], fnFvs: Nil,
+        fnBody: tm(TyComp(TyCon("$EffRes"), TyVoid), TmMakeData("$EffRes", 1, [tVar("p", intTy())], [intTy()], [TyVoid])),
+    };
+    let rtFnsL2: Map String FunDef = mapNew();
+    forEach(lowNamesL2, nm -> match mapGet(lowFnsL2, nm) {
+        Some(fd) -> mapInsert(rtFnsL2, nm, fd),
+        None -> (),
+    });
+    mapInsert(rtFnsL2, "$test_fail_op", failOpClsFn);
+    let rtProgL2 = mkProg(rtFnsL2, Cons("$test_fail_op", lowNamesL2), ctxL2.kAdtReg, ["$EffRes", "$EffRec$Fail"]);
+    let stL2 = newInterpState(rtProgL2, Nil);
+    let failRec = tm(TyCon("$EffRec$Fail"), TmMakeData("$EffRec$Fail", 0, [
+        tm(failOpFnTy, TmVar("$fail_cls"))
+    ], [failOpFnTy], Nil));
+    let callL2 = (fnNm: String, args: List TaggedTerm) -> {
+        let pTys = if (fnNm == "l2_abort_entry") [intTy(), TyCon("$EffRec$Fail"), intTy()]
+                   else [intTy(), intTy(), TyCon("$EffRec$Fail"), intTy()];
+        let fullArgs = match args {
+            Cons(a, Nil) -> [a, failRec, tInt(7)],
+            Cons(a, Cons(b, Nil)) -> [a, b, failRec, tInt(7)],
+            _ -> panic("unexpected args"),
+        };
+        let app = tm(TyComp(TyCon("$EffRes"), intTy()),
+            TmApplyDir(vd(fnNm, TyArr(tyEffEmpty(), TyVoid, pTys, TyComp(TyCon("$EffRes"), intTy()))), fullArgs));
+        let wrapped = tm(TyComp(TyCon("$EffRes"), intTy()),
+            TmMakeCls(vd("$fail_cls", failOpFnTy), ClosureSpec { clsEntry: "$test_fail_op", clsFvs: Nil }, app));
+        evalTerm(stL2, Nil, wrapped)
+    };
+    // Normal (non-aborting) returns
+    match callL2("l2_abort_body", [tInt(5), tInt(99)]) {
+        Ok(VData("$EffRes", 0, Cons(VInt(15), Nil))) -> (),
+        _ -> panic("FAIL [l2_abort_body ok]"),
+    };
+    match callL2("l2_abort_arg", [tInt(5), tInt(99)]) {
+        Ok(VData("$EffRes", 0, Cons(VInt(15), Nil))) -> (),
+        _ -> panic("FAIL [l2_abort_arg ok]"),
+    };
+    match callL2("l2_abort_entry", [tInt(5)]) {
+        Ok(VData("$EffRes", 0, Cons(VInt(15), Nil))) -> (),
+        _ -> panic("FAIL [l2_abort_entry ok]"),
+    };
+    // Aborting returns
+    match callL2("l2_abort_body", [tInt(5), tInt(3)]) {
+        Ok(VData("$EffRes", 1, Cons(VInt(7), Nil))) -> (),
+        _ -> panic("FAIL [l2_abort_body abort]"),
+    };
+    match callL2("l2_abort_arg", [tInt(5), tInt(3)]) {
+        Ok(VData("$EffRes", 1, Cons(VInt(7), Nil))) -> (),
+        _ -> panic("FAIL [l2_abort_arg abort]"),
+    };
+    match callL2("l2_abort_entry", [tInt(0)]) {
+        Ok(VData("$EffRes", 1, Cons(VInt(7), Nil))) -> (),
+        _ -> panic("FAIL [l2_abort_entry abort]"),
+    };
+
+    // ------------------------------------------------------------------
+    // Part 2: L3 Selective CPS + TmJoin/TmJump
+    // ------------------------------------------------------------------
+    let effRegL3: Map String EffectInfo = mapNew();
+    mapInsert(effRegL3, "Choice", EffectInfo {
+        eiName: "Choice",
+        eiTypeParams: Nil,
+        eiOps: [
+            EffectOpInfo {
+                eoiName: "flip",
+                eoiFullName: "Choice.flip",
+                eoiParamTys: Nil,
+                eoiRetTy: boolTy(),
+                eoiPos: sp(),
+            },
+            EffectOpInfo {
+                eoiName: "resumeMark",
+                eoiFullName: "Choice.resumeMark",
+                eoiParamTys: [TyCon("Resume")],
+                eoiRetTy: voidTy(),
+                eoiPos: sp(),
+            },
+        ],
+        eiPos: sp(),
+    });
+
+    // 2a. Pure joinrec inside a ModeCpsCapable function: must stay native TmJoin!
+    let fnCpsPureJoin = mkEffFn("l3_pure_join", effRow("Choice"), [vd("n", intTy())], intTy(),
+        tIf(tEffOp("Choice.flip", "Choice", Nil, boolTy()),
+            tJoin(intTy(), ".lp_pure", [vd("i", intTy()), vd("acc", intTy())],
+                tIf(tBin(OpLe, tVar("i", intTy()), tInt(0), boolTy()),
+                    tVar("acc", intTy()),
+                    tJump(".lp_pure", [
+                        tBin(OpSub, tVar("i", intTy()), tInt(1), intTy()),
+                        tBin(OpAdd, tVar("acc", intTy()), tVar("i", intTy()), intTy()),
+                    ], intTy()),
+                    intTy()),
+                true,
+                tJump(".lp_pure", [tVar("n", intTy()), tInt(0)], intTy())),
+            tInt(0),
+            intTy()));
+
+    // 2b. CPS-effectful joinrec: must lift to eff_cps_jp with $CpsMore trampoline
+    let fnCpsEffJoin = mkEffFn("l3_eff_join", effRow("Choice"), [vd("n", intTy())], intTy(),
+        tJoin(intTy(), ".lp_eff", [vd("i", intTy()), vd("acc", intTy())],
+            tIf(tBin(OpLe, tVar("i", intTy()), tInt(0), boolTy()),
+                tVar("acc", intTy()),
+                tIf(tEffOp("Choice.flip", "Choice", Nil, boolTy()),
+                    tJump(".lp_eff", [
+                        tBin(OpSub, tVar("i", intTy()), tInt(1), intTy()),
+                        tBin(OpAdd, tVar("acc", intTy()), tVar("i", intTy()), intTy()),
+                    ], intTy()),
+                    tJump(".lp_eff", [
+                        tBin(OpSub, tVar("i", intTy()), tInt(1), intTy()),
+                        tVar("acc", intTy()),
+                    ], intTy()),
+                    intTy()),
+                intTy()),
+            true,
+            tJump(".lp_eff", [tVar("n", intTy()), tInt(0)], intTy())));
+
+    // 2c. Nested join $outer + joinrec $inner with CPS op and outer jump
+    let fnCpsNested = mkEffFn("l3_nested_join", effRow("Choice"), [vd("n", intTy())], intTy(),
+        tJoin(intTy(), ".outer", [vd("r", intTy())],
+            tBin(OpAdd, tVar("r", intTy()), tInt(100), intTy()),
+            false,
+            tJoin(intTy(), ".inner", [vd("i", intTy()), vd("acc", intTy())],
+                tIf(tBin(OpLe, tVar("i", intTy()), tInt(0), boolTy()),
+                    tJump(".outer", [tVar("acc", intTy())], intTy()),
+                    tIf(tEffOp("Choice.flip", "Choice", Nil, boolTy()),
+                        tJump(".outer", [tVar("acc", intTy())], intTy()),
+                        tJump(".inner", [
+                            tBin(OpSub, tVar("i", intTy()), tInt(1), intTy()),
+                            tBin(OpAdd, tVar("acc", intTy()), tVar("i", intTy()), intTy()),
+                        ], intTy()),
+                        intTy()),
+                    intTy()),
+                true,
+                tJump(".inner", [tVar("n", intTy()), tInt(0)], intTy()))));
+
+    let fnsL3: Map String FunDef = mapNew();
+    mapInsert(fnsL3, "l3_pure_join", fnCpsPureJoin);
+    mapInsert(fnsL3, "l3_eff_join", fnCpsEffJoin);
+    mapInsert(fnsL3, "l3_nested_join", fnCpsNested);
+    let namesL3 = ["l3_pure_join", "l3_eff_join", "l3_nested_join"];
+    let ctxL3 = mkCtx(effRegL3, fnsL3);
+    let (lowFnsL3, lowNamesL3, _) = lowerEffectsInCoreMode(ctxL3, fnsL3, namesL3, Nil, true);
+    match @ctxL3.kErr { Some(e) -> panic("FAIL [ctxL3.kErr]: " + e), None -> () };
+    let progL3 = mkProg(lowFnsL3, lowNamesL3, ctxL3.kAdtReg, ["$EffRes", "$EffSlot", "$EffCpsStep", "$EffRec$Choice"]);
+
+    match lintJoinProgram(progL3) {
+        Ok(_) -> (),
+        Err(msg) -> panic("FAIL [L3 join_lint]: " + msg),
+    };
+
+    // Assert pure joinrec stayed native (no eff_cps_jp spawned for l3_pure_join)
+    let pureHasJpCls = any(lowNamesL3, nm -> strContains(nm, "l3_pure_join.inner.closure.eff_cps_jp"));
+    let effHasJpCls = any(lowNamesL3, nm -> strContains(nm, "l3_eff_join.inner.closure.eff_cps_jp"));
+    let nestedHasJpCls = any(lowNamesL3, nm -> strContains(nm, "l3_nested_join.inner.closure.eff_cps_jp"));
+    assertTrue("l3_pure_join_stays_native", !pureHasJpCls);
+    assertTrue("l3_eff_join_lifts_cps_jp", effHasJpCls);
+    assertTrue("l3_nested_join_lifts_cps_jp", nestedHasJpCls);
+    // Assert $eff$cps$drain uses joinrec and zero $cur/$done cells
+    match mapGet(lowFnsL3, "$eff$cps$drain") {
+        Some(drainFd) -> {
+            assertTrue("drain_uses_joinrec", termHasJoinRec(drainFd.fnBody));
+            assertTrue("drain_zero_cells", !termMentionsVarSubstr(drainFd.fnBody, "cellNew"))
+        },
+        None -> (),
+    };
+    printLn("PASS [join_point_j1_eff_driver]")
+}
