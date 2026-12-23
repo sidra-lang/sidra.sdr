@@ -9,7 +9,7 @@ use std.option.{Option, Some, None}
 use std.list.{listRev, listLen, listMap, listFilter}
 use std.bytes.{bytesNew, bytesPushByte, bytesToString}
 use std.str.{intToStr, strStartsWith, strIndexOfByte, strJoin}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapLen}
 use sys.env.hostOs
 use host_ffi.hostRealpath
 use builtins.{isFreestandingMode, isPureRuntimeMathIntrinsic, isSideEffectFreeBuiltinIntrinsic, isLocalOnlyIntrinsic, isContractMarkerIntrinsic}
@@ -40,7 +40,9 @@ use ast.{
     listContainsStr,
     Plate, eachChild, anyChild
 }
-use infer.{AdtInfo, VariantInfo, applyExplicitSubst, buildPairMap}
+use infer.{AdtInfo, VariantInfo, TypeInvMeta, isTypeInvFnName, applyExplicitSubst, buildPairMap}
+use infer.unify.modulePrefixOf
+use core.ir.mkInst
 use core.{
     TaggedTerm,
     CoreArm,
@@ -298,7 +300,7 @@ def adtVariantCountForType(ctx: VerifyCtx, ty: Type): Option Int =
         (Some(nm), _) -> mapGet(ctx.vcAdtVariantCount, nm),
         _ -> None,
     }
-def instantiateCtorFieldTypes(ctx: VerifyCtx, cname: String, scrutTy: Type): List Type =
+pub def instantiateCtorFieldTypes(ctx: VerifyCtx, cname: String, scrutTy: Type): List Type =
     match mapGet(ctx.vcCtorFieldTypes, cname) {
         None -> Nil,
         Some(rawFtys) -> match (mapGet(ctx.vcCtorAdt, cname), adtHeadAndArgs(scrutTy)) {
@@ -385,7 +387,79 @@ pub def addTypeRangeInvariants(
     };
     (decls1, path1)
 }
-def getSymTagExpr(st: SymState, sym: String): String =
+pub def verifyFnModOwner(ctx: VerifyCtx, fnName: String): String = {
+    let orig = match mapGet(ctx.vcOrigFnNames, fnName) { Some(o) -> o, None -> fnName };
+    match mapGet(ctx.vcFnModOwner, orig) { Some(m) -> m, None -> modulePrefixOf(orig) }
+}
+pub def verifyIsPubBoundaryFn(ctx: VerifyCtx, fnName: String): Bool =
+    if (mapContains(ctx.vcLiftedFns, fnName)) false
+    else {
+        let orig = match mapGet(ctx.vcOrigFnNames, fnName) { Some(o) -> o, None -> fnName };
+        mapContains(ctx.vcPubFns, orig)
+    }
+pub def canAssumeOpaqueInvInCurFn(ctx: VerifyCtx, adtNm: String): Bool =
+    if (modulePrefixOf(adtNm) != ctx.vcCurFnMod) true
+    else ctx.vcCurFnIsPub
+pub def lookupVerifyTypeInvSpec(ctx: VerifyCtx, targs: List Type, tim: TypeInvMeta): Option FnSpec = {
+    let cand = match targs {
+        Nil -> tim.timFn,
+        _ -> mkInst(tim.timFn, targs).instMangled,
+    };
+    mapGet(ctx.vcSpecs, cand)
+}
+pub def symHasTrustedOpaque(st: SymState, sym: String, adtNm: String): Bool =
+    any(st.stTrustedOpaque, ((s, a)) -> s == sym && a == adtNm)
+pub def addTrustedOpaqueOnce(trusted: List (String, String), sym: String, adtNm: String): List (String, String) =
+    if (any(trusted, ((s, a)) -> s == sym && a == adtNm)) trusted
+    else Cons((sym, adtNm), trusted)
+pub def collectReachableOpaqueAdtsInType(
+    ctx: VerifyCtx,
+    ty: Type,
+    onlyOwnedByMod: Option String,
+    visited: List String,
+    acc: List String
+): List String =
+    if (mapLen(ctx.vcAdtInvs) == 0) acc
+    else if (isCellType(ty) || isArrayType(ty)) acc
+    else match ty {
+        TyVoid -> acc,
+        TyArr(_, _, _, _) -> acc,
+        TyTuple(ts) -> foldl(ts, acc, (a, t) -> collectReachableOpaqueAdtsInType(ctx, t, onlyOwnedByMod, visited, a)),
+        _ -> {
+            let (hOpt, targs) = adtHeadAndArgs(ty);
+            let acc1 = foldl(targs, acc, (a, ta) -> collectReachableOpaqueAdtsInType(ctx, ta, onlyOwnedByMod, visited, a));
+            match hOpt {
+                Some(adtNm) -> {
+                    let matchesMod = match onlyOwnedByMod {
+                        None -> true,
+                        Some(m) -> modulePrefixOf(adtNm) == m,
+                    };
+                    let acc2 =
+                        if (matchesMod && mapContains(ctx.vcAdtInvs, adtNm)) addUnique(acc1, adtNm)
+                        else acc1;
+                    if (listContainsStr(visited, adtNm)) acc2
+                    else match mapGet(ctx.vcAdtReg, adtNm) {
+                        Some(info) -> {
+                            let nextVis = Cons(adtNm, visited);
+                            foldl(info.variants, acc2, (a, vi: VariantInfo) ->
+                                foldl(instantiateCtorFieldTypes(ctx, vi.vname, ty), a, (a2, ft) ->
+                                    collectReachableOpaqueAdtsInType(ctx, ft, onlyOwnedByMod, nextVis, a2)
+                                )
+                            )
+                        },
+                        None -> acc2,
+                    }
+                },
+                None -> acc1,
+            }
+        },
+    }
+pub def typeContainsAnyOpaqueInv(ctx: VerifyCtx, ty: Type, onlyOwnedByMod: Option String): Bool =
+    match collectReachableOpaqueAdtsInType(ctx, ty, onlyOwnedByMod, Nil, Nil) {
+        Cons(_, _) -> true,
+        Nil -> false,
+    }
+pub def getSymTagExpr(st: SymState, sym: String): String =
     match assocLookup(st.stDataTags, sym) {
         Some(te) -> te,
         None -> sym,
@@ -403,7 +477,7 @@ def compositeVariantsOfType(ctx: VerifyCtx, ty: Type): List (Int, List Type) =
             _ -> Nil,
         },
     }
-def projectCompositeField(
+pub def projectCompositeField(
     ctx: VerifyCtx,
     st: SymState,
     sym: String,
@@ -1150,6 +1224,7 @@ pub def isSpanInVerifyScopes(pm: VerifyPathMatcher, sp: Span, entryFile: String,
     }
 pub def isUserFnToVerify(pm: VerifyPathMatcher, fd: FunDef, entryFile: String, scopeDirs: List String): Bool =
     if ((strStartsWith(fd.fnName, "__") && !strStartsWith(fd.fnName, "__inst_"))
+        || isTypeInvFnName(fd.fnName)
         || strStartsWith(fd.fnName, "$derive")
         || strStartsWith(fd.fnName, "std.")
         || strStartsWith(fd.fnName, "sys.")) false

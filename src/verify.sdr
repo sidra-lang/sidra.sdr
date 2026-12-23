@@ -11,7 +11,7 @@ use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listLen, listMap}
 use std.str.{intToStr, strStartsWith, strJoin, strTrim}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys, mapLen}
 use std.codec.{Value, VBool, VInt, VStr, VArr, VObj}
 use builtins.{
     isFreestandingMode, lookupBuiltinId, BuiltinId,
@@ -35,9 +35,12 @@ use ast.{
     Span,
     Type,
     TyCon,
+    TyTuple,
     TyComp,
     ScmMono,
     schemeBody,
+    prettySymbolName,
+    typeToString,
     LitInt,
     LitInt32,
     LitFloat,
@@ -75,6 +78,8 @@ use ast.{
     forEachZip,
     Plate, eachChild, anyChild
 }
+use infer.{AdtInfo, VariantInfo, TypeInvMeta, isTypeInvFnName}
+use infer.unify.modulePrefixOf
 use core.{
     TaggedTerm,
     CoreArm,
@@ -96,7 +101,8 @@ use core.{
     TmGetTag,
     FunDef,
     GlobalValDef,
-    CoreProgram
+    CoreProgram,
+    adtHeadAndArgs
 }
 use core.walk.{extractWhileContractHeader}
 use diag.{diagGetFile, diagSpanLineCol, formatSpanDiag, formatSpanDiagHint}
@@ -176,6 +182,7 @@ use verify.solver.{
     stWithPath,
     stWithCells,
     stWithArrMems,
+    stWithTrustedOpaque,
     smtNot,
     smtBoolIte,
     havocLocs,
@@ -205,6 +212,17 @@ use verify.analysis.{
     addTypeRangeInvariants,
     guardImplies,
     equateCompositeUnderGuard,
+    getSymTagExpr,
+    projectCompositeField,
+    instantiateCtorFieldTypes,
+    verifyFnModOwner,
+    verifyIsPubBoundaryFn,
+    canAssumeOpaqueInvInCurFn,
+    lookupVerifyTypeInvSpec,
+    symHasTrustedOpaque,
+    addTrustedOpaqueOnce,
+    collectReachableOpaqueAdtsInType,
+    typeContainsAnyOpaqueInv,
     bindPatternInSym,
     typeContainsMutableRec,
     typeContainsMutOrImmRec,
@@ -268,12 +286,14 @@ def newVerifyCtx(
         vcSpecs: specs, vcExterns: prog.coreExterns,
         vcCtorTags: ctorTags, vcCtorAdt: ctorAdt, vcCtorFieldTypes: ctorFtys,
         vcAdtVariantCount: adtCounts, vcAdtTypeParams: adtTps, vcAdtReg: prog.coreAdtReg,
+        vcAdtInvs: prog.coreAdtInvs, vcPubFns: prog.corePubFns, vcFnModOwner: prog.coreFnModOwner,
+        vcOrigFnNames: prog.coreOrigFnNames, vcLiftedFns: prog.coreLiftedFns,
         vcCallGraph: callGraph, vcFacts: facts,
         vcAliasRiskCallees: aliasRiskCallees, vcProvedFns: provedFns,
         vcBlockedByCycle: blockedByCycle,
         vcUnfoldFuel: cell 0, vcAssumeDepth: cell 0, vcExprBytes: cell 0, vcUnfoldMemo: mapNew(),
         vcUnfoldStack: Nil, vcOldState: None, vcQuantLets: None,
-        vcCurFn: "", vcCurDecExpr: None, vcCurDecVal: None,
+        vcCurFn: "", vcCurFnMod: "", vcCurFnIsPub: false, vcCurDecExpr: None, vcCurDecVal: None,
         vcSolver: session, vcTimeoutMs: if (timeoutMs < 100) 100 else timeoutMs,
         vcCheckImplicit: checkImplicit,
         vcNextSym: cell 0, vcPendingObsRev: cell Nil,
@@ -388,6 +408,300 @@ def smtBinOpExpr(op: BinOp, ls: String, rs: String, bits: Int, isSignedInt: Bool
 
 def evalContractTerm(ctx: VerifyCtx, st: SymState, t: TaggedTerm): (SymState, Option String) =
     evalTerm(ctx, st, t, true)
+
+// ============================================================================
+// `pub opaque data` Type-Level `invariant` Soundness Engine
+// ============================================================================
+
+data OpaqueTrustMode {
+    TrustEntry,
+    TrustCall(String, Bool, Bool),
+}
+
+def trustModeAllowsAdt(ctx: VerifyCtx, mode: OpaqueTrustMode, adtNm: String): Bool = match mode {
+    TrustEntry -> canAssumeOpaqueInvInCurFn(ctx, adtNm),
+    TrustCall(calleeMod, calleeIsPub, calleeProved) ->
+        if (modulePrefixOf(adtNm) != calleeMod) true
+        else calleeIsPub && calleeProved,
+}
+
+def formatTypeInvSpanLoc(sp: Span): String =
+    match diagGetFile(sp.fileId) {
+        Some(sf) -> {
+            let (ln, col) = diagSpanLineCol(sp);
+            sf.sfPath + ":" + intToStr(ln) + ":" + intToStr(col)
+        },
+        None -> "<unknown>",
+    }
+
+def evalOneTypeInvClause(
+    ctx: VerifyCtx,
+    st: SymState,
+    sym: String,
+    tim: TypeInvMeta,
+    targs: List Type,
+    emitObs: Bool
+): (SymState, Option String) =
+    match lookupVerifyTypeInvSpec(ctx, targs, tim) {
+        None -> (st, None),
+        Some(invSpec) -> match invSpec.fsParams {
+            Cons(pvd, _) -> {
+                let invVars = assocSet(Nil, pvd.vname, SymModeled(sym));
+                let invSt = stWithVars(st, invVars);
+                let (stOut, valOpt) = evalTerm(ctx, invSt, invSpec.fsBody, emitObs);
+                (stWithVars(stOut, st.stVars), valOpt)
+            },
+            Nil -> (st, None),
+        },
+    }
+
+def markTrustedForReachableOpaqueAdts(
+    ctx: VerifyCtx,
+    st: SymState,
+    sym: String,
+    ty: Type,
+    mode: OpaqueTrustMode
+): SymState = {
+    let adts = collectReachableOpaqueAdtsInType(ctx, ty, None, Nil, Nil);
+    let tr = foldl(adts, st.stTrustedOpaque, (acc, adtNm) ->
+        if (trustModeAllowsAdt(ctx, mode, adtNm)) addTrustedOpaqueOnce(acc, sym, adtNm)
+        else acc
+    );
+    stWithTrustedOpaque(st, tr)
+}
+
+def assumeOpaqueInvariantsForValueRec(
+    ctx: VerifyCtx,
+    st: SymState,
+    guardExpr: String,
+    sym: String,
+    ty: Type,
+    mode: OpaqueTrustMode,
+    visitedAdts: List String
+): SymState =
+    if (mapLen(ctx.vcAdtInvs) == 0 || inQuantifier(ctx) || !typeContainsAnyOpaqueInv(ctx, ty, None)) st
+    else {
+        let curSt = cell (if (guardExpr == "true") markTrustedForReachableOpaqueAdts(ctx, st, sym, ty, mode) else st);
+        match ty {
+            TyTuple(ts) -> {
+                let fIdx = cell 0;
+                forEach(ts, (fTy: Type) -> {
+                    let k = @fIdx;
+                    fIdx <- k + 1;
+                    if (typeContainsAnyOpaqueInv(ctx, fTy, None)) {
+                        let (st1, fSymOpt) = projectCompositeField(ctx, @curSt, sym, 0, k, fTy);
+                        curSt <- match fSymOpt {
+                            Some(fSym) -> assumeOpaqueInvariantsForValueRec(ctx, st1, guardExpr, fSym, fTy, mode, visitedAdts),
+                            None -> st1,
+                        }
+                    }
+                });
+                @curSt
+            },
+            _ -> match adtHeadAndArgs(ty) {
+                (Some(adtNm), targs) -> {
+                    if (trustModeAllowsAdt(ctx, mode, adtNm)) {
+                        forEach(mapGet(ctx.vcAdtInvs, adtNm), (metas: List TypeInvMeta) -> {
+                            curSt <- stWithTrustedOpaque(@curSt, addTrustedOpaqueOnce((@curSt).stTrustedOpaque, sym, adtNm));
+                            forEach(metas, (tim: TypeInvMeta) -> {
+                                let s0 = @curSt;
+                                let (stEval, condOpt) = evalOneTypeInvClause(ctx, s0, sym, tim, targs, false);
+                                curSt <- match condOpt {
+                                    Some(cExpr) -> stWithPath(stEval, guardImplies(guardExpr, cExpr)),
+                                    None -> stEval,
+                                }
+                            })
+                        })
+                    };
+                    if (!listContainsStr(visitedAdts, adtNm)) {
+                        forEach(mapGet(ctx.vcAdtReg, adtNm), (ai: AdtInfo) -> {
+                            let isSingle = listLen(ai.variants) == 1;
+                            let nextVis = Cons(adtNm, visitedAdts);
+                            forEach(ai.variants, (vi: VariantInfo) -> {
+                                let ftys = instantiateCtorFieldTypes(ctx, vi.vname, ty);
+                                if (any(ftys, ft -> typeContainsAnyOpaqueInv(ctx, ft, None))) {
+                                    let vGuard =
+                                        if (isSingle) guardExpr
+                                        else {
+                                            let tCond = "(= " + getSymTagExpr(@curSt, sym) + " " + bvLitForBits(vi.tag, 32) + ")";
+                                            if (guardExpr == "true") tCond else "(and " + guardExpr + " " + tCond + ")"
+                                        };
+                                    let fIdx = cell 0;
+                                    forEach(ftys, (fTy: Type) -> {
+                                        let k = @fIdx;
+                                        fIdx <- k + 1;
+                                        if (typeContainsAnyOpaqueInv(ctx, fTy, None)) {
+                                            let (st1, fSymOpt) = projectCompositeField(ctx, @curSt, sym, vi.tag, k, fTy);
+                                            curSt <- match fSymOpt {
+                                                Some(fSym) -> assumeOpaqueInvariantsForValueRec(ctx, st1, vGuard, fSym, fTy, mode, nextVis),
+                                                None -> st1,
+                                            }
+                                        }
+                                    })
+                                }
+                            })
+                        })
+                    };
+                    @curSt
+                },
+                _ -> @curSt,
+            },
+        }
+    }
+
+def assumeOpaqueInvariantsForValue(
+    ctx: VerifyCtx,
+    st: SymState,
+    sym: String,
+    ty: Type,
+    mode: OpaqueTrustMode
+): SymState = assumeOpaqueInvariantsForValueRec(ctx, st, "true", sym, ty, mode, Nil)
+
+def symAllOwnedOpaqueTrusted(ctx: VerifyCtx, st: SymState, sym: String, ty: Type): Bool = {
+    let owned = collectReachableOpaqueAdtsInType(ctx, ty, Some(ctx.vcCurFnMod), Nil, Nil);
+    all(owned, adtNm -> symHasTrustedOpaque(st, sym, adtNm))
+}
+
+def checkOpaqueInvariantsForValue(
+    ctx: VerifyCtx,
+    st: SymState,
+    sp: Span,
+    guardExpr: String,
+    valOpt: Option String,
+    ty: Type,
+    contextDesc: String,
+    emitObs: Bool,
+    visitedSyms: List String,
+    symProjAdts: List String,
+    depth: Int
+): SymState =
+    if (!emitObs || mapLen(ctx.vcAdtInvs) == 0 || !typeContainsAnyOpaqueInv(ctx, ty, Some(ctx.vcCurFnMod))) st
+    else if (depth > 16) {
+        recordUnknownReason(
+            ctx, "type_invariant", sp,
+            "type invariant verification depth exceeded for `" + typeToString(ty) + "` (" + contextDesc + ") in `" + ctx.vcCurFn + "`",
+            "unmodeled_type_invariant",
+            "deeply nested or unvalidated recursive opaque structure cannot be statically verified"
+        );
+        st
+    } else match valOpt {
+        None -> {
+            recordUnknownReason(
+                ctx, "type_invariant", sp,
+                "type invariant for `" + typeToString(ty) + "` could not be verified (" + contextDesc + ") in `" + ctx.vcCurFn + "`",
+                "unmodeled_type_invariant",
+                "value expression is not modeled in SMT"
+            );
+            st
+        },
+        Some(sym) ->
+            if (listContainsStr(visitedSyms, sym) || symAllOwnedOpaqueTrusted(ctx, st, sym, ty)) st
+            else {
+                let nextVisSyms = Cons(sym, visitedSyms);
+                let curSt = cell st;
+                match ty {
+                    TyTuple(ts) -> {
+                        let fIdx = cell 0;
+                        forEach(ts, (fTy: Type) -> {
+                            let k = @fIdx;
+                            fIdx <- k + 1;
+                            if (typeContainsAnyOpaqueInv(ctx, fTy, Some(ctx.vcCurFnMod))) {
+                                let (st1, fSymOpt) = projectCompositeField(ctx, @curSt, sym, 0, k, fTy);
+                                curSt <- checkOpaqueInvariantsForValue(
+                                    ctx, st1, sp, guardExpr, fSymOpt, fTy, contextDesc,
+                                    emitObs, nextVisSyms, symProjAdts, depth + 1
+                                )
+                            }
+                        });
+                        @curSt
+                    },
+                    _ -> match adtHeadAndArgs(ty) {
+                        (Some(adtNm), targs) -> {
+                            let isDirectlyConstructed = match assocLookup((@curSt).stDataCtorTags, sym) { Some(_) -> true, None -> false };
+                            // If we reached the same recursive ADT twice via symbolic projection (not direct construction),
+                            // fail-closed to `unknown` rather than infinitely projecting symbolic tails!
+                            if (!isDirectlyConstructed && listContainsStr(symProjAdts, adtNm)) {
+                                recordUnknownReason(
+                                    ctx, "type_invariant", sp,
+                                    "recursive type invariant of `" + prettySymbolName(adtNm) + "` could not be verified inductively (" + contextDesc + ") in `" + ctx.vcCurFn + "`",
+                                    "unmodeled_type_invariant",
+                                    "pass a validated `" + prettySymbolName(adtNm) + "` value from a public boundary or construct a finite instance"
+                                );
+                                @curSt
+                            } else {
+                                if (modulePrefixOf(adtNm) == ctx.vcCurFnMod && !symHasTrustedOpaque(@curSt, sym, adtNm)) {
+                                    forEach(mapGet(ctx.vcAdtInvs, adtNm), (metas: List TypeInvMeta) ->
+                                        forEach(metas, (tim: TypeInvMeta) -> {
+                                            let s0 = @curSt;
+                                            let evalIn = if (guardExpr == "true") s0 else stWithPath(s0, guardExpr);
+                                            let (stEval, goalOpt) = evalOneTypeInvClause(ctx, evalIn, sym, tim, targs, true);
+                                            let msg = "type invariant of `" + prettySymbolName(adtNm) + "` may not hold (" + contextDesc + ") in `" + ctx.vcCurFn + "`";
+                                            let invHint = Some("invariant declared at " + formatTypeInvSpanLoc(tim.timSpan));
+                                            match goalOpt {
+                                                Some(g) -> dischargeObligation(ctx, stEval, "type_invariant", sp, msg, g, invHint),
+                                                None -> recordUnknownReason(ctx, "type_invariant", sp, msg, "unmodeled_type_invariant", "type invariant expression contains constructs not modeled in SMT"),
+                                            };
+                                            let nextPath = match goalOpt {
+                                                Some(g) -> Cons(guardImplies(guardExpr, g), s0.stPath),
+                                                None -> s0.stPath,
+                                            };
+                                            curSt <- stWithDeclsPathUsers(s0, stEval.stDecls, nextPath, stEval.stUserVars)
+                                        })
+                                    )
+                                };
+                                let nextSymProj = if (isDirectlyConstructed) symProjAdts else Cons(adtNm, symProjAdts);
+                                forEach(mapGet(ctx.vcAdtReg, adtNm), (ai: AdtInfo) -> {
+                                    let isSingle = listLen(ai.variants) == 1;
+                                    let knownTagOpt = assocLookup((@curSt).stDataCtorTags, sym);
+                                    forEach(ai.variants, (vi: VariantInfo) -> {
+                                        let skipArm = match knownTagOpt { Some(kt) -> kt != vi.tag, None -> false };
+                                        if (!skipArm) {
+                                            let ftys = instantiateCtorFieldTypes(ctx, vi.vname, ty);
+                                            if (any(ftys, ft -> typeContainsAnyOpaqueInv(ctx, ft, Some(ctx.vcCurFnMod)))) {
+                                                let vGuard =
+                                                    if (isSingle || match knownTagOpt { Some(_) -> true, None -> false }) guardExpr
+                                                    else {
+                                                        let tCond = "(= " + getSymTagExpr(@curSt, sym) + " " + bvLitForBits(vi.tag, 32) + ")";
+                                                        if (guardExpr == "true") tCond else "(and " + guardExpr + " " + tCond + ")"
+                                                    };
+                                                let fIdx = cell 0;
+                                                forEach(ftys, (fTy: Type) -> {
+                                                    let k = @fIdx;
+                                                    fIdx <- k + 1;
+                                                    if (typeContainsAnyOpaqueInv(ctx, fTy, Some(ctx.vcCurFnMod))) {
+                                                        let (st1, fSymOpt) = projectCompositeField(ctx, @curSt, sym, vi.tag, k, fTy);
+                                                        curSt <- checkOpaqueInvariantsForValue(
+                                                            ctx, st1, sp, vGuard, fSymOpt, fTy, contextDesc,
+                                                            emitObs, nextVisSyms, nextSymProj, depth + 1
+                                                        )
+                                                    }
+                                                })
+                                            }
+                                        }
+                                    })
+                                });
+                                @curSt
+                            }
+                        },
+                        _ -> @curSt,
+                    },
+                }
+            },
+    }
+
+def propagateTrustedJoin(ctx: VerifyCtx, st: SymState, dstSym: String, srcSyms: List String, ty: Type): SymState =
+    if (mapLen(ctx.vcAdtInvs) == 0) st
+    else match srcSyms {
+        Nil -> st,
+        _ -> {
+            let adts = collectReachableOpaqueAdtsInType(ctx, ty, None, Nil, Nil);
+            let tr = foldl(adts, st.stTrustedOpaque, (acc, adtNm) ->
+                if (all(srcSyms, s -> symHasTrustedOpaque(st, s, adtNm))) addTrustedOpaqueOnce(acc, dstSym, adtNm)
+                else acc
+            );
+            stWithTrustedOpaque(st, tr)
+        },
+    }
 
 // Name compound scalar actuals before substituting them into callee
 // variables, UF applications, contracts or memo keys. Keep location IDs
@@ -572,11 +886,15 @@ def evalTermNode(ctx: VerifyCtx, st: SymState, t: TaggedTerm, emitObs: Bool): (S
         },
         TmApplyCls(callee, args) -> {
             let (st1, _) = evalTerm(ctx, st, callee, emitObs);
-            let (st2, _) = evalArgs(ctx, st1, args, emitObs, false);
+            let (st2, argVals) = evalArgs(ctx, st1, args, emitObs, false);
+            let stChk = cell st2;
+            forEachZip(args, argVals, (a: TaggedTerm, avOpt: Option String) ->
+                stChk <- checkOpaqueInvariantsForValue(ctx, @stChk, t.tspan, "true", avOpt, schemeBody(a.tscm), "closure argument", emitObs, Nil, Nil, 0)
+            );
             // Conservative havoc: unknown closure may mutate any captured Cell or MutArray
-            let allCellLocs = assocKeysUnique(st2.stCells);
-            let allArrLocs = assocKeysUnique(st2.stArrMems);
-            let st3 = havocLocs(ctx, st2, allCellLocs, allArrLocs, "cls");
+            let allCellLocs = assocKeysUnique((@stChk).stCells);
+            let allArrLocs = assocKeysUnique((@stChk).stArrMems);
+            let st3 = havocLocs(ctx, @stChk, allCellLocs, allArrLocs, "cls");
             (st3, None)
         },
         TmLet(vd, valT, bodyT) -> {
@@ -723,7 +1041,15 @@ def evalIf(
                         let stC0 = stWithDeclsAndPath(stMerged, decls1, path1c);
                         let stC1 = equateCompositeUnderGuard(ctx, stC0, cs, dstSym, ts, resTy);
                         let stC2 = equateCompositeUnderGuard(ctx, stC1, smtNot(cs), dstSym, es, resTy);
-                        (stC2, Some(dstSym))
+                        let stC3 = propagateTrustedJoin(ctx, stC2, dstSym, [ts, es], resTy);
+                        (stC3, Some(dstSym))
+                    } else if (!inQuantifier(ctx) && symAllOwnedOpaqueTrusted(ctx, stMerged, ts, resTy) && symAllOwnedOpaqueTrusted(ctx, stMerged, es, resTy) && typeContainsAnyOpaqueInv(ctx, resTy, None)) {
+                        let dstSym = freshSym(ctx, "ite_opaque");
+                        let decls0 = Cons(SmtDeclConst(dstSym, SmtBv(32)), stMerged.stDecls);
+                        let (decls1, path1c) = addTypeRangeInvariants(ctx, dstSym, resTy, decls0, stMerged.stPath);
+                        let stC0 = stWithDeclsAndPath(stMerged, decls1, path1c);
+                        let stC1 = propagateTrustedJoin(ctx, stC0, dstSym, [ts, es], resTy);
+                        (stC1, Some(dstSym))
                     } else (stMerged, None),
                 _ -> (stMerged, None),
             }
@@ -888,12 +1214,14 @@ def evalMatch(
             let dstSym = freshSym(ctx, "match_comp");
             let decls0 = Cons(SmtDeclConst(dstSym, SmtBv(32)), stOut0.stDecls);
             let (decls1, path1) = addTypeRangeInvariants(ctx, dstSym, resTy, decls0, stOut0.stPath);
-            let stMerged = foldl(armResults, stWithDeclsAndPath(stOut0, decls1, path1),
+            let stMerged0 = foldl(armResults, stWithDeclsAndPath(stOut0, decls1, path1),
                 (accSt: SymState, (_, rOpt, vOpt)) -> match (rOpt, vOpt) {
                     (Some(rcond), Some(bval)) -> equateCompositeUnderGuard(ctx, accSt, rcond, dstSym, bval, resTy),
                     _ -> accSt,
                 }
             );
+            let armSyms = listMap(armResults, ((_, _, vOpt)) -> match vOpt { Some(s) -> s, None -> "" });
+            let stMerged = propagateTrustedJoin(ctx, stMerged0, dstSym, armSyms, resTy);
             (stMerged, Some(dstSym))
         } else (stOut0, None)
     } else (stOut0, None)
@@ -1008,7 +1336,8 @@ def allocSymCell(
     initT: TaggedTerm,
     emitObs: Bool
 ): (SymState, String) = {
-    let (st1, iv) = evalTerm(ctx, st, initT, emitObs);
+    let (st1a, iv) = evalTerm(ctx, st, initT, emitObs);
+    let st1 = checkOpaqueInvariantsForValue(ctx, st1a, initT.tspan, "true", iv, schemeBody(initT.tscm), "cell initialization", emitObs, Nil, Nil, 0);
     let loc = freshLoc(ctx, label);
     let eSort = elemSortForContainer(ctx, cellTy);
     let (decls2, initSym) = match eSort {
@@ -1033,6 +1362,7 @@ def allocSymCell(
         stDataTags: st1.stDataTags, stDataCtorTags: st1.stDataCtorTags,
         stDataFields: st1.stDataFields,
         stPath: st1.stPath, stUserVars: st1.stUserVars,
+        stTrustedOpaque: st1.stTrustedOpaque,
     };
     (st2, loc)
 }
@@ -1040,6 +1370,7 @@ def allocSymCell(
 def evalCellIntrinsic(
     ctx: VerifyCtx,
     st: SymState,
+    sp: Span,
     retTy: Type,
     bid: BuiltinId,
     args: List TaggedTerm,
@@ -1060,7 +1391,18 @@ def evalCellIntrinsic(
                 match cv {
                     Some(loc) -> match assocLookup(st1.stCells, loc) {
                         Some(CellKnown(v)) -> (st1, Some(v)),
-                        _ -> (st1, None),
+                        _ ->
+                            if (!inQuantifier(ctx) && typeContainsAnyOpaqueInv(ctx, retTy, None)) {
+                                match smtRepSortForType(ctx, retTy) {
+                                    Some(rsort) -> {
+                                        let rsym = freshSym(ctx, "cell_val");
+                                        let (decls1, path1) = addTypeRangeInvariants(ctx, rsym, retTy, Cons(SmtDeclConst(rsym, rsort), st1.stDecls), st1.stPath);
+                                        let st2 = assumeOpaqueInvariantsForValue(ctx, stWithDeclsAndPath(st1, decls1, path1), rsym, retTy, TrustEntry);
+                                        (st2, Some(rsym))
+                                    },
+                                    None -> (st1, None),
+                                }
+                            } else (st1, None),
                     },
                     None -> (st1, None),
                 }
@@ -1072,7 +1414,8 @@ def evalCellIntrinsic(
         match args {
             Cons(cArg, Cons(vArg, _)) -> {
                 let (st1, cv) = evalTerm(ctx, st, cArg, emitObs);
-                let (st2, vv) = evalTerm(ctx, st1, vArg, emitObs);
+                let (st2a, vv) = evalTerm(ctx, st1, vArg, emitObs);
+                let st2 = checkOpaqueInvariantsForValue(ctx, st2a, sp, "true", vv, schemeBody(vArg.tscm), "cell write", emitObs, Nil, Nil, 0);
                 match cv {
                     Some(loc) -> match assocLookup(st2.stCells, loc) {
                         Some(_) -> {
@@ -1148,10 +1491,11 @@ def allocSymArray(
     emitObs: Bool
 ): (SymState, String) = {
     let (st1, lenV) = evalTerm(ctx, st, lenT, emitObs);
-    let (st2, initV) = match restA {
+    let (st2a, initV) = match restA {
         Cons(initT, _) -> evalTerm(ctx, st1, initT, emitObs),
         Nil -> (st1, zeroValForElemTy(ctx, arrTy)),
     };
+    let st2 = checkOpaqueInvariantsForValue(ctx, st2a, sp, "true", initV, elemTypeOf(arrTy), "array initialization", emitObs, Nil, Nil, 0);
     let loc = freshLoc(ctx, label);
     let eSort = elemSortForContainer(ctx, arrTy);
     checkArrayLenNonNeg(ctx, st2, sp, lenV, emitObs);
@@ -1183,6 +1527,7 @@ def allocSymArray(
         stDataFields: st2.stDataFields,
         stPath: Cons("(bvsge " + lenSym + " #x0000000000000000)", st2.stPath),
         stUserVars: st2.stUserVars,
+        stTrustedOpaque: st2.stTrustedOpaque,
     };
     (st3, loc)
 }
@@ -1220,7 +1565,18 @@ def evalArrayIntrinsic(
                     checkArrayBounds(ctx, st2, sp, arrLabel, loc, idxS, emitObs);
                     match assocLookup(st2.stArrMems, loc) {
                         Some(ArrMemKnown(memS)) -> (st2, Some("(select " + memS + " " + idxS + ")")),
-                        _ -> (st2, None),
+                        _ ->
+                            if (!inQuantifier(ctx) && typeContainsAnyOpaqueInv(ctx, retTy, None)) {
+                                match smtRepSortForType(ctx, retTy) {
+                                    Some(rsort) -> {
+                                        let rsym = freshSym(ctx, "arr_val");
+                                        let (decls1, path1) = addTypeRangeInvariants(ctx, rsym, retTy, Cons(SmtDeclConst(rsym, rsort), st2.stDecls), st2.stPath);
+                                        let st3 = assumeOpaqueInvariantsForValue(ctx, stWithDeclsAndPath(st2, decls1, path1), rsym, retTy, TrustEntry);
+                                        (st3, Some(rsym))
+                                    },
+                                    None -> (st2, None),
+                                }
+                            } else (st2, None),
                     }
                 },
                 _ -> {
@@ -1249,7 +1605,8 @@ def evalArrayIntrinsic(
         Cons(aArg, Cons(idxArg, Cons(valArg, _))) -> {
             let (st1, av) = evalTerm(ctx, st, aArg, emitObs);
             let (st2, iv) = evalTerm(ctx, st1, idxArg, emitObs);
-            let (st3, vv) = evalTerm(ctx, st2, valArg, emitObs);
+            let (st3a, vv) = evalTerm(ctx, st2, valArg, emitObs);
+            let st3 = checkOpaqueInvariantsForValue(ctx, st3a, sp, "true", vv, schemeBody(valArg.tscm), "array write", emitObs, Nil, Nil, 0);
             let arrLabel = match aArg.tnode { TmVar(an) -> an, _ -> "array" };
             match (av, iv) {
                 (Some(loc), Some(idxS)) -> {
@@ -1668,8 +2025,12 @@ def evalApplyDir(
 ): (SymState, Option String) =
     if (mapContains(ctx.vcExterns, nm)) {
         // Extern declaration: never match built-in intrinsic semantics; conservatively havoc all mutable heap
-        let (st1, _) = evalArgs(ctx, st, args, emitObs, false);
-        let stOut = havocLocs(ctx, st1, assocKeysUnique(st1.stCells), assocKeysUnique(st1.stArrMems), "ext");
+        let (st1, argVals) = evalArgs(ctx, st, args, emitObs, false);
+        let stChk = cell st1;
+        forEachZip(args, argVals, (a: TaggedTerm, avOpt: Option String) ->
+            stChk <- checkOpaqueInvariantsForValue(ctx, @stChk, sp, "true", avOpt, schemeBody(a.tscm), "argument to `" + prettySymbolName(nm) + "`", emitObs, Nil, Nil, 0)
+        );
+        let stOut = havocLocs(ctx, @stChk, assocKeysUnique((@stChk).stCells), assocKeysUnique((@stChk).stArrMems), "ext");
         (stOut, None)
     } else if (!strStartsWith(nm, "__sdr_") && !strStartsWith(nm, "$gs$") && mapContains(ctx.vcSpecs, nm)) {
         evalUserOrUnknownCallDir(ctx, st, sp, retTy, nm, args, emitObs)
@@ -1677,9 +2038,9 @@ def evalApplyDir(
         Some(BiGsOld) -> evalOldIntrinsic(ctx, st, args, emitObs),
         Some(BiGsForall) -> evalQuantIntrinsic(ctx, st, true, args, emitObs),
         Some(BiGsExists) -> evalQuantIntrinsic(ctx, st, false, args, emitObs),
-        Some(BiCellNew) -> evalCellIntrinsic(ctx, st, retTy, BiCellNew, args, emitObs),
-        Some(BiCellGet) -> evalCellIntrinsic(ctx, st, retTy, BiCellGet, args, emitObs),
-        Some(BiCellSet) -> evalCellIntrinsic(ctx, st, retTy, BiCellSet, args, emitObs),
+        Some(BiCellNew) -> evalCellIntrinsic(ctx, st, sp, retTy, BiCellNew, args, emitObs),
+        Some(BiCellGet) -> evalCellIntrinsic(ctx, st, sp, retTy, BiCellGet, args, emitObs),
+        Some(BiCellSet) -> evalCellIntrinsic(ctx, st, sp, retTy, BiCellSet, args, emitObs),
         Some(BiArrayNew) -> evalArrayIntrinsic(ctx, st, sp, retTy, BiArrayNew, args, emitObs),
         Some(BiArrayNewZeroed) -> evalArrayIntrinsic(ctx, st, sp, retTy, BiArrayNewZeroed, args, emitObs),
         Some(BiParTabulate) -> evalArrayIntrinsic(ctx, st, sp, retTy, BiParTabulate, args, emitObs),
@@ -1936,7 +2297,17 @@ def evalUserOrUnknownCallDir(
                         Some("pass distinct `Cell`/`MutArray` references; callee contracts assume non-aliasing mutable parameters")
                     )
                 };
-                let calleeSt = stWithVars(st1, @calleeVars);
+                let calleeMod = verifyFnModOwner(ctx, nm);
+                let calleeIsPub = verifyIsPubBoundaryFn(ctx, nm);
+                let stAfterArgInv =
+                    if (emitObs && (calleeMod != ctx.vcCurFnMod || calleeIsPub)) {
+                        let stA = cell st1;
+                        forEachZip(args, argVals, (a: TaggedTerm, avOpt: Option String) ->
+                            stA <- checkOpaqueInvariantsForValue(ctx, @stA, sp, "true", avOpt, schemeBody(a.tscm), "argument to `" + prettySymbolName(nm) + "`", emitObs, Nil, Nil, 0)
+                        );
+                        @stA
+                    } else st1;
+                let calleeSt = stWithVars(stAfterArgInv, @calleeVars);
                 // Check callee preconditions (and their well-formedness at caller arguments)
                 if (emitObs) {
                     let reqSt = cell calleeSt;
@@ -1984,9 +2355,9 @@ def evalUserOrUnknownCallDir(
                 // Conservatively havoc any passed Cell or MutArray parameters (including wrapped in Tuple/ADT),
                 // and full-havoc whenever callee has transitive ambient heap effects (Z1: globals / gcHandleGet / FVs / closures)
                 let fullHavoc = @unknownMutContainer || mapContains(ctx.vcFacts.ambient, nm);
-                let havocCellList = if (fullHavoc) assocKeysUnique(st1.stCells) else @passedCellLocs;
-                let havocArrList = if (fullHavoc) assocKeysUnique(st1.stArrMems) else @passedMutArrLocs;
-                let stAfterMut = havocLocs(ctx, st1, havocCellList, havocArrList, "call");
+                let havocCellList = if (fullHavoc) assocKeysUnique(stAfterArgInv.stCells) else @passedCellLocs;
+                let havocArrList = if (fullHavoc) assocKeysUnique(stAfterArgInv.stArrMems) else @passedMutArrLocs;
+                let stAfterMut = havocLocs(ctx, stAfterArgInv, havocCellList, havocArrList, "call");
 
                 // Pure helper reflection eligibility: side-effect-free, assertion/loop-free, no mutable aliasing,
                 // proved partial-safety in `--verified-opt` (`vcProvedFns`), AND separate termination proof
@@ -2145,7 +2516,14 @@ def evalUserOrUnknownCallDir(
                                         Some(ufExpr) -> Cons("(= " + rsym + " " + ufExpr + ")", initPath),
                                         None -> initPath,
                                     };
-                                    let curCallSt = cell (stWithDeclsAndPath(stAfterMut, decls1, initPathWithUf));
+                                    let stCallInit = assumeOpaqueInvariantsForValue(
+                                        ctx,
+                                        stWithDeclsAndPath(stAfterMut, decls1, initPathWithUf),
+                                        rsym,
+                                        retTy,
+                                        TrustCall(calleeMod, calleeIsPub, provedGateOk)
+                                    );
+                                    let curCallSt = cell stCallInit;
 
                                     // 1-step definitional unfolding of pure helper body (domain-guarded by `callee.fsRequires`!)
                                     let stdlibUnfoldUnmodeled = cell false;
@@ -2198,7 +2576,14 @@ def evalUserOrUnknownCallDir(
                 }
             },
             None -> {
-                // Unknown/extern function: havoc any Cell/MutArray arguments (including wrapped in Tuple/ADT)
+                // Unknown/extern function: check boundary opaque invariants on args, then havoc Cell/MutArray arguments
+                let stUnkChk = cell st1;
+                if (emitObs && !isKnownLocalOnlyIntrinsic(ctx.vcSpecs, ctx.vcExterns, nm)) {
+                    forEachZip(args, argVals, (a: TaggedTerm, avOpt: Option String) ->
+                        stUnkChk <- checkOpaqueInvariantsForValue(ctx, @stUnkChk, sp, "true", avOpt, schemeBody(a.tscm), "argument to `" + prettySymbolName(nm) + "`", emitObs, Nil, Nil, 0)
+                    )
+                };
+                let st1 = @stUnkChk;
                 forEachZip(args, argVals, (a: TaggedTerm, avOpt: Option String) -> {
                     let aty = schemeBody(a.tscm);
                     match avOpt {
@@ -2474,6 +2859,7 @@ def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
     let arrMems = cell Nil;
     let path = cell Nil;
     let uvars = cell Nil;
+    let entryOpaqueAssumesRev: Cell (List (String, Type)) = cell Nil;
 
     forEach(listAppend(spec.fsParams, spec.fsFvs), (pvd: VarDecl) -> {
         let pty = schemeBody(pvd.vscm);
@@ -2500,14 +2886,35 @@ def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
             }
         } else if (isCellType(pty)) {
             let loc = freshLoc(ctx, pvd.vname);
+            let eTy = elemTypeOf(pty);
             let eSort = elemSortForContainer(ctx, pty);
             let cSym = match eSort {
-                LocNonScalar -> CellUnknownNonScalar,
+                LocNonScalar ->
+                    if (!typeContainsMutableRec(ctx, eTy, Nil) && typeContainsAnyOpaqueInv(ctx, eTy, None)) {
+                        match smtRepSortForType(ctx, eTy) {
+                            Some(repSort) -> {
+                                let cs = freshSym(ctx, pvd.vname);
+                                let decls0 = Cons(SmtDeclConst(cs, repSort), @decls);
+                                let (decls1, path1) = addTypeRangeInvariants(ctx, cs, eTy, decls0, @path);
+                                decls <- decls1;
+                                path <- path1;
+                                entryOpaqueAssumesRev <- Cons((cs, eTy), @entryOpaqueAssumesRev);
+                                if (!isInternalVarName(pvd.vname)) {
+                                    uvars <- registerStructFieldUserVars(ctx, "@" + pvd.vname, cs, eTy, @uvars)
+                                };
+                                CellKnown(cs)
+                            },
+                            None -> CellUnknownNonScalar,
+                        }
+                    } else CellUnknownNonScalar,
                 LocScalar(srt) -> {
                     let cs = freshSym(ctx, pvd.vname);
                     decls <- Cons(SmtDeclConst(cs, srt), @decls);
                     if (!isInternalVarName(pvd.vname)) {
                         uvars <- assocSet(@uvars, pvd.vname, cs)
+                    };
+                    if (typeContainsAnyOpaqueInv(ctx, eTy, None)) {
+                        entryOpaqueAssumesRev <- Cons((cs, eTy), @entryOpaqueAssumesRev)
                     };
                     CellKnown(cs)
                 },
@@ -2524,6 +2931,9 @@ def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
                     decls <- decls1;
                     path <- path1;
                     vars <- assocSet(@vars, pvd.vname, SymModeled(pSym));
+                    if (typeContainsAnyOpaqueInv(ctx, pty, None)) {
+                        entryOpaqueAssumesRev <- Cons((pSym, pty), @entryOpaqueAssumesRev)
+                    };
                     if (!isInternalVarName(pvd.vname)) {
                         match typeToSmtSort(pty) {
                             Some(_) -> uvars <- assocSet(@uvars, pvd.vname, pSym),
@@ -2548,13 +2958,20 @@ def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
         stDataFields: Nil,
         stPath: @path,
         stUserVars: @uvars,
+        stTrustedOpaque: Nil,
     };
 
     let decExprOpt = match spec.fsDecreases { Some((_, de)) -> Some(de), None -> None };
     let fnCtxBase = ctxForFn(ctx, spec.fsName, decExprOpt, None);
 
-    // Check well-formedness of each `requires` and then assume it
+    // Inject entry assumptions for `pub opaque data` type invariants
+    // (always assumed for external consumers; inside the defining module, assumed ONLY for public boundary functions)
     let curSt = cell st0;
+    forEach(listRev(@entryOpaqueAssumesRev), ((psym, pty)) ->
+        curSt <- assumeOpaqueInvariantsForValue(fnCtxBase, @curSt, psym, pty, TrustEntry)
+    );
+
+    // Check well-formedness of each `requires` and then assume it
     forEach(spec.fsRequires, ((_, reqExpr)) -> {
         let (st1, rv) = evalContractTerm(fnCtxBase, @curSt, reqExpr);
         let st2 = match rv {
@@ -2589,7 +3006,13 @@ def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
     let fnCtx = ctxForFn(ctx, spec.fsName, decExprOpt, decValOpt);
 
     // Symbolically verify function body
-    let (stAfter, retValOpt) = evalTerm(fnCtx, entrySnapshot, spec.fsBody, true);
+    let (stAfter0, retValOpt) = evalTerm(fnCtx, entrySnapshot, spec.fsBody, true);
+
+    // Discharge type-level invariants for any owned `pub opaque data` returned by this function
+    let stAfter = checkOpaqueInvariantsForValue(
+        fnCtx, stAfter0, spec.fsSpan, "true", retValOpt, spec.fsRetTy,
+        "return value", true, Nil, Nil, 0
+    );
 
     // Discharge all function postconditions (`ensures`) with `vcOldState = Some(entrySnapshot)`
     let ensCtx = ctxWithOldState(fnCtx, Some(entrySnapshot));
@@ -2833,6 +3256,11 @@ pub def verifyCoreProgramWithScopes(
                             ("kind", VStr("fix_loop_invariant")),
                             ("hint", VStr("strengthen or adjust loop `invariant` so it holds on entry and is preserved by every iteration")),
                         ]))
+                    } else if (ob.obKind == "type_invariant" && ob.obStatus == ObFailed) {
+                        Some(VObj([
+                            ("kind", VStr("establish_type_invariant")),
+                            ("hint", VStr("ensure constructed or mutated values satisfy the type's `invariant` (add a `requires` precondition, validate before constructing, or fix the body)")),
+                        ]))
                     } else if (ob.obStatus == ObFailed) {
                         Some(VObj([
                             ("kind", VStr("strengthen_requires_or_fix_body")),
@@ -3017,7 +3445,7 @@ def collectEscapedRefs(tm: TaggedTerm, escapedCls: Map String Bool): Void = {
     eachChild(tm, c -> collectEscapedRefs(c, escapedCls))
 }
 def isUserFnForVerifiedOpt(fd: FunDef): Bool =
-    if (fd.fnSpan.fileId <= 0) false
+    if (fd.fnSpan.fileId <= 0 || isTypeInvFnName(fd.fnName)) false
     else match diagGetFile(fd.fnSpan.fileId) {
         Some(sf) ->
             !strStartsWith(sf.sfPath, "<builtin")
@@ -3210,32 +3638,64 @@ pub def computeVerifiedSafeFns(
                 || (@mutCnt >= 1 && @immArrCnt >= 1)
                 || @nestedMutCnt >= 1
             };
+            let fnAssumedOpaqueMods = (params: List VarDecl) -> {
+                let modsRev: Cell (List String) = cell Nil;
+                forEach(params, (pvd: VarDecl) -> {
+                    let pty = schemeBody(pvd.vscm);
+                    let scanTy = if (isCellType(pty) || isArrayType(pty)) elemTypeOf(pty) else pty;
+                    forEach(collectReachableOpaqueAdtsInType(aliasCtx, scanTy, None, Nil, Nil), adtNm ->
+                        modsRev <- addUnique(@modsRev, modulePrefixOf(adtNm))
+                    )
+                });
+                @modsRev
+            };
+            let globTaintedOpaqueMod: Map String Bool = mapNew();
+            if (mapLen(prog.coreAdtInvs) > 0) {
+                forEach(prog.coreGlobals, (gd: GlobalValDef) -> {
+                    let gm = modulePrefixOf(gd.gvName);
+                    if (typeContainsAnyOpaqueInv(aliasCtx, gd.gvTy, Some(gm))) {
+                        mapInsert(globTaintedOpaqueMod, gm, true)
+                    }
+                })
+            };
             let unsafeSet: Map String Bool = mapNew();
             let changed = cell true;
             while (@changed) {
                 changed <- false;
+                let badOpaqueMod: Map String Bool = mapNew();
+                if (mapLen(prog.coreAdtInvs) > 0) {
+                    forEach(mapKeys(globTaintedOpaqueMod), m -> mapInsert(badOpaqueMod, m, true));
+                    forEach(prog.coreFnNames, fnm ->
+                        if (!isTypeInvFnName(fnm) && (!isProved(fnm) || mapContains(unsafeSet, fnm) || mapContains(hasAssume, fnm))) {
+                            mapInsert(badOpaqueMod, verifyFnModOwner(aliasCtx, fnm), true)
+                        }
+                    )
+                };
                 forEach(prog.coreFnNames, nm -> {
                     if (isProved(nm) && !mapContains(unsafeSet, nm)) {
                         match mapGet(specs, nm) {
                             Some(sp) -> {
                                 let hasReq = match sp.fsRequires { Nil -> false, _ -> true };
                                 let hasEntryPrecond = hasReq || fnHasImplicitAliasPrecond(sp.fsParams);
-                                if (hasEntryPrecond) {
-                                    let callers = match mapGet(callersOf, nm) { Some(xs) -> xs, None -> Nil };
-                                    let noCallers = match callers { Nil -> true, _ -> false };
-                                    let bad = isOpenWorld
-                                        || noCallers
-                                        || mapContains(extCallable, nm)
-                                        || mapContains(escapedCls, nm)
-                                        || mapContains(calledFromGlobal, nm)
-                                        || mapContains(aliasRiskCallees, nm)
-                                        || any(callers, (callerNm: String) ->
-                                            !isProved(callerNm) || mapContains(unsafeSet, callerNm)
-                                        );
-                                    if (bad) {
-                                        mapInsert(unsafeSet, nm, true);
-                                        changed <- true
-                                    }
+                                let opaqueUnsafe = any(fnAssumedOpaqueMods(sp.fsParams), om -> isOpenWorld || mapContains(badOpaqueMod, om));
+                                let bad =
+                                    if (opaqueUnsafe) true
+                                    else if (hasEntryPrecond) {
+                                        let callers = match mapGet(callersOf, nm) { Some(xs) -> xs, None -> Nil };
+                                        let noCallers = match callers { Nil -> true, _ -> false };
+                                        isOpenWorld
+                                            || noCallers
+                                            || mapContains(extCallable, nm)
+                                            || mapContains(escapedCls, nm)
+                                            || mapContains(calledFromGlobal, nm)
+                                            || mapContains(aliasRiskCallees, nm)
+                                            || any(callers, (callerNm: String) ->
+                                                !isProved(callerNm) || mapContains(unsafeSet, callerNm)
+                                            )
+                                    } else false;
+                                if (bad) {
+                                    mapInsert(unsafeSet, nm, true);
+                                    changed <- true
                                 }
                             },
                             None -> (),

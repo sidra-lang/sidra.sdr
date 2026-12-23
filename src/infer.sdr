@@ -16,7 +16,7 @@ use host_ffi.resolveWorkerMaxJobs
 use sys.io.eprintLn
 use sys.time.monotonicNanos
 use ast.{
-    Span, VisPublic,
+    Span, VisPublic, VisPrivate,
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, tyEffEmpty, mkEffCons, isEffEmptyType,
     isModeVarName, isEffVarName, freshSlotIsMode, freshSlotName, parseFreshTyVarSlot, parseCArrayLen,
     isOpaqueCapName, mkOpaqueCapType, hasAnyTypeVar,
@@ -36,11 +36,11 @@ use ast.{
     Form, Expr, mkTypedForm,
     ExLit, ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock, ExApply,
     ExAbs, ExBin, ExUn, ExLet, ExLetElse, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExDefer, ExBoundary, ExExit, ExMatch, ExHandle, ExField, ExTry,
-    ExContract, ExLoopContract, EnsuresClause, FnContract,
+    ExContract, ExLoopContract, EnsuresClause, FnContract, TypeInvariantClause,
     FieldDecl, VarUnit, VarTuple, VarStruct,
     VariantDef, MethodDecl,
     ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance,
-    DefAttr, AttrExport, AttrCtor, AttrCStruct, hasAttrVerified, hasAttrOpaque, hasAttrDerived,
+    DefAttr, AttrExport, AttrCtor, AttrCStruct, AttrDerived, hasAttrVerified, hasAttrOpaque, hasAttrDerived,
     Def,
     patBoundNames, strListsExactEqual, shortSymName,
     eachChild, anyChild, anyNode, tryEachChild, mapChildren
@@ -63,6 +63,8 @@ use builtins.{isImpureContractPrim, isCFnPtrTypedIntrinsic, isFreestandingMode}
 pub use infer.unify.{
     VariantInfo,
     AdtInfo,
+    TypeInvMeta,
+    isTypeInvFnName,
     ConceptInfo,
     InstanceInfo,
     EffectOpInfo,
@@ -5749,9 +5751,185 @@ pub def formHasContractOrAssert(f: Form): Bool = match f.node {
     _ -> anyChild(f, c -> formHasContractOrAssert(c)),
 }
 
+def typeHasMutContainerInfer(ctx: InferCtx, ty: Type, visited: List String): Bool = {
+    let z = zonkType(ctx.subst, ty);
+    match z {
+        TyComp(TyCon("Cell"), _) -> true,
+        TyComp(TyCon("MutArray"), _) -> true,
+        TyTuple(es) -> any(es, e -> typeHasMutContainerInfer(ctx, e, visited)),
+        TyArr(_, _, _, _) -> false,
+        _ -> {
+            let (head, args) = unrollTyComp(z, Nil);
+            if (any(args, a -> typeHasMutContainerInfer(ctx, a, visited))) true
+            else match head {
+                TyCon(adtNm) ->
+                    if (listContainsStr(visited, adtNm)) false
+                    else match ctxGetAdt(ctx, adtNm) {
+                        Some(info) -> {
+                            let nextVis = Cons(adtNm, visited);
+                            any(info.variants, (vi: VariantInfo) ->
+                                any(vi.fieldTypes, ft -> typeHasMutContainerInfer(ctx, ft, nextVis))
+                            )
+                        },
+                        None -> false,
+                    },
+                _ -> false,
+            }
+        },
+    }
+}
+
+def isMutContainerReadPrim(nm: String, args: List Form, ctx: InferCtx): Bool =
+    nm == "cellGet" || nm == "$gs$cellGet" || nm == "arrayGet"
+    || (nm == "arrayLen" && match args {
+        Cons(a0, _) -> match zonkType(ctx.subst, schemeBody(a0.ty)) {
+            TyComp(TyCon("MutArray"), _) -> true,
+            _ -> false,
+        },
+        Nil -> false,
+    })
+
+def formReadsMutHeapDirect(ctx: InferCtx, mutTopVals: Map String Bool, f: Form, bound: List String): Bool =
+    anyFormScoped(f, boundMapFromList(bound), mkScopeOpts(false, false, CwOuter), (node, bnd) -> {
+        let hit = match node.node {
+            ExVar(nm) -> !boundMapIsBound(bnd, nm) && mapContains(mutTopVals, nm),
+            ExApply(callee, args) -> match callee.node {
+                ExVar(nm) -> !boundMapIsBound(bnd, nm) && isMutContainerReadPrim(nm, args, ctx),
+                _ -> false,
+            },
+            _ -> false,
+        };
+        if (hit) SaStop else SaContinue
+    })
+
+def collectDirectCallTargetsForMutRead(f: Form, bound: List String, out: Cell (List String)): Void = {
+    walkFormScoped(f, boundMapFromList(bound), mkScopeOpts(false, false, CwOuter), (node, bnd) -> {
+        match node.node {
+            ExApply(callee, _) -> match callee.node {
+                ExVar(nm) if (!boundMapIsBound(bnd, nm)) -> out <- Cons(nm, @out),
+                _ -> (),
+            },
+            _ -> (),
+        };
+        SaContinue
+    })
+}
+
+def buildReadsMutHeapSet(ctx: InferCtx, defs: List Def, mutTopVals: Map String Bool): Map String Bool = {
+    let readsMut: Map String Bool = mapNew();
+    let calls: Map String (List String) = mapNew();
+    forEach(defs, (d: Def) -> match d.item {
+        ItForm(f) -> {
+            if (formReadsMutHeapDirect(ctx, mutTopVals, f, Nil)) {
+                mapInsert(readsMut, d.ident, true)
+            };
+            let cs: Cell (List String) = cell Nil;
+            collectDirectCallTargetsForMutRead(f, Nil, cs);
+            mapInsert(calls, d.ident, @cs)
+        },
+        _ -> (),
+    });
+    let callers = reverseCalls(calls);
+    markCallers(callers, readsMut);
+    readsMut
+}
+
+def checkTypeInvImmutableExpr(
+    ctx: InferCtx,
+    bindName: String,
+    mutTopVals: Map String Bool,
+    readsMutSet: Map String Bool,
+    f: Form,
+    bound: List String
+): Result Void String = match f.node {
+    ExVar(nm) ->
+        if (nm == bindName) Ok(())
+        else if (!listContainsStr(bound, nm) && mapContains(mutTopVals, nm)) {
+            Err(formatSpanDiagHint(
+                "Purity error", f.pos,
+                "mutable global `" + prettySymbolName(nm) + "` is not allowed inside a type-level `invariant`",
+                "type-level `invariant` expressions may only depend on immutable value fields and pure expressions"
+            ))
+        } else if (typeHasMutContainerInfer(ctx, schemeBody(f.ty), Nil)) {
+            Err(formatSpanDiagHint(
+                "Purity error", f.pos,
+                "mutable value `" + prettySymbolName(nm) + "` cannot be referenced inside a type-level `invariant`",
+                "type-level `invariant` expressions may only reference immutable value fields"
+            ))
+        } else Ok(()),
+    ExField(base, fld) ->
+        if (typeHasMutContainerInfer(ctx, schemeBody(f.ty), Nil)) {
+            Err(formatSpanDiagHint(
+                "Purity error", f.pos,
+                "mutable field `." + fld + "` cannot be referenced inside a type-level `invariant`",
+                "type-level `invariant` expressions may only reference immutable value fields"
+            ))
+        } else match base.node {
+            ExVar(vn) if (vn == bindName) -> Ok(()),
+            _ -> checkTypeInvImmutableExpr(ctx, bindName, mutTopVals, readsMutSet, base, bound),
+        },
+    ExApply(callee, args) -> {
+        match callee.node {
+            ExVar(nm) if (!listContainsStr(bound, nm)) ->
+                if (isMutContainerReadPrim(nm, args, ctx)) {
+                    Err(formatSpanDiagHint(
+                        "Purity error", f.pos,
+                        "mutable container read `" + nm + "` is not allowed inside a type-level `invariant`",
+                        "type-level `invariant` expressions may only depend on immutable value fields and pure expressions"
+                    ))?
+                } else if (mapContains(readsMutSet, nm)) {
+                    Err(formatSpanDiagHint(
+                        "Purity error", f.pos,
+                        "function `" + prettySymbolName(nm) + "` reads mutable state and is not allowed inside a type-level `invariant`",
+                        "type-level `invariant` expressions may only depend on immutable value fields and pure expressions"
+                    ))?
+                } else (),
+            _ -> (),
+        };
+        for a in args {
+            let a: Form = a;
+            if (typeHasMutContainerInfer(ctx, schemeBody(a.ty), Nil)) {
+                Err(formatSpanDiagHint(
+                    "Purity error", a.pos,
+                    "mutable value of type `" + typeToString(zonkType(ctx.subst, schemeBody(a.ty))) + "` cannot be passed inside a type-level `invariant`",
+                    "type-level `invariant` expressions may only reference immutable value fields"
+                ))?
+            };
+            checkTypeInvImmutableExpr(ctx, bindName, mutTopVals, readsMutSet, a, bound)?
+        };
+        Ok(())
+    },
+    ExLet(vd, v, b) -> {
+        checkTypeInvImmutableExpr(ctx, bindName, mutTopVals, readsMutSet, v, bound)?;
+        checkTypeInvImmutableExpr(ctx, bindName, mutTopVals, readsMutSet, b, Cons(vd.vname, bound))
+    },
+    ExMatch(scrut, arms) -> {
+        match scrut.node {
+            ExVar(vn) if (vn == bindName) -> (),
+            _ -> checkTypeInvImmutableExpr(ctx, bindName, mutTopVals, readsMutSet, scrut, bound)?,
+        };
+        for a in arms {
+            let a: MatchArm = a;
+            let ab = patBoundNames(a.pat, bound);
+            match a.guard {
+                Some(g) -> checkTypeInvImmutableExpr(ctx, bindName, mutTopVals, readsMutSet, g, ab)?,
+                None -> (),
+            };
+            checkTypeInvImmutableExpr(ctx, bindName, mutTopVals, readsMutSet, a.body, ab)?
+        };
+        Ok(())
+    },
+    ExAbs(ps, _, _, b) -> {
+        let nb = extendBoundWithVarDecls(ps, bound);
+        checkTypeInvImmutableExpr(ctx, bindName, mutTopVals, readsMutSet, b, nb)
+    },
+    _ -> tryEachChild(f, c -> checkTypeInvImmutableExpr(ctx, bindName, mutTopVals, readsMutSet, c, bound)),
+}
+
 def checkAllContractPurityWithCache(ctx: InferCtx, defs: List Def, skipDefs: Map String Bool, ccOpt: Option CheckCacheCtx, errsOutRev: Cell (List String)): Map String Bool = {
     let needCachePurity = match ccOpt { Some(_) -> true, None -> false };
-    let hasAnySpec = needCachePurity || any(defs, (d: Def) -> match d.item {
+    let hasTypeInvs = any(defs, (d: Def) -> !mapContains(skipDefs, d.ident) && isTypeInvFnName(d.ident));
+    let hasAnySpec = needCachePurity || hasTypeInvs || any(defs, (d: Def) -> match d.item {
         ItForm(f) if (!mapContains(skipDefs, d.ident)) -> formHasContractOrAssert(f),
         _ -> false,
     });
@@ -5760,12 +5938,18 @@ def checkAllContractPurityWithCache(ctx: InferCtx, defs: List Def, skipDefs: Map
     let nDefs = listLen(defs);
     let userDefs: Map String Bool = mapWithCapacity(nDefs);
     let topVals: Map String Bool = mapWithCapacity(if (nDefs > 64) nDefs / 4 else 16);
+    let mutTopVals: Map String Bool = mapNew();
     forEach(defs, (d: Def) -> match d.item {
         ItForm(f) -> {
             mapInsert(userDefs, d.ident, true);
             match f.node {
                 ExAbs(_, _, _, _) -> (),
-                _ -> mapInsert(topVals, d.ident, true),
+                _ -> {
+                    mapInsert(topVals, d.ident, true);
+                    if (hasTypeInvs && typeHasMutContainerInfer(ctx, schemeBody(f.ty), Nil)) {
+                        mapInsert(mutTopVals, d.ident, true)
+                    }
+                },
             }
         },
         ItExtern(_, _, _, _) -> mapInsert(userDefs, d.ident, true),
@@ -5773,6 +5957,7 @@ def checkAllContractPurityWithCache(ctx: InferCtx, defs: List Def, skipDefs: Map
     });
     let valMethods = buildConceptValueMethodSet(ctx, userDefs);
     let impure = buildImpureFnSetWithCache(ctx, userDefs, valMethods, topVals, defs, skipDefs, ccOpt);
+    let readsMutSet = if (hasTypeInvs) buildReadsMutHeapSet(ctx, defs, mutTopVals) else mapNew();
     forEach(defs, (d: Def) -> match d.item {
         ItForm(f) if (!mapContains(skipDefs, d.ident)) -> {
             let env = PurityEnv {
@@ -5783,9 +5968,25 @@ def checkAllContractPurityWithCache(ctx: InferCtx, defs: List Def, skipDefs: Map
                 peTopVals: topVals,
                 peFnTypeParams: schemeTypeParams(f.ty),
             };
-            match checkContractExprCtx(env, Nil, PmBody, Nil, f) {
-                Ok(()) -> (),
-                Err(e) -> errsOutRev <- Cons(e, @errsOutRev),
+            if (isTypeInvFnName(d.ident)) {
+                match f.node {
+                    ExAbs(Cons(pvd, _), _, _, invBody) -> {
+                        let pRes = checkContractExprCtx(env, Nil, PmSpec(true), [pvd.vname], invBody);
+                        match pRes {
+                            Err(e) -> errsOutRev <- Cons(e, @errsOutRev),
+                            Ok(()) -> match checkTypeInvImmutableExpr(ctx, pvd.vname, mutTopVals, readsMutSet, invBody, [pvd.vname]) {
+                                Ok(()) -> (),
+                                Err(e) -> errsOutRev <- Cons(e, @errsOutRev),
+                            },
+                        }
+                    },
+                    _ -> (),
+                }
+            } else {
+                match checkContractExprCtx(env, Nil, PmBody, Nil, f) {
+                    Ok(()) -> (),
+                    Err(e) -> errsOutRev <- Cons(e, @errsOutRev),
+                }
             }
         },
         _ -> (),
@@ -5859,7 +6060,7 @@ def sealInvNestedModeAdtInType(ctx: InferCtx, modeParam: String, ty: Type, inMut
 def sealInvNestedModeAdtFields(ctx: InferCtx, baseMap: Map String Scheme, rawDefs: List Def): Void = {
     let pendingAdtsRev: Cell (List (String, AdtInfo, List (String, Scheme))) = cell Nil;
     forEach(rawDefs, (d: Def) -> match d.item {
-        ItAlg(_, _) if (ctxIsModeAdt(ctx, d.ident)) -> match ctxGetAdt(ctx, d.ident) {
+        ItAlg(_, _, _) if (ctxIsModeAdt(ctx, d.ident)) -> match ctxGetAdt(ctx, d.ident) {
             Some(ainfo) -> {
                 let modeParam = match ainfo.typeParams { Cons(p0, _) -> p0, Nil -> ".$m_adt" };
                 let anyChanged = cell false;
@@ -5917,7 +6118,7 @@ def sealInvNestedModeAdtFields(ctx: InferCtx, baseMap: Map String Scheme, rawDef
 
 def precomputeRawAdtMutInfo(ctx: InferCtx, rawDefs: List Def): Void = {
     forEach(rawDefs, (d: Def) -> match d.item {
-        ItAlg(userTparams, variants) -> {
+        ItAlg(userTparams, variants, _) -> {
             let tparams =
                 if (mapContains(ctx.mutModeAdtSet, d.ident)) Cons(".$m_adt", userTparams)
                 else userTparams;
@@ -5991,7 +6192,7 @@ def computeModeAdts(ctx: InferCtx, rawDefs: List Def): Void = {
     while (@changed) {
         changed <- false;
         forEach(rawDefs, (d: Def) -> match d.item {
-            ItAlg(_, variants) if (!mapContains(ctx.mutModeAdtSet, d.ident) && variantsNeedMode(ctx, variants)) -> {
+            ItAlg(_, variants, _) if (!mapContains(ctx.mutModeAdtSet, d.ident) && variantsNeedMode(ctx, variants)) -> {
                 mapInsert(ctx.mutModeAdtSet, d.ident, true);
                 changed <- true
             },
@@ -6038,7 +6239,7 @@ def preSeedRawAdtKinds(
     adtParamKindMaps: Map String (List (String, Kind))
 ): Void = {
     forEach(rawDefs, (d: Def) -> match d.item {
-        ItAlg(_, _) -> match (mapGet(ctx.mutRawAdtFields, d.ident), mapGet(adtParamKindMaps, d.ident)) {
+        ItAlg(_, _, _) -> match (mapGet(ctx.mutRawAdtFields, d.ident), mapGet(adtParamKindMaps, d.ident)) {
             (Some((_, fieldTypes)), Some(pairs)) -> {
                 let tvKinds: Map String Kind = mapNew();
                 forEach(pairs, pair -> { let (pn, pk) = pair; mapInsert(tvKinds, pn, pk) });
@@ -6052,7 +6253,7 @@ def preSeedRawAdtKinds(
         _ -> (),
     });
     forEach(rawDefs, (d: Def) -> match d.item {
-        ItAlg(_, _) -> match mapGet(adtParamKindMaps, d.ident) {
+        ItAlg(_, _, _) -> match mapGet(adtParamKindMaps, d.ident) {
             Some(pairs) -> {
                 let pksFinal = listMap(pairs, pair -> {
                     let (_, pk) = pair;
@@ -6071,7 +6272,7 @@ def inferPass1Aliases(ctx: InferCtx, rawDefs: List Def): Result Void String = {
         { for d in rawDefs { let d: Def = d; let _ = (match d.item {
             ItAlias(_, _) if (d.ident == "UInt16" || d.ident == "CArray") ->
                 Err(typeErr(d.dpos, "Cannot redeclare built-in freestanding type '" + d.ident + "'")),
-            ItAlg(_, _) if (d.ident == "UInt16" || d.ident == "CArray") ->
+            ItAlg(_, _, _) if (d.ident == "UInt16" || d.ident == "CArray") ->
                 Err(typeErr(d.dpos, "Cannot redeclare built-in freestanding type '" + d.ident + "'")),
             _ -> Ok(()),
         })?; }; () }
@@ -6089,7 +6290,7 @@ def inferPass1Aliases(ctx: InferCtx, rawDefs: List Def): Result Void String = {
             mapInsert(aliasParamKindMaps, d.ident, pPairs);
             aliasNamesRev <- Cons((d.ident, ps, d.dpos), @aliasNamesRev)
         },
-        ItAlg(ps, variants) -> {
+        ItAlg(ps, variants, _) -> {
             if (d.dpos.fileId > 0 && !diagIsBuiltinFile(d.dpos.fileId)) {
                 let typeShort = shortSymName(d.ident);
                 forEach(variants, (v: VariantDef) -> {
@@ -8327,7 +8528,7 @@ def inferPass2Adts(ctx: InferCtx, baseMap: Map String Scheme, rawDefs: List Def)
     // (`desugarTypeAliases` -> `adtParamAcceptsPartial`) observes complete cross-ADT kinds,
     // then expand all ADT variant field declarations before authoritative kind solving.
     forEach(rawDefs, (d: Def) -> match d.item {
-        ItAlg(_, _) ->
+        ItAlg(_, _, _) ->
             if (mapContains(ctx.mutModeAdtSet, d.ident)) {
                 match mapGet(ctx.mutTyConKinds, d.ident) {
                     Some(prevK) -> mapInsert(ctx.mutTyConKinds, d.ident, buildArrowKind([KCap], prevK)),
@@ -8338,7 +8539,7 @@ def inferPass2Adts(ctx: InferCtx, baseMap: Map String Scheme, rawDefs: List Def)
     });
     let expandedAdtsRev: Cell (List (Def, List String, List String, List VariantInfo)) = cell Nil;
     { for d in rawDefs { let d: Def = d; let _ = (match d.item {
-        ItAlg(userTparams, variants) -> {
+        ItAlg(userTparams, variants, _) -> {
             let hasMode = mapContains(ctx.mutModeAdtSet, d.ident);
             let tparams = if (hasMode) Cons(".$m_adt", userTparams) else userTparams;
             let fixedModeOpt: Option Type = if (hasMode) Some(TyVar(".$m_adt")) else None;
@@ -9485,7 +9686,7 @@ def checkCStructFieldList(ctx: InferCtx, ts: List Type, visiting: List String, s
 def validateAllCStructs(ctx: InferCtx, defs: List Def): Result Void String =
     { for d in defs { let d: Def = d; let _ = {
         match d.item {
-            ItAlg(_, _) ->
+            ItAlg(_, _, _) ->
                 if (hasAttrCStruct(d.attrs)) {
                     match mapGet(ctx.mutAdtReg, d.ident) {
                         Some(ai) -> match ai.variants {
@@ -9709,7 +9910,7 @@ def mergeSchemeSourceArrowCaps(ctx: InferCtx, scm: Scheme, rawSrcTy: Type): Sche
     ScmSlot -> ScmSlot,
 }
 
-def eraseInferOutputWithSkip(ctx: InferCtx, rawSrcDefs: List Def, rawOutDefs: List Def, skipDefs: Map String Bool, alreadyErased: Bool, skipBodyErase: Bool): InferOutput = {
+def eraseInferOutputWithSkip(ctx: InferCtx, rawSrcDefs: List Def, rawOutDefs: List Def, skipDefs: Map String Bool, alreadyErased: Bool, skipBodyErase: Bool, adtInvs: Map String (List TypeInvMeta)): InferOutput = {
     let keepEffs = @ctx.mutEffectsActive;
     let mset = ctx.mutModeAdtSet;
     let autoSet = buildAutoConceptSet(ctx);
@@ -9879,6 +10080,8 @@ def eraseInferOutputWithSkip(ctx: InferCtx, rawSrcDefs: List Def, rawOutDefs: Li
         defs: edefs,
         adtReg: eAdtReg,
         adtNames: ctx.mutAdtNames,
+        adtInvs: adtInvs,
+        defModOwner: ctx.mutDefModOwner,
         conceptReg: eConceptReg,
         instanceReg: eInsts,
         constraintInstances: eConstraintInsts,
@@ -10916,6 +11119,67 @@ pub def inferDocDerivedParamNames(rawDefs: List Def, targetFilePath: String): Re
     Ok(out)
 }
 
+def synthesizeTypeInvariantDefs(ctx: InferCtx, rawDefs: List Def): (List Def, Map String (List TypeInvMeta)) = {
+    let synthRev: Cell (List Def) = cell Nil;
+    let adtInvs: Map String (List TypeInvMeta) = mapNew();
+    forEach(rawDefs, (d: Def) -> match d.item {
+        ItAlg(_, _, invs) if (match invs { Cons(_, _) -> true, Nil -> false }) ->
+            match mapGet(ctx.mutAdtReg, d.ident) {
+                Some(ai) -> {
+                    let paramVars = listMap(ai.typeParams, TyVar);
+                    let selfTy = composeTypes(Cons(TyCon(d.ident), paramVars));
+                    let modPfx = modulePrefixOf(d.ident);
+                    let fnPrefix =
+                        if (strStartsWith(d.ident, "$root.")) "$root."
+                        else if (strLen(modPfx) > 0) modPfx + "."
+                        else "";
+                    let shortNm = shortSymName(d.ident);
+                    let fnTy = TyArr(TyVoid, tyEffEmpty(), [selfTy], TyCon("Bool"));
+                    let invScm = match ai.typeParams {
+                        Nil -> ScmMono(fnTy),
+                        tps -> ScmPoly(tps, fnTy),
+                    };
+                    let metasRev: Cell (List TypeInvMeta) = cell Nil;
+                    let idxCell = cell 0;
+                    forEach(invs, (ic: TypeInvariantClause) -> {
+                        let idx = @idxCell;
+                        idxCell <- idx + 1;
+                        let invFnName = fnPrefix + "__sdr_type_inv$" + shortNm + "$" + intToStr(idx);
+                        mapInsert(ctx.mutDefModOwner, invFnName, modPfx);
+                        let absForm = Form {
+                            pos: ic.tiSpan,
+                            ty: ScmSlot,
+                            annot: Some(invScm),
+                            node: ExAbs(
+                                [VarDecl { vname: ic.tiBind, vscm: ScmSlot }],
+                                None,
+                                None,
+                                ic.tiExpr
+                            ),
+                        };
+                        synthRev <- Cons(Def {
+                            ident: invFnName,
+                            dpos: ic.tiSpan,
+                            vis: VisPrivate,
+                            attrs: [AttrDerived],
+                            item: ItForm(absForm),
+                        }, @synthRev);
+                        metasRev <- Cons(TypeInvMeta {
+                            timAdt: d.ident,
+                            timFn: invFnName,
+                            timSpan: ic.tiSpan,
+                            timBind: ic.tiBind,
+                        }, @metasRev)
+                    });
+                    mapInsert(adtInvs, d.ident, listRev(@metasRev))
+                },
+                None -> (),
+            },
+        _ -> (),
+    });
+    (listRev(@synthRev), adtInvs)
+}
+
 def inferProgramOnceEx(
     rawDefs: List Def,
     ccOpt: Option CheckCacheCtx,
@@ -10951,7 +11215,9 @@ def inferProgramOnceEx(
     });
 
     inferPass3Concepts(ctx, baseMap, rawDefs)?;
-    let synth = inferPass4Instances(ctx, rawDefs)?;
+    let synthInsts = inferPass4Instances(ctx, rawDefs)?;
+    let (synthTypeInvs, adtInvs) = synthesizeTypeInvariantDefs(ctx, rawDefs);
+    let synth = listAppend(synthInsts, synthTypeInvs);
     ctx.mutAutoConceptOk <- Some(mapNew());
     let allDefs = listAppend(rawDefs, synth);
     let tP14 = if (tPh) monotonicNanos() else 0;
@@ -11069,7 +11335,7 @@ def inferProgramOnceEx(
     };
     let canParallel = resolveWorkerMaxJobs() > 1 && listLen(allDefs) >= 64;
     let outRes = if (!canParallel) {
-        inferProgramPass6And7(ctx, baseMap, allDefs, expandedAnnots, expandedRetCaps, pass5ErrsByIdent, expandedExterns, explicitSkipAnnots, ccOpt, false, forCheck)
+        inferProgramPass6And7(ctx, baseMap, allDefs, expandedAnnots, expandedRetCaps, pass5ErrsByIdent, expandedExterns, explicitSkipAnnots, ccOpt, false, forCheck, adtInvs)
     } else {
         let snapUnique = @ctx.unique;
         let snapKindUnique = @ctx.kindUnique;
@@ -11077,7 +11343,7 @@ def inferProgramOnceEx(
         let snapBaseEntries = mapEntries(baseMap);
         let snapErrState = diagSnapshotErrorState();
         let snapStubTouched = match ccOpt { Some(cc) -> @cc.ccStubTouched, None -> false };
-        match inferProgramPass6And7(ctx, baseMap, allDefs, expandedAnnots, expandedRetCaps, pass5ErrsByIdent, expandedExterns, explicitSkipAnnots, ccOpt, true, forCheck) {
+        match inferProgramPass6And7(ctx, baseMap, allDefs, expandedAnnots, expandedRetCaps, pass5ErrsByIdent, expandedExterns, explicitSkipAnnots, ccOpt, true, forCheck, adtInvs) {
             Err("__par_named_leak_retry__") -> {
                 diagRestoreErrorState(snapErrState);
                 let nWarn = vecLen(snapWarnedDepEntries);
@@ -11098,7 +11364,7 @@ def inferProgramOnceEx(
                 };
                 let retryCtx = cloneInferCtxForPass6Retry(ctx, snapUnique, snapKindUnique, snapWarnedDep);
                 forEach(ccOpt, (cc: CheckCacheCtx) -> { cc.ccStubTouched <- snapStubTouched });
-                inferProgramPass6And7(retryCtx, snapBaseMap, allDefs, expandedAnnots, expandedRetCaps, pass5ErrsByIdent, expandedExterns, explicitSkipAnnots, ccOpt, false, forCheck)
+                inferProgramPass6And7(retryCtx, snapBaseMap, allDefs, expandedAnnots, expandedRetCaps, pass5ErrsByIdent, expandedExterns, explicitSkipAnnots, ccOpt, false, forCheck, adtInvs)
             },
             other -> other,
         }
@@ -11368,7 +11634,8 @@ def inferProgramPass6And7(
     explicitSkipAnnots: Map String Scheme,
     ccOpt: Option CheckCacheCtx,
     allowParallel: Bool,
-    forCheck: Bool
+    forCheck: Bool,
+    adtInvs: Map String (List TypeInvMeta)
 ): Result InferOutput String = {
     let tPh = match getEnv("SIDRA_TIME_PHASES") { Some("1") -> true, _ -> false };
     let tP6Start = if (tPh) monotonicNanos() else 0;
@@ -13935,7 +14202,7 @@ def inferProgramPass6And7(
                     None -> forCheck,
                 }
                 && !isFreestandingMode();
-            let out = eraseInferOutputWithSkip(ctx, allDefs, finalDefs, actuallySkipped, isAlreadyErased, skipBodyErase);
+            let out = eraseInferOutputWithSkip(ctx, allDefs, finalDefs, actuallySkipped, isAlreadyErased, skipBodyErase, adtInvs);
             if (tPh) eprintLn("[phase] post_pass7_erase_ms=" + intToStr((monotonicNanos() - tP7End) / 1000000));
             forEach(ccOpt, (cc: CheckCacheCtx) -> cc.ccOnErasedDefs(out.defs));
             Ok(out)

@@ -25,7 +25,7 @@ use ast.{
     Plate, eachChild, anyChild, mapChildren
 }
 use infer.{
-    InstanceInfo,
+    AdtInfo, VariantInfo, TypeInvMeta, isTypeInvFnName, InstanceInfo,
     mangleType, applyExplicitSubst, buildPairMap, canMatchInstancePatList, matchInstancePatList
 }
 use infer.unify.{InferCtx, newConcreteQueryInferCtx, instancesForConcept, substLen}
@@ -39,9 +39,9 @@ use core.ir.{
     FunDef, withFunBody, GlobalValDef,
     Instantiation, mkInst,
     isTypeConcrete, isTypeListConcrete, isBuiltinBinOpPrimitive, isBuiltinUnOpPrimitive,
-    defaultPhantomType, unifyTypesInto, unifyEffRowsInto, canonicalizeEffRowCore, typeHeadName,
+    defaultPhantomType, unifyTypesInto, unifyEffRowsInto, canonicalizeEffRowCore, typeHeadName, adtHeadAndArgs,
     applySchemeSubst, sanitizePhantomTerm,
-    ContractKeep,
+    ContractKeep, ContractCheck,
     RstSpec, RstRejected, MonoReplCtx,
     KCtx, kInstancesForConcept
 }
@@ -941,6 +941,9 @@ def materializeSpecialization(ctx: KCtx, inst: Instantiation): List String =
                 if (mapContains(ctx.kVerifiedFns, inst.instFn)) {
                     mapInsert(ctx.kVerifiedFns, inst.instMangled, true)
                 };
+                if (mapContains(ctx.kPubFns, inst.instFn)) {
+                    mapInsert(ctx.kPubFns, inst.instMangled, true)
+                };
                 mapInsert(ctx.kTopDirect, inst.instMangled, inst.instMangled);
                 mapInsert(ctx.kGlobalFns, inst.instMangled, specFn);
                 vecPush(ctx.kAllFnNames, inst.instMangled);
@@ -1746,6 +1749,7 @@ pub def runMonomorphizationWorklist(ctx: KCtx): (Map String FunDef, List String,
                 if (!mapContains(templateClosures, fnm)
                     && !strStartsWith(fnm, "__inst_")
                     && !strStartsWith(fnm, "$derive")
+                    && !isTypeInvFnName(fnm)
                     && !mapContains(ctx.kInstantiatedPoly, fnm)) {
                     forEach(mapGet(ctx.kGlobalFns, fnm), (fd: FunDef) -> match schemeTypeParams(fd.fnScm) {
                         Cons(_, _) if (isUserSourceFileForSeed(fd.fnSpan.fileId)) -> {
@@ -1765,6 +1769,93 @@ pub def runMonomorphizationWorklist(ctx: KCtx): (Map String FunDef, List String,
             drainWorklist()
         },
         _ -> (),
+    };
+
+    // In `keep` (`sidra verify`) and `check` (`--contracts=check`) modes, specialize generic
+    // `pub opaque data` invariant predicates for every concrete ADT instantiation reachable in
+    // the monomorphized program (including transitive ADT fields).
+    let needTypeInvSpecs = match ctx.kContractMode {
+        ContractKeep -> true,
+        ContractCheck -> true,
+        _ -> false,
+    };
+    if (needTypeInvSpecs && mapLen(ctx.kAdtInvs) > 0) {
+        let seenTyKeys: Map String Bool = mapNew();
+        let scannedFns: Map String Bool = mapNew();
+        let invSpecsRev: Cell (List Instantiation) = cell Nil;
+        let scanTypeForInvs = (rawTy: Type) -> {
+            let ty = defaultPhantomType(rawTy);
+            if (isTypeConcrete(ty)) {
+                let tk = mangleType(ty);
+                if (!mapContains(seenTyKeys, tk)) {
+                    mapInsert(seenTyKeys, tk, true);
+                    match ty {
+                        TyTuple(es) -> forEach(es, scanTypeForInvs),
+                        TyArr(_, _, ps, rt) -> { forEach(ps, scanTypeForInvs); scanTypeForInvs(rt) },
+                        _ -> {
+                            let (hOpt, targs) = adtHeadAndArgs(ty);
+                            forEach(targs, scanTypeForInvs);
+                            match hOpt {
+                                Some(adtNm) -> {
+                                    forEach(mapGet(ctx.kAdtInvs, adtNm), (metas: List TypeInvMeta) ->
+                                        if (match targs { Cons(_, _) -> true, Nil -> false } && isTypeListConcrete(targs)) {
+                                            forEach(metas, (tim: TypeInvMeta) ->
+                                                invSpecsRev <- Cons(mkInst(tim.timFn, targs), @invSpecsRev)
+                                            )
+                                        }
+                                    );
+                                    forEach(mapGet(ctx.kAdtReg, adtNm), (ai: AdtInfo) -> {
+                                        let sub = buildPairMap(ai.typeParams, targs);
+                                        forEach(ai.variants, (vi: VariantInfo) ->
+                                            forEach(vi.fieldTypes, ft ->
+                                                scanTypeForInvs(applyExplicitSubst(ft, sub))
+                                            )
+                                        )
+                                    })
+                                },
+                                None -> (),
+                            }
+                        },
+                    }
+                }
+            }
+        };
+        let scanTermForInvs = (tm: TaggedTerm) -> {
+            scanTypeForInvs(schemeBody(tm.tscm));
+            eachChild(tm, scanTermForInvs)
+        };
+        forEach(newGlobals, (g: GlobalValDef) -> {
+            scanTypeForInvs(g.gvTy);
+            scanTermForInvs(g.gvInit)
+        });
+        let rounds = cell 0;
+        let more = cell true;
+        while (@more && @rounds < 8) {
+            rounds <- @rounds + 1;
+            invSpecsRev <- Nil;
+            let idx = cell 0;
+            let nAll = vecLen(ctx.kAllFnNames);
+            while (@idx < nAll) {
+                let fnm = vecGetOr(ctx.kAllFnNames, @idx, "");
+                if (mapContains(processed, fnm) && !mapContains(scannedFns, fnm)) {
+                    mapInsert(scannedFns, fnm, true);
+                    forEach(mapGet(ctx.kGlobalFns, fnm), (fd: FunDef) -> {
+                        scanTypeForInvs(schemeBody(fd.fnScm));
+                        forEach(fd.fnParams, (p: VarDecl) -> scanTypeForInvs(schemeBody(p.vscm)));
+                        forEach(fd.fnFvs, (fv: VarDecl) -> scanTypeForInvs(schemeBody(fv.vscm)));
+                        scanTermForInvs(fd.fnBody)
+                    })
+                };
+                idx <- @idx + 1
+            };
+            match @invSpecsRev {
+                Nil -> more <- false,
+                specs -> {
+                    enqueueDiscoveredSpecs(ctx, "", emptySpan(), listRev(specs), createdSpecs, queue, specParent, specOrig, specArgsDisp);
+                    drainWorklist()
+                },
+            }
+        }
     };
 
     // Keep only concrete monomorphic functions, sorted deterministically by name!
