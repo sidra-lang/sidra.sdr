@@ -7766,6 +7766,58 @@ def test_verify_v2_phase4_protocol_lean(sidra: str, runtime: str, z3_bin: str) -
         dsr = json.loads(rsr.stdout)
         assert dsr["ok"] is True and dsr["obligations"][0]["reason"] == "protocol_proved_bounded", dsr
 
+        # R3 P1 (Part 4A): Conditional record field in first `requires` + `1 / s != 0` in second `requires`
+        # must NOT let later guard's `gok = false` relax the first guard's field equality!
+        seq_rec_split = tmp / "proto_r3_p1_record_split.sdr"
+        seq_rec_split.write_text(
+            "data Gate { enabled: Bool }\n"
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_div(s: Int): Int\n"
+            "    requires (if (s == 0) Gate { enabled: false } else Gate { enabled: true }).enabled\n"
+            "    requires 1 / s != 0\n"
+            "= s\n"
+            "def protocolInvariant(s: Int): Bool = s == 0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        seq_rec_joined = tmp / "proto_r3_p1_record_joined.sdr"
+        seq_rec_joined.write_text(
+            "data Gate { enabled: Bool }\n"
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_div(s: Int): Int\n"
+            "    requires (if (s == 0) Gate { enabled: false } else Gate { enabled: true }).enabled && 1 / s != 0\n"
+            "= s\n"
+            "def protocolInvariant(s: Int): Bool = s == 0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        for tag, pf in (("split", seq_rec_split), ("joined", seq_rec_joined)):
+            rrec = run([sidra, "verify", "--no-project", "--protocol", "--steps", "1", "--json", "--no-cache", "--solver", z3_bin, str(pf)])
+            assert rrec.returncode == 0, (tag, rrec.stdout, rrec.stderr)
+            drec = json.loads(rrec.stdout)
+            assert drec["ok"] is True and drec["obligations"][0]["reason"] == "protocol_proved_bounded", (tag, drec)
+
+        # Reachable guard division-by-zero control must STILL be caught!
+        seq_rec_live_div = tmp / "proto_r3_p1_record_live_div.sdr"
+        seq_rec_live_div.write_text(
+            "data Gate { enabled: Bool }\n"
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_div(s: Int): Int\n"
+            "    requires (if (s == 0) Gate { enabled: true } else Gate { enabled: false }).enabled\n"
+            "    requires 1 / s != 0\n"
+            "= s\n"
+            "def protocolInvariant(s: Int): Bool = s == 0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        rlive = run([sidra, "verify", "--no-project", "--protocol", "--steps", "1", "--json", "--no-cache", "--solver", z3_bin, str(seq_rec_live_div)])
+        assert rlive.returncode == 1, (rlive.stdout, rlive.stderr)
+        dlive = json.loads(rlive.stdout)
+        assert dlive["obligations"][0]["reason"] == "protocol_guard_error" and "div_by_zero" in dlive["obligations"][0]["message"], dlive
+
         # ------------------------------------------------------------------
         # 4A-12 (R2 P2-1): Error detail must report ACTUAL failing obligation
         # ------------------------------------------------------------------
@@ -8125,6 +8177,23 @@ def test_verify_v2_phase4_protocol_lean(sidra: str, runtime: str, z3_bin: str) -
             assert r_pure_chk.returncode == 0, (r_pure_chk.stdout, r_pure_chk.stderr)
             d_pure_chk = json.loads(r_pure_chk.stdout)
             assert d_pure_chk["ok"] is True and d_pure_chk["proved"] == 1 and d_pure_chk["failed"] == 0, d_pure_chk
+
+            # R3 P1 (Part 4B): Re-running `--fn alwaysOk --emit-lean <same dir>` MUST preserve the completed
+            # proof file byte-for-byte (never overwriting it with `by sorry`), and `--check-lean-lock` stays green!
+            bytes_before = (pure_dir / p_rel).read_bytes()
+            r_reemit = run([
+                sidra, "verify", "--no-project", "--fn", "alwaysOk", "--emit-lean", str(pe_emit),
+                "--json", "--no-cache", "--solver", str(z3_unk), str(pure_sdr),
+            ], env=env_lean)
+            assert r_reemit.returncode == 1, (r_reemit.stdout, r_reemit.stderr)
+            d_reemit = json.loads(r_reemit.stdout)
+            assert d_reemit["obligations"][0]["reason"] == "lean4_lockfile_unverified", d_reemit
+            assert d_reemit["lean_emitted"][0]["skipped_existing"] is True, d_reemit
+            assert (pure_dir / p_rel).read_bytes() == bytes_before, "existing Lean proof file was overwritten!"
+            r_pure_chk_after = run([sidra, "verify", "--no-project", "--check-lean-lock", "--json", str(pure_sdr)], env=env_lean)
+            assert r_pure_chk_after.returncode == 0, (r_pure_chk_after.stdout, r_pure_chk_after.stderr)
+            assert json.loads(r_pure_chk_after.stdout)["ok"] is True, r_pure_chk_after.stdout
+
             # Verify lock rejects nonexistent obligation!
             (pure_dir / "sidra.proof.lock").write_text(
                 json.dumps({"schema_version": 1, "proofs": [{
