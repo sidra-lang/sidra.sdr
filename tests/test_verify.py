@@ -7149,6 +7149,9 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
         r_p1_1 = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(p1_1_f)])
         assert r_p1_1.returncode == 1, r_p1_1.stdout
         v_p1_1 = {s["fn"]: s["verdict"] for s in json.loads(r_p1_1.stdout)["fn_summaries"]}
+        assert v_p1_1["setInner"] == "proved", v_p1_1
+        assert v_p1_1["pushInnerVec"] == "proved", v_p1_1
+        assert v_p1_1["insertInnerMap"] == "proved", v_p1_1
         assert v_p1_1["readAfter"] == "refuted", v_p1_1
         assert v_p1_1["readAfterVec"] == "refuted", v_p1_1
         assert v_p1_1["readAfterMap"] == "refuted", v_p1_1
@@ -7176,9 +7179,15 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
         p1_2_n = tmp / "p3_r1_p1_2_nothing_global.sdr"
         p1_2_n.write_text(
             "def shared: Cell Int = cell 0\n"
+            "verified def readsShared(): Int\n"
+            "    modifies ()\n"
+            "= @shared\n"
             "verified def writesSharedNothing(): Void\n"
             "    modifies nothing\n"
             "= shared <- 1\n"
+            "verified def badSetOtherInner(outer: Cell (Cell Int), other: Cell (Cell Int)): Void\n"
+            "    modifies outer\n"
+            "= { let inner = @other; inner <- 1 }\n"
             "verified def localOnlyEmpty(): Int\n"
             "    modifies ()\n"
             "= { let c = cell 0; c <- 5; @c }\n"
@@ -7189,16 +7198,22 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
         r_p1_2n = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(p1_2_n)])
         assert r_p1_2n.returncode == 1, r_p1_2n.stdout
         v_p1_2n = {s["fn"]: s["verdict"] for s in json.loads(r_p1_2n.stdout)["fn_summaries"]}
+        assert v_p1_2n["readsShared"] == "proved", v_p1_2n
         assert v_p1_2n["writesSharedNothing"] == "refuted", v_p1_2n
+        assert v_p1_2n["badSetOtherInner"] == "refuted", v_p1_2n
         assert v_p1_2n["localOnlyEmpty"] == "proved", v_p1_2n
 
         # P1-3: Contextual `modifies` must not break `boundary modifies { exit modifies 7 }`
+        # or ordinary type-argument identifiers like `Option modifies`
         p1_3_f = tmp / "p3_r1_p1_3_boundary.sdr"
         p1_3_f.write_text(
+            "use std.option.{Option, None}\n"
             "def f(): Int = boundary modifies {\n"
             "    exit modifies 7\n"
             "}\n"
-            "def main(): Void = putNumber(f())\n",
+            "def consume(x: Option modifies): Void = ()\n"
+            "def retModifies(): Option modifies = None\n"
+            "def main(): Void = { consume(retModifies()); putNumber(f()) }\n",
             encoding="utf-8",
             newline="\n",
         )
@@ -7326,7 +7341,7 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
             r_p1_5_rt.stdout, r_p1_5_rt.stderr
         )
 
-        # Mutators and user-defined impure `mapContains` MUST remain rejected in contracts
+        # Mutators, non-scalar `Hash`/`Eq` map lookups, and user-defined impure `mapContains` MUST remain rejected in contracts
         for bad_idx, bad_src in enumerate([
             "use std.map.{Map, mapInsert}\nverified def f(m: Map Int Int): Void requires { mapInsert(m, 1, 2); true } = ()\ndef main(): Void = ()\n",
             "use std.map.{Map, mapRemove}\nverified def f(m: Map Int Int): Void requires mapRemove(m, 1) = ()\ndef main(): Void = ()\n",
@@ -7336,6 +7351,8 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
             "use std.vec.{Vec, vecSet}\nverified def f(v: Vec Int): Void requires { vecSet(v, 0, 1); true } = ()\ndef main(): Void = ()\n",
             "use std.vec.{Vec, vecClear}\nverified def f(v: Vec Int): Void requires { vecClear(v); true } = ()\ndef main(): Void = ()\n",
             "def mapContains(x: Int): Bool = { let c = cell x; c <- 1; @c == 1 }\nverified def f(x: Int): Void requires mapContains(x) = ()\ndef main(): Void = ()\n",
+            "use std.hash.Hash\nuse std.map.{Map, mapContains}\ndef hits: Cell Int = cell 0\ninstance Hash Float { def hash(x: Float): Int = { hits <- @hits + 1; 1 } }\nverified def f(m: Map Float Int): Void requires mapContains(m, 1.0) = ()\ndef main(): Void = ()\n",
+            "use std.hash.Hash\nuse std.option.{Some, None}\nuse std.map.{Map, mapGet}\ndef hits: Cell Int = cell 0\ninstance Hash Float { def hash(x: Float): Int = { hits <- @hits + 1; 1 } }\nverified def f(m: Map Float Int): Void requires match mapGet(m, 1.0) { Some(_) -> true, None -> false } = ()\ndef main(): Void = ()\n",
         ]):
             bf = tmp / f"p3_r1_p1_5_bad_{bad_idx}.sdr"
             bf.write_text(bad_src, encoding="utf-8", newline="\n")
