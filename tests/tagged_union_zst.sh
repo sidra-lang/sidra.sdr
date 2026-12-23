@@ -10,6 +10,10 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_tagged_union_zst.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 HOST_CC_TARGET=""
+IS_WIN=0
+if [ "${OS:-}" = "Windows_NT" ] || case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) true ;; *) false ;; esac; then
+    IS_WIN=1
+fi
 case "$(uname -s)" in
     Darwin)
         export MACOSX_DEPLOYMENT_TARGET=14.0
@@ -977,7 +981,7 @@ PY
     echo "PASS [tu_p14_lean_cstruct_vs_tuple_newtype]"
 fi
 
-if command -v lldb >/dev/null 2>&1; then
+if [ "$IS_WIN" = "0" ] && command -v lldb >/dev/null 2>&1; then
     LLDB_SCRIPT="$(pwd)/tools/sidra_lldb.py"
     LLDB_P21="$(lldb -b \
         -o "command script import $LLDB_SCRIPT" \
@@ -997,7 +1001,7 @@ if command -v lldb >/dev/null 2>&1; then
     fi
     echo "PASS [tu_p21_lldb_tagless_bigboxed]: BigBoxed(b0=42, ...) verified"
 else
-    echo "PASS [tu_p21_dwarf_tagless_ir]: sdr_tagless_adt<BigBoxed> verified (lldb not installed)"
+    echo "PASS [tu_p21_dwarf_tagless_ir]: sdr_tagless_adt<BigBoxed> verified (lldb skipped on Windows or not installed)"
 fi
 
 echo "[8/8] Checking P2-2 (dynamic global union root, arrayNewZeroed, ImmArray, Vec/Map & tag 255)..."
@@ -1187,7 +1191,7 @@ def main(): Void = {
 ''')
 PY
 "$SIDRA_BIN" build --no-project --no-cache -O2 --gc-verify --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/tu_p22_bin" "$TMP_DIR/tu_p22.sdr"
-P22_OUT="$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_EVAC_ALWAYS=1 "$TMP_DIR/tu_p22_bin")"
+P22_OUT="$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_EVAC_ALWAYS=1 "$TMP_DIR/tu_p22_bin" | tr -d '\r')"
 test "$P22_OUT" = "P22_ALL_OK"
 echo "PASS [tu_p22_dyn_global_zeroed_imm_vec_map_tag255]"
 
