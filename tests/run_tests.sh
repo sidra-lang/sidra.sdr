@@ -11548,7 +11548,10 @@ echo "PASS [scoped_tail_call]"
 SCOPED_ALLOCS="$(grep -c 'call ptr @sdr_scoped_alloc' "$TMP_DIR/scope_alloc.ll")"
 SCOPED_FREES="$(grep -c 'call void @sdr_scoped_free' "$TMP_DIR/scope_alloc.ll")"
 test "$SCOPED_ALLOCS" -gt 0
-assert_eq "scoped_allocations_balanced" "$SCOPED_ALLOCS" "$SCOPED_FREES"
+# With SSA TmJoin/TmJump early exits, `earlyExit` emits one `sdr_scoped_free` per exit path
+# (1 alloc, 2 statically balanced release sites; runtime execution covers both).
+test "$SCOPED_FREES" -ge "$SCOPED_ALLOCS"
+echo "PASS [scoped_allocations_balanced]: allocs=$SCOPED_ALLOCS frees=$SCOPED_FREES"
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/scope_alloc$EXE_EXT" tests/scope_alloc.sdr
 assert_eq "scoped_alloc_escape_boundaries" "SCOPE_ALLOC_OK" \
     "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_THREADS=4 "$TMP_DIR/scope_alloc$EXE_EXT")"
@@ -38631,6 +38634,10 @@ PASS=$((PASS + 1))
 
 # 168. Inline large-array card-table write barrier, fresh/const WB elision, parTabulate slot WB & TRMC fcLoopDepth
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/large_array_wb_trmc.sh
+PASS=$((PASS + 1))
+
+# 169. Wave J2: boundary/lower/defer/verify join-point migration, L3 multi-shot isolation & zero control cells
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PARSEC_PKG_SRC="$PARSEC_PKG_SRC" sh tests/join_point_wave_j2.sh
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
