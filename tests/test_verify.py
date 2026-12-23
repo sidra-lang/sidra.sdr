@@ -5631,6 +5631,71 @@ def test_verify_v2_phase1_qffp_and_json(sidra: str, runtime: str, z3_bin: str) -
         r_ftoi = run([sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(neg_ftoi)])
         assert r_ftoi.returncode == 1 and json.loads(r_ftoi.stdout)["failed"] == 1, r_ftoi.stdout
 
+        # Round 2 P1-1 regression: NaN bit-patterns (payload/sign) must NOT collapse under floatToBits64 / f32ToBits32
+        neg_nan_bits = tmp / "fp_neg_nan_bits.sdr"
+        neg_nan_bits.write_text(
+            "use std.math.{isNaN, isNaNF32, abs}\n"
+            "verified def negNanSameBits(x: Float): Bool\n"
+            "    requires isNaN(x)\n"
+            "    ensures r -> r\n"
+            "= floatToBits64(x) == floatToBits64(-x)\n"
+            "\n"
+            "verified def twoNanSameBits(x: Float, y: Float): Bool\n"
+            "    requires isNaN(x) && isNaN(y)\n"
+            "    ensures r -> r\n"
+            "= floatToBits64(x) == floatToBits64(y)\n"
+            "\n"
+            "verified def absNanBits(x: Float): Bool\n"
+            "    requires isNaN(x)\n"
+            "    ensures r -> r\n"
+            "= floatToBits64(abs(x)) == floatToBits64(x)\n"
+            "\n"
+            "verified def negNanF32(x: Float32): Bool\n"
+            "    requires isNaNF32(x)\n"
+            "    ensures r -> r\n"
+            "= f32ToBits32(x) == f32ToBits32(-x)\n"
+            "\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_nb = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(neg_nan_bits)])
+        assert r_nb.returncode == 1, f"NaN bit-equality cases must be refuted, got rc={r_nb.returncode}:\n{r_nb.stdout}"
+        j_nb = json.loads(r_nb.stdout)
+        assert j_nb["ok"] is False and j_nb["proved"] == 0 and j_nb["failed"] == 4, j_nb
+        assert all(ob["verdict"] == "refuted" and ob["logic"] == "QF_BVFP" for ob in j_nb["obligations"]), j_nb
+
+        # Quantified floatToBits64 must stay fail-closed (`unknown`, no bound-var leak)
+        q_bits = tmp / "fp_quant_bits.sdr"
+        q_bits.write_text(
+            "verified def quantBits(): Void\n"
+            "    ensures forall (x: Float) -> floatToBits64(x) == floatToBits64(x)\n"
+            "= ()\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_qb = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(q_bits)])
+        assert r_qb.returncode == 1, f"{r_qb.stdout}\n{r_qb.stderr}"
+        j_qb = json.loads(r_qb.stdout)
+        assert j_qb["proved"] == 0 and j_qb["unknown"] == 1, j_qb
+
+        # Round 2 P2-5 regression: Float32 NaN suggested_action must recommend isFiniteF32 / isNaNF32
+        neg_f32_hint = tmp / "fp_neg_f32_hint.sdr"
+        neg_f32_hint.write_text(
+            "verified def badAbsF32(x: Float32): Float32\n"
+            "    ensures r -> r >= 0.0f32\n"
+            "= if (x < 0.0f32) -x else x\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_f32h = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(neg_f32_hint)])
+        assert r_f32h.returncode == 1, r_f32h.stdout
+        j_f32h = json.loads(r_f32h.stdout)
+        act_f32 = j_f32h["obligations"][0].get("suggested_action", {})
+        assert act_f32.get("kind") == "add_float_precondition" and "isFiniteF32(x)" in act_f32.get("hint", "") and "isNaNF32(x)" in act_f32.get("hint", ""), j_f32h
+
         # Struct field counterexample (`r.w` reported directly in counterexample!)
         neg_struct = tmp / "fp_neg_struct.sdr"
         neg_struct.write_text(
@@ -5757,6 +5822,8 @@ def test_verify_v2_phase1_qffp_and_json(sidra: str, runtime: str, z3_bin: str) -
             "    assert(isNaNF32(nan32) && !isFiniteF32(nan32) && !isInfiniteF32(nan32));\n"
             "    assert(isInfiniteF32(inf32) && !isFiniteF32(inf32));\n"
             "    assert(isFiniteF32(1.5f32) && !isNaNF32(1.5f32));\n"
+            "    assert(floatToBits64(nan64) != floatToBits64(-nan64));\n"
+            "    assert(f32ToBits32(nan32) != f32ToBits32(-nan32));\n"
             "    printLn(\"FP_OK\")\n"
             "}\n",
             encoding="utf-8",
