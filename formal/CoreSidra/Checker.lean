@@ -1896,6 +1896,16 @@ theorem checkExpr_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {Γ 
 
 /-! ## Whole-Program Verifier & Unified Safety Theorems -/
 
+/-- Parsed `(join-contract ...)` entry for a recursive join point (`joinrec`). -/
+structure JoinContractSpec where
+  fnName     : Ident
+  label      : Ident
+  invariants : List Expr
+  decreases  : Option Expr := none
+  brkLabel   : Option Ident := none
+  paramTys   : List Ty := []
+  deriving Repr
+
 /-- A concrete Core Sidra program as exported by `sidra.sdr --dump-core`. -/
 structure Program where
   adts        : List AdtDef
@@ -1906,6 +1916,7 @@ structure Program where
   hasGcMasks  : Bool := false
   scopedAllocs : Nat := 0
   arrayLayouts : List ScopeArrayLayoutSpec := []
+  joinContracts : List JoinContractSpec := []
   vcgFormat   : Nat := 1
   abiAdts     : Option (List AdtDef) := none
   abiExterns  : Option (List ExternDecl) := none

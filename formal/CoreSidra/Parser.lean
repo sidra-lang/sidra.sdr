@@ -544,6 +544,38 @@ private def parseScopeArrayLayout : SExpr → Except String ScopeArrayLayoutSpec
       ⟨← parseScopeArrayStorage storage, ← expectNat stride, ← offsets.mapM expectNat⟩⟩
   | _ => .error "invalid scoped array layout"
 
+private def parseJoinContractClauses (spec : JoinContractSpec) : List SExpr → Except String JoinContractSpec
+  | [] => .ok spec
+  | .list (.atom "invariants" :: invs) :: rest => do
+    let parsed ← invs.mapM parseExpr
+    parseJoinContractClauses { spec with invariants := spec.invariants ++ parsed } rest
+  | .list [.atom "decreases", dec] :: rest => do
+    parseJoinContractClauses { spec with decreases := some (← parseExpr dec) } rest
+  | .list [.atom "break", brk] :: rest => do
+    parseJoinContractClauses { spec with brkLabel := some (← expectStr brk) } rest
+  | .list (.atom "param-tys" :: tys) :: rest => do
+    let parsed ← tys.mapM parseTy
+    parseJoinContractClauses { spec with paramTys := parsed } rest
+  | other :: _ => .error s!"invalid join-contract clause: {repr other}"
+
+private def parseJoinContractEntry (fnName : Ident) : SExpr → Except String JoinContractSpec
+  | .list (.atom "join-contract" :: lbl :: clauses) => do
+    if clauses.isEmpty then
+      throw "join-contract requires at least an (invariants ...) clause"
+    let base : JoinContractSpec := {
+      fnName := fnName
+      label := ← expectStr lbl
+      invariants := []
+    }
+    parseJoinContractClauses base clauses
+  | other => .error s!"invalid join-contract entry: {repr other}"
+
+private def parseFnJoinContracts : SExpr → Except String (List JoinContractSpec)
+  | .list (.atom "fn-joins" :: fnName :: entries) => do
+    let fn ← expectStr fnName
+    entries.mapM (parseJoinContractEntry fn)
+  | other => .error s!"invalid fn-joins entry: {repr other}"
+
 private def parseProgramSections (sects : List SExpr) : Except String Program := do
   let mut adts : Option (List AdtDef) := none
   let mut abiAdts : Option (List AdtDef) := none
@@ -557,6 +589,7 @@ private def parseProgramSections (sects : List SExpr) : Except String Program :=
   let mut containers : List ContainerSpec := []
   let mut regions : List RegionCertificate := []
   let mut arrayLayouts : List ScopeArrayLayoutSpec := []
+  let mut joinContracts : List JoinContractSpec := []
   for s in sects do
     match s with
     | .list [.atom "vcg-format", n] =>
@@ -580,6 +613,9 @@ private def parseProgramSections (sects : List SExpr) : Except String Program :=
     | .list (.atom "gc-masks" :: xs) =>
       gcMasks := ← xs.mapM parseAdtGcMaskSpec
       hasGcMasks := true
+    | .list (.atom "join-contracts" :: xs) =>
+      let parsed ← xs.mapM parseFnJoinContracts
+      joinContracts := joinContracts ++ parsed.flatten
     | other =>
       throw s!"unknown program section: {repr other}"
   match adts, abiAdts, funs with
@@ -606,6 +642,7 @@ private def parseProgramSections (sects : List SExpr) : Except String Program :=
       hasGcMasks := hasGcMasks
       vcgFormat := vcgFormat
       arrayLayouts := arrayLayouts
+      joinContracts := joinContracts
       abiAdts := some abiA
       abiExterns := some abiExterns
     }
