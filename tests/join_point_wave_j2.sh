@@ -25,7 +25,7 @@ cat > "$TMP_DIR/j2_multishot.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listAppend}
-use std.str.{intToStr, strJoin}
+use std.str.{intToStr, strJoin, strStartsWith}
 use std.vec.{Vec, vecNew, vecPush, vecToList}
 
 effect Choice {
@@ -110,6 +110,40 @@ def condCtrlAndGuard(limit: Int, opt: Option Int, log: Vec String): Option Int =
     res
 }
 
+def inLoopAskWork(log: Vec String): Int / Choice = {
+    let i = cell 0;
+    let s = cell 0;
+    while (@i < 4) {
+        let cur = @i;
+        i <- cur + 1;
+        defer { vecPush(log, "d" + intToStr(cur)) };
+        let a = if (cur == 0) {
+            if (Choice.pick()) -1 else 1
+        } else if (cur == 1) {
+            if (Choice.pick()) 500 else 1
+        } else cur;
+        vecPush(log, "a" + intToStr(a));
+        if (a < 0) break;
+        if (a > 100) continue;
+        s <- @s + a
+    };
+    @s
+}
+
+def runInLoopMultiShot(): String = {
+    let log: Vec String = vecNew();
+    let outs = match inLoopAskWork(log) {
+        v -> [intToStr(v)],
+        effect Choice.pick(), multi k -> {
+            let a = resumeWith(k, true);
+            vecPush(log, if (strLen(strJoin(a, "")) == 1 && strStartsWith(strJoin(a, ""), "0")) "|" else "/");
+            let b = resumeWith(k, false);
+            listAppend(a, b)
+        },
+    };
+    strJoin(outs, ",") + "|" + strJoin(vecToList(log), ",")
+}
+
 def main(): Void = {
     // 1. P0 L3 multi-shot isolation: break vs exit
     let m1 = runChoiceBoth(3, false);
@@ -127,10 +161,13 @@ def main(): Void = {
         x + 2
     };
     let rrs = match rr { Ok(v) -> intToStr(v), Err(_) -> "E" };
+    // 5. P0 L3 multi-shot isolation *inside* a loop (effect resumes into break vs continue/normal)
+    let m3 = runInLoopMultiShot();
     printLn(m1);
     printLn(m2);
     printLn(c1 + "|" + strJoin(vecToList(lg), ","));
-    printLn(rrs + ":" + @rl)
+    printLn(rrs + ":" + @rl);
+    printLn(m3)
 }
 EOF
 
@@ -139,6 +176,7 @@ Ok(2),Ok(102)|enter_T,iter_T0,iter_T1,iter_T2,brk_T,iter_T3,bnd_T,outer,enter_F,
 Ok(0),Err(e_F)|enter_T,iter_T0,iter_T1,brk_T,iter_T2,bnd_T,outer,enter_F,iter_F0,iter_F1,iter_F2,bnd_F,outer
 52|w1,w2,w4,w5,OUT
 7:BA
+0,6,7|a-1,d0,|,a1,d0,a500,d1,a2,d2,a3,d3,/,a1,d1
 EOF
 
 echo "[1/5] Running Wave J2 L3 multi-shot & control-flow tests on Native (-O2 & --dev) and Eval..."
@@ -258,11 +296,86 @@ assert not d["ok"], d
 assert any(o.get("reason") == "missing_loop_invariant" for o in d["obligations"]), d
 print("PASS [j2_verify_missing_loop_invariant]")
 PY
+
+    # P1-1 regression: join param shadowing an outer Cell must still havoc mutated targets
+    cat > "$TMP_DIR/j2_verify_shadow.sdr" << 'EOF'
+pub verified def f(n: Int): Int
+    requires n >= 0 && n < 50
+    ensures r -> r == 0
+= {
+    let c = cell 0;
+    let d = cell 0;
+    let i = cell 0;
+    while (@i < n)
+        invariant @i >= 0 && @i <= n
+        decreases n - @i
+    {
+        i <- @i + 1;
+        let c = if (@i > 5) { if (@i > 100) break; d } else { d };
+        c <- 1
+    };
+    let _ = @c;
+    @d
+}
+def main(): Void = ()
+EOF
+    if "$SIDRA_BIN" verify --no-project --no-cache "$TMP_DIR/j2_verify_shadow.sdr" >/dev/null 2>&1; then
+        echo "FAIL [j2_verify_shadow]: sidra verify unsoundly proved shadowed join-param Cell mutation!" >&2
+        exit 1
+    fi
+    echo "PASS [j2_verify_shadow_alias]"
+
+    # P1-2 regression: unmodeled loop condition must never silently drop `decreases`
+    for vcase in \
+        "unmod_with_inv:invariant true" \
+        "unmod_no_inv:"; do
+        cname="${vcase%%:*}"
+        invline="${vcase#*:}"
+        cat > "$TMP_DIR/j2_verify_${cname}.sdr" << EOF
+pub verified def h(f: Int -> Bool, n: Int): Int
+    requires n >= 0
+= {
+    let i = cell 0;
+    while (f(0))
+        $invline
+        decreases n - @i
+    {
+        i <- @i - 1
+    };
+    @i
+}
+def main(): Void = ()
+EOF
+        if "$SIDRA_BIN" verify --no-project --no-cache "$TMP_DIR/j2_verify_${cname}.sdr" >/dev/null 2>&1; then
+            echo "FAIL [j2_verify_${cname}]: sidra verify silently skipped decreases under unmodeled condition!" >&2
+            exit 1
+        fi
+    done
+    echo "PASS [j2_verify_dec_unmodeled_cond]"
 else
     echo "SKIP [z3 not found]"
 fi
 
-echo "[5/5] Checking join_lint (--contracts=check) on j2_multishot.sdr..."
+echo "[5/6] Checking join_lint (--contracts=check) on j2_multishot.sdr..."
 "$SIDRA_BIN" build --no-project --no-cache --contracts=check -e -o "$TMP_DIR/j2_chk.ll" "$TMP_DIR/j2_multishot.sdr"
 echo "PASS [j2_join_lint]"
+
+echo "[6/6] Checking floatJumps linear scaling on 800 sequential break/continue statements..."
+python3 - "$TMP_DIR/j2_stress800.sdr" <<'PY'
+import sys
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    f.write("def f(n: Int): Int = {\n    let i = cell 0;\n    let s = cell 0;\n    while (@i < n) {\n        i <- @i + 1;\n")
+    for k in range(800):
+        f.write(f"        if (@i == {k+3}) {{ if (@s > {k}) break; s <- @s + 1 }} else {{ if (@s == {k}) continue; s <- @s + 2 }};\n")
+    f.write("    };\n    @s\n}\ndef main(): Void = ()\n")
+PY
+python3 - "$SIDRA_BIN" "$TMP_DIR/j2_stress800.sdr" "$TMP_DIR/j2_stress800.ll" <<'PY'
+import subprocess, sys, time
+t0 = time.monotonic()
+r = subprocess.run([sys.argv[1], "build", "--no-project", "--no-cache", "-O2", "-e", "-o", sys.argv[3], sys.argv[2]], capture_output=True, text=True)
+dt = time.monotonic() - t0
+assert r.returncode == 0, r.stderr
+assert dt < 5.0, f"floatJumps 800-stmt regression: took {dt:.2f}s (limit 5.0s)"
+print(f"PASS [j2_floatjumps_stress800]: {dt:.2f}s")
+PY
 echo "All Wave J2 join-point tests passed!"

@@ -11545,13 +11545,25 @@ if printf '%s\n' "$TAIL_SCOPE_IR" | grep -q '@sdr_scoped_'; then
 fi
 echo "PASS [scoped_tail_call]"
 
-SCOPED_ALLOCS="$(grep -c 'call ptr @sdr_scoped_alloc' "$TMP_DIR/scope_alloc.ll")"
-SCOPED_FREES="$(grep -c 'call void @sdr_scoped_free' "$TMP_DIR/scope_alloc.ll")"
-test "$SCOPED_ALLOCS" -gt 0
-# With SSA TmJoin/TmJump early exits, `earlyExit` emits one `sdr_scoped_free` per exit path
-# (1 alloc, 2 statically balanced release sites; runtime execution covers both).
-test "$SCOPED_FREES" -ge "$SCOPED_ALLOCS"
-echo "PASS [scoped_allocations_balanced]: allocs=$SCOPED_ALLOCS frees=$SCOPED_FREES"
+# Exact per-function static balance: `earlyExit` releases once per exit path (1 alloc / 2 frees);
+# every other function must keep allocs == frees strictly balanced.
+python3 - "$TMP_DIR/scope_alloc.ll" << 'PY'
+import re, sys
+s = open(sys.argv[1]).read()
+total_a = total_f = 0
+for m in re.finditer(r'define .*?@(__sdr_fn_[^(]+)\([^)]*\)[^{]*\{(.*?)\n\}', s, re.S):
+    fn, body = m.group(1), m.group(2)
+    a = len(re.findall(r'call ptr @sdr_scoped_alloc', body))
+    f = len(re.findall(r'call void @sdr_scoped_free', body))
+    total_a += a
+    total_f += f
+    if fn == "__sdr_fn_earlyExit":
+        assert (a, f) == (1, 2), f"{fn}: expected (1, 2), got ({a}, {f})"
+    else:
+        assert a == f, f"{fn}: unbalanced scoped alloc/free ({a} vs {f})"
+assert total_a > 0, "expected at least one scoped allocation"
+print(f"PASS [scoped_allocations_balanced]: allocs={total_a} frees={total_f} (earlyExit 1/2, all others exact 1:1)")
+PY
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/scope_alloc$EXE_EXT" tests/scope_alloc.sdr
 assert_eq "scoped_alloc_escape_boundaries" "SCOPE_ALLOC_OK" \
     "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_THREADS=4 "$TMP_DIR/scope_alloc$EXE_EXT")"
