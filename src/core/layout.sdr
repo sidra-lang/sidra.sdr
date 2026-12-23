@@ -5,7 +5,7 @@
 // LLVM IR code generation. All layout/representation/size queries are pure over an
 // explicit `LayoutEnv` (zero global state mutation).
 
-use std.control.{Foldable, forEach, foldl, any, contains}
+use std.control.{Foldable, forEach, foldl, any, all, contains}
 use std.option.{Option, Some, None, isSome}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listLen, listMap, listAppend}
@@ -300,10 +300,9 @@ def isStructurallyBoxedAdt(ainfo: AdtInfo): Bool = {
     let nVars = listLen(ainfo.variants);
     if (nVars == 0 || nVars > 256) true
     else if (nVars == 1) match ainfo.variants {
-        Cons(v, Nil) -> match v.fieldTypes { Nil -> true, _ -> false },
+        Cons(v, Nil) -> match v.fieldTypes { Nil -> ainfo.isCStruct, _ -> false },
         _ -> true,
     } else if (ainfo.isCStruct) true
-    else if (nVars > 4) any(ainfo.variants, (v: VariantInfo) -> match v.fieldTypes { Nil -> false, _ -> true })
     else false
 }
 
@@ -520,6 +519,16 @@ pub def computeInlineCycleAdts(adtReg: Map String AdtInfo, adtNames: Vec String)
 // Pure Target Representation & Memoized Size/Alignment Engine (`LayoutEnv`)
 // ============================================================================
 
+pub data UnboxedAdtKind {
+    UaZst,
+    UaTransparent,
+    UaNullNiche,
+    UaEnum,
+    UaStruct,
+    UaTaggedFlat,
+    UaTaggedOverlap,
+}
+
 pub data UnboxedVariantSlice {
     uvTag: Int,
     uvStartIdx: Int,
@@ -527,11 +536,15 @@ pub data UnboxedVariantSlice {
 }
 
 pub data UnboxedAdtSpec {
+    uaKind: UnboxedAdtKind,
     uaHasTag: Bool,
     uaNullNiche: Bool,
     uaNullSentinel: Int,
     uaNullTag: Int,
     uaSomeTag: Int,
+    uaPtrCount: Int,
+    uaScalarUnitBytes: Int,
+    uaScalarCount: Int,
     uaFlatFields: List Type,
     // A completed unbox spec owns exactly one literal LLVM spelling.
     // Its lifetime is the active layout memo, not the process or a CGU.
@@ -633,19 +646,125 @@ pub def isAdtSidraTypeIn(env: LayoutEnv, ty: Type): Bool = match ty {
     _ -> false,
 }
 
+def isNoscanElemTypeRec(env: LayoutEnv, ty: Type, visiting: List String): Bool = match ty {
+    TyVoid -> true,
+    TyCon(n) ->
+        if (n == "Int" || n == "Int32" || n == "Int64"
+            || isBuiltinUInt16Con(env.leAdtReg, env.leFreestanding, n)
+            || n == "Float" || n == "Float32" || n == "Char" || n == "Bool"
+            || n == "Void" || n == "ScopedPtr") true
+        else if (isAdtSidraTypeIn(env, ty))
+            match unboxedAdtSpecRec(env, ty, visiting) {
+                Some(spec) -> match spec.uaKind {
+                    UaZst -> true,
+                    UaEnum -> true,
+                    UaTaggedOverlap -> spec.uaPtrCount == 0,
+                    _ -> all(spec.uaFlatFields, ft -> isNoscanElemTypeRec(env, ft, visiting)),
+                },
+                None -> false,
+            }
+        else false,
+    TyComp(_, _) -> {
+        let base = inlineTyHeadName(ty);
+        if (base == "GCHandle" || base == "CFnPtr") true
+        else if (isBuiltinCArrayCon(env.leAdtReg, env.leFreestanding, base))
+            match parseCArrayType(ty) {
+                Some((elemTy, _)) -> isNoscanElemTypeRec(env, elemTy, visiting),
+                None -> false,
+            }
+        else if (isBuiltinSimdCon(env.leAdtReg, base))
+            match parseSimdShape(ty) { Some(_) -> true, None -> false }
+        else if (isAdtSidraTypeIn(env, ty))
+            match unboxedAdtSpecRec(env, ty, visiting) {
+                Some(spec) -> match spec.uaKind {
+                    UaZst -> true,
+                    UaEnum -> true,
+                    UaTaggedOverlap -> spec.uaPtrCount == 0,
+                    _ -> all(spec.uaFlatFields, ft -> isNoscanElemTypeRec(env, ft, visiting)),
+                },
+                None -> false,
+            }
+        else false
+    },
+    TyTuple(es) -> all(es, et -> isNoscanElemTypeRec(env, et, visiting)),
+    _ -> false,
+}
+
+pub def isNoscanElemTypeIn(env: LayoutEnv, ty: Type): Bool =
+    isNoscanElemTypeRec(env, ty, Nil)
+
+def unwrapTransparentTypeRec(env: LayoutEnv, ty: Type, visiting: List String): Type =
+    if (!isAdtSidraTypeIn(env, ty)) ty
+    else match unboxedAdtSpecRec(env, ty, visiting) {
+        Some(spec) -> match spec.uaKind {
+            UaTransparent -> match spec.uaFlatFields {
+                Cons(inner, Nil) -> match boundedStorageKey(ty, kMaxLayoutTypeNodes()) {
+                    BtkConcrete(key) if (!contains(visiting, key)) ->
+                        unwrapTransparentTypeRec(env, inner, Cons(key, visiting)),
+                    _ -> inner,
+                },
+                _ -> ty,
+            },
+            _ -> ty,
+        },
+        None -> ty,
+    }
+
+pub def unwrapTransparentTypeIn(env: LayoutEnv, ty: Type): Type =
+    unwrapTransparentTypeRec(env, ty, Nil)
+
+def isTransparentCStructIn(env: LayoutEnv, ty: Type, visiting: List String): Bool = {
+    let base = inlineTyHeadName(ty);
+    if (strLen(base) == 0) false
+    else match mapGet(env.leAdtReg, base) {
+        Some(ai) ->
+            if (ai.isCStruct) true
+            else match unboxedAdtSpecRec(env, ty, visiting) {
+                Some(spec) -> match spec.uaKind {
+                    UaTransparent -> match spec.uaFlatFields {
+                        Cons(inner, Nil) -> isTransparentCStructIn(env, inner, visiting),
+                        _ -> false,
+                    },
+                    _ -> false,
+                },
+                None -> false,
+            },
+        None -> false,
+    }
+}
+
 def isNullNicheInnerTypeIn(env: LayoutEnv, ty: Type, visiting: List String): Bool = match ty {
     TyArr(_, _, _, _) -> true,
     TyCon(n) ->
-        if (n == "Ptr" || n == "String" || n == "AtomicInt" || n == "CancelHandle" || n == "ForeignPtr") true
+        if (n == "Ptr" || n == "String" || n == "AtomicInt" || n == "CancelHandle"
+            || n == "ForeignPtr" || n == "$EffCont") true
         else if (isAdtSidraTypeIn(env, ty) && mapContains(env.leAdtReg, n))
-            match unboxedAdtSpecRec(env, ty, visiting) { None -> true, Some(_) -> false }
+            match unboxedAdtSpecRec(env, ty, visiting) {
+                None -> true,
+                Some(spec) -> match spec.uaKind {
+                    UaTransparent -> match spec.uaFlatFields {
+                        Cons(inner, Nil) -> isNullNicheInnerTypeIn(env, inner, visiting),
+                        _ -> false,
+                    },
+                    _ -> false,
+                },
+            }
         else false,
     TyComp(_, _) -> {
         let base = inlineTyHeadName(ty);
         if (base == "Cell" || base == "MutArray" || base == "ImmArray" || base == "MVar"
             || base == "Chan" || base == "Task" || base == "Actor") true
         else if (isAdtSidraTypeIn(env, ty) && mapContains(env.leAdtReg, base))
-            match unboxedAdtSpecRec(env, ty, visiting) { None -> true, Some(_) -> false }
+            match unboxedAdtSpecRec(env, ty, visiting) {
+                None -> true,
+                Some(spec) -> match spec.uaKind {
+                    UaTransparent -> match spec.uaFlatFields {
+                        Cons(inner, Nil) -> isNullNicheInnerTypeIn(env, inner, visiting),
+                        _ -> false,
+                    },
+                    _ -> false,
+                },
+            }
         else false
     },
     _ -> false,
@@ -663,18 +782,23 @@ def tryNullNicheSingleFieldIn(
         Cons(innerTy, Nil) ->
             if (typeHasTyVar(innerTy) || !isNullNicheInnerTypeIn(env, innerTy, visiting)) None
             else {
-                let sentinel = match innerTy {
+                let unwrapped = unwrapTransparentTypeRec(env, innerTy, visiting);
+                let sentinel = match unwrapped {
                     TyCon("Ptr") -> 0,
                     TyComp(TyCon("Cell"), _) -> if (env.leFreestanding) 0 else 1,
                     _ -> 1,
                 };
                 let ptrF = [innerTy];
                 Some((UnboxedAdtSpec {
+                    uaKind: UaNullNiche,
                     uaHasTag: false,
                     uaNullNiche: true,
                     uaNullSentinel: sentinel,
                     uaNullTag: emptyTag,
                     uaSomeTag: someTag,
+                    uaPtrCount: 0,
+                    uaScalarUnitBytes: 0,
+                    uaScalarCount: 0,
                     uaLlvmTy: cell None,
                     uaFlatFields: ptrF,
                     uaVariants: [
@@ -707,6 +831,116 @@ def buildNullNicheSpecIn(
         _ -> None,
     }
 
+def addOverlapScalarLeaf(
+    sz: Int,
+    al: Int,
+    scalarOff: Cell Int,
+    scalarMaxAl: Cell Int,
+    overBudget: Cell Bool
+): Void = {
+    let aligned = layoutAlignUp(@scalarOff, al);
+    let nextOff = aligned + sz;
+    if (al > @scalarMaxAl) scalarMaxAl <- al;
+    scalarOff <- nextOff;
+    if (nextOff > 32) overBudget <- true
+}
+
+def addOverlapPtrLeaf(ptrCount: Cell Int, overBudget: Cell Bool): Void = {
+    let nextP = @ptrCount + 1;
+    ptrCount <- nextP;
+    if (nextP > 4) overBudget <- true
+}
+
+def decomposeOverlapTypeIn(
+    env: LayoutEnv,
+    ty: Type,
+    visiting: List String,
+    ptrCount: Cell Int,
+    scalarOff: Cell Int,
+    scalarMaxAl: Cell Int,
+    overBudget: Cell Bool
+): Void =
+    if (@overBudget) ()
+    else match ty {
+        TyVoid -> addOverlapScalarLeaf(1, 1, scalarOff, scalarMaxAl, overBudget),
+        TyVar(_) -> { overBudget <- true },
+        TyFresh(_) -> { overBudget <- true },
+        TyArr(_, _, _, _) -> addOverlapPtrLeaf(ptrCount, overBudget),
+        TyTuple(es) -> forEach(es, e -> decomposeOverlapTypeIn(env, e, visiting, ptrCount, scalarOff, scalarMaxAl, overBudget)),
+        TyCon(n) ->
+            if (isBuiltinUInt16Con(env.leAdtReg, env.leFreestanding, n))
+                addOverlapScalarLeaf(2, 2, scalarOff, scalarMaxAl, overBudget)
+            else match scalarStorageBytes(ty) {
+                Some(w) -> addOverlapScalarLeaf(w, w, scalarOff, scalarMaxAl, overBudget),
+                None ->
+                    if (n == "ScopedPtr") addOverlapScalarLeaf(8, 8, scalarOff, scalarMaxAl, overBudget)
+                    else if (!isAdtSidraTypeIn(env, ty)) addOverlapPtrLeaf(ptrCount, overBudget)
+                    else match unboxedAdtSpecRec(env, ty, visiting) {
+                        None -> addOverlapPtrLeaf(ptrCount, overBudget),
+                        Some(spec) -> match spec.uaKind {
+                            UaZst -> addOverlapScalarLeaf(1, 1, scalarOff, scalarMaxAl, overBudget),
+                            UaEnum -> addOverlapScalarLeaf(1, 1, scalarOff, scalarMaxAl, overBudget),
+                            UaNullNiche ->
+                                if (isNoscanElemTypeRec(env, ty, visiting))
+                                    addOverlapScalarLeaf(8, 8, scalarOff, scalarMaxAl, overBudget)
+                                else
+                                    addOverlapPtrLeaf(ptrCount, overBudget),
+                            _ -> forEach(spec.uaFlatFields, ft ->
+                                decomposeOverlapTypeIn(env, ft, visiting, ptrCount, scalarOff, scalarMaxAl, overBudget)),
+                        },
+                    },
+            },
+        TyComp(_, _) -> {
+            let base = inlineTyHeadName(ty);
+            if (base == "GCHandle" || base == "CFnPtr")
+                addOverlapScalarLeaf(8, 8, scalarOff, scalarMaxAl, overBudget)
+            else if (isBuiltinSimdCon(env.leAdtReg, base))
+                match parseSimdShape(ty) {
+                    Some(sh) -> addOverlapScalarLeaf(sh.ssTotalBytes, 8, scalarOff, scalarMaxAl, overBudget),
+                    None -> addOverlapPtrLeaf(ptrCount, overBudget),
+                }
+            else if (isBuiltinCArrayCon(env.leAdtReg, env.leFreestanding, base))
+                match parseCArrayType(ty) {
+                    Some((elemTy, cnt)) ->
+                        if (cnt <= 0 || cnt > 32) { overBudget <- true }
+                        else {
+                            let i = cell 0;
+                            while (@i < cnt && !@overBudget) {
+                                decomposeOverlapTypeIn(env, elemTy, visiting, ptrCount, scalarOff, scalarMaxAl, overBudget);
+                                i <- @i + 1
+                            }
+                        },
+                    None -> addOverlapPtrLeaf(ptrCount, overBudget),
+                }
+            else if (!isAdtSidraTypeIn(env, ty))
+                addOverlapPtrLeaf(ptrCount, overBudget)
+            else match unboxedAdtSpecRec(env, ty, visiting) {
+                None -> addOverlapPtrLeaf(ptrCount, overBudget),
+                Some(spec) -> match spec.uaKind {
+                    UaZst -> addOverlapScalarLeaf(1, 1, scalarOff, scalarMaxAl, overBudget),
+                    UaEnum -> addOverlapScalarLeaf(1, 1, scalarOff, scalarMaxAl, overBudget),
+                    UaNullNiche ->
+                        if (isNoscanElemTypeRec(env, ty, visiting))
+                            addOverlapScalarLeaf(8, 8, scalarOff, scalarMaxAl, overBudget)
+                        else
+                            addOverlapPtrLeaf(ptrCount, overBudget),
+                    _ -> forEach(spec.uaFlatFields, ft ->
+                        decomposeOverlapTypeIn(env, ft, visiting, ptrCount, scalarOff, scalarMaxAl, overBudget)),
+                },
+            }
+        },
+    }
+
+def repeatTypeList(n: Int, ty: Type): List Type = {
+    let acc: Cell (List Type) = cell Nil;
+    let i = cell 0;
+    while (@i < n) {
+        acc <- Cons(ty, @acc);
+        i <- @i + 1
+    };
+    @acc
+}
+
 def buildMultiVariantUnboxSpecIn(
     env: LayoutEnv,
     ainfo: AdtInfo,
@@ -720,41 +954,124 @@ def buildMultiVariantUnboxSpecIn(
             if (ainfo.isCStruct || nVars < 2 || nVars > 256) None
             else boundary done {
                 let sub = buildPairMap(ainfo.typeParams, typeArgs);
-                let nextIdx = cell 1;
                 let payloadVars = cell 0;
-                let flatRev: Cell (List Type) = cell [TyCon("Int32")];
+                let singlePayloadFts: Cell (List Type) = cell Nil;
                 let slicesRev: Cell (List UnboxedVariantSlice) = cell Nil;
                 for vi in ainfo.variants {
                     let instFts = substTypeListLayout(vi.fieldTypes, sub);
                     if (any(instFts, typeHasTyVar)) { exit done None };
                     let cnt = listLen(instFts);
-                    flatRev <- listAppend(listRev(instFts), @flatRev);
-                    let slice = UnboxedVariantSlice { uvTag: vi.tag, uvStartIdx: @nextIdx, uvFieldTys: instFts };
-                    nextIdx <- @nextIdx + cnt;
-                    if (cnt > 0) { payloadVars <- @payloadVars + 1 };
-                    slicesRev <- Cons(slice, @slicesRev)
+                    let startIdx = if (cnt > 0) 1 else 0;
+                    if (cnt > 0) {
+                        payloadVars <- @payloadVars + 1;
+                        singlePayloadFts <- instFts
+                    };
+                    slicesRev <- Cons(UnboxedVariantSlice {
+                        uvTag: vi.tag,
+                        uvStartIdx: startIdx,
+                        uvFieldTys: instFts,
+                    }, @slicesRev)
                 };
                 let pv = @payloadVars;
-                if (pv == 0 || nVars <= 4) {
+                let slices = listRev(@slicesRev);
+                if (pv == 0) {
                     Some((UnboxedAdtSpec {
+                        uaKind: UaEnum,
                         uaHasTag: true,
                         uaNullNiche: false,
                         uaNullSentinel: 0,
                         uaNullTag: 0,
                         uaSomeTag: 0,
+                        uaPtrCount: 0,
+                        uaScalarUnitBytes: 0,
+                        uaScalarCount: 0,
                         uaLlvmTy: cell None,
-                        uaFlatFields: listRev(@flatRev),
-                        uaVariants: listRev(@slicesRev),
-                    }, pv))
-                } else None
+                        uaFlatFields: [TyCon("Char")],
+                        uaVariants: slices,
+                    }, 0))
+                } else if (pv == 1) {
+                    Some((UnboxedAdtSpec {
+                        uaKind: UaTaggedFlat,
+                        uaHasTag: true,
+                        uaNullNiche: false,
+                        uaNullSentinel: 0,
+                        uaNullTag: 0,
+                        uaSomeTag: 0,
+                        uaPtrCount: 0,
+                        uaScalarUnitBytes: 0,
+                        uaScalarCount: 0,
+                        uaLlvmTy: cell None,
+                        uaFlatFields: Cons(TyCon("Char"), @singlePayloadFts),
+                        uaVariants: slices,
+                    }, 1))
+                } else {
+                    // Multi-payload GC-safe disjoint-pool overlapping tagged union:
+                    //   { i8 tag, ptr_0, ..., ptr_{P-1}, scalar_0, ..., scalar_{S-1} }
+                    // Pointer slots and scalar slots are strictly disjoint so GC masks
+                    // and evacuating GC fixup remain 100% exact without ever aliasing
+                    // scalar integers with GC pointers.
+                    let maxPtrs = cell 0;
+                    let maxScalarSz = cell 0;
+                    let maxScalarAl = cell 1;
+                    let overBudget = cell false;
+                    for s in slices {
+                        if (!@overBudget) {
+                            let vp = cell 0;
+                            let vsOff = cell 0;
+                            let vsAl = cell 1;
+                            for ft in s.uvFieldTys {
+                                decomposeOverlapTypeIn(env, ft, visiting, vp, vsOff, vsAl, overBudget)
+                            };
+                            if (!@overBudget) {
+                                let vSz = layoutAlignUp(@vsOff, @vsAl);
+                                if (@vp > @maxPtrs) maxPtrs <- @vp;
+                                if (vSz > @maxScalarSz) maxScalarSz <- vSz;
+                                if (@vsAl > @maxScalarAl) maxScalarAl <- @vsAl
+                            }
+                        }
+                    };
+                    if (@overBudget) None
+                    else {
+                        let pCnt = @maxPtrs;
+                        let sMaxSz = @maxScalarSz;
+                        let sMaxAl = @maxScalarAl;
+                        let (unitBytes, unitTy, sCnt) =
+                            if (sMaxSz == 0) (0, TyCon("Char"), 0)
+                            else if (sMaxAl >= 8) (8, TyCon("Int64"), (sMaxSz + 7) / 8)
+                            else if (sMaxAl >= 4) (4, TyCon("Int32"), (sMaxSz + 3) / 4)
+                            else if (sMaxAl >= 2 && isBuiltinUInt16Con(env.leAdtReg, env.leFreestanding, "UInt16"))
+                                (2, TyCon("UInt16"), (sMaxSz + 1) / 2)
+                            else (1, TyCon("Char"), sMaxSz);
+                        let ptrTys = repeatTypeList(pCnt, TyCon("Ptr"));
+                        let scalarTys = repeatTypeList(sCnt, unitTy);
+                        let flatFields = Cons(TyCon("Char"), listAppend(ptrTys, scalarTys));
+                        Some((UnboxedAdtSpec {
+                            uaKind: UaTaggedOverlap,
+                            uaHasTag: true,
+                            uaNullNiche: false,
+                            uaNullSentinel: 0,
+                            uaNullTag: 0,
+                            uaSomeTag: 0,
+                            uaPtrCount: pCnt,
+                            uaScalarUnitBytes: unitBytes,
+                            uaScalarCount: sCnt,
+                            uaLlvmTy: cell None,
+                            uaFlatFields: flatFields,
+                            uaVariants: slices,
+                        }, pv))
+                    }
+                }
             }
         },
     }
 
 // Transparent value-type unboxing for small, non-recursive ADTs:
+// - Zero-field single-constructor non-`@repr(C)` ADTs (ZST): bare `i8 0` (1B, noscan).
+// - Single-field single-constructor non-`@repr(C)` Newtypes (`<= 64B`, `<= 16B` if recursive,
+//   or wrapping an `@repr(C)` struct): transparent erasure to inner type (preserves null-niche & ptr attrs).
 // - Single-constructor structs (`<= 64B` on LP64, `<= 16B` if nominally recursive, or `@repr(C)`): `{ f0, f1, ... }`.
-// - Multi-constructor sums (`2..4` variants, or pure enums up to 256 variants; `<= 48B` for 1-payload sums
-//   such as `Option a`, `<= 32B` for 2+ payload sums such as `Result a e`, `<= 16B` if nominally recursive).
+// - Multi-constructor sums (`2..256` variants; pure enums -> bare `i8`; `<= 48B` for 1-payload sums
+//   such as `Option a`; `<= 32B` for 2+ payload disjoint-pool overlapping tagged unions; `<= 16B` if recursive).
 def unboxedAdtSpecRec(env: LayoutEnv, ty: Type, visiting: List String): Option UnboxedAdtSpec =
     if (!env.leHasEscape || !isAdtSidraTypeIn(env, ty)) None
     else {
@@ -783,7 +1100,26 @@ def unboxedAdtSpecRec(env: LayoutEnv, ty: Type, visiting: List String): Option U
                                 None -> None,
                                 Some(ainfo) -> match ainfo.variants {
                                     Cons(vinfo, Nil) -> match vinfo.fieldTypes {
-                                        Nil -> None,
+                                        Nil ->
+                                            if (ainfo.isCStruct) None
+                                            else Some(UnboxedAdtSpec {
+                                                uaKind: UaZst,
+                                                uaHasTag: false,
+                                                uaNullNiche: false,
+                                                uaNullSentinel: 0,
+                                                uaNullTag: 0,
+                                                uaSomeTag: 0,
+                                                uaPtrCount: 0,
+                                                uaScalarUnitBytes: 0,
+                                                uaScalarCount: 0,
+                                                uaLlvmTy: cell None,
+                                                uaFlatFields: [TyVoid],
+                                                uaVariants: [UnboxedVariantSlice {
+                                                    uvTag: vinfo.tag,
+                                                    uvStartIdx: 0,
+                                                    uvFieldTys: Nil,
+                                                }],
+                                            }),
                                         _ -> {
                                             let sub = buildPairMap(ainfo.typeParams, typeArgs);
                                             let concreteFields = substTypeListLayout(vinfo.fieldTypes, sub);
@@ -792,13 +1128,24 @@ def unboxedAdtSpecRec(env: LayoutEnv, ty: Type, visiting: List String): Option U
                                                 let nextVis = Cons(key, visiting);
                                                 let (sz64, _, _) = structSizeAndAlignRec(env, concreteFields, 8, nextVis);
                                                 let maxStructBytes = if (mapContains(env.leRecAdts, adtName)) 16 else 64;
-                                                if (ainfo.isCStruct || (sz64 > 0 && sz64 <= maxStructBytes))
+                                                let isSingleFieldNewtype =
+                                                    !ainfo.isCStruct && match concreteFields { Cons(_, Nil) -> true, _ -> false };
+                                                let wrapsCStruct =
+                                                    if (isSingleFieldNewtype) match concreteFields {
+                                                        Cons(inner, Nil) -> isTransparentCStructIn(env, inner, nextVis),
+                                                        _ -> false,
+                                                    } else false;
+                                                if (ainfo.isCStruct || wrapsCStruct || (sz64 > 0 && sz64 <= maxStructBytes))
                                                     Some(UnboxedAdtSpec {
+                                                        uaKind: if (isSingleFieldNewtype) UaTransparent else UaStruct,
                                                         uaHasTag: false,
                                                         uaNullNiche: false,
                                                         uaNullSentinel: 0,
                                                         uaNullTag: 0,
                                                         uaSomeTag: 0,
+                                                        uaPtrCount: 0,
+                                                        uaScalarUnitBytes: 0,
+                                                        uaScalarCount: 0,
                                                         uaLlvmTy: cell None,
                                                         uaFlatFields: concreteFields,
                                                         uaVariants: [UnboxedVariantSlice {
@@ -818,7 +1165,7 @@ def unboxedAdtSpecRec(env: LayoutEnv, ty: Type, visiting: List String): Option U
                                             Some((spec, pv)) -> {
                                                 let (sz64, _, _) = structSizeAndAlignRec(env, spec.uaFlatFields, 8, nextVis);
                                                 let maxBytes =
-                                                    if (mapContains(env.leRecAdts, adtName)) 16
+                                                    if (mapContains(env.leRecAdts, adtName)) 24
                                                     else if (pv == 1) 48 else 32;
                                                 if (sz64 > 0 && sz64 <= maxBytes) Some(spec) else None
                                             },

@@ -697,9 +697,10 @@ structure ScopeArrayContext where
     checked ADT representation declarations in the GC ABI section. -/
 def expectedScopeArrayLayout (ctx : ScopeArrayContext) (element : Ty) : ScopeArrayLayout :=
   let unboxed := abiUnboxedAdts ctx.gcMasks
+  let cstructs := abiCStructAdts ctx.gcMasks
   let fuel := abiLayoutFuel unboxed
-  let stride := max 1 (abiTypeSizeAlign ctx.adts unboxed fuel element).1
-  let offsets := abiArrayPointerOffsets ctx.adts unboxed fuel element 0
+  let stride := max 1 (abiTypeSizeAlign ctx.adts unboxed fuel element cstructs).1
+  let offsets := abiArrayPointerOffsets ctx.adts unboxed cstructs fuel element 0
   if offsets.isEmpty then ⟨.noscanArray, stride, []⟩
   else ⟨.pointerArray, stride, offsets⟩
 

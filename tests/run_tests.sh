@@ -17443,18 +17443,18 @@ for fn in optStrId optListId optFnId optArrId optNodeId; do
         exit 1
     fi
 done
-if ! grep -qE "^define .*fastcc .*\{ i32, ptr \} @__sdr_fn_optOptStrId\(\{ i32, ptr \} ([^,()]|\([^)]*\))*%arg0\)" "$TMP_DIR/t67_niche.ll"; then
-    echo "FAIL [t67_niche_ir_nested]: expected Option (Option String) to stay fastcc tagged { i32, ptr }" >&2
+if ! grep -qE "^define .*fastcc .*\{ i8, ptr \} @__sdr_fn_optOptStrId\(\{ i8, ptr \} ([^,()]|\([^)]*\))*%arg0\)" "$TMP_DIR/t67_niche.ll"; then
+    echo "FAIL [t67_niche_ir_nested]: expected Option (Option String) to stay fastcc tagged { i8, ptr }" >&2
     grep -E "^define .*@__sdr_fn_optOptStrId\(" "$TMP_DIR/t67_niche.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE "^define .*fastcc .*\{ i32 \} @__sdr_fn_colorId\(\{ i32 \} ([^,()]|\([^)]*\))*%arg0\)" "$TMP_DIR/t67_niche.ll"; then
-    echo "FAIL [t67_enum_ir_color]: expected 6-variant pure nullary enum Color6 to unbox to fastcc { i32 }" >&2
+if ! grep -qE "^define .*fastcc .*i8 @__sdr_fn_colorId\(i8 ([^,()]|\([^)]*\))*%arg0\)" "$TMP_DIR/t67_niche.ll"; then
+    echo "FAIL [t67_enum_ir_color]: expected 6-variant pure nullary enum Color6 to unbox to fastcc i8" >&2
     grep -E "^define .*@__sdr_fn_colorId\(" "$TMP_DIR/t67_niche.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE "^define .*fastcc .*\{ i32, \{ i32 \} \} @__sdr_fn_optColorId\(\{ i32, \{ i32 \} \} ([^,()]|\([^)]*\))*%arg0\)" "$TMP_DIR/t67_niche.ll"; then
-    echo "FAIL [t67_enum_ir_opt_color]: expected Option Color6 to stay fastcc tagged { i32, { i32 } }" >&2
+if ! grep -qE "^define .*fastcc .*\{ i8, i8 \} @__sdr_fn_optColorId\(\{ i8, i8 \} ([^,()]|\([^)]*\))*%arg0\)" "$TMP_DIR/t67_niche.ll"; then
+    echo "FAIL [t67_enum_ir_opt_color]: expected Option Color6 to stay fastcc tagged { i8, i8 }" >&2
     grep -E "^define .*@__sdr_fn_optColorId\(" "$TMP_DIR/t67_niche.ll" >&2 || true
     exit 1
 fi
@@ -19060,13 +19060,13 @@ if ! grep -qE '^define .*fastcc .*\{ i64, ptr \} @__sdr_fn_makeRose\(i64 ([^,()]
     grep -E '^define .*@__sdr_fn_makeRose\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*\{ i32, \{ i64, ptr \} \} @__sdr_fn_roseOptId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
-    echo "FAIL [t71_ir_rose_opt]: expected Option (Rose Int) to stay unboxed { i32, { i64, ptr } }" >&2
+if ! grep -qE '^define .*\{ i8, \{ i64, ptr \} \} @__sdr_fn_roseOptId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    echo "FAIL [t71_ir_rose_opt]: expected Option (Rose Int) to stay unboxed { i8, { i64, ptr } }" >&2
     grep -E '^define .*@__sdr_fn_roseOptId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*\{ i32, \{ i64, ptr \}, ptr \} @__sdr_fn_roseResId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
-    echo "FAIL [t71_ir_rose_res]: expected Result (Rose Int) String to stay unboxed { i32, { i64, ptr }, ptr }" >&2
+if ! grep -qE '^define .*\{ i8, ptr, i64 \} @__sdr_fn_roseResId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    echo "FAIL [t71_ir_rose_res]: expected Result (Rose Int) String to stay unboxed overlapping { i8, ptr, i64 }" >&2
     grep -E '^define .*@__sdr_fn_roseResId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
@@ -19075,13 +19075,13 @@ if ! grep -qE '^define .*fastcc .*\{ i64, ptr \} @__sdr_fn_makeLink\(i64 ([^,()]
     grep -E '^define .*@__sdr_fn_makeLink\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*fastcc .*\{ ptr \} @__sdr_fn_makeWrap\(ptr ([^,()]|\([^)]*\))*%arg0\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
-    echo "FAIL [t71_ir_wrap]: expected Wrap to unbox to fastcc { ptr } while Tree stays boxed ptr" >&2
+if ! grep -qE '^define .*fastcc .*ptr @__sdr_fn_makeWrap\(ptr ([^,()]|\([^)]*\))*%arg0\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    echo "FAIL [t71_ir_wrap]: expected Wrap newtype to transparently erase to fastcc ptr while Tree stays boxed ptr" >&2
     grep -E '^define .*@__sdr_fn_makeWrap\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*fastcc .*\{ ptr \} @__sdr_fn_makeLazy\(ptr ([^,()]|\([^)]*\))*%arg0\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
-    echo "FAIL [t71_ir_lazy]: expected Lazy to unbox to fastcc { ptr }" >&2
+if ! grep -qE '^define .*fastcc .*ptr @__sdr_fn_makeLazy\(ptr ([^,()]|\([^)]*\))*%arg0\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    echo "FAIL [t71_ir_lazy]: expected Lazy newtype to transparently erase to fastcc ptr" >&2
     grep -E '^define .*@__sdr_fn_makeLazy\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
@@ -19110,8 +19110,8 @@ if ! grep -qE '^define .*fastcc .*\{ i64, ptr \} @__sdr_fn_nonRegId\(\{ i64, ptr
     grep -E '^define .*@__sdr_fn_nonRegId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*fastcc .*\{ i64 \} @__sdr_fn_boxIntId\(\{ i64 \} ([^,()]|\([^)]*\))*%arg0\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
-    echo "FAIL [t71_ir_box]: expected generic Box Int to stay unboxed fastcc { i64 } even though Bad uses Box Bad" >&2
+if ! grep -qE '^define .*fastcc .*i64 @__sdr_fn_boxIntId\(i64 ([^,()]|\([^)]*\))*%arg0\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    echo "FAIL [t71_ir_box]: expected generic Box Int to erase transparently to fastcc i64 even though Bad uses Box Bad" >&2
     grep -E '^define .*@__sdr_fn_boxIntId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
@@ -28019,7 +28019,7 @@ extern ptr def callEchoV8fFp(fp: CFnPtr (Simd L8 Float32 -> Simd L8 Float32), v:
 data SmallEnum { SeA, SeB, SeC }
 data Pixel { low: UInt16, high: UInt16 }
 extern data BigExt256 { raw: CArray N256 Char }
-data Box256 { inner: BigExt256 }
+data Box256 { inner: BigExt256, pad: Int }
 data Ribbon a { Ribbon(a, Cell (Ribbon (List a))) }
 data RibA a { RibA(a, Cell (RibB (List a))) }
 data RibB a { RibB(a, Cell (RibA a)) }
@@ -28290,7 +28290,7 @@ int main(void) {
             assert(o3[i] == in8[i]);
         }
     }
-    assert(sdr_a3_enum_arr_625m_sz() == 655360000);
+    assert(sdr_a3_enum_arr_625m_sz() == 163840000);
     assert(sdr_a3_poly_grid_u16_sz() == 327680000);
     assert(sdr_a3_poly_grid_pixel_sz() == 655360000);
     assert(sdr_a3_poly_tile_n1_sz() == 163840000);
@@ -35274,7 +35274,7 @@ pub data BoxedSum {
 }
 
 pub data NonRecBox {
-    NrBig(Int, Int, Int),
+    NrBig(Int, Int, Int, Int),
     NrSmall(Int32),
 }
 
@@ -35375,7 +35375,7 @@ def isEmptyNullStr(s: String): Bool = s == ""
 def idBoxedSum(b: BoxedSum): BoxedSum = b
 
 def useNonRecBox(b: NonRecBox): Int = match b {
-    NrBig(a, _, c) -> a + c,
+    NrBig(a, _, c, _) -> a + c,
     NrSmall(x) -> i32ToInt(x),
 }
 
@@ -38646,6 +38646,10 @@ PASS=$((PASS + 1))
 
 # 169. Wave J2: boundary/lower/defer/verify join-point migration, L3 multi-shot isolation & zero control cells
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PARSEC_PKG_SRC="$PARSEC_PKG_SRC" sh tests/join_point_wave_j2.sh
+PASS=$((PASS + 1))
+
+# 170. Overlapping-payload tagged union sums, transparent newtype/ZST/1B enum & tagless single-ctor boxed ADTs
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" PYTHON="$PYTHON" sh tests/tagged_union_zst.sh
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"

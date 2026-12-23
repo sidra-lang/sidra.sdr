@@ -1,0 +1,778 @@
+#!/bin/sh
+set -eu
+
+SIDRA_BIN="${SIDRA_BIN:-build/sidra2}"
+SIDRA_RUNTIME="${SIDRA_RUNTIME:-build/libsidra_runtime.a}"
+CC="${CC:-clang}"
+PYTHON="${PYTHON:-python3}"
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_tagged_union_zst.XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+case "$(uname -s)" in
+    Darwin)
+        export MACOSX_DEPLOYMENT_TARGET=14.0
+        ;;
+esac
+
+cmp_out() {
+    expected_file="$1"
+    actual_file="$2"
+    tr -d '\r' < "$actual_file" > "$actual_file.lf"
+    diff -u "$expected_file" "$actual_file.lf"
+}
+
+echo "[1/5] Checking LLVM IR layout, zero-alloc, newtype transparency, ZST, 1B enum, tagless boxed ADT & rodata..."
+cat > "$TMP_DIR/tu_layout.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.str.{intToStr, floatToStr}
+use std.generic.Unit
+use std.simd.{L4, F32, splat, extract}
+
+pub data Marker { Marker }
+
+pub data Color6 { Red, Green, Blue, Cyan, Magenta, Yellow }
+
+pub data UserId(Int)
+pub data WrapStr(String)
+pub data BigBoxed {
+    b0: Int, b1: Int, b2: Int, b3: Int, b4: Int,
+    b5: Int, b6: Int, b7: Int, b8: Int, b9: Int,
+}
+pub data WrapBox(BigBoxed)
+pub extern data BigCStruct {
+    c0: Int, c1: Int, c2: Int, c3: Int, c4: Int,
+    c5: Int, c6: Int, c7: Int, c8: Int,
+}
+pub data WrapBigC(BigCStruct)
+pub extern data ExtSingle { v: Int }
+pub data WrapSimd(Simd L4 F32)
+pub data HostZst { m: Marker, x: Int }
+pub data Loop(Loop)
+
+pub data Token {
+    TokEof,
+    TokInt(Int),
+    TokFloat(Float),
+    TokIdent(String),
+    TokStr(String),
+    TokPair(String, Int),
+}
+
+pub data HugeSum {
+    HsEmpty,
+    HsA(Int, Int, Int, Int),
+    HsB(Int, Int, Int, Int),
+}
+
+pub data InlineCellHost {
+    cnt: Cell Int,
+    tag0: Int,
+    tag1: Int,
+    tag2: Int,
+    tag3: Int,
+    tag4: Int,
+    tag5: Int,
+    tag6: Int,
+    tag7: Int,
+}
+
+effect AbortInt {
+    def abortInt(code: Int): Never,
+}
+
+effect AbortTri {
+    def abortTri(code: Int): Never,
+}
+
+effect MultiChoice {
+    def pick(): Bool,
+}
+
+pub def mkResII(b: Bool, x: Int): Result Int Int =
+    if (b) Ok(x) else Err(x + 1)
+
+pub def mkResSS(b: Bool, s: String): Result String String =
+    if (b) Ok(s) else Err(s)
+
+pub def mkResSI(b: Bool, s: String, n: Int): Result String Int =
+    if (b) Ok(s) else Err(n)
+
+pub def mkToken(k: Int, s: String, n: Int, f: Float): Token =
+    if (k == 0) TokEof
+    else if (k == 1) TokInt(n)
+    else if (k == 2) TokFloat(f)
+    else if (k == 3) TokIdent(s)
+    else if (k == 4) TokStr(s)
+    else TokPair(s, n)
+
+pub def scoreToken(t: Token): Int = match t {
+    TokEof -> 0,
+    TokInt(n) -> n,
+    TokFloat(f) -> floatToInt(f),
+    TokIdent(s) -> strLen(s),
+    TokStr(s) -> strLen(s) + 10,
+    TokPair(s, n) -> strLen(s) + n,
+}
+
+pub def idUserId(u: UserId): UserId = match u { UserId(n) -> UserId(n + 1) }
+
+pub def lenWrapStr(w: WrapStr): Int = match w { WrapStr(s) -> strLen(s) }
+
+pub def mkOptWrapStr(b: Bool, s: String): Option WrapStr =
+    if (b) Some(WrapStr(s)) else None
+
+pub def readWrapBox(w: WrapBox): Int = match w { WrapBox(b) -> b.b0 + b.b9 }
+
+pub def mkBigBoxed(x: Int): BigBoxed =
+    BigBoxed { b0: x, b1: x + 1, b2: x + 2, b3: x + 3, b4: x + 4, b5: x + 5, b6: x + 6, b7: x + 7, b8: x + 8, b9: x + 9 }
+
+pub def readBigCStruct(w: WrapBigC): Int = match w { WrapBigC(c) -> c.c0 + c.c8 }
+
+pub def readExtSingle(e: ExtSingle): Int = e.v
+
+pub def mkMarker(): Marker = Marker
+
+pub def mkUnit(): Unit = Unit
+
+pub def mkColor(k: Int): Color6 =
+    if (k == 0) Red else if (k == 1) Green else if (k == 2) Blue
+    else if (k == 3) Cyan else if (k == 4) Magenta else Yellow
+
+pub def mkOptColor(b: Bool, c: Color6): Option Color6 =
+    if (b) Some(c) else None
+
+pub def mkMarkerArr(n: Int): MutArray Marker = arrayNew(n, Marker)
+
+pub def mkHostZstArr(n: Int): MutArray HostZst = arrayNew(n, HostZst { m: Marker, x: 7 })
+
+pub def mkHugeSum(b: Bool, x: Int): HugeSum =
+    if (b) HsA(x, x + 1, x + 2, x + 3) else HsB(x + 4, x + 5, x + 6, x + 7)
+
+pub def runAbortInt(x: Int): Int / AbortInt =
+    if (x < 0) AbortInt.abortInt(-x) else x + 10
+
+pub def runAbortTri(x: Int): (Int, Int, Int) / AbortTri =
+    if (x < 0) AbortTri.abortTri(-x) else (x, x + 1, x + 2)
+
+pub def runMultiChoice(x: Int): Int / MultiChoice = {
+    let a = if (MultiChoice.pick()) x else x + 10;
+    let b = if (MultiChoice.pick()) 1 else 2;
+    a + b
+}
+
+pub def sumWrapSimd(p: (WrapSimd, Int)): Int = {
+    let (WrapSimd(v), k) = p;
+    let one: Simd L4 F32 = splat(floatToF32(1.0));
+    let v2 = v + one;
+    floatToInt(f32ToFloat(extract(v2, 0))) + k
+}
+
+// Static .rodata constants with overlapping tagged unions (Float, Float32, Int32, Bool, String, nested)
+pub data MixedConst {
+    McZero,
+    McF64(Float),
+    McF32(Float32, Int32),
+    McBoolStr(Bool, String),
+    McNested(Result String Int, Option Color6),
+}
+
+def gTokPair: Token = TokPair("rodata", 42)
+def gTokFlt: Token = TokFloat(3.5)
+def gMcF64: MixedConst = McF64(6.25)
+def gMcF32: MixedConst = McF32(floatToF32(2.5), intToI32(19))
+def gMcBs: MixedConst = McBoolStr(true, "hello")
+def gMcNest: MixedConst = McNested(Err(77), Some(Magenta))
+
+def fmtMixed(m: MixedConst): String = match m {
+    McZero -> "z",
+    McF64(f) -> "f64:" + intToStr(floatToInt(f * 4.0)),
+    McF32(f, i) -> "f32:" + intToStr(floatToInt(f32ToFloat(f) * 2.0)) + ":" + intToStr(i32ToInt(i)),
+    McBoolStr(b, s) -> "bs:" + (if (b) "1" else "0") + ":" + s,
+    McNested(r, oc) -> {
+        let rs = match r { Ok(s) -> s, Err(n) -> intToStr(n) };
+        let cs = match oc { Some(Magenta) -> "M", Some(_) -> "O", None -> "N" };
+        "nest:" + rs + ":" + cs
+    },
+}
+
+def main(): Void = {
+    let r1 = mkResII(true, 41);
+    let r2 = mkResSS(false, "abc");
+    let r3 = mkResSI(true, "xy", 9);
+    let t = mkToken(5, "hi", 10, 2.0);
+    let u = idUserId(UserId(99));
+    let ws = lenWrapStr(WrapStr("sidra"));
+    let ows = match mkOptWrapStr(true, "ok") { Some(WrapStr(s)) -> strLen(s), None -> -1 };
+    let wb = readWrapBox(WrapBox(mkBigBoxed(10)));
+    let wbc = readBigCStruct(WrapBigC(BigCStruct { c0: 1, c1: 2, c2: 3, c3: 4, c4: 5, c5: 6, c6: 7, c7: 8, c8: 9 }));
+    let es = readExtSingle(ExtSingle { v: 13 });
+    let _ = mkMarker();
+    let _ = mkUnit();
+    let oc = match mkOptColor(true, mkColor(4)) { Some(Magenta) -> 1, _ -> 0 };
+    let ma = mkMarkerArr(8);
+    let ha = mkHostZstArr(4);
+    let hs = match mkHugeSum(true, 5) { HsA(a, b, c, d) -> a + b + c + d, _ -> 0 };
+    let ai = match runAbortInt(7) { v -> v, effect AbortInt.abortInt(c) -> c };
+    let at = match runAbortTri(3) { (a, b, c) -> a + b + c, effect AbortTri.abortTri(c) -> c };
+    let mc = match runMultiChoice(5) {
+        v -> v,
+        effect MultiChoice.pick(), multi k -> resumeWith(k, true) + resumeWith(k, false),
+    };
+    let sws = sumWrapSimd((WrapSimd(splat(floatToF32(4.0))), 3));
+    let host = InlineCellHost { cnt: cell 10, tag0: 1, tag1: 2, tag2: 3, tag3: 4, tag4: 5, tag5: 6, tag6: 7, tag7: 8 };
+    host.cnt <- @host.cnt + 32;
+    let tokArr = arrayNew(3, TokEof);
+    arraySet(tokArr, 1, gTokPair);
+    arraySet(tokArr, 2, gTokFlt);
+    let s1 = match r1 { Ok(n) -> n, Err(n) -> n };
+    let s2 = match r2 { Ok(s) -> strLen(s), Err(s) -> strLen(s) };
+    let s3 = match r3 { Ok(s) -> strLen(s), Err(n) -> n };
+    let su = match u { UserId(n) -> n };
+    let out = intToStr(s1) + "|" + intToStr(s2) + "|" + intToStr(s3)
+        + "|" + intToStr(scoreToken(t)) + "|" + intToStr(su) + "|" + intToStr(ws)
+        + "|" + intToStr(ows) + "|" + intToStr(wb) + "|" + intToStr(wbc)
+        + "|" + intToStr(es) + "|" + intToStr(oc) + "|" + intToStr(arrayLen(ma))
+        + "|" + intToStr(arrayLen(ha)) + "|" + intToStr(hs) + "|" + intToStr(ai)
+        + "|" + intToStr(at) + "|" + intToStr(mc) + "|" + intToStr(sws)
+        + "|" + intToStr(@host.cnt + host.tag7)
+        + "|" + intToStr(scoreToken(arrayGet(tokArr, 1)) + scoreToken(arrayGet(tokArr, 2)))
+        + "|" + fmtMixed(gMcF64) + "|" + fmtMixed(gMcF32)
+        + "|" + fmtMixed(gMcBs) + "|" + fmtMixed(gMcNest);
+    printLn(out)
+}
+EOF
+
+"$SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/tu_layout.ll" "$TMP_DIR/tu_layout.sdr"
+"$SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/tu_layout_bin" "$TMP_DIR/tu_layout.sdr"
+"$TMP_DIR/tu_layout_bin" > "$TMP_DIR/tu_layout.out"
+cat > "$TMP_DIR/tu_layout.exp" << 'EOF'
+41|3|2|12|100|5|2|29|10|13|1|8|4|26|17|12|46|8|50|51|f64:25|f32:5:19|bs:1:hello|nest:77:M
+EOF
+cmp_out "$TMP_DIR/tu_layout.exp" "$TMP_DIR/tu_layout.out"
+
+"$PYTHON" - "$TMP_DIR/tu_layout.ll" << 'PY'
+import re, sys
+
+ir = open(sys.argv[1], encoding="utf-8").read()
+
+def fn_sig(name):
+    m = re.search(rf"^define .*@\"?[^\s\"(]*{re.escape(name)}\"?\(([^)]*)\)", ir, re.M)
+    assert m, f"missing function {name} in IR"
+    return m.group(0)
+
+def fn_body(name):
+    m = re.search(rf"^define .*@\"?[^\s\"(]*{re.escape(name)}\"?\([^\n]*\n(.*?)^\}}", ir, re.M | re.S)
+    assert m, f"missing function body {name} in IR"
+    return m.group(1)
+
+# 1. Overlapping tagged union unboxed sums
+sig_res_ii = fn_sig("mkResII")
+assert "{ i8, i64 }" in sig_res_ii, f"Result Int Int should be {{ i8, i64 }}, got: {sig_res_ii}"
+assert "gc_alloc" not in fn_body("mkResII"), "mkResII should not allocate"
+
+sig_res_ss = fn_sig("mkResSS")
+assert "{ i8, ptr }" in sig_res_ss, f"Result String String should be {{ i8, ptr }}, got: {sig_res_ss}"
+assert "gc_alloc" not in fn_body("mkResSS"), "mkResSS should not allocate"
+
+sig_res_si = fn_sig("mkResSI")
+assert "{ i8, ptr, i64 }" in sig_res_si, f"Result String Int should be {{ i8, ptr, i64 }}, got: {sig_res_si}"
+assert "gc_alloc" not in fn_body("mkResSI"), "mkResSI should not allocate"
+
+sig_tok = fn_sig("mkToken")
+assert "{ i8, ptr, i64 }" in sig_tok, f"6-variant Token should be {{ i8, ptr, i64 }}, got: {sig_tok}"
+assert "gc_alloc" not in fn_body("mkToken"), "mkToken should not allocate"
+assert "gc_alloc" not in fn_body("scoreToken"), "scoreToken should not allocate"
+
+# 2. L2 $EffRes Int (16B) & $EffRes (Int, Int, Int) (32B unboxed, zero alloc!)
+sig_ai = fn_sig("runAbortInt")
+assert "{ i8, i64 }" in sig_ai, f"$EffRes Int should be {{ i8, i64 }}, got: {sig_ai}"
+assert "gc_alloc" not in fn_body("runAbortInt"), "runAbortInt should not allocate"
+
+sig_at = fn_sig("runAbortTri")
+assert "{ i8, i64, i64, i64 }" in sig_at, f"$EffRes (Int,Int,Int) should be {{ i8, i64, i64, i64 }}, got: {sig_at}"
+assert "gc_alloc" not in fn_body("runAbortTri"), "runAbortTri should not allocate"
+
+# 3. L3 multi-shot $EffCpsStep (24B unboxed: { i8, ptr, i64 })
+assert "{ i8, ptr, i64 }" in ir, "expected { i8, ptr, i64 } for unboxed $EffCpsStep / Token"
+cps_sig = fn_sig("runMultiChoice")
+assert "{ i8, ptr, i64 }" in cps_sig, f"expected unboxed {{ i8, ptr, i64 }} $EffCpsStep in runMultiChoice, got: {cps_sig}"
+
+# 4. Transparent Newtypes
+sig_uid = fn_sig("idUserId")
+assert re.search(r"\bi64\s+@", sig_uid) and re.search(r"\(i64\b", sig_uid) and "{ i64 }" not in sig_uid, f"UserId(Int) should erase to i64, got: {sig_uid}"
+
+sig_ws = fn_sig("lenWrapStr")
+assert "ptr " in sig_ws and "{ ptr }" not in sig_ws, f"WrapStr(String) should erase to bare ptr, got: {sig_ws}"
+
+sig_ows = fn_sig("mkOptWrapStr")
+assert re.search(r"\bptr\s+@", sig_ows) and "{" not in sig_ows.split("@")[0], f"Option WrapStr must preserve null-niche bare ptr, got: {sig_ows}"
+
+sig_wb = fn_sig("readWrapBox")
+assert "nonnull" in sig_wb and "dereferenceable(80)" in sig_wb, f"WrapBox(BigBoxed) should preserve nonnull dereferenceable(80) (tagless!), got: {sig_wb}"
+
+sig_wbc = fn_sig("readBigCStruct")
+assert "{ i64, i64, i64, i64, i64, i64, i64, i64, i64 }" in sig_wbc, f"WrapBigC should unwrap >64B extern struct by value, got: {sig_wbc}"
+
+sig_ext = fn_sig("readExtSingle")
+assert "{ i64 }" in sig_ext, f"extern data ExtSingle must NOT be transparently erased, got: {sig_ext}"
+
+# 5. ZST & 1B Pure Enum
+sig_mk = fn_sig("mkMarker")
+assert re.search(r"\bi8\s+@", sig_mk), f"ZST Marker should lower to i8, got: {sig_mk}"
+assert "ret i8 0" in fn_body("mkMarker"), f"mkMarker should return i8 0, got:\n{fn_body('mkMarker')}"
+
+sig_unit = fn_sig("mkUnit")
+assert re.search(r"\bi8\s+@", sig_unit) and "ret i8 0" in fn_body("mkUnit"), f"std.generic.Unit should lower to i8 0, got: {sig_unit}"
+
+sig_col = fn_sig("mkColor")
+assert re.search(r"\bi8\s+@", sig_col), f"Color6 pure enum should lower to i8, got: {sig_col}"
+
+sig_ocol = fn_sig("mkOptColor")
+assert "{ i8, i8 }" in sig_ocol, f"Option Color6 should be {{ i8, i8 }} (2B), got: {sig_ocol}"
+
+# ZST & HostZst arrays must use noscan (gc_alloc_atomic / sdr_array_new_noscan)
+body_ma = fn_body("mkMarkerArr")
+assert "noscan" in body_ma or "gc_alloc_atomic" in body_ma, f"MutArray Marker must be noscan, got:\n{body_ma}"
+body_ha = fn_body("mkHostZstArr")
+assert "noscan" in body_ha or "gc_alloc_atomic" in body_ha, f"MutArray HostZst must be noscan, got:\n{body_ha}"
+
+# 6. Single-constructor boxed ADT tagless layout (BigBoxed = 80B, not 88B!)
+body_bb = fn_body("mkBigBoxed")
+assert "i64 80" in body_bb and "i64 88" not in body_bb, f"BigBoxed should allocate 80B tagless, got:\n{body_bb}"
+
+# 7. >32B 2+ payload sum stays boxed (returns ptr)
+sig_hs = fn_sig("mkHugeSum")
+assert re.search(r"\bptr\s+@", sig_hs), f"HugeSum (>32B) should stay boxed ptr, got: {sig_hs}"
+
+print("PASS [tu_ir_layout_and_zero_alloc]")
+PY
+
+echo "[2/5] Running mixed pointer+scalar GC stress & evacuating soundness test..."
+cat > "$TMP_DIR/tu_gc_stress.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.str.{intToStr}
+
+pub data Marker { Marker }
+pub data Color6 { Red, Green, Blue, Cyan, Magenta, Yellow }
+pub data WrapStr(String)
+
+pub data Token {
+    TokEof,
+    TokInt(Int),
+    TokFloat(Float),
+    TokIdent(String),
+    TokStr(String),
+    TokPair(String, Int),
+}
+
+pub data BoxedHolder {
+    h0: Token,
+    h1: Result String Int,
+    h2: Option WrapStr,
+    h3: Color6,
+    h4: Marker,
+    h5: Int,
+    h6: Int,
+    h7: Int,
+    h8: Int,
+}
+
+effect AbortMix {
+    def abortMix(t: Token): Never,
+}
+
+effect ChoiceMix {
+    def pick(): Bool,
+}
+
+def gCell: Cell Token = cell TokPair("global_init", 0x100004000)
+
+def mkFreshStr(prefix: String, i: Int): String =
+    prefix + "_" + intToStr(i) + "_" + intToStr(i * 17 + 3)
+
+def churnHeap(n: Int): Int = {
+    let i = cell 0;
+    let acc = cell 0;
+    while (@i < n) {
+        let s = "garbage_" + intToStr(@i) + "_padding_text_to_trigger_evac";
+        acc <- @acc + strLen(s);
+        i <- @i + 1
+    };
+    @acc
+}
+
+def evalAbort(k: Int): Token / AbortMix = {
+    let s = mkFreshStr("ab", k);
+    if (k % 3 == 0) AbortMix.abortMix(TokPair(s, 0x100008000 + k))
+    else if (k % 3 == 1) TokInt(0x1234567890 + k)
+    else TokIdent(s)
+}
+
+def evalMulti(base: Int): Token / ChoiceMix = {
+    let tag = mkFreshStr("mc", base);
+    if (ChoiceMix.pick()) {
+        if (ChoiceMix.pick()) TokPair(tag, 0x100000000 + base)
+        else TokInt(0 - 1 - base)
+    } else {
+        TokStr(tag + "_alt")
+    }
+}
+
+def checkToken(t: Token, expectedInt: Int, expectedStr: String): Bool = match t {
+    TokEof -> expectedInt == 0 && expectedStr == "",
+    TokInt(n) -> n == expectedInt,
+    TokFloat(f) -> floatToInt(f) == expectedInt,
+    TokIdent(s) -> s == expectedStr,
+    TokStr(s) -> s == expectedStr,
+    TokPair(s, n) -> s == expectedStr && n == expectedInt,
+}
+
+def main(): Void = {
+    let n = 256;
+    let arr: MutArray Token = arrayNew(n, TokEof);
+    let resArr: MutArray (Result String Int) = arrayNew(n, Err(0));
+    let optArr: MutArray (Option WrapStr) = arrayNew(n, None);
+
+    // Populate with pointer-like integer patterns interleaved with fresh heap strings
+    let i = cell 0;
+    while (@i < n) {
+        let idx = @i;
+        let ptrLike1 = 0x100000000 + idx * 8;
+        let ptrLike2 = 0x1234567890 + idx * 16;
+        let s = mkFreshStr("tok", idx);
+        let tok = if (idx % 6 == 0) TokInt(ptrLike1)
+            else if (idx % 6 == 1) TokPair(s, ptrLike2)
+            else if (idx % 6 == 2) TokIdent(s)
+            else if (idx % 6 == 3) TokInt(0 - 1 - idx)
+            else if (idx % 6 == 4) TokStr(s)
+            else TokEof;
+        arraySet(arr, idx, tok);
+
+        let r = if (idx % 2 == 0) Ok(mkFreshStr("res", idx)) else Err(ptrLike1);
+        arraySet(resArr, idx, r);
+
+        let o = if (idx % 2 == 0) Some(WrapStr(mkFreshStr("opt", idx))) else None;
+        arraySet(optArr, idx, o);
+
+        if (idx % 32 == 0) {
+            gCell <- TokPair(mkFreshStr("glob", idx), ptrLike2)
+        };
+        i <- idx + 1
+    };
+
+    // Capture overlapping sum inside a boxed ADT and a closure
+    let holder = BoxedHolder {
+        h0: TokPair(mkFreshStr("hold", 7), 0x100004000),
+        h1: Ok(mkFreshStr("hres", 9)),
+        h2: Some(WrapStr(mkFreshStr("hopt", 11))),
+        h3: Cyan,
+        h4: Marker,
+        h5: 1, h6: 2, h7: 3, h8: 4,
+    };
+    let capturedTok = TokPair(mkFreshStr("cap", 5), 0x10000C000);
+    let capturedInt = TokInt(0x10000E000);
+    let cl = () -> (capturedTok, capturedInt);
+
+    // Force heavy GC evacuation cycles
+    let _ = churnHeap(2000);
+
+    // Verify all array elements, globals, boxed holders, closures, and effects survived bit-exact!
+    let ok = cell true;
+    let j = cell 0;
+    while (@j < n) {
+        let idx = @j;
+        let ptrLike1 = 0x100000000 + idx * 8;
+        let ptrLike2 = 0x1234567890 + idx * 16;
+        let s = mkFreshStr("tok", idx);
+        let t = arrayGet(arr, idx);
+        let tOk = if (idx % 6 == 0) checkToken(t, ptrLike1, "")
+            else if (idx % 6 == 1) checkToken(t, ptrLike2, s)
+            else if (idx % 6 == 2) checkToken(t, 0, s)
+            else if (idx % 6 == 3) checkToken(t, 0 - 1 - idx, "")
+            else if (idx % 6 == 4) checkToken(t, 0, s)
+            else checkToken(t, 0, "");
+        if (!tOk) { ok <- false };
+
+        let rOk = match arrayGet(resArr, idx) {
+            Ok(rs) -> idx % 2 == 0 && rs == mkFreshStr("res", idx),
+            Err(rn) -> idx % 2 == 1 && rn == ptrLike1,
+        };
+        if (!rOk) { ok <- false };
+
+        let oOk = match arrayGet(optArr, idx) {
+            Some(WrapStr(os)) -> idx % 2 == 0 && os == mkFreshStr("opt", idx),
+            None -> idx % 2 == 1,
+        };
+        if (!oOk) { ok <- false };
+        j <- idx + 1
+    };
+
+    // Check global cell
+    if (!checkToken(@gCell, 0x1234567890 + 224 * 16, mkFreshStr("glob", 224))) {
+        ok <- false
+    };
+    // Check boxed holder
+    if (!checkToken(holder.h0, 0x100004000, mkFreshStr("hold", 7))) { ok <- false };
+    let _ = match holder.h1 {
+        Ok(s) -> if (s != mkFreshStr("hres", 9)) { ok <- false },
+        Err(_) -> { ok <- false },
+    };
+    let _ = match holder.h2 {
+        Some(WrapStr(s)) -> if (s != mkFreshStr("hopt", 11)) { ok <- false },
+        None -> { ok <- false },
+    };
+    // Check closure captures
+    let (ct1, ct2) = cl();
+    if (!checkToken(ct1, 0x10000C000, mkFreshStr("cap", 5))) { ok <- false };
+    if (!checkToken(ct2, 0x10000E000, "")) { ok <- false };
+
+    // Check L2 abortive and L3 multi-shot effects under GC pressure
+    let k = cell 0;
+    while (@k < 30) {
+        let cur = @k;
+        let rAb = match evalAbort(cur) { v -> v, effect AbortMix.abortMix(t) -> t };
+        let abOk = if (cur % 3 == 0) checkToken(rAb, 0x100008000 + cur, mkFreshStr("ab", cur))
+            else if (cur % 3 == 1) checkToken(rAb, 0x1234567890 + cur, "")
+            else checkToken(rAb, 0, mkFreshStr("ab", cur));
+        if (!abOk) { ok <- false };
+
+        let mSum = match evalMulti(cur) {
+            v -> match v {
+                TokPair(s, n) -> if (s == mkFreshStr("mc", cur) && n == 0x100000000 + cur) 1 else 0,
+                TokInt(n) -> if (n == 0 - 1 - cur) 10 else 0,
+                TokStr(s) -> if (s == mkFreshStr("mc", cur) + "_alt") 100 else 0,
+                _ -> 0,
+            },
+            effect ChoiceMix.pick(), multi cont -> resumeWith(cont, true) + resumeWith(cont, false),
+        };
+        if (mSum != 111) { ok <- false };
+        k <- cur + 1
+    };
+
+    printLn(if (@ok) "GC_STRESS_OK" else "GC_STRESS_FAIL")
+}
+EOF
+
+"$SIDRA_BIN" build --no-project --no-cache -O2 --gc-verify --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/tu_gc_stress_bin" "$TMP_DIR/tu_gc_stress.sdr"
+GC_OUT="$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_EVAC_ALWAYS=1 "$TMP_DIR/tu_gc_stress_bin")"
+test "$GC_OUT" = "GC_STRESS_OK"
+echo "PASS [tu_gc_stress_evac_soundness]"
+
+echo "[3/5] Running 4-backend & opt-level parity (Native -O2/-O0/-g, Eval, JS, WasmGC)..."
+cat > "$TMP_DIR/tu_parity.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.str.{intToStr}
+use std.generic.Unit
+
+pub data Marker { Marker }
+pub data Color6 { Red, Green, Blue, Cyan, Magenta, Yellow }
+pub data UserId(Int)
+pub data WrapStr(String)
+pub data Token {
+    TokEof,
+    TokInt(Int),
+    TokFloat(Float),
+    TokIdent(String),
+    TokStr(String),
+    TokPair(String, Int),
+}
+
+effect AbortP {
+    def fail(msg: String): Never,
+}
+
+effect ChoiceP {
+    def pick(): Bool,
+}
+
+def sumToks(ts: List Token): Int = match ts {
+    Nil -> 0,
+    Cons(h, t) -> {
+        let v = match h {
+            TokEof -> 0,
+            TokInt(a) -> a,
+            TokFloat(b) -> floatToInt(b * 2.0),
+            TokIdent(c) -> strLen(c),
+            TokStr(d) -> strLen(d),
+            TokPair(e, f) -> strLen(e) + f,
+        };
+        v + sumToks(t)
+    },
+}
+
+def doAbort(): Int / AbortP =
+    if (true) AbortP.fail("boom") else 0
+
+def doChoice(): Int / ChoiceP = {
+    let a = if (ChoiceP.pick()) 10 else 20;
+    let b = if (ChoiceP.pick()) 1 else 2;
+    a + b
+}
+
+def runAll(): String = {
+    let ts: List Token = [TokEof, TokInt(42), TokFloat(3.5), TokIdent("abc"), TokStr("xyz"), TokPair("k", 7)];
+    let s1 = intToStr(sumToks(ts));
+    let UserId(uid) = UserId(123);
+    let o1: Option WrapStr = Some(WrapStr("wrap"));
+    let o2: Option WrapStr = None;
+    let s2 = match (o1, o2) {
+        (Some(WrapStr(a)), None) -> a + ":" + intToStr(uid),
+        _ -> "bad",
+    };
+    let c: Option Color6 = Some(Cyan);
+    let s3 = match (Marker, Unit, c) {
+        (Marker, Unit, Some(Cyan)) -> "zst-cyan",
+        _ -> "bad",
+    };
+    let r1: Result String Int = Ok("hi");
+    let r2: Result String Int = Err(-99);
+    let s4 = match (r1, r2) {
+        (Ok(a), Err(b)) -> a + ":" + intToStr(b),
+        _ -> "bad",
+    };
+    let ab = match doAbort() {
+        v -> intToStr(v),
+        effect AbortP.fail(m) -> m,
+    };
+    let mc = match doChoice() {
+        v -> v,
+        effect ChoiceP.pick(), multi k -> resumeWith(k, true) + resumeWith(k, false),
+    };
+    s1 + "|" + s2 + "|" + s3 + "|" + s4 + "|" + ab + "|" + intToStr(mc)
+}
+
+def main(): Void = printLn(runAll())
+EOF
+
+cat > "$TMP_DIR/tu_parity.exp" << 'EOF'
+63|wrap:123|zst-cyan|hi:-99|boom|66
+EOF
+
+"$SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/tu_p_o2" "$TMP_DIR/tu_parity.sdr"
+"$TMP_DIR/tu_p_o2" > "$TMP_DIR/tu_p_o2.out"
+cmp_out "$TMP_DIR/tu_parity.exp" "$TMP_DIR/tu_p_o2.out"
+
+"$SIDRA_BIN" build --no-project --no-cache -O0 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/tu_p_o0" "$TMP_DIR/tu_parity.sdr"
+"$TMP_DIR/tu_p_o0" > "$TMP_DIR/tu_p_o0.out"
+cmp_out "$TMP_DIR/tu_parity.exp" "$TMP_DIR/tu_p_o0.out"
+
+"$SIDRA_BIN" build --no-project --no-cache -g --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/tu_p_dbg" "$TMP_DIR/tu_parity.sdr"
+"$TMP_DIR/tu_p_dbg" > "$TMP_DIR/tu_p_dbg.out"
+cmp_out "$TMP_DIR/tu_parity.exp" "$TMP_DIR/tu_p_dbg.out"
+
+"$SIDRA_BIN" eval --no-project --no-cache - < "$TMP_DIR/tu_parity.sdr" > "$TMP_DIR/tu_p_eval.out"
+cmp_out "$TMP_DIR/tu_parity.exp" "$TMP_DIR/tu_p_eval.out"
+
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" build --no-project --no-cache --target js -O2 -o "$TMP_DIR/tu_p_js.mjs" "$TMP_DIR/tu_parity.sdr"
+    (cd "$TMP_DIR" && node tu_p_js.mjs > tu_p_js.out)
+    cmp_out "$TMP_DIR/tu_parity.exp" "$TMP_DIR/tu_p_js.out"
+
+    "$SIDRA_BIN" build --no-project --no-cache --target wasm-gc -O2 -o "$TMP_DIR/tu_p_wgc.wasm" "$TMP_DIR/tu_parity.sdr"
+    (cd "$TMP_DIR" && node tu_p_wgc.mjs > tu_p_wgc.out)
+    cmp_out "$TMP_DIR/tu_parity.exp" "$TMP_DIR/tu_p_wgc.out"
+    echo "PASS [tu_4backend_and_opt_parity]: Native(-O2/-O0/-g) + Eval + JS + WasmGC"
+else
+    echo "PASS [tu_native_and_eval_parity]: Native(-O2/-O0/-g) + Eval (node not found)"
+fi
+
+echo "[4/5] Checking compiler invariants (order independence, DAG sharing, JOBS=1 vs JOBS=4)..."
+# 4a. Declaration/variant/field order independence
+cat > "$TMP_DIR/tu_ord_a.sdr" << 'EOF'
+use std.str.intToStr
+data Payload { a: Int, s: String }
+data Tok { T0, T1(Int), T2(String), T3(Payload) }
+pub def mk(k: Int): Tok =
+    if (k == 0) T0 else if (k == 1) T1(7) else if (k == 2) T2("hi") else T3(Payload { a: 9, s: "ok" })
+pub def evalTok(t: Tok): Int = match t {
+    T0 -> 0,
+    T1(n) -> n,
+    T2(s) -> strLen(s),
+    T3(p) -> p.a + strLen(p.s),
+}
+def main(): Void = printLn(intToStr(evalTok(mk(0)) + evalTok(mk(1)) + evalTok(mk(2)) + evalTok(mk(3))))
+EOF
+
+cat > "$TMP_DIR/tu_ord_b.sdr" << 'EOF'
+use std.str.intToStr
+data Tok { T3(Payload), T2(String), T1(Int), T0 }
+data Payload { s: String, a: Int }
+pub def mk(k: Int): Tok =
+    if (k == 0) T0 else if (k == 1) T1(7) else if (k == 2) T2("hi") else T3(Payload { a: 9, s: "ok" })
+pub def evalTok(t: Tok): Int = match t {
+    T0 -> 0,
+    T1(n) -> n,
+    T2(s) -> strLen(s),
+    T3(p) -> p.a + strLen(p.s),
+}
+def main(): Void = printLn(intToStr(evalTok(mk(0)) + evalTok(mk(1)) + evalTok(mk(2)) + evalTok(mk(3))))
+EOF
+
+"$SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/tu_ord_a.ll" "$TMP_DIR/tu_ord_a.sdr"
+"$SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/tu_ord_b.ll" "$TMP_DIR/tu_ord_b.sdr"
+"$SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/tu_ord_a" "$TMP_DIR/tu_ord_a.sdr"
+"$SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/tu_ord_b" "$TMP_DIR/tu_ord_b.sdr"
+test "$("$TMP_DIR/tu_ord_a")" = "20"
+test "$("$TMP_DIR/tu_ord_b")" = "20"
+"$PYTHON" - "$TMP_DIR/tu_ord_a.ll" "$TMP_DIR/tu_ord_b.ll" << 'PY'
+import re, sys
+def mk_ret(path):
+    ir = open(path, encoding="utf-8").read()
+    m = re.search(r"^define .*fastcc (?:noundef )?(\{[^}]+\})\s+@[^\s(]*mk\(", ir, re.M)
+    assert m, f"missing mk in {path}"
+    return m.group(1).strip()
+ra, rb = mk_ret(sys.argv[1]), mk_ret(sys.argv[2])
+assert ra == "{ i8, ptr, i64 }" and rb == "{ i8, ptr, i64 }", f"order dependence: {ra} vs {rb}"
+print("PASS [tu_order_independence]")
+PY
+
+# 4b. Deep diamond DAG sharing (must stay linear, zero exponential blowup)
+"$PYTHON" - "$TMP_DIR/tu_dag.sdr" << 'PY'
+import sys
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    f.write("use std.str.intToStr\n")
+    f.write("data N0(Int)\n")
+    for i in range(1, 21):
+        f.write(f"data N{i}(N{i-1})\n")
+    f.write("data Pair0 { l: Int, r: Int }\n")
+    for i in range(1, 15):
+        f.write(f"data D{i} {{ L{i}(N20), R{i}(Int) }}\n")
+    f.write("def main(): Void = {\n")
+    f.write("    let x = N0(42);\n")
+    for i in range(1, 21):
+        f.write(f"    let x = N{i}(x);\n")
+    f.write("    let d = L14(x);\n")
+    f.write("    match d { L14(_) -> printLn(\"dag_ok\"), R14(_) -> printLn(\"bad\") }\n}\n")
+PY
+"$PYTHON" - "$SIDRA_BIN" "$TMP_DIR/tu_dag.sdr" "$TMP_DIR/tu_dag.ll" << 'PY'
+import subprocess, sys, time
+t0 = time.monotonic()
+r = subprocess.run([sys.argv[1], "build", "--no-project", "--no-cache", "-O2", "-e", "-o", sys.argv[3], sys.argv[2]], capture_output=True, text=True)
+dt = time.monotonic() - t0
+assert r.returncode == 0, r.stderr
+assert dt < 5.0, f"DAG layout compilation too slow: {dt:.2f}s"
+print(f"PASS [tu_dag_linear]: {dt:.2f}s")
+PY
+
+# 4c. SIDRA_JOBS=1 vs SIDRA_JOBS=4 determinism
+SIDRA_JOBS=1 "$SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/tu_j1.ll" "$TMP_DIR/tu_layout.sdr"
+SIDRA_JOBS=4 "$SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/tu_j4.ll" "$TMP_DIR/tu_layout.sdr"
+diff -u "$TMP_DIR/tu_j1.ll" "$TMP_DIR/tu_j4.ll"
+echo "PASS [tu_jobs_1_vs_4_determinism]"
+
+echo "[5/5] Checking cross-mode consistency (sidra check + --dump-core + Lean sidra-check)..."
+"$SIDRA_BIN" check --no-project "$TMP_DIR/tu_layout.sdr" >/dev/null
+"$SIDRA_BIN" check --no-project "$TMP_DIR/tu_gc_stress.sdr" >/dev/null
+"$SIDRA_BIN" build --no-project --no-cache --dump-core "$TMP_DIR/tu_layout.sdrcore" -e -o "$TMP_DIR/tu_layout_dc.ll" "$TMP_DIR/tu_layout.sdr"
+if [ -x "formal/.lake/build/bin/sidra-check" ]; then
+    formal/.lake/build/bin/sidra-check "$TMP_DIR/tu_layout.sdrcore" >/dev/null
+    echo "PASS [tu_lean_sidra_check]"
+else
+    echo "PASS [tu_dump_core_ok] (formal sidra-check binary not present)"
+fi
+
+echo "All tagged-union + newtype/ZST/enum/tagless-ADT tests passed!"

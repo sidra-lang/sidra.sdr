@@ -306,6 +306,48 @@ def sidra_val_adt_summary(valobj, internal_dict):
     return f"{inner}(tag={tag}, payload=({', '.join(active)}))"
 
 
+def sidra_overlap_adt_summary(valobj, internal_dict):
+    tname = valobj.GetTypeName()
+    lt = tname.find("<")
+    gt = tname.rfind(">")
+    body = tname[lt + 1 : gt] if lt != -1 and gt > lt else ""
+    parts = body.rsplit("|", 1)
+    if len(parts) != 2:
+        return f"<{body}>"
+    inner, spec_s = parts[0].strip(), parts[1].strip()
+
+    tag_child = valobj.GetChildMemberWithName("tag")
+    if not tag_child or not tag_child.IsValid():
+        return f"<{inner}>"
+    tag = tag_child.GetValueAsUnsigned(0)
+
+    p_cnt, s_cnt = 0, 0
+    for entry in spec_s.split(","):
+        toks = entry.split(":")
+        if len(toks) == 3:
+            try:
+                if int(toks[0]) == tag:
+                    p_cnt, s_cnt = int(toks[1]), int(toks[2])
+                    break
+            except ValueError:
+                pass
+
+    active = []
+    for i in range(p_cnt):
+        ch = valobj.GetChildMemberWithName(f"ptr_{i}")
+        if ch and ch.IsValid():
+            active.append(_format_sbvalue(ch))
+    for i in range(s_cnt):
+        ch = valobj.GetChildMemberWithName(f"val_{i}")
+        if ch and ch.IsValid():
+            active.append(_format_sbvalue(ch))
+    if not active:
+        return f"{inner}(tag={tag})"
+    if len(active) == 1:
+        return f"{inner}(tag={tag}, payload={active[0]})"
+    return f"{inner}(tag={tag}, payload=({', '.join(active)}))"
+
+
 def sidra_niche_adt_summary(valobj, internal_dict):
     tname = valobj.GetTypeName()
     lt = tname.find("<")
@@ -437,6 +479,9 @@ def __lldb_init_module(debugger, internal_dict):
     )
     debugger.HandleCommand(
         'type summary add -F sidra_lldb.sidra_val_adt_summary -w sidra -x "^sdr_val_adt<.*>$"'
+    )
+    debugger.HandleCommand(
+        'type summary add -F sidra_lldb.sidra_overlap_adt_summary -w sidra -x "^sdr_overlap_adt<.*>$"'
     )
     debugger.HandleCommand(
         'type summary add -F sidra_lldb.sidra_niche_adt_summary -w sidra -x "^sdr_niche_adt<.*>$"'

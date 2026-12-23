@@ -62,9 +62,10 @@ use core.facts.{
 pub use codegen.ir.{
     alignUp8, alignUp16, bitmapWordIdx, bitmapBitMask, llvmSym,
     isVoidSidraType, parseSimdType,
+    UnboxedAdtKind, UaZst, UaTransparent, UaNullNiche, UaEnum, UaStruct, UaTaggedFlat, UaTaggedOverlap,
     UnboxedVariantSlice,
     UnboxedAdtSpec,
-    unboxedAdtSpec, unboxedAdtFields,
+    unboxedAdtSpec, unboxedAdtFields, unwrapTransparentTypeIn, isTaglessSingleCtorAdt,
     isNoscanElemType, isGcPointerType, getValLlvmType,
     typeSizeAndAlignFor, structSizeAndAlignFor, typeSizeAndAlign, structSizeAndAlign,
     CodegenLayoutCtx, newCodegenLayoutCtx, computeCodegenVariantGcMaskSExpr,
@@ -483,8 +484,16 @@ def emitPatternCheckWithMode(
         })
     },
     PatCtor(ctorName, subPats) -> match unboxedAdtSpec(mctx.mcLayout, valTy) {
-        Some(spec) ->
-            if (spec.uaNullNiche) {
+        Some(spec) -> match spec.uaKind {
+            UaZst -> (),
+            UaTransparent -> match (subPats, spec.uaFlatFields) {
+                (Cons(sp, _), Cons(innerTy, _)) -> match sp {
+                    PatWild -> (),
+                    _ -> emitPatternCheck(mctx, fctx, val, innerTy, sp, localsCell, failBlk),
+                },
+                _ -> (),
+            },
+            UaNullNiche -> {
                 let (adtName, _) = extractAdtNameAndArgs(mctx.mcAdtReg, valTy, ctorName);
                 match mapGet(mctx.mcAdtReg, adtName) {
                     None -> (),
@@ -513,7 +522,23 @@ def emitPatternCheckWithMode(
                         },
                     },
                 }
-            } else if (!spec.uaHasTag) {
+            },
+            UaEnum -> {
+                let (adtName, _) = extractAdtNameAndArgs(mctx.mcAdtReg, valTy, ctorName);
+                match mapGet(mctx.mcAdtReg, adtName) {
+                    None -> (),
+                    Some(ainfo) -> match findVariantByName(ainfo.variants, ctorName) {
+                        None -> (),
+                        Some(vinfo) -> {
+                            let tagEq = emitAssign(fctx, "icmp eq i8 " + val + ", " + intToStr(vinfo.tag));
+                            let tagOkBlk = appendNamedBlock(fctx, "pat.ctor.ok");
+                            emitCondBr(fctx, tagEq, tagOkBlk, failBlk);
+                            setInsertBlock(fctx, tagOkBlk)
+                        },
+                    },
+                }
+            },
+            UaStruct -> {
                 let structLlvm = getValLlvmType(mctx.mcLayout, valTy);
                 eachZippedIndexed(subPats, spec.uaFlatFields, (i: Int, sp: Pattern, gt: Type) -> match sp {
                     PatWild -> (),
@@ -523,7 +548,8 @@ def emitPatternCheckWithMode(
                         emitPatternCheck(mctx, fctx, fVal, gt, sp, localsCell, failBlk)
                     },
                 })
-            } else {
+            },
+            _ -> {
                 let (adtName, _) = extractAdtNameAndArgs(mctx.mcAdtReg, valTy, ctorName);
                 match mapGet(mctx.mcAdtReg, adtName) {
                     None -> (),
@@ -532,7 +558,7 @@ def emitPatternCheckWithMode(
                         Some(vinfo) -> {
                             let structLlvm = getValLlvmType(mctx.mcLayout, valTy);
                             let actualTag = emitAssign(fctx, "extractvalue " + operandType(fctx, structLlvm) + " " + val + ", 0");
-                            let tagEq = emitAssign(fctx, "icmp eq i32 " + actualTag + ", " + intToStr(vinfo.tag));
+                            let tagEq = emitAssign(fctx, "icmp eq i8 " + actualTag + ", " + intToStr(vinfo.tag));
                             let tagOkBlk = appendNamedBlock(fctx, "pat.ctor.ok");
                             emitCondBr(fctx, tagEq, tagOkBlk, failBlk);
                             setInsertBlock(fctx, tagOkBlk);
@@ -541,6 +567,7 @@ def emitPatternCheckWithMode(
                     },
                 }
             },
+        },
         None -> {
             let (adtName, typeArgs) = extractAdtNameAndArgs(mctx.mcAdtReg, valTy, ctorName);
             match mapGet(mctx.mcAdtReg, adtName) {
@@ -559,7 +586,8 @@ def emitPatternCheckWithMode(
                         },
                         None -> {
                             let (adtStorageTy, _, adtPayloadOff) = emittedAdtStorageWithOff(mctx, adtName, typeArgs);
-                            if (listLen(ainfo.variants) > 1) {
+                            let isTaglessSingle = isTaglessSingleCtorAdt(mctx.mcAdtReg, adtName);
+                            if (!isTaglessSingle && listLen(ainfo.variants) > 1) {
                                 let tagPtr = emitStructFieldPtr(fctx, adtStorageTy, val, 0);
                                 let actualTag = emitInvariantLoadMeta(fctx, "i32", tagPtr, tbaaAdtTag(mctx), rangeMetaAdtTag(mctx, listLen(ainfo.variants)));
                                 let tagEq = emitAssign(fctx, "icmp eq i32 " + actualTag + ", " + intToStr(vinfo.tag));
@@ -567,7 +595,7 @@ def emitPatternCheckWithMode(
                                 emitCondBr(fctx, tagEq, tagOkBlk, failBlk);
                                 setInsertBlock(fctx, tagOkBlk)
                             };
-                            bindCtorSubPats(mctx, fctx, val, valTy, isBorrowedContainer, adtStorageTy, adtPayloadOff, false, ainfo, typeArgs, vinfo, subPats, localsCell, failBlk)
+                            bindCtorSubPats(mctx, fctx, val, valTy, isBorrowedContainer, adtStorageTy, adtPayloadOff, isTaglessSingle, ainfo, typeArgs, vinfo, subPats, localsCell, failBlk)
                         },
                     },
                 },
@@ -603,13 +631,21 @@ def isInfalliblePatForTy(mctx: ModEmitCtx, valTy: Type, pat: Pattern): Bool = ma
         _ -> isInfalliblePatList(ps),
     },
     PatCtor(ctorName, subPats) -> match unboxedAdtSpec(mctx.mcLayout, valTy) {
-        Some(spec) ->
-            if (spec.uaNullNiche || spec.uaHasTag || listLen(subPats) != listLen(spec.uaFlatFields)) false
-            else {
-                let ok = cell true;
-                eachZippedIndexed(subPats, spec.uaFlatFields, (_, sp, gt) -> if (@ok && !isInfalliblePatForTy(mctx, gt, sp)) ok <- false);
-                @ok
+        Some(spec) -> match spec.uaKind {
+            UaZst -> match subPats { Nil -> true, _ -> false },
+            UaTransparent -> match (subPats, spec.uaFlatFields) {
+                (Cons(sp, Nil), Cons(gt, Nil)) -> isInfalliblePatForTy(mctx, gt, sp),
+                _ -> false,
             },
+            UaStruct ->
+                if (listLen(subPats) != listLen(spec.uaFlatFields)) false
+                else {
+                    let ok = cell true;
+                    eachZippedIndexed(subPats, spec.uaFlatFields, (_, sp, gt) -> if (@ok && !isInfalliblePatForTy(mctx, gt, sp)) ok <- false);
+                    @ok
+                },
+            _ -> false,
+        },
         None -> match nullableBoxedAdtSpec(mctx.mcLayout, valTy) {
             Some(_) -> false,
             None -> {
@@ -1244,7 +1280,7 @@ def bindCtorSubPats(
                 },
             })
         } else {
-            let inlineSpecOpt = if (!isTagless) lookupInlineCellAdtSpec(mctx.mcLayout, scrutTy) else None;
+            let inlineSpecOpt = lookupInlineCellAdtSpec(mctx.mcLayout, scrutTy);
             match inlineSpecOpt {
                 Some(spec) -> {
                     let effFieldTys = effectiveAdtFieldTypes(mctx.mcLayout, scrutTy, concreteFieldTys);
@@ -1300,6 +1336,349 @@ def bindCtorSubPats(
     },
 }
 
+def overlapScalarUnitLlvm(unitBytes: Int): String =
+    if (unitBytes == 8) "i64"
+    else if (unitBytes == 4) "i32"
+    else if (unitBytes == 2) "i16"
+    else "i8"
+
+def advanceOverlapSkip(lc: CodegenLayoutCtx, ty: Type, ptrIdx: Cell Int, scalarOff: Cell Int): Void = match ty {
+    TyVoid -> {
+        let off = alignUp(@scalarOff, 1);
+        scalarOff <- off + 1
+    },
+    TyTuple(es) -> forEach(es, e -> advanceOverlapSkip(lc, e, ptrIdx, scalarOff)),
+    _ -> match unboxedAdtSpec(lc, ty) {
+        Some(subSpec) -> match subSpec.uaKind {
+            UaZst -> { scalarOff <- alignUp(@scalarOff, 1) + 1 },
+            UaEnum -> { scalarOff <- alignUp(@scalarOff, 1) + 1 },
+            UaNullNiche ->
+                if (isNoscanElemType(lc, ty)) { scalarOff <- alignUp(@scalarOff, 8) + 8 }
+                else { ptrIdx <- @ptrIdx + 1 },
+            _ -> forEach(subSpec.uaFlatFields, ft -> advanceOverlapSkip(lc, ft, ptrIdx, scalarOff)),
+        },
+        None ->
+            if (!isNoscanElemType(lc, ty)) { ptrIdx <- @ptrIdx + 1 }
+            else match parseSimdType(ty) {
+                Some(si) -> { scalarOff <- alignUp(@scalarOff, 8) + si.siTotalBytes },
+                None -> match (if (isFreestandingMode()) parseCArrayType(ty) else None) {
+                    Some((elemTy, cnt)) -> {
+                        let i = cell 0;
+                        while (@i < cnt) {
+                            advanceOverlapSkip(lc, elemTy, ptrIdx, scalarOff);
+                            i <- @i + 1
+                        }
+                    },
+                    None -> {
+                        let (sz, al) = typeSizeAndAlignFor(lc, ty, 8);
+                        scalarOff <- alignUp(@scalarOff, al) + sz
+                    },
+                },
+            },
+    },
+}
+
+def emitPackOverlapScalarAtom(
+    fctx: FnEmitCtx,
+    llvmTy: String,
+    val: String,
+    sz: Int,
+    al: Int,
+    scalarWords: MutArray String,
+    unitBytes: Int,
+    unitTy: String,
+    scalarOff: Cell Int
+): Void = {
+    let off = alignUp(@scalarOff, al);
+    scalarOff <- off + sz;
+    if (unitBytes > 0) {
+        let bitsVal =
+            if (llvmTy == unitTy) val
+            else if (llvmTy == "double") emitAssign(fctx, "bitcast double " + val + " to i64")
+            else if (llvmTy == "float") {
+                let i32v = emitAssign(fctx, "bitcast float " + val + " to i32");
+                if (unitBytes == 4) i32v else emitAssign(fctx, "zext i32 " + i32v + " to " + unitTy)
+            } else if (llvmTy == "ptr") {
+                emitAssign(fctx, "ptrtoint ptr " + val + " to " + unitTy)
+            } else {
+                emitAssign(fctx, "zext " + llvmTy + " " + val + " to " + unitTy)
+            };
+        let wordIdx = off / unitBytes;
+        let bitShift = (off % unitBytes) * 8;
+        let shifted =
+            if (bitShift > 0) emitAssign(fctx, "shl " + unitTy + " " + bitsVal + ", " + intToStr(bitShift))
+            else bitsVal;
+        let prev = arrayGet(scalarWords, wordIdx);
+        if (prev == "0") arraySet(scalarWords, wordIdx, shifted)
+        else arraySet(scalarWords, wordIdx, emitAssign(fctx, "or " + unitTy + " " + prev + ", " + shifted))
+    }
+}
+
+def emitPackOverlapVal(
+    fctx: FnEmitCtx,
+    ty: Type,
+    val: String,
+    ptrVals: Vec String,
+    scalarWords: MutArray String,
+    unitBytes: Int,
+    unitTy: String,
+    scalarOff: Cell Int
+): Void = {
+    let lc = fctx.fcLayout;
+    match ty {
+        TyVoid -> emitPackOverlapScalarAtom(fctx, "i8", "0", 1, 1, scalarWords, unitBytes, unitTy, scalarOff),
+        TyTuple(es) -> {
+            let tupOpTy = operandType(fctx, getValLlvmType(lc, ty));
+            eachListIndexed(es, (i: Int, et: Type) -> {
+                let raw = emitAssign(fctx, "extractvalue " + tupOpTy + " " + val + ", " + intToStr(i));
+                let unpacked = unpackStructFieldVal(fctx, et, raw);
+                emitPackOverlapVal(fctx, et, unpacked, ptrVals, scalarWords, unitBytes, unitTy, scalarOff)
+            })
+        },
+        _ -> match unboxedAdtSpec(lc, ty) {
+            Some(subSpec) -> match subSpec.uaKind {
+                UaZst -> emitPackOverlapScalarAtom(fctx, "i8", "0", 1, 1, scalarWords, unitBytes, unitTy, scalarOff),
+                UaEnum -> emitPackOverlapScalarAtom(fctx, "i8", val, 1, 1, scalarWords, unitBytes, unitTy, scalarOff),
+                UaTransparent -> match subSpec.uaFlatFields {
+                    Cons(inner, Nil) -> emitPackOverlapVal(fctx, inner, val, ptrVals, scalarWords, unitBytes, unitTy, scalarOff),
+                    _ -> (),
+                },
+                UaNullNiche ->
+                    if (isNoscanElemType(lc, ty))
+                        emitPackOverlapScalarAtom(fctx, "ptr", val, 8, 8, scalarWords, unitBytes, unitTy, scalarOff)
+                    else
+                        vecPush(ptrVals, val),
+                _ -> {
+                    let stOpTy = operandType(fctx, getValLlvmType(lc, ty));
+                    eachListIndexed(subSpec.uaFlatFields, (i: Int, ft: Type) -> {
+                        let raw = emitAssign(fctx, "extractvalue " + stOpTy + " " + val + ", " + intToStr(i));
+                        let unpacked = unpackStructFieldVal(fctx, ft, raw);
+                        emitPackOverlapVal(fctx, ft, unpacked, ptrVals, scalarWords, unitBytes, unitTy, scalarOff)
+                    })
+                },
+            },
+            None ->
+                if (!isNoscanElemType(lc, ty)) vecPush(ptrVals, val)
+                else match parseSimdType(ty) {
+                    Some(si) -> {
+                        let packedArr = packStructFieldVal(fctx, ty, val);
+                        let lanes = si.siTotalBytes / 8;
+                        let arrTy = "[" + intToStr(lanes) + " x i64]";
+                        let i = cell 0;
+                        while (@i < lanes) {
+                            let lane = emitAssign(fctx, "extractvalue " + arrTy + " " + packedArr + ", " + intToStr(@i));
+                            emitPackOverlapScalarAtom(fctx, "i64", lane, 8, 8, scalarWords, unitBytes, unitTy, scalarOff);
+                            i <- @i + 1
+                        }
+                    },
+                    None -> match (if (isFreestandingMode()) parseCArrayType(ty) else None) {
+                        Some((elemTy, cnt)) -> {
+                            let arrTy = getValLlvmType(lc, ty);
+                            let i = cell 0;
+                            while (@i < cnt) {
+                                let raw = emitAssign(fctx, "extractvalue " + arrTy + " " + val + ", " + intToStr(@i));
+                                let unpacked = unpackStructFieldVal(fctx, elemTy, raw);
+                                emitPackOverlapVal(fctx, elemTy, unpacked, ptrVals, scalarWords, unitBytes, unitTy, scalarOff);
+                                i <- @i + 1
+                            }
+                        },
+                        None -> {
+                            let (sz, al) = typeSizeAndAlignFor(lc, ty, 8);
+                            emitPackOverlapScalarAtom(fctx, getValLlvmType(lc, ty), val, sz, al, scalarWords, unitBytes, unitTy, scalarOff)
+                        },
+                    },
+                },
+        },
+    }
+}
+
+def emitPackOverlapAggregate(
+    fctx: FnEmitCtx,
+    structLlvm: String,
+    spec: UnboxedAdtSpec,
+    tag: Int,
+    fieldVals: List String,
+    fieldTys: List Type
+): String = {
+    let ty = operandType(fctx, structLlvm);
+    let ptrVals: Vec String = vecNew();
+    let sCnt = spec.uaScalarCount;
+    let unitBytes = spec.uaScalarUnitBytes;
+    let unitTy = overlapScalarUnitLlvm(unitBytes);
+    let scalarWords: MutArray String = arrayNew(if (sCnt > 0) sCnt else 1, "0");
+    let scalarOff = cell 0;
+    eachZippedIndexed(fieldTys, fieldVals, (_, ft, fv) ->
+        emitPackOverlapVal(fctx, ft, fv, ptrVals, scalarWords, unitBytes, unitTy, scalarOff));
+    let agg = cell "zeroinitializer";
+    if (tag != 0) {
+        agg <- emitAssign(fctx, "insertvalue " + ty + " " + @agg + ", i8 " + intToStr(tag) + ", 0")
+    };
+    let pLen = vecLen(ptrVals);
+    let pi = cell 0;
+    while (@pi < pLen) {
+        let idx = @pi;
+        let pv = vecGetOr(ptrVals, idx, "null");
+        if (pv != "null") {
+            agg <- emitAssign(fctx, "insertvalue " + ty + " " + @agg + ", ptr " + pv + ", " + intToStr(1 + idx))
+        };
+        pi <- idx + 1
+    };
+    let si = cell 0;
+    while (@si < sCnt) {
+        let idx = @si;
+        let sv = arrayGet(scalarWords, idx);
+        if (sv != "0") {
+            agg <- emitAssign(fctx, "insertvalue " + ty + " " + @agg + ", " + unitTy + " " + sv + ", " + intToStr(1 + spec.uaPtrCount + idx))
+        };
+        si <- idx + 1
+    };
+    @agg
+}
+
+def emitUnpackOverlapScalarAtom(
+    fctx: FnEmitCtx,
+    llvmTy: String,
+    sz: Int,
+    al: Int,
+    scrutVal: String,
+    structOpTy: String,
+    ptrCount: Int,
+    loadedScalars: MutArray (Option String),
+    unitBytes: Int,
+    unitTy: String,
+    scalarOff: Cell Int
+): String = {
+    let off = alignUp(@scalarOff, al);
+    scalarOff <- off + sz;
+    if (unitBytes <= 0) llvmZeroValue(llvmTy)
+    else {
+        let wordIdx = off / unitBytes;
+        let bitShift = (off % unitBytes) * 8;
+        let wordVal = match arrayGet(loadedScalars, wordIdx) {
+            Some(cached) -> cached,
+            None -> {
+                let w = emitAssign(fctx, "extractvalue " + structOpTy + " " + scrutVal + ", " + intToStr(1 + ptrCount + wordIdx));
+                arraySet(loadedScalars, wordIdx, Some(w));
+                w
+            },
+        };
+        let shifted =
+            if (bitShift > 0) emitAssign(fctx, "lshr " + unitTy + " " + wordVal + ", " + intToStr(bitShift))
+            else wordVal;
+        if (llvmTy == unitTy) shifted
+        else if (llvmTy == "double") emitAssign(fctx, "bitcast i64 " + shifted + " to double")
+        else if (llvmTy == "float") {
+            let i32v = if (unitBytes == 4) shifted else emitAssign(fctx, "trunc " + unitTy + " " + shifted + " to i32");
+            emitAssign(fctx, "bitcast i32 " + i32v + " to float")
+        } else if (llvmTy == "ptr") {
+            emitAssign(fctx, "inttoptr " + unitTy + " " + shifted + " to ptr")
+        } else {
+            emitAssign(fctx, "trunc " + unitTy + " " + shifted + " to " + llvmTy)
+        }
+    }
+}
+
+def emitUnpackOverlapVal(
+    fctx: FnEmitCtx,
+    ty: Type,
+    scrutVal: String,
+    structOpTy: String,
+    ptrCount: Int,
+    ptrIdx: Cell Int,
+    loadedScalars: MutArray (Option String),
+    unitBytes: Int,
+    unitTy: String,
+    scalarOff: Cell Int
+): String = {
+    let lc = fctx.fcLayout;
+    let nextPtr = () -> {
+        let pi = @ptrIdx;
+        ptrIdx <- pi + 1;
+        emitAssign(fctx, "extractvalue " + structOpTy + " " + scrutVal + ", " + intToStr(1 + pi))
+    };
+    match ty {
+        TyVoid -> {
+            scalarOff <- alignUp(@scalarOff, 1) + 1;
+            "0"
+        },
+        TyTuple(es) -> {
+            let tupOpTy = operandType(fctx, getValLlvmType(lc, ty));
+            let agg = cell "undef";
+            eachListIndexed(es, (i: Int, et: Type) -> {
+                let ev = emitUnpackOverlapVal(fctx, et, scrutVal, structOpTy, ptrCount, ptrIdx, loadedScalars, unitBytes, unitTy, scalarOff);
+                let packed = packStructFieldVal(fctx, et, ev);
+                agg <- emitAssign(fctx, "insertvalue " + tupOpTy + " " + @agg + ", " + getStructFieldLlvmType(lc, et) + " " + packed + ", " + intToStr(i))
+            });
+            @agg
+        },
+        _ -> match unboxedAdtSpec(lc, ty) {
+            Some(subSpec) -> match subSpec.uaKind {
+                UaZst -> {
+                    scalarOff <- alignUp(@scalarOff, 1) + 1;
+                    "0"
+                },
+                UaEnum ->
+                    emitUnpackOverlapScalarAtom(fctx, "i8", 1, 1, scrutVal, structOpTy, ptrCount, loadedScalars, unitBytes, unitTy, scalarOff),
+                UaTransparent -> match subSpec.uaFlatFields {
+                    Cons(inner, Nil) ->
+                        emitUnpackOverlapVal(fctx, inner, scrutVal, structOpTy, ptrCount, ptrIdx, loadedScalars, unitBytes, unitTy, scalarOff),
+                    _ -> llvmZeroValue(getValLlvmType(lc, ty)),
+                },
+                UaNullNiche ->
+                    if (isNoscanElemType(lc, ty))
+                        emitUnpackOverlapScalarAtom(fctx, "ptr", 8, 8, scrutVal, structOpTy, ptrCount, loadedScalars, unitBytes, unitTy, scalarOff)
+                    else
+                        nextPtr(),
+                _ -> {
+                    let stOpTy = operandType(fctx, getValLlvmType(lc, ty));
+                    let agg = cell "undef";
+                    eachListIndexed(subSpec.uaFlatFields, (i: Int, ft: Type) -> {
+                        let fv = emitUnpackOverlapVal(fctx, ft, scrutVal, structOpTy, ptrCount, ptrIdx, loadedScalars, unitBytes, unitTy, scalarOff);
+                        let packed = packStructFieldVal(fctx, ft, fv);
+                        agg <- emitAssign(fctx, "insertvalue " + stOpTy + " " + @agg + ", " + getStructFieldLlvmType(lc, ft) + " " + packed + ", " + intToStr(i))
+                    });
+                    @agg
+                },
+            },
+            None ->
+                if (!isNoscanElemType(lc, ty)) nextPtr()
+                else match parseSimdType(ty) {
+                    Some(si) -> {
+                        let lanes = si.siTotalBytes / 8;
+                        let arrTy = "[" + intToStr(lanes) + " x i64]";
+                        let agg = cell "undef";
+                        let i = cell 0;
+                        while (@i < lanes) {
+                            let lv = emitUnpackOverlapScalarAtom(fctx, "i64", 8, 8, scrutVal, structOpTy, ptrCount, loadedScalars, unitBytes, unitTy, scalarOff);
+                            agg <- emitAssign(fctx, "insertvalue " + arrTy + " " + @agg + ", i64 " + lv + ", " + intToStr(@i));
+                            i <- @i + 1
+                        };
+                        unpackStructFieldVal(fctx, ty, @agg)
+                    },
+                    None -> match (if (isFreestandingMode()) parseCArrayType(ty) else None) {
+                        Some((elemTy, cnt)) -> {
+                            let arrTy = getValLlvmType(lc, ty);
+                            let elemFieldTy = getStructFieldLlvmType(lc, elemTy);
+                            let agg = cell "undef";
+                            let i = cell 0;
+                            while (@i < cnt) {
+                                let ev = emitUnpackOverlapVal(fctx, elemTy, scrutVal, structOpTy, ptrCount, ptrIdx, loadedScalars, unitBytes, unitTy, scalarOff);
+                                let packed = packStructFieldVal(fctx, elemTy, ev);
+                                agg <- emitAssign(fctx, "insertvalue " + arrTy + " " + @agg + ", " + elemFieldTy + " " + packed + ", " + intToStr(@i));
+                                i <- @i + 1
+                            };
+                            @agg
+                        },
+                        None -> {
+                            let (sz, al) = typeSizeAndAlignFor(lc, ty, 8);
+                            emitUnpackOverlapScalarAtom(fctx, getValLlvmType(lc, ty), sz, al, scrutVal, structOpTy, ptrCount, loadedScalars, unitBytes, unitTy, scalarOff)
+                        },
+                    },
+                },
+        },
+    }
+}
+
 def bindUnboxedCtorSubPats(
     mctx: ModEmitCtx,
     fctx: FnEmitCtx,
@@ -1314,28 +1693,68 @@ def bindUnboxedCtorSubPats(
     Nil -> (),
     _ -> match findUnboxedVariant(spec.uaVariants, tag) {
         None -> (),
-        Some(slice) ->
-            eachZippedIndexed(subPats, slice.uvFieldTys, (i: Int, sp: Pattern, gt: Type) -> match sp {
-                PatWild -> (),
-                _ -> {
-                    let rawFVal =
-                        if (spec.uaNullNiche) scrutVal
-                        else emitAssign(fctx, "extractvalue " + operandType(fctx, structLlvm) + " " + scrutVal + ", " + intToStr(slice.uvStartIdx + i));
-                    let fVal = unpackStructFieldVal(fctx, gt, rawFVal);
-                    emitPatternCheck(mctx, fctx, fVal, gt, sp, localsCell, failBlk)
+        Some(slice) -> match spec.uaKind {
+            UaZst -> (),
+            UaEnum -> (),
+            UaTransparent -> match (subPats, slice.uvFieldTys) {
+                (Cons(sp, _), Cons(gt, _)) -> match sp {
+                    PatWild -> (),
+                    _ -> emitPatternCheck(mctx, fctx, scrutVal, gt, sp, localsCell, failBlk),
                 },
-            }),
+                _ -> (),
+            },
+            UaNullNiche -> match (subPats, slice.uvFieldTys) {
+                (Cons(sp, _), Cons(gt, _)) -> match sp {
+                    PatWild -> (),
+                    _ -> emitPatternCheck(mctx, fctx, scrutVal, gt, sp, localsCell, failBlk),
+                },
+                _ -> (),
+            },
+            UaTaggedOverlap -> {
+                let structOpTy = operandType(fctx, structLlvm);
+                let ptrIdx = cell 0;
+                let scalarOff = cell 0;
+                let sCnt = spec.uaScalarCount;
+                let unitBytes = spec.uaScalarUnitBytes;
+                let unitTy = overlapScalarUnitLlvm(unitBytes);
+                let loadedScalars: MutArray (Option String) = arrayNew(if (sCnt > 0) sCnt else 1, None);
+                eachZippedIndexed(subPats, slice.uvFieldTys, (_i: Int, sp: Pattern, gt: Type) -> match sp {
+                    PatWild -> advanceOverlapSkip(mctx.mcLayout, gt, ptrIdx, scalarOff),
+                    _ -> {
+                        let fVal = emitUnpackOverlapVal(fctx, gt, scrutVal, structOpTy, spec.uaPtrCount, ptrIdx, loadedScalars, unitBytes, unitTy, scalarOff);
+                        emitPatternCheck(mctx, fctx, fVal, gt, sp, localsCell, failBlk)
+                    },
+                })
+            },
+            _ ->
+                eachZippedIndexed(subPats, slice.uvFieldTys, (i: Int, sp: Pattern, gt: Type) -> match sp {
+                    PatWild -> (),
+                    _ -> {
+                        let rawFVal = emitAssign(fctx, "extractvalue " + operandType(fctx, structLlvm) + " " + scrutVal + ", " + intToStr(slice.uvStartIdx + i));
+                        let fVal = unpackStructFieldVal(fctx, gt, rawFVal);
+                        emitPatternCheck(mctx, fctx, fVal, gt, sp, localsCell, failBlk)
+                    },
+                }),
+        },
     },
 }
 
 def emitExtractUnboxedTag(mctx: ModEmitCtx, fctx: FnEmitCtx, spec: UnboxedAdtSpec, structLlvm: String, val: String): String =
-    if (spec.uaNullNiche) {
-        let sent = nullNicheSentinelVal(mctx.mcPtrSize, spec);
-        let isNull = emitAssign(fctx, "icmp eq ptr " + val + ", " + sent);
-        emitAssign(fctx, "select i1 " + isNull + ", i32 " + intToStr(spec.uaNullTag) + ", i32 " + intToStr(spec.uaSomeTag))
-    } else if (spec.uaHasTag) {
-        emitAssign(fctx, "extractvalue " + operandType(fctx, structLlvm) + " " + val + ", 0")
-    } else "0"
+    match spec.uaKind {
+        UaZst -> "0",
+        UaTransparent -> "0",
+        UaStruct -> "0",
+        UaEnum -> emitAssign(fctx, "zext i8 " + val + " to i32"),
+        UaNullNiche -> {
+            let sent = nullNicheSentinelVal(mctx.mcPtrSize, spec);
+            let isNull = emitAssign(fctx, "icmp eq ptr " + val + ", " + sent);
+            emitAssign(fctx, "select i1 " + isNull + ", i32 " + intToStr(spec.uaNullTag) + ", i32 " + intToStr(spec.uaSomeTag))
+        },
+        _ -> {
+            let t8 = emitAssign(fctx, "extractvalue " + operandType(fctx, structLlvm) + " " + val + ", 0");
+            emitAssign(fctx, "zext i8 " + t8 + " to i32")
+        },
+    }
 
 def emitAdtCases(
     fctx: FnEmitCtx, tagVal: String, defaultBlk: Int, cases: List (Int, Int),
@@ -1541,7 +1960,7 @@ def buildAggregate(
 ): String = {
     let lc = fctx.fcLayout;
     let agg = cell seed;
-    if (tag != 0) agg <- emitAssign(fctx, "insertvalue " + ty + " " + seed + ", i32 " + intToStr(tag) + ", 0");
+    if (tag != 0) agg <- emitAssign(fctx, "insertvalue " + ty + " " + seed + ", i8 " + intToStr(tag) + ", 0");
     eachZippedIndexed(fieldTys, values, (i, field, value) -> {
         let packed = packStructFieldVal(fctx, field, value);
         let fieldTy = getStructFieldLlvmType(lc, field);
@@ -2753,22 +3172,34 @@ def genExprCore(
                     let fieldVals = evalArgsWithPostCont(mctx, fctx, fields, savedPost, locals);
                     fctx.fcPostContNeed <- savedPost;
                     let structLlvm = getValLlvmType(mctx.mcLayout, resTy);
-                    if (spec.uaNullNiche) {
-                        let sent = nullNicheSentinelVal(mctx.mcPtrSize, spec);
-                        if (tag == spec.uaNullTag) sent
-                        else match fieldVals {
+                    match spec.uaKind {
+                        UaZst -> "0",
+                        UaEnum -> intToStr(tag),
+                        UaTransparent -> match fieldVals {
                             Cons(fv, _) -> fv,
-                            Nil -> sent,
-                        }
-                    } else if (!spec.uaHasTag) {
-                        emitInsertUnboxedFields(fctx, structLlvm, "undef", 0, 0, fieldVals, spec.uaFlatFields)
-                    } else if (tag == 0 && match fields { Nil -> true, _ -> false }) {
-                        "zeroinitializer"
-                    } else {
-                        match findUnboxedVariant(spec.uaVariants, tag) {
-                            None -> emitInsertUnboxedFields(fctx, structLlvm, "zeroinitializer", tag, 0, Nil, Nil),
-                            Some(slice) -> emitInsertUnboxedFields(fctx, structLlvm, "zeroinitializer", tag, slice.uvStartIdx, fieldVals, slice.uvFieldTys),
-                        }
+                            Nil -> llvmZeroValue(structLlvm),
+                        },
+                        UaNullNiche -> {
+                            let sent = nullNicheSentinelVal(mctx.mcPtrSize, spec);
+                            if (tag == spec.uaNullTag) sent
+                            else match fieldVals {
+                                Cons(fv, _) -> fv,
+                                Nil -> sent,
+                            }
+                        },
+                        UaStruct -> emitInsertUnboxedFields(fctx, structLlvm, "undef", 0, 0, fieldVals, spec.uaFlatFields),
+                        UaTaggedFlat ->
+                            if (tag == 0 && match fields { Nil -> true, _ -> false }) "zeroinitializer"
+                            else match findUnboxedVariant(spec.uaVariants, tag) {
+                                None -> emitInsertUnboxedFields(fctx, structLlvm, "zeroinitializer", tag, 0, Nil, Nil),
+                                Some(slice) -> emitInsertUnboxedFields(fctx, structLlvm, "zeroinitializer", tag, slice.uvStartIdx, fieldVals, slice.uvFieldTys),
+                            },
+                        UaTaggedOverlap ->
+                            if (tag == 0 && match fields { Nil -> true, _ -> false }) "zeroinitializer"
+                            else match findUnboxedVariant(spec.uaVariants, tag) {
+                                None -> emitPackOverlapAggregate(fctx, structLlvm, spec, tag, Nil, Nil),
+                                Some(slice) -> emitPackOverlapAggregate(fctx, structLlvm, spec, tag, fieldVals, slice.uvFieldTys),
+                            },
                     }
                 },
                 None -> match nullableBoxedAdtSpec(mctx.mcLayout, resTy) {
@@ -2838,13 +3269,10 @@ def genExprCore(
                                         match regionHandle(@fctx.fcRegions, resTy) {
                                             Some((plan, handle)) -> emitRegionAlloc(fctx, plan, handle, tag),
                                             None -> if (useStack) emitLaunderInvariantGroup(fctx, emitEntryAllocaAlign8(fctx, adtStorageTy))
-                                                else emitGcAllocForFields(mctx, fctx, adtByteSz, effFieldTys, 8),
+                                                else emitGcAllocForFields(mctx, fctx, adtByteSz, effFieldTys, 0),
                                         };
 
-                                    let tagPtr = emitStructFieldPtr(fctx, adtStorageTy, adtPtr, 0);
-                                    emitInvariantStoreMeta(fctx, "i32", intToStr(tag), tagPtr, tbaaAdtTag(mctx));
-
-                                    let payloadPtr = emitStructFieldPtr(fctx, adtStorageTy, adtPtr, 1);
+                                    let payloadPtr = adtPtr;
                                     let trackInline = match directLetVar { Some(_) -> true, None -> false };
                                     let inlineSlotsRev = cell Nil;
                                     let storeRec = (i: Int, fvs: List String, origTys: List Type, specTys: List (Option Type)) -> match (fvs, origTys, specTys) {
@@ -2882,6 +3310,7 @@ def genExprCore(
                                 let fieldVals = evalArgsWithPostCont(mctx, fctx, fields, savedPost, locals);
                                 fctx.fcPostContNeed <- savedPost;
                                 let (adtStorageTy, adtByteSz, adtPayloadOff) = emittedAdtStorageWithOff(mctx, adtName, typeArgs);
+                                let isTaglessSingle = isTaglessSingleCtorAdt(mctx.mcAdtReg, adtName);
                                 let useStack =
                                     if (isRecursiveAdt(mctx.mcEscape, adtName)) false
                                     else match directLetVar {
@@ -2892,15 +3321,18 @@ def genExprCore(
                                     match regionHandle(@fctx.fcRegions, resTy) {
                                         Some((plan, handle)) -> emitRegionAlloc(fctx, plan, handle, tag),
                                         None -> if (useStack) emitLaunderInvariantGroup(fctx, emitEntryAllocaAlign8(fctx, adtStorageTy))
-                                            else emitGcAllocForFields(mctx, fctx, adtByteSz, fieldTys, 8),
+                                            else emitGcAllocForFields(mctx, fctx, adtByteSz, fieldTys, if (isTaglessSingle) 0 else 8),
                                     };
 
-                                let tagPtr = emitStructFieldPtr(fctx, adtStorageTy, adtPtr, 0);
-                                emitInvariantStoreMeta(fctx, "i32", intToStr(tag), tagPtr, tbaaAdtTag(mctx));
+                                if (!isTaglessSingle) {
+                                    let tagPtr = emitStructFieldPtr(fctx, adtStorageTy, adtPtr, 0);
+                                    emitInvariantStoreMeta(fctx, "i32", intToStr(tag), tagPtr, tbaaAdtTag(mctx))
+                                };
 
                                 let payloadStructTy = formatLlvmStructType(mapValLlvmTypes(mctx.mcLayout, fieldTys));
                                 let singleUse = match fieldTys { Cons(_, Nil) -> true, _ -> false };
-                                let payload = payloadBase(mctx, fctx, adtPtr, adtStorageTy, adtPayloadOff, payloadStructTy, fieldTys, singleUse);
+                                let payload = payloadBase(mctx, fctx, adtPtr, if (isTaglessSingle) "" else adtStorageTy,
+                                    if (isTaglessSingle) 0 else adtPayloadOff, payloadStructTy, fieldTys, singleUse);
                                 eachZippedIndexed(fieldVals, fieldTys, (i: Int, fv: String, fgt: Type) -> {
                                     emitPayloadStore(mctx, fctx, payload, i, fgt, fv)
                                 });
@@ -2926,13 +3358,16 @@ def genExprCore(
                     },
                     None -> {
                         let (adtName, _) = extractAdtNameAndArgs(mctx.mcAdtReg, nodeTy, "");
-                        let tagRange = match mapGet(mctx.mcAdtReg, adtName) {
-                            Some(ai) -> rangeMetaAdtTag(mctx, listLen(ai.variants)),
-                            None -> "",
-                        };
                         let adtPtr = genExpr(mctx, fctx, node, locals, false);
-                        let tagPtr = emitStructFieldPtr(fctx, "{ i32 }", adtPtr, 0);
-                        emitInvariantLoadMeta(fctx, "i32", tagPtr, tbaaAdtTag(mctx), tagRange)
+                        if (isTaglessSingleCtorAdt(mctx.mcAdtReg, adtName)) "0"
+                        else {
+                            let tagRange = match mapGet(mctx.mcAdtReg, adtName) {
+                                Some(ai) -> rangeMetaAdtTag(mctx, listLen(ai.variants)),
+                                None -> "",
+                            };
+                            let tagPtr = emitStructFieldPtr(fctx, "{ i32 }", adtPtr, 0);
+                            emitInvariantLoadMeta(fctx, "i32", tagPtr, tbaaAdtTag(mctx), tagRange)
+                        }
                     },
                 },
             }
@@ -3248,19 +3683,26 @@ def patReadsMemoryForTy(mctx: ModEmitCtx, valTy: Type, pat: Pattern): Bool = mat
         _ -> true,
     },
     PatCtor(ctorName, subPats) -> match unboxedAdtSpec(mctx.mcLayout, valTy) {
-        Some(spec) ->
-            if (spec.uaNullNiche) match (subPats, spec.uaFlatFields) {
+        Some(spec) -> match spec.uaKind {
+            UaZst -> false,
+            UaEnum -> false,
+            UaNullNiche -> match (subPats, spec.uaFlatFields) {
                 (Cons(sp, _), Cons(ft, _)) -> patReadsMemoryForTy(mctx, ft, sp),
                 (Nil, _) -> false,
                 _ -> true,
-            } else if (!spec.uaHasTag) {
+            },
+            UaTransparent -> match (subPats, spec.uaFlatFields) {
+                (Cons(sp, Nil), Cons(ft, Nil)) -> patReadsMemoryForTy(mctx, ft, sp),
+                _ -> true,
+            },
+            UaStruct ->
                 if (listLen(subPats) != listLen(spec.uaFlatFields)) true
                 else {
                     let reads = cell false;
                     eachZippedIndexed(subPats, spec.uaFlatFields, (_, sp, gt) -> if (!@reads && patReadsMemoryForTy(mctx, gt, sp)) reads <- true);
                     @reads
-                }
-            } else {
+                },
+            _ -> {
                 let (adtName, _) = extractAdtNameAndArgs(mctx.mcAdtReg, valTy, ctorName);
                 match mapGet(mctx.mcAdtReg, adtName) {
                     Some(ainfo) -> match findVariantByName(ainfo.variants, ctorName) {
@@ -3279,6 +3721,7 @@ def patReadsMemoryForTy(mctx: ModEmitCtx, valTy: Type, pat: Pattern): Bool = mat
                     None -> true,
                 }
             },
+        },
         None -> match nullableBoxedAdtSpec(mctx.mcLayout, valTy) {
             Some(_) -> match subPats {
                 Nil -> false,
@@ -4727,10 +5170,12 @@ def tryPlanNativeTrmc(mctx: ModEmitCtx, fd: FunDef): Option NativeTrmcPlan =
                 else {
                     let payloadBaseOff = match nullableBoxedAdtSpec(mctx.mcLayout, plan.tpRetTy) {
                         Some(_) -> 0,
-                        None -> {
-                            let (stTy, _) = emittedAdtStorage(mctx, plan.tpAdtName, plan.tpTypeArgs);
-                            if (strContains(stTy, "x i64]")) 8 else 4
-                        },
+                        None ->
+                            if (isTaglessSingleCtorAdt(mctx.mcAdtReg, plan.tpAdtName)) 0
+                            else {
+                                let (_, _, pOff) = emittedAdtStorageWithOff(mctx, plan.tpAdtName, plan.tpTypeArgs);
+                                pOff
+                            },
                     };
                     let valid = cell true;
                     let firstOff = cell (-1);
@@ -4821,10 +5266,16 @@ def emitTrmcCtorStep(
         },
         None -> {
             let (adtStorageTy, adtByteSz) = emittedAdtStorage(mctx, step.tcsAdtName, step.tcsTypeArgs);
-            let p = emitGcAllocForFields(mctx, fctx, adtByteSz, step.tcsFieldTys, 8);
-            let tagPtr = emitStructFieldPtr(fctx, adtStorageTy, p, 0);
-            emitInvariantStoreMeta(fctx, "i32", intToStr(step.tcsTag), tagPtr, tbaaAdtTag(mctx));
-            (p, formatLlvmStructType(mapValLlvmTypes(mctx.mcLayout, step.tcsFieldTys)), emitStructFieldPtr(fctx, adtStorageTy, p, 1))
+            let isTaglessSingle = isTaglessSingleCtorAdt(mctx.mcAdtReg, step.tcsAdtName);
+            let p = emitGcAllocForFields(mctx, fctx, adtByteSz, step.tcsFieldTys, if (isTaglessSingle) 0 else 8);
+            let pStructTy = formatLlvmStructType(mapValLlvmTypes(mctx.mcLayout, step.tcsFieldTys));
+            if (isTaglessSingle) {
+                (p, pStructTy, p)
+            } else {
+                let tagPtr = emitStructFieldPtr(fctx, adtStorageTy, p, 0);
+                emitInvariantStoreMeta(fctx, "i32", intToStr(step.tcsTag), tagPtr, tbaaAdtTag(mctx));
+                (p, pStructTy, emitStructFieldPtr(fctx, adtStorageTy, p, 1))
+            }
         },
     };
     eachListIndexed(step.tcsFieldTys, (i: Int, fgt: Type) -> {
@@ -5284,12 +5735,31 @@ def emitTopLevelFunctionForDedup(mctx: ModEmitCtx, fd: FunDef, prog: CoreProgram
 
 def emitRegisterGlobalRoots(fctx: FnEmitCtx, ty: Type, basePtr: String): Void = {
     let lc = fctx.fcLayout;
-    if (isGcPointerType(lc, ty)) {
+    let effTy = unwrapTransparentTypeIn(lc.clcEnv, ty);
+    if (isGcPointerType(lc, effTy)) {
         emitLine(fctx, "call void " + gcCalleeFs(lc.clcFreestanding, "gc_register_root") + "(ptr " + basePtr + ")")
-    } else match ty {
+    } else match effTy {
         TyTuple(es) -> emitRegisterStructFieldRoots(fctx, es, basePtr),
-        _ -> match unboxedAdtFields(lc, ty) {
-            Some(fs) -> emitRegisterStructFieldRoots(fctx, fs, basePtr),
+        _ -> match unboxedAdtSpec(lc, effTy) {
+            Some(spec) -> match spec.uaKind {
+                UaZst -> (),
+                UaEnum -> (),
+                UaNullNiche ->
+                    if (!isNoscanElemType(lc, effTy))
+                        emitLine(fctx, "call void " + gcCalleeFs(lc.clcFreestanding, "gc_register_root") + "(ptr " + basePtr + ")"),
+                UaTaggedOverlap ->
+                    if (spec.uaPtrCount > 0) {
+                        let structTy = getValLlvmType(lc, effTy);
+                        let pi = cell 0;
+                        while (@pi < spec.uaPtrCount) {
+                            let idx = @pi;
+                            let fp = emitStructFieldPtr(fctx, structTy, basePtr, 1 + idx);
+                            emitLine(fctx, "call void " + gcCalleeFs(lc.clcFreestanding, "gc_register_root") + "(ptr " + fp + ")");
+                            pi <- idx + 1
+                        }
+                    },
+                _ -> emitRegisterStructFieldRoots(fctx, spec.uaFlatFields, basePtr),
+            },
             None -> (),
         },
     }
