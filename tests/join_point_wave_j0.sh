@@ -92,18 +92,25 @@ assert "safepoint" not in body.lower() and "poll" not in body.lower(), f"unexpec
 print("PASS [llvm_phi_zero_safepoint]")
 PY
 
+cmp_out() {
+    expected_file="$1"
+    actual_file="$2"
+    tr -d '\r' < "$actual_file" > "$actual_file.lf"
+    diff -u "$expected_file" "$actual_file.lf"
+}
+
 echo "[3/5] Running LLVM -O0 (with ASan/UBSan if available) and -O2..."
 $CC $HOST_FLAGS -O0 -Wno-override-module -pthread -x ir "$TMP_DIR/out_debug.ll" -x none "$SIDRA_RUNTIME" -o "$TMP_DIR/jp_o0"
 "$TMP_DIR/jp_o0" > "$TMP_DIR/out_o0.txt"
-diff -u "$TMP_DIR/expected.txt" "$TMP_DIR/out_o0.txt"
+cmp_out "$TMP_DIR/expected.txt" "$TMP_DIR/out_o0.txt"
 
 $CC $HOST_FLAGS -O2 -Wno-override-module -pthread -x ir "$TMP_DIR/out_opt.ll" -x none "$SIDRA_RUNTIME" -o "$TMP_DIR/jp_o2"
 "$TMP_DIR/jp_o2" > "$TMP_DIR/out_o2.txt"
-diff -u "$TMP_DIR/expected.txt" "$TMP_DIR/out_o2.txt"
+cmp_out "$TMP_DIR/expected.txt" "$TMP_DIR/out_o2.txt"
 
 if $CC $HOST_FLAGS -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Wno-override-module -pthread -x ir "$TMP_DIR/out_debug.ll" -x none "$SIDRA_RUNTIME" -o "$TMP_DIR/jp_asan" 2>/dev/null; then
     ASAN_OPTIONS=detect_leaks=0 "$TMP_DIR/jp_asan" > "$TMP_DIR/out_asan.txt"
-    diff -u "$TMP_DIR/expected.txt" "$TMP_DIR/out_asan.txt"
+    cmp_out "$TMP_DIR/expected.txt" "$TMP_DIR/out_asan.txt"
     echo "PASS [llvm_asan_ubsan]"
 fi
 
@@ -129,12 +136,12 @@ import('node:fs').then(async fs => {
   fs.writeFileSync('$TMP_DIR/out_wgc.txt', out);
 });
 "
-    diff -u "$TMP_DIR/expected.txt" "$TMP_DIR/out_wgc.txt"
+    cmp_out "$TMP_DIR/expected.txt" "$TMP_DIR/out_wgc.txt"
     echo "PASS [wasmgc_node]"
 
     echo "[5/5] Running JS ES Module backend under Node..."
     node "$TMP_DIR/out.mjs" > "$TMP_DIR/out_js.txt"
-    diff -u "$TMP_DIR/expected.txt" "$TMP_DIR/out_js.txt"
+    cmp_out "$TMP_DIR/expected.txt" "$TMP_DIR/out_js.txt"
     echo "PASS [js_node]"
 else
     echo "SKIP [node not found]"
