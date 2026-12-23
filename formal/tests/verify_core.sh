@@ -2143,7 +2143,7 @@ core = Path(sys.argv[1]).read_text()
 assert "(array-layout " in core
 assert "pointer-array 8 (slots 0)" in core, "expected 8B null-niche stride for MutArray (Option String)"
 assert "pointer-array 16 (slots 8)" in core, "expected 16B tagged stride for MutArray (Option (Option String))"
-assert "noscan-array 4 (slots)" in core, "expected 4B noscan-array for MutArray Color6"
+assert "noscan-array 1 (slots)" in core, "expected 1B noscan-array for MutArray Color6"
 assert '(adt-masks "Color6"' in core and "(vmask 5 unboxed)" in core, "expected Color6 unboxed"
 m_holder = re.search(r'\(adt-masks "Holder"\s+\(vmask 0 null\)\s+\(vmask 1 \(tagless-mask 41\)\)\)', core)
 assert m_holder is not None, f"expected nullable boxed Holder with tagless-mask 41 (words 0,3,5), got:\n{core}"
@@ -2208,10 +2208,10 @@ assert re.search(r'\(adt-masks "List_Rose"\s+\(vmask 0 null\)\s+\(vmask 1 \(tagl
 assert re.search(r'\(adt-masks "Rose"\s+\(vmask 0 unboxed\)\)', core), f"expected Rose unboxed:\n{core}"
 assert re.search(r'\(adt-masks "Wrap"\s+\(vmask 0 unboxed\)\)', core), f"expected Wrap unboxed:\n{core}"
 assert re.search(r'\(adt-masks "Tree"\s+\(vmask 0 \(mask 0\)\)\s+\(vmask 1 \(mask 6\)\)\)', core), f"expected Tree mask 0/6:\n{core}"
-assert re.search(r'\(adt-masks "WrapOpt"\s+\(vmask 0 \(mask 2\)\)\)', core), f"expected WrapOpt boxed mask 2:\n{core}"
-assert re.search(r'\(adt-masks "BigRec"\s+\(vmask 0 \(mask 8\)\)\)', core), f"expected BigRec boxed mask 8:\n{core}"
+assert re.search(r'\(adt-masks "WrapOpt"\s+\(vmask 0 \(tagless-mask 1\)\)\)', core), f"expected WrapOpt boxed tagless-mask 1:\n{core}"
+assert re.search(r'\(adt-masks "BigRec"\s+\(vmask 0 \(tagless-mask 4\)\)\)', core), f"expected BigRec boxed tagless-mask 4:\n{core}"
 # Negative check: forging WrapOpt as unboxed must be rejected by Lean abiHasInlineUnboxCycle
-forged = re.sub(r'\(adt-masks "WrapOpt"\s+\(vmask 0 \(mask 2\)\)\)', '(adt-masks "WrapOpt" (vmask 0 unboxed))', core, count=1)
+forged = re.sub(r'\(adt-masks "WrapOpt"\s+\(vmask 0 \(tagless-mask 1\)\)\)', '(adt-masks "WrapOpt" (vmask 0 unboxed))', core, count=1)
 assert forged != core
 Path(sys.argv[2]).write_text(forged)
 PYTHON
@@ -2220,7 +2220,7 @@ if "$CHECKER_BIN" "$TMP_DIR/opt_ptr_broken_rec_bad.sdrcore" > "$TMP_DIR/opt_ptr_
     exit 1
 fi
 grep -q 'cyclic inline value layout' "$TMP_DIR/opt_ptr_broken_rec_bad.log"
-echo "PASS [opt_ptr_broken_rec_unbox_lean]: Lean sidra-check verified unboxed Rose/Wrap, nullable List_Rose (tagless-mask 6), boxed Tree (mask 6), boxed WrapOpt (mask 2), boxed BigRec (mask 8), and rejected forged cyclic unboxed WrapOpt"
+echo "PASS [opt_ptr_broken_rec_unbox_lean]: Lean sidra-check verified unboxed Rose/Wrap, nullable List_Rose (tagless-mask 6), boxed Tree (mask 6), boxed WrapOpt (tagless-mask 1), boxed BigRec (tagless-mask 4), and rejected forged cyclic unboxed WrapOpt"
 
 # Live Lean 4 cross-check for nullable boxed 2-variant ADTs (List/Tree/wide bitmaps + fail-closed negatives)
 cat > "$TMP_DIR/opt_nullable_boxed.sdr" << 'EOF'

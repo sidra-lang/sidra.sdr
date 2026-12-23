@@ -333,9 +333,11 @@ structure LayoutResult where
     in one structural pass so nested generic instantiations (e.g. `Option (Option Ptr)`)
     evaluate type arguments before entering the outer ADT constructor. -/
 structure FsLayoutInfo where
-  lay64      : LayoutResult
-  layPtr     : LayoutResult
-  isNullable : Bool
+  lay64                : LayoutResult
+  layPtr               : LayoutResult
+  isNullable           : Bool
+  isTransparentCStruct : Bool := false
+  overlapLeaves        : Option (List FsScalar) := none
   deriving Repr, BEq, DecidableEq
 
 abbrev FsLayoutEnv := List (String × FsLayoutInfo)
@@ -358,7 +360,7 @@ def maxStructUnboxBytes (isRecursive : Bool) : Nat :=
 
 /-- Exact multi-variant unbox size limit (`src/codegen/ir.sdr:427`). -/
 def maxSumUnboxBytes (isRecursive : Bool) (payloadVars : Nat) : Nat :=
-  if isRecursive then 16 else if payloadVars == 1 then 48 else 32
+  if isRecursive then 24 else if payloadVars == 1 then 48 else 32
 
 /-- `CArray` layout step given element layout. -/
 def carrayLayoutStep (cnt : Nat) (er : LayoutResult) : LayoutResult :=
@@ -447,7 +449,8 @@ theorem structFinish_sound {rs : List LayoutResult} (hrs : ∀ r ∈ rs, LayoutR
 def boxedLayoutInfo (ptrSize : Nat) : FsLayoutInfo :=
   { lay64 := { size := 8, align := 8, overflow := false },
     layPtr := { size := ptrSize, align := ptrSize, overflow := false },
-    isNullable := true }
+    isNullable := true,
+    overlapLeaves := some [.ptr] }
 
 theorem boxedLayoutInfo_sound {ptrSize : Nat} (hptr : ptrSize = 4 ∨ ptrSize = 8) :
     FsLayoutInfoSound (boxedLayoutInfo ptrSize) := by
@@ -463,7 +466,8 @@ theorem boxedLayoutInfo_sound {ptrSize : Nat} (hptr : ptrSize = 4 ∨ ptrSize = 
 def overflowLayoutInfo (ptrSize : Nat) : FsLayoutInfo :=
   { lay64 := { size := maxFreestandingBytes, align := 8, overflow := true },
     layPtr := { size := maxFreestandingBytes, align := ptrSize, overflow := true },
-    isNullable := true }
+    isNullable := true,
+    overlapLeaves := none }
 
 theorem overflowLayoutInfo_sound {ptrSize : Nat} (hptr : ptrSize = 4 ∨ ptrSize = 8) :
     FsLayoutInfoSound (overflowLayoutInfo ptrSize) := by
@@ -471,6 +475,89 @@ theorem overflowLayoutInfo_sound {ptrSize : Nat} (hptr : ptrSize = 4 ∨ ptrSize
   rcases hptr with rfl | rfl
   · exact ⟨⟨isPow2_eight, fun h => by cases h⟩, ⟨isPow2_four, fun h => by cases h⟩⟩
   · exact ⟨⟨isPow2_eight, fun h => by cases h⟩, ⟨isPow2_eight, fun h => by cases h⟩⟩
+
+def concatOverlapLeaves : List (Option (List FsScalar)) → Option (List FsScalar)
+  | [] => some []
+  | none :: _ => none
+  | some xs :: rest =>
+    match concatOverlapLeaves rest with
+    | none => none
+    | some ys => if xs.length + ys.length > 32 then none else some (xs ++ ys)
+
+def fsOverlapStepScalar (s : FsScalar) (st : Nat × Nat × Nat × Bool) : Nat × Nat × Nat × Bool :=
+  let (ptrs, off, maxAl, ovf) := st
+  if ovf then st
+  else if s == .ptr then
+    let np := ptrs + 1
+    (np, off, maxAl, np > 4)
+  else
+    let (sz, al) :=
+      match s with
+      | .simd128 => (16, 8)
+      | .simd256 => (32, 8)
+      | _ => fsScalarLayout 8 s
+    let aligned := alignUp off al
+    let nextOff := aligned + sz
+    (ptrs, nextOff, max maxAl al, nextOff > 32)
+
+def fsOverlapBuildScalars (varLeaves : List (Option (List FsScalar))) : Option (List FsScalar) :=
+  let (maxPtrs, maxScalarSz, maxScalarAl, ovf) :=
+    varLeaves.foldl (fun (mp, ms, ma, bad) optLs =>
+      if bad then (mp, ms, ma, true)
+      else
+        match optLs with
+        | none => (mp, ms, ma, true)
+        | some ls =>
+          let (vp, vsOff, vsAl, vBad) := ls.foldl (fun acc s => fsOverlapStepScalar s acc) (0, 0, 1, false)
+          if vBad then (mp, ms, ma, true)
+          else
+            let vSz := alignUp vsOff vsAl
+            (max mp vp, max ms vSz, max ma vsAl, false)) (0, 0, 1, false)
+  if ovf then none
+  else
+    let scalarUnitSlots : List FsScalar :=
+      if maxScalarSz == 0 then []
+      else if maxScalarAl ≥ 8 then List.replicate ((maxScalarSz + 7) / 8) .int64
+      else if maxScalarAl ≥ 4 then List.replicate ((maxScalarSz + 3) / 4) .int32
+      else if maxScalarAl ≥ 2 then List.replicate ((maxScalarSz + 1) / 2) .uint16
+      else List.replicate maxScalarSz .char
+    some (.char :: (List.replicate maxPtrs .ptr ++ scalarUnitSlots))
+
+def fsScalarsLayout (ptrSize : Nat) (ss : List FsScalar) : LayoutResult :=
+  structFinish (ss.map fun s =>
+    let (sz, al) := fsScalarLayout ptrSize s
+    { size := sz, align := al, overflow := false })
+
+theorem fsScalarsLayout_sound {ptrSize : Nat} (hptr : ptrSize = 4 ∨ ptrSize = 8) (ss : List FsScalar) :
+    LayoutResultSound (fsScalarsLayout ptrSize ss) := by
+  unfold fsScalarsLayout
+  apply structFinish_sound
+  intro r hr
+  rcases List.mem_map.mp hr with ⟨s, _, rfl⟩
+  have hs := fsScalarLayout_sound hptr s
+  exact ⟨hs.1, fun _ => ⟨hs.2.1, hs.2.2⟩⟩
+
+def zstLayoutInfo : FsLayoutInfo :=
+  { lay64 := { size := 1, align := 1, overflow := false },
+    layPtr := { size := 1, align := 1, overflow := false },
+    isNullable := false,
+    overlapLeaves := some [.void] }
+
+theorem zstLayoutInfo_sound : FsLayoutInfoSound zstLayoutInfo :=
+  ⟨⟨isPow2_one, fun _ => ⟨Nat.dvd_refl 1, by decide⟩⟩,
+   ⟨isPow2_one, fun _ => ⟨Nat.dvd_refl 1, by decide⟩⟩⟩
+
+/-- Pure nullary enum layout in freestanding mode (`Int32`: 4 B, align 4), matching
+    freestanding C ABI `cAbiSizeAlignChecked` (`src/infer.sdr:9870`) and `layout.sdr`. -/
+def enumLayoutInfo : FsLayoutInfo :=
+  { lay64 := { size := 4, align := 4, overflow := false },
+    layPtr := { size := 4, align := 4, overflow := false },
+    isNullable := false,
+    overlapLeaves := some [.int32] }
+
+theorem enumLayoutInfo_sound : FsLayoutInfoSound enumLayoutInfo :=
+  ⟨⟨isPow2_four, fun _ => ⟨Nat.dvd_refl 4, by decide⟩⟩,
+   ⟨isPow2_four, fun _ => ⟨Nat.dvd_refl 4, by decide⟩⟩⟩
 
 private theorem list_sizeOf_lt_adt (name : String) (args : List FsTy) :
     sizeOf args < sizeOf (FsTy.adt name args) := by
@@ -488,24 +575,33 @@ def fsTypeLayoutInfo (reg : FsAdtReg) (ptrSize : Nat) (visiting : List String)
     let (szP, alP) := fsScalarLayout ptrSize s
     { lay64 := { size := sz64, align := al64, overflow := false },
       layPtr := { size := szP, align := alP, overflow := false },
-      isNullable := s == .ptr }
+      isNullable := s == .ptr,
+      overlapLeaves := some [s] }
   | .tvar v =>
     match env.find? (fun p => p.1 == v) with
     | some (_, info) => info
     | none =>
       { lay64 := { size := 8, align := 8, overflow := false },
         layPtr := { size := 8, align := 8, overflow := false },
-        isNullable := false }
+        isNullable := false,
+        overlapLeaves := some [.int64] }
   | .carray cnt elem =>
     let ei := fsTypeLayoutInfo reg ptrSize visiting env elem
+    let ol :=
+      if cnt == 0 || cnt > 32 then none
+      else match ei.overlapLeaves with
+        | none => none
+        | some ls => if cnt * ls.length > 32 then none else some (List.replicate cnt ls).flatten
     { lay64 := carrayLayoutStep cnt ei.lay64,
       layPtr := carrayLayoutStep cnt ei.layPtr,
-      isNullable := false }
+      isNullable := false,
+      overlapLeaves := ol }
   | .tuple elems =>
     let eis := fsTypeLayoutInfoList reg ptrSize visiting env elems
     { lay64 := structFinish (eis.map (·.lay64)),
       layPtr := structFinish (eis.map (·.layPtr)),
-      isNullable := false }
+      isNullable := false,
+      overlapLeaves := concatOverlapLeaves (eis.map (·.overlapLeaves)) }
   | .adt name args =>
     have _ : sizeOf args < sizeOf (FsTy.adt name args) := list_sizeOf_lt_adt name args
     let argInfos := fsTypeLayoutInfoList reg ptrSize visiting env args
@@ -525,8 +621,24 @@ def fsTypeLayoutInfo (reg : FsAdtReg) (ptrSize : Nat) (visiting : List String)
             exact unvisitedCount_cons_lt hmem (by simpa [hnm] using hnot)
           match d.variants with
           | [] => boxedLayoutInfo ptrSize
+          | [[]] =>
+            if d.isCStruct then boxedLayoutInfo ptrSize else zstLayoutInfo
+          | [[ft]] =>
+            if fsTyHasFreeVar boundNames ft then boxedLayoutInfo ptrSize
+            else
+              let inner := fsTypeLayoutInfo reg ptrSize (name :: visiting) nextEnv ft
+              let wrapsC := !d.isCStruct && inner.isTransparentCStruct
+              if inner.lay64.overflow || inner.layPtr.overflow then
+                overflowLayoutInfo ptrSize
+              else if d.isCStruct || wrapsC || (decide (0 < inner.lay64.size) && decide (inner.lay64.size ≤ maxStructUnboxBytes d.isRecursive)) then
+                { lay64 := inner.lay64,
+                  layPtr := inner.layPtr,
+                  isNullable := if d.isCStruct then false else inner.isNullable,
+                  isTransparentCStruct := d.isCStruct || inner.isTransparentCStruct,
+                  overlapLeaves := inner.overlapLeaves }
+              else boxedLayoutInfo ptrSize
           | [fields] =>
-            if fields.isEmpty || fields.any (fsTyHasFreeVar boundNames) then
+            if fields.any (fsTyHasFreeVar boundNames) then
               boxedLayoutInfo ptrSize
             else
               let fis := fsTypeLayoutInfoList reg ptrSize (name :: visiting) nextEnv fields
@@ -535,7 +647,9 @@ def fsTypeLayoutInfo (reg : FsAdtReg) (ptrSize : Nat) (visiting : List String)
               if l64.overflow || lP.overflow then
                 overflowLayoutInfo ptrSize
               else if d.isCStruct || (decide (0 < l64.size) && decide (l64.size ≤ maxStructUnboxBytes d.isRecursive)) then
-                { lay64 := l64, layPtr := lP, isNullable := false }
+                { lay64 := l64, layPtr := lP, isNullable := false,
+                  isTransparentCStruct := d.isCStruct,
+                  overlapLeaves := concatOverlapLeaves (fis.map (·.overlapLeaves)) }
               else boxedLayoutInfo ptrSize
           | v0 :: v1 :: vrest =>
             let nVars := 2 + vrest.length
@@ -544,7 +658,7 @@ def fsTypeLayoutInfo (reg : FsAdtReg) (ptrSize : Nat) (visiting : List String)
               boxedLayoutInfo ptrSize
             else
               -- Null-niche optimization: 2-variant ADT with one nullary and one single-field
-              -- nullable pointer/boxed variant (`Option Ptr`, `Option (List Int)` -> 8 B;
+              -- nullable pointer/boxed/transparent-newtype variant (`Option Ptr`, `Option (Wrap Ptr)` -> 8 B;
               -- `Option (Option Ptr)` sees inner `isNullable = false` -> falls through to 16 B!).
               let nicheOpt : Option FsLayoutInfo :=
                 if vrest.isEmpty then
@@ -552,25 +666,41 @@ def fsTypeLayoutInfo (reg : FsAdtReg) (ptrSize : Nat) (visiting : List String)
                   | [], [ft] | [ft], [] =>
                     let inner := fsTypeLayoutInfo reg ptrSize (name :: visiting) nextEnv ft
                     if inner.isNullable then
-                      some { lay64 := inner.lay64, layPtr := inner.layPtr, isNullable := false }
+                      some { lay64 := inner.lay64, layPtr := inner.layPtr, isNullable := false,
+                             overlapLeaves := inner.overlapLeaves }
                     else none
                   | _, _ => none
                 else none
               match nicheOpt with
               | some info => info
               | none =>
-                let pv := ((v0 :: v1 :: vrest).filter (fun fs => !fs.isEmpty)).length
-                if pv == 0 || nVars ≤ 4 then
-                  let flatFields := FsTy.scalar .int32 :: (v0 :: v1 :: vrest).flatten
+                let nonEmpty := (v0 :: v1 :: vrest).filter (fun fs => !fs.isEmpty)
+                match nonEmpty with
+                | [] => enumLayoutInfo
+                | [payFields] =>
+                  let flatFields := FsTy.scalar .char :: payFields
                   let fis := fsTypeLayoutInfoList reg ptrSize (name :: visiting) nextEnv flatFields
                   let l64 := structFinish (fis.map (·.lay64))
                   let lP := structFinish (fis.map (·.layPtr))
                   if l64.overflow || lP.overflow then
                     overflowLayoutInfo ptrSize
-                  else if decide (0 < l64.size) && decide (l64.size ≤ maxSumUnboxBytes d.isRecursive pv) then
-                    { lay64 := l64, layPtr := lP, isNullable := false }
+                  else if decide (0 < l64.size) && decide (l64.size ≤ maxSumUnboxBytes d.isRecursive 1) then
+                    { lay64 := l64, layPtr := lP, isNullable := false,
+                      overlapLeaves := concatOverlapLeaves (fis.map (·.overlapLeaves)) }
                   else boxedLayoutInfo ptrSize
-                else boxedLayoutInfo ptrSize
+                | _ =>
+                  let varLeaves := fsTypeLayoutInfoVarLeaves reg ptrSize (name :: visiting) nextEnv (v0 :: v1 :: vrest)
+                  match fsOverlapBuildScalars varLeaves with
+                  | none => boxedLayoutInfo ptrSize
+                  | some flatScalars =>
+                    let l64 := fsScalarsLayout 8 flatScalars
+                    let lP := fsScalarsLayout ptrSize flatScalars
+                    if l64.overflow || lP.overflow then
+                      overflowLayoutInfo ptrSize
+                    else if decide (0 < l64.size) && decide (l64.size ≤ maxSumUnboxBytes d.isRecursive nonEmpty.length) then
+                      { lay64 := l64, layPtr := lP, isNullable := false,
+                        overlapLeaves := some flatScalars }
+                    else boxedLayoutInfo ptrSize
     else boxedLayoutInfo ptrSize
 termination_by ty => (unvisitedCount reg visiting, sizeOf ty)
 
@@ -581,6 +711,15 @@ def fsTypeLayoutInfoList (reg : FsAdtReg) (ptrSize : Nat) (visiting : List Strin
     fsTypeLayoutInfo reg ptrSize visiting env t ::
     fsTypeLayoutInfoList reg ptrSize visiting env ts
 termination_by ts => (unvisitedCount reg visiting, sizeOf ts)
+
+def fsTypeLayoutInfoVarLeaves (reg : FsAdtReg) (ptrSize : Nat) (visiting : List String)
+    (env : FsLayoutEnv) : List (List FsTy) → List (Option (List FsScalar))
+  | [] => []
+  | vs :: vrest =>
+    let fis := fsTypeLayoutInfoList reg ptrSize visiting env vs
+    concatOverlapLeaves (fis.map (·.overlapLeaves)) ::
+    fsTypeLayoutInfoVarLeaves reg ptrSize visiting env vrest
+termination_by vss => (unvisitedCount reg visiting, sizeOf vss)
 end
 
 /-- Top-level freestanding type layout (`ptrSize ∈ {4, 8}`). -/
@@ -733,7 +872,19 @@ theorem fsTypeLayoutInfo_sound (reg : FsAdtReg) {ptrSize : Nat} (hptr : ptrSize 
             zip_env_sound d.typeParams _ hargs
           split
           · exact hbox
-          · rename_i fields _
+          · split
+            · exact hbox
+            · exact zstLayoutInfo_sound
+          · rename_i ft _
+            split
+            · exact hbox
+            · have hinner := fsTypeLayoutInfo_sound reg hptr (name :: visiting) _ hnextEnv ft
+              split
+              · exact hovf
+              · split
+                · exact hinner
+                · exact hbox
+          · rename_i fields _ _ _
             split
             · exact hbox
             · have hfis := fsTypeLayoutInfoList_sound reg hptr (name :: visiting) _ hnextEnv fields
@@ -757,7 +908,8 @@ theorem fsTypeLayoutInfo_sound (reg : FsAdtReg) {ptrSize : Nat} (hptr : ptrSize 
                       let inner := fsTypeLayoutInfo reg ptrSize (name :: visiting)
                         (d.typeParams.zip (fsTypeLayoutInfoList reg ptrSize visiting env args)) ft
                       if inner.isNullable = true then
-                        some ({ lay64 := inner.lay64, layPtr := inner.layPtr, isNullable := false } : FsLayoutInfo)
+                        some ({ lay64 := inner.lay64, layPtr := inner.layPtr, isNullable := false,
+                                overlapLeaves := inner.overlapLeaves } : FsLayoutInfo)
                       else none
                     | _, _ => none
                   else none) = some info → FsLayoutInfoSound info := by
@@ -784,7 +936,8 @@ theorem fsTypeLayoutInfo_sound (reg : FsAdtReg) {ptrSize : Nat} (hptr : ptrSize 
                     let inner := fsTypeLayoutInfo reg ptrSize (name :: visiting)
                       (d.typeParams.zip (fsTypeLayoutInfoList reg ptrSize visiting env args)) ft
                     if inner.isNullable = true then
-                      some ({ lay64 := inner.lay64, layPtr := inner.layPtr, isNullable := false } : FsLayoutInfo)
+                      some ({ lay64 := inner.lay64, layPtr := inner.layPtr, isNullable := false,
+                              overlapLeaves := inner.overlapLeaves } : FsLayoutInfo)
                     else none
                   | _, _ => none
                 else none) with
@@ -794,8 +947,10 @@ theorem fsTypeLayoutInfo_sound (reg : FsAdtReg) {ptrSize : Nat} (hptr : ptrSize 
               | none =>
                 dsimp only
                 split
-                · have hfis := fsTypeLayoutInfoList_sound reg hptr (name :: visiting) _ hnextEnv
-                    (FsTy.scalar .int32 :: (v0 :: v1 :: vrest).flatten)
+                · exact enumLayoutInfo_sound
+                · rename_i payFields _
+                  have hfis := fsTypeLayoutInfoList_sound reg hptr (name :: visiting) _ hnextEnv
+                    (FsTy.scalar .char :: payFields)
                   split
                   · exact hovf
                   · split
@@ -806,7 +961,15 @@ theorem fsTypeLayoutInfo_sound (reg : FsAdtReg) {ptrSize : Nat} (hptr : ptrSize 
                                 rcases List.mem_map.mp hr with ⟨info, hinfo, rfl⟩
                                 exact (hfis info hinfo).2)⟩
                     · exact hbox
-                · exact hbox
+                · split
+                  · exact hbox
+                  · rename_i flatScalars _
+                    split
+                    · exact hovf
+                    · split
+                      · exact ⟨fsScalarsLayout_sound (Or.inr rfl) flatScalars,
+                               fsScalarsLayout_sound hptr flatScalars⟩
+                      · exact hbox
     · exact hbox
 termination_by (unvisitedCount reg visiting, sizeOf ty)
 
@@ -1844,14 +2007,17 @@ theorem nonregular_ribbon_terminates_and_catches_sibling_overflow :
       · rename_i hnone; rw [hluRibBad] at hnone; cases hnone
     · rename_i hfalse; exact False.elim (hfalse trivial)
 
-/-- Counterexample 3: Bidirectional multi-variant & nested-ADT layout parity with `src/codegen/ir.sdr`:
-    - `Choice { First(Int64), Second(Int64) }` is an unboxed tagged sum of 24 B (align 8), so
-      `CArray 20000 (CArray 4096 Choice)` (1,875 MiB) overflows the 1 GiB cap.
-    - `Shade { Dark, Light }` is a pure nullary enum of 4 B (align 4), so
-      `CArray 20000 (CArray 8192 Shade)` (625 MiB) is accepted.
-    - `Option Ptr` uses null-niche (8 B), whereas nested `Option (Option Ptr)` cannot reuse the
-      occupied null niche and is a 16 B tagged sum, so `CArray 20000 (CArray 4096 (Option (Option Ptr)))`
-      (1,250 MiB) overflows the 1 GiB cap.
+/-- Counterexample 3: Bidirectional multi-variant & nested-ADT layout parity with `src/core/layout.sdr`:
+    - `Choice { First(Int64), Second(Int64) }` is an overlapping tagged union of 16 B (align 8), so
+      `CArray 20000 (CArray 4096 Choice)` (1,250 MiB) overflows the 1 GiB cap.
+    - `Shade { Dark, Light }` is a compact nullary enum of 1 B (align 1), so
+      `CArray 20000 (CArray 8192 Shade)` (156.25 MiB) is accepted.
+    - `Marker { Marker }` is an unboxed ZST of 1 B (align 1).
+    - `Option Ptr` and `Option (Wrap Ptr)` use null-niche (8 B), whereas nested `Option (Option Ptr)`
+      cannot reuse the occupied null niche and is a 16 B tagged sum, so
+      `CArray 20000 (CArray 4096 (Option (Option Ptr)))` (1,250 MiB) overflows the 1 GiB cap.
+    - `Tok4 { TInt(Int64), TFloat(Float64), TPtr1(Ptr), TPtr2(Ptr) }` is a 4-variant disjoint-pool
+      overlapping tagged union of 24 B (align 8: `{ i8, ptr, i64 }`).
     - Nested single-variant newtype `Wrap (Wrap UInt16)` unboxes both layers to 2 B (align 2),
       so `CArray 16384 (CArray 16384 (Wrap (Wrap UInt16)))` (512 MiB) is accepted. -/
 def multiVariantReg : FsAdtReg :=
@@ -1860,6 +2026,10 @@ def multiVariantReg : FsAdtReg :=
       variants := [[.scalar .int64], [.scalar .int64]] },
     { name := "Shade", typeParams := [],
       variants := [[], []] },
+    { name := "Marker", typeParams := [],
+      variants := [[]] },
+    { name := "Tok4", typeParams := [],
+      variants := [[.scalar .int64], [.scalar .float64], [.scalar .ptr], [.scalar .ptr]] },
     { name := "Option", typeParams := ["a"],
       variants := [[], [.tvar "a"]] },
     { name := "Wrap", typeParams := ["a"],
@@ -1872,12 +2042,16 @@ def multiVariantReg : FsAdtReg :=
       variants := [[], [blockTy]] } ]
 
 theorem multivariant_bidirectional_1gib_parity :
-    fsTypeLayout multiVariantReg 8 [] (.adt "Choice" []) = { size := 24, align := 8, overflow := false } ∧
+    fsTypeLayout multiVariantReg 8 [] (.adt "Choice" []) = { size := 16, align := 8, overflow := false } ∧
     (fsTypeLayout multiVariantReg 8 [] (.carray 20000 (.carray 4096 (.adt "Choice" [])))).overflow = true ∧
     fsTypeLayout multiVariantReg 8 [] (.adt "Shade" []) = { size := 4, align := 4, overflow := false } ∧
     fsTypeLayout multiVariantReg 8 [] (.carray 20000 (.carray 8192 (.adt "Shade" []))) =
       { size := 655360000, align := 4, overflow := false } ∧
+    fsTypeLayout multiVariantReg 8 [] (.adt "Marker" []) = { size := 1, align := 1, overflow := false } ∧
+    fsTypeLayout multiVariantReg 8 [] (.adt "Tok4" []) = { size := 24, align := 8, overflow := false } ∧
     fsTypeLayout multiVariantReg 8 [] (.adt "Option" [.scalar .ptr]) = { size := 8, align := 8, overflow := false } ∧
+    fsTypeLayout multiVariantReg 8 [] (.adt "Option" [.adt "Wrap" [.scalar .ptr]]) =
+      { size := 8, align := 8, overflow := false } ∧
     fsTypeLayout multiVariantReg 8 [] (.adt "Option" [.adt "Option" [.scalar .ptr]]) =
       { size := 16, align := 8, overflow := false } ∧
     (fsTypeLayout multiVariantReg 8 [] (.carray 20000 (.carray 4096 (.adt "Option" [.adt "Option" [.scalar .ptr]])))).overflow = true ∧
@@ -1889,7 +2063,7 @@ theorem multivariant_bidirectional_1gib_parity :
     checkFsTypeLayouts multiVariantReg 8 [] (.adt "Package" []) = false ∧
     checkFsTypeLayouts multiVariantReg 8 [] (.adt "OptBlock" []) = false := by
   have hChoice : fsTypeLayout multiVariantReg 8 [] (.adt "Choice" []) =
-      { size := 24, align := 8, overflow := false } := by
+      { size := 16, align := 8, overflow := false } := by
     have hlu : lookupAdt multiVariantReg "Choice" =
         some { name := "Choice", typeParams := [], variants := [[.scalar .int64], [.scalar .int64]] } := rfl
     unfold fsTypeLayout
@@ -1898,8 +2072,11 @@ theorem multivariant_bidirectional_1gib_parity :
     · split
       · rename_i hnone; rw [hlu] at hnone; cases hnone
       · rename_i d hd; rw [hlu] at hd; cases hd
-        simp [fsTypeLayoutInfoList, fsTypeLayoutInfo, structFinish, structFold,
+        simp [fsTypeLayoutInfoVarLeaves, fsTypeLayoutInfoList, fsTypeLayoutInfo,
+              concatOverlapLeaves, fsOverlapBuildScalars, fsOverlapStepScalar,
+              fsScalarsLayout, structFinish, structFold,
               fsScalarLayout, fsTyHasFreeVar, alignUp, maxFreestandingBytes, maxSumUnboxBytes]
+        rfl
     · rename_i hfalse; exact False.elim (hfalse rfl)
   have hShade : fsTypeLayout multiVariantReg 8 [] (.adt "Shade" []) =
       { size := 4, align := 4, overflow := false } := by
@@ -1911,15 +2088,69 @@ theorem multivariant_bidirectional_1gib_parity :
     · split
       · rename_i hnone; rw [hlu] at hnone; cases hnone
       · rename_i d hd; rw [hlu] at hd; cases hd
-        simp [fsTypeLayoutInfoList, fsTypeLayoutInfo, structFinish, structFold,
-              fsScalarLayout, alignUp, maxFreestandingBytes, maxSumUnboxBytes]
+        simp [enumLayoutInfo]
+    · rename_i hfalse; exact False.elim (hfalse rfl)
+  have hMarker : fsTypeLayout multiVariantReg 8 [] (.adt "Marker" []) =
+      { size := 1, align := 1, overflow := false } := by
+    have hlu : lookupAdt multiVariantReg "Marker" =
+        some { name := "Marker", typeParams := [], variants := [[]] } := rfl
+    unfold fsTypeLayout
+    rw [fsTypeLayoutInfo]; dsimp only
+    split
+    · split
+      · rename_i hnone; rw [hlu] at hnone; cases hnone
+      · rename_i d hd; rw [hlu] at hd; cases hd
+        simp [zstLayoutInfo]
+    · rename_i hfalse; exact False.elim (hfalse rfl)
+  have hTok4 : fsTypeLayout multiVariantReg 8 [] (.adt "Tok4" []) =
+      { size := 24, align := 8, overflow := false } := by
+    have hlu : lookupAdt multiVariantReg "Tok4" =
+        some { name := "Tok4", typeParams := [],
+               variants := [[.scalar .int64], [.scalar .float64], [.scalar .ptr], [.scalar .ptr]] } := rfl
+    unfold fsTypeLayout
+    rw [fsTypeLayoutInfo]; dsimp only
+    split
+    · split
+      · rename_i hnone; rw [hlu] at hnone; cases hnone
+      · rename_i d hd; rw [hlu] at hd; cases hd
+        simp [fsTypeLayoutInfoVarLeaves, fsTypeLayoutInfoList, fsTypeLayoutInfo,
+              concatOverlapLeaves, fsOverlapBuildScalars, fsOverlapStepScalar,
+              fsScalarsLayout, structFinish, structFold,
+              fsScalarLayout, fsTyHasFreeVar, alignUp, maxFreestandingBytes, maxSumUnboxBytes]
+        rfl
     · rename_i hfalse; exact False.elim (hfalse rfl)
   have hluOpt : lookupAdt multiVariantReg "Option" =
       some { name := "Option", typeParams := ["a"], variants := [[], [.tvar "a"]] } := rfl
+  have hluWrap : lookupAdt multiVariantReg "Wrap" =
+      some { name := "Wrap", typeParams := ["a"], variants := [[.tvar "a"]] } := rfl
+  have hWrapPtrInfo : fsTypeLayoutInfo multiVariantReg 8 [] [] (.adt "Wrap" [.scalar .ptr]) =
+      { lay64 := { size := 8, align := 8, overflow := false },
+        layPtr := { size := 8, align := 8, overflow := false },
+        isNullable := true,
+        overlapLeaves := some [.ptr] } := by
+    rw [fsTypeLayoutInfo]; dsimp only
+    split
+    · split
+      · rename_i hnone; rw [hluWrap] at hnone; cases hnone
+      · rename_i d hd; rw [hluWrap] at hd; cases hd
+        simp [fsTypeLayoutInfoList, fsTypeLayoutInfo, fsScalarLayout, fsTyHasFreeVar, maxStructUnboxBytes]
+        rfl
+    · rename_i hfalse; exact False.elim (hfalse rfl)
+  have hOptWrapPtr : fsTypeLayout multiVariantReg 8 [] (.adt "Option" [.adt "Wrap" [.scalar .ptr]]) =
+      { size := 8, align := 8, overflow := false } := by
+    unfold fsTypeLayout
+    rw [fsTypeLayoutInfo]; dsimp only
+    split
+    · split
+      · rename_i hnone; rw [hluOpt] at hnone; cases hnone
+      · rename_i d hd; rw [hluOpt] at hd; cases hd
+        simp [fsTypeLayoutInfoList, hWrapPtrInfo, fsTypeLayoutInfo, fsTyHasFreeVar]
+    · rename_i hfalse; exact False.elim (hfalse rfl)
   have hOptPtrInfo : fsTypeLayoutInfo multiVariantReg 8 [] [] (.adt "Option" [.scalar .ptr]) =
       { lay64 := { size := 8, align := 8, overflow := false },
         layPtr := { size := 8, align := 8, overflow := false },
-        isNullable := false } := by
+        isNullable := false,
+        overlapLeaves := some [.ptr] } := by
     rw [fsTypeLayoutInfo]; dsimp only
     split
     · split
@@ -1939,19 +2170,18 @@ theorem multivariant_bidirectional_1gib_parity :
         simp [fsTypeLayoutInfoList, hOptPtrInfo, fsTypeLayoutInfo, structFinish, structFold,
               fsScalarLayout, fsTyHasFreeVar, alignUp, maxFreestandingBytes, maxSumUnboxBytes]
     · rename_i hfalse; exact False.elim (hfalse rfl)
-  have hluWrap : lookupAdt multiVariantReg "Wrap" =
-      some { name := "Wrap", typeParams := ["a"], variants := [[.tvar "a"]] } := rfl
   have hWrapU16Info : fsTypeLayoutInfo multiVariantReg 8 [] [] (.adt "Wrap" [.scalar .uint16]) =
       { lay64 := { size := 2, align := 2, overflow := false },
         layPtr := { size := 2, align := 2, overflow := false },
-        isNullable := false } := by
+        isNullable := false,
+        overlapLeaves := some [.uint16] } := by
     rw [fsTypeLayoutInfo]; dsimp only
     split
     · split
       · rename_i hnone; rw [hluWrap] at hnone; cases hnone
       · rename_i d hd; rw [hluWrap] at hd; cases hd
-        simp [fsTypeLayoutInfoList, fsTypeLayoutInfo, structFinish, structFold,
-              fsScalarLayout, fsTyHasFreeVar, alignUp, maxFreestandingBytes, maxStructUnboxBytes]
+        simp [fsTypeLayoutInfoList, fsTypeLayoutInfo, fsScalarLayout, fsTyHasFreeVar, maxStructUnboxBytes]
+        rfl
     · rename_i hfalse; exact False.elim (hfalse rfl)
   have hWrapWrapU16 : fsTypeLayout multiVariantReg 8 [] (.adt "Wrap" [.adt "Wrap" [.scalar .uint16]]) =
       { size := 2, align := 2, overflow := false } := by
@@ -1961,11 +2191,10 @@ theorem multivariant_bidirectional_1gib_parity :
     · split
       · rename_i hnone; rw [hluWrap] at hnone; cases hnone
       · rename_i d hd; rw [hluWrap] at hd; cases hd
-        simp [fsTypeLayoutInfoList, hWrapU16Info, fsTypeLayoutInfo, structFinish, structFold,
-              fsTyHasFreeVar, alignUp, maxFreestandingBytes, maxStructUnboxBytes]
+        simp [fsTypeLayoutInfoList, hWrapU16Info, fsTypeLayoutInfo, fsTyHasFreeVar, maxStructUnboxBytes]
     · rename_i hfalse; exact False.elim (hfalse rfl)
   have hChoiceInner : fsTypeLayout multiVariantReg 8 [] (.carray 4096 (.adt "Choice" [])) =
-      { size := 98304, align := 8, overflow := false } := by
+      { size := 65536, align := 8, overflow := false } := by
     rw [fsTypeLayout_carray]; simp [hChoice, carrayLayoutStep, alignUp, maxCArrayLen, maxFreestandingBytes]
   have hShadeInner : fsTypeLayout multiVariantReg 8 [] (.carray 8192 (.adt "Shade" [])) =
       { size := 32768, align := 4, overflow := false } := by
@@ -1983,7 +2212,8 @@ theorem multivariant_bidirectional_1gib_parity :
       fsTypeLayoutInfo multiVariantReg 8 vis [] (.carray 16384 (.carray 8192 (.scalar .int64))) =
       { lay64 := { size := 1073741824, align := 8, overflow := false },
         layPtr := { size := 1073741824, align := 8, overflow := false },
-        isNullable := false } := by
+        isNullable := false,
+        overlapLeaves := none } := by
     intro vis
     rw [fsTypeLayoutInfo, fsTypeLayoutInfo, fsTypeLayoutInfo]
     simp [carrayLayoutStep, fsScalarLayout, alignUp, maxCArrayLen, maxFreestandingBytes]
@@ -1998,8 +2228,7 @@ theorem multivariant_bidirectional_1gib_parity :
     · split
       · rename_i hnone; rw [hlu] at hnone; cases hnone
       · rename_i d hd; rw [hlu] at hd; cases hd
-        simp [fsTypeLayoutInfoList, hBlockInfo, structFinish, structFold,
-              fsTyHasFreeVar, alignUp, maxFreestandingBytes, maxStructUnboxBytes, boxedLayoutInfo]
+        simp [fsTypeLayoutInfoList, hBlockInfo, fsTyHasFreeVar, maxStructUnboxBytes, boxedLayoutInfo]
     · rename_i hfalse; exact False.elim (hfalse rfl)
   have hOneBlockOk : checkFsTypeLayouts multiVariantReg 8 [] (.adt "OneBlock" []) = true := by
     have hlu : lookupAdt multiVariantReg "OneBlock" =
@@ -2065,7 +2294,7 @@ theorem multivariant_bidirectional_1gib_parity :
     rw [checkFsTypeLayouts, hOptBlockOvf]
     simp [checkFsTypeLayoutsList]
     split <;> rfl
-  refine ⟨hChoice, ?_, hShade, ?_, ?_, hOptOptPtr, ?_, hWrapWrapU16, hWrapWrapInner, hOneBlockOk, hPackageFail, hOptBlockFail⟩
+  refine ⟨hChoice, ?_, hShade, ?_, hMarker, hTok4, ?_, hOptWrapPtr, hOptOptPtr, ?_, hWrapWrapU16, hWrapWrapInner, hOneBlockOk, hPackageFail, hOptBlockFail⟩
   · rw [fsTypeLayout_carray]; simp [hChoiceInner, carrayLayoutStep, alignUp, maxCArrayLen, maxFreestandingBytes]
   · rw [fsTypeLayout_carray]; simp [hShadeInner, carrayLayoutStep, alignUp, maxCArrayLen, maxFreestandingBytes]
   · unfold fsTypeLayout; rw [hOptPtrInfo]

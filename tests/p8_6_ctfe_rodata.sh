@@ -496,13 +496,13 @@ data TinyI32Opt {
     ISome(Int32),
 }
 
-// 5-variant ADT guarantees boxed `.rodata` allocation (tag + 1B/4B payload)
+// 5-variant ADT with a >32B branch guarantees boxed `.rodata` allocation (tag + 1B/4B payload)
 data FiveTiny {
     FT0,
     FTBool(Bool),
     FTI32(Int32),
     FT3,
-    FT4,
+    FTBig(Int, Int, Int, Int),
 }
 
 def gTinyNone: TinyOpt = TNone
@@ -529,7 +529,7 @@ def readFiveTiny(ft: FiveTiny): Int = match ft {
     FTBool(b) -> if (b) 10 else 1,
     FTI32(v) -> i32ToInt(v),
     FT3 -> 3,
-    FT4 -> 4,
+    FTBig(a, _, _, _) -> a,
 }
 
 def main(): Void = {

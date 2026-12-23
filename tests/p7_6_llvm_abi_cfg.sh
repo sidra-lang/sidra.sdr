@@ -39,6 +39,7 @@ use sys.ffi.{toInt, fnPtrTyped, fnPtrRaw}
 data BoxedSum {
     BsLeaf(Int, Int),
     BsPair(Int, String),
+    BsBig(Int, Int, Int, Int),
 }
 
 def directAdd(x: Int, y: Int): Int = (x * 3) + (y ^ 7)
@@ -74,6 +75,7 @@ def optHeadOr(xs: List Int): Int = match xs {
 def matchNicheBoxed(o: Option BoxedSum): Int = match o {
     Some(BsLeaf(a, b)) -> a + b,
     Some(BsPair(a, _)) -> a * 2,
+    Some(BsBig(a, _, _, _)) -> a,
     None -> 9,
 }
 

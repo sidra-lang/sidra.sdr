@@ -694,14 +694,17 @@ structure ScopeArrayContext where
   layouts : List ScopeArrayLayoutSpec
 
 /-- Compute stride and all pointer slots from the types and the separately
-    checked ADT representation declarations in the GC ABI section. -/
-def expectedScopeArrayLayout (ctx : ScopeArrayContext) (element : Ty) : ScopeArrayLayout :=
+    checked ADT representation declarations in the GC ABI section (cached per ADT,
+    fail-closed on cyclic or invalid unboxed ADT declarations). -/
+def expectedScopeArrayLayout (ctx : ScopeArrayContext) (element : Ty) : Option ScopeArrayLayout := do
   let unboxed := abiUnboxedAdts ctx.gcMasks
-  let fuel := abiLayoutFuel unboxed
-  let stride := max 1 (abiTypeSizeAlign ctx.adts unboxed fuel element).1
-  let offsets := abiArrayPointerOffsets ctx.adts unboxed fuel element 0
-  if offsets.isEmpty then ⟨.noscanArray, stride, []⟩
-  else ⟨.pointerArray, stride, offsets⟩
+  let cstructs := abiCStructAdts ctx.gcMasks
+  let cache := buildAbiLayoutCache ctx.adts unboxed cstructs
+  let (sz, _) ← abiTypeSizeAlignCached unboxed cache element
+  let stride := max 1 sz
+  let offsets ← abiTypePtrOffsetsCached unboxed cache element 0
+  if offsets.isEmpty then some ⟨.noscanArray, stride, []⟩
+  else some ⟨.pointerArray, stride, offsets⟩
 
 def ScopeArrayLayout.scanFlags (layout : ScopeArrayLayout) : List Bool :=
   (List.range ((layout.stride + 7) / 8)).map fun index => layout.offsets.contains (index * 8)
@@ -711,9 +714,47 @@ def expectedScopeAllocatorLayout (ctx : ScopeArrayContext) (name : Ident) : Opti
   let .mutArray element := decl.retTy | none
   match scopeBuiltin name, decl.params.map Prod.snd with
   | some "arrayNew", [.int, value] =>
-    if value == element then some (expectedScopeArrayLayout ctx element) else none
-  | some "arrayNewZeroed", [.int] => some (expectedScopeArrayLayout ctx element)
+    if value == element then expectedScopeArrayLayout ctx element else none
+  | some "arrayNewZeroed", [.int] => expectedScopeArrayLayout ctx element
   | _, _ => none
+
+-- Regression check (P1-3): 3-level nested pure-scalar overlapping unions (`S0`/`S1`/`S2`)
+-- and 30-level two-branch shared DAG (`S0..S30`) must compute exact noscan layouts linearly,
+-- and an uncached/missing unboxed ADT must fail closed (`none`).
+private def nestedScalarOverlapCtx : ScopeArrayContext :=
+  { adts := [
+      { name := "S0", variants := [{ tag := 0, fields := [.char] }, { tag := 1, fields := [.bool] }] },
+      { name := "S1", variants := [{ tag := 0, fields := [.adt "S0"] }, { tag := 1, fields := [.char] }] },
+      { name := "S2", variants := [{ tag := 0, fields := [.adt "S1"] }, { tag := 1, fields := [.char] }] }
+    ],
+    gcMasks := [
+      { adtName := "S0", variants := [(0, .unboxedValue), (1, .unboxedValue)] },
+      { adtName := "S1", variants := [(0, .unboxedValue), (1, .unboxedValue)] },
+      { adtName := "S2", variants := [(0, .unboxedValue), (1, .unboxedValue)] }
+    ],
+    externs := [],
+    layouts := [] }
+
+private def sharedOverlap30Ctx : ScopeArrayContext :=
+  { adts := (List.range 31).map fun k =>
+      if k == 0 then
+        { name := "S0", variants := [{ tag := 0, fields := [.char] }, { tag := 1, fields := [.char] }] }
+      else
+        let prev := s!"S{k - 1}"
+        { name := s!"S{k}", variants := [{ tag := 0, fields := [.adt prev] }, { tag := 1, fields := [.adt prev] }] },
+    gcMasks := (List.range 31).map fun k =>
+      { adtName := s!"S{k}", variants := [(0, .unboxedValue), (1, .unboxedValue)] },
+    externs := [],
+    layouts := [] }
+
+private def sharedOverlap30RevCtx : ScopeArrayContext :=
+  { sharedOverlap30Ctx with adts := sharedOverlap30Ctx.adts.reverse, gcMasks := sharedOverlap30Ctx.gcMasks.reverse }
+
+#guard expectedScopeArrayLayout nestedScalarOverlapCtx (.adt "S2") == some ⟨.noscanArray, 4, []⟩
+#guard expectedScopeArrayLayout sharedOverlap30Ctx (.adt "S30") == some ⟨.noscanArray, 32, []⟩
+#guard expectedScopeArrayLayout sharedOverlap30RevCtx (.adt "S30") == some ⟨.noscanArray, 32, []⟩
+#guard abiTypeSizeAlignCached ["S0", "S1", "S2"] [] (.adt "S2") == none
+#guard abiTypePtrOffsetsCached ["S0", "S1", "S2"] [] (.adt "S2") 0 == none
 
 def checkedScopeArrayLayout (ctx : ScopeArrayContext) (name : Ident) : Option ScopeArrayLayout := do
   let expected ← expectedScopeAllocatorLayout ctx name

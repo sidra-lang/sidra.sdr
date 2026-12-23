@@ -21,21 +21,30 @@ private def adtParityReg : FsAdtReg :=
       variants := [[.scalar .int64], [.scalar .int64]] },
     { name := "Shade", typeParams := [],
       variants := [[], []] },
+    { name := "Marker", typeParams := [],
+      variants := [[]] },
     { name := "Option", typeParams := ["a"],
       variants := [[], [.tvar "a"]] },
     { name := "BigSum", typeParams := [],
-      variants := [[.scalar .int64, .scalar .int64], [.scalar .int64, .scalar .int64]] } ]
+      variants := [[.scalar .int64, .scalar .int64], [.scalar .int64, .scalar .int64]] },
+    { name := "HugeSum", typeParams := [],
+      variants := [ [.scalar .int64, .scalar .int64, .scalar .int64, .scalar .int64],
+                    [.scalar .int64, .scalar .int64, .scalar .int64, .scalar .int64] ] } ]
 
--- Unboxed 2-payload sum: 24 B (align 8); 20000 x 4096 = 1,875 MiB > 1 GiB -> rejected
-#guard fsTypeLayout adtParityReg 8 [] (.adt "Choice" []) == { size := 24, align := 8, overflow := false }
+-- Overlapping unboxed 2-payload sum: 16 B (align 8); 20000 x 4096 = 1,250 MiB > 1 GiB -> rejected
+#guard fsTypeLayout adtParityReg 8 [] (.adt "Choice" []) == { size := 16, align := 8, overflow := false }
 #guard (fsTypeLayout adtParityReg 8 [] (.carray 20000 (.carray 4096 (.adt "Choice" [])))).overflow == true
--- Pure 2-variant nullary enum: 4 B (align 4); 20000 x 8192 = 625 MiB <= 1 GiB -> accepted
+-- Pure 2-variant nullary enum in freestanding C ABI: 4 B (align 4); 20000 x 8192 = 625 MiB <= 1 GiB -> accepted
 #guard fsTypeLayout adtParityReg 8 [] (.adt "Shade" []) == { size := 4, align := 4, overflow := false }
 #guard fsTypeLayout adtParityReg 8 [] (.carray 20000 (.carray 8192 (.adt "Shade" []))) ==
   { size := 655360000, align := 4, overflow := false }
--- Null-niche Option Ptr (8 B), nested Option (Option Ptr) (16 B, 20000 x 4096 overflows 1 GiB),
+-- ZST single-ctor nullary ADT: 1 B (align 1)
+#guard fsTypeLayout adtParityReg 8 [] (.adt "Marker" []) == { size := 1, align := 1, overflow := false }
+-- Null-niche Option Ptr (8 B), Option (Wrap Ptr) (8 B via transparent newtype),
+-- nested Option (Option Ptr) (16 B, 20000 x 4096 overflows 1 GiB),
 -- Option (Option (Option Ptr)) (24 B), Option Int64 (16 B), Option (Option Int64) (24 B),
--- Option (List Int64) (8 B null-niche), Option (Option (List Int64)) (16 B), boxed BigSum (8 B)
+-- Option (List Int64) (8 B null-niche), Option (Option (List Int64)) (16 B),
+-- overlapping BigSum (24 B unboxed), boxed HugeSum (8 B)
 private def adtParityReg2 : FsAdtReg :=
   adtParityReg ++
   [ { name := "List", typeParams := ["a"], isRecursive := true, isInlineCycle := true,
@@ -44,6 +53,7 @@ private def adtParityReg2 : FsAdtReg :=
       variants := [[.tvar "a"]] } ]
 
 #guard fsTypeLayout adtParityReg2 8 [] (.adt "Option" [.scalar .ptr]) == { size := 8, align := 8, overflow := false }
+#guard fsTypeLayout adtParityReg2 8 [] (.adt "Option" [.adt "Wrap" [.scalar .ptr]]) == { size := 8, align := 8, overflow := false }
 #guard fsTypeLayout adtParityReg2 8 [] (.adt "Option" [.adt "Option" [.scalar .ptr]]) == { size := 16, align := 8, overflow := false }
 #guard (fsTypeLayout adtParityReg2 8 [] (.carray 20000 (.carray 4096 (.adt "Option" [.adt "Option" [.scalar .ptr]])))).overflow == true
 #guard fsTypeLayout adtParityReg2 8 [] (.adt "Option" [.adt "Option" [.adt "Option" [.scalar .ptr]]]) == { size := 24, align := 8, overflow := false }
@@ -54,7 +64,25 @@ private def adtParityReg2 : FsAdtReg :=
 #guard fsTypeLayout adtParityReg2 8 [] (.adt "Wrap" [.adt "Wrap" [.scalar .uint16]]) == { size := 2, align := 2, overflow := false }
 #guard fsTypeLayout adtParityReg2 8 [] (.carray 16384 (.carray 16384 (.adt "Wrap" [.adt "Wrap" [.scalar .uint16]]))) ==
   { size := 536870912, align := 2, overflow := false }
-#guard fsTypeLayout adtParityReg2 8 [] (.adt "BigSum" []) == { size := 8, align := 8, overflow := false }
+#guard fsTypeLayout adtParityReg2 8 [] (.adt "BigSum" []) == { size := 24, align := 8, overflow := false }
+#guard fsTypeLayout adtParityReg2 8 [] (.adt "HugeSum" []) == { size := 8, align := 8, overflow := false }
+
+-- P1-4 parity: transparent newtype wrapping a >64B @repr(C) struct stays unboxed (72 B),
+-- while a transparent newtype wrapping a >64B ordinary tuple stays boxed (8 B).
+private def bigCStructReg : FsAdtReg :=
+  [ { name := "BigCStruct", typeParams := [], isCStruct := true,
+      variants := [List.replicate 9 (.scalar .int64)] },
+    { name := "WrapBigC", typeParams := [],
+      variants := [[.adt "BigCStruct" []]] },
+    { name := "WrapBigC2", typeParams := [],
+      variants := [[.adt "WrapBigC" []]] },
+    { name := "WrapBigTuple", typeParams := [],
+      variants := [[.tuple (List.replicate 9 (.scalar .int64))]] } ]
+
+#guard fsTypeLayout bigCStructReg 8 [] (.adt "BigCStruct" []) == { size := 72, align := 8, overflow := false }
+#guard fsTypeLayout bigCStructReg 8 [] (.adt "WrapBigC" []) == { size := 72, align := 8, overflow := false }
+#guard fsTypeLayout bigCStructReg 8 [] (.adt "WrapBigC2" []) == { size := 72, align := 8, overflow := false }
+#guard fsTypeLayout bigCStructReg 8 [] (.adt "WrapBigTuple" []) == { size := 8, align := 8, overflow := false }
 
 -- Candidate-unbox 1 GiB boundary parity:
 -- `OneBlock(Block)` (exact 1 GiB) boxes cleanly; `Package(Block, UInt16)` and `OptBlock = Empty | Full(Block)`
