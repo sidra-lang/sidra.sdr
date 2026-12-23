@@ -1855,4 +1855,126 @@ if [ "$BND_OUT" != "BND_RET:42" ]; then
     exit 1
 fi
 
+# Cross-CU nested evidence soundness: exported closure returns `() -> Int / {Outer}`, where
+# `Outer.dispatch` accepts an `Int -> Int / {State Int}` closure (nested `$EffRec$State` inside `$EffRec$Outer`).
+# Provider MUST recursively taint `$EffRec$Outer`'s field types so `hotStateLoop` keeps `noinline` and zero TLS.
+cat > "$TMP_DIR/nested_provider.sdr" << 'EOF'
+use std.eff.{State, runState}
+
+data NstNode {
+    NNEmpty,
+    NNLink(Int, NstNode),
+}
+
+def hotStateLoop(n: Int): Int / {State Int} = {
+    let i = cell 0;
+    let xs: Cell NstNode = cell NNEmpty;
+    while (@i < n) {
+        let cur = State.get();
+        State.put(cur + @i);
+        xs <- NNLink(cur, @xs);
+        i <- @i + 1
+    };
+    let acc = cell State.get();
+    match @xs {
+        NNLink(v, _) -> acc <- @acc + v - v,
+        NNEmpty -> (),
+    };
+    @acc
+}
+
+pub extern "localNestedState" def entryState(n: Int): Int = {
+    let (res, _) = runState(0, () -> hotStateLoop(n));
+    res
+}
+
+effect Outer { def dispatch(cb: (Int -> Int / {State Int})): Int }
+
+pub extern "mkNested" def makeRunner(): (() -> Int / {Outer}) =
+    () -> Outer.dispatch((n: Int) -> hotStateLoop(n))
+EOF
+cat > "$TMP_DIR/nested_client.sdr" << 'EOF'
+use std.eff.State
+use std.conc.{fiberScope, scopeSpawn, fiberAwait, fiberYield}
+use std.str.intToStr
+
+effect Outer { def dispatch(cb: (Int -> Int / {State Int})): Int }
+extern "mkNested" def foreignRunner(): (() -> Int / {Outer})
+
+def main(): Void = {
+    let x = fiberScope(s -> {
+        let f = scopeSpawn(s, () -> {
+            let run = foreignRunner();
+            match run() {
+                effect Outer.dispatch(cb) -> {
+                    let v = match cb(5) {
+                        effect State.get() -> { fiberYield(); resume(42) },
+                        effect State.put(_) -> resume(()),
+                    };
+                    resume(v)
+                },
+            }
+        });
+        fiberAwait(f)
+    });
+    printLn("NESTED:" + intToStr(x))
+}
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 --no-main -e "$TMP_DIR/nested_provider.sdr" -o "$TMP_DIR/nested_provider.ll"
+"$CC" -O2 -S -emit-llvm -Wno-override-module -x ir "$TMP_DIR/nested_provider.ll" -o "$TMP_DIR/nested_provider_opt.ll"
+"$PYTHON" - "$TMP_DIR/nested_provider.ll" "$TMP_DIR/nested_provider_opt.ll" << 'PYEOF'
+import re, sys
+pre_ir = open(sys.argv[1], encoding="utf-8").read()
+opt_ir = open(sys.argv[2], encoding="utf-8").read()
+
+def parse_noinline_attrs(ir):
+    return {m.group(1) for m in re.finditer(r'^attributes\s+(#\d+)\s*=\s*\{([^}]*)\}', ir, re.M) if re.search(r'\bnoinline\b', m.group(2))}
+def line_has_noinline(line, ni_attrs):
+    return bool(re.search(r'\bnoinline\b', line)) or any(r in ni_attrs for r in re.findall(r'(#\d+)\b', line))
+
+pre_ni = parse_noinline_attrs(pre_ir)
+m_loop = re.search(r'^(define [^\n]*@"?__sdr_fn_hotStateLoop"?\([^\n]*\{(?:.*?)^\})', pre_ir, re.M | re.S)
+assert m_loop, "missing @__sdr_fn_hotStateLoop in nested_provider pre-O2 IR"
+body = m_loop.group(1)
+cls_calls = re.findall(r'call (?:i64|void) %[\w.]+\([^\n]*', body)
+assert len(cls_calls) >= 2 and all(line_has_noinline(c, pre_ni) for c in cls_calls), (
+    f"nested evidence provider MUST force noinline on L1 State calls:\n{body}"
+)
+tlab_calls = re.findall(r'[^\n]*@__sdr_tlab_alloc_\w+[^\n]*', body)
+assert len(tlab_calls) >= 1 and all(line_has_noinline(c, pre_ni) for c in tlab_calls), (
+    f"nested evidence provider MUST force noinline on TLAB calls:\n{body}"
+)
+
+opt_ni = parse_noinline_attrs(opt_ir)
+opt_fns = re.findall(r'^(define [^\n]+\{(?:.*?)^\})', opt_ir, re.M | re.S)
+opt_candidates = [
+    fn for fn in opt_fns
+    if re.search(r'@"?(?:__sdr_fn_hotStateLoop|makeRunner\.inner\.closure)', fn.splitlines()[0])
+    and "@__sdr_tlab_alloc_" in fn
+]
+assert len(opt_candidates) == 1, f"expected 1 post-O2 hotStateLoop/callback closure with TLAB alloc, found {len(opt_candidates)}:\n{opt_ir}"
+opt_body = opt_candidates[0]
+assert "@__sdr_tls_thread" not in opt_body and "@llvm.threadlocal.address" not in opt_body, (
+    f"TLS leaked into nested_provider hotStateLoop/callback closure post-O2:\n{opt_body}"
+)
+opt_cls_calls = re.findall(r'call (?:i64|void) %[\w.]+\([^\n]*', opt_body)
+assert len(opt_cls_calls) >= 2 and all(line_has_noinline(c, opt_ni) for c in opt_cls_calls), (
+    f"nested_provider post-O2 L1 State calls MUST keep noinline:\n{opt_body}"
+)
+opt_tlab_calls = re.findall(r'[^\n]*@__sdr_tlab_alloc_\w+[^\n]*', opt_body)
+assert len(opt_tlab_calls) >= 1 and all(line_has_noinline(c, opt_ni) for c in opt_tlab_calls), (
+    f"nested_provider post-O2 TLAB calls MUST keep noinline:\n{opt_body}"
+)
+PYEOF
+"$SIDRA_BIN" --no-project --no-cache -O2 -e "$TMP_DIR/nested_client.sdr" -o "$TMP_DIR/nested_client.ll"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$TMP_DIR/nested_provider.ll" -o "$TMP_DIR/nested_provider.o"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$TMP_DIR/nested_client.ll" -o "$TMP_DIR/nested_client.o"
+# shellcheck disable=SC2086
+"$CC" $HOST_CC_TARGET -O2 "$TMP_DIR/nested_provider.o" "$TMP_DIR/nested_client.o" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/nested_two_cu$EXE_EXT"
+NST_OUT="$("$TMP_DIR/nested_two_cu$EXE_EXT")"
+if [ "$NST_OUT" != "NESTED:42" ]; then
+    echo "FAIL [nested_two_cu]: got $NST_OUT" >&2
+    exit 1
+fi
+
 echo "PASS [tlab_inline]: all per-function Fiber suspension & TLAB inlining tests passed"
