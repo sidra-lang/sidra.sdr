@@ -123,9 +123,9 @@ esac
 
 if command -v node >/dev/null 2>&1; then
     echo "[4/5] Running WasmGC backend under Node..."
-    node -e "
+    (cd "$TMP_DIR" && node -e "
 import('node:fs').then(async fs => {
-  const bytes = fs.readFileSync('$TMP_DIR/out.wasm');
+  const bytes = fs.readFileSync('out.wasm');
   const mod = await WebAssembly.compile(bytes);
   let out = '';
   const imports = {
@@ -140,14 +140,14 @@ import('node:fs').then(async fs => {
   const inst = await WebAssembly.instantiate(mod, imports);
   const fn = inst.exports.main || inst.exports._start;
   fn();
-  fs.writeFileSync('$TMP_DIR/out_wgc.txt', out);
+  fs.writeFileSync('out_wgc.txt', out);
 });
-"
+")
     cmp_out "$TMP_DIR/expected.txt" "$TMP_DIR/out_wgc.txt"
     echo "PASS [wasmgc_node]"
 
     echo "[5/5] Running JS ES Module backend under Node..."
-    node "$TMP_DIR/out.mjs" > "$TMP_DIR/out_js.txt"
+    (cd "$TMP_DIR" && node out.mjs > out_js.txt)
     cmp_out "$TMP_DIR/expected.txt" "$TMP_DIR/out_js.txt"
     echo "PASS [js_node]"
 else
