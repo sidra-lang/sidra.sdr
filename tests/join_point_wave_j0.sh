@@ -108,11 +108,18 @@ $CC $HOST_FLAGS -O2 -Wno-override-module -pthread -x ir "$TMP_DIR/out_opt.ll" -x
 "$TMP_DIR/jp_o2" > "$TMP_DIR/out_o2.txt"
 cmp_out "$TMP_DIR/expected.txt" "$TMP_DIR/out_o2.txt"
 
-if $CC $HOST_FLAGS -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Wno-override-module -pthread -x ir "$TMP_DIR/out_debug.ll" -x none "$SIDRA_RUNTIME" -o "$TMP_DIR/jp_asan" 2>/dev/null; then
-    ASAN_OPTIONS=detect_leaks=0 "$TMP_DIR/jp_asan" > "$TMP_DIR/out_asan.txt"
-    cmp_out "$TMP_DIR/expected.txt" "$TMP_DIR/out_asan.txt"
-    echo "PASS [llvm_asan_ubsan]"
-fi
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*|Windows_NT)
+        echo "SKIP [llvm_asan_ubsan on Windows: clang_rt.asan_dynamic not on PATH]"
+        ;;
+    *)
+        if $CC $HOST_FLAGS -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Wno-override-module -pthread -x ir "$TMP_DIR/out_debug.ll" -x none "$SIDRA_RUNTIME" -o "$TMP_DIR/jp_asan" 2>/dev/null; then
+            ASAN_OPTIONS=detect_leaks=0 "$TMP_DIR/jp_asan" > "$TMP_DIR/out_asan.txt"
+            cmp_out "$TMP_DIR/expected.txt" "$TMP_DIR/out_asan.txt"
+            echo "PASS [llvm_asan_ubsan]"
+        fi
+        ;;
+esac
 
 if command -v node >/dev/null 2>&1; then
     echo "[4/5] Running WasmGC backend under Node..."
