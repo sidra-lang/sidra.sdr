@@ -1,29 +1,37 @@
-// Unified While-Loop Write-Set Scan & Induction Variable Safety (`core.facts.loops`)
+// Unified While/Join-Loop Write-Set Scan, Induction Variable Safety & Finiteness (`core.facts.loops`)
 
-use std.control.forEach
+use std.control.{forEach, any, all}
 use std.option.{Option, Some, None}
+use std.list.{listRev, listLen, listMap}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys}
 use ast.{
-    listContainsStr, patBoundNames, anyChild, eachChild,
-    LitUnit, OpAdd, OpSub
+    VarDecl, schemeBody, listContainsStr, patBoundNames, anyChild, eachChild,
+    OpAdd, OpSub, OpAnd, OpLt, OpLe, OpGt, OpGe
 }
 use core.{
-    TaggedTerm, CoreArm, FunDef, ExternDef,
-    TmLit, TmVar, TmMakeCls, TmApplyDir, TmBin, TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch
+    TaggedTerm, CoreArm, JoinSpec, FunDef, ExternDef,
+    TmLit, TmVar, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch,
+    isShadowedBuiltin, termMentionsFreeVar
 }
 use core.facts.env.{
     BceStrMap, BceWriteSummary, BceDirtyCells, BceDirtyNone, BceDirtySome,
-    RefW64, RefFact, FactCell, FactEnv, FactFnState,
-    i64Max, i64Min, perGuardStepCap,
-    bceStrMapEmpty, bceStrMapGet, bceStrMapSet, consumeBudget,
-    refNormalizeFact,
+    RefWidth, RefW64, RefW32, RefFact, FactCell, FactEnv, FactFnState,
+    i64Max, i64Min, refMinBound, refMaxBound, refWidthEqual, refWidthOfType, perGuardStepCap,
+    bceIntMapGet, bceStrMapEmpty, bceStrMapGet, bceStrMapSet, consumeBudget,
+    allocFactId, refNormalizeFact, refJoinFact,
     emptyFactCell, factCellIsEmpty,
-    isCellGet, isCellSet, intLitVal,
-    clearCell, factClearWrittenFromCells
+    isCellGet, isCellSet, isLenBuiltin, isFactNonMutatingIntrinsic, extractIntLit,
+    addVarId, setIdFact, addLt, addLe, addLtOff, getMin64, getMax64,
+    clearCell, factClearWrittenFromCells, factOnContainerMutation
 }
-use core.facts.rel.narrowByCondPair
+use core.facts.scalar.{evalFactRec}
+use core.facts.rel.{getValInfo, narrowByCondPair}
 
-data LoopIndKind { LoopIndInc, LoopIndDec, LoopIndNone }
+data LoopIndKind {
+    LoopIndInc(Int64),
+    LoopIndDec(Int64),
+    LoopIndNone,
+}
 
 def matchesCellSnapOrGet(
     tm: TaggedTerm,
@@ -38,21 +46,32 @@ def matchesCellSnapOrGet(
     _ -> false,
 }
 
-def isUnitStepExpr(
+def extractConstStepExpr(
     tm: TaggedTerm,
     cellName: String,
     snapNames: List String,
+    w: RefWidth,
     wantInc: Bool,
     fns: Map String FunDef,
     externs: Map String ExternDef
-): Bool = match tm.tnode {
+): Option Int64 = match tm.tnode {
     TmBin(OpAdd, l, r) if (wantInc) ->
-        (match intLitVal(r) { Some(1) -> matchesCellSnapOrGet(l, cellName, snapNames, fns, externs), _ -> false })
-        || (match intLitVal(l) { Some(1) -> matchesCellSnapOrGet(r, cellName, snapNames, fns, externs), _ -> false }),
+        match extractIntLit(r, w) {
+            Some(k) if (k >= 1 && matchesCellSnapOrGet(l, cellName, snapNames, fns, externs)) -> Some(k),
+            _ -> match extractIntLit(l, w) {
+                Some(k) if (k >= 1 && matchesCellSnapOrGet(r, cellName, snapNames, fns, externs)) -> Some(k),
+                _ -> None,
+            },
+        },
     TmBin(OpSub, l, r) if (!wantInc) ->
-        match intLitVal(r) { Some(1) -> matchesCellSnapOrGet(l, cellName, snapNames, fns, externs), _ -> false },
-    _ -> false,
+        match extractIntLit(r, w) {
+            Some(k) if (k >= 1 && matchesCellSnapOrGet(l, cellName, snapNames, fns, externs)) -> Some(k),
+            _ -> None,
+        },
+    _ -> None,
 }
+
+def maxI64(a: Int64, b: Int64): Int64 = if (a >= b) a else b
 
 def removeNameFromList(xs: List String, target: String): List String = match xs {
     Nil -> Nil,
@@ -76,47 +95,70 @@ def termWritesTargetCell(
         hit || anyChild(tm, c -> termWritesTargetCell(c, cellName, fns, externs, budget))
     }
 
+pub def termMayMutateContainer(st: FactFnState, tm: TaggedTerm, budget: Cell Int): Bool =
+    if (!consumeBudget(budget)) true
+    else match tm.tnode {
+        TmApplyCls(_, _) -> true,
+        TmApplyDir(vd, args) ->
+            if (isCellSet(vd.vname, st.ffFns, st.ffExterns)) {
+                match args {
+                    Cons(a0, Cons(a1, Nil)) -> match a0.tnode {
+                        TmVar(c) if (mapContains(st.ffSafeCells, c)) -> termMayMutateContainer(st, a1, budget),
+                        _ -> true,
+                    },
+                    _ -> true,
+                }
+            } else if (isFactNonMutatingIntrinsic(vd.vname, st.ffFns, st.ffExterns)) {
+                any(args, a -> termMayMutateContainer(st, a, budget))
+            } else true,
+        TmMakeCls(_, _, body) -> termMayMutateContainer(st, body, budget),
+        _ -> anyChild(tm, c -> termMayMutateContainer(st, c, budget)),
+    }
+
 def checkLoopCellWrites(
     tm: TaggedTerm,
     cellName: String,
     snapNames: List String,
+    w: RefWidth,
     wantInc: Bool,
     alreadyWritten: Bool,
     fns: Map String FunDef,
     externs: Map String ExternDef,
     budget: Cell Int
-): (Bool, Bool) =
-    if (!consumeBudget(budget)) (true, false)
+): (Bool, Bool, Int64) =
+    if (!consumeBudget(budget)) (true, false, 0)
     else match tm.tnode {
         TmWhile(_, _) ->
-            if (termWritesTargetCell(tm, cellName, fns, externs, budget)) (true, false)
-            else (false, true),
+            if (termWritesTargetCell(tm, cellName, fns, externs, budget)) (true, false, 0)
+            else (false, true, 0),
         TmJoin(_, _) ->
-            if (termWritesTargetCell(tm, cellName, fns, externs, budget)) (true, false)
-            else (false, true),
+            if (termWritesTargetCell(tm, cellName, fns, externs, budget)) (true, false, 0)
+            else (false, true, 0),
         TmMakeCls(vd, cls, body) ->
-            if (listContainsStr(cls.clsFvs, cellName)) (true, false)
-            else checkLoopCellWrites(body, cellName, removeNameFromList(snapNames, vd.vname), wantInc, alreadyWritten, fns, externs, budget),
+            if (listContainsStr(cls.clsFvs, cellName)) (true, false, 0)
+            else checkLoopCellWrites(body, cellName, removeNameFromList(snapNames, vd.vname), w, wantInc, alreadyWritten, fns, externs, budget),
         TmApplyDir(vd, Cons(a0, Cons(a1, Nil))) if (isCellSet(vd.vname, fns, externs)) ->
             match a0.tnode {
                 TmVar(target) if (target == cellName) -> {
-                    let (wv, okv) = checkLoopCellWrites(a1, cellName, snapNames, wantInc, alreadyWritten, fns, externs, budget);
-                    if (!okv || alreadyWritten || wv) (true, false)
-                    else if (isUnitStepExpr(a1, cellName, snapNames, wantInc, fns, externs)) (true, true)
-                    else (true, false)
+                    let (wv, okv, _) = checkLoopCellWrites(a1, cellName, snapNames, w, wantInc, alreadyWritten, fns, externs, budget);
+                    if (!okv || alreadyWritten || wv) (true, false, 0)
+                    else match extractConstStepExpr(a1, cellName, snapNames, w, wantInc, fns, externs) {
+                        Some(step) -> (true, true, step),
+                        None -> (true, false, 0),
+                    }
                 },
                 _ -> {
-                    let (w0, ok0) = checkLoopCellWrites(a0, cellName, snapNames, wantInc, alreadyWritten, fns, externs, budget);
-                    if (!ok0) (true, false)
+                    let (w0, ok0, s0) = checkLoopCellWrites(a0, cellName, snapNames, w, wantInc, alreadyWritten, fns, externs, budget);
+                    if (!ok0) (true, false, 0)
                     else {
-                        let (w1, ok1) = checkLoopCellWrites(a1, cellName, snapNames, wantInc, alreadyWritten || w0, fns, externs, budget);
-                        (w0 || w1, ok1)
+                        let (w1, ok1, s1) = checkLoopCellWrites(a1, cellName, snapNames, w, wantInc, alreadyWritten || w0, fns, externs, budget);
+                        (w0 || w1, ok1, maxI64(s0, s1))
                     }
                 },
             },
         TmLet(vd, rhs, body) -> {
-            let (wr, okr) = checkLoopCellWrites(rhs, cellName, snapNames, wantInc, alreadyWritten, fns, externs, budget);
-            if (!okr) (true, false)
+            let (wr, okr, sr) = checkLoopCellWrites(rhs, cellName, snapNames, w, wantInc, alreadyWritten, fns, externs, budget);
+            if (!okr) (true, false, 0)
             else {
                 let baseSnaps = removeNameFromList(snapNames, vd.vname);
                 let isSnap = !alreadyWritten && !wr && match rhs.tnode {
@@ -125,64 +167,70 @@ def checkLoopCellWrites(
                     _ -> false,
                 };
                 let bodySnaps = if (isSnap) Cons(vd.vname, baseSnaps) else baseSnaps;
-                let (wb, okb) = checkLoopCellWrites(body, cellName, bodySnaps, wantInc, alreadyWritten || wr, fns, externs, budget);
-                (wr || wb, okb)
+                let (wb, okb, sb) = checkLoopCellWrites(body, cellName, bodySnaps, w, wantInc, alreadyWritten || wr, fns, externs, budget);
+                (wr || wb, okb, maxI64(sr, sb))
             }
         },
         TmIf(c, t, e) -> {
-            let (wc, okc) = checkLoopCellWrites(c, cellName, snapNames, wantInc, alreadyWritten, fns, externs, budget);
-            if (!okc) (true, false)
+            let (wc, okc, sc) = checkLoopCellWrites(c, cellName, snapNames, w, wantInc, alreadyWritten, fns, externs, budget);
+            if (!okc) (true, false, 0)
             else {
                 let wAfterC = alreadyWritten || wc;
-                let (wt, okt) = checkLoopCellWrites(t, cellName, snapNames, wantInc, wAfterC, fns, externs, budget);
-                let (we, oke) = checkLoopCellWrites(e, cellName, snapNames, wantInc, wAfterC, fns, externs, budget);
-                (wc || wt || we, okt && oke)
+                let (wt, okt, st0) = checkLoopCellWrites(t, cellName, snapNames, w, wantInc, wAfterC, fns, externs, budget);
+                let (we, oke, se0) = checkLoopCellWrites(e, cellName, snapNames, w, wantInc, wAfterC, fns, externs, budget);
+                (wc || wt || we, okt && oke, maxI64(sc, maxI64(st0, se0)))
             }
         },
         TmMatch(scrut, arms) -> {
-            let (ws, oks) = checkLoopCellWrites(scrut, cellName, snapNames, wantInc, alreadyWritten, fns, externs, budget);
-            if (!oks) (true, false)
+            let (ws, oks, ss) = checkLoopCellWrites(scrut, cellName, snapNames, w, wantInc, alreadyWritten, fns, externs, budget);
+            if (!oks) (true, false, 0)
             else {
                 let wAccum = cell (alreadyWritten || ws);
                 let baseSnaps = cell snapNames;
                 let anyW = cell ws;
                 let allOk = cell true;
+                let maxS = cell ss;
                 forEach(arms, (arm: CoreArm) -> if (@allOk) {
                     let armSnaps = cell (@baseSnaps);
                     forEach(patBoundNames(arm.caPat, Nil), pnm -> armSnaps <- removeNameFromList(@armSnaps, pnm));
-                    let (wg, okg) = match arm.caGuard {
-                        Some(g) -> checkLoopCellWrites(g, cellName, @armSnaps, wantInc, @wAccum, fns, externs, budget),
-                        None -> (false, true),
+                    let (wg, okg, sg) = match arm.caGuard {
+                        Some(g) -> checkLoopCellWrites(g, cellName, @armSnaps, w, wantInc, @wAccum, fns, externs, budget),
+                        None -> (false, true, 0),
                     };
                     if (!okg) allOk <- false
                     else {
-                        let (wb, okb) = checkLoopCellWrites(arm.caBody, cellName, @armSnaps, wantInc, @wAccum || wg, fns, externs, budget);
+                        let (wb, okb, sb) = checkLoopCellWrites(arm.caBody, cellName, @armSnaps, w, wantInc, @wAccum || wg, fns, externs, budget);
                         if (wg || wb) anyW <- true;
+                        maxS <- maxI64(@maxS, maxI64(sg, sb));
                         if (!okb) allOk <- false;
                         if (wg) { wAccum <- true; baseSnaps <- Nil }
                     }
                 });
-                (@anyW, @allOk)
+                (@anyW, @allOk, @maxS)
             }
         },
         _ -> {
             let written = cell false;
             let ok = cell true;
+            let maxS = cell 0;
             eachChild(tm, c -> if (@ok) {
-                let (wc, okc) = checkLoopCellWrites(c, cellName, snapNames, wantInc, alreadyWritten || @written, fns, externs, budget);
+                let (wc, okc, sc) = checkLoopCellWrites(c, cellName, snapNames, w, wantInc, alreadyWritten || @written, fns, externs, budget);
                 if (!okc) { written <- true; ok <- false }
-                else if (wc) written <- true
+                else {
+                    if (wc) written <- true;
+                    maxS <- maxI64(@maxS, sc)
+                }
             });
-            (@written, @ok)
+            (@written, @ok, @maxS)
         },
     }
 
-def analyzeLoopIndVar(st: FactFnState, cellName: String, body: TaggedTerm): LoopIndKind = {
-    let (wInc, okInc) = checkLoopCellWrites(body, cellName, Nil, true, false, st.ffFns, st.ffExterns, st.ffWhileBudget);
-    if (okInc && wInc) LoopIndInc
+def analyzeLoopIndVar(st: FactFnState, cellName: String, w: RefWidth, body: TaggedTerm): LoopIndKind = {
+    let (wInc, okInc, sInc) = checkLoopCellWrites(body, cellName, Nil, w, true, false, st.ffFns, st.ffExterns, st.ffWhileBudget);
+    if (okInc && wInc && sInc >= 1) LoopIndInc(sInc)
     else {
-        let (wDec, okDec) = checkLoopCellWrites(body, cellName, Nil, false, false, st.ffFns, st.ffExterns, st.ffWhileBudget);
-        if (okDec && wDec) LoopIndDec else LoopIndNone
+        let (wDec, okDec, sDec) = checkLoopCellWrites(body, cellName, Nil, w, false, false, st.ffFns, st.ffExterns, st.ffWhileBudget);
+        if (okDec && wDec && sDec >= 1) LoopIndDec(sDec) else LoopIndNone
     }
 }
 
@@ -222,19 +270,30 @@ def condProvesStepSafe(
     dirtyCond: BceDirtyCells,
     cond: TaggedTerm,
     cellName: String,
-    wantInc: Bool
+    w: RefWidth,
+    wantInc: Bool,
+    step: Int64
 ): Bool = {
-    let probe = bceStrMapSet(bceStrMapEmpty(), cellName, emptyFactCell(RefW64));
+    let wMin = refMinBound(w);
+    let wMax = refMaxBound(w);
+    let probe = bceStrMapSet(bceStrMapEmpty(), cellName, emptyFactCell(w));
     let (_, narrowed) = narrowByCondPair(st, env, probe, dirtyCond, cond, true, cell perGuardStepCap());
     match bceStrMapGet(narrowed, cellName) {
         None -> false,
         Some(nc) ->
             if (wantInc) {
-                (match nc.fcScalar.rfMax { Some(mx) -> mx < i64Max(), None -> false })
-                || (match nc.fcLt { Cons(_, _) -> true, Nil -> false })
-                || (match nc.fcLtOff { Cons(_, _) -> true, Nil -> false })
+                (match nc.fcScalar.rfMax { Some(mx) -> mx <= wMax - step, None -> false })
+                || (refWidthEqual(w, RefW64) && (
+                    if (step == 1) {
+                        (match nc.fcLt { Cons(_, _) -> true, Nil -> false })
+                        || (match nc.fcLtOff { Cons(_, _) -> true, Nil -> false })
+                    } else {
+                        any(nc.fcLtOff, p -> { let (_, k) = p; k >= step - 1 })
+                        || any(nc.fcLt, tid -> match getMax64(env, tid) { Some(mx) -> mx <= i64Max() - (step - 1), None -> false })
+                    }
+                ))
             } else {
-                match nc.fcScalar.rfMin { Some(mn) -> mn > i64Min(), None -> false }
+                match nc.fcScalar.rfMin { Some(mn) -> mn >= wMin + step, None -> false }
             },
     }
 }
@@ -247,6 +306,9 @@ pub def factEnterWhile(
     let savedEnv = @st.ffEnv;
     let savedCells = @st.ffCells;
     let logBeforeWhile = @st.ffWriteLen;
+    if (termMayMutateContainer(st, cond, cell 256) || termMayMutateContainer(st, body, cell 256)) {
+        factOnContainerMutation(st)
+    };
     if (@st.ffWhileBudget <= 0) {
         st.ffCells <- bceStrMapEmpty();
         (savedEnv, savedCells, logBeforeWhile)
@@ -266,37 +328,40 @@ pub def factEnterWhile(
             forEach(mapKeys(bodyWrites), c -> if (!mapContains(condWrites, c)) {
                 match bceStrMapGet(savedCells, c) {
                     Some(fc) if (!factCellIsEmpty(fc)) -> {
-                        let isW64 = match mapGet(st.ffSafeCells, c) { Some(RefW64) -> true, _ -> false };
-                        if (!isW64 || !mapContains(condReads, c) || @st.ffWhileBudget <= 0) {
-                            entryCells <- clearCell(@entryCells, c)
-                        } else match analyzeLoopIndVar(st, c, body) {
-                            LoopIndInc -> {
-                                let keptMin =
-                                    if (condProvesStepSafe(st, savedEnv, dirtyCond, cond, c, true)) {
-                                        match fc.fcScalar.rfMin { Some(m) if (m >= 0) -> Some(m), _ -> None }
-                                    } else None;
-                                entryCells <- bceStrMapSet(@entryCells, c, FactCell {
-                                    fcScalar: refNormalizeFact(RefFact {
-                                        rfWidth: RefW64, rfMin: keptMin, rfMax: None,
-                                        rfNeZero: false, rfNeNeg1: false, rfNeMin: false,
-                                    }),
-                                    fcLt: Nil, fcLe: Nil, fcLtOff: Nil,
-                                })
-                            },
-                            LoopIndDec -> {
-                                if (condProvesStepSafe(st, savedEnv, dirtyCond, cond, c, false)) {
-                                    entryCells <- bceStrMapSet(@entryCells, c, FactCell {
-                                        fcScalar: refNormalizeFact(RefFact {
-                                            rfWidth: RefW64, rfMin: None, rfMax: fc.fcScalar.rfMax,
-                                            rfNeZero: false, rfNeNeg1: false, rfNeMin: false,
-                                        }),
-                                        fcLt: fc.fcLt, fcLe: fc.fcLe, fcLtOff: fc.fcLtOff,
-                                    })
-                                } else {
-                                    entryCells <- clearCell(@entryCells, c)
-                                }
-                            },
-                            LoopIndNone -> entryCells <- clearCell(@entryCells, c),
+                        match mapGet(st.ffSafeCells, c) {
+                            Some(w) if (mapContains(condReads, c) && @st.ffWhileBudget > 0) ->
+                                match analyzeLoopIndVar(st, c, w, body) {
+                                    LoopIndInc(step) -> {
+                                        let keptMin =
+                                            if (condProvesStepSafe(st, savedEnv, dirtyCond, cond, c, w, true, step)) {
+                                                match fc.fcScalar.rfMin { Some(m) if (m >= 0) -> Some(m), _ -> None }
+                                            } else None;
+                                        entryCells <- bceStrMapSet(@entryCells, c, FactCell {
+                                            fcScalar: refNormalizeFact(RefFact {
+                                                rfWidth: w, rfMin: keptMin, rfMax: None,
+                                                rfNeZero: false, rfNeNeg1: false, rfNeMin: false,
+                                            }),
+                                            fcLt: Nil, fcLe: Nil, fcLtOff: Nil,
+                                        })
+                                    },
+                                    LoopIndDec(step) -> {
+                                        if (condProvesStepSafe(st, savedEnv, dirtyCond, cond, c, w, false, step)) {
+                                            entryCells <- bceStrMapSet(@entryCells, c, FactCell {
+                                                fcScalar: refNormalizeFact(RefFact {
+                                                    rfWidth: w, rfMin: None, rfMax: fc.fcScalar.rfMax,
+                                                    rfNeZero: false, rfNeNeg1: false, rfNeMin: false,
+                                                }),
+                                                fcLt: if (refWidthEqual(w, RefW64)) fc.fcLt else Nil,
+                                                fcLe: if (refWidthEqual(w, RefW64)) fc.fcLe else Nil,
+                                                fcLtOff: if (refWidthEqual(w, RefW64)) fc.fcLtOff else Nil,
+                                            })
+                                        } else {
+                                            entryCells <- clearCell(@entryCells, c)
+                                        }
+                                    },
+                                    LoopIndNone -> entryCells <- clearCell(@entryCells, c),
+                                },
+                            _ -> entryCells <- clearCell(@entryCells, c),
                         }
                     },
                     _ -> (),
@@ -308,24 +373,284 @@ pub def factEnterWhile(
     }
 }
 
+// ============================================================================
+// SSA `TmJoin` (`joinrec`) Parameter Induction & Invariance Analysis
+// ============================================================================
+
+def termHasJumpNamed(tm: TaggedTerm, target: String): Bool = match tm.tnode {
+    TmJump(lbl, args) -> lbl == target || any(args, a -> termHasJumpNamed(a, target)),
+    TmJoin(js, entry) ->
+        if (js.jsName == target) {
+            if (js.jsIsRec) false else termHasJumpNamed(js.jsBody, target)
+        } else termHasJumpNamed(entry, target) || termHasJumpNamed(js.jsBody, target),
+    TmMakeCls(_, _, body) -> termHasJumpNamed(body, target),
+    _ -> anyChild(tm, c -> termHasJumpNamed(c, target)),
+}
+
+def collectJumpsNamed(tm: TaggedTerm, target: String, outRev: Cell (List (List TaggedTerm)), cap: Cell Int): Bool =
+    if (!consumeBudget(cap)) false
+    else match tm.tnode {
+        TmJump(lbl, args) -> {
+            let okArgs = all(args, a -> collectJumpsNamed(a, target, outRev, cap));
+            if (lbl == target) outRev <- Cons(args, @outRev);
+            okArgs
+        },
+        TmJoin(js, entry) ->
+            if (js.jsName == target) {
+                if (js.jsIsRec) true else collectJumpsNamed(js.jsBody, target, outRev, cap)
+            } else collectJumpsNamed(entry, target, outRev, cap) && collectJumpsNamed(js.jsBody, target, outRev, cap),
+        TmMakeCls(_, _, body) -> collectJumpsNamed(body, target, outRev, cap),
+        _ -> !anyChild(tm, c -> !collectJumpsNamed(c, target, outRev, cap)),
+    }
+
+def nthTaggedArg(args: List TaggedTerm, idx: Int): Option TaggedTerm = match args {
+    Nil -> None,
+    Cons(h, t) -> if (idx == 0) Some(h) else nthTaggedArg(t, idx - 1),
+}
+
+def extractSsaStep(tm: TaggedTerm, paramName: String, w: RefWidth, wantInc: Bool): Option Int64 = match tm.tnode {
+    TmBin(OpAdd, l, r) if (wantInc) ->
+        match (l.tnode, extractIntLit(r, w)) {
+            (TmVar(v), Some(k)) if (v == paramName && k >= 1) -> Some(k),
+            _ -> match (extractIntLit(l, w), r.tnode) {
+                (Some(k), TmVar(v)) if (v == paramName && k >= 1) -> Some(k),
+                _ -> None,
+            },
+        },
+    TmBin(OpSub, l, r) if (!wantInc) ->
+        match (l.tnode, extractIntLit(r, w)) {
+            (TmVar(v), Some(k)) if (v == paramName && k >= 1) -> Some(k),
+            _ -> None,
+        },
+    _ -> None,
+}
+
+def ssaCondProvesStepSafe(
+    st: FactFnState,
+    env: FactEnv,
+    cond: TaggedTerm,
+    paramName: String,
+    paramId: Int,
+    w: RefWidth,
+    wantInc: Bool,
+    step: Int64
+): Bool = {
+    let wMin = refMinBound(w);
+    let wMax = refMaxBound(w);
+    let env0 = addVarId(env, paramName, paramId);
+    let (e1, _) = narrowByCondPair(st, env0, bceStrMapEmpty(), BceDirtyNone, cond, true, cell perGuardStepCap());
+    if (wantInc) {
+        (match bceIntMapGet(e1.feFacts, paramId) {
+            Some(f) if (refWidthEqual(f.rfWidth, w)) ->
+                match f.rfMax { Some(mx) -> mx <= wMax - step, None -> false },
+            _ -> false,
+        })
+        || (refWidthEqual(w, RefW64) && (
+            if (step == 1) {
+                any(e1.feLt, p -> { let (a, _) = p; a == paramId })
+                || any(e1.feLtOff, t -> { let (a, _, _) = t; a == paramId })
+            } else {
+                any(e1.feLtOff, t -> { let (a, _, k) = t; a == paramId && k >= step - 1 })
+                || any(e1.feLt, p -> {
+                    let (a, b) = p;
+                    a == paramId && match getMax64(e1, b) { Some(mx) -> mx <= i64Max() - (step - 1), None -> false }
+                })
+            }
+        ))
+    } else {
+        match bceIntMapGet(e1.feFacts, paramId) {
+            Some(f) if (refWidthEqual(f.rfWidth, w)) ->
+                match f.rfMin { Some(mn) -> mn >= wMin + step, None -> false },
+            _ -> false,
+        }
+    }
+}
+
+def extractJoinCondGuard(tm: TaggedTerm, jName: String, boundNames: List String): Option TaggedTerm = match tm.tnode {
+    TmIf(cond, thenTm, elseTm)
+        if (!termHasJumpNamed(cond, jName)
+            && !termHasJumpNamed(elseTm, jName)
+            && termHasJumpNamed(thenTm, jName)
+            && !any(boundNames, bn -> termMentionsFreeVar(cond, bn))) ->
+        Some(cond),
+    TmLet(vd, val, body) if (!termHasJumpNamed(val, jName)) ->
+        extractJoinCondGuard(body, jName, Cons(vd.vname, boundNames)),
+    _ -> None,
+}
+
+def analyzeSsaJoinParams(st: FactFnState, js: JoinSpec, entryBody: TaggedTerm, savedEnv: FactEnv, savedCells: BceStrMap FactCell): Void = {
+    let nParams = listLen(js.jsParams);
+    let entryJumpsRev: Cell (List (List TaggedTerm)) = cell Nil;
+    let backJumpsRev: Cell (List (List TaggedTerm)) = cell Nil;
+    let okEntry = collectJumpsNamed(entryBody, js.jsName, entryJumpsRev, cell 256);
+    let okBack = if (okEntry) collectJumpsNamed(js.jsBody, js.jsName, backJumpsRev, cell 256) else false;
+    let entryJumps = listRev(@entryJumpsRev);
+    let backJumps = listRev(@backJumpsRev);
+    let condGuardOpt = extractJoinCondGuard(js.jsBody, js.jsName, Nil);
+    let entryIsDirectSingle = match entryBody.tnode {
+        TmJump(lbl, _) -> lbl == js.jsName,
+        _ -> false,
+    };
+    let envRef = cell (@st.ffEnv);
+    let idx = cell 0;
+    forEach(js.jsParams, (vd: VarDecl) -> {
+        let k = @idx;
+        idx <- k + 1;
+        let bound = cell false;
+        if (okEntry && okBack && (match entryJumps { Cons(_, _) -> true, Nil -> false }) && (match backJumps { Cons(_, _) -> true, Nil -> false })) {
+            let allEntryArity = all(entryJumps, es -> listLen(es) == nParams);
+            let allBackArity = all(backJumps, bs -> listLen(bs) == nParams);
+            if (allEntryArity && allBackArity) {
+                // 1. Loop-invariant parameter aliasing (preserves `arrayLen` etc. across `joinrec`)
+                let isInvar = all(backJumps, bs -> match nthTaggedArg(bs, k) {
+                    Some(a) -> match a.tnode { TmVar(v) -> v == vd.vname, _ -> false },
+                    None -> false,
+                });
+                if (isInvar && entryIsDirectSingle) {
+                    match entryJumps {
+                        Cons(eArgs, Nil) -> match nthTaggedArg(eArgs, k) {
+                            Some(ea) -> match ea.tnode {
+                                TmVar(outerNm) -> match bceStrMapGet(savedEnv.feVarIds, outerNm) {
+                                    Some(outerId) -> {
+                                        envRef <- addVarId(@envRef, vd.vname, outerId);
+                                        bound <- true
+                                    },
+                                    None -> (),
+                                },
+                                _ -> (),
+                            },
+                            None -> (),
+                        },
+                        _ -> (),
+                    }
+                };
+                // 2. Monotonic SSA integer induction variable
+                if (!@bound) {
+                    forEach(refWidthOfType(schemeBody(vd.vscm)), w -> {
+                        let incStepCell = cell 0;
+                        let allInc = all(backJumps, bs -> match nthTaggedArg(bs, k) {
+                            Some(a) -> match extractSsaStep(a, vd.vname, w, true) {
+                                Some(s) -> { incStepCell <- maxI64(@incStepCell, s); true },
+                                None -> false,
+                            },
+                            None -> false,
+                        });
+                        if (allInc && @incStepCell >= 1 && entryIsDirectSingle) {
+                            let step = @incStepCell;
+                            let initFactOpt: Cell (Option RefFact) = cell None;
+                            let allNonNeg = cell true;
+                            forEach(entryJumps, es -> if (@allNonNeg) {
+                                match nthTaggedArg(es, k) {
+                                    Some(ea) -> {
+                                        let ef = evalFactRec(st, savedEnv, savedCells, BceDirtyNone, ea, w, 0);
+                                        match ef.rfMin {
+                                            Some(mn) if (mn >= 0) -> {
+                                                initFactOpt <- match @initFactOpt {
+                                                    None -> Some(ef),
+                                                    Some(prev) -> Some(refJoinFact(prev, ef)),
+                                                }
+                                            },
+                                            _ -> allNonNeg <- false,
+                                        }
+                                    },
+                                    None -> allNonNeg <- false,
+                                }
+                            });
+                            match (@allNonNeg, @initFactOpt, condGuardOpt) {
+                                (true, Some(inf), Some(cond)) -> match inf.rfMin {
+                                    Some(m) if (m >= 0) -> {
+                                        let pid = allocFactId(st);
+                                        if (ssaCondProvesStepSafe(st, @envRef, cond, vd.vname, pid, w, true, step)) {
+                                            let f = refNormalizeFact(RefFact {
+                                                rfWidth: w, rfMin: Some(m), rfMax: None,
+                                                rfNeZero: false, rfNeNeg1: false, rfNeMin: false,
+                                            });
+                                            envRef <- setIdFact(addVarId(@envRef, vd.vname, pid), pid, f);
+                                            bound <- true
+                                        }
+                                    },
+                                    _ -> (),
+                                },
+                                _ -> (),
+                            }
+                        } else if (refWidthEqual(w, RefW64) && entryIsDirectSingle) {
+                            let decStepCell = cell 0;
+                            let allDec = all(backJumps, bs -> match nthTaggedArg(bs, k) {
+                                Some(a) -> match extractSsaStep(a, vd.vname, RefW64, false) {
+                                    Some(s) -> { decStepCell <- maxI64(@decStepCell, s); true },
+                                    None -> false,
+                                },
+                                None -> false,
+                            });
+                            match (allDec && @decStepCell >= 1, entryJumps, condGuardOpt) {
+                                (true, Cons(eArgs, Nil), Some(cond)) -> match nthTaggedArg(eArgs, k) {
+                                    Some(ea) -> {
+                                        let pid = allocFactId(st);
+                                        if (ssaCondProvesStepSafe(st, @envRef, cond, vd.vname, pid, RefW64, false, @decStepCell)) {
+                                            let (_, vi) = getValInfo(st, savedEnv, savedCells, BceDirtyNone, ea);
+                                            let e0 = cell addVarId(@envRef, vd.vname, pid);
+                                            forEach(vi.viMax, mx -> e0 <- setIdFact(@e0, pid, RefFact {
+                                                rfWidth: RefW64, rfMin: None, rfMax: Some(mx),
+                                                rfNeZero: false, rfNeNeg1: false, rfNeMin: false,
+                                            }));
+                                            forEach(vi.viLt, lid -> e0 <- addLt(@e0, pid, lid));
+                                            forEach(vi.viLe, lid -> e0 <- addLe(@e0, pid, lid));
+                                            forEach(vi.viLtOff, t -> { let (lid, off) = t; e0 <- addLtOff(@e0, pid, lid, off) });
+                                            envRef <- @e0;
+                                            bound <- true
+                                        }
+                                    },
+                                    None -> (),
+                                },
+                                _ -> (),
+                            }
+                        }
+                    })
+                }
+            }
+        };
+        if (!@bound) {
+            envRef <- addVarId(@envRef, vd.vname, allocFactId(st))
+        }
+    });
+    st.ffEnv <- @envRef
+}
+
 pub def factEnterJoin(
     st: FactFnState,
-    entryBody: TaggedTerm,
-    jsBody: TaggedTerm,
-    isRec: Bool
+    js: JoinSpec,
+    entryBody: TaggedTerm
 ): Void = {
+    let savedEnv = @st.ffEnv;
+    let savedCells = @st.ffCells;
+    if (termMayMutateContainer(st, entryBody, cell 256)
+        || (js.jsIsRec && termMayMutateContainer(st, js.jsBody, cell 256))) {
+        factOnContainerMutation(st)
+    };
+    let hasParams = match js.jsParams { Nil -> false, _ -> true };
     if (@st.ffWhileBudget <= 0) {
-        st.ffCells <- bceStrMapEmpty()
-    } else if (isRec && (match entryBody.tnode { TmJump(_, Nil) -> true, _ -> false })) {
-        match jsBody.tnode {
-            TmIf(cond, thenTm, elseTm)
-                if (match elseTm.tnode { TmLit(LitUnit) -> true, TmJump(_, Nil) -> true, _ -> false }) -> {
+        st.ffCells <- bceStrMapEmpty();
+        forEach(js.jsParams, (vd: VarDecl) -> st.ffEnv <- addVarId(@st.ffEnv, vd.vname, allocFactId(st)))
+    } else if (js.jsIsRec && !hasParams) {
+        let entryIsBareJump = match entryBody.tnode { TmJump(jn, Nil) -> jn == js.jsName, _ -> false };
+        if (!entryIsBareJump) {
+            let entryWrites: Map String Bool = mapNew();
+            let okEntry = scanWhileTermAcc(st, entryBody, None, entryWrites, st.ffWhileBudget);
+            if (!okEntry) st.ffCells <- bceStrMapEmpty()
+            else {
+                let nextCells = cell @st.ffCells;
+                forEach(mapKeys(entryWrites), cw -> nextCells <- clearCell(@nextCells, cw));
+                st.ffCells <- @nextCells
+            }
+        };
+        match js.jsBody.tnode {
+            TmIf(cond, thenTm, elseTm) if (!termHasJumpNamed(cond, js.jsName) && !termHasJumpNamed(elseTm, js.jsName)) -> {
                 let _ = factEnterWhile(st, cond, thenTm);
                 ()
             },
             _ -> {
                 let writes: Map String Bool = mapNew();
-                let okBody = scanWhileTermAcc(st, jsBody, None, writes, st.ffWhileBudget);
+                let okBody = scanWhileTermAcc(st, js.jsBody, None, writes, st.ffWhileBudget);
                 if (!okBody) {
                     st.ffCells <- bceStrMapEmpty()
                 } else {
@@ -338,13 +663,18 @@ pub def factEnterJoin(
     } else {
         let writes: Map String Bool = mapNew();
         let okEntry = scanWhileTermAcc(st, entryBody, None, writes, st.ffWhileBudget);
-        let okBody = if (okEntry && isRec) scanWhileTermAcc(st, jsBody, None, writes, st.ffWhileBudget) else okEntry;
+        let okBody = if (okEntry && js.jsIsRec) scanWhileTermAcc(st, js.jsBody, None, writes, st.ffWhileBudget) else okEntry;
         if (!okBody) {
             st.ffCells <- bceStrMapEmpty()
         } else {
             let nextCells = cell @st.ffCells;
             forEach(mapKeys(writes), cw -> nextCells <- clearCell(@nextCells, cw));
             st.ffCells <- @nextCells
+        };
+        if (js.jsIsRec && hasParams) {
+            analyzeSsaJoinParams(st, js, entryBody, savedEnv, savedCells)
+        } else {
+            forEach(js.jsParams, (vd: VarDecl) -> st.ffEnv <- addVarId(@st.ffEnv, vd.vname, allocFactId(st)))
         }
     }
 }
@@ -359,3 +689,414 @@ pub def exitWhileWithWrites(
     st.ffCells <- factClearWrittenFromCells(savedCells, writes);
     st.ffWhileCondDirty <- BceDirtyNone
 }
+
+// ============================================================================
+// Provably-Finite Monotonic Counting-Loop Detection (for Cold-Trap Safepoints)
+// ============================================================================
+
+def isTermColdTrapOnly(tm: TaggedTerm, fns: Map String FunDef, externs: Map String ExternDef): Bool = match tm.tnode {
+    TmApplyDir(vd, _) ->
+        !isShadowedBuiltin(vd.vname, fns, externs)
+        && (vd.vname == "panic" || vd.vname == "$gs$contract_fail"),
+    TmBlock(es) -> any(es, e -> isTermColdTrapOnly(e, fns, externs)),
+    TmLet(_, v, b) -> isTermColdTrapOnly(v, fns, externs) || isTermColdTrapOnly(b, fns, externs),
+    TmIf(_, t, e) -> isTermColdTrapOnly(t, fns, externs) && isTermColdTrapOnly(e, fns, externs),
+    _ -> false,
+}
+
+// Returns `(allLoopBackPathsStepped, exitedOrDiverged, maxStep)`
+def checkMustStepCell(
+    tm: TaggedTerm,
+    cellName: String,
+    snapNames: List String,
+    w: RefWidth,
+    wantInc: Bool,
+    loopJoinOpt: Option String,
+    alreadyStepped: Bool,
+    fns: Map String FunDef,
+    externs: Map String ExternDef,
+    budget: Cell Int
+): (Bool, Bool, Int64) =
+    if (!consumeBudget(budget)) (false, false, 0)
+    else if (isTermColdTrapOnly(tm, fns, externs)) (true, true, 0)
+    else match tm.tnode {
+        TmJump(lbl, Nil) -> match loopJoinOpt {
+            Some(lj) if (lbl == lj) -> (alreadyStepped, true, 0),
+            _ -> (true, true, 0),
+        },
+        TmJump(_, _) -> (false, true, 0),
+        TmWhile(_, _) -> (false, false, 0),
+        TmJoin(js, _) if (js.jsIsRec) -> (false, false, 0),
+        TmJoin(_, _) -> (false, false, 0),
+        TmMakeCls(vd, cls, body) ->
+            if (listContainsStr(cls.clsFvs, cellName)) (false, false, 0)
+            else checkMustStepCell(body, cellName, removeNameFromList(snapNames, vd.vname), w, wantInc, loopJoinOpt, alreadyStepped, fns, externs, budget),
+        TmApplyDir(vd, Cons(a0, Cons(a1, Nil))) if (isCellSet(vd.vname, fns, externs)) ->
+            match a0.tnode {
+                TmVar(target) if (target == cellName) ->
+                    if (alreadyStepped || termWritesTargetCell(a1, cellName, fns, externs, budget)) (false, false, 0)
+                    else match extractConstStepExpr(a1, cellName, snapNames, w, wantInc, fns, externs) {
+                        Some(step) -> (true, false, step),
+                        None -> (false, false, 0),
+                    },
+                _ ->
+                    if (termWritesTargetCell(tm, cellName, fns, externs, budget)) (false, false, 0)
+                    else (alreadyStepped, false, 0),
+            },
+        TmLet(vd, rhs, body) -> {
+            let hasLoopJumpR = match loopJoinOpt { Some(lj) -> termHasJumpNamed(rhs, lj), None -> false };
+            let (okR, divR, sR) = checkMustStepCell(rhs, cellName, snapNames, w, wantInc, loopJoinOpt, alreadyStepped, fns, externs, budget);
+            if (divR) (okR, true, sR)
+            else if (!(okR && sR >= 1) && (termWritesTargetCell(rhs, cellName, fns, externs, budget) || (!alreadyStepped && hasLoopJumpR))) (false, false, 0)
+            else {
+                let steppedAfterR = alreadyStepped || (okR && sR >= 1);
+                let baseSnaps = removeNameFromList(snapNames, vd.vname);
+                let isSnap = !steppedAfterR && match rhs.tnode {
+                    TmApplyDir(gvd, Cons(ga0, Nil)) if (isCellGet(gvd.vname, fns, externs)) ->
+                        match ga0.tnode { TmVar(c) -> c == cellName, _ -> false },
+                    _ -> false,
+                };
+                let bodySnaps = if (isSnap) Cons(vd.vname, baseSnaps) else baseSnaps;
+                let (okB, divB, sB) = checkMustStepCell(body, cellName, bodySnaps, w, wantInc, loopJoinOpt, steppedAfterR, fns, externs, budget);
+                (okB, divB, maxI64(sR, sB))
+            }
+        },
+        TmBlock(es) -> {
+            let curStepped = cell alreadyStepped;
+            let curDiv = cell false;
+            let curOk = cell true;
+            let curMax = cell 0;
+            forEach(es, e -> if (!@curDiv && @curOk) {
+                let (okE, divE, sE) = checkMustStepCell(e, cellName, snapNames, w, wantInc, loopJoinOpt, @curStepped, fns, externs, budget);
+                curMax <- maxI64(@curMax, sE);
+                if (divE) {
+                    curDiv <- true;
+                    curOk <- okE
+                } else if (okE && sE >= 1) {
+                    curStepped <- true
+                } else if (termWritesTargetCell(e, cellName, fns, externs, budget)
+                    || (!@curStepped && match loopJoinOpt { Some(lj) -> termHasJumpNamed(e, lj), None -> false })) {
+                    curOk <- false
+                }
+            });
+            if (@curDiv) (@curOk, true, @curMax)
+            else (@curOk && @curStepped, false, @curMax)
+        },
+        TmIf(c, t, e) ->
+            if (termWritesTargetCell(c, cellName, fns, externs, budget)
+                || (!alreadyStepped && match loopJoinOpt { Some(lj) -> termHasJumpNamed(c, lj), None -> false })) (false, false, 0)
+            else {
+                let (okT, divT, sT) = checkMustStepCell(t, cellName, snapNames, w, wantInc, loopJoinOpt, alreadyStepped, fns, externs, budget);
+                let (okE, divE, sE) = checkMustStepCell(e, cellName, snapNames, w, wantInc, loopJoinOpt, alreadyStepped, fns, externs, budget);
+                (okT && okE, divT && divE, maxI64(sT, sE))
+            },
+        TmMatch(s, arms) ->
+            if (termWritesTargetCell(s, cellName, fns, externs, budget)
+                || (!alreadyStepped && match loopJoinOpt { Some(lj) -> termHasJumpNamed(s, lj), None -> false })) (false, false, 0)
+            else {
+                let allOk = cell true;
+                let allDiv = cell true;
+                let maxS = cell 0;
+                forEach(arms, (arm: CoreArm) -> if (@allOk) {
+                    let guardBad = match arm.caGuard {
+                        Some(g) ->
+                            termWritesTargetCell(g, cellName, fns, externs, budget)
+                            || (!alreadyStepped && match loopJoinOpt { Some(lj) -> termHasJumpNamed(g, lj), None -> false }),
+                        None -> false,
+                    };
+                    if (guardBad) {
+                        allOk <- false;
+                        allDiv <- false
+                    } else {
+                        let armSnaps = cell snapNames;
+                        forEach(patBoundNames(arm.caPat, Nil), pnm -> armSnaps <- removeNameFromList(@armSnaps, pnm));
+                        let (okA, divA, sA) = checkMustStepCell(arm.caBody, cellName, @armSnaps, w, wantInc, loopJoinOpt, alreadyStepped, fns, externs, budget);
+                        if (!okA) allOk <- false;
+                        if (!divA) allDiv <- false;
+                        maxS <- maxI64(@maxS, sA)
+                    }
+                });
+                (@allOk, @allDiv, @maxS)
+            },
+        _ ->
+            if (termWritesTargetCell(tm, cellName, fns, externs, budget)) (false, false, 0)
+            else (alreadyStepped, false, 0),
+    }
+
+def isLoopInvariantBoundExpr(
+    tm: TaggedTerm,
+    writtenCells: Map String Bool,
+    safeCells: Map String RefWidth,
+    fns: Map String FunDef,
+    externs: Map String ExternDef
+): Bool = match tm.tnode {
+    TmVar(_) -> true,
+    TmLit(_) -> true,
+    TmApplyDir(vd, Cons(a0, Nil)) if (isLenBuiltin(vd.vname, fns, externs)) ->
+        match a0.tnode { TmVar(_) -> true, _ -> false },
+    TmApplyDir(vd, Cons(a0, Nil)) if (isCellGet(vd.vname, fns, externs)) ->
+        match a0.tnode {
+            TmVar(c) -> mapContains(safeCells, c) && !mapContains(writtenCells, c),
+            _ -> false,
+        },
+    TmBin(op, l, r) if (match op { OpAdd -> true, OpSub -> true, _ -> false }) ->
+        isLoopInvariantBoundExpr(l, writtenCells, safeCells, fns, externs)
+        && isLoopInvariantBoundExpr(r, writtenCells, safeCells, fns, externs),
+    _ -> false,
+}
+
+def condHasInvariantBoundOnCell(
+    cond: TaggedTerm,
+    cellName: String,
+    snapNames: List String,
+    w: RefWidth,
+    wantInc: Bool,
+    step: Int64,
+    writtenCells: Map String Bool,
+    safeCells: Map String RefWidth,
+    fns: Map String FunDef,
+    externs: Map String ExternDef
+): Bool = match cond.tnode {
+    TmBlock(Cons(only, Nil)) ->
+        condHasInvariantBoundOnCell(only, cellName, snapNames, w, wantInc, step, writtenCells, safeCells, fns, externs),
+    TmLet(vd, val, body) -> {
+        let baseSnaps = removeNameFromList(snapNames, vd.vname);
+        let isSnap = match val.tnode {
+            TmApplyDir(gvd, Cons(ga0, Nil)) if (isCellGet(gvd.vname, fns, externs)) ->
+                match ga0.tnode { TmVar(c) -> c == cellName, _ -> false },
+            _ -> false,
+        };
+        let nextSnaps = if (isSnap) Cons(vd.vname, baseSnaps) else baseSnaps;
+        condHasInvariantBoundOnCell(body, cellName, nextSnaps, w, wantInc, step, writtenCells, safeCells, fns, externs)
+    },
+    TmBin(OpAnd, l, r) ->
+        condHasInvariantBoundOnCell(l, cellName, snapNames, w, wantInc, step, writtenCells, safeCells, fns, externs)
+        || condHasInvariantBoundOnCell(r, cellName, snapNames, w, wantInc, step, writtenCells, safeCells, fns, externs),
+    TmBin(op, l, r) -> {
+        let isCell = (t: TaggedTerm) -> matchesCellSnapOrGet(t, cellName, snapNames, fns, externs);
+        let isInv = (t: TaggedTerm) -> isLoopInvariantBoundExpr(t, writtenCells, safeCells, fns, externs);
+        if (wantInc) {
+            match op {
+                OpLt -> isCell(l) && isInv(r) && (step == 1),
+                OpGt -> isCell(r) && isInv(l) && (step == 1),
+                OpLe -> isCell(l) && isInv(r) && (match extractIntLit(r, w) { Some(k) -> k <= refMaxBound(w) - step, None -> false }),
+                OpGe -> isCell(r) && isInv(l) && (match extractIntLit(l, w) { Some(k) -> k <= refMaxBound(w) - step, None -> false }),
+                _ -> false,
+            }
+            || (step > 1 && match op {
+                OpLt -> isCell(l) && match r.tnode {
+                    TmBin(OpSub, baseR, offR) -> {
+                        // Require baseR >= 0 so `baseR - offR` cannot underflow/wrap near refMinBound(w).
+                        let baseNonNeg = match baseR.tnode {
+                            TmApplyDir(vd, Cons(a0, Nil)) if (isLenBuiltin(vd.vname, fns, externs)) ->
+                                match a0.tnode { TmVar(_) -> true, _ -> false },
+                            _ -> match extractIntLit(baseR, w) { Some(v) -> v >= 0, None -> false },
+                        };
+                        baseNonNeg && match extractIntLit(offR, w) {
+                            Some(k) -> k >= step - 1 && k <= refMaxBound(w),
+                            None -> false,
+                        }
+                    },
+                    _ -> match extractIntLit(r, w) { Some(k) -> k <= refMaxBound(w) - (step - 1), None -> false },
+                },
+                _ -> false,
+            })
+        } else {
+            match op {
+                OpGt -> isCell(l) && isInv(r) && (step == 1),
+                OpLt -> isCell(r) && isInv(l) && (step == 1),
+                OpGe -> isCell(l) && isInv(r) && (match extractIntLit(r, w) { Some(k) -> k >= refMinBound(w) + step, None -> false }),
+                OpLe -> isCell(r) && isInv(l) && (match extractIntLit(l, w) { Some(k) -> k >= refMinBound(w) + step, None -> false }),
+                _ -> false,
+            }
+        }
+    },
+    _ -> false,
+}
+
+def scanLoopSafeCellRW(
+    safeCells: Map String RefWidth,
+    fns: Map String FunDef,
+    externs: Map String ExternDef,
+    tm: TaggedTerm,
+    readsOpt: Option (Map String Bool),
+    writes: Map String Bool,
+    budget: Cell Int
+): Bool =
+    if (!consumeBudget(budget)) false
+    else match tm.tnode {
+        TmApplyDir(vd, Cons(arg0, Nil)) if (isCellGet(vd.vname, fns, externs)) ->
+            match arg0.tnode {
+                TmVar(c) -> {
+                    forEach(readsOpt, reads -> if (mapContains(safeCells, c)) mapInsert(reads, c, true));
+                    true
+                },
+                _ -> scanLoopSafeCellRW(safeCells, fns, externs, arg0, readsOpt, writes, budget),
+            },
+        TmApplyDir(vd, Cons(arg0, Cons(arg1, Nil))) if (isCellSet(vd.vname, fns, externs)) -> {
+            let ok0 = match arg0.tnode {
+                TmVar(c) -> {
+                    if (mapContains(safeCells, c)) mapInsert(writes, c, true);
+                    true
+                },
+                _ -> scanLoopSafeCellRW(safeCells, fns, externs, arg0, readsOpt, writes, budget),
+            };
+            ok0 && scanLoopSafeCellRW(safeCells, fns, externs, arg1, readsOpt, writes, budget)
+        },
+        _ -> !anyChild(tm, c -> !scanLoopSafeCellRW(safeCells, fns, externs, c, readsOpt, writes, budget)),
+    }
+
+def isProvablyFiniteCellLoopCore(
+    safeCells: Map String RefWidth,
+    fns: Map String FunDef,
+    externs: Map String ExternDef,
+    cond: TaggedTerm,
+    body: TaggedTerm,
+    loopJoinOpt: Option String
+): Bool = {
+    let budget = cell 512;
+    let condReads: Map String Bool = mapNew();
+    let condWrites: Map String Bool = mapNew();
+    let bodyWrites: Map String Bool = mapNew();
+    let okCond = scanLoopSafeCellRW(safeCells, fns, externs, cond, Some(condReads), condWrites, budget);
+    let okBody = if (okCond) scanLoopSafeCellRW(safeCells, fns, externs, body, None, bodyWrites, budget) else false;
+    if (!okCond || !okBody) false
+    else {
+        let allWrites: Map String Bool = mapNew();
+        forEach(mapKeys(condWrites), k -> mapInsert(allWrites, k, true));
+        forEach(mapKeys(bodyWrites), k -> mapInsert(allWrites, k, true));
+        let found = cell false;
+        forEach(mapKeys(bodyWrites), c -> if (!@found && !mapContains(condWrites, c) && mapContains(condReads, c)) {
+            forEach(mapGet(safeCells, c), w -> {
+                let (okInc, _, stepInc) = checkMustStepCell(body, c, Nil, w, true, loopJoinOpt, false, fns, externs, cell 256);
+                if (okInc && stepInc >= 1 && condHasInvariantBoundOnCell(cond, c, Nil, w, true, stepInc, allWrites, safeCells, fns, externs)) {
+                    found <- true
+                } else {
+                    let (okDec, _, stepDec) = checkMustStepCell(body, c, Nil, w, false, loopJoinOpt, false, fns, externs, cell 256);
+                    if (okDec && stepDec >= 1 && condHasInvariantBoundOnCell(cond, c, Nil, w, false, stepDec, allWrites, safeCells, fns, externs)) {
+                        found <- true
+                    }
+                }
+            })
+        });
+        @found
+    }
+}
+
+pub def isProvablyFiniteWhileLoopCells(
+    safeCells: Map String RefWidth,
+    fns: Map String FunDef,
+    externs: Map String ExternDef,
+    cond: TaggedTerm,
+    body: TaggedTerm
+): Bool =
+    isProvablyFiniteCellLoopCore(safeCells, fns, externs, cond, body, None)
+
+pub def isProvablyFiniteWhileLoop(st: FactFnState, cond: TaggedTerm, body: TaggedTerm): Bool =
+    isProvablyFiniteCellLoopCore(st.ffSafeCells, st.ffFns, st.ffExterns, cond, body, None)
+
+def condHasInvariantBoundOnSsaParam(
+    cond: TaggedTerm,
+    paramName: String,
+    w: RefWidth,
+    wantInc: Bool,
+    step: Int64,
+    jsParamNames: List String,
+    fns: Map String FunDef,
+    externs: Map String ExternDef
+): Bool = {
+    let isInvSsa = (t: TaggedTerm) -> match t.tnode {
+        TmVar(v) -> !listContainsStr(jsParamNames, v),
+        TmLit(_) -> true,
+        TmApplyDir(vd, Cons(a0, Nil)) if (isLenBuiltin(vd.vname, fns, externs)) ->
+            match a0.tnode { TmVar(v) -> !listContainsStr(jsParamNames, v), _ -> false },
+        _ -> false,
+    };
+    match cond.tnode {
+        TmBlock(Cons(only, Nil)) -> condHasInvariantBoundOnSsaParam(only, paramName, w, wantInc, step, jsParamNames, fns, externs),
+        TmBin(OpAnd, l, r) ->
+            condHasInvariantBoundOnSsaParam(l, paramName, w, wantInc, step, jsParamNames, fns, externs)
+            || condHasInvariantBoundOnSsaParam(r, paramName, w, wantInc, step, jsParamNames, fns, externs),
+        TmBin(op, l, r) -> {
+            let isP = (t: TaggedTerm) -> match t.tnode { TmVar(v) -> v == paramName, _ -> false };
+            if (wantInc) {
+                match op {
+                    OpLt -> isP(l) && isInvSsa(r) && step == 1,
+                    OpGt -> isP(r) && isInvSsa(l) && step == 1,
+                    OpLe -> isP(l) && isInvSsa(r) && (match extractIntLit(r, w) { Some(k) -> k <= refMaxBound(w) - step, None -> false }),
+                    _ -> false,
+                }
+            } else {
+                match op {
+                    OpGt -> isP(l) && isInvSsa(r) && step == 1,
+                    OpLt -> isP(r) && isInvSsa(l) && step == 1,
+                    OpGe -> isP(l) && isInvSsa(r) && (match extractIntLit(r, w) { Some(k) -> k >= refMinBound(w) + step, None -> false }),
+                    _ -> false,
+                }
+            }
+        },
+        _ -> false,
+    }
+}
+
+pub def isProvablyFiniteJoinLoopCells(
+    safeCells: Map String RefWidth,
+    fns: Map String FunDef,
+    externs: Map String ExternDef,
+    js: JoinSpec
+): Bool =
+    if (!js.jsIsRec) false
+    else match js.jsBody.tnode {
+        TmIf(cond, thenTm, elseTm) if (!termHasJumpNamed(cond, js.jsName) && !termHasJumpNamed(elseTm, js.jsName)) ->
+            match js.jsParams {
+                Nil -> isProvablyFiniteCellLoopCore(safeCells, fns, externs, cond, thenTm, Some(js.jsName)),
+                _ -> {
+                    let backJumpsRev: Cell (List (List TaggedTerm)) = cell Nil;
+                    let okBack = collectJumpsNamed(thenTm, js.jsName, backJumpsRev, cell 256);
+                    let backJumps = listRev(@backJumpsRev);
+                    let nParams = listLen(js.jsParams);
+                    if (!okBack || (match backJumps { Nil -> true, _ -> false }) || !all(backJumps, bs -> listLen(bs) == nParams)) false
+                    else {
+                        let pNames = listMap(js.jsParams, (vd: VarDecl) -> vd.vname);
+                        let found = cell false;
+                        let idx = cell 0;
+                        forEach(js.jsParams, (vd: VarDecl) -> {
+                            let k = @idx;
+                            idx <- k + 1;
+                            if (!@found) {
+                                forEach(refWidthOfType(schemeBody(vd.vscm)), w -> {
+                                    let sInc = cell 0;
+                                    let allInc = all(backJumps, bs -> match nthTaggedArg(bs, k) {
+                                        Some(a) -> match extractSsaStep(a, vd.vname, w, true) {
+                                            Some(s) -> { sInc <- maxI64(@sInc, s); true },
+                                            None -> false,
+                                        },
+                                        None -> false,
+                                    });
+                                    if (allInc && @sInc >= 1 && condHasInvariantBoundOnSsaParam(cond, vd.vname, w, true, @sInc, pNames, fns, externs)) {
+                                        found <- true
+                                    } else {
+                                        let sDec = cell 0;
+                                        let allDec = all(backJumps, bs -> match nthTaggedArg(bs, k) {
+                                            Some(a) -> match extractSsaStep(a, vd.vname, w, false) {
+                                                Some(s) -> { sDec <- maxI64(@sDec, s); true },
+                                                None -> false,
+                                            },
+                                            None -> false,
+                                        });
+                                        if (allDec && @sDec >= 1 && condHasInvariantBoundOnSsaParam(cond, vd.vname, w, false, @sDec, pNames, fns, externs)) {
+                                            found <- true
+                                        }
+                                    }
+                                })
+                            }
+                        });
+                        @found
+                    }
+                },
+            },
+        _ -> false,
+    }
+
+pub def isProvablyFiniteJoinLoop(st: FactFnState, js: JoinSpec): Bool =
+    isProvablyFiniteJoinLoopCells(st.ffSafeCells, st.ffFns, st.ffExterns, js)

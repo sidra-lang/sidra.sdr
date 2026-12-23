@@ -23,9 +23,10 @@ use sys.env.getEnv
 use sys.io.eprintLn
 use builtins.{isTotalPureIntrinsic}
 use ast.{
-    Type, TyVoid, TyCon,
-    ScmMono, schemeBody, listContainsStr, addUniqueStr,
+    Type, TyVoid, TyCon, TyComp,
+    Scheme, ScmMono, schemeBody, listContainsStr, addUniqueStr,
     assocLookup, patBoundNames,
+    Pattern, PatVar, PatWild, PatCtor,
     Lit, LitInt, LitInt32, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
     OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
@@ -34,7 +35,7 @@ use ast.{
     VarDecl,
     Span, anyChild, eachChild, mapChildren
 }
-use infer.{AdtInfo, mangleType}
+use infer.{AdtInfo, VariantInfo, mangleType}
 use core.{
     TaggedTerm, CoreArm, JoinSpec,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock,
@@ -49,8 +50,9 @@ use core.purity.{
     Purity,
     purityIsTotal, purityIsPure,
     typeBlocksPureOpt, typeHasMutableOrUnsafe,
-    isPureStdlibFormatter, isHeapAllocBuiltinName,
-    computeAllFnPurity, classifyExprPurityWith
+    isPureStdlibFormatter, isHeapAllocBuiltinName, isCellGetName,
+    computeAllFnPurity, classifyExprPurityWith,
+    collectNonEscapingLocalCells, computeFnMayWriteNonLocalCell, termMayWriteNonLocalCell
 }
 
 def isKnownVoidType(ty: Type): Bool = match ty {
@@ -70,12 +72,37 @@ data PureOptCtx {
     poStrCmpPure: Bool,
     poFnPurity: Map String Purity,
     poFnAllocates: Map String Bool,
+    poFnMayWriteNonLocalCell: Map String Bool,
+    poHasStdVec: Bool,
+    poHasStdBytes: Bool,
     poNextId: Cell Int,
     poLicmCount: Cell Int,
     poCseCount: Cell Int,
     poScans: Cell Int,
     poRewrites: Cell Int,
     poKeyHits: Cell Int,
+}
+
+def hasOpaqueStdVecAdt(adtReg: Map String AdtInfo): Bool = match mapGet(adtReg, "std.vec.Vec") {
+    Some(ai) if (ai.isOpaque && !ai.isCStruct) -> match ai.variants {
+        Cons(vi, Nil) if (vi.vname == "std.vec.Vec") -> match vi.fieldTypes {
+            Cons(TyComp(TyCon("Cell"), TyComp(TyCon("MutArray"), _)), Cons(TyComp(TyCon("Cell"), TyCon("Int")), Nil)) -> true,
+            _ -> false,
+        },
+        _ -> false,
+    },
+    _ -> false,
+}
+
+def hasOpaqueStdBytesAdt(adtReg: Map String AdtInfo): Bool = match mapGet(adtReg, "std.bytes.Bytes") {
+    Some(ai) if (ai.isOpaque && !ai.isCStruct) -> match ai.variants {
+        Cons(vi, Nil) if (vi.vname == "std.bytes.Bytes") -> match vi.fieldTypes {
+            Cons(TyComp(TyCon("Cell"), TyCon("Ptr")), Cons(TyComp(TyCon("Cell"), TyCon("Int")), Cons(TyComp(TyCon("Cell"), TyCon("Int")), Nil))) -> true,
+            _ -> false,
+        },
+        _ -> false,
+    },
+    _ -> false,
 }
 
 def classifyExprPurity(ctx: PureOptCtx, tm: TaggedTerm, allowMutRef: Bool): Purity =
@@ -261,16 +288,155 @@ def exprAllocates(ctx: PureOptCtx, tm: TaggedTerm): Bool = match tm.tnode {
     _ -> anyChild(tm, c -> exprAllocates(ctx, c)),
 }
 
+data ContainerCellOrigin {
+    ccoIsVec: Bool,
+    ccoVar: String,
+    ccoFieldIdx: Int,
+    ccoScm: Scheme,
+}
+
+def licmFilterContainerCells(
+    cells: List (String, ContainerCellOrigin),
+    shadowedVar: String
+): List (String, ContainerCellOrigin) =
+    listFilter(cells, entry -> {
+        let (cellNm, orig) = entry;
+        cellNm != shadowedVar && orig.ccoVar != shadowedVar
+    })
+
+def licmFilterContainerCellsList(
+    cells: List (String, ContainerCellOrigin),
+    shadowedVars: List String
+): List (String, ContainerCellOrigin) =
+    foldl(shadowedVars, cells, (acc, v) -> licmFilterContainerCells(acc, v))
+
+def licmResolveVarName(tm: TaggedTerm, loopAliases: List (String, TaggedTerm)): Option String = match tm.tnode {
+    TmVar(v) -> match assocLookup(loopAliases, v) {
+        Some(rep) -> match rep.tnode { TmVar(rv) -> Some(rv), _ -> None },
+        None -> Some(v),
+    },
+    _ -> None,
+}
+
+def licmMatchContainerFieldRead(
+    ctx: PureOptCtx,
+    tm: TaggedTerm,
+    loopBound: List String,
+    loopAliases: List (String, TaggedTerm),
+    containerCells: List (String, ContainerCellOrigin)
+): Option (ContainerCellOrigin, VarDecl) = match tm.tnode {
+    TmApplyDir(gvd, Cons(ga0, Nil)) if (isCellGetName(gvd.vname, ctx.poFns, ctx.poExterns)) ->
+        match ga0.tnode {
+            TmVar(cellVar) -> match assocLookup(containerCells, cellVar) {
+                Some(orig) if (!listContainsStr(loopBound, orig.ccoVar)) -> Some((orig, gvd)),
+                _ -> None,
+            },
+            _ -> None,
+        },
+    TmMatch(scrut, Cons(arm, Nil)) if (match arm.caGuard { None -> true, Some(_) -> false }) ->
+        match arm.caBody.tnode {
+            TmApplyDir(gvd, Cons(ga0, Nil)) if (isCellGetName(gvd.vname, ctx.poFns, ctx.poExterns)) ->
+                match (ga0.tnode, licmResolveVarName(scrut, loopAliases)) {
+                    (TmVar(cellVar), Some(cVar)) if (!listContainsStr(loopBound, cVar)) ->
+                        match (schemeBody(scrut.tscm), arm.caPat) {
+                            (TyComp(TyCon("std.vec.Vec"), _), PatCtor("std.vec.Vec", Cons(p0, Cons(p1, Nil)))) if (ctx.poHasStdVec) ->
+                                if (match p0 { PatVar(vn, _) -> vn == cellVar, _ -> false })
+                                    Some((ContainerCellOrigin { ccoIsVec: true, ccoVar: cVar, ccoFieldIdx: 0, ccoScm: scrut.tscm }, gvd))
+                                else if (match p1 { PatVar(vn, _) -> vn == cellVar, _ -> false })
+                                    Some((ContainerCellOrigin { ccoIsVec: true, ccoVar: cVar, ccoFieldIdx: 1, ccoScm: scrut.tscm }, gvd))
+                                else None,
+                            (TyCon("std.bytes.Bytes"), PatCtor("std.bytes.Bytes", Cons(p0, Cons(p1, Cons(p2, Nil))))) if (ctx.poHasStdBytes) ->
+                                if (match p0 { PatVar(vn, _) -> vn == cellVar, _ -> false })
+                                    Some((ContainerCellOrigin { ccoIsVec: false, ccoVar: cVar, ccoFieldIdx: 0, ccoScm: scrut.tscm }, gvd))
+                                else if (match p1 { PatVar(vn, _) -> vn == cellVar, _ -> false })
+                                    Some((ContainerCellOrigin { ccoIsVec: false, ccoVar: cVar, ccoFieldIdx: 1, ccoScm: scrut.tscm }, gvd))
+                                else if (match p2 { PatVar(vn, _) -> vn == cellVar, _ -> false })
+                                    Some((ContainerCellOrigin { ccoIsVec: false, ccoVar: cVar, ccoFieldIdx: 2, ccoScm: scrut.tscm }, gvd))
+                                else None,
+                            _ -> None,
+                        },
+                    _ -> None,
+                },
+            _ -> None,
+        },
+    _ -> None,
+}
+
+def licmBuildContainerFieldRhs(
+    ctx: PureOptCtx,
+    sp: Span,
+    resScm: Scheme,
+    orig: ContainerCellOrigin,
+    getVd: VarDecl
+): TaggedTerm = {
+    let tmpCell = allocFreshCoreBinder(ctx.poNextId, "licm", "c");
+    let cellTy = TyComp(TyCon("Cell"), schemeBody(resScm));
+    let pat =
+        if (orig.ccoIsVec) {
+            let p0 = if (orig.ccoFieldIdx == 0) PatVar(tmpCell, sp) else PatWild;
+            let p1 = if (orig.ccoFieldIdx == 1) PatVar(tmpCell, sp) else PatWild;
+            PatCtor("std.vec.Vec", [p0, p1])
+        } else {
+            let p0 = if (orig.ccoFieldIdx == 0) PatVar(tmpCell, sp) else PatWild;
+            let p1 = if (orig.ccoFieldIdx == 1) PatVar(tmpCell, sp) else PatWild;
+            let p2 = if (orig.ccoFieldIdx == 2) PatVar(tmpCell, sp) else PatWild;
+            PatCtor("std.bytes.Bytes", [p0, p1, p2])
+        };
+    let getCall = TaggedTerm {
+        tspan: sp,
+        tscm: resScm,
+        tnode: TmApplyDir(getVd, [TaggedTerm { tspan: sp, tscm: ScmMono(cellTy), tnode: TmVar(tmpCell) }]),
+    };
+    let scrut = TaggedTerm { tspan: sp, tscm: orig.ccoScm, tnode: TmVar(orig.ccoVar) };
+    TaggedTerm {
+        tspan: sp,
+        tscm: resScm,
+        tnode: TmMatch(scrut, [CoreArm { caPat: pat, caGuard: None, caBody: getCall }]),
+    }
+}
+
 def licmHoistInLoop(
     ctx: PureOptCtx,
     tm: TaggedTerm,
     loopBound: List String,
     loopAliases: List (String, TaggedTerm),
     inCondBranch: Bool,
+    canHoistContainers: Bool,
+    containerCells: List (String, ContainerCellOrigin),
     hoistedRev: Cell (List (VarDecl, TaggedTerm)),
     hoistedMap: Map String String,
     hoistedCount: Cell Int
 ): TaggedTerm = {
+    let containerHoistOpt =
+        if (!canHoistContainers) None
+        else match licmMatchContainerFieldRead(ctx, tm, loopBound, loopAliases, containerCells) {
+            Some((orig, getVd)) -> {
+                let cKey = (if (orig.ccoIsVec) "$licm_vec$" else "$licm_bytes$") + orig.ccoVar + "$" + intToStr(orig.ccoFieldIdx);
+                match mapGet(hoistedMap, cKey) {
+                    Some(existingVar) -> {
+                        ctx.poLicmCount <- @ctx.poLicmCount + 1;
+                        Some(TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmVar(existingVar) })
+                    },
+                    None ->
+                        if (@hoistedCount >= 16) None
+                        else {
+                            let hint = if (orig.ccoFieldIdx == 1) "len" else if (orig.ccoFieldIdx == 0) "buf" else "cap";
+                            let freshNm = allocFreshCoreBinder(ctx.poNextId, "licm", hint);
+                            let vd = VarDecl { vname: freshNm, vscm: ScmMono(schemeBody(tm.tscm)) };
+                            let rhs = licmBuildContainerFieldRhs(ctx, tm.tspan, tm.tscm, orig, getVd);
+                            mapInsert(hoistedMap, cKey, freshNm);
+                            hoistedRev <- Cons((vd, rhs), @hoistedRev);
+                            hoistedCount <- @hoistedCount + 1;
+                            ctx.poLicmCount <- @ctx.poLicmCount + 1;
+                            Some(TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmVar(freshNm) })
+                        },
+                }
+            },
+            None -> None,
+        };
+    match containerHoistOpt {
+        Some(hoistedVarTm) -> hoistedVarTm,
+        None -> {
     // Try hoisting the whole subexpression first (maximal invariant PureTotal subexpression)
     let canTryWhole =
         isWorthyCandidateNode(tm)
@@ -312,88 +478,155 @@ def licmHoistInLoop(
                 },
         },
         None -> {
-            let hoistIn = (ch: TaggedTerm) -> licmHoistInLoop(ctx, ch, loopBound, loopAliases, inCondBranch, hoistedRev, hoistedMap, hoistedCount);
-            let hoistBr = (ch: TaggedTerm) -> licmHoistInLoop(ctx, ch, loopBound, loopAliases, true, hoistedRev, hoistedMap, hoistedCount);
-            let nnode = match tm.tnode {
-                TmLet(vd, val, body) -> {
-                    let val2 = hoistIn(val);
-                    let lb2 = Cons(vd.vname, loopBound);
-                    let al1 = licmFilterAliasesForShadow(loopAliases, vd.vname);
-                    let al2 = match val2.tnode {
-                        TmLit(_) -> Cons((vd.vname, val2), al1),
-                        TmVar(src) if (!listContainsStr(lb2, src)) -> Cons((vd.vname, val2), al1),
-                        _ -> al1,
-                    };
-                    let body2 = licmHoistInLoop(ctx, body, lb2, al2, inCondBranch, hoistedRev, hoistedMap, hoistedCount);
-                    TmLet(vd, val2, body2)
-                },
-                TmMakeCls(vd, cls, body) -> {
-                    let lb2 = Cons(vd.vname, loopBound);
-                    let al2 = licmFilterAliasesForShadow(loopAliases, vd.vname);
-                    TmMakeCls(vd, cls, licmHoistInLoop(ctx, body, lb2, al2, true, hoistedRev, hoistedMap, hoistedCount))
-                },
-                TmIf(c, t, e) -> TmIf(hoistIn(c), hoistBr(t), hoistBr(e)),
-                TmBin(OpAnd, l, r) -> TmBin(OpAnd, hoistIn(l), hoistBr(r)),
-                TmBin(OpOr, l, r) -> TmBin(OpOr, hoistIn(l), hoistBr(r)),
-                TmMatch(s, arms) -> {
+            let hoistIn = (ch: TaggedTerm) -> licmHoistInLoop(ctx, ch, loopBound, loopAliases, inCondBranch, canHoistContainers, containerCells, hoistedRev, hoistedMap, hoistedCount);
+            let hoistBr = (ch: TaggedTerm) -> licmHoistInLoop(ctx, ch, loopBound, loopAliases, true, canHoistContainers, containerCells, hoistedRev, hoistedMap, hoistedCount);
+            match tm.tnode {
+                TmMatch(s, Cons(arm, Nil)) if (canHoistContainers && match arm.caGuard { None -> true, Some(_) -> false }) -> {
                     let s2 = hoistIn(s);
-                    let arms2 = listMap(arms, (a: CoreArm) -> {
-                        let pvs = patBoundNames(a.caPat, Nil);
-                        let lb2 = listAppend(pvs, loopBound);
-                        let al2 = licmFilterAliasesForShadows(loopAliases, pvs);
-                        let hoistArm = (ch: TaggedTerm) -> licmHoistInLoop(ctx, ch, lb2, al2, true, hoistedRev, hoistedMap, hoistedCount);
-                        let g2 = match a.caGuard { Some(g) -> Some(hoistArm(g)), None -> None };
-                        CoreArm { caPat: a.caPat, caGuard: g2, caBody: hoistArm(a.caBody) }
-                    });
-                    TmMatch(s2, arms2)
-                },
-                TmWhile(c, b) -> TmWhile(hoistBr(c), hoistBr(b)),
-                TmJoin(js, entry) -> {
-                    let pvs = listMap(js.jsParams, (vd: VarDecl) -> vd.vname);
+                    let pvs = patBoundNames(arm.caPat, Nil);
                     let lb2 = listAppend(pvs, loopBound);
                     let al2 = licmFilterAliasesForShadows(loopAliases, pvs);
-                    TmJoin(JoinSpec {
-                        jsName: js.jsName,
-                        jsParams: js.jsParams,
-                        jsBody: licmHoistInLoop(ctx, js.jsBody, lb2, al2, true, hoistedRev, hoistedMap, hoistedCount),
-                        jsIsRec: js.jsIsRec,
-                        jsContract: js.jsContract,
-                    }, hoistBr(entry))
+                    let baseCc = licmFilterContainerCellsList(containerCells, pvs);
+                    let cc2 = match licmResolveVarName(s2, loopAliases) {
+                        Some(cVar) if (!listContainsStr(loopBound, cVar)) ->
+                            match (schemeBody(s2.tscm), arm.caPat) {
+                                (TyComp(TyCon("std.vec.Vec"), _), PatCtor("std.vec.Vec", Cons(p0, Cons(p1, Nil)))) if (ctx.poHasStdVec) -> {
+                                    let c1 = match p0 {
+                                        PatVar(vn, _) -> Cons((vn, ContainerCellOrigin { ccoIsVec: true, ccoVar: cVar, ccoFieldIdx: 0, ccoScm: s2.tscm }), baseCc),
+                                        _ -> baseCc,
+                                    };
+                                    match p1 {
+                                        PatVar(vn, _) -> Cons((vn, ContainerCellOrigin { ccoIsVec: true, ccoVar: cVar, ccoFieldIdx: 1, ccoScm: s2.tscm }), c1),
+                                        _ -> c1,
+                                    }
+                                },
+                                (TyCon("std.bytes.Bytes"), PatCtor("std.bytes.Bytes", Cons(p0, Cons(p1, Cons(p2, Nil))))) if (ctx.poHasStdBytes) -> {
+                                    let c1 = match p0 {
+                                        PatVar(vn, _) -> Cons((vn, ContainerCellOrigin { ccoIsVec: false, ccoVar: cVar, ccoFieldIdx: 0, ccoScm: s2.tscm }), baseCc),
+                                        _ -> baseCc,
+                                    };
+                                    let c2 = match p1 {
+                                        PatVar(vn, _) -> Cons((vn, ContainerCellOrigin { ccoIsVec: false, ccoVar: cVar, ccoFieldIdx: 1, ccoScm: s2.tscm }), c1),
+                                        _ -> c1,
+                                    };
+                                    match p2 {
+                                        PatVar(vn, _) -> Cons((vn, ContainerCellOrigin { ccoIsVec: false, ccoVar: cVar, ccoFieldIdx: 2, ccoScm: s2.tscm }), c2),
+                                        _ -> c2,
+                                    }
+                                },
+                                _ -> baseCc,
+                            },
+                        _ -> baseCc,
+                    };
+                    let body2 = licmHoistInLoop(ctx, arm.caBody, lb2, al2, inCondBranch, canHoistContainers, cc2, hoistedRev, hoistedMap, hoistedCount);
+                    let isContainerDestruct = match (schemeBody(s2.tscm), arm.caPat) {
+                        (TyComp(TyCon("std.vec.Vec"), _), PatCtor("std.vec.Vec", Cons(_, Cons(_, Nil)))) if (ctx.poHasStdVec) -> true,
+                        (TyCon("std.bytes.Bytes"), PatCtor("std.bytes.Bytes", Cons(_, Cons(_, Cons(_, Nil))))) if (ctx.poHasStdBytes) -> true,
+                        _ -> false,
+                    };
+                    if (isContainerDestruct && (match s2.tnode { TmVar(_) -> true, _ -> false }) && !any(pvs, pv -> termMentionsFreeVar(body2, pv))) {
+                        body2
+                    } else {
+                        TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMatch(s2, [CoreArm { caPat: arm.caPat, caGuard: None, caBody: body2 }]) }
+                    }
                 },
-                _ -> (mapChildren(tm, hoistIn)).tnode,
-            };
-            TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: nnode }
+                _ -> {
+                    let nnode = match tm.tnode {
+                        TmLet(vd, val, body) -> {
+                            let val2 = hoistIn(val);
+                            let lb2 = Cons(vd.vname, loopBound);
+                            let al1 = licmFilterAliasesForShadow(loopAliases, vd.vname);
+                            let al2 = match val2.tnode {
+                                TmLit(_) -> Cons((vd.vname, val2), al1),
+                                TmVar(src) if (!listContainsStr(lb2, src)) -> Cons((vd.vname, val2), al1),
+                                _ -> al1,
+                            };
+                            let cc2 = licmFilterContainerCells(containerCells, vd.vname);
+                            let body2 = licmHoistInLoop(ctx, body, lb2, al2, inCondBranch, canHoistContainers, cc2, hoistedRev, hoistedMap, hoistedCount);
+                            TmLet(vd, val2, body2)
+                        },
+                        TmMakeCls(vd, cls, body) -> {
+                            let lb2 = Cons(vd.vname, loopBound);
+                            let al2 = licmFilterAliasesForShadow(loopAliases, vd.vname);
+                            let cc2 = licmFilterContainerCells(containerCells, vd.vname);
+                            TmMakeCls(vd, cls, licmHoistInLoop(ctx, body, lb2, al2, true, canHoistContainers, cc2, hoistedRev, hoistedMap, hoistedCount))
+                        },
+                        TmIf(c, t, e) -> TmIf(hoistIn(c), hoistBr(t), hoistBr(e)),
+                        TmBin(OpAnd, l, r) -> TmBin(OpAnd, hoistIn(l), hoistBr(r)),
+                        TmBin(OpOr, l, r) -> TmBin(OpOr, hoistIn(l), hoistBr(r)),
+                        TmMatch(s, arms) -> {
+                            let s2 = hoistIn(s);
+                            let arms2 = listMap(arms, (a: CoreArm) -> {
+                                let pvs = patBoundNames(a.caPat, Nil);
+                                let lb2 = listAppend(pvs, loopBound);
+                                let al2 = licmFilterAliasesForShadows(loopAliases, pvs);
+                                let cc2 = licmFilterContainerCellsList(containerCells, pvs);
+                                let hoistArm = (ch: TaggedTerm) -> licmHoistInLoop(ctx, ch, lb2, al2, true, canHoistContainers, cc2, hoistedRev, hoistedMap, hoistedCount);
+                                let g2 = match a.caGuard { Some(g) -> Some(hoistArm(g)), None -> None };
+                                CoreArm { caPat: a.caPat, caGuard: g2, caBody: hoistArm(a.caBody) }
+                            });
+                            TmMatch(s2, arms2)
+                        },
+                        TmWhile(c, b) -> TmWhile(hoistBr(c), hoistBr(b)),
+                        TmJoin(js, entry) -> {
+                            let pvs = listMap(js.jsParams, (vd: VarDecl) -> vd.vname);
+                            let lb2 = listAppend(pvs, loopBound);
+                            let al2 = licmFilterAliasesForShadows(loopAliases, pvs);
+                            let cc2 = licmFilterContainerCellsList(containerCells, pvs);
+                            TmJoin(JoinSpec {
+                                jsName: js.jsName,
+                                jsParams: js.jsParams,
+                                jsBody: licmHoistInLoop(ctx, js.jsBody, lb2, al2, true, canHoistContainers, cc2, hoistedRev, hoistedMap, hoistedCount),
+                                jsIsRec: js.jsIsRec,
+                                jsContract: js.jsContract,
+                            }, hoistBr(entry))
+                        },
+                        _ -> (mapChildren(tm, hoistIn)).tnode,
+                    };
+                    TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: nnode }
+                },
+            }
+        },
+    }
         },
     }
 }
 
-def licmRewriteTerm(ctx: PureOptCtx, tm: TaggedTerm): TaggedTerm = {
-    let mapped = mapChildren(tm, c -> licmRewriteTerm(ctx, c));
+def licmRewriteTerm(ctx: PureOptCtx, fnLocalSafeCells: Map String Bool, tm: TaggedTerm): TaggedTerm = {
+    let mapped = mapChildren(tm, c -> licmRewriteTerm(ctx, fnLocalSafeCells, c));
     match mapped.tnode {
         TmWhile(cond, body) -> {
+            let canHoistC =
+                !termMayWriteNonLocalCell(cond, fnLocalSafeCells, ctx.poFnMayWriteNonLocalCell, ctx.poFns, ctx.poExterns)
+                && !termMayWriteNonLocalCell(body, fnLocalSafeCells, ctx.poFnMayWriteNonLocalCell, ctx.poFns, ctx.poExterns);
             let hoistedRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
             let hoistedMap: Map String String = mapNew();
             let hoistedCount = cell 0;
-            let cond2 = licmHoistInLoop(ctx, cond, Nil, Nil, false, hoistedRev, hoistedMap, hoistedCount);
-            let body2 = licmHoistInLoop(ctx, body, Nil, Nil, false, hoistedRev, hoistedMap, hoistedCount);
+            let cond2 = licmHoistInLoop(ctx, cond, Nil, Nil, false, canHoistC, Nil, hoistedRev, hoistedMap, hoistedCount);
+            let body2 = licmHoistInLoop(ctx, body, Nil, Nil, false, canHoistC, Nil, hoistedRev, hoistedMap, hoistedCount);
             let while2 = TaggedTerm { tspan: mapped.tspan, tscm: mapped.tscm, tnode: TmWhile(cond2, body2) };
             foldl(@hoistedRev, while2, (acc, entry) -> {
                 let (vd, rhs) = entry;
                 TaggedTerm { tspan: mapped.tspan, tscm: mapped.tscm, tnode: TmLet(vd, rhs, acc) }
             })
         },
-        TmJoin(js, entry) if (js.jsIsRec && match entry.tnode { TmJump(jn, Nil) -> jn == js.jsName, _ -> false }) -> {
+        TmJoin(js, entry) if (js.jsIsRec) -> {
+            let canHoistC =
+                !termMayWriteNonLocalCell(js.jsBody, fnLocalSafeCells, ctx.poFnMayWriteNonLocalCell, ctx.poFns, ctx.poExterns)
+                && !termMayWriteNonLocalCell(entry, fnLocalSafeCells, ctx.poFnMayWriteNonLocalCell, ctx.poFns, ctx.poExterns);
+            let isDirectEntry = match entry.tnode { TmJump(jn, _) -> jn == js.jsName, _ -> false };
             let hoistedRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
             let hoistedMap: Map String String = mapNew();
             let hoistedCount = cell 0;
             let pvs = listMap(js.jsParams, (vd: VarDecl) -> vd.vname);
             let body2 = match js.jsBody.tnode {
                 TmIf(cond, thenB, elseB) -> {
-                    let cond2 = licmHoistInLoop(ctx, cond, pvs, Nil, false, hoistedRev, hoistedMap, hoistedCount);
-                    let then2 = licmHoistInLoop(ctx, thenB, pvs, Nil, false, hoistedRev, hoistedMap, hoistedCount);
-                    TaggedTerm { tspan: js.jsBody.tspan, tscm: js.jsBody.tscm, tnode: TmIf(cond2, then2, elseB) }
+                    let cond2 = licmHoistInLoop(ctx, cond, pvs, Nil, !isDirectEntry, canHoistC, Nil, hoistedRev, hoistedMap, hoistedCount);
+                    let then2 = licmHoistInLoop(ctx, thenB, pvs, Nil, !isDirectEntry, canHoistC, Nil, hoistedRev, hoistedMap, hoistedCount);
+                    let else2 = licmHoistInLoop(ctx, elseB, pvs, Nil, true, canHoistC, Nil, hoistedRev, hoistedMap, hoistedCount);
+                    TaggedTerm { tspan: js.jsBody.tspan, tscm: js.jsBody.tscm, tnode: TmIf(cond2, then2, else2) }
                 },
-                _ -> licmHoistInLoop(ctx, js.jsBody, pvs, Nil, false, hoistedRev, hoistedMap, hoistedCount),
+                _ -> licmHoistInLoop(ctx, js.jsBody, pvs, Nil, !isDirectEntry, canHoistC, Nil, hoistedRev, hoistedMap, hoistedCount),
             };
             let join2 = TaggedTerm {
                 tspan: mapped.tspan,
@@ -613,6 +846,13 @@ def csePreCountTerm(env: CseScan, tm: TaggedTerm): Void = {
             csePreCountTerm(env, body);
             cseTrailRollback(env, mark)
         },
+        TmJoin(js, entry) -> {
+            csePreCountTerm(env, entry);
+            let mark = cseTrailMark(env);
+            forEach(js.jsParams, (p: VarDecl) -> cseEvictAlias(env, p.vname));
+            csePreCountTerm(env, js.jsBody);
+            cseTrailRollback(env, mark)
+        },
         TmMatch(s, arms) -> {
             csePreCountTerm(env, s);
             forEach(arms, (a: CoreArm) -> {
@@ -830,8 +1070,28 @@ def cseRewriteTerm(env: CseEnv, tm: TaggedTerm, allowFloat: Bool): (TaggedTerm, 
             },
             TmWhile(c, b) ->
                 (TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmWhile(cseRewriteScoped(env, c), cseRewriteScoped(env, b)) }, Nil),
-            TmJoin(_, _) -> (tm, Nil),
-            TmJump(_, _) -> (tm, Nil),
+            TmJoin(js, entry) -> {
+                let entry2 = cseRewriteScoped(env, entry);
+                let mark = cseTrailMark(env.ceScan);
+                cseEvictVars(env, listMap(js.jsParams, (p: VarDecl) -> p.vname));
+                let body2 = cseRewriteScoped(env, js.jsBody);
+                cseTrailRollback(env.ceScan, mark);
+                (TaggedTerm {
+                    tspan: tm.tspan,
+                    tscm: tm.tscm,
+                    tnode: TmJoin(JoinSpec {
+                        jsName: js.jsName,
+                        jsParams: js.jsParams,
+                        jsBody: body2,
+                        jsIsRec: js.jsIsRec,
+                        jsContract: js.jsContract,
+                    }, entry2),
+                }, Nil)
+            },
+            TmJump(lbl, args) -> {
+                let (args2, argFloats) = cseRewriteArgList(env, args, allowFloat);
+                (TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmJump(lbl, args2) }, argFloats)
+            },
             TmMatch(s, arms) -> {
                 let (s2, sFloats) = cseRewriteTerm(env, s, allowFloat);
                 let mark = cseTrailMark(env.ceScan);
@@ -926,6 +1186,7 @@ pub def optimizePureLicmAndCse(
 ): List GlobalValDef = {
     let tyCache: Map String Bool = mapNew();
     let fnSummary = computeAllFnPurity(fns, fnNames, externs, adtReg, tyCache, strCmpPure);
+    let fnMayWriteCell = computeFnMayWriteNonLocalCell(fns, fnNames, externs);
     let ctx = PureOptCtx {
         poFns: fns,
         poExterns: externs,
@@ -934,6 +1195,9 @@ pub def optimizePureLicmAndCse(
         poStrCmpPure: strCmpPure,
         poFnPurity: fnSummary.fpsPurity,
         poFnAllocates: fnSummary.fpsAllocates,
+        poFnMayWriteNonLocalCell: fnMayWriteCell,
+        poHasStdVec: hasOpaqueStdVecAdt(adtReg),
+        poHasStdBytes: hasOpaqueStdBytesAdt(adtReg),
         poNextId: nextBinderId,
         poLicmCount: cell 0,
         poCseCount: cell 0,
@@ -941,14 +1205,22 @@ pub def optimizePureLicmAndCse(
         poRewrites: cell 0,
         poKeyHits: cell 0,
     };
-    let optOne = (tm: TaggedTerm) ->
-        cseOptimizeTerm(ctx, if (termHasWhile(tm)) licmRewriteTerm(ctx, tm) else tm);
+    let optOne = (tm: TaggedTerm, safeCells: Map String Bool) ->
+        cseOptimizeTerm(ctx, if (termHasWhile(tm)) licmRewriteTerm(ctx, safeCells, tm) else tm);
     forEach(fnNames, fnm ->
-        forEach(mapGet(fns, fnm), (fd: FunDef) -> mapInsert(fns, fnm, withFunBody(fd, optOne(fd.fnBody))))
+        forEach(mapGet(fns, fnm), (fd: FunDef) -> {
+            let safeCells =
+                if (termHasWhile(fd.fnBody)) collectNonEscapingLocalCells(fd.fnBody, fd.fnParams, fd.fnFvs, fns, externs)
+                else mapNew();
+            mapInsert(fns, fnm, withFunBody(fd, optOne(fd.fnBody, safeCells)))
+        })
     );
-    let outGlobs = listMap(globals, (gv: GlobalValDef) ->
-        GlobalValDef { gvName: gv.gvName, gvSpan: gv.gvSpan, gvTy: gv.gvTy, gvInit: optOne(gv.gvInit) }
-    );
+    let outGlobs = listMap(globals, (gv: GlobalValDef) -> {
+        let safeCells =
+            if (termHasWhile(gv.gvInit)) collectNonEscapingLocalCells(gv.gvInit, Nil, Nil, fns, externs)
+            else mapNew();
+        GlobalValDef { gvName: gv.gvName, gvSpan: gv.gvSpan, gvTy: gv.gvTy, gvInit: optOne(gv.gvInit, safeCells) }
+    });
     match getEnv("SIDRA_LICM_STATS") {
         Some("1") -> eprintLn(
             "[sidra-licm] licm_hoisted=" + intToStr(@ctx.poLicmCount)
