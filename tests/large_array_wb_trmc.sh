@@ -110,11 +110,14 @@ pub def inlinedIntToStrFreshWrite(x: Int): MutArray String = {
 }
 
 // Round 2 regression 2: `floatedBytesPushOpt` emits `ensureExtra`/`bytesPushStr` via
-// `emitDirectVoidCall2`; `emitBlockLine` must automatically invalidate `dst`.
-pub def floatedBytesPushFreshWrite(buf: Bytes, x: Int, dyn: String): MutArray String = {
+// `emitDirectVoidCall2` (inside a dedicated sub-block so `TmLet`'s body is directly
+// `TmApplyDir`); `emitBlockLine` must automatically invalidate `dst`.
+pub def floatedBytesPushFreshWrite(buf: Bytes, dyn: String): MutArray String = {
     let dst: MutArray String = arrayNewZeroed(4);
-    let tmp = "pfx-" + intToStr(x);
-    bytesPushStr(buf, tmp);
+    {
+        let tmp = "pfx-" + dyn;
+        bytesPushStr(buf, tmp)
+    };
     arraySet(dst, 0, dyn);
     dst
 }
@@ -314,7 +317,7 @@ def main(): Void = {
     let trimArr = gcTrimAndFloatToStr(3.5);
     let inlIntArr = inlinedIntToStrFreshWrite(123456);
     let fbuf = bytesNew();
-    let floatPushArr = floatedBytesPushFreshWrite(fbuf, 789, "fp-" + intToStr(55));
+    let floatPushArr = floatedBytesPushFreshWrite(fbuf, "fp-" + intToStr(55));
     let gDyn = "gdyn-" + intToStr(42);
     let guardArr = guardFailFreshWrite(7, gDyn);
     let shadowLoopArr = shadowedLeafInLoop(src, 16);
@@ -365,7 +368,7 @@ def main(): Void = {
         && arrayGet(trimArr, 0) == "3.5"
         && arrayGet(inlIntArr, 0) == "123456"
         && arrayGet(floatPushArr, 0) == "fp-55"
-        && bytesLen(fbuf) == 7
+        && bytesLen(fbuf) == 9
         && arrayGet(guardArr, 0) == gDyn
         && arrayGet(shadowLoopArr, 15) == "seed"
         && nullRes == "null-dyn-9"
@@ -447,11 +450,23 @@ if ! printf '%s\n' "$INL_INT_IR" | grep -q "@gc_alloc_atomic_uninit("; then
     exit 1
 fi
 FLT_PUSH_IR="$(extract_fn_ir "$TMP_DIR/wb_suite.ll" "@__sdr_fn_floatedBytesPushFreshWrite")"
-if ! printf '%s\n' "$FLT_PUSH_IR" | grep -qE "bytesPushStr|bytesEnsureExtra"; then
-    echo "FAIL [r2_floated_push_shape]: expected bytesPushStr/bytesEnsureExtra call in floatedBytesPushFreshWrite" >&2
-    printf '%s\n' "$FLT_PUSH_IR" >&2
-    exit 1
-fi
+"$PYTHON" - "$FLT_PUSH_IR" << 'PYEOF'
+import re, sys
+body = sys.argv[1]
+assert body, "missing floatedBytesPushFreshWrite IR"
+assert "@gc_alloc_atomic_uninit(" not in body, f"unexpected temp concat alloc (floatedBytesPushOpt did not fire):\n{body}"
+m_ens = re.search(r"call fastcc void @[^\n]*ensureExtra[^\n]*", body)
+assert m_ens is not None, f"missing ensureExtra call in floatedBytesPushFreshWrite:\n{body}"
+pushes = list(re.finditer(r"call fastcc void @[^\n]*bytesPushStr[^\n]*", body))
+assert len(pushes) == 2, f"expected 2 segmented bytesPushStr calls in floatedBytesPushFreshWrite, got {len(pushes)}:\n{body}"
+m_st = re.search(r"store atomic ptr %arg1, ptr [^\n]*", body)
+assert m_st is not None, f"missing target store of %arg1 in floatedBytesPushFreshWrite:\n{body}"
+m_wb = re.search(r"call void @\.wbs\(", body)
+assert m_wb is not None, f"missing @.wbs in floatedBytesPushFreshWrite:\n{body}"
+assert m_ens.start() < pushes[0].start() < pushes[1].start() < m_st.start() < m_wb.start(), (
+    f"unexpected instruction order in floatedBytesPushFreshWrite:\n{body}"
+)
+PYEOF
 
 # 4. Verify parTabulate runner uses per-slot `@.wbs`, not coarse `@.wb`
 TAB_IR="$(extract_fn_ir "$TMP_DIR/wb_suite.ll" "@__sdr_tabulate_runner__String")"
