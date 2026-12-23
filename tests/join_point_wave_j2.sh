@@ -352,6 +352,29 @@ EOF
         fi
     done
     echo "PASS [j2_verify_dec_unmodeled_cond]"
+
+    # P2-3 regression (aligned with CoreSidra.VCG `sampleLoopHeaderDec`):
+    # `continue` inside loop condition must enforce header-sampled `decreases`.
+    cat > "$TMP_DIR/j2_verify_condcont.sdr" << 'EOF'
+pub verified def g(n: Int): Int
+    requires n >= 0
+= {
+    let i = cell 0;
+    while ({ if (@i < n) continue; false })
+        invariant @i >= 0
+        decreases n - @i
+    {
+        i <- @i + 1
+    };
+    @i
+}
+def main(): Void = ()
+EOF
+    if "$SIDRA_BIN" verify --no-project --no-cache "$TMP_DIR/j2_verify_condcont.sdr" >/dev/null 2>&1; then
+        echo "FAIL [j2_verify_dec_condcont]: sidra verify accepted non-decreasing cond-continue!" >&2
+        exit 1
+    fi
+    echo "PASS [j2_verify_dec_condcont]"
 else
     echo "SKIP [z3 not found]"
 fi
