@@ -31876,8 +31876,11 @@ for bad in [
         assert bad not in fn_body(fn), f"{fn} still calls unexpanded HOF {bad}"
 
 m_stk = re.search(r'\(fn-stack "escapingLoopClosures"([^)]*)\)', core_txt)
-assert m_stk and "hl_cur" in m_stk.group(1) and "hl_go" in m_stk.group(1), (
-    f"escapingLoopClosures cursor cells must stay stack-promoted: {m_stk.group(0) if m_stk else None}"
+assert m_stk and '"total"' in m_stk.group(1) and '"i"' in m_stk.group(1), (
+    f"escapingLoopClosures user cells must stay stack-promoted: {m_stk.group(0) if m_stk else None}"
+)
+assert "hl_cur" not in fn_body("escapingLoopClosures") and "hl_go" not in fn_body("escapingLoopClosures"), (
+    "escapingLoopClosures must not materialize legacy synthetic hl_cur/hl_go cells"
 )
 assert '(apply-dir "$gs$cell' not in core_txt, "raw $gs$cell* leaked into .sdrcore"
 
@@ -38618,6 +38621,10 @@ PASS=$((PASS + 1))
 
 # 166. Wave J0: Core IR TmJoin/TmJump infrastructure, join_lint, stack-slot safety & 4-backend parity
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PARSEC_PKG_SRC="$PARSEC_PKG_SRC" sh tests/join_point_wave_j0.sh
+PASS=$((PASS + 1))
+
+# 167. Wave J1: tailrec/loop_ir/fusion/effects join-point migration, contracted 10^6 tailrec & L2/L3 CPS checks
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PARSEC_PKG_SRC="$PARSEC_PKG_SRC" sh tests/join_point_wave_j1.sh
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"

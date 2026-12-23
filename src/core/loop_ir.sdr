@@ -1,7 +1,7 @@
 // Shared Loop / HOF / Fusion Scaffolding (`core.loop_ir`)
 //
 // Provides a unified lexical alias + known-closure environment (`ScopeAliasEnv`),
-// ANF-clean `TmWhile` list loop assembly (`assembleListWhile`), binder helpers,
+// ANF-clean `joinrec` list loop assembly (`assembleListWhile`), binder helpers,
 // shared synthesized-function skeletons, and shared reachability worklist /
 // scrutinee-var helpers for `core.hof`, `core.hof.prod_flatten`, and `core.fusion`.
 
@@ -20,12 +20,11 @@ use ast.{
 }
 use core.{allocFreshCoreBinder, coFreshNextId}
 use core.ir.{
-    ClosureSpec, CoreArm, FunDef, TaggedTerm,
-    TmBlock, TmLit, TmMakeData, TmMatch, TmTuple, TmVar, TmWhile
+    ClosureSpec, CoreArm, FunDef, JoinSpec, TaggedTerm,
+    TmBlock, TmJoin, TmJump, TmLit, TmMakeData, TmMatch, TmTuple, TmVar
 }
 use core.walk.{
-    mkCoreTerm, mkCoreVar, mkCoreBoolLit, mkCoreLet,
-    mkCoreCellNew, mkCoreCellGet, mkCoreCellSet,
+    mkCoreTerm, mkCoreVar, mkCoreBoolLit, mkCoreCellSet,
     resolveInlineAlias
 }
 
@@ -188,8 +187,16 @@ pub def drainReachWorklist(
 }
 
 // ============================================================================
-// ANF-Clean `TmWhile` List Loop Assembly
+// ANF-Clean SSA `joinrec` List Loop Assembly
 // ============================================================================
+
+pub data LoopStepCtrl {
+    LscJoin {
+        lscNext: TaggedTerm,
+        lscStop: TaggedTerm,
+    },
+    LscGoCell(String),
+}
 
 pub data ListWhileCfg {
     ListWhileCfg {
@@ -210,68 +217,57 @@ pub data ListWhileCfg {
 pub def stopLoopGo(sp: Span, goNm: String): TaggedTerm =
     mkCoreCellSet(sp, TyCon("Bool"), goNm, mkCoreBoolLit(sp, false), true)
 
-/// Build an ANF-clean `while` loop over a `List` cursor cell, preserving exact
-/// left-to-right evaluation order. When `lwHasEarlyStop` is true, a boolean `go`
-/// cell guards termination and `nilArmBuilder` receives `Some(goNm)`.
+/// Build an ANF-clean SSA-parameterized `joinrec` loop over a `List` cursor
+/// with zero synthetic `cur`/`go` cells and a single `TmMatch` per iteration.
 pub def assembleListWhile(
     idCnt: Cell Int,
     sp: Span,
     cfg: ListWhileCfg,
     xsArg: TaggedTerm,
-    nilArmBuilder: Option String -> TaggedTerm,
-    bodyBuilder: (TaggedTerm, Option String) -> TaggedTerm,
+    nilArmBuilder: LoopStepCtrl -> TaggedTerm,
+    bodyBuilder: (TaggedTerm, LoopStepCtrl) -> TaggedTerm,
     afterLoop: Option TaggedTerm
 ): TaggedTerm = {
-    let boolTy = TyCon("Bool");
+    let loopLbl = allocFreshCoreBinder(idCnt, cfg.lwPrefix, "jloop");
+    let brkLbl = allocFreshCoreBinder(idCnt, cfg.lwPrefix, "jbrk");
     let curNm = allocFreshCoreBinder(idCnt, cfg.lwPrefix, cfg.lwCurHint);
     let hNm = allocFreshCoreBinder(idCnt, cfg.lwPrefix, cfg.lwHdHint);
     let tNm = allocFreshCoreBinder(idCnt, cfg.lwPrefix, cfg.lwTlHint);
-    let setCur = mkCoreCellSet(sp, cfg.lwListTy, curNm, mkCoreVar(sp, cfg.lwListTy, tNm), true);
-    let goNmOpt: Option String =
-        if (cfg.lwHasEarlyStop) Some(allocFreshCoreBinder(idCnt, cfg.lwPrefix, cfg.lwGoHint))
-        else None;
-    let userBody = bodyBuilder(mkCoreVar(sp, cfg.lwElemTy, hNm), goNmOpt);
-    let consBody = mkCoreTerm(sp, TyVoid, TmBlock([setCur, userBody]));
-    let matchTm = mkCoreTerm(sp, TyVoid, TmMatch(
-        mkCoreCellGet(sp, cfg.lwListTy, curNm, true),
+    let unitTm = mkCoreTerm(sp, TyVoid, TmLit(LitUnit));
+    let retTm = afterLoop ?? unitTm;
+    let nextTm = mkCoreTerm(sp, cfg.lwResTy, TmJump(loopLbl, [mkCoreVar(sp, cfg.lwListTy, tNm)]));
+    let stopTm =
+        if (cfg.lwHasEarlyStop) mkCoreTerm(sp, cfg.lwResTy, TmJump(brkLbl, Nil))
+        else retTm;
+    let ctrl = LscJoin { lscNext: nextTm, lscStop: stopTm };
+    let matchTm = mkCoreTerm(sp, cfg.lwResTy, TmMatch(
+        mkCoreVar(sp, cfg.lwListTy, curNm),
         [
-            CoreArm { caPat: PatCtor(cfg.lwNilCtor, Nil), caGuard: None, caBody: nilArmBuilder(goNmOpt) },
-            CoreArm { caPat: PatCtor(cfg.lwConsCtor, [PatVar(hNm, sp), PatVar(tNm, sp)]), caGuard: None, caBody: consBody },
+            CoreArm { caPat: PatCtor(cfg.lwNilCtor, Nil), caGuard: None, caBody: nilArmBuilder(ctrl) },
+            CoreArm { caPat: PatCtor(cfg.lwConsCtor, [PatVar(hNm, sp), PatVar(tNm, sp)]), caGuard: None, caBody: bodyBuilder(mkCoreVar(sp, cfg.lwElemTy, hNm), ctrl) },
         ]
     ));
-    let loopCond = match goNmOpt {
-        Some(goNm) -> mkCoreCellGet(sp, boolTy, goNm, true),
-        None -> mkCoreTerm(sp, boolTy, TmMatch(
-            mkCoreCellGet(sp, cfg.lwListTy, curNm, true),
-            [
-                CoreArm { caPat: PatCtor(cfg.lwNilCtor, Nil), caGuard: None, caBody: mkCoreBoolLit(sp, false) },
-                CoreArm { caPat: PatCtor(cfg.lwConsCtor, [PatWild, PatWild]), caGuard: None, caBody: mkCoreBoolLit(sp, true) },
-            ]
-        )),
-    };
-    let whileTm = mkCoreTerm(sp, TyVoid, TmWhile(loopCond, matchTm));
-    let afterTm = match afterLoop {
-        None -> whileTm,
-        Some(retTm) -> mkCoreTerm(sp, cfg.lwResTy, TmBlock([whileTm, retTm])),
-    };
-    let bodyAfterCur = match goNmOpt {
-        Some(goNm) -> mkCoreLet(
-            sp, goNm, TyComp(TyCon("Cell"), boolTy),
-            mkCoreCellNew(sp, boolTy, mkCoreBoolLit(sp, true), true),
-            afterTm
-        ),
-        None -> afterTm,
-    };
-    mkCoreLet(
-        sp, curNm, TyComp(TyCon("Cell"), cfg.lwListTy),
-        mkCoreCellNew(sp, cfg.lwListTy, xsArg, true),
-        bodyAfterCur
-    )
+    let joinRecTm = mkCoreTerm(sp, cfg.lwResTy, TmJoin(JoinSpec {
+        jsName: loopLbl,
+        jsParams: [VarDecl { vname: curNm, vscm: ScmMono(cfg.lwListTy) }],
+        jsBody: matchTm,
+        jsIsRec: true,
+        jsContract: None,
+    }, mkCoreTerm(sp, cfg.lwResTy, TmJump(loopLbl, [xsArg]))));
+    if (cfg.lwHasEarlyStop) {
+        mkCoreTerm(sp, cfg.lwResTy, TmJoin(JoinSpec {
+            jsName: brkLbl,
+            jsParams: Nil,
+            jsBody: retTm,
+            jsIsRec: false,
+            jsContract: None,
+        }, joinRecTm))
+    } else joinRecTm
 }
 
-pub def defaultListNilArm(sp: Span, goOpt: Option String): TaggedTerm = match goOpt {
-    Some(goNm) -> stopLoopGo(sp, goNm),
-    None -> mkCoreTerm(sp, TyVoid, TmLit(LitUnit)),
+pub def defaultListNilArm(sp: Span, ctrl: LoopStepCtrl): TaggedTerm = match ctrl {
+    LscJoin { lscNext: _, lscStop } -> lscStop,
+    LscGoCell(goNm) -> stopLoopGo(sp, goNm),
 }
 
 // ============================================================================

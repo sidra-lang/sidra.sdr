@@ -35,12 +35,12 @@ use ast.{
 }
 use infer.{VariantInfo, AdtInfo}
 use core.ir.{
-    TaggedTerm, CoreArm,
+    TaggedTerm, CoreArm, JoinSpec,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock,
     TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmUn,
     TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch, TmMakeData, TmGetTag,
     FunDef, GlobalValDef, KCtx,
-    typeHeadName, extractTypeArgs
+    typeHeadName, extractTypeArgs, mapJoinContract
 }
 use core.effects.ev.{
     EffPassCtx,
@@ -72,12 +72,27 @@ use core.effects.cps.closures.{
 }
 use core.effects.cps.layer3.{lowerHandleL3Cps, lowerOneshotResumeCps}
 
+data EffCpsJoinTarget {
+    EffCpsJoinTarget {
+        ecjRefName: String,
+        ecjClsTy: Type,
+        ecjRawParamTys: List Type,
+        ecjIsRec: Bool,
+    },
+}
+
 data EffEnv {
     EffEnv {
         eeMode: EffLowerMode,
         eeEvEnv: List (String, String),
         eeDepth: Option TaggedTerm,
+        eeJoinCps: List (String, EffCpsJoinTarget),
     },
+}
+
+def lookupEffCpsJoin(xs: List (String, EffCpsJoinTarget), name: String): Option EffCpsJoinTarget = match xs {
+    Nil -> None,
+    Cons((k, tgt), rest) -> if (k == name) Some(tgt) else lookupEffCpsJoin(rest, name),
 }
 
 def modeIsCps(m: EffLowerMode): Bool = match m { ModeCpsCapable -> true, ModeDirectOnly -> false }
@@ -88,7 +103,7 @@ def termIsAbortCls(ep: EffPassCtx, tm: TaggedTerm): Bool = match tm.tnode {
 }
 
 def transformDirect(ep: EffPassCtx, env: EffEnv, tm: TaggedTerm, expOpt: Option Type): (TaggedTerm, Bool) =
-    match transformTerm(ep, EffEnv { eeMode: ModeDirectOnly, eeEvEnv: env.eeEvEnv, eeDepth: env.eeDepth }, tm, expOpt, Nil) {
+    match transformTerm(ep, EffEnv { eeMode: ModeDirectOnly, eeEvEnv: env.eeEvEnv, eeDepth: env.eeDepth, eeJoinCps: Nil }, tm, expOpt, Nil) {
         ErDirect(t, w) -> (t, w),
         ErCps(_) -> (mkUnitTm(tm.tspan), false),
     }
@@ -805,8 +820,84 @@ def transformTerm(
             }),
         TmWhile(c, b) ->
             lowerWhileUnified(ep, sp, transformTerm(ep, env, c, None, inScopeLocals), transformTerm(ep, env, b, None, inScopeLocals), inScopeLocals),
-        TmJoin(_, _) -> ErDirect(tm, false),
-        TmJump(_, _) -> ErDirect(tm, false),
+        TmJoin(js, entryBody) -> {
+            let rawParamTys = listMap(js.jsParams, (p: VarDecl) -> schemeBody(p.vscm));
+            let erasedParamTys = eraseEffTypeList(ep, rawParamTys);
+            let erasedParams = listMap(js.jsParams, (p: VarDecl) -> mkVd(p.vname, eraseEffType(ep, schemeBody(p.vscm))));
+            let erasedParamNames = listMap(erasedParams, (p: VarDecl) -> p.vname);
+            let rhsLocs = if (trackLocs) listAppend(erasedParamNames, inScopeLocals) else Nil;
+            let rhsRes0 = transformTerm(ep, env, js.jsBody, Some(rawTy), rhsLocs);
+            let entryRes0 = transformTerm(ep, env, entryBody, Some(rawTy), inScopeLocals);
+            match (rhsRes0, entryRes0) {
+                (ErDirect(nRhs, rw), ErDirect(nEntry, bw)) -> {
+                    let nContract = mapJoinContract(js.jsContract, c -> {
+                        let (nc, _) = transformDirect(ep, env, c, None);
+                        nc
+                    });
+                    if (!rw && !bw) {
+                        ErDirect(mkTm(sp, erasedTy, TmJoin(JoinSpec {
+                            jsName: js.jsName,
+                            jsParams: erasedParams,
+                            jsBody: nRhs,
+                            jsIsRec: js.jsIsRec,
+                            jsContract: nContract,
+                        }, nEntry)), false)
+                    } else {
+                        let wTy = mkEffResTy(erasedTy);
+                        ErDirect(mkTm(sp, wTy, TmJoin(JoinSpec {
+                            jsName: js.jsName,
+                            jsParams: erasedParams,
+                            jsBody: ensureWrapped(ep, nRhs, rw, erasedTy),
+                            jsIsRec: js.jsIsRec,
+                            jsContract: nContract,
+                        }, ensureWrapped(ep, nEntry, bw, erasedTy))), true)
+                    }
+                },
+                _ -> ErCps(kTm -> withKVar(ep, sp, kTm, erasedTy, kVar -> {
+                    let jpRefNm = "$eff$jpr$" + intToStr(epNextId(ep));
+                    let jpClsTy = TyArr(TyVoid, TyVoid, erasedParamTys, stepTy);
+                    let recEntry = EffCpsJoinTarget {
+                        ecjRefName: jpRefNm,
+                        ecjClsTy: jpClsTy,
+                        ecjRawParamTys: rawParamTys,
+                        ecjIsRec: js.jsIsRec,
+                    };
+                    let directEntry = EffCpsJoinTarget {
+                        ecjRefName: jpRefNm,
+                        ecjClsTy: jpClsTy,
+                        ecjRawParamTys: rawParamTys,
+                        ecjIsRec: false,
+                    };
+                    let rhsEnv = if (js.jsIsRec) EffEnv { eeMode: env.eeMode, eeEvEnv: env.eeEvEnv, eeDepth: env.eeDepth, eeJoinCps: Cons((js.jsName, recEntry), env.eeJoinCps) } else env;
+                    let rhsCpsLocs = listAppend(erasedParamNames, if (js.jsIsRec) Cons(jpRefNm, inScopeLocals) else inScopeLocals);
+                    let rhsRes1 = transformTerm(ep, rhsEnv, js.jsBody, Some(rawTy), rhsCpsLocs);
+                    let rhsCpsStep = finalizeEffResult(ep, sp, rhsRes1, erasedTy, kVar);
+                    let rhsBound = if (js.jsIsRec) Cons(jpRefNm, erasedParamNames) else erasedParamNames;
+                    let rhsFvs = collectFreeVars(ep, rhsCpsStep, rhsBound, inScopeLocals);
+                    let fvNames = listMap(rhsFvs, (d: VarDecl) -> d.vname);
+                    let jpFnName = @ep.epCurrentFn + ".inner.closure.eff_cps_jp" + intToStr(epNextId(ep));
+                    let jpBodyFinal = if (js.jsIsRec) mkClsBind(sp, jpRefNm, jpClsTy, jpFnName, fvNames, rhsCpsStep) else rhsCpsStep;
+                    registerSynthFn(ep, FunDef {
+                        fnName: jpFnName, fnSpan: sp, fnScm: ScmMono(jpClsTy),
+                        fnParams: erasedParams, fnFvs: rhsFvs, fnBody: jpBodyFinal,
+                    }, true);
+                    let entryEnv = EffEnv { eeMode: env.eeMode, eeEvEnv: env.eeEvEnv, eeDepth: env.eeDepth, eeJoinCps: Cons((js.jsName, directEntry), env.eeJoinCps) };
+                    let entryRes1 = transformTerm(ep, entryEnv, entryBody, Some(rawTy), Cons(jpRefNm, inScopeLocals));
+                    let entryCpsStep = finalizeEffResult(ep, sp, entryRes1, erasedTy, kVar);
+                    mkClsBind(sp, jpRefNm, jpClsTy, jpFnName, fvNames, entryCpsStep)
+                })),
+            }
+        },
+        TmJump(jnm, args) -> match lookupEffCpsJoin(env.eeJoinCps, jnm) {
+            None ->
+                bindEffListRec(ep, sp, transformArgList(ep, env, args, Nil, inScopeLocals), Nil, erasedTy, inScopeLocals, (nArgs, _) ->
+                    ErDirect(mkTm(sp, erasedTy, TmJump(jnm, nArgs)), false)),
+            Some(tgt) ->
+                bindEffListRec(ep, sp, transformArgList(ep, env, args, tgt.ecjRawParamTys, inScopeLocals), Nil, erasedTy, inScopeLocals, (nArgs, locs1) -> {
+                    let callTm = mkAppCls(sp, stepTy, mkVarTm(sp, tgt.ecjClsTy, tgt.ecjRefName), nArgs);
+                    ErCps(_ -> if (tgt.ecjIsRec) mkCpsMoreTm(ep, sp, mkCpsThunkCls(ep, sp, callTm, locs1)) else callTm)
+                }),
+        },
         TmBin(op, l, r) -> match op {
             OpAnd -> lowerShortCircuitBin(ep, sp, op, true, transformTerm(ep, env, l, None, inScopeLocals), transformTerm(ep, env, r, None, inScopeLocals), inScopeLocals),
             OpOr -> lowerShortCircuitBin(ep, sp, op, false, transformTerm(ep, env, l, None, inScopeLocals), transformTerm(ep, env, r, None, inScopeLocals), inScopeLocals),
@@ -1215,10 +1306,10 @@ pub def lowerEffectsInCoreMode(
                         let fParams = listAppend(listAppend(erasedParams, evParams), listAppend(depthParamList, [mkVd(kNm, kTy)]));
                         let locNames = listAppend(listMap(fParams, (p: VarDecl) -> p.vname), listMap(erasedFvs, (fv: VarDecl) -> fv.vname));
                         let renamedBody = alphaRenameShadowedLocals(ep, fd.fnBody, locNames);
-                        let cpsRes = transformTerm(ep, EffEnv { eeMode: ModeCpsCapable, eeEvEnv: evEnv, eeDepth: depthTmOpt }, renamedBody, fnRetRawOpt, locNames);
+                        let cpsRes = transformTerm(ep, EffEnv { eeMode: ModeCpsCapable, eeEvEnv: evEnv, eeDepth: depthTmOpt, eeJoinCps: Nil }, renamedBody, fnRetRawOpt, locNames);
                         (fParams, finalizeEffResult(ep, fd.fnSpan, cpsRes, erasedRetTy, mkVarTm(fd.fnSpan, kTy, kNm)))
                     } else {
-                        let (rawNewBody, bodyW) = transformDirect(ep, EffEnv { eeMode: ModeDirectOnly, eeEvEnv: evEnv, eeDepth: depthTmOpt }, fd.fnBody, fnRetRawOpt);
+                        let (rawNewBody, bodyW) = transformDirect(ep, EffEnv { eeMode: ModeDirectOnly, eeEvEnv: evEnv, eeDepth: depthTmOpt, eeJoinCps: Nil }, fd.fnBody, fnRetRawOpt);
                         (listAppend(listAppend(erasedParams, evParams), depthParamList), if (fnAb) ensureWrapped(ep, rawNewBody, bodyW, erasedRetTy) else rawNewBody)
                     };
                 let finalFnScm = if (isAbortCls) ScmMono(eraseAbortClsType(ep, fnRawTy)) else ScmMono(eraseEffType(ep, fnRawTy));
@@ -1229,7 +1320,7 @@ pub def lowerEffectsInCoreMode(
                 ep.epNewNamesRev <- Cons(fnm, @ep.epNewNamesRev)
             })
         );
-        let globalEnv = EffEnv { eeMode: ModeDirectOnly, eeEvEnv: Nil, eeDepth: None };
+        let globalEnv = EffEnv { eeMode: ModeDirectOnly, eeEvEnv: Nil, eeDepth: None, eeJoinCps: Nil };
         let newGlobals0 = listMap(globals, (g: GlobalValDef) -> {
             ep.epCurrentFn <- g.gvName;
             let (ngInit, _) = transformDirect(ep, globalEnv, g.gvInit, Some(g.gvTy));

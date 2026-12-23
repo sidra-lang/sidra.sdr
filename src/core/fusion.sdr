@@ -32,9 +32,9 @@ use ast.{
 use diag.{diagGetFile}
 use infer.{mangleType, AdtInfo, VariantInfo, applyExplicitSubst, buildPairMap}
 use core.{
-    ClosureSpec, CoreArm, ExternDef, FunDef, GlobalValDef,
+    ClosureSpec, CoreArm, ExternDef, FunDef, GlobalValDef, JoinSpec,
     TaggedTerm, Term,
-    TmApplyCls, TmApplyDir, TmBin, TmBlock, TmGlobalVar, TmIf,
+    TmApplyCls, TmApplyDir, TmBin, TmBlock, TmGlobalVar, TmIf, TmJoin, TmJump,
     TmLet, TmLit, TmMakeCls, TmMakeData, TmMatch, TmTuple, TmVar, TmWhile,
     withFunBody, allocFreshCoreBinder, isShadowedBuiltin, isSimpleTerm, isTypeConcrete,
     isUnitLitTerm, listNthTerm, lookupInlineEnv, inlineParamsMatchArgs,
@@ -53,6 +53,7 @@ use core.purity.{
 use core.loop_ir.{
     ScopeAliasEnv, emptyScopeAliasEnv, resolveScopeAlias, resolveScopeKnownCls,
     bindScopeLet, bindScopeCls, evictScopePatVars, bindTermToVar,
+    LoopStepCtrl, LscJoin, LscGoCell,
     ListWhileCfg, stopLoopGo, assembleListWhile, defaultListNilArm,
     allocUniqueCoreFnName, mkCoreFunDef
 }
@@ -844,12 +845,17 @@ def fusBuildStagedBody(
 
 type FusLoopDrive = (
     Bool,
-    (TaggedTerm, Option String) -> TaggedTerm,
+    (TaggedTerm, LoopStepCtrl) -> TaggedTerm,
     Option TaggedTerm,
     Type
 ) -> Option TaggedTerm
 
 type FusInvokeCb = (List TaggedTerm, Type) -> TaggedTerm
+
+def fusWrapStepNext(sp: Span, stepTm: TaggedTerm, ctrl: LoopStepCtrl): TaggedTerm = match ctrl {
+    LscJoin { lscNext, lscStop: _ } -> mkCoreTerm(sp, schemeBody(lscNext.tscm), TmBlock([stepTm, lscNext])),
+    LscGoCell(_) -> stepTm,
+}
 
 def fusEmitFoldLoop(
     idCnt: Cell Int,
@@ -863,11 +869,12 @@ def fusEmitFoldLoop(
     let accNm = allocFreshCoreBinder(idCnt, prefix, "fl_acc");
     let loopTm = drive(
         false,
-        (elemVar, _) -> {
+        (elemVar, ctrl) -> {
             let curNm = allocFreshCoreBinder(idCnt, prefix, "fl_cur");
             let stepTm = invokeCb([mkCoreVar(sp, accTy, curNm), elemVar], accTy);
-            mkCoreLet(sp, curNm, accTy, mkCoreCellGet(sp, accTy, accNm, true),
-                mkCoreCellSet(sp, accTy, accNm, stepTm, true))
+            let setAcc = mkCoreLet(sp, curNm, accTy, mkCoreCellGet(sp, accTy, accNm, true),
+                mkCoreCellSet(sp, accTy, accNm, stepTm, true));
+            fusWrapStepNext(sp, setAcc, ctrl)
         },
         Some(mkCoreCellGet(sp, accTy, accNm, true)),
         accTy
@@ -888,17 +895,26 @@ def fusEmitShortBoolLoop(
     let resNm = allocFreshCoreBinder(idCnt, prefix, "sb_res");
     let loopTm = drive(
         true,
-        (elemVar, goOpt) -> match goOpt {
-            None -> unitTm,
-            Some(goNm) -> {
-                let predTm = invokeCb([elemVar], boolTy);
-                let hitBlk = mkCoreTerm(sp, TyVoid, TmBlock([
-                    mkCoreCellSet(sp, boolTy, resNm, mkCoreBoolLit(sp, isAny), true),
-                    stopLoopGo(sp, goNm),
-                ]));
-                if (isAny) mkCoreTerm(sp, TyVoid, TmIf(predTm, hitBlk, unitTm))
-                else mkCoreTerm(sp, TyVoid, TmIf(predTm, unitTm, hitBlk))
-            },
+        (elemVar, ctrl) -> {
+            let predTm = invokeCb([elemVar], boolTy);
+            match ctrl {
+                LscJoin { lscNext, lscStop } -> {
+                    let hitBlk = mkCoreTerm(sp, boolTy, TmBlock([
+                        mkCoreCellSet(sp, boolTy, resNm, mkCoreBoolLit(sp, isAny), true),
+                        lscStop,
+                    ]));
+                    if (isAny) mkCoreTerm(sp, boolTy, TmIf(predTm, hitBlk, lscNext))
+                    else mkCoreTerm(sp, boolTy, TmIf(predTm, lscNext, hitBlk))
+                },
+                LscGoCell(goNm) -> {
+                    let hitBlk = mkCoreTerm(sp, TyVoid, TmBlock([
+                        mkCoreCellSet(sp, boolTy, resNm, mkCoreBoolLit(sp, isAny), true),
+                        stopLoopGo(sp, goNm),
+                    ]));
+                    if (isAny) mkCoreTerm(sp, TyVoid, TmIf(predTm, hitBlk, unitTm))
+                    else mkCoreTerm(sp, TyVoid, TmIf(predTm, unitTm, hitBlk))
+                },
+            }
         },
         Some(mkCoreCellGet(sp, boolTy, resNm, true)),
         boolTy
@@ -922,27 +938,28 @@ def fusEmitFindMapLoop(
     let noneNm = allocFreshCoreBinder(idCnt, prefix, "fm_none");
     let loopTm = drive(
         true,
-        (elemVar, goOpt) -> match goOpt {
-            None -> unitTm,
-            Some(goNm) -> {
-                let optNm = allocFreshCoreBinder(idCnt, prefix, "fm_opt");
-                let callTm = invokeCb([elemVar], resTy);
-                let matchOpt = mkCoreTerm(sp, TyVoid, TmMatch(
-                    mkCoreVar(sp, resTy, optNm),
-                    [
-                        CoreArm {
-                            caPat: PatCtor(someCtor, [PatWild]),
-                            caGuard: None,
-                            caBody: mkCoreTerm(sp, TyVoid, TmBlock([
-                                mkCoreCellSet(sp, resTy, resNm, mkCoreVar(sp, resTy, optNm), true),
-                                stopLoopGo(sp, goNm),
-                            ])),
-                        },
-                        CoreArm { caPat: PatCtor(noneCtor, Nil), caGuard: None, caBody: unitTm },
-                    ]
-                ));
-                mkCoreLet(sp, optNm, resTy, callTm, matchOpt)
-            },
+        (elemVar, ctrl) -> {
+            let optNm = allocFreshCoreBinder(idCnt, prefix, "fm_opt");
+            let callTm = invokeCb([elemVar], resTy);
+            let (armTy, someEnd, noneEnd) = match ctrl {
+                LscJoin { lscNext, lscStop } -> (resTy, lscStop, lscNext),
+                LscGoCell(goNm) -> (TyVoid, stopLoopGo(sp, goNm), unitTm),
+            };
+            let matchOpt = mkCoreTerm(sp, armTy, TmMatch(
+                mkCoreVar(sp, resTy, optNm),
+                [
+                    CoreArm {
+                        caPat: PatCtor(someCtor, [PatWild]),
+                        caGuard: None,
+                        caBody: mkCoreTerm(sp, armTy, TmBlock([
+                            mkCoreCellSet(sp, resTy, resNm, mkCoreVar(sp, resTy, optNm), true),
+                            someEnd,
+                        ])),
+                    },
+                    CoreArm { caPat: PatCtor(noneCtor, Nil), caGuard: None, caBody: noneEnd },
+                ]
+            ));
+            mkCoreLet(sp, optNm, resTy, callTm, matchOpt)
         },
         Some(mkCoreCellGet(sp, resTy, resNm, true)),
         resTy
@@ -973,7 +990,7 @@ def fusEmitAccumConsLoop(
     let accNm = allocFreshCoreBinder(idCnt, prefix, "ac_acc");
     let loopTm = drive(
         false,
-        (elemVar, _) -> {
+        (elemVar, ctrl) -> {
             let prevNm = allocFreshCoreBinder(idCnt, prefix, "ac_prev");
             let consNm = allocFreshCoreBinder(idCnt, prefix, "ac_cons");
             let mkSetCons = (hdVar: TaggedTerm) -> {
@@ -984,7 +1001,7 @@ def fusEmitAccumConsLoop(
                     mkCoreLet(sp, consNm, accTy, consTm,
                         mkCoreCellSet(sp, accTy, accNm, mkCoreVar(sp, accTy, consNm), true)))
             };
-            if (isMap) {
+            let stepTm = if (isMap) {
                 let hdNm = allocFreshCoreBinder(idCnt, prefix, "ac_hd");
                 mkCoreLet(sp, hdNm, outElemTy, invokeCb([elemVar], outElemTy), mkSetCons(mkCoreVar(sp, outElemTy, hdNm)))
             } else {
@@ -995,7 +1012,8 @@ def fusEmitAccumConsLoop(
                     mkCoreTerm(sp, TyVoid, TmLit(LitUnit))
                 ));
                 mkCoreLet(sp, condNm, boolTy, invokeCb([elemVar], boolTy), ifTm)
-            }
+            };
+            fusWrapStepNext(sp, stepTm, ctrl)
         },
         Some(afterAcc(accNm)),
         accTy
@@ -1035,7 +1053,7 @@ def fusAssembleListWhile(
     elemTy: Type,
     xsVar: TaggedTerm,
     hasEarlyStop: Bool,
-    bodyBuilder: (TaggedTerm, Option String) -> TaggedTerm,
+    bodyBuilder: (TaggedTerm, LoopStepCtrl) -> TaggedTerm,
     afterLoop: Option TaggedTerm,
     resTy: Type
 ): TaggedTerm =
@@ -1056,7 +1074,7 @@ def fusAssembleListWhile(
             lwTlHint: "tl",
         },
         xsVar,
-        goOpt -> defaultListNilArm(sp, goOpt),
+        ctrl -> defaultListNilArm(sp, ctrl),
         bodyBuilder,
         afterLoop
     )
@@ -1068,7 +1086,7 @@ def fusAssembleVecWhile(
     vecTm: TaggedTerm,
     reverseOrder: Bool,
     hasEarlyStop: Bool,
-    bodyBuilder: (TaggedTerm, Option String) -> TaggedTerm,
+    bodyBuilder: (TaggedTerm, LoopStepCtrl) -> TaggedTerm,
     afterLoop: Option TaggedTerm,
     resTy: Type
 ): Option TaggedTerm = {
@@ -1091,7 +1109,7 @@ def fusAssembleVecWhile(
             let goNmOpt: Option String = if (hasEarlyStop) Some(fusFreshBinder(fctx, "vgo")) else None;
             let elemExpr = mkCoreDirCall(sp, "arrayGet", [mutArrTy, intTy], elemTy, [mkCoreVar(sp, mutArrTy, arrNm), mkCoreVar(sp, intTy, slotNm)]);
             let elemNm = fusFreshBinder(fctx, "vel");
-            let stepBody = mkCoreLet(sp, elemNm, elemTy, elemExpr, bodyBuilder(mkCoreVar(sp, elemTy, elemNm), goNmOpt));
+            let stepBody = mkCoreLet(sp, elemNm, elemTy, elemExpr, bodyBuilder(mkCoreVar(sp, elemTy, elemNm), match goNmOpt { Some(gn) -> LscGoCell(gn), None -> LscGoCell("") }));
             let stepOp = if (reverseOrder) OpSub else OpAdd;
             let nextIdx = mkCoreTerm(sp, intTy, TmBin(stepOp, mkCoreVar(sp, intTy, slotNm), mkCoreIntLit(sp, 1)));
             let loopStep = mkCoreLet(sp, slotNm, intTy, mkCoreCellGet(sp, intTy, idxCellNm, true),
@@ -1186,7 +1204,7 @@ def fusSpliceVisit(tm: TaggedTerm, visit: String, params: List VarDecl, inject: 
 def fusAssembleMapWhile(
     fctx: FusCtx, sp: Span, projKind: Int, mapTm: TaggedTerm,
     reverseOrder: Bool, hasEarlyStop: Bool,
-    bodyBuilder: (TaggedTerm, Option String) -> TaggedTerm,
+    bodyBuilder: (TaggedTerm, LoopStepCtrl) -> TaggedTerm,
     afterLoop: Option TaggedTerm, resTy: Type
 ): Option TaggedTerm = {
     let suffix = ":" + mangleType(schemeBody(mapTm.tscm));
@@ -1201,7 +1219,8 @@ def fusAssembleMapWhile(
             let loop = fusCloneTerm(fctx, walk.fnBody, [(m.vname, mapName), (rev.vname, dir), (visitor.vname, visit)], sp);
             let boolTy = TyCon("Bool");
             let yes = mkCoreBoolLit(sp, true);
-            let go = if (hasEarlyStop) Some(fusFreshBinder(fctx, "mgo")) else None;
+            let goNm = fusFreshBinder(fctx, "mgo");
+            let go = if (hasEarlyStop) Some(goNm) else None;
             let fused = fusSpliceVisit(loop, visit, fd.fnParams, args -> {
                 let binds: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
                 let vars = listMap(args, arg -> {
@@ -1211,7 +1230,7 @@ def fusAssembleMapWhile(
                 let elem = fusInlineClosureBody(fctx, cls, fd, vars, Nil, sp);
                 let (_, value) = fusBindToVar(fctx, "elem", elem, binds, sp);
                 let more = match go { Some(n) -> mkCoreCellGet(sp, boolTy, n, true), None -> yes };
-                wrapCoreLets(listRev(@binds), mkCoreTerm(sp, boolTy, TmBlock([bodyBuilder(value, go), more])), sp)
+                wrapCoreLets(listRev(@binds), mkCoreTerm(sp, boolTy, TmBlock([bodyBuilder(value, LscGoCell(goNm)), more])), sp)
             });
             if (fusCountVarUses(loop, visit) != 1 || fusCountVarUses(fused, visit) != 0) None
             else {
@@ -1302,13 +1321,15 @@ def fusDriveStreamLoop(
     stream: FusStream,
     reverseOrder: Bool,
     hasEarlyStop: Bool,
-    bodyBuilder: (TaggedTerm, Option String) -> TaggedTerm,
+    bodyBuilder: (TaggedTerm, LoopStepCtrl) -> TaggedTerm,
     afterLoop: Option TaggedTerm,
     resTy: Type
 ): Option TaggedTerm = {
     let unitSkip = () -> mkCoreTerm(sp, TyVoid, TmLit(LitUnit));
-    let stagedBody = (rawElem: TaggedTerm, goOpt: Option String) ->
-        fusBuildStagedBody(fctx, sp, rawElem, stream.fsStages, Nil, unitSkip, (finalElem: TaggedTerm) -> bodyBuilder(finalElem, goOpt));
+    let stagedBody = (rawElem: TaggedTerm, ctrl: LoopStepCtrl) -> {
+        let mkSkip = () -> match ctrl { LscJoin { lscNext, lscStop: _ } -> lscNext, LscGoCell(_) -> unitSkip() };
+        fusBuildStagedBody(fctx, sp, rawElem, stream.fsStages, Nil, mkSkip, (finalElem: TaggedTerm) -> bodyBuilder(finalElem, ctrl))
+    };
     match stream.fsSource {
         FsList { fslTerm, fslElemTy } ->
             if (reverseOrder || match stream.fsStages { Nil -> true, _ -> false }) None
@@ -1384,7 +1405,7 @@ def fusTryFuseForEach(
 ): Option TaggedTerm = {
     let preLetsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
     let (invokeCb, drive) = fusPrepareStreamDriver(fctx, sp, stream, reverseOrder, fenv, None, cbArg, "fe_cb", preLetsRev)?;
-    let loopTm = drive(false, (el, _) -> invokeCb([el], TyVoid), None, TyVoid)?;
+    let loopTm = drive(false, (el, ctrl) -> fusWrapStepNext(sp, invokeCb([el], TyVoid), ctrl), None, TyVoid)?;
     fusCountStreamStats(fctx, stream);
     Some(wrapCoreLets(listRev(@preLetsRev), loopTm, sp))
 }
@@ -1522,7 +1543,7 @@ def fusTryFuseListLen(fctx: FusCtx, sp: Span, stream: FusStream): Option TaggedT
                          let (_, xsVar) = fusBindToVar(fctx, "xs_src", fslTerm, preLetsRev, sp);
                          let loopTm = fusAssembleListWhile(
                              fctx, sp, schemeBody(fslTerm.tscm), fslElemTy, xsVar, false,
-                             (_, _) -> fusMkLenIncBody(fctx, sp, cntCellNm),
+                             (_, ctrl) -> fusWrapStepNext(sp, fusMkLenIncBody(fctx, sp, cntCellNm), ctrl),
                              Some(mkCoreCellGet(sp, intTy, cntCellNm, true)), intTy
                          );
                          Some(fusFinishLenLoop(fctx, sp, stream, cntCellNm, preLetsRev, loopTm))
@@ -1535,7 +1556,7 @@ def fusTryFuseListLen(fctx: FusCtx, sp: Span, stream: FusStream): Option TaggedT
         let cntCellNm = fusFreshBinder(fctx, "len_acc");
         let loopTm = fusDriveStreamLoop(
             fctx, sp, stream1, false, false,
-            (_, _) -> fusMkLenIncBody(fctx, sp, cntCellNm),
+            (_, ctrl) -> fusWrapStepNext(sp, fusMkLenIncBody(fctx, sp, cntCellNm), ctrl),
             Some(mkCoreCellGet(sp, intTy, cntCellNm, true)), intTy
         )?;
         Some(fusFinishLenLoop(fctx, sp, stream, cntCellNm, preLetsRev, loopTm))
@@ -2548,18 +2569,16 @@ pub def hlBuildExpandedListLoop(
     let xsArg = listNthTerm(simpleArgs, shape.hlXsIdx)?;
     let cbArg = listNthTerm(simpleArgs, shape.hlCbIdx)?;
     let fresh = (hint: String) -> allocFreshCoreBinder(idCnt, "co", hint);
-    let boolTy = TyCon("Bool");
-    let cellTy = (t: Type) -> TyComp(TyCon("Cell"), t);
-    let mkCfg = (resTy: Type) -> ListWhileCfg {
+    let mkCfg = (early: Bool, resTy: Type) -> ListWhileCfg {
         lwPrefix: "co", lwListTy: shape.hlListTy, lwElemTy: shape.hlElemTy,
-        lwNilCtor: "Nil", lwConsCtor: "Cons", lwHasEarlyStop: true, lwResTy: resTy,
+        lwNilCtor: "Nil", lwConsCtor: "Cons", lwHasEarlyStop: early, lwResTy: resTy,
         lwCurHint: "hl_cur", lwGoHint: "hl_go", lwHdHint: "hl_h", lwTlHint: "hl_t",
     };
     let invokeCb: FusInvokeCb = (args, retTy) -> mkCoreTerm(sp, retTy, TmApplyCls(cbArg, args));
-    let drive: FusLoopDrive = (_, step, after, resTy) ->
-        Some(assembleListWhile(idCnt, sp, mkCfg(resTy), xsArg, goOpt -> defaultListNilArm(sp, goOpt), step, after));
+    let drive: FusLoopDrive = (early, step, after, resTy) ->
+        Some(assembleListWhile(idCnt, sp, mkCfg(early, resTy), xsArg, ctrl -> defaultListNilArm(sp, ctrl), step, after));
     let coreTm = match shape.hlKind {
-        HlkForEach -> drive(true, (el, _) -> invokeCb([el], TyVoid), None, TyVoid)?,
+        HlkForEach -> drive(false, (el, ctrl) -> fusWrapStepNext(sp, invokeCb([el], TyVoid), ctrl), None, TyVoid)?,
         HlkShortBool(isAny) -> fusEmitShortBoolLoop(idCnt, "co", sp, isAny, invokeCb, drive)?,
         HlkFoldl { hlkAccIdx, hlkAccTy } -> {
             let accArg = listNthTerm(simpleArgs, hlkAccIdx)?;
@@ -2586,50 +2605,48 @@ pub def hlBuildExpandedListLoop(
             hlkAccIdx, hlkAccTy, hlkResTy, hlkAdtName, hlkOkCtor, hlkOkTag, hlkOkFieldTys, hlkOkTypeArgs, hlkErrCtor
         } -> {
             let accArg = listNthTerm(simpleArgs, hlkAccIdx)?;
+            let loopLbl = fresh("hl_jloop");
+            let curNm = fresh("hl_cur");
             let accNm = fresh("hl_acc");
-            let resNm = fresh("hl_res");
-            let initOkNm = fresh("hl_ok0");
+            let hdNm = fresh("hl_h");
+            let tlNm = fresh("hl_t");
+            let stepResNm = fresh("hl_sres");
+            let nextNm = fresh("hl_next");
             let mkOk = (v: TaggedTerm) -> mkCoreTerm(sp, hlkResTy, TmMakeData(hlkAdtName, hlkOkTag, [v], hlkOkFieldTys, hlkOkTypeArgs));
-            let loopTm = assembleListWhile(
-                idCnt, sp, mkCfg(hlkResTy), xsArg,
-                goOpt -> {
-                    let finAccNm = fresh("hl_facc");
-                    let finOkNm = fresh("hl_fok");
-                    mkCoreLet(sp, finAccNm, hlkAccTy, mkCoreCellGet(sp, hlkAccTy, accNm, true),
-                        mkCoreLet(sp, finOkNm, hlkResTy, mkOk(mkCoreVar(sp, hlkAccTy, finAccNm)),
-                            mkCoreTerm(sp, TyVoid, TmBlock([
-                                mkCoreCellSet(sp, hlkResTy, resNm, mkCoreVar(sp, hlkResTy, finOkNm), true),
-                                defaultListNilArm(sp, goOpt),
-                            ]))))
-                },
-                (hdVar, goOpt) -> {
-                    let curAccNm = fresh("hl_aval");
-                    let stepResNm = fresh("hl_sres");
-                    let nextNm = fresh("hl_next");
-                    let stepMatch = mkCoreTerm(sp, TyVoid, TmMatch(
-                        mkCoreVar(sp, hlkResTy, stepResNm),
-                        [
-                            CoreArm { caPat: PatCtor(hlkOkCtor, [PatVar(nextNm, sp)]), caGuard: None, caBody: mkCoreCellSet(sp, hlkAccTy, accNm, mkCoreVar(sp, hlkAccTy, nextNm), true) },
-                            CoreArm {
-                                caPat: PatCtor(hlkErrCtor, [PatWild]), caGuard: None,
-                                caBody: mkCoreTerm(sp, TyVoid, TmBlock([mkCoreCellSet(sp, hlkResTy, resNm, mkCoreVar(sp, hlkResTy, stepResNm), true), defaultListNilArm(sp, goOpt)])),
-                            },
-                        ]
-                    ));
-                    mkCoreLet(sp, curAccNm, hlkAccTy, mkCoreCellGet(sp, hlkAccTy, accNm, true),
-                        mkCoreLet(sp, stepResNm, hlkResTy, invokeCb([mkCoreVar(sp, hlkAccTy, curAccNm), hdVar], hlkResTy), stepMatch))
-                },
-                Some(mkCoreCellGet(sp, hlkResTy, resNm, true))
-            );
-            mkCoreLet(sp, accNm, cellTy(hlkAccTy), mkCoreCellNew(sp, hlkAccTy, accArg, true),
-                mkCoreLet(sp, initOkNm, hlkResTy, mkOk(accArg),
-                    mkCoreLet(sp, resNm, cellTy(hlkResTy), mkCoreCellNew(sp, hlkResTy, mkCoreVar(sp, hlkResTy, initOkNm), true), loopTm)))
+            let stepMatch = mkCoreTerm(sp, hlkResTy, TmMatch(
+                mkCoreVar(sp, hlkResTy, stepResNm),
+                [
+                    CoreArm {
+                        caPat: PatCtor(hlkOkCtor, [PatVar(nextNm, sp)]),
+                        caGuard: None,
+                        caBody: mkCoreTerm(sp, hlkResTy, TmJump(loopLbl, [mkCoreVar(sp, shape.hlListTy, tlNm), mkCoreVar(sp, hlkAccTy, nextNm)])),
+                    },
+                    CoreArm {
+                        caPat: PatCtor(hlkErrCtor, [PatWild]),
+                        caGuard: None,
+                        caBody: mkCoreVar(sp, hlkResTy, stepResNm),
+                    },
+                ]
+            ));
+            let consBody = mkCoreLet(sp, stepResNm, hlkResTy, invokeCb([mkCoreVar(sp, hlkAccTy, accNm), mkCoreVar(sp, shape.hlElemTy, hdNm)], hlkResTy), stepMatch);
+            let loopBody = mkCoreTerm(sp, hlkResTy, TmMatch(
+                mkCoreVar(sp, shape.hlListTy, curNm),
+                [
+                    CoreArm { caPat: PatCtor("Nil", Nil), caGuard: None, caBody: mkOk(mkCoreVar(sp, hlkAccTy, accNm)) },
+                    CoreArm { caPat: PatCtor("Cons", [PatVar(hdNm, sp), PatVar(tlNm, sp)]), caGuard: None, caBody: consBody },
+                ]
+            ));
+            mkCoreTerm(sp, hlkResTy, TmJoin(JoinSpec {
+                jsName: loopLbl,
+                jsParams: [VarDecl { vname: curNm, vscm: ScmMono(shape.hlListTy) }, VarDecl { vname: accNm, vscm: ScmMono(hlkAccTy) }],
+                jsBody: loopBody,
+                jsIsRec: true,
+                jsContract: None,
+            }, mkCoreTerm(sp, hlkResTy, TmJump(loopLbl, [xsArg, accArg]))))
         },
         HlkForEachZip { hlkYsIdx, hlkListYTy, hlkElemYTy } -> {
             let ysArg = listNthTerm(simpleArgs, hlkYsIdx)?;
-            let curXNm = fresh("hl_curx");
-            let curYNm = fresh("hl_cury");
-            let goNm = fresh("hl_go");
+            let loopLbl = fresh("hl_zloop");
             let cxNm = fresh("hl_cx");
             let cyNm = fresh("hl_cy");
             let xNm = fresh("hl_x");
@@ -2638,20 +2655,20 @@ pub def hlBuildExpandedListLoop(
             let yrNm = fresh("hl_yr");
             let tupScrut = mkCoreTerm(sp, TyTuple([shape.hlListTy, hlkListYTy]), TmTuple([mkCoreVar(sp, shape.hlListTy, cxNm), mkCoreVar(sp, hlkListYTy, cyNm)]));
             let stepBody = mkCoreTerm(sp, TyVoid, TmBlock([
-                mkCoreCellSet(sp, shape.hlListTy, curXNm, mkCoreVar(sp, shape.hlListTy, xrNm), true),
-                mkCoreCellSet(sp, hlkListYTy, curYNm, mkCoreVar(sp, hlkListYTy, yrNm), true),
                 invokeCb([mkCoreVar(sp, shape.hlElemTy, xNm), mkCoreVar(sp, hlkElemYTy, yNm)], TyVoid),
+                mkCoreTerm(sp, TyVoid, TmJump(loopLbl, [mkCoreVar(sp, shape.hlListTy, xrNm), mkCoreVar(sp, hlkListYTy, yrNm)])),
             ]));
-            let matchTm = mkCoreTerm(sp, TyVoid, TmMatch(tupScrut, [
+            let loopBody = mkCoreTerm(sp, TyVoid, TmMatch(tupScrut, [
                 CoreArm { caPat: PatTuple([PatCtor("Cons", [PatVar(xNm, sp), PatVar(xrNm, sp)]), PatCtor("Cons", [PatVar(yNm, sp), PatVar(yrNm, sp)])]), caGuard: None, caBody: stepBody },
-                CoreArm { caPat: PatWild, caGuard: None, caBody: stopLoopGo(sp, goNm) },
+                CoreArm { caPat: PatWild, caGuard: None, caBody: mkCoreTerm(sp, TyVoid, TmLit(LitUnit)) },
             ]));
-            let loopBody = mkCoreLet(sp, cxNm, shape.hlListTy, mkCoreCellGet(sp, shape.hlListTy, curXNm, true),
-                mkCoreLet(sp, cyNm, hlkListYTy, mkCoreCellGet(sp, hlkListYTy, curYNm, true), matchTm));
-            let whileTm = mkCoreTerm(sp, TyVoid, TmWhile(mkCoreCellGet(sp, boolTy, goNm, true), loopBody));
-            mkCoreLet(sp, curXNm, cellTy(shape.hlListTy), mkCoreCellNew(sp, shape.hlListTy, xsArg, true),
-                mkCoreLet(sp, curYNm, cellTy(hlkListYTy), mkCoreCellNew(sp, hlkListYTy, ysArg, true),
-                    mkCoreLet(sp, goNm, cellTy(boolTy), mkCoreCellNew(sp, boolTy, mkCoreBoolLit(sp, true), true), whileTm)))
+            mkCoreTerm(sp, TyVoid, TmJoin(JoinSpec {
+                jsName: loopLbl,
+                jsParams: [VarDecl { vname: cxNm, vscm: ScmMono(shape.hlListTy) }, VarDecl { vname: cyNm, vscm: ScmMono(hlkListYTy) }],
+                jsBody: loopBody,
+                jsIsRec: true,
+                jsContract: None,
+            }, mkCoreTerm(sp, TyVoid, TmJump(loopLbl, [xsArg, ysArg]))))
         },
     };
     Some(wrapCoreLets(preLets, coreTm, sp))
