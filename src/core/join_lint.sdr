@@ -1,0 +1,296 @@
+// Core IR Join Point Static Invariant Checker (`core.join_lint`)
+//
+// Enforces the 4 structural invariants of second-class non-escaping Join Points:
+//   1. Non-escape: join labels cannot be captured in `ClosureSpec.clsFvs`,
+//      referenced via `TmVar`, or jumped to across a lifted `FunDef` boundary.
+//   2. Strict tail position: `TmJump` may only appear in tail position relative
+//      to its enclosing `TmJoin` (never inside operands, let-RHS, conditions,
+//      match scrutinees/guards, block non-last items, or jump arguments).
+//   3. Parameter arity & type consistency: jump arguments match `jsParams` count
+//      and types; non-jump exits of `jsBody` and `entryBody` match the `TmJoin` type.
+//   4. Closed lexical scope: every `TmJump` targets an in-scope join label;
+//      non-recursive joins (`jsIsRec == false`) cannot jump to themselves and
+//      cannot carry `JoinContract` loop invariants/decreases.
+
+use std.control.{forEach, foldl}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listLen, listMap}
+use std.map.{mapGet}
+use std.str.{intToStr}
+use ast.{
+    Type, VarDecl, Span,
+    schemeBody, typesEqual, patBoundNames, anyChild
+}
+use diag.{formatSpanDiag}
+use core.ir.{
+    TaggedTerm, CoreArm,
+    TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock,
+    TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmUn,
+    TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch, TmMakeData, TmGetTag,
+    FunDef, GlobalValDef, CoreProgram,
+    distinctParams, eachJoinContract
+}
+
+data JoinEnvEntry {
+    jeName: String,
+    jeParamTys: List Type,
+    jeRetTy: Type,
+    jeIsRec: Bool,
+}
+
+data JoinLintCtx {
+    jlFnName: String,
+    jlErr: Cell (Option String),
+}
+
+def jlFail(ctx: JoinLintCtx, sp: Span, msg: String): Void = match @ctx.jlErr {
+    Some(_) -> (),
+    None -> ctx.jlErr <- Some(formatSpanDiag("join-lint", sp, ctx.jlFnName + ": " + msg)),
+}
+
+def jlHasError(ctx: JoinLintCtx): Bool = match @ctx.jlErr {
+    Some(_) -> true,
+    None -> false,
+}
+
+def lookupJoin(jenv: List JoinEnvEntry, name: String): Option JoinEnvEntry = match jenv {
+    Nil -> None,
+    Cons(e, rest) -> if (e.jeName == name) Some(e) else lookupJoin(rest, name),
+}
+
+def hasJoinName(jenv: List JoinEnvEntry, name: String): Bool = match lookupJoin(jenv, name) {
+    Some(_) -> true,
+    None -> false,
+}
+
+def bindValName(venv: List String, name: String): List String =
+    Cons(name, venv)
+
+def bindValNames(venv: List String, names: List String): List String =
+    foldl(names, venv, (acc, n) -> Cons(n, acc))
+
+def isValBound(venv: List String, name: String): Bool = match venv {
+    Nil -> false,
+    Cons(n, rest) -> if (n == name) true else isValBound(rest, name),
+}
+
+def checkJumpArgs(
+    ctx: JoinLintCtx,
+    sp: Span,
+    label: String,
+    args: List TaggedTerm,
+    paramTys: List Type,
+    idx: Int,
+    venv: List String
+): Void = match (args, paramTys) {
+    (Nil, Nil) -> (),
+    (Cons(a, rArgs), Cons(pt, rPts)) -> {
+        if (!jlHasError(ctx)) {
+            let aty = schemeBody(a.tscm);
+            if (!typesEqual(aty, pt)) {
+                jlFail(ctx, a.tspan, "jump to '" + label + "' argument " + intToStr(idx) + " type mismatch")
+            };
+            // Arguments are always checked with empty join env (forbids nested/non-tail jumps).
+            lintTerm(ctx, Nil, venv, a, false, None)
+        };
+        checkJumpArgs(ctx, sp, label, rArgs, rPts, idx + 1, venv)
+    },
+    _ -> jlFail(ctx, sp, "jump to '" + label + "' arity mismatch"),
+}
+
+def lintBlock(
+    ctx: JoinLintCtx,
+    jenv: List JoinEnvEntry,
+    venv: List String,
+    es: List TaggedTerm,
+    inTail: Bool,
+    expectedTy: Option Type
+): Void = match es {
+    Nil -> (),
+    Cons(last, Nil) -> lintTerm(ctx, jenv, venv, last, inTail, expectedTy),
+    Cons(h, rest) -> {
+        lintTerm(ctx, Nil, venv, h, false, None);
+        if (!jlHasError(ctx)) lintBlock(ctx, jenv, venv, rest, inTail, expectedTy)
+    },
+}
+
+def checkExpectedTy(ctx: JoinLintCtx, sp: Span, actualTy: Type, expectedTy: Option Type, what: String): Void =
+    match expectedTy {
+        Some(exp) ->
+            if (!typesEqual(actualTy, exp)) {
+                jlFail(ctx, sp, what + " type mismatch")
+            },
+        None -> (),
+    }
+
+def lintTerm(
+    ctx: JoinLintCtx,
+    jenv: List JoinEnvEntry,
+    venv: List String,
+    tm: TaggedTerm,
+    inTail: Bool,
+    expectedTy: Option Type
+): Void = if (!jlHasError(ctx)) {
+    let tmTy = schemeBody(tm.tscm);
+    match tm.tnode {
+        TmLit(_) -> checkExpectedTy(ctx, tm.tspan, tmTy, expectedTy, "literal"),
+        TmGlobalVar(_) -> checkExpectedTy(ctx, tm.tspan, tmTy, expectedTy, "global"),
+        TmVar(nm) -> {
+            if (hasJoinName(jenv, nm) && !isValBound(venv, nm)) {
+                jlFail(ctx, tm.tspan, "join label '" + nm + "' cannot be used as a first-class value")
+            };
+            checkExpectedTy(ctx, tm.tspan, tmTy, expectedTy, "variable")
+        },
+        TmTuple(es) -> {
+            forEach(es, e -> lintTerm(ctx, Nil, venv, e, false, None));
+            checkExpectedTy(ctx, tm.tspan, tmTy, expectedTy, "tuple")
+        },
+        TmBlock(es) -> match es {
+            Nil -> checkExpectedTy(ctx, tm.tspan, tmTy, expectedTy, "block"),
+            _ -> lintBlock(ctx, jenv, venv, es, inTail, expectedTy),
+        },
+        TmMakeCls(vd, cls, body) -> {
+            forEach(cls.clsFvs, fv -> {
+                if (hasJoinName(jenv, fv) && !isValBound(venv, fv)) {
+                    jlFail(ctx, tm.tspan, "join label '" + fv + "' cannot be captured in closure '" + cls.clsEntry + "'")
+                }
+            });
+            // Closure continuation stays in the same FunDef (lifted body is a separate FunDef).
+            lintTerm(ctx, jenv, bindValName(venv, vd.vname), body, inTail, expectedTy)
+        },
+        TmApplyCls(c, args) -> {
+            lintTerm(ctx, Nil, venv, c, false, None);
+            forEach(args, a -> lintTerm(ctx, Nil, venv, a, false, None));
+            checkExpectedTy(ctx, tm.tspan, tmTy, expectedTy, "closure call")
+        },
+        TmApplyDir(_, args) -> {
+            forEach(args, a -> lintTerm(ctx, Nil, venv, a, false, None));
+            checkExpectedTy(ctx, tm.tspan, tmTy, expectedTy, "call")
+        },
+        TmBin(_, l, r) -> {
+            lintTerm(ctx, Nil, venv, l, false, None);
+            lintTerm(ctx, Nil, venv, r, false, None);
+            checkExpectedTy(ctx, tm.tspan, tmTy, expectedTy, "binary op")
+        },
+        TmUn(_, e) -> {
+            lintTerm(ctx, Nil, venv, e, false, None);
+            checkExpectedTy(ctx, tm.tspan, tmTy, expectedTy, "unary op")
+        },
+        TmGetTag(e) -> {
+            lintTerm(ctx, Nil, venv, e, false, None);
+            checkExpectedTy(ctx, tm.tspan, tmTy, expectedTy, "get-tag")
+        },
+        TmLet(vd, v, b) -> {
+            lintTerm(ctx, Nil, venv, v, false, None);
+            lintTerm(ctx, jenv, bindValName(venv, vd.vname), b, inTail, expectedTy)
+        },
+        TmIf(c, t, e) -> {
+            lintTerm(ctx, Nil, venv, c, false, None);
+            lintTerm(ctx, jenv, venv, t, inTail, expectedTy);
+            lintTerm(ctx, jenv, venv, e, inTail, expectedTy)
+        },
+        TmWhile(c, b) -> {
+            lintTerm(ctx, Nil, venv, c, false, None);
+            lintTerm(ctx, Nil, venv, b, false, None);
+            checkExpectedTy(ctx, tm.tspan, tmTy, expectedTy, "while")
+        },
+        TmMatch(s, arms) -> {
+            lintTerm(ctx, Nil, venv, s, false, None);
+            forEach(arms, (a: CoreArm) -> {
+                let av = bindValNames(venv, patBoundNames(a.caPat, Nil));
+                forEach(a.caGuard, g -> lintTerm(ctx, Nil, av, g, false, None));
+                lintTerm(ctx, jenv, av, a.caBody, inTail, expectedTy)
+            })
+        },
+        TmMakeData(_, _, fs, _, _) -> {
+            forEach(fs, f -> lintTerm(ctx, Nil, venv, f, false, None));
+            checkExpectedTy(ctx, tm.tspan, tmTy, expectedTy, "constructor")
+        },
+        TmJump(label, args) -> {
+            if (!inTail) {
+                jlFail(ctx, tm.tspan, "jump to '" + label + "' must be in strict tail position")
+            } else match lookupJoin(jenv, label) {
+                None -> jlFail(ctx, tm.tspan, "jump to out-of-scope or non-recursive join label '" + label + "'"),
+                Some(entry) -> {
+                    if (listLen(args) != listLen(entry.jeParamTys)) {
+                        jlFail(ctx, tm.tspan, "jump to '" + label + "' arity mismatch: expected " + intToStr(listLen(entry.jeParamTys)) + ", got " + intToStr(listLen(args)))
+                    } else {
+                        checkJumpArgs(ctx, tm.tspan, label, args, entry.jeParamTys, 0, venv)
+                    }
+                },
+            }
+        },
+        TmJoin(js, entryBody) -> {
+            if (js.jsName == "") {
+                jlFail(ctx, tm.tspan, "join label name cannot be empty")
+            };
+            if (!distinctParams(js.jsParams)) {
+                jlFail(ctx, tm.tspan, "join '" + js.jsName + "' has duplicate parameter names")
+            };
+            if (!js.jsIsRec) {
+                match js.jsContract {
+                    Some(_) -> jlFail(ctx, tm.tspan, "non-recursive join '" + js.jsName + "' cannot carry loop contracts"),
+                    None -> (),
+                }
+            };
+            checkExpectedTy(ctx, tm.tspan, tmTy, expectedTy, "join '" + js.jsName + "'");
+            let paramTys = listMap(js.jsParams, (vd: VarDecl) -> schemeBody(vd.vscm));
+            let paramNames = listMap(js.jsParams, (vd: VarDecl) -> vd.vname);
+            let rhsVenv = bindValNames(venv, paramNames);
+            let entry = JoinEnvEntry {
+                jeName: js.jsName,
+                jeParamTys: paramTys,
+                jeRetTy: tmTy,
+                jeIsRec: js.jsIsRec,
+            };
+            let extJenv = Cons(entry, jenv);
+            let rhsJenv = if (js.jsIsRec) extJenv else jenv;
+            eachJoinContract(js.jsContract, c -> lintTerm(ctx, Nil, rhsVenv, c, false, None));
+            // Both jsBody and entryBody may tail-jump (inTail = true) and produce tmTy.
+            lintTerm(ctx, rhsJenv, rhsVenv, js.jsBody, true, Some(tmTy));
+            lintTerm(ctx, extJenv, venv, entryBody, true, Some(tmTy))
+        },
+    }
+}
+
+pub def termHasJoin(tm: TaggedTerm): Bool = match tm.tnode {
+    TmJoin(_, _) -> true,
+    TmJump(_, _) -> true,
+    _ -> anyChild(tm, termHasJoin),
+}
+
+pub def lintJoinTerm(fnName: String, params: List VarDecl, fvs: List VarDecl, body: TaggedTerm): Result Void String = {
+    let ctx = JoinLintCtx { jlFnName: fnName, jlErr: cell None };
+    let initVenv = bindValNames(bindValNames(Nil, listMap(params, (v: VarDecl) -> v.vname)), listMap(fvs, (v: VarDecl) -> v.vname));
+    lintTerm(ctx, Nil, initVenv, body, true, None);
+    match @ctx.jlErr {
+        Some(msg) -> Err(msg),
+        None -> Ok(()),
+    }
+}
+
+pub def lintJoinFnDef(fd: FunDef): Result Void String =
+    if (!termHasJoin(fd.fnBody)) Ok(())
+    else lintJoinTerm(fd.fnName, fd.fnParams, fd.fnFvs, fd.fnBody)
+
+pub def lintJoinProgram(prog: CoreProgram): Result Void String = {
+    let err: Cell (Option String) = cell None;
+    let check = (r: Result Void String) -> match (@err, r) {
+        (None, Err(msg)) -> err <- Some(msg),
+        _ -> (),
+    };
+    forEach(prog.coreFnNames, nm -> if (match @err { None -> true, Some(_) -> false }) {
+        match mapGet(prog.coreFns, nm) {
+            Some(fd) -> check(lintJoinFnDef(fd)),
+            None -> (),
+        }
+    });
+    forEach(prog.coreGlobals, (gv: GlobalValDef) -> if (match @err { None -> true, Some(_) -> false }) {
+        if (termHasJoin(gv.gvInit)) check(lintJoinTerm(gv.gvName, Nil, Nil, gv.gvInit))
+    });
+    match @err {
+        Some(msg) -> Err(msg),
+        None -> Ok(()),
+    }
+}
