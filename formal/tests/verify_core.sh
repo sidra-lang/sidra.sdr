@@ -2413,6 +2413,30 @@ cat > "$TMP_DIR/jp_positive.sdrcore" << 'EOF'
           (jump "$inf" (bin add (var "k") (lit-int 1)))
           (jump "$inf" (var "n"))))
         (lit-int 1)))
+    (fun "jp_let_closed_diverging" () int
+      (let "unused" (joinrec "$again" () (jump "$again") (jump "$again"))
+        (lit-int 42)))
+    (fun "jp_let_ensures_diverging" (("n" int)) int
+      (let "__sdr_res"
+        (joinrec ".tr_loop_300001" ("__tr_lp_n_300002")
+          (block
+            (if (bin geInt (var "__tr_lp_n_300002") (lit-int 0))
+              (lit-unit)
+              (apply-dir "$gs$contract_fail" (lit-str "requires violated")))
+            (jump ".tr_loop_300001" (bin add (var "__tr_lp_n_300002") (lit-int 1))))
+          (jump ".tr_loop_300001" (var "n")))
+        (block
+          (if (bin geInt (var "__sdr_res") (lit-int 0))
+            (lit-unit)
+            (apply-dir "$gs$contract_fail" (lit-str "ensures violated")))
+          (var "__sdr_res"))))
+    (fun "jp_let_direct_ret_diverging" () int
+      (let "__sdr_res" (joinrec "$again" () (jump "$again") (jump "$again"))
+        (block
+          (if (lit-bool true)
+            (lit-unit)
+            (apply-dir "$gs$contract_fail" (lit-str "ensures violated")))
+          (var "__sdr_res"))))
     (fun "jp_stack_cell" () int
       (let "c" (cell-new (lit-int 0))
         (block
@@ -2531,5 +2555,5 @@ if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/jp_vcg_failclosed.sdrcore" > "$TMP_DIR/
     exit 1
 fi
 grep -q 'VCG FAIL-CLOSED' "$TMP_DIR/jp_vcg_failclosed.log"
-echo "PASS [join_points_lean]: Lean sidra-check verified join/joinrec/jump (basic, fallthrough, loop sum, nested break, same-label non-rec shadowing, closed diverging spin & lambda, stack-promoted cell + --eval), rejected all 10 invalid join-point programs, and verified VCG fail-closed on join"
+echo "PASS [join_points_lean]: Lean sidra-check verified join/joinrec/jump (basic, fallthrough, loop sum, nested break, same-label non-rec shadowing, closed diverging spin/lambda/let-rhs/ensures, stack-promoted cell + --eval), rejected all 10 invalid join-point programs, and verified VCG fail-closed on join"
 echo "PASS [vcg_live_cross_verification]: sidra verify --dump-core <-> Lean sidra-check --verify-vcg cross-checked (positive + fail-closed + violated ensures/divZero/entryInv + T1 local cell + T2 Int64 shift/casts + T3 mutual-rec decreases + Z6b shadowed assume + in-place compiler kernels + mixed verified def)"

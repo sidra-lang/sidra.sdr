@@ -886,6 +886,114 @@ private theorem joinCheckTy_sound {Δ : AdtEnv} {Φ : FunEnv} {J1 J2 : JoinCtx} 
     intro τ
     exact ⟨h1 τ, h2 τ⟩
 
+private def inferArgListUseTy (x : Ident) : List Expr → List Ty → Option Ty
+  | [], _ | _, [] => none
+  | .var y :: es, τ :: τs => if y == x then some τ else inferArgListUseTy x es τs
+  | _ :: es, _ :: τs => inferArgListUseTy x es τs
+
+mutual
+/-- Lightweight use-site / expected-type inference for a variable bound to a closed
+    diverging `let` RHS (e.g. a non-terminating `joinrec` wrapped by `ensures` checks).
+    Soundness does not depend on this heuristic: `CheckTy.diverging` is typable at any `τ`,
+    and `checkExprJE` still verifies the `let` body under `extendCtx Γ x τ`. -/
+private def inferVarUseTy (Δ : AdtEnv) (Φ : FunEnv) (x : Ident) (expected : Option Ty) :
+    Expr → Option Ty
+  | .var y => if y == x then expected else none
+  | .bin op e1 e2 =>
+    let (t1, t2, _) := binOpSig op
+    let fromLhs : Option Ty :=
+      match e1 with
+      | .var y => if y == x then some t1 else none
+      | _ => none
+    let fromRhs : Option Ty :=
+      match e2 with
+      | .var y => if y == x then some t2 else none
+      | _ => none
+    fromLhs.orElse fun _ =>
+      fromRhs.orElse fun _ =>
+        (inferVarUseTy Δ Φ x none e1).orElse fun _ => inferVarUseTy Δ Φ x none e2
+  | .un op e =>
+    let fromArg : Option Ty :=
+      match e with
+      | .var y => if y == x then some (unOpSig op).1 else none
+      | _ => none
+    fromArg.orElse fun _ => inferVarUseTy Δ Φ x none e
+  | .applyDir name args =>
+    let fromSig : Option Ty := match Φ name with
+      | some fd => inferArgListUseTy x args (fd.params.map Prod.snd)
+      | none => none
+    fromSig.orElse fun _ => inferVarUseTyList Δ Φ x args
+  | .makeData adt tag es =>
+    let fromCtor : Option Ty := match lookupVariant Δ adt tag with
+      | some flds => inferArgListUseTy x es flds
+      | none => none
+    fromCtor.orElse fun _ => inferVarUseTyList Δ Φ x es
+  | .if_ c t e =>
+    let fromC : Option Ty := match c with
+      | .var y => if y == x then some Ty.bool else none
+      | _ => none
+    fromC.orElse fun _ =>
+      (inferVarUseTy Δ Φ x none c).orElse fun _ =>
+        (inferVarUseTy Δ Φ x expected t).orElse fun _ => inferVarUseTy Δ Φ x expected e
+  | .while_ c b =>
+    let fromC : Option Ty := match c with
+      | .var y => if y == x then some Ty.bool else none
+      | _ => none
+    fromC.orElse fun _ =>
+      (inferVarUseTy Δ Φ x none c).orElse fun _ => inferVarUseTy Δ Φ x none b
+  | .block [] => none
+  | .block [e] => inferVarUseTy Δ Φ x expected e
+  | .block (e1 :: e2 :: es) =>
+    (inferVarUseTy Δ Φ x none e1).orElse fun _ => inferVarUseTy Δ Φ x expected (.block (e2 :: es))
+  | .let_ y e1 e2 =>
+    (inferVarUseTy Δ Φ x none e1).orElse fun _ =>
+      if y == x then none else inferVarUseTy Δ Φ x expected e2
+  | .lam _ ps ret body =>
+    if ps.any (fun p => p.1 == x) then none else inferVarUseTy Δ Φ x (some ret) body
+  | .join _ _ ps jsBody entryBody =>
+    (inferVarUseTy Δ Φ x expected entryBody).orElse fun _ =>
+      if ps.contains x then none else inferVarUseTy Δ Φ x expected jsBody
+  | .match_ scrut arms =>
+    let fromScrut : Option Ty := match scrut with
+      | .var y =>
+        if y == x then
+          match arms with
+          | (.ctor adt _ _, _) :: _ => some (Ty.adt adt)
+          | (.lit l, _) :: _ => some (checkLit l)
+          | _ => none
+        else none
+      | _ => none
+    fromScrut.orElse fun _ =>
+      (inferVarUseTy Δ Φ x none scrut).orElse fun _ => inferVarUseTyArms Δ Φ x expected arms
+  | .apply fn args =>
+    (inferVarUseTy Δ Φ x none fn).orElse fun _ => inferVarUseTyList Δ Φ x args
+  | .tuple es | .concPrim _ es | .jump _ es => inferVarUseTyList Δ Φ x es
+  | .getTag e | .cellNew e | .cellGet e | .spawn e | .await e => inferVarUseTy Δ Φ x none e
+  | .cellSet e1 e2 =>
+    (inferVarUseTy Δ Φ x none e1).orElse fun _ => inferVarUseTy Δ Φ x none e2
+  | _ => none
+termination_by e => sizeOf e
+
+private def inferVarUseTyList (Δ : AdtEnv) (Φ : FunEnv) (x : Ident) : List Expr → Option Ty
+  | [] => none
+  | e :: es => (inferVarUseTy Δ Φ x none e).orElse fun _ => inferVarUseTyList Δ Φ x es
+termination_by es => sizeOf es
+
+private def inferVarUseTyArms (Δ : AdtEnv) (Φ : FunEnv) (x : Ident) (expected : Option Ty) :
+    List (Pat × Expr) → Option Ty
+  | [] => none
+  | (p, body) :: rest =>
+    let here :=
+      if (patBoundNames p).contains x then none
+      else inferVarUseTy Δ Φ x expected body
+    here.orElse fun _ => inferVarUseTyArms Δ Φ x expected rest
+termination_by arms => sizeOf arms
+end
+
+private def inferDivergingVarTy (Δ : AdtEnv) (Φ : FunEnv) (expected : Option Ty)
+    (x : Ident) (body : Expr) : Ty :=
+  (inferVarUseTy Δ Φ x expected body).getD .void
+
 mutual
 def inferJoinParamTys (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (lbl : Ident)
     (Γ : Ctx) : Expr → Option (List Ty)
@@ -899,15 +1007,18 @@ def inferJoinParamTys (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (lbl :
   | .block [e] => inferJoinParamTys Δ Φ sendAdts lbl Γ e
   | .block (_ :: e2 :: es) => inferJoinParamTys Δ Φ sendAdts lbl Γ (.block (e2 :: es))
   | .let_ x e1 e2 =>
-    match checkExprJ Δ Φ sendAdts emptyJoinCtx Γ e1 with
+    match checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ e1 with
     | .ok (.concrete τ1) => inferJoinParamTys Δ Φ sendAdts lbl (extendCtx Γ x τ1) e2
+    | .ok .diverging =>
+      let τ1 := inferDivergingVarTy Δ Φ none x e2
+      inferJoinParamTys Δ Φ sendAdts lbl (extendCtx Γ x τ1) e2
     | _ => none
   | .if_ _ t e =>
     mergeParamTysOpt
       (inferJoinParamTys Δ Φ sendAdts lbl Γ t)
       (inferJoinParamTys Δ Φ sendAdts lbl Γ e)
   | .match_ scrut arms =>
-    match checkExprJ Δ Φ sendAdts emptyJoinCtx Γ scrut with
+    match checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ scrut with
     | .ok (.concrete τs) => inferJoinParamTysArms Δ Φ sendAdts lbl Γ τs arms
     | _ => none
   | .join isRec2 l2 ps2 jsBody2 entryBody2 =>
@@ -943,8 +1054,8 @@ def inferJoinParamTysArms (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (l
     mergeParamTysOpt here (inferJoinParamTysArms Δ Φ sendAdts lbl Γ τs rest)
 termination_by arms => sizeOf arms
 
-def checkExprJ (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (J : JoinCtx) (Γ : Ctx) :
-    Expr → Except String CheckTy
+def checkExprJE (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (expected : Option Ty)
+    (J : JoinCtx) (Γ : Ctx) : Expr → Except String CheckTy
   | .lit l => .ok (.concrete (checkLit l))
   | .var x =>
     match Γ x with
@@ -958,14 +1069,14 @@ def checkExprJ (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (J : JoinCtx)
     | .ok τs => .ok (.concrete (.tuple τs))
     | .error e => .error e
   | .block [] => .ok (.concrete .void)
-  | .block [e] => checkExprJ Δ Φ sendAdts J Γ e
+  | .block [e] => checkExprJE Δ Φ sendAdts expected J Γ e
   | .block (e1 :: e2 :: es) =>
-    match checkExprJ Δ Φ sendAdts emptyJoinCtx Γ e1 with
+    match checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ e1 with
     | .error err => .error err
-    | .ok (.concrete _) => checkExprJ Δ Φ sendAdts J Γ (.block (e2 :: es))
+    | .ok (.concrete _) => checkExprJE Δ Φ sendAdts expected J Γ (.block (e2 :: es))
     | .ok .diverging => .error "non-tail jump not allowed in block prefix"
   | .lam m ps ret body =>
-    match checkExprJ Δ Φ sendAdts emptyJoinCtx (extendMany Γ ps) body with
+    match checkExprJE Δ Φ sendAdts (some ret) emptyJoinCtx (extendMany Γ ps) body with
     | .error err => .error err
     | .ok ctb =>
       let bodyOk := match ctb with
@@ -980,7 +1091,7 @@ def checkExprJ (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (J : JoinCtx)
           | .ok () => .ok (.concrete (.fn .shared (ps.map Prod.snd) ret))
       else .error s!"lambda return type mismatch: expected {repr ret}, got {repr ctb}"
   | .apply fn args =>
-    match checkExprJ Δ Φ sendAdts emptyJoinCtx Γ fn with
+    match checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ fn with
     | .error err => .error err
     | .ok (.concrete (.fn _ paramTys ret)) =>
       match checkExprList Δ Φ sendAdts Γ args with
@@ -999,10 +1110,10 @@ def checkExprJ (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (J : JoinCtx)
         if tyListSub argTys (fd.params.map Prod.snd) then .ok (.concrete fd.retTy)
         else .error s!"direct call '{name}' argument mismatch: expected {repr (fd.params.map Prod.snd)}, got {repr argTys}"
   | .bin op e1 e2 =>
-    match checkExprJ Δ Φ sendAdts emptyJoinCtx Γ e1 with
+    match checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ e1 with
     | .error err => .error err
     | .ok (.concrete τ1) =>
-      match checkExprJ Δ Φ sendAdts emptyJoinCtx Γ e2 with
+      match checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ e2 with
       | .error err => .error err
       | .ok (.concrete τ2) =>
         match checkBinOp op τ1 τ2 with
@@ -1011,7 +1122,7 @@ def checkExprJ (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (J : JoinCtx)
       | .ok .diverging => .error "non-tail jump in binary op rhs"
     | .ok .diverging => .error "non-tail jump in binary op lhs"
   | .un op e =>
-    match checkExprJ Δ Φ sendAdts emptyJoinCtx Γ e with
+    match checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ e with
     | .error err => .error err
     | .ok (.concrete τ1) =>
       match checkUnOp op τ1 with
@@ -1019,26 +1130,31 @@ def checkExprJ (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (J : JoinCtx)
       | .ok τr => .ok (.concrete τr)
     | .ok .diverging => .error "non-tail jump in unary op"
   | .let_ x e1 e2 =>
-    match checkExprJ Δ Φ sendAdts emptyJoinCtx Γ e1 with
+    -- `e1` is checked under `emptyJoinCtx`, so any escaping jump to an enclosing join label
+    -- is rejected at `Expr.jump`. A closed diverging `e1` (e.g. a non-terminating `joinrec`
+    -- wrapped by `ensures` checks) inhabits any type `τ1`, inferred from `e2` (default `.void`).
+    match checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ e1 with
     | .error err => .error err
-    | .ok (.concrete τ1) => checkExprJ Δ Φ sendAdts J (extendCtx Γ x τ1) e2
-    | .ok .diverging => .error "non-tail jump in let rhs"
+    | .ok (.concrete τ1) => checkExprJE Δ Φ sendAdts expected J (extendCtx Γ x τ1) e2
+    | .ok .diverging =>
+      let τ1 := inferDivergingVarTy Δ Φ expected x e2
+      checkExprJE Δ Φ sendAdts expected J (extendCtx Γ x τ1) e2
   | .if_ c t e =>
-    match checkExprJ Δ Φ sendAdts emptyJoinCtx Γ c with
+    match checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ c with
     | .error err => .error err
     | .ok (.concrete .bool) =>
-      match checkExprJ Δ Φ sendAdts J Γ t with
+      match checkExprJE Δ Φ sendAdts expected J Γ t with
       | .error err => .error err
       | .ok ct =>
-        match checkExprJ Δ Φ sendAdts J Γ e with
+        match checkExprJE Δ Φ sendAdts expected J Γ e with
         | .error err => .error err
         | .ok ce => joinCheckTy ct ce "if branch mismatch"
     | .ok other => .error s!"if condition must be Bool, got {repr other}"
   | .while_ c b =>
-    match checkExprJ Δ Φ sendAdts emptyJoinCtx Γ c with
+    match checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ c with
     | .error err => .error err
     | .ok (.concrete .bool) =>
-      match checkExprJ Δ Φ sendAdts emptyJoinCtx Γ b with
+      match checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ b with
       | .error err => .error err
       | .ok (.concrete _) => .ok (.concrete .void)
       | .ok .diverging => .error "non-tail jump in while body"
@@ -1063,10 +1179,10 @@ def checkExprJ (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (J : JoinCtx)
         if ps.length == paramTys.length then
           let extJ := extendJoinCtx J lbl paramTys
           let rhsJ := if isRec then extJ else J
-          match checkExprJ Δ Φ sendAdts rhsJ (extendMany Γ (ps.zip paramTys)) jsBody with
+          match checkExprJE Δ Φ sendAdts expected rhsJ (extendMany Γ (ps.zip paramTys)) jsBody with
           | .error err => .error err
           | .ok cjs =>
-            match checkExprJ Δ Φ sendAdts extJ Γ entryBody with
+            match checkExprJE Δ Φ sendAdts expected extJ Γ entryBody with
             | .error err => .error err
             | .ok centry => joinCheckTy cjs centry s!"join '{lbl}' result mismatch"
         else
@@ -1081,12 +1197,12 @@ def checkExprJ (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (J : JoinCtx)
         if tyListSub argTys paramTys then .ok .diverging
         else .error s!"jump to '{lbl}' argument mismatch: expected {repr paramTys}, got {repr argTys}"
   | .match_ scrut arms =>
-    match checkExprJ Δ Φ sendAdts emptyJoinCtx Γ scrut with
+    match checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ scrut with
     | .error err => .error err
     | .ok (.concrete τs) =>
       match arms with
       | [] => .error "empty match expression"
-      | a :: rest => checkArmsJ Δ Φ sendAdts J Γ τs (a :: rest)
+      | a :: rest => checkArmsJE Δ Φ sendAdts expected J Γ τs (a :: rest)
     | .ok .diverging => .error "non-tail jump in match scrutinee"
   | .makeData adt tag es =>
     match lookupVariant Δ adt tag with
@@ -1098,25 +1214,25 @@ def checkExprJ (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (J : JoinCtx)
         if tyListSub argTys flds then .ok (.concrete (.adt adt))
         else .error s!"constructor {adt}#{tag} field mismatch: expected {repr flds}, got {repr argTys}"
   | .getTag e =>
-    match checkExprJ Δ Φ sendAdts emptyJoinCtx Γ e with
+    match checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ e with
     | .error err => .error err
     | .ok (.concrete (.adt _)) => .ok (.concrete .int)
     | .ok other => .error s!"getTag expects ADT, got {repr other}"
   | .cellNew e =>
-    match checkExprJ Δ Φ sendAdts emptyJoinCtx Γ e with
+    match checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ e with
     | .error err => .error err
     | .ok (.concrete τ) => .ok (.concrete (.cell τ))
     | .ok .diverging => .error "non-tail jump in cellNew"
   | .cellGet e =>
-    match checkExprJ Δ Φ sendAdts emptyJoinCtx Γ e with
+    match checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ e with
     | .error err => .error err
     | .ok (.concrete (.cell τ)) => .ok (.concrete τ)
     | .ok other => .error s!"cellGet expects Cell, got {repr other}"
   | .cellSet e1 e2 =>
-    match checkExprJ Δ Φ sendAdts emptyJoinCtx Γ e1 with
+    match checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ e1 with
     | .error err => .error err
     | .ok (.concrete (.cell τ)) =>
-      match checkExprJ Δ Φ sendAdts emptyJoinCtx Γ e2 with
+      match checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ e2 with
       | .error err => .error err
       | .ok (.concrete τ2) =>
         if tySub τ2 τ then .ok (.concrete .void)
@@ -1124,7 +1240,7 @@ def checkExprJ (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (J : JoinCtx)
       | .ok .diverging => .error "non-tail jump in cellSet rhs"
     | .ok other => .error s!"cellSet expects Cell, got {repr other}"
   | .spawn fn =>
-    match checkExprJ Δ Φ sendAdts emptyJoinCtx Γ fn with
+    match checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ fn with
     | .error err => .error err
     | .ok (.concrete (.fn .shared [] τ)) =>
       if tySendInList sendAdts τ then .ok (.concrete (.task τ))
@@ -1133,7 +1249,7 @@ def checkExprJ (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (J : JoinCtx)
       .error "cannot spawn a 'local' closure (captures non-Send thread-local state)"
     | .ok other => .error s!"spawn expects 0-arg shared function, got {repr other}"
   | .await e =>
-    match checkExprJ Δ Φ sendAdts emptyJoinCtx Γ e with
+    match checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ e with
     | .error err => .error err
     | .ok (.concrete (.task τ)) =>
       if tySendInList sendAdts τ then .ok (.concrete τ)
@@ -1153,7 +1269,7 @@ def checkExprList (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (Γ : Ctx)
     List Expr → Except String (List Ty)
   | [] => .ok []
   | e :: es =>
-    match checkExprJ Δ Φ sendAdts emptyJoinCtx Γ e with
+    match checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ e with
     | .error err => .error err
     | .ok .diverging => .error "non-tail jump in argument list"
     | .ok (.concrete τ) =>
@@ -1162,21 +1278,29 @@ def checkExprList (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (Γ : Ctx)
       | .ok τs => .ok (τ :: τs)
 termination_by es => sizeOf es
 
-def checkArmsJ (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (J : JoinCtx) (Γ : Ctx) (τs : Ty) :
-    List (Pat × Expr) → Except String CheckTy
+def checkArmsJE (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (expected : Option Ty)
+    (J : JoinCtx) (Γ : Ctx) (τs : Ty) : List (Pat × Expr) → Except String CheckTy
   | [] => .ok .diverging
   | (p, body) :: rest =>
     match checkPat Δ p τs with
     | .error err => .error err
     | .ok bs =>
-      match checkExprJ Δ Φ sendAdts J (extendMany Γ bs) body with
+      match checkExprJE Δ Φ sendAdts expected J (extendMany Γ bs) body with
       | .error err => .error err
       | .ok cb =>
-        match checkArmsJ Δ Φ sendAdts J Γ τs rest with
+        match checkArmsJE Δ Φ sendAdts expected J Γ τs rest with
         | .error err => .error err
         | .ok crest => joinCheckTy cb crest "match arm type mismatch"
 termination_by arms => sizeOf arms
 end
+
+def checkExprJ (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (J : JoinCtx) (Γ : Ctx)
+    (e : Expr) : Except String CheckTy :=
+  checkExprJE Δ Φ sendAdts none J Γ e
+
+def checkArmsJ (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (J : JoinCtx) (Γ : Ctx)
+    (τs : Ty) (arms : List (Pat × Expr)) : Except String CheckTy :=
+  checkArmsJE Δ Φ sendAdts none J Γ τs arms
 
 def checkExpr (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (Γ : Ctx) (e : Expr) :
     Except String Ty :=
@@ -1188,55 +1312,56 @@ def checkExpr (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (Γ : Ctx) (e 
 /-! ## Soundness Proof of Executable Type Checker -/
 
 mutual
-theorem checkExprJ_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {J : JoinCtx} {Γ : Ctx}
+theorem checkExprJE_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident}
+    {expected : Option Ty} {J : JoinCtx} {Γ : Ctx}
     {e : Expr} {ct : CheckTy}
     (hcl : checkSendAdtsClosed Δ sendAdts = true)
-    (h : checkExprJ Δ Φ sendAdts J Γ e = .ok ct) : ct.satisfies Δ Φ J Γ e := by
+    (h : checkExprJE Δ Φ sendAdts expected J Γ e = .ok ct) : ct.satisfies Δ Φ J Γ e := by
   cases e with
   | lit l =>
-    simp only [checkExprJ, Except.ok.injEq] at h
+    simp only [checkExprJE, Except.ok.injEq] at h
     subst h; exact .lit (checkLit_sound l)
   | var x =>
-    simp only [checkExprJ] at h
+    simp only [checkExprJE] at h
     cases hx : Γ x with
     | none => simp only [hx] at h; cases h
     | some τ0 => simp only [hx] at h; cases h; exact .var hx (TySub.refl _)
-  | loc _ => simp [checkExprJ] at h
-  | taskRef _ => simp [checkExprJ] at h
-  | syncRef _ _ => simp [checkExprJ] at h
+  | loc _ => simp [checkExprJE] at h
+  | taskRef _ => simp [checkExprJE] at h
+  | syncRef _ _ => simp [checkExprJE] at h
   | tuple es =>
-    simp only [checkExprJ] at h
+    simp only [checkExprJE] at h
     cases hts : checkExprList Δ Φ sendAdts Γ es with
     | error _ => simp only [hts] at h; cases h
     | ok τs => simp only [hts] at h; cases h; exact .tuple (checkExprList_sound hcl hts)
   | block es =>
     cases es with
-    | nil => simp only [checkExprJ, Except.ok.injEq] at h; subst h; exact .blockEmpty
+    | nil => simp only [checkExprJE, Except.ok.injEq] at h; subst h; exact .blockEmpty
     | cons e1 rest =>
       cases rest with
       | nil =>
-        simp only [checkExprJ] at h
-        have h1 := checkExprJ_sound hcl h
+        simp only [checkExprJE] at h
+        have h1 := checkExprJE_sound hcl h
         cases ct with
         | concrete τ => exact .blockSingle h1
         | diverging => intro τ; exact .blockSingle (h1 τ)
       | cons e2 tail =>
-        simp only [checkExprJ] at h
-        cases h1 : checkExprJ Δ Φ sendAdts emptyJoinCtx Γ e1 with
+        simp only [checkExprJE] at h
+        cases h1 : checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ e1 with
         | error _ => simp only [h1] at h; cases h
         | ok ct1 =>
           cases ct1 with
           | diverging => simp only [h1] at h; cases h
           | concrete τ1 =>
             simp only [h1] at h
-            have hs1 : HasType Δ Φ [] emptyTaskTy Γ e1 τ1 := checkExprJ_sound hcl h1
-            have hs2 := checkExprJ_sound hcl h
+            have hs1 : HasType Δ Φ [] emptyTaskTy Γ e1 τ1 := checkExprJE_sound hcl h1
+            have hs2 := checkExprJE_sound hcl h
             cases ct with
             | concrete τ => exact .blockCons hs1 hs2
             | diverging => intro τ; exact .blockCons hs1 (hs2 τ)
   | lam m ps ret body =>
-    unfold checkExprJ at h
-    cases hb : checkExprJ Δ Φ sendAdts emptyJoinCtx (extendMany Γ ps) body with
+    unfold checkExprJE at h
+    cases hb : checkExprJE Δ Φ sendAdts (some ret) emptyJoinCtx (extendMany Γ ps) body with
     | error _ => rw [hb] at h; cases h
     | ok ctb =>
       rw [hb] at h
@@ -1251,12 +1376,12 @@ theorem checkExprJ_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {J 
         cases ctb with
         | diverging =>
           dsimp only at h
-          exact ⟨checkExprJ_sound hcl hb ret, h⟩
+          exact ⟨checkExprJE_sound hcl hb ret, h⟩
         | concrete τb =>
           dsimp only at h
           split at h
           · rename_i hsub
-            exact ⟨typing_sub (tySub_sound hsub) (checkExprJ_sound hcl hb), h⟩
+            exact ⟨typing_sub (tySub_sound hsub) (checkExprJE_sound hcl hb), h⟩
           · cases h
       rcases hbody with ⟨hbody, hm⟩
       cases m
@@ -1274,8 +1399,8 @@ theorem checkExprJ_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {J 
           exact .lam (.refl .shared) (TyListSub.refl _) (TySub.refl _) hbody
             (fun _ => ⟨checkSharedFvs_sound hcl hfv, exprLocs_empty_of_empty_store hbody⟩)
   | apply fn args =>
-    simp only [checkExprJ] at h
-    cases hfn : checkExprJ Δ Φ sendAdts emptyJoinCtx Γ fn with
+    simp only [checkExprJE] at h
+    cases hfn : checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ fn with
     | error _ => simp only [hfn] at h; cases h
     | ok ctfn =>
       cases ctfn with
@@ -1291,12 +1416,12 @@ theorem checkExprJ_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {J 
           split at h
           · rename_i hsub
             cases h
-            exact .apply (checkExprJ_sound hcl hfn)
+            exact .apply (checkExprJE_sound hcl hfn)
               (typingList_sub (tyListSub_sound hsub) (checkExprList_sound hcl hargs))
               (TySub.refl _)
           · cases h
   | applyDir name args =>
-    simp only [checkExprJ] at h
+    simp only [checkExprJE] at h
     cases hf : Φ name with
     | none => simp only [hf] at h; cases h
     | some fd =>
@@ -1313,15 +1438,15 @@ theorem checkExprJ_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {J 
             (TySub.refl _)
         · cases h
   | bin op e1 e2 =>
-    simp only [checkExprJ] at h
-    cases h1 : checkExprJ Δ Φ sendAdts emptyJoinCtx Γ e1 with
+    simp only [checkExprJE] at h
+    cases h1 : checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ e1 with
     | error _ => simp only [h1] at h; cases h
     | ok ct1 =>
       cases ct1 with
       | diverging => simp only [h1] at h; cases h
       | concrete τ1 =>
         simp only [h1] at h
-        cases h2 : checkExprJ Δ Φ sendAdts emptyJoinCtx Γ e2 with
+        cases h2 : checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ e2 with
         | error _ => simp only [h2] at h; cases h
         | ok ct2 =>
           cases ct2 with
@@ -1332,10 +1457,10 @@ theorem checkExprJ_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {J 
             | error _ => simp only [hbin] at h; cases h
             | ok τr =>
               simp only [hbin] at h; cases h
-              exact .bin (checkBinOp_sound hbin) (checkExprJ_sound hcl h1) (checkExprJ_sound hcl h2)
+              exact .bin (checkBinOp_sound hbin) (checkExprJE_sound hcl h1) (checkExprJE_sound hcl h2)
   | un op e1 =>
-    simp only [checkExprJ] at h
-    cases h1 : checkExprJ Δ Φ sendAdts emptyJoinCtx Γ e1 with
+    simp only [checkExprJE] at h
+    cases h1 : checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ e1 with
     | error _ => simp only [h1] at h; cases h
     | ok ct1 =>
       cases ct1 with
@@ -1346,24 +1471,31 @@ theorem checkExprJ_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {J 
         | error _ => simp only [hun] at h; cases h
         | ok τr =>
           simp only [hun] at h; cases h
-          exact .un (checkUnOp_sound hun) (checkExprJ_sound hcl h1)
+          exact .un (checkUnOp_sound hun) (checkExprJE_sound hcl h1)
   | let_ x e1 e2 =>
-    simp only [checkExprJ] at h
-    cases h1 : checkExprJ Δ Φ sendAdts emptyJoinCtx Γ e1 with
+    simp only [checkExprJE] at h
+    cases h1 : checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ e1 with
     | error _ => simp only [h1] at h; cases h
     | ok ct1 =>
       cases ct1 with
-      | diverging => simp only [h1] at h; cases h
+      | diverging =>
+        simp only [h1] at h
+        let τ1 := inferDivergingVarTy Δ Φ expected x e2
+        have hs1 : HasType Δ Φ [] emptyTaskTy Γ e1 τ1 := checkExprJE_sound hcl h1 τ1
+        have hs2 := checkExprJE_sound hcl h
+        cases ct with
+        | concrete τ => exact .let_ hs1 hs2
+        | diverging => intro τ; exact .let_ hs1 (hs2 τ)
       | concrete τ1 =>
         simp only [h1] at h
-        have hs1 : HasType Δ Φ [] emptyTaskTy Γ e1 τ1 := checkExprJ_sound hcl h1
-        have hs2 := checkExprJ_sound hcl h
+        have hs1 : HasType Δ Φ [] emptyTaskTy Γ e1 τ1 := checkExprJE_sound hcl h1
+        have hs2 := checkExprJE_sound hcl h
         cases ct with
         | concrete τ => exact .let_ hs1 hs2
         | diverging => intro τ; exact .let_ hs1 (hs2 τ)
   | if_ c t e2 =>
-    simp only [checkExprJ] at h
-    cases hc : checkExprJ Δ Φ sendAdts emptyJoinCtx Γ c with
+    simp only [checkExprJE] at h
+    cases hc : checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ c with
     | error _ => simp only [hc] at h; cases h
     | ok ctc =>
       cases ctc with
@@ -1371,22 +1503,22 @@ theorem checkExprJ_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {J 
       | concrete τc =>
         simp only [hc] at h
         cases τc <;> try cases h
-        cases ht : checkExprJ Δ Φ sendAdts J Γ t with
+        cases ht : checkExprJE Δ Φ sendAdts expected J Γ t with
         | error _ => simp only [ht] at h; cases h
         | ok ct1 =>
           simp only [ht] at h
-          cases he : checkExprJ Δ Φ sendAdts J Γ e2 with
+          cases he : checkExprJE Δ Φ sendAdts expected J Γ e2 with
           | error _ => simp only [he] at h; cases h
           | ok ce1 =>
             simp only [he] at h
-            have hsc : HasType Δ Φ [] emptyTaskTy Γ c .bool := checkExprJ_sound hcl hc
-            have hjoined := joinCheckTy_sound h (checkExprJ_sound hcl ht) (checkExprJ_sound hcl he)
+            have hsc : HasType Δ Φ [] emptyTaskTy Γ c .bool := checkExprJE_sound hcl hc
+            have hjoined := joinCheckTy_sound h (checkExprJE_sound hcl ht) (checkExprJE_sound hcl he)
             cases ct with
             | concrete τ => exact .if_ hsc hjoined.1 hjoined.2
             | diverging => intro τ; exact .if_ hsc (hjoined τ).1 (hjoined τ).2
   | while_ c b =>
-    simp only [checkExprJ] at h
-    cases hc : checkExprJ Δ Φ sendAdts emptyJoinCtx Γ c with
+    simp only [checkExprJE] at h
+    cases hc : checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ c with
     | error _ => simp only [hc] at h; cases h
     | ok ctc =>
       cases ctc with
@@ -1394,16 +1526,16 @@ theorem checkExprJ_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {J 
       | concrete τc =>
         simp only [hc] at h
         cases τc <;> try cases h
-        cases hb : checkExprJ Δ Φ sendAdts emptyJoinCtx Γ b with
+        cases hb : checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ b with
         | error _ => simp only [hb] at h; cases h
         | ok ctb =>
           cases ctb with
           | diverging => simp only [hb] at h; cases h
           | concrete τb =>
             simp only [hb] at h; cases h
-            exact .while_ (checkExprJ_sound hcl hc) (checkExprJ_sound hcl hb)
+            exact .while_ (checkExprJE_sound hcl hc) (checkExprJE_sound hcl hb)
   | join isRec lbl ps jsBody entryBody =>
-    unfold checkExprJ at h
+    unfold checkExprJE at h
     dsimp only at h
     cases hlbl : (lbl == "")
     · simp only [hlbl, Bool.false_eq_true, ↓reduceIte] at h
@@ -1419,23 +1551,23 @@ theorem checkExprJ_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {J 
           split at h
           · rename_i hlen
             have hlenEq : ps.length = paramTys.length := beq_iff_eq.mp hlen
-            cases hjs : checkExprJ Δ Φ sendAdts (if isRec then extendJoinCtx J lbl paramTys else J)
+            cases hjs : checkExprJE Δ Φ sendAdts expected (if isRec then extendJoinCtx J lbl paramTys else J)
                 (extendMany Γ (ps.zip paramTys)) jsBody with
             | error _ => rw [hjs] at h; cases h
             | ok cjs =>
               rw [hjs] at h; dsimp only at h
-              cases hent : checkExprJ Δ Φ sendAdts (extendJoinCtx J lbl paramTys) Γ entryBody with
+              cases hent : checkExprJE Δ Φ sendAdts expected (extendJoinCtx J lbl paramTys) Γ entryBody with
               | error _ => rw [hent] at h; cases h
               | ok cent =>
                 rw [hent] at h; dsimp only at h
-                have hjoined := joinCheckTy_sound h (checkExprJ_sound hcl hjs) (checkExprJ_sound hcl hent)
+                have hjoined := joinCheckTy_sound h (checkExprJE_sound hcl hjs) (checkExprJE_sound hcl hent)
                 cases ct with
                 | concrete τ => exact .join hlblNe hpsNd hlenEq hjoined.1 hjoined.2
                 | diverging => intro τ; exact .join hlblNe hpsNd hlenEq (hjoined τ).1 (hjoined τ).2
           · cases h
     · rw [hlbl] at h; cases h
   | jump lbl args =>
-    simp only [checkExprJ] at h
+    simp only [checkExprJE] at h
     cases hlbl : J lbl with
     | none => simp only [hlbl] at h; cases h
     | some paramTys =>
@@ -1451,8 +1583,8 @@ theorem checkExprJ_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {J 
           exact .jump τ hlbl (typingList_sub (tyListSub_sound hsub) (checkExprList_sound hcl hargs))
         · cases h
   | match_ scrut arms =>
-    simp only [checkExprJ] at h
-    cases hs : checkExprJ Δ Φ sendAdts emptyJoinCtx Γ scrut with
+    simp only [checkExprJE] at h
+    cases hs : checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ scrut with
     | error _ => simp only [hs] at h; cases h
     | ok cts =>
       cases cts with
@@ -1462,13 +1594,13 @@ theorem checkExprJ_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {J 
         cases arms with
         | nil => cases h
         | cons arm rest =>
-          have hscr : HasType Δ Φ [] emptyTaskTy Γ scrut τs := checkExprJ_sound hcl hs
-          have harms := checkArmsJ_sound hcl h
+          have hscr : HasType Δ Φ [] emptyTaskTy Γ scrut τs := checkExprJE_sound hcl hs
+          have harms := checkArmsJE_sound hcl h
           cases ct with
           | concrete τ => exact .match_ hscr harms
           | diverging => intro τ; exact .match_ hscr (harms τ)
   | makeData adt tag es =>
-    simp only [checkExprJ] at h
+    simp only [checkExprJE] at h
     cases hlv : lookupVariant Δ adt tag with
     | none => simp only [hlv] at h; cases h
     | some flds =>
@@ -1483,8 +1615,8 @@ theorem checkExprJ_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {J 
           exact .makeData hlv (typingList_sub (tyListSub_sound hsub) (checkExprList_sound hcl hes))
         · cases h
   | getTag e1 =>
-    simp only [checkExprJ] at h
-    cases h1 : checkExprJ Δ Φ sendAdts emptyJoinCtx Γ e1 with
+    simp only [checkExprJE] at h
+    cases h1 : checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ e1 with
     | error _ => simp only [h1] at h; cases h
     | ok ct1 =>
       cases ct1 with
@@ -1492,20 +1624,20 @@ theorem checkExprJ_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {J 
       | concrete τ1 =>
         simp only [h1] at h
         cases τ1 <;> try cases h
-        exact .getTag (checkExprJ_sound hcl h1)
+        exact .getTag (checkExprJE_sound hcl h1)
   | cellNew e1 =>
-    simp only [checkExprJ] at h
-    cases h1 : checkExprJ Δ Φ sendAdts emptyJoinCtx Γ e1 with
+    simp only [checkExprJE] at h
+    cases h1 : checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ e1 with
     | error _ => simp only [h1] at h; cases h
     | ok ct1 =>
       cases ct1 with
       | diverging => simp only [h1] at h; cases h
       | concrete τ1 =>
         simp only [h1] at h; cases h
-        exact .cellNew (checkExprJ_sound hcl h1)
+        exact .cellNew (checkExprJE_sound hcl h1)
   | cellGet e1 =>
-    simp only [checkExprJ] at h
-    cases h1 : checkExprJ Δ Φ sendAdts emptyJoinCtx Γ e1 with
+    simp only [checkExprJE] at h
+    cases h1 : checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ e1 with
     | error _ => simp only [h1] at h; cases h
     | ok ct1 =>
       cases ct1 with
@@ -1513,10 +1645,10 @@ theorem checkExprJ_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {J 
       | concrete τ1 =>
         simp only [h1] at h
         cases τ1 <;> try cases h
-        exact .cellGet (checkExprJ_sound hcl h1) (TySub.refl _)
+        exact .cellGet (checkExprJE_sound hcl h1) (TySub.refl _)
   | cellSet e1 e2 =>
-    simp only [checkExprJ] at h
-    cases h1 : checkExprJ Δ Φ sendAdts emptyJoinCtx Γ e1 with
+    simp only [checkExprJE] at h
+    cases h1 : checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ e1 with
     | error _ => simp only [h1] at h; cases h
     | ok ct1 =>
       cases ct1 with
@@ -1525,7 +1657,7 @@ theorem checkExprJ_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {J 
         simp only [h1] at h
         cases τ1 <;> try cases h
         rename_i τelem
-        cases h2 : checkExprJ Δ Φ sendAdts emptyJoinCtx Γ e2 with
+        cases h2 : checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ e2 with
         | error _ => simp only [h2] at h; cases h
         | ok ct2 =>
           cases ct2 with
@@ -1535,12 +1667,12 @@ theorem checkExprJ_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {J 
             split at h
             · rename_i hsub
               cases h
-              exact .cellSet (checkExprJ_sound hcl h1)
-                (typing_sub (tySub_sound hsub) (checkExprJ_sound hcl h2))
+              exact .cellSet (checkExprJE_sound hcl h1)
+                (typing_sub (tySub_sound hsub) (checkExprJE_sound hcl h2))
             · cases h
   | spawn fn =>
-    unfold checkExprJ at h
-    cases hfn : checkExprJ Δ Φ sendAdts emptyJoinCtx Γ fn with
+    unfold checkExprJE at h
+    cases hfn : checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ fn with
     | error _ => rw [hfn] at h; cases h
     | ok ctfn =>
       cases ctfn with
@@ -1556,12 +1688,12 @@ theorem checkExprJ_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {J 
             split at h
             · rename_i hsend
               cases h
-              exact .spawn (checkExprJ_sound hcl hfn) (checkIsSend_sound hcl hsend) (TySub.refl _)
+              exact .spawn (checkExprJE_sound hcl hfn) (checkIsSend_sound hcl hsend) (TySub.refl _)
             · cases h
           · rw [hfn] at h; cases h
   | await e1 =>
-    unfold checkExprJ at h
-    cases h1 : checkExprJ Δ Φ sendAdts emptyJoinCtx Γ e1 with
+    unfold checkExprJE at h
+    cases h1 : checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ e1 with
     | error _ => rw [h1] at h; cases h
     | ok ct1 =>
       cases ct1 with
@@ -1574,10 +1706,10 @@ theorem checkExprJ_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {J 
         split at h
         · rename_i hsend
           cases h
-          exact .await (checkExprJ_sound hcl h1) (checkIsSend_sound hcl hsend) (TySub.refl _)
+          exact .await (checkExprJE_sound hcl h1) (checkIsSend_sound hcl hsend) (TySub.refl _)
         · cases h
   | concPrim op args =>
-    unfold checkExprJ at h
+    unfold checkExprJE at h
     cases hargs : checkExprList Δ Φ sendAdts Γ args with
     | error _ => rw [hargs] at h; cases h
     | ok argTys =>
@@ -1592,7 +1724,7 @@ theorem checkExprJ_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {J 
         cases h
         rcases checkConcPrim_sound hcl hcp with ⟨hsub, hprim⟩
         exact .concPrim hprim (typingList_sub hsub (checkExprList_sound hcl hargs)) (TySub.refl _)
-  | trap _ => simp [checkExprJ] at h
+  | trap _ => simp [checkExprJE] at h
 termination_by sizeOf e
 
 theorem checkExprList_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {Γ : Ctx}
@@ -1603,7 +1735,7 @@ theorem checkExprList_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} 
   | nil => simp only [checkExprList, Except.ok.injEq] at h; subst h; exact .nil
   | cons e rest =>
     simp only [checkExprList] at h
-    cases h1 : checkExprJ Δ Φ sendAdts emptyJoinCtx Γ e with
+    cases h1 : checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ e with
     | error _ => simp only [h1] at h; cases h
     | ok ct1 =>
       cases ct1 with
@@ -1614,36 +1746,38 @@ theorem checkExprList_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} 
         | error _ => simp only [h2] at h; cases h
         | ok τs' =>
           simp only [h2] at h; cases h
-          exact .cons (checkExprJ_sound hcl h1) (checkExprList_sound hcl h2)
+          exact .cons (checkExprJE_sound hcl h1) (checkExprList_sound hcl h2)
 termination_by sizeOf es
 
-theorem checkArmsJ_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {J : JoinCtx} {Γ : Ctx}
+theorem checkArmsJE_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident}
+    {expected : Option Ty} {J : JoinCtx} {Γ : Ctx}
     {τs : Ty} {arms : List (Pat × Expr)} {ct : CheckTy}
     (hcl : checkSendAdtsClosed Δ sendAdts = true)
-    (h : checkArmsJ Δ Φ sendAdts J Γ τs arms = .ok ct) : ct.satisfiesArms Δ Φ J Γ τs arms := by
+    (h : checkArmsJE Δ Φ sendAdts expected J Γ τs arms = .ok ct) :
+    ct.satisfiesArms Δ Φ J Γ τs arms := by
   cases arms with
   | nil =>
-    simp only [checkArmsJ, Except.ok.injEq] at h
+    simp only [checkArmsJE, Except.ok.injEq] at h
     subst h
     intro τr; exact .nil
   | cons arm rest =>
     cases arm with
     | mk p body =>
-      simp only [checkArmsJ] at h
+      simp only [checkArmsJE] at h
       cases hp : checkPat Δ p τs with
       | error _ => simp only [hp] at h; cases h
       | ok bs =>
         simp only [hp] at h
-        cases hb : checkExprJ Δ Φ sendAdts J (extendMany Γ bs) body with
+        cases hb : checkExprJE Δ Φ sendAdts expected J (extendMany Γ bs) body with
         | error _ => simp only [hb] at h; cases h
         | ok cb =>
           simp only [hb] at h
-          cases hr : checkArmsJ Δ Φ sendAdts J Γ τs rest with
+          cases hr : checkArmsJE Δ Φ sendAdts expected J Γ τs rest with
           | error _ => simp only [hr] at h; cases h
           | ok crest =>
             simp only [hr] at h
-            have hbody := checkExprJ_sound hcl hb
-            have hrest := checkArmsJ_sound hcl hr
+            have hbody := checkExprJE_sound hcl hb
+            have hrest := checkArmsJE_sound hcl hr
             have hpat := checkPat_sound hp
             cases cb <;> cases crest <;> simp only [joinCheckTy] at h
             · rename_i tb tr
@@ -1667,6 +1801,18 @@ theorem checkArmsJ_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {J 
               exact .cons hpat (hbody τr) (hrest τr)
 termination_by sizeOf arms
 end
+
+theorem checkExprJ_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {J : JoinCtx} {Γ : Ctx}
+    {e : Expr} {ct : CheckTy}
+    (hcl : checkSendAdtsClosed Δ sendAdts = true)
+    (h : checkExprJ Δ Φ sendAdts J Γ e = .ok ct) : ct.satisfies Δ Φ J Γ e :=
+  checkExprJE_sound hcl h
+
+theorem checkArmsJ_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {J : JoinCtx} {Γ : Ctx}
+    {τs : Ty} {arms : List (Pat × Expr)} {ct : CheckTy}
+    (hcl : checkSendAdtsClosed Δ sendAdts = true)
+    (h : checkArmsJ Δ Φ sendAdts J Γ τs arms = .ok ct) : ct.satisfiesArms Δ Φ J Γ τs arms :=
+  checkArmsJE_sound hcl h
 
 theorem checkExpr_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {Γ : Ctx}
     {e : Expr} {τ : Ty}
@@ -1757,7 +1903,7 @@ def checkFunDef (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (fd : FunDef
   -- Function bodies enter with `emptyJoinCtx`, so any unbound/escaping jump is rejected
   -- at `Expr.jump`, while a closed diverging body (e.g. a non-terminating `joinrec` loop)
   -- legitimately inhabits the declared return type `fd.retTy`.
-  match checkExprJ Δ Φ sendAdts emptyJoinCtx (extendMany emptyCtx fd.params) fd.body with
+  match checkExprJE Δ Φ sendAdts (some fd.retTy) emptyJoinCtx (extendMany emptyCtx fd.params) fd.body with
   | .error err => .error s!"in function '{fd.name}': {err}"
   | .ok .diverging => .ok ()
   | .ok (.concrete τb) =>
@@ -1804,16 +1950,16 @@ theorem checkFunDef_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {f
     (h : checkFunDef Δ Φ sendAdts fd = .ok ()) :
     HasType Δ Φ [] emptyTaskTy (extendMany emptyCtx fd.params) fd.body fd.retTy := by
   simp only [checkFunDef] at h
-  cases hb : checkExprJ Δ Φ sendAdts emptyJoinCtx (extendMany emptyCtx fd.params) fd.body with
+  cases hb : checkExprJE Δ Φ sendAdts (some fd.retTy) emptyJoinCtx (extendMany emptyCtx fd.params) fd.body with
   | error _ => simp only [hb] at h; cases h
   | ok ctb =>
     cases ctb with
-    | diverging => exact checkExprJ_sound hcl hb fd.retTy
+    | diverging => exact checkExprJE_sound hcl hb fd.retTy
     | concrete τb =>
       simp only [hb] at h
       split at h
       · rename_i hsub
-        exact typing_sub (tySub_sound hsub) (checkExprJ_sound hcl hb)
+        exact typing_sub (tySub_sound hsub) (checkExprJE_sound hcl hb)
       · cases h
 
 theorem checkFunList_mem {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident}
