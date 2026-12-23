@@ -74,9 +74,11 @@ package_one() {
     if [ "$meta_os" = "darwin" ]; then meta_os="macos"; fi
     if [ "$pkg_os" = "$OS_NAME" ] && [ "$pkg_arch" = "$ARCH_NAME" ] && [ -f "$bc_lib" ] && [ -f "$bc_meta" ]; then
         rt_hash="$(sha256_file "$rt_path")"
+        bc_hash="$(sha256_file "$bc_lib")"
         meta_hash="$(grep '^native_hash=' "$bc_meta" | head -n 1 | cut -d= -f2- || true)"
+        meta_bc_hash="$(grep '^bc_hash=' "$bc_meta" | head -n 1 | cut -d= -f2- || true)"
         meta_target="$(grep '^target=' "$bc_meta" | head -n 1 | cut -d= -f2- || true)"
-        if [ "$meta_hash" = "$rt_hash" ] && [ "$meta_target" = "${pkg_arch}-${meta_os}" ]; then
+        if [ "$meta_hash" = "$rt_hash" ] && [ "$meta_bc_hash" = "$bc_hash" ] && [ "$meta_target" = "${pkg_arch}-${meta_os}" ]; then
             cp "$bc_lib" "$stage_root/lib/libsidra_runtime_bc.a"
             cp "$bc_meta" "$stage_root/lib/libsidra_runtime_bc.meta"
         fi

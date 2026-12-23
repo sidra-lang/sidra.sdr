@@ -185,14 +185,7 @@ $(BUILD_DIR)/sys_fs_bc.o: $(BUILD_DIR)/sys_fs.ll | $(BUILD_DIR)
 $(RUNTIME_BC_LIB): $(RUNTIME_SDR_BC_OBJS) $(PAL_C_OBJS) $(RUNTIME_LIB) | $(BUILD_DIR)
 	rm -f $(RUNTIME_BC_LIB) $(RUNTIME_BC_META)
 	$(BC_AR) rcs $(RUNTIME_BC_LIB) $(RUNTIME_SDR_BC_OBJS) $(PAL_C_OBJS)
-	@if [ -n "$(LLVM_NM)" ]; then \
-		$(LLVM_NM) --print-armap $(RUNTIME_BC_LIB) | grep -q 'gc_init_with_stack' || { \
-			echo "ERROR: $(RUNTIME_BC_LIB) missing gc_init_with_stack in archive symbol index (BC_AR=$(BC_AR))" >&2; \
-			rm -f $(RUNTIME_BC_LIB) $(RUNTIME_BC_META); \
-			exit 1; \
-		}; \
-	fi
-	@$(PYTHON) scripts/gen_rt_bc_meta.py "$(CC)" "$(RUNTIME_LIB)" "$(HOST_ARCH)-$(META_OS)" "$(RUNTIME_BC_META)" "$(RUNTIME_BC_LIB)"
+	@$(PYTHON) scripts/gen_rt_bc_meta.py "$(CC)" "$(RUNTIME_LIB)" "$(HOST_ARCH)-$(META_OS)" "$(RUNTIME_BC_META)" "$(RUNTIME_BC_LIB)" "$(LLVM_NM)"
 
 runtime-ios: $(RUNTIME_IOS_LIB)
 

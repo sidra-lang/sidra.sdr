@@ -404,9 +404,9 @@ def llvm_tag():
 rt_hash = hashlib.sha256(open(rt, "rb").read()).hexdigest()
 tgt = host_target()
 ltag = llvm_tag()
-valid_meta = f"native_hash={rt_hash}\ntarget={tgt}\nllvm_major={ltag}\n"
+valid_meta = f"native_hash={rt_hash}\nbc_hash={rt_hash}\ntarget={tgt}\nllvm_major={ltag}\n"
 
-def make_inst(name, has_bc, meta_txt):
+def make_inst(name, has_bc, meta_txt, tamper_bc=False):
     inst = f"{tmp}/rt_inst_{name}"
     if os.path.exists(inst):
         shutil.rmtree(inst)
@@ -415,7 +415,11 @@ def make_inst(name, has_bc, meta_txt):
     shutil.copy2(sidra, f"{inst}/bin/sidra")
     shutil.copy2(rt, f"{inst}/lib/libsidra_runtime.a")
     if has_bc:
-        shutil.copy2(rt, f"{inst}/lib/libsidra_runtime_bc.a")
+        if tamper_bc:
+            with open(f"{inst}/lib/libsidra_runtime_bc.a", "wb") as f:
+                f.write(b"truncated-bc-archive")
+        else:
+            shutil.copy2(rt, f"{inst}/lib/libsidra_runtime_bc.a")
     if meta_txt is not None:
         with open(f"{inst}/lib/libsidra_runtime_bc.meta", "w", encoding="utf-8") as f:
             f.write(meta_txt)
@@ -431,15 +435,16 @@ with open(f"{decoy}/lib/libsidra_runtime_bc.meta", "w", encoding="utf-8") as f:
 decoy_real = os.path.realpath(decoy)
 
 cases = [
-    ("valid_bc",   True,  valid_meta, True),
-    ("no_bc",      False, None,       False),
-    ("no_meta",    True,  None,       False),
-    ("bad_hash",   True,  f"native_hash={'0'*64}\ntarget={tgt}\nllvm_major={ltag}\n", False),
-    ("bad_target", True,  f"native_hash={rt_hash}\ntarget=riscv64-linux\nllvm_major={ltag}\n", False),
-    ("bad_llvm",   True,  f"native_hash={rt_hash}\ntarget={tgt}\nllvm_major=999\n", False),
+    ("valid_bc",    True,  valid_meta, False, True),
+    ("no_bc",       False, None,       False, False),
+    ("no_meta",     True,  None,       False, False),
+    ("bad_hash",    True,  f"native_hash={'0'*64}\nbc_hash={rt_hash}\ntarget={tgt}\nllvm_major={ltag}\n", False, False),
+    ("bad_bc_hash", True,  valid_meta, True,  False),
+    ("bad_target",  True,  f"native_hash={rt_hash}\nbc_hash={rt_hash}\ntarget=riscv64-linux\nllvm_major={ltag}\n", False, False),
+    ("bad_llvm",    True,  f"native_hash={rt_hash}\nbc_hash={rt_hash}\ntarget={tgt}\nllvm_major=999\n", False, False),
 ]
-for name, has_bc, meta_txt, expect_bc in cases:
-    inst = make_inst(name, has_bc, meta_txt)
+for name, has_bc, meta_txt, tamper_bc, expect_bc in cases:
+    inst = make_inst(name, has_bc, meta_txt, tamper_bc=tamper_bc)
     log_p = f"{tmp}/rt_{name}.log"
     if os.path.exists(log_p):
         os.remove(log_p)
