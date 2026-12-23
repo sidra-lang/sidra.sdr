@@ -2391,9 +2391,10 @@ def collectSymTys : SForm → List (SymId × Ty)
   | .and p q | .or p q | .imp p q => collectSymTys p ++ collectSymTys q
   | _ => []
 
-/-- Infer the modeled scalar type of a symbolic value `SVal` using `st.path` type facts.
-    Fail-closed (`none`) on `.loc`, unmodeled literals/ops, or untyped symbols. -/
-def inferSValTy (st : SymState) : SVal → Option Ty
+/-- Infer the modeled scalar type of a symbolic value `SVal` using an explicit symbol-type table.
+    Enforces exact operand domain typing on modeled unary/binary operators (fail-closed `none` on
+    untyped symbols, `.loc`, or domain mismatches). -/
+def inferSValTyMap (tyMap : List (SymId × Ty)) : SVal → Option Ty
   | .lit (.int _) => some .int
   | .lit (.int64 _) => some .int64
   | .lit (.bool _) => some .bool
@@ -2401,41 +2402,57 @@ def inferSValTy (st : SymState) : SVal → Option Ty
   | .lit .unit => some .void
   | .lit _ => none
   | .sym id =>
-    match (collectSymTys st.path).find? (·.1 == id) with
+    match tyMap.find? (·.1 == id) with
     | some (_, ty) => if isModeledScalarTy ty then some ty else none
     | none => none
   | .loc _ => none
   | .un op e =>
-    match inferSValTy st e with
+    match inferSValTyMap tyMap e with
     | none => none
-    | some _ =>
-      match op with
-      | .not => some .bool
-      | .neg | .bitNot | .i64ToInt => some .int
-      | .neg64 | .bitNot64 | .intToI64 => some .int64
-      | _ => none
+    | some t =>
+      match op, t with
+      | .not, .bool => some .bool
+      | .neg, .int | .bitNot, .int => some .int
+      | .neg64, .int64 | .bitNot64, .int64 => some .int64
+      | .intToI64, .int => some .int64
+      | .i64ToInt, .int64 => some .int
+      | _, _ => none
   | .bin op e1 e2 =>
-    match inferSValTy st e1, inferSValTy st e2 with
-    | some _, some _ =>
-      match op with
-      | .add | .sub | .mul | .div | .rem
-      | .bitAnd | .bitOr | .bitXor | .shlInt | .shrInt | .ushrInt => some .int
-      | .add64 | .sub64 | .mul64 | .div64 | .rem64
-      | .bitAnd64 | .bitOr64 | .bitXor64 | .shl64 | .shr64 | .ushr64 => some .int64
-      | .eqInt | .neInt | .ltInt | .leInt | .gtInt | .geInt
-      | .eq64 | .ne64 | .lt64 | .le64 | .gt64 | .ge64
-      | .eqBool | .neBool | .and | .or | .bitAndBool | .bitOrBool | .bitXorBool
-      | .eqChar | .neChar | .ltChar | .leChar | .gtChar | .geChar => some .bool
-      | _ => none
+    match inferSValTyMap tyMap e1, inferSValTyMap tyMap e2 with
+    | some t1, some t2 =>
+      match op, t1, t2 with
+      | .add, .int, .int | .sub, .int, .int | .mul, .int, .int | .div, .int, .int | .rem, .int, .int
+      | .bitAnd, .int, .int | .bitOr, .int, .int | .bitXor, .int, .int
+      | .shlInt, .int, .int | .shrInt, .int, .int | .ushrInt, .int, .int => some .int
+      | .add64, .int64, .int64 | .sub64, .int64, .int64 | .mul64, .int64, .int64
+      | .div64, .int64, .int64 | .rem64, .int64, .int64
+      | .bitAnd64, .int64, .int64 | .bitOr64, .int64, .int64 | .bitXor64, .int64, .int64 => some .int64
+      | .shl64, .int64, .int | .shl64, .int64, .int64
+      | .shr64, .int64, .int | .shr64, .int64, .int64
+      | .ushr64, .int64, .int | .ushr64, .int64, .int64 => some .int64
+      | .eqInt, .int, .int | .neInt, .int, .int | .ltInt, .int, .int | .leInt, .int, .int
+      | .gtInt, .int, .int | .geInt, .int, .int => some .bool
+      | .eq64, .int64, .int64 | .ne64, .int64, .int64 | .lt64, .int64, .int64 | .le64, .int64, .int64
+      | .gt64, .int64, .int64 | .ge64, .int64, .int64 => some .bool
+      | .eqBool, .bool, .bool | .neBool, .bool, .bool | .and, .bool, .bool | .or, .bool, .bool
+      | .bitAndBool, .bool, .bool | .bitOrBool, .bool, .bool | .bitXorBool, .bool, .bool => some .bool
+      | .eqChar, .char, .char | .neChar, .char, .char | .ltChar, .char, .char | .leChar, .char, .char
+      | .gtChar, .char, .char | .geChar, .char, .char => some .bool
+      | _, _, _ => none
     | _, _ => none
   | .ite c t e =>
-    match inferSValTy st c, inferSValTy st t, inferSValTy st e with
+    match inferSValTyMap tyMap c, inferSValTyMap tyMap t, inferSValTyMap tyMap e with
     | some .bool, some t1, some t2 => if scalarTyEq t1 t2 then some t1 else none
     | _, _, _ => none
   | .getTag e =>
-    match inferSValTy st e with
+    match inferSValTyMap tyMap e with
     | some _ => some .int
     | none => none
+
+/-- Infer the modeled scalar type of a symbolic value `SVal` using `st.path` type facts.
+    Fail-closed (`none`) on `.loc`, unmodeled literals/ops, or untyped symbols. -/
+def inferSValTy (st : SymState) (sv : SVal) : Option Ty :=
+  inferSValTyMap (collectSymTys st.path) sv
 
 /-- Comparison operators and zero literal for `decreases` measures (`.int` and `.int64`). -/
 def decOpsForTy : Ty → Option (BinOp × BinOp × SVal)
@@ -2566,10 +2583,29 @@ def checkLoopPreDec (stBodyIn0 : SymState) (decOpt : Option Expr) :
         | some (geOp, _, zeroLit) =>
           some (emitOb stD0 (.isTrue (.bin geOp svD0 zeroLit)), some (decTy, svD0))
 
-/-- Emit post-iteration loop `decreases' < decreases` obligation. -/
+/-- Sample the loop-header `decreases` ranking value at `stLoopEntry` (in the loop header's
+    own lexical scope and entry state) without emitting `dec >= 0` on 0-trip exits. -/
+def sampleLoopHeaderDec (stHeader : SymState) (decOpt : Option Expr) :
+    Option (SymState × Option (Ty × SVal)) :=
+  match decOpt with
+  | none => some (stHeader, none)
+  | some decE =>
+    match vcgenPure stHeader decE with
+    | none => none
+    | some (stD0, svD0) =>
+      match inferSValTy stD0 svD0 with
+      | none => none
+      | some decTy =>
+        match decOpsForTy decTy with
+        | none => none
+        | some _ => some (stD0, some (decTy, svD0))
+
+/-- Emit post-iteration loop `decreases' < decreases` obligation (fail-closed if `decOpt` and
+    `svD0Opt` disagree). -/
 def checkLoopPostDec (stB : SymState) (decOpt : Option Expr) (svD0Opt : Option (Ty × SVal)) :
     Option SymState :=
   match decOpt, svD0Opt with
+  | none, none => some stB
   | some decE, some (decTy, svD0) =>
     match vcgenPure stB decE with
     | none => none
@@ -2580,7 +2616,25 @@ def checkLoopPostDec (stB : SymState) (decOpt : Option Expr) (svD0Opt : Option (
           some (emitOb stD1 (.isTrue (.bin ltOp svD1 svD0)))
         else none
       | _, _ => none
-  | _, _ => some stB
+  | _, _ => none
+
+/-- Emit `joinrec` back-edge termination obligation `(dec_header >= 0 ∧ dec_next < dec_header)`
+    guarded by the back-edge's path condition (fail-closed if `decOpt` and `svD0Opt` disagree). -/
+def checkJoinLoopPostDec (stB : SymState) (decOpt : Option Expr) (svD0Opt : Option (Ty × SVal)) :
+    Option SymState :=
+  match decOpt, svD0Opt with
+  | none, none => some stB
+  | some decE, some (decTy, svD0) =>
+    match vcgenPure stB decE with
+    | none => none
+    | some (stD1, svD1) =>
+      match inferSValTy stD1 svD1, decOpsForTy decTy with
+      | some decTy1, some (geOp, ltOp, zeroLit) =>
+        if scalarTyEq decTy1 decTy then
+          some (emitOb stD1 (.isTrue (.bin .and (.bin geOp svD0 zeroLit) (.bin ltOp svD1 svD0))))
+        else none
+      | _, _ => none
+  | _, _ => none
 
 /-- Emit self- or mutual-recursive SCC call-edge `decreases` obligation (fail-closed if callee lacks `decreases`). -/
 def checkCallDecreases (env : VcgEnv) (calleeName : Ident) (fc : FnContract)
@@ -2734,12 +2788,52 @@ def mergeExits (base : SymState) (curNextSym : Nat) (curObs : List SForm)
               obs := obs1 }
           some (some (stMerged, svMerged), ns2, obs1)
 
-/-- Emit `.hasTy` obligations for join-point arguments against expected modeled scalar parameter types. -/
-def checkExitArgTys (stPath : SForm) : List SVal → List Ty → List SForm → Option (List SForm)
+/-- Infer the modeled type of a forward `join` jump argument (modeled scalar or typed `Cell`). -/
+def inferJoinArgTy (st : SymState) : SVal → Option Ty
+  | .loc l =>
+    match locLookup st.cellTys l with
+    | some elemTy => if isModeledScalarTy elemTy then some (.cell elemTy) else none
+    | none => none
+  | sv =>
+    match inferSValTy st sv with
+    | some ty => if isModeledScalarTy ty then some ty else none
+    | none => none
+
+/-- Exact equality for modeled join argument types (scalars and typed `Cell`s). -/
+def joinArgTyEq : Ty → Ty → Bool
+  | .cell t1, .cell t2 => scalarTyEq t1 t2
+  | t1, t2 => scalarTyEq t1 t2
+
+/-- Verify that every incoming jump to a non-recursive `join` has exact arity `psLen` and
+    agrees pairwise on a uniform modeled argument type signature across all incoming edges. -/
+def checkForwardJoinHitsTys (psLen : Nat) : List JumpExit → Bool
+  | [] => true
+  | h0 :: rest =>
+    if h0.args.length != psLen then false
+    else
+      match h0.args.mapM (inferJoinArgTy h0.st) with
+      | none => false
+      | some tys0 =>
+        rest.all fun h =>
+          if h.args.length != psLen then false
+          else
+            match h.args.mapM (inferJoinArgTy h.st) with
+            | none => false
+            | some tys =>
+              tys.length == tys0.length && (tys.zip tys0).all (fun (a, b) => joinArgTyEq a b)
+
+/-- Verify static modeled scalar types of `joinrec` jump arguments against `jc.paramTys`
+    (fail-closed on static type mismatch) and emit `.hasTy` obligations for kernel soundness. -/
+def checkExitArgTys (st : SymState) : List SVal → List Ty → List SForm → Option (List SForm)
   | [], [], obs => some obs
   | sv :: svs, ty :: tys, obs =>
     if isModeledScalarTy ty then
-      checkExitArgTys stPath svs tys (.imp stPath (.hasTy sv ty) :: obs)
+      match inferSValTy st sv with
+      | some argTy =>
+        if scalarTyEq argTy ty then
+          checkExitArgTys st svs tys (.imp st.path (.hasTy sv ty) :: obs)
+        else none
+      | none => none
     else none
   | _, _, _ => none
 
@@ -2766,7 +2860,7 @@ def checkJoinLoopEntryHits (base : SymState) (ps : List Ident) (jc : JoinLoopCon
   | hit :: rest =>
     if hit.args.length != ps.length || hit.st.nextLoc != base.nextLoc then none
     else
-      match checkExitArgTys hit.st.path hit.args jc.paramTys curObs with
+      match checkExitArgTys hit.st hit.args jc.paramTys curObs with
       | none => none
       | some obs1 =>
         let stHit : SymState :=
@@ -2776,8 +2870,9 @@ def checkJoinLoopEntryHits (base : SymState) (ps : List Ident) (jc : JoinLoopCon
         | some (stI0, svI0) =>
           checkJoinLoopEntryHits base ps jc curNextSym (emitOb stI0 (.isTrue svI0)).obs rest
 
-/-- Verify loop back-edge obligations (`decreases' < decreases` when active, parameter scalar types,
-    and invariant preservation) on every recursive jump targeting `lbl`. -/
+/-- Verify loop back-edge obligations (`dec_header >= 0 ∧ dec_next < dec_header` when `jc.dec`
+    is present, parameter scalar types, and invariant preservation) on every recursive jump
+    targeting `lbl`. -/
 def checkJoinLoopBackHits (base : SymState) (ps : List Ident) (jc : JoinLoopContract)
     (svD0Opt : Option (Ty × SVal)) (curNextSym : Nat) (curObs : List SForm) :
     List JumpExit → Option (List SForm)
@@ -2785,12 +2880,12 @@ def checkJoinLoopBackHits (base : SymState) (ps : List Ident) (jc : JoinLoopCont
   | hit :: rest =>
     if hit.args.length != ps.length || hit.st.nextLoc != base.nextLoc then none
     else
-      match checkExitArgTys hit.st.path hit.args jc.paramTys curObs with
+      match checkExitArgTys hit.st hit.args jc.paramTys curObs with
       | none => none
       | some obs1 =>
         let stHit : SymState :=
           { hit.st with vars := ps.zip hit.args ++ base.vars, nextSym := curNextSym, obs := obs1 }
-        match checkLoopPostDec stHit jc.dec svD0Opt with
+        match checkJoinLoopPostDec stHit jc.dec svD0Opt with
         | none => none
         | some stDec =>
           match vcgenPure stDec jc.inv with
@@ -2957,25 +3052,11 @@ def vcgenJ (env : VcgEnv) (st : SymState) (e : Expr) : Option VcRes :=
             | none => none
             | some resE =>
               let allJumps := resT.jumps ++ resE.jumps
-              match resT.normal, resE.normal with
-              | none, none =>
-                some { normal := none, jumps := allJumps, nextSym := resE.nextSym, obs := resE.obs }
-              | some (stT, svT), none =>
-                some { normal := some ({ stT with nextSym := resE.nextSym, vars := st1'.vars, obs := resE.obs }, svT),
-                       jumps := allJumps, nextSym := resE.nextSym, obs := resE.obs }
-              | none, some (stE, svE) =>
-                some { normal := some ({ stE with nextSym := resE.nextSym, vars := st1'.vars, obs := resE.obs }, svE),
-                       jumps := allJumps, nextSym := resE.nextSym, obs := resE.obs }
-              | some (stT, svT), some (stE, svE) =>
-                if stT.nextLoc != st1'.nextLoc || stE.nextLoc != st1'.nextLoc then none
-                else
-                  let mergedCells := mergeCells svc st1'.cells stT.cells stE.cells
-                  let stOut : SymState :=
-                    { nextSym := resE.nextSym, nextLoc := st1'.nextLoc,
-                      vars := st1'.vars, cells := mergedCells, cellTys := st1'.cellTys,
-                      path := st1'.path, obs := resE.obs }
-                  some { normal := some (stOut, .ite svc svT svE),
-                         jumps := allJumps, nextSym := resE.nextSym, obs := resE.obs }
+              let allNormals := resT.normal.toList ++ resE.normal.toList
+              match mergeExits st1' resE.nextSym resE.obs allNormals with
+              | none => none
+              | some (mergedNormal, nsOut, obsOut) =>
+                some { normal := mergedNormal, jumps := allJumps, nextSym := nsOut, obs := obsOut }
   | .cellNew e1 =>
     match vcgenJ env st e1 with
     | none => none
@@ -3198,15 +3279,17 @@ def vcgenJ (env : VcgEnv) (st : SymState) (e : Expr) : Option VcRes :=
     | some resE =>
       let hits := resE.jumps.filter (fun j => j.lbl == lbl)
       let misses := resE.jumps.filter (fun j => j.lbl != lbl)
-      match vcgenJHits env st ps jsBody resE.nextSym resE.obs hits with
-      | none => none
-      | some (hitNormals, hitJumps, ns1, obs1) =>
-        let allNormals := resE.normal.toList ++ hitNormals
-        match mergeExits st ns1 obs1 allNormals with
+      if !checkForwardJoinHitsTys ps.length hits then none
+      else
+        match vcgenJHits env st ps jsBody resE.nextSym resE.obs hits with
         | none => none
-        | some (mergedNormal, ns2, obs2) =>
-          some { normal := mergedNormal, jumps := misses ++ hitJumps,
-                 nextSym := ns2, obs := obs2 }
+        | some (hitNormals, hitJumps, ns1, obs1) =>
+          let allNormals := resE.normal.toList ++ hitNormals
+          match mergeExits st ns1 obs1 allNormals with
+          | none => none
+          | some (mergedNormal, ns2, obs2) =>
+            some { normal := mergedNormal, jumps := misses ++ hitJumps,
+                   nextSym := ns2, obs := obs2 }
   | .join true lbl ps jsBody entryBody =>
     match env.joinLoops lbl with
     | none => none
@@ -3230,77 +3313,26 @@ def vcgenJ (env : VcgEnv) (st : SymState) (e : Expr) : Option VcRes :=
               | none => none
               | some (stIH, svIH) =>
                 let stLoopEntry := withPath stIH (.isTrue svIH)
-                let bodyRes : Option (Option (SymState × SVal) × List JumpExit × Nat × List SForm) :=
-                  match jc.dec with
-                  | none =>
-                    match vcgenJ env stLoopEntry jsBody with
-                    | none => none
-                    | some resB =>
-                      let bBack := resB.jumps.filter (fun j => j.lbl == lbl)
-                      let bMiss := resB.jumps.filter (fun j => j.lbl != lbl)
-                      match checkJoinLoopBackHits st ps jc none resB.nextSym resB.obs bBack with
-                      | none => none
-                      | some obsB => some (resB.normal, bMiss, resB.nextSym, obsB)
-                  | some _ =>
-                    match jsBody with
-                    | .if_ c t e =>
-                      vcgenJLoopIf env st stLoopEntry lbl ps jc c t e
-                    | .join false cdLbl cdPs (.if_ cvTm t e) condEntry =>
-                      if cdLbl == lbl then
-                        match checkLoopPreDec stLoopEntry jc.dec with
-                        | none => none
-                        | some (stBIn, svD0Opt) =>
-                          match vcgenJ env stBIn (.join false cdLbl cdPs (.if_ cvTm t e) condEntry) with
-                          | none => none
-                          | some resB =>
-                            let bBack := resB.jumps.filter (fun j => j.lbl == lbl)
-                            let bMiss := resB.jumps.filter (fun j => j.lbl != lbl)
-                            match checkJoinLoopBackHits st ps jc svD0Opt resB.nextSym resB.obs bBack with
-                            | none => none
-                            | some obsB => some (resB.normal, bMiss, resB.nextSym, obsB)
-                      else
-                        match vcgenJ env stLoopEntry condEntry with
-                        | none => none
-                        | some resCond =>
-                          let cdHits := resCond.jumps.filter (fun j => j.lbl == cdLbl)
-                          let cdOther := resCond.jumps.filter (fun j => j.lbl != cdLbl)
-                          let cdBack := cdOther.filter (fun j => j.lbl == lbl)
-                          let cdMiss := cdOther.filter (fun j => j.lbl != lbl)
-                          match checkJoinLoopBackHits st ps jc none resCond.nextSym resCond.obs cdBack with
-                          | none => none
-                          | some obsAfterCond =>
-                            match vcgenJLoopCondHits env st stLoopEntry lbl ps jc cdPs cvTm t e
-                                resCond.nextSym obsAfterCond cdHits with
-                            | none => none
-                            | some (hitNormals, hitMisses, nsH, obsH) =>
-                              match mergeExits stLoopEntry nsH obsH (resCond.normal.toList ++ hitNormals) with
-                              | none => none
-                              | some (mergedBodyNormal, nsM, obsM) =>
-                                some (mergedBodyNormal, cdMiss ++ hitMisses, nsM, obsM)
-                    | other =>
-                      match checkLoopPreDec stLoopEntry jc.dec with
-                      | none => none
-                      | some (stBIn, svD0Opt) =>
-                        match vcgenJ env stBIn other with
-                        | none => none
-                        | some resB =>
-                          let bBack := resB.jumps.filter (fun j => j.lbl == lbl)
-                          let bMiss := resB.jumps.filter (fun j => j.lbl != lbl)
-                          match checkJoinLoopBackHits st ps jc svD0Opt resB.nextSym resB.obs bBack with
-                          | none => none
-                          | some obsB => some (resB.normal, bMiss, resB.nextSym, obsB)
-                match bodyRes with
+                match sampleLoopHeaderDec stLoopEntry jc.dec with
                 | none => none
-                | some (bodyNormalOpt, bodyMisses, nsB, obsB) =>
-                  match checkJoinLoopBrkMisses stLoopEntry.vars jc nsB obsB bodyMisses with
+                | some (stBodyIn, svD0Opt) =>
+                  match vcgenJ env stBodyIn jsBody with
                   | none => none
-                  | some obsBrk =>
-                    let allNormals := resE.normal.toList ++ bodyNormalOpt.toList
-                    match mergeExits st nsB obsBrk allNormals with
+                  | some resB =>
+                    let bBack := resB.jumps.filter (fun j => j.lbl == lbl)
+                    let bMiss := resB.jumps.filter (fun j => j.lbl != lbl)
+                    match checkJoinLoopBackHits st ps jc svD0Opt resB.nextSym resB.obs bBack with
                     | none => none
-                    | some (mergedNormal, nsFinal, obsFinal) =>
-                      some { normal := mergedNormal, jumps := entryMisses ++ bodyMisses,
-                             nextSym := nsFinal, obs := obsFinal }
+                    | some obsB =>
+                      match checkJoinLoopBrkMisses stLoopEntry.vars jc resB.nextSym obsB bMiss with
+                      | none => none
+                      | some obsBrk =>
+                        let allNormals := resE.normal.toList ++ resB.normal.toList
+                        match mergeExits st resB.nextSym obsBrk allNormals with
+                        | none => none
+                        | some (mergedNormal, nsFinal, obsFinal) =>
+                          some { normal := mergedNormal, jumps := entryMisses ++ bMiss,
+                                 nextSym := nsFinal, obs := obsFinal }
   | _ => none
 termination_by (sizeOf e, 0)
 
@@ -3357,83 +3389,6 @@ def vcgenJHits (env : VcgEnv) (base : SymState) (ps : List Ident) (jsBody : Expr
         | some (nRest, jRest, ns2, obs2) =>
           some (resH.normal.toList ++ nRest, resH.jumps ++ jRest, ns2, obs2)
 termination_by (sizeOf jsBody, hits.length + 1)
-
-def vcgenJLoopIf (env : VcgEnv) (base : SymState) (st : SymState) (lbl : Ident)
-    (ps : List Ident) (jc : JoinLoopContract) (c t e : Expr) :
-    Option (Option (SymState × SVal) × List JumpExit × Nat × List SForm) :=
-  match vcgenJ env st c with
-  | none => none
-  | some resC =>
-    if !resC.jumps.isEmpty then none
-    else
-      match resC.normal with
-      | none => some (none, [], resC.nextSym, resC.obs)
-      | some (stC, svC) =>
-        if stC.nextLoc != st.nextLoc then none
-        else
-          let stC' := { stC with nextSym := resC.nextSym, obs := resC.obs }
-          let stT0 := withPath stC' (.isTrue svC)
-          match checkLoopPreDec stT0 jc.dec with
-          | none => none
-          | some (stTIn, svD0Opt) =>
-            match vcgenJ env stTIn t with
-            | none => none
-            | some resT =>
-              let tBack := resT.jumps.filter (fun j => j.lbl == lbl)
-              let tMiss := resT.jumps.filter (fun j => j.lbl != lbl)
-              match checkJoinLoopBackHits base ps jc svD0Opt resT.nextSym resT.obs tBack with
-              | none => none
-              | some obsAfterT =>
-                let stEIn : SymState :=
-                  { nextSym := resT.nextSym, nextLoc := stC'.nextLoc,
-                    vars := stC'.vars, cells := stC'.cells, cellTys := stC'.cellTys,
-                    path := .and stC'.path (.isFalse svC), obs := obsAfterT }
-                match vcgenJ env stEIn e with
-                | none => none
-                | some resE =>
-                  let eBack := resE.jumps.filter (fun j => j.lbl == lbl)
-                  let eMiss := resE.jumps.filter (fun j => j.lbl != lbl)
-                  match checkJoinLoopBackHits base ps jc none resE.nextSym resE.obs eBack with
-                  | none => none
-                  | some obsAfterE =>
-                    match resT.normal, resE.normal with
-                    | none, none => some (none, tMiss ++ eMiss, resE.nextSym, obsAfterE)
-                    | some (stT, svT), none =>
-                      some (some ({ stT with nextSym := resE.nextSym, vars := stC'.vars, obs := obsAfterE }, svT),
-                            tMiss ++ eMiss, resE.nextSym, obsAfterE)
-                    | none, some (stE, svE) =>
-                      some (some ({ stE with nextSym := resE.nextSym, vars := stC'.vars, obs := obsAfterE }, svE),
-                            tMiss ++ eMiss, resE.nextSym, obsAfterE)
-                    | some (stT, svT), some (stE, svE) =>
-                      if stT.nextLoc != stC'.nextLoc || stE.nextLoc != stC'.nextLoc then none
-                      else
-                        let mergedCells := mergeCells svC stC'.cells stT.cells stE.cells
-                        some (some ({ nextSym := resE.nextSym, nextLoc := stC'.nextLoc,
-                                      vars := stC'.vars, cells := mergedCells, cellTys := stC'.cellTys,
-                                      path := stC'.path, obs := obsAfterE },
-                                    .ite svC svT svE),
-                              tMiss ++ eMiss, resE.nextSym, obsAfterE)
-termination_by (sizeOf c + sizeOf t + sizeOf e + 1, 0)
-
-def vcgenJLoopCondHits (env : VcgEnv) (base : SymState) (loopEntry : SymState) (lbl : Ident)
-    (ps : List Ident) (jc : JoinLoopContract) (cdPs : List Ident) (cvTm t e : Expr)
-    (curNextSym : Nat) (curObs : List SForm) (hits : List JumpExit) :
-    Option (List (SymState × SVal) × List JumpExit × Nat × List SForm) :=
-  match hits with
-  | [] => some ([], [], curNextSym, curObs)
-  | hit :: rest =>
-    if hit.args.length != cdPs.length then none
-    else
-      let stHit : SymState :=
-        { hit.st with vars := cdPs.zip hit.args ++ loopEntry.vars, nextSym := curNextSym, obs := curObs }
-      match vcgenJLoopIf env base stHit lbl ps jc cvTm t e with
-      | none => none
-      | some (n1, m1, ns1, obs1) =>
-        match vcgenJLoopCondHits env base loopEntry lbl ps jc cdPs cvTm t e ns1 obs1 rest with
-        | none => none
-        | some (nRest, mRest, ns2, obs2) =>
-          some (n1.toList ++ nRest, m1 ++ mRest, ns2, obs2)
-termination_by (sizeOf cvTm + sizeOf t + sizeOf e + 1, hits.length + 1)
 end
 
 /-- Single-exit wrapper over `vcgenJ` for closed expressions with no unresolved jumps. -/
@@ -4506,6 +4461,38 @@ theorem checkLoopPreDec_props {st0 st1 : SymState} {decOpt : Option Expr}
             by simp only [emitOb, hs, hl, hc]; exact hwf.cells_bound,
             by simp only [emitOb, hs, hp]; exact hwf.path_bound⟩
 
+theorem sampleLoopHeaderDec_props {st0 st1 : SymState} {decOpt : Option Expr}
+    {svOpt : Option (Ty × SVal)}
+    (hwf : SymWf st0) (h : sampleLoopHeaderDec st0 decOpt = some (st1, svOpt)) :
+    st1.nextSym = st0.nextSym ∧ st1.nextLoc = st0.nextLoc ∧ st1.vars = st0.vars ∧
+    st1.cells = st0.cells ∧ st1.cellTys = st0.cellTys ∧ st1.path = st0.path ∧
+    (∀ f ∈ st0.obs, f ∈ st1.obs) ∧ SymWf st1 := by
+  cases decOpt with
+  | none => simp only [sampleLoopHeaderDec, Option.some.injEq, Prod.mk.injEq] at h
+            rcases h with ⟨rfl, _⟩
+            exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, fun _ hf => hf, hwf⟩
+  | some decE =>
+    simp only [sampleLoopHeaderDec] at h
+    cases hd : vcgenPure st0 decE with
+    | none => simp [hd] at h
+    | some rd =>
+      rcases rd with ⟨stD0, svD0⟩; simp only [hd] at h
+      cases hty : inferSValTy stD0 svD0 with
+      | none => simp [hty] at h
+      | some decTy =>
+        simp only [hty] at h
+        cases hops : decOpsForTy decTy with
+        | none => simp [hops] at h
+        | some rops =>
+          simp only [hops, Option.some.injEq, Prod.mk.injEq] at h
+          rcases h with ⟨rfl, _⟩
+          rcases vcgenPure_wf hwf hd with ⟨hs, hl, hv, hc, hp, ho, _⟩
+          have hct := vcgenPure_cellTys_eq hd
+          refine ⟨hs, hl, hv, hc, hct, hp, ho, ?_⟩
+          exact ⟨by rw [hs, hv]; exact hwf.vars_bound,
+            by rw [hs, hl, hc]; exact hwf.cells_bound,
+            by rw [hs, hp]; exact hwf.path_bound⟩
+
 theorem checkLoopPostDec_props {st0 st1 : SymState} {decOpt : Option Expr}
     {svOpt : Option (Ty × SVal)}
     (hwf : SymWf st0) (h : checkLoopPostDec st0 decOpt svOpt = some st1) :
@@ -4514,8 +4501,41 @@ theorem checkLoopPostDec_props {st0 st1 : SymState} {decOpt : Option Expr}
     (∀ f ∈ st0.obs, f ∈ st1.obs) ∧ SymWf st1 := by
   cases decOpt <;> cases svOpt <;> simp only [checkLoopPostDec] at h
   · cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, fun _ hf => hf, hwf⟩
+  · cases h
+  · cases h
+  · rename_i decE p; rcases p with ⟨decTy, svD0⟩
+    cases hd : vcgenPure st0 decE with
+    | none => simp [hd] at h
+    | some rd =>
+      rcases rd with ⟨stD1, svD1⟩; simp only [hd] at h
+      cases hty : inferSValTy stD1 svD1 with
+      | none => simp [hty] at h
+      | some decTy1 =>
+        cases hops : decOpsForTy decTy with
+        | none => simp [hty, hops] at h
+        | some rops =>
+          rcases rops with ⟨geOp, ltOp, zeroLit⟩
+          simp only [hty, hops] at h
+          split at h
+          · cases h
+            rcases vcgenPure_wf hwf hd with ⟨hs, hl, hv, hc, hp, ho, _⟩
+            have hct := vcgenPure_cellTys_eq hd
+            refine ⟨hs, hl, hv, hc, hct, hp, fun f hf => List.mem_cons_of_mem _ (ho f hf), ?_⟩
+            exact ⟨by simp only [emitOb, hs, hv]; exact hwf.vars_bound,
+              by simp only [emitOb, hs, hl, hc]; exact hwf.cells_bound,
+              by simp only [emitOb, hs, hp]; exact hwf.path_bound⟩
+          · cases h
+
+theorem checkJoinLoopPostDec_props {st0 st1 : SymState} {decOpt : Option Expr}
+    {svOpt : Option (Ty × SVal)}
+    (hwf : SymWf st0) (h : checkJoinLoopPostDec st0 decOpt svOpt = some st1) :
+    st1.nextSym = st0.nextSym ∧ st1.nextLoc = st0.nextLoc ∧ st1.vars = st0.vars ∧
+    st1.cells = st0.cells ∧ st1.cellTys = st0.cellTys ∧ st1.path = st0.path ∧
+    (∀ f ∈ st0.obs, f ∈ st1.obs) ∧ SymWf st1 := by
+  cases decOpt <;> cases svOpt <;> simp only [checkJoinLoopPostDec] at h
   · cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, fun _ hf => hf, hwf⟩
-  · cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, fun _ hf => hf, hwf⟩
+  · cases h
+  · cases h
   · rename_i decE p; rcases p with ⟨decTy, svD0⟩
     cases hd : vcgenPure st0 decE with
     | none => simp [hd] at h
@@ -5245,8 +5265,8 @@ theorem emitRetTys_mem (ty : Ty) (obs : List SForm) (exits : List (SymState × S
       exact emitRetTys_obs ty _ rest _ (List.mem_cons_self ..)
     · exact ih _ hrest
 
-theorem checkExitArgTys_obs {stPath : SForm} {args : List SVal} {tys : List Ty}
-    {obs obs' : List SForm} (h : checkExitArgTys stPath args tys obs = some obs') :
+theorem checkExitArgTys_obs {st : SymState} {args : List SVal} {tys : List Ty}
+    {obs obs' : List SForm} (h : checkExitArgTys st args tys obs = some obs') :
     ∀ f ∈ obs, f ∈ obs' := by
   induction args generalizing tys obs with
   | nil =>
@@ -5259,7 +5279,13 @@ theorem checkExitArgTys_obs {stPath : SForm} {args : List SVal} {tys : List Ty}
     | cons ty tys' =>
       simp only [checkExitArgTys] at h
       split at h
-      · exact fun f hf => ih h f (List.mem_cons_of_mem _ hf)
+      · cases hInf : inferSValTy st a with
+        | none => simp [hInf] at h
+        | some argTy =>
+          simp only [hInf] at h
+          split at h
+          · exact fun f hf => ih h f (List.mem_cons_of_mem _ hf)
+          · cases h
       · cases h
 
 theorem allocFreshJoinParams_wf {st st' : SymState} {ps : List Ident} {tys : List Ty}
@@ -5315,7 +5341,7 @@ theorem checkJoinLoopEntryHits_obs {base : SymState} {ps : List Ident} {jc : Joi
     simp only [checkJoinLoopEntryHits] at h
     split at h
     · cases h
-    · cases hTys : checkExitArgTys hit.st.path hit.args jc.paramTys obs with
+    · cases hTys : checkExitArgTys hit.st hit.args jc.paramTys obs with
       | none => simp [hTys] at h
       | some obs1 =>
         simp only [hTys] at h
@@ -5348,7 +5374,7 @@ theorem checkJoinLoopBackHits_obs {base : SymState} {ps : List Ident} {jc : Join
     simp only [checkJoinLoopBackHits] at h
     split at h
     · cases h
-    · cases hTys : checkExitArgTys hit.st.path hit.args jc.paramTys obs with
+    · cases hTys : checkExitArgTys hit.st hit.args jc.paramTys obs with
       | none => simp [hTys] at h
       | some obs1 =>
         simp only [hTys] at h
@@ -5360,11 +5386,11 @@ theorem checkJoinLoopBackHits_obs {base : SymState} {ps : List Ident} {jc : Join
           rcases List.mem_append.mp hq with hq1 | hq2
           · exact svalBound_mono hHit.2.1 (hHit.2.2 q.2 (List.of_mem_zip hq1).2)
           · exact svalBound_mono hnsBase (hwfBase.vars_bound q hq2)
-        cases hDec : checkLoopPostDec { hit.st with vars := ps.zip hit.args ++ base.vars, nextSym := ns, obs := obs1 } jc.dec svD0Opt with
+        cases hDec : checkJoinLoopPostDec { hit.st with vars := ps.zip hit.args ++ base.vars, nextSym := ns, obs := obs1 } jc.dec svD0Opt with
         | none => simp [hDec] at h
         | some stDec =>
           simp only [hDec] at h
-          rcases checkLoopPostDec_props hwfHit hDec with ⟨_, _, _, _, _, _, hoDec, hwfDec⟩
+          rcases checkJoinLoopPostDec_props hwfHit hDec with ⟨_, _, _, _, _, _, hoDec, hwfDec⟩
           cases hInv : vcgenPure stDec jc.inv with
           | none => simp [hInv] at h
           | some rI =>
@@ -6004,62 +6030,39 @@ theorem vcgenJ_wf {env : VcgEnv} {st : SymState} {e : Expr} {res : VcRes}
                     fun hLocEq => by
                       have hL1 : st1.nextLoc = st.nextLoc := Nat.le_antisymm (hLocEq ▸ hjw.loc_le) hnw1.loc_le
                       exact (hjw.cellTys_eq (hLocEq.trans hL1.symm)).trans (hnw1.cellTys_eq hL1)⟩
-              cases hnT : resT.normal <;> cases hnE : resE.normal <;> simp only [hnT, hnE] at hvc
-              · cases hvc; exact ⟨hsAll, hoAll, (fun _ _ h => by cases h), hJumps⟩
-              · rename_i rE; rcases rE with ⟨stE, svE⟩; cases hvc
-                have hnwE := hwE.normal_wf stE svE hnE
-                refine ⟨hsAll, hoAll, fun stN svN h => ?_, hJumps⟩
-                injection h with h'; injection h' with hst hsv; subst hst; subst hsv
-                exact ⟨hsAll, Nat.le_refl _, Nat.le_trans hnw1.loc_le hnwE.loc_le, hnw1.vars_eq,
-                  ⟨fun p hp => svalBound_mono (Nat.le_trans hwT.sym_le hwE.sym_le) (hwf1'.vars_bound p hp),
-                   fun p hp => ⟨(hnwE.wf.cells_bound p hp).1, svalBound_mono hnwE.sym_hi (hnwE.wf.cells_bound p hp).2⟩,
-                   sformBound_mono hnwE.sym_hi hnwE.wf.path_bound⟩,
-                  ⟨fun x sv hlu => svalLocBound_mono hnwE.loc_le (hnw1.locWf.1 x sv hlu), hnwE.locWf.2⟩,
-                  svalBound_mono hnwE.sym_hi hnwE.sv_bound, hnwE.sv_lbound,
-                  fun _ hf => hf,
-                  fun l hl => hnwE.cell_dom l (hnw1.cell_dom l hl),
+              have hAllExits : ∀ p ∈ resT.normal.toList ++ resE.normal.toList,
+                  VcExitWf st1' resE.nextSym resE.obs p.1 p.2 := by
+                intro p hp
+                rcases List.mem_append.mp hp with hpT | hpE
+                · cases hnT : resT.normal with
+                  | none => simp [hnT] at hpT
+                  | some rN =>
+                    simp [hnT] at hpT; subst hpT
+                    exact (hwT.normal_wf p.1 p.2 hnT).toExitWf.weaken hwE.sym_le hwE.obs_sub
+                · cases hnE : resE.normal with
+                  | none => simp [hnE] at hpE
+                  | some rN =>
+                    simp [hnE] at hpE; subst hpE
+                    have hnwE := hwE.normal_wf p.1 p.2 hnE
+                    exact ⟨Nat.le_trans hwT.sym_le hnwE.sym_le, hnwE.sym_hi, hnwE.loc_le,
+                      hnwE.wf, hnwE.locWf, hnwE.sv_bound, hnwE.sv_lbound, hnwE.obs_sub,
+                      hnwE.cell_dom, hnwE.cellTys_eq⟩
+              cases hM : mergeExits st1' resE.nextSym resE.obs (resT.normal.toList ++ resE.normal.toList) with
+              | none => simp [st1', hM] at hvc
+              | some rM =>
+                rcases rM with ⟨mergedNormal, nsOut, obsOut⟩; simp [st1', hM] at hvc; subst hvc
+                rcases mergeExits_wf hwf1' hnw1.locWf (Nat.le_trans hwT.sym_le hwE.sym_le) hAllExits hM with
+                  ⟨hnsOut, hobsOut, hNormM⟩
+                refine ⟨Nat.le_trans hsAll hnsOut, fun f hf => hobsOut f (hoAll f hf), fun stN svN hN => ?_,
+                  fun j hj => (hJumps j hj).weaken hnsOut hobsOut⟩
+                have hnwM := hNormM stN svN hN
+                exact ⟨Nat.le_trans hw1.sym_le hnwM.sym_le, hnwM.sym_hi,
+                  Nat.le_trans hnw1.loc_le hnwM.loc_le, hnwM.vars_eq.trans hnw1.vars_eq,
+                  hnwM.wf, hnwM.locWf, hnwM.sv_bound, hnwM.sv_lbound, hnwM.obs_sub,
+                  fun l hl => hnwM.cell_dom l (hnw1.cell_dom l hl),
                   fun hLocEq => by
-                    have hL1 : st1.nextLoc = st.nextLoc := Nat.le_antisymm (hLocEq ▸ hnwE.loc_le) hnw1.loc_le
-                    exact (hnwE.cellTys_eq (hLocEq.trans hL1.symm)).trans (hnw1.cellTys_eq hL1)⟩
-              · rename_i rT; rcases rT with ⟨stT, svT⟩; cases hvc
-                have hnwT := hwT.normal_wf stT svT hnT
-                have hsTE : stT.nextSym ≤ resE.nextSym := Nat.le_trans hnwT.sym_hi hwE.sym_le
-                refine ⟨hsAll, hoAll, fun stN svN h => ?_, hJumps⟩
-                injection h with h'; injection h' with hst hsv; subst hst; subst hsv
-                exact ⟨hsAll, Nat.le_refl _, Nat.le_trans hnw1.loc_le hnwT.loc_le, hnw1.vars_eq,
-                  ⟨fun p hp => svalBound_mono (Nat.le_trans hwT.sym_le hwE.sym_le) (hwf1'.vars_bound p hp),
-                   fun p hp => ⟨(hnwT.wf.cells_bound p hp).1, svalBound_mono hsTE (hnwT.wf.cells_bound p hp).2⟩,
-                   sformBound_mono hsTE hnwT.wf.path_bound⟩,
-                  ⟨fun x sv hlu => svalLocBound_mono hnwT.loc_le (hnw1.locWf.1 x sv hlu), hnwT.locWf.2⟩,
-                  svalBound_mono hsTE hnwT.sv_bound, hnwT.sv_lbound,
-                  fun _ hf => hf,
-                  fun l hl => hnwT.cell_dom l (hnw1.cell_dom l hl),
-                  fun hLocEq => by
-                    have hL1 : st1.nextLoc = st.nextLoc := Nat.le_antisymm (hLocEq ▸ hnwT.loc_le) hnw1.loc_le
-                    exact (hnwT.cellTys_eq (hLocEq.trans hL1.symm)).trans (hnw1.cellTys_eq hL1)⟩
-              · rename_i rT rE; rcases rT with ⟨stT, svT⟩; rcases rE with ⟨stE, svE⟩
-                split at hvc
-                · cases hvc
-                · rename_i hLocEqs
-                  simp only [Bool.or_eq_true, bne_iff_ne, not_or, Decidable.not_not] at hLocEqs
-                  rcases hLocEqs with ⟨hLocT, hLocE⟩
-                  cases hvc
-                  have hnwT := hwT.normal_wf stT svT hnT
-                  have hnwE := hwE.normal_wf stE svE hnE
-                  have hs1E : st1'.nextSym ≤ resE.nextSym := Nat.le_trans hwT.sym_le hwE.sym_le
-                  have hsTE : stT.nextSym ≤ resE.nextSym := Nat.le_trans hnwT.sym_hi hwE.sym_le
-                  refine ⟨hsAll, hoAll, fun stN svN h => ?_, hJumps⟩
-                  injection h with h'; injection h' with hst hsv; subst hst; subst hsv
-                  refine ⟨hsAll, Nat.le_refl _, hnw1.loc_le, hnw1.vars_eq,
-                    ⟨fun p hp => svalBound_mono hs1E (hwf1'.vars_bound p hp),
-                     mergeCells_symWf (stBase := st1') hwf1' hnwT.wf hnwE.wf hs1E hsTE hnwE.sym_hi hbc',
-                     sformBound_mono hs1E hwf1'.path_bound⟩,
-                    ⟨hnw1.locWf.1, mergeCells_locWf hnw1.locWf hnwT.locWf hnwE.locWf hLocT hLocE hnw1.sv_lbound⟩,
-                    ⟨svalBound_mono hs1E hbc', svalBound_mono hsTE hnwT.sv_bound, svalBound_mono hnwE.sym_hi hnwE.sv_bound⟩,
-                    ⟨hnw1.sv_lbound, hLocT ▸ hnwT.sv_lbound, hLocE ▸ hnwE.sv_lbound⟩,
-                    fun _ hf => hf,
-                    fun l hl => locLookup_mergeCells_isSome (hnw1.cell_dom l hl),
-                    hnw1.cellTys_eq⟩
+                    have hL1 : st1.nextLoc = st.nextLoc := Nat.le_antisymm (hLocEq ▸ hnwM.loc_le) hnw1.loc_le
+                    exact (hnwM.cellTys_eq (hLocEq.trans hL1.symm)).trans (hnw1.cellTys_eq hL1)⟩
   | cellNew e1 =>
     simp only [vcgenJ] at hvc
     cases h1 : vcgenJ env st e1 with
@@ -6555,33 +6558,35 @@ theorem vcgenJ_wf {env : VcgEnv} {st : SymState} {e : Expr} {res : VcRes}
       | none => simp [hE] at hvc
       | some resE =>
         simp only [hE] at hvc
-        have hwE := vcgenJ_wf hwf hlw hE
-        have hHitsWf : ∀ hit ∈ resE.jumps.filter (fun j => j.lbl == lbl), VcJumpWf st resE.nextSym resE.obs hit :=
-          fun hit hhit => hwE.jumps_wf hit ((List.mem_filter.mp hhit).1)
-        cases hHits : vcgenJHits env st ps jsBody resE.nextSym resE.obs (resE.jumps.filter (fun j => j.lbl == lbl)) with
-        | none => simp [hHits] at hvc
-        | some rH =>
-          rcases rH with ⟨hitNormals, hitJumps, ns1, obs1⟩; simp only [hHits] at hvc
-          rcases vcgenJHits_wf hwf hlw hwE.sym_le hHitsWf hHits with ⟨hns1, hobs1, hNormH, hJumpsH⟩
-          have hAllExits : ∀ p ∈ resE.normal.toList ++ hitNormals, VcExitWf st ns1 obs1 p.1 p.2 := by
-            intro p hp
-            rcases List.mem_append.mp hp with hpE | hpH
-            · cases hnE : resE.normal with
-              | none => simp [hnE] at hpE
-              | some rN =>
-                simp [hnE] at hpE; subst hpE
-                exact (hwE.normal_wf p.1 p.2 hnE).toExitWf.weaken hns1 hobs1
-            · exact hNormH p hpH
-          cases hM : mergeExits st ns1 obs1 (resE.normal.toList ++ hitNormals) with
-          | none => simp [hM] at hvc
-          | some rM =>
-            rcases rM with ⟨mergedNormal, ns2, obs2⟩; simp [hM] at hvc; subst hvc
-            rcases mergeExits_wf hwf hlw (Nat.le_trans hwE.sym_le hns1) hAllExits hM with ⟨hns2, hobs2, hNormM⟩
-            refine ⟨Nat.le_trans hwE.sym_le (Nat.le_trans hns1 hns2),
-              fun f hf => hobs2 f (hobs1 f (hwE.obs_sub f hf)), hNormM, fun j hj => ?_⟩
-            rcases List.mem_append.mp hj with hjM | hjH
-            · exact (hwE.jumps_wf j ((List.mem_filter.mp hjM).1)).weaken (Nat.le_trans hns1 hns2) (fun f hf => hobs2 f (hobs1 f hf))
-            · exact (hJumpsH j hjH).weaken hns2 hobs2
+        split at hvc
+        · cases hvc
+        · have hwE := vcgenJ_wf hwf hlw hE
+          have hHitsWf : ∀ hit ∈ resE.jumps.filter (fun j => j.lbl == lbl), VcJumpWf st resE.nextSym resE.obs hit :=
+            fun hit hhit => hwE.jumps_wf hit ((List.mem_filter.mp hhit).1)
+          cases hHits : vcgenJHits env st ps jsBody resE.nextSym resE.obs (resE.jumps.filter (fun j => j.lbl == lbl)) with
+          | none => simp [hHits] at hvc
+          | some rH =>
+            rcases rH with ⟨hitNormals, hitJumps, ns1, obs1⟩; simp only [hHits] at hvc
+            rcases vcgenJHits_wf hwf hlw hwE.sym_le hHitsWf hHits with ⟨hns1, hobs1, hNormH, hJumpsH⟩
+            have hAllExits : ∀ p ∈ resE.normal.toList ++ hitNormals, VcExitWf st ns1 obs1 p.1 p.2 := by
+              intro p hp
+              rcases List.mem_append.mp hp with hpE | hpH
+              · cases hnE : resE.normal with
+                | none => simp [hnE] at hpE
+                | some rN =>
+                  simp [hnE] at hpE; subst hpE
+                  exact (hwE.normal_wf p.1 p.2 hnE).toExitWf.weaken hns1 hobs1
+              · exact hNormH p hpH
+            cases hM : mergeExits st ns1 obs1 (resE.normal.toList ++ hitNormals) with
+            | none => simp [hM] at hvc
+            | some rM =>
+              rcases rM with ⟨mergedNormal, ns2, obs2⟩; simp [hM] at hvc; subst hvc
+              rcases mergeExits_wf hwf hlw (Nat.le_trans hwE.sym_le hns1) hAllExits hM with ⟨hns2, hobs2, hNormM⟩
+              refine ⟨Nat.le_trans hwE.sym_le (Nat.le_trans hns1 hns2),
+                fun f hf => hobs2 f (hobs1 f (hwE.obs_sub f hf)), hNormM, fun j hj => ?_⟩
+              rcases List.mem_append.mp hj with hjM | hjH
+              · exact (hwE.jumps_wf j ((List.mem_filter.mp hjM).1)).weaken (Nat.le_trans hns1 hns2) (fun f hf => hobs2 f (hobs1 f hf))
+              · exact (hJumpsH j hjH).weaken hns2 hobs2
     | true =>
       simp only [vcgenJ] at hvc
       cases hjc : env.joinLoops lbl with
@@ -6740,138 +6745,23 @@ theorem vcgenJ_wf {env : VcgEnv} {st : SymState} {e : Expr} {res : VcRes}
                         hjw.args_bound, hjw.args_lbound, fun f hf => hoB f (hjw.obs_sub f hf),
                         fun l hl => hjw.cell_dom l (hcIn.symm ▸ hl),
                         fun hEq => (hjw.cellTys_eq (hEq.trans hlIn.symm)).trans hctIn⟩
-                  cases hDecOpt : jc.dec with
-                  | none =>
-                    simp only [hDecOpt] at hvc
-                    cases hB : vcgenJ env stLE jsBody with
-                    | none => simp [stLE, hB] at hvc
+                  cases hPre : sampleLoopHeaderDec stLE jc.dec with
+                  | none => simp [stLE, hPre] at hvc
+                  | some rPre =>
+                    rcases rPre with ⟨stBIn, svD0Opt⟩; simp only [stLE, hPre] at hvc
+                    rcases sampleLoopHeaderDec_props hwfLE hPre with ⟨hsPre, hlPre, hvPre, hcPre, hctPre, _, hoPre, hwfBIn⟩
+                    have hlwBIn : SymLocWf stBIn := ⟨by rw [hlPre, hvPre]; exact hlwLE.1, by rw [hlPre, hcPre]; exact hlwLE.2⟩
+                    cases hB : vcgenJ env stBIn jsBody with
+                    | none => simp [hB] at hvc
                     | some resB =>
-                      simp only [stLE, hB] at hvc
-                      cases hChkB : checkJoinLoopBackHits st ps jc none resB.nextSym resB.obs (resB.jumps.filter (fun j => j.lbl == lbl)) with
+                      simp only [hB] at hvc
+                      cases hChkB : checkJoinLoopBackHits st ps jc svD0Opt resB.nextSym resB.obs (resB.jumps.filter (fun j => j.lbl == lbl)) with
                       | none => simp [hChkB] at hvc
                       | some obsB =>
                         simp only [hChkB] at hvc
-                        rcases hPlainBody stLE none resB obsB rfl rfl rfl rfl (fun _ h => h) (vcgenJ_wf hwfLE hlwLE hB) hChkB with
+                        rcases hPlainBody stBIn svD0Opt resB obsB hsPre hlPre hcPre hctPre hoPre (vcgenJ_wf hwfBIn hlwBIn hB) hChkB with
                           ⟨h1, h2, h3, h4⟩
                         exact hFinish resB.normal _ resB.nextSym obsB h1 h2 h3 h4 hvc
-                  | some decE =>
-                    simp only [hDecOpt] at hvc
-                    have hPlainCase : ∀ (jb : Expr), sizeOf jb ≤ sizeOf jsBody →
-                        (match
-                            match checkLoopPreDec stLE (some decE) with
-                            | none => none
-                            | some (stBIn, svD0Opt) =>
-                              match vcgenJ env stBIn jb with
-                              | none => none
-                              | some resB =>
-                                match checkJoinLoopBackHits st ps jc svD0Opt resB.nextSym resB.obs (resB.jumps.filter (fun (j : JumpExit) => j.lbl == lbl)) with
-                                | none => none
-                                | some obsB => some (resB.normal, resB.jumps.filter (fun (j : JumpExit) => j.lbl != lbl), resB.nextSym, obsB) with
-                         | none => none
-                         | some (bodyNormalOpt, bodyMisses, nsB, obsB) =>
-                           match checkJoinLoopBrkMisses stIH.vars jc nsB obsB bodyMisses with
-                           | none => none
-                           | some obsBrk =>
-                             match mergeExits st nsB obsBrk (resE.normal.toList ++ bodyNormalOpt.toList) with
-                             | none => none
-                             | some (mergedNormal, nsFinal, obsFinal) =>
-                               some { normal := mergedNormal, jumps := resE.jumps.filter (fun (j : JumpExit) => j.lbl != lbl) ++ bodyMisses,
-                                      nextSym := nsFinal, obs := obsFinal }) = some res →
-                        VcResWf st res := by
-                      intro jb hSzJb hvc'
-                      have hLtJb : sizeOf jb < sizeOf (Expr.join true lbl ps jsBody entryBody) := by
-                        have h0 : sizeOf jsBody < sizeOf (Expr.join true lbl ps jsBody entryBody) := by
-                          simp +arith
-                        exact Nat.lt_of_le_of_lt hSzJb h0
-                      cases hPre : checkLoopPreDec stLE (some decE) with
-                      | none => simp [hPre] at hvc'
-                      | some rPre =>
-                        rcases rPre with ⟨stBIn, svD0Opt⟩; simp only [hPre] at hvc'
-                        rcases checkLoopPreDec_props hwfLE hPre with ⟨hsPre, hlPre, hvPre, hcPre, hctPre, _, hoPre, hwfBIn⟩
-                        have hlwBIn : SymLocWf stBIn := ⟨by rw [hlPre, hvPre]; exact hlwLE.1, by rw [hlPre, hcPre]; exact hlwLE.2⟩
-                        cases hB : vcgenJ env stBIn jb with
-                        | none => simp [hB] at hvc'
-                        | some resB =>
-                          simp only [hB] at hvc'
-                          cases hChkB : checkJoinLoopBackHits st ps jc svD0Opt resB.nextSym resB.obs (resB.jumps.filter (fun (j : JumpExit) => j.lbl == lbl)) with
-                          | none => simp [hChkB] at hvc'
-                          | some obsB =>
-                            simp only [hChkB] at hvc'
-                            rcases hPlainBody stBIn svD0Opt resB obsB hsPre hlPre hcPre hctPre hoPre (vcgenJ_wf hwfBIn hlwBIn hB) hChkB with
-                              ⟨h1, h2, h3, h4⟩
-                            exact hFinish resB.normal _ resB.nextSym obsB h1 h2 h3 h4 hvc'
-                    cases jsBody with
-                    | if_ c t e =>
-                      simp only at hvc
-                      cases hIf : vcgenJLoopIf env st stLE lbl ps jc c t e with
-                      | none => simp [stLE, hIf] at hvc
-                      | some rIf =>
-                        rcases rIf with ⟨bn, bm, nsB, obsB⟩; simp only [stLE, hIf] at hvc
-                        rcases vcgenJLoopIf_wf hwf hwfLE hlwLE (Nat.le_trans hwE.sym_le hSymBaseLE) hIf with
-                          ⟨h1, h2, h3, h4⟩
-                        exact hFinish bn bm nsB obsB h1 h2 (fun stN svN hn => (h3 stN svN hn).toExitWf) h4 hvc
-                    | join cdRec cdLbl cdPs cdBody condEntry =>
-                      cases cdRec with
-                      | true => exact hPlainCase _ (Nat.le_refl _) hvc
-                      | false =>
-                        cases cdBody with
-                        | if_ cvTm t e =>
-                          simp only at hvc
-                          cases hCdEq : (cdLbl == lbl)
-                          · simp only [hCdEq, Bool.false_eq_true, ↓reduceIte] at hvc
-                            cases hCond : vcgenJ env stLE condEntry with
-                            | none => simp [stLE, hCond] at hvc
-                            | some resCond =>
-                              simp only [stLE, hCond, List.filter_filter] at hvc
-                              have hwCond := vcgenJ_wf hwfLE hlwLE hCond
-                              have hCdBackWf : ∀ hit ∈ resCond.jumps.filter (fun (a : JumpExit) => a.lbl == lbl && a.lbl != cdLbl),
-                                  SymWf hit.st ∧ hit.st.nextSym ≤ resCond.nextSym ∧ ∀ sv ∈ hit.args, svalBound hit.st.nextSym sv := by
-                                intro hit hhit
-                                have hjw := hwCond.jumps_wf hit (List.mem_filter.mp hhit).1
-                                exact ⟨hjw.wf, hjw.sym_hi, hjw.args_bound⟩
-                              cases hChkC : checkJoinLoopBackHits st ps jc none resCond.nextSym resCond.obs
-                                  (resCond.jumps.filter (fun (a : JumpExit) => a.lbl == lbl && a.lbl != cdLbl)) with
-                              | none => simp [hChkC] at hvc
-                              | some obsAfterCond =>
-                                simp only [hChkC] at hvc
-                                have hoC := checkJoinLoopBackHits_obs hwf (Nat.le_trans hwE.sym_le (Nat.le_trans hSymBaseLE hwCond.sym_le)) hCdBackWf hChkC
-                                have hCdHitsWf : ∀ hit ∈ resCond.jumps.filter (fun (j : JumpExit) => j.lbl == cdLbl),
-                                    VcJumpWf stLE resCond.nextSym obsAfterCond hit :=
-                                  fun hit hhit => (hwCond.jumps_wf hit (List.mem_filter.mp hhit).1).weaken (Nat.le_refl _) hoC
-                                cases hCH : vcgenJLoopCondHits env st stLE lbl ps jc cdPs cvTm t e
-                                    resCond.nextSym obsAfterCond (resCond.jumps.filter (fun (j : JumpExit) => j.lbl == cdLbl)) with
-                                | none => simp [stLE, hCH] at hvc
-                                | some rCH =>
-                                  rcases rCH with ⟨hitNormals, hitMisses, nsH, obsH⟩; simp only [stLE, hCH] at hvc
-                                  rcases vcgenJLoopCondHits_wf hwf hwfLE hlwLE (Nat.le_trans hwE.sym_le hSymBaseLE) hwCond.sym_le hCdHitsWf hCH with
-                                    ⟨hnsH, hobsH, hNormH, hMissH⟩
-                                  have hAllBody : ∀ p ∈ resCond.normal.toList ++ hitNormals, VcExitWf stLE nsH obsH p.1 p.2 := by
-                                    intro p hp
-                                    rcases List.mem_append.mp hp with hpC | hpH
-                                    · cases hnC : resCond.normal with
-                                      | none => simp [hnC] at hpC
-                                      | some rN =>
-                                        simp [hnC] at hpC; subst hpC
-                                        exact (hwCond.normal_wf p.1 p.2 hnC).toExitWf.weaken hnsH (fun f hf => hobsH f (hoC f hf))
-                                    · exact hNormH p hpH
-                                  cases hMB : mergeExits stLE nsH obsH (resCond.normal.toList ++ hitNormals) with
-                                  | none => simp [stLE, hMB] at hvc
-                                  | some rMB =>
-                                    rcases rMB with ⟨mergedBodyNormal, nsM, obsM⟩; simp only [stLE, hMB] at hvc
-                                    rcases mergeExits_wf hwfLE hlwLE (Nat.le_trans hwCond.sym_le hnsH) hAllBody hMB with ⟨hnsM, hobsM, hNormMB⟩
-                                    refine hFinish mergedBodyNormal _ nsM obsM
-                                      (Nat.le_trans hwCond.sym_le (Nat.le_trans hnsH hnsM))
-                                      (fun f hf => hobsM f (hobsH f (hoC f (hwCond.obs_sub f hf))))
-                                      (fun stN svN hn => (hNormMB stN svN hn).toExitWf)
-                                      (fun m hm => ?_) hvc
-                                    rcases List.mem_append.mp hm with hmC | hmH
-                                    · exact (hwCond.jumps_wf m (List.mem_filter.mp hmC).1).weaken
-                                        (Nat.le_trans hnsH hnsM) (fun f hf => hobsM f (hobsH f (hoC f hf)))
-                                    · exact (hMissH m hmH).weaken hnsM hobsM
-                          · simp only [hCdEq, ↓reduceIte] at hvc
-                            exact hPlainCase _ (Nat.le_refl _) (by simpa only [vcgenJ, withPath_vars] using hvc)
-                        | _ => exact hPlainCase _ (Nat.le_refl _) hvc
-                    | _ => exact hPlainCase _ (Nat.le_refl _) hvc
   | _ => simp [vcgenJ] at hvc
 termination_by (sizeOf e, 0)
 
@@ -7074,252 +6964,6 @@ theorem vcgenJHits_wf {env : VcgEnv} {base : SymState} {ps : List Ident} {jsBody
             · exact hJumpsR j hj2
 termination_by (sizeOf jsBody, hits.length + 1)
 
-theorem vcgenJLoopIf_wf {env : VcgEnv} {base st : SymState} {lbl : Ident} {ps : List Ident}
-    {jc : JoinLoopContract} {c t e : Expr}
-    {normOpt : Option (SymState × SVal)} {misses : List JumpExit} {ns' : Nat} {obs' : List SForm}
-    (hwfBase : SymWf base) (hwf : SymWf st) (hlw : SymLocWf st) (hBaseSym : base.nextSym ≤ st.nextSym)
-    (hvc : vcgenJLoopIf env base st lbl ps jc c t e = some (normOpt, misses, ns', obs')) :
-    st.nextSym ≤ ns' ∧ (∀ f ∈ st.obs, f ∈ obs') ∧
-    (∀ stN svN, normOpt = some (stN, svN) → VcNormalWf st ns' obs' stN svN) ∧
-    (∀ m ∈ misses, VcJumpWf st ns' obs' m) := by
-  simp only [vcgenJLoopIf] at hvc
-  cases hC : vcgenJ env st c with
-  | none => simp [hC] at hvc
-  | some resC =>
-    simp only [hC] at hvc; split at hvc
-    · cases hvc
-    · have hwC := vcgenJ_wf hwf hlw hC
-      cases hnC : resC.normal with
-      | none =>
-        simp [hnC] at hvc; rcases hvc with ⟨rfl, rfl, rfl, rfl⟩
-        exact ⟨hwC.sym_le, hwC.obs_sub, (fun _ _ h => by cases h), (fun _ h => by cases h)⟩
-      | some rC =>
-        rcases rC with ⟨stC, svC⟩; simp only [hnC] at hvc
-        split at hvc
-        · cases hvc
-        · rename_i hlocC
-          simp only [bne_iff_ne, Decidable.not_not] at hlocC
-          have hnwC := hwC.normal_wf stC svC hnC
-          let stC' : SymState := { stC with nextSym := resC.nextSym, obs := resC.obs }
-          have hwfC' : SymWf stC' := hnwC.wf.withMeta hnwC.sym_hi
-          have hbC' : svalBound stC'.nextSym svC := svalBound_mono hnwC.sym_hi hnwC.sv_bound
-          cases hPre : checkLoopPreDec (withPath stC' (.isTrue svC)) jc.dec with
-          | none => simp [stC', hPre] at hvc
-          | some rPre =>
-            rcases rPre with ⟨stTIn, svD0Opt⟩; simp only [stC', hPre] at hvc
-            rcases checkLoopPreDec_props (symWf_withPath hwfC' (c := .isTrue svC) hbC') hPre with
-              ⟨hsPre, hlPre, hvPre, hcPre, hctPre, _, hoPre, hwfTIn⟩
-            have hlwTIn : SymLocWf stTIn := ⟨by rw [hlPre, hvPre]; exact hnwC.locWf.1, by rw [hlPre, hcPre]; exact hnwC.locWf.2⟩
-            cases hT : vcgenJ env stTIn t with
-            | none => simp [hT] at hvc
-            | some resT =>
-              simp only [hT] at hvc
-              have hwT := vcgenJ_wf hwfTIn hlwTIn hT
-              have hTBackWf : ∀ hit ∈ resT.jumps.filter (fun j => j.lbl == lbl),
-                  SymWf hit.st ∧ hit.st.nextSym ≤ resT.nextSym ∧ ∀ sv ∈ hit.args, svalBound hit.st.nextSym sv := by
-                intro hit hhit
-                have hjw := hwT.jumps_wf hit ((List.mem_filter.mp hhit).1)
-                exact ⟨hjw.wf, hjw.sym_hi, hjw.args_bound⟩
-              have hsPre' : stTIn.nextSym = resC.nextSym := hsPre
-              have hBaseSymT : base.nextSym ≤ resT.nextSym :=
-                Nat.le_trans hBaseSym (Nat.le_trans hwC.sym_le (hsPre' ▸ hwT.sym_le))
-              cases hChkT : checkJoinLoopBackHits base ps jc svD0Opt resT.nextSym resT.obs
-                  (resT.jumps.filter (fun j => j.lbl == lbl)) with
-              | none => simp [hChkT] at hvc
-              | some obsAfterT =>
-                simp only [hChkT] at hvc
-                have hoT := checkJoinLoopBackHits_obs hwfBase hBaseSymT hTBackWf hChkT
-                have hsC_T : stC'.nextSym ≤ resT.nextSym := by simpa [withPath] using hsPre ▸ hwT.sym_le
-                let stEIn : SymState :=
-                  { nextSym := resT.nextSym, nextLoc := stC'.nextLoc,
-                    vars := stC'.vars, cells := stC'.cells, cellTys := stC'.cellTys,
-                    path := .and stC'.path (.isFalse svC), obs := obsAfterT }
-                have hwfEIn : SymWf stEIn :=
-                  ⟨fun p hp => svalBound_mono hsC_T (hwfC'.vars_bound p hp),
-                   fun p hp => ⟨(hwfC'.cells_bound p hp).1, svalBound_mono hsC_T (hwfC'.cells_bound p hp).2⟩,
-                   ⟨sformBound_mono hsC_T hwfC'.path_bound, svalBound_mono hsC_T hbC'⟩⟩
-                cases hE : vcgenJ env stEIn e with
-                | none => simp [stEIn, stC', hE] at hvc
-                | some resE =>
-                  simp only [stEIn, stC', hE] at hvc
-                  have hwE := vcgenJ_wf hwfEIn hnwC.locWf hE
-                  have hEBackWf : ∀ hit ∈ resE.jumps.filter (fun j => j.lbl == lbl),
-                      SymWf hit.st ∧ hit.st.nextSym ≤ resE.nextSym ∧ ∀ sv ∈ hit.args, svalBound hit.st.nextSym sv := by
-                    intro hit hhit
-                    have hjw := hwE.jumps_wf hit ((List.mem_filter.mp hhit).1)
-                    exact ⟨hjw.wf, hjw.sym_hi, hjw.args_bound⟩
-                  cases hChkE : checkJoinLoopBackHits base ps jc none resE.nextSym resE.obs
-                      (resE.jumps.filter (fun j => j.lbl == lbl)) with
-                  | none => simp [hChkE] at hvc
-                  | some obsAfterE =>
-                    simp only [hChkE] at hvc
-                    have hoE := checkJoinLoopBackHits_obs hwfBase (Nat.le_trans hBaseSymT hwE.sym_le) hEBackWf hChkE
-                    have hsAll : st.nextSym ≤ resE.nextSym :=
-                      Nat.le_trans hwC.sym_le (Nat.le_trans hsC_T hwE.sym_le)
-                    have hoAll : ∀ f ∈ st.obs, f ∈ obsAfterE :=
-                      fun f hf => hoE f (hwE.obs_sub f (hoT f (hwT.obs_sub f (hoPre f (hwC.obs_sub f hf)))))
-                    have hMissAll : ∀ m ∈ resT.jumps.filter (fun j => j.lbl != lbl) ++ resE.jumps.filter (fun j => j.lbl != lbl),
-                        VcJumpWf st resE.nextSym obsAfterE m := by
-                      intro m hm
-                      rcases List.mem_append.mp hm with hmT | hmE
-                      · have hjw := hwT.jumps_wf m ((List.mem_filter.mp hmT).1)
-                        exact ⟨Nat.le_trans hwC.sym_le (hsPre' ▸ hjw.sym_le),
-                          Nat.le_trans hjw.sym_hi hwE.sym_le,
-                          by rw [← hlocC]; exact hlPre ▸ hjw.loc_le,
-                          hjw.wf, hjw.locWf, hjw.args_bound, hjw.args_lbound,
-                          fun f hf => hoE f (hwE.obs_sub f (hoT f (hjw.obs_sub f hf))),
-                          fun l hl => hjw.cell_dom l (by rw [hcPre]; exact hnwC.cell_dom l hl),
-                          fun hLocEq => by
-                            have hEq1 : m.st.nextLoc = stTIn.nextLoc := hLocEq.trans (hlocC.symm.trans hlPre.symm)
-                            exact (hjw.cellTys_eq hEq1).trans (hctPre.trans (hnwC.cellTys_eq hlocC))⟩
-                      · have hjw := hwE.jumps_wf m ((List.mem_filter.mp hmE).1)
-                        exact ⟨Nat.le_trans hwC.sym_le (Nat.le_trans hsC_T hjw.sym_le), hjw.sym_hi,
-                          hlocC ▸ hjw.loc_le, hjw.wf, hjw.locWf, hjw.args_bound, hjw.args_lbound,
-                          fun f hf => hoE f (hjw.obs_sub f hf),
-                          fun l hl => hjw.cell_dom l (hnwC.cell_dom l hl),
-                          fun hLocEq => (hjw.cellTys_eq (hLocEq.trans hlocC.symm)).trans (hnwC.cellTys_eq hlocC)⟩
-                    cases hnT : resT.normal <;> cases hnE : resE.normal <;> simp only [hnT, hnE] at hvc
-                    · rcases hvc with ⟨rfl, rfl, rfl, rfl⟩
-                      exact ⟨hsAll, hoAll, (fun _ _ h => by cases h), hMissAll⟩
-                    · rename_i rE; rcases rE with ⟨stE, svE⟩; rcases hvc with ⟨rfl, rfl, rfl, rfl⟩
-                      have hnwE := hwE.normal_wf stE svE hnE
-                      refine ⟨hsAll, hoAll, fun stN svN h => ?_, hMissAll⟩
-                      injection h with h'; injection h' with hst hsv; subst hst; subst hsv
-                      exact ⟨hsAll, Nat.le_refl _, hlocC ▸ hnwE.loc_le, hnwC.vars_eq,
-                        ⟨fun p hp => svalBound_mono (Nat.le_trans hsC_T hwE.sym_le) (hwfC'.vars_bound p hp),
-                         fun p hp => ⟨(hnwE.wf.cells_bound p hp).1, svalBound_mono hnwE.sym_hi (hnwE.wf.cells_bound p hp).2⟩,
-                         sformBound_mono hnwE.sym_hi hnwE.wf.path_bound⟩,
-                        ⟨fun x sv hlu => svalLocBound_mono hnwE.loc_le (hnwC.locWf.1 x sv hlu), hnwE.locWf.2⟩,
-                        svalBound_mono hnwE.sym_hi hnwE.sv_bound, hnwE.sv_lbound,
-                        fun _ hf => hf,
-                        fun l hl => hnwE.cell_dom l (hnwC.cell_dom l hl),
-                        fun hLocEq => (hnwE.cellTys_eq (hLocEq.trans hlocC.symm)).trans (hnwC.cellTys_eq hlocC)⟩
-                    · rename_i rT; rcases rT with ⟨stT, svT⟩; rcases hvc with ⟨rfl, rfl, rfl, rfl⟩
-                      have hnwT := hwT.normal_wf stT svT hnT
-                      have hsTE : stT.nextSym ≤ resE.nextSym := Nat.le_trans hnwT.sym_hi hwE.sym_le
-                      refine ⟨hsAll, hoAll, fun stN svN h => ?_, hMissAll⟩
-                      injection h with h'; injection h' with hst hsv; subst hst; subst hsv
-                      exact ⟨hsAll, Nat.le_refl _, by rw [← hlocC]; exact hlPre ▸ hnwT.loc_le, hnwC.vars_eq,
-                        ⟨fun p hp => svalBound_mono (Nat.le_trans hsC_T hwE.sym_le) (hwfC'.vars_bound p hp),
-                         fun p hp => ⟨(hnwT.wf.cells_bound p hp).1, svalBound_mono hsTE (hnwT.wf.cells_bound p hp).2⟩,
-                         sformBound_mono hsTE hnwT.wf.path_bound⟩,
-                        ⟨fun x sv hlu => svalLocBound_mono (hlPre ▸ hnwT.loc_le) (hnwC.locWf.1 x sv hlu), hnwT.locWf.2⟩,
-                        svalBound_mono hsTE hnwT.sv_bound, hnwT.sv_lbound,
-                        fun _ hf => hf,
-                        fun l hl => hnwT.cell_dom l (by rw [hcPre]; exact hnwC.cell_dom l hl),
-                        fun hLocEq => (hnwT.cellTys_eq (hLocEq.trans (hlocC.symm.trans hlPre.symm))).trans (hctPre.trans (hnwC.cellTys_eq hlocC))⟩
-                    · rename_i rT rE; rcases rT with ⟨stT, svT⟩; rcases rE with ⟨stE, svE⟩
-                      split at hvc
-                      · cases hvc
-                      · rename_i hLocEqs
-                        simp only [Bool.or_eq_true, bne_iff_ne, not_or, Decidable.not_not] at hLocEqs
-                        rcases hLocEqs with ⟨hLocT, hLocE⟩
-                        rcases hvc with ⟨rfl, rfl, rfl, rfl⟩
-                        have hnwT := hwT.normal_wf stT svT hnT
-                        have hnwE := hwE.normal_wf stE svE hnE
-                        have hsCE : stC'.nextSym ≤ resE.nextSym := Nat.le_trans hsC_T hwE.sym_le
-                        have hsTE : stT.nextSym ≤ resE.nextSym := Nat.le_trans hnwT.sym_hi hwE.sym_le
-                        refine ⟨hsAll, hoAll, fun stN svN h => ?_, hMissAll⟩
-                        injection h with h'; injection h' with hst hsv; subst hst; subst hsv
-                        refine ⟨hsAll, Nat.le_refl _, hlocC.symm ▸ Nat.le_refl _, hnwC.vars_eq,
-                          ⟨fun p hp => svalBound_mono hsCE (hwfC'.vars_bound p hp),
-                           mergeCells_symWf (stBase := stC') hwfC' hnwT.wf hnwE.wf hsCE hsTE hnwE.sym_hi hbC',
-                           sformBound_mono hsCE hwfC'.path_bound⟩,
-                          ⟨hnwC.locWf.1, mergeCells_locWf hnwC.locWf hnwT.locWf hnwE.locWf hLocT hLocE hnwC.sv_lbound⟩,
-                          ⟨svalBound_mono hsCE hbC', svalBound_mono hsTE hnwT.sv_bound, svalBound_mono hnwE.sym_hi hnwE.sv_bound⟩,
-                          ⟨hnwC.sv_lbound, hLocT ▸ hnwT.sv_lbound, hLocE ▸ hnwE.sv_lbound⟩,
-                          fun _ hf => hf,
-                          fun l hl => locLookup_mergeCells_isSome (hnwC.cell_dom l hl),
-                          fun _ => hnwC.cellTys_eq hlocC⟩
-termination_by (sizeOf c + sizeOf t + sizeOf e + 1, 0)
-
-theorem vcgenJLoopCondHits_wf {env : VcgEnv} {base loopEntry : SymState} {lbl : Ident}
-    {ps : List Ident} {jc : JoinLoopContract} {cdPs : List Ident} {cvTm t e : Expr}
-    {curNextSym : Nat} {curObs : List SForm} {hits : List JumpExit}
-    {hitNormals : List (SymState × SVal)} {hitMisses : List JumpExit} {ns' : Nat} {obs' : List SForm}
-    (hwfBase : SymWf base) (hwfLE : SymWf loopEntry) (hlwLE : SymLocWf loopEntry)
-    (hBaseLE : base.nextSym ≤ loopEntry.nextSym) (hnsLE : loopEntry.nextSym ≤ curNextSym)
-    (hHitsWf : ∀ hit ∈ hits, VcJumpWf loopEntry curNextSym curObs hit)
-    (hvc : vcgenJLoopCondHits env base loopEntry lbl ps jc cdPs cvTm t e curNextSym curObs hits =
-      some (hitNormals, hitMisses, ns', obs')) :
-    curNextSym ≤ ns' ∧ (∀ f ∈ curObs, f ∈ obs') ∧
-    (∀ p ∈ hitNormals, VcExitWf loopEntry ns' obs' p.1 p.2) ∧
-    (∀ m ∈ hitMisses, VcJumpWf loopEntry ns' obs' m) := by
-  cases hits with
-  | nil =>
-    simp [vcgenJLoopCondHits] at hvc; rcases hvc with ⟨rfl, rfl, rfl, rfl⟩
-    exact ⟨Nat.le_refl _, fun _ h => h, (fun _ h => by cases h), (fun _ h => by cases h)⟩
-  | cons hit rest =>
-    simp only [vcgenJLoopCondHits] at hvc; split at hvc
-    · cases hvc
-    · have hjw := hHitsWf hit (List.mem_cons_self ..)
-      let stHit : SymState :=
-        { hit.st with vars := cdPs.zip hit.args ++ loopEntry.vars, nextSym := curNextSym, obs := curObs }
-      have hwfHit : SymWf stHit := by
-        refine ⟨fun p hp => ?_,
-          fun p hp => ⟨(hjw.wf.cells_bound p hp).1, svalBound_mono hjw.sym_hi (hjw.wf.cells_bound p hp).2⟩,
-          sformBound_mono hjw.sym_hi hjw.wf.path_bound⟩
-        rcases List.mem_append.mp hp with hp1 | hp2
-        · exact svalBound_mono hjw.sym_hi (hjw.args_bound p.2 (List.of_mem_zip hp1).2)
-        · exact svalBound_mono hnsLE (hwfLE.vars_bound p hp2)
-      have hlwHit : SymLocWf stHit := by
-        refine ⟨fun x sv hlu => ?_, hjw.locWf.2⟩
-        have hAux : ∀ (bs : List (Ident × SVal)),
-            (∀ p ∈ bs, svalLocBound hit.st.nextLoc p.2) →
-            assocLookup (bs ++ loopEntry.vars) x = some sv →
-            svalLocBound hit.st.nextLoc sv := by
-          intro bs hbs hlu'
-          induction bs with
-          | nil => exact svalLocBound_mono hjw.loc_le (hlwLE.1 x sv hlu')
-          | cons b bs' ihb =>
-            simp only [List.cons_append, assocLookup] at hlu'
-            cases hEq : (b.1 == x)
-            · simp [hEq] at hlu'; exact ihb (fun q hq => hbs q (List.mem_cons_of_mem _ hq)) hlu'
-            · simp [hEq] at hlu'; subst hlu'; exact hbs b (List.mem_cons_self ..)
-        exact hAux (cdPs.zip hit.args) (fun q hq => hjw.args_lbound q.2 (List.of_mem_zip hq).2) hlu
-      cases h1 : vcgenJLoopIf env base stHit lbl ps jc cvTm t e with
-      | none => simp [stHit, h1] at hvc
-      | some r1 =>
-        rcases r1 with ⟨n1, m1, ns1, obs1⟩; simp only [stHit, h1] at hvc
-        rcases vcgenJLoopIf_wf hwfBase hwfHit hlwHit (Nat.le_trans hBaseLE hnsLE) h1 with
-          ⟨hns1, hobs1, hNorm1, hMiss1⟩
-        have hRestWf : ∀ h' ∈ rest, VcJumpWf loopEntry ns1 obs1 h' :=
-          fun h' hh' => (hHitsWf h' (List.mem_cons_of_mem _ hh')).weaken hns1 hobs1
-        cases hRest : vcgenJLoopCondHits env base loopEntry lbl ps jc cdPs cvTm t e ns1 obs1 rest with
-        | none => simp [hRest] at hvc
-        | some rR =>
-          rcases rR with ⟨nRest, mRest, ns2, obs2⟩; simp [hRest] at hvc
-          rcases hvc with ⟨rfl, rfl, rfl, rfl⟩
-          rcases vcgenJLoopCondHits_wf hwfBase hwfLE hlwLE hBaseLE (Nat.le_trans hnsLE hns1) hRestWf hRest with
-            ⟨hns2, hobs2, hNormR, hMissR⟩
-          refine ⟨Nat.le_trans hns1 hns2, fun f hf => hobs2 f (hobs1 f hf), ?_, ?_⟩
-          · intro p hp
-            rcases List.mem_append.mp hp with hp1 | hp2
-            · cases hn1 : n1 with
-              | none => simp [hn1] at hp1
-              | some rN =>
-                simp [hn1] at hp1; subst hp1
-                have hnw := hNorm1 p.1 p.2 hn1
-                exact ⟨Nat.le_trans hnsLE hnw.sym_le, Nat.le_trans hnw.sym_hi hns2,
-                  Nat.le_trans hjw.loc_le hnw.loc_le, hnw.wf, hnw.locWf,
-                  hnw.sv_bound, hnw.sv_lbound, fun f hf => hobs2 f (hnw.obs_sub f hf),
-                  fun l hl => hnw.cell_dom l (hjw.cell_dom l hl),
-                  fun hLocEq => by
-                    have hL1 : hit.st.nextLoc = loopEntry.nextLoc := Nat.le_antisymm (hLocEq ▸ hnw.loc_le) hjw.loc_le
-                    exact (hnw.cellTys_eq (hLocEq.trans hL1.symm)).trans (hjw.cellTys_eq hL1)⟩
-            · exact hNormR p hp2
-          · intro m hm
-            rcases List.mem_append.mp hm with hm1 | hm2
-            · have hjw1 := hMiss1 m hm1
-              exact ⟨Nat.le_trans hnsLE hjw1.sym_le, Nat.le_trans hjw1.sym_hi hns2,
-                Nat.le_trans hjw.loc_le hjw1.loc_le, hjw1.wf, hjw1.locWf,
-                hjw1.args_bound, hjw1.args_lbound, fun f hf => hobs2 f (hjw1.obs_sub f hf),
-                fun l hl => hjw1.cell_dom l (hjw.cell_dom l hl),
-                fun hLocEq => by
-                  have hL1 : hit.st.nextLoc = loopEntry.nextLoc := Nat.le_antisymm (hLocEq ▸ hjw1.loc_le) hjw.loc_le
-                  exact (hjw1.cellTys_eq (hLocEq.trans hL1.symm)).trans (hjw.cellTys_eq hL1)⟩
-            · exact hMissR m hm2
-termination_by (sizeOf cvTm + sizeOf t + sizeOf e + 1, hits.length + 1)
 end
 
 /-! ### Stage 3 Soundness Helpers for Join Points & SSA Phi-Node Merging -/
@@ -7633,10 +7277,10 @@ theorem mergeExits_sound {M : Model} {L : Loc → Loc} {base : SymState}
             exact ⟨vx, hρx, (evalSVal_loc_agree_lt hlbx hagL).trans
               ((evalSVal_agree_lt (hMatchBase.wf.vars_bound _ (assocLookup_mem hlu)) hagBase).trans hevx), hlbx⟩
 
-theorem checkExitArgTys_sound {M : Model} {L : Loc → Loc} {stPath : SForm}
+theorem checkExitArgTys_sound {M : Model} {L : Loc → Loc} {st : SymState}
     {svs : List SVal} {tys : List Ty} {vs : List Expr} {obs0 obs1 : List SForm}
-    (hM : ValidModel M) (hPath : evalSForm M stPath)
-    (hChk : checkExitArgTys stPath svs tys obs0 = some obs1) (hObs : ValidObs obs1)
+    (hM : ValidModel M) (hPath : evalSForm M st.path)
+    (hChk : checkExitArgTys st svs tys obs0 = some obs1) (hObs : ValidObs obs1)
     (hEv : PairwiseRel (fun sv v => evalSVal M L sv = some v) svs vs) :
     PairwiseRel valHasTy vs tys := by
   induction svs generalizing tys vs obs0 with
@@ -7652,13 +7296,19 @@ theorem checkExitArgTys_sound {M : Model} {L : Loc → Loc} {stPath : SForm}
       | cons h1 hrest =>
         simp only [checkExitArgTys] at hChk
         split at hChk
-        · have hSub := checkExitArgTys_obs hChk
-          have hMem : SForm.imp stPath (.hasTy sv ty) ∈ obs1 := hSub _ (List.mem_cons_self ..)
-          rcases hObs _ hMem M hM hPath with ⟨w, hwId, hwTy⟩
-          rcases valHasTy_eq_lit hwTy with ⟨c, rfl⟩
-          have hwL : evalSVal M L sv = some (.lit c) := evalSVal_lit_iff_id.mpr hwId
-          rw [h1] at hwL; cases hwL
-          exact .cons hwTy (ih hChk hrest)
+        · cases hInf : inferSValTy st sv with
+          | none => simp [hInf] at hChk
+          | some argTy =>
+            simp only [hInf] at hChk
+            split at hChk
+            · have hSub := checkExitArgTys_obs hChk
+              have hMem : SForm.imp st.path (.hasTy sv ty) ∈ obs1 := hSub _ (List.mem_cons_self ..)
+              rcases hObs _ hMem M hM hPath with ⟨w, hwId, hwTy⟩
+              rcases valHasTy_eq_lit hwTy with ⟨c, rfl⟩
+              have hwL : evalSVal M L sv = some (.lit c) := evalSVal_lit_iff_id.mpr hwId
+              rw [h1] at hwL; cases hwL
+              exact .cons hwTy (ih hChk hrest)
+            · cases hChk
         · cases hChk
 
 theorem allocFreshJoinParams_extend_model {M : Model} {L : Loc → Loc} {st st' : SymState}
@@ -7752,7 +7402,7 @@ theorem checkJoinLoopEntryHits_sound {M : Model} {L : Loc → Loc} {base : SymSt
     · cases hChk
     · rename_i hLenLoc
       simp only [Bool.or_eq_true, bne_iff_ne, not_or, Decidable.not_not] at hLenLoc
-      cases hAT : checkExitArgTys h.st.path h.args jc.paramTys obs0 with
+      cases hAT : checkExitArgTys h.st h.args jc.paramTys obs0 with
       | none => simp [hAT] at hChk
       | some obsAT =>
         simp only [hAT] at hChk
@@ -7815,7 +7465,7 @@ theorem checkJoinLoopBackHits_sound {M : Model} {L : Loc → Loc} {base : SymSta
     · cases hChk
     · rename_i hLenLoc
       simp only [Bool.or_eq_true, bne_iff_ne, not_or, Decidable.not_not] at hLenLoc
-      cases hAT : checkExitArgTys h.st.path h.args jc.paramTys obs0 with
+      cases hAT : checkExitArgTys h.st h.args jc.paramTys obs0 with
       | none => simp [hAT] at hChk
       | some obsAT =>
         simp only [hAT] at hChk
@@ -7827,11 +7477,11 @@ theorem checkJoinLoopBackHits_sound {M : Model} {L : Loc → Loc} {base : SymSta
             · exact svalBound_mono hSym (hMatchBase.wf.vars_bound p hp2),
            fun p hp => ⟨(hwfH.cells_bound p hp).1, svalBound_mono hSymH (hwfH.cells_bound p hp).2⟩,
            sformBound_mono hSymH hwfH.path_bound⟩
-        cases hDec : checkLoopPostDec { h.st with vars := ps.zip h.args ++ base.vars, nextSym := curNextSym, obs := obsAT } jc.dec svD0Opt with
+        cases hDec : checkJoinLoopPostDec { h.st with vars := ps.zip h.args ++ base.vars, nextSym := curNextSym, obs := obsAT } jc.dec svD0Opt with
         | none => simp [hDec] at hChk
         | some stDec =>
           simp only [hDec] at hChk
-          rcases checkLoopPostDec_props hwfIn hDec with ⟨hsD, hlD, hvD, hcD, hctD, hpD, hoD, hwfD⟩
+          rcases checkJoinLoopPostDec_props hwfIn hDec with ⟨hsD, hlD, hvD, hcD, hctD, hpD, hoD, hwfD⟩
           cases hInv : vcgenPure stDec jc.inv with
           | none => simp [hInv] at hChk
           | some rInv =>
@@ -8556,537 +8206,6 @@ private theorem vcgenJHits_sound_aux {Δ : AdtEnv} {Φ : FunEnv} {env : VcgEnv}
             · intro k hk jLbl jVs σ' hjVs hs
               rcases ihR.2.2 k hk jLbl jVs σ' hjVs hs with ⟨hσ', j, hjMem, hjLbl, M2, L2, ρJ, hM2, hag2, hagL2, hMatchJ, hEvJ⟩
               exact ⟨hσ', j, List.mem_append_right _ hjMem, hjLbl, M2, L2, ρJ, hM2, hag2, hagL2, hMatchJ, hEvJ⟩
-termination_by hits.length
-
-set_option maxHeartbeats 600000 in
-private theorem vcgenJLoopIf_sound_aux {Δ : AdtEnv} {Φ : FunEnv} {env : VcgEnv}
-    {bound sz : Nat} (ihGo : VcgJIH Δ Φ env bound sz)
-    {MBase : Model} {LBase : Loc → Loc} {base st : SymState} {lbl : Ident}
-    {ps : List Ident} {jc : JoinLoopContract} {c t e : Expr}
-    {bodyNormalOpt : Option (SymState × SVal)} {bodyMisses : List JumpExit}
-    {nsB : Nat} {obsB : List SForm}
-    {ρBase ρL : List (Ident × Expr)} {σBase σL : Store} {M_i : Model} {L_i : Loc → Loc}
-    (hSzC : sizeOf c < sz) (hSzT : sizeOf t < sz) (hSzE : sizeOf e < sz)
-    (_hMBase : ValidModel MBase) (hMatchBase : StateMatches MBase LBase base ρBase σBase)
-    (hSymLE : base.nextSym ≤ st.nextSym) (hLocLe : base.nextLoc ≤ st.nextLoc)
-    (hTysEq : st.nextLoc = base.nextLoc → st.cellTys = base.cellTys)
-    (hMi : ValidModel M_i) (hσL : StoreClosed σL)
-    (hagMi : ∀ id < base.nextSym, M_i id = MBase id) (hagLi : ∀ k < base.nextLoc, L_i k = LBase k)
-    (hMatchL : StateMatches M_i L_i st ρL σL)
-    (hvc : vcgenJLoopIf env base st lbl ps jc c t e = some (bodyNormalOpt, bodyMisses, nsB, obsB))
-    (hObs : ValidObs obsB) :
-    SafeExecJN Δ Φ bound (substMany ρL (.if_ c t e)) σL
-      (fun v σ' => StoreClosed σ' ∧
-        ∃ stN svN, bodyNormalOpt = some (stN, svN) ∧
-          ∃ M2 L2, ValidModel M2 ∧
-            (∀ id < st.nextSym, M2 id = M_i id) ∧
-            (∀ k < st.nextLoc, L2 k = L_i k) ∧
-            StateMatches M2 L2 stN ρL σ' ∧
-            evalSVal M2 L2 svN = some v)
-      (fun jLbl jVs σ' =>
-        (jLbl = lbl ∧ StoreClosed σ' ∧ jVs.length = ps.length ∧
-          (∀ v ∈ jVs, IsValue v ∧ freeVars v = []) ∧ PairwiseRel valHasTy jVs jc.paramTys ∧
-          ∃ M2 L2 stDec stI svI, ValidModel M2 ∧
-            (∀ id < base.nextSym, M2 id = MBase id) ∧
-            (∀ k < base.nextLoc, L2 k = LBase k) ∧
-            stDec.nextLoc = base.nextLoc ∧ stDec.cellTys = base.cellTys ∧
-            StateMatches M2 L2 stDec (ps.zip jVs ++ ρBase) σ' ∧
-            vcgenPure stDec jc.inv = some (stI, svI) ∧
-            evalSVal M2 L2 svI = some (.lit (.bool true))) ∨
-        (jLbl ≠ lbl ∧ StoreClosed σ' ∧
-          ∃ m ∈ bodyMisses, m.lbl = jLbl ∧
-            ∃ M2 L2 ρJ, ValidModel M2 ∧
-              (∀ id < base.nextSym, M2 id = MBase id) ∧
-              (∀ k < base.nextLoc, L2 k = LBase k) ∧
-              StateMatches M2 L2 m.st ρJ σ' ∧
-              PairwiseRel (fun sv v => evalSVal M2 L2 sv = some v) m.args jVs)) := by
-  simp only [vcgenJLoopIf] at hvc
-  cases hC : vcgenJ env st c with
-  | none => simp [hC] at hvc
-  | some resC =>
-    simp only [hC] at hvc; split at hvc
-    · cases hvc
-    · have hwC := vcgenJ_wf hMatchL.wf hMatchL.locWf hC
-      cases hnC : resC.normal with
-      | none =>
-        simp only [hnC, Option.some.injEq, Prod.mk.injEq] at hvc
-        rcases hvc with ⟨rfl, rfl, rfl, rfl⟩
-        have ihC := ihGo hSzC hMi hσL hMatchL hC hObs
-        rw [substMany_if]
-        refine ⟨?_, ?_, ?_⟩
-        · intro k hk σ' hs
-          rcases stepsN_if_joinTerminal (Or.inr (Or.inl ⟨_, rfl⟩)) hs with
-            ⟨k1, hk1, tr, hst1, hEq⟩ | ⟨k1, _, _, σ1, hst1, _⟩ | ⟨k1, _, _, σ1, hst1, _⟩
-          · cases hEq; exact ihC.1 k1 (by omega) σ' hst1
-          · rcases ihC.2.1 k1 (by omega) (.lit (.bool true)) σ1 (.lit _) hst1 with ⟨_, _, _, hN, _⟩; rw [hnC] at hN; cases hN
-          · rcases ihC.2.1 k1 (by omega) (.lit (.bool false)) σ1 (.lit _) hst1 with ⟨_, _, _, hN, _⟩; rw [hnC] at hN; cases hN
-        · intro k hk v σ' hv hs
-          rcases stepsN_if_joinTerminal (Or.inl hv) hs with
-            ⟨_, _, _, _, hEq⟩ | ⟨k1, _, _, σ1, hst1, _⟩ | ⟨k1, _, _, σ1, hst1, _⟩
-          · subst hEq; cases hv
-          · rcases ihC.2.1 k1 (by omega) (.lit (.bool true)) σ1 (.lit _) hst1 with ⟨_, _, _, hN, _⟩; rw [hnC] at hN; cases hN
-          · rcases ihC.2.1 k1 (by omega) (.lit (.bool false)) σ1 (.lit _) hst1 with ⟨_, _, _, hN, _⟩; rw [hnC] at hN; cases hN
-        · intro k hk lbl' vs' σ' hvs' hs
-          rcases stepsN_if_joinTerminal (Or.inr (Or.inr ⟨lbl', vs', rfl, hvs'⟩)) hs with
-            ⟨_, _, _, _, hEq⟩ | ⟨k1, _, _, σ1, hst1, _⟩ | ⟨k1, _, _, σ1, hst1, _⟩
-          · cases hEq
-          · rcases ihC.2.1 k1 (by omega) (.lit (.bool true)) σ1 (.lit _) hst1 with ⟨_, _, _, hN, _⟩; rw [hnC] at hN; cases hN
-          · rcases ihC.2.1 k1 (by omega) (.lit (.bool false)) σ1 (.lit _) hst1 with ⟨_, _, _, hN, _⟩; rw [hnC] at hN; cases hN
-      | some rC =>
-        rcases rC with ⟨stC, svC⟩; simp only [hnC] at hvc
-        split at hvc
-        · cases hvc
-        · rename_i hLocC
-          simp only [bne_iff_ne, Decidable.not_not] at hLocC
-          have hnwC := hwC.normal_wf stC svC hnC
-          have hctC : stC.cellTys = st.cellTys := hnwC.cellTys_eq hLocC
-          let stC' : SymState := { stC with nextSym := resC.nextSym, obs := resC.obs }
-          have hwfC' : SymWf stC' := hnwC.wf.withMeta hnwC.sym_hi
-          have hlwC' : SymLocWf stC' := hnwC.locWf
-          have hbC' : svalBound stC'.nextSym svC := svalBound_mono hnwC.sym_hi hnwC.sv_bound
-          have hwfT0 : SymWf (withPath stC' (.isTrue svC)) := symWf_withPath hwfC' (c := .isTrue svC) hbC'
-          cases hPre : checkLoopPreDec (withPath stC' (.isTrue svC)) jc.dec with
-          | none => simp [stC', hPre] at hvc
-          | some rPre =>
-            rcases rPre with ⟨stTIn, svD0Opt⟩; simp only [stC', hPre] at hvc
-            rcases checkLoopPreDec_props hwfT0 hPre with ⟨hsPre, hlPre, hvPre, hcPre, hctPre, hpPre, hoPre, hwfTIn⟩
-            simp only [withPath_nextSym, withPath_nextLoc, withPath_vars, withPath_cells, withPath_cellTys, withPath_path, withPath_obs] at hsPre hlPre hvPre hcPre hctPre hpPre hoPre
-            have hlwTIn : SymLocWf stTIn := ⟨by rw [hlPre, hvPre]; exact hlwC'.1, by rw [hlPre, hcPre]; exact hlwC'.2⟩
-            cases hT : vcgenJ env stTIn t with
-            | none => simp [hT] at hvc
-            | some resT =>
-              simp only [hT] at hvc
-              have hwT := vcgenJ_wf hwfTIn hlwTIn hT
-              have hsCT : stC'.nextSym ≤ resT.nextSym := by rw [← hsPre]; exact hwT.sym_le
-              have hTBackWf : ∀ hit ∈ resT.jumps.filter (fun (j : JumpExit) => j.lbl == lbl),
-                  SymWf hit.st ∧ hit.st.nextSym ≤ resT.nextSym ∧ ∀ sv ∈ hit.args, svalBound hit.st.nextSym sv := by
-                intro hit hhit; have hjw := hwT.jumps_wf hit (List.mem_filter.mp hhit).1
-                exact ⟨hjw.wf, hjw.sym_hi, hjw.args_bound⟩
-              cases hChkT : checkJoinLoopBackHits base ps jc svD0Opt resT.nextSym resT.obs (resT.jumps.filter (fun (j : JumpExit) => j.lbl == lbl)) with
-              | none => simp [hChkT] at hvc
-              | some obsAfterT =>
-                simp only [hChkT] at hvc
-                have hoT := checkJoinLoopBackHits_obs hMatchBase.wf (Nat.le_trans hSymLE (Nat.le_trans hwC.sym_le hsCT)) hTBackWf hChkT
-                let stEIn : SymState :=
-                  { nextSym := resT.nextSym, nextLoc := stC'.nextLoc,
-                    vars := stC'.vars, cells := stC'.cells, cellTys := stC'.cellTys,
-                    path := .and stC'.path (.isFalse svC), obs := obsAfterT }
-                have hwfEIn : SymWf stEIn :=
-                  ⟨fun p hp => svalBound_mono hsCT (hwfC'.vars_bound p hp),
-                   fun p hp => ⟨(hwfC'.cells_bound p hp).1, svalBound_mono hsCT (hwfC'.cells_bound p hp).2⟩,
-                   ⟨sformBound_mono hsCT hwfC'.path_bound, svalBound_mono hsCT hbC'⟩⟩
-                cases hE : vcgenJ env stEIn e with
-                | none => simp [stEIn, stC', hE] at hvc
-                | some resE =>
-                  simp only [stEIn, stC', hE] at hvc
-                  have hwE := vcgenJ_wf hwfEIn hlwC' hE
-                  have hEBackWf : ∀ hit ∈ resE.jumps.filter (fun (j : JumpExit) => j.lbl == lbl),
-                      SymWf hit.st ∧ hit.st.nextSym ≤ resE.nextSym ∧ ∀ sv ∈ hit.args, svalBound hit.st.nextSym sv := by
-                    intro hit hhit; have hjw := hwE.jumps_wf hit (List.mem_filter.mp hhit).1
-                    exact ⟨hjw.wf, hjw.sym_hi, hjw.args_bound⟩
-                  cases hChkE : checkJoinLoopBackHits base ps jc none resE.nextSym resE.obs (resE.jumps.filter (fun (j : JumpExit) => j.lbl == lbl)) with
-                  | none => simp [hChkE] at hvc
-                  | some obsAfterE =>
-                    simp only [hChkE] at hvc
-                    have hoE := checkJoinLoopBackHits_obs hMatchBase.wf
-                      (Nat.le_trans hSymLE (Nat.le_trans hwC.sym_le (Nat.le_trans hsCT hwE.sym_le))) hEBackWf hChkE
-                    have hMetaEq : obsB = obsAfterE ∧ bodyMisses = resT.jumps.filter (fun (j : JumpExit) => j.lbl != lbl) ++ resE.jumps.filter (fun (j : JumpExit) => j.lbl != lbl) := by
-                      cases hnT : resT.normal <;> cases hnE : resE.normal <;> simp only [hnT, hnE] at hvc
-                      · rcases hvc with ⟨_, rfl, _, rfl⟩; exact ⟨rfl, rfl⟩
-                      · rcases hvc with ⟨_, rfl, _, rfl⟩; exact ⟨rfl, rfl⟩
-                      · rcases hvc with ⟨_, rfl, _, rfl⟩; exact ⟨rfl, rfl⟩
-                      · split at hvc
-                        · cases hvc
-                        · rcases hvc with ⟨_, rfl, _, rfl⟩; exact ⟨rfl, rfl⟩
-                    have hObsAfterE : ValidObs obsAfterE := hMetaEq.1 ▸ hObs
-                    have hObsResE : ValidObs resE.obs := validObs_mono hoE hObsAfterE
-                    have hObsAfterT : ValidObs obsAfterT := validObs_mono hwE.obs_sub hObsResE
-                    have hObsResT : ValidObs resT.obs := validObs_mono hoT hObsAfterT
-                    have hObsResC : ValidObs resC.obs := validObs_mono (fun f hf => hwT.obs_sub f (hoPre f hf)) hObsResT
-                    have ihC := ihGo hSzC hMi hσL hMatchL hC hObsResC
-                    rw [substMany_if]
-                    refine ⟨?_, ?_, ?_⟩
-                    · intro k hk σ' hs
-                      rcases stepsN_if_joinTerminal (Or.inr (Or.inl ⟨_, rfl⟩)) hs with
-                        ⟨k1, hk1, tr, hst1, hEq⟩ | ⟨k1, k2, hlt, σ1, hst1, hst2⟩ | ⟨k1, k2, hlt, σ1, hst1, hst2⟩
-                      · cases hEq; exact ihC.1 k1 (by omega) σ' hst1
-                      · rcases ihC.2.1 k1 (by omega) (.lit (.bool true)) σ1 (.lit _) hst1 with
-                          ⟨hσ1, _, _, hEqC, M1, L1, hM1, _, _, hMatch1, hevC⟩
-                        rw [hnC] at hEqC; rcases Option.some.injEq _ _ |>.mp hEqC with hPC; cases hPC
-                        have hMT : StateMatches M1 L1 stTIn ρL σ1 :=
-                          hMatch1.of_eq hwfTIn hlPre hvPre hcPre hctPre (by rw [hpPre]; exact ⟨hMatch1.path_holds, evalSVal_lit_iff_id.mp hevC⟩)
-                        exact (ihGo hSzT hM1 hσ1 hMT hT hObsResT).1 k2 (by omega) σ' hst2
-                      · rcases ihC.2.1 k1 (by omega) (.lit (.bool false)) σ1 (.lit _) hst1 with
-                          ⟨hσ1, _, _, hEqC, M1, L1, hM1, _, _, hMatch1, hevC⟩
-                        rw [hnC] at hEqC; rcases Option.some.injEq _ _ |>.mp hEqC with hPC; cases hPC
-                        have hME : StateMatches M1 L1 stEIn ρL σ1 :=
-                          hMatch1.of_eq hwfEIn rfl rfl rfl rfl ⟨hMatch1.path_holds, evalSVal_lit_iff_id.mp hevC⟩
-                        exact (ihGo hSzE hM1 hσ1 hME hE hObsResE).1 k2 (by omega) σ' hst2
-                    · intro k hk v σ' hv hs
-                      rcases stepsN_if_joinTerminal (Or.inl hv) hs with
-                        ⟨_, _, _, _, hEq⟩ | ⟨k1, k2, hlt, σ1, hst1, hst2⟩ | ⟨k1, k2, hlt, σ1, hst1, hst2⟩
-                      · subst hEq; cases hv
-                      · rcases ihC.2.1 k1 (by omega) (.lit (.bool true)) σ1 (.lit _) hst1 with
-                          ⟨hσ1, _, _, hEqC, M1, L1, hM1, hag1, hagL1, hMatch1, hevC⟩
-                        rw [hnC] at hEqC; rcases Option.some.injEq _ _ |>.mp hEqC with hPC; cases hPC
-                        have hMT : StateMatches M1 L1 stTIn ρL σ1 :=
-                          hMatch1.of_eq hwfTIn hlPre hvPre hcPre hctPre (by rw [hpPre]; exact ⟨hMatch1.path_holds, evalSVal_lit_iff_id.mp hevC⟩)
-                        rcases (ihGo hSzT hM1 hσ1 hMT hT hObsResT).2.1 k2 (by omega) v σ' hv hst2 with
-                          ⟨hσ', stT, svT, hnT, M2, L2, hM2, hag2, hagL2, hMatch2, hevT⟩
-                        have hnwT := hwT.normal_wf stT svT hnT
-                        have hag2St : ∀ id < st.nextSym, M2 id = M_i id :=
-                          fun id hid => (hag2 id (hsPre ▸ Nat.lt_of_lt_of_le hid hwC.sym_le)).trans (hag1 id hid)
-                        have hagL2St : ∀ k' < st.nextLoc, L2 k' = L_i k' :=
-                          fun k' hk' => (hagL2 k' (hlPre ▸ hLocC ▸ hk')).trans (hagL1 k' hk')
-                        cases hnE : resE.normal with
-                        | none =>
-                          simp only [hnT, hnE, Option.some.injEq, Prod.mk.injEq] at hvc
-                          rcases hvc with ⟨rfl, _, _, _⟩
-                          have hwfOut : SymWf { stT with nextSym := resE.nextSym, vars := stC'.vars, obs := obsAfterE } :=
-                            ⟨fun p hp => svalBound_mono (Nat.le_trans hsCT hwE.sym_le) (hwfC'.vars_bound p hp),
-                             fun p hp => ⟨(hnwT.wf.cells_bound p hp).1, svalBound_mono (Nat.le_trans hnwT.sym_hi hwE.sym_le) (hnwT.wf.cells_bound p hp).2⟩,
-                             sformBound_mono (Nat.le_trans hnwT.sym_hi hwE.sym_le) hnwT.wf.path_bound⟩
-                          refine ⟨hσ', _, svT, rfl, M2, L2, hM2, hag2St, hagL2St, ?_, hevT⟩
-                          exact ⟨hMatch2.closed_env, hwfOut, hMatch2.loc_bound, hMatch2.loc_inj, hMatch2.path_holds,
-                            by rw [← hvPre, ← hnwT.vars_eq]; exact hMatch2.vars_match, hMatch2.cells_match, hMatch2.cells_ty⟩
-                        | some rE =>
-                          rcases rE with ⟨stE, svE⟩
-                          simp only [hnT, hnE] at hvc; split at hvc
-                          · cases hvc
-                          · rename_i hLocEqs
-                            simp only [Bool.or_eq_true, bne_iff_ne, not_or, Decidable.not_not] at hLocEqs
-                            rcases hLocEqs with ⟨hLocT, hLocE⟩
-                            simp only [Option.some.injEq, Prod.mk.injEq] at hvc
-                            rcases hvc with ⟨rfl, _, _, _⟩
-                            have hnwE := hwE.normal_wf stE svE hnE
-                            have hwfOut : SymWf ({ nextSym := resE.nextSym, nextLoc := stC'.nextLoc, vars := stC'.vars, cells := mergeCells svC stC'.cells stT.cells stE.cells, cellTys := stC'.cellTys, path := stC'.path, obs := obsAfterE } : SymState) :=
-                              ⟨fun p hp => svalBound_mono (Nat.le_trans hsCT hwE.sym_le) (hwfC'.vars_bound p hp),
-                               mergeCells_symWf hwfC' hnwT.wf hnwE.wf (Nat.le_trans hsCT hwE.sym_le) (Nat.le_trans hnwT.sym_hi hwE.sym_le) hnwE.sym_hi hbC',
-                               sformBound_mono (Nat.le_trans hsCT hwE.sym_le) hwfC'.path_bound⟩
-                            have hevC' : evalSVal M2 L2 svC = some (.lit (.bool true)) :=
-                              evalSVal_lit_iff_id.mpr ((evalSVal_agree_lt hbC' (fun id hid => hag2 id (hsPre ▸ hid))).trans (evalSVal_lit_iff_id.mp hevC))
-                            have hctT : stT.cellTys = stC'.cellTys := (hnwT.cellTys_eq (hLocT.trans hlPre.symm)).trans hctPre
-                            refine ⟨hσ', _, _, rfl, M2, L2, hM2, hag2St, hagL2St, ?_, by simp [evalSVal, hevC', hevT]⟩
-                            refine ⟨hMatch2.closed_env, hwfOut, hLocT ▸ hMatch2.loc_bound, hLocT ▸ hMatch2.loc_inj,
-                              (evalSForm_agree_lt hwfC'.path_bound (fun id hid => hag2 id (hsPre ▸ hid))).mpr hMatch1.path_holds,
-                              fun x svx hlu => by
-                                rcases hMatch1.vars_match x svx hlu with ⟨vx, hρx, hevx, hlbx⟩
-                                exact ⟨vx, hρx, (evalSVal_loc_agree_lt hlbx (fun k' hk' => hagL2 k' (hlPre ▸ hk'))).trans ((evalSVal_agree_lt (hwfC'.vars_bound _ (assocLookup_mem hlu)) (fun id hid => hag2 id (hsPre ▸ hid))).trans hevx), hlbx⟩,
-                              ?_, by rw [← hctT, ← hLocT]; exact hMatch2.cells_ty⟩
-                            intro l sv hlu
-                            rcases locLookup_mergeCells hlu with ⟨svB, hluB, rfl⟩
-                            cases hluT : locLookup stT.cells l with
-                            | some svTl =>
-                              rcases hMatch2.cells_match l svTl hluT with ⟨v0, hget, hev0, hlb0⟩
-                              refine ⟨v0, hget, by simp [evalSVal, hevC', hev0], ⟨hnwC.sv_lbound, hLocT ▸ hlb0, ?_⟩⟩
-                              cases hluE : locLookup stE.cells l with
-                              | none => exact hlwC'.2 l svB hluB
-                              | some svEl => exact hLocE ▸ hnwE.locWf.2 l svEl hluE
-                            | none =>
-                              have hSome := hnwT.cell_dom l (by rw [hcPre]; exact by simp [stC', hluB])
-                              rw [hluT] at hSome; cases hSome
-                      · rcases ihC.2.1 k1 (by omega) (.lit (.bool false)) σ1 (.lit _) hst1 with
-                          ⟨hσ1, _, _, hEqC, M1, L1, hM1, hag1, hagL1, hMatch1, hevC⟩
-                        rw [hnC] at hEqC; rcases Option.some.injEq _ _ |>.mp hEqC with hPC; cases hPC
-                        have hME : StateMatches M1 L1 stEIn ρL σ1 :=
-                          hMatch1.of_eq hwfEIn rfl rfl rfl rfl ⟨hMatch1.path_holds, evalSVal_lit_iff_id.mp hevC⟩
-                        rcases (ihGo hSzE hM1 hσ1 hME hE hObsResE).2.1 k2 (by omega) v σ' hv hst2 with
-                          ⟨hσ', stE, svE, hnE, M2, L2, hM2, hag2, hagL2, hMatch2, hevE⟩
-                        have hnwE := hwE.normal_wf stE svE hnE
-                        have hag1_M2 : ∀ id < stC'.nextSym, M2 id = M1 id :=
-                          fun id hid => hag2 id (Nat.lt_of_lt_of_le hid hsCT)
-                        have hag2St : ∀ id < st.nextSym, M2 id = M_i id :=
-                          fun id hid => (hag1_M2 id (Nat.lt_of_lt_of_le hid hwC.sym_le)).trans (hag1 id hid)
-                        have hagL2St : ∀ k' < st.nextLoc, L2 k' = L_i k' :=
-                          fun k' hk' => (hagL2 k' (hLocC ▸ hk')).trans (hagL1 k' hk')
-                        cases hnT : resT.normal with
-                        | none =>
-                          simp only [hnT, hnE, Option.some.injEq, Prod.mk.injEq] at hvc
-                          rcases hvc with ⟨rfl, _, _, _⟩
-                          have hwfOut : SymWf { stE with nextSym := resE.nextSym, vars := stC'.vars, obs := obsAfterE } :=
-                            ⟨fun p hp => svalBound_mono (Nat.le_trans hsCT hwE.sym_le) (hwfC'.vars_bound p hp),
-                             fun p hp => ⟨(hnwE.wf.cells_bound p hp).1, svalBound_mono hnwE.sym_hi (hnwE.wf.cells_bound p hp).2⟩,
-                             sformBound_mono hnwE.sym_hi hnwE.wf.path_bound⟩
-                          refine ⟨hσ', _, svE, rfl, M2, L2, hM2, hag2St, hagL2St, ?_, hevE⟩
-                          exact ⟨hMatch2.closed_env, hwfOut, hMatch2.loc_bound, hMatch2.loc_inj, hMatch2.path_holds,
-                            by rw [← hnwE.vars_eq]; exact hMatch2.vars_match, hMatch2.cells_match, hMatch2.cells_ty⟩
-                        | some rT =>
-                          rcases rT with ⟨stT, svT⟩
-                          simp only [hnT, hnE] at hvc; split at hvc
-                          · cases hvc
-                          · rename_i hLocEqs
-                            simp only [Bool.or_eq_true, bne_iff_ne, not_or, Decidable.not_not] at hLocEqs
-                            rcases hLocEqs with ⟨hLocT, hLocE⟩
-                            simp only [Option.some.injEq, Prod.mk.injEq] at hvc
-                            rcases hvc with ⟨rfl, _, _, _⟩
-                            have hnwT := hwT.normal_wf stT svT hnT
-                            have hwfOut : SymWf ({ nextSym := resE.nextSym, nextLoc := stC'.nextLoc, vars := stC'.vars, cells := mergeCells svC stC'.cells stT.cells stE.cells, cellTys := stC'.cellTys, path := stC'.path, obs := obsAfterE } : SymState) :=
-                              ⟨fun p hp => svalBound_mono (Nat.le_trans hsCT hwE.sym_le) (hwfC'.vars_bound p hp),
-                               mergeCells_symWf hwfC' hnwT.wf hnwE.wf (Nat.le_trans hsCT hwE.sym_le) (Nat.le_trans hnwT.sym_hi hwE.sym_le) hnwE.sym_hi hbC',
-                               sformBound_mono (Nat.le_trans hsCT hwE.sym_le) hwfC'.path_bound⟩
-                            have hevC' : evalSVal M2 L2 svC = some (.lit (.bool false)) :=
-                              evalSVal_lit_iff_id.mpr ((evalSVal_agree_lt hbC' hag1_M2).trans (evalSVal_lit_iff_id.mp hevC))
-                            have hctE : stE.cellTys = stC'.cellTys := hnwE.cellTys_eq hLocE
-                            refine ⟨hσ', _, _, rfl, M2, L2, hM2, hag2St, hagL2St, ?_, by simp [evalSVal, hevC', hevE]⟩
-                            refine ⟨hMatch2.closed_env, hwfOut, hLocE ▸ hMatch2.loc_bound, hLocE ▸ hMatch2.loc_inj,
-                              (evalSForm_agree_lt hwfC'.path_bound hag1_M2).mpr hMatch1.path_holds,
-                              fun x svx hlu => by
-                                rcases hMatch1.vars_match x svx hlu with ⟨vx, hρx, hevx, hlbx⟩
-                                exact ⟨vx, hρx, (evalSVal_loc_agree_lt hlbx hagL2).trans ((evalSVal_agree_lt (hwfC'.vars_bound _ (assocLookup_mem hlu)) hag1_M2).trans hevx), hlbx⟩,
-                              ?_, by rw [← hctE, ← hLocE]; exact hMatch2.cells_ty⟩
-                            intro l sv hlu
-                            rcases locLookup_mergeCells hlu with ⟨svB, hluB, rfl⟩
-                            cases hluE : locLookup stE.cells l with
-                            | some svEl =>
-                              rcases hMatch2.cells_match l svEl hluE with ⟨v0, hget, hev0, hlb0⟩
-                              refine ⟨v0, hget, by simp [evalSVal, hevC', hev0], ⟨hnwC.sv_lbound, ?_, hLocE ▸ hlb0⟩⟩
-                              cases hluT : locLookup stT.cells l with
-                              | none => exact hlwC'.2 l svB hluB
-                              | some svTl => exact hLocT ▸ hnwT.locWf.2 l svTl hluT
-                            | none =>
-                              have hSome := hnwE.cell_dom l (by simp [stEIn, stC', hluB])
-                              rw [hluE] at hSome; cases hSome
-                    · intro k hk jLbl jVs σ' hjVs hs
-                      rcases stepsN_if_joinTerminal (Or.inr (Or.inr ⟨jLbl, jVs, rfl, hjVs⟩)) hs with
-                        ⟨_, _, _, _, hEq⟩ | ⟨k1, k2, hlt, σ1, hst1, hst2⟩ | ⟨k1, k2, hlt, σ1, hst1, hst2⟩
-                      · cases hEq
-                      · rcases ihC.2.1 k1 (by omega) (.lit (.bool true)) σ1 (.lit _) hst1 with
-                          ⟨hσ1, _, _, hEqC, M1, L1, hM1, hag1, hagL1, hMatch1, hevC⟩
-                        rw [hnC] at hEqC; rcases Option.some.injEq _ _ |>.mp hEqC with hPC; cases hPC
-                        have hMT : StateMatches M1 L1 stTIn ρL σ1 :=
-                          hMatch1.of_eq hwfTIn hlPre hvPre hcPre hctPre (by rw [hpPre]; exact ⟨hMatch1.path_holds, evalSVal_lit_iff_id.mp hevC⟩)
-                        rcases (ihGo hSzT hM1 hσ1 hMT hT hObsResT).2.2 k2 (by omega) jLbl jVs σ' hjVs hst2 with
-                          ⟨hσ', j, hjMem, hjLbl, M2, L2, ρJ, hM2, hag2, hagL2, hMatchJ, hEvJ⟩
-                        have hag2Base : ∀ id < base.nextSym, M2 id = MBase id :=
-                          fun id hid => (hag2 id (hsPre ▸ Nat.lt_of_lt_of_le (Nat.lt_of_lt_of_le hid hSymLE) hwC.sym_le)).trans ((hag1 id (Nat.lt_of_lt_of_le hid hSymLE)).trans (hagMi id hid))
-                        have hagL2Base : ∀ k' < base.nextLoc, L2 k' = LBase k' :=
-                          fun k' hk' => (hagL2 k' (hlPre ▸ hLocC ▸ Nat.lt_of_lt_of_le hk' hLocLe)).trans ((hagL1 k' (Nat.lt_of_lt_of_le hk' hLocLe)).trans (hagLi k' hk'))
-                        by_cases hHitLbl : lbl = jLbl
-                        · rcases hHitLbl with rfl
-                          have hjFilt : j ∈ resT.jumps.filter (fun (j : JumpExit) => j.lbl == lbl) :=
-                            List.mem_filter.mpr ⟨hjMem, beq_iff_eq.mpr hjLbl⟩
-                          have hjw := hwT.jumps_wf j hjMem
-                          rcases checkJoinLoopBackHits_sound hMatchBase (Nat.le_trans hSymLE (Nat.le_trans hwC.sym_le hsCT))
-                              hTBackWf hChkT hObsAfterT hjFilt hM2 hag2Base hagL2Base hMatchJ hEvJ with
-                            ⟨hArgsLen, hLocJ, hTysJ, stDec, stI, svI, _, hlD, hvD, hcD, hctD, hpD, hwfD, hInvD, hTrueD⟩
-                          have hStLocEq : st.nextLoc = base.nextLoc := by
-                            have h1 : st.nextLoc ≤ j.st.nextLoc := by rw [← hLocC, ← hlPre]; exact hjw.loc_le
-                            omega
-                          have hjVsCl : ∀ v ∈ jVs, IsValue v ∧ freeVars v = [] := fun v hv => by
-                            have : ∀ {svs' vs'}, PairwiseRel (fun sv v => evalSVal M2 L2 sv = some v) svs' vs' →
-                                ∀ w ∈ vs', IsValue w ∧ freeVars w = [] := by
-                              intro svs' vs' hfa
-                              induction hfa with
-                              | nil => intro _ h; cases h
-                              | cons h1 _ ih => intro w hw; rcases List.mem_cons.mp hw with rfl | hw'; exact evalSVal_closed hM2 h1; exact ih w hw'
-                            exact this hEvJ v hv
-                          have hMatchDec : StateMatches M2 L2 stDec (ps.zip jVs ++ ρBase) σ' :=
-                            { closed_env := fun p hp => by
-                                rcases List.mem_append.mp hp with hp1 | hp2
-                                · exact hjVsCl p.2 (List.of_mem_zip hp1).2
-                                · exact hMatchBase.closed_env p hp2,
-                              wf := hwfD, loc_bound := hlD ▸ hMatchJ.loc_bound, loc_inj := hlD ▸ hMatchJ.loc_inj,
-                              path_holds := hpD ▸ hMatchJ.path_holds,
-                              vars_match := by rw [hvD, hlD]; exact zipJoinParams_match hMatchBase hag2Base hagL2Base (hLocJ ▸ Nat.le_refl _) hArgsLen hEvJ hjw.args_lbound,
-                              cells_match := by rw [hcD, hlD]; exact hMatchJ.cells_match,
-                              cells_ty := by rw [hctD, hlD]; exact hMatchJ.cells_ty }
-                          have hCtJ : stDec.cellTys = base.cellTys := by
-                            rw [hctD]
-                            exact (hjw.cellTys_eq (hLocJ.trans (hlPre.trans (hLocC.trans hStLocEq)).symm)).trans (hctPre.trans (hctC.trans (hTysEq hStLocEq)))
-                          exact Or.inl ⟨rfl, hσ', hEvJ.length_eq.symm.trans hArgsLen, hjVsCl, hTysJ,
-                            M2, L2, stDec, stI, svI, hM2, hag2Base, hagL2Base, hlD.trans hLocJ, hCtJ, hMatchDec, hInvD, hTrueD⟩
-                        · exact Or.inr ⟨Ne.symm hHitLbl, hσ', j, hMetaEq.2 ▸ List.mem_append_left _ (List.mem_filter.mpr ⟨hjMem, bne_iff_ne.mpr (hjLbl ▸ Ne.symm hHitLbl)⟩),
-                            hjLbl, M2, L2, ρJ, hM2, hag2Base, hagL2Base, hMatchJ, hEvJ⟩
-                      · rcases ihC.2.1 k1 (by omega) (.lit (.bool false)) σ1 (.lit _) hst1 with
-                          ⟨hσ1, _, _, hEqC, M1, L1, hM1, hag1, hagL1, hMatch1, hevC⟩
-                        rw [hnC] at hEqC; rcases Option.some.injEq _ _ |>.mp hEqC with hPC; cases hPC
-                        have hME : StateMatches M1 L1 stEIn ρL σ1 :=
-                          hMatch1.of_eq hwfEIn rfl rfl rfl rfl ⟨hMatch1.path_holds, evalSVal_lit_iff_id.mp hevC⟩
-                        rcases (ihGo hSzE hM1 hσ1 hME hE hObsResE).2.2 k2 (by omega) jLbl jVs σ' hjVs hst2 with
-                          ⟨hσ', j, hjMem, hjLbl, M2, L2, ρJ, hM2, hag2, hagL2, hMatchJ, hEvJ⟩
-                        have hag2Base : ∀ id < base.nextSym, M2 id = MBase id :=
-                          fun id hid => (hag2 id (Nat.lt_of_lt_of_le (Nat.lt_of_lt_of_le (Nat.lt_of_lt_of_le hid hSymLE) hwC.sym_le) hsCT)).trans ((hag1 id (Nat.lt_of_lt_of_le hid hSymLE)).trans (hagMi id hid))
-                        have hagL2Base : ∀ k' < base.nextLoc, L2 k' = LBase k' :=
-                          fun k' hk' => (hagL2 k' (hLocC ▸ Nat.lt_of_lt_of_le hk' hLocLe)).trans ((hagL1 k' (Nat.lt_of_lt_of_le hk' hLocLe)).trans (hagLi k' hk'))
-                        by_cases hHitLbl : lbl = jLbl
-                        · rcases hHitLbl with rfl
-                          have hjFilt : j ∈ resE.jumps.filter (fun (j : JumpExit) => j.lbl == lbl) :=
-                            List.mem_filter.mpr ⟨hjMem, beq_iff_eq.mpr hjLbl⟩
-                          have hjw := hwE.jumps_wf j hjMem
-                          rcases checkJoinLoopBackHits_sound hMatchBase
-                              (Nat.le_trans hSymLE (Nat.le_trans hwC.sym_le (Nat.le_trans hsCT hwE.sym_le)))
-                              hEBackWf hChkE hObsAfterE hjFilt hM2 hag2Base hagL2Base hMatchJ hEvJ with
-                            ⟨hArgsLen, hLocJ, hTysJ, stDec, stI, svI, _, hlD, hvD, hcD, hctD, hpD, hwfD, hInvD, hTrueD⟩
-                          have hStLocEq : st.nextLoc = base.nextLoc := by
-                            have h1 : st.nextLoc ≤ j.st.nextLoc := by rw [← hLocC]; exact hjw.loc_le
-                            omega
-                          have hjVsCl : ∀ v ∈ jVs, IsValue v ∧ freeVars v = [] := fun v hv => by
-                            have : ∀ {svs' vs'}, PairwiseRel (fun sv v => evalSVal M2 L2 sv = some v) svs' vs' →
-                                ∀ w ∈ vs', IsValue w ∧ freeVars w = [] := by
-                              intro svs' vs' hfa
-                              induction hfa with
-                              | nil => intro _ h; cases h
-                              | cons h1 _ ih => intro w hw; rcases List.mem_cons.mp hw with rfl | hw'; exact evalSVal_closed hM2 h1; exact ih w hw'
-                            exact this hEvJ v hv
-                          have hMatchDec : StateMatches M2 L2 stDec (ps.zip jVs ++ ρBase) σ' :=
-                            { closed_env := fun p hp => by
-                                rcases List.mem_append.mp hp with hp1 | hp2
-                                · exact hjVsCl p.2 (List.of_mem_zip hp1).2
-                                · exact hMatchBase.closed_env p hp2,
-                              wf := hwfD, loc_bound := hlD ▸ hMatchJ.loc_bound, loc_inj := hlD ▸ hMatchJ.loc_inj,
-                              path_holds := hpD ▸ hMatchJ.path_holds,
-                              vars_match := by rw [hvD, hlD]; exact zipJoinParams_match hMatchBase hag2Base hagL2Base (hLocJ ▸ Nat.le_refl _) hArgsLen hEvJ hjw.args_lbound,
-                              cells_match := by rw [hcD, hlD]; exact hMatchJ.cells_match,
-                              cells_ty := by rw [hctD, hlD]; exact hMatchJ.cells_ty }
-                          have hCtJ : stDec.cellTys = base.cellTys := by
-                            rw [hctD]
-                            exact (hjw.cellTys_eq (hLocJ.trans (hLocC.trans hStLocEq).symm)).trans (hctC.trans (hTysEq hStLocEq))
-                          exact Or.inl ⟨rfl, hσ', hEvJ.length_eq.symm.trans hArgsLen, hjVsCl, hTysJ,
-                            M2, L2, stDec, stI, svI, hM2, hag2Base, hagL2Base, hlD.trans hLocJ, hCtJ, hMatchDec, hInvD, hTrueD⟩
-                        · exact Or.inr ⟨Ne.symm hHitLbl, hσ', j, hMetaEq.2 ▸ List.mem_append_right _ (List.mem_filter.mpr ⟨hjMem, bne_iff_ne.mpr (hjLbl ▸ Ne.symm hHitLbl)⟩),
-                            hjLbl, M2, L2, ρJ, hM2, hag2Base, hagL2Base, hMatchJ, hEvJ⟩
-
-private theorem vcgenJLoopCondHits_sound_aux {Δ : AdtEnv} {Φ : FunEnv} {env : VcgEnv}
-    {bound sz : Nat} (ihGo : VcgJIH Δ Φ env bound sz)
-    {MBase : Model} {LBase : Loc → Loc} {base loopEntry : SymState} {lbl : Ident}
-    {ps : List Ident} {jc : JoinLoopContract} {cdPs : List Ident} {cvTm t e : Expr}
-    {curNextSym nsOut : Nat} {curObs obsOut : List SForm}
-    {hits : List JumpExit} {hitNormals : List (SymState × SVal)} {hitMisses : List JumpExit}
-    {ρBase ρLE : List (Ident × Expr)} {σBase σLE : Store} {M_i : Model} {L_i : Loc → Loc}
-    {hit : JumpExit} {M1 : Model} {L1 : Loc → Loc} {ρ1 : List (Ident × Expr)}
-    {vsC : List Expr} {σ1 : Store}
-    (hSzCv : sizeOf cvTm < sz) (hSzT : sizeOf t < sz) (hSzE : sizeOf e < sz)
-    (hMBase : ValidModel MBase) (hMatchBase : StateMatches MBase LBase base ρBase σBase)
-    (hSymLE : base.nextSym ≤ loopEntry.nextSym) (hLocLE : loopEntry.nextLoc = base.nextLoc)
-    (hTysLE : loopEntry.cellTys = base.cellTys)
-    (hMi : ValidModel M_i)
-    (hagMi : ∀ id < base.nextSym, M_i id = MBase id) (hagLi : ∀ k < base.nextLoc, L_i k = LBase k)
-    (hMatchLE : StateMatches M_i L_i loopEntry ρLE σLE)
-    (hSymCur : loopEntry.nextSym ≤ curNextSym)
-    (hHitsWf : ∀ h ∈ hits, VcJumpWf loopEntry curNextSym curObs h)
-    (hvc : vcgenJLoopCondHits env base loopEntry lbl ps jc cdPs cvTm t e curNextSym curObs hits = some (hitNormals, hitMisses, nsOut, obsOut))
-    (hObs : ValidObs obsOut)
-    (hMem : hit ∈ hits)
-    (hM1 : ValidModel M1) (hσ1 : StoreClosed σ1)
-    (hag1LE : ∀ id < loopEntry.nextSym, M1 id = M_i id) (hagL1LE : ∀ k < loopEntry.nextLoc, L1 k = L_i k)
-    (hMatch1 : StateMatches M1 L1 hit.st ρ1 σ1)
-    (hEv1 : PairwiseRel (fun sv v => evalSVal M1 L1 sv = some v) hit.args vsC) :
-    SafeExecJN Δ Φ bound (substMany (cdPs.zip vsC ++ ρLE) (.if_ cvTm t e)) σ1
-      (fun v σ' => StoreClosed σ' ∧
-        ∃ stN svN, (stN, svN) ∈ hitNormals ∧
-          ∃ M2 L2 ρN, ValidModel M2 ∧
-            (∀ id < loopEntry.nextSym, M2 id = M_i id) ∧
-            (∀ k < loopEntry.nextLoc, L2 k = L_i k) ∧
-            StateMatches M2 L2 stN ρN σ' ∧
-            evalSVal M2 L2 svN = some v)
-      (fun jLbl jVs σ' =>
-        (jLbl = lbl ∧ StoreClosed σ' ∧ jVs.length = ps.length ∧
-          (∀ v ∈ jVs, IsValue v ∧ freeVars v = []) ∧ PairwiseRel valHasTy jVs jc.paramTys ∧
-          ∃ M2 L2 stDec stI svI, ValidModel M2 ∧
-            (∀ id < base.nextSym, M2 id = MBase id) ∧
-            (∀ k < base.nextLoc, L2 k = LBase k) ∧
-            stDec.nextLoc = base.nextLoc ∧ stDec.cellTys = base.cellTys ∧
-            StateMatches M2 L2 stDec (ps.zip jVs ++ ρBase) σ' ∧
-            vcgenPure stDec jc.inv = some (stI, svI) ∧
-            evalSVal M2 L2 svI = some (.lit (.bool true))) ∨
-        (jLbl ≠ lbl ∧ StoreClosed σ' ∧
-          ∃ m ∈ hitMisses, m.lbl = jLbl ∧
-            ∃ M2 L2 ρJ, ValidModel M2 ∧
-              (∀ id < base.nextSym, M2 id = MBase id) ∧
-              (∀ k < base.nextLoc, L2 k = LBase k) ∧
-              StateMatches M2 L2 m.st ρJ σ' ∧
-              PairwiseRel (fun sv v => evalSVal M2 L2 sv = some v) m.args jVs)) := by
-  cases hits with
-  | nil => cases hMem
-  | cons h rest =>
-    simp only [vcgenJLoopCondHits] at hvc
-    split at hvc
-    · cases hvc
-    · rename_i hLenEq
-      simp only [bne_iff_ne, Decidable.not_not] at hLenEq
-      have hjw := hHitsWf h (List.mem_cons_self ..)
-      let stHit : SymState := { h.st with vars := cdPs.zip h.args ++ loopEntry.vars, nextSym := curNextSym, obs := curObs }
-      have hwfHit : SymWf stHit :=
-        ⟨fun p hp => by
-          rcases List.mem_append.mp hp with hp1 | hp2
-          · exact svalBound_mono hjw.sym_hi (hjw.args_bound p.2 (List.of_mem_zip hp1).2)
-          · exact svalBound_mono hSymCur (hMatchLE.wf.vars_bound p hp2),
-         fun p hp => ⟨(hjw.wf.cells_bound p hp).1, svalBound_mono hjw.sym_hi (hjw.wf.cells_bound p hp).2⟩,
-         sformBound_mono hjw.sym_hi hjw.wf.path_bound⟩
-      have hlwHit : SymLocWf stHit :=
-        ⟨fun x sv hlu => by
-          have hGen : ∀ (zs : List (Ident × SVal)), (∀ q ∈ zs, svalLocBound h.st.nextLoc q.2) →
-              assocLookup (zs ++ loopEntry.vars) x = some sv → svalLocBound h.st.nextLoc sv := by
-            intro zs hzs h0
-            induction zs with
-            | nil => exact svalLocBound_mono hjw.loc_le (hMatchLE.locWf.1 x sv h0)
-            | cons q qs ihq =>
-              simp only [List.cons_append, assocLookup] at h0
-              cases hEq : (q.1 == x)
-              · simp [hEq] at h0; exact ihq (fun r hr => hzs r (List.mem_cons_of_mem _ hr)) h0
-              · simp [hEq] at h0; subst h0; exact hzs q (List.mem_cons_self ..)
-          exact hGen (cdPs.zip h.args) (fun q hq => hjw.args_lbound q.2 (List.of_mem_zip hq).2) hlu,
-         hjw.locWf.2⟩
-      cases hIf : vcgenJLoopIf env base stHit lbl ps jc cvTm t e with
-      | none => simp [stHit, hIf] at hvc
-      | some rIf =>
-        rcases rIf with ⟨n1, m1, ns1, obs1⟩; simp only [stHit, hIf] at hvc
-        rcases vcgenJLoopIf_wf hMatchBase.wf hwfHit hlwHit (Nat.le_trans hSymLE hSymCur) hIf with ⟨hns1, hobs1, _, _⟩
-        have hRestWf : ∀ h' ∈ rest, VcJumpWf loopEntry ns1 obs1 h' :=
-          fun h' hh' => (hHitsWf h' (List.mem_cons_of_mem _ hh')).weaken hns1 hobs1
-        cases hRest : vcgenJLoopCondHits env base loopEntry lbl ps jc cdPs cvTm t e ns1 obs1 rest with
-        | none => simp [hRest] at hvc
-        | some rRest =>
-          rcases rRest with ⟨nRest, mRest, ns2, obs2⟩
-          simp only [hRest, Option.some.injEq, Prod.mk.injEq] at hvc
-          rcases hvc with ⟨rfl, rfl, rfl, rfl⟩
-          rcases vcgenJLoopCondHits_wf hMatchBase.wf hMatchLE.wf hMatchLE.locWf hSymLE (Nat.le_trans hSymCur hns1) hRestWf hRest with
-            ⟨_, hobsRest, _, _⟩
-          rcases List.mem_cons.mp hMem with rfl | hMemRest
-          · have hObs1 : ValidObs obs1 := validObs_mono hobsRest hObs
-            have hMatchHit : StateMatches M1 L1 stHit (cdPs.zip vsC ++ ρLE) σ1 :=
-              { closed_env := fun p hp => by
-                  rcases List.mem_append.mp hp with hp1 | hp2
-                  · have : ∀ {svs' vs'}, PairwiseRel (fun sv v => evalSVal M1 L1 sv = some v) svs' vs' →
-                        ∀ w ∈ vs', IsValue w ∧ freeVars w = [] := by
-                      intro svs' vs' hfa
-                      induction hfa with
-                      | nil => intro _ h; cases h
-                      | cons h1 _ ih => intro w hw; rcases List.mem_cons.mp hw with rfl | hw'; exact evalSVal_closed hM1 h1; exact ih w hw'
-                    exact this hEv1 p.2 (List.of_mem_zip hp1).2
-                  · exact hMatchLE.closed_env p hp2,
-                wf := hwfHit, loc_bound := hMatch1.loc_bound, loc_inj := hMatch1.loc_inj,
-                path_holds := hMatch1.path_holds,
-                vars_match := zipJoinParams_match hMatchLE hag1LE hagL1LE hjw.loc_le hLenEq hEv1 hjw.args_lbound,
-                cells_match := hMatch1.cells_match, cells_ty := hMatch1.cells_ty }
-            have hag1Base : ∀ id < base.nextSym, M1 id = MBase id :=
-              fun id hid => (hag1LE id (Nat.lt_of_lt_of_le hid hSymLE)).trans (hagMi id hid)
-            have hagL1Base : ∀ k' < base.nextLoc, L1 k' = LBase k' :=
-              fun k' hk' => (hagL1LE k' (hLocLE.symm ▸ hk')).trans (hagLi k' hk')
-            have hRunIf := vcgenJLoopIf_sound_aux ihGo hSzCv hSzT hSzE (st := stHit) hMBase hMatchBase (Nat.le_trans hSymLE hSymCur) (hLocLE ▸ hjw.loc_le)
-              (fun hEq => (hjw.cellTys_eq (hEq.trans hLocLE.symm)).trans hTysLE)
-              hM1 hσ1 hag1Base hagL1Base hMatchHit hIf hObs1
-            refine ⟨hRunIf.1, ?_, ?_⟩
-            · intro k hk v σ' hv hs
-              rcases hRunIf.2.1 k hk v σ' hv hs with ⟨hσ', stN, svN, hn1, M2, L2, hM2, hag2, hagL2, hMatch2, hev2⟩
-              exact ⟨hσ', stN, svN, List.mem_append_left _ (by simp [hn1]), M2, L2, cdPs.zip vsC ++ ρLE, hM2,
-                fun id hid => (hag2 id (Nat.lt_of_lt_of_le hid hSymCur)).trans (hag1LE id hid),
-                fun k' hk' => (hagL2 k' (Nat.lt_of_lt_of_le hk' hjw.loc_le)).trans (hagL1LE k' hk'),
-                hMatch2, hev2⟩
-            · intro k hk jLbl jVs σ' hjVs hs
-              rcases hRunIf.2.2 k hk jLbl jVs σ' hjVs hs with hBack | ⟨hne, hσ', m, hmMem, hmLbl, M2, L2, ρJ, hM2, hag2, hagL2, hMatchJ, hEvJ⟩
-              · exact Or.inl hBack
-              · exact Or.inr ⟨hne, hσ', m, List.mem_append_left _ hmMem, hmLbl, M2, L2, ρJ, hM2, hag2, hagL2, hMatchJ, hEvJ⟩
-          · have ihR := vcgenJLoopCondHits_sound_aux ihGo hSzCv hSzT hSzE hMBase hMatchBase hSymLE hLocLE hTysLE hMi hagMi hagLi hMatchLE
-              (Nat.le_trans hSymCur hns1) hRestWf hRest hObs hMemRest hM1 hσ1 hag1LE hagL1LE hMatch1 hEv1
-            refine ⟨ihR.1, ?_, ?_⟩
-            · intro k hk v σ' hv hs
-              rcases ihR.2.1 k hk v σ' hv hs with ⟨hσ', stN, svN, hMemN, M2, L2, ρN, hM2, hag2, hagL2, hMatch2, hev2⟩
-              exact ⟨hσ', stN, svN, List.mem_append_right _ hMemN, M2, L2, ρN, hM2, hag2, hagL2, hMatch2, hev2⟩
-            · intro k hk jLbl jVs σ' hjVs hs
-              rcases ihR.2.2 k hk jLbl jVs σ' hjVs hs with hBack | ⟨hne, hσ', m, hmMem, hmLbl, M2, L2, ρJ, hM2, hag2, hagL2, hMatchJ, hEvJ⟩
-              · exact Or.inl hBack
-              · exact Or.inr ⟨hne, hσ', m, List.mem_append_right _ hmMem, hmLbl, M2, L2, ρJ, hM2, hag2, hagL2, hMatchJ, hEvJ⟩
 termination_by hits.length
 
 set_option maxHeartbeats 600000 in
@@ -10339,313 +9458,23 @@ private theorem vcgenJ_sound_joinTrue {Δ : AdtEnv} {Φ : FunEnv} {env : VcgEnv}
                       exact Or.inl ⟨rfl, hσ', hLenJ, hjVsCl, M_next, hMnext, hagNext, hMatchNext⟩
                     · exact Or.inr ⟨Ne.symm hHitEq, hσ', j, List.mem_filter.mpr ⟨hjMem, bne_iff_ne.mpr (hjLbl ▸ Ne.symm hHitEq)⟩,
                         hjLbl, M2, L2, ρJ, hM2, hag2Base, hagL2Base, hMatchJ, hEvJ⟩
-              cases hDecOpt : jc.dec with
-              | none =>
-                simp only [hDecOpt] at hvc
-                cases hB : vcgenJ env stLE jsBody with
-                | none => simp [stLE, hB] at hvc
+              cases hPre : sampleLoopHeaderDec stLE jc.dec with
+              | none => simp [stLE, hPre] at hvc
+              | some rPre =>
+                rcases rPre with ⟨stBIn, svD0Opt⟩; simp only [stLE, hPre] at hvc
+                rcases sampleLoopHeaderDec_props hwfLE hPre with ⟨hsPre, hlPre, hvPre, hcPre, hctPre, hpPre, hoPre, hwfBIn⟩
+                have hlwBIn : SymLocWf stBIn := ⟨by rw [hlPre, hvPre]; exact hlwLE.1, by rw [hlPre, hcPre]; exact hlwLE.2⟩
+                cases hB : vcgenJ env stBIn jsBody with
+                | none => simp [hB] at hvc
                 | some resB =>
-                  simp only [stLE, hB] at hvc
-                  cases hChkB : checkJoinLoopBackHits st ps jc none resB.nextSym resB.obs (resB.jumps.filter (fun (j : JumpExit) => j.lbl == lbl)) with
+                  simp only [hB] at hvc
+                  cases hChkB : checkJoinLoopBackHits st ps jc svD0Opt resB.nextSym resB.obs (resB.jumps.filter (fun (j : JumpExit) => j.lbl == lbl)) with
                   | none => simp [hChkB] at hvc
                   | some obsB =>
                     simp only [hChkB] at hvc
-                    rcases hPlainBodySound jsBody (Nat.le_refl _) stLE none resB obsB rfl rfl rfl rfl rfl rfl (fun _ hf => hf) hwfLE hlwLE hB hChkB with
+                    rcases hPlainBodySound jsBody (Nat.le_refl _) stBIn svD0Opt resB obsB hsPre hlPre hvPre hcPre hctPre hpPre hoPre hwfBIn hlwBIn hB hChkB with
                       ⟨h1, h2, h3, h4, h5⟩
                     exact hFinishLoop resB.normal _ resB.nextSym obsB h1 h2 h3 h4 h5 (by simpa [stLE] using hvc)
-              | some decE =>
-                simp only [hDecOpt] at hvc
-                have hPlainCase : ∀ (jb : Expr), sizeOf jb ≤ sizeOf jsBody →
-                    jb = jsBody →
-                    (match
-                        match checkLoopPreDec stLE (some decE) with
-                        | none => none
-                        | some (stBIn, svD0Opt) =>
-                          match vcgenJ env stBIn jb with
-                          | none => none
-                          | some resB =>
-                            match checkJoinLoopBackHits st ps jc svD0Opt resB.nextSym resB.obs (resB.jumps.filter (fun (j : JumpExit) => j.lbl == lbl)) with
-                            | none => none
-                            | some obsB => some (resB.normal, resB.jumps.filter (fun (j : JumpExit) => j.lbl != lbl), resB.nextSym, obsB) with
-                     | none => none
-                     | some (bodyNormalOpt, bodyMisses, nsB, obsB) =>
-                       match checkJoinLoopBrkMisses stLE.vars jc nsB obsB bodyMisses with
-                       | none => none
-                       | some obsBrk =>
-                         match mergeExits st nsB obsBrk (resE.normal.toList ++ bodyNormalOpt.toList) with
-                         | none => none
-                         | some (mergedNormal, nsFinal, obsFinal) =>
-                           some { normal := mergedNormal, jumps := resE.jumps.filter (fun (j : JumpExit) => j.lbl != lbl) ++ bodyMisses,
-                                  nextSym := nsFinal, obs := obsFinal }) = some res →
-                    SafeExecJN Δ Φ bound (substMany ρ (.join true lbl ps jsBody entryBody)) σ
-                      (fun v σ' => StoreClosed σ' ∧
-                        ∃ st' sv, res.normal = some (st', sv) ∧
-                          ∃ M' L', ValidModel M' ∧
-                            (∀ id < st.nextSym, M' id = M id) ∧
-                            (∀ k < st.nextLoc, L' k = L k) ∧
-                            StateMatches M' L' st' ρ σ' ∧
-                            evalSVal M' L' sv = some v)
-                      (fun jLbl jVs σ' => StoreClosed σ' ∧
-                        ∃ j ∈ res.jumps, j.lbl = jLbl ∧
-                          ∃ M' L' ρJ, ValidModel M' ∧
-                            (∀ id < st.nextSym, M' id = M id) ∧
-                            (∀ k < st.nextLoc, L' k = L k) ∧
-                            StateMatches M' L' j.st ρJ σ' ∧
-                            PairwiseRel (fun sv v => evalSVal M' L' sv = some v) j.args jVs) := by
-                  intro jb hSzJb hEqJb hvc'
-                  cases hPre : checkLoopPreDec stLE (some decE) with
-                  | none => simp [hPre] at hvc'
-                  | some rPre =>
-                    rcases rPre with ⟨stBIn, svD0Opt⟩; simp only [hPre] at hvc'
-                    rcases checkLoopPreDec_props hwfLE hPre with ⟨hsPre, hlPre, hvPre, hcPre, hctPre, hpPre, hoPre, hwfBIn⟩
-                    have hlwBIn : SymLocWf stBIn := ⟨by rw [hlPre, hvPre]; exact hlwLE.1, by rw [hlPre, hcPre]; exact hlwLE.2⟩
-                    cases hB : vcgenJ env stBIn jb with
-                    | none => simp [hB] at hvc'
-                    | some resB =>
-                      simp only [hB] at hvc'
-                      cases hChkB : checkJoinLoopBackHits st ps jc svD0Opt resB.nextSym resB.obs (resB.jumps.filter (fun (j : JumpExit) => j.lbl == lbl)) with
-                      | none => simp [hChkB] at hvc'
-                      | some obsB =>
-                        simp only [hChkB] at hvc'
-                        rcases hPlainBodySound jb hSzJb stBIn svD0Opt resB obsB hsPre hlPre hvPre hcPre hctPre hpPre hoPre hwfBIn hlwBIn hB hChkB with
-                          ⟨h1, h2, h3, h4, h5⟩
-                        exact hFinishLoop resB.normal _ resB.nextSym obsB h1 h2 h3 h4 (hEqJb ▸ h5) hvc'
-                cases jsBody with
-                | if_ c t e =>
-                  simp only at hvc
-                  cases hIf : vcgenJLoopIf env st stLE lbl ps jc c t e with
-                  | none => simp [stLE, hIf] at hvc
-                  | some rIf =>
-                    rcases rIf with ⟨bn, bm, nsB, obsB⟩; simp only [stLE, hIf] at hvc
-                    rcases vcgenJLoopIf_wf hMatch.wf hwfLE hlwLE (Nat.le_trans hwE.sym_le hSymBaseLE) hIf with
-                      ⟨h1, h2, h3, h4⟩
-                    refine hFinishLoop bn bm nsB obsB h1 h2 (fun stN svN hn => (h3 stN svN hn).toExitWf) h4 ?_ (by simpa [stLE] using hvc)
-                    intro hObsB vs_i σ_i M_i L_i hMi hσi hagMi hagLi hMatchi
-                    have hObsLE : ValidObs stLE.obs := validObs_mono h2 hObsB
-                    have hsBaseLE : st.nextSym ≤ stLE.nextSym := Nat.le_trans hwE.sym_le hSymBaseLE
-                    have hRunIf := vcgenJLoopIf_sound_aux ihGo (by simp +arith at hSzBody ⊢; omega) (by simp +arith at hSzBody ⊢; omega) (by simp +arith at hSzBody ⊢; omega) hM hMatch hsBaseLE (hLocBaseLE ▸ Nat.le_refl _) (fun _ => hTysBaseLE)
-                      hMi hσi hagMi hagLi hMatchi hIf hObsB
-                    refine ⟨hRunIf.1, ?_, ?_⟩
-                    · intro k hk v σ' hv hs
-                      rcases hRunIf.2.1 k hk v σ' hv hs with ⟨hσ', stN, svN, hnB, M2, L2, hM2, hag2, hagL2, hMatch2, hev2⟩
-                      exact ⟨hσ', stN, svN, hnB, M2, L2, ps.zip vs_i ++ ρ, hM2,
-                        fun id hid => (hag2 id (Nat.lt_of_lt_of_le hid hsBaseLE)).trans (hagMi id hid),
-                        fun k' hk' => (hagL2 k' (hLocBaseLE.symm ▸ hk')).trans (hagLi k' hk'),
-                        hMatch2, hev2⟩
-                    · intro k hk jLbl jVs σ' hjVs hs
-                      rcases hRunIf.2.2 k hk jLbl jVs σ' hjVs hs with
-                        ⟨rfl, hσ', hLenJ, hjVsCl, hTysJ, M2, L2, stDec, stI, svI, hM2, hag2, hagL2, hLocD, hCtD, hMatchD, hInvD, hTrueD⟩ | hMiss
-                      · rcases hToLoopEntry hObsLE hM2 hσ' hag2 hagL2 hLenJ hTysJ hLocD hCtD hMatchD hInvD hTrueD with
-                          ⟨M_next, hMnext, hagNext, hMatchNext⟩
-                        exact Or.inl ⟨rfl, hσ', hLenJ, hjVsCl, M_next, hMnext, hagNext, hMatchNext⟩
-                      · exact Or.inr hMiss
-                | join cdRec cdLbl cdPs cdBody condEntry =>
-                  cases cdRec with
-                  | true => exact hPlainCase _ (Nat.le_refl _) rfl (by simpa [stLE] using hvc)
-                  | false =>
-                    cases cdBody with
-                    | if_ cvTm t e =>
-                      simp only at hvc
-                      cases hCdEq : (cdLbl == lbl)
-                      · simp only [hCdEq, Bool.false_eq_true, ↓reduceIte] at hvc
-                        have hCdNe : cdLbl ≠ lbl := fun hEq => by subst hEq; simp at hCdEq
-                        cases hCond : vcgenJ env stLE condEntry with
-                        | none => simp [stLE, hCond] at hvc
-                        | some resCond =>
-                          simp only [stLE, hCond, List.filter_filter] at hvc
-                          have hwCond := vcgenJ_wf hwfLE hlwLE hCond
-                          have hCdBackWf : ∀ hit ∈ resCond.jumps.filter (fun (a : JumpExit) => a.lbl == lbl && a.lbl != cdLbl),
-                              SymWf hit.st ∧ hit.st.nextSym ≤ resCond.nextSym ∧ ∀ sv ∈ hit.args, svalBound hit.st.nextSym sv := by
-                            intro hit hhit; have hjw := hwCond.jumps_wf hit (List.mem_filter.mp hhit).1
-                            exact ⟨hjw.wf, hjw.sym_hi, hjw.args_bound⟩
-                          cases hChkC : checkJoinLoopBackHits st ps jc none resCond.nextSym resCond.obs
-                              (resCond.jumps.filter (fun (a : JumpExit) => a.lbl == lbl && a.lbl != cdLbl)) with
-                          | none => simp [hChkC] at hvc
-                          | some obsAfterCond =>
-                            simp only [hChkC] at hvc
-                            have hoC := checkJoinLoopBackHits_obs hMatch.wf (Nat.le_trans hwE.sym_le (Nat.le_trans hSymBaseLE hwCond.sym_le)) hCdBackWf hChkC
-                            have hCdHitsWf : ∀ hit ∈ resCond.jumps.filter (fun (j : JumpExit) => j.lbl == cdLbl),
-                                VcJumpWf stLE resCond.nextSym obsAfterCond hit :=
-                              fun hit hhit => (hwCond.jumps_wf hit (List.mem_filter.mp hhit).1).weaken (Nat.le_refl _) hoC
-                            cases hCH : vcgenJLoopCondHits env st stLE lbl ps jc cdPs cvTm t e
-                                resCond.nextSym obsAfterCond (resCond.jumps.filter (fun (j : JumpExit) => j.lbl == cdLbl)) with
-                            | none => simp [stLE, hCH] at hvc
-                            | some rCH =>
-                              rcases rCH with ⟨hitNormals, hitMisses, nsH, obsH⟩; simp only [stLE, hCH] at hvc
-                              rcases vcgenJLoopCondHits_wf hMatch.wf hwfLE hlwLE (Nat.le_trans hwE.sym_le hSymBaseLE) hwCond.sym_le hCdHitsWf hCH with
-                                ⟨hnsH, hobsH, hNormH, hMissH⟩
-                              have hAllBody : ∀ p ∈ resCond.normal.toList ++ hitNormals, VcExitWf stLE nsH obsH p.1 p.2 := by
-                                intro p hp
-                                rcases List.mem_append.mp hp with hpC | hpH
-                                · cases hnC : resCond.normal with
-                                  | none => simp [hnC] at hpC
-                                  | some rN =>
-                                    simp [hnC] at hpC; subst hpC
-                                    exact (hwCond.normal_wf p.1 p.2 hnC).toExitWf.weaken hnsH (fun f hf => hobsH f (hoC f hf))
-                                · exact hNormH p hpH
-                              cases hMB : mergeExits stLE nsH obsH (resCond.normal.toList ++ hitNormals) with
-                              | none => simp [stLE, hMB] at hvc
-                              | some rMB =>
-                                rcases rMB with ⟨mergedBodyNormal, nsM, obsM⟩; simp only [stLE, hMB] at hvc
-                                rcases mergeExits_wf hwfLE hlwLE (Nat.le_trans hwCond.sym_le hnsH) hAllBody hMB with ⟨hnsM, hobsM, hNormMB⟩
-                                have hBodyMissesWf : ∀ m ∈ resCond.jumps.filter (fun (a : JumpExit) => a.lbl != lbl && a.lbl != cdLbl) ++ hitMisses,
-                                    VcJumpWf stLE nsM obsM m := by
-                                  intro m hm
-                                  rcases List.mem_append.mp hm with hmC | hmH
-                                  · exact (hwCond.jumps_wf m (List.mem_filter.mp hmC).1).weaken (Nat.le_trans hnsH hnsM) (fun f hf => hobsM f (hobsH f (hoC f hf)))
-                                  · exact (hMissH m hmH).weaken hnsM hobsM
-                                refine hFinishLoop mergedBodyNormal _ nsM obsM
-                                  (Nat.le_trans hwCond.sym_le (Nat.le_trans hnsH hnsM))
-                                  (fun f hf => hobsM f (hobsH f (hoC f (hwCond.obs_sub f hf))))
-                                  (fun stN svN hn => (hNormMB stN svN hn).toExitWf) hBodyMissesWf
-                                  ?_ (by simpa [stLE] using hvc)
-                                intro hObsM vs_i σ_i M_i L_i hMi hσi hagMi hagLi hMatchi
-                                have hObsH : ValidObs obsH := validObs_mono hobsM hObsM
-                                have hObsAC : ValidObs obsAfterCond := validObs_mono hobsH hObsH
-                                have hObsCond : ValidObs resCond.obs := validObs_mono hoC hObsAC
-                                have hObsLE : ValidObs stLE.obs := validObs_mono hwCond.obs_sub hObsCond
-                                have ihCond := ihGo (by simp +arith at hSzBody ⊢; omega) hMi hσi hMatchi hCond hObsCond
-                                have hsBaseLE : st.nextSym ≤ stLE.nextSym := Nat.le_trans hwE.sym_le hSymBaseLE
-                                rw [substMany_join]
-                                refine ⟨?_, ?_, ?_⟩
-                                · intro k hk σ' hs
-                                  rcases stepsN_join_joinTerminal (Or.inr (Or.inl ⟨_, rfl⟩)) hs with
-                                    ⟨k1, hk1, tr, hst1, hEq⟩ | ⟨_, _, _, hv0, _, hEq⟩ | ⟨_, _, _, _, _, _, _, hEq⟩ |
-                                    ⟨k1, k2, hlt, vsC, σ1, hvsC, hlenC, hst1, hst2⟩
-                                  · cases hEq; exact ihCond.1 k1 (by omega) σ' hst1
-                                  · subst hEq; cases hv0
-                                  · cases hEq
-                                  · rcases ihCond.2.2 k1 (by omega) cdLbl vsC σ1 hvsC hst1 with
-                                      ⟨hσ1, hit, hHitMem, hHitLbl, M1, L1, ρ1, hM1, hag1, hagL1, hMatch1, hEv1⟩
-                                    have hHitFilt : hit ∈ resCond.jumps.filter (fun (j : JumpExit) => j.lbl == cdLbl) :=
-                                      List.mem_filter.mpr ⟨hHitMem, beq_iff_eq.mpr hHitLbl⟩
-                                    have hvsCl : ∀ v ∈ vsC, freeVars v = [] := fun v hv => by
-                                      have : ∀ {svs' vs'}, PairwiseRel (fun sv v => evalSVal M1 L1 sv = some v) svs' vs' →
-                                          ∀ w ∈ vs', freeVars w = [] := by
-                                        intro svs' vs' hfa
-                                        induction hfa with
-                                        | nil => intro _ h; cases h
-                                        | cons h1 _ ih => intro w hw; rcases List.mem_cons.mp hw with rfl | hw'; exact (evalSVal_closed hM1 h1).2; exact ih w hw'
-                                      exact this hEv1 v hv
-                                    simp only [Bool.false_eq_true, ↓reduceIte] at hst2
-                                    rw [substMany_assocRemoveMany_append hMatchi.closed_env hvsCl hlenC.symm (.if_ cvTm t e)] at hst2
-                                    exact (vcgenJLoopCondHits_sound_aux ihGo (by simp +arith at hSzBody ⊢; omega) (by simp +arith at hSzBody ⊢; omega) (by simp +arith at hSzBody ⊢; omega) hM hMatch hsBaseLE hLocBaseLE hTysBaseLE hMi hagMi hagLi hMatchi
-                                      hwCond.sym_le hCdHitsWf hCH hObsH hHitFilt hM1 hσ1 hag1 hagL1 hMatch1 hEv1).1 k2 (by omega) σ' hst2
-                                · intro k hk v σ' hv hs
-                                  rcases stepsN_join_joinTerminal (Or.inl hv) hs with
-                                    ⟨_, _, _, _, hEq⟩ | ⟨k1, hk1, _, _, hst1, rfl⟩ | ⟨_, _, _, _, _, _, _, hEq⟩ |
-                                    ⟨k1, k2, hlt, vsC, σ1, hvsC, hlenC, hst1, hst2⟩
-                                  · subst hEq; cases hv
-                                  · rcases ihCond.2.1 k1 (by omega) v σ' hv hst1 with
-                                      ⟨hσ', stC, svC, hnC, M1, L1, hM1, hag1, hagL1, hMatch1, hev1⟩
-                                    have hMemAll : (stC, svC) ∈ resCond.normal.toList ++ hitNormals :=
-                                      List.mem_append_left _ (by simp [hnC])
-                                    rcases mergeExits_sound hMatchi (Nat.le_trans hwCond.sym_le hnsH) hAllBody hMB hObsM hMemAll hM1 hag1 hagL1 hMatch1 hev1 with
-                                      ⟨stM, svM, hEqM, M', hM', hagM', hMatchM, hevM⟩
-                                    exact ⟨hσ', stM, svM, hEqM, M', L1, ps.zip vs_i ++ ρ, hM',
-                                      fun id hid => (hagM' id (Nat.lt_of_lt_of_le hid hsBaseLE)).trans (hagMi id hid),
-                                      fun k' hk' => (hagL1 k' (hLocBaseLE.symm ▸ hk')).trans (hagLi k' hk'),
-                                      hMatchM, hevM⟩
-                                  · subst hEq; cases hv
-                                  · rcases ihCond.2.2 k1 (by omega) cdLbl vsC σ1 hvsC hst1 with
-                                      ⟨hσ1, hit, hHitMem, hHitLbl, M1, L1, ρ1, hM1, hag1, hagL1, hMatch1, hEv1⟩
-                                    have hHitFilt : hit ∈ resCond.jumps.filter (fun (j : JumpExit) => j.lbl == cdLbl) :=
-                                      List.mem_filter.mpr ⟨hHitMem, beq_iff_eq.mpr hHitLbl⟩
-                                    have hvsCl : ∀ v ∈ vsC, freeVars v = [] := fun v hv => by
-                                      have : ∀ {svs' vs'}, PairwiseRel (fun sv v => evalSVal M1 L1 sv = some v) svs' vs' →
-                                          ∀ w ∈ vs', freeVars w = [] := by
-                                        intro svs' vs' hfa
-                                        induction hfa with
-                                        | nil => intro _ h; cases h
-                                        | cons h1 _ ih => intro w hw; rcases List.mem_cons.mp hw with rfl | hw'; exact (evalSVal_closed hM1 h1).2; exact ih w hw'
-                                      exact this hEv1 v hv
-                                    simp only [Bool.false_eq_true, ↓reduceIte] at hst2
-                                    rw [substMany_assocRemoveMany_append hMatchi.closed_env hvsCl hlenC.symm (.if_ cvTm t e)] at hst2
-                                    rcases (vcgenJLoopCondHits_sound_aux ihGo (by simp +arith at hSzBody ⊢; omega) (by simp +arith at hSzBody ⊢; omega) (by simp +arith at hSzBody ⊢; omega) hM hMatch hsBaseLE hLocBaseLE hTysBaseLE hMi hagMi hagLi hMatchi
-                                        hwCond.sym_le hCdHitsWf hCH hObsH hHitFilt hM1 hσ1 hag1 hagL1 hMatch1 hEv1).2.1 k2 (by omega) v σ' hv hst2 with
-                                      ⟨hσ', stN, svN, hMemH, M2, L2, ρN, hM2, hag2LE, hagL2LE, hMatch2, hev2⟩
-                                    have hMemAll : (stN, svN) ∈ resCond.normal.toList ++ hitNormals :=
-                                      List.mem_append_right _ hMemH
-                                    rcases mergeExits_sound hMatchi (Nat.le_trans hwCond.sym_le hnsH) hAllBody hMB hObsM hMemAll hM2 hag2LE hagL2LE hMatch2 hev2 with
-                                      ⟨stM, svM, hEqM, M', hM', hagM', hMatchM, hevM⟩
-                                    exact ⟨hσ', stM, svM, hEqM, M', L2, ps.zip vs_i ++ ρ, hM',
-                                      fun id hid => (hagM' id (Nat.lt_of_lt_of_le hid hsBaseLE)).trans (hagMi id hid),
-                                      fun k' hk' => (hagL2LE k' (hLocBaseLE.symm ▸ hk')).trans (hagLi k' hk'),
-                                      hMatchM, hevM⟩
-                                · intro k hk jLbl jVs σ' hjVs hs
-                                  rcases stepsN_join_joinTerminal (Or.inr (Or.inr ⟨jLbl, jVs, rfl, hjVs⟩)) hs with
-                                    ⟨_, _, _, _, hEq⟩ | ⟨_, _, _, hv0, _, hEq⟩ | ⟨k1, hk1, lbl', vs', hneCd, hvs', hst1, hEq⟩ |
-                                    ⟨k1, k2, hlt, vsC, σ1, hvsC, hlenC, hst1, hst2⟩
-                                  · cases hEq
-                                  · subst hEq; cases hv0
-                                  · cases hEq
-                                    rcases ihCond.2.2 k1 (by omega) jLbl jVs σ' hjVs hst1 with
-                                      ⟨hσ', j, hjMem, hjLbl, M1, L1, ρJ, hM1, hag1, hagL1, hMatchJ, hEvJ⟩
-                                    have hag1Base : ∀ id < st.nextSym, M1 id = M id :=
-                                      fun id hid => (hag1 id (Nat.lt_of_lt_of_le hid hsBaseLE)).trans (hagMi id hid)
-                                    have hagL1Base : ∀ k' < st.nextLoc, L1 k' = L k' :=
-                                      fun k' hk' => (hagL1 k' (hLocBaseLE.symm ▸ hk')).trans (hagLi k' hk')
-                                    by_cases hHitLbl : lbl = jLbl
-                                    · rcases hHitLbl with rfl
-                                      have hjFilt : j ∈ resCond.jumps.filter (fun (a : JumpExit) => a.lbl == lbl && a.lbl != cdLbl) :=
-                                        List.mem_filter.mpr ⟨hjMem, Bool.and_eq_true _ _ |>.mpr ⟨beq_iff_eq.mpr hjLbl, bne_iff_ne.mpr (hjLbl ▸ hneCd)⟩⟩
-                                      have hjw := hwCond.jumps_wf j hjMem
-                                      rcases checkJoinLoopBackHits_sound hMatch (Nat.le_trans hwE.sym_le (Nat.le_trans hSymBaseLE hwCond.sym_le))
-                                          hCdBackWf hChkC hObsAC hjFilt hM1 hag1Base hagL1Base hMatchJ hEvJ with
-                                        ⟨hArgsLen, hLocJ, hTysJ, stDec, stI, svI, _, hlD, hvD, hcD, hctD, hpD, hwfD, hInvD, hTrueD⟩
-                                      have hjVsCl : ∀ v ∈ jVs, IsValue v ∧ freeVars v = [] := fun v hv => by
-                                        have : ∀ {svs' vs'}, PairwiseRel (fun sv v => evalSVal M1 L1 sv = some v) svs' vs' →
-                                            ∀ w ∈ vs', IsValue w ∧ freeVars w = [] := by
-                                          intro svs' vs' hfa
-                                          induction hfa with
-                                          | nil => intro _ h; cases h
-                                          | cons h1 _ ih => intro w hw; rcases List.mem_cons.mp hw with rfl | hw'; exact evalSVal_closed hM1 h1; exact ih w hw'
-                                        exact this hEvJ v hv
-                                      have hMatchDec : StateMatches M1 L1 stDec (ps.zip jVs ++ ρ) σ' :=
-                                        { closed_env := fun p hp => by
-                                            rcases List.mem_append.mp hp with hp1 | hp2
-                                            · exact hjVsCl p.2 (List.of_mem_zip hp1).2
-                                            · exact hMatch.closed_env p hp2,
-                                          wf := hwfD, loc_bound := hlD ▸ hMatchJ.loc_bound, loc_inj := hlD ▸ hMatchJ.loc_inj,
-                                          path_holds := hpD ▸ hMatchJ.path_holds,
-                                          vars_match := by rw [hvD, hlD]; exact zipJoinParams_match hMatch hag1Base hagL1Base (hLocJ ▸ Nat.le_refl _) hArgsLen hEvJ hjw.args_lbound,
-                                          cells_match := by rw [hcD, hlD]; exact hMatchJ.cells_match,
-                                          cells_ty := by rw [hctD, hlD]; exact hMatchJ.cells_ty }
-                                      have hCtJ : stDec.cellTys = st.cellTys := by
-                                        rw [hctD]; exact (hjw.cellTys_eq (hLocJ.trans hLocBaseLE.symm)).trans hTysBaseLE
-                                      have hLenJ : jVs.length = ps.length := hEvJ.length_eq.symm.trans hArgsLen
-                                      rcases hToLoopEntry hObsLE hM1 hσ' hag1Base hagL1Base hLenJ hTysJ (hlD.trans hLocJ) hCtJ hMatchDec hInvD hTrueD with
-                                        ⟨M_next, hMnext, hagNext, hMatchNext⟩
-                                      exact Or.inl ⟨rfl, hσ', hLenJ, hjVsCl, M_next, hMnext, hagNext, hMatchNext⟩
-                                    · have hjMiss : j ∈ resCond.jumps.filter (fun (a : JumpExit) => a.lbl != lbl && a.lbl != cdLbl) :=
-                                        List.mem_filter.mpr ⟨hjMem, Bool.and_eq_true _ _ |>.mpr ⟨bne_iff_ne.mpr (hjLbl ▸ Ne.symm hHitLbl), bne_iff_ne.mpr (hjLbl ▸ hneCd)⟩⟩
-                                      exact Or.inr ⟨Ne.symm hHitLbl, hσ', j, List.mem_append_left _ hjMiss, hjLbl, M1, L1, ρJ, hM1, hag1Base, hagL1Base, hMatchJ, hEvJ⟩
-                                  · rcases ihCond.2.2 k1 (by omega) cdLbl vsC σ1 hvsC hst1 with
-                                      ⟨hσ1, hit, hHitMem, hHitLbl, M1, L1, ρ1, hM1, hag1, hagL1, hMatch1, hEv1⟩
-                                    have hHitFilt : hit ∈ resCond.jumps.filter (fun (j : JumpExit) => j.lbl == cdLbl) :=
-                                      List.mem_filter.mpr ⟨hHitMem, beq_iff_eq.mpr hHitLbl⟩
-                                    have hvsCl : ∀ v ∈ vsC, freeVars v = [] := fun v hv => by
-                                      have : ∀ {svs' vs'}, PairwiseRel (fun sv v => evalSVal M1 L1 sv = some v) svs' vs' →
-                                          ∀ w ∈ vs', freeVars w = [] := by
-                                        intro svs' vs' hfa
-                                        induction hfa with
-                                        | nil => intro _ h; cases h
-                                        | cons h1 _ ih => intro w hw; rcases List.mem_cons.mp hw with rfl | hw'; exact (evalSVal_closed hM1 h1).2; exact ih w hw'
-                                      exact this hEv1 v hv
-                                    simp only [Bool.false_eq_true, ↓reduceIte] at hst2
-                                    rw [substMany_assocRemoveMany_append hMatchi.closed_env hvsCl hlenC.symm (.if_ cvTm t e)] at hst2
-                                    rcases (vcgenJLoopCondHits_sound_aux ihGo (by simp +arith at hSzBody ⊢; omega) (by simp +arith at hSzBody ⊢; omega) (by simp +arith at hSzBody ⊢; omega) hM hMatch hsBaseLE hLocBaseLE hTysBaseLE hMi hagMi hagLi hMatchi
-                                        hwCond.sym_le hCdHitsWf hCH hObsH hHitFilt hM1 hσ1 hag1 hagL1 hMatch1 hEv1).2.2 k2 (by omega) jLbl jVs σ' hjVs hst2 with
-                                      ⟨rfl, hσ', hLenJ, hjVsCl, hTysJ, M2, L2, stDec, stI, svI, hM2, hag2, hagL2, hLocD, hCtD, hMatchD, hInvD, hTrueD⟩ |
-                                      ⟨hneLbl, hσ', m, hmMem, hmLbl, M2, L2, ρJ, hM2, hag2, hagL2, hMatchJ, hEvJ⟩
-                                    · rcases hToLoopEntry hObsLE hM2 hσ' hag2 hagL2 hLenJ hTysJ hLocD hCtD hMatchD hInvD hTrueD with
-                                        ⟨M_next, hMnext, hagNext, hMatchNext⟩
-                                      exact Or.inl ⟨rfl, hσ', hLenJ, hjVsCl, M_next, hMnext, hagNext, hMatchNext⟩
-                                    · exact Or.inr ⟨hneLbl, hσ', m, List.mem_append_right _ hmMem, hmLbl, M2, L2, ρJ, hM2, hag2, hagL2, hMatchJ, hEvJ⟩
-                      · simp only [hCdEq, ↓reduceIte] at hvc
-                        exact hPlainCase _ (Nat.le_refl _) rfl (by simpa only [vcgenJ, stLE, withPath_vars] using hvc)
-                    | _ => exact hPlainCase _ (Nat.le_refl _) rfl (by simpa [stLE] using hvc)
-                | _ => exact hPlainCase _ (Nat.le_refl _) rfl (by simpa [stLE] using hvc)
 
 set_option maxHeartbeats 800000 in
 /-- Step-indexed jump-aware soundness of `vcgenJ` for the full modeled Core Sidra language
@@ -11361,184 +10190,122 @@ theorem vcgenJ_sound_step {Δ : AdtEnv} {Φ : FunEnv} {env : VcgEnv}
               | some resE =>
                 simp only [stEIn, st1', hE] at hvc
                 have hwE := vcgenJ_wf hwfEIn hlw1' hE
-                have hObsE_eq : res.obs = resE.obs ∧ res.jumps = resT.jumps ++ resE.jumps := by
-                  cases hnT : resT.normal <;> cases hnE : resE.normal <;> simp only [hnT, hnE] at hvc
-                  · cases hvc; exact ⟨rfl, rfl⟩
-                  · cases hvc; exact ⟨rfl, rfl⟩
-                  · cases hvc; exact ⟨rfl, rfl⟩
-                  · split at hvc
-                    · cases hvc
-                    · cases hvc; exact ⟨rfl, rfl⟩
-                have hObsE : ValidObs resE.obs := hObsE_eq.1 ▸ hObs
-                have hObsT : ValidObs resT.obs := validObs_mono hwE.obs_sub hObsE
-                have ihC := ihGo (by subst hSz; simp +arith) hM hσ hMatch h1 (validObs_mono hwT.obs_sub hObsT)
-                rw [substMany_if]
-                refine ⟨?_, ?_, ?_⟩
-                · intro k hk σ' hs
-                  rcases stepsN_if_joinTerminal (Or.inr (Or.inl ⟨_, rfl⟩)) hs with
-                    ⟨k1, hk1, tr, hst1, hEq⟩ | ⟨k1, k2, hlt, σ1, hst1, hst2⟩ | ⟨k1, k2, hlt, σ1, hst1, hst2⟩
-                  · cases hEq; exact ihC.1 k1 (by omega) σ' hst1
-                  · rcases ihC.2.1 k1 (by omega) (.lit (.bool true)) σ1 (.lit _) hst1 with
-                      ⟨hσ1, _, _, hEq1, M1, L1, hM1, _, _, hMatch1, hevC⟩
-                    rw [hn1] at hEq1; rcases Option.some.injEq _ _ |>.mp hEq1 with hP1; cases hP1
-                    have hMT : StateMatches M1 L1 (withPath st1' (.isTrue svc)) ρ σ1 :=
-                      hMatch1.of_eq (symWf_withPath hwf1' (c := .isTrue svc) hbc') rfl rfl rfl rfl
-                        ⟨hMatch1.path_holds, evalSVal_lit_iff_id.mp hevC⟩
-                    exact (ihGo (by subst hSz; simp +arith) hM1 hσ1 hMT hT hObsT).1 k2 (by omega) σ' hst2
-                  · rcases ihC.2.1 k1 (by omega) (.lit (.bool false)) σ1 (.lit _) hst1 with
-                      ⟨hσ1, _, _, hEq1, M1, L1, hM1, _, _, hMatch1, hevC⟩
-                    rw [hn1] at hEq1; rcases Option.some.injEq _ _ |>.mp hEq1 with hP1; cases hP1
-                    have hME : StateMatches M1 L1 stEIn ρ σ1 :=
-                      hMatch1.of_eq hwfEIn rfl rfl rfl rfl ⟨hMatch1.path_holds, evalSVal_lit_iff_id.mp hevC⟩
-                    exact (ihGo (by subst hSz; simp +arith) hM1 hσ1 hME hE hObsE).1 k2 (by omega) σ' hst2
-                · intro k hk v σ' hv hs
-                  rcases stepsN_if_joinTerminal (Or.inl hv) hs with
-                    ⟨_, _, _, _, hEq⟩ | ⟨k1, k2, hlt, σ1, hst1, hst2⟩ | ⟨k1, k2, hlt, σ1, hst1, hst2⟩
-                  · subst hEq; cases hv
-                  · rcases ihC.2.1 k1 (by omega) (.lit (.bool true)) σ1 (.lit _) hst1 with
-                      ⟨hσ1, _, _, hEq1, M1, L1, hM1, hag1, hagL1, hMatch1, hevC⟩
-                    rw [hn1] at hEq1; rcases Option.some.injEq _ _ |>.mp hEq1 with hP1; cases hP1
-                    have hMT : StateMatches M1 L1 (withPath st1' (.isTrue svc)) ρ σ1 :=
-                      hMatch1.of_eq (symWf_withPath hwf1' (c := .isTrue svc) hbc') rfl rfl rfl rfl
-                        ⟨hMatch1.path_holds, evalSVal_lit_iff_id.mp hevC⟩
-                    rcases (ihGo (by subst hSz; simp +arith) hM1 hσ1 hMT hT hObsT).2.1 k2 (by omega) v σ' hv hst2 with
-                      ⟨hσ', stT, svT, hnT, M2, L2, hM2, hag2, hagL2, hMatch2, hevT⟩
-                    have hnwT := hwT.normal_wf stT svT hnT
-                    have hag12 : ∀ id < st.nextSym, M2 id = M id :=
-                      fun id hid => (hag2 id (Nat.lt_of_lt_of_le hid hw1.sym_le)).trans (hag1 id hid)
-                    have hagL12 : ∀ k < st.nextLoc, L2 k = L k :=
-                      fun k hk => (hagL2 k (Nat.lt_of_lt_of_le hk hnw1.loc_le)).trans (hagL1 k hk)
-                    cases hnE : resE.normal with
-                    | none =>
-                      simp only [hnT, hnE, Option.some.injEq] at hvc; subst hvc
-                      have hwfOut : SymWf { stT with nextSym := resE.nextSym, vars := st1'.vars, obs := resE.obs } :=
-                        ⟨fun p hp => svalBound_mono (Nat.le_trans hwT.sym_le hwE.sym_le) (hwf1'.vars_bound p hp),
-                         fun p hp => ⟨(hnwT.wf.cells_bound p hp).1, svalBound_mono (Nat.le_trans hnwT.sym_hi hwE.sym_le) (hnwT.wf.cells_bound p hp).2⟩,
-                         sformBound_mono (Nat.le_trans hnwT.sym_hi hwE.sym_le) hnwT.wf.path_bound⟩
-                      refine ⟨hσ', _, svT, rfl, M2, L2, hM2, hag12, hagL12, ?_, hevT⟩
-                      exact ⟨hMatch2.closed_env, hwfOut, hMatch2.loc_bound, hMatch2.loc_inj, hMatch2.path_holds,
-                        by have hvT : stT.vars = st1'.vars := hnwT.vars_eq; change ∀ x sv, assocLookup st1'.vars x = some sv → _; rw [← hvT]; exact hMatch2.vars_match, hMatch2.cells_match, hMatch2.cells_ty⟩
-                    | some rE =>
-                      rcases rE with ⟨stE, svE⟩
-                      simp only [hnT, hnE] at hvc; split at hvc
-                      · cases hvc
-                      · rename_i hLocEqs
-                        simp only [Bool.or_eq_true, bne_iff_ne, not_or, Decidable.not_not] at hLocEqs
-                        rcases hLocEqs with ⟨hLocT, hLocE⟩
-                        simp only [Option.some.injEq] at hvc; subst hvc
-                        have hnwE := hwE.normal_wf stE svE hnE
-                        have hwfOut : SymWf ({ nextSym := resE.nextSym, nextLoc := st1'.nextLoc, vars := st1'.vars, cells := mergeCells svc st1'.cells stT.cells stE.cells, cellTys := st1'.cellTys, path := st1'.path, obs := resE.obs } : SymState) :=
-                          ⟨fun p hp => svalBound_mono (Nat.le_trans hwT.sym_le hwE.sym_le) (hwf1'.vars_bound p hp),
-                           mergeCells_symWf hwf1' hnwT.wf hnwE.wf (Nat.le_trans hwT.sym_le hwE.sym_le) (Nat.le_trans hnwT.sym_hi hwE.sym_le) hnwE.sym_hi hbc',
-                           sformBound_mono (Nat.le_trans hwT.sym_le hwE.sym_le) hwf1'.path_bound⟩
-                        have hevC' : evalSVal M2 L2 svc = some (.lit (.bool true)) :=
-                          evalSVal_lit_iff_id.mpr ((evalSVal_agree_lt hbc' hag2).trans (evalSVal_lit_iff_id.mp hevC))
-                        have hctT : stT.cellTys = st1'.cellTys := hnwT.cellTys_eq hLocT
-                        refine ⟨hσ', _, _, rfl, M2, L2, hM2, hag12, hagL12, ?_, by simp [evalSVal, hevC', hevT]⟩
-                        refine ⟨hMatch2.closed_env, hwfOut, hLocT ▸ hMatch2.loc_bound, hLocT ▸ hMatch2.loc_inj,
-                          (evalSForm_agree_lt hwf1'.path_bound hag2).mpr hMatch1.path_holds,
-                          fun x svx hlu => by
-                            rcases hMatch1.vars_match x svx hlu with ⟨vx, hρx, hevx, hlbx⟩
-                            exact ⟨vx, hρx, (evalSVal_loc_agree_lt hlbx hagL2).trans ((evalSVal_agree_lt (hwf1'.vars_bound _ (assocLookup_mem hlu)) hag2).trans hevx), hlbx⟩,
-                          ?_, by rw [← hctT, ← hLocT]; exact hMatch2.cells_ty⟩
-                        intro l sv hlu
-                        rcases locLookup_mergeCells hlu with ⟨svB, hluB, rfl⟩
-                        cases hluT : locLookup stT.cells l with
-                        | some svTl =>
-                          rcases hMatch2.cells_match l svTl hluT with ⟨v0, hget, hev0, hlb0⟩
-                          refine ⟨v0, hget, by simp [evalSVal, hevC', hev0], ⟨hnw1.sv_lbound, hLocT ▸ hlb0, ?_⟩⟩
-                          cases hluE : locLookup stE.cells l with
-                          | none => exact hlw1'.2 l svB hluB
-                          | some svEl => exact hLocE ▸ hnwE.locWf.2 l svEl hluE
-                        | none =>
-                          have hSome := hnwT.cell_dom l (by simp [st1', hluB])
-                          rw [hluT] at hSome; cases hSome
-                  · rcases ihC.2.1 k1 (by omega) (.lit (.bool false)) σ1 (.lit _) hst1 with
-                      ⟨hσ1, _, _, hEq1, M1, L1, hM1, hag1, hagL1, hMatch1, hevC⟩
-                    rw [hn1] at hEq1; rcases Option.some.injEq _ _ |>.mp hEq1 with hP1; cases hP1
-                    have hME : StateMatches M1 L1 stEIn ρ σ1 :=
-                      hMatch1.of_eq hwfEIn rfl rfl rfl rfl ⟨hMatch1.path_holds, evalSVal_lit_iff_id.mp hevC⟩
-                    rcases (ihGo (by subst hSz; simp +arith) hM1 hσ1 hME hE hObsE).2.1 k2 (by omega) v σ' hv hst2 with
-                      ⟨hσ', stE, svE, hnE, M2, L2, hM2, hag2, hagL2, hMatch2, hevE⟩
-                    have hnwE := hwE.normal_wf stE svE hnE
-                    have hag1_M2 : ∀ id < st1'.nextSym, M2 id = M1 id :=
-                      fun id hid => hag2 id (Nat.lt_of_lt_of_le hid hwT.sym_le)
-                    have hag12 : ∀ id < st.nextSym, M2 id = M id :=
-                      fun id hid => (hag1_M2 id (Nat.lt_of_lt_of_le hid hw1.sym_le)).trans (hag1 id hid)
-                    have hagL12 : ∀ k < st.nextLoc, L2 k = L k :=
-                      fun k hk => (hagL2 k (Nat.lt_of_lt_of_le hk hnw1.loc_le)).trans (hagL1 k hk)
-                    cases hnT : resT.normal with
-                    | none =>
-                      simp only [hnT, hnE, Option.some.injEq] at hvc; subst hvc
-                      have hwfOut : SymWf { stE with nextSym := resE.nextSym, vars := st1'.vars, obs := resE.obs } :=
-                        ⟨fun p hp => svalBound_mono (Nat.le_trans hwT.sym_le hwE.sym_le) (hwf1'.vars_bound p hp),
-                         fun p hp => ⟨(hnwE.wf.cells_bound p hp).1, svalBound_mono hnwE.sym_hi (hnwE.wf.cells_bound p hp).2⟩,
-                         sformBound_mono hnwE.sym_hi hnwE.wf.path_bound⟩
-                      refine ⟨hσ', _, svE, rfl, M2, L2, hM2, hag12, hagL12, ?_, hevE⟩
-                      exact ⟨hMatch2.closed_env, hwfOut, hMatch2.loc_bound, hMatch2.loc_inj, hMatch2.path_holds,
-                        by rw [← hnwE.vars_eq]; exact hMatch2.vars_match, hMatch2.cells_match, hMatch2.cells_ty⟩
-                    | some rT =>
-                      rcases rT with ⟨stT, svT⟩
-                      simp only [hnT, hnE] at hvc; split at hvc
-                      · cases hvc
-                      · rename_i hLocEqs
-                        simp only [Bool.or_eq_true, bne_iff_ne, not_or, Decidable.not_not] at hLocEqs
-                        rcases hLocEqs with ⟨hLocT, hLocE⟩
-                        simp only [Option.some.injEq] at hvc; subst hvc
-                        have hnwT := hwT.normal_wf stT svT hnT
-                        have hwfOut : SymWf ({ nextSym := resE.nextSym, nextLoc := st1'.nextLoc, vars := st1'.vars, cells := mergeCells svc st1'.cells stT.cells stE.cells, cellTys := st1'.cellTys, path := st1'.path, obs := resE.obs } : SymState) :=
-                          ⟨fun p hp => svalBound_mono (Nat.le_trans hwT.sym_le hwE.sym_le) (hwf1'.vars_bound p hp),
-                           mergeCells_symWf hwf1' hnwT.wf hnwE.wf (Nat.le_trans hwT.sym_le hwE.sym_le) (Nat.le_trans hnwT.sym_hi hwE.sym_le) hnwE.sym_hi hbc',
-                           sformBound_mono (Nat.le_trans hwT.sym_le hwE.sym_le) hwf1'.path_bound⟩
-                        have hevC' : evalSVal M2 L2 svc = some (.lit (.bool false)) :=
-                          evalSVal_lit_iff_id.mpr ((evalSVal_agree_lt hbc' hag1_M2).trans (evalSVal_lit_iff_id.mp hevC))
-                        have hctE : stE.cellTys = st1'.cellTys := hnwE.cellTys_eq hLocE
-                        refine ⟨hσ', _, _, rfl, M2, L2, hM2, hag12, hagL12, ?_, by simp [evalSVal, hevC', hevE]⟩
-                        refine ⟨hMatch2.closed_env, hwfOut, hLocE ▸ hMatch2.loc_bound, hLocE ▸ hMatch2.loc_inj,
-                          (evalSForm_agree_lt hwf1'.path_bound hag1_M2).mpr hMatch1.path_holds,
-                          fun x svx hlu => by
-                            rcases hMatch1.vars_match x svx hlu with ⟨vx, hρx, hevx, hlbx⟩
-                            exact ⟨vx, hρx, (evalSVal_loc_agree_lt hlbx hagL2).trans ((evalSVal_agree_lt (hwf1'.vars_bound _ (assocLookup_mem hlu)) hag1_M2).trans hevx), hlbx⟩,
-                          ?_, by rw [← hctE, ← hLocE]; exact hMatch2.cells_ty⟩
-                        intro l sv hlu
-                        rcases locLookup_mergeCells hlu with ⟨svB, hluB, rfl⟩
-                        cases hluE : locLookup stE.cells l with
-                        | some svEl =>
-                          rcases hMatch2.cells_match l svEl hluE with ⟨v0, hget, hev0, hlb0⟩
-                          refine ⟨v0, hget, by simp [evalSVal, hevC', hev0], ⟨hnw1.sv_lbound, ?_, hLocE ▸ hlb0⟩⟩
-                          cases hluT : locLookup stT.cells l with
-                          | none => exact hlw1'.2 l svB hluB
-                          | some svTl => exact hLocT ▸ hnwT.locWf.2 l svTl hluT
-                        | none =>
-                          have hSome := hnwE.cell_dom l (by simp [stEIn, st1', hluB])
-                          rw [hluE] at hSome; cases hSome
-                · intro k hk lbl vs σ' hvs hs
-                  rcases stepsN_if_joinTerminal (Or.inr (Or.inr ⟨lbl, vs, rfl, hvs⟩)) hs with
-                    ⟨_, _, _, _, hEq⟩ | ⟨k1, k2, hlt, σ1, hst1, hst2⟩ | ⟨k1, k2, hlt, σ1, hst1, hst2⟩
-                  · cases hEq
-                  · rcases ihC.2.1 k1 (by omega) (.lit (.bool true)) σ1 (.lit _) hst1 with
-                      ⟨hσ1, _, _, hEq1, M1, L1, hM1, hag1, hagL1, hMatch1, hevC⟩
-                    rw [hn1] at hEq1; rcases Option.some.injEq _ _ |>.mp hEq1 with hP1; cases hP1
-                    have hMT : StateMatches M1 L1 (withPath st1' (.isTrue svc)) ρ σ1 :=
-                      hMatch1.of_eq (symWf_withPath hwf1' (c := .isTrue svc) hbc') rfl rfl rfl rfl
-                        ⟨hMatch1.path_holds, evalSVal_lit_iff_id.mp hevC⟩
-                    rcases (ihGo (by subst hSz; simp +arith) hM1 hσ1 hMT hT hObsT).2.2 k2 (by omega) lbl vs σ' hvs hst2 with
-                      ⟨hσ', j, hj, hjlbl, M2, L2, ρJ, hM2, hag2, hagL2, hMatchJ, hEvJ⟩
-                    exact ⟨hσ', j, hObsE_eq.2 ▸ List.mem_append_left _ hj, hjlbl, M2, L2, ρJ, hM2,
-                      fun id hid => (hag2 id (Nat.lt_of_lt_of_le hid hw1.sym_le)).trans (hag1 id hid),
-                      fun k hk => (hagL2 k (Nat.lt_of_lt_of_le hk hnw1.loc_le)).trans (hagL1 k hk),
-                      hMatchJ, hEvJ⟩
-                  · rcases ihC.2.1 k1 (by omega) (.lit (.bool false)) σ1 (.lit _) hst1 with
-                      ⟨hσ1, _, _, hEq1, M1, L1, hM1, hag1, hagL1, hMatch1, hevC⟩
-                    rw [hn1] at hEq1; rcases Option.some.injEq _ _ |>.mp hEq1 with hP1; cases hP1
-                    have hME : StateMatches M1 L1 stEIn ρ σ1 :=
-                      hMatch1.of_eq hwfEIn rfl rfl rfl rfl ⟨hMatch1.path_holds, evalSVal_lit_iff_id.mp hevC⟩
-                    rcases (ihGo (by subst hSz; simp +arith) hM1 hσ1 hME hE hObsE).2.2 k2 (by omega) lbl vs σ' hvs hst2 with
-                      ⟨hσ', j, hj, hjlbl, M2, L2, ρJ, hM2, hag2, hagL2, hMatchJ, hEvJ⟩
-                    exact ⟨hσ', j, hObsE_eq.2 ▸ List.mem_append_right _ hj, hjlbl, M2, L2, ρJ, hM2,
-                      fun id hid => (hag2 id (Nat.lt_of_lt_of_le (Nat.lt_of_lt_of_le hid hw1.sym_le) hwT.sym_le)).trans (hag1 id hid),
-                      fun k hk => (hagL2 k (Nat.lt_of_lt_of_le hk hnw1.loc_le)).trans (hagL1 k hk),
-                      hMatchJ, hEvJ⟩
+                have hAllExits : ∀ p ∈ resT.normal.toList ++ resE.normal.toList,
+                    VcExitWf st1' resE.nextSym resE.obs p.1 p.2 := by
+                  intro p hp
+                  rcases List.mem_append.mp hp with hpT | hpE
+                  · cases hnT : resT.normal with
+                    | none => simp [hnT] at hpT
+                    | some rN =>
+                      simp [hnT] at hpT; subst hpT
+                      exact (hwT.normal_wf p.1 p.2 hnT).toExitWf.weaken hwE.sym_le hwE.obs_sub
+                  · cases hnE : resE.normal with
+                    | none => simp [hnE] at hpE
+                    | some rN =>
+                      simp [hnE] at hpE; subst hpE
+                      have hnwE := hwE.normal_wf p.1 p.2 hnE
+                      exact ⟨Nat.le_trans hwT.sym_le hnwE.sym_le, hnwE.sym_hi, hnwE.loc_le,
+                        hnwE.wf, hnwE.locWf, hnwE.sv_bound, hnwE.sv_lbound, hnwE.obs_sub,
+                        hnwE.cell_dom, hnwE.cellTys_eq⟩
+                cases hMrg : mergeExits st1' resE.nextSym resE.obs (resT.normal.toList ++ resE.normal.toList) with
+                | none => simp [st1', hMrg] at hvc
+                | some rMrg =>
+                  rcases rMrg with ⟨mergedNormal, nsOut, obsOut⟩
+                  simp only [st1', hMrg, Option.some.injEq] at hvc; subst hvc
+                  rcases mergeExits_wf hwf1' hlw1' (Nat.le_trans hwT.sym_le hwE.sym_le) hAllExits hMrg with
+                    ⟨_, hobsOut, _⟩
+                  have hObsE : ValidObs resE.obs := validObs_mono hobsOut hObs
+                  have hObsT : ValidObs resT.obs := validObs_mono hwE.obs_sub hObsE
+                  have ihC := ihGo (by subst hSz; simp +arith) hM hσ hMatch h1 (validObs_mono hwT.obs_sub hObsT)
+                  rw [substMany_if]
+                  refine ⟨?_, ?_, ?_⟩
+                  · intro k hk σ' hs
+                    rcases stepsN_if_joinTerminal (Or.inr (Or.inl ⟨_, rfl⟩)) hs with
+                      ⟨k1, hk1, tr, hst1, hEq⟩ | ⟨k1, k2, hlt, σ1, hst1, hst2⟩ | ⟨k1, k2, hlt, σ1, hst1, hst2⟩
+                    · cases hEq; exact ihC.1 k1 (by omega) σ' hst1
+                    · rcases ihC.2.1 k1 (by omega) (.lit (.bool true)) σ1 (.lit _) hst1 with
+                        ⟨hσ1, _, _, hEq1, M1, L1, hM1, _, _, hMatch1, hevC⟩
+                      rw [hn1] at hEq1; rcases Option.some.injEq _ _ |>.mp hEq1 with hP1; cases hP1
+                      have hMT : StateMatches M1 L1 (withPath st1' (.isTrue svc)) ρ σ1 :=
+                        hMatch1.of_eq (symWf_withPath hwf1' (c := .isTrue svc) hbc') rfl rfl rfl rfl
+                          ⟨hMatch1.path_holds, evalSVal_lit_iff_id.mp hevC⟩
+                      exact (ihGo (by subst hSz; simp +arith) hM1 hσ1 hMT hT hObsT).1 k2 (by omega) σ' hst2
+                    · rcases ihC.2.1 k1 (by omega) (.lit (.bool false)) σ1 (.lit _) hst1 with
+                        ⟨hσ1, _, _, hEq1, M1, L1, hM1, _, _, hMatch1, hevC⟩
+                      rw [hn1] at hEq1; rcases Option.some.injEq _ _ |>.mp hEq1 with hP1; cases hP1
+                      have hME : StateMatches M1 L1 stEIn ρ σ1 :=
+                        hMatch1.of_eq hwfEIn rfl rfl rfl rfl ⟨hMatch1.path_holds, evalSVal_lit_iff_id.mp hevC⟩
+                      exact (ihGo (by subst hSz; simp +arith) hM1 hσ1 hME hE hObsE).1 k2 (by omega) σ' hst2
+                  · intro k hk v σ' hv hs
+                    rcases stepsN_if_joinTerminal (Or.inl hv) hs with
+                      ⟨_, _, _, _, hEq⟩ | ⟨k1, k2, hlt, σ1, hst1, hst2⟩ | ⟨k1, k2, hlt, σ1, hst1, hst2⟩
+                    · subst hEq; cases hv
+                    · rcases ihC.2.1 k1 (by omega) (.lit (.bool true)) σ1 (.lit _) hst1 with
+                        ⟨hσ1, _, _, hEq1, M1, L1, hM1, hag1, hagL1, hMatch1, hevC⟩
+                      rw [hn1] at hEq1; rcases Option.some.injEq _ _ |>.mp hEq1 with hP1; cases hP1
+                      have hMatch1' : StateMatches M1 L1 st1' ρ σ1 :=
+                        hMatch1.of_eq hwf1' rfl rfl rfl rfl hMatch1.path_holds
+                      have hMT : StateMatches M1 L1 (withPath st1' (.isTrue svc)) ρ σ1 :=
+                        hMatch1.of_eq (symWf_withPath hwf1' (c := .isTrue svc) hbc') rfl rfl rfl rfl
+                          ⟨hMatch1.path_holds, evalSVal_lit_iff_id.mp hevC⟩
+                      rcases (ihGo (by subst hSz; simp +arith) hM1 hσ1 hMT hT hObsT).2.1 k2 (by omega) v σ' hv hst2 with
+                        ⟨hσ', stT, svT, hnT, M2, L2, hM2, hag2, hagL2, hMatch2, hevT⟩
+                      have hMemAll : (stT, svT) ∈ resT.normal.toList ++ resE.normal.toList :=
+                        List.mem_append_left _ (by simp [hnT])
+                      rcases mergeExits_sound hMatch1' (Nat.le_trans hwT.sym_le hwE.sym_le) hAllExits hMrg hObs hMemAll
+                          hM2 hag2 hagL2 hMatch2 hevT with
+                        ⟨stM, svM, hEqM, M', hM', hagM', hMatchM, hevM⟩
+                      exact ⟨hσ', stM, svM, hEqM, M', L2, hM',
+                        fun id hid => (hagM' id (Nat.lt_of_lt_of_le hid hw1.sym_le)).trans (hag1 id hid),
+                        fun k' hk' => (hagL2 k' (Nat.lt_of_lt_of_le hk' hnw1.loc_le)).trans (hagL1 k' hk'),
+                        hMatchM, hevM⟩
+                    · rcases ihC.2.1 k1 (by omega) (.lit (.bool false)) σ1 (.lit _) hst1 with
+                        ⟨hσ1, _, _, hEq1, M1, L1, hM1, hag1, hagL1, hMatch1, hevC⟩
+                      rw [hn1] at hEq1; rcases Option.some.injEq _ _ |>.mp hEq1 with hP1; cases hP1
+                      have hMatch1' : StateMatches M1 L1 st1' ρ σ1 :=
+                        hMatch1.of_eq hwf1' rfl rfl rfl rfl hMatch1.path_holds
+                      have hME : StateMatches M1 L1 stEIn ρ σ1 :=
+                        hMatch1.of_eq hwfEIn rfl rfl rfl rfl ⟨hMatch1.path_holds, evalSVal_lit_iff_id.mp hevC⟩
+                      rcases (ihGo (by subst hSz; simp +arith) hM1 hσ1 hME hE hObsE).2.1 k2 (by omega) v σ' hv hst2 with
+                        ⟨hσ', stE, svE, hnE, M2, L2, hM2, hag2, hagL2, hMatch2, hevE⟩
+                      have hMemAll : (stE, svE) ∈ resT.normal.toList ++ resE.normal.toList :=
+                        List.mem_append_right _ (by simp [hnE])
+                      have hag1_M2 : ∀ id < st1'.nextSym, M2 id = M1 id :=
+                        fun id hid => hag2 id (Nat.lt_of_lt_of_le hid hwT.sym_le)
+                      rcases mergeExits_sound hMatch1' (Nat.le_trans hwT.sym_le hwE.sym_le) hAllExits hMrg hObs hMemAll
+                          hM2 hag1_M2 hagL2 hMatch2 hevE with
+                        ⟨stM, svM, hEqM, M', hM', hagM', hMatchM, hevM⟩
+                      exact ⟨hσ', stM, svM, hEqM, M', L2, hM',
+                        fun id hid => (hagM' id (Nat.lt_of_lt_of_le hid hw1.sym_le)).trans (hag1 id hid),
+                        fun k' hk' => (hagL2 k' (Nat.lt_of_lt_of_le hk' hnw1.loc_le)).trans (hagL1 k' hk'),
+                        hMatchM, hevM⟩
+                  · intro k hk lbl vs σ' hvs hs
+                    rcases stepsN_if_joinTerminal (Or.inr (Or.inr ⟨lbl, vs, rfl, hvs⟩)) hs with
+                      ⟨_, _, _, _, hEq⟩ | ⟨k1, k2, hlt, σ1, hst1, hst2⟩ | ⟨k1, k2, hlt, σ1, hst1, hst2⟩
+                    · cases hEq
+                    · rcases ihC.2.1 k1 (by omega) (.lit (.bool true)) σ1 (.lit _) hst1 with
+                        ⟨hσ1, _, _, hEq1, M1, L1, hM1, hag1, hagL1, hMatch1, hevC⟩
+                      rw [hn1] at hEq1; rcases Option.some.injEq _ _ |>.mp hEq1 with hP1; cases hP1
+                      have hMT : StateMatches M1 L1 (withPath st1' (.isTrue svc)) ρ σ1 :=
+                        hMatch1.of_eq (symWf_withPath hwf1' (c := .isTrue svc) hbc') rfl rfl rfl rfl
+                          ⟨hMatch1.path_holds, evalSVal_lit_iff_id.mp hevC⟩
+                      rcases (ihGo (by subst hSz; simp +arith) hM1 hσ1 hMT hT hObsT).2.2 k2 (by omega) lbl vs σ' hvs hst2 with
+                        ⟨hσ', j, hj, hjlbl, M2, L2, ρJ, hM2, hag2, hagL2, hMatchJ, hEvJ⟩
+                      exact ⟨hσ', j, List.mem_append_left _ hj, hjlbl, M2, L2, ρJ, hM2,
+                        fun id hid => (hag2 id (Nat.lt_of_lt_of_le hid hw1.sym_le)).trans (hag1 id hid),
+                        fun k hk => (hagL2 k (Nat.lt_of_lt_of_le hk hnw1.loc_le)).trans (hagL1 k hk),
+                        hMatchJ, hEvJ⟩
+                    · rcases ihC.2.1 k1 (by omega) (.lit (.bool false)) σ1 (.lit _) hst1 with
+                        ⟨hσ1, _, _, hEq1, M1, L1, hM1, hag1, hagL1, hMatch1, hevC⟩
+                      rw [hn1] at hEq1; rcases Option.some.injEq _ _ |>.mp hEq1 with hP1; cases hP1
+                      have hME : StateMatches M1 L1 stEIn ρ σ1 :=
+                        hMatch1.of_eq hwfEIn rfl rfl rfl rfl ⟨hMatch1.path_holds, evalSVal_lit_iff_id.mp hevC⟩
+                      rcases (ihGo (by subst hSz; simp +arith) hM1 hσ1 hME hE hObsE).2.2 k2 (by omega) lbl vs σ' hvs hst2 with
+                        ⟨hσ', j, hj, hjlbl, M2, L2, ρJ, hM2, hag2, hagL2, hMatchJ, hEvJ⟩
+                      exact ⟨hσ', j, List.mem_append_right _ hj, hjlbl, M2, L2, ρJ, hM2,
+                        fun id hid => (hag2 id (Nat.lt_of_lt_of_le (Nat.lt_of_lt_of_le hid hw1.sym_le) hwT.sym_le)).trans (hag1 id hid),
+                        fun k hk => (hagL2 k (Nat.lt_of_lt_of_le hk hnw1.loc_le)).trans (hagL1 k hk),
+                        hMatchJ, hEvJ⟩
     | cellNew e1 =>
       simp only [vcgenJ] at hvc
       cases h1 : vcgenJ env st e1 with
@@ -11984,11 +10751,13 @@ theorem vcgenJ_sound_step {Δ : AdtEnv} {Φ : FunEnv} {env : VcgEnv}
         | none => simp [hE] at hvc
         | some resE =>
           simp only [hE] at hvc
-          have hwE := vcgenJ_wf hMatch.wf hMatch.locWf hE
-          have hHitsWf : ∀ hit ∈ resE.jumps.filter (fun j => j.lbl == lbl),
-              VcJumpWf st resE.nextSym resE.obs hit :=
-            fun hit hhit => hwE.jumps_wf hit (List.mem_filter.mp hhit).1
-          cases hH : vcgenJHits env st ps jsBody resE.nextSym resE.obs (resE.jumps.filter (fun j => j.lbl == lbl)) with
+          split at hvc
+          · cases hvc
+          · have hwE := vcgenJ_wf hMatch.wf hMatch.locWf hE
+            have hHitsWf : ∀ hit ∈ resE.jumps.filter (fun j => j.lbl == lbl),
+                VcJumpWf st resE.nextSym resE.obs hit :=
+              fun hit hhit => hwE.jumps_wf hit (List.mem_filter.mp hhit).1
+            cases hH : vcgenJHits env st ps jsBody resE.nextSym resE.obs (resE.jumps.filter (fun j => j.lbl == lbl)) with
           | none => simp [hH] at hvc
           | some rH =>
             rcases rH with ⟨hitNormals, hitJumps, ns1, obs1⟩; simp only [hH] at hvc
@@ -12704,7 +11473,8 @@ theorem joinrec_decreases_terminates {Δ : AdtEnv} {Φ : FunEnv}
     (lbl : Ident) (ps : List Ident) (jsBody entryBody : Expr)
     (I : List Expr → Store → Prop) (D : List Expr → Store → Nat)
     (ExitPost : Expr → Store → Prop)
-    (hEntry : ∀ σ0,
+    {σ0 : Store}
+    (hEntry :
       (∃ res σ', (IsValue res ∨ ∃ lbl' vs, lbl' ≠ lbl ∧ (∀ v ∈ vs, IsValue v) ∧ res = .jump lbl' vs) ∧
         Steps Δ Φ entryBody σ0 res σ' ∧ ExitPost res σ') ∨
       (∃ vs0 σ1, (∀ v ∈ vs0, IsValue v) ∧ vs0.length = ps.length ∧
@@ -12713,8 +11483,7 @@ theorem joinrec_decreases_terminates {Δ : AdtEnv} {Φ : FunEnv}
       (∃ res σ', (IsValue res ∨ ∃ lbl' vs', lbl' ≠ lbl ∧ (∀ v ∈ vs', IsValue v) ∧ res = .jump lbl' vs') ∧
         Steps Δ Φ (substMany (ps.zip vs) jsBody) σ res σ' ∧ ExitPost res σ') ∨
       (∃ vs' σ', (∀ v ∈ vs', IsValue v) ∧ vs'.length = ps.length ∧
-        Steps Δ Φ (substMany (ps.zip vs) jsBody) σ (.jump lbl vs') σ' ∧ I vs' σ' ∧ D vs' σ' < D vs σ))
-    (σ0 : Store) :
+        Steps Δ Φ (substMany (ps.zip vs) jsBody) σ (.jump lbl vs') σ' ∧ I vs' σ' ∧ D vs' σ' < D vs σ)) :
     ∃ res σ_end, Steps Δ Φ (.join true lbl ps jsBody entryBody) σ0 res σ_end ∧ ExitPost res σ_end := by
   have hLoop : ∀ (rank : Nat) (vs : List Expr) (σ : Store),
       D vs σ = rank → (∀ v ∈ vs, IsValue v) → vs.length = ps.length → I vs σ →
@@ -12735,7 +11504,7 @@ theorem joinrec_decreases_terminates {Δ : AdtEnv} {Φ : FunEnv}
         rcases ih (D vs' σ') hDec vs' σ' rfl hvs' hlen' hI' with ⟨res, σ_end, hRest, hPost⟩
         refine ⟨res, σ_end, ?_, hPost⟩
         exact steps_trans (steps_join_congr hSteps) (.trans (.joinJumpHitRec hvs' hlen') hRest)
-  rcases hEntry σ0 with
+  rcases hEntry with
     ⟨res, σ', hTerm, hSteps, hPost⟩ | ⟨vs0, σ1, hvs0, hlen0, hSteps, hI0⟩
   · refine ⟨res, σ', ?_, hPost⟩
     rcases hTerm with hv | ⟨lbl', ws, hne, hws, rfl⟩
@@ -12980,6 +11749,11 @@ theorem join_phi_verified_nonvacuous :
              ] } := by
     rw [vcgenJ, hIf]
     simp only [List.filter, beq_self_eq_true, bne_self_eq_false]
+    have hChk : checkForwardJoinHitsTys 1
+        [{ lbl := "$j", args := [.lit (.int 10)], st := withPath st0 (.isTrue (.sym 0)) },
+         { lbl := "$j", args := [.lit (.int 20)], st := { st0 with path := .and st0.path (.isFalse (.sym 0)) } }] =
+        true := rfl
+    simp only [List.length, hChk, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
     rw [vcgenJHits]
     simp only [List.length, bne_self_eq_false, List.zip]
     rw [hAdd _ (.lit (.int 10)) rfl]
@@ -13087,17 +11861,16 @@ theorem joinrec_local_cell_break_verified_nonvacuous :
   let svCond : SVal := .bin .ltInt (.sym 0) (.lit (.int 1))
   let pThen : SForm := .and pLoop (.isTrue svCond)
   let pElse : SForm := .and pLoop (.isFalse svCond)
-  let obDec : SForm := .imp pThen (.isTrue (.bin .geInt (.bin .sub (.lit (.int 1)) (.sym 0)) (.lit (.int 0))))
   let obSet : SForm := .imp pThen (.hasTy (.lit (.int 1)) .int)
   let obBrk : SForm := .imp pThen (.isTrue (.bin .geInt (.lit (.int 1)) (.lit (.int 0))))
   let stBrkExit : SymState :=
     { nextSym := 1, nextLoc := 1, vars := [("c", .loc 0)],
       cells := [(0, .lit (.int 1)), (0, .sym 0), (0, .lit (.int 0))], cellTys := [(0, .int)],
-      path := pThen, obs := [obSet, obDec, obInv0, ob0] }
+      path := pThen, obs := [obSet, obInv0, ob0] }
   let stElseExit : SymState :=
     { nextSym := 1, nextLoc := 1, vars := [("c", .loc 0)],
       cells := [(0, .sym 0), (0, .lit (.int 0))], cellTys := [(0, .int)],
-      path := pElse, obs := [obSet, obDec, obInv0, ob0] }
+      path := pElse, obs := [obSet, obInv0, ob0] }
   let pMerged : SForm :=
     .and (.and .tt (.and (.hasTy (.sym 1) .int) .tt))
       (.or (.and pElse (.and (.and (.eq (.sym 1) (.sym 0)) .tt) .tt))
@@ -13105,7 +11878,7 @@ theorem joinrec_local_cell_break_verified_nonvacuous :
   let stAfter : SymState :=
     { nextSym := 2, nextLoc := 1, vars := [("c", .loc 0)],
       cells := [(0, .sym 1)], cellTys := [(0, .int)],
-      path := pMerged, obs := [obBrk, obSet, obDec, obInv0, ob0] }
+      path := pMerged, obs := [obBrk, obSet, obInv0, ob0] }
   have hNew : vcgenJ bodyEnv st0 (.cellNew (.lit (.int 0))) =
       some { normal := some ({ st1 with vars := [] }, .loc 0), jumps := [], nextSym := 0, obs := [ob0] } := by
     rw [vcgenJ, vcgenJ_lit_eq bodyEnv st0 (.int 0) rfl]; rfl
@@ -13115,48 +11888,33 @@ theorem joinrec_local_cell_break_verified_nonvacuous :
     simp only [List.isEmpty, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
     rw [vcgenJ_lit_eq bodyEnv stLE (.int 1) rfl]; rfl
   have hThen : vcgenJ bodyEnv
-      { stLE with path := pThen, obs := [obDec, obInv0, ob0] }
+      { stLE with path := pThen, obs := [obInv0, ob0] }
       (.block [.cellSet (.var "c") (.lit (.int 1)), .jump "$brk" []]) =
       some { normal := none, jumps := [{ lbl := "$brk", args := [], st := stBrkExit }],
-             nextSym := 1, obs := [obSet, obDec, obInv0, ob0] } := by
-    have hSet : vcgenJ bodyEnv { stLE with path := pThen, obs := [obDec, obInv0, ob0] }
+             nextSym := 1, obs := [obSet, obInv0, ob0] } := by
+    have hSet : vcgenJ bodyEnv { stLE with path := pThen, obs := [obInv0, ob0] }
         (.cellSet (.var "c") (.lit (.int 1))) =
         some { normal := some (stBrkExit, .lit .unit), jumps := [], nextSym := 1,
-               obs := [obSet, obDec, obInv0, ob0] } := by
+               obs := [obSet, obInv0, ob0] } := by
       rw [vcgenJ, vcgenJ_var_eq bodyEnv _ "c" (.loc 0) rfl]
       simp only [List.isEmpty, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
       rw [vcgenJ_lit_eq bodyEnv _ (.int 1) rfl]; rfl
     rw [vcgenJ, vcgenJBlock, hSet]
     simp only [List.isEmpty, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
     rw [vcgenJBlock, vcgenJ_jump_nil_eq]
-  have hLoopIf : vcgenJLoopIf bodyEnv st1 stLE "$loop" [] jc
-      (.bin .ltInt (.cellGet (.var "c")) (.lit (.int 1)))
-      (.block [.cellSet (.var "c") (.lit (.int 1)), .jump "$brk" []])
-      (.jump "$after" []) =
-      some (none,
-            [{ lbl := "$brk", args := [], st := stBrkExit },
-             { lbl := "$after", args := [], st := stElseExit }],
-            1, [obSet, obDec, obInv0, ob0]) := by
-    have hPreDec : checkLoopPreDec (withPath stLE (.isTrue svCond)) jc.dec =
-        some ({ stLE with path := pThen, obs := [obDec, obInv0, ob0] },
-              some (Ty.int, SVal.bin .sub (.lit (.int 1)) (.sym 0))) := by
-      unfold checkLoopPreDec
-      dsimp only [jc]
-      rw [vcgenPure_bin_lit_cellGet _ .sub (.int 1) "c" 0 (.sym 0) rfl rfl rfl
-            (by decide) (by decide) rfl rfl]
-      rfl
-    rw [vcgenJLoopIf, hCond]
-    simp only [List.isEmpty, Bool.not_true, Bool.false_eq_true, bne_self_eq_false, ↓reduceIte]
-    have hStLE : ({ nextSym := 1, nextLoc := stLE.nextLoc, vars := stLE.vars,
-                    cells := stLE.cells, cellTys := stLE.cellTys,
-                    path := stLE.path, obs := [obInv0, ob0] } : SymState) = stLE := rfl
-    rw [hStLE, hPreDec]
-    dsimp only
+  have hIf : vcgenJ bodyEnv stLE
+      (.if_ (.bin .ltInt (.cellGet (.var "c")) (.lit (.int 1)))
+        (.block [.cellSet (.var "c") (.lit (.int 1)), .jump "$brk" []])
+        (.jump "$after" [])) =
+      some { normal := none,
+             jumps := [{ lbl := "$brk", args := [], st := stBrkExit },
+                       { lbl := "$after", args := [], st := stElseExit }],
+             nextSym := 1, obs := [obSet, obInv0, ob0] } := by
+    rw [vcgenJ, hCond]
+    simp only [List.isEmpty, Bool.not_true, Bool.false_eq_true, ↓reduceIte, withPath]
     rw [hThen]
-    simp only [List.filter, (by decide : ("$brk" == "$loop") = false),
-      (by decide : ("$brk" != "$loop") = true), checkJoinLoopBackHits]
-    rw [vcgenJ_jump_nil_eq]
-    rfl
+    dsimp only
+    rw [vcgenJ_jump_nil_eq]; rfl
   have hLoop : vcgenJ bodyEnv st1
       (.join true "$loop" []
         (.if_ (.bin .ltInt (.cellGet (.var "c")) (.lit (.int 1)))
@@ -13166,7 +11924,7 @@ theorem joinrec_local_cell_break_verified_nonvacuous :
       some { normal := none,
              jumps := [{ lbl := "$brk", args := [], st := stBrkExit },
                        { lbl := "$after", args := [], st := stElseExit }],
-             nextSym := 1, obs := [obBrk, obSet, obDec, obInv0, ob0] } := by
+             nextSym := 1, obs := [obBrk, obSet, obInv0, ob0] } := by
     have hChkE : checkJoinLoopEntryHits st1 [] jc 0 [ob0] [{ lbl := "$loop", args := [], st := st1 }] =
         some [obInv0, ob0] := by
       unfold checkJoinLoopEntryHits
@@ -13182,6 +11940,13 @@ theorem joinrec_local_cell_break_verified_nonvacuous :
               .bin .geInt (.sym 0) (.lit (.int 0))) :=
       vcgenPure_bin_cellGet_lit _ .geInt "c" 0 (.sym 0) (.int 0) rfl rfl rfl
         (by decide) (by decide) rfl rfl
+    have hSampleDec : sampleLoopHeaderDec stLE jc.dec =
+        some (stLE, some (Ty.int, SVal.bin .sub (.lit (.int 1)) (.sym 0))) := by
+      unfold sampleLoopHeaderDec
+      dsimp only [jc]
+      rw [vcgenPure_bin_lit_cellGet _ .sub (.int 1) "c" 0 (.sym 0) rfl rfl rfl
+            (by decide) (by decide) rfl rfl]
+      rfl
     rw [vcgenJ]
     simp only [bodyEnv, beq_self_eq_true, ↓reduceIte, List.length]
     rw [vcgenJ_jump_nil_eq]
@@ -13192,9 +11957,9 @@ theorem joinrec_local_cell_break_verified_nonvacuous :
     dsimp only [allocFreshJoinParams, jc]
     rw [hInvH]
     dsimp only [withPath]
-    have hChkBrk : checkJoinLoopBrkMisses stLE.vars jc 1 [obSet, obDec, obInv0, ob0]
+    have hChkBrk : checkJoinLoopBrkMisses stLE.vars jc 1 [obSet, obInv0, ob0]
         [{ lbl := "$brk", args := [], st := stBrkExit }, { lbl := "$after", args := [], st := stElseExit }] =
-        some [obBrk, obSet, obDec, obInv0, ob0] := by
+        some [obBrk, obSet, obInv0, ob0] := by
       unfold checkJoinLoopBrkMisses
       simp only [jc, beq_self_eq_true, ↓reduceIte]
       rw [vcgenPure_bin_cellGet_lit _ .geInt "c" 0 (.lit (.int 1)) (.int 0) rfl rfl rfl
@@ -13214,8 +11979,12 @@ theorem joinrec_local_cell_break_verified_nonvacuous :
                      path := (st0.path.and (SForm.hasTy (SVal.sym 0) Ty.int)).and
                        (SForm.isTrue (SVal.bin BinOp.geInt (SVal.sym 0) (SVal.lit (Lit.int 0)))),
                      obs := stLE.obs } : SymState) = stLE := rfl
-    rw [hEnv', hJc', hStLE', hLoopIf]
+    rw [hEnv', hJc', hStLE', hSampleDec]
     dsimp only
+    rw [hIf]
+    simp only [List.filter, (by decide : ("$brk" == "$loop") = false),
+      (by decide : ("$after" == "$loop") = false), (by decide : ("$brk" != "$loop") = true),
+      (by decide : ("$after" != "$loop") = true), checkJoinLoopBackHits]
     rw [hChkBrk]; rfl
   have hBrk : vcgenJ bodyEnv st1
       (.join false "$brk" [] (.jump "$after" [])
@@ -13227,12 +11996,14 @@ theorem joinrec_local_cell_break_verified_nonvacuous :
       some { normal := none,
              jumps := [
                { lbl := "$after", args := [], st := stElseExit },
-               { lbl := "$after", args := [], st := { stBrkExit with obs := [obBrk, obSet, obDec, obInv0, ob0] } }
+               { lbl := "$after", args := [], st := { stBrkExit with obs := [obBrk, obSet, obInv0, ob0] } }
              ],
-             nextSym := 1, obs := [obBrk, obSet, obDec, obInv0, ob0] } := by
+             nextSym := 1, obs := [obBrk, obSet, obInv0, ob0] } := by
     rw [vcgenJ, hLoop]
     simp only [List.filter, beq_self_eq_true, bne_self_eq_false,
-      (by decide : ("$after" == "$brk") = false), (by decide : ("$after" != "$brk") = true)]
+      (by decide : ("$after" == "$brk") = false), (by decide : ("$after" != "$brk") = true),
+      checkForwardJoinHitsTys, List.length, List.mapM, List.all, Bool.false_eq_true,
+      ↓reduceIte]
     rw [vcgenJHits]
     simp only [List.length, bne_self_eq_false, List.zip]
     rw [vcgenJ_jump_nil_eq]
@@ -13247,9 +12018,11 @@ theorem joinrec_local_cell_break_verified_nonvacuous :
               (.jump "$after" []))
             (.jump "$loop" [])))) =
       some { normal := some (stAfter, .lit .unit), jumps := [], nextSym := 2,
-             obs := [obBrk, obSet, obDec, obInv0, ob0] } := by
+             obs := [obBrk, obSet, obInv0, ob0] } := by
     rw [vcgenJ, hBrk]
-    simp only [List.filter, beq_self_eq_true, bne_self_eq_false]
+    simp only [List.filter, beq_self_eq_true, bne_self_eq_false,
+      checkForwardJoinHitsTys, List.length, List.mapM, List.all, List.zip,
+      Bool.false_eq_true, ↓reduceIte]
     rw [vcgenJHits]
     simp only [List.length, bne_self_eq_false, List.zip]
     rw [vcgenJ_lit_eq bodyEnv _ .unit rfl]
@@ -13272,7 +12045,7 @@ theorem joinrec_local_cell_break_verified_nonvacuous :
           .cellGet (.var "c")
         ])) =
       some { normal := some ({ stAfter with vars := [] }, .sym 1), jumps := [], nextSym := 2,
-             obs := [obBrk, obSet, obDec, obInv0, ob0] } := by
+             obs := [obBrk, obSet, obInv0, ob0] } := by
     rw [vcgenJ, hNew]
     simp only [List.isEmpty, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
     rw [vcgenJ, vcgenJBlock, hAfter]
@@ -13295,7 +12068,7 @@ theorem joinrec_local_cell_break_verified_nonvacuous :
         ens := .bin .geInt (.var "__res") (.lit (.int 0)), retTy := .int } =
       some [
         .imp pMerged (.isTrue (.bin .geInt (.sym 1) (.lit (.int 0)))),
-        obBrk, obSet, obDec, obInv0, ob0
+        obBrk, obSet, obInv0, ob0
       ] := by
     unfold verifyFn
     simp only [List.length, bne_self_eq_false, ↓reduceIte, initFnSymState, List.foldlM,
@@ -13308,7 +12081,7 @@ theorem joinrec_local_cell_break_verified_nonvacuous :
   refine ⟨_, hVerify, ?_⟩
   intro ob hob M hM
   simp only [List.mem_cons, List.not_mem_nil, or_false] at hob
-  rcases hob with rfl | rfl | rfl | rfl | rfl | rfl
+  rcases hob with rfl | rfl | rfl | rfl | rfl
   · simp only [pMerged, pElse, pThen, pLoop, st0, svCond, evalSForm, evalSVal, evalBinOp]
     rintro ⟨_, hDisj⟩
     rcases hDisj with ⟨⟨⟨⟨_, _⟩, hGe0⟩, _⟩, ⟨⟨w, hM1, hM0⟩, _⟩, _⟩ | ⟨_, ⟨⟨w, hM1, hLit1⟩, _⟩, _⟩
@@ -13316,20 +12089,6 @@ theorem joinrec_local_cell_break_verified_nonvacuous :
     · simp only [Option.some.injEq] at hLit1; subst hLit1; rw [hM1]; rfl
   · simp only [obBrk, evalSForm, evalSVal, evalBinOp]; intro _; rfl
   · simp only [obSet, evalSForm, evalSVal, valHasTy]; intro _; exact ⟨.lit (.int 1), rfl, ⟨1, rfl⟩⟩
-  · simp only [obDec, pThen, pLoop, st0, svCond, evalSForm, evalSVal, evalBinOp, valHasTy]
-    rintro ⟨⟨⟨_, ⟨w, hM0, ⟨n, rfl⟩⟩⟩, hGe0⟩, hLt1⟩
-    rw [hM0] at hGe0 hLt1 ⊢
-    simp only [Option.some.injEq, Expr.lit.injEq, Lit.bool.injEq, decide_eq_true_eq] at hGe0 hLt1 ⊢
-    have hZero : n = 0 := by
-      have h1 : (0 : Int) ≤ n.toInt := by
-        have h0 : (0 : Int64).toInt = 0 := rfl
-        rw [← h0]; exact Int64.le_iff_toInt_le.mp hGe0
-      have h2 : n.toInt < (1 : Int) := by
-        have h1' : (1 : Int64).toInt = 1 := rfl
-        rw [← h1']; exact Int64.lt_iff_toInt_lt.mp hLt1
-      have h0 : (0 : Int64).toInt = 0 := rfl
-      exact Int64.toInt_inj.mp (by omega)
-    subst hZero; decide
   · simp only [obInv0, evalSForm, evalSVal, evalBinOp]; intro _; rfl
   · simp only [ob0, evalSForm, evalSVal, valHasTy]; intro _; exact ⟨.lit (.int 0), rfl, ⟨0, rfl⟩⟩
 
@@ -13497,7 +12256,9 @@ theorem broken_joinrec_break_invariant_refuted :
                      path := (st0.path.and (SForm.hasTy (SVal.sym 0) Ty.int)).and
                        (SForm.isTrue (SVal.bin BinOp.eqInt (SVal.sym 0) (SVal.lit (Lit.int 0)))),
                      obs := stLE.obs } : SymState) = stLE := rfl
-    rw [hEnv', hJc', hStLE', hIf]
+    rw [hEnv', hJc', hStLE']
+    dsimp only [sampleLoopHeaderDec, jc]
+    rw [hIf]
     simp only [List.filter, (by decide : ("$brk" == "$loop") = false),
       (by decide : ("$after" == "$loop") = false), (by decide : ("$brk" != "$loop") = true),
       (by decide : ("$after" != "$loop") = true), checkJoinLoopBackHits]
@@ -13517,7 +12278,9 @@ theorem broken_joinrec_break_invariant_refuted :
              nextSym := 1, obs := [obBrk, obSet, obInv0, ob0] } := by
     rw [vcgenJ, hLoop]
     simp only [List.filter, beq_self_eq_true, bne_self_eq_false,
-      (by decide : ("$after" == "$brk") = false), (by decide : ("$after" != "$brk") = true)]
+      (by decide : ("$after" == "$brk") = false), (by decide : ("$after" != "$brk") = true),
+      checkForwardJoinHitsTys, List.length, List.mapM, List.all, Bool.false_eq_true,
+      ↓reduceIte]
     rw [vcgenJHits]
     simp only [List.length, bne_self_eq_false, List.zip]
     rw [vcgenJ_jump_nil_eq]
@@ -13541,7 +12304,9 @@ theorem broken_joinrec_break_invariant_refuted :
                .lit .unit),
              jumps := [], nextSym := 2, obs := [obBrk, obSet, obInv0, ob0] } := by
     rw [vcgenJ, hBrk]
-    simp only [List.filter, beq_self_eq_true, bne_self_eq_false]
+    simp only [List.filter, beq_self_eq_true, bne_self_eq_false,
+      checkForwardJoinHitsTys, List.length, List.mapM, List.all, List.zip,
+      Bool.false_eq_true, ↓reduceIte]
     rw [vcgenJHits]
     simp only [List.length, bne_self_eq_false, List.zip]
     rw [vcgenJ_lit_eq bodyEnv _ .unit rfl]
@@ -13729,7 +12494,43 @@ def runVcgSelfCheck : Except String String := do
   | some _ => throw "VCG self-check failed: escaping jump was not rejected fail-closed"
   | none => pure ()
 
-  return "VERIFIED VCG SELF-CHECK OK (11/11 checks: safeDiv, maskedShift32, shortCircuitAnd, fail-closed Float/unannotatedWhile/aliasedCellCall, distinctCellCall, joinPhi, joinrecBreak, fail-closed unannotatedJoinrec/escapingJump; backed by machine-checked vcgenJ_sound_step, vcgen_sound, verifyFn_sound, while_decreases_terminates, joinrec_decreases_terminates)"
+  -- 12. Negative (fail-closed): symbolic `Int` arg passed to `joinrec` with `(param-tys bool)` MUST return `none`
+  let badParamEnv : VcgEnv :=
+    { joinLoops := fun lbl => if lbl == "$loop" then
+        some { inv := .lit (.bool true), dec := none, brkLabel := none, paramTys := [.bool] }
+      else none }
+  match verifyFn badParamEnv
+      { name := "badParamTy", params := [("x", .int)], retTy := .int,
+        body := .join true "$loop" ["b"] (.lit (.int 0)) (.jump "$loop" [.var "x"]) }
+      { params := [("x", .int)], req := .lit (.bool true), ens := .lit (.bool true), retTy := .int } with
+  | some _ => throw "VCG self-check failed: mismatched joinrec param-tys was not rejected fail-closed"
+  | none => pure ()
+
+  -- 13. Negative (fail-closed): forward `join` with conflicting arg types (`Int` vs `Bool`) MUST return `none`
+  match verifyFn {}
+      { name := "badFwdJoin", params := [("b", .bool)], retTy := .int,
+        body := .join false "$j" ["x"] (.lit (.int 1))
+                  (.if_ (.var "b") (.jump "$j" [.lit (.int 10)]) (.jump "$j" [.lit (.bool true)])) }
+      { params := [("b", .bool)], req := .lit (.bool true), ens := .lit (.bool true), retTy := .int } with
+  | some _ => throw "VCG self-check failed: conflicting forward join arg types were not rejected fail-closed"
+  | none => pure ()
+
+  -- 14. Positive: outer `if` wrapping `joinPhi` preserves phi symbol types and equalities
+  let nestedIfJoinFd : FunDef :=
+    { name := "ifNestedJoinPhi", params := [("a", .bool), ("b", .bool)], retTy := .int,
+      body := .if_ (.var "a")
+                (.join false "$j" ["x"] (.bin .add (.var "x") (.lit (.int 1)))
+                  (.if_ (.var "b") (.jump "$j" [.lit (.int 10)]) (.jump "$j" [.lit (.int 20)])))
+                (.lit (.int 30)) }
+  let nestedIfJoinFc : FnContract :=
+    { params := nestedIfJoinFd.params, req := .lit (.bool true),
+      ens := .bin .geInt (.var "__res") (.lit (.int 11)), retTy := .int }
+  match verifyFn {} nestedIfJoinFd nestedIfJoinFc with
+  | none => throw "VCG self-check failed: outer if wrapping joinPhi returned none"
+  | some obs =>
+    if obs.isEmpty then throw "VCG self-check failed: outer if wrapping joinPhi produced 0 obligations"
+
+  return "VERIFIED VCG SELF-CHECK OK (14/14 checks: safeDiv, maskedShift32, shortCircuitAnd, fail-closed Float/unannotatedWhile/aliasedCellCall, distinctCellCall, joinPhi, joinrecBreak, fail-closed unannotatedJoinrec/escapingJump/mismatchedParamTys/conflictingForwardJoinTys, ifNestedJoinPhi; backed by machine-checked vcgenJ_sound_step, vcgen_sound, verifyFn_sound, while_decreases_terminates, joinrec_decreases_terminates)"
 
 /-! ## Part 9: Live Compiler `.sdrcore` Cross-Verification (`sidra-check --verify-vcg <file.sdrcore>`) -/
 
@@ -14304,8 +13105,10 @@ def svalToSmt2 : SVal → Option String
     some s!"(ite {sc} {st} {se})"
   | .getTag _ => none
 
-/-- Export an `SForm` to SMT-LIB2 syntax. -/
-def sformToSmt2 : SForm → Option String
+/-- Export an `SForm` to SMT-LIB2 syntax under a consistent symbol-type map,
+    verifying `.hasTy v ty` statically against `inferSValTyMap tyMap v` (fail-closed `none`
+    on any sort/type mismatch instead of erasing `.hasTy` to `true`). -/
+def sformToSmt2With (tyMap : List (SymId × Ty)) : SForm → Option String
   | .tt => some "true"
   | .ff => some "false"
   | .isTrue v => svalToSmt2 v
@@ -14316,15 +13119,24 @@ def sformToSmt2 : SForm → Option String
     | .div | .rem | .div64 | .rem64 => some s!"(not (= {s} #x0000000000000000))"
     | _ => some "true"
   | .hasTy v ty =>
-    match ty with
-    | .char => do let s ← svalToSmt2 v; some s!"(bvult {s} #x00000100)"
-    | .int | .int64 | .bool | .void => some "true"
-    | _ => some "false"
+    match inferSValTyMap tyMap v with
+    | some inferredTy =>
+      if scalarTyEq inferredTy ty then
+        match ty with
+        | .char => do let s ← svalToSmt2 v; some s!"(bvult {s} #x00000100)"
+        | .int | .int64 | .bool | .void => some "true"
+        | _ => none
+      else none
+    | none => none
   | .eq v1 v2 => do let s1 ← svalToSmt2 v1; let s2 ← svalToSmt2 v2; some s!"(= {s1} {s2})"
-  | .not p => do let sp ← sformToSmt2 p; some s!"(not {sp})"
-  | .and p q => do let sp ← sformToSmt2 p; let sq ← sformToSmt2 q; some s!"(and {sp} {sq})"
-  | .or p q => do let sp ← sformToSmt2 p; let sq ← sformToSmt2 q; some s!"(or {sp} {sq})"
-  | .imp p q => do let sp ← sformToSmt2 p; let sq ← sformToSmt2 q; some s!"(=> {sp} {sq})"
+  | .not p => do let sp ← sformToSmt2With tyMap p; some s!"(not {sp})"
+  | .and p q => do let sp ← sformToSmt2With tyMap p; let sq ← sformToSmt2With tyMap q; some s!"(and {sp} {sq})"
+  | .or p q => do let sp ← sformToSmt2With tyMap p; let sq ← sformToSmt2With tyMap q; some s!"(or {sp} {sq})"
+  | .imp p q => do let sp ← sformToSmt2With tyMap p; let sq ← sformToSmt2With tyMap q; some s!"(=> {sp} {sq})"
+
+/-- Export an `SForm` to SMT-LIB2 syntax using types collected from the formula itself. -/
+def sformToSmt2 (f : SForm) : Option String :=
+  sformToSmt2With (collectSymTys f) f
 
 private def collectSValSyms : SVal → List SymId
   | .lit _ | .loc _ => []
@@ -14349,22 +13161,30 @@ private def tyToSmtSort : Ty → String
 
 /-- Emit a self-contained SMT-LIB2 validity query (`(assert (not ob))` + `(check-sat)`)
     for an obligation `ob : SForm` produced by `CoreSidra.VCG`.
-    Fail-closed (`none`) whenever any symbol lacks an explicit modeled scalar `.hasTy` constraint
-    in `ob` (never silently defaults missing sorts to `.int`). -/
+    Fail-closed (`none`) whenever any symbol lacks an explicit modeled scalar `.hasTy` constraint,
+    has conflicting `.hasTy` declarations, or fails static `.hasTy` sort consistency. -/
 def emitObSmt2 (ob : SForm) : Option String := do
-  let body ← sformToSmt2 ob
-  let rawSyms := collectSFormSyms ob
-  let uniqueSyms := rawSyms.foldl (fun acc id => if acc.contains id then acc else acc ++ [id]) []
   let tyMap := collectSymTys ob
-  let decls ← uniqueSyms.mapM fun id =>
+  -- Reject conflicting `.hasTy` annotations for the same symbol ID fail-closed
+  let consistent := tyMap.all fun (id, ty) =>
+    isModeledScalarTy ty &&
     match tyMap.find? (·.1 == id) with
-    | some (_, ty) =>
-      if isModeledScalarTy ty then
-        some s!"(declare-const sym_{id} {tyToSmtSort ty})"
-      else none
-    | none => none
-  let header := "(set-logic QF_BV)\n" ++ String.intercalate "\n" decls
-  some s!"{header}\n(assert (not {body}))\n(check-sat)\n"
+    | some (_, ty0) => scalarTyEq ty ty0
+    | none => false
+  if !consistent then none
+  else
+    let body ← sformToSmt2With tyMap ob
+    let rawSyms := collectSFormSyms ob
+    let uniqueSyms := rawSyms.foldl (fun acc id => if acc.contains id then acc else acc ++ [id]) []
+    let decls ← uniqueSyms.mapM fun id =>
+      match tyMap.find? (·.1 == id) with
+      | some (_, ty) =>
+        if isModeledScalarTy ty then
+          some s!"(declare-const sym_{id} {tyToSmtSort ty})"
+        else none
+      | none => none
+    let header := "(set-logic QF_BV)\n" ++ String.intercalate "\n" decls
+    some s!"{header}\n(assert (not {body}))\n(check-sat)\n"
 
 /- Normalize `(apply-dir "intToI64" [e])` and `(apply-dir "i64ToInt" [e])` intrinsic calls
    from dumped `.sdrcore` into first-class `UnOp.intToI64` / `UnOp.i64ToInt` nodes. -/
@@ -14497,7 +13317,7 @@ end
 mutual
 private def collectJoinBrkLabels : Expr → List (Ident × Ident)
   | .join false afterNm [] afterBody (.join false brkNm [] (.jump afterNm' []) (.join true loopNm _ jsBody entryBody)) =>
-    let here := if afterNm == afterNm' then [(loopNm, brkNm)] else []
+    let here := if afterNm == afterNm' && brkNm != loopNm && brkNm != afterNm then [(loopNm, brkNm)] else []
     here ++ collectJoinBrkLabels afterBody ++ collectJoinBrkLabels jsBody ++ collectJoinBrkLabels entryBody
   | .join _ _ _ jsBody entryBody =>
     collectJoinBrkLabels jsBody ++ collectJoinBrkLabels entryBody
@@ -14522,6 +13342,40 @@ private def collectJoinBrkLabelsArms : List (Pat × Expr) → List (Ident × Ide
   | [] => []
   | (_, e) :: rest => collectJoinBrkLabels e ++ collectJoinBrkLabelsArms rest
 end
+
+/- Collect all recursive `joinrec` binder labels occurring in a function body to detect
+   ambiguous duplicate loop labels within the same function (fail-closed). -/
+mutual
+private def collectJoinRecLabels : Expr → List Ident
+  | .join true lbl _ jsBody entryBody =>
+    lbl :: (collectJoinRecLabels jsBody ++ collectJoinRecLabels entryBody)
+  | .join false _ _ jsBody entryBody =>
+    collectJoinRecLabels jsBody ++ collectJoinRecLabels entryBody
+  | .jump _ args => collectJoinRecLabelsList args
+  | .un _ e | .cellNew e | .cellGet e | .getTag e | .spawn e | .await e | .lam _ _ _ e =>
+    collectJoinRecLabels e
+  | .bin _ e1 e2 | .let_ _ e1 e2 | .cellSet e1 e2 | .while_ e1 e2 =>
+    collectJoinRecLabels e1 ++ collectJoinRecLabels e2
+  | .if_ c t e =>
+    collectJoinRecLabels c ++ collectJoinRecLabels t ++ collectJoinRecLabels e
+  | .block es | .tuple es | .makeData _ _ es | .concPrim _ es | .applyDir _ es =>
+    collectJoinRecLabelsList es
+  | .apply f es => collectJoinRecLabels f ++ collectJoinRecLabelsList es
+  | .match_ s arms => collectJoinRecLabels s ++ collectJoinRecLabelsArms arms
+  | _ => []
+
+private def collectJoinRecLabelsList : List Expr → List Ident
+  | [] => []
+  | e :: es => collectJoinRecLabels e ++ collectJoinRecLabelsList es
+
+private def collectJoinRecLabelsArms : List (Pat × Expr) → List Ident
+  | [] => []
+  | (_, e) :: rest => collectJoinRecLabels e ++ collectJoinRecLabelsArms rest
+end
+
+private def findFirstDupIdent : List Ident → Option Ident
+  | [] => none
+  | x :: rest => if rest.contains x then some x else findFirstDupIdent rest
 
 /-- Cross-verify a live `.sdrcore` program emitted by `sidra verify --dump-core`
     through our machine-checked `VCG.verifyFn`, returning the exact list of
@@ -14587,8 +13441,22 @@ def verifySdrcoreProgram (funs : List FunDef) (_externs : List ExternDecl := [])
       | _ => false
     if !isTrivialMain then
       let fdClean : FunDef := { fd with body := bodyClean }
+      let fnJoinRecLabels := collectJoinRecLabels bodyClean
+      if let some dupLbl := findFirstDupIdent fnJoinRecLabels then
+        throw s!"VCG FAIL-CLOSED: duplicate joinrec label '{dupLbl}' in function '{fd.name}' (ambiguous loop contract binding)"
       let fnBrkMap := collectJoinBrkLabels bodyClean
       let fnJoinContracts := normJoinContracts.filter (fun (f0, _, _, _, _, _) => f0 == fd.name)
+      for (_, lbl, _, _, explicitBrkOpt, _) in fnJoinContracts do
+        match explicitBrkOpt with
+        | some explicitBrk =>
+          if explicitBrk == lbl then
+            throw s!"VCG FAIL-CLOSED: join-contract break label '{explicitBrk}' cannot equal loop label '{lbl}' in function '{fd.name}'"
+          match fnBrkMap.find? (·.1 == lbl) with
+          | some (_, detectedBrk) =>
+            if explicitBrk != detectedBrk then
+              throw s!"VCG FAIL-CLOSED: join-contract break label '{explicitBrk}' conflicts with detected break trampoline '{detectedBrk}' for function '{fd.name}' label '{lbl}'"
+          | none => pure ()
+        | none => pure ()
       let envFn : VcgEnv := {
         envBase with
         joinLoops := fun lbl =>

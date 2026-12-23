@@ -544,18 +544,25 @@ private def parseScopeArrayLayout : SExpr → Except String ScopeArrayLayoutSpec
       ⟨← parseScopeArrayStorage storage, ← expectNat stride, ← offsets.mapM expectNat⟩⟩
   | _ => .error "invalid scoped array layout"
 
-private def parseJoinContractClauses (spec : JoinContractSpec) : List SExpr → Except String JoinContractSpec
+private def parseJoinContractClauses (spec : JoinContractSpec) (seenParamTys : Bool) :
+    List SExpr → Except String JoinContractSpec
   | [] => .ok spec
   | .list (.atom "invariants" :: invs) :: rest => do
     let parsed ← invs.mapM parseExpr
-    parseJoinContractClauses { spec with invariants := spec.invariants ++ parsed } rest
+    parseJoinContractClauses { spec with invariants := spec.invariants ++ parsed } seenParamTys rest
   | .list [.atom "decreases", dec] :: rest => do
-    parseJoinContractClauses { spec with decreases := some (← parseExpr dec) } rest
+    if spec.decreases.isSome then
+      throw "duplicate (decreases ...) clause in join-contract"
+    parseJoinContractClauses { spec with decreases := some (← parseExpr dec) } seenParamTys rest
   | .list [.atom "break", brk] :: rest => do
-    parseJoinContractClauses { spec with brkLabel := some (← expectStr brk) } rest
+    if spec.brkLabel.isSome then
+      throw "duplicate (break ...) clause in join-contract"
+    parseJoinContractClauses { spec with brkLabel := some (← expectStr brk) } seenParamTys rest
   | .list (.atom "param-tys" :: tys) :: rest => do
+    if seenParamTys then
+      throw "duplicate (param-tys ...) clause in join-contract"
     let parsed ← tys.mapM parseTy
-    parseJoinContractClauses { spec with paramTys := parsed } rest
+    parseJoinContractClauses { spec with paramTys := parsed } true rest
   | other :: _ => .error s!"invalid join-contract clause: {repr other}"
 
 private def parseJoinContractEntry (fnName : Ident) : SExpr → Except String JoinContractSpec
@@ -567,7 +574,7 @@ private def parseJoinContractEntry (fnName : Ident) : SExpr → Except String Jo
       label := ← expectStr lbl
       invariants := []
     }
-    parseJoinContractClauses base clauses
+    parseJoinContractClauses base false clauses
   | other => .error s!"invalid join-contract entry: {repr other}"
 
 private def parseFnJoinContracts : SExpr → Except String (List JoinContractSpec)
