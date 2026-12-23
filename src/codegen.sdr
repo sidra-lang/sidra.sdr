@@ -4003,7 +4003,49 @@ def initSingleCguAnalysis(mctx: ModEmitCtx, prog: CoreProgram): Void = {
                     if (arrayGet(hasCallArr, u) != 0) mapInsert(keepSpMap, uName, true);
                     mapInsert(stepsMap, uName, 0);
                     mapInsert(effMap, uName, 2)
-                })
+                });
+                // In freestanding mode `emitGcSafepointPoll` is a no-op, so pure cyclic SCCs
+                // emit zero safepoints/atomics and can soundly carry `memory(none|read) nosync nofree`
+                // (strictly without `willreturn` since termination is not proven).
+                // Ranks 3/4 encode cyclic memory(none)/memory(read); `classifyTermMemEffect` treats
+                // ranks >= 2 as impure so acyclic callers never inherit `willreturn`.
+                if (isFreestandingMode() && !mctx.mcIsLayoutOnly) {
+                    let sccFnsRev: Cell (List (String, FunDef, Int)) = cell Nil;
+                    forEach(sccNodes, u -> {
+                        let uName = vecGetOr(fnNamesVec, u, "");
+                        match mapGet(prog.coreFns, uName) {
+                            Some(fd) -> {
+                                let isExp = isExportedSidraFn(mctx, uName);
+                                let initEff =
+                                    if (uName == "main" || isExp || fnCannotHaveMemAttrs(mctx, fd)) 2
+                                    else match fd.fnFvs { Nil -> 0, Cons(_, _) -> 1 };
+                                mapInsert(effMap, uName, initEff);
+                                sccFnsRev <- Cons((uName, fd, initEff), @sccFnsRev)
+                            },
+                            None -> mapInsert(effMap, uName, 2),
+                        }
+                    });
+                    let sccFns = listRev(@sccFnsRev);
+                    let changed = cell true;
+                    while (@changed) {
+                        changed <- false;
+                        forEach(sccFns, ((uName, fd, baseEff)) -> {
+                            let curEff = match mapGet(effMap, uName) { Some(v) -> v, None -> 2 };
+                            if (curEff < 2) {
+                                let nextEff = maxEffect(baseEff, classifyTermMemEffect(mctx, Some(effMap), fd.fnBody));
+                                if (nextEff > curEff) {
+                                    mapInsert(effMap, uName, nextEff);
+                                    changed <- true
+                                }
+                            }
+                        })
+                    };
+                    forEach(sccFns, ((uName, _, _)) -> {
+                        let eff = match mapGet(effMap, uName) { Some(v) -> v, None -> 2 };
+                        let finalRank = if (eff == 0) 3 else if (eff == 1) 4 else 2;
+                        mapInsert(effMap, uName, finalRank)
+                    })
+                }
             } else match sccNodes {
                 Cons(u, Nil) -> {
                     let uName = vecGetOr(fnNamesVec, u, "");
@@ -4543,12 +4585,9 @@ def emitTopLevelFunctionCore(
 
     let privLinkage =
         if (availExtLinkage) "available_externally hidden "
-        else if (mctx.mcMultiCgu) "hidden "
+        else if (mctx.mcMultiCgu) "dso_local hidden "
         else "internal ";
-    let leafMemAttr =
-        if (fnMemEff == 0) " willreturn memory(none)"
-        else if (fnMemEff == 1) " willreturn memory(read)"
-        else "";
+    let leafMemAttr = formatDedupLeafMemAttr(fnMemEff);
     let x64SimdAttr = formatX64SimdAttr(mctx);
     let paramSigStr = strJoin(listRev(@paramSigPartsRev), ", ");
     if (isExp) {
@@ -5793,8 +5832,10 @@ def formatDedupParams(tys: List String, regs: List String, attrs: List PtrAttrSe
 }
 
 def formatDedupLeafMemAttr(rank: Int): String =
-    if (rank == 0) " willreturn memory(none)"
-    else if (rank == 1) " willreturn memory(read)"
+    if (rank == 0) " willreturn memory(none) nosync nofree"
+    else if (rank == 1) " willreturn memory(read) nosync nofree"
+    else if (rank == 3) " memory(none) nosync nofree"
+    else if (rank == 4) " memory(read) nosync nofree"
     else ""
 
 def isLlvmBareGlobalByte(b: Int): Bool =
@@ -6507,14 +6548,15 @@ def canUseDirectMemcmp(prog: CoreProgram): Bool =
 
 def emitStrEqLenHelper(globalsBuf: Bytes, mctx: ModEmitCtx, useMemcmp: Bool): Void = {
     if (useMemcmp) {
-        bytesPushStr(globalsBuf, "declare i32 @memcmp(ptr, ptr, i64) nounwind willreturn memory(argmem: read)\n")
+        bytesPushStr(globalsBuf, "declare i32 @memcmp(ptr nocapture readonly, ptr nocapture readonly, i64) nounwind willreturn memory(argmem: read) nosync nofree\n")
     };
     let strLenTbaa = tbaaStrLen(mctx);
     let nonNegI64 = rangeMetaNonNegI64(mctx);
     let strLenMeta = ", !tbaa " + strLenTbaa + ", !range " + nonNegI64;
-    let eqAttrs = if (useMemcmp) " nounwind willreturn memory(argmem: read)" else " nounwind";
+    let eqParamAttr = if (useMemcmp && !mctx.mcDebug) "ptr readonly" else "ptr";
+    let eqAttrs = if (useMemcmp) " nounwind willreturn memory(argmem: read) nosync nofree" else " nounwind";
     let x64Attr = formatX64SimdAttr(mctx);
-    bytesPushStr(globalsBuf, "define internal i1 @__sdr_str_eq_len(ptr %a, ptr %b)" + eqAttrs + x64Attr + " {\n");
+    bytesPushStr(globalsBuf, "define internal i1 @__sdr_str_eq_len(" + eqParamAttr + " %a, " + eqParamAttr + " %b)" + eqAttrs + x64Attr + " {\n");
     bytesPushStr(globalsBuf, "entry:\n");
     bytesPushStr(globalsBuf, "  %same = icmp eq ptr %a, %b\n");
     bytesPushStr(globalsBuf, "  br i1 %same, label %ret_true, label %chk_null\n");
@@ -6539,7 +6581,7 @@ def emitStrEqLenHelper(globalsBuf: Bytes, mctx: ModEmitCtx, useMemcmp: Bool): Vo
     if (useMemcmp) {
         bytesPushStr(globalsBuf, "  %pa = getelementptr inbounds i8, ptr %a, i64 8\n");
         bytesPushStr(globalsBuf, "  %pb = getelementptr inbounds i8, ptr %b, i64 8\n");
-        bytesPushStr(globalsBuf, "  %r = call i32 @memcmp(ptr %pa, ptr %pb, i64 %la) nounwind willreturn memory(argmem: read)\n")
+        bytesPushStr(globalsBuf, "  %r = call i32 @memcmp(ptr %pa, ptr %pb, i64 %la) nounwind willreturn memory(argmem: read) nosync nofree\n")
     } else {
         bytesPushStr(globalsBuf, "  %r = call i32 @sdr_str_cmp_len(ptr %a, ptr %b) nounwind\n")
     };
@@ -6564,7 +6606,7 @@ def emitCguTlabHelpers(globalsBuf: Bytes, mctx: ModEmitCtx, useMemcmp: Bool): Vo
     emitStrEqLenHelper(globalsBuf, mctx, useMemcmp);
     let x64Attr = formatX64SimdAttr(mctx);
     // 64-bit word wyhash helper: 64x64 -> 128 unsigned multiply folded via lo ^ hi.
-    let wymixMemAttr = if (mctx.mcDebug) "" else " memory(none)";
+    let wymixMemAttr = if (mctx.mcDebug) "" else " memory(none) nosync nofree";
     bytesPushStr(globalsBuf, "define internal i64 @__sdr_wymix(i64 %a, i64 %b) alwaysinline nounwind willreturn" + wymixMemAttr + x64Attr + " {\n");
     bytesPushStr(globalsBuf, "  %a128 = zext i64 %a to i128\n");
     bytesPushStr(globalsBuf, "  %b128 = zext i64 %b to i128\n");
@@ -6577,7 +6619,8 @@ def emitCguTlabHelpers(globalsBuf: Bytes, mctx: ModEmitCtx, useMemcmp: Bool): Vo
     bytesPushStr(globalsBuf, "}\n");
     // 64-bit word-level wyhash v4 over UTF-8 bytes, strictly in-bounds [0, len),
     // matching `std.hash.hashString` across Native/JS/WasmGC with `memory(argmem: read)`.
-    bytesPushStr(globalsBuf, "define internal i64 @__sdr_str_hash_len(ptr readonly %s) nounwind willreturn memory(argmem: read)" + x64Attr + " {\n");
+    let hashParamAttr = if (mctx.mcDebug) "ptr readonly" else "ptr nocapture readonly";
+    bytesPushStr(globalsBuf, "define internal i64 @__sdr_str_hash_len(" + hashParamAttr + " %s) nounwind willreturn memory(argmem: read) nosync nofree" + x64Attr + " {\n");
     bytesPushStr(globalsBuf, "entry:\n");
     bytesPushStr(globalsBuf, "  %isnull = icmp eq ptr %s, null\n");
     bytesPushStr(globalsBuf, "  br i1 %isnull, label %ret_empty, label %load_len, !prof " + coldProf + "\n");
@@ -6843,13 +6886,10 @@ def emitSidraFnDeclare(out: Bytes, mctx: ModEmitCtx, fd: FunDef, symName: String
         paramSigPartsRev <- Cons(formatSidraFvsParam(mctx, fd, fnMemEff, isExportedFn), @paramSigPartsRev)
     };
     let sigStr = strJoin(listRev(@paramSigPartsRev), ", ");
-    let memAttr =
-        if (isExportedFn) ""
-        else if (fnMemEff == 0) " willreturn memory(none)"
-        else if (fnMemEff == 1) " willreturn memory(read)"
-        else "";
+    let memAttr = if (isExportedFn) "" else formatDedupLeafMemAttr(fnMemEff);
     let ccPrefix = if (useFast) "fastcc " else "";
-    bytesPushStr(out, "declare " + ccPrefix + retPrefix + " " + llvmSym(symName) + "(" + sigStr + ") nounwind" + memAttr + "\n")
+    let declLinkage = if (isExportedFn || !mctx.mcMultiCgu) "" else "dso_local ";
+    bytesPushStr(out, "declare " + declLinkage + ccPrefix + retPrefix + " " + llvmSym(symName) + "(" + sigStr + ") nounwind" + memAttr + "\n")
 }
 
 def collectDirectCalleeFnsInTerm(tm: TaggedTerm, coreFns: Map String FunDef, outSet: Map String Bool): Void = {
@@ -6920,7 +6960,7 @@ def selectAvailExtFnsFromSeeds(
     }
 
 def selectAvailExtFnsForCgu(env: CodegenModuleEnv, isBoot: Bool, cguFnNames: List String, weightMap: Map String Int): List String =
-    if (env.cmeIsLayoutOnly || env.cmeDebug || isFreestandingMode()) Nil
+    if (env.cmeIsLayoutOnly || env.cmeDebug || isFreestandingMode() || env.cmeOpts.coThinLto) Nil
     else {
         let prog = env.cmeProg;
         let ownSet: Map String Bool = mapNew();
@@ -7169,7 +7209,7 @@ pub def emitProgramLlvmIrCgusStreamCached(
             let workBuckets = sortCguPlanBucketsDesc(Cons(bootBucket, rawNonBoot));
             let totalCgus = listLen(workBuckets);
             let env = initCodegenModuleEnv(prog, seed, targetArch, targetOs, exports, noMain, bootSymOpt, debugInfo, opts);
-            let availExtEnabled = !env.cmeIsLayoutOnly && !env.cmeDebug && !isFreestandingMode();
+            let availExtEnabled = !env.cmeIsLayoutOnly && !env.cmeDebug && !isFreestandingMode() && !opts.coThinLto;
             let preCacheCtxOpt: Option CguPreCacheCtx =
                 if (enablePreCache) {
                     let retFpByFn: Map String String = mapNew();

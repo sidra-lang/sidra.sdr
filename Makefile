@@ -11,6 +11,8 @@ BUILD_DIR           := build
 DIST_DIR            ?= dist
 VERSION             ?= dev
 RUNTIME_LIB         := $(BUILD_DIR)/libsidra_runtime.a
+RUNTIME_BC_LIB      := $(BUILD_DIR)/libsidra_runtime_bc.a
+RUNTIME_BC_META     := $(BUILD_DIR)/libsidra_runtime_bc.meta
 RUNTIME_STAGE0_LIB  := $(BUILD_DIR)/libsidra_runtime_stage0.a
 RUNTIME_IOS_LIB     := $(BUILD_DIR)/libsidra_runtime_ios.a
 RUNTIME_IOS_SIM_LIB := $(BUILD_DIR)/libsidra_runtime_ios_sim.a
@@ -23,6 +25,7 @@ COMPILER_SRCS            := $(wildcard src/*.sdr src/*/*.sdr src/*/*/*.sdr src/*
 RUNTIME_SRCS             := $(wildcard runtime/src/*.sdr)
 PAL_C_OBJS               := $(BUILD_DIR)/sdr_pal.o $(BUILD_DIR)/sdr_os_fs.o $(BUILD_DIR)/sdr_os_net.o $(BUILD_DIR)/sdr_os_poll.o $(BUILD_DIR)/sdr_os_proc.o
 RUNTIME_SDR_OBJS         := $(BUILD_DIR)/runtime.o $(BUILD_DIR)/conc.o $(BUILD_DIR)/gc_verify.o $(BUILD_DIR)/sys_fs.o
+RUNTIME_SDR_BC_OBJS      := $(BUILD_DIR)/runtime_bc.o $(BUILD_DIR)/conc_bc.o $(BUILD_DIR)/gc_verify_bc.o $(BUILD_DIR)/sys_fs_bc.o
 ENTRY               := src/sidra.sdr
 PREFIX              ?= $(HOME)/.sidra
 XCODE_DEV           ?= /Applications/Xcode.app/Contents/Developer
@@ -37,7 +40,11 @@ ifeq ($(OS),Windows_NT)
   HOST_LIBS    := -lws2_32 -lbcrypt -ladvapi32 -Wl,/STACK:16777216
   HOST_PTHREAD :=
   EXE_EXT      := .exe
+  ifeq ($(origin AR),default)
+    AR := llvm-ar
+  endif
   AR           ?= llvm-ar
+  BC_AR        ?= $(shell if command -v lld-link >/dev/null 2>&1 || command -v lld-link.exe >/dev/null 2>&1; then for c in llvm-ar llvm-ar-20 llvm-ar-19 llvm-ar-18; do if command -v $$c >/dev/null 2>&1; then echo $$c; break; fi; done; fi)
   PYTHON       ?= $(shell command -v python3 >/dev/null 2>&1 && echo python3 || echo python)
 else ifeq ($(UNAME_S),Darwin)
   HOST_OS      := darwin
@@ -49,6 +56,7 @@ else ifeq ($(UNAME_S),Darwin)
   HOST_PTHREAD := -pthread
   EXE_EXT      :=
   AR           ?= ar
+  BC_AR        ?= $(shell for c in llvm-ar llvm-ar-20 llvm-ar-19 llvm-ar-18 /usr/bin/ar; do if command -v $$c >/dev/null 2>&1 || [ -x "$$c" ]; then echo $$c; break; fi; done)
   PYTHON       ?= python3
 else
   HOST_OS      := linux
@@ -60,8 +68,11 @@ else
   HOST_PTHREAD := -pthread
   EXE_EXT      :=
   AR           ?= ar
+  BC_AR        ?= $(shell if command -v ld.lld >/dev/null 2>&1 || [ -x /usr/bin/ld.lld ] || [ -x /usr/local/bin/ld.lld ]; then for c in llvm-ar llvm-ar-20 llvm-ar-19 llvm-ar-18; do if command -v $$c >/dev/null 2>&1; then echo $$c; break; fi; done; fi)
   PYTHON       ?= python3
 endif
+META_OS := $(if $(filter darwin,$(HOST_OS)),macos,$(HOST_OS))
+LLVM_NM := $(shell for c in llvm-nm llvm-nm-20 llvm-nm-19 llvm-nm-18; do if command -v $$c >/dev/null 2>&1; then echo $$c; break; fi; done)
 
 CFLAGS ?= $(HOST_TARGET) $(HOST_SECTION_FLAGS) -O2 -Wall -Wextra -Iruntime/include
 STAGE0_OPT ?= -O2
@@ -81,7 +92,10 @@ all: stage2
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
-runtime: $(RUNTIME_LIB)
+runtime: $(RUNTIME_LIB) $(if $(BC_AR),$(RUNTIME_BC_LIB),)
+ifeq ($(strip $(BC_AR)),)
+	rm -f $(RUNTIME_BC_LIB) $(RUNTIME_BC_META)
+endif
 
 $(BUILD_DIR)/sdr_pal.o: runtime/sdr_pal.c runtime/include/*.h | $(BUILD_DIR)
 	$(HOST_ENV) $(CC) $(CFLAGS) -c runtime/sdr_pal.c -o $(BUILD_DIR)/sdr_pal.o
@@ -156,6 +170,23 @@ $(RUNTIME_LIB): $(RUNTIME_SDR_OBJS) $(PAL_C_OBJS) | $(BUILD_DIR)
 	rm -f $(RUNTIME_LIB)
 	$(AR) rcs $(RUNTIME_LIB) $(RUNTIME_SDR_OBJS) $(PAL_C_OBJS)
 
+$(BUILD_DIR)/runtime_bc.o: $(BUILD_DIR)/runtime.ll | $(BUILD_DIR)
+	$(HOST_ENV) $(CC) $(HOST_TARGET) $(HOST_SECTION_FLAGS) -O2 -flto=thin -Wno-override-module -x ir -c $(BUILD_DIR)/runtime.ll -o $(BUILD_DIR)/runtime_bc.o
+
+$(BUILD_DIR)/conc_bc.o: $(BUILD_DIR)/conc.ll | $(BUILD_DIR)
+	$(HOST_ENV) $(CC) $(HOST_TARGET) $(HOST_SECTION_FLAGS) -O2 -flto=thin -Wno-override-module -x ir -c $(BUILD_DIR)/conc.ll -o $(BUILD_DIR)/conc_bc.o
+
+$(BUILD_DIR)/gc_verify_bc.o: $(BUILD_DIR)/gc_verify.ll | $(BUILD_DIR)
+	$(HOST_ENV) $(CC) $(HOST_TARGET) $(HOST_SECTION_FLAGS) -O2 -flto=thin -Wno-override-module -x ir -c $(BUILD_DIR)/gc_verify.ll -o $(BUILD_DIR)/gc_verify_bc.o
+
+$(BUILD_DIR)/sys_fs_bc.o: $(BUILD_DIR)/sys_fs.ll | $(BUILD_DIR)
+	$(HOST_ENV) $(CC) $(HOST_TARGET) $(HOST_SECTION_FLAGS) -O2 -flto=thin -Wno-override-module -x ir -c $(BUILD_DIR)/sys_fs.ll -o $(BUILD_DIR)/sys_fs_bc.o
+
+$(RUNTIME_BC_LIB): $(RUNTIME_SDR_BC_OBJS) $(PAL_C_OBJS) $(RUNTIME_LIB) | $(BUILD_DIR)
+	rm -f $(RUNTIME_BC_LIB) $(RUNTIME_BC_META)
+	$(BC_AR) rcs $(RUNTIME_BC_LIB) $(RUNTIME_SDR_BC_OBJS) $(PAL_C_OBJS)
+	@$(PYTHON) scripts/gen_rt_bc_meta.py "$(CC)" "$(RUNTIME_LIB)" "$(HOST_ARCH)-$(META_OS)" "$(RUNTIME_BC_META)" "$(RUNTIME_BC_LIB)" "$(LLVM_NM)"
+
 runtime-ios: $(RUNTIME_IOS_LIB)
 
 $(RUNTIME_IOS_LIB): $(BUILD_DIR)/runtime.ll $(BUILD_DIR)/conc.ll $(BUILD_DIR)/gc_verify.ll $(BUILD_DIR)/sys_fs.ll runtime/sdr_pal.c runtime/sdr_os_fs.c runtime/sdr_os_net.c runtime/sdr_os_poll.c runtime/sdr_os_proc.c runtime/include/*.h | $(BUILD_DIR)
@@ -216,8 +247,8 @@ stage2: $(BUILD_DIR)/sidra2$(EXE_EXT)
 $(BUILD_DIR)/stage2.ll: $(BUILD_DIR)/sidra1$(EXE_EXT) $(COMPILER_SRCS) sidra.toml sidra.lock
 	$(BUILD_DIR)/sidra1$(EXE_EXT) build -e -o $(BUILD_DIR)/stage2.ll
 
-$(BUILD_DIR)/sidra2$(EXE_EXT): $(BUILD_DIR)/sidra1$(EXE_EXT) $(RUNTIME_LIB) $(COMPILER_SRCS) sidra.toml sidra.lock
-	$(HOST_ENV) CC="$(CC)" $(BUILD_DIR)/sidra1$(EXE_EXT) build --runtime $(RUNTIME_LIB) -O2 -o $(BUILD_DIR)/sidra2$(EXE_EXT)
+$(BUILD_DIR)/sidra2$(EXE_EXT): $(BUILD_DIR)/sidra1$(EXE_EXT) $(RUNTIME_LIB) $(if $(BC_AR),$(RUNTIME_BC_LIB),) $(COMPILER_SRCS) sidra.toml sidra.lock
+	env -u SIDRA_RUNTIME $(HOST_ENV) CC="$(CC)" $(BUILD_DIR)/sidra1$(EXE_EXT) build -O2 -o $(BUILD_DIR)/sidra2$(EXE_EXT)
 
 stage3: $(BUILD_DIR)/sidra3$(EXE_EXT)
 
@@ -264,6 +295,12 @@ install: $(BUILD_DIR)/sidra3$(EXE_EXT) $(RUNTIME_LIB)
 	@mkdir -p "$(PREFIX)/bin" "$(PREFIX)/lib"
 	cp $(BUILD_DIR)/sidra3$(EXE_EXT) "$(PREFIX)/bin/sidra$(EXE_EXT)"
 	cp $(RUNTIME_LIB) "$(PREFIX)/lib/libsidra_runtime.a"
+	@if [ -n "$(BC_AR)" ] && [ -f "$(RUNTIME_BC_LIB)" ] && [ -f "$(RUNTIME_BC_META)" ]; then \
+		cp "$(RUNTIME_BC_LIB)" "$(PREFIX)/lib/libsidra_runtime_bc.a"; \
+		cp "$(RUNTIME_BC_META)" "$(PREFIX)/lib/libsidra_runtime_bc.meta"; \
+	else \
+		rm -f "$(PREFIX)/lib/libsidra_runtime_bc.a" "$(PREFIX)/lib/libsidra_runtime_bc.meta"; \
+	fi
 	@if [ -f "tools/sidra_lldb.py" ]; then cp "tools/sidra_lldb.py" "$(PREFIX)/lib/sidra_lldb.py"; fi
 	@if [ -f "$(RUNTIME_IOS_LIB)" ]; then cp "$(RUNTIME_IOS_LIB)" "$(PREFIX)/lib/libsidra_runtime_ios.a"; fi
 	@if [ -f "$(RUNTIME_IOS_SIM_LIB)" ]; then cp "$(RUNTIME_IOS_SIM_LIB)" "$(PREFIX)/lib/libsidra_runtime_ios_sim.a"; fi

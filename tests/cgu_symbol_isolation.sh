@@ -135,7 +135,7 @@ for fn in ["write", "read", "close", "exit", "strlen"]:
     assert re.search(rf'^define internal [^\n]*@__sdr_fn_{fn}\(', o2_ir, re.M), f"missing isolated @__sdr_fn_{fn} in -O2 IR!"
 # Runtime declares for strlen & gc_alloc must NOT be suppressed by user defs
 for label, ir in [("dev", dev_ir), ("o2", o2_ir)]:
-    assert re.search(r'^declare i64 @strlen\(ptr\)', ir, re.M), f"{label}: missing libc declare @strlen(ptr)"
+    assert re.search(r'^declare i64 @strlen\(ptr nocapture readonly\)', ir, re.M), f"{label}: missing libc declare @strlen(ptr nocapture readonly)"
     assert re.search(r'^declare noalias nonnull ptr @gc_alloc\(i64\)', ir, re.M), f"{label}: missing runtime declare @gc_alloc(i64)"
     assert re.search(r'^define i32 @main\(i32 %argc, ptr %argv\)', ir, re.M), f"{label}: missing C entry @main"
 PYEOF

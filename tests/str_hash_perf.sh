@@ -184,7 +184,7 @@ m = re.search(r'^define internal i64 @__sdr_str_hash_len\([^\n]*\)\s*([^\n{]*)\{
 assert m, "missing @__sdr_str_hash_len definition in emitted IR"
 hdr_line = raw_ir[m.start():raw_ir.find('{', m.start())]
 body = m.group(2)
-assert "ptr readonly %s" in hdr_line, f"missing ptr readonly %s on @__sdr_str_hash_len: {hdr_line}"
+assert "ptr nocapture readonly %s" in hdr_line, f"missing ptr nocapture readonly %s on @__sdr_str_hash_len: {hdr_line}"
 assert "nounwind" in hdr_line, f"missing nounwind on @__sdr_str_hash_len: {hdr_line}"
 assert "willreturn" in hdr_line, f"missing willreturn on @__sdr_str_hash_len: {hdr_line}"
 assert "memory(argmem: read)" in hdr_line, f"missing memory(argmem: read) on @__sdr_str_hash_len: {hdr_line}"
