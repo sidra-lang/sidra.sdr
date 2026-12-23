@@ -375,6 +375,68 @@ EOF
         exit 1
     fi
     echo "PASS [j2_verify_dec_condcont]"
+
+    # Cross-mode parity: `sidra verify` and `--contracts=check` must agree on header-sampled `decreases`
+    cat > "$TMP_DIR/j2_parity_gate.sdr" << 'EOF'
+pub verified def run(): Void = {
+    let i = cell 4;
+    while ({ if (@i < 0) continue; if (@i > 1) { i <- @i - 2; true } else false })
+        invariant (@i >= 0 && @i <= 4)
+        decreases (@i) { i <- @i + 1 }
+}
+def main(): Void = { run(); printLn("ok") }
+EOF
+    "$SIDRA_BIN" verify --no-project --no-cache "$TMP_DIR/j2_parity_gate.sdr" >/dev/null
+    "$SIDRA_BIN" build --no-project --no-cache --dev --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/j2_parity_gate" "$TMP_DIR/j2_parity_gate.sdr"
+    test "$("$TMP_DIR/j2_parity_gate")" = "ok"
+
+    cat > "$TMP_DIR/j2_parity_negbrk.sdr" << 'EOF'
+pub verified def run(): Int = {
+    let i = cell 0;
+    while (true) decreases (0 - 1) { i <- 1; break };
+    @i
+}
+def main(): Void = { let _ = run(); printLn("ok") }
+EOF
+    "$SIDRA_BIN" verify --no-project --no-cache "$TMP_DIR/j2_parity_negbrk.sdr" >/dev/null
+    "$SIDRA_BIN" build --no-project --no-cache --dev --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/j2_parity_negbrk" "$TMP_DIR/j2_parity_negbrk.sdr"
+    test "$("$TMP_DIR/j2_parity_negbrk")" = "ok"
+
+    cat > "$TMP_DIR/j2_parity_condcont_ok.sdr" << 'EOF'
+use std.str.intToStr
+pub verified def run(): Int = {
+    let i = cell 0;
+    while ({ if (@i < 2) { i <- @i + 1; continue }; false })
+        invariant (@i >= 0 && @i <= 2) decreases (2 - @i) { () };
+    @i
+}
+def main(): Void = printLn(intToStr(run()))
+EOF
+    "$SIDRA_BIN" verify --no-project --no-cache "$TMP_DIR/j2_parity_condcont_ok.sdr" >/dev/null
+    "$SIDRA_BIN" build --no-project --no-cache --dev --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/j2_parity_condcont_ok" "$TMP_DIR/j2_parity_condcont_ok.sdr"
+    test "$("$TMP_DIR/j2_parity_condcont_ok")" = "2"
+
+    cat > "$TMP_DIR/j2_parity_condcont_bad.sdr" << 'EOF'
+use std.str.intToStr
+pub verified def run(): Int = {
+    let i = cell 0;
+    while ({ if (@i < 2) { i <- @i + 1; continue }; false })
+        invariant (@i >= 0 && @i <= 2) decreases (0) { () };
+    @i
+}
+def main(): Void = printLn(intToStr(run()))
+EOF
+    if "$SIDRA_BIN" verify --no-project --no-cache "$TMP_DIR/j2_parity_condcont_bad.sdr" >/dev/null 2>&1; then
+        echo "FAIL [j2_parity_condcont_bad]: sidra verify accepted constant decreases on cond-continue!" >&2
+        exit 1
+    fi
+    "$SIDRA_BIN" build --no-project --no-cache --dev --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/j2_parity_condcont_bad" "$TMP_DIR/j2_parity_condcont_bad.sdr"
+    if "$TMP_DIR/j2_parity_condcont_bad" >"$TMP_DIR/j2_parity_condcont_bad.out" 2>&1; then
+        echo "FAIL [j2_parity_condcont_bad]: --contracts=check accepted constant decreases on cond-continue!" >&2
+        exit 1
+    fi
+    grep -q 'decreases violated' "$TMP_DIR/j2_parity_condcont_bad.out"
+    echo "PASS [j2_verify_check_decreases_parity]"
 else
     echo "SKIP [z3 not found]"
 fi

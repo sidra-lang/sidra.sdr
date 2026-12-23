@@ -33680,11 +33680,7 @@ verified def run(): Void = {
 def main(): Void = { run(); printLn("ok") }
 EOF
 "$SIDRA_BIN" --dev --contracts=check --no-project --runtime "$SIDRA_RUNTIME" "$T100_DIR/r3_gate.sdr" -o "$T100_DIR/r3_gate$EXE_EXT"
-if "$T100_DIR/r3_gate$EXE_EXT" > "$T100_DIR/r3_gate.out" 2>&1; then
-    echo "FAIL [t100_r3_gate_contracts]: expected decreases failure under --contracts=check" >&2
-    exit 1
-fi
-grep -q 'decreases violated' "$T100_DIR/r3_gate.out"
+assert_eq "t100_r3_gate_contracts" "ok" "$("$T100_DIR/r3_gate$EXE_EXT")"
 
 cat > "$T100_DIR/r3_gatezero.sdr" << 'EOF'
 verified def run(b: Bool): Void
@@ -33703,7 +33699,7 @@ use std.str.intToStr
 verified def run(): Int = {
     let i = cell 0;
     while ({ if (@i < 2) { i <- @i + 1; continue }; false })
-        invariant (@i >= 0 && @i <= 2) decreases (0) { () };
+        invariant (@i >= 0 && @i <= 2) decreases (2 - @i) { () };
     @i
 }
 def main(): Void = printLn(intToStr(run()))
