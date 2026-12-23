@@ -280,7 +280,7 @@ for arg in "$@"; do
     if [ "$is_ir" -eq 1 ]; then ir_src="$arg"; is_ir=0
     elif [ "$arg" = "ir" ]; then is_ir=1; fi
 done
-if [ -n "${CAP_ARGS_LOG:-}" ]; then
+if [ -n "${CAP_ARGS_LOG:-}" ] && [ "$*" != "--version" ]; then
     if [ "$is_compile" -eq 1 ]; then
         printf 'COMPILE: %s\n' "$*" >> "$CAP_ARGS_LOG"
     else
@@ -377,43 +377,91 @@ for bad_re in [
 PYEOF
 
         # Step 6: Runtime auto-discovery (no --runtime, SIDRA_RUNTIME unset):
-        #   - Install with sibling libsidra_runtime_bc.a selects that sibling over decoy SIDRA_HOME.
-        #   - Install with only libsidra_runtime.a MUST NOT hijack decoy SIDRA_HOME/lib/libsidra_runtime_bc.a.
-        DECOY_HOME="$TMP_DIR/decoy_sidra_home"
-        mkdir -p "$DECOY_HOME/lib"
-        cp "$ABS_RT" "$DECOY_HOME/lib/libsidra_runtime_bc.a"
+        #   - Valid sibling libsidra_runtime_bc.a + matching .meta beats decoy SIDRA_HOME.
+        #   - Native-only install MUST NOT hijack decoy SIDRA_HOME/lib/libsidra_runtime_bc.a.
+        #   - Sibling bc archive missing .meta or with mismatched hash/target/llvm_major falls back to native.
+        "$PYTHON" - "$APP" "$TMP_DIR" "$ABS_SIDRA" "$ABS_RT" "$CC" "$MODE_WRAP" << 'PYEOF'
+import hashlib, os, platform, re, shutil, subprocess, sys
+app, tmp, sidra, rt, cc, wrap = sys.argv[1:7]
 
-        INST_WITH_BC="$TMP_DIR/rt_inst_with_bc"
-        mkdir -p "$INST_WITH_BC/bin" "$INST_WITH_BC/lib"
-        cp "$ABS_SIDRA" "$INST_WITH_BC/bin/sidra"
-        cp "$ABS_RT" "$INST_WITH_BC/lib/libsidra_runtime.a"
-        cp "$ABS_RT" "$INST_WITH_BC/lib/libsidra_runtime_bc.a"
-        rm -f "$TMP_DIR/rt_with_bc.log"
-        (cd "$APP" && env -u SIDRA_RUNTIME SIDRA_HOME="$DECOY_HOME" SIDRA_LTO=thin SIDRA_CACHE_DIR="$TMP_DIR/cache_rt_a" REAL_CC="$CC" CAP_ARGS_LOG="$TMP_DIR/rt_with_bc.log" CC="$MODE_WRAP" MOCK_LINK_OK=1 "$INST_WITH_BC/bin/sidra" build --release -o "$TMP_DIR/app_rt_a")
+def host_target():
+    sys_s = platform.system().lower()
+    os_k = "macos" if sys_s == "darwin" else ("windows" if sys_s == "windows" else "linux")
+    m = platform.machine().lower()
+    arch_k = "arm64" if m in ("arm64", "aarch64") else ("x86_64" if m in ("x86_64", "amd64") else m)
+    return f"{arch_k}-{os_k}"
 
-        INST_NO_BC="$TMP_DIR/rt_inst_no_bc"
-        mkdir -p "$INST_NO_BC/bin" "$INST_NO_BC/lib"
-        cp "$ABS_SIDRA" "$INST_NO_BC/bin/sidra"
-        cp "$ABS_RT" "$INST_NO_BC/lib/libsidra_runtime.a"
-        rm -f "$TMP_DIR/rt_no_bc.log"
-        (cd "$APP" && env -u SIDRA_RUNTIME SIDRA_HOME="$DECOY_HOME" SIDRA_LTO=thin SIDRA_CACHE_DIR="$TMP_DIR/cache_rt_b" REAL_CC="$CC" CAP_ARGS_LOG="$TMP_DIR/rt_no_bc.log" CC="$MODE_WRAP" MOCK_LINK_OK=1 "$INST_NO_BC/bin/sidra" build --release -o "$TMP_DIR/app_rt_b")
+def llvm_tag():
+    r = subprocess.run([cc, "--version"], capture_output=True, text=True)
+    txt = (r.stdout or "") + "\n" + (r.stderr or "")
+    ma = re.search(r"Apple clang version (\d+)", txt)
+    if ma:
+        return f"apple-{ma.group(1)}"
+    ml = re.search(r"clang version (\d+)", txt)
+    assert ml, f"unable to parse clang version from: {txt}"
+    return ml.group(1)
 
-        "$PYTHON" - "$TMP_DIR" "$INST_WITH_BC" "$INST_NO_BC" "$DECOY_HOME" << 'PYEOF'
-import os, sys
-tmp, inst_bc, inst_no_bc, decoy = sys.argv[1:5]
-link_bc = [l for l in open(f"{tmp}/rt_with_bc.log").read().splitlines() if l.startswith("LINK: ")][0]
-link_nobc = [l for l in open(f"{tmp}/rt_no_bc.log").read().splitlines() if l.startswith("LINK: ")][0]
-bc_real = os.path.realpath(f"{inst_bc}/lib/libsidra_runtime_bc.a")
-nobc_real = os.path.realpath(f"{inst_no_bc}/lib/libsidra_runtime.a")
+rt_hash = hashlib.sha256(open(rt, "rb").read()).hexdigest()
+tgt = host_target()
+ltag = llvm_tag()
+valid_meta = f"native_hash={rt_hash}\ntarget={tgt}\nllvm_major={ltag}\n"
+
+def make_inst(name, has_bc, meta_txt):
+    inst = f"{tmp}/rt_inst_{name}"
+    if os.path.exists(inst):
+        shutil.rmtree(inst)
+    os.makedirs(f"{inst}/bin")
+    os.makedirs(f"{inst}/lib")
+    shutil.copy2(sidra, f"{inst}/bin/sidra")
+    shutil.copy2(rt, f"{inst}/lib/libsidra_runtime.a")
+    if has_bc:
+        shutil.copy2(rt, f"{inst}/lib/libsidra_runtime_bc.a")
+    if meta_txt is not None:
+        with open(f"{inst}/lib/libsidra_runtime_bc.meta", "w", encoding="utf-8") as f:
+            f.write(meta_txt)
+    return inst
+
+decoy = f"{tmp}/decoy_sidra_home"
+if os.path.exists(decoy):
+    shutil.rmtree(decoy)
+os.makedirs(f"{decoy}/lib")
+shutil.copy2(rt, f"{decoy}/lib/libsidra_runtime_bc.a")
+with open(f"{decoy}/lib/libsidra_runtime_bc.meta", "w", encoding="utf-8") as f:
+    f.write(valid_meta)
 decoy_real = os.path.realpath(decoy)
-assert (bc_real in link_bc or f"{inst_bc}/lib/libsidra_runtime_bc.a" in link_bc), f"expected sibling bc archive selected: {link_bc}"
-assert decoy not in link_bc and decoy_real not in link_bc, f"must not pick decoy bc archive: {link_bc}"
-assert (nobc_real in link_nobc or f"{inst_no_bc}/lib/libsidra_runtime.a" in link_nobc), f"expected same-install native archive: {link_nobc}"
-assert decoy not in link_nobc and decoy_real not in link_nobc and "libsidra_runtime_bc.a" not in link_nobc, f"must not hijack decoy bc archive from another install: {link_nobc}"
+
+cases = [
+    ("valid_bc",   True,  valid_meta, True),
+    ("no_bc",      False, None,       False),
+    ("no_meta",    True,  None,       False),
+    ("bad_hash",   True,  f"native_hash={'0'*64}\ntarget={tgt}\nllvm_major={ltag}\n", False),
+    ("bad_target", True,  f"native_hash={rt_hash}\ntarget=riscv64-linux\nllvm_major={ltag}\n", False),
+    ("bad_llvm",   True,  f"native_hash={rt_hash}\ntarget={tgt}\nllvm_major=999\n", False),
+]
+for name, has_bc, meta_txt, expect_bc in cases:
+    inst = make_inst(name, has_bc, meta_txt)
+    log_p = f"{tmp}/rt_{name}.log"
+    if os.path.exists(log_p):
+        os.remove(log_p)
+    env = dict(os.environ)
+    env.pop("SIDRA_RUNTIME", None)
+    env.update(SIDRA_HOME=decoy, SIDRA_LTO="thin", SIDRA_CACHE_DIR=f"{tmp}/cache_rt_{name}",
+               REAL_CC=cc, CAP_ARGS_LOG=log_p, CC=wrap, MOCK_LINK_OK="1")
+    r = subprocess.run([f"{inst}/bin/sidra", "build", "--release", "-o", f"{tmp}/app_rt_{name}"],
+                       cwd=app, env=env, capture_output=True, text=True)
+    assert r.returncode == 0, f"{name} failed: {r.stderr}"
+    link = [l for l in open(log_p, encoding="utf-8").read().splitlines() if l.startswith("LINK: ")][0]
+    assert decoy not in link and decoy_real not in link, f"{name} hijacked decoy home: {link}"
+    exp_file = "libsidra_runtime_bc.a" if expect_bc else "libsidra_runtime.a"
+    exp_p = f"{inst}/lib/{exp_file}"
+    exp_real = os.path.realpath(exp_p)
+    assert (exp_p in link or exp_real in link), f"{name} expected {exp_file}, got: {link}"
+    if not expect_bc:
+        assert "libsidra_runtime_bc.a" not in link, f"{name} must fall back to native archive: {link}"
 PYEOF
     fi
 
-    # Step 7: Explicit non-LLD linker flags (`--ld-path=...`, `--ld-path ...`, `-fuse-ld=/abs/ld.bfd`,
+    # Step 7: Explicit non-LLD linker flags (`--ld-path=...`, `-fuse-ld=/abs/ld.bfd`,
     #         and `-fuse-ld=lld` overridden by `--ld-path=/usr/bin/ld.bfd`) must disable ThinLTO,
     #         omit auto `-fuse-ld=lld`, and omit `--icf=safe`.
     "$PYTHON" - "$APP" "$TMP_DIR" "$ABS_SIDRA" "$ABS_RT" "$CC" "$TMP_DIR/clang-cap-wrapper.sh" << 'PYEOF'
@@ -421,7 +469,6 @@ import os, shutil, subprocess, sys
 app, tmp, sidra, rt, real_cc, wrap = sys.argv[1:7]
 cases = [
     ("ldpath_eq",   '["--ld-path=/usr/bin/ld.bfd"]'),
-    ("ldpath_sep",  '["--ld-path", "/usr/bin/ld.bfd"]'),
     ("fuseld_abs",  '["-fuse-ld=/usr/bin/ld.bfd"]'),
     ("ldpath_wins", '["-fuse-ld=lld", "--ld-path=/usr/bin/ld.bfd"]'),
 ]

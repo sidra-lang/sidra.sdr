@@ -715,10 +715,89 @@ def resolveRuntimeArchive(explicitOpt: Option String): Result String String =
         "Could not locate libsidra_runtime.a; run 'make install', pass --runtime <path>, or set SIDRA_RUNTIME"
     )
 
+def parseLeadingDigits(s: String, start: Int): String = {
+    let n = strLen(s);
+    let i = cell start;
+    while (@i < n && isDigitByte(strByteAt(s, @i))) {
+        i <- @i + 1
+    };
+    if (@i > start) strSlice(s, start, @i) else ""
+}
+
+def findSubstrIdx(hay: String, needle: String): Option Int = {
+    let hn = strLen(hay);
+    let nn = strLen(needle);
+    if (nn == 0) Some(0)
+    else if (nn > hn) None
+    else {
+        let first = strByteAt(needle, 0);
+        let limit = hn - nn;
+        let i = cell 0;
+        let found: Cell (Option Int) = cell None;
+        while (@i <= limit && match @found { None -> true, Some(_) -> false }) {
+            let p = @i;
+            if (strByteAt(hay, p) == first && strSlice(hay, p, p + nn) == needle) {
+                found <- Some(p)
+            };
+            i <- p + 1
+        };
+        @found
+    }
+}
+
+def parseClangLlvmTagFromVersion(verTxt: String): String =
+    match findSubstrIdx(verTxt, "Apple clang version ") {
+        Some(idx) -> {
+            let d = parseLeadingDigits(verTxt, idx + 20);
+            if (strLen(d) > 0) "apple-" + d else ""
+        },
+        None -> match findSubstrIdx(verTxt, "clang version ") {
+            Some(idx) -> parseLeadingDigits(verTxt, idx + 14),
+            None -> "",
+        },
+    }
+
+def probeClangLlvmTag(ccBin: String): String = {
+    let verRes = match procRun(command(ccBin, ["--version"])) {
+        Ok(res) -> match res.status { Exited(0) -> res.stdout + "\n" + res.stderr, _ -> "" },
+        Err(_) -> "",
+    };
+    parseClangLlvmTagFromVersion(verRes)
+}
+
+def lookupMetaField(metaTxt: String, key: String): String = {
+    let prefix = key + "=";
+    let pLen = strLen(prefix);
+    match findMap(strSplitChar(metaTxt, '\n'), line -> {
+        let trimmed = trimAsciiSpaces(line);
+        if (strStartsWith(trimmed, prefix)) Some(strSlice(trimmed, pLen, strLen(trimmed)))
+        else None
+    }) {
+        Some(v) -> v,
+        None -> "",
+    }
+}
+
+def siblingBitcodeMetaMatches(nativeRt: String, metaPath: String, ccBin: String): Bool =
+    if (!fileExists(metaPath)) false
+    else match (readFile(metaPath), readFile(nativeRt)) {
+        (Ok(metaTxt), Ok(nativeBytes)) -> {
+            let metaHash = lookupMetaField(metaTxt, "native_hash");
+            let metaTarget = lookupMetaField(metaTxt, "target");
+            let metaLlvm = lookupMetaField(metaTxt, "llvm_major");
+            let expectedTarget = hostArch() + "-" + hostOs();
+            if (strLen(metaHash) == 0 || metaTarget != expectedTarget || strLen(metaLlvm) == 0) false
+            else if (sha256Hex(nativeBytes) != metaHash) false
+            else probeClangLlvmTag(ccBin) == metaLlvm
+        },
+        _ -> false,
+    }
+
 def resolveRuntimeArchiveForLink(
     explicitOpt: Option String,
     useThinLto: Bool,
-    linkFlags: List String
+    linkFlags: List String,
+    ccBin: String
 ): Result String String = {
     let nativeRt = resolveRuntimeArchive(explicitOpt)?;
     let isExplicit = match (explicitOpt, getEnv("SIDRA_RUNTIME")) {
@@ -729,8 +808,11 @@ def resolveRuntimeArchiveForLink(
     let sameTargetAbi = resolveNativeTargetArch() == hostArch() && !flagsHaveExplicitTarget(linkFlags);
     if (isExplicit || !useThinLto || !sameTargetAbi) Ok(nativeRt)
     else {
-        let siblingBc = pathJoin(pathDirname(nativeRt), "libsidra_runtime_bc.a");
-        if (fileExists(siblingBc)) Ok(siblingBc) else Ok(nativeRt)
+        let rtDir = pathDirname(nativeRt);
+        let siblingBc = pathJoin(rtDir, "libsidra_runtime_bc.a");
+        let siblingMeta = pathJoin(rtDir, "libsidra_runtime_bc.meta");
+        if (fileExists(siblingBc) && siblingBitcodeMetaMatches(nativeRt, siblingMeta, ccBin)) Ok(siblingBc)
+        else Ok(nativeRt)
     }
 }
 
@@ -816,36 +898,19 @@ def isClangLikeCc(ccBin: String): Bool = {
     || (hostOs() == "macos" && (b == "cc" || b == "c++"))
 }
 
-// Follow Clang driver precedence: `--ld-path` overrides `-fuse-ld=`, last flag wins in each group.
-def parseExplicitLinkerFlag(linkFlags: List String): Option String = {
+// Parse real Clang linker flags (equal-sign form only): `--ld-path=<p>` and `-fuse-ld=<v>`.
+// Last occurrence wins within each group.
+def parseExplicitLinkerFlags(linkFlags: List String): (Option String, Option String) = {
     let ldPath = cell None;
     let fuseLd = cell None;
-    let cur = cell linkFlags;
-    while (match @cur { Cons(_, _) -> true, Nil -> false }) {
-        match @cur {
-            Cons("--ld-path", Cons(p, rest)) -> {
-                ldPath <- Some(p);
-                cur <- rest
-            },
-            Cons("--ld-path", Nil) -> {
-                ldPath <- Some("");
-                cur <- Nil
-            },
-            Cons(f, rest) -> {
-                if (strStartsWith(f, "--ld-path=")) {
-                    ldPath <- Some(strSlice(f, 10, strLen(f)))
-                } else if (strStartsWith(f, "-fuse-ld=")) {
-                    fuseLd <- Some(strSlice(f, 9, strLen(f)))
-                };
-                cur <- rest
-            },
-            Nil -> (),
+    forEach(linkFlags, f -> {
+        if (strStartsWith(f, "--ld-path=")) {
+            ldPath <- Some(strSlice(f, 10, strLen(f)))
+        } else if (strStartsWith(f, "-fuse-ld=")) {
+            fuseLd <- Some(strSlice(f, 9, strLen(f)))
         }
-    };
-    match @ldPath {
-        Some(p) -> Some(p),
-        None -> @fuseLd,
-    }
+    });
+    (@ldPath, @fuseLd)
 }
 
 def isLldLinkerSpec(spec: String): Bool =
@@ -854,6 +919,13 @@ def isLldLinkerSpec(spec: String): Bool =
         let b = compilerBaseNoExe(spec);
         b == "lld" || b == "ld.lld" || b == "lld-link" || b == "ld64.lld"
         || strStartsWith(b, "ld.lld-") || strStartsWith(b, "lld-link-") || strStartsWith(b, "ld64.lld-")
+    }
+
+def isWinLldFuseSpec(spec: String): Bool =
+    if (strLen(spec) == 0) false
+    else {
+        let b = compilerBaseNoExe(spec);
+        b == "lld" || b == "lld-link" || strStartsWith(b, "lld-link-")
     }
 
 def isMacosLd64Spec(spec: String): Bool = {
@@ -871,11 +943,8 @@ def hostHasLld(hostOsStr: String, ccBin: String): Bool =
     if (hostOsStr == "windows") {
         hasSiblingExec(ccBin, "lld-link.exe")
         || hasSiblingExec(ccBin, "lld-link")
-        || hasSiblingExec(ccBin, "lld.exe")
         || match searchPathForExec("lld-link") { Some(_) -> true, None -> false }
         || match searchPathForExec("lld-link.exe") { Some(_) -> true, None -> false }
-        || match searchPathForExec("lld") { Some(_) -> true, None -> false }
-        || match searchPathForExec("lld.exe") { Some(_) -> true, None -> false }
     } else {
         hasSiblingExec(ccBin, "ld.lld")
         || fileExists("/usr/bin/ld.lld")
@@ -904,7 +973,8 @@ def resolveLinkerPlan(
         target == "native" && !optDebug && optLevel != "0" && !singleCgu && !isFreestandingMode()
         && !envOff && !userLtoOverride && ccOk;
     let hostOsStr = hostOs();
-    let explicitLd = parseExplicitLinkerFlag(linkFlags);
+    let (ldPathOpt, fuseLdOpt) = parseExplicitLinkerFlags(linkFlags);
+    let explicitLd = match ldPathOpt { Some(p) -> Some(p), None -> fuseLdOpt };
     if (hostOsStr == "linux") {
         match explicitLd {
             Some(ldSpec) -> {
@@ -917,14 +987,18 @@ def resolveLinkerPlan(
             },
         }
     } else if (hostOsStr == "windows") {
-        match explicitLd {
-            Some(ldSpec) -> {
-                let isLld = isLldLinkerSpec(ldSpec);
+        // Clang 20 MSVC driver ignores `--ld-path=` and requires `-fuse-ld=lld` / `-fuse-ld=lld-link` for LTO.
+        match fuseLdOpt {
+            Some(fuseSpec) -> {
+                let isLld = isWinLldFuseSpec(fuseSpec);
                 LinkerPlan { lpUseThinLto: allowThinLto && isLld, lpUseLld: isLld, lpAddFuseLld: false }
             },
-            None -> {
-                let canLto = allowThinLto && hostHasLld("windows", ccBin);
-                LinkerPlan { lpUseThinLto: canLto, lpUseLld: canLto, lpAddFuseLld: canLto }
+            None -> match ldPathOpt {
+                Some(_) -> LinkerPlan { lpUseThinLto: false, lpUseLld: false, lpAddFuseLld: false },
+                None -> {
+                    let canLto = allowThinLto && hostHasLld("windows", ccBin);
+                    LinkerPlan { lpUseThinLto: canLto, lpUseLld: canLto, lpAddFuseLld: canLto }
+                },
             },
         }
     } else if (hostOsStr == "macos") {
@@ -3601,7 +3675,7 @@ def emitNativeExecutableFromCoreProg(
     optDebug: Bool,
     noCache: Bool
 ): Result (Bool, List String, List (String, String)) String = {
-    let rtArchive = resolveRuntimeArchiveForLink(rtOverrideOpt, linkerPlan.lpUseThinLto, tc.tcLinkFlags)?;
+    let rtArchive = resolveRuntimeArchiveForLink(rtOverrideOpt, linkerPlan.lpUseThinLto, tc.tcLinkFlags, resolveNativeCcBin())?;
     let effCacheDir = if (noCache) makeNoCacheWorkDir() else cacheDir;
     let res = match compileCoreProgToCachedObjs(
         lowered, targetArch, exports, noMain, bootSymOpt, singleCgu, linkerPlan.lpUseThinLto, effCacheDir, noCache, "native", optLevel, optDebug, "14.0", false
@@ -4051,8 +4125,9 @@ def makeCompileCallbacksEx(
         let cacheDir = effectiveCacheDir(cacheDirOpt);
         setWorktreeRootForEntry(entryFile, useProjectLoader);
         withCacheReadScope(!noCache, cacheDir, () -> {
-        let linkerPlan = resolveLinkerPlan("native", effOpt, debugInfo, singleCgu, tc.tcLinkFlags, resolveNativeCcBin());
-        let rtArchive = resolveRuntimeArchiveForLink(rtOpt, linkerPlan.lpUseThinLto, tc.tcLinkFlags)?;
+        let ccBinForPlan = resolveNativeCcBin();
+        let linkerPlan = resolveLinkerPlan("native", effOpt, debugInfo, singleCgu, tc.tcLinkFlags, ccBinForPlan);
+        let rtArchive = resolveRuntimeArchiveForLink(rtOpt, linkerPlan.lpUseThinLto, tc.tcLinkFlags, ccBinForPlan)?;
         let projCacheDir = genProjDepsDir(cacheDir, activeGenId());
         let projKey = if (allowWholeProjCache) strSlice(
             fastHash128Hex(
