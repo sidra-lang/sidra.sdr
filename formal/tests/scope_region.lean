@@ -336,3 +336,70 @@ example : ExecutesCheckedRegionFunction host scannedAdts scannedMasks [scannedCa
   (checkedRegionExecution_simulates (fn := scannedCaller) (scopes := scannedScopes)
     (by native_decide) (by cbv) scannedHeap rfl
     (.cons ⟨rfl, trivial⟩ .nil) (by intro _ _ found; cases found) noHandles).2
+
+-- First-class join / joinrec / jump regression checks:
+-- `RegionCode` / `ExecuteRegion` preserves Core `Step` semantics exactly rather
+-- than projecting joins into `branch` or `loop`.
+private def joinRecUnusedExpr : Expr :=
+  .join true "$unused" [] (.lit (.bool true)) (.lit (.bool false))
+private def joinNonRecUnusedExpr : Expr :=
+  .join false "$unused" [] (.lit (.int 99)) (.lit (.int 7))
+private def joinJumpArgExpr : Expr :=
+  .join false "$j" ["x"] (.var "x") (.jump "$j" [.lit (.int 42)])
+
+private def joinRecUnusedFn : FunDef := ⟨"join_rec_unused", [], .bool, joinRecUnusedExpr⟩
+private def joinNonRecUnusedFn : FunDef := ⟨"join_nonrec_unused", [], .int, joinNonRecUnusedExpr⟩
+private def joinJumpArgFn : FunDef := ⟨"join_jump_arg", [], .int, joinJumpArgExpr⟩
+
+#guard checkRegionFunction adts [joinRecUnusedFn] [] [] joinRecUnusedFn
+#guard checkRegionFunction adts [joinNonRecUnusedFn] [] [] joinNonRecUnusedFn
+#guard checkRegionFunction adts [joinJumpArgFn] [] [] joinJumpArgFn
+
+private def joinRecUnusedCode : RegionCode :=
+  .join true "$unused" [] (.atom (.lit (.bool true))) (.atom (.lit (.bool false)))
+private def joinNonRecUnusedCode : RegionCode :=
+  .join false "$unused" [] (.atom (.lit (.int 99))) (.atom (.lit (.int 7)))
+private def joinJumpArgCode : RegionCode :=
+  .join false "$j" ["x"] (.readVar "x") (.jump "$j" (.args [.atom (.lit (.int 42))]))
+
+example : projectRegionBody [] [] joinRecUnusedFn = some joinRecUnusedCode := by cbv
+example : projectRegionBody [] [] joinNonRecUnusedFn = some joinNonRecUnusedCode := by cbv
+example : projectRegionBody [] [] joinJumpArgFn = some joinJumpArgCode := by cbv
+
+example : Steps (fun _ => none) (fun _ => none) joinRecUnusedExpr [] (.lit (.bool false)) [] :=
+  (runSteps_sound (fuel := 32) (by cbv)).2
+
+example : Steps (fun _ => none) (fun _ => none) joinNonRecUnusedExpr [] (.lit (.int 7)) [] :=
+  (runSteps_sound (fuel := 32) (by cbv)).2
+
+example : Steps (fun _ => none) (fun _ => none) joinJumpArgExpr [] (.lit (.int 42)) [] :=
+  (runSteps_sound (fuel := 32) (by cbv)).2
+
+example : ExecuteRegion host entries adts masks false [] [] joinRecUnusedCode input input
+    (.values [.ordinary (.lit (.bool false))]) [] :=
+  .joinVal .atom
+
+example {finish history} :
+    ¬ ExecuteRegion host entries adts masks false [] [] joinRecUnusedCode input finish
+      (.values [.ordinary (.lit .unit)]) history := by
+  intro run
+  cases run with
+  | joinVal h => cases h
+  | joinJumpHitRec h _ _ => cases h
+
+example : ExecuteRegion host entries adts masks false [] [] joinNonRecUnusedCode input input
+    (.values [.ordinary (.lit (.int 7))]) [] :=
+  .joinVal .atom
+
+example {finish history} :
+    ¬ ExecuteRegion host entries adts masks false [] [] joinNonRecUnusedCode input finish
+      (.values [.ordinary (.lit (.int 99))]) history := by
+  intro run
+  cases run with
+  | joinVal h => cases h
+  | joinJumpHitNonRec h _ _ => cases h
+
+example : ExecuteRegion host entries adts masks false [] [] joinJumpArgCode input input
+    (.values [.ordinary (.lit (.int 42))]) [] :=
+  .joinJumpHitNonRec (a := []) (b := []) (.jump (.argsCons (a := []) (b := []) .atom .argsNil))
+    rfl (.readVar rfl)

@@ -21,6 +21,7 @@ mutable store locations (`Cell`), and runtime traps explicit.
 | `TmLit`, `TmVar`, `TmTuple`, `TmBlock` | `Expr.lit`, `Expr.var`, `Expr.tuple`, `Expr.block` | Core expressions |
 | `TmMakeCls`, `TmApplyCls`, `TmApplyDir` | `Expr.lam`, `Expr.apply`, `Expr.applyDir` | Strict multi-arg closures & direct calls |
 | `TmBin`, `TmUn`, `TmLet`, `TmIf`, `TmWhile` | `Expr.bin`, `Expr.un`, `Expr.let_`, `Expr.if_`, `Expr.while_` | Control flow & ops |
+| `TmJoin`, `TmJump` | `Expr.join`, `Expr.jump` | Second-class tail join points (`join` / `joinrec` / `jump`) |
 | `TmMatch`, `TmMakeData`, `TmGetTag` | `Expr.match_`, `Expr.makeData`, `Expr.getTag` | ADT construction & pattern matching |
 | `cellNew`, `cellGet`, `cellSet` | `Expr.cellNew`, `Expr.cellGet`, `Expr.cellSet` | Explicit mutable store ops |
 | `__concTaskSpawn`, `__concTaskAwait` | `Expr.spawn`, `Expr.await` | Concurrent task fork/join |
@@ -233,6 +234,8 @@ inductive Expr where
   | let_ : Ident → Expr → Expr → Expr
   | if_ : Expr → Expr → Expr → Expr
   | while_ : Expr → Expr → Expr
+  | join : Bool → Ident → List Ident → Expr → Expr → Expr
+  | jump : Ident → List Expr → Expr
   | match_ : Expr → List (Pat × Expr) → Expr
   | makeData : Ident → Nat → List Expr → Expr
   | getTag : Expr → Expr
@@ -332,6 +335,9 @@ def freeVars : Expr → List Ident
   | .let_ y e1 e2 => freeVars e1 ++ (freeVars e2).filter (fun z => z != y)
   | .if_ c t e => freeVars c ++ freeVars t ++ freeVars e
   | .while_ c b => freeVars c ++ freeVars b
+  | .join _ _ ps jsBody entryBody =>
+    (freeVars jsBody).filter (fun z => !(ps.contains z)) ++ freeVars entryBody
+  | .jump _ args => freeVarsList args
   | .match_ scrut arms => freeVars scrut ++ freeVarsArms arms
   | .makeData _ _ es => freeVarsList es
   | .getTag e => freeVars e
@@ -372,6 +378,8 @@ def exprLocs : Expr → List Loc
   | .let_ _ e1 e2 => exprLocs e1 ++ exprLocs e2
   | .if_ c t e => exprLocs c ++ exprLocs t ++ exprLocs e
   | .while_ c b => exprLocs c ++ exprLocs b
+  | .join _ _ _ jsBody entryBody => exprLocs jsBody ++ exprLocs entryBody
+  | .jump _ args => exprLocsList args
   | .match_ scrut arms => exprLocs scrut ++ exprLocsArms arms
   | .makeData _ _ es => exprLocsList es
   | .getTag e => exprLocs e
@@ -420,6 +428,10 @@ def subst (x : Ident) (v : Expr) : Expr → Expr
       .let_ y (subst x v e1) (subst x v e2)
   | .if_ c t e => .if_ (subst x v c) (subst x v t) (subst x v e)
   | .while_ c b => .while_ (subst x v c) (subst x v b)
+  | .join isRec lbl ps jsBody entryBody =>
+    let jsBody' := if ps.contains x then jsBody else subst x v jsBody
+    .join isRec lbl ps jsBody' (subst x v entryBody)
+  | .jump lbl args => .jump lbl (substList x v args)
   | .match_ scrut arms => .match_ (subst x v scrut) (substArms x v arms)
   | .makeData adt tag es => .makeData adt tag (substList x v es)
   | .getTag e => .getTag (subst x v e)

@@ -96,6 +96,9 @@ def onlyDirectCellOps (x : Ident) : Expr → Bool
   | .let_ y e1 e2 => y != x && onlyDirectCellOps x e1 && onlyDirectCellOps x e2
   | .if_ c t e => onlyDirectCellOps x c && onlyDirectCellOps x t && onlyDirectCellOps x e
   | .while_ c b => onlyDirectCellOps x c && onlyDirectCellOps x b
+  | .join _ _ ps jsBody entryBody =>
+    !(ps.contains x) && onlyDirectCellOps x jsBody && onlyDirectCellOps x entryBody
+  | .jump _ args => onlyDirectCellOpsList x args
   | .match_ scrut arms => onlyDirectCellOps x scrut && onlyDirectCellOpsArms x arms
   | .makeData _ _ es => onlyDirectCellOpsList x es
   | .getTag e => onlyDirectCellOps x e
@@ -142,6 +145,8 @@ def containsLetCellNew (x : Ident) : Expr → Bool
   | .let_ _ e1 e2 => containsLetCellNew x e1 || containsLetCellNew x e2
   | .if_ c t e => containsLetCellNew x c || containsLetCellNew x t || containsLetCellNew x e
   | .while_ c b => containsLetCellNew x c || containsLetCellNew x b
+  | .join _ _ _ jsBody entryBody => containsLetCellNew x jsBody || containsLetCellNew x entryBody
+  | .jump _ args => containsLetCellNewList x args
   | .match_ scrut arms => containsLetCellNew x scrut || containsLetCellNewArms x arms
   | .makeData _ _ es => containsLetCellNewList x es
   | .getTag e => containsLetCellNew x e
@@ -188,6 +193,9 @@ def checkStackVarInExpr (x : Ident) : Expr → Bool
   | .if_ c t e =>
     checkStackVarInExpr x c && checkStackVarInExpr x t && checkStackVarInExpr x e
   | .while_ c b => checkStackVarInExpr x c && checkStackVarInExpr x b
+  | .join _ _ ps jsBody entryBody =>
+    !(ps.contains x) && checkStackVarInExpr x jsBody && checkStackVarInExpr x entryBody
+  | .jump _ args => checkStackVarInExprList x args
   | .match_ scrut arms => checkStackVarInExpr x scrut && checkStackVarInExprArms x arms
   | .makeData _ _ es => checkStackVarInExprList x es
   | .getTag e => checkStackVarInExpr x e
@@ -272,6 +280,8 @@ inductive RExpr where
   | let_ : Ident → RExpr → RExpr → RExpr
   | if_ : RExpr → RExpr → RExpr → RExpr
   | while_ : RExpr → RExpr → RExpr
+  | join : Bool → Ident → List Ident → RExpr → RExpr → RExpr
+  | jump : Ident → List RExpr → RExpr
   | match_ : RExpr → List (Pat × RExpr) → RExpr
   | makeData : Ident → Nat → List RExpr → RExpr
   | getTag : RExpr → RExpr
@@ -330,6 +340,9 @@ def compileExpr (svars : List Ident) (rid : RegionId) : Expr → RExpr
   | .if_ c t e =>
     .if_ (compileExpr svars rid c) (compileExpr svars rid t) (compileExpr svars rid e)
   | .while_ c b => .while_ (compileExpr svars rid c) (compileExpr svars rid b)
+  | .join isRec lbl ps jsBody entryBody =>
+    .join isRec lbl ps (compileExpr svars rid jsBody) (compileExpr svars rid entryBody)
+  | .jump lbl args => .jump lbl (compileExprList svars rid args)
   | .match_ scrut arms =>
     .match_ (compileExpr svars rid scrut) (compileExprArms svars rid arms)
   | .makeData adt tag es => .makeData adt tag (compileExprList svars rid es)
@@ -370,6 +383,9 @@ def eraseRExpr : RExpr → Expr
   | .let_ y e1 e2 => .let_ y (eraseRExpr e1) (eraseRExpr e2)
   | .if_ c t e => .if_ (eraseRExpr c) (eraseRExpr t) (eraseRExpr e)
   | .while_ c b => .while_ (eraseRExpr c) (eraseRExpr b)
+  | .join isRec lbl ps jsBody entryBody =>
+    .join isRec lbl ps (eraseRExpr jsBody) (eraseRExpr entryBody)
+  | .jump lbl args => .jump lbl (eraseRExprList args)
   | .match_ scrut arms => .match_ (eraseRExpr scrut) (eraseRExprArms arms)
   | .makeData adt tag es => .makeData adt tag (eraseRExprList es)
   | .getTag e => .getTag (eraseRExpr e)
@@ -410,6 +426,9 @@ def rFreeVars : RExpr → List Ident
   | .let_ y e1 e2 => rFreeVars e1 ++ (rFreeVars e2).filter (fun z => z != y)
   | .if_ c t e => rFreeVars c ++ rFreeVars t ++ rFreeVars e
   | .while_ c b => rFreeVars c ++ rFreeVars b
+  | .join _ _ ps jsBody entryBody =>
+    (rFreeVars jsBody).filter (fun z => !(ps.contains z)) ++ rFreeVars entryBody
+  | .jump _ args => rFreeVarsList args
   | .match_ scrut arms => rFreeVars scrut ++ rFreeVarsArms arms
   | .makeData _ _ es => rFreeVarsList es
   | .getTag e => rFreeVars e
@@ -451,6 +470,8 @@ def rExprLocs : RExpr → List Loc
   | .let_ _ e1 e2 => rExprLocs e1 ++ rExprLocs e2
   | .if_ c t e => rExprLocs c ++ rExprLocs t ++ rExprLocs e
   | .while_ c b => rExprLocs c ++ rExprLocs b
+  | .join _ _ _ jsBody entryBody => rExprLocs jsBody ++ rExprLocs entryBody
+  | .jump _ args => rExprLocsList args
   | .match_ scrut arms => rExprLocs scrut ++ rExprLocsArms arms
   | .makeData _ _ es => rExprLocsList es
   | .getTag e => rExprLocs e
@@ -499,6 +520,10 @@ def rSubst (x : Ident) (v : RExpr) : RExpr → RExpr
       .let_ y (rSubst x v e1) (rSubst x v e2)
   | .if_ c t e => .if_ (rSubst x v c) (rSubst x v t) (rSubst x v e)
   | .while_ c b => .while_ (rSubst x v c) (rSubst x v b)
+  | .join isRec lbl ps jsBody entryBody =>
+    let jsBody' := if ps.contains x then jsBody else rSubst x v jsBody
+    .join isRec lbl ps jsBody' (rSubst x v entryBody)
+  | .jump lbl args => .jump lbl (rSubstList x v args)
   | .match_ scrut arms => .match_ (rSubst x v scrut) (rSubstArms x v arms)
   | .makeData adt tag es => .makeData adt tag (rSubstList x v es)
   | .getTag e => .getTag (rSubst x v e)
@@ -708,6 +733,42 @@ inductive RStep (Φ : FunEnv) (specs : List FnStackSpec) :
   | whileUnfold {c b : RExpr} {ρ : RStore} {n : RegionId} :
       RStep Φ specs (.while_ c b) ρ n (.if_ c (.block [b, .while_ c b]) (.lit .unit)) ρ n
 
+  -- Join points and tail jumps
+  | jumpArgs {lbl : Ident} {args args' : List RExpr} {ρ ρ' : RStore} {n n' : RegionId} :
+      RStepList Φ specs args ρ n args' ρ' n' →
+      RStep Φ specs (.jump lbl args) ρ n (.jump lbl args') ρ' n'
+  | jumpTrap {lbl : Ident} {args : List RExpr} {t : Trap} {ρ : RStore} {n : RegionId} :
+      RListFirstTrap args t →
+      RStep Φ specs (.jump lbl args) ρ n (.trap t) ρ n
+  | joinStep {isRec : Bool} {lbl : Ident} {ps : List Ident} {jsBody e e' : RExpr}
+      {ρ ρ' : RStore} {n n' : RegionId} :
+      RStep Φ specs e ρ n e' ρ' n' →
+      RStep Φ specs (.join isRec lbl ps jsBody e) ρ n (.join isRec lbl ps jsBody e') ρ' n'
+  | joinVal {isRec : Bool} {lbl : Ident} {ps : List Ident} {jsBody v : RExpr}
+      {ρ : RStore} {n : RegionId} :
+      IsRValue v →
+      RStep Φ specs (.join isRec lbl ps jsBody v) ρ n v ρ n
+  | joinTrap {isRec : Bool} {lbl : Ident} {ps : List Ident} {jsBody : RExpr} {t : Trap}
+      {ρ : RStore} {n : RegionId} :
+      RStep Φ specs (.join isRec lbl ps jsBody (.trap t)) ρ n (.trap t) ρ n
+  | joinJumpHitNonRec {lbl : Ident} {ps : List Ident} {jsBody : RExpr} {vs : List RExpr}
+      {ρ : RStore} {n : RegionId} :
+      (∀ v ∈ vs, IsRValue v) →
+      vs.length = ps.length →
+      RStep Φ specs (.join false lbl ps jsBody (.jump lbl vs)) ρ n
+        (rSubstMany (ps.zip vs) jsBody) ρ n
+  | joinJumpHitRec {lbl : Ident} {ps : List Ident} {jsBody : RExpr} {vs : List RExpr}
+      {ρ : RStore} {n : RegionId} :
+      (∀ v ∈ vs, IsRValue v) →
+      vs.length = ps.length →
+      RStep Φ specs (.join true lbl ps jsBody (.jump lbl vs)) ρ n
+        (.join true lbl ps jsBody (rSubstMany (ps.zip vs) jsBody)) ρ n
+  | joinJumpMiss {isRec : Bool} {lbl lbl' : Ident} {ps : List Ident} {jsBody : RExpr}
+      {vs : List RExpr} {ρ : RStore} {n : RegionId} :
+      lbl' ≠ lbl →
+      (∀ v ∈ vs, IsRValue v) →
+      RStep Φ specs (.join isRec lbl ps jsBody (.jump lbl' vs)) ρ n (.jump lbl' vs) ρ n
+
   -- Pattern matching
   | matchScrut {s s' : RExpr} {arms : List (Pat × RExpr)} {ρ ρ' : RStore} {n n' : RegionId} :
       RStep Φ specs s ρ n s' ρ' n' →
@@ -893,6 +954,12 @@ inductive DanglingAt (ρ : RStore) : RExpr → Prop where
   | if_ {c t e : RExpr} :
       DanglingAt ρ c →
       DanglingAt ρ (.if_ c t e)
+  | join {isRec : Bool} {lbl : Ident} {ps : List Ident} {jsBody e : RExpr} :
+      DanglingAt ρ e →
+      DanglingAt ρ (.join isRec lbl ps jsBody e)
+  | jumpArgs {lbl : Ident} {args : List RExpr} :
+      DanglingAtList ρ args →
+      DanglingAt ρ (.jump lbl args)
   | match_ {s : RExpr} {arms : List (Pat × RExpr)} :
       DanglingAt ρ s →
       DanglingAt ρ (.match_ s arms)
@@ -1159,6 +1226,11 @@ theorem eraseRExpr_compileExpr (svars : List Ident) (rid : RegionId) (e : Expr) 
   | while_ c b =>
     simp [compileExpr, eraseRExpr,
       eraseRExpr_compileExpr svars rid c, eraseRExpr_compileExpr svars rid b]
+  | join isRec lbl ps jsBody entryBody =>
+    simp [compileExpr, eraseRExpr,
+      eraseRExpr_compileExpr svars rid jsBody, eraseRExpr_compileExpr svars rid entryBody]
+  | jump lbl args =>
+    simp [compileExpr, eraseRExpr, eraseRExpr_compileExprList svars rid args]
   | match_ scrut arms =>
     simp [compileExpr, eraseRExpr,
       eraseRExpr_compileExpr svars rid scrut, eraseRExpr_compileExprArms svars rid arms]
@@ -1288,6 +1360,10 @@ theorem eraseRExpr_rSubst (x : Ident) (v e : RExpr) :
     split <;> simp [eraseRExpr, eraseRExpr_rSubst]
   | if_ c t e2 => simp [rSubst, eraseRExpr, subst, eraseRExpr_rSubst]
   | while_ c b => simp [rSubst, eraseRExpr, subst, eraseRExpr_rSubst]
+  | join isRec lbl ps jsBody entryBody =>
+    simp only [rSubst, eraseRExpr, subst]
+    split <;> simp [eraseRExpr_rSubst]
+  | jump lbl args => simp [rSubst, eraseRExpr, subst, eraseRExpr_rSubstList]
   | match_ scrut arms =>
     simp [rSubst, eraseRExpr, subst, eraseRExpr_rSubst, eraseRExpr_rSubstArms]
   | makeData adt tag es => simp [rSubst, eraseRExpr, subst, eraseRExpr_rSubstList]
@@ -1331,22 +1407,20 @@ theorem eraseRExpr_rSubstMany (bs : List (Ident × RExpr)) (e : RExpr) :
       simp only [rSubstMany, List.map_cons, substMany]
       rw [ih, eraseRExpr_rSubst]
 
+theorem map_zipIdents (xs : List Ident) (ys : List RExpr) :
+    (xs.zip ys).map (fun b => (b.1, eraseRExpr b.2)) = xs.zip (eraseRExprList ys) := by
+  induction xs generalizing ys with
+  | nil => rfl
+  | cons x xrest ih =>
+    cases ys with
+    | nil => rfl
+    | cons y yrest =>
+      simp [eraseRExprList, ih]
+
 theorem map_rZipParams (ps : List (Ident × Ty)) (vs : List RExpr) :
     (rZipParams ps vs).map (fun b => (b.1, eraseRExpr b.2)) =
-      zipParams ps (eraseRExprList vs) := by
-  unfold rZipParams zipParams
-  have haux : ∀ (xs : List Ident) (ys : List RExpr),
-      (xs.zip ys).map (fun b => (b.1, eraseRExpr b.2)) = xs.zip (eraseRExprList ys) := by
-    intro xs
-    induction xs with
-    | nil => intro _; rfl
-    | cons x xrest ih =>
-      intro ys
-      cases ys with
-      | nil => rfl
-      | cons y yrest =>
-        simp [eraseRExprList, ih]
-  exact haux (ps.map Prod.fst) vs
+      zipParams ps (eraseRExprList vs) :=
+  map_zipIdents (ps.map Prod.fst) vs
 
 mutual
 theorem matchPat_eraseRExpr {p : Pat} {v : RExpr} (hv : IsRValue v) :
@@ -1667,6 +1741,34 @@ theorem rstep_simulates_box (Δ : AdtEnv) (Φ : FunEnv) (specs : List FnStackSpe
     exact Or.inl ⟨_, .ifFalse, hm⟩
   | whileUnfold =>
     exact Or.inl ⟨_, .whileUnfold, hm⟩
+  | jumpArgs hsl =>
+    rcases (rstepList_simulates_box Δ Φ specs _).run hsl hm with ⟨σ', hsl', hm'⟩ | ⟨heq, hm'⟩
+    · exact Or.inl ⟨σ', .jumpArgs hsl', hm'⟩
+    · exact Or.inr ⟨by simp [eraseRExpr, heq], hm'⟩
+  | jumpTrap htr =>
+    exact Or.inl ⟨_, .jumpTrap (listFirstTrap_eraseRExprList htr), hm⟩
+  | joinStep hs =>
+    rcases (rstep_simulates_box Δ Φ specs _).run hs hm with ⟨σ', hs', hm'⟩ | ⟨heq, hm'⟩
+    · exact Or.inl ⟨σ', .joinStep hs', hm'⟩
+    · exact Or.inr ⟨by simp [eraseRExpr, heq], hm'⟩
+  | joinVal hv =>
+    exact Or.inl ⟨_, .joinVal (isValue_eraseRExpr hv), hm⟩
+  | joinTrap =>
+    exact Or.inl ⟨_, .joinTrap, hm⟩
+  | joinJumpHitNonRec hvals hlen =>
+    left
+    refine ⟨_, ?_, hm⟩
+    rw [eraseRExpr_rSubstMany, map_zipIdents]
+    exact .joinJumpHitNonRec (mem_eraseRExprList_of_isRValue hvals)
+      (by rw [length_eraseRExprList, hlen])
+  | joinJumpHitRec hvals hlen =>
+    left
+    refine ⟨_, ?_, hm⟩
+    simp only [eraseRExpr, eraseRExpr_rSubstMany, map_zipIdents]
+    exact .joinJumpHitRec (mem_eraseRExprList_of_isRValue hvals)
+      (by rw [length_eraseRExprList, hlen])
+  | joinJumpMiss hne hvals =>
+    exact Or.inl ⟨_, .joinJumpMiss hne (mem_eraseRExprList_of_isRValue hvals), hm⟩
   | matchScrut hs =>
     rcases (rstep_simulates_box Δ Φ specs _).run hs hm with ⟨σ', hs', hm'⟩ | ⟨heq, hm'⟩
     · exact Or.inl ⟨σ', .matchScrut hs', hm'⟩
@@ -1861,6 +1963,9 @@ def rOnlyDirectCellOps (x : Ident) : RExpr → Bool
   | .let_ y e1 e2 => y != x && rOnlyDirectCellOps x e1 && rOnlyDirectCellOps x e2
   | .if_ c t e => rOnlyDirectCellOps x c && rOnlyDirectCellOps x t && rOnlyDirectCellOps x e
   | .while_ c b => rOnlyDirectCellOps x c && rOnlyDirectCellOps x b
+  | .join _ _ ps jsBody entryBody =>
+    !(ps.contains x) && rOnlyDirectCellOps x jsBody && rOnlyDirectCellOps x entryBody
+  | .jump _ args => rOnlyDirectCellOpsList x args
   | .match_ scrut arms => rOnlyDirectCellOps x scrut && rOnlyDirectCellOpsArms x arms
   | .makeData _ _ es => rOnlyDirectCellOpsList x es
   | .getTag e => rOnlyDirectCellOps x e
@@ -1906,6 +2011,8 @@ def noRegionSyntax : RExpr → Bool
   | .let_ _ e1 e2 => noRegionSyntax e1 && noRegionSyntax e2
   | .if_ c t e => noRegionSyntax c && noRegionSyntax t && noRegionSyntax e
   | .while_ c b => noRegionSyntax c && noRegionSyntax b
+  | .join _ _ _ jsBody entryBody => noRegionSyntax jsBody && noRegionSyntax entryBody
+  | .jump _ args => noRegionSyntaxList args
   | .match_ scrut arms => noRegionSyntax scrut && noRegionSyntaxArms arms
   | .makeData _ _ es => noRegionSyntaxList es
   | .getTag e => noRegionSyntax e
@@ -1946,6 +2053,8 @@ def exprFrames : RExpr → List RegionId
   | .let_ _ e1 e2 => exprFrames e1 ++ exprFrames e2
   | .if_ c t e => exprFrames c ++ exprFrames t ++ exprFrames e
   | .while_ c b => exprFrames c ++ exprFrames b
+  | .join _ _ _ jsBody entryBody => exprFrames jsBody ++ exprFrames entryBody
+  | .jump _ args => exprFramesList args
   | .match_ scrut arms => exprFrames scrut ++ exprFramesArms arms
   | .makeData _ _ es => exprFramesList es
   | .getTag e => exprFrames e
@@ -1988,6 +2097,9 @@ def staticSyntaxWF : RExpr → Bool
   | .if_ c t e => staticSyntaxWF c && staticSyntaxWF t && staticSyntaxWF e
   | .while_ c b =>
     (exprFrames c).isEmpty && (exprFrames b).isEmpty && staticSyntaxWF c && staticSyntaxWF b
+  | .join _ _ _ jsBody entryBody =>
+    (exprFrames jsBody).isEmpty && staticSyntaxWF jsBody && staticSyntaxWF entryBody
+  | .jump _ args => staticSyntaxWFList args
   | .match_ scrut arms => staticSyntaxWF scrut && staticSyntaxWFArms arms
   | .makeData _ _ es => staticSyntaxWFList es
   | .getTag e => staticSyntaxWF e
@@ -2035,6 +2147,8 @@ def stackNewWF (enclosing : List RegionId) : RExpr → Bool
   | .if_ c t e =>
     stackNewWF enclosing c && stackNewWF enclosing t && stackNewWF enclosing e
   | .while_ c b => stackNewWF enclosing c && stackNewWF enclosing b
+  | .join _ _ _ jsBody entryBody => stackNewWF enclosing jsBody && stackNewWF enclosing entryBody
+  | .jump _ args => stackNewWFList enclosing args
   | .match_ scrut arms => stackNewWF enclosing scrut && stackNewWFArms enclosing arms
   | .makeData _ _ es => stackNewWFList enclosing es
   | .getTag e => stackNewWF enclosing e
@@ -2083,6 +2197,8 @@ def locConfined (l : Loc) (rid : RegionId) (inReg : Bool) : RExpr → Bool
   | .if_ c t e =>
     locConfined l rid inReg c && locConfined l rid inReg t && locConfined l rid inReg e
   | .while_ c b => locConfined l rid inReg c && locConfined l rid inReg b
+  | .join _ _ _ jsBody entryBody => locConfined l rid inReg jsBody && locConfined l rid inReg entryBody
+  | .jump _ args => locConfinedList l rid inReg args
   | .match_ scrut arms => locConfined l rid inReg scrut && locConfinedArms l rid inReg arms
   | .makeData _ _ es => locConfinedList l rid inReg es
   | .getTag e => locConfined l rid inReg e
@@ -2141,7 +2257,7 @@ theorem rFreeVars_compileExpr (svars : List Ident) (rid : RegionId) (e : Expr) :
     rFreeVars (compileExpr svars rid e) = freeVars e := by
   cases e with
   | lit _ | var _ | loc _ | taskRef _ | syncRef _ _ | trap _ => rfl
-  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es =>
+  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es | jump _ es =>
     simp [compileExpr, rFreeVars, freeVars, rFreeVars_compileExprList svars rid es]
   | lam m ps ret body =>
     simp [compileExpr, rFreeVars, freeVars, rFreeVars_compileExpr [] rid body]
@@ -2151,6 +2267,9 @@ theorem rFreeVars_compileExpr (svars : List Ident) (rid : RegionId) (e : Expr) :
   | bin _ e1 e2 | while_ e1 e2 | cellSet e1 e2 =>
     simp [compileExpr, rFreeVars, freeVars,
       rFreeVars_compileExpr svars rid e1, rFreeVars_compileExpr svars rid e2]
+  | join _ _ ps jsBody entryBody =>
+    simp [compileExpr, rFreeVars, freeVars,
+      rFreeVars_compileExpr svars rid jsBody, rFreeVars_compileExpr svars rid entryBody]
   | un _ e1 | getTag e1 | cellNew e1 | cellGet e1 | spawn e1 | await e1 =>
     simp [compileExpr, rFreeVars, freeVars, rFreeVars_compileExpr svars rid e1]
   | let_ y e1 e2 =>
@@ -2201,14 +2320,14 @@ theorem rExprLocs_compileExpr (svars : List Ident) (rid : RegionId) (e : Expr) :
     rExprLocs (compileExpr svars rid e) = exprLocs e := by
   cases e with
   | lit _ | var _ | loc _ | taskRef _ | syncRef _ _ | trap _ => rfl
-  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es =>
+  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es | jump _ es =>
     simp [compileExpr, rExprLocs, exprLocs, rExprLocs_compileExprList svars rid es]
   | lam m ps ret body =>
     simp [compileExpr, rExprLocs, exprLocs, rExprLocs_compileExpr [] rid body]
   | apply fn args =>
     simp [compileExpr, rExprLocs, exprLocs,
       rExprLocs_compileExpr svars rid fn, rExprLocs_compileExprList svars rid args]
-  | bin _ e1 e2 | while_ e1 e2 | cellSet e1 e2 =>
+  | bin _ e1 e2 | while_ e1 e2 | cellSet e1 e2 | join _ _ _ e1 e2 =>
     simp [compileExpr, rExprLocs, exprLocs,
       rExprLocs_compileExpr svars rid e1, rExprLocs_compileExpr svars rid e2]
   | un _ e1 | getTag e1 | cellNew e1 | cellGet e1 | spawn e1 | await e1 =>
@@ -2262,7 +2381,7 @@ theorem rOnlyDirectCellOps_compileExpr (x : Ident) (svars : List Ident) (rid : R
     rOnlyDirectCellOps x (compileExpr svars rid e) = onlyDirectCellOps x e := by
   cases e with
   | lit _ | var _ | loc _ | taskRef _ | syncRef _ _ | trap _ => rfl
-  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es =>
+  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es | jump _ es =>
     simp [compileExpr, rOnlyDirectCellOps, onlyDirectCellOps,
       rOnlyDirectCellOps_compileExprList x svars rid es]
   | lam m ps ret body =>
@@ -2276,6 +2395,10 @@ theorem rOnlyDirectCellOps_compileExpr (x : Ident) (svars : List Ident) (rid : R
     simp [compileExpr, rOnlyDirectCellOps, onlyDirectCellOps,
       rOnlyDirectCellOps_compileExpr x svars rid e1,
       rOnlyDirectCellOps_compileExpr x svars rid e2]
+  | join _ _ ps jsBody entryBody =>
+    simp [compileExpr, rOnlyDirectCellOps, onlyDirectCellOps,
+      rOnlyDirectCellOps_compileExpr x svars rid jsBody,
+      rOnlyDirectCellOps_compileExpr x svars rid entryBody]
   | un _ e1 | getTag e1 | cellNew e1 | spawn e1 | await e1 =>
     simp [compileExpr, rOnlyDirectCellOps, onlyDirectCellOps,
       rOnlyDirectCellOps_compileExpr x svars rid e1]
@@ -2342,14 +2465,14 @@ theorem noRegionSyntax_compileExpr_nil (rid : RegionId) (e : Expr) :
     noRegionSyntax (compileExpr [] rid e) = true := by
   cases e with
   | lit _ | var _ | loc _ | taskRef _ | syncRef _ _ | trap _ => rfl
-  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es =>
+  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es | jump _ es =>
     simp [compileExpr, noRegionSyntax, noRegionSyntax_compileExprList_nil rid es]
   | lam m ps ret body =>
     simp [compileExpr, noRegionSyntax, noRegionSyntax_compileExpr_nil rid body]
   | apply fn args =>
     simp [compileExpr, noRegionSyntax,
       noRegionSyntax_compileExpr_nil rid fn, noRegionSyntax_compileExprList_nil rid args]
-  | bin _ e1 e2 | while_ e1 e2 | cellSet e1 e2 =>
+  | bin _ e1 e2 | while_ e1 e2 | cellSet e1 e2 | join _ _ _ e1 e2 =>
     simp [compileExpr, noRegionSyntax,
       noRegionSyntax_compileExpr_nil rid e1, noRegionSyntax_compileExpr_nil rid e2]
   | un _ e1 | getTag e1 | cellNew e1 | cellGet e1 | spawn e1 | await e1 =>
@@ -2399,14 +2522,14 @@ theorem exprFrames_compileExpr (svars : List Ident) (rid : RegionId) (e : Expr) 
     exprFrames (compileExpr svars rid e) = [] := by
   cases e with
   | lit _ | var _ | loc _ | taskRef _ | syncRef _ _ | trap _ => rfl
-  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es =>
+  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es | jump _ es =>
     simp [compileExpr, exprFrames, exprFrames_compileExprList svars rid es]
   | lam m ps ret body =>
     simp [compileExpr, exprFrames, exprFrames_compileExpr [] rid body]
   | apply fn args =>
     simp [compileExpr, exprFrames,
       exprFrames_compileExpr svars rid fn, exprFrames_compileExprList svars rid args]
-  | bin _ e1 e2 | while_ e1 e2 | cellSet e1 e2 =>
+  | bin _ e1 e2 | while_ e1 e2 | cellSet e1 e2 | join _ _ _ e1 e2 =>
     simp [compileExpr, exprFrames,
       exprFrames_compileExpr svars rid e1, exprFrames_compileExpr svars rid e2]
   | un _ e1 | getTag e1 | cellNew e1 | cellGet e1 | spawn e1 | await e1 =>
@@ -2459,7 +2582,7 @@ theorem staticSyntaxWF_compileExpr (svars : List Ident) (rid : RegionId) (e : Ex
     staticSyntaxWF (compileExpr svars rid e) = true := by
   cases e with
   | lit _ | var _ | loc _ | taskRef _ | syncRef _ _ | trap _ => rfl
-  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es =>
+  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es | jump _ es =>
     simp [compileExpr, staticSyntaxWF, staticSyntaxWF_compileExprList svars rid es]
   | lam m ps ret body =>
     simp [compileExpr, staticSyntaxWF, noRegionSyntax_compileExpr_nil rid body]
@@ -2473,6 +2596,10 @@ theorem staticSyntaxWF_compileExpr (svars : List Ident) (rid : RegionId) (e : Ex
     simp [compileExpr, staticSyntaxWF,
       exprFrames_compileExpr svars rid c, exprFrames_compileExpr svars rid b,
       staticSyntaxWF_compileExpr svars rid c, staticSyntaxWF_compileExpr svars rid b]
+  | join _ _ _ jsBody entryBody =>
+    simp [compileExpr, staticSyntaxWF,
+      exprFrames_compileExpr svars rid jsBody,
+      staticSyntaxWF_compileExpr svars rid jsBody, staticSyntaxWF_compileExpr svars rid entryBody]
   | un _ e1 | getTag e1 | cellNew e1 | cellGet e1 | spawn e1 | await e1 =>
     simp [compileExpr, staticSyntaxWF, staticSyntaxWF_compileExpr svars rid e1]
   | let_ y e1 e2 =>
@@ -2524,7 +2651,7 @@ theorem stackNewWF_of_noRegionSyntax (enc : List RegionId) {e : RExpr}
   cases e with
   | lit _ | var _ | loc _ | taskRef _ | syncRef _ _ | trap _ => rfl
   | stackCellNew _ _ | frame _ _ => simp [noRegionSyntax] at h
-  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es =>
+  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es | jump _ es =>
     simp only [noRegionSyntax] at h
     simp [stackNewWF, stackNewWFList_of_noRegionSyntax enc h]
   | lam _ _ _ body =>
@@ -2534,7 +2661,7 @@ theorem stackNewWF_of_noRegionSyntax (enc : List RegionId) {e : RExpr}
     simp only [noRegionSyntax, Bool.and_eq_true] at h
     simp [stackNewWF, stackNewWF_of_noRegionSyntax enc h.1,
       stackNewWFList_of_noRegionSyntax enc h.2]
-  | bin _ e1 e2 | while_ e1 e2 | cellSet e1 e2 =>
+  | bin _ e1 e2 | while_ e1 e2 | cellSet e1 e2 | join _ _ _ e1 e2 =>
     simp only [noRegionSyntax, Bool.and_eq_true] at h
     simp [stackNewWF, stackNewWF_of_noRegionSyntax enc h.1, stackNewWF_of_noRegionSyntax enc h.2]
   | un _ e1 | getTag e1 | cellNew e1 | cellGet e1 | spawn e1 | await e1 =>
@@ -2590,7 +2717,7 @@ theorem stackNewWF_compileExpr (enc : List RegionId) (svars : List Ident) (rid :
   | lam m ps ret body =>
     simp only [compileExpr, stackNewWF]
     exact stackNewWF_of_noRegionSyntax [] (noRegionSyntax_compileExpr_nil rid body)
-  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es =>
+  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es | jump _ es =>
     simp only [compileExpr, stackNewWF]
     apply stackNewWFList_compileExpr enc svars rid es hrid
     intro x hx
@@ -2617,6 +2744,18 @@ theorem stackNewWF_compileExpr (enc : List RegionId) (svars : List Ident) (rid :
       rcases hvars x hx with h1 | h2
       · simp only [checkStackVarInExpr, Bool.and_eq_true] at h1; exact Or.inl h1.1
       · simp only [onlyDirectCellOps, Bool.and_eq_true] at h2; exact Or.inr h2.1
+    · intro x hx
+      rcases hvars x hx with h1 | h2
+      · simp only [checkStackVarInExpr, Bool.and_eq_true] at h1; exact Or.inl h1.2
+      · simp only [onlyDirectCellOps, Bool.and_eq_true] at h2; exact Or.inr h2.2
+  | join _ _ _ jsBody entryBody =>
+    simp only [compileExpr, stackNewWF, Bool.and_eq_true]
+    refine ⟨stackNewWF_compileExpr enc svars rid jsBody hrid ?_,
+            stackNewWF_compileExpr enc svars rid entryBody hrid ?_⟩
+    · intro x hx
+      rcases hvars x hx with h1 | h2
+      · simp only [checkStackVarInExpr, Bool.and_eq_true] at h1; exact Or.inl h1.1.2
+      · simp only [onlyDirectCellOps, Bool.and_eq_true] at h2; exact Or.inr h2.1.2
     · intro x hx
       rcases hvars x hx with h1 | h2
       · simp only [checkStackVarInExpr, Bool.and_eq_true] at h1; exact Or.inl h1.2
@@ -2883,7 +3022,7 @@ theorem exprFrames_of_noRegionSyntax {e : RExpr} (h : noRegionSyntax e = true) :
   cases e with
   | lit _ | var _ | loc _ | taskRef _ | syncRef _ _ | trap _ => rfl
   | stackCellNew _ _ | frame _ _ => simp [noRegionSyntax] at h
-  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es =>
+  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es | jump _ es =>
     simp only [noRegionSyntax] at h
     simp [exprFrames, exprFramesList_of_noRegionSyntax h]
   | lam _ _ _ body =>
@@ -2892,7 +3031,7 @@ theorem exprFrames_of_noRegionSyntax {e : RExpr} (h : noRegionSyntax e = true) :
   | apply fn args =>
     simp only [noRegionSyntax, Bool.and_eq_true] at h
     simp [exprFrames, exprFrames_of_noRegionSyntax h.1, exprFramesList_of_noRegionSyntax h.2]
-  | bin _ e1 e2 | let_ _ e1 e2 | while_ e1 e2 | cellSet e1 e2 =>
+  | bin _ e1 e2 | let_ _ e1 e2 | while_ e1 e2 | cellSet e1 e2 | join _ _ _ e1 e2 =>
     simp only [noRegionSyntax, Bool.and_eq_true] at h
     simp [exprFrames, exprFrames_of_noRegionSyntax h.1, exprFrames_of_noRegionSyntax h.2]
   | un _ e1 | getTag e1 | cellNew e1 | cellGet e1 | spawn e1 | await e1 =>
@@ -2975,7 +3114,7 @@ theorem rSubst_not_free {x : Ident} (u : RExpr) {e : RExpr} (hnf : x ∉ rFreeVa
     simp only [rFreeVars, List.mem_singleton] at hnf
     have hne : (y == x) = false := beq_eq_false_iff_ne.mpr (Ne.symm hnf)
     simp [rSubst, hne]
-  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es =>
+  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es | jump _ es =>
     simp only [rFreeVars] at hnf
     simp [rSubst, rSubstList_not_free u hnf]
   | lam m ps ret body =>
@@ -2996,6 +3135,18 @@ theorem rSubst_not_free {x : Ident} (u : RExpr) {e : RExpr} (hnf : x ∉ rFreeVa
   | bin _ e1 e2 | while_ e1 e2 | cellSet e1 e2 =>
     simp only [rFreeVars, List.mem_append, not_or] at hnf
     simp [rSubst, rSubst_not_free u hnf.1, rSubst_not_free u hnf.2]
+  | join _ _ ps jsBody entryBody =>
+    simp only [rFreeVars, List.mem_append, not_or] at hnf
+    simp only [rSubst, rSubst_not_free u hnf.2]
+    cases hpb : ps.contains x with
+    | true => simp
+    | false =>
+      have hnb : x ∉ rFreeVars jsBody := by
+        intro hm
+        apply hnf.1
+        simp only [List.mem_filter, hpb]
+        exact ⟨hm, rfl⟩
+      simp [rSubst_not_free u hnb]
   | un _ e1 | getTag e1 | cellNew e1 | stackCellNew _ e1 | cellGet e1
   | spawn e1 | await e1 | frame _ e1 =>
     simp only [rFreeVars] at hnf
@@ -3069,7 +3220,7 @@ theorem rFreeVars_rSubst_subset {x : Ident} {v : RExpr} (hcl : rFreeVars v = [])
       simp only [Bool.false_eq_true, ↓reduceIte, rFreeVars, List.mem_singleton] at hz
       subst hz
       exact ⟨List.Mem.head _, beq_eq_false_iff_ne.mp hyx⟩
-  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es =>
+  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es | jump _ es =>
     intro z hz
     exact rFreeVarsList_rSubst_subset hcl es z hz
   | lam m ps ret body =>
@@ -3103,6 +3254,21 @@ theorem rFreeVars_rSubst_subset {x : Ident} {v : RExpr} (hcl : rFreeVars v = [])
       exact ⟨Or.inl ha, hb⟩
     · have ⟨ha, hb⟩ := rFreeVars_rSubst_subset hcl e2 z h2
       exact ⟨Or.inr ha, hb⟩
+  | join _ _ ps jsBody entryBody =>
+    intro z hz
+    simp only [rSubst, rFreeVars, List.mem_append, List.mem_filter] at hz ⊢
+    rcases hz with ⟨hj, hnp⟩ | he
+    · cases hpb : ps.contains x with
+      | true =>
+        simp only [hpb, ↓reduceIte] at hj
+        refine ⟨Or.inl ⟨hj, hnp⟩, ?_⟩
+        intro hzx; subst hzx; rw [hpb] at hnp; cases hnp
+      | false =>
+        simp only [hpb, Bool.false_eq_true, ↓reduceIte] at hj
+        have ⟨ha, hne⟩ := rFreeVars_rSubst_subset hcl jsBody z hj
+        exact ⟨Or.inl ⟨ha, hnp⟩, hne⟩
+    · have ⟨ha, hne⟩ := rFreeVars_rSubst_subset hcl entryBody z he
+      exact ⟨Or.inr ha, hne⟩
   | un _ e1 | getTag e1 | cellNew e1 | stackCellNew _ e1 | cellGet e1
   | spawn e1 | await e1 | frame _ e1 =>
     intro z hz
@@ -3221,7 +3387,7 @@ theorem rExprLocs_rSubst_subset (x : Ident) (v e : RExpr) :
     split
     · intro l hl; exact Or.inr hl
     · intro _ hl; cases hl
-  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es =>
+  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es | jump _ es =>
     intro l hl
     exact rExprLocsList_rSubst_subset x v es l hl
   | lam m ps ret body =>
@@ -3241,6 +3407,14 @@ theorem rExprLocs_rSubst_subset (x : Ident) (v e : RExpr) :
     rcases hl with h1 | h2
     · exact (rExprLocs_rSubst_subset x v e1 l h1).imp Or.inl id
     · exact (rExprLocs_rSubst_subset x v e2 l h2).imp Or.inr id
+  | join _ _ ps jsBody entryBody =>
+    intro l hl
+    simp only [rSubst, rExprLocs, List.mem_append] at hl ⊢
+    rcases hl with h1 | h2
+    · split at h1
+      · exact Or.inl (Or.inl h1)
+      · exact (rExprLocs_rSubst_subset x v jsBody l h1).imp Or.inl id
+    · exact (rExprLocs_rSubst_subset x v entryBody l h2).imp Or.inr id
   | un _ e1 | getTag e1 | cellNew e1 | stackCellNew _ e1 | cellGet e1
   | spawn e1 | await e1 | frame _ e1 =>
     intro l hl
@@ -3327,7 +3501,7 @@ theorem noRegionSyntax_rSubst (x : Ident) {v e : RExpr}
     · exact hv
     · rfl
   | stackCellNew _ _ | frame _ _ => simp [noRegionSyntax] at he
-  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es =>
+  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es | jump _ es =>
     simp only [noRegionSyntax] at he
     simp [rSubst, noRegionSyntax, noRegionSyntaxList_rSubst x hv he]
   | lam m ps ret body =>
@@ -3344,6 +3518,13 @@ theorem noRegionSyntax_rSubst (x : Ident) {v e : RExpr}
     simp only [noRegionSyntax, Bool.and_eq_true] at he
     simp [rSubst, noRegionSyntax,
       noRegionSyntax_rSubst x hv he.1, noRegionSyntax_rSubst x hv he.2]
+  | join _ _ ps jsBody entryBody =>
+    simp only [noRegionSyntax, Bool.and_eq_true] at he
+    simp only [rSubst, noRegionSyntax, Bool.and_eq_true]
+    refine ⟨?_, noRegionSyntax_rSubst x hv he.2⟩
+    split
+    · exact he.1
+    · exact noRegionSyntax_rSubst x hv he.1
   | un _ e1 | getTag e1 | cellNew e1 | cellGet e1 | spawn e1 | await e1 =>
     simp only [noRegionSyntax] at he
     simp [rSubst, noRegionSyntax, noRegionSyntax_rSubst x hv he]
@@ -3401,7 +3582,7 @@ theorem exprFrames_rSubst (x : Ident) {v : RExpr} (hv : exprFrames v = []) (e : 
     split
     · exact hv
     · rfl
-  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es =>
+  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es | jump _ es =>
     simp [rSubst, exprFrames, exprFramesList_rSubst x hv es]
   | lam m ps ret body =>
     simp only [rSubst]
@@ -3412,6 +3593,9 @@ theorem exprFrames_rSubst (x : Ident) {v : RExpr} (hv : exprFrames v = []) (e : 
     simp [rSubst, exprFrames, exprFrames_rSubst x hv fn, exprFramesList_rSubst x hv args]
   | bin _ e1 e2 | while_ e1 e2 | cellSet e1 e2 =>
     simp [rSubst, exprFrames, exprFrames_rSubst x hv e1, exprFrames_rSubst x hv e2]
+  | join _ _ ps jsBody entryBody =>
+    simp only [rSubst, exprFrames]
+    split <;> simp [exprFrames_rSubst x hv jsBody, exprFrames_rSubst x hv entryBody]
   | un _ e1 | getTag e1 | cellNew e1 | stackCellNew _ e1 | cellGet e1
   | spawn e1 | await e1 | frame _ e1 =>
     simp [rSubst, exprFrames, exprFrames_rSubst x hv e1]
@@ -3471,7 +3655,7 @@ theorem staticSyntaxWF_rSubst (x : Ident) {v e : RExpr}
     split
     · exact hsw
     · rfl
-  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es =>
+  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es | jump _ es =>
     simp only [staticSyntaxWF] at he
     simp [rSubst, staticSyntaxWF, staticSyntaxWFList_rSubst x hsw hnr he]
   | lam m ps ret body =>
@@ -3494,6 +3678,17 @@ theorem staticSyntaxWF_rSubst (x : Ident) {v e : RExpr}
     simp [rSubst, staticSyntaxWF, exprFrames_rSubst x hvf c, exprFrames_rSubst x hvf b,
       he.1.1.1, he.1.1.2,
       staticSyntaxWF_rSubst x hsw hnr he.1.2, staticSyntaxWF_rSubst x hsw hnr he.2]
+  | join _ _ ps jsBody entryBody =>
+    simp only [staticSyntaxWF, Bool.and_eq_true] at he
+    have hvf : exprFrames v = [] := exprFrames_of_noRegionSyntax hnr
+    simp only [rSubst, staticSyntaxWF, Bool.and_eq_true]
+    refine ⟨⟨?_, ?_⟩, staticSyntaxWF_rSubst x hsw hnr he.2⟩
+    · split
+      · exact he.1.1
+      · simp [exprFrames_rSubst x hvf jsBody, he.1.1]
+    · split
+      · exact he.1.2
+      · exact staticSyntaxWF_rSubst x hsw hnr he.1.2
   | un _ e1 | getTag e1 | cellNew e1 | stackCellNew _ e1 | cellGet e1
   | spawn e1 | await e1 | frame _ e1 =>
     simp only [staticSyntaxWF] at he
@@ -3587,7 +3782,7 @@ theorem rOnlyDirectCellOps_rSubst_other {x z : Ident} {v e : RExpr}
     split
     · exact rOnlyDirectCellOps_of_isRValue_closed x hv hcl
     · exact he
-  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es =>
+  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es | jump _ es =>
     simp only [rOnlyDirectCellOps] at he
     simp [rSubst, rOnlyDirectCellOps, rOnlyDirectCellOpsList_rSubst_other hne hv hcl he]
   | lam m ps ret body =>
@@ -3616,6 +3811,13 @@ theorem rOnlyDirectCellOps_rSubst_other {x z : Ident} {v e : RExpr}
     simp [rSubst, rOnlyDirectCellOps,
       rOnlyDirectCellOps_rSubst_other hne hv hcl he.1,
       rOnlyDirectCellOps_rSubst_other hne hv hcl he.2]
+  | join _ _ ps jsBody entryBody =>
+    simp only [rOnlyDirectCellOps, Bool.and_eq_true] at he
+    simp only [rSubst, rOnlyDirectCellOps, Bool.and_eq_true]
+    refine ⟨⟨he.1.1, ?_⟩, rOnlyDirectCellOps_rSubst_other hne hv hcl he.2⟩
+    split
+    · exact he.1.2
+    · exact rOnlyDirectCellOps_rSubst_other hne hv hcl he.1.2
   | un _ e1 | getTag e1 | cellNew e1 | stackCellNew _ e1 | spawn e1 | await e1 | frame _ e1 =>
     simp only [rOnlyDirectCellOps] at he
     simp [rSubst, rOnlyDirectCellOps, rOnlyDirectCellOps_rSubst_other hne hv hcl he]
@@ -3729,9 +3931,16 @@ theorem stackNewWF_rSubst (enc : List RegionId) (z : Ident) {v e : RExpr}
     split
     · exact stackNewWF_of_noRegionSyntax enc (noRegionSyntax_of_isRValue hv hsw)
     · rfl
-  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es =>
+  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es | jump _ es =>
     simp only [stackNewWF] at he
     simp [rSubst, stackNewWF, stackNewWFList_rSubst enc z hv hcl hsw he]
+  | join _ _ ps jsBody entryBody =>
+    simp only [stackNewWF, Bool.and_eq_true] at he
+    simp only [rSubst, stackNewWF, Bool.and_eq_true]
+    refine ⟨?_, stackNewWF_rSubst enc z hv hcl hsw he.2⟩
+    split
+    · exact he.1
+    · exact stackNewWF_rSubst enc z hv hcl hsw he.1
   | lam m ps ret body =>
     simp only [stackNewWF] at he
     simp only [rSubst]
@@ -3956,7 +4165,7 @@ theorem not_mem_locs_of_locConfined_false {l : Loc} {rid : RegionId} (e : RExpr)
     simp only [locConfined, bne_iff_ne] at hc
     simp only [rExprLocs, List.mem_singleton]
     exact Ne.symm hc
-  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es =>
+  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es | jump _ es =>
     simp only [locConfined] at hc
     simp only [exprFrames] at hnf
     exact not_mem_locsList_of_locConfined_false es hc hnf
@@ -3970,7 +4179,7 @@ theorem not_mem_locs_of_locConfined_false {l : Loc} {rid : RegionId} (e : RExpr)
     simp only [rExprLocs, List.mem_append, not_or]
     exact ⟨not_mem_locs_of_locConfined_false fn hc.1 hnf.1,
            not_mem_locsList_of_locConfined_false args hc.2 hnf.2⟩
-  | bin _ e1 e2 | while_ e1 e2 =>
+  | bin _ e1 e2 | while_ e1 e2 | join _ _ _ e1 e2 =>
     simp only [locConfined, Bool.and_eq_true] at hc
     simp only [exprFrames, List.mem_append, not_or] at hnf
     simp only [rExprLocs, List.mem_append, not_or]
@@ -4119,7 +4328,7 @@ theorem locConfined_of_not_mem_locs (l : Loc) (rid : RegionId) (inReg : Bool) (e
   | loc l' =>
     simp only [rExprLocs, List.mem_singleton] at hnl
     exact bne_iff_ne.mpr (Ne.symm hnl)
-  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es =>
+  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es | jump _ es =>
     simp only [rExprLocs] at hnl
     exact locConfinedList_of_not_mem_locs l rid inReg es hnl
   | lam _ _ _ body =>
@@ -4129,7 +4338,7 @@ theorem locConfined_of_not_mem_locs (l : Loc) (rid : RegionId) (inReg : Bool) (e
     simp only [rExprLocs, List.mem_append, not_or] at hnl
     simp [locConfined, locConfined_of_not_mem_locs l rid inReg fn hnl.1,
       locConfinedList_of_not_mem_locs l rid inReg args hnl.2]
-  | bin _ e1 e2 | while_ e1 e2 =>
+  | bin _ e1 e2 | while_ e1 e2 | join _ _ _ e1 e2 =>
     simp only [rExprLocs, List.mem_append, not_or] at hnl
     simp [locConfined, locConfined_of_not_mem_locs l rid inReg e1 hnl.1,
       locConfined_of_not_mem_locs l rid inReg e2 hnl.2]
@@ -4200,7 +4409,7 @@ theorem locConfined_rSubst_other (l : Loc) (rid : RegionId) (inReg : Bool) (z : 
     split
     · exact locConfined_of_not_mem_locs l rid inReg v hnl
     · rfl
-  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es =>
+  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es | jump _ es =>
     simp only [locConfined] at hc
     exact locConfinedList_rSubst_other l rid inReg z hv hcl hnl es hc
   | lam m ps ret body =>
@@ -4219,6 +4428,13 @@ theorem locConfined_rSubst_other (l : Loc) (rid : RegionId) (inReg : Bool) (z : 
     simp [rSubst, locConfined,
       locConfined_rSubst_other l rid inReg z hv hcl hnl e1 hc.1,
       locConfined_rSubst_other l rid inReg z hv hcl hnl e2 hc.2]
+  | join _ _ ps jsBody entryBody =>
+    simp only [locConfined, Bool.and_eq_true] at hc
+    simp only [rSubst, locConfined, Bool.and_eq_true]
+    refine ⟨?_, locConfined_rSubst_other l rid inReg z hv hcl hnl entryBody hc.2⟩
+    split
+    · exact hc.1
+    · exact locConfined_rSubst_other l rid inReg z hv hcl hnl jsBody hc.1
   | un _ e1 | getTag e1 | cellNew e1 | stackCellNew _ e1 | spawn e1 | await e1 =>
     simp only [locConfined] at hc
     exact locConfined_rSubst_other l rid inReg z hv hcl hnl e1 hc
@@ -4353,7 +4569,7 @@ theorem locConfined_rSubst_self (l : Loc) (rid : RegionId) (x : Ident) (e : RExp
     simp only [rOnlyDirectCellOps, bne_iff_ne] at hd
     have hyx : (y == x) = false := beq_eq_false_iff_ne.mpr hd
     simp [rSubst, hyx, locConfined]
-  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es =>
+  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es | jump _ es =>
     simp only [locConfined] at hc
     simp only [rOnlyDirectCellOps] at hd
     exact locConfinedList_rSubst_self l rid x es hc hd
@@ -4377,6 +4593,16 @@ theorem locConfined_rSubst_self (l : Loc) (rid : RegionId) (x : Ident) (e : RExp
     simp [rSubst, locConfined,
       locConfined_rSubst_self l rid x e1 hc.1 hd.1,
       locConfined_rSubst_self l rid x e2 hc.2 hd.2]
+  | join _ _ ps jsBody entryBody =>
+    simp only [locConfined, Bool.and_eq_true] at hc
+    simp only [rOnlyDirectCellOps, Bool.and_eq_true] at hd
+    have hnp : ps.contains x = false := by
+      cases hpb : ps.contains x with
+      | false => rfl
+      | true => have h1 := hd.1.1; rw [hpb] at h1; cases h1
+    simp only [rSubst, hnp, Bool.false_eq_true, ↓reduceIte, locConfined, Bool.and_eq_true]
+    exact ⟨locConfined_rSubst_self l rid x jsBody hc.1 hd.1.2,
+           locConfined_rSubst_self l rid x entryBody hc.2 hd.2⟩
   | un _ e1 | getTag e1 | cellNew e1 | stackCellNew _ e1 | spawn e1 | await e1 =>
     simp only [locConfined] at hc
     simp only [rOnlyDirectCellOps] at hd
@@ -4623,7 +4849,8 @@ theorem danglingAt_has_freed_loc_box (ρ : RStore) (re : RExpr) :
     exact ⟨_, _, hslot, List.Mem.head _⟩
   | write hslot _ =>
     exact ⟨_, _, hslot, List.mem_append.mpr (Or.inl (List.Mem.head _))⟩
-  | @tuple es hdl | @makeData _ _ es hdl | @applyDirArgs _ es hdl | @concPrimArgs _ es hdl =>
+  | @tuple es hdl | @makeData _ _ es hdl | @applyDirArgs _ es hdl | @concPrimArgs _ es hdl
+  | @jumpArgs _ es hdl =>
     exact (danglingAtList_has_freed_loc_box ρ es).run hdl
   | @blockCons e1 _ _ hd1 | @applyFn e1 _ hd1 | @binLeft _ e1 _ hd1
   | @let_ _ e1 _ hd1 | @match_ e1 _ hd1 | @cellSetLeft e1 _ hd1 =>
@@ -4632,7 +4859,7 @@ theorem danglingAt_has_freed_loc_box (ρ : RStore) (re : RExpr) :
   | @applyArgs _ args _ hdl =>
     rcases (danglingAtList_has_freed_loc_box ρ args).run hdl with ⟨l, rid, hslot, hmem⟩
     exact ⟨l, rid, hslot, List.mem_append.mpr (Or.inr hmem)⟩
-  | @binRight _ _ e2 _ _ _ hd2 | @cellSetRight _ e2 _ hd2 =>
+  | @binRight _ _ e2 _ _ _ hd2 | @cellSetRight _ e2 _ hd2 | @join _ _ _ _ e2 hd2 =>
     rcases (danglingAt_has_freed_loc_box ρ e2).run hd2 with ⟨l, rid, hslot, hmem⟩
     exact ⟨l, rid, hslot, List.mem_append.mpr (Or.inr hmem)⟩
   | @if_ c _ _ hd1 =>
@@ -4892,11 +5119,12 @@ theorem rstep_evol_box (Φ : FunEnv) (specs : List FnStackSpec) (re : RExpr) :
     RStepEvolBox Φ specs re := by
   refine ⟨fun {re' ρ ρ' n n'} hstep => ?_⟩
   cases hstep with
-  | tupleStep hsl | makeDataStep hsl | applyDirArgs hsl | concPrimArgs hsl =>
+  | tupleStep hsl | makeDataStep hsl | applyDirArgs hsl | concPrimArgs hsl | jumpArgs hsl =>
     exact (rstepList_evol_box Φ specs _).run hsl
   | tupleTrap _ | blockEmpty | blockConsTrap | applyFnTrap | applyArgsTrap _ _
   | applyDirTrap _ | unTrap | unVal _ | binLeftTrap | binAndFalse | binOrTrue
   | binRightTrap _ _ _ | binVal _ | binTrap _ | letTrap | ifTrap
+  | jumpTrap _ | joinTrap
   | matchScrutTrap | matchEmpty _ | makeDataTrap _ | getTagTrap | getTagVal _
   | cellNewTrap | stackCellNewTrap | cellGetTrap | cellSetLeftTrap
   | cellSetRightTrap _ | spawnTrap | awaitTrap | concPrimTrap _ =>
@@ -4976,16 +5204,49 @@ theorem rstep_evol_box (Φ : FunEnv) (specs : List FnStackSpec) (re : RExpr) :
     simp only [rExprLocs, List.mem_append, not_or] at hnl ⊢
     rcases hdead henv l hlt hnl.1 hslot with ⟨hn1', hslot'⟩
     exact ⟨⟨hn1', hnl.2⟩, hslot'⟩
-  | binRight _ _ _ hs | cellSetRight _ hs =>
+  | binRight _ _ _ hs | cellSetRight _ hs | joinStep hs =>
     rcases (rstep_evol_box Φ specs _).run hs with ⟨hev, hdead⟩
     refine ⟨hev, fun henv l hlt hnl hslot => ?_⟩
     simp only [rExprLocs, List.mem_append, not_or] at hnl ⊢
     rcases hdead henv l hlt hnl.2 hslot with ⟨hn2', hslot'⟩
     exact ⟨⟨hnl.1, hn2'⟩, hslot'⟩
-  | binAndTrue | binOrFalse =>
+  | binAndTrue | binOrFalse | joinVal _ | joinJumpMiss _ _ =>
     refine ⟨storeStepEvol_refl ρ n, fun _ l _ hnl hslot => ⟨?_, hslot⟩⟩
     simp only [rExprLocs, List.mem_append, not_or] at hnl
     exact hnl.2
+  | joinJumpHitNonRec _ _ =>
+    refine ⟨storeStepEvol_refl ρ n, fun _ l _ hnl hslot => ⟨?_, hslot⟩⟩
+    simp only [rExprLocs, List.mem_append, not_or] at hnl
+    intro hm
+    rcases rExprLocs_rSubstMany_subset _ _ l hm with hb | ⟨b, hb, hlb⟩
+    · exact hnl.1 hb
+    · have hb2 : b.2 ∈ _ := mem_zip_snd hb
+      have hsub : ∀ (es : List RExpr), b.2 ∈ es → l ∈ rExprLocs b.2 → l ∈ rExprLocsList es := by
+        intro es hes hloc
+        induction es with
+        | nil => cases hes
+        | cons a tl ihl =>
+          rcases List.mem_cons.mp hes with rfl | htl
+          · exact List.mem_append.mpr (Or.inl hloc)
+          · exact List.mem_append.mpr (Or.inr (ihl htl))
+      exact hnl.2 (hsub _ hb2 hlb)
+  | joinJumpHitRec _ _ =>
+    refine ⟨storeStepEvol_refl ρ n, fun _ l _ hnl hslot => ⟨?_, hslot⟩⟩
+    simp only [rExprLocs, List.mem_append, not_or] at hnl ⊢
+    refine ⟨hnl.1, ?_⟩
+    intro hm
+    rcases rExprLocs_rSubstMany_subset _ _ l hm with hb | ⟨b, hb, hlb⟩
+    · exact hnl.1 hb
+    · have hb2 : b.2 ∈ _ := mem_zip_snd hb
+      have hsub : ∀ (es : List RExpr), b.2 ∈ es → l ∈ rExprLocs b.2 → l ∈ rExprLocsList es := by
+        intro es hes hloc
+        induction es with
+        | nil => cases hes
+        | cons a tl ihl =>
+          rcases List.mem_cons.mp hes with rfl | htl
+          · exact List.mem_append.mpr (Or.inl hloc)
+          · exact List.mem_append.mpr (Or.inr (ihl htl))
+      exact hnl.2 (hsub _ hb2 hlb)
   | letVal _ =>
     refine ⟨storeStepEvol_refl ρ n, fun _ l _ hnl hslot => ⟨?_, hslot⟩⟩
     simp only [rExprLocs, List.mem_append, not_or] at hnl
@@ -5185,7 +5446,7 @@ theorem staticSyntaxWF_of_noRegionSyntax (e : RExpr) :
   cases e with
   | lit _ | var _ | loc _ | taskRef _ | syncRef _ _ | trap _ => rfl
   | stackCellNew _ _ | frame _ _ => simp [noRegionSyntax] at h
-  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es =>
+  | tuple es | block es | applyDir _ es | makeData _ _ es | concPrim _ es | jump _ es =>
     simp only [noRegionSyntax] at h
     exact staticSyntaxWFList_of_noRegionSyntax es h
   | lam _ _ _ body =>
@@ -5202,6 +5463,11 @@ theorem staticSyntaxWF_of_noRegionSyntax (e : RExpr) :
     simp only [noRegionSyntax, Bool.and_eq_true] at h
     simp [staticSyntaxWF, exprFrames_of_noRegionSyntax h.1, exprFrames_of_noRegionSyntax h.2,
       staticSyntaxWF_of_noRegionSyntax c h.1, staticSyntaxWF_of_noRegionSyntax b h.2]
+  | join _ _ _ jsBody entryBody =>
+    simp only [noRegionSyntax, Bool.and_eq_true] at h
+    simp [staticSyntaxWF, exprFrames_of_noRegionSyntax h.1,
+      staticSyntaxWF_of_noRegionSyntax jsBody h.1,
+      staticSyntaxWF_of_noRegionSyntax entryBody h.2]
   | un _ e1 | getTag e1 | cellNew e1 | cellGet e1 | spawn e1 | await e1 =>
     simp only [noRegionSyntax] at h
     exact staticSyntaxWF_of_noRegionSyntax e1 h
@@ -5279,11 +5545,12 @@ theorem rstep_core_box (Φ : FunEnv) (specs : List FnStackSpec) (re : RExpr) :
   | tupleTrap _ | blockEmpty | blockConsTrap | applyFnTrap | applyArgsTrap _ _
   | applyDirTrap _ | unTrap | unVal _ | binLeftTrap | binAndFalse | binOrTrue
   | binRightTrap _ _ _ | binVal _ | binTrap _ | letTrap | ifTrap
+  | jumpTrap _ | joinTrap
   | matchScrutTrap | matchEmpty _ | makeDataTrap _ | getTagTrap | getTagVal _
   | cellNewTrap | cellGetTrap | cellSetLeftTrap | cellSetRightTrap _
   | spawnTrap | awaitTrap | concPrimTrap _ =>
     exact ⟨hslots, rfl, (fun _ hm => nomatch hm), rfl, rfl, (fun _ hm => nomatch hm)⟩
-  | tupleStep hsl | makeDataStep hsl | applyDirArgs hsl | concPrimArgs hsl =>
+  | tupleStep hsl | makeDataStep hsl | applyDirArgs hsl | concPrimArgs hsl | jumpArgs hsl =>
     exact (rstepList_core_box Φ specs _).run enc henv hsl hslots hcl hlocs hsw hsn
   | blockSingle =>
     simp only [rFreeVars, rFreeVarsList, List.append_nil] at hcl
@@ -5510,12 +5777,131 @@ theorem rstep_core_box (Φ : FunEnv) (specs : List FnStackSpec) (re : RExpr) :
       rcases List.mem_append.mp hr with h1 | h2
       · exact Or.inl (List.mem_append.mpr (Or.inl h1))
       · exact (hfr2' r h2).imp (fun h => List.mem_append.mpr (Or.inr h)) id
-  | binAndTrue | binOrFalse =>
+  | binAndTrue | binOrFalse | joinVal _ | joinJumpMiss _ _ =>
     simp only [rFreeVars, List.append_eq_nil_iff] at hcl
     simp only [staticSyntaxWF, Bool.and_eq_true] at hsw
     simp only [stackNewWF, Bool.and_eq_true] at hsn
     exact ⟨hslots, hcl.2, fun l hl => hlocs l (List.mem_append.mpr (Or.inr hl)),
       hsw.2, hsn.2, fun r hr => Or.inl (List.mem_append.mpr (Or.inr hr))⟩
+  | joinStep hs =>
+    have hev := ((rstep_evol_box Φ specs _).run hs).1
+    simp only [rFreeVars, List.append_eq_nil_iff] at hcl
+    simp only [staticSyntaxWF, Bool.and_eq_true] at hsw
+    simp only [stackNewWF, Bool.and_eq_true] at hsn
+    rcases (rstep_core_box Φ specs _).run enc henv hs hslots hcl.2
+      (fun l hl => hlocs l (List.mem_append.mpr (Or.inr hl))) hsw.2 hsn.2 with
+      ⟨hslots', hcl2', hlocs2', hsw2', hsn2', hfr2'⟩
+    refine ⟨hslots', by simp only [rFreeVars, hcl.1, hcl2', List.append_nil], ?_,
+      by simp [staticSyntaxWF, hsw.1.1, hsw.1.2, hsw2'],
+      by simp [stackNewWF, hsn.1, hsn2'], ?_⟩
+    · intro l hl
+      rcases List.mem_append.mp hl with h1 | h2
+      · exact Nat.lt_of_lt_of_le (hlocs l (List.mem_append.mpr (Or.inl h1))) hev.1
+      · exact hlocs2' l h2
+    · intro r hr
+      rcases List.mem_append.mp hr with h1 | h2
+      · exact Or.inl (List.mem_append.mpr (Or.inl h1))
+      · exact (hfr2' r h2).imp (fun h => List.mem_append.mpr (Or.inr h)) id
+  | @joinJumpHitNonRec lbl ps jsBody args _ _ hvals hlen =>
+    simp only [rFreeVars, List.append_eq_nil_iff] at hcl
+    simp only [staticSyntaxWF, Bool.and_eq_true] at hsw
+    simp only [stackNewWF, Bool.and_eq_true] at hsn
+    have hbs : ∀ b ∈ ps.zip args,
+        IsRValue b.2 ∧ rFreeVars b.2 = [] ∧ staticSyntaxWF b.2 = true ∧
+          noRegionSyntax b.2 = true ∧ exprFrames b.2 = [] ∧
+          (∀ l ∈ rExprLocs b.2, l ∈ rExprLocsList args) := by
+      intro b hb
+      rcases mem_args_wf (mem_zip_snd hb) hvals hcl.2 hsw.2 with
+        ⟨hv, hc, hs, hnr, hf, hloc, _⟩
+      exact ⟨hv, hc, hs, hnr, hf, hloc⟩
+    have hf_js : exprFrames jsBody = [] := List.isEmpty_iff.mp hsw.1.1
+    refine ⟨hslots, ?_, ?_, ?_, ?_, ?_⟩
+    · apply List.eq_nil_iff_forall_not_mem.mpr
+      intro z hz
+      have ⟨hzb, hnotb⟩ := rFreeVars_rSubstMany_subset (fun b hb => (hbs b hb).2.1) jsBody z hz
+      have hfst : (ps.zip args).map Prod.fst = ps := map_fst_zip_eq hlen.symm
+      by_cases hmem_p : z ∈ ps
+      · rw [← hfst] at hmem_p
+        rcases List.mem_map.mp hmem_p with ⟨b, hb, rfl⟩
+        exact hnotb b hb rfl
+      · have hz_js : z ∈ (rFreeVars jsBody).filter (fun w => !(ps.contains w)) := by
+          simp only [List.mem_filter]
+          refine ⟨hzb, ?_⟩
+          cases hct : ps.contains z with
+          | false => rfl
+          | true => exact absurd (List.contains_iff_mem.mp hct) hmem_p
+        rw [hcl.1] at hz_js
+        cases hz_js
+    · intro l hl
+      rcases rExprLocs_rSubstMany_subset _ jsBody l hl with hb | ⟨b, hb, hlb⟩
+      · exact hlocs l (List.mem_append.mpr (Or.inl hb))
+      · exact hlocs l (List.mem_append.mpr (Or.inr ((hbs b hb).2.2.2.2.2 l hlb)))
+    · exact staticSyntaxWF_rSubstMany
+        (fun b hb => (hbs b hb).2.2.1)
+        (fun b hb => (hbs b hb).2.2.2.1)
+        hsw.1.2
+    · exact stackNewWF_rSubstMany enc
+        (fun b hb => (hbs b hb).1)
+        (fun b hb => (hbs b hb).2.1)
+        (fun b hb => (hbs b hb).2.2.1)
+        hsn.1
+    · intro r hr
+      rw [exprFrames_rSubstMany (fun b hb => (hbs b hb).2.2.2.2.1), hf_js] at hr
+      cases hr
+  | @joinJumpHitRec lbl ps jsBody args _ _ hvals hlen =>
+    simp only [rFreeVars, List.append_eq_nil_iff] at hcl
+    simp only [staticSyntaxWF, Bool.and_eq_true] at hsw
+    simp only [stackNewWF, Bool.and_eq_true] at hsn
+    have hbs : ∀ b ∈ ps.zip args,
+        IsRValue b.2 ∧ rFreeVars b.2 = [] ∧ staticSyntaxWF b.2 = true ∧
+          noRegionSyntax b.2 = true ∧ exprFrames b.2 = [] ∧
+          (∀ l ∈ rExprLocs b.2, l ∈ rExprLocsList args) := by
+      intro b hb
+      rcases mem_args_wf (mem_zip_snd hb) hvals hcl.2 hsw.2 with
+        ⟨hv, hc, hs, hnr, hf, hloc, _⟩
+      exact ⟨hv, hc, hs, hnr, hf, hloc⟩
+    have hf_js : exprFrames jsBody = [] := List.isEmpty_iff.mp hsw.1.1
+    have hcl_sub : rFreeVars (rSubstMany (ps.zip args) jsBody) = [] := by
+      apply List.eq_nil_iff_forall_not_mem.mpr
+      intro z hz
+      have ⟨hzb, hnotb⟩ := rFreeVars_rSubstMany_subset (fun b hb => (hbs b hb).2.1) jsBody z hz
+      have hfst : (ps.zip args).map Prod.fst = ps := map_fst_zip_eq hlen.symm
+      by_cases hmem_p : z ∈ ps
+      · rw [← hfst] at hmem_p
+        rcases List.mem_map.mp hmem_p with ⟨b, hb, rfl⟩
+        exact hnotb b hb rfl
+      · have hz_js : z ∈ (rFreeVars jsBody).filter (fun w => !(ps.contains w)) := by
+          simp only [List.mem_filter]
+          refine ⟨hzb, ?_⟩
+          cases hct : ps.contains z with
+          | false => rfl
+          | true => exact absurd (List.contains_iff_mem.mp hct) hmem_p
+        rw [hcl.1] at hz_js
+        cases hz_js
+    have hsw_sub : staticSyntaxWF (rSubstMany (ps.zip args) jsBody) = true :=
+      staticSyntaxWF_rSubstMany
+        (fun b hb => (hbs b hb).2.2.1)
+        (fun b hb => (hbs b hb).2.2.2.1)
+        hsw.1.2
+    have hsn_sub : stackNewWF enc (rSubstMany (ps.zip args) jsBody) = true :=
+      stackNewWF_rSubstMany enc
+        (fun b hb => (hbs b hb).1)
+        (fun b hb => (hbs b hb).2.1)
+        (fun b hb => (hbs b hb).2.2.1)
+        hsn.1
+    refine ⟨hslots, by simp only [rFreeVars, hcl.1, hcl_sub, List.append_nil], ?_,
+      by simp [staticSyntaxWF, hsw.1.1, hsw.1.2, hsw_sub],
+      by simp [stackNewWF, hsn.1, hsn_sub], ?_⟩
+    · intro l hl
+      rcases List.mem_append.mp hl with h1 | h2
+      · exact hlocs l (List.mem_append.mpr (Or.inl h1))
+      · rcases rExprLocs_rSubstMany_subset _ jsBody l h2 with hb | ⟨b, hb, hlb⟩
+        · exact hlocs l (List.mem_append.mpr (Or.inl hb))
+        · exact hlocs l (List.mem_append.mpr (Or.inr ((hbs b hb).2.2.2.2.2 l hlb)))
+    · intro r hr
+      simp only [exprFrames, hf_js, exprFrames_rSubstMany (fun b hb => (hbs b hb).2.2.2.2.1),
+        List.append_nil] at hr
+      cases hr
   | @letStep x e1 e1' e2 _ _ _ _ hs =>
     have hev := ((rstep_evol_box Φ specs _).run hs).1
     simp only [rFreeVars, List.append_eq_nil_iff] at hcl
@@ -5970,6 +6356,7 @@ theorem rstep_confine_box (Φ : FunEnv) (specs : List FnStackSpec) (re : RExpr) 
   | tupleTrap _ | blockEmpty | blockConsTrap | applyFnTrap | applyArgsTrap _ _
   | applyDirTrap _ | unTrap | unVal _ | binLeftTrap | binAndFalse | binOrTrue
   | binRightTrap _ _ _ | binVal _ | binTrap _ | letTrap | ifTrap
+  | jumpTrap _ | joinTrap
   | matchScrutTrap | matchEmpty _ | makeDataTrap _ | getTagTrap | getTagVal _
   | cellNewTrap | cellGetTrap | cellSetLeftTrap | cellSetRightTrap _
   | spawnTrap | awaitTrap | concPrimTrap _ =>
@@ -5977,7 +6364,7 @@ theorem rstep_confine_box (Φ : FunEnv) (specs : List FnStackSpec) (re : RExpr) 
       fun _ _ _ _ h1 h2 => False.elim (refl_no_pop h1 h2)⟩,
       fun _ _ _ hslot _ => ⟨rfl, hslot⟩,
       fun _ _ _ hle h2 => False.elim (refl_no_alloc hle h2)⟩
-  | tupleStep hsl | makeDataStep hsl | applyDirArgs hsl | concPrimArgs hsl =>
+  | tupleStep hsl | makeDataStep hsl | applyDirArgs hsl | concPrimArgs hsl | jumpArgs hsl =>
     exact (rstepList_confine_box Φ specs _).run enc henv hsl hslots hcl hlocs hsw hsn
   | blockSingle =>
     exact ⟨fun hd hb => ⟨by simp only [exprFrames, exprFramesList, List.append_nil] at hd; exact hd,
@@ -6319,12 +6706,87 @@ theorem rstep_confine_box (Φ : FunEnv) (specs : List FnStackSpec) (re : RExpr) 
       simp only [locConfined, rAsLoc?_ne_of_locConfined hc1', Bool.false_eq_true, ↓reduceIte,
         Bool.and_eq_true]
       exact ⟨⟨hc1', hc2'⟩, hslot'⟩
-  | binAndTrue | binOrFalse =>
+  | binAndTrue | binOrFalse | joinVal _ | joinJumpMiss _ _ =>
     exact ⟨fun hd hb => ⟨(distinctList_sublist_drop hd hb).2.1,
       (distinctList_sublist_drop hd hb).2.2,
       fun _ _ _ _ h1 h2 => False.elim (refl_no_pop h1 h2)⟩,
       fun _ _ _ hslot hc => ⟨by simp only [locConfined, Bool.and_eq_true] at hc; exact hc.2, hslot⟩,
       fun _ _ _ hle h2 => False.elim (refl_no_alloc hle h2)⟩
+  | @joinStep _ _ _ jsBody e2 e2' _ _ _ _ hs =>
+    have hev := ((rstep_evol_box Φ specs e2).run hs).1
+    simp only [rFreeVars, List.append_eq_nil_iff] at hcl
+    simp only [staticSyntaxWF, Bool.and_eq_true] at hsw
+    simp only [stackNewWF, Bool.and_eq_true] at hsn
+    have hcore2 := (rstep_core_box Φ specs e2).run enc henv hs hslots hcl.2
+      (fun l hl => hlocs l (List.mem_append.mpr (Or.inr hl))) hsw.2 hsn.2
+    rcases (rstep_confine_box Φ specs e2).run enc henv hs hslots hcl.2
+      (fun l hl => hlocs l (List.mem_append.mpr (Or.inr hl))) hsw.2 hsn.2 with
+      ⟨hfr2, hlive2, hnew2⟩
+    refine ⟨fun hd hb => ?_, fun l rid hlt hslot hc => ?_, fun l rid rv' hle hn => ?_⟩
+    · rcases distinctList_append.mp hd with ⟨_, hd2, _⟩
+      have hb2 : ∀ r ∈ exprFrames e2, r < n :=
+        fun r hr => hb r (List.mem_append.mpr (Or.inr hr))
+      rcases hfr2 hd2 hb2 with ⟨hd2', hb2', hpop2⟩
+      rcases distinctList_step_right hd hb hd2' hb2' hcore2.2.2.2.2.2 hev.2.1 with
+        ⟨hd_out, hb_out, hpop_out⟩
+      exact ⟨hd_out, hb_out, fun l rid rv r' h1 h2 =>
+        hpop_out rid (hpop2 l rid rv r' h1 h2).1 (hpop2 l rid rv r' h1 h2).2⟩
+    · simp only [locConfined, Bool.and_eq_true] at hc ⊢
+      rcases hlive2 l rid hlt hslot hc.2 with ⟨hc2', hslot'⟩
+      exact ⟨⟨hc.1, hc2'⟩, hslot'⟩
+    · rcases hnew2 l rid rv' hle hn with ⟨hc2', hslot'⟩
+      have hc1' := locConfined_of_not_mem_locs l rid (enc.contains rid) jsBody
+        (fun hm => Nat.not_lt.mpr hle (hlocs l (List.mem_append.mpr (Or.inl hm))))
+      simp only [locConfined, Bool.and_eq_true]
+      exact ⟨⟨hc1', hc2'⟩, hslot'⟩
+  | @joinJumpHitNonRec lbl ps jsBody args _ _ hvals _ =>
+    simp only [rFreeVars, List.append_eq_nil_iff] at hcl
+    simp only [staticSyntaxWF, Bool.and_eq_true] at hsw
+    have hbs : ∀ b ∈ ps.zip args,
+        IsRValue b.2 ∧ rFreeVars b.2 = [] ∧ exprFrames b.2 = [] ∧
+          (∀ l rid inReg, locConfinedList l rid inReg args = true → l ∉ rExprLocs b.2) := by
+      intro b hb
+      rcases mem_args_wf (mem_zip_snd hb) hvals hcl.2 hsw.2 with
+        ⟨hv, hc, _, _, hf, _, hconf⟩
+      exact ⟨hv, hc, hf, hconf⟩
+    have hf_js : exprFrames jsBody = [] := List.isEmpty_iff.mp hsw.1.1
+    have hf_sub : exprFrames (rSubstMany (ps.zip args) jsBody) = [] := by
+      rw [exprFrames_rSubstMany (fun b hb => (hbs b hb).2.2.1), hf_js]
+    refine ⟨fun _ _ => ⟨hf_sub ▸ .nil,
+      (fun r hr => by rw [hf_sub] at hr; cases hr),
+      fun _ _ _ _ h1 h2 => False.elim (refl_no_pop h1 h2)⟩,
+      fun l rid _ hslot hc => ⟨?_, hslot⟩,
+      fun _ _ _ hle h2 => False.elim (refl_no_alloc hle h2)⟩
+    simp only [locConfined, Bool.and_eq_true] at hc
+    exact locConfined_rSubstMany_other l rid (enc.contains rid)
+      (fun b hb => (hbs b hb).1)
+      (fun b hb => (hbs b hb).2.1)
+      (fun b hb => (hbs b hb).2.2.2 l rid (enc.contains rid) hc.2)
+      hc.1
+  | @joinJumpHitRec lbl ps jsBody args _ _ hvals _ =>
+    simp only [rFreeVars, List.append_eq_nil_iff] at hcl
+    simp only [staticSyntaxWF, Bool.and_eq_true] at hsw
+    have hbs : ∀ b ∈ ps.zip args,
+        IsRValue b.2 ∧ rFreeVars b.2 = [] ∧ exprFrames b.2 = [] ∧
+          (∀ l rid inReg, locConfinedList l rid inReg args = true → l ∉ rExprLocs b.2) := by
+      intro b hb
+      rcases mem_args_wf (mem_zip_snd hb) hvals hcl.2 hsw.2 with
+        ⟨hv, hc, _, _, hf, _, hconf⟩
+      exact ⟨hv, hc, hf, hconf⟩
+    have hf_js : exprFrames jsBody = [] := List.isEmpty_iff.mp hsw.1.1
+    have hf_sub : exprFrames (rSubstMany (ps.zip args) jsBody) = [] := by
+      rw [exprFrames_rSubstMany (fun b hb => (hbs b hb).2.2.1), hf_js]
+    refine ⟨fun _ _ => ⟨by simp [exprFrames, hf_js, hf_sub]; exact .nil,
+      (fun r hr => by simp [exprFrames, hf_js, hf_sub] at hr),
+      fun _ _ _ _ h1 h2 => False.elim (refl_no_pop h1 h2)⟩,
+      fun l rid _ hslot hc => ⟨?_, hslot⟩,
+      fun _ _ _ hle h2 => False.elim (refl_no_alloc hle h2)⟩
+    simp only [locConfined, Bool.and_eq_true] at hc ⊢
+    exact ⟨hc.1, locConfined_rSubstMany_other l rid (enc.contains rid)
+      (fun b hb => (hbs b hb).1)
+      (fun b hb => (hbs b hb).2.1)
+      (fun b hb => (hbs b hb).2.2.2 l rid (enc.contains rid) hc.2)
+      hc.1⟩
   | @letStep x e1 e1' e2 _ _ _ _ hs =>
     have hev := ((rstep_evol_box Φ specs e1).run hs).1
     simp only [rFreeVars, List.append_eq_nil_iff] at hcl

@@ -846,6 +846,16 @@ theorem subst_not_free {x : Ident} {v e : Expr} (h : x ∉ freeVars e) :
   | while_ c b =>
     simp only [freeVars, List.mem_append, not_or] at h
     simp [subst, subst_not_free h.1, subst_not_free h.2]
+  | join _ _ ps jsBody entryBody =>
+    simp only [freeVars, List.mem_append, not_or] at h
+    simp only [subst, subst_not_free h.2]
+    by_cases hmem : x ∈ ps
+    · simp [hmem]
+    · have hnb : x ∉ freeVars jsBody := by
+        intro hb; exact h.1 (List.mem_filter.mpr ⟨hb, by simp [hmem]⟩)
+      simp [hmem, subst_not_free hnb]
+  | jump _ args =>
+    simp [subst, substList_not_free (by simpa [freeVars] using h)]
   | match_ s arms =>
     simp only [freeVars, List.mem_append, not_or] at h
     simp [subst, subst_not_free h.1, substArms_not_free h.2]
@@ -1033,6 +1043,12 @@ theorem subst_comm_closed {x y : Ident} {v w : Expr} (hne : x ≠ y)
       subst_comm_closed hne hv hw e]
   | while_ c b =>
     simp [subst, subst_comm_closed hne hv hw c, subst_comm_closed hne hv hw b]
+  | join _ _ ps jsBody entryBody =>
+    simp only [subst]
+    cases hmy : ps.contains y <;> cases hmx : ps.contains x <;>
+      simp [subst_comm_closed hne hv hw jsBody, subst_comm_closed hne hv hw entryBody]
+  | jump _ args =>
+    simp [subst, substList_comm_closed hne hv hw args]
   | match_ s arms =>
     simp [subst, subst_comm_closed hne hv hw s, substArms_comm_closed hne hv hw arms]
   | makeData adt tag es => simp [subst, substList_comm_closed hne hv hw es]
@@ -1091,6 +1107,10 @@ theorem subst_same_closed {x : Ident} {v w : Expr} (hv : freeVars v = []) (e : E
     cases hzx : (z == x) <;> simp [subst, hzx, subst_same_closed hv e1, subst_same_closed hv e2]
   | if_ c t e => simp [subst, subst_same_closed hv c, subst_same_closed hv t, subst_same_closed hv e]
   | while_ c b => simp [subst, subst_same_closed hv c, subst_same_closed hv b]
+  | join _ _ ps jsBody entryBody =>
+    simp only [subst]
+    cases hm : ps.contains x <;> simp [subst_same_closed hv jsBody, subst_same_closed hv entryBody]
+  | jump _ args => simp [subst, substList_same_closed hv args]
   | match_ s arms => simp [subst, subst_same_closed hv s, substArms_same_closed hv arms]
   | makeData adt tag es => simp [subst, substList_same_closed hv es]
   | getTag e1 => simp [subst, subst_same_closed hv e1]
@@ -1868,6 +1888,11 @@ def vcgenPure (st : SymState) (e : Expr) : Option (SymState × SVal) :=
     match vcgenPure st e1 with
     | none => none
     | some (st1, sv1) => some (st1, .getTag sv1)
+  -- Fail-closed: `vcgen` does not currently generate verification conditions for
+  -- second-class `join`/`joinrec`/`jump` terms (`verifyFn` rejects verified functions
+  -- containing join points rather than emitting unsound obligations, while `StepUnchecked`
+  -- and `AssertEq` cover the full `Expr` grammar for runtime soundness).
+  | .join _ _ _ _ _ | .jump _ _ => none
   | _ => none
 termination_by sizeOf e
 
@@ -2159,6 +2184,11 @@ def vcgen (env : VcgEnv) (st : SymState) (e : Expr) : Option (SymState × SVal) 
                           path := .and (.and stHav.path (.hasTy (.sym retId) fc.retTy)) (.isTrue svEns),
                           obs := stEns.obs }
                       some (stPost, .sym retId)
+  -- Fail-closed: `vcgen` does not currently generate verification conditions for
+  -- second-class `join`/`joinrec`/`jump` terms (`verifyFn` rejects verified functions
+  -- containing join points rather than emitting unsound obligations, while `StepUnchecked`
+  -- and `AssertEq` cover the full `Expr` grammar for runtime soundness).
+  | .join _ _ _ _ _ | .jump _ _ => none
   | _ => none
 termination_by sizeOf e
 
@@ -8269,6 +8299,9 @@ private def normalizeCastsExpr : Expr → Expr
     | _, _ => .applyDir name args'
   | .lam m ps rt b => .lam m ps rt (normalizeCastsExpr b)
   | .match_ s arms => .match_ (normalizeCastsExpr s) (normalizeCastsArms arms)
+  | .join isRec lbl ps jsBody entryBody =>
+      .join isRec lbl ps (normalizeCastsExpr jsBody) (normalizeCastsExpr entryBody)
+  | .jump lbl args => .jump lbl (normalizeCastsList args)
   | .spawn e => .spawn (normalizeCastsExpr e)
   | .await e => .await (normalizeCastsExpr e)
   | .concPrim p es => .concPrim p (normalizeCastsList es)
@@ -8287,10 +8320,10 @@ end
 mutual
 private def collectCallsExpr : Expr → List Ident
   | .un _ e | .cellNew e | .cellGet e | .getTag e | .spawn e | .await e => collectCallsExpr e
-  | .bin _ e1 e2 | .let_ _ e1 e2 | .cellSet e1 e2 | .while_ e1 e2 =>
+  | .bin _ e1 e2 | .let_ _ e1 e2 | .cellSet e1 e2 | .while_ e1 e2 | .join _ _ _ e1 e2 =>
     collectCallsExpr e1 ++ collectCallsExpr e2
   | .if_ c t e => collectCallsExpr c ++ collectCallsExpr t ++ collectCallsExpr e
-  | .block es | .tuple es | .makeData _ _ es | .concPrim _ es => collectCallsList es
+  | .block es | .tuple es | .makeData _ _ es | .concPrim _ es | .jump _ es => collectCallsList es
   | .apply f es => collectCallsExpr f ++ collectCallsList es
   | .applyDir name args =>
     let rest := collectCallsList args
@@ -8343,6 +8376,9 @@ mutual
     | .if_ c t e =>
         .if_ (renameShadowedExpr f c) (renameShadowedExpr f t) (renameShadowedExpr f e)
     | .while_ c b => .while_ (renameShadowedExpr f c) (renameShadowedExpr f b)
+    | .join isRec lbl ps jsBody entryBody =>
+        .join isRec lbl ps (renameShadowedExpr f jsBody) (renameShadowedExpr f entryBody)
+    | .jump lbl args => .jump lbl (renameShadowedExprList f args)
     | .match_ s arms => .match_ (renameShadowedExpr f s) (renameShadowedArms f arms)
     | .makeData adt tag fs => .makeData adt tag (renameShadowedExprList f fs)
     | .getTag e => .getTag (renameShadowedExpr f e)
@@ -8550,6 +8586,30 @@ inductive StepUnchecked (Δ : AdtEnv) (Φ : FunEnv) : Expr → Store → Expr �
       StepUnchecked Δ Φ (.if_ (.lit (.bool false)) t e) σ e σ
   | whileUnfold {c b : Expr} {σ : Store} :
       StepUnchecked Δ Φ (.while_ c b) σ (.if_ c (.block [b, .while_ c b]) (.lit .unit)) σ
+  | jumpArgs {lbl : Ident} {args args' : List Expr} {σ σ' : Store} :
+      StepListUnchecked Δ Φ args σ args' σ' →
+      StepUnchecked Δ Φ (.jump lbl args) σ (.jump lbl args') σ'
+  | jumpTrap {lbl : Ident} {args : List Expr} {t : Trap} {σ : Store} :
+      ListFirstTrap args t → StepUnchecked Δ Φ (.jump lbl args) σ (.trap t) σ
+  | joinStep {isRec : Bool} {lbl : Ident} {ps : List Ident} {jsBody e e' : Expr} {σ σ' : Store} :
+      StepUnchecked Δ Φ e σ e' σ' →
+      StepUnchecked Δ Φ (.join isRec lbl ps jsBody e) σ (.join isRec lbl ps jsBody e') σ'
+  | joinVal {isRec : Bool} {lbl : Ident} {ps : List Ident} {jsBody v : Expr} {σ : Store} :
+      IsValue v → StepUnchecked Δ Φ (.join isRec lbl ps jsBody v) σ v σ
+  | joinTrap {isRec : Bool} {lbl : Ident} {ps : List Ident} {jsBody : Expr} {t : Trap} {σ : Store} :
+      StepUnchecked Δ Φ (.join isRec lbl ps jsBody (.trap t)) σ (.trap t) σ
+  | joinJumpHitNonRec {lbl : Ident} {ps : List Ident} {jsBody : Expr} {args : List Expr} {σ : Store} :
+      (∀ a ∈ args, IsValue a) → args.length = ps.length →
+      StepUnchecked Δ Φ (.join false lbl ps jsBody (.jump lbl args)) σ
+        (substMany (ps.zip args) jsBody) σ
+  | joinJumpHitRec {lbl : Ident} {ps : List Ident} {jsBody : Expr} {args : List Expr} {σ : Store} :
+      (∀ a ∈ args, IsValue a) → args.length = ps.length →
+      StepUnchecked Δ Φ (.join true lbl ps jsBody (.jump lbl args)) σ
+        (.join true lbl ps jsBody (substMany (ps.zip args) jsBody)) σ
+  | joinJumpMiss {isRec : Bool} {lbl lbl' : Ident} {ps : List Ident} {jsBody : Expr}
+      {args : List Expr} {σ : Store} :
+      lbl' ≠ lbl → (∀ a ∈ args, IsValue a) →
+      StepUnchecked Δ Φ (.join isRec lbl ps jsBody (.jump lbl' args)) σ (.jump lbl' args) σ
   | matchScrut {s s' : Expr} {arms : List (Pat × Expr)} {σ σ' : Store} :
       StepUnchecked Δ Φ s σ s' σ' → StepUnchecked Δ Φ (.match_ s arms) σ (.match_ s' arms) σ'
   | matchScrutTrap {t : Trap} {arms : List (Pat × Expr)} {σ : Store} :
@@ -8787,6 +8847,10 @@ private inductive AssertEq : Expr → Expr → Prop where
       AssertEq e1 e1' → AssertEq (.let_ x e1 e2) (.let_ x e1' e2)
   | if_ {c1 c2 t e : Expr} :
       AssertEq c1 c2 → AssertEq (.if_ c1 t e) (.if_ c2 t e)
+  | join {isRec : Bool} {lbl : Ident} {ps : List Ident} {jsBody e1 e2 : Expr} :
+      AssertEq e1 e2 → AssertEq (.join isRec lbl ps jsBody e1) (.join isRec lbl ps jsBody e2)
+  | jump {lbl : Ident} {a1 a2 : List Expr} :
+      AssertEqList a1 a2 → AssertEq (.jump lbl a1) (.jump lbl a2)
   | match_ {s1 s2 : Expr} {arms : List (Pat × Expr)} :
       AssertEq s1 s2 → AssertEq (.match_ s1 arms) (.match_ s2 arms)
   | makeData {adt : Ident} {tag : Nat} {es1 es2 : List Expr} :
@@ -8856,6 +8920,20 @@ private theorem assertEq_trap_left {e1 e2 : Expr} {t : Trap} (h : AssertEq e1 e2
 private theorem assertEq_trap_right {e1 e2 : Expr} {t : Trap} (h : AssertEq e1 e2) (heq : e2 = .trap t) :
     e1 = .trap t := by
   cases h <;> cases heq; rfl
+
+private theorem assertEq_eq_of_jump_vals_left {lbl : Ident} {args : List Expr} {e2 : Expr}
+    (h : AssertEq (.jump lbl args) e2) (hvs : ∀ v ∈ args, IsValue v) :
+    e2 = .jump lbl args := by
+  cases h with
+  | refl => rfl
+  | jump hl => rw [assertEqList_eq_of_vals_left hl hvs]
+
+private theorem assertEq_eq_of_jump_vals_right {lbl : Ident} {args : List Expr} {e1 : Expr}
+    (h : AssertEq e1 (.jump lbl args)) (hvs : ∀ v ∈ args, IsValue v) :
+    e1 = .jump lbl args := by
+  cases h with
+  | refl => rfl
+  | jump hl => rw [assertEqList_eq_of_vals_right hl hvs]
 
 private theorem assertEqList_firstTrap_left {es1 es2 : List Expr} {t : Trap}
     (h : AssertEqList es1 es2) (hft : ListFirstTrap es1 t) : ListFirstTrap es2 t := by
@@ -9049,6 +9127,20 @@ private theorem assertEq_step_fwd {Δ : AdtEnv} {Φ : FunEnv} (hIntr : Intrinsic
     | ifTrue => exact ⟨_, .ifTrue, .refl _⟩
     | ifFalse => exact ⟨_, .ifFalse, .refl _⟩
     | whileUnfold => exact ⟨_, .whileUnfold, .refl _⟩
+    | jumpArgs hsl =>
+      rcases assertEqList_step_fwd hIntr (.refl _)
+        (noDivZeroList_of_ctx (.jump _) .jumpArgs .jumpTrap hnd) hsl with ⟨a', hsl', heql⟩
+      exact ⟨_, .jumpArgs hsl', .jump heql⟩
+    | jumpTrap hft => exact ⟨_, .jumpTrap hft, .refl _⟩
+    | joinStep hs1 =>
+      have hnd1 : NoDivZero Δ Φ _ σ := fun σ'' h => hnd σ'' (steps_lift_ctx (.join _ _ _ _) .joinStep .joinTrap h)
+      rcases assertEq_step_fwd hIntr (.refl _) hnd1 hs1 with ⟨e2', hs2, heq'⟩
+      exact ⟨_, .joinStep hs2, .join heq'⟩
+    | joinVal hv => exact ⟨_, .joinVal hv, .refl _⟩
+    | joinTrap => exact ⟨_, .joinTrap, .refl _⟩
+    | joinJumpHitNonRec hvs hlen => exact ⟨_, .joinJumpHitNonRec hvs hlen, .refl _⟩
+    | joinJumpHitRec hvs hlen => exact ⟨_, .joinJumpHitRec hvs hlen, .refl _⟩
+    | joinJumpMiss hne hvs => exact ⟨_, .joinJumpMiss hne hvs, .refl _⟩
     | matchScrut hs1 =>
       have hnd1 : NoDivZero Δ Φ _ σ := fun σ'' h => hnd σ'' (steps_lift_ctx (fun x => .match_ x _) .matchScrut .matchScrutTrap h)
       rcases assertEq_step_fwd hIntr (.refl _) hnd1 hs1 with ⟨s2', hs2, heq'⟩
@@ -9229,6 +9321,30 @@ private theorem assertEq_step_fwd {Δ : AdtEnv} {Φ : FunEnv} (hIntr : Intrinsic
     | ifTrap => rw [assertEq_trap_left he rfl]; exact ⟨_, .ifTrap, .refl _⟩
     | ifTrue => rw [← assertEq_eq_of_val_left he (.lit _)]; exact ⟨_, .ifTrue, .refl _⟩
     | ifFalse => rw [← assertEq_eq_of_val_left he (.lit _)]; exact ⟨_, .ifFalse, .refl _⟩
+  | join he =>
+    cases hs with
+    | joinStep hs1 =>
+      have hnd1 : NoDivZero Δ Φ _ σ := fun σ'' h => hnd σ'' (steps_lift_ctx (.join _ _ _ _) .joinStep .joinTrap h)
+      rcases assertEq_step_fwd hIntr he hnd1 hs1 with ⟨e2', hs2, heq'⟩
+      exact ⟨_, .joinStep hs2, .join heq'⟩
+    | joinVal hv => rw [← assertEq_eq_of_val_left he hv]; exact ⟨_, .joinVal hv, .refl _⟩
+    | joinTrap => rw [assertEq_trap_left he rfl]; exact ⟨_, .joinTrap, .refl _⟩
+    | joinJumpHitNonRec hvs hlen =>
+      rw [assertEq_eq_of_jump_vals_left he hvs]
+      exact ⟨_, .joinJumpHitNonRec hvs hlen, .refl _⟩
+    | joinJumpHitRec hvs hlen =>
+      rw [assertEq_eq_of_jump_vals_left he hvs]
+      exact ⟨_, .joinJumpHitRec hvs hlen, .refl _⟩
+    | joinJumpMiss hne hvs =>
+      rw [assertEq_eq_of_jump_vals_left he hvs]
+      exact ⟨_, .joinJumpMiss hne hvs, .refl _⟩
+  | jump hl =>
+    cases hs with
+    | jumpArgs hsl =>
+      rcases assertEqList_step_fwd hIntr hl
+        (noDivZeroList_of_ctx (.jump _) .jumpArgs .jumpTrap hnd) hsl with ⟨a', hsl', heql⟩
+      exact ⟨_, .jumpArgs hsl', .jump heql⟩
+    | jumpTrap hft => exact ⟨_, .jumpTrap (assertEqList_firstTrap_left hl hft), .refl _⟩
   | match_ he =>
     cases hs with
     | matchScrut hs1 =>
@@ -9448,6 +9564,20 @@ private theorem assertEq_step_bwd {Δ : AdtEnv} {Φ : FunEnv} (hIntr : Intrinsic
     | ifTrue => exact ⟨_, .ifTrue, .refl _⟩
     | ifFalse => exact ⟨_, .ifFalse, .refl _⟩
     | whileUnfold => exact ⟨_, .whileUnfold, .refl _⟩
+    | jumpArgs hsl =>
+      rcases assertEqList_step_bwd hIntr (.refl _)
+        (noDivZeroList_of_ctx (.jump _) .jumpArgs .jumpTrap hnd) hsl with ⟨a', hsl', heql⟩
+      exact ⟨_, .jumpArgs hsl', .jump heql⟩
+    | jumpTrap hft => exact ⟨_, .jumpTrap hft, .refl _⟩
+    | joinStep hs1 =>
+      have hnd1 : NoDivZero Δ Φ _ σ := fun σ'' h => hnd σ'' (steps_lift_ctx (.join _ _ _ _) .joinStep .joinTrap h)
+      rcases assertEq_step_bwd hIntr (.refl _) hnd1 hs1 with ⟨e1', hs1', heq'⟩
+      exact ⟨_, .joinStep hs1', .join heq'⟩
+    | joinVal hv => exact ⟨_, .joinVal hv, .refl _⟩
+    | joinTrap => exact ⟨_, .joinTrap, .refl _⟩
+    | joinJumpHitNonRec hvs hlen => exact ⟨_, .joinJumpHitNonRec hvs hlen, .refl _⟩
+    | joinJumpHitRec hvs hlen => exact ⟨_, .joinJumpHitRec hvs hlen, .refl _⟩
+    | joinJumpMiss hne hvs => exact ⟨_, .joinJumpMiss hne hvs, .refl _⟩
     | matchScrut hs1 =>
       have hnd1 : NoDivZero Δ Φ _ σ := fun σ'' h => hnd σ'' (steps_lift_ctx (fun x => .match_ x _) .matchScrut .matchScrutTrap h)
       rcases assertEq_step_bwd hIntr (.refl _) hnd1 hs1 with ⟨s1', hs1', heq'⟩
@@ -9631,6 +9761,30 @@ private theorem assertEq_step_bwd {Δ : AdtEnv} {Φ : FunEnv} (hIntr : Intrinsic
     | ifTrap => rw [assertEq_trap_right he rfl]; exact ⟨_, .ifTrap, .refl _⟩
     | ifTrue => rw [assertEq_eq_of_val_right he (.lit _)]; exact ⟨_, .ifTrue, .refl _⟩
     | ifFalse => rw [assertEq_eq_of_val_right he (.lit _)]; exact ⟨_, .ifFalse, .refl _⟩
+  | join he =>
+    cases hs with
+    | joinStep hs1 =>
+      have hnd1 : NoDivZero Δ Φ _ σ := fun σ'' h => hnd σ'' (steps_lift_ctx (.join _ _ _ _) .joinStep .joinTrap h)
+      rcases assertEq_step_bwd hIntr he hnd1 hs1 with ⟨e1', hs1', heq'⟩
+      exact ⟨_, .joinStep hs1', .join heq'⟩
+    | joinVal hv => rw [assertEq_eq_of_val_right he hv]; exact ⟨_, .joinVal hv, .refl _⟩
+    | joinTrap => rw [assertEq_trap_right he rfl]; exact ⟨_, .joinTrap, .refl _⟩
+    | joinJumpHitNonRec hvs hlen =>
+      rw [assertEq_eq_of_jump_vals_right he hvs]
+      exact ⟨_, .joinJumpHitNonRec hvs hlen, .refl _⟩
+    | joinJumpHitRec hvs hlen =>
+      rw [assertEq_eq_of_jump_vals_right he hvs]
+      exact ⟨_, .joinJumpHitRec hvs hlen, .refl _⟩
+    | joinJumpMiss hne hvs =>
+      rw [assertEq_eq_of_jump_vals_right he hvs]
+      exact ⟨_, .joinJumpMiss hne hvs, .refl _⟩
+  | jump hl =>
+    cases hs with
+    | jumpArgs hsl =>
+      rcases assertEqList_step_bwd hIntr hl
+        (noDivZeroList_of_ctx (.jump _) .jumpArgs .jumpTrap hnd) hsl with ⟨a', hsl', heql⟩
+      exact ⟨_, .jumpArgs hsl', .jump heql⟩
+    | jumpTrap hft => exact ⟨_, .jumpTrap (assertEqList_firstTrap_right hl hft), .refl _⟩
   | match_ he =>
     cases hs with
     | matchScrut hs1 =>

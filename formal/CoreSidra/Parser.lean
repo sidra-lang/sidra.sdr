@@ -84,6 +84,10 @@ private partial def parseSExprList (cs : List Char) (acc : List SExpr) :
     | .ok (x, rest') => parseSExprList rest' (x :: acc)
 end
 
+/-- Parse an identifier or string literal. Note: `src/core/dump.sdr` always serializes
+    identifiers (including `join`/`joinrec`/`jump` labels and parameter names) as
+    double-quoted strings; `expectStr` also accepts bare atoms as a permissive shorthand
+    uniformly across all identifier positions (`var`, `let`, `fun`, `join`, `jump`, etc.). -/
 private def expectStr : SExpr → Except String String
   | .str s => .ok s
   | .atom s => .ok s
@@ -366,6 +370,16 @@ private partial def parseExpr : SExpr → Except String Expr
     pure (.if_ (← parseExpr c) (← parseExpr t) (← parseExpr e))
   | .list [.atom "while", c, b] => do
     pure (.while_ (← parseExpr c) (← parseExpr b))
+  -- Matches `src/core/dump.sdr` wire format: `(join "lbl" ("p1" ...) jsBody entryBody)`,
+  -- `(joinrec "lbl" ("p1" ...) jsBody entryBody)`, and `(jump "lbl" arg1 ...)`.
+  -- `expectStr` accepts both the canonical quoted strings emitted by `dump.sdr` and
+  -- bare atoms as a uniform parser shorthand.
+  | .list [.atom "join", lbl, .list ps, jsBody, entryBody] => do
+    pure (.join false (← expectStr lbl) (← ps.mapM expectStr) (← parseExpr jsBody) (← parseExpr entryBody))
+  | .list [.atom "joinrec", lbl, .list ps, jsBody, entryBody] => do
+    pure (.join true (← expectStr lbl) (← ps.mapM expectStr) (← parseExpr jsBody) (← parseExpr entryBody))
+  | .list (.atom "jump" :: lbl :: args) => do
+    pure (.jump (← expectStr lbl) (← args.mapM parseExpr))
   | .list (.atom "match" :: scrut :: arms) => do
     let s ← parseExpr scrut
     let arms' ← arms.mapM fun

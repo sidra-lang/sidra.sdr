@@ -159,6 +159,8 @@ def checkExprExhaustive (Δ : AdtEnv) : Expr → Bool
   | .let_ _ e1 e2 => checkExprExhaustive Δ e1 && checkExprExhaustive Δ e2
   | .if_ c t e => checkExprExhaustive Δ c && checkExprExhaustive Δ t && checkExprExhaustive Δ e
   | .while_ c b => checkExprExhaustive Δ c && checkExprExhaustive Δ b
+  | .join _ _ _ jsBody entryBody => checkExprExhaustive Δ jsBody && checkExprExhaustive Δ entryBody
+  | .jump _ args => checkExprListExhaustive Δ args
   | .match_ scrut arms =>
     !arms.isEmpty &&
     checkArmsExhaustive Δ arms &&
@@ -797,8 +799,8 @@ theorem checkPatsExhaustive_sound {fuel : Nat} {Δ : AdtEnv} {Φ : FunEnv} {Ψ :
                       exact ⟨p :: rest, hm, by simp [matchPats, hb1, hb2]⟩
 
 private theorem armsHaveType_mem_pat {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy}
-    {Γ : Ctx} {τs τr : Ty} {arms : List (Pat × Expr)} {arm : Pat × Expr}
-    (harms : ArmsHaveType Δ Φ Ψ Θ Γ τs arms τr) (hmem : arm ∈ arms) :
+    {J : JoinCtx} {Γ : Ctx} {τs τr : Ty} {arms : List (Pat × Expr)} {arm : Pat × Expr}
+    (harms : ArmsHaveTypeJ Δ Φ Ψ Θ J Γ τs arms τr) (hmem : arm ∈ arms) :
     ∃ bs, PatHasType Δ arm.1 τs bs := by
   induction arms with
   | nil => cases hmem
@@ -812,11 +814,11 @@ private theorem armsHaveType_mem_pat {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} 
 /-- **Arm Exhaustiveness Soundness**: If `checkArmsExhaustive Δ arms = true`, then
     every closed well-typed scrutinee value `v : τs` matches at least one arm in `arms`. -/
 theorem checkArmsExhaustive_sound {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy}
-    {τs τr : Ty} {arms : List (Pat × Expr)} {v : Expr}
+    {J : JoinCtx} {τs τr : Ty} {arms : List (Pat × Expr)} {v : Expr}
     (hexh : checkArmsExhaustive Δ arms = true)
     (hval : IsValue v)
     (hv : HasType Δ Φ Ψ Θ emptyCtx v τs)
-    (harms : ArmsHaveType Δ Φ Ψ Θ emptyCtx τs arms τr) :
+    (harms : ArmsHaveTypeJ Δ Φ Ψ Θ J emptyCtx τs arms τr) :
     ∃ arm ∈ arms, (matchPat arm.1 v).isSome = true := by
   have hmat : ∀ row ∈ arms.map (fun a => [a.1]), ∃ bs, PatsHaveType Δ row [τs] bs := by
     intro row hmem
@@ -860,6 +862,8 @@ def ExprExhSafe (Δ : AdtEnv) : Expr → Prop
   | .let_ _ e1 e2 => ExprExhSafe Δ e1 ∧ ExprExhSafe Δ e2
   | .if_ c t e => ExprExhSafe Δ c ∧ ExprExhSafe Δ t ∧ ExprExhSafe Δ e
   | .while_ c b => ExprExhSafe Δ c ∧ ExprExhSafe Δ b
+  | .join _ _ _ jsBody entryBody => ExprExhSafe Δ jsBody ∧ ExprExhSafe Δ entryBody
+  | .jump _ args => ExprListExhSafe Δ args
   | .match_ scrut arms =>
     ExprExhSafe Δ scrut ∧
     ArmsExhSafe Δ arms ∧
@@ -951,6 +955,11 @@ theorem checkExprExhaustive_sound {Δ : AdtEnv} {e : Expr}
   | while_ c b =>
     simp only [checkExprExhaustive, Bool.and_eq_true] at h
     exact ⟨checkExprExhaustive_sound (e := c) h.1, checkExprExhaustive_sound (e := b) h.2⟩
+  | join _ _ _ jsBody entryBody =>
+    simp only [checkExprExhaustive, Bool.and_eq_true] at h
+    exact ⟨checkExprExhaustive_sound (e := jsBody) h.1, checkExprExhaustive_sound (e := entryBody) h.2⟩
+  | jump _ args =>
+    exact checkExprListExhaustive_sound h
   | match_ scrut arms =>
     simp only [checkExprExhaustive, Bool.and_eq_true] at h
     exact ⟨checkExprExhaustive_sound (e := scrut) h.1.2, checkArmsBodyExhaustive_sound h.2, Or.inl h.1.1.2⟩
@@ -1176,6 +1185,13 @@ theorem subst_preserves_exhSafe {Δ : AdtEnv} {x : Ident} {val : Expr}
      subst_preserves_exhSafe hval_exh e2 h.2.2⟩
   | .while_ c b, h =>
     ⟨subst_preserves_exhSafe hval_exh c h.1, subst_preserves_exhSafe hval_exh b h.2⟩
+  | .join _ _ ps jsBody entryBody, h => by
+    simp only [subst, ExprExhSafe]
+    refine ⟨?_, subst_preserves_exhSafe hval_exh entryBody h.2⟩
+    split
+    · exact h.1
+    · exact subst_preserves_exhSafe hval_exh jsBody h.1
+  | .jump _ args, h => substList_preserves_exhSafe hval_exh args h
   | .match_ scrut arms, h => by
     rcases h with ⟨hs, harms, hdisj⟩
     refine ⟨subst_preserves_exhSafe hval_exh scrut hs,
@@ -1302,6 +1318,21 @@ theorem zipParams_exhSafe {Δ : AdtEnv} {ps : List (Ident × Ty)} {args : List E
       · exact hargs.1
       · exact ih hargs.2 x u hrest
 
+theorem zipIdents_exhSafe {Δ : AdtEnv} {ps : List Ident} {args : List Expr}
+    (hargs : ExprListExhSafe Δ args) :
+    ∀ x u, (x, u) ∈ ps.zip args → ExprExhSafe Δ u := by
+  induction ps generalizing args with
+  | nil => intro _ _ h; simp at h
+  | cons p prest ih =>
+    cases args with
+    | nil => intro _ _ h; simp at h
+    | cons a arest =>
+      intro x u hmem
+      simp only [List.zip_cons_cons, List.mem_cons, Prod.mk.injEq] at hmem
+      rcases hmem with ⟨_, rfl⟩ | hrest
+      · exact hargs.1
+      · exact ih hargs.2 x u hrest
+
 /-! ### Step Helpers: Irreducibility of Values, Trap Extraction & Pool Invariants -/
 
 theorem no_trap_of_isValues {vs : List Expr} {t : Trap}
@@ -1405,9 +1436,9 @@ def EffExhSafe (Δ : AdtEnv) : ConcEff → Prop
 
 mutual
 theorem step_preserves_exhSafe {Δ : AdtEnv} {Φ : FunEnv} (hΦ_exh : FunEnvExhSafe Δ Φ)
-    {Ψ : StoreTy} {Θ : TaskTy} {pool : ConcPool}
+    {Ψ : StoreTy} {Θ : TaskTy} {J : JoinCtx} {pool : ConcPool}
     {e : Expr} {σ : Store} {e' : Expr} {σ' : Store} {eff : ConcEff} {τ : Ty}
-    (ht : HasType Δ Φ Ψ Θ emptyCtx e τ)
+    (ht : HasTypeJ Δ Φ Ψ Θ J emptyCtx e τ)
     (hexh : ExprExhSafe Δ e)
     (hpool_exh : PoolExhSafe Δ pool σ)
     (hstep : Step Δ Φ pool e σ e' σ' eff) :
@@ -1513,6 +1544,27 @@ theorem step_preserves_exhSafe {Δ : AdtEnv} {Φ : FunEnv} (hΦ_exh : FunEnvExhS
     exact ⟨hexh.2.2, hpool_exh, trivial⟩
   | whileUnfold =>
     exact ⟨⟨hexh.1, ⟨hexh.2, ⟨hexh.1, hexh.2⟩, trivial⟩, trivial⟩, hpool_exh, trivial⟩
+  | jumpArgs hsl =>
+    cases ht with
+    | jump _ _ hargs =>
+      exact stepList_preserves_exhSafe hΦ_exh hargs hexh hpool_exh hsl
+  | jumpTrap htr =>
+    exact ⟨listFirstTrap_exhSafe hexh htr, hpool_exh, trivial⟩
+  | joinStep hs =>
+    cases ht with
+    | join _ _ _ _ hentry =>
+      rcases step_preserves_exhSafe hΦ_exh hentry hexh.2 hpool_exh hs with ⟨he', hp', heff'⟩
+      exact ⟨⟨hexh.1, he'⟩, hp', heff'⟩
+  | joinVal _ =>
+    exact ⟨hexh.2, hpool_exh, trivial⟩
+  | joinTrap =>
+    exact ⟨hexh.2, hpool_exh, trivial⟩
+  | joinJumpHitNonRec _ _ =>
+    exact ⟨substMany_preserves_exhSafe (zipIdents_exhSafe hexh.2) hexh.1, hpool_exh, trivial⟩
+  | joinJumpHitRec _ _ =>
+    exact ⟨⟨hexh.1, substMany_preserves_exhSafe (zipIdents_exhSafe hexh.2) hexh.1⟩, hpool_exh, trivial⟩
+  | joinJumpMiss _ _ =>
+    exact ⟨hexh.2, hpool_exh, trivial⟩
   | matchScrut hs =>
     cases ht with
     | match_ hscr _ =>

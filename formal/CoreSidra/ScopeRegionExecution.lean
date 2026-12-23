@@ -91,6 +91,7 @@ abbrev RegionCallees := Ident → Option (List Ident × RegionCode)
 
 inductive RegionResult where
   | values (items : List RegionOperand)
+  | jump (label : Ident) (args : List RegionOperand)
   | trap (fault : Trap)
   deriving Repr
 
@@ -156,7 +157,7 @@ def chooseRegionArm (state : RegionLive σ) (value : RegionOperand) :
 
 def regionFirstOperand : RegionCode → Option RegionCode
   | .seq e _ | .bind _ e _ | .args (e :: _) | .constructor _ _ e | .ordinary _ e
-  | .tag e | .branch e _ _ | .match_ e _ | .loop e _ | .out _ _ e => some e
+  | .tag e | .branch e _ _ | .match_ e _ | .loop e _ | .jump _ e | .out _ _ e => some e
   | _ => none
 
 def regionScalarField : Ty → Bool
@@ -289,6 +290,36 @@ inductive ExecuteRegion (host : RegionHost σ) (callees : RegionCallees)
       ExecuteRegion host callees adts masks heap handles env test start checked (.values [.ordinary (.lit (.bool true))]) a →
       ExecuteRegion host callees adts masks heap handles env body checked finish (.trap fault) b →
       ExecuteRegion host callees adts masks heap handles env (.loop test body) start finish (.trap fault) (a ++ b)
+  | jump :
+      ExecuteRegion host callees adts masks heap handles env args start finish (.values values) history →
+      ExecuteRegion host callees adts masks heap handles env (.jump label args) start finish
+        (.jump label values) history
+  | joinVal :
+      ExecuteRegion host callees adts masks heap handles env entryBody start finish (.values values) history →
+      ExecuteRegion host callees adts masks heap handles env (.join isRec label params jsBody entryBody)
+        start finish (.values values) history
+  | joinTrap :
+      ExecuteRegion host callees adts masks heap handles env entryBody start finish (.trap fault) history →
+      ExecuteRegion host callees adts masks heap handles env (.join isRec label params jsBody entryBody)
+        start finish (.trap fault) history
+  | joinJumpHitNonRec :
+      ExecuteRegion host callees adts masks heap handles env entryBody start mid (.jump label values) a →
+      params.length = values.length →
+      ExecuteRegion host callees adts masks heap handles (params.zip values ++ env) jsBody mid finish result b →
+      ExecuteRegion host callees adts masks heap handles env (.join false label params jsBody entryBody)
+        start finish result (a ++ b)
+  | joinJumpHitRec :
+      ExecuteRegion host callees adts masks heap handles env entryBody start mid (.jump label values) a →
+      params.length = values.length →
+      ExecuteRegion host callees adts masks heap handles (params.zip values ++ env)
+        (.join true label params jsBody jsBody) mid finish result b →
+      ExecuteRegion host callees adts masks heap handles env (.join true label params jsBody entryBody)
+        start finish result (a ++ b)
+  | joinJumpMiss :
+      lbl' ≠ label →
+      ExecuteRegion host callees adts masks heap handles env entryBody start finish (.jump lbl' values) history →
+      ExecuteRegion host callees adts masks heap handles env (.join isRec label params jsBody entryBody)
+        start finish (.jump lbl' values) history
   | out :
       ExecuteRegion host callees adts masks heap handles env args start mid (.values values) a →
       callees fn = some (params, body) →

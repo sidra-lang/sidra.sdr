@@ -110,6 +110,8 @@ def scopedUses (kind : ScopeAllocKind) (x : Ident) : Expr → Bool
   | .let_ y value body => y != x && scopedUses kind x value && scopedUses kind x body
   | .if_ c t e => scopedUses kind x c && scopedUses kind x t && scopedUses kind x e
   | .while_ c b => scopedUses kind x c && scopedUses kind x b
+  | .join _ _ ps jsBody entryBody => !(ps.contains x) && scopedUses kind x jsBody && scopedUses kind x entryBody
+  | .jump _ es => scopedTerms kind x es
   | .match_ s arms => scopedUses kind x s && scopedArms kind x arms
   | .makeData _ _ es | .tuple es | .block es | .concPrim _ es => scopedTerms kind x es
   | .apply f es => scopedUses kind x f && scopedTerms kind x es
@@ -380,6 +382,16 @@ private def scopeAdvance (kind : ScopeAllocKind) (x : Ident) (decision : ScopeDe
   | .expression (.while_ c b) =>
       (.silent, if decision.takeBranch then [.expression c, .expression b, .expression (.while_ c b)]
                 else [.expression c])
+  -- Abstract stepper over `ScopeDecision` traces: for `Expr.join`/`joinrec`, `scopeAdvance`
+  -- conservatively visits both `entryBody` and `jsBody` (even when a jump does not take
+  -- `jsBody`) to verify non-escape across all subterms; it does not establish a direct
+  -- trace correspondence from Core `Step` to `ScopeDecision`.
+  | .expression (.join isRec lbl ps jsBody entryBody) =>
+      (.silent, if isRec then
+          if decision.takeBranch then [.expression entryBody, .expression jsBody, .expression (.join true lbl ps jsBody entryBody)]
+          else [.expression entryBody]
+        else [.expression entryBody, .expression jsBody])
+  | .expression (.jump _ es) => (.silent, [.terms es])
   | .expression (.match_ s arms) => (.silent, .expression s :: focusArms arms decision.armIndex)
   | .expression (.applyDir f args) => (.silent, [.arguments f args.length 0 args])
   | .expression (.apply f args) => (.silent, [.expression f, .terms args])
@@ -431,6 +443,13 @@ private theorem scopeAdvance_preserves {kind : ScopeAllocKind} {x : Ident}
     case if_ c t e => exact ⟨ok.1.1, by split <;> simp [ok.1.2, ok.2]⟩
     case while_ c b =>
       split <;> simp [ScopeFocus.approved, scopedUses, ok.1, ok.2]
+    case join isRec lbl ps jsBody entryBody =>
+      have hnotmem : x ∉ ps := by simpa [List.contains_iff_mem] using ok.1.1
+      cases isRec with
+      | false => simp [ScopeFocus.approved, ok.1.2, ok.2]
+      | true =>
+        cases decision.takeBranch <;> simp [ScopeFocus.approved, scopedUses, hnotmem, ok.1.2, ok.2]
+    case jump lbl es => exact ok
     case match_ scrut arms => exact ⟨ok.1, focusArms_approved arms _ ok.2⟩
     case bin op l r => split <;> simp [ScopeFocus.approved, ok.1, ok.2]
     all_goals first | exact ok | trivial
@@ -544,9 +563,13 @@ private theorem runCoreScope_simulates {kind : ScopeAllocKind} {x : Ident}
     exact ⟨a', b', by simp [runCoreScope, ha, ha', Bind.bind, Except.bind],
       by simp [runCoreScope, hb, hb', Bind.bind, Except.bind], related⟩
 
-/-- The actual serialized Core continuation drives each microstep. Every
-    finite prefix is free of dangling and repeated release faults, and the
-    heap execution has the same byte observations. -/
+/-- The actual serialized Core continuation drives each abstract `ScopeDecision`
+    microstep (`scopeAdvance`). Every finite `ScopeDecision` prefix is free of dangling
+    and repeated release faults, and `.lexical` and `.gcHeap` produce identical byte
+    observations. Coverage boundary: this theorem relates the two storage models over
+    arbitrary `ScopeDecision` traces (conservatively traversing `jsBody` on `Expr.join`
+    and `Expr.joinrec`), without asserting a step-by-step trace projection from Core
+    `Step` to `ScopeDecision`. -/
 theorem checkScopeLet_core_simulation {externs : List ExternDecl}
     {kind : ScopeAllocKind} {strategy : ScopeAllocStrategy} {x : Ident}
     {init body : Expr} (checked : checkScopeLet externs kind strategy x init body = true)

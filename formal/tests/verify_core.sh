@@ -2369,4 +2369,245 @@ grep -q 'invalid cstruct flag' "$TMP_DIR/opt_nullable_bad3.log"
 echo "PASS [opt_nullable_boxed_lean]: Lean sidra-check verified nullable boxed List_String, Tree, Wide42 (bit 0+41), Wide65 (bit 0+63+64), and rejected all 6 forged masks (incl. cstruct bypass & dropped wide bits)"
 (cd formal && lake env lean tests/freestanding_layout.lean)
 echo "PASS [freestanding_layout_lean]: Lean 4 verified UInt16/CArray/struct 1 GiB bounds, non-regular ADT termination, vmAlignReleaseRange 64-bit soundness, and uBudgetMulPct 2^128 exactness"
+
+# First-class Join Points (join / joinrec / jump): positive type+escape+eval & fail-closed negative tests
+cat > "$TMP_DIR/jp_positive.sdrcore" << 'EOF'
+(program
+  (adts)
+  (externs
+    (extern "$gs$contract_fail" (("p0" str)) void)
+  )
+  (funs
+    (fun "jp_basic" () int
+      (join "$done" ("x") (bin add (var "x") (lit-int 2))
+        (if (lit-bool true) (jump "$done" (lit-int 40)) (lit-int 0))))
+    (fun "jp_fallthrough" () int
+      (join "$unused" () (lit-int 99) (lit-int 7)))
+    (fun "jp_loop_sum" () int
+      (joinrec "$loop" ("i" "acc")
+        (if (bin gtInt (var "i") (lit-int 10))
+          (var "acc")
+          (jump "$loop" (bin add (var "i") (lit-int 1)) (bin add (var "acc") (var "i"))))
+        (jump "$loop" (lit-int 1) (lit-int 0))))
+    (fun "jp_nested_break" () int
+      (join "$brk" ("res") (var "res")
+        (joinrec "$loop" ("i" "acc")
+          (if (bin eqInt (var "i") (lit-int 6))
+            (jump "$brk" (var "acc"))
+            (jump "$loop" (bin add (var "i") (lit-int 1)) (bin add (var "acc") (var "i"))))
+          (jump "$loop" (lit-int 1) (lit-int 0)))))
+    (fun "jp_shadow_same_label" () int
+      (join "$j" ("x") (var "x")
+        (join "$j" () (jump "$j" (lit-int 42)) (jump "$j"))))
+    (fun "jp_spin" (("n" int)) int
+      (joinrec ".tr_loop_300001" ("__tr_lp_n_300002")
+        (block
+          (if (bin geInt (var "__tr_lp_n_300002") (lit-int 0))
+            (lit-unit)
+            (apply-dir "$gs$contract_fail" (lit-str "requires violated")))
+          (jump ".tr_loop_300001" (bin add (var "__tr_lp_n_300002") (lit-int 1))))
+        (jump ".tr_loop_300001" (var "n"))))
+    (fun "jp_lam_diverging" () int
+      (let "f" (lam local (("n" int)) int
+        (joinrec "$inf" ("k")
+          (jump "$inf" (bin add (var "k") (lit-int 1)))
+          (jump "$inf" (var "n"))))
+        (lit-int 1)))
+    (fun "jp_let_closed_diverging" () int
+      (let "unused" (joinrec "$again" () (jump "$again") (jump "$again"))
+        (lit-int 42)))
+    (fun "jp_let_ensures_diverging" (("n" int)) int
+      (let "__sdr_res"
+        (joinrec ".tr_loop_300001" ("__tr_lp_n_300002")
+          (block
+            (if (bin geInt (var "__tr_lp_n_300002") (lit-int 0))
+              (lit-unit)
+              (apply-dir "$gs$contract_fail" (lit-str "requires violated")))
+            (jump ".tr_loop_300001" (bin add (var "__tr_lp_n_300002") (lit-int 1))))
+          (jump ".tr_loop_300001" (var "n")))
+        (block
+          (if (bin geInt (var "__sdr_res") (lit-int 0))
+            (lit-unit)
+            (apply-dir "$gs$contract_fail" (lit-str "ensures violated")))
+          (var "__sdr_res"))))
+    (fun "jp_let_direct_ret_diverging" () int
+      (let "__sdr_res" (joinrec "$again" () (jump "$again") (jump "$again"))
+        (block
+          (if (lit-bool true)
+            (lit-unit)
+            (apply-dir "$gs$contract_fail" (lit-str "ensures violated")))
+          (var "__sdr_res"))))
+    (fun "jp_weak_fn" (("f" (fn local () int))) void (lit-unit))
+    (fun "jp_strong_fn" (("f" (fn shared () int))) void (lit-unit))
+    (fun "jp_let_weak_then_strong" () void
+      (let "x" (joinrec "$again" () (jump "$again") (jump "$again"))
+        (block (apply-dir "jp_weak_fn" (var "x")) (apply-dir "jp_strong_fn" (var "x")))))
+    (fun "jp_let_strong_then_weak" () void
+      (let "x" (joinrec "$again" () (jump "$again") (jump "$again"))
+        (block (apply-dir "jp_strong_fn" (var "x")) (apply-dir "jp_weak_fn" (var "x")))))
+    (fun "jp_check_local_tuple" (("h" (tuple int (fn local (int) int)))) bool (lit-bool true))
+    (fun "jp_let_spin_tuple_ensures" (("n" int)) (tuple int (fn shared (int) int))
+      (let "__sdr_res"
+        (joinrec ".tr_loop_500001" ("__tr_lp_n_500002")
+          (block
+            (if (bin geInt (var "__tr_lp_n_500002") (lit-int 0))
+              (lit-unit)
+              (apply-dir "$gs$contract_fail" (lit-str "requires violated")))
+            (jump ".tr_loop_500001" (bin add (var "__tr_lp_n_500002") (lit-int 1))))
+          (jump ".tr_loop_500001" (var "n")))
+        (block
+          (if (apply-dir "jp_check_local_tuple" (var "__sdr_res"))
+            (lit-unit)
+            (apply-dir "$gs$contract_fail" (lit-str "ensures violated")))
+          (var "__sdr_res"))))
+    (fun "jp_ho_use1" (("h" (fn local ((fn shared () int)) (fn shared () int)))) void (lit-unit))
+    (fun "jp_ho_use2" (("h" (fn shared ((fn local () int)) (fn local () int)))) void (lit-unit))
+    (fun "jp_let_contra_cov_meet" () void
+      (let "h" (joinrec "$again" () (jump "$again") (jump "$again"))
+        (block (apply-dir "jp_ho_use1" (var "h")) (apply-dir "jp_ho_use2" (var "h")))))
+    (fun "jp_stack_cell" () int
+      (let "c" (cell-new (lit-int 0))
+        (block
+          (joinrec "$step" ("k")
+            (if (bin eqInt (var "k") (lit-int 0))
+              (lit-unit)
+              (block
+                (cell-set (var "c") (bin add (cell-get (var "c")) (lit-int 2)))
+                (jump "$step" (bin sub (var "k") (lit-int 1)))))
+            (jump "$step" (lit-int 5)))
+          (cell-get (var "c")))))
+    (fun "main" () void (lit-unit))
+  )
+  (stack-allocs
+    (fn-stack "jp_stack_cell" "c")
+  )
+  (gc-masks)
+)
+EOF
+"$CHECKER_BIN" "$TMP_DIR/jp_positive.sdrcore"
+[ "$("$CHECKER_BIN" --eval jp_basic "$TMP_DIR/jp_positive.sdrcore")" = "42" ] || { echo "FAIL [jp_basic_eval]" >&2; exit 1; }
+[ "$("$CHECKER_BIN" --eval jp_fallthrough "$TMP_DIR/jp_positive.sdrcore")" = "7" ] || { echo "FAIL [jp_fallthrough_eval]" >&2; exit 1; }
+[ "$("$CHECKER_BIN" --eval jp_loop_sum "$TMP_DIR/jp_positive.sdrcore")" = "55" ] || { echo "FAIL [jp_loop_sum_eval]" >&2; exit 1; }
+[ "$("$CHECKER_BIN" --eval jp_nested_break "$TMP_DIR/jp_positive.sdrcore")" = "15" ] || { echo "FAIL [jp_nested_break_eval]" >&2; exit 1; }
+[ "$("$CHECKER_BIN" --eval jp_shadow_same_label "$TMP_DIR/jp_positive.sdrcore")" = "42" ] || { echo "FAIL [jp_shadow_same_label_eval]" >&2; exit 1; }
+[ "$("$CHECKER_BIN" --eval jp_lam_diverging "$TMP_DIR/jp_positive.sdrcore")" = "1" ] || { echo "FAIL [jp_lam_diverging_eval]" >&2; exit 1; }
+[ "$("$CHECKER_BIN" --eval jp_stack_cell "$TMP_DIR/jp_positive.sdrcore")" = "10" ] || { echo "FAIL [jp_stack_cell_eval]" >&2; exit 1; }
+
+# Negative 1: non-tail jump inside binary operator
+cat > "$TMP_DIR/jp_neg_nontail_bin.sdrcore" << 'EOF'
+(program (adts) (funs
+  (fun "main" () int (join "$j" ("x") (var "x") (bin add (jump "$j" (lit-int 1)) (lit-int 2))))
+) (stack-allocs) (gc-masks))
+EOF
+# Negative 2: non-tail jump in let RHS
+cat > "$TMP_DIR/jp_neg_nontail_let.sdrcore" << 'EOF'
+(program (adts) (funs
+  (fun "main" () int (join "$j" ("x") (var "x") (let "y" (jump "$j" (lit-int 1)) (var "y"))))
+) (stack-allocs) (gc-masks))
+EOF
+# Negative 3: non-recursive join jumping to itself
+cat > "$TMP_DIR/jp_neg_nonrec_self.sdrcore" << 'EOF'
+(program (adts) (funs
+  (fun "main" () int (join "$j" ("x") (jump "$j" (var "x")) (jump "$j" (lit-int 1))))
+) (stack-allocs) (gc-masks))
+EOF
+# Negative 4: out-of-scope jump label
+cat > "$TMP_DIR/jp_neg_out_of_scope.sdrcore" << 'EOF'
+(program (adts) (funs
+  (fun "main" () int (jump "$missing" (lit-int 1)))
+) (stack-allocs) (gc-masks))
+EOF
+# Negative 5: jump inside closure capturing enclosing join label
+cat > "$TMP_DIR/jp_neg_lam_capture.sdrcore" << 'EOF'
+(program (adts) (funs
+  (fun "main" () int
+    (join "$j" ("x") (var "x")
+      (let "f" (lam local () int (jump "$j" (lit-int 1)))
+        (apply (var "f")))))
+) (stack-allocs) (gc-masks))
+EOF
+# Negative 6: jump arity mismatch
+cat > "$TMP_DIR/jp_neg_arity.sdrcore" << 'EOF'
+(program (adts) (funs
+  (fun "main" () int (join "$j" ("x" "y") (bin add (var "x") (var "y")) (jump "$j" (lit-int 1))))
+) (stack-allocs) (gc-masks))
+EOF
+# Negative 7: jump argument type mismatch
+cat > "$TMP_DIR/jp_neg_arg_type.sdrcore" << 'EOF'
+(program (adts) (funs
+  (fun "main" () int
+    (join "$j" ("x") (bin add (var "x") (lit-int 1))
+      (if (lit-bool true) (jump "$j" (lit-int 1)) (jump "$j" (lit-bool false)))))
+) (stack-allocs) (gc-masks))
+EOF
+# Negative 8: escaping stack-allocated cell passed across jump and returned from join
+cat > "$TMP_DIR/jp_neg_escape_stack.sdrcore" << 'EOF'
+(program (adts) (funs
+  (fun "main" () (cell int)
+    (let "c" (cell-new (lit-int 0))
+      (join "$j" ("p") (var "p") (jump "$j" (var "c")))))
+) (stack-allocs (fn-stack "main" "c")) (gc-masks))
+EOF
+# Negative 9: empty join label must be rejected (matches src/core/join_lint.sdr)
+cat > "$TMP_DIR/jp_neg_empty_label.sdrcore" << 'EOF'
+(program (adts) (funs
+  (fun "main" () int (join "" () (lit-int 42) (jump "")))
+) (stack-allocs) (gc-masks))
+EOF
+# Negative 10: duplicate join parameter names must be rejected (matches src/core/join_lint.sdr)
+cat > "$TMP_DIR/jp_neg_dup_params.sdrcore" << 'EOF'
+(program (adts) (funs
+  (fun "main" () int (join "$j" ("x" "x") (var "x") (jump "$j" (lit-int 7) (lit-int 99))))
+) (stack-allocs) (gc-masks))
+EOF
+for neg in nontail_bin nontail_let nonrec_self out_of_scope lam_capture arity arg_type escape_stack empty_label dup_params; do
+    if "$CHECKER_BIN" "$TMP_DIR/jp_neg_${neg}.sdrcore" > "$TMP_DIR/jp_neg_${neg}.log" 2>&1; then
+        echo "FAIL [jp_neg_${neg}]: Lean sidra-check accepted invalid join-point IR" >&2
+        exit 1
+    fi
+done
+# Negative 11: 25-deep nested closed diverging lets with an unbound variable at the leaf
+# must fail fast in a single deterministic pass (regression against 2^N backtracking blowup)
+{
+    printf '%s\n' '(program (adts) (funs'
+    printf '%s\n' '  (fun "w" (("f" (fn local () int))) void (lit-unit))'
+    printf '%s\n' '  (fun "s" (("f" (fn shared () int))) void (lit-unit))'
+    printf '  (fun "main" () int '
+    i=1
+    while [ "$i" -le 25 ]; do
+        printf '(let "x%d" (joinrec "$l%d" () (jump "$l%d") (jump "$l%d")) (block (apply-dir "w" (var "x%d")) (apply-dir "s" (var "x%d")) ' \
+            "$i" "$i" "$i" "$i" "$i" "$i"
+        i=$((i + 1))
+    done
+    printf '(var "undefined")'
+    i=1
+    while [ "$i" -le 25 ]; do
+        printf '))'
+        i=$((i + 1))
+    done
+    printf ')\n) (stack-allocs) (gc-masks))\n'
+} > "$TMP_DIR/jp_neg_deep_nested_let.sdrcore"
+if "$CHECKER_BIN" "$TMP_DIR/jp_neg_deep_nested_let.sdrcore" > "$TMP_DIR/jp_neg_deep_nested_let.log" 2>&1; then
+    echo "FAIL [jp_neg_deep_nested_let]: Lean sidra-check accepted unbound variable in 25-deep nested diverging let" >&2
+    exit 1
+fi
+grep -q "unbound variable 'undefined'" "$TMP_DIR/jp_neg_deep_nested_let.log"
+# VCG fail-closed regression: VCG explicitly rejects join/jump rather than emitting unsound VCs
+cat > "$TMP_DIR/jp_vcg_failclosed.sdrcore" << 'EOF'
+(program
+  (vcg-format 2)
+  (adts)
+  (funs
+    (fun "main" () int (join "$j" ("x") (var "x") (jump "$j" (lit-int 42))))
+  )
+  (stack-allocs)
+  (gc-masks)
+)
+EOF
+if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/jp_vcg_failclosed.sdrcore" > "$TMP_DIR/jp_vcg_failclosed.log" 2>&1; then
+    echo "FAIL [jp_vcg_failclosed]: Lean sidra-check --verify-vcg accepted join-point IR" >&2
+    exit 1
+fi
+grep -q 'VCG FAIL-CLOSED' "$TMP_DIR/jp_vcg_failclosed.log"
+echo "PASS [join_points_lean]: Lean sidra-check verified join/joinrec/jump (basic, fallthrough, loop sum, nested break, same-label non-rec shadowing, closed diverging spin/lambda/let-rhs/ensures/use-order/shared-tuple/contra-cov-meet, stack-promoted cell + --eval), rejected all 11 invalid join-point programs (incl. fast 25-deep nested diverging let), and verified VCG fail-closed on join"
 echo "PASS [vcg_live_cross_verification]: sidra verify --dump-core <-> Lean sidra-check --verify-vcg cross-checked (positive + fail-closed + violated ensures/divZero/entryInv + T1 local cell + T2 Int64 shift/casts + T3 mutual-rec decreases + Z6b shadowed assume + in-place compiler kernels + mixed verified def)"

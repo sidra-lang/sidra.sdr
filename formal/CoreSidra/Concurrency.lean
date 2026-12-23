@@ -121,6 +121,22 @@ theorem zipParams_mem_locs {ps : List (Ident × Ty)} {args : List Expr}
       · exact Or.inl hl
       · exact Or.inr (ih hrest)
 
+theorem zipIdents_mem_locs {ps : List Ident} {args : List Expr}
+    {x : Ident} {u : Expr} {l : Loc}
+    (hmem : (x, u) ∈ ps.zip args) (hl : l ∈ exprLocs u) :
+    l ∈ exprLocsList args := by
+  induction ps generalizing args with
+  | nil => simp at hmem
+  | cons p prest ih =>
+    cases args with
+    | nil => simp at hmem
+    | cons a arest =>
+      simp only [List.zip_cons_cons, List.mem_cons, Prod.mk.injEq] at hmem
+      simp only [exprLocsList, List.mem_append]
+      rcases hmem with ⟨_, rfl⟩ | hrest
+      · exact Or.inl hl
+      · exact Or.inr (ih hrest)
+
 /-! ## Active Cell Access Implies Syntactic Location Presence -/
 
 mutual
@@ -151,6 +167,11 @@ theorem activeCellAccess_mem_exprLocs {b : Bool} :
     simp [exprLocs, activeCellAccess_mem_exprLocs _ hs]
   | _, _, .if_ hs => by
     simp [exprLocs, activeCellAccess_mem_exprLocs _ hs]
+  | _, _, .join hs => by
+    simp [exprLocs, activeCellAccess_mem_exprLocs _ hs]
+  | _, _, .jumpArgs hs => by
+    simp only [exprLocs]
+    exact activeCellAccessList_mem_exprLocs _ hs
   | _, _, .match_ hs => by
     simp [exprLocs, activeCellAccess_mem_exprLocs _ hs]
   | _, _, .makeData hs => by
@@ -257,10 +278,10 @@ theorem isSend_fnShared (Δ : AdtEnv) (ps : List Ty) (ret : Ty) :
 
 mutual
 theorem step_preserves_ownership {Δ : AdtEnv} {Φ : FunEnv} (hΦ : FunEnvTyped Δ Φ)
-    {Ψ : StoreTy} {Θ : TaskTy} {pool : ConcPool}
+    {Ψ : StoreTy} {Θ : TaskTy} {J : JoinCtx} {pool : ConcPool}
     {e : Expr} {σ : Store} {e' : Expr} {σ' : Store} {eff : ConcEff} {τ : Ty}
     {owners : List ThreadId} {th : ThreadId}
-    (ht : HasType Δ Φ Ψ Θ emptyCtx e τ)
+    (ht : HasTypeJ Δ Φ Ψ Θ J emptyCtx e τ)
     (hstep : Step Δ Φ pool e σ e' σ' eff)
     (hpool : PoolTyped Δ Φ Ψ Θ pool)
     (hmvar_locs : ∀ (mid : Nat) (v : Expr), pool.mvars[mid]? = some (some v) → exprLocs v = [])
@@ -458,6 +479,51 @@ theorem step_preserves_ownership {Δ : AdtEnv} {Φ : FunEnv} (hΦ : FunEnvTyped 
     · exact he_own l (by simp [exprLocs, hlb])
     · exact he_own l (by simp [exprLocs, hlc2])
     · exact he_own l (by simp [exprLocs, hlb2])
+  | jumpArgs hs =>
+    cases ht with
+    | jump _ _ hargs =>
+      simp only [exprLocs] at he_own ⊢
+      exact stepList_preserves_ownership hΦ hargs hs hpool hmvar_locs hchan_locs hlen he_own hstore_own
+  | jumpTrap _ =>
+    exact ⟨owners, OwnersExtend.refl _, hlen, (fun _ h => nomatch h), hstore_own, trivial⟩
+  | joinStep hs =>
+    cases ht with
+    | join _ _ _ _ hentry =>
+      rcases step_preserves_ownership hΦ hentry hs hpool hmvar_locs hchan_locs hlen
+        (fun l hl => he_own l (by simp [exprLocs, hl])) hstore_own with
+        ⟨owners', hext, hlen', he', hst', hclean⟩
+      refine ⟨owners', hext, hlen', ?_, hst', hclean⟩
+      intro l hl
+      simp only [exprLocs, List.mem_append] at hl
+      rcases hl with hlj | hle
+      · exact hext l th (he_own l (by simp [exprLocs, hlj]))
+      · exact he' l hle
+  | joinVal _ =>
+    refine ⟨owners, OwnersExtend.refl _, hlen, ?_, hstore_own, trivial⟩
+    intro l hl
+    exact he_own l (by simp [exprLocs, hl])
+  | joinTrap =>
+    exact ⟨owners, OwnersExtend.refl _, hlen, (fun _ h => nomatch h), hstore_own, trivial⟩
+  | joinJumpHitNonRec _ _ =>
+    refine ⟨owners, OwnersExtend.refl _, hlen, ?_, hstore_own, trivial⟩
+    intro l hl
+    rcases mem_exprLocs_substMany hl with hjs | ⟨_, _, hmem, hlu⟩
+    · exact he_own l (by simp [exprLocs, hjs])
+    · exact he_own l (by simp [exprLocs, zipIdents_mem_locs hmem hlu])
+  | joinJumpHitRec _ _ =>
+    refine ⟨owners, OwnersExtend.refl _, hlen, ?_, hstore_own, trivial⟩
+    intro l hl
+    simp only [exprLocs, List.mem_append] at hl
+    rcases hl with hjs | hsub
+    · exact he_own l (by simp [exprLocs, hjs])
+    · rcases mem_exprLocs_substMany hsub with hjs' | ⟨_, _, hmem, hlu⟩
+      · exact he_own l (by simp [exprLocs, hjs'])
+      · exact he_own l (by simp [exprLocs, zipIdents_mem_locs hmem hlu])
+  | joinJumpMiss _ _ =>
+    refine ⟨owners, OwnersExtend.refl _, hlen, ?_, hstore_own, trivial⟩
+    intro l hl
+    simp only [exprLocs] at hl
+    exact he_own l (by simp [exprLocs, hl])
   | matchScrut hs =>
     cases ht with
     | match_ hscr _ =>

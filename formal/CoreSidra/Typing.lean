@@ -21,6 +21,18 @@ abbrev Ctx := Ident → Option Ty
 /-- Empty typing context. -/
 def emptyCtx : Ctx := fun _ => none
 
+/-- Join-point label typing context `J : Ident → Option (List Ty)`, mapping each
+    in-scope second-class join label to its parameter types. -/
+abbrev JoinCtx := Ident → Option (List Ty)
+
+/-- Empty join-point context (disallowing any tail `jump` in non-tail positions
+    or outside an enclosing `join`/`joinrec`). -/
+def emptyJoinCtx : JoinCtx := fun _ => none
+
+/-- Extend join context `J` with `lbl : paramTys` (shadowing any outer binding of `lbl`). -/
+def extendJoinCtx (J : JoinCtx) (lbl : Ident) (paramTys : List Ty) : JoinCtx :=
+  fun k => if k == lbl then some paramTys else J k
+
 /-- Extend context `Γ` with `x : τ` (shadowing any previous binding of `x`). -/
 def extendCtx (Γ : Ctx) (x : Ident) (τ : Ty) : Ctx :=
   fun y => if y == x then some τ else Γ y
@@ -338,144 +350,168 @@ inductive PatsHaveType (Δ : AdtEnv) : List Pat → List Ty → List (Ident × T
       PatsHaveType Δ (p :: ps) (τ :: τs) (b1 ++ b2)
 end
 
-/-! ## Syntax-Directed Expression Typing Judgment `Δ; Φ; Ψ; Θ; Γ ⊢ e : τ` -/
+/-! ## Syntax-Directed Expression Typing Judgment `Δ; Φ; Ψ; Θ; J; Γ ⊢ e : τ` -/
 
 mutual
-inductive HasType (Δ : AdtEnv) (Φ : FunEnv) (Ψ : StoreTy) (Θ : TaskTy) :
-    Ctx → Expr → Ty → Prop where
-  | lit {Γ : Ctx} {l : Lit} {τ : Ty} :
+inductive HasTypeJ (Δ : AdtEnv) (Φ : FunEnv) (Ψ : StoreTy) (Θ : TaskTy) :
+    JoinCtx → Ctx → Expr → Ty → Prop where
+  | lit {J : JoinCtx} {Γ : Ctx} {l : Lit} {τ : Ty} :
       LitHasType l τ →
-      HasType Δ Φ Ψ Θ Γ (.lit l) τ
-  | var {Γ : Ctx} {x : Ident} {τ0 τ : Ty} :
+      HasTypeJ Δ Φ Ψ Θ J Γ (.lit l) τ
+  | var {J : JoinCtx} {Γ : Ctx} {x : Ident} {τ0 τ : Ty} :
       Γ x = some τ0 →
       TySub τ0 τ →
-      HasType Δ Φ Ψ Θ Γ (.var x) τ
-  | loc {Γ : Ctx} {l : Loc} {τ : Ty} :
+      HasTypeJ Δ Φ Ψ Θ J Γ (.var x) τ
+  | loc {J : JoinCtx} {Γ : Ctx} {l : Loc} {τ : Ty} :
       Ψ[l]? = some τ →
-      HasType Δ Φ Ψ Θ Γ (.loc l) (.cell τ)
-  | taskRef {Γ : Ctx} {tid : TaskId} {τ0 τ : Ty} :
+      HasTypeJ Δ Φ Ψ Θ J Γ (.loc l) (.cell τ)
+  | taskRef {J : JoinCtx} {Γ : Ctx} {tid : TaskId} {τ0 τ : Ty} :
       Θ.tasks[tid]? = some τ0 →
       IsSend Δ τ0 →
       TySub τ0 τ →
-      HasType Δ Φ Ψ Θ Γ (.taskRef tid) (.task τ)
-  | syncRef {Γ : Ctx} {k : SyncKind} {id : Nat} {τ : Ty} :
+      HasTypeJ Δ Φ Ψ Θ J Γ (.taskRef tid) (.task τ)
+  | syncRef {J : JoinCtx} {Γ : Ctx} {k : SyncKind} {id : Nat} {τ : Ty} :
       SyncRefHasType Δ Θ k id τ →
-      HasType Δ Φ Ψ Θ Γ (.syncRef k id) τ
-  | tuple {Γ : Ctx} {es : List Expr} {τs : List Ty} :
+      HasTypeJ Δ Φ Ψ Θ J Γ (.syncRef k id) τ
+  | tuple {J : JoinCtx} {Γ : Ctx} {es : List Expr} {τs : List Ty} :
       HasTypes Δ Φ Ψ Θ Γ es τs →
-      HasType Δ Φ Ψ Θ Γ (.tuple es) (.tuple τs)
-  | blockEmpty {Γ : Ctx} :
-      HasType Δ Φ Ψ Θ Γ (.block []) .void
-  | blockSingle {Γ : Ctx} {e : Expr} {τ : Ty} :
-      HasType Δ Φ Ψ Θ Γ e τ →
-      HasType Δ Φ Ψ Θ Γ (.block [e]) τ
-  | blockCons {Γ : Ctx} {e1 e2 : Expr} {es : List Expr} {τ1 τ : Ty} :
-      HasType Δ Φ Ψ Θ Γ e1 τ1 →
-      HasType Δ Φ Ψ Θ Γ (.block (e2 :: es)) τ →
-      HasType Δ Φ Ψ Θ Γ (.block (e1 :: e2 :: es)) τ
-  | lam {Γ : Ctx} {m0 m : Mode} {ps : List (Ident × Ty)} {paramTys : List Ty}
+      HasTypeJ Δ Φ Ψ Θ J Γ (.tuple es) (.tuple τs)
+  | blockEmpty {J : JoinCtx} {Γ : Ctx} :
+      HasTypeJ Δ Φ Ψ Θ J Γ (.block []) .void
+  | blockSingle {J : JoinCtx} {Γ : Ctx} {e : Expr} {τ : Ty} :
+      HasTypeJ Δ Φ Ψ Θ J Γ e τ →
+      HasTypeJ Δ Φ Ψ Θ J Γ (.block [e]) τ
+  | blockCons {J : JoinCtx} {Γ : Ctx} {e1 e2 : Expr} {es : List Expr} {τ1 τ : Ty} :
+      HasTypeJ Δ Φ Ψ Θ emptyJoinCtx Γ e1 τ1 →
+      HasTypeJ Δ Φ Ψ Θ J Γ (.block (e2 :: es)) τ →
+      HasTypeJ Δ Φ Ψ Θ J Γ (.block (e1 :: e2 :: es)) τ
+  | lam {J : JoinCtx} {Γ : Ctx} {m0 m : Mode} {ps : List (Ident × Ty)} {paramTys : List Ty}
       {ret0 ret : Ty} {body : Expr} :
       ModeSub m0 m →
       TyListSub paramTys (ps.map Prod.snd) →
       TySub ret0 ret →
-      HasType Δ Φ Ψ Θ (extendMany Γ ps) body ret0 →
+      HasTypeJ Δ Φ Ψ Θ emptyJoinCtx (extendMany Γ ps) body ret0 →
       (m0 = .shared →
         (∀ x ∈ freeVars (.lam .shared ps ret0 body), ∃ τx, Γ x = some τx ∧ IsSend Δ τx) ∧
         exprLocs body = []) →
-      HasType Δ Φ Ψ Θ Γ (.lam m0 ps ret0 body) (.fn m paramTys ret)
-  | apply {Γ : Ctx} {m : Mode} {fn : Expr} {args : List Expr}
+      HasTypeJ Δ Φ Ψ Θ J Γ (.lam m0 ps ret0 body) (.fn m paramTys ret)
+  | apply {J : JoinCtx} {Γ : Ctx} {m : Mode} {fn : Expr} {args : List Expr}
       {paramTys : List Ty} {ret0 ret : Ty} :
-      HasType Δ Φ Ψ Θ Γ fn (.fn m paramTys ret0) →
+      HasTypeJ Δ Φ Ψ Θ emptyJoinCtx Γ fn (.fn m paramTys ret0) →
       HasTypes Δ Φ Ψ Θ Γ args paramTys →
       TySub ret0 ret →
-      HasType Δ Φ Ψ Θ Γ (.apply fn args) ret
-  | applyDir {Γ : Ctx} {name : Ident} {fd : FunDef} {args : List Expr} {ret : Ty} :
+      HasTypeJ Δ Φ Ψ Θ J Γ (.apply fn args) ret
+  | applyDir {J : JoinCtx} {Γ : Ctx} {name : Ident} {fd : FunDef} {args : List Expr} {ret : Ty} :
       Φ name = some fd →
       HasTypes Δ Φ Ψ Θ Γ args (fd.params.map Prod.snd) →
       TySub fd.retTy ret →
-      HasType Δ Φ Ψ Θ Γ (.applyDir name args) ret
-  | bin {Γ : Ctx} {op : BinOp} {e1 e2 : Expr} {τ1 τ2 τr : Ty} :
+      HasTypeJ Δ Φ Ψ Θ J Γ (.applyDir name args) ret
+  | bin {J : JoinCtx} {Γ : Ctx} {op : BinOp} {e1 e2 : Expr} {τ1 τ2 τr : Ty} :
       BinOpHasType op τ1 τ2 τr →
-      HasType Δ Φ Ψ Θ Γ e1 τ1 →
-      HasType Δ Φ Ψ Θ Γ e2 τ2 →
-      HasType Δ Φ Ψ Θ Γ (.bin op e1 e2) τr
-  | un {Γ : Ctx} {op : UnOp} {e : Expr} {τ1 τr : Ty} :
+      HasTypeJ Δ Φ Ψ Θ emptyJoinCtx Γ e1 τ1 →
+      HasTypeJ Δ Φ Ψ Θ emptyJoinCtx Γ e2 τ2 →
+      HasTypeJ Δ Φ Ψ Θ J Γ (.bin op e1 e2) τr
+  | un {J : JoinCtx} {Γ : Ctx} {op : UnOp} {e : Expr} {τ1 τr : Ty} :
       UnOpHasType op τ1 τr →
-      HasType Δ Φ Ψ Θ Γ e τ1 →
-      HasType Δ Φ Ψ Θ Γ (.un op e) τr
-  | let_ {Γ : Ctx} {x : Ident} {e1 e2 : Expr} {τ1 τ2 : Ty} :
-      HasType Δ Φ Ψ Θ Γ e1 τ1 →
-      HasType Δ Φ Ψ Θ (extendCtx Γ x τ1) e2 τ2 →
-      HasType Δ Φ Ψ Θ Γ (.let_ x e1 e2) τ2
-  | if_ {Γ : Ctx} {c t e : Expr} {τ : Ty} :
-      HasType Δ Φ Ψ Θ Γ c .bool →
-      HasType Δ Φ Ψ Θ Γ t τ →
-      HasType Δ Φ Ψ Θ Γ e τ →
-      HasType Δ Φ Ψ Θ Γ (.if_ c t e) τ
-  | while_ {Γ : Ctx} {c b : Expr} {τb : Ty} :
-      HasType Δ Φ Ψ Θ Γ c .bool →
-      HasType Δ Φ Ψ Θ Γ b τb →
-      HasType Δ Φ Ψ Θ Γ (.while_ c b) .void
-  | match_ {Γ : Ctx} {scrut : Expr} {arms : List (Pat × Expr)} {τs τr : Ty} :
-      HasType Δ Φ Ψ Θ Γ scrut τs →
-      ArmsHaveType Δ Φ Ψ Θ Γ τs arms τr →
-      HasType Δ Φ Ψ Θ Γ (.match_ scrut arms) τr
-  | makeData {Γ : Ctx} {adt : Ident} {tag : Nat} {es : List Expr} {flds : List Ty} :
+      HasTypeJ Δ Φ Ψ Θ emptyJoinCtx Γ e τ1 →
+      HasTypeJ Δ Φ Ψ Θ J Γ (.un op e) τr
+  | let_ {J : JoinCtx} {Γ : Ctx} {x : Ident} {e1 e2 : Expr} {τ1 τ2 : Ty} :
+      HasTypeJ Δ Φ Ψ Θ emptyJoinCtx Γ e1 τ1 →
+      HasTypeJ Δ Φ Ψ Θ J (extendCtx Γ x τ1) e2 τ2 →
+      HasTypeJ Δ Φ Ψ Θ J Γ (.let_ x e1 e2) τ2
+  | if_ {J : JoinCtx} {Γ : Ctx} {c t e : Expr} {τ : Ty} :
+      HasTypeJ Δ Φ Ψ Θ emptyJoinCtx Γ c .bool →
+      HasTypeJ Δ Φ Ψ Θ J Γ t τ →
+      HasTypeJ Δ Φ Ψ Θ J Γ e τ →
+      HasTypeJ Δ Φ Ψ Θ J Γ (.if_ c t e) τ
+  | while_ {J : JoinCtx} {Γ : Ctx} {c b : Expr} {τb : Ty} :
+      HasTypeJ Δ Φ Ψ Θ emptyJoinCtx Γ c .bool →
+      HasTypeJ Δ Φ Ψ Θ emptyJoinCtx Γ b τb →
+      HasTypeJ Δ Φ Ψ Θ J Γ (.while_ c b) .void
+  | join {J : JoinCtx} {Γ : Ctx} {isRec : Bool} {lbl : Ident}
+      {params : List Ident} {paramTys : List Ty} {jsBody entryBody : Expr} {τ : Ty} :
+      lbl ≠ "" →
+      params.Nodup →
+      params.length = paramTys.length →
+      HasTypeJ Δ Φ Ψ Θ (if isRec then extendJoinCtx J lbl paramTys else J)
+        (extendMany Γ (params.zip paramTys)) jsBody τ →
+      HasTypeJ Δ Φ Ψ Θ (extendJoinCtx J lbl paramTys) Γ entryBody τ →
+      HasTypeJ Δ Φ Ψ Θ J Γ (.join isRec lbl params jsBody entryBody) τ
+  | jump {J : JoinCtx} {Γ : Ctx} {lbl : Ident} {args : List Expr}
+      {paramTys : List Ty} (τ : Ty) :
+      J lbl = some paramTys →
+      HasTypes Δ Φ Ψ Θ Γ args paramTys →
+      HasTypeJ Δ Φ Ψ Θ J Γ (.jump lbl args) τ
+  | match_ {J : JoinCtx} {Γ : Ctx} {scrut : Expr} {arms : List (Pat × Expr)} {τs τr : Ty} :
+      HasTypeJ Δ Φ Ψ Θ emptyJoinCtx Γ scrut τs →
+      ArmsHaveTypeJ Δ Φ Ψ Θ J Γ τs arms τr →
+      HasTypeJ Δ Φ Ψ Θ J Γ (.match_ scrut arms) τr
+  | makeData {J : JoinCtx} {Γ : Ctx} {adt : Ident} {tag : Nat} {es : List Expr} {flds : List Ty} :
       lookupVariant Δ adt tag = some flds →
       HasTypes Δ Φ Ψ Θ Γ es flds →
-      HasType Δ Φ Ψ Θ Γ (.makeData adt tag es) (.adt adt)
-  | getTag {Γ : Ctx} {e : Expr} {adt : Ident} :
-      HasType Δ Φ Ψ Θ Γ e (.adt adt) →
-      HasType Δ Φ Ψ Θ Γ (.getTag e) .int
-  | cellNew {Γ : Ctx} {e : Expr} {τ : Ty} :
-      HasType Δ Φ Ψ Θ Γ e τ →
-      HasType Δ Φ Ψ Θ Γ (.cellNew e) (.cell τ)
-  | cellGet {Γ : Ctx} {e : Expr} {τ0 τ : Ty} :
-      HasType Δ Φ Ψ Θ Γ e (.cell τ0) →
+      HasTypeJ Δ Φ Ψ Θ J Γ (.makeData adt tag es) (.adt adt)
+  | getTag {J : JoinCtx} {Γ : Ctx} {e : Expr} {adt : Ident} :
+      HasTypeJ Δ Φ Ψ Θ emptyJoinCtx Γ e (.adt adt) →
+      HasTypeJ Δ Φ Ψ Θ J Γ (.getTag e) .int
+  | cellNew {J : JoinCtx} {Γ : Ctx} {e : Expr} {τ : Ty} :
+      HasTypeJ Δ Φ Ψ Θ emptyJoinCtx Γ e τ →
+      HasTypeJ Δ Φ Ψ Θ J Γ (.cellNew e) (.cell τ)
+  | cellGet {J : JoinCtx} {Γ : Ctx} {e : Expr} {τ0 τ : Ty} :
+      HasTypeJ Δ Φ Ψ Θ emptyJoinCtx Γ e (.cell τ0) →
       TySub τ0 τ →
-      HasType Δ Φ Ψ Θ Γ (.cellGet e) τ
-  | cellSet {Γ : Ctx} {e1 e2 : Expr} {τ : Ty} :
-      HasType Δ Φ Ψ Θ Γ e1 (.cell τ) →
-      HasType Δ Φ Ψ Θ Γ e2 τ →
-      HasType Δ Φ Ψ Θ Γ (.cellSet e1 e2) .void
-  | spawn {Γ : Ctx} {fn : Expr} {τ0 τ : Ty} :
-      HasType Δ Φ Ψ Θ Γ fn (.fn .shared [] τ0) →
+      HasTypeJ Δ Φ Ψ Θ J Γ (.cellGet e) τ
+  | cellSet {J : JoinCtx} {Γ : Ctx} {e1 e2 : Expr} {τ : Ty} :
+      HasTypeJ Δ Φ Ψ Θ emptyJoinCtx Γ e1 (.cell τ) →
+      HasTypeJ Δ Φ Ψ Θ emptyJoinCtx Γ e2 τ →
+      HasTypeJ Δ Φ Ψ Θ J Γ (.cellSet e1 e2) .void
+  | spawn {J : JoinCtx} {Γ : Ctx} {fn : Expr} {τ0 τ : Ty} :
+      HasTypeJ Δ Φ Ψ Θ emptyJoinCtx Γ fn (.fn .shared [] τ0) →
       IsSend Δ τ0 →
       TySub τ0 τ →
-      HasType Δ Φ Ψ Θ Γ (.spawn fn) (.task τ)
-  | await {Γ : Ctx} {e : Expr} {τ0 τ : Ty} :
-      HasType Δ Φ Ψ Θ Γ e (.task τ0) →
+      HasTypeJ Δ Φ Ψ Θ J Γ (.spawn fn) (.task τ)
+  | await {J : JoinCtx} {Γ : Ctx} {e : Expr} {τ0 τ : Ty} :
+      HasTypeJ Δ Φ Ψ Θ emptyJoinCtx Γ e (.task τ0) →
       IsSend Δ τ0 →
       TySub τ0 τ →
-      HasType Δ Φ Ψ Θ Γ (.await e) τ
-  | concPrim {Γ : Ctx} {op : ConcPrim} {args : List Expr}
+      HasTypeJ Δ Φ Ψ Θ J Γ (.await e) τ
+  | concPrim {J : JoinCtx} {Γ : Ctx} {op : ConcPrim} {args : List Expr}
       {argTys : List Ty} {ret0 ret : Ty} :
       ConcPrimHasType Δ op argTys ret0 →
       HasTypes Δ Φ Ψ Θ Γ args argTys →
       TySub ret0 ret →
-      HasType Δ Φ Ψ Θ Γ (.concPrim op args) ret
-  | trap {Γ : Ctx} (t : Trap) (τ : Ty) :
-      HasType Δ Φ Ψ Θ Γ (.trap t) τ
+      HasTypeJ Δ Φ Ψ Θ J Γ (.concPrim op args) ret
+  | trap {J : JoinCtx} {Γ : Ctx} (t : Trap) (τ : Ty) :
+      HasTypeJ Δ Φ Ψ Θ J Γ (.trap t) τ
 
 inductive HasTypes (Δ : AdtEnv) (Φ : FunEnv) (Ψ : StoreTy) (Θ : TaskTy) :
     Ctx → List Expr → List Ty → Prop where
   | nil {Γ : Ctx} : HasTypes Δ Φ Ψ Θ Γ [] []
   | cons {Γ : Ctx} {e : Expr} {es : List Expr} {τ : Ty} {τs : List Ty} :
-      HasType Δ Φ Ψ Θ Γ e τ →
+      HasTypeJ Δ Φ Ψ Θ emptyJoinCtx Γ e τ →
       HasTypes Δ Φ Ψ Θ Γ es τs →
       HasTypes Δ Φ Ψ Θ Γ (e :: es) (τ :: τs)
 
-inductive ArmsHaveType (Δ : AdtEnv) (Φ : FunEnv) (Ψ : StoreTy) (Θ : TaskTy) :
-    Ctx → Ty → List (Pat × Expr) → Ty → Prop where
-  | nil {Γ : Ctx} {τs τr : Ty} :
-      ArmsHaveType Δ Φ Ψ Θ Γ τs [] τr
-  | cons {Γ : Ctx} {τs τr : Ty} {p : Pat} {body : Expr} {bs : List (Ident × Ty)}
+inductive ArmsHaveTypeJ (Δ : AdtEnv) (Φ : FunEnv) (Ψ : StoreTy) (Θ : TaskTy) :
+    JoinCtx → Ctx → Ty → List (Pat × Expr) → Ty → Prop where
+  | nil {J : JoinCtx} {Γ : Ctx} {τs τr : Ty} :
+      ArmsHaveTypeJ Δ Φ Ψ Θ J Γ τs [] τr
+  | cons {J : JoinCtx} {Γ : Ctx} {τs τr : Ty} {p : Pat} {body : Expr} {bs : List (Ident × Ty)}
       {rest : List (Pat × Expr)} :
       PatHasType Δ p τs bs →
-      HasType Δ Φ Ψ Θ (extendMany Γ bs) body τr →
-      ArmsHaveType Δ Φ Ψ Θ Γ τs rest τr →
-      ArmsHaveType Δ Φ Ψ Θ Γ τs ((p, body) :: rest) τr
+      HasTypeJ Δ Φ Ψ Θ J (extendMany Γ bs) body τr →
+      ArmsHaveTypeJ Δ Φ Ψ Θ J Γ τs rest τr →
+      ArmsHaveTypeJ Δ Φ Ψ Θ J Γ τs ((p, body) :: rest) τr
 end
+
+/-- Top-level expression typing judgment (empty join context `emptyJoinCtx`). -/
+abbrev HasType (Δ : AdtEnv) (Φ : FunEnv) (Ψ : StoreTy) (Θ : TaskTy)
+    (Γ : Ctx) (e : Expr) (τ : Ty) : Prop :=
+  HasTypeJ Δ Φ Ψ Θ emptyJoinCtx Γ e τ
+
+/-- Top-level match-arm typing judgment (empty join context `emptyJoinCtx`). -/
+abbrev ArmsHaveType (Δ : AdtEnv) (Φ : FunEnv) (Ψ : StoreTy) (Θ : TaskTy)
+    (Γ : Ctx) (τs : Ty) (arms : List (Pat × Expr)) (τr : Ty) : Prop :=
+  ArmsHaveTypeJ Δ Φ Ψ Θ emptyJoinCtx Γ τs arms τr
 
 /-- Top-level function table well-typedness: every function body is well-typed
     under its declared parameters and empty store/pool typings (closed static defs). -/

@@ -190,6 +190,7 @@ private def tailCallInScope (fnNames : List Ident) : Expr → Bool
   | .let_ _ _ body => tailCallInScope fnNames body
   | .block items => tailCallInList fnNames items
   | .if_ _ t e => tailCallInScope fnNames t || tailCallInScope fnNames e
+  | .join _ _ _ jsBody entryBody => tailCallInScope fnNames jsBody || tailCallInScope fnNames entryBody
   | .match_ _ arms => tailCallInArms fnNames arms
   | _ => false
 
@@ -352,6 +353,18 @@ def inferOwnedExpr (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext
       let done := { mergeReport test body with effects := .loop test.effects body.effects }
       if done.epoch != epoch && (freeVars (.while_ c b)).any (fun name => (bufferNamed env name).isSome)
         then none else some done
+    | .join isRec lbl ps jsBody entryBody => do
+      if ps.any ((capturedNames env).contains ·) then none else do
+        let entry ← inferOwnedExpr n input env epoch tailPosition entryBody
+        let js ← inferOwnedExpr n input env entry.epoch tailPosition jsBody
+        let done := { mergeReport entry js with
+          effects := .join isRec lbl ps js.effects entry.effects }
+        if isRec && done.epoch != epoch &&
+            (freeVars (.join isRec lbl ps jsBody entryBody)).any (fun name => (bufferNamed env name).isSome)
+          then none else some done
+    | .jump lbl args => do
+      let (report, flows) ← checkOwnedElements n input env epoch args
+      return { report with effects := .jump lbl (.args flows) }
     | .block es => checkOwnedList n input env epoch tailPosition es
     | .tuple es => checkOwnedOperation n input env epoch .tuple es
     | .makeData adt tag es => checkOwnedOperation n input env epoch (.makeData adt tag) es
@@ -461,10 +474,10 @@ private def sameNames (expected actual : List Ident) : Bool :=
 
 mutual
 private def ownershipWeight : Expr → Nat
-  | .let_ _ a b | .bin _ a b | .while_ a b | .cellSet a b =>
+  | .let_ _ a b | .bin _ a b | .while_ a b | .cellSet a b | .join _ _ _ a b =>
     1 + ownershipWeight a + ownershipWeight b
   | .if_ c t e => 1 + ownershipWeight c + ownershipWeight t + ownershipWeight e
-  | .tuple es | .block es | .makeData _ _ es | .applyDir _ es | .concPrim _ es =>
+  | .tuple es | .block es | .makeData _ _ es | .applyDir _ es | .concPrim _ es | .jump _ es =>
     1 + ownershipListWeight es
   | .apply fn args => 1 + ownershipWeight fn + ownershipListWeight args
   | .match_ e arms => 1 + ownershipWeight e + ownershipArmWeight arms
@@ -484,9 +497,11 @@ end
 mutual
 private def localBindings : Expr → List (Ident × Option Expr)
   | .let_ name init body => (name, some init) :: localBindings init ++ localBindings body
-  | .tuple es | .block es | .makeData _ _ es | .applyDir _ es | .concPrim _ es => localListBindings es
+  | .tuple es | .block es | .makeData _ _ es | .applyDir _ es | .concPrim _ es | .jump _ es => localListBindings es
   | .apply fn es => localBindings fn ++ localListBindings es
   | .bin _ l r | .while_ l r | .cellSet l r => localBindings l ++ localBindings r
+  | .join _ _ ps jsBody entryBody =>
+    ps.map (fun name => (name, none)) ++ localBindings jsBody ++ localBindings entryBody
   | .if_ c t e => localBindings c ++ localBindings t ++ localBindings e
   | .match_ x arms => localBindings x ++ localArmBindings arms
   | .un _ e | .cellGet e | .cellNew e | .getTag e | .spawn e | .await e => localBindings e
