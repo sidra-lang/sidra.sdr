@@ -454,6 +454,38 @@ inductive Step (Δ : AdtEnv) (Φ : FunEnv) (pool : ConcPool) :
   | whileUnfold {c b : Expr} {σ : Store} :
       Step Δ Φ pool (.while_ c b) σ (.if_ c (.block [b, .while_ c b]) (.lit .unit)) σ .none
 
+  -- Second-class join points (`join` / `joinrec`) and tail `jump`
+  | jumpArgs {lbl : Ident} {args args' : List Expr} {σ σ' : Store} {eff : ConcEff} :
+      StepList Δ Φ pool args σ args' σ' eff →
+      Step Δ Φ pool (.jump lbl args) σ (.jump lbl args') σ' eff
+  | jumpTrap {lbl : Ident} {args : List Expr} {t : Trap} {σ : Store} :
+      ListFirstTrap args t →
+      Step Δ Φ pool (.jump lbl args) σ (.trap t) σ .none
+  | joinStep {isRec : Bool} {lbl : Ident} {ps : List Ident} {jsBody e e' : Expr}
+      {σ σ' : Store} {eff : ConcEff} :
+      Step Δ Φ pool e σ e' σ' eff →
+      Step Δ Φ pool (.join isRec lbl ps jsBody e) σ (.join isRec lbl ps jsBody e') σ' eff
+  | joinVal {isRec : Bool} {lbl : Ident} {ps : List Ident} {jsBody v : Expr} {σ : Store} :
+      IsValue v →
+      Step Δ Φ pool (.join isRec lbl ps jsBody v) σ v σ .none
+  | joinTrap {isRec : Bool} {lbl : Ident} {ps : List Ident} {jsBody : Expr} {t : Trap} {σ : Store} :
+      Step Δ Φ pool (.join isRec lbl ps jsBody (.trap t)) σ (.trap t) σ .none
+  | joinJumpHitNonRec {lbl : Ident} {ps : List Ident} {jsBody : Expr} {vs : List Expr} {σ : Store} :
+      (∀ v ∈ vs, IsValue v) →
+      vs.length = ps.length →
+      Step Δ Φ pool (.join false lbl ps jsBody (.jump lbl vs)) σ
+        (substMany (ps.zip vs) jsBody) σ .none
+  | joinJumpHitRec {lbl : Ident} {ps : List Ident} {jsBody : Expr} {vs : List Expr} {σ : Store} :
+      (∀ v ∈ vs, IsValue v) →
+      vs.length = ps.length →
+      Step Δ Φ pool (.join true lbl ps jsBody (.jump lbl vs)) σ
+        (.join true lbl ps jsBody (substMany (ps.zip vs) jsBody)) σ .none
+  | joinJumpMiss {isRec : Bool} {lbl lbl' : Ident} {ps : List Ident} {jsBody : Expr}
+      {vs : List Expr} {σ : Store} :
+      lbl' ≠ lbl →
+      (∀ v ∈ vs, IsValue v) →
+      Step Δ Φ pool (.join isRec lbl ps jsBody (.jump lbl' vs)) σ (.jump lbl' vs) σ .none
+
   -- Pattern matching
   | matchScrut {s s' : Expr} {arms : List (Pat × Expr)} {σ σ' : Store} {eff : ConcEff} :
       Step Δ Φ pool s σ s' σ' eff →
@@ -633,6 +665,12 @@ inductive BlockedOnTask (pool : ConcPool) : Expr → Prop where
   | if_ {c t e : Expr} :
       BlockedOnTask pool c →
       BlockedOnTask pool (.if_ c t e)
+  | join {isRec : Bool} {lbl : Ident} {ps : List Ident} {jsBody e : Expr} :
+      BlockedOnTask pool e →
+      BlockedOnTask pool (.join isRec lbl ps jsBody e)
+  | jumpArgs {lbl : Ident} {args : List Expr} :
+      BlockedOnTaskList pool args →
+      BlockedOnTask pool (.jump lbl args)
   | match_ {s : Expr} {arms : List (Pat × Expr)} :
       BlockedOnTask pool s →
       BlockedOnTask pool (.match_ s arms)
@@ -861,6 +899,12 @@ inductive ActiveCellAccess (isWrite : Bool) : Expr → Loc → Prop where
   | if_ {c t e : Expr} {l : Loc} :
       ActiveCellAccess isWrite c l →
       ActiveCellAccess isWrite (.if_ c t e) l
+  | join {isRec : Bool} {lbl : Ident} {ps : List Ident} {jsBody e : Expr} {l : Loc} :
+      ActiveCellAccess isWrite e l →
+      ActiveCellAccess isWrite (.join isRec lbl ps jsBody e) l
+  | jumpArgs {lbl : Ident} {args : List Expr} {l : Loc} :
+      ActiveCellAccessList isWrite args l →
+      ActiveCellAccess isWrite (.jump lbl args) l
   | match_ {s : Expr} {arms : List (Pat × Expr)} {l : Loc} :
       ActiveCellAccess isWrite s l →
       ActiveCellAccess isWrite (.match_ s arms) l

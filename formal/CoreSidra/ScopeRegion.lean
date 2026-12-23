@@ -163,6 +163,16 @@ def inferRegion (fuel : Nat) (input : RegionInput) (active : List Ident)
       let left ← inferRegion n input active env a
       let right ← inferRegion n input active env b
       if left == .ordinary && right == .ordinary then some .ordinary else none
+    | .join isRec _ ps jsBody entryBody => do
+      let bound := ps.map (fun p => (p, .ordinary))
+      let left ← inferRegion n input active (bound ++ env) jsBody
+      let right ← inferRegion n input active env entryBody
+      if isRec then
+        if left == .ordinary && right == .ordinary then some .ordinary else none
+      else if left == right then some left else none
+    | .jump _ items => do
+      let values ← inferRegionArgs n input active env items
+      if ordinaryValues values then some .ordinary else none
     | .cellGet e | .cellNew e | .un _ e | .spawn e | .await e => do
       let value ← inferRegion n input active env e
       if value == .ordinary then some .ordinary else none
@@ -212,9 +222,11 @@ end
 mutual
 private def regionDeclarations : Expr → List (Ident × Bool)
   | .let_ name init body => (name, true) :: regionDeclarations init ++ regionDeclarations body
-  | .tuple es | .block es | .makeData _ _ es | .applyDir _ es | .concPrim _ es => regionListDeclarations es
+  | .tuple es | .block es | .makeData _ _ es | .applyDir _ es | .concPrim _ es | .jump _ es => regionListDeclarations es
   | .apply fn es => regionDeclarations fn ++ regionListDeclarations es
   | .bin _ l r | .while_ l r | .cellSet l r => regionDeclarations l ++ regionDeclarations r
+  | .join _ _ ps jsBody entryBody =>
+    ps.map (fun name => (name, false)) ++ regionDeclarations jsBody ++ regionDeclarations entryBody
   | .if_ c t e => regionDeclarations c ++ regionDeclarations t ++ regionDeclarations e
   | .match_ x arms => regionDeclarations x ++ regionArmDeclarations arms
   | .un _ e | .cellGet e | .cellNew e | .getTag e | .spawn e | .await e => regionDeclarations e
@@ -232,8 +244,9 @@ end
 mutual
 private def regionWeight : Expr → Nat
   | .let_ _ a b | .bin _ a b | .while_ a b | .cellSet a b => 1 + regionWeight a + regionWeight b
+  | .join _ _ ps a b => 1 + ps.length + regionWeight a + regionWeight b
   | .if_ c t e => 1 + regionWeight c + regionWeight t + regionWeight e
-  | .tuple es | .block es | .makeData _ _ es | .applyDir _ es | .concPrim _ es =>
+  | .tuple es | .block es | .makeData _ _ es | .applyDir _ es | .concPrim _ es | .jump _ es =>
     1 + regionListWeight es
   | .apply fn args => 1 + regionWeight fn + regionListWeight args
   | .match_ e arms => 1 + regionWeight e + regionArmWeight arms
@@ -343,6 +356,12 @@ def projectRegion (fuel : Nat) (scopes callees : List (Ident × Ident)) : Expr �
     | .apply funExpr args => operation .apply (funExpr :: args)
     | .if_ cond yes no => do return .branch (← child cond) (← child yes) (← child no)
     | .while_ cond body => do return .loop (← child cond) (← child body)
+    | .join isRec _ ps jsBody entryBody => do
+      let entry ← child entryBody
+      let js ← child jsBody
+      let boundJs := ps.foldr (fun p acc => .bind p (.atom (.lit .unit)) acc) js
+      return if isRec then .loop entry boundJs else .branch (.atom (.lit (.bool true))) entry boundJs
+    | .jump lbl items => operation (.jump lbl) items
     | .match_ scrutinee arms => do
       return .match_ (← child scrutinee) (← projectRegionArms n scopes callees arms)
     | .block items => projectRegionBlock n scopes callees items

@@ -1511,6 +1511,8 @@ def storeFreeExpr : Expr → Bool
   | .let_ _ e1 e2 => storeFreeExpr e1 && storeFreeExpr e2
   | .if_ c t e => storeFreeExpr c && storeFreeExpr t && storeFreeExpr e
   | .while_ c b => storeFreeExpr c && storeFreeExpr b
+  | .join _ _ _ jsBody entryBody => storeFreeExpr jsBody && storeFreeExpr entryBody
+  | .jump _ args => storeFreeExprList args
   | .match_ s arms => storeFreeExpr s && storeFreeExprArms arms
   | .cellNew _ | .cellGet _ | .cellSet _ _ | .spawn _ | .await _ | .concPrim _ _ => false
 
@@ -1532,13 +1534,13 @@ theorem storeFreeExpr_exprLocs : ∀ e : Expr, storeFreeExpr e = true → exprLo
   | .loc _, h | .taskRef _, h | .syncRef _ _, h
   | .cellNew _, h | .cellGet _, h | .cellSet _ _, h
   | .spawn _, h | .await _, h | .concPrim _ _, h => by simp [storeFreeExpr] at h
-  | .tuple es, h | .block es, h | .applyDir _ es, h | .makeData _ _ es, h =>
+  | .tuple es, h | .block es, h | .applyDir _ es, h | .makeData _ _ es, h | .jump _ es, h =>
     storeFreeExprList_exprLocs es h
   | .lam _ _ _ body, h | .un _ body, h | .getTag body, h => storeFreeExpr_exprLocs body h
   | .apply fn args, h => by
     simp only [storeFreeExpr, Bool.and_eq_true] at h
     simp [exprLocs, storeFreeExpr_exprLocs fn h.1, storeFreeExprList_exprLocs args h.2]
-  | .bin _ e1 e2, h | .let_ _ e1 e2, h | .while_ e1 e2, h => by
+  | .bin _ e1 e2, h | .let_ _ e1 e2, h | .while_ e1 e2, h | .join _ _ _ e1 e2, h => by
     simp only [storeFreeExpr, Bool.and_eq_true] at h
     simp [exprLocs, storeFreeExpr_exprLocs e1 h.1, storeFreeExpr_exprLocs e2 h.2]
   | .if_ c t e, h => by
@@ -1574,6 +1576,7 @@ theorem storeFreeExpr_subst (x : Ident) {v : Expr} (hv : storeFreeExpr v = true)
   | .block es, h => storeFreeExprList_subst x hv es h
   | .applyDir _ es, h => storeFreeExprList_subst x hv es h
   | .makeData _ _ es, h => storeFreeExprList_subst x hv es h
+  | .jump _ es, h => storeFreeExprList_subst x hv es h
   | .lam _ ps _ body, h => by
     simp only [subst, storeFreeExpr] at h ⊢
     split <;> (first | exact h | exact storeFreeExpr_subst x hv body h)
@@ -1599,6 +1602,13 @@ theorem storeFreeExpr_subst (x : Ident) {v : Expr} (hv : storeFreeExpr v = true)
   | .while_ c b, h => by
     simp only [subst, storeFreeExpr, Bool.and_eq_true] at h ⊢
     exact ⟨storeFreeExpr_subst x hv c h.1, storeFreeExpr_subst x hv b h.2⟩
+  | .join _ _ ps jsBody entryBody, h => by
+    simp only [storeFreeExpr, Bool.and_eq_true] at h
+    simp only [subst, storeFreeExpr, Bool.and_eq_true]
+    refine ⟨?_, storeFreeExpr_subst x hv entryBody h.2⟩
+    split
+    · exact h.1
+    · exact storeFreeExpr_subst x hv jsBody h.1
   | .match_ s arms, h => by
     simp only [subst, storeFreeExpr, Bool.and_eq_true] at h ⊢
     exact ⟨storeFreeExpr_subst x hv s h.1, storeFreeExprArms_subst x hv arms h.2⟩
@@ -1773,6 +1783,30 @@ theorem storeFree_step_shift {Δ : AdtEnv} {Φ : FunEnv} (hΦ : StoreFreeFunEnv 
     | whileUnfold =>
       simp only [storeFreeExpr, Bool.and_eq_true] at he
       refine ⟨by simp [storeFreeExpr, storeFreeExprList, he.1, he.2], rfl, fun σ => .whileUnfold⟩
+    | jumpArgs hsl =>
+      rcases storeFree_stepList_shift hΦ he hsl with ⟨hargs', rfl, hsl'⟩
+      exact ⟨hargs', rfl, fun σ => .jumpArgs (hsl' σ)⟩
+    | jumpTrap htr => exact ⟨rfl, rfl, fun σ => .jumpTrap htr⟩
+    | joinStep hs1 =>
+      simp only [storeFreeExpr, Bool.and_eq_true] at he
+      rcases storeFree_step_shift hΦ he.2 hs1 with ⟨he2', rfl, hs1'⟩
+      exact ⟨by simp [storeFreeExpr, he.1, he2'], rfl, fun σ => .joinStep (hs1' σ)⟩
+    | joinVal hv =>
+      simp only [storeFreeExpr, Bool.and_eq_true] at he
+      exact ⟨he.2, rfl, fun σ => .joinVal hv⟩
+    | joinTrap => exact ⟨rfl, rfl, fun σ => .joinTrap⟩
+    | joinJumpHitNonRec hvals hlen =>
+      simp only [storeFreeExpr, Bool.and_eq_true] at he
+      exact ⟨storeFreeExpr_substMany (fun p hp => storeFreeExpr_all_mem he.2 p.2 (List.of_mem_zip hp).2) he.1,
+        rfl, fun σ => .joinJumpHitNonRec hvals hlen⟩
+    | joinJumpHitRec hvals hlen =>
+      simp only [storeFreeExpr, Bool.and_eq_true] at he
+      exact ⟨by simp [storeFreeExpr, he.1,
+        storeFreeExpr_substMany (fun p hp => storeFreeExpr_all_mem he.2 p.2 (List.of_mem_zip hp).2) he.1],
+        rfl, fun σ => .joinJumpHitRec hvals hlen⟩
+    | joinJumpMiss hne hvals =>
+      simp only [storeFreeExpr, Bool.and_eq_true] at he
+      exact ⟨he.2, rfl, fun σ => .joinJumpMiss hne hvals⟩
     | matchScrut hs1 =>
       simp only [storeFreeExpr, Bool.and_eq_true] at he
       rcases storeFree_step_shift hΦ he.1 hs1 with ⟨hs', rfl, hs1'⟩
@@ -2179,6 +2213,11 @@ inductive ExprLocRel (rm : List (Loc × Loc)) : Expr → Expr → Prop where
       ExprLocRel rm (.if_ c1 t1 e1) (.if_ c2 t2 e2)
   | while_ {c1 c2 b1 b2 : Expr} :
       ExprLocRel rm c1 c2 → ExprLocRel rm b1 b2 → ExprLocRel rm (.while_ c1 b1) (.while_ c2 b2)
+  | join (isRec : Bool) (lbl : Ident) (ps : List Ident) {j1 j2 e1 e2 : Expr} :
+      ExprLocRel rm j1 j2 → ExprLocRel rm e1 e2 →
+      ExprLocRel rm (.join isRec lbl ps j1 e1) (.join isRec lbl ps j2 e2)
+  | jump (lbl : Ident) {as1 as2 : List Expr} :
+      ExprLocRelList rm as1 as2 → ExprLocRel rm (.jump lbl as1) (.jump lbl as2)
   | match_ {s1 s2 : Expr} {arms1 arms2 : List (Pat × Expr)} :
       ExprLocRel rm s1 s2 → ExprLocRelArms rm arms1 arms2 →
       ExprLocRel rm (.match_ s1 arms1) (.match_ s2 arms2)
@@ -2225,6 +2264,8 @@ theorem exprLocRel_mono {rm1 rm2 : List (Loc × Loc)} (hsub : ∀ p ∈ rm1, p �
   | _, _, .let_ x ha hb => .let_ x (exprLocRel_mono hsub ha) (exprLocRel_mono hsub hb)
   | _, _, .if_ hc ht he => .if_ (exprLocRel_mono hsub hc) (exprLocRel_mono hsub ht) (exprLocRel_mono hsub he)
   | _, _, .while_ hc hb => .while_ (exprLocRel_mono hsub hc) (exprLocRel_mono hsub hb)
+  | _, _, .join isRec lbl ps hj he => .join isRec lbl ps (exprLocRel_mono hsub hj) (exprLocRel_mono hsub he)
+  | _, _, .jump lbl ha => .jump lbl (exprLocRelList_mono hsub ha)
   | _, _, .match_ hs ha => .match_ (exprLocRel_mono hsub hs) (exprLocRelArms_mono hsub ha)
   | _, _, .makeData adt tag h => .makeData adt tag (exprLocRelList_mono hsub h)
   | _, _, .getTag h => .getTag (exprLocRel_mono hsub h)
@@ -2265,6 +2306,8 @@ theorem exprLocRel_swap {rm : List (Loc × Loc)} :
   | _, _, .let_ x ha hb => .let_ x (exprLocRel_swap ha) (exprLocRel_swap hb)
   | _, _, .if_ hc ht he => .if_ (exprLocRel_swap hc) (exprLocRel_swap ht) (exprLocRel_swap he)
   | _, _, .while_ hc hb => .while_ (exprLocRel_swap hc) (exprLocRel_swap hb)
+  | _, _, .join isRec lbl ps hj he => .join isRec lbl ps (exprLocRel_swap hj) (exprLocRel_swap he)
+  | _, _, .jump lbl ha => .jump lbl (exprLocRelList_swap ha)
   | _, _, .match_ hs ha => .match_ (exprLocRel_swap hs) (exprLocRelArms_swap ha)
   | _, _, .makeData adt tag h => .makeData adt tag (exprLocRelList_swap h)
   | _, _, .getTag h => .getTag (exprLocRel_swap h)
@@ -2326,6 +2369,12 @@ theorem exprLocRel_self_of_locs {rm : List (Loc × Loc)} :
     exact .while_
       (exprLocRel_self_of_locs c (fun l h => hl l (List.mem_append.mpr (Or.inl h))))
       (exprLocRel_self_of_locs b (fun l h => hl l (List.mem_append.mpr (Or.inr h))))
+  | .join isRec lbl ps j e, hl => by
+    simp only [exprLocs] at hl
+    exact .join isRec lbl ps
+      (exprLocRel_self_of_locs j (fun l h => hl l (List.mem_append.mpr (Or.inl h))))
+      (exprLocRel_self_of_locs e (fun l h => hl l (List.mem_append.mpr (Or.inr h))))
+  | .jump lbl args, hl => .jump lbl (exprLocRelList_self_of_locs args hl)
   | .match_ s arms, hl => by
     simp only [exprLocs] at hl
     exact .match_
@@ -2382,7 +2431,7 @@ theorem exprLocRel_isValue_iff {rm : List (Loc × Loc)} :
     · intro hv; cases hv with | makeData _ _ hvs => exact .makeData adt tag (exprLocRelList_isValue_mpr h hvs)
   | _, _, .trap _ | _, _, .block _ | _, _, .apply _ _ | _, _, .applyDir _ _
   | _, _, .bin _ _ _ | _, _, .un _ _ | _, _, .let_ _ _ _ | _, _, .if_ _ _ _
-  | _, _, .while_ _ _ | _, _, .match_ _ _ | _, _, .getTag _
+  | _, _, .while_ _ _ | _, _, .join _ _ _ _ _ | _, _, .jump _ _ | _, _, .match_ _ _ | _, _, .getTag _
   | _, _, .cellNew _ | _, _, .cellGet _ | _, _, .cellSet _ _
   | _, _, .spawn _ | _, _, .await _ | _, _, .concPrim _ _ =>
     by constructor <;> (intro h; cases h)
@@ -2434,6 +2483,12 @@ theorem exprLocRel_subst {rm : List (Loc × Loc)} (x : Ident) {v1 v2 : Expr}
     · exact .let_ y (exprLocRel_subst x hv ha) (exprLocRel_subst x hv hb)
   | _, _, .if_ hc ht he => .if_ (exprLocRel_subst x hv hc) (exprLocRel_subst x hv ht) (exprLocRel_subst x hv he)
   | _, _, .while_ hc hb => .while_ (exprLocRel_subst x hv hc) (exprLocRel_subst x hv hb)
+  | _, _, .join isRec lbl ps hj he => by
+    simp only [subst]
+    split
+    · exact .join isRec lbl ps hj (exprLocRel_subst x hv he)
+    · exact .join isRec lbl ps (exprLocRel_subst x hv hj) (exprLocRel_subst x hv he)
+  | _, _, .jump lbl ha => .jump lbl (exprLocRelList_subst x hv ha)
   | _, _, .match_ hs ha => .match_ (exprLocRel_subst x hv hs) (exprLocRelArms_subst x hv ha)
   | _, _, .makeData adt tag h => .makeData adt tag (exprLocRelList_subst x hv h)
   | _, _, .getTag h => .getTag (exprLocRel_subst x hv h)
@@ -2540,6 +2595,16 @@ theorem exprLocRel_firstTrap {rm : List (Loc × Loc)} :
     cases htr with
     | head _ _ => cases ha; exact .head _ _
     | tail hv htr' => exact .tail ((exprLocRel_isValue_iff ha).mp hv) (exprLocRel_firstTrap hr htr')
+
+theorem exprLocRel_zipIdents {rm : List (Loc × Loc)} (ps : List Ident)
+    {as1 as2 : List Expr} (ha : ExprLocRelList rm as1 as2) :
+    EnvLocRel rm (ps.zip as1) (ps.zip as2) := by
+  induction ps generalizing as1 as2 with
+  | nil => cases ha <;> exact .nil
+  | cons p pr ih =>
+    cases ha with
+    | nil => exact .nil
+    | cons ha1 har => exact .cons ha1 (ih har)
 
 theorem exprLocRel_zipParams {rm : List (Loc × Loc)} (ps : List (Ident × Ty))
     {as1 as2 : List Expr} (ha : ExprLocRelList rm as1 as2) :
@@ -2745,6 +2810,41 @@ theorem step_locRel_forward {Δ : AdtEnv} {Φ : FunEnv} (hΦ : StoreFreeFunEnv �
       cases her with | while_ hc hb =>
         exact ⟨rm, σ2, _, fun _ h => h, hsr,
           .if_ hc (.block (.cons hb (.cons (.while_ hc hb) .nil))) (.lit .unit), .whileUnfold⟩
+    | jumpArgs hsl =>
+      cases her with | jump _ ha =>
+        rcases stepList_locRel_forward hΦ hsr ha hsl with ⟨rm', σ2', as2', hsub, hsr', ha', hsl2⟩
+        exact ⟨rm', σ2', .jump _ as2', hsub, hsr', .jump _ ha', .jumpArgs hsl2⟩
+    | jumpTrap htr =>
+      cases her with | jump _ ha =>
+        exact ⟨rm, σ2, .trap _, fun _ h => h, hsr, .trap _, .jumpTrap (exprLocRel_firstTrap ha htr)⟩
+    | joinStep hs1 =>
+      cases her with | join _ _ _ hj he =>
+        rcases step_locRel_forward hΦ hsr he hs1 with ⟨rm', σ2', e2', hsub, hsr', he', hs2⟩
+        exact ⟨rm', σ2', .join _ _ _ _ e2', hsub, hsr',
+          .join _ _ _ (exprLocRel_mono hsub hj) he', .joinStep hs2⟩
+    | joinVal hv =>
+      cases her with | join _ _ _ _ he =>
+        exact ⟨rm, σ2, _, fun _ h => h, hsr, he, .joinVal ((exprLocRel_isValue_iff he).mp hv)⟩
+    | joinTrap =>
+      cases her with | join _ _ _ _ he =>
+        cases he; exact ⟨rm, σ2, .trap _, fun _ h => h, hsr, .trap _, .joinTrap⟩
+    | joinJumpHitNonRec hvals hlen =>
+      cases her with | join _ _ _ hj he =>
+        cases he with | jump _ ha =>
+          exact ⟨rm, σ2, _, fun _ h => h, hsr,
+            exprLocRel_substMany (exprLocRel_zipIdents _ ha) hj,
+            .joinJumpHitNonRec (exprLocRelList_isValue_mp ha hvals) (by rw [← exprLocRelList_len ha, hlen])⟩
+    | joinJumpHitRec hvals hlen =>
+      cases her with | join _ _ _ hj he =>
+        cases he with | jump _ ha =>
+          exact ⟨rm, σ2, _, fun _ h => h, hsr,
+            .join true _ _ hj (exprLocRel_substMany (exprLocRel_zipIdents _ ha) hj),
+            .joinJumpHitRec (exprLocRelList_isValue_mp ha hvals) (by rw [← exprLocRelList_len ha, hlen])⟩
+    | joinJumpMiss hne hvals =>
+      cases her with | join _ _ _ _ he =>
+        cases he with | jump _ ha =>
+          exact ⟨rm, σ2, .jump _ _, fun _ h => h, hsr, .jump _ ha,
+            .joinJumpMiss hne (exprLocRelList_isValue_mp ha hvals)⟩
     | matchScrut hs1 =>
       cases her with | match_ hs ha =>
         rcases step_locRel_forward hΦ hsr hs hs1 with ⟨rm', σ2', s2', hsub, hsr', hs', hs2⟩

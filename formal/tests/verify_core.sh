@@ -2369,4 +2369,116 @@ grep -q 'invalid cstruct flag' "$TMP_DIR/opt_nullable_bad3.log"
 echo "PASS [opt_nullable_boxed_lean]: Lean sidra-check verified nullable boxed List_String, Tree, Wide42 (bit 0+41), Wide65 (bit 0+63+64), and rejected all 6 forged masks (incl. cstruct bypass & dropped wide bits)"
 (cd formal && lake env lean tests/freestanding_layout.lean)
 echo "PASS [freestanding_layout_lean]: Lean 4 verified UInt16/CArray/struct 1 GiB bounds, non-regular ADT termination, vmAlignReleaseRange 64-bit soundness, and uBudgetMulPct 2^128 exactness"
+
+# First-class Join Points (join / joinrec / jump): positive type+escape+eval & fail-closed negative tests
+cat > "$TMP_DIR/jp_positive.sdrcore" << 'EOF'
+(program
+  (adts)
+  (funs
+    (fun "jp_basic" () int
+      (join "$done" ("x") (bin add (var "x") (lit-int 2))
+        (if (lit-bool true) (jump "$done" (lit-int 40)) (lit-int 0))))
+    (fun "jp_fallthrough" () int
+      (join "$unused" () (lit-int 99) (lit-int 7)))
+    (fun "jp_loop_sum" () int
+      (joinrec "$loop" ("i" "acc")
+        (if (bin gtInt (var "i") (lit-int 10))
+          (var "acc")
+          (jump "$loop" (bin add (var "i") (lit-int 1)) (bin add (var "acc") (var "i"))))
+        (jump "$loop" (lit-int 1) (lit-int 0))))
+    (fun "jp_nested_break" () int
+      (join "$brk" ("res") (var "res")
+        (joinrec "$loop" ("i" "acc")
+          (if (bin eqInt (var "i") (lit-int 6))
+            (jump "$brk" (var "acc"))
+            (jump "$loop" (bin add (var "i") (lit-int 1)) (bin add (var "acc") (var "i"))))
+          (jump "$loop" (lit-int 1) (lit-int 0)))))
+    (fun "jp_stack_cell" () int
+      (let "c" (cell-new (lit-int 0))
+        (block
+          (joinrec "$step" ("k")
+            (if (bin eqInt (var "k") (lit-int 0))
+              (lit-unit)
+              (block
+                (cell-set (var "c") (bin add (cell-get (var "c")) (lit-int 2)))
+                (jump "$step" (bin sub (var "k") (lit-int 1)))))
+            (jump "$step" (lit-int 5)))
+          (cell-get (var "c")))))
+    (fun "main" () void (lit-unit))
+  )
+  (stack-allocs
+    (fn-stack "jp_stack_cell" "c")
+  )
+  (gc-masks)
+)
+EOF
+"$CHECKER_BIN" "$TMP_DIR/jp_positive.sdrcore"
+[ "$("$CHECKER_BIN" --eval jp_basic "$TMP_DIR/jp_positive.sdrcore")" = "42" ] || { echo "FAIL [jp_basic_eval]" >&2; exit 1; }
+[ "$("$CHECKER_BIN" --eval jp_fallthrough "$TMP_DIR/jp_positive.sdrcore")" = "7" ] || { echo "FAIL [jp_fallthrough_eval]" >&2; exit 1; }
+[ "$("$CHECKER_BIN" --eval jp_loop_sum "$TMP_DIR/jp_positive.sdrcore")" = "55" ] || { echo "FAIL [jp_loop_sum_eval]" >&2; exit 1; }
+[ "$("$CHECKER_BIN" --eval jp_nested_break "$TMP_DIR/jp_positive.sdrcore")" = "15" ] || { echo "FAIL [jp_nested_break_eval]" >&2; exit 1; }
+[ "$("$CHECKER_BIN" --eval jp_stack_cell "$TMP_DIR/jp_positive.sdrcore")" = "10" ] || { echo "FAIL [jp_stack_cell_eval]" >&2; exit 1; }
+
+# Negative 1: non-tail jump inside binary operator
+cat > "$TMP_DIR/jp_neg_nontail_bin.sdrcore" << 'EOF'
+(program (adts) (funs
+  (fun "main" () int (join "$j" ("x") (var "x") (bin add (jump "$j" (lit-int 1)) (lit-int 2))))
+) (stack-allocs) (gc-masks))
+EOF
+# Negative 2: non-tail jump in let RHS
+cat > "$TMP_DIR/jp_neg_nontail_let.sdrcore" << 'EOF'
+(program (adts) (funs
+  (fun "main" () int (join "$j" ("x") (var "x") (let "y" (jump "$j" (lit-int 1)) (var "y"))))
+) (stack-allocs) (gc-masks))
+EOF
+# Negative 3: non-recursive join jumping to itself
+cat > "$TMP_DIR/jp_neg_nonrec_self.sdrcore" << 'EOF'
+(program (adts) (funs
+  (fun "main" () int (join "$j" ("x") (jump "$j" (var "x")) (jump "$j" (lit-int 1))))
+) (stack-allocs) (gc-masks))
+EOF
+# Negative 4: out-of-scope jump label
+cat > "$TMP_DIR/jp_neg_out_of_scope.sdrcore" << 'EOF'
+(program (adts) (funs
+  (fun "main" () int (jump "$missing" (lit-int 1)))
+) (stack-allocs) (gc-masks))
+EOF
+# Negative 5: jump inside closure capturing enclosing join label
+cat > "$TMP_DIR/jp_neg_lam_capture.sdrcore" << 'EOF'
+(program (adts) (funs
+  (fun "main" () int
+    (join "$j" ("x") (var "x")
+      (let "f" (lam local () int (jump "$j" (lit-int 1)))
+        (apply (var "f")))))
+) (stack-allocs) (gc-masks))
+EOF
+# Negative 6: jump arity mismatch
+cat > "$TMP_DIR/jp_neg_arity.sdrcore" << 'EOF'
+(program (adts) (funs
+  (fun "main" () int (join "$j" ("x" "y") (bin add (var "x") (var "y")) (jump "$j" (lit-int 1))))
+) (stack-allocs) (gc-masks))
+EOF
+# Negative 7: jump argument type mismatch
+cat > "$TMP_DIR/jp_neg_arg_type.sdrcore" << 'EOF'
+(program (adts) (funs
+  (fun "main" () int
+    (join "$j" ("x") (bin add (var "x") (lit-int 1))
+      (if (lit-bool true) (jump "$j" (lit-int 1)) (jump "$j" (lit-bool false)))))
+) (stack-allocs) (gc-masks))
+EOF
+# Negative 8: escaping stack-allocated cell passed across jump and returned from join
+cat > "$TMP_DIR/jp_neg_escape_stack.sdrcore" << 'EOF'
+(program (adts) (funs
+  (fun "main" () (cell int)
+    (let "c" (cell-new (lit-int 0))
+      (join "$j" ("p") (var "p") (jump "$j" (var "c")))))
+) (stack-allocs (fn-stack "main" "c")) (gc-masks))
+EOF
+for neg in nontail_bin nontail_let nonrec_self out_of_scope lam_capture arity arg_type escape_stack; do
+    if "$CHECKER_BIN" "$TMP_DIR/jp_neg_${neg}.sdrcore" > "$TMP_DIR/jp_neg_${neg}.log" 2>&1; then
+        echo "FAIL [jp_neg_${neg}]: Lean sidra-check accepted invalid join-point IR" >&2
+        exit 1
+    fi
+done
+echo "PASS [join_points_lean]: Lean sidra-check verified join/joinrec/jump (basic, fallthrough, loop sum, nested break forwarding, stack-promoted cell + --eval) and rejected all 8 invalid join-point programs"
 echo "PASS [vcg_live_cross_verification]: sidra verify --dump-core <-> Lean sidra-check --verify-vcg cross-checked (positive + fail-closed + violated ensures/divZero/entryInv + T1 local cell + T2 Int64 shift/casts + T3 mutual-rec decreases + Z6b shadowed assume + in-place compiler kernels + mixed verified def)"

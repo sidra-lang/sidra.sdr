@@ -257,12 +257,12 @@ theorem tyListSub_length : {ts1 ts2 : List Ty} → TyListSub ts1 ts2 → ts1.len
   | _, _, .nil => rfl
   | _, _, .cons _ hs => by simp [tyListSub_length hs]
 
-/- Admissibility of subsumption for syntax-directed `HasType`. -/
+/- Admissibility of subsumption for syntax-directed `HasTypeJ`. -/
 mutual
-theorem typing_sub {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} {Γ : Ctx}
+theorem typing_sub {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} {J : JoinCtx} {Γ : Ctx}
     {e : Expr} {τ1 τ2 : Ty}
-    (hsub : TySub τ1 τ2) (ht : HasType Δ Φ Ψ Θ Γ e τ1) :
-    HasType Δ Φ Ψ Θ Γ e τ2 := by
+    (hsub : TySub τ1 τ2) (ht : HasTypeJ Δ Φ Ψ Θ J Γ e τ1) :
+    HasTypeJ Δ Φ Ψ Θ J Γ e τ2 := by
   cases ht with
   | lit hl =>
     cases hl <;> cases hsub <;> exact .lit (by constructor)
@@ -307,6 +307,10 @@ theorem typing_sub {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} {Γ 
   | while_ hc hb =>
     cases hsub
     exact .while_ hc hb
+  | join hlen hjs hentry =>
+    exact .join hlen (typing_sub hsub hjs) (typing_sub hsub hentry)
+  | jump _ hlbl hargs =>
+    exact .jump τ2 hlbl hargs
   | match_ hs harms =>
     exact .match_ hs (typingArms_sub hsub harms)
   | makeData hlv hts =>
@@ -345,10 +349,10 @@ theorem typingList_sub {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} 
       exact .cons (typing_sub hs1 h1) (typingList_sub hsrest hrest)
 termination_by sizeOf es
 
-theorem typingArms_sub {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} {Γ : Ctx}
+theorem typingArms_sub {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} {J : JoinCtx} {Γ : Ctx}
     {τs τr1 τr2 : Ty} {arms : List (Pat × Expr)}
-    (hsub : TySub τr1 τr2) (harms : ArmsHaveType Δ Φ Ψ Θ Γ τs arms τr1) :
-    ArmsHaveType Δ Φ Ψ Θ Γ τs arms τr2 := by
+    (hsub : TySub τr1 τr2) (harms : ArmsHaveTypeJ Δ Φ Ψ Θ J Γ τs arms τr1) :
+    ArmsHaveTypeJ Δ Φ Ψ Θ J Γ τs arms τr2 := by
   cases harms with
   | nil => exact .nil
   | cons hp hb hrest =>
@@ -478,8 +482,8 @@ end
 /- Any expression well-typed under an empty store typing (`Ψ = []`) contains
    zero literal `Cell` locations. -/
 mutual
-theorem exprLocs_empty_of_empty_store {Δ : AdtEnv} {Φ : FunEnv} {Θ : TaskTy} {Γ : Ctx}
-    {e : Expr} {τ : Ty} (h : HasType Δ Φ [] Θ Γ e τ) : exprLocs e = [] := by
+theorem exprLocs_empty_of_empty_store {Δ : AdtEnv} {Φ : FunEnv} {Θ : TaskTy} {J : JoinCtx} {Γ : Ctx}
+    {e : Expr} {τ : Ty} (h : HasTypeJ Δ Φ [] Θ J Γ e τ) : exprLocs e = [] := by
   cases h with
   | lit _ => rfl
   | var _ _ => rfl
@@ -512,6 +516,10 @@ theorem exprLocs_empty_of_empty_store {Δ : AdtEnv} {Φ : FunEnv} {Θ : TaskTy} 
       exprLocs_empty_of_empty_store h1, exprLocs_empty_of_empty_store h2]
   | while_ hc hb =>
     simp [exprLocs, exprLocs_empty_of_empty_store hc, exprLocs_empty_of_empty_store hb]
+  | join _ hjs hentry =>
+    simp [exprLocs, exprLocs_empty_of_empty_store hjs, exprLocs_empty_of_empty_store hentry]
+  | jump _ _ hargs =>
+    simp only [exprLocs]; exact exprLocsList_empty_of_empty_store hargs
   | match_ hs harms =>
     simp [exprLocs, exprLocs_empty_of_empty_store hs, exprLocsArms_empty_of_empty_store harms]
   | makeData _ hts =>
@@ -541,9 +549,9 @@ theorem exprLocsList_empty_of_empty_store {Δ : AdtEnv} {Φ : FunEnv} {Θ : Task
     simp [exprLocsList, exprLocs_empty_of_empty_store h1, exprLocsList_empty_of_empty_store hrest]
 termination_by sizeOf es
 
-theorem exprLocsArms_empty_of_empty_store {Δ : AdtEnv} {Φ : FunEnv} {Θ : TaskTy} {Γ : Ctx}
+theorem exprLocsArms_empty_of_empty_store {Δ : AdtEnv} {Φ : FunEnv} {Θ : TaskTy} {J : JoinCtx} {Γ : Ctx}
     {τs τr : Ty} {arms : List (Pat × Expr)}
-    (h : ArmsHaveType Δ Φ [] Θ Γ τs arms τr) : exprLocsArms arms = [] := by
+    (h : ArmsHaveTypeJ Δ Φ [] Θ J Γ τs arms τr) : exprLocsArms arms = [] := by
   cases h with
   | nil => rfl
   | cons _ hb hrest =>
@@ -593,6 +601,8 @@ theorem exprLocs_empty_of_isValue_isSend {Δ : AdtEnv} {Φ : FunEnv} {Ψ : Store
   | let_ _ _ => cases hv
   | if_ _ _ _ => cases hv
   | while_ _ _ => cases hv
+  | join _ _ _ => cases hv
+  | jump _ _ _ => cases hv
   | match_ _ _ => cases hv
   | getTag _ => cases hv
   | cellNew _ => cases hv
@@ -646,8 +656,8 @@ private theorem lookup_extendMany_or {Γ : Ctx} {bs : List (Ident × Ty)} {z : I
         · exact Or.inr hg
 
 mutual
-theorem freeVars_typed {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} {Γ : Ctx}
-    {e : Expr} {τ : Ty} (ht : HasType Δ Φ Ψ Θ Γ e τ) :
+theorem freeVars_typed {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} {J : JoinCtx} {Γ : Ctx}
+    {e : Expr} {τ : Ty} (ht : HasTypeJ Δ Φ Ψ Θ J Γ e τ) :
     ∀ z ∈ freeVars e, ∃ τz, Γ z = some τz := by
   cases ht with
   | lit _ => intro _ h; cases h
@@ -664,7 +674,7 @@ theorem freeVars_typed {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} 
     intro z hz
     simp only [freeVars, freeVarsList, List.append_nil] at hz
     exact freeVars_typed he z hz
-  | @blockCons _ e1 e2 es _ _ h1 h2 =>
+  | @blockCons _ _ e1 e2 es _ _ h1 h2 =>
     intro z hz
     simp only [freeVars, freeVarsList, List.mem_append] at hz
     rcases hz with hz1 | hz2
@@ -672,7 +682,7 @@ theorem freeVars_typed {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} 
     · have hz2' : z ∈ freeVars (.block (e2 :: es)) := by
         simp [freeVars, freeVarsList, hz2]
       exact freeVars_typed h2 z hz2'
-  | @lam _ _ _ ps _ _ _ body _ _ _ hbody _ =>
+  | @lam _ _ _ _ ps _ _ _ body _ _ _ hbody _ =>
     intro z hz
     simp only [freeVars, List.mem_filter] at hz
     rcases freeVars_typed hbody z hz.1 with ⟨τz, hlookup⟩
@@ -697,7 +707,7 @@ theorem freeVars_typed {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} 
     · exact freeVars_typed h1 z hz1
     · exact freeVars_typed h2 z hz2
   | un _ h1 => simp only [freeVars]; exact freeVars_typed h1
-  | @let_ _ y e1 e2 _ _ h1 h2 =>
+  | @let_ _ _ y e1 e2 _ _ h1 h2 =>
     intro z hz
     simp only [freeVars, List.mem_append, List.mem_filter] at hz
     rcases hz with hz1 | ⟨hz2, hne⟩
@@ -724,6 +734,21 @@ theorem freeVars_typed {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} 
     rcases hz with hzc | hzb
     · exact freeVars_typed hc z hzc
     · exact freeVars_typed hb z hzb
+  | @join _ _ _ _ ps paramTys _ _ _ hlen hjs hentry =>
+    intro z hz
+    simp only [freeVars, List.mem_append, List.mem_filter, Bool.not_eq_true',
+      List.contains_eq_mem, decide_eq_false_iff_not] at hz
+    rcases hz with ⟨hzj, hnotp⟩ | hze
+    · rcases freeVars_typed hjs z hzj with ⟨τz, hlookup⟩
+      rcases lookup_extendMany_or hlookup with hmem | hg
+      · exfalso
+        have hfst : (ps.zip paramTys).map Prod.fst = ps := by
+          rw [List.map_fst_zip (Nat.le_of_eq hlen)]
+        rw [hfst] at hmem
+        exact hnotp hmem
+      · exact ⟨τz, hg⟩
+    · exact freeVars_typed hentry z hze
+  | jump _ _ hargs => simp only [freeVars]; exact freeVarsList_typed hargs
   | match_ hs harms =>
     intro z hz
     simp only [freeVars, List.mem_append] at hz
@@ -759,12 +784,12 @@ theorem freeVarsList_typed {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : Task
     · exact freeVarsList_typed hrest z hzr
 termination_by sizeOf es
 
-theorem freeVarsArms_typed {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} {Γ : Ctx}
-    {τs τr : Ty} {arms : List (Pat × Expr)} (harms : ArmsHaveType Δ Φ Ψ Θ Γ τs arms τr) :
+theorem freeVarsArms_typed {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} {J : JoinCtx} {Γ : Ctx}
+    {τs τr : Ty} {arms : List (Pat × Expr)} (harms : ArmsHaveTypeJ Δ Φ Ψ Θ J Γ τs arms τr) :
     ∀ z ∈ freeVarsArms arms, ∃ τz, Γ z = some τz := by
   cases harms with
   | nil => intro _ h; cases h
-  | @cons _ _ _ p body bs rest hp hbody hrest =>
+  | @cons _ _ _ _ p body bs rest hp hbody hrest =>
     intro z hz
     simp only [freeVarsArms, List.mem_append, List.mem_filter, Bool.not_eq_true',
       List.contains_eq_mem, decide_eq_false_iff_not] at hz
@@ -841,6 +866,20 @@ theorem subst_not_mem_freeVars {x : Ident} {v : Expr} :
   | .while_ c b, hnot => by
     simp only [freeVars, List.mem_append, not_or] at hnot
     simp [subst, subst_not_mem_freeVars c hnot.1, subst_not_mem_freeVars b hnot.2]
+  | .join isRec lbl ps jsBody entryBody, hnot => by
+    simp only [freeVars, List.mem_append, List.mem_filter, Bool.not_eq_true',
+      List.contains_eq_mem, decide_eq_false_iff_not, not_or] at hnot
+    simp only [subst, subst_not_mem_freeVars entryBody hnot.2]
+    by_cases hc : ps.contains x = true
+    · rw [hc]; simp
+    · have hc' : ps.contains x = false := Bool.eq_false_iff.mpr hc
+      rw [hc']
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      have hnotm : x ∉ ps := fun hm => hc (List.contains_iff_mem.mpr hm)
+      have hnotb : x ∉ freeVars jsBody := fun hb => hnot.1 ⟨hb, hnotm⟩
+      rw [subst_not_mem_freeVars jsBody hnotb]
+  | .jump lbl args, hnot => by
+    simp [subst, substList_not_mem_freeVars args hnot]
   | .match_ s arms, hnot => by
     simp only [freeVars, List.mem_append, not_or] at hnot
     simp [subst, subst_not_mem_freeVars s hnot.1, substArms_not_mem_freeVars arms hnot.2]
@@ -964,6 +1003,22 @@ theorem mem_freeVars_subst {x z : Ident} {v : Expr} (hclosed : ∀ w, w ∉ free
     rcases h with hc | hb
     · rcases mem_freeVars_subst hclosed c hc with ⟨hne, hm⟩; exact ⟨hne, Or.inl hm⟩
     · rcases mem_freeVars_subst hclosed b hb with ⟨hne, hm⟩; exact ⟨hne, Or.inr hm⟩
+  | .join isRec lbl ps jsBody entryBody, h => by
+    simp only [subst, freeVars, List.mem_append, List.mem_filter, Bool.not_eq_true',
+      List.contains_eq_mem, decide_eq_false_iff_not] at h ⊢
+    rcases h with ⟨hj, hnotp⟩ | he
+    · by_cases hxm : x ∈ ps
+      · simp only [hxm, decide_true, ↓reduceIte] at hj
+        have hzx : z ≠ x := by
+          intro rfl
+          exact hnotp hxm
+        exact ⟨hzx, Or.inl ⟨hj, hnotp⟩⟩
+      · simp only [hxm, decide_false, Bool.false_eq_true, ↓reduceIte] at hj
+        rcases mem_freeVars_subst hclosed jsBody hj with ⟨hne, hm⟩
+        exact ⟨hne, Or.inl ⟨hm, hnotp⟩⟩
+    · rcases mem_freeVars_subst hclosed entryBody he with ⟨hne, hm⟩
+      exact ⟨hne, Or.inr hm⟩
+  | .jump _ args, h => mem_freeVarsList_subst hclosed args h
   | .match_ s arms, h => by
     simp only [subst, freeVars, List.mem_append] at h ⊢
     rcases h with hs | ha
@@ -1065,6 +1120,14 @@ theorem mem_exprLocs_subst {x : Ident} {v : Expr} {l : Loc} :
     rcases h with hc | hb
     · exact (mem_exprLocs_subst c hc).imp Or.inl id
     · exact (mem_exprLocs_subst b hb).imp Or.inr id
+  | .join _ _ ps jsBody entryBody, h => by
+    simp only [subst, exprLocs, List.mem_append] at h ⊢
+    rcases h with hj | he
+    · split at hj
+      · exact Or.inl (Or.inl hj)
+      · exact (mem_exprLocs_subst jsBody hj).imp Or.inl id
+    · exact (mem_exprLocs_subst entryBody he).imp Or.inr id
+  | .jump _ args, h => mem_exprLocsList_subst args h
   | .match_ s arms, h => by
     simp only [subst, exprLocs, List.mem_append] at h ⊢
     rcases h with hs | ha
@@ -1133,9 +1196,9 @@ private theorem extMany_mono {Γ1 Γ2 : Ctx} (hsub : ∀ x t, Γ1 x = some t →
 
 mutual
 theorem typing_ctx_weaken {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy}
-    {Γ1 Γ2 : Ctx} {e : Expr} {τ : Ty}
+    {J : JoinCtx} {Γ1 Γ2 : Ctx} {e : Expr} {τ : Ty}
     (hsub : ∀ x t, Γ1 x = some t → Γ2 x = some t)
-    (h : HasType Δ Φ Ψ Θ Γ1 e τ) : HasType Δ Φ Ψ Θ Γ2 e τ := by
+    (h : HasTypeJ Δ Φ Ψ Θ J Γ1 e τ) : HasTypeJ Δ Φ Ψ Θ J Γ2 e τ := by
   cases h with
   | lit hl => exact .lit hl
   | var hx hs => exact .var (hsub _ _ hx) hs
@@ -1162,6 +1225,9 @@ theorem typing_ctx_weaken {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskT
   | if_ hc h1 h2 =>
     exact .if_ (typing_ctx_weaken hsub hc) (typing_ctx_weaken hsub h1) (typing_ctx_weaken hsub h2)
   | while_ hc hb => exact .while_ (typing_ctx_weaken hsub hc) (typing_ctx_weaken hsub hb)
+  | join hlen hjs hentry =>
+    exact .join hlen (typing_ctx_weaken (extMany_mono hsub _) hjs) (typing_ctx_weaken hsub hentry)
+  | jump τ hlbl hargs => exact .jump τ hlbl (typingList_ctx_weaken hsub hargs)
   | match_ hs harms => exact .match_ (typing_ctx_weaken hsub hs) (typingArms_ctx_weaken hsub harms)
   | makeData hv hts => exact .makeData hv (typingList_ctx_weaken hsub hts)
   | getTag he => exact .getTag (typing_ctx_weaken hsub he)
@@ -1184,9 +1250,9 @@ theorem typingList_ctx_weaken {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : T
 termination_by sizeOf es
 
 theorem typingArms_ctx_weaken {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy}
-    {Γ1 Γ2 : Ctx} {τs τr : Ty} {arms : List (Pat × Expr)}
+    {J : JoinCtx} {Γ1 Γ2 : Ctx} {τs τr : Ty} {arms : List (Pat × Expr)}
     (hsub : ∀ x t, Γ1 x = some t → Γ2 x = some t)
-    (h : ArmsHaveType Δ Φ Ψ Θ Γ1 τs arms τr) : ArmsHaveType Δ Φ Ψ Θ Γ2 τs arms τr := by
+    (h : ArmsHaveTypeJ Δ Φ Ψ Θ J Γ1 τs arms τr) : ArmsHaveTypeJ Δ Φ Ψ Θ J Γ2 τs arms τr := by
   cases h with
   | nil => exact .nil
   | cons hp hb hrest =>
@@ -1195,15 +1261,94 @@ termination_by sizeOf arms
 end
 
 theorem typing_closed_weaken {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy}
-    {Γ : Ctx} {v : Expr} {τ : Ty}
-    (h : HasType Δ Φ Ψ Θ emptyCtx v τ) : HasType Δ Φ Ψ Θ Γ v τ :=
+    {J : JoinCtx} {Γ : Ctx} {v : Expr} {τ : Ty}
+    (h : HasTypeJ Δ Φ Ψ Θ J emptyCtx v τ) : HasTypeJ Δ Φ Ψ Θ J Γ v τ :=
   typing_ctx_weaken (fun _ _ hx => by simp [emptyCtx] at hx) h
+
+/-- Values never depend on the enclosing join-point context `J`. -/
+theorem typing_value_join_change {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy}
+    {J1 J2 : JoinCtx} {Γ : Ctx} {v : Expr} {τ : Ty}
+    (hv : IsValue v) (h : HasTypeJ Δ Φ Ψ Θ J1 Γ v τ) : HasTypeJ Δ Φ Ψ Θ J2 Γ v τ := by
+  cases hv with
+  | lit _ => cases h with | lit hl => exact .lit hl
+  | loc _ => cases h with | loc hl => exact .loc hl
+  | taskRef _ => cases h with | taskRef htid hsend hs => exact .taskRef htid hsend hs
+  | syncRef _ _ => cases h with | syncRef hsr => exact .syncRef hsr
+  | lam _ _ _ _ => cases h with | lam hm hps hr hbody hsh => exact .lam hm hps hr hbody hsh
+  | tuple _ => cases h with | tuple hts => exact .tuple hts
+  | makeData _ _ _ => cases h with | makeData hlv hts => exact .makeData hlv hts
+
+private theorem extJoin_mono {J1 J2 : JoinCtx} (hsub : ∀ k ts, J1 k = some ts → J2 k = some ts)
+    (lbl : Ident) (paramTys : List Ty) :
+    ∀ k ts, extendJoinCtx J1 lbl paramTys k = some ts → extendJoinCtx J2 lbl paramTys k = some ts := by
+  intro k ts hk
+  simp only [extendJoinCtx] at hk ⊢
+  split at hk <;> simp_all
+
+mutual
+theorem typing_join_weaken {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy}
+    {J1 J2 : JoinCtx} {Γ : Ctx} {e : Expr} {τ : Ty}
+    (hsub : ∀ k ts, J1 k = some ts → J2 k = some ts)
+    (h : HasTypeJ Δ Φ Ψ Θ J1 Γ e τ) : HasTypeJ Δ Φ Ψ Θ J2 Γ e τ := by
+  cases h with
+  | lit hl => exact .lit hl
+  | var hx hs => exact .var hx hs
+  | loc hl => exact .loc hl
+  | taskRef htid hsend hs => exact .taskRef htid hsend hs
+  | syncRef hsr => exact .syncRef hsr
+  | tuple hts => exact .tuple hts
+  | blockEmpty => exact .blockEmpty
+  | blockSingle he => exact .blockSingle (typing_join_weaken hsub he)
+  | blockCons h1 h2 => exact .blockCons h1 (typing_join_weaken hsub h2)
+  | lam hm hps hr hbody hsh => exact .lam hm hps hr hbody hsh
+  | apply hfn hargs hr => exact .apply hfn hargs hr
+  | applyDir hf hargs hr => exact .applyDir hf hargs hr
+  | bin hop h1 h2 => exact .bin hop h1 h2
+  | un hop h1 => exact .un hop h1
+  | let_ h1 h2 => exact .let_ h1 (typing_join_weaken hsub h2)
+  | if_ hc h1 h2 => exact .if_ hc (typing_join_weaken hsub h1) (typing_join_weaken hsub h2)
+  | while_ hc hb => exact .while_ hc hb
+  | @join _ _ isRec lbl ps paramTys jsBody entryBody _ hlen hjs hentry =>
+    cases isRec
+    · simp only [Bool.false_eq_true, ↓reduceIte] at hjs ⊢
+      exact .join hlen (typing_join_weaken hsub hjs) (typing_join_weaken (extJoin_mono hsub lbl paramTys) hentry)
+    · simp only [↓reduceIte] at hjs ⊢
+      exact .join hlen (typing_join_weaken (extJoin_mono hsub lbl paramTys) hjs)
+        (typing_join_weaken (extJoin_mono hsub lbl paramTys) hentry)
+  | jump τ hlbl hargs => exact .jump τ (hsub _ _ hlbl) hargs
+  | match_ hs harms => exact .match_ hs (typingArms_join_weaken hsub harms)
+  | makeData hv hts => exact .makeData hv hts
+  | getTag he => exact .getTag he
+  | cellNew he => exact .cellNew he
+  | cellGet he hs => exact .cellGet he hs
+  | cellSet h1 h2 => exact .cellSet h1 h2
+  | spawn h1 hsend hs => exact .spawn h1 hsend hs
+  | await h1 hsend hs => exact .await h1 hsend hs
+  | concPrim hop hargs hr => exact .concPrim hop hargs hr
+  | trap t τ => exact .trap t τ
+termination_by sizeOf e
+
+theorem typingArms_join_weaken {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy}
+    {J1 J2 : JoinCtx} {Γ : Ctx} {τs τr : Ty} {arms : List (Pat × Expr)}
+    (hsub : ∀ k ts, J1 k = some ts → J2 k = some ts)
+    (h : ArmsHaveTypeJ Δ Φ Ψ Θ J1 Γ τs arms τr) : ArmsHaveTypeJ Δ Φ Ψ Θ J2 Γ τs arms τr := by
+  cases h with
+  | nil => exact .nil
+  | cons hp hb hrest =>
+    exact .cons hp (typing_join_weaken hsub hb) (typingArms_join_weaken hsub hrest)
+termination_by sizeOf arms
+end
+
+theorem typing_emptyJoin_weaken {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy}
+    {J : JoinCtx} {Γ : Ctx} {e : Expr} {τ : Ty}
+    (h : HasType Δ Φ Ψ Θ Γ e τ) : HasTypeJ Δ Φ Ψ Θ J Γ e τ :=
+  typing_join_weaken (fun _ _ hk => by simp [emptyJoinCtx] at hk) h
 
 mutual
 theorem typing_env_weaken {Δ : AdtEnv} {Φ : FunEnv} {Ψ Ψ' : StoreTy} {Θ Θ' : TaskTy}
-    {Γ : Ctx} {e : Expr} {τ : Ty}
+    {J : JoinCtx} {Γ : Ctx} {e : Expr} {τ : Ty}
     (hs : StoreExtends Ψ Ψ') (htk : TaskExtends Θ Θ')
-    (h : HasType Δ Φ Ψ Θ Γ e τ) : HasType Δ Φ Ψ' Θ' Γ e τ := by
+    (h : HasTypeJ Δ Φ Ψ Θ J Γ e τ) : HasTypeJ Δ Φ Ψ' Θ' J Γ e τ := by
   cases h with
   | lit hl => exact .lit hl
   | var hx hsub => exact .var hx hsub
@@ -1229,6 +1374,9 @@ theorem typing_env_weaken {Δ : AdtEnv} {Φ : FunEnv} {Ψ Ψ' : StoreTy} {Θ Θ'
   | if_ hc h1 h2 =>
     exact .if_ (typing_env_weaken hs htk hc) (typing_env_weaken hs htk h1) (typing_env_weaken hs htk h2)
   | while_ hc hb => exact .while_ (typing_env_weaken hs htk hc) (typing_env_weaken hs htk hb)
+  | join hlen hjs hentry =>
+    exact .join hlen (typing_env_weaken hs htk hjs) (typing_env_weaken hs htk hentry)
+  | jump τ hlbl hargs => exact .jump τ hlbl (typingList_env_weaken hs htk hargs)
   | match_ hscr harms => exact .match_ (typing_env_weaken hs htk hscr) (typingArms_env_weaken hs htk harms)
   | makeData hv hts => exact .makeData hv (typingList_env_weaken hs htk hts)
   | getTag he => exact .getTag (typing_env_weaken hs htk he)
@@ -1251,9 +1399,9 @@ theorem typingList_env_weaken {Δ : AdtEnv} {Φ : FunEnv} {Ψ Ψ' : StoreTy} {Θ
 termination_by sizeOf es
 
 theorem typingArms_env_weaken {Δ : AdtEnv} {Φ : FunEnv} {Ψ Ψ' : StoreTy} {Θ Θ' : TaskTy}
-    {Γ : Ctx} {τs τr : Ty} {arms : List (Pat × Expr)}
+    {J : JoinCtx} {Γ : Ctx} {τs τr : Ty} {arms : List (Pat × Expr)}
     (hs : StoreExtends Ψ Ψ') (htk : TaskExtends Θ Θ')
-    (h : ArmsHaveType Δ Φ Ψ Θ Γ τs arms τr) : ArmsHaveType Δ Φ Ψ' Θ' Γ τs arms τr := by
+    (h : ArmsHaveTypeJ Δ Φ Ψ Θ J Γ τs arms τr) : ArmsHaveTypeJ Δ Φ Ψ' Θ' J Γ τs arms τr := by
   cases h with
   | nil => exact .nil
   | cons hp hb hrest =>
@@ -1264,21 +1412,21 @@ end
 /-! ## Substitution & Pattern-Matching Typing Lemmas -/
 
 mutual
-theorem subst_typing {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} {Γ : Ctx}
+theorem subst_typing {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} {J : JoinCtx} {Γ : Ctx}
     {x : Ident} {v e : Expr} {τx τ : Ty}
-    (he : HasType Δ Φ Ψ Θ (extendCtx Γ x τx) e τ)
+    (he : HasTypeJ Δ Φ Ψ Θ J (extendCtx Γ x τx) e τ)
     (hvVal : IsValue v)
     (hv : HasType Δ Φ Ψ Θ emptyCtx v τx) :
-    HasType Δ Φ Ψ Θ Γ (subst x v e) τ := by
+    HasTypeJ Δ Φ Ψ Θ J Γ (subst x v e) τ := by
   cases he with
   | lit hl => exact .lit hl
-  | @var _ y _ _ hy hsub =>
+  | @var _ _ y _ _ hy hsub =>
     simp only [subst, extendCtx] at hy ⊢
     by_cases hyx : (y == x) = true
     · rw [hyx] at hy ⊢
       simp only [↓reduceIte, Option.some.injEq] at hy
       subst hy
-      exact typing_sub hsub (typing_closed_weaken hv)
+      exact typing_sub hsub (typing_value_join_change hvVal (typing_closed_weaken hv))
     · have hyx' : (y == x) = false := Bool.eq_false_iff.mpr hyx
       rw [hyx'] at hy ⊢
       simp only [Bool.false_eq_true, ↓reduceIte] at hy ⊢
@@ -1290,7 +1438,7 @@ theorem subst_typing {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} {�
   | blockEmpty => exact .blockEmpty
   | blockSingle h1 => exact .blockSingle (subst_typing h1 hvVal hv)
   | blockCons h1 h2 => exact .blockCons (subst_typing h1 hvVal hv) (subst_typing h2 hvVal hv)
-  | @lam _ m0 m ps paramTys ret0 ret body hm hps hr hbody hsh =>
+  | @lam _ _ m0 m ps paramTys ret0 ret body hm hps hr hbody hsh =>
     simp only [subst]
     by_cases hany : ps.any (fun p => p.1 == x) = true
     · simp only [hany, ↓reduceIte]
@@ -1350,7 +1498,7 @@ theorem subst_typing {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} {�
     exact .applyDir hf (substList_typing hargs hvVal hv) hr
   | bin hop h1 h2 => exact .bin hop (subst_typing h1 hvVal hv) (subst_typing h2 hvVal hv)
   | un hop h1 => exact .un hop (subst_typing h1 hvVal hv)
-  | @let_ _ y e1 e2 τ1 _ h1 h2 =>
+  | @let_ _ _ y e1 e2 τ1 _ h1 h2 =>
     simp only [subst]
     by_cases hyx : (y == x) = true
     · simp only [hyx, ↓reduceIte]
@@ -1364,6 +1512,23 @@ theorem subst_typing {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} {�
       exact .let_ (subst_typing h1 hvVal hv) (subst_typing h2 hvVal hv)
   | if_ hc h1 h2 => exact .if_ (subst_typing hc hvVal hv) (subst_typing h1 hvVal hv) (subst_typing h2 hvVal hv)
   | while_ hc hb => exact .while_ (subst_typing hc hvVal hv) (subst_typing hb hvVal hv)
+  | @join _ _ isRec lbl ps paramTys jsBody entryBody _ hlen hjs hentry =>
+    simp only [subst]
+    have hfst : (ps.zip paramTys).map Prod.fst = ps := List.map_fst_zip (Nat.le_of_eq hlen)
+    by_cases hcont : ps.contains x = true
+    · simp only [hcont, ↓reduceIte]
+      have hmem : x ∈ (ps.zip paramTys).map Prod.fst := by
+        rw [hfst]; exact List.contains_iff_mem.mp hcont
+      rw [extendMany_shadow Γ x τx (ps.zip paramTys) hmem] at hjs
+      exact .join hlen hjs (subst_typing hentry hvVal hv)
+    · simp only [hcont, Bool.false_eq_true, ↓reduceIte]
+      have hnot : x ∉ (ps.zip paramTys).map Prod.fst := by
+        rw [hfst]
+        intro hm
+        exact hcont (List.contains_iff_mem.mpr hm)
+      rw [extendMany_comm Γ x τx (ps.zip paramTys) hnot] at hjs
+      exact .join hlen (subst_typing hjs hvVal hv) (subst_typing hentry hvVal hv)
+  | jump τ hlbl hargs => exact .jump τ hlbl (substList_typing hargs hvVal hv)
   | match_ hs harms => exact .match_ (subst_typing hs hvVal hv) (substArms_typing harms hvVal hv)
   | makeData hlv hts => exact .makeData hlv (substList_typing hts hvVal hv)
   | getTag h1 => exact .getTag (subst_typing h1 hvVal hv)
@@ -1387,15 +1552,15 @@ theorem substList_typing {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy
   | cons h1 hrest => exact .cons (subst_typing h1 hvVal hv) (substList_typing hrest hvVal hv)
 termination_by sizeOf es
 
-theorem substArms_typing {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} {Γ : Ctx}
+theorem substArms_typing {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} {J : JoinCtx} {Γ : Ctx}
     {x : Ident} {v : Expr} {τx τs τr : Ty} {arms : List (Pat × Expr)}
-    (harms : ArmsHaveType Δ Φ Ψ Θ (extendCtx Γ x τx) τs arms τr)
+    (harms : ArmsHaveTypeJ Δ Φ Ψ Θ J (extendCtx Γ x τx) τs arms τr)
     (hvVal : IsValue v)
     (hv : HasType Δ Φ Ψ Θ emptyCtx v τx) :
-    ArmsHaveType Δ Φ Ψ Θ Γ τs (substArms x v arms) τr := by
+    ArmsHaveTypeJ Δ Φ Ψ Θ J Γ τs (substArms x v arms) τr := by
   cases harms with
   | nil => exact .nil
-  | @cons _ _ _ p body bs rest hp hbody hrest =>
+  | @cons _ _ _ _ p body bs rest hp hbody hrest =>
     simp only [substArms]
     have hbn : bs.map Prod.fst = patBoundNames p := patHasType_boundNames hp
     by_cases hcont : (patBoundNames p).contains x = true
@@ -1433,11 +1598,11 @@ theorem ValuesMatchEnv.append {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : T
   | nil => exact h2
   | cons hv ht _ ih => exact .cons hv ht ih
 
-theorem substMany_typing {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} {Γ : Ctx}
+theorem substMany_typing {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} {J : JoinCtx} {Γ : Ctx}
     {env : List (Ident × Expr)} {bs : List (Ident × Ty)} {e : Expr} {τ : Ty}
     (hm : ValuesMatchEnv Δ Φ Ψ Θ env bs)
-    (he : HasType Δ Φ Ψ Θ (extendMany Γ bs) e τ) :
-    HasType Δ Φ Ψ Θ Γ (substMany env e) τ := by
+    (he : HasTypeJ Δ Φ Ψ Θ J (extendMany Γ bs) e τ) :
+    HasTypeJ Δ Φ Ψ Θ J Γ (substMany env e) τ := by
   induction hm generalizing e with
   | nil => exact he
   | cons hvVal hv _ ih =>
@@ -1462,6 +1627,28 @@ theorem zipParams_match {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy}
         simp only [zipParams, List.map_cons, List.zip_cons_cons]
         exact .cons (hvals _ (List.mem_cons_self ..)) ha
           (ih hrest (fun a ha' => hvals a (List.mem_cons_of_mem _ ha')))
+
+theorem zipIdents_match {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy}
+    {ps : List Ident} {paramTys : List Ty} {args : List Expr}
+    (hlen : ps.length = paramTys.length)
+    (ht : HasTypes Δ Φ Ψ Θ emptyCtx args paramTys)
+    (hvals : ∀ a ∈ args, IsValue a) :
+    ValuesMatchEnv Δ Φ Ψ Θ (ps.zip args) (ps.zip paramTys) := by
+  induction ps generalizing paramTys args with
+  | nil =>
+    cases paramTys with
+    | nil => cases ht; exact .nil
+    | cons _ _ => simp at hlen
+  | cons x rest ih =>
+    cases paramTys with
+    | nil => simp at hlen
+    | cons τ τs =>
+      cases ht with
+      | cons ha hrest =>
+        simp only [List.length_cons, Nat.succ.injEq] at hlen
+        simp only [List.zip_cons_cons]
+        exact .cons (hvals _ (List.mem_cons_self ..)) ha
+          (ih hlen hrest (fun a ha' => hvals a (List.mem_cons_of_mem _ ha')))
 
 theorem hasTypes_length {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} {Γ : Ctx}
     {es : List Expr} {τs : List Ty} (h : HasTypes Δ Φ Ψ Θ Γ es τs) :
@@ -1899,14 +2086,23 @@ theorem binOp_eval_progress {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : Tas
 
 /-! ## Progress Theorem -/
 
+/-- A ready tail jump targeting an in-scope label in `J` with evaluated argument values. -/
+def IsReadyJump (J : JoinCtx) (e : Expr) : Prop :=
+  ∃ lbl vs paramTys,
+    e = .jump lbl vs ∧ J lbl = some paramTys ∧ (∀ v ∈ vs, IsValue v) ∧ vs.length = paramTys.length
+
+private theorem not_isReadyJump_empty {e : Expr} : ¬ IsReadyJump emptyJoinCtx e := by
+  rintro ⟨_, _, _, _, hlbl, _, _⟩
+  simp [emptyJoinCtx] at hlbl
+
 mutual
-theorem progress {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy}
+theorem progressJ {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} {J : JoinCtx}
     {pool : ConcPool} {σ : Store} {e : Expr} {τ : Ty}
     (hΦ : FunEnvTyped Δ Φ)
-    (ht : HasType Δ Φ Ψ Θ emptyCtx e τ)
+    (ht : HasTypeJ Δ Φ Ψ Θ J emptyCtx e τ)
     (hσ : StoreTyped Δ Φ Ψ Θ σ)
     (hpool : PoolTyped Δ Φ Ψ Θ pool) :
-    IsTerminal e ∨ BlockedOnTask pool e ∨ ∃ e' σ' eff, Step Δ Φ pool e σ e' σ' eff := by
+    IsTerminal e ∨ IsReadyJump J e ∨ BlockedOnTask pool e ∨ ∃ e' σ' eff, Step Δ Φ pool e σ e' σ' eff := by
   cases ht with
   | lit _ => exact Or.inl (Or.inl (.lit _))
   | var hx _ => simp [emptyCtx] at hx
@@ -1916,165 +2112,201 @@ theorem progress {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy}
   | tuple hts =>
     rcases progressList hΦ hts hσ hpool with hvals | ⟨t, htrap⟩ | hblk | ⟨es', σ', eff, hstep⟩
     · exact Or.inl (Or.inl (.tuple hvals))
-    · exact Or.inr (Or.inr ⟨.trap t, σ, .none, .tupleTrap htrap⟩)
-    · exact Or.inr (Or.inl (.tuple hblk))
-    · exact Or.inr (Or.inr ⟨.tuple es', σ', eff, .tupleStep hstep⟩)
-  | blockEmpty => exact Or.inr (Or.inr ⟨.lit .unit, σ, .none, .blockEmpty⟩)
-  | blockSingle _ => exact Or.inr (Or.inr ⟨_, σ, .none, .blockSingle⟩)
+    · exact Or.inr (Or.inr (Or.inr ⟨.trap t, σ, .none, .tupleTrap htrap⟩))
+    · exact Or.inr (Or.inr (Or.inl (.tuple hblk)))
+    · exact Or.inr (Or.inr (Or.inr ⟨.tuple es', σ', eff, .tupleStep hstep⟩))
+  | blockEmpty => exact Or.inr (Or.inr (Or.inr ⟨.lit .unit, σ, .none, .blockEmpty⟩))
+  | blockSingle _ => exact Or.inr (Or.inr (Or.inr ⟨_, σ, .none, .blockSingle⟩))
   | blockCons h1 _ =>
-    rcases progress hΦ h1 hσ hpool with (hv1 | ⟨t, rfl⟩) | hblk | ⟨e1', σ', eff, hs1⟩
-    · exact Or.inr (Or.inr ⟨_, σ, .none, .blockConsVal hv1⟩)
-    · exact Or.inr (Or.inr ⟨.trap t, σ, .none, .blockConsTrap⟩)
-    · exact Or.inr (Or.inl (.blockCons hblk))
-    · exact Or.inr (Or.inr ⟨_, σ', eff, .blockConsStep hs1⟩)
+    rcases progressJ hΦ h1 hσ hpool with (hv1 | ⟨t, rfl⟩) | hj | hblk | ⟨e1', σ', eff, hs1⟩
+    · exact Or.inr (Or.inr (Or.inr ⟨_, σ, .none, .blockConsVal hv1⟩))
+    · exact Or.inr (Or.inr (Or.inr ⟨.trap t, σ, .none, .blockConsTrap⟩))
+    · exact False.elim (not_isReadyJump_empty hj)
+    · exact Or.inr (Or.inr (Or.inl (.blockCons hblk)))
+    · exact Or.inr (Or.inr (Or.inr ⟨_, σ', eff, .blockConsStep hs1⟩))
   | lam _ _ _ _ _ => exact Or.inl (Or.inl (.lam _ _ _ _))
   | apply hfn hargs _ =>
-    rcases progress hΦ hfn hσ hpool with (hvfn | ⟨t, rfl⟩) | hblk | ⟨fn', σ', eff, hsfn⟩
+    rcases progressJ hΦ hfn hσ hpool with (hvfn | ⟨t, rfl⟩) | hj | hblk | ⟨fn', σ', eff, hsfn⟩
     · rcases progressList hΦ hargs hσ hpool with hvals | ⟨t, htrap⟩ | hblkArgs | ⟨args', σ', eff, hsargs⟩
       · rcases canonical_fn hfn hvfn with ⟨_, ps, _, _, rfl, _, hpsSub, _⟩
         have hlen1 := hasTypes_length hargs
         have hlen2 := tyListSub_length hpsSub
         rw [hlen2, List.length_map] at hlen1
-        exact Or.inr (Or.inr ⟨_, σ, .none, .applyBeta hvals hlen1⟩)
-      · exact Or.inr (Or.inr ⟨.trap t, σ, .none, .applyArgsTrap hvfn htrap⟩)
-      · exact Or.inr (Or.inl (.applyArgs hvfn hblkArgs))
-      · exact Or.inr (Or.inr ⟨_, σ', eff, .applyArgs hvfn hsargs⟩)
-    · exact Or.inr (Or.inr ⟨.trap t, σ, .none, .applyFnTrap⟩)
-    · exact Or.inr (Or.inl (.applyFn hblk))
-    · exact Or.inr (Or.inr ⟨_, σ', eff, .applyFn hsfn⟩)
+        exact Or.inr (Or.inr (Or.inr ⟨_, σ, .none, .applyBeta hvals hlen1⟩))
+      · exact Or.inr (Or.inr (Or.inr ⟨.trap t, σ, .none, .applyArgsTrap hvfn htrap⟩))
+      · exact Or.inr (Or.inr (Or.inl (.applyArgs hvfn hblkArgs)))
+      · exact Or.inr (Or.inr (Or.inr ⟨_, σ', eff, .applyArgs hvfn hsargs⟩))
+    · exact Or.inr (Or.inr (Or.inr ⟨.trap t, σ, .none, .applyFnTrap⟩))
+    · exact False.elim (not_isReadyJump_empty hj)
+    · exact Or.inr (Or.inr (Or.inl (.applyFn hblk)))
+    · exact Or.inr (Or.inr (Or.inr ⟨_, σ', eff, .applyFn hsfn⟩))
   | applyDir hf hargs _ =>
     rcases progressList hΦ hargs hσ hpool with hvals | ⟨t, htrap⟩ | hblk | ⟨args', σ', eff, hsargs⟩
     · have hlen := hasTypes_length hargs
       rw [List.length_map] at hlen
-      exact Or.inr (Or.inr ⟨_, σ, .none, .applyDirBeta hf hvals hlen⟩)
-    · exact Or.inr (Or.inr ⟨.trap t, σ, .none, .applyDirTrap htrap⟩)
-    · exact Or.inr (Or.inl (.applyDirArgs hblk))
-    · exact Or.inr (Or.inr ⟨_, σ', eff, .applyDirArgs hsargs⟩)
-  | @bin _ op e1 e2 _ _ _ hop h1 h2 =>
-    rcases progress hΦ h1 hσ hpool with (hv1 | ⟨t, rfl⟩) | hblk1 | ⟨e1', σ', eff, hs1⟩
+      exact Or.inr (Or.inr (Or.inr ⟨_, σ, .none, .applyDirBeta hf hvals hlen⟩))
+    · exact Or.inr (Or.inr (Or.inr ⟨.trap t, σ, .none, .applyDirTrap htrap⟩))
+    · exact Or.inr (Or.inr (Or.inl (.applyDirArgs hblk)))
+    · exact Or.inr (Or.inr (Or.inr ⟨_, σ', eff, .applyDirArgs hsargs⟩))
+  | @bin _ _ op e1 e2 _ _ _ hop h1 h2 =>
+    rcases progressJ hΦ h1 hσ hpool with (hv1 | ⟨t, rfl⟩) | hj1 | hblk1 | ⟨e1', σ', eff, hs1⟩
     · by_cases hand : op = .and
       · subst hand
         cases hop
         rcases canonical_bool h1 hv1 with ⟨b, rfl⟩
         cases b
-        · exact Or.inr (Or.inr ⟨_, σ, .none, .binAndFalse⟩)
-        · exact Or.inr (Or.inr ⟨_, σ, .none, .binAndTrue⟩)
+        · exact Or.inr (Or.inr (Or.inr ⟨_, σ, .none, .binAndFalse⟩))
+        · exact Or.inr (Or.inr (Or.inr ⟨_, σ, .none, .binAndTrue⟩))
       · by_cases hor : op = .or
         · subst hor
           cases hop
           rcases canonical_bool h1 hv1 with ⟨b, rfl⟩
           cases b
-          · exact Or.inr (Or.inr ⟨_, σ, .none, .binOrFalse⟩)
-          · exact Or.inr (Or.inr ⟨_, σ, .none, .binOrTrue⟩)
-        · rcases progress hΦ h2 hσ hpool with (hv2 | ⟨t, rfl⟩) | hblk2 | ⟨e2', σ', eff, hs2⟩
-          · exact Or.inr (Or.inr (binOp_eval_progress hand hor hop h1 hv1 h2 hv2))
-          · exact Or.inr (Or.inr ⟨.trap t, σ, .none, .binRightTrap hand hor hv1⟩)
-          · exact Or.inr (Or.inl (.binRight hand hor hv1 hblk2))
-          · exact Or.inr (Or.inr ⟨_, σ', eff, .binRight hand hor hv1 hs2⟩)
-    · exact Or.inr (Or.inr ⟨.trap t, σ, .none, .binLeftTrap⟩)
-    · exact Or.inr (Or.inl (.binLeft hblk1))
-    · exact Or.inr (Or.inr ⟨_, σ', eff, .binLeft hs1⟩)
+          · exact Or.inr (Or.inr (Or.inr ⟨_, σ, .none, .binOrFalse⟩))
+          · exact Or.inr (Or.inr (Or.inr ⟨_, σ, .none, .binOrTrue⟩))
+        · rcases progressJ hΦ h2 hσ hpool with (hv2 | ⟨t, rfl⟩) | hj2 | hblk2 | ⟨e2', σ', eff, hs2⟩
+          · exact Or.inr (Or.inr (Or.inr (binOp_eval_progress hand hor hop h1 hv1 h2 hv2)))
+          · exact Or.inr (Or.inr (Or.inr ⟨.trap t, σ, .none, .binRightTrap hand hor hv1⟩))
+          · exact False.elim (not_isReadyJump_empty hj2)
+          · exact Or.inr (Or.inr (Or.inl (.binRight hand hor hv1 hblk2)))
+          · exact Or.inr (Or.inr (Or.inr ⟨_, σ', eff, .binRight hand hor hv1 hs2⟩))
+    · exact Or.inr (Or.inr (Or.inr ⟨.trap t, σ, .none, .binLeftTrap⟩))
+    · exact False.elim (not_isReadyJump_empty hj1)
+    · exact Or.inr (Or.inr (Or.inl (.binLeft hblk1)))
+    · exact Or.inr (Or.inr (Or.inr ⟨_, σ', eff, .binLeft hs1⟩))
   | un hop h1 =>
-    rcases progress hΦ h1 hσ hpool with (hv1 | ⟨t, rfl⟩) | hblk | ⟨e1', σ', eff, hs1⟩
-    · exact Or.inr (Or.inr (unOp_eval_progress hop h1 hv1))
-    · exact Or.inr (Or.inr ⟨.trap t, σ, .none, .unTrap⟩)
-    · exact Or.inr (Or.inl (.un hblk))
-    · exact Or.inr (Or.inr ⟨_, σ', eff, .unStep hs1⟩)
+    rcases progressJ hΦ h1 hσ hpool with (hv1 | ⟨t, rfl⟩) | hj | hblk | ⟨e1', σ', eff, hs1⟩
+    · exact Or.inr (Or.inr (Or.inr (unOp_eval_progress hop h1 hv1)))
+    · exact Or.inr (Or.inr (Or.inr ⟨.trap t, σ, .none, .unTrap⟩))
+    · exact False.elim (not_isReadyJump_empty hj)
+    · exact Or.inr (Or.inr (Or.inl (.un hblk)))
+    · exact Or.inr (Or.inr (Or.inr ⟨_, σ', eff, .unStep hs1⟩))
   | let_ h1 _ =>
-    rcases progress hΦ h1 hσ hpool with (hv1 | ⟨t, rfl⟩) | hblk | ⟨e1', σ', eff, hs1⟩
-    · exact Or.inr (Or.inr ⟨_, σ, .none, .letVal hv1⟩)
-    · exact Or.inr (Or.inr ⟨.trap t, σ, .none, .letTrap⟩)
-    · exact Or.inr (Or.inl (.let_ hblk))
-    · exact Or.inr (Or.inr ⟨_, σ', eff, .letStep hs1⟩)
+    rcases progressJ hΦ h1 hσ hpool with (hv1 | ⟨t, rfl⟩) | hj | hblk | ⟨e1', σ', eff, hs1⟩
+    · exact Or.inr (Or.inr (Or.inr ⟨_, σ, .none, .letVal hv1⟩))
+    · exact Or.inr (Or.inr (Or.inr ⟨.trap t, σ, .none, .letTrap⟩))
+    · exact False.elim (not_isReadyJump_empty hj)
+    · exact Or.inr (Or.inr (Or.inl (.let_ hblk)))
+    · exact Or.inr (Or.inr (Or.inr ⟨_, σ', eff, .letStep hs1⟩))
   | if_ hc _ _ =>
-    rcases progress hΦ hc hσ hpool with (hvc | ⟨t, rfl⟩) | hblk | ⟨c', σ', eff, hsc⟩
+    rcases progressJ hΦ hc hσ hpool with (hvc | ⟨t, rfl⟩) | hj | hblk | ⟨c', σ', eff, hsc⟩
     · rcases canonical_bool hc hvc with ⟨b, rfl⟩
       cases b
-      · exact Or.inr (Or.inr ⟨_, σ, .none, .ifFalse⟩)
-      · exact Or.inr (Or.inr ⟨_, σ, .none, .ifTrue⟩)
-    · exact Or.inr (Or.inr ⟨.trap t, σ, .none, .ifTrap⟩)
-    · exact Or.inr (Or.inl (.if_ hblk))
-    · exact Or.inr (Or.inr ⟨_, σ', eff, .ifStep hsc⟩)
-  | while_ _ _ => exact Or.inr (Or.inr ⟨_, σ, .none, .whileUnfold⟩)
-  | @match_ _ scrut arms _ _ hs _ =>
-    rcases progress hΦ hs hσ hpool with (hvs | ⟨t, rfl⟩) | hblk | ⟨s', σ', eff, hss⟩
+      · exact Or.inr (Or.inr (Or.inr ⟨_, σ, .none, .ifFalse⟩))
+      · exact Or.inr (Or.inr (Or.inr ⟨_, σ, .none, .ifTrue⟩))
+    · exact Or.inr (Or.inr (Or.inr ⟨.trap t, σ, .none, .ifTrap⟩))
+    · exact False.elim (not_isReadyJump_empty hj)
+    · exact Or.inr (Or.inr (Or.inl (.if_ hblk)))
+    · exact Or.inr (Or.inr (Or.inr ⟨_, σ', eff, .ifStep hsc⟩))
+  | while_ _ _ => exact Or.inr (Or.inr (Or.inr ⟨_, σ, .none, .whileUnfold⟩))
+  | @join _ _ isRec lbl ps paramTys jsBody entryBody _ hlen _ hentry =>
+    rcases progressJ hΦ hentry hσ hpool with (hve | ⟨t, rfl⟩) | ⟨lbl', vs, pTys', rfl, hlbl', hvs, hvlen⟩ | hblk | ⟨e', σ', eff, hse⟩
+    · exact Or.inr (Or.inr (Or.inr ⟨_, σ, .none, .joinVal hve⟩))
+    · exact Or.inr (Or.inr (Or.inr ⟨.trap t, σ, .none, .joinTrap⟩))
+    · by_cases heq : lbl' = lbl
+      · subst heq
+        simp only [extendJoinCtx, beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hlbl'
+        subst hlbl'
+        have hlen' : vs.length = ps.length := hvlen.trans hlen.symm
+        cases isRec
+        · exact Or.inr (Or.inr (Or.inr ⟨_, σ, .none, .joinJumpHitNonRec hvs hlen'⟩))
+        · exact Or.inr (Or.inr (Or.inr ⟨_, σ, .none, .joinJumpHitRec hvs hlen'⟩))
+      · exact Or.inr (Or.inr (Or.inr ⟨_, σ, .none, .joinJumpMiss heq hvs⟩))
+    · exact Or.inr (Or.inr (Or.inl (.join hblk)))
+    · exact Or.inr (Or.inr (Or.inr ⟨_, σ', eff, .joinStep hse⟩))
+  | @jump _ _ lbl args paramTys _ hlbl hargs =>
+    rcases progressList hΦ hargs hσ hpool with hvals | ⟨t, htrap⟩ | hblk | ⟨args', σ', eff, hsargs⟩
+    · exact Or.inr (Or.inl ⟨lbl, args, paramTys, rfl, hlbl, hvals, hasTypes_length hargs⟩)
+    · exact Or.inr (Or.inr (Or.inr ⟨.trap t, σ, .none, .jumpTrap htrap⟩))
+    · exact Or.inr (Or.inr (Or.inl (.jumpArgs hblk)))
+    · exact Or.inr (Or.inr (Or.inr ⟨_, σ', eff, .jumpArgs hsargs⟩))
+  | @match_ _ _ scrut arms _ _ hs _ =>
+    rcases progressJ hΦ hs hσ hpool with (hvs | ⟨t, rfl⟩) | hj | hblk | ⟨s', σ', eff, hss⟩
     · cases arms with
-      | nil => exact Or.inr (Or.inr ⟨.trap .matchFailure, σ, .none, .matchEmpty hvs⟩)
+      | nil => exact Or.inr (Or.inr (Or.inr ⟨.trap .matchFailure, σ, .none, .matchEmpty hvs⟩))
       | cons arm rest =>
         cases arm with
         | mk p body =>
           cases hm : matchPat p scrut with
-          | none => exact Or.inr (Or.inr ⟨_, σ, .none, .matchMiss hvs hm⟩)
-          | some env => exact Or.inr (Or.inr ⟨_, σ, .none, .matchHit hvs hm⟩)
-    · exact Or.inr (Or.inr ⟨.trap t, σ, .none, .matchScrutTrap⟩)
-    · exact Or.inr (Or.inl (.match_ hblk))
-    · exact Or.inr (Or.inr ⟨_, σ', eff, .matchScrut hss⟩)
+          | none => exact Or.inr (Or.inr (Or.inr ⟨_, σ, .none, .matchMiss hvs hm⟩))
+          | some env => exact Or.inr (Or.inr (Or.inr ⟨_, σ, .none, .matchHit hvs hm⟩))
+    · exact Or.inr (Or.inr (Or.inr ⟨.trap t, σ, .none, .matchScrutTrap⟩))
+    · exact False.elim (not_isReadyJump_empty hj)
+    · exact Or.inr (Or.inr (Or.inl (.match_ hblk)))
+    · exact Or.inr (Or.inr (Or.inr ⟨_, σ', eff, .matchScrut hss⟩))
   | makeData _ hts =>
     rcases progressList hΦ hts hσ hpool with hvals | ⟨t, htrap⟩ | hblk | ⟨es', σ', eff, hstep⟩
     · exact Or.inl (Or.inl (.makeData _ _ hvals))
-    · exact Or.inr (Or.inr ⟨.trap t, σ, .none, .makeDataTrap htrap⟩)
-    · exact Or.inr (Or.inl (.makeData hblk))
-    · exact Or.inr (Or.inr ⟨_, σ', eff, .makeDataStep hstep⟩)
+    · exact Or.inr (Or.inr (Or.inr ⟨.trap t, σ, .none, .makeDataTrap htrap⟩))
+    · exact Or.inr (Or.inr (Or.inl (.makeData hblk)))
+    · exact Or.inr (Or.inr (Or.inr ⟨_, σ', eff, .makeDataStep hstep⟩))
   | getTag he =>
-    rcases progress hΦ he hσ hpool with (hv | ⟨t, rfl⟩) | hblk | ⟨e', σ', eff, hse⟩
+    rcases progressJ hΦ he hσ hpool with (hv | ⟨t, rfl⟩) | hj | hblk | ⟨e', σ', eff, hse⟩
     · rcases canonical_adt he hv with ⟨tag, vs, rfl, hvs⟩
-      exact Or.inr (Or.inr ⟨_, σ, .none, .getTagVal hvs⟩)
-    · exact Or.inr (Or.inr ⟨.trap t, σ, .none, .getTagTrap⟩)
-    · exact Or.inr (Or.inl (.getTag hblk))
-    · exact Or.inr (Or.inr ⟨_, σ', eff, .getTagStep hse⟩)
+      exact Or.inr (Or.inr (Or.inr ⟨_, σ, .none, .getTagVal hvs⟩))
+    · exact Or.inr (Or.inr (Or.inr ⟨.trap t, σ, .none, .getTagTrap⟩))
+    · exact False.elim (not_isReadyJump_empty hj)
+    · exact Or.inr (Or.inr (Or.inl (.getTag hblk)))
+    · exact Or.inr (Or.inr (Or.inr ⟨_, σ', eff, .getTagStep hse⟩))
   | cellNew he =>
-    rcases progress hΦ he hσ hpool with (hv | ⟨t, rfl⟩) | hblk | ⟨e', σ', eff, hse⟩
-    · exact Or.inr (Or.inr ⟨_, _, .none, .cellNewVal hv⟩)
-    · exact Or.inr (Or.inr ⟨.trap t, σ, .none, .cellNewTrap⟩)
-    · exact Or.inr (Or.inl (.cellNew hblk))
-    · exact Or.inr (Or.inr ⟨_, σ', eff, .cellNewStep hse⟩)
+    rcases progressJ hΦ he hσ hpool with (hv | ⟨t, rfl⟩) | hj | hblk | ⟨e', σ', eff, hse⟩
+    · exact Or.inr (Or.inr (Or.inr ⟨_, _, .none, .cellNewVal hv⟩))
+    · exact Or.inr (Or.inr (Or.inr ⟨.trap t, σ, .none, .cellNewTrap⟩))
+    · exact False.elim (not_isReadyJump_empty hj)
+    · exact Or.inr (Or.inr (Or.inl (.cellNew hblk)))
+    · exact Or.inr (Or.inr (Or.inr ⟨_, σ', eff, .cellNewStep hse⟩))
   | cellGet he _ =>
-    rcases progress hΦ he hσ hpool with (hv | ⟨t, rfl⟩) | hblk | ⟨e', σ', eff, hse⟩
+    rcases progressJ hΦ he hσ hpool with (hv | ⟨t, rfl⟩) | hj | hblk | ⟨e', σ', eff, hse⟩
     · rcases canonical_cell he hv with ⟨l, rfl, hl⟩
       rcases hσ.2 l _ hl with ⟨v, hvσ, _, _⟩
-      exact Or.inr (Or.inr ⟨v, σ, .none, .cellGetVal hvσ⟩)
-    · exact Or.inr (Or.inr ⟨.trap t, σ, .none, .cellGetTrap⟩)
-    · exact Or.inr (Or.inl (.cellGet hblk))
-    · exact Or.inr (Or.inr ⟨_, σ', eff, .cellGetStep hse⟩)
+      exact Or.inr (Or.inr (Or.inr ⟨v, σ, .none, .cellGetVal hvσ⟩))
+    · exact Or.inr (Or.inr (Or.inr ⟨.trap t, σ, .none, .cellGetTrap⟩))
+    · exact False.elim (not_isReadyJump_empty hj)
+    · exact Or.inr (Or.inr (Or.inl (.cellGet hblk)))
+    · exact Or.inr (Or.inr (Or.inr ⟨_, σ', eff, .cellGetStep hse⟩))
   | cellSet h1 h2 =>
-    rcases progress hΦ h1 hσ hpool with (hv1 | ⟨t, rfl⟩) | hblk1 | ⟨e1', σ', eff, hs1⟩
-    · rcases progress hΦ h2 hσ hpool with (hv2 | ⟨t, rfl⟩) | hblk2 | ⟨e2', σ', eff, hs2⟩
+    rcases progressJ hΦ h1 hσ hpool with (hv1 | ⟨t, rfl⟩) | hj1 | hblk1 | ⟨e1', σ', eff, hs1⟩
+    · rcases progressJ hΦ h2 hσ hpool with (hv2 | ⟨t, rfl⟩) | hj2 | hblk2 | ⟨e2', σ', eff, hs2⟩
       · rcases canonical_cell h1 hv1 with ⟨l, rfl, hl⟩
         have hltΨ : l < Ψ.length := lt_length_of_getElem?_eq_some hl
         have hltσ : l < σ.length := hσ.1 ▸ hltΨ
-        exact Or.inr (Or.inr ⟨_, _, .none, .cellSetVal hltσ hv2⟩)
-      · exact Or.inr (Or.inr ⟨.trap t, σ, .none, .cellSetRightTrap hv1⟩)
-      · exact Or.inr (Or.inl (.cellSetRight hv1 hblk2))
-      · exact Or.inr (Or.inr ⟨_, σ', eff, .cellSetRight hv1 hs2⟩)
-    · exact Or.inr (Or.inr ⟨.trap t, σ, .none, .cellSetLeftTrap⟩)
-    · exact Or.inr (Or.inl (.cellSetLeft hblk1))
-    · exact Or.inr (Or.inr ⟨_, σ', eff, .cellSetLeft hs1⟩)
+        exact Or.inr (Or.inr (Or.inr ⟨_, _, .none, .cellSetVal hltσ hv2⟩))
+      · exact Or.inr (Or.inr (Or.inr ⟨.trap t, σ, .none, .cellSetRightTrap hv1⟩))
+      · exact False.elim (not_isReadyJump_empty hj2)
+      · exact Or.inr (Or.inr (Or.inl (.cellSetRight hv1 hblk2)))
+      · exact Or.inr (Or.inr (Or.inr ⟨_, σ', eff, .cellSetRight hv1 hs2⟩))
+    · exact Or.inr (Or.inr (Or.inr ⟨.trap t, σ, .none, .cellSetLeftTrap⟩))
+    · exact False.elim (not_isReadyJump_empty hj1)
+    · exact Or.inr (Or.inr (Or.inl (.cellSetLeft hblk1)))
+    · exact Or.inr (Or.inr (Or.inr ⟨_, σ', eff, .cellSetLeft hs1⟩))
   | spawn hfn _ _ =>
-    rcases progress hΦ hfn hσ hpool with (hvfn | ⟨t, rfl⟩) | hblk | ⟨fn', σ', eff, hsfn⟩
+    rcases progressJ hΦ hfn hσ hpool with (hvfn | ⟨t, rfl⟩) | hj | hblk | ⟨fn', σ', eff, hsfn⟩
     · rcases canonical_fn hfn hvfn with ⟨_, ps, _, body, rfl, hmSub, hpsSub, _⟩
       cases hmSub with
       | refl =>
         cases hps : ps with
-        | nil => exact Or.inr (Or.inr ⟨_, σ, .spawnTask body, .spawnBeta⟩)
+        | nil => exact Or.inr (Or.inr (Or.inr ⟨_, σ, .spawnTask body, .spawnBeta⟩))
         | cons _ _ => rw [hps] at hpsSub; cases hpsSub
-    · exact Or.inr (Or.inr ⟨.trap t, σ, .none, .spawnTrap⟩)
-    · exact Or.inr (Or.inl (.spawn hblk))
-    · exact Or.inr (Or.inr ⟨_, σ', eff, .spawnStep hsfn⟩)
+    · exact Or.inr (Or.inr (Or.inr ⟨.trap t, σ, .none, .spawnTrap⟩))
+    · exact False.elim (not_isReadyJump_empty hj)
+    · exact Or.inr (Or.inr (Or.inl (.spawn hblk)))
+    · exact Or.inr (Or.inr (Or.inr ⟨_, σ', eff, .spawnStep hsfn⟩))
   | await he _ _ =>
-    rcases progress hΦ he hσ hpool with (hve | ⟨t, rfl⟩) | hblk | ⟨e', σ', eff, hse⟩
+    rcases progressJ hΦ he hσ hpool with (hve | ⟨t, rfl⟩) | hj | hblk | ⟨e', σ', eff, hse⟩
     · rcases canonical_task he hve with ⟨tid, τ0, rfl, htid, _, _⟩
       rcases hpool.tasks_ty tid τ0 htid with ⟨_, te, hte, _⟩
       cases te with
-      | pendingReply => exact Or.inr (Or.inl (.awaitPending hte))
+      | pendingReply => exact Or.inr (Or.inr (Or.inl (.awaitPending hte)))
       | running et =>
         by_cases hterm : IsTerminal et
         · rcases hterm with hval | ⟨tr, rfl⟩
-          · exact Or.inr (Or.inr ⟨et, σ, .none, .awaitVal hte hval⟩)
-          · exact Or.inr (Or.inr ⟨.trap tr, σ, .none, .awaitTaskTrap hte⟩)
-        · exact Or.inr (Or.inl (.awaitRunning hte hterm))
-    · exact Or.inr (Or.inr ⟨.trap t, σ, .none, .awaitTrap⟩)
-    · exact Or.inr (Or.inl (.awaitStep hblk))
-    · exact Or.inr (Or.inr ⟨_, σ', eff, .awaitStep hse⟩)
+          · exact Or.inr (Or.inr (Or.inr ⟨et, σ, .none, .awaitVal hte hval⟩))
+          · exact Or.inr (Or.inr (Or.inr ⟨.trap tr, σ, .none, .awaitTaskTrap hte⟩))
+        · exact Or.inr (Or.inr (Or.inl (.awaitRunning hte hterm)))
+    · exact Or.inr (Or.inr (Or.inr ⟨.trap t, σ, .none, .awaitTrap⟩))
+    · exact False.elim (not_isReadyJump_empty hj)
+    · exact Or.inr (Or.inr (Or.inl (.awaitStep hblk)))
+    · exact Or.inr (Or.inr (Or.inr ⟨_, σ', eff, .awaitStep hse⟩))
   | concPrim hop hargs _ =>
     rcases progressList hΦ hargs hσ hpool with hvals | ⟨t, htrap⟩ | hblk | ⟨args', σ', eff, hsargs⟩
     · cases hop with
@@ -2082,10 +2314,10 @@ theorem progress {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy}
         cases hargs with
         | cons _ hnil =>
           cases hnil
-          exact Or.inr (Or.inr ⟨_, σ, _, .concPrimVal (.mvarNew (hvals _ (List.mem_cons_self ..)))⟩)
+          exact Or.inr (Or.inr (Or.inr ⟨_, σ, _, .concPrimVal (.mvarNew (hvals _ (List.mem_cons_self ..)))⟩))
       | @mvarEmpty τm _ =>
         cases hargs
-        exact Or.inr (Or.inr ⟨_, σ, _, .concPrimVal (.mvarEmpty τm)⟩)
+        exact Or.inr (Or.inr (Or.inr ⟨_, σ, _, .concPrimVal (.mvarEmpty τm)⟩))
       | mvarTake _ =>
         cases hargs with
         | cons h1 hnil =>
@@ -2093,8 +2325,8 @@ theorem progress {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy}
           rcases canonical_mvar h1 (hvals _ (List.mem_cons_self ..)) with ⟨mid, rfl, hmid, _⟩
           rcases hpool.mvars_ty mid _ hmid with ⟨_, slot, hslot, _⟩
           cases slot with
-          | none => exact Or.inr (Or.inl (.mvarTakeWait hslot))
-          | some v => exact Or.inr (Or.inr ⟨v, σ, _, .concPrimVal (.mvarTake hslot)⟩)
+          | none => exact Or.inr (Or.inr (Or.inl (.mvarTakeWait hslot)))
+          | some v => exact Or.inr (Or.inr (Or.inr ⟨v, σ, _, .concPrimVal (.mvarTake hslot)⟩))
       | mvarPut _ =>
         cases hargs with
         | cons h1 hrest =>
@@ -2106,14 +2338,14 @@ theorem progress {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy}
             rcases canonical_mvar h1 hv1 with ⟨mid, rfl, hmid, _⟩
             rcases hpool.mvars_ty mid _ hmid with ⟨_, slot, hslot, _⟩
             cases slot with
-            | none => exact Or.inr (Or.inr ⟨_, σ, _, .concPrimVal (.mvarPut hslot hv2)⟩)
-            | some old => exact Or.inr (Or.inl (.mvarPutWait hslot hv2))
+            | none => exact Or.inr (Or.inr (Or.inr ⟨_, σ, _, .concPrimVal (.mvarPut hslot hv2)⟩))
+            | some old => exact Or.inr (Or.inr (Or.inl (.mvarPutWait hslot hv2)))
       | @chanNew τc _ =>
         cases hargs with
         | cons h1 hnil =>
           cases hnil
           rcases canonical_int h1 (hvals _ (List.mem_cons_self ..)) with ⟨n, rfl⟩
-          exact Or.inr (Or.inr ⟨_, σ, _, .concPrimVal (.chanNew τc n)⟩)
+          exact Or.inr (Or.inr (Or.inr ⟨_, σ, _, .concPrimVal (.chanNew τc n)⟩))
       | chanSend _ =>
         cases hargs with
         | cons h1 hrest =>
@@ -2126,9 +2358,9 @@ theorem progress {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy}
             rcases hpool.chans_ty cid _ hcid with ⟨_, ch, hch, _⟩
             cases hcl : ch.closed
             · by_cases hroom : ch.cap = 0 ∨ ch.buf.length < ch.cap
-              · exact Or.inr (Or.inr ⟨_, σ, _, .concPrimVal (.chanSendOpen hch hcl hroom hv2)⟩)
-              · exact Or.inr (Or.inl (.chanSendWait hch hcl hroom hv2))
-            · exact Or.inr (Or.inr ⟨_, σ, _, .concPrimVal (.chanSendClosed hch hcl hv2)⟩)
+              · exact Or.inr (Or.inr (Or.inr ⟨_, σ, _, .concPrimVal (.chanSendOpen hch hcl hroom hv2)⟩))
+              · exact Or.inr (Or.inr (Or.inl (.chanSendWait hch hcl hroom hv2)))
+            · exact Or.inr (Or.inr (Or.inr ⟨_, σ, _, .concPrimVal (.chanSendClosed hch hcl hv2)⟩))
       | chanRecv optAdt =>
         cases hargs with
         | cons h1 hnil =>
@@ -2137,23 +2369,23 @@ theorem progress {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy}
           rcases hpool.chans_ty cid _ hcid with ⟨_, ch, hch, _⟩
           cases hbuf : ch.buf with
           | cons v rest =>
-            exact Or.inr (Or.inr ⟨_, σ, _, .concPrimVal (.chanRecvVal hch hbuf)⟩)
+            exact Or.inr (Or.inr (Or.inr ⟨_, σ, _, .concPrimVal (.chanRecvVal hch hbuf)⟩))
           | nil =>
             cases hcl : ch.closed
-            · exact Or.inr (Or.inl (.chanRecvWait hch hbuf hcl))
-            · exact Or.inr (Or.inr ⟨_, σ, _, .concPrimVal (.chanRecvClosed hch hbuf hcl)⟩)
+            · exact Or.inr (Or.inr (Or.inl (.chanRecvWait hch hbuf hcl)))
+            · exact Or.inr (Or.inr (Or.inr ⟨_, σ, _, .concPrimVal (.chanRecvClosed hch hbuf hcl)⟩))
       | chanClose =>
         cases hargs with
         | cons h1 hnil =>
           cases hnil
           rcases canonical_chan h1 (hvals _ (List.mem_cons_self ..)) with ⟨cid, rfl, hcid, _⟩
           rcases hpool.chans_ty cid _ hcid with ⟨_, ch, hch, _⟩
-          exact Or.inr (Or.inr ⟨_, σ, _, .concPrimVal (.chanClose hch)⟩)
+          exact Or.inr (Or.inr (Or.inr ⟨_, σ, _, .concPrimVal (.chanClose hch)⟩))
       | actorSpawn =>
         cases hargs with
         | cons _ hnil =>
           cases hnil
-          exact Or.inr (Or.inr ⟨_, σ, _, .concPrimVal (.actorSpawn (hvals _ (List.mem_cons_self ..)))⟩)
+          exact Or.inr (Or.inr (Or.inr ⟨_, σ, _, .concPrimVal (.actorSpawn (hvals _ (List.mem_cons_self ..)))⟩))
       | actorCall _ =>
         cases hargs with
         | cons h1 hrest =>
@@ -2164,7 +2396,7 @@ theorem progress {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy}
             have hv2 := hvals _ (List.mem_cons_of_mem _ (List.mem_cons_self ..))
             rcases canonical_actor h1 hv1 with ⟨aid, rfl, haid⟩
             rcases hpool.actors_ty aid _ haid with ⟨act, hact, _, _⟩
-            exact Or.inr (Or.inr ⟨_, σ, _, .concPrimVal (.actorCall hact hv2)⟩)
+            exact Or.inr (Or.inr (Or.inr ⟨_, σ, _, .concPrimVal (.actorCall hact hv2)⟩))
       | actorSend =>
         cases hargs with
         | cons h1 hrest =>
@@ -2175,10 +2407,10 @@ theorem progress {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy}
             have hv2 := hvals _ (List.mem_cons_of_mem _ (List.mem_cons_self ..))
             rcases canonical_actor h1 hv1 with ⟨aid, rfl, haid⟩
             rcases hpool.actors_ty aid _ haid with ⟨act, hact, _, _⟩
-            exact Or.inr (Or.inr ⟨_, σ, _, .concPrimVal (.actorSend hact hv2)⟩)
-    · exact Or.inr (Or.inr ⟨.trap t, σ, .none, .concPrimTrap htrap⟩)
-    · exact Or.inr (Or.inl (.concPrimArgs hblk))
-    · exact Or.inr (Or.inr ⟨_, σ', eff, .concPrimArgs hsargs⟩)
+            exact Or.inr (Or.inr (Or.inr ⟨_, σ, _, .concPrimVal (.actorSend hact hv2)⟩))
+    · exact Or.inr (Or.inr (Or.inr ⟨.trap t, σ, .none, .concPrimTrap htrap⟩))
+    · exact Or.inr (Or.inr (Or.inl (.concPrimArgs hblk)))
+    · exact Or.inr (Or.inr (Or.inr ⟨_, σ', eff, .concPrimArgs hsargs⟩))
   | trap t _ => exact Or.inl (Or.inr ⟨t, rfl⟩)
 termination_by sizeOf e
 
@@ -2195,7 +2427,7 @@ theorem progressList {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy}
   cases hts with
   | nil => exact Or.inl (fun _ h => by cases h)
   | cons h1 hrest =>
-    rcases progress hΦ h1 hσ hpool with (hv1 | ⟨t, rfl⟩) | hblk1 | ⟨e1', σ', eff, hs1⟩
+    rcases progressJ hΦ h1 hσ hpool with (hv1 | ⟨t, rfl⟩) | hj | hblk1 | ⟨e1', σ', eff, hs1⟩
     · rcases progressList hΦ hrest hσ hpool with hvals | ⟨t, htrap⟩ | hblkr | ⟨es', σ', eff, hss⟩
       · exact Or.inl (fun u hu => by
           rcases List.mem_cons.mp hu with rfl | hu'
@@ -2205,10 +2437,24 @@ theorem progressList {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy}
       · exact Or.inr (Or.inr (Or.inl (.tail hv1 hblkr)))
       · exact Or.inr (Or.inr (Or.inr ⟨_, σ', eff, .tail hv1 hss⟩))
     · exact Or.inr (Or.inl ⟨t, .head t _⟩)
+    · exact False.elim (not_isReadyJump_empty hj)
     · exact Or.inr (Or.inr (Or.inl (.head hblk1)))
     · exact Or.inr (Or.inr (Or.inr ⟨_, σ', eff, .head hs1⟩))
 termination_by sizeOf es
 end
+
+theorem progress {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy}
+    {pool : ConcPool} {σ : Store} {e : Expr} {τ : Ty}
+    (hΦ : FunEnvTyped Δ Φ)
+    (ht : HasType Δ Φ Ψ Θ emptyCtx e τ)
+    (hσ : StoreTyped Δ Φ Ψ Θ σ)
+    (hpool : PoolTyped Δ Φ Ψ Θ pool) :
+    IsTerminal e ∨ BlockedOnTask pool e ∨ ∃ e' σ' eff, Step Δ Φ pool e σ e' σ' eff := by
+  rcases progressJ hΦ ht hσ hpool with ht' | hj | hblk | hs
+  · exact Or.inl ht'
+  · exact False.elim (not_isReadyJump_empty hj)
+  · exact Or.inr (Or.inl hblk)
+  · exact Or.inr (Or.inr hs)
 
 /-! ## Preservation Theorem (Subject Reduction) -/
 
@@ -2262,16 +2508,16 @@ theorem effTyped_extends {Δ : AdtEnv} {Φ : FunEnv} {Ψ' : StoreTy} {Θ Θ' : T
 
 mutual
 theorem preservation {Δ : AdtEnv} {Φ : FunEnv} (hΦ : FunEnvTyped Δ Φ)
-    {Ψ : StoreTy} {Θ : TaskTy} {pool : ConcPool}
+    {Ψ : StoreTy} {Θ : TaskTy} {J : JoinCtx} {pool : ConcPool}
     {e : Expr} {σ : Store} {e' : Expr} {σ' : Store} {eff : ConcEff} {τ : Ty}
-    (ht : HasType Δ Φ Ψ Θ emptyCtx e τ)
+    (ht : HasTypeJ Δ Φ Ψ Θ J emptyCtx e τ)
     (hstep : Step Δ Φ pool e σ e' σ' eff)
     (hσ : StoreTyped Δ Φ Ψ Θ σ)
     (hpool : PoolTyped Δ Φ Ψ Θ pool) :
     ∃ Ψ' Θ',
       StoreExtends Ψ Ψ' ∧
       EffTyped Δ Φ Ψ' Θ Θ' eff ∧
-      HasType Δ Φ Ψ' Θ' emptyCtx e' τ ∧
+      HasTypeJ Δ Φ Ψ' Θ' J emptyCtx e' τ ∧
       StoreTyped Δ Φ Ψ' Θ' σ' := by
   cases hstep with
   | tupleStep hs =>
@@ -2318,7 +2564,7 @@ theorem preservation {Δ : AdtEnv} {Φ : FunEnv} (hΦ : FunEnvTyped Δ Φ)
         have hargs' := typingList_sub hpsSub hargs
         have hmatch := zipParams_match hargs' hvals
         exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl,
-          typing_sub (TySub.trans hrSub hr) (substMany_typing hmatch hbody), hσ⟩
+          typing_sub (TySub.trans hrSub hr) (typing_emptyJoin_weaken (substMany_typing hmatch hbody)), hσ⟩
   | applyDirArgs hs =>
     cases ht with
     | applyDir hf hargs hr =>
@@ -2333,7 +2579,7 @@ theorem preservation {Δ : AdtEnv} {Φ : FunEnv} (hΦ : FunEnvTyped Δ Φ)
       have hbody := typing_env_weaken (ListExtends.empty Ψ) (TaskExtends.empty Θ) hbody0
       have hmatch := zipParams_match hargs hvals
       exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl,
-        typing_sub hr (substMany_typing hmatch hbody), hσ⟩
+        typing_sub hr (typing_emptyJoin_weaken (substMany_typing hmatch hbody)), hσ⟩
   | unStep hs =>
     cases ht with
     | un hop h1 =>
@@ -2357,13 +2603,13 @@ theorem preservation {Δ : AdtEnv} {Φ : FunEnv} (hΦ : FunEnvTyped Δ Φ)
     | bin hop _ _ => cases hop; exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl, .lit (.bool false), hσ⟩
   | binAndTrue =>
     cases ht with
-    | bin hop _ h2 => cases hop; exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl, h2, hσ⟩
+    | bin hop _ h2 => cases hop; exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl, typing_emptyJoin_weaken h2, hσ⟩
   | binOrTrue =>
     cases ht with
     | bin hop _ _ => cases hop; exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl, .lit (.bool true), hσ⟩
   | binOrFalse =>
     cases ht with
-    | bin hop _ h2 => cases hop; exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl, h2, hσ⟩
+    | bin hop _ h2 => cases hop; exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl, typing_emptyJoin_weaken h2, hσ⟩
   | binRight _ _ _ hs =>
     cases ht with
     | bin hop h1 h2 =>
@@ -2410,6 +2656,52 @@ theorem preservation {Δ : AdtEnv} {Φ : FunEnv} (hΦ : FunEnvTyped Δ Φ)
     | while_ hc hb =>
       exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl,
         .if_ hc (.blockCons hb (.blockSingle (.while_ hc hb))) (.lit .unit), hσ⟩
+  | jumpArgs hs =>
+    cases ht with
+    | jump _ hlbl hargs =>
+      rcases preservationList hΦ hargs hs hσ hpool with ⟨Ψ', Θ', hext, heff, hargs', hσ'⟩
+      exact ⟨Ψ', Θ', hext, heff, .jump τ hlbl hargs', hσ'⟩
+  | jumpTrap _ => exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl, .trap _ τ, hσ⟩
+  | joinStep hs =>
+    cases ht with
+    | join hlen hjs hentry =>
+      rcases preservation hΦ hentry hs hσ hpool with ⟨Ψ', Θ', hext, heff, hentry', hσ'⟩
+      exact ⟨Ψ', Θ', hext, heff,
+        .join hlen (typing_env_weaken hext (effTyped_extends heff) hjs) hentry', hσ'⟩
+  | joinVal hv =>
+    cases ht with
+    | join _ _ hentry =>
+      exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl, typing_value_join_change hv hentry, hσ⟩
+  | joinTrap => exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl, .trap _ τ, hσ⟩
+  | joinJumpHitNonRec hvs _ =>
+    cases ht with
+    | join hlen hjs hentry =>
+      cases hentry with
+      | jump _ hlbl hargs =>
+        simp only [extendJoinCtx, beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hlbl
+        subst hlbl
+        simp only [Bool.false_eq_true, ↓reduceIte] at hjs
+        have hmatch := zipIdents_match hlen hargs hvs
+        exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl, substMany_typing hmatch hjs, hσ⟩
+  | joinJumpHitRec hvs _ =>
+    cases ht with
+    | join hlen hjs hentry =>
+      cases hentry with
+      | jump _ hlbl hargs =>
+        simp only [extendJoinCtx, beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hlbl
+        subst hlbl
+        simp only [↓reduceIte] at hjs
+        have hmatch := zipIdents_match hlen hargs hvs
+        exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl,
+          .join hlen hjs (substMany_typing hmatch hjs), hσ⟩
+  | joinJumpMiss hne _ =>
+    cases ht with
+    | join _ _ hentry =>
+      cases hentry with
+      | jump _ hlbl hargs =>
+        have hne' : (_ == _) = false := beq_false_of_ne hne
+        simp only [extendJoinCtx, hne', Bool.false_eq_true, ↓reduceIte] at hlbl
+        exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl, .jump τ hlbl hargs, hσ⟩
   | matchScrut hs =>
     cases ht with
     | match_ hscr harms =>
@@ -2453,7 +2745,7 @@ theorem preservation {Δ : AdtEnv} {Φ : FunEnv} (hΦ : FunEnvTyped Δ Φ)
   | cellNewTrap => exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl, .trap _ τ, hσ⟩
   | cellNewVal hv =>
     cases ht with
-    | @cellNew _ _ τ0 he =>
+    | @cellNew _ _ _ τ0 he =>
       have hext : StoreExtends Ψ (Ψ ++ [τ0]) := StoreExtends.append Ψ τ0
       have hloc : (Ψ ++ [τ0])[σ.length]? = some τ0 := by rw [hσ.1]; simp
       exact ⟨Ψ ++ [τ0], Θ, hext, rfl, .loc hloc, store_typed_alloc hσ hv he⟩
@@ -2470,7 +2762,7 @@ theorem preservation {Δ : AdtEnv} {Φ : FunEnv} (hΦ : FunEnvTyped Δ Φ)
       | loc hl =>
         rcases hσ.2 _ _ hl with ⟨v', hv', _, hvt⟩
         rw [hvσ] at hv'; cases hv'
-        exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl, typing_sub hsub hvt, hσ⟩
+        exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl, typing_sub hsub (typing_emptyJoin_weaken hvt), hσ⟩
   | cellSetLeft hs =>
     cases ht with
     | cellSet h1 h2 =>
@@ -2499,7 +2791,7 @@ theorem preservation {Δ : AdtEnv} {Φ : FunEnv} (hΦ : FunEnvTyped Δ Φ)
   | spawnTrap => exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl, .trap _ τ, hσ⟩
   | spawnBeta =>
     cases ht with
-    | @spawn _ _ τ0 _ hfn hsend hsub =>
+    | @spawn _ _ _ τ0 _ hfn hsend hsub =>
       cases hfn with
       | lam _ _ hrSub hbody _ =>
         let Θ' : TaskTy := { Θ with tasks := Θ.tasks ++ [τ0] }
@@ -2527,7 +2819,7 @@ theorem preservation {Δ : AdtEnv} {Φ : FunEnv} (hΦ : FunEnvTyped Δ Φ)
         rcases hpool.tasks_ty _ _ htid with ⟨_, te, hte, hrun⟩
         rw [het] at hte; cases hte
         exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl,
-          typing_sub (TySub.trans hs0 hsub) (hrun _ rfl), hσ⟩
+          typing_sub (TySub.trans hs0 hsub) (typing_emptyJoin_weaken (hrun _ rfl)), hσ⟩
   | awaitTaskTrap _ =>
     exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl, .trap _ τ, hσ⟩
   | concPrimArgs hs =>
@@ -2580,7 +2872,8 @@ theorem preservation {Δ : AdtEnv} {Φ : FunEnv} (hΦ : FunEnvTyped Δ Φ)
               | mvar hmid _ =>
                 rcases hpool.mvars_ty _ _ hmid with ⟨_, slot, hslot', hval⟩
                 rw [hslot] at hslot'; cases hslot'
-                exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl, typing_sub hr (hval _ rfl).2, hσ⟩
+                exact ⟨Ψ, Θ, StoreExtends.refl Ψ, rfl,
+                  typing_sub hr (typing_emptyJoin_weaken (hval _ rfl).2), hσ⟩
       | mvarPut _ hv =>
         cases hop with
         | @mvarPut τm hsend =>

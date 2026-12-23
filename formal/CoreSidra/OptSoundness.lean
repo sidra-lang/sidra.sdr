@@ -375,6 +375,63 @@ theorem step_det {Δ : AdtEnv} {Φ : FunEnv} {e e1 e2 : Expr} {σ σ1 σ2 : Stor
     | ifStep hs2 => exact False.elim (isValue_no_step (.lit _) hs2)
     | ifFalse => exact ⟨rfl, rfl⟩
   | whileUnfold => cases h2; exact ⟨rfl, rfl⟩
+  | jumpArgs hsl1 =>
+    cases h2 with
+    | jumpArgs hsl2 =>
+      rcases stepList_det hsl1 hsl2 with ⟨rfl, rfl⟩; exact ⟨rfl, rfl⟩
+    | jumpTrap htr2 => exact False.elim (stepList_disjoint_trap hsl1 htr2)
+  | jumpTrap htr1 =>
+    cases h2 with
+    | jumpArgs hsl2 => exact False.elim (stepList_disjoint_trap hsl2 htr1)
+    | jumpTrap htr2 => rw [listFirstTrap_det htr1 htr2]; exact ⟨rfl, rfl⟩
+  | joinStep hs1 =>
+    cases h2 with
+    | joinStep hs2 =>
+      rcases step_det hs1 hs2 with ⟨rfl, rfl⟩; exact ⟨rfl, rfl⟩
+    | joinVal hv2 => exact False.elim (isValue_no_step hv2 hs1)
+    | joinTrap => exact False.elim (trap_no_step hs1)
+    | joinJumpHitNonRec hvs2 _ | joinJumpHitRec hvs2 _ | joinJumpMiss _ hvs2 =>
+      cases hs1 with
+      | jumpArgs hsl1 => exact False.elim (isValueList_no_step hvs2 hsl1)
+      | jumpTrap htr1 => exact False.elim (isValueList_no_trap hvs2 htr1)
+  | joinVal hv1 =>
+    cases h2 with
+    | joinStep hs2 => exact False.elim (isValue_no_step hv1 hs2)
+    | joinVal _ => exact ⟨rfl, rfl⟩
+    | joinTrap => exact False.elim (isValue_ne_trap hv1 _ rfl)
+    | joinJumpHitNonRec _ _ | joinJumpHitRec _ _ | joinJumpMiss _ _ => cases hv1
+  | joinTrap =>
+    cases h2 with
+    | joinStep hs2 => exact False.elim (trap_no_step hs2)
+    | joinVal hv2 => exact False.elim (isValue_ne_trap hv2 _ rfl)
+    | joinTrap => exact ⟨rfl, rfl⟩
+  | joinJumpHitNonRec hvs1 _ =>
+    cases h2 with
+    | joinStep hs2 =>
+      cases hs2 with
+      | jumpArgs hsl2 => exact False.elim (isValueList_no_step hvs1 hsl2)
+      | jumpTrap htr2 => exact False.elim (isValueList_no_trap hvs1 htr2)
+    | joinVal hv2 => cases hv2
+    | joinJumpHitNonRec _ _ => exact ⟨rfl, rfl⟩
+    | joinJumpMiss hne _ => exact False.elim (hne rfl)
+  | joinJumpHitRec hvs1 _ =>
+    cases h2 with
+    | joinStep hs2 =>
+      cases hs2 with
+      | jumpArgs hsl2 => exact False.elim (isValueList_no_step hvs1 hsl2)
+      | jumpTrap htr2 => exact False.elim (isValueList_no_trap hvs1 htr2)
+    | joinVal hv2 => cases hv2
+    | joinJumpHitRec _ _ => exact ⟨rfl, rfl⟩
+    | joinJumpMiss hne _ => exact False.elim (hne rfl)
+  | joinJumpMiss hne1 hvs1 =>
+    cases h2 with
+    | joinStep hs2 =>
+      cases hs2 with
+      | jumpArgs hsl2 => exact False.elim (isValueList_no_step hvs1 hsl2)
+      | jumpTrap htr2 => exact False.elim (isValueList_no_trap hvs1 htr2)
+    | joinVal hv2 => cases hv2
+    | joinJumpHitNonRec _ _ | joinJumpHitRec _ _ => exact False.elim (hne1 rfl)
+    | joinJumpMiss _ _ => exact ⟨rfl, rfl⟩
   | matchScrut hs1 =>
     cases h2 with
     | matchScrut hs2 =>
@@ -860,6 +917,23 @@ theorem subst_freeVars_subset (x : Ident) (v : Expr) (hv : freeVars v = []) :
     rcases hz with hc | hb
     · rcases subst_freeVars_subset x v hv c z hc with ⟨hne, hm⟩; exact ⟨hne, Or.inl hm⟩
     · rcases subst_freeVars_subset x v hv b z hb with ⟨hne, hm⟩; exact ⟨hne, Or.inr hm⟩
+  | .join _ _ ps jsBody entryBody, z, hz => by
+    simp only [subst, freeVars, List.mem_append, List.mem_filter, Bool.not_eq_true'] at hz ⊢
+    rcases hz with ⟨hj, hnp⟩ | he
+    · cases hmem : ps.contains x
+      · simp only [hmem, Bool.false_eq_true, ↓reduceIte] at hj
+        rcases subst_freeVars_subset x v hv jsBody z hj with ⟨hne, hm⟩
+        exact ⟨hne, Or.inl ⟨hm, hnp⟩⟩
+      · simp only [hmem, ↓reduceIte] at hj
+        refine ⟨fun hzx => ?_, Or.inl ⟨hj, hnp⟩⟩
+        subst hzx
+        rw [hmem] at hnp
+        cases hnp
+    · rcases subst_freeVars_subset x v hv entryBody z he with ⟨hne, hm⟩
+      exact ⟨hne, Or.inr hm⟩
+  | .jump _ args, z, hz => by
+    simp only [subst, freeVars] at hz ⊢
+    exact substList_freeVars_subset x v hv args z hz
   | .match_ s arms, z, hz => by
     simp only [subst, freeVars, List.mem_append] at hz ⊢
     rcases hz with hs | ha
@@ -1140,6 +1214,61 @@ theorem step_preserves_closed {Δ : AdtEnv} {Φ : FunEnv}
   | whileUnfold =>
     simp only [freeVars, List.append_eq_nil_iff] at he
     exact ⟨by simp [freeVars, freeVarsList, he.1, he.2], hσ⟩
+  | jumpArgs hsl =>
+    simp only [freeVars] at he
+    rcases stepList_preserves_closed hΦ hσ he hsl with ⟨hl, hσ'⟩
+    exact ⟨hl, hσ'⟩
+  | jumpTrap _ | joinTrap => exact ⟨rfl, hσ⟩
+  | joinStep hs1 =>
+    simp only [freeVars, List.append_eq_nil_iff] at he
+    rcases step_preserves_closed hΦ hσ he.2 hs1 with ⟨he2', hσ'⟩
+    exact ⟨by simp only [freeVars, he.1, he2', List.append_nil], hσ'⟩
+  | joinVal _ | joinJumpMiss _ _ =>
+    simp only [freeVars, List.append_eq_nil_iff] at he
+    exact ⟨he.2, hσ⟩
+  | @joinJumpHitNonRec _ ps jsBody args _ hvals hlen =>
+    simp only [freeVars, List.append_eq_nil_iff] at he
+    have hargs : ∀ a ∈ args, freeVars a = [] := freeVarsList_eq_nil_iff.mp he.2
+    have hρ : ∀ p ∈ ps.zip args, freeVars p.2 = [] := fun p hp => hargs p.2 (List.of_mem_zip hp).2
+    have hfst : (ps.zip args).map Prod.fst = ps := by
+      clear hargs hρ he hvals
+      induction ps generalizing args with
+      | nil => rfl
+      | cons a ar ih =>
+        cases args with
+        | nil => simp at hlen
+        | cons b br => simp [ih (by simp at hlen; exact hlen)]
+    refine ⟨List.eq_nil_iff_forall_not_mem.mpr fun z hz => ?_, hσ⟩
+    rcases substMany_freeVars_subset (ps.zip args) hρ jsBody z hz with ⟨hnot, hzb⟩
+    rw [hfst] at hnot
+    have hjs := List.eq_nil_iff_forall_not_mem.mp he.1 z
+    apply hjs
+    simp only [List.mem_filter, hzb, true_and, Bool.not_eq_true', List.contains_eq_mem,
+      decide_eq_false_iff_not]
+    exact hnot
+  | @joinJumpHitRec _ ps jsBody args _ hvals hlen =>
+    simp only [freeVars, List.append_eq_nil_iff] at he
+    have hargs : ∀ a ∈ args, freeVars a = [] := freeVarsList_eq_nil_iff.mp he.2
+    have hρ : ∀ p ∈ ps.zip args, freeVars p.2 = [] := fun p hp => hargs p.2 (List.of_mem_zip hp).2
+    have hfst : (ps.zip args).map Prod.fst = ps := by
+      clear hargs hρ he hvals
+      induction ps generalizing args with
+      | nil => rfl
+      | cons a ar ih =>
+        cases args with
+        | nil => simp at hlen
+        | cons b br => simp [ih (by simp at hlen; exact hlen)]
+    have hsub : freeVars (substMany (ps.zip args) jsBody) = [] := by
+      apply List.eq_nil_iff_forall_not_mem.mpr
+      intro z hz
+      rcases substMany_freeVars_subset (ps.zip args) hρ jsBody z hz with ⟨hnot, hzb⟩
+      rw [hfst] at hnot
+      have hjs := List.eq_nil_iff_forall_not_mem.mp he.1 z
+      apply hjs
+      simp only [List.mem_filter, hzb, true_and, Bool.not_eq_true', List.contains_eq_mem,
+        decide_eq_false_iff_not]
+      exact hnot
+    exact ⟨by simp only [freeVars, he.1, hsub, List.append_nil], hσ⟩
   | matchScrut hs1 =>
     simp only [freeVars, List.append_eq_nil_iff] at he
     rcases step_preserves_closed hΦ hσ he.1 hs1 with ⟨hs', hσ'⟩
@@ -2010,6 +2139,11 @@ theorem subst_comm_of_closed {x y : Ident} {v w : Expr}
       subst_comm_of_closed hne hv hw t, subst_comm_of_closed hne hv hw e2]
   | .while_ c b => by
     simp [subst, subst_comm_of_closed hne hv hw c, subst_comm_of_closed hne hv hw b]
+  | .join _ _ ps jsBody entryBody => by
+    simp only [subst]
+    cases hmy : ps.contains y <;> cases hmx : ps.contains x <;>
+      simp [subst_comm_of_closed hne hv hw jsBody, subst_comm_of_closed hne hv hw entryBody]
+  | .jump _ args => by simp [subst, substList_comm_of_closed hne hv hw args]
   | .match_ s arms => by
     simp [subst, subst_comm_of_closed hne hv hw s, substArms_comm_of_closed hne hv hw arms]
   | .makeData adt tag es => by simp [subst, substList_comm_of_closed hne hv hw es]
@@ -2212,6 +2346,12 @@ def specializeLoopExpr (loopName specName cbEntry fParam : Ident)
   | .while_ c b =>
     .while_ (specializeLoopExpr loopName specName cbEntry fParam fvNames c)
       (specializeLoopExpr loopName specName cbEntry fParam fvNames b)
+  | .join isRec lbl ps jsBody entryBody =>
+    .join isRec lbl ps
+      (specializeLoopExpr loopName specName cbEntry fParam fvNames jsBody)
+      (specializeLoopExpr loopName specName cbEntry fParam fvNames entryBody)
+  | .jump lbl args =>
+    .jump lbl (specializeLoopList loopName specName cbEntry fParam fvNames args)
   | .match_ s arms =>
     .match_ (specializeLoopExpr loopName specName cbEntry fParam fvNames s)
       (specializeLoopArms loopName specName cbEntry fParam fvNames arms)
@@ -2312,6 +2452,14 @@ inductive SpecEligible (loopName fParam : Ident) (avoid : List Ident)
       SpecEligible loopName fParam avoid cbArity stateArity c →
       SpecEligible loopName fParam avoid cbArity stateArity b →
       SpecEligible loopName fParam avoid cbArity stateArity (.while_ c b)
+  | join {isRec : Bool} {lbl : Ident} {ps : List Ident} {jsBody entryBody : Expr} :
+      (∀ z ∈ ps, z ∉ avoid) →
+      SpecEligible loopName fParam avoid cbArity stateArity jsBody →
+      SpecEligible loopName fParam avoid cbArity stateArity entryBody →
+      SpecEligible loopName fParam avoid cbArity stateArity (.join isRec lbl ps jsBody entryBody)
+  | jump {lbl : Ident} {args : List Expr} :
+      SpecEligibleList loopName fParam avoid cbArity stateArity args →
+      SpecEligible loopName fParam avoid cbArity stateArity (.jump lbl args)
   | match_ {s : Expr} {arms : List (Pat × Expr)} :
       SpecEligible loopName fParam avoid cbArity stateArity s →
       SpecEligibleArms loopName fParam avoid cbArity stateArity arms →
@@ -2411,6 +2559,14 @@ inductive SpecRel (loopName specName cbEntry : Ident) (cls : Expr) (fvVals : Lis
       SpecRel loopName specName cbEntry cls fvVals cbArity stateArity c1 c2 →
       SpecRel loopName specName cbEntry cls fvVals cbArity stateArity b1 b2 →
       SpecRel loopName specName cbEntry cls fvVals cbArity stateArity (.while_ c1 b1) (.while_ c2 b2)
+  | join {isRec : Bool} {lbl : Ident} {ps : List Ident} {j1 j2 e1 e2 : Expr} :
+      SpecRel loopName specName cbEntry cls fvVals cbArity stateArity j1 j2 →
+      SpecRel loopName specName cbEntry cls fvVals cbArity stateArity e1 e2 →
+      SpecRel loopName specName cbEntry cls fvVals cbArity stateArity
+        (.join isRec lbl ps j1 e1) (.join isRec lbl ps j2 e2)
+  | jump {lbl : Ident} {args1 args2 : List Expr} :
+      SpecRelList loopName specName cbEntry cls fvVals cbArity stateArity args1 args2 →
+      SpecRel loopName specName cbEntry cls fvVals cbArity stateArity (.jump lbl args1) (.jump lbl args2)
   | match_ {s1 s2 : Expr} {arms1 arms2 : List (Pat × Expr)} :
       SpecRel loopName specName cbEntry cls fvVals cbArity stateArity s1 s2 →
       SpecRelArms loopName specName cbEntry cls fvVals cbArity stateArity arms1 arms2 →
@@ -2491,6 +2647,11 @@ theorem SpecRel.refl (loopName specName cbEntry : Ident) (cls : Expr) (fvVals : 
   | .while_ c b =>
     .while_ (SpecRel.refl loopName specName cbEntry cls fvVals cbArity stateArity c)
       (SpecRel.refl loopName specName cbEntry cls fvVals cbArity stateArity b)
+  | .join _ _ _ jsBody entryBody =>
+    .join (SpecRel.refl loopName specName cbEntry cls fvVals cbArity stateArity jsBody)
+      (SpecRel.refl loopName specName cbEntry cls fvVals cbArity stateArity entryBody)
+  | .jump _ args =>
+    .jump (SpecRelList.refl loopName specName cbEntry cls fvVals cbArity stateArity args)
   | .match_ s arms =>
     .match_ (SpecRel.refl loopName specName cbEntry cls fvVals cbArity stateArity s)
       (SpecRelArms.refl loopName specName cbEntry cls fvVals cbArity stateArity arms)
@@ -2546,7 +2707,7 @@ theorem specRel_val_left {loopName specName cbEntry : Ident} {cls : Expr} {fvVal
       rcases specRelList_val_left hrl hvs1 with ⟨rfl, hvs2⟩
       exact ⟨rfl, .makeData adt tag hvs2⟩
   | var _ | trap _ | block _ | specCb _ _ | apply _ _ | specCall _ _ | applyDir _
-  | bin _ _ | un _ | let_ _ _ | if_ _ _ _ | while_ _ _ | match_ _ _
+  | bin _ _ | un _ | let_ _ _ | if_ _ _ _ | while_ _ _ | join _ _ | jump _ | match_ _ _
   | getTag _ | cellNew _ | cellGet _ | cellSet _ _ | spawn _ | await _ | concPrim _ =>
     cases hv1
 termination_by sizeOf e1
@@ -2582,7 +2743,7 @@ theorem specRel_val_right {loopName specName cbEntry : Ident} {cls : Expr} {fvVa
       rcases specRelList_val_right hrl hvs2 with ⟨rfl, hvs1⟩
       exact ⟨rfl, .makeData adt tag hvs1⟩
   | var _ | trap _ | block _ | specCb _ _ | apply _ _ | specCall _ _ | applyDir _
-  | bin _ _ | un _ | let_ _ _ | if_ _ _ _ | while_ _ _ | match_ _ _
+  | bin _ _ | un _ | let_ _ _ | if_ _ _ _ | while_ _ _ | join _ _ | jump _ | match_ _ _
   | getTag _ | cellNew _ | cellGet _ | cellSet _ _ | spawn _ | await _ | concPrim _ =>
     cases hv2
 termination_by sizeOf e2
@@ -2785,6 +2946,12 @@ theorem specRel_subst {loopName specName cbEntry : Ident} {cls : Expr} {fvVals :
       (specRel_subst hcls hfv x hv he)
   | while_ hc hb =>
     exact .while_ (specRel_subst hcls hfv x hv hc) (specRel_subst hcls hfv x hv hb)
+  | join hj he =>
+    simp only [subst]
+    split
+    · exact .join hj (specRel_subst hcls hfv x hv he)
+    · exact .join (specRel_subst hcls hfv x hv hj) (specRel_subst hcls hfv x hv he)
+  | jump hrl => exact .jump (specRelList_subst hcls hfv x hv hrl)
   | match_ hs harms =>
     exact .match_ (specRel_subst hcls hfv x hv hs) (specRelArms_subst hcls hfv x hv harms)
   | makeData hrl => exact .makeData (specRelList_subst hcls hfv x hv hrl)
@@ -3172,6 +3339,53 @@ theorem specEligible_subst_rel
         (fun z hz => hnoFv z (by simp [freeVars, hz])) hc)
       (specEligible_subst_rel loopName specName cbEntry fParam fnTy hcls hfvCl hfvLen hstLen hnodup
         (fun z hz => hnoFv z (by simp [freeVars, hz])) hb)
+  | @join isRec lbl ps jsBody entryBody hps hj he =>
+    have hjoin : ∀ ρ (hdisj : ∀ z ∈ ps, z ∉ ρ.map Prod.fst) j e,
+        substMany ρ (.join isRec lbl ps j e) = .join isRec lbl ps (substMany ρ j) (substMany ρ e) := by
+      intro ρ hdisj j e
+      induction ρ generalizing j e with
+      | nil => rfl
+      | cons p rest ih =>
+        rcases p with ⟨x, v⟩
+        have hnotc : ps.contains x = false := by
+          cases h : ps.contains x
+          · rfl
+          · exact False.elim (hdisj x (List.contains_iff_mem.mp h) (List.mem_cons_self ..))
+        simp only [substMany, subst, hnotc, Bool.false_eq_true, ↓reduceIte]
+        exact ih (fun z hz hm => hdisj z hz (List.mem_cons_of_mem _ hm)) _ _
+    have hdisj1 : ∀ z ∈ ps, z ∉ (zipParams ((fParam, fnTy) :: stateParams) (cls :: stateVals)).map Prod.fst := by
+      rw [zipParams_fst_eq (by simp [hstLen])]
+      intro z hz hm
+      apply hps z hz
+      simp only [List.map_cons, List.mem_cons] at hm
+      rcases hm with rfl | hst
+      · exact List.mem_cons_self ..
+      · exact List.mem_cons_of_mem _ (List.mem_append_right _ hst)
+    have hdisj2 : ∀ z ∈ ps, z ∉ (zipParams (fvs ++ stateParams) (fvVals ++ stateVals)).map Prod.fst := by
+      rw [zipParams_fst_eq (by simp [hfvLen, hstLen])]
+      intro z hz hm
+      apply hps z hz
+      exact List.mem_cons_of_mem _ (by simpa [List.map_append] using hm)
+    simp only [specializeLoopExpr, hjoin _ hdisj1, hjoin _ hdisj2]
+    refine .join
+      (specEligible_subst_rel loopName specName cbEntry fParam fnTy hcls hfvCl hfvLen hstLen hnodup
+        (fun z hz => ?_) hj)
+      (specEligible_subst_rel loopName specName cbEntry fParam fnTy hcls hfvCl hfvLen hstLen hnodup
+        (fun z hz => hnoFv z (by simp [freeVars, hz])) he)
+    by_cases hmem : z ∈ ps
+    · intro hfv_mem; exact hps z hmem (List.mem_cons_of_mem _ (List.mem_append_left _ hfv_mem))
+    · exact hnoFv z (by simp [freeVars, hz, hmem])
+  | jump hargs =>
+    have hjmp : ∀ ρ lbl es, substMany ρ (.jump lbl es) = .jump lbl (es.map (substMany ρ)) := by
+      intro ρ lbl es
+      induction ρ generalizing es with
+      | nil => simp [substMany]
+      | cons p rest ih =>
+        rcases p with ⟨x, v⟩
+        simp only [substMany, subst, substList_eq_map', ih, List.map_map]; rfl
+    simp only [specializeLoopExpr, hjmp]
+    exact .jump (specEligibleList_subst_rel loopName specName cbEntry fParam fnTy hcls hfvCl hfvLen hstLen hnodup
+      (fun z hz => hnoFv z (by simpa [freeVars] using hz)) hargs)
   | @match_ s arms hs harms =>
     have hdisj : ∀ a ∈ arms, ∀ z ∈ patBoundNames a.1, z ∉ fParam :: (fvs.map Prod.fst ++ stateParams.map Prod.fst) := by
       clear hs hnoFv
@@ -3587,6 +3801,44 @@ theorem specRel_step_forward {Δ : AdtEnv} {Φ : FunEnv} (S : ValidLoopSpec Δ �
     cases hs with
     | whileUnfold =>
       exact ⟨_, .if_ hc (.block (.cons hb (.cons (.while_ hc hb) .nil))) (.lit .unit), .whileUnfold⟩
+  | @join _ _ ps _ _ _ _ hj he =>
+    simp only [freeVars, List.append_eq_nil_iff] at he1
+    cases hs with
+    | joinStep hs1 =>
+      rcases specRel_step_forward S hσ he1.2 he hs1 with ⟨e2', he', hs2⟩
+      exact ⟨.join _ _ _ _ e2', .join hj he', .joinStep hs2⟩
+    | joinVal hv1 =>
+      rcases specRel_val_left he hv1 with ⟨rfl, hv2⟩
+      exact ⟨_, he, .joinVal hv2⟩
+    | joinTrap =>
+      rw [specRel_trap_left he]; exact ⟨.trap _, .trap _, .joinTrap⟩
+    | joinJumpHitNonRec hvals hlen =>
+      cases he with
+      | jump hrl =>
+        rcases specRelList_val_left hrl hvals with ⟨rfl, hvals2⟩
+        have hρ : ∀ p ∈ (ps.zip _ : List (Ident × Expr)), freeVars p.2 = [] := fun p hp =>
+          freeVarsList_eq_nil_iff.mp he1.2 p.2 (List.of_mem_zip hp).2
+        exact ⟨_, specRel_substMany S.cls_closed S.hfvCl hρ hj, .joinJumpHitNonRec hvals2 hlen⟩
+    | joinJumpHitRec hvals hlen =>
+      cases he with
+      | jump hrl =>
+        rcases specRelList_val_left hrl hvals with ⟨rfl, hvals2⟩
+        have hρ : ∀ p ∈ (ps.zip _ : List (Ident × Expr)), freeVars p.2 = [] := fun p hp =>
+          freeVarsList_eq_nil_iff.mp he1.2 p.2 (List.of_mem_zip hp).2
+        exact ⟨_, .join hj (specRel_substMany S.cls_closed S.hfvCl hρ hj), .joinJumpHitRec hvals2 hlen⟩
+    | joinJumpMiss hne hvals =>
+      cases he with
+      | jump hrl =>
+        rcases specRelList_val_left hrl hvals with ⟨rfl, hvals2⟩
+        exact ⟨_, .jump hrl, .joinJumpMiss hne hvals2⟩
+  | jump hrl =>
+    simp only [freeVars] at he1
+    cases hs with
+    | jumpArgs hsl =>
+      rcases specRelList_step_forward S hσ he1 hrl hsl with ⟨es2', hrl', hsl2⟩
+      exact ⟨.jump _ es2', .jump hrl', .jumpArgs hsl2⟩
+    | jumpTrap htr =>
+      exact ⟨.trap _, .trap _, .jumpTrap ((specRelList_firstTrap_iff hrl).mp htr)⟩
   | match_ hs_r harms =>
     simp only [freeVars, List.append_eq_nil_iff] at he1
     cases hs with
@@ -3909,6 +4161,44 @@ theorem specRel_step_backward {Δ : AdtEnv} {Φ : FunEnv} (S : ValidLoopSpec Δ 
     cases hs2 with
     | whileUnfold =>
       exact ⟨_, .if_ hc (.block (.cons hb (.cons (.while_ hc hb) .nil))) (.lit .unit), .whileUnfold⟩
+  | @join _ _ ps _ _ _ _ hj he =>
+    simp only [freeVars, List.append_eq_nil_iff] at he1
+    cases hs2 with
+    | joinStep hs_e2 =>
+      rcases specRel_step_backward S hσ he1.2 he hs_e2 with ⟨e1', he', hs_e1⟩
+      exact ⟨.join _ _ _ _ e1', .join hj he', .joinStep hs_e1⟩
+    | joinVal hv2 =>
+      rcases specRel_val_right he hv2 with ⟨rfl, hv1⟩
+      exact ⟨_, he, .joinVal hv1⟩
+    | joinTrap =>
+      rw [specRel_trap_right he]; exact ⟨.trap _, .trap _, .joinTrap⟩
+    | joinJumpHitNonRec hvals2 hlen =>
+      cases he with
+      | @jump _ args _ hrl =>
+        rcases specRelList_val_right hrl hvals2 with ⟨rfl, hvals1⟩
+        have hρ : ∀ p ∈ ps.zip args, freeVars p.2 = [] := fun p hp =>
+          freeVarsList_eq_nil_iff.mp he1.2 p.2 (List.of_mem_zip hp).2
+        exact ⟨_, specRel_substMany S.cls_closed S.hfvCl hρ hj, .joinJumpHitNonRec hvals1 hlen⟩
+    | joinJumpHitRec hvals2 hlen =>
+      cases he with
+      | @jump _ args _ hrl =>
+        rcases specRelList_val_right hrl hvals2 with ⟨rfl, hvals1⟩
+        have hρ : ∀ p ∈ ps.zip args, freeVars p.2 = [] := fun p hp =>
+          freeVarsList_eq_nil_iff.mp he1.2 p.2 (List.of_mem_zip hp).2
+        exact ⟨_, .join hj (specRel_substMany S.cls_closed S.hfvCl hρ hj), .joinJumpHitRec hvals1 hlen⟩
+    | joinJumpMiss hne hvals2 =>
+      cases he with
+      | jump hrl =>
+        rcases specRelList_val_right hrl hvals2 with ⟨rfl, hvals1⟩
+        exact ⟨_, .jump hrl, .joinJumpMiss hne hvals1⟩
+  | jump hrl =>
+    simp only [freeVars] at he1
+    cases hs2 with
+    | jumpArgs hsl2 =>
+      rcases specRelList_step_backward S hσ he1 hrl hsl2 with ⟨es1', hrl', hsl1⟩
+      exact ⟨.jump _ es1', .jump hrl', .jumpArgs hsl1⟩
+    | jumpTrap htr2 =>
+      exact ⟨.trap _, .trap _, .jumpTrap ((specRelList_firstTrap_iff hrl).mpr htr2)⟩
   | match_ hs_r harms =>
     simp only [freeVars, List.append_eq_nil_iff] at he1
     cases hs2 with
@@ -4372,11 +4662,11 @@ theorem varying_closure_spec_unsound :
 mutual
 def exprInDom (dom : Ident → Bool) : Expr → Bool
   | .lit _ | .var _ | .loc _ | .taskRef _ | .syncRef _ _ | .trap _ => true
-  | .tuple es | .block es | .makeData _ _ es | .concPrim _ es => exprListInDom dom es
+  | .tuple es | .block es | .makeData _ _ es | .concPrim _ es | .jump _ es => exprListInDom dom es
   | .lam _ _ _ body => exprInDom dom body
   | .apply fn args => exprInDom dom fn && exprListInDom dom args
   | .applyDir nm args => dom nm && exprListInDom dom args
-  | .bin _ a b | .let_ _ a b | .while_ a b | .cellSet a b => exprInDom dom a && exprInDom dom b
+  | .bin _ a b | .let_ _ a b | .while_ a b | .join _ _ _ a b | .cellSet a b => exprInDom dom a && exprInDom dom b
   | .un _ a | .getTag a | .cellNew a | .cellGet a | .spawn a | .await a => exprInDom dom a
   | .if_ c t e => exprInDom dom c && exprInDom dom t && exprInDom dom e
   | .match_ s arms => exprInDom dom s && exprArmsInDom dom arms
@@ -4456,6 +4746,15 @@ theorem subst_exprInDom {dom : Ident → Bool} {x : Ident} {v : Expr}
     simp only [exprInDom, Bool.and_eq_true] at h
     simp only [subst, exprInDom, Bool.and_eq_true]
     exact ⟨subst_exprInDom hv c h.1, subst_exprInDom hv b h.2⟩
+  | .join _ _ ps jsBody entryBody, h => by
+    simp only [exprInDom, Bool.and_eq_true] at h
+    simp only [subst, exprInDom, Bool.and_eq_true]
+    refine ⟨?_, subst_exprInDom hv entryBody h.2⟩
+    split
+    · exact h.1
+    · exact subst_exprInDom hv jsBody h.1
+  | .jump _ args, h => by
+    simp only [exprInDom] at h; simp only [subst, exprInDom]; exact substList_exprInDom hv args h
   | .match_ s arms, h => by
     simp only [exprInDom, Bool.and_eq_true] at h
     simp only [subst, exprInDom, Bool.and_eq_true]
@@ -4664,6 +4963,32 @@ theorem step_preserves_inDom {Δ : AdtEnv} {Φ : FunEnv} {dom : Ident → Bool}
   | whileUnfold =>
     simp only [exprInDom, Bool.and_eq_true] at he
     exact ⟨by simp [exprInDom, exprListInDom, he.1, he.2], hσ, fun _ _ => .whileUnfold⟩
+  | jumpArgs hsl =>
+    simp only [exprInDom] at he
+    rcases stepList_preserves_inDom hΦ hσ he hsl with ⟨h2', hσ', hf⟩
+    exact ⟨by simpa [exprInDom] using h2', hσ', fun Φ2 ha => .jumpArgs (hf Φ2 ha)⟩
+  | jumpTrap htr => exact ⟨rfl, hσ, fun _ _ => .jumpTrap htr⟩
+  | joinStep hs1 =>
+    simp only [exprInDom, Bool.and_eq_true] at he
+    rcases step_preserves_inDom hΦ hσ he.2 hs1 with ⟨h2', hσ', hf⟩
+    exact ⟨by simp [exprInDom, he.1, h2'], hσ', fun Φ2 ha => .joinStep (hf Φ2 ha)⟩
+  | joinVal hv =>
+    simp only [exprInDom, Bool.and_eq_true] at he
+    exact ⟨he.2, hσ, fun _ _ => .joinVal hv⟩
+  | joinTrap => exact ⟨rfl, hσ, fun _ _ => .joinTrap⟩
+  | @joinJumpHitNonRec _ ps _ args _ hvs hlen =>
+    simp only [exprInDom, Bool.and_eq_true] at he
+    have hρ : ∀ p ∈ ps.zip args, exprInDom dom p.2 = true := fun p hp =>
+      exprListInDom_iff.mp he.2 p.2 (List.of_mem_zip hp).2
+    exact ⟨substMany_exprInDom hρ he.1, hσ, fun _ _ => .joinJumpHitNonRec hvs hlen⟩
+  | @joinJumpHitRec _ ps _ args _ hvs hlen =>
+    simp only [exprInDom, Bool.and_eq_true] at he
+    have hρ : ∀ p ∈ ps.zip args, exprInDom dom p.2 = true := fun p hp =>
+      exprListInDom_iff.mp he.2 p.2 (List.of_mem_zip hp).2
+    exact ⟨by simp [exprInDom, he.1, substMany_exprInDom hρ he.1], hσ, fun _ _ => .joinJumpHitRec hvs hlen⟩
+  | joinJumpMiss hne hvs =>
+    simp only [exprInDom, Bool.and_eq_true] at he
+    exact ⟨he.2, hσ, fun _ _ => .joinJumpMiss hne hvs⟩
   | matchScrut hs1 =>
     simp only [exprInDom, Bool.and_eq_true] at he
     rcases step_preserves_inDom hΦ hσ he.1 hs1 with ⟨h1', hσ', hf⟩
@@ -4859,7 +5184,8 @@ theorem coTermIsPureB_substMany_isValue {ρ : List (Ident × Expr)}
     exact .makeData adt tag (coTermListIsPureB_substMany_isValue hρVal hρCl es hp hfv)
   | .loc _, hp, _ | .taskRef _, hp, _ | .syncRef _ _, hp, _ | .block _, hp, _
   | .apply _ _, hp, _ | .applyDir _ _, hp, _ | .bin _ _ _, hp, _ | .un _ _, hp, _
-  | .let_ _ _ _, hp, _ | .if_ _ _ _, hp, _ | .while_ _ _, hp, _ | .match_ _ _, hp, _
+  | .let_ _ _ _, hp, _ | .if_ _ _ _, hp, _ | .while_ _ _, hp, _ | .join _ _ _ _ _, hp, _
+  | .jump _ _, hp, _ | .match_ _ _, hp, _
   | .getTag _, hp, _ | .cellNew _, hp, _ | .cellGet _, hp, _ | .cellSet _ _, hp, _
   | .spawn _, hp, _ | .await _, hp, _ | .concPrim _ _, hp, _ | .trap _, hp, _ => by
     simp [coTermIsPureB] at hp
@@ -5735,8 +6061,9 @@ def exprMentionsIdent (y : Ident) : Expr → Bool
   | .tuple es | .block es | .makeData _ _ es | .concPrim _ es => listMentionsIdent y es
   | .lam _ ps _ body => ps.any (fun p => p.1 == y) || exprMentionsIdent y body
   | .apply fn args => exprMentionsIdent y fn || listMentionsIdent y args
-  | .applyDir _ args => listMentionsIdent y args
+  | .applyDir _ args | .jump _ args => listMentionsIdent y args
   | .bin _ a b | .while_ a b | .cellSet a b => exprMentionsIdent y a || exprMentionsIdent y b
+  | .join _ _ ps a b => ps.contains y || exprMentionsIdent y a || exprMentionsIdent y b
   | .un _ a | .getTag a | .cellNew a | .cellGet a | .spawn a | .await a => exprMentionsIdent y a
   | .let_ z a b => (z == y) || exprMentionsIdent y a || exprMentionsIdent y b
   | .if_ c t e => exprMentionsIdent y c || exprMentionsIdent y t || exprMentionsIdent y e
@@ -5781,6 +6108,11 @@ inductive SafeFreshFor (y : Ident) : Expr → Prop where
       SafeFreshFor y c → SafeFreshFor y t → SafeFreshFor y e2 → SafeFreshFor y (.if_ c t e2)
   | while_ {c b : Expr} :
       SafeFreshFor y c → SafeFreshFor y b → SafeFreshFor y (.while_ c b)
+  | join {isRec : Bool} {lbl : Ident} {ps : List Ident} {a b : Expr} :
+      ps.contains y = false → SafeFreshFor y a → SafeFreshFor y b →
+      SafeFreshFor y (.join isRec lbl ps a b)
+  | jump {lbl : Ident} {args : List Expr} :
+      SafeFreshForList y args → SafeFreshFor y (.jump lbl args)
   | match_ {s : Expr} {arms : List (Pat × Expr)} :
       SafeFreshFor y s → SafeFreshForArms y arms → SafeFreshFor y (.match_ s arms)
   | makeData {adt : Ident} {tag : Nat} {es : List Expr} :
@@ -5841,6 +6173,11 @@ theorem safeFreshFor_of_mentions_false {y : Ident} :
   | .while_ c b, h => by
     simp only [exprMentionsIdent, Bool.or_eq_false_iff] at h
     exact .while_ (safeFreshFor_of_mentions_false c h.1) (safeFreshFor_of_mentions_false b h.2)
+  | .join _ _ _ a b, h => by
+    simp only [exprMentionsIdent, Bool.or_eq_false_iff] at h
+    exact .join h.1.1 (safeFreshFor_of_mentions_false a h.1.2) (safeFreshFor_of_mentions_false b h.2)
+  | .jump _ args, h => by
+    simp only [exprMentionsIdent] at h; exact .jump (safeFreshForList_of_mentions_false args h)
   | .match_ s arms, h => by
     simp only [exprMentionsIdent, Bool.or_eq_false_iff] at h
     exact .match_ (safeFreshFor_of_mentions_false s h.1) (safeFreshForArms_of_mentions_false arms h.2)
@@ -5906,6 +6243,13 @@ theorem not_mem_freeVars_of_safeFresh {y : Ident} :
       not_mem_freeVars_of_safeFresh t ht, not_mem_freeVars_of_safeFresh e2 he]
   | .while_ c b, .while_ hc hb => by
     simp [freeVars, not_mem_freeVars_of_safeFresh c hc, not_mem_freeVars_of_safeFresh b hb]
+  | .join _ _ _ a b, .join _ ha hb => by
+    simp only [freeVars, List.mem_append, List.mem_filter]
+    rintro (⟨hmem, _⟩ | hmem)
+    · exact not_mem_freeVars_of_safeFresh a ha hmem
+    · exact not_mem_freeVars_of_safeFresh b hb hmem
+  | .jump _ args, .jump ha => by
+    simp [freeVars, not_mem_freeVarsList_of_safeFresh args ha]
   | .match_ s arms, .match_ hs ha => by
     simp [freeVars, not_mem_freeVars_of_safeFresh s hs, not_mem_freeVarsArms_of_safeFresh arms ha]
   | .makeData _ _ es, .makeData hs => by
@@ -5978,6 +6322,14 @@ theorem subst_fresh_var_cancel {x y : Ident} {w : Expr} :
     simp [subst, subst_fresh_var_cancel c hc, subst_fresh_var_cancel t ht, subst_fresh_var_cancel e2 he]
   | .while_ c b, .while_ hc hb => by
     simp [subst, subst_fresh_var_cancel c hc, subst_fresh_var_cancel b hb]
+  | .join _ _ ps a b, .join hpy ha hb => by
+    simp only [subst]
+    cases hpx : ps.contains x
+    · simp only [Bool.false_eq_true, ↓reduceIte, hpy,
+        subst_fresh_var_cancel a ha, subst_fresh_var_cancel b hb]
+    · simp only [↓reduceIte, hpy, Bool.false_eq_true, subst_fresh_var_cancel b hb,
+        subst_not_mem_freeVars a (not_mem_freeVars_of_safeFresh a ha)]
+  | .jump _ args, .jump ha => by simp [subst, substList_fresh_var_cancel args ha]
   | .match_ s arms, .match_ hs ha => by
     simp [subst, subst_fresh_var_cancel s hs, substArms_fresh_var_cancel arms ha]
   | .makeData _ _ es, .makeData hs => by simp [subst, substList_fresh_var_cancel es hs]
@@ -6046,6 +6398,11 @@ theorem safeFreshFor_subst_closed {y x : Ident} {v : Expr} (hv : freeVars v = []
       (safeFreshFor_subst_closed hv t ht) (safeFreshFor_subst_closed hv e2 he)
   | .while_ c b, .while_ hc hb =>
     .while_ (safeFreshFor_subst_closed hv c hc) (safeFreshFor_subst_closed hv b hb)
+  | .join _ _ _ a b, .join hpy ha hb => by
+    simp only [subst]; split
+    · exact .join hpy ha (safeFreshFor_subst_closed hv b hb)
+    · exact .join hpy (safeFreshFor_subst_closed hv a ha) (safeFreshFor_subst_closed hv b hb)
+  | .jump _ args, .jump ha => .jump (safeFreshForList_subst_closed hv args ha)
   | .match_ s arms, .match_ hs ha =>
     .match_ (safeFreshFor_subst_closed hv s hs) (safeFreshForArms_subst_closed hv arms ha)
   | .makeData _ _ es, .makeData hs => .makeData (safeFreshForList_subst_closed hv es hs)
@@ -6116,6 +6473,11 @@ theorem subst_var_comm_disjoint {y x2 y2 : Ident} {v : Expr}
       subst_var_comm_disjoint hy_x2 hy_y2 hv t, subst_var_comm_disjoint hy_x2 hy_y2 hv e2]
   | .while_ c b => by
     simp [subst, subst_var_comm_disjoint hy_x2 hy_y2 hv c, subst_var_comm_disjoint hy_x2 hy_y2 hv b]
+  | .join _ _ ps a b => by
+    simp only [subst]
+    cases h1 : ps.contains x2 <;> cases h2 : ps.contains y <;>
+      simp [subst_var_comm_disjoint hy_x2 hy_y2 hv a, subst_var_comm_disjoint hy_x2 hy_y2 hv b]
+  | .jump _ args => by simp [subst, substList_var_comm_disjoint hy_x2 hy_y2 hv args]
   | .match_ s arms => by
     simp [subst, subst_var_comm_disjoint hy_x2 hy_y2 hv s,
       substArms_var_comm_disjoint hy_x2 hy_y2 hv arms]
@@ -6585,6 +6947,10 @@ def posSpecializeLoopExpr (origFn specFn : Ident) (slots : List PosSpecSlot) : E
   | .while_ c b =>
     .while_ (posSpecializeLoopExpr origFn specFn slots c)
       (posSpecializeLoopExpr origFn specFn slots b)
+  | .join isRec lbl ps a b =>
+    .join isRec lbl ps (posSpecializeLoopExpr origFn specFn slots a)
+      (posSpecializeLoopExpr origFn specFn slots b)
+  | .jump lbl args => .jump lbl (posSpecializeLoopList origFn specFn slots args)
   | .match_ s arms =>
     .match_ (posSpecializeLoopExpr origFn specFn slots s)
       (posSpecializeLoopArms origFn specFn slots arms)
@@ -6785,6 +7151,14 @@ inductive PosSpecEligible (origFn : Ident) (slots : List PosSpecSlot) (avoid : L
       PosSpecEligible origFn slots avoid c →
       PosSpecEligible origFn slots avoid b →
       PosSpecEligible origFn slots avoid (.while_ c b)
+  | join {isRec : Bool} {lbl : Ident} {ps : List Ident} {a b : Expr} :
+      (∀ z ∈ ps, z ∉ avoid) →
+      PosSpecEligible origFn slots avoid a →
+      PosSpecEligible origFn slots avoid b →
+      PosSpecEligible origFn slots avoid (.join isRec lbl ps a b)
+  | jump {lbl : Ident} {args : List Expr} :
+      PosSpecEligibleList origFn slots avoid args →
+      PosSpecEligible origFn slots avoid (.jump lbl args)
   | match_ {s : Expr} {arms : List (Pat × Expr)} :
       PosSpecEligible origFn slots avoid s →
       PosSpecEligibleArms origFn slots avoid arms →
@@ -6890,6 +7264,13 @@ inductive PosSpecRel (origFn specFn : Ident) (slots : List PosSpecSlot) : Expr �
       PosSpecRel origFn specFn slots c1 c2 →
       PosSpecRel origFn specFn slots b1 b2 →
       PosSpecRel origFn specFn slots (.while_ c1 b1) (.while_ c2 b2)
+  | join {isRec : Bool} {lbl : Ident} {ps : List Ident} {j1 j2 e1 e2 : Expr} :
+      PosSpecRel origFn specFn slots j1 j2 →
+      PosSpecRel origFn specFn slots e1 e2 →
+      PosSpecRel origFn specFn slots (.join isRec lbl ps j1 e1) (.join isRec lbl ps j2 e2)
+  | jump {lbl : Ident} {args1 args2 : List Expr} :
+      PosSpecRelList origFn specFn slots args1 args2 →
+      PosSpecRel origFn specFn slots (.jump lbl args1) (.jump lbl args2)
   | match_ {s1 s2 : Expr} {arms1 arms2 : List (Pat × Expr)} :
       PosSpecRel origFn specFn slots s1 s2 →
       PosSpecRelArms origFn specFn slots arms1 arms2 →
@@ -6971,6 +7352,9 @@ theorem PosSpecRel.refl (origFn specFn : Ident) (slots : List PosSpecSlot) :
       (PosSpecRel.refl origFn specFn slots t) (PosSpecRel.refl origFn specFn slots e2)
   | .while_ c b =>
     .while_ (PosSpecRel.refl origFn specFn slots c) (PosSpecRel.refl origFn specFn slots b)
+  | .join _ _ _ a b =>
+    .join (PosSpecRel.refl origFn specFn slots a) (PosSpecRel.refl origFn specFn slots b)
+  | .jump _ args => .jump (PosSpecRelList.refl origFn specFn slots args)
   | .match_ s arms =>
     .match_ (PosSpecRel.refl origFn specFn slots s) (PosSpecRelArms.refl origFn specFn slots arms)
   | .makeData _ _ es => .makeData (PosSpecRelList.refl origFn specFn slots es)
@@ -7014,7 +7398,7 @@ theorem posSpecRel_val_left {origFn specFn : Ident} {slots : List PosSpecSlot} {
       exact ⟨rfl, .makeData adt tag hvs2⟩
   | var _ | trap _ | block _ | specCbFlat _ _ _ _ | specCbInline1 _ _ _ _
   | apply _ _ | specSelfCall _ | applyDir _ | bin _ _ | un _ | let_ _ _
-  | if_ _ _ _ | while_ _ _ | match_ _ _ | getTag _ | cellNew _ | cellGet _
+  | if_ _ _ _ | while_ _ _ | join _ _ | jump _ | match_ _ _ | getTag _ | cellNew _ | cellGet _
   | cellSet _ _ | spawn _ | await _ | concPrim _ => cases hv1
 termination_by sizeOf e1
 
@@ -7047,7 +7431,7 @@ theorem posSpecRel_val_right {origFn specFn : Ident} {slots : List PosSpecSlot} 
       exact ⟨rfl, .makeData adt tag hvs1⟩
   | var _ | trap _ | block _ | specCbFlat _ _ _ _ | specCbInline1 _ _ _ _
   | apply _ _ | specSelfCall _ | applyDir _ | bin _ _ | un _ | let_ _ _
-  | if_ _ _ _ | while_ _ _ | match_ _ _ | getTag _ | cellNew _ | cellGet _
+  | if_ _ _ _ | while_ _ _ | join _ _ | jump _ | match_ _ _ | getTag _ | cellNew _ | cellGet _
   | cellSet _ _ | spawn _ | await _ | concPrim _ => cases hv2
 termination_by sizeOf e2
 
@@ -7279,7 +7663,20 @@ theorem freeVars_subst_var_subset (origP inlP : Ident) :
     · rcases freeVarsList_subst_var_subset origP inlP args z h2 with rfl | ⟨ha, hne⟩
       · exact Or.inl rfl
       · exact Or.inr ⟨by simp [freeVars, ha], hne⟩
-  | .applyDir _ args => fun z hz => freeVarsList_subst_var_subset origP inlP args z hz
+  | .applyDir _ args | .jump _ args => fun z hz => freeVarsList_subst_var_subset origP inlP args z hz
+  | .join _ _ ps a b => by
+    intro z hz; simp only [subst, freeVars, List.mem_append, List.mem_filter] at hz
+    rcases hz with ⟨h1, hnp⟩ | h2
+    · split at h1
+      · rename_i hp_orig
+        refine Or.inr ⟨by simp [freeVars]; exact Or.inl ⟨h1, by simpa using hnp⟩, ?_⟩
+        intro heq; subst heq; rw [hp_orig] at hnp; cases hnp
+      · rcases freeVars_subst_var_subset origP inlP a z h1 with rfl | ⟨ha, hne⟩
+        · exact Or.inl rfl
+        · exact Or.inr ⟨by simp [freeVars]; exact Or.inl ⟨ha, by simpa using hnp⟩, hne⟩
+    · rcases freeVars_subst_var_subset origP inlP b z h2 with rfl | ⟨hb, hne⟩
+      · exact Or.inl rfl
+      · exact Or.inr ⟨by simp [freeVars, hb], hne⟩
   | .bin _ a b | .while_ a b | .cellSet a b => by
     intro z hz; simp only [subst, freeVars, List.mem_append] at hz
     rcases hz with h1 | h2
@@ -7442,6 +7839,11 @@ theorem posSpecRel_subst {origFn specFn : Ident} {slots : List PosSpecSlot}
       (posSpecRel_subst hcbs x hv ht) (posSpecRel_subst hcbs x hv he)
   | while_ hc hb =>
     exact .while_ (posSpecRel_subst hcbs x hv hc) (posSpecRel_subst hcbs x hv hb)
+  | join hj he =>
+    simp only [subst]; split
+    · exact .join hj (posSpecRel_subst hcbs x hv he)
+    · exact .join (posSpecRel_subst hcbs x hv hj) (posSpecRel_subst hcbs x hv he)
+  | jump hrl => exact .jump (posSpecRelList_subst hcbs x hv hrl)
   | match_ hs ha =>
     exact .match_ (posSpecRel_subst hcbs x hv hs) (posSpecRelArms_subst hcbs x hv ha)
   | makeData hrl => exact .makeData (posSpecRelList_subst hcbs x hv hrl)
@@ -8152,6 +8554,64 @@ theorem posSpecEligible_subst_rel
         hnodupOrig hnodupSpec hinlDisjSpec (fun z hz => hnoFv z (by simp [freeVars, hz])) hc)
       (posSpecEligible_subst_rel origFn specFn slots hcbs hinitRel hinitVal hinitCl
         hnodupOrig hnodupSpec hinlDisjSpec (fun z hz => hnoFv z (by simp [freeVars, hz])) hb)
+  | @join isRec lbl ps a b hps ha hb =>
+    have hjoin : ∀ ρ (hdisj : ∀ z ∈ ps, z ∉ ρ.map Prod.fst) j e,
+        substMany ρ (.join isRec lbl ps j e) = .join isRec lbl ps (substMany ρ j) (substMany ρ e) := by
+      intro ρ hdisj j e
+      induction ρ generalizing j e with
+      | nil => rfl
+      | cons p rest ih =>
+        rcases p with ⟨x, v⟩
+        have hnotc : ps.contains x = false := by
+          cases h : ps.contains x
+          · rfl
+          · exact False.elim (hdisj x (List.contains_iff_mem.mp h) (List.mem_cons_self ..))
+        simp only [substMany, subst, hnotc, Bool.false_eq_true, ↓reduceIte]
+        exact ih (fun z hz hm => hdisj z hz (List.mem_cons_of_mem _ hm)) _ _
+    have hdisj1 : ∀ z ∈ ps, z ∉ (zipParams (posOrigParams slots) initArgs1).map Prod.fst := by
+      rw [zipParams_fst_eq hlen1]
+      exact fun z hz hm => hps z hz (posOrigParams_subset_avoid slots z hm)
+    have hdisj2 : ∀ z ∈ ps, z ∉ (zipParams (posSpecParams slots) initArgs2).map Prod.fst := by
+      rw [zipParams_fst_eq hlen2]
+      exact fun z hz hm => hps z hz (List.mem_append_right _ hm)
+    simp only [posSpecializeLoopExpr, hjoin _ hdisj1, hjoin _ hdisj2]
+    refine .join
+      (posSpecEligible_subst_rel origFn specFn slots hcbs hinitRel hinitVal hinitCl
+        hnodupOrig hnodupSpec hinlDisjSpec (fun z hz => ?_) ha)
+      (posSpecEligible_subst_rel origFn specFn slots hcbs hinitRel hinitVal hinitCl
+        hnodupOrig hnodupSpec hinlDisjSpec (fun z hz => hnoFv z (by simp [freeVars, hz])) hb)
+    by_cases hmem : z ∈ ps
+    · intro hfv_mem
+      have hspec : z ∈ (posSpecParams slots).map Prod.fst := by
+        have haux : ∀ (sl : List PosSpecSlot), z ∈ allCbFvNames sl → z ∈ (posSpecParams sl).map Prod.fst := by
+          intro sl; induction sl with
+          | nil => intro h; simp [allCbFvNames] at h
+          | cons s sr ih =>
+            intro h
+            cases s with
+            | state p =>
+              simp only [allCbFvNames] at h
+              exact List.mem_cons_of_mem _ (ih h)
+            | callback c =>
+              simp only [allCbFvNames, List.mem_append] at h
+              simp only [posSpecParams, List.map_append, List.mem_append]
+              rcases h with h1 | h2
+              · exact Or.inl h1
+              · exact Or.inr (ih h2)
+        exact haux slots hfv_mem
+      exact hps z hmem (List.mem_append_right _ hspec)
+    · exact hnoFv z (by simp [freeVars, hz, hmem])
+  | jump hargs =>
+    have hjmp : ∀ ρ lbl es, substMany ρ (.jump lbl es) = .jump lbl (es.map (substMany ρ)) := by
+      intro ρ lbl es
+      induction ρ generalizing es with
+      | nil => simp [substMany]
+      | cons p rest ih =>
+        rcases p with ⟨x, v⟩
+        simp only [substMany, subst, substList_eq_map', ih, List.map_map]; rfl
+    simp only [posSpecializeLoopExpr, hjmp]
+    exact .jump (posSpecEligibleList_subst_rel origFn specFn slots hcbs hinitRel hinitVal hinitCl
+      hnodupOrig hnodupSpec hinlDisjSpec (fun z hz => hnoFv z (by simpa [freeVars] using hz)) hargs)
   | @match_ s arms hs harms =>
     have hdisj : ∀ a ∈ arms, ∀ z ∈ patBoundNames a.1,
         z ∉ allCbOrigNames slots ++ (posSpecParams slots).map Prod.fst := by
@@ -8388,6 +8848,11 @@ theorem subst_comm_closed {x y : Ident} {vx vy : Expr}
       subst_comm_closed hne hvx hvy e2]
   | .while_ c b => by
     simp [subst, subst_comm_closed hne hvx hvy c, subst_comm_closed hne hvx hvy b]
+  | .join _ _ ps a b => by
+    simp only [subst]
+    cases h1 : ps.contains y <;> cases h2 : ps.contains x <;>
+      simp [subst_comm_closed hne hvx hvy a, subst_comm_closed hne hvx hvy b]
+  | .jump _ args => by simp [subst, substList_comm_closed hne hvx hvy args]
   | .match_ s arms => by
     simp [subst, subst_comm_closed hne hvx hvy s, substArms_comm_closed hne hvx hvy arms]
   | .makeData _ _ es => by simp [subst, substList_comm_closed hne hvx hvy es]
@@ -8712,6 +9177,44 @@ theorem posSpecRel_step_forward {Δ : AdtEnv} {Φ : FunEnv} (S : PositionalLoopS
     cases hs with
     | whileUnfold =>
       exact ⟨_, .if_ hc (.block (.cons hb (.cons (.while_ hc hb) .nil))) (.lit .unit), .whileUnfold⟩
+  | @join _ _ ps _ _ _ _ hj he =>
+    simp only [freeVars, List.append_eq_nil_iff] at he1
+    cases hs with
+    | joinStep hs1 =>
+      rcases posSpecRel_step_forward S hσ he1.2 he hs1 with ⟨e2', he', hs2⟩
+      exact ⟨.join _ _ _ _ e2', .join hj he', .joinStep hs2⟩
+    | joinVal hv1 =>
+      rcases posSpecRel_val_left he hv1 with ⟨rfl, hv2⟩
+      exact ⟨_, he, .joinVal hv2⟩
+    | joinTrap =>
+      rw [posSpecRel_trap_left he]; exact ⟨.trap _, .trap _, .joinTrap⟩
+    | joinJumpHitNonRec hvals hlen =>
+      cases he with
+      | jump hrl =>
+        rcases posSpecRelList_val_left hrl hvals with ⟨rfl, hvals2⟩
+        have hρ : ∀ p ∈ (ps.zip _ : List (Ident × Expr)), freeVars p.2 = [] := fun p hp =>
+          freeVarsList_eq_nil_iff.mp he1.2 p.2 (List.of_mem_zip hp).2
+        exact ⟨_, posSpecRel_substMany S.hcbs hρ hj, .joinJumpHitNonRec hvals2 hlen⟩
+    | joinJumpHitRec hvals hlen =>
+      cases he with
+      | jump hrl =>
+        rcases posSpecRelList_val_left hrl hvals with ⟨rfl, hvals2⟩
+        have hρ : ∀ p ∈ (ps.zip _ : List (Ident × Expr)), freeVars p.2 = [] := fun p hp =>
+          freeVarsList_eq_nil_iff.mp he1.2 p.2 (List.of_mem_zip hp).2
+        exact ⟨_, .join hj (posSpecRel_substMany S.hcbs hρ hj), .joinJumpHitRec hvals2 hlen⟩
+    | joinJumpMiss hne hvals =>
+      cases he with
+      | jump hrl =>
+        rcases posSpecRelList_val_left hrl hvals with ⟨rfl, hvals2⟩
+        exact ⟨_, .jump hrl, .joinJumpMiss hne hvals2⟩
+  | jump hrl =>
+    simp only [freeVars] at he1
+    cases hs with
+    | jumpArgs hsl =>
+      rcases posSpecRelList_step_forward S hσ he1 hrl hsl with ⟨es2', hrl', hsl2⟩
+      exact ⟨.jump _ es2', .jump hrl', .jumpArgs hsl2⟩
+    | jumpTrap htr =>
+      exact ⟨.trap _, .trap _, .jumpTrap ((posSpecRelList_firstTrap_iff hrl).mp htr)⟩
   | match_ hs_r harms =>
     simp only [freeVars, List.append_eq_nil_iff] at he1
     cases hs with
@@ -9086,6 +9589,44 @@ theorem posSpecRel_step_backward {Δ : AdtEnv} {Φ : FunEnv} (S : PositionalLoop
     cases hs2 with
     | whileUnfold =>
       exact ⟨_, .if_ hc (.block (.cons hb (.cons (.while_ hc hb) .nil))) (.lit .unit), .whileUnfold⟩
+  | @join _ _ ps _ _ _ _ hj he =>
+    simp only [freeVars, List.append_eq_nil_iff] at he1
+    cases hs2 with
+    | joinStep hs_e2 =>
+      rcases posSpecRel_step_backward S hσ he1.2 he hs_e2 with ⟨e1', he', hs_e1⟩
+      exact ⟨.join _ _ _ _ e1', .join hj he', .joinStep hs_e1⟩
+    | joinVal hv2 =>
+      rcases posSpecRel_val_right he hv2 with ⟨rfl, hv1⟩
+      exact ⟨_, he, .joinVal hv1⟩
+    | joinTrap =>
+      rw [posSpecRel_trap_right he]; exact ⟨.trap _, .trap _, .joinTrap⟩
+    | joinJumpHitNonRec hvals2 hlen =>
+      cases he with
+      | @jump _ args _ hrl =>
+        rcases posSpecRelList_val_right hrl hvals2 with ⟨rfl, hvals1⟩
+        have hρ : ∀ p ∈ ps.zip args, freeVars p.2 = [] := fun p hp =>
+          freeVarsList_eq_nil_iff.mp he1.2 p.2 (List.of_mem_zip hp).2
+        exact ⟨_, posSpecRel_substMany S.hcbs hρ hj, .joinJumpHitNonRec hvals1 hlen⟩
+    | joinJumpHitRec hvals2 hlen =>
+      cases he with
+      | @jump _ args _ hrl =>
+        rcases posSpecRelList_val_right hrl hvals2 with ⟨rfl, hvals1⟩
+        have hρ : ∀ p ∈ ps.zip args, freeVars p.2 = [] := fun p hp =>
+          freeVarsList_eq_nil_iff.mp he1.2 p.2 (List.of_mem_zip hp).2
+        exact ⟨_, .join hj (posSpecRel_substMany S.hcbs hρ hj), .joinJumpHitRec hvals1 hlen⟩
+    | joinJumpMiss hne hvals2 =>
+      cases he with
+      | jump hrl =>
+        rcases posSpecRelList_val_right hrl hvals2 with ⟨rfl, hvals1⟩
+        exact ⟨_, .jump hrl, .joinJumpMiss hne hvals1⟩
+  | jump hrl =>
+    simp only [freeVars] at he1
+    cases hs2 with
+    | jumpArgs hsl2 =>
+      rcases posSpecRelList_step_backward S hσ he1 hrl hsl2 with ⟨es1', hrl', hsl1⟩
+      exact ⟨.jump _ es1', .jump hrl', .jumpArgs hsl1⟩
+    | jumpTrap htr2 =>
+      exact ⟨.trap _, .trap _, .jumpTrap ((posSpecRelList_firstTrap_iff hrl).mpr htr2)⟩
   | match_ hs_r harms =>
     simp only [freeVars, List.append_eq_nil_iff] at he1
     cases hs2 with
@@ -9860,6 +10401,9 @@ inductive ExprCtx where
   | spawn (C : ExprCtx)
   | await (C : ExprCtx)
   | concPrimElem (op : ConcPrim) (pre : List Expr) (C : ExprCtx) (post : List Expr)
+  | joinJsBody (isRec : Bool) (lbl : Ident) (ps : List Ident) (C : ExprCtx) (body : Expr)
+  | joinBody (isRec : Bool) (lbl : Ident) (ps : List Ident) (jsBody : Expr) (C : ExprCtx)
+  | jumpElem (lbl : Ident) (pre : List Expr) (C : ExprCtx) (post : List Expr)
 
 def ExprCtx.fill : ExprCtx → Expr → Expr
   | .hole, e => e
@@ -9890,6 +10434,9 @@ def ExprCtx.fill : ExprCtx → Expr → Expr
   | .spawn C, e => .spawn (C.fill e)
   | .await C, e => .await (C.fill e)
   | .concPrimElem op pre C post, e => .concPrim op (pre ++ C.fill e :: post)
+  | .joinJsBody isRec lbl ps C body, e => .join isRec lbl ps (C.fill e) body
+  | .joinBody isRec lbl ps jsBody C, e => .join isRec lbl ps jsBody (C.fill e)
+  | .jumpElem lbl pre C post, e => .jump lbl (pre ++ C.fill e :: post)
 
 def ExprCtx.comp : ExprCtx → ExprCtx → ExprCtx
   | .hole, C2 => C2
@@ -9920,6 +10467,9 @@ def ExprCtx.comp : ExprCtx → ExprCtx → ExprCtx
   | .spawn C1, C2 => .spawn (C1.comp C2)
   | .await C1, C2 => .await (C1.comp C2)
   | .concPrimElem op pre C1 post, C2 => .concPrimElem op pre (C1.comp C2) post
+  | .joinJsBody isRec lbl ps C1 body, C2 => .joinJsBody isRec lbl ps (C1.comp C2) body
+  | .joinBody isRec lbl ps jsBody C1, C2 => .joinBody isRec lbl ps jsBody (C1.comp C2)
+  | .jumpElem lbl pre C1 post, C2 => .jumpElem lbl pre (C1.comp C2) post
 
 theorem ExprCtx.comp_fill (C1 C2 : ExprCtx) (e : Expr) :
     (C1.comp C2).fill e = C1.fill (C2.fill e) := by
@@ -9931,7 +10481,8 @@ theorem ExprCtx.comp_fill (C1 C2 : ExprCtx) (e : Expr) :
   | whileCond C _ ih | whileBody _ C ih | matchScrut C _ ih | matchArm _ _ _ C _ ih
   | tupleElem _ C _ ih | blockElem _ C _ ih | makeDataElem _ _ _ C _ ih
   | getTag C ih | cellNew C ih | cellGet C ih | cellSetL C _ ih | cellSetR _ C ih
-  | spawn C ih | await C ih | concPrimElem _ _ C _ ih =>
+  | spawn C ih | await C ih | concPrimElem _ _ C _ ih
+  | joinJsBody _ _ _ C _ ih | joinBody _ _ _ _ C ih | jumpElem _ _ C _ ih =>
     simp [ExprCtx.comp, ExprCtx.fill, ih]
 
 def CtxCloses (Γ : List Ident) (C : ExprCtx) : Prop :=
@@ -10139,6 +10690,11 @@ inductive PureLetDropRel : Expr → Expr → Prop where
   | while_ {c1 c2 b1 b2 : Expr} :
       PureLetDropRel c1 c2 → PureLetDropRel b1 b2 →
       PureLetDropRel (.while_ c1 b1) (.while_ c2 b2)
+  | join {isRec : Bool} {lbl : Ident} {ps : List Ident} {jb1 jb2 b1 b2 : Expr} :
+      PureLetDropRel jb1 jb2 → PureLetDropRel b1 b2 →
+      PureLetDropRel (.join isRec lbl ps jb1 b1) (.join isRec lbl ps jb2 b2)
+  | jump {lbl : Ident} {es1 es2 : List Expr} :
+      PureLetDropRelList es1 es2 → PureLetDropRel (.jump lbl es1) (.jump lbl es2)
   | match_ {s1 s2 : Expr} {arms1 arms2 : List (Pat × Expr)} :
       PureLetDropRel s1 s2 → PureLetDropRelArms arms1 arms2 →
       PureLetDropRel (.match_ s1 arms1) (.match_ s2 arms2)
@@ -10197,6 +10753,8 @@ theorem PureLetDropRel.refl : (e : Expr) → PureLetDropRel e e
   | .let_ _ a b => .let_ (PureLetDropRel.refl a) (PureLetDropRel.refl b)
   | .if_ c t e2 => .if_ (PureLetDropRel.refl c) (PureLetDropRel.refl t) (PureLetDropRel.refl e2)
   | .while_ c b => .while_ (PureLetDropRel.refl c) (PureLetDropRel.refl b)
+  | .join _ _ _ jb b => .join (PureLetDropRel.refl jb) (PureLetDropRel.refl b)
+  | .jump _ es => .jump (PureLetDropRelList.refl es)
   | .match_ s arms => .match_ (PureLetDropRel.refl s) (PureLetDropRelArms.refl arms)
   | .makeData _ _ es => .makeData (PureLetDropRelList.refl es)
   | .getTag a => .getTag (PureLetDropRel.refl a)
@@ -10330,6 +10888,10 @@ theorem exprCtx_pureLetDrop_congr (C : ExprCtx) {e1 e2 : Expr} (hr : PureLetDrop
   | await _ ih => exact .await ih
   | concPrimElem _ pre _ post ih =>
     exact .concPrim (pureLetDropList_append (PureLetDropRelList.refl pre) (.cons ih (PureLetDropRelList.refl post)))
+  | joinJsBody _ _ _ _ body ih => exact .join ih (PureLetDropRel.refl body)
+  | joinBody _ _ _ jsBody _ ih => exact .join (PureLetDropRel.refl jsBody) ih
+  | jumpElem _ pre _ post ih =>
+    exact .jump (pureLetDropList_append (PureLetDropRelList.refl pre) (.cons ih (PureLetDropRelList.refl post)))
 
 mutual
 theorem pureLetDrop_freeVars_subset {e1 e2 : Expr}
@@ -10366,6 +10928,12 @@ theorem pureLetDrop_freeVars_subset {e1 e2 : Expr}
     simp only [freeVars, List.mem_append, List.mem_filter] at hz ⊢
     exact hz.elim (fun h => Or.inl (pureLetDrop_freeVars_subset ha z h))
       (fun h => Or.inr ⟨pureLetDrop_freeVars_subset hb z h.1, h.2⟩)
+  | join hjb hb =>
+    intro z hz
+    simp only [freeVars, List.mem_append, List.mem_filter] at hz ⊢
+    exact hz.elim (fun h => Or.inl ⟨pureLetDrop_freeVars_subset hjb z h.1, h.2⟩)
+      (fun h => Or.inr (pureLetDrop_freeVars_subset hb z h))
+  | jump hrl => exact fun z hz => pureLetDropList_freeVars_subset hrl z hz
   | if_ hc ht he =>
     intro z hz
     simp only [freeVars, List.mem_append] at hz ⊢
@@ -10430,7 +10998,7 @@ theorem pureLetDrop_val_left {e1 e2 : Expr}
     cases hv1 with
     | makeData _ _ hvs1 => exact .makeData adt tag (pureLetDropList_val_left hrl hvs1)
   | dropPureLet _ _ _ | var _ | trap _ | block _ | apply _ _ | applyDir _
-  | bin _ _ | un _ | let_ _ _ | if_ _ _ _ | while_ _ _ | match_ _ _
+  | bin _ _ | un _ | let_ _ _ | if_ _ _ _ | while_ _ _ | join _ _ | jump _ | match_ _ _
   | getTag _ | cellNew _ | cellGet _ | cellSet _ _ | spawn _ | await _ | concPrim _ =>
     cases hv1
 termination_by sizeOf e1
@@ -10461,7 +11029,7 @@ theorem pureLetDrop_ground_left {e1 e2 : Expr}
     | makeData _ _ hgs => rw [pureLetDropList_ground_left hrl hgs]
   | dropPureLet _ _ _ | var _ | loc _ | taskRef _ | syncRef _ _ | trap _
   | lam _ | block _ | apply _ _ | applyDir _ | bin _ _ | un _
-  | let_ _ _ | if_ _ _ _ | while_ _ _ | match_ _ _ | getTag _
+  | let_ _ _ | if_ _ _ _ | while_ _ _ | join _ _ | jump _ | match_ _ _ | getTag _
   | cellNew _ | cellGet _ | cellSet _ _ | spawn _ | await _ | concPrim _ =>
     cases hg
 termination_by sizeOf e1
@@ -10494,7 +11062,7 @@ theorem pureLetDrop_isValue_ground_right {e1 e2 : Expr}
   | dropPureLet _ _ _ => cases hv1
   | loc _ | taskRef _ | syncRef _ _ | lam _ | var _ | trap _
   | block _ | apply _ _ | applyDir _ | bin _ _ | un _ | let_ _ _
-  | if_ _ _ _ | while_ _ _ | match_ _ _ | getTag _ | cellNew _
+  | if_ _ _ _ | while_ _ _ | join _ _ | jump _ | match_ _ _ | getTag _ | cellNew _
   | cellGet _ | cellSet _ _ | spawn _ | await _ | concPrim _ =>
     cases hg
 termination_by sizeOf e1
@@ -10581,6 +11149,11 @@ theorem pureLetDrop_subst (x : Ident) {v1 v2 : Expr}
       (pureLetDrop_subst x hv1 hcl1 hrv ht) (pureLetDrop_subst x hv1 hcl1 hrv he)
   | while_ hc hb =>
     exact .while_ (pureLetDrop_subst x hv1 hcl1 hrv hc) (pureLetDrop_subst x hv1 hcl1 hrv hb)
+  | join hjb hb =>
+    simp only [subst]; split
+    · exact .join hjb (pureLetDrop_subst x hv1 hcl1 hrv hb)
+    · exact .join (pureLetDrop_subst x hv1 hcl1 hrv hjb) (pureLetDrop_subst x hv1 hcl1 hrv hb)
+  | jump hrl => exact .jump (pureLetDropList_subst x hv1 hcl1 hrv hrl)
   | match_ hs ha =>
     exact .match_ (pureLetDrop_subst x hv1 hcl1 hrv hs) (pureLetDropArms_subst x hv1 hcl1 hrv ha)
   | makeData hrl => exact .makeData (pureLetDropList_subst x hv1 hcl1 hrv hrl)
@@ -10928,6 +11501,48 @@ theorem pureLetDrop_step_forward {Δ : AdtEnv} {Φ1 Φ2 : FunEnv}
     | whileUnfold =>
       exact ⟨_, σ2, .if_ hc (.block (.cons hb (.cons (.while_ hc hb) .nil))) (.lit .unit),
         hσRel, Or.inr .whileUnfold⟩
+  | @join isRec lbl ps jb1 jb2 b1 b2 hjb hb =>
+    simp only [freeVars, List.append_eq_nil_iff] at he1
+    cases hs1 with
+    | joinStep hs_b =>
+      rcases pureLetDrop_step_forward hΦenv hσCl he1.2 hσRel hb hs_b with ⟨b2', σ2', hb', hσ', hst⟩
+      rcases hst with ⟨rfl, rfl⟩ | hs2
+      · exact ⟨_, _, .join hjb hb', hσ', Or.inl ⟨rfl, rfl⟩⟩
+      · exact ⟨_, _, .join hjb hb', hσ', Or.inr (.joinStep hs2)⟩
+    | joinVal hv1 =>
+      exact ⟨_, σ2, hb, hσRel, Or.inr (.joinVal (pureLetDrop_val_left hb hv1))⟩
+    | joinTrap =>
+      rw [pureLetDrop_trap_left hb]; exact ⟨.trap _, σ2, .trap _, hσRel, Or.inr .joinTrap⟩
+    | joinJumpHitNonRec hvs1 hlen1 =>
+      cases hb with
+      | @jump _ _ es2 hrl =>
+        have hvs2 := pureLetDropList_val_left hrl hvs1
+        have hlen2 : es2.length = ps.length := by rw [← pureLetDropList_length_eq hrl, hlen1]
+        have hcl1 := freeVarsList_eq_nil_iff.mp he1.2
+        refine ⟨_, σ2, ?_, hσRel, Or.inr (.joinJumpHitNonRec hvs2 hlen2)⟩
+        exact pureLetDrop_substMany_zip ps hvs1 hcl1 hrl hjb
+    | joinJumpHitRec hvs1 hlen1 =>
+      cases hb with
+      | @jump _ _ es2 hrl =>
+        have hvs2 := pureLetDropList_val_left hrl hvs1
+        have hlen2 : es2.length = ps.length := by rw [← pureLetDropList_length_eq hrl, hlen1]
+        have hcl1 := freeVarsList_eq_nil_iff.mp he1.2
+        refine ⟨_, σ2, .join hjb ?_, hσRel, Or.inr (.joinJumpHitRec hvs2 hlen2)⟩
+        exact pureLetDrop_substMany_zip ps hvs1 hcl1 hrl hjb
+    | joinJumpMiss hne hvs1 =>
+      cases hb with
+      | jump hrl =>
+        exact ⟨_, σ2, .jump hrl, hσRel, Or.inr (.joinJumpMiss hne (pureLetDropList_val_left hrl hvs1))⟩
+  | jump hrl =>
+    simp only [freeVars] at he1
+    cases hs1 with
+    | jumpArgs hsl1 =>
+      rcases pureLetDropList_step_forward hΦenv hσCl he1 hσRel hrl hsl1 with ⟨es2', σ2', hrl', hσ', hst⟩
+      rcases hst with ⟨rfl, rfl⟩ | hsl2
+      · exact ⟨_, _, .jump hrl', hσ', Or.inl ⟨rfl, rfl⟩⟩
+      · exact ⟨_, _, .jump hrl', hσ', Or.inr (.jumpArgs hsl2)⟩
+    | jumpTrap htr =>
+      exact ⟨.trap _, σ2, .trap _, hσRel, Or.inr (.jumpTrap (pureLetDropList_firstTrap_left hrl htr))⟩
   | match_ hs_r harms =>
     simp only [freeVars, List.append_eq_nil_iff] at he1
     cases hs1 with
@@ -11146,7 +11761,7 @@ theorem pureLetDrop_val_right_step_or_val {Δ : AdtEnv} {Φ1 : FunEnv} (σ1 : St
       · exact Or.inl (.makeData adt tag hvs1)
       · exact Or.inr ⟨.makeData adt tag es1', .makeDataStep hsl, by simp +arith; omega, .makeData hrl'⟩
   | var _ | trap _ | block _ | apply _ _ | applyDir _ | bin _ _ | un _
-  | let_ _ _ | if_ _ _ _ | while_ _ _ | match_ _ _ | getTag _ | cellNew _
+  | let_ _ _ | if_ _ _ _ | while_ _ _ | join _ _ | jump _ | match_ _ _ | getTag _ | cellNew _
   | cellGet _ | cellSet _ _ | spawn _ | await _ | concPrim _ =>
     cases hv2
 termination_by sizeOf e1
@@ -11182,6 +11797,25 @@ theorem pureLetDrop_trap_right_step_or_trap {Δ : AdtEnv} {Φ1 : FunEnv} (σ1 : 
     refine Or.inr ⟨b1, ?_, by simp +arith, hb⟩
     have hs := Step.letVal (Δ := Δ) (Φ := Φ1) (pool := emptyPool) (x := x) (e2 := b1) (σ := σ1) hv_rhs
     rwa [subst_not_mem_freeVars b1 hxnot] at hs
+
+theorem pureLetDrop_jump_right_step_or_jump {Δ : AdtEnv} {Φ1 : FunEnv} (σ1 : Store)
+    {e1 : Expr} {lbl : Ident} {args2 : List Expr} (hcl : freeVars e1 = [])
+    (hr : PureLetDropRel e1 (.jump lbl args2)) (hvs2 : ∀ v ∈ args2, IsValue v) :
+    (∃ args1, e1 = .jump lbl args1 ∧ (∀ v ∈ args1, IsValue v) ∧ PureLetDropRelList args1 args2) ∨
+    ∃ e1', Step Δ Φ1 emptyPool e1 σ1 e1' σ1 .none ∧
+      sizeOf e1' < sizeOf e1 ∧ PureLetDropRel e1' (.jump lbl args2) := by
+  cases hr with
+  | @dropPureLet x rhs b1 _ hpure hxnot hb =>
+    simp only [freeVars, List.append_eq_nil_iff] at hcl
+    have hv_rhs : IsValue rhs := openPureVal_closed_isValue hcl.1 hpure
+    refine Or.inr ⟨b1, ?_, by simp +arith, hb⟩
+    have hs := Step.letVal (Δ := Δ) (Φ := Φ1) (pool := emptyPool) (x := x) (e2 := b1) (σ := σ1) hv_rhs
+    rwa [subst_not_mem_freeVars b1 hxnot] at hs
+  | @jump _ args1 _ hrl =>
+    simp only [freeVars] at hcl
+    rcases pureLetDropList_val_right_step_or_val σ1 hcl hrl hvs2 with hvs1 | ⟨args1', hsl, hsz, hrl'⟩
+    · exact Or.inl ⟨args1, rfl, hvs1, hrl⟩
+    · exact Or.inr ⟨.jump lbl args1', .jumpArgs hsl, by simp +arith; omega, .jump hrl'⟩
 
 theorem pureLetDropList_firstTrap_right_step_or_trap {Δ : AdtEnv} {Φ1 : FunEnv} (σ1 : Store)
     {es1 es2 : List Expr} {t : Trap}
@@ -11615,6 +12249,91 @@ theorem pureLetDrop_step_backward {Δ : AdtEnv} {Φ1 Φ2 : FunEnv}
     | whileUnfold =>
       exact ⟨_, σ1, .if_ hc (.block (.cons hb (.cons (.while_ hc hb) .nil))) (.lit .unit),
         hσRel, .single .whileUnfold⟩
+  | @join isRec lbl ps jb1 jb2 b1 b2 hjb hb =>
+    have he1_orig := he1
+    simp only [freeVars, List.append_eq_nil_iff] at he1
+    cases hs2 with
+    | joinStep hs_b2 =>
+      rcases pureLetDrop_step_backward hΦenv hΦ1cl hσCl he1.2 hσRel hb hs_b2 with ⟨b1', σ1', hb', hσ', hsteps_b⟩
+      exact ⟨.join isRec lbl ps jb1 b1', σ1', .join hjb hb', hσ',
+        Steps.liftCongr (fun u => .join isRec lbl ps jb1 u) (fun hs => .joinStep hs) hsteps_b⟩
+    | joinVal hv2 =>
+      rcases pureLetDrop_val_right_step_or_val σ1 he1.2 hb hv2 with hv1 | ⟨b1_m, hs_m, hsz, hb_m⟩
+      · exact ⟨b1, σ1, hb, hσRel, .single (.joinVal hv1)⟩
+      · have hs_j : Step Δ Φ1 emptyPool (.join isRec lbl ps jb1 b1) σ1 (.join isRec lbl ps jb1 b1_m) σ1 .none :=
+          .joinStep hs_m
+        rcases step_preserves_closed hΦ1cl hσCl he1_orig hs_j with ⟨hcl_m, _⟩
+        have _ : sizeOf (Expr.join isRec lbl ps jb1 b1_m) < sizeOf (Expr.join isRec lbl ps jb1 b1) := by
+          simp +arith; omega
+        rcases pureLetDrop_step_backward hΦenv hΦ1cl hσCl hcl_m hσRel (.join hjb hb_m) (.joinVal hv2) with
+          ⟨e1', σ1', hr', hσ', hsteps⟩
+        exact ⟨e1', σ1', hr', hσ', .trans hs_j hsteps⟩
+    | joinTrap =>
+      rcases pureLetDrop_trap_right_step_or_trap σ1 he1.2 hb with rfl | ⟨b1_m, hs_m, hsz, hb_m⟩
+      · exact ⟨.trap _, σ1, .trap _, hσRel, .single .joinTrap⟩
+      · have hs_j : Step Δ Φ1 emptyPool (.join isRec lbl ps jb1 b1) σ1 (.join isRec lbl ps jb1 b1_m) σ1 .none :=
+          .joinStep hs_m
+        rcases step_preserves_closed hΦ1cl hσCl he1_orig hs_j with ⟨hcl_m, _⟩
+        have _ : sizeOf (Expr.join isRec lbl ps jb1 b1_m) < sizeOf (Expr.join isRec lbl ps jb1 b1) := by
+          simp +arith; omega
+        rcases pureLetDrop_step_backward hΦenv hΦ1cl hσCl hcl_m hσRel (.join hjb hb_m) .joinTrap with
+          ⟨e1', σ1', hr', hσ', hsteps⟩
+        exact ⟨e1', σ1', hr', hσ', .trans hs_j hsteps⟩
+    | joinJumpHitNonRec hvs2 hlen2 =>
+      rcases pureLetDrop_jump_right_step_or_jump σ1 he1.2 hb hvs2 with ⟨args1, rfl, hvs1, hrl⟩ | ⟨b1_m, hs_m, hsz, hb_m⟩
+      · have hlen1 : args1.length = ps.length := by rw [pureLetDropList_length_eq hrl, hlen2]
+        have hcl1 := freeVarsList_eq_nil_iff.mp he1.2
+        refine ⟨_, σ1, ?_, hσRel, .single (.joinJumpHitNonRec hvs1 hlen1)⟩
+        exact pureLetDrop_substMany_zip ps hvs1 hcl1 hrl hjb
+      · have hs_j : Step Δ Φ1 emptyPool (.join false lbl ps jb1 b1) σ1 (.join false lbl ps jb1 b1_m) σ1 .none :=
+          .joinStep hs_m
+        rcases step_preserves_closed hΦ1cl hσCl he1_orig hs_j with ⟨hcl_m, _⟩
+        have _ : sizeOf (Expr.join false lbl ps jb1 b1_m) < sizeOf (Expr.join false lbl ps jb1 b1) := by
+          simp +arith; omega
+        rcases pureLetDrop_step_backward hΦenv hΦ1cl hσCl hcl_m hσRel (.join hjb hb_m) (.joinJumpHitNonRec hvs2 hlen2) with
+          ⟨e1', σ1', hr', hσ', hsteps⟩
+        exact ⟨e1', σ1', hr', hσ', .trans hs_j hsteps⟩
+    | joinJumpHitRec hvs2 hlen2 =>
+      rcases pureLetDrop_jump_right_step_or_jump σ1 he1.2 hb hvs2 with ⟨args1, rfl, hvs1, hrl⟩ | ⟨b1_m, hs_m, hsz, hb_m⟩
+      · have hlen1 : args1.length = ps.length := by rw [pureLetDropList_length_eq hrl, hlen2]
+        have hcl1 := freeVarsList_eq_nil_iff.mp he1.2
+        refine ⟨_, σ1, .join hjb ?_, hσRel, .single (.joinJumpHitRec hvs1 hlen1)⟩
+        exact pureLetDrop_substMany_zip ps hvs1 hcl1 hrl hjb
+      · have hs_j : Step Δ Φ1 emptyPool (.join true lbl ps jb1 b1) σ1 (.join true lbl ps jb1 b1_m) σ1 .none :=
+          .joinStep hs_m
+        rcases step_preserves_closed hΦ1cl hσCl he1_orig hs_j with ⟨hcl_m, _⟩
+        have _ : sizeOf (Expr.join true lbl ps jb1 b1_m) < sizeOf (Expr.join true lbl ps jb1 b1) := by
+          simp +arith; omega
+        rcases pureLetDrop_step_backward hΦenv hΦ1cl hσCl hcl_m hσRel (.join hjb hb_m) (.joinJumpHitRec hvs2 hlen2) with
+          ⟨e1', σ1', hr', hσ', hsteps⟩
+        exact ⟨e1', σ1', hr', hσ', .trans hs_j hsteps⟩
+    | joinJumpMiss hne hvs2 =>
+      rcases pureLetDrop_jump_right_step_or_jump σ1 he1.2 hb hvs2 with ⟨args1, rfl, hvs1, hrl⟩ | ⟨b1_m, hs_m, hsz, hb_m⟩
+      · exact ⟨.jump _ args1, σ1, .jump hrl, hσRel, .single (.joinJumpMiss hne hvs1)⟩
+      · have hs_j : Step Δ Φ1 emptyPool (.join isRec lbl ps jb1 b1) σ1 (.join isRec lbl ps jb1 b1_m) σ1 .none :=
+          .joinStep hs_m
+        rcases step_preserves_closed hΦ1cl hσCl he1_orig hs_j with ⟨hcl_m, _⟩
+        have _ : sizeOf (Expr.join isRec lbl ps jb1 b1_m) < sizeOf (Expr.join isRec lbl ps jb1 b1) := by
+          simp +arith; omega
+        rcases pureLetDrop_step_backward hΦenv hΦ1cl hσCl hcl_m hσRel (.join hjb hb_m) (.joinJumpMiss hne hvs2) with
+          ⟨e1', σ1', hr', hσ', hsteps⟩
+        exact ⟨e1', σ1', hr', hσ', .trans hs_j hsteps⟩
+  | @jump lbl es1 es2 hrl =>
+    simp only [freeVars] at he1
+    cases hs2 with
+    | jumpArgs hsl2 =>
+      rcases pureLetDropList_step_backward hΦenv hΦ1cl hσCl he1 hσRel hrl hsl2 with
+        ⟨es1', σ1', hrl', hσ', hsteps_l⟩
+      exact ⟨.jump lbl es1', σ1', .jump hrl', hσ', hsteps_l (fun hsl => .jumpArgs hsl)⟩
+    | jumpTrap htr2 =>
+      rcases pureLetDropList_firstTrap_right_step_or_trap σ1 he1 hrl htr2 with htr1 | ⟨es1_m, hsl_m, hsz, hrl_m⟩
+      · exact ⟨.trap _, σ1, .trap _, hσRel, .single (.jumpTrap htr1)⟩
+      · have hs_jp : Step Δ Φ1 emptyPool (.jump lbl es1) σ1 (.jump lbl es1_m) σ1 .none := .jumpArgs hsl_m
+        rcases step_preserves_closed hΦ1cl hσCl (by simpa [freeVars] using he1) hs_jp with ⟨hcl_m, _⟩
+        have _ : sizeOf (Expr.jump lbl es1_m) < sizeOf (Expr.jump lbl es1) := by simp +arith; omega
+        rcases pureLetDrop_step_backward hΦenv hΦ1cl hσCl hcl_m hσRel (.jump hrl_m) (.jumpTrap htr2) with
+          ⟨e1', σ1', hr', hσ', hsteps⟩
+        exact ⟨e1', σ1', hr', hσ', .trans hs_jp hsteps⟩
   | @match_ s1 s2 arms1 arms2 hs_r harms =>
     simp only [freeVars, List.append_eq_nil_iff] at he1
     cases hs2 with
@@ -12022,9 +12741,51 @@ theorem returned_closure_dead_let_ctxObsEquiv :
 
 /-! ### 10.1 Active Evaluation Contexts & Recursive Function-Body `ObsEquiv` Congruence (`recFunBody_obsEquiv_congr`) -/
 
-/-- General 1-hole deterministic active evaluation context `K : Expr → Expr`. -/
+/-- A ready join-point jump whose arguments are all evaluated values. -/
+def IsJumpVal (e : Expr) : Prop :=
+  ∃ lbl args, e = .jump lbl args ∧ ∀ a ∈ args, IsValue a
+
+/-- Sequential evaluation results: values, traps, or ready join-point jumps. -/
+def IsResult (e : Expr) : Prop :=
+  IsTerminal e ∨ IsJumpVal e
+
+theorem isJumpVal_no_step {Δ : AdtEnv} {Φ : FunEnv} {pool : ConcPool}
+    {e e' : Expr} {σ σ' : Store} {eff : ConcEff}
+    (hj : IsJumpVal e) (hs : Step Δ Φ pool e σ e' σ' eff) : False := by
+  rcases hj with ⟨lbl, args, rfl, hvs⟩
+  cases hs with
+  | jumpArgs hsl => exact isValueList_no_step hvs hsl
+  | jumpTrap htr => exact isValueList_no_trap hvs htr
+
+theorem isResult_no_step {Δ : AdtEnv} {Φ : FunEnv} {pool : ConcPool}
+    {out e' : Expr} {σ σ' : Store} {eff : ConcEff}
+    (hres : IsResult out) (hs : Step Δ Φ pool out σ e' σ' eff) : False := by
+  rcases hres with ht | hj
+  · exact isTerminal_no_step ht hs
+  · exact isJumpVal_no_step hj hs
+
+theorem steps_result_det {Δ : AdtEnv} {Φ : FunEnv}
+    {e out1 out2 : Expr} {σ σ1 σ2 : Store}
+    (h1 : Steps Δ Φ e σ out1 σ1) (hr1 : IsResult out1)
+    (h2 : Steps Δ Φ e σ out2 σ2) (hr2 : IsResult out2) :
+    out1 = out2 ∧ σ1 = σ2 := by
+  induction h1 with
+  | refl =>
+    cases h2 with
+    | refl => exact ⟨rfl, rfl⟩
+    | trans hs _ => exact False.elim (isResult_no_step hr1 hs)
+  | trans hs1 _ ih =>
+    cases h2 with
+    | refl => exact False.elim (isResult_no_step hr2 hs1)
+    | trans hs2 h2' =>
+      rcases step_det hs1 hs2 with ⟨rfl, rfl⟩
+      exact ih hr1 h2'
+
+/-- General 1-hole deterministic proper active evaluation context `K : Expr → Expr`
+    (non-identity, non-join-capturing: ready jumps are stuck in `K`). -/
 structure IsActiveCtx (Δ : AdtEnv) (K : Expr → Expr) : Prop where
   notTerm : ∀ {x : Expr}, ¬ IsTerminal x → ¬ IsTerminal (K x)
+  notJump : ∀ {x : Expr}, ¬ IsTerminal x → ¬ IsJumpVal (K x)
   step    : ∀ {Φ : FunEnv} {a a' : Expr} {s s' : Store},
               Step Δ Φ emptyPool a s a' s' .none → Step Δ Φ emptyPool (K a) s (K a') s' .none
   invert  : ∀ {Φ : FunEnv} {x y : Expr} {s s' : Store},
@@ -12033,17 +12794,11 @@ structure IsActiveCtx (Δ : AdtEnv) (K : Expr → Expr) : Prop where
   trap    : ∀ (Φ : FunEnv) (t : Trap) (s : Store), Steps Δ Φ (K (.trap t)) s (.trap t) s
   fvSub   : ∀ (x : Expr) (z : Ident), z ∈ freeVars x → z ∈ freeVars (K x)
 
-theorem IsActiveCtx.id (Δ : AdtEnv) : IsActiveCtx Δ (fun x => x) where
-  notTerm h := h
-  step hs := hs
-  invert _ hs := ⟨_, rfl, hs⟩
-  trap _ t s := .refl (.trap t) s
-  fvSub _ _ hz := hz
-
 theorem IsActiveCtx.comp {Δ : AdtEnv} {K1 K2 : Expr → Expr}
     (h1 : IsActiveCtx Δ K1) (h2 : IsActiveCtx Δ K2) :
     IsActiveCtx Δ (fun x => K1 (K2 x)) where
   notTerm hnt := h1.notTerm (h2.notTerm hnt)
+  notJump hnt := h1.notJump (h2.notTerm hnt)
   step hs := h1.step (h2.step hs)
   invert hnt hs := by
     rcases h1.invert (h2.notTerm hnt) hs with ⟨m, rfl, hsm⟩
@@ -12053,8 +12808,8 @@ theorem IsActiveCtx.comp {Δ : AdtEnv} {K1 K2 : Expr → Expr}
     Steps.append (Steps.liftCongr K1 h1.step (h2.trap Φ t s)) (h1.trap Φ t s)
   fvSub x z hz := h1.fvSub (K2 x) z (h2.fvSub x z hz)
 
-theorem activeCtx_steps_terminal_iff {Δ : AdtEnv} {Φ : FunEnv} {K : Expr → Expr}
-    (hK : IsActiveCtx Δ K) {x out : Expr} {s s' : Store} (hout : IsTerminal out) :
+theorem activeCtx_steps_result_iff {Δ : AdtEnv} {Φ : FunEnv} {K : Expr → Expr}
+    (hK : IsActiveCtx Δ K) {x out : Expr} {s s' : Store} (hout : IsResult out) :
     Steps Δ Φ (K x) s out s' ↔
       (∃ t, out = .trap t ∧ Steps Δ Φ x s (.trap t) s') ∨
       (∃ v sm, IsValue v ∧ Steps Δ Φ x s v sm ∧ Steps Δ Φ (K v) sm out s') := by
@@ -12068,16 +12823,18 @@ theorem activeCtx_steps_terminal_iff {Δ : AdtEnv} {Φ : FunEnv} {K : Expr → E
       by_cases htx : IsTerminal x
       · rcases htx with hv | ⟨t, rfl⟩
         · exact Or.inr ⟨x, s0, hv, .refl _ _, .refl _ _⟩
-        · rcases steps_terminal_det (Steps.refl (K (.trap t)) s0) hout (hK.trap Φ t s0) (Or.inr ⟨t, rfl⟩) with ⟨hout_eq, _⟩
+        · rcases steps_result_det (Steps.refl (K (.trap t)) s0) hout (hK.trap Φ t s0) (Or.inl (Or.inr ⟨t, rfl⟩)) with ⟨hout_eq, _⟩
           exact Or.inl ⟨t, hout_eq, .refl _ _⟩
-      · exact False.elim (hK.notTerm htx hout)
+      · rcases hout with ht | hj
+        · exact False.elim (hK.notTerm htx ht)
+        · exact False.elim (hK.notJump htx hj)
     | trans hs hrest ih =>
       rename_i _ _ out0 s0 _ _
       subst heq
       by_cases htx : IsTerminal x
       · rcases htx with hv | ⟨t, rfl⟩
         · exact Or.inr ⟨x, s0, hv, .refl _ _, .trans hs hrest⟩
-        · rcases steps_terminal_det (.trans hs hrest) hout (hK.trap Φ t s0) (Or.inr ⟨t, rfl⟩) with ⟨hout_eq, hs_eq⟩
+        · rcases steps_result_det (.trans hs hrest) hout (hK.trap Φ t s0) (Or.inl (Or.inr ⟨t, rfl⟩)) with ⟨hout_eq, hs_eq⟩
           subst hs_eq
           exact Or.inl ⟨t, hout_eq, .refl _ _⟩
       · rcases hK.invert htx hs with ⟨x', rfl, hsx⟩
@@ -12088,15 +12845,33 @@ theorem activeCtx_steps_terminal_iff {Δ : AdtEnv} {Φ : FunEnv} {K : Expr → E
     · exact Steps.append (Steps.liftCongr K hK.step htr) (hK.trap Φ t s')
     · exact Steps.append (Steps.liftCongr K hK.step hsv) hkv
 
+theorem activeCtx_steps_terminal_iff {Δ : AdtEnv} {Φ : FunEnv} {K : Expr → Expr}
+    (hK : IsActiveCtx Δ K) {x out : Expr} {s s' : Store} (hout : IsTerminal out) :
+    Steps Δ Φ (K x) s out s' ↔
+      (∃ t, out = .trap t ∧ Steps Δ Φ x s (.trap t) s') ∨
+      (∃ v sm, IsValue v ∧ Steps Δ Φ x s v sm ∧ Steps Δ Φ (K v) sm out s') :=
+  activeCtx_steps_result_iff hK (Or.inl hout)
+
 /-- Observational equivalence on closed heaps (`ClosedStore σ`, preserved across all `Steps`
-    under `ClosedFunEnv Φ`). Required for binder α-renaming so `cellGet` never yields open closures. -/
+    under `ClosedFunEnv Φ`) across all irreducible sequential results (`IsValue`, `Trap`, and
+    ready join-point `jump`s). Required for binder α-renaming and compositional `join` contexts. -/
 def ClosedObsEquiv (Δ : AdtEnv) (Φ1 Φ2 : FunEnv) (e1 e2 : Expr) : Prop :=
-  ∀ σ σ' out, ClosedStore σ → IsTerminal out →
+  ∀ σ σ' out, ClosedStore σ → IsResult out →
     (Steps Δ Φ1 e1 σ out σ' ↔ Steps Δ Φ2 e2 σ out σ')
 
-theorem ClosedObsEquiv.of_obsEquiv {Δ : AdtEnv} {Φ1 Φ2 : FunEnv} {e1 e2 : Expr}
-    (h : ObsEquiv Δ Φ1 Φ2 e1 e2) : ClosedObsEquiv Δ Φ1 Φ2 e1 e2 :=
-  fun σ σ' out _ hout => h σ σ' out hout
+theorem closedObsEquiv_of_det_step {Δ : AdtEnv} {Φ : FunEnv} {e1 e2 : Expr}
+    (hstep : ∀ σ, Step Δ Φ emptyPool e1 σ e2 σ .none) :
+    ClosedObsEquiv Δ Φ Φ e1 e2 := by
+  intro σ σ' out _ hout
+  constructor
+  · intro h
+    cases h with
+    | refl => exact False.elim (isResult_no_step hout (hstep σ))
+    | trans hs hrest =>
+      rcases step_det hs (hstep σ) with ⟨rfl, rfl⟩
+      exact hrest
+  · intro h
+    exact .trans (hstep σ) h
 
 theorem ClosedObsEquiv.refl (Δ : AdtEnv) (Φ : FunEnv) (e : Expr) : ClosedObsEquiv Δ Φ Φ e e :=
   fun _ _ _ _ _ => Iff.rfl
@@ -12114,14 +12889,133 @@ theorem activeCtx_closedObsEquiv_congr {Δ : AdtEnv} {Φ : FunEnv} {K : Expr →
     (hK : IsActiveCtx Δ K) {e1 e2 : Expr} (heq : ClosedObsEquiv Δ Φ Φ e1 e2) :
     ClosedObsEquiv Δ Φ Φ (K e1) (K e2) := by
   intro s s' out hs hout
-  rw [activeCtx_steps_terminal_iff hK hout, activeCtx_steps_terminal_iff hK hout]
+  rw [activeCtx_steps_result_iff hK hout, activeCtx_steps_result_iff hK hout]
   constructor
   · rintro (⟨t, rfl, htr⟩ | ⟨v, sm, hv, hsv, hkv⟩)
-    · exact Or.inl ⟨t, rfl, (heq s s' (.trap t) hs (Or.inr ⟨t, rfl⟩)).mp htr⟩
-    · exact Or.inr ⟨v, sm, hv, (heq s sm v hs (Or.inl hv)).mp hsv, hkv⟩
+    · exact Or.inl ⟨t, rfl, (heq s s' (.trap t) hs (Or.inl (Or.inr ⟨t, rfl⟩))).mp htr⟩
+    · exact Or.inr ⟨v, sm, hv, (heq s sm v hs (Or.inl (Or.inl hv))).mp hsv, hkv⟩
   · rintro (⟨t, rfl, htr⟩ | ⟨v, sm, hv, hsv, hkv⟩)
-    · exact Or.inl ⟨t, rfl, (heq s s' (.trap t) hs (Or.inr ⟨t, rfl⟩)).mpr htr⟩
-    · exact Or.inr ⟨v, sm, hv, (heq s sm v hs (Or.inl hv)).mpr hsv, hkv⟩
+    · exact Or.inl ⟨t, rfl, (heq s s' (.trap t) hs (Or.inl (Or.inr ⟨t, rfl⟩))).mpr htr⟩
+    · exact Or.inr ⟨v, sm, hv, (heq s sm v hs (Or.inl (Or.inl hv))).mpr hsv, hkv⟩
+
+/-- General 1-hole deterministic active context possibly enclosing `join` frames (or identity). -/
+private structure IsJoinActiveCtx (Δ : AdtEnv) (K : Expr → Expr) : Prop where
+  notRes : ∀ {x : Expr}, ¬ IsResult x → ¬ IsResult (K x)
+  step   : ∀ {Φ : FunEnv} {a a' : Expr} {s s' : Store},
+             Step Δ Φ emptyPool a s a' s' .none → Step Δ Φ emptyPool (K a) s (K a') s' .none
+  invert : ∀ {Φ : FunEnv} {x y : Expr} {s s' : Store},
+             ¬ IsResult x → Step Δ Φ emptyPool (K x) s y s' .none →
+             ∃ x', y = K x' ∧ Step Δ Φ emptyPool x s x' s' .none
+  trap   : ∀ (Φ : FunEnv) (t : Trap) (s : Store), Steps Δ Φ (K (.trap t)) s (.trap t) s
+  fvSub  : ∀ (x : Expr) (z : Ident), z ∈ freeVars x → z ∈ freeVars (K x)
+
+private theorem IsJoinActiveCtx.id (Δ : AdtEnv) : IsJoinActiveCtx Δ (fun x => x) where
+  notRes h := h
+  step hs := hs
+  invert _ hs := ⟨_, rfl, hs⟩
+  trap _ t s := .refl (.trap t) s
+  fvSub _ _ hz := hz
+
+private theorem IsJoinActiveCtx.comp {Δ : AdtEnv} {K1 K2 : Expr → Expr}
+    (h1 : IsJoinActiveCtx Δ K1) (h2 : IsJoinActiveCtx Δ K2) :
+    IsJoinActiveCtx Δ (fun x => K1 (K2 x)) where
+  notRes hnr := h1.notRes (h2.notRes hnr)
+  step hs := h1.step (h2.step hs)
+  invert hnr hs := by
+    rcases h1.invert (h2.notRes hnr) hs with ⟨m, rfl, hsm⟩
+    rcases h2.invert hnr hsm with ⟨x', rfl, hsx⟩
+    exact ⟨x', rfl, hsx⟩
+  trap Φ t s :=
+    Steps.append (Steps.liftCongr K1 h1.step (h2.trap Φ t s)) (h1.trap Φ t s)
+  fvSub x z hz := h1.fvSub (K2 x) z (h2.fvSub x z hz)
+
+private theorem IsActiveCtx.toJoin {Δ : AdtEnv} {K : Expr → Expr}
+    (hK : IsActiveCtx Δ K) : IsJoinActiveCtx Δ K where
+  notRes hnr hres := by
+    have hnt : ¬ IsTerminal _ := fun ht => hnr (Or.inl ht)
+    rcases hres with ht | hj
+    · exact hK.notTerm hnt ht
+    · exact hK.notJump hnt hj
+  step hs := hK.step hs
+  invert hnr hs := hK.invert (fun ht => hnr (Or.inl ht)) hs
+  trap := hK.trap
+  fvSub := hK.fvSub
+
+private theorem isJoinActiveCtx_join (Δ : AdtEnv) (isRec : Bool) (lbl : Ident)
+    (ps : List Ident) (jsBody : Expr) :
+    IsJoinActiveCtx Δ (fun x => .join isRec lbl ps jsBody x) where
+  notRes _ hres := by
+    rcases hres with (hv | ⟨_, htr⟩) | ⟨_, _, hj, _⟩
+    · cases hv
+    · cases htr
+    · cases hj
+  step hs := .joinStep hs
+  invert hnr hs := by
+    cases hs with
+    | joinStep hs1 => exact ⟨_, rfl, hs1⟩
+    | joinVal hv => exact False.elim (hnr (Or.inl (Or.inl hv)))
+    | joinTrap => exact False.elim (hnr (Or.inl (Or.inr ⟨_, rfl⟩)))
+    | joinJumpHitNonRec hvs _ => exact False.elim (hnr (Or.inr ⟨_, _, rfl, hvs⟩))
+    | joinJumpHitRec hvs _ => exact False.elim (hnr (Or.inr ⟨_, _, rfl, hvs⟩))
+    | joinJumpMiss _ hvs => exact False.elim (hnr (Or.inr ⟨_, _, rfl, hvs⟩))
+  trap _ _ s := .single .joinTrap
+  fvSub _ _ hz := by simp [freeVars, hz]
+
+private theorem joinActiveCtx_steps_result_iff {Δ : AdtEnv} {Φ : FunEnv} {K : Expr → Expr}
+    (hK : IsJoinActiveCtx Δ K) {x out : Expr} {s s' : Store} (hout : IsResult out) :
+    Steps Δ Φ (K x) s out s' ↔
+      (∃ t, out = .trap t ∧ Steps Δ Φ x s (.trap t) s') ∨
+      (∃ v sm, IsValue v ∧ Steps Δ Φ x s v sm ∧ Steps Δ Φ (K v) sm out s') ∨
+      (∃ lbl args sm, (∀ a ∈ args, IsValue a) ∧ Steps Δ Φ x s (.jump lbl args) sm ∧
+        Steps Δ Φ (K (.jump lbl args)) sm out s') := by
+  constructor
+  · intro h
+    generalize heq : K x = kx at h
+    induction h generalizing x with
+    | refl =>
+      rename_i _ s0
+      subst heq
+      by_cases hrx : IsResult x
+      · rcases hrx with (hv | ⟨t, rfl⟩) | ⟨lbl, args, rfl, hvs⟩
+        · exact Or.inr (Or.inl ⟨x, s0, hv, .refl _ _, .refl _ _⟩)
+        · rcases steps_result_det (Steps.refl (K (.trap t)) s0) hout (hK.trap Φ t s0) (Or.inl (Or.inr ⟨t, rfl⟩)) with ⟨hout_eq, _⟩
+          exact Or.inl ⟨t, hout_eq, .refl _ _⟩
+        · exact Or.inr (Or.inr ⟨lbl, args, s0, hvs, .refl _ _, .refl _ _⟩)
+      · exact False.elim (hK.notRes hrx hout)
+    | trans hs hrest ih =>
+      rename_i _ _ out0 s0 _ _
+      subst heq
+      by_cases hrx : IsResult x
+      · rcases hrx with (hv | ⟨t, rfl⟩) | ⟨lbl, args, rfl, hvs⟩
+        · exact Or.inr (Or.inl ⟨x, s0, hv, .refl _ _, .trans hs hrest⟩)
+        · rcases steps_result_det (.trans hs hrest) hout (hK.trap Φ t s0) (Or.inl (Or.inr ⟨t, rfl⟩)) with ⟨hout_eq, hs_eq⟩
+          subst hs_eq
+          exact Or.inl ⟨t, hout_eq, .refl _ _⟩
+        · exact Or.inr (Or.inr ⟨lbl, args, s0, hvs, .refl _ _, .trans hs hrest⟩)
+      · rcases hK.invert hrx hs with ⟨x', rfl, hsx⟩
+        rcases ih hout rfl with ⟨t, rfl, htr⟩ | ⟨v, sm, hv, hsv, hkv⟩ | ⟨lbl, args, sm, hvs, hsj, hkj⟩
+        · exact Or.inl ⟨t, rfl, .trans hsx htr⟩
+        · exact Or.inr (Or.inl ⟨v, sm, hv, .trans hsx hsv, hkv⟩)
+        · exact Or.inr (Or.inr ⟨lbl, args, sm, hvs, .trans hsx hsj, hkj⟩)
+  · rintro (⟨t, rfl, htr⟩ | ⟨v, sm, hv, hsv, hkv⟩ | ⟨lbl, args, sm, _, hsj, hkj⟩)
+    · exact Steps.append (Steps.liftCongr K hK.step htr) (hK.trap Φ t s')
+    · exact Steps.append (Steps.liftCongr K hK.step hsv) hkv
+    · exact Steps.append (Steps.liftCongr K hK.step hsj) hkj
+
+private theorem joinActiveCtx_closedObsEquiv_congr {Δ : AdtEnv} {Φ : FunEnv} {K : Expr → Expr}
+    (hK : IsJoinActiveCtx Δ K) {e1 e2 : Expr} (heq : ClosedObsEquiv Δ Φ Φ e1 e2) :
+    ClosedObsEquiv Δ Φ Φ (K e1) (K e2) := by
+  intro s s' out hs hout
+  rw [joinActiveCtx_steps_result_iff hK hout, joinActiveCtx_steps_result_iff hK hout]
+  constructor
+  · rintro (⟨t, rfl, htr⟩ | ⟨v, sm, hv, hsv, hkv⟩ | ⟨lbl, args, sm, hvs, hsj, hkj⟩)
+    · exact Or.inl ⟨t, rfl, (heq s s' (.trap t) hs (Or.inl (Or.inr ⟨t, rfl⟩))).mp htr⟩
+    · exact Or.inr (Or.inl ⟨v, sm, hv, (heq s sm v hs (Or.inl (Or.inl hv))).mp hsv, hkv⟩)
+    · exact Or.inr (Or.inr ⟨lbl, args, sm, hvs, (heq s sm (.jump lbl args) hs (Or.inr ⟨lbl, args, rfl, hvs⟩)).mp hsj, hkj⟩)
+  · rintro (⟨t, rfl, htr⟩ | ⟨v, sm, hv, hsv, hkv⟩ | ⟨lbl, args, sm, hvs, hsj, hkj⟩)
+    · exact Or.inl ⟨t, rfl, (heq s s' (.trap t) hs (Or.inl (Or.inr ⟨t, rfl⟩))).mpr htr⟩
+    · exact Or.inr (Or.inl ⟨v, sm, hv, (heq s sm v hs (Or.inl (Or.inl hv))).mpr hsv, hkv⟩)
+    · exact Or.inr (Or.inr ⟨lbl, args, sm, hvs, (heq s sm (.jump lbl args) hs (Or.inr ⟨lbl, args, rfl, hvs⟩)).mpr hsj, hkj⟩)
 
 theorem activeCtx_obsEquiv_congr {Δ : AdtEnv} {Φ : FunEnv} {K : Expr → Expr}
     (hK : IsActiveCtx Δ K) {e1 e2 : Expr} (heq : ObsEquiv Δ Φ Φ e1 e2) :
@@ -12194,6 +13088,7 @@ private theorem isActiveCtx_tupleElem (Δ : AdtEnv) {vs : List Expr} (hvs : ∀ 
     rcases ht with hv | ⟨_, htr⟩
     · cases hv with | tuple hall => exact hnt (Or.inl (hall _ (by simp)))
     · cases htr
+  notJump _ hj := by rcases hj with ⟨_, _, h, _⟩; cases h
   step hs := .tupleStep (stepList_vals_mid hvs rest hs)
   invert hnt hs := by
     cases hs with
@@ -12211,6 +13106,7 @@ private theorem isActiveCtx_makeDataElem (Δ : AdtEnv) (adt : Ident) (tag : Nat)
     rcases ht with hv | ⟨_, htr⟩
     · cases hv with | makeData _ _ hall => exact hnt (Or.inl (hall _ (by simp)))
     · cases htr
+  notJump _ hj := by rcases hj with ⟨_, _, h, _⟩; cases h
   step hs := .makeDataStep (stepList_vals_mid hvs rest hs)
   invert hnt hs := by
     cases hs with
@@ -12227,6 +13123,7 @@ private theorem isActiveCtx_applyFn (Δ : AdtEnv) (args : List Expr) :
     cases ht with
     | inl hv => cases hv
     | inr htr => rcases htr with ⟨_, h⟩; cases h
+  notJump _ hj := by rcases hj with ⟨_, _, h, _⟩; cases h
   step hs := .applyFn hs
   invert hnt hs := by
     cases hs with
@@ -12245,6 +13142,7 @@ private theorem isActiveCtx_applyArg (Δ : AdtEnv) {vf : Expr} (hvf : IsValue vf
     cases ht with
     | inl hv => cases hv
     | inr htr => rcases htr with ⟨_, h⟩; cases h
+  notJump _ hj := by rcases hj with ⟨_, _, h, _⟩; cases h
   step hs := .applyArgs hvf (stepList_vals_mid hvs rest hs)
   invert hnt hs := by
     cases hs with
@@ -12265,6 +13163,7 @@ private theorem isActiveCtx_applyDirArg (Δ : AdtEnv) (nm : Ident)
     cases ht with
     | inl hv => cases hv
     | inr htr => rcases htr with ⟨_, h⟩; cases h
+  notJump _ hj := by rcases hj with ⟨_, _, h, _⟩; cases h
   step hs := .applyDirArgs (stepList_vals_mid hvs rest hs)
   invert hnt hs := by
     cases hs with
@@ -12283,6 +13182,7 @@ private theorem isActiveCtx_concPrimElem (Δ : AdtEnv) (op : ConcPrim)
     cases ht with
     | inl hv => cases hv
     | inr htr => rcases htr with ⟨_, h⟩; cases h
+  notJump _ hj := by rcases hj with ⟨_, _, h, _⟩; cases h
   step hs := .concPrimArgs (stepList_vals_mid hvs rest hs)
   invert hnt hs := by
     cases hs with
@@ -12294,12 +13194,34 @@ private theorem isActiveCtx_concPrimElem (Δ : AdtEnv) (op : ConcPrim)
   trap _ t s := .single (.concPrimTrap (listFirstTrap_vals_mid hvs t rest))
   fvSub x z hz := by simp [freeVars, mem_freeVarsList_mid vs x rest hz]
 
+private theorem isActiveCtx_jumpElem (Δ : AdtEnv) (lbl : Ident)
+    {vs : List Expr} (hvs : ∀ v ∈ vs, IsValue v) (rest : List Expr) :
+    IsActiveCtx Δ (fun x => .jump lbl (vs ++ x :: rest)) where
+  notTerm _ ht := by
+    cases ht with
+    | inl hv => cases hv
+    | inr htr => rcases htr with ⟨_, h⟩; cases h
+  notJump hnt hj := by
+    rcases hj with ⟨_, _, h, hall⟩
+    injection h with _ hargs
+    exact hnt (Or.inl (hall _ (by rw [← hargs]; simp)))
+  step hs := .jumpArgs (stepList_vals_mid hvs rest hs)
+  invert hnt hs := by
+    cases hs with
+    | jumpArgs hsl =>
+      rcases stepList_vals_mid_inv hvs hnt hsl with ⟨x', rfl, hsx⟩
+      exact ⟨x', rfl, hsx⟩
+    | jumpTrap htr => exact False.elim (listFirstTrap_vals_mid_false hvs hnt htr)
+  trap _ t s := .single (.jumpTrap (listFirstTrap_vals_mid hvs t rest))
+  fvSub x z hz := by simp [freeVars, mem_freeVarsList_mid vs x rest hz]
+
 private theorem isActiveCtx_blockHead (Δ : AdtEnv) (e2 : Expr) (es : List Expr) :
     IsActiveCtx Δ (fun x => .block (x :: e2 :: es)) where
   notTerm _ ht := by
     cases ht with
     | inl hv => cases hv
     | inr htr => rcases htr with ⟨_, h⟩; cases h
+  notJump _ hj := by rcases hj with ⟨_, _, h, _⟩; cases h
   step hs := .blockConsStep hs
   invert hnt hs := by
     cases hs with
@@ -12315,6 +13237,7 @@ private theorem isActiveCtx_un (Δ : AdtEnv) (op : UnOp) :
     cases ht with
     | inl hv => cases hv
     | inr htr => rcases htr with ⟨_, h⟩; cases h
+  notJump _ hj := by rcases hj with ⟨_, _, h, _⟩; cases h
   step hs := .unStep hs
   invert hnt hs := by
     cases hs with
@@ -12330,6 +13253,7 @@ private theorem isActiveCtx_binLeft (Δ : AdtEnv) (op : BinOp) (e2 : Expr) :
     cases ht with
     | inl hv => cases hv
     | inr htr => rcases htr with ⟨_, h⟩; cases h
+  notJump _ hj := by rcases hj with ⟨_, _, h, _⟩; cases h
   step hs := .binLeft hs
   invert hnt hs := by
     cases hs with
@@ -12349,6 +13273,7 @@ private theorem isActiveCtx_binRight (Δ : AdtEnv) {op : BinOp} (hnoAnd : op ≠
     cases ht with
     | inl hv => cases hv
     | inr htr => rcases htr with ⟨_, h⟩; cases h
+  notJump _ hj := by rcases hj with ⟨_, _, h, _⟩; cases h
   step hs := .binRight hnoAnd hnoOr hv1 hs
   invert hnt hs := by
     cases hs with
@@ -12368,6 +13293,7 @@ private theorem isActiveCtx_letLhs (Δ : AdtEnv) (nm : Ident) (e2 : Expr) :
     cases ht with
     | inl hv => cases hv
     | inr htr => rcases htr with ⟨_, h⟩; cases h
+  notJump _ hj := by rcases hj with ⟨_, _, h, _⟩; cases h
   step hs := .letStep hs
   invert hnt hs := by
     cases hs with
@@ -12377,12 +13303,37 @@ private theorem isActiveCtx_letLhs (Δ : AdtEnv) (nm : Ident) (e2 : Expr) :
   trap _ _ s := .single .letTrap
   fvSub _ _ hz := by simp [freeVars, hz]
 
+private theorem steps_let_result_iff {Δ : AdtEnv} {Φ : FunEnv}
+    {x : Ident} {e1 e2 out : Expr} {σ σ' : Store} (hout : IsResult out) :
+    Steps Δ Φ (.let_ x e1 e2) σ out σ' ↔
+      (∃ t, out = .trap t ∧ Steps Δ Φ e1 σ (.trap t) σ') ∨
+      (∃ v1 σ1, IsValue v1 ∧ Steps Δ Φ e1 σ v1 σ1 ∧ Steps Δ Φ (subst x v1 e2) σ1 out σ') := by
+  rw [activeCtx_steps_result_iff (isActiveCtx_letLhs Δ x e2) hout]
+  apply or_congr Iff.rfl
+  constructor
+  · rintro ⟨v1, σ1, hv1, hs1, hkv⟩
+    refine ⟨v1, σ1, hv1, hs1, ?_⟩
+    cases hkv with
+    | refl =>
+      rcases hout with (hv | ⟨_, h⟩) | ⟨_, _, h, _⟩
+      · cases hv
+      · cases h
+      · cases h
+    | trans hs hrest =>
+      cases hs with
+      | letStep hs_v => exact False.elim (isValue_no_step hv1 hs_v)
+      | letTrap => cases hv1
+      | letVal _ => exact hrest
+  · rintro ⟨v1, σ1, hv1, hs1, hrest⟩
+    exact ⟨v1, σ1, hv1, hs1, .trans (.letVal hv1) hrest⟩
+
 private theorem isActiveCtx_ifCond (Δ : AdtEnv) (t e2 : Expr) :
     IsActiveCtx Δ (fun x => .if_ x t e2) where
   notTerm _ ht := by
     cases ht with
     | inl hv => cases hv
     | inr htr => rcases htr with ⟨_, h⟩; cases h
+  notJump _ hj := by rcases hj with ⟨_, _, h, _⟩; cases h
   step hs := .ifStep hs
   invert hnt hs := by
     cases hs with
@@ -12398,6 +13349,7 @@ private theorem isActiveCtx_matchScrut (Δ : AdtEnv) (arms : List (Pat × Expr))
     cases ht with
     | inl hv => cases hv
     | inr htr => rcases htr with ⟨_, h⟩; cases h
+  notJump _ hj := by rcases hj with ⟨_, _, h, _⟩; cases h
   step hs := .matchScrut hs
   invert hnt hs := by
     cases hs with
@@ -12412,6 +13364,7 @@ private theorem isActiveCtx_getTag (Δ : AdtEnv) : IsActiveCtx Δ (fun x => .get
     cases ht with
     | inl hv => cases hv
     | inr htr => rcases htr with ⟨_, h⟩; cases h
+  notJump _ hj := by rcases hj with ⟨_, _, h, _⟩; cases h
   step hs := .getTagStep hs
   invert hnt hs := by
     cases hs with
@@ -12426,6 +13379,7 @@ private theorem isActiveCtx_cellNew (Δ : AdtEnv) : IsActiveCtx Δ (fun x => .ce
     cases ht with
     | inl hv => cases hv
     | inr htr => rcases htr with ⟨_, h⟩; cases h
+  notJump _ hj := by rcases hj with ⟨_, _, h, _⟩; cases h
   step hs := .cellNewStep hs
   invert hnt hs := by
     cases hs with
@@ -12440,6 +13394,7 @@ private theorem isActiveCtx_cellGet (Δ : AdtEnv) : IsActiveCtx Δ (fun x => .ce
     cases ht with
     | inl hv => cases hv
     | inr htr => rcases htr with ⟨_, h⟩; cases h
+  notJump _ hj := by rcases hj with ⟨_, _, h, _⟩; cases h
   step hs := .cellGetStep hs
   invert hnt hs := by
     cases hs with
@@ -12455,6 +13410,7 @@ private theorem isActiveCtx_cellSetLeft (Δ : AdtEnv) (e2 : Expr) :
     cases ht with
     | inl hv => cases hv
     | inr htr => rcases htr with ⟨_, h⟩; cases h
+  notJump _ hj := by rcases hj with ⟨_, _, h, _⟩; cases h
   step hs := .cellSetLeft hs
   invert hnt hs := by
     cases hs with
@@ -12471,6 +13427,7 @@ private theorem isActiveCtx_cellSetRight (Δ : AdtEnv) {v1 : Expr} (hv1 : IsValu
     cases ht with
     | inl hv => cases hv
     | inr htr => rcases htr with ⟨_, h⟩; cases h
+  notJump _ hj := by rcases hj with ⟨_, _, h, _⟩; cases h
   step hs := .cellSetRight hv1 hs
   invert hnt hs := by
     cases hs with
@@ -12487,6 +13444,7 @@ private theorem isActiveCtx_spawn (Δ : AdtEnv) : IsActiveCtx Δ (fun x => .spaw
     cases ht with
     | inl hv => cases hv
     | inr htr => rcases htr with ⟨_, h⟩; cases h
+  notJump _ hj := by rcases hj with ⟨_, _, h, _⟩; cases h
   step hs := .spawnStep hs
   invert hnt hs := by
     cases hs with
@@ -12500,6 +13458,7 @@ private theorem isActiveCtx_await (Δ : AdtEnv) : IsActiveCtx Δ (fun x => .awai
     cases ht with
     | inl hv => cases hv
     | inr htr => rcases htr with ⟨_, h⟩; cases h
+  notJump _ hj := by rcases hj with ⟨_, _, h, _⟩; cases h
   step hs := .awaitStep hs
   invert hnt hs := by
     cases hs with
@@ -12515,95 +13474,103 @@ private theorem step_decompose_target {Δ : AdtEnv} {Φa : FunEnv} {f : Ident} {
     (hs : Step Δ Φa emptyPool e σ e' σ' .none) :
     (∀ Φb, (∀ g, g ≠ f → Φb g = Φa g) → Step Δ Φb emptyPool e σ e' σ' .none) ∨
     (σ' = σ ∧ ∃ (K : Expr → Expr) (vs : List Expr),
-      IsActiveCtx Δ K ∧ (∀ v ∈ vs, IsValue v) ∧ vs.length = fd.params.length ∧
+      IsJoinActiveCtx Δ K ∧ (∀ v ∈ vs, IsValue v) ∧ vs.length = fd.params.length ∧
       e = K (.applyDir f vs) ∧ e' = K (substMany (zipParams fd.params vs) fd.body)) := by
   cases hs with
   | @applyDirBeta nm fd0 vs _ hlu hvs hlen =>
     by_cases hnm : nm = f
     · subst hnm
       rw [hfa] at hlu; injection hlu with hfd; subst hfd
-      exact Or.inr ⟨rfl, fun x => x, vs, IsActiveCtx.id Δ, hvs, hlen, rfl, rfl⟩
+      exact Or.inr ⟨rfl, fun x => x, vs, IsJoinActiveCtx.id Δ, hvs, hlen, rfl, rfl⟩
     · exact Or.inl (fun Φb hag => .applyDirBeta (by rw [hag nm hnm]; exact hlu) hvs hlen)
   | tupleStep hsl =>
     rcases stepList_decompose_target hfa hsl with h1 | ⟨rfl, vs0, rest0, hvs0, K, vs, hK, hvs, hlen, rfl, rfl⟩
     · exact Or.inl (fun Φb hag => .tupleStep (h1 Φb hag))
-    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_tupleElem Δ hvs0 rest0).comp hK, hvs, hlen, rfl, rfl⟩
+    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_tupleElem Δ hvs0 rest0).toJoin.comp hK, hvs, hlen, rfl, rfl⟩
   | blockConsStep hs1 =>
     rcases step_decompose_target hfa hs1 with h1 | ⟨rfl, K, vs, hK, hvs, hlen, rfl, rfl⟩
     · exact Or.inl (fun Φb hag => .blockConsStep (h1 Φb hag))
-    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_blockHead Δ _ _).comp hK, hvs, hlen, rfl, rfl⟩
+    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_blockHead Δ _ _).toJoin.comp hK, hvs, hlen, rfl, rfl⟩
   | applyFn hs1 =>
     rcases step_decompose_target hfa hs1 with h1 | ⟨rfl, K, vs, hK, hvs, hlen, rfl, rfl⟩
     · exact Or.inl (fun Φb hag => .applyFn (h1 Φb hag))
-    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_applyFn Δ _).comp hK, hvs, hlen, rfl, rfl⟩
+    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_applyFn Δ _).toJoin.comp hK, hvs, hlen, rfl, rfl⟩
   | applyArgs hvf hsl =>
     rcases stepList_decompose_target hfa hsl with h1 | ⟨rfl, vs0, rest0, hvs0, K, vs, hK, hvs, hlen, rfl, rfl⟩
     · exact Or.inl (fun Φb hag => .applyArgs hvf (h1 Φb hag))
-    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_applyArg Δ hvf hvs0 rest0).comp hK, hvs, hlen, rfl, rfl⟩
+    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_applyArg Δ hvf hvs0 rest0).toJoin.comp hK, hvs, hlen, rfl, rfl⟩
   | applyDirArgs hsl =>
     rcases stepList_decompose_target hfa hsl with h1 | ⟨rfl, vs0, rest0, hvs0, K, vs, hK, hvs, hlen, rfl, rfl⟩
     · exact Or.inl (fun Φb hag => .applyDirArgs (h1 Φb hag))
-    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_applyDirArg Δ _ hvs0 rest0).comp hK, hvs, hlen, rfl, rfl⟩
+    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_applyDirArg Δ _ hvs0 rest0).toJoin.comp hK, hvs, hlen, rfl, rfl⟩
   | unStep hs1 =>
     rcases step_decompose_target hfa hs1 with h1 | ⟨rfl, K, vs, hK, hvs, hlen, rfl, rfl⟩
     · exact Or.inl (fun Φb hag => .unStep (h1 Φb hag))
-    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_un Δ _).comp hK, hvs, hlen, rfl, rfl⟩
+    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_un Δ _).toJoin.comp hK, hvs, hlen, rfl, rfl⟩
   | binLeft hs1 =>
     rcases step_decompose_target hfa hs1 with h1 | ⟨rfl, K, vs, hK, hvs, hlen, rfl, rfl⟩
     · exact Or.inl (fun Φb hag => .binLeft (h1 Φb hag))
-    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_binLeft Δ _ _).comp hK, hvs, hlen, rfl, rfl⟩
+    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_binLeft Δ _ _).toJoin.comp hK, hvs, hlen, rfl, rfl⟩
   | binRight hna hno hv1 hs2 =>
     rcases step_decompose_target hfa hs2 with h1 | ⟨rfl, K, vs, hK, hvs, hlen, rfl, rfl⟩
     · exact Or.inl (fun Φb hag => .binRight hna hno hv1 (h1 Φb hag))
-    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_binRight Δ hna hno hv1).comp hK, hvs, hlen, rfl, rfl⟩
+    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_binRight Δ hna hno hv1).toJoin.comp hK, hvs, hlen, rfl, rfl⟩
   | letStep hs1 =>
     rcases step_decompose_target hfa hs1 with h1 | ⟨rfl, K, vs, hK, hvs, hlen, rfl, rfl⟩
     · exact Or.inl (fun Φb hag => .letStep (h1 Φb hag))
-    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_letLhs Δ _ _).comp hK, hvs, hlen, rfl, rfl⟩
+    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_letLhs Δ _ _).toJoin.comp hK, hvs, hlen, rfl, rfl⟩
   | ifStep hs1 =>
     rcases step_decompose_target hfa hs1 with h1 | ⟨rfl, K, vs, hK, hvs, hlen, rfl, rfl⟩
     · exact Or.inl (fun Φb hag => .ifStep (h1 Φb hag))
-    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_ifCond Δ _ _).comp hK, hvs, hlen, rfl, rfl⟩
+    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_ifCond Δ _ _).toJoin.comp hK, hvs, hlen, rfl, rfl⟩
+  | joinStep hs1 =>
+    rcases step_decompose_target hfa hs1 with h1 | ⟨rfl, K, vs, hK, hvs, hlen, rfl, rfl⟩
+    · exact Or.inl (fun Φb hag => .joinStep (h1 Φb hag))
+    · exact Or.inr ⟨rfl, _, vs, (isJoinActiveCtx_join Δ _ _ _ _).comp hK, hvs, hlen, rfl, rfl⟩
+  | jumpArgs hsl =>
+    rcases stepList_decompose_target hfa hsl with h1 | ⟨rfl, vs0, rest0, hvs0, K, vs, hK, hvs, hlen, rfl, rfl⟩
+    · exact Or.inl (fun Φb hag => .jumpArgs (h1 Φb hag))
+    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_jumpElem Δ _ hvs0 rest0).toJoin.comp hK, hvs, hlen, rfl, rfl⟩
   | matchScrut hs1 =>
     rcases step_decompose_target hfa hs1 with h1 | ⟨rfl, K, vs, hK, hvs, hlen, rfl, rfl⟩
     · exact Or.inl (fun Φb hag => .matchScrut (h1 Φb hag))
-    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_matchScrut Δ _).comp hK, hvs, hlen, rfl, rfl⟩
+    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_matchScrut Δ _).toJoin.comp hK, hvs, hlen, rfl, rfl⟩
   | makeDataStep hsl =>
     rcases stepList_decompose_target hfa hsl with h1 | ⟨rfl, vs0, rest0, hvs0, K, vs, hK, hvs, hlen, rfl, rfl⟩
     · exact Or.inl (fun Φb hag => .makeDataStep (h1 Φb hag))
-    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_makeDataElem Δ _ _ hvs0 rest0).comp hK, hvs, hlen, rfl, rfl⟩
+    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_makeDataElem Δ _ _ hvs0 rest0).toJoin.comp hK, hvs, hlen, rfl, rfl⟩
   | getTagStep hs1 =>
     rcases step_decompose_target hfa hs1 with h1 | ⟨rfl, K, vs, hK, hvs, hlen, rfl, rfl⟩
     · exact Or.inl (fun Φb hag => .getTagStep (h1 Φb hag))
-    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_getTag Δ).comp hK, hvs, hlen, rfl, rfl⟩
+    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_getTag Δ).toJoin.comp hK, hvs, hlen, rfl, rfl⟩
   | cellNewStep hs1 =>
     rcases step_decompose_target hfa hs1 with h1 | ⟨rfl, K, vs, hK, hvs, hlen, rfl, rfl⟩
     · exact Or.inl (fun Φb hag => .cellNewStep (h1 Φb hag))
-    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_cellNew Δ).comp hK, hvs, hlen, rfl, rfl⟩
+    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_cellNew Δ).toJoin.comp hK, hvs, hlen, rfl, rfl⟩
   | cellGetStep hs1 =>
     rcases step_decompose_target hfa hs1 with h1 | ⟨rfl, K, vs, hK, hvs, hlen, rfl, rfl⟩
     · exact Or.inl (fun Φb hag => .cellGetStep (h1 Φb hag))
-    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_cellGet Δ).comp hK, hvs, hlen, rfl, rfl⟩
+    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_cellGet Δ).toJoin.comp hK, hvs, hlen, rfl, rfl⟩
   | cellSetLeft hs1 =>
     rcases step_decompose_target hfa hs1 with h1 | ⟨rfl, K, vs, hK, hvs, hlen, rfl, rfl⟩
     · exact Or.inl (fun Φb hag => .cellSetLeft (h1 Φb hag))
-    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_cellSetLeft Δ _).comp hK, hvs, hlen, rfl, rfl⟩
+    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_cellSetLeft Δ _).toJoin.comp hK, hvs, hlen, rfl, rfl⟩
   | cellSetRight hv1 hs2 =>
     rcases step_decompose_target hfa hs2 with h1 | ⟨rfl, K, vs, hK, hvs, hlen, rfl, rfl⟩
     · exact Or.inl (fun Φb hag => .cellSetRight hv1 (h1 Φb hag))
-    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_cellSetRight Δ hv1).comp hK, hvs, hlen, rfl, rfl⟩
+    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_cellSetRight Δ hv1).toJoin.comp hK, hvs, hlen, rfl, rfl⟩
   | spawnStep hs1 =>
     rcases step_decompose_target hfa hs1 with h1 | ⟨rfl, K, vs, hK, hvs, hlen, rfl, rfl⟩
     · exact Or.inl (fun Φb hag => .spawnStep (h1 Φb hag))
-    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_spawn Δ).comp hK, hvs, hlen, rfl, rfl⟩
+    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_spawn Δ).toJoin.comp hK, hvs, hlen, rfl, rfl⟩
   | awaitStep hs1 =>
     rcases step_decompose_target hfa hs1 with h1 | ⟨rfl, K, vs, hK, hvs, hlen, rfl, rfl⟩
     · exact Or.inl (fun Φb hag => .awaitStep (h1 Φb hag))
-    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_await Δ).comp hK, hvs, hlen, rfl, rfl⟩
+    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_await Δ).toJoin.comp hK, hvs, hlen, rfl, rfl⟩
   | concPrimArgs hsl =>
     rcases stepList_decompose_target hfa hsl with h1 | ⟨rfl, vs0, rest0, hvs0, K, vs, hK, hvs, hlen, rfl, rfl⟩
     · exact Or.inl (fun Φb hag => .concPrimArgs (h1 Φb hag))
-    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_concPrimElem Δ _ hvs0 rest0).comp hK, hvs, hlen, rfl, rfl⟩
+    · exact Or.inr ⟨rfl, _, vs, (isActiveCtx_concPrimElem Δ _ hvs0 rest0).toJoin.comp hK, hvs, hlen, rfl, rfl⟩
   | tupleTrap htr => exact Or.inl (fun _ _ => .tupleTrap htr)
   | blockEmpty => exact Or.inl (fun _ _ => .blockEmpty)
   | blockSingle => exact Or.inl (fun _ _ => .blockSingle)
@@ -12629,6 +13596,12 @@ private theorem step_decompose_target {Δ : AdtEnv} {Φa : FunEnv} {f : Ident} {
   | ifTrue => exact Or.inl (fun _ _ => .ifTrue)
   | ifFalse => exact Or.inl (fun _ _ => .ifFalse)
   | whileUnfold => exact Or.inl (fun _ _ => .whileUnfold)
+  | joinVal hv => exact Or.inl (fun _ _ => .joinVal hv)
+  | joinTrap => exact Or.inl (fun _ _ => .joinTrap)
+  | joinJumpHitNonRec hvs hlen => exact Or.inl (fun _ _ => .joinJumpHitNonRec hvs hlen)
+  | joinJumpHitRec hvs hlen => exact Or.inl (fun _ _ => .joinJumpHitRec hvs hlen)
+  | joinJumpMiss hne hvs => exact Or.inl (fun _ _ => .joinJumpMiss hne hvs)
+  | jumpTrap htr => exact Or.inl (fun _ _ => .jumpTrap htr)
   | matchScrutTrap => exact Or.inl (fun _ _ => .matchScrutTrap)
   | matchEmpty hv => exact Or.inl (fun _ _ => .matchEmpty hv)
   | matchHit hv hm => exact Or.inl (fun _ _ => .matchHit hv hm)
@@ -12656,7 +13629,7 @@ private theorem stepList_decompose_target {Δ : AdtEnv} {Φa : FunEnv} {f : Iden
     (∀ Φb, (∀ g, g ≠ f → Φb g = Φa g) → StepList Δ Φb emptyPool es σ es' σ' .none) ∨
     (σ' = σ ∧ ∃ (vs0 rest0 : List Expr), (∀ v ∈ vs0, IsValue v) ∧
       ∃ (K : Expr → Expr) (vs : List Expr),
-        IsActiveCtx Δ K ∧ (∀ v ∈ vs, IsValue v) ∧ vs.length = fd.params.length ∧
+        IsJoinActiveCtx Δ K ∧ (∀ v ∈ vs, IsValue v) ∧ vs.length = fd.params.length ∧
         es = vs0 ++ K (.applyDir f vs) :: rest0 ∧
         es' = vs0 ++ K (substMany (zipParams fd.params vs) fd.body) :: rest0) := by
   cases hsl with
@@ -12703,8 +13676,8 @@ private theorem recFunBody_steps_forward {Δ : AdtEnv} {Φa Φb : FunEnv} {f : I
       have hvs_cl : ∀ v ∈ vs, freeVars v = [] := by
         simp only [freeVars] at hcall_cl
         exact freeVarsList_eq_nil_iff.mp hcall_cl
-      have heqvK := activeCtx_closedObsEquiv_congr hK (hbody vs hvs hvs_cl hvslen)
-      have hstep_b_body := (heqvK _ _ _ hσ1 hout).mp hrest_b
+      have heqvK := joinActiveCtx_closedObsEquiv_congr hK (hbody vs hvs hvs_cl hvslen)
+      have hstep_b_body := (heqvK _ _ _ hσ1 (Or.inl hout)).mp hrest_b
       exact .trans (hK.step (.applyDirBeta hfb hvs (hvslen.trans hlen))) hstep_b_body
 
 /-- **Recursive Function-Body `ClosedObsEquiv` Congruence (`recFunBody_obsEquiv_congr`)**:
@@ -12806,7 +13779,7 @@ private theorem coExprIsPure_subst_lam (y : Ident) (m : Mode) (ps : List (Ident 
     rcases coExprListIsPure_subst_lam y m ps ret cb es hp with ⟨hp2, hm2⟩
     exact ⟨hp2, by simp [subst, pureEvalMeasure, hm2]⟩
   | .block _, hp | .apply _ _, hp | .applyDir _ _, hp | .bin _ _ _, hp | .un _ _, hp
-  | .if_ _ _ _, hp | .while_ _ _, hp | .match_ _ _, hp | .getTag _, hp
+  | .if_ _ _ _, hp | .while_ _ _, hp | .join _ _ _ _ _, hp | .jump _ _, hp | .match_ _ _, hp | .getTag _, hp
   | .cellNew _, hp | .cellGet _, hp | .cellSet _ _, hp | .spawn _, hp
   | .await _, hp | .concPrim _ _, hp | .trap _, hp => by
     simp [coExprIsPure] at hp
@@ -12950,6 +13923,24 @@ theorem coFinishLetWithDeadElim_coExprIsPure_obsEquiv (Δ : AdtEnv) (Φ : FunEnv
     refine Or.inr ⟨vr, σ, hvr, hs_rhs, ?_⟩
     rwa [subst_not_mem_freeVars body hxnot]
 
+theorem coFinishLetWithDeadElim_coExprIsPure_closedObsEquiv (Δ : AdtEnv) (Φ : FunEnv)
+    {x : Ident} {rhs body : Expr}
+    (hrhs_cl : freeVars rhs = []) (hrhs_pure : coExprIsPure rhs = true)
+    (hxnot : x ∉ freeVars body) :
+    ClosedObsEquiv Δ Φ Φ (.let_ x rhs body) body := by
+  intro σ σ' out _ hout
+  rw [steps_let_result_iff hout]
+  rcases coExprIsPure_closed_steps_to_val Δ Φ σ rhs hrhs_cl hrhs_pure with ⟨vr, hvr, hs_rhs⟩
+  constructor
+  · rintro (⟨t, rfl, htr⟩ | ⟨v1, σ1, hv1, hsv1, hs_body⟩)
+    · rcases steps_terminal_det htr (Or.inr ⟨t, rfl⟩) hs_rhs (Or.inl hvr) with ⟨heq, _⟩
+      cases hvr <;> cases heq
+    · rcases steps_terminal_det hsv1 (Or.inl hv1) hs_rhs (Or.inl hvr) with ⟨rfl, rfl⟩
+      rwa [subst_not_mem_freeVars body hxnot] at hs_body
+  · intro hbody
+    refine Or.inr ⟨vr, σ, hvr, hs_rhs, ?_⟩
+    rwa [subst_not_mem_freeVars body hxnot]
+
 mutual
 theorem coExprIsPure_of_isValue : {v : Expr} → IsValue v → coExprIsPure v = true
   | _, .lit _ => rfl
@@ -13003,7 +13994,7 @@ theorem coExprIsPure_subst_val (y : Ident) {w : Expr} (hw : IsValue w) :
     simp only [coExprIsPure] at hp
     exact coExprListIsPure_subst_val y hw es hp
   | .block _, hp | .apply _ _, hp | .applyDir _ _, hp | .bin _ _ _, hp | .un _ _, hp
-  | .if_ _ _ _, hp | .while_ _ _, hp | .match_ _ _, hp | .getTag _, hp
+  | .if_ _ _ _, hp | .while_ _ _, hp | .join _ _ _ _ _, hp | .jump _ _, hp | .match_ _ _, hp | .getTag _, hp
   | .cellNew _, hp | .cellGet _, hp | .cellSet _ _, hp | .spawn _, hp
   | .await _, hp | .concPrim _ _, hp | .trap _, hp => by
     simp [coExprIsPure] at hp
@@ -13049,7 +14040,7 @@ private theorem stepsN_to_steps {Δ : AdtEnv} {Φ : FunEnv} {n : Nat} {e1 e2 : E
   | succ hs _ ih => exact .trans hs ih
 
 private theorem activeCtx_stepsN_decomp {Δ : AdtEnv} {Φ : FunEnv} {K : Expr → Expr}
-    (hK : IsActiveCtx Δ K) {n : Nat} {x out : Expr} {s s' : Store} (hout : IsTerminal out)
+    (hK : IsActiveCtx Δ K) {n : Nat} {x out : Expr} {s s' : Store} (hout : IsResult out)
     (h : StepsN Δ Φ n (K x) s out s') :
     (∃ t, out = .trap t ∧ Steps Δ Φ x s (.trap t) s') ∨
     (∃ v sm k, k ≤ n ∧ IsValue v ∧ Steps Δ Φ x s v sm ∧ StepsN Δ Φ k (K v) sm out s') := by
@@ -13060,15 +14051,17 @@ private theorem activeCtx_stepsN_decomp {Δ : AdtEnv} {Φ : FunEnv} {K : Expr �
     by_cases htx : IsTerminal x
     · rcases htx with hv | ⟨t, rfl⟩
       · exact Or.inr ⟨x, s0, 0, Nat.le_refl _, hv, .refl _ _, .zero _ _⟩
-      · rcases steps_terminal_det (Steps.refl (K (.trap t)) s0) hout (hK.trap Φ t s0) (Or.inr ⟨t, rfl⟩) with ⟨hout_eq, _⟩
+      · rcases steps_result_det (Steps.refl (K (.trap t)) s0) hout (hK.trap Φ t s0) (Or.inl (Or.inr ⟨t, rfl⟩)) with ⟨hout_eq, _⟩
         exact Or.inl ⟨t, hout_eq, .refl _ _⟩
-    · exact False.elim (hK.notTerm htx hout)
+    · rcases hout with ht | hj
+      · exact False.elim (hK.notTerm htx ht)
+      · exact False.elim (hK.notJump htx hj)
   | @succ m _ _ _ s0 _ _ hs hrest ih =>
     subst heq
     by_cases htx : IsTerminal x
     · rcases htx with hv | ⟨t, rfl⟩
       · exact Or.inr ⟨x, s0, m + 1, Nat.le_refl _, hv, .refl _ _, .succ hs hrest⟩
-      · rcases steps_terminal_det (.trans hs (stepsN_to_steps hrest)) hout (hK.trap Φ t s0) (Or.inr ⟨t, rfl⟩) with
+      · rcases steps_result_det (.trans hs (stepsN_to_steps hrest)) hout (hK.trap Φ t s0) (Or.inl (Or.inr ⟨t, rfl⟩)) with
           ⟨hout_eq, hs_eq⟩
         subst hs_eq
         exact Or.inl ⟨t, hout_eq, .refl _ _⟩
@@ -13099,7 +14092,7 @@ private theorem while_obsEquiv_forward {Δ : AdtEnv} {Φ : FunEnv} {c1 c2 b1 b2 
       cases hs with
       | whileUnfold =>
         have hle_m : m ≤ fuel := Nat.le_of_succ_le_succ hle
-        rcases activeCtx_stepsN_decomp (isActiveCtx_ifCond Δ (.block [b1, .while_ c1 b1]) (.lit .unit)) hout hrest with
+        rcases activeCtx_stepsN_decomp (isActiveCtx_ifCond Δ (.block [b1, .while_ c1 b1]) (.lit .unit)) (Or.inl hout) hrest with
           ⟨t, rfl, htr_c1⟩ | ⟨vc, sm1, k1, hk1, hvc, hs_c1, hk_if⟩
         · have htr_c2 := (hc σ σ' (.trap t) (Or.inr ⟨t, rfl⟩)).mp htr_c1
           exact .trans .whileUnfold
@@ -13116,7 +14109,7 @@ private theorem while_obsEquiv_forward {Δ : AdtEnv} {Φ : FunEnv} {c1 c2 b1 b2 
               exact .trans .whileUnfold
                 (Steps.append (Steps.liftCongr _ (fun hs => .ifStep hs) hs_c2) (.single .ifFalse))
             | ifTrue =>
-              rcases activeCtx_stepsN_decomp (isActiveCtx_blockHead Δ (.while_ c1 b1) []) hout hrest2 with
+              rcases activeCtx_stepsN_decomp (isActiveCtx_blockHead Δ (.while_ c1 b1) []) (Or.inl hout) hrest2 with
                 ⟨t, rfl, htr_b1⟩ | ⟨vb, sm2, k2, hk2, hvb, hs_b1, hk_blk⟩
               · have htr_b2 := (hb sm1 σ' (.trap t) (Or.inr ⟨t, rfl⟩)).mp htr_b1
                 exact .trans .whileUnfold
@@ -13418,6 +14411,27 @@ private theorem substMany_lam_eq (env : List (Ident × Expr)) (m : Mode) (ps : L
     simp only [substMany, subst, List.filter]
     cases hpk : ps.any (fun q => q.1 == k) <;> simp [ih, substMany]
 
+private theorem substMany_join_eq (env : List (Ident × Expr)) (isRec : Bool) (lbl : Ident)
+    (ps : List Ident) (jsBody body : Expr) :
+    substMany env (.join isRec lbl ps jsBody body) =
+      .join isRec lbl ps
+        (substMany (env.filter (fun q => !(ps.contains q.1))) jsBody)
+        (substMany env body) := by
+  induction env generalizing jsBody body with
+  | nil => rfl
+  | cons p r ih =>
+    rcases p with ⟨k, v⟩
+    simp only [substMany, subst, List.filter]
+    cases hpk : ps.contains k <;> simp [ih, substMany]
+
+private theorem substMany_jump_eq (env : List (Ident × Expr)) (lbl : Ident) (args : List Expr) :
+    substMany env (.jump lbl args) = .jump lbl (substManyList env args) := by
+  induction env generalizing args with
+  | nil => simp [substMany, substManyList]
+  | cons p r ih =>
+    rcases p with ⟨k, v⟩
+    simp [substMany, subst, substList_map_eq, ih, substManyList, List.map_map, Function.comp]
+
 private theorem substArms_map_eq (k : Ident) (v : Expr) (arms : List (Pat × Expr)) :
     substArms k v arms =
       arms.map (fun a => (a.1, if (patBoundNames a.1).contains k then a.2 else subst k v a.2)) := by
@@ -13503,6 +14517,25 @@ theorem substMany_congr_lookup {enva envb : List (Ident × Expr)}
     rw [substMany_while_eq, substMany_while_eq,
         substMany_congr_lookup ha hb c (fun z hz => hlu z (by simp [freeVars, hz])),
         substMany_congr_lookup ha hb b (fun z hz => hlu z (by simp [freeVars, hz]))]
+  | .join isRec lbl ps jsBody body, hlu => by
+    rw [substMany_join_eq, substMany_join_eq]
+    have ha_f : ∀ p ∈ enva.filter (fun q => !(ps.contains q.1)), freeVars p.2 = [] :=
+      fun p hp => ha p (List.mem_filter.mp hp).1
+    have hb_f : ∀ p ∈ envb.filter (fun q => !(ps.contains q.1)), freeVars p.2 = [] :=
+      fun p hp => hb p (List.mem_filter.mp hp).1
+    have h1 := substMany_congr_lookup ha_f hb_f jsBody (by
+      intro z hz
+      by_cases hzp : z ∈ ps
+      · rw [lookupSubstEnv_filter_false (fun p _ heq => by have := eq_of_beq heq; subst this; simp [hzp]),
+            lookupSubstEnv_filter_false (fun p _ heq => by have := eq_of_beq heq; subst this; simp [hzp])]
+      · rw [lookupSubstEnv_filter_true (fun p _ heq => by have := eq_of_beq heq; subst this; simp [hzp]),
+            lookupSubstEnv_filter_true (fun p _ heq => by have := eq_of_beq heq; subst this; simp [hzp])]
+        exact hlu z (by simp [freeVars, hz, hzp]))
+    have h2 := substMany_congr_lookup ha hb body (fun z hz => hlu z (by simp [freeVars, hz]))
+    rw [h1, h2]
+  | .jump lbl args, hlu => by
+    rw [substMany_jump_eq, substMany_jump_eq]
+    exact congrArg (Expr.jump lbl) (substManyList_congr_lookup ha hb args hlu)
   | .getTag a, hlu => by
     rw [substMany_getTag_eq, substMany_getTag_eq, substMany_congr_lookup ha hb a hlu]
   | .cellNew a, hlu => by
@@ -14200,55 +15233,74 @@ private theorem while_closedObsEquiv_forward {Δ : AdtEnv} {Φ : FunEnv}
     (hc1 : freeVars c1 = []) (hb1 : freeVars b1 = [])
     (hc : ClosedObsEquiv Δ Φ Φ c1 c2) (hb : ClosedObsEquiv Δ Φ Φ b1 b2) :
     ∀ (fuel : Nat) {n : Nat} {σ σ' : Store} {out : Expr},
-      n ≤ fuel → ClosedStore σ → IsTerminal out → StepsN Δ Φ n (.while_ c1 b1) σ out σ' →
+      n ≤ fuel → ClosedStore σ → IsResult out → StepsN Δ Φ n (.while_ c1 b1) σ out σ' →
       Steps Δ Φ (.while_ c2 b2) σ out σ'
   | 0, _, _, _, _, hle, _, hout, hn => by
     have hz : _ = 0 := Nat.eq_zero_of_le_zero hle
     subst hz; cases hn
-    cases hout with | inl hv => cases hv | inr htr => rcases htr with ⟨_, h⟩; cases h
+    rcases hout with (hv | ⟨_, h⟩) | ⟨_, _, h, _⟩
+    · cases hv
+    · cases h
+    · cases h
   | fuel + 1, _, σ, σ', out, hle, hσ, hout, hn => by
     cases hn with
-    | zero => cases hout with | inl hv => cases hv | inr htr => rcases htr with ⟨_, h⟩; cases h
+    | zero =>
+      rcases hout with (hv | ⟨_, h⟩) | ⟨_, _, h, _⟩
+      · cases hv
+      · cases h
+      · cases h
     | @succ m _ _ _ _ _ _ hs hrest =>
       cases hs with
       | whileUnfold =>
         rcases activeCtx_stepsN_decomp (isActiveCtx_ifCond Δ (.block [b1, .while_ c1 b1]) (.lit .unit)) hout hrest with
           ⟨t, rfl, htr_c1⟩ | ⟨vc, sm1, k1, hk1, hvc, hs_c1, hk_if⟩
-        · have htr_c2 := (hc σ σ' (.trap t) hσ (Or.inr ⟨t, rfl⟩)).mp htr_c1
+        · have htr_c2 := (hc σ σ' (.trap t) hσ (Or.inl (Or.inr ⟨t, rfl⟩))).mp htr_c1
           exact .trans .whileUnfold
             (Steps.append (Steps.liftCongr _ (fun hs => .ifStep hs) htr_c2) (.single .ifTrap))
         · rcases steps_preserves_closed hΦ hσ hc1 hs_c1 with ⟨_, hsm1⟩
-          have hs_c2 := (hc σ sm1 vc hσ (Or.inl hvc)).mp hs_c1
+          have hs_c2 := (hc σ sm1 vc hσ (Or.inl (Or.inl hvc))).mp hs_c1
           cases hk_if with
-          | zero => cases hout with | inl hv => cases hv | inr htr => rcases htr with ⟨_, h⟩; cases h
+          | zero =>
+            rcases hout with (hv | ⟨_, h⟩) | ⟨_, _, h, _⟩
+            · cases hv
+            · cases h
+            · cases h
           | @succ m2 _ _ _ _ _ _ hs_if hrest2 =>
             cases hs_if with
             | ifStep hs_vc => exact False.elim (isValue_no_step hvc hs_vc)
             | ifTrap => cases hvc
             | ifFalse =>
-              rcases steps_terminal_det (stepsN_to_steps hrest2) hout (.refl _ _) (Or.inl (.lit .unit)) with ⟨rfl, rfl⟩
+              rcases steps_result_det (stepsN_to_steps hrest2) hout (.refl _ _) (Or.inl (Or.inl (.lit .unit))) with ⟨rfl, rfl⟩
               exact .trans .whileUnfold
                 (Steps.append (Steps.liftCongr _ (fun hs => .ifStep hs) hs_c2) (.single .ifFalse))
             | ifTrue =>
               rcases activeCtx_stepsN_decomp (isActiveCtx_blockHead Δ (.while_ c1 b1) []) hout hrest2 with
                 ⟨t, rfl, htr_b1⟩ | ⟨vb, sm2, k2, hk2, hvb, hs_b1, hk_blk⟩
-              · have htr_b2 := (hb sm1 σ' (.trap t) hsm1 (Or.inr ⟨t, rfl⟩)).mp htr_b1
+              · have htr_b2 := (hb sm1 σ' (.trap t) hsm1 (Or.inl (Or.inr ⟨t, rfl⟩))).mp htr_b1
                 exact .trans .whileUnfold
                   (Steps.append (Steps.liftCongr _ (fun hs => .ifStep hs) hs_c2)
                     (.trans .ifTrue
                       (Steps.append (Steps.liftCongr _ (fun hs => .blockConsStep hs) htr_b2)
                         (.single .blockConsTrap))))
               · rcases steps_preserves_closed hΦ hsm1 hb1 hs_b1 with ⟨_, hsm2⟩
-                have hs_b2 := (hb sm1 sm2 vb hsm1 (Or.inl hvb)).mp hs_b1
+                have hs_b2 := (hb sm1 sm2 vb hsm1 (Or.inl (Or.inl hvb))).mp hs_b1
                 cases hk_blk with
-                | zero => cases hout with | inl hv => cases hv | inr htr => rcases htr with ⟨_, h⟩; cases h
+                | zero =>
+                  rcases hout with (hv | ⟨_, h⟩) | ⟨_, _, h, _⟩
+                  · cases hv
+                  · cases h
+                  · cases h
                 | @succ m3 _ _ _ _ _ _ hs_blk1 hk_blk2 =>
                   cases hs_blk1 with
                   | blockConsStep hs_vb => exact False.elim (isValue_no_step hvb hs_vb)
                   | blockConsTrap => cases hvb
                   | blockConsVal _ =>
                     cases hk_blk2 with
-                    | zero => cases hout with | inl hv => cases hv | inr htr => rcases htr with ⟨_, h⟩; cases h
+                    | zero =>
+                      rcases hout with (hv | ⟨_, h⟩) | ⟨_, _, h, _⟩
+                      · cases hv
+                      · cases h
+                      · cases h
                     | @succ m4 _ _ _ _ _ _ hs_blk2 hk_w =>
                       cases hs_blk2 with
                       | blockSingle =>
@@ -14295,8 +15347,8 @@ private theorem activeList_closedObsEquiv_congr {Δ : AdtEnv} {Φ : FunEnv} (hΦ
       activeCtx_closedObsEquiv_congr (hF vs hvs r1) ha
     refine ClosedObsEquiv.trans hstep1 ?_
     intro σ σ' out hσ hout
-    rw [activeCtx_steps_terminal_iff (hF vs hvs r1) hout,
-        activeCtx_steps_terminal_iff (hF vs hvs r2) hout]
+    rw [activeCtx_steps_result_iff (hF vs hvs r1) hout,
+        activeCtx_steps_result_iff (hF vs hvs r2) hout]
     have ha2_cl : freeVars a2 = [] := hcl2 a2 (List.mem_cons_self ..)
     have hr2_cl : ∀ e ∈ r2, freeVars e = [] := fun e he => hcl2 e (List.mem_cons_of_mem _ he)
     have hrest : ∀ v, IsValue v → ClosedObsEquiv Δ Φ Φ (F ((vs ++ [v]) ++ r1)) (F ((vs ++ [v]) ++ r2)) := by
@@ -14337,9 +15389,9 @@ private theorem block_closedObsEquiv_congr {Δ : AdtEnv} {Φ : FunEnv} (hΦ : Cl
   | [], _ :: _, _, hlen, _ => by simp at hlen
   | [a1], [a2], _, _, heq => by
     have hs1 : ClosedObsEquiv Δ Φ Φ (.block [a1]) a1 :=
-      ClosedObsEquiv.of_obsEquiv (obsEquiv_of_det_step (fun _ => .blockSingle))
+      closedObsEquiv_of_det_step (fun _ => .blockSingle)
     have hs2 : ClosedObsEquiv Δ Φ Φ (.block [a2]) a2 :=
-      ClosedObsEquiv.of_obsEquiv (obsEquiv_of_det_step (fun _ => .blockSingle))
+      closedObsEquiv_of_det_step (fun _ => .blockSingle)
     exact ClosedObsEquiv.trans hs1 (ClosedObsEquiv.trans (heq 0 (by simp) (by simp)) (ClosedObsEquiv.symm hs2))
   | _ :: _ :: _, [_], _, hlen, _ => by simp at hlen
   | [_], _ :: _ :: _, _, hlen, _ => by simp at hlen
@@ -14354,15 +15406,15 @@ private theorem block_closedObsEquiv_congr {Δ : AdtEnv} {Φ : FunEnv} (hΦ : Cl
       block_closedObsEquiv_congr hΦ hr2_cl (by simp at hlen ⊢; exact hlen)
         (fun i hi1 hi2 => heq (i + 1) (Nat.succ_lt_succ hi1) (Nat.succ_lt_succ hi2))
     intro σ σ' out hσ hout
-    rw [activeCtx_steps_terminal_iff (isActiveCtx_blockHead Δ b1 r1) hout,
-        activeCtx_steps_terminal_iff (isActiveCtx_blockHead Δ b2 r2) hout]
+    rw [activeCtx_steps_result_iff (isActiveCtx_blockHead Δ b1 r1) hout,
+        activeCtx_steps_result_iff (isActiveCtx_blockHead Δ b2 r2) hout]
     constructor
     · rintro (⟨t, rfl, htr⟩ | ⟨v, sm, hv, hsv, hkv⟩)
       · exact Or.inl ⟨t, rfl, htr⟩
       · rcases steps_preserves_closed hΦ hσ ha2_cl hsv with ⟨_, hsm⟩
         refine Or.inr ⟨v, sm, hv, hsv, ?_⟩
         cases hkv with
-        | refl => cases hout with | inl hvv => cases hvv | inr htr => rcases htr with ⟨_, h⟩; cases h
+        | refl => rcases hout with (hvv | ⟨_, h⟩) | ⟨_, _, h, _⟩ <;> first | cases hvv | cases h
         | trans hs_b hrest_b =>
           cases hs_b with
           | blockConsStep hs_v => exact False.elim (isValue_no_step hv hs_v)
@@ -14374,7 +15426,7 @@ private theorem block_closedObsEquiv_congr {Δ : AdtEnv} {Φ : FunEnv} (hΦ : Cl
       · rcases steps_preserves_closed hΦ hσ ha2_cl hsv with ⟨_, hsm⟩
         refine Or.inr ⟨v, sm, hv, hsv, ?_⟩
         cases hkv with
-        | refl => cases hout with | inl hvv => cases hvv | inr htr => rcases htr with ⟨_, h⟩; cases h
+        | refl => rcases hout with (hvv | ⟨_, h⟩) | ⟨_, _, h, _⟩ <;> first | cases hvv | cases h
         | trans hs_b hrest_b =>
           cases hs_b with
           | blockConsStep hs_v => exact False.elim (isValue_no_step hv hs_v)
@@ -14388,8 +15440,8 @@ private theorem bin_closedObsEquiv_congr {Δ : AdtEnv} {Φ : FunEnv} (hΦ : Clos
     ClosedObsEquiv Δ Φ Φ (.bin op a1 b1) (.bin op a2 b2) := by
   refine ClosedObsEquiv.trans (activeCtx_closedObsEquiv_congr (isActiveCtx_binLeft Δ op b1) ha) ?_
   intro σ σ' out hσ hout
-  rw [activeCtx_steps_terminal_iff (isActiveCtx_binLeft Δ op b1) hout,
-      activeCtx_steps_terminal_iff (isActiveCtx_binLeft Δ op b2) hout]
+  rw [activeCtx_steps_result_iff (isActiveCtx_binLeft Δ op b1) hout,
+      activeCtx_steps_result_iff (isActiveCtx_binLeft Δ op b2) hout]
   have hval_step : ∀ (v : Expr) (sm : Store), IsValue v → ClosedStore sm →
       (Steps Δ Φ (.bin op v b1) sm out σ' ↔ Steps Δ Φ (.bin op v b2) sm out σ') := by
     intro v sm hv hsm
@@ -14398,7 +15450,7 @@ private theorem bin_closedObsEquiv_congr {Δ : AdtEnv} {Φ : FunEnv} (hΦ : Clos
       constructor
       · intro hs
         cases hs with
-        | refl => cases hout with | inl hvv => cases hvv | inr htr => rcases htr with ⟨_, h⟩; cases h
+        | refl => rcases hout with (hvv | ⟨_, h⟩) | ⟨_, _, h, _⟩ <;> first | cases hvv | cases h
         | trans h1 hr1 =>
           cases h1 with
           | binLeft hsv => exact False.elim (isValue_no_step hv hsv)
@@ -14409,7 +15461,7 @@ private theorem bin_closedObsEquiv_congr {Δ : AdtEnv} {Φ : FunEnv} (hΦ : Clos
           | binVal hev | binTrap hev => simp [evalBinOp] at hev
       · intro hs
         cases hs with
-        | refl => cases hout with | inl hvv => cases hvv | inr htr => rcases htr with ⟨_, h⟩; cases h
+        | refl => rcases hout with (hvv | ⟨_, h⟩) | ⟨_, _, h, _⟩ <;> first | cases hvv | cases h
         | trans h1 hr1 =>
           cases h1 with
           | binLeft hsv => exact False.elim (isValue_no_step hv hsv)
@@ -14423,7 +15475,7 @@ private theorem bin_closedObsEquiv_congr {Δ : AdtEnv} {Φ : FunEnv} (hΦ : Clos
         constructor
         · intro hs
           cases hs with
-          | refl => cases hout with | inl hvv => cases hvv | inr htr => rcases htr with ⟨_, h⟩; cases h
+          | refl => rcases hout with (hvv | ⟨_, h⟩) | ⟨_, _, h, _⟩ <;> first | cases hvv | cases h
           | trans h1 hr1 =>
             cases h1 with
             | binLeft hsv => exact False.elim (isValue_no_step hv hsv)
@@ -14434,7 +15486,7 @@ private theorem bin_closedObsEquiv_congr {Δ : AdtEnv} {Φ : FunEnv} (hΦ : Clos
             | binVal hev | binTrap hev => simp [evalBinOp] at hev
         · intro hs
           cases hs with
-          | refl => cases hout with | inl hvv => cases hvv | inr htr => rcases htr with ⟨_, h⟩; cases h
+          | refl => rcases hout with (hvv | ⟨_, h⟩) | ⟨_, _, h, _⟩ <;> first | cases hvv | cases h
           | trans h1 hr1 =>
             cases h1 with
             | binLeft hsv => exact False.elim (isValue_no_step hv hsv)
@@ -14463,8 +15515,8 @@ private theorem apply_closedObsEquiv_congr {Δ : AdtEnv} {Φ : FunEnv} (hΦ : Cl
     ClosedObsEquiv Δ Φ Φ (.apply fn1 args1) (.apply fn2 args2) := by
   refine ClosedObsEquiv.trans (activeCtx_closedObsEquiv_congr (isActiveCtx_applyFn Δ args1) hfn) ?_
   intro σ σ' out hσ hout
-  rw [activeCtx_steps_terminal_iff (isActiveCtx_applyFn Δ args1) hout,
-      activeCtx_steps_terminal_iff (isActiveCtx_applyFn Δ args2) hout]
+  rw [activeCtx_steps_result_iff (isActiveCtx_applyFn Δ args1) hout,
+      activeCtx_steps_result_iff (isActiveCtx_applyFn Δ args2) hout]
   constructor
   · rintro (⟨t, rfl, htr⟩ | ⟨vf, sm, hvf, hsv, hkv⟩)
     · exact Or.inl ⟨t, rfl, htr⟩
@@ -14487,8 +15539,8 @@ private theorem cellSet_closedObsEquiv_congr {Δ : AdtEnv} {Φ : FunEnv} (hΦ : 
     ClosedObsEquiv Δ Φ Φ (.cellSet a1 b1) (.cellSet a2 b2) := by
   refine ClosedObsEquiv.trans (activeCtx_closedObsEquiv_congr (isActiveCtx_cellSetLeft Δ b1) ha) ?_
   intro σ σ' out hσ hout
-  rw [activeCtx_steps_terminal_iff (isActiveCtx_cellSetLeft Δ b1) hout,
-      activeCtx_steps_terminal_iff (isActiveCtx_cellSetLeft Δ b2) hout]
+  rw [activeCtx_steps_result_iff (isActiveCtx_cellSetLeft Δ b1) hout,
+      activeCtx_steps_result_iff (isActiveCtx_cellSetLeft Δ b2) hout]
   constructor
   · rintro (⟨t, rfl, htr⟩ | ⟨va, sm, hva, hsv, hkv⟩)
     · exact Or.inl ⟨t, rfl, htr⟩
@@ -14507,15 +15559,15 @@ private theorem if_closedObsEquiv_congr {Δ : AdtEnv} {Φ : FunEnv} (hΦ : Close
     ClosedObsEquiv Δ Φ Φ (.if_ c1 t1 e1) (.if_ c2 t2 e2) := by
   refine ClosedObsEquiv.trans (activeCtx_closedObsEquiv_congr (isActiveCtx_ifCond Δ t1 e1) hc) ?_
   intro σ σ' out hσ hout
-  rw [activeCtx_steps_terminal_iff (isActiveCtx_ifCond Δ t1 e1) hout,
-      activeCtx_steps_terminal_iff (isActiveCtx_ifCond Δ t2 e2) hout]
+  rw [activeCtx_steps_result_iff (isActiveCtx_ifCond Δ t1 e1) hout,
+      activeCtx_steps_result_iff (isActiveCtx_ifCond Δ t2 e2) hout]
   have hbranch : ∀ (vc : Expr) (sm : Store), IsValue vc → ClosedStore sm →
       (Steps Δ Φ (.if_ vc t1 e1) sm out σ' ↔ Steps Δ Φ (.if_ vc t2 e2) sm out σ') := by
     intro vc sm hvc hsm
     constructor
     · intro hs
       cases hs with
-      | refl => cases hout with | inl hvv => cases hvv | inr htr => rcases htr with ⟨_, h⟩; cases h
+      | refl => rcases hout with (hvv | ⟨_, h⟩) | ⟨_, _, h, _⟩ <;> first | cases hvv | cases h
       | trans h1 hr1 =>
         cases h1 with
         | ifStep hsv => exact False.elim (isValue_no_step hvc hsv)
@@ -14524,7 +15576,7 @@ private theorem if_closedObsEquiv_congr {Δ : AdtEnv} {Φ : FunEnv} (hΦ : Close
         | ifFalse => exact .trans .ifFalse ((he sm σ' out hsm hout).mp hr1)
     · intro hs
       cases hs with
-      | refl => cases hout with | inl hvv => cases hvv | inr htr => rcases htr with ⟨_, h⟩; cases h
+      | refl => rcases hout with (hvv | ⟨_, h⟩) | ⟨_, _, h, _⟩ <;> first | cases hvv | cases h
       | trans h1 hr1 =>
         cases h1 with
         | ifStep hsv => exact False.elim (isValue_no_step hvc hsv)
@@ -14607,7 +15659,7 @@ theorem alphaOptRel_subst_closedObsEquiv (Δ : AdtEnv) {Φ : FunEnv} (hΦ : Clos
     rw [substMany_block_eq]
     simp only [substManyList, List.map]
     have hblk : ClosedObsEquiv Δ Φ Φ (.block [substMany env1 a1]) (substMany env1 a1) :=
-      ClosedObsEquiv.of_obsEquiv (obsEquiv_of_det_step (fun _ => .blockSingle))
+      closedObsEquiv_of_det_step (fun _ => .blockSingle)
     exact ClosedObsEquiv.trans hblk
       (alphaOptRel_subst_closedObsEquiv Δ hΦ ha
         (alphaEnvRel_mono (s1 := freeVars a1) henv (fun z hz => by simp [freeVars, freeVarsList, hz])))
@@ -14634,7 +15686,7 @@ theorem alphaOptRel_subst_closedObsEquiv (Δ : AdtEnv) {Φ : FunEnv} (hΦ : Clos
     have hb_cl : freeVars (substMany env1 b1) = [] := alphaEnvRel_closed_left henv_b
     have hxnot' : x ∉ freeVars (substMany env1 b1) := by rw [hb_cl]; intro h; cases h
     have hdrop : ClosedObsEquiv Δ Φ Φ (.let_ x (substMany env1 rhs1) (substMany env1 b1)) (substMany env1 b1) :=
-      ClosedObsEquiv.of_obsEquiv (coFinishLetWithDeadElim_coExprIsPure_obsEquiv Δ Φ hrhs_cl hrhs_p hxnot')
+      coFinishLetWithDeadElim_coExprIsPure_closedObsEquiv Δ Φ hrhs_cl hrhs_p hxnot'
     exact ClosedObsEquiv.trans hdrop (alphaOptRel_subst_closedObsEquiv Δ hΦ hb henv_b)
   | ρ, e1, _, @AlphaOptRel.introPureLetRight _ _ y _ rhs2 b2 hpure2 hynot2 hfvrhs2 hb, env1, env2, henv => by
     rw [substMany_let_eq]
@@ -14658,7 +15710,7 @@ theorem alphaOptRel_subst_closedObsEquiv (Δ : AdtEnv) {Φ : FunEnv} (hΦ : Clos
     have hb2_cl : freeVars (substMany env2 b2) = [] := alphaEnvRel_closed_right hb henv
     have hynot2' : y ∉ freeVars (substMany env2 b2) := by rw [hb2_cl]; intro h; cases h
     have hdrop2 : ClosedObsEquiv Δ Φ Φ (.let_ y (substMany env2 rhs2) (substMany env2 b2)) (substMany env2 b2) :=
-      ClosedObsEquiv.of_obsEquiv (coFinishLetWithDeadElim_coExprIsPure_obsEquiv Δ Φ hrhs2_cl hrhs2_p hynot2')
+      coFinishLetWithDeadElim_coExprIsPure_closedObsEquiv Δ Φ hrhs2_cl hrhs2_p hynot2'
     exact ClosedObsEquiv.trans (alphaOptRel_subst_closedObsEquiv Δ hΦ hb henv) (ClosedObsEquiv.symm hdrop2)
   | ρ, _, _, @AlphaOptRel.inlineDirVars _ _ fn fd srcVars e2 hfd hlen hnodup hclosed hb, env1, env2, henv => by
     rw [substMany_applyDir_eq]
@@ -14682,7 +15734,7 @@ theorem alphaOptRel_subst_closedObsEquiv (Δ : AdtEnv) {Φ : FunEnv} (hΦ : Clos
       exact lookupSubstEnv_isSome_val_cl henv.1 hlu1
     have hvs_len : vs.length = fd.params.length := by simp [vs, substManyList, hlen]
     have hbeta : ClosedObsEquiv Δ Φ Φ (.applyDir fn vs) (substMany (zipParams fd.params vs) fd.body) :=
-      ClosedObsEquiv.of_obsEquiv (obsEquiv_of_det_step (fun _ => .applyDirBeta hfd (fun v hv => (hvs_val_cl v hv).1) hvs_len))
+      closedObsEquiv_of_det_step (fun _ => .applyDirBeta hfd (fun v hv => (hvs_val_cl v hv).1) hvs_len)
     refine ClosedObsEquiv.trans hbeta (alphaOptRel_subst_closedObsEquiv Δ hΦ hb ?_)
     refine ⟨?_, henv.2.1, ?_⟩
     · intro p hp
@@ -14711,7 +15763,7 @@ theorem alphaOptRel_subst_closedObsEquiv (Δ : AdtEnv) {Φ : FunEnv} (hΦ : Clos
     have ha_eq := alphaOptRel_subst_closedObsEquiv Δ hΦ ha henv_a
     have ha1_cl : freeVars (substMany env1 a1) = [] := alphaEnvRel_closed_left henv_a
     intro σ σ' out hσ hout
-    rw [steps_let_terminal_iff hout, steps_let_terminal_iff hout]
+    rw [steps_let_result_iff hout, steps_let_result_iff hout]
     have hbody_eq : ∀ (va : Expr) (sm : Store), IsValue va → freeVars va = [] → ClosedStore sm →
         (Steps Δ Φ (subst x va (substMany (env1.filter (fun p => !(x == p.1))) b1)) sm out σ' ↔
          Steps Δ Φ (subst y va (substMany (env2.filter (fun p => !(y == p.1))) b2)) sm out σ') := by
@@ -14738,13 +15790,13 @@ theorem alphaOptRel_subst_closedObsEquiv (Δ : AdtEnv) {Φ : FunEnv} (hΦ : Clos
       exact alphaOptRel_subst_closedObsEquiv Δ hΦ hb henv_b sm σ' out hsm hout
     constructor
     · rintro (⟨t, rfl, htr⟩ | ⟨va, sm, hva, hsv1, hkb1⟩)
-      · exact Or.inl ⟨t, rfl, (ha_eq σ σ' (.trap t) hσ (Or.inr ⟨t, rfl⟩)).mp htr⟩
+      · exact Or.inl ⟨t, rfl, (ha_eq σ σ' (.trap t) hσ (Or.inl (Or.inr ⟨t, rfl⟩))).mp htr⟩
       · rcases steps_preserves_closed hΦ hσ ha1_cl hsv1 with ⟨hva_cl, hsm⟩
-        have hsv2 := (ha_eq σ sm va hσ (Or.inl hva)).mp hsv1
+        have hsv2 := (ha_eq σ sm va hσ (Or.inl (Or.inl hva))).mp hsv1
         exact Or.inr ⟨va, sm, hva, hsv2, (hbody_eq va sm hva hva_cl hsm).mp hkb1⟩
     · rintro (⟨t, rfl, htr⟩ | ⟨va, sm, hva, hsv2, hkb2⟩)
-      · exact Or.inl ⟨t, rfl, (ha_eq σ σ' (.trap t) hσ (Or.inr ⟨t, rfl⟩)).mpr htr⟩
-      · have hsv1 := (ha_eq σ sm va hσ (Or.inl hva)).mpr hsv2
+      · exact Or.inl ⟨t, rfl, (ha_eq σ σ' (.trap t) hσ (Or.inl (Or.inr ⟨t, rfl⟩))).mpr htr⟩
+      · have hsv1 := (ha_eq σ sm va hσ (Or.inl (Or.inl hva))).mpr hsv2
         rcases steps_preserves_closed hΦ hσ ha1_cl hsv1 with ⟨hva_cl, hsm⟩
         exact Or.inr ⟨va, sm, hva, hsv1, (hbody_eq va sm hva hva_cl hsm).mpr hkb2⟩
   | _, _, _, .tuple hrl, env1, env2, henv => by
@@ -14819,8 +15871,8 @@ theorem alphaOptRel_subst_closedObsEquiv (Δ : AdtEnv) {Φ : FunEnv} (hΦ : Clos
     refine ClosedObsEquiv.trans
       (activeCtx_closedObsEquiv_congr (isActiveCtx_matchScrut Δ (substManyArms env1 arms1)) hs_eq) ?_
     intro σ σ' out hσ hout
-    rw [activeCtx_steps_terminal_iff (isActiveCtx_matchScrut Δ (substManyArms env1 arms1)) hout,
-        activeCtx_steps_terminal_iff (isActiveCtx_matchScrut Δ (substManyArms env2 arms2)) hout]
+    rw [activeCtx_steps_result_iff (isActiveCtx_matchScrut Δ (substManyArms env1 arms1)) hout,
+        activeCtx_steps_result_iff (isActiveCtx_matchScrut Δ (substManyArms env2 arms2)) hout]
     have hs2_cl : freeVars (substMany env2 s2) = [] := alphaEnvRel_closed_right hs henv_s
     constructor
     · rintro (⟨t, rfl, htr⟩ | ⟨vs, sm, hvs, hsv, hkv⟩)
@@ -14907,11 +15959,11 @@ theorem alphaOptRelArms_subst_closedObsEquiv (Δ : AdtEnv) {Φ : FunEnv} (hΦ : 
     · have hs1 : ClosedObsEquiv Δ Φ Φ
           (.match_ vs ((p1, substMany (env1.filter (fun p => !((patBoundNames p1).contains p.1))) b1) :: substManyArms env1 r1))
           (.match_ vs (substManyArms env1 r1)) :=
-        ClosedObsEquiv.of_obsEquiv (obsEquiv_of_det_step (fun _ => .matchMiss hvs hn1))
+        closedObsEquiv_of_det_step (fun _ => .matchMiss hvs hn1)
       have hs2 : ClosedObsEquiv Δ Φ Φ
           (.match_ vs ((p2, substMany (env2.filter (fun p => !((patBoundNames p2).contains p.1))) b2) :: substManyArms env2 r2))
           (.match_ vs (substManyArms env2 r2)) :=
-        ClosedObsEquiv.of_obsEquiv (obsEquiv_of_det_step (fun _ => .matchMiss hvs hn2))
+        closedObsEquiv_of_det_step (fun _ => .matchMiss hvs hn2)
       have henv_r := alphaEnvRel_mono (s1 := freeVarsArms r1) henv (fun z hz => by simp [freeVarsArms, hz])
       exact ClosedObsEquiv.trans hs1
         (ClosedObsEquiv.trans (alphaOptRelArms_subst_closedObsEquiv Δ hΦ hr henv_r vs hvs hvs_cl)
@@ -14932,11 +15984,11 @@ theorem alphaOptRelArms_subst_closedObsEquiv (Δ : AdtEnv) {Φ : FunEnv} (hΦ : 
       have hs1 : ClosedObsEquiv Δ Φ Φ
           (.match_ vs ((p1, substMany (env1.filter (fun p => !((patBoundNames p1).contains p.1))) b1) :: substManyArms env1 r1))
           (substMany ((pairs.map Prod.fst).zip ws) (substMany (env1.filter (fun p => !((patBoundNames p1).contains p.1))) b1)) :=
-        ClosedObsEquiv.of_obsEquiv (obsEquiv_of_det_step (fun _ => .matchHit hvs hm1))
+        closedObsEquiv_of_det_step (fun _ => .matchHit hvs hm1)
       have hs2 : ClosedObsEquiv Δ Φ Φ
           (.match_ vs ((p2, substMany (env2.filter (fun p => !((patBoundNames p2).contains p.1))) b2) :: substManyArms env2 r2))
           (substMany ((pairs.map Prod.snd).zip ws) (substMany (env2.filter (fun p => !((patBoundNames p2).contains p.1))) b2)) :=
-        ClosedObsEquiv.of_obsEquiv (obsEquiv_of_det_step (fun _ => .matchHit hvs hm2))
+        closedObsEquiv_of_det_step (fun _ => .matchHit hvs hm2)
       have hflt1 := substMany_binds_filter_eq (p := p1) (binds := (pairs.map Prod.fst).zip ws)
         (fun q hq => (hws_val_cl q.2 (mem_snd_of_mem_zip hq)).2)
         (fun q hq => (henv.1 q hq).2) (matchPat_fst_eq_patBoundNames p1 hm1) b1
@@ -15191,7 +16243,8 @@ theorem checkAlphaOpt_sound (Φ : FunEnv) (ρ : List (Ident × Ident)) :
       simp only [checkAlphaOpt, Bool.and_eq_true] at h
       exact .matchAlpha (checkAlphaOpt_sound Φ ρ s1 s2 h.1) (checkAlphaOptArms_sound Φ ρ arms1 arms2 h.2)
     | _ => simp [checkAlphaOpt] at h
-  | .lam _ _ _ _, _, h | .while_ _ _, _, h | .getTag _, _, h | .cellNew _, _, h
+  | .lam _ _ _ _, _, h | .while_ _ _, _, h | .join _ _ _ _ _, _, h | .jump _ _, _, h
+  | .getTag _, _, h | .cellNew _, _, h
   | .cellGet _, _, h | .cellSet _ _, _, h | .spawn _, _, h | .await _, _, h | .concPrim _ _, _, h => by
     simp [checkAlphaOpt] at h
 termination_by e1 => sizeOf e1
@@ -15293,8 +16346,8 @@ private theorem steps_apply_vs_applyDir_optBody {Δ : AdtEnv} {Φ2 : FunEnv}
     have hbeta1 : ClosedObsEquiv Δ Φ2 Φ2
         (.apply (.lam m ps ret (substMany (zipParams fvs fvVals) body)) doneVals)
         (substMany (zipParams ps doneVals) (substMany (zipParams fvs fvVals) body)) :=
-      ClosedObsEquiv.of_obsEquiv (obsEquiv_of_det_step (fun _ =>
-        .applyBeta (fun v hv => (hdone v hv).1) htot))
+      closedObsEquiv_of_det_step (fun _ =>
+        .applyBeta (fun v hv => (hdone v hv).1) htot)
     have hfull_vs : ∀ v ∈ fvVals ++ doneVals, IsValue v := by
       intro v hv; rcases List.mem_append.mp hv with h1 | h2
       · exact hfvVal v h1
@@ -15304,9 +16357,9 @@ private theorem steps_apply_vs_applyDir_optBody {Δ : AdtEnv} {Φ2 : FunEnv}
     have hbeta2 : ClosedObsEquiv Δ Φ2 Φ2
         (.applyDir flatName (fvVals ++ doneVals))
         (substMany (zipParams (fvsFresh ++ psFresh) (fvVals ++ doneVals)) optBody) :=
-      ClosedObsEquiv.of_obsEquiv (obsEquiv_of_det_step (fun _ =>
-        .applyDirBeta hflat hfull_vs hfull_len))
-    rw [hbeta1 σ σ' out hσ hout, hbeta2 σ σ' out hσ hout]
+      closedObsEquiv_of_det_step (fun _ =>
+        .applyDirBeta hflat hfull_vs hfull_len)
+    rw [hbeta1 σ σ' out hσ (Or.inl hout), hbeta2 σ σ' out hσ (Or.inl hout)]
     have hswap : substMany (zipParams ps doneVals) (substMany (zipParams fvs fvVals) body) =
         substMany (zipParams ps doneVals ++ zipParams fvs fvVals) body := by
       rw [← substMany_append_eq]
@@ -15344,7 +16397,7 @@ private theorem steps_apply_vs_applyDir_optBody {Δ : AdtEnv} {Φ2 : FunEnv}
           rw [hnone_ps]
           cases lookupSubstEnv z (zipParams fvs fvVals) <;> rfl
     rw [hswap]
-    apply alphaOptRel_subst_closedObsEquiv Δ hΦ2cl hrel ?_ σ σ' out hσ hout
+    apply alphaOptRel_subst_closedObsEquiv Δ hΦ2cl hrel ?_ σ σ' out hσ (Or.inl hout)
     refine ⟨?_, ?_, ?_⟩
     · intro q hq; rcases List.mem_append.mp hq with h1 | h2
       · unfold zipParams at h1; exact hdone q.2 (mem_snd_of_mem_zip h1)
@@ -16392,7 +17445,7 @@ private theorem wrapFreshLetBinds_subst_closedObsEquiv (Δ : AdtEnv) (Φ : FunEn
     have hstep1 : ClosedObsEquiv Δ Φ Φ
         (.let_ f (substMany σEnv rhs) (substMany (σEnv.filter (fun p => !(f == p.1))) (wrapFreshLetBinds fr rr body)))
         (subst f (substMany σEnv rhs) (substMany (σEnv.filter (fun p => !(f == p.1))) (wrapFreshLetBinds fr rr body))) :=
-      ClosedObsEquiv.of_obsEquiv (obsEquiv_of_det_step (fun _ => .letVal hvr))
+      closedObsEquiv_of_det_step (fun _ => .letVal hvr)
     refine ClosedObsEquiv.trans hstep1 ?_
     rw [subst_substMany_filter_eq f hcr (fun p hp => (hvals p hp).2) (wrapFreshLetBinds fr rr body)]
     let σEnv' := (f, substMany σEnv rhs) :: σEnv
@@ -16499,7 +17552,7 @@ theorem coTryReduceMatchEnv_alphaClone_obsEquiv (Δ : AdtEnv) {Φ : FunEnv} (hΦ
             ((pa, substMany (σEnv.filter (fun p => !((patBoundNames pa).contains p.1))) ba) ::
              substManyArms σEnv (r ++ (hitPat, hitBody) :: tailArms)))
           (.match_ (substMany σEnv scrut) (substManyArms σEnv (r ++ (hitPat, hitBody) :: tailArms))) :=
-        ClosedObsEquiv.of_obsEquiv (obsEquiv_of_det_step (fun _ => .matchMiss hv_s hno))
+        closedObsEquiv_of_det_step (fun _ => .matchMiss hv_s hno)
       exact ClosedObsEquiv.trans hmiss (ih (fun x hx => hs_all x (List.mem_cons_of_mem _ hx)))
   refine ClosedObsEquiv.trans (hskip_steps skippedArms hskip) ?_
   simp only [substManyArms, List.map]
@@ -16509,7 +17562,7 @@ theorem coTryReduceMatchEnv_alphaClone_obsEquiv (Δ : AdtEnv) {Φ : FunEnv} (hΦ
         ((hitPat, substMany (σEnv.filter (fun p => !((patBoundNames hitPat).contains p.1))) hitBody) ::
          substManyArms σEnv tailArms))
       (substMany semBinds (substMany (σEnv.filter (fun p => !((patBoundNames hitPat).contains p.1))) hitBody)) :=
-    ClosedObsEquiv.of_obsEquiv (obsEquiv_of_det_step (fun _ => .matchHit hv_s hmp_hit))
+    closedObsEquiv_of_det_step (fun _ => .matchHit hv_s hmp_hit)
   refine ClosedObsEquiv.trans hhit_step ?_
   have hsem_fst : semBinds.map Prod.fst = patBoundNames hitPat :=
     matchPat_fst_eq_patBoundNames hitPat hmp_hit
@@ -16594,11 +17647,11 @@ def ctxInDom (dom : Ident → Bool) : ExprCtx → Bool
   | .matchArm scrut pre _ C post =>
     exprInDom dom scrut && exprArmsInDom dom pre && ctxInDom dom C && exprArmsInDom dom post
   | .tupleElem pre C post | .blockElem pre C post | .makeDataElem _ _ pre C post
-  | .concPrimElem _ pre C post =>
+  | .concPrimElem _ pre C post | .jumpElem _ pre C post =>
     exprListInDom dom pre && ctxInDom dom C && exprListInDom dom post
   | .getTag C | .cellNew C | .cellGet C | .spawn C | .await C => ctxInDom dom C
-  | .cellSetL C b => ctxInDom dom C && exprInDom dom b
-  | .cellSetR a C => exprInDom dom a && ctxInDom dom C
+  | .cellSetL C b | .joinJsBody _ _ _ C b => ctxInDom dom C && exprInDom dom b
+  | .cellSetR a C | .joinBody _ _ _ a C => exprInDom dom a && ctxInDom dom C
 
 private theorem exprListInDom_append {dom : Ident → Bool} {l1 l2 : List Expr} :
     exprListInDom dom (l1 ++ l2) = (exprListInDom dom l1 && exprListInDom dom l2) := by
@@ -16619,10 +17672,10 @@ theorem ctxInDom_fill {dom : Ident → Bool} (C : ExprCtx) {e : Expr}
   | hole => exact he
   | lam _ _ _ C ih | un _ C ih | getTag C ih | cellNew C ih | cellGet C ih | spawn C ih | await C ih =>
     simp only [ctxInDom, ExprCtx.fill, exprInDom] at hC ⊢; exact ih hC
-  | letLhs _ C b ih | binL _ C b ih | whileCond C b ih | cellSetL C b ih =>
+  | letLhs _ C b ih | binL _ C b ih | whileCond C b ih | cellSetL C b ih | joinJsBody _ _ _ C b ih =>
     simp only [ctxInDom, ExprCtx.fill, exprInDom, Bool.and_eq_true] at hC ⊢
     exact ⟨ih hC.1, hC.2⟩
-  | letRhs _ a C ih | binR _ a C ih | whileBody a C ih | cellSetR a C ih =>
+  | letRhs _ a C ih | binR _ a C ih | whileBody a C ih | cellSetR a C ih | joinBody _ _ _ a C ih =>
     simp only [ctxInDom, ExprCtx.fill, exprInDom, Bool.and_eq_true] at hC ⊢
     exact ⟨hC.1, ih hC.2⟩
   | applyFn C args ih =>
@@ -16650,7 +17703,7 @@ theorem ctxInDom_fill {dom : Ident → Bool} (C : ExprCtx) {e : Expr}
     simp only [ctxInDom, ExprCtx.fill, exprInDom, Bool.and_eq_true] at hC ⊢
     exact ⟨⟨hC.1.1, hC.1.2⟩, ih hC.2⟩
   | tupleElem pre C post ih | blockElem pre C post ih | makeDataElem _ _ pre C post ih
-  | concPrimElem _ pre C post ih =>
+  | concPrimElem _ pre C post ih | jumpElem _ pre C post ih =>
     simp only [ctxInDom, ExprCtx.fill, exprInDom, exprListInDom_append, exprListInDom, Bool.and_eq_true] at hC ⊢
     exact ⟨hC.1.1, ih hC.1.2, hC.2⟩
 
@@ -16662,9 +17715,9 @@ theorem ctxInDom_comp {dom : Ident → Bool} (C1 C2 : ExprCtx)
   | lam _ _ _ C ih | un _ C ih | getTag C ih | cellNew C ih | cellGet C ih | spawn C ih | await C ih =>
     simp only [ctxInDom, ExprCtx.comp] at h1 ⊢; exact ih h1
   | letLhs _ C _ ih | binL _ C _ ih | whileCond C _ ih | matchScrut C _ ih
-  | cellSetL C _ ih | applyFn C _ ih =>
+  | cellSetL C _ ih | applyFn C _ ih | joinJsBody _ _ _ C _ ih =>
     simp only [ctxInDom, ExprCtx.comp, Bool.and_eq_true] at h1 ⊢; exact ⟨ih h1.1, h1.2⟩
-  | letRhs _ _ C ih | binR _ _ C ih | whileBody _ C ih | cellSetR _ C ih =>
+  | letRhs _ _ C ih | binR _ _ C ih | whileBody _ C ih | cellSetR _ C ih | joinBody _ _ _ _ C ih =>
     simp only [ctxInDom, ExprCtx.comp, Bool.and_eq_true] at h1 ⊢; exact ⟨h1.1, ih h1.2⟩
   | applyArg _ _ C _ ih | applyDirArg _ _ C _ ih | matchArm _ _ _ C _ ih =>
     simp only [ctxInDom, ExprCtx.comp, Bool.and_eq_true] at h1 ⊢
@@ -16673,7 +17726,7 @@ theorem ctxInDom_comp {dom : Ident → Bool} (C1 C2 : ExprCtx)
     simp only [ctxInDom, ExprCtx.comp, Bool.and_eq_true] at h1 ⊢
     exact ⟨⟨ih h1.1.1, h1.1.2⟩, h1.2⟩
   | ifT _ C _ ih | tupleElem _ C _ ih | blockElem _ C _ ih | makeDataElem _ _ _ C _ ih
-  | concPrimElem _ _ C _ ih =>
+  | concPrimElem _ _ C _ ih | jumpElem _ _ C _ ih =>
     simp only [ctxInDom, ExprCtx.comp, Bool.and_eq_true] at h1 ⊢
     exact ⟨⟨h1.1.1, ih h1.1.2⟩, h1.2⟩
   | ifE _ _ C ih =>
@@ -16685,7 +17738,7 @@ private theorem exprInDom_mono {d1 d2 : Ident → Bool} (hsub : ∀ f, d1 f = tr
     (e : Expr) → exprInDom d1 e = true → exprInDom d2 e = true
   | .lit _, _ | .var _, _ | .loc _, _ | .taskRef _, _ | .syncRef _ _, _ | .trap _, _ => rfl
   | .lam _ _ _ b, h => exprInDom_mono hsub b h
-  | .tuple es, h | .block es, h | .makeData _ _ es, h | .concPrim _ es, h =>
+  | .tuple es, h | .block es, h | .makeData _ _ es, h | .concPrim _ es, h | .jump _ es, h =>
     exprListInDom_mono hsub es h
   | .apply fn args, h => by
     simp only [exprInDom, Bool.and_eq_true] at h ⊢
@@ -16693,7 +17746,7 @@ private theorem exprInDom_mono {d1 d2 : Ident → Bool} (hsub : ∀ f, d1 f = tr
   | .applyDir nm args, h => by
     simp only [exprInDom, Bool.and_eq_true] at h ⊢
     exact ⟨hsub nm h.1, exprListInDom_mono hsub args h.2⟩
-  | .bin _ a b, h | .let_ _ a b, h | .while_ a b, h | .cellSet a b, h => by
+  | .bin _ a b, h | .let_ _ a b, h | .while_ a b, h | .join _ _ _ a b, h | .cellSet a b, h => by
     simp only [exprInDom, Bool.and_eq_true] at h ⊢
     exact ⟨exprInDom_mono hsub a h.1, exprInDom_mono hsub b h.2⟩
   | .un _ a, h | .getTag a, h | .cellNew a, h | .cellGet a, h | .spawn a, h | .await a, h =>
@@ -16728,10 +17781,10 @@ theorem ctxInDom_mono {d1 d2 : Ident → Bool} (hsub : ∀ f, d1 f = true → d2
   | .hole, _ => rfl
   | .lam _ _ _ C, h | .un _ C, h | .getTag C, h | .cellNew C, h | .cellGet C, h
   | .spawn C, h | .await C, h => ctxInDom_mono hsub C h
-  | .letLhs _ C b, h | .binL _ C b, h | .whileCond C b, h | .cellSetL C b, h => by
+  | .letLhs _ C b, h | .binL _ C b, h | .whileCond C b, h | .cellSetL C b, h | .joinJsBody _ _ _ C b, h => by
     simp only [ctxInDom, Bool.and_eq_true] at h ⊢
     exact ⟨ctxInDom_mono hsub C h.1, exprInDom_mono hsub b h.2⟩
-  | .letRhs _ a C, h | .binR _ a C, h | .whileBody a C, h | .cellSetR a C, h => by
+  | .letRhs _ a C, h | .binR _ a C, h | .whileBody a C, h | .cellSetR a C, h | .joinBody _ _ _ a C, h => by
     simp only [ctxInDom, Bool.and_eq_true] at h ⊢
     exact ⟨exprInDom_mono hsub a h.1, ctxInDom_mono hsub C h.2⟩
   | .applyFn C args, h => by
@@ -16762,7 +17815,7 @@ theorem ctxInDom_mono {d1 d2 : Ident → Bool} (hsub : ∀ f, d1 f = true → d2
     simp only [ctxInDom, Bool.and_eq_true] at h ⊢
     exact ⟨⟨exprInDom_mono hsub c h.1.1, exprInDom_mono hsub t h.1.2⟩, ctxInDom_mono hsub C h.2⟩
   | .tupleElem pre C post, h | .blockElem pre C post, h | .makeDataElem _ _ pre C post, h
-  | .concPrimElem _ pre C post, h => by
+  | .concPrimElem _ pre C post, h | .jumpElem _ pre C post, h => by
     simp only [ctxInDom, Bool.and_eq_true] at h ⊢
     exact ⟨⟨exprListInDom_mono hsub pre h.1.1, ctxInDom_mono hsub C h.1.2⟩, exprListInDom_mono hsub post h.2⟩
 
@@ -17265,7 +18318,7 @@ theorem specFn_body_makeCls_wrapper_obsEquiv (n q acc : Int64)
       ClosedObsEquiv (fun _ => none) Φx Φx
         (substMany (zipParams afterSpecLoopCollSpec19Fd.params vs) afterSpecLoopCollSpec19Fd.body)
         (substMany (zipParams placeholderSpecLoopCollSpec19Fd.params vs) placeholderSpecLoopCollSpec19Fd.body) := by
-    intro Φx _ vs hvs hcl hvlen
+    intro Φx hΦx_cl vs hvs hcl hvlen
     rcases vs with _ | ⟨vn, _ | ⟨vq, _ | ⟨vacc, _ | _⟩⟩⟩ <;> try (simp [afterSpecLoopCollSpec19Fd] at hvlen)
     have hvn : IsValue vn := hvs vn (by simp)
     have hvq : IsValue vq := hvs vq (by simp)
@@ -17310,30 +18363,62 @@ theorem specFn_body_makeCls_wrapper_obsEquiv (n q acc : Int64)
         substManyList, List.map, (substMany_atom_eq env).1, substMany_var_lookup henv_cl]
       simp [env, lookupSubstEnv]
     rw [hafter_eq, hph_eq]
-    apply ClosedObsEquiv.of_obsEquiv
-    refine inline1_reconstructed_cls_let_obsEquiv
-      "$co$21$f" .shared "$co$24$z" .int .int (.bin .mul (.var "$co$24$z") vq)
-      "$co$26$z" (.lit _) (.bin (.var (by decide)) (.closed hcq)) E ?_ ?_
-    · intro a b hab
-      apply if_else_obsEquiv_congr
-      have hadd : ObsEquiv (fun _ => none) Φx Φx (.bin .add vacc a) (.bin .add vacc b) :=
-        activeCtx_obsEquiv_congr (isActiveCtx_binRight (fun _ => none) (by decide) (by decide) hvacc) hab
-      simpa using activeList_obsEquiv_congr (Δ := fun _ => none) (Φ := Φx)
-        (Expr.applyDir "specLoopColl$spec$19")
-        (fun ws hws rest => isActiveCtx_applyDirArg (fun _ => none) "specLoopColl$spec$19" hws rest)
-        (es1 := [.bin .sub vn (.lit (.int 1)), vq, .bin .add vacc a])
-        (es2 := [.bin .sub vn (.lit (.int 1)), vq, .bin .add vacc b])
-        [] (fun _ h => by cases h) rfl
-        (fun i h1 _ => by
-          have hi3 : i < 3 := by simpa using h1
-          match i, hi3 with
-          | 0, _ => exact ObsEquiv.refl _ _ _
-          | 1, _ => exact ObsEquiv.refl _ _ _
-          | 2, _ => exact hadd)
-    · simp [E, subst, substList,
-        subst_not_mem_freeVars vn (by simp [hcn]),
-        subst_not_mem_freeVars vq (by simp [hcq]),
-        subst_not_mem_freeVars vacc (by simp [hcacc])]
+    have hletCls : ClosedObsEquiv (fun _ => none) Φx Φx
+        (.let_ "$co$21$f" (.lam .shared [("$co$24$z", .int)] .int (.bin .mul (.var "$co$24$z") vq))
+          (E (.apply (.var "$co$21$f") [.lit (.int 2)])))
+        (E (.apply (.lam .shared [("$co$24$z", .int)] .int (.bin .mul (.var "$co$24$z") vq)) [.lit (.int 2)])) := by
+      have hsub : subst "$co$21$f" (.lam .shared [("$co$24$z", .int)] .int (.bin .mul (.var "$co$24$z") vq))
+          (E (.apply (.var "$co$21$f") [.lit (.int 2)])) =
+          E (.apply (.lam .shared [("$co$24$z", .int)] .int (.bin .mul (.var "$co$24$z") vq)) [.lit (.int 2)]) := by
+        simp [E, subst, substList,
+          subst_not_mem_freeVars vn (by simp [hcn]),
+          subst_not_mem_freeVars vq (by simp [hcq]),
+          subst_not_mem_freeVars vacc (by simp [hcacc])]
+      rw [← hsub]
+      exact closedObsEquiv_of_det_step (fun _ => .letVal (.lam _ _ _ _))
+    have hbeta : ClosedObsEquiv (fun _ => none) Φx Φx
+        (.apply (.lam .shared [("$co$24$z", .int)] .int (.bin .mul (.var "$co$24$z") vq)) [.lit (.int 2)])
+        (subst "$co$24$z" (.lit (.int 2)) (.bin .mul (.var "$co$24$z") vq)) :=
+      closedObsEquiv_of_det_step (fun _ => .applyBeta (fun v hv => by simp at hv; subst hv; exact .lit _) rfl)
+    have hinl : ClosedObsEquiv (fun _ => none) Φx Φx
+        (.let_ "$co$26$z" (.lit (.int 2)) (subst "$co$24$z" (.var "$co$26$z") (.bin .mul (.var "$co$24$z") vq)))
+        (subst "$co$24$z" (.lit (.int 2)) (.bin .mul (.var "$co$24$z") vq)) := by
+      have hfr : SafeFreshFor "$co$26$z" (.bin .mul (.var "$co$24$z") vq) :=
+        .bin (.var (by decide)) (.closed hcq)
+      rw [← subst_fresh_var_cancel (w := .lit (.int 2)) (.bin .mul (.var "$co$24$z") vq) hfr]
+      exact closedObsEquiv_of_det_step (fun _ => .letVal (.lit _))
+    have hEcongr : ∀ a b, freeVars b = [] → ClosedObsEquiv (fun _ => none) Φx Φx a b →
+        ClosedObsEquiv (fun _ => none) Φx Φx (E a) (E b) := by
+      intro a b hb_cl hab
+      have hadd : ClosedObsEquiv (fun _ => none) Φx Φx (.bin .add vacc a) (.bin .add vacc b) :=
+        activeCtx_closedObsEquiv_congr (isActiveCtx_binRight (fun _ => none) (by decide) (by decide) hvacc) hab
+      have hcall : ClosedObsEquiv (fun _ => none) Φx Φx
+          (.applyDir "specLoopColl$spec$19" [.bin .sub vn (.lit (.int 1)), vq, .bin .add vacc a])
+          (.applyDir "specLoopColl$spec$19" [.bin .sub vn (.lit (.int 1)), vq, .bin .add vacc b]) := by
+        simpa using activeList_closedObsEquiv_congr (Δ := fun _ => none) hΦx_cl
+          (Expr.applyDir "specLoopColl$spec$19")
+          (fun ws hws rest => isActiveCtx_applyDirArg (fun _ => none) "specLoopColl$spec$19" hws rest)
+          (es1 := [.bin .sub vn (.lit (.int 1)), vq, .bin .add vacc a])
+          (es2 := [.bin .sub vn (.lit (.int 1)), vq, .bin .add vacc b])
+          [] (fun _ h => by cases h)
+          (fun e he => by
+            simp at he; rcases he with rfl | rfl | rfl
+            · simp [freeVars, hcn]
+            · exact hcq
+            · simp [freeVars, hcacc, hb_cl])
+          rfl
+          (fun i h1 _ => by
+            have hi3 : i < 3 := by simpa using h1
+            match i, hi3 with
+            | 0, _ => exact ClosedObsEquiv.refl _ _ _
+            | 1, _ => exact ClosedObsEquiv.refl _ _ _
+            | 2, _ => exact hadd)
+      exact if_closedObsEquiv_congr hΦx_cl (by simp [freeVars, hcn])
+        (ClosedObsEquiv.refl _ _ _) (ClosedObsEquiv.refl _ _ _) hcall
+    have hsub_cl : freeVars (subst "$co$24$z" (.lit (.int 2)) (.bin .mul (.var "$co$24$z") vq)) = [] := by
+      simp [subst, subst_not_mem_freeVars vq (by simp [hcq]), freeVars, hcq]
+    exact ClosedObsEquiv.trans (hEcongr _ _ hsub_cl hinl)
+      (ClosedObsEquiv.symm (ClosedObsEquiv.trans hletCls (hEcongr _ _ hsub_cl hbeta)))
   exact recFunBody_obsEquiv_congr hΦ2_cl hΦw_cl (f := "specLoopColl$spec$19")
     rfl rfl
     (fun g hg => by

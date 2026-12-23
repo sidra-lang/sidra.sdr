@@ -23,6 +23,7 @@ inductive OwnershipOperator where
   | spawn
   | await
   | concPrim (op : ConcPrim)
+  | jump (lbl : Ident)
 
 def OwnershipOperator.expression (op : OwnershipOperator) (args : List Expr) : Option Expr :=
   match op, args with
@@ -39,6 +40,7 @@ def OwnershipOperator.expression (op : OwnershipOperator) (args : List Expr) : O
   | .spawn, [a] => some (.spawn a)
   | .await, [a] => some (.await a)
   | .concPrim op, es => some (.concPrim op es)
+  | .jump lbl, es => some (.jump lbl es)
   | _, _ => none
 
 /-- The ownership projection keeps one value-producing node for each

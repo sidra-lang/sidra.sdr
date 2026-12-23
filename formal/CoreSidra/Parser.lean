@@ -366,6 +366,12 @@ private partial def parseExpr : SExpr → Except String Expr
     pure (.if_ (← parseExpr c) (← parseExpr t) (← parseExpr e))
   | .list [.atom "while", c, b] => do
     pure (.while_ (← parseExpr c) (← parseExpr b))
+  | .list [.atom "join", lbl, .list ps, jsBody, entryBody] => do
+    pure (.join false (← expectStr lbl) (← ps.mapM expectStr) (← parseExpr jsBody) (← parseExpr entryBody))
+  | .list [.atom "joinrec", lbl, .list ps, jsBody, entryBody] => do
+    pure (.join true (← expectStr lbl) (← ps.mapM expectStr) (← parseExpr jsBody) (← parseExpr entryBody))
+  | .list (.atom "jump" :: lbl :: args) => do
+    pure (.jump (← expectStr lbl) (← args.mapM parseExpr))
   | .list (.atom "match" :: scrut :: arms) => do
     let s ← parseExpr scrut
     let arms' ← arms.mapM fun

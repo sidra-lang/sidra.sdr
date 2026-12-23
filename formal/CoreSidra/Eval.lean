@@ -117,6 +117,16 @@ private theorem asMakeData?_sound {e : Expr} {adt : Ident} {tag : Nat} {vs : Lis
   cases e <;> simp [asMakeData?] at h
   rcases h with ⟨rfl, rfl, rfl⟩; rfl
 
+private def asJump? : Expr → Option (Ident × List Expr)
+  | .jump lbl args => some (lbl, args)
+  | _ => none
+
+private theorem asJump?_sound {e : Expr} {lbl : Ident} {args : List Expr}
+    (h : asJump? e = some (lbl, args)) :
+    e = .jump lbl args := by
+  cases e <;> simp [asJump?] at h
+  rcases h with ⟨rfl, rfl⟩; rfl
+
 /-- Executable leftmost-trap finder after evaluated prefix values (`ListFirstTrap`). -/
 def firstTrap? : List Expr → Option Trap
   | [] => none
@@ -281,6 +291,40 @@ def stepOnce (Δ : AdtEnv) (Φ : FunEnv) : Expr → Store → Option (Expr × St
         | none => none
   | .while_ c b, σ =>
     some (.if_ c (.block [b, .while_ c b]) (.lit .unit), σ)
+  | .jump lbl args, σ =>
+    match firstTrap? args with
+    | some t => some (.trap t, σ)
+    | none =>
+      match stepListOnce Δ Φ args σ with
+      | some (args', σ') => some (.jump lbl args', σ')
+      | none => none
+  | .join isRec lbl ps jsBody e, σ =>
+    match asTrap? e with
+    | some t => some (.trap t, σ)
+    | none =>
+      if isValB e then
+        some (e, σ)
+      else
+        match asJump? e with
+        | some (lbl', vs) =>
+          if isValListB vs then
+            if lbl' == lbl then
+              if vs.length == ps.length then
+                if isRec then
+                  some (.join true lbl ps jsBody (substMany (ps.zip vs) jsBody), σ)
+                else
+                  some (substMany (ps.zip vs) jsBody, σ)
+              else none
+            else
+              some (.jump lbl' vs, σ)
+          else
+            match stepOnce Δ Φ e σ with
+            | some (e', σ') => some (.join isRec lbl ps jsBody e', σ')
+            | none => none
+        | none =>
+          match stepOnce Δ Φ e σ with
+          | some (e', σ') => some (.join isRec lbl ps jsBody e', σ')
+          | none => none
   | .match_ s arms, σ =>
     match asTrap? s with
     | some t => some (.trap t, σ)
@@ -663,6 +707,75 @@ theorem stepOnce_sound {Δ : AdtEnv} {Φ : FunEnv} {e e' : Expr} {σ σ' : Store
     unfold stepOnce at h
     injection h with h; injection h with he hσ; subst he hσ
     exact .whileUnfold
+  | jump lbl args =>
+    simp only [stepOnce] at h
+    cases ht : firstTrap? args with
+    | some t =>
+      rw [ht] at h; injection h with h; injection h with he hσ; subst he hσ
+      exact .jumpTrap (firstTrap?_sound ht)
+    | none =>
+      rw [ht] at h
+      cases hs : stepListOnce Δ Φ args σ with
+      | none => rw [hs] at h; cases h
+      | some p =>
+        rcases p with ⟨args', σ1⟩
+        rw [hs] at h; injection h with h; injection h with he hσ; subst he hσ
+        exact .jumpArgs (stepListOnce_sound hs)
+  | join isRec lbl ps jsBody e =>
+    simp only [stepOnce] at h
+    cases ht : asTrap? e with
+    | some t =>
+      rw [ht] at h; injection h with h; injection h with he hσ; subst he hσ
+      rw [asTrap?_sound ht]
+      exact .joinTrap
+    | none =>
+      rw [ht] at h; dsimp only at h
+      split at h
+      · rename_i hve
+        injection h with h; injection h with he hσ; subst he hσ
+        exact .joinVal (isValB_sound hve)
+      · cases hj : asJump? e with
+        | none =>
+          rw [hj] at h; dsimp only at h
+          cases hs : stepOnce Δ Φ e σ with
+          | none => rw [hs] at h; cases h
+          | some p =>
+            rcases p with ⟨e', σ1⟩
+            rw [hs] at h; injection h with h; injection h with he hσ; subst he hσ
+            exact .joinStep (stepOnce_sound hs)
+        | some q =>
+          rcases q with ⟨lbl', vs⟩
+          rw [hj] at h; dsimp only at h
+          split at h
+          · rename_i hvs
+            split at h
+            · rename_i hlbl
+              have hlblEq : lbl' = lbl := beq_iff_eq.mp hlbl
+              subst hlblEq
+              split at h
+              · rename_i hlen
+                have hlenEq : vs.length = ps.length := beq_iff_eq.mp hlen
+                cases isRec
+                · simp only [Bool.false_eq_true, ↓reduceIte] at h
+                  injection h with h; injection h with he hσ; subst he hσ
+                  rw [asJump?_sound hj]
+                  exact .joinJumpHitNonRec (isValListB_sound hvs) hlenEq
+                · simp only [↓reduceIte] at h
+                  injection h with h; injection h with he hσ; subst he hσ
+                  rw [asJump?_sound hj]
+                  exact .joinJumpHitRec (isValListB_sound hvs) hlenEq
+              · cases h
+            · rename_i hlblNe
+              have hne : lbl' ≠ lbl := fun eq => hlblNe (beq_iff_eq.mpr eq)
+              injection h with h; injection h with he hσ; subst he hσ
+              rw [asJump?_sound hj]
+              exact .joinJumpMiss hne (isValListB_sound hvs)
+          · cases hs : stepOnce Δ Φ e σ with
+            | none => rw [hs] at h; cases h
+            | some p =>
+              rcases p with ⟨e', σ1⟩
+              rw [hs] at h; injection h with h; injection h with he hσ; subst he hσ
+              exact .joinStep (stepOnce_sound hs)
   | match_ s arms =>
     unfold stepOnce at h
     cases ht : asTrap? s with
