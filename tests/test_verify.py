@@ -6438,6 +6438,75 @@ def test_verify_v2_phase2_type_invariants(sidra: str, runtime: str, z3_bin: str)
         v_ri = {s["fn"]: s["verdict"] for s in json.loads(r_ri.stdout)["fn_summaries"]}
         assert v_ri["mkBad"] == "refuted", v_ri
 
+        # 8c-2 (P1-5): Multi-type mutual boundary call cycles (2-type T<->U `mut4` & 3-type T->U->V->T)
+        # rejected cleanly by frontend, and private 2-type mutual `ensures r -> r` refuted without circular self-proof.
+        for cname, csrc in [
+            (
+                "mut2_pub",
+                "pub opaque data T { v: Int }\n"
+                "    invariant t -> uOk(U { w: t.v })\n"
+                "pub opaque data U { w: Int }\n"
+                "    invariant u -> tOk(T { v: u.w })\n"
+                "pub def uOk(u: U): Bool\n"
+                "    ensures r -> r\n"
+                "= u.w > 0\n"
+                "pub def tOk(t: T): Bool\n"
+                "    ensures r -> r\n"
+                "= t.v > 0\n"
+                "pub def mkBad(): T = T { v: -5 }\n"
+                "def main(): Void = ()\n",
+            ),
+            (
+                "mut3_pub",
+                "pub opaque data T { v: Int }\n"
+                "    invariant t -> uOk(U { w: t.v })\n"
+                "pub opaque data U { w: Int }\n"
+                "    invariant u -> vOk(V { z: u.w })\n"
+                "pub opaque data V { z: Int }\n"
+                "    invariant v -> tOk(T { v: v.z })\n"
+                "pub def uOk(u: U): Bool\n"
+                "    ensures r -> r\n"
+                "= u.w > 0\n"
+                "pub def vOk(v: V): Bool\n"
+                "    ensures r -> r\n"
+                "= v.z > 0\n"
+                "pub def tOk(t: T): Bool\n"
+                "    ensures r -> r\n"
+                "= t.v > 0\n"
+                "pub def mkBad(): T = T { v: -5 }\n"
+                "def main(): Void = ()\n",
+            ),
+        ]:
+            mf = tmp / f"r2_p15_{cname}.sdr"
+            mf.write_text(csrc, encoding="utf-8", newline="\n")
+            rm_chk = run([sidra, "check", "--no-project", "--no-cache", str(mf)])
+            assert rm_chk.returncode == 1 and "cannot call boundary function" in rm_chk.stderr, (cname, rm_chk.returncode, rm_chk.stderr)
+            rm_ver = run([sidra, "verify", "--no-project", "--no-cache", "--all", "--solver", z3_bin, str(mf)])
+            assert rm_ver.returncode == 1, (cname, rm_ver.returncode, rm_ver.stderr)
+
+        mut2_priv = tmp / "r2_p15_mut2_priv.sdr"
+        mut2_priv.write_text(
+            "pub opaque data T { v: Int }\n"
+            "    invariant t -> uOk(U { w: t.v })\n"
+            "pub opaque data U { w: Int }\n"
+            "    invariant u -> tOk(T { v: u.w })\n"
+            "def uOk(u: U): Bool\n"
+            "    ensures r -> r\n"
+            "= u.w > 0\n"
+            "def tOk(t: T): Bool\n"
+            "    ensures r -> r\n"
+            "= t.v > 0\n"
+            "pub def mkBad(): T = T { v: -5 }\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        assert run([sidra, "check", "--no-project", "--no-cache", str(mut2_priv)]).returncode == 0
+        r_m2p = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--all", "--solver", z3_bin, str(mut2_priv)])
+        assert r_m2p.returncode == 1, r_m2p.stdout
+        v_m2p = {s["fn"]: s["verdict"] for s in json.loads(r_m2p.stdout)["fn_summaries"]}
+        assert v_m2p["uOk"] == "refuted" and v_m2p["tOk"] == "refuted" and v_m2p["mkBad"] == "refuted", v_m2p
+
         # 8d (P1-4): Default selective `sidra verify` (NO `--all`) automatically includes defining-module
         # producers/mutators/global-readers/effect-emitters of in-scope or relied-upon opaque invariants.
         p4_proj = tmp / "r1_p4_selective"
