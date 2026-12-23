@@ -694,15 +694,15 @@ structure ScopeArrayContext where
   layouts : List ScopeArrayLayoutSpec
 
 /-- Compute stride and all pointer slots from the types and the separately
-    checked ADT representation declarations in the GC ABI section (fail-closed
-    on fuel exhaustion or invalid unboxed ADT declarations). -/
+    checked ADT representation declarations in the GC ABI section (cached per ADT,
+    fail-closed on cyclic or invalid unboxed ADT declarations). -/
 def expectedScopeArrayLayout (ctx : ScopeArrayContext) (element : Ty) : Option ScopeArrayLayout := do
   let unboxed := abiUnboxedAdts ctx.gcMasks
   let cstructs := abiCStructAdts ctx.gcMasks
-  let fuel := abiLayoutFuel unboxed
-  let (sz, _) ← abiTypeSizeAlignOpt ctx.adts unboxed fuel element cstructs
+  let cache := buildAbiLayoutCache ctx.adts unboxed cstructs
+  let (sz, _) ← abiTypeSizeAlignCached unboxed cache element
   let stride := max 1 sz
-  let offsets ← abiArrayPointerOffsetsOpt ctx.adts unboxed cstructs fuel element 0
+  let offsets ← abiTypePtrOffsetsCached unboxed cache element 0
   if offsets.isEmpty then some ⟨.noscanArray, stride, []⟩
   else some ⟨.pointerArray, stride, offsets⟩
 
@@ -719,7 +719,8 @@ def expectedScopeAllocatorLayout (ctx : ScopeArrayContext) (name : Ident) : Opti
   | _, _ => none
 
 -- Regression check (P1-3): 3-level nested pure-scalar overlapping unions (`S0`/`S1`/`S2`)
--- must compute `noscanArray` stride 4 (zero pointer offsets), and fuel exhaustion must fail closed (`none`).
+-- and 30-level two-branch shared DAG (`S0..S30`) must compute exact noscan layouts linearly,
+-- and an uncached/missing unboxed ADT must fail closed (`none`).
 private def nestedScalarOverlapCtx : ScopeArrayContext :=
   { adts := [
       { name := "S0", variants := [{ tag := 0, fields := [.char] }, { tag := 1, fields := [.bool] }] },
@@ -734,9 +735,26 @@ private def nestedScalarOverlapCtx : ScopeArrayContext :=
     externs := [],
     layouts := [] }
 
+private def sharedOverlap30Ctx : ScopeArrayContext :=
+  { adts := (List.range 31).map fun k =>
+      if k == 0 then
+        { name := "S0", variants := [{ tag := 0, fields := [.char] }, { tag := 1, fields := [.char] }] }
+      else
+        let prev := s!"S{k - 1}"
+        { name := s!"S{k}", variants := [{ tag := 0, fields := [.adt prev] }, { tag := 1, fields := [.adt prev] }] },
+    gcMasks := (List.range 31).map fun k =>
+      { adtName := s!"S{k}", variants := [(0, .unboxedValue), (1, .unboxedValue)] },
+    externs := [],
+    layouts := [] }
+
+private def sharedOverlap30RevCtx : ScopeArrayContext :=
+  { sharedOverlap30Ctx with adts := sharedOverlap30Ctx.adts.reverse, gcMasks := sharedOverlap30Ctx.gcMasks.reverse }
+
 #guard expectedScopeArrayLayout nestedScalarOverlapCtx (.adt "S2") == some ⟨.noscanArray, 4, []⟩
-#guard abiTypeSizeAlignOpt nestedScalarOverlapCtx.adts ["S0", "S1", "S2"] 0 (.adt "S2") [] == none
-#guard abiArrayPointerOffsetsOpt nestedScalarOverlapCtx.adts ["S0", "S1", "S2"] [] 0 (.adt "S2") 0 == none
+#guard expectedScopeArrayLayout sharedOverlap30Ctx (.adt "S30") == some ⟨.noscanArray, 32, []⟩
+#guard expectedScopeArrayLayout sharedOverlap30RevCtx (.adt "S30") == some ⟨.noscanArray, 32, []⟩
+#guard abiTypeSizeAlignCached ["S0", "S1", "S2"] [] (.adt "S2") == none
+#guard abiTypePtrOffsetsCached ["S0", "S1", "S2"] [] (.adt "S2") 0 == none
 
 def checkedScopeArrayLayout (ctx : ScopeArrayContext) (name : Ident) : Option ScopeArrayLayout := do
   let expected ← expectedScopeAllocatorLayout ctx name

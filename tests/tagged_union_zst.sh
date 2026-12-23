@@ -795,6 +795,28 @@ pub extern "sdr_test_enum_cabi" def testEnumCAbi(mRaw: Int32, cIn: Char): Pair =
     cBumpPair(p)
 }
 
+pub extern "sdr_test_atomic_enum_and_int" def testAtomicEnumAndInt(): Int = {
+    let cm: Cell Mode = __rtAlloca();
+    __rtAtomicStore(cm, M0, 0);
+    let loaded0 = __rtAtomicLoad(cm, 1);
+    let okCas1 = __rtAtomicCas(cm, M0, M2, 4, 1);
+    let okCas2 = __rtAtomicCas(cm, M0, M1, 4, 1);
+    let loaded1 = __rtAtomicLoad(cm, 4);
+    let mCode = match (loaded0, loaded1) {
+        (M0, M2) -> if (okCas1 && !okCas2) 10 else 0,
+        _ -> 0,
+    };
+    let ci: Cell Int = __rtAlloca();
+    __rtAtomicStore(ci, 100, 0);
+    let prevI = __rtAtomicFetchAdd(ci, 23, 4);
+    let curI = __rtAtomicLoad(ci, 1);
+    let c32: Cell Int32 = __rtAlloca();
+    __rtAtomicStore(c32, 5i32, 0);
+    let prev32 = __rtAtomicFetchAdd(c32, 7i32, 4);
+    let cur32 = __rtAtomicLoad(c32, 1);
+    mCode + prevI + curI + i32ToInt(prev32) + i32ToInt(cur32)
+}
+
 pub extern "sdr_test_carray_overlap" def testCArrayOverlap(useArr: Bool, p0: Ptr, p1: Ptr, n: Int): Int = {
     let u1: ArrPtrUnion = if (useArr) {
         let a: Cell (CArray N2 Ptr) = __rtAlloca();
@@ -851,6 +873,7 @@ struct Pair c_bump_pair(struct Pair p) {
 }
 
 extern struct Pair sdr_test_enum_cabi(int32_t mRaw, unsigned char cIn);
+extern int64_t sdr_test_atomic_enum_and_int(void);
 extern int64_t sdr_test_carray_overlap(uint8_t useArr, void *p0, void *p1, int64_t n);
 
 int main(void) {
@@ -859,10 +882,11 @@ int main(void) {
         return 1;
     }
     struct Pair p = sdr_test_enum_cabi(1, 'A');
+    int64_t rAtom = sdr_test_atomic_enum_and_int();
     int64_t a = 11, b = 22;
     int64_t rArr = sdr_test_carray_overlap(1, &a, &b, 7);
     int64_t rInt = sdr_test_carray_overlap(0, &a, &b, 7);
-    printf("%d:%c|%lld|%lld\n", (int)p.m, (char)p.c, (long long)rArr, (long long)rInt);
+    printf("%d:%c|%lld|%lld|%lld\n", (int)p.m, (char)p.c, (long long)rAtom, (long long)rArr, (long long)rInt);
     return 0;
 }
 EOF
@@ -876,8 +900,31 @@ print("PASS [tu_fs_enum_ir_4b]")
 PY
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/fs_enum_carray.ll" -x c "$TMP_DIR/fs_enum_carray_probe.c" -o "$TMP_DIR/fs_enum_carray_bin"
 FS_OUT="$("$TMP_DIR/fs_enum_carray_bin")"
-test "$FS_OUT" = "2:B|366|210"
-echo "PASS [tu_fs_enum_cabi_and_carray_overlap]: $FS_OUT"
+test "$FS_OUT" = "2:B|250|366|210"
+echo "PASS [tu_fs_enum_cabi_atomic_and_carray_overlap]: $FS_OUT"
+
+# Negative P1-2 checks: __rtAtomicFetchAdd must reject pure enum and transparent newtype wrapping pure enum
+cat > "$TMP_DIR/fs_atomic_enum_bad.sdr" << 'EOF'
+pub data Mode { M0, M1 }
+pub extern "bad_enum_add" def badEnumAdd(c: Cell Mode): Mode = __rtAtomicFetchAdd(c, M1, 4)
+EOF
+if "$SIDRA_BIN" --freestanding --no-project -e "$TMP_DIR/fs_atomic_enum_bad.sdr" -o "$TMP_DIR/fs_atomic_enum_bad.ll" >"$TMP_DIR/fs_atomic_enum_bad.out" 2>&1; then
+    echo "FAIL [tu_fs_atomic_enum_fetch_add_rejected]: expected __rtAtomicFetchAdd on pure enum to fail" >&2
+    exit 1
+fi
+grep -q "invalid '__rtAtomicFetchAdd'" "$TMP_DIR/fs_atomic_enum_bad.out"
+
+cat > "$TMP_DIR/fs_atomic_wrap_enum_bad.sdr" << 'EOF'
+pub data Mode { M0, M1 }
+pub data WrapMode(Mode)
+pub extern "bad_wrap_enum_add" def badWrapEnumAdd(c: Cell WrapMode): WrapMode = __rtAtomicFetchAdd(c, WrapMode(M1), 4)
+EOF
+if "$SIDRA_BIN" --freestanding --no-project -e "$TMP_DIR/fs_atomic_wrap_enum_bad.sdr" -o "$TMP_DIR/fs_atomic_wrap_enum_bad.ll" >"$TMP_DIR/fs_atomic_wrap_enum_bad.out" 2>&1; then
+    echo "FAIL [tu_fs_atomic_wrap_enum_fetch_add_rejected]: expected __rtAtomicFetchAdd on WrapMode(Mode) to fail" >&2
+    exit 1
+fi
+grep -q "invalid '__rtAtomicFetchAdd'" "$TMP_DIR/fs_atomic_wrap_enum_bad.out"
+echo "PASS [tu_fs_atomic_enum_fetch_add_rejected]"
 
 echo "[7/8] Checking P1-4 (Lean GC.lean rejects forged >64B tuple newtype) & P2-1 (tagless BigBoxed DWARF/LLDB)..."
 cat > "$TMP_DIR/tu_p14_p21.sdr" << 'EOF'

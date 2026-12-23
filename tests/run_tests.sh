@@ -28290,7 +28290,7 @@ int main(void) {
             assert(o3[i] == in8[i]);
         }
     }
-    assert(sdr_a3_enum_arr_625m_sz() == 163840000);
+    assert(sdr_a3_enum_arr_625m_sz() == 655360000);
     assert(sdr_a3_poly_grid_u16_sz() == 327680000);
     assert(sdr_a3_poly_grid_pixel_sz() == 655360000);
     assert(sdr_a3_poly_tile_n1_sz() == 163840000);

@@ -1777,23 +1777,30 @@ private def abiAlignUp (offset align : Nat) : Nat :=
 def abiCStructAdts (specs : List AdtGcMaskSpec) : List Ident :=
   (specs.filter (·.isCStruct)).map (·.adtName)
 
-private def abiIsNullNichePtr (adts : List AdtDef) (unboxedSet cstructSet : List Ident) :
-    Nat → Ty → Bool
-  | _, .ptr | _, .str | _, .foreignPtr | _, .atomicInt
-  | _, .fn _ _ _
-  | _, .cell _ | _, .mutArray _ | _, .immArray _ | _, .mvar _ | _, .chan _ | _, .task _ | _, .actor _ => true
-  | 0, .adt n => !(unboxedSet.contains n)
-  | fuel + 1, .adt n =>
-    if !(unboxedSet.contains n) then true
-    else if cstructSet.contains n then false
-    else
-      match adts.find? (·.name == n) with
-      | some { variants := [v], .. } =>
-        match v.fields with
-        | [inner] => abiIsNullNichePtr adts unboxedSet cstructSet fuel inner
-        | _ => false
-      | _ => false
-  | _, _ => false
+/-- Single flat leaf inside an overlapping tagged-union payload decomposition. -/
+inductive AbiOverlapLeaf where
+  | ptr
+  | scalar (sz al : Nat)
+  deriving DecidableEq, Repr
+
+/-- Cached LP64 layout summary for a single unboxed ADT, computed once bottom-up
+    so shared multi-variant DAGs (`S0..S30`) run in polynomial/linear time rather
+    than re-expanding shared children exponentially. -/
+structure AbiUnboxedEntry where
+  flatFields           : List Ty
+  size                 : Nat
+  align                : Nat
+  ptrOffsets           : List Nat
+  isNoscan             : Bool
+  isNullNicheEligible  : Bool
+  isTransparentCStruct : Bool
+  overlapLeaves        : Option (List AbiOverlapLeaf)
+  deriving BEq, Repr
+
+abbrev AbiLayoutCache := List (Ident × AbiUnboxedEntry)
+
+def abiLookupCache (cache : AbiLayoutCache) (nm : Ident) : Option AbiUnboxedEntry :=
+  (cache.find? (·.1 == nm)).map Prod.snd
 
 private def abiOverlapAddScalar (sz al : Nat) (st : Nat × Nat × Nat × Bool) : Nat × Nat × Nat × Bool :=
   let (ptrs, off, maxAl, ovf) := st
@@ -1811,96 +1818,254 @@ private def abiOverlapAddPtr (st : Nat × Nat × Nat × Bool) : Nat × Nat × Na
     let nextP := ptrs + 1
     (nextP, off, maxAl, nextP > 4)
 
+private def abiEvalOverlapLeaves (ls : List AbiOverlapLeaf) : Nat × Nat × Nat × Bool :=
+  ls.foldl (fun st leaf =>
+    match leaf with
+    | .ptr => abiOverlapAddPtr st
+    | .scalar sz al => abiOverlapAddScalar sz al st) (0, 0, 1, false)
+
+private def abiIsNullNichePtrCached (unboxedSet : List Ident) (cache : AbiLayoutCache) : Ty → Option Bool
+  | .ptr | .str | .foreignPtr | .atomicInt
+  | .fn _ _ _
+  | .cell _ | .mutArray _ | .immArray _ | .mvar _ | .chan _ | .task _ | .actor _ => some true
+  | .adt n =>
+    if !(unboxedSet.contains n) then some true
+    else (abiLookupCache cache n).map (·.isNullNicheEligible)
+  | _ => some false
+
+private def abiIsTransparentCStructCached (unboxedSet cstructSet : List Ident) (cache : AbiLayoutCache) :
+    Ty → Option Bool
+  | .adt n =>
+    if cstructSet.contains n then some true
+    else if !(unboxedSet.contains n) then some false
+    else (abiLookupCache cache n).map (·.isTransparentCStruct)
+  | _ => some false
+
 mutual
-private def abiDecomposeOverlapTy (adts : List AdtDef) (unboxedSet cstructSet : List Ident) :
-    Nat → Ty → (Nat × Nat × Nat × Bool) → (Nat × Nat × Nat × Bool)
-  | _, _, (p, o, a, true) => (p, o, a, true)
-  | _, .void, st => abiOverlapAddScalar 1 1 st
-  | _, .bool, st => abiOverlapAddScalar 1 1 st
-  | _, .char, st => abiOverlapAddScalar 1 1 st
-  | _, .float32, st => abiOverlapAddScalar 4 4 st
-  | _, .int, st => abiOverlapAddScalar 8 8 st
-  | _, .int64, st => abiOverlapAddScalar 8 8 st
-  | _, .float, st => abiOverlapAddScalar 8 8 st
-  | _, .scopedPtr, st => abiOverlapAddScalar 8 8 st
-  | _, .simd128 _, st => abiOverlapAddScalar 16 8 st
-  | _, .simd256 _, st => abiOverlapAddScalar 32 8 st
-  | fuel, .tuple es, st => abiDecomposeOverlapList adts unboxedSet cstructSet fuel es st
-  | 0, .adt n, st =>
-    if !(unboxedSet.contains n) then abiOverlapAddPtr st
-    else (st.1, st.2.1, st.2.2.1, true)
-  | fuel + 1, .adt n, st =>
-    if !(unboxedSet.contains n) then abiOverlapAddPtr st
-    else
-      match abiUnboxedFieldsFromSet adts unboxedSet cstructSet fuel n with
-      | some fs => abiDecomposeOverlapList adts unboxedSet cstructSet fuel fs st
-      | none => (st.1, st.2.1, st.2.2.1, true)
-  | _, _, st => abiOverlapAddPtr st
-termination_by fuel ty _ => (fuel, sizeOf ty, 2)
+/-- Cached fail-closed LP64 `(byteSize, abiAlign)` layout: recurses structurally on
+    tuples only and looks up unboxed ADTs in `cache` in O(1), returning `none` if an
+    `unboxedSet` ADT is absent from `cache`. -/
+def abiTypeSizeAlignCached (unboxedSet : List Ident) (cache : AbiLayoutCache) : Ty → Option (Nat × Nat)
+  | .void => some (1, 1)
+  | .bool => some (1, 1)
+  | .char => some (1, 1)
+  | .int => some (8, 8)
+  | .float32 => some (4, 4)
+  | .int64 => some (8, 8)
+  | .float => some (8, 8)
+  | .scopedPtr => some (8, 8)
+  | .simd128 _ => some (16, 8)
+  | .simd256 _ => some (32, 8)
+  | .tuple elems => abiStructSizeAlignCached unboxedSet cache elems
+  | .adt n =>
+    if !(unboxedSet.contains n) then some (8, 8)
+    else (abiLookupCache cache n).map (fun e => (e.size, e.align))
+  | _ => some (8, 8)
+termination_by ty => (sizeOf ty, 2)
 
-private def abiDecomposeOverlapList (adts : List AdtDef) (unboxedSet cstructSet : List Ident) :
-    Nat → List Ty → (Nat × Nat × Nat × Bool) → (Nat × Nat × Nat × Bool)
-  | _, [], st => st
-  | fuel, t :: ts, st =>
-    abiDecomposeOverlapList adts unboxedSet cstructSet fuel ts
-      (abiDecomposeOverlapTy adts unboxedSet cstructSet fuel t st)
-termination_by fuel ts _ => (fuel, sizeOf ts, 1)
+def abiStructSizeAlignCached (unboxedSet : List Ident) (cache : AbiLayoutCache) (elems : List Ty) :
+    Option (Nat × Nat) :=
+  if elems.isEmpty then some (0, 1)
+  else
+    match abiStructFieldsLoopCached unboxedSet cache elems 0 1 with
+    | some (endOff, maxAl) => some (abiAlignUp endOff maxAl, maxAl)
+    | none => none
+termination_by (sizeOf elems, 1)
 
-private def abiUnboxedFieldsFromSet (adts : List AdtDef) (unboxedSet cstructSet : List Ident)
-    (fuel : Nat) (adtName : Ident) : Option (List Ty) :=
-  if unboxedSet.contains adtName then
-    match adts.find? (·.name == adtName) with
-    | some { variants := [vinfo], .. } =>
+def abiStructFieldsLoopCached (unboxedSet : List Ident) (cache : AbiLayoutCache)
+    (list : List Ty) (off maxAl : Nat) : Option (Nat × Nat) :=
+  match list with
+  | [] => some (off, maxAl)
+  | el :: rest =>
+    match abiTypeSizeAlignCached unboxedSet cache el with
+    | none => none
+    | some (sz, al) =>
+      let aligned := abiAlignUp off al
+      let maxAl' := if al > maxAl then al else maxAl
+      abiStructFieldsLoopCached unboxedSet cache rest (aligned + sz) maxAl'
+termination_by (sizeOf list, 0)
+end
+
+mutual
+/-- Cached fail-closed GC pointer byte offsets for a value at `offset`. -/
+def abiTypePtrOffsetsCached (unboxedSet : List Ident) (cache : AbiLayoutCache) :
+    Ty → Nat → Option (List Nat)
+  | .void, _ | .bool, _ | .char, _ | .int, _ | .int64, _ | .float, _ | .float32, _
+  | .scopedPtr, _ | .simd128 _, _ | .simd256 _, _ => some []
+  | .tuple fields, offset => abiFieldPtrOffsetsCached unboxedSet cache fields offset
+  | .adt name, offset =>
+    if !(unboxedSet.contains name) then some [offset]
+    else (abiLookupCache cache name).map (fun e => e.ptrOffsets.map (· + offset))
+  | _, offset => some [offset]
+termination_by ty _ => (sizeOf ty, 1)
+
+def abiFieldPtrOffsetsCached (unboxedSet : List Ident) (cache : AbiLayoutCache) :
+    List Ty → Nat → Option (List Nat)
+  | [], _ => some []
+  | field :: fields, offset =>
+    match abiTypeSizeAlignCached unboxedSet cache field with
+    | none => none
+    | some (size, alignment) =>
+      let start := abiAlignUp offset alignment
+      match abiTypePtrOffsetsCached unboxedSet cache field start,
+            abiFieldPtrOffsetsCached unboxedSet cache fields (start + size) with
+      | some xs, some ys => some (xs ++ ys)
+      | _, _ => none
+termination_by fields _ => (sizeOf fields, 0)
+end
+
+mutual
+/-- Outer `none`: child unboxed ADT not in `cache` yet (defer to later pass).
+    Inner `none`: leaf count exceeds 32 (cannot fit in a 32B overlapping tagged union). -/
+private def abiCollectOverlapLeavesCached (unboxedSet : List Ident) (cache : AbiLayoutCache) :
+    Ty → Option (Option (List AbiOverlapLeaf))
+  | .void => some (some [.scalar 1 1])
+  | .bool => some (some [.scalar 1 1])
+  | .char => some (some [.scalar 1 1])
+  | .float32 => some (some [.scalar 4 4])
+  | .int => some (some [.scalar 8 8])
+  | .int64 => some (some [.scalar 8 8])
+  | .float => some (some [.scalar 8 8])
+  | .scopedPtr => some (some [.scalar 8 8])
+  | .simd128 _ => some (some [.scalar 16 8])
+  | .simd256 _ => some (some [.scalar 32 8])
+  | .tuple es => abiCollectOverlapLeavesListCached unboxedSet cache es
+  | .adt n =>
+    if !(unboxedSet.contains n) then some (some [.ptr])
+    else (abiLookupCache cache n).map (·.overlapLeaves)
+  | _ => some (some [.ptr])
+termination_by ty => (sizeOf ty, 1)
+
+private def abiCollectOverlapLeavesListCached (unboxedSet : List Ident) (cache : AbiLayoutCache) :
+    List Ty → Option (Option (List AbiOverlapLeaf))
+  | [] => some (some [])
+  | t :: ts => do
+    let l1 ← abiCollectOverlapLeavesCached unboxedSet cache t
+    let l2 ← abiCollectOverlapLeavesListCached unboxedSet cache ts
+    match l1, l2 with
+    | some xs, some ys =>
+      if xs.length + ys.length > 32 then some none else some (some (xs ++ ys))
+    | _, _ => some none
+termination_by ts => (sizeOf ts, 0)
+end
+
+private def abiFinalizeEntry (unboxedSet : List Ident) (cache : AbiLayoutCache)
+    (flatFields : List Ty) (isNullNicheEligible isTransparentCStruct : Bool) :
+    Option AbiUnboxedEntry := do
+  let (sz, al) ← abiStructSizeAlignCached unboxedSet cache flatFields
+  let ptrs ← abiFieldPtrOffsetsCached unboxedSet cache flatFields 0
+  let leavesOpt ← abiCollectOverlapLeavesListCached unboxedSet cache flatFields
+  return {
+    flatFields := flatFields,
+    size := sz,
+    align := al,
+    ptrOffsets := ptrs,
+    isNoscan := ptrs.isEmpty,
+    isNullNicheEligible := isNullNicheEligible,
+    isTransparentCStruct := isTransparentCStruct,
+    overlapLeaves := leavesOpt
+  }
+
+private def abiComputeEntryFromCache (adts : List AdtDef) (unboxedSet cstructSet : List Ident)
+    (cache : AbiLayoutCache) (adtName : Ident) : Option AbiUnboxedEntry := do
+  if !(unboxedSet.contains adtName) then none
+  else
+    let adt ← adts.find? (·.name == adtName)
+    let isC := cstructSet.contains adtName
+    match adt.variants with
+    | [vinfo] =>
       if vinfo.fields.isEmpty then
-        if cstructSet.contains adtName then none else some [.void]
-      else some vinfo.fields
-    | some { variants := vs, .. } =>
-      if cstructSet.contains adtName || vs.length < 2 || vs.length > 256 then none
+        if isC then none
+        else some {
+          flatFields := [.void],
+          size := 1,
+          align := 1,
+          ptrOffsets := [],
+          isNoscan := true,
+          isNullNicheEligible := false,
+          isTransparentCStruct := false,
+          overlapLeaves := some [.scalar 1 1]
+        }
       else
-        let nicheOpt : Option (List Ty) :=
+        let nullNicheElig ←
+          if isC then some false
+          else match vinfo.fields with
+            | [inner] => abiIsNullNichePtrCached unboxedSet cache inner
+            | _ => some false
+        let transpC ←
+          if isC then some true
+          else match vinfo.fields with
+            | [inner] => abiIsTransparentCStructCached unboxedSet cstructSet cache inner
+            | _ => some false
+        abiFinalizeEntry unboxedSet cache vinfo.fields nullNicheElig transpC
+    | vs =>
+      if isC || vs.length < 2 || vs.length > 256 then none
+      else
+        let nicheFieldOpt : Option (Option Ty) :=
           match vs with
           | [v0, v1] =>
             match v0.fields, v1.fields with
-            | [], [t] =>
-              if abiIsNullNichePtr adts unboxedSet cstructSet fuel t then some [t] else none
-            | [t], [] =>
-              if abiIsNullNichePtr adts unboxedSet cstructSet fuel t then some [t] else none
-            | _, _ => none
-          | _ => none
-        match nicheOpt with
-        | some fs => some fs
+            | [], [t] => (abiIsNullNichePtrCached unboxedSet cache t).map (fun ok => if ok then some t else none)
+            | [t], [] => (abiIsNullNichePtrCached unboxedSet cache t).map (fun ok => if ok then some t else none)
+            | _, _ => some none
+          | _ => some none
+        match ← nicheFieldOpt with
+        | some t =>
+          abiFinalizeEntry unboxedSet cache [t] false false
         | none =>
           let nonEmpty := vs.filter (fun v => !v.fields.isEmpty)
           match nonEmpty with
-          | [] => some [.char]
-          | [vOnly] => some (.char :: vOnly.fields)
+          | [] =>
+            some {
+              flatFields := [.char],
+              size := 1,
+              align := 1,
+              ptrOffsets := [],
+              isNoscan := true,
+              isNullNicheEligible := false,
+              isTransparentCStruct := false,
+              overlapLeaves := some [.scalar 1 1]
+            }
+          | [vOnly] =>
+            abiFinalizeEntry unboxedSet cache (.char :: vOnly.fields) false false
           | _ =>
-            match fuel with
-            | 0 => none
-            | fuel' + 1 =>
-              let (maxPtrs, maxScalarSz, maxScalarAl, ovf) :=
-                vs.foldl (fun (mp, ms, ma, bad) v =>
-                  if bad then (mp, ms, ma, true)
+            let rec evalVars (mp ms ma : Nat) : List VariantDef → Option (Nat × Nat × Nat)
+              | [] => some (mp, ms, ma)
+              | v :: rest => do
+                let leavesOpt ← abiCollectOverlapLeavesListCached unboxedSet cache v.fields
+                match leavesOpt with
+                | none => none
+                | some ls =>
+                  let (vp, vsOff, vsAl, vBad) := abiEvalOverlapLeaves ls
+                  if vBad then none
                   else
-                    let (vp, vsOff, vsAl, vBad) :=
-                      abiDecomposeOverlapList adts unboxedSet cstructSet fuel' v.fields (0, 0, 1, false)
-                    if vBad then (mp, ms, ma, true)
-                    else
-                      let vSz := abiAlignUp vsOff vsAl
-                      (max mp vp, max ms vSz, max ma vsAl, false)) (0, 0, 1, false)
-              if ovf then none
-              else
-                let scalarTys : List Ty :=
-                  if maxScalarSz == 0 then []
-                  else if maxScalarAl ≥ 8 then List.replicate ((maxScalarSz + 7) / 8) .int64
-                  else if maxScalarAl ≥ 4 then List.replicate ((maxScalarSz + 3) / 4) .float32
-                  else List.replicate maxScalarSz .char
-                some (.char :: (List.replicate maxPtrs .ptr ++ scalarTys))
-    | none => none
-  else
-    none
-termination_by (fuel, 0, 0)
-end
+                    let vSz := abiAlignUp vsOff vsAl
+                    evalVars (max mp vp) (max ms vSz) (max ma vsAl) rest
+            let (maxPtrs, maxScalarSz, maxScalarAl) ← evalVars 0 0 1 vs
+            let scalarTys : List Ty :=
+              if maxScalarSz == 0 then []
+              else if maxScalarAl ≥ 8 then List.replicate ((maxScalarSz + 7) / 8) .int64
+              else if maxScalarAl ≥ 4 then List.replicate ((maxScalarSz + 3) / 4) .float32
+              else List.replicate maxScalarSz .char
+            let flatFields := .char :: (List.replicate maxPtrs .ptr ++ scalarTys)
+            abiFinalizeEntry unboxedSet cache flatFields false false
+
+/-- Bottom-up topological cache builder: resolves each acyclic unboxed ADT at most once
+    in at most `unboxedSet.length` passes (terminating early when fixed point is reached).
+    Any cyclic or invalid unboxed ADT remains absent from the cache (fail-closed). -/
+def buildAbiLayoutCache (adts : List AdtDef) (unboxedSet cstructSet : List Ident) : AbiLayoutCache :=
+  let rec loop : Nat → AbiLayoutCache → AbiLayoutCache
+    | 0, cache => cache
+    | rem + 1, cache =>
+      let (nextCache, changed) :=
+        unboxedSet.foldl (fun (acc, ch) nm =>
+          if (abiLookupCache acc nm).isSome then (acc, ch)
+          else
+            match abiComputeEntryFromCache adts unboxedSet cstructSet acc nm with
+            | some entry => ((nm, entry) :: acc, true)
+            | none => (acc, ch)) (cache, false)
+      if changed then loop rem nextCache else nextCache
+  loop unboxedSet.length []
 
 mutual
 private def abiInlineUnboxRefs (unboxedSet : List Ident) : Ty → List Ident → List Ident
@@ -1935,196 +2100,6 @@ private def abiInlineCycleLoop (adts : List AdtDef) (unboxedSet : List Ident) (t
 /-- True iff `nm` transitively embeds itself by value through `unboxedSet` ADTs/tuples. -/
 def abiHasInlineUnboxCycle (adts : List AdtDef) (unboxedSet : List Ident) (nm : Ident) : Bool :=
   abiInlineCycleLoop adts unboxedSet nm (adts.length + 1) [nm] []
-
-/-- The GC ABI checker rejects inline cycles, so an inline path visits at most
-    `unboxed.length` distinct ADTs. Each nested overlapping sum consumes 2 fuel steps
-    (`abiDecomposeOverlapTy` + `abiUnboxedFieldsFromSet`), plus outer layout calls,
-    so `4 * unboxed.length + 8` strictly dominates the deepest acyclic chain. -/
-def abiLayoutFuel (unboxed : List Ident) : Nat := 4 * unboxed.length + 8
-
-mutual
-/-- Exact LP64 `(byteSize, abiAlign)` layout matching `typeSizeAndAlignRec(..., 8)` in `src/codegen.sdr`. -/
-def abiTypeSizeAlign (adts : List AdtDef) (unboxedSet : List Ident)
-    (fuel : Nat) (ty : Ty) (cstructSet : List Ident := []) : Nat × Nat :=
-  match fuel, ty with
-  | _, .void => (1, 1)
-  | _, .bool => (1, 1)
-  | _, .char => (1, 1)
-  | _, .int => (8, 8)
-  | _, .float32 => (4, 4)
-  | _, .int64 => (8, 8)
-  | _, .float => (8, 8)
-  | _, .simd128 _ => (16, 8)
-  | _, .simd256 _ => (32, 8)
-  | f, .tuple elems => abiStructSizeAlign adts unboxedSet f elems cstructSet
-  | 0, .adt _ => (8, 8)
-  | fuel' + 1, .adt n =>
-    match abiUnboxedFieldsFromSet adts unboxedSet cstructSet fuel' n with
-    | some fs => abiStructSizeAlign adts unboxedSet fuel' fs cstructSet
-    | none => (8, 8)
-  | _, _ => (8, 8)
-termination_by (fuel, sizeOf ty, 2)
-
-def abiStructSizeAlign (adts : List AdtDef) (unboxedSet : List Ident)
-    (fuel : Nat) (elems : List Ty) (cstructSet : List Ident := []) : Nat × Nat :=
-  if elems.isEmpty then (0, 1)
-  else
-    let (endOff, maxAl) := abiStructFieldsLoop adts unboxedSet fuel elems 0 1 cstructSet
-    (abiAlignUp endOff maxAl, maxAl)
-termination_by (fuel, sizeOf elems, 1)
-
-def abiStructFieldsLoop (adts : List AdtDef) (unboxedSet : List Ident)
-    (fuel : Nat) (list : List Ty) (off maxAl : Nat) (cstructSet : List Ident := []) : Nat × Nat :=
-  match list with
-  | [] => (off, maxAl)
-  | el :: rest =>
-    let (sz, al) := abiTypeSizeAlign adts unboxedSet fuel el cstructSet
-    let aligned := abiAlignUp off al
-    let maxAl' := if al > maxAl then al else maxAl
-    abiStructFieldsLoop adts unboxedSet fuel rest (aligned + sz) maxAl' cstructSet
-termination_by (fuel, sizeOf list, 0)
-end
-
-mutual
-/-- Exact counterpart of `isNoscanElemType` in `src/codegen.sdr`. -/
-def abiIsNoscan (adts : List AdtDef) (unboxedSet : List Ident) (cstructSet : List Ident := []) : Nat → Ty → Bool
-  | _, .void | _, .int | _, .int64 | _, .float | _, .float32
-  | _, .char | _, .bool | _, .scopedPtr
-  | _, .simd128 _ | _, .simd256 _ => true
-  | 0, _ => false
-  | fuel, .tuple es => abiIsNoscanList adts unboxedSet cstructSet fuel es
-  | fuel + 1, .adt n =>
-    match abiUnboxedFieldsFromSet adts unboxedSet cstructSet fuel n with
-    | some fs => abiIsNoscanList adts unboxedSet cstructSet fuel fs
-    | none => false
-  | _, _ => false
-termination_by fuel ty => (fuel, sizeOf ty)
-
-def abiIsNoscanList (adts : List AdtDef) (unboxedSet : List Ident) (cstructSet : List Ident := []) (fuel : Nat) : List Ty → Bool
-  | [] => true
-  | t :: ts => abiIsNoscan adts unboxedSet cstructSet fuel t && abiIsNoscanList adts unboxedSet cstructSet fuel ts
-termination_by list => (fuel, sizeOf list)
-end
-
-mutual
-/-- All pointer offsets in one array element. Array descriptors have no
-    40-word header mask limit and can include the first payload word. -/
-def abiArrayPointerOffsets (adts : List AdtDef) (unboxed : List Ident) (cstructSet : List Ident := []) :
-    Nat → Ty → Nat → List Nat
-  | fuel, .tuple fields, offset => abiArrayFieldOffsets adts unboxed cstructSet fuel fields offset
-  | 0, .adt _, offset => [offset]
-  | fuel + 1, .adt name, offset =>
-    match abiUnboxedFieldsFromSet adts unboxed cstructSet fuel name with
-    | some fields => abiArrayFieldOffsets adts unboxed cstructSet fuel fields offset
-    | none => [offset]
-  | fuel, ty, offset => if abiIsNoscan adts unboxed cstructSet fuel ty then [] else [offset]
-termination_by fuel ty _ => (fuel, sizeOf ty, 1)
-
-def abiArrayFieldOffsets (adts : List AdtDef) (unboxed : List Ident) (cstructSet : List Ident := []) :
-    Nat → List Ty → Nat → List Nat
-  | _, [], _ => []
-  | fuel, field :: fields, offset =>
-    let (size, alignment) := abiTypeSizeAlign adts unboxed fuel field cstructSet
-    let start := abiAlignUp offset alignment
-    abiArrayPointerOffsets adts unboxed cstructSet fuel field start ++
-      abiArrayFieldOffsets adts unboxed cstructSet fuel fields (start + size)
-termination_by fuel fields _ => (fuel, sizeOf fields, 0)
-end
-
-mutual
-/-- Fail-closed LP64 `(byteSize, abiAlign)` layout: returns `none` if fuel is exhausted
-    or an `unboxedSet` ADT fails field resolution (never silently treats an unboxed ADT as a `ptr`). -/
-def abiTypeSizeAlignOpt (adts : List AdtDef) (unboxedSet : List Ident)
-    (fuel : Nat) (ty : Ty) (cstructSet : List Ident := []) : Option (Nat × Nat) :=
-  match fuel, ty with
-  | _, .void => some (1, 1)
-  | _, .bool => some (1, 1)
-  | _, .char => some (1, 1)
-  | _, .int => some (8, 8)
-  | _, .float32 => some (4, 4)
-  | _, .int64 => some (8, 8)
-  | _, .float => some (8, 8)
-  | _, .simd128 _ => some (16, 8)
-  | _, .simd256 _ => some (32, 8)
-  | f, .tuple elems => abiStructSizeAlignOpt adts unboxedSet f elems cstructSet
-  | 0, .adt n => if unboxedSet.contains n then none else some (8, 8)
-  | fuel' + 1, .adt n =>
-    if !(unboxedSet.contains n) then some (8, 8)
-    else
-      match abiUnboxedFieldsFromSet adts unboxedSet cstructSet fuel' n with
-      | some fs => abiStructSizeAlignOpt adts unboxedSet fuel' fs cstructSet
-      | none => none
-  | _, _ => some (8, 8)
-termination_by (fuel, sizeOf ty, 2)
-
-def abiStructSizeAlignOpt (adts : List AdtDef) (unboxedSet : List Ident)
-    (fuel : Nat) (elems : List Ty) (cstructSet : List Ident := []) : Option (Nat × Nat) :=
-  if elems.isEmpty then some (0, 1)
-  else
-    match abiStructFieldsLoopOpt adts unboxedSet fuel elems 0 1 cstructSet with
-    | some (endOff, maxAl) => some (abiAlignUp endOff maxAl, maxAl)
-    | none => none
-termination_by (fuel, sizeOf elems, 1)
-
-def abiStructFieldsLoopOpt (adts : List AdtDef) (unboxedSet : List Ident)
-    (fuel : Nat) (list : List Ty) (off maxAl : Nat) (cstructSet : List Ident := []) : Option (Nat × Nat) :=
-  match list with
-  | [] => some (off, maxAl)
-  | el :: rest =>
-    match abiTypeSizeAlignOpt adts unboxedSet fuel el cstructSet with
-    | none => none
-    | some (sz, al) =>
-      let aligned := abiAlignUp off al
-      let maxAl' := if al > maxAl then al else maxAl
-      abiStructFieldsLoopOpt adts unboxedSet fuel rest (aligned + sz) maxAl' cstructSet
-termination_by (fuel, sizeOf list, 0)
-end
-
-mutual
-/-- Fail-closed pointer-offset decomposition for array elements: returns `none` if fuel is
-    exhausted or an `unboxedSet` ADT cannot be expanded cleanly. -/
-def abiArrayPointerOffsetsOpt (adts : List AdtDef) (unboxed : List Ident) (cstructSet : List Ident := []) :
-    Nat → Ty → Nat → Option (List Nat)
-  | fuel, .tuple fields, offset => abiArrayFieldOffsetsOpt adts unboxed cstructSet fuel fields offset
-  | 0, .adt name, offset => if unboxed.contains name then none else some [offset]
-  | fuel + 1, .adt name, offset =>
-    if !(unboxed.contains name) then some [offset]
-    else
-      match abiUnboxedFieldsFromSet adts unboxed cstructSet fuel name with
-      | some fields => abiArrayFieldOffsetsOpt adts unboxed cstructSet fuel fields offset
-      | none => none
-  | fuel, ty, offset => some (if abiIsNoscan adts unboxed cstructSet fuel ty then [] else [offset])
-termination_by fuel ty _ => (fuel, sizeOf ty, 1)
-
-def abiArrayFieldOffsetsOpt (adts : List AdtDef) (unboxed : List Ident) (cstructSet : List Ident := []) :
-    Nat → List Ty → Nat → Option (List Nat)
-  | _, [], _ => some []
-  | fuel, field :: fields, offset =>
-    match abiTypeSizeAlignOpt adts unboxed fuel field cstructSet with
-    | none => none
-    | some (size, alignment) =>
-      let start := abiAlignUp offset alignment
-      match abiArrayPointerOffsetsOpt adts unboxed cstructSet fuel field start,
-            abiArrayFieldOffsetsOpt adts unboxed cstructSet fuel fields (start + size) with
-      | some xs, some ys => some (xs ++ ys)
-      | _, _ => none
-termination_by fuel fields _ => (fuel, sizeOf fields, 0)
-end
-
-/-- True iff `ty` is an `@repr(C)` struct or a chain of single-field non-`@repr(C)` newtypes
-    terminating in an `@repr(C)` struct (mirrors `isTransparentCStructIn` in `src/core/layout.sdr`). -/
-private def abiIsTransparentCStruct (adts : List AdtDef) (cstructSet : List Ident) : Nat → Ty → Bool
-  | 0, _ => false
-  | fuel + 1, .adt n =>
-    if cstructSet.contains n then true
-    else
-      match adts.find? (·.name == n) with
-      | some { variants := [v], .. } =>
-        match v.fields with
-        | [inner] => abiIsTransparentCStruct adts cstructSet fuel inner
-        | _ => false
-      | _ => false
-  | _, _ => false
 
 def abiUnboxedAdts (specs : List AdtGcMaskSpec) : List Ident :=
   (specs.filter (fun spec =>
@@ -2190,35 +2165,12 @@ theorem abiSetPtrWordBitAt_lt {allowWord0 : Bool} {baseOff maskAcc m : Nat}
     · cases h
   · cases h
 
-mutual
-/-- Exact counterpart of `accumPtrMaskType` in `src/codegen/ir.sdr`. -/
-def abiAccumPtrMaskType (adts : List AdtDef) (unboxedSet cstructSet : List Ident) (allowWord0 : Bool) :
-    Nat → Ty → Nat → Nat → Option Nat
-  | _, .void, _, maskAcc => some maskAcc
-  | fuel, .tuple es, baseOff, maskAcc =>
-    abiAccumPtrMaskFields adts unboxedSet cstructSet allowWord0 fuel es baseOff maskAcc
-  | 0, .adt n, baseOff, maskAcc =>
-    if unboxedSet.contains n then none else abiSetPtrWordBitAt allowWord0 baseOff maskAcc
-  | fuel + 1, .adt n, baseOff, maskAcc =>
-    match abiUnboxedFieldsFromSet adts unboxedSet cstructSet fuel n with
-    | some fs => abiAccumPtrMaskFields adts unboxedSet cstructSet allowWord0 fuel fs baseOff maskAcc
-    | none => abiSetPtrWordBitAt allowWord0 baseOff maskAcc
-  | fuel, ty, baseOff, maskAcc =>
-    if abiIsNoscan adts unboxedSet cstructSet fuel ty then some maskAcc
-    else abiSetPtrWordBitAt allowWord0 baseOff maskAcc
-termination_by fuel ty _ _ => (fuel, sizeOf ty, 1)
-
-def abiAccumPtrMaskFields (adts : List AdtDef) (unboxedSet cstructSet : List Ident) (allowWord0 : Bool) :
-    Nat → List Ty → Nat → Nat → Option Nat
-  | _, [], _, maskAcc => some maskAcc
-  | fuel, el :: rest, off, maskAcc =>
-    let (sz, al) := abiTypeSizeAlign adts unboxedSet fuel el cstructSet
-    let aligned := abiAlignUp off al
-    match abiAccumPtrMaskType adts unboxedSet cstructSet allowWord0 fuel el aligned maskAcc with
-    | some m2 => abiAccumPtrMaskFields adts unboxedSet cstructSet allowWord0 fuel rest (aligned + sz) m2
-    | none => none
-termination_by fuel list _ _ => (fuel, sizeOf list, 0)
-end
+/-- Set all pointer-word bits for a list of byte offsets into a 40-word header mask. -/
+private def abiAccumPtrMaskOffsets (allowWord0 : Bool) : List Nat → Nat → Option Nat
+  | [], maskAcc => some maskAcc
+  | off :: rest, maskAcc => do
+    let m2 ← abiSetPtrWordBitAt allowWord0 off maskAcc
+    abiAccumPtrMaskOffsets allowWord0 rest m2
 
 /-- Boxed 2-variant ADT with exactly one nullary variant (`null`)
     and one payload variant stored taglessly starting at byte offset 0.
@@ -2245,53 +2197,53 @@ def abiBuildWideMaskWords (bwords : Nat) (offsets : List Nat) : List Nat :=
 
 /-- Boxed heap allocation byte size matching `getNullableBoxedPayloadLayout` /
     `getAdtStorageLayout` in `src/codegen/ir.sdr`. -/
-def abiBoxedByteSize (adts : List AdtDef) (unboxedSet cstructSet : List Ident) (fuel : Nat)
-    (adt : AdtDef) (tagless : Bool) (v : VariantDef) : Nat :=
-  if tagless then
-    let (rawSz, _) := abiStructSizeAlign adts unboxedSet fuel v.fields cstructSet
-    max 8 rawSz
-  else
-    let (maxBytes, maxAlign) := adt.variants.foldl (fun (mb, ma) vi =>
-      if vi.fields.isEmpty then (mb, ma)
-      else
-        let (sz, al) := abiStructSizeAlign adts unboxedSet fuel vi.fields cstructSet
-        (max mb sz, max ma al)) (0, 1)
-    if maxBytes == 0 then 4
-    else if maxAlign ≥ 8 then 8 + ((maxBytes + 7) / 8) * 8
-    else 4 + ((maxBytes + 3) / 4) * 4
+def abiBoxedByteSizeCached (unboxedSet : List Ident) (cache : AbiLayoutCache)
+    (adt : AdtDef) (tagless : Bool) (v : VariantDef) : Option Nat :=
+  if tagless then do
+    let (rawSz, _) ← abiStructSizeAlignCached unboxedSet cache v.fields
+    return max 8 rawSz
+  else do
+    let (maxBytes, maxAlign) ← adt.variants.foldlM (fun (mb, ma) vi =>
+      if vi.fields.isEmpty then some (mb, ma)
+      else do
+        let (sz, al) ← abiStructSizeAlignCached unboxedSet cache vi.fields
+        return (max mb sz, max ma al)) (0, 1)
+    if maxBytes == 0 then return 4
+    else if maxAlign ≥ 8 then return 8 + ((maxBytes + 7) / 8) * 8
+    else return 4 + ((maxBytes + 3) / 4) * 4
 
 /-- Expected wide-descriptor (`gc_alloc_typed`) or conservative fallback when
     a boxed ADT payload exceeds the inline 40-word header mask. -/
-def abiExpectedWideVariantMask (adts : List AdtDef) (unboxedSet cstructSet : List Ident)
-    (adt : AdtDef) (tagless : Bool) (v : VariantDef) : VariantGcMaskSpec :=
-  let fuel := abiLayoutFuel unboxedSet
+def abiExpectedWideVariantMaskCached (unboxedSet : List Ident) (cache : AbiLayoutCache)
+    (adt : AdtDef) (tagless : Bool) (v : VariantDef) : Option VariantGcMaskSpec := do
   let startOff := if tagless then 0 else 8
-  let byteSz := abiBoxedByteSize adts unboxedSet cstructSet fuel adt tagless v
+  let byteSz ← abiBoxedByteSizeCached unboxedSet cache adt tagless v
   let totalWords := if byteSz == 0 then 1 else (byteSz + 7) / 8
   let bwords := (totalWords + 63) / 64
-  let offsets := abiArrayFieldOffsets adts unboxedSet cstructSet fuel v.fields startOff
+  let offsets ← abiFieldPtrOffsetsCached unboxedSet cache v.fields startOff
   if bwords > 0 && offsets.all (fun off => off % 8 == 0 && (tagless || 0 < off / 8) && (off / 8) / 64 < bwords) then
     let words := abiBuildWideMaskWords bwords offsets
     if words.all (· == 0) then
-      if tagless then .exactTaglessMask 0 else .exactMask 0
+      return if tagless then .exactTaglessMask 0 else .exactMask 0
     else
-      if tagless then .exactTaglessWideMask words else .exactWideMask words
+      return if tagless then .exactTaglessWideMask words else .exactWideMask words
   else
-    if tagless then .taglessConservative else .conservative
+    return if tagless then .taglessConservative else .conservative
 
 /-- Expected GC allocation & pointer-mask spec for a boxed or nullary ADT variant on LP64. -/
-def abiExpectedBoxedVariantMask (adts : List AdtDef) (unboxedSet cstructSet : List Ident)
-    (adt : AdtDef) (isNullable tagless : Bool) (v : VariantDef) : VariantGcMaskSpec :=
-  let fuel := abiLayoutFuel unboxedSet
+def abiExpectedBoxedVariantMaskCached (unboxedSet : List Ident) (cache : AbiLayoutCache)
+    (adt : AdtDef) (isNullable tagless : Bool) (v : VariantDef) : Option VariantGcMaskSpec := do
   if v.fields.isEmpty then
-    if isNullable then .nullPointer else .staticNullary
-  else if abiIsNoscanList adts unboxedSet cstructSet fuel v.fields then
-    if tagless then .exactTaglessMask 0 else .exactMask 0
+    return if isNullable then .nullPointer else .staticNullary
   else
     let startOff := if tagless then 0 else 8
-    match abiAccumPtrMaskFields adts unboxedSet cstructSet tagless fuel v.fields startOff 0 with
-    | some m => if tagless then .exactTaglessMask m else .exactMask m
-    | none => abiExpectedWideVariantMask adts unboxedSet cstructSet adt tagless v
+    let offsets ← abiFieldPtrOffsetsCached unboxedSet cache v.fields startOff
+    if offsets.isEmpty then
+      return if tagless then .exactTaglessMask 0 else .exactMask 0
+    else
+      match abiAccumPtrMaskOffsets tagless offsets 0 with
+      | some m => return if tagless then .exactTaglessMask m else .exactMask m
+      | none => abiExpectedWideVariantMaskCached unboxedSet cache adt tagless v
 
 inductive RegionMode where
   | noscan
@@ -2310,11 +2262,12 @@ structure RegionLayout where
   deriving Repr, DecidableEq
 
 /-- Self edges occupy pointer-sized storage, but only ordinary payload slots
-    contribute roots. Inline fields are traversed by the shared LP64 oracle. -/
+    contribute roots. Inline fields are traversed by the cached LP64 oracle. -/
 def abiRegionSlots (adts : List AdtDef) (unboxed cstructSet : List Ident) (family : Ident)
     (startOff : Nat) (fields : List Ty) : List Nat :=
+  let cache := buildAbiLayoutCache adts unboxed cstructSet
   let payload := fields.map fun ty => if ty == .adt family then .int64 else ty
-  abiArrayFieldOffsets adts unboxed cstructSet (abiLayoutFuel unboxed) payload startOff
+  (abiFieldPtrOffsetsCached unboxed cache payload startOff).getD []
 
 def regionOutboundMask : List Nat → Nat
   | [] => 0
@@ -2348,10 +2301,12 @@ def abiExpectedRegionLayout (adts : List AdtDef) (specs : List AdtGcMaskSpec)
   if spec.isCStruct || unboxed.contains family then none else
     let adt ← adts.find? (·.name == family)
     if !adt.variants.any (fun variant => variant.fields.contains (.adt family)) then none else
+      let cache := buildAbiLayoutCache adts unboxed cstructs
       let tagless := abiIsTaglessBoxedAdt unboxed adt
-      let bytes := adt.variants.foldl
-        (fun maxBytes variant => max maxBytes
-          (abiStructSizeAlign adts unboxed (abiLayoutFuel unboxed) variant.fields cstructs).1) 0
+      let bytes ← adt.variants.foldlM
+        (fun maxBytes variant => do
+          let (sz, _) ← abiStructSizeAlignCached unboxed cache variant.fields
+          return max maxBytes sz) 0
       let words := if tagless then max 1 ((bytes + 7) / 8) else 1 + (bytes + 7) / 8
       if words > maxMaskWords then none else
         let nodes ← adt.variants.mapM (abiRegionNode adts unboxed cstructs family tagless words)
@@ -2454,7 +2409,7 @@ def checkEmittedGcMasks (adts : List AdtDef) (hasGcMasks : Bool)
   else
     let unboxedSet := abiUnboxedAdts specs
     let cstructSet := abiCStructAdts specs
-    let fuel := abiLayoutFuel unboxedSet
+    let cache := buildAbiLayoutCache adts unboxedSet cstructSet
     let rec checkAdts : List AdtDef → Except String Unit
       | [] => .ok ()
       | adt :: rest =>
@@ -2477,50 +2432,62 @@ def checkEmittedGcMasks (adts : List AdtDef) (hasGcMasks : Bool)
                   else if abiHasInlineUnboxCycle adts unboxedSet adt.name then
                     .error s!"invalid unboxed ADT '{adt.name}': cyclic inline value layout"
                   else
-                    match abiUnboxedFieldsFromSet adts unboxedSet cstructSet fuel adt.name with
+                    match abiLookupCache cache adt.name with
                     | none =>
                       .error s!"invalid unboxed ADT '{adt.name}': unsupported variant shape for value unboxing"
-                    | some flatFields =>
-                      match abiStructSizeAlignOpt adts unboxedSet fuel flatFields cstructSet with
-                      | none =>
-                        .error s!"invalid unboxed ADT '{adt.name}': failed to compute unboxed ABI size"
-                      | some (sz, _) =>
-                        let okSize :=
-                          if adt.variants.length == 1 then
-                            if v.fields.isEmpty then !spec.isCStruct && sz == 1
-                            else
-                              let wrapsCStruct :=
-                                if !spec.isCStruct then
-                                  match v.fields with
-                                  | [inner] => abiIsTransparentCStruct adts cstructSet fuel inner
-                                  | _ => false
-                                else false
-                              spec.isCStruct || wrapsCStruct || (0 < sz && sz ≤ 64)
-                          else
-                            let payloadVars := (adt.variants.filter (fun vi => !vi.fields.isEmpty)).length
-                            let maxBytes := if payloadVars == 1 then 48 else 32
-                            !spec.isCStruct && 0 < sz && sz ≤ maxBytes
-                        if !okSize then
-                          .error s!"invalid unboxed ADT '{adt.name}': byte size {sz} exceeds unboxed ABI limit"
+                    | some entry =>
+                      let sz := entry.size
+                      let okSize :=
+                        if adt.variants.length == 1 then
+                          if v.fields.isEmpty then !spec.isCStruct && sz == 1
+                          else spec.isCStruct || entry.isTransparentCStruct || (0 < sz && sz ≤ 64)
                         else
-                          checkVars vs
+                          let payloadVars := (adt.variants.filter (fun vi => !vi.fields.isEmpty)).length
+                          let maxBytes := if payloadVars == 1 then 48 else 32
+                          !spec.isCStruct && 0 < sz && sz ≤ maxBytes
+                      if !okSize then
+                        .error s!"invalid unboxed ADT '{adt.name}': byte size {sz} exceeds unboxed ABI limit"
+                      else
+                        checkVars vs
                 | some (_, actual) =>
                   if unboxedSet.contains adt.name then
                     .error s!"inconsistent unboxed status on ADT '{adt.name}'"
                   else
                     let isNullable := abiIsNullableBoxedAdt unboxedSet adt
                     let tagless := abiIsTaglessBoxedAdt unboxedSet adt
-                    let expected := abiExpectedBoxedVariantMask adts unboxedSet cstructSet adt isNullable tagless v
-                    if actual != expected then
-                      .error s!"GC pointer-mask mismatch on ADT '{adt.name}' variant {v.tag}: codegen emitted {repr actual}, Lean LP64 ABI expects {repr expected}"
-                    else if !(variantGcMaskSpecValid actual) then
-                      .error s!"invalid 40-bit GC header mask {repr actual} on ADT '{adt.name}' variant {v.tag}"
-                    else
-                      checkVars vs
+                    match abiExpectedBoxedVariantMaskCached unboxedSet cache adt isNullable tagless v with
+                    | none =>
+                      .error s!"failed to compute GC pointer-mask on ADT '{adt.name}' variant {v.tag}: invalid unboxed field layout"
+                    | some expected =>
+                      if actual != expected then
+                        .error s!"GC pointer-mask mismatch on ADT '{adt.name}' variant {v.tag}: codegen emitted {repr actual}, Lean LP64 ABI expects {repr expected}"
+                      else if !(variantGcMaskSpecValid actual) then
+                        .error s!"invalid 40-bit GC header mask {repr actual} on ADT '{adt.name}' variant {v.tag}"
+                      else
+                        checkVars vs
             match checkVars adt.variants with
             | .error e => .error e
             | .ok () => checkAdts rest
     checkAdts adts
+
+-- P1-3 regression: 30-level two-branch shared DAG (`S0..S30`, each referencing `S_{k-1}`
+-- in both variants) must resolve linearly via `buildAbiLayoutCache` in both forward and
+-- reverse declaration orders (`S30` = 32B noscan), and `S31` (33B > 32B) must be rejected.
+private def sharedOverlapChainAdts (depth : Nat) : List AdtDef :=
+  (List.range (depth + 1)).map fun k =>
+    if k == 0 then
+      { name := "S0", variants := [{ tag := 0, fields := [.char] }, { tag := 1, fields := [.char] }] }
+    else
+      let prev := s!"S{k - 1}"
+      { name := s!"S{k}", variants := [{ tag := 0, fields := [.adt prev] }, { tag := 1, fields := [.adt prev] }] }
+
+private def sharedOverlapChainSpecs (depth : Nat) : List AdtGcMaskSpec :=
+  (List.range (depth + 1)).map fun k =>
+    { adtName := s!"S{k}", variants := [(0, .unboxedValue), (1, .unboxedValue)] }
+
+#guard (checkEmittedGcMasks (sharedOverlapChainAdts 30) true (sharedOverlapChainSpecs 30)).isOk == true
+#guard (checkEmittedGcMasks (sharedOverlapChainAdts 30).reverse true (sharedOverlapChainSpecs 30).reverse).isOk == true
+#guard (checkEmittedGcMasks (sharedOverlapChainAdts 31) true (sharedOverlapChainSpecs 31)).isOk == false
 
 theorem variantGcMaskSpecValid_sound {m : Nat}
     (h : variantGcMaskSpecValid (.exactMask m) = true) :
