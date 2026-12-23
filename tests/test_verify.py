@@ -4550,6 +4550,7 @@ def main() -> int:
             pool.submit(test_verify_v2_phase1_qffp_and_json, sidra, runtime, z3_bin),
             pool.submit(test_verify_v2_phase2_type_invariants, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_v2_phase3_vec_map_modifies, sidra_abs, runtime_abs, z3_bin),
+            pool.submit(test_verify_v2_phase4_protocol_lean, sidra_abs, runtime_abs, z3_bin),
         ]
         stdlib_futs = [
             pool.submit(_verify_one_stdlib, sidra, z3_bin, sf)
@@ -7390,6 +7391,932 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
             assert rb.returncode != 0, (bad_idx, rb.stdout, rb.stderr)
 
     print("PASS [verify_v2_phase3_vec_map_modifies]: Vec/Map SMT models + modifies frame conditions + soundness + JSON v2 verified")
+
+
+def test_verify_v2_phase4_protocol_lean(sidra: str, runtime: str, z3_bin: str) -> None:
+    import hashlib
+
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_v2_p4_") as td:
+        tmp = Path(td)
+
+        # ------------------------------------------------------------------
+        # 4A-1: Positive bounded protocol (safe dual-slot toggle, 6 steps)
+        # ------------------------------------------------------------------
+        safe_proto = tmp / "proto_safe.sdr"
+        safe_proto.write_text(
+            "data DualSlot { a: Int, b: Int }\n"
+            "\n"
+            "def protocolInit(): DualSlot = DualSlot { a: 0, b: 2 }\n"
+            "\n"
+            "def protocolStep_moveAtoB(s: DualSlot): DualSlot\n"
+            "    requires s.a > 0\n"
+            "= DualSlot { a: s.a - 1, b: s.b + 1 }\n"
+            "\n"
+            "def protocolStep_moveBtoA(s: DualSlot): DualSlot\n"
+            "    requires s.b > 0\n"
+            "= DualSlot { a: s.a + 1, b: s.b - 1 }\n"
+            "\n"
+            "def protocolInvariant(s: DualSlot): Bool =\n"
+            "    s.a >= 0 && s.b >= 0 && s.a + s.b == 2\n"
+            "\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_safe = run([sidra, "verify", "--no-project", "--protocol", "--steps", "6", "--json", "--no-cache", "--solver", z3_bin, str(safe_proto)])
+        assert r_safe.returncode == 0, (r_safe.stdout, r_safe.stderr)
+        d_safe = json.loads(r_safe.stdout)
+        assert d_safe["schema_version"] == 2 and d_safe["ok"] is True and d_safe["mode"] == "protocol", d_safe
+        assert d_safe["proved"] == 1 and d_safe["failed"] == 0 and d_safe["unknown"] == 0, d_safe
+        assert d_safe["obligations"][0]["reason"] == "protocol_proved_bounded", d_safe
+
+        # ------------------------------------------------------------------
+        # 4A-2: Carafe-style 4-step layer bug:
+        #   openParent -> openChild -> closeParent -> reopenParent -> child stuck!
+        #   Verify Z3 finds EXACT 4-step shortest trace even with --steps 6,
+        #   AND repro_snippet compiles & runs to reproduce the violation.
+        # ------------------------------------------------------------------
+        layer_hdr = (
+            "data LayerState { parentOpen: Bool, childOpen: Bool, parentClosedOnce: Bool, childStuck: Bool }\n"
+            "\n"
+            "def protocolInit(): LayerState =\n"
+            "    LayerState { parentOpen: false, childOpen: false, parentClosedOnce: false, childStuck: false }\n\n"
+        )
+        layer_ftr = (
+            "\ndef protocolInvariant(s: LayerState): Bool = !s.childStuck\n"
+        )
+        layer_actions_a = [
+            "def protocolStep_openParent(s: LayerState): LayerState\n"
+            "    requires !s.parentOpen && !s.parentClosedOnce\n"
+            "= LayerState { parentOpen: true, childOpen: s.childOpen, parentClosedOnce: s.parentClosedOnce, childStuck: s.childStuck }\n",
+            "def protocolStep_openChild(s: LayerState): LayerState\n"
+            "    requires s.parentOpen && !s.childOpen\n"
+            "= LayerState { parentOpen: true, childOpen: true, parentClosedOnce: s.parentClosedOnce, childStuck: s.childStuck }\n",
+            "def protocolStep_closeParent(s: LayerState): LayerState\n"
+            "    requires s.parentOpen && s.childOpen\n"
+            "= LayerState { parentOpen: false, childOpen: s.childOpen, parentClosedOnce: true, childStuck: s.childStuck }\n",
+            "def protocolStep_reopenParent(s: LayerState): LayerState\n"
+            "    requires !s.parentOpen && s.parentClosedOnce\n"
+            "= LayerState { parentOpen: true, childOpen: s.childOpen, parentClosedOnce: true, childStuck: s.childOpen }\n",
+        ]
+        traces = []
+        for idx_ord, acts in enumerate((layer_actions_a, list(reversed(layer_actions_a)))):
+            lf = tmp / f"proto_layer_{idx_ord}.sdr"
+            lf.write_text(layer_hdr + "\n".join(acts) + layer_ftr, encoding="utf-8", newline="\n")
+            rl = run([sidra, "verify", "--no-project", "--protocol", "--steps", "6", "--json", "--no-cache", "--solver", z3_bin, str(lf)])
+            assert rl.returncode == 1, (rl.stdout, rl.stderr)
+            dl = json.loads(rl.stdout)
+            assert dl["schema_version"] == 2 and dl["ok"] is False and dl["mode"] == "protocol", dl
+            assert dl["failed"] == 1 and dl["obligations"][0]["verdict"] == "refuted", dl
+            assert dl["obligations"][0]["reason"] == "protocol_invariant_violated", dl
+            ce = dl["protocol_counterexample"]
+            assert dl["obligations"][0]["protocol_counterexample"] == ce, dl
+            ops = [step["op"] for step in ce]
+            assert ops == ["init", "openParent", "openChild", "closeParent", "reopenParent"], ops
+            assert [step["step"] for step in ce] == [0, 1, 2, 3, 4], ce
+            assert ce[4]["state"]["childStuck"] == "true", ce[4]
+            repro = dl["repro_snippet"]
+            assert dl["obligations"][0]["repro_snippet"] == repro, dl
+            traces.append(ops)
+            if idx_ord == 0:
+                repro_file = tmp / "proto_layer_repro.sdr"
+                repro_file.write_text(lf.read_text(encoding="utf-8") + "\n" + repro + "\n", encoding="utf-8", newline="\n")
+                rr_chk = run([sidra, "check", "--no-project", "--no-cache", str(repro_file)])
+                assert rr_chk.returncode == 0, (rr_chk.stdout, rr_chk.stderr)
+                rr_run = run([sidra, "run", "--no-project", "--no-cache", str(repro_file)])
+                assert rr_run.returncode == 0 and "REPRODUCED: protocolInvariant violated at step 4" in rr_run.stdout, (
+                    rr_run.stdout, rr_run.stderr
+                )
+        # Declaration-order independence!
+        assert traces[0] == traces[1], traces
+
+        # ------------------------------------------------------------------
+        # 4A-3: Symbolic action arguments + shortest trace + runnable repro
+        # ------------------------------------------------------------------
+        arg_proto = tmp / "proto_args.sdr"
+        arg_proto.write_text(
+            "def protocolInit(): Int = 0\n"
+            "\n"
+            "def protocolStep_add(s: Int, delta: Int): Int\n"
+            "    requires delta > 0 && delta <= 6\n"
+            "= s + delta\n"
+            "\n"
+            "def protocolInvariant(s: Int): Bool = s <= 10\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        ra = run([sidra, "verify", "--no-project", "--protocol", "--steps", "6", "--json", "--no-cache", "--solver", z3_bin, str(arg_proto)])
+        assert ra.returncode == 1, (ra.stdout, ra.stderr)
+        da = json.loads(ra.stdout)
+        cea = da["protocol_counterexample"]
+        # With max delta 6 per step, shortest violating trace is EXACTLY 2 steps (e.g. 5+6=11 or 6+6=12)
+        assert [s["op"] for s in cea] == ["init", "add", "add"], cea
+        assert len(cea[1]["args"]) == 1 and len(cea[2]["args"]) == 1, cea
+        arg_repro = tmp / "proto_args_repro.sdr"
+        arg_repro.write_text(arg_proto.read_text(encoding="utf-8") + "\n" + da["repro_snippet"] + "\n", encoding="utf-8", newline="\n")
+        rar = run([sidra, "run", "--no-project", "--no-cache", str(arg_repro)])
+        assert rar.returncode == 0 and "REPRODUCED: protocolInvariant violated at step 2" in rar.stdout, (
+            rar.stdout, rar.stderr
+        )
+
+        # ------------------------------------------------------------------
+        # 4A-4: Deadlock soundness (violation at step 1 with no enabled step 2)
+        # ------------------------------------------------------------------
+        dl_proto = tmp / "proto_deadlock.sdr"
+        dl_proto.write_text(
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_trip(s: Int): Int\n"
+            "    requires s == 0\n"
+            "= 1\n"
+            "def protocolInvariant(s: Int): Bool = s == 0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        rdl = run([sidra, "verify", "--no-project", "--protocol", "--steps", "4", "--json", "--no-cache", "--solver", z3_bin, str(dl_proto)])
+        assert rdl.returncode == 1, (rdl.stdout, rdl.stderr)
+        ddl = json.loads(rdl.stdout)
+        assert ddl["obligations"][0]["verdict"] == "refuted", ddl
+        assert [s["op"] for s in ddl["protocol_counterexample"]] == ["init", "trip"], ddl
+
+        # ------------------------------------------------------------------
+        # 4A-5: Guard isolation (requires on step_a does not leak to step_b)
+        # ------------------------------------------------------------------
+        iso_proto = tmp / "proto_guard_iso.sdr"
+        iso_proto.write_text(
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_a(s: Int): Int\n"
+            "    requires s == 99\n"
+            "= 100\n"
+            "def protocolStep_b(s: Int): Int = s + 1\n"
+            "def protocolInvariant(s: Int): Bool = s < 2\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        ris = run([sidra, "verify", "--no-project", "--protocol", "--steps", "4", "--json", "--no-cache", "--solver", z3_bin, str(iso_proto)])
+        assert ris.returncode == 1, (ris.stdout, ris.stderr)
+        dis = json.loads(ris.stdout)
+        assert [s["op"] for s in dis["protocol_counterexample"]] == ["init", "b", "b"], dis
+
+        # ------------------------------------------------------------------
+        # 4A-6: Fail-closed on unmodeled protocol state + invalid --steps
+        # ------------------------------------------------------------------
+        bad_st_proto = tmp / "proto_unmodeled.sdr"
+        bad_st_proto.write_text(
+            "def protocolInit(): Cell Int = cell 0\n"
+            "def protocolStep_inc(s: Cell Int): Cell Int = s\n"
+            "def protocolInvariant(s: Cell Int): Bool = @s >= 0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        rbs = run([sidra, "verify", "--no-project", "--protocol", "--json", "--no-cache", "--solver", z3_bin, str(bad_st_proto)])
+        assert rbs.returncode == 1, (rbs.stdout, rbs.stderr)
+        dbs = json.loads(rbs.stdout)
+        assert dbs["obligations"][0]["verdict"] == "unknown", dbs
+        assert dbs["obligations"][0]["reason"] == "unmodeled_protocol_state", dbs
+
+        rneg = run([sidra, "verify", "--no-project", "--protocol", "--steps", "-1", str(safe_proto)])
+        assert rneg.returncode != 0, (rneg.stdout, rneg.stderr)
+
+        # SIDRA_JOBS=1 vs SIDRA_JOBS=4 consistency
+        jobs_outs = []
+        for jobs in ("1", "4"):
+            env = {**os.environ, "SIDRA_JOBS": jobs}
+            rj = run([sidra, "verify", "--no-project", "--protocol", "--steps", "6", "--json", "--no-cache", "--solver", z3_bin, str(tmp / "proto_layer_0.sdr")], env=env)
+            assert rj.returncode == 1, (jobs, rj.stdout, rj.stderr)
+            dj = json.loads(rj.stdout)
+            jobs_outs.append((dj["ok"], dj["protocol_counterexample"], dj["repro_snippet"]))
+        assert jobs_outs[0] == jobs_outs[1], jobs_outs
+
+        # ------------------------------------------------------------------
+        # 4A-7 (R1 P1-1): Later step assertion must NOT swallow initial violation!
+        # ------------------------------------------------------------------
+        init_bad_assert = tmp / "proto_r1_p1_1.sdr"
+        init_bad_assert.write_text(
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_keep(s: Int): Int = {\n"
+            "    assert(s > 0);\n"
+            "    s\n"
+            "}\n"
+            "def protocolInvariant(s: Int): Bool = s != 0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        for stp in ("0", "1", "6"):
+            r1 = run([sidra, "verify", "--no-project", "--protocol", "--steps", stp, "--json", "--no-cache", "--solver", z3_bin, str(init_bad_assert)])
+            assert r1.returncode == 1, (stp, r1.stdout, r1.stderr)
+            d1 = json.loads(r1.stdout)
+            assert d1["ok"] is False and d1["obligations"][0]["verdict"] == "refuted", (stp, d1)
+            assert d1["obligations"][0]["reason"] == "protocol_invariant_violated", (stp, d1)
+            assert d1["counterexample_is_minimal"] is True, (stp, d1)
+            assert [s["step"] for s in d1["protocol_counterexample"]] == [0], (stp, d1)
+
+        # ------------------------------------------------------------------
+        # 4A-8 (R1 P1-2): Incompatible protocol signatures rejected (incl. --steps=0)
+        # ------------------------------------------------------------------
+        bad_sigs = [
+            ("step_in", "def protocolInit(): Int = 0\ndef protocolStep_keep(s: Bool): Int = 0\ndef protocolInvariant(s: Int): Bool = true\ndef main(): Void = ()\n"),
+            ("inv_in", "def protocolInit(): Int = 0\ndef protocolStep_keep(s: Int): Int = s\ndef protocolInvariant(s: Bool): Bool = true\ndef main(): Void = ()\n"),
+            ("step_ret", "def protocolInit(): Int = 0\ndef protocolStep_keep(s: Int): Bool = true\ndef protocolInvariant(s: Int): Bool = true\ndef main(): Void = ()\n"),
+            ("inv_ret", "def protocolInit(): Int = 0\ndef protocolStep_keep(s: Int): Int = s\ndef protocolInvariant(s: Int): Int = 0\ndef main(): Void = ()\n"),
+        ]
+        for tag, src in bad_sigs:
+            sf = tmp / f"proto_r1_p1_2_{tag}.sdr"
+            sf.write_text(src, encoding="utf-8", newline="\n")
+            for stp in ("0", "1"):
+                rs = run([sidra, "verify", "--no-project", "--protocol", "--steps", stp, "--json", "--no-cache", "--solver", z3_bin, str(sf)])
+                assert rs.returncode == 1, (tag, stp, rs.stdout, rs.stderr)
+                ds = json.loads(rs.stdout)
+                assert ds["obligations"][0]["verdict"] == "unknown", (tag, stp, ds)
+                assert ds["obligations"][0]["reason"] == "invalid_protocol_signature", (tag, stp, ds)
+
+        # ------------------------------------------------------------------
+        # 4A-9 (R1 P1-3): Composite action arguments (`Option Int` + nested record)
+        #                 decode full payloads & repro_snippet compiles/runs!
+        # ------------------------------------------------------------------
+        opt_arg = tmp / "proto_r1_p1_3_opt.sdr"
+        opt_arg.write_text(
+            "use std.option.{Option, Some, None}\n"
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_apply(s: Int, x: Option Int): Int = match x {\n"
+            "    Some(v) -> if (v == 7) 7 else s,\n"
+            "    None -> s,\n"
+            "}\n"
+            "def protocolInvariant(s: Int): Bool = s != 7\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        ro = run([sidra, "verify", "--no-project", "--protocol", "--steps", "2", "--json", "--no-cache", "--solver", z3_bin, str(opt_arg)])
+        assert ro.returncode == 1, (ro.stdout, ro.stderr)
+        do = json.loads(ro.stdout)
+        assert do["protocol_counterexample"][1]["args"] == ["Some(7)"], do
+        ro_rep = tmp / "proto_r1_p1_3_opt_repro.sdr"
+        ro_rep.write_text(opt_arg.read_text(encoding="utf-8") + "\n" + do["repro_snippet"] + "\n", encoding="utf-8", newline="\n")
+        ror = run([sidra, "run", "--no-project", "--contracts=check", "--no-cache", str(ro_rep)])
+        assert ror.returncode == 0 and "REPRODUCED: protocolInvariant violated at step 1" in ror.stdout, (ror.stdout, ror.stderr)
+
+        nested_arg = tmp / "proto_r1_p1_3_nested.sdr"
+        nested_arg.write_text(
+            "data Inner { x: Int }\n"
+            "data Payload { inner: Inner }\n"
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_apply(s: Int, p: Payload): Int =\n"
+            "    if (p.inner.x == 7) 7 else s\n"
+            "def protocolInvariant(s: Int): Bool = s != 7\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        rn = run([sidra, "verify", "--no-project", "--protocol", "--steps", "2", "--json", "--no-cache", "--solver", z3_bin, str(nested_arg)])
+        assert rn.returncode == 1, (rn.stdout, rn.stderr)
+        dn = json.loads(rn.stdout)
+        assert dn["protocol_counterexample"][1]["args"] == ["Payload { inner: Inner { x: 7 } }"], dn
+        rn_rep = tmp / "proto_r1_p1_3_nested_repro.sdr"
+        rn_rep.write_text(nested_arg.read_text(encoding="utf-8") + "\n" + dn["repro_snippet"] + "\n", encoding="utf-8", newline="\n")
+        rnr = run([sidra, "run", "--no-project", "--contracts=check", "--no-cache", str(rn_rep)])
+        assert rnr.returncode == 0 and "REPRODUCED: protocolInvariant violated at step 1" in rnr.stdout, (rnr.stdout, rnr.stderr)
+
+        # ------------------------------------------------------------------
+        # 4A-10 (R1 P1-4): Guard & body safety errors distinguished from inv violation
+        # ------------------------------------------------------------------
+        guard_div = tmp / "proto_r1_p1_4_guard.sdr"
+        guard_div.write_text(
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_bad(s: Int): Int\n"
+            "    requires 1 / s != 0\n"
+            "= s + 1\n"
+            "def protocolInvariant(s: Int): Bool = s == 0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        rg = run([sidra, "verify", "--no-project", "--protocol", "--steps", "1", "--json", "--no-cache", "--solver", z3_bin, str(guard_div)])
+        assert rg.returncode == 1, (rg.stdout, rg.stderr)
+        dg = json.loads(rg.stdout)
+        assert dg["obligations"][0]["reason"] == "protocol_guard_error", dg
+        assert dg["obligations"][0]["kind"] == "protocol_guard_safety", dg
+
+        body_div = tmp / "proto_r1_p1_4_body.sdr"
+        body_div.write_text(
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_bad(s: Int): Int = 1 / s\n"
+            "def protocolInvariant(s: Int): Bool = true\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        rb = run([sidra, "verify", "--no-project", "--protocol", "--steps", "1", "--json", "--no-cache", "--solver", z3_bin, str(body_div)])
+        assert rb.returncode == 1, (rb.stdout, rb.stderr)
+        db = json.loads(rb.stdout)
+        assert db["obligations"][0]["reason"] == "protocol_step_error", db
+        assert db["obligations"][0]["kind"] == "protocol_step_safety", db
+
+        # ------------------------------------------------------------------
+        # 4A-11 (R1 P2-1): Minimization interrupted -> counterexample_is_minimal = False
+        # ------------------------------------------------------------------
+        wrap_state = tmp / "z3_wrap_count.txt"
+        wrap_state.write_text("0", encoding="utf-8")
+        z3_wrap = tmp / "z3_min_unknown.sh"
+        z3_wrap.write_text(
+            "#!/bin/sh\n"
+            f"CNT_FILE=\"{wrap_state}\"\n"
+            "N=$(cat \"$CNT_FILE\")\n"
+            "N=$((N + 1))\n"
+            "echo \"$N\" > \"$CNT_FILE\"\n"
+            "if [ \"$N\" -eq 3 ]; then echo \"unknown\"; exit 0; fi\n"
+            f"exec \"{z3_bin}\" \"$@\"\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        z3_wrap.chmod(0o755)
+        min_proto = tmp / "proto_r1_p2_1_min.sdr"
+        min_proto.write_text(
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_inc(s: Int): Int = s + 1\n"
+            "def protocolInvariant(s: Int): Bool = s < 2\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_min = run([sidra, "verify", "--no-project", "--protocol", "--steps", "6", "--json", "--no-cache", "--solver", str(z3_wrap), str(min_proto)])
+        assert r_min.returncode == 1, (r_min.stdout, r_min.stderr)
+        d_min = json.loads(r_min.stdout)
+        assert d_min["obligations"][0]["verdict"] == "refuted", d_min
+        assert d_min["counterexample_is_minimal"] is False, d_min
+
+        # ------------------------------------------------------------------
+        # 4A-11 (R2 P1-1): Sequential `requires` short-circuiting must match `&&`
+        # ------------------------------------------------------------------
+        seq_req = tmp / "proto_r2_p1_1_seq_req.sdr"
+        seq_req.write_text(
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_div(s: Int): Int\n"
+            "    requires s != 0\n"
+            "    requires 1 / s != 0\n"
+            "= s\n"
+            "def protocolInvariant(s: Int): Bool = s == 0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        rsr = run([sidra, "verify", "--no-project", "--protocol", "--steps", "1", "--json", "--no-cache", "--solver", z3_bin, str(seq_req)])
+        assert rsr.returncode == 0, (rsr.stdout, rsr.stderr)
+        dsr = json.loads(rsr.stdout)
+        assert dsr["ok"] is True and dsr["obligations"][0]["reason"] == "protocol_proved_bounded", dsr
+
+        # R3 P1 (Part 4A): Conditional record field in first `requires` + `1 / s != 0` in second `requires`
+        # must NOT let later guard's `gok = false` relax the first guard's field equality!
+        seq_rec_split = tmp / "proto_r3_p1_record_split.sdr"
+        seq_rec_split.write_text(
+            "data Gate { enabled: Bool }\n"
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_div(s: Int): Int\n"
+            "    requires (if (s == 0) Gate { enabled: false } else Gate { enabled: true }).enabled\n"
+            "    requires 1 / s != 0\n"
+            "= s\n"
+            "def protocolInvariant(s: Int): Bool = s == 0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        seq_rec_joined = tmp / "proto_r3_p1_record_joined.sdr"
+        seq_rec_joined.write_text(
+            "data Gate { enabled: Bool }\n"
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_div(s: Int): Int\n"
+            "    requires (if (s == 0) Gate { enabled: false } else Gate { enabled: true }).enabled && 1 / s != 0\n"
+            "= s\n"
+            "def protocolInvariant(s: Int): Bool = s == 0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        for tag, pf in (("split", seq_rec_split), ("joined", seq_rec_joined)):
+            rrec = run([sidra, "verify", "--no-project", "--protocol", "--steps", "1", "--json", "--no-cache", "--solver", z3_bin, str(pf)])
+            assert rrec.returncode == 0, (tag, rrec.stdout, rrec.stderr)
+            drec = json.loads(rrec.stdout)
+            assert drec["ok"] is True and drec["obligations"][0]["reason"] == "protocol_proved_bounded", (tag, drec)
+
+        # Reachable guard division-by-zero control must STILL be caught!
+        seq_rec_live_div = tmp / "proto_r3_p1_record_live_div.sdr"
+        seq_rec_live_div.write_text(
+            "data Gate { enabled: Bool }\n"
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_div(s: Int): Int\n"
+            "    requires (if (s == 0) Gate { enabled: true } else Gate { enabled: false }).enabled\n"
+            "    requires 1 / s != 0\n"
+            "= s\n"
+            "def protocolInvariant(s: Int): Bool = s == 0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        rlive = run([sidra, "verify", "--no-project", "--protocol", "--steps", "1", "--json", "--no-cache", "--solver", z3_bin, str(seq_rec_live_div)])
+        assert rlive.returncode == 1, (rlive.stdout, rlive.stderr)
+        dlive = json.loads(rlive.stdout)
+        assert dlive["obligations"][0]["reason"] == "protocol_guard_error" and "div_by_zero" in dlive["obligations"][0]["message"], dlive
+
+        # ------------------------------------------------------------------
+        # 4A-12 (R2 P2-1): Error detail must report ACTUAL failing obligation
+        # ------------------------------------------------------------------
+        err_det = tmp / "proto_r2_p2_1_detail.sdr"
+        err_det.write_text(
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_bad(s: Int): Int = {\n"
+            "    assert(s == 0);\n"
+            "    1 / s\n"
+            "}\n"
+            "def protocolInvariant(s: Int): Bool = true\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        red = run([sidra, "verify", "--no-project", "--protocol", "--steps", "1", "--json", "--no-cache", "--solver", z3_bin, str(err_det)])
+        assert red.returncode == 1, (red.stdout, red.stderr)
+        ded = json.loads(red.stdout)
+        assert ded["obligations"][0]["reason"] == "protocol_step_error", ded
+        assert "div_by_zero" in ded["obligations"][0]["message"], ded
+
+        # ------------------------------------------------------------------
+        # 4A-13 (R2 P2-2): Hint must NOT reference missing repro_snippet / trace
+        # ------------------------------------------------------------------
+        init_err = tmp / "proto_r2_p2_2_init_err.sdr"
+        init_err.write_text(
+            "def protocolInit(): Int = { assert(false); 0 }\n"
+            "def protocolStep_noop(s: Int): Int = s\n"
+            "def protocolInvariant(s: Int): Bool = true\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        rie = run([sidra, "verify", "--no-project", "--protocol", "--steps", "0", "--json", "--no-cache", "--solver", z3_bin, str(init_err)])
+        assert rie.returncode == 1, (rie.stdout, rie.stderr)
+        die = json.loads(rie.stdout)
+        assert die["obligations"][0]["reason"] == "protocol_init_error", die
+        assert "repro_snippet" not in die and "repro_snippet" not in die["obligations"][0]["hint"], die
+        assert "protocol_counterexample" not in die and "protocol_counterexample" not in die["obligations"][0]["hint"], die
+
+        inv_err = tmp / "proto_r2_p2_2_inv_err.sdr"
+        inv_err.write_text(
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_noop(s: Int): Int = s\n"
+            "def protocolInvariant(s: Int): Bool = { assert(false); true }\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        rinve = run([sidra, "verify", "--no-project", "--protocol", "--steps", "0", "--json", "--no-cache", "--solver", z3_bin, str(inv_err)])
+        assert rinve.returncode == 1, (rinve.stdout, rinve.stderr)
+        dinve = json.loads(rinve.stdout)
+        assert dinve["obligations"][0]["reason"] == "protocol_invariant_error", dinve
+        assert "repro_snippet" not in dinve and "repro_snippet" not in dinve["obligations"][0]["hint"], dinve
+
+        # ------------------------------------------------------------------
+        # 4B: Core IR -> Lean 4 proof bridge (`--emit-lean`, `sidra.proof.lock`,
+        #     `--check-lean-lock`) — strict TCB + R2 P1-2, P1-3, P2-3!
+        # ------------------------------------------------------------------
+        z3_unk = tmp / "z3_always_unknown.sh"
+        z3_unk.write_text("#!/bin/sh\necho unknown\n", encoding="utf-8", newline="\n")
+        z3_unk.chmod(0o755)
+
+        lean_dir = tmp / "lean_proj"
+        lean_dir.mkdir()
+        lean_src_file = lean_dir / "rec_bridge.sdr"
+        lean_src_file.write_text(
+            "verified def doublePos(x: Int): Int\n"
+            "    requires x > 0 && x < 100\n"
+            "    ensures r -> r > 0\n"
+            "= x + x\n"
+            "\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        emit_dir = lean_dir / "proofs"
+        rem = run([
+            sidra, "verify", "--no-project", "--emit-lean", str(emit_dir),
+            "--json", "--no-cache", "--solver", str(z3_unk), str(lean_src_file),
+        ])
+        assert rem.returncode == 1, (rem.stdout, rem.stderr)
+        dem = json.loads(rem.stdout)
+        assert dem["ok"] is False and dem["unknown"] >= 1, dem
+        assert "lean_emitted" in dem and len(dem["lean_emitted"]) == 1, dem
+        em0 = dem["lean_emitted"][0]
+        assert em0["fn"] == "doublePos" and len(em0["ir_hash"]) == 64 and len(em0["obligation_id"]) == 64, em0
+        emitted_path = Path(em0["lean_file"])
+        assert emitted_path.exists(), em0
+        emitted_text = emitted_path.read_text(encoding="utf-8")
+        # P1-5: contract markers stripped from FunDef body AND faithful req/ens helpers emitted!
+        assert "import CoreSidra" in emitted_text and f"-- ir_hash: {em0['ir_hash']}" in emitted_text, emitted_text
+        assert f"-- obligation_id: {em0['obligation_id']}" in emitted_text, emitted_text
+        assert "def fn_req_helper" in emitted_text and "def fn_ens_helper" in emitted_text, emitted_text
+        assert "__sdr_requires" not in emitted_text and "__sdr_ensures" not in emitted_text, emitted_text
+        assert ":= by\n  sorry" in emitted_text, emitted_text
+
+        # R2 P1-3: Unmodeled direct calls (`strLen`, `sin`) AND call-site `requires` MUST fail closed at `--emit-lean`!
+        unmod_call_dir = tmp / "lean_unmod_call"
+        unmod_call_dir.mkdir()
+        str_sdr = unmod_call_dir / "strlen_ens.sdr"
+        str_sdr.write_text(
+            "verified def badStr(x: String): String\n"
+            "    ensures r -> strLen(r) == 0\n"
+            "= x\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_str_em = run([sidra, "verify", "--no-project", "--emit-lean", str(unmod_call_dir / "p"), "--json", "--no-cache", "--solver", str(z3_unk), str(str_sdr)])
+        d_str_em = json.loads(r_str_em.stdout)
+        assert d_str_em["lean_emitted"] == [] and "lean_emit_error" in d_str_em, d_str_em
+        assert "strLen" in d_str_em["lean_emit_error"], d_str_em
+
+        req_sdr = unmod_call_dir / "call_req.sdr"
+        req_sdr.write_text(
+            "def needPos(x: Int): Int\n"
+            "    requires x > 0\n"
+            "= x\n"
+            "verified def caller(x: Int): Int = needPos(x)\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_req_em = run([sidra, "verify", "--no-project", "--emit-lean", str(unmod_call_dir / "pr"), "--json", "--no-cache", "--solver", str(z3_unk), str(req_sdr)])
+        d_req_em = json.loads(r_req_em.stdout)
+        assert d_req_em["lean_emitted"] == [] and "lean_emit_error" in d_req_em, d_req_em
+
+        # If Lean 4 + prebuilt CoreSidra exist locally, verify emitted Lean file typechecks!
+        elan_lake = Path("/Users/nomofu/.elan/bin/lake")
+        repo_formal = Path(__file__).resolve().parent.parent / "formal"
+        main_formal = Path("/Users/nomofu/code/sidra.sdr/formal")
+        formal_dir = repo_formal if (repo_formal / ".lake" / "build" / "lib" / "lean" / "CoreSidra.olean").exists() else main_formal
+        has_local_lean = elan_lake.exists() and (formal_dir / ".lake" / "build" / "lib" / "lean" / "CoreSidra.olean").exists()
+        if has_local_lean:
+            env_lean_build = {
+                **os.environ,
+                "ELAN_HOME": "/Users/nomofu/.elan",
+                "PATH": f"/Users/nomofu/.elan/bin:{os.environ.get('PATH', '')}",
+            }
+            r_lean_skel = subprocess.run(
+                [str(elan_lake), "env", "lean", str(emitted_path)],
+                cwd=str(formal_dir), env=env_lean_build, capture_output=True, text=True, timeout=60,
+            )
+            assert r_lean_skel.returncode == 0, (r_lean_skel.stdout, r_lean_skel.stderr)
+
+        # Build a non-sorry placeholder Lean file (wrong theorem type `: True`) to verify strict TCB!
+        proved_rel = "proofs/doublePos_proved.lean"
+        proved_path = lean_dir / proved_rel
+        proved_thm = em0["theorem"]
+        ns_name = proved_thm.rsplit(".", 1)[0]
+        thm_short = proved_thm.rsplit(".", 1)[1]
+        proved_src = (
+            "import CoreSidra\n\n"
+            "open CoreSidra\n\n"
+            f"namespace {ns_name}\n\n"
+            "def «axiom» : Nat := 0\n"
+            f"theorem {thm_short} : True := by\n"
+            "  trivial\n\n"
+            f"end {ns_name}\n"
+        )
+        proved_path.write_text(proved_src, encoding="utf-8", newline="\n")
+        proved_sha = hashlib.sha256(proved_src.encode("utf-8")).hexdigest()
+
+        lock_path = lean_dir / "sidra.proof.lock"
+        lock_entries = [
+            {
+                "fn": em["fn"],
+                "kind": em["kind"],
+                "obligation_id": em["obligation_id"],
+                "ir_hash": em["ir_hash"],
+                "lean_file": proved_rel,
+                "theorem": proved_thm,
+                "lean_toolchain": "leanprover/lean4:v4.36.0",
+                "verified_sha256": proved_sha,
+            }
+            for em in dem["lean_emitted"]
+        ]
+        lock_path.write_text(json.dumps({"schema_version": 1, "proofs": lock_entries}, indent=2) + "\n", encoding="utf-8")
+
+        # 4B-1 (R2 P1-2 strict TCB!): Plain `sidra verify` MUST NEVER promote `unknown` to `proved`!
+        #      Matched entries report `unknown` with `reason: "lean4_lockfile_unverified"` until `--check-lean-lock` runs!
+        r_hit = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", str(z3_unk), str(lean_src_file)])
+        assert r_hit.returncode == 1, (r_hit.stdout, r_hit.stderr)
+        d_hit = json.loads(r_hit.stdout)
+        assert d_hit["ok"] is False and d_hit["proved"] == 0 and d_hit["unknown"] == 1, d_hit
+        assert d_hit["obligations"][0]["reason"] == "lean4_lockfile_unverified", d_hit
+
+        # 4B-2: Comment / blank line change keeps span-independent ir_hash & obligation_id matching (`unverified`, not `stale`)
+        orig_sdr = lean_src_file.read_text(encoding="utf-8")
+        lean_src_file.write_text("// harmless comment\n\n" + orig_sdr, encoding="utf-8", newline="\n")
+        r_cmt = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", str(z3_unk), str(lean_src_file)])
+        d_cmt = json.loads(r_cmt.stdout)
+        assert r_cmt.returncode == 1 and d_cmt["obligations"][0]["reason"] == "lean4_lockfile_unverified", d_cmt
+
+        # 4B-3: Body drift immediately invalidates lockfile -> lean4_lockfile_stale
+        lean_src_file.write_text(orig_sdr.replace("x < 100", "x < 200"), encoding="utf-8", newline="\n")
+        r_drift = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", str(z3_unk), str(lean_src_file)])
+        assert r_drift.returncode == 1, (r_drift.stdout, r_drift.stderr)
+        d_drift = json.loads(r_drift.stdout)
+        assert d_drift["ok"] is False and any(ob["reason"] == "lean4_lockfile_stale" for ob in d_drift["obligations"]), d_drift
+        lean_src_file.write_text(orig_sdr, encoding="utf-8", newline="\n")
+
+        # 4B-4: Tampered Lean file invalidates lockfile -> lean4_lockfile_stale
+        proved_path.write_text(proved_src + "\n-- tampered\n", encoding="utf-8", newline="\n")
+        r_tamp = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", str(z3_unk), str(lean_src_file)])
+        assert r_tamp.returncode == 1 and any(ob["reason"] == "lean4_lockfile_stale" for ob in json.loads(r_tamp.stdout)["obligations"]), (
+            r_tamp.stdout, r_tamp.stderr
+        )
+
+        # 4B-5: Forbidden `sorry` and `axiom` rejected even with matching verified_sha256
+        for bad_tok, bad_src in [
+            ("sorry", proved_src.replace("trivial", "sorry")),
+            ("axiom", f"import CoreSidra\nnamespace {ns_name}\naxiom cheat : True\ntheorem {thm_short} : True := cheat\nend {ns_name}\n"),
+        ]:
+            proved_path.write_text(bad_src, encoding="utf-8", newline="\n")
+            bad_sha = hashlib.sha256(bad_src.encode("utf-8")).hexdigest()
+            lock_path.write_text(
+                json.dumps({"schema_version": 1, "proofs": [{**e, "verified_sha256": bad_sha} for e in lock_entries]}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            r_bad = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", str(z3_unk), str(lean_src_file)])
+            assert r_bad.returncode == 1 and any(ob["reason"] == "lean4_lockfile_stale" for ob in json.loads(r_bad.stdout)["obligations"]), (
+                bad_tok, r_bad.stdout, r_bad.stderr
+            )
+
+        # 4B-6: Path traversal AND symlink escape rejected
+        outside = tmp / "outside_escape.lean"
+        outside.write_text(proved_src, encoding="utf-8", newline="\n")
+        sym_link = lean_dir / "proofs" / "escape_link.lean"
+        sym_link.symlink_to(outside)
+        for bad_rel in ("../escape.lean", "proofs/escape_link.lean"):
+            lock_path.write_text(
+                json.dumps({"schema_version": 1, "proofs": [{**e, "lean_file": bad_rel, "verified_sha256": proved_sha} for e in lock_entries]}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            r_trav = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", str(z3_unk), str(lean_src_file)])
+            assert r_trav.returncode == 1 and any(ob["reason"] == "lean4_lockfile_stale" for ob in json.loads(r_trav.stdout)["obligations"]), (
+                bad_rel, r_trav.stdout, r_trav.stderr
+            )
+
+        # 4B-7 (R1 P1-6): `--check-lean-lock` MUST reject wrong theorem type (`: True`) & wrong toolchain!
+        proved_path.write_text(proved_src, encoding="utf-8", newline="\n")
+        lock_path.write_text(json.dumps({"schema_version": 1, "proofs": lock_entries}, indent=2) + "\n", encoding="utf-8")
+        if has_local_lean:
+            env_lean = {
+                **os.environ,
+                "ELAN_HOME": "/Users/nomofu/.elan",
+                "PATH": f"/Users/nomofu/.elan/bin:{os.environ.get('PATH', '')}",
+                "SIDRA_FORMAL_DIR": str(formal_dir),
+            }
+            # Mismatched theorem type (`: True` vs expected `CoreSidra.Steps` proposition) MUST fail!
+            r_wrong_ty = run([sidra, "verify", "--no-project", "--check-lean-lock", "--json", str(lean_src_file)], env=env_lean)
+            assert r_wrong_ty.returncode == 1, (r_wrong_ty.stdout, r_wrong_ty.stderr)
+            assert json.loads(r_wrong_ty.stdout)["ok"] is False, r_wrong_ty.stdout
+
+            # Mismatched toolchain (`v4.0.0` AND prefix `v4.3` vs `v4.36.0`) MUST fail!
+            for bad_tc in ("leanprover/lean4:v4.0.0", "leanprover/lean4:v4.3"):
+                lock_path.write_text(
+                    json.dumps({"schema_version": 1, "proofs": [{**e, "lean_toolchain": bad_tc} for e in lock_entries]}, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+                r_wrong_tc = run([sidra, "verify", "--no-project", "--check-lean-lock", "--json", str(lean_src_file)], env=env_lean)
+                assert r_wrong_tc.returncode == 1 and json.loads(r_wrong_tc.stdout)["ok"] is False, (bad_tc, r_wrong_tc.stdout, r_wrong_tc.stderr)
+
+            # Real end-to-end positive `--check-lean-lock`: genuine 0-sorry CoreSidra proof!
+            pure_dir = tmp / "lean_pure_ok"
+            pure_dir.mkdir()
+            pure_sdr = pure_dir / "pure_ok.sdr"
+            pure_sdr.write_text(
+                "verified def alwaysOk(): Bool\n"
+                "    ensures r -> r == true\n"
+                "= true\n"
+                "\n"
+                "def main(): Void = ()\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            z3_unk = tmp / "z3_always_unknown.sh"
+            z3_unk.write_text("#!/bin/sh\necho unknown\n", encoding="utf-8", newline="\n")
+            z3_unk.chmod(0o755)
+            pe_emit = pure_dir / "proofs"
+            rp_em = run([sidra, "verify", "--no-project", "--emit-lean", str(pe_emit), "--json", "--no-cache", "--solver", str(z3_unk), str(pure_sdr)])
+            dp_em = json.loads(rp_em.stdout)
+            assert len(dp_em["lean_emitted"]) == 1, dp_em
+            pe = dp_em["lean_emitted"][0]
+            p_skel = Path(pe["lean_file"]).read_text(encoding="utf-8")
+            p_proof_body = (
+                "  intro args σ res σ' hlen hvals hterm hstep\n"
+                "  have hargs : args = [] := List.eq_nil_of_length_eq_zero hlen\n"
+                "  subst hargs\n"
+                "  cases hstep with\n"
+                "  | refl =>\n"
+                "    rcases hterm with hv | ⟨_, ht⟩\n"
+                "    · cases hv\n"
+                "    · cases ht\n"
+                "  | trans hs hrest =>\n"
+                "    cases hs with\n"
+                "    | applyDirArgs hsl => cases hsl\n"
+                "    | applyDirTrap hft => cases hft\n"
+                "    | applyDirBeta hfd _ _ =>\n"
+                "      simp [progFunEnv] at hfd\n"
+                "      subst hfd\n"
+                "      simp [substMany, zipParams, fn_alwaysOk] at hrest\n"
+                "      cases hrest with\n"
+                "      | refl =>\n"
+                "        refine ⟨.lit (.bool true), ?_⟩\n"
+                "        intro pv σp hpterm hp\n"
+                "        cases hp with\n"
+                "        | refl =>\n"
+                "          rcases hpterm with hv | ⟨_, ht⟩\n"
+                "          · cases hv\n"
+                "          · cases ht\n"
+                "        | trans hs2 hrest2 =>\n"
+                "          cases hs2 with\n"
+                "          | applyDirArgs hsl2 =>\n"
+                "            cases hsl2 with\n"
+                "            | head h1 => cases h1\n"
+                "            | tail _ h2 => cases h2\n"
+                "          | applyDirTrap hft2 =>\n"
+                "            cases hft2 with\n"
+                "            | tail _ h2 => cases h2\n"
+                "          | applyDirBeta hfd2 _ _ =>\n"
+                "            simp [progFunEnv] at hfd2\n"
+                "            subst hfd2\n"
+                "            simp [substMany, zipParams, fn_ens_helper, subst] at hrest2\n"
+                "            cases hrest2 with\n"
+                "            | refl =>\n"
+                "              rcases hpterm with hv | ⟨_, ht⟩\n"
+                "              · cases hv\n"
+                "              · cases ht\n"
+                "            | trans hs3 hrest3 =>\n"
+                "              cases hs3 with\n"
+                "              | binLeft hbl => cases hbl\n"
+                "              | binRight _ _ _ hbr => cases hbr\n"
+                "              | binVal hev =>\n"
+                "                simp [evalBinOp] at hev\n"
+                "                subst hev\n"
+                "                cases hrest3 with\n"
+                "                | refl => rfl\n"
+                "                | trans hs4 _ => cases hs4\n"
+                "              | binTrap hev => simp [evalBinOp] at hev\n"
+                "      | trans hs_bad _ => cases hs_bad\n"
+            )
+            p_proved = p_skel.replace("  sorry", p_proof_body)
+            p_rel = f"proofs/{Path(pe['lean_file']).name}"
+            (pure_dir / p_rel).write_text(p_proved, encoding="utf-8", newline="\n")
+            p_sha = hashlib.sha256(p_proved.encode("utf-8")).hexdigest()
+            (pure_dir / "sidra.proof.lock").write_text(
+                json.dumps({"schema_version": 1, "proofs": [{
+                    "fn": pe["fn"], "kind": pe["kind"], "obligation_id": pe["obligation_id"],
+                    "ir_hash": pe["ir_hash"], "lean_file": p_rel, "theorem": pe["theorem"],
+                    "lean_toolchain": "leanprover/lean4:v4.36.0", "verified_sha256": p_sha,
+                }]}, indent=2) + "\n", encoding="utf-8",
+            )
+            r_pure_chk = run([sidra, "verify", "--no-project", "--check-lean-lock", "--json", str(pure_sdr)], env=env_lean)
+            assert r_pure_chk.returncode == 0, (r_pure_chk.stdout, r_pure_chk.stderr)
+            d_pure_chk = json.loads(r_pure_chk.stdout)
+            assert d_pure_chk["ok"] is True and d_pure_chk["proved"] == 1 and d_pure_chk["failed"] == 0, d_pure_chk
+
+            # R3 P1 (Part 4B): Re-running `--fn alwaysOk --emit-lean <same dir>` MUST preserve the completed
+            # proof file byte-for-byte (never overwriting it with `by sorry`), and `--check-lean-lock` stays green!
+            bytes_before = (pure_dir / p_rel).read_bytes()
+            r_reemit = run([
+                sidra, "verify", "--no-project", "--fn", "alwaysOk", "--emit-lean", str(pe_emit),
+                "--json", "--no-cache", "--solver", str(z3_unk), str(pure_sdr),
+            ], env=env_lean)
+            assert r_reemit.returncode == 1, (r_reemit.stdout, r_reemit.stderr)
+            d_reemit = json.loads(r_reemit.stdout)
+            assert d_reemit["obligations"][0]["reason"] == "lean4_lockfile_unverified", d_reemit
+            assert d_reemit["lean_emitted"][0]["skipped_existing"] is True, d_reemit
+            assert (pure_dir / p_rel).read_bytes() == bytes_before, "existing Lean proof file was overwritten!"
+            r_pure_chk_after = run([sidra, "verify", "--no-project", "--check-lean-lock", "--json", str(pure_sdr)], env=env_lean)
+            assert r_pure_chk_after.returncode == 0, (r_pure_chk_after.stdout, r_pure_chk_after.stderr)
+            assert json.loads(r_pure_chk_after.stdout)["ok"] is True, r_pure_chk_after.stdout
+
+            # Verify lock rejects nonexistent obligation!
+            (pure_dir / "sidra.proof.lock").write_text(
+                json.dumps({"schema_version": 1, "proofs": [{
+                    "fn": pe["fn"], "kind": "requires", "obligation_id": pe["obligation_id"],
+                    "ir_hash": pe["ir_hash"], "lean_file": p_rel, "theorem": pe["theorem"],
+                    "lean_toolchain": "leanprover/lean4:v4.36.0", "verified_sha256": p_sha,
+                }]}, indent=2) + "\n", encoding="utf-8",
+            )
+            r_no_ob = run([sidra, "verify", "--no-project", "--check-lean-lock", "--json", str(pure_sdr)], env=env_lean)
+            assert r_no_ob.returncode == 1 and json.loads(r_no_ob.stdout)["ok"] is False, (r_no_ob.stdout, r_no_ob.stderr)
+
+        # 4B-8 (R1 P1-6): Two distinct `ensures` on one function -> 2 distinct Lean entries;
+        #                  1 lock entry unlocks ONLY its matching obligation!
+        two_dir = tmp / "lean_two_ens"
+        two_dir.mkdir()
+        two_sdr = two_dir / "two_ens.sdr"
+        two_sdr.write_text(
+            "verified def doubleTwo(x: Int): Int\n"
+            "    ensures r -> r == r\n"
+            "    ensures r -> r == x + x\n"
+            "= x + x\n"
+            "\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        z3_unk_two = tmp / "z3_unk_two.sh"
+        z3_unk_two.write_text("#!/bin/sh\necho unknown\n", encoding="utf-8", newline="\n")
+        z3_unk_two.chmod(0o755)
+        rt_em = run([sidra, "verify", "--no-project", "--emit-lean", str(two_dir / "proofs"), "--json", "--no-cache", "--solver", str(z3_unk_two), str(two_sdr)])
+        dt_em = json.loads(rt_em.stdout)
+        assert len(dt_em["lean_emitted"]) == 2, dt_em
+        e0, e1 = dt_em["lean_emitted"][0], dt_em["lean_emitted"][1]
+        assert e0["obligation_id"] != e1["obligation_id"], (e0, e1)
+        assert e0["lean_file"] != e1["lean_file"], (e0, e1)
+        # Lock ONLY clause #0 -> clause #0 is `lean4_lockfile_unverified`, clause #1 stays `solver_unknown_or_timeout`!
+        t_rel = "proofs/only_first.lean"
+        t_src = f"import CoreSidra\nnamespace {e0['theorem'].rsplit('.', 1)[0]}\ntheorem {e0['theorem'].rsplit('.', 1)[1]} : True := by\n  trivial\nend {e0['theorem'].rsplit('.', 1)[0]}\n"
+        (two_dir / t_rel).write_text(t_src, encoding="utf-8", newline="\n")
+        (two_dir / "sidra.proof.lock").write_text(
+            json.dumps({"schema_version": 1, "proofs": [{
+                "fn": e0["fn"], "kind": e0["kind"], "obligation_id": e0["obligation_id"],
+                "ir_hash": e0["ir_hash"], "lean_file": t_rel, "theorem": e0["theorem"],
+                "lean_toolchain": "leanprover/lean4:v4.36.0",
+                "verified_sha256": hashlib.sha256(t_src.encode("utf-8")).hexdigest(),
+            }]}, indent=2) + "\n", encoding="utf-8",
+        )
+        rt_one = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", str(z3_unk_two), str(two_sdr)])
+        assert rt_one.returncode == 1, (rt_one.stdout, rt_one.stderr)
+        dt_one = json.loads(rt_one.stdout)
+        reasons = sorted(ob["reason"] for ob in dt_one["obligations"])
+        assert reasons == ["lean4_lockfile_unverified", "solver_unknown_or_timeout"], dt_one
+
+        # 4B-9 (R1 P1-7): Nested & recursive ADT change invalidates `ir_hash`, emits `adt_Child` in
+        #                  `progAdtEnv`, AND turns an existing lockfile entry `lean4_lockfile_stale`!
+        nest_dir = tmp / "lean_nested_adt"
+        nest_dir.mkdir()
+        nest_sdr = nest_dir / "nested.sdr"
+        nest_base = (
+            "data Child { n: Int }\n"
+            "data Holder { inner: Child }\n"
+            "verified def useHolder(h: Holder): Int\n"
+            "    ensures r -> r >= 0\n"
+            "= h.inner.n\n"
+            "def main(): Void = ()\n"
+        )
+        nest_sdr.write_text(nest_base, encoding="utf-8", newline="\n")
+        rn1 = run([sidra, "verify", "--no-project", "--emit-lean", str(nest_dir / "p1"), "--json", "--no-cache", "--solver", str(z3_unk_two), str(nest_sdr)])
+        dn1 = json.loads(rn1.stdout)
+        ne1 = dn1["lean_emitted"][0]
+        p1_txt = Path(ne1["lean_file"]).read_text(encoding="utf-8")
+        assert "def adt_Child" in p1_txt and "def adt_Holder" in p1_txt, p1_txt
+        assert 'if name == "Child" then some adt_Child' in p1_txt, p1_txt
+        # Install lock entry matching initial `Child { n: Int }`
+        np_rel = "p1/holder_proved.lean"
+        np_src = f"import CoreSidra\nnamespace {ne1['theorem'].rsplit('.', 1)[0]}\ntheorem {ne1['theorem'].rsplit('.', 1)[1]} : True := by\n  trivial\nend {ne1['theorem'].rsplit('.', 1)[0]}\n"
+        (nest_dir / np_rel).write_text(np_src, encoding="utf-8", newline="\n")
+        (nest_dir / "sidra.proof.lock").write_text(
+            json.dumps({"schema_version": 1, "proofs": [{
+                "fn": ne1["fn"], "kind": ne1["kind"], "obligation_id": ne1["obligation_id"],
+                "ir_hash": ne1["ir_hash"], "lean_file": np_rel, "theorem": ne1["theorem"],
+                "lean_toolchain": "leanprover/lean4:v4.36.0",
+                "verified_sha256": hashlib.sha256(np_src.encode("utf-8")).hexdigest(),
+            }]}, indent=2) + "\n", encoding="utf-8",
+        )
+        # Mutate nested ADT `Child` (`n: Int` -> `n: Int, extra: Bool`) -> MUST invalidate ir_hash & lock!
+        nest_sdr.write_text(nest_base.replace("data Child { n: Int }", "data Child { n: Int, extra: Bool }"), encoding="utf-8", newline="\n")
+        rn2 = run([sidra, "verify", "--no-project", "--emit-lean", str(nest_dir / "p2"), "--json", "--no-cache", "--solver", str(z3_unk_two), str(nest_sdr)])
+        dn2 = json.loads(rn2.stdout)
+        ne2 = dn2["lean_emitted"][0]
+        assert ne1["ir_hash"] != ne2["ir_hash"], (ne1, ne2)
+        assert any(ob["reason"] == "lean4_lockfile_stale" for ob in dn2["obligations"]), dn2
+
+        # Recursive nested ADT terminates cleanly without looping
+        rec_adt_sdr = nest_dir / "rec_adt.sdr"
+        rec_adt_sdr.write_text(
+            "use std.option.{Option, Some, None}\n"
+            "data Node { val: Int, next: Option Node }\n"
+            "data BoxNode { head: Node }\n"
+            "verified def readHead(b: BoxNode): Int\n"
+            "    ensures r -> r >= 0\n"
+            "= b.head.val\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        rra = run([sidra, "verify", "--no-project", "--emit-lean", str(nest_dir / "p_rec"), "--json", "--no-cache", "--solver", str(z3_unk_two), str(rec_adt_sdr)])
+        dra = json.loads(rra.stdout)
+        rra_txt = Path(dra["lean_emitted"][0]["lean_file"]).read_text(encoding="utf-8")
+        assert "def adt_Node" in rra_txt and "def adt_BoxNode" in rra_txt, rra_txt
+
+        # SIDRA_JOBS=1 vs SIDRA_JOBS=4 consistency for lockfile check
+        lock_path.write_text(json.dumps({"schema_version": 1, "proofs": lock_entries}, indent=2) + "\n", encoding="utf-8")
+        lock_outs = []
+        for jobs in ("1", "4"):
+            env = {**os.environ, "SIDRA_JOBS": jobs}
+            rlj = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", str(z3_unk), str(lean_src_file)], env=env)
+            assert rlj.returncode == 1, (jobs, rlj.stdout, rlj.stderr)
+            dlj = json.loads(rlj.stdout)
+            lock_outs.append((dlj["ok"], [(o["fn"], o["kind"], o["reason"]) for o in dlj["obligations"]]))
+        assert lock_outs[0] == lock_outs[1], lock_outs
+
+    print("PASS [verify_v2_phase4_protocol_lean]: --protocol BMC + shortest trace + repro_snippet + --emit-lean + sidra.proof.lock verified")
 
 
 if __name__ == "__main__":

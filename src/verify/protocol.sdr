@@ -1,0 +1,1449 @@
+// Bounded Symbolic Protocol / State-Machine Verifier (`verify.protocol`)
+//
+// Convention (zero new reserved keywords):
+//   - `protocolInit(): S`
+//   - `protocolStep_<action>(s: S, [arg_1: T_1, ...]): S`   (optional `requires` guard)
+//   - `protocolInvariant(s: S): Bool`
+//
+// Unrolls up to `steps` (default 6) symbolic transitions in a single SMT query
+// with nondeterministic action selectors `v_proto_act_0..v_proto_act_{N-1}`,
+// per-step symbolic arguments, and explicit reachability/error flags
+// (`v_proto_alive_t`, `v_proto_step_live_t`, `v_proto_gok_*`, `v_proto_bok_*`,
+// `v_proto_gerr_*`, `v_proto_berr_*`) so a later action's assertion or trap can
+// NEVER contradict an earlier violation, and guard/body safety failures are
+// reported distinctly from state-invariant violations.
+
+use std.control.{forEach, any, all}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev, listLen, listMap, listAppend}
+use std.bytes.{bytesNew, bytesPushStr, bytesToString}
+use std.str.{intToStr, strStartsWith, strJoin, parseInt}
+use std.map.{Map, mapNew, mapGet, mapInsert}
+use std.codec.{Value, VBool, VInt, VStr, VArr, VObj}
+use json.{stringify as jsonStringify}
+use ast.{
+    Span, Type, TyCon, TyTuple, schemeBody, VarDecl, typesEqual
+}
+use infer.{VariantInfo}
+use core.{TaggedTerm, adtHeadAndArgs}
+use diag.{diagGetFile, diagSpanLineCol, formatSpanDiag, formatSpanDiagHint}
+use smt.{
+    SmtBv, SmtBool, SmtDecl, SmtDeclConst, SymModeled, ensureDeclOnce
+}
+use verify.solver.{
+    FnSpec, ObResult, ObStatus, ObProved, ObFailed, ObUnknown,
+    obStatusStr, obVerdictStr,
+    SymState, VerifyCtx, PendingOb,
+    assocSet, freshSym, bvLitForBits, typeToSmtSort,
+    isCellType, isArrayType, isVecType, isMapType,
+    stWithVars, stWithDeclsAndPath, stWithPath, stWithDeclsPathUsers,
+    smtNot,
+    pruneObligationSmt, parseSmtModelTyped
+}
+use verify.solver.session.{selectSolver, proofEntry, hasProof, publishProof}
+use verify.solver.workers.{Query, Answer, Unsat, Sat, Unknown, InvocationError, solve}
+use verify.analysis.{
+    isModeledValueType, smtRepSortForType, addTypeRangeInvariants,
+    guardImplies, equateCompositeUnderGuard, projectCompositeField,
+    instantiateCtorFieldTypes, typeContainsAnyOpaqueInv
+}
+
+// ============================================================================
+// Protocol Discovery & Deterministic Sorting
+// ============================================================================
+
+def shortFnName(fullName: String): String = {
+    let n = strLen(fullName);
+    let lastDot = cell (-1);
+    let i = cell 0;
+    while (@i < n) {
+        if (strByteAt(fullName, @i) == 46) lastDot <- @i;
+        i <- @i + 1
+    };
+    if (@lastDot >= 0 && @lastDot + 1 < n) strSlice(fullName, @lastDot + 1, n)
+    else fullName
+}
+
+def insertSortedAction(xs: List (String, FnSpec), item: (String, FnSpec)): List (String, FnSpec) =
+    match xs {
+        Nil -> [item],
+        Cons(hd, rest) -> {
+            let (nmA, _) = item;
+            let (nmB, _) = hd;
+            if (nmA <= nmB) Cons(item, xs)
+            else Cons(hd, insertSortedAction(rest, item))
+        },
+    }
+
+def sortActions(xs: List (String, FnSpec)): List (String, FnSpec) = {
+    let acc = cell Nil;
+    forEach(xs, it -> acc <- insertSortedAction(@acc, it));
+    @acc
+}
+
+pub data ProtocolTraceStep {
+    ptsStep: Int,
+    ptsOp: String,
+    ptsArgs: List (String, String),
+    ptsState: Value,
+    ptsStateExpr: String,
+}
+
+data StepErrMeta {
+    semIsGuard: Bool,
+    semActIdx: Int,
+    semActName: String,
+    semDetail: String,
+}
+
+// ============================================================================
+// State / Arg Declaration, Recursive Registration & Fail-Closed Decoding
+// ============================================================================
+
+def isSupportedProtocolType(ctx: VerifyCtx, ty: Type): Bool =
+    if (isCellType(ty) || isArrayType(ty) || isVecType(ty) || isMapType(ty)) false
+    else if (typeContainsAnyOpaqueInv(ctx, ty, None)) false
+    else match typeToSmtSort(ty) {
+        Some(_) -> true,
+        None -> isModeledValueType(ctx, ty, Nil),
+    }
+
+def isRecordAdt(ctx: VerifyCtx, ty: Type): Option (String, VariantInfo, List Type) =
+    match adtHeadAndArgs(ty) {
+        (Some(adtNm), _) -> match mapGet(ctx.vcAdtReg, adtNm) {
+            Some(info) -> match info.variants {
+                Cons(vi, Nil) -> match vi.fieldNames {
+                    Some(_) -> Some((adtNm, vi, instantiateCtorFieldTypes(ctx, vi.vname, ty))),
+                    None -> None,
+                },
+                _ -> None,
+            },
+            None -> None,
+        },
+        _ -> None,
+    }
+
+def isEnumAdt(ctx: VerifyCtx, ty: Type): Option (String, List VariantInfo) =
+    match adtHeadAndArgs(ty) {
+        (Some(adtNm), _) -> match mapGet(ctx.vcAdtReg, adtNm) {
+            Some(info) -> match info.variants {
+                Nil -> None,
+                vs -> Some((adtNm, vs)),
+            },
+            None -> None,
+        },
+        _ -> None,
+    }
+
+// Recursively register every field/payload projection of `sym : ty` so nested
+// records, tuples, and multi-variant ADTs (e.g. `Option Int`) decode faithfully.
+def registerProtoValRec(
+    ctx: VerifyCtx,
+    st0: SymState,
+    label: String,
+    sym: String,
+    ty: Type,
+    depth: Int
+): SymState = {
+    let st1 = stWithDeclsPathUsers(st0, st0.stDecls, st0.stPath, assocSet(st0.stUserVars, label, sym));
+    if (depth > 8) st1
+    else match typeToSmtSort(ty) {
+        Some(_) -> st1,
+        None -> match isRecordAdt(ctx, ty) {
+            Some((_, vi, ftys)) -> match vi.fieldNames {
+                Some(fnames) -> {
+                    let curSt = cell st1;
+                    let idx = cell 0;
+                    let fnC = cell fnames;
+                    let ftC = cell ftys;
+                    while (match (@fnC, @ftC) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                        match (@fnC, @ftC) {
+                            (Cons(fnm, rfn), Cons(fty, rft)) -> {
+                                let (stP, fSymOpt) = projectCompositeField(ctx, @curSt, sym, vi.tag, @idx, fty);
+                                curSt <- match fSymOpt {
+                                    Some(fs) -> registerProtoValRec(ctx, stP, label + "." + fnm, fs, fty, depth + 1),
+                                    None -> stP,
+                                };
+                                fnC <- rfn;
+                                ftC <- rft;
+                                idx <- @idx + 1
+                            },
+                            _ -> (),
+                        }
+                    };
+                    @curSt
+                },
+                None -> st1,
+            },
+            None -> match ty {
+                TyTuple(ts) -> {
+                    let curSt = cell st1;
+                    let idx = cell 0;
+                    forEach(ts, fty -> {
+                        let (stP, fSymOpt) = projectCompositeField(ctx, @curSt, sym, 0, @idx, fty);
+                        curSt <- match fSymOpt {
+                            Some(fs) -> registerProtoValRec(ctx, stP, label + "." + intToStr(@idx), fs, fty, depth + 1),
+                            None -> stP,
+                        };
+                        idx <- @idx + 1
+                    });
+                    @curSt
+                },
+                _ -> match isEnumAdt(ctx, ty) {
+                    Some((_, vs)) -> {
+                        let curSt = cell st1;
+                        forEach(vs, (vi: VariantInfo) -> {
+                            let ftys = instantiateCtorFieldTypes(ctx, vi.vname, ty);
+                            let idx = cell 0;
+                            forEach(ftys, fty -> {
+                                let (stP, fSymOpt) = projectCompositeField(ctx, @curSt, sym, vi.tag, @idx, fty);
+                                curSt <- match fSymOpt {
+                                    Some(fs) -> registerProtoValRec(
+                                        ctx, stP,
+                                        label + "#c" + intToStr(vi.tag) + ".f" + intToStr(@idx),
+                                        fs, fty, depth + 1
+                                    ),
+                                    None -> stP,
+                                };
+                                idx <- @idx + 1
+                            })
+                        });
+                        @curSt
+                    },
+                    None -> st1,
+                },
+            },
+        },
+    }
+}
+
+def declareAndRegisterProtoVal(
+    ctx: VerifyCtx,
+    st0: SymState,
+    label: String,
+    ty: Type
+): Option (SymState, String) = match smtRepSortForType(ctx, ty) {
+    None -> None,
+    Some(sort) -> {
+        let sym = freshSym(ctx, label);
+        let decls0 = Cons(SmtDeclConst(sym, sort), st0.stDecls);
+        let (decls1, path1) = addTypeRangeInvariants(ctx, sym, ty, decls0, st0.stPath);
+        let st1 = stWithDeclsAndPath(st0, decls1, path1);
+        Some((registerProtoValRec(ctx, st1, label, sym, ty, 0), sym))
+    },
+}
+
+def constrainProtoEq(
+    ctx: VerifyCtx,
+    st: SymState,
+    guard: String,
+    dstSym: String,
+    srcSym: String,
+    ty: Type
+): SymState = match typeToSmtSort(ty) {
+    Some(_) -> stWithPath(st, guardImplies(guard, "(= " + dstSym + " " + srcSym + ")")),
+    None -> equateCompositeUnderGuard(ctx, st, guard, dstSym, srcSym, ty),
+}
+
+def formatSidraLit(ty: Type, rawVal: String): String = match ty {
+    TyCon("Bool") -> if (rawVal == "true") "true" else "false",
+    TyCon("Int32") -> rawVal + "i32",
+    TyCon("Int") -> rawVal,
+    TyCon("Int64") -> rawVal,
+    TyCon("Char") -> "intToChar(" + rawVal + ")",
+    TyCon("Float") ->
+        if (rawVal == "NaN") "(0.0 / 0.0)"
+        else if (rawVal == "+inf") "(1.0 / 0.0)"
+        else if (rawVal == "-inf") "(-1.0 / 0.0)"
+        else rawVal,
+    TyCon("Float32") ->
+        if (rawVal == "NaN") "floatToF32(0.0 / 0.0)"
+        else if (rawVal == "+inf") "floatToF32(1.0 / 0.0)"
+        else if (rawVal == "-inf") "floatToF32(-1.0 / 0.0)"
+        else "floatToF32(" + rawVal + ")",
+    _ -> rawVal,
+}
+
+// Fail-closed recursive decoder: returns `None` instead of fabricating `"0"`
+// or bare constructor names when any nested field/payload is missing from the model.
+def decodeProtoValue(
+    ctx: VerifyCtx,
+    modelMap: Map String String,
+    label: String,
+    ty: Type
+): Option (Value, String) = match typeToSmtSort(ty) {
+    Some(_) -> match mapGet(modelMap, label) {
+        Some(v) -> Some((VStr(v), formatSidraLit(ty, v))),
+        None -> None,
+    },
+    None -> match isRecordAdt(ctx, ty) {
+        Some((adtNm, vi, ftys)) -> match vi.fieldNames {
+            Some(fnames) -> {
+                let fieldsJsonRev = cell Nil;
+                let fieldsSrcRev = cell Nil;
+                let ok = cell true;
+                let fnC = cell fnames;
+                let ftC = cell ftys;
+                while (@ok && match (@fnC, @ftC) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                    match (@fnC, @ftC) {
+                        (Cons(fnm, rfn), Cons(fty, rft)) -> {
+                            match decodeProtoValue(ctx, modelMap, label + "." + fnm, fty) {
+                                Some((fv, fsrc)) -> {
+                                    fieldsJsonRev <- Cons((fnm, fv), @fieldsJsonRev);
+                                    fieldsSrcRev <- Cons(fnm + ": " + fsrc, @fieldsSrcRev)
+                                },
+                                None -> ok <- false,
+                            };
+                            fnC <- rfn;
+                            ftC <- rft
+                        },
+                        _ -> (),
+                    }
+                };
+                if (!@ok) None
+                else {
+                    let shortAdt = shortFnName(adtNm);
+                    let src = shortAdt + " { " + strJoin(listRev(@fieldsSrcRev), ", ") + " }";
+                    Some((VObj(listRev(@fieldsJsonRev)), src))
+                }
+            },
+            None -> None,
+        },
+        None -> match ty {
+            TyTuple(ts) -> {
+                let valsRev = cell Nil;
+                let srcsRev = cell Nil;
+                let ok = cell true;
+                let idx = cell 0;
+                forEach(ts, fty -> {
+                    if (@ok) {
+                        match decodeProtoValue(ctx, modelMap, label + "." + intToStr(@idx), fty) {
+                            Some((fv, fsrc)) -> {
+                                valsRev <- Cons(fv, @valsRev);
+                                srcsRev <- Cons(fsrc, @srcsRev)
+                            },
+                            None -> ok <- false,
+                        }
+                    };
+                    idx <- @idx + 1
+                });
+                if (!@ok) None
+                else Some((VArr(listRev(@valsRev)), "(" + strJoin(listRev(@srcsRev), ", ") + ")"))
+            },
+            _ -> match isEnumAdt(ctx, ty) {
+                Some((_, vs)) -> match mapGet(modelMap, label) {
+                    None -> None,
+                    Some(tagStr) -> match parseInt(tagStr) {
+                        Err(_) -> None,
+                        Ok(tagInt) -> {
+                            let matched = cell None;
+                            forEach(vs, (vi: VariantInfo) -> {
+                                if (vi.tag == tagInt) matched <- Some(vi)
+                            });
+                            match @matched {
+                                None -> None,
+                                Some(vi) -> {
+                                    let cn = shortFnName(vi.vname);
+                                    let ftys = instantiateCtorFieldTypes(ctx, vi.vname, ty);
+                                    match (ftys, vi.fieldNames) {
+                                        (Nil, _) -> Some((VStr(cn), cn)),
+                                        (_, Some(fnames)) -> {
+                                            let ok = cell true;
+                                            let fjRev = cell [("__ctor", VStr(cn))];
+                                            let fsRev = cell Nil;
+                                            let fnC = cell fnames;
+                                            let ftC = cell ftys;
+                                            let idx = cell 0;
+                                            while (@ok && match (@fnC, @ftC) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                                                match (@fnC, @ftC) {
+                                                    (Cons(fnm, rfn), Cons(fty, rft)) -> {
+                                                        let flbl = label + "#c" + intToStr(vi.tag) + ".f" + intToStr(@idx);
+                                                        match decodeProtoValue(ctx, modelMap, flbl, fty) {
+                                                            Some((fv, fsrc)) -> {
+                                                                fjRev <- Cons((fnm, fv), @fjRev);
+                                                                fsRev <- Cons(fnm + ": " + fsrc, @fsRev)
+                                                            },
+                                                            None -> ok <- false,
+                                                        };
+                                                        fnC <- rfn;
+                                                        ftC <- rft;
+                                                        idx <- @idx + 1
+                                                    },
+                                                    _ -> (),
+                                                }
+                                            };
+                                            if (!@ok) None
+                                            else {
+                                                let src = cn + " { " + strJoin(listRev(@fsRev), ", ") + " }";
+                                                Some((VObj(listRev(@fjRev)), src))
+                                            }
+                                        },
+                                        (_, None) -> {
+                                            let ok = cell true;
+                                            let argsJRev = cell Nil;
+                                            let argsSRev = cell Nil;
+                                            let idx = cell 0;
+                                            forEach(ftys, fty -> {
+                                                if (@ok) {
+                                                    let flbl = label + "#c" + intToStr(vi.tag) + ".f" + intToStr(@idx);
+                                                    match decodeProtoValue(ctx, modelMap, flbl, fty) {
+                                                        Some((fv, fsrc)) -> {
+                                                            argsJRev <- Cons(fv, @argsJRev);
+                                                            argsSRev <- Cons(fsrc, @argsSRev)
+                                                        },
+                                                        None -> ok <- false,
+                                                    }
+                                                };
+                                                idx <- @idx + 1
+                                            });
+                                            if (!@ok) None
+                                            else {
+                                                let src = cn + "(" + strJoin(listRev(@argsSRev), ", ") + ")";
+                                                Some((VObj([("ctor", VStr(cn)), ("args", VArr(listRev(@argsJRev)))]), src))
+                                            }
+                                        },
+                                    }
+                                },
+                            }
+                        },
+                    },
+                },
+                None -> None,
+            },
+        },
+    },
+}
+
+def buildReproSnippet(
+    initShort: String,
+    invShort: String,
+    trace: List ProtocolTraceStep,
+    violStep: Int,
+    failingStepOpt: Option (Bool, String, List (String, String))
+): String = {
+    let b = bytesNew();
+    bytesPushStr(b, "def main(): Void = {\n");
+    forEach(trace, (ts: ProtocolTraceStep) -> {
+        if (ts.ptsStep == 0) {
+            bytesPushStr(b, "    let s0 = " + initShort + "();\n")
+        } else {
+            let prev = "s" + intToStr(ts.ptsStep - 1);
+            let cur = "s" + intToStr(ts.ptsStep);
+            let argParts = listAppend([prev], listMap(ts.ptsArgs, ((_, litSrc)) -> litSrc));
+            bytesPushStr(b, "    let " + cur + " = protocolStep_" + ts.ptsOp + "(" + strJoin(argParts, ", ") + ");\n")
+        }
+    });
+    let finalVar = "s" + intToStr(violStep);
+    match failingStepOpt {
+        Some((isGuard, opName, argVals)) -> {
+            let argParts = listAppend([finalVar], listMap(argVals, ((_, litSrc)) -> litSrc));
+            let kindLabel = if (isGuard) "guard" else "body";
+            bytesPushStr(b, "    let _ = protocolStep_" + opName + "(" + strJoin(argParts, ", ") + ");\n");
+            bytesPushStr(b, "    printLn(\"EXPECTED_ERROR_IN_" + kindLabel + "_OF_" + opName + "\")\n")
+        },
+        None -> {
+            bytesPushStr(b, "    assert(!" + invShort + "(" + finalVar + "));\n");
+            bytesPushStr(b, "    if (!" + invShort + "(" + finalVar + ")) {\n");
+            bytesPushStr(b, "        printLn(\"REPRODUCED: " + invShort + " violated at step " + intToStr(violStep) + "\")\n");
+            bytesPushStr(b, "    } else {\n");
+            bytesPushStr(b, "        printLn(\"NOT_REPRODUCED\")\n");
+            bytesPushStr(b, "    }\n")
+        },
+    };
+    bytesPushStr(b, "}\n");
+    bytesToString(b)
+}
+
+def traceToJson(trace: List ProtocolTraceStep): Value =
+    VArr(listMap(trace, (ts: ProtocolTraceStep) -> VObj([
+        ("step", VInt(ts.ptsStep)),
+        ("op", VStr(ts.ptsOp)),
+        ("args", VArr(listMap(ts.ptsArgs, ((dv, _)) -> VStr(dv)))),
+        ("state", ts.ptsState),
+    ])))
+
+def modelListToMap(model: List (String, String)): Map String String = {
+    let m: Map String String = mapNew();
+    forEach(model, ((k, v)) -> mapInsert(m, k, v));
+    m
+}
+
+// ============================================================================
+// Single-Query BMC Solver Helper + Shortest Prefix Minimization
+// ============================================================================
+
+def queryBmc(
+    ctx: VerifyCtx,
+    declsRev: List SmtDecl,
+    pathRev: List String,
+    userVars: List (String, String),
+    goalExpr: String,
+    cacheAllowed: Bool
+): Result (String, Answer) String = {
+    let (logic, body, extra) = pruneObligationSmt(listRev(declsRev), listRev(pathRev), goalExpr, userVars);
+    let bin = selectSolver(ctx.vcSolver, logic);
+    let entry = if (cacheAllowed) proofEntry(ctx.vcSolver, bin, ctx.vcTimeoutMs, logic, body) else None;
+    if (hasProof(entry)) Ok((logic, Unsat))
+    else {
+        let q = Query { index: 0, logic: logic, bin: bin, body: body, modelDecls: extra };
+        match solve([q], ctx.vcTimeoutMs) {
+            Err(e) -> Err(e),
+            Ok(results) -> match mapGet(results, 0) {
+                Some(InvocationError(e)) -> Err(e),
+                Some(Unsat) -> { publishProof(entry); Ok((logic, Unsat)) },
+                Some(ans) -> Ok((logic, ans)),
+                None -> Err("missing SMT solver result for protocol check"),
+            },
+        }
+    }
+}
+
+def findFirstViolStep(modelMap: Map String String, maxStep: Int): Option Int = {
+    let t = cell 0;
+    let found = cell None;
+    while (@t <= maxStep && match @found { None -> true, Some(_) -> false }) {
+        match mapGet(modelMap, "v_proto_viol_" + intToStr(@t)) {
+            Some("true") -> found <- Some(@t),
+            _ -> (),
+        };
+        t <- @t + 1
+    };
+    @found
+}
+
+def goalNoViolationThrough(k: Int): String = {
+    let parts = cell Nil;
+    let t = cell 0;
+    while (@t <= k) {
+        parts <- Cons("(not v_proto_viol_" + intToStr(@t) + ")", @parts);
+        t <- @t + 1
+    };
+    match @parts {
+        Nil -> "true",
+        Cons(one, Nil) -> one,
+        many -> "(and " + strJoin(listRev(many), " ") + ")",
+    }
+}
+
+def conjList(xs: List String): String = match xs {
+    Nil -> "true",
+    Cons(one, Nil) -> one,
+    many -> "(and " + strJoin(many, " ") + ")",
+}
+
+def disjList(xs: List String): String = match xs {
+    Nil -> "false",
+    Cons(one, Nil) -> one,
+    many -> "(or " + strJoin(many, " ") + ")",
+}
+
+def mergeGuardedStepPath(
+    basePath: List String,
+    afterPath: List String,
+    guardExpr: String
+): List String = {
+    let extraCount = listLen(afterPath) - listLen(basePath);
+    let out = cell basePath;
+    let cur = cell afterPath;
+    let k = cell 0;
+    while (@k < extraCount) {
+        match @cur {
+            Cons(p, rp) -> {
+                out <- Cons(guardImplies(guardExpr, p), @out);
+                cur <- rp;
+                k <- @k + 1
+            },
+            Nil -> k <- extraCount,
+        }
+    };
+    @out
+}
+
+// Convert pending proof obligations emitted while evaluating a guard/body/inv
+// into a single SMT boolean (`true` iff ALL obligations hold under their local path).
+// When multiple obligations exist, also emits per-obligation trigger booleans so
+// error reporting picks the ACTUAL failing obligation from the Z3 model (P2-1).
+def pendingObsOkFormula(
+    stBase: SymState,
+    basePathLen: Int,
+    pending: List PendingOb,
+    obTag: String,
+    gateExpr: String,
+    triggerExpr: String
+): (SymState, String, Option String, List (String, String)) = {
+    let curDecls = cell stBase.stDecls;
+    let curPath = cell stBase.stPath;
+    let curUvars = cell stBase.stUserVars;
+    let condsRev = cell Nil;
+    let firstDesc = cell None;
+    let taggedErrsRev = cell Nil;
+    let multi = listLen(pending) > 1;
+    let idx = cell 0;
+    forEach(pending, (po: PendingOb) -> {
+        forEach(po.poSt.stDecls, d -> curDecls <- ensureDeclOnce(@curDecls, d));
+        let extraPathLen = listLen(po.poSt.stPath) - basePathLen;
+        let extraConds = cell Nil;
+        let pCur = cell po.poSt.stPath;
+        let k = cell 0;
+        while (@k < extraPathLen) {
+            match @pCur {
+                Cons(pc, rest) -> { extraConds <- Cons(pc, @extraConds); pCur <- rest; k <- @k + 1 },
+                Nil -> k <- extraPathLen,
+            }
+        };
+        let localImpl = match @extraConds {
+            Nil -> po.poGoal,
+            cs -> guardImplies(conjList(cs), po.poGoal),
+        };
+        let impl = guardImplies(gateExpr, localImpl);
+        let desc = po.poKind + ": " + po.poMsg;
+        condsRev <- Cons(impl, @condsRev);
+        match @firstDesc {
+            None -> firstDesc <- Some(desc),
+            Some(_) -> (),
+        };
+        if (multi) {
+            let obSym = "v_proto_ob_" + obTag + "_" + intToStr(@idx);
+            curDecls <- Cons(SmtDeclConst(obSym, SmtBool), @curDecls);
+            curPath <- Cons("(= " + obSym + " (and " + triggerExpr + " " + smtNot(impl) + "))", @curPath);
+            curUvars <- assocSet(@curUvars, obSym, obSym);
+            taggedErrsRev <- Cons((obSym, desc), @taggedErrsRev)
+        };
+        idx <- @idx + 1
+    });
+    (stWithDeclsPathUsers(stBase, @curDecls, @curPath, @curUvars), conjList(listRev(@condsRev)), @firstDesc, listRev(@taggedErrsRev))
+}
+
+def pickObDetail(
+    mmap: Map String String,
+    taggedObs: List (String, String),
+    fallback: String
+): String = match taggedObs {
+    Nil -> fallback,
+    _ -> {
+        let hit = cell None;
+        forEach(taggedObs, ((sym, desc)) -> match (@hit, mapGet(mmap, sym)) {
+            (None, Some("true")) -> hit <- Some(desc),
+            _ -> (),
+        });
+        match @hit {
+            Some(d) -> d,
+            None -> fallback,
+        }
+    },
+}
+
+def hasUnknownResult(results: List ObResult): Bool =
+    any(results, (ob: ObResult) -> ob.obStatus == ObUnknown || ob.obStatus == ObFailed)
+
+// ============================================================================
+// Main Entry Point (`sidra verify --protocol [--steps N]`)
+// ============================================================================
+
+pub def runProtocolVerify(
+    ctx: VerifyCtx,
+    specs: Map String FnSpec,
+    selectedNames: List String,
+    entryFile: String,
+    steps: Int,
+    jsonOut: Bool,
+    evalBody: (VerifyCtx, SymState, TaggedTerm, Bool) -> (SymState, Option String),
+    evalGuard: (VerifyCtx, SymState, TaggedTerm) -> (SymState, Option String)
+): Result Int String = {
+    if (steps < 0) Err("invalid --steps value: must be >= 0")
+    else {
+        let initsRev = cell Nil;
+        let invsRev = cell Nil;
+        let actionsRev = cell Nil;
+        forEach(selectedNames, nm -> match mapGet(specs, nm) {
+            None -> (),
+            Some(sp) -> {
+                let sname = shortFnName(nm);
+                if (sname == "protocolInit") initsRev <- Cons(sp, @initsRev)
+                else if (sname == "protocolInvariant") invsRev <- Cons(sp, @invsRev)
+                else if (strStartsWith(sname, "protocolStep_") && strLen(sname) > 13) {
+                    let actName = strSlice(sname, 13, strLen(sname));
+                    actionsRev <- Cons((actName, sp), @actionsRev)
+                }
+            },
+        });
+        let initSpecOpt = match listRev(@initsRev) {
+            Cons(one, Nil) -> Ok(one),
+            Nil -> Err("no `protocolInit(): State` found in " + entryFile + " (define protocolInit, protocolInvariant, and one or more protocolStep_<op>)"),
+            _ -> Err("multiple `protocolInit` definitions found in scope for " + entryFile),
+        };
+        let invSpecOpt = match listRev(@invsRev) {
+            Cons(one, Nil) -> Ok(one),
+            Nil -> Err("no `protocolInvariant(s: State): Bool` found in " + entryFile + " (define protocolInit, protocolInvariant, and one or more protocolStep_<op>)"),
+            _ -> Err("multiple `protocolInvariant` definitions found in scope for " + entryFile),
+        };
+        let actions = sortActions(listRev(@actionsRev));
+        match (initSpecOpt, invSpecOpt, actions) {
+            (Err(e), _, _) -> Err(e),
+            (_, Err(e), _) -> Err(e),
+            (_, _, Nil) -> Err("no `protocolStep_<op>(s: State, ...): State` functions found in " + entryFile),
+            (Ok(initSpec), Ok(invSpec), _) -> {
+                let stateTy = initSpec.fsRetTy;
+                let emitProtocolResult = (
+                    status: ObStatus,
+                    kind: String,
+                    reason: String,
+                    msg: String,
+                    hint: Option String,
+                    logicOpt: Option String,
+                    traceOpt: Option (List ProtocolTraceStep),
+                    reproOpt: Option String,
+                    isMinimalOpt: Option Bool
+                ) -> {
+                    let okAll = status == ObProved;
+                    let (ln, col) = diagSpanLineCol(invSpec.fsSpan);
+                    let fpath = match diagGetFile(invSpec.fsSpan.fileId) { Some(sf) -> sf.sfPath, None -> entryFile };
+                    if (jsonOut) {
+                        let obFields = cell [
+                            ("fn", VStr(invSpec.fsName)),
+                            ("kind", VStr(kind)),
+                            ("status", VStr(obStatusStr(status))),
+                            ("verdict", VStr(obVerdictStr(status))),
+                            ("reason", VStr(reason)),
+                            ("file", VStr(fpath)),
+                            ("line", VInt(ln)),
+                            ("col", VInt(col)),
+                            ("message", VStr(msg)),
+                        ];
+                        match logicOpt { Some(lg) -> obFields <- listAppend(@obFields, [("logic", VStr(lg))]), None -> () };
+                        match hint { Some(h) -> obFields <- listAppend(@obFields, [("hint", VStr(h))]), None -> () };
+                        match traceOpt { Some(tr) -> obFields <- listAppend(@obFields, [("protocol_counterexample", traceToJson(tr))]), None -> () };
+                        match reproOpt { Some(rs) -> obFields <- listAppend(@obFields, [("repro_snippet", VStr(rs))]), None -> () };
+                        match isMinimalOpt { Some(mn) -> obFields <- listAppend(@obFields, [("counterexample_is_minimal", VBool(mn))]), None -> () };
+                        let rootFields = cell [
+                            ("schema_version", VInt(2)),
+                            ("ok", VBool(okAll)),
+                            ("file", VStr(entryFile)),
+                            ("mode", VStr("protocol")),
+                            ("steps", VInt(steps)),
+                            ("functions", VInt(2 + listLen(actions))),
+                            ("proved", VInt(if (status == ObProved) 1 else 0)),
+                            ("failed", VInt(if (status == ObFailed) 1 else 0)),
+                            ("unknown", VInt(if (status == ObUnknown) 1 else 0)),
+                            ("obligations", VArr([VObj(@obFields)])),
+                        ];
+                        match traceOpt { Some(tr) -> rootFields <- listAppend(@rootFields, [("protocol_counterexample", traceToJson(tr))]), None -> () };
+                        match reproOpt { Some(rs) -> rootFields <- listAppend(@rootFields, [("repro_snippet", VStr(rs))]), None -> () };
+                        match isMinimalOpt { Some(mn) -> rootFields <- listAppend(@rootFields, [("counterexample_is_minimal", VBool(mn))]), None -> () };
+                        printLn(jsonStringify(VObj(@rootFields)))
+                    } else if (okAll) {
+                        printLn("VERIFIED PROTOCOL: " + entryFile + " (" + intToStr(listLen(actions)) + " actions, " + intToStr(steps) + " steps proved)")
+                    } else {
+                        let d = match hint {
+                            Some(h) -> formatSpanDiagHint("verify", invSpec.fsSpan, msg, h),
+                            None -> formatSpanDiag("verify", invSpec.fsSpan, msg),
+                        };
+                        printLn(d);
+                        match traceOpt {
+                            Some(tr) -> {
+                                let minNote = match isMinimalOpt {
+                                    Some(true) -> "shortest counterexample",
+                                    Some(false) -> "minimization incomplete; shorter trace may exist",
+                                    None -> "counterexample trace",
+                                };
+                                printLn(minNote + " (" + intToStr(listLen(tr) - 1) + " steps):");
+                                forEach(tr, (ts: ProtocolTraceStep) -> {
+                                    let argsStr = strJoin(listMap(ts.ptsArgs, ((dv, _)) -> dv), ", ");
+                                    printLn("  step " + intToStr(ts.ptsStep) + ": " + ts.ptsOp + "(" + argsStr + ") -> " + ts.ptsStateExpr)
+                                })
+                            },
+                            None -> (),
+                        };
+                        match reproOpt {
+                            Some(rs) -> {
+                                printLn("--- repro_snippet ---");
+                                printLn(rs)
+                            },
+                            None -> (),
+                        };
+                        printLn("FAILED PROTOCOL: " + entryFile + " (" + obStatusStr(status) + ")")
+                    };
+                    Ok(if (okAll) 0 else 1)
+                };
+
+                // P1-2: Complete signature & type compatibility checks BEFORE SMT (including `--steps=0`)
+                let sigErr = cell None;
+                let sigErrReason = cell "invalid_protocol_signature";
+                if (listLen(initSpec.fsParams) != 0) {
+                    sigErr <- Some("`protocolInit` must take 0 parameters")
+                } else if (listLen(invSpec.fsParams) != 1) {
+                    sigErr <- Some("`protocolInvariant` must take exactly 1 parameter (the protocol state)")
+                } else {
+                    match invSpec.fsParams {
+                        Cons(p0, _) -> {
+                            if (!typesEqual(schemeBody(p0.vscm), stateTy)) {
+                                sigErr <- Some("`protocolInvariant` parameter `" + p0.vname + "` type must match `protocolInit()` return type")
+                            } else if (!typesEqual(invSpec.fsRetTy, TyCon("Bool"))) {
+                                sigErr <- Some("`protocolInvariant` must return `Bool`")
+                            }
+                        },
+                        Nil -> (),
+                    }
+                };
+                match @sigErr {
+                    Some(_) -> (),
+                    None -> forEach(actions, ((actNm, asp)) -> {
+                        match @sigErr {
+                            Some(_) -> (),
+                            None -> match asp.fsParams {
+                                Nil -> sigErr <- Some("action `protocolStep_" + actNm + "` must take state as its first parameter"),
+                                Cons(p0, argParams) -> {
+                                    if (!typesEqual(schemeBody(p0.vscm), stateTy)) {
+                                        sigErr <- Some("action `protocolStep_" + actNm + "` first parameter `" + p0.vname + "` type must match `protocolInit()` return type")
+                                    } else if (!typesEqual(asp.fsRetTy, stateTy)) {
+                                        sigErr <- Some("action `protocolStep_" + actNm + "` return type must match `protocolInit()` return type")
+                                    } else {
+                                        forEach(argParams, (ap: VarDecl) -> {
+                                            if (match @sigErr { None -> true, Some(_) -> false }
+                                                && !isSupportedProtocolType(ctx, schemeBody(ap.vscm))) {
+                                                sigErrReason <- "unmodeled_protocol_action";
+                                                sigErr <- Some("action `protocolStep_" + actNm + "` has unmodeled parameter `" + ap.vname + "`")
+                                            }
+                                        })
+                                    }
+                                },
+                            },
+                        }
+                    }),
+                };
+
+                match @sigErr {
+                    Some(msg) ->
+                        emitProtocolResult(ObUnknown, "protocol_invariant", @sigErrReason, msg, None, None, None, None, None),
+                    None -> if (!isSupportedProtocolType(ctx, stateTy)) {
+                        emitProtocolResult(
+                            ObUnknown, "protocol_invariant", "unmodeled_protocol_state",
+                            "protocol state type is not yet modeled for bounded symbolic checking (Cells, Arrays, Vec, Map, recursive ADTs, and opaque invariants fail closed)",
+                            None, None, None, None, None
+                        )
+                    } else {
+                        // Unroll symbolic protocol transition system `0..steps` in ONE SMT state
+                        ctx.vcUnfoldFuel <- 2048;
+                        ctx.vcAssumeDepth <- 0;
+                        ctx.vcExprBytes <- 2097152;
+                        ctx.vcPendingObsRev <- Nil;
+                        ctx.vcResultsRev <- Nil;
+
+                        let failReason = cell None;
+                        let emptySt = SymState {
+                            stDecls: Nil, stVars: Nil, stCells: Nil, stLocSorts: Nil,
+                            stArrLens: Nil, stArrMems: Nil, stVecLocs: Nil,
+                            stMapDoms: Nil, stMapKeySorts: Nil,
+                            stDataTags: Nil, stDataCtorTags: Nil, stDataFields: Nil,
+                            stPath: Nil, stUserVars: Nil, stTrustedOpaque: Nil,
+                        };
+
+                        let stepErrMetas: Map String StepErrMeta = mapNew();
+                        let stepErrObs: Map String (List (String, String)) = mapNew();
+                        let initErrSym = "v_proto_init_err_0";
+                        let initErrDetail = cell None;
+                        let initErrObs = cell Nil;
+
+                        // Step 0: evaluate protocolInit()
+                        let (stInit0, initValOpt) = evalBody(ctx, emptySt, initSpec.fsBody, true);
+                        let initPending = listRev(@ctx.vcPendingObsRev);
+                        ctx.vcPendingObsRev <- Nil;
+                        let initUnk = hasUnknownResult(@ctx.vcResultsRev);
+                        ctx.vcResultsRev <- Nil;
+                        if (initUnk || match initValOpt { None -> true, Some(_) -> false }) {
+                            failReason <- Some("`protocolInit` contains unmodeled expressions")
+                        } else if (match stInit0.stCells { Nil -> false, _ -> true } || match stInit0.stArrMems { Nil -> false, _ -> true }) {
+                            failReason <- Some("`protocolInit` must be pure (no mutable heap allocations)")
+                        };
+
+                        let s0Val = match initValOpt { Some(s) -> s, None -> "" };
+                        let curSt = cell stInit0;
+                        let stateSymsRev = cell Nil;
+
+                        match @failReason {
+                            Some(_) -> (),
+                            None -> {
+                                let (stIOk, initOkFormula, iDescOpt, iObs) = pendingObsOkFormula(@curSt, 0, initPending, "init", "true", "true");
+                                initErrDetail <- iDescOpt;
+                                initErrObs <- iObs;
+                                let declsI = Cons(SmtDeclConst(initErrSym, SmtBool), stIOk.stDecls);
+                                let initErrDef = smtNot(initOkFormula);
+                                let safeInitPath = mergeGuardedStepPath(Nil, (@curSt).stPath, "(not " + initErrSym + ")");
+                                let obInitPath = mergeGuardedStepPath(safeInitPath, stIOk.stPath, "true");
+                                let pathI = Cons("(= " + initErrSym + " " + initErrDef + ")", obInitPath);
+                                let uvarsI = assocSet(stIOk.stUserVars, initErrSym, initErrSym);
+                                let stI = stWithDeclsPathUsers(stIOk, declsI, pathI, uvarsI);
+                                match declareAndRegisterProtoVal(ctx, stI, "proto_s_0", stateTy) {
+                                    None -> failReason <- Some("failed to declare symbolic initial state"),
+                                    Some((stD0, s0Sym)) -> {
+                                        let stEq0 = constrainProtoEq(ctx, stD0, "(not " + initErrSym + ")", s0Sym, s0Val, stateTy);
+                                        curSt <- stEq0;
+                                        stateSymsRev <- [s0Sym]
+                                    },
+                                }
+                            },
+                        };
+
+                        // Evaluate `protocolInvariant(s_t)` safely (errors guarded so assertions never swallow violations)
+                        let evalInvAtStep = (stepIdx: Int, sSym: String, aliveSym: String, prevStepErrs: List String) -> {
+                            let invErrSym = "v_proto_inv_err_" + intToStr(stepIdx);
+                            let invViolSym = "v_proto_inv_viol_" + intToStr(stepIdx);
+                            let violSym = "v_proto_viol_" + intToStr(stepIdx);
+                            let stepLiveSym = "v_proto_steplive_" + intToStr(stepIdx);
+                            match @failReason {
+                                Some(_) -> ("false", "false"),
+                                None -> {
+                                    let invParam = match invSpec.fsParams { Cons(p0, _) -> p0.vname, Nil -> "s" };
+                                    let invBasePath = (@curSt).stPath;
+                                    let invBasePathLen = listLen(invBasePath);
+                                    let stInInv = stWithVars(@curSt, assocSet(Nil, invParam, SymModeled(sSym)));
+                                    let (stAfterInv, invValOpt) = evalBody(ctx, stInInv, invSpec.fsBody, true);
+                                    let invPending = listRev(@ctx.vcPendingObsRev);
+                                    ctx.vcPendingObsRev <- Nil;
+                                    let invUnk = hasUnknownResult(@ctx.vcResultsRev);
+                                    ctx.vcResultsRev <- Nil;
+                                    if (invUnk || match invValOpt { None -> true, Some(_) -> false }) {
+                                        failReason <- Some("`protocolInvariant` contains unmodeled expressions");
+                                        ("false", "false")
+                                    } else {
+                                        let invVal = match invValOpt { Some(v) -> v, None -> "false" };
+                                        let (stInvObs, invOkFormula, invDescOpt, invObs) = pendingObsOkFormula(stAfterInv, invBasePathLen, invPending, "inv_" + intToStr(stepIdx), "true", aliveSym);
+                                        match invDescOpt {
+                                            Some(d) -> mapInsert(stepErrMetas, invErrSym, StepErrMeta {
+                                                semIsGuard: false, semActIdx: -1, semActName: "protocolInvariant", semDetail: d,
+                                            }),
+                                            None -> (),
+                                        };
+                                        mapInsert(stepErrObs, invErrSym, invObs);
+                                        let invExecGuard = "(and " + aliveSym + " " + invOkFormula + ")";
+                                        let baseInvSafe = mergeGuardedStepPath(invBasePath, stAfterInv.stPath, invExecGuard);
+                                        let safePath = mergeGuardedStepPath(baseInvSafe, stInvObs.stPath, "true");
+                                        let invErrDef = "(and " + aliveSym + " " + smtNot(invOkFormula) + ")";
+                                        let invViolDef = "(and " + aliveSym + " " + invOkFormula + " " + smtNot(invVal) + ")";
+                                        let allViols = listAppend(prevStepErrs, [invErrSym, invViolSym]);
+                                        let stepLiveDef = "(and " + aliveSym + " " + smtNot(invErrSym) + " " + smtNot(invViolSym) + ")";
+                                        let decls1 =
+                                            Cons(SmtDeclConst(stepLiveSym, SmtBool),
+                                                Cons(SmtDeclConst(violSym, SmtBool),
+                                                    Cons(SmtDeclConst(invViolSym, SmtBool),
+                                                        Cons(SmtDeclConst(invErrSym, SmtBool), stInvObs.stDecls))));
+                                        let path1 =
+                                            Cons("(= " + stepLiveSym + " " + stepLiveDef + ")",
+                                                Cons("(= " + violSym + " " + disjList(allViols) + ")",
+                                                    Cons("(= " + invViolSym + " " + invViolDef + ")",
+                                                        Cons("(= " + invErrSym + " " + invErrDef + ")", safePath))));
+                                        let uvars1 =
+                                            assocSet(
+                                                assocSet(
+                                                    assocSet(stInvObs.stUserVars, invErrSym, invErrSym),
+                                                    invViolSym, invViolSym
+                                                ),
+                                                violSym, violSym
+                                            );
+                                        curSt <- stWithVars(stWithDeclsPathUsers(stInvObs, decls1, path1, uvars1), Nil);
+                                        (stepLiveSym, violSym)
+                                    }
+                                },
+                            }
+                        };
+
+                        let curStepLiveSym = cell "false";
+                        match @stateSymsRev {
+                            Cons(s0Sym, _) -> {
+                                let (sl0, _) = evalInvAtStep(0, s0Sym, "(not " + initErrSym + ")", [initErrSym]);
+                                curStepLiveSym <- sl0
+                            },
+                            Nil -> (),
+                        };
+
+                        // Unroll steps `t = 0 .. steps - 1`
+                        let numActions = listLen(actions);
+                        let t = cell 0;
+                        while (@t < steps && match @failReason { None -> true, Some(_) -> false }) {
+                            let stepT = @t;
+                            let sCurSym = match @stateSymsRev { Cons(s, _) -> s, Nil -> "" };
+                            let stepLiveT = @curStepLiveSym;
+                            let actSym = "v_proto_act_" + intToStr(stepT);
+                            let declsA = Cons(SmtDeclConst(actSym, SmtBv(32)), (@curSt).stDecls);
+                            let pathA = Cons("(and (bvsge " + actSym + " #x00000000) (bvslt " + actSym + " " + bvLitForBits(numActions, 32) + "))", (@curSt).stPath);
+                            let uvarsA = assocSet((@curSt).stUserVars, actSym, actSym);
+                            curSt <- stWithDeclsPathUsers(@curSt, declsA, pathA, uvarsA);
+
+                            let effGuardsRev = cell Nil;
+                            let gerrSymsRev = cell Nil;
+                            let berrSymsRev = cell Nil;
+                            let nextSymsRev = cell Nil;
+                            let j = cell 0;
+
+                            forEach(actions, ((actNm, asp)) -> {
+                                match @failReason {
+                                    Some(_) -> (),
+                                    None -> {
+                                        let actIdx = @j;
+                                        let (stParamNm, argParams) = match asp.fsParams {
+                                            Cons(p0, rest) -> (p0.vname, rest),
+                                            Nil -> ("s", Nil),
+                                        };
+                                        let actVars = cell assocSet(Nil, stParamNm, SymModeled(sCurSym));
+                                        let argIdx = cell 0;
+                                        forEach(argParams, (ap: VarDecl) -> {
+                                            match @failReason {
+                                                Some(_) -> (),
+                                                None -> {
+                                                    let argLabel = "proto_arg_" + intToStr(stepT) + "_" + intToStr(actIdx) + "_" + intToStr(@argIdx);
+                                                    match declareAndRegisterProtoVal(ctx, @curSt, argLabel, schemeBody(ap.vscm)) {
+                                                        None -> failReason <- Some("failed to declare symbolic argument `" + ap.vname + "` of `protocolStep_" + actNm + "`"),
+                                                        Some((stArg, aSym)) -> {
+                                                            curSt <- stArg;
+                                                            actVars <- assocSet(@actVars, ap.vname, SymModeled(aSym))
+                                                        },
+                                                    };
+                                                    argIdx <- @argIdx + 1
+                                                },
+                                            }
+                                        });
+                                        match @failReason {
+                                            Some(_) -> (),
+                                            None -> {
+                                                let actCond = "(= " + actSym + " " + bvLitForBits(actIdx, 32) + ")";
+                                                let stepBasePath = (@curSt).stPath;
+                                                let guardBaseLen = listLen(stepBasePath);
+                                                let gOkSym = "v_proto_gok_" + intToStr(stepT) + "_" + intToStr(actIdx);
+                                                let gErrSym = "v_proto_gerr_" + intToStr(stepT) + "_" + intToStr(actIdx);
+                                                let bOkSym = "v_proto_bok_" + intToStr(stepT) + "_" + intToStr(actIdx);
+                                                let bErrSym = "v_proto_berr_" + intToStr(stepT) + "_" + intToStr(actIdx);
+
+                                                // Evaluate `requires` guards sequentially so prior guards short-circuit
+                                                // later guards' safety obligations (matching `&&` and runtime contracts, P1-1!).
+                                                let stG = cell (stWithVars(@curSt, @actVars));
+                                                let prevGuardVal = cell "true";
+                                                let guardOkPartsRev = cell Nil;
+                                                let guardFirstDesc = cell None;
+                                                let guardObsRev = cell Nil;
+                                                let gClauseIdx = cell 0;
+                                                let gTagBase = "g_" + intToStr(stepT) + "_" + intToStr(actIdx);
+                                                forEach(asp.fsRequires, ((_, reqTm)) -> {
+                                                    let curPrev = @prevGuardVal;
+                                                    let prevOkSoFar = conjList(listRev(@guardOkPartsRev));
+                                                    let gate = if (curPrev == "true") prevOkSoFar else if (prevOkSoFar == "true") curPrev else "(and " + prevOkSoFar + " " + curPrev + ")";
+                                                    let reqBaseLen = listLen((@stG).stPath);
+                                                    let (stG1, rvOpt) = evalGuard(ctx, @stG, reqTm);
+                                                    let gPending = listRev(@ctx.vcPendingObsRev);
+                                                    ctx.vcPendingObsRev <- Nil;
+                                                    let gUnk = hasUnknownResult(@ctx.vcResultsRev);
+                                                    ctx.vcResultsRev <- Nil;
+                                                    if (gUnk || match rvOpt { None -> true, Some(_) -> false }) {
+                                                        failReason <- Some("`requires` guard in `protocolStep_" + actNm + "` contains unmodeled expressions")
+                                                    } else {
+                                                        let rv = match rvOpt { Some(r) -> r, None -> "false" };
+                                                        let (stGC, cOkFormula, cDescOpt, cObs) = pendingObsOkFormula(
+                                                            stG1, reqBaseLen, gPending,
+                                                            gTagBase + "_" + intToStr(@gClauseIdx),
+                                                            gate, stepLiveT
+                                                        );
+                                                        let clausePathGuard =
+                                                            if (gate == "true" && cOkFormula == "true") stepLiveT
+                                                            else if (gate == "true") "(and " + stepLiveT + " " + cOkFormula + ")"
+                                                            else if (cOkFormula == "true") "(and " + stepLiveT + " " + gate + ")"
+                                                            else "(and " + stepLiveT + " " + gate + " " + cOkFormula + ")";
+                                                        let cSafeBase = mergeGuardedStepPath((@stG).stPath, stG1.stPath, clausePathGuard);
+                                                        let cSafePath = mergeGuardedStepPath(cSafeBase, stGC.stPath, "true");
+                                                        let stGNext = stWithDeclsPathUsers(stGC, stGC.stDecls, cSafePath, stGC.stUserVars);
+                                                        // If single-ob clauses exist across multiple `requires`, track per-clause tag
+                                                        match cObs {
+                                                            Nil -> match (cDescOpt, gPending) {
+                                                                (Some(cd), Cons(_, Nil)) if (cOkFormula != "true") -> {
+                                                                    let obSym = "v_proto_ob_" + gTagBase + "_" + intToStr(@gClauseIdx);
+                                                                    let d2 = Cons(SmtDeclConst(obSym, SmtBool), stGNext.stDecls);
+                                                                    let p2 = Cons("(= " + obSym + " (and " + stepLiveT + " " + smtNot(cOkFormula) + "))", stGNext.stPath);
+                                                                    let u2 = assocSet(stGNext.stUserVars, obSym, obSym);
+                                                                    stG <- stWithDeclsPathUsers(stGNext, d2, p2, u2);
+                                                                    guardObsRev <- Cons((obSym, cd), @guardObsRev)
+                                                                },
+                                                                _ -> stG <- stGNext,
+                                                            },
+                                                            _ -> {
+                                                                stG <- stGNext;
+                                                                guardObsRev <- listAppend(listRev(cObs), @guardObsRev)
+                                                            },
+                                                        };
+                                                        match (@guardFirstDesc, cDescOpt) {
+                                                            (None, Some(cd)) -> guardFirstDesc <- Some(cd),
+                                                            _ -> (),
+                                                        };
+                                                        if (cOkFormula != "true") guardOkPartsRev <- Cons(cOkFormula, @guardOkPartsRev);
+                                                        prevGuardVal <- if (curPrev == "true") rv else "(and " + curPrev + " " + rv + ")"
+                                                    };
+                                                    gClauseIdx <- @gClauseIdx + 1
+                                                });
+                                                match @failReason {
+                                                    Some(_) -> (),
+                                                    None -> {
+                                                        let actGuard = @prevGuardVal;
+                                                        let gEndSt = @stG;
+                                                        let gOkFormula = conjList(listRev(@guardOkPartsRev));
+                                                        let gErrDetail = match @guardFirstDesc { Some(d) -> d, None -> "guard safety check failed" };
+                                                        mapInsert(stepErrMetas, gErrSym, StepErrMeta {
+                                                            semIsGuard: true, semActIdx: actIdx, semActName: actNm, semDetail: gErrDetail,
+                                                        });
+                                                        mapInsert(stepErrObs, gErrSym, listRev(@guardObsRev));
+                                                        let gSafePath = gEndSt.stPath;
+                                                        let effGuard = "(and " + gOkSym + " " + actGuard + ")";
+
+                                                        // Evaluate transition body ONLY under `stepLiveT && actCond && effGuard`
+                                                        let bodyInBase = stWithDeclsAndPath(gEndSt, gEndSt.stDecls, gSafePath);
+                                                        let bodyIn = if (actGuard == "true") bodyInBase else stWithPath(bodyInBase, actGuard);
+                                                        let bodyBaseLen = listLen(gSafePath);
+                                                        let (stAfterB, bValOpt) = evalBody(ctx, bodyIn, asp.fsBody, true);
+                                                        let bPending = listRev(@ctx.vcPendingObsRev);
+                                                        ctx.vcPendingObsRev <- Nil;
+                                                        let bUnk = hasUnknownResult(@ctx.vcResultsRev);
+                                                        ctx.vcResultsRev <- Nil;
+                                                        if (bUnk || match bValOpt { None -> true, Some(_) -> false }) {
+                                                            failReason <- Some("body of `protocolStep_" + actNm + "` contains unmodeled expressions")
+                                                        } else if (match stAfterB.stCells { Nil -> false, _ -> true } || match stAfterB.stArrMems { Nil -> false, _ -> true }) {
+                                                            failReason <- Some("`protocolStep_" + actNm + "` must be pure (no mutable heap mutation)")
+                                                        } else {
+                                                            let bodyTrigger = "(and " + stepLiveT + " " + actCond + " " + effGuard + ")";
+                                                            let (stBObs, bOkFormula, bDescOpt, bObs) = pendingObsOkFormula(stAfterB, bodyBaseLen, bPending, "b_" + intToStr(stepT) + "_" + intToStr(actIdx), "true", bodyTrigger);
+                                                            let bErrDetail = match bDescOpt { Some(d) -> d, None -> "step assertion or safety check failed" };
+                                                            mapInsert(stepErrMetas, bErrSym, StepErrMeta {
+                                                                semIsGuard: false, semActIdx: actIdx, semActName: actNm, semDetail: bErrDetail,
+                                                            });
+                                                            mapInsert(stepErrObs, bErrSym, bObs);
+                                                            // P1-1 root fix: body path facts (incl. `assert`) ONLY hold when prior trace is live,
+                                                            // this action is chosen & enabled, AND the body itself succeeds!
+                                                            let bodyExecOk = "(and " + stepLiveT + " " + actCond + " " + effGuard + " " + bOkSym + ")";
+                                                            let bodySafeBase = mergeGuardedStepPath(gSafePath, stAfterB.stPath, bodyExecOk);
+                                                            let safeStepPath = mergeGuardedStepPath(bodySafeBase, stBObs.stPath, "true");
+                                                            let declsB =
+                                                                Cons(SmtDeclConst(bErrSym, SmtBool),
+                                                                    Cons(SmtDeclConst(bOkSym, SmtBool),
+                                                                        Cons(SmtDeclConst(gErrSym, SmtBool),
+                                                                            Cons(SmtDeclConst(gOkSym, SmtBool), stBObs.stDecls))));
+                                                            let pathB =
+                                                                Cons("(= " + bErrSym + " (and " + stepLiveT + " " + actCond + " " + effGuard + " " + smtNot(bOkSym) + "))",
+                                                                    Cons("(= " + bOkSym + " " + bOkFormula + ")",
+                                                                        Cons("(= " + gErrSym + " (and " + stepLiveT + " " + smtNot(gOkSym) + "))",
+                                                                            Cons("(= " + gOkSym + " " + gOkFormula + ")", safeStepPath))));
+                                                            let uvarsB = assocSet(assocSet(stBObs.stUserVars, gErrSym, gErrSym), bErrSym, bErrSym);
+                                                            curSt <- stWithVars(stWithDeclsPathUsers(stBObs, declsB, pathB, uvarsB), Nil);
+                                                            effGuardsRev <- Cons((actIdx, effGuard), @effGuardsRev);
+                                                            gerrSymsRev <- Cons(gErrSym, @gerrSymsRev);
+                                                            berrSymsRev <- Cons(bErrSym, @berrSymsRev);
+                                                            nextSymsRev <- Cons((actIdx, match bValOpt { Some(v) -> v, None -> sCurSym }), @nextSymsRev)
+                                                        }
+                                                    },
+                                                }
+                                            },
+                                        };
+                                        j <- actIdx + 1
+                                    },
+                                }
+                            });
+
+                            match @failReason {
+                                Some(_) -> (),
+                                None -> {
+                                    let effGuards = listRev(@effGuardsRev);
+                                    let gerrSyms = listRev(@gerrSymsRev);
+                                    let berrSyms = listRev(@berrSymsRev);
+                                    let anyEffEnabled = disjList(listMap(effGuards, ((_, g)) -> g));
+                                    let anyStepErr = disjList(listAppend(gerrSyms, berrSyms));
+                                    let nextAliveSym = "v_proto_alive_" + intToStr(stepT + 1);
+                                    let aliveDef = "(and " + stepLiveT + " " + smtNot(anyStepErr) + " " + anyEffEnabled + ")";
+                                    let declsAl = Cons(SmtDeclConst(nextAliveSym, SmtBool), (@curSt).stDecls);
+                                    let pathAl = cell Cons("(= " + nextAliveSym + " " + aliveDef + ")", (@curSt).stPath);
+                                    forEach(effGuards, ((actIdx, eg)) -> {
+                                        let actCond = "(= " + actSym + " " + bvLitForBits(actIdx, 32) + ")";
+                                        pathAl <- Cons("(=> " + nextAliveSym + " (=> " + actCond + " " + eg + "))", @pathAl)
+                                    });
+                                    curSt <- stWithDeclsAndPath(@curSt, declsAl, @pathAl);
+
+                                    let nextLabel = "proto_s_" + intToStr(stepT + 1);
+                                    match declareAndRegisterProtoVal(ctx, @curSt, nextLabel, stateTy) {
+                                        None -> failReason <- Some("failed to declare symbolic state at step " + intToStr(stepT + 1)),
+                                        Some((stN0, sNextSym)) -> {
+                                            let stN = cell stN0;
+                                            forEach(listRev(@nextSymsRev), ((actIdx, nVal)) -> {
+                                                let stepCond = "(and " + nextAliveSym + " (= " + actSym + " " + bvLitForBits(actIdx, 32) + "))";
+                                                stN <- constrainProtoEq(ctx, @stN, stepCond, sNextSym, nVal, stateTy)
+                                            });
+                                            stN <- constrainProtoEq(ctx, @stN, "(not " + nextAliveSym + ")", sNextSym, sCurSym, stateTy);
+                                            curSt <- @stN;
+                                            stateSymsRev <- Cons(sNextSym, @stateSymsRev);
+                                            let (slNext, _) = evalInvAtStep(stepT + 1, sNextSym, nextAliveSym, listAppend(gerrSyms, berrSyms));
+                                            curStepLiveSym <- slNext
+                                        },
+                                    }
+                                },
+                            };
+                            t <- stepT + 1
+                        };
+
+                        match @failReason {
+                            Some(r) -> emitProtocolResult(ObUnknown, "protocol_invariant", "unmodeled_protocol_expr", r, None, None, None, None, None),
+                            None -> {
+                                let fullGoal = goalNoViolationThrough(steps);
+                                let stFinal = @curSt;
+                                match queryBmc(ctx, stFinal.stDecls, stFinal.stPath, stFinal.stUserVars, fullGoal, true) {
+                                    Err(e) -> Err(e),
+                                    Ok((_, InvocationError(e))) -> Err(e),
+                                    Ok((logic, Unsat)) ->
+                                        emitProtocolResult(
+                                            ObProved, "protocol_invariant", "protocol_proved_bounded",
+                                            "protocol invariant `" + invSpec.fsName + "` holds for all traces up to " + intToStr(steps) + " steps",
+                                            None, Some(logic), None, None, None
+                                        ),
+                                    Ok((logic, Unknown)) ->
+                                        emitProtocolResult(
+                                            ObUnknown, "protocol_invariant", "solver_unknown_or_timeout",
+                                            "SMT solver returned unknown or timed out during bounded protocol check (" + intToStr(steps) + " steps)",
+                                            Some("try reducing --steps or increasing --timeout"), Some(logic), None, None, None
+                                        ),
+                                    Ok((logic, Sat(rawModel))) -> {
+                                        let (modelList0, _) = parseSmtModelTyped(rawModel, stFinal.stUserVars, stFinal.stDecls);
+                                        let bestModel = cell modelListToMap(modelList0);
+                                        let bestK = cell (match findFirstViolStep(@bestModel, steps) { Some(k) -> k, None -> steps });
+                                        // P2-1: Track explicitly whether shortest-prefix minimality is PROVEN (`unsat`)!
+                                        let isMinimal = cell (@bestK == 0);
+                                        let doneMin = cell (@bestK == 0);
+                                        while (!@doneMin && @bestK > 0) {
+                                            let shorterGoal = goalNoViolationThrough(@bestK - 1);
+                                            match queryBmc(ctx, stFinal.stDecls, stFinal.stPath, stFinal.stUserVars, shorterGoal, false) {
+                                                Ok((_, Unsat)) -> { isMinimal <- true; doneMin <- true },
+                                                Ok((_, Sat(shorterRaw))) -> {
+                                                    let (sModelList, _) = parseSmtModelTyped(shorterRaw, stFinal.stUserVars, stFinal.stDecls);
+                                                    let sMap = modelListToMap(sModelList);
+                                                    match findFirstViolStep(sMap, @bestK - 1) {
+                                                        Some(sk) -> {
+                                                            bestModel <- sMap;
+                                                            bestK <- sk;
+                                                            if (sk == 0) { isMinimal <- true; doneMin <- true }
+                                                        },
+                                                        None -> { isMinimal <- false; doneMin <- true },
+                                                    }
+                                                },
+                                                _ -> { isMinimal <- false; doneMin <- true },
+                                            }
+                                        };
+                                        let k = @bestK;
+                                        let mmap = @bestModel;
+
+                                        // Classify the exact failure kind at step `k` (init error / guard error / body error / inv error / inv violation)
+                                        let decodeArgsForAction = (stepIdx: Int, actIdx: Int) -> {
+                                            let picked = cell None;
+                                            let idxScan = cell 0;
+                                            forEach(actions, pair -> {
+                                                if (@idxScan == actIdx) picked <- Some(pair);
+                                                idxScan <- @idxScan + 1
+                                            });
+                                            match @picked {
+                                                None -> None,
+                                                Some((nm, asp)) -> {
+                                                    let avRev = cell Nil;
+                                                    let argOk = cell true;
+                                                    let argPs = match asp.fsParams { Cons(_, rest) -> rest, Nil -> Nil };
+                                                    let ai = cell 0;
+                                                    forEach(argPs, (ap: VarDecl) -> {
+                                                        if (@argOk) {
+                                                            let aLabel = "proto_arg_" + intToStr(stepIdx) + "_" + intToStr(actIdx) + "_" + intToStr(@ai);
+                                                            match decodeProtoValue(ctx, mmap, aLabel, schemeBody(ap.vscm)) {
+                                                                Some((aJson, aSrc)) -> {
+                                                                    let display = match aJson { VStr(vs) -> vs, _ -> aSrc };
+                                                                    avRev <- Cons((display, aSrc), @avRev)
+                                                                },
+                                                                None -> argOk <- false,
+                                                            }
+                                                        };
+                                                        ai <- @ai + 1
+                                                    });
+                                                    if (@argOk) Some((nm, listRev(@avRev))) else None
+                                                },
+                                            }
+                                        };
+
+                                        let isTrueInModel = (sym: String) -> match mapGet(mmap, sym) { Some("true") -> true, _ -> false };
+                                        let resolveDetail = (errSym: String, fallback: String) ->
+                                            match mapGet(stepErrObs, errSym) {
+                                                Some(obs) -> pickObDetail(mmap, obs, fallback),
+                                                None -> fallback,
+                                            };
+                                        let errStepMetaOpt: Option (Bool, String, String, Int) =
+                                            if (k == 0 && isTrueInModel(initErrSym)) {
+                                                let fb = match @initErrDetail { Some(d) -> d, None -> "initial state error" };
+                                                Some((false, "protocolInit", pickObDetail(mmap, @initErrObs, fb), 0))
+                                            } else if (k > 0) {
+                                                let hit = cell None;
+                                                let prevT = k - 1;
+                                                let jScan = cell 0;
+                                                forEach(actions, ((actNm, _)) -> {
+                                                    let ai = @jScan;
+                                                    let gSym = "v_proto_gerr_" + intToStr(prevT) + "_" + intToStr(ai);
+                                                    let bSym = "v_proto_berr_" + intToStr(prevT) + "_" + intToStr(ai);
+                                                    match @hit {
+                                                        None if (isTrueInModel(gSym)) -> {
+                                                            let fb = match mapGet(stepErrMetas, gSym) { Some(m) -> m.semDetail, None -> "guard safety error" };
+                                                            hit <- Some((true, actNm, resolveDetail(gSym, fb), ai))
+                                                        },
+                                                        None if (isTrueInModel(bSym)) -> {
+                                                            let fb = match mapGet(stepErrMetas, bSym) { Some(m) -> m.semDetail, None -> "step safety error" };
+                                                            hit <- Some((false, actNm, resolveDetail(bSym, fb), ai))
+                                                        },
+                                                        _ -> (),
+                                                    };
+                                                    jScan <- ai + 1
+                                                });
+                                                match @hit {
+                                                    Some(h) -> Some(h),
+                                                    None -> {
+                                                        let ieSym = "v_proto_inv_err_" + intToStr(k);
+                                                        if (isTrueInModel(ieSym)) {
+                                                            let fb = match mapGet(stepErrMetas, ieSym) { Some(m) -> m.semDetail, None -> "invariant evaluation error" };
+                                                            Some((false, "protocolInvariant", resolveDetail(ieSym, fb), -1))
+                                                        } else None
+                                                    },
+                                                }
+                                            } else {
+                                                let ieSym = "v_proto_inv_err_0";
+                                                if (isTrueInModel(ieSym)) {
+                                                    let fb = match mapGet(stepErrMetas, ieSym) { Some(m) -> m.semDetail, None -> "invariant evaluation error" };
+                                                    Some((false, "protocolInvariant", resolveDetail(ieSym, fb), -1))
+                                                } else None
+                                            };
+
+                                        // Determine trace end state step index (for guard/body error at step k-1, state ends at k-1)
+                                        let stateEndStep = match errStepMetaOpt {
+                                            Some((_, opNm, _, _)) if (k > 0 && opNm != "protocolInvariant") -> k - 1,
+                                            _ -> k,
+                                        };
+
+                                        let decodeComplete = cell true;
+                                        let traceRev = cell Nil;
+                                        if (!(k == 0 && match errStepMetaOpt { Some((_, "protocolInit", _, _)) -> true, _ -> false })) {
+                                            match decodeProtoValue(ctx, mmap, "proto_s_0", stateTy) {
+                                                Some((s0Json, s0Src)) ->
+                                                    traceRev <- [ProtocolTraceStep {
+                                                        ptsStep: 0, ptsOp: "init", ptsArgs: Nil,
+                                                        ptsState: s0Json, ptsStateExpr: s0Src,
+                                                    }],
+                                                None -> decodeComplete <- false,
+                                            };
+                                            let ti = cell 1;
+                                            while (@decodeComplete && @ti <= stateEndStep) {
+                                                let prevT = @ti - 1;
+                                                let actRaw = match mapGet(mmap, "v_proto_act_" + intToStr(prevT)) { Some(s) -> s, None -> "" };
+                                                match parseInt(actRaw) {
+                                                    Err(_) -> decodeComplete <- false,
+                                                    Ok(actIdx) -> match (decodeArgsForAction(prevT, actIdx), decodeProtoValue(ctx, mmap, "proto_s_" + intToStr(@ti), stateTy)) {
+                                                        (Some((actNm, argVals)), Some((stJson, stSrc))) ->
+                                                            traceRev <- Cons(ProtocolTraceStep {
+                                                                ptsStep: @ti, ptsOp: actNm, ptsArgs: argVals,
+                                                                ptsState: stJson, ptsStateExpr: stSrc,
+                                                            }, @traceRev),
+                                                        _ -> decodeComplete <- false,
+                                                    },
+                                                };
+                                                ti <- @ti + 1
+                                            }
+                                        };
+
+                                        let trace = listRev(@traceRev);
+                                        let (obKind, obReason, obMsg, reproOpt, traceOutOpt) = match errStepMetaOpt {
+                                            Some((_, "protocolInit", det, _)) -> (
+                                                "protocol_init_safety",
+                                                "protocol_init_error",
+                                                "`protocolInit` failed safety check (" + det + ")",
+                                                None,
+                                                None
+                                            ),
+                                            Some((_, "protocolInvariant", det, _)) -> (
+                                                "protocol_invariant_safety",
+                                                "protocol_invariant_error",
+                                                "`protocolInvariant` failed safety check at step " + intToStr(stateEndStep) + " (" + det + ")",
+                                                None,
+                                                if (@decodeComplete) Some(trace) else None
+                                            ),
+                                            Some((true, actNm, det, actIdx)) -> {
+                                                let argsOpt = decodeArgsForAction(stateEndStep, actIdx);
+                                                let repro = match (@decodeComplete, argsOpt) {
+                                                    (true, Some((_, argVals))) -> Some(buildReproSnippet(shortFnName(initSpec.fsName), shortFnName(invSpec.fsName), trace, stateEndStep, Some((true, actNm, argVals)))),
+                                                    _ -> None,
+                                                };
+                                                let traceWithOp = match (@decodeComplete, argsOpt) {
+                                                    (true, Some((_, argVals))) -> Some(listAppend(trace, [ProtocolTraceStep {
+                                                        ptsStep: stateEndStep + 1, ptsOp: actNm, ptsArgs: argVals,
+                                                        ptsState: VStr("<guard_error>"), ptsStateExpr: "<guard_error>",
+                                                    }])),
+                                                    _ -> if (@decodeComplete) Some(trace) else None,
+                                                };
+                                                (
+                                                    "protocol_guard_safety",
+                                                    "protocol_guard_error",
+                                                    "guard of `protocolStep_" + actNm + "` failed safety check at step " + intToStr(stateEndStep) + " (" + det + ")",
+                                                    repro,
+                                                    traceWithOp
+                                                )
+                                            },
+                                            Some((false, actNm, det, actIdx)) -> {
+                                                let argsOpt = decodeArgsForAction(stateEndStep, actIdx);
+                                                let repro = match (@decodeComplete, argsOpt) {
+                                                    (true, Some((_, argVals))) -> Some(buildReproSnippet(shortFnName(initSpec.fsName), shortFnName(invSpec.fsName), trace, stateEndStep, Some((false, actNm, argVals)))),
+                                                    _ -> None,
+                                                };
+                                                let traceWithOp = match (@decodeComplete, argsOpt) {
+                                                    (true, Some((_, argVals))) -> Some(listAppend(trace, [ProtocolTraceStep {
+                                                        ptsStep: stateEndStep + 1, ptsOp: actNm, ptsArgs: argVals,
+                                                        ptsState: VStr("<step_error>"), ptsStateExpr: "<step_error>",
+                                                    }])),
+                                                    _ -> if (@decodeComplete) Some(trace) else None,
+                                                };
+                                                (
+                                                    "protocol_step_safety",
+                                                    "protocol_step_error",
+                                                    "body of `protocolStep_" + actNm + "` failed safety check at step " + intToStr(stateEndStep) + " (" + det + ")",
+                                                    repro,
+                                                    traceWithOp
+                                                )
+                                            },
+                                            None -> {
+                                                let repro = if (@decodeComplete) {
+                                                    Some(buildReproSnippet(shortFnName(initSpec.fsName), shortFnName(invSpec.fsName), trace, k, None))
+                                                } else None;
+                                                (
+                                                    "protocol_invariant",
+                                                    "protocol_invariant_violated",
+                                                    "protocol invariant `" + invSpec.fsName + "` violated at step " + intToStr(k),
+                                                    repro,
+                                                    if (@decodeComplete) Some(trace) else None
+                                                )
+                                            },
+                                        };
+                                        let minSuffix =
+                                            if (@isMinimal) " (proven shortest)"
+                                            else " (minimization incomplete; shorter trace may exist)";
+                                        let hintMsg = match (traceOutOpt, reproOpt) {
+                                            (Some(_), Some(_)) -> "inspect `protocol_counterexample` and run `repro_snippet` to reproduce" + minSuffix,
+                                            (Some(_), None) ->
+                                                if (!@decodeComplete) "could not decode complete counterexample witness; omitting repro_snippet"
+                                                else "inspect `protocol_counterexample` to review the failing step" + minSuffix,
+                                            (None, Some(_)) -> "run `repro_snippet` to reproduce" + minSuffix,
+                                            (None, None) ->
+                                                if (!@decodeComplete) "could not decode complete counterexample witness"
+                                                else "review the reported error above" + minSuffix,
+                                        };
+                                        emitProtocolResult(
+                                            ObFailed, obKind, obReason, obMsg,
+                                            Some(hintMsg), Some(logic), traceOutOpt, reproOpt, Some(@isMinimal)
+                                        )
+                                    },
+                                }
+                            },
+                        }
+                    },
+                }
+            },
+        }
+    }
+}

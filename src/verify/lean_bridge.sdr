@@ -1,0 +1,1781 @@
+// Core IR -> Lean 4 Proof Bridge (`verify.lean_bridge`)
+//
+// Emits self-contained Lean 4 files targeting the zero-`sorry` `formal/CoreSidra/`
+// semantics for obligations where SMT returns `unknown`, with:
+//   - Single transitive closure over reachable functions AND nested/recursive ADTs
+//     shared by `computeFnIrHash` and Lean emission (P1-7);
+//   - Clean contract-stripped `FunDef` bodies and faithful Lean `Prop` statements
+//     encoding the actual `requires`/`ensures` obligation via helper `FunDef`s
+//     (fail-closed on `TmJoin`/`TmJump`/guarded `TmMatch`, P1-5);
+//   - Unique per-obligation `obligation_id` bound 1-to-1 in `sidra.proof.lock`,
+//     plus `--check-lean-lock` type-checking the proved theorem directly against
+//     the regenerated expected `Prop`, toolchain version, and `#print axioms` (P1-6 + P2).
+
+use std.control.{forEach, any, all}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev, listLen, listMap, listAppend}
+use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesPushByte, bytesToString}
+use std.str.{intToStr, strStartsWith, strContains, strTrim, strSplitChar, strJoin}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys}
+use std.path.{pathJoin, pathDirname, isAbsPath}
+use std.sha256.sha256Hex
+use std.codec.{Value, VBool, VInt, VStr, VArr, VObj}
+use json.{parse as jsonParse, stringify as jsonStringify}
+use sys.fs.{fileExists, isDir, mkdirAll, readFile, writeFile, removeFile}
+use sys.proc.{command, cmdCwd, runTimeout, Exited}
+use sys.env.getEnv
+use sys.time.monotonicNanos
+use host_path.sidraHomeDir
+use host_ffi.{hostGetPid, hostRealpath}
+use builtins.{
+    lookupBuiltinId, BiCellNew, BiCellGet, BiCellSet
+}
+use ast.{
+    Span,
+    Type, TyVoid, TyCon, TyArr, TyTuple, TyComp, TyVar, TyFresh,
+    schemeBody,
+    Lit, LitInt, LitInt32, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
+    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
+    OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
+    OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
+    UnOp, UnNot, UnNeg, UnBitNot,
+    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
+    VarDecl, sortUniqueStrings
+}
+use infer.{VariantInfo}
+use core.{
+    TaggedTerm, CoreArm,
+    TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock,
+    TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmUn,
+    TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch, TmMakeData, TmGetTag,
+    FunDef, CoreProgram, adtHeadAndArgs
+}
+use core.walk.{CoreEnsClause, extractFnContractSpec}
+use diag.{hexDigitUpperByte}
+use verify.solver.{ObResult, ObProved, ObUnknown, encodeLosslessSmtIdent}
+
+// ============================================================================
+// Data Structures
+// ============================================================================
+
+pub data LeanProofLockEntry {
+    lpeFn: String,
+    lpeKind: String,
+    lpeObligationId: String,
+    lpeIrHash: String,
+    lpeLeanFile: String,
+    lpeTheorem: String,
+    lpeToolchain: String,
+    lpeVerifiedSha256: String,
+}
+
+pub data LeanEmitEntry {
+    leeFn: String,
+    leeKind: String,
+    leeObligationId: String,
+    leeIrHash: String,
+    leeLeanFile: String,
+    leeTheorem: String,
+    leeSkippedExisting: Bool,
+}
+
+data ResolvedObligationSpec {
+    rosFn: String,
+    rosKind: String,
+    rosObId: String,
+    rosIrHash: String,
+    rosMsg: String,
+    rosEnsClause: Option (Int, CoreEnsClause),
+    rosReqs: List (Span, TaggedTerm),
+    rosCleanBody: TaggedTerm,
+}
+
+// ============================================================================
+// Safe Identifiers, Escaping & Bit Formatting
+// ============================================================================
+
+def leanSafeIdent(raw: String): String = {
+    let enc = encodeLosslessSmtIdent(raw);
+    if (strLen(enc) == 0) "fn_anon"
+    else {
+        let ch0 = strByteAt(enc, 0);
+        if (ch0 >= 48 && ch0 <= 57) "f_" + enc else enc
+    }
+}
+
+def leanEscapeStr(s: String): String = {
+    let b = bytesNew();
+    bytesPushByte(b, 34);
+    let n = strLen(s);
+    let i = cell 0;
+    while (@i < n) {
+        let ch = strByteAt(s, @i);
+        if (ch == 34) bytesPushStr(b, "\\\"")
+        else if (ch == 92) bytesPushStr(b, "\\\\")
+        else if (ch == 10) bytesPushStr(b, "\\n")
+        else if (ch == 13) bytesPushStr(b, "\\r")
+        else if (ch == 9) bytesPushStr(b, "\\t")
+        else if (ch < 32 || ch > 126) {
+            bytesPushStr(b, "\\x");
+            bytesPushByte(b, hexDigitUpperByte((ch / 16) % 16));
+            bytesPushByte(b, hexDigitUpperByte(ch % 16))
+        } else bytesPushByte(b, ch);
+        i <- @i + 1
+    };
+    bytesPushByte(b, 34);
+    bytesToString(b)
+}
+
+def int64ToHexU64(v: Int64): String = {
+    let b = bytesNew();
+    bytesPushStr(b, "0x");
+    let shift = cell 60;
+    while (@shift >= 0) {
+        let nib = (v >>> @shift) & 15;
+        bytesPushByte(b, hexDigitUpperByte(nib));
+        shift <- @shift - 4
+    };
+    bytesToString(b)
+}
+
+def int64ToHexU32(v: Int64): String = {
+    let b = bytesNew();
+    bytesPushStr(b, "0x");
+    let shift = cell 28;
+    while (@shift >= 0) {
+        let nib = (v >>> @shift) & 15;
+        bytesPushByte(b, hexDigitUpperByte(nib));
+        shift <- @shift - 4
+    };
+    bytesToString(b)
+}
+
+def formatLeanInt64Lit(v: Int64): String =
+    if (v < 0) "(" + intToStr(v) + ")" else intToStr(v)
+
+def isSafeRelativeProofPath(rel: String): Bool =
+    if (strLen(rel) == 0 || isAbsPath(rel) || strStartsWith(rel, "/") || strStartsWith(rel, "\\")) false
+    else if (strContains(rel, "\\")) false
+    else {
+        let segs = strSplitChar(rel, '/');
+        all(segs, seg -> seg != "" && seg != "." && seg != "..")
+    }
+
+def isPathWithinDir(rootDir: String, targetPath: String): Bool =
+    match (hostRealpath(rootDir), hostRealpath(targetPath)) {
+        (Some(r), Some(t)) -> {
+            let prefix = if (strLen(r) > 0 && strByteAt(r, strLen(r) - 1) == 47) r else r + "/";
+            strStartsWith(t, prefix)
+        },
+        _ -> false,
+    }
+
+// ============================================================================
+// Single Transitive Closure Over Functions AND Nested/Recursive ADTs (P1-7)
+// ============================================================================
+
+def enqueueAdt(anm: String, adtRefs: Map String Bool, adtWork: Cell (List String)): Void = {
+    if (!mapContains(adtRefs, anm)) {
+        mapInsert(adtRefs, anm, true);
+        adtWork <- Cons(anm, @adtWork)
+    }
+}
+
+def collectAdtsInType(ty: Type, adtRefs: Map String Bool, adtWork: Cell (List String)): Void = match ty {
+    TyVoid -> (),
+    TyVar(_) -> (),
+    TyFresh(_) -> (),
+    TyCon(n) -> enqueueAdt(n, adtRefs, adtWork),
+    TyTuple(ts) -> forEach(ts, t -> collectAdtsInType(t, adtRefs, adtWork)),
+    TyComp(f, a) -> {
+        collectAdtsInType(f, adtRefs, adtWork);
+        collectAdtsInType(a, adtRefs, adtWork)
+    },
+    TyArr(_, _, ps, r) -> {
+        forEach(ps, p -> collectAdtsInType(p, adtRefs, adtWork));
+        collectAdtsInType(r, adtRefs, adtWork)
+    },
+}
+
+def collectRefsInPat(
+    p: Pattern,
+    adtRefs: Map String Bool,
+    adtWork: Cell (List String),
+    ctorAdt: Map String String
+): Void = match p {
+    PatCtor(cname, ps) -> {
+        match mapGet(ctorAdt, cname) {
+            Some(anm) -> enqueueAdt(anm, adtRefs, adtWork),
+            None -> (),
+        };
+        forEach(ps, sp -> collectRefsInPat(sp, adtRefs, adtWork, ctorAdt))
+    },
+    PatStruct(cname, named) -> {
+        match mapGet(ctorAdt, cname) {
+            Some(anm) -> enqueueAdt(anm, adtRefs, adtWork),
+            None -> (),
+        };
+        forEach(named, ((_, sp, _, _)) -> collectRefsInPat(sp, adtRefs, adtWork, ctorAdt))
+    },
+    PatTuple(ps) -> forEach(ps, sp -> collectRefsInPat(sp, adtRefs, adtWork, ctorAdt)),
+    _ -> (),
+}
+
+def collectRefsInTerm(
+    tm: TaggedTerm,
+    fnRefs: Map String Bool,
+    adtRefs: Map String Bool,
+    adtWork: Cell (List String),
+    ctorAdt: Map String String
+): Void = {
+    collectAdtsInType(schemeBody(tm.tscm), adtRefs, adtWork);
+    match tm.tnode {
+        TmLit(_) -> (),
+        TmVar(_) -> (),
+        TmGlobalVar(nm) -> mapInsert(fnRefs, nm, true),
+        TmTuple(es) -> forEach(es, e -> collectRefsInTerm(e, fnRefs, adtRefs, adtWork, ctorAdt)),
+        TmBlock(es) -> forEach(es, e -> collectRefsInTerm(e, fnRefs, adtRefs, adtWork, ctorAdt)),
+        TmMakeCls(_, _, b) -> collectRefsInTerm(b, fnRefs, adtRefs, adtWork, ctorAdt),
+        TmApplyCls(f, args) -> {
+            collectRefsInTerm(f, fnRefs, adtRefs, adtWork, ctorAdt);
+            forEach(args, a -> collectRefsInTerm(a, fnRefs, adtRefs, adtWork, ctorAdt))
+        },
+        TmApplyDir(vd, args) -> {
+            mapInsert(fnRefs, vd.vname, true);
+            forEach(args, a -> collectRefsInTerm(a, fnRefs, adtRefs, adtWork, ctorAdt))
+        },
+        TmBin(_, l, r) -> {
+            collectRefsInTerm(l, fnRefs, adtRefs, adtWork, ctorAdt);
+            collectRefsInTerm(r, fnRefs, adtRefs, adtWork, ctorAdt)
+        },
+        TmUn(_, e) -> collectRefsInTerm(e, fnRefs, adtRefs, adtWork, ctorAdt),
+        TmLet(vd, v, b) -> {
+            collectAdtsInType(schemeBody(vd.vscm), adtRefs, adtWork);
+            collectRefsInTerm(v, fnRefs, adtRefs, adtWork, ctorAdt);
+            collectRefsInTerm(b, fnRefs, adtRefs, adtWork, ctorAdt)
+        },
+        TmIf(c, t, e) -> {
+            collectRefsInTerm(c, fnRefs, adtRefs, adtWork, ctorAdt);
+            collectRefsInTerm(t, fnRefs, adtRefs, adtWork, ctorAdt);
+            collectRefsInTerm(e, fnRefs, adtRefs, adtWork, ctorAdt)
+        },
+        TmWhile(c, b) -> {
+            collectRefsInTerm(c, fnRefs, adtRefs, adtWork, ctorAdt);
+            collectRefsInTerm(b, fnRefs, adtRefs, adtWork, ctorAdt)
+        },
+        TmJoin(js, body) -> {
+            forEach(js.jsParams, (p: VarDecl) -> collectAdtsInType(schemeBody(p.vscm), adtRefs, adtWork));
+            collectRefsInTerm(js.jsBody, fnRefs, adtRefs, adtWork, ctorAdt);
+            collectRefsInTerm(body, fnRefs, adtRefs, adtWork, ctorAdt)
+        },
+        TmJump(_, args) -> forEach(args, a -> collectRefsInTerm(a, fnRefs, adtRefs, adtWork, ctorAdt)),
+        TmMatch(s, arms) -> {
+            collectRefsInTerm(s, fnRefs, adtRefs, adtWork, ctorAdt);
+            forEach(arms, (a: CoreArm) -> {
+                collectRefsInPat(a.caPat, adtRefs, adtWork, ctorAdt);
+                forEach(a.caGuard, g -> collectRefsInTerm(g, fnRefs, adtRefs, adtWork, ctorAdt));
+                collectRefsInTerm(a.caBody, fnRefs, adtRefs, adtWork, ctorAdt)
+            })
+        },
+        TmMakeData(cname, _, args, ftys, targs) -> {
+            match mapGet(ctorAdt, cname) {
+                Some(anm) -> enqueueAdt(anm, adtRefs, adtWork),
+                None -> enqueueAdt(cname, adtRefs, adtWork),
+            };
+            forEach(ftys, ft -> collectAdtsInType(ft, adtRefs, adtWork));
+            forEach(targs, ta -> collectAdtsInType(ta, adtRefs, adtWork));
+            forEach(args, a -> collectRefsInTerm(a, fnRefs, adtRefs, adtWork, ctorAdt))
+        },
+        TmGetTag(e) -> collectRefsInTerm(e, fnRefs, adtRefs, adtWork, ctorAdt),
+    }
+}
+
+def buildCtorAdtMap(prog: CoreProgram): (Map String String, Map String Int) = {
+    let ctorAdt: Map String String = mapNew();
+    let ctorTag: Map String Int = mapNew();
+    forEach(prog.coreAdtNames, anm -> match mapGet(prog.coreAdtReg, anm) {
+        Some(info) -> forEach(info.variants, (vi: VariantInfo) -> {
+            mapInsert(ctorAdt, vi.vname, anm);
+            mapInsert(ctorTag, vi.vname, vi.tag)
+        }),
+        None -> (),
+    });
+    (ctorAdt, ctorTag)
+}
+
+// Shared transitive closure used by BOTH `computeFnIrHash` AND Lean emission.
+def collectReachableClosure(prog: CoreProgram, rootFn: String, ctorAdt: Map String String): (List String, List String) = {
+    let visitedFns: Map String Bool = mapNew();
+    let adtRefs: Map String Bool = mapNew();
+    let visitedAdts: Map String Bool = mapNew();
+    let fnWork: Cell (List String) = cell [rootFn];
+    let adtWork: Cell (List String) = cell Nil;
+    while (match @fnWork { Cons(_, _) -> true, Nil -> false }) {
+        match @fnWork {
+            Nil -> (),
+            Cons(fnm, rest) -> {
+                fnWork <- rest;
+                if (!mapContains(visitedFns, fnm)) {
+                    match mapGet(prog.coreFns, fnm) {
+                        Some(fd) -> {
+                            mapInsert(visitedFns, fnm, true);
+                            forEach(fd.fnParams, (p: VarDecl) -> collectAdtsInType(schemeBody(p.vscm), adtRefs, adtWork));
+                            collectAdtsInType(schemeBody(fd.fnScm), adtRefs, adtWork);
+                            let callees: Map String Bool = mapNew();
+                            collectRefsInTerm(fd.fnBody, callees, adtRefs, adtWork, ctorAdt);
+                            forEach(mapKeys(callees), cnm -> {
+                                if (!mapContains(visitedFns, cnm) && mapContains(prog.coreFns, cnm)) {
+                                    fnWork <- Cons(cnm, @fnWork)
+                                }
+                            })
+                        },
+                        None -> (),
+                    }
+                }
+            },
+        }
+    };
+    // BFS transitively through ADT variant field types (cycle-safe for recursive ADTs!)
+    while (match @adtWork { Cons(_, _) -> true, Nil -> false }) {
+        match @adtWork {
+            Nil -> (),
+            Cons(anm, rest) -> {
+                adtWork <- rest;
+                if (!mapContains(visitedAdts, anm)) {
+                    mapInsert(visitedAdts, anm, true);
+                    match mapGet(prog.coreAdtReg, anm) {
+                        Some(info) -> forEach(info.variants, (vi: VariantInfo) ->
+                            forEach(vi.fieldTypes, ft -> collectAdtsInType(ft, adtRefs, adtWork))
+                        ),
+                        None -> (),
+                    }
+                }
+            },
+        }
+    };
+    let fnListRev: Cell (List String) = cell Nil;
+    forEach(mapKeys(visitedFns), fnm -> fnListRev <- Cons(fnm, @fnListRev));
+    let adtListRev: Cell (List String) = cell Nil;
+    forEach(mapKeys(visitedAdts), anm -> {
+        if (mapContains(prog.coreAdtReg, anm)) adtListRev <- Cons(anm, @adtListRev)
+    });
+    (sortUniqueStrings(@fnListRev), sortUniqueStrings(@adtListRev))
+}
+
+// ============================================================================
+// Canonical Span-Independent Core IR Serialization & Hashing
+// ============================================================================
+
+def canonBinOp(op: BinOp): String = match op {
+    OpAdd -> "+", OpSub -> "-", OpMul -> "*", OpDiv -> "/", OpRem -> "%",
+    OpAnd -> "&&", OpOr -> "||",
+    OpBitAnd -> "&", OpBitOr -> "|", OpBitXor -> "^",
+    OpShl -> "<<", OpShr -> ">>", OpUshr -> ">>>",
+    OpEq -> "==", OpNe -> "!=", OpLt -> "<", OpLe -> "<=", OpGt -> ">", OpGe -> ">=",
+}
+
+def canonUnOp(op: UnOp): String = match op {
+    UnNot -> "!", UnNeg -> "-", UnBitNot -> "~",
+}
+
+def canonType(b: Bytes, ty: Type): Void = match ty {
+    TyVoid -> bytesPushStr(b, "Void"),
+    TyVar(n) -> { bytesPushStr(b, "var:"); bytesPushStr(b, n) },
+    TyFresh(id) -> { bytesPushStr(b, "fresh:"); bytesPushStr(b, intToStr(id)) },
+    TyCon(n) -> { bytesPushStr(b, "con:"); bytesPushStr(b, n) },
+    TyTuple(ts) -> {
+        bytesPushStr(b, "tup(");
+        let first = cell true;
+        forEach(ts, t -> {
+            if (!@first) bytesPushStr(b, ",");
+            first <- false;
+            canonType(b, t)
+        });
+        bytesPushStr(b, ")")
+    },
+    TyComp(f, a) -> {
+        bytesPushStr(b, "app(");
+        canonType(b, f);
+        bytesPushStr(b, ",");
+        canonType(b, a);
+        bytesPushStr(b, ")")
+    },
+    TyArr(mode, _, ps, r) -> {
+        bytesPushStr(b, "fn(");
+        canonType(b, mode);
+        bytesPushStr(b, "|");
+        let first = cell true;
+        forEach(ps, p -> {
+            if (!@first) bytesPushStr(b, ",");
+            first <- false;
+            canonType(b, p)
+        });
+        bytesPushStr(b, "->");
+        canonType(b, r);
+        bytesPushStr(b, ")")
+    },
+}
+
+def canonLit(b: Bytes, l: Lit): Void = match l {
+    LitInt(n) -> { bytesPushStr(b, "i64:"); bytesPushStr(b, intToStr(n)) },
+    LitInt32(n) -> { bytesPushStr(b, "i32:"); bytesPushStr(b, intToStr(n)) },
+    LitPendingInt(raw, _, _) -> { bytesPushStr(b, "ip:"); bytesPushStr(b, raw) },
+    LitFloat(f) -> { bytesPushStr(b, "f64:"); bytesPushStr(b, int64ToHexU64(floatToBits64(f))) },
+    LitFloat32(f) -> { bytesPushStr(b, "f32:"); bytesPushStr(b, int64ToHexU32(f32ToBits32(f))) },
+    LitChar(c) -> { bytesPushStr(b, "ch:"); bytesPushStr(b, intToStr(c)) },
+    LitStr(s) -> { bytesPushStr(b, "s:"); bytesPushStr(b, intToStr(strLen(s))); bytesPushStr(b, ":"); bytesPushStr(b, s) },
+    LitBool(v) -> bytesPushStr(b, if (v) "b:1" else "b:0"),
+    LitUnit -> bytesPushStr(b, "unit"),
+}
+
+def canonPat(b: Bytes, p: Pattern): Void = match p {
+    PatWild -> bytesPushStr(b, "_"),
+    PatVar(n, _) -> { bytesPushStr(b, "v:"); bytesPushStr(b, n) },
+    PatLit(l) -> { bytesPushStr(b, "l("); canonLit(b, l); bytesPushStr(b, ")") },
+    PatTuple(ps) -> {
+        bytesPushStr(b, "pt(");
+        forEach(ps, sp -> { canonPat(b, sp); bytesPushStr(b, ",") });
+        bytesPushStr(b, ")")
+    },
+    PatCtor(cn, ps) -> {
+        bytesPushStr(b, "pc(");
+        bytesPushStr(b, cn);
+        bytesPushStr(b, ":");
+        forEach(ps, sp -> { canonPat(b, sp); bytesPushStr(b, ",") });
+        bytesPushStr(b, ")")
+    },
+    PatStruct(cn, named) -> {
+        bytesPushStr(b, "ps(");
+        bytesPushStr(b, cn);
+        bytesPushStr(b, ":");
+        forEach(named, ((fnm, sp, _, _)) -> {
+            bytesPushStr(b, fnm);
+            bytesPushStr(b, "=");
+            canonPat(b, sp);
+            bytesPushStr(b, ",")
+        });
+        bytesPushStr(b, ")")
+    },
+}
+
+def canonTerm(b: Bytes, tm: TaggedTerm): Void = {
+    bytesPushStr(b, "[");
+    canonType(b, schemeBody(tm.tscm));
+    bytesPushStr(b, "|");
+    match tm.tnode {
+        TmLit(l) -> { bytesPushStr(b, "lit "); canonLit(b, l) },
+        TmVar(n) -> { bytesPushStr(b, "var "); bytesPushStr(b, n) },
+        TmGlobalVar(n) -> { bytesPushStr(b, "gvar "); bytesPushStr(b, n) },
+        TmTuple(es) -> {
+            bytesPushStr(b, "tup ");
+            forEach(es, e -> { canonTerm(b, e); bytesPushStr(b, ";") })
+        },
+        TmBlock(es) -> {
+            bytesPushStr(b, "blk ");
+            forEach(es, e -> { canonTerm(b, e); bytesPushStr(b, ";") })
+        },
+        TmMakeCls(vd, cs, body) -> {
+            bytesPushStr(b, "cls ");
+            bytesPushStr(b, vd.vname);
+            bytesPushStr(b, ":");
+            bytesPushStr(b, cs.clsEntry);
+            bytesPushStr(b, "(");
+            forEach(cs.clsFvs, fv -> { bytesPushStr(b, fv); bytesPushStr(b, ",") });
+            bytesPushStr(b, ") ");
+            canonTerm(b, body)
+        },
+        TmApplyCls(f, args) -> {
+            bytesPushStr(b, "app ");
+            canonTerm(b, f);
+            bytesPushStr(b, "(");
+            forEach(args, a -> { canonTerm(b, a); bytesPushStr(b, ",") });
+            bytesPushStr(b, ")")
+        },
+        TmApplyDir(vd, args) -> {
+            bytesPushStr(b, "call ");
+            bytesPushStr(b, vd.vname);
+            bytesPushStr(b, "(");
+            forEach(args, a -> { canonTerm(b, a); bytesPushStr(b, ",") });
+            bytesPushStr(b, ")")
+        },
+        TmBin(op, l, r) -> {
+            bytesPushStr(b, "bin ");
+            bytesPushStr(b, canonBinOp(op));
+            bytesPushStr(b, " ");
+            canonTerm(b, l);
+            bytesPushStr(b, " ");
+            canonTerm(b, r)
+        },
+        TmUn(op, e) -> {
+            bytesPushStr(b, "un ");
+            bytesPushStr(b, canonUnOp(op));
+            bytesPushStr(b, " ");
+            canonTerm(b, e)
+        },
+        TmLet(vd, v, body) -> {
+            bytesPushStr(b, "let ");
+            bytesPushStr(b, vd.vname);
+            bytesPushStr(b, ":");
+            canonType(b, schemeBody(vd.vscm));
+            bytesPushStr(b, "=");
+            canonTerm(b, v);
+            bytesPushStr(b, " in ");
+            canonTerm(b, body)
+        },
+        TmIf(c, t, e) -> {
+            bytesPushStr(b, "if ");
+            canonTerm(b, c);
+            bytesPushStr(b, " then ");
+            canonTerm(b, t);
+            bytesPushStr(b, " else ");
+            canonTerm(b, e)
+        },
+        TmWhile(c, body) -> {
+            bytesPushStr(b, "while ");
+            canonTerm(b, c);
+            bytesPushStr(b, " do ");
+            canonTerm(b, body)
+        },
+        TmJoin(js, body) -> {
+            bytesPushStr(b, "join ");
+            bytesPushStr(b, js.jsName);
+            bytesPushStr(b, if (js.jsIsRec) ":rec(" else ":(");
+            forEach(js.jsParams, (p: VarDecl) -> {
+                bytesPushStr(b, p.vname);
+                bytesPushStr(b, ":");
+                canonType(b, schemeBody(p.vscm));
+                bytesPushStr(b, ",")
+            });
+            bytesPushStr(b, ")=");
+            canonTerm(b, js.jsBody);
+            bytesPushStr(b, " in ");
+            canonTerm(b, body)
+        },
+        TmJump(nm, args) -> {
+            bytesPushStr(b, "jump ");
+            bytesPushStr(b, nm);
+            bytesPushStr(b, "(");
+            forEach(args, a -> { canonTerm(b, a); bytesPushStr(b, ",") });
+            bytesPushStr(b, ")")
+        },
+        TmMatch(s, arms) -> {
+            bytesPushStr(b, "match ");
+            canonTerm(b, s);
+            bytesPushStr(b, "{");
+            forEach(arms, (a: CoreArm) -> {
+                canonPat(b, a.caPat);
+                match a.caGuard {
+                    Some(g) -> { bytesPushStr(b, " if "); canonTerm(b, g) },
+                    None -> (),
+                };
+                bytesPushStr(b, "->");
+                canonTerm(b, a.caBody);
+                bytesPushStr(b, ";")
+            });
+            bytesPushStr(b, "}")
+        },
+        TmMakeData(cn, tag, args, ftys, _) -> {
+            bytesPushStr(b, "mk ");
+            bytesPushStr(b, cn);
+            bytesPushStr(b, "#");
+            bytesPushStr(b, intToStr(tag));
+            bytesPushStr(b, "[");
+            forEach(ftys, ft -> { canonType(b, ft); bytesPushStr(b, ",") });
+            bytesPushStr(b, "](");
+            forEach(args, a -> { canonTerm(b, a); bytesPushStr(b, ",") });
+            bytesPushStr(b, ")")
+        },
+        TmGetTag(e) -> {
+            bytesPushStr(b, "tag ");
+            canonTerm(b, e)
+        },
+    };
+    bytesPushStr(b, "]")
+}
+
+/// Compute the deterministic span-independent SHA-256 hash of a monomorphized
+/// Core IR function together with its transitive callee and nested/recursive ADT closure.
+pub def computeFnIrHash(prog: CoreProgram, fnName: String): Option String =
+    if (!mapContains(prog.coreFns, fnName)) None
+    else {
+        let (ctorAdt, _) = buildCtorAdtMap(prog);
+        let (reachFns, reachAdts) = collectReachableClosure(prog, fnName, ctorAdt);
+        let b = bytesNew();
+        bytesPushStr(b, "sidra-core-ir-v2\nroot:");
+        bytesPushStr(b, fnName);
+        bytesPushStr(b, "\n");
+        forEach(reachAdts, anm -> match mapGet(prog.coreAdtReg, anm) {
+            Some(info) -> {
+                bytesPushStr(b, "adt:");
+                bytesPushStr(b, anm);
+                bytesPushStr(b, "\n");
+                forEach(info.variants, (vi: VariantInfo) -> {
+                    bytesPushStr(b, "  var:");
+                    bytesPushStr(b, intToStr(vi.tag));
+                    bytesPushStr(b, ":");
+                    bytesPushStr(b, vi.vname);
+                    bytesPushStr(b, "(");
+                    forEach(vi.fieldTypes, ft -> { canonType(b, ft); bytesPushStr(b, ",") });
+                    bytesPushStr(b, ")\n")
+                })
+            },
+            None -> (),
+        });
+        forEach(reachFns, fnm -> match mapGet(prog.coreFns, fnm) {
+            Some(fd) -> {
+                bytesPushStr(b, "fn:");
+                bytesPushStr(b, fnm);
+                bytesPushStr(b, ":");
+                canonType(b, schemeBody(fd.fnScm));
+                bytesPushStr(b, "\n  params:");
+                forEach(fd.fnParams, (p: VarDecl) -> {
+                    bytesPushStr(b, p.vname);
+                    bytesPushStr(b, ":");
+                    canonType(b, schemeBody(p.vscm));
+                    bytesPushStr(b, ",")
+                });
+                bytesPushStr(b, "\n  body:");
+                canonTerm(b, fd.fnBody);
+                bytesPushStr(b, "\n")
+            },
+            None -> (),
+        });
+        Some(sha256Hex(bytesToString(b)))
+    }
+
+// ============================================================================
+// Per-Obligation Identity (`obligation_id`) — Exact 1-to-1 Lock Binding (P1-6)
+// ============================================================================
+
+def spansEqual(a: Span, b: Span): Bool =
+    a.fileId == b.fileId && a.start == b.start && a.end == b.end
+
+def computeEnsClauseObId(fnNm: String, clauseIdx: Int, cl: CoreEnsClause): String = {
+    let b = bytesNew();
+    bytesPushStr(b, "sidra-ob-v2\n");
+    bytesPushStr(b, fnNm);
+    bytesPushStr(b, "\nensures\n");
+    bytesPushStr(b, intToStr(clauseIdx));
+    bytesPushStr(b, "\n");
+    match cl.cecBind {
+        Some(bvd) -> bytesPushStr(b, bvd.vname),
+        None -> bytesPushStr(b, "_"),
+    };
+    bytesPushStr(b, "\n");
+    canonTerm(b, cl.cecExpr);
+    sha256Hex(bytesToString(b))
+}
+
+def computeGenericObId(fnNm: String, kind: String, ord: Int, msg: String): String =
+    sha256Hex("sidra-ob-v2\n" + fnNm + "\n" + kind + "\n" + intToStr(ord) + "\n" + msg)
+
+def computeCleanBody(fd: FunDef): (List (Span, TaggedTerm), List CoreEnsClause, TaggedTerm) = {
+    let sp = extractFnContractSpec(fd.fnBody);
+    match (sp.fcsHadBlock, sp.fcsEnsAfter, sp.fcsEnsClauses) {
+        (true, Some((_, afterT)), Cons(_, _)) -> match afterT.tnode {
+            TmBlock(_) -> (sp.fcsReqs, sp.fcsEnsClauses, sp.fcsValBody),
+            _ -> (sp.fcsReqs, Nil, sp.fcsCand),
+        },
+        _ -> (sp.fcsReqs, Nil, sp.fcsCand),
+    }
+}
+
+def resolveObligationForOb(
+    prog: CoreProgram,
+    ob: ObResult,
+    ordCounters: Map String Int
+): Result ResolvedObligationSpec String =
+    match (mapGet(prog.coreFns, ob.obFn), computeFnIrHash(prog, ob.obFn)) {
+        (Some(fd), Some(irHash)) -> {
+            let (reqs, ensClauses, cleanBody) = computeCleanBody(fd);
+            if (ob.obKind == "ensures") {
+                let idx = cell 0;
+                let matched = cell None;
+                forEach(ensClauses, (cl: CoreEnsClause) -> {
+                    if (match @matched { None -> true, Some(_) -> false } && spansEqual(cl.cecSpan, ob.obSpan)) {
+                        matched <- Some((@idx, cl))
+                    };
+                    idx <- @idx + 1
+                });
+                match @matched {
+                    Some((ci, cl)) -> Ok(ResolvedObligationSpec {
+                        rosFn: ob.obFn,
+                        rosKind: ob.obKind,
+                        rosObId: computeEnsClauseObId(ob.obFn, ci, cl),
+                        rosIrHash: irHash,
+                        rosMsg: ob.obMsg,
+                        rosEnsClause: Some((ci, cl)),
+                        rosReqs: reqs,
+                        rosCleanBody: cleanBody,
+                    }),
+                    None -> Err("could not match `ensures` obligation span to a clause of `" + ob.obFn + "`"),
+                }
+            } else {
+                let k = ob.obFn + "::" + ob.obKind;
+                let ord = match mapGet(ordCounters, k) { Some(c) -> c, None -> 0 };
+                mapInsert(ordCounters, k, ord + 1);
+                Ok(ResolvedObligationSpec {
+                    rosFn: ob.obFn,
+                    rosKind: ob.obKind,
+                    rosObId: computeGenericObId(ob.obFn, ob.obKind, ord, ob.obMsg),
+                    rosIrHash: irHash,
+                    rosMsg: ob.obMsg,
+                    rosEnsClause: None,
+                    rosReqs: reqs,
+                    rosCleanBody: cleanBody,
+                })
+            }
+        },
+        _ -> Err("function `" + ob.obFn + "` not found in Core IR"),
+    }
+
+// Resolve a lock entry back to the EXACT obligation in the current Core IR (for `--check-lean-lock`).
+def resolveObligationByLockEntry(prog: CoreProgram, e: LeanProofLockEntry): Result ResolvedObligationSpec String =
+    match (mapGet(prog.coreFns, e.lpeFn), computeFnIrHash(prog, e.lpeFn)) {
+        (Some(fd), Some(irHash)) ->
+            if (e.lpeIrHash != irHash) {
+                Err("Core IR hash drifted for `" + e.lpeFn + "` (lock: " + e.lpeIrHash + ", current: " + irHash + ")")
+            } else {
+                let (reqs, ensClauses, cleanBody) = computeCleanBody(fd);
+                if (isSupportedLeanObligationKind(e.lpeKind)) {
+                    let idx = cell 0;
+                    let matched = cell None;
+                    forEach(ensClauses, (cl: CoreEnsClause) -> {
+                        let cid = computeEnsClauseObId(e.lpeFn, @idx, cl);
+                        if (cid == e.lpeObligationId) matched <- Some((@idx, cl));
+                        idx <- @idx + 1
+                    });
+                    match @matched {
+                        Some((ci, cl)) -> Ok(ResolvedObligationSpec {
+                            rosFn: e.lpeFn,
+                            rosKind: e.lpeKind,
+                            rosObId: e.lpeObligationId,
+                            rosIrHash: irHash,
+                            rosMsg: "postcondition #" + intToStr(ci) + " of `" + e.lpeFn + "`",
+                            rosEnsClause: Some((ci, cl)),
+                            rosReqs: reqs,
+                            rosCleanBody: cleanBody,
+                        }),
+                        None -> Err("no `ensures` clause of `" + e.lpeFn + "` matches obligation_id `" + e.lpeObligationId + "`"),
+                    }
+                } else {
+                    Err("only `ensures` obligations currently support faithful Lean 4 theorem-type checking in `--check-lean-lock` (got kind `" + e.lpeKind + "`)")
+                }
+            },
+        _ -> Err("function `" + e.lpeFn + "` not found in current Core IR"),
+    }
+
+// ============================================================================
+// Core IR -> `CoreSidra` Lean 4 Translator (Fail-Closed, Zero Fake `hostTrap`)
+// ============================================================================
+
+def leanTy(ty: Type): String = match ty {
+    TyVoid -> "Ty.void",
+    TyCon("Int") -> "Ty.int",
+    TyCon("Int32") -> "Ty.int",
+    TyCon("Int64") -> "Ty.int64",
+    TyCon("Float") -> "Ty.float",
+    TyCon("Float32") -> "Ty.float32",
+    TyCon("Bool") -> "Ty.bool",
+    TyCon("Char") -> "Ty.char",
+    TyCon("String") -> "Ty.str",
+    TyCon("Ptr") -> "Ty.ptr",
+    TyCon("ScopedPtr") -> "Ty.scopedPtr",
+    TyCon("ForeignPtr") -> "Ty.foreignPtr",
+    TyCon("AtomicInt") -> "Ty.atomicInt",
+    TyCon(name) -> "(Ty.adt " + leanEscapeStr(name) + ")",
+    TyTuple(ts) -> "(Ty.tuple [" + strJoin(listMap(ts, leanTy), ", ") + "])",
+    TyArr(mode, _, ps, r) -> {
+        let mStr = match mode { TyCon("$Shared") -> "Mode.shared", _ -> "Mode.local" };
+        "(Ty.fn " + mStr + " [" + strJoin(listMap(ps, leanTy), ", ") + "] " + leanTy(r) + ")"
+    },
+    TyComp(TyCon("Cell"), t) -> "(Ty.cell " + leanTy(t) + ")",
+    TyComp(TyCon("MutArray"), t) -> "(Ty.mutArray " + leanTy(t) + ")",
+    TyComp(TyCon("ImmArray"), t) -> "(Ty.immArray " + leanTy(t) + ")",
+    TyComp(TyCon("Task"), t) -> "(Ty.task " + leanTy(t) + ")",
+    TyComp(TyCon("MVar"), t) -> "(Ty.mvar " + leanTy(t) + ")",
+    TyComp(TyCon("Chan"), t) -> "(Ty.chan " + leanTy(t) + ")",
+    TyComp(TyCon("Actor"), t) -> "(Ty.actor " + leanTy(t) + ")",
+    _ -> match adtHeadAndArgs(ty) {
+        (Some(anm), _) -> "(Ty.adt " + leanEscapeStr(anm) + ")",
+        _ -> "Ty.void",
+    },
+}
+
+def leanLit(l: Lit): String = match l {
+    LitInt(n) -> "(Lit.int " + formatLeanInt64Lit(n) + ")",
+    LitInt32(n) -> "(Lit.int " + formatLeanInt64Lit(n) + ")",
+    LitPendingInt(_, n, _) -> "(Lit.int " + formatLeanInt64Lit(n) + ")",
+    LitFloat(f) -> "(Lit.floatBits " + int64ToHexU64(floatToBits64(f)) + ")",
+    LitFloat32(f) -> "(Lit.float32Bits " + int64ToHexU32(f32ToBits32(f)) + ")",
+    LitBool(true) -> "(Lit.bool true)",
+    LitBool(false) -> "(Lit.bool false)",
+    LitChar(c) -> "(Lit.char " + intToStr(c) + ")",
+    LitStr(s) -> "(Lit.str " + leanEscapeStr(s) + ")",
+    LitUnit -> "Lit.unit",
+}
+
+def leanBinOp(op: BinOp, opTy: Type): String = {
+    let is64 = match opTy { TyCon("Int64") -> true, _ -> false };
+    let isF64 = match opTy { TyCon("Float") -> true, _ -> false };
+    let isF32 = match opTy { TyCon("Float32") -> true, _ -> false };
+    let isBool = match opTy { TyCon("Bool") -> true, _ -> false };
+    let isChar = match opTy { TyCon("Char") -> true, _ -> false };
+    let isStr = match opTy { TyCon("String") -> true, _ -> false };
+    match op {
+        OpAnd -> "BinOp.and",
+        OpOr -> "BinOp.or",
+        OpAdd -> if (isF64) "BinOp.addFloat" else if (isF32) "BinOp.addF32" else if (is64) "BinOp.add64" else if (isStr) "BinOp.strConcat" else "BinOp.add",
+        OpSub -> if (isF64) "BinOp.subFloat" else if (isF32) "BinOp.subF32" else if (is64) "BinOp.sub64" else "BinOp.sub",
+        OpMul -> if (isF64) "BinOp.mulFloat" else if (isF32) "BinOp.mulF32" else if (is64) "BinOp.mul64" else "BinOp.mul",
+        OpDiv -> if (isF64) "BinOp.divFloat" else if (isF32) "BinOp.divF32" else if (is64) "BinOp.div64" else "BinOp.div",
+        OpRem -> if (is64) "BinOp.rem64" else "BinOp.rem",
+        OpBitAnd -> if (isBool) "BinOp.bitAndBool" else if (is64) "BinOp.bitAnd64" else "BinOp.bitAnd",
+        OpBitOr -> if (isBool) "BinOp.bitOrBool" else if (is64) "BinOp.bitOr64" else "BinOp.bitOr",
+        OpBitXor -> if (isBool) "BinOp.bitXorBool" else if (is64) "BinOp.bitXor64" else "BinOp.bitXor",
+        OpShl -> if (is64) "BinOp.shl64" else "BinOp.shlInt",
+        OpShr -> if (is64) "BinOp.shr64" else "BinOp.shrInt",
+        OpUshr -> if (is64) "BinOp.ushr64" else "BinOp.ushrInt",
+        OpEq -> if (isF64) "BinOp.eqFloat" else if (isF32) "BinOp.eqF32" else if (is64) "BinOp.eq64" else if (isBool) "BinOp.eqBool" else if (isChar) "BinOp.eqChar" else if (isStr) "BinOp.eqStr" else "BinOp.eqInt",
+        OpNe -> if (isF64) "BinOp.neFloat" else if (isF32) "BinOp.neF32" else if (is64) "BinOp.ne64" else if (isBool) "BinOp.neBool" else if (isChar) "BinOp.neChar" else if (isStr) "BinOp.neStr" else "BinOp.neInt",
+        OpLt -> if (isF64) "BinOp.ltFloat" else if (isF32) "BinOp.ltF32" else if (is64) "BinOp.lt64" else if (isChar) "BinOp.ltChar" else if (isStr) "BinOp.ltStr" else "BinOp.ltInt",
+        OpLe -> if (isF64) "BinOp.leFloat" else if (isF32) "BinOp.leF32" else if (is64) "BinOp.le64" else if (isChar) "BinOp.leChar" else if (isStr) "BinOp.leStr" else "BinOp.leInt",
+        OpGt -> if (isF64) "BinOp.gtFloat" else if (isF32) "BinOp.gtF32" else if (is64) "BinOp.gt64" else if (isChar) "BinOp.gtChar" else if (isStr) "BinOp.gtStr" else "BinOp.gtInt",
+        OpGe -> if (isF64) "BinOp.geFloat" else if (isF32) "BinOp.geF32" else if (is64) "BinOp.ge64" else if (isChar) "BinOp.geChar" else if (isStr) "BinOp.geStr" else "BinOp.geInt",
+    }
+}
+
+def leanUnOp(op: UnOp, opTy: Type): String = match op {
+    UnNot -> "UnOp.not",
+    UnNeg -> match opTy {
+        TyCon("Float") -> "UnOp.negFloat",
+        TyCon("Float32") -> "UnOp.negFloat32",
+        TyCon("Int64") -> "UnOp.neg64",
+        _ -> "UnOp.neg",
+    },
+    UnBitNot -> match opTy {
+        TyCon("Int64") -> "UnOp.bitNot64",
+        _ -> "UnOp.bitNot",
+    },
+}
+
+def leanPat(p: Pattern, ctorAdt: Map String String, ctorTag: Map String Int): String = match p {
+    PatWild -> "Pat.wild",
+    PatVar(n, _) -> "(Pat.var " + leanEscapeStr(n) + ")",
+    PatLit(l) -> "(Pat.lit " + leanLit(l) + ")",
+    PatTuple(ps) -> "(Pat.tuple [" + strJoin(listMap(ps, sp -> leanPat(sp, ctorAdt, ctorTag)), ", ") + "])",
+    PatCtor(cname, ps) -> {
+        let adt = match mapGet(ctorAdt, cname) { Some(a) -> a, None -> cname };
+        let tag = match mapGet(ctorTag, cname) { Some(t) -> t, None -> 0 };
+        "(Pat.ctor " + leanEscapeStr(adt) + " " + intToStr(tag) + " [" + strJoin(listMap(ps, sp -> leanPat(sp, ctorAdt, ctorTag)), ", ") + "])"
+    },
+    PatStruct(cname, named) -> {
+        let adt = match mapGet(ctorAdt, cname) { Some(a) -> a, None -> cname };
+        let tag = match mapGet(ctorTag, cname) { Some(t) -> t, None -> 0 };
+        let subPats = listMap(named, ((_, sp, _, _)) -> leanPat(sp, ctorAdt, ctorTag));
+        "(Pat.ctor " + leanEscapeStr(adt) + " " + intToStr(tag) + " [" + strJoin(subPats, ", ") + "])"
+    },
+}
+
+def isSupportedLeanObligationKind(kind: String): Bool =
+    kind == "ensures"
+
+def leanExprList(es: List TaggedTerm, ctorAdt: Map String String, ctorTag: Map String Int, knownFns: Map String Bool): Result (List String) String = {
+    let rev = cell Nil;
+    let err = cell None;
+    forEach(es, e -> match @err {
+        Some(_) -> (),
+        None -> match leanExprRes(e, ctorAdt, ctorTag, knownFns) {
+            Ok(s) -> rev <- Cons(s, @rev),
+            Err(m) -> err <- Some(m),
+        },
+    });
+    match @err { Some(m) -> Err(m), None -> Ok(listRev(@rev)) }
+}
+
+// Fail-closed Core IR -> CoreSidra.Expr translator (P1-5 / P1-3):
+// rejects TmJoin/TmJump/guarded TmMatch/closures AND any unmodeled direct call not in `progFunEnv`.
+def leanExprRes(tm: TaggedTerm, ctorAdt: Map String String, ctorTag: Map String Int, knownFns: Map String Bool): Result String String = match tm.tnode {
+    TmLit(l) -> Ok("(Expr.lit " + leanLit(l) + ")"),
+    TmVar(n) -> Ok("(Expr.var " + leanEscapeStr(n) + ")"),
+    TmGlobalVar(n) -> Ok("(Expr.var " + leanEscapeStr(n) + ")"),
+    TmTuple(es) -> {
+        let xs = leanExprList(es, ctorAdt, ctorTag, knownFns)?;
+        Ok("(Expr.tuple [" + strJoin(xs, ", ") + "])")
+    },
+    TmBlock(es) -> {
+        let xs = leanExprList(es, ctorAdt, ctorTag, knownFns)?;
+        Ok("(Expr.block [" + strJoin(xs, ", ") + "])")
+    },
+    TmMakeCls(_, _, _) -> Err("closures (`TmMakeCls`) are not yet faithfully translated to CoreSidra"),
+    TmApplyCls(fnTm, args) -> {
+        let fs = leanExprRes(fnTm, ctorAdt, ctorTag, knownFns)?;
+        let xs = leanExprList(args, ctorAdt, ctorTag, knownFns)?;
+        Ok("(Expr.apply " + fs + " [" + strJoin(xs, ", ") + "])")
+    },
+    TmApplyDir(vd, args) -> {
+        let xs = leanExprList(args, ctorAdt, ctorTag, knownFns)?;
+        match (lookupBuiltinId(vd.vname), xs) {
+            (Some(BiCellNew), Cons(a0, Nil)) -> Ok("(Expr.cellNew " + a0 + ")"),
+            (Some(BiCellGet), Cons(a0, Nil)) -> Ok("(Expr.cellGet " + a0 + ")"),
+            (Some(BiCellSet), Cons(a0, Cons(a1, Nil))) -> Ok("(Expr.cellSet " + a0 + " " + a1 + ")"),
+            _ ->
+                if (mapContains(knownFns, vd.vname))
+                    Ok("(Expr.applyDir " + leanEscapeStr(vd.vname) + " [" + strJoin(xs, ", ") + "])")
+                else
+                    Err("unmodeled direct call `" + vd.vname + "` is not defined in CoreSidra `progFunEnv`"),
+        }
+    },
+    TmBin(op, l, r) -> {
+        let ls = leanExprRes(l, ctorAdt, ctorTag, knownFns)?;
+        let rs = leanExprRes(r, ctorAdt, ctorTag, knownFns)?;
+        Ok("(Expr.bin " + leanBinOp(op, schemeBody(l.tscm)) + " " + ls + " " + rs + ")")
+    },
+    TmUn(op, e) -> {
+        let es = leanExprRes(e, ctorAdt, ctorTag, knownFns)?;
+        Ok("(Expr.un " + leanUnOp(op, schemeBody(e.tscm)) + " " + es + ")")
+    },
+    TmLet(vd, v, body) -> {
+        let vs = leanExprRes(v, ctorAdt, ctorTag, knownFns)?;
+        let bs = leanExprRes(body, ctorAdt, ctorTag, knownFns)?;
+        Ok("(Expr.let_ " + leanEscapeStr(vd.vname) + " " + vs + " " + bs + ")")
+    },
+    TmIf(c, t, e) -> {
+        let cs = leanExprRes(c, ctorAdt, ctorTag, knownFns)?;
+        let ts = leanExprRes(t, ctorAdt, ctorTag, knownFns)?;
+        let es = leanExprRes(e, ctorAdt, ctorTag, knownFns)?;
+        Ok("(Expr.if_ " + cs + " " + ts + " " + es + ")")
+    },
+    TmWhile(c, body) -> {
+        let cs = leanExprRes(c, ctorAdt, ctorTag, knownFns)?;
+        let bs = leanExprRes(body, ctorAdt, ctorTag, knownFns)?;
+        Ok("(Expr.while_ " + cs + " " + bs + ")")
+    },
+    TmJoin(_, _) -> Err("join points (`TmJoin`) are not yet modeled in `formal/CoreSidra`"),
+    TmJump(_, _) -> Err("jumps (`TmJump`) are not yet modeled in `formal/CoreSidra`"),
+    TmMatch(scrut, arms) -> {
+        let ss = leanExprRes(scrut, ctorAdt, ctorTag, knownFns)?;
+        let armRev = cell Nil;
+        let err = cell None;
+        forEach(arms, (a: CoreArm) -> match @err {
+            Some(_) -> (),
+            None -> match a.caGuard {
+                Some(_) -> err <- Some("guarded `match` arm cannot yet be faithfully translated to CoreSidra"),
+                None -> match leanExprRes(a.caBody, ctorAdt, ctorTag, knownFns) {
+                    Ok(bs) -> armRev <- Cons("(" + leanPat(a.caPat, ctorAdt, ctorTag) + ", " + bs + ")", @armRev),
+                    Err(m) -> err <- Some(m),
+                },
+            },
+        });
+        match @err {
+            Some(m) -> Err(m),
+            None -> Ok("(Expr.match_ " + ss + " [" + strJoin(listRev(@armRev), ", ") + "])"),
+        }
+    },
+    TmMakeData(cname, tag, args, _, _) -> {
+        let xs = leanExprList(args, ctorAdt, ctorTag, knownFns)?;
+        let adt = match mapGet(ctorAdt, cname) { Some(a) -> a, None -> cname };
+        Ok("(Expr.makeData " + leanEscapeStr(adt) + " " + intToStr(tag) + " [" + strJoin(xs, ", ") + "])")
+    },
+    TmGetTag(e) -> {
+        let es = leanExprRes(e, ctorAdt, ctorTag, knownFns)?;
+        Ok("(Expr.getTag " + es + ")")
+    },
+}
+
+def readLeanToolchain(hintDir: String): String = {
+    let candidates = [
+        pathJoin(hintDir, "lean-toolchain"),
+        pathJoin(hintDir, "formal/lean-toolchain"),
+    ];
+    let found = cell None;
+    forEach(candidates, p -> {
+        match @found {
+            None if (fileExists(p)) -> match readFile(p) {
+                Ok(txt) -> {
+                    let t = strTrim(txt);
+                    if (strLen(t) > 0) found <- Some(t)
+                },
+                Err(_) -> (),
+            },
+            _ -> (),
+        }
+    });
+    match @found {
+        Some(tc) -> tc,
+        None -> "leanprover/lean4:v4.36.0",
+    }
+}
+
+// Render the complete canonical Lean 4 specification (ADTs, contract-clean FunDefs,
+// `req`/`ens` helper FunDefs, and the exact `Prop`) for a single obligation.
+def renderLeanSpecBody(
+    prog: CoreProgram,
+    ros: ResolvedObligationSpec,
+    nsName: String,
+    propName: String
+): Result (String, String, String) String =
+    match mapGet(prog.coreFns, ros.rosFn) {
+        None -> Err("missing Core IR function `" + ros.rosFn + "`"),
+        Some(rootFd) -> {
+            let (ctorAdt, ctorTag) = buildCtorAdtMap(prog);
+            let (reachFns, reachAdts) = collectReachableClosure(prog, ros.rosFn, ctorAdt);
+            let knownFns: Map String Bool = mapNew();
+            forEach(reachFns, fnm -> mapInsert(knownFns, fnm, true));
+            let retTy = match schemeBody(rootFd.fnScm) {
+                TyArr(_, _, _, r) -> r,
+                t -> t,
+            };
+            let b = bytesNew();
+
+            // Translate and emit reachable ADTs (including nested & recursive ADTs!)
+            forEach(reachAdts, anm -> match mapGet(prog.coreAdtReg, anm) {
+                Some(info) -> {
+                    let adtSym = "adt_" + leanSafeIdent(anm);
+                    let varStrs = listMap(info.variants, (vi: VariantInfo) ->
+                        "{ tag := " + intToStr(vi.tag) + ", fields := [" + strJoin(listMap(vi.fieldTypes, leanTy), ", ") + "] }"
+                    );
+                    bytesPushStr(b, "def " + adtSym + " : AdtDef := {\n");
+                    bytesPushStr(b, "  name := " + leanEscapeStr(anm) + ",\n");
+                    bytesPushStr(b, "  variants := [" + strJoin(varStrs, ", ") + "]\n");
+                    bytesPushStr(b, "}\n\n")
+                },
+                None -> (),
+            });
+            match reachAdts {
+                Nil -> bytesPushStr(b, "def progAdtEnv : AdtEnv := fun _ => none\n\n"),
+                _ -> {
+                    bytesPushStr(b, "def progAdtEnv : AdtEnv := fun name =>\n");
+                    forEach(reachAdts, anm -> {
+                        bytesPushStr(b, "  if name == " + leanEscapeStr(anm) + " then some adt_" + leanSafeIdent(anm) + " else\n")
+                    });
+                    bytesPushStr(b, "  none\n\n")
+                },
+            };
+
+            // Emit reachable FunDefs with contract markers STRIPPED (`computeCleanBody`)!
+            let err = cell None;
+            forEach(reachFns, fnm -> match @err {
+                Some(_) -> (),
+                None -> match mapGet(prog.coreFns, fnm) {
+                    Some(fd) -> {
+                        let (_, _, cb) = computeCleanBody(fd);
+                        match leanExprRes(cb, ctorAdt, ctorTag, knownFns) {
+                            Err(m) -> err <- Some("function `" + fnm + "`: " + m),
+                            Ok(bodyLean) -> {
+                                let fnSym = "fn_" + leanSafeIdent(fnm);
+                                let paramStrs = listMap(fd.fnParams, (p: VarDecl) ->
+                                    "(" + leanEscapeStr(p.vname) + ", " + leanTy(schemeBody(p.vscm)) + ")"
+                                );
+                                let fRetTy = match schemeBody(fd.fnScm) {
+                                    TyArr(_, _, _, r) -> r,
+                                    t -> t,
+                                };
+                                bytesPushStr(b, "def " + fnSym + " : FunDef := {\n");
+                                bytesPushStr(b, "  name := " + leanEscapeStr(fnm) + ",\n");
+                                bytesPushStr(b, "  params := [" + strJoin(paramStrs, ", ") + "],\n");
+                                bytesPushStr(b, "  retTy := " + leanTy(fRetTy) + ",\n");
+                                bytesPushStr(b, "  body := " + bodyLean + "\n");
+                                bytesPushStr(b, "}\n\n")
+                            },
+                        }
+                    },
+                    None -> (),
+                },
+            });
+
+            // Build `requires` helper FunDef (if any preconditions exist)
+            let paramStrsRoot = listMap(rootFd.fnParams, (p: VarDecl) ->
+                "(" + leanEscapeStr(p.vname) + ", " + leanTy(schemeBody(p.vscm)) + ")"
+            );
+            let reqHelperName = "__sidra_req_" + leanSafeIdent(ros.rosFn);
+            let hasReq = match ros.rosReqs { Nil -> false, _ -> true };
+            if (hasReq && match @err { None -> true, Some(_) -> false }) {
+                let reqExprOpt = cell None;
+                forEach(ros.rosReqs, ((_, rtm)) -> match @err {
+                    Some(_) -> (),
+                    None -> match leanExprRes(rtm, ctorAdt, ctorTag, knownFns) {
+                        Err(m) -> err <- Some("`requires` clause: " + m),
+                        Ok(rs) -> reqExprOpt <- match @reqExprOpt {
+                            None -> Some(rs),
+                            Some(prev) -> Some("(Expr.bin BinOp.and " + prev + " " + rs + ")"),
+                        },
+                    },
+                });
+                match @reqExprOpt {
+                    Some(rb) -> {
+                        bytesPushStr(b, "def fn_req_helper : FunDef := {\n");
+                        bytesPushStr(b, "  name := " + leanEscapeStr(reqHelperName) + ",\n");
+                        bytesPushStr(b, "  params := [" + strJoin(paramStrsRoot, ", ") + "],\n");
+                        bytesPushStr(b, "  retTy := Ty.bool,\n");
+                        bytesPushStr(b, "  body := " + rb + "\n");
+                        bytesPushStr(b, "}\n\n")
+                    },
+                    None -> (),
+                }
+            };
+
+            // Build `ensures` helper FunDef for this EXACT postcondition clause (P1-5!)
+            let ensHelperName = "__sidra_ens_" + leanSafeIdent(ros.rosFn);
+            let hasEns = match ros.rosEnsClause { Some(_) -> true, None -> false };
+            match (@err, ros.rosEnsClause) {
+                (None, Some((_, cl))) -> match leanExprRes(cl.cecExpr, ctorAdt, ctorTag, knownFns) {
+                    Err(m) -> err <- Some("`ensures` clause: " + m),
+                    Ok(eb) -> {
+                        let bindName = match cl.cecBind { Some(bvd) -> bvd.vname, None -> "__sdr_res" };
+                        let ensParams = listAppend(paramStrsRoot, ["(" + leanEscapeStr(bindName) + ", " + leanTy(retTy) + ")"]);
+                        bytesPushStr(b, "def fn_ens_helper : FunDef := {\n");
+                        bytesPushStr(b, "  name := " + leanEscapeStr(ensHelperName) + ",\n");
+                        bytesPushStr(b, "  params := [" + strJoin(ensParams, ", ") + "],\n");
+                        bytesPushStr(b, "  retTy := Ty.bool,\n");
+                        bytesPushStr(b, "  body := " + eb + "\n");
+                        bytesPushStr(b, "}\n\n")
+                    },
+                },
+                _ -> (),
+            };
+
+            match @err {
+                Some(m) -> Err(m),
+                None -> {
+                    bytesPushStr(b, "def progFunEnv : FunEnv := fun name =>\n");
+                    forEach(reachFns, fnm -> {
+                        bytesPushStr(b, "  if name == " + leanEscapeStr(fnm) + " then some fn_" + leanSafeIdent(fnm) + " else\n")
+                    });
+                    if (hasReq) {
+                        bytesPushStr(b, "  if name == " + leanEscapeStr(reqHelperName) + " then some fn_req_helper else\n")
+                    };
+                    if (hasEns) {
+                        bytesPushStr(b, "  if name == " + leanEscapeStr(ensHelperName) + " then some fn_ens_helper else\n")
+                    };
+                    bytesPushStr(b, "  none\n\n");
+
+                    let arity = listLen(rootFd.fnParams);
+                    bytesPushStr(b, "/- Obligation: " + ros.rosMsg + " (obligation_id: " + ros.rosObId + ") -/\n");
+                    bytesPushStr(b, "def " + propName + " : Prop :=\n");
+                    bytesPushStr(b, "  ∀ (args : List Expr) (σ : Store) (res : Expr) (σ' : Store),\n");
+                    bytesPushStr(b, "    args.length = " + intToStr(arity) + " →\n");
+                    bytesPushStr(b, "    (∀ v ∈ args, IsValue v) →\n");
+                    if (hasReq) {
+                        bytesPushStr(b, "    (∀ v σr, IsTerminal v → CoreSidra.Steps progAdtEnv progFunEnv (Expr.applyDir " + leanEscapeStr(reqHelperName) + " args) σ v σr → v = Expr.lit (Lit.bool true)) →\n")
+                    };
+                    bytesPushStr(b, "    IsTerminal res →\n");
+                    bytesPushStr(b, "    CoreSidra.Steps progAdtEnv progFunEnv (Expr.applyDir " + leanEscapeStr(ros.rosFn) + " args) σ res σ' →\n");
+                    if (hasEns) {
+                        bytesPushStr(b, "    IsValue res ∧\n");
+                        bytesPushStr(b, "    (∀ pv σp, IsTerminal pv → CoreSidra.Steps progAdtEnv progFunEnv (Expr.applyDir " + leanEscapeStr(ensHelperName) + " (args ++ [res])) σ' pv σp → pv = Expr.lit (Lit.bool true))\n")
+                    } else if (ros.rosKind == "div_by_zero") {
+                        bytesPushStr(b, "    res ≠ Expr.trap Trap.divByZero\n")
+                    } else {
+                        bytesPushStr(b, "    ¬ ∃ t : Trap, res = Expr.trap t\n")
+                    };
+                    let bodyText = bytesToString(b);
+                    let propHash = sha256Hex(bodyText);
+                    Ok((nsName, bodyText, propHash))
+                },
+            }
+        },
+    }
+
+/// Emit a self-contained Lean 4 proof skeleton targeting `formal/CoreSidra/`.
+pub def emitLeanProofSkeleton(
+    prog: CoreProgram,
+    ob: ObResult,
+    outDir: String,
+    ordCounters: Map String Int
+): Result LeanEmitEntry String = {
+    let ros = resolveObligationForOb(prog, ob, ordCounters)?;
+    // Fail-closed: share the exact same supported obligation-kind gate as `--check-lean-lock` (P1-3)
+    if (!isSupportedLeanObligationKind(ob.obKind)) {
+        Err("Lean 4 export currently supports only `ensures` obligations (got `" + ob.obKind + "` for `" + ob.obFn + "`)")
+    } else if (match ros.rosEnsClause { None -> true, Some(_) -> false }) {
+        Err("cannot faithfully emit Lean proof skeleton for `" + ob.obFn + "` `ensures` without exact clause match")
+    } else {
+        mkdirAll(outDir)?;
+        let safeFn = leanSafeIdent(ob.obFn);
+        let safeKind = leanSafeIdent(ob.obKind);
+        let id8 = strSlice(ros.rosObId, 0, 8);
+        let nsName = "SidraProof." + safeFn + "_" + safeKind + "_" + id8;
+        let propName = safeFn + "_" + safeKind + "_" + id8 + "_spec";
+        let thmShort = safeFn + "_" + safeKind + "_" + id8 + "_verified";
+        let thmFull = nsName + "." + thmShort;
+        let fileName = safeFn + "_" + safeKind + "_" + id8 + ".lean";
+        let outPath = pathJoin(outDir, fileName);
+        if (fileExists(outPath)) {
+            Ok(LeanEmitEntry {
+                leeFn: ob.obFn,
+                leeKind: ob.obKind,
+                leeObligationId: ros.rosObId,
+                leeIrHash: ros.rosIrHash,
+                leeLeanFile: outPath,
+                leeTheorem: thmFull,
+                leeSkippedExisting: true,
+            })
+        } else {
+            let toolchain = readLeanToolchain(outDir);
+            let (_, specBody, propHash) = renderLeanSpecBody(prog, ros, nsName, propName)?;
+
+            let b = bytesNew();
+            bytesPushStr(b, "-- Generated by `sidra verify --emit-lean`\n");
+            bytesPushStr(b, "-- Target semantics: formal/CoreSidra\n");
+            bytesPushStr(b, "-- Function: " + ob.obFn + "\n");
+            bytesPushStr(b, "-- Obligation kind: " + ob.obKind + "\n");
+            bytesPushStr(b, "-- obligation_id: " + ros.rosObId + "\n");
+            bytesPushStr(b, "-- prop_hash: " + propHash + "\n");
+            bytesPushStr(b, "-- Reason: " + ob.obReason + "\n");
+            bytesPushStr(b, "-- ir_hash: " + ros.rosIrHash + "\n");
+            bytesPushStr(b, "-- lean_toolchain: " + toolchain + "\n\n");
+            bytesPushStr(b, "import CoreSidra\n\n");
+            bytesPushStr(b, "open CoreSidra\n\n");
+            bytesPushStr(b, "namespace " + nsName + "\n\n");
+            bytesPushStr(b, specBody + "\n");
+            bytesPushStr(b, "theorem " + thmShort + " : " + propName + " := by\n");
+            bytesPushStr(b, "  sorry\n\n");
+            bytesPushStr(b, "end " + nsName + "\n");
+
+            writeFile(outPath, bytesToString(b))?;
+            Ok(LeanEmitEntry {
+                leeFn: ob.obFn,
+                leeKind: ob.obKind,
+                leeObligationId: ros.rosObId,
+                leeIrHash: ros.rosIrHash,
+                leeLeanFile: outPath,
+                leeTheorem: thmFull,
+                leeSkippedExisting: false,
+            })
+        }
+    }
+}
+
+// ============================================================================
+// Comment/String/Guillemet-Aware Lean Forbidden-Token Scan (P2 fix)
+// ============================================================================
+
+def isLeanIdentByte(ch: Int): Bool =
+    (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 || ch == 39
+
+def leanFileHasUnprovedToken(src: String): Option String = {
+    let n = strLen(src);
+    let i = cell 0;
+    let blockDepth = cell 0;
+    let hit = cell None;
+    while (@i < n && match @hit { None -> true, Some(_) -> false }) {
+        let cur = @i;
+        let ch = strByteAt(src, cur);
+        if (@blockDepth > 0) {
+            if (ch == 47 && cur + 1 < n && strByteAt(src, cur + 1) == 45) {
+                blockDepth <- @blockDepth + 1;
+                i <- cur + 2
+            } else if (ch == 45 && cur + 1 < n && strByteAt(src, cur + 1) == 47) {
+                blockDepth <- @blockDepth - 1;
+                i <- cur + 2
+            } else {
+                i <- cur + 1
+            }
+        } else if (ch == 45 && cur + 1 < n && strByteAt(src, cur + 1) == 45) {
+            let j = cell (cur + 2);
+            while (@j < n && strByteAt(src, @j) != 10) { j <- @j + 1 };
+            i <- @j + 1
+        } else if (ch == 47 && cur + 1 < n && strByteAt(src, cur + 1) == 45) {
+            blockDepth <- 1;
+            i <- cur + 2
+        } else if (ch == 194 && cur + 1 < n && strByteAt(src, cur + 1) == 171) {
+            // Lean guillemet-quoted identifier `«...»` (UTF-8 C2 AB .. C2 BB)
+            let j = cell (cur + 2);
+            while (@j + 1 < n && !(strByteAt(src, @j) == 194 && strByteAt(src, @j + 1) == 187)) {
+                j <- @j + 1
+            };
+            i <- if (@j + 1 < n) @j + 2 else n
+        } else if (ch == 34) {
+            let j = cell (cur + 1);
+            while (@j < n && strByteAt(src, @j) != 34) {
+                if (strByteAt(src, @j) == 92 && @j + 1 < n) j <- @j + 2
+                else j <- @j + 1
+            };
+            i <- @j + 1
+        } else if (isLeanIdentByte(ch)) {
+            let j = cell (cur + 1);
+            while (@j < n && isLeanIdentByte(strByteAt(src, @j))) { j <- @j + 1 };
+            let tok = strSlice(src, cur, @j);
+            if (tok == "sorry" || tok == "admit" || tok == "axiom") {
+                hit <- Some(tok)
+            };
+            i <- @j
+        } else {
+            i <- cur + 1
+        }
+    };
+    @hit
+}
+
+// ============================================================================
+// `sidra.proof.lock` Discovery, Parsing & Verification
+// ============================================================================
+
+pub def findProofLockPath(entryFile: String, scopeDirs: List String): Option String = {
+    let dir0 = if (isDir(entryFile)) entryFile else pathDirname(entryFile);
+    let candidates = listAppend(
+        [pathJoin(dir0, "sidra.proof.lock"), "sidra.proof.lock"],
+        listMap(scopeDirs, sd -> pathJoin(sd, "sidra.proof.lock"))
+    );
+    let found = cell None;
+    forEach(candidates, p -> {
+        match @found {
+            None if (fileExists(p)) -> found <- Some(p),
+            _ -> (),
+        }
+    });
+    @found
+}
+
+def lookupJsonStr(obj: List (String, Value), key: String): Option String = {
+    let found = cell None;
+    forEach(obj, ((k, v)) -> match (@found, k == key, v) {
+        (None, true, VStr(s)) if (strLen(s) > 0) -> found <- Some(s),
+        _ -> (),
+    });
+    @found
+}
+
+pub def parseProofLockFile(lockPath: String): Result (List LeanProofLockEntry) String = {
+    let raw = readFile(lockPath)?;
+    let doc = jsonParse(raw)?;
+    match doc {
+        VObj(fields) -> {
+            let verOk = cell false;
+            let proofsVal = cell None;
+            forEach(fields, ((k, v)) -> {
+                if (k == "schema_version") {
+                    match v {
+                        VInt(1) -> verOk <- true,
+                        _ -> (),
+                    }
+                } else if (k == "proofs") {
+                    proofsVal <- Some(v)
+                }
+            });
+            if (!@verOk) Err("sidra.proof.lock missing or unsupported schema_version (expected 1)")
+            else match @proofsVal {
+                Some(VArr(items)) -> {
+                    let rev = cell Nil;
+                    let err = cell None;
+                    forEach(items, item -> match @err {
+                        Some(_) -> (),
+                        None -> match item {
+                            VObj(ef) -> {
+                                match (
+                                    lookupJsonStr(ef, "fn"),
+                                    lookupJsonStr(ef, "kind"),
+                                    lookupJsonStr(ef, "obligation_id"),
+                                    lookupJsonStr(ef, "ir_hash"),
+                                    lookupJsonStr(ef, "lean_file"),
+                                    lookupJsonStr(ef, "theorem"),
+                                    lookupJsonStr(ef, "lean_toolchain"),
+                                    lookupJsonStr(ef, "verified_sha256")
+                                ) {
+                                    (Some(fnm), Some(kind), Some(obId), Some(irH), Some(lf), Some(thm), Some(tc), Some(vfH)) ->
+                                        rev <- Cons(LeanProofLockEntry {
+                                            lpeFn: fnm,
+                                            lpeKind: kind,
+                                            lpeObligationId: obId,
+                                            lpeIrHash: irH,
+                                            lpeLeanFile: lf,
+                                            lpeTheorem: thm,
+                                            lpeToolchain: tc,
+                                            lpeVerifiedSha256: vfH,
+                                        }, @rev),
+                                    _ -> err <- Some("sidra.proof.lock entry missing required non-empty field (fn, kind, obligation_id, ir_hash, lean_file, theorem, lean_toolchain, verified_sha256)"),
+                                }
+                            },
+                            _ -> err <- Some("sidra.proof.lock `proofs` entries must be JSON objects"),
+                        },
+                    });
+                    match @err {
+                        Some(e) -> Err(e),
+                        None -> Ok(listRev(@rev)),
+                    }
+                },
+                _ -> Err("sidra.proof.lock missing `proofs` array"),
+            }
+        },
+        _ -> Err("sidra.proof.lock root must be a JSON object"),
+    }
+}
+
+def findMatchingLockEntry(entries: List LeanProofLockEntry, fnNm: String, kind: String, obId: String): Option LeanProofLockEntry = {
+    let exact = cell None;
+    forEach(entries, (e: LeanProofLockEntry) -> {
+        match @exact {
+            None if (e.lpeFn == fnNm && e.lpeKind == kind && e.lpeObligationId == obId) -> exact <- Some(e),
+            _ -> (),
+        }
+    });
+    @exact
+}
+
+def verifySingleLockEntryFiles(
+    prog: CoreProgram,
+    lockDir: String,
+    e: LeanProofLockEntry
+): Result String String =
+    if (!isSafeRelativeProofPath(e.lpeLeanFile)) {
+        Err("unsafe relative path `" + e.lpeLeanFile + "` in sidra.proof.lock")
+    } else {
+        match computeFnIrHash(prog, e.lpeFn) {
+            None -> Err("function `" + e.lpeFn + "` not found in current Core IR"),
+            Some(curIrHash) ->
+                if (e.lpeIrHash != curIrHash) {
+                    Err("Core IR hash drifted for `" + e.lpeFn + "` (lock: " + e.lpeIrHash + ", current: " + curIrHash + ")")
+                } else {
+                    let leanPath = pathJoin(lockDir, e.lpeLeanFile);
+                    if (!fileExists(leanPath)) {
+                        Err("referenced Lean proof file `" + e.lpeLeanFile + "` is missing")
+                    } else if (!isPathWithinDir(lockDir, leanPath)) {
+                        Err("referenced Lean proof file `" + e.lpeLeanFile + "` resolves outside lockfile directory")
+                    } else {
+                        let leanSrc = readFile(leanPath)?;
+                        let curFileHash = sha256Hex(leanSrc);
+                        if (e.lpeVerifiedSha256 != curFileHash) {
+                            Err("Lean proof file hash changed for `" + e.lpeLeanFile + "` (lock: " + e.lpeVerifiedSha256 + ", current: " + curFileHash + ")")
+                        } else match leanFileHasUnprovedToken(leanSrc) {
+                            Some(tok) -> Err("Lean proof file `" + e.lpeLeanFile + "` contains forbidden token `" + tok + "`"),
+                            None -> Ok(leanSrc),
+                        }
+                    }
+                },
+        }
+    }
+
+/// Strict-TCB lockfile check during plain `sidra verify`:
+/// NEVER promotes `unknown` to `proved` without executing Lean 4!
+/// Matched, structurally valid entries remain `unknown` (`lean4_lockfile_unverified`)
+/// until confirmed via `sidra verify --check-lean-lock`.
+pub def applyLeanProofLock(
+    prog: CoreProgram,
+    lockPathOpt: Option String,
+    results: List ObResult
+): List ObResult = match lockPathOpt {
+    None -> results,
+    Some(lockPath) -> {
+        let lockDir = pathDirname(lockPath);
+        match parseProofLockFile(lockPath) {
+            Err(parseErr) -> listMap(results, (ob: ObResult) ->
+                if (ob.obStatus == ObUnknown) ObResult {
+                    obFn: ob.obFn, obKind: ob.obKind, obStatus: ObUnknown, obSpan: ob.obSpan,
+                    obMsg: ob.obMsg, obHint: Some("invalid sidra.proof.lock: " + parseErr),
+                    obModel: ob.obModel, obTypedModel: ob.obTypedModel,
+                    obReason: "lean4_lockfile_invalid", obLogic: ob.obLogic,
+                } else ob
+            ),
+            Ok(entries) -> {
+                let ordCounters: Map String Int = mapNew();
+                listMap(results, (ob: ObResult) ->
+                    if (ob.obStatus != ObUnknown) ob
+                    else match resolveObligationForOb(prog, ob, ordCounters) {
+                        Err(_) -> ob,
+                        Ok(ros) -> match findMatchingLockEntry(entries, ob.obFn, ob.obKind, ros.rosObId) {
+                            None -> ob,
+                            Some(entry) -> match verifySingleLockEntryFiles(prog, lockDir, entry) {
+                                Ok(_) -> ObResult {
+                                    obFn: ob.obFn, obKind: ob.obKind, obStatus: ObUnknown, obSpan: ob.obSpan,
+                                    obMsg: ob.obMsg,
+                                    obHint: Some("matched `sidra.proof.lock` entry for this obligation, but Lean 4 proof checking was not run; run `sidra verify --check-lean-lock` to verify theorem type and axioms"),
+                                    obModel: Nil, obTypedModel: Nil,
+                                    obReason: "lean4_lockfile_unverified", obLogic: Some("LEAN4"),
+                                },
+                                Err(staleMsg) -> ObResult {
+                                    obFn: ob.obFn, obKind: ob.obKind, obStatus: ObUnknown, obSpan: ob.obSpan,
+                                    obMsg: ob.obMsg,
+                                    obHint: Some("stale Lean 4 proof lock (" + staleMsg + "); regenerate with `--emit-lean` and re-verify"),
+                                    obModel: Nil, obTypedModel: Nil,
+                                    obReason: "lean4_lockfile_stale", obLogic: ob.obLogic,
+                                },
+                            },
+                        },
+                    }
+                )
+            },
+        }
+    },
+}
+
+// ============================================================================
+// `--check-lean-lock`: Toolchain + Exact Type Match + `#print axioms`
+// ============================================================================
+
+def findLakeRoot(startDir: String): Option String = {
+    let cur = cell startDir;
+    let found = cell None;
+    let steps = cell 0;
+    while (@steps < 8 && match @found { None -> true, Some(_) -> false }) {
+        let d = @cur;
+        if (fileExists(pathJoin(d, "lakefile.toml")) || fileExists(pathJoin(d, "lakefile.lean"))) {
+            found <- Some(d)
+        } else {
+            let parent = pathDirname(d);
+            if (parent == d || parent == "") steps <- 8
+            else { cur <- parent; steps <- @steps + 1 }
+        }
+    };
+    match @found {
+        Some(r) -> Some(r),
+        None -> match getEnv("SIDRA_FORMAL_DIR") {
+            Some(fd) if (fileExists(pathJoin(fd, "lakefile.toml")) || fileExists(pathJoin(fd, "lakefile.lean"))) -> Some(fd),
+            _ -> None,
+        },
+    }
+}
+
+def extractToolchainVersionCore(tc: String): String = {
+    let t = strTrim(tc);
+    let n = strLen(t);
+    let colon = cell (-1);
+    let i = cell 0;
+    while (@i < n) {
+        if (strByteAt(t, @i) == 58) colon <- @i;
+        i <- @i + 1
+    };
+    let after = if (@colon >= 0 && @colon + 1 < n) strSlice(t, @colon + 1, n) else t;
+    if (strStartsWith(after, "v")) strSlice(after, 1, strLen(after)) else after
+}
+
+def isVersionTokenByte(ch: Int): Bool =
+    (ch >= 48 && ch <= 57) || ch == 46 || ch == 45 || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+
+def extractActualLeanVersion(output: String): Option String = {
+    let marker = "version ";
+    let n = strLen(output);
+    let mn = strLen(marker);
+    let i = cell 0;
+    let found = cell None;
+    while (@i + mn <= n && match @found { None -> true, Some(_) -> false }) {
+        if (strSlice(output, @i, @i + mn) == marker) {
+            let st = @i + mn;
+            let j = cell st;
+            while (@j < n && isVersionTokenByte(strByteAt(output, @j))) { j <- @j + 1 };
+            if (@j > st) found <- Some(strSlice(output, st, @j))
+            else i <- @i + 1
+        } else {
+            i <- @i + 1
+        }
+    };
+    @found
+}
+
+def verifyLeanToolchainVersion(lakeRootOpt: Option String, expectedTc: String): Result Void String = {
+    let cmd0 = match lakeRootOpt {
+        Some(root) -> cmdCwd(command("lake", ["env", "lean", "--version"]), root),
+        None -> command("lean", ["--version"]),
+    };
+    match runTimeout(cmd0, 30000) {
+        Err(e) -> Err("failed to query Lean toolchain version: " + e),
+        Ok(None) -> Err("timed out querying Lean toolchain version"),
+        Ok(Some(out)) -> {
+            let verStr = strTrim(out.stdout + " " + out.stderr);
+            let wantVer = extractToolchainVersionCore(expectedTc);
+            let actualOpt = extractActualLeanVersion(verStr);
+            match (out.status, actualOpt) {
+                (Exited(0), Some(actualVer)) if (strLen(wantVer) > 0 && actualVer == wantVer) -> Ok(()),
+                _ -> Err("Lean toolchain mismatch: lock expects `" + expectedTc + "` (`" + wantVer + "`), got `" + verStr + "`"),
+            }
+        },
+    }
+}
+
+def isAllowedStandardAxiom(ax: String): Bool =
+    ax == "propext" || ax == "Classical.choice" || ax == "Quot.sound"
+
+def checkAxiomsOutput(thmName: String, output: String): Result Void String = {
+    let trimmed = strTrim(output);
+    if (strContains(trimmed, "does not depend on any axioms")) Ok(())
+    else if (strContains(trimmed, "sorryAx")) {
+        Err("theorem `" + thmName + "` depends on `sorryAx`")
+    } else {
+        let marker = "depends on axioms: [";
+        let found = cell None;
+        forEach(strSplitChar(trimmed, '\n'), rawLn -> {
+            let ln = strTrim(rawLn);
+            if (strContains(ln, marker)) {
+                let n = strLen(ln);
+                let mn = strLen(marker);
+                let i = cell 0;
+                while (@i + mn <= n && match @found { None -> true, Some(_) -> false }) {
+                    if (strSlice(ln, @i, @i + mn) == marker) found <- Some(strSlice(ln, @i + mn, n))
+                    else i <- @i + 1
+                }
+            }
+        });
+        match @found {
+            None -> Err("could not confirm axioms for `" + thmName + "` from Lean output"),
+            Some(rest) -> {
+                let rn = strLen(rest);
+                let rb = cell (-1);
+                let j = cell 0;
+                while (@j < rn && @rb < 0) {
+                    if (strByteAt(rest, @j) == 93) rb <- @j
+                    else j <- @j + 1
+                };
+                if (@rb < 0) Err("malformed axiom list for `" + thmName + "`")
+                else {
+                    let inner = strTrim(strSlice(rest, 0, @rb));
+                    if (strLen(inner) == 0) Ok(())
+                    else {
+                        let bad = cell None;
+                        forEach(strSplitChar(inner, ','), part -> {
+                            let ax = strTrim(part);
+                            if (strLen(ax) > 0 && !isAllowedStandardAxiom(ax)) {
+                                bad <- Some(ax)
+                            }
+                        });
+                        match @bad {
+                            Some(ax) -> Err("theorem `" + thmName + "` depends on non-standard axiom `" + ax + "`"),
+                            None -> Ok(()),
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+def verifyLeanFileWithCompiler(
+    prog: CoreProgram,
+    lockDir: String,
+    leanPath: String,
+    leanSrc: String,
+    entry: LeanProofLockEntry
+): Result Void String = {
+    let ros = resolveObligationByLockEntry(prog, entry)?;
+    let expNs = "_root_.__SidraExpected_" + strSlice(ros.rosObId, 0, 8);
+    let expNsDef = "__SidraExpected_" + strSlice(ros.rosObId, 0, 8);
+    let expProp = "expected_spec";
+    let (_, expBody, _) = renderLeanSpecBody(prog, ros, expNsDef, expProp)?;
+
+    let lakeRootOpt = match findLakeRoot(pathDirname(leanPath)) {
+        Some(r) -> Some(r),
+        None -> findLakeRoot(lockDir),
+    };
+    verifyLeanToolchainVersion(lakeRootOpt, entry.lpeToolchain)?;
+
+    let tmpDir = pathJoin(sidraHomeDir(), "tmp");
+    mkdirAll(tmpDir)?;
+    let checkPath = pathJoin(tmpDir, "sidra_lean_check_" + intToStr(hostGetPid()) + "_" + intToStr(monotonicNanos()) + ".lean");
+    // Verify BOTH: (1) user's theorem has the exact regenerated CoreSidra obligation type,
+    // and (2) the resulting proof depends ONLY on standard Lean axioms (0 sorryAx, 0 custom axioms).
+    let checkSrc =
+        leanSrc
+        + "\n\nnamespace " + expNsDef + "\nopen CoreSidra\n\n" + expBody + "\nend " + expNsDef + "\n\n"
+        + "theorem __sidra_lock_type_check : " + expNs + "." + expProp + " := _root_." + entry.lpeTheorem + "\n"
+        + "#print axioms __sidra_lock_type_check\n";
+    writeFile(checkPath, checkSrc)?;
+
+    let cmd0 = match lakeRootOpt {
+        Some(root) -> cmdCwd(command("lake", ["env", "lean", checkPath]), root),
+        None -> command("lean", [checkPath]),
+    };
+    let res = runTimeout(cmd0, 120000);
+    let _ = removeFile(checkPath);
+    match res {
+        Err(e) -> Err("failed to run Lean 4 checker: " + e),
+        Ok(None) -> Err("Lean 4 verification timed out for `" + leanPath + "`"),
+        Ok(Some(out)) -> {
+            let combined = out.stdout + "\n" + out.stderr;
+            match out.status {
+                Exited(0) ->
+                    if (strContains(combined, "error:")) Err("Lean 4 reported error: " + strTrim(combined))
+                    else checkAxiomsOutput("__sidra_lock_type_check", combined),
+                _ -> Err("Lean 4 check failed for `" + leanPath + "`: " + strTrim(combined)),
+            }
+        },
+    }
+}
+
+/// Validate all entries in `sidra.proof.lock` against current Core IR hashes,
+/// exact obligation identity, realpath containment, toolchain version, file SHA-256,
+/// forbidden tokens, regenerated CoreSidra theorem type, and `#print axioms`.
+pub def checkLeanProofLock(
+    prog: CoreProgram,
+    entryFile: String,
+    scopeDirs: List String,
+    jsonOut: Bool
+): Result Int String = match findProofLockPath(entryFile, scopeDirs) {
+    None -> Err("no sidra.proof.lock found for " + entryFile),
+    Some(lockPath) -> {
+        let lockDir = pathDirname(lockPath);
+        let entries = parseProofLockFile(lockPath)?;
+        let okCnt = cell 0;
+        let badCnt = cell 0;
+        let itemsRev = cell Nil;
+        forEach(entries, (e: LeanProofLockEntry) -> {
+            let res = match verifySingleLockEntryFiles(prog, lockDir, e) {
+                Err(msg) -> Err(msg),
+                Ok(leanSrc) -> verifyLeanFileWithCompiler(prog, lockDir, pathJoin(lockDir, e.lpeLeanFile), leanSrc, e),
+            };
+            match res {
+                Ok(_) -> {
+                    okCnt <- @okCnt + 1;
+                    itemsRev <- Cons(VObj([
+                        ("fn", VStr(e.lpeFn)),
+                        ("kind", VStr(e.lpeKind)),
+                        ("obligation_id", VStr(e.lpeObligationId)),
+                        ("theorem", VStr(e.lpeTheorem)),
+                        ("status", VStr("proved")),
+                        ("reason", VStr("lean4_lockfile_checked")),
+                    ]), @itemsRev)
+                },
+                Err(msg) -> {
+                    badCnt <- @badCnt + 1;
+                    itemsRev <- Cons(VObj([
+                        ("fn", VStr(e.lpeFn)),
+                        ("kind", VStr(e.lpeKind)),
+                        ("obligation_id", VStr(e.lpeObligationId)),
+                        ("theorem", VStr(e.lpeTheorem)),
+                        ("status", VStr("unknown")),
+                        ("reason", VStr("lean4_lockfile_stale")),
+                        ("message", VStr(msg)),
+                    ]), @itemsRev)
+                },
+            }
+        });
+        let allOk = @badCnt == 0;
+        if (jsonOut) {
+            printLn(jsonStringify(VObj([
+                ("schema_version", VInt(2)),
+                ("ok", VBool(allOk)),
+                ("file", VStr(entryFile)),
+                ("lock_file", VStr(lockPath)),
+                ("proved", VInt(@okCnt)),
+                ("failed", VInt(@badCnt)),
+                ("entries", VArr(listRev(@itemsRev))),
+            ])))
+        } else if (allOk) {
+            printLn("LEAN LOCK VERIFIED: " + lockPath + " (" + intToStr(@okCnt) + " proofs checked, exact theorem types matched, 0 sorry, 0 custom axioms)")
+        } else {
+            forEach(listRev(@itemsRev), item -> match item {
+                VObj(fs) -> {
+                    let st = match lookupJsonStr(fs, "status") { Some(s) -> s, None -> "" };
+                    if (st != "proved") {
+                        let fnm = match lookupJsonStr(fs, "fn") { Some(s) -> s, None -> "" };
+                        let msg = match lookupJsonStr(fs, "message") { Some(s) -> s, None -> "" };
+                        printLn("error[lean-lock]: " + fnm + ": " + msg)
+                    }
+                },
+                _ -> (),
+            });
+            printLn("LEAN LOCK FAILED: " + lockPath + " (" + intToStr(@okCnt) + " proved, " + intToStr(@badCnt) + " failed)")
+        };
+        Ok(if (allOk) 0 else 1)
+    },
+}
+
+pub def emitLeanEntriesJson(entries: List LeanEmitEntry): Value =
+    VArr(listMap(entries, (e: LeanEmitEntry) -> VObj([
+        ("fn", VStr(e.leeFn)),
+        ("kind", VStr(e.leeKind)),
+        ("obligation_id", VStr(e.leeObligationId)),
+        ("ir_hash", VStr(e.leeIrHash)),
+        ("lean_file", VStr(e.leeLeanFile)),
+        ("theorem", VStr(e.leeTheorem)),
+        ("skipped_existing", VBool(e.leeSkippedExisting)),
+    ])))
