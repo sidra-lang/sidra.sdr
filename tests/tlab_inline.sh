@@ -1421,7 +1421,11 @@ assert m_entry, "missing @__sdr_fn_entryState in l1_exported_eff post-O2 IR"
 entry_body = m_entry.group(1)
 eff_op_calls = re.findall(r'[^\n]*call [^\n]*eff_op[^\n]*', entry_body)
 assert not eff_op_calls, f"exported L1 entryState must inline away all eff_op calls post-O2:\n{eff_op_calls}\n{entry_body}"
-assert all(not call_has_noinline(c, opt_ni) for c in re.findall(r'call [^\n]*', entry_body) if "gc_safepoint_slow" not in c and "gc_alloc_" not in c), (
+assert all(
+    not call_has_noinline(c, opt_ni)
+    for c in re.findall(r'call [^\n]*', entry_body)
+    if "gc_safepoint_slow" not in c and "gc_alloc_" not in c and "__sdr_tlab_alloc_" not in c
+), (
     f"exported L1 entryState kept unexpected noinline call (inline or #attr) post-O2:\n{entry_body}"
 )
 PYEOF
@@ -1974,6 +1978,153 @@ PYEOF
 NST_OUT="$("$TMP_DIR/nested_two_cu$EXE_EXT")"
 if [ "$NST_OUT" != "NESTED:42" ]; then
     echo "FAIL [nested_two_cu]: got $NST_OUT" >&2
+    exit 1
+fi
+
+echo "=== 13. Preserve noalias on fcLoopDepth == 0 TLAB allocs across safepoints ==="
+cat > "$TMP_DIR/tlab_noalias_hoist.sdr" << 'EOF'
+use std.eff.{State, runState}
+use std.conc.{fiberScope, scopeSpawn, fiberAwait, fiberYield}
+use std.str.intToStr
+
+data BoxNode {
+    BNEmpty,
+    BNVal(Int, BoxNode),
+}
+
+// Pure leaf constructor with pure intrinsic arithmetic: MUST still inline TLAB.
+pub def mkPairArith(a: Int, b: Int): BoxNode = BNVal(a + 1, BNVal(b * 2, BNEmpty))
+
+// Small Cell allocator: MUST keep noinline on TLAB so callers preserve `noalias`.
+pub def makeCell(x: Int): Cell Int = cell x
+
+def hotStateNoAlloc(n: Int): Int / {State Int} = {
+    let i = cell 0;
+    while (@i < n) {
+        let cur = State.get();
+        State.put(cur + @i);
+        i <- @i + 1
+    };
+    State.get()
+}
+
+pub def entryStateNoAlloc(n: Int): Int = {
+    let (res, _) = runState(0, () -> hotStateNoAlloc(n));
+    res
+}
+
+// Scannable Cell<BoxNode> allocated outside loop, mutated alongside concurrent nursery GC pressure.
+pub def entryScannableState(n: Int): Int = {
+    let init = BNVal(0, BNEmpty);
+    let (res, finalNode) = runState(init, () -> {
+        let i = cell 0;
+        while (@i < n) {
+            let cur = State.get();
+            let v = match cur { BNVal(x, _) -> x, BNEmpty -> 0 };
+            State.put(BNVal(v + @i, cur));
+            i <- @i + 1
+        };
+        let endNode = State.get();
+        match endNode { BNVal(x, _) -> x, BNEmpty -> 0 }
+    });
+    let fv = match finalNode { BNVal(x, _) -> x, BNEmpty -> 0 };
+    res + fv
+}
+
+def main(): Void = {
+    let p = match mkPairArith(2, 3) { BNVal(a, BNVal(b, _)) -> a + b, _ -> 0 };
+    let c = makeCell(5);
+    let r1 = entryStateNoAlloc(200);
+    let r2 = fiberScope(s -> {
+        let f1 = scopeSpawn(s, () -> {
+            fiberYield();
+            entryScannableState(120)
+        });
+        let f2 = scopeSpawn(s, () -> {
+            let k = cell 0;
+            let acc = cell BNEmpty;
+            while (@k < 120) {
+                acc <- BNVal(@k, @acc);
+                if ((@k % 17) == 0) { fiberYield() };
+                k <- @k + 1
+            };
+            match @acc { BNVal(v, _) -> v, BNEmpty -> 0 }
+        });
+        fiberAwait(f1) + fiberAwait(f2)
+    });
+    printLn("NA_HOIST:" + intToStr(p) + ":" + intToStr(@c) + ":" + intToStr(r1) + ":" + intToStr(r2))
+}
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 --export entryStateNoAlloc --export entryScannableState -e "$TMP_DIR/tlab_noalias_hoist.sdr" -o "$TMP_DIR/tlab_noalias_hoist.ll"
+"$CC" -O2 -S -emit-llvm -Wno-override-module -x ir "$TMP_DIR/tlab_noalias_hoist.ll" -o "$TMP_DIR/tlab_noalias_hoist_opt.ll"
+"$PYTHON" - "$TMP_DIR/tlab_noalias_hoist.ll" "$TMP_DIR/tlab_noalias_hoist_opt.ll" << 'PYEOF'
+import re, sys
+pre_ir = open(sys.argv[1], encoding="utf-8").read()
+opt_ir = open(sys.argv[2], encoding="utf-8").read()
+
+def parse_noinline_attrs(ir):
+    return {
+        m.group(1)
+        for m in re.finditer(r'^attributes\s+(#\d+)\s*=\s*\{([^}]*)\}', ir, re.M)
+        if re.search(r'\bnoinline\b', m.group(2))
+    }
+
+def line_has_noinline(line, ni_attrs):
+    return bool(re.search(r'\bnoinline\b', line)) or any(r in ni_attrs for r in re.findall(r'(#\d+)\b', line))
+
+pre_ni = parse_noinline_attrs(pre_ir)
+opt_ni = parse_noinline_attrs(opt_ir)
+
+# 1. Pure leaf constructor with arithmetic MUST still omit noinline
+m_leaf = re.search(r'^(define [^\n]*@"?__sdr_fn_mkPairArith"?\([^\n]*\{(?:.*?)^\})', pre_ir, re.M | re.S)
+assert m_leaf, "missing @__sdr_fn_mkPairArith in pre-O2 IR"
+leaf_tlab = re.findall(r'[^\n]*@__sdr_tlab_alloc_\w+[^\n]*', m_leaf.group(1))
+assert leaf_tlab and all(not line_has_noinline(c, pre_ni) for c in leaf_tlab), (
+    f"pure leaf mkPairArith MUST keep TLAB inlineable:\n{m_leaf.group(1)}"
+)
+
+# 2. Small `makeCell` allocator MUST keep noinline so callers retain `noalias`
+m_mc = re.search(r'^(define [^\n]*@"?__sdr_fn_makeCell"?\([^\n]*\{(?:.*?)^\})', pre_ir, re.M | re.S)
+assert m_mc, "missing @__sdr_fn_makeCell in pre-O2 IR"
+mc_tlab = re.findall(r'[^\n]*@__sdr_tlab_alloc_\w+[^\n]*', m_mc.group(1))
+assert mc_tlab and all(line_has_noinline(c, pre_ni) for c in mc_tlab), (
+    f"makeCell MUST keep call-site noinline on TLAB:\n{m_mc.group(1)}"
+)
+
+# 3. Exported L1 State entryStateNoAlloc: pre-O2 keeps noinline on outer TLAB call,
+#    post-O2 preserves `noalias nonnull ptr` on @__sdr_tlab_alloc_atomic, inlines hotStateNoAlloc,
+#    and promotes `st: Cell Int` load to a loop PHI register across @gc_safepoint_slow().
+m_pre_entry = re.search(r'^(define [^\n]*@"?__sdr_fn_entryStateNoAlloc"?\([^\n]*\{(?:.*?)^\})', pre_ir, re.M | re.S)
+assert m_pre_entry, "missing @__sdr_fn_entryStateNoAlloc in pre-O2 IR"
+pre_entry_tlab = re.findall(r'[^\n]*@__sdr_tlab_alloc_\w+[^\n]*', m_pre_entry.group(1))
+assert pre_entry_tlab and all(line_has_noinline(c, pre_ni) for c in pre_entry_tlab), (
+    f"entryStateNoAlloc fcLoopDepth==0 TLAB calls MUST keep noinline:\n{m_pre_entry.group(1)}"
+)
+
+m_tlab_def = re.search(r'^define internal fastcc noalias nonnull ptr @__sdr_tlab_alloc_atomic\([^\n]*$', opt_ir, re.M)
+assert m_tlab_def, f"post-O2 IR lost `noalias nonnull ptr` on @__sdr_tlab_alloc_atomic:\n{opt_ir[:4000]}"
+
+m_opt_entry = re.search(r'^(define [^\n]*@"?__sdr_fn_entryStateNoAlloc"?\([^\n]*\{(?:.*?)^\})', opt_ir, re.M | re.S)
+assert m_opt_entry, "missing @__sdr_fn_entryStateNoAlloc in post-O2 IR"
+opt_entry = m_opt_entry.group(1)
+assert not re.search(r'call[^\n]*@"?__sdr_fn_hotStateNoAlloc', opt_entry), f"entryStateNoAlloc should inline hotStateNoAlloc:\n{opt_entry}"
+assert re.search(r'@__sdr_tlab_alloc_atomic\([^\n]*\)', opt_entry), f"expected @__sdr_tlab_alloc_atomic call in entryStateNoAlloc:\n{opt_entry}"
+assert re.search(r'phi i64\b', opt_entry), f"expected register-promoted phi i64 in entryStateNoAlloc:\n{opt_entry}"
+assert "load i64" not in opt_entry, f"unexpected load i64 in post-O2 entryStateNoAlloc (expected register PHI promotion):\n{opt_entry}"
+
+# Verify ThinLTO bitcode runtime attribute compatibility when available
+PYEOF
+"$SIDRA_BIN" --no-project --no-cache -O2 --export entryStateNoAlloc --export entryScannableState --runtime "$SIDRA_RUNTIME" "$TMP_DIR/tlab_noalias_hoist.sdr" -o "$TMP_DIR/tlab_noalias_hoist$EXE_EXT"
+NA_OUT="$("$TMP_DIR/tlab_noalias_hoist$EXE_EXT")"
+if [ "$NA_OUT" != "NA_HOIST:9:5:19900:14399" ]; then
+    echo "FAIL [tlab_noalias_hoist]: got $NA_OUT" >&2
+    exit 1
+fi
+# Force minor/major GC and nursery evacuation every loop iteration under --gc-verify + SIDRA_GC_STRESS
+"$SIDRA_BIN" --no-project --no-cache -O2 --gc-verify --export entryStateNoAlloc --export entryScannableState --runtime "$SIDRA_RUNTIME" "$TMP_DIR/tlab_noalias_hoist.sdr" -o "$TMP_DIR/tlab_noalias_hoist_gcv$EXE_EXT"
+NA_GCV_OUT="$(SIDRA_GC_STRESS=1 SIDRA_GC_STRESS_MAJOR=2 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$TMP_DIR/tlab_noalias_hoist_gcv$EXE_EXT")"
+if [ "$NA_GCV_OUT" != "NA_HOIST:9:5:19900:14399" ]; then
+    echo "FAIL [tlab_noalias_hoist_gcv_stress]: got $NA_GCV_OUT" >&2
     exit 1
 fi
 
