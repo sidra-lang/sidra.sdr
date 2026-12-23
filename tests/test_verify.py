@@ -7185,6 +7185,14 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
             "verified def writesSharedNothing(): Void\n"
             "    modifies nothing\n"
             "= shared <- 1\n"
+            "verified def writeThroughFresh(ext: Cell Int): Void\n"
+            "    modifies ()\n"
+            "= { let box = cell ext; let inner = @box; inner <- 1 }\n"
+            "def writeThroughFreshUnann(ext: Cell Int): Void =\n"
+            "    { let box = cell ext; let inner = @box; inner <- 1 }\n"
+            "verified def readAfterFreshUnann(): Int\n"
+            "    ensures r -> r == 0\n"
+            "= { let ext = cell 0; writeThroughFreshUnann(ext); @ext }\n"
             "verified def badSetOtherInner(outer: Cell (Cell Int), other: Cell (Cell Int)): Void\n"
             "    modifies outer\n"
             "= { let inner = @other; inner <- 1 }\n"
@@ -7197,9 +7205,16 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
         )
         r_p1_2n = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(p1_2_n)])
         assert r_p1_2n.returncode == 1, r_p1_2n.stdout
-        v_p1_2n = {s["fn"]: s["verdict"] for s in json.loads(r_p1_2n.stdout)["fn_summaries"]}
+        d_p1_2n = json.loads(r_p1_2n.stdout)
+        v_p1_2n = {s["fn"]: s["verdict"] for s in d_p1_2n["fn_summaries"]}
         assert v_p1_2n["readsShared"] == "proved", v_p1_2n
         assert v_p1_2n["writesSharedNothing"] == "refuted", v_p1_2n
+        assert v_p1_2n["writeThroughFresh"] == "refuted", v_p1_2n
+        assert any(
+            o["kind"] == "frame_violation" and o["verdict"] == "refuted" and o["fn"] == "writeThroughFresh"
+            for o in d_p1_2n["obligations"]
+        ), d_p1_2n["obligations"]
+        assert v_p1_2n["readAfterFreshUnann"] == "refuted", v_p1_2n
         assert v_p1_2n["badSetOtherInner"] == "refuted", v_p1_2n
         assert v_p1_2n["localOnlyEmpty"] == "proved", v_p1_2n
 
@@ -7213,12 +7228,27 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
             "}\n"
             "def consume(x: Option modifies): Void = ()\n"
             "def retModifies(): Option modifies = None\n"
+            "concept Local a {\n"
+            "    def touch(x: a, c: Cell Int): Void modifies c = c <- 1\n"
+            "}\n"
+            "instance Local Int {}\n"
+            "verified def callTouch(c: Cell Int, d: Cell Int): Int\n"
+            "    requires @d == 5\n"
+            "    ensures r -> r == 5\n"
+            "= {\n"
+            "    touch(0, c);\n"
+            "    @d\n"
+            "}\n"
             "def main(): Void = { consume(retModifies()); putNumber(f()) }\n",
             encoding="utf-8",
             newline="\n",
         )
         r_p1_3 = run([sidra, "run", "--no-project", "--no-cache", str(p1_3_f)])
         assert r_p1_3.returncode == 0 and r_p1_3.stdout.strip() == "7", (r_p1_3.stdout, r_p1_3.stderr)
+        r_p1_3_ver = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(p1_3_f)])
+        assert r_p1_3_ver.returncode == 0 and json.loads(r_p1_3_ver.stdout)["ok"] is True, (
+            r_p1_3_ver.stdout, r_p1_3_ver.stderr
+        )
 
         # P1-4: Nested mutable containers `Map Int (Map Int Int)` & `Vec (Vec Int)` must stay sound
         p1_4_f = tmp / "p3_r1_p1_4_nested.sdr"
