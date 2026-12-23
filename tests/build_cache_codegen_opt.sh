@@ -262,20 +262,31 @@ m_loop = re.search(r'^define [^\n]*@"?__sdr_fn_(?:\$root\.)?loopAlloc"?\([^\n]*\
 assert m_loop and re.search(r'@__sdr_tlab_alloc_\w+\([^\n]*\)\s*$', m_loop.group(1), re.M), f"expected inlineable TLAB call inside loopAlloc while loop:\n{m_loop.group(1) if m_loop else None}"
 PYEOF
 
-    # (a2) ThinLTO multi-CGU capture: passes `-flto=thin`, drops redundant `available_externally`,
-    #      emits `dso_local`, `nosync nofree`, `nocapture readonly`, and separates cache from SIDRA_LTO=0.
-    CAP_LTO_DIR="$TMP_DIR/ir_mcgu_lto"
-    CAP_LTO_ARGS="$TMP_DIR/lto_cc_args.log"
-    cat > "$TMP_DIR/cc_cap_lto.sh" << 'EOF'
+    # (a2) Same wrapper, same output path, same cache dir (no --no-cache):
+    #      Verify `0 -> 0(warm) -> thin -> thin(warm) -> 0(reuse cached CGUs)` cache isolation,
+    #      compile vs link `-flto=thin` flags, `dso_local`/`nosync`/`nofree`, and no `nocapture` on string-cmp.
+    cat > "$TMP_DIR/clang-cap-wrapper.sh" << 'EOF'
 #!/bin/sh
 set -eu
-printf '%s\n' "$*" >> "${CAP_ARGS_LOG}"
 is_ir=0
 ir_src=""
+is_compile=0
+out_path=""
+prev_o=0
 for arg in "$@"; do
+    if [ "$prev_o" -eq 1 ]; then out_path="$arg"; prev_o=0
+    elif [ "$arg" = "-o" ]; then prev_o=1; fi
+    if [ "$arg" = "-c" ]; then is_compile=1; fi
     if [ "$is_ir" -eq 1 ]; then ir_src="$arg"; is_ir=0
     elif [ "$arg" = "ir" ]; then is_ir=1; fi
 done
+if [ -n "${CAP_ARGS_LOG:-}" ]; then
+    if [ "$is_compile" -eq 1 ]; then
+        printf 'COMPILE: %s\n' "$*" >> "$CAP_ARGS_LOG"
+    else
+        printf 'LINK: %s\n' "$*" >> "$CAP_ARGS_LOG"
+    fi
+fi
 if [ -n "$ir_src" ] && [ -n "${CAP_IR_DIR:-}" ]; then
     mkdir -p "$CAP_IR_DIR"
     tmp_ir="$CAP_IR_DIR/cgu_$$_${RANDOM:-0}.ll"
@@ -287,29 +298,161 @@ if [ -n "$ir_src" ] && [ -n "${CAP_IR_DIR:-}" ]; then
         cp "$ir_src" "$tmp_ir"
     fi
 fi
+if [ "${MOCK_LINK_OK:-0}" = "1" ] && [ "$is_compile" -eq 0 ] && [ -n "$out_path" ]; then
+    printf '#!/bin/sh\nexit 0\n' > "$out_path"
+    chmod +x "$out_path"
+    exit 0
+fi
 exec "$REAL_CC" "$@"
 EOF
-    chmod +x "$TMP_DIR/cc_cap_lto.sh"
+    chmod +x "$TMP_DIR/clang-cap-wrapper.sh"
+
     if [ "$UNAME_S" = Darwin ] || command -v ld.lld >/dev/null 2>&1 || [ -x /usr/bin/ld.lld ] || [ -x /usr/local/bin/ld.lld ]; then
-        LTO_STATS="$(cd "$APP" && SIDRA_LTO=thin SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$TMP_DIR/cache_cap" REAL_CC="$CC" CAP_IR_DIR="$CAP_LTO_DIR" CAP_ARGS_LOG="$CAP_LTO_ARGS" CC="$TMP_DIR/cc_cap_lto.sh" "$ABS_SIDRA" build --release --runtime "$ABS_RT" -o "$TMP_DIR/app_cap_lto" 2>&1)"
-        "$PYTHON" - "$CAP_LTO_DIR" "$CAP_LTO_ARGS" "$LTO_STATS" << 'PYEOF'
+        MODE_CACHE="$TMP_DIR/cache_lto_mode"
+        MODE_OUT="$TMP_DIR/app_lto_mode"
+        MODE_WRAP="$TMP_DIR/clang-cap-wrapper.sh"
+
+        # Step 1: SIDRA_LTO=0 cold
+        rm -f "$TMP_DIR/mode1.log"; rm -rf "$TMP_DIR/mode1_ir"
+        M1_STATS="$(cd "$APP" && SIDRA_LTO=0 SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$MODE_CACHE" REAL_CC="$CC" CAP_IR_DIR="$TMP_DIR/mode1_ir" CAP_ARGS_LOG="$TMP_DIR/mode1.log" CC="$MODE_WRAP" "$ABS_SIDRA" build --release --runtime "$ABS_RT" -o "$MODE_OUT" 2>&1)"
+        # Step 2: SIDRA_LTO=0 warm
+        rm -f "$TMP_DIR/mode2.log"
+        M2_STATS="$(cd "$APP" && SIDRA_LTO=0 SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$MODE_CACHE" REAL_CC="$CC" CAP_ARGS_LOG="$TMP_DIR/mode2.log" CC="$MODE_WRAP" "$ABS_SIDRA" build --release --runtime "$ABS_RT" -o "$MODE_OUT" 2>&1)"
+        # Step 3: SIDRA_LTO=thin cold (same wrapper, output, cache dir)
+        rm -f "$TMP_DIR/mode3.log"; rm -rf "$TMP_DIR/mode3_ir"
+        M3_STATS="$(cd "$APP" && SIDRA_LTO=thin SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$MODE_CACHE" REAL_CC="$CC" CAP_IR_DIR="$TMP_DIR/mode3_ir" CAP_ARGS_LOG="$TMP_DIR/mode3.log" CC="$MODE_WRAP" "$ABS_SIDRA" build --release --runtime "$ABS_RT" -o "$MODE_OUT" 2>&1)"
+        # Step 4: SIDRA_LTO=thin warm
+        rm -f "$TMP_DIR/mode4.log"
+        M4_STATS="$(cd "$APP" && SIDRA_LTO=thin SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$MODE_CACHE" REAL_CC="$CC" CAP_ARGS_LOG="$TMP_DIR/mode4.log" CC="$MODE_WRAP" "$ABS_SIDRA" build --release --runtime "$ABS_RT" -o "$MODE_OUT" 2>&1)"
+        # Step 5: SIDRA_LTO=0 after thin (must NOT false-hit thin binary, must reuse cached non-LTO CGUs)
+        rm -f "$TMP_DIR/mode5.log"
+        M5_STATS="$(cd "$APP" && SIDRA_LTO=0 SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$MODE_CACHE" REAL_CC="$CC" CAP_ARGS_LOG="$TMP_DIR/mode5.log" CC="$MODE_WRAP" "$ABS_SIDRA" build --release --runtime "$ABS_RT" -o "$MODE_OUT" 2>&1)"
+
+        "$PYTHON" - "$TMP_DIR" "$M1_STATS" "$M2_STATS" "$M3_STATS" "$M4_STATS" "$M5_STATS" << 'PYEOF'
 import glob, os, re, sys
-files = sorted(glob.glob(os.path.join(sys.argv[1], "*.ll")))
-assert len(files) >= 4, f"expected >= 4 CGUs under ThinLTO, got {len(files)}"
-ir = "\n".join(open(f, encoding="utf-8").read() for f in files)
-args_log = open(sys.argv[2], encoding="utf-8").read()
-stats = sys.argv[3]
-assert "project_hit=1" not in stats, f"ThinLTO build must not false-hit SIDRA_LTO=0 cache: {stats}"
-assert "-flto=thin" in args_log, f"expected -flto=thin passed to compiler/linker:\n{args_log}"
-assert not re.search(r'^define available_externally\b', ir, re.M), "ThinLTO CGU IR must not emit redundant available_externally copies"
-assert re.search(r'^define dso_local hidden fastcc\b', ir, re.M), "expected dso_local hidden fastcc in ThinLTO multi-CGU IR"
-assert re.search(r'^declare dso_local fastcc\b', ir, re.M), "expected declare dso_local fastcc in ThinLTO multi-CGU IR"
-assert re.search(r'willreturn memory\(none\) nosync nofree', ir), "expected nosync nofree on pure acyclic functions"
-assert re.search(r'^define internal i64 @__sdr_str_hash_len\(ptr nocapture readonly %s\) nounwind willreturn memory\(argmem: read\) nosync nofree', ir, re.M), "expected nocapture readonly nosync nofree on __sdr_str_hash_len"
-assert re.search(r'^declare i64 @strlen\(ptr nocapture readonly\) nounwind willreturn memory\(argmem: read\) nosync nofree', ir, re.M), "expected nocapture readonly nosync nofree on @strlen"
-assert re.search(r'^declare i32 @sdr_str_cmp_len\(ptr nocapture readonly, ptr nocapture readonly\) nounwind willreturn memory\(argmem: read\) nosync nofree', ir, re.M), "expected nocapture readonly nosync nofree on @sdr_str_cmp_len"
+tmp, s1, s2, s3, s4, s5 = sys.argv[1:7]
+def read_opt(p):
+    return open(p, encoding="utf-8").read() if os.path.exists(p) else ""
+def split_phases(txt):
+    comp = [l for l in txt.splitlines() if l.startswith("COMPILE: ")]
+    link = [l for l in txt.splitlines() if l.startswith("LINK: ")]
+    return comp, link
+
+c1, l1 = split_phases(read_opt(f"{tmp}/mode1.log"))
+c2, l2 = split_phases(read_opt(f"{tmp}/mode2.log"))
+c3, l3 = split_phases(read_opt(f"{tmp}/mode3.log"))
+c4, l4 = split_phases(read_opt(f"{tmp}/mode4.log"))
+c5, l5 = split_phases(read_opt(f"{tmp}/mode5.log"))
+
+assert "project_hit=1" not in s1 and len(c1) >= 4 and len(l1) == 1, f"step1 cold LTO=0 failed: {s1} {c1} {l1}"
+assert all("-flto=thin" not in x for x in c1 + l1), f"step1 LTO=0 must omit -flto=thin: {c1} {l1}"
+
+assert "project_hit=1" in s2 and not c2 and not l2, f"step2 warm LTO=0 should hit project cache: {s2}"
+
+assert "project_hit=1" not in s3 and len(c3) >= 4 and len(l3) == 1, f"step3 LTO=thin must miss cache and recompile CGUs: {s3} {c3} {l3}"
+assert all("-flto=thin" in x for x in c3) and "-flto=thin" in l3[0], f"step3 ThinLTO must pass -flto=thin on compile and link: {c3} {l3}"
+
+assert "project_hit=1" in s4 and not c4 and not l4, f"step4 warm ThinLTO should hit project cache: {s4}"
+
+assert "project_hit=1" not in s5 and "cgu_miss=0" in s5 and not c5 and len(l5) == 1, f"step5 LTO=0 after thin must relink reusing cached CGUs: {s5} {c5} {l5}"
+assert "-flto=thin" not in l5[0], f"step5 LTO=0 link must omit -flto=thin: {l5}"
+
+ir1 = "\n".join(open(f, encoding="utf-8").read() for f in sorted(glob.glob(f"{tmp}/mode1_ir/*.ll")))
+assert re.search(r'^define available_externally hidden fastcc\b', ir1, re.M), "LTO=0 IR must emit available_externally"
+
+ir3 = "\n".join(open(f, encoding="utf-8").read() for f in sorted(glob.glob(f"{tmp}/mode3_ir/*.ll")))
+assert not re.search(r'^define available_externally\b', ir3, re.M), "ThinLTO CGU IR must not emit redundant available_externally copies"
+assert re.search(r'^define dso_local hidden fastcc\b', ir3, re.M), "expected dso_local hidden fastcc in ThinLTO multi-CGU IR"
+assert re.search(r'^declare dso_local fastcc\b', ir3, re.M), "expected declare dso_local fastcc in ThinLTO multi-CGU IR"
+assert re.search(r'willreturn memory\(none\) nosync nofree', ir3), "expected nosync nofree on pure acyclic functions"
+assert re.search(r'^define internal i64 @__sdr_str_hash_len\(ptr nocapture readonly %s\) nounwind willreturn memory\(argmem: read\) nosync nofree', ir3, re.M), "expected nocapture readonly nosync nofree on __sdr_str_hash_len"
+assert re.search(r'^declare i64 @strlen\(ptr nocapture readonly\) nounwind willreturn memory\(argmem: read\) nosync nofree', ir3, re.M), "expected nocapture readonly nosync nofree on @strlen"
+assert re.search(r'^declare i32 @sdr_str_cmp_len\(ptr readonly, ptr readonly\) nounwind willreturn memory\(argmem: read\) nosync nofree', ir3, re.M), "expected readonly (without nocapture) nosync nofree on @sdr_str_cmp_len"
+for bad_re in [
+    r'^declare i32 @sdr_str_cmp_len\([^\n]*nocapture',
+    r'^declare i32 @sdr_str_cmp\([^\n]*nocapture',
+    r'^define internal i1 @__sdr_str_eq_len\([^\n]*nocapture',
+]:
+    assert not re.search(bad_re, ir3, re.M), f"string comparison helper must NOT carry nocapture: {bad_re}"
+PYEOF
+
+        # Step 6: Runtime auto-discovery (no --runtime, SIDRA_RUNTIME unset):
+        #   - Install with sibling libsidra_runtime_bc.a selects that sibling over decoy SIDRA_HOME.
+        #   - Install with only libsidra_runtime.a MUST NOT hijack decoy SIDRA_HOME/lib/libsidra_runtime_bc.a.
+        DECOY_HOME="$TMP_DIR/decoy_sidra_home"
+        mkdir -p "$DECOY_HOME/lib"
+        cp "$ABS_RT" "$DECOY_HOME/lib/libsidra_runtime_bc.a"
+
+        INST_WITH_BC="$TMP_DIR/rt_inst_with_bc"
+        mkdir -p "$INST_WITH_BC/bin" "$INST_WITH_BC/lib"
+        cp "$ABS_SIDRA" "$INST_WITH_BC/bin/sidra"
+        cp "$ABS_RT" "$INST_WITH_BC/lib/libsidra_runtime.a"
+        cp "$ABS_RT" "$INST_WITH_BC/lib/libsidra_runtime_bc.a"
+        rm -f "$TMP_DIR/rt_with_bc.log"
+        (cd "$APP" && env -u SIDRA_RUNTIME SIDRA_HOME="$DECOY_HOME" SIDRA_LTO=thin SIDRA_CACHE_DIR="$TMP_DIR/cache_rt_a" REAL_CC="$CC" CAP_ARGS_LOG="$TMP_DIR/rt_with_bc.log" CC="$MODE_WRAP" MOCK_LINK_OK=1 "$INST_WITH_BC/bin/sidra" build --release -o "$TMP_DIR/app_rt_a")
+
+        INST_NO_BC="$TMP_DIR/rt_inst_no_bc"
+        mkdir -p "$INST_NO_BC/bin" "$INST_NO_BC/lib"
+        cp "$ABS_SIDRA" "$INST_NO_BC/bin/sidra"
+        cp "$ABS_RT" "$INST_NO_BC/lib/libsidra_runtime.a"
+        rm -f "$TMP_DIR/rt_no_bc.log"
+        (cd "$APP" && env -u SIDRA_RUNTIME SIDRA_HOME="$DECOY_HOME" SIDRA_LTO=thin SIDRA_CACHE_DIR="$TMP_DIR/cache_rt_b" REAL_CC="$CC" CAP_ARGS_LOG="$TMP_DIR/rt_no_bc.log" CC="$MODE_WRAP" MOCK_LINK_OK=1 "$INST_NO_BC/bin/sidra" build --release -o "$TMP_DIR/app_rt_b")
+
+        "$PYTHON" - "$TMP_DIR" "$INST_WITH_BC" "$INST_NO_BC" "$DECOY_HOME" << 'PYEOF'
+import os, sys
+tmp, inst_bc, inst_no_bc, decoy = sys.argv[1:5]
+link_bc = [l for l in open(f"{tmp}/rt_with_bc.log").read().splitlines() if l.startswith("LINK: ")][0]
+link_nobc = [l for l in open(f"{tmp}/rt_no_bc.log").read().splitlines() if l.startswith("LINK: ")][0]
+bc_real = os.path.realpath(f"{inst_bc}/lib/libsidra_runtime_bc.a")
+nobc_real = os.path.realpath(f"{inst_no_bc}/lib/libsidra_runtime.a")
+decoy_real = os.path.realpath(decoy)
+assert (bc_real in link_bc or f"{inst_bc}/lib/libsidra_runtime_bc.a" in link_bc), f"expected sibling bc archive selected: {link_bc}"
+assert decoy not in link_bc and decoy_real not in link_bc, f"must not pick decoy bc archive: {link_bc}"
+assert (nobc_real in link_nobc or f"{inst_no_bc}/lib/libsidra_runtime.a" in link_nobc), f"expected same-install native archive: {link_nobc}"
+assert decoy not in link_nobc and decoy_real not in link_nobc and "libsidra_runtime_bc.a" not in link_nobc, f"must not hijack decoy bc archive from another install: {link_nobc}"
 PYEOF
     fi
+
+    # Step 7: Explicit non-LLD linker flags (`--ld-path=...`, `--ld-path ...`, `-fuse-ld=/abs/ld.bfd`,
+    #         and `-fuse-ld=lld` overridden by `--ld-path=/usr/bin/ld.bfd`) must disable ThinLTO,
+    #         omit auto `-fuse-ld=lld`, and omit `--icf=safe`.
+    "$PYTHON" - "$APP" "$TMP_DIR" "$ABS_SIDRA" "$ABS_RT" "$CC" "$TMP_DIR/clang-cap-wrapper.sh" << 'PYEOF'
+import os, shutil, subprocess, sys
+app, tmp, sidra, rt, real_cc, wrap = sys.argv[1:7]
+cases = [
+    ("ldpath_eq",   '["--ld-path=/usr/bin/ld.bfd"]'),
+    ("ldpath_sep",  '["--ld-path", "/usr/bin/ld.bfd"]'),
+    ("fuseld_abs",  '["-fuse-ld=/usr/bin/ld.bfd"]'),
+    ("ldpath_wins", '["-fuse-ld=lld", "--ld-path=/usr/bin/ld.bfd"]'),
+]
+base_toml = open(f"{app}/sidra.toml", encoding="utf-8").read()
+for name, flags in cases:
+    case_dir = f"{tmp}/ld_case_{name}"
+    if os.path.exists(case_dir):
+        shutil.rmtree(case_dir)
+    shutil.copytree(app, case_dir)
+    with open(f"{case_dir}/sidra.toml", "w", encoding="utf-8") as f:
+        f.write(base_toml + f"\n[target.native]\nlink_flags = {flags}\n")
+    log_p = f"{tmp}/ld_case_{name}.log"
+    if os.path.exists(log_p):
+        os.remove(log_p)
+    env = dict(os.environ, SIDRA_LTO="thin", SIDRA_CACHE_DIR=f"{tmp}/cache_ld_{name}",
+               REAL_CC=real_cc, CAP_ARGS_LOG=log_p, CC=wrap, MOCK_LINK_OK="1")
+    r = subprocess.run([sidra, "build", "--release", "--no-cache", "--runtime", rt, "-o", f"{tmp}/out_ld_{name}"],
+                       cwd=case_dir, env=env, capture_output=True, text=True)
+    assert r.returncode == 0, f"{name} failed: {r.stderr}"
+    log = open(log_p, encoding="utf-8").read()
+    comp = [l for l in log.splitlines() if l.startswith("COMPILE: ")]
+    link = [l for l in log.splitlines() if l.startswith("LINK: ")]
+    assert comp and len(link) == 1, f"{name} missing compile/link logs: {log}"
+    assert all("-flto=thin" not in l for l in comp + link), f"{name} must disable ThinLTO: {comp} {link}"
+    assert "--icf=safe" not in link[0], f"{name} must omit --icf=safe: {link[0]}"
+    # Verify driver did not inject an extra `-fuse-ld=lld` ahead of user's flags
+    if name != "ldpath_wins":
+        assert "-fuse-ld=lld" not in link[0], f"{name} must not inject -fuse-ld=lld: {link[0]}"
+    else:
+        assert link[0].count("-fuse-ld=lld") == 1, f"{name} must not inject duplicate -fuse-ld=lld: {link[0]}"
+PYEOF
 
     # (a3) Freestanding pure cyclic recursive function gets `memory(none) nosync nofree` WITHOUT `willreturn`,
     #      an acyclic caller must NOT inherit `willreturn`, and trapping recursion (`%`) stays impure.

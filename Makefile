@@ -40,7 +40,7 @@ ifeq ($(OS),Windows_NT)
   HOST_PTHREAD :=
   EXE_EXT      := .exe
   AR           ?= llvm-ar
-  BC_AR        ?= $(AR)
+  BC_AR        ?= $(shell if command -v lld-link >/dev/null 2>&1 || command -v lld >/dev/null 2>&1; then echo $(AR); fi)
   PYTHON       ?= $(shell command -v python3 >/dev/null 2>&1 && echo python3 || echo python)
 else ifeq ($(UNAME_S),Darwin)
   HOST_OS      := darwin
@@ -64,7 +64,7 @@ else
   HOST_PTHREAD := -pthread
   EXE_EXT      :=
   AR           ?= ar
-  BC_AR        ?= $(shell for c in llvm-ar llvm-ar-20 llvm-ar-19 llvm-ar-18; do if command -v $$c >/dev/null 2>&1; then echo $$c; break; fi; done)
+  BC_AR        ?= $(shell if command -v ld.lld >/dev/null 2>&1 || [ -x /usr/bin/ld.lld ] || [ -x /usr/local/bin/ld.lld ]; then for c in llvm-ar llvm-ar-20 llvm-ar-19 llvm-ar-18; do if command -v $$c >/dev/null 2>&1; then echo $$c; break; fi; done; fi)
   PYTHON       ?= python3
 endif
 
@@ -238,7 +238,7 @@ $(BUILD_DIR)/stage2.ll: $(BUILD_DIR)/sidra1$(EXE_EXT) $(COMPILER_SRCS) sidra.tom
 	$(BUILD_DIR)/sidra1$(EXE_EXT) build -e -o $(BUILD_DIR)/stage2.ll
 
 $(BUILD_DIR)/sidra2$(EXE_EXT): $(BUILD_DIR)/sidra1$(EXE_EXT) $(RUNTIME_LIB) $(if $(BC_AR),$(RUNTIME_BC_LIB),) $(COMPILER_SRCS) sidra.toml sidra.lock
-	$(HOST_ENV) CC="$(CC)" $(BUILD_DIR)/sidra1$(EXE_EXT) build --runtime $(if $(BC_AR),$(RUNTIME_BC_LIB),$(RUNTIME_LIB)) -O2 -o $(BUILD_DIR)/sidra2$(EXE_EXT)
+	env -u SIDRA_RUNTIME $(HOST_ENV) CC="$(CC)" $(BUILD_DIR)/sidra1$(EXE_EXT) build -O2 -o $(BUILD_DIR)/sidra2$(EXE_EXT)
 
 stage3: $(BUILD_DIR)/sidra3$(EXE_EXT)
 
