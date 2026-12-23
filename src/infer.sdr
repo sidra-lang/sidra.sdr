@@ -5926,6 +5926,199 @@ def checkTypeInvImmutableExpr(
     _ -> tryEachChild(f, c -> checkTypeInvImmutableExpr(ctx, bindName, mutTopVals, readsMutSet, c, bound)),
 }
 
+def typeReachesAnyInvAdtInfer(
+    ctx: InferCtx,
+    adtInvs: Map String (List TypeInvMeta),
+    targetModOpt: Option String,
+    ty: Type,
+    visited: List String
+): Option String = {
+    let z = zonkType(ctx.subst, ty);
+    match z {
+        TyVoid -> None,
+        TyVar(_) -> None,
+        TyFresh(_) -> None,
+        TyArr(_, _, _, _) -> None,
+        TyTuple(es) -> findMap(es, e -> typeReachesAnyInvAdtInfer(ctx, adtInvs, targetModOpt, e, visited)),
+        _ -> {
+            let (head, args) = unrollTyComp(z, Nil);
+            match findMap(args, a -> typeReachesAnyInvAdtInfer(ctx, adtInvs, targetModOpt, a, visited)) {
+                Some(hit) -> Some(hit),
+                None -> match head {
+                    TyCon(adtNm) -> {
+                        let matchesMod = match targetModOpt {
+                            None -> true,
+                            Some(m) -> modulePrefixOf(adtNm) == m,
+                        };
+                        if (matchesMod && mapContains(adtInvs, adtNm)) Some(adtNm)
+                        else if (listContainsStr(visited, adtNm)) None
+                        else match ctxGetAdt(ctx, adtNm) {
+                            Some(info) -> {
+                                let nextVis = Cons(adtNm, visited);
+                                let sub = buildPairMap(info.typeParams, args);
+                                findMap(info.variants, (vi: VariantInfo) ->
+                                    findMap(vi.fieldTypes, ft ->
+                                        typeReachesAnyInvAdtInfer(ctx, adtInvs, targetModOpt, applyExplicitSubst(ft, sub), nextVis)
+                                    )
+                                )
+                            },
+                            None -> None,
+                        }
+                    },
+                    _ -> None,
+                },
+            }
+        },
+    }
+}
+
+def checkOpaqueInvariantFrontendRules(
+    ctx: InferCtx,
+    defs: List Def,
+    skipDefs: Map String Bool,
+    adtInvs: Map String (List TypeInvMeta),
+    errsOutRev: Cell (List String)
+): Void =
+    if (mapLen(adtInvs) == 0) ()
+    else {
+        let userDefSet: Map String Bool = mapWithCapacity(listLen(defs));
+        let defByIdent: Map String Def = mapWithCapacity(listLen(defs));
+        let directCalls: Map String (List (String, Span)) = mapNew();
+        forEach(defs, (d: Def) -> match d.item {
+            ItForm(f) -> {
+                mapInsert(userDefSet, d.ident, true);
+                mapInsert(defByIdent, d.ident, d);
+                let csRev: Cell (List (String, Span)) = cell Nil;
+                walkFormScoped(f, boundMapFromList(Nil), mkScopeOpts(false, false, CwOuter), (node, bnd) -> {
+                    match node.node {
+                        ExApply(callee, _) -> match callee.node {
+                            ExVar(nm) if (!boundMapIsBound(bnd, nm)) -> csRev <- Cons((nm, node.pos), @csRev),
+                            _ -> (),
+                        },
+                        _ -> (),
+                    };
+                    SaContinue
+                });
+                mapInsert(directCalls, d.ident, listRev(@csRev))
+            },
+            ItExtern(_, _, _, _) -> {
+                mapInsert(userDefSet, d.ident, true);
+                mapInsert(defByIdent, d.ident, d)
+            },
+            _ -> (),
+        });
+
+        // P1-1: Reject `arrayNewZeroed` in non-stdlib user code when the element type reaches
+        // any `pub opaque data` carrying a type-level `invariant`.
+        let zeroedShadowed = mapContains(userDefSet, "arrayNewZeroed");
+        if (!zeroedShadowed) {
+            forEach(defs, (d: Def) -> match d.item {
+                ItForm(f) if (!mapContains(skipDefs, d.ident) && d.dpos.fileId > 0 && !diagIsBuiltinFile(d.dpos.fileId)) ->
+                    walkFormScoped(f, boundMapFromList(Nil), mkScopeOpts(false, false, CwOuter), (node, bnd) -> {
+                        match node.node {
+                            ExApply(callee, _) -> match callee.node {
+                                ExVar("arrayNewZeroed") if (!boundMapIsBound(bnd, "arrayNewZeroed")) ->
+                                    match zonkType(ctx.subst, schemeBody(node.ty)) {
+                                        TyComp(TyCon("MutArray"), elemTy) ->
+                                            match typeReachesAnyInvAdtInfer(ctx, adtInvs, None, elemTy, Nil) {
+                                                Some(adtNm) -> errsOutRev <- Cons(formatSpanDiagHint(
+                                                    "Type error",
+                                                    node.pos,
+                                                    "cannot zero-initialize `MutArray " + typeToString(elemTy) + "` with `arrayNewZeroed`: type reaches `pub opaque data " + prettySymbolName(adtNm) + "` which has a type-level `invariant`",
+                                                    "use `arrayNew(len, initVal)` with a valid value instead"
+                                                ), @errsOutRev),
+                                                None -> (),
+                                            },
+                                        _ -> (),
+                                    },
+                                _ -> (),
+                            },
+                            _ -> (),
+                        };
+                        SaContinue
+                    }),
+                _ -> (),
+            })
+        };
+
+        // P1-3: Reject type-level `invariant` of `T` calling (directly or transitively) any
+        // boundary function (`pub def`, `extern`, concept instance, or external module function)
+        // whose parameter types reach `T` (prevents circular self-proof and verifier re-entrancy).
+        let isBoundaryFn = (cd: Def) ->
+            match cd.item {
+                ItExtern(_, _, _, _) -> true,
+                ItForm(_) ->
+                    match cd.vis { VisPublic -> true, VisPrivate -> false }
+                    || hasAttrExport(cd.attrs)
+                    || hasAttrCtor(cd.attrs)
+                    || strStartsWith(cd.ident, "__inst_"),
+                _ -> false,
+            };
+        let defParamTypes = (cd: Def) -> match cd.item {
+            ItForm(cf) -> match zonkType(ctx.subst, schemeBody(cf.ty)) {
+                TyArr(_, _, ps, _) -> ps,
+                _ -> Nil,
+            },
+            ItExtern(_, scm, _, _) -> match zonkType(ctx.subst, schemeBody(scm)) {
+                TyArr(_, _, ps, _) -> ps,
+                _ -> Nil,
+            },
+            _ -> Nil,
+        };
+        let invFnToAdt: Map String String = mapNew();
+        forEach(vecToList(mapKeys(adtInvs)), adtNm ->
+            forEach(mapGet(adtInvs, adtNm), (metas: List TypeInvMeta) ->
+                forEach(metas, (tim: TypeInvMeta) -> mapInsert(invFnToAdt, tim.timFn, adtNm))
+            )
+        );
+        forEach(defs, (d: Def) ->
+            if (!mapContains(skipDefs, d.ident) && isTypeInvFnName(d.ident)) {
+                forEach(mapGet(invFnToAdt, d.ident), adtNm -> {
+                    let adtMod = modulePrefixOf(adtNm);
+                    let visited: Map String Bool = mapNew();
+                    mapInsert(visited, d.ident, true);
+                    let reported = cell false;
+                    let work: Cell (List (String, Span)) = cell (mapGet(directCalls, d.ident) ?? Nil);
+                    while (!@reported && match @work { Nil -> false, _ -> true }) {
+                        match @work {
+                            Nil -> (),
+                            Cons((calleeNm, callSp), rest) -> {
+                                work <- rest;
+                                if (!mapContains(visited, calleeNm)) {
+                                    mapInsert(visited, calleeNm, true);
+                                    forEach(mapGet(defByIdent, calleeNm), (cd: Def) -> {
+                                        let cMod = mapGet(ctx.mutDefModOwner, calleeNm) ?? modulePrefixOf(calleeNm);
+                                        let assumesAtEntry = cMod != adtMod || isBoundaryFn(cd);
+                                        if (assumesAtEntry && any(defParamTypes(cd), pt ->
+                                            match typeReachesAnyInvAdtInfer(ctx, adtInvs, Some(adtMod), pt, Nil) {
+                                                Some(hitAdt) -> hitAdt == adtNm,
+                                                None -> false,
+                                            }
+                                        )) {
+                                            reported <- true;
+                                            errsOutRev <- Cons(formatSpanDiagHint(
+                                                "Contract error",
+                                                callSp,
+                                                "type-level `invariant` of `" + prettySymbolName(adtNm) + "` cannot call boundary function `" + prettySymbolName(calleeNm) + "` taking `" + prettySymbolName(adtNm) + "`",
+                                                "make `" + prettySymbolName(calleeNm) + "` private, or pass immutable fields directly (e.g. `checkVal(p.v)`) so the invariant does not depend on a boundary that assumes it"
+                                            ), @errsOutRev)
+                                        } else {
+                                            forEach(mapGet(directCalls, calleeNm), nextCalls ->
+                                                forEach(nextCalls, ((nc, _)) ->
+                                                    if (!mapContains(visited, nc)) work <- Cons((nc, callSp), @work)
+                                                )
+                                            )
+                                        }
+                                    })
+                                }
+                            },
+                        }
+                    }
+                })
+            }
+        )
+    }
+
 def checkAllContractPurityWithCache(ctx: InferCtx, defs: List Def, skipDefs: Map String Bool, ccOpt: Option CheckCacheCtx, errsOutRev: Cell (List String)): Map String Bool = {
     let needCachePurity = match ccOpt { Some(_) -> true, None -> false };
     let hasTypeInvs = any(defs, (d: Def) -> !mapContains(skipDefs, d.ident) && isTypeInvFnName(d.ident));
@@ -11146,24 +11339,26 @@ def synthesizeTypeInvariantDefs(ctx: InferCtx, rawDefs: List Def): (List Def, Ma
                         idxCell <- idx + 1;
                         let invFnName = fnPrefix + "__sdr_type_inv$" + shortNm + "$" + intToStr(idx);
                         mapInsert(ctx.mutDefModOwner, invFnName, modPfx);
-                        let absForm = Form {
-                            pos: ic.tiSpan,
-                            ty: ScmSlot,
-                            annot: Some(invScm),
-                            node: ExAbs(
-                                [VarDecl { vname: ic.tiBind, vscm: ScmSlot }],
-                                None,
-                                None,
-                                ic.tiExpr
-                            ),
+                        if (d.dpos.fileId != -1) {
+                            let absForm = Form {
+                                pos: ic.tiSpan,
+                                ty: ScmSlot,
+                                annot: Some(invScm),
+                                node: ExAbs(
+                                    [VarDecl { vname: ic.tiBind, vscm: ScmSlot }],
+                                    None,
+                                    None,
+                                    ic.tiExpr
+                                ),
+                            };
+                            synthRev <- Cons(Def {
+                                ident: invFnName,
+                                dpos: ic.tiSpan,
+                                vis: VisPrivate,
+                                attrs: [AttrDerived],
+                                item: ItForm(absForm),
+                            }, @synthRev)
                         };
-                        synthRev <- Cons(Def {
-                            ident: invFnName,
-                            dpos: ic.tiSpan,
-                            vis: VisPrivate,
-                            attrs: [AttrDerived],
-                            item: ItForm(absForm),
-                        }, @synthRev);
                         metasRev <- Cons(TypeInvMeta {
                             timAdt: d.ident,
                             timFn: invFnName,
@@ -14106,6 +14301,7 @@ def inferProgramPass6And7(
         }
     });
     let impureSet = checkAllContractPurityWithCache(ctx, listAppend(finalDefs, validatedDefaultDefs), puritySkipDefs, ccOpt, extraErrsRev);
+    checkOpaqueInvariantFrontendRules(ctx, finalDefs, puritySkipDefs, adtInvs, extraErrsRev);
     let orderedErrsRev: Cell (List String) = cell Nil;
     let ei = cell 0;
     while (@ei < totalAllDefs) {

@@ -21,16 +21,16 @@ use ast.{
     binOpConceptMethod, unOpConceptMethod,
     VarDecl,
     patBoundNames,
-    Span, emptySpan, prettySymbolName, prettyType,
+    Span, emptySpan, prettySymbolName, prettyType, typeToString,
     Plate, eachChild, anyChild, mapChildren
 }
 use infer.{
     AdtInfo, VariantInfo, TypeInvMeta, isTypeInvFnName, InstanceInfo,
     mangleType, applyExplicitSubst, buildPairMap, canMatchInstancePatList, matchInstancePatList
 }
-use infer.unify.{InferCtx, newConcreteQueryInferCtx, instancesForConcept, substLen}
+use infer.unify.{InferCtx, newConcreteQueryInferCtx, instancesForConcept, substLen, modulePrefixOf}
 use infer.concepts.{checkConcreteConstraintSatisfied}
-use diag.{diagGetFile, formatSpanDiagHint}
+use diag.{diagGetFile, diagIsBuiltinFile, formatSpanDiagHint}
 use core.ir.{
     ClosureSpec, TaggedTerm, CoreArm,
     TmLit, TmVar, TmGlobalVar,
@@ -917,8 +917,10 @@ def materializeSpecialization(ctx: KCtx, inst: Instantiation): List String =
                         Some(clsDef) -> {
                             let specClsId = cid + suffix;
                             let specCls = buildSpecializedFunDef(clsDef, specClsId, sub, fnRename, inst.instFn, rootSpecTy);
+                            let ownerMod = mapGet(ctx.kFnModOwner, cid) ?? (mapGet(ctx.kFnModOwner, inst.instFn) ?? modulePrefixOf(inst.instFn));
                             mapInsert(ctx.kTopDirect, specClsId, specClsId);
                             mapInsert(ctx.kLiftedFnSet, specClsId, true);
+                            mapInsert(ctx.kFnModOwner, specClsId, ownerMod);
                             mapInsert(ctx.kGlobalFns, specClsId, specCls);
                             mapInsert(ctx.kMonoClsOwner, specClsId, inst.instMangled);
                             forEach(activeReplCtx(ctx), ((rctx, _)) -> {
@@ -936,8 +938,10 @@ def materializeSpecialization(ctx: KCtx, inst: Instantiation): List String =
                 });
 
                 let specFn = buildSpecializedFunDef(orig, inst.instMangled, sub, fnRename, inst.instFn, rootSpecTy);
+                let instOwnerMod = mapGet(ctx.kFnModOwner, inst.instFn) ?? modulePrefixOf(inst.instFn);
                 mapInsert(ctx.kInstantiatedPoly, inst.instFn, true);
                 mapInsert(ctx.kOrigFnNames, inst.instMangled, inst.instFn);
+                mapInsert(ctx.kFnModOwner, inst.instMangled, instOwnerMod);
                 if (mapContains(ctx.kVerifiedFns, inst.instFn)) {
                     mapInsert(ctx.kVerifiedFns, inst.instMangled, true)
                 };
@@ -1855,6 +1859,80 @@ pub def runMonomorphizationWorklist(ctx: KCtx): (Map String FunDef, List String,
                     drainWorklist()
                 },
             }
+        }
+    };
+
+    // P1-1 polymorphic defense: reject concrete `arrayNewZeroed` in user files when the element
+    // type reaches any `pub opaque data` with a type-level `invariant` (e.g. via polymorphic wrapper).
+    if (mapLen(ctx.kAdtInvs) > 0
+        && !mapContains(ctx.kGlobalFns, "arrayNewZeroed")
+        && !mapContains(ctx.kExterns, "arrayNewZeroed")) {
+        let coreTypeReachesInvAdt = (rawTy: Type, visited: List String) -> {
+            let ty = defaultPhantomType(rawTy);
+            match ty {
+                TyVoid -> None,
+                TyVar(_) -> None,
+                TyFresh(_) -> None,
+                TyArr(_, _, _, _) -> None,
+                TyTuple(es) -> findMap(es, e -> coreTypeReachesInvAdt(e, visited)),
+                _ -> {
+                    let (hOpt, targs) = adtHeadAndArgs(ty);
+                    match findMap(targs, ta -> coreTypeReachesInvAdt(ta, visited)) {
+                        Some(hit) -> Some(hit),
+                        None -> match hOpt {
+                            Some(adtNm) ->
+                                if (mapContains(ctx.kAdtInvs, adtNm)) Some(adtNm)
+                                else if (listContainsStr(visited, adtNm)) None
+                                else match mapGet(ctx.kAdtReg, adtNm) {
+                                    Some(ai) -> {
+                                        let sub = buildPairMap(ai.typeParams, targs);
+                                        let nextVis = Cons(adtNm, visited);
+                                        findMap(ai.variants, (vi: VariantInfo) ->
+                                            findMap(vi.fieldTypes, ft ->
+                                                coreTypeReachesInvAdt(applyExplicitSubst(ft, sub), nextVis)
+                                            )
+                                        )
+                                    },
+                                    None -> None,
+                                },
+                            None -> None,
+                        },
+                    }
+                },
+            }
+        };
+        let checkZeroedInTerm = (tm: TaggedTerm) ->
+            match @ctx.kErr {
+                Some(_) -> (),
+                None -> {
+                    match tm.tnode {
+                        TmApplyDir(vd, _) if (vd.vname == "arrayNewZeroed" && tm.tspan.fileId > 0 && !diagIsBuiltinFile(tm.tspan.fileId)) ->
+                            match defaultPhantomType(schemeBody(tm.tscm)) {
+                                TyComp(TyCon("MutArray"), elemTy) ->
+                                    forEach(coreTypeReachesInvAdt(elemTy, Nil), adtNm ->
+                                        ctx.kErr <- Some(formatSpanDiagHint(
+                                            "Type error",
+                                            tm.tspan,
+                                            "cannot zero-initialize `MutArray " + typeToString(elemTy) + "` with `arrayNewZeroed`: type reaches `pub opaque data " + prettySymbolName(adtNm) + "` which has a type-level `invariant`",
+                                            "use `arrayNew(len, initVal)` with a valid value instead"
+                                        ))
+                                    ),
+                                _ -> (),
+                            },
+                        _ -> (),
+                    };
+                    eachChild(tm, checkZeroedInTerm)
+                },
+            };
+        forEach(newGlobals, (g: GlobalValDef) -> checkZeroedInTerm(g.gvInit));
+        let idxZ = cell 0;
+        let nAllZ = vecLen(ctx.kAllFnNames);
+        while (@idxZ < nAllZ && match @ctx.kErr { None -> true, Some(_) -> false }) {
+            let fnm = vecGetOr(ctx.kAllFnNames, @idxZ, "");
+            if (mapContains(processed, fnm)) {
+                forEach(mapGet(ctx.kGlobalFns, fnm), (fd: FunDef) -> checkZeroedInTerm(fd.fnBody))
+            };
+            idxZ <- @idxZ + 1
         }
     };
 

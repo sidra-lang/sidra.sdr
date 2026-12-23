@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -6256,6 +6257,253 @@ def test_verify_v2_phase2_type_invariants(sidra: str, runtime: str, z3_bin: str)
         assert r_sh.returncode == 1, r_sh.stdout
         v_sh = {s["fn"]: s["verdict"] for s in json.loads(r_sh.stdout)["fn_summaries"]}
         assert v_sh["useBad"] == "refuted", f"shadowed local isFinite must not act as builtin std.math.isFinite: {v_sh}"
+
+        # 8. Round 1 review regressions (P1-1..P1-4 & P2-1):
+        # 8a (P1-1): `arrayNewZeroed` statically forbidden on types reaching any invariant-bearing opaque ADT
+        # (cold check, warm `.sdri` check, and polymorphic wrapper at mono/verify), while stdlib `Vec Pos` still works.
+        p1_proj = tmp / "r1_p1_zeroed"
+        (p1_proj / "src").mkdir(parents=True)
+        (p1_proj / "sidra.toml").write_text('[package]\nname = "r1_p1"\nversion = "0.1.0"\n', encoding="utf-8", newline="\n")
+        (p1_proj / "src" / "m.sdr").write_text(
+            "pub opaque data Pos(Int)\n"
+            "    invariant p -> match p { Pos(v) -> v > 0 }\n"
+            "pub def mk(v: Int): Option Pos = if (v > 0) Some(Pos(v)) else None\n"
+            "pub def value(p: Pos): Int\n"
+            "    ensures r -> r > 0\n"
+            "= match p { Pos(v) -> v }\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (p1_proj / "src" / "main.sdr").write_text(
+            "use m.{Pos, mk, value}\n"
+            "use std.vec.{Vec, vecNew, vecPush, vecGetOr}\n"
+            "def main(): Void = {\n"
+            "    let xs: Vec Pos = vecNew();\n"
+            "    match mk(5) { Some(p) -> { vecPush(xs, p); let _ = value(vecGetOr(xs, 0, p)); () }, None -> () }\n"
+            "}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        # First pass warms `.sdri` cache and proves stdlib `Vec Pos` still works
+        assert run([sidra, "check"], cwd=p1_proj).returncode == 0
+        # Now edit consumer to call `arrayNewZeroed(1): MutArray Pos` and verify warm `.sdri` rejects it
+        (p1_proj / "src" / "main.sdr").write_text(
+            "use m.{Pos, value}\n"
+            "verified def zeroedArr(): Bool\n"
+            "    ensures r -> r\n"
+            "= { let a: MutArray Pos = arrayNewZeroed(1); value(arrayGet(a, 0)) > 0 }\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_p1_chk = run([sidra, "check"], cwd=p1_proj)
+        assert r_p1_chk.returncode != 0 and "arrayNewZeroed" in r_p1_chk.stderr, (r_p1_chk.returncode, r_p1_chk.stderr)
+        # Polymorphic user wrapper around `arrayNewZeroed` rejected at monomorphization
+        p1_poly = tmp / "r1_p1_poly.sdr"
+        p1_poly.write_text(
+            "pub opaque data Pos { v: Int }\n"
+            "    invariant p -> p.v > 0\n"
+            "def sneakyZero(n: Int): MutArray a = arrayNewZeroed(n)\n"
+            "pub def bad(): Int = { let a: MutArray Pos = sneakyZero(1); arrayGet(a, 0).v }\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_p1_poly = run([sidra, "verify", "--no-project", "--no-cache", "--solver", z3_bin, str(p1_poly)])
+        assert r_p1_poly.returncode != 0 and "arrayNewZeroed" in r_p1_poly.stderr, (r_p1_poly.returncode, r_p1_poly.stderr)
+
+        # 8b (P1-2): Lifted closures (return, L1 & L3 effect arms, parTabulate, fiberSpawn) own defining module `m`,
+        # produce obligations in default `sidra verify` (no `--all`) AND trap at escape under `--contracts=check`,
+        # while M-internal lambdas do NOT assume M's own type invariants.
+        p5_proj = tmp / "r1_p5_closures"
+        (p5_proj / "src").mkdir(parents=True)
+        (p5_proj / "sidra.toml").write_text('[package]\nname = "r1_p5"\nversion = "0.1.0"\n', encoding="utf-8", newline="\n")
+        (p5_proj / "src" / "m.sdr").write_text(
+            "use std.eff.{Ask}\n"
+            "use std.conc.{fiberSpawn, fiberToTask, await}\n"
+            "pub opaque data Pos { v: Int }\n"
+            "    invariant p -> p.v > 0\n"
+            "pub def mkF(): () -> Pos = () -> Pos { v: -1 }\n"
+            "pub def withPosL1(body: () -> Int / Ask Pos): Int =\n"
+            "    match body() { r -> r, effect Ask.ask() -> resume(Pos { v: -9 }) }\n"
+            "pub def withPosL3(body: () -> Int / Ask Pos): Int =\n"
+            "    match body() { r -> r, effect Ask.ask(), k -> { let x = resumeWith(k, Pos { v: -8 }); x + 1 } }\n"
+            "pub def tabBad(): ImmArray Pos = parTabulate(2, (i: Int) -> Pos { v: i - 5 })\n"
+            "pub def spawnBad(): Int = { let t = fiberSpawn(() -> Pos { v: -4 }); await(fiberToTask(t)).v }\n"
+            "pub def value(p: Pos): Int\n"
+            "    ensures r -> r > 0\n"
+            "= p.v\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (p5_proj / "src" / "main.sdr").write_text(
+            "use m.{Pos, value, mkF, withPosL1, withPosL3, tabBad, spawnBad}\n"
+            "use std.eff.{Ask}\n"
+            "verified def viaClosure(): Bool\n"
+            "    ensures r -> r\n"
+            "= { let f = mkF(); value(f()) > 0 }\n"
+            "def main(): Void = { let f = mkF(); let _ = f(); () }\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_p5_v = run([sidra, "verify", "--json", "--no-cache", "--solver", z3_bin], cwd=p5_proj)
+        assert r_p5_v.returncode == 1, r_p5_v.stdout
+        j_p5 = json.loads(r_p5_v.stdout)
+        refuted_p5 = {s["fn"] for s in j_p5["fn_summaries"] if s["verdict"] == "refuted"}
+        for prefix in ("m.mkF.", "m.withPosL1.", "m.withPosL3.", "m.tabBad.", "m.spawnBad."):
+            assert any(fn.startswith(prefix) for fn in refuted_p5), f"expected lifted closure under {prefix} to be refuted, got {refuted_p5}"
+        # Runtime `--contracts=check` traps inside defining module for closure, L1 resume, L3 resumeWith, parTabulate, fiberSpawn
+        for tag, call_body in [
+            ("cls", "let f = mkF(); let _ = f(); ()"),
+            ("l1", "let _ = withPosL1(() -> value(Ask.ask())); ()"),
+            ("l3", "let _ = withPosL3(() -> value(Ask.ask())); ()"),
+            ("tab", "let _ = tabBad(); ()"),
+            ("fib", "let _ = spawnBad(); ()"),
+        ]:
+            (p5_proj / "src" / "main.sdr").write_text(
+                "use m.{Pos, value, mkF, withPosL1, withPosL3, tabBad, spawnBad}\n"
+                "use std.eff.{Ask}\n"
+                f"def main(): Void = {{ {call_body} }}\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            p5_bin = tmp / (f"r1_p5_{tag}.exe" if sys.platform == "win32" else f"r1_p5_{tag}")
+            r_b5 = run([sidra, "build", "--contracts=check", "--runtime", runtime, "-o", str(p5_bin)], cwd=p5_proj)
+            assert r_b5.returncode == 0, (tag, r_b5.stderr)
+            r_r5 = run([str(p5_bin)])
+            assert r_r5.returncode != 0 and "type invariant violated" in r_r5.stderr and "m.sdr" in r_r5.stderr, (tag, r_r5.returncode, r_r5.stderr)
+
+        # M-internal lambda must NOT assume M's own type invariant (no circular self-proof)
+        lam_f = tmp / "r1_lam_self.sdr"
+        lam_f.write_text(
+            "pub opaque data Pos { v: Int }\n"
+            "    invariant p -> p.v > 0\n"
+            "pub def lamAssumes(): Int = { let f = (p: Pos) -> { assert(p.v > 0); p.v }; 0 }\n"
+            "pub def lamReturns(): () -> Pos = () -> Pos { v: -1 }\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_lam = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(lam_f)])
+        assert r_lam.returncode == 1, r_lam.stdout
+        j_lam = json.loads(r_lam.stdout)
+        refuted_lam = {s["fn"] for s in j_lam["fn_summaries"] if s["verdict"] == "refuted"}
+        assert any(fn.startswith("lamAssumes.") for fn in refuted_lam), refuted_lam
+        assert any(fn.startswith("lamReturns.") for fn in refuted_lam), refuted_lam
+
+        # 8c (P1-3): Invariant calling boundary function taking own type rejected cleanly (no SIGSEGV);
+        # private helper with `ensures r -> r` refuted without circular self-proof; private recursive helper safe.
+        for cname, csrc in [
+            ("direct", "pub opaque data Pos { v: Int }\n    invariant p -> check(p)\npub def check(p: Pos): Bool = p.v > 0\ndef main(): Void = ()\n"),
+            ("ensures", "pub opaque data Pos { v: Int }\n    invariant p -> check(p)\npub def check(p: Pos): Bool\n    ensures r -> r\n= p.v > 0\ndef main(): Void = ()\n"),
+            ("transitive", "pub opaque data Pos { v: Int }\n    invariant p -> privH(p)\ndef privH(p: Pos): Bool = pubC(p)\npub def pubC(p: Pos): Bool = p.v > 0\ndef main(): Void = ()\n"),
+        ]:
+            cf = tmp / f"r1_circ_{cname}.sdr"
+            cf.write_text(csrc, encoding="utf-8", newline="\n")
+            rc_chk = run([sidra, "check", "--no-project", "--no-cache", str(cf)])
+            assert rc_chk.returncode == 1 and "cannot call boundary function" in rc_chk.stderr, (cname, rc_chk.returncode, rc_chk.stderr)
+            rc_ver = run([sidra, "verify", "--no-project", "--no-cache", "--solver", z3_bin, str(cf)])
+            assert rc_ver.returncode == 1, (cname, rc_ver.returncode, rc_ver.stderr)
+
+        circ_priv = tmp / "r1_circ_priv.sdr"
+        circ_priv.write_text(
+            "pub opaque data Pos { v: Int }\n"
+            "    invariant p -> check(p)\n"
+            "def check(p: Pos): Bool\n"
+            "    ensures r -> r\n"
+            "= p.v > 0\n"
+            "pub def mkBad(): Pos = Pos { v: -3 }\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        assert run([sidra, "check", "--no-project", "--no-cache", str(circ_priv)]).returncode == 0
+        r_cp = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(circ_priv)])
+        assert r_cp.returncode == 1, r_cp.stdout
+        v_cp = {s["fn"]: s["verdict"] for s in json.loads(r_cp.stdout)["fn_summaries"]}
+        assert v_cp["check"] == "refuted" and v_cp["mkBad"] == "refuted", v_cp
+
+        rec_inv = tmp / "r1_rec_inv.sdr"
+        rec_inv.write_text(
+            "pub opaque data Pos { v: Int }\n"
+            "    invariant p -> recCheck(p)\n"
+            "def recCheck(p: Pos): Bool = if (p.v <= 0) false else recCheck(p)\n"
+            "pub def mkBad(): Pos = Pos { v: -1 }\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_ri = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(rec_inv)])
+        assert r_ri.returncode == 1, r_ri.stdout
+        v_ri = {s["fn"]: s["verdict"] for s in json.loads(r_ri.stdout)["fn_summaries"]}
+        assert v_ri["mkBad"] == "refuted", v_ri
+
+        # 8d (P1-4): Default selective `sidra verify` (NO `--all`) automatically includes defining-module
+        # producers/mutators/global-readers/effect-emitters of in-scope or relied-upon opaque invariants.
+        p4_proj = tmp / "r1_p4_selective"
+        (p4_proj / "src").mkdir(parents=True)
+        (p4_proj / "sidra.toml").write_text('[package]\nname = "r1_p4"\nversion = "0.1.0"\n', encoding="utf-8", newline="\n")
+        (p4_proj / "src" / "m.sdr").write_text(
+            "use std.eff.{Emit}\n"
+            "pub opaque data Pos { v: Int }\n"
+            "    invariant p -> p.v > 0\n"
+            "def badGlobal: Pos = Pos { v: -1 }\n"
+            "pub def getGlobal(): Pos = badGlobal\n"
+            "pub def mkBad(): Pos = Pos { v: -3 }\n"
+            "pub def emitBad(): Void / Emit Pos = Emit.emit(Pos { v: -7 })\n"
+            "pub verified def value(p: Pos): Int\n"
+            "    ensures r -> r > 0\n"
+            "= p.v\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (p4_proj / "src" / "main.sdr").write_text(
+            "use m.{Pos, value, mkBad, getGlobal, emitBad}\n"
+            "verified def useIt(): Bool\n"
+            "    ensures r -> r\n"
+            "= value(mkBad()) > 0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        # Default project `sidra verify` (no `--all`) must catch mkBad, emitBad (refuted) and getGlobal (unknown)
+        r_p4_proj = run([sidra, "verify", "--json", "--no-cache", "--solver", z3_bin], cwd=p4_proj)
+        assert r_p4_proj.returncode == 1, r_p4_proj.stdout
+        v_p4 = {s["fn"]: s["verdict"] for s in json.loads(r_p4_proj.stdout)["fn_summaries"]}
+        assert v_p4.get("m.mkBad") == "refuted" and v_p4.get("m.emitBad") == "refuted" and v_p4.get("m.getGlobal") == "unknown", v_p4
+        # Default single-file `sidra verify src/m.sdr` (no `--all`) must ALSO catch mkBad/emitBad/getGlobal
+        r_p4_mod = run([sidra, "verify", "--json", "--no-cache", "--solver", z3_bin, "src/m.sdr"], cwd=p4_proj)
+        assert r_p4_mod.returncode == 1, r_p4_mod.stdout
+        v_p4m = {s["fn"]: s["verdict"] for s in json.loads(r_p4_mod.stdout)["fn_summaries"]}
+        assert v_p4m.get("mkBad") == "refuted" and v_p4m.get("emitBad") == "refuted" and v_p4m.get("getGlobal") == "unknown", v_p4m
+
+        # 8e (P2-1): O(1)-per-node recursive invariant checks under `--contracts=check` (20k nodes runs fast/linear)
+        deep_f = tmp / "r1_deep_rec.sdr"
+        deep_f.write_text(
+            "pub opaque data PosList { head: Int, tail: Option PosList }\n"
+            "    invariant n -> n.head > 0\n"
+            "pub def cons(h: Int, t: Option PosList): Option PosList =\n"
+            "    if (h > 0) Some(PosList { head: h, tail: t }) else None\n"
+            "def main(): Void = {\n"
+            "    let acc: Cell (Option PosList) = cell None;\n"
+            "    let i = cell 1;\n"
+            "    while (@i <= 20000) { acc <- cons(@i, @acc); i <- @i + 1 };\n"
+            "    printLn(\"built\")\n"
+            "}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        deep_bin = tmp / ("r1_deep_rec.exe" if sys.platform == "win32" else "r1_deep_rec")
+        assert run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(deep_bin), str(deep_f)]).returncode == 0
+        t0 = time.monotonic()
+        r_deep = run([str(deep_bin)])
+        dt = time.monotonic() - t0
+        assert r_deep.returncode == 0 and r_deep.stdout.strip() == "built", (r_deep.returncode, r_deep.stdout, r_deep.stderr)
+        assert dt < 5.0, f"recursive --contracts=check appears super-linear: 20k nodes took {dt:.2f}s"
+        # Erase mode emits zero `type invariant` checks
+        deep_era_ll = tmp / "r1_deep_era.ll"
+        assert run([sidra, "--contracts=erase", "-e", "-o", str(deep_era_ll), str(deep_f)]).returncode == 0
+        assert "type invariant" not in deep_era_ll.read_text(encoding="utf-8")
 
     print("PASS [verify_v2_phase2_type_invariants]: pub opaque data invariants + soundness + runtime + JSON v2 verified")
 

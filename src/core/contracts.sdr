@@ -18,9 +18,9 @@ use ast.{
     Span, emptySpan,
     eachChild, anyChild, mapChildren
 }
-use infer.{AdtInfo, VariantInfo, TypeInvMeta, isTypeInvFnName, applyExplicitSubst, buildPairMap, mangleType}
+use infer.{AdtInfo, VariantInfo, TypeInvMeta, isTypeInvFnName, applyExplicitSubst, buildPairMap}
 use infer.unify.modulePrefixOf
-use diag.formatSpanDiagHint
+use diag.{formatSpanDiagHint, diagIsBuiltinFile}
 use core.ir.mkInst
 use core.{
     ContractMode, ContractKeep, ContractCheck,
@@ -56,7 +56,6 @@ data CheckLowerCtx {
     clGlobTys: Map String Type,
     clFnMutGlobs: Map String (List (String, Type)),
     clOldSpecMap: Map String String,
-    clDeepInvMap: Map String String,
     clCurFn: Cell String,
     clCurMod: Cell String,
     clExtraFns: Map String FunDef,
@@ -1775,16 +1774,53 @@ def bindArgsInOrder(cctx: CheckLowerCtx, sp: Span, lArgs: List TaggedTerm): (Lis
     (listRev(@bindsRev), listRev(@varsRev))
 }
 
-def fnModOwnerInCore(ctx: KCtx, fnName: String): String = {
-    let orig = mapGet(ctx.kOrigFnNames, fnName) ?? fnName;
-    mapGet(ctx.kFnModOwner, orig) ?? modulePrefixOf(orig)
-}
+def fnModOwnerInCore(ctx: KCtx, fnName: String): String =
+    match mapGet(ctx.kFnModOwner, fnName) {
+        Some(m) -> m,
+        None -> {
+            let orig = mapGet(ctx.kOrigFnNames, fnName) ?? fnName;
+            mapGet(ctx.kFnModOwner, orig) ?? modulePrefixOf(orig)
+        },
+    }
 
 def isPubBoundaryFnInCore(ctx: KCtx, fnName: String): Bool =
     if (mapContains(ctx.kLiftedFnSet, fnName)) false
     else {
         let orig = mapGet(ctx.kOrigFnNames, fnName) ?? fnName;
         mapContains(ctx.kPubFns, orig)
+    }
+
+def typeReachesAnyOpaqueInv(ctx: KCtx, ty: Type, visited: List String): Bool =
+    if (mapLen(ctx.kAdtInvs) == 0) false
+    else match ty {
+        TyVoid -> false,
+        TyArr(_, _, _, _) -> false,
+        TyComp(TyCon("Cell"), e) -> typeReachesAnyOpaqueInv(ctx, e, visited),
+        TyComp(TyCon("MutArray"), e) -> typeReachesAnyOpaqueInv(ctx, e, visited),
+        TyComp(TyCon("ImmArray"), e) -> typeReachesAnyOpaqueInv(ctx, e, visited),
+        TyTuple(es) -> any(es, e -> typeReachesAnyOpaqueInv(ctx, e, visited)),
+        _ -> {
+            let (hOpt, targs) = adtHeadAndArgs(ty);
+            if (any(targs, ta -> typeReachesAnyOpaqueInv(ctx, ta, visited))) true
+            else match hOpt {
+                Some(adtNm) ->
+                    if (mapContains(ctx.kAdtInvs, adtNm)) true
+                    else if (listContainsStr(visited, adtNm)) false
+                    else match mapGet(ctx.kAdtReg, adtNm) {
+                        Some(ai) -> {
+                            let sub = buildPairMap(ai.typeParams, targs);
+                            let nextVis = Cons(adtNm, visited);
+                            any(ai.variants, (vi: VariantInfo) ->
+                                any(vi.fieldTypes, ft ->
+                                    typeReachesAnyOpaqueInv(ctx, applyExplicitSubst(ft, sub), nextVis)
+                                )
+                            )
+                        },
+                        None -> false,
+                    },
+                None -> false,
+            }
+        },
     }
 
 def typeContainsOwnedOpaqueInv(ctx: KCtx, ty: Type, ownerMod: String, visited: List String): Bool =
@@ -1801,8 +1837,8 @@ def typeContainsOwnedOpaqueInv(ctx: KCtx, ty: Type, ownerMod: String, visited: L
             if (any(targs, ta -> typeContainsOwnedOpaqueInv(ctx, ta, ownerMod, visited))) true
             else match hOpt {
                 Some(adtNm) ->
-                    if (mapContains(ctx.kAdtInvs, adtNm) && modulePrefixOf(adtNm) == ownerMod) true
-                    else if (listContainsStr(visited, adtNm)) false
+                    if (listContainsStr(visited, adtNm)) false
+                    else if (mapContains(ctx.kAdtInvs, adtNm) && modulePrefixOf(adtNm) == ownerMod) true
                     else match mapGet(ctx.kAdtReg, adtNm) {
                         Some(ai) -> {
                             let sub = buildPairMap(ai.typeParams, targs);
@@ -1859,25 +1895,37 @@ def adtIsRecursiveForInv(ctx: KCtx, targetAdt: String, ty: Type, visited: List S
     },
 }
 
+def isSelfRecursiveAdt(ctx: KCtx, adtNm: String, targs: List Type): Bool =
+    match mapGet(ctx.kAdtReg, adtNm) {
+        Some(ai) -> {
+            let sub = buildPairMap(ai.typeParams, targs);
+            any(ai.variants, (vi: VariantInfo) ->
+                any(vi.fieldTypes, ft -> adtIsRecursiveForInv(ctx, adtNm, applyExplicitSubst(ft, sub), Nil))
+            )
+        },
+        None -> false,
+    }
+
 def mkDirectRuntimeTypeInvChecksForVal(
     cctx: CheckLowerCtx,
     sp: Span,
     vVar: TaggedTerm,
     ty: Type,
     ownerMod: String,
-    visitedAdts: List String
+    visitedAdts: List String,
+    expandSelfRecRoot: Bool
 ): TaggedTerm = {
     let ctx = cctx.clKCtx;
-    if (!typeContainsOwnedOpaqueInv(ctx, ty, ownerMod, Nil)) tmUnit(sp)
+    if (!typeContainsOwnedOpaqueInv(ctx, ty, ownerMod, visitedAdts)) tmUnit(sp)
     else match ty {
         TyTuple(es) -> {
             let patsRev: Cell (List Pattern) = cell Nil;
             let checksRev: Cell (List TaggedTerm) = cell Nil;
             forEach(es, (et: Type) ->
-                if (typeContainsOwnedOpaqueInv(ctx, et, ownerMod, Nil)) {
+                if (typeContainsOwnedOpaqueInv(ctx, et, ownerMod, visitedAdts)) {
                     let fnm = freshNullCheckName(cctx, "ti_t");
                     patsRev <- Cons(PatVar(fnm, sp), @patsRev);
-                    checksRev <- Cons(mkRuntimeTypeInvCheckTerm(cctx, sp, tmVarS(sp, ScmMono(et), fnm), et, ownerMod, visitedAdts), @checksRev)
+                    checksRev <- Cons(mkRuntimeTypeInvCheckTerm(cctx, sp, tmVarS(sp, ScmMono(et), fnm), et, ownerMod, visitedAdts, false), @checksRev)
                 } else {
                     patsRev <- Cons(PatWild, @patsRev)
                 }
@@ -1893,88 +1941,70 @@ def mkDirectRuntimeTypeInvChecksForVal(
             let (hOpt, targs) = adtHeadAndArgs(ty);
             match hOpt {
                 None -> tmUnit(sp),
-                Some(adtNm) -> {
-                    let stmtsRev: Cell (List TaggedTerm) = cell Nil;
-                    if (modulePrefixOf(adtNm) == ownerMod) {
-                        forEach(mapGet(ctx.kAdtInvs, adtNm), (metas: List TypeInvMeta) ->
-                            forEach(metas, (tim: TypeInvMeta) ->
-                                forEach(lookupMonoTypeInvFn(cctx.clRawFns, targs, tim), invFnNm -> {
-                                    let callT = tmDir(
-                                        sp,
-                                        ScmMono(TyCon("Bool")),
-                                        invFnNm,
-                                        ScmMono(TyArr(TyVoid, TyVoid, [ty], TyCon("Bool"))),
-                                        [vVar]
-                                    );
-                                    stmtsRev <- Cons(mkContractCheckTerm(sp, "type invariant", callT), @stmtsRev)
-                                })
+                Some(adtNm) ->
+                    if (listContainsStr(visitedAdts, adtNm)) tmUnit(sp)
+                    else {
+                        let stmtsRev: Cell (List TaggedTerm) = cell Nil;
+                        if (modulePrefixOf(adtNm) == ownerMod) {
+                            forEach(mapGet(ctx.kAdtInvs, adtNm), (metas: List TypeInvMeta) ->
+                                forEach(metas, (tim: TypeInvMeta) ->
+                                    forEach(lookupMonoTypeInvFn(cctx.clRawFns, targs, tim), invFnNm -> {
+                                        let callT = tmDir(
+                                            sp,
+                                            ScmMono(TyCon("Bool")),
+                                            invFnNm,
+                                            ScmMono(TyArr(TyVoid, TyVoid, [ty], TyCon("Bool"))),
+                                            [vVar]
+                                        );
+                                        stmtsRev <- Cons(mkContractCheckTerm(sp, "type invariant", callT), @stmtsRev)
+                                    })
+                                )
                             )
-                        )
-                    };
-                    forEach(mapGet(ctx.kAdtReg, adtNm), (ai: AdtInfo) -> {
-                        let sub = buildPairMap(ai.typeParams, targs);
-                        let anyVariantNeedsFieldChk = any(ai.variants, (vi: VariantInfo) ->
-                            any(vi.fieldTypes, ft ->
-                                typeContainsOwnedOpaqueInv(ctx, applyExplicitSubst(ft, sub), ownerMod, Nil)
-                            )
-                        );
-                        if (anyVariantNeedsFieldChk) {
+                        };
+                        // By structural induction, every self-recursive ADT node is checked shallowly at its
+                        // own `TmMakeData` construction site, so boundaries never traverse the entire chain (O(1)/node).
+                        let selfRec = isSelfRecursiveAdt(ctx, adtNm, targs);
+                        if (!selfRec || expandSelfRecRoot) {
                             let nextVis = Cons(adtNm, visitedAdts);
-                            let arms = listMap(ai.variants, (vi: VariantInfo) -> {
-                                let patsRev: Cell (List Pattern) = cell Nil;
-                                let fChksRev: Cell (List TaggedTerm) = cell Nil;
-                                forEach(vi.fieldTypes, rawFt -> {
-                                    let ft = applyExplicitSubst(rawFt, sub);
-                                    if (typeContainsOwnedOpaqueInv(ctx, ft, ownerMod, Nil)) {
-                                        let fnm = freshNullCheckName(cctx, "ti_f");
-                                        patsRev <- Cons(PatVar(fnm, sp), @patsRev);
-                                        fChksRev <- Cons(mkRuntimeTypeInvCheckTerm(cctx, sp, tmVarS(sp, ScmMono(ft), fnm), ft, ownerMod, nextVis), @fChksRev)
-                                    } else {
-                                        patsRev <- Cons(PatWild, @patsRev)
-                                    }
-                                });
-                                let armBody = match listRev(@fChksRev) {
-                                    Nil -> tmUnit(sp),
-                                    Cons(one, Nil) -> one,
-                                    many -> tmBlockVoid(sp, many),
-                                };
-                                arm(PatCtor(vi.vname, listRev(@patsRev)), armBody)
-                            });
-                            stmtsRev <- Cons(tt(sp, ScmMono(TyVoid), TmMatch(vVar, arms)), @stmtsRev)
+                            forEach(mapGet(ctx.kAdtReg, adtNm), (ai: AdtInfo) -> {
+                                let sub = buildPairMap(ai.typeParams, targs);
+                                let anyVariantNeedsFieldChk = any(ai.variants, (vi: VariantInfo) ->
+                                    any(vi.fieldTypes, ft ->
+                                        typeContainsOwnedOpaqueInv(ctx, applyExplicitSubst(ft, sub), ownerMod, nextVis)
+                                    )
+                                );
+                                if (anyVariantNeedsFieldChk) {
+                                    let arms = listMap(ai.variants, (vi: VariantInfo) -> {
+                                        let patsRev: Cell (List Pattern) = cell Nil;
+                                        let fChksRev: Cell (List TaggedTerm) = cell Nil;
+                                        forEach(vi.fieldTypes, rawFt -> {
+                                            let ft = applyExplicitSubst(rawFt, sub);
+                                            if (typeContainsOwnedOpaqueInv(ctx, ft, ownerMod, nextVis)) {
+                                                let fnm = freshNullCheckName(cctx, "ti_f");
+                                                patsRev <- Cons(PatVar(fnm, sp), @patsRev);
+                                                fChksRev <- Cons(mkRuntimeTypeInvCheckTerm(cctx, sp, tmVarS(sp, ScmMono(ft), fnm), ft, ownerMod, nextVis, false), @fChksRev)
+                                            } else {
+                                                patsRev <- Cons(PatWild, @patsRev)
+                                            }
+                                        });
+                                        let armBody = match listRev(@fChksRev) {
+                                            Nil -> tmUnit(sp),
+                                            Cons(one, Nil) -> one,
+                                            many -> tmBlockVoid(sp, many),
+                                        };
+                                        arm(PatCtor(vi.vname, listRev(@patsRev)), armBody)
+                                    });
+                                    stmtsRev <- Cons(tt(sp, ScmMono(TyVoid), TmMatch(vVar, arms)), @stmtsRev)
+                                }
+                            })
+                        };
+                        match listRev(@stmtsRev) {
+                            Nil -> tmUnit(sp),
+                            Cons(one, Nil) -> one,
+                            many -> tmBlockVoid(sp, many),
                         }
-                    });
-                    match listRev(@stmtsRev) {
-                        Nil -> tmUnit(sp),
-                        Cons(one, Nil) -> one,
-                        many -> tmBlockVoid(sp, many),
-                    }
-                },
+                    },
             }
-        },
-    }
-}
-
-def ensureDeepInvHelperFn(cctx: CheckLowerCtx, sp: Span, ty: Type, ownerMod: String): String = {
-    let key = ownerMod + ":" + mangleType(ty);
-    match mapGet(cctx.clDeepInvMap, key) {
-        Some(existing) -> existing,
-        None -> {
-            let helperNm = "__sdr_deep_inv$" + mangleType(ty) + "$" + intToStr(kUnique(cctx.clKCtx));
-            mapInsert(cctx.clDeepInvMap, key, helperNm);
-            let pnm = "__ti_arg";
-            let pVar = tmVarS(sp, ScmMono(ty), pnm);
-            let body = mkDirectRuntimeTypeInvChecksForVal(cctx, sp, pVar, ty, ownerMod, Nil);
-            let hFd = FunDef {
-                fnName: helperNm,
-                fnSpan: sp,
-                fnScm: ScmMono(TyArr(TyVoid, TyVoid, [ty], TyVoid)),
-                fnParams: [vds(pnm, ScmMono(ty))],
-                fnFvs: Nil,
-                fnBody: body,
-            };
-            mapInsert(cctx.clExtraFns, helperNm, hFd);
-            cctx.clExtraNamesRev <- Cons(helperNm, @cctx.clExtraNamesRev);
-            helperNm
         },
     }
 }
@@ -1985,34 +2015,18 @@ def mkRuntimeTypeInvCheckTerm(
     valTerm: TaggedTerm,
     ty: Type,
     ownerMod: String,
-    visitedAdts: List String
+    visitedAdts: List String,
+    expandSelfRecRoot: Bool
 ): TaggedTerm = {
     let ctx = cctx.clKCtx;
-    if (!typeContainsOwnedOpaqueInv(ctx, ty, ownerMod, Nil)) tmUnit(sp)
-    else {
-        let isRecHead = match adtHeadAndArgs(ty) {
-            (Some(adtNm), targs) -> match mapGet(ctx.kAdtReg, adtNm) {
-                Some(ai) -> {
-                    let sub = buildPairMap(ai.typeParams, targs);
-                    any(ai.variants, (vi: VariantInfo) ->
-                        any(vi.fieldTypes, ft -> adtIsRecursiveForInv(ctx, adtNm, applyExplicitSubst(ft, sub), Nil))
-                    )
-                },
-                None -> false,
-            },
-            _ -> false,
-        };
-        if (isRecHead) {
-            let helperNm = ensureDeepInvHelperFn(cctx, sp, ty, ownerMod);
-            tmDir(sp, ScmMono(TyVoid), helperNm, ScmMono(TyArr(TyVoid, TyVoid, [ty], TyVoid)), [valTerm])
-        } else match valTerm.tnode {
-            TmVar(_) -> mkDirectRuntimeTypeInvChecksForVal(cctx, sp, valTerm, ty, ownerMod, visitedAdts),
-            _ -> {
-                let vnm = freshNullCheckName(cctx, "ti_v");
-                let vVar = tmVarS(sp, ScmMono(ty), vnm);
-                tmLetS(sp, vds(vnm, ScmMono(ty)), valTerm, mkDirectRuntimeTypeInvChecksForVal(cctx, sp, vVar, ty, ownerMod, visitedAdts))
-            },
-        }
+    if (!typeContainsOwnedOpaqueInv(ctx, ty, ownerMod, visitedAdts)) tmUnit(sp)
+    else match valTerm.tnode {
+        TmVar(_) -> mkDirectRuntimeTypeInvChecksForVal(cctx, sp, valTerm, ty, ownerMod, visitedAdts, expandSelfRecRoot),
+        _ -> {
+            let vnm = freshNullCheckName(cctx, "ti_v");
+            let vVar = tmVarS(sp, ScmMono(ty), vnm);
+            tmLetS(sp, vds(vnm, ScmMono(ty)), valTerm, mkDirectRuntimeTypeInvChecksForVal(cctx, sp, vVar, ty, ownerMod, visitedAdts, expandSelfRecRoot))
+        },
     }
 }
 
@@ -2032,7 +2046,7 @@ def wrapCheckedBoundaryArgs(
         forEach(argVars, (av: TaggedTerm) -> {
             let aty = schemeBody(av.tscm);
             if (typeContainsOwnedOpaqueInv(cctx.clKCtx, aty, ownerMod, Nil)) {
-                chksRev <- Cons(mkRuntimeTypeInvCheckTerm(cctx, sp, av, aty, ownerMod, Nil), @chksRev)
+                chksRev <- Cons(mkRuntimeTypeInvCheckTerm(cctx, sp, av, aty, ownerMod, Nil, false), @chksRev)
             }
         });
         wrapCheckedCall(sp, scm, binds, listRev(@chksRev), mkCall(argVars))
@@ -2044,7 +2058,7 @@ def wrapCheckedReturnTypeInv(cctx: CheckLowerCtx, sp: Span, retTy: Type, ownerMo
     else {
         let rnm = freshNullCheckName(cctx, "ti_ret");
         let rVar = tmVarS(sp, ScmMono(retTy), rnm);
-        let chk = mkRuntimeTypeInvCheckTerm(cctx, sp, rVar, retTy, ownerMod, Nil);
+        let chk = mkRuntimeTypeInvCheckTerm(cctx, sp, rVar, retTy, ownerMod, Nil, false);
         tmLetS(sp, vds(rnm, ScmMono(retTy)), body, tmBlock(sp, ScmMono(retTy), [chk, rVar]))
     }
 
@@ -2131,12 +2145,31 @@ def lowerContractsInTerm(cctx: CheckLowerCtx, t: TaggedTerm): TaggedTerm = {
                         },
                         Nil -> tt(sp, scm, TmApplyDir(vd, lArgs)),
                     }
-                } else if (isCheck && mapLen(cctx.clKCtx.kAdtInvs) > 0 && !isTypeInvFnName(@cctx.clCurFn) && !strStartsWith(@cctx.clCurFn, "__sdr_deep_inv$")
+                } else if (isCheck && mapLen(cctx.clKCtx.kAdtInvs) > 0 && !isTypeInvFnName(@cctx.clCurFn)
+                    && nm == "arrayNewZeroed" && !isShadowedBuiltin(nm, fns, externs) && !diagIsBuiltinFile(sp.fileId)) {
+                    let lArgs = listMap(args, a -> lowerContractsInTerm(cctx, a));
+                    let elemTy = match schemeBody(scm) { TyComp(_, e) -> e, _ -> TyVoid };
+                    if (typeReachesAnyOpaqueInv(cctx.clKCtx, elemTy, Nil)) {
+                        match lArgs {
+                            Cons(_, Nil) -> {
+                                let (binds, argVars) = bindArgsInOrder(cctx, sp, lArgs);
+                                match argVars {
+                                    Cons(lenVar, Nil) -> {
+                                        let chk = mkContractCheckTerm(sp, "type invariant", tmBoolBin(sp, OpLe, lenVar, tmIntLit(sp, 0)));
+                                        wrapCheckedCall(sp, scm, binds, [chk], tt(sp, scm, TmApplyDir(vd, argVars)))
+                                    },
+                                    _ -> tt(sp, scm, TmApplyDir(vd, lArgs)),
+                                }
+                            },
+                            _ -> tt(sp, scm, TmApplyDir(vd, lArgs)),
+                        }
+                    } else tt(sp, scm, TmApplyDir(vd, lArgs))
+                } else if (isCheck && mapLen(cctx.clKCtx.kAdtInvs) > 0 && !isTypeInvFnName(@cctx.clCurFn)
                     && (nm == "cellSet" || nm == "$gs$cellSet" || nm == "cellNew" || nm == "$gs$cellNew" || nm == "arraySet" || nm == "arrayNew")
                     && !isShadowedBuiltin(nm, fns, externs)) {
                     let lArgs = listMap(args, a -> lowerContractsInTerm(cctx, a));
                     wrapCheckedBoundaryArgs(cctx, sp, scm, lArgs, @cctx.clCurMod, argVars -> tt(sp, scm, TmApplyDir(vd, argVars)))
-                } else if (isCheck && mapLen(cctx.clKCtx.kAdtInvs) > 0 && !isTypeInvFnName(@cctx.clCurFn) && !strStartsWith(@cctx.clCurFn, "__sdr_deep_inv$")
+                } else if (isCheck && mapLen(cctx.clKCtx.kAdtInvs) > 0 && !isTypeInvFnName(@cctx.clCurFn)
                     && !strStartsWith(nm, "__sdr_") && !strStartsWith(nm, "$gs$")
                     && (mapContains(externs, nm) || (mapContains(fns, nm) && (fnModOwnerInCore(cctx.clKCtx, nm) != @cctx.clCurMod || isPubBoundaryFnInCore(cctx.clKCtx, nm))))) {
                     let lArgs = listMap(args, a -> lowerContractsInTerm(cctx, a));
@@ -2148,7 +2181,7 @@ def lowerContractsInTerm(cctx: CheckLowerCtx, t: TaggedTerm): TaggedTerm = {
             TmApplyCls(callee, args) -> {
                 let lc = lowerContractsInTerm(cctx, callee);
                 let lArgs = listMap(args, a -> lowerContractsInTerm(cctx, a));
-                if (isCheck && mapLen(cctx.clKCtx.kAdtInvs) > 0 && !isTypeInvFnName(@cctx.clCurFn) && !strStartsWith(@cctx.clCurFn, "__sdr_deep_inv$")) {
+                if (isCheck && mapLen(cctx.clKCtx.kAdtInvs) > 0 && !isTypeInvFnName(@cctx.clCurFn)) {
                     let anyNeeds = any(lArgs, (a: TaggedTerm) -> typeContainsOwnedOpaqueInv(cctx.clKCtx, schemeBody(a.tscm), @cctx.clCurMod, Nil));
                     if (!anyNeeds) tt(sp, scm, TmApplyCls(lc, lArgs))
                     else {
@@ -2159,7 +2192,7 @@ def lowerContractsInTerm(cctx: CheckLowerCtx, t: TaggedTerm): TaggedTerm = {
                         forEach(argVars, (av: TaggedTerm) -> {
                             let aty = schemeBody(av.tscm);
                             if (typeContainsOwnedOpaqueInv(cctx.clKCtx, aty, @cctx.clCurMod, Nil)) {
-                                chksRev <- Cons(mkRuntimeTypeInvCheckTerm(cctx, sp, av, aty, @cctx.clCurMod, Nil), @chksRev)
+                                chksRev <- Cons(mkRuntimeTypeInvCheckTerm(cctx, sp, av, aty, @cctx.clCurMod, Nil, false), @chksRev)
                             }
                         });
                         wrapCheckedCall(sp, scm, Cons((vds(cnm, lc.tscm), lc), argBinds), listRev(@chksRev), tt(sp, scm, TmApplyCls(cVar, argVars)))
@@ -2222,17 +2255,27 @@ def lowerContractsInTerm(cctx: CheckLowerCtx, t: TaggedTerm): TaggedTerm = {
             },
             TmMakeData(adt, tag, fs, ftys, targs) -> {
                 let lfs = listMap(fs, f -> lowerContractsInTerm(cctx, f));
-                if (isCheck && match findNullNiche(cctx.clKCtx.kAdtReg, schemeBody(scm)) { Some(_) -> true, None -> false }) {
-                    match lfs {
-                        Cons(pTerm, Nil) -> {
-                            let pName = freshNullCheckName(cctx, "niche_ptr");
-                            let pVar = tmVarS(sp, pTerm.tscm, pName);
-                            let chk = mkContractCheckTerm(sp, "non-null niche constructor", mkPtrNonNullCheckCond(sp, pVar));
-                            wrapCheckedCall(sp, scm, [(vds(pName, pTerm.tscm), pTerm)], [chk], tmData(sp, scm, adt, tag, [pVar], ftys, targs))
-                        },
-                        _ -> tmData(sp, scm, adt, tag, lfs, ftys, targs),
-                    }
-                } else tmData(sp, scm, adt, tag, lfs, ftys, targs)
+                let resTy = schemeBody(scm);
+                let baseData =
+                    if (isCheck && match findNullNiche(cctx.clKCtx.kAdtReg, resTy) { Some(_) -> true, None -> false }) {
+                        match lfs {
+                            Cons(pTerm, Nil) -> {
+                                let pName = freshNullCheckName(cctx, "niche_ptr");
+                                let pVar = tmVarS(sp, pTerm.tscm, pName);
+                                let chk = mkContractCheckTerm(sp, "non-null niche constructor", mkPtrNonNullCheckCond(sp, pVar));
+                                wrapCheckedCall(sp, scm, [(vds(pName, pTerm.tscm), pTerm)], [chk], tmData(sp, scm, adt, tag, [pVar], ftys, targs))
+                            },
+                            _ -> tmData(sp, scm, adt, tag, lfs, ftys, targs),
+                        }
+                    } else tmData(sp, scm, adt, tag, lfs, ftys, targs);
+                if (isCheck && mapLen(cctx.clKCtx.kAdtInvs) > 0 && !isTypeInvFnName(@cctx.clCurFn)
+                    && isSelfRecursiveAdt(cctx.clKCtx, adt, targs)
+                    && typeContainsOwnedOpaqueInv(cctx.clKCtx, resTy, @cctx.clCurMod, Nil)) {
+                    let mnm = freshNullCheckName(cctx, "ti_mk");
+                    let mVar = tmVarS(sp, scm, mnm);
+                    let chk = mkDirectRuntimeTypeInvChecksForVal(cctx, sp, mVar, resTy, @cctx.clCurMod, Nil, true);
+                    tmLetS(sp, vds(mnm, scm), baseData, tmBlock(sp, scm, [chk, mVar]))
+                } else baseData
             },
             _ -> mapChildren(t, c -> lowerContractsInTerm(cctx, c)),
         }
@@ -2265,7 +2308,6 @@ pub def lowerContractsInProgramFns(
                 clGlobTys: globTys,
                 clFnMutGlobs: fnMutGlobs,
                 clOldSpecMap: mapNew(),
-                clDeepInvMap: mapNew(),
                 clCurFn: cell "",
                 clCurMod: cell "",
                 clExtraFns: mapNew(),
@@ -2283,7 +2325,7 @@ pub def lowerContractsInProgramFns(
                     let fdToLower = tryLowerTailRecFn(ctx, fd, true, isCheckMode) ?? fd;
                     let lowered0 = lowerContractsInTerm(cctx, fdToLower.fnBody);
                     let lowered =
-                        if (isCheckMode && hasTypeInvs && !isTypeInvFnName(nm) && !strStartsWith(nm, "__sdr_deep_inv$")) {
+                        if (isCheckMode && hasTypeInvs && !isTypeInvFnName(nm)) {
                             let retTy = match schemeBody(fdToLower.fnScm) {
                                 TyArr(_, _, _, rt) -> rt,
                                 other -> other,

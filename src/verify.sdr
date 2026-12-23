@@ -149,6 +149,7 @@ use verify.solver.{
     eachWhileNoErr,
     ctxWithOldState,
     ctxPushUnfold,
+    ctxPushActiveInv,
     ctxEnterQuantifier, inQuantifier,
     ctxForFn,
     assocSet,
@@ -240,7 +241,8 @@ use verify.analysis.{
     isUserFnToVerify,
     isMarkedOrNestedVerifiedFn,
     scopeHasMarkedVerifiedFn,
-    shouldSelectFnForVerify
+    shouldSelectFnForVerify,
+    expandSelectedFnsForOpaqueInvariants
 }
 
 def andOptCond(a: Option String, b: Option String): Option String = match (a, b) {
@@ -294,6 +296,7 @@ def newVerifyCtx(
         vcUnfoldFuel: cell 0, vcAssumeDepth: cell 0, vcExprBytes: cell 0, vcUnfoldMemo: mapNew(),
         vcUnfoldStack: Nil, vcOldState: None, vcQuantLets: None,
         vcCurFn: "", vcCurFnMod: "", vcCurFnIsPub: false, vcCurDecExpr: None, vcCurDecVal: None,
+        vcActiveInvAdts: Nil,
         vcSolver: session, vcTimeoutMs: if (timeoutMs < 100) 100 else timeoutMs,
         vcCheckImplicit: checkImplicit,
         vcNextSym: cell 0, vcPendingObsRev: cell Nil,
@@ -418,12 +421,14 @@ data OpaqueTrustMode {
     TrustCall(String, Bool, Bool),
 }
 
-def trustModeAllowsAdt(ctx: VerifyCtx, mode: OpaqueTrustMode, adtNm: String): Bool = match mode {
-    TrustEntry -> canAssumeOpaqueInvInCurFn(ctx, adtNm),
-    TrustCall(calleeMod, calleeIsPub, calleeProved) ->
-        if (modulePrefixOf(adtNm) != calleeMod) true
-        else calleeIsPub && calleeProved,
-}
+def trustModeAllowsAdt(ctx: VerifyCtx, mode: OpaqueTrustMode, adtNm: String): Bool =
+    if (listContainsStr(ctx.vcActiveInvAdts, adtNm)) false
+    else match mode {
+        TrustEntry -> canAssumeOpaqueInvInCurFn(ctx, adtNm),
+        TrustCall(calleeMod, calleeIsPub, calleeProved) ->
+            if (modulePrefixOf(adtNm) != calleeMod) true
+            else calleeIsPub && calleeProved,
+    }
 
 def formatTypeInvSpanLoc(sp: Span): String =
     match diagGetFile(sp.fileId) {
@@ -442,13 +447,15 @@ def evalOneTypeInvClause(
     targs: List Type,
     emitObs: Bool
 ): (SymState, Option String) =
-    match lookupVerifyTypeInvSpec(ctx, targs, tim) {
+    if (listContainsStr(ctx.vcActiveInvAdts, tim.timAdt)) (st, None)
+    else match lookupVerifyTypeInvSpec(ctx, targs, tim) {
         None -> (st, None),
         Some(invSpec) -> match invSpec.fsParams {
             Cons(pvd, _) -> {
                 let invVars = assocSet(Nil, pvd.vname, SymModeled(sym));
                 let invSt = stWithVars(st, invVars);
-                let (stOut, valOpt) = evalTerm(ctx, invSt, invSpec.fsBody, emitObs);
+                let invCtx = ctxPushActiveInv(ctx, tim.timAdt);
+                let (stOut, valOpt) = evalTerm(invCtx, invSt, invSpec.fsBody, emitObs);
                 (stWithVars(stOut, st.stVars), valOpt)
             },
             Nil -> (st, None),
@@ -575,7 +582,7 @@ def checkOpaqueInvariantsForValue(
     symProjAdts: List String,
     depth: Int
 ): SymState =
-    if (!emitObs || mapLen(ctx.vcAdtInvs) == 0 || !typeContainsAnyOpaqueInv(ctx, ty, Some(ctx.vcCurFnMod))) st
+    if (!emitObs || mapLen(ctx.vcAdtInvs) == 0 || match ctx.vcActiveInvAdts { Cons(_, _) -> true, Nil -> false } || !typeContainsAnyOpaqueInv(ctx, ty, Some(ctx.vcCurFnMod))) st
     else if (depth > 16) {
         recordUnknownReason(
             ctx, "type_invariant", sp,
@@ -1491,11 +1498,26 @@ def allocSymArray(
     emitObs: Bool
 ): (SymState, String) = {
     let (st1, lenV) = evalTerm(ctx, st, lenT, emitObs);
+    let elemTy = elemTypeOf(arrTy);
     let (st2a, initV) = match restA {
         Cons(initT, _) -> evalTerm(ctx, st1, initT, emitObs),
         Nil -> (st1, zeroValForElemTy(ctx, arrTy)),
     };
-    let st2 = checkOpaqueInvariantsForValue(ctx, st2a, sp, "true", initV, elemTypeOf(arrTy), "array initialization", emitObs, Nil, Nil, 0);
+    let st2 = match restA {
+        Cons(_, _) ->
+            checkOpaqueInvariantsForValue(ctx, st2a, sp, "true", initV, elemTy, "array initialization", emitObs, Nil, Nil, 0),
+        Nil -> {
+            if (emitObs && mapLen(ctx.vcAdtInvs) > 0 && typeContainsAnyOpaqueInv(ctx, elemTy, None)) {
+                let msg = "zero-initialized array element type `" + typeToString(elemTy) + "` carries a type invariant and cannot be zero-initialized in `" + ctx.vcCurFn + "`";
+                let zHint = Some("use `arrayNew(len, validInit)` or allocate zero-length arrays");
+                match lenV {
+                    Some(ls) -> dischargeObligation(ctx, st2a, "type_invariant", sp, msg, "(bvsle " + ls + " #x0000000000000000)", zHint),
+                    None -> recordUnknownReason(ctx, "type_invariant", sp, msg, "unmodeled_type_invariant", "array length expression is not modeled in SMT"),
+                }
+            };
+            st2a
+        },
+    };
     let loc = freshLoc(ctx, label);
     let eSort = elemSortForContainer(ctx, arrTy);
     checkArrayLenNonNeg(ctx, st2, sp, lenV, emitObs);
@@ -2452,6 +2474,14 @@ def evalUserOrUnknownCallDir(
                     Some(sf) -> sf.sfIsBuiltinStdlib,
                     None -> false,
                 };
+                let calleeReachesActiveInv = match ctx.vcActiveInvAdts {
+                    Nil -> false,
+                    activeAdts -> any(callee.fsParams, (pvd: VarDecl) -> {
+                        let pty = schemeBody(pvd.vscm);
+                        let scanTy = if (isCellType(pty) || isArrayType(pty)) elemTypeOf(pty) else pty;
+                        any(collectReachableOpaqueAdtsInType(ctx, scanTy, None, Nil, Nil), a -> listContainsStr(activeAdts, a))
+                    }),
+                };
                 if (inQuantifier(ctx)) {
                     // Inside a quantifier body: cannot declare top-level Skolem constants depending on bound vars;
                     // unfold inline (1-step, domain-guarded if `requires` present) or emit pure mathematical UF directly!
@@ -2559,7 +2589,9 @@ def evalUserOrUnknownCallDir(
                                         (@curCallSt, None)
                                     } else {
                                         // Assume callee `ensures` (with `vcOldState = Some(calleeSt)` for modular `old(...)`!)
-                                        let ensList = if (hasMutAlias) Nil else callee.fsEnsures;
+                                        // Suppress `ensures` while evaluating a type invariant on a callee whose parameter
+                                        // reaches an active invariant ADT to prevent circular self-proofs.
+                                        let ensList = if (hasMutAlias || calleeReachesActiveInv) Nil else callee.fsEnsures;
                                         (assumeCalleeEnsures(ctx, calleeSt, stAfterMut, @curCallSt, @calleeVars, ensList, SymModeled(rsym)), Some(rsym))
                                     }
                                 },
@@ -2567,7 +2599,7 @@ def evalUserOrUnknownCallDir(
                         },
                         None -> {
                             // Void or unmodeled return type: STILL assume callee `ensures`
-                            let ensList = if (hasMutAlias) Nil else callee.fsEnsures;
+                            let ensList = if (hasMutAlias || calleeReachesActiveInv) Nil else callee.fsEnsures;
                             (assumeCalleeEnsures(ctx, calleeSt, stAfterMut, stAfterMut, @calleeVars, ensList, SymUnmodeled), None)
                         },
                     }
@@ -3063,7 +3095,7 @@ pub def collectUserVerifyFnNamesWithScopes(
             None -> (),
         }
     });
-    listRev(@outRev)
+    expandSelectedFnsForOpaqueInvariants(pm, prog, entryFile, scopeDirs, fnFilters, listRev(@outRev))
 }
 pub def verifyCoreProgramWithScopes(
     prog: CoreProgram,
@@ -3080,7 +3112,7 @@ pub def verifyCoreProgramWithScopes(
     let hasMarked = scopeHasMarkedVerifiedFn(pm, prog, entryFile, scopeDirs);
     let specs: Map String FnSpec = mapNew();
     let callGraph: Map String (List String) = mapNew();
-    let userFnsRev: Cell (List FnSpec) = cell Nil;
+    let initSelectedRev: Cell (List String) = cell Nil;
 
     forEach(prog.coreFnNames, nm -> {
         match mapGet(prog.coreFns, nm) {
@@ -3091,12 +3123,19 @@ pub def verifyCoreProgramWithScopes(
                 let isVer = isMarkedOrNestedVerifiedFn(prog, nm);
                 if (isUserFnToVerify(pm, fd, entryFile, scopeDirs)
                     && shouldSelectFnForVerify(prog, nm, isVer, fnFilters, verifyAll, hasMarked)) {
-                    userFnsRev <- Cons(sp, @userFnsRev)
+                    initSelectedRev <- Cons(nm, @initSelectedRev)
                 }
             },
             None -> (),
         }
     });
+    let selectedNames = expandSelectedFnsForOpaqueInvariants(
+        pm, prog, entryFile, scopeDirs, fnFilters, listRev(@initSelectedRev)
+    );
+    let userFnsRev: Cell (List FnSpec) = cell Nil;
+    forEach(selectedNames, nm ->
+        forEach(mapGet(specs, nm), sp -> userFnsRev <- Cons(sp, @userFnsRev))
+    );
 
     let selectedUnseededRev: Cell (List (String, Span)) = cell Nil;
     forEach(prog.coreUnseededPolyFns, ((pnm, psp, pVer)) -> {
