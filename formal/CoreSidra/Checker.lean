@@ -1048,17 +1048,16 @@ private def inferVarUseTysArms (Δ : AdtEnv) (Φ : FunEnv) (x : Ident) (expected
 termination_by arms => sizeOf arms
 end
 
-private def inferDivergingVarCands (Δ : AdtEnv) (Φ : FunEnv) (expected : Option Ty)
-    (x : Ident) (body : Expr) : List Ty :=
+/-- Deterministic type synthesis for a variable bound to a closed diverging `let` RHS:
+    collect all use-site types in `body` (plus `expected` at tail positions) and take
+    their greatest lower bound under `tySub` (`meetAllTys`), falling back to the first
+    observed type or `.void` when unused. Runs in a single pass with no backtracking. -/
+private def inferDivergingVarTy (Δ : AdtEnv) (Φ : FunEnv) (expected : Option Ty)
+    (x : Ident) (body : Expr) : Ty :=
   let raw := dedupTys (inferVarUseTys Δ Φ x expected body)
-  let cands := dedupTys ((meetAllTys raw).toList ++ raw)
-  if cands.isEmpty then [.void] else cands
-
-private def checkTyMatchesExpected (expected : Option Ty) (ct : CheckTy) : Bool :=
-  match expected, ct with
-  | none, _ => true
-  | some _, .diverging => true
-  | some expTy, .concrete τ => tySub τ expTy
+  match meetAllTys raw with
+  | some τ => τ
+  | none => raw.headD .void
 
 mutual
 def inferJoinParamTys (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (lbl : Ident)
@@ -1076,7 +1075,8 @@ def inferJoinParamTys (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (lbl :
     match checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ e1 with
     | .ok (.concrete τ1) => inferJoinParamTys Δ Φ sendAdts lbl (extendCtx Γ x τ1) e2
     | .ok .diverging =>
-      inferJoinParamTysCands Δ Φ sendAdts lbl Γ x e2 (inferDivergingVarCands Δ Φ none x e2)
+      let τ1 := inferDivergingVarTy Δ Φ none x e2
+      inferJoinParamTys Δ Φ sendAdts lbl (extendCtx Γ x τ1) e2
     | _ => none
   | .if_ _ t e =>
     mergeParamTysOpt
@@ -1106,7 +1106,7 @@ def inferJoinParamTys (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (lbl :
         | none => none
     mergeParamTysOpt fromEntry fromJs
   | _ => none
-termination_by e => (sizeOf e, 0)
+termination_by e => sizeOf e
 
 def inferJoinParamTysArms (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (lbl : Ident)
     (Γ : Ctx) (τs : Ty) : List (Pat × Expr) → Option (List Ty)
@@ -1117,16 +1117,7 @@ def inferJoinParamTysArms (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (l
       | .ok bs => inferJoinParamTys Δ Φ sendAdts lbl (extendMany Γ bs) body
       | .error _ => none
     mergeParamTysOpt here (inferJoinParamTysArms Δ Φ sendAdts lbl Γ τs rest)
-termination_by arms => (sizeOf arms, 0)
-
-def inferJoinParamTysCands (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (lbl : Ident)
-    (Γ : Ctx) (x : Ident) (e2 : Expr) : List Ty → Option (List Ty)
-  | [] => none
-  | τ :: rest =>
-    match inferJoinParamTys Δ Φ sendAdts lbl (extendCtx Γ x τ) e2 with
-    | some ps => some ps
-    | none => inferJoinParamTysCands Δ Φ sendAdts lbl Γ x e2 rest
-termination_by cands => (sizeOf e2, cands.length + 1)
+termination_by arms => sizeOf arms
 
 def checkExprJE (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (expected : Option Ty)
     (J : JoinCtx) (Γ : Ctx) : Expr → Except String CheckTy
@@ -1206,13 +1197,14 @@ def checkExprJE (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (expected : 
   | .let_ x e1 e2 =>
     -- `e1` is checked under `emptyJoinCtx`, so any escaping jump to an enclosing join label
     -- is rejected at `Expr.jump`. A closed diverging `e1` (e.g. a non-terminating `joinrec`
-    -- wrapped by `ensures` checks) inhabits any type `τ1`; try all candidate types gathered
-    -- from `e2`'s use sites, their meet, and `expected` (default `[.void]`).
+    -- wrapped by `ensures` checks) inhabits any type `τ1`; deterministically pick the
+    -- greatest lower bound of all use-site + `expected` types and check `e2` once.
     match checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ e1 with
     | .error err => .error err
     | .ok (.concrete τ1) => checkExprJE Δ Φ sendAdts expected J (extendCtx Γ x τ1) e2
     | .ok .diverging =>
-      checkLetDivergingCands Δ Φ sendAdts expected J Γ x e2 (inferDivergingVarCands Δ Φ expected x e2)
+      let τ1 := inferDivergingVarTy Δ Φ expected x e2
+      checkExprJE Δ Φ sendAdts expected J (extendCtx Γ x τ1) e2
   | .if_ c t e =>
     match checkExprJE Δ Φ sendAdts none emptyJoinCtx Γ c with
     | .error err => .error err
@@ -1337,20 +1329,7 @@ def checkExprJE (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (expected : 
       | .error err => .error err
       | .ok (_, retTy) => .ok (.concrete retTy)
   | .trap t => .error s!"runtime trap {repr t} not allowed in static Core IR"
-termination_by e => (sizeOf e, 0)
-
-def checkLetDivergingCands (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident)
-    (expected : Option Ty) (J : JoinCtx) (Γ : Ctx) (x : Ident) (e2 : Expr) :
-    List Ty → Except String CheckTy
-  | [] => .error s!"let '{x}': diverging rhs cannot satisfy body constraints"
-  | [τ] => checkExprJE Δ Φ sendAdts expected J (extendCtx Γ x τ) e2
-  | τ :: rest =>
-    match checkExprJE Δ Φ sendAdts expected J (extendCtx Γ x τ) e2 with
-    | .ok ct =>
-      if checkTyMatchesExpected expected ct then .ok ct
-      else checkLetDivergingCands Δ Φ sendAdts expected J Γ x e2 rest
-    | .error _ => checkLetDivergingCands Δ Φ sendAdts expected J Γ x e2 rest
-termination_by cands => (sizeOf e2, cands.length + 1)
+termination_by e => sizeOf e
 
 def checkExprList (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (Γ : Ctx) :
     List Expr → Except String (List Ty)
@@ -1363,7 +1342,7 @@ def checkExprList (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (Γ : Ctx)
       match checkExprList Δ Φ sendAdts Γ es with
       | .error err => .error err
       | .ok τs => .ok (τ :: τs)
-termination_by es => (sizeOf es, 0)
+termination_by es => sizeOf es
 
 def checkArmsJE (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (expected : Option Ty)
     (J : JoinCtx) (Γ : Ctx) (τs : Ty) : List (Pat × Expr) → Except String CheckTy
@@ -1378,7 +1357,7 @@ def checkArmsJE (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (expected : 
         match checkArmsJE Δ Φ sendAdts expected J Γ τs rest with
         | .error err => .error err
         | .ok crest => joinCheckTy cb crest "match arm type mismatch"
-termination_by arms => (sizeOf arms, 0)
+termination_by arms => sizeOf arms
 end
 
 def checkExprJ (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (J : JoinCtx) (Γ : Ctx)
@@ -1567,8 +1546,9 @@ theorem checkExprJE_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident}
       cases ct1 with
       | diverging =>
         simp only [h1] at h
-        obtain ⟨τ1, hs2⟩ := checkLetDivergingCands_sound hcl h
+        let τ1 := inferDivergingVarTy Δ Φ expected x e2
         have hs1 : HasType Δ Φ [] emptyTaskTy Γ e1 τ1 := checkExprJE_sound hcl h1 τ1
+        have hs2 := checkExprJE_sound hcl h
         cases ct with
         | concrete τ => exact .let_ hs1 hs2
         | diverging => intro τ; exact .let_ hs1 (hs2 τ)
@@ -1811,34 +1791,7 @@ theorem checkExprJE_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident}
         rcases checkConcPrim_sound hcl hcp with ⟨hsub, hprim⟩
         exact .concPrim hprim (typingList_sub hsub (checkExprList_sound hcl hargs)) (TySub.refl _)
   | trap _ => simp [checkExprJE] at h
-termination_by (sizeOf e, 0)
-
-theorem checkLetDivergingCands_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident}
-    {expected : Option Ty} {J : JoinCtx} {Γ : Ctx} {x : Ident} {e2 : Expr}
-    {cands : List Ty} {ct : CheckTy}
-    (hcl : checkSendAdtsClosed Δ sendAdts = true)
-    (h : checkLetDivergingCands Δ Φ sendAdts expected J Γ x e2 cands = .ok ct) :
-    ∃ τ1, ct.satisfies Δ Φ J (extendCtx Γ x τ1) e2 := by
-  cases cands with
-  | nil => simp [checkLetDivergingCands] at h
-  | cons τ rest =>
-    cases rest with
-    | nil =>
-      simp only [checkLetDivergingCands] at h
-      exact ⟨τ, checkExprJE_sound hcl h⟩
-    | cons τ' rest' =>
-      simp only [checkLetDivergingCands] at h
-      cases h1 : checkExprJE Δ Φ sendAdts expected J (extendCtx Γ x τ) e2 with
-      | error _ =>
-        simp only [h1] at h
-        exact checkLetDivergingCands_sound hcl h
-      | ok ct1 =>
-        simp only [h1] at h
-        split at h
-        · cases h
-          exact ⟨τ, checkExprJE_sound hcl h1⟩
-        · exact checkLetDivergingCands_sound hcl h
-termination_by (sizeOf e2, cands.length + 1)
+termination_by sizeOf e
 
 theorem checkExprList_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {Γ : Ctx}
     {es : List Expr} {τs : List Ty}
@@ -1860,7 +1813,7 @@ theorem checkExprList_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} 
         | ok τs' =>
           simp only [h2] at h; cases h
           exact .cons (checkExprJE_sound hcl h1) (checkExprList_sound hcl h2)
-termination_by (sizeOf es, 0)
+termination_by sizeOf es
 
 theorem checkArmsJE_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident}
     {expected : Option Ty} {J : JoinCtx} {Γ : Ctx}
@@ -1912,7 +1865,7 @@ theorem checkArmsJE_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident}
             · cases h
               intro τr
               exact .cons hpat (hbody τr) (hrest τr)
-termination_by (sizeOf arms, 0)
+termination_by sizeOf arms
 end
 
 theorem checkExprJ_sound {Δ : AdtEnv} {Φ : FunEnv} {sendAdts : List Ident} {J : JoinCtx} {Γ : Ctx}

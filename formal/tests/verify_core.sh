@@ -2460,6 +2460,11 @@ cat > "$TMP_DIR/jp_positive.sdrcore" << 'EOF'
             (lit-unit)
             (apply-dir "$gs$contract_fail" (lit-str "ensures violated")))
           (var "__sdr_res"))))
+    (fun "jp_ho_use1" (("h" (fn local ((fn shared () int)) (fn shared () int)))) void (lit-unit))
+    (fun "jp_ho_use2" (("h" (fn shared ((fn local () int)) (fn local () int)))) void (lit-unit))
+    (fun "jp_let_contra_cov_meet" () void
+      (let "h" (joinrec "$again" () (jump "$again") (jump "$again"))
+        (block (apply-dir "jp_ho_use1" (var "h")) (apply-dir "jp_ho_use2" (var "h")))))
     (fun "jp_stack_cell" () int
       (let "c" (cell-new (lit-int 0))
         (block
@@ -2561,6 +2566,32 @@ for neg in nontail_bin nontail_let nonrec_self out_of_scope lam_capture arity ar
         exit 1
     fi
 done
+# Negative 11: 25-deep nested closed diverging lets with an unbound variable at the leaf
+# must fail fast in a single deterministic pass (regression against 2^N backtracking blowup)
+{
+    printf '%s\n' '(program (adts) (funs'
+    printf '%s\n' '  (fun "w" (("f" (fn local () int))) void (lit-unit))'
+    printf '%s\n' '  (fun "s" (("f" (fn shared () int))) void (lit-unit))'
+    printf '  (fun "main" () int '
+    i=1
+    while [ "$i" -le 25 ]; do
+        printf '(let "x%d" (joinrec "$l%d" () (jump "$l%d") (jump "$l%d")) (block (apply-dir "w" (var "x%d")) (apply-dir "s" (var "x%d")) ' \
+            "$i" "$i" "$i" "$i" "$i" "$i"
+        i=$((i + 1))
+    done
+    printf '(var "undefined")'
+    i=1
+    while [ "$i" -le 25 ]; do
+        printf '))'
+        i=$((i + 1))
+    done
+    printf ')\n) (stack-allocs) (gc-masks))\n'
+} > "$TMP_DIR/jp_neg_deep_nested_let.sdrcore"
+if "$CHECKER_BIN" "$TMP_DIR/jp_neg_deep_nested_let.sdrcore" > "$TMP_DIR/jp_neg_deep_nested_let.log" 2>&1; then
+    echo "FAIL [jp_neg_deep_nested_let]: Lean sidra-check accepted unbound variable in 25-deep nested diverging let" >&2
+    exit 1
+fi
+grep -q "unbound variable 'undefined'" "$TMP_DIR/jp_neg_deep_nested_let.log"
 # VCG fail-closed regression: VCG explicitly rejects join/jump rather than emitting unsound VCs
 cat > "$TMP_DIR/jp_vcg_failclosed.sdrcore" << 'EOF'
 (program
@@ -2578,5 +2609,5 @@ if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/jp_vcg_failclosed.sdrcore" > "$TMP_DIR/
     exit 1
 fi
 grep -q 'VCG FAIL-CLOSED' "$TMP_DIR/jp_vcg_failclosed.log"
-echo "PASS [join_points_lean]: Lean sidra-check verified join/joinrec/jump (basic, fallthrough, loop sum, nested break, same-label non-rec shadowing, closed diverging spin/lambda/let-rhs/ensures/use-order/shared-tuple, stack-promoted cell + --eval), rejected all 10 invalid join-point programs, and verified VCG fail-closed on join"
+echo "PASS [join_points_lean]: Lean sidra-check verified join/joinrec/jump (basic, fallthrough, loop sum, nested break, same-label non-rec shadowing, closed diverging spin/lambda/let-rhs/ensures/use-order/shared-tuple/contra-cov-meet, stack-promoted cell + --eval), rejected all 11 invalid join-point programs (incl. fast 25-deep nested diverging let), and verified VCG fail-closed on join"
 echo "PASS [vcg_live_cross_verification]: sidra verify --dump-core <-> Lean sidra-check --verify-vcg cross-checked (positive + fail-closed + violated ensures/divZero/entryInv + T1 local cell + T2 Int64 shift/casts + T3 mutual-rec decreases + Z6b shadowed assume + in-place compiler kernels + mixed verified def)"
