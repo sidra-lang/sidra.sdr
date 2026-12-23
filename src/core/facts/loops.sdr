@@ -11,7 +11,7 @@ use ast.{
 use core.{
     TaggedTerm, CoreArm, JoinSpec, FunDef, ExternDef,
     TmLit, TmVar, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch,
-    isShadowedBuiltin
+    isShadowedBuiltin, termMentionsFreeVar
 }
 use core.facts.env.{
     BceStrMap, BceWriteSummary, BceDirtyCells, BceDirtyNone, BceDirtySome,
@@ -467,7 +467,11 @@ def ssaCondProvesStepSafe(
 }
 
 def extractJoinCondGuard(tm: TaggedTerm, jName: String, boundNames: List String): Option TaggedTerm = match tm.tnode {
-    TmIf(cond, thenTm, elseTm) if (!termHasJumpNamed(cond, jName) && !termHasJumpNamed(elseTm, jName) && termHasJumpNamed(thenTm, jName)) ->
+    TmIf(cond, thenTm, elseTm)
+        if (!termHasJumpNamed(cond, jName)
+            && !termHasJumpNamed(elseTm, jName)
+            && termHasJumpNamed(thenTm, jName)
+            && !any(boundNames, bn -> termMentionsFreeVar(cond, bn))) ->
         Some(cond),
     TmLet(vd, val, body) if (!termHasJumpNamed(val, jName)) ->
         extractJoinCondGuard(body, jName, Cons(vd.vname, boundNames)),
@@ -531,7 +535,7 @@ def analyzeSsaJoinParams(st: FactFnState, js: JoinSpec, entryBody: TaggedTerm, s
                             },
                             None -> false,
                         });
-                        if (allInc && @incStepCell >= 1) {
+                        if (allInc && @incStepCell >= 1 && entryIsDirectSingle) {
                             let step = @incStepCell;
                             let initFactOpt: Cell (Option RefFact) = cell None;
                             let allNonNeg = cell true;
@@ -740,8 +744,10 @@ def checkMustStepCell(
                     else (alreadyStepped, false, 0),
             },
         TmLet(vd, rhs, body) -> {
+            let hasLoopJumpR = match loopJoinOpt { Some(lj) -> termHasJumpNamed(rhs, lj), None -> false };
             let (okR, divR, sR) = checkMustStepCell(rhs, cellName, snapNames, w, wantInc, loopJoinOpt, alreadyStepped, fns, externs, budget);
             if (divR) (okR, true, sR)
+            else if (!(okR && sR >= 1) && (termWritesTargetCell(rhs, cellName, fns, externs, budget) || (!alreadyStepped && hasLoopJumpR))) (false, false, 0)
             else {
                 let steppedAfterR = alreadyStepped || (okR && sR >= 1);
                 let baseSnaps = removeNameFromList(snapNames, vd.vname);
@@ -768,7 +774,8 @@ def checkMustStepCell(
                     curOk <- okE
                 } else if (okE && sE >= 1) {
                     curStepped <- true
-                } else if (termWritesTargetCell(e, cellName, fns, externs, budget)) {
+                } else if (termWritesTargetCell(e, cellName, fns, externs, budget)
+                    || (!@curStepped && match loopJoinOpt { Some(lj) -> termHasJumpNamed(e, lj), None -> false })) {
                     curOk <- false
                 }
             });
@@ -776,24 +783,28 @@ def checkMustStepCell(
             else (@curOk && @curStepped, false, @curMax)
         },
         TmIf(c, t, e) ->
-            if (termWritesTargetCell(c, cellName, fns, externs, budget)) (false, false, 0)
+            if (termWritesTargetCell(c, cellName, fns, externs, budget)
+                || (!alreadyStepped && match loopJoinOpt { Some(lj) -> termHasJumpNamed(c, lj), None -> false })) (false, false, 0)
             else {
                 let (okT, divT, sT) = checkMustStepCell(t, cellName, snapNames, w, wantInc, loopJoinOpt, alreadyStepped, fns, externs, budget);
                 let (okE, divE, sE) = checkMustStepCell(e, cellName, snapNames, w, wantInc, loopJoinOpt, alreadyStepped, fns, externs, budget);
                 (okT && okE, divT && divE, maxI64(sT, sE))
             },
         TmMatch(s, arms) ->
-            if (termWritesTargetCell(s, cellName, fns, externs, budget)) (false, false, 0)
+            if (termWritesTargetCell(s, cellName, fns, externs, budget)
+                || (!alreadyStepped && match loopJoinOpt { Some(lj) -> termHasJumpNamed(s, lj), None -> false })) (false, false, 0)
             else {
                 let allOk = cell true;
                 let allDiv = cell true;
                 let maxS = cell 0;
                 forEach(arms, (arm: CoreArm) -> if (@allOk) {
-                    let guardWrites = match arm.caGuard {
-                        Some(g) -> termWritesTargetCell(g, cellName, fns, externs, budget),
+                    let guardBad = match arm.caGuard {
+                        Some(g) ->
+                            termWritesTargetCell(g, cellName, fns, externs, budget)
+                            || (!alreadyStepped && match loopJoinOpt { Some(lj) -> termHasJumpNamed(g, lj), None -> false }),
                         None -> false,
                     };
-                    if (guardWrites) {
+                    if (guardBad) {
                         allOk <- false;
                         allDiv <- false
                     } else {
@@ -874,8 +885,18 @@ def condHasInvariantBoundOnCell(
             }
             || (step > 1 && match op {
                 OpLt -> isCell(l) && match r.tnode {
-                    TmBin(OpSub, baseR, offR) ->
-                        isInv(baseR) && match extractIntLit(offR, w) { Some(k) -> k >= step - 1, None -> false },
+                    TmBin(OpSub, baseR, offR) -> {
+                        // Require baseR >= 0 so `baseR - offR` cannot underflow/wrap near refMinBound(w).
+                        let baseNonNeg = match baseR.tnode {
+                            TmApplyDir(vd, Cons(a0, Nil)) if (isLenBuiltin(vd.vname, fns, externs)) ->
+                                match a0.tnode { TmVar(_) -> true, _ -> false },
+                            _ -> match extractIntLit(baseR, w) { Some(v) -> v >= 0, None -> false },
+                        };
+                        baseNonNeg && match extractIntLit(offR, w) {
+                            Some(k) -> k >= step - 1 && k <= refMaxBound(w),
+                            None -> false,
+                        }
+                    },
                     _ -> match extractIntLit(r, w) { Some(k) -> k <= refMaxBound(w) - (step - 1), None -> false },
                 },
                 _ -> false,

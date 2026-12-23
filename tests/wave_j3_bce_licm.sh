@@ -17,7 +17,7 @@ esac
 
 cat > "$TMP_DIR/j3_ir_and_run.sdr" << 'EOF'
 use std.vec.{Vec, vecNew, vecPush, vecPop, vecLen, vecAt, vecSet}
-use std.bytes.{Bytes, bytesNew, bytesPushByte, bytesClear, bytesLen, bytesGet, bytesSet}
+use std.bytes.{Bytes, bytesNew, bytesPushByte, bytesPushStr, bytesClear, bytesLen, bytesGet, bytesSet}
 use std.str.intToStr
 use std.bench.blackBox
 
@@ -121,6 +121,12 @@ def sumArrSsaJoinRec(a: MutArray Int, i: Int, acc: Int): Int = {
     else @scratch
 }
 
+def sumArrSsaStride2Safe(a: MutArray Int, i: Int, acc: Int): Int = {
+    let scratch = cell (acc + 0);
+    if (i >= 0 && i < arrayLen(a) - 1) sumArrSsaStride2Safe(a, i + 2, @scratch + arrayGet(a, i) + arrayGet(a, i + 1))
+    else @scratch
+}
+
 def sumJoinCseAndLicm(a: MutArray Int, x: Int): Int = {
     let k = (x * 7) + 13;
     let acc = cell 0;
@@ -221,6 +227,91 @@ def allocCountingLoop(n: Int): List Int = {
     @acc
 }
 
+// P1 regression: fused `bytesPushStr` override + TmLet-floated form MUST invalidate Bytes len facts
+def bytesPushStrLenFresh(b: Bytes, s: String, k: Int): String = {
+    let n = bytesLen(b);
+    bytesPushStr(b, "a" + s + intToStr(k));
+    let m = bytesLen(b);
+    if (m == n) "STALE" else "ok"
+}
+
+def bytesPushStrGetDirect(b: Bytes, s: String): Int = {
+    let n = bytesLen(b);
+    bytesPushStr(b, "a" + s);
+    bytesGet(b, n)
+}
+
+def bytesPushStrLenFloated(b: Bytes, s: String): String = {
+    let n = bytesLen(b);
+    let tmp = "a" + s;
+    bytesPushStr(b, tmp);
+    let m = bytesLen(b);
+    if (m == n) "STALE" else "ok"
+}
+
+def bytesPushStrGetFloated(b: Bytes, s: String): Int = {
+    let n = bytesLen(b);
+    let tmp = "a" + s;
+    bytesPushStr(b, tmp);
+    bytesGet(b, n)
+}
+
+// Integer overflow / Int32 / negative-init / SSA negative BCE cases: MUST retain bounds checks!
+def sumArrStride2Unbounded(a: MutArray Int, lim: Int): Int = {
+    let acc = cell 0;
+    let i = cell 0;
+    while (@i < lim) {
+        let idx = @i;
+        acc <- @acc + arrayGet(a, idx);
+        i <- idx + 2
+    };
+    @acc
+}
+
+def sumArrNegInit(a: MutArray Int): Int = {
+    let acc = cell 0;
+    let i = cell -1;
+    while (@i < arrayLen(a)) {
+        acc <- @acc + arrayGet(a, @i);
+        i <- @i + 1
+    };
+    @acc
+}
+
+def sumArrI32OverflowRisk(a: MutArray Int, lim: Int32): Int = {
+    let acc = cell 0;
+    let i: Cell Int32 = cell 0i32;
+    while (@i < lim) {
+        let idx = @i;
+        acc <- @acc + arrayGet(a, i32ToInt(idx));
+        i <- idx + 2i32
+    };
+    @acc
+}
+
+def sumArrI32LeMaxRisk(a: MutArray Int, lim: Int32): Int = {
+    let acc = cell 0;
+    let i: Cell Int32 = cell 0i32;
+    while (@i <= lim) {
+        let idx = @i;
+        acc <- @acc + arrayGet(a, i32ToInt(idx));
+        i <- idx + 1i32
+    };
+    @acc
+}
+
+def sumArrSsaStride2Unsafe(a: MutArray Int, lim: Int, i: Int, acc: Int): Int = {
+    let scratch = cell (acc + 0);
+    if (i >= 0 && i < lim) sumArrSsaStride2Unsafe(a, lim, i + 2, @scratch + arrayGet(a, i))
+    else @scratch
+}
+
+def sumArrSsaNegInit(a: MutArray Int, i: Int, acc: Int): Int = {
+    let scratch = cell (acc + 0);
+    if (i < arrayLen(a)) sumArrSsaNegInit(a, i + 1, @scratch + arrayGet(a, i))
+    else @scratch
+}
+
 def main(): Void = {
     let v0 = vecNew();
     vecPush(v0, 10);
@@ -249,15 +340,27 @@ def main(): Void = {
     let r6 = sumArrStride2(a);
     let r7 = sumArrColdPanic(a);
     let r8 = sumArrSsaJoinRec(a, 0, 0);
+    let r8s = sumArrSsaStride2Safe(a, 0, 0);
     let r9 = sumJoinCseAndLicm(a, 3);
     vecScaleInPlace(v);
     let r10 = sumVecFor(v);
     bytesXorInPlace(b);
     let r11 = sumBytesFor(b);
 
+    // P1 fused bytesPushStr regressions
+    let pb1 = blackBox(bytesNew());
+    let p1s1 = bytesPushStrLenFresh(pb1, blackBox("bc"), blackBox(42));
+    let pb2 = blackBox(bytesNew());
+    let p1g1 = bytesPushStrGetDirect(pb2, blackBox("xy"));
+    let pb3 = blackBox(bytesNew());
+    let p1s2 = bytesPushStrLenFloated(pb3, blackBox("bc"));
+    let pb4 = blackBox(bytesNew());
+    let p1g2 = bytesPushStrGetFloated(pb4, blackBox("xy"));
+
     // Keep negative functions live in IR without triggering traps on empty/zero inputs
     let ev: Vec Int = blackBox(vecNew());
     let eb: Bytes = blackBox(bytesNew());
+    let ea: MutArray Int = blackBox(arrayNew(0, 0));
     let _ = blackBox(vecMutatePopInLoop(ev));
     let _ = blackBox(vecMutateAliasInLoop(ev));
     let _ = blackBox(vecMutateClosureInLoop(ev, blackBox(_ -> ())));
@@ -266,12 +369,19 @@ def main(): Void = {
     let _ = blackBox(condStepColdPanic(blackBox(0), blackBox(true)));
     let _ = blackBox(movingBoundColdPanic(blackBox(0)));
     let _ = blackBox(allocCountingLoop(blackBox(3)));
+    let _ = blackBox(sumArrStride2Unbounded(ea, blackBox(0)));
+    let _ = if (blackBox(false)) sumArrNegInit(ea) else 0;
+    let _ = blackBox(sumArrI32OverflowRisk(ea, blackBox(0i32)));
+    let _ = blackBox(sumArrI32LeMaxRisk(ea, blackBox(-1i32)));
+    let _ = blackBox(sumArrSsaStride2Unsafe(ea, blackBox(0), blackBox(0), blackBox(0)));
+    let _ = blackBox(sumArrSsaNegInit(ea, blackBox(0), blackBox(0)));
 
     printLn(
         intToStr(r1) + "," + intToStr(r2) + "," + intToStr(r3) + ","
         + intToStr(r4) + "," + intToStr(r5) + "," + intToStr(r6) + ","
-        + intToStr(r7) + "," + intToStr(r8) + "," + intToStr(r9) + ","
-        + intToStr(r10) + "," + intToStr(r11)
+        + intToStr(r7) + "," + intToStr(r8) + "," + intToStr(r8s) + ","
+        + intToStr(r9) + "," + intToStr(r10) + "," + intToStr(r11) + ","
+        + p1s1 + "," + intToStr(p1g1) + "," + p1s2 + "," + intToStr(p1g2)
     )
 }
 EOF
@@ -321,9 +431,12 @@ assert "@sdr_bounds_fail64" not in b_cp, f"sumArrColdPanic should have 0 bounds 
 assert "@.poll()" not in b_cp, f"sumArrColdPanic should have 0 safepoint polls:\n{b_cp}"
 assert "@sdr_panic_len" in b_cp, f"sumArrColdPanic must preserve cold panic:\n{b_cp}"
 
-# SSA TmJoin induction variable BCE
+# SSA TmJoin induction variable BCE (stride 1 and stride 2 safe)
 b_ssa = fn_body("sumArrSsaJoinRec")
 assert "@sdr_bounds_fail64" not in b_ssa, f"sumArrSsaJoinRec should have 0 bounds traps:\n{b_ssa}"
+
+b_ssa2 = fn_body("sumArrSsaStride2Safe")
+assert "@sdr_bounds_fail64" not in b_ssa2, f"sumArrSsaStride2Safe should have 0 bounds traps:\n{b_ssa2}"
 
 # CSE across TmJoin: `(x * 7) + 13` computed only ONCE (not duplicated inside loop)
 b_cse = fn_body("sumJoinCseAndLicm")
@@ -344,17 +457,41 @@ for nm in ("infiniteColdPanic", "condStepColdPanic", "movingBoundColdPanic", "al
     b = fn_body(nm)
     assert "@.poll()" in b, f"{nm} MUST retain safepoint poll:\n{b}"
 
+for nm in (
+    "sumArrStride2Unbounded",
+    "sumArrNegInit",
+    "sumArrI32OverflowRisk",
+    "sumArrI32LeMaxRisk",
+    "sumArrSsaStride2Unsafe",
+    "sumArrSsaNegInit",
+):
+    b = fn_body(nm)
+    assert "@sdr_bounds_fail64" in b, f"{nm} MUST retain bounds check trap:\n{b}"
+
 print("PASS [wave_j3_ir]: all positive BCE/LICM/CSE/safepoint and negative soundness IR invariants verified")
 PYEOF
 
-# 3. Runtime Parity (--release vs --dev)
+# 3. Runtime Parity (--release vs --dev, plus SIDRA_JOBS=1 vs SIDRA_JOBS=4 with .sdri cache)
 "$SIDRA_BIN" --release --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/j3_ir_and_run.sdr" -o "$TMP_DIR/j3_rel$EXE_EXT"
 "$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/j3_ir_and_run.sdr" -o "$TMP_DIR/j3_dev$EXE_EXT"
+SIDRA_CACHE_DIR="$TMP_DIR/cache_j1" SIDRA_JOBS=1 "$SIDRA_BIN" --release --runtime "$SIDRA_RUNTIME" "$TMP_DIR/j3_ir_and_run.sdr" -o "$TMP_DIR/j3_j1$EXE_EXT"
+SIDRA_CACHE_DIR="$TMP_DIR/cache_j4" SIDRA_JOBS=4 "$SIDRA_BIN" --release --runtime "$SIDRA_RUNTIME" "$TMP_DIR/j3_ir_and_run.sdr" -o "$TMP_DIR/j3_j4_cold$EXE_EXT"
+SIDRA_CACHE_DIR="$TMP_DIR/cache_j4" SIDRA_JOBS=4 "$SIDRA_BIN" --release --runtime "$SIDRA_RUNTIME" "$TMP_DIR/j3_ir_and_run.sdr" -o "$TMP_DIR/j3_j4_warm$EXE_EXT"
+SIDRA_CACHE_DIR="$TMP_DIR/cache_j1" SIDRA_JOBS=1 "$SIDRA_BIN" -e "$TMP_DIR/j3_ir_and_run.sdr" -o "$TMP_DIR/j3_ir_j1.ll"
+SIDRA_CACHE_DIR="$TMP_DIR/cache_j4" SIDRA_JOBS=4 "$SIDRA_BIN" -e "$TMP_DIR/j3_ir_and_run.sdr" -o "$TMP_DIR/j3_ir_j4.ll"
+if ! cmp -s "$TMP_DIR/j3_ir_j1.ll" "$TMP_DIR/j3_ir_j4.ll"; then
+    echo "FAIL [wave_j3_jobs_ir]: SIDRA_JOBS=1 and SIDRA_JOBS=4 emitted different IR" >&2
+    exit 1
+fi
 REL_OUT="$("$TMP_DIR/j3_rel$EXE_EXT" | tr -d '\r')"
 DEV_OUT="$("$TMP_DIR/j3_dev$EXE_EXT" | tr -d '\r')"
-EXPECTED="100,100,100,10,10,80,80,80,352,200,1010"
-if [ "$REL_OUT" != "$EXPECTED" ] || [ "$DEV_OUT" != "$EXPECTED" ]; then
-    echo "FAIL [wave_j3_parity]: expected '$EXPECTED', got rel='$REL_OUT' dev='$DEV_OUT'" >&2
+J1_OUT="$("$TMP_DIR/j3_j1$EXE_EXT" | tr -d '\r')"
+J4_COLD_OUT="$("$TMP_DIR/j3_j4_cold$EXE_EXT" | tr -d '\r')"
+J4_WARM_OUT="$("$TMP_DIR/j3_j4_warm$EXE_EXT" | tr -d '\r')"
+EXPECTED="100,100,100,10,10,80,80,80,80,352,200,1010,ok,97,ok,97"
+if [ "$REL_OUT" != "$EXPECTED" ] || [ "$DEV_OUT" != "$EXPECTED" ] \
+    || [ "$J1_OUT" != "$EXPECTED" ] || [ "$J4_COLD_OUT" != "$EXPECTED" ] || [ "$J4_WARM_OUT" != "$EXPECTED" ]; then
+    echo "FAIL [wave_j3_parity]: expected '$EXPECTED', got rel='$REL_OUT' dev='$DEV_OUT' j1='$J1_OUT' j4c='$J4_COLD_OUT' j4w='$J4_WARM_OUT'" >&2
     exit 1
 fi
 
@@ -472,4 +609,17 @@ def main(): Void = {
 EOF
 run_trap_case "cold_panic" "neg_elem_trap"
 
-echo "PASS [wave_j3_bce_licm]: positive IR/BCE/LICM/CSE/safepoint + dev/release parity + 5 runtime soundness traps verified"
+cat > "$TMP_DIR/trap_neg_init.sdr" << 'EOF'
+def main(): Void = {
+    let a = arrayNew(4, 1);
+    let i = cell -1;
+    let acc = cell 0;
+    while (@i < arrayLen(a)) {
+        acc <- @acc + arrayGet(a, @i);
+        i <- @i + 1
+    }
+}
+EOF
+run_trap_case "neg_init" "out of bounds"
+
+echo "PASS [wave_j3_bce_licm]: positive IR/BCE/LICM/CSE/safepoint + P1 fused bytesPushStr + overflow/Int32/SSA + SIDRA_JOBS=1/4 + 6 runtime soundness traps verified"
