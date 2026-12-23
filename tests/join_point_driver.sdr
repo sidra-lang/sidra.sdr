@@ -1,0 +1,556 @@
+// Wave J0 regression test driver for Core IR `TmJoin` / `TmJump`.
+// Directly constructs Core programs with join points and exercises:
+//   1. `core.join_lint` (positive + negative invariants)
+//   2. `core.escape` (`jsIsRec == true` stack-slot reuse safety for Cell & TmJump)
+//   3. `core.dump` S-expression emission
+//   4. `interp` iterative O(1) host-stack evaluation (including n = 10000)
+//   5. LLVM (debug & release), WasmGC, and JS backend code emission
+
+use std.control.{forEach}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listMap, listLen}
+use std.map.{Map, mapNew, mapInsert}
+use std.vec.{vecNew, vecPush}
+use std.str.{intToStr, strContains}
+use sys.env.{argAt}
+use sys.fs.{writeFile}
+use ast.{
+    Span, emptySpan,
+    Type, TyVoid, TyCon, TyArr, TyComp, tyEffEmpty,
+    Scheme, ScmMono,
+    LitInt, LitBool, LitChar, LitUnit,
+    BinOp, OpAdd, OpSub, OpMul, OpLt, OpLe, OpGt,
+    VarDecl, Pattern, PatVar, PatCtor
+}
+use infer.{VariantInfo, AdtInfo}
+use core.{
+    CoreProgram, FunDef, ClosureSpec, TaggedTerm, CoreArm,
+    JoinContract, JoinSpec, Term,
+    TmLit, TmVar, TmBlock, TmMakeCls, TmApplyDir,
+    TmBin, TmLet, TmIf, TmJoin, TmJump, TmMatch, TmMakeData,
+    isStackAlloc
+}
+use core.escape.{runEscapeAnalysisWithTables}
+use core.join_lint.{lintJoinProgram, lintJoinFnDef}
+use core.dump.{dumpCoreProgramSExpr}
+use interp.{newInterpState, evalTerm, VInt}
+use codegen.{emitLoweredLlvmIr}
+use codegen.ir.{defaultCodegenOpts}
+use codegen.wasmgc.{emitProgramWasmGc, writeWasmGcBinary, emitProgramWasmGcGlue}
+use codegen.js.{emitProgramJs}
+
+def sp(): Span = emptySpan()
+def intTy(): Type = TyCon("Int")
+def boolTy(): Type = TyCon("Bool")
+def pairTy(): Type = TyCon("Pair")
+def cellPairTy(): Type = TyComp(TyCon("Cell"), pairTy())
+def voidTy(): Type = TyVoid
+
+def tm(ty: Type, node: Term): TaggedTerm =
+    TaggedTerm { tspan: sp(), tscm: ScmMono(ty), tnode: node }
+
+def vd(nm: String, ty: Type): VarDecl =
+    VarDecl { vname: nm, vscm: ScmMono(ty) }
+
+def tInt(n: Int): TaggedTerm = tm(intTy(), TmLit(LitInt(n)))
+def tBool(b: Bool): TaggedTerm = tm(boolTy(), TmLit(LitBool(b)))
+def tUnit(): TaggedTerm = tm(voidTy(), TmLit(LitUnit))
+def tVar(nm: String, ty: Type): TaggedTerm = tm(ty, TmVar(nm))
+def tBin(op: BinOp, l: TaggedTerm, r: TaggedTerm, ty: Type): TaggedTerm =
+    tm(ty, TmBin(op, l, r))
+def tLet(nm: String, ty: Type, v: TaggedTerm, b: TaggedTerm): TaggedTerm =
+    tm(match b.tscm { ScmMono(bt) -> bt, _ -> ty }, TmLet(vd(nm, ty), v, b))
+def tIf(c: TaggedTerm, t: TaggedTerm, e: TaggedTerm, ty: Type): TaggedTerm =
+    tm(ty, TmIf(c, t, e))
+def tBlk(es: List TaggedTerm, ty: Type): TaggedTerm =
+    tm(ty, TmBlock(es))
+def tJoin(resTy: Type, nm: String, ps: List VarDecl, body: TaggedTerm, isRec: Bool, entry: TaggedTerm): TaggedTerm =
+    tm(resTy, TmJoin(JoinSpec {
+        jsName: nm,
+        jsParams: ps,
+        jsBody: body,
+        jsIsRec: isRec,
+        jsContract: None,
+    }, entry))
+def tJump(lbl: String, args: List TaggedTerm, ty: Type): TaggedTerm =
+    tm(ty, TmJump(lbl, args))
+def tPair(a: TaggedTerm, b: TaggedTerm): TaggedTerm =
+    tm(pairTy(), TmMakeData("Pair", 0, [a, b], [intTy(), intTy()], Nil))
+def tUnpair(p: TaggedTerm, xNm: String, yNm: String, body: TaggedTerm, resTy: Type): TaggedTerm =
+    tm(resTy, TmMatch(p, [
+        CoreArm {
+            caPat: PatCtor("Pair", [PatVar(xNm, sp()), PatVar(yNm, sp())]),
+            caGuard: None,
+            caBody: body,
+        },
+        CoreArm {
+            caPat: PatCtor("Empty", Nil),
+            caGuard: None,
+            caBody: tm(resTy, match resTy { TyCon("Int") -> TmLit(LitInt(0)), _ -> TmMakeData("Pair", 1, Nil, Nil, Nil) }),
+        },
+    ]))
+
+def tCallDir(nm: String, ps: List Type, retTy: Type, args: List TaggedTerm): TaggedTerm = {
+    let fnTy = TyArr(tyEffEmpty(), TyVoid, ps, retTy);
+    tm(retTy, TmApplyDir(vd(nm, fnTy), args))
+}
+
+def mkFn(nm: String, ps: List VarDecl, retTy: Type, body: TaggedTerm): FunDef = {
+    let pTys = listMap(ps, (v: VarDecl) -> match v.vscm { ScmMono(t) -> t, _ -> intTy() });
+    FunDef {
+        fnName: nm,
+        fnSpan: sp(),
+        fnScm: ScmMono(TyArr(tyEffEmpty(), TyVoid, pTys, retTy)),
+        fnParams: ps,
+        fnFvs: Nil,
+        fnBody: body,
+    }
+}
+
+def assertEq(label: String, got: Int, expected: Int): Void = {
+    if (got != expected) {
+        panic("FAIL [" + label + "]: expected " + intToStr(expected) + ", got " + intToStr(got))
+    }
+}
+
+def assertTrue(label: String, cond: Bool): Void = {
+    if (!cond) {
+        panic("FAIL [" + label + "]")
+    }
+}
+
+def assertErr(label: String, r: Result Void String): Void = match r {
+    Ok(_) -> panic("FAIL [" + label + "]: expected lint error, got Ok"),
+    Err(_) -> (),
+}
+
+// 1. Non-recursive forward join (multi-branch diamond + direct exit)
+def buildForwardJoinFn(): FunDef = {
+    let rhs = tBin(OpAdd, tBin(OpMul, tVar("x", intTy()), tInt(2), intTy()), tInt(1), intTy());
+    let entry =
+        tIf(tBin(OpLt, tVar("n", intTy()), tInt(0), boolTy()),
+            tInt(77),
+            tIf(tBin(OpGt, tVar("n", intTy()), tInt(10), boolTy()),
+                tJump(".jp_fwd", [tInt(10)], intTy()),
+                tJump(".jp_fwd", [tVar("n", intTy())], intTy()),
+                intTy()),
+            intTy());
+    mkFn("jp_forward", [vd("n", intTy())], intTy(),
+        tJoin(intTy(), ".jp_fwd", [vd("x", intTy())], rhs, false, entry))
+}
+
+// 2. Canonical single-entry self-tail-recursive joinrec (pure numeric -> 0 safepoint polls)
+def buildSumRecFn(): FunDef = {
+    let rhs =
+        tIf(tBin(OpLe, tVar("i", intTy()), tInt(0), boolTy()),
+            tVar("acc", intTy()),
+            tJump(".jp_sum", [
+                tBin(OpSub, tVar("i", intTy()), tInt(1), intTy()),
+                tBin(OpAdd, tVar("acc", intTy()), tVar("i", intTy()), intTy()),
+            ], intTy()),
+            intTy());
+    let entry = tJump(".jp_sum", [tVar("n", intTy()), tInt(0)], intTy());
+    mkFn("jp_sum_rec", [vd("n", intTy())], intTy(),
+        tJoin(intTy(), ".jp_sum", [vd("i", intTy()), vd("acc", intTy())], rhs, true, entry))
+}
+
+// 3. General multi-entry self-tail-recursive joinrec (entry branches before entering loop)
+def buildMultiEntryFn(): FunDef = {
+    let rhs =
+        tIf(tBin(OpLe, tVar("i", intTy()), tInt(0), boolTy()),
+            tVar("acc", intTy()),
+            tJump(".jp_me", [
+                tBin(OpSub, tVar("i", intTy()), tInt(1), intTy()),
+                tBin(OpAdd, tVar("acc", intTy()), tVar("i", intTy()), intTy()),
+            ], intTy()),
+            intTy());
+    let entry =
+        tIf(tBin(OpLe, tVar("n", intTy()), tInt(0), boolTy()),
+            tInt(999),
+            tJump(".jp_me", [tVar("n", intTy()), tInt(0)], intTy()),
+            intTy());
+    mkFn("jp_multi_entry", [vd("n", intTy())], intTy(),
+        tJoin(intTy(), ".jp_me", [vd("i", intTy()), vd("acc", intTy())], rhs, true, entry))
+}
+
+// 4. Multi-level nested jump out (`jump .jp_outer(...)` from inside `joinrec`)
+def buildNestedJumpFn(): FunDef = {
+    let innerRhs =
+        tIf(tBin(OpGt, tVar("acc", intTy()), tInt(10), boolTy()),
+            tJump(".jp_outer", [tVar("acc", intTy())], intTy()),
+            tIf(tBin(OpLe, tVar("i", intTy()), tInt(0), boolTy()),
+                tVar("acc", intTy()),
+                tJump(".jp_inner", [
+                    tBin(OpSub, tVar("i", intTy()), tInt(1), intTy()),
+                    tBin(OpAdd, tVar("acc", intTy()), tVar("i", intTy()), intTy()),
+                ], intTy()),
+                intTy()),
+            intTy());
+    let inner = tJoin(intTy(), ".jp_inner", [vd("i", intTy()), vd("acc", intTy())], innerRhs, true,
+        tJump(".jp_inner", [tVar("n", intTy()), tInt(0)], intTy()));
+    let outerRhs = tBin(OpAdd, tVar("r", intTy()), tInt(1000), intTy());
+    mkFn("jp_nested", [vd("n", intTy())], intTy(),
+        tJoin(intTy(), ".jp_outer", [vd("r", intTy())], outerRhs, false, inner))
+}
+
+// 5. Parameter-swap parallel assignment (`jump loop(i - 1, b, a)` and Fibonacci `jump loop(i - 1, b, a + b)`)
+def buildSwapFn(): FunDef = {
+    let rhs =
+        tIf(tBin(OpLe, tVar("i", intTy()), tInt(0), boolTy()),
+            tVar("a", intTy()),
+            tJump(".jp_swap", [
+                tBin(OpSub, tVar("i", intTy()), tInt(1), intTy()),
+                tVar("b", intTy()),
+                tVar("a", intTy()),
+            ], intTy()),
+            intTy());
+    mkFn("jp_swap", [vd("k", intTy()), vd("x", intTy()), vd("y", intTy())], intTy(),
+        tJoin(intTy(), ".jp_swap", [vd("i", intTy()), vd("a", intTy()), vd("b", intTy())], rhs, true,
+            tJump(".jp_swap", [tVar("k", intTy()), tVar("x", intTy()), tVar("y", intTy())], intTy())))
+}
+
+def buildFibFn(): FunDef = {
+    let rhs =
+        tIf(tBin(OpLe, tVar("i", intTy()), tInt(0), boolTy()),
+            tVar("a", intTy()),
+            tJump(".jp_fib", [
+                tBin(OpSub, tVar("i", intTy()), tInt(1), intTy()),
+                tVar("b", intTy()),
+                tBin(OpAdd, tVar("a", intTy()), tVar("b", intTy()), intTy()),
+            ], intTy()),
+            intTy());
+    mkFn("jp_fib", [vd("n", intTy())], intTy(),
+        tJoin(intTy(), ".jp_fib", [vd("i", intTy()), vd("a", intTy()), vd("b", intTy())], rhs, true,
+            tJump(".jp_fib", [tVar("n", intTy()), tInt(0), tInt(1)], intTy())))
+}
+
+// 6a. Stack-slot reuse safety test via Cell inside joinrec (jsIsRec == true):
+// `cur` is stored directly into `c` and read back as `prev` on the next iteration.
+def buildStackReuseCellFn(): FunDef = {
+    let loopBody =
+        tIf(tBin(OpLe, tVar("i", intTy()), tInt(0), boolTy()),
+            tUnpair(tCallDir("cellGet", [cellPairTy()], pairTy(), [tVar("c", cellPairTy())]),
+                "px", "py", tBin(OpAdd, tVar("px", intTy()), tVar("py", intTy()), intTy()), intTy()),
+            tLet("prev", pairTy(), tCallDir("cellGet", [cellPairTy()], pairTy(), [tVar("c", cellPairTy())]),
+                tLet("cur", pairTy(),
+                    tUnpair(tVar("prev", pairTy()), "ox", "oy",
+                        tPair(tBin(OpAdd, tVar("ox", intTy()), tVar("i", intTy()), intTy()),
+                              tBin(OpAdd, tVar("oy", intTy()), tBin(OpMul, tVar("i", intTy()), tInt(10), intTy()), intTy())),
+                        pairTy()),
+                    tBlk([
+                        tCallDir("cellSet", [cellPairTy(), pairTy()], voidTy(), [
+                            tVar("c", cellPairTy()),
+                            tVar("cur", pairTy()),
+                        ]),
+                        tJump(".jp_sc", [tBin(OpSub, tVar("i", intTy()), tInt(1), intTy())], intTy()),
+                    ], intTy()))),
+            intTy());
+    let body =
+        tLet("c", cellPairTy(), tCallDir("cellNew", [pairTy()], cellPairTy(), [tPair(tInt(0), tInt(0))]),
+            tJoin(intTy(), ".jp_sc", [vd("i", intTy())], loopBody, true,
+                tJump(".jp_sc", [tVar("n", intTy())], intTy())));
+    mkFn("stack_reuse_cell", [vd("n", intTy())], intTy(), body)
+}
+
+// 6c. Positive control for escape precision: non-recursive join keeps non-escaping Pair & Cell stack-allocatable
+def buildNonRecPairFn(): FunDef = {
+    let rhs = tUnpair(tVar("p", pairTy()), "px", "py",
+        tBin(OpAdd, tVar("px", intTy()), tVar("py", intTy()), intTy()), intTy());
+    let body =
+        tLet("cur", pairTy(), tPair(tVar("n", intTy()), tBin(OpAdd, tVar("n", intTy()), tInt(1), intTy())),
+            tLet("c2", TyComp(TyCon("Cell"), intTy()), tCallDir("cellNew", [intTy()], TyComp(TyCon("Cell"), intTy()), [tInt(1)]),
+                tJoin(intTy(), ".jp_nrp", [vd("p", pairTy())], rhs, false,
+                    tLet("s", intTy(),
+                        tUnpair(tVar("cur", pairTy()), "ax", "ay",
+                            tBin(OpAdd, tVar("ax", intTy()), tVar("ay", intTy()), intTy()), intTy()),
+                        tBin(OpAdd, tVar("s", intTy()),
+                            tCallDir("cellGet", [TyComp(TyCon("Cell"), intTy())], intTy(), [tVar("c2", TyComp(TyCon("Cell"), intTy()))]),
+                            intTy())))));
+    mkFn("nonrec_pair", [vd("n", intTy())], intTy(), body)
+}
+
+// 6b. Stack-slot reuse safety test via direct TmJump arg carrying ADT across iterations
+def buildStackReuseJumpFn(): FunDef = {
+    let loopBody =
+        tIf(tBin(OpLe, tVar("i", intTy()), tInt(0), boolTy()),
+            tUnpair(tVar("prev", pairTy()), "px", "py",
+                tBin(OpAdd, tVar("px", intTy()), tVar("py", intTy()), intTy()), intTy()),
+            tLet("cur", pairTy(), tPair(tVar("i", intTy()), tBin(OpMul, tVar("i", intTy()), tInt(10), intTy())),
+                tUnpair(tVar("prev", pairTy()), "ox", "oy",
+                    tJump(".jp_sj", [
+                        tBin(OpSub, tVar("i", intTy()), tInt(1), intTy()),
+                        tPair(tBin(OpAdd, tVar("ox", intTy()), tVar("i", intTy()), intTy()),
+                              tVar("oy", intTy())),
+                        tVar("cur", pairTy()),
+                    ], intTy()),
+                    intTy())),
+            intTy());
+    let body = tJoin(intTy(), ".jp_sj", [vd("i", intTy()), vd("prev", pairTy()), vd("keep", pairTy())], loopBody, true,
+        tJump(".jp_sj", [tVar("n", intTy()), tPair(tInt(0), tInt(0)), tPair(tInt(1), tInt(2))], intTy()));
+    mkFn("stack_reuse_jump", [vd("n", intTy())], intTy(), body)
+}
+
+// Void join test (verifies zero-phi / void block handling across all 4 backends)
+def emitLine(v: TaggedTerm): List TaggedTerm = [
+    tCallDir("putNumber", [intTy()], voidTy(), [v]),
+    tCallDir("putChar", [TyCon("Char")], voidTy(), [tm(TyCon("Char"), TmLit(LitChar(10)))]),
+]
+
+def buildMainFn(): FunDef = {
+    let stmts: Cell (List TaggedTerm) = cell Nil;
+    let pushAll = (xs: List TaggedTerm) -> forEach(xs, x -> stmts <- Cons(x, @stmts));
+    pushAll(emitLine(tCallDir("jp_forward", [intTy()], intTy(), [tInt(5)])));
+    pushAll(emitLine(tCallDir("jp_forward", [intTy()], intTy(), [tInt(99)])));
+    pushAll(emitLine(tCallDir("jp_forward", [intTy()], intTy(), [tInt(-3)])));
+    pushAll(emitLine(tCallDir("jp_sum_rec", [intTy()], intTy(), [tInt(100)])));
+    pushAll(emitLine(tCallDir("jp_multi_entry", [intTy()], intTy(), [tInt(0)])));
+    pushAll(emitLine(tCallDir("jp_multi_entry", [intTy()], intTy(), [tInt(10)])));
+    pushAll(emitLine(tCallDir("jp_nested", [intTy()], intTy(), [tInt(100)])));
+    pushAll(emitLine(tCallDir("jp_nested", [intTy()], intTy(), [tInt(3)])));
+    pushAll(emitLine(tCallDir("jp_swap", [intTy(), intTy(), intTy()], intTy(), [tInt(3), tInt(10), tInt(20)])));
+    pushAll(emitLine(tCallDir("jp_swap", [intTy(), intTy(), intTy()], intTy(), [tInt(4), tInt(10), tInt(20)])));
+    pushAll(emitLine(tCallDir("jp_fib", [intTy()], intTy(), [tInt(10)])));
+    pushAll(emitLine(tCallDir("stack_reuse_cell", [intTy()], intTy(), [tInt(5)])));
+    pushAll(emitLine(tCallDir("stack_reuse_jump", [intTy()], intTy(), [tInt(5)])));
+    pushAll([tUnit()]);
+    let revList = (xs: List TaggedTerm, acc: List TaggedTerm) -> match xs {
+        Nil -> acc,
+        Cons(h, t) -> revList(t, Cons(h, acc)),
+    };
+    mkFn("main", Nil, voidTy(), tBlk(revList(@stmts, Nil), voidTy()))
+}
+
+def buildProgram(): CoreProgram = {
+    let fnsList = [
+        buildForwardJoinFn(),
+        buildSumRecFn(),
+        buildMultiEntryFn(),
+        buildNestedJumpFn(),
+        buildSwapFn(),
+        buildFibFn(),
+        buildStackReuseCellFn(),
+        buildStackReuseJumpFn(),
+        buildNonRecPairFn(),
+        buildMainFn(),
+    ];
+    let fns: Map String FunDef = mapNew();
+    let fnNames: Cell (List String) = cell Nil;
+    forEach(fnsList, (fd: FunDef) -> {
+        mapInsert(fns, fd.fnName, fd);
+        fnNames <- Cons(fd.fnName, @fnNames)
+    });
+    let pairInfo = AdtInfo {
+        adtName: "Pair",
+        typeParams: Nil,
+        variants: [
+            VariantInfo {
+                vname: "Pair",
+                tag: 0,
+                fieldNames: None,
+                fieldTypes: [intTy(), intTy()],
+                ctorScm: ScmMono(TyArr(tyEffEmpty(), TyVoid, [intTy(), intTy()], pairTy())),
+            },
+            VariantInfo {
+                vname: "Empty",
+                tag: 1,
+                fieldNames: None,
+                fieldTypes: Nil,
+                ctorScm: ScmMono(pairTy()),
+            },
+        ],
+        isCStruct: false,
+        isOpaque: false,
+    };
+    let adtReg: Map String AdtInfo = mapNew();
+    mapInsert(adtReg, "Pair", pairInfo);
+    let adtNamesVec = vecNew();
+    vecPush(adtNamesVec, "Pair");
+    let (escInfo, _) = runEscapeAnalysisWithTables(fns, @fnNames, mapNew(), adtReg, adtNamesVec);
+    CoreProgram {
+        coreFns: fns,
+        coreFnNames: @fnNames,
+        coreGlobals: Nil,
+        coreExterns: mapNew(),
+        coreExternNames: Nil,
+        coreCExports: Nil,
+        coreCtors: Nil,
+        coreAdtReg: adtReg,
+        coreAdtNames: ["Pair"],
+        coreAdtInvs: mapNew(),
+        corePubFns: mapNew(),
+        coreFnModOwner: mapNew(),
+        coreEscape: escInfo,
+        coreVerifiedFns: mapNew(),
+        coreOrigFnNames: mapNew(),
+        coreLiftedFns: mapNew(),
+        coreMonoClsOwner: mapNew(),
+        coreUnseededPolyFns: Nil,
+        coreAliasTys: Nil,
+        coreCtfeFolded: 0,
+        corePrunedGlobDeps: Nil,
+    }
+}
+
+def testJoinLintNegative(): Void = {
+    // Neg 1: Join label captured in ClosureSpec.clsFvs
+    let clsCap = mkFn("bad_cap", Nil, intTy(),
+        tJoin(intTy(), ".jp_bad", Nil, tInt(1), false,
+            tm(intTy(), TmMakeCls(vd("c", intTy()), ClosureSpec { clsEntry: "dummy", clsFvs: [".jp_bad"] }, tInt(2)))));
+    assertErr("lint_closure_capture", lintJoinFnDef(clsCap));
+
+    // Neg 2: Non-tail jump inside binary operand
+    let nonTailBin = mkFn("bad_nontail_bin", Nil, intTy(),
+        tJoin(intTy(), ".jp_bad", Nil, tInt(1), false,
+            tBin(OpAdd, tJump(".jp_bad", Nil, intTy()), tInt(1), intTy())));
+    assertErr("lint_nontail_bin", lintJoinFnDef(nonTailBin));
+
+    // Neg 3: Non-tail jump inside let RHS
+    let nonTailLet = mkFn("bad_nontail_let", Nil, intTy(),
+        tJoin(intTy(), ".jp_bad", Nil, tInt(1), false,
+            tLet("x", intTy(), tJump(".jp_bad", Nil, intTy()), tVar("x", intTy()))));
+    assertErr("lint_nontail_let", lintJoinFnDef(nonTailLet));
+
+    // Neg 4: Nested jump inside jump argument
+    let nonTailArg = mkFn("bad_nontail_arg", Nil, intTy(),
+        tJoin(intTy(), ".jp_bad", [vd("x", intTy())], tVar("x", intTy()), false,
+            tJump(".jp_bad", [tJump(".jp_bad", [tInt(1)], intTy())], intTy())));
+    assertErr("lint_nontail_arg", lintJoinFnDef(nonTailArg));
+
+    // Neg 5: Arity mismatch
+    let badArity = mkFn("bad_arity", Nil, intTy(),
+        tJoin(intTy(), ".jp_bad", [vd("x", intTy())], tVar("x", intTy()), false,
+            tJump(".jp_bad", [tInt(1), tInt(2)], intTy())));
+    assertErr("lint_arity", lintJoinFnDef(badArity));
+
+    // Neg 6: Type mismatch
+    let badType = mkFn("bad_type", Nil, intTy(),
+        tJoin(intTy(), ".jp_bad", [vd("x", intTy())], tVar("x", intTy()), false,
+            tJump(".jp_bad", [tBool(true)], intTy())));
+    assertErr("lint_arg_type", lintJoinFnDef(badType));
+
+    // Neg 7: Self-jump on non-recursive join
+    let badSelf = mkFn("bad_self", Nil, intTy(),
+        tJoin(intTy(), ".jp_bad", [vd("x", intTy())], tJump(".jp_bad", [tInt(1)], intTy()), false,
+            tJump(".jp_bad", [tInt(0)], intTy())));
+    assertErr("lint_nonrec_self", lintJoinFnDef(badSelf));
+
+    // Neg 8: Out-of-scope jump
+    let badScope = mkFn("bad_scope", Nil, intTy(),
+        tJump(".jp_missing", Nil, intTy()));
+    assertErr("lint_out_of_scope", lintJoinFnDef(badScope));
+
+    // Neg 9: Contract attached to non-recursive join
+    let badContract = mkFn("bad_contract", Nil, intTy(),
+        tm(intTy(), TmJoin(JoinSpec {
+            jsName: ".jp_bad",
+            jsParams: Nil,
+            jsBody: tInt(1),
+            jsIsRec: false,
+            jsContract: Some(JoinContract { jcInvariants: [(sp(), tBool(true))], jcDecreases: None }),
+        }, tJump(".jp_bad", Nil, intTy()))));
+    assertErr("lint_nonrec_contract", lintJoinFnDef(badContract));
+}
+
+def mustEvalInt(prog: CoreProgram, fnName: String, args: List TaggedTerm): Int = {
+    let st = newInterpState(prog, Nil);
+    let pTys = listMap(args, (a: TaggedTerm) -> match a.tscm { ScmMono(t) -> t, _ -> intTy() });
+    match evalTerm(st, Nil, tCallDir(fnName, pTys, intTy(), args)) {
+        Ok(VInt(n)) -> n,
+        Ok(_) -> { panic("FAIL [interp " + fnName + "]: non-Int result"); 0 },
+        Err(e) -> { panic("FAIL [interp " + fnName + "]: runtime error"); 0 },
+    }
+}
+
+def mustWrite(path: String, s: String): Void = match writeFile(path, s) {
+    Ok(_) -> (),
+    Err(e) -> panic("writeFile failed: " + path + ": " + e),
+}
+
+def main(): Void = {
+    let outDir = argAt(1);
+    let outDir = if (outDir == "") "." else outDir;
+    let archArg = argAt(2);
+    let osArg = argAt(3);
+    let prog = buildProgram();
+
+    // 1. join_lint positive + negative
+    match lintJoinProgram(prog) {
+        Ok(_) -> (),
+        Err(msg) -> panic("FAIL [join_lint positive]: " + msg),
+    };
+    testJoinLintNegative();
+
+    // 2. Stack-slot reuse safety check (`jsIsRec == true` vs non-recursive positive control)
+    printLn("esc: sc.c=" + (if (isStackAlloc(prog.coreEscape, "stack_reuse_cell", "c")) "stack" else "heap")
+        + " sc.cur=" + (if (isStackAlloc(prog.coreEscape, "stack_reuse_cell", "cur")) "stack" else "heap")
+        + " sj.cur=" + (if (isStackAlloc(prog.coreEscape, "stack_reuse_jump", "cur")) "stack" else "heap")
+        + " nr.cur=" + (if (isStackAlloc(prog.coreEscape, "nonrec_pair", "cur")) "stack" else "heap")
+        + " nr.c2=" + (if (isStackAlloc(prog.coreEscape, "nonrec_pair", "c2")) "stack" else "heap"));
+    assertTrue("escape_cell_not_stack_alloc", !isStackAlloc(prog.coreEscape, "stack_reuse_cell", "cur"));
+    assertTrue("escape_jump_not_stack_alloc", !isStackAlloc(prog.coreEscape, "stack_reuse_jump", "cur"));
+    assertTrue("escape_nonrec_cell_stack_alloc", isStackAlloc(prog.coreEscape, "nonrec_pair", "c2"));
+
+    // 3. core.dump S-expression check
+    match dumpCoreProgramSExpr(prog) {
+        Ok(sexp) -> {
+            assertTrue("dump_has_join", strContains(sexp, "(join "));
+            assertTrue("dump_has_joinrec", strContains(sexp, "(joinrec "));
+            assertTrue("dump_has_jump", strContains(sexp, "(jump "))
+        },
+        Err(e) -> panic("FAIL [core.dump]: " + e),
+    };
+
+    // 4. Core IR Interpreter checks (including deep n = 10000 for O(1) host stack)
+    assertEq("interp_fwd_5", mustEvalInt(prog, "jp_forward", [tInt(5)]), 11);
+    assertEq("interp_fwd_99", mustEvalInt(prog, "jp_forward", [tInt(99)]), 21);
+    assertEq("interp_fwd_neg", mustEvalInt(prog, "jp_forward", [tInt(-3)]), 77);
+    assertEq("interp_sum_100", mustEvalInt(prog, "jp_sum_rec", [tInt(100)]), 5050);
+    assertEq("interp_sum_10000", mustEvalInt(prog, "jp_sum_rec", [tInt(10000)]), 50005000);
+    assertEq("interp_me_0", mustEvalInt(prog, "jp_multi_entry", [tInt(0)]), 999);
+    assertEq("interp_me_10", mustEvalInt(prog, "jp_multi_entry", [tInt(10)]), 55);
+    assertEq("interp_nested_100", mustEvalInt(prog, "jp_nested", [tInt(100)]), 1100);
+    assertEq("interp_nested_3", mustEvalInt(prog, "jp_nested", [tInt(3)]), 6);
+    assertEq("interp_swap_3", mustEvalInt(prog, "jp_swap", [tInt(3), tInt(10), tInt(20)]), 20);
+    assertEq("interp_swap_4", mustEvalInt(prog, "jp_swap", [tInt(4), tInt(10), tInt(20)]), 10);
+    assertEq("interp_fib_10", mustEvalInt(prog, "jp_fib", [tInt(10)]), 55);
+    assertEq("interp_sc_5", mustEvalInt(prog, "stack_reuse_cell", [tInt(5)]), 165);
+    assertEq("interp_sj_5", mustEvalInt(prog, "stack_reuse_jump", [tInt(5)]), 15);
+
+    // 5. Emit LLVM IR (debug & opt)
+    let arch = if (archArg == "") "arm64" else archArg;
+    let os = if (osArg == "") "darwin" else osArg;
+    let (_, seed) = runEscapeAnalysisWithTables(prog.coreFns, prog.coreFnNames, prog.coreExterns, prog.coreAdtReg, {
+        let v = vecNew(); vecPush(v, "Pair"); v
+    });
+    match emitLoweredLlvmIr(prog, Some(seed), arch, os, Nil, false, None, true, defaultCodegenOpts()) {
+        Ok(llDbg) -> mustWrite(outDir + "/out_debug.ll", llDbg),
+        Err(e) -> panic("FAIL [llvm debug emit]: " + e),
+    };
+    match emitLoweredLlvmIr(prog, Some(seed), arch, os, Nil, false, None, false, defaultCodegenOpts()) {
+        Ok(llOpt) -> {
+            assertTrue("llvm_has_phi", strContains(llOpt, "phi "));
+            mustWrite(outDir + "/out_opt.ll", llOpt)
+        },
+        Err(e) -> panic("FAIL [llvm opt emit]: " + e),
+    };
+
+    // 6. Emit WasmGC binary + JS glue
+    match emitProgramWasmGc(prog, Nil, false) {
+        Ok(wasmBytes) -> match writeWasmGcBinary(outDir + "/out.wasm", wasmBytes) {
+            Ok(_) -> mustWrite(outDir + "/out_wgc.mjs", emitProgramWasmGcGlue(prog, "out.wasm", Nil, false)),
+            Err(e) -> panic("FAIL [wasmgc write]: " + e),
+        },
+        Err(e) -> panic("FAIL [wasmgc emit]: " + e),
+    };
+
+    // 7. Emit ES Module JS
+    match emitProgramJs(prog, Nil, false) {
+        Ok(jsSrc) -> mustWrite(outDir + "/out.mjs", jsSrc),
+        Err(e) -> panic("FAIL [js emit]: " + e),
+    };
+
+    // Also emit expected stdout file matching `main`
+    mustWrite(outDir + "/expected.txt", "11\n21\n77\n5050\n999\n55\n1100\n6\n20\n10\n55\n165\n15\n");
+    printLn("PASS [join_point_driver]")
+}
