@@ -145,6 +145,10 @@ effect Pick {
     def value(): Int
 }
 
+effect Inner {
+    def get(): Int
+}
+
 def fmtPair(a, b) = f"({a}, {b})"
 def fmtDebug(v) = f"{v:?}"
 def fmtHex4(n) = f"{n:04x}"
@@ -201,7 +205,7 @@ end "tail"""" ;
     };
     let blk = f"{ { let a = 3; a * 7 } }:{ { let b = 5; b + 4 }:04}";
     let consDbg = f"{1 :: [2, 3]:?}";
-    let lamRet = f"{1 <+> (y: Int): Int / {} -> y + 1}|{1 <+> (y: Int): Int / {} -> y + 1:04}|{(sId):->10}";
+    let lamRet = f"{1 <+> (y: Int): Int / {} -> y + 1}|{1 <+> (y: Int): Int / {} -> y + 1:04}|{1 <+> (y: Int): Int / {} -> (y + 1):04}|{(sId):->10}|{("x"):">4}|{("x"):'>4}|{("x"):(>4}";
     printLn(f"3:{p}|{nested}|{recMatch}|{blk}|{consDbg}|{lamRet}");
 
     // 4. Evaluation order (strict left-to-right) + algebraic effect (L1 & multi-shot L3) + `?`
@@ -245,10 +249,33 @@ end "tail"""" ;
             r1 + " / " + r2
         },
     };
+    let msNested = match (
+        match f"{Inner.get()}-{Inner.get()}" {
+            effect Inner.get() -> resume(Pick.value()),
+        }
+    ) {
+        v -> v,
+        effect Pick.value() -> resume(1) + "|" + resume(2),
+    };
+    let escRef: Cell (() -> String / Pick) = cell (() -> "");
+    let _ = match {
+        let _ = Pick.value();
+        let make = () -> f"{Pick.value()}-{Pick.value()}";
+        escRef <- make;
+        0
+    } {
+        v -> v,
+        effect Pick.value() -> resume(0),
+    };
+    let msEsc = match (@escRef)() {
+        v -> v,
+        effect Pick.value() -> resume(1) + "|" + resume(2),
+    };
     let tr1 = match tryInterp(true) { Ok(s) -> s, Err(e) -> "ERR:" + e };
     let tr2 = match tryInterp(false) { Ok(s) -> s, Err(e) -> "ERR:" + e };
     printLn(f"4a:{order}|{effRes}|{tr1}|{tr2}");
     printLn(f"4b:{msSingle}||{msPair}||{msObs}||{@b1.calls}:{@b2.calls}");
+    printLn(f"4c:{msNested}||{msEsc}");
 
     // 5. Polymorphic inference, local lambda inference & polymorphic vs concrete bare width parity
     let locLam = x -> f"{x:.2}";
@@ -288,6 +315,8 @@ end "tail"""" ;
     printLn(f"9b:[{hi:>6}]|[{hi:<6}]|[{hi:^6}]|[{hi:^5}]|[{"hello":>3}]|[{hi:5}]|[{42:5}]");
     printLn(f"9c:[{hi:0>5}]|[{hi:_<5}]|[{hi:*^6}]|[{3.14159:>8.2}]|[{255:>6x}]|[{Some(1):>10?}]|[{utf:>4}]")
 }
+
+def trailingUnusedLam = (x: Int) -> x
 '''
     write_lf(main_sdr, main_src)
 
@@ -311,9 +340,10 @@ end "tail"""" ;
         'line2 3',
         'end "tail"',
         '2:identity|-1234567890123|-42|2.5|1.25|true|false|Z',
-        '3:(3, 4)|outer inner 007 a}b } 15|matched|21:0009|[1, 2, 3]|2|0002|--identity',
+        '3:(3, 4)|outer inner 007 a}b } 15|matched|21:0009|[1, 2, 3]|2|0002|0002|--identity|"""x|\'\'\'x|(((x',
         '4a:1-2-3|eff=[hi]:[ok]|got=0042, raw=42|ERR:boom',
         '4b:prefix 1 suffix | prefix 2 suffix||1-1|1-2|2-1|2-2||L:B#10 M:1 R:B#21 / L:B#10 M:2 R:B#22||1:2',
+        '4c:1-1|1-2|2-1|2-2||1-1|1-2|2-1|2-2',
         '5a:((3, 4), 99)|(k, true)|Some(7)|00ff|000f|3.14|2.50|000042|0003.5|1.24',
         '5b:[   12]==[   12]|[   12]==[   12]|[  1.5]==[  1.5]|[hi   ]==[hi   ]',
         '6:Some(10)|None|Ok(yes)|Err(5)|[1, 2, 3]|(1, false)',
@@ -397,6 +427,52 @@ def main(): Void = {
     assert "bytesWithCap" not in ir_text, f"staticOnly / singleStr should not allocate Bytes:\n{ir_text}"
     ok("Static f-string & single-String f\"{s}\" lower with zero Bytes allocation")
 
+    # 3b. L1 single-shot 32-hole f-string stays single-buffer (1 bytesWithCap(32768))
+    l1_cap_sdr = work / "fstring_l1_cap32.sdr"
+    holes32 = "".join(["{E.get():1024}"] * 32)
+    write_lf(l1_cap_sdr, f'''
+effect E {{ def get(): Int }}
+pub def buildL1(): String = match f"{holes32}" {{
+    effect E.get() -> resume(1),
+}}
+def main(): Void = if (strLen(buildL1()) == 32768) printLn("32768") else printLn("bad")
+''')
+    l1_ll = work / "fstring_l1_cap32.ll"
+    rc, _, err = run_cmd(["--no-project", "-O0", "-e", "-o", str(l1_ll), str(l1_cap_sdr)], work)
+    assert rc == 0, f"emit L1 IR failed:\n{err}"
+    l1_ir = l1_ll.read_text(encoding="utf-8")
+    import re as _re
+    l1_caps = _re.findall(r"call\b[^\n]*bytesWithCap[^\n]*\(i64\s*(\d+|%[^\s,)]+)", l1_ir)
+    assert l1_caps == ["32768"], f"expected single bytesWithCap(32768) for 32 L1 holes, got {l1_caps}"
+    rc, out_l1, err_l1 = run_cmd(["run", "--no-project", str(l1_cap_sdr)], work)
+    assert rc == 0 and out_l1.strip() == "32768", f"buildL1 run failed: {out_l1!r}\n{err_l1}"
+    ok("32-hole L1 effect f-string allocates exactly 1 Bytes buffer (32768 B, zero O(N^2) prefix copies)")
+
+    # 3c. Unknown-handler / multi-shot 8-hole f-string uses O(N) segments (never quadratic prefix copies)
+    ms_cap_sdr = work / "fstring_ms_cap8.sdr"
+    holes8 = "".join(["{E.get():1024}"] * 8)
+    write_lf(ms_cap_sdr, f'''
+effect E {{ def get(): Int }}
+pub def buildUnknown(): String / E = f"{holes8}"
+def main(): Void = {{
+    let s = match buildUnknown() {{ effect E.get() -> resume(1) }};
+    if (strLen(s) == 8192) printLn("8192") else printLn("bad")
+}}
+''')
+    ms_ll = work / "fstring_ms_cap8.ll"
+    rc, _, err = run_cmd(["--no-project", "-O0", "-e", "-o", str(ms_ll), str(ms_cap_sdr)], work)
+    assert rc == 0, f"emit unknown-handler IR failed:\n{err}"
+    ms_ir = ms_ll.read_text(encoding="utf-8")
+    ms_caps = _re.findall(r"call\b[^\n]*bytesWithCap[^\n]*\(i64\s*(\d+|%[^\s,)]+)", ms_ir)
+    const_caps = [c for c in ms_caps if c.isdigit()]
+    dyn_caps = [c for c in ms_caps if not c.isdigit()]
+    assert const_caps == ["1024"] * 7 and len(dyn_caps) == 1, (
+        f"expected 7 constant O(1) segment capacities of 1024 + 1 final sum, got {ms_caps}"
+    )
+    rc, out_ms, err_ms = run_cmd(["run", "--no-project", str(ms_cap_sdr)], work)
+    assert rc == 0 and out_ms.strip() == "8192", f"buildUnknown run failed: {out_ms!r}\n{err_ms}"
+    ok("8-hole unknown-handler/multi-shot f-string uses O(N) isolated segments (no quadratic prefix copying)")
+
     # =========================================================================
     # 4. SMT Verification of `std.fmt` (zero failed / zero unknown)
     # =========================================================================
@@ -422,6 +498,8 @@ def main(): Void = {
         ("empty_interp_spec", 'def main(): Void = { let s = f"a{:04}b"; printLn(s) }', "empty interpolation"),
         ("empty_spec", 'def main(): Void = { let x = 1; let s = f"{x:}"; printLn(s) }', "empty format specifier"),
         ("unknown_spec", 'def main(): Void = { let x = 1; let s = f"{x:zzz}"; printLn(s) }', "invalid format specifier"),
+        ("quote_fill_bad_with_trailing_lam", 'def main(): Void = printLn(f"{("x"):"bad}")\ndef unused = (x: Int) -> x', "invalid format specifier"),
+        ("ident_bad_spec_with_trailing_lam", 'def main(): Void = printLn(f"{(1):zzz}")\ndef unused = (x: Int) -> x', "invalid format specifier"),
         ("bad_prec_empty", 'def main(): Void = { let x = 1.5; let s = f"{x:.}"; printLn(s) }', "expected decimal precision"),
         ("bad_prec_alpha", 'def main(): Void = { let x = 1.5; let s = f"{x:.abc}"; printLn(s) }', "expected decimal precision"),
         ("bad_prec_range", 'def main(): Void = { let x = 1.5; let s = f"{x:.150}"; printLn(s) }', "between 0 and 100"),
@@ -556,16 +634,18 @@ instance Display Tag {
     fmt_in = '''def (<+>)(x: Int, fn: Int -> Int): Int = fn(x)
 
 def demo(a: Int, b: Int, s: String): String = {
-    let x = f"val={a+b*2:04}, neg={-a}, blk={ { let t=1; t+2 } }, lam={1<+>(y: Int): Int / {}->y+1}, nested={f"in {a+1:>4}"}";
+    let x = f"val={a+b*2:04}, neg={-a}, blk={ { let t=1; t+2 } }, lam={1<+>(y: Int): Int / {}->y+1}, qfill={("x"):">4}, nested={f"in {a+1:>4}"}";
     let m = f"""hello "world"
 next {a+b}""";
     x + m + f"{s:>10}"
 }
+
+def trailingLam = (z: Int) -> z
 '''
     write_lf(fmt_sdr, fmt_in)
     rc1, formatted1, err1 = run_cmd(["fmt", "--stdout", str(fmt_sdr)], work)
     assert rc1 == 0, f"sidra fmt failed:\n{err1}"
-    assert 'f"val={a + b * 2:04}, neg={-a}, blk={ { let t = 1; t + 2 } }, lam={1 <+> (y: Int): Int / {} -> y + 1}, nested={f"in {a + 1:>4}"}"' in formatted1, f"unexpected fmt output:\n{formatted1}"
+    assert 'f"val={a + b * 2:04}, neg={-a}, blk={ { let t = 1; t + 2 } }, lam={1 <+> (y: Int): Int / {} -> y + 1}, qfill={("x"):">4}, nested={f"in {a + 1:>4}"}"' in formatted1, f"unexpected fmt output:\n{formatted1}"
     assert 'f"""hello "world"\nnext {a + b}"""' in formatted1, f"multiline f-string mangled:\n{formatted1}"
     assert 'f"{s:>10}"' in formatted1, f"width spec mangled:\n{formatted1}"
     write_lf(fmt_sdr, formatted1)

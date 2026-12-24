@@ -1980,20 +1980,54 @@ def lowerPackedArmBody(
     },
 }
 
-def formMayPerformEffect(f: Form): Bool = match f.node {
+def withLexEffNonMulti(ctx: KCtx, entries: List (String, Bool), body: () -> a): a = {
+    let saved = @ctx.kLexEffNonMulti;
+    ctx.kLexEffNonMulti <- listAppend(entries, saved);
+    let res = body();
+    ctx.kLexEffNonMulti <- saved;
+    res
+}
+
+def withClearedLexEffNonMulti(ctx: KCtx, body: () -> a): a = {
+    let saved = @ctx.kLexEffNonMulti;
+    ctx.kLexEffNonMulti <- Nil;
+    let res = body();
+    ctx.kLexEffNonMulti <- saved;
+    res
+}
+
+def effRowMayMultiResume(ctx: KCtx, effTy: Type): Bool = {
+    let (atoms, tailOpt) = unrollEffRowCore(effTy);
+    match tailOpt {
+        Some(_) -> true,
+        None -> any(atoms, entry -> {
+            let (effName, _) = entry;
+            !(assocLookup(@ctx.kLexEffNonMulti, effName) ?? false)
+        }),
+    }
+}
+
+def formMayMultiResume(ctx: KCtx, f: Form): Bool = match f.node {
     ExLit(_) -> false,
     ExVar(_) -> false,
     ExBreak -> false,
     ExContinue -> false,
     ExAbs(_, _, _, _) -> false,
+    ExHandle(_, _, _) -> match f.annot {
+        Some(ann) -> match schemeBody(ann) {
+            TyTuple(Cons(_, Cons(outerEff, Cons(_, Nil)))) -> effRowMayMultiResume(ctx, outerEff),
+            _ -> anyChild(f, c -> formMayMultiResume(ctx, c)),
+        },
+        None -> anyChild(f, c -> formMayMultiResume(ctx, c)),
+    },
     ExApply(callee, args) -> {
-        let calleeMayEff = match schemeBody(callee.ty) {
-            TyArr(_, eff, _, _) -> !isEffEmptyType(eff),
+        let calleeMayMulti = match schemeBody(callee.ty) {
+            TyArr(_, eff, _, _) -> effRowMayMultiResume(ctx, eff),
             _ -> true,
         };
-        calleeMayEff || formMayPerformEffect(callee) || any(args, formMayPerformEffect)
+        calleeMayMulti || formMayMultiResume(ctx, callee) || any(args, a -> formMayMultiResume(ctx, a))
     },
-    _ -> anyChild(f, formMayPerformEffect),
+    _ -> anyChild(f, c -> formMayMultiResume(ctx, c)),
 }
 
 def estimateInterpPartsCap(parts: List InterpPart, extraPrefix: Int): Int = {
@@ -2083,98 +2117,129 @@ def emitInterpValWrite(
     }
 }
 
-// Lower remaining interpolation parts into an active `Bytes` buffer (`bufOpt == Some`)
-// or before the first buffer has been allocated (`bufOpt == None`, holding leading pure
-// literals in `leadLitsRev`). Whenever an effectful hole is encountered, any in-progress
-// mutable `Bytes` is finalized to an immutable `String` snapshot BEFORE evaluating the
-// hole so multi-shot continuations can never alias or corrupt a shared mutable buffer,
-// while pure f-strings and single-hole effectful f-strings allocate a single `Bytes`.
-def lowerInterpPartsSeq(
+// Split `parts` at the first hole that may multi-resume:
+// returns `(nonMultiPrefix, Option (multiExpr, specOpt, tailParts))`.
+def splitAtNextMultiHole(
+    ctx: KCtx,
+    parts: List InterpPart,
+    prefixRev: List InterpPart
+): (List InterpPart, Option (Form, Option FmtSpec, List InterpPart)) = match parts {
+    Nil -> (listRev(prefixRev), None),
+    Cons(IpLit(s), rest) ->
+        if (strLen(s) == 0) splitAtNextMultiHole(ctx, rest, prefixRev)
+        else splitAtNextMultiHole(ctx, rest, Cons(IpLit(s), prefixRev)),
+    Cons(IpExpr(e, spOpt), rest) ->
+        if (formMayMultiResume(ctx, e)) (listRev(prefixRev), Some((e, spOpt, rest)))
+        else splitAtNextMultiHole(ctx, rest, Cons(IpExpr(e, spOpt), prefixRev)),
+}
+
+// Lower a run of non-multi-shot parts (plus optional pre-evaluated head value and
+// immutable prefix segment strings) into a single `Bytes` buffer and convert to `String`.
+def emitSingleBufRun(
     ctx: KCtx,
     sp: Span,
     tform: Scheme,
-    parts: List InterpPart,
-    bufOpt: Option TaggedTerm,
-    stmtsRev: List TaggedTerm,
-    leadLitsRev: List String
+    prefixSegs: List TaggedTerm,
+    headValOpt: Option (Span, Type, TaggedTerm, Option FmtSpec),
+    runParts: List InterpPart
 ): TaggedTerm = {
     let bytesTy = TyCon("std.bytes.Bytes");
     let strTy = TyCon("String");
     let intTy = TyCon("Int");
-    let pushLitStmt = (bufV: TaggedTerm, s: String) ->
-        tmDirVoid(sp, "std.bytes.bytesPushStr", [bytesTy, strTy], [bufV, tt(sp, ScmMono(strTy), TmLit(LitStr(s)))]);
-    match parts {
-        Nil -> match bufOpt {
-            Some(bufVar) -> {
-                let toStr = tmDirArr(sp, "std.bytes.bytesToString", [bytesTy], strTy, [bufVar]);
-                tmBlock(sp, tform, listAppend(listRev(stmtsRev), [toStr]))
+    let headEst = match headValOpt {
+        Some((_, _, _, Some(fs))) -> { let w = fs.fsWidth ?? 0; if (w > 16) w else 16 },
+        Some(_) -> 16,
+        None -> 0,
+    };
+    let runCap = estimateInterpPartsCap(runParts, headEst);
+    let capTm = foldl(prefixSegs, tmIntLit(sp, runCap), (acc, segTm) ->
+        tmIntBin(sp, OpAdd, acc, tmDirArr(sp, "strLen", [strTy], intTy, [segTm]))
+    );
+    let bufName = ".fstr_buf_" + intToStr(kUnique(ctx));
+    let bufVar = tmVar(sp, bytesTy, bufName);
+    let allocBuf = tmDirArr(sp, "std.bytes.bytesWithCap", [intTy], bytesTy, [capTm]);
+    let stmtsRev: Cell (List TaggedTerm) = cell Nil;
+    forEach(prefixSegs, segTm ->
+        stmtsRev <- Cons(tmDirVoid(sp, "std.bytes.bytesPushStr", [bytesTy, strTy], [bufVar, segTm]), @stmtsRev)
+    );
+    match headValOpt {
+        Some((ePos, eTy, valVar, spOpt)) ->
+            stmtsRev <- Cons(emitInterpValWrite(ctx, ePos, eTy, valVar, spOpt, bufVar), @stmtsRev),
+        None -> (),
+    };
+    forEach(runParts, (p: InterpPart) -> match p {
+        IpLit(s) ->
+            if (strLen(s) > 0) {
+                let sLit = tt(sp, ScmMono(strTy), TmLit(LitStr(s)));
+                stmtsRev <- Cons(tmDirVoid(sp, "std.bytes.bytesPushStr", [bytesTy, strTy], [bufVar, sLit]), @stmtsRev)
             },
-            None -> {
-                let b = bytesNew();
-                forEach(listRev(leadLitsRev), s -> bytesPushStr(b, s));
-                tt(sp, tform, TmLit(LitStr(bytesToString(b))))
-            },
-        },
-        Cons(IpLit(s), rest) ->
-            if (strLen(s) == 0) lowerInterpPartsSeq(ctx, sp, tform, rest, bufOpt, stmtsRev, leadLitsRev)
-            else match bufOpt {
-                Some(bufVar) ->
-                    lowerInterpPartsSeq(ctx, sp, tform, rest, bufOpt, Cons(pushLitStmt(bufVar, s), stmtsRev), Nil),
-                None ->
-                    lowerInterpPartsSeq(ctx, sp, tform, rest, None, Nil, Cons(s, leadLitsRev)),
-            },
-        Cons(IpExpr(e, specOpt), rest) -> {
+        IpExpr(e, spOpt) -> {
             let eTy = schemeBody(e.ty);
             let eTm = transformForm(ctx, e);
-            let mayEff = formMayPerformEffect(e);
-            match bufOpt {
-                None -> {
-                    let initCap = estimateInterpPartsCap(parts, foldl(leadLitsRev, 0, (acc, s) -> acc + strLen(s)));
-                    let bufName = ".fstr_buf_" + intToStr(kUnique(ctx));
-                    let bufVar = tmVar(sp, bytesTy, bufName);
-                    let allocBuf = tmDirArr(sp, "std.bytes.bytesWithCap", [intTy], bytesTy, [tmIntLit(sp, initCap)]);
-                    let leadStmtsRev = foldl(listRev(leadLitsRev), Nil, (acc, s) -> Cons(pushLitStmt(bufVar, s), acc));
-                    if (mayEff) {
-                        // Evaluate first effectful hole BEFORE allocating `.fstr_buf` so any
-                        // multi-shot continuation resumes into a fresh buffer each time.
-                        let valName = ".fstr_ev_" + intToStr(kUnique(ctx));
-                        let valVar = tmVar(e.pos, eTy, valName);
-                        let writeStmt = emitInterpValWrite(ctx, e.pos, eTy, valVar, specOpt, bufVar);
-                        let inner = lowerInterpPartsSeq(ctx, sp, tform, rest, Some(bufVar), Cons(writeStmt, leadStmtsRev), Nil);
-                        tmLet(e.pos, valName, eTy, eTm, tmLet(sp, bufName, bytesTy, allocBuf, inner))
-                    } else {
-                        let writeStmt = emitInterpValWrite(ctx, e.pos, eTy, eTm, specOpt, bufVar);
-                        let inner = lowerInterpPartsSeq(ctx, sp, tform, rest, Some(bufVar), Cons(writeStmt, leadStmtsRev), Nil);
-                        tmLet(sp, bufName, bytesTy, allocBuf, inner)
-                    }
+            stmtsRev <- Cons(emitInterpValWrite(ctx, e.pos, eTy, eTm, spOpt, bufVar), @stmtsRev)
+        },
+    });
+    let toStr = tmDirArr(sp, "std.bytes.bytesToString", [bytesTy], strTy, [bufVar]);
+    let body = tmBlock(sp, tform, listAppend(listRev(@stmtsRev), [toStr]));
+    tmLet(sp, bufName, bytesTy, allocBuf, body)
+}
+
+def foldPureLitsOpt(parts: List InterpPart): Option String = {
+    let hasExpr = any(parts, (p: InterpPart) -> match p { IpLit(_) -> false, IpExpr(_, _) -> true });
+    if (hasExpr) None
+    else match parts {
+        Nil -> Some(""),
+        Cons(IpLit(s), Nil) -> Some(s),
+        _ -> {
+            let b = bytesNew();
+            forEach(parts, (p: InterpPart) -> match p {
+                IpLit(s) -> bytesPushStr(b, s),
+                IpExpr(_, _) -> (),
+            });
+            Some(bytesToString(b))
+        },
+    }
+}
+
+// O(N) segment-based multi-shot-safe lowering:
+// - Evaluates each pure/L1 run strictly before the next multi-shot hole and snapshots
+//   ONLY that run into an immutable `String` segment (never re-copying earlier segments).
+// - At the final run (no remaining multi-shot holes), allocates ONE `Bytes` sized to the
+//   exact sum of accumulated segment lengths + final run estimate and writes every segment once.
+def lowerInterpMultiSeg(
+    ctx: KCtx,
+    sp: Span,
+    tform: Scheme,
+    prefixSegsRev: List TaggedTerm,
+    headValOpt: Option (Span, Type, TaggedTerm, Option FmtSpec),
+    remParts: List InterpPart
+): TaggedTerm = {
+    let strTy = TyCon("String");
+    let (runParts, nextMultiOpt) = splitAtNextMultiHole(ctx, remParts, Nil);
+    match nextMultiOpt {
+        None ->
+            emitSingleBufRun(ctx, sp, tform, listRev(prefixSegsRev), headValOpt, runParts),
+        Some((multiE, multiSpecOpt, tailParts)) -> {
+            let eTy = schemeBody(multiE.ty);
+            let eTm = transformForm(ctx, multiE);
+            let valName = ".fstr_ev_" + intToStr(kUnique(ctx));
+            let valVar = tmVar(multiE.pos, eTy, valName);
+            let nextHead = Some((multiE.pos, eTy, valVar, multiSpecOpt));
+            match (headValOpt, foldPureLitsOpt(runParts)) {
+                (None, Some(litStr)) -> {
+                    let nextSegsRev =
+                        if (strLen(litStr) == 0) prefixSegsRev
+                        else Cons(tt(sp, ScmMono(strTy), TmLit(LitStr(litStr))), prefixSegsRev);
+                    let restTm = lowerInterpMultiSeg(ctx, sp, tform, nextSegsRev, nextHead, tailParts);
+                    tmLet(multiE.pos, valName, eTy, eTm, restTm)
                 },
-                Some(bufVar) ->
-                    if (mayEff) {
-                        // Snapshot prior buffer contents into an immutable `String` BEFORE
-                        // evaluating this effectful hole so multi-shot resumptions stay isolated
-                        // while preserving strict left-to-right expression & formatter order.
-                        let snapName = ".fstr_snap_" + intToStr(kUnique(ctx));
-                        let snapVar = tmVar(sp, strTy, snapName);
-                        let snapVal = tmDirArr(sp, "std.bytes.bytesToString", [bytesTy], strTy, [bufVar]);
-                        let valName = ".fstr_ev_" + intToStr(kUnique(ctx));
-                        let valVar = tmVar(e.pos, eTy, valName);
-                        let nextCap = estimateInterpPartsCap(parts, 16);
-                        let buf2Name = ".fstr_buf_" + intToStr(kUnique(ctx));
-                        let buf2Var = tmVar(sp, bytesTy, buf2Name);
-                        let allocBuf2 = tmDirArr(sp, "std.bytes.bytesWithCap", [intTy], bytesTy, [tmIntLit(sp, nextCap)]);
-                        let pushSnap = tmDirVoid(sp, "std.bytes.bytesPushStr", [bytesTy, strTy], [buf2Var, snapVar]);
-                        let writeStmt = emitInterpValWrite(ctx, e.pos, eTy, valVar, specOpt, buf2Var);
-                        let contBody = lowerInterpPartsSeq(ctx, sp, tform, rest, Some(buf2Var), Cons(writeStmt, [pushSnap]), Nil);
-                        let afterSnap = tmLet(e.pos, valName, eTy, eTm, tmLet(sp, buf2Name, bytesTy, allocBuf2, contBody));
-                        let snapLet = tmLet(sp, snapName, strTy, snapVal, afterSnap);
-                        match stmtsRev {
-                            Nil -> snapLet,
-                            _ -> tmBlock(sp, tform, listAppend(listRev(stmtsRev), [snapLet])),
-                        }
-                    } else {
-                        let writeStmt = emitInterpValWrite(ctx, e.pos, eTy, eTm, specOpt, bufVar);
-                        lowerInterpPartsSeq(ctx, sp, tform, rest, Some(bufVar), Cons(writeStmt, stmtsRev), Nil)
-                    },
+                _ -> {
+                    let segName = ".fstr_seg_" + intToStr(kUnique(ctx));
+                    let segVar = tmVar(sp, strTy, segName);
+                    let segTm = emitSingleBufRun(ctx, sp, ScmMono(strTy), Nil, headValOpt, runParts);
+                    let restTm = lowerInterpMultiSeg(ctx, sp, tform, Cons(segVar, prefixSegsRev), nextHead, tailParts);
+                    tmLet(sp, segName, strTy, segTm, tmLet(multiE.pos, valName, eTy, eTm, restTm))
+                },
             }
         },
     }
@@ -2195,18 +2260,7 @@ def lowerInterpStrExpr(ctx: KCtx, sp: Span, tform: Scheme, parts: List InterpPar
     });
     if (!@hasExpr) {
         // Pure static f-string: fold directly to string literal (zero allocation)
-        let folded = match parts {
-            Nil -> "",
-            Cons(IpLit(s), Nil) -> s,
-            _ -> {
-                let b = bytesNew();
-                forEach(parts, (p: InterpPart) -> match p {
-                    IpLit(s) -> bytesPushStr(b, s),
-                    IpExpr(_, _) -> (),
-                });
-                bytesToString(b)
-            },
-        };
+        let folded = match foldPureLitsOpt(parts) { Some(s) -> s, None -> "" };
         tt(sp, tform, TmLit(LitStr(folded)))
     } else if (@exprCount == 1 && @nonEmptyLitCount == 0 && match @singleExprOpt {
         Some((e, None)) -> match schemeBody(e.ty) { TyCon("String") -> true, _ -> false },
@@ -2218,7 +2272,7 @@ def lowerInterpStrExpr(ctx: KCtx, sp: Span, tform: Scheme, parts: List InterpPar
             None -> tt(sp, tform, TmLit(LitStr(""))),
         }
     } else {
-        lowerInterpPartsSeq(ctx, sp, tform, parts, None, Nil, Nil)
+        lowerInterpMultiSeg(ctx, sp, tform, Nil, None, parts)
     }
 }
 
@@ -2499,7 +2553,7 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
                             ctx.kPolyLifted <- Cons((vname, (clsFnId, capDecls, liftedScm)), savedPoly);
                             ctx.kLocalRenames <- composeCaptureRenames(shadowStrPairs(savedRenames, initBound), capPairs);
                             ctx.kCurrentFn <- clsFnId;
-                            let (lps, _, lbd) = transLambda(ctx, ps, bd, false);
+                            let (lps, _, lbd) = withClearedLexEffNonMulti(ctx, () -> transLambda(ctx, ps, bd, false));
                             ctx.kCurrentFn <- parentFn;
                             let _ = defineFn(ctx, clsFnId, val.pos, liftedScm, listAppend(capDecls, lps), Nil, lbd);
                             ctx.kLocalRenames <- savedRenames;
@@ -2516,11 +2570,15 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
                 match val.node {
                     ExAbs(ps, _, _, bd) -> {
                         let clsFnId = makeClsName(ctx, vname);
-                        let (ps1, fv1, bd1) = withDirectBinding(ctx, vname, scm, clsFnId, () -> transLambda(ctx, ps, bd, true));
+                        let (ps1, fv1, bd1) = withDirectBinding(ctx, vname, scm, clsFnId, () ->
+                            withClearedLexEffNonMulti(ctx, () -> transLambda(ctx, ps, bd, true))
+                        );
                         let (clsName, clsFvs) = match fv1 {
                             Nil -> defineFn(ctx, clsFnId, val.pos, scm, ps1, Nil, bd1),
                             _ -> {
-                                let (ps2, fv2, bd2) = withDirectBinding(ctx, vname, scm, "", () -> transLambda(ctx, ps, bd, true));
+                                let (ps2, fv2, bd2) = withDirectBinding(ctx, vname, scm, "", () ->
+                                    withClearedLexEffNonMulti(ctx, () -> transLambda(ctx, ps, bd, true))
+                                );
                                 defineFn(ctx, clsFnId, val.pos, scm, ps2, fv2, bd2)
                             },
                         };
@@ -2724,6 +2782,15 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
             let isL3 = @handlerHasL3;
             let isL2 = !isL3 && @handlerHasL2;
             let effSpecs = listRev(@effSpecsRev);
+            let outerMayMulti = effRowMayMultiResume(ctx, outerEff);
+            let scrutEffNonMulti = listMap(effSpecs, espec -> {
+                let (effId, _, _, opSpecs) = espec;
+                let hasMulti = outerMayMulti || any(opSpecs, ospec -> {
+                    let (_, _, _, _, rwArms) = ospec;
+                    opArmsNeedMultiShot(rwArms)
+                });
+                (effId, !hasMulti)
+            });
             let isSimpleArm = (ea: EffectArm) ->
                 (match ea.eaGuard { None -> true, Some(_) -> false })
                 && all(ea.eaArgPats, p -> match p { PatVar(_, _) -> true, PatWild -> true, _ -> false });
@@ -2817,7 +2884,9 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
                     evTermsRev <- Cons(evTm, @evTermsRev)
                 });
                 let scrutThunkTy = TyArr(TyVoid, innerEff, Nil, scrutTy);
-                let scrutThunkTm = liftLambdaClosure(ctx, scrut.pos, scrutThunkTy, "eff_scrut", Nil, scrut);
+                let scrutThunkTm = withLexEffNonMulti(ctx, scrutEffNonMulti, () ->
+                    liftLambdaClosure(ctx, scrut.pos, scrutThunkTy, "eff_scrut", Nil, scrut)
+                );
                 let valParamName = ".eff_val_" + intToStr(kUnique(ctx));
                 let valParamVar = Form { pos: form.pos, ty: ScmMono(scrutTy), annot: None, node: ExVar(valParamName) };
                 let valBodyForm = match valArms { Nil -> valParamVar, _ -> Form { pos: form.pos, ty: tform, annot: None, node: ExMatch(valParamVar, valArms) } };
@@ -2937,7 +3006,7 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
                         if (!@directOk) None
                         else {
                             let rwScrut = rewriteDirectL2ScrutForm(ctx, directOpMap, handledEffIds, scrut);
-                            let tScrut = transformForm(ctx, rwScrut);
+                            let tScrut = withLexEffNonMulti(ctx, scrutEffNonMulti, () -> transformForm(ctx, rwScrut));
                             let exitSpecs = listRev(@directExitsRev);
                             let targets = listMap(exitSpecs, (es: DirectL2ExitSpec) -> CtrlTarget {
                                 ctPlaceholder: "$ctrl$exit$" + es.dl2Key,
@@ -3062,7 +3131,9 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
                         if (isL2) withExtendedLocals(ctx, [(pidVarName, ScmMono(TyCon("Int"))), (slotVarName, ScmMono(effSlotTy))], buildEvTerms)
                         else buildEvTerms();
                     let scrutThunkTy = TyArr(TyVoid, innerEff, Nil, scrutTy);
-                    let scrutThunkTm = liftLambdaClosure(ctx, scrut.pos, scrutThunkTy, "eff_scrut", Nil, scrut);
+                    let scrutThunkTm = withLexEffNonMulti(ctx, scrutEffNonMulti, () ->
+                        liftLambdaClosure(ctx, scrut.pos, scrutThunkTy, "eff_scrut", Nil, scrut)
+                    );
                     if (!isL2) {
                         let handleTerm = tmDir(form.pos, ScmMono(scrutTy), "$eff$handle", scmArr(outerEff, Cons(scrutThunkTy, handledAtomTys), scrutTy), Cons(scrutThunkTm, evTerms));
                         match valArms { Nil -> handleTerm, _ -> tmMatch(form.pos, tform, handleTerm, transformMatchArmsCore(ctx, scrutTy, valArms)) }
@@ -3102,7 +3173,7 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
 
         ExAbs(ps, _, _, bd) -> {
             let tmpFnId = makeClsName(ctx, kFresh(ctx));
-            let (lps, fvs, lbd) = transLambda(ctx, ps, bd, true);
+            let (lps, fvs, lbd) = withClearedLexEffNonMulti(ctx, () -> transLambda(ctx, ps, bd, true));
             let (clsName, clsFvs) = defineFn(ctx, tmpFnId, form.pos, tform, lps, fvs, lbd);
             tt(form.pos, tform, tmClsRef(form.pos, tform, kFresh(ctx), clsName, clsFvs))
         },
