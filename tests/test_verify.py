@@ -8876,33 +8876,59 @@ def test_verify_v4a_soundness_and_ux(sidra: str, runtime: str, z3_bin: str) -> N
             assert r.stdout.strip().startswith("{") or r.stdout.strip().startswith("["), (cmd, r.returncode, r.stdout, r.stderr)
             return r, json.loads(r.stdout)
 
-        # 1. CalleeSound 2-hop transitive spec re-verification (`bad` -> `wrap2` [0 obs] -> `readIdx`)
-        # Even with a 2-hop chain where `wrap2` has no obligations of its own, stripping `bad`'s
-        # `ensures` MUST trigger re-verification of `readIdx` and preserve its bounds check under
-        # `--verified-opt -O2`.
-        cs_sdr = tmp / "v4a_calleesound_2hop.sdr"
-        cs_sdr.write_text("""
-use std.str.intToStr
+        # 1. CalleeSound 2-hop transitive spec re-verification (`bad` -> `wrap` [0 obs] -> `guarded`)
+        # Even when `wrap` has no obligations of its own, stripping `bad`'s false `ensures r -> r > 0`
+        # MUST trigger re-verification of `guarded` and preserve `sdr_div_zero_fail` under `--verified-opt -O2`.
+        for order_tag, decl_order in [
+            ("fwd", """
 def bad(x: Int): Int
-    ensures r -> r >= 0 && r < 4
+    ensures r -> r > 0
 = x
-def wrap2(x: Int): Int = bad(x)
-def readIdx(arr: ImmArray Int, x: Int): Int = immArrayGet(arr, wrap2(x))
-def main(): Void = {
-    let a = arrayFreeze(arrayNew(4, 9));
-    printLn(intToStr(readIdx(a, 10)))
-}
+def wrap(x: Int): Int = bad(x)
+def guarded(x: Int): Int = 10 / wrap(x)
+"""),
+            ("rev", """
+def guarded(x: Int): Int = 10 / wrap(x)
+def wrap(x: Int): Int = bad(x)
+def bad(x: Int): Int
+    ensures r -> r > 0
+= x
+"""),
+        ]:
+            cs_sdr = tmp / f"v4a_calleesound_2hop_{order_tag}.sdr"
+            cs_sdr.write_text(
+                "use std.str.intToStr\n"
+                + decl_order
+                + "def main(): Void = printLn(intToStr(guarded(0)))\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            cs_ll = tmp / f"v4a_calleesound_2hop_{order_tag}.ll"
+            r_ir = run([sidra, "build", "--no-project", "--verified-opt", "--runtime", runtime, "-e", "-o", str(cs_ll), str(cs_sdr)])
+            assert r_ir.returncode == 0, (order_tag, r_ir.stdout, r_ir.stderr)
+            guarded_ir = fn_ir_block(cs_ll.read_text(encoding="utf-8"), "guarded")
+            assert "sdr_div_zero_fail" in guarded_ir, (order_tag, guarded_ir)
+            cs_bin = tmp / f"v4a_calleesound_2hop_{order_tag}"
+            r_b = run([sidra, "build", "--no-project", "--verified-opt", "--runtime", runtime, "-O2", "-o", str(cs_bin), str(cs_sdr)])
+            assert r_b.returncode == 0, (order_tag, r_b.stdout, r_b.stderr)
+            r_run = run([str(cs_bin)])
+            assert r_run.returncode != 0, (order_tag, r_run.returncode, r_run.stdout, r_run.stderr)
+
+        # Positive control: when `bad` actually satisfies `ensures r -> r > 0`, `sdr_div_zero_fail` IS eliminated
+        cs_ok_sdr = tmp / "v4a_calleesound_2hop_ok.sdr"
+        cs_ok_sdr.write_text("""
+use std.str.intToStr
+def good(x: Int): Int
+    ensures r -> r > 0
+= if (x > 0) x else 1
+def wrap(x: Int): Int = good(x)
+def guarded(x: Int): Int = 10 / wrap(x)
+def main(): Void = printLn(intToStr(guarded(0)))
 """, encoding="utf-8", newline="\n")
-        cs_ll = tmp / "v4a_calleesound_2hop.ll"
-        r_ir = run([sidra, "build", "--no-project", "--verified-opt", "--runtime", runtime, "-e", "-o", str(cs_ll), str(cs_sdr)])
-        assert r_ir.returncode == 0, (r_ir.stdout, r_ir.stderr)
-        read_ir = fn_ir_block(cs_ll.read_text(encoding="utf-8"), "readIdx")
-        assert "sdr_bounds_fail" in read_ir, read_ir
-        cs_bin = tmp / "v4a_calleesound_2hop"
-        r_b = run([sidra, "build", "--no-project", "--verified-opt", "--runtime", runtime, "-O2", "-o", str(cs_bin), str(cs_sdr)])
-        assert r_b.returncode == 0, (r_b.stdout, r_b.stderr)
-        r_run = run([str(cs_bin)])
-        assert r_run.returncode != 0, (r_run.returncode, r_run.stdout, r_run.stderr)
+        cs_ok_ll = tmp / "v4a_calleesound_2hop_ok.ll"
+        r_ok_ir = run([sidra, "build", "--no-project", "--verified-opt", "--runtime", runtime, "-e", "-o", str(cs_ok_ll), str(cs_ok_sdr)])
+        assert r_ok_ir.returncode == 0, (r_ok_ir.stdout, r_ok_ir.stderr)
+        assert "sdr_div_zero_fail" not in fn_ir_block(cs_ok_ll.read_text(encoding="utf-8"), "guarded")
 
         # 2a. Record-field payloadless enum ADT in QF_BV (exact repro_eff_status2.sdr + failing variant with decoded field)
         r, d = verify_json("v4a_enum_record_ok", """
@@ -9102,13 +9128,62 @@ def main(): Void = ()
         d_pm = json.loads(r_proto_multi.stdout)
         assert isinstance(d_pm, list) and len(d_pm) == 2 and all(x["ok"] for x in d_pm), d_pm
 
-        # Fallback discovery: verify/*.sdr defining `protocolInit` when no `*protocol*.sdr` exists
+        # P1-2: Multi-script `--protocol --json` when the 2nd script fails typechecking MUST emit valid JSON (no trailing comma)
+        proj_err = tmp / "mypkg_batch_err"
+        (proj_err / "src").mkdir(parents=True)
+        (proj_err / "verify").mkdir(parents=True)
+        (proj_err / "sidra.toml").write_text('[package]\nname = "mypkg_batch_err"\nversion = "0.1.0"\n', encoding="utf-8")
+        (proj_err / "src" / "lib.sdr").write_text("pub def id(x: Int): Int = x\n", encoding="utf-8")
+        (proj_err / "verify" / "alpha_protocol.sdr").write_text(
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_stay(s: Int): Int = s\n"
+            "def protocolInvariant(s: Int): Bool = s == 0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+        )
+        (proj_err / "verify" / "beta_protocol.sdr").write_text(
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_stay(s: Int): Int = s\n"
+            "def protocolInvariant(s: Int): Bool = s + 1\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+        )
+        r_batch_err = run([sidra, "verify", "--no-cache", "--protocol", "--steps", "1", "--json", "--solver", z3_bin], cwd=str(proj_err))
+        assert r_batch_err.returncode == 1, (r_batch_err.returncode, r_batch_err.stdout, r_batch_err.stderr)
+        d_be = json.loads(r_batch_err.stdout)
+        assert isinstance(d_be, list) and len(d_be) == 2 and d_be[0]["ok"] is True and d_be[1]["ok"] is False and "error" in d_be[1], d_be
+
+        # P1-1: Without `verify/`, `sidra verify --protocol` smoothly falls back to `sidra.toml` default entry
+        proj_legacy = tmp / "mypkg_legacy_entry"
+        (proj_legacy / "src").mkdir(parents=True)
+        (proj_legacy / "sidra.toml").write_text(
+            '[package]\nname = "mypkg_legacy_entry"\nversion = "0.1.0"\nentry = "src/main.sdr"\n',
+            encoding="utf-8",
+        )
+        (proj_legacy / "src" / "main.sdr").write_text(
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_stay(s: Int): Int = s\n"
+            "def protocolInvariant(s: Int): Bool = s == 0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+        )
+        r_leg = run([sidra, "verify", "--no-cache", "--protocol", "--steps", "1", "--json", "--solver", z3_bin], cwd=str(proj_legacy))
+        assert r_leg.returncode == 0, (r_leg.returncode, r_leg.stdout, r_leg.stderr)
+        d_leg = json.loads(r_leg.stdout)
+        assert d_leg["ok"] and d_leg["obligations"][0]["reason"] == "protocol_proved_bounded", d_leg
+
+        # P2-1: Fallback discovery uses AST top-level declaration, ignoring comments and string literals
         proj2_dir = tmp / "mypkg2"
         (proj2_dir / "src").mkdir(parents=True)
         (proj2_dir / "verify").mkdir(parents=True)
         (proj2_dir / "sidra.toml").write_text('[package]\nname = "mypkg2"\nversion = "0.1.0"\n', encoding="utf-8")
         (proj2_dir / "src" / "lib.sdr").write_text("pub def noop(x: Int): Int = x\n", encoding="utf-8")
-        (proj2_dir / "verify" / "sm_check.sdr").write_text(
+        (proj2_dir / "verify" / "alpha_helper.sdr").write_text(
+            "// mentions protocolInit in a comment\n"
+            "pub def hint(): String = \"protocolInit\"\n",
+            encoding="utf-8",
+        )
+        (proj2_dir / "verify" / "zeta_sm_check.sdr").write_text(
             "def protocolInit(): Int = 0\n"
             "def protocolStep_stay(s: Int): Int = s\n"
             "def protocolInvariant(s: Int): Bool = s == 0\n"
@@ -9116,8 +9191,92 @@ def main(): Void = ()
             encoding="utf-8",
         )
         r_proto_fb = run([sidra, "verify", "--no-cache", "--protocol", "--steps", "2", "--json", "--solver", z3_bin], cwd=str(proj2_dir))
-        assert r_proto_fb.returncode == 0, (r_proto_fb.stdout, r_proto_fb.stderr)
+        assert r_proto_fb.returncode == 0, (r_proto_fb.returncode, r_proto_fb.stdout, r_proto_fb.stderr)
         assert json.loads(r_proto_fb.stdout)["ok"], r_proto_fb.stdout
+
+        # P2-6: Adjacent `src-extra/` vs nested `src/nested/` single-file verification inside a project
+        proj_adj = tmp / "mypkg_adj"
+        (proj_adj / "src" / "nested").mkdir(parents=True)
+        (proj_adj / "src-extra").mkdir(parents=True)
+        (proj_adj / "sidra.toml").write_text('[package]\nname = "mypkg_adj"\nversion = "0.1.0"\n', encoding="utf-8")
+        (proj_adj / "src" / "base.sdr").write_text("pub def dbl(x: Int): Int = x + x\n", encoding="utf-8")
+        (proj_adj / "src" / "nested" / "sub.sdr").write_text(
+            "use base.dbl\n"
+            "pub verified def dblPos(x: Int): Int\n"
+            "    requires x > 0 && x < 100\n"
+            "    ensures r -> r > 0\n"
+            "= dbl(x)\n",
+            encoding="utf-8",
+        )
+        (proj_adj / "src-extra" / "ext.sdr").write_text(
+            "use mypkg_adj.base.dbl\n"
+            "pub verified def extDbl(x: Int): Int\n"
+            "    requires x > 0 && x < 100\n"
+            "    ensures r -> r > 0\n"
+            "= dbl(x)\n",
+            encoding="utf-8",
+        )
+        r_nested = run([sidra, "verify", "--no-cache", "--json", "--solver", z3_bin, "src/nested/sub.sdr"], cwd=str(proj_adj))
+        assert r_nested.returncode == 0 and json.loads(r_nested.stdout)["ok"], (r_nested.stdout, r_nested.stderr)
+        r_extra = run([sidra, "verify", "--no-cache", "--json", "--solver", z3_bin, "src-extra/ext.sdr"], cwd=str(proj_adj))
+        assert r_extra.returncode == 0 and json.loads(r_extra.stdout)["ok"], (r_extra.stdout, r_extra.stderr)
+
+        # P2-2: Single-ctor positional ADT, nested single-ctor positional ADT, and tuple-payload ADT decoding
+        r, d = verify_json("v4a_pos_and_tuple_adt_decode", """
+pub data Wrapped { Wrapped(Int) }
+pub data In { In(Int) }
+pub data Out { Out(In) }
+pub data PairVal { Empty, Pair((Int, Int)) }
+
+pub verified def checkWrapped(w: Wrapped): Int
+    ensures r -> r == 4
+= match w { Wrapped(x) -> x }
+
+pub verified def checkNested(o: Out): Int
+    ensures r -> r == 1
+= match o { Out(In(a)) -> a }
+
+pub verified def checkPair(p: PairVal): Bool
+    ensures r -> r
+= match p { Empty -> true, Pair((a, b)) -> a == b }
+
+def main(): Void = ()
+""")
+        assert r.returncode == 1 and d["failed"] == 3, d
+        by_fn_pos = {ob["fn"]: ob["counterexample"] for ob in d["obligations"]}
+        assert by_fn_pos["checkWrapped"].get("w", "").startswith("Wrapped(") and by_fn_pos["checkWrapped"]["w"] != "Wrapped(_)", by_fn_pos["checkWrapped"]
+        assert by_fn_pos["checkNested"].get("o", "").startswith("Out(In(") and "_" not in by_fn_pos["checkNested"]["o"], by_fn_pos["checkNested"]
+        assert by_fn_pos["checkPair"].get("p", "").startswith("Pair((") and "_" not in by_fn_pos["checkPair"]["p"], by_fn_pos["checkPair"]
+
+        # P2-3: Callee `requires`/`ensures`/`body` locals MUST NOT leak into caller counterexamples,
+        # while caller parameter `x` and local `topVisible` stay visible.
+        r, d = verify_json("v4a_callee_contract_local_filter", """
+def helper(a: Int): Int
+    requires { let reqHidden = a + 1; reqHidden > 0 }
+    ensures res -> { let ensHidden = a + 2; res >= a && ensHidden > 0 }
+= {
+    let bodyHidden = a + 3;
+    if (bodyHidden > 0) a else a
+}
+
+pub verified def probe(x: Int): Int
+    requires x > 0 && x < 100
+    ensures r -> r == 999
+= {
+    let topVisible = x + 1;
+    let y = helper(x);
+    if (y > 0) topVisible else x
+}
+
+def main(): Void = ()
+""")
+        assert r.returncode == 1 and d["failed"] == 1, d
+        failed_obs = [ob for ob in d["obligations"] if ob["fn"] == "probe" and ob["verdict"] == "refuted"]
+        assert len(failed_obs) == 1, d
+        ce_p = failed_obs[0]["counterexample"]
+        assert "x" in ce_p and "topVisible" in ce_p, ce_p
+        for leaked in ("reqHidden", "ensHidden", "bodyHidden"):
+            assert leaked not in ce_p, f"{leaked} leaked into counterexample: {ce_p}"
 
         # 4a. QF_BVFP ADT payload counterexample decoding & unfolded callee local filtering
         r, d = verify_json("v4a_adt_payload_and_callee_filter", """

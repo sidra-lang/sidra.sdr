@@ -47,7 +47,7 @@ use sys.proc.{
     exit, shell, command, cmdCwd, cmdEnv, cmdOwnGroup, cmdStdio, run as procRun,
     spawn as procSpawn, childWait, childPid, childStdin, pipeWrite, pipeClose
 }
-use ast.{addUniqueStr, sortUniqueStrings, TyVoid, TyCon, TyComp}
+use ast.{addUniqueStr, sortUniqueStrings, TyVoid, TyCon, TyComp, ModDef, ItForm}
 use loader.{
     PkgSpec, isIgnoredWorkspaceDir, loaderHasOverlays, buildCanonSrcRootSet,
     loadSingleSourceProgramWithPkgsNamed, loadBuiltinStdlibProgram, loadProjectProgramWithPkgs
@@ -89,8 +89,9 @@ use interp.{
     interpCheckProgramSupported, runCoreProgramInterp, formatVal
 }
 use repl.runRepl
+use parser.parseFileModule
 use verify.solver.session.solverSession
-use verify.{verifyCoreProgramWithOptions, collectUserVerifyFnNamesWithScopes, computeVerifiedSafeFns}
+use verify.{verifyCoreProgramWithOptions, verifyCoreProgramWithOptionsJsonSink, collectUserVerifyFnNamesWithScopes, computeVerifiedSafeFns}
 use diag.{
     isFormattedDiag, diagReset, diagRegisteredFiles, SourceFile, diagSetCaptureWarnings, diagTakeCapturedWarnings,
     diagTakeErrors, diagClearErrors,
@@ -1500,6 +1501,22 @@ data SubcmdTarget {
     TargetMultiModule(String, String, List String, List String, PkgSpec, List PkgSpec),
 }
 
+def splitNormalizedPathSegs(raw: String): List String =
+    listFilter(strSplitChar(toForwardSep(raw), '/'), s -> strLen(s) > 0 && s != ".")
+
+def listStrIsPrefix(pfx: List String, full: List String): Bool = match (pfx, full) {
+    (Nil, _) -> true,
+    (Cons(ph, pt), Cons(fh, ft)) -> ph == fh && listStrIsPrefix(pt, ft),
+    _ -> false,
+}
+
+def isPathWithinDir(childPath: String, dirPath: String): Bool = {
+    let childIsAbs = isAbsFlagPath(childPath);
+    let dirIsAbs = isAbsFlagPath(dirPath);
+    if (childIsAbs != dirIsAbs) false
+    else listStrIsPrefix(splitNormalizedPathSegs(dirPath), splitNormalizedPathSegs(childPath))
+}
+
 def resolveSubcmdTarget(opts: CliOpts, noProjectMsg: String): Result SubcmdTarget (String, String) =
     match opts.optInput {
         Some(inputFile) -> {
@@ -1522,9 +1539,9 @@ def resolveSubcmdTarget(opts: CliOpts, noProjectMsg: String): Result SubcmdTarge
                         Ok(()) -> {
                             let ed = absPath(if (strLen(pathDirname(inputFile)) == 0) "." else pathDirname(inputFile));
                             let inSrcRoots = any(rootPkg.srcRoots, sr -> {
-        let absSr = if (strStartsWith(sr, "/")) absPath(sr) else absPath(pathJoin(projDir, sr));
-        absSr == ed || strStartsWith(ed, absSr + "/")
-    });
+                                let absSr = if (isAbsFlagPath(sr)) absPath(sr) else absPath(pathJoin(projDir, sr));
+                                isPathWithinDir(ed, absSr)
+                            });
                             if (inSrcRoots) {
                                 let (rootSpec, extSpecs) = buildProjectPkgGraph(rootPkg, resolvedPkgs);
                                 Ok(TargetEntryFile(inputFile, [inputFile], true, rootSpec, extSpecs))
@@ -1663,7 +1680,13 @@ def runCheckSubcmd(opts: CliOpts): Result Int String = {
     }
 }
 
-def verifyLoadedDefs(rawDefs: List ast.Def, targetLabel: String, scopeDirs: List String, opts: CliOpts): Result Int String = {
+def verifyLoadedDefsWithJsonSink(
+    rawDefs: List ast.Def,
+    targetLabel: String,
+    scopeDirs: List String,
+    opts: CliOpts,
+    jsonSink: Option (Cell (List String))
+): Result Int String = {
     let inf = inferProgram(rawDefs)?;
     let coreProg = lowerToCoreMode(inf, "keep")?;
     if (isFreestandingMode()) {
@@ -1680,11 +1703,22 @@ def verifyLoadedDefs(rawDefs: List ast.Def, targetLabel: String, scopeDirs: List
         Some(bin) -> solverSession(resolveCompilerBin(bin), None, !opts.optNoCache),
         None -> solverSession(resolveExecOnPath("z3"), searchPathForExec("bitwuzla"), !opts.optNoCache),
     };
-    verifyCoreProgramWithOptions(
-        coreProg, targetLabel, scopeDirs, opts.optJson, session, opts.optTimeoutMs,
+    verifyCoreProgramWithOptionsJsonSink(
+        coreProg, targetLabel, scopeDirs, opts.optJson, jsonSink, session, opts.optTimeoutMs,
         !opts.optNoImplicit, opts.optVerifyFns, opts.optVerifyAll,
         opts.optVerifyProtocol, opts.optVerifySteps, opts.optEmitLean, opts.optCheckLeanLock
     )
+}
+
+def verifyLoadedDefs(rawDefs: List ast.Def, targetLabel: String, scopeDirs: List String, opts: CliOpts): Result Int String =
+    verifyLoadedDefsWithJsonSink(rawDefs, targetLabel, scopeDirs, opts, None)
+
+def hasTopLevelProtocolInitDecl(src: String): Bool = match parseFileModule(src, Nil) {
+    Ok(fm) -> any(fm.items, (it: ast.ModuleItem) -> match it {
+        ModDef(_, d) -> d.ident == "protocolInit" && match d.item { ItForm(_) -> true, _ -> false },
+        _ -> false,
+    }),
+    Err(_) -> false,
 }
 
 def discoverProtocolScripts(projDir: String): List String = {
@@ -1702,7 +1736,7 @@ def discoverProtocolScripts(projDir: String): List String = {
                         if (strContains(nm, "protocol")) {
                             namedRev <- Cons(full, @namedRev)
                         } else match readFile(full) {
-                            Ok(src) if (strContains(src, "protocolInit")) ->
+                            Ok(src) if (hasTopLevelProtocolInitDecl(src)) ->
                                 initRev <- Cons(full, @initRev),
                             _ -> (),
                         }
@@ -1717,12 +1751,23 @@ def discoverProtocolScripts(projDir: String): List String = {
     }
 }
 
-def runVerifyProtocolDiscovery(opts: CliOpts): Result Int String = match findProjectRoot(".") {
-    None -> Err("no sidra.toml found and no .sdr file specified for `sidra verify --protocol`"),
+def formatProtocolBatchErrJson(pf: String, msg: String): String =
+    jsonStringify(VObj([
+        ("schema_version", JsonVInt(2)),
+        ("ok", VBool(false)),
+        ("file", VStr(pf)),
+        ("mode", VStr("protocol")),
+        ("error", VStr(msg)),
+        ("obligations", VArr(Nil)),
+    ]))
+
+def runVerifyProtocolDiscoveryOpt(opts: CliOpts): Result (Option Int) String = match findProjectRoot(".") {
+    None -> Ok(None),
     Some(projDir) -> {
         let scripts = discoverProtocolScripts(projDir);
         match scripts {
-            Nil -> Err("no protocol scripts found in verify/ (expected verify/*protocol*.sdr or verify/*.sdr defining `protocolInit`)"),
+            // Smoothly fall back to the existing project/library entry resolution when no `verify/` protocol script exists.
+            Nil -> Ok(None),
             _ -> {
                 let (rootMf, rootPkg, resolvedPkgs) = resolveProjectGraph(projDir, false, None, true)?;
                 diagApplyManifestLints(rootMf.mfLints)?;
@@ -1731,40 +1776,68 @@ def runVerifyProtocolDiscovery(opts: CliOpts): Result Int String = match findPro
                 let anyFailed = cell false;
                 let firstErr: Cell (Option String) = cell None;
                 let multi = listLen(scripts) > 1;
-                let printedAny = cell false;
-                if (multi && opts.optJson) printLn("[");
+                let jsonSink: Cell (List String) = cell Nil;
+                let sinkOpt = if (opts.optJson) Some(jsonSink) else None;
                 forEach(scripts, pf -> {
                     match @firstErr {
-                        Some(_) -> (),
-                        None -> {
+                        Some(_) if (!opts.optJson) -> (),
+                        _ -> {
                             if (multi && !opts.optJson) {
                                 printLn("=== " + pf + " ===")
                             };
                             match loadEntryProgramDefs(pf, false, rootSpec, extSpecs, opts.optLibPaths) {
-                                Err(e) -> firstErr <- Some(e),
-                                Ok(rawDefs) -> {
-                                    if (multi && opts.optJson) {
-                                        if (@printedAny) printLn(",");
-                                        printedAny <- true
-                                    };
-                                    match verifyLoadedDefs(rawDefs, pf, [pf], opts) {
-                                        Err(e) -> firstErr <- Some(e),
-                                        Ok(code) -> if (code != 0) anyFailed <- true,
+                                Err(e) -> {
+                                    anyFailed <- true;
+                                    if (opts.optJson) {
+                                        jsonSink <- Cons(formatProtocolBatchErrJson(pf, e), @jsonSink)
+                                    } else {
+                                        firstErr <- Some(e)
                                     }
+                                },
+                                Ok(rawDefs) -> match verifyLoadedDefsWithJsonSink(rawDefs, pf, [pf], opts, sinkOpt) {
+                                    Err(e) -> {
+                                        anyFailed <- true;
+                                        if (opts.optJson) {
+                                            jsonSink <- Cons(formatProtocolBatchErrJson(pf, e), @jsonSink)
+                                        } else {
+                                            firstErr <- Some(e)
+                                        }
+                                    },
+                                    Ok(code) -> if (code != 0) anyFailed <- true,
                                 },
                             }
                         },
                     }
                 });
-                if (multi && opts.optJson) printLn("]");
-                match @firstErr {
+                if (opts.optJson) {
+                    let items = listRev(@jsonSink);
+                    if (multi) {
+                        printLn("[" + strJoin(items, ",\n") + "]")
+                    } else {
+                        forEach(items, s -> printLn(s))
+                    };
+                    Ok(Some(if (@anyFailed) 1 else 0))
+                } else match @firstErr {
                     Some(e) -> Err(e),
-                    None -> Ok(if (@anyFailed) 1 else 0),
+                    None -> Ok(Some(if (@anyFailed) 1 else 0)),
                 }
             },
         }
     },
 }
+
+def runVerifyTarget(opts: CliOpts, noProjMsg: String): Result Int String =
+    match resolveSubcmdTarget(opts, noProjMsg) {
+        Err((_, msg)) -> Err(msg),
+        Ok(TargetEntryFile(entryFile, scopeDirs, useProjLoader, rootSpec, extSpecs)) -> {
+            let rawDefs = loadEntryProgramDefs(entryFile, useProjLoader, rootSpec, extSpecs, opts.optLibPaths)?;
+            verifyLoadedDefs(rawDefs, entryFile, scopeDirs, opts)
+        },
+        Ok(TargetMultiModule(_, scopeDir, scopeDirs, sortedMods, rootSpec, extSpecs)) -> {
+            let rawDefs = loadSingleSourceProgramWithPkgsNamed("<verify-pkg>", buildMultiModPkgUseSrc(sortedMods), rootSpec, extSpecs, opts.optLibPaths)?;
+            verifyLoadedDefs(rawDefs, scopeDir, scopeDirs, opts)
+        },
+    }
 
 def runVerifySubcmd(opts: CliOpts): Result Int String = {
     let noProjMsg = "no sidra.toml found and no .sdr file specified (usage: sidra verify [file.sdr|std.<mod>|sys.<mod>] [--fn <name> ...] [--all] [--protocol] [--steps N] [--emit-lean <dir>] [--check-lean-lock] [--json] [--solver <path>] [--timeout 5000] [--no-implicit] [--no-cache])";
@@ -1774,18 +1847,11 @@ def runVerifySubcmd(opts: CliOpts): Result Int String = {
             let rawDefs = loadBuiltinStdlibProgram(modName, opts.optLibPaths)?;
             verifyLoadedDefs(rawDefs, virtLabel, Nil, opts)
         },
-        None if (opts.optVerifyProtocol) -> runVerifyProtocolDiscovery(opts),
-        _ -> match resolveSubcmdTarget(opts, noProjMsg) {
-            Err((_, msg)) -> Err(msg),
-            Ok(TargetEntryFile(entryFile, scopeDirs, useProjLoader, rootSpec, extSpecs)) -> {
-                let rawDefs = loadEntryProgramDefs(entryFile, useProjLoader, rootSpec, extSpecs, opts.optLibPaths)?;
-                verifyLoadedDefs(rawDefs, entryFile, scopeDirs, opts)
-            },
-            Ok(TargetMultiModule(_, scopeDir, scopeDirs, sortedMods, rootSpec, extSpecs)) -> {
-                let rawDefs = loadSingleSourceProgramWithPkgsNamed("<verify-pkg>", buildMultiModPkgUseSrc(sortedMods), rootSpec, extSpecs, opts.optLibPaths)?;
-                verifyLoadedDefs(rawDefs, scopeDir, scopeDirs, opts)
-            },
+        None if (opts.optVerifyProtocol) -> match runVerifyProtocolDiscoveryOpt(opts)? {
+            Some(code) -> Ok(code),
+            None -> runVerifyTarget(opts, noProjMsg),
         },
+        _ -> runVerifyTarget(opts, noProjMsg),
     }
 }
 
