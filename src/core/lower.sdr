@@ -6,6 +6,7 @@ use std.result.{Ok, Err}
 use std.list.{listRev, listAppend, listLen, listMap, listFilter}
 use std.vec.{vecPush}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapLen}
+use std.bytes.{bytesNew, bytesPushStr, bytesToString}
 use std.str.{intToStr, strStartsWith}
 use ast.{
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
@@ -20,7 +21,10 @@ use ast.{
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
     MatchArm, EffectArm,
     Form, Expr,
-    ExLit, ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock, ExApply,
+    FmtAlignNone, FmtAlignLeft, FmtAlignRight, FmtAlignCenter,
+    FmtKindDefault, FmtKindDebug, FmtKindHexLower, FmtKindHexUpper, FmtKindBin, FmtKindOct, FmtKindDec,
+    FmtSpec, InterpPart, IpLit, IpExpr,
+    ExLit, ExInterpStr, ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock, ExApply,
     ExAbs, ExBin, ExUn, ExLet, ExLetElse, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExDefer, ExBoundary, ExExit, ExMatch, ExHandle, ExField, ExTry,
     ExContract, ExLoopContract, EnsuresClause,
     Span, emptySpan,
@@ -1976,10 +1980,148 @@ def lowerPackedArmBody(
     },
 }
 
+def isNumericFmtType(ty: Type): Bool = match ty {
+    TyCon("Int") -> true,
+    TyCon("Int64") -> true,
+    TyCon("Int32") -> true,
+    TyCon("Float") -> true,
+    TyCon("Float32") -> true,
+    _ -> false,
+}
+
+def lowerInterpStrExpr(ctx: KCtx, sp: Span, tform: Scheme, parts: List InterpPart): TaggedTerm = {
+    let hasExpr = cell false;
+    let exprCount = cell 0;
+    let nonEmptyLitCount = cell 0;
+    let singleExprOpt: Cell (Option (Form, Option FmtSpec)) = cell None;
+    forEach(parts, (p: InterpPart) -> match p {
+        IpLit(s) -> if (strLen(s) > 0) nonEmptyLitCount <- @nonEmptyLitCount + 1,
+        IpExpr(e, spOpt) -> {
+            hasExpr <- true;
+            exprCount <- @exprCount + 1;
+            singleExprOpt <- Some((e, spOpt))
+        },
+    });
+    if (!@hasExpr) {
+        // Pure static f-string: fold directly to string literal (zero allocation)
+        let folded = match parts {
+            Nil -> "",
+            Cons(IpLit(s), Nil) -> s,
+            _ -> {
+                let b = bytesNew();
+                forEach(parts, (p: InterpPart) -> match p {
+                    IpLit(s) -> bytesPushStr(b, s),
+                    IpExpr(_, _) -> (),
+                });
+                bytesToString(b)
+            },
+        };
+        tt(sp, tform, TmLit(LitStr(folded)))
+    } else if (@exprCount == 1 && @nonEmptyLitCount == 0 && match @singleExprOpt {
+        Some((e, None)) -> match schemeBody(e.ty) { TyCon("String") -> true, _ -> false },
+        _ -> false,
+    }) {
+        // Single String interpolation without format spec: `f"{s}"` == `s` (zero allocation)
+        match @singleExprOpt {
+            Some((e, _)) -> transformForm(ctx, e),
+            None -> tt(sp, tform, TmLit(LitStr(""))),
+        }
+    } else {
+        let bytesTy = TyCon("std.bytes.Bytes");
+        let strTy = TyCon("String");
+        let intTy = TyCon("Int");
+        let boolTy = TyCon("Bool");
+
+        let est = cell 0;
+        forEach(parts, (p: InterpPart) -> match p {
+            IpLit(s) -> est <- @est + strLen(s),
+            IpExpr(_, spOpt) -> {
+                let w = match spOpt { Some(fs) -> fs.fsWidth ?? 0, None -> 0 };
+                est <- @est + (if (w > 16) w else 16)
+            },
+        });
+        let initCap = if (@est < 32) 32 else @est;
+
+        let bufName = ".fstr_buf_" + intToStr(kUnique(ctx));
+        let bufVar = tmVar(sp, bytesTy, bufName);
+        let allocBuf = tmDirArr(sp, "std.bytes.bytesWithCap", [intTy], bytesTy, [tmIntLit(sp, initCap)]);
+        let stmtsRev: Cell (List TaggedTerm) = cell Nil;
+
+        forEach(parts, (p: InterpPart) -> match p {
+            IpLit(s) ->
+                if (strLen(s) > 0) {
+                    let sLit = tt(sp, ScmMono(strTy), TmLit(LitStr(s)));
+                    stmtsRev <- Cons(tmDirVoid(sp, "std.bytes.bytesPushStr", [bytesTy, strTy], [bufVar, sLit]), @stmtsRev)
+                },
+            IpExpr(e, specOpt) -> {
+                let eTy = schemeBody(e.ty);
+                let eTm = transformForm(ctx, e);
+                let stmt = match specOpt {
+                    None -> tmDirVoid(e.pos, "std.fmt.fmt", [eTy, bytesTy], [eTm, bufVar]),
+                    Some(spec) -> {
+                        let zpadW = if (spec.fsZeroPad) (spec.fsWidth ?? 0) else 0;
+                        let baseWrite = match spec.fsKind {
+                            FmtKindDebug -> {
+                                let showTm = tmDirArr(e.pos, "std.show.show", [eTy], strTy, [eTm]);
+                                tmDirVoid(e.pos, "std.bytes.bytesPushStr", [bytesTy, strTy], [bufVar, showTm])
+                            },
+                            FmtKindHexLower -> tmDirVoid(e.pos, "std.fmt.fmtInt", [eTy, intTy, boolTy, intTy, bytesTy], [eTm, tmIntLit(e.pos, 16), tmBoolLit(e.pos, false), tmIntLit(e.pos, zpadW), bufVar]),
+                            FmtKindHexUpper -> tmDirVoid(e.pos, "std.fmt.fmtInt", [eTy, intTy, boolTy, intTy, bytesTy], [eTm, tmIntLit(e.pos, 16), tmBoolLit(e.pos, true), tmIntLit(e.pos, zpadW), bufVar]),
+                            FmtKindBin -> tmDirVoid(e.pos, "std.fmt.fmtInt", [eTy, intTy, boolTy, intTy, bytesTy], [eTm, tmIntLit(e.pos, 2), tmBoolLit(e.pos, false), tmIntLit(e.pos, zpadW), bufVar]),
+                            FmtKindOct -> tmDirVoid(e.pos, "std.fmt.fmtInt", [eTy, intTy, boolTy, intTy, bytesTy], [eTm, tmIntLit(e.pos, 8), tmBoolLit(e.pos, false), tmIntLit(e.pos, zpadW), bufVar]),
+                            FmtKindDec -> tmDirVoid(e.pos, "std.fmt.fmtInt", [eTy, intTy, boolTy, intTy, bytesTy], [eTm, tmIntLit(e.pos, 10), tmBoolLit(e.pos, false), tmIntLit(e.pos, zpadW), bufVar]),
+                            FmtKindDefault -> match spec.fsPrec {
+                                Some(pr) -> tmDirVoid(e.pos, "std.fmt.fmtFloat", [eTy, intTy, intTy, bytesTy], [eTm, tmIntLit(e.pos, pr), tmIntLit(e.pos, zpadW), bufVar]),
+                                None ->
+                                    if (spec.fsZeroPad) tmDirVoid(e.pos, "std.fmt.fmtZeroPad", [eTy, intTy, bytesTy], [eTm, tmIntLit(e.pos, zpadW), bufVar])
+                                    else tmDirVoid(e.pos, "std.fmt.fmt", [eTy, bytesTy], [eTm, bufVar]),
+                            },
+                        };
+                        match spec.fsWidth {
+                            Some(w) if (!spec.fsZeroPad) -> {
+                                let isNumDefault = isNumericFmtType(eTy) || match spec.fsPrec { Some(_) -> true, None -> false } || match spec.fsKind {
+                                    FmtKindHexLower -> true,
+                                    FmtKindHexUpper -> true,
+                                    FmtKindBin -> true,
+                                    FmtKindOct -> true,
+                                    FmtKindDec -> true,
+                                    _ -> false,
+                                };
+                                let alignCode = match spec.fsAlign {
+                                    FmtAlignLeft -> 0,
+                                    FmtAlignRight -> 1,
+                                    FmtAlignCenter -> 2,
+                                    FmtAlignNone -> if (isNumDefault) 1 else 0,
+                                };
+                                let posName = ".fstr_pos_" + intToStr(kUnique(ctx));
+                                let posVar = tmVar(e.pos, intTy, posName);
+                                let savePos = tmDirArr(e.pos, "std.bytes.bytesLen", [bytesTy], intTy, [bufVar]);
+                                let applyAlign = tmDirVoid(
+                                    e.pos, "std.fmt.fmtApplyAlign",
+                                    [bytesTy, intTy, intTy, intTy, intTy],
+                                    [bufVar, posVar, tmIntLit(e.pos, w), tmIntLit(e.pos, alignCode), tmIntLit(e.pos, spec.fsFill)]
+                                );
+                                tmLet(e.pos, posName, intTy, savePos, tmBlockVoid(e.pos, [baseWrite, applyAlign]))
+                            },
+                            _ -> baseWrite,
+                        }
+                    },
+                };
+                stmtsRev <- Cons(stmt, @stmtsRev)
+            },
+        });
+
+        let toStr = tmDirArr(sp, "std.bytes.bytesToString", [bytesTy], strTy, [bufVar]);
+        let body = tmBlock(sp, tform, listAppend(listRev(@stmtsRev), [toStr]));
+        tmLet(sp, bufName, bytesTy, allocBuf, body)
+    }
+}
+
 pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
     let tform = form.ty;
     match form.node {
         ExLit(l) -> tt(form.pos, tform, TmLit(l)),
+        ExInterpStr(parts) -> lowerInterpStrExpr(ctx, form.pos, tform, parts),
         ExTuple(es) -> tt(form.pos, tform, TmTuple(transformFormList(ctx, es))),
         ExBlock(es) -> tmBlock(form.pos, tform, transformFormList(ctx, es)),
         ExUn(op, e) -> tt(form.pos, tform, TmUn(op, transformForm(ctx, e))),

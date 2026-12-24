@@ -38670,5 +38670,9 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/wave_e1_l2_zero_cost.sh
 PASS=$((PASS + 1))
 
+# 175. Interpolated strings (`f"..."`/`f"""..."""`), `std.fmt.Display` single-buffer protocol, compile-time format specs, 4-backend parity, `fmt` & `lsp`
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/fstring_interp.sh
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
