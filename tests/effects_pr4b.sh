@@ -1695,23 +1695,35 @@ EOF
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
 
-# 1. L1 `prodOnlyConc` must keep bare i64 return + nocapture evidence pointer (zero `$EffRes` / `depth`)
-m_conc = re.search(r"define internal [^\n]*@__sdr_fn_prodOnlyConc\([^\n]*", ir)
+# 1. L1 `prodOnlyConc` (or its Wave E0 `$effspec$`) must keep bare i64 return (zero `$EffRes` / `depth`)
+m_conc = re.search(r'define internal [^\n]*@"?__sdr_fn_prodOnlyConc(?:\$effspec\$\d+)*"?\([^\n]*', ir)
 assert m_conc, "missing prodOnlyConc in IR"
-assert "noundef i64 @__sdr_fn_prodOnlyConc(" in m_conc.group(0), f"prodOnlyConc degraded to $EffRes: {m_conc.group(0)}"
+assert "noundef i64 @" in m_conc.group(0), f"prodOnlyConc degraded to $EffRes: {m_conc.group(0)}"
 assert "{ i32," not in m_conc.group(0), f"prodOnlyConc returned tagged union: {m_conc.group(0)}"
 
-# 2. L1 `stepState` must stay bare i64 return alongside L2/L3 `stepState$eff$*`
-m_st = re.search(r"define internal [^\n]*@__sdr_fn_stepState\([^\n]*", ir)
-assert m_st, "missing L1 stepState in IR"
-assert "noundef i64 @__sdr_fn_stepState(" in m_st.group(0), f"L1 stepState degraded: {m_st.group(0)}"
+# 2. L1 `stepState` must stay pure L1 alongside L2/L3 `stepState$eff$*`:
+#    either uninlined `stepState` has bare `i64` return, or inlined into `testStateL1` with zero `stepState$eff$`/`$EffRes`
+m_st_direct = re.search(r'define internal [^\n]*@"?__sdr_fn_stepState(?:\$effspec\$\d+)*"?\([^\n]*', ir)
+if m_st_direct:
+    assert "noundef i64 @" in m_st_direct.group(0) and "{ i32," not in m_st_direct.group(0), f"L1 stepState degraded: {m_st_direct.group(0)}"
+else:
+    m_st_body = re.search(r"define internal [^\n]*@__sdr_fn_testStateL1\([^\n]*\n(.*?\n)\}", ir, re.S)
+    assert m_st_body, "missing both stepState and testStateL1 in IR"
+    st_body = m_st_body.group(1)
+    assert "stepState$eff$" not in st_body, f"testStateL1 called degraded L2/L3 stepState$eff$:\n{st_body}"
+    assert "{ i8, i64 }" not in st_body and "{ i32," not in st_body, f"testStateL1 contained $EffRes tagged-union handling:\n{st_body}"
+    assert "@__sdr_tlab_alloc_masked" not in st_body and "alloca { ptr," not in st_body, f"testStateL1 kept handler closures:\n{st_body}"
 
-# 3. Negative `$ev$heap$` control: `testRecStateWithHO` must stack-allocate handler closures (`alloca { ptr, { ptr } }`), zero masked heap alloc
+# 3. Negative `$ev$heap$` control: `testRecStateWithHO` must not heap-allocate handler closures
+#    (Wave E0 unpacks `countRecWith` into `countRecWith$spec$*$effspec$*` with zero closure allocs/calls)
 m_rec = re.search(r"define internal [^\n]*@__sdr_fn_testRecStateWithHO\([^\n]*\n(.*?\n)\}", ir, re.S)
 assert m_rec, "missing testRecStateWithHO in IR"
 rec_body = m_rec.group(1)
-assert len(re.findall(r"alloca \{ ptr, \{ ptr \} \}", rec_body)) >= 2, f"expected stack-allocated State handler closures:\n{rec_body}"
 assert "@__sdr_tlab_alloc_masked" not in rec_body, f"unexpected heap-allocated $ev$heap$ closure in pure L1 handler:\n{rec_body}"
+assert "alloca { ptr, { ptr } }" not in rec_body, f"unexpected leftover stack closures in Wave E0 testRecStateWithHO:\n{rec_body}"
+m_crw = re.search(r'define internal [^\n]*@"?__sdr_fn_countRecWith[^"\s(]*\$effspec\$[^"\s(]*"?\([^\n]*\n(.*?\n)\}', ir, re.S)
+assert m_crw, f"expected specialized countRecWith$effspec$ called from testRecStateWithHO:\n{rec_body}"
+assert not re.findall(r'call (?:i64|void) %[\w.]+\(', m_crw.group(1)), f"countRecWith$effspec$ kept indirect closure call:\n{m_crw.group(1)}"
 
 # 4. Pure L1 higher-order `testHoAsk` must fold to zero allocations (`add i64 %arg0, 42`)
 m_ask = re.search(r"define internal [^\n]*@__sdr_fn_testHoAsk\([^\n]*\n(.*?\n)\}", ir, re.S)
@@ -1858,8 +1870,16 @@ diff -u "$TMP_DIR/t06c_j1.ll" "$TMP_DIR/t06c_j4.ll"
 "$PYTHON" - "$TMP_DIR/t06c_j1.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
-m = re.search(r"define internal [^\n]*@__sdr_fn_stepState\([^\n]*", ir)
-assert m and "noundef i64 @__sdr_fn_stepState(" in m.group(0), f"L1 stepState degraded when L3 handler declared first: {m.group(0) if m else 'MISSING'}"
+m = re.search(r'define internal [^\n]*@"?__sdr_fn_stepState(?:\$effspec\$\d+)*"?\([^\n]*', ir)
+if m:
+    assert "noundef i64 @" in m.group(0) and "{ i32," not in m.group(0), f"L1 stepState degraded when L3 handler declared first: {m.group(0)}"
+else:
+    m_h1 = re.search(r"define internal [^\n]*@__sdr_fn_hL1Second\([^\n]*\n(.*?\n)\}", ir, re.S)
+    assert m_h1, "missing both stepState and hL1Second in IR"
+    h1_body = m_h1.group(1)
+    assert "stepState$eff$" not in h1_body and "{ i8, i64 }" not in h1_body and "{ i32," not in h1_body, (
+        f"hL1Second degraded to L2/L3 when L3 handler declared first:\n{h1_body}"
+    )
 PYEOF
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$TMP_DIR/t06c_order_l3_first.sdr" -o "$TMP_DIR/t06c_bin$EXE_EXT"
 assert_eq "t06c_order_indep_and_jobs" "15:19" "$("$TMP_DIR/t06c_bin$EXE_EXT")"
@@ -2052,9 +2072,16 @@ fi
 "$PYTHON" - "$TMP_DIR/t06d_o2.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
-m_st = re.search(r"define internal [^\n]*@__sdr_fn_stepState\([^\n]*", ir)
-assert m_st and "noundef i64 @__sdr_fn_stepState(" in m_st.group(0), f"Non-ADT L1 stepState degraded: {m_st.group(0) if m_st else 'MISSING'}"
-assert "{ i32," not in m_st.group(0), f"Non-ADT L1 stepState returned tagged union: {m_st.group(0)}"
+m_st = re.search(r'define internal [^\n]*@"?__sdr_fn_stepState(?:\$effspec\$\d+)*"?\([^\n]*', ir)
+if m_st:
+    assert "noundef i64 @" in m_st.group(0) and "{ i32," not in m_st.group(0), f"Non-ADT L1 stepState degraded: {m_st.group(0)}"
+else:
+    m_tl = re.search(r"define internal [^\n]*@__sdr_fn_testStateL1\([^\n]*\n(.*?\n)\}", ir, re.S)
+    assert m_tl, "missing both stepState and testStateL1 in IR"
+    tl_body = m_tl.group(1)
+    assert "stepState$eff$" not in tl_body and "{ i8, i64 }" not in tl_body and "{ i32," not in tl_body, (
+        f"Non-ADT L1 testStateL1 degraded to L2/L3:\n{tl_body}"
+    )
 PYEOF
 echo "PASS [t06d_adt_effects_non_adt_l1_ir]"
 PASS=$((PASS + 1))
