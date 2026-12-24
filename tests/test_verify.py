@@ -10474,11 +10474,16 @@ def main(): Void = ()
         assert p14_by_fast["strIdFast"]["reason"] == "equiv_proved", p14_by_fast
         assert p14_by_fast["strAbFast"]["reason"] == "equiv_counterexample", p14_by_fast
 
-        # 3e. P1-5 & Nit: Float32 Real consistency, i32ToFloat/intToF32/INT_MIN, -1/3, -0.0 div, non-finite, bits64ToFloat, sci notation
+        # 3e. P1-5 & Nit: Float32 Real literals, lossless widening, lossy narrowing fail-closed,
+        # i32ToFloat/intToFloat/intToF32 INT_MIN, -1/3, -0.0 div, bits64ToFloat, true non-finite literal `1.0e999`, sci notation
         p1_5_src = """
-verified def f32CastEq(): Bool
+verified def f32NarrowUnmodeled(): Float32
+    ensures r -> r == 0.1f32
+= floatToF32(0.1)
+
+verified def f32WidenExact(): Bool
     ensures r -> r
-= floatToF32(0.1) == 0.1f32
+= f32ToFloat(0.1f32) == 0.1
 
 verified def f32DecExact(): Bool
     ensures r -> r
@@ -10491,6 +10496,10 @@ verified def i32MinCast(): Float
 verified def i64MinCast(): Float
     ensures r -> r < 0.0
 = intToFloat(-9223372036854775807 - 1)
+
+verified def i64MinToF32Cast(): Float32
+    ensures r -> r < 0.0f32
+= intToF32(-9223372036854775807 - 1)
 
 verified def sciDecExact(): Bool
     ensures r -> r
@@ -10506,9 +10515,9 @@ verified def badFromBits(b: Int): Float
     ensures r -> r == bits64ToFloat(b)
 = bits64ToFloat(b)
 
-verified def badNanLit(): Float
+verified def badOverflowLit(): Float
     ensures r -> r == r
-= 0.0 / 0.0
+= 1.0e999
 
 def main(): Void = ()
 """
@@ -10520,16 +10529,18 @@ def main(): Void = ()
         by_fn15 = {}
         for o in dp15["obligations"]:
             by_fn15.setdefault(o["fn"], []).append(o)
-        assert all(o["verdict"] == "proved" for o in by_fn15["f32CastEq"]), by_fn15
+        assert all(o["verdict"] == "unknown" and o["reason"] == "unmodeled_expr" for o in by_fn15["f32NarrowUnmodeled"]), by_fn15
+        assert all(o["verdict"] == "proved" for o in by_fn15["f32WidenExact"]), by_fn15
         assert all(o["verdict"] == "proved" for o in by_fn15["f32DecExact"]), by_fn15
         assert all(o["verdict"] == "proved" for o in by_fn15["i32MinCast"]), by_fn15
         assert all(o["verdict"] == "proved" for o in by_fn15["i64MinCast"]), by_fn15
+        assert all(o["verdict"] == "proved" for o in by_fn15["i64MinToF32Cast"]), by_fn15
         assert all(o["verdict"] == "proved" for o in by_fn15["sciDecExact"]), by_fn15
         assert any(o["kind"] == "div_by_zero" and o["verdict"] == "refuted" for o in by_fn15["negZeroDiv"]), by_fn15
         nt = [o for o in by_fn15["negThird"] if o["kind"] == "ensures"][0]
         assert nt["verdict"] == "refuted" and nt["counterexample"]["x"] == "-1/3", nt
         assert all(o["verdict"] == "unknown" and o["reason"] == "unmodeled_expr" for o in by_fn15["badFromBits"]), by_fn15
-        assert any(o["verdict"] == "refuted" and o["kind"] == "div_by_zero" for o in by_fn15["badNanLit"]), by_fn15
+        assert all(o["verdict"] == "unknown" and o["reason"] == "unmodeled_expr" for o in by_fn15["badOverflowLit"]), by_fn15
 
         # 3f. P2-1: structured diff witnesses for spec div-zero inputs, ADT payload, and Vec element
         p2_1_src = """
@@ -10582,6 +10593,120 @@ def main(): Void = ()
         assert "repro_snippet" not in dp22 and "repro_snippet" not in dp22["obligations"][0], dp22
         assert "real" in dp22["obligations"][0]["hint"].lower(), dp22
         assert "protocol_counterexample" in dp22, dp22
+
+        # --- 4. Round 2 regression tests (P1-1..P1-4, P2) ---
+        # 4a. P1-1: unverified helper `modifies` frame condition stripped + Void helper assert & discarded sqrt
+        r2_frame_src = """
+use std.vec.{Vec, vecNew, vecLen, vecPush}
+def badFrameHelper(v: Vec Int, a: Vec Int): Void
+    modifies a
+    ensures vecLen(v) == 0
+= { vecPush(v, 3); () }
+def frameFast(v: Vec Int): Int
+    requires vecLen(v) == 0
+= { let a: Vec Int = vecNew(); badFrameHelper(v, a); vecLen(v) }
+def frameSpec(v: Vec Int): Int
+    requires vecLen(v) == 0
+= 0
+def main(): Void = ()
+"""
+        r2_frame_p = tmp / "r2_frame.sdr"
+        r2_frame_p.write_text(r2_frame_src, encoding="utf-8", newline="\n")
+        rr2f = run([sidra, "verify", "--no-project", "--no-cache", "--equiv", "frameFast=frameSpec", "--json", "--solver", z3_bin, str(r2_frame_p)])
+        assert rr2f.returncode == 1, (rr2f.stdout, rr2f.stderr)
+        dr2f = json.loads(rr2f.stdout)
+        assert dr2f["pairs"][0]["verdict"] != "proved", dr2f
+
+        r2_void_src = """
+use std.math.sqrt
+def assertHelper(x: Int): Void = { assert(x != 0); () }
+def assertFast(x: Int): Int = { assertHelper(x); 7 }
+def assertGuarded(x: Int): Int = if (x == 0) 7 else { assertHelper(x); 7 }
+def assertSpec(x: Int): Int = 7
+
+def voidUnmodFast(x: Float): Void = { let _ = sqrt(x); () }
+def voidUnmodSpec(x: Float): Void = ()
+def main(): Void = ()
+"""
+        r2_void_p = tmp / "r2_void.sdr"
+        r2_void_p.write_text(r2_void_src, encoding="utf-8", newline="\n")
+        rr2v = run([
+            sidra, "verify", "--no-project", "--no-cache", "--float-model", "real",
+            "--equiv", "assertFast=assertSpec",
+            "--equiv", "assertGuarded=assertSpec",
+            "--equiv", "voidUnmodFast=voidUnmodSpec",
+            "--json", "--solver", z3_bin, str(r2_void_p),
+        ])
+        assert rr2v.returncode == 1, (rr2v.stdout, rr2v.stderr)
+        dr2v = json.loads(rr2v.stdout)
+        r2v_by = {p["fast"].split(".")[-1]: p for p in dr2v["pairs"]}
+        assert r2v_by["assertFast"]["reason"] == "equiv_safety_violated", r2v_by
+        assert r2v_by["assertGuarded"]["reason"] == "equiv_proved", r2v_by
+        assert r2v_by["voidUnmodFast"]["verdict"] == "unknown", r2v_by
+
+        # 4b. P1-2: paired entry `decreases` check
+        r2_dec_src = """
+def decFast(x: Int): Int
+    decreases x
+= 7
+def decSpec(x: Int): Int = 7
+def main(): Void = ()
+"""
+        r2_dec_p = tmp / "r2_dec.sdr"
+        r2_dec_p.write_text(r2_dec_src, encoding="utf-8", newline="\n")
+        rr2d = run([sidra, "verify", "--no-project", "--no-cache", "--equiv", "decFast=decSpec", "--json", "--solver", z3_bin, str(r2_dec_p)])
+        assert rr2d.returncode == 1, (rr2d.stdout, rr2d.stderr)
+        dr2d = json.loads(rr2d.stdout)
+        assert dr2d["pairs"][0]["reason"] == "equiv_safety_violated", dr2d
+        assert "x" in dr2d["pairs"][0]["inputs"], dr2d
+
+        # 4c. P1-3: alias mismatch on empty domain (`requires false`) is `equiv_proved`
+        r2_alias_empty_src = """
+use std.vec.{Vec, vecNew}
+def aeFast(v: Vec Int): Vec Int
+    requires false
+= vecNew()
+def aeSpec(v: Vec Int): Vec Int
+    requires false
+= v
+def main(): Void = ()
+"""
+        r2_ae_p = tmp / "r2_ae.sdr"
+        r2_ae_p.write_text(r2_alias_empty_src, encoding="utf-8", newline="\n")
+        rr2a = run([sidra, "verify", "--no-project", "--no-cache", "--equiv", "aeFast=aeSpec", "--json", "--solver", z3_bin, str(r2_ae_p)])
+        assert rr2a.returncode == 0, (rr2a.stdout, rr2a.stderr)
+        dr2a = json.loads(rr2a.stdout)
+        assert dr2a["pairs"][0]["reason"] == "equiv_proved", dr2a
+
+        # 4d. P2: tuple element witness & mutated Vec parameter post-state witness
+        r2_p2_src = """
+use std.vec.{Vec, vecPush, vecLen}
+def tupFast(x: Int): (Int, Int) = (x, x + 1)
+def tupSpec(x: Int): (Int, Int) = (x, x + 2)
+
+def heapFast(v: Vec Int): Int
+    requires vecLen(v) == 0
+= { vecPush(v, 1); 7 }
+def heapSpec(v: Vec Int): Int
+    requires vecLen(v) == 0
+= { vecPush(v, 2); 7 }
+def main(): Void = ()
+"""
+        r2_p2_p = tmp / "r2_p2.sdr"
+        r2_p2_p.write_text(r2_p2_src, encoding="utf-8", newline="\n")
+        rr2p2 = run([
+            sidra, "verify", "--no-project", "--no-cache",
+            "--equiv", "tupFast=tupSpec",
+            "--equiv", "heapFast=heapSpec",
+            "--json", "--solver", z3_bin, str(r2_p2_p),
+        ])
+        assert rr2p2.returncode == 1, (rr2p2.stdout, rr2p2.stderr)
+        dr2p2 = json.loads(rr2p2.stdout)
+        r2p2_by = {p["fast"].split(".")[-1]: p for p in dr2p2["pairs"]}
+        assert r2p2_by["tupFast"]["fast_result"] and r2p2_by["tupFast"]["spec_result"], r2p2_by["tupFast"]
+        assert r2p2_by["tupFast"]["fast_result"] != r2p2_by["tupFast"]["spec_result"], r2p2_by["tupFast"]
+        assert "Vec(len=1, [0]=1)" in r2p2_by["heapFast"]["fast_result"], r2p2_by["heapFast"]
+        assert "Vec(len=1, [0]=2)" in r2p2_by["heapFast"]["spec_result"], r2p2_by["heapFast"]
 
     print("PASS [verify_v4c_real_equiv]: --float-model real and --equiv relational equivalence verified")
 
