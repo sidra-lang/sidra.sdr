@@ -1024,6 +1024,31 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                     "coSpecSlotStepArity", "coAnfInFloatPrefix", "coPatSeqStatus", "coInlineBudgetAllows",
                 ],
             ),
+            (
+                repo_root / "src" / "sym.sdr",
+                ["symIdOf", "symInvalid", "symIdIsValid", "symIdInBounds", "symNextId"],
+            ),
+            (
+                repo_root / "src" / "core" / "purity.sdr",
+                ["purityRank", "joinPurity", "purityIsTotal", "purityIsPure"],
+            ),
+            (
+                repo_root / "src" / "core" / "facts" / "env.sdr",
+                [
+                    "factIdNone", "factIdIsValid", "factIdNext",
+                    "refMinBound", "refMaxBound", "minOptMax", "maxOptMin",
+                    "joinMin", "joinMax", "clampOpt",
+                    "refCheckedAdd", "refCheckedSub",
+                    "refCalcFlags", "refNormalizeFact",
+                    "refConstFact", "refRangeFact",
+                    "refFactIsNonNeg", "refFactIsConst",
+                    "refFactProvesNonZero", "refFactProvesNotNeg1", "refFactProvesNotMin",
+                ],
+            ),
+            (
+                repo_root / "src" / "core" / "facts" / "scalar.sdr",
+                ["mulFitsSigned", "factCheckDivFacts"],
+            ),
         ]
         total_vk_proved = 0
         for host_path, fn_names in host_kernel_specs:
@@ -1050,7 +1075,7 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
             "--fn", "definitely_not_a_real_fn_xyz", str(repo_root / "src" / "diag.sdr"),
         ])
         assert r_vk_miss.returncode != 0, f"D1 --fn nonexistent should fail, got 0:\n{r_vk_miss.stdout}"
-        print(f"PASS [d1_verified_kernels]: {total_vk_proved} obligations proved in-place across 4 compiler host modules, --fn filter verified")
+        print(f"PASS [d1_verified_kernels]: {total_vk_proved} obligations proved in-place across {len(host_kernel_specs)} compiler host modules, --fn filter verified")
 
 
 def _run_d3_d4(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:

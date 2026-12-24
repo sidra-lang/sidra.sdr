@@ -25166,7 +25166,7 @@ use std.result.{Ok, Err}
 use std.map.{mapNew}
 use std.str.{intToStr}
 use ast.{emptySpan, TyVar, TyFresh, TyCon, TyTuple, typesEqual}
-use sym.{symTableNew, symIntern, symLookupOrNeg, symResolve, symCount}
+use sym.{symTableNew, symIntern, symLookupOrInvalid, symResolve, symCount, symIdRaw, symIdIsValid, symInvalid}
 use infer.unify.{
     initInferCtx, freshVar, freshModeVar,
     tySubstNew, tySubstWithCap, substGet, substGetSlot, substInsertSlot, substRemove, substLen,
@@ -25178,8 +25178,9 @@ def main(): Void = {
     let a = symIntern(st, "Add");
     let b = symIntern(st, "Eq");
     let a2 = symIntern(st, "Add");
-    let miss = symLookupOrNeg(st, "Missing");
-    let hit = symLookupOrNeg(st, "Eq");
+    let miss = symLookupOrInvalid(st, "Missing");
+    let hit = symLookupOrInvalid(st, "Eq");
+    let symOk = a == a2 && a != b && hit == b && miss == symInvalid() && !symIdIsValid(miss) && symIdIsValid(hit);
 
     // >2,000,000 and >2,000,000,000 fresh var & mode var identity parity across dense/sparse TySubst
     let ctx = initInferCtx();
@@ -25217,14 +25218,15 @@ def main(): Void = {
         + (if (occursBad) "1" else "0")
         + (if (rdOk) "1" else "0")
         + (if (rmOk) "1" else "0")
-        + (if (ovOk) "1" else "0");
-    printLn(intToStr(a) + "|" + intToStr(b) + "|" + intToStr(a2) + "|" + intToStr(miss) + "|" + intToStr(hit) + "|" + symResolve(st, b) + "|" + intToStr(symCount(st)) + "|" + flags)
+        + (if (ovOk) "1" else "0")
+        + (if (symOk) "1" else "0");
+    printLn(intToStr(symIdRaw(a)) + "|" + intToStr(symIdRaw(b)) + "|" + intToStr(symIdRaw(a2)) + "|" + intToStr(symIdRaw(miss)) + "|" + intToStr(symIdRaw(hit)) + "|" + symResolve(st, b) + "|" + intToStr(symCount(st)) + "|" + flags)
 }
 EOF
 ABS_SIDRA_89="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
 ABS_RT_89="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 (cd "$T89_SYM" && "$ABS_SIDRA_89" build --dev --runtime "$ABS_RT_89" -o "$T89_ROOT/t89_sym$EXE_EXT")
-assert_eq "p43_sym_table_unit" "0|1|0|-1|1|Eq|2|11111" "$("$T89_ROOT/t89_sym$EXE_EXT")"
+assert_eq "p43_sym_table_unit" "0|1|0|-1|1|Eq|2|111111" "$("$T89_ROOT/t89_sym$EXE_EXT")"
 
 "$SIDRA_BIN" --dev -e -o "$T89_ROOT/det1.ll" "$T89_ROOT/p43_infer.sdr"
 "$SIDRA_BIN" --dev -e -o "$T89_ROOT/det2.ll" "$T89_ROOT/p43_infer.sdr"
