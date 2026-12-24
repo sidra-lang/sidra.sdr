@@ -62,7 +62,7 @@ use verify.solver.workers.{Query, Answer, Unsat, Sat, Unknown, InvocationError, 
 use verify.analysis.{
     isModeledValueType, smtRepSortForType, addTypeRangeInvariants,
     guardImplies, equateCompositeUnderGuard, projectCompositeField,
-    instantiateCtorFieldTypes, typeContainsAnyOpaqueInv, typeContainsMutableRec
+    instantiateCtorFieldTypes, typeContainsAnyOpaqueInv, typeContainsMutOrImmRec
 }
 
 // ============================================================================
@@ -185,14 +185,14 @@ def isSupportedProtocolStateType(ctx: VerifyCtx, ty: Type, visited: List String)
     else if (typeContainsAnyOpaqueInv(ctx, ty, None)) false
     else if (isVecType(ty)) {
         let eTy = elemTypeOf(ty);
-        !typeContainsMutableRec(ctx, eTy, Nil) && !typeContainsAnyOpaqueInv(ctx, eTy, None)
+        !typeContainsMutOrImmRec(ctx, eTy, Nil) && !typeContainsAnyOpaqueInv(ctx, eTy, None)
     } else if (isMapType(ty)) {
         let kTy = mapKeyTypeOf(ty);
         let vTy = mapValTypeOf(ty);
         match isModeledMapKeySort(kTy) {
             Some(_) ->
-                !typeContainsMutableRec(ctx, kTy, Nil)
-                && !typeContainsMutableRec(ctx, vTy, Nil)
+                !typeContainsMutOrImmRec(ctx, kTy, Nil)
+                && !typeContainsMutOrImmRec(ctx, vTy, Nil)
                 && !typeContainsAnyOpaqueInv(ctx, vTy, None),
             None -> false,
         }
@@ -692,6 +692,230 @@ def constrainProtoEqFrom(
     } else match typeToSmtSort(ty) {
         Some(_) -> Some(stWithPath(dstSt, guardImplies(guard, "(= " + dstSym + " " + srcSym + ")"))),
         None -> Some(equateCompositeUnderGuard(ctx, dstSt, guard, dstSym, srcSym, ty)),
+    }
+
+def checkNoAliasedContainerLocsRec(
+    ctx: VerifyCtx,
+    srcSt: SymState,
+    srcSym: String,
+    ty: Type,
+    seenLocs: Cell (List String),
+    whereLabel: String
+): Option String =
+    if (isVecType(ty) || isMapType(ty)) {
+        if (listContainsStr(@seenLocs, srcSym)) {
+            Some("aliased Vec/Map state in " + whereLabel + " (sharing the same container across multiple protocol state fields is not supported)")
+        } else {
+            seenLocs <- Cons(srcSym, @seenLocs);
+            None
+        }
+    } else if (typeHasContainer(ctx, ty, Nil)) {
+        match assocLookup(srcSt.stDataFields, srcSym) {
+            Some(sFs) -> {
+                let ftysOpt: Option (List Type) = match ty {
+                    TyTuple(ts) -> Some(ts),
+                    _ -> match isRecordAdt(ctx, ty) {
+                        Some((_, _, ftys)) -> Some(ftys),
+                        None -> None,
+                    },
+                };
+                match ftysOpt {
+                    None -> None,
+                    Some(ftys) -> {
+                        let errOut = cell None;
+                        let fc = cell sFs;
+                        let ftc = cell ftys;
+                        while (match @errOut { None -> true, Some(_) -> false }
+                               && match (@fc, @ftc) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                            match (@fc, @ftc) {
+                                (Cons(fOpt, rf), Cons(fty, rft)) -> {
+                                    match fOpt {
+                                        Some(fs) -> errOut <- checkNoAliasedContainerLocsRec(ctx, srcSt, fs, fty, seenLocs, whereLabel),
+                                        None -> (),
+                                    };
+                                    fc <- rf;
+                                    ftc <- rft
+                                },
+                                _ -> (),
+                            }
+                        };
+                        @errOut
+                    },
+                }
+            },
+            None -> None,
+        }
+    } else None
+
+def checkNoAliasedContainerLocs(
+    ctx: VerifyCtx,
+    srcSt: SymState,
+    srcSym: String,
+    ty: Type,
+    whereLabel: String
+): Option String =
+    if (!typeHasContainer(ctx, ty, Nil)) None
+    else checkNoAliasedContainerLocsRec(ctx, srcSt, srcSym, ty, cell Nil, whereLabel)
+
+def collectInitMapDomSizes(
+    ctx: VerifyCtx,
+    st: SymState,
+    sym: String,
+    ty: Type,
+    acc: Cell (List (String, String, SmtSort))
+): Void =
+    if (isMapType(ty)) {
+        match (assocLookup(st.stMapDoms, sym), assocLookup(st.stArrLens, sym), assocLookup(st.stMapKeySorts, sym)) {
+            (Some(ArrMemKnown(domSym)), Some(sizeSym), Some(kSrt)) ->
+                acc <- Cons((domSym, sizeSym, kSrt), @acc),
+            _ -> (),
+        }
+    } else if (typeHasContainer(ctx, ty, Nil)) {
+        match assocLookup(st.stDataFields, sym) {
+            Some(fs) -> {
+                let ftysOpt: Option (List Type) = match ty {
+                    TyTuple(ts) -> Some(ts),
+                    _ -> match isRecordAdt(ctx, ty) {
+                        Some((_, _, ftys)) -> Some(ftys),
+                        None -> None,
+                    },
+                };
+                match ftysOpt {
+                    Some(ftys) -> {
+                        let fc = cell fs;
+                        let ftc = cell ftys;
+                        while (match (@fc, @ftc) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                            match (@fc, @ftc) {
+                                (Cons(Some(fSym), rf), Cons(fty, rft)) -> {
+                                    collectInitMapDomSizes(ctx, st, fSym, fty, acc);
+                                    fc <- rf;
+                                    ftc <- rft
+                                },
+                                (Cons(None, rf), Cons(_, rft)) -> { fc <- rf; ftc <- rft },
+                                _ -> (),
+                            }
+                        }
+                    },
+                    None -> (),
+                }
+            },
+            None -> (),
+        }
+    }
+
+def isSmtWsByte(b: Int): Bool = b == 32 || b == 9 || b == 10 || b == 13
+
+def scanBalancedSmtTermEnd(s: String, start: Int, n: Int): Int = {
+    if (start >= n) -1
+    else if (strByteAt(s, start) == 40) {
+        let depth = cell 1;
+        let i = cell (start + 1);
+        while (@i < n && @depth > 0) {
+            let b = strByteAt(s, @i);
+            if (b == 40) depth <- @depth + 1
+            else if (b == 41) depth <- @depth - 1;
+            i <- @i + 1
+        };
+        if (@depth == 0) @i else -1
+    } else {
+        let i = cell start;
+        while (@i < n && !isSmtWsByte(strByteAt(s, @i)) && strByteAt(s, @i) != 41 && strByteAt(s, @i) != 40) {
+            i <- @i + 1
+        };
+        if (@i > start) @i else -1
+    }
+}
+
+def extractDomKeysFromStr(s: String, needle: String, keysOut: Cell (List String), maxKeys: Int): Void = {
+    let n = strLen(s);
+    let m = strLen(needle);
+    let i = cell 0;
+    while (@i + m < n && listLen(@keysOut) < maxKeys) {
+        if (strByteAt(s, @i) == 40 && strSlice(s, @i, @i + m) == needle) {
+            let j = cell (@i + m);
+            while (@j < n && isSmtWsByte(strByteAt(s, @j))) { j <- @j + 1 };
+            let kStart = @j;
+            let kEnd = scanBalancedSmtTermEnd(s, kStart, n);
+            if (kEnd > kStart) {
+                let p = cell kEnd;
+                while (@p < n && isSmtWsByte(strByteAt(s, @p))) { p <- @p + 1 };
+                if (@p < n && strByteAt(s, @p) == 41) {
+                    let kExpr = strSlice(s, kStart, kEnd);
+                    if (!listContainsStr(@keysOut, kExpr)) {
+                        keysOut <- Cons(kExpr, @keysOut)
+                    }
+                }
+            };
+            i <- @i + m
+        } else {
+            i <- @i + 1
+        }
+    }
+}
+
+def strContainsQuantWord(s: String): Bool = {
+    let n = strLen(s);
+    let i = cell 0;
+    let found = cell false;
+    while (!@found && @i + 7 <= n) {
+        if (strByteAt(s, @i) == 40) {
+            if (@i + 7 <= n && strSlice(s, @i, @i + 7) == "(forall") found <- true
+            else if (@i + 7 <= n && strSlice(s, @i, @i + 7) == "(exists") found <- true
+        };
+        i <- @i + 1
+    };
+    @found
+}
+
+def addInductiveMapCardAxioms(
+    initMaps: List (String, String, SmtSort),
+    pathRev: List String,
+    goalExpr: String
+): List String =
+    match initMaps {
+        Nil -> pathRev,
+        _ -> {
+            let hasQuant = strContainsQuantWord(goalExpr) || any(pathRev, strContainsQuantWord);
+            let outPath = cell pathRev;
+            forEach(initMaps, ((domSym, sizeSym, kSrt)) -> {
+                match kSrt {
+                    SmtBv(1) -> {
+                        let c0 = "(ite (select " + domSym + " #b0) #x0000000000000001 #x0000000000000000)";
+                        let c1 = "(ite (select " + domSym + " #b1) #x0000000000000001 #x0000000000000000)";
+                        outPath <- Cons("(= " + sizeSym + " (bvadd " + c0 + " " + c1 + "))", @outPath)
+                    },
+                    _ if (!hasQuant) -> {
+                        let needle = "(select " + domSym + " ";
+                        let keysRev = cell Nil;
+                        forEach(pathRev, p -> extractDomKeysFromStr(p, needle, keysRev, 16));
+                        extractDomKeysFromStr(goalExpr, needle, keysRev, 16);
+                        let keys = listRev(@keysRev);
+                        match keys {
+                            Nil -> (),
+                            _ -> {
+                                let sumExpr = cell "";
+                                let seenRev = cell Nil;
+                                forEach(keys, kExpr -> {
+                                    let cond = match @seenRev {
+                                        Nil -> "(select " + domSym + " " + kExpr + ")",
+                                        prev -> {
+                                            let neqs = listMap(prev, pk -> "(not (= " + kExpr + " " + pk + "))");
+                                            "(and (select " + domSym + " " + kExpr + ") " + strJoin(neqs, " ") + ")"
+                                        },
+                                    };
+                                    let term = "(ite " + cond + " #x0000000000000001 #x0000000000000000)";
+                                    sumExpr <- if (@sumExpr == "") term else "(bvadd " + @sumExpr + " " + term + ")";
+                                    seenRev <- Cons(kExpr, @seenRev)
+                                });
+                                outPath <- Cons("(bvsge " + sizeSym + " " + @sumExpr + ")", @outPath)
+                            },
+                        }
+                    },
+                    _ -> (),
+                }
+            });
+            @outPath
+        },
     }
 
 def formatSidraLit(ty: Type, rawVal: String): String = match ty {
@@ -1521,11 +1745,14 @@ def buildBmcFromInit(
             match declareAndRegisterProtoVal(ctx, stI, "proto_s_0", stateTy) {
                 None -> failReason <- Some("failed to declare symbolic initial state"),
                 Some((stD0, s0Sym)) -> {
-                    match constrainProtoEqFrom(ctx, stD0, stInit0, "(not " + initErrSym + ")", s0Sym, s0Val, stateTy) {
-                        None -> failReason <- Some("failed to bind initial protocol state snapshot"),
-                        Some(stEq0) -> {
-                            curSt <- stEq0;
-                            stateSymsRev <- [s0Sym]
+                    match checkNoAliasedContainerLocs(ctx, stInit0, s0Val, stateTy, "`protocolInit`") {
+                        Some(aliasErr) -> failReason <- Some(aliasErr),
+                        None -> match constrainProtoEqFrom(ctx, stD0, stInit0, "(not " + initErrSym + ")", s0Sym, s0Val, stateTy) {
+                            None -> failReason <- Some("failed to bind initial protocol state snapshot"),
+                            Some(stEq0) -> {
+                                curSt <- stEq0;
+                                stateSymsRev <- [s0Sym]
+                            },
                         },
                     }
                 },
@@ -1617,12 +1844,15 @@ def buildBmcFromInit(
                         forEach(listRev(@nextResRev), ((actIdx, nVal, srcSt)) -> {
                             match @failReason {
                                 Some(_) -> (),
-                                None -> {
-                                    let stepCond = "(and " + nextAliveSym + " (= " + actSym + " " + bvLitForBits(actIdx, 32) + "))";
-                                    match constrainProtoEqFrom(ctx, @stN, srcSt, stepCond, sNextSym, nVal, stateTy) {
-                                        Some(stUp) -> stN <- stUp,
-                                        None -> failReason <- Some("failed to bind next state snapshot at step " + intToStr(stepT + 1)),
-                                    }
+                                None -> match checkNoAliasedContainerLocs(ctx, srcSt, nVal, stateTy, "step " + intToStr(stepT + 1) + " action #" + intToStr(actIdx)) {
+                                    Some(aliasErr) -> failReason <- Some(aliasErr),
+                                    None -> {
+                                        let stepCond = "(and " + nextAliveSym + " (= " + actSym + " " + bvLitForBits(actIdx, 32) + "))";
+                                        match constrainProtoEqFrom(ctx, @stN, srcSt, stepCond, sNextSym, nVal, stateTy) {
+                                            Some(stUp) -> stN <- stUp,
+                                            None -> failReason <- Some("failed to bind next state snapshot at step " + intToStr(stepT + 1)),
+                                        }
+                                    },
                                 },
                             }
                         });
@@ -1759,13 +1989,13 @@ def runVacuityCheck(
                     match buildBmcFromInit(ctx, initSpec, invSpec, actions, stateTy, escalateSteps, evalBody, evalGuard) {
                         Err(e) -> (VacErr(e), escalateSteps),
                         Ok(deepBmc) -> {
-                            let (vac2, unk2, err2) = checkActionVacuityOnBmc(ctx, deepBmc, actions, vac1);
+                            let (vac2, unk2, err2) = checkActionVacuityOnBmc(ctx, deepBmc, actions, needRetry);
                             match err2 {
                                 Some(e) -> (VacErr(e), escalateSteps),
                                 None -> match vac2 {
                                     Cons(_, _) -> (VacFound(actionNamesForIdxs(actions, vac2)), escalateSteps),
-                                    Nil -> match listAppend(unk1, unk2) {
-                                        Cons(_, _) -> (VacUnknown(strJoin(actionNamesForIdxs(actions, listAppend(unk1, unk2)), ", ")), escalateSteps),
+                                    Nil -> match unk2 {
+                                        Cons(_, _) -> (VacUnknown(strJoin(actionNamesForIdxs(actions, unk2), ", ")), escalateSteps),
                                         Nil -> (VacAllReachable, escalateSteps),
                                     },
                                 },
@@ -1824,14 +2054,17 @@ def runInductiveStep(
     let prefixErrObs: Map String (List (String, String)) = mapNew();
 
     // Arbitrary well-formed initial symbolic state `s_0` (NO `protocolInit` constraint!)
+    let initMapsRev = cell Nil;
     match declareAndRegisterProtoVal(ctx, @prefixSt, "proto_s_0", stateTy) {
         None -> failReason <- Some("failed to declare arbitrary symbolic state for k-induction"),
         Some((stD0, s0Sym)) -> {
+            collectInitMapDomSizes(ctx, stD0, s0Sym, stateTy, initMapsRev);
             prefixSt <- stD0;
             stateSymsRev <- [s0Sym];
             validSym <- assumeInvAtStep(ctx, prefixSt, invSpec, failReason, 0, s0Sym, "true", evalBody)
         },
     };
+    let initMaps = listRev(@initMapsRev);
 
     // Unroll `k - 1` prefix transitions `s_0 -> ... -> s_{k-1}`, assuming every
     // transition is valid/enabled/safe AND every state `s_0..s_{k-1}` satisfies `protocolInvariant`.
@@ -1902,12 +2135,15 @@ def runInductiveStep(
                         forEach(listRev(@nextResRev), ((actIdx, nVal, srcSt)) -> {
                             match @failReason {
                                 Some(_) -> (),
-                                None -> {
-                                    let stepCond = "(and " + nextValidPre + " (= " + actSym + " " + bvLitForBits(actIdx, 32) + "))";
-                                    match constrainProtoEqFrom(ctx, @stN, srcSt, stepCond, sNextSym, nVal, stateTy) {
-                                        Some(stUp) -> stN <- stUp,
-                                        None -> failReason <- Some("failed to bind inductive state snapshot at step " + intToStr(stepT + 1)),
-                                    }
+                                None -> match checkNoAliasedContainerLocs(ctx, srcSt, nVal, stateTy, "inductive step " + intToStr(stepT + 1) + " action #" + intToStr(actIdx)) {
+                                    Some(aliasErr) -> failReason <- Some(aliasErr),
+                                    None -> {
+                                        let stepCond = "(and " + nextValidPre + " (= " + actSym + " " + bvLitForBits(actIdx, 32) + "))";
+                                        match constrainProtoEqFrom(ctx, @stN, srcSt, stepCond, sNextSym, nVal, stateTy) {
+                                            Some(stUp) -> stN <- stUp,
+                                            None -> failReason <- Some("failed to bind inductive state snapshot at step " + intToStr(stepT + 1)),
+                                        }
+                                    },
                                 },
                             }
                         });
@@ -1966,7 +2202,9 @@ def runInductiveStep(
                                 match declareAndRegisterProtoVal(ctx, @actSt, "proto_s_" + intToStr(k), stateTy) {
                                     None -> outcomeOpt <- Some(IndUnmodeled("failed to declare symbolic state `s_" + intToStr(k) + "` for induction")),
                                     Some((stK0, sKSym)) -> {
-                                        match constrainProtoEqFrom(ctx, stK0, res.asrAfterBodySt, nextAliveSym, sKSym, res.asrNextVal, stateTy) {
+                                        match checkNoAliasedContainerLocs(ctx, res.asrAfterBodySt, res.asrNextVal, stateTy, "action `protocolStep_" + actNm + "`") {
+                                            Some(aliasErr) -> outcomeOpt <- Some(IndUnmodeled(aliasErr)),
+                                            None -> match constrainProtoEqFrom(ctx, stK0, res.asrAfterBodySt, nextAliveSym, sKSym, res.asrNextVal, stateTy) {
                                             None -> outcomeOpt <- Some(IndUnmodeled("failed to bind inductive successor state for action `" + actNm + "`")),
                                             Some(stK1) -> {
                                                 actSt <- stK1;
@@ -1979,7 +2217,8 @@ def runInductiveStep(
                                                     None -> {
                                                         let stFinal = @actSt;
                                                         let goal = smtNot(violKSym);
-                                                        match queryBmc(ctx, stFinal.stDecls, stFinal.stPath, stFinal.stUserVars, goal, true) {
+                                                        let pathWithCard = addInductiveMapCardAxioms(initMaps, stFinal.stPath, goal);
+                                                        match queryBmc(ctx, stFinal.stDecls, pathWithCard, stFinal.stUserVars, goal, true) {
                                                             Err(e) -> outcomeOpt <- Some(IndErr(e)),
                                                             Ok((_, InvocationError(e))) -> outcomeOpt <- Some(IndErr(e)),
                                                             Ok((lg, Unsat)) -> { lastLogic <- lg },
@@ -2080,6 +2319,7 @@ def runInductiveStep(
                                                     },
                                                 }
                                             },
+                                        },
                                         }
                                     },
                                 }
@@ -2530,9 +2770,9 @@ pub def runProtocolVerifyFull(
                                     Ok((baseLogic, Unsat)) -> {
                                         let numActs = listLen(actions);
                                         let vacEscalate =
-                                            if (induction) {
+                                            if (induction && !stepsExplicit) {
                                                 let minAct = if (numActs > steps) numActs else steps;
-                                                if (!stepsExplicit && 6 > minAct) 6 else minAct
+                                                if (6 > minAct) 6 else minAct
                                             } else steps;
                                         let finishWithVacuity = (provedLogic: String, provedReason: String, provedMsg: String) ->
                                             if (!checkVacuity || steps == 0) {
