@@ -4580,6 +4580,7 @@ def main() -> int:
             pool.submit(test_verify_v3_auto_infer, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_v4a_soundness_and_ux, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_v4b_protocol_power, sidra_abs, runtime_abs, z3_bin),
+            pool.submit(test_verify_v4c_real_equiv, sidra_abs, runtime_abs, z3_bin),
         ]
         stdlib_futs = [
             pool.submit(_verify_one_stdlib, sidra, z3_bin, sf)
@@ -10019,6 +10020,333 @@ def main(): Void = ()
             assert di["obligations"][0]["reason"] == "unmodeled_protocol_state", (nm, di)
 
     print("PASS [verify_v4b_protocol_power]: k-induction, Vec/Map protocol state, and action vacuity checks verified")
+
+
+def test_verify_v4c_real_equiv(sidra: str, runtime: str, z3_bin: str) -> None:
+    """Wave V4-C regression tests:
+    1. `--float-model real` (`QF_LRA`/`QF_NRA` geometric Real mode):
+       - nested `maxFloat` layout/viewport clipping invariant (`QF_LRA`)
+       - `lerp(a, b, t)` monotonicity & interval bounds (`QF_NRA`)
+       - exact rational decimal literals (`0.1 + 0.2 == 0.3`)
+       - `isFinite`/`isNaN`/`isInfinite`/`abs`/`fma` + signed `intToFloat`/`i32ToFloat`
+       - division by zero still `refuted` (`div_by_zero`)
+       - rational counterexample decoding (`1/3` / `-1/3`)
+       - `floatToBits64`/`bits64ToFloat`/`sqrt`/non-finite fail closed (`unmodeled_expr`)
+       - `--verified-opt` + `--float-model real` rejected
+       - composes with `--protocol`
+    2. `--equiv fastFn=specFn` (repeatable relational/differential equivalence):
+       - positive: incremental layout/scroll update, records, ADTs, `Vec`, `Map`, `--float-model real`
+       - positive: multiple repeatable `--equiv` pairs + `--json` schema v2
+       - negative: off-by-one counterexample (`inputs`, `fast_result`, `spec_result`)
+       - negative: fast path drops div-by-zero guard (`equiv_safety_violated`)
+       - negative: fast path strengthens `requires` (`equiv_requires_strengthened`)
+       - negative: arity/type mismatch & missing fn -> exit 1 diagnostic
+       - fail-closed: aliased mutable params, ambient side effects, `assume(...)`
+       - `--equiv` + `--protocol` rejected
+    """
+    import tempfile
+
+    def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(cmd, text=True, capture_output=True)
+
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_v4c_") as td:
+        tmp = Path(td)
+
+        # --- 1a. `--float-model real` geometry, nested maxFloat, lerp, exact decimals, math, casts ---
+        geom_src = """
+use std.math.{isFinite, isNaN, isInfinite, abs, fma}
+
+def maxFloat(a: Float, b: Float): Float = if (a >= b) a else b
+def minFloat(a: Float, b: Float): Float = if (a <= b) a else b
+def clampFloat(x: Float, lo: Float, hi: Float): Float = minFloat(maxFloat(x, lo), hi)
+
+verified def nestedViewportClip(x: Float, w: Float, pad: Float, vpW: Float): Float
+    requires vpW >= 0.0 && pad >= 0.0 && w >= 0.0
+    ensures r -> r >= 0.0 && r <= vpW
+= {
+    let inner = maxFloat(w, maxFloat(pad, 0.0));
+    let clamped = clampFloat(maxFloat(x, inner - w), 0.0, vpW);
+    clamped
+}
+
+verified def lerp(a: Float, b: Float, t: Float): Float
+    requires t >= 0.0 && t <= 1.0 && a <= b
+    ensures r -> r >= a && r <= b
+= a + t * (b - a)
+
+verified def lerpMono(a: Float, b: Float, t1: Float, t2: Float): Bool
+    requires a <= b && t1 >= 0.0 && t1 <= t2 && t2 <= 1.0
+    ensures r -> r
+= (a + t1 * (b - a)) <= (a + t2 * (b - a))
+
+verified def decimalExact(): Bool
+    ensures r -> r
+= (0.1 + 0.2) == 0.3
+
+verified def realPredicatesAndMath(x: Float): Bool
+    ensures r -> r
+= isFinite(x) && !isNaN(x) && !isInfinite(x) && abs(x) >= 0.0 && fma(x, 2.0, 1.0) == (x * 2.0 + 1.0)
+
+verified def intToFloatExact(n: Int): Float
+    requires n >= -100 && n <= 100
+    ensures r -> r >= -100.0 && r <= 100.0
+= intToFloat(n)
+
+def main(): Void = ()
+"""
+        geom_p = tmp / "geom_real.sdr"
+        geom_p.write_text(geom_src, encoding="utf-8", newline="\n")
+        rg = run([sidra, "verify", "--no-project", "--no-cache", "--float-model", "real", "--json", "--solver", z3_bin, str(geom_p)])
+        assert rg.returncode == 0, (rg.stdout, rg.stderr)
+        dg = json.loads(rg.stdout)
+        assert dg["ok"] is True and dg["float_model"] == "real", dg
+        logics_by_fn = {}
+        for o in dg["obligations"]:
+            logics_by_fn.setdefault(o["fn"], set()).add(o.get("logic"))
+        assert logics_by_fn["nestedViewportClip"] & {"QF_LRA", "QF_UFLRA"}, logics_by_fn
+        assert "QF_NRA" in logics_by_fn["lerp"], logics_by_fn
+        assert "QF_NRA" in logics_by_fn["lerpMono"], logics_by_fn
+        assert "QF_LRA" in logics_by_fn["decimalExact"], logics_by_fn
+
+        # Default float model is `ieee`
+        ri_def = run([sidra, "verify", "--no-project", "--no-cache", "--fn", "decimalExact", "--json", "--solver", z3_bin, str(geom_p)])
+        di_def = json.loads(ri_def.stdout)
+        assert di_def["float_model"] == "ieee", di_def
+
+        # --- 1b. `--float-model real` div-by-zero still refuted & rational counterexample decoded ---
+        div_src = """
+verified def badDiv(a: Float, d: Float): Float = a / d
+verified def okDiv(a: Float, d: Float): Float
+    requires d != 0.0
+= a / d
+verified def badThird(x: Float): Bool
+    ensures r -> r
+= (3.0 * x) != 1.0
+def main(): Void = ()
+"""
+        div_p = tmp / "div_real.sdr"
+        div_p.write_text(div_src, encoding="utf-8", newline="\n")
+        rd = run([sidra, "verify", "--no-project", "--no-cache", "--float-model", "real", "--json", "--solver", z3_bin, str(div_p)])
+        assert rd.returncode == 1, (rd.stdout, rd.stderr)
+        dd = json.loads(rd.stdout)
+        assert dd["float_model"] == "real", dd
+        by_fn_div = {}
+        for o in dd["obligations"]:
+            by_fn_div.setdefault(o["fn"], []).append(o)
+        assert any(o["kind"] == "div_by_zero" and o["verdict"] == "refuted" for o in by_fn_div["badDiv"]), by_fn_div
+        assert all(o["verdict"] == "proved" for o in by_fn_div["okDiv"]), by_fn_div
+        bad_third = [o for o in by_fn_div["badThird"] if o["kind"] == "ensures"][0]
+        assert bad_third["verdict"] == "refuted", bad_third
+        assert bad_third["counterexample"]["x"] == "1/3", bad_third
+
+        # --- 1c. `--float-model real` bitcasts and transcendental/sqrt fail closed ---
+        unmod_src = """
+use std.math.sqrt
+verified def badBits(x: Float): Int
+    ensures r -> r == floatToBits64(x)
+= floatToBits64(x)
+verified def badSqrt(x: Float): Float
+    requires x >= 0.0
+    ensures r -> r >= 0.0
+= sqrt(x)
+def main(): Void = ()
+"""
+        unmod_p = tmp / "unmod_real.sdr"
+        unmod_p.write_text(unmod_src, encoding="utf-8", newline="\n")
+        ru = run([sidra, "verify", "--no-project", "--no-cache", "--float-model", "real", "--json", "--solver", z3_bin, str(unmod_p)])
+        assert ru.returncode == 1, (ru.stdout, ru.stderr)
+        du = json.loads(ru.stdout)
+        assert all(o["verdict"] == "unknown" and o["reason"] == "unmodeled_expr" for o in du["obligations"]), du
+
+        # --- 1d. `--verified-opt` + `--float-model real` hard rejected ---
+        opt_p = tmp / "opt_guard.sdr"
+        opt_p.write_text("def main(): Int = 0\n", encoding="utf-8", newline="\n")
+        ro = run([sidra, "build", "--verified-opt", "--float-model", "real", str(opt_p)])
+        assert ro.returncode != 0, (ro.stdout, ro.stderr)
+        assert "verified-opt" in (ro.stdout + ro.stderr), (ro.stdout, ro.stderr)
+
+        # --- 1e. `--float-model real` composes with `--protocol` ---
+        proto_real_src = """
+def protocolInit(): Float = 0.0
+def protocolStep_half(s: Float, x: Float): Float
+    requires x >= 0.0 && x <= 10.0
+= (s + x) * 0.5
+def protocolInvariant(s: Float): Bool = s >= 0.0 && s <= 10.0
+def main(): Void = ()
+"""
+        pr_p = tmp / "proto_real.sdr"
+        pr_p.write_text(proto_real_src, encoding="utf-8", newline="\n")
+        rpr = run([sidra, "verify", "--no-project", "--no-cache", "--protocol", "--induction", "--float-model", "real", "--json", "--solver", z3_bin, str(pr_p)])
+        assert rpr.returncode == 0, (rpr.stdout, rpr.stderr)
+        dpr = json.loads(rpr.stdout)
+        assert dpr["ok"] is True and dpr["float_model"] == "real", dpr
+        assert dpr["obligations"][0]["reason"] == "protocol_proved_inductive", dpr
+
+        # --- 2a. `--equiv` positive: scalars, records, ADTs, Vec, Map, Real geometry, repeatable ---
+        equiv_ok_src = """
+use std.vec.{Vec, vecNew, vecPush}
+use std.map.{Map, mapNew, mapInsert}
+
+data Rect { x: Float, w: Float }
+data Align { AlignStart, AlignEnd(Float) }
+
+def clampScrollSpec(offset: Float, delta: Float, maxOff: Float): Float
+    requires maxOff >= 0.0
+= {
+    let raw = offset + delta;
+    let hi = if (raw > maxOff) maxOff else raw;
+    if (hi < 0.0) 0.0 else hi
+}
+
+def clampScrollFast(offset: Float, delta: Float, maxOff: Float): Float
+    requires maxOff >= 0.0
+= {
+    let raw = offset + delta;
+    if (raw <= 0.0) 0.0
+    else if (raw >= maxOff) maxOff
+    else raw
+}
+
+def rectSpec(a: Rect, pad: Float): Rect = Rect { x: a.x + pad, w: a.w - (pad + pad) }
+def rectFast(a: Rect, pad: Float): Rect = Rect { x: a.x + pad, w: a.w - pad - pad }
+
+def alignSpec(flag: Bool, m: Float): Align = if (flag) AlignEnd(m + 0.0) else AlignStart
+def alignFast(flag: Bool, m: Float): Align = if (!flag) AlignStart else AlignEnd(m)
+
+def vecSpec(a: Int, b: Int): Vec Int = {
+    let v = vecNew();
+    vecPush(v, a);
+    vecPush(v, b);
+    v
+}
+def vecFast(a: Int, b: Int): Vec Int = {
+    let v = vecNew();
+    let x = a + 0;
+    vecPush(v, x);
+    vecPush(v, b);
+    v
+}
+
+def mapSpec(k: Int, v: Int): Map Int Int = {
+    let m = mapNew();
+    mapInsert(m, k, v + 1);
+    mapInsert(m, k, v);
+    m
+}
+def mapFast(k: Int, v: Int): Map Int Int = {
+    let m = mapNew();
+    mapInsert(m, k, v);
+    m
+}
+
+def main(): Void = ()
+"""
+        eq_ok_p = tmp / "equiv_ok.sdr"
+        eq_ok_p.write_text(equiv_ok_src, encoding="utf-8", newline="\n")
+        reo = run([
+            sidra, "verify", "--no-project", "--no-cache", "--float-model", "real",
+            "--equiv", "clampScrollFast=clampScrollSpec",
+            "--equiv", "rectFast=rectSpec",
+            "--equiv", "alignFast=alignSpec",
+            "--equiv", "vecFast=vecSpec",
+            "--equiv", "mapFast=mapSpec",
+            "--json", "--solver", z3_bin, str(eq_ok_p),
+        ])
+        assert reo.returncode == 0, (reo.stdout, reo.stderr)
+        deo = json.loads(reo.stdout)
+        assert deo["ok"] is True and deo["mode"] == "equiv" and deo["float_model"] == "real", deo
+        assert deo["proved"] == 5 and deo["failed"] == 0 and deo["unknown"] == 0, deo
+        assert all(p["reason"] == "equiv_proved" for p in deo["pairs"]), deo
+
+        # --- 2b. `--equiv` negative: off-by-one counterexample, dropped div-zero, stronger requires ---
+        equiv_bad_src = """
+def sumSpec(n: Int): Int
+    requires n >= 0 && n <= 100
+= n + 1
+def sumFastOffByOne(n: Int): Int
+    requires n >= 0 && n <= 100
+= n + 2
+
+def divSpec(a: Int, d: Int): Int = if (d == 0) 0 else a / d
+def divFastUnsafe(a: Int, d: Int): Int = a / d
+
+def reqSpec(x: Int): Int
+    requires x >= 0
+= x + 1
+def reqFastStronger(x: Int): Int
+    requires x > 0
+= x + 1
+
+def main(): Void = ()
+"""
+        eq_bad_p = tmp / "equiv_bad.sdr"
+        eq_bad_p.write_text(equiv_bad_src, encoding="utf-8", newline="\n")
+        reb = run([
+            sidra, "verify", "--no-project", "--no-cache",
+            "--equiv", "sumFastOffByOne=sumSpec",
+            "--equiv", "divFastUnsafe=divSpec",
+            "--equiv", "reqFastStronger=reqSpec",
+            "--json", "--solver", z3_bin, str(eq_bad_p),
+        ])
+        assert reb.returncode == 1, (reb.stdout, reb.stderr)
+        deb = json.loads(reb.stdout)
+        assert deb["ok"] is False and deb["failed"] == 3, deb
+        by_fast = {p["fast"].split(".")[-1]: p for p in deb["pairs"]}
+        assert by_fast["sumFastOffByOne"]["reason"] == "equiv_counterexample", by_fast
+        assert "n" in by_fast["sumFastOffByOne"]["inputs"], by_fast
+        assert by_fast["sumFastOffByOne"]["fast_result"] != by_fast["sumFastOffByOne"]["spec_result"], by_fast
+        assert by_fast["divFastUnsafe"]["reason"] == "equiv_safety_violated", by_fast
+        assert by_fast["reqFastStronger"]["reason"] == "equiv_requires_strengthened", by_fast
+
+        # --- 2c. `--equiv` signature mismatch & missing fn -> exit 1 diagnostic ---
+        equiv_sig_src = """
+def fInt(x: Int): Int = x
+def fBool(x: Bool): Bool = x
+def fTwo(x: Int, y: Int): Int = x + y
+def main(): Void = ()
+"""
+        eq_sig_p = tmp / "equiv_sig.sdr"
+        eq_sig_p.write_text(equiv_sig_src, encoding="utf-8", newline="\n")
+        for pair in ("fInt=fBool", "fInt=fTwo", "missing=fInt"):
+            rs = run([sidra, "verify", "--no-project", "--no-cache", "--equiv", pair, str(eq_sig_p)])
+            assert rs.returncode == 1, (pair, rs.stdout, rs.stderr)
+
+        # --- 2d. `--equiv` fail-closed: aliasing, ambient side effect, `assume` ---
+        equiv_fc_src = """
+use std.vec.{Vec, vecLen}
+def aliasSpec(a: Vec Int, b: Vec Int): Int = vecLen(a) + vecLen(b)
+def aliasFast(a: Vec Int, b: Vec Int): Int = vecLen(b) + vecLen(a)
+
+def effSpec(x: Int): Int = { printLn("hi"); x }
+def effFast(x: Int): Int = { printLn("hi"); x }
+
+def assmSpec(x: Int): Int = x
+def assmFast(x: Int): Int = { assume(x > 0); x }
+
+def main(): Void = ()
+"""
+        eq_fc_p = tmp / "equiv_fc.sdr"
+        eq_fc_p.write_text(equiv_fc_src, encoding="utf-8", newline="\n")
+        rfc = run([
+            sidra, "verify", "--no-project", "--no-cache",
+            "--equiv", "aliasFast=aliasSpec",
+            "--equiv", "effFast=effSpec",
+            "--equiv", "assmFast=assmSpec",
+            "--json", "--solver", z3_bin, str(eq_fc_p),
+        ])
+        assert rfc.returncode == 1, (rfc.stdout, rfc.stderr)
+        dfc = json.loads(rfc.stdout)
+        assert dfc["unknown"] == 3 and dfc["failed"] == 0 and dfc["proved"] == 0, dfc
+        fc_by_fast = {p["fast"].split(".")[-1]: p for p in dfc["pairs"]}
+        assert fc_by_fast["aliasFast"]["reason"] == "mutable_aliasing", fc_by_fast
+        assert fc_by_fast["effFast"]["reason"] == "equiv_side_effect", fc_by_fast
+        assert fc_by_fast["assmFast"]["reason"] == "equiv_assume_disallowed", fc_by_fast
+
+        # --- 2e. `--equiv` + `--protocol` rejected ---
+        r_ep = run([sidra, "verify", "--no-project", "--protocol", "--equiv", "a=b", str(eq_ok_p)])
+        assert r_ep.returncode != 0, (r_ep.stdout, r_ep.stderr)
+
+    print("PASS [verify_v4c_real_equiv]: --float-model real and --equiv relational equivalence verified")
 
 
 if __name__ == "__main__":

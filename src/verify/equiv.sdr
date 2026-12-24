@@ -1,0 +1,1178 @@
+// Relational / Differential Equivalence Verifier (`verify.equiv`)
+//
+// Proves `fastFn(x) == specFn(x)` over shared symbolic inputs `x_0..x_{n-1}`
+// satisfying type well-formedness (including type-level invariants) and
+// `specFn.requires(x)`:
+//   1. Checks `fastFn.requires(x)` and all implicit/explicit safety obligations
+//      of `fastFn` under `specFn.requires(x)` (fast path cannot strengthen
+//      preconditions or drop div-by-zero / bounds guards).
+//   2. Checks `specFn` safety obligations under `specFn.requires(x)`.
+//   3. Evaluates `r_fast = fastFn(x)` and `r_spec = specFn(x)` from isolated
+//      heap clones sharing identical initial symbolic inputs, then proves
+//      structural / extensional equivalence `eq(r_fast, r_spec)` (scalars,
+//      tuples, records, ADTs, `String`, `Vec`, `Map`, plus post-state equality
+//      for any single non-aliased mutable parameter).
+//   4. Fails closed (`unknown`) on external/ambient side effects, `assume`,
+//      aliased mutable parameters, or unmodeled return/state types.
+
+use std.control.{forEach, any, all}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev, listLen, listMap, listAppend}
+use std.str.{intToStr, strStartsWith, strJoin}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.codec.{Value, VBool, VInt, VStr, VArr, VObj}
+use json.{stringify as jsonStringify}
+use ast.{
+    Span, Type, TyCon, TyTuple, TyComp, TyVoid, VarDecl, schemeBody,
+    typesEqual, assocLookup, listContainsStr, forEachZip, prettySymbolName
+}
+use infer.{VariantInfo, isTypeInvFnName}
+use core.{TaggedTerm, CoreProgram, adtHeadAndArgs}
+use diag.{diagGetFile, diagSpanLineCol, formatSpanDiag, formatSpanDiagHint}
+use smt.{
+    SmtSort, SmtBv, SmtBool, SmtArray, SmtDecl, SmtDeclConst,
+    SmtSymKind, SymModeled, LocSort, LocScalar, LocNonScalar,
+    CellVal, CellKnown, CellUnknownNonScalar,
+    ArrMemVal, ArrMemKnown, ArrMemNonScalar, smtSortArr32, renderSmtSort
+}
+use verify.solver.session.{selectSolver, proofEntry, hasProof, publishProof}
+use verify.solver.workers.{Query, Unsat, Sat, Unknown, InvocationError, solve}
+use verify.solver.{
+    FnSpec, PendingOb, ObStatus, ObProved, ObFailed, ObUnknown, ObResult,
+    obStatusStr, obVerdictStr, floatModelStr,
+    SymState, VerifyCtx, ctxForFn,
+    assocSet, freshSym, freshLoc, bvLitForBits,
+    ctxTypeToSmtSort,
+    isArrayType, isMutArrayType, isCellType, isVecType, isMapType,
+    mapKeyTypeOf, mapValTypeOf, isModeledMapKeySort,
+    vecMaxCapBv, mapMaxEntriesBv, elemTypeOf, elemSortForContainer,
+    isStringType, isTupleType, isPureSmtIteType,
+    stWithDeclsAndPath, stWithPath, stWithVars,
+    pruneObligationSmt, parseSmtModelRaw, decodeModelValueForType,
+    flushPendingObligations
+}
+use verify.analysis.{
+    isModeledValueType, smtRepSortForType, addTypeRangeInvariants,
+    guardImplies, getSymTagExpr, projectCompositeField,
+    instantiateCtorFieldTypes, typeContainsMutableRec,
+    typeContainsMutOrImmRec, typeContainsAnyOpaqueInv
+}
+
+pub data EquivPairResult {
+    eprFast: String,
+    eprSpec: String,
+    eprSpan: Span,
+    eprStatus: ObStatus,
+    eprReason: String,
+    eprMsg: String,
+    eprHint: Option String,
+    eprLogic: Option String,
+    eprInputs: List (String, String),
+    eprFastResult: Option String,
+    eprSpecResult: Option String,
+}
+
+def shortEquivName(nm: String): String = {
+    let n = strLen(nm);
+    let i = cell (n - 1);
+    let dot = cell (-1);
+    while (@i >= 0 && @dot < 0) {
+        if (strByteAt(nm, @i) == 46) dot <- @i;
+        i <- @i - 1
+    };
+    if (@dot >= 0) strSlice(nm, @dot + 1, n) else nm
+}
+
+def normalizeIntAlias(ty: Type): Type = match ty {
+    TyCon("Int64") -> TyCon("Int"),
+    TyTuple(ts) -> TyTuple(listMap(ts, normalizeIntAlias)),
+    TyComp(a, b) -> TyComp(normalizeIntAlias(a), normalizeIntAlias(b)),
+    _ -> ty,
+}
+
+def equivTypesEqual(a: Type, b: Type): Bool =
+    typesEqual(normalizeIntAlias(a), normalizeIntAlias(b))
+
+def resolveEquivFnName(
+    prog: CoreProgram,
+    specs: Map String FnSpec,
+    rawName: String,
+    role: String
+): Result FnSpec String = {
+    match mapGet(specs, rawName) {
+        Some(sp) -> Ok(sp),
+        None -> {
+            let matchesRev: Cell (List FnSpec) = cell Nil;
+            forEach(prog.coreFnNames, nm -> {
+                if (!isTypeInvFnName(nm) && !mapContains(prog.coreLiftedFns, nm)) {
+                    if (nm == rawName || shortEquivName(nm) == rawName) {
+                        forEach(mapGet(specs, nm), sp -> matchesRev <- Cons(sp, @matchesRev))
+                    }
+                }
+            });
+            match listRev(@matchesRev) {
+                Cons(one, Nil) -> Ok(one),
+                Cons(_, _) -> Err("ambiguous `--equiv` " + role + " function `" + rawName + "`: " + strJoin(listMap(listRev(@matchesRev), (s: FnSpec) -> s.fsName), ", ")),
+                Nil -> {
+                    let isPoly = any(prog.coreUnseededPolyFns, ((pnm, _, _)) ->
+                        pnm == rawName || shortEquivName(pnm) == rawName
+                    );
+                    if (isPoly) {
+                        Err("`--equiv` " + role + " function `" + rawName + "` is polymorphic and has no monomorphic specialization")
+                    } else {
+                        Err("`--equiv` " + role + " function `" + rawName + "` not found in scope")
+                    }
+                },
+            }
+        },
+    }
+}
+
+def validateEquivSignature(fastSpec: FnSpec, specSpec: FnSpec): Result () String = {
+    let nf = listLen(fastSpec.fsParams);
+    let ns = listLen(specSpec.fsParams);
+    if (nf != ns) {
+        Err("`--equiv` arity mismatch: `" + fastSpec.fsName + "` takes " + intToStr(nf)
+            + " parameter(s), but `" + specSpec.fsName + "` takes " + intToStr(ns))
+    } else {
+        let mismatch: Cell (Option String) = cell None;
+        let idx = cell 0;
+        forEachZip(fastSpec.fsParams, specSpec.fsParams, (fp: VarDecl, sp: VarDecl) -> {
+            let fty = schemeBody(fp.vscm);
+            let sty = schemeBody(sp.vscm);
+            if (match @mismatch { None -> true, Some(_) -> false } && !equivTypesEqual(fty, sty)) {
+                mismatch <- Some("`--equiv` parameter #" + intToStr(@idx) + " type mismatch between `"
+                    + fastSpec.fsName + "` and `" + specSpec.fsName + "`")
+            };
+            idx <- @idx + 1
+        });
+        match @mismatch {
+            Some(e) -> Err(e),
+            None ->
+                if (!equivTypesEqual(fastSpec.fsRetTy, specSpec.fsRetTy)) {
+                    Err("`--equiv` return type mismatch between `" + fastSpec.fsName + "` and `" + specSpec.fsName + "`")
+                } else Ok(()),
+        }
+    }
+}
+
+def fnMayHaveAliasedMutParams(ctx: VerifyCtx, params: List VarDecl): Bool = {
+    let mutCnt = cell 0;
+    let immArrCnt = cell 0;
+    let nestedMut = cell false;
+    forEach(params, (pvd: VarDecl) -> {
+        let pty = schemeBody(pvd.vscm);
+        let isMut = isCellType(pty) || isMutArrayType(pty) || isVecType(pty) || isMapType(pty);
+        let isImm = isArrayType(pty) && !isMutArrayType(pty);
+        if (isMut) {
+            mutCnt <- @mutCnt + 1;
+            let eTy = if (isMapType(pty)) mapValTypeOf(pty) else elemTypeOf(pty);
+            if (typeContainsMutOrImmRec(ctx, eTy, Nil)
+                || (isMapType(pty) && typeContainsMutOrImmRec(ctx, mapKeyTypeOf(pty), Nil))) {
+                nestedMut <- true
+            }
+        } else if (isImm) {
+            immArrCnt <- @immArrCnt + 1;
+            if (typeContainsMutOrImmRec(ctx, elemTypeOf(pty), Nil)) nestedMut <- true
+        } else if (typeContainsMutOrImmRec(ctx, pty, Nil)) {
+            nestedMut <- true
+        }
+    });
+    @nestedMut || @mutCnt >= 2 || (@mutCnt >= 1 && @immArrCnt >= 1)
+}
+
+def cloneHeapState(base: SymState, vars: List (String, SmtSymKind), decls: List SmtDecl, path: List String): SymState =
+    SymState {
+        stDecls: decls,
+        stVars: vars,
+        stCells: base.stCells,
+        stLocSorts: base.stLocSorts,
+        stArrLens: base.stArrLens,
+        stArrMems: base.stArrMems,
+        stVecLocs: base.stVecLocs,
+        stMapDoms: base.stMapDoms,
+        stMapKeySorts: base.stMapKeySorts,
+        stDataTags: base.stDataTags,
+        stDataCtorTags: base.stDataCtorTags,
+        stDataFields: base.stDataFields,
+        stPath: path,
+        stUserVars: base.stUserVars,
+        stTrustedOpaque: base.stTrustedOpaque,
+    }
+
+def takePathDeltaEquiv(curPath: List String, baseLen: Int): List String = {
+    let curLen = listLen(curPath);
+    let cnt = curLen - baseLen;
+    if (cnt <= 0) Nil
+    else {
+        let rev: Cell (List String) = cell Nil;
+        let p = cell curPath;
+        let k = cell 0;
+        while (@k < cnt) {
+            match @p {
+                Cons(h, t) -> {
+                    rev <- Cons(h, @rev);
+                    p <- t;
+                    k <- @k + 1
+                },
+                Nil -> k <- cnt,
+            }
+        };
+        listRev(@rev)
+    }
+}
+
+def mergeAssocTags(a: List (String, String), b: List (String, String)): List (String, String) =
+    listAppend(b, a)
+
+def mergeAssocCtorTags(a: List (String, Int), b: List (String, Int)): List (String, Int) =
+    listAppend(b, a)
+
+def mergeAssocFields(a: List (String, List (Option String)), b: List (String, List (Option String))): List (String, List (Option String)) =
+    listAppend(b, a)
+
+def buildEquivValueGoal(
+    ctx: VerifyCtx,
+    stF: SymState,
+    stS: SymState,
+    fOpt: Option String,
+    sOpt: Option String,
+    ty: Type,
+    declsAcc: Cell (List SmtDecl),
+    pathAcc: Cell (List String),
+    visited: List String
+): Result String String =
+    match ty {
+        TyVoid -> Ok("true"),
+        _ -> match (fOpt, sOpt) {
+            (Some(fSym), Some(sSym)) ->
+                if (isVecType(ty)) {
+                    match (
+                        assocLookup(stF.stArrLens, fSym),
+                        assocLookup(stS.stArrLens, sSym),
+                        assocLookup(stF.stArrMems, fSym),
+                        assocLookup(stS.stArrMems, sSym)
+                    ) {
+                        (Some(fLen), Some(sLen), Some(ArrMemKnown(fMem)), Some(ArrMemKnown(sMem))) -> {
+                            let qi = freshSym(ctx, "eq_i");
+                            Ok("(and (= " + fLen + " " + sLen + ") (forall ((" + qi + " (_ BitVec 64))) (=> (and (bvsge " + qi + " #x0000000000000000) (bvslt " + qi + " " + fLen + ")) (= (select " + fMem + " " + qi + ") (select " + sMem + " " + qi + ")))))")
+                        },
+                        _ -> Err("unmodeled `Vec` element type or representation in equivalence check"),
+                    }
+                } else if (isMapType(ty)) {
+                    match (
+                        assocLookup(stF.stArrLens, fSym),
+                        assocLookup(stS.stArrLens, sSym),
+                        assocLookup(stF.stMapDoms, fSym),
+                        assocLookup(stS.stMapDoms, sSym),
+                        assocLookup(stF.stArrMems, fSym),
+                        assocLookup(stS.stArrMems, sSym),
+                        assocLookup(stF.stMapKeySorts, fSym)
+                    ) {
+                        (Some(fSz), Some(sSz), Some(ArrMemKnown(fDom)), Some(ArrMemKnown(sDom)), Some(ArrMemKnown(fVal)), Some(ArrMemKnown(sVal)), Some(kSrt)) -> {
+                            let qk = freshSym(ctx, "eq_k");
+                            Ok("(and (= " + fSz + " " + sSz + ") (forall ((" + qk + " " + renderSmtSort(kSrt) + ")) (and (= (select " + fDom + " " + qk + ") (select " + sDom + " " + qk + ")) (=> (select " + fDom + " " + qk + ") (= (select " + fVal + " " + qk + ") (select " + sVal + " " + qk + "))))))")
+                        },
+                        _ -> Err("unmodeled `Map` key/value type or representation in equivalence check"),
+                    }
+                } else if (isStringType(ty)) {
+                    let qi = freshSym(ctx, "eq_si");
+                    let fLen = "((_ zero_extend 1) (__uf_strLen " + fSym + "))";
+                    let sLen = "((_ zero_extend 1) (__uf_strLen " + sSym + "))";
+                    Ok("(and (= " + fLen + " " + sLen + ") (forall ((" + qi + " (_ BitVec 64))) (=> (and (bvsge " + qi + " #x0000000000000000) (bvslt " + qi + " " + fLen + ")) (= (__uf_strByteAt " + fSym + " " + qi + ") (__uf_strByteAt " + sSym + " " + qi + ")))))")
+                } else match ctxTypeToSmtSort(ctx, ty) {
+                    Some(_) -> Ok("(= " + fSym + " " + sSym + ")"),
+                    None -> {
+                        if (isArrayType(ty) || isCellType(ty)) {
+                            Err("unmodeled mutable container return type in equivalence check")
+                        } else if (!isModeledValueType(ctx, ty, Nil)) {
+                            Err("unmodeled return type in equivalence check")
+                        } else match ty {
+                            TyTuple(ts) -> {
+                                let partsRev: Cell (List String) = cell Nil;
+                                let errOpt: Cell (Option String) = cell None;
+                                let idx = cell 0;
+                                let curF = cell (SymState {
+                                    stDecls: @declsAcc, stVars: stF.stVars, stCells: stF.stCells, stLocSorts: stF.stLocSorts,
+                                    stArrLens: stF.stArrLens, stArrMems: stF.stArrMems, stVecLocs: stF.stVecLocs,
+                                    stMapDoms: stF.stMapDoms, stMapKeySorts: stF.stMapKeySorts,
+                                    stDataTags: stF.stDataTags, stDataCtorTags: stF.stDataCtorTags, stDataFields: stF.stDataFields,
+                                    stPath: @pathAcc, stUserVars: stF.stUserVars, stTrustedOpaque: stF.stTrustedOpaque,
+                                });
+                                let curS = cell (SymState {
+                                    stDecls: @declsAcc, stVars: stS.stVars, stCells: stS.stCells, stLocSorts: stS.stLocSorts,
+                                    stArrLens: stS.stArrLens, stArrMems: stS.stArrMems, stVecLocs: stS.stVecLocs,
+                                    stMapDoms: stS.stMapDoms, stMapKeySorts: stS.stMapKeySorts,
+                                    stDataTags: stS.stDataTags, stDataCtorTags: stS.stDataCtorTags, stDataFields: stS.stDataFields,
+                                    stPath: @pathAcc, stUserVars: stS.stUserVars, stTrustedOpaque: stS.stTrustedOpaque,
+                                });
+                                forEach(ts, fty -> {
+                                    if (match @errOpt { None -> true, Some(_) -> false }) {
+                                        let k = @idx;
+                                        idx <- k + 1;
+                                        let (stF1, ffOpt) = projectCompositeField(ctx, stWithDeclsAndPath(@curF, @declsAcc, @pathAcc), fSym, 0, k, fty);
+                                        declsAcc <- stF1.stDecls;
+                                        pathAcc <- stF1.stPath;
+                                        curF <- stF1;
+                                        let (stS1, sfOpt) = projectCompositeField(ctx, stWithDeclsAndPath(@curS, @declsAcc, @pathAcc), sSym, 0, k, fty);
+                                        declsAcc <- stS1.stDecls;
+                                        pathAcc <- stS1.stPath;
+                                        curS <- stS1;
+                                        match buildEquivValueGoal(ctx, stF1, stS1, ffOpt, sfOpt, fty, declsAcc, pathAcc, visited) {
+                                            Ok(g) -> if (g != "true") partsRev <- Cons(g, @partsRev),
+                                            Err(e) -> errOpt <- Some(e),
+                                        }
+                                    }
+                                });
+                                match @errOpt {
+                                    Some(e) -> Err(e),
+                                    None -> match listRev(@partsRev) {
+                                        Nil -> Ok("true"),
+                                        Cons(one, Nil) -> Ok(one),
+                                        xs -> Ok("(and " + strJoin(xs, " ") + ")"),
+                                    },
+                                }
+                            },
+                            _ -> match adtHeadAndArgs(ty) {
+                                (Some(adtNm), _) ->
+                                    if (listContainsStr(visited, adtNm)) Err("recursive ADT type `" + prettySymbolName(adtNm) + "` is not supported in equivalence check")
+                                    else match mapGet(ctx.vcAdtReg, adtNm) {
+                                        None -> Err("unknown ADT `" + prettySymbolName(adtNm) + "` in equivalence check"),
+                                        Some(info) -> {
+                                            let fTag = getSymTagExpr(stF, fSym);
+                                            let sTag = getSymTagExpr(stS, sSym);
+                                            let isSingle = listLen(info.variants) == 1;
+                                            let partsRev: Cell (List String) = cell (if (isSingle) Nil else ["(= " + fTag + " " + sTag + ")"]);
+                                            let errOpt: Cell (Option String) = cell None;
+                                            let nextVis = Cons(adtNm, visited);
+                                            let curF = cell stF;
+                                            let curS = cell stS;
+                                            forEach(info.variants, (vi: VariantInfo) -> {
+                                                if (match @errOpt { None -> true, Some(_) -> false }) {
+                                                    let ftys = instantiateCtorFieldTypes(ctx, vi.vname, ty);
+                                                    let vPartsRev: Cell (List String) = cell Nil;
+                                                    let k = cell 0;
+                                                    forEach(ftys, fty -> {
+                                                        if (match @errOpt { None -> true, Some(_) -> false }) {
+                                                            let idx = @k;
+                                                            k <- idx + 1;
+                                                            let (stF1, ffOpt) = projectCompositeField(ctx, stWithDeclsAndPath(@curF, @declsAcc, @pathAcc), fSym, vi.tag, idx, fty);
+                                                            declsAcc <- stF1.stDecls;
+                                                            pathAcc <- stF1.stPath;
+                                                            curF <- stF1;
+                                                            let (stS1, sfOpt) = projectCompositeField(ctx, stWithDeclsAndPath(@curS, @declsAcc, @pathAcc), sSym, vi.tag, idx, fty);
+                                                            declsAcc <- stS1.stDecls;
+                                                            pathAcc <- stS1.stPath;
+                                                            curS <- stS1;
+                                                            match buildEquivValueGoal(ctx, stF1, stS1, ffOpt, sfOpt, fty, declsAcc, pathAcc, nextVis) {
+                                                                Ok(g) -> if (g != "true") vPartsRev <- Cons(g, @vPartsRev),
+                                                                Err(e) -> errOpt <- Some(e),
+                                                            }
+                                                        }
+                                                    });
+                                                    match listRev(@vPartsRev) {
+                                                        Nil -> (),
+                                                        vParts -> {
+                                                            let vBody = match vParts { Cons(one, Nil) -> one, xs -> "(and " + strJoin(xs, " ") + ")" };
+                                                            if (isSingle) partsRev <- Cons(vBody, @partsRev)
+                                                            else partsRev <- Cons("(=> (= " + fTag + " " + bvLitForBits(vi.tag, 32) + ") " + vBody + ")", @partsRev)
+                                                        },
+                                                    }
+                                                }
+                                            });
+                                            match @errOpt {
+                                                Some(e) -> Err(e),
+                                                None -> match listRev(@partsRev) {
+                                                    Nil -> Ok("true"),
+                                                    Cons(one, Nil) -> Ok(one),
+                                                    xs -> Ok("(and " + strJoin(xs, " ") + ")"),
+                                                },
+                                            }
+                                        },
+                                    },
+                                _ -> Err("unmodeled return type in equivalence check"),
+                            },
+                        }
+                    },
+                },
+            _ -> Err("function result contains constructs not modeled by SMT backend"),
+        },
+    }
+
+def decodeSymDisplay(
+    ctx: VerifyCtx,
+    symVals: Map String String,
+    symTypes: Map String String,
+    st: SymState,
+    sym: String,
+    ty: Type
+): Option String =
+    if (isVecType(ty)) {
+        match assocLookup(st.stArrLens, sym) {
+            Some(lenSym) -> match mapGet(symVals, lenSym) {
+                Some(lv) -> Some("Vec(len=" + lv + ")"),
+                None -> None,
+            },
+            None -> None,
+        }
+    } else if (isMapType(ty)) {
+        match assocLookup(st.stArrLens, sym) {
+            Some(szSym) -> match mapGet(symVals, szSym) {
+                Some(lv) -> Some("Map(len=" + lv + ")"),
+                None -> None,
+            },
+            None -> None,
+        }
+    } else if (isArrayType(ty)) {
+        match assocLookup(st.stArrLens, sym) {
+            Some(lenSym) -> match mapGet(symVals, lenSym) {
+                Some(lv) -> Some("Array(len=" + lv + ")"),
+                None -> None,
+            },
+            None -> None,
+        }
+    } else if (isCellType(ty)) {
+        match assocLookup(st.stCells, sym) {
+            Some(CellKnown(innerSym)) -> match decodeModelValueForType(ctx.vcAdtReg, symVals, symTypes, innerSym, elemTypeOf(ty), 0) {
+                Some((_, v)) -> Some("cell(" + v + ")"),
+                None -> None,
+            },
+            _ -> None,
+        }
+    } else {
+        match decodeModelValueForType(ctx.vcAdtReg, symVals, symTypes, sym, ty, 0) {
+            Some((_, v)) -> Some(v),
+            None -> None,
+        }
+    }
+
+def decodeInputsFromModel(
+    ctx: VerifyCtx,
+    rawModel: String,
+    decls: List SmtDecl,
+    baseSt: SymState,
+    inputs: List (String, String, Type)
+): List (String, String) = {
+    let (symVals, symTypes) = parseSmtModelRaw(rawModel, decls);
+    let rev: Cell (List (String, String)) = cell Nil;
+    forEach(inputs, ((nm, sym, ty)) -> {
+        match decodeSymDisplay(ctx, symVals, symTypes, baseSt, sym, ty) {
+            Some(v) -> rev <- Cons((nm, v), @rev),
+            None -> (),
+        }
+    });
+    listRev(@rev)
+}
+
+def querySingleEquivSmt(
+    ctx: VerifyCtx,
+    decls: List SmtDecl,
+    path: List String,
+    userVars: List (String, String),
+    goal: String
+): Result (String, Option String, Bool) String = {
+    let (logic, body, extra) = pruneObligationSmt(listRev(decls), listRev(path), goal, userVars);
+    let bin = selectSolver(ctx.vcSolver, logic);
+    let entry = proofEntry(ctx.vcSolver, bin, ctx.vcTimeoutMs, logic, body);
+    if (hasProof(entry)) Ok((logic, None, true))
+    else {
+        let q = Query { index: 0, logic: logic, bin: bin, body: body, modelDecls: extra };
+        match solve([q], ctx.vcTimeoutMs) {
+            Err(e) -> Err(e),
+            Ok(results) -> match mapGet(results, 0) {
+                Some(InvocationError(e)) -> Err(e),
+                Some(Unsat) -> { publishProof(entry); Ok((logic, None, true)) },
+                Some(Unknown) -> Ok((logic, None, false)),
+                Some(Sat(raw)) -> Ok((logic, Some(raw), false)),
+                None -> Err("missing SMT solver result"),
+            },
+        }
+    }
+}
+
+def freshEquivCtx(base: VerifyCtx, curFn: String): VerifyCtx = {
+    let scoped = ctxForFn(base, curFn, None, None);
+    VerifyCtx {
+        vcSpecs: scoped.vcSpecs, vcExterns: scoped.vcExterns,
+        vcCtorTags: scoped.vcCtorTags, vcCtorAdt: scoped.vcCtorAdt,
+        vcCtorFieldTypes: scoped.vcCtorFieldTypes, vcAdtVariantCount: scoped.vcAdtVariantCount,
+        vcAdtTypeParams: scoped.vcAdtTypeParams, vcAdtReg: scoped.vcAdtReg,
+        vcAdtInvs: scoped.vcAdtInvs, vcPubFns: scoped.vcPubFns, vcFnModOwner: scoped.vcFnModOwner,
+        vcFnModifies: scoped.vcFnModifies, vcOrigFnNames: scoped.vcOrigFnNames,
+        vcLiftedFns: scoped.vcLiftedFns, vcCallGraph: scoped.vcCallGraph,
+        vcFacts: scoped.vcFacts, vcAliasRiskCallees: scoped.vcAliasRiskCallees,
+        vcProvedFns: scoped.vcProvedFns, vcBlockedByCycle: scoped.vcBlockedByCycle,
+        vcUnfoldStack: Nil, vcUnfoldFuel: cell 1024, vcAssumeDepth: cell 0,
+        vcExprBytes: cell 1048576, vcUnfoldMemo: mapNew(),
+        vcOldState: None, vcQuantLets: None,
+        vcCurFn: curFn, vcCurFnMod: scoped.vcCurFnMod, vcCurFnIsPub: scoped.vcCurFnIsPub,
+        vcCurDecExpr: None, vcCurDecVal: None, vcActiveInvAdts: Nil,
+        vcJoins: cell Nil, vcLastJumped: cell false,
+        vcSolver: scoped.vcSolver, vcTimeoutMs: scoped.vcTimeoutMs,
+        vcCheckImplicit: scoped.vcCheckImplicit, vcFloatModel: scoped.vcFloatModel,
+        vcInAutoProbe: false, vcAutoSummaries: scoped.vcAutoSummaries,
+        vcNextSym: scoped.vcNextSym, vcSymTypes: scoped.vcSymTypes,
+        vcHideUserVars: false, vcPendingObsRev: cell Nil,
+        vcResultsRev: cell Nil, vcSolverErr: cell None,
+    }
+}
+
+def checkSingleEquivPair(
+    ctx: VerifyCtx,
+    prog: CoreProgram,
+    specs: Map String FnSpec,
+    fastRaw: String,
+    specRaw: String,
+    evalBody: (VerifyCtx, SymState, TaggedTerm, Bool) -> (SymState, Option String),
+    evalGuard: (VerifyCtx, SymState, TaggedTerm) -> (SymState, Option String),
+    assumeInvFn: (VerifyCtx, SymState, String, Type) -> SymState,
+    hasAssumeFn: TaggedTerm -> Bool
+): Result EquivPairResult String = {
+    let fastSpec = resolveEquivFnName(prog, specs, fastRaw, "fast")?;
+    let specSpec = resolveEquivFnName(prog, specs, specRaw, "spec")?;
+    validateEquivSignature(fastSpec, specSpec)?;
+
+    let mkUnknown = (reason: String, msg: String, hint: Option String, logic: Option String) ->
+        Ok(EquivPairResult {
+            eprFast: fastSpec.fsName, eprSpec: specSpec.fsName, eprSpan: fastSpec.fsSpan,
+            eprStatus: ObUnknown, eprReason: reason, eprMsg: msg, eprHint: hint,
+            eprLogic: logic, eprInputs: Nil, eprFastResult: None, eprSpecResult: None,
+        });
+
+    let assumeShadowed = mapContains(prog.coreExterns, "assume") || mapContains(prog.coreFns, "assume");
+    let hasFv = match (fastSpec.fsFvs, specSpec.fsFvs) { (Nil, Nil) -> false, _ -> true };
+    if (hasFv) {
+        mkUnknown("unmodeled_expr", "closures with captured free variables are not supported in `--equiv`", None, None)
+    } else if (!assumeShadowed && (hasAssumeFn(fastSpec.fsBody) || hasAssumeFn(specSpec.fsBody))) {
+        mkUnknown("equiv_assume_disallowed", "functions containing `assume(...)` cannot be used in `--equiv`", Some("remove `assume` or replace it with `requires`"), None)
+    } else if (mapContains(ctx.vcFacts.ambient, fastSpec.fsName) || mapContains(ctx.vcFacts.ambient, specSpec.fsName)) {
+        mkUnknown("equiv_side_effect", "functions with external/ambient side effects cannot be proved equivalent", Some("extract pure cores and compare those with `--equiv`"), None)
+    } else if (fnMayHaveAliasedMutParams(ctx, specSpec.fsParams)) {
+        mkUnknown("mutable_aliasing", "functions with multiple or nested mutable container parameters may alias and fail closed in `--equiv`", Some("pass pure value snapshots or a single non-aliased container parameter"), None)
+    } else {
+        // Build shared symbolic inputs `x_0..x_{n-1}`
+        let decls: Cell (List SmtDecl) = cell Nil;
+        let path: Cell (List String) = cell Nil;
+        let cells: Cell (List (String, CellVal)) = cell Nil;
+        let locSorts: Cell (List (String, LocSort)) = cell Nil;
+        let arrLens: Cell (List (String, String)) = cell Nil;
+        let arrMems: Cell (List (String, ArrMemVal)) = cell Nil;
+        let vecLocs: Cell (List String) = cell Nil;
+        let mapDoms: Cell (List (String, ArrMemVal)) = cell Nil;
+        let mapKeySorts: Cell (List (String, SmtSort)) = cell Nil;
+        let uvars: Cell (List (String, String)) = cell Nil;
+        let fastVars: Cell (List (String, SmtSymKind)) = cell Nil;
+        let specVars: Cell (List (String, SmtSymKind)) = cell Nil;
+        let inputsRev: Cell (List (String, String, Type)) = cell Nil;
+        let opaqueAssumesRev: Cell (List (String, Type)) = cell Nil;
+        let mutParamsRev: Cell (List (String, String, Type)) = cell Nil;
+        let unmodeledParam: Cell (Option String) = cell None;
+
+        forEachZip(fastSpec.fsParams, specSpec.fsParams, (fp: VarDecl, sp: VarDecl) -> {
+            let pty = schemeBody(sp.vscm);
+            let dispName = sp.vname;
+            if (isArrayType(pty)) {
+                let loc = freshLoc(ctx, "eqp_" + dispName);
+                let lenSym = freshSym(ctx, "eqp_" + dispName + "_len");
+                let eSort = elemSortForContainer(ctx, pty);
+                decls <- Cons(SmtDeclConst(lenSym, SmtBv(64)), @decls);
+                let memVal = match eSort {
+                    LocNonScalar -> ArrMemNonScalar,
+                    LocScalar(srt) -> {
+                        let ms = freshSym(ctx, "eqp_" + dispName + "_mem");
+                        decls <- Cons(SmtDeclConst(ms, smtSortArr32(srt)), @decls);
+                        ArrMemKnown(ms)
+                    },
+                };
+                path <- Cons("(bvsge " + lenSym + " #x0000000000000000)", @path);
+                locSorts <- assocSet(@locSorts, loc, eSort);
+                arrLens <- assocSet(@arrLens, loc, lenSym);
+                arrMems <- assocSet(@arrMems, loc, memVal);
+                fastVars <- assocSet(@fastVars, fp.vname, SymModeled(loc));
+                specVars <- assocSet(@specVars, sp.vname, SymModeled(loc));
+                uvars <- assocSet(@uvars, dispName, lenSym);
+                inputsRev <- Cons((dispName, loc, pty), @inputsRev);
+                if (isMutArrayType(pty)) mutParamsRev <- Cons((dispName, loc, pty), @mutParamsRev)
+            } else if (isVecType(pty)) {
+                let loc = freshLoc(ctx, "eqp_" + dispName);
+                let lenSym = freshSym(ctx, "eqp_" + dispName + "_len");
+                let eSort = elemSortForContainer(ctx, pty);
+                decls <- Cons(SmtDeclConst(lenSym, SmtBv(64)), @decls);
+                let memVal = match eSort {
+                    LocNonScalar -> ArrMemNonScalar,
+                    LocScalar(srt) -> {
+                        let ms = freshSym(ctx, "eqp_" + dispName + "_mem");
+                        decls <- Cons(SmtDeclConst(ms, smtSortArr32(srt)), @decls);
+                        ArrMemKnown(ms)
+                    },
+                };
+                path <- Cons("(and (bvsge " + lenSym + " #x0000000000000000) (bvsle " + lenSym + " " + vecMaxCapBv() + "))", @path);
+                locSorts <- assocSet(@locSorts, loc, eSort);
+                arrLens <- assocSet(@arrLens, loc, lenSym);
+                arrMems <- assocSet(@arrMems, loc, memVal);
+                vecLocs <- Cons(loc, @vecLocs);
+                fastVars <- assocSet(@fastVars, fp.vname, SymModeled(loc));
+                specVars <- assocSet(@specVars, sp.vname, SymModeled(loc));
+                uvars <- assocSet(@uvars, dispName, lenSym);
+                inputsRev <- Cons((dispName, loc, pty), @inputsRev);
+                mutParamsRev <- Cons((dispName, loc, pty), @mutParamsRev)
+            } else if (isMapType(pty)) {
+                let loc = freshLoc(ctx, "eqp_" + dispName);
+                let szSym = freshSym(ctx, "eqp_" + dispName + "_size");
+                let kTy = mapKeyTypeOf(pty);
+                let vSort = elemSortForContainer(ctx, pty);
+                decls <- Cons(SmtDeclConst(szSym, SmtBv(64)), @decls);
+                let (domVal, memVal) = match isModeledMapKeySort(kTy) {
+                    Some(kSrt) -> {
+                        let ds = freshSym(ctx, "eqp_" + dispName + "_dom");
+                        decls <- Cons(SmtDeclConst(ds, SmtArray(kSrt, SmtBool)), @decls);
+                        mapKeySorts <- assocSet(@mapKeySorts, loc, kSrt);
+                        let mv = match vSort {
+                            LocNonScalar -> ArrMemNonScalar,
+                            LocScalar(vSrt) -> {
+                                let vs = freshSym(ctx, "eqp_" + dispName + "_vals");
+                                decls <- Cons(SmtDeclConst(vs, SmtArray(kSrt, vSrt)), @decls);
+                                ArrMemKnown(vs)
+                            },
+                        };
+                        (ArrMemKnown(ds), mv)
+                    },
+                    None -> (ArrMemNonScalar, ArrMemNonScalar),
+                };
+                path <- Cons("(and (bvsge " + szSym + " #x0000000000000000) (bvsle " + szSym + " " + mapMaxEntriesBv() + "))", @path);
+                locSorts <- assocSet(@locSorts, loc, vSort);
+                arrLens <- assocSet(@arrLens, loc, szSym);
+                arrMems <- assocSet(@arrMems, loc, memVal);
+                mapDoms <- assocSet(@mapDoms, loc, domVal);
+                fastVars <- assocSet(@fastVars, fp.vname, SymModeled(loc));
+                specVars <- assocSet(@specVars, sp.vname, SymModeled(loc));
+                uvars <- assocSet(@uvars, dispName, szSym);
+                inputsRev <- Cons((dispName, loc, pty), @inputsRev);
+                mutParamsRev <- Cons((dispName, loc, pty), @mutParamsRev)
+            } else if (isCellType(pty)) {
+                let loc = freshLoc(ctx, "eqp_" + dispName);
+                let eTy = elemTypeOf(pty);
+                let eSort = elemSortForContainer(ctx, pty);
+                let cVal = match eSort {
+                    LocNonScalar ->
+                        match smtRepSortForType(ctx, eTy) {
+                            Some(rs) -> {
+                                let cs = freshSym(ctx, "eqp_" + dispName);
+                                let d0 = Cons(SmtDeclConst(cs, rs), @decls);
+                                let (d1, p1) = addTypeRangeInvariants(ctx, cs, eTy, d0, @path);
+                                decls <- d1;
+                                path <- p1;
+                                mapInsert(ctx.vcSymTypes, cs, eTy);
+                                if (typeContainsAnyOpaqueInv(ctx, eTy, None)) opaqueAssumesRev <- Cons((cs, eTy), @opaqueAssumesRev);
+                                CellKnown(cs)
+                            },
+                            None -> CellUnknownNonScalar,
+                        },
+                    LocScalar(srt) -> {
+                        let cs = freshSym(ctx, "eqp_" + dispName);
+                        decls <- Cons(SmtDeclConst(cs, srt), @decls);
+                        mapInsert(ctx.vcSymTypes, cs, eTy);
+                        if (typeContainsAnyOpaqueInv(ctx, eTy, None)) opaqueAssumesRev <- Cons((cs, eTy), @opaqueAssumesRev);
+                        CellKnown(cs)
+                    },
+                };
+                locSorts <- assocSet(@locSorts, loc, eSort);
+                cells <- assocSet(@cells, loc, cVal);
+                fastVars <- assocSet(@fastVars, fp.vname, SymModeled(loc));
+                specVars <- assocSet(@specVars, sp.vname, SymModeled(loc));
+                inputsRev <- Cons((dispName, loc, pty), @inputsRev);
+                mutParamsRev <- Cons((dispName, loc, pty), @mutParamsRev)
+            } else {
+                match smtRepSortForType(ctx, pty) {
+                    Some(sort) -> {
+                        let pSym = freshSym(ctx, "eqp_" + dispName);
+                        let d0 = Cons(SmtDeclConst(pSym, sort), @decls);
+                        let (d1, p1) = addTypeRangeInvariants(ctx, pSym, pty, d0, @path);
+                        decls <- d1;
+                        path <- p1;
+                        mapInsert(ctx.vcSymTypes, pSym, pty);
+                        fastVars <- assocSet(@fastVars, fp.vname, SymModeled(pSym));
+                        specVars <- assocSet(@specVars, sp.vname, SymModeled(pSym));
+                        uvars <- assocSet(@uvars, dispName, pSym);
+                        inputsRev <- Cons((dispName, pSym, pty), @inputsRev);
+                        if (typeContainsAnyOpaqueInv(ctx, pty, None)) opaqueAssumesRev <- Cons((pSym, pty), @opaqueAssumesRev)
+                    },
+                    None -> unmodeledParam <- Some("parameter `" + dispName + "` has unmodeled type for `--equiv`"),
+                }
+            }
+        });
+
+        match @unmodeledParam {
+            Some(umsg) -> mkUnknown("unmodeled_expr", umsg, None, None),
+            None -> {
+                let inputs = listRev(@inputsRev);
+                let mutParams = listRev(@mutParamsRev);
+                let baseSt0 = SymState {
+                    stDecls: @decls, stVars: @specVars,
+                    stCells: @cells, stLocSorts: @locSorts,
+                    stArrLens: @arrLens, stArrMems: @arrMems,
+                    stVecLocs: @vecLocs, stMapDoms: @mapDoms, stMapKeySorts: @mapKeySorts,
+                    stDataTags: Nil, stDataCtorTags: Nil, stDataFields: Nil,
+                    stPath: @path, stUserVars: @uvars, stTrustedOpaque: Nil,
+                };
+                let ctxSpecPre = freshEquivCtx(ctx, specSpec.fsName);
+                let baseStCur = cell baseSt0;
+                forEach(listRev(@opaqueAssumesRev), ((psym, pty)) ->
+                    baseStCur <- assumeInvFn(ctxSpecPre, @baseStCur, psym, pty)
+                );
+
+                // Assume `specFn.requires(x)` as the shared legal input domain
+                let reqUnmodeled = cell false;
+                forEach(specSpec.fsRequires, ((_, reqT)) -> {
+                    if (!@reqUnmodeled) {
+                        let (st1, rvOpt) = evalGuard(ctxSpecPre, @baseStCur, reqT);
+                        match rvOpt {
+                            Some(rs) -> baseStCur <- stWithPath(st1, rs),
+                            None -> reqUnmodeled <- true,
+                        }
+                    }
+                });
+
+                if (@reqUnmodeled) {
+                    mkUnknown("unmodeled_expr", "precondition (`requires`) of `" + specSpec.fsName + "` contains unmodeled constructs", None, None)
+                } else {
+                    let baseSt = @baseStCur;
+                    let basePathLen = listLen(baseSt.stPath);
+
+                    // Phase 1a: Verify `fastFn.requires(x)` and all implicit/explicit safety obligations of `fastFn`
+                    let ctxFast = freshEquivCtx(ctx, fastSpec.fsName);
+                    let fastIn0 = cloneHeapState(baseSt, @fastVars, baseSt.stDecls, baseSt.stPath);
+                    let fastCur = cell fastIn0;
+                    forEach(fastSpec.fsRequires, ((rsp, reqT)) -> {
+                        let (st1, rvOpt) = evalBody(ctxFast, @fastCur, reqT, true);
+                        match rvOpt {
+                            Some(rs) -> {
+                                ctxFast.vcPendingObsRev <- Cons(PendingOb {
+                                    poFn: fastSpec.fsName,
+                                    poKind: "equiv_requires",
+                                    poSpan: rsp,
+                                    poMsg: "fast path `" + fastSpec.fsName + "` precondition may be stronger than spec `" + specSpec.fsName + "`",
+                                    poSt: st1,
+                                    poGoal: rs,
+                                    poExtraHint: None,
+                                }, @ctxFast.vcPendingObsRev);
+                                fastCur <- stWithPath(st1, rs)
+                            },
+                            None -> {
+                                ctxFast.vcResultsRev <- Cons(ObResult {
+                                    obFn: fastSpec.fsName, obKind: "equiv_requires", obStatus: ObUnknown,
+                                    obSpan: rsp,
+                                    obMsg: "fast path `" + fastSpec.fsName + "` precondition contains unmodeled constructs",
+                                    obHint: None, obModel: Nil, obTypedModel: Nil,
+                                    obReason: "unmodeled_expr", obLogic: None,
+                                }, @ctxFast.vcResultsRev);
+                                fastCur <- st1
+                            },
+                        }
+                    });
+                    let (stFastOut, fastRetOpt) = evalBody(ctxFast, @fastCur, fastSpec.fsBody, true);
+                    flushPendingObligations(ctxFast);
+                    match @ctxFast.vcSolverErr {
+                        Some(e) -> Err(e),
+                        None -> {
+                            let fastObs = listRev(@ctxFast.vcResultsRev);
+                            let badFastOpt: Cell (Option ObResult) = cell None;
+                            forEach(fastObs, (ob: ObResult) -> {
+                                if (ob.obStatus == ObFailed) {
+                                    match @badFastOpt {
+                                        Some(prev) if (prev.obStatus == ObFailed) -> (),
+                                        _ -> badFastOpt <- Some(ob),
+                                    }
+                                } else if (ob.obStatus == ObUnknown && match @badFastOpt { None -> true, Some(_) -> false }) {
+                                    badFastOpt <- Some(ob)
+                                }
+                            });
+                            match @badFastOpt {
+                                Some(badOb) -> {
+                                    let reason =
+                                        if (badOb.obStatus == ObUnknown) badOb.obReason
+                                        else if (badOb.obKind == "equiv_requires") "equiv_requires_strengthened"
+                                        else "equiv_safety_violated";
+                                    let decodedInputs = match badOb.obModel {
+                                        Nil -> Nil,
+                                        ms -> {
+                                            let rev: Cell (List (String, String)) = cell Nil;
+                                            forEach(inputs, ((nm, _, _)) -> {
+                                                match assocLookup(ms, nm) {
+                                                    Some(v) -> rev <- Cons((nm, v), @rev),
+                                                    None -> (),
+                                                }
+                                            });
+                                            listRev(@rev)
+                                        },
+                                    };
+                                    Ok(EquivPairResult {
+                                        eprFast: fastSpec.fsName,
+                                        eprSpec: specSpec.fsName,
+                                        eprSpan: badOb.obSpan,
+                                        eprStatus: badOb.obStatus,
+                                        eprReason: reason,
+                                        eprMsg: badOb.obMsg,
+                                        eprHint: badOb.obHint,
+                                        eprLogic: badOb.obLogic,
+                                        eprInputs: decodedInputs,
+                                        eprFastResult: None,
+                                        eprSpecResult: None,
+                                    })
+                                },
+                                None -> {
+                                    // Phase 1b: Evaluate `specFn` from its own isolated clone of `baseSt`
+                                    let ctxSpec = freshEquivCtx(ctx, specSpec.fsName);
+                                    let specIn = cloneHeapState(baseSt, @specVars, stFastOut.stDecls, baseSt.stPath);
+                                    let (stSpecOut, specRetOpt) = evalBody(ctxSpec, specIn, specSpec.fsBody, true);
+                                    flushPendingObligations(ctxSpec);
+                                    match @ctxSpec.vcSolverErr {
+                                        Some(e) -> Err(e),
+                                        None -> {
+                                            let specObs = listRev(@ctxSpec.vcResultsRev);
+                                            let badSpecOpt: Cell (Option ObResult) = cell None;
+                                            forEach(specObs, (ob: ObResult) -> {
+                                                if (ob.obStatus == ObFailed) {
+                                                    match @badSpecOpt {
+                                                        Some(prev) if (prev.obStatus == ObFailed) -> (),
+                                                        _ -> badSpecOpt <- Some(ob),
+                                                    }
+                                                } else if (ob.obStatus == ObUnknown && match @badSpecOpt { None -> true, Some(_) -> false }) {
+                                                    badSpecOpt <- Some(ob)
+                                                }
+                                            });
+                                            match @badSpecOpt {
+                                                Some(badOb) -> {
+                                                    let reason =
+                                                        if (badOb.obStatus == ObUnknown) badOb.obReason
+                                                        else "spec_safety_violated";
+                                                    Ok(EquivPairResult {
+                                                        eprFast: fastSpec.fsName,
+                                                        eprSpec: specSpec.fsName,
+                                                        eprSpan: badOb.obSpan,
+                                                        eprStatus: badOb.obStatus,
+                                                        eprReason: reason,
+                                                        eprMsg: "spec `" + specSpec.fsName + "`: " + badOb.obMsg,
+                                                        eprHint: badOb.obHint,
+                                                        eprLogic: badOb.obLogic,
+                                                        eprInputs: Nil,
+                                                        eprFastResult: None,
+                                                        eprSpecResult: None,
+                                                    })
+                                                },
+                                                None -> {
+                                                    // Phase 2: Prove structural/extensional equivalence `eq(r_fast, r_spec)`
+                                                    let fastDelta = takePathDeltaEquiv(stFastOut.stPath, basePathLen);
+                                                    let specDelta = takePathDeltaEquiv(stSpecOut.stPath, basePathLen);
+                                                    let declsAcc: Cell (List SmtDecl) = cell stSpecOut.stDecls;
+                                                    let pathAcc: Cell (List String) = cell (listAppend(specDelta, listAppend(fastDelta, baseSt.stPath)));
+                                                    let stFComb = SymState {
+                                                        stDecls: @declsAcc, stVars: stFastOut.stVars,
+                                                        stCells: stFastOut.stCells, stLocSorts: stFastOut.stLocSorts,
+                                                        stArrLens: stFastOut.stArrLens, stArrMems: stFastOut.stArrMems,
+                                                        stVecLocs: stFastOut.stVecLocs, stMapDoms: stFastOut.stMapDoms, stMapKeySorts: stFastOut.stMapKeySorts,
+                                                        stDataTags: mergeAssocTags(stFastOut.stDataTags, stSpecOut.stDataTags),
+                                                        stDataCtorTags: mergeAssocCtorTags(stFastOut.stDataCtorTags, stSpecOut.stDataCtorTags),
+                                                        stDataFields: mergeAssocFields(stFastOut.stDataFields, stSpecOut.stDataFields),
+                                                        stPath: @pathAcc, stUserVars: baseSt.stUserVars, stTrustedOpaque: Nil,
+                                                    };
+                                                    let stSComb = SymState {
+                                                        stDecls: @declsAcc, stVars: stSpecOut.stVars,
+                                                        stCells: stSpecOut.stCells, stLocSorts: stSpecOut.stLocSorts,
+                                                        stArrLens: stSpecOut.stArrLens, stArrMems: stSpecOut.stArrMems,
+                                                        stVecLocs: stSpecOut.stVecLocs, stMapDoms: stSpecOut.stMapDoms, stMapKeySorts: stSpecOut.stMapKeySorts,
+                                                        stDataTags: stFComb.stDataTags,
+                                                        stDataCtorTags: stFComb.stDataCtorTags,
+                                                        stDataFields: stFComb.stDataFields,
+                                                        stPath: @pathAcc, stUserVars: baseSt.stUserVars, stTrustedOpaque: Nil,
+                                                    };
+
+                                                    // Name scalar return values so counterexamples always display clean values.
+                                                    // Keep composite ADT/record/tuple and container symbols directly so field
+                                                    // projections and `stDataCtorTags`/`stDataFields` remain intact.
+                                                    let fResSymOpt = match fastRetOpt {
+                                                        Some(expr) -> match ctxTypeToSmtSort(ctx, fastSpec.fsRetTy) {
+                                                            Some(rs) if (match fastSpec.fsRetTy { TyVoid -> false, _ -> true }) -> {
+                                                                let fs = freshSym(ctx, "equiv_fast_res");
+                                                                declsAcc <- Cons(SmtDeclConst(fs, rs), @declsAcc);
+                                                                pathAcc <- Cons("(= " + fs + " " + expr + ")", @pathAcc);
+                                                                Some(fs)
+                                                            },
+                                                            _ -> Some(expr),
+                                                        },
+                                                        None -> None,
+                                                    };
+                                                    let sResSymOpt = match specRetOpt {
+                                                        Some(expr) -> match ctxTypeToSmtSort(ctx, specSpec.fsRetTy) {
+                                                            Some(rs) if (match specSpec.fsRetTy { TyVoid -> false, _ -> true }) -> {
+                                                                let ss = freshSym(ctx, "equiv_spec_res");
+                                                                declsAcc <- Cons(SmtDeclConst(ss, rs), @declsAcc);
+                                                                pathAcc <- Cons("(= " + ss + " " + expr + ")", @pathAcc);
+                                                                Some(ss)
+                                                            },
+                                                            _ -> Some(expr),
+                                                        },
+                                                        None -> None,
+                                                    };
+
+                                                    let eqPartsRev: Cell (List String) = cell Nil;
+                                                    let eqErrOpt: Cell (Option String) = cell None;
+
+                                                    match buildEquivValueGoal(ctx, stFComb, stSComb, fResSymOpt, sResSymOpt, specSpec.fsRetTy, declsAcc, pathAcc, Nil) {
+                                                        Ok(g) -> if (g != "true") eqPartsRev <- Cons(g, @eqPartsRev),
+                                                        Err(e) -> eqErrOpt <- Some(e),
+                                                    };
+
+                                                    // Also verify post-state equality of any single non-aliased mutable parameter
+                                                    forEach(mutParams, ((mpNm, mpLoc, mpTy)) -> {
+                                                        if (match @eqErrOpt { None -> true, Some(_) -> false }) {
+                                                            let gRes = if (isCellType(mpTy)) {
+                                                                match (assocLookup(stFComb.stCells, mpLoc), assocLookup(stSComb.stCells, mpLoc)) {
+                                                                    (Some(CellKnown(cf)), Some(CellKnown(cs))) ->
+                                                                        buildEquivValueGoal(ctx, stFComb, stSComb, Some(cf), Some(cs), elemTypeOf(mpTy), declsAcc, pathAcc, Nil),
+                                                                    _ -> Err("unmodeled `Cell` state mutation on parameter `" + mpNm + "` in equivalence check"),
+                                                                }
+                                                            } else if (isVecType(mpTy) || isMapType(mpTy)) {
+                                                                buildEquivValueGoal(ctx, stFComb, stSComb, Some(mpLoc), Some(mpLoc), mpTy, declsAcc, pathAcc, Nil)
+                                                            } else if (isMutArrayType(mpTy)) {
+                                                                match (
+                                                                    assocLookup(stFComb.stArrLens, mpLoc),
+                                                                    assocLookup(stSComb.stArrLens, mpLoc),
+                                                                    assocLookup(stFComb.stArrMems, mpLoc),
+                                                                    assocLookup(stSComb.stArrMems, mpLoc)
+                                                                ) {
+                                                                    (Some(fLen), Some(sLen), Some(ArrMemKnown(fMem)), Some(ArrMemKnown(sMem))) -> {
+                                                                        let qi = freshSym(ctx, "eq_ai");
+                                                                        Ok("(and (= " + fLen + " " + sLen + ") (forall ((" + qi + " (_ BitVec 64))) (=> (and (bvsge " + qi + " #x0000000000000000) (bvslt " + qi + " " + fLen + ")) (= (select " + fMem + " " + qi + ") (select " + sMem + " " + qi + ")))))")
+                                                                    },
+                                                                    _ -> Err("unmodeled `MutArray` state mutation on parameter `" + mpNm + "` in equivalence check"),
+                                                                }
+                                                            } else Ok("true");
+                                                            match gRes {
+                                                                Ok(g) -> if (g != "true") eqPartsRev <- Cons(g, @eqPartsRev),
+                                                                Err(e) -> eqErrOpt <- Some(e),
+                                                            }
+                                                        }
+                                                    });
+
+                                                    match @eqErrOpt {
+                                                        Some(e) -> mkUnknown("unmodeled_expr", e, None, None),
+                                                        None -> {
+                                                            let goal = match listRev(@eqPartsRev) {
+                                                                Nil -> "true",
+                                                                Cons(one, Nil) -> one,
+                                                                xs -> "(and " + strJoin(xs, " ") + ")",
+                                                            };
+                                                            let decodeUsers = cell baseSt.stUserVars;
+                                                            match fResSymOpt { Some(fs) -> decodeUsers <- assocSet(@decodeUsers, "fast_result", fs), None -> () };
+                                                            match sResSymOpt { Some(ss) -> decodeUsers <- assocSet(@decodeUsers, "spec_result", ss), None -> () };
+                                                            match querySingleEquivSmt(ctx, @declsAcc, @pathAcc, @decodeUsers, goal) {
+                                                                Err(e) -> Err(e),
+                                                                Ok((lg, None, true)) ->
+                                                                    Ok(EquivPairResult {
+                                                                        eprFast: fastSpec.fsName, eprSpec: specSpec.fsName,
+                                                                        eprSpan: fastSpec.fsSpan, eprStatus: ObProved,
+                                                                        eprReason: "equiv_proved",
+                                                                        eprMsg: "proved equivalence `" + fastSpec.fsName + "` == `" + specSpec.fsName + "`",
+                                                                        eprHint: None, eprLogic: Some(lg),
+                                                                        eprInputs: Nil, eprFastResult: None, eprSpecResult: None,
+                                                                    }),
+                                                                Ok((lg, None, false)) ->
+                                                                    Ok(EquivPairResult {
+                                                                        eprFast: fastSpec.fsName, eprSpec: specSpec.fsName,
+                                                                        eprSpan: fastSpec.fsSpan, eprStatus: ObUnknown,
+                                                                        eprReason: "solver_unknown_or_timeout",
+                                                                        eprMsg: "SMT solver returned unknown or timed out proving `" + fastSpec.fsName + "` == `" + specSpec.fsName + "`",
+                                                                        eprHint: Some("try increasing --timeout or simplifying intermediate branches"),
+                                                                        eprLogic: Some(lg),
+                                                                        eprInputs: Nil, eprFastResult: None, eprSpecResult: None,
+                                                                    }),
+                                                                Ok((lg, Some(rawModel), false)) -> {
+                                                                    let decodedInputs = decodeInputsFromModel(ctx, rawModel, @declsAcc, baseSt, inputs);
+                                                                    let (symVals, symTypes) = parseSmtModelRaw(rawModel, @declsAcc);
+                                                                    let fDisp = match fResSymOpt {
+                                                                        Some(fs) -> decodeSymDisplay(ctx, symVals, symTypes, stFComb, fs, fastSpec.fsRetTy),
+                                                                        None -> None,
+                                                                    };
+                                                                    let sDisp = match sResSymOpt {
+                                                                        Some(ss) -> decodeSymDisplay(ctx, symVals, symTypes, stSComb, ss, specSpec.fsRetTy),
+                                                                        None -> None,
+                                                                    };
+                                                                    let cePartsRev: Cell (List String) = cell Nil;
+                                                                    if (match decodedInputs { Nil -> false, _ -> true }) {
+                                                                        cePartsRev <- Cons("inputs: " + strJoin(listMap(decodedInputs, ((k, v)) -> k + " = " + v), ", "), @cePartsRev)
+                                                                    };
+                                                                    match fDisp { Some(fv) -> cePartsRev <- Cons("fast_result = " + fv, @cePartsRev), None -> () };
+                                                                    match sDisp { Some(sv) -> cePartsRev <- Cons("spec_result = " + sv, @cePartsRev), None -> () };
+                                                                    let hintOpt = match listRev(@cePartsRev) {
+                                                                        Nil -> None,
+                                                                        ps -> Some(strJoin(ps, "; ")),
+                                                                    };
+                                                                    Ok(EquivPairResult {
+                                                                        eprFast: fastSpec.fsName, eprSpec: specSpec.fsName,
+                                                                        eprSpan: fastSpec.fsSpan, eprStatus: ObFailed,
+                                                                        eprReason: "equiv_counterexample",
+                                                                        eprMsg: "equivalence violated: `" + fastSpec.fsName + "` != `" + specSpec.fsName + "`",
+                                                                        eprHint: hintOpt, eprLogic: Some(lg),
+                                                                        eprInputs: decodedInputs,
+                                                                        eprFastResult: fDisp,
+                                                                        eprSpecResult: sDisp,
+                                                                    })
+                                                                },
+                                                                Ok((lg, Some(_), true)) ->
+                                                                    Ok(EquivPairResult {
+                                                                        eprFast: fastSpec.fsName, eprSpec: specSpec.fsName,
+                                                                        eprSpan: fastSpec.fsSpan, eprStatus: ObProved,
+                                                                        eprReason: "equiv_proved",
+                                                                        eprMsg: "proved equivalence `" + fastSpec.fsName + "` == `" + specSpec.fsName + "`",
+                                                                        eprHint: None, eprLogic: Some(lg),
+                                                                        eprInputs: Nil, eprFastResult: None, eprSpecResult: None,
+                                                                    }),
+                                                            }
+                                                        },
+                                                    }
+                                                },
+                                            }
+                                        },
+                                    }
+                                },
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    }
+}
+
+pub def runEquivVerify(
+    ctx: VerifyCtx,
+    prog: CoreProgram,
+    specs: Map String FnSpec,
+    pairs: List (String, String),
+    entryFile: String,
+    jsonOut: Bool,
+    jsonSink: Option (Cell (List String)),
+    evalBody: (VerifyCtx, SymState, TaggedTerm, Bool) -> (SymState, Option String),
+    evalGuard: (VerifyCtx, SymState, TaggedTerm) -> (SymState, Option String),
+    assumeInvFn: (VerifyCtx, SymState, String, Type) -> SymState,
+    hasAssumeFn: TaggedTerm -> Bool
+): Result Int String = {
+    let resultsRev: Cell (List EquivPairResult) = cell Nil;
+    let firstErr: Cell (Option String) = cell None;
+    forEach(pairs, ((fastNm, specNm)) -> {
+        match @firstErr {
+            Some(_) -> (),
+            None -> match checkSingleEquivPair(ctx, prog, specs, fastNm, specNm, evalBody, evalGuard, assumeInvFn, hasAssumeFn) {
+                Ok(r) -> resultsRev <- Cons(r, @resultsRev),
+                Err(e) -> firstErr <- Some(e),
+            },
+        }
+    });
+    match @firstErr {
+        Some(e) -> Err(e),
+        None -> {
+            let results = listRev(@resultsRev);
+            let provedCnt = cell 0;
+            let failedCnt = cell 0;
+            let unknownCnt = cell 0;
+            forEach(results, (r: EquivPairResult) -> match r.eprStatus {
+                ObProved -> provedCnt <- @provedCnt + 1,
+                ObFailed -> failedCnt <- @failedCnt + 1,
+                ObUnknown -> unknownCnt <- @unknownCnt + 1,
+            });
+            let okAll = @failedCnt == 0 && @unknownCnt == 0;
+            let fmStr = floatModelStr(ctx.vcFloatModel);
+            if (jsonOut) {
+                let pairObjs = listMap(results, (r: EquivPairResult) -> {
+                    let (ln, col) = diagSpanLineCol(r.eprSpan);
+                    let fpath = match diagGetFile(r.eprSpan.fileId) { Some(sf) -> sf.sfPath, None -> entryFile };
+                    let fs: Cell (List (String, Value)) = cell [
+                        ("fast", VStr(r.eprFast)),
+                        ("spec", VStr(r.eprSpec)),
+                        ("status", VStr(obStatusStr(r.eprStatus))),
+                        ("verdict", VStr(obVerdictStr(r.eprStatus))),
+                        ("reason", VStr(r.eprReason)),
+                        ("file", VStr(fpath)),
+                        ("line", VInt(ln)),
+                        ("col", VInt(col)),
+                        ("message", VStr(r.eprMsg)),
+                    ];
+                    match r.eprLogic { Some(lg) -> fs <- listAppend(@fs, [("logic", VStr(lg))]), None -> () };
+                    match r.eprHint { Some(h) -> fs <- listAppend(@fs, [("hint", VStr(h))]), None -> () };
+                    match r.eprInputs {
+                        Cons(_, _) -> fs <- listAppend(@fs, [("inputs", VObj(listMap(r.eprInputs, ((k, v)) -> (k, VStr(v)))))]),
+                        Nil -> (),
+                    };
+                    match r.eprFastResult { Some(fv) -> fs <- listAppend(@fs, [("fast_result", VStr(fv))]), None -> () };
+                    match r.eprSpecResult { Some(sv) -> fs <- listAppend(@fs, [("spec_result", VStr(sv))]), None -> () };
+                    VObj(@fs)
+                });
+                let obObjs = listMap(results, (r: EquivPairResult) -> {
+                    let (ln, col) = diagSpanLineCol(r.eprSpan);
+                    let fpath = match diagGetFile(r.eprSpan.fileId) { Some(sf) -> sf.sfPath, None -> entryFile };
+                    let fs: Cell (List (String, Value)) = cell [
+                        ("fn", VStr(r.eprFast)),
+                        ("kind", VStr("equiv")),
+                        ("status", VStr(obStatusStr(r.eprStatus))),
+                        ("verdict", VStr(obVerdictStr(r.eprStatus))),
+                        ("reason", VStr(r.eprReason)),
+                        ("file", VStr(fpath)),
+                        ("line", VInt(ln)),
+                        ("col", VInt(col)),
+                        ("message", VStr(r.eprMsg)),
+                    ];
+                    match r.eprLogic { Some(lg) -> fs <- listAppend(@fs, [("logic", VStr(lg))]), None -> () };
+                    match r.eprHint { Some(h) -> fs <- listAppend(@fs, [("hint", VStr(h))]), None -> () };
+                    match r.eprInputs {
+                        Cons(_, _) -> fs <- listAppend(@fs, [("counterexample", VObj(listMap(r.eprInputs, ((k, v)) -> (k, VStr(v)))))]),
+                        Nil -> (),
+                    };
+                    VObj(@fs)
+                });
+                let rootObj = VObj([
+                    ("schema_version", VInt(2)),
+                    ("ok", VBool(okAll)),
+                    ("file", VStr(entryFile)),
+                    ("mode", VStr("equiv")),
+                    ("float_model", VStr(fmStr)),
+                    ("proved", VInt(@provedCnt)),
+                    ("failed", VInt(@failedCnt)),
+                    ("unknown", VInt(@unknownCnt)),
+                    ("pairs", VArr(pairObjs)),
+                    ("obligations", VArr(obObjs)),
+                ]);
+                let jsonStr = jsonStringify(rootObj);
+                match jsonSink {
+                    Some(sink) -> sink <- Cons(jsonStr, @sink),
+                    None -> printLn(jsonStr),
+                };
+                Ok(if (okAll) 0 else 1)
+            } else {
+                let fmSuffix = if (fmStr == "real") ", float-model=real" else "";
+                if (okAll) {
+                    printLn("VERIFIED EQUIV: " + entryFile + " (" + intToStr(listLen(results)) + " pair(s) proved" + fmSuffix + ")");
+                    Ok(0)
+                } else {
+                    forEach(results, (r: EquivPairResult) -> {
+                        if (r.eprStatus != ObProved) {
+                            let d = match r.eprHint {
+                                Some(h) -> formatSpanDiagHint("verify", r.eprSpan, r.eprMsg, h),
+                                None -> formatSpanDiag("verify", r.eprSpan, r.eprMsg),
+                            };
+                            printLn(d)
+                        }
+                    });
+                    printLn(
+                        "FAILED EQUIV: " + entryFile
+                        + " (" + intToStr(@provedCnt) + " proved, "
+                        + intToStr(@failedCnt) + " failed, "
+                        + intToStr(@unknownCnt) + " unknown" + fmSuffix + ")"
+                    );
+                    Ok(1)
+                }
+            }
+        },
+    }
+}
