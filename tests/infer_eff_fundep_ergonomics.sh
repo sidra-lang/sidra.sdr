@@ -740,4 +740,144 @@ def main(): Void = ()
 EOF
 expect_check_ok "t05h_auto_partial_subst_ctrl" "$TMP_DIR/t05h_auto_partial_subst_ctrl.sdr"
 
+# ============================================================================
+# 6. Round 2 Review Regressions (Unified SSOT Wildcard vs Variable Effect Rows)
+# ============================================================================
+
+expect_cross_mode_ok() {
+    cm_name="$1"
+    cm_file="$2"
+    expect_check_ok "${cm_name}_check" "$cm_file"
+    "$ABS_SIDRA_BIN" build --no-project --no-cache -e "$cm_file" -o "$TMP_DIR/${cm_name}.ll"
+    echo "PASS [${cm_name}_build_e]"
+    PASS=$((PASS + 1))
+    "$ABS_SIDRA_BIN" verify --no-project --no-cache "$cm_file" >/dev/null
+    echo "PASS [${cm_name}_verify]"
+    PASS=$((PASS + 1))
+}
+
+# 6a/6b. Disjoint variable-bearing effect-row instances succeed in both declaration orders across check, build -e, and verify
+cat > "$TMP_DIR/t06a_eff_param_pair_pos_first.sdr" << 'EOF'
+effect Uses a { def useValue(x: a): Int, }
+auto concept Mark a {}
+instance Mark ((a, () -> Int / Uses a))
+instance !Mark ((a, () -> Int / Uses (List a)))
+def (Mark a) => requireMark(x: a): Int = 1
+def okPos(f: () -> Int / Uses Int): Int / Uses Int = requireMark((1, f))
+def main(): Void = ()
+EOF
+expect_cross_mode_ok "t06a_eff_param_pair_pos_first" "$TMP_DIR/t06a_eff_param_pair_pos_first.sdr"
+
+cat > "$TMP_DIR/t06b_eff_param_pair_neg_first.sdr" << 'EOF'
+effect Uses a { def useValue(x: a): Int, }
+auto concept Mark a {}
+instance !Mark ((a, () -> Int / Uses (List a)))
+instance Mark ((a, () -> Int / Uses a))
+def (Mark a) => requireMark(x: a): Int = 1
+def okPos(f: () -> Int / Uses Int): Int / Uses Int = requireMark((1, f))
+def main(): Void = ()
+EOF
+expect_cross_mode_ok "t06b_eff_param_pair_neg_first" "$TMP_DIR/t06b_eff_param_pair_neg_first.sdr"
+
+# 6c. Exact exclusion of the negative variable-bearing instance (and acceptance of non-matching one)
+cat > "$TMP_DIR/t06c_eff_param_pair_excl_neg.sdr" << 'EOF'
+effect Uses a { def useValue(x: a): Int, }
+auto concept Mark a {}
+instance Mark ((a, () -> Int / Uses a))
+instance !Mark ((a, () -> Int / Uses (List a)))
+def (Mark a) => requireMark(x: a): Int = 1
+def bad(f: () -> Int / Uses (List Int)): Int / Uses (List Int) = requireMark((1, f))
+def main(): Void = ()
+EOF
+expect_check_err "t06c_eff_param_pair_excl_neg" "$TMP_DIR/t06c_eff_param_pair_excl_neg.sdr" "excluded by 'instance !Mark'"
+
+cat > "$TMP_DIR/t06d_eff_param_pair_only_neg_pass.sdr" << 'EOF'
+effect Uses a { def useValue(x: a): Int, }
+auto concept Mark a {}
+instance !Mark ((a, () -> Int / Uses (List a)))
+def (Mark a) => requireMark(x: a): Int = 1
+def ok(f: () -> Int / Uses Int): Int / Uses Int = requireMark((1, f))
+def main(): Void = ()
+EOF
+expect_cross_mode_ok "t06d_eff_param_pair_only_neg_pass" "$TMP_DIR/t06d_eff_param_pair_only_neg_pass.sdr"
+
+# 6e/6f. Ground arrow effect row vs variable-bearing effect row MUST conflict in both orders
+cat > "$TMP_DIR/t06e_ground_vs_var_ground_first.sdr" << 'EOF'
+effect ReadEnv { def read(): Int, }
+effect Uses a { def useValue(x: a): Int, }
+auto concept Mark a {}
+instance Mark (() -> Int / ReadEnv)
+instance !Mark (() -> Int / Uses a)
+def main(): Void = ()
+EOF
+expect_check_err "t06e_ground_vs_var_ground_first" "$TMP_DIR/t06e_ground_vs_var_ground_first.sdr" "Conflicting positive and negative instance for auto concept 'Mark'"
+
+cat > "$TMP_DIR/t06f_ground_vs_var_var_first.sdr" << 'EOF'
+effect ReadEnv { def read(): Int, }
+effect Uses a { def useValue(x: a): Int, }
+auto concept Mark a {}
+instance !Mark (() -> Int / Uses a)
+instance Mark (() -> Int / ReadEnv)
+def main(): Void = ()
+EOF
+expect_check_err "t06f_ground_vs_var_var_first" "$TMP_DIR/t06f_ground_vs_var_var_first.sdr" "Conflicting positive and negative instance for auto concept 'Mark'"
+
+# 6g. Each ground arrow gets a fresh independent wildcard (tuple ground pair conflicts with `(Uses a, Uses (List a))`)
+cat > "$TMP_DIR/t06g_ground_pair_vs_var_pair_conflict.sdr" << 'EOF'
+effect ReadEnv { def read(): Int, }
+effect Uses a { def useValue(x: a): Int, }
+auto concept Mark a {}
+instance Mark ((() -> Int / ReadEnv, () -> Int / ReadEnv))
+instance !Mark ((() -> Int / Uses a, () -> Int / Uses (List a)))
+def main(): Void = ()
+EOF
+expect_check_err "t06g_ground_pair_vs_var_pair_conflict" "$TMP_DIR/t06g_ground_pair_vs_var_pair_conflict.sdr" "Conflicting positive and negative instance for auto concept 'Mark'"
+
+# 6h. Unifiable variable-bearing effect-row instances still conflict; disjoint paired variable rows stay accepted
+cat > "$TMP_DIR/t06h_var_vs_var_unifiable_conflict.sdr" << 'EOF'
+effect Uses a { def useValue(x: a): Int, }
+auto concept Mark a {}
+instance Mark ((a, () -> Int / Uses a))
+instance !Mark ((b, () -> Int / Uses b))
+def main(): Void = ()
+EOF
+expect_check_err "t06h_var_vs_var_unifiable_conflict" "$TMP_DIR/t06h_var_vs_var_unifiable_conflict.sdr" "Conflicting positive and negative instance for auto concept 'Mark'"
+
+cat > "$TMP_DIR/t06i_var_pair_disjoint_ok.sdr" << 'EOF'
+effect Uses a { def useValue(x: a): Int, }
+auto concept Mark a {}
+instance Mark ((() -> Int / Uses a, () -> Int / Uses a))
+instance !Mark ((() -> Int / Uses b, () -> Int / Uses (List b)))
+def main(): Void = ()
+EOF
+expect_cross_mode_ok "t06i_var_pair_disjoint_ok" "$TMP_DIR/t06i_var_pair_disjoint_ok.sdr"
+
+# 6j. Ordinary (non-auto) concepts still distinguish pure vs effectful arrows strictly
+cat > "$TMP_DIR/t06j_ordinary_concept_eff_distinct.sdr" << 'EOF'
+use std.str.intToStr
+effect ReadEnv { def read(): Int, }
+concept Tag a { def tagOf(x: a): Int, }
+instance Tag (() -> Int) { def tagOf(_: () -> Int): Int = 1 }
+instance Tag (() -> Int / ReadEnv) { def tagOf(_: () -> Int / ReadEnv): Int = 2 }
+def main(): Void = {
+    let a = tagOf((): Int / {} -> 0);
+    let b = tagOf((): Int / ReadEnv -> ReadEnv.read());
+    printLn(intToStr(a) + ":" + intToStr(b))
+}
+EOF
+expect_check_ok "t06j_ordinary_concept_eff_distinct_check" "$TMP_DIR/t06j_ordinary_concept_eff_distinct.sdr"
+run_4backends "t06j_ordinary_concept_eff_distinct" "$TMP_DIR/t06j_ordinary_concept_eff_distinct.sdr" "1:2"
+
+# 6k. Residual polymorphic target with concrete ReadEnv is NOT falsely held residual by `Uses a` instance
+cat > "$TMP_DIR/t06k_non_matching_var_inst_not_residual.sdr" << 'EOF'
+effect ReadEnv { def read(): Int, }
+effect Uses a { def useValue(x: a): Int, }
+auto concept Mark a {}
+instance !Mark ((a, () -> Int / Uses a))
+def (Mark x) => needMark(v: x): Int = 1
+def (Mark a) => acceptPolymorphic(x: a, f: () -> Int / ReadEnv): Int = needMark((x, f))
+def main(): Void = ()
+EOF
+expect_check_ok "t06k_non_matching_var_inst_not_residual" "$TMP_DIR/t06k_non_matching_var_inst_not_residual.sdr"
+
 echo "PASS: all $PASS infer effect & fundep ergonomics tests passed"
