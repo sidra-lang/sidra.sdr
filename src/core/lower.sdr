@@ -10,7 +10,7 @@ use std.bytes.{bytesNew, bytesPushStr, bytesToString}
 use std.str.{intToStr, strStartsWith}
 use ast.{
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
-    tyEffEmpty, composeTypes,
+    tyEffEmpty, isEffEmptyType, composeTypes,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained,
     schemeBody, schemeTypeParams, listContainsStr, sortUniqueStrings, isFnScheme, typesEqual,
     addUniqueStr, ftvOrdered,
@@ -1980,13 +1980,204 @@ def lowerPackedArmBody(
     },
 }
 
-def isNumericFmtType(ty: Type): Bool = match ty {
-    TyCon("Int") -> true,
-    TyCon("Int64") -> true,
-    TyCon("Int32") -> true,
-    TyCon("Float") -> true,
-    TyCon("Float32") -> true,
-    _ -> false,
+def formMayPerformEffect(f: Form): Bool = match f.node {
+    ExLit(_) -> false,
+    ExVar(_) -> false,
+    ExBreak -> false,
+    ExContinue -> false,
+    ExAbs(_, _, _, _) -> false,
+    ExApply(callee, args) -> {
+        let calleeMayEff = match schemeBody(callee.ty) {
+            TyArr(_, eff, _, _) -> !isEffEmptyType(eff),
+            _ -> true,
+        };
+        calleeMayEff || formMayPerformEffect(callee) || any(args, formMayPerformEffect)
+    },
+    _ -> anyChild(f, formMayPerformEffect),
+}
+
+def estimateInterpPartsCap(parts: List InterpPart, extraPrefix: Int): Int = {
+    let est = cell extraPrefix;
+    forEach(parts, (p: InterpPart) -> match p {
+        IpLit(s) -> est <- @est + strLen(s),
+        IpExpr(_, spOpt) -> {
+            let w = match spOpt { Some(fs) -> fs.fsWidth ?? 0, None -> 0 };
+            est <- @est + (if (w > 16) w else 16)
+        },
+    });
+    if (@est < 32) 32 else @est
+}
+
+def emitInterpValWrite(
+    ctx: KCtx,
+    ePos: Span,
+    eTy: Type,
+    valTm: TaggedTerm,
+    specOpt: Option FmtSpec,
+    bufVar: TaggedTerm
+): TaggedTerm = {
+    let bytesTy = TyCon("std.bytes.Bytes");
+    let strTy = TyCon("String");
+    let intTy = TyCon("Int");
+    let boolTy = TyCon("Bool");
+    match specOpt {
+        None -> tmDirVoid(ePos, "std.fmt.fmt", [eTy, bytesTy], [valTm, bufVar]),
+        Some(spec) -> {
+            let zpadW = if (spec.fsZeroPad) (spec.fsWidth ?? 0) else 0;
+            let needsAlign = match spec.fsWidth { Some(_) if (!spec.fsZeroPad) -> true, _ -> false };
+            let useEvidenceAlign = needsAlign && match (spec.fsAlign, spec.fsKind, spec.fsPrec) {
+                (FmtAlignNone, FmtKindDefault, None) -> true,
+                _ -> false,
+            };
+            let buildWithVal = (vTm: TaggedTerm) -> {
+                let baseWrite = match spec.fsKind {
+                    FmtKindDebug -> {
+                        let showTm = tmDirArr(ePos, "std.show.show", [eTy], strTy, [vTm]);
+                        tmDirVoid(ePos, "std.bytes.bytesPushStr", [bytesTy, strTy], [bufVar, showTm])
+                    },
+                    FmtKindHexLower -> tmDirVoid(ePos, "std.fmt.fmtInt", [eTy, intTy, boolTy, intTy, bytesTy], [vTm, tmIntLit(ePos, 16), tmBoolLit(ePos, false), tmIntLit(ePos, zpadW), bufVar]),
+                    FmtKindHexUpper -> tmDirVoid(ePos, "std.fmt.fmtInt", [eTy, intTy, boolTy, intTy, bytesTy], [vTm, tmIntLit(ePos, 16), tmBoolLit(ePos, true), tmIntLit(ePos, zpadW), bufVar]),
+                    FmtKindBin -> tmDirVoid(ePos, "std.fmt.fmtInt", [eTy, intTy, boolTy, intTy, bytesTy], [vTm, tmIntLit(ePos, 2), tmBoolLit(ePos, false), tmIntLit(ePos, zpadW), bufVar]),
+                    FmtKindOct -> tmDirVoid(ePos, "std.fmt.fmtInt", [eTy, intTy, boolTy, intTy, bytesTy], [vTm, tmIntLit(ePos, 8), tmBoolLit(ePos, false), tmIntLit(ePos, zpadW), bufVar]),
+                    FmtKindDec -> tmDirVoid(ePos, "std.fmt.fmtInt", [eTy, intTy, boolTy, intTy, bytesTy], [vTm, tmIntLit(ePos, 10), tmBoolLit(ePos, false), tmIntLit(ePos, zpadW), bufVar]),
+                    FmtKindDefault -> match spec.fsPrec {
+                        Some(pr) -> tmDirVoid(ePos, "std.fmt.fmtFloat", [eTy, intTy, intTy, bytesTy], [vTm, tmIntLit(ePos, pr), tmIntLit(ePos, zpadW), bufVar]),
+                        None ->
+                            if (spec.fsZeroPad) tmDirVoid(ePos, "std.fmt.fmtZeroPad", [eTy, intTy, bytesTy], [vTm, tmIntLit(ePos, zpadW), bufVar])
+                            else tmDirVoid(ePos, "std.fmt.fmt", [eTy, bytesTy], [vTm, bufVar]),
+                    },
+                };
+                match spec.fsWidth {
+                    Some(w) if (!spec.fsZeroPad) -> {
+                        let alignTm = match spec.fsAlign {
+                            FmtAlignLeft -> tmIntLit(ePos, 0),
+                            FmtAlignRight -> tmIntLit(ePos, 1),
+                            FmtAlignCenter -> tmIntLit(ePos, 2),
+                            FmtAlignNone -> match (spec.fsKind, spec.fsPrec) {
+                                (FmtKindDebug, _) -> tmIntLit(ePos, 0),
+                                (FmtKindDefault, None) -> tmDirArr(ePos, "std.fmt.fmtDefaultAlign", [eTy], intTy, [vTm]),
+                                _ -> tmIntLit(ePos, 1),
+                            },
+                        };
+                        let posName = ".fstr_pos_" + intToStr(kUnique(ctx));
+                        let posVar = tmVar(ePos, intTy, posName);
+                        let savePos = tmDirArr(ePos, "std.bytes.bytesLen", [bytesTy], intTy, [bufVar]);
+                        let applyAlign = tmDirVoid(
+                            ePos, "std.fmt.fmtApplyAlign",
+                            [bytesTy, intTy, intTy, intTy, intTy],
+                            [bufVar, posVar, tmIntLit(ePos, w), alignTm, tmIntLit(ePos, spec.fsFill)]
+                        );
+                        tmLet(ePos, posName, intTy, savePos, tmBlockVoid(ePos, [baseWrite, applyAlign]))
+                    },
+                    _ -> baseWrite,
+                }
+            };
+            if (useEvidenceAlign) {
+                let valName = ".fstr_v_" + intToStr(kUnique(ctx));
+                let valVar = tmVar(ePos, eTy, valName);
+                tmLet(ePos, valName, eTy, valTm, buildWithVal(valVar))
+            } else {
+                buildWithVal(valTm)
+            }
+        },
+    }
+}
+
+// Lower remaining interpolation parts into an active `Bytes` buffer (`bufOpt == Some`)
+// or before the first buffer has been allocated (`bufOpt == None`, holding leading pure
+// literals in `leadLitsRev`). Whenever an effectful hole is encountered, any in-progress
+// mutable `Bytes` is finalized to an immutable `String` snapshot BEFORE evaluating the
+// hole so multi-shot continuations can never alias or corrupt a shared mutable buffer,
+// while pure f-strings and single-hole effectful f-strings allocate a single `Bytes`.
+def lowerInterpPartsSeq(
+    ctx: KCtx,
+    sp: Span,
+    tform: Scheme,
+    parts: List InterpPart,
+    bufOpt: Option TaggedTerm,
+    stmtsRev: List TaggedTerm,
+    leadLitsRev: List String
+): TaggedTerm = {
+    let bytesTy = TyCon("std.bytes.Bytes");
+    let strTy = TyCon("String");
+    let intTy = TyCon("Int");
+    let pushLitStmt = (bufV: TaggedTerm, s: String) ->
+        tmDirVoid(sp, "std.bytes.bytesPushStr", [bytesTy, strTy], [bufV, tt(sp, ScmMono(strTy), TmLit(LitStr(s)))]);
+    match parts {
+        Nil -> match bufOpt {
+            Some(bufVar) -> {
+                let toStr = tmDirArr(sp, "std.bytes.bytesToString", [bytesTy], strTy, [bufVar]);
+                tmBlock(sp, tform, listAppend(listRev(stmtsRev), [toStr]))
+            },
+            None -> {
+                let b = bytesNew();
+                forEach(listRev(leadLitsRev), s -> bytesPushStr(b, s));
+                tt(sp, tform, TmLit(LitStr(bytesToString(b))))
+            },
+        },
+        Cons(IpLit(s), rest) ->
+            if (strLen(s) == 0) lowerInterpPartsSeq(ctx, sp, tform, rest, bufOpt, stmtsRev, leadLitsRev)
+            else match bufOpt {
+                Some(bufVar) ->
+                    lowerInterpPartsSeq(ctx, sp, tform, rest, bufOpt, Cons(pushLitStmt(bufVar, s), stmtsRev), Nil),
+                None ->
+                    lowerInterpPartsSeq(ctx, sp, tform, rest, None, Nil, Cons(s, leadLitsRev)),
+            },
+        Cons(IpExpr(e, specOpt), rest) -> {
+            let eTy = schemeBody(e.ty);
+            let eTm = transformForm(ctx, e);
+            let mayEff = formMayPerformEffect(e);
+            match bufOpt {
+                None -> {
+                    let initCap = estimateInterpPartsCap(parts, foldl(leadLitsRev, 0, (acc, s) -> acc + strLen(s)));
+                    let bufName = ".fstr_buf_" + intToStr(kUnique(ctx));
+                    let bufVar = tmVar(sp, bytesTy, bufName);
+                    let allocBuf = tmDirArr(sp, "std.bytes.bytesWithCap", [intTy], bytesTy, [tmIntLit(sp, initCap)]);
+                    let leadStmtsRev = foldl(listRev(leadLitsRev), Nil, (acc, s) -> Cons(pushLitStmt(bufVar, s), acc));
+                    if (mayEff) {
+                        // Evaluate first effectful hole BEFORE allocating `.fstr_buf` so any
+                        // multi-shot continuation resumes into a fresh buffer each time.
+                        let valName = ".fstr_ev_" + intToStr(kUnique(ctx));
+                        let valVar = tmVar(e.pos, eTy, valName);
+                        let writeStmt = emitInterpValWrite(ctx, e.pos, eTy, valVar, specOpt, bufVar);
+                        let inner = lowerInterpPartsSeq(ctx, sp, tform, rest, Some(bufVar), Cons(writeStmt, leadStmtsRev), Nil);
+                        tmLet(e.pos, valName, eTy, eTm, tmLet(sp, bufName, bytesTy, allocBuf, inner))
+                    } else {
+                        let writeStmt = emitInterpValWrite(ctx, e.pos, eTy, eTm, specOpt, bufVar);
+                        let inner = lowerInterpPartsSeq(ctx, sp, tform, rest, Some(bufVar), Cons(writeStmt, leadStmtsRev), Nil);
+                        tmLet(sp, bufName, bytesTy, allocBuf, inner)
+                    }
+                },
+                Some(bufVar) ->
+                    if (mayEff) {
+                        // Snapshot prior buffer contents into an immutable `String` BEFORE
+                        // evaluating this effectful hole so multi-shot resumptions stay isolated
+                        // while preserving strict left-to-right expression & formatter order.
+                        let snapName = ".fstr_snap_" + intToStr(kUnique(ctx));
+                        let snapVar = tmVar(sp, strTy, snapName);
+                        let snapVal = tmDirArr(sp, "std.bytes.bytesToString", [bytesTy], strTy, [bufVar]);
+                        let valName = ".fstr_ev_" + intToStr(kUnique(ctx));
+                        let valVar = tmVar(e.pos, eTy, valName);
+                        let nextCap = estimateInterpPartsCap(parts, 16);
+                        let buf2Name = ".fstr_buf_" + intToStr(kUnique(ctx));
+                        let buf2Var = tmVar(sp, bytesTy, buf2Name);
+                        let allocBuf2 = tmDirArr(sp, "std.bytes.bytesWithCap", [intTy], bytesTy, [tmIntLit(sp, nextCap)]);
+                        let pushSnap = tmDirVoid(sp, "std.bytes.bytesPushStr", [bytesTy, strTy], [buf2Var, snapVar]);
+                        let writeStmt = emitInterpValWrite(ctx, e.pos, eTy, valVar, specOpt, buf2Var);
+                        let contBody = lowerInterpPartsSeq(ctx, sp, tform, rest, Some(buf2Var), Cons(writeStmt, [pushSnap]), Nil);
+                        let afterSnap = tmLet(e.pos, valName, eTy, eTm, tmLet(sp, buf2Name, bytesTy, allocBuf2, contBody));
+                        let snapLet = tmLet(sp, snapName, strTy, snapVal, afterSnap);
+                        match stmtsRev {
+                            Nil -> snapLet,
+                            _ -> tmBlock(sp, tform, listAppend(listRev(stmtsRev), [snapLet])),
+                        }
+                    } else {
+                        let writeStmt = emitInterpValWrite(ctx, e.pos, eTy, eTm, specOpt, bufVar);
+                        lowerInterpPartsSeq(ctx, sp, tform, rest, Some(bufVar), Cons(writeStmt, stmtsRev), Nil)
+                    },
+            }
+        },
+    }
 }
 
 def lowerInterpStrExpr(ctx: KCtx, sp: Span, tform: Scheme, parts: List InterpPart): TaggedTerm = {
@@ -2027,93 +2218,7 @@ def lowerInterpStrExpr(ctx: KCtx, sp: Span, tform: Scheme, parts: List InterpPar
             None -> tt(sp, tform, TmLit(LitStr(""))),
         }
     } else {
-        let bytesTy = TyCon("std.bytes.Bytes");
-        let strTy = TyCon("String");
-        let intTy = TyCon("Int");
-        let boolTy = TyCon("Bool");
-
-        let est = cell 0;
-        forEach(parts, (p: InterpPart) -> match p {
-            IpLit(s) -> est <- @est + strLen(s),
-            IpExpr(_, spOpt) -> {
-                let w = match spOpt { Some(fs) -> fs.fsWidth ?? 0, None -> 0 };
-                est <- @est + (if (w > 16) w else 16)
-            },
-        });
-        let initCap = if (@est < 32) 32 else @est;
-
-        let bufName = ".fstr_buf_" + intToStr(kUnique(ctx));
-        let bufVar = tmVar(sp, bytesTy, bufName);
-        let allocBuf = tmDirArr(sp, "std.bytes.bytesWithCap", [intTy], bytesTy, [tmIntLit(sp, initCap)]);
-        let stmtsRev: Cell (List TaggedTerm) = cell Nil;
-
-        forEach(parts, (p: InterpPart) -> match p {
-            IpLit(s) ->
-                if (strLen(s) > 0) {
-                    let sLit = tt(sp, ScmMono(strTy), TmLit(LitStr(s)));
-                    stmtsRev <- Cons(tmDirVoid(sp, "std.bytes.bytesPushStr", [bytesTy, strTy], [bufVar, sLit]), @stmtsRev)
-                },
-            IpExpr(e, specOpt) -> {
-                let eTy = schemeBody(e.ty);
-                let eTm = transformForm(ctx, e);
-                let stmt = match specOpt {
-                    None -> tmDirVoid(e.pos, "std.fmt.fmt", [eTy, bytesTy], [eTm, bufVar]),
-                    Some(spec) -> {
-                        let zpadW = if (spec.fsZeroPad) (spec.fsWidth ?? 0) else 0;
-                        let baseWrite = match spec.fsKind {
-                            FmtKindDebug -> {
-                                let showTm = tmDirArr(e.pos, "std.show.show", [eTy], strTy, [eTm]);
-                                tmDirVoid(e.pos, "std.bytes.bytesPushStr", [bytesTy, strTy], [bufVar, showTm])
-                            },
-                            FmtKindHexLower -> tmDirVoid(e.pos, "std.fmt.fmtInt", [eTy, intTy, boolTy, intTy, bytesTy], [eTm, tmIntLit(e.pos, 16), tmBoolLit(e.pos, false), tmIntLit(e.pos, zpadW), bufVar]),
-                            FmtKindHexUpper -> tmDirVoid(e.pos, "std.fmt.fmtInt", [eTy, intTy, boolTy, intTy, bytesTy], [eTm, tmIntLit(e.pos, 16), tmBoolLit(e.pos, true), tmIntLit(e.pos, zpadW), bufVar]),
-                            FmtKindBin -> tmDirVoid(e.pos, "std.fmt.fmtInt", [eTy, intTy, boolTy, intTy, bytesTy], [eTm, tmIntLit(e.pos, 2), tmBoolLit(e.pos, false), tmIntLit(e.pos, zpadW), bufVar]),
-                            FmtKindOct -> tmDirVoid(e.pos, "std.fmt.fmtInt", [eTy, intTy, boolTy, intTy, bytesTy], [eTm, tmIntLit(e.pos, 8), tmBoolLit(e.pos, false), tmIntLit(e.pos, zpadW), bufVar]),
-                            FmtKindDec -> tmDirVoid(e.pos, "std.fmt.fmtInt", [eTy, intTy, boolTy, intTy, bytesTy], [eTm, tmIntLit(e.pos, 10), tmBoolLit(e.pos, false), tmIntLit(e.pos, zpadW), bufVar]),
-                            FmtKindDefault -> match spec.fsPrec {
-                                Some(pr) -> tmDirVoid(e.pos, "std.fmt.fmtFloat", [eTy, intTy, intTy, bytesTy], [eTm, tmIntLit(e.pos, pr), tmIntLit(e.pos, zpadW), bufVar]),
-                                None ->
-                                    if (spec.fsZeroPad) tmDirVoid(e.pos, "std.fmt.fmtZeroPad", [eTy, intTy, bytesTy], [eTm, tmIntLit(e.pos, zpadW), bufVar])
-                                    else tmDirVoid(e.pos, "std.fmt.fmt", [eTy, bytesTy], [eTm, bufVar]),
-                            },
-                        };
-                        match spec.fsWidth {
-                            Some(w) if (!spec.fsZeroPad) -> {
-                                let isNumDefault = isNumericFmtType(eTy) || match spec.fsPrec { Some(_) -> true, None -> false } || match spec.fsKind {
-                                    FmtKindHexLower -> true,
-                                    FmtKindHexUpper -> true,
-                                    FmtKindBin -> true,
-                                    FmtKindOct -> true,
-                                    FmtKindDec -> true,
-                                    _ -> false,
-                                };
-                                let alignCode = match spec.fsAlign {
-                                    FmtAlignLeft -> 0,
-                                    FmtAlignRight -> 1,
-                                    FmtAlignCenter -> 2,
-                                    FmtAlignNone -> if (isNumDefault) 1 else 0,
-                                };
-                                let posName = ".fstr_pos_" + intToStr(kUnique(ctx));
-                                let posVar = tmVar(e.pos, intTy, posName);
-                                let savePos = tmDirArr(e.pos, "std.bytes.bytesLen", [bytesTy], intTy, [bufVar]);
-                                let applyAlign = tmDirVoid(
-                                    e.pos, "std.fmt.fmtApplyAlign",
-                                    [bytesTy, intTy, intTy, intTy, intTy],
-                                    [bufVar, posVar, tmIntLit(e.pos, w), tmIntLit(e.pos, alignCode), tmIntLit(e.pos, spec.fsFill)]
-                                );
-                                tmLet(e.pos, posName, intTy, savePos, tmBlockVoid(e.pos, [baseWrite, applyAlign]))
-                            },
-                            _ -> baseWrite,
-                        }
-                    },
-                };
-                stmtsRev <- Cons(stmt, @stmtsRev)
-            },
-        });
-
-        let toStr = tmDirArr(sp, "std.bytes.bytesToString", [bytesTy], strTy, [bufVar]);
-        let body = tmBlock(sp, tform, listAppend(listRev(@stmtsRev), [toStr]));
-        tmLet(sp, bufName, bytesTy, allocBuf, body)
+        lowerInterpPartsSeq(ctx, sp, tform, parts, None, Nil, Nil)
     }
 }
 
