@@ -9194,6 +9194,44 @@ def main(): Void = ()
         assert r_proto_fb.returncode == 0, (r_proto_fb.returncode, r_proto_fb.stdout, r_proto_fb.stderr)
         assert json.loads(r_proto_fb.stdout)["ok"], r_proto_fb.stdout
 
+        # R2 P1: Broken fallback script (syntax error after protocolInit or unterminated string) MUST fail closed
+        proj_fb_err = tmp / "mypkg_fb_err"
+        (proj_fb_err / "src").mkdir(parents=True)
+        (proj_fb_err / "verify").mkdir(parents=True)
+        (proj_fb_err / "sidra.toml").write_text('[package]\nname = "mypkg_fb_err"\nversion = "0.1.0"\n', encoding="utf-8")
+        (proj_fb_err / "src" / "lib.sdr").write_text("pub def noop(x: Int): Int = x\n", encoding="utf-8")
+        (proj_fb_err / "verify" / "alpha.sdr").write_text(
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_stay(s: Int): Int = s\n"
+            "def protocolInvariant(s: Int): Bool = s == 0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+        )
+        (proj_fb_err / "verify" / "zeta.sdr").write_text(
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_stay(s: Int): Int = s\n"
+            "def protocolInvariant(s: Int): Bool = s == 0\n"
+            "def broken(): Int =\n",
+            encoding="utf-8",
+        )
+        r_fb_err = run([sidra, "verify", "--no-cache", "--protocol", "--steps", "1", "--json", "--solver", z3_bin], cwd=str(proj_fb_err))
+        assert r_fb_err.returncode == 1, (r_fb_err.returncode, r_fb_err.stdout, r_fb_err.stderr)
+        d_fbe = json.loads(r_fb_err.stdout)
+        assert isinstance(d_fbe, list) and len(d_fbe) == 2 and d_fbe[0]["ok"] is True and d_fbe[1]["ok"] is False and "error" in d_fbe[1], d_fbe
+
+        # R2 P1 (sole broken file): MUST NOT silently fall back to default project entry and return 0
+        (proj_fb_err / "verify" / "alpha.sdr").unlink()
+        (proj_fb_err / "sidra.toml").write_text('[package]\nname = "mypkg_fb_err"\nversion = "0.1.0"\nentry = "src/main.sdr"\n', encoding="utf-8")
+        (proj_fb_err / "src" / "main.sdr").write_text(
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_stay(s: Int): Int = s\n"
+            "def protocolInvariant(s: Int): Bool = s == 0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+        )
+        r_fb_sole = run([sidra, "verify", "--no-cache", "--protocol", "--steps", "1", "--json", "--solver", z3_bin], cwd=str(proj_fb_err))
+        assert r_fb_sole.returncode == 1, (r_fb_sole.returncode, r_fb_sole.stdout, r_fb_sole.stderr)
+
         # P2-6: Adjacent `src-extra/` vs nested `src/nested/` single-file verification inside a project
         proj_adj = tmp / "mypkg_adj"
         (proj_adj / "src" / "nested").mkdir(parents=True)
@@ -9247,6 +9285,20 @@ def main(): Void = ()
         assert by_fn_pos["checkWrapped"].get("w", "").startswith("Wrapped(") and by_fn_pos["checkWrapped"]["w"] != "Wrapped(_)", by_fn_pos["checkWrapped"]
         assert by_fn_pos["checkNested"].get("o", "").startswith("Out(In(") and "_" not in by_fn_pos["checkNested"]["o"], by_fn_pos["checkNested"]
         assert by_fn_pos["checkPair"].get("p", "").startswith("Pair((") and "_" not in by_fn_pos["checkPair"]["p"], by_fn_pos["checkPair"]
+
+        # R2 P2: Unprojected single-ctor positional ADT MUST NOT expose internal SMT tag `0` as `Int32`
+        r, d = verify_json("v4a_solo_unprojected", """
+pub data Solo { Sole(Int) }
+pub verified def unproj(s: Solo): Int
+    ensures r -> r == 5
+= 4
+def main(): Void = ()
+""")
+        assert r.returncode == 1 and d["failed"] == 1, d
+        ob_solo = d["obligations"][0]
+        assert ob_solo["counterexample"].get("s") == "Sole(_)", ob_solo
+        st_solo = {e["name"]: e for e in ob_solo["counterexample_typed"]}
+        assert st_solo["s"]["type"] == "Solo" and st_solo["s"]["value"] == "Sole(_)", st_solo
 
         # P2-3: Callee `requires`/`ensures`/`body` locals MUST NOT leak into caller counterexamples,
         # while caller parameter `x` and local `topVisible` stay visible.
