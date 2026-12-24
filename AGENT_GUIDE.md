@@ -73,6 +73,7 @@ Sidra (`.sdr`) is a statically typed, Hindley-Milner functional-imperative langu
 | `data Foo { x: Int } invariant x -> x.x > 0` / `invariant r.w > 0.0` (non-opaque or missing `r ->`) | Type-level `invariant` is only allowed on `pub opaque data` and requires an explicit binder arrow: `pub opaque data Foo { x: Int } : Eq invariant f -> f.x > 0` (pure expressions over immutable value fields only; deriving `: Eq` goes before `invariant`) |
 | `modifies a, b` referencing non-parameter or duplicate `modifies` clause | `modifies` is a contextual contract clause between signature and `=` accepting direct parameter names (`modifies a, b`), `modifies nothing`, or `modifies ()` (at most one per function); mutating an undeclared parameter fails `sidra verify` with `frame_violation` |
 | `Functor`/`Applicative`/`Monad`, `fmap`, `>>=`/`<$>`/`<*>`, `tryMap`/`tryFoldl`/`tryForEach`, `use std.{task,sync,actor}` | Retired from stdlib — use `Mappable` (`map` `/ e`), Direct-Style `?` / `reify { ... }` / `for` loops, `std.codec` `Decode` effect (`runDecode`, `field`, `atField`, `asStr`/`asInt`), and unified `std.conc` (plus `sys.time.sleepMs`) |
+| Byte offset passed to `simdLoadArr(arr, byteOff)` or element index to `simdLoadBytes(b, idx)` | `simdLoadArr`/`simdLoadImmArr`/`simdStoreArr`/`fromArray` take an **element index** (wide `MutArray Int` <-> `I8x16`/`U8x16` truncates mod 2^k), whereas `simdLoadBytes`/`simdStoreBytes`/`simdLoadStr`/`simdLoadPtr` take a **byte offset** |
 
 ---
 
