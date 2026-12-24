@@ -607,4 +607,449 @@ PYEOF
 "$ABS_SIDRA_BIN" build --no-project --no-cache --gc-verify --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_ev_heap$EXE_EXT" "$TMP_DIR/e0_ev_heap.sdr"
 assert_eq "e0_hybrid_ev_heap_gc_verify" "133" "$(SIDRA_GC_STRESS=1 "$TMP_DIR/e0_ev_heap$EXE_EXT")"
 
+# ============================================================================
+# 6. Recursive L1 Handler Specialization & Closure Unpacking (PR #385 patterns):
+#    - 18-arm AST walker (`DiagSink` + `Cell (Option String)` + `forEach` +
+#      mutual recursion `lintTerm18` <-> `lintBlock18` <-> `checkJumpArgs`)
+#    - 17-arm HOF-mediated walker (`CalleeWriteCheck` collect + query via
+#      `anyCTermChild` / `any`)
+#    - Pure mutual recursion (`mutA` <-> `mutB`) with zero duplicate `$effspec$`
+#      and nested same-effect `DiagSink` shadowing
+#    - 4-backend parity (Native/Eval/JS/WasmGC)
+# ============================================================================
+
+cat > "$TMP_DIR/e0_rec_l1.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.control.{forEach, foldl, any}
+use std.list.{listLen, listRev}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.str.intToStr
+
+effect DiagSink {
+    def emitDiag(sp: Int, msg: String): Void,
+    def hasDiag(): Bool,
+}
+
+effect CalleeWriteCheck {
+    def onDirectFnCall(fnName: String): Bool,
+}
+
+data CTerm {
+    CLit(Int),
+    CGlobal(String),
+    CVar(String),
+    CTuple(List CTerm),
+    CBlock(List CTerm),
+    CMakeCls(String, List String, CTerm),
+    CApplyCls(CTerm, List CTerm),
+    CApplyDir(String, List CTerm),
+    CBin(String, CTerm, CTerm),
+    CUn(CTerm),
+    CGetTag(CTerm),
+    CLet(String, CTerm, CTerm),
+    CIf(CTerm, CTerm, CTerm),
+    CWhile(CTerm, CTerm),
+    CMatch(CTerm, List (String, Option CTerm, CTerm)),
+    CMakeData(String, List CTerm),
+    CJump(String, List CTerm),
+    CJoin(String, List String, Bool, Option CTerm, CTerm, CTerm),
+}
+
+data JoinEnvEntry {
+    jeName: String,
+    jeParamCount: Int,
+    jeIsRec: Bool,
+}
+
+def lookupJoin(jenv: List JoinEnvEntry, name: String): Option JoinEnvEntry = match jenv {
+    Nil -> None,
+    Cons(e, rest) -> if (e.jeName == name) Some(e) else lookupJoin(rest, name),
+}
+
+def hasJoinName(jenv: List JoinEnvEntry, name: String): Bool = match lookupJoin(jenv, name) {
+    Some(_) -> true,
+    None -> false,
+}
+
+def isValBound(venv: List String, name: String): Bool = match venv {
+    Nil -> false,
+    Cons(n, rest) -> if (n == name) true else isValBound(rest, name),
+}
+
+def bindValNames(venv: List String, names: List String): List String =
+    foldl(names, venv, (acc, n) -> Cons(n, acc))
+
+def eachOptTerm(opt: Option CTerm, f: CTerm -> Void / e): Void / e = match opt {
+    Some(c) -> f(c),
+    None -> (),
+}
+
+def checkJumpArgs(sp: Int, label: String, args: List CTerm, idx: Int, venv: List String): Void / DiagSink = match args {
+    Nil -> (),
+    Cons(a, rest) -> {
+        if (!DiagSink.hasDiag()) {
+            lintTerm18(Nil, venv, a, false, None)
+        };
+        checkJumpArgs(sp, label, rest, idx + 1, venv)
+    },
+}
+
+def lintBlock18(jenv: List JoinEnvEntry, venv: List String, es: List CTerm, inTail: Bool, exp: Option Int): Void / DiagSink = match es {
+    Nil -> (),
+    Cons(last, Nil) -> lintTerm18(jenv, venv, last, inTail, exp),
+    Cons(h, rest) -> {
+        lintTerm18(Nil, venv, h, false, None);
+        if (!DiagSink.hasDiag()) lintBlock18(jenv, venv, rest, inTail, exp)
+    },
+}
+
+def checkExpected18(sp: Int, actual: Int, exp: Option Int, what: String): Void / DiagSink = match exp {
+    Some(e) -> if (actual != e) DiagSink.emitDiag(sp, what + " type mismatch"),
+    None -> (),
+}
+
+def lintTerm18(jenv: List JoinEnvEntry, venv: List String, tm: CTerm, inTail: Bool, exp: Option Int): Void / DiagSink =
+    if (!DiagSink.hasDiag()) {
+        match tm {
+            CLit(x) -> checkExpected18(x, 0, exp, "literal"),
+            CGlobal(_) -> checkExpected18(0, 1, exp, "global"),
+            CVar(nm) -> {
+                if (hasJoinName(jenv, nm) && !isValBound(venv, nm)) {
+                    DiagSink.emitDiag(0, "join label '" + nm + "' cannot be used as a first-class value")
+                };
+                checkExpected18(0, 2, exp, "variable")
+            },
+            CTuple(es) -> {
+                forEach(es, e -> lintTerm18(Nil, venv, e, false, None));
+                checkExpected18(0, 3, exp, "tuple")
+            },
+            CBlock(es) -> match es {
+                Nil -> checkExpected18(0, 4, exp, "block"),
+                _ -> lintBlock18(jenv, venv, es, inTail, exp),
+            },
+            CMakeCls(vd, fvs, body) -> {
+                forEach(fvs, fv -> {
+                    if (hasJoinName(jenv, fv) && !isValBound(venv, fv)) {
+                        DiagSink.emitDiag(0, "join label '" + fv + "' cannot be captured")
+                    }
+                });
+                lintTerm18(jenv, Cons(vd, venv), body, inTail, exp)
+            },
+            CApplyCls(c, args) -> {
+                lintTerm18(Nil, venv, c, false, None);
+                forEach(args, a -> lintTerm18(Nil, venv, a, false, None));
+                checkExpected18(0, 5, exp, "closure call")
+            },
+            CApplyDir(_, args) -> {
+                forEach(args, a -> lintTerm18(Nil, venv, a, false, None));
+                checkExpected18(0, 6, exp, "call")
+            },
+            CBin(_, l, r) -> {
+                lintTerm18(Nil, venv, l, false, None);
+                lintTerm18(Nil, venv, r, false, None);
+                checkExpected18(0, 7, exp, "binary op")
+            },
+            CUn(e) -> {
+                lintTerm18(Nil, venv, e, false, None);
+                checkExpected18(0, 8, exp, "unary op")
+            },
+            CGetTag(e) -> {
+                lintTerm18(Nil, venv, e, false, None);
+                checkExpected18(0, 9, exp, "get-tag")
+            },
+            CLet(vd, v, b) -> {
+                lintTerm18(Nil, venv, v, false, None);
+                lintTerm18(jenv, Cons(vd, venv), b, inTail, exp)
+            },
+            CIf(c, t, e) -> {
+                lintTerm18(Nil, venv, c, false, None);
+                lintTerm18(jenv, venv, t, inTail, exp);
+                lintTerm18(jenv, venv, e, inTail, exp)
+            },
+            CWhile(c, b) -> {
+                lintTerm18(Nil, venv, c, false, None);
+                lintTerm18(Nil, venv, b, false, None);
+                checkExpected18(0, 10, exp, "while")
+            },
+            CMatch(s, arms) -> {
+                lintTerm18(Nil, venv, s, false, None);
+                forEach(arms, arm -> match arm {
+                    (pv, gOpt, body) -> {
+                        let av = Cons(pv, venv);
+                        forEach(gOpt, g -> lintTerm18(Nil, av, g, false, None));
+                        lintTerm18(jenv, av, body, inTail, exp)
+                    },
+                })
+            },
+            CMakeData(_, fs) -> {
+                forEach(fs, f -> lintTerm18(Nil, venv, f, false, None));
+                checkExpected18(0, 11, exp, "constructor")
+            },
+            CJump(lbl, args) -> {
+                if (!inTail) DiagSink.emitDiag(0, "jump to '" + lbl + "' must be in strict tail position")
+                else match lookupJoin(jenv, lbl) {
+                    None -> DiagSink.emitDiag(0, "jump to out-of-scope join '" + lbl + "'"),
+                    Some(e) -> {
+                        if (listLen(args) != e.jeParamCount)
+                            DiagSink.emitDiag(0, "jump to '" + lbl + "' arity mismatch: expected " + intToStr(e.jeParamCount) + ", got " + intToStr(listLen(args)))
+                        else checkJumpArgs(0, lbl, args, 0, venv)
+                    },
+                }
+            },
+            CJoin(jnm, params, isRec, cOpt, rhs, entry) -> {
+                if (jnm == "") DiagSink.emitDiag(0, "join label name cannot be empty");
+                if (!isRec) match cOpt {
+                    Some(_) -> DiagSink.emitDiag(0, "non-recursive join cannot carry contracts"),
+                    None -> (),
+                };
+                checkExpected18(0, 12, exp, "join '" + jnm + "'");
+                let rhsVenv = bindValNames(venv, params);
+                let e = JoinEnvEntry { jeName: jnm, jeParamCount: listLen(params), jeIsRec: isRec };
+                let ext = Cons(e, jenv);
+                let rhsJenv = if (isRec) ext else jenv;
+                eachOptTerm(cOpt, c -> lintTerm18(Nil, rhsVenv, c, false, None));
+                lintTerm18(rhsJenv, rhsVenv, rhs, true, exp);
+                lintTerm18(ext, venv, entry, true, exp)
+            },
+        }
+    }
+
+pub def lintRoot18(fnName: String, body: CTerm): Result Void String = {
+    let err: Cell (Option String) = cell None;
+    match lintTerm18(Nil, Nil, body, true, None) {
+        _ -> (),
+        effect DiagSink.emitDiag(sp, msg) -> {
+            match @err {
+                Some(_) -> (),
+                None -> err <- Some("join-lint:" + intToStr(sp) + ":" + fnName + ": " + msg),
+            };
+            resume(())
+        },
+        effect DiagSink.hasDiag() -> resume(match @err { Some(_) -> true, None -> false }),
+    };
+    match @err {
+        Some(msg) -> Err(msg),
+        None -> Ok(()),
+    }
+}
+
+def anyCTermChild(tm: CTerm, f: CTerm -> Bool): Bool = match tm {
+    CTuple(es) -> any(es, f),
+    CBlock(es) -> any(es, f),
+    CMakeCls(_, _, b) -> f(b),
+    CApplyCls(c, args) -> f(c) || any(args, f),
+    CApplyDir(_, args) -> any(args, f),
+    CBin(_, l, r) -> f(l) || f(r),
+    CUn(e) -> f(e),
+    CGetTag(e) -> f(e),
+    CLet(_, v, b) -> f(v) || f(b),
+    CIf(c, t, e) -> f(c) || f(t) || f(e),
+    CWhile(c, b) -> f(c) || f(b),
+    CMatch(s, arms) -> f(s) || any(arms, a -> match a { (_, gOpt, b) -> (match gOpt { Some(g) -> f(g), None -> false }) || f(b) }),
+    CMakeData(_, fs) -> any(fs, f),
+    CJump(_, args) -> any(args, f),
+    CJoin(_, _, _, cOpt, rhs, entry) -> (match cOpt { Some(c) -> f(c), None -> false }) || f(rhs) || f(entry),
+    _ -> false,
+}
+
+def checkWritesCTerm(tm: CTerm, safe: Map String Bool): Bool / CalleeWriteCheck = match tm {
+    CApplyCls(_, _) -> true,
+    CApplyDir(nm, args) -> CalleeWriteCheck.onDirectFnCall(nm) || any(args, a -> checkWritesCTerm(a, safe)),
+    CVar(v) -> mapContains(safe, v),
+    _ -> anyCTermChild(tm, c -> checkWritesCTerm(c, safe)),
+}
+
+pub def collectWrites(tm: CTerm, safe: Map String Bool): (Bool, List String) = {
+    let callees: Cell (List String) = cell Nil;
+    let w = match checkWritesCTerm(tm, safe) {
+        x -> x,
+        effect CalleeWriteCheck.onDirectFnCall(cnm) -> {
+            callees <- Cons(cnm, @callees);
+            resume(false)
+        },
+    };
+    (w, listRev(@callees))
+}
+
+pub def queryWrites(tm: CTerm, safe: Map String Bool, fnMayWrite: Map String Bool): Bool =
+    match checkWritesCTerm(tm, safe) {
+        x -> x,
+        effect CalleeWriteCheck.onDirectFnCall(cnm) -> resume(mapGet(fnMayWrite, cnm) ?? true),
+    }
+
+// Mutual recursion with DiagSink + nested shadowing
+def mutA(tm: CTerm, d: Int): Int / DiagSink =
+    if (DiagSink.hasDiag()) 0
+    else match tm {
+        CLit(x) -> { if (x < 0) DiagSink.emitDiag(d, "neg"); x },
+        CBin(_, l, r) -> mutB(l, d + 1) + mutB(r, d + 1),
+        CIf(c, t, e) -> mutB(c, d + 1) + mutA(t, d + 1) + mutB(e, d + 1),
+        CJoin(_, _, _, _, rhs, entry) -> mutB(rhs, d + 1) + mutA(entry, d + 1),
+        _ -> 1,
+    }
+
+def mutB(tm: CTerm, d: Int): Int / DiagSink =
+    if (DiagSink.hasDiag()) 0
+    else match tm {
+        CLit(x) -> { if (x > 100) DiagSink.emitDiag(d, "big"); x },
+        CBin(_, l, r) -> mutA(l, d + 1) + mutA(r, d + 1),
+        CIf(c, t, e) -> mutA(c, d + 1) + mutB(t, d + 1) + mutA(e, d + 1),
+        CJoin(_, _, _, _, rhs, entry) -> mutA(rhs, d + 1) + mutB(entry, d + 1),
+        _ -> 2,
+    }
+
+pub def runMutual(prefix: String, tm: CTerm): (Int, Option String) = {
+    let err: Cell (Option String) = cell None;
+    let r = match mutA(tm, 0) {
+        v -> v,
+        effect DiagSink.emitDiag(sp, msg) -> {
+            match @err {
+                Some(_) -> (),
+                None -> err <- Some(prefix + ":" + intToStr(sp) + ":" + msg),
+            };
+            resume(())
+        },
+        effect DiagSink.hasDiag() -> resume(match @err { Some(_) -> true, None -> false }),
+    };
+    (r, @err)
+}
+
+def runNestedDiag(tm: CTerm): String = {
+    let outerErr: Cell (Option String) = cell None;
+    let innerOut: Cell String = cell "";
+    let r = match {
+        let a = mutA(tm, 0);
+        let (ir, ie) = runMutual("inner", CBin("+", CLit(200), CLit(5)));
+        innerOut <- intToStr(ir) + ":" + (match ie { Some(s) -> s, None -> "ok" });
+        a
+    } {
+        v -> v,
+        effect DiagSink.emitDiag(sp, msg) -> {
+            match @outerErr {
+                Some(_) -> (),
+                None -> outerErr <- Some("outer:" + intToStr(sp) + ":" + msg),
+            };
+            resume(())
+        },
+        effect DiagSink.hasDiag() -> resume(match @outerErr { Some(_) -> true, None -> false }),
+    };
+    intToStr(r) + ":" + (match @outerErr { Some(s) -> s, None -> "ok" }) + ":" + @innerOut
+}
+
+def main(): Void = {
+    let okJoin = CJoin("lp", ["x"], true, Some(CLit(1)), CMatch(CVar("x"), [("a", Some(CLit(2)), CJump("lp", [CVar("x")]))]), CJump("lp", [CLit(0)]));
+    let badJoin = CJoin("lp", ["x"], true, None, CMakeData("Ok", [CJump("lp", [CLit(0)])]), CJump("lp", [CLit(1)]));
+    let s1 = match lintRoot18("okfn", okJoin) { Ok(_) -> "ok", Err(e) -> "err:" + e };
+    let s2 = match lintRoot18("badfn", badJoin) { Ok(_) -> "ok", Err(_) -> "err" };
+    let wTree = CJoin("lp", ["x"], true, Some(CLit(1)), CApplyDir("helper", [CVar("x")]), CJump("lp", [CLit(0)]));
+    let safe: Map String Bool = mapNew();
+    let table: Map String Bool = mapNew();
+    mapInsert(table, "helper", false);
+    let (w1, cs) = collectWrites(wTree, safe);
+    let w2 = queryWrites(wTree, safe, table);
+    let mTree = CIf(CBin("+", CLit(1), CLit(2)), CIf(CLit(3), CLit(-1), CLit(4)), CLit(5));
+    let (mr, me) = runMutual("m", mTree);
+    let nd = runNestedDiag(CBin("+", CLit(4), CLit(5)));
+    printLn(
+        s1 + "|" + s2
+        + "|" + (if (w1) "T" else "F") + ":" + intToStr(listLen(cs)) + ":" + (if (w2) "T" else "F")
+        + "|" + intToStr(mr) + ":" + (match me { Some(s) -> s, None -> "ok" })
+        + "|" + nd
+    )
+}
+EOF
+
+"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/e0_rec_l1.ll" "$TMP_DIR/e0_rec_l1.sdr"
+"$PYTHON" - "$TMP_DIR/e0_rec_l1.ll" << 'PYEOF'
+import re, sys
+
+ir = open(sys.argv[1], encoding="utf-8").read()
+
+def find_fns(pattern):
+    return re.findall(r'^(define [^\n]*' + pattern + r'[^\n]*\{(?:.*?)^\})', ir, re.M | re.S)
+
+def check_zero_cls_and_ind(fn, label, allow_cell_alloc=False, check_no_effrec_param=True):
+    hdr = fn.splitlines()[0]
+    if check_no_effrec_param:
+        assert "{ ptr, ptr }" not in hdr, f"{label} kept $EffRec$ param: {hdr}"
+    assert "alloca { ptr," not in fn, f"{label} kept stack closure alloc:\n{fn}"
+    tlab_allocs = re.findall(r'call ptr @__sdr_tlab_alloc[^\n]*', fn)
+    if allow_cell_alloc:
+        for a in tlab_allocs:
+            assert "i64 16," in a, f"{label} kept non-Cell heap alloc (expected only 16B Cell): {a}"
+    else:
+        assert not tlab_allocs, f"{label} kept heap allocs: {tlab_allocs}"
+    ind = re.findall(r'call [^\n]*%[\w.]+\(', fn)
+    assert not ind, f"{label} kept indirect calls: {ind}\n{fn}"
+
+# 6a. lintRoot18 + lintTerm18 / lintBlock18 / checkJumpArgs / listForEachLoop
+for name in ["lintRoot18"]:
+    fns = find_fns(r'@"?__sdr_fn_' + name + r'"?\(')
+    assert fns, f"missing {name}"
+    check_zero_cls_and_ind(fns[0], name, allow_cell_alloc=True)
+
+for name in ["lintTerm18", "lintBlock18", "checkJumpArgs", r"std\.control\.listForEachLoop_DiagSink_[^\s\"(]+"]:
+    specs = find_fns(r'@"?__sdr_fn_' + name + r'\$effspec\$[^"\s(]*"?\(')
+    assert specs, f"expected Wave E0 specialization for {name}"
+    for fn in specs:
+        hdr = fn.splitlines()[0]
+        assert "{ ptr, ptr }" not in hdr, f"{name}$effspec$ kept $EffRec$: {hdr}"
+        assert "alloca { ptr," not in fn, f"{name}$effspec$ kept stack closure alloc:\n{fn}"
+        ind = re.findall(r'call [^\n]*%[\w.]+\(', fn)
+        assert not ind, f"{name}$effspec$ kept indirect calls: {ind}"
+
+# 6b. collectWrites / queryWrites / checkWritesCTerm / anyCTermChild
+# Note: `{ ptr, ptr }` in collectWrites/queryWrites/checkWritesCTerm is `Map String Bool`, NOT `$EffRec$`.
+cw_fns = find_fns(r'@"?__sdr_fn_collectWrites"?\(')
+assert cw_fns, "missing collectWrites"
+check_zero_cls_and_ind(cw_fns[0], "collectWrites", allow_cell_alloc=True, check_no_effrec_param=False)
+assert "checkWritesCTerm$effspec$" in cw_fns[0], f"collectWrites did not call specialized checkWritesCTerm:\n{cw_fns[0]}"
+
+qw_fns = find_fns(r'@"?__sdr_fn_queryWrites"?\(')
+assert qw_fns, "missing queryWrites"
+check_zero_cls_and_ind(qw_fns[0], "queryWrites", allow_cell_alloc=False, check_no_effrec_param=False)
+assert "checkWritesCTerm$effspec$" in qw_fns[0], f"queryWrites did not call specialized checkWritesCTerm:\n{qw_fns[0]}"
+
+for name in ["checkWritesCTerm", r"anyCTermChild_CalleeWriteCheck\$spec\$[^\s\"(]+"]:
+    specs = find_fns(r'@"?__sdr_fn_' + name + r'\$effspec\$[^"\s(]*"?\(')
+    assert specs, f"expected Wave E0 specialization for {name}"
+    for fn in specs:
+        hdr = fn.splitlines()[0]
+        # Original has 3 params (CTerm, Map, EffRec); specialized replaces EffRec with Cell (ptr) or Map (2 ptrs / { ptr, ptr })
+        assert "alloca { ptr," not in fn, f"{name}$effspec$ kept stack closure alloc:\n{fn}"
+        ind = re.findall(r'call [^\n]*%[\w.]+\(', fn)
+        assert not ind, f"{name}$effspec$ kept indirect calls: {ind}"
+
+# 6c. Mutual recursion (mutA <-> mutB): zero closure allocs, zero indirect calls, zero duplicate $effspec$
+rm_fns = find_fns(r'@"?__sdr_fn_runMutual"?\(')
+assert rm_fns, "missing runMutual"
+check_zero_cls_and_ind(rm_fns[0], "runMutual", allow_cell_alloc=True)
+
+mut_a_specs = find_fns(r'@"?__sdr_fn_mutA\$effspec\$[^"\s(]*"?\(')
+mut_b_specs = find_fns(r'@"?__sdr_fn_mutB\$effspec\$[^"\s(]*"?\(')
+assert mut_a_specs and mut_b_specs, "expected mutA/mutB specializations"
+for fn in mut_a_specs + mut_b_specs:
+    check_zero_cls_and_ind(fn, "mutSpec", allow_cell_alloc=False)
+# runMutual + runNestedDiag share 2 distinct handlers -> at most 2 specializations each (no $icls$ duplicates)
+assert len(mut_a_specs) <= 2, f"expected <= 2 mutA$effspec$ (no $icls$ dupes), got {len(mut_a_specs)}"
+assert len(mut_b_specs) <= 2, f"expected <= 2 mutB$effspec$ (no $icls$ dupes), got {len(mut_b_specs)}"
+PYEOF
+echo "PASS [e0_rec_l1_ir_zero_alloc_zero_indirect]"
+
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_rec_l1_o2$EXE_EXT" "$TMP_DIR/e0_rec_l1.sdr"
+EXPECTED_REC="$("$TMP_DIR/e0_rec_l1_o2$EXE_EXT")"
+assert_eq "e0_rec_l1_native_o2" "ok|err|F:1:F|5:m:2:neg|9:ok:200:inner:1:big" "$EXPECTED_REC"
+
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" --dev -o "$TMP_DIR/e0_rec_l1_dev$EXE_EXT" "$TMP_DIR/e0_rec_l1.sdr"
+assert_eq "e0_rec_l1_native_dev" "$EXPECTED_REC" "$("$TMP_DIR/e0_rec_l1_dev$EXE_EXT")"
+assert_eq "e0_rec_l1_eval" "$EXPECTED_REC" "$("$ABS_SIDRA_BIN" eval --no-project --no-cache - < "$TMP_DIR/e0_rec_l1.sdr")"
+
+if command -v node >/dev/null 2>&1; then
+    "$ABS_SIDRA_BIN" build --no-project --no-cache --target js -O2 -o "$TMP_DIR/e0_rec_l1_o2.mjs" "$TMP_DIR/e0_rec_l1.sdr"
+    assert_eq "e0_rec_l1_js_o2" "$EXPECTED_REC" "$(node "$TMP_DIR/e0_rec_l1_o2.mjs")"
+    "$ABS_SIDRA_BIN" build --no-project --no-cache --target wasm-gc -O2 -o "$TMP_DIR/e0_rec_l1_o2.wasm" "$TMP_DIR/e0_rec_l1.sdr"
+    assert_eq "e0_rec_l1_wasmgc_o2" "$EXPECTED_REC" "$(run_wgc "$TMP_DIR/e0_rec_l1_o2.wasm" "$TMP_DIR/e0_rec_l1_o2.mjs")"
+fi
+
 echo "PASS [wave_e0_l1_spec]: all L1 static handler specialization & evidence unpacking checks passed!"
