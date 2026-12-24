@@ -38656,5 +38656,9 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/wave_j3_bce_licm.sh
 PASS=$((PASS + 1))
 
+# 172. Wave E0: L1 static handler specialization & `$EffRec$*` evidence unpacking
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/wave_e0_l1_spec.sh
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

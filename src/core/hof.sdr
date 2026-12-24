@@ -34,11 +34,11 @@ use core.walk.{
     mkCoreVar, mkCoreIntLit, mkCoreLet, mkCoreDirCall,
     termHasWhile, litsEqual, typesEqMod,
     termAndPatNodesBounded, termAndPatNodesWithin, termPatNodesWithin,
-    CloneClosureEnv, cloneClosureEntryForEnv, cloneTermWithClosures,
+    CloneClosureEnv, cloneClosureEntryForEnv, cloneTermWithClosures, tryCloneTermWithClosures,
     TermCostConfig, termCostBounded
 }
 use core.purity.{isSyntacticallyPureValue}
-use core.ir.{JoinSpec, collectTermFreeVars, eachJoinContract, mapJoinContract, termHasJumpTo}
+use core.ir.{JoinSpec, distinctParams, collectTermFreeVars, eachJoinContract, mapJoinContract, termHasJumpTo}
 use core.loop_ir.{
     collectScrutVarsInTerm, markReachFn, drainReachWorklist,
     mapVarDeclTypes, allocUniqueCoreFnName, mkCoreFunDef
@@ -93,6 +93,25 @@ data CoChainFrame {
     CfCls(VarDecl, ClosureSpec, Span, Scheme),
 }
 
+data CoEffOpSpec {
+    CoEffOpSpec {
+        ceoCanonEntry: String,
+        ceoClsFd: FunDef,
+        ceoSlotIdxs: List Int,
+    },
+}
+
+data CoEffRecSpec {
+    CoEffRecSpec {
+        cerAdtName: String,
+        cerFieldTys: List Type,
+        cerTargs: List Type,
+        cerIsHeap: Bool,
+        cerOps: List CoEffOpSpec,
+        cerSlots: List (String, Scheme),
+    },
+}
+
 data HofOptStats {
     HofOptStats {
         hsClsInlined: Cell Int,
@@ -100,6 +119,7 @@ data HofOptStats {
         hsHofInlined: Cell Int,
         hsHofSpec: Cell Int,
         hsDispatchSpec: Cell Int,
+        hsEffSpec: Cell Int,
         hsLoopExpanded: Cell Int,
         hsCaptureProp: Cell Int,
     },
@@ -124,6 +144,7 @@ data CombOptCtx {
     coSccEpoch: Cell Int,
     coShallowBodyCache: Map String Bool,
     coShallowParamCache: Map String (Map Int Bool),
+    coEffCtorCache: Map String Bool,
     coNewNamesRev: Cell (List String),
     coExterns: Map String ExternDef,
     coCtorMap: Map String (String, VariantInfo),
@@ -134,6 +155,11 @@ data CombOptCtx {
     coSpecCount: Cell Int,
     coDispatchSpecCount: Cell Int,
     coDispatchSubSpecCount: Cell Int,
+    coEffSpecCount: Cell Int,
+    coEffSpecPerFn: Map String Int,
+    coActiveEffSpecs: Map String Bool,
+    coEffSpecDepth: Cell Int,
+    coEffOpOrigin: Map String String,
     coInDispatchSpec: Cell Bool,
     coInMatchScrut: Cell Bool,
     coFnInlines: Cell Int,
@@ -204,6 +230,7 @@ def coStoreFn(cctx: CombOptCtx, fd: FunDef): Void = {
     });
     let _ = mapRemove(cctx.coShallowBodyCache, fd.fnName);
     let _ = mapRemove(cctx.coShallowParamCache, fd.fnName);
+    let _ = mapRemove(cctx.coEffCtorCache, fd.fnName);
     ()
 }
 
@@ -290,7 +317,10 @@ def coCountSpecTags(name: String): Int = {
         match strIndexOfByte(name, 36, @i) {
             None -> i <- n,
             Some(pos) -> {
-                if (pos + 6 <= n && (strSlice(name, pos, pos + 6) == "$icls$" || strSlice(name, pos, pos + 6) == "$spec$" || strSlice(name, pos, pos + 6) == "$flat$")) {
+                if (pos + 9 <= n && strSlice(name, pos, pos + 9) == "$effspec$") {
+                    cnt <- @cnt + 1;
+                    i <- pos + 9
+                } else if (pos + 6 <= n && (strSlice(name, pos, pos + 6) == "$icls$" || strSlice(name, pos, pos + 6) == "$spec$" || strSlice(name, pos, pos + 6) == "$flat$")) {
                     cnt <- @cnt + 1;
                     i <- pos + 6
                 } else if (pos + 7 <= n && strSlice(name, pos, pos + 7) == "$cprop$") {
@@ -2138,6 +2168,496 @@ def coTrySpecializeHofLoop(
 def mapVarDeclNames(vds: List VarDecl): List String =
     listMap(vds, (vd: VarDecl) -> vd.vname)
 
+// ---- Wave E0: Static L1 Handler Specialization & `$EffRec$*` Evidence Unpacking ----
+
+def coIsEffNonL1RetTy(ty: Type): Bool = match ty {
+    TyCon("$EffCpsStep") -> true,
+    TyComp(TyCon("$EffRes"), _) -> true,
+    _ -> false,
+}
+
+def coIsPureL1EffRecAdt(ctorMap: Map String (String, VariantInfo), adtName: String): Option Int =
+    if (!strStartsWith(adtName, "$EffRec$")) None
+    else match mapGet(ctorMap, adtName) {
+        Some((recAdt, vinfo)) if (recAdt == adtName && vinfo.tag == 0) -> {
+            let nOps = listLen(vinfo.fieldTypes);
+            if (nOps >= 1 && nOps <= 8 && all(vinfo.fieldTypes, ft -> match ft {
+                TyArr(_, _, _, retTy) -> !coIsEffNonL1RetTy(retTy) && !coTypeBlocksInline(ft),
+                _ -> false,
+            })) Some(nOps)
+            else None
+        },
+        _ -> None,
+    }
+
+def coIsNonL1EffOpEntry(entry: String): Bool =
+    strContains(entry, "eff_l3_")
+    || strContains(entry, "eff_cps")
+    || strContains(entry, "eff_ccoercek")
+
+def coTermConstructsL1EffRec(tm: TaggedTerm, ctorMap: Map String (String, VariantInfo)): Bool = match tm.tnode {
+    TmMakeData(adtName, 0, _, _, _) -> match coIsPureL1EffRecAdt(ctorMap, adtName) {
+        Some(_) -> true,
+        None -> false,
+    },
+    _ -> anyChild(tm, c -> coTermConstructsL1EffRec(c, ctorMap)),
+}
+
+def coFnConstructsL1EffRecCached(cctx: CombOptCtx, fd: FunDef): Bool =
+    match mapGet(cctx.coEffCtorCache, fd.fnName) {
+        Some(v) -> v,
+        None -> {
+            let v = coTermConstructsL1EffRec(fd.fnBody, cctx.coCtorMap);
+            mapInsert(cctx.coEffCtorCache, fd.fnName, v);
+            v
+        },
+    }
+
+def coVarIsHeapEv(v: String, cenv: CoEnv): Bool =
+    strStartsWith(v, "$ev$heap$") || strStartsWith(coResolveAlias(cenv, v), "$ev$heap$")
+
+def coResolveKnownL1EffRec(
+    argTm: TaggedTerm,
+    adtName: String,
+    expectedOps: Int,
+    cenv: CoEnv,
+    cctx: CombOptCtx
+): Option CoEffRecSpec = match coResolveTermKnownVal(argTm, cenv) {
+    Some(CoValData(dataAdt, 0, fieldTms, fieldTys, targs))
+        if (dataAdt == adtName
+            && listLen(fieldTms) == expectedOps
+            && listLen(fieldTys) == expectedOps
+            && !coTypeListBlocksOpt(fieldTys)
+            && !coTypeListBlocksOpt(targs)) -> {
+        let isHeap = cell (match argTm.tnode {
+            TmVar(v) -> coVarIsHeapEv(v, cenv),
+            _ -> false,
+        });
+        let ok = cell true;
+        let opsRev: Cell (List CoEffOpSpec) = cell Nil;
+        let slotsRev: Cell (List (String, Scheme)) = cell Nil;
+        let slotByVar: Map String (Int, Scheme) = mapNew();
+        let nextSlot = cell 0;
+        forEach(fieldTms, (ftm: TaggedTerm) -> if (@ok) {
+            match ftm.tnode {
+                TmVar(fv) if (coVarIsHeapEv(fv, cenv)) -> isHeap <- true,
+                _ -> (),
+            };
+            match coResolveKnownArgClosure(ftm, cenv, cctx) {
+                None -> ok <- false,
+                Some((cls, clsFd)) ->
+                    if (
+                        coIsNonL1EffOpEntry(cls.clsEntry)
+                        || coTypeBlocksInline(schemeBody(clsFd.fnScm))
+                        || coVarDeclsBlockInline(clsFd.fnFvs)
+                        || coVarDeclsBlockInline(clsFd.fnParams)
+                    ) {
+                        ok <- false
+                    } else {
+                        let (canonEntry, canonFd) = match mapGet(cctx.coEffOpOrigin, cls.clsEntry) {
+                            Some(origNm) -> match mapGet(cctx.coFns, origNm) {
+                                Some(ofd) if (listLen(ofd.fnFvs) == listLen(cls.clsFvs)
+                                    && listLen(ofd.fnParams) == listLen(clsFd.fnParams)
+                                    && !coIsNonL1EffOpEntry(origNm)) -> (origNm, ofd),
+                                _ -> (cls.clsEntry, clsFd),
+                            },
+                            None -> (cls.clsEntry, clsFd),
+                        };
+                        let opSlotIdxsRev: Cell (List Int) = cell Nil;
+                        forEachZip(canonFd.fnFvs, cls.clsFvs, (fvd: VarDecl, callerFv: String) -> if (@ok) {
+                            let rv = coResolveAlias(cenv, callerFv);
+                            if (!coEnvHasVar(cenv, rv)) {
+                                ok <- false
+                            } else match mapGet(slotByVar, rv) {
+                                Some((existingIdx, existingScm)) if (typesEqMod(schemeBody(existingScm), schemeBody(fvd.vscm))) ->
+                                    opSlotIdxsRev <- Cons(existingIdx, @opSlotIdxsRev),
+                                _ -> {
+                                    let idx = @nextSlot;
+                                    if (idx >= 12) {
+                                        ok <- false
+                                    } else {
+                                        nextSlot <- idx + 1;
+                                        if (!mapContains(slotByVar, rv)) mapInsert(slotByVar, rv, (idx, fvd.vscm));
+                                        slotsRev <- Cons((rv, fvd.vscm), @slotsRev);
+                                        opSlotIdxsRev <- Cons(idx, @opSlotIdxsRev)
+                                    }
+                                },
+                            }
+                        });
+                        if (@ok) {
+                            opsRev <- Cons(CoEffOpSpec {
+                                ceoCanonEntry: canonEntry,
+                                ceoClsFd: canonFd,
+                                ceoSlotIdxs: listRev(@opSlotIdxsRev),
+                            }, @opsRev)
+                        }
+                    },
+            }
+        });
+        if (@ok) {
+            Some(CoEffRecSpec {
+                cerAdtName: adtName,
+                cerFieldTys: fieldTys,
+                cerTargs: targs,
+                cerIsHeap: @isHeap,
+                cerOps: listRev(@opsRev),
+                cerSlots: listRev(@slotsRev),
+            })
+        } else None
+    },
+    _ -> None,
+}
+
+def coHasKnownL1EffRecArg(
+    params: List VarDecl,
+    args: List TaggedTerm,
+    cenv: CoEnv,
+    cctx: CombOptCtx
+): Bool = match (params, args) {
+    (Cons(p, pr), Cons(a, ar)) -> {
+        let hit = match schemeBody(p.vscm) {
+            TyCon(adtName) -> match coIsPureL1EffRecAdt(cctx.coCtorMap, adtName) {
+                Some(nOps) -> match coResolveKnownL1EffRec(a, adtName, nOps, cenv, cctx) {
+                    Some(_) -> true,
+                    None -> false,
+                },
+                None -> false,
+            },
+            _ -> false,
+        };
+        hit || coHasKnownL1EffRecArg(pr, ar, cenv, cctx)
+    },
+    _ -> false,
+}
+
+def coEffRecSpecKeyPart(paramIdx: Int, spec: CoEffRecSpec): String = {
+    let opKeys = listMap(spec.cerOps, (op: CoEffOpSpec) -> {
+        let idxStrs = listMap(op.ceoSlotIdxs, (si: Int) -> intToStr(si));
+        op.ceoCanonEntry + "[" + strJoin(idxStrs, ",") + "]"
+    });
+    intToStr(paramIdx) + ":E(" + (if (spec.cerIsHeap) "H:" else "") + spec.cerAdtName + ":" + strJoin(opKeys, ";") + ")"
+}
+
+def coSelfCallMatchesEffSpecVars(
+    args: List TaggedTerm,
+    expansions: List (Option (String, List TaggedTerm))
+): Bool = match (args, expansions) {
+    (Nil, Nil) -> true,
+    (Cons(a, ra), Cons(expOpt, re)) -> {
+        let ok = match expOpt {
+            None -> true,
+            Some((expectedEvVar, _)) -> match a.tnode {
+                TmVar(v) -> v == expectedEvVar,
+                _ -> false,
+            },
+        };
+        ok && coSelfCallMatchesEffSpecVars(ra, re)
+    },
+    _ -> false,
+}
+
+def coRewriteEffRecSelfCalls(
+    tm: TaggedTerm,
+    origFnName: String,
+    specFnName: String,
+    specScm: Scheme,
+    selfExpansions: List (Option (String, List TaggedTerm))
+): TaggedTerm = match tm.tnode {
+    TmApplyDir(vd, args) -> {
+        let args2 = listMap(args, a -> coRewriteEffRecSelfCalls(a, origFnName, specFnName, specScm, selfExpansions));
+        let nd = if (
+            vd.vname == origFnName
+            && listLen(args2) == listLen(selfExpansions)
+            && coSelfCallMatchesEffSpecVars(args2, selfExpansions)
+        ) {
+            let newArgsRev: Cell (List TaggedTerm) = cell Nil;
+            forEachZip(args2, selfExpansions, (a: TaggedTerm, expOpt: Option (String, List TaggedTerm)) -> match expOpt {
+                None -> newArgsRev <- Cons(a, @newArgsRev),
+                Some((_, slotTerms)) -> forEach(slotTerms, st -> newArgsRev <- Cons(st, @newArgsRev)),
+            });
+            TmApplyDir(VarDecl { vname: specFnName, vscm: specScm }, listRev(@newArgsRev))
+        } else TmApplyDir(vd, args2);
+        TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: nd }
+    },
+    _ -> mapChildren(tm, c -> coRewriteEffRecSelfCalls(c, origFnName, specFnName, specScm, selfExpansions)),
+}
+
+def coCountEffSpecTags(name: String): Int = {
+    let n = strLen(name);
+    let i = cell 0;
+    let cnt = cell 0;
+    while (@i < n) {
+        match strIndexOfByte(name, 36, @i) {
+            None -> i <- n,
+            Some(pos) -> {
+                if (pos + 9 <= n && strSlice(name, pos, pos + 9) == "$effspec$") {
+                    cnt <- @cnt + 1;
+                    i <- pos + 9
+                } else {
+                    i <- pos + 1
+                }
+            },
+        }
+    };
+    @cnt
+}
+
+def coTrySpecializeEffRecCall(
+    cctx: CombOptCtx,
+    callerName: String,
+    targetFd: FunDef,
+    callArgs: List TaggedTerm,
+    cenv: CoEnv,
+    cExportSet: Map String Bool,
+    sp: Span,
+    resScm: Scheme
+): Option TaggedTerm =
+    if (
+        listLen(targetFd.fnParams) != listLen(callArgs)
+        || (match targetFd.fnFvs { Cons(_, _) -> true, Nil -> false })
+        || targetFd.fnName == "main"
+        || strStartsWith(targetFd.fnName, "__ctor_")
+        || mapContains(cExportSet, targetFd.fnName)
+        || mapContains(cctx.coSkipFns, callerName)
+        || mapContains(cctx.coSkipFns, targetFd.fnName)
+        || coCountEffSpecTags(targetFd.fnName) >= 4
+        || typeBlocksOpt(schemeBody(targetFd.fnScm))
+        || coTypeBlocksInline(schemeBody(targetFd.fnScm))
+        || coVarDeclsBlockInline(targetFd.fnParams)
+        || !distinctParams(targetFd.fnParams)
+        || !typesEqMod(schemeBody(resScm), schemeBody(targetFd.fnBody.tscm))
+        || !coInlineParamsMatchArgs(targetFd.fnParams, callArgs)
+    ) None
+    else {
+        let choicesRev: Cell (List (Option CoEffRecSpec)) = cell Nil;
+        let keyPartsRev: Cell (List String) = cell Nil;
+        let anySpec = cell false;
+        let totalSpecParams = cell 0;
+        let idx = cell 0;
+        forEachZip(targetFd.fnParams, callArgs, (pvd: VarDecl, argTm: TaggedTerm) -> {
+            let i = @idx;
+            let hitOpt: Option CoEffRecSpec = match schemeBody(pvd.vscm) {
+                TyCon(adtName) -> match coIsPureL1EffRecAdt(cctx.coCtorMap, adtName) {
+                    Some(nOps) -> coResolveKnownL1EffRec(argTm, adtName, nOps, cenv, cctx),
+                    None -> None,
+                },
+                _ -> None,
+            };
+            match hitOpt {
+                Some(spec) -> {
+                    anySpec <- true;
+                    choicesRev <- Cons(Some(spec), @choicesRev);
+                    keyPartsRev <- Cons(coEffRecSpecKeyPart(i, spec), @keyPartsRev);
+                    totalSpecParams <- @totalSpecParams + listLen(spec.cerSlots)
+                },
+                None -> {
+                    choicesRev <- Cons(None, @choicesRev);
+                    keyPartsRev <- Cons("-", @keyPartsRev);
+                    totalSpecParams <- @totalSpecParams + 1
+                },
+            };
+            idx <- i + 1
+        });
+        if (!@anySpec || @totalSpecParams > 32) None
+        else {
+            let choices = listRev(@choicesRev);
+            let specKey = "$eff$" + targetFd.fnName + "|" + strJoin(listRev(@keyPartsRev), ",");
+            let siteArgsRev: Cell (List TaggedTerm) = cell Nil;
+            forEachZip(choices, callArgs, (chOpt: Option CoEffRecSpec, origArg: TaggedTerm) -> match chOpt {
+                None -> siteArgsRev <- Cons(origArg, @siteArgsRev),
+                Some(spec) -> forEach(spec.cerSlots, (entry: (String, Scheme)) -> {
+                    let (callerVar, slotScm) = entry;
+                    siteArgsRev <- Cons(TaggedTerm { tspan: sp, tscm: slotScm, tnode: TmVar(callerVar) }, @siteArgsRev)
+                }),
+            });
+            let siteArgs = listRev(@siteArgsRev);
+            match mapGet(cctx.coSpecMap, specKey) {
+                Some(existingSpecFn) -> match mapGet(cctx.coFns, existingSpecFn) {
+                    Some(sfd) -> Some(TaggedTerm {
+                        tspan: sp,
+                        tscm: resScm,
+                        tnode: TmApplyDir(VarDecl { vname: existingSpecFn, vscm: sfd.fnScm }, siteArgs),
+                    }),
+                    None -> None,
+                },
+                None -> {
+                    let perFnCnt = match mapGet(cctx.coEffSpecPerFn, targetFd.fnName) { Some(n) -> n, None -> 0 };
+                    let maxPerFn = if (cctx.coCompact) 2 else 8;
+                    let maxTotal = if (cctx.coCompact) 16 else 384;
+                    let maxNodes = if (cctx.coCompact) 96 else 400;
+                    let inProdFlatten = match @cctx.coProdState { Some(_) -> true, None -> false };
+                    let budgetOk =
+                        !inProdFlatten
+                        && !mapContains(cctx.coActiveEffSpecs, targetFd.fnName)
+                        && @cctx.coEffSpecDepth < 16
+                        && perFnCnt < maxPerFn
+                        && @cctx.coEffSpecCount < maxTotal
+                        && termAndPatNodesWithin(targetFd.fnBody, maxNodes)
+                        && termPatNodesWithin(targetFd.fnBody, 128);
+                    if (!budgetOk) None
+                    else {
+                        let specParamsRev: Cell (List VarDecl) = cell Nil;
+                        let cloneEnvRev: Cell (List (String, String)) = cell Nil;
+                        let selfExpansionsRev: Cell (List (Option (String, List TaggedTerm))) = cell Nil;
+                        let wrapperClsRev: Cell (List (VarDecl, ClosureSpec)) = cell Nil;
+                        let wrapperLetRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
+                        let cloneFailed = cell false;
+
+                        forEachZip(targetFd.fnParams, choices, (pvd: VarDecl, chOpt: Option CoEffRecSpec) -> if (!@cloneFailed) match chOpt {
+                            None -> {
+                                let np = coFreshBinder(cctx, pvd.vname);
+                                cloneEnvRev <- Cons((pvd.vname, np), @cloneEnvRev);
+                                specParamsRev <- Cons(VarDecl { vname: np, vscm: pvd.vscm }, @specParamsRev);
+                                selfExpansionsRev <- Cons(None, @selfExpansionsRev)
+                            },
+                            Some(spec) -> {
+                                let evVarName = coFreshBinder(cctx, if (spec.cerIsHeap) "$ev$heap$spec" else pvd.vname);
+                                cloneEnvRev <- Cons((pvd.vname, evVarName), @cloneEnvRev);
+                                let slotParamVec: Vec String = vecNew();
+                                let slotTermsRev: Cell (List TaggedTerm) = cell Nil;
+                                forEach(spec.cerSlots, (entry: (String, Scheme)) -> {
+                                    let (_, slotScm) = entry;
+                                    let spNm = coFreshBinder(cctx, "evfv");
+                                    vecPush(slotParamVec, spNm);
+                                    specParamsRev <- Cons(VarDecl { vname: spNm, vscm: slotScm }, @specParamsRev);
+                                    slotTermsRev <- Cons(TaggedTerm {
+                                        tspan: targetFd.fnSpan,
+                                        tscm: slotScm,
+                                        tnode: TmVar(spNm),
+                                    }, @slotTermsRev)
+                                });
+                                selfExpansionsRev <- Cons(Some((evVarName, listRev(@slotTermsRev))), @selfExpansionsRev);
+                                let opFieldTmsRev: Cell (List TaggedTerm) = cell Nil;
+                                forEachZip(spec.cerOps, spec.cerFieldTys, (op: CoEffOpSpec, fty: Type) -> if (!@cloneFailed) {
+                                    let opVarName = coFreshBinder(cctx, if (spec.cerIsHeap) "$ev$heap$op" else "eff_op");
+                                    let opScm = ScmMono(fty);
+                                    let opClsSpec = match op.ceoClsFd.fnFvs {
+                                        Nil -> ClosureSpec { clsEntry: op.ceoCanonEntry, clsFvs: Nil },
+                                        _ -> {
+                                            let fvMapEnvRev: Cell (List (String, String)) = cell Nil;
+                                            forEachZip(op.ceoClsFd.fnFvs, op.ceoSlotIdxs, (fvd: VarDecl, si: Int) -> {
+                                                let mappedNm = vecGetOr(slotParamVec, si, "");
+                                                fvMapEnvRev <- Cons((fvd.vname, mappedNm), @fvMapEnvRev)
+                                            });
+                                            let origFvsList = mapVarDeclNames(op.ceoClsFd.fnFvs);
+                                            match coCloneClosureEntryForEnv(cctx, op.ceoCanonEntry, origFvsList, @fvMapEnvRev, targetFd.fnSpan) {
+                                                Some((ne, nfvs)) -> {
+                                                    if (ne != op.ceoCanonEntry && listLen(nfvs) == listLen(op.ceoClsFd.fnFvs)) {
+                                                        mapInsert(cctx.coEffOpOrigin, ne, op.ceoCanonEntry)
+                                                    };
+                                                    ClosureSpec { clsEntry: ne, clsFvs: nfvs }
+                                                },
+                                                None -> {
+                                                    cloneFailed <- true;
+                                                    ClosureSpec { clsEntry: op.ceoCanonEntry, clsFvs: Nil }
+                                                },
+                                            }
+                                        },
+                                    };
+                                    wrapperClsRev <- Cons((VarDecl { vname: opVarName, vscm: opScm }, opClsSpec), @wrapperClsRev);
+                                    opFieldTmsRev <- Cons(TaggedTerm {
+                                        tspan: targetFd.fnSpan,
+                                        tscm: opScm,
+                                        tnode: TmVar(opVarName),
+                                    }, @opFieldTmsRev)
+                                });
+                                let evRhs = TaggedTerm {
+                                    tspan: targetFd.fnSpan,
+                                    tscm: pvd.vscm,
+                                    tnode: TmMakeData(spec.cerAdtName, 0, listRev(@opFieldTmsRev), spec.cerFieldTys, spec.cerTargs),
+                                };
+                                wrapperLetRev <- Cons((VarDecl { vname: evVarName, vscm: pvd.vscm }, evRhs), @wrapperLetRev)
+                            },
+                        });
+
+                        if (@cloneFailed) None
+                        else match tryCloneTermWithClosures(coCloneClosureEnv(cctx), targetFd.fnBody, @cloneEnvRev, targetFd.fnSpan) {
+                            None -> None,
+                            Some(clonedRaw) -> {
+                                let specParams = listRev(@specParamsRev);
+                                let retTy = schemeBody(targetFd.fnBody.tscm);
+                                let specScm = ScmMono(TyArr(TyVoid, TyVoid, mapVarDeclTypes(specParams), retTy));
+                                let specName = coAllocUniqueFnName(cctx, targetFd.fnName, "$effspec$");
+                                cctx.coEffSpecCount <- @cctx.coEffSpecCount + 1;
+                                mapInsert(cctx.coEffSpecPerFn, targetFd.fnName, perFnCnt + 1);
+                                cctx.coStats.hsEffSpec <- @cctx.coStats.hsEffSpec + 1;
+                                mapInsert(cctx.coSpecMap, specKey, specName);
+
+                                let rewrittenSelf = coRewriteEffRecSelfCalls(
+                                    clonedRaw,
+                                    targetFd.fnName,
+                                    specName,
+                                    specScm,
+                                    listRev(@selfExpansionsRev)
+                                );
+                                let bodyWithEvLets = foldl(@wrapperLetRev, rewrittenSelf, (acc, entry) -> {
+                                    let (evVd, evRhs) = entry;
+                                    TaggedTerm {
+                                        tspan: targetFd.fnSpan,
+                                        tscm: targetFd.fnBody.tscm,
+                                        tnode: TmLet(evVd, evRhs, acc),
+                                    }
+                                });
+                                let wrappedBody = foldl(@wrapperClsRev, bodyWithEvLets, (acc, entry) -> {
+                                    let (wvd, wspec) = entry;
+                                    TaggedTerm {
+                                        tspan: targetFd.fnSpan,
+                                        tscm: targetFd.fnBody.tscm,
+                                        tnode: TmMakeCls(wvd, wspec, acc),
+                                    }
+                                });
+
+                                let placeholderFd = FunDef {
+                                    fnName: specName,
+                                    fnSpan: targetFd.fnSpan,
+                                    fnScm: specScm,
+                                    fnParams: specParams,
+                                    fnFvs: Nil,
+                                    fnBody: wrappedBody,
+                                };
+                                coRegisterFn(cctx, placeholderFd);
+
+                                mapInsert(cctx.coActiveEffSpecs, targetFd.fnName, true);
+                                cctx.coEffSpecDepth <- @cctx.coEffSpecDepth + 1;
+                                let optSpecBody = coOptimizeSynthBody(
+                                    cctx, specName, specParams, Nil, wrappedBody, cExportSet, 1, false
+                                );
+                                cctx.coEffSpecDepth <- @cctx.coEffSpecDepth - 1;
+                                let _ = mapRemove(cctx.coActiveEffSpecs, targetFd.fnName);
+                                coRegisterFn(cctx, withFunBody(placeholderFd, optSpecBody));
+
+                                Some(TaggedTerm {
+                                    tspan: sp,
+                                    tscm: resScm,
+                                    tnode: TmApplyDir(VarDecl { vname: specName, vscm: specScm }, siteArgs),
+                                })
+                            },
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+def coTrySpecializeEffRecCallOnTerm(
+    cctx: CombOptCtx,
+    callerName: String,
+    callTm: TaggedTerm,
+    cenv: CoEnv,
+    cExportSet: Map String Bool,
+    sp: Span,
+    resScm: Scheme
+): TaggedTerm = match callTm.tnode {
+    TmApplyDir(vd, args) -> match mapGet(cctx.coFns, vd.vname) {
+        Some(targetFd) -> match coTrySpecializeEffRecCall(cctx, callerName, targetFd, args, cenv, cExportSet, sp, resScm) {
+            Some(specCall) -> specCall,
+            None -> callTm,
+        },
+        None -> callTm,
+    },
+    _ -> callTm,
+}
+
 def coTryExpandListHofLoop(
     cctx: CombOptCtx,
     callerName: String,
@@ -2328,8 +2848,9 @@ def coTryPropagateClosureCaptures(
                     match mapGet(cenv.ceKnownCls, rv) {
                         Some(icls) if (!listContainsStr(icls.clsFvs, rv)) -> true,
                         _ -> match mapGet(cenv.ceKnownVals, rv) {
-                            Some(CoValData(_, _, dFs, dFtys, dTargs))
-                                if (listLen(dFs) <= 4 && !coTypeListBlocksOpt(dFtys) && !coTypeListBlocksOpt(dTargs)) -> true,
+                            Some(CoValData(dAdt, _, dFs, dFtys, dTargs))
+                                if ((listLen(dFs) <= 4 || (match coIsPureL1EffRecAdt(cctx.coCtorMap, dAdt) { Some(_) -> listLen(dFs) <= 8, None -> false }))
+                                    && !coTypeListBlocksOpt(dFtys) && !coTypeListBlocksOpt(dTargs)) -> true,
                             _ -> false,
                         },
                     }
@@ -2382,14 +2903,17 @@ def coTryPropagateClosureCaptures(
                             Some(innerBoundNm) -> cloneEnvRev <- Cons((fvd.vname, innerBoundNm), @cloneEnvRev),
                             None -> match mapGet(cenv.ceKnownVals, rv) {
                                 Some(CoValData(dAdt, dTag, dFs, dFtys, dTargs))
-                                    if (listLen(dFs) <= 4 && !coTypeListBlocksOpt(dFtys) && !coTypeListBlocksOpt(dTargs)) -> {
-                                    let innerDataNm = coFreshBinder(cctx, fvd.vname);
+                                    if ((listLen(dFs) <= 4 || (match coIsPureL1EffRecAdt(cctx.coCtorMap, dAdt) { Some(_) -> listLen(dFs) <= 8, None -> false }))
+                                        && !coTypeListBlocksOpt(dFtys) && !coTypeListBlocksOpt(dTargs)) -> {
+                                    let isHeapData = strStartsWith(rv, "$ev$heap$");
+                                    let innerDataNm = coFreshBinder(cctx, if (isHeapData) "$ev$heap$cp" else fvd.vname);
                                     cloneEnvRev <- Cons((fvd.vname, innerDataNm), @cloneEnvRev);
                                     let newFields = listMap(dFs, (ftm: TaggedTerm) -> match ftm.tnode {
                                         TmVar(fvField) -> {
                                             let rvf = coResolveAlias(cenv, fvField);
                                             addCapturedCallerVar(rvf, ftm.tscm);
-                                            let fieldVar = match tryPropagateKnownCls(rvf, rvf, ftm.tscm) {
+                                            let subHint = if (isHeapData || strStartsWith(rvf, "$ev$heap$")) "$ev$heap$op" else rvf;
+                                            let fieldVar = match tryPropagateKnownCls(rvf, subHint, ftm.tscm) {
                                                 Some(subClsNm) -> subClsNm,
                                                 None -> rvf,
                                             };
@@ -2991,6 +3515,7 @@ def coMakeProdOps(
                 });
                 let _ = mapRemove(cctx.coShallowBodyCache, ufn);
                 let _ = mapRemove(cctx.coShallowParamCache, ufn);
+                let _ = mapRemove(cctx.coEffCtorCache, ufn);
                 ()
             });
             forEach(@pf.pfUndoReserved, urn -> { let _ = mapRemove(cctx.coReservedSyms, urn); () });
@@ -3219,7 +3744,7 @@ def coOptTerm(
                     _ -> None,
                 };
                 match devirtOpt {
-                    Some(resTm) -> resTm,
+                    Some(resTm) -> coTrySpecializeEffRecCallOnTerm(cctx, callerName, resTm, cenv, cExportSet, sp, sc),
                     None -> TaggedTerm { tspan: sp, tscm: sc, tnode: TmApplyCls(callee1, args1) },
                 }
             };
@@ -3278,8 +3803,11 @@ def coOptTerm(
                         match loopExpOpt {
                             Some(expanded) -> expanded,
                             None -> match coTrySpecializeHofLoop(cctx, calleeFd, args1, cenv, cExportSet, sp, sc, false) {
-                                Some(specCall) -> specCall,
-                                None -> TaggedTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(vd, args1) },
+                                Some(specCall) -> coTrySpecializeEffRecCallOnTerm(cctx, callerName, specCall, cenv, cExportSet, sp, sc),
+                                None -> match coTrySpecializeEffRecCall(cctx, callerName, calleeFd, args1, cenv, cExportSet, sp, sc) {
+                                    Some(effSpecCall) -> effSpecCall,
+                                    None -> TaggedTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(vd, args1) },
+                                },
                             },
                         }
                     } else {
@@ -3291,6 +3819,19 @@ def coOptTerm(
                             && depth < maxD
                             && termAndPatNodesWithin(calleeFd.fnBody, 64)
                             && coHasSmallKnownClosureArg(calleeFd.fnParams, args1, calleeFd.fnBody, cenv, cctx);
+                        let hasKnownEffRec =
+                            !cctx.coCompact
+                            && inlCnt < 144
+                            && depth < maxD
+                            && termAndPatNodesWithin(calleeFd.fnBody, 64)
+                            && coHasKnownL1EffRecArg(calleeFd.fnParams, args1, cenv, cctx);
+                        let isL1HandlerComb =
+                            !cctx.coCompact
+                            && inlCnt < 144
+                            && depth < maxD
+                            && termAndPatNodesWithin(calleeFd.fnBody, 96)
+                            && coHasAnyKnownClosureArg(calleeFd.fnParams, args1, cenv, cctx)
+                            && coFnConstructsL1EffRecCached(cctx, calleeFd);
                         let retIsResultOrOpt = match schemeBody(sc) {
                             TyComp(TyCon(h), _) -> h == "Option" || h == "std.option.Option",
                             TyComp(TyComp(TyCon(h), _), _) -> h == "Result" || h == "std.result.Result",
@@ -3312,11 +3853,13 @@ def coOptTerm(
                         };
                         let maxDirCost =
                             if (cctx.coCompact) 8
+                            else if (isL1HandlerComb) 64
                             else if (retIsResultOrOpt && inMatchScrut && coTermDirectlyProducesCtor(calleeFd.fnBody)) 56
+                            else if (hasKnownEffRec) 36
                             else if ((hasSmallCls && termAndPatNodesWithin(calleeFd.fnBody, 48)) || isStdContainerAccessor) 32
                             else 28;
                         let calleeSmallCost =
-                            if (hasSmallCls) {
+                            if (hasSmallCls || hasKnownEffRec) {
                                 let c = coCombinatorTermCost(calleeFd.fnBody, cctx.coExterns);
                                 c >= 1 && c <= 16
                             } else false;
@@ -3351,21 +3894,29 @@ def coOptTerm(
                                     coTrySpecializeHofLoop(cctx, calleeFd, args1, cenv, cExportSet, sp, sc, false)
                                 } else None;
                             match whileSpecOpt {
-                                Some(specCall) -> specCall,
-                                None ->
-                                    if (
-                                        !mapContains(cctx.coSkipFns, callerName)
-                                        && !mapContains(cctx.coSkipFns, calleeFd.fnName)
-                                        && calleeFd.fnName != "main"
-                                        && !strStartsWith(calleeFd.fnName, "__ctor_")
-                                    ) {
-                                        match coTrySpecializeHofLoop(cctx, calleeFd, args1, cenv, cExportSet, sp, sc, true) {
-                                            Some(specCall) -> specCall,
+                                Some(specCall) -> coTrySpecializeEffRecCallOnTerm(cctx, callerName, specCall, cenv, cExportSet, sp, sc),
+                                None -> {
+                                    let dispSpecOpt =
+                                        if (
+                                            !mapContains(cctx.coSkipFns, callerName)
+                                            && !mapContains(cctx.coSkipFns, calleeFd.fnName)
+                                            && calleeFd.fnName != "main"
+                                            && !strStartsWith(calleeFd.fnName, "__ctor_")
+                                        ) coTrySpecializeHofLoop(cctx, calleeFd, args1, cenv, cExportSet, sp, sc, true)
+                                        else None;
+                                    match dispSpecOpt {
+                                        Some(specCall) -> coTrySpecializeEffRecCallOnTerm(cctx, callerName, specCall, cenv, cExportSet, sp, sc),
+                                        None -> match coTrySpecializeEffRecCall(cctx, callerName, calleeFd, args1, cenv, cExportSet, sp, sc) {
+                                            Some(effSpecCall) -> effSpecCall,
                                             None -> TaggedTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(vd, args1) },
-                                        }
-                                    } else {
-                                        TaggedTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(vd, args1) }
-                                    },
+                                        },
+                                    }
+                                },
+                            }
+                        } else if (match calleeFd.fnFvs { Nil -> true, _ -> false }) {
+                            match coTrySpecializeEffRecCall(cctx, callerName, calleeFd, args1, cenv, cExportSet, sp, sc) {
+                                Some(effSpecCall) -> effSpecCall,
+                                None -> TaggedTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(vd, args1) },
                             }
                         } else {
                             TaggedTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(vd, args1) }
@@ -3506,6 +4057,7 @@ pub def optimizeCoreCombinatorsWithLabels(
         coSccEpoch: cell 0,
         coShallowBodyCache: mapNew(),
         coShallowParamCache: mapNew(),
+        coEffCtorCache: mapNew(),
         coNewNamesRev: cell Nil,
         coExterns: externs,
         coCtorMap: ctorMap,
@@ -3516,6 +4068,11 @@ pub def optimizeCoreCombinatorsWithLabels(
         coSpecCount: cell 0,
         coDispatchSpecCount: cell 0,
         coDispatchSubSpecCount: cell 0,
+        coEffSpecCount: cell 0,
+        coEffSpecPerFn: mapNew(),
+        coActiveEffSpecs: mapNew(),
+        coEffSpecDepth: cell 0,
+        coEffOpOrigin: mapNew(),
         coInDispatchSpec: cell false,
         coInMatchScrut: cell false,
         coFnInlines: cell 0,
@@ -3529,6 +4086,7 @@ pub def optimizeCoreCombinatorsWithLabels(
             hsHofInlined: cell 0,
             hsHofSpec: cell 0,
             hsDispatchSpec: cell 0,
+            hsEffSpec: cell 0,
             hsLoopExpanded: cell 0,
             hsCaptureProp: cell 0,
         },
@@ -3594,6 +4152,7 @@ pub def optimizeCoreCombinatorsWithLabels(
                 + " hof_inlined=" + intToStr(@st.hsHofInlined)
                 + " hof_spec=" + intToStr(@st.hsHofSpec)
                 + " dispatch_spec=" + intToStr(@st.hsDispatchSpec)
+                + " eff_spec=" + intToStr(@st.hsEffSpec)
                 + " loop_expanded=" + intToStr(@st.hsLoopExpanded)
                 + " capture_prop=" + intToStr(@st.hsCaptureProp)
             )

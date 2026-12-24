@@ -1403,12 +1403,11 @@ def call_has_noinline(call_line, noinline_attrs):
 pre_ni = parse_noinline_attrs(pre_ir)
 opt_ni = parse_noinline_attrs(opt_ir)
 
-m_loop = re.search(r'^(define [^\n]*@"?__sdr_fn_hotStateLoop"?\([^\n]*\{(?:.*?)^\})', pre_ir, re.M | re.S)
+m_loop = re.search(r'^(define [^\n]*@"?__sdr_fn_hotStateLoop(?:\$effspec\$\d+)*"?\([^\n]*\{(?:.*?)^\})', pre_ir, re.M | re.S)
 assert m_loop, "missing @__sdr_fn_hotStateLoop in l1_exported_eff pre-O2 IR"
 body = m_loop.group(1)
 cls_calls = re.findall(r'call (?:i64|void) %\w+\([^\n]*', body)
-assert len(cls_calls) >= 2, f"expected >=2 L1 State closure calls in hotStateLoop:\n{body}"
-assert all(not call_has_noinline(c, pre_ni) for c in cls_calls), f"pure L1 State calls MUST NOT carry noinline:\n{cls_calls}"
+assert len(cls_calls) == 0, f"Wave E0 must devirtualize all L1 State closure calls in hotStateLoop:\n{body}"
 tlab_calls = re.findall(r'[^\n]*@__sdr_tlab_alloc_\w+[^\n]*', body)
 assert len(tlab_calls) >= 1, f"expected >=1 TLAB call in hotStateLoop:\n{body}"
 assert all(not call_has_noinline(c, pre_ni) for c in tlab_calls), f"pure L1 hotStateLoop TLAB calls MUST NOT carry noinline:\n{tlab_calls}"
@@ -1531,13 +1530,11 @@ import re, sys
 pre_ir = open(sys.argv[1], encoding="utf-8").read()
 opt_ir = open(sys.argv[2], encoding="utf-8").read()
 
-m_loop = re.search(r'^(define [^\n]*@"?__sdr_fn_hotStateLoop"?\([^\n]*\{(?:.*?)^\})', pre_ir, re.M | re.S)
+m_loop = re.search(r'^(define [^\n]*@"?__sdr_fn_hotStateLoop(?:\$effspec\$\d+)*"?\([^\n]*\{(?:.*?)^\})', pre_ir, re.M | re.S)
 assert m_loop, "missing @__sdr_fn_hotStateLoop in l1_fiber_eff pre-O2 IR"
 body = m_loop.group(1)
 cls_calls = re.findall(r'call (?:i64|void) %\w+\([^\n]*', body)
-assert len(cls_calls) >= 2 and all("noinline" not in c for c in cls_calls), (
-    f"pure L1 State calls inside Fiber program MUST NOT carry noinline:\n{body}"
-)
+assert len(cls_calls) == 0, f"Wave E0 must devirtualize all L1 State calls inside Fiber program:\n{body}"
 tlab_calls = re.findall(r'[^\n]*@__sdr_tlab_alloc_\w+[^\n]*', body)
 assert len(tlab_calls) >= 1 and all("noinline" not in c for c in tlab_calls), (
     f"pure L1 hotStateLoop TLAB calls inside Fiber program MUST NOT carry noinline:\n{body}"
@@ -1719,22 +1716,29 @@ pre_ir = open(sys.argv[1], encoding="utf-8").read()
 opt_ir = open(sys.argv[2], encoding="utf-8").read()
 order = sys.argv[3]
 
-m_loop = re.search(r'^(define [^\n]*@"?__sdr_fn_hotStateLoop"?\([^\n]*\{(?:.*?)^\})', pre_ir, re.M | re.S)
-assert m_loop, f"missing @__sdr_fn_hotStateLoop ({order})"
-body = m_loop.group(1)
-cls_calls = re.findall(r'call (?:i64|void) %\w+\([^\n]*', body)
-assert len(cls_calls) >= 2 and all("noinline" in c for c in cls_calls), (
-    f"suspending custom State handler MUST force noinline on State calls ({order}):\n{body}"
-)
-tlab_calls = re.findall(r'[^\n]*@__sdr_tlab_alloc_\w+[^\n]*', body)
-assert len(tlab_calls) >= 2 and all("noinline" in c for c in tlab_calls), (
-    f"suspending custom State handler MUST force noinline on TLAB calls ({order}):\n{body}"
-)
-m_opt = re.search(r'^(define [^\n]*@"?__sdr_fn_hotStateLoop"?\([^\n]*\{(?:.*?)^\})', opt_ir, re.M | re.S)
-assert m_opt, f"missing post-O2 @__sdr_fn_hotStateLoop ({order})"
-assert "@__sdr_tls_thread" not in m_opt.group(1) and "@llvm.threadlocal.address" not in m_opt.group(1), (
-    f"TLS leaked into hotStateLoop with suspending State handler ({order}):\n{m_opt.group(1)}"
-)
+pre_loops = re.findall(r'^(define [^\n]*@"?__sdr_fn_hotStateLoop(?:\$effspec\$\d+)*"?\([^\n]*\{(?:.*?)^\})', pre_ir, re.M | re.S)
+assert pre_loops, f"missing @__sdr_fn_hotStateLoop* ({order})"
+susp_pre = [fn for fn in pre_loops if "fiber_yield" in fn or "fiberYield" in fn]
+assert len(susp_pre) >= 1, f"expected suspending hotStateLoop specialization ({order}):\n{pre_loops}"
+for sfn in susp_pre:
+    tlab_calls = re.findall(r'[^\n]*@__sdr_tlab_alloc_\w+[^\n]*', sfn)
+    assert len(tlab_calls) >= 2 and all("noinline" in c for c in tlab_calls), (
+        f"suspending custom State handler MUST force noinline on TLAB calls ({order}):\n{sfn}"
+    )
+    assert "@__sdr_tls_thread" not in sfn and "@llvm.threadlocal.address" not in sfn, (
+        f"TLS leaked into suspending hotStateLoop specialization pre-O2 ({order}):\n{sfn}"
+    )
+
+opt_loops = re.findall(r'^(define [^\n]*@"?__sdr_fn_hotStateLoop(?:\$effspec\$\d+)*"?\([^\n]*\{(?:.*?)^\})', opt_ir, re.M | re.S)
+susp_opt = [fn for fn in opt_loops if "fiber_yield" in fn or "fiberYield" in fn]
+if not susp_opt:
+    # May inline into its spawning fiber lambda; verify every post-O2 function calling sdr_fiber_yield has zero TLS.
+    susp_opt = [fn for fn in re.findall(r'^(define [^\n]+\{(?:.*?)^\})', opt_ir, re.M | re.S) if "@sdr_fiber_yield" in fn]
+assert len(susp_opt) >= 1, f"missing post-O2 suspending hotStateLoop/caller ({order})"
+for sfn in susp_opt:
+    assert "@__sdr_tls_thread" not in sfn and "@llvm.threadlocal.address" not in sfn, (
+        f"TLS leaked into suspending hotStateLoop post-O2 ({order}):\n{sfn}"
+    )
 PYEOF
     "$SIDRA_BIN" --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" "$TMP_DIR/l1_susp_handler_${order}.sdr" -o "$TMP_DIR/l1_susp_handler_${order}$EXE_EXT"
     L1S_OUT="$("$TMP_DIR/l1_susp_handler_${order}$EXE_EXT")"

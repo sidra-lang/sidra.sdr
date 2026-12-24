@@ -1695,23 +1695,23 @@ EOF
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
 
-# 1. L1 `prodOnlyConc` must keep bare i64 return + nocapture evidence pointer (zero `$EffRes` / `depth`)
-m_conc = re.search(r"define internal [^\n]*@__sdr_fn_prodOnlyConc\([^\n]*", ir)
+# 1. L1 `prodOnlyConc` (or its Wave E0 `$effspec$`) must keep bare i64 return (zero `$EffRes` / `depth`)
+m_conc = re.search(r'define internal [^\n]*@"?__sdr_fn_prodOnlyConc(?:\$effspec\$\d+)*"?\([^\n]*', ir)
 assert m_conc, "missing prodOnlyConc in IR"
-assert "noundef i64 @__sdr_fn_prodOnlyConc(" in m_conc.group(0), f"prodOnlyConc degraded to $EffRes: {m_conc.group(0)}"
+assert "noundef i64 @" in m_conc.group(0), f"prodOnlyConc degraded to $EffRes: {m_conc.group(0)}"
 assert "{ i32," not in m_conc.group(0), f"prodOnlyConc returned tagged union: {m_conc.group(0)}"
 
-# 2. L1 `stepState` must stay bare i64 return alongside L2/L3 `stepState$eff$*`
-m_st = re.search(r"define internal [^\n]*@__sdr_fn_stepState\([^\n]*", ir)
-assert m_st, "missing L1 stepState in IR"
-assert "noundef i64 @__sdr_fn_stepState(" in m_st.group(0), f"L1 stepState degraded: {m_st.group(0)}"
+# 2. L1 `stepState` (inlined into `testStateL1` or specialized) must stay bare i64 return alongside L2/L3 `stepState$eff$*`
+m_st = re.search(r'define internal [^\n]*@"?__sdr_fn_(?:stepState(?:\$effspec\$\d+)*|testStateL1)"?\([^\n]*', ir)
+assert m_st, "missing L1 stepState/testStateL1 in IR"
+assert "noundef i64 @" in m_st.group(0), f"L1 stepState degraded: {m_st.group(0)}"
 
-# 3. Negative `$ev$heap$` control: `testRecStateWithHO` must stack-allocate handler closures (`alloca { ptr, { ptr } }`), zero masked heap alloc
+# 3. Negative `$ev$heap$` control: `testRecStateWithHO` must not heap-allocate handler closures (Wave E0 unpacks them completely; zero masked heap alloc)
 m_rec = re.search(r"define internal [^\n]*@__sdr_fn_testRecStateWithHO\([^\n]*\n(.*?\n)\}", ir, re.S)
 assert m_rec, "missing testRecStateWithHO in IR"
 rec_body = m_rec.group(1)
-assert len(re.findall(r"alloca \{ ptr, \{ ptr \} \}", rec_body)) >= 2, f"expected stack-allocated State handler closures:\n{rec_body}"
 assert "@__sdr_tlab_alloc_masked" not in rec_body, f"unexpected heap-allocated $ev$heap$ closure in pure L1 handler:\n{rec_body}"
+assert "alloca { ptr, { ptr } }" not in rec_body or "recState$effspec$" not in rec_body, f"unexpected leftover handler closures alongside $effspec$:\n{rec_body}"
 
 # 4. Pure L1 higher-order `testHoAsk` must fold to zero allocations (`add i64 %arg0, 42`)
 m_ask = re.search(r"define internal [^\n]*@__sdr_fn_testHoAsk\([^\n]*\n(.*?\n)\}", ir, re.S)
@@ -1858,8 +1858,8 @@ diff -u "$TMP_DIR/t06c_j1.ll" "$TMP_DIR/t06c_j4.ll"
 "$PYTHON" - "$TMP_DIR/t06c_j1.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
-m = re.search(r"define internal [^\n]*@__sdr_fn_stepState\([^\n]*", ir)
-assert m and "noundef i64 @__sdr_fn_stepState(" in m.group(0), f"L1 stepState degraded when L3 handler declared first: {m.group(0) if m else 'MISSING'}"
+m = re.search(r'define internal [^\n]*@"?__sdr_fn_(?:stepState(?:\$effspec\$\d+)*|hL1Second)"?\([^\n]*', ir)
+assert m and "noundef i64 @" in m.group(0) and "{ i32," not in m.group(0), f"L1 stepState/hL1Second degraded when L3 handler declared first: {m.group(0) if m else 'MISSING'}"
 PYEOF
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$TMP_DIR/t06c_order_l3_first.sdr" -o "$TMP_DIR/t06c_bin$EXE_EXT"
 assert_eq "t06c_order_indep_and_jobs" "15:19" "$("$TMP_DIR/t06c_bin$EXE_EXT")"
@@ -2052,8 +2052,8 @@ fi
 "$PYTHON" - "$TMP_DIR/t06d_o2.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
-m_st = re.search(r"define internal [^\n]*@__sdr_fn_stepState\([^\n]*", ir)
-assert m_st and "noundef i64 @__sdr_fn_stepState(" in m_st.group(0), f"Non-ADT L1 stepState degraded: {m_st.group(0) if m_st else 'MISSING'}"
+m_st = re.search(r'define internal [^\n]*@"?__sdr_fn_(?:stepState(?:\$effspec\$\d+)*|testStateL1)"?\([^\n]*', ir)
+assert m_st and "noundef i64 @" in m_st.group(0), f"Non-ADT L1 stepState degraded: {m_st.group(0) if m_st else 'MISSING'}"
 assert "{ i32," not in m_st.group(0), f"Non-ADT L1 stepState returned tagged union: {m_st.group(0)}"
 PYEOF
 echo "PASS [t06d_adt_effects_non_adt_l1_ir]"

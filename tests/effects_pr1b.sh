@@ -315,11 +315,15 @@ fi
 echo "PASS [t03_ir_clock_folded]"
 PASS=$((PASS + 1))
 
-if ! grep -A 10 "define .*@__sdr_fn_testPureState(" "$TMP_DIR/t03_ir.ll" | grep -q "alloca { ptr, { ptr } }"; then
-    echo "FAIL [t03_ir_state_stack_closures]: expected State handler closures to stack-allocate via escape.sdr" >&2
+if grep -A 20 "define .*@__sdr_fn_testPureState(" "$TMP_DIR/t03_ir.ll" | grep -q "alloca { ptr, { ptr } }\|@__sdr_tlab_alloc_masked"; then
+    echo "FAIL [t03_ir_state_unpacked]: expected Wave E0 to eliminate State handler closures in testPureState" >&2
     exit 1
 fi
-echo "PASS [t03_ir_state_stack_closures]"
+if ! grep -A 20 "define .*@__sdr_fn_testPureState(" "$TMP_DIR/t03_ir.ll" | grep -q 'countUp\$effspec\$'; then
+    echo "FAIL [t03_ir_state_unpacked]: expected testPureState to call specialized countUp\$effspec\$" >&2
+    exit 1
+fi
+echo "PASS [t03_ir_state_unpacked]"
 PASS=$((PASS + 1))
 
 # ============================================================================
