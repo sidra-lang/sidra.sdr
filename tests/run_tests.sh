@@ -2786,7 +2786,45 @@ if ! grep -q "Cannot derive method 'describe' of concept 'Bad': parameter #2 has
     exit 1
 fi
 
-# 31. Agent Tooling: `sidra guide`, `sidra doc`, `sidra check` (--json), & `file:line:col` Caret Diagnostics
+# 31. Agent Tooling: `sidra version` / `--version` / `-V`, `sidra guide`, `sidra doc`, `sidra check` (--json), & `file:line:col` Caret Diagnostics
+EXPECTED_VER="$("$PYTHON" -c 'import re, pathlib; s = pathlib.Path("src/sidra.sdr").read_text(encoding="utf-8"); m = re.search(r"def sidraVersionString\(\): String = \{.*?None -> \"([^\"]+)\"", s, re.S); print(m.group(1))')"
+VER_LONG="$("$SIDRA_BIN" --version)"
+VER_SHORT="$("$SIDRA_BIN" -V)"
+VER_SUB="$("$SIDRA_BIN" version)"
+if [ "$VER_LONG" != "sidra $EXPECTED_VER" ] || [ "$VER_SHORT" != "sidra $EXPECTED_VER" ] || [ "$VER_SUB" != "sidra $EXPECTED_VER" ]; then
+    echo "FAIL [sidra_version]: expected 'sidra $EXPECTED_VER' for --version/-V/version, got '$VER_LONG' / '$VER_SHORT' / '$VER_SUB'" >&2
+    exit 1
+fi
+T31_PKG_DIR="$TMP_DIR/t31_ver_pkg"
+mkdir -p "$T31_PKG_DIR/bin" "$T31_PKG_DIR/lib/sidra"
+cp "$SIDRA_BIN" "$T31_PKG_DIR/bin/sidra$EXE_EXT"
+printf 'v0.10.0-test\n' > "$T31_PKG_DIR/lib/sidra/VERSION"
+PVER_LONG="$("$T31_PKG_DIR/bin/sidra$EXE_EXT" --version)"
+PVER_SHORT="$("$T31_PKG_DIR/bin/sidra$EXE_EXT" -V)"
+PVER_SUB="$("$T31_PKG_DIR/bin/sidra$EXE_EXT" version)"
+if [ "$PVER_LONG" != "sidra 0.10.0-test" ] || [ "$PVER_SHORT" != "sidra 0.10.0-test" ] || [ "$PVER_SUB" != "sidra 0.10.0-test" ]; then
+    echo "FAIL [sidra_packaged_version]: expected 'sidra 0.10.0-test' from lib/sidra/VERSION, got '$PVER_LONG' / '$PVER_SHORT' / '$PVER_SUB'" >&2
+    exit 1
+fi
+printf 'v\n' > "$T31_PKG_DIR/lib/sidra/VERSION"
+PVER_BARE_V="$("$T31_PKG_DIR/bin/sidra$EXE_EXT" --version)"
+if [ "$PVER_BARE_V" != "sidra $EXPECTED_VER" ]; then
+    echo "FAIL [sidra_packaged_version_bare_v]: expected fallback 'sidra $EXPECTED_VER' for bare 'v' VERSION file, got '$PVER_BARE_V'" >&2
+    exit 1
+fi
+VER_HELP="$("$SIDRA_BIN" version --help)"
+if ! printf '%s' "$VER_HELP" | grep -q "sidra version"; then
+    echo "FAIL [sidra_version_help]: expected sidra version in --help output" >&2
+    exit 1
+fi
+if "$SIDRA_BIN" version extra >/dev/null 2>&1; then
+    echo "FAIL [sidra_version_extra]: expected non-zero exit for unexpected argument" >&2
+    exit 1
+fi
+if ! "$SIDRA_BIN" add --help | grep -q -- "--version <v>"; then
+    echo "FAIL [sidra_add_version_flag]: expected sidra add --help to retain --version <v>" >&2
+    exit 1
+fi
 GUIDE_OUT="$("$SIDRA_BIN" guide)"
 if ! printf '%s' "$GUIDE_OUT" | grep -q "Top LLM Pitfalls"; then
     echo "FAIL [sidra_guide]: expected embedded Agent Guide output" >&2
