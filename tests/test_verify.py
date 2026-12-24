@@ -4552,6 +4552,7 @@ def main() -> int:
             pool.submit(test_verify_v2_phase2_type_invariants, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_v2_phase3_vec_map_modifies, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_v2_phase4_protocol_lean, sidra_abs, runtime_abs, z3_bin),
+            pool.submit(test_verify_v3_auto_infer, sidra_abs, runtime_abs, z3_bin),
         ]
         stdlib_futs = [
             pool.submit(_verify_one_stdlib, sidra, z3_bin, sf)
@@ -5788,7 +5789,7 @@ def test_verify_v2_phase1_qffp_and_json(sidra: str, runtime: str, z3_bin: str) -
         assert j_tr["unknown"] == 1 and j_tr["obligations"][0]["verdict"] == "unknown", j_tr
         assert j_tr["obligations"][0]["reason"] == "unmodeled_expr", j_tr
 
-        # Missing loop invariant structured reason + suggested_action
+        # Missing loop invariant structured reason + suggested_action (non-monotonic step: requires user invariant)
         neg_loop = tmp / "json_missing_inv.sdr"
         neg_loop.write_text(
             "verified def loopNoInv(n: Int): Int\n"
@@ -5796,7 +5797,8 @@ def test_verify_v2_phase1_qffp_and_json(sidra: str, runtime: str, z3_bin: str) -
             "    ensures r -> r == n\n"
             "= {\n"
             "    let i = cell 0;\n"
-            "    while (@i < n) decreases n - @i { i <- @i + 1 };\n"
+            "    let step = cell 1;\n"
+            "    while (@i < n) decreases n - @i { i <- @i + @step };\n"
             "    @i\n"
             "}\n"
             "def main(): Void = ()\n",
@@ -8339,6 +8341,361 @@ def test_verify_v2_phase4_protocol_lean(sidra: str, runtime: str, z3_bin: str) -
         assert lock_outs[0] == lock_outs[1], lock_outs
 
     print("PASS [verify_v2_phase4_protocol_lean]: --protocol BMC + shortest trace + repro_snippet + --emit-lean + sidra.proof.lock verified")
+
+
+def test_verify_v3_auto_infer(sidra: str, runtime: str, z3_bin: str) -> None:
+    """Verify v3: sound-by-verification monotonic loop invariant/decreases & private helper auto-summaries."""
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_v3_") as td:
+        tmp = Path(td)
+
+        def verify_json(name: str, src: str, extra_args: list[str] | None = None) -> tuple[subprocess.CompletedProcess[str], dict]:
+            p = tmp / f"{name}.sdr"
+            p.write_text(src, encoding="utf-8", newline="\n")
+            cmd = [sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin]
+            if extra_args:
+                cmd.extend(extra_args)
+            cmd.append(str(p))
+            r = run(cmd)
+            assert r.stdout.strip().startswith("{"), (name, r.returncode, r.stdout, r.stderr)
+            return r, json.loads(r.stdout)
+
+        # 1. Increasing loop (k=1), omitting invariant/decreases, proves bounds + post-loop @i == n
+        r, d = verify_json("loop_inc", """
+verified def sumArr(arr: ImmArray Int): Int = {
+    let n = immArrayLen(arr);
+    let i = cell 0;
+    let acc = cell 0;
+    while (@i < n) {
+        acc <- @acc + immArrayGet(arr, @i);
+        i <- @i + 1
+    };
+    @acc
+}
+verified def countToN(n: Int): Int
+    requires n >= 0
+    ensures res -> res == n
+= {
+    let i = cell 0;
+    while (@i < n) {
+        i <- @i + 1
+    };
+    @i
+}
+def main(): Void = ()
+""")
+        assert r.returncode == 0 and d["ok"] and any(o["kind"] == "decreases" and o["verdict"] == "proved" for o in d["obligations"]) and d["proved"] >= 4, (r.stdout, r.stderr)
+
+        # 2. Decreasing loop (k=1), omitting invariant/decreases
+        r, d = verify_json("loop_dec", """
+verified def sumArrRev(arr: ImmArray Int): Int = {
+    let n = immArrayLen(arr);
+    let i = cell (n - 1);
+    let acc = cell 0;
+    while (@i >= 0) {
+        acc <- @acc + immArrayGet(arr, @i);
+        i <- @i - 1
+    };
+    @acc
+}
+def main(): Void = ()
+""")
+        assert r.returncode == 0 and d["ok"] and any(o["kind"] == "decreases" and o["verdict"] == "proved" for o in d["obligations"]) and d["proved"] >= 2, (r.stdout, r.stderr)
+
+        # 3. Stride k > 1 loop (bounded to avoid BV64 wraparound)
+        r, d = verify_json("loop_stride2", """
+verified def sumEvenIdx(arr: ImmArray Int): Int
+    requires immArrayLen(arr) <= 1000
+= {
+    let n = immArrayLen(arr);
+    let i = cell 0;
+    let acc = cell 0;
+    while (@i < n) {
+        acc <- @acc + immArrayGet(arr, @i);
+        i <- @i + 2
+    };
+    @acc
+}
+def main(): Void = ()
+""")
+        assert r.returncode == 0 and d["ok"] and any(o["kind"] == "decreases" and o["verdict"] == "proved" for o in d["obligations"]) and d["proved"] >= 2, (r.stdout, r.stderr)
+
+        # 4. Zero-trip loop (start may exceed array length), conjunct condition, continue, nested loops
+        r, d = verify_json("loop_shapes", """
+verified def zeroTrip(arr: ImmArray Int, start: Int): Int
+    requires start >= 0
+= {
+    let i = cell start;
+    let acc = cell 0;
+    while (@i < immArrayLen(arr)) {
+        acc <- @acc + immArrayGet(arr, @i);
+        i <- @i + 1
+    };
+    @acc
+}
+verified def scanUntilZero(arr: ImmArray Int): Int = {
+    let i = cell 0;
+    while (@i < immArrayLen(arr) && immArrayGet(arr, @i) != 0) {
+        i <- @i + 1
+    };
+    @i
+}
+verified def sumPos(arr: ImmArray Int): Int = {
+    let i = cell 0;
+    let acc = cell 0;
+    while (@i < immArrayLen(arr)) {
+        let v = immArrayGet(arr, @i);
+        i <- @i + 1;
+        if (v < 0) continue;
+        acc <- @acc + v
+    };
+    @acc
+}
+verified def nestedSum(arr: ImmArray Int): Int = {
+    let n = immArrayLen(arr);
+    let i = cell 0;
+    let acc = cell 0;
+    while (@i < n) {
+        let j = cell 0;
+        while (@j < n) {
+            acc <- @acc + immArrayGet(arr, @i) + immArrayGet(arr, @j);
+            j <- @j + 1
+        };
+        i <- @i + 1
+    };
+    @acc
+}
+def main(): Void = ()
+""")
+        assert r.returncode == 0 and d["ok"] and d["proved"] >= 6, (r.stdout, r.stderr)
+
+        # 5. Mixed hand-written business invariant (omits @i range and decreases)
+        r, d = verify_json("loop_sum_up_to", """
+verified def sumUpTo(n: Int): Int
+    requires n >= 0 && n <= 1000
+    ensures res -> res == n * (n + 1) / 2
+= {
+    let i = cell 0;
+    let acc = cell 0;
+    while (@i <= n)
+        invariant @acc == @i * (@i - 1) / 2
+    {
+        acc <- @acc + @i;
+        i <- @i + 1
+    };
+    @acc
+}
+def main(): Void = ()
+""")
+        assert r.returncode == 0 and d["ok"] and any(o["kind"] == "decreases" and o["verdict"] == "proved" for o in d["obligations"]) and d["proved"] >= 4, (r.stdout, r.stderr)
+
+        # 6. Counterexamples: off-by-one `<= n`, reversed step with `decreases`, non-induction cell not over-assumed
+        r, d = verify_json("loop_oob", """
+verified def sumOob(arr: ImmArray Int): Int
+    requires immArrayLen(arr) <= 1000
+= {
+    let n = immArrayLen(arr);
+    let i = cell 0;
+    let acc = cell 0;
+    while (@i <= n) {
+        acc <- @acc + immArrayGet(arr, @i);
+        i <- @i + 1
+    };
+    @acc
+}
+def main(): Void = ()
+""")
+        assert r.returncode == 1 and any(o["kind"] == "bounds" and o["verdict"] == "refuted" for o in d["obligations"]), d
+
+        r, d = verify_json("loop_wrong_dir", """
+verified def wrongDir(n: Int): Int
+    requires n >= 0
+= {
+    let i = cell 0;
+    while (@i < n)
+        decreases n - @i
+    {
+        i <- @i - 1
+    };
+    @i
+}
+def main(): Void = ()
+""")
+        assert r.returncode == 1 and any(o["kind"] == "decreases" and o["verdict"] == "refuted" for o in d["obligations"]), d
+
+        r, d = verify_json("loop_non_ind_not_overassumed", """
+verified def findFirst(arr: ImmArray Int, target: Int): Int
+    ensures res -> res >= -1 && res < immArrayLen(arr)
+= {
+    let i = cell 0;
+    let found = cell -1;
+    while (@i < immArrayLen(arr)) {
+        if (immArrayGet(arr, @i) == target) {
+            found <- @i;
+            break
+        };
+        i <- @i + 1
+    };
+    @found
+}
+def main(): Void = ()
+""")
+        assert r.returncode == 1 and any(o["kind"] == "ensures" and o["verdict"] == "refuted" for o in d["obligations"]), d
+
+        # 7. Non-regression: aliased / non-monotonic / unbounded stride loops safely discard unprovable candidates
+        r, d = verify_json("loop_non_regression", """
+verified def aliasLoop(n: Int): Int
+    requires n >= 0
+= {
+    let i = cell 0;
+    let j = i;
+    while (@i < n) {
+        j <- @j + 1
+    };
+    @i
+}
+verified def mixedStepLoop(n: Int): Int
+    requires n >= 0
+= {
+    let i = cell 0;
+    while (@i < n) {
+        i <- @i + 2;
+        i <- @i - 1
+    };
+    @i
+}
+verified def unboundedStride2(n: Int): Int
+    requires n >= 0
+= {
+    let i = cell 0;
+    while (@i < n) {
+        i <- @i + 2
+    };
+    @i
+}
+def main(): Void = ()
+""")
+        assert r.returncode == 0 and d["ok"] and d["failed"] == 0 and d["unknown"] == 0, (r.stdout, r.stderr)
+
+        # 8. Private helper auto-summaries (multi-layer clamp chain, mod/mask helpers, buggy clamp refuted, out-of-domain guard)
+        r, d = verify_json("priv_clamp_chain", """
+def myMin(a: Int, b: Int): Int = if (a <= b) a else b
+def myMax(a: Int, b: Int): Int = if (a >= b) a else b
+def myClamp(x: Int, lo: Int, hi: Int): Int
+    requires lo <= hi
+= myMin(hi, myMax(lo, x))
+def wrap1(x: Int, hi: Int): Int
+    requires hi >= 0
+= myClamp(x, 0, hi)
+def wrap2(x: Int, hi: Int): Int
+    requires hi >= 0
+= wrap1(x, hi)
+def nonNeg(x: Int): Int = if (x < 0) 0 else x
+def bucket(x: Int): Int = nonNeg(x) % 8
+def masked(x: Int): Int = x & 7
+verified def safeGet(arr: ImmArray Int, x: Int): Int
+    requires immArrayLen(arr) >= 8
+= {
+    let idx = wrap2(x, immArrayLen(arr) - 1);
+    immArrayGet(arr, idx) + immArrayGet(arr, bucket(x)) + immArrayGet(arr, masked(x))
+}
+def main(): Void = ()
+""")
+        assert r.returncode == 0 and d["ok"] and d["proved"] >= 4, (r.stdout, r.stderr)
+
+        r, d = verify_json("priv_clamp_bug", """
+def clampBug(x: Int, lo: Int, hi: Int): Int
+    requires lo <= hi
+= if (x < lo) x else if (x > hi) hi else x
+def wrapBug(x: Int, hi: Int): Int
+    requires hi >= 0
+= clampBug(x, 0, hi)
+def wrapBug2(x: Int, hi: Int): Int
+    requires hi >= 0
+= wrapBug(x, hi)
+verified def useClampBug(arr: ImmArray Int, x: Int): Int
+    requires immArrayLen(arr) > 0
+= immArrayGet(arr, wrapBug2(x, immArrayLen(arr) - 1))
+def main(): Void = ()
+""")
+        assert r.returncode == 1 and any(o["kind"] == "bounds" and o["verdict"] == "refuted" for o in d["obligations"]), d
+
+        r, d = verify_json("priv_out_of_domain", """
+def myClamp(x: Int, lo: Int, hi: Int): Int
+    requires lo <= hi
+= if (x < lo) lo else if (x > hi) hi else x
+verified def callerInEns(x: Int): Int
+    ensures myClamp(x, 10, 0) >= 10 && myClamp(x, 10, 0) <= 0
+= 0
+def main(): Void = ()
+""")
+        assert r.returncode == 1 and any(o["kind"] == "ensures" and o["verdict"] == "refuted" for o in d["obligations"]), d
+
+        # 9. Deep diamond DAG: private helpers get Z3-proved summaries (proves), `pub` helpers do NOT!
+        def diamond_src(pub_prefix: str) -> str:
+            return f"""
+{pub_prefix}def h0(x: Int): Int = if (x < 0) 0 else x
+{pub_prefix}def h1(x: Int): Int = {{ let v = h0(x); if (v > 100) 100 else v }}
+{pub_prefix}def h2(x: Int): Int = h1(x) + h1(x + 1)
+{pub_prefix}def h3(x: Int): Int = h2(x) + h2(x + 2)
+{pub_prefix}def h4(x: Int): Int = h3(x) + h3(x + 3)
+{pub_prefix}def h5(x: Int): Int = h4(x) + h4(x + 4)
+{pub_prefix}def h6(x: Int): Int = h5(x) + h5(x + 5)
+{pub_prefix}def h7(x: Int): Int = h6(x) + h6(x + 6)
+{pub_prefix}def h8(x: Int): Int = h7(x) + h7(x + 7)
+{pub_prefix}def h9(x: Int): Int = h8(x) + h8(x + 8)
+{pub_prefix}def h10(x: Int): Int = h9(x) + h9(x + 9)
+verified def useDiamond(arr: ImmArray Int, x: Int): Int
+    requires immArrayLen(arr) > 51200
+= immArrayGet(arr, h10(x))
+def main(): Void = ()
+"""
+        r_priv, d_priv = verify_json("priv_diamond", diamond_src(""))
+        assert r_priv.returncode == 0 and d_priv["ok"], (r_priv.stdout, r_priv.stderr)
+
+        r_pub, d_pub = verify_json("pub_diamond", diamond_src("pub "))
+        assert r_pub.returncode == 1 and not d_pub["ok"], (r_pub.stdout, r_pub.stderr)
+
+        # 10. --verified-opt end-to-end compile & run + SIDRA_JOBS=1 vs 4 consistency
+        opt_sdr = tmp / "vopt_v3.sdr"
+        opt_sdr.write_text("""
+use std.str.intToStr
+def clamp0(x: Int, hi: Int): Int
+    requires hi >= 0
+= if (x < 0) 0 else if (x > hi) hi else x
+def wrapClamp(x: Int, hi: Int): Int
+    requires hi >= 0
+= clamp0(x, hi)
+def sumArr(arr: ImmArray Int): Int = {
+    let n = immArrayLen(arr);
+    let i = cell 0;
+    let acc = cell 0;
+    while (@i < n) {
+        acc <- @acc + immArrayGet(arr, @i);
+        i <- @i + 1
+    };
+    @acc
+}
+def main(): Void = {
+    let a = arrayFreeze(arrayNew(4, 7));
+    let idx = wrapClamp(99, immArrayLen(a) - 1);
+    printLn(intToStr(sumArr(a) + immArrayGet(a, idx)))
+}
+""", encoding="utf-8", newline="\n")
+        opt_bin = tmp / "vopt_v3"
+        rb = run([sidra, "build", "--no-project", "--verified-opt", "--runtime", runtime, "-O2", "-o", str(opt_bin), str(opt_sdr)])
+        assert rb.returncode == 0, (rb.stdout, rb.stderr)
+        rr = run([str(opt_bin)])
+        assert rr.returncode == 0 and rr.stdout.strip() == "35", (rr.returncode, rr.stdout, rr.stderr)
+
+        det_outs = []
+        for jobs in ("1", "4"):
+            env = {**os.environ, "SIDRA_JOBS": jobs}
+            rj = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(tmp / "loop_sum_up_to.sdr")], env=env)
+            dj = json.loads(rj.stdout)
+            det_outs.append((dj["ok"], dj["proved"], dj["failed"], dj["unknown"]))
+        assert det_outs[0] == det_outs[1], det_outs
+
+    print("PASS [verify_v3_auto_infer]: monotonic loop invariant/decreases & private helper auto-summaries verified")
 
 
 if __name__ == "__main__":
