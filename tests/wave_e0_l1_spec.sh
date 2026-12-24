@@ -1502,4 +1502,85 @@ PYEOF
 "$ABS_SIDRA_BIN" build --no-project --no-cache --src-root "$TMP_DIR/parmerge" --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/parmerge_bin$EXE_EXT" "$TMP_DIR/parmerge/main.sdr"
 assert_eq "e0_r1_parmerge" "22:16:66" "$("$TMP_DIR/parmerge_bin$EXE_EXT")"
 
+# 9d. Round 2 regression: opaque C FFI extern calling back into an exported
+#     Sidra L2 function must NOT be treated as a proven pure-L1 leaf.
+mkdir -p "$TMP_DIR/opaque_helper"
+cat > "$TMP_DIR/opaque_helper/sidra.toml" << 'EOF'
+name = "opaque_helper"
+version = "0.1.0"
+entry = "main.sdr"
+[target.native]
+c_sources = ["shim.c"]
+EOF
+cat > "$TMP_DIR/opaque_helper/shim.c" << 'EOF'
+#include <stdint.h>
+
+extern int64_t r2_finish_l2(int64_t n);
+
+int64_t r2_opaque(int64_t n) {
+    return r2_finish_l2(n);
+}
+EOF
+"$PYTHON" - "$TMP_DIR/opaque_helper/main.sdr" << 'PYEOF'
+import sys
+arms48 = "\n".join(f"        {i} -> (tag + {i}) * (tag + {i + 3})," for i in range(48))
+arms16 = "\n".join(f"        {i} -> (tag + {i}) * (tag + {i + 3})," for i in range(16))
+src = f"""use std.str.intToStr
+
+effect Step {{ def step(x: Int): Int }}
+effect Stop {{ def stop(): Never }}
+
+def localStop(n: Int): Int / Stop = if (n % 2 == 0) Stop.stop() else n
+
+pub extern "r2_finish_l2" def finishL2(n: Int): Int = match localStop(n) {{
+    v -> v,
+    effect Stop.stop() -> 7,
+}}
+
+extern "r2_opaque" def opaqueHelper(n: Int): Int
+
+def aMixed(n: Int, tag: Int, acc: Int): Int / Step = {{
+    let bias = match tag {{
+{arms48}
+        _ -> tag + 1,
+    }};
+    if (n <= 0) acc + bias
+    else aMixed(n - 1, tag + 1, acc + bias + opaqueHelper(n) + Step.step(n))
+}}
+
+def zPure(n: Int, tag: Int, acc: Int): Int / Step = {{
+    let bias = match tag {{
+{arms16}
+        _ -> tag + 1,
+    }};
+    if (n <= 0) acc + bias
+    else zPure(n - 1, tag + 1, acc + bias + Step.step(n))
+}}
+
+pub def runPure(n: Int, t: Int): Int =
+    match zPure(n, t, 0) {{ effect Step.step(x) -> resume(x + 7) }}
+pub def runMixed(n: Int, t: Int): Int =
+    match aMixed(n, t, 0) {{ effect Step.step(x) -> resume(x + 1) }}
+def main(): Void =
+    printLn(intToStr(runMixed(4, 1)) + ":" + intToStr(runPure(4, 1)))
+"""
+open(sys.argv[1], "w", encoding="utf-8").write(src)
+PYEOF
+
+(cd "$TMP_DIR/opaque_helper" && "$ABS_SIDRA_BIN" build --no-cache -O2 -e -o "$TMP_DIR/e0_r2_opaque.ll")
+"$PYTHON" - "$TMP_DIR/e0_r2_opaque.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+mixed_specs = re.findall(r'^define [^\n]*@"?__sdr_fn_aMixed\$effspec\$[^"\s(]*"?\(', ir, re.M)
+assert not mixed_specs, f"opaque C FFI callee must NOT trigger relaxed pure-L1 budget: {mixed_specs}"
+pure_specs = re.findall(r'^(define [^\n]*@"?__sdr_fn_zPure\$effspec\$[^"\s(]*"?\([^\n]*\{(?:.*?)^\})', ir, re.M | re.S)
+assert len(pure_specs) == 1, f"opaque: expected 1 zPure$effspec$, found {len(pure_specs)}"
+fn = pure_specs[0]
+assert "{ ptr, ptr }" not in fn.splitlines()[0], f"opaque: zPure$effspec$ kept $EffRec$: {fn.splitlines()[0]}"
+assert "alloca { ptr," not in fn and "@__sdr_tlab_alloc" not in fn, f"opaque: zPure$effspec$ kept alloc:\n{fn}"
+assert not re.findall(r'call [^\n]*%[\w.]+\(', fn), f"opaque: zPure$effspec$ kept indirect call:\n{fn}"
+PYEOF
+(cd "$TMP_DIR/opaque_helper" && "$ABS_SIDRA_BIN" build --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_r2_opaque$EXE_EXT")
+assert_eq "e0_r2_opaque_ffi" "342:348" "$("$TMP_DIR/e0_r2_opaque$EXE_EXT")"
+
 echo "PASS [wave_e0_l1_spec]: all L1 static handler specialization & evidence unpacking checks passed!"
