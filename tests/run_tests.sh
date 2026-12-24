@@ -2796,14 +2796,20 @@ if [ "$VER_LONG" != "sidra $EXPECTED_VER" ] || [ "$VER_SHORT" != "sidra $EXPECTE
     exit 1
 fi
 T31_PKG_DIR="$TMP_DIR/t31_ver_pkg"
-mkdir -p "$T31_PKG_DIR/bin" "$T31_PKG_DIR/lib"
+mkdir -p "$T31_PKG_DIR/bin" "$T31_PKG_DIR/lib/sidra"
 cp "$SIDRA_BIN" "$T31_PKG_DIR/bin/sidra$EXE_EXT"
-printf 'v0.10.0-test\n' > "$T31_PKG_DIR/lib/VERSION"
+printf 'v0.10.0-test\n' > "$T31_PKG_DIR/lib/sidra/VERSION"
 PVER_LONG="$("$T31_PKG_DIR/bin/sidra$EXE_EXT" --version)"
 PVER_SHORT="$("$T31_PKG_DIR/bin/sidra$EXE_EXT" -V)"
 PVER_SUB="$("$T31_PKG_DIR/bin/sidra$EXE_EXT" version)"
 if [ "$PVER_LONG" != "sidra 0.10.0-test" ] || [ "$PVER_SHORT" != "sidra 0.10.0-test" ] || [ "$PVER_SUB" != "sidra 0.10.0-test" ]; then
-    echo "FAIL [sidra_packaged_version]: expected 'sidra 0.10.0-test' from lib/VERSION, got '$PVER_LONG' / '$PVER_SHORT' / '$PVER_SUB'" >&2
+    echo "FAIL [sidra_packaged_version]: expected 'sidra 0.10.0-test' from lib/sidra/VERSION, got '$PVER_LONG' / '$PVER_SHORT' / '$PVER_SUB'" >&2
+    exit 1
+fi
+printf 'v\n' > "$T31_PKG_DIR/lib/sidra/VERSION"
+PVER_BARE_V="$("$T31_PKG_DIR/bin/sidra$EXE_EXT" --version)"
+if [ "$PVER_BARE_V" != "sidra $EXPECTED_VER" ]; then
+    echo "FAIL [sidra_packaged_version_bare_v]: expected fallback 'sidra $EXPECTED_VER' for bare 'v' VERSION file, got '$PVER_BARE_V'" >&2
     exit 1
 fi
 VER_HELP="$("$SIDRA_BIN" version --help)"

@@ -11159,6 +11159,149 @@ def main(): Void = ()
         assert any(o["verdict"] == "unknown" and o["reason"] == "unmodeled_expr" for o in unk_by_fn["strLitPat"]), unk_by_fn["strLitPat"]
         assert any(o["verdict"] == "refuted" for o in unk_by_fn["useUnmodeledPayload"]), unk_by_fn["useUnmodeledPayload"]
 
+        # PR #398 R1 regressions:
+        # 1) Unmodeled String producers (intToStr, f-string interpolation, strTrim, pub callee)
+        #    MUST fail closed to `unknown` rather than emitting spurious counterexamples.
+        partial_src = """use std.str.intToStr
+use std.str.strTrim
+
+pub def greet(): String = "hello"
+
+verified def intToStrEq(x: Int): Bool
+    ensures r -> r
+= intToStr(x) == intToStr(x)
+
+verified def interpEq(x: Int): Bool
+    ensures r -> r
+= f"v{x}" == f"v{x}"
+
+verified def trimLit(): Bool
+    ensures r -> r
+= strTrim("  a ") == "a"
+
+verified def pubCallee(): Bool
+    ensures r -> r
+= greet() == "hello"
+
+verified def boolToStrEq(b: Bool): Bool
+    ensures r -> r
+= (if (b) "true" else "false") == (if (b) "true" else "false")
+
+verified def unrelatedLong(a: String, b: String): Bool
+    requires a == b
+    ensures r -> r
+= {
+    let msg = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let _ = strLen(msg);
+    b == a
+}
+
+verified def intToStrNeEmpty(x: Int): Bool
+    ensures r -> r
+= intToStr(x) != ""
+
+def main(): Void = ()
+"""
+        partial_p = tmp / "str_r1_partial.sdr"
+        partial_p.write_text(partial_src, encoding="utf-8", newline="\n")
+        r_par = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(partial_p)])
+        assert r_par.returncode == 1, f"Expected unknown verdicts for partial strings:\n{r_par.stdout}\n{r_par.stderr}"
+        d_par = json.loads(r_par.stdout)
+        par_by_fn = {}
+        for o in d_par["obligations"]:
+            par_by_fn.setdefault(o["fn"].split(".")[-1], []).append(o)
+        for name in ("intToStrEq", "interpEq", "trimLit", "pubCallee", "intToStrNeEmpty"):
+            assert any(o["verdict"] == "unknown" and o["reason"] == "unmodeled_expr" for o in par_by_fn[name]), par_by_fn[name]
+            assert all(o["verdict"] != "refuted" for o in par_by_fn[name]), par_by_fn[name]
+        for name in ("boolToStrEq", "unrelatedLong"):
+            assert all(o["verdict"] == "proved" for o in par_by_fn[name]), par_by_fn[name]
+
+        # 2) Unbounded concat/slice overflow proofs (strLen(h) <= 2^47 well-formedness)
+        ovf_src = """verified def concatSelfLen(a: String): Bool
+    ensures r -> r
+= strConcat(a, a) != "" || a == ""
+
+verified def concatPrefix(a: String, b: String): Bool
+    ensures r -> r
+= strSlice(strConcat(a, b), 0, strLen(a)) == a
+
+def main(): Void = ()
+"""
+        ovf_p = tmp / "str_r1_overflow.sdr"
+        ovf_p.write_text(ovf_src, encoding="utf-8", newline="\n")
+        r_ovf = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(ovf_p)])
+        assert r_ovf.returncode == 0, f"Expected overflow-free concat/slice proofs:\n{r_ovf.stdout}\n{r_ovf.stderr}"
+        d_ovf = json.loads(r_ovf.stdout)
+        assert d_ovf["ok"] is True and d_ovf["failed"] == 0 and d_ovf["unknown"] == 0, d_ovf
+
+        # 3) Soundness probes (sound.sdr): every false claim MUST be refuted
+        sound_src = """verified def badCommute(a: String, b: String): Bool
+    ensures r -> r
+= strConcat(a, b) == strConcat(b, a)
+
+verified def badSliceShift(s: String): Bool
+    requires strLen(s) >= 3
+    ensures r -> r
+= strSlice(s, 1, 3) == strSlice(s, 0, 2)
+
+verified def badUtf8Len(): Bool
+    ensures r -> r
+= strLen("é") == 1
+
+verified def badConcatNe(a: String): Bool
+    ensures r -> r
+= strConcat(a, "x") != strConcat(a, "x")
+
+verified def badCellStr(b: Bool): Bool
+    ensures r -> r
+= {
+    let c = cell "a";
+    if (b) { c <- "b" };
+    @c == "a"
+}
+
+verified def badEmptyNe(s: String): Bool
+    ensures r -> r
+= strConcat(s, "") != ""
+
+verified def badSliceEmpty(s: String): Bool
+    requires strLen(s) >= 1
+    ensures r -> r
+= strSlice(s, 0, 1) == ""
+
+verified def badOptNe(a: String): Bool
+    ensures r -> r
+= Some(a) != Some(a)
+
+verified def okReqNonVacuous(s: String, t: String): Void
+    requires s == t && s != ""
+= assert(false)
+
+def main(): Void = ()
+"""
+        sound_p = tmp / "str_r1_sound.sdr"
+        sound_p.write_text(sound_src, encoding="utf-8", newline="\n")
+        r_snd = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(sound_p)])
+        assert r_snd.returncode == 1, f"Expected soundness refutations:\n{r_snd.stdout}\n{r_snd.stderr}"
+        d_snd = json.loads(r_snd.stdout)
+        snd_by_fn = {}
+        for o in d_snd["obligations"]:
+            snd_by_fn.setdefault(o["fn"].split(".")[-1], []).append(o)
+        for name in (
+            "badCommute",
+            "badSliceShift",
+            "badUtf8Len",
+            "badConcatNe",
+            "badEmptyNe",
+            "badSliceEmpty",
+            "badOptNe",
+            "okReqNonVacuous",
+        ):
+            assert any(o["verdict"] == "refuted" for o in snd_by_fn[name]), snd_by_fn[name]
+            assert not any(o["kind"] in ("ensures", "assert") and o["verdict"] == "proved" for o in snd_by_fn[name]), snd_by_fn[name]
+        assert any(o["verdict"] == "unknown" for o in snd_by_fn["badCellStr"]), snd_by_fn["badCellStr"]
+        assert not any(o["verdict"] == "proved" for o in snd_by_fn["badCellStr"]), snd_by_fn["badCellStr"]
+
     print("PASS [verify_string_adt_and_eq]: ignored String ADT payloads, String ==/!=, and fail-closed boundaries verified")
 
 

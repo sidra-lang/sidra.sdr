@@ -292,9 +292,15 @@ dist: $(BUILD_DIR)/sidra2$(EXE_EXT) $(RUNTIME_LIB)
 	VERSION="$(VERSION)" DIST_DIR="$(DIST_DIR)" BUILD_DIR="$(BUILD_DIR)" CC="$(CC)" SIDRA_BIN="$(BUILD_DIR)/sidra2$(EXE_EXT)" sh scripts/package_release.sh
 
 install: $(BUILD_DIR)/sidra3$(EXE_EXT) $(RUNTIME_LIB)
-	@mkdir -p "$(PREFIX)/bin" "$(PREFIX)/lib"
+	@mkdir -p "$(PREFIX)/bin" "$(PREFIX)/lib/sidra"
 	cp $(BUILD_DIR)/sidra3$(EXE_EXT) "$(PREFIX)/bin/sidra$(EXE_EXT)"
 	cp $(RUNTIME_LIB) "$(PREFIX)/lib/libsidra_runtime.a"
+	@ver="$(VERSION)"; ver="$${ver#v}"; \
+	if [ "$$ver" = "dev" ] || [ -z "$$ver" ]; then \
+		rm -f "$(PREFIX)/lib/sidra/VERSION"; \
+	else \
+		printf '%s\n' "$$ver" > "$(PREFIX)/lib/sidra/VERSION"; \
+	fi
 	@if [ -n "$(BC_AR)" ] && [ -f "$(RUNTIME_BC_LIB)" ] && [ -f "$(RUNTIME_BC_META)" ]; then \
 		cp "$(RUNTIME_BC_LIB)" "$(PREFIX)/lib/libsidra_runtime_bc.a"; \
 		cp "$(RUNTIME_BC_META)" "$(PREFIX)/lib/libsidra_runtime_bc.meta"; \
