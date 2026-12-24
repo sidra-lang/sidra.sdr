@@ -11000,7 +11000,9 @@ def main(): Void = ()
         for name in ("badEq65", "badNe65", "badSliceLit", "badConcatLit"):
             assert er_by_fn[name]["verdict"] == "refuted", er_by_fn[name]
 
-        edge_unk_src = f"""verified def letLongEq(): Bool
+        edge_unk_src = f"""def mkLong(): String = "{s65_a}"
+
+verified def letLongEq(): Bool
     ensures r -> r
 = {{
     let a = "{s65_a}";
@@ -11015,6 +11017,32 @@ verified def letLongSliceEq(): Bool
     strSlice(a, 0, 1) == "a"
 }}
 
+verified def ifBothLongEq(b: Bool): Bool
+    ensures r -> r
+= {{
+    let x = if (b) "{s65_a}" else "{s65_a}";
+    x == "{s65_a}"
+}}
+
+verified def ifLongShortEq(b: Bool): Bool
+    ensures r -> r
+= {{
+    let x = if (b) "{s65_a}" else "short";
+    if (b) x == "{s65_a}" else x == "short"
+}}
+
+verified def helperLongEq(): Bool
+    ensures r -> r
+= mkLong() == "{s65_a}"
+
+verified def helperLongSelfEq(): Bool
+    ensures r -> r
+= mkLong() == mkLong()
+
+verified def afterLongStillProved(s: String): Bool
+    ensures r -> r
+= strSlice(s, 0, strLen(s)) == s && strConcat(s, "") == s
+
 def main(): Void = ()
 """
         edge_unk_p = tmp / "str_edge_unk.sdr"
@@ -11025,8 +11053,11 @@ def main(): Void = ()
         eu_by_fn = {}
         for o in d_eu["obligations"]:
             eu_by_fn.setdefault(o["fn"].split(".")[-1], []).append(o)
-        for name in ("letLongEq", "letLongSliceEq"):
+        for name in ("letLongEq", "letLongSliceEq", "ifBothLongEq", "ifLongShortEq", "helperLongEq"):
             assert any(o["verdict"] == "unknown" and o["reason"] == "unmodeled_expr" for o in eu_by_fn[name]), eu_by_fn[name]
+            assert all(o["verdict"] != "refuted" for o in eu_by_fn[name]), eu_by_fn[name]
+        assert all(o["verdict"] != "refuted" for o in eu_by_fn["helperLongSelfEq"]), eu_by_fn["helperLongSelfEq"]
+        assert all(o["verdict"] == "proved" for o in eu_by_fn["afterLongStillProved"]), eu_by_fn["afterLongStillProved"]
 
         # Fail-closed cases: literal String pattern & unmodeled payload operation stay `unknown`
         unk_src = """data Event { Click(String), Close }
