@@ -26,6 +26,7 @@ SIDRA_TEST_PREFIX="sidra_wave_e1"
 
 cat > "$TMP_DIR/e1_core.sdr" << 'EOF'
 use std.eff.{State, Ask, Emit, Fail, Yield, Choice, runState, runAsk, forEachEmit, runFail, mapFail, takeYield, runChoice}
+use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.listLen
 use std.str.intToStr
@@ -345,6 +346,78 @@ def runDynamicFail(flag: Bool, n: Int, bad: Int): Int = {
     runner(() -> l2Layer2(n, bad, 3))
 }
 
+// 6. Mixed arm parameter rebinding/shadowing with incompatible type (abort + resume + multi-param + let-else)
+effect MixShadow {
+    def go(x: Int): Int,
+}
+
+effect MixShadow2 {
+    def go2(x: Int, y: Int): Int,
+}
+
+pub def testMixedParamShadow(): String = {
+    let runOne = (doAbort: Bool) ->
+        match MixShadow.go(42) + 3 {
+            v -> v,
+            effect MixShadow.go(x) -> {
+                let x = "two";
+                if (doAbort) 99 else resume(strLen(x))
+            },
+        };
+    let runTwo = (doAbort: Bool) ->
+        match MixShadow2.go2(10, 70) + 1 {
+            v -> v,
+            effect MixShadow2.go2(x, y) -> {
+                let x = "four";
+                if (doAbort) y + 5 else resume(strLen(x))
+            },
+        };
+    let runLetElse = (doAbort: Bool) ->
+        match MixShadow.go(7) + 1 {
+            v -> v,
+            effect MixShadow.go(x) -> {
+                let Some(x) = Some("abc") else { panic("unreachable") };
+                if (doAbort) 88 else resume(strLen(x))
+            },
+        };
+    intToStr(runOne(true)) + ":" + intToStr(runOne(false))
+        + ":" + intToStr(runTwo(true)) + ":" + intToStr(runTwo(false))
+        + ":" + intToStr(runLetElse(true)) + ":" + intToStr(runLetElse(false))
+}
+
+// 7. Write-only local Cell elimination with nested self-writes (trailing, prefix, and 2-level nested)
+pub def testDeadCellNestedSelfWrite(): String = {
+    let trace = cell "";
+    let runTrailing = () -> {
+        let c = cell 0;
+        c <- {
+            c <- 1;
+            trace <- @trace + "T";
+            2
+        }
+    };
+    let runNested = () -> {
+        let c = cell 0;
+        c <- {
+            c <- {
+                c <- 10;
+                trace <- @trace + "A";
+                20
+            };
+            trace <- @trace + "B";
+            30
+        };
+        c <- {
+            c <- 40;
+            trace <- @trace + "C";
+            50
+        }
+    };
+    runTrailing();
+    runNested();
+    @trace
+}
+
 def main(): Void = {
     let showR = (r: Result Int Int) -> match r { Ok(v) -> "Ok(" + intToStr(v) + ")", Err(e) -> "Err(" + intToStr(e) + ")" };
     let r1a = directInlineLoop(10, -1);
@@ -366,6 +439,8 @@ def main(): Void = {
     let mixS = testL1L2AndL2L3();
     let d1 = runDynamicFail(true, 10, 4);
     let d2 = runDynamicFail(false, 10, 4);
+    let mpsS = testMixedParamShadow();
+    let dcsS = testDeadCellNestedSelfWrite();
     printLn(
         showR(r1a) + "," + showR(r1b)
         + "|" + showR(r2a) + "," + showR(r2b)
@@ -377,6 +452,8 @@ def main(): Void = {
         + "|" + shS
         + "|" + mixS
         + "|" + intToStr(d1) + ":" + intToStr(d2)
+        + "|" + mpsS
+        + "|" + dcsS
     )
 }
 EOF
@@ -427,13 +504,18 @@ assert cf_fns, "missing crossFnFail"
 cf = cf_fns[0]
 assert not re.findall(r'call [^\n]* %[\w.]+\(', cf), f"crossFnFail kept indirect call:\n{cf}"
 assert "@__sdr_tlab_alloc_masked" not in cf, f"crossFnFail kept scanned/closure heap alloc:\n{cf}"
+
+# 4. Write-only dead-cell self-write elimination must leave zero null-pointer stores
+dcs_fns = find_fns(r'@"?__sdr_fn_testDeadCellNestedSelfWrite"?\(')
+assert dcs_fns, "missing testDeadCellNestedSelfWrite"
+assert ", ptr null" not in dcs_fns[0], f"testDeadCellNestedSelfWrite emitted null store:\n{dcs_fns[0]}"
 PYEOF
 echo "PASS [e1_ir_positive_assertions]"
 
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e1_core_o2$EXE_EXT" "$TMP_DIR/e1_core.sdr"
 EXPECTED_CORE="$("$TMP_DIR/e1_core_o2$EXE_EXT")"
 assert_eq "e1_core_native_o2" \
-    "Ok(45),Err(6)|Ok(45),Err(5)|Ok(75),Err(1)|Ok(10):105,Err(4105):105|90,-1,-5|45,-8,-342|boom@leaf;mid;top;|e:3/14|11|from_defer|223:E0:O23|56/56|E20|0|E77:100|2:2|1001:2001" \
+    "Ok(45),Err(6)|Ok(45),Err(5)|Ok(75),Err(1)|Ok(10):105,Err(4105):105|90,-1,-5|45,-8,-342|boom@leaf;mid;top;|e:3/14|11|from_defer|223:E0:O23|56/56|E20|0|E77:100|2:2|1001:2001|99:6:75:5:88:4|TABC" \
     "$EXPECTED_CORE"
 
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" --dev -o "$TMP_DIR/e1_core_dev$EXE_EXT" "$TMP_DIR/e1_core.sdr"
@@ -547,33 +629,35 @@ cat > "$TMP_DIR/e1_budget.sdr" << 'EOF'
 use std.str.intToStr
 
 effect BFail {
-    def abort(x: Int): Never,
+    def abortA(x: Int): Never,
+    def abortB(x: Int): Never,
 }
 
 def recFail(n: Int): Int / BFail =
-    if (n <= 0) BFail.abort(1)
+    if (n < 0) BFail.abortB(2)
+    else if (n == 0) BFail.abortA(1)
     else 1 + recFail(n - 1)
 
 def h(k: Int, n: Int): Int = match k {
-    0 -> match recFail(n) { v -> v, effect BFail.abort(x) -> x + 0 },
-    1 -> match recFail(n) { v -> v, effect BFail.abort(x) -> x + 1 },
-    2 -> match recFail(n) { v -> v, effect BFail.abort(x) -> x + 2 },
-    3 -> match recFail(n) { v -> v, effect BFail.abort(x) -> x + 3 },
-    4 -> match recFail(n) { v -> v, effect BFail.abort(x) -> x + 4 },
-    5 -> match recFail(n) { v -> v, effect BFail.abort(x) -> x + 5 },
-    6 -> match recFail(n) { v -> v, effect BFail.abort(x) -> x + 6 },
-    7 -> match recFail(n) { v -> v, effect BFail.abort(x) -> x + 7 },
-    8 -> match recFail(n) { v -> v, effect BFail.abort(x) -> x + 8 },
-    9 -> match recFail(n) { v -> v, effect BFail.abort(x) -> x + 9 },
-    10 -> match recFail(n) { v -> v, effect BFail.abort(x) -> x + 10 },
-    _ -> match recFail(n) { v -> v, effect BFail.abort(x) -> x + 11 },
+    0 -> match recFail(n) { v -> v, effect BFail.abortA(x) -> x + 0, effect BFail.abortB(x) -> x * 2 + 0 },
+    1 -> match recFail(n) { v -> v, effect BFail.abortA(x) -> x + 1, effect BFail.abortB(x) -> x * 2 + 1 },
+    2 -> match recFail(n) { v -> v, effect BFail.abortA(x) -> x + 2, effect BFail.abortB(x) -> x * 2 + 2 },
+    3 -> match recFail(n) { v -> v, effect BFail.abortA(x) -> x + 3, effect BFail.abortB(x) -> x * 2 + 3 },
+    4 -> match recFail(n) { v -> v, effect BFail.abortA(x) -> x + 4, effect BFail.abortB(x) -> x * 2 + 4 },
+    5 -> match recFail(n) { v -> v, effect BFail.abortA(x) -> x + 5, effect BFail.abortB(x) -> x * 2 + 5 },
+    6 -> match recFail(n) { v -> v, effect BFail.abortA(x) -> x + 6, effect BFail.abortB(x) -> x * 2 + 6 },
+    7 -> match recFail(n) { v -> v, effect BFail.abortA(x) -> x + 7, effect BFail.abortB(x) -> x * 2 + 7 },
+    8 -> match recFail(n) { v -> v, effect BFail.abortA(x) -> x + 8, effect BFail.abortB(x) -> x * 2 + 8 },
+    9 -> match recFail(n) { v -> v, effect BFail.abortA(x) -> x + 9, effect BFail.abortB(x) -> x * 2 + 9 },
+    10 -> match recFail(n) { v -> v, effect BFail.abortA(x) -> x + 10, effect BFail.abortB(x) -> x * 2 + 10 },
+    _ -> match recFail(n) { v -> v, effect BFail.abortA(x) -> x + 11, effect BFail.abortB(x) -> x * 2 + 11 },
 }
 
 def main(): Void = {
     let s = cell 0;
     let i = cell 0;
     while (@i < 12) {
-        s <- @s + h(@i, 5);
+        s <- @s + h(@i, 5) + h(@i, -1);
         i <- @i + 1
     };
     printLn(intToStr(@s))
@@ -585,10 +669,13 @@ EOF
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
 specs = re.findall(r'^define [^\n]*@"?__sdr_fn_recFail\$effspec\$[^"\s(]*"?\(', ir, re.M)
-assert len(specs) <= 8, f"per-fn L2 specialization budget exceeded: {len(specs)} > 8"
+assert len(specs) == 8, f"expected per-fn L2 specialization budget to saturate at 8, got {len(specs)}"
+h_m = re.search(r'^(define [^\n]*@"?__sdr_fn_h"?\(.*?^\})', ir, re.M | re.S)
+assert h_m, "missing h definition in e1_budget.ll"
+assert re.search(r'call [^\n]*@"?__sdr_fn_recFail"?\(', h_m.group(1)), "expected post-budget arms in h to call generic fallback recFail"
 PYEOF
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e1_budget$EXE_EXT" "$TMP_DIR/e1_budget.sdr"
-assert_eq "e1_budget_exec" "78" "$("$TMP_DIR/e1_budget$EXE_EXT")"
+assert_eq "e1_budget_exec" "192" "$("$TMP_DIR/e1_budget$EXE_EXT")"
 
 # ============================================================================
 # 5. Declaration / Arm Order Independence
