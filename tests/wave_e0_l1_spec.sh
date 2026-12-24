@@ -1240,4 +1240,266 @@ PYEOF
 "$ABS_SIDRA_BIN" build --no-project --no-cache --src-root "$TMP_DIR/r2mod" --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/r2mod_bin$EXE_EXT" "$TMP_DIR/r2mod/main.sdr"
 assert_eq "e0_r2_module_marker" "22" "$("$TMP_DIR/r2mod_bin$EXE_EXT")"
 
+# ============================================================================
+# 9. PR #397 Round 1 Fix Regressions:
+#    9a. Direct `eff_bind` adapter (inner L1 op calling outer L1 evidence)
+#        preserves `recStep$effspec$` with zero indirect calls; CPS adapter
+#        (inner L1 op calling outer L3/CPS effect) stays on generic/CPS path.
+#    9b. Relaxed pure-L1 budget positive proof rejects:
+#        - unresolved `TmApplyCls` callback (`indirect.sdr`),
+#        - `TmApplyDir` to a callee containing local L2 (`direct.sdr`),
+#        - chosen `CoEffRecSpec` op closure containing local L2 (`chosen.sdr`),
+#        while still specializing a genuine >400-node pure L1 walker and `zPure`.
+#    9c. Ordinary module path (no `.inner.closure.`) with >=64 top-level defs
+#        exercises parallel worker `pldEffOpKinds` merge (`SIDRA_JOBS=1` vs `4`).
+# ============================================================================
+
+cat > "$TMP_DIR/e0_r1_adapter.sdr" << 'EOF'
+use std.str.intToStr
+
+effect Step { def step(n: Int): Int }
+effect Boost { def boost(n: Int): Int }
+
+def recStep(n: Int, acc: Int): Int / Step =
+    if (n <= 0) acc else recStep(n - 1, acc + Step.step(n))
+
+pub def runStep(n: Int, bias: Int): Int / Boost =
+    match recStep(n, 0) { effect Step.step(x) -> resume(Boost.boost(x) + bias) }
+
+pub def runBoth(n: Int, bias: Int): Int =
+    match runStep(n, bias) { effect Boost.boost(x) -> resume(x * 2) }
+
+def main(): Void = printLn(intToStr(runBoth(4, 3)))
+EOF
+
+"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/e0_r1_adapter.ll" "$TMP_DIR/e0_r1_adapter.sdr"
+"$PYTHON" - "$TMP_DIR/e0_r1_adapter.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+specs = re.findall(r'^(define [^\n]*@"?__sdr_fn_recStep\$effspec\$[^"\s(]*"?\([^\n]*\{(?:.*?)^\})', ir, re.M | re.S)
+assert specs, "expected recStep$effspec$ for direct L1-over-L1 eff_bind adapter"
+fully_scalar = [fn for fn in specs if "{ ptr, ptr }" not in fn.splitlines()[0] and not re.findall(r'call [^\n]*%[\w.]+\(', fn)]
+assert fully_scalar, f"expected at least one fully scalarized direct recStep$effspec$, got:\n" + "\n".join(s.splitlines()[0] for s in specs)
+PYEOF
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_r1_adapter$EXE_EXT" "$TMP_DIR/e0_r1_adapter.sdr"
+assert_eq "e0_r1_adapter" "32" "$("$TMP_DIR/e0_r1_adapter$EXE_EXT")"
+
+cat > "$TMP_DIR/e0_r1_cps_adapter.sdr" << 'EOF'
+use std.str.intToStr
+
+effect Step { def step(n: Int): Int }
+effect Fork { def fork(n: Int): Int }
+
+def recStep(n: Int, acc: Int): Int / Step =
+    if (n <= 0) acc else recStep(n - 1, acc + Step.step(n))
+
+pub def runStepCps(n: Int): Int / Fork =
+    match recStep(n, 0) { effect Step.step(x) -> resume(Fork.fork(x)) }
+
+pub def runFork(n: Int): Int =
+    match runStepCps(n) { effect Fork.fork(x) -> resume(x) + resume(x + 1) }
+
+def main(): Void = printLn(intToStr(runFork(2)))
+EOF
+
+"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/e0_r1_cps_adapter.ll" "$TMP_DIR/e0_r1_cps_adapter.sdr"
+"$PYTHON" - "$TMP_DIR/e0_r1_cps_adapter.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+specs = re.findall(r'^define [^\n]*@"?__sdr_fn_recStep\$effspec\$[^"\s(]*"?\(', ir, re.M)
+assert not specs, f"CPS eff_bind adapter must stay on generic path, got: {specs}"
+PYEOF
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_r1_cps_adapter$EXE_EXT" "$TMP_DIR/e0_r1_cps_adapter.sdr"
+assert_eq "e0_r1_cps_adapter" "16" "$("$TMP_DIR/e0_r1_cps_adapter$EXE_EXT")"
+
+"$PYTHON" - "$TMP_DIR" << 'PYEOF'
+import os, sys
+tmp = sys.argv[1]
+arms48 = "\n".join(f"        {i} -> (tag + {i}) * (tag + {i + 3})," for i in range(48))
+arms16 = "\n".join(f"        {i} -> (tag + {i}) * (tag + {i + 3})," for i in range(16))
+
+header = """use std.str.intToStr
+
+effect Step { def step(x: Int): Int }
+effect Stop { def stop(): Never }
+
+def localStop(n: Int): Int / Stop = if (n % 2 == 0) Stop.stop() else n
+
+pub def finishL2(n: Int): Int = match localStop(n) {
+    v -> v,
+    effect Stop.stop() -> 7,
+}
+"""
+
+zpure = f"""
+def zPure(n: Int, tag: Int, acc: Int): Int / Step = {{
+    let bias = match tag {{
+{arms16}
+        _ -> tag + 1,
+    }};
+    if (n <= 0) acc + bias
+    else zPure(n - 1, tag + 1, acc + bias + Step.step(n))
+}}
+pub def runPure(n: Int, t: Int): Int =
+    match zPure(n, t, 0) {{ effect Step.step(x) -> resume(x + 7) }}
+"""
+
+# 9b-1: indirect.sdr (unresolved TmApplyCls callback)
+open(os.path.join(tmp, "e0_r1_indirect.sdr"), "w", encoding="utf-8").write(header + f"""
+def aMixed(n: Int, tag: Int, acc: Int, f: Int -> Int): Int / Step = {{
+    let bias = match tag {{
+{arms48}
+        _ -> tag + 1,
+    }};
+    if (n <= 0) acc + bias
+    else aMixed(n - 1, tag + 1, acc + bias + f(n) + Step.step(n), f)
+}}
+""" + zpure + """
+pub def runMixed(n: Int, t: Int, f: Int -> Int): Int =
+    match aMixed(n, t, 0, f) { effect Step.step(x) -> resume(x + 1) }
+def main(): Void =
+    printLn(intToStr(runMixed(4, 1, finishL2)) + ":" + intToStr(runPure(4, 1)))
+""")
+
+# 9b-2: direct.sdr (TmApplyDir to callee containing local L2)
+open(os.path.join(tmp, "e0_r1_direct.sdr"), "w", encoding="utf-8").write(header + f"""
+def aMixed(n: Int, tag: Int, acc: Int): Int / Step = {{
+    let bias = match tag {{
+{arms48}
+        _ -> tag + 1,
+    }};
+    if (n <= 0) acc + bias
+    else aMixed(n - 1, tag + 1, acc + bias + finishL2(n) + Step.step(n))
+}}
+""" + zpure + """
+pub def runMixed(n: Int, t: Int): Int =
+    match aMixed(n, t, 0) { effect Step.step(x) -> resume(x + 1) }
+def main(): Void =
+    printLn(intToStr(runMixed(4, 1)) + ":" + intToStr(runPure(4, 1)))
+""")
+
+# 9b-3: chosen.sdr (chosen CoEffRecSpec op closure containing local L2)
+open(os.path.join(tmp, "e0_r1_chosen.sdr"), "w", encoding="utf-8").write(header + f"""
+def aMixed(n: Int, tag: Int, acc: Int): Int / Step = {{
+    let bias = match tag {{
+{arms48}
+        _ -> tag + 1,
+    }};
+    if (n <= 0) acc + bias
+    else aMixed(n - 1, tag + 1, acc + bias + Step.step(n))
+}}
+""" + zpure + """
+pub def runMixed(n: Int, t: Int): Int =
+    match aMixed(n, t, 0) {
+        effect Step.step(x) -> resume(x + t + (match localStop(x) {
+            v -> v,
+            effect Stop.stop() -> 7,
+        })),
+    }
+def main(): Void =
+    printLn(intToStr(runMixed(4, 1)) + ":" + intToStr(runPure(4, 1)))
+""")
+
+# 9b-4: positive control (genuine >400-node pure L1 walker MUST still specialize)
+open(os.path.join(tmp, "e0_r1_big_pure.sdr"), "w", encoding="utf-8").write(f"""use std.str.intToStr
+effect Step {{ def step(x: Int): Int }}
+def bigPure(n: Int, tag: Int, acc: Int): Int / Step = {{
+    let bias = match tag {{
+{arms48}
+        _ -> tag + 1,
+    }};
+    if (n <= 0) acc + bias
+    else bigPure(n - 1, tag + 1, acc + bias + Step.step(n))
+}}
+pub def runBigPure(n: Int, t: Int): Int =
+    match bigPure(n, t, 0) {{ effect Step.step(x) -> resume(x + 7) }}
+def main(): Void = printLn(intToStr(runBigPure(4, 1)))
+""")
+PYEOF
+
+for probe in indirect direct chosen; do
+    "$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/e0_r1_${probe}.ll" "$TMP_DIR/e0_r1_${probe}.sdr"
+    "$PYTHON" - "$TMP_DIR/e0_r1_${probe}.ll" "$probe" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+probe = sys.argv[2]
+mixed_specs = re.findall(r'^define [^\n]*@"?__sdr_fn_aMixed\$effspec\$[^"\s(]*"?\(', ir, re.M)
+assert not mixed_specs, f"{probe}: aMixed must NOT trigger relaxed pure-L1 budget: {mixed_specs}"
+pure_specs = re.findall(r'^(define [^\n]*@"?__sdr_fn_zPure\$effspec\$[^"\s(]*"?\([^\n]*\{(?:.*?)^\})', ir, re.M | re.S)
+assert len(pure_specs) == 1, f"{probe}: expected 1 zPure$effspec$, found {len(pure_specs)}"
+fn = pure_specs[0]
+assert "{ ptr, ptr }" not in fn.splitlines()[0], f"{probe}: zPure$effspec$ kept $EffRec$: {fn.splitlines()[0]}"
+assert "alloca { ptr," not in fn and "@__sdr_tlab_alloc" not in fn, f"{probe}: zPure$effspec$ kept alloc:\n{fn}"
+assert not re.findall(r'call [^\n]*%[\w.]+\(', fn), f"{probe}: zPure$effspec$ kept indirect call:\n{fn}"
+PYEOF
+    "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_r1_${probe}$EXE_EXT" "$TMP_DIR/e0_r1_${probe}.sdr"
+    assert_eq "e0_r1_${probe}" "342:348" "$("$TMP_DIR/e0_r1_${probe}$EXE_EXT")"
+done
+
+"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/e0_r1_big_pure.ll" "$TMP_DIR/e0_r1_big_pure.sdr"
+"$PYTHON" - "$TMP_DIR/e0_r1_big_pure.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+specs = re.findall(r'^(define [^\n]*@"?__sdr_fn_bigPure\$effspec\$[^"\s(]*"?\([^\n]*\{(?:.*?)^\})', ir, re.M | re.S)
+assert len(specs) == 1, f"expected 1 bigPure$effspec$ for genuine >400-node pure L1 walker, got {len(specs)}"
+fn = specs[0]
+assert "{ ptr, ptr }" not in fn.splitlines()[0], f"bigPure$effspec$ kept $EffRec$: {fn.splitlines()[0]}"
+assert "alloca { ptr," not in fn and "@__sdr_tlab_alloc" not in fn, f"bigPure$effspec$ kept alloc:\n{fn}"
+assert not re.findall(r'call [^\n]*%[\w.]+\(', fn), f"bigPure$effspec$ kept indirect call:\n{fn}"
+PYEOF
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_r1_big_pure$EXE_EXT" "$TMP_DIR/e0_r1_big_pure.sdr"
+assert_eq "e0_r1_big_pure" "348" "$("$TMP_DIR/e0_r1_big_pure$EXE_EXT")"
+
+# 9c. Real parallel worker lowering (>=64 top-level defs, ordinary module name)
+mkdir -p "$TMP_DIR/parmerge"
+"$PYTHON" - "$TMP_DIR/parmerge/worker_ops.sdr" << 'PYEOF'
+import sys
+pads = "\n".join(f"pub def pad{i:02d}(x: Int): Int = x + {i}" for i in range(66))
+src = f"""effect Step {{ def step(x: Int): Int }}
+effect Fork {{ def fork(x: Int): Int }}
+
+def recApply(n: Int, acc: Int): Int / Step =
+    if (n <= 0) acc
+    else recApply(n - 1, acc + Step.step(n))
+
+def recFork(n: Int, acc: Int): Int / Fork =
+    if (n <= 0) acc
+    else recFork(n - 1, acc + Fork.fork(n))
+
+pub def runL1(n: Int, bias: Int): Int =
+    match recApply(n, 0) {{ effect Step.step(x) -> resume(x + bias) }}
+
+pub def runL3(n: Int): Int =
+    match recFork(n, 0) {{ effect Fork.fork(x) -> resume(x) + resume(x + 1) }}
+
+{pads}
+"""
+open(sys.argv[1], "w", encoding="utf-8").write(src)
+PYEOF
+
+cat > "$TMP_DIR/parmerge/main.sdr" << 'EOF'
+use std.str.intToStr
+use worker_ops.{runL1, runL3, pad65}
+
+def main(): Void = printLn(intToStr(runL1(4, 3)) + ":" + intToStr(runL3(2)) + ":" + intToStr(pad65(1)))
+EOF
+
+SIDRA_JOBS=1 "$ABS_SIDRA_BIN" build --no-project --no-cache --src-root "$TMP_DIR/parmerge" -O2 -e -o "$TMP_DIR/parmerge_j1.ll" "$TMP_DIR/parmerge/main.sdr"
+SIDRA_JOBS=4 "$ABS_SIDRA_BIN" build --no-project --no-cache --src-root "$TMP_DIR/parmerge" -O2 -e -o "$TMP_DIR/parmerge_j4.ll" "$TMP_DIR/parmerge/main.sdr"
+diff -u "$TMP_DIR/parmerge_j1.ll" "$TMP_DIR/parmerge_j4.ll"
+"$PYTHON" - "$TMP_DIR/parmerge_j1.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+l1_specs = re.findall(r'^(define [^\n]*@"?__sdr_fn_worker_ops\.recApply\$effspec\$[^"\s(]*"?\([^\n]*\{(?:.*?)^\})', ir, re.M | re.S)
+assert len(l1_specs) == 1, f"parmerge: expected 1 worker_ops.recApply$effspec$, got {len(l1_specs)}"
+fn = l1_specs[0]
+assert "{ ptr, ptr }" not in fn.splitlines()[0], f"parmerge: recApply$effspec$ kept $EffRec$: {fn.splitlines()[0]}"
+assert "alloca { ptr," not in fn and "@__sdr_tlab_alloc" not in fn, f"parmerge: recApply$effspec$ kept alloc:\n{fn}"
+assert not re.findall(r'call [^\n]*%[\w.]+\(', fn), f"parmerge: recApply$effspec$ kept indirect call:\n{fn}"
+l3_specs = re.findall(r'^define [^\n]*@"?__sdr_fn_worker_ops\.recFork\$effspec\$[^"\s(]*"?\(', ir, re.M)
+assert not l3_specs, f"parmerge: L3 recFork must NOT be specialized as direct L1: {l3_specs}"
+PYEOF
+"$ABS_SIDRA_BIN" build --no-project --no-cache --src-root "$TMP_DIR/parmerge" --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/parmerge_bin$EXE_EXT" "$TMP_DIR/parmerge/main.sdr"
+assert_eq "e0_r1_parmerge" "22:16:66" "$("$TMP_DIR/parmerge_bin$EXE_EXT")"
+
 echo "PASS [wave_e0_l1_spec]: all L1 static handler specialization & evidence unpacking checks passed!"
