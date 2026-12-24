@@ -101,7 +101,7 @@ use pkg.{
     NativeUnit, TargetCfg, AppleBundleCfg,
     CompileCallbacks, emptyTargetCfg,
     expandRspFlags, isAbsFlagPath, isLinkerNameValueOption, isWlNameValueFlag,
-    shellQuote, sidraHomeDir, absPath, findProjectRoot, resolveProjectGraph, buildProjectPkgGraph, resolveDefaultEntryFile,
+    shellQuote, sidraHomeDir, absPath, findProjectRoot, resolveProjectGraph, buildProjectPkgGraph, buildSelfPkgGraph, resolveDefaultEntryFile,
     resolveScriptProjectContext, currentPid, stripDepAndOutputCFlagsFlat,
     isStaticArchiveRequest,
     cmdInit, cmdAdd, cmdRemove, cmdFetch, cmdBuildProject, cmdRun, cmdTest
@@ -1503,12 +1503,47 @@ data SubcmdTarget {
 def resolveSubcmdTarget(opts: CliOpts, noProjectMsg: String): Result SubcmdTarget (String, String) =
     match opts.optInput {
         Some(inputFile) -> {
-            let useProjLoader = match opts.optSrcRoot { Some(_) -> true, None -> false };
-            let scopeDirs = match opts.optSrcRoot { Some(sr) -> [sr], None -> [inputFile] };
-            match buildCliPkgGraph(inputFile, opts.optSrcRoot, opts.optPkgFlags, opts.optDepFlags) {
-                Err(e) -> Err((inputFile, e)),
-                Ok((rootSpec, extSpecs)) ->
-                    Ok(TargetEntryFile(inputFile, scopeDirs, useProjLoader, rootSpec, extSpecs)),
+            let isVerify = opts.optSubcmd == Some("verify");
+            let noExplicitPkgFlags =
+                (match opts.optSrcRoot { Some(_) -> false, None -> true })
+                && (match opts.optPkgFlags { Nil -> true, _ -> false })
+                && (match opts.optDepFlags { Nil -> true, _ -> false });
+            let autoVerifyProjOpt =
+                if (isVerify && !opts.optNoProject && noExplicitPkgFlags) {
+                    let rawDir = pathDirname(inputFile);
+                    let searchDir = if (strLen(rawDir) == 0) "." else rawDir;
+                    findProjectRoot(searchDir)
+                } else None;
+            match autoVerifyProjOpt {
+                Some(projDir) -> match resolveProjectGraph(projDir, false, None, true) {
+                    Err(e) -> Err((inputFile, e)),
+                    Ok((rootMf, rootPkg, resolvedPkgs)) -> match diagApplyManifestLints(rootMf.mfLints) {
+                        Err(e) -> Err((inputFile, e)),
+                        Ok(()) -> {
+                            let ed = absPath(if (strLen(pathDirname(inputFile)) == 0) "." else pathDirname(inputFile));
+                            let inSrcRoots = any(rootPkg.srcRoots, sr -> {
+        let absSr = if (strStartsWith(sr, "/")) absPath(sr) else absPath(pathJoin(projDir, sr));
+        absSr == ed || strStartsWith(ed, absSr + "/")
+    });
+                            if (inSrcRoots) {
+                                let (rootSpec, extSpecs) = buildProjectPkgGraph(rootPkg, resolvedPkgs);
+                                Ok(TargetEntryFile(inputFile, [inputFile], true, rootSpec, extSpecs))
+                            } else {
+                                let (rootSpec, extSpecs) = buildSelfPkgGraph(rootPkg, resolvedPkgs, Some(ed));
+                                Ok(TargetEntryFile(inputFile, [inputFile], false, rootSpec, extSpecs))
+                            }
+                        },
+                    },
+                },
+                None -> {
+                    let useProjLoader = match opts.optSrcRoot { Some(_) -> true, None -> false };
+                    let scopeDirs = match opts.optSrcRoot { Some(sr) -> [sr], None -> [inputFile] };
+                    match buildCliPkgGraph(inputFile, opts.optSrcRoot, opts.optPkgFlags, opts.optDepFlags) {
+                        Err(e) -> Err((inputFile, e)),
+                        Ok((rootSpec, extSpecs)) ->
+                            Ok(TargetEntryFile(inputFile, scopeDirs, useProjLoader, rootSpec, extSpecs)),
+                    }
+                },
             }
         },
         None -> match findProjectRoot(".") {
@@ -1652,6 +1687,85 @@ def verifyLoadedDefs(rawDefs: List ast.Def, targetLabel: String, scopeDirs: List
     )
 }
 
+def discoverProtocolScripts(projDir: String): List String = {
+    let verifyDir = pathJoin(projDir, "verify");
+    if (!isDir(verifyDir)) Nil
+    else match readDir(verifyDir) {
+        Err(_) -> Nil,
+        Ok(entries) -> {
+            let namedRev: Cell (List String) = cell Nil;
+            let initRev: Cell (List String) = cell Nil;
+            forEach(entries, nm -> {
+                if (!strStartsWith(nm, ".") && strEndsWith(nm, ".sdr")) {
+                    let full = pathJoin(verifyDir, nm);
+                    if (fileExists(full)) {
+                        if (strContains(nm, "protocol")) {
+                            namedRev <- Cons(full, @namedRev)
+                        } else match readFile(full) {
+                            Ok(src) if (strContains(src, "protocolInit")) ->
+                                initRev <- Cons(full, @initRev),
+                            _ -> (),
+                        }
+                    }
+                }
+            });
+            match sortUniqueStrings(@namedRev) {
+                Nil -> sortUniqueStrings(@initRev),
+                xs -> xs,
+            }
+        },
+    }
+}
+
+def runVerifyProtocolDiscovery(opts: CliOpts): Result Int String = match findProjectRoot(".") {
+    None -> Err("no sidra.toml found and no .sdr file specified for `sidra verify --protocol`"),
+    Some(projDir) -> {
+        let scripts = discoverProtocolScripts(projDir);
+        match scripts {
+            Nil -> Err("no protocol scripts found in verify/ (expected verify/*protocol*.sdr or verify/*.sdr defining `protocolInit`)"),
+            _ -> {
+                let (rootMf, rootPkg, resolvedPkgs) = resolveProjectGraph(projDir, false, None, true)?;
+                diagApplyManifestLints(rootMf.mfLints)?;
+                let verifyDir = absPath(pathJoin(projDir, "verify"));
+                let (rootSpec, extSpecs) = buildSelfPkgGraph(rootPkg, resolvedPkgs, Some(verifyDir));
+                let anyFailed = cell false;
+                let firstErr: Cell (Option String) = cell None;
+                let multi = listLen(scripts) > 1;
+                let printedAny = cell false;
+                if (multi && opts.optJson) printLn("[");
+                forEach(scripts, pf -> {
+                    match @firstErr {
+                        Some(_) -> (),
+                        None -> {
+                            if (multi && !opts.optJson) {
+                                printLn("=== " + pf + " ===")
+                            };
+                            match loadEntryProgramDefs(pf, false, rootSpec, extSpecs, opts.optLibPaths) {
+                                Err(e) -> firstErr <- Some(e),
+                                Ok(rawDefs) -> {
+                                    if (multi && opts.optJson) {
+                                        if (@printedAny) printLn(",");
+                                        printedAny <- true
+                                    };
+                                    match verifyLoadedDefs(rawDefs, pf, [pf], opts) {
+                                        Err(e) -> firstErr <- Some(e),
+                                        Ok(code) -> if (code != 0) anyFailed <- true,
+                                    }
+                                },
+                            }
+                        },
+                    }
+                });
+                if (multi && opts.optJson) printLn("]");
+                match @firstErr {
+                    Some(e) -> Err(e),
+                    None -> Ok(if (@anyFailed) 1 else 0),
+                }
+            },
+        }
+    },
+}
+
 def runVerifySubcmd(opts: CliOpts): Result Int String = {
     let noProjMsg = "no sidra.toml found and no .sdr file specified (usage: sidra verify [file.sdr|std.<mod>|sys.<mod>] [--fn <name> ...] [--all] [--protocol] [--steps N] [--emit-lean <dir>] [--check-lean-lock] [--json] [--solver <path>] [--timeout 5000] [--no-implicit] [--no-cache])";
     match opts.optInput {
@@ -1660,6 +1774,7 @@ def runVerifySubcmd(opts: CliOpts): Result Int String = {
             let rawDefs = loadBuiltinStdlibProgram(modName, opts.optLibPaths)?;
             verifyLoadedDefs(rawDefs, virtLabel, Nil, opts)
         },
+        None if (opts.optVerifyProtocol) -> runVerifyProtocolDiscovery(opts),
         _ -> match resolveSubcmdTarget(opts, noProjMsg) {
             Err((_, msg)) -> Err(msg),
             Ok(TargetEntryFile(entryFile, scopeDirs, useProjLoader, rootSpec, extSpecs)) -> {
@@ -5558,6 +5673,36 @@ def runReplSubcmd(opts: CliOpts): Result Int String = {
     runRepl(rootSpec, extSpecs, opts.optLibPaths)
 }
 
+def printVerifyUsage(): Void = {
+    printLn("sidra verify — SMT-based static contract & bounded protocol verifier");
+    printLn("");
+    printLn("Usage:");
+    printLn("  sidra verify [file.sdr|std.<mod>|sys.<mod>] [options]");
+    printLn("  sidra verify --protocol [--steps N] [file.sdr] [options]");
+    printLn("");
+    printLn("Options:");
+    printLn("  --fn <name>                    Verify only the named function (repeatable)");
+    printLn("  --all                          Verify all functions in scope, not only `verified def`");
+    printLn("  --protocol                     Run bounded symbolic protocol model checking");
+    printLn("                                 (without a file, auto-discovers verify/*protocol*.sdr,");
+    printLn("                                  or verify/*.sdr defining `protocolInit`)");
+    printLn("  --steps <N>                    Unrolling bound for `--protocol` (default: 6)");
+    printLn("  --emit-lean <dir>              Emit Lean 4 proof stubs for `unknown` obligations");
+    printLn("  --check-lean-lock              Verify `sidra.proof.lock` entries by invoking Lean 4");
+    printLn("  --freestanding                 Validate freestanding layout & verify runtime code");
+    printLn("  --json                         Emit structured schema v2 JSON output");
+    printLn("  --solver <z3|cvc5|bitwuzla|path> Pin SMT solver binary");
+    printLn("  --timeout <ms>                 Per-check SMT solver timeout in ms (default: 5000)");
+    printLn("  --no-implicit                  Disable implicit bounds/div-zero/overflow obligations");
+    printLn("  --no-cache                     Bypass local verify proof cache");
+    printLn("  --no-project                   Ignore enclosing sidra.toml when verifying a file");
+    printLn("  --src-root <dir>               Multi-file module source root directory");
+    printLn("  --pkg <id>=<dir>               Register scoped external package root");
+    printLn("  --dep [from:]<alias>=<id>      Bind explicit package dependency alias");
+    printLn("  --dump-core <file>             Dump Core Sidra S-expression IR (.sdrcore)");
+    printLn("  -h, --help                     Show this help message")
+}
+
 def printUsage(): Void = {
     printLn("sidra — Self-hosting Sidra compiler & decentralized package manager");
     printLn("");
@@ -5904,7 +6049,10 @@ def tuneCompilerBatchGc(opts: CliOpts): Void = {
 def runDriver(): Result Int String = {
     let opts = parseCliArgs()?;
     if (opts.optHelp) {
-        printUsage();
+        match opts.optSubcmd {
+            Some("verify") -> printVerifyUsage(),
+            _ -> printUsage(),
+        };
         Ok(0)
     } else {
         tuneCompilerBatchGc(opts);

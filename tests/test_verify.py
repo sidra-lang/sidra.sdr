@@ -4578,6 +4578,7 @@ def main() -> int:
             pool.submit(test_verify_v2_phase3_vec_map_modifies, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_v2_phase4_protocol_lean, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_v3_auto_infer, sidra_abs, runtime_abs, z3_bin),
+            pool.submit(test_verify_v4a_soundness_and_ux, sidra_abs, runtime_abs, z3_bin),
         ]
         stdlib_futs = [
             pool.submit(_verify_one_stdlib, sidra, z3_bin, sf)
@@ -8855,6 +8856,317 @@ def main(): Void = ()
         assert not any(o["fn"] == "continueNoStep" and o["kind"] == "decreases" for o in d["obligations"]), d
 
     print("PASS [verify_v3_auto_infer]: monotonic loop invariant/decreases & private helper auto-summaries verified")
+
+
+def test_verify_v4a_soundness_and_ux(sidra: str, runtime: str, z3_bin: str) -> None:
+    """Wave V4-A regression tests:
+    1. CalleeSound transitive closure re-verification for normal `specs` (2+ hops under `--verified-opt -O2`).
+    2. Record-field payloadless enum ADT in `QF_BV` + counterexample decoding + pure derived `: Eq` alongside impure `Eq`.
+    3. `sidra verify --help`, automatic project `[deps]`/self-package loading for single files, and `verify/` protocol auto-discovery.
+    4. Counterexample readability: `QF_BVFP` ADT payload decoding, unfolded callee local filtering, and `--protocol` human-readable traces.
+    """
+    with tempfile.TemporaryDirectory(prefix="sidra_v4a_") as tmpdir:
+        tmp = Path(tmpdir)
+
+        def verify_json(name: str, src: str, extra: list[str] | None = None) -> tuple[subprocess.CompletedProcess, dict]:
+            p = tmp / f"{name}.sdr"
+            p.write_text(src, encoding="utf-8", newline="\n")
+            cmd = [sidra, "verify", "--no-cache", "--json", "--solver", z3_bin, *(extra or []), str(p)]
+            r = run(cmd)
+            assert r.stdout.strip().startswith("{") or r.stdout.strip().startswith("["), (cmd, r.returncode, r.stdout, r.stderr)
+            return r, json.loads(r.stdout)
+
+        # 1. CalleeSound 2-hop transitive spec re-verification (`bad` -> `wrap2` [0 obs] -> `readIdx`)
+        # Even with a 2-hop chain where `wrap2` has no obligations of its own, stripping `bad`'s
+        # `ensures` MUST trigger re-verification of `readIdx` and preserve its bounds check under
+        # `--verified-opt -O2`.
+        cs_sdr = tmp / "v4a_calleesound_2hop.sdr"
+        cs_sdr.write_text("""
+use std.str.intToStr
+def bad(x: Int): Int
+    ensures r -> r >= 0 && r < 4
+= x
+def wrap2(x: Int): Int = bad(x)
+def readIdx(arr: ImmArray Int, x: Int): Int = immArrayGet(arr, wrap2(x))
+def main(): Void = {
+    let a = arrayFreeze(arrayNew(4, 9));
+    printLn(intToStr(readIdx(a, 10)))
+}
+""", encoding="utf-8", newline="\n")
+        cs_ll = tmp / "v4a_calleesound_2hop.ll"
+        r_ir = run([sidra, "build", "--no-project", "--verified-opt", "--runtime", runtime, "-e", "-o", str(cs_ll), str(cs_sdr)])
+        assert r_ir.returncode == 0, (r_ir.stdout, r_ir.stderr)
+        read_ir = fn_ir_block(cs_ll.read_text(encoding="utf-8"), "readIdx")
+        assert "sdr_bounds_fail" in read_ir, read_ir
+        cs_bin = tmp / "v4a_calleesound_2hop"
+        r_b = run([sidra, "build", "--no-project", "--verified-opt", "--runtime", runtime, "-O2", "-o", str(cs_bin), str(cs_sdr)])
+        assert r_b.returncode == 0, (r_b.stdout, r_b.stderr)
+        r_run = run([str(cs_bin)])
+        assert r_run.returncode != 0, (r_run.returncode, r_run.stdout, r_run.stderr)
+
+        # 2a. Record-field payloadless enum ADT in QF_BV (exact repro_eff_status2.sdr + failing variant with decoded field)
+        r, d = verify_json("v4a_enum_record_ok", """
+pub data PricingStatus { PricingExact, PricingEstimated, PricingUnpriced }
+pub data ModelPricing { longCtxThreshold: Int, status: PricingStatus }
+
+pub verified def eff_direct(status: PricingStatus, longCtxThreshold: Int, modelCalls: Int): PricingStatus
+    ensures r -> match status {
+        PricingExact -> match r {
+            PricingEstimated -> longCtxThreshold > 0 && modelCalls > 1,
+            PricingExact -> !(longCtxThreshold > 0 && modelCalls > 1),
+            PricingUnpriced -> false,
+        },
+        PricingEstimated -> match r { PricingEstimated -> true, _ -> false },
+        PricingUnpriced -> match r { PricingUnpriced -> true, _ -> false },
+    }
+= {
+    let effCalls = if (modelCalls > 0) modelCalls else 1;
+    match status {
+        PricingExact -> if (longCtxThreshold > 0 && effCalls > 1) PricingEstimated else PricingExact,
+        PricingEstimated -> PricingEstimated,
+        PricingUnpriced -> PricingUnpriced,
+    }
+}
+
+pub verified def eff_record_let(pr: ModelPricing, modelCalls: Int): PricingStatus
+    ensures r -> match pr.status {
+        PricingExact -> match r {
+            PricingEstimated -> pr.longCtxThreshold > 0 && modelCalls > 1,
+            PricingExact -> !(pr.longCtxThreshold > 0 && modelCalls > 1),
+            PricingUnpriced -> false,
+        },
+        PricingEstimated -> match r { PricingEstimated -> true, _ -> false },
+        PricingUnpriced -> match r { PricingUnpriced -> true, _ -> false },
+    }
+= {
+    let st = pr.status;
+    let th = pr.longCtxThreshold;
+    let effCalls = if (modelCalls > 0) modelCalls else 1;
+    match st {
+        PricingExact -> if (th > 0 && effCalls > 1) PricingEstimated else PricingExact,
+        PricingEstimated -> PricingEstimated,
+        PricingUnpriced -> PricingUnpriced,
+    }
+}
+
+def main(): Void = ()
+""")
+        assert r.returncode == 0 and d["ok"] and d["proved"] == 2 and d["failed"] == 0 and d["unknown"] == 0, d
+
+        r, d = verify_json("v4a_enum_record_fail", """
+pub data PricingStatus { PricingExact, PricingEstimated, PricingUnpriced }
+pub data ModelPricing { longCtxThreshold: Int, status: PricingStatus }
+pub data Outer { pr: ModelPricing, tag: Int }
+
+pub verified def eff_record_fail(pr: ModelPricing, modelCalls: Int): PricingStatus
+    ensures r -> match pr.status {
+        PricingExact -> match r {
+            PricingEstimated -> pr.longCtxThreshold > 0 && modelCalls > 2,
+            PricingExact -> !(pr.longCtxThreshold > 0 && modelCalls > 2),
+            PricingUnpriced -> false,
+        },
+        PricingEstimated -> match r { PricingEstimated -> true, _ -> false },
+        PricingUnpriced -> match r { PricingUnpriced -> true, _ -> false },
+    }
+= {
+    let st = pr.status;
+    let th = pr.longCtxThreshold;
+    let effCalls = if (modelCalls > 0) modelCalls else 1;
+    match st {
+        PricingExact -> if (th > 0 && effCalls > 1) PricingEstimated else PricingExact,
+        PricingEstimated -> PricingEstimated,
+        PricingUnpriced -> PricingUnpriced,
+    }
+}
+
+pub verified def fail_outer(o: Outer): PricingStatus
+    ensures r -> match o.pr.status { PricingExact -> true, PricingEstimated -> match r { PricingUnpriced -> true, _ -> false }, PricingUnpriced -> true }
+= o.pr.status
+
+def main(): Void = ()
+""")
+        assert r.returncode == 1 and d["failed"] == 2, d
+        by_fn = {ob["fn"]: ob for ob in d["obligations"]}
+        ce_rec = by_fn["eff_record_fail"]["counterexample"]
+        assert ce_rec.get("pr.status") == "PricingExact", by_fn["eff_record_fail"]
+        ce_typed = {e["name"]: e for e in by_fn["eff_record_fail"]["counterexample_typed"]}
+        assert ce_typed["pr.status"]["type"] == "PricingStatus" and ce_typed["pr.status"]["value"] == "PricingExact", ce_typed
+        ce_out = by_fn["fail_outer"]["counterexample"]
+        assert ce_out.get("o.pr.status") == "PricingEstimated", by_fn["fail_outer"]
+
+        # 2b. Derived `: Eq` on payloadless enum stays pure even with `use std.str` and impure `instance Eq`
+        r, d = verify_json("v4a_enum_eq_pure", """
+use std.str
+pub data PricingStatus { PricingExact, PricingEstimated, PricingUnpriced } : Eq
+pub data UnitTag { UnitTag } : Eq
+pub data ModelPricing { status: PricingStatus }
+pub data ImpureT { x: Int }
+instance Eq ImpureT {
+    def (==)(a: ImpureT, b: ImpureT): Bool = {
+        let c = cell 0;
+        while (@c < 1) { c <- @c + 1 };
+        a.x == b.x
+    }
+}
+
+pub verified def statusCheck(pr: ModelPricing): Bool
+    ensures r -> r == (pr.status == PricingExact && pr.status != PricingUnpriced)
+= pr.status == PricingExact
+
+pub verified def unitCheck(u: UnitTag): Bool
+    ensures r -> r == (u == UnitTag)
+= u == UnitTag
+
+pub verified def mergePricingStatus(a: PricingStatus, b: PricingStatus): PricingStatus
+    ensures r -> r == mergePricingStatus(b, a)
+= match (a, b) {
+    (PricingUnpriced, _) -> PricingUnpriced,
+    (_, PricingUnpriced) -> PricingUnpriced,
+    (PricingEstimated, _) -> PricingEstimated,
+    (_, PricingEstimated) -> PricingEstimated,
+    _ -> PricingExact,
+}
+
+def main(): Void = ()
+""")
+        assert r.returncode == 0 and d["ok"] and d["proved"] == 3 and d["failed"] == 0 and d["unknown"] == 0, d
+        assert all(ob["logic"] in ("QF_BV", "QF_AUFBV") for ob in d["obligations"]), d
+
+        # 3a. `sidra verify --help` prints dedicated subcommand usage
+        r_help = run([sidra, "verify", "--help"])
+        assert r_help.returncode == 0, (r_help.returncode, r_help.stdout, r_help.stderr)
+        for flag in ("--protocol", "--steps", "--emit-lean", "--check-lean-lock", "--freestanding", "--all", "--fn", "--json", "--solver", "--timeout", "--no-implicit", "--no-cache", "--no-project"):
+            assert flag in r_help.stdout, f"missing {flag} in verify --help:\n{r_help.stdout}"
+
+        # 3b. Single-file `sidra verify` inside `sidra.toml` auto-loads self-package & `[deps]`,
+        #     and `sidra verify --protocol` auto-discovers `verify/` scripts.
+        dep_dir = tmp / "mydep"
+        (dep_dir / "src").mkdir(parents=True)
+        (dep_dir / "sidra.toml").write_text('[package]\nname = "mydep"\nversion = "0.1.0"\n', encoding="utf-8")
+        (dep_dir / "src" / "helper.sdr").write_text(
+            "pub def bump(n: Int): Int = if (n < 5) n + 1 else n\n",
+            encoding="utf-8",
+        )
+
+        proj_dir = tmp / "mypkg"
+        (proj_dir / "src").mkdir(parents=True)
+        (proj_dir / "verify").mkdir(parents=True)
+        (proj_dir / "sidra.toml").write_text(
+            '[package]\nname = "mypkg"\nversion = "0.1.0"\n\n[deps]\nmydep = { path = "../mydep" }\n',
+            encoding="utf-8",
+        )
+        (proj_dir / "src" / "core.sdr").write_text(
+            "use mydep.helper.bump\n"
+            "pub verified def stepUp(n: Int): Int\n"
+            "    requires n >= 0 && n <= 5\n"
+            "    ensures r -> r >= 0 && r <= 5\n"
+            "= bump(n)\n",
+            encoding="utf-8",
+        )
+        (proj_dir / "verify" / "alpha_protocol.sdr").write_text(
+            "use mypkg.core.stepUp\n"
+            "pub data St { count: Int }\n"
+            "def protocolInit(): St = St { count: 0 }\n"
+            "def protocolStep_inc(s: St): St = St { count: stepUp(s.count) }\n"
+            "def protocolInvariant(s: St): Bool = s.count >= 0 && s.count <= 5\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+        )
+
+        r_single = run([sidra, "verify", "--no-cache", "--json", "--solver", z3_bin, "src/core.sdr"], cwd=str(proj_dir))
+        assert r_single.returncode == 0, (r_single.stdout, r_single.stderr)
+        d_single = json.loads(r_single.stdout)
+        assert d_single["ok"] and d_single["proved"] == 1 and d_single["failed"] == 0, d_single
+
+        r_proto_file = run([sidra, "verify", "--no-cache", "--protocol", "--steps", "3", "--json", "--solver", z3_bin, "verify/alpha_protocol.sdr"], cwd=str(proj_dir))
+        assert r_proto_file.returncode == 0, (r_proto_file.stdout, r_proto_file.stderr)
+        d_pf = json.loads(r_proto_file.stdout)
+        assert d_pf["ok"] and d_pf["mode"] == "protocol", d_pf
+
+        r_proto_auto = run([sidra, "verify", "--no-cache", "--protocol", "--steps", "3", "--json", "--solver", z3_bin], cwd=str(proj_dir))
+        assert r_proto_auto.returncode == 0, (r_proto_auto.stdout, r_proto_auto.stderr)
+        d_pa = json.loads(r_proto_auto.stdout)
+        assert d_pa["ok"] and d_pa["mode"] == "protocol", d_pa
+
+        # Multi-script discovery emits valid JSON array
+        (proj_dir / "verify" / "beta_protocol.sdr").write_text(
+            "use mypkg.core.stepUp\n"
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_inc(s: Int): Int = stepUp(s)\n"
+            "def protocolInvariant(s: Int): Bool = s >= 0 && s <= 5\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+        )
+        r_proto_multi = run([sidra, "verify", "--no-cache", "--protocol", "--steps", "2", "--json", "--solver", z3_bin], cwd=str(proj_dir))
+        assert r_proto_multi.returncode == 0, (r_proto_multi.stdout, r_proto_multi.stderr)
+        d_pm = json.loads(r_proto_multi.stdout)
+        assert isinstance(d_pm, list) and len(d_pm) == 2 and all(x["ok"] for x in d_pm), d_pm
+
+        # Fallback discovery: verify/*.sdr defining `protocolInit` when no `*protocol*.sdr` exists
+        proj2_dir = tmp / "mypkg2"
+        (proj2_dir / "src").mkdir(parents=True)
+        (proj2_dir / "verify").mkdir(parents=True)
+        (proj2_dir / "sidra.toml").write_text('[package]\nname = "mypkg2"\nversion = "0.1.0"\n', encoding="utf-8")
+        (proj2_dir / "src" / "lib.sdr").write_text("pub def noop(x: Int): Int = x\n", encoding="utf-8")
+        (proj2_dir / "verify" / "sm_check.sdr").write_text(
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_stay(s: Int): Int = s\n"
+            "def protocolInvariant(s: Int): Bool = s == 0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+        )
+        r_proto_fb = run([sidra, "verify", "--no-cache", "--protocol", "--steps", "2", "--json", "--solver", z3_bin], cwd=str(proj2_dir))
+        assert r_proto_fb.returncode == 0, (r_proto_fb.stdout, r_proto_fb.stderr)
+        assert json.loads(r_proto_fb.stdout)["ok"], r_proto_fb.stdout
+
+        # 4a. QF_BVFP ADT payload counterexample decoding & unfolded callee local filtering
+        r, d = verify_json("v4a_adt_payload_and_callee_filter", """
+pub data Align { AlignTop, AlignBottom(Float) }
+
+def clampHeight(vpH: Float): Float = {
+    let safeVpH = if (vpH > 0.0) vpH else 100.0;
+    let cap = safeVpH * 0.5;
+    cap
+}
+
+pub verified def checkAlign(align: Align, vpH: Float): Float
+    requires vpH > 0.0 && vpH < 1000.0
+    ensures r -> r >= 0.0
+= {
+    let lim = clampHeight(vpH);
+    match align {
+        AlignTop -> lim,
+        AlignBottom(marginPx) -> lim - marginPx,
+    }
+}
+
+def main(): Void = ()
+""")
+        assert r.returncode == 1 and d["failed"] == 1, d
+        ob = d["obligations"][0]
+        ce = ob["counterexample"]
+        assert "align" in ce and ce["align"].startswith("AlignBottom(") and ce["align"].endswith(")"), ob
+        assert "safeVpH" not in ce and "cap" not in ce, f"callee internal locals leaked: {ce}"
+        typed_map = {e["name"]: e for e in ob["counterexample_typed"]}
+        assert typed_map["align"]["type"] == "Align" and typed_map["align"]["value"].startswith("AlignBottom("), typed_map
+
+        # 4b. Human-readable `--protocol` trace output
+        p_viol = tmp / "v4a_proto_trace.sdr"
+        p_viol.write_text(
+            "pub data St { n: Int }\n"
+            "def protocolInit(): St = St { n: 0 }\n"
+            "def protocolStep_bump(s: St, d: Int): St\n"
+            "    requires d > 0 && d <= 2\n"
+            "= St { n: s.n + d }\n"
+            "def protocolInvariant(s: St): Bool = s.n <= 2\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+        )
+        r_tr = run([sidra, "verify", "--no-cache", "--protocol", "--steps", "3", "--solver", z3_bin, str(p_viol)])
+        assert r_tr.returncode == 1, (r_tr.returncode, r_tr.stdout, r_tr.stderr)
+        assert "Step 0 ->" in r_tr.stdout and "Action: bump(" in r_tr.stdout and "Violated:" in r_tr.stdout, r_tr.stdout
+
+    print("PASS [verify_v4a_soundness_and_ux]: CalleeSound 2-hop, enum ADT QF_BV & :Eq purity, CLI/protocol discovery, and readable counterexamples verified")
 
 
 if __name__ == "__main__":

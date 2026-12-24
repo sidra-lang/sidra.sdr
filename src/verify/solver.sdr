@@ -25,7 +25,7 @@ use ast.{
     listContainsStr
 }
 use infer.{AdtInfo, VariantInfo, TypeInvMeta}
-use infer.unify.modulePrefixOf
+use infer.unify.{modulePrefixOf, stripDotPrefix, applyExplicitSubstList, buildPairMap}
 use core.{TaggedTerm, ExternDef, adtHeadAndArgs}
 use diag.{hexDigitUpperByte, hexNibbleVal}
 use smt.{
@@ -257,6 +257,7 @@ pub data VerifyCtx {
     vcInAutoProbe: Bool,
     vcAutoSummaries: Map String AutoFnSummary,
     vcNextSym: Cell Int,
+    vcSymTypes: Map String Type,
     vcPendingObsRev: Cell (List PendingOb),
     vcResultsRev: Cell (List ObResult),
     vcSolverErr: Cell (Option String),
@@ -311,7 +312,7 @@ def ctxUpdateScope(
     vcLastJumped: ctx.vcLastJumped,
     vcSolver: ctx.vcSolver, vcTimeoutMs: ctx.vcTimeoutMs, vcCheckImplicit: ctx.vcCheckImplicit,
     vcInAutoProbe: ctx.vcInAutoProbe, vcAutoSummaries: ctx.vcAutoSummaries,
-    vcNextSym: ctx.vcNextSym, vcPendingObsRev: ctx.vcPendingObsRev,
+    vcNextSym: ctx.vcNextSym, vcSymTypes: ctx.vcSymTypes, vcPendingObsRev: ctx.vcPendingObsRev,
     vcResultsRev: ctx.vcResultsRev, vcSolverErr: ctx.vcSolverErr,
 }
 pub def ctxWithOldState(ctx: VerifyCtx, oldOpt: Option SymState): VerifyCtx =
@@ -1074,11 +1075,10 @@ pub def smtSortDisplayType(s: SmtSort): String = match s {
     SmtArray(_, _) -> "Array",
 }
 
-pub def parseSmtModelTyped(
+def parseSmtModelRaw(
     out: String,
-    userVars: List (String, String),
     decls: List SmtDecl
-): (List (String, String), List (String, String, String)) = {
+): (Map String String, Map String String) = {
     let symVals: Map String String = mapNew();
     let symTypes: Map String String = mapNew();
     forEach(decls, d -> match d {
@@ -1125,15 +1125,173 @@ pub def parseSmtModelTyped(
             }
         }
     });
+    (symVals, symTypes)
+}
+
+def decodeDecimalTag(s: String): Option Int = {
+    let n = strLen(s);
+    if (n == 0) None
+    else {
+        let acc = cell 0;
+        let ok = cell true;
+        let i = cell 0;
+        while (@ok && @i < n) {
+            let b = strByteAt(s, @i);
+            if (b >= 48 && b <= 57) {
+                acc <- @acc * 10 + (b - 48);
+                i <- @i + 1
+            } else ok <- false
+        };
+        if (@ok) Some(@acc) else None
+    }
+}
+
+def decodeModelValueForType(
+    adtReg: Map String AdtInfo,
+    symVals: Map String String,
+    symTypes: Map String String,
+    smtSym: String,
+    ty: Type,
+    depth: Int
+): Option (String, String) = {
+    let fallbackScalar = () -> match mapGet(symVals, smtSym) {
+        Some(v) -> Some((match mapGet(symTypes, smtSym) { Some(ts) -> ts, None -> "unknown" }, v)),
+        None -> None,
+    };
+    if (depth > 6) fallbackScalar()
+    else match adtHeadAndArgs(ty) {
+        (Some(adtNm), targs) -> match mapGet(adtReg, adtNm) {
+            Some(info) -> match info.variants {
+                Cons(vi, Nil) -> match vi.fieldNames {
+                    Some(fnames) -> {
+                        let adtSub = buildPairMap(info.typeParams, targs);
+                        let ftys = applyExplicitSubstList(vi.fieldTypes, adtSub);
+                        let baseSym = sanitizeSmtIdent(smtSym) + "_c" + intToStr(vi.tag) + "_f";
+                        let partsRev = cell Nil;
+                        let anyPresent = cell false;
+                        let fnC = cell fnames;
+                        let ftC = cell ftys;
+                        let idx = cell 0;
+                        while (match (@fnC, @ftC) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                            match (@fnC, @ftC) {
+                                (Cons(fnm, rfn), Cons(fty, rft)) -> {
+                                    let fSym = baseSym + intToStr(@idx);
+                                    match decodeModelValueForType(adtReg, symVals, symTypes, fSym, fty, depth + 1) {
+                                        Some((_, fv)) -> {
+                                            anyPresent <- true;
+                                            partsRev <- Cons(fnm + ": " + fv, @partsRev)
+                                        },
+                                        None -> partsRev <- Cons(fnm + ": _", @partsRev),
+                                    };
+                                    fnC <- rfn;
+                                    ftC <- rft;
+                                    idx <- @idx + 1
+                                },
+                                _ -> (),
+                            }
+                        };
+                        if (@anyPresent) Some((stripDotPrefix(adtNm), stripDotPrefix(adtNm) + " { " + strJoin(listRev(@partsRev), ", ") + " }"))
+                        else None
+                    },
+                    None -> fallbackScalar(),
+                },
+                vs -> match mapGet(symVals, smtSym) {
+                    None -> None,
+                    Some(tagStr) -> match decodeDecimalTag(tagStr) {
+                        None -> Some((stripDotPrefix(adtNm), tagStr)),
+                        Some(tagInt) -> {
+                            let matched: Cell (Option VariantInfo) = cell None;
+                            forEach(vs, (vi: VariantInfo) -> {
+                                if (vi.tag == tagInt) matched <- Some(vi)
+                            });
+                            match @matched {
+                                None -> Some((stripDotPrefix(adtNm), tagStr)),
+                                Some(vi) -> {
+                                    let cn = stripDotPrefix(vi.vname);
+                                    let adtSub = buildPairMap(info.typeParams, targs);
+                                    let ftys = applyExplicitSubstList(vi.fieldTypes, adtSub);
+                                    match ftys {
+                                        Nil -> Some((stripDotPrefix(adtNm), cn)),
+                                        _ -> {
+                                            let baseSym = sanitizeSmtIdent(smtSym) + "_c" + intToStr(vi.tag) + "_f";
+                                            let partsRev = cell Nil;
+                                            let idx = cell 0;
+                                            let fnOpt = vi.fieldNames;
+                                            forEach(ftys, fty -> {
+                                                let fSym = baseSym + intToStr(@idx);
+                                                let fv = match decodeModelValueForType(adtReg, symVals, symTypes, fSym, fty, depth + 1) {
+                                                    Some((_, s)) -> s,
+                                                    None -> "_",
+                                                };
+                                                let item = match fnOpt {
+                                                    Some(fnames) -> match assocLookupByIdx(fnames, @idx) {
+                                                        Some(fnm) -> fnm + ": " + fv,
+                                                        None -> fv,
+                                                    },
+                                                    None -> fv,
+                                                };
+                                                partsRev <- Cons(item, @partsRev);
+                                                idx <- @idx + 1
+                                            });
+                                            let rendered = match fnOpt {
+                                                Some(_) -> cn + " { " + strJoin(listRev(@partsRev), ", ") + " }",
+                                                None -> cn + "(" + strJoin(listRev(@partsRev), ", ") + ")",
+                                            };
+                                            Some((stripDotPrefix(adtNm), rendered))
+                                        },
+                                    }
+                                },
+                            }
+                        },
+                    },
+                },
+            },
+            None -> fallbackScalar(),
+        },
+        _ -> fallbackScalar(),
+    }
+}
+
+def assocLookupByIdx(xs: List String, target: Int): Option String = {
+    let cur = cell xs;
+    let i = cell 0;
+    let out: Cell (Option String) = cell None;
+    while (match (@out, @cur) { (None, Cons(_, _)) -> true, _ -> false }) {
+        match @cur {
+            Cons(h, t) -> {
+                if (@i == target) out <- Some(h);
+                cur <- t;
+                i <- @i + 1
+            },
+            Nil -> (),
+        }
+    };
+    @out
+}
+
+pub def parseSmtModelWithCtx(
+    out: String,
+    userVars: List (String, String),
+    decls: List SmtDecl,
+    adtReg: Map String AdtInfo,
+    symTyMap: Map String Type
+): (List (String, String), List (String, String, String)) = {
+    let (symVals, symTypes) = parseSmtModelRaw(out, decls);
     let outModelRev: Cell (List (String, String)) = cell Nil;
     let outTypedRev: Cell (List (String, String, String)) = cell Nil;
     let seenNames: Map String Bool = mapNew();
     forEach(listRev(userVars), ((srcName, smtSym)) -> {
         if (!mapContains(seenNames, srcName) && !isInternalVarName(srcName)) {
-            match mapGet(symVals, smtSym) {
-                Some(v) -> {
+            let decoded = match mapGet(symTyMap, smtSym) {
+                Some(ty) -> decodeModelValueForType(adtReg, symVals, symTypes, smtSym, ty, 0),
+                None -> match mapGet(symVals, smtSym) {
+                    Some(v) -> Some((match mapGet(symTypes, smtSym) { Some(ts) -> ts, None -> "unknown" }, v)),
+                    None -> None,
+                },
+            };
+            match decoded {
+                Some((tyStr, v)) -> {
                     mapInsert(seenNames, srcName, true);
-                    let tyStr = match mapGet(symTypes, smtSym) { Some(ts) -> ts, None -> "unknown" };
                     outModelRev <- Cons((srcName, v), @outModelRev);
                     outTypedRev <- Cons((srcName, tyStr, v), @outTypedRev)
                 },
@@ -1143,6 +1301,13 @@ pub def parseSmtModelTyped(
     });
     (listRev(@outModelRev), listRev(@outTypedRev))
 }
+
+pub def parseSmtModelTyped(
+    out: String,
+    userVars: List (String, String),
+    decls: List SmtDecl
+): (List (String, String), List (String, String, String)) =
+    parseSmtModelWithCtx(out, userVars, decls, mapNew(), mapNew())
 pub def formatModelSummary(model: List (String, String)): Option String = match model {
     Nil -> None,
     _ -> Some("counterexample: " + strJoin(listMap(model, ((k, v)) -> k + " = " + v), ", ")),
@@ -1207,7 +1372,7 @@ def recordAnswer(ctx: VerifyCtx, po: PendingOb, logic: String, answer: Answer, e
         Unknown -> recordObResultEx(ctx, po.poFn, po.poKind, ObUnknown, po.poSpan, po.poMsg,
             Some("SMT solver returned unknown or timed out"), Nil, Nil, "solver_unknown_or_timeout", Some(logic)),
         Sat(raw) -> {
-            let (model, typedModel) = parseSmtModelTyped(raw, po.poSt.stUserVars, po.poSt.stDecls);
+            let (model, typedModel) = parseSmtModelWithCtx(raw, po.poSt.stUserVars, po.poSt.stDecls, ctx.vcAdtReg, ctx.vcSymTypes);
             let hint = match (formatModelSummary(model), po.poExtraHint) {
                 (Some(ce), Some(eh)) -> Some(ce + "; " + eh),
                 (Some(ce), None) -> Some(ce),
