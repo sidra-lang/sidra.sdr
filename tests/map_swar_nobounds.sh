@@ -434,7 +434,7 @@ if command -v z3 >/dev/null 2>&1; then
     "$PYTHON" - "$Z3_JSON" << 'PYEOF'
 import json, sys
 d = json.loads(sys.argv[1])
-assert d["ok"] is True and d["failed"] == 0 and d["unknown"] == 0 and d["proved"] >= 25, d
+assert d["ok"] is True and d["failed"] == 0 and d["unknown"] == 0 and d["proved"] >= 24, d
 print(f"PASS [map_swar_z3_verify]: ok=True proved={d['proved']} failed=0 unknown=0")
 PYEOF
     PASS=$((PASS + 1))

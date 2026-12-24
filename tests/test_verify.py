@@ -4581,6 +4581,7 @@ def main() -> int:
             pool.submit(test_verify_v4a_soundness_and_ux, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_v4b_protocol_power, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_v4c_real_equiv, sidra_abs, runtime_abs, z3_bin),
+            pool.submit(test_verify_string_adt_and_eq, sidra_abs, z3_bin),
         ]
         stdlib_futs = [
             pool.submit(_verify_one_stdlib, sidra, z3_bin, sf)
@@ -10779,6 +10780,175 @@ def main(): Void = ()
         assert "v'=Vec(len=1, [0]=2)" in r3_by["retVecPostFast"]["spec_result"], r3_by["retVecPostFast"]
 
     print("PASS [verify_v4c_real_equiv]: --float-model real and --equiv relational equivalence verified")
+
+
+def test_verify_string_adt_and_eq(sidra: str, z3_bin: str) -> None:
+    """Verify ADT match arms ignoring String payloads, String ==/!= modeling, and fail-closed boundaries."""
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_str_adt_") as td:
+        tmp = Path(td)
+
+        # Positive cases: ignored String payload in body/ensures, record ADT, AcpConfigConfirm, String ==/!=
+        pos_src = """data Event { Click(String), Close }
+data RecEvent { RClick { label: String }, RClose }
+pub data AcpConfigConfirm {
+    CfgConfirmed(String),
+    CfgMissingCurrentValue,
+    CfgMismatch(String),
+}
+
+verified def tagOf(ev: Event): Int
+    ensures r -> r == (match ev { Click(_) -> 1, Close -> 0 })
+= match ev {
+    Click(_) -> 1,
+    Close -> 0,
+}
+
+verified def tagOfUnusedBind(ev: Event): Int
+    ensures r -> r == 0 || r == 1
+= match ev {
+    Click(s) -> 1,
+    Close -> 0,
+}
+
+verified def tagOfRec(ev: RecEvent): Int
+    ensures r -> r == (match ev { RClick { label: _ } -> 1, RClose -> 0 })
+= match ev {
+    RClick { label: _ } -> 1,
+    RClose -> 0,
+}
+
+pub verified def evaluateAcpConfigConfirm(
+    hasCurrentValue: Bool,
+    confirmedNorm: String,
+    requestedNorm: String
+): AcpConfigConfirm
+    ensures r -> match r {
+        CfgConfirmed(_) -> hasCurrentValue && confirmedNorm != "" && confirmedNorm == requestedNorm,
+        CfgMissingCurrentValue -> !hasCurrentValue || confirmedNorm == "",
+        CfgMismatch(_) -> hasCurrentValue && confirmedNorm != "" && confirmedNorm != requestedNorm,
+    }
+=
+    if (!hasCurrentValue || confirmedNorm == "") {
+        CfgMissingCurrentValue
+    } else if (confirmedNorm != requestedNorm) {
+        CfgMismatch(confirmedNorm)
+    } else {
+        CfgConfirmed(confirmedNorm)
+    }
+
+verified def strEmptyEqLen(s: String): Bool
+    ensures r -> r == ((s == "") == (strLen(s) == 0))
+= (s == "") == (strLen(s) == 0)
+
+verified def strRefl(s: String): Bool
+    ensures r -> r
+= s == s
+
+verified def strSym(a: String, b: String): Bool
+    ensures r -> r
+= (a == b) == (b == a)
+
+verified def strLitEq(): Bool
+    ensures r -> r
+= "ab" == "ab"
+
+verified def strLitNe(): Bool
+    ensures r -> r
+= "ab" != "ac"
+
+def main(): Void = ()
+"""
+        pos_p = tmp / "str_adt_pos.sdr"
+        pos_p.write_text(pos_src, encoding="utf-8", newline="\n")
+        r_pos = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(pos_p)])
+        assert r_pos.returncode == 0, f"Positive String ADT / == tests failed:\n{r_pos.stdout}\n{r_pos.stderr}"
+        d_pos = json.loads(r_pos.stdout)
+        assert d_pos["ok"] is True and d_pos["failed"] == 0 and d_pos["unknown"] == 0, d_pos
+        by_fn = {o["fn"].split(".")[-1]: o for o in d_pos["obligations"]}
+        for name in (
+            "tagOf",
+            "tagOfUnusedBind",
+            "tagOfRec",
+            "evaluateAcpConfigConfirm",
+            "strEmptyEqLen",
+            "strRefl",
+            "strSym",
+            "strLitEq",
+            "strLitNe",
+        ):
+            assert by_fn[name]["verdict"] == "proved", by_fn[name]
+
+        # Negative soundness cases: false claims MUST be refuted
+        ref_src = """data Event { Click(String), Close }
+
+verified def badStrEq(a: String, b: String): Bool
+    ensures r -> r
+= a == b
+
+verified def badStrLitEq(): Bool
+    ensures r -> r
+= "ab" == "ac"
+
+verified def badEventTag(ev: Event): Int
+    ensures r -> r == 1
+= match ev {
+    Click(_) -> 1,
+    Close -> 0,
+}
+
+def main(): Void = ()
+"""
+        ref_p = tmp / "str_adt_ref.sdr"
+        ref_p.write_text(ref_src, encoding="utf-8", newline="\n")
+        r_ref = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(ref_p)])
+        assert r_ref.returncode == 1, f"Expected refutations:\n{r_ref.stdout}\n{r_ref.stderr}"
+        d_ref = json.loads(r_ref.stdout)
+        ref_by_fn = {o["fn"].split(".")[-1]: o for o in d_ref["obligations"]}
+        for name in ("badStrEq", "badStrLitEq", "badEventTag"):
+            assert ref_by_fn[name]["verdict"] == "refuted", ref_by_fn[name]
+
+        # Fail-closed cases: literal String pattern & unmodeled payload operation stay `unknown`
+        unk_src = """data Event { Click(String), Close }
+
+def unmodeledStrOp(s: String): Bool = {
+    let i = cell 0;
+    let found = cell false;
+    while (@i < strLen(s)) {
+        if (strByteAt(s, @i) == 65) { found <- true };
+        i <- @i + 1
+    };
+    @found
+}
+
+verified def strLitPat(ev: Event): Int
+    ensures r -> r >= 0
+= match ev {
+    Click("a") -> 1,
+    Click(_) -> 2,
+    Close -> 0,
+}
+
+verified def useUnmodeledPayload(ev: Event): Bool
+    ensures r -> r == true
+= match ev {
+    Click(s) -> unmodeledStrOp(s),
+    Close -> true,
+}
+
+def main(): Void = ()
+"""
+        unk_p = tmp / "str_adt_unk.sdr"
+        unk_p.write_text(unk_src, encoding="utf-8", newline="\n")
+        r_unk = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(unk_p)])
+        assert r_unk.returncode == 1, f"Expected unknowns:\n{r_unk.stdout}\n{r_unk.stderr}"
+        d_unk = json.loads(r_unk.stdout)
+        unk_by_fn = {}
+        for o in d_unk["obligations"]:
+            unk_by_fn.setdefault(o["fn"].split(".")[-1], []).append(o)
+        assert any(o["verdict"] == "unknown" and o["reason"] == "unmodeled_expr" for o in unk_by_fn["strLitPat"]), unk_by_fn["strLitPat"]
+        assert any(o["verdict"] == "refuted" for o in unk_by_fn["useUnmodeledPayload"]), unk_by_fn["useUnmodeledPayload"]
+
+    print("PASS [verify_string_adt_and_eq]: ignored String ADT payloads, String ==/!=, and fail-closed boundaries verified")
 
 
 if __name__ == "__main__":
