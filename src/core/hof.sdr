@@ -11,7 +11,7 @@ use sym.{SymTable, symTableNew, symIntern, symLookup, symResolve, symIdRaw, symI
 use sys.env.getEnv
 use sys.io.eprintLn
 use ast.{
-    Type, TyVoid, TyCon, TyArr, TyComp,
+    Type, TyVoid, TyCon, TyArr, TyTuple, TyComp,
     Scheme, ScmMono, ScmSlot,
     schemeBody, isInt64Type, listContainsStr, forEachZip, patBindsName, patBoundNames,
     Lit, LitInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
@@ -38,6 +38,7 @@ use core.walk.{
     TermCostConfig, termCostBounded
 }
 use core.purity.{isSyntacticallyPureValue}
+use core.pure_eval.{isPureBuiltinName}
 use core.ir.{JoinSpec, distinctParams, collectTermFreeVars, eachJoinContract, mapJoinContract, termHasJumpTo}
 use core.loop_ir.{
     collectScrutVarsInTerm, markReachFn, drainReachWorklist,
@@ -156,10 +157,13 @@ data CombOptCtx {
     coDispatchSpecCount: Cell Int,
     coDispatchSubSpecCount: Cell Int,
     coEffSpecCount: Cell Int,
+    coEffLargeSpecCount: Cell Int,
     coEffSpecPerFn: Map String Int,
     coActiveEffSpecs: Map String Bool,
     coEffSpecDepth: Cell Int,
     coEffOpOrigin: Map String String,
+    coEffOpKinds: Map String Bool,
+    coAllowEffSpec: Bool,
     coInDispatchSpec: Cell Bool,
     coInMatchScrut: Cell Bool,
     coFnInlines: Cell Int,
@@ -786,11 +790,50 @@ def coIsEligibleGeneralInlineFnWithMax(cctx: CombOptCtx, fd: FunDef, cExportSet:
         },
     }
 
-def coCloneClosureEnv(cctx: CombOptCtx): CloneClosureEnv = CloneClosureEnv {
-    cceLookupFn: nm -> mapGet(cctx.coFns, nm),
-    cceAllocFnName: orig -> coAllocUniqueFnName(cctx, orig, "$icls$"),
-    cceFreshBinder: hint -> coFreshBinder(cctx, hint),
-    cceRegisterFn: fd -> coRegisterFn(cctx, fd),
+def coResolveEffOpOrigin(cctx: CombOptCtx, entry: String): String =
+    match mapGet(cctx.coEffOpOrigin, entry) {
+        Some(orig) -> orig,
+        None -> entry,
+    }
+
+def coRecordEffOpClone(cctx: CombOptCtx, origEntry: String, newFd: FunDef): Void = {
+    let canon = coResolveEffOpOrigin(cctx, origEntry);
+    match mapGet(cctx.coEffOpKinds, canon) {
+        Some(true) -> mapInsert(cctx.coEffOpKinds, newFd.fnName, true),
+        Some(false) -> {
+            mapInsert(cctx.coEffOpKinds, newFd.fnName, false);
+            match mapGet(cctx.coFns, canon) {
+                Some(ofd) if (listLen(ofd.fnFvs) == listLen(newFd.fnFvs)
+                    && listLen(ofd.fnParams) == listLen(newFd.fnParams)) ->
+                    mapInsert(cctx.coEffOpOrigin, newFd.fnName, canon),
+                _ -> (),
+            }
+        },
+        None -> (),
+    }
+}
+
+def coCloneClosureEnv(cctx: CombOptCtx): CloneClosureEnv = {
+    let pendingOrig: Map String String = mapNew();
+    CloneClosureEnv {
+        cceLookupFn: nm -> mapGet(cctx.coFns, nm),
+        cceAllocFnName: orig -> {
+            let ne = coAllocUniqueFnName(cctx, orig, "$icls$");
+            mapInsert(pendingOrig, ne, orig);
+            ne
+        },
+        cceFreshBinder: hint -> coFreshBinder(cctx, hint),
+        cceRegisterFn: fd -> {
+            coRegisterFn(cctx, fd);
+            match mapGet(pendingOrig, fd.fnName) {
+                Some(orig) -> {
+                    let _ = mapRemove(pendingOrig, fd.fnName);
+                    coRecordEffOpClone(cctx, orig, fd)
+                },
+                None -> (),
+            }
+        },
+    }
 }
 
 def coCloneClosureEntryForEnv(
@@ -850,6 +893,7 @@ def coGetOrCreateFlatClsFn(
         },
         None -> {
             let flatName = coAllocUniqueFnName(cctx, clsFd.fnName, "$flat$");
+            if (mapGet(cctx.coEffOpKinds, clsFd.fnName) ?? false) mapInsert(cctx.coEffOpKinds, flatName, true);
             mapInsert(cctx.coFlatClsMap, clsFd.fnName, flatName);
             forEach(@cctx.coProdState, (pf: ProdFlattenState) -> {
                 pf.pfUndoFlatCls <- Cons(clsFd.fnName, @pf.pfUndoFlatCls)
@@ -2190,10 +2234,360 @@ def coIsDirectEffRecAdt(ctorMap: Map String (String, VariantInfo), adtName: Stri
         _ -> None,
     }
 
-def coIsNonDirectEffOpEntry(entry: String): Bool =
-    strContains(entry, "eff_l3_")
-    || strContains(entry, "eff_cps")
-    || strContains(entry, "eff_ccoercek")
+def coIsNonDirectEffOpEntry(cctx: CombOptCtx, entry: String): Bool =
+    mapGet(cctx.coEffOpKinds, entry) ?? false
+
+def coIsEffRuntimeAdtName(name: String): Bool =
+    name == "$EffRes"
+    || name == "$EffCpsStep"
+    || name == "$EffSlot"
+    || strStartsWith(name, "$EffResume$")
+    || strStartsWith(name, "$EffYield$")
+
+def coIsEffRuntimeCtorName(name: String): Bool =
+    name == "$EffOk"
+    || name == "$EffAbort"
+    || name == "$EffSlotEmpty"
+    || name == "$EffSlotFull"
+    || name == "$CpsDone"
+    || name == "$CpsAbort"
+    || name == "$CpsSuspend"
+    || name == "$CpsMore"
+
+def coTypeHasEffRuntime(ty: Type, includeEffRec: Bool): Bool = match ty {
+    TyCon(n) -> coIsEffRuntimeAdtName(n) || (includeEffRec && strStartsWith(n, "$EffRec$")),
+    TyArr(_, ef, ps, r) ->
+        coTypeHasEffRuntime(ef, includeEffRec)
+        || any(ps, p -> coTypeHasEffRuntime(p, includeEffRec))
+        || coTypeHasEffRuntime(r, includeEffRec),
+    TyTuple(es) -> any(es, e -> coTypeHasEffRuntime(e, includeEffRec)),
+    TyComp(b, a) -> coTypeHasEffRuntime(b, includeEffRec) || coTypeHasEffRuntime(a, includeEffRec),
+    _ -> false,
+}
+
+def coPatHasEffRuntime(pat: Pattern): Bool = match pat {
+    PatCtor(cn, ps) -> coIsEffRuntimeCtorName(cn) || any(ps, coPatHasEffRuntime),
+    PatTuple(ps) -> any(ps, coPatHasEffRuntime),
+    _ -> false,
+}
+
+def coIsNonL1EffIntrinsic(name: String): Bool =
+    strStartsWith(name, "$eff$")
+    || strStartsWith(name, "__eff")
+    || strStartsWith(name, "sdr_eff_")
+
+def coDropName(xs: List String, nm: String): List String =
+    listFilter(xs, s -> s != nm)
+
+def coDropNames(xs: List String, nms: List String): List String =
+    listFilter(xs, s -> !listContainsStr(nms, s))
+
+def coDirectEffRecCtor(cctx: CombOptCtx, ctorNm: String): Bool =
+    match mapGet(cctx.coCtorMap, ctorNm) {
+        Some((adtNm, _)) -> match coIsDirectEffRecAdt(cctx.coCtorMap, adtNm) {
+            Some(_) -> true,
+            None -> false,
+        },
+        None -> false,
+    }
+
+def coIsSafeLeafBuiltin(name: String): Bool =
+    !isConcSpawnIntrinsic(name)
+    && !coIsNonL1EffIntrinsic(name)
+    && (
+        isPureBuiltinName(name)
+        || name == "cellNew"
+        || name == "cellGet"
+        || name == "cellSet"
+        || name == "$gs$cellNew"
+        || name == "$gs$cellGet"
+        || name == "$gs$cellSet"
+        || name == "panic"
+        || name == "ptrAllocBytes"
+        || name == "ptrByteAt"
+        || name == "ptrSetByte"
+        || name == "ptrCopyBytes"
+        || name == "ptrCopyFromStr"
+        || name == "ptrSliceToString"
+    )
+
+def coDirectEffRecAdtOfType(cctx: CombOptCtx, ty: Type): Option String = match ty {
+    TyCon(adtName) -> match coIsDirectEffRecAdt(cctx.coCtorMap, adtName) {
+        Some(_) -> Some(adtName),
+        None -> None,
+    },
+    _ -> None,
+}
+
+def coCheckMakeClsPureL1(
+    cctx: CombOptCtx,
+    vd: VarDecl,
+    cls: ClosureSpec,
+    rem: Cell Int,
+    visited: Map String Bool,
+    directEvVars: List String,
+    directClsVars: List String,
+    provenEvAdts: List String
+): Bool =
+    !strStartsWith(vd.vname, "$ev$heap$")
+    && !coIsNonDirectEffOpEntry(cctx, cls.clsEntry)
+    && !coTypeHasEffRuntime(schemeBody(vd.vscm), false)
+    && (match mapGet(cctx.coFns, cls.clsEntry) {
+        None -> false,
+        Some(cfd) ->
+            if (
+                coTypeHasEffRuntime(schemeBody(cfd.fnScm), false)
+                || listLen(cfd.fnFvs) != listLen(cls.clsFvs)
+            ) false
+            else {
+                let fvEvRev: Cell (List String) = cell Nil;
+                let fvClsRev: Cell (List String) = cell Nil;
+                let maskRev: Cell (List String) = cell Nil;
+                forEachZip(cfd.fnFvs, cls.clsFvs, (fvd: VarDecl, cfv: String) ->
+                    if (listContainsStr(directEvVars, cfv)) {
+                        fvEvRev <- Cons(fvd.vname, @fvEvRev);
+                        maskRev <- Cons("E", @maskRev)
+                    } else if (listContainsStr(directClsVars, cfv)) {
+                        fvClsRev <- Cons(fvd.vname, @fvClsRev);
+                        maskRev <- Cons("C", @maskRev)
+                    } else {
+                        maskRev <- Cons("-", @maskRev)
+                    }
+                );
+                let effEvRev: Cell (List String) = cell listRev(@fvEvRev);
+                let pMaskRev: Cell (List String) = cell Nil;
+                match provenEvAdts {
+                    Nil -> (),
+                    _ -> forEach(cfd.fnParams, (p: VarDecl) -> match coDirectEffRecAdtOfType(cctx, schemeBody(p.vscm)) {
+                        Some(adtNm) if (listContainsStr(provenEvAdts, adtNm)) -> {
+                            effEvRev <- Cons(p.vname, @effEvRev);
+                            pMaskRev <- Cons("E", @pMaskRev)
+                        },
+                        _ -> pMaskRev <- Cons("-", @pMaskRev),
+                    }),
+                };
+                let clsKey = cls.clsEntry + "|cls|" + strJoin(listRev(@maskRev), "") + "|p|" + strJoin(listRev(@pMaskRev), "");
+                if (mapContains(visited, clsKey)) true else {
+                    mapInsert(visited, clsKey, true);
+                    coTermIsPureL1(cctx, cfd.fnBody, rem, visited, @effEvRev, listRev(@fvClsRev))
+                }
+            },
+    })
+
+def coTermIsPureL1(
+    cctx: CombOptCtx,
+    tm: TaggedTerm,
+    rem: Cell Int,
+    visited: Map String Bool,
+    directEvVars: List String,
+    directClsVars: List String
+): Bool =
+    if (@rem <= 0) false
+    else {
+        rem <- @rem - 1;
+        if (coTypeHasEffRuntime(schemeBody(tm.tscm), false)) false
+        else match tm.tnode {
+            TmLet(vd, v, b) -> {
+                if (
+                    strStartsWith(vd.vname, "$ev$heap$")
+                    || coTypeHasEffRuntime(schemeBody(vd.vscm), false)
+                    || !coTermIsPureL1(cctx, v, rem, visited, directEvVars, directClsVars)
+                ) false
+                else {
+                    let evBase = coDropName(directEvVars, vd.vname);
+                    let clsBase = coDropName(directClsVars, vd.vname);
+                    let (bEv, bCls) = match v.tnode {
+                        TmVar(src) -> (
+                            if (listContainsStr(directEvVars, src)) Cons(vd.vname, evBase) else evBase,
+                            if (listContainsStr(directClsVars, src)) Cons(vd.vname, clsBase) else clsBase
+                        ),
+                        _ -> (evBase, clsBase),
+                    };
+                    coTermIsPureL1(cctx, b, rem, visited, bEv, bCls)
+                }
+            },
+            TmMakeCls(vd, cls, b) ->
+                coCheckMakeClsPureL1(cctx, vd, cls, rem, visited, directEvVars, directClsVars, Nil)
+                && coTermIsPureL1(
+                    cctx, b, rem, visited,
+                    coDropName(directEvVars, vd.vname),
+                    Cons(vd.vname, coDropName(directClsVars, vd.vname))
+                ),
+            TmJoin(js, eb) -> {
+                let shadowed = listMap(js.jsParams, (p: VarDecl) -> p.vname);
+                let bodyEv = coDropNames(directEvVars, shadowed);
+                let bodyCls = coDropNames(directClsVars, shadowed);
+                let cOk = cell true;
+                eachJoinContract(js.jsContract, (ctm: TaggedTerm) ->
+                    if (@cOk && !coTermIsPureL1(cctx, ctm, rem, visited, bodyEv, bodyCls)) cOk <- false);
+                @cOk
+                && coTermIsPureL1(cctx, js.jsBody, rem, visited, bodyEv, bodyCls)
+                && coTermIsPureL1(cctx, eb, rem, visited, directEvVars, directClsVars)
+            },
+            TmMakeData(adt, _, fs, ftys, targs) ->
+                !coIsEffRuntimeAdtName(adt)
+                && (!strStartsWith(adt, "$EffRec$") || (match coIsDirectEffRecAdt(cctx.coCtorMap, adt) { Some(_) -> true, None -> false }))
+                && !any(ftys, t -> coTypeHasEffRuntime(t, false))
+                && !any(targs, t -> coTypeHasEffRuntime(t, false))
+                && all(fs, f -> coTermIsPureL1(cctx, f, rem, visited, directEvVars, directClsVars)),
+            TmMatch(s, arms) -> {
+                let scrutIsDirectEv = match s.tnode {
+                    TmVar(sn) -> listContainsStr(directEvVars, sn),
+                    _ -> false,
+                };
+                coTermIsPureL1(cctx, s, rem, visited, directEvVars, directClsVars)
+                && all(arms, (a: CoreArm) -> {
+                    if (coPatHasEffRuntime(a.caPat)) false
+                    else {
+                        let bound = patBoundNames(a.caPat, Nil);
+                        let armEv = coDropNames(directEvVars, bound);
+                        let armCls0 = coDropNames(directClsVars, bound);
+                        let armCls = if (scrutIsDirectEv) match a.caPat {
+                            PatCtor(ctorNm, fieldPats) if (coDirectEffRecCtor(cctx, ctorNm)) -> {
+                                let acc = cell armCls0;
+                                forEach(fieldPats, (fp: Pattern) -> match fp {
+                                    PatVar(fnm, _) -> acc <- Cons(fnm, @acc),
+                                    _ -> (),
+                                });
+                                @acc
+                            },
+                            _ -> armCls0,
+                        } else armCls0;
+                        (match a.caGuard { Some(g) -> coTermIsPureL1(cctx, g, rem, visited, armEv, armCls), None -> true })
+                        && coTermIsPureL1(cctx, a.caBody, rem, visited, armEv, armCls)
+                    }
+                })
+            },
+            TmApplyCls(callee, args) ->
+                (match callee.tnode {
+                    TmVar(cv) -> listContainsStr(directClsVars, cv),
+                    _ -> false,
+                })
+                && all(args, a -> coTermIsPureL1(cctx, a, rem, visited, directEvVars, directClsVars)),
+            TmApplyDir(vd, args) ->
+                !coIsNonL1EffIntrinsic(vd.vname)
+                && !coTypeHasEffRuntime(schemeBody(vd.vscm), false)
+                && (match mapGet(cctx.coFns, vd.vname) {
+                    None ->
+                        !mapContains(cctx.coExterns, vd.vname)
+                        && coIsSafeLeafBuiltin(vd.vname)
+                        && all(args, a -> coTermIsPureL1(cctx, a, rem, visited, directEvVars, directClsVars)),
+                    Some(cfd) ->
+                        if (
+                            coTypeHasEffRuntime(schemeBody(cfd.fnScm), false)
+                            || listLen(cfd.fnParams) != listLen(args)
+                        ) false
+                        else {
+                            let provenEvAdtsRev: Cell (List String) = cell Nil;
+                            let badEvAdtsRev: Cell (List String) = cell Nil;
+                            forEachZip(cfd.fnParams, args, (pvd: VarDecl, arg: TaggedTerm) ->
+                                match coDirectEffRecAdtOfType(cctx, schemeBody(pvd.vscm)) {
+                                    Some(adtNm) -> match arg.tnode {
+                                        TmVar(av) if (listContainsStr(directEvVars, av)) ->
+                                            if (!listContainsStr(@provenEvAdtsRev, adtNm)) provenEvAdtsRev <- Cons(adtNm, @provenEvAdtsRev),
+                                        _ ->
+                                            if (!listContainsStr(@badEvAdtsRev, adtNm)) badEvAdtsRev <- Cons(adtNm, @badEvAdtsRev),
+                                    },
+                                    None -> (),
+                                }
+                            );
+                            let provenEvAdts = listFilter(@provenEvAdtsRev, nm -> !listContainsStr(@badEvAdtsRev, nm));
+                            let calleeEvRev: Cell (List String) = cell Nil;
+                            let calleeClsRev: Cell (List String) = cell Nil;
+                            let maskRev: Cell (List String) = cell Nil;
+                            let argsOk = cell true;
+                            forEachZip(cfd.fnParams, args, (pvd: VarDecl, arg: TaggedTerm) -> if (@argsOk) match arg.tnode {
+                                TmMakeCls(cvd, cls, cb) if (match cb.tnode { TmVar(bv) -> bv == cvd.vname, _ -> false }) -> {
+                                    if (!coCheckMakeClsPureL1(cctx, cvd, cls, rem, visited, directEvVars, directClsVars, provenEvAdts)) argsOk <- false
+                                    else {
+                                        calleeClsRev <- Cons(pvd.vname, @calleeClsRev);
+                                        maskRev <- Cons("C", @maskRev)
+                                    }
+                                },
+                                _ ->
+                                    if (!coTermIsPureL1(cctx, arg, rem, visited, directEvVars, directClsVars)) argsOk <- false
+                                    else match arg.tnode {
+                                        TmVar(av) if (listContainsStr(directEvVars, av)) -> {
+                                            calleeEvRev <- Cons(pvd.vname, @calleeEvRev);
+                                            maskRev <- Cons("E", @maskRev)
+                                        },
+                                        TmVar(av) if (listContainsStr(directClsVars, av)) -> {
+                                            calleeClsRev <- Cons(pvd.vname, @calleeClsRev);
+                                            maskRev <- Cons("C", @maskRev)
+                                        },
+                                        _ -> maskRev <- Cons("-", @maskRev),
+                                    },
+                            });
+                            @argsOk && {
+                                let visitKey = vd.vname + "|" + strJoin(listRev(@maskRev), "");
+                                if (mapContains(visited, visitKey)) true else {
+                                    mapInsert(visited, visitKey, true);
+                                    coTermIsPureL1(cctx, cfd.fnBody, rem, visited, listRev(@calleeEvRev), listRev(@calleeClsRev))
+                                }
+                            }
+                        },
+                }),
+            _ -> !anyChild(tm, c -> !coTermIsPureL1(cctx, c, rem, visited, directEvVars, directClsVars)),
+        }
+    }
+
+def coChoicesProvePureL1Params(
+    cctx: CombOptCtx,
+    ps: List VarDecl,
+    chs: List (Option CoEffRecSpec),
+    rem: Cell Int,
+    visited: Map String Bool
+): Bool = match (ps, chs) {
+    (Nil, Nil) -> true,
+    (Cons(p, rp), Cons(Some(spec), rc)) ->
+        !spec.cerIsHeap
+        && !coTypeHasEffRuntime(schemeBody(p.vscm), false)
+        && all(spec.cerOps, (op: CoEffOpSpec) ->
+            !coIsNonDirectEffOpEntry(cctx, op.ceoCanonEntry)
+            && !coTypeHasEffRuntime(schemeBody(op.ceoClsFd.fnScm), false)
+            && !any(op.ceoClsFd.fnFvs, (fv: VarDecl) -> coTypeHasEffRuntime(schemeBody(fv.vscm), false))
+            && !any(op.ceoClsFd.fnParams, (fp: VarDecl) -> coTypeHasEffRuntime(schemeBody(fp.vscm), false))
+            && (match mapGet(cctx.coFns, op.ceoCanonEntry) {
+                None -> false,
+                Some(opFd) -> {
+                    let opKey = op.ceoCanonEntry + "|op";
+                    if (mapContains(visited, opKey)) true else {
+                        mapInsert(visited, opKey, true);
+                        coTermIsPureL1(cctx, opFd.fnBody, rem, visited, Nil, Nil)
+                    }
+                },
+            })
+        )
+        && coChoicesProvePureL1Params(cctx, rp, rc, rem, visited),
+    (Cons(p, rp), Cons(None, rc)) ->
+        !coTypeHasEffRuntime(schemeBody(p.vscm), true)
+        && coChoicesProvePureL1Params(cctx, rp, rc, rem, visited),
+    _ -> false,
+}
+
+def coIsPureL1Target(
+    cctx: CombOptCtx,
+    targetFd: FunDef,
+    choices: List (Option CoEffRecSpec),
+    resScm: Scheme
+): Bool = {
+    let rem = cell 4096;
+    let visited: Map String Bool = mapNew();
+    let initEvRev: Cell (List String) = cell Nil;
+    let maskRev: Cell (List String) = cell Nil;
+    forEachZip(targetFd.fnParams, choices, (pvd: VarDecl, chOpt: Option CoEffRecSpec) -> match chOpt {
+        Some(_) -> {
+            initEvRev <- Cons(pvd.vname, @initEvRev);
+            maskRev <- Cons("E", @maskRev)
+        },
+        None -> maskRev <- Cons("-", @maskRev),
+    });
+    mapInsert(visited, targetFd.fnName + "|" + strJoin(listRev(@maskRev), ""), true);
+    !coTypeHasEffRuntime(schemeBody(targetFd.fnScm), false)
+    && !coTypeHasEffRuntime(schemeBody(resScm), false)
+    && coChoicesProvePureL1Params(cctx, targetFd.fnParams, choices, rem, visited)
+    && coTermIsPureL1(cctx, targetFd.fnBody, rem, visited, listRev(@initEvRev), Nil)
+}
 
 def coTermConstructsDirectEffRec(tm: TaggedTerm, ctorMap: Map String (String, VariantInfo)): Bool = match tm.tnode {
     TmMakeData(adtName, 0, _, _, _) -> match coIsDirectEffRecAdt(ctorMap, adtName) {
@@ -2247,7 +2641,7 @@ def coResolveKnownDirectEffRec(
                 None -> ok <- false,
                 Some((cls, clsFd)) ->
                     if (
-                        coIsNonDirectEffOpEntry(cls.clsEntry)
+                        coIsNonDirectEffOpEntry(cctx, cls.clsEntry)
                         || coTypeBlocksInline(schemeBody(clsFd.fnScm))
                         || coVarDeclsBlockInline(clsFd.fnFvs)
                         || coVarDeclsBlockInline(clsFd.fnParams)
@@ -2258,7 +2652,7 @@ def coResolveKnownDirectEffRec(
                             Some(origNm) -> match mapGet(cctx.coFns, origNm) {
                                 Some(ofd) if (listLen(ofd.fnFvs) == listLen(cls.clsFvs)
                                     && listLen(ofd.fnParams) == listLen(clsFd.fnParams)
-                                    && !coIsNonDirectEffOpEntry(origNm)) -> (origNm, ofd),
+                                    && !coIsNonDirectEffOpEntry(cctx, origNm)) -> (origNm, ofd),
                                 _ -> (cls.clsEntry, clsFd),
                             },
                             None -> (cls.clsEntry, clsFd),
@@ -2414,7 +2808,8 @@ def coTrySpecializeEffRecCall(
     inMatchScrut: Bool
 ): Option TaggedTerm =
     if (
-        listLen(targetFd.fnParams) != listLen(callArgs)
+        !cctx.coAllowEffSpec
+        || listLen(targetFd.fnParams) != listLen(callArgs)
         || (match targetFd.fnFvs { Cons(_, _) -> true, Nil -> false })
         || targetFd.fnName == "main"
         || strStartsWith(targetFd.fnName, "__ctor_")
@@ -2501,17 +2896,28 @@ def coTrySpecializeEffRecCall(
                     let perFnCnt = match mapGet(cctx.coEffSpecPerFn, targetFd.fnName) { Some(n) -> n, None -> 0 };
                     let maxPerFn = if (cctx.coCompact) 2 else 8;
                     let maxTotal = if (cctx.coCompact) 16 else 384;
-                    let maxNodes = if (cctx.coCompact) 96 else 400;
                     let inProdFlatten = match @cctx.coProdState { Some(_) -> true, None -> false };
-                    let budgetOk =
+                    let baseBudgetOk =
                         !inProdFlatten
                         && !mapContains(cctx.coActiveEffSpecs, targetFd.fnName)
                         && @cctx.coEffSpecDepth < 16
-                        && perFnCnt < maxPerFn
+                        && perFnCnt < maxPerFn;
+                    let baseMaxNodes = if (cctx.coCompact) 96 else 400;
+                    let useRegularQuota =
+                        baseBudgetOk
                         && @cctx.coEffSpecCount < maxTotal
-                        && termAndPatNodesWithin(targetFd.fnBody, maxNodes)
+                        && termAndPatNodesWithin(targetFd.fnBody, baseMaxNodes)
                         && termPatNodesWithin(targetFd.fnBody, 128);
-                    if (!budgetOk) None
+                    let useLargePureL1Quota =
+                        !useRegularQuota
+                        && baseBudgetOk
+                        && !cctx.coCompact
+                        && perFnCnt < 4
+                        && @cctx.coEffLargeSpecCount < 64
+                        && termAndPatNodesWithin(targetFd.fnBody, 1024)
+                        && termPatNodesWithin(targetFd.fnBody, 256)
+                        && coIsPureL1Target(cctx, targetFd, choices, resScm);
+                    if (!useRegularQuota && !useLargePureL1Quota) None
                     else {
                         let specParamsRev: Cell (List VarDecl) = cell Nil;
                         let cloneEnvRev: Cell (List (String, String)) = cell Nil;
@@ -2595,7 +3001,11 @@ def coTrySpecializeEffRecCall(
                                 let retTy = schemeBody(targetFd.fnBody.tscm);
                                 let specScm = ScmMono(TyArr(TyVoid, TyVoid, mapVarDeclTypes(specParams), retTy));
                                 let specName = coAllocUniqueFnName(cctx, targetFd.fnName, "$effspec$");
-                                cctx.coEffSpecCount <- @cctx.coEffSpecCount + 1;
+                                if (useLargePureL1Quota) {
+                                    cctx.coEffLargeSpecCount <- @cctx.coEffLargeSpecCount + 1
+                                } else {
+                                    cctx.coEffSpecCount <- @cctx.coEffSpecCount + 1
+                                };
                                 mapInsert(cctx.coEffSpecPerFn, targetFd.fnName, perFnCnt + 1);
                                 cctx.coStats.hsEffSpec <- @cctx.coStats.hsEffSpec + 1;
                                 mapInsert(cctx.coSpecMap, specKey, specName);
@@ -3024,6 +3434,7 @@ def coTryPropagateClosureCaptures(
                         fnFvs: finalFnFvs,
                         fnBody: optInnerBody,
                     };
+                    if (mapGet(cctx.coEffOpKinds, cls.clsEntry) ?? false) mapInsert(cctx.coEffOpKinds, newClsEntry, true);
                     coRegisterFn(cctx, newFd);
                     ClosureSpec { clsEntry: newClsEntry, clsFvs: finalCallFvs }
                 }
@@ -3853,6 +4264,8 @@ def coMakeProdOps(
                 let _ = mapRemove(cctx.coShallowBodyCache, ufn);
                 let _ = mapRemove(cctx.coShallowParamCache, ufn);
                 let _ = mapRemove(cctx.coEffCtorCache, ufn);
+                let _ = mapRemove(cctx.coEffOpOrigin, ufn);
+                let _ = mapRemove(cctx.coEffOpKinds, ufn);
                 ()
             });
             forEach(@pf.pfUndoReserved, urn -> { let _ = mapRemove(cctx.coReservedSyms, urn); () });
@@ -4709,7 +5122,7 @@ def coCollectLiveClosures(
     live
 }
 
-pub def optimizeCoreCombinatorsWithLabels(
+pub def optimizeCoreCombinatorsWithEffOps(
     fns: Map String FunDef,
     fnNames: List String,
     globals: List GlobalValDef,
@@ -4719,10 +5132,15 @@ pub def optimizeCoreCombinatorsWithLabels(
     skipOptFns: Map String Bool,
     nextBinderId: Cell Int,
     compactMode: Bool,
-    foldLabel: Option ((FunDef, String) -> Option Lit)
+    foldLabel: Option ((FunDef, String) -> Option Lit),
+    effOpKindsOpt: Option (Map String Bool)
 ): (List String, List GlobalValDef) = {
     let cExportSet: Map String Bool = mapNew();
     forEach(cExports, entry -> { let (fnm, _) = entry; mapInsert(cExportSet, fnm, true) });
+    let (effOpKinds, allowEffSpec) = match effOpKindsOpt {
+        Some(m) -> (m, true),
+        None -> (mapNew(), false),
+    };
 
     let cctx = CombOptCtx {
         coFns: fns,
@@ -4755,10 +5173,13 @@ pub def optimizeCoreCombinatorsWithLabels(
         coDispatchSpecCount: cell 0,
         coDispatchSubSpecCount: cell 0,
         coEffSpecCount: cell 0,
+        coEffLargeSpecCount: cell 0,
         coEffSpecPerFn: mapNew(),
         coActiveEffSpecs: mapNew(),
         coEffSpecDepth: cell 0,
         coEffOpOrigin: mapNew(),
+        coEffOpKinds: effOpKinds,
+        coAllowEffSpec: allowEffSpec,
         coInDispatchSpec: cell false,
         coInMatchScrut: cell false,
         coFnInlines: cell 0,
@@ -4847,6 +5268,20 @@ pub def optimizeCoreCombinatorsWithLabels(
     };
     (listAppend(allNamesPreProd, listRev(@cctx.coNewNamesRev)), outGlobs)
 }
+
+pub def optimizeCoreCombinatorsWithLabels(
+    fns: Map String FunDef,
+    fnNames: List String,
+    globals: List GlobalValDef,
+    externs: Map String ExternDef,
+    ctorMap: Map String (String, VariantInfo),
+    cExports: List (String, String),
+    skipOptFns: Map String Bool,
+    nextBinderId: Cell Int,
+    compactMode: Bool,
+    foldLabel: Option ((FunDef, String) -> Option Lit)
+): (List String, List GlobalValDef) =
+    optimizeCoreCombinatorsWithEffOps(fns, fnNames, globals, externs, ctorMap, cExports, skipOptFns, nextBinderId, compactMode, foldLabel, None)
 
 pub def optimizeCoreCombinatorsMode(
     fns: Map String FunDef,

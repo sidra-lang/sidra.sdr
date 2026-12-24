@@ -607,4 +607,980 @@ PYEOF
 "$ABS_SIDRA_BIN" build --no-project --no-cache --gc-verify --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_ev_heap$EXE_EXT" "$TMP_DIR/e0_ev_heap.sdr"
 assert_eq "e0_hybrid_ev_heap_gc_verify" "133" "$(SIDRA_GC_STRESS=1 "$TMP_DIR/e0_ev_heap$EXE_EXT")"
 
+# ============================================================================
+# 6. Recursive L1 Handler Specialization & Closure Unpacking (PR #385 patterns):
+#    - 18-arm AST walker (`DiagSink` + `Cell (Option String)` + `forEach` +
+#      mutual recursion `lintTerm18` <-> `lintBlock18` <-> `checkJumpArgs`)
+#    - 17-arm HOF-mediated walker (`CalleeWriteCheck` collect + query via
+#      `anyCTermChild` / `any`)
+#    - Pure mutual recursion (`mutA` <-> `mutB`) with zero duplicate `$effspec$`
+#      and nested same-effect `DiagSink` shadowing
+#    - 4-backend parity (Native/Eval/JS/WasmGC)
+# ============================================================================
+
+cat > "$TMP_DIR/e0_rec_l1.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.control.{forEach, foldl, any}
+use std.list.{listLen, listRev}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.str.intToStr
+
+effect DiagSink {
+    def emitDiag(sp: Int, msg: String): Void,
+    def hasDiag(): Bool,
+}
+
+effect CalleeWriteCheck {
+    def onDirectFnCall(fnName: String): Bool,
+}
+
+data CTerm {
+    CLit(Int),
+    CGlobal(String),
+    CVar(String),
+    CTuple(List CTerm),
+    CBlock(List CTerm),
+    CMakeCls(String, List String, CTerm),
+    CApplyCls(CTerm, List CTerm),
+    CApplyDir(String, List CTerm),
+    CBin(String, CTerm, CTerm),
+    CUn(CTerm),
+    CGetTag(CTerm),
+    CLet(String, CTerm, CTerm),
+    CIf(CTerm, CTerm, CTerm),
+    CWhile(CTerm, CTerm),
+    CMatch(CTerm, List (String, Option CTerm, CTerm)),
+    CMakeData(String, List CTerm),
+    CJump(String, List CTerm),
+    CJoin(String, List String, Bool, Option CTerm, CTerm, CTerm),
+}
+
+data JoinEnvEntry {
+    jeName: String,
+    jeParamCount: Int,
+    jeIsRec: Bool,
+}
+
+def lookupJoin(jenv: List JoinEnvEntry, name: String): Option JoinEnvEntry = match jenv {
+    Nil -> None,
+    Cons(e, rest) -> if (e.jeName == name) Some(e) else lookupJoin(rest, name),
+}
+
+def hasJoinName(jenv: List JoinEnvEntry, name: String): Bool = match lookupJoin(jenv, name) {
+    Some(_) -> true,
+    None -> false,
+}
+
+def isValBound(venv: List String, name: String): Bool = match venv {
+    Nil -> false,
+    Cons(n, rest) -> if (n == name) true else isValBound(rest, name),
+}
+
+def bindValNames(venv: List String, names: List String): List String =
+    foldl(names, venv, (acc, n) -> Cons(n, acc))
+
+def eachOptTerm(opt: Option CTerm, f: CTerm -> Void / e): Void / e = match opt {
+    Some(c) -> f(c),
+    None -> (),
+}
+
+def checkJumpArgs(sp: Int, label: String, args: List CTerm, idx: Int, venv: List String): Void / DiagSink = match args {
+    Nil -> (),
+    Cons(a, rest) -> {
+        if (!DiagSink.hasDiag()) {
+            lintTerm18(Nil, venv, a, false, None)
+        };
+        checkJumpArgs(sp, label, rest, idx + 1, venv)
+    },
+}
+
+def lintBlock18(jenv: List JoinEnvEntry, venv: List String, es: List CTerm, inTail: Bool, exp: Option Int): Void / DiagSink = match es {
+    Nil -> (),
+    Cons(last, Nil) -> lintTerm18(jenv, venv, last, inTail, exp),
+    Cons(h, rest) -> {
+        lintTerm18(Nil, venv, h, false, None);
+        if (!DiagSink.hasDiag()) lintBlock18(jenv, venv, rest, inTail, exp)
+    },
+}
+
+def checkExpected18(sp: Int, actual: Int, exp: Option Int, what: String): Void / DiagSink = match exp {
+    Some(e) -> if (actual != e) DiagSink.emitDiag(sp, what + " type mismatch"),
+    None -> (),
+}
+
+def lintTerm18(jenv: List JoinEnvEntry, venv: List String, tm: CTerm, inTail: Bool, exp: Option Int): Void / DiagSink =
+    if (!DiagSink.hasDiag()) {
+        match tm {
+            CLit(x) -> checkExpected18(x, 0, exp, "literal"),
+            CGlobal(_) -> checkExpected18(0, 1, exp, "global"),
+            CVar(nm) -> {
+                if (hasJoinName(jenv, nm) && !isValBound(venv, nm)) {
+                    DiagSink.emitDiag(0, "join label '" + nm + "' cannot be used as a first-class value")
+                };
+                checkExpected18(0, 2, exp, "variable")
+            },
+            CTuple(es) -> {
+                forEach(es, e -> lintTerm18(Nil, venv, e, false, None));
+                checkExpected18(0, 3, exp, "tuple")
+            },
+            CBlock(es) -> match es {
+                Nil -> checkExpected18(0, 4, exp, "block"),
+                _ -> lintBlock18(jenv, venv, es, inTail, exp),
+            },
+            CMakeCls(vd, fvs, body) -> {
+                forEach(fvs, fv -> {
+                    if (hasJoinName(jenv, fv) && !isValBound(venv, fv)) {
+                        DiagSink.emitDiag(0, "join label '" + fv + "' cannot be captured")
+                    }
+                });
+                lintTerm18(jenv, Cons(vd, venv), body, inTail, exp)
+            },
+            CApplyCls(c, args) -> {
+                lintTerm18(Nil, venv, c, false, None);
+                forEach(args, a -> lintTerm18(Nil, venv, a, false, None));
+                checkExpected18(0, 5, exp, "closure call")
+            },
+            CApplyDir(_, args) -> {
+                forEach(args, a -> lintTerm18(Nil, venv, a, false, None));
+                checkExpected18(0, 6, exp, "call")
+            },
+            CBin(_, l, r) -> {
+                lintTerm18(Nil, venv, l, false, None);
+                lintTerm18(Nil, venv, r, false, None);
+                checkExpected18(0, 7, exp, "binary op")
+            },
+            CUn(e) -> {
+                lintTerm18(Nil, venv, e, false, None);
+                checkExpected18(0, 8, exp, "unary op")
+            },
+            CGetTag(e) -> {
+                lintTerm18(Nil, venv, e, false, None);
+                checkExpected18(0, 9, exp, "get-tag")
+            },
+            CLet(vd, v, b) -> {
+                lintTerm18(Nil, venv, v, false, None);
+                lintTerm18(jenv, Cons(vd, venv), b, inTail, exp)
+            },
+            CIf(c, t, e) -> {
+                lintTerm18(Nil, venv, c, false, None);
+                lintTerm18(jenv, venv, t, inTail, exp);
+                lintTerm18(jenv, venv, e, inTail, exp)
+            },
+            CWhile(c, b) -> {
+                lintTerm18(Nil, venv, c, false, None);
+                lintTerm18(Nil, venv, b, false, None);
+                checkExpected18(0, 10, exp, "while")
+            },
+            CMatch(s, arms) -> {
+                lintTerm18(Nil, venv, s, false, None);
+                forEach(arms, arm -> match arm {
+                    (pv, gOpt, body) -> {
+                        let av = Cons(pv, venv);
+                        forEach(gOpt, g -> lintTerm18(Nil, av, g, false, None));
+                        lintTerm18(jenv, av, body, inTail, exp)
+                    },
+                })
+            },
+            CMakeData(_, fs) -> {
+                forEach(fs, f -> lintTerm18(Nil, venv, f, false, None));
+                checkExpected18(0, 11, exp, "constructor")
+            },
+            CJump(lbl, args) -> {
+                if (!inTail) DiagSink.emitDiag(0, "jump to '" + lbl + "' must be in strict tail position")
+                else match lookupJoin(jenv, lbl) {
+                    None -> DiagSink.emitDiag(0, "jump to out-of-scope join '" + lbl + "'"),
+                    Some(e) -> {
+                        if (listLen(args) != e.jeParamCount)
+                            DiagSink.emitDiag(0, "jump to '" + lbl + "' arity mismatch: expected " + intToStr(e.jeParamCount) + ", got " + intToStr(listLen(args)))
+                        else checkJumpArgs(0, lbl, args, 0, venv)
+                    },
+                }
+            },
+            CJoin(jnm, params, isRec, cOpt, rhs, entry) -> {
+                if (jnm == "") DiagSink.emitDiag(0, "join label name cannot be empty");
+                if (!isRec) match cOpt {
+                    Some(_) -> DiagSink.emitDiag(0, "non-recursive join cannot carry contracts"),
+                    None -> (),
+                };
+                checkExpected18(0, 12, exp, "join '" + jnm + "'");
+                let rhsVenv = bindValNames(venv, params);
+                let e = JoinEnvEntry { jeName: jnm, jeParamCount: listLen(params), jeIsRec: isRec };
+                let ext = Cons(e, jenv);
+                let rhsJenv = if (isRec) ext else jenv;
+                eachOptTerm(cOpt, c -> lintTerm18(Nil, rhsVenv, c, false, None));
+                lintTerm18(rhsJenv, rhsVenv, rhs, true, exp);
+                lintTerm18(ext, venv, entry, true, exp)
+            },
+        }
+    }
+
+pub def lintRoot18(fnName: String, body: CTerm): Result Void String = {
+    let err: Cell (Option String) = cell None;
+    match lintTerm18(Nil, Nil, body, true, None) {
+        _ -> (),
+        effect DiagSink.emitDiag(sp, msg) -> {
+            match @err {
+                Some(_) -> (),
+                None -> err <- Some("join-lint:" + intToStr(sp) + ":" + fnName + ": " + msg),
+            };
+            resume(())
+        },
+        effect DiagSink.hasDiag() -> resume(match @err { Some(_) -> true, None -> false }),
+    };
+    match @err {
+        Some(msg) -> Err(msg),
+        None -> Ok(()),
+    }
+}
+
+def anyCTermChild(tm: CTerm, f: CTerm -> Bool): Bool = match tm {
+    CTuple(es) -> any(es, f),
+    CBlock(es) -> any(es, f),
+    CMakeCls(_, _, b) -> f(b),
+    CApplyCls(c, args) -> f(c) || any(args, f),
+    CApplyDir(_, args) -> any(args, f),
+    CBin(_, l, r) -> f(l) || f(r),
+    CUn(e) -> f(e),
+    CGetTag(e) -> f(e),
+    CLet(_, v, b) -> f(v) || f(b),
+    CIf(c, t, e) -> f(c) || f(t) || f(e),
+    CWhile(c, b) -> f(c) || f(b),
+    CMatch(s, arms) -> f(s) || any(arms, a -> match a { (_, gOpt, b) -> (match gOpt { Some(g) -> f(g), None -> false }) || f(b) }),
+    CMakeData(_, fs) -> any(fs, f),
+    CJump(_, args) -> any(args, f),
+    CJoin(_, _, _, cOpt, rhs, entry) -> (match cOpt { Some(c) -> f(c), None -> false }) || f(rhs) || f(entry),
+    _ -> false,
+}
+
+def checkWritesCTerm(tm: CTerm, safe: Map String Bool): Bool / CalleeWriteCheck = match tm {
+    CApplyCls(_, _) -> true,
+    CApplyDir(nm, args) -> CalleeWriteCheck.onDirectFnCall(nm) || any(args, a -> checkWritesCTerm(a, safe)),
+    CVar(v) -> mapContains(safe, v),
+    _ -> anyCTermChild(tm, c -> checkWritesCTerm(c, safe)),
+}
+
+pub def collectWrites(tm: CTerm, safe: Map String Bool): (Bool, List String) = {
+    let callees: Cell (List String) = cell Nil;
+    let w = match checkWritesCTerm(tm, safe) {
+        x -> x,
+        effect CalleeWriteCheck.onDirectFnCall(cnm) -> {
+            callees <- Cons(cnm, @callees);
+            resume(false)
+        },
+    };
+    (w, listRev(@callees))
+}
+
+pub def queryWrites(tm: CTerm, safe: Map String Bool, fnMayWrite: Map String Bool): Bool =
+    match checkWritesCTerm(tm, safe) {
+        x -> x,
+        effect CalleeWriteCheck.onDirectFnCall(cnm) -> resume(mapGet(fnMayWrite, cnm) ?? true),
+    }
+
+// Mutual recursion with DiagSink + nested shadowing
+def mutA(tm: CTerm, d: Int): Int / DiagSink =
+    if (DiagSink.hasDiag()) 0
+    else match tm {
+        CLit(x) -> { if (x < 0) DiagSink.emitDiag(d, "neg"); x },
+        CBin(_, l, r) -> mutB(l, d + 1) + mutB(r, d + 1),
+        CIf(c, t, e) -> mutB(c, d + 1) + mutA(t, d + 1) + mutB(e, d + 1),
+        CJoin(_, _, _, _, rhs, entry) -> mutB(rhs, d + 1) + mutA(entry, d + 1),
+        _ -> 1,
+    }
+
+def mutB(tm: CTerm, d: Int): Int / DiagSink =
+    if (DiagSink.hasDiag()) 0
+    else match tm {
+        CLit(x) -> { if (x > 100) DiagSink.emitDiag(d, "big"); x },
+        CBin(_, l, r) -> mutA(l, d + 1) + mutA(r, d + 1),
+        CIf(c, t, e) -> mutA(c, d + 1) + mutB(t, d + 1) + mutA(e, d + 1),
+        CJoin(_, _, _, _, rhs, entry) -> mutA(rhs, d + 1) + mutB(entry, d + 1),
+        _ -> 2,
+    }
+
+pub def runMutual(prefix: String, tm: CTerm): (Int, Option String) = {
+    let err: Cell (Option String) = cell None;
+    let r = match mutA(tm, 0) {
+        v -> v,
+        effect DiagSink.emitDiag(sp, msg) -> {
+            match @err {
+                Some(_) -> (),
+                None -> err <- Some(prefix + ":" + intToStr(sp) + ":" + msg),
+            };
+            resume(())
+        },
+        effect DiagSink.hasDiag() -> resume(match @err { Some(_) -> true, None -> false }),
+    };
+    (r, @err)
+}
+
+def runNestedDiag(tm: CTerm): String = {
+    let outerErr: Cell (Option String) = cell None;
+    let innerOut: Cell String = cell "";
+    let r = match {
+        let a = mutA(tm, 0);
+        let (ir, ie) = runMutual("inner", CBin("+", CLit(200), CLit(5)));
+        innerOut <- intToStr(ir) + ":" + (match ie { Some(s) -> s, None -> "ok" });
+        a
+    } {
+        v -> v,
+        effect DiagSink.emitDiag(sp, msg) -> {
+            match @outerErr {
+                Some(_) -> (),
+                None -> outerErr <- Some("outer:" + intToStr(sp) + ":" + msg),
+            };
+            resume(())
+        },
+        effect DiagSink.hasDiag() -> resume(match @outerErr { Some(_) -> true, None -> false }),
+    };
+    intToStr(r) + ":" + (match @outerErr { Some(s) -> s, None -> "ok" }) + ":" + @innerOut
+}
+
+def main(): Void = {
+    let okJoin = CJoin("lp", ["x"], true, Some(CLit(1)), CMatch(CVar("x"), [("a", Some(CLit(2)), CJump("lp", [CVar("x")]))]), CJump("lp", [CLit(0)]));
+    let badJoin = CJoin("lp", ["x"], true, None, CMakeData("Ok", [CJump("lp", [CLit(0)])]), CJump("lp", [CLit(1)]));
+    let s1 = match lintRoot18("okfn", okJoin) { Ok(_) -> "ok", Err(e) -> "err:" + e };
+    let s2 = match lintRoot18("badfn", badJoin) { Ok(_) -> "ok", Err(_) -> "err" };
+    let wTree = CJoin("lp", ["x"], true, Some(CLit(1)), CApplyDir("helper", [CVar("x")]), CJump("lp", [CLit(0)]));
+    let safe: Map String Bool = mapNew();
+    let table: Map String Bool = mapNew();
+    mapInsert(table, "helper", false);
+    let (w1, cs) = collectWrites(wTree, safe);
+    let w2 = queryWrites(wTree, safe, table);
+    let mTree = CIf(CBin("+", CLit(1), CLit(2)), CIf(CLit(3), CLit(-1), CLit(4)), CLit(5));
+    let (mr, me) = runMutual("m", mTree);
+    let nd = runNestedDiag(CBin("+", CLit(4), CLit(5)));
+    printLn(
+        s1 + "|" + s2
+        + "|" + (if (w1) "T" else "F") + ":" + intToStr(listLen(cs)) + ":" + (if (w2) "T" else "F")
+        + "|" + intToStr(mr) + ":" + (match me { Some(s) -> s, None -> "ok" })
+        + "|" + nd
+    )
+}
+EOF
+
+"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/e0_rec_l1.ll" "$TMP_DIR/e0_rec_l1.sdr"
+"$PYTHON" - "$TMP_DIR/e0_rec_l1.ll" << 'PYEOF'
+import re, sys
+
+ir = open(sys.argv[1], encoding="utf-8").read()
+
+def find_fns(pattern):
+    return re.findall(r'^(define [^\n]*' + pattern + r'[^\n]*\{(?:.*?)^\})', ir, re.M | re.S)
+
+def check_zero_cls_and_ind(fn, label, allow_cell_alloc=False, check_no_effrec_param=True, allowed_tlab_sigs=None):
+    hdr = fn.splitlines()[0]
+    if check_no_effrec_param:
+        assert "{ ptr, ptr }" not in hdr, f"{label} kept $EffRec$ param: {hdr}"
+    assert "alloca { ptr," not in fn, f"{label} kept stack closure alloc:\n{fn}"
+    # Reject storing any compiled function pointer into a heap/stack closure object
+    assert not re.findall(r'store ptr @"?__sdr_fn_', fn), f"{label} stored closure fn pointer:\n{fn}"
+    tlab_allocs = re.findall(r'call ptr @__sdr_tlab_alloc[^\n]*', fn)
+    if allowed_tlab_sigs is not None:
+        for a in tlab_allocs:
+            assert any(sig in a for sig in allowed_tlab_sigs), f"{label} kept unexpected heap alloc: {a}"
+    elif allow_cell_alloc:
+        for a in tlab_allocs:
+            assert "i64 16, i64 16777228, i64 8, i64 1" in a, f"{label} kept non-Cell heap alloc (expected only 1-ptr 16B Cell): {a}"
+    else:
+        assert not tlab_allocs, f"{label} kept heap allocs: {tlab_allocs}"
+    ind = re.findall(r'call [^\n]*%[\w.]+\(', fn)
+    assert not ind, f"{label} kept indirect calls: {ind}\n{fn}"
+
+# 6a. lintRoot18 + lintTerm18 / lintBlock18 / checkJumpArgs / listForEachLoop
+lr_fns = find_fns(r'@"?__sdr_fn_lintRoot18"?\(')
+assert lr_fns, "missing lintRoot18"
+check_zero_cls_and_ind(lr_fns[0], "lintRoot18", allow_cell_alloc=True)
+
+for name in ["lintTerm18", "lintBlock18", "checkJumpArgs", r"std\.control\.listForEachLoop_DiagSink_[^\s\"(]+"]:
+    specs = find_fns(r'@"?__sdr_fn_' + name + r'\$effspec\$[^"\s(]*"?\(')
+    assert specs, f"expected Wave E0 specialization for {name}"
+    allowed = (
+        ["i64 24, i64 50331668, i64 16, i64 3", "i64 40, i64 150994980, i64 32, i64 9"]
+        if name == "lintTerm18"
+        else None
+    )
+    for fn in specs:
+        check_zero_cls_and_ind(fn, f"{name}$effspec$", allowed_tlab_sigs=allowed)
+
+# 6b. collectWrites / queryWrites / checkWritesCTerm / anyCTermChild
+# Note: `{ ptr, ptr }` in collectWrites/queryWrites/checkWritesCTerm is `Map String Bool`, NOT `$EffRec$`.
+cw_fns = find_fns(r'@"?__sdr_fn_collectWrites"?\(')
+assert cw_fns, "missing collectWrites"
+check_zero_cls_and_ind(cw_fns[0], "collectWrites", allow_cell_alloc=True, check_no_effrec_param=False)
+assert "checkWritesCTerm$effspec$" in cw_fns[0], f"collectWrites did not call specialized checkWritesCTerm:\n{cw_fns[0]}"
+
+qw_fns = find_fns(r'@"?__sdr_fn_queryWrites"?\(')
+assert qw_fns, "missing queryWrites"
+check_zero_cls_and_ind(qw_fns[0], "queryWrites", allow_cell_alloc=False, check_no_effrec_param=False)
+assert "checkWritesCTerm$effspec$" in qw_fns[0], f"queryWrites did not call specialized checkWritesCTerm:\n{qw_fns[0]}"
+
+for name in ["checkWritesCTerm", r"anyCTermChild_CalleeWriteCheck\$spec\$[^\s\"(]+"]:
+    specs = find_fns(r'@"?__sdr_fn_' + name + r'\$effspec\$[^"\s(]*"?\(')
+    assert specs, f"expected Wave E0 specialization for {name}"
+    # collectWrites appends Cons(cnm, @callees) (24B, 2-ptr list node mask) inside checkWritesCTerm$effspec$
+    allowed = (
+        ["i64 24, i64 50331668, i64 16, i64 3"]
+        if name == "checkWritesCTerm"
+        else None
+    )
+    for fn in specs:
+        check_zero_cls_and_ind(fn, f"{name}$effspec$", check_no_effrec_param=False, allowed_tlab_sigs=allowed)
+
+# 6c. Mutual recursion (mutA <-> mutB): zero closure allocs, zero indirect calls, zero duplicate $effspec$
+rm_fns = find_fns(r'@"?__sdr_fn_runMutual"?\(')
+assert rm_fns, "missing runMutual"
+check_zero_cls_and_ind(rm_fns[0], "runMutual", allow_cell_alloc=True)
+
+mut_a_specs = find_fns(r'@"?__sdr_fn_mutA\$effspec\$[^"\s(]*"?\(')
+mut_b_specs = find_fns(r'@"?__sdr_fn_mutB\$effspec\$[^"\s(]*"?\(')
+assert mut_a_specs and mut_b_specs, "expected mutA/mutB specializations"
+for fn in mut_a_specs + mut_b_specs:
+    check_zero_cls_and_ind(fn, "mutSpec", allow_cell_alloc=False)
+# runMutual + runNestedDiag share 2 distinct handlers -> at most 2 specializations each (no $icls$ duplicates)
+assert len(mut_a_specs) <= 2, f"expected <= 2 mutA$effspec$ (no $icls$ dupes), got {len(mut_a_specs)}"
+assert len(mut_b_specs) <= 2, f"expected <= 2 mutB$effspec$ (no $icls$ dupes), got {len(mut_b_specs)}"
+PYEOF
+echo "PASS [e0_rec_l1_ir_zero_alloc_zero_indirect]"
+
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_rec_l1_o2$EXE_EXT" "$TMP_DIR/e0_rec_l1.sdr"
+EXPECTED_REC="$("$TMP_DIR/e0_rec_l1_o2$EXE_EXT")"
+assert_eq "e0_rec_l1_native_o2" "ok|err|F:1:F|5:m:2:neg|9:ok:200:inner:1:big" "$EXPECTED_REC"
+
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" --dev -o "$TMP_DIR/e0_rec_l1_dev$EXE_EXT" "$TMP_DIR/e0_rec_l1.sdr"
+assert_eq "e0_rec_l1_native_dev" "$EXPECTED_REC" "$("$TMP_DIR/e0_rec_l1_dev$EXE_EXT")"
+assert_eq "e0_rec_l1_eval" "$EXPECTED_REC" "$("$ABS_SIDRA_BIN" eval --no-project --no-cache - < "$TMP_DIR/e0_rec_l1.sdr")"
+
+if command -v node >/dev/null 2>&1; then
+    "$ABS_SIDRA_BIN" build --no-project --no-cache --target js -O2 -o "$TMP_DIR/e0_rec_l1_o2.mjs" "$TMP_DIR/e0_rec_l1.sdr"
+    assert_eq "e0_rec_l1_js_o2" "$EXPECTED_REC" "$(node "$TMP_DIR/e0_rec_l1_o2.mjs")"
+    "$ABS_SIDRA_BIN" build --no-project --no-cache --target wasm-gc -O2 -o "$TMP_DIR/e0_rec_l1_o2.wasm" "$TMP_DIR/e0_rec_l1.sdr"
+    assert_eq "e0_rec_l1_wasmgc_o2" "$EXPECTED_REC" "$(run_wgc "$TMP_DIR/e0_rec_l1_o2.wasm" "$TMP_DIR/e0_rec_l1_o2.mjs")"
+fi
+
+# ============================================================================
+# 7. Round 1 Review Regressions:
+#    7a. Local L2 handler inside large (>400 node) L1-propagating recursive fn
+#        must NOT consume the relaxed pure-L1 budget; pure L1 control stays
+#        specialized with zero closure allocs & zero indirect calls.
+#    7b. User outer function name containing `eff_op_l3` must NOT be mistaken
+#        for a compiler-generated L3 op closure entry.
+# ============================================================================
+
+"$PYTHON" - "$TMP_DIR/e0_l2_budget_guard.sdr" << 'PYEOF'
+import sys
+arms48 = "\n".join(f"        {i} -> (tag + {i}) * (tag + {i + 3})," for i in range(48))
+arms16 = "\n".join(f"        {i} -> (tag + {i}) * (tag + {i + 3})," for i in range(16))
+src = f"""use std.str.intToStr
+effect Step {{ def step(x: Int): Int }}
+effect Stop {{ def stop(): Never }}
+def localStop(n: Int): Int / Stop = if (n % 2 == 0) Stop.stop() else n
+def aMixed(n: Int, tag: Int, acc: Int): Int / Step = {{
+    let bias = match tag {{
+{arms48}
+        _ -> tag,
+    }};
+    if (n <= 0) acc + bias
+    else aMixed(n - 1, tag + 1, acc + bias + (match localStop(n) {{
+        v -> v,
+        effect Stop.stop() -> 7,
+    }}) + Step.step(n))
+}}
+def zPure(n: Int, tag: Int, acc: Int): Int / Step = {{
+    let bias = match tag {{
+{arms16}
+        _ -> tag,
+    }};
+    if (n <= 0) acc + bias
+    else zPure(n - 1, tag + 1, acc + bias + Step.step(n))
+}}
+pub def runMixed(n: Int, t: Int): Int = match aMixed(n, t, 0) {{ effect Step.step(x) -> resume(x + 1) }}
+pub def runPure(n: Int, t: Int): Int = match zPure(n, t, 0) {{ effect Step.step(x) -> resume(x + 7) }}
+def main(): Void = printLn(intToStr(runMixed(4, 1)) + ":" + intToStr(runPure(4, 1)))
+"""
+open(sys.argv[1], "w", encoding="utf-8").write(src)
+PYEOF
+
+"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/e0_l2_budget_guard.ll" "$TMP_DIR/e0_l2_budget_guard.sdr"
+"$PYTHON" - "$TMP_DIR/e0_l2_budget_guard.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+mixed_specs = re.findall(r'^define [^\n]*@"?__sdr_fn_aMixed\$effspec\$[^"\s(]*"?\(', ir, re.M)
+assert not mixed_specs, f"local-L2 mixed large fn must NOT trigger relaxed pure-L1 budget: {mixed_specs}"
+pure_specs = re.findall(r'^(define [^\n]*@"?__sdr_fn_zPure\$effspec\$[^"\s(]*"?\([^\n]*\{(?:.*?)^\})', ir, re.M | re.S)
+assert len(pure_specs) == 1, f"expected 1 pure L1 control zPure$effspec$, found {len(pure_specs)}"
+fn = pure_specs[0]
+assert "{ ptr, ptr }" not in fn.splitlines()[0], f"zPure$effspec$ kept $EffRec$: {fn.splitlines()[0]}"
+assert "alloca { ptr," not in fn and "@__sdr_tlab_alloc" not in fn, f"zPure$effspec$ kept alloc:\n{fn}"
+assert not re.findall(r'call [^\n]*%[\w.]+\(', fn), f"zPure$effspec$ kept indirect call:\n{fn}"
+PYEOF
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_l2_budget_guard$EXE_EXT" "$TMP_DIR/e0_l2_budget_guard.sdr"
+assert_eq "e0_l2_budget_guard" "342:348" "$("$TMP_DIR/e0_l2_budget_guard$EXE_EXT")"
+
+cat > "$TMP_DIR/e0_ns_marker.sdr" << 'EOF'
+use std.str.intToStr
+effect Step { def step(x: Int): Int }
+def recApply(n: Int, acc: Int): Int / Step =
+    if (n <= 0) acc
+    else recApply(n - 1, acc + Step.step(n))
+pub def run_eff_op_l3_probe(n: Int, bias: Int): Int =
+    match recApply(n, 0) { effect Step.step(x) -> resume(x + bias) }
+def main(): Void = printLn(intToStr(run_eff_op_l3_probe(4, 3)))
+EOF
+"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/e0_ns_marker.ll" "$TMP_DIR/e0_ns_marker.sdr"
+"$PYTHON" - "$TMP_DIR/e0_ns_marker.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+specs = re.findall(r'^(define [^\n]*@"?__sdr_fn_recApply\$effspec\$[^"\s(]*"?\([^\n]*\{(?:.*?)^\})', ir, re.M | re.S)
+assert len(specs) == 1, f"outer fn name containing eff_op_l3 must still specialize recApply, got {len(specs)}"
+fn = specs[0]
+assert "{ ptr, ptr }" not in fn.splitlines()[0], f"recApply$effspec$ kept $EffRec$: {fn.splitlines()[0]}"
+assert "alloca { ptr," not in fn and "@__sdr_tlab_alloc" not in fn, f"recApply$effspec$ kept alloc:\n{fn}"
+assert not re.findall(r'call [^\n]*%[\w.]+\(', fn), f"recApply$effspec$ kept indirect call:\n{fn}"
+PYEOF
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_ns_marker$EXE_EXT" "$TMP_DIR/e0_ns_marker.sdr"
+assert_eq "e0_ns_marker" "22" "$("$TMP_DIR/e0_ns_marker$EXE_EXT")"
+
+# ============================================================================
+# 8. Round 2 Circuit-Breaker Architecture Regressions:
+#    8a. Captured closure containing a local L2 handler inside a large walker
+#        must fail closed on the relaxed pure-L1 budget (0 mixed specs, while
+#        pure L1 control `zPure` stays specialized).
+#    8b. Legal module path `review.inner.closure.eff_op_l31` must NOT be
+#        misclassified as a compiler-generated L3 op closure (structured
+#        `kEffOpKinds` metadata), and must match under SIDRA_JOBS=1 and 4.
+# ============================================================================
+
+"$PYTHON" - "$TMP_DIR/e0_r2_lifted.sdr" << 'PYEOF'
+import sys
+arms48 = "\n".join(f"        {i} -> (tag + {i}) * (tag + {i + 3})," for i in range(48))
+arms16 = "\n".join(f"        {i} -> (tag + {i}) * (tag + {i + 3})," for i in range(16))
+src = f"""use std.str.intToStr
+effect Step {{ def step(x: Int): Int }}
+effect Stop {{ def stop(): Never }}
+def localStop(n: Int): Int / Stop = if (n % 2 == 0) Stop.stop() else n
+def aMixed000(n: Int, tag: Int, acc: Int): (Int -> Int) / Step = {{
+    let bias = match tag {{
+{arms48}
+        _ -> tag + 1,
+    }};
+    if (n <= 0) (x: Int) -> acc + bias + (match localStop(x) {{
+        v -> v,
+        effect Stop.stop() -> 7,
+    }})
+    else aMixed000(n - 1, tag + 1, acc + bias + Step.step(n))
+}}
+def zPure(n: Int, tag: Int, acc: Int): Int / Step = {{
+    let bias = match tag {{
+{arms16}
+        _ -> tag + 1,
+    }};
+    if (n <= 0) acc + bias
+    else zPure(n - 1, tag + 1, acc + bias + Step.step(n))
+}}
+pub def wrapMixed(n: Int, t: Int): Int = {{
+    let finish = match aMixed000(n, t, 0) {{ effect Step.step(x) -> resume(x + 1) }};
+    finish(n)
+}}
+pub def zPureRun(n: Int, t: Int): Int = match zPure(n, t, 0) {{ effect Step.step(x) -> resume(x + 7) }}
+def main(): Void = printLn(intToStr(wrapMixed(4, 1)) + ":" + intToStr(zPureRun(4, 1)))
+"""
+open(sys.argv[1], "w", encoding="utf-8").write(src)
+PYEOF
+
+"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/e0_r2_lifted.ll" "$TMP_DIR/e0_r2_lifted.sdr"
+"$PYTHON" - "$TMP_DIR/e0_r2_lifted.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+mixed_specs = re.findall(r'^define [^\n]*@"?__sdr_fn_aMixed000\$effspec\$[^"\s(]*"?\(', ir, re.M)
+assert not mixed_specs, f"captured-closure local-L2 fn must NOT trigger relaxed pure-L1 budget: {mixed_specs}"
+pure_specs = re.findall(r'^(define [^\n]*@"?__sdr_fn_zPure\$effspec\$[^"\s(]*"?\([^\n]*\{(?:.*?)^\})', ir, re.M | re.S)
+assert len(pure_specs) == 1, f"expected 1 pure L1 control zPure$effspec$, found {len(pure_specs)}"
+fn = pure_specs[0]
+assert "{ ptr, ptr }" not in fn.splitlines()[0], f"zPure$effspec$ kept $EffRec$: {fn.splitlines()[0]}"
+assert "alloca { ptr," not in fn and "@__sdr_tlab_alloc" not in fn, f"zPure$effspec$ kept alloc:\n{fn}"
+assert not re.findall(r'call [^\n]*%[\w.]+\(', fn), f"zPure$effspec$ kept indirect call:\n{fn}"
+PYEOF
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_r2_lifted$EXE_EXT" "$TMP_DIR/e0_r2_lifted.sdr"
+assert_eq "e0_r2_lifted" "331:348" "$("$TMP_DIR/e0_r2_lifted$EXE_EXT")"
+
+mkdir -p "$TMP_DIR/r2mod/review/inner/closure"
+cat > "$TMP_DIR/r2mod/review/inner/closure/eff_op_l31.sdr" << 'EOF'
+effect Step { def step(x: Int): Int }
+
+def recApply(n: Int, acc: Int): Int / Step =
+    if (n <= 0) acc
+    else recApply(n - 1, acc + Step.step(n))
+
+pub def runProbe(n: Int, bias: Int): Int =
+    match recApply(n, 0) { effect Step.step(x) -> resume(x + bias) }
+EOF
+
+cat > "$TMP_DIR/r2mod/main.sdr" << 'EOF'
+use std.str.intToStr
+use review.inner.closure.eff_op_l31.runProbe
+
+def main(): Void = printLn(intToStr(runProbe(4, 3)))
+EOF
+
+SIDRA_JOBS=1 "$ABS_SIDRA_BIN" build --no-project --no-cache --src-root "$TMP_DIR/r2mod" -O2 -e -o "$TMP_DIR/r2mod_j1.ll" "$TMP_DIR/r2mod/main.sdr"
+SIDRA_JOBS=4 "$ABS_SIDRA_BIN" build --no-project --no-cache --src-root "$TMP_DIR/r2mod" -O2 -e -o "$TMP_DIR/r2mod_j4.ll" "$TMP_DIR/r2mod/main.sdr"
+diff -u "$TMP_DIR/r2mod_j1.ll" "$TMP_DIR/r2mod_j4.ll"
+"$PYTHON" - "$TMP_DIR/r2mod_j1.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+specs = re.findall(r'^(define [^\n]*@"?__sdr_fn_review\.inner\.closure\.eff_op_l31\.recApply\$effspec\$[^"\s(]*"?\([^\n]*\{(?:.*?)^\})', ir, re.M | re.S)
+assert len(specs) == 1, f"legal module path with eff_op_l31 must still specialize recApply, got {len(specs)}"
+fn = specs[0]
+assert "{ ptr, ptr }" not in fn.splitlines()[0], f"module-marker recApply$effspec$ kept $EffRec$: {fn.splitlines()[0]}"
+assert "alloca { ptr," not in fn and "@__sdr_tlab_alloc" not in fn, f"module-marker recApply$effspec$ kept alloc:\n{fn}"
+assert not re.findall(r'call [^\n]*%[\w.]+\(', fn), f"module-marker recApply$effspec$ kept indirect call:\n{fn}"
+PYEOF
+"$ABS_SIDRA_BIN" build --no-project --no-cache --src-root "$TMP_DIR/r2mod" --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/r2mod_bin$EXE_EXT" "$TMP_DIR/r2mod/main.sdr"
+assert_eq "e0_r2_module_marker" "22" "$("$TMP_DIR/r2mod_bin$EXE_EXT")"
+
+# ============================================================================
+# 9. PR #397 Round 1 Fix Regressions:
+#    9a. Direct `eff_bind` adapter (inner L1 op calling outer L1 evidence)
+#        preserves `recStep$effspec$` with zero indirect calls; CPS adapter
+#        (inner L1 op calling outer L3/CPS effect) stays on generic/CPS path.
+#    9b. Relaxed pure-L1 budget positive proof rejects:
+#        - unresolved `TmApplyCls` callback (`indirect.sdr`),
+#        - `TmApplyDir` to a callee containing local L2 (`direct.sdr`),
+#        - chosen `CoEffRecSpec` op closure containing local L2 (`chosen.sdr`),
+#        while still specializing a genuine >400-node pure L1 walker and `zPure`.
+#    9c. Ordinary module path (no `.inner.closure.`) with >=64 top-level defs
+#        exercises parallel worker `pldEffOpKinds` merge (`SIDRA_JOBS=1` vs `4`).
+# ============================================================================
+
+cat > "$TMP_DIR/e0_r1_adapter.sdr" << 'EOF'
+use std.str.intToStr
+
+effect Step { def step(n: Int): Int }
+effect Boost { def boost(n: Int): Int }
+
+def recStep(n: Int, acc: Int): Int / Step =
+    if (n <= 0) acc else recStep(n - 1, acc + Step.step(n))
+
+pub def runStep(n: Int, bias: Int): Int / Boost =
+    match recStep(n, 0) { effect Step.step(x) -> resume(Boost.boost(x) + bias) }
+
+pub def runBoth(n: Int, bias: Int): Int =
+    match runStep(n, bias) { effect Boost.boost(x) -> resume(x * 2) }
+
+def main(): Void = printLn(intToStr(runBoth(4, 3)))
+EOF
+
+"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/e0_r1_adapter.ll" "$TMP_DIR/e0_r1_adapter.sdr"
+"$PYTHON" - "$TMP_DIR/e0_r1_adapter.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+specs = re.findall(r'^(define [^\n]*@"?__sdr_fn_recStep\$effspec\$[^"\s(]*"?\([^\n]*\{(?:.*?)^\})', ir, re.M | re.S)
+assert specs, "expected recStep$effspec$ for direct L1-over-L1 eff_bind adapter"
+fully_scalar = [fn for fn in specs if "{ ptr, ptr }" not in fn.splitlines()[0] and not re.findall(r'call [^\n]*%[\w.]+\(', fn)]
+assert fully_scalar, f"expected at least one fully scalarized direct recStep$effspec$, got:\n" + "\n".join(s.splitlines()[0] for s in specs)
+PYEOF
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_r1_adapter$EXE_EXT" "$TMP_DIR/e0_r1_adapter.sdr"
+assert_eq "e0_r1_adapter" "32" "$("$TMP_DIR/e0_r1_adapter$EXE_EXT")"
+
+cat > "$TMP_DIR/e0_r1_cps_adapter.sdr" << 'EOF'
+use std.str.intToStr
+
+effect Step { def step(n: Int): Int }
+effect Fork { def fork(n: Int): Int }
+
+def recStep(n: Int, acc: Int): Int / Step =
+    if (n <= 0) acc else recStep(n - 1, acc + Step.step(n))
+
+pub def runStepCps(n: Int): Int / Fork =
+    match recStep(n, 0) { effect Step.step(x) -> resume(Fork.fork(x)) }
+
+pub def runFork(n: Int): Int =
+    match runStepCps(n) { effect Fork.fork(x) -> resume(x) + resume(x + 1) }
+
+def main(): Void = printLn(intToStr(runFork(2)))
+EOF
+
+"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/e0_r1_cps_adapter.ll" "$TMP_DIR/e0_r1_cps_adapter.sdr"
+"$PYTHON" - "$TMP_DIR/e0_r1_cps_adapter.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+specs = re.findall(r'^define [^\n]*@"?__sdr_fn_recStep\$effspec\$[^"\s(]*"?\(', ir, re.M)
+assert not specs, f"CPS eff_bind adapter must stay on generic path, got: {specs}"
+PYEOF
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_r1_cps_adapter$EXE_EXT" "$TMP_DIR/e0_r1_cps_adapter.sdr"
+assert_eq "e0_r1_cps_adapter" "16" "$("$TMP_DIR/e0_r1_cps_adapter$EXE_EXT")"
+
+"$PYTHON" - "$TMP_DIR" << 'PYEOF'
+import os, sys
+tmp = sys.argv[1]
+arms48 = "\n".join(f"        {i} -> (tag + {i}) * (tag + {i + 3})," for i in range(48))
+arms16 = "\n".join(f"        {i} -> (tag + {i}) * (tag + {i + 3})," for i in range(16))
+
+header = """use std.str.intToStr
+
+effect Step { def step(x: Int): Int }
+effect Stop { def stop(): Never }
+
+def localStop(n: Int): Int / Stop = if (n % 2 == 0) Stop.stop() else n
+
+pub def finishL2(n: Int): Int = match localStop(n) {
+    v -> v,
+    effect Stop.stop() -> 7,
+}
+"""
+
+zpure = f"""
+def zPure(n: Int, tag: Int, acc: Int): Int / Step = {{
+    let bias = match tag {{
+{arms16}
+        _ -> tag + 1,
+    }};
+    if (n <= 0) acc + bias
+    else zPure(n - 1, tag + 1, acc + bias + Step.step(n))
+}}
+pub def runPure(n: Int, t: Int): Int =
+    match zPure(n, t, 0) {{ effect Step.step(x) -> resume(x + 7) }}
+"""
+
+# 9b-1: indirect.sdr (unresolved TmApplyCls callback)
+open(os.path.join(tmp, "e0_r1_indirect.sdr"), "w", encoding="utf-8").write(header + f"""
+def aMixed(n: Int, tag: Int, acc: Int, f: Int -> Int): Int / Step = {{
+    let bias = match tag {{
+{arms48}
+        _ -> tag + 1,
+    }};
+    if (n <= 0) acc + bias
+    else aMixed(n - 1, tag + 1, acc + bias + f(n) + Step.step(n), f)
+}}
+""" + zpure + """
+pub def runMixed(n: Int, t: Int, f: Int -> Int): Int =
+    match aMixed(n, t, 0, f) { effect Step.step(x) -> resume(x + 1) }
+def main(): Void =
+    printLn(intToStr(runMixed(4, 1, finishL2)) + ":" + intToStr(runPure(4, 1)))
+""")
+
+# 9b-2: direct.sdr (TmApplyDir to callee containing local L2)
+open(os.path.join(tmp, "e0_r1_direct.sdr"), "w", encoding="utf-8").write(header + f"""
+def aMixed(n: Int, tag: Int, acc: Int): Int / Step = {{
+    let bias = match tag {{
+{arms48}
+        _ -> tag + 1,
+    }};
+    if (n <= 0) acc + bias
+    else aMixed(n - 1, tag + 1, acc + bias + finishL2(n) + Step.step(n))
+}}
+""" + zpure + """
+pub def runMixed(n: Int, t: Int): Int =
+    match aMixed(n, t, 0) { effect Step.step(x) -> resume(x + 1) }
+def main(): Void =
+    printLn(intToStr(runMixed(4, 1)) + ":" + intToStr(runPure(4, 1)))
+""")
+
+# 9b-3: chosen.sdr (chosen CoEffRecSpec op closure containing local L2)
+open(os.path.join(tmp, "e0_r1_chosen.sdr"), "w", encoding="utf-8").write(header + f"""
+def aMixed(n: Int, tag: Int, acc: Int): Int / Step = {{
+    let bias = match tag {{
+{arms48}
+        _ -> tag + 1,
+    }};
+    if (n <= 0) acc + bias
+    else aMixed(n - 1, tag + 1, acc + bias + Step.step(n))
+}}
+""" + zpure + """
+pub def runMixed(n: Int, t: Int): Int =
+    match aMixed(n, t, 0) {
+        effect Step.step(x) -> resume(x + t + (match localStop(x) {
+            v -> v,
+            effect Stop.stop() -> 7,
+        })),
+    }
+def main(): Void =
+    printLn(intToStr(runMixed(4, 1)) + ":" + intToStr(runPure(4, 1)))
+""")
+
+# 9b-4: positive control (genuine >400-node pure L1 walker MUST still specialize)
+open(os.path.join(tmp, "e0_r1_big_pure.sdr"), "w", encoding="utf-8").write(f"""use std.str.intToStr
+effect Step {{ def step(x: Int): Int }}
+def bigPure(n: Int, tag: Int, acc: Int): Int / Step = {{
+    let bias = match tag {{
+{arms48}
+        _ -> tag + 1,
+    }};
+    if (n <= 0) acc + bias
+    else bigPure(n - 1, tag + 1, acc + bias + Step.step(n))
+}}
+pub def runBigPure(n: Int, t: Int): Int =
+    match bigPure(n, t, 0) {{ effect Step.step(x) -> resume(x + 7) }}
+def main(): Void = printLn(intToStr(runBigPure(4, 1)))
+""")
+PYEOF
+
+for probe in indirect direct chosen; do
+    "$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/e0_r1_${probe}.ll" "$TMP_DIR/e0_r1_${probe}.sdr"
+    "$PYTHON" - "$TMP_DIR/e0_r1_${probe}.ll" "$probe" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+probe = sys.argv[2]
+mixed_specs = re.findall(r'^define [^\n]*@"?__sdr_fn_aMixed\$effspec\$[^"\s(]*"?\(', ir, re.M)
+assert not mixed_specs, f"{probe}: aMixed must NOT trigger relaxed pure-L1 budget: {mixed_specs}"
+pure_specs = re.findall(r'^(define [^\n]*@"?__sdr_fn_zPure\$effspec\$[^"\s(]*"?\([^\n]*\{(?:.*?)^\})', ir, re.M | re.S)
+assert len(pure_specs) == 1, f"{probe}: expected 1 zPure$effspec$, found {len(pure_specs)}"
+fn = pure_specs[0]
+assert "{ ptr, ptr }" not in fn.splitlines()[0], f"{probe}: zPure$effspec$ kept $EffRec$: {fn.splitlines()[0]}"
+assert "alloca { ptr," not in fn and "@__sdr_tlab_alloc" not in fn, f"{probe}: zPure$effspec$ kept alloc:\n{fn}"
+assert not re.findall(r'call [^\n]*%[\w.]+\(', fn), f"{probe}: zPure$effspec$ kept indirect call:\n{fn}"
+PYEOF
+    "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_r1_${probe}$EXE_EXT" "$TMP_DIR/e0_r1_${probe}.sdr"
+    assert_eq "e0_r1_${probe}" "342:348" "$("$TMP_DIR/e0_r1_${probe}$EXE_EXT")"
+done
+
+"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/e0_r1_big_pure.ll" "$TMP_DIR/e0_r1_big_pure.sdr"
+"$PYTHON" - "$TMP_DIR/e0_r1_big_pure.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+specs = re.findall(r'^(define [^\n]*@"?__sdr_fn_bigPure\$effspec\$[^"\s(]*"?\([^\n]*\{(?:.*?)^\})', ir, re.M | re.S)
+assert len(specs) == 1, f"expected 1 bigPure$effspec$ for genuine >400-node pure L1 walker, got {len(specs)}"
+fn = specs[0]
+assert "{ ptr, ptr }" not in fn.splitlines()[0], f"bigPure$effspec$ kept $EffRec$: {fn.splitlines()[0]}"
+assert "alloca { ptr," not in fn and "@__sdr_tlab_alloc" not in fn, f"bigPure$effspec$ kept alloc:\n{fn}"
+assert not re.findall(r'call [^\n]*%[\w.]+\(', fn), f"bigPure$effspec$ kept indirect call:\n{fn}"
+PYEOF
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_r1_big_pure$EXE_EXT" "$TMP_DIR/e0_r1_big_pure.sdr"
+assert_eq "e0_r1_big_pure" "348" "$("$TMP_DIR/e0_r1_big_pure$EXE_EXT")"
+
+# 9c. Real parallel worker lowering (>=64 top-level defs, ordinary module name)
+mkdir -p "$TMP_DIR/parmerge"
+"$PYTHON" - "$TMP_DIR/parmerge/worker_ops.sdr" << 'PYEOF'
+import sys
+pads = "\n".join(f"pub def pad{i:02d}(x: Int): Int = x + {i}" for i in range(66))
+src = f"""effect Step {{ def step(x: Int): Int }}
+effect Fork {{ def fork(x: Int): Int }}
+
+def recApply(n: Int, acc: Int): Int / Step =
+    if (n <= 0) acc
+    else recApply(n - 1, acc + Step.step(n))
+
+def recFork(n: Int, acc: Int): Int / Fork =
+    if (n <= 0) acc
+    else recFork(n - 1, acc + Fork.fork(n))
+
+pub def runL1(n: Int, bias: Int): Int =
+    match recApply(n, 0) {{ effect Step.step(x) -> resume(x + bias) }}
+
+pub def runL3(n: Int): Int =
+    match recFork(n, 0) {{ effect Fork.fork(x) -> resume(x) + resume(x + 1) }}
+
+{pads}
+"""
+open(sys.argv[1], "w", encoding="utf-8").write(src)
+PYEOF
+
+cat > "$TMP_DIR/parmerge/main.sdr" << 'EOF'
+use std.str.intToStr
+use worker_ops.{runL1, runL3, pad65}
+
+def main(): Void = printLn(intToStr(runL1(4, 3)) + ":" + intToStr(runL3(2)) + ":" + intToStr(pad65(1)))
+EOF
+
+SIDRA_JOBS=1 "$ABS_SIDRA_BIN" build --no-project --no-cache --src-root "$TMP_DIR/parmerge" -O2 -e -o "$TMP_DIR/parmerge_j1.ll" "$TMP_DIR/parmerge/main.sdr"
+SIDRA_JOBS=4 "$ABS_SIDRA_BIN" build --no-project --no-cache --src-root "$TMP_DIR/parmerge" -O2 -e -o "$TMP_DIR/parmerge_j4.ll" "$TMP_DIR/parmerge/main.sdr"
+diff -u "$TMP_DIR/parmerge_j1.ll" "$TMP_DIR/parmerge_j4.ll"
+"$PYTHON" - "$TMP_DIR/parmerge_j1.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+l1_specs = re.findall(r'^(define [^\n]*@"?__sdr_fn_worker_ops\.recApply\$effspec\$[^"\s(]*"?\([^\n]*\{(?:.*?)^\})', ir, re.M | re.S)
+assert len(l1_specs) == 1, f"parmerge: expected 1 worker_ops.recApply$effspec$, got {len(l1_specs)}"
+fn = l1_specs[0]
+assert "{ ptr, ptr }" not in fn.splitlines()[0], f"parmerge: recApply$effspec$ kept $EffRec$: {fn.splitlines()[0]}"
+assert "alloca { ptr," not in fn and "@__sdr_tlab_alloc" not in fn, f"parmerge: recApply$effspec$ kept alloc:\n{fn}"
+assert not re.findall(r'call [^\n]*%[\w.]+\(', fn), f"parmerge: recApply$effspec$ kept indirect call:\n{fn}"
+l3_specs = re.findall(r'^define [^\n]*@"?__sdr_fn_worker_ops\.recFork\$effspec\$[^"\s(]*"?\(', ir, re.M)
+assert not l3_specs, f"parmerge: L3 recFork must NOT be specialized as direct L1: {l3_specs}"
+PYEOF
+"$ABS_SIDRA_BIN" build --no-project --no-cache --src-root "$TMP_DIR/parmerge" --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/parmerge_bin$EXE_EXT" "$TMP_DIR/parmerge/main.sdr"
+assert_eq "e0_r1_parmerge" "22:16:66" "$("$TMP_DIR/parmerge_bin$EXE_EXT")"
+
+# 9d. Round 2 regression: opaque C FFI extern calling back into an exported
+#     Sidra L2 function must NOT be treated as a proven pure-L1 leaf.
+mkdir -p "$TMP_DIR/opaque_helper"
+cat > "$TMP_DIR/opaque_helper/sidra.toml" << 'EOF'
+name = "opaque_helper"
+version = "0.1.0"
+entry = "main.sdr"
+[target.native]
+c_sources = ["shim.c"]
+EOF
+cat > "$TMP_DIR/opaque_helper/shim.c" << 'EOF'
+#include <stdint.h>
+
+extern int64_t r2_finish_l2(int64_t n);
+
+int64_t r2_opaque(int64_t n) {
+    return r2_finish_l2(n);
+}
+EOF
+"$PYTHON" - "$TMP_DIR/opaque_helper/main.sdr" << 'PYEOF'
+import sys
+arms48 = "\n".join(f"        {i} -> (tag + {i}) * (tag + {i + 3})," for i in range(48))
+arms16 = "\n".join(f"        {i} -> (tag + {i}) * (tag + {i + 3})," for i in range(16))
+src = f"""use std.str.intToStr
+
+effect Step {{ def step(x: Int): Int }}
+effect Stop {{ def stop(): Never }}
+
+def localStop(n: Int): Int / Stop = if (n % 2 == 0) Stop.stop() else n
+
+pub extern "r2_finish_l2" def finishL2(n: Int): Int = match localStop(n) {{
+    v -> v,
+    effect Stop.stop() -> 7,
+}}
+
+extern "r2_opaque" def opaqueHelper(n: Int): Int
+
+def aMixed(n: Int, tag: Int, acc: Int): Int / Step = {{
+    let bias = match tag {{
+{arms48}
+        _ -> tag + 1,
+    }};
+    if (n <= 0) acc + bias
+    else aMixed(n - 1, tag + 1, acc + bias + opaqueHelper(n) + Step.step(n))
+}}
+
+def zPure(n: Int, tag: Int, acc: Int): Int / Step = {{
+    let bias = match tag {{
+{arms16}
+        _ -> tag + 1,
+    }};
+    if (n <= 0) acc + bias
+    else zPure(n - 1, tag + 1, acc + bias + Step.step(n))
+}}
+
+pub def runPure(n: Int, t: Int): Int =
+    match zPure(n, t, 0) {{ effect Step.step(x) -> resume(x + 7) }}
+pub def runMixed(n: Int, t: Int): Int =
+    match aMixed(n, t, 0) {{ effect Step.step(x) -> resume(x + 1) }}
+def main(): Void =
+    printLn(intToStr(runMixed(4, 1)) + ":" + intToStr(runPure(4, 1)))
+"""
+open(sys.argv[1], "w", encoding="utf-8").write(src)
+PYEOF
+
+(cd "$TMP_DIR/opaque_helper" && "$ABS_SIDRA_BIN" build --no-cache -O2 -e -o "$TMP_DIR/e0_r2_opaque.ll")
+"$PYTHON" - "$TMP_DIR/e0_r2_opaque.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+mixed_specs = re.findall(r'^define [^\n]*@"?__sdr_fn_aMixed\$effspec\$[^"\s(]*"?\(', ir, re.M)
+assert not mixed_specs, f"opaque C FFI callee must NOT trigger relaxed pure-L1 budget: {mixed_specs}"
+pure_specs = re.findall(r'^(define [^\n]*@"?__sdr_fn_zPure\$effspec\$[^"\s(]*"?\([^\n]*\{(?:.*?)^\})', ir, re.M | re.S)
+assert len(pure_specs) == 1, f"opaque: expected 1 zPure$effspec$, found {len(pure_specs)}"
+fn = pure_specs[0]
+assert "{ ptr, ptr }" not in fn.splitlines()[0], f"opaque: zPure$effspec$ kept $EffRec$: {fn.splitlines()[0]}"
+assert "alloca { ptr," not in fn and "@__sdr_tlab_alloc" not in fn, f"opaque: zPure$effspec$ kept alloc:\n{fn}"
+assert not re.findall(r'call [^\n]*%[\w.]+\(', fn), f"opaque: zPure$effspec$ kept indirect call:\n{fn}"
+PYEOF
+(cd "$TMP_DIR/opaque_helper" && "$ABS_SIDRA_BIN" build --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_r2_opaque$EXE_EXT")
+assert_eq "e0_r2_opaque_ffi" "342:348" "$("$TMP_DIR/e0_r2_opaque$EXE_EXT")"
+
 echo "PASS [wave_e0_l1_spec]: all L1 static handler specialization & evidence unpacking checks passed!"
