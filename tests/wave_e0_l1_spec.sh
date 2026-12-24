@@ -969,35 +969,40 @@ ir = open(sys.argv[1], encoding="utf-8").read()
 def find_fns(pattern):
     return re.findall(r'^(define [^\n]*' + pattern + r'[^\n]*\{(?:.*?)^\})', ir, re.M | re.S)
 
-def check_zero_cls_and_ind(fn, label, allow_cell_alloc=False, check_no_effrec_param=True):
+def check_zero_cls_and_ind(fn, label, allow_cell_alloc=False, check_no_effrec_param=True, allowed_tlab_sigs=None):
     hdr = fn.splitlines()[0]
     if check_no_effrec_param:
         assert "{ ptr, ptr }" not in hdr, f"{label} kept $EffRec$ param: {hdr}"
     assert "alloca { ptr," not in fn, f"{label} kept stack closure alloc:\n{fn}"
+    # Reject storing any compiled function pointer into a heap/stack closure object
+    assert not re.findall(r'store ptr @"?__sdr_fn_', fn), f"{label} stored closure fn pointer:\n{fn}"
     tlab_allocs = re.findall(r'call ptr @__sdr_tlab_alloc[^\n]*', fn)
-    if allow_cell_alloc:
+    if allowed_tlab_sigs is not None:
         for a in tlab_allocs:
-            assert "i64 16," in a, f"{label} kept non-Cell heap alloc (expected only 16B Cell): {a}"
+            assert any(sig in a for sig in allowed_tlab_sigs), f"{label} kept unexpected heap alloc: {a}"
+    elif allow_cell_alloc:
+        for a in tlab_allocs:
+            assert "i64 16, i64 16777228, i64 8, i64 1" in a, f"{label} kept non-Cell heap alloc (expected only 1-ptr 16B Cell): {a}"
     else:
         assert not tlab_allocs, f"{label} kept heap allocs: {tlab_allocs}"
     ind = re.findall(r'call [^\n]*%[\w.]+\(', fn)
     assert not ind, f"{label} kept indirect calls: {ind}\n{fn}"
 
 # 6a. lintRoot18 + lintTerm18 / lintBlock18 / checkJumpArgs / listForEachLoop
-for name in ["lintRoot18"]:
-    fns = find_fns(r'@"?__sdr_fn_' + name + r'"?\(')
-    assert fns, f"missing {name}"
-    check_zero_cls_and_ind(fns[0], name, allow_cell_alloc=True)
+lr_fns = find_fns(r'@"?__sdr_fn_lintRoot18"?\(')
+assert lr_fns, "missing lintRoot18"
+check_zero_cls_and_ind(lr_fns[0], "lintRoot18", allow_cell_alloc=True)
 
 for name in ["lintTerm18", "lintBlock18", "checkJumpArgs", r"std\.control\.listForEachLoop_DiagSink_[^\s\"(]+"]:
     specs = find_fns(r'@"?__sdr_fn_' + name + r'\$effspec\$[^"\s(]*"?\(')
     assert specs, f"expected Wave E0 specialization for {name}"
+    allowed = (
+        ["i64 24, i64 50331668, i64 16, i64 3", "i64 40, i64 150994980, i64 32, i64 9"]
+        if name == "lintTerm18"
+        else None
+    )
     for fn in specs:
-        hdr = fn.splitlines()[0]
-        assert "{ ptr, ptr }" not in hdr, f"{name}$effspec$ kept $EffRec$: {hdr}"
-        assert "alloca { ptr," not in fn, f"{name}$effspec$ kept stack closure alloc:\n{fn}"
-        ind = re.findall(r'call [^\n]*%[\w.]+\(', fn)
-        assert not ind, f"{name}$effspec$ kept indirect calls: {ind}"
+        check_zero_cls_and_ind(fn, f"{name}$effspec$", allowed_tlab_sigs=allowed)
 
 # 6b. collectWrites / queryWrites / checkWritesCTerm / anyCTermChild
 # Note: `{ ptr, ptr }` in collectWrites/queryWrites/checkWritesCTerm is `Map String Bool`, NOT `$EffRec$`.
@@ -1014,12 +1019,14 @@ assert "checkWritesCTerm$effspec$" in qw_fns[0], f"queryWrites did not call spec
 for name in ["checkWritesCTerm", r"anyCTermChild_CalleeWriteCheck\$spec\$[^\s\"(]+"]:
     specs = find_fns(r'@"?__sdr_fn_' + name + r'\$effspec\$[^"\s(]*"?\(')
     assert specs, f"expected Wave E0 specialization for {name}"
+    # collectWrites appends Cons(cnm, @callees) (24B, 2-ptr list node mask) inside checkWritesCTerm$effspec$
+    allowed = (
+        ["i64 24, i64 50331668, i64 16, i64 3"]
+        if name == "checkWritesCTerm"
+        else None
+    )
     for fn in specs:
-        hdr = fn.splitlines()[0]
-        # Original has 3 params (CTerm, Map, EffRec); specialized replaces EffRec with Cell (ptr) or Map (2 ptrs / { ptr, ptr })
-        assert "alloca { ptr," not in fn, f"{name}$effspec$ kept stack closure alloc:\n{fn}"
-        ind = re.findall(r'call [^\n]*%[\w.]+\(', fn)
-        assert not ind, f"{name}$effspec$ kept indirect calls: {ind}"
+        check_zero_cls_and_ind(fn, f"{name}$effspec$", check_no_effrec_param=False, allowed_tlab_sigs=allowed)
 
 # 6c. Mutual recursion (mutA <-> mutB): zero closure allocs, zero indirect calls, zero duplicate $effspec$
 rm_fns = find_fns(r'@"?__sdr_fn_runMutual"?\(')
@@ -1051,5 +1058,88 @@ if command -v node >/dev/null 2>&1; then
     "$ABS_SIDRA_BIN" build --no-project --no-cache --target wasm-gc -O2 -o "$TMP_DIR/e0_rec_l1_o2.wasm" "$TMP_DIR/e0_rec_l1.sdr"
     assert_eq "e0_rec_l1_wasmgc_o2" "$EXPECTED_REC" "$(run_wgc "$TMP_DIR/e0_rec_l1_o2.wasm" "$TMP_DIR/e0_rec_l1_o2.mjs")"
 fi
+
+# ============================================================================
+# 7. Round 1 Review Regressions:
+#    7a. Local L2 handler inside large (>400 node) L1-propagating recursive fn
+#        must NOT consume the relaxed pure-L1 budget; pure L1 control stays
+#        specialized with zero closure allocs & zero indirect calls.
+#    7b. User outer function name containing `eff_op_l3` must NOT be mistaken
+#        for a compiler-generated L3 op closure entry.
+# ============================================================================
+
+"$PYTHON" - "$TMP_DIR/e0_l2_budget_guard.sdr" << 'PYEOF'
+import sys
+arms48 = "\n".join(f"        {i} -> (tag + {i}) * (tag + {i + 3})," for i in range(48))
+arms16 = "\n".join(f"        {i} -> (tag + {i}) * (tag + {i + 3})," for i in range(16))
+src = f"""use std.str.intToStr
+effect Step {{ def step(x: Int): Int }}
+effect Stop {{ def stop(): Never }}
+def localStop(n: Int): Int / Stop = if (n % 2 == 0) Stop.stop() else n
+def aMixed(n: Int, tag: Int, acc: Int): Int / Step = {{
+    let bias = match tag {{
+{arms48}
+        _ -> tag,
+    }};
+    if (n <= 0) acc + bias
+    else aMixed(n - 1, tag + 1, acc + bias + (match localStop(n) {{
+        v -> v,
+        effect Stop.stop() -> 7,
+    }}) + Step.step(n))
+}}
+def zPure(n: Int, tag: Int, acc: Int): Int / Step = {{
+    let bias = match tag {{
+{arms16}
+        _ -> tag,
+    }};
+    if (n <= 0) acc + bias
+    else zPure(n - 1, tag + 1, acc + bias + Step.step(n))
+}}
+pub def runMixed(n: Int, t: Int): Int = match aMixed(n, t, 0) {{ effect Step.step(x) -> resume(x + 1) }}
+pub def runPure(n: Int, t: Int): Int = match zPure(n, t, 0) {{ effect Step.step(x) -> resume(x + 7) }}
+def main(): Void = printLn(intToStr(runMixed(4, 1)) + ":" + intToStr(runPure(4, 1)))
+"""
+open(sys.argv[1], "w", encoding="utf-8").write(src)
+PYEOF
+
+"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/e0_l2_budget_guard.ll" "$TMP_DIR/e0_l2_budget_guard.sdr"
+"$PYTHON" - "$TMP_DIR/e0_l2_budget_guard.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+mixed_specs = re.findall(r'^define [^\n]*@"?__sdr_fn_aMixed\$effspec\$[^"\s(]*"?\(', ir, re.M)
+assert not mixed_specs, f"local-L2 mixed large fn must NOT trigger relaxed pure-L1 budget: {mixed_specs}"
+pure_specs = re.findall(r'^(define [^\n]*@"?__sdr_fn_zPure\$effspec\$[^"\s(]*"?\([^\n]*\{(?:.*?)^\})', ir, re.M | re.S)
+assert len(pure_specs) == 1, f"expected 1 pure L1 control zPure$effspec$, found {len(pure_specs)}"
+fn = pure_specs[0]
+assert "{ ptr, ptr }" not in fn.splitlines()[0], f"zPure$effspec$ kept $EffRec$: {fn.splitlines()[0]}"
+assert "alloca { ptr," not in fn and "@__sdr_tlab_alloc" not in fn, f"zPure$effspec$ kept alloc:\n{fn}"
+assert not re.findall(r'call [^\n]*%[\w.]+\(', fn), f"zPure$effspec$ kept indirect call:\n{fn}"
+PYEOF
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_l2_budget_guard$EXE_EXT" "$TMP_DIR/e0_l2_budget_guard.sdr"
+assert_eq "e0_l2_budget_guard" "342:348" "$("$TMP_DIR/e0_l2_budget_guard$EXE_EXT")"
+
+cat > "$TMP_DIR/e0_ns_marker.sdr" << 'EOF'
+use std.str.intToStr
+effect Step { def step(x: Int): Int }
+def recApply(n: Int, acc: Int): Int / Step =
+    if (n <= 0) acc
+    else recApply(n - 1, acc + Step.step(n))
+pub def run_eff_op_l3_probe(n: Int, bias: Int): Int =
+    match recApply(n, 0) { effect Step.step(x) -> resume(x + bias) }
+def main(): Void = printLn(intToStr(run_eff_op_l3_probe(4, 3)))
+EOF
+"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/e0_ns_marker.ll" "$TMP_DIR/e0_ns_marker.sdr"
+"$PYTHON" - "$TMP_DIR/e0_ns_marker.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+specs = re.findall(r'^(define [^\n]*@"?__sdr_fn_recApply\$effspec\$[^"\s(]*"?\([^\n]*\{(?:.*?)^\})', ir, re.M | re.S)
+assert len(specs) == 1, f"outer fn name containing eff_op_l3 must still specialize recApply, got {len(specs)}"
+fn = specs[0]
+assert "{ ptr, ptr }" not in fn.splitlines()[0], f"recApply$effspec$ kept $EffRec$: {fn.splitlines()[0]}"
+assert "alloca { ptr," not in fn and "@__sdr_tlab_alloc" not in fn, f"recApply$effspec$ kept alloc:\n{fn}"
+assert not re.findall(r'call [^\n]*%[\w.]+\(', fn), f"recApply$effspec$ kept indirect call:\n{fn}"
+PYEOF
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_ns_marker$EXE_EXT" "$TMP_DIR/e0_ns_marker.sdr"
+assert_eq "e0_ns_marker" "22" "$("$TMP_DIR/e0_ns_marker$EXE_EXT")"
 
 echo "PASS [wave_e0_l1_spec]: all L1 static handler specialization & evidence unpacking checks passed!"
