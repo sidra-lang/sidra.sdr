@@ -145,7 +145,7 @@ use smt.{
     smtDeclListContainsSym
 }
 use verify.solver.session.{SolverSession, solverSession}
-use verify.protocol.runProtocolVerifyWithSink
+use verify.protocol.runProtocolVerifyFull
 use verify.lean_bridge.{
     LeanEmitEntry,
     findProofLockPath,
@@ -1102,6 +1102,83 @@ def mergeBranchMapDoms(
     });
     @merged
 }
+def joinSameContainerComposite(
+    ctx: VerifyCtx,
+    st: SymState,
+    cond: String,
+    ts: String,
+    es: String,
+    ty: Type
+): Option (SymState, String) =
+    if (ts == es) Some((st, ts))
+    else if (isVecType(ty) || isMapType(ty) || isCellType(ty) || isArrayType(ty)) None
+    else if (isPureSmtIteType(ctx, ty) || isStringType(ty)) {
+        match ty {
+            TyCon("Bool") -> Some((st, smtBoolIte(cond, ts, es))),
+            _ -> Some((st, "(ite " + cond + " " + ts + " " + es + ")")),
+        }
+    } else match (assocLookup(st.stDataCtorTags, ts), assocLookup(st.stDataCtorTags, es),
+                  assocLookup(st.stDataFields, ts), assocLookup(st.stDataFields, es)) {
+        (Some(tTag), Some(eTag), Some(tFs), Some(eFs)) if (tTag == eTag) -> {
+            let ftysOpt: Option (List Type) = match ty {
+                TyTuple(tsT) -> Some(tsT),
+                _ -> match adtHeadAndArgs(ty) {
+                    (Some(adtNm), _) -> match mapGet(ctx.vcAdtReg, adtNm) {
+                        Some(info) -> match info.variants {
+                            Cons(vi, Nil) if (vi.tag == tTag) -> Some(instantiateCtorFieldTypes(ctx, vi.vname, ty)),
+                            _ -> None,
+                        },
+                        None -> None,
+                    },
+                    _ -> None,
+                },
+            };
+            match ftysOpt {
+                None -> None,
+                Some(ftys) -> {
+                    let curSt = cell st;
+                    let outFsRev = cell Nil;
+                    let ok = cell true;
+                    let fc1 = cell tFs;
+                    let fc2 = cell eFs;
+                    let ftc = cell ftys;
+                    while (@ok && match (@fc1, @fc2, @ftc) { (Cons(_, _), Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                        match (@fc1, @fc2, @ftc) {
+                            (Cons(f1, r1), Cons(f2, r2), Cons(fty, rft)) -> {
+                                match (f1, f2) {
+                                    (Some(s1), Some(s2)) -> match joinSameContainerComposite(ctx, @curSt, cond, s1, s2, fty) {
+                                        Some((stN, joined)) -> { curSt <- stN; outFsRev <- Cons(Some(joined), @outFsRev) },
+                                        None -> ok <- false,
+                                    },
+                                    _ -> ok <- false,
+                                };
+                                fc1 <- r1;
+                                fc2 <- r2;
+                                ftc <- rft
+                            },
+                            _ -> (),
+                        }
+                    };
+                    if (!@ok || match (@fc1, @fc2, @ftc) { (Nil, Nil, Nil) -> false, _ -> true }) None
+                    else {
+                        let dstSym = freshSym(ctx, "ite_comp_c");
+                        let tagBv = bvLitForBits(tTag, 32);
+                        let stOut = stWithData(
+                            @curSt,
+                            Cons(SmtDeclConst(dstSym, SmtBv(32)), (@curSt).stDecls),
+                            Cons("(= " + dstSym + " " + tagBv + ")", (@curSt).stPath),
+                            assocSet((@curSt).stDataTags, dstSym, tagBv),
+                            assocSet((@curSt).stDataCtorTags, dstSym, tTag),
+                            Cons((dstSym, listRev(@outFsRev)), (@curSt).stDataFields)
+                        );
+                        Some((stOut, dstSym))
+                    }
+                },
+            }
+        },
+        _ -> None,
+    }
+
 def evalIf(
     ctx: VerifyCtx,
     st: SymState,
@@ -1181,6 +1258,11 @@ def evalIf(
                         let stC0 = stWithDeclsAndPath(stMerged, decls1, path1c);
                         let stC1 = propagateTrustedJoin(ctx, stC0, dstSym, [ts, es], resTy);
                         (stC1, Some(dstSym))
+                    } else if (!inQuantifier(ctx) && !typeContainsAnyOpaqueInv(ctx, resTy, None)) {
+                        match joinSameContainerComposite(ctx, stMerged, cs, ts, es, resTy) {
+                            Some((stJ, jSym)) -> (stJ, Some(jSym)),
+                            None -> (stMerged, None),
+                        }
                     } else (stMerged, None),
                 _ -> (stMerged, None),
             }
@@ -2741,6 +2823,22 @@ def evalVecMapOp(
             (st1, Some(loc))
         },
         "std.map.mapWithCapacity" -> {
+            if (emitObs && ctx.vcCheckImplicit) {
+                match argVals {
+                    Cons(Some(capS), _) -> dischargeObligation(
+                        ctx, st, "bounds", sp,
+                        "mapWithCapacity entries exceeds maximum capacity 805306368 in `" + ctx.vcCurFn + "`",
+                        "(bvsle " + capS + " " + mapMaxEntriesBv() + ")",
+                        None
+                    ),
+                    _ -> recordUnknownReason(
+                        ctx, "bounds", sp,
+                        "mapWithCapacity capacity bound could not be verified in `" + ctx.vcCurFn + "`",
+                        "unmodeled_bounds",
+                        "capacity argument is not modeled in SMT"
+                    ),
+                }
+            };
             let (st1, loc) = allocSymMap(ctx, st, "map", retTy);
             (st1, Some(loc))
         },
@@ -2800,6 +2898,14 @@ def evalVecMapOp(
                             else {
                                 let kS = encodeMapKeyExpr(kSrt, kRaw);
                                 let hasK = "(select " + domS + " " + kS + ")";
+                                if (emitObs && ctx.vcCheckImplicit) {
+                                    dischargeObligation(
+                                        ctx, stChk, "bounds", sp,
+                                        "mapInsert exceeds maximum capacity 805306368 when inserting a new key in `" + ctx.vcCurFn + "`",
+                                        "(or " + hasK + " (bvslt " + oldSize + " " + mapMaxEntriesBv() + "))",
+                                        None
+                                    )
+                                };
                                 let newSize = freshSym(ctx, "map_size");
                                 let (decls1, nextVals) = match (assocLookup(stChk.stArrMems, loc), vOpt) {
                                     (Some(ArrMemKnown(valS)), Some(vS)) ->
@@ -4839,6 +4945,9 @@ pub def verifyCoreProgramWithOptionsJsonSink(
     verifyAll: Bool,
     protocolMode: Bool,
     protocolSteps: Int,
+    protocolStepsExplicit: Bool,
+    protocolInduction: Bool,
+    protocolCheckVacuity: Bool,
     emitLeanDir: Option String,
     checkLeanLock: Bool
 ): Result Int String = {
@@ -4874,9 +4983,10 @@ pub def verifyCoreProgramWithOptionsJsonSink(
             prog, specs, adtMaps, callGraph, facts,
             mapNew(), None, blocked, session, timeoutMs, checkImplicit, None
         );
-        runProtocolVerifyWithSink(
-            protoCtx, specs, listRev(@initSelectedRev), entryFile, protocolSteps, jsonOut, jsonSink,
-            evalTerm, evalContractTerm
+        runProtocolVerifyFull(
+            protoCtx, specs, listRev(@initSelectedRev), entryFile,
+            protocolSteps, protocolStepsExplicit, protocolInduction, protocolCheckVacuity,
+            jsonOut, jsonSink, evalTerm, evalContractTerm
         )
     } else {
     let selectedNames = expandSelectedFnsForOpaqueInvariants(
@@ -5294,7 +5404,7 @@ pub def verifyCoreProgramWithOptions(
 ): Result Int String =
     verifyCoreProgramWithOptionsJsonSink(
         prog, entryFile, scopeDirs, jsonOut, None, session, timeoutMs,
-        checkImplicit, fnFilters, verifyAll, protocolMode, protocolSteps, emitLeanDir, checkLeanLock
+        checkImplicit, fnFilters, verifyAll, protocolMode, protocolSteps, true, false, true, emitLeanDir, checkLeanLock
     )
 
 pub def verifyCoreProgramWithScopes(
