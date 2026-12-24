@@ -10708,6 +10708,76 @@ def main(): Void = ()
         assert "Vec(len=1, [0]=1)" in r2p2_by["heapFast"]["fast_result"], r2p2_by["heapFast"]
         assert "Vec(len=1, [0]=2)" in r2p2_by["heapFast"]["spec_result"], r2p2_by["heapFast"]
 
+        # --- 5. Final review regressions: helper entry `decreases` & consistent witness queries ---
+        r3_src = """
+use std.vec.{Vec, vecNew, vecPush, vecLen}
+
+def decHelperVal(x: Int): Int
+    decreases x
+= 7
+def decHelperVoid(x: Int): Void
+    decreases x
+= ()
+def callDecValFast(x: Int): Int = decHelperVal(x)
+def callDecValGuarded(x: Int): Int = if (x < 0) 7 else decHelperVal(x)
+def callDecVoidFast(x: Int): Int = { decHelperVoid(x); 7 }
+def callDecSpec(x: Int): Int = 7
+
+def bit0Fast(x: Int, v: Vec Int): Int
+    requires vecLen(v) == 0
+= { vecPush(v, 1); x }
+def bit0Spec(x: Int, v: Vec Int): Int
+    requires vecLen(v) == 0
+= {
+    if ((x & 255) == 0) vecPush(v, 2) else vecPush(v, 1);
+    x + 1
+}
+
+def lenPostFast(v: Vec Int): Int
+    requires vecLen(v) == 0
+= { vecPush(v, 1); 7 }
+def lenPostSpec(v: Vec Int): Int
+    requires vecLen(v) == 0
+= 7
+
+def retVecPostFast(v: Vec Int): Vec Int
+    requires vecLen(v) == 0
+= { vecPush(v, 1); vecNew() }
+def retVecPostSpec(v: Vec Int): Vec Int
+    requires vecLen(v) == 0
+= { vecPush(v, 2); vecNew() }
+
+def main(): Void = ()
+"""
+        r3_p = tmp / "r3_final.sdr"
+        r3_p.write_text(r3_src, encoding="utf-8", newline="\n")
+        rr3 = run([
+            sidra, "verify", "--no-project", "--no-cache",
+            "--equiv", "callDecValFast=callDecSpec",
+            "--equiv", "callDecValGuarded=callDecSpec",
+            "--equiv", "callDecVoidFast=callDecSpec",
+            "--equiv", "bit0Fast=bit0Spec",
+            "--equiv", "lenPostFast=lenPostSpec",
+            "--equiv", "retVecPostFast=retVecPostSpec",
+            "--json", "--solver", z3_bin, str(r3_p),
+        ])
+        assert rr3.returncode == 1, (rr3.stdout, rr3.stderr)
+        dr3 = json.loads(rr3.stdout)
+        r3_by = {p["fast"].split(".")[-1]: p for p in dr3["pairs"]}
+        assert r3_by["callDecValFast"]["reason"] == "equiv_safety_violated", r3_by["callDecValFast"]
+        assert r3_by["callDecValGuarded"]["reason"] == "equiv_proved", r3_by["callDecValGuarded"]
+        assert r3_by["callDecVoidFast"]["reason"] == "equiv_safety_violated", r3_by["callDecVoidFast"]
+        # Consistent single-model witness: fast_result prefix matches inputs.x exactly
+        b0 = r3_by["bit0Fast"]
+        bx = int(b0["inputs"]["x"])
+        assert b0["fast_result"].startswith(str(bx) + "; v'=Vec(len=1, [0]=1)"), b0
+        assert b0["spec_result"].startswith(str(bx + 1) + "; v'=Vec(len=1, [0]=2)"), b0
+        # Pure length diff & Vec-returning param post-state diff
+        assert "Vec(len=1)" in r3_by["lenPostFast"]["fast_result"], r3_by["lenPostFast"]
+        assert "Vec(len=0)" in r3_by["lenPostFast"]["spec_result"], r3_by["lenPostFast"]
+        assert "v'=Vec(len=1, [0]=1)" in r3_by["retVecPostFast"]["fast_result"], r3_by["retVecPostFast"]
+        assert "v'=Vec(len=1, [0]=2)" in r3_by["retVecPostFast"]["spec_result"], r3_by["retVecPostFast"]
+
     print("PASS [verify_v4c_real_equiv]: --float-model real and --equiv relational equivalence verified")
 
 
