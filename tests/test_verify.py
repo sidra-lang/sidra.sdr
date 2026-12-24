@@ -6760,6 +6760,7 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
             "= mapContains(m, k)\n"
             "\n"
             "verified def mapInsertNonEmpty(m: Map Int Int, k: Int, v: Int): Int\n"
+            "    requires mapContains(m, k) || mapLen(m) < 805306368\n"
             "    ensures r -> r >= 1\n"
             "= {\n"
             "    mapInsert(m, k, v);\n"
@@ -9611,7 +9612,9 @@ def main(): Void = ()
 use std.map.{Map, mapNew, mapLen, mapContains, mapInsert, mapRemove}
 data KvState { entries: Map Int Int, count: Int }
 def protocolInit(): KvState = KvState { entries: mapNew(), count: 0 }
-def protocolStep_put(s: KvState, k: Int, v: Int): KvState = {
+def protocolStep_put(s: KvState, k: Int, v: Int): KvState
+    requires mapContains(s.entries, k) || mapLen(s.entries) < 805306368
+= {
     let existed = mapContains(s.entries, k);
     mapInsert(s.entries, k, v);
     KvState { entries: s.entries, count: if (existed) s.count else s.count + 1 }
@@ -9647,9 +9650,11 @@ def main(): Void = ()
 
         # --- 2g. Direct `Map Int Int` with `mapClear` + `Vec` BMC runnable `repro_snippet` ---
         map_direct_src = """
-use std.map.{Map, mapNew, mapLen, mapInsert, mapClear}
+use std.map.{Map, mapNew, mapLen, mapContains, mapInsert, mapClear}
 def protocolInit(): Map Int Int = mapNew()
-def protocolStep_put(s: Map Int Int, k: Int, v: Int): Map Int Int = {
+def protocolStep_put(s: Map Int Int, k: Int, v: Int): Map Int Int
+    requires mapContains(s, k) || mapLen(s) < 805306368
+= {
     mapInsert(s, k, v);
     s
 }
@@ -9876,7 +9881,8 @@ def main(): Void = ()
         reb_def, deb_def = verify_proto("r1_p2_2_omitted", exp_bound_src, ["--induction"])
         assert reb_def.returncode == 0 and deb_def["ok"] is True and deb_def["vacuous_actions"] == [], deb_def
 
-        # --- 4e. Round 1 P2-3: Deep vacuity retry MUST include shallow-`Unknown` actions ---
+        # --- 4e. Round 1 P2-3 / Round 2 P2-2: Deep vacuity retry MUST actually inject shallow `unknown` and retry ---
+        unk_log = tmp / "z3-shallow-unk.log"
         unk_wrap = tmp / "z3-shallow-unk"
         unk_wrap.write_text(
             "#!/usr/bin/env python3\n"
@@ -9886,11 +9892,17 @@ def main(): Void = ()
             "for a in args:\n"
             "    if not a.startswith('-') and os.path.isfile(a):\n"
             "        data += open(a, 'r', encoding='utf-8').read()\n"
-            "# Inject `unknown` only on the 1-step vacuity query for `finish` (act index 1)\n"
-            "# while letting all other queries (including 6-step deep retry) run real Z3.\n"
-            "if ('v_proto_act_0 #x00000001' in data and 'v_proto_act_1' not in data and 'v_proto_viol_' in data and '(assert (not (not ' in data):\n"
-            "    print('unknown')\n"
-            "    sys.exit(0)\n"
+            "# Actual 1-step vacuity query for `finish` (act index 1) uses `(= v_proto_act_0 (_ bv1 32))`\n"
+            "# (or `#x00000001`) and `(assert (and v_proto_steplive_0 ...))` without `v_proto_act_1`.\n"
+            "is_act1 = ('v_proto_act_0 (_ bv1 32)' in data or 'v_proto_act_0 #x00000001' in data)\n"
+            "is_shallow = is_act1 and 'v_proto_act_1' not in data and '(assert (and v_proto_steplive_0' in data\n"
+            "is_deep = is_act1 and 'v_proto_act_1' in data and '(assert (or ' in data\n"
+            f"if is_shallow:\n"
+            f"    with open({str(unk_log)!r}, 'a', encoding='utf-8') as lf: lf.write('SHALLOW_UNKNOWN\\n')\n"
+            f"    print('unknown')\n"
+            f"    sys.exit(0)\n"
+            f"if is_deep:\n"
+            f"    with open({str(unk_log)!r}, 'a', encoding='utf-8') as lf: lf.write('DEEP_RETRY\\n')\n"
             f"r = subprocess.run([{z3_bin!r}, *args])\n"
             "sys.exit(r.returncode)\n",
             encoding="utf-8",
@@ -9903,6 +9915,62 @@ def main(): Void = ()
         assert r_unk.returncode == 0, (r_unk.stdout, r_unk.stderr)
         d_unk = json.loads(r_unk.stdout)
         assert d_unk["ok"] is True and d_unk["vacuity_checked"] is True and d_unk["vacuous_actions"] == [], d_unk
+        unk_events = unk_log.read_text(encoding="utf-8").splitlines() if unk_log.exists() else []
+        assert unk_events.count("SHALLOW_UNKNOWN") >= 1, unk_events
+        assert unk_events.count("DEEP_RETRY") >= 1, unk_events
+
+        # --- 5a. Round 2 P1: unguarded `mapInsert` at full capacity MUST fail `--induction` ---
+        map_full_src = """
+use std.map.{Map, mapNew, mapInsert}
+def protocolInit(): Map Int Int = mapNew()
+def protocolStep_put(s: Map Int Int, k: Int): Map Int Int = {
+    mapInsert(s, k, 1);
+    s
+}
+def protocolInvariant(s: Map Int Int): Bool = true
+def main(): Void = ()
+"""
+        rmf, dmf = verify_proto("r2_p1_map_insert_full", map_full_src, ["--induction"])
+        assert rmf.returncode == 1 and dmf["ok"] is False, dmf
+        assert dmf["obligations"][0]["reason"] == "inductive_step_failed", dmf
+        assert "805306368" in dmf["obligations"][0]["message"], dmf
+
+        # Overwriting an existing key at full capacity remains allowed!
+        map_overwrite_src = """
+use std.map.{Map, mapNew, mapContains, mapInsert}
+def protocolInit(): Map Int Int = mapNew()
+def protocolStep_overwrite(s: Map Int Int, k: Int): Map Int Int
+    requires mapContains(s, k)
+= {
+    mapInsert(s, k, 1);
+    s
+}
+def protocolInvariant(s: Map Int Int): Bool = true
+def main(): Void = ()
+"""
+        rmo, dmo = verify_proto("r2_p1_map_overwrite_full", map_overwrite_src, ["--induction", "--no-vacuity"])
+        assert rmo.returncode == 0 and dmo["ok"] is True, dmo
+        assert dmo["obligations"][0]["reason"] == "protocol_proved_inductive", dmo
+
+        # --- 5b. Round 2 P2-1: `extractDomKeysFromStr` handles `mapRemove` `(select (store ...))` ---
+        map_rem_card_src = """
+use std.map.{Map, mapNew, mapLen, mapContains, mapRemove}
+def protocolInit(): Map Int Int = mapNew()
+def protocolStep_tick(s: Map Int Int, divisor: Int): Map Int Int = {
+    let _ = mapRemove(s, 7);
+    if (mapLen(s) == 1 && mapContains(s, 0) && mapContains(s, 1)) {
+        let _ = 1 / divisor;
+        ()
+    } else ();
+    s
+}
+def protocolInvariant(s: Map Int Int): Bool = true
+def main(): Void = ()
+"""
+        for k_args in (["--induction", "--steps", "1"], ["--induction", "--steps", "2"]):
+            rrm, drm = verify_proto(f"r2_p2_1_map_rem_{k_args[-1]}", map_rem_card_src, k_args)
+            assert rrm.returncode == 0 and drm["ok"] is True, (k_args, drm)
+            assert drm["obligations"][0]["reason"] == "protocol_proved_inductive", (k_args, drm)
 
         # --- 4f. Round 1 P2-4: `ImmArray` nested inside `Vec`/`Map` fails closed ---
         for nm, isrc in [
