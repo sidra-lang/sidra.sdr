@@ -8,7 +8,7 @@ use std.option.{Option, Some, None}
 use std.result.{Ok, Err}
 use std.list.{listRev, listMap}
 use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesPushByte, bytesToString}
-use std.str.{intToStr, floatToStr, strStartsWith, strIndexOfByte, strSplitChar, strJoin, strTrim}
+use std.str.{intToStr, floatToStr, parseFloat, strStartsWith, strIndexOfByte, strSplitChar, strJoin, strTrim}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use verify.solver.session.{SolverSession, ProofEntry, selectSolver, proofEntry, hasProof, publishProof}
 use verify.solver.workers.{Query, Answer, Unsat, Sat, Unknown, InvocationError, solve}
@@ -32,6 +32,7 @@ use smt.{
     SmtSort,
     SmtBv,
     SmtFp,
+    SmtReal,
     SmtBool,
     LocSort,
     LocScalar,
@@ -49,6 +50,7 @@ use smt.{
     SmtArray,
     smtSortArr32,
     smtSortHasFp,
+    smtSortHasReal,
     smtSortHasBv,
     smtSortHasArray,
     smtDeclSym,
@@ -215,6 +217,16 @@ pub data JoinVerifyEntry {
     jvName: String,
     jvKind: JoinVerifyKind,
 }
+pub data FloatModel {
+    FmIeee,
+    FmReal,
+} : Eq
+
+pub def floatModelStr(fm: FloatModel): String = match fm {
+    FmIeee -> "ieee",
+    FmReal -> "real",
+}
+
 pub data VerifyCtx {
     vcSpecs: Map String FnSpec,
     vcExterns: Map String ExternDef,
@@ -254,6 +266,8 @@ pub data VerifyCtx {
     vcSolver: SolverSession,
     vcTimeoutMs: Int,
     vcCheckImplicit: Bool,
+    vcFloatModel: FloatModel,
+    vcStrictEquivCalls: Bool,
     vcInAutoProbe: Bool,
     vcAutoSummaries: Map String AutoFnSummary,
     vcNextSym: Cell Int,
@@ -312,6 +326,8 @@ def ctxUpdateScope(
     vcJoins: ctx.vcJoins,
     vcLastJumped: ctx.vcLastJumped,
     vcSolver: ctx.vcSolver, vcTimeoutMs: ctx.vcTimeoutMs, vcCheckImplicit: ctx.vcCheckImplicit,
+    vcFloatModel: ctx.vcFloatModel,
+    vcStrictEquivCalls: ctx.vcStrictEquivCalls,
     vcInAutoProbe: ctx.vcInAutoProbe, vcAutoSummaries: ctx.vcAutoSummaries,
     vcNextSym: ctx.vcNextSym, vcSymTypes: ctx.vcSymTypes, vcHideUserVars: ctx.vcHideUserVars, vcPendingObsRev: ctx.vcPendingObsRev,
     vcResultsRev: ctx.vcResultsRev, vcSolverErr: ctx.vcSolverErr,
@@ -337,6 +353,8 @@ pub def ctxHideUserVars(ctx: VerifyCtx): VerifyCtx =
         vcCurDecExpr: ctx.vcCurDecExpr, vcCurDecVal: ctx.vcCurDecVal,
         vcActiveInvAdts: ctx.vcActiveInvAdts, vcJoins: ctx.vcJoins, vcLastJumped: ctx.vcLastJumped,
         vcSolver: ctx.vcSolver, vcTimeoutMs: ctx.vcTimeoutMs, vcCheckImplicit: ctx.vcCheckImplicit,
+        vcFloatModel: ctx.vcFloatModel,
+        vcStrictEquivCalls: ctx.vcStrictEquivCalls,
         vcInAutoProbe: ctx.vcInAutoProbe, vcAutoSummaries: ctx.vcAutoSummaries,
         vcNextSym: ctx.vcNextSym, vcSymTypes: ctx.vcSymTypes, vcHideUserVars: true,
         vcPendingObsRev: ctx.vcPendingObsRev,
@@ -469,24 +487,199 @@ pub def fpLit32(f: Float32): String = {
     "(fp #b" + (if (sign != 0) "1" else "0") + " #b" + bitsToBinStr(exp, 8) + " #b" + bitsToBinStr(sig, 23) + ")"
 }
 
+def stripLeadingZeros(s: String): String = {
+    let n = strLen(s);
+    let i = cell 0;
+    while (@i + 1 < n && strByteAt(s, @i) == 48) { i <- @i + 1 };
+    strSlice(s, @i, n)
+}
+
+def repeatZeros(k: Int): String = {
+    let b = bytesNew();
+    let i = cell 0;
+    while (@i < k) {
+        bytesPushByte(b, 48);
+        i <- @i + 1
+    };
+    bytesToString(b)
+}
+
+def realLitFromDecimalParts(neg: Bool, digits0: String, netExp: Int): Option String =
+    if (strLen(digits0) == 0) None
+    else if (digits0 == "0") Some("0.0")
+    // Guard against pathological exponents (e.g. 1e308 generating huge strings)
+    else if (netExp > 400 || netExp < -400) None
+    else if (netExp >= 0) {
+        let intStr = digits0 + repeatZeros(netExp) + ".0";
+        Some(if (neg) "(- " + intStr + ")" else intStr)
+    } else {
+        let numLen = strLen(digits0);
+        let denZeros = cell (0 - netExp);
+        let numEnd = cell numLen;
+        while (@numEnd > 1 && @denZeros > 0 && strByteAt(digits0, @numEnd - 1) == 48) {
+            numEnd <- @numEnd - 1;
+            denZeros <- @denZeros - 1
+        };
+        let numStr = strSlice(digits0, 0, @numEnd);
+        if (@denZeros == 0) {
+            let intStr = numStr + ".0";
+            Some(if (neg) "(- " + intStr + ")" else intStr)
+        } else {
+            let denStr = "1" + repeatZeros(@denZeros);
+            let rat = "(/ " + numStr + ".0 " + denStr + ".0)";
+            Some(if (neg) "(- " + rat + ")" else rat)
+        }
+    }
+
+def parseDecimalParts(raw: String): Option (Bool, String, Int) =
+    if (raw == "NaN" || raw == "nan" || raw == "inf" || raw == "+inf" || raw == "-inf" || raw == "Infinity" || raw == "-Infinity" || strLen(raw) == 0) {
+        None
+    } else {
+        let neg = strByteAt(raw, 0) == 45;
+        let pos0 = if (neg || strByteAt(raw, 0) == 43) 1 else 0;
+        let body = strSlice(raw, pos0, strLen(raw));
+        let n = strLen(body);
+        let eIdx = cell n;
+        let k = cell 0;
+        while (@k < n && @eIdx == n) {
+            let ch = strByteAt(body, @k);
+            if (ch == 101 || ch == 69) eIdx <- @k;
+            k <- @k + 1
+        };
+        let mant = strSlice(body, 0, @eIdx);
+        let expVal = cell 0;
+        if (@eIdx < n) {
+            let expStr = strSlice(body, @eIdx + 1, n);
+            let en = strLen(expStr);
+            if (en > 0) {
+                let eNeg = strByteAt(expStr, 0) == 45;
+                let eStart = if (eNeg || strByteAt(expStr, 0) == 43) 1 else 0;
+                let eAcc = cell 0;
+                let ei = cell eStart;
+                while (@ei < en) {
+                    let ch = strByteAt(expStr, @ei);
+                    if (ch >= 48 && ch <= 57) {
+                        eAcc <- @eAcc * 10 + (ch - 48);
+                        ei <- @ei + 1
+                    } else ei <- en
+                };
+                expVal <- if (eNeg) 0 - @eAcc else @eAcc
+            }
+        };
+        let mLen = strLen(mant);
+        let digitsBuf = bytesNew();
+        let fracLen = cell 0;
+        let sawDot = cell false;
+        let mi = cell 0;
+        let ok = cell true;
+        while (@mi < mLen && @ok) {
+            let ch = strByteAt(mant, @mi);
+            if (ch == 46 && !@sawDot) {
+                sawDot <- true
+            } else if (ch >= 48 && ch <= 57) {
+                bytesPushByte(digitsBuf, ch);
+                if (@sawDot) fracLen <- @fracLen + 1
+            } else {
+                ok <- false
+            };
+            mi <- @mi + 1
+        };
+        let digits0 = stripLeadingZeros(bytesToString(digitsBuf));
+        if (!@ok || strLen(digits0) == 0) None
+        else Some((neg, digits0, @expVal - @fracLen))
+    }
+
+def roundDigitsSig(digits: String, p: Int): (String, Int) = {
+    let n = strLen(digits);
+    if (p >= n) (digits, 0)
+    else {
+        let roundUp = strByteAt(digits, p) >= 53; // '5'
+        let kept = strSlice(digits, 0, p);
+        if (!roundUp) (kept, n - p)
+        else {
+            let buf = bytesNew();
+            let carry = cell 1;
+            let i = cell (p - 1);
+            let rev: Cell (List Int) = cell Nil;
+            while (@i >= 0) {
+                let d = (strByteAt(kept, @i) - 48) + @carry;
+                if (d >= 10) {
+                    rev <- Cons(48, @rev);
+                    carry <- 1
+                } else {
+                    rev <- Cons(48 + d, @rev);
+                    carry <- 0
+                };
+                i <- @i - 1
+            };
+            if (@carry > 0) bytesPushByte(buf, 49);
+            forEach(@rev, b -> bytesPushByte(buf, b));
+            (bytesToString(buf), n - p)
+        }
+    }
+}
+
+/// Encode a finite `Float` as an exact SMT-LIB2 `Real` decimal or rational literal
+/// (`(/ num.0 den.0)`) using its shortest round-trip decimal string so decimal literals
+/// like `0.1 + 0.2 == 0.3` hold exactly with zero Int64 overflow or binary64 drift.
+/// Returns `None` for `NaN`, `+inf`, and `-inf`.
+pub def realLitFromFloat(f: Float): Option String =
+    match parseDecimalParts(strTrim(floatToStr(f))) {
+        Some((neg, digits0, netExp)) -> realLitFromDecimalParts(neg, digits0, netExp),
+        None -> None,
+    }
+
+/// Encode a finite `Float32` as its shortest binary32 round-trip decimal rational
+/// so `0.1f32 + 0.2f32 == 0.3f32` and `floatToF32(0.1) == 0.1f32` agree cleanly
+/// under `--float-model real`. Returns `None` for `NaN`, `+inf`, and `-inf`.
+pub def realLitFromF32(f32: Float32): Option String = {
+    let targetBits = f32ToBits32(f32);
+    match parseDecimalParts(strTrim(floatToStr(f32ToFloat(f32)))) {
+        None -> None,
+        Some((neg, digits0, netExp)) ->
+            if (digits0 == "0") Some("0.0")
+            else {
+                let found: Cell (Option String) = cell None;
+                let p = cell 1;
+                while (@p <= 9 && match @found { None -> true, Some(_) -> false }) {
+                    let (rDigits, shift) = roundDigitsSig(digits0, @p);
+                    let candExp = netExp + shift;
+                    let candStr = (if (neg) "-" else "") + rDigits + "e" + intToStr(candExp);
+                    match parseFloat(candStr) {
+                        Ok(fv) if (f32ToBits32(floatToF32(fv)) == targetBits) ->
+                            found <- realLitFromDecimalParts(neg, stripLeadingZeros(rDigits), candExp),
+                        _ -> (),
+                    };
+                    p <- @p + 1
+                };
+                match @found {
+                    Some(res) -> Some(res),
+                    None -> realLitFromDecimalParts(neg, digits0, netExp),
+                }
+            },
+    }
+}
+
 pub def typeBitWidth(ty: Type): Int = match ty {
     TyCon("Int") -> 64,
     TyCon("Int64") -> 64,
     TyCon("UInt16") if (isFreestandingMode()) -> 16,
     _ -> 32,
 }
-pub def typeToSmtSort(ty: Type): Option SmtSort = match ty {
+pub def typeToSmtSortFor(fm: FloatModel, ty: Type): Option SmtSort = match ty {
     TyCon("Int") -> Some(SmtBv(64)),
     TyCon("Int32") -> Some(SmtBv(32)),
     TyCon("Int64") -> Some(SmtBv(64)),
     TyCon("UInt16") if (isFreestandingMode()) -> Some(SmtBv(16)),
-    TyCon("Float") -> Some(SmtFp(11, 53)),
-    TyCon("Float32") -> Some(SmtFp(8, 24)),
+    TyCon("Float") -> Some(match fm { FmReal -> SmtReal, FmIeee -> SmtFp(11, 53) }),
+    TyCon("Float32") -> Some(match fm { FmReal -> SmtReal, FmIeee -> SmtFp(8, 24) }),
     TyCon("Bool") -> Some(SmtBool),
     TyCon("Char") -> Some(SmtBv(32)),
     TyVoid -> Some(SmtBv(32)),
     _ -> None,
 }
+pub def typeToSmtSort(ty: Type): Option SmtSort = typeToSmtSortFor(FmIeee, ty)
+pub def ctxTypeToSmtSort(ctx: VerifyCtx, ty: Type): Option SmtSort = typeToSmtSortFor(ctx.vcFloatModel, ty)
 pub def isArrayType(ty: Type): Bool = match ty {
     TyComp(TyCon("MutArray"), _) -> true,
     TyComp(TyCon("ImmArray"), _) -> true,
@@ -507,7 +700,7 @@ pub def elemTypeOf(ty: Type): Type = match ty {
 pub def elemSortForContainer(ctx: VerifyCtx, ty: Type): LocSort = {
     let eTy = elemTypeOf(ty);
     if (!isPureSmtIteType(ctx, eTy)) LocNonScalar
-    else match typeToSmtSort(eTy) {
+    else match ctxTypeToSmtSort(ctx, eTy) {
         Some(s) -> LocScalar(s),
         None -> LocScalar(SmtBv(32)),
     }
@@ -519,8 +712,8 @@ pub def zeroValForElemTy(ctx: VerifyCtx, ty: Type): Option String = {
         TyCon("Bool") -> Some("false"),
         TyCon("Int") -> Some("#x0000000000000000"),
         TyCon("Int64") -> Some("#x0000000000000000"),
-        TyCon("Float") -> Some("(_ +zero 11 53)"),
-        TyCon("Float32") -> Some("(_ +zero 8 24)"),
+        TyCon("Float") -> Some(match ctx.vcFloatModel { FmReal -> "0.0", FmIeee -> "(_ +zero 11 53)" }),
+        TyCon("Float32") -> Some(match ctx.vcFloatModel { FmReal -> "0.0", FmIeee -> "(_ +zero 8 24)" }),
         TyCon("UInt16") if (isFreestandingMode()) -> Some("#x0000"),
         _ -> Some("#x00000000"),
     }
@@ -797,6 +990,8 @@ def countSmtSymsInStr(s: String, counts: Map String Int): Void = {
             let tok = strSlice(s, curI, endJ);
             if (tok == "forall" || tok == "exists" || tok == "Array") {
                 bump(tok)
+            } else if (tok == "Real" || tok == "to_real" || tok == "bv2int") {
+                bump("__has_real")
             } else if (
                 tok == "fp" || tok == "FloatingPoint" || tok == "to_fp"
                 || tok == "NaN" || tok == "RNE" || tok == "RTZ" || tok == "RTN" || tok == "RTP"
@@ -843,6 +1038,143 @@ def extractTopLevelUfBindSym(p: String): Option String = {
 ///    (conservative extension: single-application uninterpreted function carries zero congruence constraint).
 /// 2. Drops unused `SmtDeclConst` / `SmtDeclFun` declarations (e.g. unreferenced array memories
 ///    or havoc temporaries) so pure bitvector obligations stay in `QF_BV`.
+def isDecimalConstToken(s: String): Bool = {
+    let n = strLen(s);
+    if (n == 0) false
+    else {
+        let i = cell 0;
+        let sawDigit = cell false;
+        let sawDot = cell false;
+        let ok = cell true;
+        while (@i < n && @ok) {
+            let ch = strByteAt(s, @i);
+            if (ch >= 48 && ch <= 57) sawDigit <- true
+            else if (ch == 46 && !@sawDot) sawDot <- true
+            else ok <- false;
+            i <- @i + 1
+        };
+        @ok && @sawDigit
+    }
+}
+
+def skipWs(s: String, start: Int): Int = {
+    let n = strLen(s);
+    let i = cell start;
+    while (@i < n && (strByteAt(s, @i) == 32 || strByteAt(s, @i) == 9 || strByteAt(s, @i) == 10 || strByteAt(s, @i) == 13)) {
+        i <- @i + 1
+    };
+    @i
+}
+
+def scanSExprEnd(s: String, start: Int): Int = {
+    let n = strLen(s);
+    if (start >= n) n
+    else if (strByteAt(s, start) != 40) {
+        let j = cell start;
+        while (@j < n) {
+            let ch = strByteAt(s, @j);
+            if (ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 40 || ch == 41) {
+                break
+            };
+            j <- @j + 1
+        };
+        @j
+    } else {
+        let depth = cell 1;
+        let j = cell (start + 1);
+        while (@j < n && @depth > 0) {
+            let ch = strByteAt(s, @j);
+            if (ch == 40) depth <- @depth + 1
+            else if (ch == 41) depth <- @depth - 1;
+            j <- @j + 1
+        };
+        @j
+    }
+}
+
+def isRealConstExpr(s: String, depth: Int): Bool = {
+    if (depth > 8) false
+    else {
+        let t = strTrim(s);
+        let n = strLen(t);
+        if (n == 0) false
+        else if (isDecimalConstToken(t)) true
+        else if (strByteAt(t, 0) == 40 && strByteAt(t, n - 1) == 41) {
+            let i0 = skipWs(t, 1);
+            let opEnd = scanSExprEnd(t, i0);
+            let op = strSlice(t, i0, opEnd);
+            if (op == "-") {
+                let a0 = skipWs(t, opEnd);
+                let a0End = scanSExprEnd(t, a0);
+                let a1 = skipWs(t, a0End);
+                a1 < n && strByteAt(t, a1) == 41 && isRealConstExpr(strSlice(t, a0, a0End), depth + 1)
+            } else if (op == "/") {
+                let a0 = skipWs(t, opEnd);
+                let a0End = scanSExprEnd(t, a0);
+                let a1 = skipWs(t, a0End);
+                let a1End = scanSExprEnd(t, a1);
+                let a2 = skipWs(t, a1End);
+                a2 < n && strByteAt(t, a2) == 41
+                    && isRealConstExpr(strSlice(t, a0, a0End), depth + 1)
+                    && isRealConstExpr(strSlice(t, a1, a1End), depth + 1)
+            } else false
+        } else false
+    }
+}
+
+def smtExprHasNonLinearReal(s: String): Bool = {
+    let n = strLen(s);
+    let found = cell false;
+    let i = cell 0;
+    while (@i < n && !@found) {
+        if (strByteAt(s, @i) == 40) {
+            let opStart = skipWs(s, @i + 1);
+            let opEnd = scanSExprEnd(s, opStart);
+            let op = strSlice(s, opStart, opEnd);
+            if (op == "*" || op == "/") {
+                let p = cell (skipWs(s, opEnd));
+                let argIdx = cell 0;
+                let nonConstCnt = cell 0;
+                while (@p < n && strByteAt(s, @p) != 41 && !@found) {
+                    let aEnd = scanSExprEnd(s, @p);
+                    if (aEnd <= @p) {
+                        p <- n
+                    } else {
+                        let argStr = strSlice(s, @p, aEnd);
+                        let isConst = isRealConstExpr(argStr, 0);
+                        if (!isConst) {
+                            nonConstCnt <- @nonConstCnt + 1;
+                            if (op == "/" && @argIdx >= 1) found <- true
+                            else if (op == "*" && @nonConstCnt >= 2) found <- true
+                        };
+                        argIdx <- @argIdx + 1;
+                        p <- skipWs(s, aEnd)
+                    }
+                }
+            }
+        };
+        i <- @i + 1
+    };
+    @found
+}
+
+def containsRealDecimalLit(s: String): Bool = {
+    let n = strLen(s);
+    let i = cell 1;
+    let found = cell false;
+    while (@i + 1 < n && !@found) {
+        if (strByteAt(s, @i) == 46) {
+            let prev = strByteAt(s, @i - 1);
+            let next = strByteAt(s, @i + 1);
+            if (prev >= 48 && prev <= 57 && next >= 48 && next <= 57) {
+                found <- true
+            }
+        };
+        i <- @i + 1
+    };
+    @found
+}
+
 pub def pruneObligationSmt(
     declsIn: List SmtDecl,
     pathIn: List String,
@@ -878,6 +1210,7 @@ pub def pruneObligationSmt(
     let hasQuant = mapContains(finalCounts, "forall") || mapContains(finalCounts, "exists");
     let hasArray = cell mapContains(finalCounts, "Array");
     let hasFp = cell mapContains(finalCounts, "__has_fp");
+    let hasReal = cell (mapContains(finalCounts, "__has_real") || containsRealDecimalLit(goalExpr) || any(pathOut, containsRealDecimalLit));
     let hasBv = cell mapContains(finalCounts, "__has_bv");
     let hasUf = cell false;
     let hasString = cell false;
@@ -888,6 +1221,7 @@ pub def pruneObligationSmt(
     let noteSort = (srt: SmtSort) -> {
         if (smtSortHasArray(srt)) hasArray <- true;
         if (smtSortHasFp(srt)) hasFp <- true;
+        if (smtSortHasReal(srt)) hasReal <- true;
         if (smtSortHasBv(srt)) hasBv <- true
     };
     forEach(declsIn, d -> {
@@ -908,9 +1242,17 @@ pub def pruneObligationSmt(
             bytesPushStr(modelDecls, renderSmtDecl(d) + "\n")
         }
     });
+    let nonLinearReal =
+        if (@hasReal && !hasQuant && !@hasString && !@hasBv && !@hasFp)
+            smtExprHasNonLinearReal(goalExpr) || any(pathOut, smtExprHasNonLinearReal)
+        else false;
     let logic =
         if (hasQuant || @hasString) "ALL"
-        else if (@hasFp) {
+        else if (@hasReal) {
+            if (@hasFp || @hasBv || @hasArray) "ALL"
+            else if (@hasUf) (if (nonLinearReal) "QF_UFNRA" else "QF_UFLRA")
+            else (if (nonLinearReal) "QF_NRA" else "QF_LRA")
+        } else if (@hasFp) {
             if (@hasUf) "QF_AUFBVFP"
             else if (@hasArray) "QF_ABVFP"
             else if (@hasBv) "QF_BVFP"
@@ -1073,13 +1415,37 @@ def stripUnmatchedTrailingParens(raw: String): String = {
     strTrim(strSlice(t, 0, @end))
 }
 
+def stripDotZero(s: String): String = {
+    let n = strLen(s);
+    if (n >= 3 && strByteAt(s, n - 2) == 46 && strByteAt(s, n - 1) == 48)
+        strSlice(s, 0, n - 2)
+    else s
+}
+
 pub def cleanSmtVal(raw: String): String = {
     let s = stripUnmatchedTrailingParens(raw);
     match decodeFpLiteral(s) {
         Some(fpStr) -> fpStr,
         None ->
             if (strStartsWith(s, "(- ") && strLen(s) > 4 && strByteAt(s, strLen(s) - 1) == 41) {
-                "-" + strTrim(strSlice(s, 3, strLen(s) - 1))
+                let inner = cleanSmtVal(strTrim(strSlice(s, 3, strLen(s) - 1)));
+                if (strStartsWith(inner, "-")) strSlice(inner, 1, strLen(inner))
+                else if (strLen(inner) > 0 && !strStartsWith(inner, "(")) "-" + inner
+                else s
+            } else if (strStartsWith(s, "(/ ") && strLen(s) > 5 && strByteAt(s, strLen(s) - 1) == 41) {
+                let inner = strTrim(strSlice(s, 3, strLen(s) - 1));
+                let a0 = skipWs(inner, 0);
+                let a0End = scanSExprEnd(inner, a0);
+                let a1 = skipWs(inner, a0End);
+                let a1End = scanSExprEnd(inner, a1);
+                if (a0End > a0 && a1End > a1) {
+                    let num = stripDotZero(cleanSmtVal(strSlice(inner, a0, a0End)));
+                    let den = stripDotZero(cleanSmtVal(strSlice(inner, a1, a1End)));
+                    if (!strStartsWith(num, "(") && !strStartsWith(den, "(")) {
+                        if (den == "1") num
+                        else num + "/" + den
+                    } else s
+                } else s
             } else if (strStartsWith(s, "(_ bv") && strLen(s) > 6 && strByteAt(s, strLen(s) - 1) == 41) {
                 decodeBvLiteral(strSlice(s, 0, strLen(s) - 1))
             } else if (strStartsWith(s, "#x") || strStartsWith(s, "#b") || strStartsWith(s, "(_ bv")) {
@@ -1092,6 +1458,7 @@ pub def smtSortDisplayType(s: SmtSort): String = match s {
     SmtFp(11, 53) -> "Float",
     SmtFp(8, 24) -> "Float32",
     SmtFp(_, _) -> "Float",
+    SmtReal -> "Float",
     SmtBv(64) -> "Int",
     SmtBv(32) -> "Int32",
     SmtBv(16) -> "UInt16",
@@ -1100,7 +1467,7 @@ pub def smtSortDisplayType(s: SmtSort): String = match s {
     SmtArray(_, _) -> "Array",
 }
 
-def parseSmtModelRaw(
+pub def parseSmtModelRaw(
     out: String,
     decls: List SmtDecl
 ): (Map String String, Map String String) = {
@@ -1171,7 +1538,7 @@ def decodeDecimalTag(s: String): Option Int = {
     }
 }
 
-def decodeModelValueForType(
+pub def decodeModelValueForType(
     adtReg: Map String AdtInfo,
     symVals: Map String String,
     symTypes: Map String String,
@@ -1524,7 +1891,7 @@ pub def dischargeOptGoal(
 // Pattern Matching Support & Exact Bitwise Helpers in SMT
 // ============================================================================
 pub def isPureSmtIteType(ctx: VerifyCtx, ty: Type): Bool =
-    match typeToSmtSort(ty) {
+    match ctxTypeToSmtSort(ctx, ty) {
         Some(_) -> true,
         None -> match adtHeadAndArgs(ty) {
             (Some(nm), _) -> match mapGet(ctx.vcAdtReg, nm) {

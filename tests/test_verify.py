@@ -4580,6 +4580,7 @@ def main() -> int:
             pool.submit(test_verify_v3_auto_infer, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_v4a_soundness_and_ux, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_v4b_protocol_power, sidra_abs, runtime_abs, z3_bin),
+            pool.submit(test_verify_v4c_real_equiv, sidra_abs, runtime_abs, z3_bin),
         ]
         stdlib_futs = [
             pool.submit(_verify_one_stdlib, sidra, z3_bin, sf)
@@ -10019,6 +10020,765 @@ def main(): Void = ()
             assert di["obligations"][0]["reason"] == "unmodeled_protocol_state", (nm, di)
 
     print("PASS [verify_v4b_protocol_power]: k-induction, Vec/Map protocol state, and action vacuity checks verified")
+
+
+def test_verify_v4c_real_equiv(sidra: str, runtime: str, z3_bin: str) -> None:
+    """Wave V4-C regression tests:
+    1. `--float-model real` (`QF_LRA`/`QF_NRA` geometric Real mode):
+       - nested `maxFloat` layout/viewport clipping invariant (`QF_LRA`)
+       - `lerp(a, b, t)` monotonicity & interval bounds (`QF_NRA`)
+       - exact rational decimal literals (`0.1 + 0.2 == 0.3`)
+       - `isFinite`/`isNaN`/`isInfinite`/`abs`/`fma` + signed `intToFloat`/`i32ToFloat`
+       - division by zero still `refuted` (`div_by_zero`)
+       - rational counterexample decoding (`1/3` / `-1/3`)
+       - `floatToBits64`/`bits64ToFloat`/`sqrt`/non-finite fail closed (`unmodeled_expr`)
+       - `--verified-opt` + `--float-model real` rejected
+       - composes with `--protocol`
+    2. `--equiv fastFn=specFn` (repeatable relational/differential equivalence):
+       - positive: incremental layout/scroll update, records, ADTs, `Vec`, `Map`, `--float-model real`
+       - positive: multiple repeatable `--equiv` pairs + `--json` schema v2
+       - negative: off-by-one counterexample (`inputs`, `fast_result`, `spec_result`)
+       - negative: fast path drops div-by-zero guard (`equiv_safety_violated`)
+       - negative: fast path strengthens `requires` (`equiv_requires_strengthened`)
+       - negative: arity/type mismatch & missing fn -> exit 1 diagnostic
+       - fail-closed: aliased mutable params, ambient side effects, `assume(...)`
+       - `--equiv` + `--protocol` rejected
+    """
+    import tempfile
+
+    def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(cmd, text=True, capture_output=True)
+
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_v4c_") as td:
+        tmp = Path(td)
+
+        # --- 1a. `--float-model real` geometry, nested maxFloat, lerp, exact decimals, math, casts ---
+        geom_src = """
+use std.math.{isFinite, isNaN, isInfinite, abs, fma}
+
+def maxFloat(a: Float, b: Float): Float = if (a >= b) a else b
+def minFloat(a: Float, b: Float): Float = if (a <= b) a else b
+def clampFloat(x: Float, lo: Float, hi: Float): Float = minFloat(maxFloat(x, lo), hi)
+
+verified def nestedViewportClip(x: Float, w: Float, pad: Float, vpW: Float): Float
+    requires vpW >= 0.0 && pad >= 0.0 && w >= 0.0
+    ensures r -> r >= 0.0 && r <= vpW
+= {
+    let inner = maxFloat(w, maxFloat(pad, 0.0));
+    let clamped = clampFloat(maxFloat(x, inner - w), 0.0, vpW);
+    clamped
+}
+
+verified def lerp(a: Float, b: Float, t: Float): Float
+    requires t >= 0.0 && t <= 1.0 && a <= b
+    ensures r -> r >= a && r <= b
+= a + t * (b - a)
+
+verified def lerpMono(a: Float, b: Float, t1: Float, t2: Float): Bool
+    requires a <= b && t1 >= 0.0 && t1 <= t2 && t2 <= 1.0
+    ensures r -> r
+= (a + t1 * (b - a)) <= (a + t2 * (b - a))
+
+verified def decimalExact(): Bool
+    ensures r -> r
+= (0.1 + 0.2) == 0.3
+
+verified def realPredicatesAndMath(x: Float): Bool
+    ensures r -> r
+= isFinite(x) && !isNaN(x) && !isInfinite(x) && abs(x) >= 0.0 && fma(x, 2.0, 1.0) == (x * 2.0 + 1.0)
+
+verified def intToFloatExact(n: Int): Float
+    requires n >= -100 && n <= 100
+    ensures r -> r >= -100.0 && r <= 100.0
+= intToFloat(n)
+
+def main(): Void = ()
+"""
+        geom_p = tmp / "geom_real.sdr"
+        geom_p.write_text(geom_src, encoding="utf-8", newline="\n")
+        rg = run([sidra, "verify", "--no-project", "--no-cache", "--float-model", "real", "--json", "--solver", z3_bin, str(geom_p)])
+        assert rg.returncode == 0, (rg.stdout, rg.stderr)
+        dg = json.loads(rg.stdout)
+        assert dg["ok"] is True and dg["float_model"] == "real", dg
+        logics_by_fn = {}
+        for o in dg["obligations"]:
+            logics_by_fn.setdefault(o["fn"], set()).add(o.get("logic"))
+        assert logics_by_fn["nestedViewportClip"] & {"QF_LRA", "QF_UFLRA"}, logics_by_fn
+        assert "QF_NRA" in logics_by_fn["lerp"], logics_by_fn
+        assert "QF_NRA" in logics_by_fn["lerpMono"], logics_by_fn
+        assert "QF_LRA" in logics_by_fn["decimalExact"], logics_by_fn
+
+        # Default float model is `ieee`
+        ri_def = run([sidra, "verify", "--no-project", "--no-cache", "--fn", "decimalExact", "--json", "--solver", z3_bin, str(geom_p)])
+        di_def = json.loads(ri_def.stdout)
+        assert di_def["float_model"] == "ieee", di_def
+
+        # --- 1b. `--float-model real` div-by-zero still refuted & rational counterexample decoded ---
+        div_src = """
+verified def badDiv(a: Float, d: Float): Float = a / d
+verified def okDiv(a: Float, d: Float): Float
+    requires d != 0.0
+= a / d
+verified def badThird(x: Float): Bool
+    ensures r -> r
+= (3.0 * x) != 1.0
+def main(): Void = ()
+"""
+        div_p = tmp / "div_real.sdr"
+        div_p.write_text(div_src, encoding="utf-8", newline="\n")
+        rd = run([sidra, "verify", "--no-project", "--no-cache", "--float-model", "real", "--json", "--solver", z3_bin, str(div_p)])
+        assert rd.returncode == 1, (rd.stdout, rd.stderr)
+        dd = json.loads(rd.stdout)
+        assert dd["float_model"] == "real", dd
+        by_fn_div = {}
+        for o in dd["obligations"]:
+            by_fn_div.setdefault(o["fn"], []).append(o)
+        assert any(o["kind"] == "div_by_zero" and o["verdict"] == "refuted" for o in by_fn_div["badDiv"]), by_fn_div
+        assert all(o["verdict"] == "proved" for o in by_fn_div["okDiv"]), by_fn_div
+        bad_third = [o for o in by_fn_div["badThird"] if o["kind"] == "ensures"][0]
+        assert bad_third["verdict"] == "refuted", bad_third
+        assert bad_third["counterexample"]["x"] == "1/3", bad_third
+
+        # --- 1c. `--float-model real` bitcasts and transcendental/sqrt fail closed ---
+        unmod_src = """
+use std.math.sqrt
+verified def badBits(x: Float): Int
+    ensures r -> r == floatToBits64(x)
+= floatToBits64(x)
+verified def badSqrt(x: Float): Float
+    requires x >= 0.0
+    ensures r -> r >= 0.0
+= sqrt(x)
+def main(): Void = ()
+"""
+        unmod_p = tmp / "unmod_real.sdr"
+        unmod_p.write_text(unmod_src, encoding="utf-8", newline="\n")
+        ru = run([sidra, "verify", "--no-project", "--no-cache", "--float-model", "real", "--json", "--solver", z3_bin, str(unmod_p)])
+        assert ru.returncode == 1, (ru.stdout, ru.stderr)
+        du = json.loads(ru.stdout)
+        assert all(o["verdict"] == "unknown" and o["reason"] == "unmodeled_expr" for o in du["obligations"]), du
+
+        # --- 1d. `--verified-opt` + `--float-model real` hard rejected ---
+        opt_p = tmp / "opt_guard.sdr"
+        opt_p.write_text("def main(): Int = 0\n", encoding="utf-8", newline="\n")
+        ro = run([sidra, "build", "--verified-opt", "--float-model", "real", str(opt_p)])
+        assert ro.returncode != 0, (ro.stdout, ro.stderr)
+        assert "verified-opt" in (ro.stdout + ro.stderr), (ro.stdout, ro.stderr)
+
+        # --- 1e. `--float-model real` composes with `--protocol` ---
+        proto_real_src = """
+def protocolInit(): Float = 0.0
+def protocolStep_half(s: Float, x: Float): Float
+    requires x >= 0.0 && x <= 10.0
+= (s + x) * 0.5
+def protocolInvariant(s: Float): Bool = s >= 0.0 && s <= 10.0
+def main(): Void = ()
+"""
+        pr_p = tmp / "proto_real.sdr"
+        pr_p.write_text(proto_real_src, encoding="utf-8", newline="\n")
+        rpr = run([sidra, "verify", "--no-project", "--no-cache", "--protocol", "--induction", "--float-model", "real", "--json", "--solver", z3_bin, str(pr_p)])
+        assert rpr.returncode == 0, (rpr.stdout, rpr.stderr)
+        dpr = json.loads(rpr.stdout)
+        assert dpr["ok"] is True and dpr["float_model"] == "real", dpr
+        assert dpr["obligations"][0]["reason"] == "protocol_proved_inductive", dpr
+
+        # --- 2a. `--equiv` positive: scalars, records, ADTs, Vec, Map, Real geometry, repeatable ---
+        equiv_ok_src = """
+use std.vec.{Vec, vecNew, vecPush}
+use std.map.{Map, mapNew, mapInsert}
+
+data Rect { x: Float, w: Float }
+data Align { AlignStart, AlignEnd(Float) }
+
+def clampScrollSpec(offset: Float, delta: Float, maxOff: Float): Float
+    requires maxOff >= 0.0
+= {
+    let raw = offset + delta;
+    let hi = if (raw > maxOff) maxOff else raw;
+    if (hi < 0.0) 0.0 else hi
+}
+
+def clampScrollFast(offset: Float, delta: Float, maxOff: Float): Float
+    requires maxOff >= 0.0
+= {
+    let raw = offset + delta;
+    if (raw <= 0.0) 0.0
+    else if (raw >= maxOff) maxOff
+    else raw
+}
+
+def rectSpec(a: Rect, pad: Float): Rect = Rect { x: a.x + pad, w: a.w - (pad + pad) }
+def rectFast(a: Rect, pad: Float): Rect = Rect { x: a.x + pad, w: a.w - pad - pad }
+
+def alignSpec(flag: Bool, m: Float): Align = if (flag) AlignEnd(m + 0.0) else AlignStart
+def alignFast(flag: Bool, m: Float): Align = if (!flag) AlignStart else AlignEnd(m)
+
+def vecSpec(a: Int, b: Int): Vec Int = {
+    let v = vecNew();
+    vecPush(v, a);
+    vecPush(v, b);
+    v
+}
+def vecFast(a: Int, b: Int): Vec Int = {
+    let v = vecNew();
+    let x = a + 0;
+    vecPush(v, x);
+    vecPush(v, b);
+    v
+}
+
+def mapSpec(k: Int, v: Int): Map Int Int = {
+    let m = mapNew();
+    mapInsert(m, k, v + 1);
+    mapInsert(m, k, v);
+    m
+}
+def mapFast(k: Int, v: Int): Map Int Int = {
+    let m = mapNew();
+    mapInsert(m, k, v);
+    m
+}
+
+def main(): Void = ()
+"""
+        eq_ok_p = tmp / "equiv_ok.sdr"
+        eq_ok_p.write_text(equiv_ok_src, encoding="utf-8", newline="\n")
+        reo = run([
+            sidra, "verify", "--no-project", "--no-cache", "--float-model", "real",
+            "--equiv", "clampScrollFast=clampScrollSpec",
+            "--equiv", "rectFast=rectSpec",
+            "--equiv", "alignFast=alignSpec",
+            "--equiv", "vecFast=vecSpec",
+            "--equiv", "mapFast=mapSpec",
+            "--json", "--solver", z3_bin, str(eq_ok_p),
+        ])
+        assert reo.returncode == 0, (reo.stdout, reo.stderr)
+        deo = json.loads(reo.stdout)
+        assert deo["ok"] is True and deo["mode"] == "equiv" and deo["float_model"] == "real", deo
+        assert deo["proved"] == 5 and deo["failed"] == 0 and deo["unknown"] == 0, deo
+        assert all(p["reason"] == "equiv_proved" for p in deo["pairs"]), deo
+
+        # --- 2b. `--equiv` negative: off-by-one counterexample, dropped div-zero, stronger requires ---
+        equiv_bad_src = """
+def sumSpec(n: Int): Int
+    requires n >= 0 && n <= 100
+= n + 1
+def sumFastOffByOne(n: Int): Int
+    requires n >= 0 && n <= 100
+= n + 2
+
+def divSpec(a: Int, d: Int): Int = if (d == 0) 0 else a / d
+def divFastUnsafe(a: Int, d: Int): Int = a / d
+
+def reqSpec(x: Int): Int
+    requires x >= 0
+= x + 1
+def reqFastStronger(x: Int): Int
+    requires x > 0
+= x + 1
+
+def main(): Void = ()
+"""
+        eq_bad_p = tmp / "equiv_bad.sdr"
+        eq_bad_p.write_text(equiv_bad_src, encoding="utf-8", newline="\n")
+        reb = run([
+            sidra, "verify", "--no-project", "--no-cache",
+            "--equiv", "sumFastOffByOne=sumSpec",
+            "--equiv", "divFastUnsafe=divSpec",
+            "--equiv", "reqFastStronger=reqSpec",
+            "--json", "--solver", z3_bin, str(eq_bad_p),
+        ])
+        assert reb.returncode == 1, (reb.stdout, reb.stderr)
+        deb = json.loads(reb.stdout)
+        assert deb["ok"] is False and deb["failed"] == 3, deb
+        by_fast = {p["fast"].split(".")[-1]: p for p in deb["pairs"]}
+        assert by_fast["sumFastOffByOne"]["reason"] == "equiv_counterexample", by_fast
+        assert "n" in by_fast["sumFastOffByOne"]["inputs"], by_fast
+        assert by_fast["sumFastOffByOne"]["fast_result"] != by_fast["sumFastOffByOne"]["spec_result"], by_fast
+        assert by_fast["divFastUnsafe"]["reason"] == "equiv_safety_violated", by_fast
+        assert by_fast["reqFastStronger"]["reason"] == "equiv_requires_strengthened", by_fast
+
+        # --- 2c. `--equiv` signature mismatch & missing fn -> exit 1 diagnostic ---
+        equiv_sig_src = """
+def fInt(x: Int): Int = x
+def fBool(x: Bool): Bool = x
+def fTwo(x: Int, y: Int): Int = x + y
+def main(): Void = ()
+"""
+        eq_sig_p = tmp / "equiv_sig.sdr"
+        eq_sig_p.write_text(equiv_sig_src, encoding="utf-8", newline="\n")
+        for pair in ("fInt=fBool", "fInt=fTwo", "missing=fInt"):
+            rs = run([sidra, "verify", "--no-project", "--no-cache", "--equiv", pair, str(eq_sig_p)])
+            assert rs.returncode == 1, (pair, rs.stdout, rs.stderr)
+
+        # --- 2d. `--equiv` fail-closed: aliasing, ambient side effect, `assume` ---
+        equiv_fc_src = """
+use std.vec.{Vec, vecLen}
+def aliasSpec(a: Vec Int, b: Vec Int): Int = vecLen(a) + vecLen(b)
+def aliasFast(a: Vec Int, b: Vec Int): Int = vecLen(b) + vecLen(a)
+
+def effSpec(x: Int): Int = { printLn("hi"); x }
+def effFast(x: Int): Int = { printLn("hi"); x }
+
+def assmSpec(x: Int): Int = x
+def assmFast(x: Int): Int = { assume(x > 0); x }
+
+def main(): Void = ()
+"""
+        eq_fc_p = tmp / "equiv_fc.sdr"
+        eq_fc_p.write_text(equiv_fc_src, encoding="utf-8", newline="\n")
+        rfc = run([
+            sidra, "verify", "--no-project", "--no-cache",
+            "--equiv", "aliasFast=aliasSpec",
+            "--equiv", "effFast=effSpec",
+            "--equiv", "assmFast=assmSpec",
+            "--json", "--solver", z3_bin, str(eq_fc_p),
+        ])
+        assert rfc.returncode == 1, (rfc.stdout, rfc.stderr)
+        dfc = json.loads(rfc.stdout)
+        assert dfc["unknown"] == 3 and dfc["failed"] == 0 and dfc["proved"] == 0, dfc
+        fc_by_fast = {p["fast"].split(".")[-1]: p for p in dfc["pairs"]}
+        assert fc_by_fast["aliasFast"]["reason"] == "mutable_aliasing", fc_by_fast
+        assert fc_by_fast["effFast"]["reason"] == "equiv_side_effect", fc_by_fast
+        assert fc_by_fast["assmFast"]["reason"] == "equiv_assume_disallowed", fc_by_fast
+
+        # --- 2e. `--equiv` + `--protocol` rejected ---
+        r_ep = run([sidra, "verify", "--no-project", "--protocol", "--equiv", "a=b", str(eq_ok_p)])
+        assert r_ep.returncode != 0, (r_ep.stdout, r_ep.stderr)
+
+        # --- 3. Round 1 P1/P2/Nit regression tests ---
+        # 3a. P1-1: unverified helper `ensures`, unguarded div helper, indirect `assume`, unmodeled `sqrt` wrapper
+        p1_1_src = """
+use std.math.sqrt
+
+def bogusHelper(x: Int): Int
+    ensures r -> r == x
+= x + 1
+def fastBogus(x: Int): Int = bogusHelper(x)
+def specId(x: Int): Int = x
+
+def divHelper(x: Int): Int = 10 / x
+def fastUnsafeHelper(x: Int): Int = divHelper(x)
+def fastGuardedHelper(x: Int): Int = if (x == 0) -1 else divHelper(x)
+def specSafeDiv(x: Int): Int = if (x == 0) -1 else 10 / x
+
+def assumeHelper(x: Int): Int = { assume(x > 0); x }
+def fastAssumeHelper(x: Int): Int = assumeHelper(x)
+
+def sqrtWrap(x: Float): Float = sqrt(x)
+def fastSqrtWrap(x: Float): Float = sqrtWrap(x)
+def specSqrtWrap(x: Float): Float = sqrtWrap(x)
+
+def main(): Void = ()
+"""
+        p1_1_p = tmp / "r1_p1_1.sdr"
+        p1_1_p.write_text(p1_1_src, encoding="utf-8", newline="\n")
+        rp11 = run([
+            sidra, "verify", "--no-project", "--no-cache", "--float-model", "real",
+            "--equiv", "fastBogus=specId",
+            "--equiv", "fastUnsafeHelper=specSafeDiv",
+            "--equiv", "fastGuardedHelper=specSafeDiv",
+            "--equiv", "fastAssumeHelper=specId",
+            "--equiv", "fastSqrtWrap=specSqrtWrap",
+            "--json", "--solver", z3_bin, str(p1_1_p),
+        ])
+        assert rp11.returncode == 1, (rp11.stdout, rp11.stderr)
+        dp11 = json.loads(rp11.stdout)
+        p11_by_fast = {p["fast"].split(".")[-1]: p for p in dp11["pairs"]}
+        assert p11_by_fast["fastBogus"]["verdict"] == "refuted", p11_by_fast
+        assert p11_by_fast["fastUnsafeHelper"]["reason"] == "equiv_safety_violated", p11_by_fast
+        assert p11_by_fast["fastGuardedHelper"]["reason"] == "equiv_proved", p11_by_fast
+        assert p11_by_fast["fastAssumeHelper"]["reason"] == "equiv_assume_disallowed", p11_by_fast
+        assert p11_by_fast["fastSqrtWrap"]["verdict"] == "unknown", p11_by_fast
+
+        # 3b. P1-2: self-contract checks (`spec.requires` div-zero, `fast.ensures` bogus)
+        p1_2_src = """
+def badReqSpec(x: Int): Int
+    requires 10 / x > 0
+= 7
+def badReqFast(x: Int): Int
+    requires 10 / x > 0
+= 7
+
+def badEnsSpec(x: Int): Int = x
+def badEnsFast(x: Int): Int
+    ensures r -> r == x + 1
+= x
+
+def main(): Void = ()
+"""
+        p1_2_p = tmp / "r1_p1_2.sdr"
+        p1_2_p.write_text(p1_2_src, encoding="utf-8", newline="\n")
+        rp12 = run([
+            sidra, "verify", "--no-project", "--no-cache",
+            "--equiv", "badReqFast=badReqSpec",
+            "--equiv", "badEnsFast=badEnsSpec",
+            "--json", "--solver", z3_bin, str(p1_2_p),
+        ])
+        assert rp12.returncode == 1, (rp12.stdout, rp12.stderr)
+        dp12 = json.loads(rp12.stdout)
+        p12_by_fast = {p["fast"].split(".")[-1]: p for p in dp12["pairs"]}
+        assert p12_by_fast["badReqFast"]["reason"] == "spec_safety_violated", p12_by_fast
+        assert p12_by_fast["badReqFast"]["inputs"].get("x") == "0", p12_by_fast
+        assert p12_by_fast["badEnsFast"]["reason"] == "equiv_safety_violated", p12_by_fast
+
+        # 3c. P1-3: Vec return aliasing vs input parameter root
+        p1_3_src = """
+use std.vec.{Vec, vecNew, vecLen}
+def aliasRetSpec(v: Vec Int): Vec Int
+    requires vecLen(v) == 0
+= v
+def aliasRetFast(v: Vec Int): Vec Int
+    requires vecLen(v) == 0
+= vecNew()
+def aliasRetSame(v: Vec Int): Vec Int
+    requires vecLen(v) == 0
+= v
+def main(): Void = ()
+"""
+        p1_3_p = tmp / "r1_p1_3.sdr"
+        p1_3_p.write_text(p1_3_src, encoding="utf-8", newline="\n")
+        rp13 = run([
+            sidra, "verify", "--no-project", "--no-cache",
+            "--equiv", "aliasRetFast=aliasRetSpec",
+            "--equiv", "aliasRetSame=aliasRetSpec",
+            "--json", "--solver", z3_bin, str(p1_3_p),
+        ])
+        assert rp13.returncode == 1, (rp13.stdout, rp13.stderr)
+        dp13 = json.loads(rp13.stdout)
+        p13_by_fast = {p["fast"].split(".")[-1]: p for p in dp13["pairs"]}
+        assert p13_by_fast["aliasRetFast"]["reason"] == "equiv_counterexample", p13_by_fast
+        assert "aliases" in p13_by_fast["aliasRetFast"]["spec_result"], p13_by_fast
+        assert "fresh" in p13_by_fast["aliasRetFast"]["fast_result"], p13_by_fast
+        assert p13_by_fast["aliasRetSame"]["reason"] == "equiv_proved", p13_by_fast
+
+        # 3d. P1-4: String extensional equality (`__uf_strByteAt` declared)
+        p1_4_src = """
+def strIdFast(s: String): String = s
+def strIdSpec(s: String): String = s
+def strAbFast(): String = "ab"
+def strAcSpec(): String = "ac"
+def main(): Void = ()
+"""
+        p1_4_p = tmp / "r1_p1_4.sdr"
+        p1_4_p.write_text(p1_4_src, encoding="utf-8", newline="\n")
+        rp14 = run([
+            sidra, "verify", "--no-project", "--no-cache",
+            "--equiv", "strIdFast=strIdSpec",
+            "--equiv", "strAbFast=strAcSpec",
+            "--json", "--solver", z3_bin, str(p1_4_p),
+        ])
+        assert rp14.returncode == 1, (rp14.stdout, rp14.stderr)
+        dp14 = json.loads(rp14.stdout)
+        p14_by_fast = {p["fast"].split(".")[-1]: p for p in dp14["pairs"]}
+        assert p14_by_fast["strIdFast"]["reason"] == "equiv_proved", p14_by_fast
+        assert p14_by_fast["strAbFast"]["reason"] == "equiv_counterexample", p14_by_fast
+
+        # 3e. P1-5 & Nit: Float32 Real literals, lossless widening, lossy narrowing fail-closed,
+        # i32ToFloat/intToFloat/intToF32 INT_MIN, -1/3, -0.0 div, bits64ToFloat, true non-finite literal `1.0e999`, sci notation
+        p1_5_src = """
+verified def f32NarrowUnmodeled(): Float32
+    ensures r -> r == 0.1f32
+= floatToF32(0.1)
+
+verified def f32WidenExact(): Bool
+    ensures r -> r
+= f32ToFloat(0.1f32) == 0.1
+
+verified def f32DecExact(): Bool
+    ensures r -> r
+= (0.1f32 + 0.2f32) == 0.3f32
+
+verified def i32MinCast(): Float
+    ensures r -> r < 0.0
+= i32ToFloat(-2147483648i32)
+
+verified def i64MinCast(): Float
+    ensures r -> r < 0.0
+= intToFloat(-9223372036854775807 - 1)
+
+verified def i64MinToF32Cast(): Float32
+    ensures r -> r < 0.0f32
+= intToF32(-9223372036854775807 - 1)
+
+verified def sciDecExact(): Bool
+    ensures r -> r
+= (1.5e-2 + 2.5e-2) == 0.04
+
+verified def negZeroDiv(): Float = 1.0 / (-0.0)
+
+verified def negThird(x: Float): Bool
+    ensures r -> r
+= (3.0 * x) != -1.0
+
+verified def badFromBits(b: Int): Float
+    ensures r -> r == bits64ToFloat(b)
+= bits64ToFloat(b)
+
+verified def badOverflowLit(): Float
+    ensures r -> r == r
+= 1.0e999
+
+def main(): Void = ()
+"""
+        p1_5_p = tmp / "r1_p1_5.sdr"
+        p1_5_p.write_text(p1_5_src, encoding="utf-8", newline="\n")
+        rp15 = run([sidra, "verify", "--no-project", "--no-cache", "--float-model", "real", "--json", "--solver", z3_bin, str(p1_5_p)])
+        assert rp15.returncode == 1, (rp15.stdout, rp15.stderr)
+        dp15 = json.loads(rp15.stdout)
+        by_fn15 = {}
+        for o in dp15["obligations"]:
+            by_fn15.setdefault(o["fn"], []).append(o)
+        assert all(o["verdict"] == "unknown" and o["reason"] == "unmodeled_expr" for o in by_fn15["f32NarrowUnmodeled"]), by_fn15
+        assert all(o["verdict"] == "proved" for o in by_fn15["f32WidenExact"]), by_fn15
+        assert all(o["verdict"] == "proved" for o in by_fn15["f32DecExact"]), by_fn15
+        assert all(o["verdict"] == "proved" for o in by_fn15["i32MinCast"]), by_fn15
+        assert all(o["verdict"] == "proved" for o in by_fn15["i64MinCast"]), by_fn15
+        assert all(o["verdict"] == "proved" for o in by_fn15["i64MinToF32Cast"]), by_fn15
+        assert all(o["verdict"] == "proved" for o in by_fn15["sciDecExact"]), by_fn15
+        assert any(o["kind"] == "div_by_zero" and o["verdict"] == "refuted" for o in by_fn15["negZeroDiv"]), by_fn15
+        nt = [o for o in by_fn15["negThird"] if o["kind"] == "ensures"][0]
+        assert nt["verdict"] == "refuted" and nt["counterexample"]["x"] == "-1/3", nt
+        assert all(o["verdict"] == "unknown" and o["reason"] == "unmodeled_expr" for o in by_fn15["badFromBits"]), by_fn15
+        assert all(o["verdict"] == "unknown" and o["reason"] == "unmodeled_expr" for o in by_fn15["badOverflowLit"]), by_fn15
+
+        # 3f. P2-1: structured diff witnesses for spec div-zero inputs, ADT payload, and Vec element
+        p2_1_src = """
+use std.vec.{Vec, vecNew, vecPush}
+data Tag { A, B(Int) }
+
+def specDivZero(x: Int): Int = 10 / x
+def fastDivZero(x: Int): Int = 10 / x
+
+def adtFast(x: Int): Tag = B(x)
+def adtSpec(x: Int): Tag = B(x + 1)
+
+def vecDiffFast(x: Int): Vec Int = { let v = vecNew(); vecPush(v, x); v }
+def vecDiffSpec(x: Int): Vec Int = { let v = vecNew(); vecPush(v, x + 1); v }
+
+def main(): Void = ()
+"""
+        p2_1_p = tmp / "r1_p2_1.sdr"
+        p2_1_p.write_text(p2_1_src, encoding="utf-8", newline="\n")
+        rp21 = run([
+            sidra, "verify", "--no-project", "--no-cache",
+            "--equiv", "fastDivZero=specDivZero",
+            "--equiv", "adtFast=adtSpec",
+            "--equiv", "vecDiffFast=vecDiffSpec",
+            "--json", "--solver", z3_bin, str(p2_1_p),
+        ])
+        assert rp21.returncode == 1, (rp21.stdout, rp21.stderr)
+        dp21 = json.loads(rp21.stdout)
+        p21_by_fast = {p["fast"].split(".")[-1]: p for p in dp21["pairs"]}
+        assert "B(_)" not in p21_by_fast["adtFast"]["fast_result"], p21_by_fast["adtFast"]
+        assert "B(_)" not in p21_by_fast["adtFast"]["spec_result"], p21_by_fast["adtFast"]
+        assert p21_by_fast["adtFast"]["fast_result"] != p21_by_fast["adtFast"]["spec_result"], p21_by_fast["adtFast"]
+        assert "[0]=" in p21_by_fast["vecDiffFast"]["fast_result"], p21_by_fast["vecDiffFast"]
+        assert "[0]=" in p21_by_fast["vecDiffFast"]["spec_result"], p21_by_fast["vecDiffFast"]
+        assert p21_by_fast["vecDiffFast"]["fast_result"] != p21_by_fast["vecDiffFast"]["spec_result"], p21_by_fast["vecDiffFast"]
+
+        # 3g. P2-2: `--float-model real` protocol counterexample omits native IEEE `repro_snippet`
+        p2_2_src = """
+def protocolInit(): Float = 0.0
+def protocolStep_sum(s: Float): Float = 0.1 + 0.2
+def protocolInvariant(s: Float): Bool = s != 0.3
+def main(): Void = ()
+"""
+        p2_2_p = tmp / "r1_p2_2.sdr"
+        p2_2_p.write_text(p2_2_src, encoding="utf-8", newline="\n")
+        rp22 = run([sidra, "verify", "--no-project", "--no-cache", "--protocol", "--steps", "1", "--float-model", "real", "--json", "--solver", z3_bin, str(p2_2_p)])
+        assert rp22.returncode == 1, (rp22.stdout, rp22.stderr)
+        dp22 = json.loads(rp22.stdout)
+        assert dp22["float_model"] == "real" and dp22["obligations"][0]["reason"] == "protocol_invariant_violated", dp22
+        assert "repro_snippet" not in dp22 and "repro_snippet" not in dp22["obligations"][0], dp22
+        assert "real" in dp22["obligations"][0]["hint"].lower(), dp22
+        assert "protocol_counterexample" in dp22, dp22
+
+        # --- 4. Round 2 regression tests (P1-1..P1-4, P2) ---
+        # 4a. P1-1: unverified helper `modifies` frame condition stripped + Void helper assert & discarded sqrt
+        r2_frame_src = """
+use std.vec.{Vec, vecNew, vecLen, vecPush}
+def badFrameHelper(v: Vec Int, a: Vec Int): Void
+    modifies a
+    ensures vecLen(v) == 0
+= { vecPush(v, 3); () }
+def frameFast(v: Vec Int): Int
+    requires vecLen(v) == 0
+= { let a: Vec Int = vecNew(); badFrameHelper(v, a); vecLen(v) }
+def frameSpec(v: Vec Int): Int
+    requires vecLen(v) == 0
+= 0
+def main(): Void = ()
+"""
+        r2_frame_p = tmp / "r2_frame.sdr"
+        r2_frame_p.write_text(r2_frame_src, encoding="utf-8", newline="\n")
+        rr2f = run([sidra, "verify", "--no-project", "--no-cache", "--equiv", "frameFast=frameSpec", "--json", "--solver", z3_bin, str(r2_frame_p)])
+        assert rr2f.returncode == 1, (rr2f.stdout, rr2f.stderr)
+        dr2f = json.loads(rr2f.stdout)
+        assert dr2f["pairs"][0]["verdict"] != "proved", dr2f
+
+        r2_void_src = """
+use std.math.sqrt
+def assertHelper(x: Int): Void = { assert(x != 0); () }
+def assertFast(x: Int): Int = { assertHelper(x); 7 }
+def assertGuarded(x: Int): Int = if (x == 0) 7 else { assertHelper(x); 7 }
+def assertSpec(x: Int): Int = 7
+
+def voidUnmodFast(x: Float): Void = { let _ = sqrt(x); () }
+def voidUnmodSpec(x: Float): Void = ()
+def main(): Void = ()
+"""
+        r2_void_p = tmp / "r2_void.sdr"
+        r2_void_p.write_text(r2_void_src, encoding="utf-8", newline="\n")
+        rr2v = run([
+            sidra, "verify", "--no-project", "--no-cache", "--float-model", "real",
+            "--equiv", "assertFast=assertSpec",
+            "--equiv", "assertGuarded=assertSpec",
+            "--equiv", "voidUnmodFast=voidUnmodSpec",
+            "--json", "--solver", z3_bin, str(r2_void_p),
+        ])
+        assert rr2v.returncode == 1, (rr2v.stdout, rr2v.stderr)
+        dr2v = json.loads(rr2v.stdout)
+        r2v_by = {p["fast"].split(".")[-1]: p for p in dr2v["pairs"]}
+        assert r2v_by["assertFast"]["reason"] == "equiv_safety_violated", r2v_by
+        assert r2v_by["assertGuarded"]["reason"] == "equiv_proved", r2v_by
+        assert r2v_by["voidUnmodFast"]["verdict"] == "unknown", r2v_by
+
+        # 4b. P1-2: paired entry `decreases` check
+        r2_dec_src = """
+def decFast(x: Int): Int
+    decreases x
+= 7
+def decSpec(x: Int): Int = 7
+def main(): Void = ()
+"""
+        r2_dec_p = tmp / "r2_dec.sdr"
+        r2_dec_p.write_text(r2_dec_src, encoding="utf-8", newline="\n")
+        rr2d = run([sidra, "verify", "--no-project", "--no-cache", "--equiv", "decFast=decSpec", "--json", "--solver", z3_bin, str(r2_dec_p)])
+        assert rr2d.returncode == 1, (rr2d.stdout, rr2d.stderr)
+        dr2d = json.loads(rr2d.stdout)
+        assert dr2d["pairs"][0]["reason"] == "equiv_safety_violated", dr2d
+        assert "x" in dr2d["pairs"][0]["inputs"], dr2d
+
+        # 4c. P1-3: alias mismatch on empty domain (`requires false`) is `equiv_proved`
+        r2_alias_empty_src = """
+use std.vec.{Vec, vecNew}
+def aeFast(v: Vec Int): Vec Int
+    requires false
+= vecNew()
+def aeSpec(v: Vec Int): Vec Int
+    requires false
+= v
+def main(): Void = ()
+"""
+        r2_ae_p = tmp / "r2_ae.sdr"
+        r2_ae_p.write_text(r2_alias_empty_src, encoding="utf-8", newline="\n")
+        rr2a = run([sidra, "verify", "--no-project", "--no-cache", "--equiv", "aeFast=aeSpec", "--json", "--solver", z3_bin, str(r2_ae_p)])
+        assert rr2a.returncode == 0, (rr2a.stdout, rr2a.stderr)
+        dr2a = json.loads(rr2a.stdout)
+        assert dr2a["pairs"][0]["reason"] == "equiv_proved", dr2a
+
+        # 4d. P2: tuple element witness & mutated Vec parameter post-state witness
+        r2_p2_src = """
+use std.vec.{Vec, vecPush, vecLen}
+def tupFast(x: Int): (Int, Int) = (x, x + 1)
+def tupSpec(x: Int): (Int, Int) = (x, x + 2)
+
+def heapFast(v: Vec Int): Int
+    requires vecLen(v) == 0
+= { vecPush(v, 1); 7 }
+def heapSpec(v: Vec Int): Int
+    requires vecLen(v) == 0
+= { vecPush(v, 2); 7 }
+def main(): Void = ()
+"""
+        r2_p2_p = tmp / "r2_p2.sdr"
+        r2_p2_p.write_text(r2_p2_src, encoding="utf-8", newline="\n")
+        rr2p2 = run([
+            sidra, "verify", "--no-project", "--no-cache",
+            "--equiv", "tupFast=tupSpec",
+            "--equiv", "heapFast=heapSpec",
+            "--json", "--solver", z3_bin, str(r2_p2_p),
+        ])
+        assert rr2p2.returncode == 1, (rr2p2.stdout, rr2p2.stderr)
+        dr2p2 = json.loads(rr2p2.stdout)
+        r2p2_by = {p["fast"].split(".")[-1]: p for p in dr2p2["pairs"]}
+        assert r2p2_by["tupFast"]["fast_result"] and r2p2_by["tupFast"]["spec_result"], r2p2_by["tupFast"]
+        assert r2p2_by["tupFast"]["fast_result"] != r2p2_by["tupFast"]["spec_result"], r2p2_by["tupFast"]
+        assert "Vec(len=1, [0]=1)" in r2p2_by["heapFast"]["fast_result"], r2p2_by["heapFast"]
+        assert "Vec(len=1, [0]=2)" in r2p2_by["heapFast"]["spec_result"], r2p2_by["heapFast"]
+
+        # --- 5. Final review regressions: helper entry `decreases` & consistent witness queries ---
+        r3_src = """
+use std.vec.{Vec, vecNew, vecPush, vecLen}
+
+def decHelperVal(x: Int): Int
+    decreases x
+= 7
+def decHelperVoid(x: Int): Void
+    decreases x
+= ()
+def callDecValFast(x: Int): Int = decHelperVal(x)
+def callDecValGuarded(x: Int): Int = if (x < 0) 7 else decHelperVal(x)
+def callDecVoidFast(x: Int): Int = { decHelperVoid(x); 7 }
+def callDecSpec(x: Int): Int = 7
+
+def bit0Fast(x: Int, v: Vec Int): Int
+    requires vecLen(v) == 0
+= { vecPush(v, 1); x }
+def bit0Spec(x: Int, v: Vec Int): Int
+    requires vecLen(v) == 0
+= {
+    if ((x & 255) == 0) vecPush(v, 2) else vecPush(v, 1);
+    x + 1
+}
+
+def lenPostFast(v: Vec Int): Int
+    requires vecLen(v) == 0
+= { vecPush(v, 1); 7 }
+def lenPostSpec(v: Vec Int): Int
+    requires vecLen(v) == 0
+= 7
+
+def retVecPostFast(v: Vec Int): Vec Int
+    requires vecLen(v) == 0
+= { vecPush(v, 1); vecNew() }
+def retVecPostSpec(v: Vec Int): Vec Int
+    requires vecLen(v) == 0
+= { vecPush(v, 2); vecNew() }
+
+def main(): Void = ()
+"""
+        r3_p = tmp / "r3_final.sdr"
+        r3_p.write_text(r3_src, encoding="utf-8", newline="\n")
+        rr3 = run([
+            sidra, "verify", "--no-project", "--no-cache",
+            "--equiv", "callDecValFast=callDecSpec",
+            "--equiv", "callDecValGuarded=callDecSpec",
+            "--equiv", "callDecVoidFast=callDecSpec",
+            "--equiv", "bit0Fast=bit0Spec",
+            "--equiv", "lenPostFast=lenPostSpec",
+            "--equiv", "retVecPostFast=retVecPostSpec",
+            "--json", "--solver", z3_bin, str(r3_p),
+        ])
+        assert rr3.returncode == 1, (rr3.stdout, rr3.stderr)
+        dr3 = json.loads(rr3.stdout)
+        r3_by = {p["fast"].split(".")[-1]: p for p in dr3["pairs"]}
+        assert r3_by["callDecValFast"]["reason"] == "equiv_safety_violated", r3_by["callDecValFast"]
+        assert r3_by["callDecValGuarded"]["reason"] == "equiv_proved", r3_by["callDecValGuarded"]
+        assert r3_by["callDecVoidFast"]["reason"] == "equiv_safety_violated", r3_by["callDecVoidFast"]
+        # Consistent single-model witness: fast_result prefix matches inputs.x exactly
+        b0 = r3_by["bit0Fast"]
+        bx = int(b0["inputs"]["x"])
+        assert b0["fast_result"].startswith(str(bx) + "; v'=Vec(len=1, [0]=1)"), b0
+        assert b0["spec_result"].startswith(str(bx + 1) + "; v'=Vec(len=1, [0]=2)"), b0
+        # Pure length diff & Vec-returning param post-state diff
+        assert "Vec(len=1)" in r3_by["lenPostFast"]["fast_result"], r3_by["lenPostFast"]
+        assert "Vec(len=0)" in r3_by["lenPostFast"]["spec_result"], r3_by["lenPostFast"]
+        assert "v'=Vec(len=1, [0]=1)" in r3_by["retVecPostFast"]["fast_result"], r3_by["retVecPostFast"]
+        assert "v'=Vec(len=1, [0]=2)" in r3_by["retVecPostFast"]["spec_result"], r3_by["retVecPostFast"]
+
+    print("PASS [verify_v4c_real_equiv]: --float-model real and --equiv relational equivalence verified")
 
 
 if __name__ == "__main__":
