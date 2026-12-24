@@ -522,7 +522,7 @@ EOF
 expect_check_ok "t04d_shadowing_check" "$TMP_DIR/t04d_shadowing.sdr"
 run_4backends "t04d_shadowing" "$TMP_DIR/t04d_shadowing.sdr" "19"
 
-# 4e. SIDRA_JOBS=1 vs SIDRA_JOBS=4 & cross-module .sdri cache consistency
+# 4e. SIDRA_JOBS=1 vs SIDRA_JOBS=4 & cross-module .sdri cache consistency (cold -> hit -> edit caller -> sdri_hit -> --no-cache)
 PROJ_DIR="$TMP_DIR/proj_cache"
 mkdir -p "$PROJ_DIR/src"
 cat > "$PROJ_DIR/sidra.toml" << 'EOF'
@@ -591,19 +591,153 @@ def main(): Void = {
 }
 EOF
 
-CACHE_J1="$TMP_DIR/cache_j1"
-CACHE_J4="$TMP_DIR/cache_j4"
-(cd "$PROJ_DIR" && SIDRA_CACHE_DIR="$CACHE_J1" SIDRA_JOBS=1 "$ABS_SIDRA_BIN" check >/dev/null)
-(cd "$PROJ_DIR" && SIDRA_CACHE_DIR="$CACHE_J1" SIDRA_JOBS=1 "$ABS_SIDRA_BIN" build --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/proj_j1$EXE_EXT")
-# Re-run on warm cache
-(cd "$PROJ_DIR" && SIDRA_CACHE_DIR="$CACHE_J1" SIDRA_JOBS=1 "$ABS_SIDRA_BIN" build --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/proj_j1_warm$EXE_EXT")
-(cd "$PROJ_DIR" && SIDRA_CACHE_DIR="$CACHE_J4" SIDRA_JOBS=4 "$ABS_SIDRA_BIN" check >/dev/null)
-(cd "$PROJ_DIR" && SIDRA_CACHE_DIR="$CACHE_J4" SIDRA_JOBS=4 "$ABS_SIDRA_BIN" build --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/proj_j4$EXE_EXT")
-out_j1="$("$TMP_DIR/proj_j1$EXE_EXT")"
-out_j1w="$("$TMP_DIR/proj_j1_warm$EXE_EXT")"
-out_j4="$("$TMP_DIR/proj_j4$EXE_EXT")"
-assert_eq "t04e_j1" "nord:12" "$out_j1"
-assert_eq "t04e_j1_warm" "nord:12" "$out_j1w"
-assert_eq "t04e_j4" "nord:12" "$out_j4"
+for J in 1 4; do
+    PJ="$TMP_DIR/proj_cache_j$J"
+    CJ="$TMP_DIR/cache_j$J"
+    cp -R "$PROJ_DIR" "$PJ"
+    c_cold="$(cd "$PJ" && SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$CJ" SIDRA_JOBS="$J" "$ABS_SIDRA_BIN" check 2>&1)"
+    if ! printf '%s\n' "$c_cold" | grep -Fq "check=miss"; then
+        echo "FAIL [t04e_j${J}_cold]: expected check=miss, got: $c_cold" >&2
+        exit 1
+    fi
+    c_hit="$(cd "$PJ" && SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$CJ" SIDRA_JOBS="$J" "$ABS_SIDRA_BIN" check 2>&1)"
+    if ! printf '%s\n' "$c_hit" | grep -Fq "check=hit"; then
+        echo "FAIL [t04e_j${J}_hit]: expected check=hit, got: $c_hit" >&2
+        exit 1
+    fi
+    "$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("\"Quote\"", "\"Quotes\""))' "$PJ/src/main.sdr"
+    c_sdri="$(cd "$PJ" && SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$CJ" SIDRA_JOBS="$J" "$ABS_SIDRA_BIN" check 2>&1)"
+    if [ "$J" = "1" ]; then
+        if ! printf '%s\n' "$c_sdri" | grep -Fq "check=sdri_hit dirty_mods=1"; then
+            echo "FAIL [t04e_j${J}_sdri_hit]: expected check=sdri_hit dirty_mods=1, got: $c_sdri" >&2
+            exit 1
+        fi
+        echo "PASS [t04e_j${J}_sdri_hit]"
+    else
+        if ! printf '%s\n' "$c_sdri" | grep -Eq "check=sdri_hit dirty_mods=1|check=miss meta_pkg_hit=1"; then
+            echo "FAIL [t04e_j${J}_sdri_hit]: expected check=sdri_hit dirty_mods=1 or meta_pkg_hit=1, got: $c_sdri" >&2
+            exit 1
+        fi
+        echo "PASS [t04e_j${J}_cache_recheck]"
+    fi
+    PASS=$((PASS + 1))
+    c_nocache="$(cd "$PJ" && SIDRA_JOBS="$J" "$ABS_SIDRA_BIN" check --no-cache 2>&1)"
+    if ! printf '%s\n' "$c_nocache" | grep -q "^OK: "; then
+        echo "FAIL [t04e_j${J}_nocache_ok]: expected OK, got: $c_nocache" >&2
+        exit 1
+    fi
+    echo "PASS [t04e_j${J}_nocache_ok]"
+    PASS=$((PASS + 1))
+    (cd "$PJ" && SIDRA_CACHE_DIR="$CJ" SIDRA_JOBS="$J" "$ABS_SIDRA_BIN" build --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/proj_j${J}$EXE_EXT")
+    (cd "$PJ" && SIDRA_JOBS="$J" "$ABS_SIDRA_BIN" build --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/proj_j${J}_nc$EXE_EXT")
+    assert_eq "t04e_j${J}" "nord:13" "$("$TMP_DIR/proj_j${J}$EXE_EXT")"
+    assert_eq "t04e_j${J}_nc" "nord:13" "$("$TMP_DIR/proj_j${J}_nc$EXE_EXT")"
+done
+
+# ============================================================================
+# 5. Round 1 Review Regressions (Auto Conflict Coherence & Non-Destructive Match)
+# ============================================================================
+
+# 5a. Positive/negative auto instances differing only by arrow effect row conflict at declaration time
+cat > "$TMP_DIR/t05a_auto_conflict_pos_first.sdr" << 'EOF'
+effect ReadEnv { def read(): Int, }
+auto concept Mark a {}
+instance Mark (Int -> Int)
+instance !Mark (Int -> Int / ReadEnv)
+def (Mark a) => requireMark(x: a): Int = 1
+def main(): Void = {
+    let _ = requireMark((x: Int): Int / {} -> x + 1);
+    ()
+}
+EOF
+expect_check_err "t05a_auto_conflict_pos_first" "$TMP_DIR/t05a_auto_conflict_pos_first.sdr" "Conflicting positive and negative instance for auto concept 'Mark'"
+
+cat > "$TMP_DIR/t05b_auto_conflict_neg_first.sdr" << 'EOF'
+effect ReadEnv { def read(): Int, }
+auto concept Mark a {}
+instance !Mark (Int -> Int / ReadEnv)
+instance Mark (Int -> Int)
+def (Mark a) => requireMark(x: a): Int = 1
+def main(): Void = {
+    let _ = requireMark((x: Int): Int / {} -> x + 1);
+    ()
+}
+EOF
+expect_check_err "t05b_auto_conflict_neg_first" "$TMP_DIR/t05b_auto_conflict_neg_first.sdr" "Conflicting positive and negative instance for auto concept 'Mark'"
+
+cat > "$TMP_DIR/t05c_auto_conflict_no_call.sdr" << 'EOF'
+effect ReadEnv { def read(): Int, }
+auto concept Mark a {}
+instance Mark (Int -> Int)
+instance !Mark (Int -> Int / ReadEnv)
+def main(): Void = ()
+EOF
+expect_check_err "t05c_auto_conflict_no_call" "$TMP_DIR/t05c_auto_conflict_no_call.sdr" "Conflicting positive and negative instance for auto concept 'Mark'"
+
+cat > "$TMP_DIR/t05d_auto_eff_only.sdr" << 'EOF'
+effect ReadEnv { def read(): Int, }
+auto concept Mark a {}
+instance !Mark (Int -> Int / ReadEnv)
+def (Mark a) => requireMark(x: a): Int = 1
+def main(): Void = {
+    let _ = requireMark((x: Int): Int / {} -> x + 1);
+    ()
+}
+EOF
+expect_check_err "t05d_auto_eff_only" "$TMP_DIR/t05d_auto_eff_only.sdr" "excluded by 'instance !Mark'"
+
+# 5b. Auto instance matching must not leak stripped effect rows into ordinary concept premises
+cat > "$TMP_DIR/t05e_auto_erases_ordinary.sdr" << 'EOF'
+effect ReadEnv { def read(): Int, }
+concept Witness a { def witness(x: a): Int, }
+instance Witness (() -> Int) { def witness(f: () -> Int): Int = f() }
+auto concept Mark a {}
+instance (Witness a) => Mark ((a, Int -> Int))
+def (Mark a) => requireMark(x: a): Int = 1
+pub def accept(f: () -> Int / ReadEnv, g: Int -> Int / ReadEnv): Int / ReadEnv =
+    requireMark((f, g))
+def main(): Void = ()
+EOF
+expect_check_err "t05e_auto_erases_ordinary" "$TMP_DIR/t05e_auto_erases_ordinary.sdr" "(No instance of|Ambiguous constraint) 'Witness' for \(\(\) -> Int / ReadEnv\)"
+
+cat > "$TMP_DIR/t05f_auto_erases_ordinary_ctrl.sdr" << 'EOF'
+effect ReadEnv { def read(): Int, }
+concept Witness a { def witness(x: a): Int, }
+instance Witness (() -> Int) { def witness(f: () -> Int): Int = f() }
+auto concept Mark a {}
+instance (Witness a) => Mark ((a, Int -> Int / ReadEnv))
+def (Mark a) => requireMark(x: a): Int = 1
+pub def accept(f: () -> Int / ReadEnv, g: Int -> Int / ReadEnv): Int / ReadEnv =
+    requireMark((f, g))
+def main(): Void = ()
+EOF
+expect_check_err "t05f_auto_erases_ordinary_ctrl" "$TMP_DIR/t05f_auto_erases_ordinary_ctrl.sdr" "(No instance of|Ambiguous constraint) 'Witness' for \(\(\) -> Int / ReadEnv\)"
+
+# 5c. Auto instance matching binds premise effect-row variables from unstripped target arrow
+cat > "$TMP_DIR/t05g_auto_partial_subst.sdr" << 'EOF'
+effect ReadEnv { def read(): Int, }
+concept Witness e { def witness(f: () -> Int / e): Int, }
+instance Witness ReadEnv { def witness(f: () -> Int / ReadEnv): Int = 1 }
+auto concept Mark a {}
+instance (Witness e) => Mark ((() -> Int / e, Int -> Int))
+def (Mark a) => requireMark(x: a): Int = 1
+def accept(f: () -> Int / ReadEnv, g: Int -> Int / ReadEnv): Int / ReadEnv =
+    requireMark((f, g))
+def main(): Void = ()
+EOF
+expect_check_ok "t05g_auto_partial_subst" "$TMP_DIR/t05g_auto_partial_subst.sdr"
+
+cat > "$TMP_DIR/t05h_auto_partial_subst_ctrl.sdr" << 'EOF'
+effect ReadEnv { def read(): Int, }
+concept Witness e { def witness(f: () -> Int / e): Int, }
+instance Witness ReadEnv { def witness(f: () -> Int / ReadEnv): Int = 1 }
+auto concept Mark a {}
+instance (Witness e) => Mark ((() -> Int / e, Int -> Int / ReadEnv))
+def (Mark a) => requireMark(x: a): Int = 1
+def accept(f: () -> Int / ReadEnv, g: Int -> Int / ReadEnv): Int / ReadEnv =
+    requireMark((f, g))
+def main(): Void = ()
+EOF
+expect_check_ok "t05h_auto_partial_subst_ctrl" "$TMP_DIR/t05h_auto_partial_subst_ctrl.sdr"
 
 echo "PASS: all $PASS infer effect & fundep ergonomics tests passed"
