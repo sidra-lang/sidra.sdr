@@ -1716,28 +1716,53 @@ pre_ir = open(sys.argv[1], encoding="utf-8").read()
 opt_ir = open(sys.argv[2], encoding="utf-8").read()
 order = sys.argv[3]
 
-pre_loops = re.findall(r'^(define [^\n]*@"?__sdr_fn_hotStateLoop(?:\$effspec\$\d+)*"?\([^\n]*\{(?:.*?)^\})', pre_ir, re.M | re.S)
-assert pre_loops, f"missing @__sdr_fn_hotStateLoop* ({order})"
-susp_pre = [fn for fn in pre_loops if "fiber_yield" in fn or "fiberYield" in fn]
-assert len(susp_pre) >= 1, f"expected suspending hotStateLoop specialization ({order}):\n{pre_loops}"
-for sfn in susp_pre:
+def build_suspending_set(ir_text):
+    fn_defs = {}
+    for m in re.finditer(r'^(define [^\n]*@(?:"([^"]+)"|([\w.$]+))\([^\n]*\{(?:.*?)^\})', ir_text, re.M | re.S):
+        name = m.group(2) or m.group(3)
+        fn_defs[name] = m.group(1)
+    rev_edges = {}
+    susp = set()
+    for name, body in fn_defs.items():
+        if "@sdr_fiber_yield" in body or "fiberYield" in body:
+            susp.add(name)
+        for cm in re.finditer(r'call [^\n]*@(?:"([^"]+)"|([\w.$]+))\(', body):
+            callee = cm.group(1) or cm.group(2)
+            rev_edges.setdefault(callee, set()).add(name)
+    wl = list(susp)
+    while wl:
+        cur = wl.pop()
+        for caller in rev_edges.get(cur, ()):
+            if caller not in susp:
+                susp.add(caller)
+                wl.append(caller)
+    return fn_defs, susp
+
+pre_defs, pre_susp = build_suspending_set(pre_ir)
+pre_loop_names = [nm for nm in pre_defs if re.match(r'^__sdr_fn_hotStateLoop(?:\$effspec\$\d+)*$', nm)]
+assert pre_loop_names, f"missing @__sdr_fn_hotStateLoop* ({order})"
+susp_pre_names = [nm for nm in pre_loop_names if nm in pre_susp]
+assert len(susp_pre_names) >= 1, f"expected suspending hotStateLoop specialization via call graph ({order}): {pre_loop_names}"
+for nm in susp_pre_names:
+    sfn = pre_defs[nm]
     tlab_calls = re.findall(r'[^\n]*@__sdr_tlab_alloc_\w+[^\n]*', sfn)
     assert len(tlab_calls) >= 2 and all("noinline" in c for c in tlab_calls), (
-        f"suspending custom State handler MUST force noinline on TLAB calls ({order}):\n{sfn}"
+        f"suspending custom State handler MUST force noinline on TLAB calls ({order}, {nm}):\n{sfn}"
     )
     assert "@__sdr_tls_thread" not in sfn and "@llvm.threadlocal.address" not in sfn, (
-        f"TLS leaked into suspending hotStateLoop specialization pre-O2 ({order}):\n{sfn}"
+        f"TLS leaked into suspending hotStateLoop specialization pre-O2 ({order}, {nm}):\n{sfn}"
     )
 
-opt_loops = re.findall(r'^(define [^\n]*@"?__sdr_fn_hotStateLoop(?:\$effspec\$\d+)*"?\([^\n]*\{(?:.*?)^\})', opt_ir, re.M | re.S)
-susp_opt = [fn for fn in opt_loops if "fiber_yield" in fn or "fiberYield" in fn]
-if not susp_opt:
-    # May inline into its spawning fiber lambda; verify every post-O2 function calling sdr_fiber_yield has zero TLS.
-    susp_opt = [fn for fn in re.findall(r'^(define [^\n]+\{(?:.*?)^\})', opt_ir, re.M | re.S) if "@sdr_fiber_yield" in fn]
-assert len(susp_opt) >= 1, f"missing post-O2 suspending hotStateLoop/caller ({order})"
-for sfn in susp_opt:
+opt_defs, opt_susp = build_suspending_set(opt_ir)
+opt_loop_susp = [nm for nm in opt_defs if nm in opt_susp and re.match(r'^__sdr_fn_hotStateLoop(?:\$effspec\$\d+)*$', nm)]
+checked_opt = opt_loop_susp if opt_loop_susp else [
+    nm for nm in opt_susp if nm != "__sdr_fn_std.conc.fiberYield" and "@__sdr_tlab_alloc_" in opt_defs[nm]
+]
+assert len(checked_opt) >= 1, f"missing post-O2 suspending hotStateLoop/caller in call graph ({order}): {sorted(opt_susp)}"
+for nm in checked_opt:
+    sfn = opt_defs[nm]
     assert "@__sdr_tls_thread" not in sfn and "@llvm.threadlocal.address" not in sfn, (
-        f"TLS leaked into suspending hotStateLoop post-O2 ({order}):\n{sfn}"
+        f"TLS leaked into suspending function post-O2 ({order}, {nm}):\n{sfn}"
     )
 PYEOF
     "$SIDRA_BIN" --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" "$TMP_DIR/l1_susp_handler_${order}.sdr" -o "$TMP_DIR/l1_susp_handler_${order}$EXE_EXT"

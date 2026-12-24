@@ -339,11 +339,18 @@ PYEOF
 assert_eq "e0_fiber_l1_loop" "168920" "$("$TMP_DIR/e0_fiber$EXE_EXT")"
 
 # ============================================================================
-# 3. Cross-Module L1 Effect Calls (`--src-root`, SIDRA_JOBS=1 vs 4, `.sdri` cache)
+# 3. Cross-Module L1 Effect Calls (`sidra.toml`, SIDRA_JOBS=1 vs 4, real `.sdri` cache hit)
 # ============================================================================
 
-mkdir -p "$TMP_DIR/xmod"
-cat > "$TMP_DIR/xmod/effs.sdr" << 'EOF'
+mkdir -p "$TMP_DIR/xmod/src"
+cat > "$TMP_DIR/xmod/sidra.toml" << 'EOF'
+[package]
+name = "xmod"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+
+cat > "$TMP_DIR/xmod/src/effs.sdr" << 'EOF'
 pub effect Counter {
     def cur(): Int,
     def add(d: Int): Void,
@@ -359,8 +366,8 @@ pub def runCounter(init: Int, body: () -> a / {Counter | e}): (a, Int) / e = {
 }
 EOF
 
-cat > "$TMP_DIR/xmod/work.sdr" << 'EOF'
-use xmod.effs.Counter
+cat > "$TMP_DIR/xmod/src/work.sdr" << 'EOF'
+use effs.Counter
 
 pub def workLoop(n: Int): Int / Counter = {
     let i = cell 0;
@@ -372,10 +379,10 @@ pub def workLoop(n: Int): Int / Counter = {
 }
 EOF
 
-cat > "$TMP_DIR/xmod/main.sdr" << 'EOF'
+cat > "$TMP_DIR/xmod/src/main.sdr" << 'EOF'
 use std.str.intToStr
-use xmod.effs.runCounter
-use xmod.work.workLoop
+use effs.runCounter
+use work.workLoop
 
 def main(): Void = {
     let (r, st) = runCounter(5, () -> workLoop(100));
@@ -383,21 +390,50 @@ def main(): Void = {
 }
 EOF
 
-SIDRA_JOBS=1 "$ABS_SIDRA_BIN" build --no-project --no-cache --src-root "$TMP_DIR" -O2 -e -o "$TMP_DIR/xmod_j1.ll" "$TMP_DIR/xmod/main.sdr"
-SIDRA_JOBS=4 "$ABS_SIDRA_BIN" build --no-project --no-cache --src-root "$TMP_DIR" -O2 -e -o "$TMP_DIR/xmod_j4.ll" "$TMP_DIR/xmod/main.sdr"
+XMOD_CACHE="$TMP_DIR/xmod_cache"
+(cd "$TMP_DIR/xmod" && SIDRA_CACHE_DIR="$XMOD_CACHE" SIDRA_JOBS=1 "$ABS_SIDRA_BIN" build --no-cache -O2 -e -o "$TMP_DIR/xmod_j1.ll")
+(cd "$TMP_DIR/xmod" && SIDRA_CACHE_DIR="$XMOD_CACHE" SIDRA_JOBS=4 "$ABS_SIDRA_BIN" build --no-cache -O2 -e -o "$TMP_DIR/xmod_j4.ll")
 diff -u "$TMP_DIR/xmod_j1.ll" "$TMP_DIR/xmod_j4.ll"
 "$PYTHON" - "$TMP_DIR/xmod_j1.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
-fns = re.findall(r'^(define [^\n]*@"?__sdr_fn_xmod\.work\.workLoop\$effspec\$[^"\s(]*"?\([^\n]*\{(?:.*?)^\})', ir, re.M | re.S)
-assert fns, "expected cross-module xmod.work.workLoop$effspec$ specialization"
+fns = re.findall(r'^(define [^\n]*@"?__sdr_fn_work\.workLoop\$effspec\$[^"\s(]*"?\([^\n]*\{(?:.*?)^\})', ir, re.M | re.S)
+assert fns, "expected cross-module work.workLoop$effspec$ specialization"
 assert not re.findall(r'call (?:i64|void) %[\w.]+\(', fns[0]), f"cross-module workLoop$effspec$ kept indirect call:\n{fns[0]}"
 assert "@.poll()" not in fns[0], f"cross-module workLoop$effspec$ kept loop poll:\n{fns[0]}"
 PYEOF
-"$ABS_SIDRA_BIN" build --no-project --src-root "$TMP_DIR" --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/xmod_bin$EXE_EXT" "$TMP_DIR/xmod/main.sdr"
+
+# Cold check populates cache; second check hits cache; modifying main.sdr hits `.sdri` for effs/work
+xmod_miss="$(cd "$TMP_DIR/xmod" && SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$XMOD_CACHE" SIDRA_JOBS=4 "$ABS_SIDRA_BIN" check 2>&1)"
+xmod_hit="$(cd "$TMP_DIR/xmod" && SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$XMOD_CACHE" SIDRA_JOBS=4 "$ABS_SIDRA_BIN" check 2>&1)"
+if ! printf '%s\n' "$xmod_miss" | grep -Fq "check=miss" || ! printf '%s\n' "$xmod_hit" | grep -Fq "check=hit"; then
+    echo "FAIL [e0_xmod_cache_warm]: expected check=miss then check=hit (miss=$xmod_miss, hit=$xmod_hit)" >&2
+    exit 1
+fi
+(cd "$TMP_DIR/xmod" && SIDRA_CACHE_DIR="$XMOD_CACHE" "$ABS_SIDRA_BIN" build --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/xmod_bin$EXE_EXT")
 assert_eq "e0_cross_module_cold" "5055:5055" "$("$TMP_DIR/xmod_bin$EXE_EXT")"
-"$ABS_SIDRA_BIN" build --no-project --src-root "$TMP_DIR" --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/xmod_bin2$EXE_EXT" "$TMP_DIR/xmod/main.sdr"
-assert_eq "e0_cross_module_cached" "5055:5055" "$("$TMP_DIR/xmod_bin2$EXE_EXT")"
+
+# Dirty only entry module so `effs` and `work` load via warm `.sdri` cache
+cat > "$TMP_DIR/xmod/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use effs.runCounter
+use work.workLoop
+
+def main(): Void = {
+    let (r, st) = runCounter(7, () -> workLoop(100));
+    printLn(intToStr(r) + ":" + intToStr(st))
+}
+EOF
+xmod_sdri="$(cd "$TMP_DIR/xmod" && SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$XMOD_CACHE" SIDRA_JOBS=4 "$ABS_SIDRA_BIN" check 2>&1)"
+if ! printf '%s\n' "$xmod_sdri" | grep -Fq "check=sdri_hit"; then
+    echo "FAIL [e0_xmod_sdri_hit]: expected check=sdri_hit on dirty entry module (out=$xmod_sdri)" >&2
+    exit 1
+fi
+(cd "$TMP_DIR/xmod" && SIDRA_CACHE_DIR="$XMOD_CACHE" "$ABS_SIDRA_BIN" build -O2 -e -o "$TMP_DIR/xmod_warm.ll")
+(cd "$TMP_DIR/xmod" && SIDRA_CACHE_DIR="$XMOD_CACHE" "$ABS_SIDRA_BIN" build --no-cache -O2 -e -o "$TMP_DIR/xmod_cold2.ll")
+diff -u "$TMP_DIR/xmod_cold2.ll" "$TMP_DIR/xmod_warm.ll"
+(cd "$TMP_DIR/xmod" && SIDRA_CACHE_DIR="$XMOD_CACHE" "$ABS_SIDRA_BIN" build --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/xmod_bin2$EXE_EXT")
+assert_eq "e0_cross_module_sdri_hit" "5057:5057" "$("$TMP_DIR/xmod_bin2$EXE_EXT")"
 
 # ============================================================================
 # 4. Bounded Specialization Budget Stress Test (12 Distinct Handlers on 1 Rec Fn)
@@ -479,5 +515,96 @@ PYEOF
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_budget_b$EXE_EXT" "$TMP_DIR/e0_budget_b.sdr"
 assert_eq "e0_budget_a" "432" "$("$TMP_DIR/e0_budget_a$EXE_EXT")"
 assert_eq "e0_budget_b_order_indep" "432" "$("$TMP_DIR/e0_budget_b$EXE_EXT")"
+
+# ============================================================================
+# 5. Hybrid L1/L3 `$ev$heap$` Preservation Across Specialization & Suspension
+#    (reconstructed `$ev$heap$` evidence survives inside `$effspec$` across L3 Resume)
+# ============================================================================
+
+cat > "$TMP_DIR/e0_ev_heap.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.eff.Yield
+use std.str.intToStr
+
+effect Reader {
+    def ask1(): Int,
+    def ask2(): Int,
+}
+
+def runReaderHO(baseVal: Int, body: () -> Int / Reader): Int = {
+    let c1 = cell baseVal;
+    let c2 = cell (baseVal + 10);
+    match body() {
+        effect Reader.ask1() -> resume(@c1),
+        effect Reader.ask2() -> resume(@c2),
+    }
+}
+
+// Reconstructed `$ev$heap$` Reader evidence MUST survive inside `hybridWorker$effspec$`
+// because `@cbCell` is an opaque dynamic closure invoked after L3 `Yield.yield` resumes,
+// while `Reader.ask1()` before `Yield.yield` still devirtualizes directly.
+def hybridWorker(
+    saved: Cell (Option (Resume Void Int Reader)),
+    cbCell: Cell (() -> Int / Reader),
+    tag: Int
+): Int / Reader = {
+    let extra = match tag {
+        0 -> 1, 1 -> 2, 2 -> 3, 3 -> 4, 4 -> 5, 5 -> 6, 6 -> 7, _ -> 8,
+    };
+    match {
+        let a = Reader.ask1();
+        Yield.yield(a);
+        let f = @cbCell;
+        a + extra + f()
+    } {
+        v -> v,
+        effect Yield.yield(_), k -> { saved <- Some(k); 0 },
+    }
+}
+
+pub def captureSpecHeap(
+    saved: Cell (Option (Resume Void Int Reader)),
+    cbCell: Cell (() -> Int / Reader),
+    baseVal: Int
+): Int =
+    runReaderHO(baseVal, () -> hybridWorker(saved, cbCell, 2))
+
+def clobberStack(n: Int): Int =
+    if (n <= 0) 0
+    else {
+        let a = n * 3 + 1;
+        let b = a ^ 0x5555;
+        clobberStack(n - 1) + (b & 1)
+    }
+
+def main(): Void = {
+    let saved: Cell (Option (Resume Void Int Reader)) = cell None;
+    let cbCell: Cell (() -> Int / Reader) = cell (() -> Reader.ask1() + Reader.ask2());
+    let _ = captureSpecHeap(saved, cbCell, 40);
+    let _ = clobberStack(200);
+    let res = match @saved {
+        Some(k) -> match resumeWith(k, ()) {
+            effect Reader.ask1() -> resume(999),
+            effect Reader.ask2() -> resume(999),
+        },
+        None -> -1,
+    };
+    // a=40, extra=3, f()=40+50=90 -> 133 (NOT 999+999 and NOT stack-clobbered)
+    printLn(intToStr(res))
+}
+EOF
+
+"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/e0_ev_heap.ll" "$TMP_DIR/e0_ev_heap.sdr"
+"$PYTHON" - "$TMP_DIR/e0_ev_heap.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+fns = re.findall(r'^(define [^\n]*@"?__sdr_fn_hybridWorker\$effspec\$[^"\s(]*"?\([^\n]*\{(?:.*?)^\})', ir, re.M | re.S)
+assert fns, f"expected Wave E0 specialization hybridWorker$effspec$:\n{ir[:2000]}"
+fn = fns[0]
+assert "alloca { ptr," not in fn, f"hybridWorker$effspec$ stack-allocated surviving $ev$heap$ closure:\n{fn}"
+assert fn.count("@__sdr_tlab_alloc_masked") >= 2, f"hybridWorker$effspec$ must heap-allocate surviving $ev$heap$ closures:\n{fn}"
+PYEOF
+"$ABS_SIDRA_BIN" build --no-project --no-cache --gc-verify --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_ev_heap$EXE_EXT" "$TMP_DIR/e0_ev_heap.sdr"
+assert_eq "e0_hybrid_ev_heap_gc_verify" "133" "$(SIDRA_GC_STRESS=1 "$TMP_DIR/e0_ev_heap$EXE_EXT")"
 
 echo "PASS [wave_e0_l1_spec]: all L1 static handler specialization & evidence unpacking checks passed!"
