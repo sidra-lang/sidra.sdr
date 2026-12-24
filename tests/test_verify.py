@@ -9972,6 +9972,31 @@ def main(): Void = ()
             assert rrm.returncode == 0 and drm["ok"] is True, (k_args, drm)
             assert drm["obligations"][0]["reason"] == "protocol_proved_inductive", (k_args, drm)
 
+        # --- 5c. Final P2-1: per-step independent symbolic keys `x != y` across `K = 2, 3` ---
+        for cname, body_op in [
+            ("rem", "let _ = mapRemove(s, 7);"),
+            ("ins", "if (mapContains(s, 7) || mapLen(s) < 805306368) mapInsert(s, 7, 10) else ();"),
+            ("noop", "()"),
+        ]:
+            sym_card_src = f"""
+use std.map.{{Map, mapNew, mapLen, mapContains, mapRemove, mapInsert}}
+def protocolInit(): Map Int Int = mapNew()
+def protocolStep_tick(s: Map Int Int, x: Int, y: Int, divisor: Int): Map Int Int = {{
+    {body_op}
+    if (x != y && mapLen(s) == 1 && mapContains(s, x) && mapContains(s, y)) {{
+        let _ = 1 / divisor;
+        ()
+    }} else ();
+    s
+}}
+def protocolInvariant(s: Map Int Int): Bool = true
+def main(): Void = ()
+"""
+            for kv in ("2", "3"):
+                rsc, dsc = verify_proto(f"final_p2_1_{cname}_k{kv}", sym_card_src, ["--induction", "--steps", kv])
+                assert rsc.returncode == 0 and dsc["ok"] is True, (cname, kv, dsc)
+                assert dsc["obligations"][0]["reason"] == "protocol_proved_inductive", (cname, kv, dsc)
+
         # --- 4f. Round 1 P2-4: `ImmArray` nested inside `Vec`/`Map` fails closed ---
         for nm, isrc in [
             ("imm_in_vec", """
