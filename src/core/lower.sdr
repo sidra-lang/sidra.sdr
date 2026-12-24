@@ -8,12 +8,12 @@ use std.vec.{vecPush}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapLen}
 use std.str.{intToStr, strStartsWith}
 use ast.{
-    Type, TyVoid, TyCon, TyArr, TyTuple, TyComp,
+    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
     tyEffEmpty, composeTypes,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained,
     schemeBody, schemeTypeParams, listContainsStr, sortUniqueStrings, isFnScheme, typesEqual,
     addUniqueStr, ftvOrdered,
-    assocLookup, findStrIndex, forEachZip, patBoundNames,
+    assocLookup, findStrIndex, forEachZip, patBoundNames, patBindsName,
     LitInt, LitStr, LitBool, LitUnit,
     OpAdd, OpLt, OpLe, OpGe, OpAnd, OpOr,
     VarDecl,
@@ -24,7 +24,7 @@ use ast.{
     ExAbs, ExBin, ExUn, ExLet, ExLetElse, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExDefer, ExBoundary, ExExit, ExMatch, ExHandle, ExField, ExTry,
     ExContract, ExLoopContract, EnsuresClause,
     Span, emptySpan,
-    Plate, eachChild, anyChild
+    Plate, eachChild, anyChild, mapChildren
 }
 use infer.{
     VariantInfo, EffectOpInfo,
@@ -53,6 +53,7 @@ use core.dsl.{
     tmCellNew, tmCellGet, tmCellSet
 }
 use core.effects.arm.{ArmClass, AcL1, AcL2, AcL3OneShot, AcL3Multi, classifyAndRewriteEffectArm, opArmsNeedMultiShot, findEscapingLoopCtrl, buildL3OpHandlerForm}
+use infer.effects.{formMentionsFreeResume, formMentionsFreeVar}
 
 pub def kUnique(ctx: KCtx): Int = {
     let n = @ctx.kCount + 1;
@@ -1637,6 +1638,344 @@ def transformMatchArmsCore(ctx: KCtx, scrutTy: Type, arms: List MatchArm): List 
         )
     })
 
+def isPureAbortL2Arm(ea: EffectArm, cls: ArmClass): Bool = match cls {
+    AcL2(_) -> any(ea.eaArgPats, p -> patBindsName(p, "resume")) || !formMentionsFreeResume(ea.eaBody),
+    _ -> false,
+}
+
+def effRowFreeOfAny(effNames: List String, effTy: Type): Bool = match effTy {
+    TyVoid -> true,
+    TyCon(n) -> n == "$EffEmpty" || !listContainsStr(effNames, n),
+    TyVar(_) -> false,
+    TyFresh(_) -> false,
+    TyComp(TyComp(TyCon("$EffCons"), h), t) -> effRowFreeOfAny(effNames, h) && effRowFreeOfAny(effNames, t),
+    TyComp(b, _) -> effRowFreeOfAny(effNames, b),
+    _ -> false,
+}
+
+def formMentionsAnyOpVar(opNames: List String, f: Form): Bool = match f.node {
+    ExVar(nm) -> listContainsStr(opNames, nm),
+    _ -> anyChild(f, c -> formMentionsAnyOpVar(opNames, c)),
+}
+
+def formNodeCountRec(f: Form, limit: Int, cnt: Cell Int): Void =
+    if (@cnt > limit) ()
+    else {
+        cnt <- @cnt + 1;
+        eachChild(f, c -> formNodeCountRec(c, limit, cnt))
+    }
+
+def formNodesWithin(f: Form, limit: Int): Bool = {
+    let cnt = cell 0;
+    formNodeCountRec(f, limit, cnt);
+    @cnt <= limit
+}
+
+def collectFormBoundNames(f: Form, acc: Cell (List String)): Void = {
+    match f.node {
+        ExLet(vd, _, _) -> acc <- addUniqueStr(@acc, vd.vname),
+        ExLetElse(pat, _, _, _) -> forEach(patBoundNames(pat, Nil), bn -> acc <- addUniqueStr(@acc, bn)),
+        ExAbs(ps, _, _, _) -> forEach(ps, (p: VarDecl) -> acc <- addUniqueStr(@acc, p.vname)),
+        ExFor(pat, _, _, _) -> forEach(patBoundNames(pat, Nil), bn -> acc <- addUniqueStr(@acc, bn)),
+        ExMatch(_, arms) -> forEach(arms, (a: MatchArm) -> forEach(patBoundNames(a.pat, Nil), bn -> acc <- addUniqueStr(@acc, bn))),
+        ExHandle(_, valArms, effArms) -> {
+            forEach(valArms, (a: MatchArm) -> forEach(patBoundNames(a.pat, Nil), bn -> acc <- addUniqueStr(@acc, bn)));
+            forEach(effArms, (ea: EffectArm) -> {
+                forEach(ea.eaArgPats, p -> forEach(patBoundNames(p, Nil), bn -> acc <- addUniqueStr(@acc, bn)));
+                forEach(ea.eaContVar, k -> acc <- addUniqueStr(@acc, k))
+            })
+        },
+        _ -> (),
+    };
+    eachChild(f, c -> collectFormBoundNames(c, acc))
+}
+
+def formHasNoCapturedFreeVars(scrutBinders: List String, armParamNames: List String, f: Form): Bool =
+    !any(scrutBinders, bn -> !listContainsStr(armParamNames, bn) && formMentionsFreeVar(f, bn))
+
+def formFreeOfHandledEffsAndOps(effNames: List String, opNames: List String, f: Form): Bool = match f.node {
+    ExVar(nm) -> !listContainsStr(opNames, nm),
+    ExAbs(_, _, _, _) ->
+        (match schemeBody(f.ty) { TyArr(_, ef, _, _) -> effRowFreeOfAny(effNames, ef), _ -> false })
+        && !formMentionsAnyOpVar(opNames, f),
+    ExApply(callee, args) ->
+        (match schemeBody(callee.ty) { TyArr(_, ef, _, _) -> effRowFreeOfAny(effNames, ef), _ -> false })
+        && formFreeOfHandledEffsAndOps(effNames, opNames, callee)
+        && all(args, a -> formFreeOfHandledEffsAndOps(effNames, opNames, a)),
+    ExHandle(iScrut, iValArms, iEffArms) -> {
+        let (iInnerEff, _, iHandledRow) = match f.annot {
+            Some(ann) -> match schemeBody(ann) {
+                TyTuple(Cons(ie, Cons(oe, Cons(hr, Nil)))) -> (ie, oe, hr),
+                _ -> (tyEffEmpty(), tyEffEmpty(), tyEffEmpty()),
+            },
+            None -> (tyEffEmpty(), tyEffEmpty(), tyEffEmpty()),
+        };
+        let (iHandledList, _) = unrollEffRowCore(iHandledRow);
+        let iHandledIds = listMap(iHandledList, entry -> { let (eid, _) = entry; eid });
+        let remEffs = listFilter(effNames, en -> !listContainsStr(iHandledIds, en));
+        let remOps = listFilter(opNames, on -> !any(iHandledIds, eid -> strStartsWith(on, eid + ".")));
+        effRowFreeOfAny(remEffs, iInnerEff)
+        && formFreeOfHandledEffsAndOps(remEffs, remOps, iScrut)
+        && all(iValArms, (a: MatchArm) ->
+            (match a.guard { Some(g) -> formFreeOfHandledEffsAndOps(effNames, opNames, g), None -> true })
+            && formFreeOfHandledEffsAndOps(effNames, opNames, a.body)
+        )
+        && all(iEffArms, (ea: EffectArm) ->
+            (match ea.eaGuard { Some(g) -> formFreeOfHandledEffsAndOps(effNames, opNames, g), None -> true })
+            && formFreeOfHandledEffsAndOps(effNames, opNames, ea.eaBody)
+        )
+    },
+    _ -> !anyChild(f, c -> !formFreeOfHandledEffsAndOps(effNames, opNames, c)),
+}
+
+def canLowerDirectL2Scrut(effNames: List String, opNames: List String, f: Form): Bool = match f.node {
+    ExTry(_) -> false,
+    ExBoundary(_, _, isTierB, body) -> !isTierB && canLowerDirectL2Scrut(effNames, opNames, body),
+    ExAbs(_, _, _, _) ->
+        (match schemeBody(f.ty) { TyArr(_, ef, _, _) -> effRowFreeOfAny(effNames, ef), _ -> false })
+        && !formMentionsAnyOpVar(opNames, f),
+    ExDefer(cleanup, body) ->
+        formFreeOfHandledEffsAndOps(effNames, opNames, cleanup)
+        && canLowerDirectL2Scrut(effNames, opNames, body),
+    ExHandle(iScrut, iValArms, iEffArms) -> {
+        let (iInnerEff, _, iHandledRow) = match f.annot {
+            Some(ann) -> match schemeBody(ann) {
+                TyTuple(Cons(ie, Cons(oe, Cons(hr, Nil)))) -> (ie, oe, hr),
+                _ -> (tyEffEmpty(), tyEffEmpty(), tyEffEmpty()),
+            },
+            None -> (tyEffEmpty(), tyEffEmpty(), tyEffEmpty()),
+        };
+        let (iHandledList, _) = unrollEffRowCore(iHandledRow);
+        let iHandledIds = listMap(iHandledList, entry -> { let (eid, _) = entry; eid });
+        let remEffs = listFilter(effNames, en -> !listContainsStr(iHandledIds, en));
+        let remOps = listFilter(opNames, on -> !any(iHandledIds, eid -> strStartsWith(on, eid + ".")));
+        effRowFreeOfAny(remEffs, iInnerEff)
+        && !formMentionsAnyOpVar(remOps, iScrut)
+        && all(iEffArms, (ea: EffectArm) ->
+            (match ea.eaGuard { Some(g) -> formFreeOfHandledEffsAndOps(effNames, opNames, g), None -> true })
+            && formFreeOfHandledEffsAndOps(effNames, opNames, ea.eaBody)
+        )
+        && all(iValArms, (a: MatchArm) ->
+            (match a.guard { Some(g) -> canLowerDirectL2Scrut(effNames, opNames, g), None -> true })
+            && canLowerDirectL2Scrut(effNames, opNames, a.body)
+        )
+    },
+    ExVar(nm) -> !listContainsStr(opNames, nm),
+    ExApply(callee, args) -> match callee.node {
+        ExVar(nm) if (listContainsStr(opNames, nm)) ->
+            all(args, a -> canLowerDirectL2Scrut(effNames, opNames, a)),
+        _ ->
+            (match schemeBody(callee.ty) { TyArr(_, ef, _, _) -> effRowFreeOfAny(effNames, ef), _ -> false })
+            && canLowerDirectL2Scrut(effNames, opNames, callee)
+            && all(args, a -> canLowerDirectL2Scrut(effNames, opNames, a)),
+    },
+    _ -> !anyChild(f, c -> !canLowerDirectL2Scrut(effNames, opNames, c)),
+}
+
+def packedPayloadTy(tys: List Type): Type = match tys {
+    Nil -> TyVoid,
+    Cons(t0, Nil) -> t0,
+    ts -> TyTuple(ts),
+}
+
+def packArgForms(sp: Span, payTy: Type, args: List Form): Form = match args {
+    Nil -> Form { pos: sp, ty: ScmMono(TyVoid), annot: None, node: ExLit(LitUnit) },
+    Cons(a0, Nil) -> a0,
+    as_ -> Form { pos: sp, ty: ScmMono(payTy), annot: None, node: ExTuple(as_) },
+}
+
+data DirectL2ExitSpec {
+    DirectL2ExitSpec {
+        dl2Key: String,
+        dl2JoinName: String,
+        dl2PayTy: Type,
+        dl2ParamTys: List Type,
+        dl2ArmParams: List VarDecl,
+        dl2ArmBodyForm: Form,
+        dl2Span: Span,
+    },
+}
+
+data DirectL2OpRewrite {
+    Dl2Abort(String, Type),
+    Dl2Inline(List VarDecl, Form),
+}
+
+def rewriteMixedAbortsToExits(
+    ctx: KCtx,
+    f: Form,
+    slotVarName: String,
+    pidVarName: String,
+    armParams: List VarDecl,
+    aliasParams: List VarDecl,
+    armParamTys: List Type,
+    payTy: Type,
+    boundInner: List String,
+    exitsRev: Cell (List DirectL2ExitSpec),
+    okOut: Cell Bool
+): Form =
+    if (!@okOut) f
+    else match f.node {
+        ExApply(callee, args) -> match (callee.node, args) {
+            (ExVar("$eff$abort"), Cons(_, Cons(_, Cons(thunkF, Nil)))) -> match thunkF.node {
+                ExAbs(Nil, _, _, abortBody) ->
+                    if (any(boundInner, b -> formMentionsFreeVar(abortBody, b))) {
+                        okOut <- false;
+                        f
+                    } else {
+                        let key = "$l2$" + intToStr(kUnique(ctx));
+                        let jnm = freshJp(ctx, "l2m");
+                        exitsRev <- Cons(DirectL2ExitSpec {
+                            dl2Key: key,
+                            dl2JoinName: jnm,
+                            dl2PayTy: payTy,
+                            dl2ParamTys: armParamTys,
+                            dl2ArmParams: armParams,
+                            dl2ArmBodyForm: abortBody,
+                            dl2Span: f.pos,
+                        }, @exitsRev);
+                        let pVars = listMap(aliasParams, (p: VarDecl) -> Form { pos: f.pos, ty: p.vscm, annot: None, node: ExVar(p.vname) });
+                        Form { pos: f.pos, ty: f.ty, annot: None, node: ExExit("$l2", key, packArgForms(f.pos, payTy, pVars)) }
+                    },
+                _ -> { okOut <- false; f },
+            },
+            _ -> mapChildren(f, c -> rewriteMixedAbortsToExits(ctx, c, slotVarName, pidVarName, armParams, aliasParams, armParamTys, payTy, boundInner, exitsRev, okOut)),
+        },
+        ExVar(nm) if (nm == slotVarName || nm == pidVarName) -> {
+            okOut <- false;
+            f
+        },
+        ExLet(vd, val, body) -> {
+            let nv = rewriteMixedAbortsToExits(ctx, val, slotVarName, pidVarName, armParams, aliasParams, armParamTys, payTy, boundInner, exitsRev, okOut);
+            let nb = rewriteMixedAbortsToExits(ctx, body, slotVarName, pidVarName, armParams, aliasParams, armParamTys, payTy, Cons(vd.vname, boundInner), exitsRev, okOut);
+            Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExLet(vd, nv, nb) }
+        },
+        ExLetElse(pat, val, elseF, body) -> {
+            let nv = rewriteMixedAbortsToExits(ctx, val, slotVarName, pidVarName, armParams, aliasParams, armParamTys, payTy, boundInner, exitsRev, okOut);
+            let ne = rewriteMixedAbortsToExits(ctx, elseF, slotVarName, pidVarName, armParams, aliasParams, armParamTys, payTy, boundInner, exitsRev, okOut);
+            let nb = rewriteMixedAbortsToExits(ctx, body, slotVarName, pidVarName, armParams, aliasParams, armParamTys, payTy, patBoundNames(pat, boundInner), exitsRev, okOut);
+            Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExLetElse(pat, nv, ne, nb) }
+        },
+        ExAbs(_, _, _, _) ->
+            if (formMentionsFreeVar(f, "$eff$abort") || formMentionsFreeVar(f, slotVarName) || formMentionsFreeVar(f, pidVarName)) {
+                okOut <- false;
+                f
+            } else f,
+        ExHandle(_, _, _) -> {
+            okOut <- false;
+            f
+        },
+        ExFor(pat, iter, body, stopOpt) -> {
+            let niter = rewriteMixedAbortsToExits(ctx, iter, slotVarName, pidVarName, armParams, aliasParams, armParamTys, payTy, boundInner, exitsRev, okOut);
+            let nb = patBoundNames(pat, boundInner);
+            let nbody = rewriteMixedAbortsToExits(ctx, body, slotVarName, pidVarName, armParams, aliasParams, armParamTys, payTy, nb, exitsRev, okOut);
+            let nstop = mapOption(stopOpt, s -> rewriteMixedAbortsToExits(ctx, s, slotVarName, pidVarName, armParams, aliasParams, armParamTys, payTy, nb, exitsRev, okOut));
+            Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExFor(pat, niter, nbody, nstop) }
+        },
+        ExMatch(sc, arms) -> {
+            let nsc = rewriteMixedAbortsToExits(ctx, sc, slotVarName, pidVarName, armParams, aliasParams, armParamTys, payTy, boundInner, exitsRev, okOut);
+            let narms = listMap(arms, (a: MatchArm) -> {
+                let nb = patBoundNames(a.pat, boundInner);
+                MatchArm {
+                    pat: a.pat,
+                    guard: mapOption(a.guard, g -> rewriteMixedAbortsToExits(ctx, g, slotVarName, pidVarName, armParams, aliasParams, armParamTys, payTy, nb, exitsRev, okOut)),
+                    body: rewriteMixedAbortsToExits(ctx, a.body, slotVarName, pidVarName, armParams, aliasParams, armParamTys, payTy, nb, exitsRev, okOut),
+                }
+            });
+            Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExMatch(nsc, narms) }
+        },
+        _ -> mapChildren(f, c -> rewriteMixedAbortsToExits(ctx, c, slotVarName, pidVarName, armParams, aliasParams, armParamTys, payTy, boundInner, exitsRev, okOut)),
+    }
+
+def rewriteDirectL2ScrutForm(
+    ctx: KCtx,
+    opMap: Map String DirectL2OpRewrite,
+    activeEffs: List String,
+    f: Form
+): Form = match f.node {
+    ExAbs(_, _, _, _) -> f,
+    ExDefer(c, b) -> Form {
+        pos: f.pos, ty: f.ty, annot: f.annot,
+        node: ExDefer(c, rewriteDirectL2ScrutForm(ctx, opMap, activeEffs, b)),
+    },
+    ExHandle(iScrut, iValArms, iEffArms) -> {
+        let iHandledIds = match f.annot {
+            Some(ann) -> match schemeBody(ann) {
+                TyTuple(Cons(_, Cons(_, Cons(hr, Nil)))) -> {
+                    let (hl, _) = unrollEffRowCore(hr);
+                    listMap(hl, entry -> { let (eid, _) = entry; eid })
+                },
+                _ -> Nil,
+            },
+            None -> Nil,
+        };
+        let remEffs = listFilter(activeEffs, en -> !listContainsStr(iHandledIds, en));
+        let nScrut = match remEffs {
+            Nil -> iScrut,
+            _ -> rewriteDirectL2ScrutForm(ctx, opMap, remEffs, iScrut),
+        };
+        let nValArms = listMap(iValArms, (a: MatchArm) -> MatchArm {
+            pat: a.pat,
+            guard: mapOption(a.guard, g -> rewriteDirectL2ScrutForm(ctx, opMap, activeEffs, g)),
+            body: rewriteDirectL2ScrutForm(ctx, opMap, activeEffs, a.body),
+        });
+        Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExHandle(nScrut, nValArms, iEffArms) }
+    },
+    ExApply(callee, args) -> match callee.node {
+        ExVar(opNm) -> match mapGet(opMap, opNm) {
+            Some(rw) if (any(activeEffs, eid -> strStartsWith(opNm, eid + "."))) -> {
+                let rwArgs = listMap(args, a -> rewriteDirectL2ScrutForm(ctx, opMap, activeEffs, a));
+                match rw {
+                    Dl2Abort(key, payTy) ->
+                        Form { pos: f.pos, ty: f.ty, annot: None, node: ExExit("$l2", key, packArgForms(f.pos, payTy, rwArgs)) },
+                    Dl2Inline(armParams, bodyForm) -> {
+                        let tmpDeclsRev: Cell (List (VarDecl, Form)) = cell Nil;
+                        let bindPairsRev: Cell (List (VarDecl, Form)) = cell Nil;
+                        forEachZip(armParams, rwArgs, (pvd: VarDecl, aForm: Form) -> {
+                            let tmpNm = ".l2a_" + intToStr(kUnique(ctx));
+                            let tmpVd = VarDecl { vname: tmpNm, vscm: pvd.vscm };
+                            tmpDeclsRev <- Cons((tmpVd, aForm), @tmpDeclsRev);
+                            bindPairsRev <- Cons((pvd, Form { pos: aForm.pos, ty: pvd.vscm, annot: None, node: ExVar(tmpNm) }), @bindPairsRev)
+                        });
+                        let withParams = foldl(@bindPairsRev, bodyForm, (acc, pair) -> {
+                            let (pvd, tmpRef) = pair;
+                            Form { pos: f.pos, ty: f.ty, annot: None, node: ExLet(pvd, tmpRef, acc) }
+                        });
+                        foldl(@tmpDeclsRev, withParams, (acc, pair) -> {
+                            let (tvd, aForm) = pair;
+                            Form { pos: f.pos, ty: f.ty, annot: None, node: ExLet(tvd, aForm, acc) }
+                        })
+                    },
+                }
+            },
+            _ -> mapChildren(f, c -> rewriteDirectL2ScrutForm(ctx, opMap, activeEffs, c)),
+        },
+        _ -> mapChildren(f, c -> rewriteDirectL2ScrutForm(ctx, opMap, activeEffs, c)),
+    },
+    _ -> mapChildren(f, c -> rewriteDirectL2ScrutForm(ctx, opMap, activeEffs, c)),
+}
+
+def lowerPackedArmBody(
+    ctx: KCtx,
+    sp: Span,
+    tform: Scheme,
+    payVar: TaggedTerm,
+    armParams: List VarDecl,
+    armBodyForm: Form
+): TaggedTerm = match armParams {
+    Nil -> transformForm(ctx, armBodyForm),
+    Cons(p0, Nil) -> {
+        let bodyTm = withExtendedLocals(ctx, [(p0.vname, p0.vscm)], () -> transformForm(ctx, armBodyForm));
+        tmLetS(sp, p0, payVar, bodyTm)
+    },
+    ps -> {
+        let binds = listMap(ps, (p: VarDecl) -> (p.vname, p.vscm));
+        let pats = listMap(ps, (p: VarDecl) -> PatVar(p.vname, sp));
+        let bodyTm = withExtendedLocals(ctx, binds, () -> transformForm(ctx, armBodyForm));
+        tmMatch(sp, tform, payVar, [arm(PatTuple(pats), bodyTm)])
+    },
+}
+
 pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
     let tform = form.ty;
     match form.node {
@@ -2087,7 +2426,7 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
             // Pass A: classify & rewrite every effect arm (determines Layer 1 vs Layer 2 vs Layer 3)
             let handlerHasL2 = cell false;
             let handlerHasL3 = cell false;
-            let effSpecsRev: Cell (List (String, Type, Bool, List (List Type, Type, List (EffectArm, ArmClass)))) = cell Nil;
+            let effSpecsRev: Cell (List (String, Type, Bool, List (String, List Type, Type, Bool, List (EffectArm, ArmClass)))) = cell Nil;
             forEach(handledList, entry -> {
                 let (effId, effTargs) = entry;
                 let effAtomTy = composeTypes(Cons(TyCon(effId), effTargs));
@@ -2096,11 +2435,12 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
                     Some(einfo) -> {
                         let sub = buildPairMap(einfo.eiTypeParams, effTargs);
                         let effHasL2 = cell false;
-                        let opSpecsRev: Cell (List (List Type, Type, List (EffectArm, ArmClass))) = cell Nil;
+                        let opSpecsRev: Cell (List (String, List Type, Type, Bool, List (EffectArm, ArmClass))) = cell Nil;
                         forEach(einfo.eiOps, (opInfo: EffectOpInfo) -> {
                             let instParamTys = listMap(opInfo.eoiParamTys, t -> applyExplicitSubst(t, sub));
                             let instRetTy = applyExplicitSubst(opInfo.eoiRetTy, sub);
                             let isNeverOp = typesEqual(opInfo.eoiRetTy, TyCon("Never"));
+                            let opHasL2 = cell isNeverOp;
                             if (isNeverOp) effHasL2 <- true;
                             let opArms = listFilter(effArms, (ea: EffectArm) -> ea.eaEffName == effId && ea.eaOpName == opInfo.eoiName);
                             let rwRev: Cell (List (EffectArm, ArmClass)) = cell Nil;
@@ -2112,6 +2452,7 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
                                     Ok(AcL1(sf)) -> rwRev <- Cons((ea, AcL1(sf)), @rwRev),
                                     Ok(AcL2(rf)) -> {
                                         effHasL2 <- true;
+                                        opHasL2 <- true;
                                         rwRev <- Cons((ea, AcL2(rf)), @rwRev)
                                     },
                                     Ok(AcL3OneShot) -> {
@@ -2125,7 +2466,7 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
                                     Err(emsg) -> setKCtxErrOnce(ctx, emsg),
                                 }
                             );
-                            opSpecsRev <- Cons((instParamTys, instRetTy, listRev(@rwRev)), @opSpecsRev)
+                            opSpecsRev <- Cons((opInfo.eoiName, instParamTys, instRetTy, @opHasL2, listRev(@rwRev)), @opSpecsRev)
                         });
                         if (@effHasL2) handlerHasL2 <- true;
                         effSpecsRev <- Cons((effId, effAtomTy, @effHasL2, listRev(@opSpecsRev)), @effSpecsRev)
@@ -2135,6 +2476,7 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
 
             let isL3 = @handlerHasL3;
             let isL2 = !isL3 && @handlerHasL2;
+            let effSpecs = listRev(@effSpecsRev);
             let isSimpleArm = (ea: EffectArm) ->
                 (match ea.eaGuard { None -> true, Some(_) -> false })
                 && all(ea.eaArgPats, p -> match p { PatVar(_, _) -> true, PatWild -> true, _ -> false });
@@ -2188,13 +2530,13 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
             if (isL3) {
                 let evTermsRev: Cell (List TaggedTerm) = cell Nil;
                 let handledAtomTysRev: Cell (List Type) = cell Nil;
-                forEach(listRev(@effSpecsRev), espec -> {
+                forEach(effSpecs, espec -> {
                     let (effId, effAtomTy, _, opSpecs) = espec;
                     handledAtomTysRev <- Cons(effAtomTy, @handledAtomTysRev);
                     let opTermsRev: Cell (List TaggedTerm) = cell Nil;
                     let opTermTysRev: Cell (List Type) = cell Nil;
                     forEach(opSpecs, ospec -> {
-                        let (instParamTys, instRetTy, rwArms) = ospec;
+                        let (_, instParamTys, instRetTy, _, rwArms) = ospec;
                         let allL1 = all(rwArms, pair -> match pair { (_, AcL1(_)) -> true, _ -> false });
                         if (allL1) {
                             let rwForms = listMap(rwArms, pair -> {
@@ -2245,55 +2587,268 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
                 let handleL3Scm = scmArr(outerEff, Cons(scrutThunkTy, Cons(valHandlerTy, listRev(@handledAtomTysRev))), matchResTy);
                 tmDir(form.pos, tform, "$eff$handle_l3", handleL3Scm, Cons(scrutThunkTm, Cons(valHandlerTm, listRev(@evTermsRev))))
             } else {
-            let buildEvTerms = () -> {
-                let evTermsRev: Cell (List TaggedTerm) = cell Nil;
-                let handledAtomTysRev: Cell (List Type) = cell Nil;
-                forEach(listRev(@effSpecsRev), espec -> {
-                    let (effId, effAtomTy, effIsL2, opSpecs) = espec;
-                    handledAtomTysRev <- Cons(effAtomTy, @handledAtomTysRev);
-                    let opClsTermsRev: Cell (List TaggedTerm) = cell Nil;
-                    let opFnTysRev: Cell (List Type) = cell Nil;
-                    forEach(opSpecs, ospec -> {
-                        let (instParamTys, instRetTy, rwArms) = ospec;
-                        let opFnTy = TyArr(TyVoid, outerEff, instParamTys, instRetTy);
-                        opFnTysRev <- Cons(opFnTy, @opFnTysRev);
-                        let rwForms = listMap(rwArms, pair -> {
-                            let (ea, cls) = pair;
-                            (ea, match cls { AcL1(sf) -> sf, AcL2(rf) -> rf, _ -> ea.eaBody })
-                        });
-                        let (lamParams, lamBodyForm, lamPos) = lowerL12OpBody(instParamTys, instRetTy, rwForms);
-                        opClsTermsRev <- Cons(liftLambdaClosure(ctx, lamPos, opFnTy, "eff_op", lamParams, lamBodyForm), @opClsTermsRev)
+            // Wave E1 Pillar 1: Direct Lexical L2 -> SSA `TmJoin` / `TmJump` (zero `$EffRes`,
+            // zero `$EffSlot`, zero `Cell`, zero closures, full LIFO `defer` via `resolveCtrlAndFloat`).
+            let directL2ResOpt: Option TaggedTerm =
+                if (!isL2 || match effSpecs { Nil -> true, _ -> false }) None
+                else {
+                    let handledEffIds = listMap(effSpecs, espec -> { let (eid, _, _, _) = espec; eid });
+                    let handledOpNamesRev: Cell (List String) = cell Nil;
+                    forEach(effSpecs, espec -> {
+                        let (eid, _, _, opSpecs) = espec;
+                        forEach(opSpecs, ospec -> {
+                            let (opNm, _, _, _, _) = ospec;
+                            handledOpNamesRev <- Cons(eid + "." + opNm, @handledOpNamesRev)
+                        })
                     });
-                    let mkPrefix = if (effIsL2) "$eff$mk_l2$" else "$eff$mk$";
-                    evTermsRev <- Cons(tmDir(form.pos, ScmMono(effAtomTy), mkPrefix + effId, scmArr(outerEff, listRev(@opFnTysRev), effAtomTy), listRev(@opClsTermsRev)), @evTermsRev)
-                });
-                (listRev(@evTermsRev), listRev(@handledAtomTysRev))
-            };
-            let (evTerms, handledAtomTys) =
-                if (isL2) withExtendedLocals(ctx, [(pidVarName, ScmMono(TyCon("Int"))), (slotVarName, ScmMono(slotTy))], buildEvTerms)
-                else buildEvTerms();
-            let scrutThunkTy = TyArr(TyVoid, innerEff, Nil, scrutTy);
-            let scrutThunkTm = liftLambdaClosure(ctx, scrut.pos, scrutThunkTy, "eff_scrut", Nil, scrut);
-            if (!isL2) {
-                let handleTerm = tmDir(form.pos, ScmMono(scrutTy), "$eff$handle", scmArr(outerEff, Cons(scrutThunkTy, handledAtomTys), scrutTy), Cons(scrutThunkTm, evTerms));
-                match valArms { Nil -> handleTerm, _ -> tmMatch(form.pos, tform, handleTerm, transformMatchArmsCore(ctx, scrutTy, valArms)) }
-            } else {
-                let pidTm = tmVar(form.pos, TyCon("Int"), pidVarName);
-                let slotTm = tmVar(form.pos, slotTy, slotVarName);
-                let slotScrutTy = TyComp(TyCon("$EffSlot"), scrutTy);
-                let runScm = scmArr(outerEff, Cons(TyCon("Int"), Cons(slotTy, Cons(scrutThunkTy, handledAtomTys))), slotScrutTy);
-                let runTerm = tmDir(form.pos, ScmMono(slotScrutTy), "$eff$handle_l2_run", runScm, Cons(pidTm, Cons(slotTm, Cons(scrutThunkTm, evTerms))));
-                let okValNm = ".eff_ok_" + intToStr(kUnique(ctx));
-                let okValVar = tmVar(form.pos, scrutTy, okValNm);
-                let okArmBody = match valArms { Nil -> okValVar, _ -> tmMatch(form.pos, tform, okValVar, transformMatchArmsCore(ctx, scrutTy, valArms)) };
-                let abortArmBody = tmDir(form.pos, tform, "$eff$slot_take_call", scmArr(outerEff, [slotTy], matchResTy), [slotTm]);
-                let dispatchTm = tmMatch(form.pos, tform, runTerm, [
-                    arm(PatCtor("$EffSlotFull", [PatVar(okValNm, form.pos)]), okArmBody),
-                    arm(PatCtor("$EffSlotEmpty", Nil), abortArmBody),
-                ]);
-                let promptInit = tmDirArr(form.pos, "$eff$prompt_id", Nil, TyCon("Int"), Nil);
-                let slotInit = tmDirArr(form.pos, "$eff$slot_new", Nil, slotTy, Nil);
-                tmLetS(form.pos, vd(pidVarName, TyCon("Int")), promptInit, tmLetS(form.pos, vd(slotVarName, slotTy), slotInit, dispatchTm))
+                    let handledOpNames = listRev(@handledOpNamesRev);
+                    if (!canLowerDirectL2Scrut(handledEffIds, handledOpNames, scrut)) None
+                    else {
+                        let scrutBindersOpt: Cell (Option (List String)) = cell None;
+                        let getScrutBinders = () -> match @scrutBindersOpt {
+                            Some(bs) -> bs,
+                            None -> {
+                                let acc: Cell (List String) = cell Nil;
+                                collectFormBoundNames(scrut, acc);
+                                let bs = @acc;
+                                scrutBindersOpt <- Some(bs);
+                                bs
+                            },
+                        };
+                        let directOk = cell true;
+                        let directOpMap: Map String DirectL2OpRewrite = mapNew();
+                        let directExitsRev: Cell (List DirectL2ExitSpec) = cell Nil;
+                        forEach(effSpecs, espec -> if (@directOk) {
+                            let (eid, _, _, opSpecs) = espec;
+                            forEach(opSpecs, ospec -> if (@directOk) {
+                                let (opNm, instParamTys, instRetTy, _, rwArms) = ospec;
+                                let fullOpNm = eid + "." + opNm;
+                                let allPureAbort = match rwArms {
+                                    Nil -> false,
+                                    _ -> all(rwArms, pair -> {
+                                        let (ea, cls) = pair;
+                                        isPureAbortL2Arm(ea, cls) && match ea.eaGuard { None -> true, Some(_) -> false }
+                                    }),
+                                };
+                                if (allPureAbort) {
+                                    let payTy = packedPayloadTy(instParamTys);
+                                    let key = "$l2$" + intToStr(kUnique(ctx));
+                                    let jnm = freshJp(ctx, "l2");
+                                    let rawAbortForms = listMap(rwArms, pair -> { let (ea, _) = pair; (ea, ea.eaBody) });
+                                    let (lamParams, lamBodyForm, lamPos) = lowerL12OpBody(instParamTys, matchResTy, rawAbortForms);
+                                    directExitsRev <- Cons(DirectL2ExitSpec {
+                                        dl2Key: key,
+                                        dl2JoinName: jnm,
+                                        dl2PayTy: payTy,
+                                        dl2ParamTys: instParamTys,
+                                        dl2ArmParams: lamParams,
+                                        dl2ArmBodyForm: lamBodyForm,
+                                        dl2Span: lamPos,
+                                    }, @directExitsRev);
+                                    mapInsert(directOpMap, fullOpNm, Dl2Abort(key, payTy))
+                                } else match rwArms {
+                                    Cons((ea0, AcL1(sf)), Nil) if (isSimpleArm(ea0) && formNodesWithin(sf, 32)) -> {
+                                        let (lamParams, lamBodyForm, _) = lowerL12OpBody(instParamTys, instRetTy, [(ea0, sf)]);
+                                        let pNames = listMap(lamParams, (p: VarDecl) -> p.vname);
+                                        if (formHasNoCapturedFreeVars(getScrutBinders(), pNames, lamBodyForm)) {
+                                            mapInsert(directOpMap, fullOpNm, Dl2Inline(lamParams, lamBodyForm))
+                                        } else {
+                                            directOk <- false
+                                        }
+                                    },
+                                    Cons((ea0, AcL2(mf)), Nil) if (isSimpleArm(ea0) && formNodesWithin(mf, 40)) -> {
+                                        let (lamParams, _, _) = lowerL12OpBody(instParamTys, instRetTy, [(ea0, mf)]);
+                                        let pNames = listMap(lamParams, (p: VarDecl) -> p.vname);
+                                        if (formHasNoCapturedFreeVars(getScrutBinders(), pNames, mf)) {
+                                            let payTy = packedPayloadTy(instParamTys);
+                                            let aliasParams = listMap(lamParams, (p: VarDecl) ->
+                                                VarDecl { vname: ".l2p_" + intToStr(kUnique(ctx)), vscm: p.vscm }
+                                            );
+                                            let mixOk = cell true;
+                                            let rwMf = rewriteMixedAbortsToExits(
+                                                ctx, mf, slotVarName, pidVarName, lamParams, aliasParams, instParamTys, payTy, Nil, directExitsRev, mixOk
+                                            );
+                                            if (@mixOk) {
+                                                let bindOrigRev: Cell (List (VarDecl, Form)) = cell Nil;
+                                                forEachZip(lamParams, aliasParams, (origP: VarDecl, aliasP: VarDecl) ->
+                                                    bindOrigRev <- Cons((origP, Form { pos: ea0.eaPos, ty: aliasP.vscm, annot: None, node: ExVar(aliasP.vname) }), @bindOrigRev)
+                                                );
+                                                let wrappedMf = foldl(@bindOrigRev, rwMf, (acc, pair) -> {
+                                                    let (origP, aliasRef) = pair;
+                                                    Form { pos: ea0.eaPos, ty: rwMf.ty, annot: None, node: ExLet(origP, aliasRef, acc) }
+                                                });
+                                                mapInsert(directOpMap, fullOpNm, Dl2Inline(aliasParams, wrappedMf))
+                                            } else directOk <- false
+                                        } else {
+                                            directOk <- false
+                                        }
+                                    },
+                                    _ -> directOk <- false,
+                                }
+                            })
+                        });
+                        if (!@directOk) None
+                        else {
+                            let rwScrut = rewriteDirectL2ScrutForm(ctx, directOpMap, handledEffIds, scrut);
+                            let tScrut = transformForm(ctx, rwScrut);
+                            let exitSpecs = listRev(@directExitsRev);
+                            let targets = listMap(exitSpecs, (es: DirectL2ExitSpec) -> CtrlTarget {
+                                ctPlaceholder: "$ctrl$exit$" + es.dl2Key,
+                                ctTarget: es.dl2JoinName,
+                                ctParamTys: [es.dl2PayTy],
+                            });
+                            let floated = match valArms {
+                                Nil -> resolveCtrlAndFloat(ctx, tScrut, targets, tform, true, false, v -> v),
+                                _ -> resolveCtrlAndFloat(ctx, tScrut, targets, tform, false, false, v ->
+                                    tmMatch(form.pos, tform, v, transformMatchArmsCore(ctx, scrutTy, valArms))
+                                ),
+                            };
+                            let wrapped = foldl(exitSpecs, floated, (acc, es: DirectL2ExitSpec) ->
+                                if (!termHasJumpIn(acc, [es.dl2JoinName])) acc
+                                else {
+                                    let pName = ".jp_l2p_" + intToStr(kUnique(ctx));
+                                    let pVar = tmVar(es.dl2Span, es.dl2PayTy, pName);
+                                    let jBody = lowerPackedArmBody(ctx, es.dl2Span, tform, pVar, es.dl2ArmParams, es.dl2ArmBodyForm);
+                                    tmJoin(es.dl2Span, tform, es.dl2JoinName, [vd(pName, es.dl2PayTy)], jBody, false, None, acc)
+                                }
+                            );
+                            Some(wrapped)
+                        }
+                    }
+                };
+            match directL2ResOpt {
+                Some(directTm) -> directTm,
+                None -> {
+                    // Wave E1 Pillar 2: Single pure-abort op L2 handlers store the raw op payload
+                    // directly in `Cell ($EffSlot payTy)` via `$eff$abort_val` / `$eff$slot_take_val`
+                    // (zero abort thunk closure allocation & zero indirect thunk call).
+                    let l2OpCount = cell 0;
+                    let singleAbortOpOpt: Cell (Option (String, String, List Type, Type, List (EffectArm, ArmClass))) = cell None;
+                    if (isL2) {
+                        forEach(effSpecs, espec -> {
+                            let (eid, _, _, opSpecs) = espec;
+                            forEach(opSpecs, ospec -> {
+                                let (opNm, instParamTys, instRetTy, opHasL2, rwArms) = ospec;
+                                if (opHasL2) {
+                                    l2OpCount <- @l2OpCount + 1;
+                                    let allPureAbort = match rwArms {
+                                        Nil -> false,
+                                        _ -> all(rwArms, pair -> {
+                                            let (ea, cls) = pair;
+                                            isPureAbortL2Arm(ea, cls) && match ea.eaGuard { None -> true, Some(_) -> false }
+                                        }),
+                                    };
+                                    if (allPureAbort) {
+                                        singleAbortOpOpt <- Some((eid, opNm, instParamTys, instRetTy, rwArms))
+                                    }
+                                }
+                            })
+                        })
+                    };
+                    let directValSlotOpt =
+                        if (isL2 && @l2OpCount == 1) @singleAbortOpOpt
+                        else None;
+                    let effSlotTy = match directValSlotOpt {
+                        Some((_, _, abParamTys, _, _)) -> TyComp(TyCon("Cell"), TyComp(TyCon("$EffSlot"), packedPayloadTy(abParamTys))),
+                        None -> slotTy,
+                    };
+                    let buildEvTerms = () -> {
+                        let evTermsRev: Cell (List TaggedTerm) = cell Nil;
+                        let handledAtomTysRev: Cell (List Type) = cell Nil;
+                        forEach(effSpecs, espec -> {
+                            let (effId, effAtomTy, effIsL2, opSpecs) = espec;
+                            handledAtomTysRev <- Cons(effAtomTy, @handledAtomTysRev);
+                            let opClsTermsRev: Cell (List TaggedTerm) = cell Nil;
+                            let opFnTysRev: Cell (List Type) = cell Nil;
+                            forEach(opSpecs, ospec -> {
+                                let (opNm, instParamTys, instRetTy, _, rwArms) = ospec;
+                                match directValSlotOpt {
+                                    Some((abEid, abOpNm, _, _, _)) if (abEid == effId && abOpNm == opNm) -> {
+                                        let payTy = packedPayloadTy(instParamTys);
+                                        let pDeclsRev: Cell (List VarDecl) = cell Nil;
+                                        let pVarsRev: Cell (List Form) = cell Nil;
+                                        let pi = cell 0;
+                                        forEach(instParamTys, pty -> {
+                                            let i = @pi;
+                                            pi <- i + 1;
+                                            let pnm = "$ea_p" + intToStr(i);
+                                            pDeclsRev <- Cons(VarDecl { vname: pnm, vscm: ScmMono(pty) }, @pDeclsRev);
+                                            pVarsRev <- Cons(Form { pos: form.pos, ty: ScmMono(pty), annot: None, node: ExVar(pnm) }, @pVarsRev)
+                                        });
+                                        let payForm = packArgForms(form.pos, payTy, listRev(@pVarsRev));
+                                        let abortValFnTy = TyArr(TyVoid, TyVoid, [effSlotTy, TyCon("Int"), payTy], instRetTy);
+                                        let abortBody = Form {
+                                            pos: form.pos,
+                                            ty: ScmMono(instRetTy),
+                                            annot: None,
+                                            node: ExApply(
+                                                Form { pos: form.pos, ty: ScmMono(abortValFnTy), annot: None, node: ExVar("$eff$abort_val") },
+                                                [
+                                                    Form { pos: form.pos, ty: ScmMono(effSlotTy), annot: None, node: ExVar(slotVarName) },
+                                                    Form { pos: form.pos, ty: ScmMono(TyCon("Int")), annot: None, node: ExVar(pidVarName) },
+                                                    payForm,
+                                                ]
+                                            ),
+                                        };
+                                        let opFnTy = TyArr(TyVoid, tyEffEmpty(), instParamTys, instRetTy);
+                                        opFnTysRev <- Cons(opFnTy, @opFnTysRev);
+                                        opClsTermsRev <- Cons(liftLambdaClosure(ctx, form.pos, opFnTy, "eff_op", listRev(@pDeclsRev), abortBody), @opClsTermsRev)
+                                    },
+                                    _ -> {
+                                        let opFnTy = TyArr(TyVoid, outerEff, instParamTys, instRetTy);
+                                        opFnTysRev <- Cons(opFnTy, @opFnTysRev);
+                                        let rwForms = listMap(rwArms, pair -> {
+                                            let (ea, cls) = pair;
+                                            (ea, match cls { AcL1(sf) -> sf, AcL2(rf) -> rf, _ -> ea.eaBody })
+                                        });
+                                        let (lamParams, lamBodyForm, lamPos) = lowerL12OpBody(instParamTys, instRetTy, rwForms);
+                                        opClsTermsRev <- Cons(liftLambdaClosure(ctx, lamPos, opFnTy, "eff_op", lamParams, lamBodyForm), @opClsTermsRev)
+                                    },
+                                }
+                            });
+                            let mkPrefix = if (effIsL2) "$eff$mk_l2$" else "$eff$mk$";
+                            evTermsRev <- Cons(tmDir(form.pos, ScmMono(effAtomTy), mkPrefix + effId, scmArr(outerEff, listRev(@opFnTysRev), effAtomTy), listRev(@opClsTermsRev)), @evTermsRev)
+                        });
+                        (listRev(@evTermsRev), listRev(@handledAtomTysRev))
+                    };
+                    let (evTerms, handledAtomTys) =
+                        if (isL2) withExtendedLocals(ctx, [(pidVarName, ScmMono(TyCon("Int"))), (slotVarName, ScmMono(effSlotTy))], buildEvTerms)
+                        else buildEvTerms();
+                    let scrutThunkTy = TyArr(TyVoid, innerEff, Nil, scrutTy);
+                    let scrutThunkTm = liftLambdaClosure(ctx, scrut.pos, scrutThunkTy, "eff_scrut", Nil, scrut);
+                    if (!isL2) {
+                        let handleTerm = tmDir(form.pos, ScmMono(scrutTy), "$eff$handle", scmArr(outerEff, Cons(scrutThunkTy, handledAtomTys), scrutTy), Cons(scrutThunkTm, evTerms));
+                        match valArms { Nil -> handleTerm, _ -> tmMatch(form.pos, tform, handleTerm, transformMatchArmsCore(ctx, scrutTy, valArms)) }
+                    } else {
+                        let pidTm = tmVar(form.pos, TyCon("Int"), pidVarName);
+                        let slotTm = tmVar(form.pos, effSlotTy, slotVarName);
+                        let slotScrutTy = TyComp(TyCon("$EffSlot"), scrutTy);
+                        let runScm = scmArr(outerEff, Cons(TyCon("Int"), Cons(effSlotTy, Cons(scrutThunkTy, handledAtomTys))), slotScrutTy);
+                        let runTerm = tmDir(form.pos, ScmMono(slotScrutTy), "$eff$handle_l2_run", runScm, Cons(pidTm, Cons(slotTm, Cons(scrutThunkTm, evTerms))));
+                        let okValNm = ".eff_ok_" + intToStr(kUnique(ctx));
+                        let okValVar = tmVar(form.pos, scrutTy, okValNm);
+                        let okArmBody = match valArms { Nil -> okValVar, _ -> tmMatch(form.pos, tform, okValVar, transformMatchArmsCore(ctx, scrutTy, valArms)) };
+                        let abortArmBody = match directValSlotOpt {
+                            Some((_, _, abParamTys, _, abRwArms)) -> {
+                                let payTy = packedPayloadTy(abParamTys);
+                                let payValNm = ".eff_pay_" + intToStr(kUnique(ctx));
+                                let takeVal = tmDirArr(form.pos, "$eff$slot_take_val", [effSlotTy], payTy, [slotTm]);
+                                let rawAbortForms = listMap(abRwArms, pair -> { let (ea, _) = pair; (ea, ea.eaBody) });
+                                let (lamParams, lamBodyForm, lamPos) = lowerL12OpBody(abParamTys, matchResTy, rawAbortForms);
+                                let payVar = tmVar(form.pos, payTy, payValNm);
+                                tmLetS(form.pos, vd(payValNm, payTy), takeVal, lowerPackedArmBody(ctx, lamPos, tform, payVar, lamParams, lamBodyForm))
+                            },
+                            None -> tmDir(form.pos, tform, "$eff$slot_take_call", scmArr(outerEff, [effSlotTy], matchResTy), [slotTm]),
+                        };
+                        let dispatchTm = tmMatch(form.pos, tform, runTerm, [
+                            arm(PatCtor("$EffSlotFull", [PatVar(okValNm, form.pos)]), okArmBody),
+                            arm(PatCtor("$EffSlotEmpty", Nil), abortArmBody),
+                        ]);
+                        let promptInit = tmDirArr(form.pos, "$eff$prompt_id", Nil, TyCon("Int"), Nil);
+                        let slotInit = tmDirArr(form.pos, "$eff$slot_new", Nil, effSlotTy, Nil);
+                        tmLetS(form.pos, vd(pidVarName, TyCon("Int")), promptInit, tmLetS(form.pos, vd(slotVarName, effSlotTy), slotInit, dispatchTm))
+                    }
+                },
             }
             }
         },
