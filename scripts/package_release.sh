@@ -68,6 +68,7 @@ package_one() {
     cp "$bin_path" "$stage_root/bin/sidra${pkg_ext}"
     chmod 0755 "$stage_root/bin/sidra${pkg_ext}" || true
     cp "$rt_path" "$stage_root/lib/libsidra_runtime.a"
+    printf '%s\n' "${VERSION#v}" > "$stage_root/lib/VERSION"
     bc_lib="$BUILD_DIR/libsidra_runtime_bc.a"
     bc_meta="$BUILD_DIR/libsidra_runtime_bc.meta"
     meta_os="$pkg_os"

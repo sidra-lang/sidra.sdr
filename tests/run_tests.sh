@@ -2787,11 +2787,23 @@ if ! grep -q "Cannot derive method 'describe' of concept 'Bad': parameter #2 has
 fi
 
 # 31. Agent Tooling: `sidra version` / `--version` / `-V`, `sidra guide`, `sidra doc`, `sidra check` (--json), & `file:line:col` Caret Diagnostics
+EXPECTED_VER="$("$PYTHON" -c 'import re, pathlib; s = pathlib.Path("src/sidra.sdr").read_text(encoding="utf-8"); m = re.search(r"def sidraVersionString\(\): String = \{.*?None -> \"([^\"]+)\"", s, re.S); print(m.group(1))')"
 VER_LONG="$("$SIDRA_BIN" --version)"
 VER_SHORT="$("$SIDRA_BIN" -V)"
 VER_SUB="$("$SIDRA_BIN" version)"
-if [ "$VER_LONG" != "sidra 0.9.0" ] || [ "$VER_SHORT" != "sidra 0.9.0" ] || [ "$VER_SUB" != "sidra 0.9.0" ]; then
-    echo "FAIL [sidra_version]: expected 'sidra 0.9.0' for --version/-V/version, got '$VER_LONG' / '$VER_SHORT' / '$VER_SUB'" >&2
+if [ "$VER_LONG" != "sidra $EXPECTED_VER" ] || [ "$VER_SHORT" != "sidra $EXPECTED_VER" ] || [ "$VER_SUB" != "sidra $EXPECTED_VER" ]; then
+    echo "FAIL [sidra_version]: expected 'sidra $EXPECTED_VER' for --version/-V/version, got '$VER_LONG' / '$VER_SHORT' / '$VER_SUB'" >&2
+    exit 1
+fi
+T31_PKG_DIR="$TMP_DIR/t31_ver_pkg"
+mkdir -p "$T31_PKG_DIR/bin" "$T31_PKG_DIR/lib"
+cp "$SIDRA_BIN" "$T31_PKG_DIR/bin/sidra$EXE_EXT"
+printf 'v0.10.0-test\n' > "$T31_PKG_DIR/lib/VERSION"
+PVER_LONG="$("$T31_PKG_DIR/bin/sidra$EXE_EXT" --version)"
+PVER_SHORT="$("$T31_PKG_DIR/bin/sidra$EXE_EXT" -V)"
+PVER_SUB="$("$T31_PKG_DIR/bin/sidra$EXE_EXT" version)"
+if [ "$PVER_LONG" != "sidra 0.10.0-test" ] || [ "$PVER_SHORT" != "sidra 0.10.0-test" ] || [ "$PVER_SUB" != "sidra 0.10.0-test" ]; then
+    echo "FAIL [sidra_packaged_version]: expected 'sidra 0.10.0-test' from lib/VERSION, got '$PVER_LONG' / '$PVER_SHORT' / '$PVER_SUB'" >&2
     exit 1
 fi
 VER_HELP="$("$SIDRA_BIN" version --help)"

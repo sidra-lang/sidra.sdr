@@ -10837,8 +10837,9 @@ pub verified def evaluateAcpConfigConfirm(
     }
 
 verified def strEmptyEqLen(s: String): Bool
-    ensures r -> r == ((s == "") == (strLen(s) == 0))
-= (s == "") == (strLen(s) == 0)
+    ensures r -> r
+= ((s == "") == (strLen(s) == 0)) && (("" == s) == (strLen(s) == 0))
+  && ((s != "") == (strLen(s) != 0)) && (("" != s) == (strLen(s) != 0))
 
 verified def strRefl(s: String): Bool
     ensures r -> r
@@ -10906,6 +10907,126 @@ def main(): Void = ()
         ref_by_fn = {o["fn"].split(".")[-1]: o for o in d_ref["obligations"]}
         for name in ("badStrEq", "badStrLitEq", "badEventTag"):
             assert ref_by_fn[name]["verdict"] == "refuted", ref_by_fn[name]
+
+        # Check P1 regression cases: 64/65-byte literal ==/!=, strSlice & strConcat byte relations, and partial-literal fail-closed
+        s64_a = "a" * 64
+        s64_b = "a" * 63 + "b"
+        s65_a = "a" * 65
+        s65_b = "a" * 64 + "b"
+        edge_pos_src = f"""verified def eq64(): Bool
+    ensures r -> r
+= "{s64_a}" == "{s64_a}"
+
+verified def ne64(): Bool
+    ensures r -> r
+= "{s64_a}" != "{s64_b}"
+
+verified def eq65(): Bool
+    ensures r -> r
+= "{s65_a}" == "{s65_a}"
+
+verified def ne65(): Bool
+    ensures r -> r
+= "{s65_a}" != "{s65_b}"
+
+verified def letLongNeEmpty(): Bool
+    ensures r -> r
+= {{
+    let x = "{s65_a}";
+    x != ""
+}}
+
+verified def sliceFullEq(s: String): Bool
+    ensures r -> r
+= strSlice(s, 0, strLen(s)) == s
+
+verified def sliceLitEq(): Bool
+    ensures r -> r
+= strSlice("abcd", 1, 3) == "bc"
+
+verified def concatRightEmpty(a: String): Bool
+    ensures r -> r
+= strConcat(a, "") == a
+
+verified def concatLeftEmpty(b: String): Bool
+    ensures r -> r
+= strConcat("", b) == b
+
+verified def concatLitEq(): Bool
+    ensures r -> r
+= strConcat("ab", "cd") == "abcd"
+
+def main(): Void = ()
+"""
+        edge_pos_p = tmp / "str_edge_pos.sdr"
+        edge_pos_p.write_text(edge_pos_src, encoding="utf-8", newline="\n")
+        env_j1 = dict(os.environ, SIDRA_JOBS="1")
+        env_j4 = dict(os.environ, SIDRA_JOBS="4")
+        r_ep1 = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(edge_pos_p)], env=env_j1)
+        r_ep4 = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(edge_pos_p)], env=env_j4)
+        assert r_ep1.returncode == 0, f"String edge positive tests failed (jobs=1):\n{r_ep1.stdout}\n{r_ep1.stderr}"
+        assert r_ep4.returncode == 0, f"String edge positive tests failed (jobs=4):\n{r_ep4.stdout}\n{r_ep4.stderr}"
+        d_ep1 = json.loads(r_ep1.stdout)
+        d_ep4 = json.loads(r_ep4.stdout)
+        assert d_ep1["ok"] is True and d_ep1["failed"] == 0 and d_ep1["unknown"] == 0, d_ep1
+        assert [(o["fn"], o["kind"], o["verdict"], o["reason"], o.get("logic")) for o in d_ep1["obligations"]] == [
+            (o["fn"], o["kind"], o["verdict"], o["reason"], o.get("logic")) for o in d_ep4["obligations"]
+        ], (d_ep1, d_ep4)
+
+        edge_ref_src = f"""verified def badEq65(): Bool
+    ensures r -> r
+= "{s65_a}" == "{s65_b}"
+
+verified def badNe65(): Bool
+    ensures r -> r
+= "{s65_a}" != "{s65_a}"
+
+verified def badSliceLit(): Bool
+    ensures r -> r
+= strSlice("abcd", 1, 3) == "bd"
+
+verified def badConcatLit(): Bool
+    ensures r -> r
+= strConcat("ab", "cd") == "abce"
+
+def main(): Void = ()
+"""
+        edge_ref_p = tmp / "str_edge_ref.sdr"
+        edge_ref_p.write_text(edge_ref_src, encoding="utf-8", newline="\n")
+        r_er = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(edge_ref_p)])
+        assert r_er.returncode == 1, f"Expected edge refutations:\n{r_er.stdout}\n{r_er.stderr}"
+        d_er = json.loads(r_er.stdout)
+        er_by_fn = {o["fn"].split(".")[-1]: o for o in d_er["obligations"]}
+        for name in ("badEq65", "badNe65", "badSliceLit", "badConcatLit"):
+            assert er_by_fn[name]["verdict"] == "refuted", er_by_fn[name]
+
+        edge_unk_src = f"""verified def letLongEq(): Bool
+    ensures r -> r
+= {{
+    let a = "{s65_a}";
+    let b = "{s65_a}";
+    a == b
+}}
+
+verified def letLongSliceEq(): Bool
+    ensures r -> r
+= {{
+    let a = "{s65_a}";
+    strSlice(a, 0, 1) == "a"
+}}
+
+def main(): Void = ()
+"""
+        edge_unk_p = tmp / "str_edge_unk.sdr"
+        edge_unk_p.write_text(edge_unk_src, encoding="utf-8", newline="\n")
+        r_eu = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(edge_unk_p)])
+        assert r_eu.returncode == 1, f"Expected edge unknowns:\n{r_eu.stdout}\n{r_eu.stderr}"
+        d_eu = json.loads(r_eu.stdout)
+        eu_by_fn = {}
+        for o in d_eu["obligations"]:
+            eu_by_fn.setdefault(o["fn"].split(".")[-1], []).append(o)
+        for name in ("letLongEq", "letLongSliceEq"):
+            assert any(o["verdict"] == "unknown" and o["reason"] == "unmodeled_expr" for o in eu_by_fn[name]), eu_by_fn[name]
 
         # Fail-closed cases: literal String pattern & unmodeled payload operation stay `unknown`
         unk_src = """data Event { Click(String), Close }
