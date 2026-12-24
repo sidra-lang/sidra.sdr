@@ -8695,6 +8695,140 @@ def main(): Void = {
             det_outs.append((dj["ok"], dj["proved"], dj["failed"], dj["unknown"]))
         assert det_outs[0] == det_outs[1], det_outs
 
+        # 11. Round 1 P1-1: `requires` with precondition-bearing call must NOT shift/zip into `auto_summary`
+        r, d = verify_json("r1_p1_1_req_zip", """
+def idPos(y: Int): Int
+    requires y >= 0
+    ensures r -> r >= 0
+= y
+def h1(x: Int, y: Int): Int
+    requires idPos(y) >= 0
+= x
+verified def badOob3(arr: ImmArray Int, x: Int, y: Int): Int
+    requires immArrayLen(arr) > 0 && y >= 0
+= immArrayGet(arr, h1(x, y))
+def main(): Void = ()
+""")
+        assert r.returncode == 1 and any(o["kind"] == "bounds" and o["verdict"] == "refuted" for o in d["obligations"]), d
+
+        # 12. Round 1 P1-2: unproved `assert` & out-of-domain callee `ensures` must NOT produce auto-summaries
+        r, d = verify_json("r1_p1_2_assert", """
+def trustAssert(x: Int): Int = {
+    assert(x >= 0);
+    x
+}
+def wrapAssert(x: Int): Int = trustAssert(x)
+verified def badOob(arr: ImmArray Int, x: Int): Int
+    requires immArrayLen(arr) > 0
+= immArrayGet(arr, wrapAssert(x))
+def main(): Void = ()
+""")
+        assert r.returncode == 1 and any(o["kind"] == "bounds" and o["verdict"] == "refuted" for o in d["obligations"]), d
+
+        r, d = verify_json("r1_p1_2_dead_callee", """
+verified def dead(): Int
+    requires false
+    ensures r -> false
+= 0
+def viaDead(x: Int): Int = {
+    let _ = dead();
+    x
+}
+def wrapDead(x: Int): Int = viaDead(x)
+verified def badOob2(arr: ImmArray Int, x: Int): Int
+    requires immArrayLen(arr) > 0
+= immArrayGet(arr, wrapDead(x))
+def main(): Void = ()
+""")
+        assert r.returncode == 1 and any(o["kind"] == "bounds" and o["verdict"] == "refuted" for o in d["obligations"]), d
+
+        # 13. Round 1 P1-3: `--verified-opt -O2` invalidates stale summaries when callee fails verification
+        vopt_bad_sdr = tmp / "r1_p1_3_vopt_bad.sdr"
+        vopt_bad_sdr.write_text("""
+use std.str.intToStr
+def bad(x: Int): Int
+    ensures r -> r >= 0
+= x
+def wrap1(x: Int): Int = bad(x)
+def wrap2(x: Int): Int = wrap1(x)
+def readIdx(arr: ImmArray Int, x: Int): Int = immArrayGet(arr, wrap2(x))
+def main(): Void = {
+    let a = arrayFreeze(arrayNew(4, 7));
+    printLn(intToStr(readIdx(a, -1)))
+}
+""", encoding="utf-8", newline="\n")
+        vopt_bad_ll = tmp / "r1_p1_3_vopt_bad.ll"
+        r_ir = run([sidra, "build", "--no-project", "--verified-opt", "--runtime", runtime, "-e", "-o", str(vopt_bad_ll), str(vopt_bad_sdr)])
+        assert r_ir.returncode == 0, (r_ir.stdout, r_ir.stderr)
+        read_ir = fn_ir_block(vopt_bad_ll.read_text(encoding="utf-8"), "readIdx")
+        assert "sdr_bounds_fail" in read_ir, read_ir
+        vopt_bad_bin = tmp / "r1_p1_3_vopt_bad"
+        r_b = run([sidra, "build", "--no-project", "--verified-opt", "--runtime", runtime, "-O2", "-o", str(vopt_bad_bin), str(vopt_bad_sdr)])
+        assert r_b.returncode == 0, (r_b.stdout, r_b.stderr)
+        r_run = run([str(vopt_bad_bin)])
+        assert r_run.returncode != 0, (r_run.returncode, r_run.stdout, r_run.stderr)
+
+        # 14. Round 1 P2-1: loop body with unproved `assert(@i >= 0)` at `n == Int64.max` must NOT misreport proved
+        r, d = verify_json("r1_p2_1_loop_assert", """
+verified def wrapLoop(n: Int): Int
+    requires n >= 0
+    ensures r -> r >= 0
+= {
+    let i = cell 0;
+    while (@i < n) {
+        i <- @i + 2;
+        assert(@i >= 0)
+    };
+    @i
+}
+def main(): Void = ()
+""")
+        assert r.returncode == 1 and not d["ok"], d
+        assert not any(o["kind"] == "decreases" and o["verdict"] == "proved" for o in d["obligations"]), d
+
+        # 15. Round 1 Nit-3 boundary tests: Int64.max/min `<=`/`>=`, Int32 loop, `continue` without step
+        r, d = verify_json("r1_boundaries", """
+verified def leMaxSafe(): Int = {
+    let i = cell 0;
+    let maxI = 9223372036854775807;
+    while (@i <= maxI) {
+        i <- @i + 1
+    };
+    @i
+}
+verified def geMinSafe(): Int = {
+    let i = cell 0;
+    let minI = -9223372036854775807 - 1;
+    while (@i >= minI) {
+        i <- @i - 1
+    };
+    @i
+}
+verified def i32Loop(n: Int32): Int32
+    requires n >= 0i32 && n <= 100i32
+    ensures r -> r == n
+= {
+    let i = cell 0i32;
+    while (@i < n) {
+        i <- @i + 1i32
+    };
+    @i
+}
+verified def continueNoStep(n: Int, flag: Bool): Int
+    requires n >= 0
+= {
+    let i = cell 0;
+    while (@i < n) {
+        if (flag) continue;
+        i <- @i + 1
+    };
+    @i
+}
+def main(): Void = ()
+""")
+        assert r.returncode == 0 and d["ok"] and d["failed"] == 0 and d["unknown"] == 0, d
+        assert not any(o["fn"] == "continueNoStep" and o["kind"] == "decreases" for o in d["obligations"]), d
+
     print("PASS [verify_v3_auto_infer]: monotonic loop invariant/decreases & private helper auto-summaries verified")
 
 

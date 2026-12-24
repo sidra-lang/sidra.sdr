@@ -1985,7 +1985,9 @@ def evalContractIntrinsic(
                         )
                     };
                     match cv {
-                        Some(cs) -> (stWithPath(st1, cs), Some("#x00000000")),
+                        Some(cs) ->
+                            if (isAssert && !emitObs) (st1, Some("#x00000000"))
+                            else (stWithPath(st1, cs), Some("#x00000000")),
                         None -> (st1, Some("#x00000000")),
                     }
                 },
@@ -2319,31 +2321,35 @@ def assumeCalleeEnsures(
     initSt: SymState,
     calleeVars: List (String, SmtSymKind),
     ensuresList: List EnsClause,
-    resBind: SmtSymKind
-): SymState = {
-    let nested = @ctx.vcAssumeDepth > 0 || match ctx.vcUnfoldStack { Nil -> false, _ -> true };
-    let callEnsCtx = ctxWithOldState(ctx, Some(calleeSt));
-    foldl(ensuresList, initSt, (sCur: SymState, ec: EnsClause) ->
-        // Only discard additional assumptions. Direct contracts and
-        // verifySingleFn's own postcondition checks remain mandatory.
-        if (nested && !canExpand(ctx)) sCur
-        else {
-            if (nested) ctx.vcUnfoldFuel <- @ctx.vcUnfoldFuel - 1;
-            let ensVars = match ec.ecBind {
-                Some(bname) -> assocSet(calleeVars, bname, resBind),
-                None -> calleeVars,
-            };
-            let ensSt = stWithHeapFrom(sCur, stAfterMut, ensVars, sCur.stDecls, sCur.stPath);
-            ctx.vcAssumeDepth <- @ctx.vcAssumeDepth + 1;
-            let (stEnsOut, evOpt) = evalTerm(callEnsCtx, ensSt, ec.ecExpr, false);
-            ctx.vcAssumeDepth <- @ctx.vcAssumeDepth - 1;
-            let nextPath = match evOpt {
-                Some(es) -> Cons(es, stEnsOut.stPath),
-                None -> stEnsOut.stPath,
-            };
-            stWithHeapFrom(stEnsOut, stAfterMut, stAfterMut.stVars, stEnsOut.stDecls, nextPath)
-        }
-    )
+    resBind: SmtSymKind,
+    domGuardOpt: Option String
+): SymState = match domGuardOpt {
+    None -> initSt,
+    Some(domG) -> {
+        let nested = @ctx.vcAssumeDepth > 0 || match ctx.vcUnfoldStack { Nil -> false, _ -> true };
+        let callEnsCtx = ctxWithOldState(ctx, Some(calleeSt));
+        foldl(ensuresList, initSt, (sCur: SymState, ec: EnsClause) ->
+            // Only discard additional assumptions. Direct contracts and
+            // verifySingleFn's own postcondition checks remain mandatory.
+            if (nested && !canExpand(ctx)) sCur
+            else {
+                if (nested) ctx.vcUnfoldFuel <- @ctx.vcUnfoldFuel - 1;
+                let ensVars = match ec.ecBind {
+                    Some(bname) -> assocSet(calleeVars, bname, resBind),
+                    None -> calleeVars,
+                };
+                let ensSt = stWithHeapFrom(sCur, stAfterMut, ensVars, sCur.stDecls, sCur.stPath);
+                ctx.vcAssumeDepth <- @ctx.vcAssumeDepth + 1;
+                let (stEnsOut, evOpt) = evalTerm(callEnsCtx, ensSt, ec.ecExpr, false);
+                ctx.vcAssumeDepth <- @ctx.vcAssumeDepth - 1;
+                let nextPath = match evOpt {
+                    Some(es) -> Cons(guardImplies(domG, es), stEnsOut.stPath),
+                    None -> stEnsOut.stPath,
+                };
+                stWithHeapFrom(stEnsOut, stAfterMut, stAfterMut.stVars, stEnsOut.stDecls, nextPath)
+            }
+        )
+    },
 }
 def allocSymVec(ctx: VerifyCtx, st: SymState, label: String, vecTy: Type): (SymState, String) = {
     let loc = freshLoc(ctx, label);
@@ -3675,7 +3681,14 @@ def evalUserOrUnknownCallDir(
                                         // Suppress `ensures` while evaluating a type invariant on a callee whose parameter
                                         // reaches an active invariant ADT to prevent circular self-proofs.
                                         let ensList = if (hasMutAlias || calleeReachesActiveInv) Nil else callee.fsEnsures;
-                                        let stAfterEns = assumeCalleeEnsures(ctx, calleeSt, stAfterMut, @curCallSt, @calleeVars, ensList, SymModeled(rsym));
+                                        let needDomGuard =
+                                            (!emitObs || ctx.vcInAutoProbe)
+                                            && match callee.fsRequires { Nil -> false, _ -> true }
+                                            && match ensList { Nil -> false, _ -> true };
+                                        let (stEnsIn, ensDomOpt) =
+                                            if (needDomGuard) evalCalleeDomainGuard(@curCallSt)
+                                            else (@curCallSt, Some("true"));
+                                        let stAfterEns = assumeCalleeEnsures(ctx, calleeSt, stAfterMut, stEnsIn, @calleeVars, ensList, SymModeled(rsym), ensDomOpt);
                                         let stFinal = match (callee.fsEnsures, hasMutAlias, calleeReachesActiveInv, provedGateOk, mapGet(ctx.vcAutoSummaries, nm)) {
                                             (Nil, false, false, true, Some(autoSum)) if (!calleeIsPub) -> {
                                                 let (stDomA, domAOpt) = evalCalleeDomainGuard(stAfterEns);
@@ -3692,9 +3705,16 @@ def evalUserOrUnknownCallDir(
                             }
                         },
                         None -> {
-                            // Void or unmodeled return type: STILL assume callee `ensures`
+                            // Void or unmodeled return type: STILL assume callee `ensures` (domain-guarded when `!emitObs || vcInAutoProbe`)
                             let ensList = if (hasMutAlias || calleeReachesActiveInv) Nil else callee.fsEnsures;
-                            (assumeCalleeEnsures(ctx, calleeSt, stAfterMut, stAfterMut, @calleeVars, ensList, SymUnmodeled), None)
+                            let needDomGuard =
+                                (!emitObs || ctx.vcInAutoProbe)
+                                && match callee.fsRequires { Nil -> false, _ -> true }
+                                && match ensList { Nil -> false, _ -> true };
+                            let (stEnsIn, ensDomOpt) =
+                                if (needDomGuard) evalCalleeDomainGuard(stAfterMut)
+                                else (stAfterMut, Some("true"));
+                            (assumeCalleeEnsures(ctx, calleeSt, stAfterMut, stEnsIn, @calleeVars, ensList, SymUnmodeled, ensDomOpt), None)
                         },
                     }
                 }
@@ -5370,20 +5390,14 @@ pub def computeVerifiedSafeFns(
     let blocked = cell (blockedByRecursion(facts, terminationProved));
 
     let allEligible = listRev(@userFnsRev);
-    let optAutoBaseCtx = newVerifyCtx(
-        prog, specs, adtMaps, callGraph, facts,
-        aliasRiskCallees, None, @blocked, session, timeoutMs, true, None
-    );
-    let optAutoSums = inferPrivateAutoSummaries(
-        optAutoBaseCtx, prog, listMap(allEligible, (sp: FnSpec) -> sp.fsName), evalTerm, evalContractTerm
-    );
+    let optAutoSumsCell: Cell (Map String AutoFnSummary) = cell (mapNew());
     let runVerifyOne = (sp: FnSpec) -> {
         let ctx = ctxWithAutoSummaries(
             newVerifyCtx(
                 prog, specs, adtMaps, callGraph, facts,
                 aliasRiskCallees, Some(provedMap), @blocked, session, timeoutMs, true, None
             ),
-            optAutoSums
+            @optAutoSumsCell
         );
         verifySingleFn(ctx, sp);
         flushPendingObligations(ctx);
@@ -5402,7 +5416,22 @@ pub def computeVerifiedSafeFns(
 
     eachWhileNoErr(allEligible, solverErr, runVerifyOne);
 
-    // Second pass for unproved functions whose pure helper callees were proved later in declaration order
+    // P1-3: Infer private helper auto-summaries ONLY from already-`proved` functions
+    // (`vcProvedFns = Some(provedMap)`), never from unverified `fsEnsures`.
+    match @solverErr {
+        Some(_) -> (),
+        None -> {
+            let optAutoBaseCtx = newVerifyCtx(
+                prog, specs, adtMaps, callGraph, facts,
+                aliasRiskCallees, Some(provedMap), @blocked, session, timeoutMs, true, None
+            );
+            optAutoSumsCell <- inferPrivateAutoSummaries(
+                optAutoBaseCtx, prog, listMap(allEligible, (sp: FnSpec) -> sp.fsName), evalTerm, evalContractTerm
+            )
+        },
+    };
+
+    // Second pass for unproved functions whose pure helper callees were proved or summarized
     eachWhileNoErr(allEligible, solverErr, (sp: FnSpec) -> {
         if (!isProved(sp.fsName)) {
             match mapGet(specs, sp.fsName) {
@@ -5412,18 +5441,35 @@ pub def computeVerifiedSafeFns(
         }
     });
 
-    // Downward `CalleeSound` fixed-point (V1): if any function failed verification,
-    // strip its `fsEnsures` from `specs` AND re-verify any proved callers (covering both
-    // `fsEnsures` assumptions and pure helper unfoldings).
+    // Downward `CalleeSound` fixed-point (V1 + P1-3): if any function failed verification,
+    // strip its `fsEnsures` from `specs`, invalidate all `optAutoSums` transitively depending
+    // on it, AND re-verify any proved callers (covering `fsEnsures`, unfoldings, and auto-summaries).
     let propagatedUnproved: Map String Bool = mapNew();
     let calleeChanged = cell true;
     while (@calleeChanged && match @solverErr { None -> true, Some(_) -> false }) {
         calleeChanged <- false;
         let toReverifyMap: Map String Bool = mapNew();
         let toReverifyRev: Cell (List String) = cell Nil;
+        let taintedSummaries: Map String Bool = mapNew();
+        let taintedAny = cell false;
         forEach(prog.coreFnNames, nm -> {
             if (!isProved(nm) && !mapContains(propagatedUnproved, nm)) {
                 mapInsert(propagatedUnproved, nm, true);
+                taintedAny <- true;
+                let stack: Cell (List String) = cell ([nm]);
+                while (match @stack { Nil -> false, _ -> true }) {
+                    match @stack {
+                        Cons(cur, rest) -> {
+                            stack <- rest;
+                            if (!mapContains(taintedSummaries, cur)) {
+                                mapInsert(taintedSummaries, cur, true);
+                                let curCallers = match mapGet(callersOf, cur) { Some(xs) -> xs, None -> Nil };
+                                forEach(curCallers, cn -> stack <- Cons(cn, @stack))
+                            }
+                        },
+                        Nil -> (),
+                    }
+                };
                 match mapGet(specs, nm) {
                     Some(sp) -> {
                         let hasEns = match sp.fsEnsures { Nil -> false, _ -> true };
@@ -5441,6 +5487,25 @@ pub def computeVerifiedSafeFns(
                 }
             }
         });
+        if (@taintedAny) {
+            let curSums = @optAutoSumsCell;
+            let cleaned: Map String AutoFnSummary = mapNew();
+            forEach(mapKeys(curSums), sk -> {
+                if (mapContains(taintedSummaries, sk)) {
+                    let skCallers = match mapGet(callersOf, sk) { Some(xs) -> xs, None -> Nil };
+                    forEach(skCallers, cn -> {
+                        if (isProved(cn) && !mapContains(toReverifyMap, cn)) {
+                            mapInsert(toReverifyMap, cn, true);
+                            toReverifyRev <- Cons(cn, @toReverifyRev);
+                            calleeChanged <- true
+                        }
+                    })
+                } else {
+                    forEach(mapGet(curSums, sk), sv -> mapInsert(cleaned, sk, sv))
+                }
+            });
+            optAutoSumsCell <- cleaned
+        };
         eachWhileNoErr(listRev(@toReverifyRev), solverErr, (callerNm: String) -> {
             match mapGet(specs, callerNm) {
                 Some(sp) -> runVerifyOne(sp),
