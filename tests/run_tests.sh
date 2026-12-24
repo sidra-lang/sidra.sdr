@@ -35520,7 +35520,7 @@ for node in [
     '"Sidra TBAA"', '"omnipotent char"',
     '"sidra_adt_tag"', '"sidra_adt_field_scalar"', '"sidra_adt_field_ptr"',
     '"sidra_cls_field"', '"sidra_str_len"', '"sidra_str_bytes"',
-    '"sidra_arr_len"', '"sidra_arr_elem_scalar"', '"sidra_cell_scalar"', '"sidra_gc_flag"'
+    '"sidra_arr_len"', '"sidra_arr_elem_i64"', '"sidra_immarr_elem_i64"', '"sidra_cell_i64"', '"sidra_gc_flag"'
 ]:
     assert node in ir, f"missing TBAA node {node} in p72_attrs.ll"
 
@@ -35545,7 +35545,7 @@ hdr_add = fn_def(ir, "addScalar").splitlines()[0]
 assert "noundef i64" in hdr_add and "i64 noundef %arg0" in hdr_add and "willreturn memory(none)" in hdr_add, f"bad addScalar hdr: {hdr_add}"
 
 hdr_str = fn_def(ir, "readStrNoCap").splitlines()[0]
-assert "ptr noundef dereferenceable_or_null(8) align 8 readonly nocapture %arg0" in hdr_str and "nonnull" not in hdr_str, f"bad readStrNoCap hdr: {hdr_str}"
+assert "ptr noundef noalias dereferenceable_or_null(8) align 8 readonly nocapture %arg0" in hdr_str and "nonnull" not in hdr_str, f"bad readStrNoCap hdr: {hdr_str}"
 
 hdr_emp = fn_def(ir, "isEmptyNullStr").splitlines()[0]
 assert "dereferenceable_or_null(8) align 8 readonly" in hdr_emp and "nonnull" not in hdr_emp and "nocapture" not in hdr_emp.split("%arg0")[0], f"bad isEmptyNullStr hdr: {hdr_emp}"
@@ -38658,6 +38658,10 @@ PASS=$((PASS + 1))
 
 # 172. Wave E0: L1 static handler specialization & `$EffRec$*` evidence unpacking
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/wave_e0_l1_spec.sh
+PASS=$((PASS + 1))
+
+# 173. SIMD direct array/Bytes loads & stores, masked loads/stores, fine-grained TBAA, nuw/nsw & noalias
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/simd_array_tbaa.sh
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
