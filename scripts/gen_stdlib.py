@@ -23,6 +23,7 @@ MODULES = [
     ("std.bytes", "std/bytes.sdr"),
     ("std.buf", "std/buf.sdr"),
     ("std.str", "std/str.sdr"),
+    ("std.fmt", "std/fmt.sdr"),
     ("std.show", "std/show.sdr"),
     ("std.len", "std/len.sdr"),
     ("std.vec", "std/vec.sdr"),

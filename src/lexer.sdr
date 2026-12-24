@@ -3,9 +3,9 @@
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.str.{isDigitByte, isIdentStartByte, isIdentContByte}
-use std.vec.{Vec, vecNew, vecPush}
+use std.vec.{Vec, vecNew, vecPush, vecPop, vecLen, vecGetOr}
 use std.map.{Map, mapWithCapacity, mapGet, mapInsert}
-use std.bytes.{Bytes, bytesNew, bytesClear, bytesPushByte, bytesToString}
+use std.bytes.{Bytes, bytesNew, bytesClear, bytesLen, bytesPushByte, bytesToString}
 use std.str.intToStr
 use ast.{Span}
 use diag.formatDiagAt
@@ -17,6 +17,12 @@ pub data TokKind {
     TkFloat(String),
     TkFloat32(String),
     TkStr(String),
+    TkFStrStart(Bool),
+    TkFStrText(String),
+    TkFStrExprStart,
+    TkFStrFmtSpec(String),
+    TkFStrExprEnd,
+    TkFStrEnd,
     TkChar(Int),
     TkSym(String),
     TkQuestion,
@@ -63,6 +69,12 @@ instance Eq TokKind {
         (TkFloat(x), TkFloat(y)) -> x == y,
         (TkFloat32(x), TkFloat32(y)) -> x == y,
         (TkStr(x), TkStr(y)) -> x == y,
+        (TkFStrStart(x), TkFStrStart(y)) -> x == y,
+        (TkFStrText(x), TkFStrText(y)) -> x == y,
+        (TkFStrExprStart, TkFStrExprStart) -> true,
+        (TkFStrFmtSpec(x), TkFStrFmtSpec(y)) -> x == y,
+        (TkFStrExprEnd, TkFStrExprEnd) -> true,
+        (TkFStrEnd, TkFStrEnd) -> true,
         (TkChar(x), TkChar(y)) -> x == y,
         (TkSym(x), TkSym(y)) -> x == y,
         (TkQuestion, TkQuestion) -> true,
@@ -119,6 +131,12 @@ pub data LosslessTokKind {
     LtInt,
     LtFloat,
     LtStr,
+    LtFStrStart,
+    LtFStrText,
+    LtFStrExprStart,
+    LtFStrFmtSpec,
+    LtFStrExprEnd,
+    LtFStrEnd,
     LtChar,
     LtSym,
     LtQuestion,
@@ -168,6 +186,125 @@ def unescapeByteRaw(esc: Int, fileId: Int, pos: Int): Result Int RawLexError =
     else if (esc == 34) Ok(34)
     else if (esc == 39) Ok(39)
     else Err(RawLexError { rleFileId: fileId, rleStart: pos, rleEnd: pos + 2, rleMsg: "invalid escape sequence" })
+
+data FStrFrame {
+    fsfTriple: Bool,
+    fsfInExpr: Cell Bool,
+    fsfBraceDepth: Cell Int,
+    fsfParenDepth: Cell Int,
+    fsfBracketDepth: Cell Int,
+    fsfLastWasRParen: Cell Bool,
+    fsfStartPos: Int,
+    fsfHoleStartPos: Cell Int,
+}
+
+def mkFStrFrame(isTriple: Bool, startPos: Int): FStrFrame = FStrFrame {
+    fsfTriple: isTriple,
+    fsfInExpr: cell false,
+    fsfBraceDepth: cell 0,
+    fsfParenDepth: cell 0,
+    fsfBracketDepth: cell 0,
+    fsfLastWasRParen: cell false,
+    fsfStartPos: startPos,
+    fsfHoleStartPos: cell startPos,
+}
+
+def dummyFStrFrame(): FStrFrame = mkFStrFrame(false, 0)
+
+def skipHoleTypeTrivia(src: String, len: Int, k: Cell Int): Bool = {
+    let ok = cell true;
+    let cont = cell true;
+    while (@k < len && @cont) {
+        let cur = @k;
+        let c = strByteAt(src, cur);
+        if (c == 32 || c == 9 || c == 10 || c == 13) {
+            k <- cur + 1
+        } else if (c == 47 && cur + 1 < len && strByteAt(src, cur + 1) == 47) {
+            k <- scanLineCommentEnd(src, len, cur + 2)
+        } else if (c == 47 && cur + 1 < len && strByteAt(src, cur + 1) == 42) {
+            let dummyNl = cell false;
+            let (endPos, closed) = scanBlockCommentEnd(src, len, cur + 2, dummyNl);
+            if (!closed) { ok <- false; cont <- false }
+            else k <- endPos
+        } else {
+            cont <- false
+        }
+    };
+    @ok
+}
+
+// Strict single-hole two-step check after `):` inside an f-string hole:
+// 1. If `colonPos + 1` starts a `[fill][align]` format specifier (`<`, `>`, `^` at `colonPos + 2`,
+//    e.g. `">4`, `'>4`, `(>4`, `/>4`, `->10`, ` >4`), return `false` immediately.
+// 2. Otherwise skip standard Sidra trivia (whitespace, `// ...`, `/* ... */`), require a
+//    type-leading byte (`isIdentStartByte` or `(`), and scan balanced type/effect tokens until
+//    `->` at depth 0, aborting immediately on `"`, `'`, `;`, `=`, `,` at depth 0, or any
+//    unmatched `)`/`]`/`}` so it can never scan past the current hole.
+def isHoleLambdaRetTypeColon(src: String, len: Int, colonPos: Int): Bool = {
+    let hasFillAlign =
+        colonPos + 2 < len
+        && {
+            let a = strByteAt(src, colonPos + 2);
+            a == 60 || a == 62 || a == 94
+        };
+    if (hasFillAlign) false
+    else {
+        let k = cell (colonPos + 1);
+        if (!skipHoleTypeTrivia(src, len, k) || @k >= len) false
+        else {
+            let firstB = strByteAt(src, @k);
+            if (!isIdentStartByte(firstB) && firstB != 40) false
+            else {
+                let pDepth = cell 0;
+                let bDepth = cell 0;
+                let kDepth = cell 0;
+                let decided = cell false;
+                let result = cell false;
+                while (@k < len && !@decided) {
+                    if (!skipHoleTypeTrivia(src, len, k)) {
+                        decided <- true;
+                        result <- false
+                    } else if (@k >= len) {
+                        decided <- true;
+                        result <- false
+                    } else {
+                        let cur = @k;
+                        let c = strByteAt(src, cur);
+                        if (c == 34 || c == 39 || c == 59 || c == 61) {
+                            decided <- true;
+                            result <- false
+                        } else if (@pDepth == 0 && @bDepth == 0 && @kDepth == 0 && c == 125) {
+                            decided <- true;
+                            result <- false
+                        } else if (@pDepth == 0 && @bDepth == 0 && @kDepth == 0 && c == 45 && cur + 1 < len && strByteAt(src, cur + 1) == 62) {
+                            decided <- true;
+                            result <- true
+                        } else if (@pDepth == 0 && @bDepth == 0 && @kDepth == 0 && c == 44) {
+                            decided <- true;
+                            result <- false
+                        } else {
+                            if (c == 40) pDepth <- @pDepth + 1
+                            else if (c == 41) {
+                                if (@pDepth > 0) pDepth <- @pDepth - 1
+                                else { decided <- true; result <- false }
+                            } else if (c == 123) bDepth <- @bDepth + 1
+                            else if (c == 125) {
+                                if (@bDepth > 0) bDepth <- @bDepth - 1
+                                else { decided <- true; result <- false }
+                            } else if (c == 91) kDepth <- @kDepth + 1
+                            else if (c == 93) {
+                                if (@kDepth > 0) kDepth <- @kDepth - 1
+                                else { decided <- true; result <- false }
+                            };
+                            k <- cur + 1
+                        }
+                    }
+                };
+                @result
+            }
+        }
+    }
+}
 
 def internLexWord(intern: Map String String, w: String): String =
     match mapGet(intern, w) {
@@ -347,6 +484,8 @@ def lexCore(
     let len = strLen(src);
     let tokBuf = bytesNew();
     let identIntern: Map String String = mapWithCapacity(if (strict) 256 else 4);
+    let fstack: Vec FStrFrame = vecNew();
+    let fDummy = dummyFStrFrame();
     let i = cell 0;
     let errOpt: Cell (Option RawLexError) = cell None;
     let failed = cell false;
@@ -371,6 +510,122 @@ def lexCore(
     };
 
     while (@i < len && !@failed) {
+        let inFStrText = vecLen(fstack) > 0 && !@(vecGetOr(fstack, vecLen(fstack) - 1, fDummy).fsfInExpr);
+        if (inFStrText) {
+            let top = vecGetOr(fstack, vecLen(fstack) - 1, fDummy);
+            let textStart = @i;
+            let sbuf = bytesNew();
+            let doneChunk = cell false;
+            while (@i < len && !@doneChunk && !@failed) {
+                let cur = @i;
+                let ch = strByteAt(src, cur);
+                if (!top.fsfTriple && ch == 34) {
+                    if (strict) {
+                        if (bytesLen(sbuf) > 0) pushStrict(TkFStrText(bytesToString(sbuf)), textStart, cur, false);
+                        pushStrict(TkFStrEnd, cur, cur + 1, false)
+                    } else {
+                        if (cur > textStart) pushLossless(LtFStrText, textStart, cur);
+                        pushLossless(LtFStrEnd, cur, cur + 1)
+                    };
+                    i <- cur + 1;
+                    let _ = vecPop(fstack);
+                    doneChunk <- true
+                } else if (top.fsfTriple && ch == 34 && cur + 2 < len && strByteAt(src, cur + 1) == 34 && strByteAt(src, cur + 2) == 34) {
+                    // Allow 1 or 2 trailing literal `"` immediately before closing `"""` (4 or 5 quotes total).
+                    let qEnd = cell (cur + 3);
+                    while (@qEnd < len && @qEnd - cur < 6 && strByteAt(src, @qEnd) == 34) {
+                        qEnd <- @qEnd + 1
+                    };
+                    let qCount = @qEnd - cur;
+                    let extraQuotes = if (qCount == 4) 1 else if (qCount == 5) 2 else 0;
+                    if (extraQuotes > 0) {
+                        if (strict) {
+                            let qi = cell 0;
+                            while (@qi < extraQuotes) {
+                                bytesPushByte(sbuf, 34);
+                                qi <- @qi + 1
+                            }
+                        };
+                        i <- cur + extraQuotes
+                    } else {
+                        if (strict) {
+                            if (bytesLen(sbuf) > 0) pushStrict(TkFStrText(bytesToString(sbuf)), textStart, cur, false);
+                            pushStrict(TkFStrEnd, cur, cur + 3, false)
+                        } else {
+                            if (cur > textStart) pushLossless(LtFStrText, textStart, cur);
+                            pushLossless(LtFStrEnd, cur, cur + 3)
+                        };
+                        i <- cur + 3;
+                        let _ = vecPop(fstack);
+                        doneChunk <- true
+                    }
+                } else if (ch == 92) {
+                    if (cur + 1 >= len) {
+                        if (strict) failAt(cur, cur + 1, "unterminated string escape")
+                        else i <- cur + 1
+                    } else if (strict) {
+                        let esc = strByteAt(src, cur + 1);
+                        if (esc == 123 || esc == 125) {
+                            failAt(cur, cur + 2, "invalid escape sequence (use '{{' or '}}' to escape braces in an interpolated string)")
+                        } else match unescapeByteRaw(esc, fileId, cur) {
+                            Ok(ub) -> {
+                                bytesPushByte(sbuf, ub);
+                                i <- cur + 2
+                            },
+                            Err(e) -> {
+                                errOpt <- Some(e);
+                                failed <- true
+                            },
+                        }
+                    } else {
+                        i <- cur + 2
+                    }
+                } else if (ch == 123) {
+                    if (cur + 1 < len && strByteAt(src, cur + 1) == 123) {
+                        if (strict) bytesPushByte(sbuf, 123);
+                        i <- cur + 2
+                    } else {
+                        if (strict) {
+                            if (bytesLen(sbuf) > 0) pushStrict(TkFStrText(bytesToString(sbuf)), textStart, cur, false);
+                            pushStrict(TkFStrExprStart, cur, cur + 1, false)
+                        } else {
+                            if (cur > textStart) pushLossless(LtFStrText, textStart, cur);
+                            pushLossless(LtFStrExprStart, cur, cur + 1)
+                        };
+                        top.fsfInExpr <- true;
+                        top.fsfBraceDepth <- 0;
+                        top.fsfParenDepth <- 0;
+                        top.fsfBracketDepth <- 0;
+                        top.fsfLastWasRParen <- false;
+                        top.fsfHoleStartPos <- cur;
+                        i <- cur + 1;
+                        doneChunk <- true
+                    }
+                } else if (ch == 125) {
+                    if (cur + 1 < len && strByteAt(src, cur + 1) == 125) {
+                        if (strict) bytesPushByte(sbuf, 125);
+                        i <- cur + 2
+                    } else if (strict) {
+                        failAt(cur, cur + 1, "unmatched '}' in interpolated string (use '}}' for a literal '}')")
+                    } else {
+                        i <- cur + 1
+                    }
+                } else {
+                    if (strict) bytesPushByte(sbuf, ch);
+                    i <- cur + 1
+                }
+            };
+            if (!@doneChunk && !@failed) {
+                if (strict) {
+                    let qLen = if (top.fsfTriple) 4 else 2;
+                    failAt(top.fsfStartPos, top.fsfStartPos + qLen, "unterminated interpolated string literal")
+                } else {
+                    if (@i > textStart) pushLossless(LtFStrText, textStart, @i);
+                    let _ = vecPop(fstack);
+                    ()
+                }
+            }
+        } else {
         let sawNl = cell false;
         let emittedTrivia = cell false;
         if (strict) {
@@ -425,13 +680,74 @@ def lexCore(
             let start = @i;
             let b = strByteAt(src, start);
             let nl = @sawNl;
+            let inFExpr = vecLen(fstack) > 0 && @(vecGetOr(fstack, vecLen(fstack) - 1, fDummy).fsfInExpr);
 
+            if (b == 102 && start + 1 < len && strByteAt(src, start + 1) == 34) {
+                // Interpolated string literal `f"..."` or `f"""..."""` (zero whitespace after `f`)
+                if (inFExpr) {
+                    vecGetOr(fstack, vecLen(fstack) - 1, fDummy).fsfLastWasRParen <- false
+                };
+                let isTriple = start + 3 < len && strByteAt(src, start + 2) == 34 && strByteAt(src, start + 3) == 34;
+                let openEnd = start + (if (isTriple) 4 else 2);
+                i <- openEnd;
+                if (strict) pushStrict(TkFStrStart(isTriple), start, openEnd, nl)
+                else pushLossless(LtFStrStart, start, openEnd);
+                vecPush(fstack, mkFStrFrame(isTriple, start))
+            } else if (inFExpr && b == 125 && @(vecGetOr(fstack, vecLen(fstack) - 1, fDummy).fsfBraceDepth) == 0) {
+                let top = vecGetOr(fstack, vecLen(fstack) - 1, fDummy);
+                i <- start + 1;
+                if (strict) pushStrict(TkFStrExprEnd, start, start + 1, nl)
+                else pushLossless(LtFStrExprEnd, start, start + 1);
+                top.fsfInExpr <- false
+            } else if (
+                inFExpr
+                && b == 58
+                && !(start + 1 < len && strByteAt(src, start + 1) == 58)
+                && @(vecGetOr(fstack, vecLen(fstack) - 1, fDummy).fsfBraceDepth) == 0
+                && @(vecGetOr(fstack, vecLen(fstack) - 1, fDummy).fsfParenDepth) == 0
+                && @(vecGetOr(fstack, vecLen(fstack) - 1, fDummy).fsfBracketDepth) == 0
+                && !(
+                    @(vecGetOr(fstack, vecLen(fstack) - 1, fDummy).fsfLastWasRParen)
+                    && isHoleLambdaRetTypeColon(src, len, start)
+                )
+            ) {
+                // Format specifier `:spec` terminated by `}` at top level of f-string hole
+                vecGetOr(fstack, vecLen(fstack) - 1, fDummy).fsfLastWasRParen <- false;
+                let j = cell (start + 1);
+                while (@j < len && strByteAt(src, @j) != 125 && strByteAt(src, @j) != 10 && strByteAt(src, @j) != 13) {
+                    j <- @j + 1
+                };
+                let specEnd = @j;
+                if (specEnd >= len || strByteAt(src, specEnd) != 125) {
+                    if (strict) failAt(start, if (specEnd > start) specEnd else start + 1, "unterminated format specifier in interpolated string (expected '}')")
+                    else {
+                        i <- specEnd;
+                        pushLossless(LtFStrFmtSpec, start, specEnd)
+                    }
+                } else {
+                    i <- specEnd;
+                    if (strict) pushStrict(TkFStrFmtSpec(strSlice(src, start + 1, specEnd)), start, specEnd, nl)
+                    else pushLossless(LtFStrFmtSpec, start, specEnd)
+                }
+            } else {
+                if (inFExpr) {
+                    vecGetOr(fstack, vecLen(fstack) - 1, fDummy).fsfLastWasRParen <- (b == 41)
+                };
             if (b == 46 && start + 1 < len && strByteAt(src, start + 1) == 46) {
                 i <- start + 2;
                 if (strict) pushStrict(TkDotDot, start, start + 2, nl)
                 else pushLossless(LtDotDot, start, start + 2)
             } else match singleCharTok(b) {
                 Some((tk, ltk)) -> {
+                    if (inFExpr) {
+                        let top = vecGetOr(fstack, vecLen(fstack) - 1, fDummy);
+                        if (b == 123) top.fsfBraceDepth <- @top.fsfBraceDepth + 1
+                        else if (b == 125 && @top.fsfBraceDepth > 0) top.fsfBraceDepth <- @top.fsfBraceDepth - 1
+                        else if (b == 40) top.fsfParenDepth <- @top.fsfParenDepth + 1
+                        else if (b == 41 && @top.fsfParenDepth > 0) top.fsfParenDepth <- @top.fsfParenDepth - 1
+                        else if (b == 91) top.fsfBracketDepth <- @top.fsfBracketDepth + 1
+                        else if (b == 93 && @top.fsfBracketDepth > 0) top.fsfBracketDepth <- @top.fsfBracketDepth - 1
+                    };
                     i <- start + 1;
                     if (strict) pushStrict(tk, start, start + 1, nl)
                     else pushLossless(ltk, start, start + 1)
@@ -587,7 +903,10 @@ def lexCore(
                     if (!strict) {
                         pushLossless(LtStr, start, @i)
                     } else if (!@failed && !@doneStr) {
-                        failAt(start, start + 1, "unterminated string literal")
+                        let msg =
+                            if (inFExpr) "unterminated string literal (check for unclosed '{' in enclosing f-string)"
+                            else "unterminated string literal";
+                        failAt(start, start + 1, msg)
                     } else if (!@failed) {
                         pushStrict(TkStr(bytesToString(sbuf)), start, @i, nl)
                     }
@@ -626,7 +945,19 @@ def lexCore(
                     } else {
                         failAt(start, start + 1, "multi-byte or invalid char literal")
                     }
-                } else if (isStandaloneQuestion(src, len, start)) {
+                } else if (
+                    isStandaloneQuestion(src, len, start)
+                    || (
+                        inFExpr
+                        && b == 63
+                        && @(vecGetOr(fstack, vecLen(fstack) - 1, fDummy).fsfBraceDepth) == 0
+                        && @(vecGetOr(fstack, vecLen(fstack) - 1, fDummy).fsfParenDepth) == 0
+                        && @(vecGetOr(fstack, vecLen(fstack) - 1, fDummy).fsfBracketDepth) == 0
+                        && start + 1 < len
+                        && strByteAt(src, start + 1) == 58
+                        && !(start + 2 < len && strByteAt(src, start + 2) == 58)
+                    )
+                ) {
                     i <- start + 1;
                     if (strict) pushStrict(TkQuestion, start, start + 1, nl)
                     else pushLossless(LtQuestion, start, start + 1)
@@ -642,6 +973,18 @@ def lexCore(
                     pushLossless(LtUnknown, start, start + 1)
                 },
             }
+            }
+        }
+        }
+    };
+
+    if (strict && !@failed && vecLen(fstack) > 0) {
+        let top = vecGetOr(fstack, vecLen(fstack) - 1, fDummy);
+        if (@top.fsfInExpr) {
+            failAt(@top.fsfHoleStartPos, @top.fsfHoleStartPos + 1, "unclosed '{' in interpolated string")
+        } else {
+            let qLen = if (top.fsfTriple) 4 else 2;
+            failAt(top.fsfStartPos, top.fsfStartPos + qLen, "unterminated interpolated string literal")
         }
     };
 

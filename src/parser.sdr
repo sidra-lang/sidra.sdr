@@ -6,7 +6,7 @@ use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listMap}
 use std.vec.{Vec, vecLen, vecGet, vecGetOr}
 use std.str.{intToStr, parseInt, parseFloat, strJoin}
-use std.str.{isUpperByte, isLowerByte}
+use std.str.{isUpperByte, isLowerByte, isDigitByte}
 use ast.{
     Span, emptySpan, unionSpan,
     Visibility, VisPrivate, VisPublic, isPublicVis,
@@ -21,7 +21,10 @@ use ast.{
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
     MatchArm, EffectArm, EffectOpDecl,
     Form, mkForm,
-    ExLit, ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock, ExApply,
+    FmtAlign, FmtAlignNone, FmtAlignLeft, FmtAlignRight, FmtAlignCenter,
+    FmtKind, FmtKindDefault, FmtKindDebug, FmtKindHexLower, FmtKindHexUpper, FmtKindBin, FmtKindOct, FmtKindDec,
+    FmtSpec, InterpPart, IpLit, IpExpr,
+    ExLit, ExInterpStr, ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock, ExApply,
     ExAbs, ExBin, ExUn, ExLet, ExLetElse, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExDefer, ExBoundary, ExExit, ExMatch, ExHandle, ExField, ExTry,
     ExContract, ExLoopContract, EnsuresClause, FnContract, hasFnContract,
     FieldDecl, VarUnit, VarTuple, VarStruct,
@@ -36,7 +39,9 @@ use ast.{
     patBindsName, anyChild
 }
 use lexer.{
-    TokKind, TkIdent, TkInt, TkInt32, TkFloat, TkFloat32, TkStr, TkChar, TkSym, TkQuestion,
+    TokKind, TkIdent, TkInt, TkInt32, TkFloat, TkFloat32, TkStr,
+    TkFStrStart, TkFStrText, TkFStrExprStart, TkFStrFmtSpec, TkFStrExprEnd, TkFStrEnd,
+    TkChar, TkSym, TkQuestion,
     TkLParen, TkRParen, TkLBrace, TkRBrace, TkLBracket, TkRBracket,
     TkComma, TkSemi, TkDot, TkDotDot,
     TkDef, TkExtern, TkIf, TkElse, TkWhile, TkFor, TkBreak, TkContinue, TkDefer, TkLet, TkCell, TkType, TkData,
@@ -156,6 +161,12 @@ def describeGsTok(tk: TokKind): String = match tk {
     TkFloat(s) -> "float '" + s + "'",
     TkFloat32(s) -> "float32 '" + s + "f32'",
     TkStr(_) -> "string literal",
+    TkFStrStart(_) -> "interpolated string literal",
+    TkFStrText(_) -> "interpolated string text",
+    TkFStrExprStart -> "'{'",
+    TkFStrFmtSpec(spec) -> "format specifier ':" + spec + "'",
+    TkFStrExprEnd -> "'}'",
+    TkFStrEnd -> "end of interpolated string",
     TkChar(_) -> "character literal",
     TkSym(s) -> "'" + s + "'",
     TkQuestion -> "'?'",
@@ -1745,6 +1756,207 @@ def parseParenCond(s: SdrCursor, state: ParseState, kw: String): SdrResult Form 
     Ok(cond)
 }
 
+def parseFmtAlignByte(b: Int): Option FmtAlign =
+    if (b == 60) Some(FmtAlignLeft)
+    else if (b == 62) Some(FmtAlignRight)
+    else if (b == 94) Some(FmtAlignCenter)
+    else None
+
+def parseFmtSpec(s: SdrCursor, raw: String, sp: Span): SdrResult FmtSpec = {
+    let n = strLen(raw);
+    if (n == 0) {
+        failSpanMsg(s, sp, "empty format specifier after ':' in interpolated string")
+    } else {
+        let pos = cell 0;
+        let fill = cell 32;
+        let align = cell FmtAlignNone;
+
+        if (n >= 2) {
+            match parseFmtAlignByte(strByteAt(raw, 1)) {
+                Some(al) -> {
+                    let fb = strByteAt(raw, 0);
+                    if (fb < 32 || fb > 126 || fb == 123 || fb == 125 || fb == 58) {
+                        failSpanMsg(s, sp, "invalid fill character in format specifier ':" + raw + "' (':' / '{' / '}' are not allowed as fill characters)")?
+                    };
+                    fill <- fb;
+                    align <- al;
+                    pos <- 2
+                },
+                None -> match parseFmtAlignByte(strByteAt(raw, 0)) {
+                    Some(al) -> {
+                        align <- al;
+                        pos <- 1
+                    },
+                    None -> (),
+                },
+            }
+        } else {
+            match parseFmtAlignByte(strByteAt(raw, 0)) {
+                Some(al) -> {
+                    align <- al;
+                    pos <- 1
+                },
+                None -> (),
+            }
+        };
+
+        let hasAlign = match @align { FmtAlignNone -> false, _ -> true };
+        let zeroPad = cell false;
+        if (@pos < n && strByteAt(raw, @pos) == 48) {
+            if (hasAlign) {
+                failSpanMsgHint(
+                    s, sp,
+                    "cannot combine alignment with leading '0' zero-pad flag in format specifier ':" + raw + "'",
+                    "use explicit zero fill like '0>4' or '0<4' instead"
+                )?
+            };
+            zeroPad <- true;
+            pos <- @pos + 1;
+            if (@pos >= n || !isDigitByte(strByteAt(raw, @pos))) {
+                failSpanMsg(s, sp, "zero-pad flag '0' in format specifier must be followed by a positive width (e.g. ':04')")?
+            }
+        };
+
+        let widthOpt: Cell (Option Int) = cell None;
+        if (@pos < n && isDigitByte(strByteAt(raw, @pos))) {
+            let w = cell 0;
+            let overflow = cell false;
+            while (@pos < n && isDigitByte(strByteAt(raw, @pos))) {
+                let d = strByteAt(raw, @pos) - 48;
+                if (@w > 65536) overflow <- true
+                else w <- @w * 10 + d;
+                pos <- @pos + 1
+            };
+            if (@overflow || @w <= 0 || @w > 65536) {
+                failSpanMsg(s, sp, "format width in ':" + raw + "' must be between 1 and 65536")?
+            };
+            widthOpt <- Some(@w)
+        } else if (hasAlign) {
+            failSpanMsg(s, sp, "format alignment '<'/'>'/'^' requires a positive width (e.g. ':>10')")?
+        };
+
+        let precOpt: Cell (Option Int) = cell None;
+        if (@pos < n && strByteAt(raw, @pos) == 46) {
+            pos <- @pos + 1;
+            if (@pos >= n || !isDigitByte(strByteAt(raw, @pos))) {
+                failSpanMsg(s, sp, "expected decimal precision digits after '.' in format specifier (e.g. ':.2')")?
+            };
+            let p = cell 0;
+            let pOverflow = cell false;
+            while (@pos < n && isDigitByte(strByteAt(raw, @pos))) {
+                let d = strByteAt(raw, @pos) - 48;
+                if (@p > 100) pOverflow <- true
+                else p <- @p * 10 + d;
+                pos <- @pos + 1
+            };
+            if (@pOverflow || @p > 100) {
+                failSpanMsg(s, sp, "format precision in ':" + raw + "' must be between 0 and 100")?
+            };
+            precOpt <- Some(@p)
+        };
+
+        let kind = cell FmtKindDefault;
+        if (@pos < n) {
+            let kb = strByteAt(raw, @pos);
+            pos <- @pos + 1;
+            if (kb == 63) kind <- FmtKindDebug
+            else if (kb == 120) kind <- FmtKindHexLower
+            else if (kb == 88) kind <- FmtKindHexUpper
+            else if (kb == 98) kind <- FmtKindBin
+            else if (kb == 111) kind <- FmtKindOct
+            else if (kb == 100) kind <- FmtKindDec
+            else {
+                failSpanMsgHint(
+                    s, sp,
+                    "invalid format specifier ':" + raw + "'",
+                    "supported specifiers: '?', '.N', 'x', 'X', 'b', 'o', 'd', width/align '<'/'>'/'^', zero-pad '0N'"
+                )?
+            }
+        };
+
+        if (@pos < n) {
+            failSpanMsg(s, sp, "invalid format specifier ':" + raw + "' (unexpected trailing characters)")?
+        };
+
+        let isDefaultKind = match @kind { FmtKindDefault -> true, _ -> false };
+        let isDebugKind = match @kind { FmtKindDebug -> true, _ -> false };
+        if ((match @precOpt { Some(_) -> true, None -> false }) && !isDefaultKind) {
+            failSpanMsg(s, sp, "cannot combine float precision '.N' with format kind in ':" + raw + "'")?
+        };
+        if (@zeroPad && isDebugKind) {
+            failSpanMsgHint(
+                s, sp,
+                "cannot combine zero-padding '0' with debug format specifier '?'",
+                "use explicit alignment fill like '0>10?' instead"
+            )?
+        };
+
+        Ok(FmtSpec {
+            fsFill: @fill,
+            fsAlign: @align,
+            fsZeroPad: @zeroPad,
+            fsWidth: @widthOpt,
+            fsPrec: @precOpt,
+            fsKind: @kind,
+            fsSpan: sp,
+        })
+    }
+}
+
+def parseInterpStrExpr(s: SdrCursor, state: ParseState, startSp: Span): SdrResult Form = {
+    let _ = bumpTok(s)?;
+    commit(s);
+    let partsRev: Cell (List InterpPart) = cell Nil;
+    let done = cell false;
+    let endSp = cell startSp;
+    while (!@done) {
+        match peekTok(s) {
+            Some(tok0) -> match tok0.kind {
+                TkFStrEnd -> {
+                    endSp <- toAstSpan(bumpTok(s)?.span);
+                    done <- true
+                },
+                TkFStrText(txt) -> {
+                    let _ = bumpTok(s)?;
+                    partsRev <- Cons(IpLit(txt), @partsRev)
+                },
+                TkFStrExprStart -> {
+                    let openSp = toAstSpan(bumpTok(s)?.span);
+                    let isEmptyHole = atTok(s, TkFStrExprEnd) || atTokIf(s, tk -> match tk { TkFStrFmtSpec(_) -> true, _ -> false });
+                    if (isEmptyHole) {
+                        failSpanMsg(s, openSp, "empty interpolation expression in f-string")?
+                    };
+                    let expr = withParseFlags(state, false, false, () ->
+                        parseExprCur(s, state)
+                    )?;
+                    let specOpt = match peekTok(s) {
+                        Some(st) -> match st.kind {
+                            TkFStrFmtSpec(rawSpec) -> {
+                                let specSp = toAstSpan(bumpTok(s)?.span);
+                                let parsed = parseFmtSpec(s, rawSpec, specSp)?;
+                                Some(parsed)
+                            },
+                            _ -> None,
+                        },
+                        None -> None,
+                    };
+                    let _ = eatTok(s, TkFStrExprEnd)?;
+                    partsRev <- Cons(IpExpr(expr, specOpt), @partsRev)
+                },
+                _ -> {
+                    failSpanMsg(s, toAstSpan(tok0.span), "unexpected token in interpolated string")?;
+                    done <- true
+                },
+            },
+            None -> {
+                failSpanMsg(s, startSp, "unterminated interpolated string literal")?;
+                done <- true
+            },
+        }
+    };
+    Ok(mkForm(unionSpan(startSp, @endSp), ExInterpStr(listRev(@partsRev))))
+}
+
 def parseAtomExpr(s: SdrCursor, state: ParseState): SdrResult Form = match peekTok(s) {
     None -> fail("expression")(s),
     Some(e) -> {
@@ -1914,6 +2126,7 @@ def parseAtomExpr(s: SdrCursor, state: ParseState): SdrResult Form = match peekT
                 let _ = bumpTok(s)?;
                 Ok(mkForm(tSp, ExLit(LitStr(str))))
             },
+            TkFStrStart(_) -> parseInterpStrExpr(s, state, tSp),
             TkTrue -> {
                 let _ = bumpTok(s)?;
                 Ok(mkForm(tSp, ExLit(LitBool(true))))
