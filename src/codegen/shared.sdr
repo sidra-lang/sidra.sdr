@@ -2,7 +2,7 @@
 //
 // Plain data types and functions shared by the LLVM IR, JS, WasmGC, and interpreter backends.
 
-use std.control.{Foldable, Lookup, forEach, lookup}
+use std.control.{Foldable, Lookup, forEach, any, lookup}
 use std.option.{Option, Some, None}
 use std.list.{listRev, listLen, listMap, listFilter, listAppend}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
@@ -10,16 +10,21 @@ use std.bytes.{bytesNew, bytesPushStr, bytesPushByte, bytesToString}
 use std.str.{strStartsWith, strIndexOfByte, intToStr}
 use fast_hash.fastHash128Hex
 use diag.{hexDigitUpperByte}
-use ast.{Type, TyVoid, TyVar, TyCon, TyComp, ScmMono, LitStr, LitUnit, VarDecl, listContainsStr, patBoundNames, emptySpan, eachChild}
+use ast.{Type, TyVoid, TyVar, TyCon, TyComp, ScmMono, LitStr, LitUnit, VarDecl, listContainsStr, patBoundNames, emptySpan, eachChild, anyChild}
 pub use ast.{SimdShape, parseSimdShape, parseCArrayType}
-use builtins.stripRuntimeIntrinsicSuffix
+use builtins.{
+    stripRuntimeIntrinsicSuffix, lookupBuiltinId,
+    BiArrayNew, BiArrayNewZeroed, BiArrayFreeze, BiParTabulate, BiPtrAllocBytes, BiPtrAllocBytes64,
+    BiArraySet, BiArrayGet, BiImmArrayGet, BiArrayLen, BiImmArrayLen, BiArrayClearSlot,
+    BiSimdLoad, BiSimdStore, BiSimdLoadMasked, BiSimdStoreMasked
+}
 use infer.{VariantInfo, AdtInfo, applyExplicitSubst}
 use core.{
-    TaggedTerm, CoreArm, GlobalValDef,
-    TmLit, TmVar, TmGlobalVar,
+    TaggedTerm, CoreArm, GlobalValDef, FunDef, ExternDef, EscapeInfo,
+    TmLit, TmVar, TmGlobalVar, TmBlock,
     TmMakeCls, TmApplyCls, TmApplyDir,
     TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch, TmMakeData,
-    CoreProgram, extractTypeArgs, coreTermMayHaveSideEffectsWithMemo
+    CoreProgram, isStackAlloc, extractTypeArgs, coreTermMayHaveSideEffectsWithMemo
 }
 
 // ============================================================================
@@ -527,3 +532,120 @@ pub def jsStringLit(s: String): String = {
     bytesPushByte(b, 34);
     bytesToString(b)
 }
+
+// ============================================================================
+// Fresh Unescaped Heap Allocation Return Analysis (Shared by Codegen & CGU Cache)
+// ============================================================================
+
+def isShadowedBuiltinIn(fns: Map String FunDef, externs: Map String ExternDef, name: String): Bool =
+    !strStartsWith(name, "__sdr_")
+    && !strStartsWith(name, "$gs$")
+    && (mapContains(externs, name) || mapContains(fns, name))
+
+def isSafeFreshContainerOpIn(fns: Map String FunDef, externs: Map String ExternDef, name: String): Bool =
+    !isShadowedBuiltinIn(fns, externs, name) && match lookupBuiltinId(name) {
+        Some(BiArraySet) -> true,
+        Some(BiArrayGet) -> true,
+        Some(BiImmArrayGet) -> true,
+        Some(BiArrayLen) -> true,
+        Some(BiImmArrayLen) -> true,
+        Some(BiArrayClearSlot) -> true,
+        Some(BiSimdLoad) -> true,
+        Some(BiSimdStore) -> true,
+        Some(BiSimdLoadMasked) -> true,
+        Some(BiSimdStoreMasked) -> true,
+        _ -> false,
+    }
+
+def isFreshHeapAllocExprIn(fns: Map String FunDef, externs: Map String ExternDef, tm: TaggedTerm): Bool = match tm.tnode {
+    TmApplyDir(fvd, _) if (!isShadowedBuiltinIn(fns, externs, fvd.vname)) -> match lookupBuiltinId(fvd.vname) {
+        Some(BiArrayNew) -> true,
+        Some(BiArrayNewZeroed) -> true,
+        Some(BiArrayFreeze) -> true,
+        Some(BiParTabulate) -> true,
+        Some(BiPtrAllocBytes) -> true,
+        Some(BiPtrAllocBytes64) -> true,
+        _ -> false,
+    },
+    _ -> false,
+}
+
+pub def termMayUseFreshOutsideContainerIn(
+    fns: Map String FunDef, externs: Map String ExternDef, freshNames: List String, tm: TaggedTerm
+): Bool =
+    match freshNames {
+        Nil -> false,
+        _ -> match tm.tnode {
+            TmVar(vn) -> any(freshNames, x -> x == vn),
+            TmApplyDir(fvd, Cons(a0, restArgs)) if (isSafeFreshContainerOpIn(fns, externs, fvd.vname) && match a0.tnode { TmVar(_) -> true, _ -> false }) ->
+                any(restArgs, a -> termMayUseFreshOutsideContainerIn(fns, externs, freshNames, a)),
+            _ -> anyChild(tm, c -> termMayUseFreshOutsideContainerIn(fns, externs, freshNames, c)),
+        },
+    }
+
+def lastTermInListShared(items: List TaggedTerm): Option TaggedTerm = match items {
+    Nil -> None,
+    Cons(last, Nil) -> Some(last),
+    Cons(_, rest) -> lastTermInListShared(rest),
+}
+
+def termListOnlyUsesFreshAndReturnsIn(
+    fns: Map String FunDef, externs: Map String ExternDef, freshName: String, items: List TaggedTerm, depth: Int
+): Bool = match items {
+    Nil -> false,
+    Cons(last, Nil) -> termOnlyUsesFreshAndReturnsIn(fns, externs, freshName, last, depth + 1),
+    Cons(stmt, rest) ->
+        !termMayUseFreshOutsideContainerIn(fns, externs, [freshName], stmt)
+        && termListOnlyUsesFreshAndReturnsIn(fns, externs, freshName, rest, depth),
+}
+
+def termOnlyUsesFreshAndReturnsIn(
+    fns: Map String FunDef, externs: Map String ExternDef, freshName: String, tm: TaggedTerm, depth: Int
+): Bool =
+    if (depth > 32) false
+    else match tm.tnode {
+        TmVar(v) -> v == freshName,
+        TmApplyDir(vd, args) if (!isShadowedBuiltinIn(fns, externs, vd.vname) && (vd.vname == "panic" || vd.vname == "$gs$contract_fail")) ->
+            !any(args, a -> termMayUseFreshOutsideContainerIn(fns, externs, [freshName], a)),
+        TmBlock(items) -> termListOnlyUsesFreshAndReturnsIn(fns, externs, freshName, items, depth),
+        TmLet(vd, rhs, body) ->
+            vd.vname != freshName
+            && !termMayUseFreshOutsideContainerIn(fns, externs, [freshName], rhs)
+            && termOnlyUsesFreshAndReturnsIn(fns, externs, freshName, body, depth + 1),
+        TmIf(c, t, e) ->
+            !termMayUseFreshOutsideContainerIn(fns, externs, [freshName], c)
+            && termOnlyUsesFreshAndReturnsIn(fns, externs, freshName, t, depth + 1)
+            && termOnlyUsesFreshAndReturnsIn(fns, externs, freshName, e, depth + 1),
+        TmJoin(js, entry) ->
+            !any(js.jsParams, p -> p.vname == freshName)
+            && termOnlyUsesFreshAndReturnsIn(fns, externs, freshName, entry, depth + 1)
+            && termOnlyUsesFreshAndReturnsIn(fns, externs, freshName, js.jsBody, depth + 1),
+        TmJump(_, args) ->
+            !any(args, a -> termMayUseFreshOutsideContainerIn(fns, externs, [freshName], a)),
+        _ -> false,
+    }
+
+def termReturnsFreshUnescapedPtrRec(
+    fns: Map String FunDef, externs: Map String ExternDef, esc: EscapeInfo, fnName: String, tm: TaggedTerm, depth: Int
+): Bool =
+    if (depth > 24) false
+    else if (isFreshHeapAllocExprIn(fns, externs, tm)) true
+    else match tm.tnode {
+        TmLet(vd, rhs, body) ->
+            if (isFreshHeapAllocExprIn(fns, externs, rhs) && !isStackAlloc(esc, fnName, vd.vname)
+                && termOnlyUsesFreshAndReturnsIn(fns, externs, vd.vname, body, 0)) true
+            else termReturnsFreshUnescapedPtrRec(fns, externs, esc, fnName, body, depth + 1),
+        TmBlock(items) -> match lastTermInListShared(items) {
+            Some(ret) -> termReturnsFreshUnescapedPtrRec(fns, externs, esc, fnName, ret, depth + 1),
+            None -> false,
+        },
+        TmIf(_, t, e) ->
+            termReturnsFreshUnescapedPtrRec(fns, externs, esc, fnName, t, depth + 1)
+            && termReturnsFreshUnescapedPtrRec(fns, externs, esc, fnName, e, depth + 1),
+        _ -> false,
+    }
+
+pub def termReturnsFreshUnescapedPtrIn(
+    fns: Map String FunDef, externs: Map String ExternDef, esc: EscapeInfo, fnName: String, tm: TaggedTerm
+): Bool =
+    termReturnsFreshUnescapedPtrRec(fns, externs, esc, fnName, tm, 0)

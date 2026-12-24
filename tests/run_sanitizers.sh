@@ -602,6 +602,88 @@ if ! grep -q "Runtime error:.*out of bounds" "$TMP_DIR/san_b3_oob.out"; then
 fi
 echo "PASS [asan_ubsan_b3_oob]: simdLoadSpan OOB trapped cleanly without ASan/UBSan errors"
 
+cat > "$TMP_DIR/san_simd_arr_masked.sdr" << 'EOF'
+use std.simd.{
+    F64x4, F32x4, I32x4, U8x16, U8x32,
+    Mask64x4, Mask8x16, Mask8x32,
+    zero, splat, iota, simdFma, reduceAdd, extract, simdMaskFirst,
+    simdLoadArr, simdLoadImmArr, simdStoreArr,
+    simdLoadArrMasked, simdLoadImmArrMasked, simdStoreArrMasked,
+    simdLoadBytes, simdStoreBytes, simdLoadBytesMasked, simdStoreBytesMasked,
+    simdLoadStrTail, simdLoadStrMasked, fromArray, toArray
+}
+use std.bytes.{bytesZeroed, bytesGet, bytesSet}
+
+def main(): Void = {
+    // Exact-size 5-element array: tail masked load/store at off=4 accesses lane 0 only; lanes 1..3 sit past allocation end!
+    let a = arrayNew(5, 2.0);
+    arraySet(a, 4, 9.0);
+    let m1 = simdMaskFirst(1);
+    let tail: F64x4 = simdLoadArrMasked(a, 4, m1, splat(3.0));
+    assert(floatToInt(reduceAdd(tail)) == 18); // 9 + 3 + 3 + 3
+    simdStoreArrMasked(a, 4, m1, splat(42.0));
+    assert(floatToInt(arrayGet(a, 4)) == 42);
+    // Unaligned off=1 full vector load/store
+    let u1: F64x4 = simdLoadArr(a, 1);
+    assert(floatToInt(reduceAdd(u1)) == 48); // 2+2+2+42
+    simdStoreArr(a, 1, simdFma(u1, splat(2.0), splat(1.0)));
+    assert(floatToInt(arrayGet(a, 4)) == 85);
+
+    // Exact-size 3-element ImmArray Float32 with 4-lane masked load at off=1 (lanes 0..1 active, 2..3 past end)
+    let f32m = arrayNew(3, floatToF32(1.0));
+    arraySet(f32m, 1, floatToF32(5.0));
+    arraySet(f32m, 2, floatToF32(7.0));
+    let f32imm = arrayFreeze(f32m);
+    let f32t: F32x4 = simdLoadImmArrMasked(f32imm, 1, simdMaskFirst(2), zero());
+    assert(f32ToInt(reduceAdd(f32t)) == 12);
+
+    // Exact-size 3-byte String & 17-byte Bytes masked tails (lanes past allocation end masked off)
+    let st3: U8x16 = simdLoadStrTail("xyz", 0, 3);
+    assert(extract(st3, 0) == charToInt('x') && extract(st3, 2) == charToInt('z') && extract(st3, 3) == 0);
+    let sm3: U8x16 = simdLoadStrMasked("xyz", 1, simdMaskFirst(2), splat(1));
+    assert(extract(sm3, 0) == charToInt('y') && extract(sm3, 1) == charToInt('z') && extract(sm3, 2) == 1);
+    let st32: U8x32 = simdLoadStrTail("hello", 0, 5);
+    assert(extract(st32, 4) == charToInt('o') && extract(st32, 5) == 0);
+
+    let bb = bytesZeroed(17);
+    bytesSet(bb, 16, 77);
+    let bm: U8x16 = simdLoadBytesMasked(bb, 16, simdMaskFirst(1), splat(2));
+    assert(extract(bm, 0) == 77 && extract(bm, 1) == 2);
+    let v88: U8x16 = splat(88);
+    simdStoreBytesMasked(bb, 16, simdMaskFirst(1), v88);
+    assert(bytesGet(bb, 16) == 88);
+
+    // Widened Int array -> I32x4 masked tail
+    let ia = arrayNew(5, 10);
+    arraySet(ia, 4, 25);
+    let im: I32x4 = simdLoadArrMasked(ia, 4, simdMaskFirst(1), splat(1));
+    assert(reduceAdd(im) == 28);
+    let i99: I32x4 = splat(99);
+    simdStoreArrMasked(ia, 4, simdMaskFirst(1), i99);
+    assert(arrayGet(ia, 4) == 99);
+
+    let iv4: F64x4 = iota();
+    let back = toArray(iv4);
+    assert(floatToInt(arrayGet(back, 3)) == 3);
+    let reloaded: F64x4 = fromArray(back, 0);
+    assert(floatToInt(reduceAdd(reloaded)) == 6);
+
+    printLn("ASAN_SIMD_ARR_MASKED_OK")
+}
+EOF
+"$SIDRA_BIN" --contracts=check -e -o "$TMP_DIR/san_simd_arr_masked.ll" "$TMP_DIR/san_simd_arr_masked.sdr"
+sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/san_simd_arr_masked.ll" > "$TMP_DIR/san_simd_arr_masked_asan.ll"
+"$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -pthread \
+    -x ir "$TMP_DIR/san_simd_arr_masked_asan.ll" \
+    -x none "$TMP_DIR/libsidra_rt_asan.a" $HOST_CC_LIBS \
+    -o "$TMP_DIR/san_simd_arr_masked_asan"
+OUT_SIMD_ARR="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" "$TMP_DIR/san_simd_arr_masked_asan")"
+if [ "$OUT_SIMD_ARR" != "ASAN_SIMD_ARR_MASKED_OK" ]; then
+    echo "FAIL [asan_simd_arr_masked]: expected ASAN_SIMD_ARR_MASKED_OK, got '$OUT_SIMD_ARR'" >&2
+    exit 1
+fi
+echo "PASS [asan_ubsan_simd_arr_masked]: $OUT_SIMD_ARR (ASan+UBSan masked tail loads/stores past alloc end + unaligned offsets)"
+
 echo "[5/5] Running adversarial SIDRA_GC_STRESS + write-barrier shadow verifier + 0xDE poison checks..."
 "$CC" $RT_CFLAGS $ASAN_FLAGS -pthread "tests/gc_stress_verifier.c" \
     "$TMP_DIR/libsidra_rt_asan.a" $HOST_CC_LIBS -o "$TMP_DIR/gc_stress_verifier_asan"

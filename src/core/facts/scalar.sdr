@@ -6,14 +6,14 @@ use std.map.{Map, mapGet}
 use ast.{
     Type, TyCon, schemeBody,
     Lit, LitInt, LitInt32, LitPendingInt, LitBool,
-    BinOp, OpAdd, OpSub, OpDiv, OpRem, OpBitAnd, OpBitOr, OpShr, OpUshr,
+    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpBitAnd, OpBitOr, OpShr, OpUshr,
     OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr,
     UnNot, UnNeg,
     PatWild, PatVar, PatCtor
 }
 use core.{
     TaggedTerm, FunDef, ExternDef,
-    TmLit, TmVar, TmApplyDir, TmBin, TmUn, TmMatch,
+    TmLit, TmVar, TmApplyDir, TmBin, TmUn, TmIf, TmMatch,
     isShadowedBuiltin
 }
 use core.facts.env.{
@@ -26,7 +26,7 @@ use core.facts.env.{
     i32Min, i32Max, evalDepthCap, purityNodeCap, perGuardStepCap,
     bceIntMapGet, bceStrMapGet, bceMakeDirtyCells, bceDirtyContains, consumeBudget,
     refWidthEqual, refMinBound, refMaxBound, refWidthOfType,
-    emptyRefFact, minFact, maxFact, nonNegI64Fact, refFactIsEmpty, refNormalizeFact, refMeetFact,
+    emptyRefFact, minFact, maxFact, nonNegI64Fact, refFactIsEmpty, refNormalizeFact, refMeetFact, refJoinFact,
     refConstFact, refRangeFact, refFactIsNonNeg, refFactIsConst,
     refFactProvesNonZero, refFactProvesNotNeg1, refFactProvesNotMin,
     refCheckedAdd, refCheckedSub,
@@ -196,13 +196,17 @@ pub def evalFactRec(
                                 },
                             }
                         },
-                        OpSub -> match (lf.rfMin, lf.rfMax, rf.rfMin, rf.rfMax) {
-                            (Some(lmn), Some(lmx), Some(rmn), Some(rmx)) ->
-                                match (refCheckedSub(w, lmn, rmx), refCheckedSub(w, lmx, rmn)) {
-                                    (Some(nmn), Some(nmx)) -> refRangeFact(w, nmn, nmx),
-                                    _ -> emptyRefFact(w),
-                                },
-                            _ -> emptyRefFact(w),
+                        OpSub -> {
+                            let wMin = refMinBound(w);
+                            let wMax = refMaxBound(w);
+                            let lmn = match lf.rfMin { Some(m) -> m, None -> wMin };
+                            let lmx = match lf.rfMax { Some(m) -> m, None -> wMax };
+                            let rmn = match rf.rfMin { Some(m) -> m, None -> wMin };
+                            let rmx = match rf.rfMax { Some(m) -> m, None -> wMax };
+                            match (refCheckedSub(w, lmn, rmx), refCheckedSub(w, lmx, rmn)) {
+                                (Some(nmn), Some(nmx)) -> refRangeFact(w, nmn, nmx),
+                                _ -> emptyRefFact(w),
+                            }
                         },
                         OpDiv -> {
                             let neMin =
@@ -320,6 +324,11 @@ pub def evalFactRec(
                         }
                     }
                 },
+                TmIf(_, t, e) ->
+                    refJoinFact(
+                        evalFactRec(st, env, cells, dirty, t, w, depth + 1),
+                        evalFactRec(st, env, cells, dirty, e, w, depth + 1)
+                    ),
                 TmMatch(_, Cons(_, Nil)) if (refWidthEqual(w, RefW64)) ->
                     match matchStdBytesLenRead(tm, st.ffFns, st.ffExterns) {
                         Some(_) -> nonNegI64Fact(),
@@ -674,6 +683,68 @@ pub def factCheckDivFacts(lhsOpt: Option RefFact, rhsOpt: Option RefFact): (Bool
         (match rhsOpt { Some(rf) -> refFactProvesNotNeg1(rf), None -> false })
         || (match lhsOpt { Some(lf) -> refFactProvesNotMin(lf), None -> false });
     (rhsNonZero, ovImpossible)
+}
+
+def mulFitsSigned(w: RefWidth, a: Int64, b: Int64): Bool = {
+    let wMin = refMinBound(w);
+    let wMax = refMaxBound(w);
+    if (a == 0 || b == 0) true
+    else if (refWidthEqual(w, RefW32)) {
+        let p = a * b;
+        p >= wMin && p <= wMax
+    } else if (a == wMin) b == 1
+    else if (b == wMin) a == 1
+    else {
+        let absA = if (a < 0) 0 - a else a;
+        let absB = if (b < 0) 0 - b else b;
+        absA <= wMax / absB
+    }
+}
+
+pub def factCheckAddSubMulNoWrap(
+    op: BinOp,
+    w: RefWidth,
+    lhsOpt: Option RefFact,
+    rhsOpt: Option RefFact
+): (Bool, Bool) = match (lhsOpt, rhsOpt) {
+    (Some(lf), Some(rf)) -> {
+        let wMin = refMinBound(w);
+        let wMax = refMaxBound(w);
+        let lmn = match lf.rfMin { Some(m) -> m, None -> wMin };
+        let lmx = match lf.rfMax { Some(m) -> m, None -> wMax };
+        let rmn = match rf.rfMin { Some(m) -> m, None -> wMin };
+        let rmx = match rf.rfMax { Some(m) -> m, None -> wMax };
+        match op {
+            OpAdd -> {
+                let nsw = match (refCheckedAdd(w, lmn, rmn), refCheckedAdd(w, lmx, rmx)) {
+                    (Some(_), Some(_)) -> true,
+                    _ -> false,
+                };
+                // Any two non-negative signed values satisfy 0 <= x + y <= 2^(W-1)-1 + 2^(W-1)-1 = 2^W - 2 < 2^W.
+                let nuw = lmn >= 0 && rmn >= 0;
+                (nuw, nsw)
+            },
+            OpSub -> {
+                let nsw = match (refCheckedSub(w, lmn, rmx), refCheckedSub(w, lmx, rmn)) {
+                    (Some(_), Some(_)) -> true,
+                    _ -> false,
+                };
+                let nuw = lmn >= 0 && rmn >= 0 && lmn >= rmx;
+                (nuw, nsw)
+            },
+            OpMul -> {
+                let nsw =
+                    mulFitsSigned(w, lmn, rmn)
+                    && mulFitsSigned(w, lmn, rmx)
+                    && mulFitsSigned(w, lmx, rmn)
+                    && mulFitsSigned(w, lmx, rmx);
+                let nuw = nsw && lmn >= 0 && rmn >= 0;
+                (nuw, nsw)
+            },
+            _ -> (false, false),
+        }
+    },
+    _ -> (false, false),
 }
 
 def resolveSimdSplatFact(st: FactFnState, vecTm: TaggedTerm): Option RefFact = match vecTm.tnode {

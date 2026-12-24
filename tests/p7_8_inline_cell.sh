@@ -86,7 +86,7 @@ alloc_calls = re.findall(r'call ptr @(?:gc_alloc|__sdr_tlab_alloc)[^\n]*', mk_ir
 assert len(alloc_calls) == 1, f"expected 1 host alloc in mkCustomRec (no separate Cell allocs), got {len(alloc_calls)}: {alloc_calls}"
 
 # readCustomRec & bumpCustomRec cellGet loads MUST use cell TBAA (!tbaa) and must NOT attach !invariant.group
-cell_type_ids = set(re.findall(r'^!(\d+) = !\{!"sidra_cell_(?:scalar|ptr)"', ir, re.M))
+cell_type_ids = set(re.findall(r'^!(\d+) = !\{!"sidra_cell_[a-z0-9_]+"', ir, re.M))
 cell_tag_ids = set(re.findall(r'^!(\d+) = !\{!(\d+), !\2, i64 0\}', ir, re.M))
 # match any !tag whose first element is one of cell_type_ids
 cell_tbaa_tags = {
