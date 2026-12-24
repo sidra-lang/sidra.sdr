@@ -202,6 +202,7 @@ use verify.solver.{
     FmReal,
     floatModelStr,
     realLitFromFloat,
+    realLitFromF32,
     typeBitWidth,
     ctxTypeToSmtSort,
     isArrayType,
@@ -358,6 +359,7 @@ def newVerifyCtx(
         vcSolver: session, vcTimeoutMs: if (timeoutMs < 100) 100 else timeoutMs,
         vcCheckImplicit: checkImplicit,
         vcFloatModel: floatModel,
+        vcStrictEquivCalls: false,
         vcInAutoProbe: false,
         vcAutoSummaries: mapNew(),
         vcNextSym: cell 0, vcSymTypes: mapNew(), vcHideUserVars: false, vcPendingObsRev: cell Nil,
@@ -383,6 +385,7 @@ def ctxWithAutoSummaries(ctx: VerifyCtx, autoSums: Map String AutoFnSummary): Ve
     vcActiveInvAdts: ctx.vcActiveInvAdts, vcJoins: ctx.vcJoins, vcLastJumped: ctx.vcLastJumped,
     vcSolver: ctx.vcSolver, vcTimeoutMs: ctx.vcTimeoutMs, vcCheckImplicit: ctx.vcCheckImplicit,
     vcFloatModel: ctx.vcFloatModel,
+    vcStrictEquivCalls: ctx.vcStrictEquivCalls,
     vcInAutoProbe: ctx.vcInAutoProbe, vcAutoSummaries: autoSums,
     vcNextSym: ctx.vcNextSym, vcSymTypes: ctx.vcSymTypes, vcHideUserVars: ctx.vcHideUserVars, vcPendingObsRev: ctx.vcPendingObsRev,
     vcResultsRev: ctx.vcResultsRev, vcSolverErr: ctx.vcSolverErr,
@@ -860,14 +863,17 @@ def evalTermNode(ctx: VerifyCtx, st: SymState, t: TaggedTerm, emitObs: Bool): (S
         TmLit(LitInt(n)) -> (st, Some(bvLit64(n))),
         TmLit(LitInt32(n)) -> (st, Some(bvLitForBits(n, 32))),
         TmLit(LitFloat(f)) -> match ctx.vcFloatModel {
-            FmReal -> (st, realLitFromFloat(f)),
+            FmReal -> match schemeBody(t.tscm) {
+                TyCon("Float32") -> (st, realLitFromF32(floatToF32(f))),
+                _ -> (st, realLitFromFloat(f)),
+            },
             FmIeee -> match schemeBody(t.tscm) {
                 TyCon("Float32") -> (st, Some(fpLit32(floatToF32(f)))),
                 _ -> (st, Some(fpLit64(f))),
             },
         },
         TmLit(LitFloat32(f)) -> match ctx.vcFloatModel {
-            FmReal -> (st, realLitFromFloat(f32ToFloat(f))),
+            FmReal -> (st, realLitFromF32(f)),
             FmIeee -> (st, Some(fpLit32(f))),
         },
         TmLit(LitChar(cp)) -> (st, Some(bvLitForBits(cp & 255, 32))),
@@ -3715,12 +3721,20 @@ def evalUserOrUnknownCallDir(
                     && match callee.fsEnsures { Nil -> true, _ -> false }
                     && mapContains(ctx.vcAutoSummaries, nm);
                 let skipUnfoldForAutoSum = ctx.vcInAutoProbe && hasAutoSum;
-                let canUnfold = allowPureReflect && !skipUnfoldForAutoSum && canExpand(ctx) && !listContainsStr(ctx.vcUnfoldStack, nm);
+                let canUnfoldStrict =
+                    ctx.vcStrictEquivCalls
+                    && !mapContains(ctx.vcBlockedByCycle, nm)
+                    && !hasMutAlias
+                    && noPassedMut
+                    && hasNoFvs
+                    && !mapContains(ctx.vcFacts.ambient, nm)
+                    && !mapContains(ctx.vcFacts.noUnfold, nm);
+                let canUnfold = (allowPureReflect || canUnfoldStrict) && !skipUnfoldForAutoSum && canExpand(ctx) && !listContainsStr(ctx.vcUnfoldStack, nm);
 
                 // Build optional pure mathematical UF call `(__uf_fn_<lossless> a1 ... ak)` when all params & return
                 // are pure immutable values and body does not read Cell/Array containers.
                 let pureUfExprOpt = (declsIn: List SmtDecl, rsort: SmtSort) -> {
-                    if (!allowPureReflect || mapContains(ctx.vcFacts.readsHeap, nm)) {
+                    if (!allowPureReflect || ctx.vcStrictEquivCalls || mapContains(ctx.vcFacts.readsHeap, nm)) {
                         (declsIn, None)
                     } else {
                         let collectPure = (ps: List VarDecl, avs: List (Option String), sRev: List SmtSort, aRev: List SmtTerm) ->
@@ -3776,7 +3790,8 @@ def evalUserOrUnknownCallDir(
                 let unfoldCalleeOnce = (s0: SymState, domG: String) -> {
                     let unfPath0 = if (domG == "true") s0.stPath else Cons(domG, s0.stPath);
                     let unfoldIn = stWithHeapFrom(s0, st1, @calleeVars, s0.stDecls, unfPath0);
-                    let (stUnfOut, unfOpt) = evalTerm(ctxPushUnfold(ctx, nm), unfoldIn, callee.fsBody, false);
+                    let emitUnfObs = ctx.vcStrictEquivCalls && emitObs;
+                    let (stUnfOut, unfOpt) = evalTerm(ctxPushUnfold(ctx, nm), unfoldIn, callee.fsBody, emitUnfObs);
                     let baseLen = if (domG == "true") listLen(s0.stPath) else listLen(s0.stPath) + 1;
                     let pathOut = prependGuardedPrefix(stUnfOut.stPath, listLen(stUnfOut.stPath) - baseLen, domG, s0.stPath);
                     (stWithHeapFrom(stUnfOut, stAfterMut, stAfterMut.stVars, stUnfOut.stDecls, pathOut), unfOpt)
@@ -3873,7 +3888,10 @@ def evalUserOrUnknownCallDir(
                                         ctx.vcUnfoldFuel <- @ctx.vcUnfoldFuel - 1;
                                         let (s0, domOpt) = evalCalleeDomainGuard(@curCallSt);
                                         match domOpt {
-                                            None -> curCallSt <- s0,
+                                            None -> {
+                                                if (ctx.vcStrictEquivCalls && !provedGateOk) stdlibUnfoldUnmodeled <- true;
+                                                curCallSt <- s0
+                                            },
                                             Some(domG) -> {
                                                 let (stUnfRestored, unfOpt) = unfoldCalleeOnce(s0, domG);
                                                 curCallSt <- match unfOpt {
@@ -3884,10 +3902,12 @@ def evalUserOrUnknownCallDir(
                                                         } else if (isModeledValueType(ctx, retTy, Nil)) {
                                                             equateCompositeUnderGuard(ctx, stUnfRestored, domG, rsym, bodyExpr, retTy)
                                                         } else {
+                                                            if (ctx.vcStrictEquivCalls) stdlibUnfoldUnmodeled <- true;
                                                             stUnfRestored
                                                         },
                                                     None -> {
-                                                        if (isBuiltinStdlibCallee && strStartsWith(nm, "std.math.") && match callee.fsEnsures { Nil -> true, _ -> false }) {
+                                                        if (ctx.vcStrictEquivCalls
+                                                            || (isBuiltinStdlibCallee && strStartsWith(nm, "std.math.") && match callee.fsEnsures { Nil -> true, _ -> false })) {
                                                             stdlibUnfoldUnmodeled <- true
                                                         };
                                                         stUnfRestored
@@ -3895,6 +3915,8 @@ def evalUserOrUnknownCallDir(
                                                 }
                                             },
                                         }
+                                    } else if (ctx.vcStrictEquivCalls && !provedGateOk) {
+                                        stdlibUnfoldUnmodeled <- true
                                     };
 
                                     if (@stdlibUnfoldUnmodeled) {
@@ -3903,7 +3925,8 @@ def evalUserOrUnknownCallDir(
                                         // Assume callee `ensures` (with `vcOldState = Some(calleeSt)` for modular `old(...)`!)
                                         // Suppress `ensures` while evaluating a type invariant on a callee whose parameter
                                         // reaches an active invariant ADT to prevent circular self-proofs.
-                                        let ensList = if (hasMutAlias || calleeReachesActiveInv) Nil else callee.fsEnsures;
+                                        // Under `--equiv` strict mode, NEVER assume `ensures` of an unproved callee.
+                                        let ensList = if (hasMutAlias || calleeReachesActiveInv || (ctx.vcStrictEquivCalls && !provedGateOk)) Nil else callee.fsEnsures;
                                         let needDomGuard =
                                             (!emitObs || ctx.vcInAutoProbe)
                                             && match callee.fsRequires { Nil -> false, _ -> true }
@@ -4760,6 +4783,36 @@ def evalWhile(
 // ============================================================================
 // Per-Function Verification Driver
 // ============================================================================
+def checkFnEnsures(
+    fnCtx: VerifyCtx,
+    spec: FnSpec,
+    entrySnapshot: SymState,
+    stAfter: SymState,
+    retValOpt: Option String
+): Void = {
+    let ensCtx = ctxWithOldState(fnCtx, Some(entrySnapshot));
+    let curEnsSt = cell stAfter;
+    forEach(spec.fsEnsures, (ec: EnsClause) -> {
+        let sCur = @curEnsSt;
+        let ensVars = match (ec.ecBind, retValOpt) {
+            (Some(bname), Some(rv)) -> assocSet(sCur.stVars, bname, SymModeled(rv)),
+            (Some(bname), None) -> assocSet(sCur.stVars, bname, SymUnmodeled),
+            (None, _) -> sCur.stVars,
+        };
+        let (stEnsOut, evOpt) = evalContractTerm(ensCtx, stWithVars(sCur, ensVars), ec.ecExpr);
+        dischargeOptGoal(
+            ensCtx, stEnsOut, "ensures", ec.ecSpan,
+            "postcondition of `" + spec.fsName + "` may not hold",
+            evOpt, None
+        );
+        let stNext = match evOpt {
+            Some(es) -> stWithPath(stEnsOut, es),
+            None -> stEnsOut,
+        };
+        curEnsSt <- stWithVars(stNext, sCur.stVars)
+    })
+}
+
 def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
     // Per proof, including re-verification. Bound both wide trees of distinct
     // arguments and the host stack used by deeply nested optional reflection.
@@ -4996,27 +5049,7 @@ def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
     );
 
     // Discharge all function postconditions (`ensures`) with `vcOldState = Some(entrySnapshot)`
-    let ensCtx = ctxWithOldState(fnCtx, Some(entrySnapshot));
-    let curEnsSt = cell stAfter;
-    forEach(spec.fsEnsures, (ec: EnsClause) -> {
-        let sCur = @curEnsSt;
-        let ensVars = match (ec.ecBind, retValOpt) {
-            (Some(bname), Some(rv)) -> assocSet(sCur.stVars, bname, SymModeled(rv)),
-            (Some(bname), None) -> assocSet(sCur.stVars, bname, SymUnmodeled),
-            (None, _) -> sCur.stVars,
-        };
-        let (stEnsOut, evOpt) = evalContractTerm(ensCtx, stWithVars(sCur, ensVars), ec.ecExpr);
-        dischargeOptGoal(
-            ensCtx, stEnsOut, "ensures", ec.ecSpan,
-            "postcondition of `" + spec.fsName + "` may not hold",
-            evOpt, None
-        );
-        let stNext = match evOpt {
-            Some(es) -> stWithPath(stEnsOut, es),
-            None -> stEnsOut,
-        };
-        curEnsSt <- stWithVars(stNext, sCur.stVars)
-    })
+    checkFnEnsures(fnCtx, spec, entrySnapshot, stAfter, retValOpt)
 }
 
 // ============================================================================
@@ -5105,7 +5138,12 @@ pub def verifyCoreProgramWithOptionsJsonSink(
             equivCtx, prog, specs, equivPairs, entryFile, jsonOut, jsonSink,
             evalTerm, evalContractTerm,
             (c, s, sym, ty) -> assumeOpaqueInvariantsForValue(c, s, sym, ty, TrustEntry),
-            termContainsAssume
+            termContainsAssume,
+            verifySingleFn,
+            checkFnFrameCondition,
+            (c, sp, st0, retOpt) -> checkOpaqueInvariantsForValue(c, st0, sp.fsSpan, "true", retOpt, sp.fsRetTy, "return value", true, Nil, Nil, 0),
+            checkFnEnsures,
+            stripSpecEnsures
         )
     } else if (protocolMode) {
         let adtMaps = buildAdtVerifyMaps(prog.coreAdtNames, prog.coreAdtReg);

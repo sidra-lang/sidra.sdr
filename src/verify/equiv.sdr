@@ -20,7 +20,7 @@ use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listLen, listMap, listAppend}
 use std.str.{intToStr, strStartsWith, strJoin}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys}
 use std.codec.{Value, VBool, VInt, VStr, VArr, VObj}
 use json.{stringify as jsonStringify}
 use ast.{
@@ -34,7 +34,8 @@ use smt.{
     SmtSort, SmtBv, SmtBool, SmtArray, SmtDecl, SmtDeclConst,
     SmtSymKind, SymModeled, LocSort, LocScalar, LocNonScalar,
     CellVal, CellKnown, CellUnknownNonScalar,
-    ArrMemVal, ArrMemKnown, ArrMemNonScalar, smtSortArr32, renderSmtSort
+    ArrMemVal, ArrMemKnown, ArrMemNonScalar, smtSortArr32, renderSmtSort,
+    ensureStrByteAtDecl
 }
 use verify.solver.session.{selectSolver, proofEntry, hasProof, publishProof}
 use verify.solver.workers.{Query, Unsat, Sat, Unknown, InvocationError, solve}
@@ -50,13 +51,14 @@ use verify.solver.{
     isStringType, isTupleType, isPureSmtIteType,
     stWithDeclsAndPath, stWithPath, stWithVars,
     pruneObligationSmt, parseSmtModelRaw, decodeModelValueForType,
-    flushPendingObligations
+    cleanSmtVal, flushPendingObligations
 }
 use verify.analysis.{
     isModeledValueType, smtRepSortForType, addTypeRangeInvariants,
     guardImplies, getSymTagExpr, projectCompositeField,
     instantiateCtorFieldTypes, typeContainsMutableRec,
-    typeContainsMutOrImmRec, typeContainsAnyOpaqueInv
+    typeContainsMutOrImmRec, typeContainsAnyOpaqueInv,
+    canonStdlibVecMapOp, isModeledVecMapOp
 }
 
 pub data EquivPairResult {
@@ -241,6 +243,8 @@ def buildEquivValueGoal(
     ty: Type,
     declsAcc: Cell (List SmtDecl),
     pathAcc: Cell (List String),
+    witnessSyms: Cell (List (String, String)),
+    witnessAliases: Map String String,
     visited: List String
 ): Result String String =
     match ty {
@@ -255,6 +259,8 @@ def buildEquivValueGoal(
                         assocLookup(stS.stArrMems, sSym)
                     ) {
                         (Some(fLen), Some(sLen), Some(ArrMemKnown(fMem)), Some(ArrMemKnown(sMem))) -> {
+                            witnessSyms <- assocSet(@witnessSyms, "__w_flen", fLen);
+                            witnessSyms <- assocSet(@witnessSyms, "__w_slen", sLen);
                             let qi = freshSym(ctx, "eq_i");
                             Ok("(and (= " + fLen + " " + sLen + ") (forall ((" + qi + " (_ BitVec 64))) (=> (and (bvsge " + qi + " #x0000000000000000) (bvslt " + qi + " " + fLen + ")) (= (select " + fMem + " " + qi + ") (select " + sMem + " " + qi + ")))))")
                         },
@@ -271,18 +277,37 @@ def buildEquivValueGoal(
                         assocLookup(stF.stMapKeySorts, fSym)
                     ) {
                         (Some(fSz), Some(sSz), Some(ArrMemKnown(fDom)), Some(ArrMemKnown(sDom)), Some(ArrMemKnown(fVal)), Some(ArrMemKnown(sVal)), Some(kSrt)) -> {
+                            witnessSyms <- assocSet(@witnessSyms, "__w_fsz", fSz);
+                            witnessSyms <- assocSet(@witnessSyms, "__w_ssz", sSz);
                             let qk = freshSym(ctx, "eq_k");
                             Ok("(and (= " + fSz + " " + sSz + ") (forall ((" + qk + " " + renderSmtSort(kSrt) + ")) (and (= (select " + fDom + " " + qk + ") (select " + sDom + " " + qk + ")) (=> (select " + fDom + " " + qk + ") (= (select " + fVal + " " + qk + ") (select " + sVal + " " + qk + "))))))")
                         },
                         _ -> Err("unmodeled `Map` key/value type or representation in equivalence check"),
                     }
                 } else if (isStringType(ty)) {
+                    declsAcc <- ensureStrByteAtDecl(@declsAcc);
                     let qi = freshSym(ctx, "eq_si");
                     let fLen = "((_ zero_extend 1) (__uf_strLen " + fSym + "))";
                     let sLen = "((_ zero_extend 1) (__uf_strLen " + sSym + "))";
                     Ok("(and (= " + fLen + " " + sLen + ") (forall ((" + qi + " (_ BitVec 64))) (=> (and (bvsge " + qi + " #x0000000000000000) (bvslt " + qi + " " + fLen + ")) (= (__uf_strByteAt " + fSym + " " + qi + ") (__uf_strByteAt " + sSym + " " + qi + ")))))")
                 } else match ctxTypeToSmtSort(ctx, ty) {
-                    Some(_) -> Ok("(= " + fSym + " " + sSym + ")"),
+                    Some(rs) -> {
+                        let nameIfCompound = (expr: String) ->
+                            if (strStartsWith(expr, "(") && !strStartsWith(expr, "(_ bv")) {
+                                let ws = freshSym(ctx, "eq_wf");
+                                declsAcc <- Cons(SmtDeclConst(ws, rs), @declsAcc);
+                                pathAcc <- Cons("(= " + ws + " " + expr + ")", @pathAcc);
+                                mapInsert(witnessAliases, expr, ws);
+                                witnessSyms <- assocSet(@witnessSyms, ws, ws);
+                                ws
+                            } else {
+                                witnessSyms <- assocSet(@witnessSyms, expr, expr);
+                                expr
+                            };
+                        let fs = nameIfCompound(fSym);
+                        let ss = nameIfCompound(sSym);
+                        Ok("(= " + fs + " " + ss + ")")
+                    },
                     None -> {
                         if (isArrayType(ty) || isCellType(ty)) {
                             Err("unmodeled mutable container return type in equivalence check")
@@ -319,7 +344,7 @@ def buildEquivValueGoal(
                                         declsAcc <- stS1.stDecls;
                                         pathAcc <- stS1.stPath;
                                         curS <- stS1;
-                                        match buildEquivValueGoal(ctx, stF1, stS1, ffOpt, sfOpt, fty, declsAcc, pathAcc, visited) {
+                                        match buildEquivValueGoal(ctx, stF1, stS1, ffOpt, sfOpt, fty, declsAcc, pathAcc, witnessSyms, witnessAliases, visited) {
                                             Ok(g) -> if (g != "true") partsRev <- Cons(g, @partsRev),
                                             Err(e) -> errOpt <- Some(e),
                                         }
@@ -342,6 +367,8 @@ def buildEquivValueGoal(
                                         Some(info) -> {
                                             let fTag = getSymTagExpr(stF, fSym);
                                             let sTag = getSymTagExpr(stS, sSym);
+                                            witnessSyms <- assocSet(@witnessSyms, fSym, fSym);
+                                            witnessSyms <- assocSet(@witnessSyms, sSym, sSym);
                                             let isSingle = listLen(info.variants) == 1;
                                             let partsRev: Cell (List String) = cell (if (isSingle) Nil else ["(= " + fTag + " " + sTag + ")"]);
                                             let errOpt: Cell (Option String) = cell None;
@@ -365,7 +392,7 @@ def buildEquivValueGoal(
                                                             declsAcc <- stS1.stDecls;
                                                             pathAcc <- stS1.stPath;
                                                             curS <- stS1;
-                                                            match buildEquivValueGoal(ctx, stF1, stS1, ffOpt, sfOpt, fty, declsAcc, pathAcc, nextVis) {
+                                                            match buildEquivValueGoal(ctx, stF1, stS1, ffOpt, sfOpt, fty, declsAcc, pathAcc, witnessSyms, witnessAliases, nextVis) {
                                                                 Ok(g) -> if (g != "true") vPartsRev <- Cons(g, @vPartsRev),
                                                                 Err(e) -> errOpt <- Some(e),
                                                             }
@@ -400,15 +427,37 @@ def buildEquivValueGoal(
         },
     }
 
-def decodeSymDisplay(
+def decodeFieldExprVal(
     ctx: VerifyCtx,
     symVals: Map String String,
     symTypes: Map String String,
+    witnessAliases: Map String String,
+    st: SymState,
+    expr: String,
+    ty: Type
+): String = {
+    let resolved = match mapGet(witnessAliases, expr) { Some(ws) -> ws, None -> expr };
+    match decodeSymDisplayRec(ctx, symVals, symTypes, witnessAliases, st, resolved, ty, 1) {
+        Some(v) -> v,
+        None ->
+            if (!strStartsWith(resolved, "(")) cleanSmtVal(resolved)
+            else "_",
+    }
+}
+
+def decodeSymDisplayRec(
+    ctx: VerifyCtx,
+    symVals: Map String String,
+    symTypes: Map String String,
+    witnessAliases: Map String String,
     st: SymState,
     sym: String,
-    ty: Type
+    ty: Type,
+    depth: Int
 ): Option String =
-    if (isVecType(ty)) {
+    if (depth > 8) None
+    else if (isStringType(ty)) None
+    else if (isVecType(ty)) {
         match assocLookup(st.stArrLens, sym) {
             Some(lenSym) -> match mapGet(symVals, lenSym) {
                 Some(lv) -> Some("Vec(len=" + lv + ")"),
@@ -434,18 +483,103 @@ def decodeSymDisplay(
         }
     } else if (isCellType(ty)) {
         match assocLookup(st.stCells, sym) {
-            Some(CellKnown(innerSym)) -> match decodeModelValueForType(ctx.vcAdtReg, symVals, symTypes, innerSym, elemTypeOf(ty), 0) {
-                Some((_, v)) -> Some("cell(" + v + ")"),
+            Some(CellKnown(innerSym)) -> match decodeSymDisplayRec(ctx, symVals, symTypes, witnessAliases, st, innerSym, elemTypeOf(ty), depth + 1) {
+                Some(v) -> Some("cell(" + v + ")"),
                 None -> None,
             },
             _ -> None,
         }
     } else {
-        match decodeModelValueForType(ctx.vcAdtReg, symVals, symTypes, sym, ty, 0) {
-            Some((_, v)) -> Some(v),
-            None -> None,
+        match (assocLookup(st.stDataCtorTags, sym), assocLookup(st.stDataFields, sym), adtHeadAndArgs(ty)) {
+            (Some(ctag), Some(fields), (Some(adtNm), _)) -> match mapGet(ctx.vcAdtReg, adtNm) {
+                Some(info) -> {
+                    let matchedVi: Cell (Option VariantInfo) = cell None;
+                    forEach(info.variants, (vi: VariantInfo) -> {
+                        if (vi.tag == ctag) matchedVi <- Some(vi)
+                    });
+                    match @matchedVi {
+                        Some(vi) -> {
+                            let ftys = instantiateCtorFieldTypes(ctx, vi.vname, ty);
+                            let cn = prettySymbolName(vi.vname);
+                            match ftys {
+                                Nil -> Some(cn),
+                                _ -> {
+                                    let partsRev: Cell (List String) = cell Nil;
+                                    let idx = cell 0;
+                                    let fCur = cell fields;
+                                    let tCur = cell ftys;
+                                    while (match (@fCur, @tCur) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                                        match (@fCur, @tCur) {
+                                            (Cons(fOpt, rf), Cons(fty, rt)) -> {
+                                                let fv = match fOpt {
+                                                    Some(fe) -> decodeFieldExprVal(ctx, symVals, symTypes, witnessAliases, st, fe, fty),
+                                                    None -> "_",
+                                                };
+                                                let item = match vi.fieldNames {
+                                                    Some(fnames) -> {
+                                                        let fnOut: Cell String = cell "";
+                                                        let fi = cell 0;
+                                                        forEach(fnames, fnm -> {
+                                                            if (@fi == @idx) fnOut <- fnm;
+                                                            fi <- @fi + 1
+                                                        });
+                                                        if (@fnOut != "") @fnOut + ": " + fv else fv
+                                                    },
+                                                    None -> fv,
+                                                };
+                                                partsRev <- Cons(item, @partsRev);
+                                                fCur <- rf;
+                                                tCur <- rt;
+                                                idx <- @idx + 1
+                                            },
+                                            _ -> (),
+                                        }
+                                    };
+                                    match vi.fieldNames {
+                                        Some(_) -> Some(prettySymbolName(adtNm) + " { " + strJoin(listRev(@partsRev), ", ") + " }"),
+                                        None -> Some(cn + "(" + strJoin(listRev(@partsRev), ", ") + ")"),
+                                    }
+                                },
+                            }
+                        },
+                        None -> match decodeModelValueForType(ctx.vcAdtReg, symVals, symTypes, sym, ty, depth) {
+                            Some((_, v)) -> Some(v),
+                            None -> None,
+                        },
+                    }
+                },
+                None -> match decodeModelValueForType(ctx.vcAdtReg, symVals, symTypes, sym, ty, depth) {
+                    Some((_, v)) -> Some(v),
+                    None -> None,
+                },
+            },
+            _ -> match decodeModelValueForType(ctx.vcAdtReg, symVals, symTypes, sym, ty, depth) {
+                Some((_, v)) -> Some(v),
+                None -> None,
+            },
         }
     }
+
+def decodeSymDisplay(
+    ctx: VerifyCtx,
+    symVals: Map String String,
+    symTypes: Map String String,
+    st: SymState,
+    sym: String,
+    ty: Type
+): Option String =
+    decodeSymDisplayRec(ctx, symVals, symTypes, mapNew(), st, sym, ty, 0)
+
+def decodeSymDisplayWithAliases(
+    ctx: VerifyCtx,
+    symVals: Map String String,
+    symTypes: Map String String,
+    witnessAliases: Map String String,
+    st: SymState,
+    sym: String,
+    ty: Type
+): Option String =
+    decodeSymDisplayRec(ctx, symVals, symTypes, witnessAliases, st, sym, ty, 0)
 
 def decodeInputsFromModel(
     ctx: VerifyCtx,
@@ -491,10 +625,16 @@ def querySingleEquivSmt(
     }
 }
 
-def freshEquivCtx(base: VerifyCtx, curFn: String): VerifyCtx = {
+def freshEquivCtxWith(
+    base: VerifyCtx,
+    curFn: String,
+    specs: Map String FnSpec,
+    provedFns: Option (Map String Bool),
+    strictCalls: Bool
+): VerifyCtx = {
     let scoped = ctxForFn(base, curFn, None, None);
     VerifyCtx {
-        vcSpecs: scoped.vcSpecs, vcExterns: scoped.vcExterns,
+        vcSpecs: specs, vcExterns: scoped.vcExterns,
         vcCtorTags: scoped.vcCtorTags, vcCtorAdt: scoped.vcCtorAdt,
         vcCtorFieldTypes: scoped.vcCtorFieldTypes, vcAdtVariantCount: scoped.vcAdtVariantCount,
         vcAdtTypeParams: scoped.vcAdtTypeParams, vcAdtReg: scoped.vcAdtReg,
@@ -502,7 +642,7 @@ def freshEquivCtx(base: VerifyCtx, curFn: String): VerifyCtx = {
         vcFnModifies: scoped.vcFnModifies, vcOrigFnNames: scoped.vcOrigFnNames,
         vcLiftedFns: scoped.vcLiftedFns, vcCallGraph: scoped.vcCallGraph,
         vcFacts: scoped.vcFacts, vcAliasRiskCallees: scoped.vcAliasRiskCallees,
-        vcProvedFns: scoped.vcProvedFns, vcBlockedByCycle: scoped.vcBlockedByCycle,
+        vcProvedFns: provedFns, vcBlockedByCycle: scoped.vcBlockedByCycle,
         vcUnfoldStack: Nil, vcUnfoldFuel: cell 1024, vcAssumeDepth: cell 0,
         vcExprBytes: cell 1048576, vcUnfoldMemo: mapNew(),
         vcOldState: None, vcQuantLets: None,
@@ -511,12 +651,194 @@ def freshEquivCtx(base: VerifyCtx, curFn: String): VerifyCtx = {
         vcJoins: cell Nil, vcLastJumped: cell false,
         vcSolver: scoped.vcSolver, vcTimeoutMs: scoped.vcTimeoutMs,
         vcCheckImplicit: scoped.vcCheckImplicit, vcFloatModel: scoped.vcFloatModel,
+        vcStrictEquivCalls: strictCalls,
         vcInAutoProbe: false, vcAutoSummaries: scoped.vcAutoSummaries,
         vcNextSym: scoped.vcNextSym, vcSymTypes: scoped.vcSymTypes,
         vcHideUserVars: false, vcPendingObsRev: cell Nil,
         vcResultsRev: cell Nil, vcSolverErr: cell None,
     }
 }
+
+def extractInputsFromObModel(inputs: List (String, String, Type), obModel: List (String, String)): List (String, String) =
+    match obModel {
+        Nil -> Nil,
+        ms -> {
+            let rev: Cell (List (String, String)) = cell Nil;
+            forEach(inputs, ((nm, _, _)) -> {
+                match assocLookup(ms, nm) {
+                    Some(v) -> rev <- Cons((nm, v), @rev),
+                    None -> (),
+                }
+            });
+            listRev(@rev)
+        },
+    }
+
+def pickFirstBadOb(obs: List ObResult): Option ObResult = {
+    let badOpt: Cell (Option ObResult) = cell None;
+    forEach(obs, (ob: ObResult) -> {
+        if (ob.obStatus == ObFailed) {
+            match @badOpt {
+                Some(prev) if (prev.obStatus == ObFailed) -> (),
+                _ -> badOpt <- Some(ob),
+            }
+        } else if (ob.obStatus == ObUnknown && match @badOpt { None -> true, Some(_) -> false }) {
+            badOpt <- Some(ob)
+        }
+    });
+    @badOpt
+}
+
+def typeContainsMutableContainer(ctx: VerifyCtx, ty: Type, visited: List String): Bool =
+    if (isCellType(ty) || isMutArrayType(ty) || isVecType(ty) || isMapType(ty)) true
+    else if (listLen(visited) > 12) false
+    else match ty {
+        TyTuple(ts) -> any(ts, ft -> typeContainsMutableContainer(ctx, ft, visited)),
+        _ -> match adtHeadAndArgs(ty) {
+            (Some(adtNm), _) ->
+                if (listContainsStr(visited, adtNm)) false
+                else match mapGet(ctx.vcAdtReg, adtNm) {
+                    Some(info) -> any(info.variants, (vi: VariantInfo) ->
+                        any(instantiateCtorFieldTypes(ctx, vi.vname, ty), ft ->
+                            typeContainsMutableContainer(ctx, ft, Cons(adtNm, visited))
+                        )
+                    ),
+                    None -> false,
+                },
+            _ -> false,
+        },
+    }
+
+def isModeledDirectStdlibHelper(ctx: VerifyCtx, specs: Map String FnSpec, nm: String): Bool =
+    match canonStdlibVecMapOp(specs, ctx.vcFnModOwner, ctx.vcOrigFnNames, nm) {
+        Some(orig) if (isModeledVecMapOp(orig)) -> true,
+        _ ->
+            strStartsWith(nm, "std.math.")
+            && match mapGet(specs, nm) {
+                Some(sp) -> match sp.fsRequires { Nil -> true, _ -> false }
+                    && match diagGetFile(sp.fsSpan.fileId) { Some(sf) -> sf.sfIsBuiltinStdlib, None -> false },
+                None -> false,
+            },
+    }
+
+def collectReachableHelpersPostOrder(
+    ctx: VerifyCtx,
+    specs: Map String FnSpec,
+    fastName: String,
+    specName: String
+): List String = {
+    let visited: Map String Bool = mapNew();
+    let orderRev: Cell (List String) = cell Nil;
+    let visit = (nm: String) -> {
+        if (!mapContains(visited, nm) && !isModeledDirectStdlibHelper(ctx, specs, nm)) {
+            mapInsert(visited, nm, true);
+            match mapGet(ctx.vcCallGraph, nm) {
+                Some(callees) -> forEach(callees, c -> {
+                    if (mapContains(specs, c)) visit(c)
+                }),
+                None -> (),
+            };
+            if (nm != fastName && nm != specName) {
+                orderRev <- Cons(nm, @orderRev)
+            }
+        }
+    };
+    visit(fastName);
+    visit(specName);
+    listRev(@orderRev)
+}
+
+def queryVecDiffWitness(
+    ctx: VerifyCtx,
+    stF: SymState,
+    stS: SymState,
+    fSym: String,
+    sSym: String,
+    elemTy: Type,
+    decls: List SmtDecl,
+    path: List String,
+    inputs: List (String, String, Type),
+    baseSt: SymState,
+    decodeUsers: List (String, String)
+): Option (List (String, String), String, String) =
+    match (
+        assocLookup(stF.stArrLens, fSym),
+        assocLookup(stS.stArrLens, sSym),
+        assocLookup(stF.stArrMems, fSym),
+        assocLookup(stS.stArrMems, sSym),
+        ctxTypeToSmtSort(ctx, elemTy)
+    ) {
+        (Some(fLen), Some(sLen), Some(ArrMemKnown(fMem)), Some(ArrMemKnown(sMem)), Some(eSrt)) -> {
+            let wi = freshSym(ctx, "eq_wi");
+            let wfv = freshSym(ctx, "eq_wfv");
+            let wsv = freshSym(ctx, "eq_wsv");
+            let decls1 = Cons(SmtDeclConst(wi, SmtBv(64)), Cons(SmtDeclConst(wfv, eSrt), Cons(SmtDeclConst(wsv, eSrt), decls)));
+            let wGoal = "(not (and (bvsge " + wi + " #x0000000000000000) (bvslt " + wi + " " + fLen + ") (= " + fLen + " " + sLen + ") (= " + wfv + " (select " + fMem + " " + wi + ")) (= " + wsv + " (select " + sMem + " " + wi + ")) (not (= " + wfv + " " + wsv + "))))";
+            let uvars = assocSet(assocSet(assocSet(decodeUsers, "__wfv", wfv), "__wsv", wsv), "__wi", wi);
+            match querySingleEquivSmt(ctx, decls1, path, uvars, wGoal) {
+                Ok((_, Some(wModel), false)) -> {
+                    let (sv, _) = parseSmtModelRaw(wModel, decls1);
+                    match (mapGet(sv, fLen), mapGet(sv, wi), mapGet(sv, wfv), mapGet(sv, wsv)) {
+                        (Some(lv), Some(iv), Some(fv), Some(svv)) ->
+                            Some((decodeInputsFromModel(ctx, wModel, decls1, baseSt, inputs), "Vec(len=" + lv + ", [" + iv + "]=" + fv + ")", "Vec(len=" + lv + ", [" + iv + "]=" + svv + ")")),
+                        _ -> None,
+                    }
+                },
+                _ -> None,
+            }
+        },
+        _ -> None,
+    }
+
+def queryMapDiffWitness(
+    ctx: VerifyCtx,
+    stF: SymState,
+    stS: SymState,
+    fSym: String,
+    sSym: String,
+    valTy: Type,
+    decls: List SmtDecl,
+    path: List String,
+    inputs: List (String, String, Type),
+    baseSt: SymState,
+    decodeUsers: List (String, String)
+): Option (List (String, String), String, String) =
+    match (
+        assocLookup(stF.stArrLens, fSym),
+        assocLookup(stS.stArrLens, sSym),
+        assocLookup(stF.stMapDoms, fSym),
+        assocLookup(stS.stMapDoms, sSym),
+        assocLookup(stF.stArrMems, fSym),
+        assocLookup(stS.stArrMems, sSym),
+        assocLookup(stF.stMapKeySorts, fSym),
+        ctxTypeToSmtSort(ctx, valTy)
+    ) {
+        (Some(fSz), Some(sSz), Some(ArrMemKnown(fDom)), Some(ArrMemKnown(sDom)), Some(ArrMemKnown(fVal)), Some(ArrMemKnown(sVal)), Some(kSrt), Some(vSrt)) -> {
+            let wk = freshSym(ctx, "eq_wk");
+            let wfd = freshSym(ctx, "eq_wfd");
+            let wsd = freshSym(ctx, "eq_wsd");
+            let wfv = freshSym(ctx, "eq_wfv");
+            let wsv = freshSym(ctx, "eq_wsv");
+            let decls1 = Cons(SmtDeclConst(wk, kSrt), Cons(SmtDeclConst(wfd, SmtBool), Cons(SmtDeclConst(wsd, SmtBool), Cons(SmtDeclConst(wfv, vSrt), Cons(SmtDeclConst(wsv, vSrt), decls)))));
+            let wGoal = "(not (and (= " + fSz + " " + sSz + ") (= " + wfd + " (select " + fDom + " " + wk + ")) (= " + wsd + " (select " + sDom + " " + wk + ")) (= " + wfv + " (select " + fVal + " " + wk + ")) (= " + wsv + " (select " + sVal + " " + wk + ")) (or (not (= " + wfd + " " + wsd + ")) (and " + wfd + " (not (= " + wfv + " " + wsv + "))))))";
+            let uvars = assocSet(assocSet(assocSet(decodeUsers, "__wk", wk), "__wfv", wfv), "__wsv", wsv);
+            match querySingleEquivSmt(ctx, decls1, path, uvars, wGoal) {
+                Ok((_, Some(wModel), false)) -> {
+                    let (sv, _) = parseSmtModelRaw(wModel, decls1);
+                    match (mapGet(sv, fSz), mapGet(sv, wk), mapGet(sv, wfd), mapGet(sv, wsd)) {
+                        (Some(szv), Some(kv), Some(fdv), Some(sdv)) -> {
+                            let fEntry = if (fdv == "true") match mapGet(sv, wfv) { Some(v) -> "[" + kv + "]=" + v, None -> "[" + kv + "]=present" } else "[" + kv + "]=absent";
+                            let sEntry = if (sdv == "true") match mapGet(sv, wsv) { Some(v) -> "[" + kv + "]=" + v, None -> "[" + kv + "]=present" } else "[" + kv + "]=absent";
+                            Some((decodeInputsFromModel(ctx, wModel, decls1, baseSt, inputs), "Map(len=" + szv + ", " + fEntry + ")", "Map(len=" + szv + ", " + sEntry + ")"))
+                        },
+                        _ -> None,
+                    }
+                },
+                _ -> None,
+            }
+        },
+        _ -> None,
+    }
 
 def checkSingleEquivPair(
     ctx: VerifyCtx,
@@ -527,7 +849,12 @@ def checkSingleEquivPair(
     evalBody: (VerifyCtx, SymState, TaggedTerm, Bool) -> (SymState, Option String),
     evalGuard: (VerifyCtx, SymState, TaggedTerm) -> (SymState, Option String),
     assumeInvFn: (VerifyCtx, SymState, String, Type) -> SymState,
-    hasAssumeFn: TaggedTerm -> Bool
+    hasAssumeFn: TaggedTerm -> Bool,
+    verifySingleFnCb: (VerifyCtx, FnSpec) -> Void,
+    checkFrameCb: (VerifyCtx, FnSpec, SymState) -> Void,
+    checkRetOpaqueCb: (VerifyCtx, FnSpec, SymState, Option String) -> SymState,
+    checkEnsuresCb: (VerifyCtx, FnSpec, SymState, SymState, Option String) -> Void,
+    stripEnsuresCb: FnSpec -> FnSpec
 ): Result EquivPairResult String = {
     let fastSpec = resolveEquivFnName(prog, specs, fastRaw, "fast")?;
     let specSpec = resolveEquivFnName(prog, specs, specRaw, "spec")?;
@@ -542,15 +869,69 @@ def checkSingleEquivPair(
 
     let assumeShadowed = mapContains(prog.coreExterns, "assume") || mapContains(prog.coreFns, "assume");
     let hasFv = match (fastSpec.fsFvs, specSpec.fsFvs) { (Nil, Nil) -> false, _ -> true };
+    let reachableHelpers = collectReachableHelpersPostOrder(ctx, specs, fastSpec.fsName, specSpec.fsName);
+    let helperErrOpt: Cell (Option (String, String, Option String)) = cell None;
+    forEach(reachableHelpers, hnm -> {
+        if (match @helperErrOpt { None -> true, Some(_) -> false }) {
+            match mapGet(specs, hnm) {
+                Some(hsp) -> {
+                    if (!assumeShadowed && hasAssumeFn(hsp.fsBody)) {
+                        helperErrOpt <- Some(("equiv_assume_disallowed", "reachable helper `" + hnm + "` contains `assume(...)` and cannot be used in `--equiv`", Some("remove `assume` or replace it with `requires`")))
+                    } else if (mapContains(ctx.vcFacts.ambient, hnm)) {
+                        helperErrOpt <- Some(("equiv_side_effect", "reachable helper `" + hnm + "` has external/ambient side effects and cannot be proved equivalent", Some("extract pure cores and compare those with `--equiv`")))
+                    }
+                },
+                None -> (),
+            }
+        }
+    });
     if (hasFv) {
         mkUnknown("unmodeled_expr", "closures with captured free variables are not supported in `--equiv`", None, None)
     } else if (!assumeShadowed && (hasAssumeFn(fastSpec.fsBody) || hasAssumeFn(specSpec.fsBody))) {
         mkUnknown("equiv_assume_disallowed", "functions containing `assume(...)` cannot be used in `--equiv`", Some("remove `assume` or replace it with `requires`"), None)
     } else if (mapContains(ctx.vcFacts.ambient, fastSpec.fsName) || mapContains(ctx.vcFacts.ambient, specSpec.fsName)) {
         mkUnknown("equiv_side_effect", "functions with external/ambient side effects cannot be proved equivalent", Some("extract pure cores and compare those with `--equiv`"), None)
+    } else if (match @helperErrOpt { Some(_) -> true, None -> false }) {
+        match @helperErrOpt {
+            Some((r, m, h)) -> mkUnknown(r, m, h, None),
+            None -> mkUnknown("unmodeled_expr", "helper verification failed", None, None),
+        }
     } else if (fnMayHaveAliasedMutParams(ctx, specSpec.fsParams)) {
         mkUnknown("mutable_aliasing", "functions with multiple or nested mutable container parameters may alias and fail closed in `--equiv`", Some("pass pure value snapshots or a single non-aliased container parameter"), None)
     } else {
+        // Pre-verify reachable helpers in post-order so `--equiv` never trusts
+        // unverified `ensures`, auto-summaries, or opaque invariants.
+        let helperProvedMap: Map String Bool = mapNew();
+        let equivSpecs: Map String FnSpec = mapNew();
+        forEach(mapKeys(specs), k -> forEach(mapGet(specs, k), sp -> mapInsert(equivSpecs, k, sp)));
+        let helperSolverErr: Cell (Option String) = cell None;
+        forEach(reachableHelpers, hnm -> {
+            if (match @helperSolverErr { None -> true, Some(_) -> false }) {
+                match mapGet(equivSpecs, hnm) {
+                    Some(hsp) -> {
+                        let hCtx = freshEquivCtxWith(ctx, hnm, equivSpecs, Some(helperProvedMap), true);
+                        verifySingleFnCb(hCtx, hsp);
+                        flushPendingObligations(hCtx);
+                        match @hCtx.vcSolverErr {
+                            Some(e) -> helperSolverErr <- Some(e),
+                            None -> {
+                                let hObs = listRev(@hCtx.vcResultsRev);
+                                let okH = all(hObs, (ob: ObResult) -> ob.obStatus == ObProved);
+                                mapInsert(helperProvedMap, hnm, okH);
+                                if (!okH) {
+                                    mapInsert(equivSpecs, hnm, stripEnsuresCb(hsp))
+                                }
+                            },
+                        }
+                    },
+                    None -> (),
+                }
+            }
+        });
+        match @helperSolverErr {
+            Some(e) -> Err(e),
+            None -> {
+        let _ = evalGuard;
         // Build shared symbolic inputs `x_0..x_{n-1}`
         let decls: Cell (List SmtDecl) = cell Nil;
         let path: Cell (List String) = cell Nil;
@@ -716,32 +1097,53 @@ def checkSingleEquivPair(
                     stDataTags: Nil, stDataCtorTags: Nil, stDataFields: Nil,
                     stPath: @path, stUserVars: @uvars, stTrustedOpaque: Nil,
                 };
-                let ctxSpecPre = freshEquivCtx(ctx, specSpec.fsName);
+                let ctxSpecPre = freshEquivCtxWith(ctx, specSpec.fsName, equivSpecs, Some(helperProvedMap), true);
                 let baseStCur = cell baseSt0;
                 forEach(listRev(@opaqueAssumesRev), ((psym, pty)) ->
                     baseStCur <- assumeInvFn(ctxSpecPre, @baseStCur, psym, pty)
                 );
 
-                // Assume `specFn.requires(x)` as the shared legal input domain
+                // Validate safety of `specFn.requires(x)` before assuming it as the shared legal input domain
                 let reqUnmodeled = cell false;
                 forEach(specSpec.fsRequires, ((_, reqT)) -> {
                     if (!@reqUnmodeled) {
-                        let (st1, rvOpt) = evalGuard(ctxSpecPre, @baseStCur, reqT);
+                        let (st1, rvOpt) = evalBody(ctxSpecPre, @baseStCur, reqT, true);
                         match rvOpt {
                             Some(rs) -> baseStCur <- stWithPath(st1, rs),
                             None -> reqUnmodeled <- true,
                         }
                     }
                 });
-
-                if (@reqUnmodeled) {
+                flushPendingObligations(ctxSpecPre);
+                match @ctxSpecPre.vcSolverErr {
+                    Some(e) -> Err(e),
+                    None -> match pickFirstBadOb(listRev(@ctxSpecPre.vcResultsRev)) {
+                        Some(badOb) -> {
+                            let reason =
+                                if (badOb.obStatus == ObUnknown) badOb.obReason
+                                else "spec_safety_violated";
+                            Ok(EquivPairResult {
+                                eprFast: fastSpec.fsName,
+                                eprSpec: specSpec.fsName,
+                                eprSpan: badOb.obSpan,
+                                eprStatus: badOb.obStatus,
+                                eprReason: reason,
+                                eprMsg: "spec `" + specSpec.fsName + "` precondition: " + badOb.obMsg,
+                                eprHint: badOb.obHint,
+                                eprLogic: badOb.obLogic,
+                                eprInputs: extractInputsFromObModel(inputs, badOb.obModel),
+                                eprFastResult: None,
+                                eprSpecResult: None,
+                            })
+                        },
+                        None -> if (@reqUnmodeled) {
                     mkUnknown("unmodeled_expr", "precondition (`requires`) of `" + specSpec.fsName + "` contains unmodeled constructs", None, None)
                 } else {
                     let baseSt = @baseStCur;
                     let basePathLen = listLen(baseSt.stPath);
 
-                    // Phase 1a: Verify `fastFn.requires(x)` and all implicit/explicit safety obligations of `fastFn`
-                    let ctxFast = freshEquivCtx(ctx, fastSpec.fsName);
+                    // Phase 1a: Verify `fastFn.requires(x)`, body safety, frame, opaque invariants & `ensures`
+                    let ctxFast = freshEquivCtxWith(ctx, fastSpec.fsName, equivSpecs, Some(helperProvedMap), true);
                     let fastIn0 = cloneHeapState(baseSt, @fastVars, baseSt.stDecls, baseSt.stPath);
                     let fastCur = cell fastIn0;
                     forEach(fastSpec.fsRequires, ((rsp, reqT)) -> {
@@ -771,42 +1173,21 @@ def checkSingleEquivPair(
                             },
                         }
                     });
-                    let (stFastOut, fastRetOpt) = evalBody(ctxFast, @fastCur, fastSpec.fsBody, true);
+                    let entryFastSt = @fastCur;
+                    checkFrameCb(ctxFast, fastSpec, entryFastSt);
+                    let (stFastOut0, fastRetOpt) = evalBody(ctxFast, entryFastSt, fastSpec.fsBody, true);
+                    let stFastOut = checkRetOpaqueCb(ctxFast, fastSpec, stFastOut0, fastRetOpt);
+                    checkEnsuresCb(ctxFast, fastSpec, entryFastSt, stFastOut, fastRetOpt);
                     flushPendingObligations(ctxFast);
                     match @ctxFast.vcSolverErr {
                         Some(e) -> Err(e),
                         None -> {
-                            let fastObs = listRev(@ctxFast.vcResultsRev);
-                            let badFastOpt: Cell (Option ObResult) = cell None;
-                            forEach(fastObs, (ob: ObResult) -> {
-                                if (ob.obStatus == ObFailed) {
-                                    match @badFastOpt {
-                                        Some(prev) if (prev.obStatus == ObFailed) -> (),
-                                        _ -> badFastOpt <- Some(ob),
-                                    }
-                                } else if (ob.obStatus == ObUnknown && match @badFastOpt { None -> true, Some(_) -> false }) {
-                                    badFastOpt <- Some(ob)
-                                }
-                            });
-                            match @badFastOpt {
+                            match pickFirstBadOb(listRev(@ctxFast.vcResultsRev)) {
                                 Some(badOb) -> {
                                     let reason =
                                         if (badOb.obStatus == ObUnknown) badOb.obReason
                                         else if (badOb.obKind == "equiv_requires") "equiv_requires_strengthened"
                                         else "equiv_safety_violated";
-                                    let decodedInputs = match badOb.obModel {
-                                        Nil -> Nil,
-                                        ms -> {
-                                            let rev: Cell (List (String, String)) = cell Nil;
-                                            forEach(inputs, ((nm, _, _)) -> {
-                                                match assocLookup(ms, nm) {
-                                                    Some(v) -> rev <- Cons((nm, v), @rev),
-                                                    None -> (),
-                                                }
-                                            });
-                                            listRev(@rev)
-                                        },
-                                    };
                                     Ok(EquivPairResult {
                                         eprFast: fastSpec.fsName,
                                         eprSpec: specSpec.fsName,
@@ -816,33 +1197,24 @@ def checkSingleEquivPair(
                                         eprMsg: badOb.obMsg,
                                         eprHint: badOb.obHint,
                                         eprLogic: badOb.obLogic,
-                                        eprInputs: decodedInputs,
+                                        eprInputs: extractInputsFromObModel(inputs, badOb.obModel),
                                         eprFastResult: None,
                                         eprSpecResult: None,
                                     })
                                 },
                                 None -> {
-                                    // Phase 1b: Evaluate `specFn` from its own isolated clone of `baseSt`
-                                    let ctxSpec = freshEquivCtx(ctx, specSpec.fsName);
+                                    // Phase 1b: Evaluate `specFn` (body safety, frame, opaque invariants & `ensures`)
+                                    let ctxSpec = freshEquivCtxWith(ctx, specSpec.fsName, equivSpecs, Some(helperProvedMap), true);
                                     let specIn = cloneHeapState(baseSt, @specVars, stFastOut.stDecls, baseSt.stPath);
-                                    let (stSpecOut, specRetOpt) = evalBody(ctxSpec, specIn, specSpec.fsBody, true);
+                                    checkFrameCb(ctxSpec, specSpec, specIn);
+                                    let (stSpecOut0, specRetOpt) = evalBody(ctxSpec, specIn, specSpec.fsBody, true);
+                                    let stSpecOut = checkRetOpaqueCb(ctxSpec, specSpec, stSpecOut0, specRetOpt);
+                                    checkEnsuresCb(ctxSpec, specSpec, specIn, stSpecOut, specRetOpt);
                                     flushPendingObligations(ctxSpec);
                                     match @ctxSpec.vcSolverErr {
                                         Some(e) -> Err(e),
                                         None -> {
-                                            let specObs = listRev(@ctxSpec.vcResultsRev);
-                                            let badSpecOpt: Cell (Option ObResult) = cell None;
-                                            forEach(specObs, (ob: ObResult) -> {
-                                                if (ob.obStatus == ObFailed) {
-                                                    match @badSpecOpt {
-                                                        Some(prev) if (prev.obStatus == ObFailed) -> (),
-                                                        _ -> badSpecOpt <- Some(ob),
-                                                    }
-                                                } else if (ob.obStatus == ObUnknown && match @badSpecOpt { None -> true, Some(_) -> false }) {
-                                                    badSpecOpt <- Some(ob)
-                                                }
-                                            });
-                                            match @badSpecOpt {
+                                            match pickFirstBadOb(listRev(@ctxSpec.vcResultsRev)) {
                                                 Some(badOb) -> {
                                                     let reason =
                                                         if (badOb.obStatus == ObUnknown) badOb.obReason
@@ -856,7 +1228,7 @@ def checkSingleEquivPair(
                                                         eprMsg: "spec `" + specSpec.fsName + "`: " + badOb.obMsg,
                                                         eprHint: badOb.obHint,
                                                         eprLogic: badOb.obLogic,
-                                                        eprInputs: Nil,
+                                                        eprInputs: extractInputsFromObModel(inputs, badOb.obModel),
                                                         eprFastResult: None,
                                                         eprSpecResult: None,
                                                     })
@@ -918,8 +1290,62 @@ def checkSingleEquivPair(
 
                                                     let eqPartsRev: Cell (List String) = cell Nil;
                                                     let eqErrOpt: Cell (Option String) = cell None;
+                                                    let witnessSyms: Cell (List (String, String)) = cell Nil;
+                                                    let witnessAliases: Map String String = mapNew();
+                                                    let aliasMismatchOpt: Cell (Option (String, String, String)) = cell None;
+                                                    let aliasUnknownOpt: Cell (Option String) = cell None;
 
-                                                    match buildEquivValueGoal(ctx, stFComb, stSComb, fResSymOpt, sResSymOpt, specSpec.fsRetTy, declsAcc, pathAcc, Nil) {
+                                                    // P1-3: Check return-value aliasing identity against mutable input parameters
+                                                    let retIsDirectMut = isCellType(specSpec.fsRetTy) || isMutArrayType(specSpec.fsRetTy) || isVecType(specSpec.fsRetTy) || isMapType(specSpec.fsRetTy);
+                                                    let retHasMut = typeContainsMutableContainer(ctx, specSpec.fsRetTy, Nil);
+                                                    if (retHasMut && match mutParams { Cons(_, _) -> true, Nil -> false }) {
+                                                        if (!retIsDirectMut) {
+                                                            aliasUnknownOpt <- Some("composite return value containing a mutable container alongside mutable parameter(s) cannot yet verify aliasing identity")
+                                                        } else match (fResSymOpt, sResSymOpt) {
+                                                            (Some(fSym), Some(sSym)) -> {
+                                                                let isParamLoc = (loc: String) -> any(mutParams, ((_, pLoc, _)) -> pLoc == loc);
+                                                                let fIsFresh = !isParamLoc(fSym);
+                                                                let sIsFresh = !isParamLoc(sSym);
+                                                                let isKnownBaseLoc = (loc: String, st: SymState) ->
+                                                                    isParamLoc(loc)
+                                                                    || match assocLookup(st.stArrMems, loc) { Some(_) -> true, None -> false }
+                                                                    || match assocLookup(st.stCells, loc) { Some(_) -> true, None -> false };
+                                                                forEach(mutParams, ((mpNm, mpLoc, _)) -> {
+                                                                    if (match @aliasMismatchOpt { None -> true, Some(_) -> false } && match @aliasUnknownOpt { None -> true, Some(_) -> false }) {
+                                                                        let fAli = fSym == mpLoc;
+                                                                        let sAli = sSym == mpLoc;
+                                                                        if (fAli != sAli) {
+                                                                            if ((fAli || isKnownBaseLoc(fSym, stFComb)) && (sAli || isKnownBaseLoc(sSym, stSComb))) {
+                                                                                let fTag = if (fAli) "aliases `" + mpNm + "`" else "fresh allocation";
+                                                                                let sTag = if (sAli) "aliases `" + mpNm + "`" else "fresh allocation";
+                                                                                aliasMismatchOpt <- Some((mpNm, fTag, sTag))
+                                                                            } else {
+                                                                                aliasUnknownOpt <- Some("ambiguous return aliasing against mutable parameter `" + mpNm + "`")
+                                                                            }
+                                                                        } else if (!fAli && (!fIsFresh || !sIsFresh)) {
+                                                                            aliasUnknownOpt <- Some("ambiguous return aliasing against mutable parameter `" + mpNm + "`")
+                                                                        }
+                                                                    }
+                                                                })
+                                                            },
+                                                            _ -> aliasUnknownOpt <- Some("unmodeled mutable return value alongside mutable parameter(s)"),
+                                                        }
+                                                    };
+
+                                                    match (@aliasMismatchOpt, @aliasUnknownOpt) {
+                                                        (Some((mpNm, fTag, sTag)), _) ->
+                                                            Ok(EquivPairResult {
+                                                                eprFast: fastSpec.fsName, eprSpec: specSpec.fsName,
+                                                                eprSpan: fastSpec.fsSpan, eprStatus: ObFailed,
+                                                                eprReason: "equiv_counterexample",
+                                                                eprMsg: "return value aliasing with parameter `" + mpNm + "` differs: `" + fastSpec.fsName + "` returns " + fTag + ", `" + specSpec.fsName + "` returns " + sTag,
+                                                                eprHint: Some("fast_result = " + fTag + "; spec_result = " + sTag),
+                                                                eprLogic: None, eprInputs: Nil,
+                                                                eprFastResult: Some(fTag), eprSpecResult: Some(sTag),
+                                                            }),
+                                                        (_, Some(um)) -> mkUnknown("mutable_aliasing", um, Some("return fresh containers or ensure both paths alias the same parameter"), None),
+                                                        (None, None) -> {
+                                                    match buildEquivValueGoal(ctx, stFComb, stSComb, fResSymOpt, sResSymOpt, specSpec.fsRetTy, declsAcc, pathAcc, witnessSyms, witnessAliases, Nil) {
                                                         Ok(g) -> if (g != "true") eqPartsRev <- Cons(g, @eqPartsRev),
                                                         Err(e) -> eqErrOpt <- Some(e),
                                                     };
@@ -930,11 +1356,11 @@ def checkSingleEquivPair(
                                                             let gRes = if (isCellType(mpTy)) {
                                                                 match (assocLookup(stFComb.stCells, mpLoc), assocLookup(stSComb.stCells, mpLoc)) {
                                                                     (Some(CellKnown(cf)), Some(CellKnown(cs))) ->
-                                                                        buildEquivValueGoal(ctx, stFComb, stSComb, Some(cf), Some(cs), elemTypeOf(mpTy), declsAcc, pathAcc, Nil),
+                                                                        buildEquivValueGoal(ctx, stFComb, stSComb, Some(cf), Some(cs), elemTypeOf(mpTy), declsAcc, pathAcc, witnessSyms, witnessAliases, Nil),
                                                                     _ -> Err("unmodeled `Cell` state mutation on parameter `" + mpNm + "` in equivalence check"),
                                                                 }
                                                             } else if (isVecType(mpTy) || isMapType(mpTy)) {
-                                                                buildEquivValueGoal(ctx, stFComb, stSComb, Some(mpLoc), Some(mpLoc), mpTy, declsAcc, pathAcc, Nil)
+                                                                buildEquivValueGoal(ctx, stFComb, stSComb, Some(mpLoc), Some(mpLoc), mpTy, declsAcc, pathAcc, witnessSyms, witnessAliases, Nil)
                                                             } else if (isMutArrayType(mpTy)) {
                                                                 match (
                                                                     assocLookup(stFComb.stArrLens, mpLoc),
@@ -964,7 +1390,7 @@ def checkSingleEquivPair(
                                                                 Cons(one, Nil) -> one,
                                                                 xs -> "(and " + strJoin(xs, " ") + ")",
                                                             };
-                                                            let decodeUsers = cell baseSt.stUserVars;
+                                                            let decodeUsers = cell (listAppend(@witnessSyms, baseSt.stUserVars));
                                                             match fResSymOpt { Some(fs) -> decodeUsers <- assocSet(@decodeUsers, "fast_result", fs), None -> () };
                                                             match sResSymOpt { Some(ss) -> decodeUsers <- assocSet(@decodeUsers, "spec_result", ss), None -> () };
                                                             match querySingleEquivSmt(ctx, @declsAcc, @pathAcc, @decodeUsers, goal) {
@@ -989,15 +1415,28 @@ def checkSingleEquivPair(
                                                                         eprInputs: Nil, eprFastResult: None, eprSpecResult: None,
                                                                     }),
                                                                 Ok((lg, Some(rawModel), false)) -> {
-                                                                    let decodedInputs = decodeInputsFromModel(ctx, rawModel, @declsAcc, baseSt, inputs);
+                                                                    let decodedInputs0 = decodeInputsFromModel(ctx, rawModel, @declsAcc, baseSt, inputs);
                                                                     let (symVals, symTypes) = parseSmtModelRaw(rawModel, @declsAcc);
-                                                                    let fDisp = match fResSymOpt {
-                                                                        Some(fs) -> decodeSymDisplay(ctx, symVals, symTypes, stFComb, fs, fastSpec.fsRetTy),
+                                                                    let fDisp0 = match fResSymOpt {
+                                                                        Some(fs) -> decodeSymDisplayWithAliases(ctx, symVals, symTypes, witnessAliases, stFComb, fs, fastSpec.fsRetTy),
                                                                         None -> None,
                                                                     };
-                                                                    let sDisp = match sResSymOpt {
-                                                                        Some(ss) -> decodeSymDisplay(ctx, symVals, symTypes, stSComb, ss, specSpec.fsRetTy),
+                                                                    let sDisp0 = match sResSymOpt {
+                                                                        Some(ss) -> decodeSymDisplayWithAliases(ctx, symVals, symTypes, witnessAliases, stSComb, ss, specSpec.fsRetTy),
                                                                         None -> None,
+                                                                    };
+                                                                    let (decodedInputs, fDisp, sDisp) = match (fResSymOpt, sResSymOpt) {
+                                                                        (Some(fs), Some(ss)) if (isVecType(specSpec.fsRetTy)) ->
+                                                                            match queryVecDiffWitness(ctx, stFComb, stSComb, fs, ss, elemTypeOf(specSpec.fsRetTy), @declsAcc, @pathAcc, inputs, baseSt, @decodeUsers) {
+                                                                                Some((wi, wf, ws)) -> (wi, Some(wf), Some(ws)),
+                                                                                None -> (decodedInputs0, fDisp0, sDisp0),
+                                                                            },
+                                                                        (Some(fs), Some(ss)) if (isMapType(specSpec.fsRetTy)) ->
+                                                                            match queryMapDiffWitness(ctx, stFComb, stSComb, fs, ss, mapValTypeOf(specSpec.fsRetTy), @declsAcc, @pathAcc, inputs, baseSt, @decodeUsers) {
+                                                                                Some((wi, wf, ws)) -> (wi, Some(wf), Some(ws)),
+                                                                                None -> (decodedInputs0, fDisp0, sDisp0),
+                                                                            },
+                                                                        _ -> (decodedInputs0, fDisp0, sDisp0),
                                                                     };
                                                                     let cePartsRev: Cell (List String) = cell Nil;
                                                                     if (match decodedInputs { Nil -> false, _ -> true }) {
@@ -1032,6 +1471,8 @@ def checkSingleEquivPair(
                                                             }
                                                         },
                                                     }
+                                                        },
+                                                    }
                                                 },
                                             }
                                         },
@@ -1041,6 +1482,10 @@ def checkSingleEquivPair(
                         },
                     }
                 }
+                        },
+                    }
+            },
+        }
             },
         }
     }
@@ -1057,14 +1502,19 @@ pub def runEquivVerify(
     evalBody: (VerifyCtx, SymState, TaggedTerm, Bool) -> (SymState, Option String),
     evalGuard: (VerifyCtx, SymState, TaggedTerm) -> (SymState, Option String),
     assumeInvFn: (VerifyCtx, SymState, String, Type) -> SymState,
-    hasAssumeFn: TaggedTerm -> Bool
+    hasAssumeFn: TaggedTerm -> Bool,
+    verifySingleFnCb: (VerifyCtx, FnSpec) -> Void,
+    checkFrameCb: (VerifyCtx, FnSpec, SymState) -> Void,
+    checkRetOpaqueCb: (VerifyCtx, FnSpec, SymState, Option String) -> SymState,
+    checkEnsuresCb: (VerifyCtx, FnSpec, SymState, SymState, Option String) -> Void,
+    stripEnsuresCb: FnSpec -> FnSpec
 ): Result Int String = {
     let resultsRev: Cell (List EquivPairResult) = cell Nil;
     let firstErr: Cell (Option String) = cell None;
     forEach(pairs, ((fastNm, specNm)) -> {
         match @firstErr {
             Some(_) -> (),
-            None -> match checkSingleEquivPair(ctx, prog, specs, fastNm, specNm, evalBody, evalGuard, assumeInvFn, hasAssumeFn) {
+            None -> match checkSingleEquivPair(ctx, prog, specs, fastNm, specNm, evalBody, evalGuard, assumeInvFn, hasAssumeFn, verifySingleFnCb, checkFrameCb, checkRetOpaqueCb, checkEnsuresCb, stripEnsuresCb) {
                 Ok(r) -> resultsRev <- Cons(r, @resultsRev),
                 Err(e) -> firstErr <- Some(e),
             },

@@ -8,7 +8,7 @@ use std.option.{Option, Some, None}
 use std.result.{Ok, Err}
 use std.list.{listRev, listMap}
 use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesPushByte, bytesToString}
-use std.str.{intToStr, floatToStr, strStartsWith, strIndexOfByte, strSplitChar, strJoin, strTrim}
+use std.str.{intToStr, floatToStr, parseFloat, strStartsWith, strIndexOfByte, strSplitChar, strJoin, strTrim}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use verify.solver.session.{SolverSession, ProofEntry, selectSolver, proofEntry, hasProof, publishProof}
 use verify.solver.workers.{Query, Answer, Unsat, Sat, Unknown, InvocationError, solve}
@@ -267,6 +267,7 @@ pub data VerifyCtx {
     vcTimeoutMs: Int,
     vcCheckImplicit: Bool,
     vcFloatModel: FloatModel,
+    vcStrictEquivCalls: Bool,
     vcInAutoProbe: Bool,
     vcAutoSummaries: Map String AutoFnSummary,
     vcNextSym: Cell Int,
@@ -326,6 +327,7 @@ def ctxUpdateScope(
     vcLastJumped: ctx.vcLastJumped,
     vcSolver: ctx.vcSolver, vcTimeoutMs: ctx.vcTimeoutMs, vcCheckImplicit: ctx.vcCheckImplicit,
     vcFloatModel: ctx.vcFloatModel,
+    vcStrictEquivCalls: ctx.vcStrictEquivCalls,
     vcInAutoProbe: ctx.vcInAutoProbe, vcAutoSummaries: ctx.vcAutoSummaries,
     vcNextSym: ctx.vcNextSym, vcSymTypes: ctx.vcSymTypes, vcHideUserVars: ctx.vcHideUserVars, vcPendingObsRev: ctx.vcPendingObsRev,
     vcResultsRev: ctx.vcResultsRev, vcSolverErr: ctx.vcSolverErr,
@@ -352,6 +354,7 @@ pub def ctxHideUserVars(ctx: VerifyCtx): VerifyCtx =
         vcActiveInvAdts: ctx.vcActiveInvAdts, vcJoins: ctx.vcJoins, vcLastJumped: ctx.vcLastJumped,
         vcSolver: ctx.vcSolver, vcTimeoutMs: ctx.vcTimeoutMs, vcCheckImplicit: ctx.vcCheckImplicit,
         vcFloatModel: ctx.vcFloatModel,
+        vcStrictEquivCalls: ctx.vcStrictEquivCalls,
         vcInAutoProbe: ctx.vcInAutoProbe, vcAutoSummaries: ctx.vcAutoSummaries,
         vcNextSym: ctx.vcNextSym, vcSymTypes: ctx.vcSymTypes, vcHideUserVars: true,
         vcPendingObsRev: ctx.vcPendingObsRev,
@@ -501,12 +504,34 @@ def repeatZeros(k: Int): String = {
     bytesToString(b)
 }
 
-/// Encode a finite `Float` as an exact SMT-LIB2 `Real` decimal or rational literal
-/// (`(/ num.0 den.0)`) using its shortest round-trip decimal string so decimal literals
-/// like `0.1 + 0.2 == 0.3` hold exactly with zero Int64 overflow or binary64 drift.
-/// Returns `None` for `NaN`, `+inf`, and `-inf`.
-pub def realLitFromFloat(f: Float): Option String = {
-    let raw = strTrim(floatToStr(f));
+def realLitFromDecimalParts(neg: Bool, digits0: String, netExp: Int): Option String =
+    if (strLen(digits0) == 0) None
+    else if (digits0 == "0") Some("0.0")
+    // Guard against pathological exponents (e.g. 1e308 generating huge strings)
+    else if (netExp > 400 || netExp < -400) None
+    else if (netExp >= 0) {
+        let intStr = digits0 + repeatZeros(netExp) + ".0";
+        Some(if (neg) "(- " + intStr + ")" else intStr)
+    } else {
+        let numLen = strLen(digits0);
+        let denZeros = cell (0 - netExp);
+        let numEnd = cell numLen;
+        while (@numEnd > 1 && @denZeros > 0 && strByteAt(digits0, @numEnd - 1) == 48) {
+            numEnd <- @numEnd - 1;
+            denZeros <- @denZeros - 1
+        };
+        let numStr = strSlice(digits0, 0, @numEnd);
+        if (@denZeros == 0) {
+            let intStr = numStr + ".0";
+            Some(if (neg) "(- " + intStr + ")" else intStr)
+        } else {
+            let denStr = "1" + repeatZeros(@denZeros);
+            let rat = "(/ " + numStr + ".0 " + denStr + ".0)";
+            Some(if (neg) "(- " + rat + ")" else rat)
+        }
+    }
+
+def parseDecimalParts(raw: String): Option (Bool, String, Int) =
     if (raw == "NaN" || raw == "nan" || raw == "inf" || raw == "+inf" || raw == "-inf" || raw == "Infinity" || raw == "-Infinity" || strLen(raw) == 0) {
         None
     } else {
@@ -561,33 +586,77 @@ pub def realLitFromFloat(f: Float): Option String = {
         };
         let digits0 = stripLeadingZeros(bytesToString(digitsBuf));
         if (!@ok || strLen(digits0) == 0) None
-        else if (digits0 == "0") Some("0.0")
+        else Some((neg, digits0, @expVal - @fracLen))
+    }
+
+def roundDigitsSig(digits: String, p: Int): (String, Int) = {
+    let n = strLen(digits);
+    if (p >= n) (digits, 0)
+    else {
+        let roundUp = strByteAt(digits, p) >= 53; // '5'
+        let kept = strSlice(digits, 0, p);
+        if (!roundUp) (kept, n - p)
         else {
-            let netExp = @expVal - @fracLen;
-            // Guard against pathological exponents (e.g. 1e308 generating huge strings)
-            if (netExp > 400 || netExp < -400) None
-            else if (netExp >= 0) {
-                let intStr = digits0 + repeatZeros(netExp) + ".0";
-                Some(if (neg) "(- " + intStr + ")" else intStr)
-            } else {
-                let numLen = strLen(digits0);
-                let denZeros = cell (0 - netExp);
-                let numEnd = cell numLen;
-                while (@numEnd > 1 && @denZeros > 0 && strByteAt(digits0, @numEnd - 1) == 48) {
-                    numEnd <- @numEnd - 1;
-                    denZeros <- @denZeros - 1
-                };
-                let numStr = strSlice(digits0, 0, @numEnd);
-                if (@denZeros == 0) {
-                    let intStr = numStr + ".0";
-                    Some(if (neg) "(- " + intStr + ")" else intStr)
+            let buf = bytesNew();
+            let carry = cell 1;
+            let i = cell (p - 1);
+            let rev: Cell (List Int) = cell Nil;
+            while (@i >= 0) {
+                let d = (strByteAt(kept, @i) - 48) + @carry;
+                if (d >= 10) {
+                    rev <- Cons(48, @rev);
+                    carry <- 1
                 } else {
-                    let denStr = "1" + repeatZeros(@denZeros);
-                    let rat = "(/ " + numStr + ".0 " + denStr + ".0)";
-                    Some(if (neg) "(- " + rat + ")" else rat)
-                }
-            }
+                    rev <- Cons(48 + d, @rev);
+                    carry <- 0
+                };
+                i <- @i - 1
+            };
+            if (@carry > 0) bytesPushByte(buf, 49);
+            forEach(@rev, b -> bytesPushByte(buf, b));
+            (bytesToString(buf), n - p)
         }
+    }
+}
+
+/// Encode a finite `Float` as an exact SMT-LIB2 `Real` decimal or rational literal
+/// (`(/ num.0 den.0)`) using its shortest round-trip decimal string so decimal literals
+/// like `0.1 + 0.2 == 0.3` hold exactly with zero Int64 overflow or binary64 drift.
+/// Returns `None` for `NaN`, `+inf`, and `-inf`.
+pub def realLitFromFloat(f: Float): Option String =
+    match parseDecimalParts(strTrim(floatToStr(f))) {
+        Some((neg, digits0, netExp)) -> realLitFromDecimalParts(neg, digits0, netExp),
+        None -> None,
+    }
+
+/// Encode a finite `Float32` as its shortest binary32 round-trip decimal rational
+/// so `0.1f32 + 0.2f32 == 0.3f32` and `floatToF32(0.1) == 0.1f32` agree cleanly
+/// under `--float-model real`. Returns `None` for `NaN`, `+inf`, and `-inf`.
+pub def realLitFromF32(f32: Float32): Option String = {
+    let targetBits = f32ToBits32(f32);
+    match parseDecimalParts(strTrim(floatToStr(f32ToFloat(f32)))) {
+        None -> None,
+        Some((neg, digits0, netExp)) ->
+            if (digits0 == "0") Some("0.0")
+            else {
+                let found: Cell (Option String) = cell None;
+                let p = cell 1;
+                while (@p <= 9 && match @found { None -> true, Some(_) -> false }) {
+                    let (rDigits, shift) = roundDigitsSig(digits0, @p);
+                    let candExp = netExp + shift;
+                    let candStr = (if (neg) "-" else "") + rDigits + "e" + intToStr(candExp);
+                    match parseFloat(candStr) {
+                        Ok(fv) if (f32ToBits32(floatToF32(fv)) == targetBits) ->
+                            found <- realLitFromDecimalParts(neg, stripLeadingZeros(rDigits), candExp),
+                        _ -> (),
+                    };
+                    p <- @p + 1
+                };
+                match @found {
+                    Some(res) -> Some(res),
+                    None -> realLitFromDecimalParts(neg, digits0, netExp),
+                }
+            },
     }
 }
 
