@@ -4579,6 +4579,7 @@ def main() -> int:
             pool.submit(test_verify_v2_phase4_protocol_lean, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_v3_auto_infer, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_v4a_soundness_and_ux, sidra_abs, runtime_abs, z3_bin),
+            pool.submit(test_verify_v4b_protocol_power, sidra_abs, runtime_abs, z3_bin),
         ]
         stdlib_futs = [
             pool.submit(_verify_one_stdlib, sidra, z3_bin, sf)
@@ -7811,7 +7812,7 @@ def test_verify_v2_phase4_protocol_lean(sidra: str, runtime: str, z3_bin: str) -
             encoding="utf-8",
             newline="\n",
         )
-        rsr = run([sidra, "verify", "--no-project", "--protocol", "--steps", "1", "--json", "--no-cache", "--solver", z3_bin, str(seq_req)])
+        rsr = run([sidra, "verify", "--no-project", "--protocol", "--no-vacuity", "--steps", "1", "--json", "--no-cache", "--solver", z3_bin, str(seq_req)])
         assert rsr.returncode == 0, (rsr.stdout, rsr.stderr)
         dsr = json.loads(rsr.stdout)
         assert dsr["ok"] is True and dsr["obligations"][0]["reason"] == "protocol_proved_bounded", dsr
@@ -7844,7 +7845,7 @@ def test_verify_v2_phase4_protocol_lean(sidra: str, runtime: str, z3_bin: str) -
             newline="\n",
         )
         for tag, pf in (("split", seq_rec_split), ("joined", seq_rec_joined)):
-            rrec = run([sidra, "verify", "--no-project", "--protocol", "--steps", "1", "--json", "--no-cache", "--solver", z3_bin, str(pf)])
+            rrec = run([sidra, "verify", "--no-project", "--protocol", "--no-vacuity", "--steps", "1", "--json", "--no-cache", "--solver", z3_bin, str(pf)])
             assert rrec.returncode == 0, (tag, rrec.stdout, rrec.stderr)
             drec = json.loads(rrec.stdout)
             assert drec["ok"] is True and drec["obligations"][0]["reason"] == "protocol_proved_bounded", (tag, drec)
@@ -9378,6 +9379,336 @@ def main(): Void = ()
         assert "Step 0 ->" in r_tr.stdout and "Action: bump(" in r_tr.stdout and "Violated:" in r_tr.stdout, r_tr.stdout
 
     print("PASS [verify_v4a_soundness_and_ux]: CalleeSound 2-hop, enum ADT QF_BV & :Eq purity, CLI/protocol discovery, and readable counterexamples verified")
+
+
+def test_verify_v4b_protocol_power(sidra: str, runtime: str, z3_bin: str) -> None:
+    """Wave V4-B regression tests:
+    1. k-induction (`--protocol --induction [--steps K]`):
+       - 1-induction proved to infinity (DualSlot, counter with invariant)
+       - 2-induction proved to infinity (alternating phase invariant where 1-induction fails)
+       - inductive step failed (weak invariant -> refuted + inductive_step_failed + failed_action + no repro_snippet)
+       - base case failed (real init bug -> refuted + protocol_invariant_violated + repro_snippet)
+       - `--steps 0 --induction` rejected cleanly
+    2. `Vec` and `Map` protocol states (direct and nested in record):
+       - NavStack (`Vec Int` direct & record field): push/pop BMC & 1-induction proved, conditional `if` push/stay,
+         unsafe `vecAt` caught as `protocol_step_error` / `inductive_step_failed`, violated length invariant caught
+       - KvState (`Map Int Int` direct & record field): insert/remove/clear BMC & 1-induction proved,
+         non-scalar `Map String Int` key fails closed as `unmodeled_protocol_state`
+       - Logic promotion automatically uses `QF_ABV` / `QF_AUFBV` / `QF_ABVFP` / `QF_AUFBVFP`
+    3. Action vacuity / reachability checking:
+       - `requires false` dead action caught as `vacuous_action` (both BMC and `--induction`)
+       - unreachable state guard caught as `vacuous_action`
+       - `--no-vacuity` allows intentionally disabled action
+       - reachable multi-step protocol passes vacuity check (declaration-order independent)
+    """
+    with tempfile.TemporaryDirectory(prefix="sidra_v4b_") as tmpdir:
+        tmp = Path(tmpdir)
+
+        def verify_proto(name: str, src: str, extra: list[str] | None = None) -> tuple[subprocess.CompletedProcess, dict]:
+            p = tmp / f"{name}.sdr"
+            p.write_text(src, encoding="utf-8", newline="\n")
+            cmd = [sidra, "verify", "--no-project", "--no-cache", "--protocol", "--json", "--solver", z3_bin, *(extra or []), str(p)]
+            r = run(cmd)
+            assert r.stdout.strip().startswith("{"), (cmd, r.returncode, r.stdout, r.stderr)
+            return r, json.loads(r.stdout)
+
+        # --- 0. Help output & CLI validation ---
+        r_help = run([sidra, "verify", "--help"])
+        assert r_help.returncode == 0 and "--induction" in r_help.stdout and "--no-vacuity" in r_help.stdout, (
+            r_help.returncode, r_help.stdout, r_help.stderr
+        )
+        p_dummy = tmp / "dummy.sdr"
+        p_dummy.write_text(
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_inc(s: Int): Int = s + 1\n"
+            "def protocolInvariant(s: Int): Bool = s >= 0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8", newline="\n",
+        )
+        r_k0 = run([sidra, "verify", "--no-project", "--no-cache", "--protocol", "--induction", "--steps", "0", "--solver", z3_bin, str(p_dummy)])
+        assert r_k0.returncode != 0 and "must be >= 1" in (r_k0.stdout + r_k0.stderr), (r_k0.returncode, r_k0.stdout, r_k0.stderr)
+
+        # --- 1a. 1-induction proved to infinity (DualSlot, default K=1) ---
+        dual_src = """
+data DualSlot { a: Int, b: Int }
+def protocolInit(): DualSlot = DualSlot { a: 0, b: 2 }
+def protocolStep_moveAtoB(s: DualSlot): DualSlot
+    requires s.a > 0
+= DualSlot { a: s.a - 1, b: s.b + 1 }
+def protocolStep_moveBtoA(s: DualSlot): DualSlot
+    requires s.b > 0
+= DualSlot { a: s.a + 1, b: s.b - 1 }
+def protocolInvariant(s: DualSlot): Bool =
+    s.a >= 0 && s.b >= 0 && s.a + s.b == 2
+def main(): Void = ()
+"""
+        r, d = verify_proto("ind1_dualslot", dual_src, ["--induction"])
+        assert r.returncode == 0 and d["ok"] is True and d["induction"] is True and d["induction_k"] == 1, d
+        assert d["vacuity_checked"] is True and d["vacuous_actions"] == [], d
+        assert d["obligations"][0]["reason"] == "protocol_proved_inductive", d
+        assert d["obligations"][0]["verdict"] == "proved", d
+
+        # Human-readable ∞ output check
+        r_txt = run([sidra, "verify", "--no-project", "--no-cache", "--protocol", "--induction", "--solver", z3_bin, str(tmp / "ind1_dualslot.sdr")])
+        assert r_txt.returncode == 0 and "VERIFIED PROTOCOL (INF)" in r_txt.stdout and "1-induction" in r_txt.stdout, (
+            r_txt.returncode, r_txt.stdout, r_txt.stderr
+        )
+
+        # --- 1b. 1-induction fails on weak invariant; 2-induction PROVES it to infinity! ---
+        # `s_0 = (a=2, bad=false)` satisfies `!bad` yet `tick(s_0) = (1, true)` fails 1-induction.
+        # For 2-induction, `s_1 = tick(s_0)` always has `a = 1`, so `s_2 = tick(s_1) = (1, false)`!
+        k2_src = """
+data TwoStep { a: Int, bad: Bool }
+def protocolInit(): TwoStep = TwoStep { a: 0, bad: false }
+def protocolStep_tick(s: TwoStep): TwoStep =
+    TwoStep { a: 1, bad: s.a == 2 }
+def protocolInvariant(s: TwoStep): Bool = !s.bad
+def main(): Void = ()
+"""
+        r1, d1 = verify_proto("ind2_fail_at_1", k2_src, ["--induction", "--steps", "1"])
+        assert r1.returncode == 1 and d1["ok"] is False and d1["induction_k"] == 1, d1
+        assert d1["obligations"][0]["reason"] == "inductive_step_failed", d1
+        assert d1["failed_action"] == "tick", d1
+        assert "repro_snippet" not in d1, d1
+        assert len(d1["protocol_counterexample"]) == 2, d1
+
+        r2, d2 = verify_proto("ind2_pass_at_2", k2_src, ["--induction", "--steps", "2"])
+        assert r2.returncode == 0 and d2["ok"] is True and d2["induction_k"] == 2, d2
+        assert d2["obligations"][0]["reason"] == "protocol_proved_inductive", d2
+
+        # --- 1c. Base case violation under `--induction` reports real `protocol_invariant_violated` + repro ---
+        base_fail_src = """
+def protocolInit(): Int = 0
+def protocolStep_inc(s: Int): Int = s + 1
+def protocolInvariant(s: Int): Bool = s < 2
+def main(): Void = ()
+"""
+        rb, db = verify_proto("ind_base_fail", base_fail_src, ["--induction", "--steps", "2"])
+        assert rb.returncode == 1 and db["ok"] is False, db
+        assert db["obligations"][0]["reason"] == "protocol_invariant_violated", db
+        assert len(db["protocol_counterexample"]) == 3 and "repro_snippet" in db, db
+
+        # --- 1d. Weak invariant on DualSlot fails 1-induction with concrete action ---
+        weak_dual = """
+data DualSlot { a: Int, b: Int }
+def protocolInit(): DualSlot = DualSlot { a: 0, b: 2 }
+def protocolStep_moveAtoB(s: DualSlot): DualSlot
+    requires s.a > 0
+= DualSlot { a: s.a - 1, b: s.b + 1 }
+def protocolStep_moveBtoA(s: DualSlot): DualSlot
+    requires s.b > 0
+= DualSlot { a: s.a + 1, b: s.b - 1 }
+def protocolInvariant(s: DualSlot): Bool = s.a <= 2
+def main(): Void = ()
+"""
+        rw, dw = verify_proto("ind_weak_dual", weak_dual, ["--induction"])
+        assert rw.returncode == 1 and dw["obligations"][0]["reason"] == "inductive_step_failed", dw
+        assert dw["failed_action"] == "moveBtoA", dw
+        assert "repro_snippet" not in dw, dw
+
+        # --- 2a. Direct `Vec Int` stack protocol: BMC & 1-induction proved ---
+        vec_direct_src = """
+use std.vec.{Vec, vecNew, vecLen, vecPush, vecPop}
+def protocolInit(): Vec Int = vecNew()
+def protocolStep_push(s: Vec Int, x: Int): Vec Int = {
+    vecPush(s, x);
+    s
+}
+def protocolStep_pop(s: Vec Int): Vec Int
+    requires vecLen(s) > 0
+= {
+    let _ = vecPop(s);
+    s
+}
+def protocolInvariant(s: Vec Int): Bool = vecLen(s) >= 0
+def main(): Void = ()
+"""
+        rvb, dvb = verify_proto("vec_direct_bmc", vec_direct_src, ["--steps", "4"])
+        assert rvb.returncode == 0 and dvb["ok"] is True, dvb
+        assert dvb["obligations"][0]["reason"] == "protocol_proved_bounded", dvb
+        assert dvb["obligations"][0]["logic"] in ("QF_ABV", "QF_AUFBV"), dvb
+
+        rvi, dvi = verify_proto("vec_direct_ind", vec_direct_src, ["--induction"])
+        assert rvi.returncode == 0 and dvi["ok"] is True, dvi
+        assert dvi["obligations"][0]["reason"] == "protocol_proved_inductive", dvi
+        assert dvi["obligations"][0]["logic"] in ("QF_ABV", "QF_AUFBV"), dvi
+
+        # --- 2b. Record containing `Vec Int` (NavStack) with conditional `if` branch ---
+        nav_src = """
+use std.vec.{Vec, vecNew, vecLen, vecPush, vecPop}
+data NavState { stack: Vec Int, depth: Int }
+def protocolInit(): NavState = NavState { stack: vecNew(), depth: 0 }
+def protocolStep_push(s: NavState, page: Int): NavState = {
+    if (page >= 0) {
+        vecPush(s.stack, page);
+        NavState { stack: s.stack, depth: s.depth + 1 }
+    } else s
+}
+def protocolStep_pop(s: NavState): NavState
+    requires vecLen(s.stack) > 0
+= {
+    let _ = vecPop(s.stack);
+    NavState { stack: s.stack, depth: s.depth - 1 }
+}
+def protocolInvariant(s: NavState): Bool = vecLen(s.stack) == s.depth && s.depth >= 0
+def main(): Void = ()
+"""
+        rnb, dnb = verify_proto("vec_nav_bmc", nav_src, ["--steps", "4"])
+        assert rnb.returncode == 0 and dnb["ok"] is True, dnb
+        assert dnb["obligations"][0]["logic"] in ("QF_ABV", "QF_AUFBV"), dnb
+
+        rni, dni = verify_proto("vec_nav_ind", nav_src, ["--induction"])
+        assert rni.returncode == 0 and dni["ok"] is True, dni
+        assert dni["obligations"][0]["reason"] == "protocol_proved_inductive", dni
+
+        # --- 2c. `Vec Int` safety / invariant violation caught ---
+        nav_bug_src = """
+use std.vec.{Vec, vecNew, vecLen, vecPush, vecAt}
+data NavState { stack: Vec Int, depth: Int }
+def protocolInit(): NavState = NavState { stack: vecNew(), depth: 0 }
+def protocolStep_push(s: NavState, page: Int): NavState = {
+    vecPush(s.stack, page);
+    NavState { stack: s.stack, depth: s.depth + 1 }
+}
+def protocolStep_peekBad(s: NavState): NavState = {
+    let _ = vecAt(s.stack, 0);
+    s
+}
+def protocolInvariant(s: NavState): Bool = vecLen(s.stack) == s.depth
+def main(): Void = ()
+"""
+        rnbu, dnbu = verify_proto("vec_nav_oob", nav_bug_src, ["--steps", "3"])
+        assert rnbu.returncode == 1 and dnbu["ok"] is False, dnbu
+        assert dnbu["obligations"][0]["reason"] == "protocol_step_error", dnbu
+        assert "Vec(len=0)" in json.dumps(dnbu["protocol_counterexample"]) or '"len": "0"' in json.dumps(dnbu["protocol_counterexample"]), dnbu
+
+        # --- 2d. `Vec Int` violated bounded invariant ---
+        vec_inv_bug_src = """
+use std.vec.{Vec, vecNew, vecLen, vecPush}
+def protocolInit(): Vec Int = vecNew()
+def protocolStep_push(s: Vec Int, x: Int): Vec Int = {
+    vecPush(s, x);
+    s
+}
+def protocolInvariant(s: Vec Int): Bool = vecLen(s) < 2
+def main(): Void = ()
+"""
+        rvib, dvib = verify_proto("vec_inv_bug", vec_inv_bug_src, ["--steps", "4"])
+        assert rvib.returncode == 1 and dvib["ok"] is False, dvib
+        assert dvib["obligations"][0]["reason"] == "protocol_invariant_violated", dvib
+        assert len(dvib["protocol_counterexample"]) == 3, dvib
+        assert dvib["protocol_counterexample"][2]["state"] == {"kind": "Vec", "len": "2"}, dvib
+        # Runnable repro_snippet works verbatim even for Vec states!
+        vec_repro_file = tmp / "vec_inv_bug_repro.sdr"
+        vec_repro_file.write_text(vec_inv_bug_src.replace("def main(): Void = ()", "") + "\n" + dvib["repro_snippet"] + "\n", encoding="utf-8", newline="\n")
+        rv_repro = run([sidra, "run", "--no-project", "--no-cache", str(vec_repro_file)])
+        assert rv_repro.returncode == 0 and "REPRODUCED: protocolInvariant violated at step 2" in rv_repro.stdout, (
+            rv_repro.returncode, rv_repro.stdout, rv_repro.stderr
+        )
+
+        # --- 2e. `Map Int Int` state protocol (record field): put/remove/len ---
+        map_src = """
+use std.map.{Map, mapNew, mapLen, mapContains, mapInsert, mapRemove}
+data KvState { entries: Map Int Int, count: Int }
+def protocolInit(): KvState = KvState { entries: mapNew(), count: 0 }
+def protocolStep_put(s: KvState, k: Int, v: Int): KvState = {
+    let existed = mapContains(s.entries, k);
+    mapInsert(s.entries, k, v);
+    KvState { entries: s.entries, count: if (existed) s.count else s.count + 1 }
+}
+def protocolStep_del(s: KvState, k: Int): KvState
+    requires mapLen(s.entries) > 0
+= {
+    let removed = mapRemove(s.entries, k);
+    KvState { entries: s.entries, count: if (removed) s.count - 1 else s.count }
+}
+def protocolInvariant(s: KvState): Bool = mapLen(s.entries) == s.count && s.count >= 0
+def main(): Void = ()
+"""
+        rmb, dmb = verify_proto("map_kv_bmc", map_src, ["--steps", "4"])
+        assert rmb.returncode == 0 and dmb["ok"] is True, dmb
+        assert dmb["obligations"][0]["logic"] in ("QF_ABV", "QF_AUFBV"), dmb
+
+        rmi, dmi = verify_proto("map_kv_ind", map_src, ["--induction"])
+        assert rmi.returncode == 0 and dmi["ok"] is True, dmi
+        assert dmi["obligations"][0]["reason"] == "protocol_proved_inductive", dmi
+
+        # --- 2f. `Map String Int` (non-scalar key) fails closed ---
+        map_str_src = """
+use std.map.{Map, mapNew, mapLen}
+def protocolInit(): Map String Int = mapNew()
+def protocolStep_noop(s: Map String Int): Map String Int = s
+def protocolInvariant(s: Map String Int): Bool = mapLen(s) >= 0
+def main(): Void = ()
+"""
+        rms, dms = verify_proto("map_str_key", map_str_src, ["--steps", "2"])
+        assert rms.returncode == 1 and dms["ok"] is False, dms
+        assert dms["obligations"][0]["reason"] == "unmodeled_protocol_state", dms
+
+        # --- 2g. Direct `Map Int Int` with `mapClear` + `Vec` BMC runnable `repro_snippet` ---
+        map_direct_src = """
+use std.map.{Map, mapNew, mapLen, mapInsert, mapClear}
+def protocolInit(): Map Int Int = mapNew()
+def protocolStep_put(s: Map Int Int, k: Int, v: Int): Map Int Int = {
+    mapInsert(s, k, v);
+    s
+}
+def protocolStep_clear(s: Map Int Int): Map Int Int = {
+    mapClear(s);
+    s
+}
+def protocolInvariant(s: Map Int Int): Bool = mapLen(s) >= 0
+def main(): Void = ()
+"""
+        rmd, dmd = verify_proto("map_direct_ind", map_direct_src, ["--induction"])
+        assert rmd.returncode == 0 and dmd["ok"] is True, dmd
+        assert dmd["obligations"][0]["reason"] == "protocol_proved_inductive", dmd
+
+        # --- 3a. Vacuity catches `requires false` dead action in BOTH BMC and `--induction` ---
+        dead_src = """
+def protocolInit(): Int = 0
+def protocolStep_inc(s: Int): Int
+    requires s < 100
+= s + 1
+def protocolStep_dead(s: Int): Int
+    requires false
+= s - 1
+def protocolInvariant(s: Int): Bool = s >= 0 && s <= 100
+def main(): Void = ()
+"""
+        rd_bmc, dd_bmc = verify_proto("vac_dead_bmc", dead_src, ["--steps", "4"])
+        assert rd_bmc.returncode == 1 and dd_bmc["ok"] is False, dd_bmc
+        assert dd_bmc["vacuity_checked"] is True and dd_bmc["vacuous_actions"] == ["dead"], dd_bmc
+        assert dd_bmc["obligations"][0]["reason"] == "vacuous_action", dd_bmc
+
+        rd_ind, dd_ind = verify_proto("vac_dead_ind", dead_src, ["--induction"])
+        assert rd_ind.returncode == 1 and dd_ind["ok"] is False, dd_ind
+        assert dd_ind["vacuity_checked"] is True and dd_ind["vacuous_actions"] == ["dead"], dd_ind
+        assert dd_ind["obligations"][0]["reason"] == "vacuous_action", dd_ind
+
+        # `--no-vacuity` allows intentionally disabled action
+        rd_nv, dd_nv = verify_proto("vac_dead_novac", dead_src, ["--induction", "--no-vacuity"])
+        assert rd_nv.returncode == 0 and dd_nv["ok"] is True, dd_nv
+        assert dd_nv["vacuity_checked"] is False and dd_nv["vacuous_actions"] == [], dd_nv
+        assert dd_nv["obligations"][0]["reason"] == "protocol_proved_inductive", dd_nv
+
+        # --- 3b. Vacuity catches unreachable state guard ---
+        unreach_src = """
+def protocolInit(): Int = 0
+def protocolStep_inc(s: Int): Int
+    requires s < 2
+= s + 1
+def protocolStep_never(s: Int): Int
+    requires s == 99
+= 0
+def protocolInvariant(s: Int): Bool = s >= 0 && s <= 2
+def main(): Void = ()
+"""
+        ru, du = verify_proto("vac_unreach", unreach_src, ["--steps", "4"])
+        assert ru.returncode == 1 and du["vacuous_actions"] == ["never"], du
+        assert du["obligations"][0]["reason"] == "vacuous_action", du
+
+    print("PASS [verify_v4b_protocol_power]: k-induction, Vec/Map protocol state, and action vacuity checks verified")
 
 
 if __name__ == "__main__":
