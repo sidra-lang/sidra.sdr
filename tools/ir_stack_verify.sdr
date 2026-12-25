@@ -38,7 +38,11 @@ use ir_stack_verify.kernel.{
     TransErr, ErrOk, ErrSizeTooLarge, ErrSizeMismatch, ErrDoubleStart,
     ErrEndWithoutStart, ErrDoubleEnd, ErrUseBeforeStart, ErrUseAfterEnd,
     ErrConflictState, ErrLeakAtExit, ErrRestoreWithoutSave, ErrDoubleRestore,
-    ErrSaveLeakInLoop, ErrSaveLeakAtExit, ErrDynAllocaLeakInLoop, ErrOutOfOrderRestore,
+    ErrSaveLeakInLoop, ErrSaveLeakAtExit, ErrDynAllocaLeakInLoop, ErrOutOfOrderRestore, ErrUseUninitClosure,
+    ClosureInitState, CiBottom, CiUninit, CiInited, CiMaybeUninit,
+    closureInitRank, closureInitJoin, closureInitOnLifetimeStart, closureInitOnLifetimeEnd,
+    closureInitOnMemset, closureInitOnWrite, closureInitOnStore, closureInitOnMemcpy,
+    shouldTrackClosureAlloca, closureInitCheckUse,
     alignUpLp64, intTypeStoreBytes, intTypeAbiAlign, structFieldNextOffset,
     arrayAllocBytes, slotStateJoin, saveStateJoin,
     slotOnLifetimeStart, slotOnLifetimeEnd, slotCheckAccess, slotCheckExit,
@@ -625,7 +629,7 @@ def parseAllocaSpec(rhs: String): (String, Bool, Int) = {
     }
 }
 
-def errCodeName(e: TransErr): String = match e {
+def errCodeName(e: TransErr): String = exhaustive match e {
     ErrOk -> "ok",
     ErrSizeTooLarge -> "lifetime-size-exceeds-alloca",
     ErrSizeMismatch -> "lifetime-size-mismatch",
@@ -642,6 +646,259 @@ def errCodeName(e: TransErr): String = match e {
     ErrSaveLeakAtExit -> "stacksave-leak-at-exit",
     ErrDynAllocaLeakInLoop -> "dynamic-alloca-leak-in-loop",
     ErrOutOfOrderRestore -> "stackrestore-out-of-order",
+    ErrUseUninitClosure -> "uninit-closure-alloca",
+}
+
+def closureInitStr(s: ClosureInitState): String = exhaustive match s {
+    CiBottom -> "Bottom",
+    CiUninit -> "Uninitialized",
+    CiInited -> "Initialized",
+    CiMaybeUninit -> "MaybeUninitialized",
+}
+
+def resolveLlvmTypeDef(tyStr: String, typeMap: Map String String, depth: Int): String = {
+    let t = strTrim(tyStr);
+    if (depth >= 6 || !strStartsWith(t, "%")) t
+    else match mapGet(typeMap, t) {
+        Some(defTy) -> resolveLlvmTypeDef(defTy, typeMap, depth + 1),
+        None -> t,
+    }
+}
+
+// Recognize Sidra closure struct allocas `{ ptr, { <fvs...> } }` (including named `%t...` types).
+def isClosureAllocaType(tyStr: String, typeMap: Map String String): Bool = {
+    let resolved = resolveLlvmTypeDef(tyStr, typeMap, 0);
+    if (strStartsWith(resolved, "{") && strEndsWith(resolved, "}") && strLen(resolved) >= 2) {
+        let inner = strSlice(resolved, 1, strLen(resolved) - 1);
+        let fields = splitTopLevelComma(inner);
+        if (vecLen(fields) == 2) {
+            let f0 = strTrim(vecAt(fields, 0));
+            if (f0 == "ptr") {
+                let f1 = resolveLlvmTypeDef(vecAt(fields, 1), typeMap, 0);
+                strStartsWith(f1, "{") && strEndsWith(f1, "}")
+            } else false
+        } else false
+    } else false
+}
+
+// Extract `!tbaa !N` or `!tbaa!N` metadata reference from an LLVM IR instruction line.
+def extractTbaaTag(line: String): Option String = {
+    let pos = findSubstring(line, "!tbaa", 0);
+    if (pos < 0) None
+    else {
+        let p1 = skipSpaces(line, pos + 5);
+        let n = strLen(line);
+        if (p1 < n && strByteAt(line, p1) == 33) {
+            let j = cell (p1 + 1);
+            while (@j < n && isDigitByte(strByteAt(line, @j))) {
+                j <- @j + 1
+            };
+            if (@j > p1 + 1) Some(strSlice(line, p1, @j)) else None
+        } else None
+    }
+}
+
+// Check whether the '(' at `lp` is immediately preceded by an LLVM type-bearing parameter
+// attribute (`sret(`, `byval(`, `inalloca(`, `preallocated(`, `elementtype(`).
+def isTypeAttrBeforeParen(s: String, lp: Int): Bool = {
+    let j = cell lp;
+    while (@j > 0 && { let c = strByteAt(s, @j - 1); (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }) j <- @j - 1;
+    let w = strSlice(s, @j, lp);
+    w == "sret" || w == "byval" || w == "inalloca" || w == "preallocated" || w == "elementtype"
+}
+
+// Collect SSA value registers (`%...`) outside type-bearing parameter attributes (such as
+// `sret(%t.cls)`, `byval(%t.foo)`, `elementtype(%t.bar)`) and excluding named type tokens.
+def collectValueRegsNoAttrs(s: String, typeMap: Map String String): Vec String = {
+    let out: Vec String = vecNew();
+    let n = strLen(s);
+    let i = cell 0;
+    let inQuote = cell false;
+    let skipDepth = cell 0;
+    while (@i < n) {
+        let b = strByteAt(s, @i);
+        if (b == 34) {
+            inQuote <- !@inQuote;
+            i <- @i + 1
+        } else if (!@inQuote) {
+            if (@skipDepth > 0) {
+                if (b == 40) skipDepth <- @skipDepth + 1
+                else if (b == 41) skipDepth <- @skipDepth - 1;
+                i <- @i + 1
+            } else if (b == 40 && isTypeAttrBeforeParen(s, @i)) {
+                skipDepth <- 1;
+                i <- @i + 1
+            } else if (b == 37) {
+                let (tok, nxt) = readLlvmIdent(s, @i);
+                if (strLen(tok) > 0) {
+                    if (!mapContains(typeMap, tok)) vecPush(out, tok);
+                    i <- nxt
+                } else {
+                    i <- @i + 1
+                }
+            } else {
+                i <- @i + 1
+            }
+        } else {
+            i <- @i + 1
+        }
+    };
+    out
+}
+
+def evalPtrOperandMustAlias(operandStr: String, exactMap: Map String Int, typeMap: Map String String): Int = {
+    let regs = collectValueRegsNoAttrs(operandStr, typeMap);
+    if (vecLen(regs) == 1) {
+        let v = lookupMustAlias(exactMap, vecAt(regs, 0));
+        if (v >= 0) v else -2
+    } else -2
+}
+
+def classifyPtrValIsNullZeroOrUndef(valPart: String): Bool = {
+    let vt = strTrim(valPart);
+    let afterPtr =
+        if (strStartsWith(vt, "ptr ")) strTrim(strSlice(vt, 4, strLen(vt)))
+        else if (strStartsWith(vt, "ptr%") || strStartsWith(vt, "ptr@")) strTrim(strSlice(vt, 3, strLen(vt)))
+        else vt;
+    // Strip leading parameter attributes (e.g. `nonnull`, `noundef`, `readonly`, `align 8`, `sret(...)`)
+    let v = cell afterPtr;
+    let stripping = cell true;
+    while (@stripping) {
+        let cur = @v;
+        if (strStartsWith(cur, "nonnull ")) v <- strTrim(strSlice(cur, 8, strLen(cur)))
+        else if (strStartsWith(cur, "noundef ")) v <- strTrim(strSlice(cur, 8, strLen(cur)))
+        else if (strStartsWith(cur, "readonly ")) v <- strTrim(strSlice(cur, 9, strLen(cur)))
+        else if (strStartsWith(cur, "nocapture ")) v <- strTrim(strSlice(cur, 10, strLen(cur)))
+        else if (strStartsWith(cur, "noalias ")) v <- strTrim(strSlice(cur, 8, strLen(cur)))
+        else stripping <- false
+    };
+    let fin = @v;
+    fin == "null" || fin == "undef" || fin == "poison" || fin == "zeroinitializer"
+        || strStartsWith(fin, "null ") || strStartsWith(fin, "undef ")
+        || strStartsWith(fin, "poison ") || strStartsWith(fin, "zeroinitializer ")
+        || strStartsWith(fin, "inttoptr ") || strLen(fin) == 0
+}
+
+// Split an inline `{ ... } <rest>` or `%NamedType <rest>` store value into `(tyStr, valRest)`.
+def splitLeadingStructTypeAndVal(vt: String, typeMap: Map String String): Option (String, String) = {
+    let n = strLen(vt);
+    if (n == 0) None
+    else if (strByteAt(vt, 0) == 123) {
+        // `{ ... }` inline struct type
+        let depth = cell 1;
+        let i = cell 1;
+        let closeIdx = cell -1;
+        while (@i < n && @closeIdx < 0) {
+            let b = strByteAt(vt, @i);
+            if (b == 123) depth <- @depth + 1
+            else if (b == 125) {
+                depth <- @depth - 1;
+                if (@depth == 0) closeIdx <- @i
+            };
+            i <- @i + 1
+        };
+        if (@closeIdx > 0) {
+            let tyPart = strSlice(vt, 0, @closeIdx + 1);
+            let valRest = strTrim(strSlice(vt, @closeIdx + 1, n));
+            Some((tyPart, valRest))
+        } else None
+    } else if (strByteAt(vt, 0) == 37) {
+        let (tyTok, nxt) = readLlvmIdent(vt, 0);
+        if (strLen(tyTok) > 0 && mapContains(typeMap, tyTok)) {
+            Some((tyTok, strTrim(strSlice(vt, nxt, n))))
+        } else None
+    } else None
+}
+
+// Classify the value operand of a `store <ty> <val>, ptr <dst>` targeting offset 0 of a closure slot.
+// Returns `(isPtrStore, isAggStructStore, valIsNullZeroOrUndef)` for `closureInitOnStore`.
+def classifyStoreValForClosure(valPart: String, typeMap: Map String String): (Bool, Bool, Bool) = {
+    let vt = strTrim(valPart);
+    if (strStartsWith(vt, "ptr ") || strStartsWith(vt, "ptr%") || strStartsWith(vt, "ptr@")) {
+        (true, false, classifyPtrValIsNullZeroOrUndef(vt))
+    } else match splitLeadingStructTypeAndVal(vt, typeMap) {
+        Some((tyPart, valRest)) if (isClosureAllocaType(tyPart, typeMap)) -> {
+            if (valRest == "zeroinitializer" || valRest == "undef" || valRest == "poison" || strLen(valRest) == 0) {
+                (false, true, true)
+            } else if (strStartsWith(valRest, "{") && strEndsWith(valRest, "}") && strLen(valRest) >= 2) {
+                let inner = strSlice(valRest, 1, strLen(valRest) - 1);
+                let fields = splitTopLevelComma(inner);
+                if (vecLen(fields) >= 1) {
+                    let f0 = strTrim(vecAt(fields, 0));
+                    if (strStartsWith(f0, "ptr ") || strStartsWith(f0, "ptr%") || strStartsWith(f0, "ptr@")) {
+                        (false, true, classifyPtrValIsNullZeroOrUndef(f0))
+                    } else (false, true, true)
+                } else (false, true, true)
+            } else if (strStartsWith(valRest, "%")) {
+                // SSA aggregate value `%agg`
+                (false, true, false)
+            } else (false, true, true)
+        },
+        _ -> (false, false, true),
+    }
+}
+
+// Parse constant byte length from `@llvm.memcpy`/`@llvm.memmove` arg 2 (`i64 N` / `i32 N`).
+// Dynamic or unparseable lengths return `-1` (fail-closed in `closureMemcpyInitializesEntryPtr`).
+def parseMemcpyLenBytes(lenArg: String): Int = {
+    let s = strTrim(lenArg);
+    let n = strLen(s);
+    if (n < 3 || strByteAt(s, 0) != 105) -1
+    else {
+        let i = cell 1;
+        while (@i < n && isDigitByte(strByteAt(s, @i))) {
+            i <- @i + 1
+        };
+        let rest = strTrim(strSlice(s, @i, n));
+        match parseInt(rest) {
+            Ok(k) if (k >= 0) -> k,
+            _ -> -1,
+        }
+    }
+}
+
+// Extract `(valStr, predLabel)` pairs for each `[ <val>, %<lbl> ]` arm of a `phi` instruction.
+def extractPhiArmPairs(rhs: String): Vec (String, String) = {
+    let out: Vec (String, String) = vecNew();
+    let n = strLen(rhs);
+    let i = cell 0;
+    while (@i < n) {
+        let lb = findSubstring(rhs, "[", @i);
+        if (lb < 0) {
+            i <- n
+        } else {
+            let depth = cell 1;
+            let inQuote = cell false;
+            let j = cell (lb + 1);
+            let rb = cell -1;
+            while (@j < n && @rb < 0) {
+                let b = strByteAt(rhs, @j);
+                if (b == 34) inQuote <- !@inQuote
+                else if (!@inQuote) {
+                    if (b == 91) depth <- @depth + 1
+                    else if (b == 93) {
+                        depth <- @depth - 1;
+                        if (@depth == 0) rb <- @j
+                    }
+                };
+                j <- @j + 1
+            };
+            if (@rb > lb) {
+                let inner = strSlice(rhs, lb + 1, @rb);
+                let parts = splitTopLevelComma(inner);
+                if (vecLen(parts) >= 2) {
+                    let valStr = strTrim(vecAt(parts, 0));
+                    let lblRaw = strTrim(vecAt(parts, 1));
+                    let lblClean = if (strStartsWith(lblRaw, "%")) strSlice(lblRaw, 1, strLen(lblRaw)) else lblRaw;
+                    vecPush(out, (valStr, lblClean))
+                };
+                i <- @rb + 1
+            } else {
+                i <- n
+            }
+        }
+    };
+    out
 }
 
 def slotStateStr(s: SlotState): String = match s.skKind {
@@ -863,6 +1120,11 @@ def verifyFunction(
     span: FnSpan,
     typeMap: Map String String,
     gepHelpers: Map String Bool,
+    baseWriteHelpers: Map String Int,
+    helperTbaaTag: Map String String,
+    hasSidraTbaa: Bool,
+    clsTbaaTags: Map String Bool,
+    nonClsTbaaTags: Map String Bool,
     errors: Vec String
 ): (Bool, Bool, Bool) = {
     let fnName = extractFnName(span.fsHeader);
@@ -987,7 +1249,10 @@ def verifyFunction(
         //   nStatic .. nStatic+nDyn-1     => dynamic / non-entry allocas
         let staticRegs: Vec String = vecNew();
         let staticSizes: Vec Int = vecNew();
+        let staticHasClsShape: Vec Bool = vecNew();
         let staticIdxMap: Map String Int = mapNew();
+        let clsStaticIds: Vec Int = vecNew();
+        let staticToCls: Map Int Int = mapNew();
 
         let dynRegs: Vec String = vecNew();
         let dynIdxMap: Map String Int = mapNew();
@@ -1030,6 +1295,7 @@ def verifyFunction(
                                     let sid = vecLen(staticRegs);
                                     vecPush(staticRegs, lhs);
                                     vecPush(staticSizes, slotSz);
+                                    vecPush(staticHasClsShape, isClosureAllocaType(tyStr, typeMap));
                                     mapInsert(staticIdxMap, lhs, sid)
                                 }
                             }
@@ -1379,16 +1645,217 @@ def verifyFunction(
             blt <- @blt + 1
         };
 
-        let nLt = vecLen(ltStaticIds);
+        // Identify tracked stack closure allocas via verified `shouldTrackClosureAlloca`
+        let slotHasClsEv: Vec Bool = vecNew();
+        let slotHasNonClsEv: Vec Bool = vecNew();
+        let evInit = cell 0;
+        while (@evInit < nStatic) {
+            vecPush(slotHasClsEv, false);
+            vecPush(slotHasNonClsEv, false);
+            evInit <- @evInit + 1
+        };
+        let bEv = cell 0;
+        while (@bEv < nBlocks) {
+            let blk = vecAt(blocks, @bEv);
+            let ii = cell 0;
+            while (@ii < vecLen(blk.bbInsns)) {
+                let ins = vecAt(blk.bbInsns, @ii);
+                let rhsEv = match splitAssign(ins) { Some((_, r)) -> r, None -> ins };
+                let isLaunder = strContains(rhsEv, "@llvm.launder.invariant.group");
+                let tbaaTagOpt = match extractTbaaTag(ins) {
+                    Some(t) -> Some(t),
+                    None -> match extractCallTarget(rhsEv) {
+                        Some(tgt) -> mapGet(helperTbaaTag, tgt),
+                        None -> None,
+                    },
+                };
+                if (isLaunder || (match tbaaTagOpt { Some(_) -> true, None -> false })) {
+                    let isClsTag = match tbaaTagOpt { Some(t) -> mapContains(clsTbaaTags, t), None -> false };
+                    let isNonClsTag = match tbaaTagOpt { Some(t) -> mapContains(nonClsTbaaTags, t), None -> false };
+                    let regs = collectValueRegsNoAttrs(rhsEv, typeMap);
+                    let ri = cell 0;
+                    while (@ri < vecLen(regs)) {
+                        match mapGet(allocaProv, vecAt(regs, @ri)) {
+                            Some(sids) -> {
+                                let sj = cell 0;
+                                while (@sj < vecLen(sids)) {
+                                    let sid = vecAt(sids, @sj);
+                                    if (sid < nStatic) {
+                                        if (isLaunder || isClsTag) vecSet(slotHasClsEv, sid, true);
+                                        if (isNonClsTag) vecSet(slotHasNonClsEv, sid, true)
+                                    };
+                                    sj <- @sj + 1
+                                }
+                            },
+                            None -> (),
+                        };
+                        ri <- @ri + 1
+                    }
+                };
+                ii <- @ii + 1
+            };
+            bEv <- @bEv + 1
+        };
+        let sCls = cell 0;
+        while (@sCls < nStatic) {
+            if (shouldTrackClosureAlloca(
+                vecAt(staticHasClsShape, @sCls),
+                hasSidraTbaa,
+                vecAt(slotHasClsEv, @sCls),
+                vecAt(slotHasNonClsEv, @sCls)
+            )) {
+                let cid = vecLen(clsStaticIds);
+                vecPush(clsStaticIds, @sCls);
+                mapInsert(staticToCls, @sCls, cid)
+            };
+            sCls <- @sCls + 1
+        };
 
-        // Allocate CFG block entry states & reachability
+        let nLt = vecLen(ltStaticIds);
+        let nCls = vecLen(clsStaticIds);
+
+        // Identify SSA registers defined by `phi`/`select` (and pass-throughs thereof) carrying
+        // tracked closure provenance, so branch-merged closures track exact path-merged init state.
+        let valCiRegs: Vec String = vecNew();
+        let valCiSlotDeps: Vec (Vec Int) = vecNew();
+        let valCiIsBase: Vec Bool = vecNew();
+        let regToValCi: Map String Int = mapNew();
+        let blockHasValCiPhi: Vec Bool = vecNew();
+        let bvpInit = cell 0;
+        while (@bvpInit < nBlocks) { vecPush(blockHasValCiPhi, false); bvpInit <- @bvpInit + 1 };
+
+        let isZeroOffsetBaseOperand = (opStr) -> {
+            if (evalPtrOperandMustAlias(opStr, exactStaticBase, typeMap) >= 0) true
+            else {
+                let rs = collectValueRegsNoAttrs(opStr, typeMap);
+                if (vecLen(rs) == 1) {
+                    match mapGet(regToValCi, vecAt(rs, 0)) {
+                        Some(vid) -> vecAt(valCiIsBase, vid),
+                        None -> false,
+                    }
+                } else false
+            }
+        };
+
+        if (nCls > 0) {
+            let valCiChanged = cell true;
+            while (@valCiChanged) {
+                valCiChanged <- false;
+                let bvScan = cell 0;
+                while (@bvScan < nBlocks) {
+                    let blk = vecAt(blocks, @bvScan);
+                    let ii = cell 0;
+                    while (@ii < vecLen(blk.bbInsns)) {
+                        let ins = vecAt(blk.bbInsns, @ii);
+                        match splitAssign(ins) {
+                            Some((lhs, rhs)) if (!mapContains(regToValCi, lhs)) -> {
+                                let isPhiOrSel = strStartsWith(rhs, "phi ") || strStartsWith(rhs, "select ");
+                                let isZeroPass =
+                                    strStartsWith(rhs, "bitcast ")
+                                    || strStartsWith(rhs, "addrspacecast ")
+                                    || isZeroOffsetGep(rhs)
+                                    || strContains(rhs, "@llvm.launder.invariant.group")
+                                    || strContains(rhs, "@llvm.strip.invariant.group");
+                                let isPass =
+                                    isZeroPass
+                                    || strStartsWith(rhs, "getelementptr")
+                                    || match extractCallTarget(rhs) {
+                                        Some(tgt) -> isPurePassThroughCall(tgt, gepHelpers),
+                                        None -> false,
+                                    };
+                                let shouldAdd = cell false;
+                                let isBase = cell false;
+                                if (isPhiOrSel) {
+                                    match mapGet(allocaProv, lhs) {
+                                        Some(sids) -> {
+                                            let sj = cell 0;
+                                            while (@sj < vecLen(sids)) {
+                                                let sid = vecAt(sids, @sj);
+                                                if (sid < nStatic && mapContains(staticToCls, sid)) shouldAdd <- true;
+                                                sj <- @sj + 1
+                                            }
+                                        },
+                                        None -> (),
+                                    };
+                                    if (@shouldAdd) {
+                                        if (strStartsWith(rhs, "select ")) {
+                                            let sParts = splitTopLevelComma(strSlice(rhs, 7, strLen(rhs)));
+                                            if (vecLen(sParts) >= 3) {
+                                                let b1 = isZeroOffsetBaseOperand(vecAt(sParts, 1));
+                                                let b2 = isZeroOffsetBaseOperand(vecAt(sParts, 2));
+                                                isBase <- b1 && b2
+                                            }
+                                        } else {
+                                            let arms = extractPhiArmValues(rhs);
+                                            let allBase = cell (vecLen(arms) > 0);
+                                            let ai = cell 0;
+                                            while (@ai < vecLen(arms)) {
+                                                if (!isZeroOffsetBaseOperand(vecAt(arms, @ai))) allBase <- false;
+                                                ai <- @ai + 1
+                                            };
+                                            isBase <- @allBase
+                                        }
+                                    }
+                                } else if (isPass) {
+                                    let regs = collectValueRegsNoAttrs(rhs, typeMap);
+                                    let ri = cell 0;
+                                    while (@ri < vecLen(regs)) {
+                                        match mapGet(regToValCi, vecAt(regs, @ri)) {
+                                            Some(pvid) -> {
+                                                shouldAdd <- true;
+                                                if (isZeroPass && vecAt(valCiIsBase, pvid)) isBase <- true
+                                            },
+                                            None -> (),
+                                        };
+                                        ri <- @ri + 1
+                                    }
+                                };
+                                if (@shouldAdd) {
+                                    let vid = vecLen(valCiRegs);
+                                    vecPush(valCiRegs, lhs);
+                                    let deps: Vec Int = vecNew();
+                                    match mapGet(allocaProv, lhs) {
+                                        Some(sids) -> {
+                                            let sj = cell 0;
+                                            while (@sj < vecLen(sids)) {
+                                                let sid = vecAt(sids, @sj);
+                                                if (sid < nStatic && mapContains(staticToCls, sid)) vecPush(deps, sid);
+                                                sj <- @sj + 1
+                                            }
+                                        },
+                                        None -> (),
+                                    };
+                                    vecPush(valCiSlotDeps, deps);
+                                    vecPush(valCiIsBase, @isBase);
+                                    mapInsert(regToValCi, lhs, vid);
+                                    if (strStartsWith(rhs, "phi ")) vecSet(blockHasValCiPhi, @bvScan, true);
+                                    valCiChanged <- true
+                                }
+                            },
+                            _ -> (),
+                        };
+                        ii <- @ii + 1
+                    };
+                    bvScan <- @bvScan + 1
+                }
+            }
+        };
+        let nValCi = vecLen(valCiRegs);
+
+        // Allocate CFG block entry/exit states & reachability
         let reachable: Vec Bool = vecNew();
+        let blockEvaluated: Vec Bool = vecNew();
         let inLt: Vec (Vec SlotState) = vecNew();
         let inSv: Vec (Vec SaveState) = vecNew();
         let inDy: Vec (Vec SlotState) = vecNew();
+        let inCi: Vec (Vec ClosureInitState) = vecNew();
+        let inValCi: Vec (Vec ClosureInitState) = vecNew();
+        let outCiArr: Vec (Vec ClosureInitState) = vecNew();
+        let outValCiArr: Vec (Vec ClosureInitState) = vecNew();
         let biInit = cell 0;
         while (@biInit < nBlocks) {
             vecPush(reachable, @biInit == 0);
+            vecPush(blockEvaluated, false);
             let ltRow: Vec SlotState = vecNew();
             let j1 = cell 0;
             while (@j1 < nLt) {
@@ -1412,6 +1879,28 @@ def verifyFunction(
                 j3 <- @j3 + 1
             };
             vecPush(inDy, dyRow);
+
+            let ciRow: Vec ClosureInitState = vecNew();
+            let outCiRow: Vec ClosureInitState = vecNew();
+            let j4 = cell 0;
+            while (@j4 < nCls) {
+                vecPush(ciRow, if (@biInit == 0) CiUninit else CiBottom);
+                vecPush(outCiRow, CiBottom);
+                j4 <- @j4 + 1
+            };
+            vecPush(inCi, ciRow);
+            vecPush(outCiArr, outCiRow);
+
+            let vciRow: Vec ClosureInitState = vecNew();
+            let outVciRow: Vec ClosureInitState = vecNew();
+            let j5 = cell 0;
+            while (@j5 < nValCi) {
+                vecPush(vciRow, CiBottom);
+                vecPush(outVciRow, CiBottom);
+                j5 <- @j5 + 1
+            };
+            vecPush(inValCi, vciRow);
+            vecPush(outValCiArr, outVciRow);
             biInit <- @biInit + 1
         };
 
@@ -1453,6 +1942,192 @@ def verifyFunction(
             let k3 = cell 0;
             while (@k3 < nDyn) { vecPush(stDy, vecAt(baseDy, @k3)); k3 <- @k3 + 1 };
 
+            let stCi: Vec ClosureInitState = vecNew();
+            let baseCi = vecAt(inCi, bIdx);
+            let k4 = cell 0;
+            while (@k4 < nCls) { vecPush(stCi, vecAt(baseCi, @k4)); k4 <- @k4 + 1 };
+
+            let stValCi: Vec ClosureInitState = vecNew();
+            let baseValCi = vecAt(inValCi, bIdx);
+            let k5 = cell 0;
+            while (@k5 < nValCi) { vecPush(stValCi, vecAt(baseValCi, @k5)); k5 <- @k5 + 1 };
+
+            let evalValueClosureInit = (operandStr, curStCi, curStValCi) -> {
+                let regs = collectValueRegsNoAttrs(operandStr, typeMap);
+                if (vecLen(regs) == 0) {
+                    if (classifyPtrValIsNullZeroOrUndef(operandStr)) CiUninit else CiInited
+                } else {
+                    let acc = cell CiBottom;
+                    let ri = cell 0;
+                    while (@ri < vecLen(regs)) {
+                        let r = vecAt(regs, @ri);
+                        let regSt = match mapGet(regToValCi, r) {
+                            Some(vid) -> vecAt(curStValCi, vid),
+                            None -> match mapGet(allocaProv, r) {
+                                Some(slotIds) -> {
+                                    let sAcc = cell CiBottom;
+                                    let sawTracked = cell false;
+                                    let sj = cell 0;
+                                    while (@sj < vecLen(slotIds)) {
+                                        let sid = vecAt(slotIds, @sj);
+                                        if (sid < nStatic) {
+                                            match mapGet(staticToCls, sid) {
+                                                Some(cid) -> {
+                                                    sawTracked <- true;
+                                                    sAcc <- closureInitJoin(@sAcc, vecAt(curStCi, cid))
+                                                },
+                                                None -> (),
+                                            }
+                                        };
+                                        sj <- @sj + 1
+                                    };
+                                    if (@sawTracked) @sAcc else CiInited
+                                },
+                                None -> CiInited,
+                            },
+                        };
+                        acc <- closureInitJoin(@acc, regSt);
+                        ri <- @ri + 1
+                    };
+                    @acc
+                }
+            };
+
+            let invalidateValCiForSlot = (sid) -> {
+                let vi = cell 0;
+                while (@vi < nValCi) {
+                    if (vecContainsInt(vecAt(valCiSlotDeps, @vi), sid)) {
+                        let cur = vecAt(stValCi, @vi);
+                        if (cur != CiBottom) vecSet(stValCi, @vi, closureInitJoin(cur, CiUninit))
+                    };
+                    vi <- @vi + 1
+                }
+            };
+
+            let invalidateValCiForVal = (vid) -> {
+                let deps = vecAt(valCiSlotDeps, vid);
+                let di = cell 0;
+                while (@di < vecLen(deps)) {
+                    invalidateValCiForSlot(vecAt(deps, @di));
+                    di <- @di + 1
+                }
+            };
+
+            let evalValCiBaseTarget = (ptrExpr) -> {
+                let rs = collectValueRegsNoAttrs(ptrExpr, typeMap);
+                if (vecLen(rs) == 1) {
+                    match mapGet(regToValCi, vecAt(rs, 0)) {
+                        Some(vid) if (vecAt(valCiIsBase, vid)) -> vid,
+                        _ -> -1,
+                    }
+                } else -1
+            };
+
+            let checkRegsClosureInited = (regs, insText) -> {
+                if (reportErrs && nCls > 0) {
+                    let ri = cell 0;
+                    while (@ri < vecLen(regs)) {
+                        let r = vecAt(regs, @ri);
+                        match mapGet(regToValCi, r) {
+                            Some(vid) -> {
+                                let curV = vecAt(stValCi, vid);
+                                let cErr = closureInitCheckUse(curV);
+                                if (cErr != ErrOk) {
+                                    recordErr(errors, filePath, fnName, blk.bbName, errCodeName(cErr),
+                                        f"uninitialized merged closure pointer {r} in state {closureInitStr(curV)} | {insText}")
+                                }
+                            },
+                            None -> match mapGet(allocaProv, r) {
+                                Some(slotIds) -> {
+                                    let sj = cell 0;
+                                    while (@sj < vecLen(slotIds)) {
+                                        let sid = vecAt(slotIds, @sj);
+                                        if (sid < nStatic) {
+                                            match mapGet(staticToCls, sid) {
+                                                Some(cid) -> {
+                                                    let curCi = vecAt(stCi, cid);
+                                                    let cErr = closureInitCheckUse(curCi);
+                                                    if (cErr != ErrOk) {
+                                                        let slotReg = vecAt(staticRegs, sid);
+                                                        recordErr(errors, filePath, fnName, blk.bbName, errCodeName(cErr),
+                                                            f"uninitialized closure slot {slotReg} used/passed via {r} in state {closureInitStr(curCi)} | {insText}")
+                                                    }
+                                                },
+                                                None -> (),
+                                            }
+                                        };
+                                        sj <- @sj + 1
+                                    }
+                                },
+                                None -> (),
+                            },
+                        };
+                        ri <- @ri + 1
+                    }
+                }
+            };
+
+            let applyBaseClosureStore = (ptrExpr, isPtrStore, isAggStructStore, valIsNullZeroOrUndef) -> {
+                if (nCls > 0) {
+                    let sid = evalPtrOperandMustAlias(ptrExpr, exactStaticBase, typeMap);
+                    if (sid >= 0) {
+                        match mapGet(staticToCls, sid) {
+                            Some(cid) -> {
+                                let nxt = closureInitOnStore(vecAt(stCi, cid), isPtrStore, isAggStructStore, valIsNullZeroOrUndef);
+                                vecSet(stCi, cid, nxt);
+                                if (nxt == CiUninit) invalidateValCiForSlot(sid)
+                            },
+                            None -> (),
+                        }
+                    } else {
+                        let vid = evalValCiBaseTarget(ptrExpr);
+                        if (vid >= 0) {
+                            let nxt = closureInitOnStore(vecAt(stValCi, vid), isPtrStore, isAggStructStore, valIsNullZeroOrUndef);
+                            vecSet(stValCi, vid, nxt);
+                            if (nxt == CiUninit) invalidateValCiForVal(vid)
+                        }
+                    }
+                }
+            };
+
+            let applyBaseClosureMemcpy = (ptrExpr, copyBytes) -> {
+                if (nCls > 0) {
+                    let sid = evalPtrOperandMustAlias(ptrExpr, exactStaticBase, typeMap);
+                    if (sid >= 0) {
+                        match mapGet(staticToCls, sid) {
+                            Some(cid) -> {
+                                let nxt = closureInitOnMemcpy(vecAt(stCi, cid), copyBytes);
+                                vecSet(stCi, cid, nxt);
+                                if (nxt == CiUninit) invalidateValCiForSlot(sid)
+                            },
+                            None -> (),
+                        }
+                    } else {
+                        let vid = evalValCiBaseTarget(ptrExpr);
+                        if (vid >= 0) {
+                            let nxt = closureInitOnMemcpy(vecAt(stValCi, vid), copyBytes);
+                            vecSet(stValCi, vid, nxt);
+                            if (nxt == CiUninit) invalidateValCiForVal(vid)
+                        }
+                    }
+                }
+            };
+
+            let markBaseClosureSretWritten = (ptrExpr) -> {
+                if (nCls > 0) {
+                    let sid = evalPtrOperandMustAlias(ptrExpr, exactStaticBase, typeMap);
+                    if (sid >= 0) {
+                        match mapGet(staticToCls, sid) {
+                            Some(cid) -> vecSet(stCi, cid, closureInitOnWrite(vecAt(stCi, cid))),
+                            None -> (),
+                        }
+                    } else {
+                        let vid = evalValCiBaseTarget(ptrExpr);
+                        if (vid >= 0) vecSet(stValCi, vid, closureInitOnWrite(vecAt(stValCi, vid)))
+                    }
+                }
+            };
+
             let ii = cell 0;
             while (@ii < vecLen(blk.bbInsns)) {
                 let ins = vecAt(blk.bbInsns, @ii);
@@ -1469,6 +2144,13 @@ def verifyFunction(
                         handled <- true;
                         match mapGet(exactStaticBase, ptrReg) {
                             Some(sid) if (sid >= 0) -> {
+                                match mapGet(staticToCls, sid) {
+                                    Some(cid) -> {
+                                        vecSet(stCi, cid, closureInitOnLifetimeStart(vecAt(stCi, cid)));
+                                        invalidateValCiForSlot(sid)
+                                    },
+                                    None -> (),
+                                };
                                 match mapGet(staticToLt, sid) {
                                     Some(lid) -> {
                                         let slotSz = vecAt(staticSizes, sid);
@@ -1494,6 +2176,13 @@ def verifyFunction(
                         handled <- true;
                         match mapGet(exactStaticBase, ptrReg) {
                             Some(sid) if (sid >= 0) -> {
+                                match mapGet(staticToCls, sid) {
+                                    Some(cid) -> {
+                                        vecSet(stCi, cid, closureInitOnLifetimeEnd(vecAt(stCi, cid)));
+                                        invalidateValCiForSlot(sid)
+                                    },
+                                    None -> (),
+                                };
                                 match mapGet(staticToLt, sid) {
                                     Some(lid) -> {
                                         let slotSz = vecAt(staticSizes, sid);
@@ -1636,7 +2325,157 @@ def verifyFunction(
                     }
                 };
 
-                // 4. Memory/call access & `ret` exit checks (report pass only)
+                // 4. Closure definite-initialization state updates & uninitialized-use gate
+                if (!@handled && nCls > 0) {
+                    // 4a. Update value-level merged closure init state for `phi`/`select`/pass-throughs
+                    if (nValCi > 0) {
+                        match splitAssign(ins) {
+                            Some((lhs, rhs)) -> match mapGet(regToValCi, lhs) {
+                                Some(vid) -> {
+                                    if (strStartsWith(rhs, "phi ")) {
+                                        let pairs = extractPhiArmPairs(rhs);
+                                        let acc = cell CiBottom;
+                                        let pi = cell 0;
+                                        while (@pi < vecLen(pairs)) {
+                                            let (valStr, predLbl) = vecAt(pairs, @pi);
+                                            match mapGet(blkIdxMap, predLbl) {
+                                                Some(pIdx) if (vecAt(reachable, pIdx) && vecAt(blockEvaluated, pIdx)) -> {
+                                                    let edgeSt = evalValueClosureInit(valStr, vecAt(outCiArr, pIdx), vecAt(outValCiArr, pIdx));
+                                                    acc <- closureInitJoin(@acc, edgeSt)
+                                                },
+                                                _ -> (),
+                                            };
+                                            pi <- @pi + 1
+                                        };
+                                        vecSet(stValCi, vid, @acc)
+                                    } else if (strStartsWith(rhs, "select ")) {
+                                        let sParts = splitTopLevelComma(strSlice(rhs, 7, strLen(rhs)));
+                                        if (vecLen(sParts) >= 3) {
+                                            let v1 = evalValueClosureInit(vecAt(sParts, 1), stCi, stValCi);
+                                            let v2 = evalValueClosureInit(vecAt(sParts, 2), stCi, stValCi);
+                                            vecSet(stValCi, vid, closureInitJoin(v1, v2))
+                                        }
+                                    } else {
+                                        vecSet(stValCi, vid, evalValueClosureInit(rhs, stCi, stValCi))
+                                    }
+                                },
+                                None -> (),
+                            },
+                            None -> (),
+                        }
+                    };
+                    // 4b. Instruction-level writes, memsets, memcpys, loads, atomics, and calls
+                    if (strStartsWith(ins, "store ")) {
+                        let sBody = strSlice(ins, 6, strLen(ins));
+                        let sParts = splitTopLevelComma(sBody);
+                        if (vecLen(sParts) >= 2) {
+                            let valPart = vecAt(sParts, 0);
+                            let dstPart = vecAt(sParts, 1);
+                            // Escaping a closure pointer via store value requires initialized closure
+                            checkRegsClosureInited(collectValueRegsNoAttrs(valPart, typeMap), ins);
+                            let (isPtrSt, isAggSt, isBadVal) = classifyStoreValForClosure(valPart, typeMap);
+                            applyBaseClosureStore(dstPart, isPtrSt, isAggSt, isBadVal)
+                        }
+                    } else if (strStartsWith(@rhsForAccess, "load ")
+                        || strStartsWith(ins, "atomicrmw ") || strStartsWith(@rhsForAccess, "atomicrmw ")
+                        || strStartsWith(ins, "cmpxchg ") || strStartsWith(@rhsForAccess, "cmpxchg ")) {
+                        checkRegsClosureInited(collectValueRegsNoAttrs(@rhsForAccess, typeMap), ins)
+                    } else if (isCallOrInvoke(@rhsForAccess)) {
+                        match extractCallTarget(@rhsForAccess) {
+                            Some(tgt) if (mapContains(baseWriteHelpers, tgt)) -> {
+                                let helperKind = mapGet(baseWriteHelpers, tgt) ?? 1;
+                                let cArgs = extractCallArgs(@rhsForAccess, tgt);
+                                if (vecLen(cArgs) >= 1) {
+                                    // Any value argument (arg 1+) escaping a closure pointer must be initialized
+                                    let ai = cell 1;
+                                    while (@ai < vecLen(cArgs)) {
+                                        checkRegsClosureInited(collectValueRegsNoAttrs(vecAt(cArgs, @ai), typeMap), ins);
+                                        ai <- @ai + 1
+                                    };
+                                    let valBad =
+                                        if (helperKind == 2) false
+                                        else if (vecLen(cArgs) >= 2) classifyPtrValIsNullZeroOrUndef(vecAt(cArgs, 1))
+                                        else true;
+                                    applyBaseClosureStore(vecAt(cArgs, 0), true, false, valBad)
+                                }
+                            },
+                            Some(tgt) if (strStartsWith(tgt, "@llvm.memset.")) -> {
+                                let cArgs = extractCallArgs(@rhsForAccess, tgt);
+                                if (vecLen(cArgs) >= 1) {
+                                    let dstStr = vecAt(cArgs, 0);
+                                    let sid = evalPtrOperandMustAlias(dstStr, exactStaticBase, typeMap);
+                                    if (sid >= 0) {
+                                        match mapGet(staticToCls, sid) {
+                                            Some(cid) -> {
+                                                vecSet(stCi, cid, closureInitOnMemset(vecAt(stCi, cid), true));
+                                                invalidateValCiForSlot(sid)
+                                            },
+                                            None -> (),
+                                        }
+                                    } else {
+                                        let vid = evalValCiBaseTarget(dstStr);
+                                        if (vid >= 0) {
+                                            vecSet(stValCi, vid, closureInitOnMemset(vecAt(stValCi, vid), true));
+                                            invalidateValCiForVal(vid)
+                                        };
+                                        let dRegs = collectValueRegsNoAttrs(dstStr, typeMap);
+                                        let di = cell 0;
+                                        while (@di < vecLen(dRegs)) {
+                                            match mapGet(allocaProv, vecAt(dRegs, @di)) {
+                                                Some(sids) -> {
+                                                    let sj = cell 0;
+                                                    while (@sj < vecLen(sids)) {
+                                                        let msid = vecAt(sids, @sj);
+                                                        if (msid < nStatic) {
+                                                            match mapGet(staticToCls, msid) {
+                                                                Some(cid) -> {
+                                                                    vecSet(stCi, cid, closureInitOnMemset(vecAt(stCi, cid), true));
+                                                                    invalidateValCiForSlot(msid)
+                                                                },
+                                                                None -> (),
+                                                            }
+                                                        };
+                                                        sj <- @sj + 1
+                                                    }
+                                                },
+                                                None -> (),
+                                            };
+                                            di <- @di + 1
+                                        }
+                                    }
+                                }
+                            },
+                            Some(tgt) if (strStartsWith(tgt, "@llvm.memcpy.") || strStartsWith(tgt, "@llvm.memmove.")) -> {
+                                let cArgs = extractCallArgs(@rhsForAccess, tgt);
+                                if (vecLen(cArgs) >= 2) {
+                                    checkRegsClosureInited(collectValueRegsNoAttrs(vecAt(cArgs, 1), typeMap), ins);
+                                    let copyLen = if (vecLen(cArgs) >= 3) parseMemcpyLenBytes(vecAt(cArgs, 2)) else -1;
+                                    applyBaseClosureMemcpy(vecAt(cArgs, 0), copyLen)
+                                }
+                            },
+                            Some(tgt) if (!isNonAccessingIntrinsic(tgt, gepHelpers)) -> {
+                                let cArgs = extractCallArgs(@rhsForAccess, tgt);
+                                let ai = cell 0;
+                                while (@ai < vecLen(cArgs)) {
+                                    let argStr = vecAt(cArgs, @ai);
+                                    if (strContains(argStr, "sret(")) {
+                                        markBaseClosureSretWritten(argStr)
+                                    } else {
+                                        checkRegsClosureInited(collectValueRegsNoAttrs(argStr, typeMap), ins)
+                                    };
+                                    ai <- @ai + 1
+                                }
+                            },
+                            Some(_) -> (),
+                            None -> {
+                                // Indirect call or inline asm: every referenced closure alloca must be initialized
+                                checkRegsClosureInited(collectValueRegsNoAttrs(@rhsForAccess, typeMap), ins)
+                            },
+                        }
+                    }
+                };
+
+                // 5. Memory/call access & `ret` exit checks (report pass only)
                 if (!@handled && reportErrs) {
                     if (isAccessInstruction(ins, @rhsForAccess, gepHelpers)) {
                         let regs = collectSsaRegs(@rhsForAccess);
@@ -1725,7 +2564,7 @@ def verifyFunction(
                 };
                 ii <- @ii + 1
             };
-            (stLt, stSv, stDy)
+            (stLt, stSv, stDy, stCi, stValCi)
         };
 
         // Monotonic worklist fixed-point iteration (guaranteed termination by height-3 rank + bounded guardEpoch)
@@ -1746,8 +2585,30 @@ def verifyFunction(
             head <- @head + 1;
             vecSet(inQueue, bIdx, false);
             let startEpoch = @guardEpoch;
-            let (outLt, outSv, outDy) = stepBlock(bIdx, false);
+            let (outLt, outSv, outDy, outCi, outValCi) = stepBlock(bIdx, false);
             let curEpoch = @guardEpoch;
+            let outCiChanged = cell (!vecAt(blockEvaluated, bIdx));
+            vecSet(blockEvaluated, bIdx, true);
+            let prevOutCi = vecAt(outCiArr, bIdx);
+            let oc = cell 0;
+            while (@oc < nCls) {
+                let nv = vecAt(outCi, @oc);
+                if (nv != vecAt(prevOutCi, @oc)) {
+                    vecSet(prevOutCi, @oc, nv);
+                    outCiChanged <- true
+                };
+                oc <- @oc + 1
+            };
+            let prevOutValCi = vecAt(outValCiArr, bIdx);
+            let ovc = cell 0;
+            while (@ovc < nValCi) {
+                let nv = vecAt(outValCi, @ovc);
+                if (nv != vecAt(prevOutValCi, @ovc)) {
+                    vecSet(prevOutValCi, @ovc, nv);
+                    outCiChanged <- true
+                };
+                ovc <- @ovc + 1
+            };
             vecSet(blockSeenEpoch, bIdx, startEpoch);
             let succs = vecAt(blocks, bIdx).bbSuccs;
             let si = cell 0;
@@ -1757,7 +2618,7 @@ def verifyFunction(
                 if (succUnreached) {
                     vecSet(reachable, sIdx, true)
                 };
-                let rankGrew = cell false;
+                let rankGrew = cell (@outCiChanged && vecAt(blockHasValCiPhi, sIdx));
                 let dstLt = vecAt(inLt, sIdx);
                 let j1 = cell 0;
                 while (@j1 < nLt) {
@@ -1796,6 +2657,28 @@ def verifyFunction(
                         }
                     };
                     j3 <- @j3 + 1
+                };
+                let dstCi = vecAt(inCi, sIdx);
+                let j4 = cell 0;
+                while (@j4 < nCls) {
+                    let oldV = vecAt(dstCi, @j4);
+                    let joined = closureInitJoin(oldV, vecAt(outCi, @j4));
+                    if (joined != oldV && closureInitRank(joined) > closureInitRank(oldV)) {
+                        vecSet(dstCi, @j4, joined);
+                        rankGrew <- true
+                    };
+                    j4 <- @j4 + 1
+                };
+                let dstValCi = vecAt(inValCi, sIdx);
+                let j5 = cell 0;
+                while (@j5 < nValCi) {
+                    let oldV = vecAt(dstValCi, @j5);
+                    let joined = closureInitJoin(oldV, vecAt(outValCi, @j5));
+                    if (joined != oldV && closureInitRank(joined) > closureInitRank(oldV)) {
+                        vecSet(dstValCi, @j5, joined);
+                        rankGrew <- true
+                    };
+                    j5 <- @j5 + 1
                 };
                 let succSeen = vecAt(blockSeenEpoch, sIdx);
                 let effEpoch = if (curEpoch <= guardEpochBound) curEpoch else guardEpochBound;
@@ -1940,6 +2823,156 @@ def isSimpleGepHelper(src: String, span: FnSpan): Option String = {
     }
 }
 
+// Recognize single-block compact inline `void` base-write helper functions storing a `ptr`
+// directly into their first parameter `ptr %p0`.
+// Returns `Some((fnName, kind))` where:
+//   - `kind == 1`: stores parameter `ptr %p1` into `ptr %p0` (call site validates arg 1 is non-null);
+//   - `kind == 2`: stores a constant non-null `ptr @sym` into `ptr %p0`.
+def isSimpleBaseWriteHelper(src: String, span: FnSpan): Option (String, Int) = {
+    let fnName = extractFnName(span.fsHeader);
+    let fnPos = findSubstring(span.fsHeader, fnName, 0);
+    let prefix = if (fnPos > 0) strSlice(span.fsHeader, 0, fnPos) else "";
+    if (!strContains(prefix, "void")) None
+    else {
+        let lparen = if (fnPos >= 0) findSubstring(span.fsHeader, "(", fnPos + strLen(fnName)) else -1;
+        let rparen = cell -1;
+        if (lparen >= 0) {
+            let hn = strLen(span.fsHeader);
+            let pDepth = cell 1;
+            let inQ = cell false;
+            let hi = cell (lparen + 1);
+            while (@hi < hn && @rparen < 0) {
+                let b = strByteAt(span.fsHeader, @hi);
+                if (b == 34) inQ <- !@inQ
+                else if (!@inQ) {
+                    if (b == 40) pDepth <- @pDepth + 1
+                    else if (b == 41) {
+                        pDepth <- @pDepth - 1;
+                        if (@pDepth == 0) rparen <- @hi
+                    }
+                };
+                hi <- @hi + 1
+            }
+        };
+        if (lparen < 0 || @rparen < 0) None
+        else {
+            let params = splitTopLevelComma(strSlice(span.fsHeader, lparen + 1, @rparen));
+            if (vecLen(params) == 0) None
+            else {
+                let p0 = strTrim(vecAt(params, 0));
+                if (!(strStartsWith(p0, "ptr ") || strStartsWith(p0, "ptr%"))) None
+                else {
+                    let p0Regs = collectSsaRegs(p0);
+                    let valParamReg =
+                        if (vecLen(params) >= 2) {
+                            let p1 = strTrim(vecAt(params, 1));
+                            if (strStartsWith(p1, "ptr ") || strStartsWith(p1, "ptr%")) {
+                                let p1Regs = collectSsaRegs(p1);
+                                if (vecLen(p1Regs) > 0) vecAt(p1Regs, vecLen(p1Regs) - 1) else ""
+                            } else ""
+                        } else "";
+                    if (vecLen(p0Regs) == 0) None
+                    else {
+                        let dstParamReg = vecAt(p0Regs, vecLen(p0Regs) - 1);
+                        let pos = cell span.fsStart;
+                        match strIndexOfByte(src, 10, @pos) {
+                            Some(nl) -> pos <- nl + 1,
+                            None -> pos <- span.fsEnd,
+                        };
+                        let ok = cell true;
+                        let blkCount = cell 0;
+                        let insCount = cell 0;
+                        let storeKind = cell 0;
+                        let sawRetVoid = cell false;
+                        while (@pos < span.fsEnd && @ok) {
+                            let nl = match strIndexOfByte(src, 10, @pos) {
+                                Some(idx) if (idx < span.fsEnd) -> idx,
+                                _ -> span.fsEnd,
+                            };
+                            let line = stripComment(strSlice(src, @pos, nl));
+                            pos <- if (nl < span.fsEnd) nl + 1 else span.fsEnd;
+                            if (strLen(line) == 0 || line == "}") {
+                                ()
+                            } else match parseBlockLabel(line) {
+                                Some(_) -> {
+                                    blkCount <- @blkCount + 1;
+                                    if (@blkCount > 1) ok <- false
+                                },
+                                None -> {
+                                    insCount <- @insCount + 1;
+                                    if (@insCount > 4) ok <- false
+                                    else if (isVoidRet(line)) {
+                                        sawRetVoid <- true
+                                    } else if (strStartsWith(line, "store ")) {
+                                        let sBody = strSlice(line, 6, strLen(line));
+                                        let sParts = splitTopLevelComma(sBody);
+                                        if (vecLen(sParts) >= 2) {
+                                            let vp = strTrim(vecAt(sParts, 0));
+                                            let dRegs = collectSsaRegs(vecAt(sParts, 1));
+                                            if ((strStartsWith(vp, "ptr ") || strStartsWith(vp, "ptr%") || strStartsWith(vp, "ptr@"))
+                                                && vecLen(dRegs) == 1 && vecAt(dRegs, 0) == dstParamReg
+                                                && !classifyPtrValIsNullZeroOrUndef(vp)) {
+                                                let vRegs = collectSsaRegs(vp);
+                                                if (strLen(valParamReg) > 0 && vecLen(vRegs) == 1 && vecAt(vRegs, 0) == valParamReg) {
+                                                    storeKind <- 1
+                                                } else if (vecLen(vRegs) == 0 && strContains(vp, "@")) {
+                                                    storeKind <- 2
+                                                } else ok <- false
+                                            } else ok <- false
+                                        } else ok <- false
+                                    } else ok <- false
+                                },
+                            }
+                        };
+                        if (@ok && @storeKind > 0 && @sawRetVoid) Some((fnName, @storeKind)) else None
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Extract a single `!tbaa !N` tag from a compact single-block inline helper (`<= 6` insns).
+def extractInlineHelperTbaaTag(src: String, span: FnSpan): Option (String, String) = {
+    let fnName = extractFnName(span.fsHeader);
+    let pos = cell span.fsStart;
+    match strIndexOfByte(src, 10, @pos) {
+        Some(nl) -> pos <- nl + 1,
+        None -> pos <- span.fsEnd,
+    };
+    let blkCount = cell 0;
+    let insCount = cell 0;
+    let foundTag = cell "";
+    let ok = cell true;
+    while (@pos < span.fsEnd && @ok) {
+        let nl = match strIndexOfByte(src, 10, @pos) {
+            Some(idx) if (idx < span.fsEnd) -> idx,
+            _ -> span.fsEnd,
+        };
+        let line = stripComment(strSlice(src, @pos, nl));
+        pos <- if (nl < span.fsEnd) nl + 1 else span.fsEnd;
+        if (strLen(line) == 0 || line == "}") {
+            ()
+        } else match parseBlockLabel(line) {
+            Some(_) -> {
+                blkCount <- @blkCount + 1;
+                if (@blkCount > 1) ok <- false
+            },
+            None -> {
+                insCount <- @insCount + 1;
+                if (@insCount > 6) ok <- false
+                else match extractTbaaTag(line) {
+                    Some(t) ->
+                        if (strLen(@foundTag) == 0) foundTag <- t
+                        else if (@foundTag != t) ok <- false,
+                    None -> (),
+                }
+            },
+        }
+    };
+    if (@ok && strLen(@foundTag) > 0) Some((fnName, @foundTag)) else None
+}
+
 def verifyIrFile(filePath: String, quiet: Bool): Bool = {
     match readFile(filePath) {
         Err(msg) -> {
@@ -1949,6 +2982,12 @@ def verifyIrFile(filePath: String, quiet: Bool): Bool = {
         Ok(src) -> {
             let typeMap: Map String String = mapNew();
             let gepHelpers: Map String Bool = mapNew();
+            let baseWriteHelpers: Map String Int = mapNew();
+            let helperTbaaTag: Map String String = mapNew();
+            let hasSidraTbaa = cell false;
+            let clsTbaaNodes: Map String Bool = mapNew();
+            let nonClsTbaaNodes: Map String Bool = mapNew();
+            let tbaaTagEdges: Vec (String, String) = vecNew();
             let interestingFns: Vec FnSpan = vecNew();
             let totalFns = cell 0;
 
@@ -1963,7 +3002,32 @@ def verifyIrFile(filePath: String, quiet: Bool): Bool = {
                 let lineStart = @pos;
                 pos <- if (nl < n) nl + 1 else n;
 
-                if (strLen(rawLine) > 0 && strByteAt(rawLine, 0) == 37) {
+                if (strLen(rawLine) > 0 && strByteAt(rawLine, 0) == 33) {
+                    // Module-level metadata definition: `!N = !{...}`
+                    let clean = stripComment(rawLine);
+                    let eqIdx = findSubstring(clean, "=", 0);
+                    if (eqIdx > 1) {
+                        let mdId = strTrim(strSlice(clean, 0, eqIdx));
+                        let mdRhs = strTrim(strSlice(clean, eqIdx + 1, strLen(clean)));
+                        if (strContains(mdRhs, "\"Sidra TBAA\"")) {
+                            hasSidraTbaa <- true
+                        } else if (strContains(mdRhs, "\"sidra_cls_field\"")) {
+                            mapInsert(clsTbaaNodes, mdId, true)
+                        } else if (strContains(mdRhs, "\"sidra_adt_field")
+                            || strContains(mdRhs, "\"sidra_adt_tag\"")
+                            || strContains(mdRhs, "\"sidra_cell_")
+                            || strContains(mdRhs, "\"sidra_str_")
+                            || strContains(mdRhs, "\"sidra_arr_")) {
+                            mapInsert(nonClsTbaaNodes, mdId, true)
+                        } else if (strStartsWith(mdRhs, "!{!") && strContains(mdRhs, "i64 0}")) {
+                            let comma = findSubstring(mdRhs, ",", 3);
+                            if (comma > 3) {
+                                let baseNode = strTrim(strSlice(mdRhs, 2, comma));
+                                vecPush(tbaaTagEdges, (mdId, baseNode))
+                            }
+                        }
+                    }
+                } else if (strLen(rawLine) > 0 && strByteAt(rawLine, 0) == 37) {
                     // Module-level named type definition: `%Name = type <def>`
                     let clean = stripComment(rawLine);
                     let (tName, afterNm) = readLlvmIdent(clean, 0);
@@ -2014,8 +3078,8 @@ def verifyIrFile(filePath: String, quiet: Bool): Bool = {
                                         } else {
                                             match splitAssign(blTrim) {
                                                 Some((_, rhs)) if (strStartsWith(rhs, "alloca ")) -> {
-                                                    let (_, isDyn, _) = parseAllocaSpec(rhs);
-                                                    if (isDyn) hasInteresting <- true
+                                                    let (aTy, isDyn, _) = parseAllocaSpec(rhs);
+                                                    if (isDyn || isClosureAllocaType(aTy, typeMap)) hasInteresting <- true
                                                 },
                                                 _ -> (),
                                             }
@@ -2034,10 +3098,28 @@ def verifyIrFile(filePath: String, quiet: Bool): Bool = {
                         Some(hName) -> mapInsert(gepHelpers, hName, true),
                         None -> (),
                     };
+                    match isSimpleBaseWriteHelper(src, span) {
+                        Some((wName, wKind)) -> mapInsert(baseWriteHelpers, wName, wKind),
+                        None -> (),
+                    };
+                    match extractInlineHelperTbaaTag(src, span) {
+                        Some((hName, hTag)) -> mapInsert(helperTbaaTag, hName, hTag),
+                        None -> (),
+                    };
                     if (@hasInteresting || (@hasAlloca && @hasNonVoidRet)) {
                         vecPush(interestingFns, span)
                     }
                 }
+            };
+
+            let clsTbaaTags: Map String Bool = mapNew();
+            let nonClsTbaaTags: Map String Bool = mapNew();
+            let tei = cell 0;
+            while (@tei < vecLen(tbaaTagEdges)) {
+                let (tagId, nodeId) = vecAt(tbaaTagEdges, @tei);
+                if (mapContains(clsTbaaNodes, nodeId)) mapInsert(clsTbaaTags, tagId, true)
+                else if (mapContains(nonClsTbaaNodes, nodeId)) mapInsert(nonClsTbaaTags, tagId, true);
+                tei <- @tei + 1
             };
 
             let errors: Vec String = vecNew();
@@ -2047,7 +3129,8 @@ def verifyIrFile(filePath: String, quiet: Bool): Bool = {
             let fi = cell 0;
             while (@fi < vecLen(interestingFns)) {
                 let (hasLt, hasSv, hasDy) = verifyFunction(
-                    filePath, src, vecAt(interestingFns, @fi), typeMap, gepHelpers, errors
+                    filePath, src, vecAt(interestingFns, @fi), typeMap, gepHelpers, baseWriteHelpers,
+                    helperTbaaTag, @hasSidraTbaa, clsTbaaTags, nonClsTbaaTags, errors
                 );
                 if (hasLt) ltFns <- @ltFns + 1;
                 if (hasSv) svFns <- @svFns + 1;

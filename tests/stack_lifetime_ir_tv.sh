@@ -868,4 +868,553 @@ IR
 verify_ir "$TMP_DIR/w1_v_p0_14_multihop_guard_uar.ll"
 assert_tv_err "w1_v_p0_14_multihop_guard_uar" "$TMP_DIR/w1_v_p0_14_multihop_guard_uar.ll" "@bad_multihop_guard_uar" "access to dynamic alloca %dyn via %p"
 
+# ============================================================================
+# 8. Double-$icls$ & Unfloated Stack Closure Lifetime + Uninit-Closure Gate
+# ============================================================================
+
+cat > "$TMP_DIR/double_icls_closure.sdr" << 'SDR'
+use std.str.intToStr
+
+effect Build {
+    def tag(): Int
+}
+
+def sink(x: Int): Int = {
+    if (x == 999999) printLn("x");
+    x + 1
+}
+
+def callBorrowed(f: () -> Int): Int = {
+    let r1 = f();
+    let r2 = f();
+    let r3 = f();
+    let r4 = f();
+    let r5 = f();
+    let r6 = f();
+    let r7 = f();
+    let r8 = f();
+    sink(r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8)
+}
+
+def callBorrowedEff(f: () -> Int): Int / {Build} = {
+    let t = Build.tag();
+    let r1 = f();
+    let r2 = f();
+    let r3 = f();
+    let r4 = f();
+    let r5 = f();
+    let r6 = f();
+    let r7 = f();
+    let r8 = f();
+    sink(t + r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8)
+}
+
+def callBorrowedLocal(f: () ->[local] Int): Int = {
+    let r1 = f();
+    let r2 = f();
+    let r3 = f();
+    let r4 = f();
+    sink(r1 + r2 + r3 + r4)
+}
+
+data Holder {
+    cb: () -> Int,
+}
+
+data OuterHolder {
+    mk: () -> Holder,
+}
+
+data EffHolder {
+    ecb: () -> Int / {Build},
+}
+
+data EffOuterHolder {
+    emk: () -> EffHolder,
+}
+
+// Pure double-$icls$ path (Phase-1 $icls$ cloned again in Phase-2)
+def makeBtn(a: Int): Holder =
+    Holder { cb: () -> callBorrowed(() -> a + 1) }
+
+def topMid(b: Int): Holder = makeBtn(b)
+
+def makeOuter(c: Int): OuterHolder =
+    OuterHolder { mk: () -> topMid(c) }
+
+// Effectful 4-Float + Bool capture double-$icls$ path (mirrors wrapLegacyDslFit / wrapLegacyDsl)
+def makeEffBtn(a: Float, b: Float, c: Float, d: Float, flag: Bool): EffHolder =
+    EffHolder {
+        ecb: () -> callBorrowedEff(() -> {
+            let s = a + b + c + d;
+            if (flag) (if (s > 5.0) 10 else 2) else 1
+        })
+    }
+
+def topEffMid(a2: Float, b2: Float, c2: Float, d2: Float, f2: Bool): EffHolder =
+    makeEffBtn(a2, b2, c2, d2, f2)
+
+def makeEffOuter(a3: Float, b3: Float, c3: Float, d3: Float, f3: Bool): EffOuterHolder =
+    EffOuterHolder { emk: () -> topEffMid(a3, b3, c3, d3, f3) }
+
+// Direct unfloated `local` closure argument (exercises codegen confinement even at -O0)
+def testLocalArg(x: Int): Int = callBorrowedLocal(local () -> x + 3)
+
+def runPure(oh: OuterHolder): Int = {
+    let h = (oh.mk)();
+    (h.cb)()
+}
+
+def runEff(oh: EffOuterHolder): Int = {
+    let h = (oh.emk)();
+    match (h.ecb)() {
+        v -> v,
+        effect Build.tag() -> resume(7),
+    }
+}
+
+def main(): Void = {
+    let mk1 = cell makeOuter;
+    let rp = cell runPure;
+    let r1 = (@rp)((@mk1)(41));
+    let mk2 = cell makeEffOuter;
+    let re = cell runEff;
+    let r2 = (@re)((@mk2)(1.0, 2.0, 3.0, 4.0, true));
+    let r3 = testLocalArg(10);
+    printLn(intToStr(r1) + "," + intToStr(r2) + "," + intToStr(r3))
+}
+SDR
+
+"$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/double_icls_closure.sdr" > "$TMP_DIR/double_icls_check.out" 2>&1
+"$SIDRA_BIN" -O0 --no-project --no-cache --export makeOuter --export makeEffOuter --export testLocalArg --emit-llvm -o "$TMP_DIR/double_icls_o0.ll" "$TMP_DIR/double_icls_closure.sdr"
+"$SIDRA_BIN" -O2 --no-project --no-cache --export makeOuter --export makeEffOuter --export testLocalArg --emit-llvm -o "$TMP_DIR/double_icls_o2.ll" "$TMP_DIR/double_icls_closure.sdr"
+assert_tv_ok "double_icls_o0_ir_tv" "$TMP_DIR/double_icls_o0.ll"
+assert_tv_ok "double_icls_o2_ir_tv" "$TMP_DIR/double_icls_o2.ll"
+
+"$SIDRA_BIN" -O0 --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/double_icls_o0$EXE_EXT" "$TMP_DIR/double_icls_closure.sdr"
+"$SIDRA_BIN" -O2 --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/double_icls_o2$EXE_EXT" "$TMP_DIR/double_icls_closure.sdr"
+OUT_O0=$("$TMP_DIR/double_icls_o0$EXE_EXT")
+OUT_O2=$("$TMP_DIR/double_icls_o2$EXE_EXT")
+if [ "$OUT_O0" != "337,88,53" ] || [ "$OUT_O2" != "337,88,53" ]; then
+    echo "FAIL [double_icls_runtime]: expected 337,88,53 got O0='$OUT_O0' O2='$OUT_O2'" >&2
+    exit 1
+fi
+echo "PASS [double_icls_runtime]: -O0 and -O2 produced exact 337,88,53 and passed ir_stack_verify"
+
+# Negative mutant 8a: Uninitialized closure alloca passed directly to call (post-DSE miscompile shape)
+cat > "$TMP_DIR/neg_uninit_closure_call.ll" << 'IR'
+declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) nounwind
+declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) nounwind
+declare ptr @llvm.launder.invariant.group.p0(ptr)
+declare i64 @consume_closure(ptr)
+
+define i64 @bad_uninit_closure_call() {
+entry:
+  %cls = alloca { ptr, { i64 } }, align 8
+  call void @llvm.lifetime.start.p0(i64 16, ptr %cls)
+  %p = call ptr @llvm.launder.invariant.group.p0(ptr %cls)
+  %r = call i64 @consume_closure(ptr %p)
+  call void @llvm.lifetime.end.p0(i64 16, ptr %cls)
+  ret i64 %r
+}
+IR
+verify_ir "$TMP_DIR/neg_uninit_closure_call.ll"
+assert_tv_err "neg_uninit_closure_call" "$TMP_DIR/neg_uninit_closure_call.ll" "@bad_uninit_closure_call" "uninit-closure-alloca"
+
+# Negative mutant 8b: Closure env field written but entry fnPtr (offset 0) omitted
+cat > "$TMP_DIR/neg_uninit_closure_env_only.ll" << 'IR'
+declare ptr @llvm.launder.invariant.group.p0(ptr)
+declare i64 @consume_closure(ptr)
+
+define i64 @bad_uninit_closure_env_only(i64 %x) {
+entry:
+  %cls = alloca { ptr, { i64 } }, align 8
+  %p = call ptr @llvm.launder.invariant.group.p0(ptr %cls)
+  %env = getelementptr inbounds { ptr, { i64 } }, ptr %p, i32 0, i32 1
+  store i64 %x, ptr %env, align 8
+  %r = call i64 @consume_closure(ptr %p)
+  ret i64 %r
+}
+IR
+verify_ir "$TMP_DIR/neg_uninit_closure_env_only.ll"
+assert_tv_err "neg_uninit_closure_env_only" "$TMP_DIR/neg_uninit_closure_env_only.ll" "@bad_uninit_closure_env_only" "uninit-closure-alloca"
+
+# Negative mutant 8c: Branch-asymmetric closure initialization (only `then` writes fnPtr)
+cat > "$TMP_DIR/neg_uninit_closure_branch.ll" << 'IR'
+declare i64 @dummy_entry(ptr)
+declare i64 @consume_closure(ptr)
+
+define i64 @bad_uninit_closure_branch(i1 %cond) {
+entry:
+  %cls = alloca { ptr, { i64 } }, align 8
+  br i1 %cond, label %init_blk, label %skip_blk
+init_blk:
+  store ptr @dummy_entry, ptr %cls, align 8
+  br label %merge_blk
+skip_blk:
+  br label %merge_blk
+merge_blk:
+  %r = call i64 @consume_closure(ptr %cls)
+  ret i64 %r
+}
+IR
+verify_ir "$TMP_DIR/neg_uninit_closure_branch.ll"
+assert_tv_err "neg_uninit_closure_branch" "$TMP_DIR/neg_uninit_closure_branch.ll" "@bad_uninit_closure_branch" "uninit-closure-alloca"
+
+# Negative mutant 8d: Reused lifetime closure slot not re-initialized after second lifetime.start
+cat > "$TMP_DIR/neg_uninit_closure_reused_slot.ll" << 'IR'
+declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) nounwind
+declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) nounwind
+declare i64 @dummy_entry(ptr)
+declare i64 @consume_closure(ptr)
+
+define i64 @bad_uninit_closure_reused_slot() {
+entry:
+  %cls = alloca { ptr, { i64 } }, align 8
+  call void @llvm.lifetime.start.p0(i64 16, ptr %cls)
+  store ptr @dummy_entry, ptr %cls, align 8
+  %r1 = call i64 @consume_closure(ptr %cls)
+  call void @llvm.lifetime.end.p0(i64 16, ptr %cls)
+  call void @llvm.lifetime.start.p0(i64 16, ptr %cls)
+  %r2 = call i64 @consume_closure(ptr %cls)
+  call void @llvm.lifetime.end.p0(i64 16, ptr %cls)
+  %sum = add i64 %r1, %r2
+  ret i64 %sum
+}
+IR
+verify_ir "$TMP_DIR/neg_uninit_closure_reused_slot.ll"
+assert_tv_err "neg_uninit_closure_reused_slot" "$TMP_DIR/neg_uninit_closure_reused_slot.ll" "@bad_uninit_closure_reused_slot" "uninit-closure-alloca"
+
+# Positive 8e: Branch-merged (`if`/`match`) stack closures, scanned 5-field `memset` closures,
+# escape-promoted stack cells, while-loop local closures, and `-O0`/`-O2`/`-g` + `clang -O2` IR.
+cat > "$TMP_DIR/stress_closure_merge.sdr" << 'SDR'
+use std.str.intToStr
+
+def sink(x: Int): Int = {
+    if (x == 999999) printLn("x");
+    x + 1
+}
+
+def callBorrowed(f: () -> Int): Int = {
+    let a = f();
+    let b = f();
+    let c = f();
+    let d = f();
+    let e = f();
+    let g = f();
+    sink(a + b + c + d + e + g)
+}
+
+def callLocal(f: () ->[local] Int): Int = {
+    let a = f();
+    let b = f();
+    let c = f();
+    let d = f();
+    sink(a + b + c + d)
+}
+
+def callLocalPair(f: () ->[local] Int, g: () ->[local] Int): Int = {
+    let a = f();
+    let b = g();
+    sink(a + b)
+}
+
+def readCell(c: Cell Int): Int = {
+    let a = @c;
+    c <- a + 1;
+    let b = @c;
+    sink(a + b)
+}
+
+def testIfEscStack(cond: Bool, x: Int): Int =
+    callBorrowed(if (cond) (() -> x + 1) else (() -> x + 2))
+
+def testMatchEscStack(n: Int, x: Int): Int =
+    callBorrowed(match n {
+        0 -> (() -> x + 10),
+        _ -> (() -> x + 20),
+    })
+
+def testEscCellIf(cond: Bool, x: Int): Int =
+    readCell(if (cond) { let c = cell x; c } else { let d = cell (x + 5); d })
+
+def testWhileLocal(n: Int): Int = {
+    let acc = local cell 0;
+    let i = local cell 0;
+    while (@i < n) {
+        let cur = @i;
+        let v = callLocal(local () -> cur + 1);
+        acc <- @acc + v;
+        i <- cur + 1
+    };
+    @acc
+}
+
+def testShadowing(x: Int): Int = {
+    let f = local () -> x + 1;
+    let r1 = callLocal(f);
+    let r2 = {
+        let f = 99;
+        f
+    };
+    let r3 = match (10, 20) {
+        (f, y) -> f + y,
+    };
+    r1 + r2 + r3
+}
+
+def testScannedUnfloated(s: String, n: Int): Int =
+    callLocal(local () -> strLen(s) + n)
+
+def testTwoUnfloated(x: Int, y: Int): Int =
+    callLocalPair(local () -> x + 1, local () -> y + 2)
+
+def testScannedIf(cond: Bool, s: String, a: Float, b: Float, c: Float, d: Float): Int =
+    callBorrowed(if (cond) (() -> strLen(s) + (if (a + b + c + d > 0.0) 1 else 2)) else (() -> strLen(s) + (if (c + d > 0.0) 3 else 4)))
+
+def main(): Void = {
+    let r1 = testIfEscStack(true, 10) + testIfEscStack(false, 10);
+    let r2 = testMatchEscStack(0, 5) + testMatchEscStack(1, 5);
+    let r3 = testEscCellIf(true, 7) + testEscCellIf(false, 7);
+    let r4 = testWhileLocal(3);
+    let r5 = testShadowing(4);
+    let r6 = testScannedUnfloated("hello", 3);
+    let r7 = testTwoUnfloated(10, 20);
+    let r8 = testScannedIf(true, "abc", 1.0, 2.0, 3.0, 4.0) + testScannedIf(false, "abc", 1.0, 2.0, 3.0, 4.0);
+    printLn(f"{r1},{r2},{r3},{r4},{r5},{r6},{r7},{r8}")
+}
+SDR
+
+"$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/stress_closure_merge.sdr" > "$TMP_DIR/stress_check.out" 2>&1
+"$SIDRA_BIN" -O0 --no-project --no-cache --emit-llvm -o "$TMP_DIR/stress_o0.ll" "$TMP_DIR/stress_closure_merge.sdr"
+"$SIDRA_BIN" -O2 --no-project --no-cache --emit-llvm -o "$TMP_DIR/stress_o2.ll" "$TMP_DIR/stress_closure_merge.sdr"
+"$SIDRA_BIN" -g --no-project --no-cache --emit-llvm -o "$TMP_DIR/stress_g.ll" "$TMP_DIR/stress_closure_merge.sdr"
+assert_tv_ok "pos_stress_closure_merge_o0" "$TMP_DIR/stress_o0.ll"
+assert_tv_ok "pos_stress_closure_merge_o2" "$TMP_DIR/stress_o2.ll"
+assert_tv_ok "pos_stress_closure_merge_g" "$TMP_DIR/stress_g.ll"
+
+if "${CC:-clang}" -O2 -S -emit-llvm -x ir "$TMP_DIR/stress_o2.ll" -o "$TMP_DIR/stress_clang_o2.ll" 2>/dev/null; then
+    assert_tv_ok "pos_stress_closure_merge_clang_o2" "$TMP_DIR/stress_clang_o2.ll"
+fi
+
+"$SIDRA_BIN" -O0 --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/stress_o0$EXE_EXT" "$TMP_DIR/stress_closure_merge.sdr"
+"$SIDRA_BIN" -O2 --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/stress_o2$EXE_EXT" "$TMP_DIR/stress_closure_merge.sdr"
+"$SIDRA_BIN" -g --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/stress_g$EXE_EXT" "$TMP_DIR/stress_closure_merge.sdr"
+S_O0=$("$TMP_DIR/stress_o0$EXE_EXT")
+S_O2=$("$TMP_DIR/stress_o2$EXE_EXT")
+S_G=$("$TMP_DIR/stress_g$EXE_EXT")
+if [ "$S_O0" != "$S_O2" ] || [ "$S_O0" != "$S_G" ]; then
+    echo "FAIL [stress_closure_merge_runtime]: O0='$S_O0' O2='$S_O2' g='$S_G'" >&2
+    exit 1
+fi
+echo "PASS [stress_closure_merge_runtime]: -O0/-O2/-g produced identical '$S_O0' and passed ir_stack_verify"
+
+# Positive 8f: Plain C `extern data` `{ ptr, { ... } }` zero-initialized `local cell` must not false-positive
+cat > "$TMP_DIR/pos_extern_cstruct_zero.sdr" << 'SDR'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+
+extern data Inner {
+    x: Int,
+    y: Int,
+}
+
+extern data Outer {
+    p: Option Ptr,
+    inner: Inner,
+}
+
+def sink(x: Int): Int = {
+    if (x == 999999) printLn("x");
+    x + 1
+}
+
+def readOuterCell(c: local Cell Outer): Int = {
+    let v1 = @c;
+    let v2 = @c;
+    let v3 = @c;
+    let v4 = @c;
+    let v5 = @c;
+    let v6 = @c;
+    sink(v1.inner.x + v2.inner.y + v3.inner.x + v4.inner.y + v5.inner.x + v6.inner.y)
+}
+
+def testZeroOuterCell(): Int = {
+    let o = local cell Outer { p: None, inner: Inner { x: 0, y: 0 } };
+    readOuterCell(o)
+}
+
+def main(): Void = printLn(intToStr(testZeroOuterCell()))
+SDR
+"$SIDRA_BIN" -O2 --no-project --no-cache --emit-llvm -o "$TMP_DIR/pos_cstruct_o2.ll" "$TMP_DIR/pos_extern_cstruct_zero.sdr"
+assert_tv_ok "pos_extern_cstruct_zero_o2" "$TMP_DIR/pos_cstruct_o2.ll"
+if "${CC:-clang}" -O2 -S -emit-llvm -x ir "$TMP_DIR/pos_cstruct_o2.ll" -o "$TMP_DIR/pos_cstruct_clang_o2.ll" 2>/dev/null; then
+    assert_tv_ok "pos_extern_cstruct_zero_clang_o2" "$TMP_DIR/pos_cstruct_clang_o2.ll"
+fi
+
+# Positive 8g: Named-type `sret(%t.cls)` initializes closure alloca cleanly
+cat > "$TMP_DIR/pos_sret_named_cls.ll" << 'IR'
+%t.cls = type { ptr, { i64 } }
+declare void @init_cls(ptr sret(%t.cls) align 8)
+declare i64 @consume_closure(ptr)
+
+define i64 @ok_sret_named() {
+entry:
+  %cls = alloca %t.cls, align 8
+  call void @init_cls(ptr sret(%t.cls) align 8 %cls)
+  %r = call i64 @consume_closure(ptr %cls)
+  ret i64 %r
+}
+IR
+verify_ir "$TMP_DIR/pos_sret_named_cls.ll"
+assert_tv_ok "pos_sret_named_cls" "$TMP_DIR/pos_sret_named_cls.ll"
+
+# Negative mutant 8e: `store i64 0, ptr %cls` does not initialize closure entry pointer
+cat > "$TMP_DIR/neg_uninit_closure_zero_i64.ll" << 'IR'
+declare i64 @consume_closure(ptr)
+
+define i64 @bad_zero_i64() {
+entry:
+  %cls = alloca { ptr, { i64 } }, align 8
+  store i64 0, ptr %cls, align 8
+  %r = call i64 @consume_closure(ptr %cls)
+  ret i64 %r
+}
+IR
+verify_ir "$TMP_DIR/neg_uninit_closure_zero_i64.ll"
+assert_tv_err "neg_uninit_closure_zero_i64" "$TMP_DIR/neg_uninit_closure_zero_i64.ll" "@bad_zero_i64" "uninit-closure-alloca"
+
+# Negative mutant 8f: Aggregate struct store with `ptr null` entry pointer
+cat > "$TMP_DIR/neg_uninit_closure_agg_null.ll" << 'IR'
+declare i64 @consume_closure(ptr)
+
+define i64 @bad_agg_null() {
+entry:
+  %cls = alloca { ptr, { i64 } }, align 8
+  store { ptr, { i64 } } { ptr null, { i64 } { i64 42 } }, ptr %cls, align 8
+  %r = call i64 @consume_closure(ptr %cls)
+  ret i64 %r
+}
+IR
+verify_ir "$TMP_DIR/neg_uninit_closure_agg_null.ll"
+assert_tv_err "neg_uninit_closure_agg_null" "$TMP_DIR/neg_uninit_closure_agg_null.ll" "@bad_agg_null" "uninit-closure-alloca"
+
+# Negative mutant 8g: Base-write helper storing `ptr null`
+cat > "$TMP_DIR/neg_uninit_closure_bwh_null.ll" << 'IR'
+declare i64 @consume_closure(ptr)
+
+define internal void @write_ptr(ptr %dst, ptr %v) {
+entry:
+  store ptr %v, ptr %dst, align 8
+  ret void
+}
+
+define i64 @bad_bwh_null() {
+entry:
+  %cls = alloca { ptr, { i64 } }, align 8
+  call void @write_ptr(ptr %cls, ptr null)
+  %r = call i64 @consume_closure(ptr %cls)
+  ret i64 %r
+}
+IR
+verify_ir "$TMP_DIR/neg_uninit_closure_bwh_null.ll"
+assert_tv_err "neg_uninit_closure_bwh_null" "$TMP_DIR/neg_uninit_closure_bwh_null.ll" "@bad_bwh_null" "uninit-closure-alloca"
+
+# Negative mutant 8h: Short `@llvm.memcpy` (`< 8` bytes) does not initialize LP64 entry pointer
+cat > "$TMP_DIR/neg_uninit_closure_short_memcpy.ll" << 'IR'
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg) nounwind
+declare i64 @consume_closure(ptr)
+
+define i64 @bad_short_memcpy(ptr %src) {
+entry:
+  %cls = alloca { ptr, { i64 } }, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %cls, ptr %src, i64 4, i1 false)
+  %r = call i64 @consume_closure(ptr %cls)
+  ret i64 %r
+}
+IR
+verify_ir "$TMP_DIR/neg_uninit_closure_short_memcpy.ll"
+assert_tv_err "neg_uninit_closure_short_memcpy" "$TMP_DIR/neg_uninit_closure_short_memcpy.ll" "@bad_short_memcpy" "uninit-closure-alloca"
+
+# Negative mutant 8i: Zeroing `@llvm.memset` clobbers prior closure init without re-write
+cat > "$TMP_DIR/neg_uninit_closure_zero_memset.ll" << 'IR'
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg) nounwind
+declare i64 @dummy_entry(ptr)
+declare i64 @consume_closure(ptr)
+
+define i64 @bad_zero_memset() {
+entry:
+  %cls = alloca { ptr, { i64 } }, align 8
+  store ptr @dummy_entry, ptr %cls, align 8
+  call void @llvm.memset.p0.i64(ptr %cls, i8 0, i64 16, i1 false)
+  %r = call i64 @consume_closure(ptr %cls)
+  ret i64 %r
+}
+IR
+verify_ir "$TMP_DIR/neg_uninit_closure_zero_memset.ll"
+assert_tv_err "neg_uninit_closure_zero_memset" "$TMP_DIR/neg_uninit_closure_zero_memset.ll" "@bad_zero_memset" "uninit-closure-alloca"
+
+# Negative mutant 8j: `phi` merging one initialized closure and one uninitialized closure
+cat > "$TMP_DIR/neg_uninit_closure_phi_one_uninit.ll" << 'IR'
+declare i64 @dummy_entry(ptr)
+declare i64 @consume_closure(ptr)
+
+define i64 @bad_phi_one_uninit(i1 %cond) {
+entry:
+  %c1 = alloca { ptr, { i64 } }, align 8
+  %c2 = alloca { ptr, { i64 } }, align 8
+  br i1 %cond, label %then_bb, label %else_bb
+then_bb:
+  store ptr @dummy_entry, ptr %c1, align 8
+  br label %merge_bb
+else_bb:
+  br label %merge_bb
+merge_bb:
+  %p = phi ptr [ %c1, %then_bb ], [ %c2, %else_bb ]
+  %r = call i64 @consume_closure(ptr %p)
+  ret i64 %r
+}
+IR
+verify_ir "$TMP_DIR/neg_uninit_closure_phi_one_uninit.ll"
+assert_tv_err "neg_uninit_closure_phi_one_uninit" "$TMP_DIR/neg_uninit_closure_phi_one_uninit.ll" "@bad_phi_one_uninit" "uninit-closure-alloca"
+
+# Negative mutant 8k: `select` merging one initialized closure and one uninitialized closure
+cat > "$TMP_DIR/neg_uninit_closure_select_uninit.ll" << 'IR'
+declare i64 @dummy_entry(ptr)
+declare i64 @consume_closure(ptr)
+
+define i64 @bad_select_uninit(i1 %cond) {
+entry:
+  %c1 = alloca { ptr, { i64 } }, align 8
+  %c2 = alloca { ptr, { i64 } }, align 8
+  store ptr @dummy_entry, ptr %c1, align 8
+  %p = select i1 %cond, ptr %c1, ptr %c2
+  %r = call i64 @consume_closure(ptr %p)
+  ret i64 %r
+}
+IR
+verify_ir "$TMP_DIR/neg_uninit_closure_select_uninit.ll"
+assert_tv_err "neg_uninit_closure_select_uninit" "$TMP_DIR/neg_uninit_closure_select_uninit.ll" "@bad_select_uninit" "uninit-closure-alloca"
+
+# Negative mutant 8l: `atomicrmw` and `cmpxchg` accessing uninitialized closure alloca
+cat > "$TMP_DIR/neg_uninit_closure_atomic.ll" << 'IR'
+define i64 @bad_atomicrmw_uninit() {
+entry:
+  %cls = alloca { ptr, { i64 } }, align 8
+  %old = atomicrmw xchg ptr %cls, i64 1 monotonic, align 8
+  ret i64 %old
+}
+
+define i64 @bad_cmpxchg_uninit() {
+entry:
+  %cls = alloca { ptr, { i64 } }, align 8
+  %res = cmpxchg ptr %cls, i64 0, i64 1 seq_cst monotonic, align 8
+  %v = extractvalue { i64, i1 } %res, 0
+  ret i64 %v
+}
+IR
+verify_ir "$TMP_DIR/neg_uninit_closure_atomic.ll"
+assert_tv_err "neg_uninit_closure_atomicrmw" "$TMP_DIR/neg_uninit_closure_atomic.ll" "@bad_atomicrmw_uninit" "uninit-closure-alloca"
+assert_tv_err "neg_uninit_closure_cmpxchg" "$TMP_DIR/neg_uninit_closure_atomic.ll" "@bad_cmpxchg_uninit" "uninit-closure-alloca"
+
 echo "All LLVM IR stack & lifetime Translation Validation tests passed!"
