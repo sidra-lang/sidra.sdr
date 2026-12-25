@@ -721,6 +721,7 @@ def main(): Int = match {
 }
 EOF
 "$ABS_SIDRA_BIN" build --no-project --no-cache -e -O2 "$TMP_DIR/t06a_pure_l1_l2.sdr" -o "$TMP_DIR/t06a.ll"
+CC="$CC" HOST_CC_TARGET="$HOST_CC_TARGET" TMP_DIR="$TMP_DIR" sh "$(dirname "$0")/verify_ir.sh" "$TMP_DIR/t06a.ll"
 if grep -Eq "call .*@sdr_eff_" "$TMP_DIR/t06a.ll"; then
     echo "FAIL [t06a_pure_l1_l2_zero_sdr_eff]: unexpected call to @sdr_eff_* in pure L1/L2 IR" >&2
     exit 1
@@ -733,6 +734,7 @@ echo "PASS [t06a_pure_l1_l2_zero_sdr_eff]"
 PASS=$((PASS + 1))
 
 "$ABS_SIDRA_BIN" build --no-project --no-cache -e -O2 "$TMP_DIR/t01_core_l3.sdr" -o "$TMP_DIR/t06b.ll"
+CC="$CC" HOST_CC_TARGET="$HOST_CC_TARGET" TMP_DIR="$TMP_DIR" sh "$(dirname "$0")/verify_ir.sh" "$TMP_DIR/t06b.ll"
 if ! grep -q "notail call .*@sdr_eff_run" "$TMP_DIR/t06b.ll" || \
    ! grep -q "notail call .*@sdr_eff_suspend" "$TMP_DIR/t06b.ll" || \
    ! grep -q "notail call .*@sdr_eff_resume" "$TMP_DIR/t06b.ll" || \

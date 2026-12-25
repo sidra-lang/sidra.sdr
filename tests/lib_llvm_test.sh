@@ -6,17 +6,24 @@ SIDRA_TEST_PREFIX="${SIDRA_TEST_PREFIX:-sidra_llvm_tests}"
 SIDRA_TEST_STRIP_CRLF=1
 . "$(dirname "$0")/lib_test.sh"
 
+VERIFY_IR_SCRIPT="$(dirname "$0")/verify_ir.sh"
+
 OPT_BIN=""
-if command -v opt >/dev/null 2>&1; then OPT_BIN="opt"
-elif [ -x /opt/homebrew/opt/llvm@20/bin/opt ]; then OPT_BIN="/opt/homebrew/opt/llvm@20/bin/opt"
-elif [ -x /usr/local/opt/llvm@20/bin/opt ]; then OPT_BIN="/usr/local/opt/llvm@20/bin/opt"
-fi
+for _cand in \
+    opt \
+    /opt/homebrew/opt/llvm@20/bin/opt \
+    /opt/homebrew/opt/llvm/bin/opt \
+    /usr/local/opt/llvm@20/bin/opt \
+    /usr/local/opt/llvm/bin/opt; do
+    if command -v "$_cand" >/dev/null 2>&1; then
+        OPT_BIN="$_cand"
+        break
+    fi
+done
 
 verify_ir() {
-    ll="$1"
-    if [ -n "$OPT_BIN" ]; then
-        "$OPT_BIN" -passes=verify -disable-output "$ll"
-    fi
+    CC="$CC" HOST_CC_TARGET="${HOST_CC_TARGET:-}" OPT_BIN="$OPT_BIN" TMP_DIR="${TMP_DIR:-}" \
+        sh "$VERIFY_IR_SCRIPT" "$@"
 }
 
 link_ir() {

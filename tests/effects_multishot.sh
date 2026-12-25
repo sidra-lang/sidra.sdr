@@ -380,6 +380,7 @@ run_all_modes "t04_hybrid_nesting" "$TMP_DIR/t04_hybrid_nesting.sdr" "15|11|32|[
 
 # Verify Native hybrid IR: `t04_hybrid_nesting` has BOTH actual Fiber `call ... @sdr_eff_run` AND CPS `define ... eff_cps`!
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -e "$TMP_DIR/t04_hybrid_nesting.sdr" -o "$TMP_DIR/t04_hybrid.ll"
+CC="$CC" HOST_CC_TARGET="$HOST_CC_TARGET" TMP_DIR="$TMP_DIR" sh "$(dirname "$0")/verify_ir.sh" "$TMP_DIR/t04_hybrid.ll"
 if ! grep -Eq "call [^@]*@sdr_eff_run\(" "$TMP_DIR/t04_hybrid.ll"; then
     echo "FAIL [t04_hybrid_ir_fiber]: expected actual call to @sdr_eff_run for one-shot takeYield/dualOneShot" >&2
     exit 1
@@ -637,6 +638,7 @@ def main(): Void = printLn(intToStr(match Ask.ask() + 10 {
 EOF
 run_all_modes "t10b_ifonce_fiber" "$TMP_DIR/t10b_ifonce_fiber.sdr" "12"
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -e "$TMP_DIR/t10b_ifonce_fiber.sdr" -o "$TMP_DIR/t10b_ifonce.ll"
+CC="$CC" HOST_CC_TARGET="$HOST_CC_TARGET" TMP_DIR="$TMP_DIR" sh "$(dirname "$0")/verify_ir.sh" "$TMP_DIR/t10b_ifonce.ll"
 if grep -Eq "^define .*eff_cps" "$TMP_DIR/t10b_ifonce.ll"; then
     echo "FAIL [t10b_ifonce_fiber_ir]: expected mutually exclusive if-resume to remain Native Fiber with zero eff_cps" >&2
     exit 1

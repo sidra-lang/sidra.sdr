@@ -308,6 +308,7 @@ def main(): Int = testPureClock(10) + testPureState(5)
 EOF
 
 "$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/t03_ir.ll" "$TMP_DIR/t03_ir.sdr"
+CC="$CC" HOST_CC_TARGET="$HOST_CC_TARGET" TMP_DIR="$TMP_DIR" sh "$(dirname "$0")/verify_ir.sh" "$TMP_DIR/t03_ir.ll"
 if ! grep -A 6 "define .*@__sdr_fn_testPureClock(" "$TMP_DIR/t03_ir.ll" | grep -q "add i64 %arg0, 42"; then
     echo "FAIL [t03_ir_clock_folded]: expected static Clock handler to fold to 'add i64 %arg0, 42'" >&2
     exit 1

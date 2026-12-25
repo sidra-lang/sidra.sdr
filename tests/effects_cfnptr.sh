@@ -213,6 +213,7 @@ run_native "p02_effects_tramp" "$TMP_DIR/p02_effects_tramp.sdr" "283"
 
 # Also verify emitted LLVM IR has zero evidence parameters on the C callback trampolines
 "$ABS_SIDRA_BIN" build --no-project --no-cache -e "$TMP_DIR/p02_effects_tramp.sdr" -o "$TMP_DIR/p02_effects_tramp.ll"
+CC="${CC:-clang}" TMP_DIR="$TMP_DIR" sh "$(dirname "$0")/verify_ir.sh" "$TMP_DIR/p02_effects_tramp.ll"
 tramp_def="$(grep -E 'define .*@"?__sdr_cb_.*__tramp0' "$TMP_DIR/p02_effects_tramp.ll" || true)"
 if [ -z "$tramp_def" ]; then
     echo "FAIL [p02_ir_zero_evidence]: expected C callback trampoline for __tramp0 in LLVM IR" >&2
