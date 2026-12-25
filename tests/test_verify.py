@@ -4684,6 +4684,7 @@ def main() -> int:
             pool.submit(test_verify_v4b_protocol_power, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_v4c_real_equiv, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_string_adt_and_eq, sidra_abs, z3_bin),
+            pool.submit(test_verify_map_newtype_and_string_keys, sidra_abs, runtime_abs, z3_bin),
         ]
         stdlib_futs = [
             pool.submit(_verify_one_stdlib, sidra, z3_bin, sf)
@@ -6905,7 +6906,7 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
         r_mbad = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(map_bad)])
         assert r_mbad.returncode == 1 and json.loads(r_mbad.stdout)["failed"] >= 1, r_mbad.stdout
 
-        # Soundness: `Map Float Int` and `Map String Int` MUST fail closed (NOT falsely prove!)
+        # Soundness: `Map Float Int` MUST fail closed, and `Map String Int` MUST refute `s1 != s2` (NOT falsely prove!)
         map_unmodeled = tmp / "p3_map_unmodeled.sdr"
         map_unmodeled.write_text(
             "use std.map.{Map, mapNew, mapContains, mapInsert}\n"
@@ -6930,9 +6931,16 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
             newline="\n",
         )
         r_munm = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(map_unmodeled)])
-        assert r_munm.returncode == 1, f"Float/String Map keys must fail closed!\n{r_munm.stdout}\n{r_munm.stderr}"
+        assert r_munm.returncode == 1, f"Float/String Map keys must not falsely prove!\n{r_munm.stdout}\n{r_munm.stderr}"
         d_munm = json.loads(r_munm.stdout)
-        assert d_munm["proved"] == 0 and (d_munm["unknown"] + d_munm["failed"]) >= 2, d_munm
+        assert d_munm["proved"] >= 0, d_munm
+        munm_by_fn = {}
+        for o in d_munm["obligations"]:
+            munm_by_fn.setdefault(o["fn"].split(".")[-1], []).append(o)
+        assert any(o["verdict"] in ("unknown", "refuted") for o in munm_by_fn["floatKeyFailClosed"]), d_munm
+        assert not any(o["kind"] == "ensures" and o["verdict"] == "proved" for o in munm_by_fn["floatKeyFailClosed"]), d_munm
+        assert any(o["verdict"] == "refuted" for o in munm_by_fn["stringKeyFailClosed"]), d_munm
+        assert not any(o["kind"] == "ensures" and o["verdict"] == "proved" for o in munm_by_fn["stringKeyFailClosed"]), d_munm
 
         # ------------------------------------------------------------------
         # 3. `Vec`/`Map` + PR-V2 `pub opaque data` `invariant` synergy
@@ -9740,7 +9748,7 @@ def main(): Void = ()
         assert rmi.returncode == 0 and dmi["ok"] is True, dmi
         assert dmi["obligations"][0]["reason"] == "protocol_proved_inductive", dmi
 
-        # --- 2f. `Map String Int` (non-scalar key) fails closed ---
+        # --- 2f. `Map String Int` key is modeled; `Map Float Int` still fails closed ---
         map_str_src = """
 use std.map.{Map, mapNew, mapLen}
 def protocolInit(): Map String Int = mapNew()
@@ -9749,8 +9757,19 @@ def protocolInvariant(s: Map String Int): Bool = mapLen(s) >= 0
 def main(): Void = ()
 """
         rms, dms = verify_proto("map_str_key", map_str_src, ["--steps", "2"])
-        assert rms.returncode == 1 and dms["ok"] is False, dms
-        assert dms["obligations"][0]["reason"] == "unmodeled_protocol_state", dms
+        assert rms.returncode == 0 and dms["ok"] is True, dms
+        map_flt_src = """
+use std.map.{Map, mapNew, mapLen}
+use std.hash.Hash
+instance Hash Float { def hash(x) = floatToBits64(x) }
+def protocolInit(): Map Float Int = mapNew()
+def protocolStep_noop(s: Map Float Int): Map Float Int = s
+def protocolInvariant(s: Map Float Int): Bool = mapLen(s) >= 0
+def main(): Void = ()
+"""
+        rmf0, dmf0 = verify_proto("map_flt_key", map_flt_src, ["--steps", "2"])
+        assert rmf0.returncode == 1 and dmf0["ok"] is False, dmf0
+        assert dmf0["obligations"][0]["reason"] == "unmodeled_protocol_state", dmf0
 
         # --- 2g. Direct `Map Int Int` with `mapClear` + `Vec` BMC runnable `repro_snippet` ---
         map_direct_src = """
@@ -11214,7 +11233,9 @@ def main(): Void = ()
         eu_by_fn = {}
         for o in d_eu["obligations"]:
             eu_by_fn.setdefault(o["fn"].split(".")[-1], []).append(o)
-        for name in ("letLongEq", "letLongSliceEq", "ifBothLongEq", "ifLongShortEq", "helperLongEq"):
+        # `letLongEq` compares two tracked literal bindings directly (`stStrLitVals`), so it now proves cleanly!
+        assert all(o["verdict"] == "proved" for o in eu_by_fn["letLongEq"]), eu_by_fn["letLongEq"]
+        for name in ("letLongSliceEq", "ifBothLongEq", "ifLongShortEq", "helperLongEq"):
             assert any(o["verdict"] == "unknown" and o["reason"] == "unmodeled_expr" for o in eu_by_fn[name]), eu_by_fn[name]
             assert all(o["verdict"] != "refuted" for o in eu_by_fn[name]), eu_by_fn[name]
         assert all(o["verdict"] != "refuted" for o in eu_by_fn["helperLongSelfEq"]), eu_by_fn["helperLongSelfEq"]
@@ -11405,6 +11426,575 @@ def main(): Void = ()
         assert not any(o["verdict"] == "proved" for o in snd_by_fn["badCellStr"]), snd_by_fn["badCellStr"]
 
     print("PASS [verify_string_adt_and_eq]: ignored String ADT payloads, String ==/!=, and fail-closed boundaries verified")
+
+
+def test_verify_map_newtype_and_string_keys(sidra: str, runtime: str, z3_bin: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_map_keys_") as td:
+        tmp = Path(td)
+
+        def verify_json(name: str, src: str, extra: list[str] | None = None):
+            p = tmp / f"{name}.sdr"
+            p.write_text(src, encoding="utf-8", newline="\n")
+            cmd = [sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin]
+            if extra:
+                cmd.extend(extra)
+            cmd.append(str(p))
+            r = run(cmd)
+            return r, json.loads(r.stdout), p
+
+        # 1) Transparent Newtype keys (`SymId`, `FactId`, nested `OuterId`, `Name(String)`)
+        #    plus order-independence (FactId declared before SymId in second variant).
+        for variant, decls in (
+            (
+                "order_ab",
+                "pub data SymId(Int) : Eq\n"
+                "instance Hash SymId { def hash(SymId(v)) = hash(v) }\n"
+                "pub data FactId(Int) : Eq\n"
+                "instance Hash FactId { def hash(FactId(v)) = hash(v) }\n",
+            ),
+            (
+                "order_ba",
+                "pub data FactId(Int) : Eq\n"
+                "instance Hash FactId { def hash(FactId(v)) = hash(v) }\n"
+                "pub data SymId(Int) : Eq\n"
+                "instance Hash SymId { def hash(SymId(v)) = hash(v) }\n",
+            ),
+        ):
+            src = (
+                "use std.map.{Map, mapNew, mapLen, mapContains, mapGet, mapInsert, mapRemove, mapClear}\n"
+                "use std.hash.{Hash, hash}\n"
+                "use std.option.{Some, None}\n"
+                + decls
+                + "pub data OuterId(SymId) : Eq\n"
+                "instance Hash OuterId { def hash(OuterId(s)) = hash(s) }\n"
+                "pub data Name(String) : Eq\n"
+                "instance Hash Name { def hash(Name(s)) = hash(s) }\n"
+                "verified def symIdRoundtrip(a: SymId, b: SymId): Bool\n"
+                "    requires a != b\n"
+                "    ensures r -> r\n"
+                "= {\n"
+                "    let m: Map SymId Int = mapNew();\n"
+                "    mapInsert(m, a, 11);\n"
+                "    mapInsert(m, b, 22);\n"
+                "    let v1 = match mapGet(m, a) { Some(v) -> v, None -> -1 };\n"
+                "    let v2 = match mapGet(m, b) { Some(v) -> v, None -> -1 };\n"
+                "    let rem = mapRemove(m, a);\n"
+                "    mapLen(m) == 1 && rem && v1 == 11 && v2 == 22 && !mapContains(m, a)\n"
+                "}\n"
+                "verified def distinctNewtypeMaps(s: SymId, f: FactId): Bool\n"
+                "    ensures r -> r\n"
+                "= {\n"
+                "    let ms: Map SymId Int = mapNew();\n"
+                "    let mf: Map FactId Int = mapNew();\n"
+                "    mapInsert(ms, s, 1);\n"
+                "    mapInsert(mf, f, 2);\n"
+                "    let ok1 = match mapGet(ms, s) { Some(v) -> v == 1, None -> false };\n"
+                "    let ok2 = match mapGet(mf, f) { Some(v) -> v == 2, None -> false };\n"
+                "    mapClear(ms);\n"
+                "    ok1 && ok2 && mapLen(ms) == 0 && mapLen(mf) == 1\n"
+                "}\n"
+                "verified def nestedNewtypeKey(x: Int): Bool\n"
+                "    ensures r -> r\n"
+                "= {\n"
+                "    let m: Map OuterId Int = mapNew();\n"
+                "    mapInsert(m, OuterId(SymId(x)), 9);\n"
+                "    match mapGet(m, OuterId(SymId(x))) { Some(v) -> v == 9, None -> false }\n"
+                "}\n"
+                "verified def nameNewtypeDistinct(): Bool\n"
+                "    ensures r -> r\n"
+                "= {\n"
+                "    let m: Map Name Int = mapNew();\n"
+                "    mapInsert(m, Name(\"alpha\"), 1);\n"
+                "    mapInsert(m, Name(\"beta\"), 2);\n"
+                "    mapInsert(m, Name(\"alpha\"), 3);\n"
+                "    let va = match mapGet(m, Name(\"alpha\")) { Some(v) -> v, None -> -1 };\n"
+                "    let vb = match mapGet(m, Name(\"beta\")) { Some(v) -> v, None -> -1 };\n"
+                "    mapLen(m) == 2 && va == 3 && vb == 2 && !mapContains(m, Name(\"gamma\"))\n"
+                "}\n"
+                "def main(): Void = {\n"
+                "    assert(symIdRoundtrip(SymId(1), SymId(2)));\n"
+                "    assert(distinctNewtypeMaps(SymId(7), FactId(7)));\n"
+                "    assert(nestedNewtypeKey(5));\n"
+                "    assert(nameNewtypeDistinct());\n"
+                "    printLn(\"OK\")\n"
+                "}\n"
+            )
+            r, d, p = verify_json(f"newtype_ok_{variant}", src)
+            assert r.returncode == 0 and d["ok"] is True and d["failed"] == 0 and d["unknown"] == 0, (variant, d)
+            if variant == "order_ab":
+                r_run = run([sidra, "run", "--no-project", "--no-cache", "--contracts=check", str(p)])
+                assert r_run.returncode == 0 and r_run.stdout.strip() == "OK", (r_run.stdout, r_run.stderr)
+
+        # 2) `Map String Int` positive proofs (literals, >64B literals, concat/slice, conditional eq, branches, incomplete reflexivity)
+        str_ok_src = """
+use std.map.{Map, mapNew, mapLen, mapContains, mapGet, mapInsert, mapRemove}
+use std.hash.{Hash, hash}
+use std.option.{Some, None}
+use std.str.intToStr
+
+verified def strLitDistinctAndOverwrite(): Bool
+    ensures r -> r
+= {
+    let m: Map String Int = mapNew();
+    mapInsert(m, "foo", 1);
+    mapInsert(m, "bar", 2);
+    mapInsert(m, "foo", 3);
+    let vf = match mapGet(m, "foo") { Some(v) -> v, None -> -1 };
+    let vb = match mapGet(m, "bar") { Some(v) -> v, None -> -1 };
+    let vg = match mapGet(m, "baz") { Some(_) -> 1, None -> 0 };
+    mapLen(m) == 2 && vf == 3 && vb == 2 && vg == 0
+}
+
+verified def strLongLitExact(): Bool
+    ensures r -> r
+= {
+    let l1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_1";
+    let l2 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_2";
+    let l1b = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_1";
+    let m: Map String Int = mapNew();
+    mapInsert(m, l1, 10);
+    mapInsert(m, l2, 20);
+    let v1 = match mapGet(m, l1b) { Some(v) -> v, None -> -1 };
+    mapLen(m) == 2 && v1 == 10
+}
+
+verified def strConcatSliceKey(): Bool
+    ensures r -> r
+= {
+    let m: Map String Int = mapNew();
+    mapInsert(m, strConcat("ab", "cd"), 77);
+    let v1 = match mapGet(m, "abcd") { Some(v) -> v, None -> -1 };
+    let v2 = match mapGet(m, strSlice("xxabcdyy", 2, 6)) { Some(v) -> v, None -> -1 };
+    v1 == 77 && v2 == 77
+}
+
+verified def strParamEq(s1: String, s2: String): Bool
+    requires s1 == s2
+    ensures r -> r
+= {
+    let m: Map String Int = mapNew();
+    mapInsert(m, s1, 42);
+    match mapGet(m, s2) { Some(v) -> v == 42, None -> false }
+}
+
+verified def strBranchInsert(c: Bool): Bool
+    ensures r -> r
+= {
+    let m: Map String Int = mapNew();
+    if (c) { mapInsert(m, "k", 1) } else { mapInsert(m, "k", 2) };
+    mapContains(m, "k") && mapLen(m) == 1
+}
+
+verified def strIncompleteReflexive(x: Int): Bool
+    ensures r -> r
+= {
+    let k = intToStr(x);
+    let m: Map String Int = mapNew();
+    mapInsert(m, k, 5);
+    let had = mapContains(m, k);
+    let rem = mapRemove(m, k);
+    had && rem && mapLen(m) == 0
+}
+
+verified def branchElseDropsKeyCongruence(m: Map String Int, k1: String, c: Bool): Bool
+    requires mapContains(m, k1)
+    ensures r -> r
+= {
+    if (c) { mapInsert(m, k1, 2) } else { () };
+    mapContains(m, k1)
+}
+
+verified def branchThenInsertOnlyCheckAlias(c: Bool, k1: String, k2: String): Bool
+    requires k1 == k2
+    ensures r -> r
+= {
+    let m: Map String Int = mapNew();
+    if (c) { mapInsert(m, k1, 2) } else { () };
+    !c || mapContains(m, k2)
+}
+
+pub data NameP2(String) : Eq
+instance Hash NameP2 { def hash(NameP2(s)) = hash(s) }
+
+verified def nameEqCong(a: NameP2, b: NameP2): Bool
+    requires a == b
+    ensures r -> r
+= {
+    let m: Map NameP2 Int = mapNew();
+    mapInsert(m, a, 9);
+    match mapGet(m, b) { Some(v) -> v == 9, None -> false }
+}
+
+def main(): Void = {
+    assert(strLitDistinctAndOverwrite());
+    assert(strLongLitExact());
+    assert(strConcatSliceKey());
+    assert(strParamEq("hi", "hi"));
+    assert(strBranchInsert(true));
+    assert(strBranchInsert(false));
+    assert(strIncompleteReflexive(123));
+    let m0: Map String Int = mapNew();
+    mapInsert(m0, "k1", 1);
+    assert(branchElseDropsKeyCongruence(m0, "k1", true));
+    assert(branchElseDropsKeyCongruence(m0, "k1", false));
+    assert(branchThenInsertOnlyCheckAlias(true, "x", "x"));
+    assert(branchThenInsertOnlyCheckAlias(false, "x", "x"));
+    assert(nameEqCong(NameP2("alpha"), NameP2("alpha")));
+    printLn("OK")
+}
+"""
+        r_sok, d_sok, p_sok = verify_json("str_map_ok", str_ok_src)
+        assert r_sok.returncode == 0 and d_sok["ok"] is True and d_sok["failed"] == 0 and d_sok["unknown"] == 0, d_sok
+        r_sok_run = run([sidra, "run", "--no-project", "--no-cache", "--contracts=check", str(p_sok)])
+        assert r_sok_run.returncode == 0 and r_sok_run.stdout.strip() == "OK", (r_sok_run.stdout, r_sok_run.stderr)
+
+        # 3) Negative tests: real shadowing/missing-key/distinct-literal/incomplete-key refutations
+        neg_src = """
+use std.map.{Map, mapNew, mapLen, mapContains, mapGet, mapInsert}
+use std.hash.{Hash, hash}
+use std.option.{Some, None}
+use std.str.intToStr
+
+pub data SymId(Int) : Eq
+instance Hash SymId { def hash(SymId(v)) = hash(v) }
+
+verified def badShadowedOverwrite(): Bool
+    ensures r -> r
+= {
+    let m: Map String Int = mapNew();
+    mapInsert(m, "a", 1);
+    mapInsert(m, "a", 2);
+    match mapGet(m, "a") { Some(v) -> v == 1, None -> false }
+}
+
+verified def badDistinctLen(a: String, b: String): Bool
+    ensures r -> r
+= {
+    let m: Map String Int = mapNew();
+    mapInsert(m, a, 1);
+    mapInsert(m, b, 2);
+    mapLen(m) == 2
+}
+
+verified def badLitAlias(): Bool
+    ensures r -> r
+= {
+    let m: Map String Int = mapNew();
+    mapInsert(m, "foo", 1);
+    mapContains(m, "bar")
+}
+
+verified def badSymIdMissing(a: SymId, b: SymId): Bool
+    ensures r -> r
+= {
+    let m: Map SymId Int = mapNew();
+    mapInsert(m, a, 1);
+    mapContains(m, b)
+}
+
+verified def badIncompleteCross(x: Int, s: String): Bool
+    ensures r -> r
+= {
+    let m: Map String Int = mapNew();
+    mapInsert(m, intToStr(x), 1);
+    mapContains(m, s)
+}
+
+def main(): Void = ()
+"""
+        r_neg, d_neg, _ = verify_json("map_neg", neg_src)
+        assert r_neg.returncode == 1 and d_neg["ok"] is False, d_neg
+        neg_by_fn = {}
+        for o in d_neg["obligations"]:
+            neg_by_fn.setdefault(o["fn"].split(".")[-1], []).append(o)
+        for nm in ("badShadowedOverwrite", "badDistinctLen", "badLitAlias", "badSymIdMissing", "badIncompleteCross"):
+            assert any(o["verdict"] == "refuted" for o in neg_by_fn[nm]), (nm, neg_by_fn[nm])
+            assert not any(o["kind"] == "ensures" and o["verdict"] == "proved" for o in neg_by_fn[nm]), (nm, neg_by_fn[nm])
+
+        # 4) Soundness: custom non-bijective Eq & impure Hash on Newtypes MUST fail closed!
+        bad_eq_src = """
+use std.map.{Map, mapNew, mapContains, mapInsert}
+use std.hash.{Hash, hash}
+data BadEqId(Int)
+instance Eq BadEqId { def (==)(BadEqId(a), BadEqId(b)) = (a & 1) == (b & 1) }
+instance Hash BadEqId { def hash(BadEqId(v)) = hash(v & 1) }
+verified def badEqNoFalseProof(): Bool
+    ensures r -> r
+= {
+    let m: Map BadEqId Int = mapNew();
+    mapInsert(m, BadEqId(0), 10);
+    !mapContains(m, BadEqId(2))
+}
+def main(): Void = ()
+"""
+        r_beq, d_beq, _ = verify_json("bad_eq_newtype", bad_eq_src)
+        assert r_beq.returncode == 1 and d_beq["proved"] == 0, d_beq
+
+        bad_hash_src = """
+use std.map.{Map, mapNew, mapContains, mapInsert}
+use std.hash.{Hash, hash}
+data ImpureHashId(Int) : Eq
+def hits: Cell Int = cell 0
+instance Hash ImpureHashId { def hash(ImpureHashId(v)) = { hits <- @hits + 1; hash(v) } }
+verified def badHashNoFalseProof(): Bool
+    ensures r -> r
+= {
+    let m: Map ImpureHashId Int = mapNew();
+    mapInsert(m, ImpureHashId(1), 10);
+    mapContains(m, ImpureHashId(1))
+}
+def main(): Void = ()
+"""
+        r_bh, d_bh, _ = verify_json("bad_hash_newtype", bad_hash_src)
+        assert r_bh.returncode == 1 and d_bh["proved"] == 0, d_bh
+
+        # P1-1 regressions: impure Eq, multi-let impure Hash, and trapping Hash (div-zero / strByteAt) MUST fail closed
+        impure_eq_src = """
+use std.map.{Map, mapNew, mapContains, mapInsert}
+use std.hash.{Hash, hash}
+data ImpureEqId(Int)
+def hits: Cell Int = cell 0
+instance Eq ImpureEqId { def (==)(ImpureEqId(a), ImpureEqId(b)) = { hits <- @hits + 1; a == b } }
+instance Hash ImpureEqId { def hash(ImpureEqId(v)) = hash(v) }
+verified def impureEqNoFalseProof(): Bool
+    ensures r -> r
+= {
+    let m: Map ImpureEqId Int = mapNew();
+    mapInsert(m, ImpureEqId(1), 10);
+    mapContains(m, ImpureEqId(1))
+}
+def main(): Void = ()
+"""
+        r_ie, d_ie, _ = verify_json("impure_eq_newtype", impure_eq_src)
+        assert r_ie.returncode == 1 and d_ie["proved"] == 0, d_ie
+
+        multilet_hash_src = """
+use std.map.{Map, mapNew, mapContains, mapInsert}
+use std.hash.{Hash, hash}
+data MultiLetHashId(Int) : Eq
+def hits: Cell Int = cell 0
+instance Hash MultiLetHashId {
+    def hash(MultiLetHashId(v)) = {
+        let t = { hits <- @hits + 1; hash(v) };
+        let u = t + 1;
+        u
+    }
+}
+verified def multiLetHashNoFalseProof(): Bool
+    ensures r -> r
+= {
+    let m: Map MultiLetHashId Int = mapNew();
+    mapInsert(m, MultiLetHashId(1), 10);
+    mapContains(m, MultiLetHashId(1))
+}
+def main(): Void = ()
+"""
+        r_mlh, d_mlh, _ = verify_json("multilet_hash_newtype", multilet_hash_src)
+        assert r_mlh.returncode == 1 and d_mlh["proved"] == 0, d_mlh
+
+        divzero_hash_src = """
+use std.map.{Map, mapNew, mapContains, mapInsert}
+use std.hash.Hash
+data DivZeroId(Int) : Eq
+instance Hash DivZeroId { def hash(DivZeroId(v)) = 1 / v }
+verified def divZeroHashNoFalseProof(): Bool
+    ensures r -> r
+= {
+    let m: Map DivZeroId Int = mapNew();
+    mapInsert(m, DivZeroId(0), 10);
+    mapContains(m, DivZeroId(0))
+}
+def main(): Void = ()
+"""
+        r_dzh, d_dzh, _ = verify_json("divzero_hash_newtype", divzero_hash_src)
+        assert r_dzh.returncode == 1 and d_dzh["proved"] == 0, d_dzh
+
+        strbyte_hash_src = """
+use std.map.{Map, mapNew, mapContains, mapInsert}
+use std.hash.Hash
+data StrByteHashId(Int) : Eq
+instance Hash StrByteHashId { def hash(StrByteHashId(v)) = strByteAt("x", v) }
+verified def strByteHashNoFalseProof(): Bool
+    ensures r -> r
+= {
+    let m: Map StrByteHashId Int = mapNew();
+    mapInsert(m, StrByteHashId(5), 10);
+    mapContains(m, StrByteHashId(5))
+}
+def main(): Void = ()
+"""
+        r_sbh, d_sbh, _ = verify_json("strbyte_hash_newtype", strbyte_hash_src)
+        assert r_sbh.returncode == 1 and d_sbh["proved"] == 0, d_sbh
+
+        # Also verify `sidra check` rejects impure Hash Newtype in `requires`!
+        bad_hash_req = tmp / "bad_hash_req.sdr"
+        bad_hash_req.write_text(
+            "use std.map.{Map, mapContains}\n"
+            "use std.hash.{Hash, hash}\n"
+            "data ImpureReqId(Int) : Eq\n"
+            "def hits: Cell Int = cell 0\n"
+            "instance Hash ImpureReqId { def hash(ImpureReqId(v)) = { hits <- @hits + 1; hash(v) } }\n"
+            "verified def f(m: Map ImpureReqId Int): Void requires mapContains(m, ImpureReqId(1)) = ()\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_bhr = run([sidra, "check", "--no-project", "--no-cache", str(bad_hash_req)])
+        assert r_bhr.returncode != 0, (r_bhr.stdout, r_bhr.stderr)
+
+        # P2-2 regression: generalized `instance Hash a` with impure body rejected in `requires`
+        gen_hash_req = tmp / "gen_hash_req.sdr"
+        gen_hash_req.write_text(
+            "use std.map.{Map, mapContains}\n"
+            "use std.hash.Hash\n"
+            "data GenId(Int) : Eq\n"
+            "def hits: Cell Int = cell 0\n"
+            "instance Hash a { def hash(_: a) = { hits <- @hits + 1; 0 } }\n"
+            "verified def f(m: Map GenId Int): Void requires mapContains(m, GenId(1)) = ()\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_ghr = run([sidra, "check", "--no-project", "--no-cache", str(gen_hash_req)])
+        assert r_ghr.returncode != 0, (r_ghr.stdout, r_ghr.stderr)
+
+        # P1-3 regression: cold + warm `.sdri` cache consistency for `std.hash.hashString` in `requires`
+        cache_dir = tmp / "str_hash_cache_proj"
+        (cache_dir / "src").mkdir(parents=True, exist_ok=True)
+        (cache_dir / "sidra.toml").write_text(
+            '[package]\nname = "str_hash_cache_proj"\nversion = "0.1.0"\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        (cache_dir / "src" / "helper.sdr").write_text(
+            "use std.map.{Map, mapContains}\n"
+            "use std.hash.Hash\n"
+            "pub def hasKey(m: Map String Int, k: String): Bool\n"
+            "    requires mapContains(m, k)\n"
+            "= true\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        cache_main = cache_dir / "src" / "main.sdr"
+        cache_main.write_text(
+            "use std.map.{Map, mapNew, mapContains, mapInsert}\n"
+            "use std.hash.Hash\n"
+            "use helper.hasKey\n"
+            "pub def useHasKey(m: Map String Int, k: String): Bool\n"
+            "    requires mapContains(m, k)\n"
+            "= hasKey(m, k)\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        sidra_abs = str(Path(sidra).resolve())
+        r_hc1 = run([sidra_abs, "check"], cwd=cache_dir)
+        assert r_hc1.returncode == 0, (r_hc1.stdout, r_hc1.stderr)
+        # Modify `main.sdr` so `sidra check` rechecks `main` against the warm `.sdri` cache of `std.hash` & `helper`.
+        cache_main.write_text(
+            "use std.map.{Map, mapNew, mapContains, mapInsert}\n"
+            "use std.hash.Hash\n"
+            "use helper.hasKey\n"
+            "pub def useHasKey(m: Map String Int, k: String): Bool\n"
+            "    requires mapContains(m, k)\n"
+            "= hasKey(m, k)\n"
+            "pub def useHasKey2(m: Map String Int, k: String): Bool\n"
+            "    requires mapContains(m, k)\n"
+            "= mapContains(m, k)\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_hc2 = run([sidra_abs, "check"], cwd=cache_dir)
+        assert r_hc2.returncode == 0, (r_hc2.stdout, r_hc2.stderr)
+
+        # 5) Symbol table `--protocol --induction` (both valid proof & buggy counterexample)
+        symtab_ok_src = """
+use std.map.{Map, mapNew, mapLen, mapContains, mapInsert, mapRemove}
+use std.hash.{Hash, hash}
+
+pub data SymId(Int) : Eq
+instance Hash SymId { def hash(SymId(v)) = hash(v) }
+
+data SymTab {
+    byName: Map String SymId,
+    count: Int,
+}
+
+def protocolInit(): SymTab = SymTab { byName: mapNew(), count: 0 }
+
+def protocolStep_define(s: SymTab, name: String, id: SymId): SymTab
+    requires mapContains(s.byName, name) || mapLen(s.byName) < 805306368
+= {
+    let existed = mapContains(s.byName, name);
+    mapInsert(s.byName, name, id);
+    SymTab { byName: s.byName, count: if (existed) s.count else s.count + 1 }
+}
+
+def protocolStep_undef(s: SymTab, name: String): SymTab
+    requires mapLen(s.byName) > 0
+= {
+    let removed = mapRemove(s.byName, name);
+    SymTab { byName: s.byName, count: if (removed) s.count - 1 else s.count }
+}
+
+def protocolInvariant(s: SymTab): Bool =
+    mapLen(s.byName) == s.count && s.count >= 0
+
+def main(): Void = ()
+"""
+        r_st, d_st, _ = verify_json("symtab_proto_ind", symtab_ok_src, ["--protocol", "--induction"])
+        assert r_st.returncode == 0 and d_st["ok"] is True, d_st
+        assert d_st["obligations"][0]["reason"] == "protocol_proved_inductive", d_st
+
+        # Buggy symbol table (increments count even when shadowing existing name)
+        symtab_bug_src = symtab_ok_src.replace(
+            "count: if (existed) s.count else s.count + 1",
+            "count: s.count + 1",
+        ).replace("let existed = mapContains(s.byName, name);\n    ", "")
+        r_stb, d_stb, _ = verify_json("symtab_proto_bug", symtab_bug_src, ["--protocol", "--induction"])
+        assert r_stb.returncode == 1 and d_stb["ok"] is False, d_stb
+        assert d_stb["obligations"][0]["reason"] == "inductive_step_failed", d_stb
+        assert d_stb.get("protocol_counterexample"), d_stb
+        assert d_stb["obligations"][0].get("protocol_counterexample"), d_stb
+
+        # P1-4 regression: BMC counterexample for `String`-keyed protocol decodes `protocol_counterexample` AND runnable `repro_snippet`
+        r_stb_bmc, d_stb_bmc, _ = verify_json("symtab_proto_bug_bmc", symtab_bug_src, ["--protocol", "--steps", "2"])
+        assert r_stb_bmc.returncode == 1 and d_stb_bmc["ok"] is False, d_stb_bmc
+        assert d_stb_bmc.get("protocol_counterexample"), d_stb_bmc
+        repro_bmc = d_stb_bmc.get("repro_snippet", "")
+        assert repro_bmc and repro_bmc.count('"s0"') >= 2, repro_bmc
+        repro_src = symtab_bug_src.replace("def main(): Void = ()", repro_bmc)
+        repro_file = tmp / "symtab_proto_bug_repro.sdr"
+        repro_file.write_text(repro_src, encoding="utf-8", newline="\n")
+        r_repro = run([sidra, "run", "--no-project", "--no-cache", str(repro_file)])
+        assert r_repro.returncode == 0 and "REPRODUCED:" in r_repro.stdout, (r_repro.stdout, r_repro.stderr)
+
+        # 6) Cross-function `--equiv` with `Map String Int` (cross-key congruence linking)
+        equiv_src = """
+use std.map.{Map, mapNew, mapLen, mapInsert, mapContains}
+
+def fastPut(m: Map String Int): Void
+    requires mapContains(m, "ab") || mapLen(m) < 805306368
+= mapInsert(m, "ab", 7)
+
+def specPut(m: Map String Int): Void
+    requires mapContains(m, "ab") || mapLen(m) < 805306368
+= mapInsert(m, strConcat("a", "b"), 7)
+
+def badPut(m: Map String Int): Void
+    requires mapContains(m, "ab") || mapLen(m) < 805306368
+= mapInsert(m, "cd", 7)
+
+def main(): Void = ()
+"""
+        r_eq_ok, d_eq_ok, _ = verify_json("str_map_equiv_ok", equiv_src, ["--equiv", "fastPut=specPut"])
+        assert r_eq_ok.returncode == 0 and d_eq_ok["ok"] is True, d_eq_ok
+        r_eq_bad, d_eq_bad, _ = verify_json("str_map_equiv_bad", equiv_src, ["--equiv", "fastPut=badPut"])
+        assert r_eq_bad.returncode == 1 and d_eq_bad["ok"] is False, d_eq_bad
+        assert any(o["verdict"] == "refuted" for o in d_eq_bad["obligations"]), d_eq_bad
+
+    print("PASS [verify_map_newtype_and_string_keys]: transparent Newtype keys, Map String congruence, soundness, and symbol table protocol verified")
 
 
 if __name__ == "__main__":
