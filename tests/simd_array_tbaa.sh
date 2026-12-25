@@ -29,7 +29,7 @@ use std.simd.{
     simdLoadArrMasked, simdLoadImmArrMasked, simdStoreArrMasked,
     simdLoadBytes, simdStoreBytes, simdLoadBytesMasked, simdStoreBytesMasked,
     simdLoadStr, simdLoadStrTail, simdLoadStrMasked,
-    simdLoadScopedMasked, simdStoreScopedMasked,
+    simdLoadPtrMasked, simdStorePtrMasked,
     fromArray, toArray
 }
 use std.bytes.{Bytes, bytesZeroed, bytesFromString, bytesLen, bytesGet, bytesSet, bytesWithPtr}
@@ -239,9 +239,9 @@ def main(): Void = {
     let sMask: U8x16 = simdLoadStrMasked("abcde", 3, simdMaskFirst(2), splat(5)); // ['d','e', 5*14] -> 100+101+70 = 271
     let sMask0: U8x16 = simdLoadStrMasked("abc", -10, simdMaskFirst(0), splat(3)); // 48
     let bScoped = bytesWithPtr(bbuf, (p, _) -> {
-        let v: U8x16 = simdLoadScopedMasked(p, 16, simdMaskFirst(3), splat(2));
+        let v: U8x16 = simdLoadPtrMasked(p, 16, simdMaskFirst(3), splat(2));
         let s77: U8x16 = splat(77);
-        simdStoreScopedMasked(p, 16, simdMaskFirst(1), s77);
+        simdStorePtrMasked(p, 16, simdMaskFirst(1), s77);
         reduceAdd(v) + bytesGet(bbuf, 16) + bytesGet(bbuf, 17)
     }); // (99*3 + 2*13) + 77 + 99 = 323 + 176 = 499
     let bytesStrCheck = reduceAdd(bv) + reduceAdd(bTail) + bytesGet(bbuf, 15) + reduceAdd(sTail) + reduceAdd(sMask) + reduceAdd(sMask0) + bScoped; // 152+85+25+300+271+48+499 = 1380

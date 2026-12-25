@@ -3,7 +3,7 @@
 # Covers:
 # 1. `Foldable` (all 6 methods + `tryForEach`/`tryMap`) & eager `Mappable.map` across all containers & all 4 effect tiers (L1/L2/L3-Fiber/L3-CPS) on all 4 targets (`eval`, Native `-O2`/`--dev`, JS `-O2`/`-O0`, WasmGC `-O2`/`-O0`).
 # 2. Explicit `/ e` across stdlib `def` HOFs (`std.list`, `std.option`, `std.result`, `std.map`, `std.bench`, `std.bytes`, `std.generic`, `std.control.(|>)`).
-# 3. `sys.ffi.withForeign` (`withForeignPtr`) `/ e` across L1/L2/L3-Fiber/L3-CPS + STW GC stress; `sys.ffi.withStack` (`withAlloca`) L1/L2 + L2 abort stack-restore loop + fail-closed L3 Fiber/CPS rejection.
+# 3. `sys.ffi.withForeign` (`withForeignPtr`) `/ e` across L1/L2/L3-Fiber/L3-CPS + STW GC stress; `sys.ffi.withStack` (`local stackBytes`) L1/L2/L3-Fiber + L2 abort stack-restore loop + fail-closed L3-CPS rejection.
 # 4. Pure `Functor`/`Applicative`/`Monad` & `std.codec.Decoder` (`<$>`/`<*>`/`>>=`) zero-breakage regression.
 # 5. `Send` (`spawn`/`fiberSpawn`) & `sys.ffi.fnPtrTyped` fail-closed boundaries (plus pure instantiation of `/ e` trampoline).
 # 6. Resource `defer` hardening: `sys.poll.withPoller` deterministic close (`IoClosed`) on L2 abort & L3 discontinue, `std.bytes.bytesWithPtr` across L2/L3-Fiber/L3-CPS + GC stress, `sys.fs.withMmap` on L2 abort.
@@ -477,17 +477,40 @@ run_compiled_modes "t05_ffi_with_foreign_stack" "$TMP_DIR/t05_ffi_with_foreign_s
 out="$(SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_POISON=1 "$TMP_DIR/t05_ffi_with_foreign_stack_o2$EXE_EXT")"
 assert_eq "t05_ffi_gc_stress" "57,7|fp-abort|33|4,490|10,4|2000|40" "$out"
 
-# 6. Negative fail-closed tests: withStack / withAlloca MUST reject L3-Fiber and L3-CPS across ALL targets
-cat > "$TMP_DIR/t06a_withstack_reject_fiber.sdr" << 'EOF'
+# 6. `withStack` (`local stackBytes`) + Layer 3 effects:
+#    - Single-shot L3-Fiber (`Yield`) succeeds on native fiber stacks and rejects on CPS-only targets (JS/WasmGC)
+#    - Multi-shot L3-CPS (`Choice`) MUST reject across ALL targets (direct and polymorphic wrapper)
+cat > "$TMP_DIR/t06a_withstack_fiber.sdr" << 'EOF'
 use std.eff.{Yield, takeYield}
-use sys.ffi.withStack
+use std.list.listFold
+use std.str.intToStr
+use sys.ffi.{withStack, writeI32Le, readI32Le}
 
 def main(): Void = {
-    let _ = takeYield(1, () -> withStack(16, _ -> { Yield.yield(1); () }));
-    ()
+    let xs = takeYield(2, () -> withStack(16, p -> {
+        writeI32Le(p, 0, 17);
+        Yield.yield(readI32Le(p, 0));
+        writeI32Le(p, 0, readI32Le(p, 0) + 25);
+        Yield.yield(readI32Le(p, 0));
+        ()
+    }));
+    printLn(intToStr(listFold(xs, 0, (a, b) -> a + b)))
 }
 EOF
-expect_build_err_all_targets "t06a_withstack_reject_fiber" "$TMP_DIR/t06a_withstack_reject_fiber.sdr" "withAlloca / sys\.ffi\.withStack cannot run callbacks with Layer 3"
+"$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -O2 "$TMP_DIR/t06a_withstack_fiber.sdr" -o "$TMP_DIR/t06a_withstack_fiber$EXE_EXT"
+assert_eq "t06a_withstack_fiber_native" "59" "$("$TMP_DIR/t06a_withstack_fiber$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    for tgt in js wasm-gc; do
+        set +e
+        err="$("$SIDRA_BIN" --no-project --target "$tgt" "$TMP_DIR/t06a_withstack_fiber.sdr" -o "$TMP_DIR/t06a_$tgt.out" 2>&1)"
+        rc=$?
+        set -e
+        if [ "$rc" -eq 0 ] || ! printf '%s\n' "$err" | grep -qE "multi-shot|defer-backed local stack"; then
+            echo "FAIL [t06a_withstack_fiber_${tgt}_reject]: expected CPS stack rejection, rc=$rc err=$err" >&2
+            exit 1
+        fi
+    done
+fi
 
 cat > "$TMP_DIR/t06b_withstack_reject_cps.sdr" << 'EOF'
 use std.eff.{Choice, runChoice}
@@ -498,20 +521,20 @@ def main(): Void = {
     ()
 }
 EOF
-expect_build_err_all_targets "t06b_withstack_reject_cps" "$TMP_DIR/t06b_withstack_reject_cps.sdr" "withAlloca / sys\.ffi\.withStack cannot run callbacks with Layer 3"
+expect_build_err_all_targets "t06b_withstack_reject_cps" "$TMP_DIR/t06b_withstack_reject_cps.sdr" "defer-backed local stack/foreign resource cannot remain live across a multi-shot"
 
 cat > "$TMP_DIR/t06c_withstack_reject_poly_wrapper.sdr" << 'EOF'
 use std.eff.{Choice, runChoice}
 use sys.ffi.withStack
 
-def runS(cb: ScopedPtr -> Int / e): Int / e = withStack(16, cb)
+def runS(cb: (local Ptr) ->[local] Int / e): Int / e = withStack(16, cb)
 
 def main(): Void = {
     let _ = runChoice(() -> runS(_ -> if (Choice.flip()) 10 else 20));
     ()
 }
 EOF
-expect_build_err_all_targets "t06c_withstack_reject_poly_wrapper" "$TMP_DIR/t06c_withstack_reject_poly_wrapper.sdr" "withAlloca / sys\.ffi\.withStack cannot run callbacks with Layer 3"
+expect_build_err_all_targets "t06c_withstack_reject_poly_wrapper" "$TMP_DIR/t06c_withstack_reject_poly_wrapper.sdr" "defer-backed local stack/foreign resource cannot remain live across a multi-shot"
 
 # Shadowing invariant (#3): user-defined `withAlloca` is NOT rejected as builtin
 cat > "$TMP_DIR/t06d_shadow_withalloca.sdr" << 'EOF'

@@ -16,19 +16,19 @@ added to `sidra.sdr` (`src/infer.sdr`, `src/infer/unify.sdr`, `src/codegen.sdr`,
    - Models lexical region depth bounds (`LocalDepth`: `global ⊑ localAt d1 ⊑ localAt d2` for
      `d1 ≤ d2`), proving lattice laws plus `local_cannot_escape_global` and
      `inner_local_cannot_escape_outer`.
-   - Proves `isSend_implies_noScoped`: every thread-shareable (`SIsSend`) type satisfies
-     `NoScoped` (`global`), so no `local` pointer/closure/cell can cross thread boundaries.
+   - Proves `isSend_implies_isGlobal`: every thread-shareable (`SIsSend`) type satisfies
+     `IsGlobal` (`global`), so no `local` pointer/closure/cell can cross thread boundaries.
    - Proves `immArray_send_iff`: `ImmArray τ` is `Send` iff `τ` is `Send`.
 
 2. **Scoped Region Semantics & `¬DanglingScopedAccess`**:
-   - Models `withAlloca`, `withForeignPtr`, `scopedRead`, `scopeFrame` (popping regions on
-     scope exit), mutable `Cell` (`NoScoped`-guarded), and `$Scoped` closures capturing
-     `ScopedPtr` (plus generalized region-allocation constructors `withArena`/`arenaAlloc`
-     retained in this standalone metatheory proof; the production compiler and Core IR
-     `CoreSidra.Syntax` expose `withForeign`/`withStack` over `ScopedPtr` without `Arena`).
+   - Models `withStackBytes`, `withForeignPtr`, `scopedRead`, `scopeFrame` (popping regions on
+     scope exit), mutable `Cell` (`IsGlobal`-guarded), and `local` closures capturing
+     `local Ptr` (plus generalized region-allocation constructors `withArena`/`arenaAlloc`
+     retained in this standalone metatheory proof; the production compiler exposes
+     `local stackBytes` / `withStack` / `withForeign` over `local Ptr` without `Arena`).
    - `dangling_scoped_nonvacuous`: concrete counterexample showing an unchecked escaping
-     `ScopedPtr` steps to `IsDanglingScopedAccess`.
-   - `noScoped_value_has_no_regions`: any well-typed value whose type satisfies `NoScoped`
+     `local Ptr` steps to `IsDanglingScopedAccess`.
+   - `isGlobal_value_has_no_regions`: any well-typed value whose type satisfies `IsGlobal`
      contains zero `arenaRef` or `scopedRef` references (even inside pairs or closures).
    - `scoped_preservation` & `scoped_no_dangling_access`: any well-typed program NEVER
      reaches `IsDanglingScopedAccess` across arbitrary multi-step reductions (`SSteps`).
@@ -45,7 +45,7 @@ namespace CoreSidra.Scoped
 
 /-! ## Part 1: 3-Point Capture-Mode Lattice (`shared <: local <: scoped`) -/
 
-/-- Extended closure capture mode matching `$Shared <: $Local <: $Scoped` in `src/infer.sdr`. -/
+/-- 3-point projection of the unified `(Contention × Locality)` lattice: `shared <: unsharedGlobal <: local`. -/
 inductive SMode where
   | shared : SMode
   | local  : SMode
@@ -336,7 +336,7 @@ theorem inner_local_cannot_escape_outer {dInner dOuter : Nat} (hlt : dOuter < dI
   cases h with
   | depthLe hle => omega
 
-/-! ## Part 2: Types (`STy`), `NoScoped`, and `SIsSend` -/
+/-! ## Part 2: Types (`STy`), `IsGlobal`, and `SIsSend` -/
 
 /-- Monomorphic types for the Scoped + `ImmArray` formalization. -/
 inductive STy where
@@ -350,26 +350,26 @@ inductive STy where
   | immArray   : STy → STy
   | foreignPtr : STy
   | arena      : STy
-  | scopedPtr  : STy
+  | localPtr  : STy
   deriving Repr, BEq, DecidableEq
 
-/-- `NoScoped τ` holds iff `τ` contains no `Arena`, `ScopedPtr`, or `$Scoped` closure.
-    Mirrors `!typeContainsScoped` in `src/infer.sdr`. -/
-inductive NoScoped : STy → Prop where
-  | void : NoScoped .void
-  | int : NoScoped .int
-  | float32 : NoScoped .float32
-  | bool : NoScoped .bool
-  | foreignPtr : NoScoped .foreignPtr
-  | pair {t1 t2 : STy} : NoScoped t1 → NoScoped t2 → NoScoped (.pair t1 t2)
-  | cell {t : STy} : NoScoped t → NoScoped (.cell t)
-  | immArray {t : STy} : NoScoped t → NoScoped (.immArray t)
-  | fn {m : SMode} {arg ret : STy} : SModeSub m .local → NoScoped (.fn m arg ret)
+/-- `IsGlobal τ` holds iff `τ` contains no `Arena`, `local Ptr`, or `local` closure.
+    Mirrors `$builtin.Cap($Global, τ)` / `dischargeLocalBoundRec(..., maxDepth = 0)` in `src/infer/concepts/discharge.sdr`. -/
+inductive IsGlobal : STy → Prop where
+  | void : IsGlobal .void
+  | int : IsGlobal .int
+  | float32 : IsGlobal .float32
+  | bool : IsGlobal .bool
+  | foreignPtr : IsGlobal .foreignPtr
+  | pair {t1 t2 : STy} : IsGlobal t1 → IsGlobal t2 → IsGlobal (.pair t1 t2)
+  | cell {t : STy} : IsGlobal t → IsGlobal (.cell t)
+  | immArray {t : STy} : IsGlobal t → IsGlobal (.immArray t)
+  | fn {m : SMode} {arg ret : STy} : SModeSub m .local → IsGlobal (.fn m arg ret)
 
 /-- `SIsSend τ` holds iff values of type `τ` are safe to share across threads.
     - `Float32` is `Send`.
     - `ImmArray t` is `Send` iff `t` is `Send`.
-    - `Cell`, `ForeignPtr`, `Arena`, `ScopedPtr`, `$Local` and `$Scoped` closures are `!Send`. -/
+    - `Cell`, `ForeignPtr`, `Arena`, `local Ptr`, thread-local, and `local` closures are `!Send`. -/
 inductive SIsSend : STy → Prop where
   | void : SIsSend .void
   | int : SIsSend .int
@@ -384,9 +384,9 @@ theorem immArray_send_iff (τ : STy) : SIsSend (.immArray τ) ↔ SIsSend τ := 
   · intro h; cases h with | immArray ht => exact ht
   · intro h; exact .immArray h
 
-/-- Fundamental safety bridge: every `Send` type is automatically `NoScoped`, so no
-    `ScopedPtr`, `Arena`, or `$Scoped` closure can ever cross a thread boundary. -/
-theorem isSend_implies_noScoped {τ : STy} (h : SIsSend τ) : NoScoped τ := by
+/-- Fundamental safety bridge: every `Send` type is automatically `IsGlobal`, so no
+    `local Ptr`, `Arena`, or `local` closure can ever cross a thread boundary. -/
+theorem isSend_implies_isGlobal {τ : STy} (h : SIsSend τ) : IsGlobal τ := by
   induction h with
   | void => exact .void
   | int => exact .int
@@ -421,7 +421,7 @@ inductive SExpr where
   | cellGet        : SExpr → SExpr
   | cellSet        : SExpr → SExpr → SExpr
   | withArena      : SExpr → SExpr
-  | withAlloca     : SExpr → SExpr
+  | withStackBytes     : SExpr → SExpr
   | withForeignPtr : SExpr → SExpr → SExpr
   | arenaAlloc     : SExpr → SExpr
   | scopedRead     : SExpr → SExpr
@@ -458,7 +458,7 @@ def exprRegions : SExpr → List RegionId
   | .cellGet e => exprRegions e
   | .cellSet e1 e2 => exprRegions e1 ++ exprRegions e2
   | .withArena e => exprRegions e
-  | .withAlloca e => exprRegions e
+  | .withStackBytes e => exprRegions e
   | .withForeignPtr e1 e2 => exprRegions e1 ++ exprRegions e2
   | .arenaAlloc e => exprRegions e
   | .scopedRead e => exprRegions e
@@ -483,7 +483,7 @@ def sFreeVars : SExpr → List VarName
   | .cellGet e => sFreeVars e
   | .cellSet e1 e2 => sFreeVars e1 ++ sFreeVars e2
   | .withArena e => sFreeVars e
-  | .withAlloca e => sFreeVars e
+  | .withStackBytes e => sFreeVars e
   | .withForeignPtr e1 e2 => sFreeVars e1 ++ sFreeVars e2
   | .arenaAlloc e => sFreeVars e
   | .scopedRead e => sFreeVars e
@@ -510,7 +510,7 @@ def sSubst (x : VarName) (v : SExpr) : SExpr → SExpr
   | .cellGet e => .cellGet (sSubst x v e)
   | .cellSet e1 e2 => .cellSet (sSubst x v e1) (sSubst x v e2)
   | .withArena e => .withArena (sSubst x v e)
-  | .withAlloca e => .withAlloca (sSubst x v e)
+  | .withStackBytes e => .withStackBytes (sSubst x v e)
   | .withForeignPtr e1 e2 => .withForeignPtr (sSubst x v e1) (sSubst x v e2)
   | .arenaAlloc e => .arenaAlloc (sSubst x v e)
   | .scopedRead e => .scopedRead (sSubst x v e)
@@ -569,20 +569,20 @@ theorem storeUpdate_getElem? (s : List SExpr) (l i : Loc) (v : SExpr) :
 /-- Declarative typing judgment `SHasType Ψ R Γ e τ` for the Scoped Region calculus.
     Key rules enforcing `¬DanglingScopedAccess`:
     - `arenaRef r` and `scopedRef r` require `r ∈ R`.
-    - `cellNew` / `cellSet` require `NoScoped τ` (scoped values cannot be stored in heap cells).
-    - `withArena` / `withAlloca` / `withForeignPtr` require `NoScoped ret` (cannot return scoped values).
+    - `cellNew` / `cellSet` require `IsGlobal τ` (scoped values cannot be stored in heap cells).
+    - `withArena` / `withStackBytes` / `withForeignPtr` require `IsGlobal ret` (cannot return `local` values).
     - `lam m x τx body` with `SModeSub m .local` (non-scoped closure!) requires:
-        1. every free variable captured from `Γ` satisfies `NoScoped`, AND
+        1. every free variable captured from `Γ` satisfies `IsGlobal`, AND
         2. `exprRegions body = []` (no already-substituted runtime `arenaRef`/`scopedRef` captured).
-    - `scopeFrame r e` types `e` under extended region set `r :: R` with `NoScoped τ`. -/
+    - `scopeFrame r e` types `e` under extended region set `r :: R` with `IsGlobal τ`. -/
 inductive SHasType (Ψ : SStoreTy) : List RegionId → SCtx → SExpr → STy → Prop where
   | litInt {R Γ} (n : Int) : SHasType Ψ R Γ (.litInt n) .int
   | litUnit {R Γ} : SHasType Ψ R Γ .litUnit .void
   | var {R Γ x τ} : Γ x = some τ → SHasType Ψ R Γ (.var x) τ
-  | loc {R Γ l τ} : Ψ[l]? = some τ → NoScoped τ → SHasType Ψ R Γ (.loc l) (.cell τ)
+  | loc {R Γ l τ} : Ψ[l]? = some τ → IsGlobal τ → SHasType Ψ R Γ (.loc l) (.cell τ)
   | foreignVal {R Γ id} : SHasType Ψ R Γ (.foreignVal id) .foreignPtr
   | arenaRef {R Γ r} : r ∈ R → SHasType Ψ R Γ (.arenaRef r) .arena
-  | scopedRef {R Γ r} : r ∈ R → SHasType Ψ R Γ (.scopedRef r) .scopedPtr
+  | scopedRef {R Γ r} : r ∈ R → SHasType Ψ R Γ (.scopedRef r) .localPtr
   | pair {R Γ e1 e2 t1 t2} :
       SHasType Ψ R Γ e1 t1 → SHasType Ψ R Γ e2 t2 →
       SHasType Ψ R Γ (.pair e1 e2) (.pair t1 t2)
@@ -591,7 +591,7 @@ inductive SHasType (Ψ : SStoreTy) : List RegionId → SCtx → SExpr → STy �
   | lam {R Γ m x τx body ret} :
       SHasType Ψ R (sExtend Γ x τx) body ret →
       (SModeSub m .local →
-        (∀ y ∈ sFreeVars (.lam m x τx body), ∃ τy, Γ y = some τy ∧ NoScoped τy) ∧
+        (∀ y ∈ sFreeVars (.lam m x τx body), ∃ τy, Γ y = some τy ∧ IsGlobal τy) ∧
         exprRegions body = []) →
       SHasType Ψ R Γ (.lam m x τx body) (.fn m τx ret)
   | app {R Γ e1 e2 m arg ret} :
@@ -603,28 +603,28 @@ inductive SHasType (Ψ : SStoreTy) : List RegionId → SCtx → SExpr → STy �
       SHasType Ψ R (sExtend Γ x t1) e2 t2 →
       SHasType Ψ R Γ (.let_ x e1 e2) t2
   | cellNew {R Γ e τ} :
-      SHasType Ψ R Γ e τ → NoScoped τ → SHasType Ψ R Γ (.cellNew e) (.cell τ)
+      SHasType Ψ R Γ e τ → IsGlobal τ → SHasType Ψ R Γ (.cellNew e) (.cell τ)
   | cellGet {R Γ e τ} :
-      SHasType Ψ R Γ e (.cell τ) → NoScoped τ → SHasType Ψ R Γ (.cellGet e) τ
+      SHasType Ψ R Γ e (.cell τ) → IsGlobal τ → SHasType Ψ R Γ (.cellGet e) τ
   | cellSet {R Γ e1 e2 τ} :
-      SHasType Ψ R Γ e1 (.cell τ) → SHasType Ψ R Γ e2 τ → NoScoped τ →
+      SHasType Ψ R Γ e1 (.cell τ) → SHasType Ψ R Γ e2 τ → IsGlobal τ →
       SHasType Ψ R Γ (.cellSet e1 e2) .void
   | withArena {R Γ e m ret} :
-      SHasType Ψ R Γ e (.fn m .arena ret) → NoScoped ret →
+      SHasType Ψ R Γ e (.fn m .arena ret) → IsGlobal ret →
       SHasType Ψ R Γ (.withArena e) ret
-  | withAlloca {R Γ e m ret} :
-      SHasType Ψ R Γ e (.fn m .scopedPtr ret) → NoScoped ret →
-      SHasType Ψ R Γ (.withAlloca e) ret
+  | withStackBytes {R Γ e m ret} :
+      SHasType Ψ R Γ e (.fn m .localPtr ret) → IsGlobal ret →
+      SHasType Ψ R Γ (.withStackBytes e) ret
   | withForeignPtr {R Γ fp e m ret} :
       SHasType Ψ R Γ fp .foreignPtr →
-      SHasType Ψ R Γ e (.fn m .scopedPtr ret) → NoScoped ret →
+      SHasType Ψ R Γ e (.fn m .localPtr ret) → IsGlobal ret →
       SHasType Ψ R Γ (.withForeignPtr fp e) ret
   | arenaAlloc {R Γ e} :
-      SHasType Ψ R Γ e .arena → SHasType Ψ R Γ (.arenaAlloc e) .scopedPtr
+      SHasType Ψ R Γ e .arena → SHasType Ψ R Γ (.arenaAlloc e) .localPtr
   | scopedRead {R Γ e} :
-      SHasType Ψ R Γ e .scopedPtr → SHasType Ψ R Γ (.scopedRead e) .int
+      SHasType Ψ R Γ e .localPtr → SHasType Ψ R Γ (.scopedRead e) .int
   | scopeFrame {R Γ r e τ} :
-      SHasType Ψ (r :: R) Γ e τ → NoScoped τ →
+      SHasType Ψ (r :: R) Γ e τ → IsGlobal τ →
       SHasType Ψ R Γ (.scopeFrame r e) τ
 
 /-- A dangling scoped-pointer access occurs when the redex tries to read a `scopedRef r`
@@ -644,7 +644,7 @@ inductive IsDanglingScopedAccess : List RegionId → SExpr → Prop where
   | cellSetL {R e1 e2} : IsDanglingScopedAccess R e1 → IsDanglingScopedAccess R (.cellSet e1 e2)
   | cellSetR {R v1 e2} : SIsValue v1 → IsDanglingScopedAccess R e2 → IsDanglingScopedAccess R (.cellSet v1 e2)
   | withArena {R e} : IsDanglingScopedAccess R e → IsDanglingScopedAccess R (.withArena e)
-  | withAlloca {R e} : IsDanglingScopedAccess R e → IsDanglingScopedAccess R (.withAlloca e)
+  | withStackBytes {R e} : IsDanglingScopedAccess R e → IsDanglingScopedAccess R (.withStackBytes e)
   | withForeignL {R fp e} : IsDanglingScopedAccess R fp → IsDanglingScopedAccess R (.withForeignPtr fp e)
   | withForeignR {R vfp e} : SIsValue vfp → IsDanglingScopedAccess R e → IsDanglingScopedAccess R (.withForeignPtr vfp e)
   | arenaAlloc {R e} : IsDanglingScopedAccess R e → IsDanglingScopedAccess R (.arenaAlloc e)
@@ -652,7 +652,7 @@ inductive IsDanglingScopedAccess : List RegionId → SExpr → Prop where
   | scopeFrame {R r e} : IsDanglingScopedAccess (r :: R) e → IsDanglingScopedAccess R (.scopeFrame r e)
 
 /-- Small-step call-by-value operational semantics parameterized by the live lexical region stack `R`.
-    Entering `withArena`/`withAlloca`/`withForeignPtr` pushes a fresh region `r` onto `R` inside
+    Entering `withArena`/`withStackBytes`/`withForeignPtr` pushes a fresh region `r` onto `R` inside
     `.scopeFrame r ...`; exiting `.scopeFrame r v` automatically pops `r` back to `R`. -/
 inductive SStep : List RegionId → SState × SExpr → SState × SExpr → Prop where
   | pairL {R st st' e1 e1' e2} :
@@ -695,10 +695,10 @@ inductive SStep : List RegionId → SState × SExpr → SState × SExpr → Prop
       SStep R (st, .withArena (.lam m x τx body))
             ({ st with nextRegion := st.nextRegion + 1 },
              .scopeFrame st.nextRegion (sSubst x (.arenaRef st.nextRegion) body))
-  | withAllocaCong {R st st' e e'} :
-      SStep R (st, e) (st', e') → SStep R (st, .withAlloca e) (st', .withAlloca e')
-  | withAllocaEnter {R st m x τx body} :
-      SStep R (st, .withAlloca (.lam m x τx body))
+  | withStackBytesCong {R st st' e e'} :
+      SStep R (st, e) (st', e') → SStep R (st, .withStackBytes e) (st', .withStackBytes e')
+  | withStackBytesEnter {R st m x τx body} :
+      SStep R (st, .withStackBytes (.lam m x τx body))
             ({ st with nextRegion := st.nextRegion + 1 },
              .scopeFrame st.nextRegion (sSubst x (.scopedRef st.nextRegion) body))
   | withForeignL {R st st' fp fp' e} :
@@ -731,7 +731,7 @@ inductive SSteps (R : List RegionId) : SState × SExpr → SState × SExpr → P
   | refl (cfg) : SSteps R cfg cfg
   | step {c1 c2 c3} : SStep R c1 c2 → SSteps R c2 c3 → SSteps R c1 c3
 
-/-! ### Non-Vacuity: Unchecked Escaping `ScopedPtr` Reaches `IsDanglingScopedAccess` -/
+/-! ### Non-Vacuity: Unchecked Escaping `local Ptr` Reaches `IsDanglingScopedAccess` -/
 
 theorem dangling_scoped_nonvacuous :
     let st0 : SState := { store := [], nextRegion := 1 }
@@ -743,9 +743,9 @@ theorem dangling_scoped_nonvacuous :
 
 /-! ### Core Lemmas for `¬DanglingScopedAccess` -/
 
-/-- Any well-typed value whose type satisfies `NoScoped` contains ZERO region references. -/
-theorem noScoped_value_has_no_regions {Ψ R v τ}
-    (hv : SIsValue v) (ht : SHasType Ψ R sEmptyCtx v τ) (hns : NoScoped τ) :
+/-- Any well-typed value whose type satisfies `IsGlobal` contains ZERO region references. -/
+theorem isGlobal_value_has_no_regions {Ψ R v τ}
+    (hv : SIsValue v) (ht : SHasType Ψ R sEmptyCtx v τ) (hns : IsGlobal τ) :
     exprRegions v = [] := by
   induction hv generalizing τ with
   | litInt _ => rfl
@@ -804,7 +804,7 @@ theorem typing_weaken_store {Ψ Ψ' R Γ e τ}
   | cellGet _ hns ih => exact .cellGet ih hns
   | cellSet _ _ hns ih1 ih2 => exact .cellSet ih1 ih2 hns
   | withArena _ hns ih => exact .withArena ih hns
-  | withAlloca _ hns ih => exact .withAlloca ih hns
+  | withStackBytes _ hns ih => exact .withStackBytes ih hns
   | withForeignPtr _ _ hns ih1 ih2 => exact .withForeignPtr ih1 ih2 hns
   | arenaAlloc _ ih => exact .arenaAlloc ih
   | scopedRead _ ih => exact .scopedRead ih
@@ -831,7 +831,7 @@ theorem typing_weaken_regions {Ψ R R' Γ e τ}
   | cellGet _ hns ih => exact .cellGet (ih hsub) hns
   | cellSet _ _ hns ih1 ih2 => exact .cellSet (ih1 hsub) (ih2 hsub) hns
   | withArena _ hns ih => exact .withArena (ih hsub) hns
-  | withAlloca _ hns ih => exact .withAlloca (ih hsub) hns
+  | withStackBytes _ hns ih => exact .withStackBytes (ih hsub) hns
   | withForeignPtr _ _ hns ih1 ih2 => exact .withForeignPtr (ih1 hsub) (ih2 hsub) hns
   | arenaAlloc _ ih => exact .arenaAlloc (ih hsub)
   | scopedRead _ ih => exact .scopedRead (ih hsub)
@@ -864,7 +864,7 @@ theorem expr_noRegions_retype {Ψ R R' Γ e τ}
   | cellGet _ hns i => exact .cellGet (i hre) hns
   | cellSet _ _ hns i1 i2 => simp [exprRegions] at hre; exact .cellSet (i1 hre.1) (i2 hre.2) hns
   | withArena _ hns i => exact .withArena (i hre) hns
-  | withAlloca _ hns i => exact .withAlloca (i hre) hns
+  | withStackBytes _ hns i => exact .withStackBytes (i hre) hns
   | withForeignPtr _ _ hns i1 i2 => simp [exprRegions] at hre; exact .withForeignPtr (i1 hre.1) (i2 hre.2) hns
   | arenaAlloc _ i => exact .arenaAlloc (i hre)
   | scopedRead _ i => exact .scopedRead (i hre)
@@ -907,7 +907,7 @@ theorem exprRegions_subst_empty {x v e}
   | cellGet e ih => exact ih he
   | cellSet e1 e2 ih1 ih2 => simp [exprRegions] at he; simp [sSubst, exprRegions, ih1 he.1, ih2 he.2]
   | withArena e ih => exact ih he
-  | withAlloca e ih => exact ih he
+  | withStackBytes e ih => exact ih he
   | withForeignPtr e1 e2 ih1 ih2 => simp [exprRegions] at he; simp [sSubst, exprRegions, ih1 he.1, ih2 he.2]
   | arenaAlloc e ih => exact ih he
   | scopedRead e ih => exact ih he
@@ -952,7 +952,7 @@ theorem sSubst_not_free {x v e} (h : x ∉ sFreeVars e) : sSubst x v e = e := by
   | cellSet e1 e2 ih1 ih2 =>
     simp [sFreeVars] at h; simp [sSubst, ih1 h.1, ih2 h.2]
   | withArena e ih => simp [sSubst, ih h]
-  | withAlloca e ih => simp [sSubst, ih h]
+  | withStackBytes e ih => simp [sSubst, ih h]
   | withForeignPtr e1 e2 ih1 ih2 =>
     simp [sFreeVars] at h; simp [sSubst, ih1 h.1, ih2 h.2]
   | arenaAlloc e ih => simp [sSubst, ih h]
@@ -1013,7 +1013,7 @@ theorem sFreeVars_subst_sub {x v e y} (hv : sFreeVars v = [])
     | inl h1 => exact ⟨Or.inl (ih1 h1).1, (ih1 h1).2⟩
     | inr h2 => exact ⟨Or.inr (ih2 h2).1, (ih2 h2).2⟩
   | withArena e ih => exact ih hy
-  | withAlloca e ih => exact ih hy
+  | withStackBytes e ih => exact ih hy
   | withForeignPtr e1 e2 ih1 ih2 =>
     simp [sSubst, sFreeVars] at hy ⊢
     cases hy with
@@ -1035,7 +1035,7 @@ theorem freeVars_in_ctx {Ψ R Γ e τ} (h : SHasType Ψ R Γ e τ) :
     intro y hy; simp [sFreeVars] at hy
     cases hy with | inl h1 => exact ih1 y h1 | inr h2 => exact ih2 y h2
   | fst _ ih | snd _ ih | cellNew _ _ ih | cellGet _ _ ih
-  | withArena _ _ ih | withAlloca _ _ ih | arenaAlloc _ ih | scopedRead _ ih =>
+  | withArena _ _ ih | withStackBytes _ _ ih | arenaAlloc _ ih | scopedRead _ ih =>
     exact ih
   | scopeFrame _ _ ih =>
     exact ih
@@ -1114,7 +1114,7 @@ theorem typing_weaken_ctx {Ψ R Γ Γ' e τ}
     exact .cellSet (ih1 fun x hx => hagree x (by simp [sFreeVars, hx]))
                    (ih2 fun x hx => hagree x (by simp [sFreeVars, hx])) hns
   | withArena _ hns ih => exact .withArena (ih hagree) hns
-  | withAlloca _ hns ih => exact .withAlloca (ih hagree) hns
+  | withStackBytes _ hns ih => exact .withStackBytes (ih hagree) hns
   | withForeignPtr _ _ hns ih1 ih2 =>
     exact .withForeignPtr (ih1 fun x hx => hagree x (by simp [sFreeVars, hx]))
                           (ih2 fun x hx => hagree x (by simp [sFreeVars, hx])) hns
@@ -1157,7 +1157,7 @@ theorem sSubst_typing {Ψ R Γ x τx v e τ}
   | cellGet _ hns ih => exact .cellGet (ih htv hΓ') hns
   | cellSet _ _ hns ih1 ih2 => exact .cellSet (ih1 htv hΓ') (ih2 htv hΓ') hns
   | withArena _ hns ih => exact .withArena (ih htv hΓ') hns
-  | withAlloca _ hns ih => exact .withAlloca (ih htv hΓ') hns
+  | withStackBytes _ hns ih => exact .withStackBytes (ih htv hΓ') hns
   | withForeignPtr _ _ hns ih1 ih2 => exact .withForeignPtr (ih1 htv hΓ') (ih2 htv hΓ') hns
   | arenaAlloc _ ih => exact .arenaAlloc (ih htv hΓ')
   | scopedRead _ ih => exact .scopedRead (ih htv hΓ')
@@ -1231,7 +1231,7 @@ theorem sSubst_typing {Ψ R Γ x τx v e τ}
           · have ⟨τz, hgx, hnsx⟩ := hc1 x hxin
             simp [sExtend] at hgx
             subst hgx
-            have hvr : exprRegions v = [] := noScoped_value_has_no_regions hv htv hnsx
+            have hvr : exprRegions v = [] := isGlobal_value_has_no_regions hv htv hnsx
             exact exprRegions_subst_empty hvr hc2
           · have hnotb : x ∉ sFreeVars body := by
               intro hmem
@@ -1241,16 +1241,16 @@ theorem sSubst_typing {Ψ R Γ x τx v e τ}
             rw [sSubst_not_free hnotb]
             exact hc2
 
-/-- Store well-typedness: every heap cell holds a closed value of its `NoScoped` type. -/
+/-- Store well-typedness: every heap cell holds a closed value of its `IsGlobal` type. -/
 def StoreWellTyped (Ψ : SStoreTy) (R : List RegionId) (store : List SExpr) : Prop :=
   store.length = Ψ.length ∧
-  ∀ (l : Nat) (τ : STy), Ψ[l]? = some τ → ∃ v, store[l]? = some v ∧ SIsValue v ∧ NoScoped τ ∧ SHasType Ψ R sEmptyCtx v τ
+  ∀ (l : Nat) (τ : STy), Ψ[l]? = some τ → ∃ v, store[l]? = some v ∧ SIsValue v ∧ IsGlobal τ ∧ SHasType Ψ R sEmptyCtx v τ
 
 theorem storeWellTyped_retype {Ψ R R' store} (hs : StoreWellTyped Ψ R store) :
     StoreWellTyped Ψ R' store := by
   refine ⟨hs.1, fun l τ h => ?_⟩
   have ⟨v, hvget, hv, hns, htv⟩ := hs.2 l τ h
-  have hnr : exprRegions v = [] := noScoped_value_has_no_regions hv htv hns
+  have hnr : exprRegions v = [] := isGlobal_value_has_no_regions hv htv hns
   exact ⟨v, hvget, hv, hns, value_noRegions_retype hv htv hnr⟩
 
 /-- Well-typed expressions NEVER commit a dangling scoped-pointer access! -/
@@ -1280,7 +1280,7 @@ theorem wellTyped_not_dangling {Ψ R Γ e τ}
   | cellSetL _ ih => cases ht with | cellSet h1 _ _ => exact ih h1
   | cellSetR _ _ ih => cases ht with | cellSet _ h2 _ => exact ih h2
   | withArena _ ih => cases ht with | withArena h _ => exact ih h
-  | withAlloca _ ih => cases ht with | withAlloca h _ => exact ih h
+  | withStackBytes _ ih => cases ht with | withStackBytes h _ => exact ih h
   | withForeignL _ ih => cases ht with | withForeignPtr h1 _ _ => exact ih h1
   | withForeignR _ _ ih => cases ht with | withForeignPtr _ h2 _ => exact ih h2
   | arenaAlloc _ ih => cases ht with | arenaAlloc h => exact ih h
@@ -1431,16 +1431,16 @@ theorem scoped_preservation {Ψ R st st' e e' τ}
       have hare : SHasType Ψ (st₀.nextRegion :: R₀) sEmptyCtx (.arenaRef st₀.nextRegion) .arena := .arenaRef List.mem_cons_self
       exact ⟨Ψ, sStoreExtends_refl Ψ,
              .scopeFrame (sSubst_typing (.arenaRef st₀.nextRegion) hare hbody') hns, hs⟩
-  | withAllocaCong _ ih =>
+  | withStackBytesCong _ ih =>
     cases hcfg1; cases hcfg2
-    cases ht with | withAlloca h hns =>
+    cases ht with | withStackBytes h hns =>
       have ⟨Ψ', hext, h', hs'⟩ := ih h hs rfl rfl
-      exact ⟨Ψ', hext, .withAlloca h' hns, hs'⟩
-  | @withAllocaEnter R₀ st₀ m x τx body =>
+      exact ⟨Ψ', hext, .withStackBytes h' hns, hs'⟩
+  | @withStackBytesEnter R₀ st₀ m x τx body =>
     cases hcfg1; cases hcfg2
-    cases ht with | withAlloca h hns => cases h with | lam hbody _ =>
+    cases ht with | withStackBytes h hns => cases h with | lam hbody _ =>
       have hbody' := typing_weaken_regions (R' := st₀.nextRegion :: R₀) (fun _ hr => List.mem_cons_of_mem _ hr) hbody
-      have hsc : SHasType Ψ (st₀.nextRegion :: R₀) sEmptyCtx (.scopedRef st₀.nextRegion) .scopedPtr := .scopedRef List.mem_cons_self
+      have hsc : SHasType Ψ (st₀.nextRegion :: R₀) sEmptyCtx (.scopedRef st₀.nextRegion) .localPtr := .scopedRef List.mem_cons_self
       exact ⟨Ψ, sStoreExtends_refl Ψ,
              .scopeFrame (sSubst_typing (.scopedRef st₀.nextRegion) hsc hbody') hns, hs⟩
   | withForeignL _ ih =>
@@ -1457,7 +1457,7 @@ theorem scoped_preservation {Ψ R st st' e e' τ}
     cases hcfg1; cases hcfg2
     cases ht with | withForeignPtr _ h2 hns => cases h2 with | lam hbody _ =>
       have hbody' := typing_weaken_regions (R' := st₀.nextRegion :: R₀) (fun _ hr => List.mem_cons_of_mem _ hr) hbody
-      have hsc : SHasType Ψ (st₀.nextRegion :: R₀) sEmptyCtx (.scopedRef st₀.nextRegion) .scopedPtr := .scopedRef List.mem_cons_self
+      have hsc : SHasType Ψ (st₀.nextRegion :: R₀) sEmptyCtx (.scopedRef st₀.nextRegion) .localPtr := .scopedRef List.mem_cons_self
       exact ⟨Ψ, sStoreExtends_refl Ψ,
              .scopeFrame (sSubst_typing (.scopedRef st₀.nextRegion) hsc hbody') hns, hs⟩
   | arenaAllocCong _ ih =>
@@ -1486,7 +1486,7 @@ theorem scoped_preservation {Ψ R st st' e e' τ}
   | scopeFrameExit hv =>
     cases hcfg1; cases hcfg2
     cases ht with | scopeFrame htv hns =>
-      have hnr : exprRegions _ = [] := noScoped_value_has_no_regions hv htv hns
+      have hnr : exprRegions _ = [] := isGlobal_value_has_no_regions hv htv hns
       exact ⟨Ψ, sStoreExtends_refl Ψ, value_noRegions_retype hv htv hnr, hs⟩
 
 /-- Multi-step helper for `scoped_no_dangling_access`. -/
@@ -1589,14 +1589,97 @@ theorem parTabulate_chunks_cover {n workers i : Nat}
 /-- Combined Data-Race Freedom for `parTabulate`:
     1. Output writes by distinct workers are strictly disjoint (`parTabulate_chunks_disjoint`);
     2. Every captured value (including `ImmArray τ` with `SIsSend τ`) satisfies `SIsSend`
-       and hence `NoScoped` (zero mutable `Cell` or `ScopedPtr` sharing across workers). -/
+       and hence `IsGlobal` (zero mutable `Cell` or `local Ptr` sharing across workers). -/
 theorem parTabulate_data_race_free {n workers : Nat} {capTy elemTy : STy}
     (hcap : SIsSend capTy) (helem : SIsSend elemTy) :
     (∀ w1 w2 i, w1 ≠ w2 → ¬ (WorkerOwnsIndex n workers w1 i ∧ WorkerOwnsIndex n workers w2 i)) ∧
-    NoScoped capTy ∧
+    IsGlobal capTy ∧
     SIsSend (.immArray elemTy) :=
   ⟨fun _ _ _ hne ⟨h1, h2⟩ => parTabulate_chunks_disjoint hne h1 h2,
-   isSend_implies_noScoped hcap,
+   isSend_implies_isGlobal hcap,
    (immArray_send_iff elemTy).mpr helem⟩
+
+
+/-! ## Part 5: Wave 2b Verified Decision Kernels (`autoBorrowLocalPtrAllowed` & `globalBoundRetainsResidual`) -/
+
+/-- Exact mirror of `autoBorrowLocalPtrAllowed` in `src/ast.sdr`:
+    auto-borrow from `ForeignPtr` triggers iff the parameter carries `local` mode
+    and its stripped inner type unwraps to `Ptr` (global `Ptr` never silently auto-borrows). -/
+def autoBorrowLocalPtrAllowed (paramIsLocal paramInnerIsPtr argInnerIsForeignPtr : Bool) : Bool :=
+  paramIsLocal && paramInnerIsPtr && argInnerIsForeignPtr
+
+theorem autoBorrowLocalPtrAllowed_requires_local (pPtr aFp : Bool) :
+    autoBorrowLocalPtrAllowed false pPtr aFp = false := rfl
+
+theorem autoBorrowLocalPtrAllowed_iff (pLoc pPtr aFp : Bool) :
+    autoBorrowLocalPtrAllowed pLoc pPtr aFp = true ↔
+      (pLoc = true ∧ pPtr = true ∧ aFp = true) := by
+  cases pLoc <;> cases pPtr <;> cases aFp <;> simp [autoBorrowLocalPtrAllowed]
+
+/-- Exact mirror of `globalBoundRetainsResidual` in `src/ast.sdr`:
+    `$builtin.Cap($Global, v)` residual obligations are retained iff `maxDepth = 0`,
+    `keepGlobalResidual = true`, and `v` is not already a global-default mode variable. -/
+def globalBoundRetainsResidual (maxDepth : Nat) (keepGlobalResidual isGlobalDefaultMode : Bool) : Bool :=
+  (maxDepth == 0) && keepGlobalResidual && !isGlobalDefaultMode
+
+theorem globalBoundRetainsResidual_pos_depth {d : Nat} (hd : d > 0) (k g : Bool) :
+    globalBoundRetainsResidual d k g = false := by
+  cases d with
+  | zero => omega
+  | succ _ => rfl
+
+theorem globalBoundRetainsResidual_iff (d : Nat) (k g : Bool) :
+    globalBoundRetainsResidual d k g = true ↔ (d = 0 ∧ k = true ∧ g = false) := by
+  cases d <;> cases k <;> cases g <;> simp [globalBoundRetainsResidual]
+
+/-- Exact mirror of `modeSplitApplies` in `src/ast.sdr`:
+    mode-wrapper splitting (`$Mode m T` vs implicit `$Global`) applies iff at least one side
+    carries an explicit mode wrapper and neither side is an unsolved value type variable. -/
+def modeSplitApplies (aHasMode bHasMode aIsUnsolvedValVar bIsUnsolvedValVar : Bool) : Bool :=
+  (aHasMode || bHasMode) && !aIsUnsolvedValVar && !bIsUnsolvedValVar
+
+theorem modeSplitApplies_blocks_unsolved_lhs (aM bM bV : Bool) :
+    modeSplitApplies aM bM true bV = false := by
+  cases aM <;> cases bM <;> cases bV <;> rfl
+
+theorem modeSplitApplies_blocks_unsolved_rhs (aM bM aV : Bool) :
+    modeSplitApplies aM bM aV true = false := by
+  cases aM <;> cases bM <;> cases aV <;> rfl
+
+theorem modeSplitApplies_iff (aM bM aV bV : Bool) :
+    modeSplitApplies aM bM aV bV = true ↔
+      ((aM = true ∨ bM = true) ∧ aV = false ∧ bV = false) := by
+  cases aM <;> cases bM <;> cases aV <;> cases bV <;> simp [modeSplitApplies]
+
+/-- Transitivity of mode-polymorphic projection flow across first-class alias and HOF
+    flow-cloning chains (`srcDepth ⊑ paramMode ⊑ sharedMode ⊑ retMode ⊑ dstDepth`):
+    instantiating and passing a mode-polymorphic projection such as `sys.ffi.offset`
+    preserves lexical depth containment without escaping to shallower scopes or `global`. -/
+theorem modePolyProjection_preserves_depth {bSrc bParam bShared bRet bDst : LocalDepth}
+    (h1 : LocalDepthSub bSrc bParam)
+    (h2 : LocalDepthSub bParam bShared)
+    (h3 : LocalDepthSub bShared bRet)
+    (h4 : LocalDepthSub bRet bDst) :
+    LocalDepthSub bSrc bDst :=
+  localDepthSub_trans (localDepthSub_trans (localDepthSub_trans h1 h2) h3) h4
+
+/-- Exact mirror of `cloneModeAllocatesFresh` in `src/ast.sdr`:
+    `cloneForFlowRec` allocates a fresh mode variable iff polarity is non-invariant
+    and we are not preserving a concrete `local` mode inside a contravariant arrow parameter. -/
+def cloneModeAllocatesFresh (capPol : Int) (inArrParam isConcreteLocal : Bool) : Bool :=
+  (capPol != 0) && !(inArrParam && (capPol < 0) && isConcreteLocal)
+
+theorem cloneModeAllocatesFresh_invariant (inArr isLoc : Bool) :
+    cloneModeAllocatesFresh 0 inArr isLoc = false := rfl
+
+theorem cloneModeAllocatesFresh_preserves_arr_param_local {capPol : Int} (hneg : capPol < 0) :
+    cloneModeAllocatesFresh capPol true true = false := by
+  have hlt : decide (capPol < 0) = true := decide_eq_true hneg
+  simp [cloneModeAllocatesFresh, hlt]
+
+theorem cloneModeAllocatesFresh_non_arr_param {capPol : Int} (hne : capPol ≠ 0) (isLoc : Bool) :
+    cloneModeAllocatesFresh capPol false isLoc = true := by
+  have hne_b : (capPol != 0) = true := by simp [hne]
+  simp [cloneModeAllocatesFresh, hne_b]
 
 end CoreSidra.Scoped

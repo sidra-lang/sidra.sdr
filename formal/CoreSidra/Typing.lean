@@ -95,7 +95,6 @@ inductive TySub : Ty → Ty → Prop where
   | char : TySub .char .char
   | str : TySub .str .str
   | ptr : TySub .ptr .ptr
-  | scopedPtr : TySub .scopedPtr .scopedPtr
   | foreignPtr : TySub .foreignPtr .foreignPtr
   | atomicInt : TySub .atomicInt .atomicInt
   | tuple {ts1 ts2 : List Ty} : TyListSub ts1 ts2 → TySub (.tuple ts1) (.tuple ts2)
@@ -126,7 +125,7 @@ end
 /-! ## Coinductive `IsSend` Predicate (Supporting Recursive ADTs & `!Send`-State Actors) -/
 
 /- One-step `Send` membership relative to a candidate set `S` of `Send` ADTs.
-   - `Ty.cell _`, `Ty.mutArray _`, `Ty.ptr`, `Ty.scopedPtr`, `Ty.foreignPtr`,
+   - `Ty.cell _`, `Ty.mutArray _`, `Ty.ptr`, `Ty.foreignPtr`,
      and `Ty.fn .local _ _` have NO constructors (`!Send`, matching `src/infer.sdr`).
    - `Ty.mvar t`, `Ty.chan t`, `Ty.task t`, and `Ty.immArray t` require `TySendIn S t`.
    - `Ty.actor s` is unconditionally `Send` even when `s` is `!Send` (e.g. `Cell`!),

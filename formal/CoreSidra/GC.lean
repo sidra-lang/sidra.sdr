@@ -105,7 +105,6 @@ def flattenTyWords : Ty → List Bool
   | .bool => [false]
   | .char => [false]
   | .ptr => [false]
-  | .scopedPtr => [false]
   | .simd128 _ => [false, false]
   | .simd256 _ => [false, false, false, false]
   | .tuple ts => flattenTyListWords ts
@@ -1853,7 +1852,6 @@ def abiTypeSizeAlignCached (unboxedSet : List Ident) (cache : AbiLayoutCache) : 
   | .float32 => some (4, 4)
   | .int64 => some (8, 8)
   | .float => some (8, 8)
-  | .scopedPtr => some (8, 8)
   | .simd128 _ => some (16, 8)
   | .simd256 _ => some (32, 8)
   | .tuple elems => abiStructSizeAlignCached unboxedSet cache elems
@@ -1891,7 +1889,7 @@ mutual
 def abiTypePtrOffsetsCached (unboxedSet : List Ident) (cache : AbiLayoutCache) :
     Ty → Nat → Option (List Nat)
   | .void, _ | .bool, _ | .char, _ | .int, _ | .int64, _ | .float, _ | .float32, _
-  | .scopedPtr, _ | .simd128 _, _ | .simd256 _, _ => some []
+  | .simd128 _, _ | .simd256 _, _ => some []
   | .tuple fields, offset => abiFieldPtrOffsetsCached unboxedSet cache fields offset
   | .adt name, offset =>
     if !(unboxedSet.contains name) then some [offset]
@@ -1926,7 +1924,6 @@ private def abiCollectOverlapLeavesCached (unboxedSet : List Ident) (cache : Abi
   | .int => some (some [.scalar 8 8])
   | .int64 => some (some [.scalar 8 8])
   | .float => some (some [.scalar 8 8])
-  | .scopedPtr => some (some [.scalar 8 8])
   | .simd128 _ => some (some [.scalar 16 8])
   | .simd256 _ => some (some [.scalar 32 8])
   | .tuple es => abiCollectOverlapLeavesListCached unboxedSet cache es

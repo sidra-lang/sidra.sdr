@@ -31,10 +31,10 @@ Light as ML on the surface; exact to the metal underneath:
 - **Tiered Algebraic Effects**: Declare `effect` interfaces and handle them with `match ... { effect Op(...) -> ... }` or `reify { ... }`. Compiles in three layers: L1 tail-resumptive Evidence Passing, L2 zero-heap abortive unwinding with `defer`, and L3 one-shot Fibers / multi-shot Selective CPS.
 - **Hindley-Milner + Open Concepts**: Full type inference, algebraic data types, Maranget exhaustive pattern matching, `pub opaque data` boundaries, multi-parameter Concepts with functional dependencies, and zero-keyword structural `Generic` deriving (`data Shape { ... } : Eq, Ord`).
 - **Compile-Time Race Freedom & M:N Fibers**: Coinductive `Send` checking and closure capture-mode constraints (`->[Send]`) govern M:N stackful fibers, structured `FiberScope` cancellation, `Task`s, `Actor`s, `MVar`/`Chan`, and portable `Simd n e` vectors (`std.conc`), plus deterministic virtual-clock simulation (`std.conc.sim`).
-- **Zero-Copy Scoped Regions & Exact GC**: `ForeignPtr` and `ScopedPtr` enforce deterministic FFI/stack-scratch lifetimes statically. 2-phase interprocedural escape analysis promotes non-escaping `Cell`s to the stack; escaping objects use a pure-Sidra generational bitmap GC with a 256 KB TLAB nursery and 31 size classes.
+- **Zero-Copy Scoped Regions & Exact GC**: `ForeignPtr` and erased `local` modes (`local Ptr`, `local stackBytes`, `local cell`, `local[m] T`) enforce deterministic FFI/stack-scratch lifetimes statically. 2-phase interprocedural escape analysis promotes non-escaping `Cell`s to the stack; escaping objects use a pure-Sidra generational bitmap GC with a 256 KB TLAB nursery and 31 size classes.
 - **Zero-Server Package Manager**: Dependencies are addressed by Git URL (or `$SIDRA_INDEX`), resolved deterministically with **Minimal Version Selection (MVS)**, and pinned by SHA-256 in `sidra.lock`.
 - **Agent-Native Tooling**: Built-in `sidra guide`, `sidra doc` (text/JSON/HTML), `sidra check --json`, `sidra fmt`, `sidra repl`, `sidra lsp`, and compact 1D diagnostics (`file:line:col: error[kind]: ...`).
-- **Machine-Checked Core**: All 22 `CoreSidra` modules in **Lean 4** (`v4.36.0`, `formal/`) prove type safety, data-race freedom, exhaustiveness, stack-escape safety, `$Scoped` regions, generational GC invariants, VCG soundness & `--verified-opt` elision (`VCG.lean`), higher-order optimization & positional loop specialization (`OptSoundness.lean`), model-level Core IR rewrite soundness & red-line counterexamples under explicit preconditions (`PassSoundness.lean`), and freestanding layout / 64-bit unsigned VM & budget arithmetic (`FreestandingLayout.lean`) with **zero `sorry`s**, alongside in-place `verified def` kernels (18 in `src/`, 20 in `runtime/src/`, and 276 across `stdlib/`).
+- **Machine-Checked Core**: All 22 `CoreSidra` modules in **Lean 4** (`v4.36.0`, `formal/`) prove type safety, data-race freedom, exhaustiveness, stack-escape safety, `Send × local` scoped regions, generational GC invariants, VCG soundness & `--verified-opt` elision (`VCG.lean`), higher-order optimization & positional loop specialization (`OptSoundness.lean`), model-level Core IR rewrite soundness & red-line counterexamples under explicit preconditions (`PassSoundness.lean`), and freestanding layout / 64-bit unsigned VM & budget arithmetic (`FreestandingLayout.lean`) with **zero `sorry`s**, alongside in-place `verified def` kernels (18 in `src/`, 20 in `runtime/src/`, and 276 across `stdlib/`).
 
 ---
 
@@ -87,7 +87,7 @@ The official website, guides, API reference, and live playground are published a
 
 | Document | Description |
 | --- | --- |
-| [**Language Specification**](docs/SPEC.md) | Complete normative reference for syntax, types, algebraic effects, Concepts, `NoScoped` regions, `Send` concurrency, FFI, and `sidra.toml` |
+| [**Language Specification**](docs/SPEC.md) | Complete normative reference for syntax, types, algebraic effects, Concepts, `local` scoped regions, `Send` concurrency, FFI, and `sidra.toml` |
 | [**Getting Started**](docs/GETTING_STARTED.md) | Installation, script mode, projects, and a hands-on tour of Sidra |
 | [**Packages & Targets**](docs/PACKAGES_AND_TARGETS.md) | Decentralized Git/MVS packages, `sidra.local.toml`, `[[target.native.when]]`, `wasm-gc`, `js`, `ios`/`ios-sim`, and Apple `.app`/`.appex` bundles |
 | [**Debugging Guide**](docs/DEBUGGING.md) | DWARF debug builds (`-g`), LLDB formatters (`sidra_lldb.py`), GDB, and VS Code CodeLLDB setup |
@@ -107,7 +107,7 @@ The official website, guides, API reference, and live playground are published a
 | `src/parser.sdr` | `parsec`-based parser, `for..in`, `boundary`/`exit`, `defer`, `effect`/`reify`, `Cell` sugar (`cell`/`@`/`<-`), destructuring `let..else`, `??`, script mode, and `?` desugaring |
 | `src/diag.sdr` | Compact 1D span diagnostics (`file:line:col: error[kind]: ...` + `near:` + `hint:`) |
 | `src/loader.sdr` | Path-as-module explicit `use` loader, sibling umbrella modules, hermetic package scoping, and Orphan Rule checking |
-| `src/infer.sdr` (`src/infer/`) | HM type inference, unification, open Concepts/Instances & default methods, `Generic` deriving, effect rows, `NoScoped` & `Send` checking, and Maranget exhaustiveness |
+| `src/infer.sdr` (`src/infer/`) | HM type inference, unification, open Concepts/Instances & default methods, `Generic` deriving, effect rows, `Send × local` mode checking, and Maranget exhaustiveness |
 | `src/verify.sdr` (`src/verify/`, `src/smt.sdr`) | Z3/Bitwuzla-backed SMT static contract & safety verifier (`requires`/`ensures`/`invariant`/`decreases`/`assert`, `--verified-opt`) |
 | `src/builtins.sdr` | Shared compiler builtin & intrinsic registry |
 | `src/core.sdr` (`src/core/`) | K-conversion, `core/boundary.sdr`, `core/effects.sdr` (L1/L2/L3-Fiber/L3-CPS lowering & `--report-effects`), lambda lifting, monomorphization, static Concept dispatch, HOF specialization, and 2-phase escape analysis |

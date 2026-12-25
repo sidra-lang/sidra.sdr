@@ -105,7 +105,7 @@ e_expr = run_ceiling(cur_b.replace(desc_anchor, desc_anchor + '    bd(BiProbe, "
 assert any("Unrecognized `builtinDescs()`" in e and "1 + 32" in e for e in e_expr), e_expr
 
 e_lit = run_ceiling(cur_b.replace(desc_anchor, desc_anchor + '    bd(BiProbe, "probe", "Int -> Int", 0, 33),\n', 1))
-assert any("251" in e for e in e_lit) and any("38" in e for e in e_lit), e_lit
+assert any("232" in e for e in e_lit) and any("38" in e for e in e_lit), e_lit
 
 alias_anchor = "def builtinAliases(): List (String, String) = [\n"
 e_alias = run_ceiling(cur_b.replace(alias_anchor, alias_anchor + "    badAliasEntry(),\n", 1))

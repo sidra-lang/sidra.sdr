@@ -97,7 +97,7 @@ def (Base a) => needBase(x: a): Int = 1
 def (Derived a) => useDerivedAsBase(x: a): Int = needBase(x)
 
 def runPodFn(f: Int ->[Pod] Int, x: Int): Int = f(x)
-def runSendFn(f: Int ->[Send, NoScoped] Int, x: Int): Int = f(x)
+def runSendFn(f: Int ->[Send, Pod] Int, x: Int): Int = f(x)
 def (Pod c) => runPolyCap(f: Int ->[c] Int, x: Int): Int = f(x)
 
 def gConst: Int = 7
@@ -444,7 +444,7 @@ instance !Pod String
 
 pub def applyPod(f: Int ->[Pod] Int, x: Int): Int = f(x)
 
-pub def applyBoth(f: Int ->[Send, NoScoped] Int, x: Int): Int = f(x)
+pub def applyBoth(f: Int ->[Send, Pod] Int, x: Int): Int = f(x)
 
 pub def (Pod c) => applyPoly(f: Int ->[c] Int, x: Int): Int = f(x)
 
@@ -464,8 +464,8 @@ if ! grep -q "instance !Pod String" "$TMP_DIR/fmt1.sdr"; then
     echo "FAIL [fmt_neg_instance]: missing 'instance !Pod String'" >&2
     exit 1
 fi
-if ! grep -q "Int ->\[Send, NoScoped\] Int" "$TMP_DIR/fmt1.sdr"; then
-    echo "FAIL [fmt_arrow_caps]: missing 'Int ->[Send, NoScoped] Int'" >&2
+if ! grep -q "Int ->\[Send, Pod\] Int" "$TMP_DIR/fmt1.sdr"; then
+    echo "FAIL [fmt_arrow_caps]: missing 'Int ->[Send, Pod] Int'" >&2
     exit 1
 fi
 if ! grep -q "y -> \[y, y + 1\]" "$TMP_DIR/fmt1.sdr"; then
@@ -517,7 +517,7 @@ def main(): Void =
         ()
     })
 EOF
-assert_check_err "eco_hkt_mode_adt_scoped_bad" "$TMP_DIR/eco_hkt_mode_adt_scoped_bad.sdr" "NoScoped"
+assert_check_err "eco_hkt_mode_adt_scoped_bad" "$TMP_DIR/eco_hkt_mode_adt_scoped_bad.sdr" "local"
 
 cat > "$TMP_DIR/eco_hkt_mode_adt_send_bad.sdr" << 'EOF'
 use std.conc.{spawn, await}
@@ -567,7 +567,8 @@ assert_check_err "eco_plain_cb_spawn_bad" "$TMP_DIR/eco_plain_cb_spawn_bad.sdr" 
 
 cat > "$TMP_DIR/eco_explicit_cap_missing_send_bad.sdr" << 'EOF'
 use std.conc.{spawn, await}
-pub def (NoScoped c) => runWorker(isStopping: () ->[c] Bool): Int = {
+pub auto concept Pod a {}
+pub def (Pod c) => runWorker(isStopping: () ->[c] Bool): Int = {
     let t = spawn(() -> if (isStopping()) 1 else 0);
     await(t)
 }
@@ -693,7 +694,7 @@ run_sdri_parity_case "noscoped_param" \
     'pub def store(f: () -> Int): Void = { let c = cell f; () }' \
     'use sys.ffi.{withStack, readI64Le}\nuse lib.store\ndef main(): Void = { let _ = withStack(8, p -> store(() -> 1)); () }' \
     'use sys.ffi.{withStack, readI64Le}\nuse lib.store\ndef main(): Void = { let _ = withStack(8, p -> store(() -> readI64Le(p, 0))); () }' \
-    "NoScoped"
+    "local"
 
 # P1-2: Specialized negative instances & superclasses must not be bypassed by premature generic reduction
 cat > "$TMP_DIR/r1_p1_2_sendNeg.sdr" << 'EOF'
@@ -880,14 +881,7 @@ def main(): Void = ()
 EOF
 assert_check_err "r1_p1_6_shadowBare" "$TMP_DIR/r1_p1_6_shadowBare.sdr" "Cannot redefine built-in prelude concept 'Send'"
 
-# P1-7: Safety-critical built-in auto concepts (`Send`, `NoScoped`) disallow user positive instances
-cat > "$TMP_DIR/r1_p1_7_safetyNoScoped.sdr" << 'EOF'
-data Wrap(ScopedPtr)
-instance NoScoped Wrap
-def main(): Void = ()
-EOF
-assert_check_err "r1_p1_7_safetyNoScoped" "$TMP_DIR/r1_p1_7_safetyNoScoped.sdr" "Cannot define explicit positive instance for safety-critical built-in auto concept 'NoScoped'"
-
+# P1-7: Safety-critical built-in auto concept (`Send`) disallows user positive instances
 cat > "$TMP_DIR/r1_p1_7_safetySend.sdr" << 'EOF'
 data Wrap(Cell Int)
 instance Send Wrap
@@ -979,7 +973,7 @@ run_sdri_parity_case "two_cb_noscoped_first" \
     'pub def both(f: () -> Int, g: () -> Int): () -> Int = () -> f() + g()' \
     'use sys.ffi.{withStack, readI64Le}\nuse lib.both\ndef main(): Void = { let _ = withStack(8, p -> both(() -> 1, () -> 2)); () }' \
     'use sys.ffi.{withStack, readI64Le}\nuse lib.both\ndef main(): Void = { let _ = withStack(8, p -> both(() -> readI64Le(p, 0), () -> 1)); () }' \
-    "NoScoped"
+    "local"
 
 # P1-2: Structural derivation of sub-auto-concept verifies conditional superclass positive instance premises
 cat > "$TMP_DIR/r2_p1_2_supVia.sdr" << 'EOF'
@@ -1666,7 +1660,7 @@ for kind in A U; do
                         ;;
                     F)
                         if [ "$kind" = "A" ]; then
-                            echo 'def fwd(p: ScopedPtr): Void = setter(() -> readI64Le(p, 0))'
+                            echo 'def fwd(p: local Ptr): Void = setter(() -> readI64Le(p, 0))'
                         else
                             echo 'def fwd(p) = setter(() -> readI64Le(p, 0))'
                         fi
@@ -1674,8 +1668,8 @@ for kind in A U; do
                 esac
             done
         } > "$f"
-        assert_check_err_jobs "r4_${kind}setter_${ord}" "$f" "NoScoped" 1
-        assert_check_err_jobs "r4_${kind}setter_${ord}" "$f" "NoScoped" 4
+        assert_check_err_jobs "r4_${kind}setter_${ord}" "$f" "local" 1
+        assert_check_err_jobs "r4_${kind}setter_${ord}" "$f" "local" 4
     done
 done
 
@@ -1901,8 +1895,8 @@ def main(): Void = {
     ()
 }
 EOF
-assert_check_err_jobs "r4_slot_scoped_top" "$TMP_DIR/r4_slot_scoped_top.sdr" "NoScoped" 1
-assert_check_err_jobs "r4_slot_scoped_top" "$TMP_DIR/r4_slot_scoped_top.sdr" "NoScoped" 4
+assert_check_err_jobs "r4_slot_scoped_top" "$TMP_DIR/r4_slot_scoped_top.sdr" "local" 1
+assert_check_err_jobs "r4_slot_scoped_top" "$TMP_DIR/r4_slot_scoped_top.sdr" "local" 4
 
 cat > "$TMP_DIR/r4_slot_scoped_local.sdr" << 'EOF'
 use sys.ffi.{withStack, readI64Le}
@@ -1912,8 +1906,8 @@ def main(): Void = {
     ()
 }
 EOF
-assert_check_err_jobs "r4_slot_scoped_local" "$TMP_DIR/r4_slot_scoped_local.sdr" "NoScoped" 1
-assert_check_err_jobs "r4_slot_scoped_local" "$TMP_DIR/r4_slot_scoped_local.sdr" "NoScoped" 4
+assert_check_err_jobs "r4_slot_scoped_local" "$TMP_DIR/r4_slot_scoped_local.sdr" "local" 1
+assert_check_err_jobs "r4_slot_scoped_local" "$TMP_DIR/r4_slot_scoped_local.sdr" "local" 4
 
 # 12.4 Multi-module `.sdri` cold vs warm parity for forward callbacks & mutable slots
 run_sdri_parity_case "r4_fwd_cb_via_inst" \
@@ -4582,11 +4576,12 @@ assert_build_err_jobs "r15_p1_2_arrow_rs_bad" "$TMP_DIR/r15_p1_2_arrow_rs_bad.sd
 
 # 23.3 P1-3: Explicit arrow capability annotations in Pass 1 preSeedRawAdtKinds
 cat > "$TMP_DIR/r15_p1_3_arrow_send_opt_ok.sdr" << 'EOF'
+auto concept Pod a {}
 type K1 = H1 Option
 type K2 = H2 Option
 type K3 = H3 Option
 data H1 f { x: () ->[Send] f Int }
-data H2 f { x: () ->[Send, NoScoped] f Int }
+data H2 f { x: () ->[Send, Pod] f Int }
 data H3 f { x: (f Int) ->[Send] Int }
 def id(a: K1, b: K2, c: K3): (K1, K2, K3) = (a, b, c)
 def main(): Void = ()
@@ -4690,10 +4685,11 @@ assert_check_ok_jobs "r16_p1_1_send_init_ok" "$TMP_DIR/r16_p1_1_send_init_ok.sdr
 assert_check_ok_jobs "r16_p1_1_send_init_ok" "$TMP_DIR/r16_p1_1_send_init_ok.sdr" 4
 
 cat > "$TMP_DIR/r16_p1_1_send_wrap_rev_ok.sdr" << 'EOF'
+auto concept Pod a {}
 data Root { x: Wrap P }
 data Wrap h { w: App h }
 data App h { x: h Cell }
-data P g { x: g (() ->[Send, NoScoped] Int) }
+data P g { x: g (() ->[Send, Pod] Int) }
 def v: Root = Root { x: Wrap { w: App { x: P { x: cell (() -> 3) } } } }
 def main(): Void = ()
 EOF
@@ -4874,31 +4870,25 @@ def main(): Void = {
     ()
 }
 EOF
-assert_check_err "s2_mmap_noscoped_bad" "$TMP_DIR/s2_mmap_noscoped_bad.sdr" "violates 'NoScoped'"
-OUT_MMAP=$("$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/s2_mmap_noscoped_bad.sdr" 2>&1 || true)
-if ! printf '%s' "$OUT_MMAP" | grep -q "'sys.fs.Mmap'"; then
-    echo "FAIL [s2_mmap_noscoped_bad_name]: expected Mmap in diagnostic, got: $OUT_MMAP" >&2
-    exit 1
-fi
-PASS=$((PASS + 1))
+assert_check_err "s2_mmap_noscoped_bad" "$TMP_DIR/s2_mmap_noscoped_bad.sdr" "local"
 
-# 2. `instance !Send (Vec a)` does NOT weaken `NoScoped` element checks on `Vec ScopedPtr`
+# 2. `instance !Send (Vec a)` does NOT weaken `local` escape checks on `Vec`
 cat > "$TMP_DIR/s2_vec_scoped_bad.sdr" << 'EOF'
 use std.vec.{Vec, vecNew, vecPush}
 use sys.ffi.withStack
 def main(): Void = {
     let _ = withStack(16, sp -> {
-        let v: Vec ScopedPtr = vecNew();
+        let v: Vec Ptr = vecNew();
         vecPush(v, sp);
         0
     });
     ()
 }
 EOF
-assert_check_err "s2_vec_scoped_bad" "$TMP_DIR/s2_vec_scoped_bad.sdr" "violates 'NoScoped'"
+assert_check_err "s2_vec_scoped_bad" "$TMP_DIR/s2_vec_scoped_bad.sdr" "local"
 
 # 3. `sidra doc` surfaces explicit negative instances on opaque stdlib modules
-for pair in "std.vec:instance !Send (Vec a)" "std.map:instance !Send (Map k v)" "std.map:instance !Send Interner" "std.bytes:instance !Send Bytes" "std.sha256:instance !Send Sha256" "sys.poll:instance !Send PollEvents" "sys.fs:instance !NoScoped Mmap"; do
+for pair in "std.vec:instance !Send (Vec a)" "std.map:instance !Send (Map k v)" "std.map:instance !Send Interner" "std.bytes:instance !Send Bytes" "std.sha256:instance !Send Sha256" "sys.poll:instance !Send PollEvents"; do
     mod="${pair%%:*}"
     want="${pair#*:}"
     DOC_OUT=$("$SIDRA_BIN" doc "$mod" 2>&1)
@@ -4909,17 +4899,15 @@ for pair in "std.vec:instance !Send (Vec a)" "std.map:instance !Send (Map k v)" 
     PASS=$((PASS + 1))
 done
 
-# 4. `actorSpawn` (and underlying `__concActorSpawn`) enforces `NoScoped s`
+# 4. `actorSpawn` (and underlying `__concActorSpawn`) rejects `local` state
 cat > "$TMP_DIR/s2_actor_scoped_bad.sdr" << 'EOF'
 use std.conc.actorSpawn
-data LocalToken { id: Int }
-instance !NoScoped LocalToken
 def main(): Void = {
-    let _ = actorSpawn(() -> LocalToken { id: 1 });
+    let _ = actorSpawn(() -> local stackBytes(8));
     ()
 }
 EOF
-assert_check_err "s2_actor_scoped_bad" "$TMP_DIR/s2_actor_scoped_bad.sdr" "violates 'NoScoped'"
+assert_check_err "s2_actor_scoped_bad" "$TMP_DIR/s2_actor_scoped_bad.sdr" "local"
 
 # 5. Mono polymorphic seeding handles user `auto concept` + `instance !MyAuto Int` cleanly
 cat > "$TMP_DIR/s2_mono_seed_auto.sdr" << 'EOF'

@@ -87,7 +87,7 @@ def check_cli_coverage(errors: list[str]) -> None:
             errors.append(f"CLI subcommand `sidra {sc}` is not documented in AGENT_GUIDE.md.")
 
 
-MAX_PRELUDE_PRIMS = 250
+MAX_PRELUDE_PRIMS = 231
 MAX_ACTIVE_PRELUDE_PRIMS = 37
 
 

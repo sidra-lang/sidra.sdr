@@ -815,7 +815,7 @@ fi
 echo "PASS [differential_semantics]: native binary == Lean small-step --eval ($LEAN_DIFF_OUT)"
 
 # 9. Full-spectrum Core translation validation: Int64, Float, Float32, Char, MutArray,
-#    ForeignPtr/ScopedPtr FFI, pattern guards, global Cell, while+`?`, and shadowed param Cell
+#    ForeignPtr/local Ptr FFI, pattern guards, global Cell, while+`?`, and shadowed param Cell
 cat > "$TMP_DIR/full_ext.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
@@ -881,7 +881,7 @@ EOF
 
 # 10. Full Language-Surface E2E Suite Translation Validation:
 #     Extract every positive standalone `.sdr` test program from `tests/run_tests.sh`
-#     (covering HKT, FunDeps, MTL, generic derive, Float32, Ptr/ScopedPtr/ForeignPtr,
+#     (covering HKT, FunDeps, MTL, generic derive, Float32, Ptr/ForeignPtr,
 #     ImmArray/parTabulate, extern data structs, cFnPtr, radix/_ literals, sys.fs, sys.proc,
 #     std.toml.patch, codec.json, Task/MVar/Chan/Actor, etc.) and verify each with Lean 4!
 mkdir -p "$TMP_DIR/e2e_suite"
@@ -1931,7 +1931,7 @@ data Holder {
 }
 
 data Frame {
-    Payload(Option ScopedPtr, String, Int, Int, Int, Int, Int, Int, Int, Int),
+    Payload(Option Int, String, Int, Int, Int, Int, Int, Int, Int, Int),
     NoFrame,
 }
 
@@ -1951,8 +1951,8 @@ def echoFrame(x: Frame): String = match x {
     NoFrame -> "empty",
 }
 
-def makeFrame(p: ScopedPtr, s: String): Frame =
-    Payload(Some(p), s, 1, 2, 3, 4, 5, 6, 7, 8)
+def makeFrame(n: Int, s: String): Frame =
+    Payload(Some(n), s, 1, 2, 3, 4, 5, 6, 7, 8)
 
 def main(): Void = {
     let aStr: MutArray (Option String) = arrayNew(4, None);
@@ -1964,7 +1964,7 @@ def main(): Void = {
     let aHolder: MutArray Holder = arrayNew(2, HLeaf);
     arraySet(aHolder, 1, HBox(arrayGet(aStr, 1), arrayGet(aColor, 2), 99, Some(Cons(7, Nil)), arrayGet(aNested, 1)));
     let total = readHolder(arrayGet(aHolder, 1));
-    let fRes = withAlloca(8, p -> echoFrame(if (total == 0) NoFrame else makeFrame(p, "ok")));
+    let fRes = echoFrame(if (total == 0) NoFrame else makeFrame(8, "ok"));
     if (total != 217 || fRes != "ok") panic("holder/frame mismatch")
 }
 EOF
@@ -2148,7 +2148,7 @@ assert '(adt-masks "Color6"' in core and "(vmask 5 unboxed)" in core, "expected 
 m_holder = re.search(r'\(adt-masks "Holder"\s+\(vmask 0 null\)\s+\(vmask 1 \(tagless-mask 41\)\)\)', core)
 assert m_holder is not None, f"expected nullable boxed Holder with tagless-mask 41 (words 0,3,5), got:\n{core}"
 m_frame = re.search(r'\(adt-masks "Frame"\s+\(vmask 0 \(tagless-mask 4\)\)\s+\(vmask 1 null\)\)', core)
-assert m_frame is not None, f"expected nullable boxed Frame with tagless-mask 4 (word 2 after 16B Option ScopedPtr), got:\n{core}"
+assert m_frame is not None, f"expected nullable boxed Frame with tagless-mask 4 (word 2 after 16B Option Int), got:\n{core}"
 # Negative check: forging 16B stride on null-niched Option String must be rejected by Lean sidra-check
 forged = core.replace("pointer-array 8 (slots 0)", "pointer-array 16 (slots 8)", 1)
 assert forged != core

@@ -1818,10 +1818,10 @@ def (Eq a) => bad(x: Int, y: a): a = true
 def main(): Void = ()" \
     "mode_var_only_fn_noscoped_escape|use sys.ffi.{withStack, byteAt}
 def sink(f: Int -> Int): Void = { let _ = cell f; () }
-def main(): Void = withStack(8, (sp: ScopedPtr) -> { sink((x: Int) -> byteAt(sp, x)); () })" \
+def main(): Void = withStack(8, (sp: local Ptr) -> { sink((x: Int) -> byteAt(sp, x)); () })" \
     "sibling_mode_adt_noscoped_escape|use sys.ffi.{withStack, byteAt}
 data Pair a b { Pair(a, b) }
-def main(): Void = withStack(8, (sp: ScopedPtr) -> {
+def main(): Void = withStack(8, (sp: local Ptr) -> {
     let f1 = (x: Int) -> x + 1;
     let f2 = (x: Int) -> byteAt(sp, x);
     let _ = cell (Pair(1, f1), Pair(2, f2));
@@ -1883,16 +1883,17 @@ PASS=$((PASS + 1))
 "$SIDRA_BIN" -o "$TMP_DIR/t25_f32_math" "$TMP_DIR/t25_f32_math.sdr"
 assert_eq "f32_math_and_ptr64" "40|4|18" "$("$TMP_DIR/t25_f32_math")"
 
-# 26. Two-Phase GC Cleanup (`ForeignPtr` + `withForeignPtr` keep-alive), `withAlloca` (`stacksave`/`stackrestore`), & `withArena`
+# 26. Two-Phase GC Cleanup (`ForeignPtr` + `withForeignPtr` keep-alive) & `sys.ffi.withStack` (`stacksave`/`stackrestore`)
 cat > "$TMP_DIR/t26_scoped_mem.sdr" << 'EOF'
 use std.str.intToStr
+use sys.ffi.{withStack, offset, writeF32Le, readF32Le, writeI32Le, readI32Le}
 
 def allocAndReadForeign(): Int = {
     let fp = foreignPtrAlloc(intToI64(4096));
     let liveBefore = i64ToInt(gcExternalLiveBytes());
     let v = withForeignPtr(fp, (p) -> {
-        scopedPtrWriteF32Le(p, 0, floatToF32(42.5));
-        f32ToInt(scopedPtrReadF32Le(p, 0) + floatToF32(0.5))
+        writeF32Le(p, 0, floatToF32(42.5));
+        f32ToInt(readF32Le(p, 0) + floatToF32(0.5))
     });
     if (liveBefore >= 4096) v else -1
 }
@@ -1909,23 +1910,23 @@ def main(): Void = {
     let liveAfter = i64ToInt(gcExternalLiveBytes());
     let reclaimedOk = if (livePeak >= 4096 && liveAfter < livePeak) 1 else 0;
 
-    // Exercise withAlloca 5000 times in a loop (would stack-overflow without stacksave/stackrestore)
+    // Exercise withStack 5000 times in a loop (would stack-overflow without stacksave/stackrestore)
     let sumAlloca = cellNew(0);
     let i = cellNew(0);
     while (cellGet(i) < 5000) {
-        let cur = withAlloca(4096, (p) -> {
-            scopedPtrWriteI32Le(p, 0, 1);
-            scopedPtrReadI32Le(p, 0)
+        let cur = withStack(4096, (p) -> {
+            writeI32Le(p, 0, 1);
+            readI32Le(p, 0)
         });
         cellSet(sumAlloca, cellGet(sumAlloca) + cur);
         cellSet(i, cellGet(i) + 1)
     };
 
-    let stackRes = withAlloca(2048, (p1) -> {
-        let p2 = scopedPtrOffset(p1, 1024);
-        scopedPtrWriteF32Le64(p1, intToI64(0), floatToF32(12.0));
-        scopedPtrWriteF32Le64(p2, intToI64(0), floatToF32(30.0));
-        f32ToInt(scopedPtrReadF32Le64(p1, intToI64(0)) + scopedPtrReadF32Le64(p2, intToI64(0)))
+    let stackRes = withStack(2048, (p1) -> {
+        let p2 = offset(p1, 1024);
+        writeF32Le(p1, 0, floatToF32(12.0));
+        writeF32Le(p2, 0, floatToF32(30.0));
+        f32ToInt(readF32Le(p1, 0) + readF32Le(p2, 0))
     });
 
     printLn(intToStr(fv) + "|" + intToStr(reclaimedOk) + "|" + intToStr(cellGet(sumAlloca)) + "|" + intToStr(stackRes))
@@ -1941,15 +1942,16 @@ PASS=$((PASS + 1))
 "$SIDRA_BIN" -o "$TMP_DIR/t26_scoped_mem" "$TMP_DIR/t26_scoped_mem.sdr"
 assert_eq "scoped_foreign_alloca_arena" "43|1|5000|42" "$("$TMP_DIR/t26_scoped_mem")"
 
-# 27. `!NoScoped` Closure Capture Compile-Time Escape Rejections (all 5 must fail to compile)
+# 27. `local` Closure Capture Compile-Time Escape Rejections (all 5 must fail to compile)
 cat > "$TMP_DIR/t27_esc1.sdr" << 'EOF'
+use sys.ffi.withStack
 def main(): Void = {
-    let _ = withAlloca(64, (p) -> p);
+    let _ = withStack(64, (p) -> p);
     ()
 }
 EOF
 if "$SIDRA_BIN" -o "$TMP_DIR/t27_esc1" "$TMP_DIR/t27_esc1.sdr" 2>/dev/null; then
-    echo "FAIL [scoped_escape_direct]: returning ScopedPtr from withAlloca should be rejected" >&2
+    echo "FAIL [scoped_escape_direct]: returning local Ptr from withStack should be rejected" >&2
     exit 1
 fi
 cat > "$TMP_DIR/t27_esc2.sdr" << 'EOF'
@@ -1961,45 +1963,48 @@ def main(): Void = {
 }
 EOF
 if "$SIDRA_BIN" -o "$TMP_DIR/t27_esc2" "$TMP_DIR/t27_esc2.sdr" 2>/dev/null; then
-    echo "FAIL [scoped_escape_adt]: returning Some(ScopedPtr) from withForeignPtr should be rejected" >&2
+    echo "FAIL [scoped_escape_adt]: returning Some(local Ptr) from withForeignPtr should be rejected" >&2
     exit 1
 fi
 cat > "$TMP_DIR/t27_esc3.sdr" << 'EOF'
+use sys.ffi.{withStack, byteAt}
 def main(): Void = {
-    let _ = withAlloca(64, (p) -> () -> scopedPtrByteAt(p, 0));
+    let _ = withStack(64, (p) -> () -> byteAt(p, 0));
     ()
 }
 EOF
 if "$SIDRA_BIN" -o "$TMP_DIR/t27_esc3" "$TMP_DIR/t27_esc3.sdr" 2>/dev/null; then
-    echo "FAIL [scoped_escape_closure]: returning !NoScoped closure capturing ScopedPtr should be rejected" >&2
+    echo "FAIL [scoped_escape_closure]: returning local closure capturing local Ptr should be rejected" >&2
     exit 1
 fi
 cat > "$TMP_DIR/t27_esc4.sdr" << 'EOF'
 use std.option.{Option, Some, None}
+use sys.ffi.withStack
 def main(): Void = {
     let c = cellNew(None);
-    withAlloca(64, (p) -> cellSet(c, Some(p)))
+    withStack(64, (p) -> cellSet(c, Some(p)))
 }
 EOF
 if "$SIDRA_BIN" -o "$TMP_DIR/t27_esc4" "$TMP_DIR/t27_esc4.sdr" 2>/dev/null; then
-    echo "FAIL [scoped_escape_cell]: storing ScopedPtr in Cell should be rejected" >&2
+    echo "FAIL [scoped_escape_cell]: storing local Ptr in Cell should be rejected" >&2
     exit 1
 fi
 cat > "$TMP_DIR/t27_esc5.sdr" << 'EOF'
 use std.conc.{spawn, await}
+use sys.ffi.{withStack, byteAt}
 def main(): Void = {
-    let _ = withAlloca(64, (p) -> {
-        let t = spawn(() -> scopedPtrByteAt(p, 0));
+    let _ = withStack(64, (p) -> {
+        let t = spawn(() -> byteAt(p, 0));
         await(t)
     });
     ()
 }
 EOF
 if "$SIDRA_BIN" -o "$TMP_DIR/t27_esc5" "$TMP_DIR/t27_esc5.sdr" 2>/dev/null; then
-    echo "FAIL [scoped_escape_spawn]: capturing ScopedPtr in spawn should be rejected" >&2
+    echo "FAIL [scoped_escape_spawn]: capturing local Ptr in spawn should be rejected" >&2
     exit 1
 fi
-echo "PASS [scoped_mode_escape_rejected]: all 5 ScopedPtr/Arena escape attempts rejected at compile time"
+echo "PASS [scoped_mode_escape_rejected]: all 5 local Ptr escape attempts rejected at compile time"
 PASS=$((PASS + 1))
 
 # 28. Thread-Safe `ImmArray` (`Send`) + Data-Parallel `parTabulate`
@@ -2030,7 +2035,7 @@ EOF
 "$SIDRA_BIN" -o "$TMP_DIR/t28_imm_par" "$TMP_DIR/t28_imm_par.sdr"
 assert_eq "imm_array_and_par_tabulate" "1000|999000" "$("$TMP_DIR/t28_imm_par")"
 
-# 29. FFI Auto-Borrow (`ForeignPtr` -> `ScopedPtr` at `extern` boundary + mixed `ForeignPtr`/`Arena` `ScopedPtr` + keep-alive IR)
+# 29. FFI Auto-Borrow (`ForeignPtr` -> `local Ptr` at `extern` boundary + mixed `ForeignPtr`/stack `local Ptr` + keep-alive IR)
 cat > "$TMP_DIR/t29_ffi_kernel.c" << 'EOF'
 #include <stdint.h>
 void vec_axpy_f32(const float *w, const float *x, float *out, int32_t n) {
@@ -2041,30 +2046,31 @@ void vec_axpy_f32(const float *w, const float *x, float *out, int32_t n) {
 EOF
 cat > "$TMP_DIR/t29_ffi_borrow.sdr" << 'EOF'
 use std.str.intToStr
+use sys.ffi.{withStack, writeF32Le, readF32Le}
 
-extern noalloc "vec_axpy_f32" def c_axpy(w: ScopedPtr, x: ScopedPtr, out: ScopedPtr, n: Int): Void
+extern noalloc "vec_axpy_f32" def c_axpy(w: local Ptr, x: local Ptr, out: local Ptr, n: Int): Void
 
 pub def runAxpy(): Int = {
     let w = foreignPtrAlloc(intToI64(16));
     let out = foreignPtrAlloc(intToI64(16));
     withForeignPtr(w, (pw) -> {
-        scopedPtrWriteF32Le(pw, 0, floatToF32(2.0));
-        scopedPtrWriteF32Le(pw, 4, floatToF32(3.0));
-        scopedPtrWriteF32Le(pw, 8, floatToF32(4.0));
-        scopedPtrWriteF32Le(pw, 12, floatToF32(5.0))
+        writeF32Le(pw, 0, floatToF32(2.0));
+        writeF32Le(pw, 4, floatToF32(3.0));
+        writeF32Le(pw, 8, floatToF32(4.0));
+        writeF32Le(pw, 12, floatToF32(5.0))
     });
-    withAlloca(16, (x) -> {
-        scopedPtrWriteF32Le(x, 0, floatToF32(10.0));
-        scopedPtrWriteF32Le(x, 4, floatToF32(10.0));
-        scopedPtrWriteF32Le(x, 8, floatToF32(10.0));
-        scopedPtrWriteF32Le(x, 12, floatToF32(10.0));
-        // Mix ForeignPtr (`w`, `out`) and stack ScopedPtr (`x`) directly in one flat extern call!
+    withStack(16, (x) -> {
+        writeF32Le(x, 0, floatToF32(10.0));
+        writeF32Le(x, 4, floatToF32(10.0));
+        writeF32Le(x, 8, floatToF32(10.0));
+        writeF32Le(x, 12, floatToF32(10.0));
+        // Mix ForeignPtr (`w`, `out`) and stack local Ptr (`x`) directly in one flat extern call!
         c_axpy(w, x, out, 4)
     });
     withForeignPtr(out, (po) ->
         f32ToInt(
-            scopedPtrReadF32Le(po, 0) + scopedPtrReadF32Le(po, 4)
-            + scopedPtrReadF32Le(po, 8) + scopedPtrReadF32Le(po, 12)
+            readF32Le(po, 0) + readF32Le(po, 4)
+            + readF32Le(po, 8) + readF32Le(po, 12)
         )
     )
 }
@@ -4398,13 +4404,14 @@ else
     fi
 fi
 
-# Polymorphic NoScoped escape through generic wrapper must be rejected
+# Polymorphic local escape through generic wrapper must be rejected
 cat > "$TMP_DIR/t34b_poly_noscoped.sdr" << 'EOF'
+use sys.ffi.withStack
 def wrapPin(x: a): GCHandle a = gcPin(x)
-def main(): Void = withAlloca(16, (sp) -> { let h = wrapPin(sp); gcUnpin(h) })
+def main(): Void = withStack(16, (sp) -> { let h = wrapPin(sp); gcUnpin(h) })
 EOF
 if "$SIDRA_BIN" check "$TMP_DIR/t34b_poly_noscoped.sdr" >/dev/null 2>&1; then
-    echo "FAIL [poly_noscoped_rejected]: polymorphic wrapPin(ScopedPtr) should be rejected" >&2
+    echo "FAIL [poly_noscoped_rejected]: polymorphic wrapPin(local Ptr) should be rejected" >&2
     exit 1
 fi
 
@@ -4438,12 +4445,13 @@ if "$SIDRA_BIN" --target wasm-gc "$TMP_DIR/t34b_wgc_handle.sdr" -o "$TMP_DIR/t34
 fi
 
 # Astra Round 2 regressions:
-# (34b-r2-1) gcPin used as a first-class function value must retain NoScoped
+# (34b-r2-1) gcPin used as a first-class function value must retain global-only bound
 cat > "$TMP_DIR/t34b_gcpin_fnval.sdr" << 'EOF'
-def main(): Void = withAlloca(16, (sp) -> { let f = gcPin; let h = f(sp); gcUnpin(h) })
+use sys.ffi.withStack
+def main(): Void = withStack(16, (sp) -> { let f = gcPin; let h = f(sp); gcUnpin(h) })
 EOF
 if "$SIDRA_BIN" check "$TMP_DIR/t34b_gcpin_fnval.sdr" >/dev/null 2>&1; then
-    echo "FAIL [gcpin_fnval_noscoped]: gcPin aliased to local var should still reject ScopedPtr" >&2
+    echo "FAIL [gcpin_fnval_noscoped]: gcPin aliased to local var should still reject local Ptr" >&2
     exit 1
 fi
 
@@ -6250,13 +6258,14 @@ pub extern "add" def add(a: Int, b: Int): Int = a + b
 def main(): Void = ()
 EOF
 
-    # 38b. --target js ES Module + .d.ts end-to-end semantics (Int32 wrap, Int64 BigInt, self-TCO, ADT/guards, closures, UTF-8, json, eval order, 1e20 float, duplicate `_` params, withAlloca, gcHandle, extern init, 100KB MRU strByteAt)
+    # 38b. --target js ES Module + .d.ts end-to-end semantics (Int32 wrap, Int64 BigInt, self-TCO, ADT/guards, closures, UTF-8, json, eval order, 1e20 float, duplicate `_` params, withStack, gcHandle, extern init, 100KB MRU strByteAt)
     cat > "$TMP_DIR/t37_js.sdr" << 'EOF'
 use std.str.{intToStr, i64ToStr}
 use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
 use json.{parse as jsonParse, stringify as jsonStringify}
 use std.result.{Result, Ok, Err}
 use std.option.{Option, Some, None}
+use sys.ffi.{writeI32Le, readI32Le}
 
 pub data Point {
     MkPoint { x: Int, y: Int },
@@ -6325,10 +6334,11 @@ def testBigFloat(): Bool = {
 }
 
 def testAllocaAndHandles(): Int = {
-    let v = withAlloca(16, (p) -> {
-        scopedPtrWriteI32Le(p, 0, 1234);
-        scopedPtrReadI32Le(p, 0)
-    });
+    let v = {
+        let p = local stackBytes(16);
+        writeI32Le(p, 0, 1234);
+        readI32Le(p, 0)
+    };
     let h = gcPin("pin");
     let got: String = gcDeref(h);
     gcUnpin(h);
@@ -8548,20 +8558,21 @@ assert_eq "wasmgc_module_instantiate" "1152|1152|true" "$WGC_MOD_RES"
 cat > "$TMP_DIR/t44_reg.sdr" << 'EOF'
 use std.str.intToStr
 use std.conc.{atomicNew, atomicCas, atomicLoad}
+use sys.ffi.{withStack, writeI32Le, readI32Le}
 
 extern init def bootPrint(): Void = printLn("boot text")
 
 pub def testForeignAndArena(): Int = {
     let fp = foreignPtrAlloc(intToI64(8));
-    let v1 = withForeignPtr(fp, (p: ScopedPtr) -> {
-        scopedPtrWriteI32Le(p, 0, 111);
-        scopedPtrWriteI32Le(p, 4, 222);
-        scopedPtrReadI32Le(p, 0) + scopedPtrReadI32Le(p, 4)
+    let v1 = withForeignPtr(fp, (p: local Ptr) -> {
+        writeI32Le(p, 0, 111);
+        writeI32Le(p, 4, 222);
+        readI32Le(p, 0) + readI32Le(p, 4)
     });
-    let v2 = withAlloca(8, (sp: ScopedPtr) -> {
-        scopedPtrWriteI32Le(sp, 0, 1000);
-        scopedPtrWriteI32Le(sp, 4, 234);
-        scopedPtrReadI32Le(sp, 0) + scopedPtrReadI32Le(sp, 4)
+    let v2 = withStack(8, (sp: local Ptr) -> {
+        writeI32Le(sp, 0, 1000);
+        writeI32Le(sp, 4, 234);
+        readI32Le(sp, 0) + readI32Le(sp, 4)
     });
     v1 + v2
 }
@@ -8953,7 +8964,7 @@ console.log(`${sum}|${strtodCalls}|${protoErr.includes("missing host import '\''
 ' "$WGC_A1_PROJ/build/wgc_a1.mjs")"
 assert_eq "wasmgc_astra_r1_regressions" "1041|1|true|proto:ok|feff|true|first-ok" "$WGC_A1_RES"
 
-# 44c. WasmGC edge regressions: ptrOffset64/scopedPtrOffset64 overflow trap, raw fd_write UTF-8 byte preservation, reserved export collision diag, and #/% output filenames
+# 44c. WasmGC edge regressions: ptrOffset64/local Ptr offset overflow trap, raw fd_write UTF-8 byte preservation, reserved export collision diag, and #/% output filenames
 cat > "$TMP_DIR/t44_edge.sdr" << 'EOF'
 extern "sdr_sys_fd_write" def raw_write(fd: Int32, buf: String, n: Int64): Int64
 
@@ -8973,8 +8984,8 @@ pub def testPtrOffset64Overflow(): Int = {
 
 pub def testScopedOffset64Overflow(): Int = {
     let fp = foreignPtrAlloc(intToI64(16));
-    withForeignPtr(fp, (sp: ScopedPtr) -> {
-        let _ = scopedPtrOffset64(sp, bitShl64(intToI64(1), 31));
+    withForeignPtr(fp, (sp: local Ptr) -> {
+        let _ = ptrOffset64(sp, bitShl64(intToI64(1), 31));
         0
     })
 }
@@ -9937,6 +9948,7 @@ cat > "$TMP_DIR/t48_std_simd.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.bits.{trailingZeros64, leadingZeros, leadingZeros64, prefixXor, prefixXor64}
 use std.str.{intToStr, i64ToStr, floatToStr}
+use sys.ffi.setByte
 use std.simd.{
     L4, L8, L16, L32, I8, U8, I16, U16, U32, U64,
     I8x16, U8x16, I16x8, U16x8, I32x4, U32x4, I64x2, U64x2, F32x4, F64x2,
@@ -9951,7 +9963,7 @@ use std.simd.{
     reverseLanes, zipLo, zipHi, unzipEven, unzipOdd,
     swizzleZero, swizzle32, prev1Byte16, prev1Byte32, shiftBytesRightZero16,
     splitHalves, concatHalves, widenLo, widenHi, narrow, narrowSat, castSimd, bitcastSimd,
-    simdLoadScoped, simdStoreScoped, simdLoadStr, simdLoadStrTail,
+    simdLoadPtr, simdStorePtr, simdLoadStr, simdLoadStrTail,
     SimdByteSet, byteSetEmpty, byteSetAdd, byteSetAddRange, byteSetFromStr, byteSetUnion, byteSetInvert, byteSetContains,
     matchByteSet16, matchByteSet32
 }
@@ -10031,7 +10043,7 @@ def main(): Void = {
         let b = cellNew(0);
         while (cellGet(b) < 256) {
             let k = cellGet(b);
-            scopedPtrSetByte(p, k, k);
+            setByte(p, k, k);
             cellSet(b, k + 1)
         }
     });
@@ -10040,7 +10052,7 @@ def main(): Void = {
         let blk = cellNew(0);
         while (cellGet(blk) < 256) {
             let off = cellGet(blk);
-            let chunk32: U8x32 = simdLoadScoped(p, intToI64(off));
+            let chunk32: U8x32 = simdLoadPtr(p, intToI64(off));
             let mFull = bitmask(matchByteSet32(bsFull, chunk32));
             let mInv = bitmask(matchByteSet32(bsInv, chunk32));
             if ((mFull ^ mInv) != 0xFFFFFFFF) cellSet(bad, cellGet(bad) + 1) else ();
@@ -10272,7 +10284,7 @@ EOF
     assert_eq "std_simd_wasmgc" "$EXPECTED_SIMD" "$(node "$TMP_DIR/t48_std_simd_wgc.mjs")"
 
     cat > "$TMP_DIR/t48_wgc_simd_str_contracts.sdr" << 'EOF'
-use std.simd.{U8x16, I32x4, iota, extract, reduceAdd, simdLoadScoped}
+use std.simd.{U8x16, I32x4, iota, extract, reduceAdd, simdLoadPtr}
 use std.bits.{trailingZeros64, leadingZeros, leadingZeros64}
 use std.str.intToStr
 
@@ -11724,7 +11736,7 @@ if command -v node >/dev/null 2>&1; then
     assert_eq "portable_region_wasmgc" 199 "$(node "$TMP_DIR/portable_region_gc.mjs")"
 fi
 
-# 512. Generic maps (collision chains, tombstones, hash parity) & ForeignPtr -> ScopedPtr auto-borrow
+# 512. Generic maps (collision chains, tombstones, hash parity) & ForeignPtr -> local Ptr auto-borrow
 "$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/generic_map$EXE_EXT" tests/generic_map.sdr
 MAP_EXPECTED='1|1888449362'
 assert_eq "map_native" "$MAP_EXPECTED" "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/generic_map$EXE_EXT")"
@@ -11735,7 +11747,7 @@ if command -v node >/dev/null 2>&1; then
     assert_eq "map_wasmgc" "$MAP_EXPECTED" "$(node "$TMP_DIR/generic_map_gc.mjs")"
 fi
 
-# General ForeignPtr -> ScopedPtr auto-borrow across regular Sidra functions, builtins, and transparent newtypes
+# General ForeignPtr -> local Ptr auto-borrow across regular Sidra functions, builtins, and transparent newtypes
 "$SIDRA_BIN" -e -o "$TMP_DIR/auto_borrow.ll" tests/auto_borrow_foreign_ptr.sdr
 if ! grep -q 'call void asm sideeffect "", "r,~{memory}"' "$TMP_DIR/auto_borrow.ll"; then
     echo "FAIL [auto_borrow_keepalive_ir]: expected compiler keep-alive asm barrier in LLVM IR" >&2
@@ -11784,18 +11796,19 @@ int32_t ab_freed_count(void) {
 EOF
 cat > "$TMP_DIR/ab_gc_keepalive.sdr" << 'EOF'
 use std.str.intToStr
+use sys.ffi.readI32Le
 extern "ab_alloc_box" def abAllocBox(v: Int): Ptr
 extern "ab_finalizer_fn" def abFinalizerFn(): Ptr
 extern "ab_freed_count" def abFreedCount(): Int
 
 data BoxId (ForeignPtr)
-data BoxRef (ScopedPtr)
+data BoxRef (Ptr)
 
 def mkTempBox(v: Int): BoxId =
     BoxId(foreignPtrNew(abAllocBox(v), abFinalizerFn(), intToI64(64)))
 
-def churnAndRead(r: BoxRef): Int = {
-    // Trigger many GC cycles while only holding the borrowed BoxRef(ScopedPtr)
+def churnAndRead(r: local BoxRef): Int = {
+    // Trigger many GC cycles while only holding the borrowed local BoxRef(Ptr)
     let i = cellNew(0);
     let acc = cellNew(Nil);
     while (cellGet(i) < 4000) {
@@ -11803,7 +11816,7 @@ def churnAndRead(r: BoxRef): Int = {
         cellSet(i, cellGet(i) + 1)
     };
     let freedBefore = abFreedCount();
-    let v = match r { BoxRef(p) -> scopedPtrReadI32Le(p, 0) };
+    let v = match r { BoxRef(p) -> readI32Le(p, 0) };
     if (freedBefore == 0) v else -1
 }
 
@@ -11817,9 +11830,9 @@ EOF
 $CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/ab_gc_keepalive.ll" -x c "$TMP_DIR/ab_finalizer.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/ab_gc_keepalive$EXE_EXT"
 assert_eq "auto_borrow_gc_keepalive_stress" 12345 "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/ab_gc_keepalive$EXE_EXT")"
 
-# Negative compile-fail tests: auto-borrowed ScopedPtr / transparent newtype / !NoScoped closure cannot escape
+# Negative compile-fail tests: auto-borrowed local Ptr / transparent newtype / local closure cannot escape
 cat > "$TMP_DIR/ab_escape_direct.sdr" << 'EOF'
-def idScoped(p: ScopedPtr): ScopedPtr = p
+def idScoped(p: local Ptr): Ptr = p
 def main(): Void = {
     let fp = foreignPtrAlloc(intToI64(16));
     let _ = idScoped(fp);
@@ -11827,29 +11840,30 @@ def main(): Void = {
 }
 EOF
 if "$SIDRA_BIN" check "$TMP_DIR/ab_escape_direct.sdr" >/dev/null 2>&1; then
-    echo "FAIL [ab_escape_direct]: returning ScopedPtr from auto-borrowed call should be rejected" >&2
+    echo "FAIL [ab_escape_direct]: returning local Ptr as global Ptr should be rejected" >&2
     exit 1
 fi
-echo "PASS [ab_escape_direct]: rejected escaping ScopedPtr from auto-borrowed call"
+echo "PASS [ab_escape_direct]: rejected escaping local Ptr from auto-borrowed call"
 PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/ab_escape_offset.sdr" << 'EOF'
+use sys.ffi.offset
 def main(): Void = {
     let fp = foreignPtrAlloc(intToI64(16));
-    let _ = scopedPtrOffset(fp, 4);
+    let _ = offset(fp, 4);
     ()
 }
 EOF
 if "$SIDRA_BIN" check "$TMP_DIR/ab_escape_offset.sdr" >/dev/null 2>&1; then
-    echo "FAIL [ab_escape_offset]: scopedPtrOffset(fp, 4) should be rejected by NoScoped" >&2
+    echo "FAIL [ab_escape_offset]: offset(fp, 4) should be rejected (no ForeignPtr -> global Ptr auto-borrow)" >&2
     exit 1
 fi
-echo "PASS [ab_escape_offset]: rejected escaping ScopedPtr from scopedPtrOffset(fp, 4)"
+echo "PASS [ab_escape_offset]: rejected escaping global Ptr from offset(fp, 4)"
 PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/ab_escape_ctor.sdr" << 'EOF'
 data Id a (ForeignPtr)
-data ViewRef (ScopedPtr)
+data ViewRef (Ptr)
 def main(): Void = {
     let id: Id Int = Id(foreignPtrAlloc(intToI64(16)));
     let _ = ViewRef(id);
@@ -11857,15 +11871,16 @@ def main(): Void = {
 }
 EOF
 if "$SIDRA_BIN" check "$TMP_DIR/ab_escape_ctor.sdr" >/dev/null 2>&1; then
-    echo "FAIL [ab_escape_ctor]: ViewRef(id) should be rejected by NoScoped" >&2
+    echo "FAIL [ab_escape_ctor]: ViewRef(id) should be rejected (no ForeignPtr -> global Ptr auto-borrow)" >&2
     exit 1
 fi
 echo "PASS [ab_escape_ctor]: rejected constructing escaping ViewRef from Id"
 PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/ab_escape_closure.sdr" << 'EOF'
-data ViewRef (ScopedPtr)
-def makeReader(v: ViewRef): () -> Int = () -> match v { ViewRef(p) -> scopedPtrReadI32Le(p, 0) }
+use sys.ffi.readI32Le
+data ViewRef (Ptr)
+def makeReader(v: local ViewRef): () -> Int = () -> match v { ViewRef(p) -> readI32Le(p, 0) }
 def main(): Void = {
     let fp = foreignPtrAlloc(intToI64(16));
     let _ = makeReader(fp);
@@ -11873,18 +11888,19 @@ def main(): Void = {
 }
 EOF
 if "$SIDRA_BIN" check "$TMP_DIR/ab_escape_closure.sdr" >/dev/null 2>&1; then
-    echo 'FAIL [ab_escape_closure]: returning !NoScoped closure from auto-borrowed call should be rejected' >&2
+    echo 'FAIL [ab_escape_closure]: returning local closure from auto-borrowed call should be rejected' >&2
     exit 1
 fi
-echo 'PASS [ab_escape_closure]: rejected escaping !NoScoped closure from auto-borrowed call'
+echo 'PASS [ab_escape_closure]: rejected escaping local closure from auto-borrowed call'
 PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/ab_phantom_mismatch.sdr" << 'EOF'
+use sys.ffi.readI32Le
 data TagA { TagA }
 data TagB { TagB }
 data Id a (ForeignPtr)
-data Ref a (ScopedPtr)
-def readB(r: Ref TagB): Int = match r { Ref(p) -> scopedPtrReadI32Le(p, 0) }
+data Ref a (Ptr)
+def readB(r: local (Ref TagB)): Int = match r { Ref(p) -> readI32Le(p, 0) }
 def main(): Void = {
     let a: Id TagA = Id(foreignPtrAlloc(intToI64(16)));
     let _ = readB(a);
@@ -11892,10 +11908,10 @@ def main(): Void = {
 }
 EOF
 if "$SIDRA_BIN" check "$TMP_DIR/ab_phantom_mismatch.sdr" >/dev/null 2>&1; then
-    echo "FAIL [ab_phantom_mismatch]: Id TagA should not auto-borrow as Ref TagB" >&2
+    echo "FAIL [ab_phantom_mismatch]: Id TagA should not auto-borrow as local (Ref TagB)" >&2
     exit 1
 fi
-echo "PASS [ab_phantom_mismatch]: rejected mismatched phantom type tags (Id TagA -> Ref TagB)"
+echo "PASS [ab_phantom_mismatch]: rejected mismatched phantom type tags (Id TagA -> local (Ref TagB))"
 PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/ab_firstclass_cellset_escape.sdr" << 'EOF'
@@ -11912,10 +11928,10 @@ def main(): Void = {
 }
 EOF
 if "$SIDRA_BIN" check "$TMP_DIR/ab_firstclass_cellset_escape.sdr" >/dev/null 2>&1; then
-    echo "FAIL [ab_firstclass_cellset_escape]: first-class cellNew/cellSet storing ScopedPtr should be rejected" >&2
+    echo "FAIL [ab_firstclass_cellset_escape]: first-class cellNew/cellSet storing local Ptr should be rejected" >&2
     exit 1
 fi
-echo "PASS [ab_firstclass_cellset_escape]: rejected first-class cellNew/cellSet storing ScopedPtr"
+echo "PASS [ab_firstclass_cellset_escape]: rejected first-class cellNew/cellSet storing local Ptr"
 PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/ab_firstclass_arrayset_escape.sdr" << 'EOF'
@@ -11933,10 +11949,10 @@ def main(): Void = {
 }
 EOF
 if "$SIDRA_BIN" check "$TMP_DIR/ab_firstclass_arrayset_escape.sdr" >/dev/null 2>&1; then
-    echo "FAIL [ab_firstclass_arrayset_escape]: first-class arrayNew/arraySet storing ScopedPtr should be rejected" >&2
+    echo "FAIL [ab_firstclass_arrayset_escape]: first-class arrayNew/arraySet storing local Ptr should be rejected" >&2
     exit 1
 fi
-echo "PASS [ab_firstclass_arrayset_escape]: rejected first-class arrayNew/arraySet storing ScopedPtr"
+echo "PASS [ab_firstclass_arrayset_escape]: rejected first-class arrayNew/arraySet storing local Ptr"
 PASS=$((PASS + 1))
 
 # 513. B3: StrSpan & O(1) bounds-checked SIMD string scanning + qualified type annotations
@@ -12179,13 +12195,13 @@ EOF
 "$SIDRA_BIN" --src-root "$TMP_DIR/pub_use_qual_type" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/pub_use_qual_type_bin$EXE_EXT" "$TMP_DIR/pub_use_qual_type/main.sdr"
 assert_eq "pub_use_qual_type" "ok" "$("$TMP_DIR/pub_use_qual_type_bin$EXE_EXT")"
 
-# 514. Core drift fixes, NoScoped, instance unknown method, prelude Option/Result, TCO & sys.fs/sys.time
+# 514. Core drift fixes, erased mode, instance unknown method, prelude Option/Result, TCO & sys.fs/sys.time
 cat > "$TMP_DIR/t_pr1_primitives.sdr" << 'EOF'
 use std.str.{intToStr, i64ToStr}
 use std.codec
 use std.result.{Ok, Err}
 
-def (NoScoped a) => keepNonScoped(x: a): a = x
+def keepNonScoped(x: a): a = x
 
 verified def existsArrowOk(n: Int): Bool
     requires n >= 0
@@ -12457,11 +12473,12 @@ PASS=$((PASS + 1))
 # Phase 3: foreignPtrBorrowed creates an unowned ForeignPtr without a finalizer
 cat > "$TMP_DIR/foreign_ptr_borrowed.sdr" << 'EOF'
 use std.str.intToStr
+use sys.ffi.byteAt
 def main(): Void = {
     let raw = ptrAllocBytes(8);
     ptrSetByte(raw, 0, 99);
     let fp = foreignPtrBorrowed(raw);
-    let b = withForeignPtr(fp, sp -> scopedPtrByteAt(sp, 0));
+    let b = withForeignPtr(fp, sp -> byteAt(sp, 0));
     printLn(intToStr(b))
 }
 EOF
@@ -13089,7 +13106,7 @@ cat > "$TMP_DIR/t_sys_gc_ffi.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.{intToStr, i64ToStr}
 use sys.gc
-use sys.ffi.{ptrFromInt, toInt, ptrSize, allocBytes, sliceToString, foreignAlloc, foreignBorrowed, withForeign, withStack, fnPtrTyped, fnPtrRaw}
+use sys.ffi.{ptrFromInt, toInt, ptrSize, allocBytes, sliceToString, foreignAlloc, foreignBorrowed, withForeign, withStack, fnPtrTyped, fnPtrRaw, byteAt, setByte}
 
 extern data DemoPoint {
     x: Float,
@@ -13129,15 +13146,15 @@ def main(): Void = {
     ptrSetByte(buf, 2, 99);
     let sbuf = sliceToString(buf, 3);
     let fbor = foreignBorrowed(buf);
-    let borByte = withForeign(fbor, sp -> scopedPtrByteAt(sp, 0));
+    let borByte = withForeign(fbor, sp -> byteAt(sp, 0));
     let fmem = foreignAlloc(intToI64(16));
     let fb = withForeign(fmem, sp -> {
-        scopedPtrSetByte(sp, 0, 42);
-        scopedPtrByteAt(sp, 0)
+        setByte(sp, 0, 42);
+        byteAt(sp, 0)
     });
     let st = withStack(8, sp -> {
-        scopedPtrSetByte(sp, 0, 77);
-        scopedPtrByteAt(sp, 0)
+        setByte(sp, 0, 77);
+        byteAt(sp, 0)
     });
 
     printLn(
@@ -13174,13 +13191,13 @@ def main(): Void = {
 }
 EOF
 if "$SIDRA_BIN" check "$TMP_DIR/t_sys_gc_noscoped_reject.sdr" >/dev/null 2>&1; then
-    echo "FAIL [sys_gc_pin_noscoped_reject]: expected sys.gc.pin(ScopedPtr) to fail NoScoped check" >&2
+    echo "FAIL [sys_gc_pin_noscoped_reject]: expected sys.gc.pin(local Ptr) to fail local-escape check" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
 DOC_SYS_GC="$("$SIDRA_BIN" doc sys.gc)"
-for sym in "pub def (NoScoped a) => pin(" "pub def deref(" "pub def tryDeref(" "pub def unpin(" "pub def isValid(" "pub def raw(" "pub def trim(" "pub def heapLiveBytes("; do
+for sym in "pub def pin(" "pub def deref(" "pub def tryDeref(" "pub def unpin(" "pub def isValid(" "pub def raw(" "pub def trim(" "pub def heapLiveBytes("; do
     if ! printf '%s' "$DOC_SYS_GC" | grep -q "$sym"; then
         echo "FAIL [sys_gc_doc]: missing '$sym' in 'sidra doc sys.gc'" >&2
         exit 1
@@ -13982,6 +13999,7 @@ if command -v node >/dev/null 2>&1; then
 
     cat > "$TMP_DIR/t_wave2b_foreign_ptr.sdr" << 'EOF'
 use std.str.intToStr
+use sys.ffi.byteAt
 
 def fpSide: Cell Int = cellNew(0)
 
@@ -13991,7 +14009,7 @@ pub def testBorrowed(): Int = {
     let raw = ptrAllocBytes(8);
     ptrSetByte(raw, 0, 77);
     let fp = foreignPtrBorrowed(raw);
-    withForeignPtr(fp, (sp) -> scopedPtrByteAt(sp, 0))
+    withForeignPtr(fp, (sp) -> byteAt(sp, 0))
 }
 
 pub def testNonNullFin(): Int = {
@@ -14003,7 +14021,7 @@ pub def testNonNullFin(): Int = {
         { cellSet(fpSide, cellGet(fpSide) + 10); fin },
         { cellSet(fpSide, cellGet(fpSide) + 100); intToI64(8) }
     );
-    withForeignPtr(fp, (sp) -> scopedPtrByteAt(sp, 0))
+    withForeignPtr(fp, (sp) -> byteAt(sp, 0))
 }
 
 def main(): Void = printLn(intToStr(testBorrowed()))
@@ -16070,7 +16088,7 @@ if printf '%s' "$SHADOW_OUT" | grep -q "warning\[deprecated\]"; then
 fi
 PASS=$((PASS + 1))
 
-# (c) Canonical sys.ffi / sys.gc / sys.io.writeChar APIs run with 0 warnings and enforce NoScoped
+# (c) Canonical sys.ffi / sys.gc / sys.io.writeChar APIs run with 0 warnings and enforce local escape checks
 cat > "$TMP_DIR/t65_canonical_apis.sdr" << 'EOF'
 use std.str.intToStr
 use std.bytes.{bytesNew, bytesPushByte, bytesToString}
@@ -16125,7 +16143,7 @@ use sys.ffi.withStack
 def main(): Void = { let _ = withStack(8, sp -> sp); () }
 EOF
 if "$SIDRA_BIN" check "$TMP_DIR/t65_noscoped_withstack.sdr" >/dev/null 2>&1; then
-    echo "FAIL [stage1b_noscoped_withstack]: expected sys.ffi.withStack to reject escaping ScopedPtr" >&2
+    echo "FAIL [stage1b_noscoped_withstack]: expected sys.ffi.withStack to reject escaping local Ptr" >&2
     exit 1
 fi
 cat > "$TMP_DIR/t65_noscoped_gcpin.sdr" << 'EOF'
@@ -16134,7 +16152,7 @@ use sys.gc.pin
 def main(): Void = { let _ = withStack(8, sp -> { let _ = pin(sp); 0 }); () }
 EOF
 if "$SIDRA_BIN" check "$TMP_DIR/t65_noscoped_gcpin.sdr" >/dev/null 2>&1; then
-    echo "FAIL [stage1b_noscoped_gcpin]: expected sys.gc.pin to reject ScopedPtr" >&2
+    echo "FAIL [stage1b_noscoped_gcpin]: expected sys.gc.pin to reject local Ptr" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -17547,11 +17565,12 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 # 68b: Sentinel-1 null-niche soundness (arrayNewZeroed / std.vec __arrayClearSlot / C NULL / MaybeRev /
-#      Option ScopedPtr / data Fn cache collision / C extern & pub extern ABI parity)
+#      local Option Ptr / data Fn cache collision / C extern & pub extern ABI parity)
 cat > "$TMP_DIR/t67_sentinel_and_edge.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
 use std.vec.{Vec, vecNew, vecPush, vecPop}
+use sys.ffi.withStack
 
 extern "sdr_sys_getenv" def nullString(s: String): String
 
@@ -17576,7 +17595,7 @@ def ofFnEnum(o: Option Fn): String = match o { Some(A) -> "A", Some(B) -> "B", N
 def ofClosure(o: Option (Int -> Int)): Int = match o { Some(f) -> f(1), None -> 0 }
 def ofRev(r: MaybeRev String): String = match r { Just(_) -> "J", Empty -> "E" }
 def ofWrap(w: WrapOpt): String = match w { WOpt(None) -> "WN", WOpt(Some(_)) -> "WS", WInt(_) -> "WI" }
-def ofScoped(o: Option ScopedPtr): String = match o { Some(_) -> "SP", None -> "SN" }
+def ofScoped(o: local (Option Ptr)): String = match o { Some(_) -> "SP", None -> "SN" }
 
 def main(): Void = {
     let a0: MutArray String = arrayNewZeroed(1);
@@ -17642,8 +17661,8 @@ def main(): Void = {
     let cArr: MutArray (Option (Int -> Int)) = arrayNew(1, Some((x: Int) -> x + 1));
     let fnRes = ofFnEnum(arrayGet(fArr, 0)) + intToStr(ofClosure(arrayGet(cArr, 0)));
 
-    // Option ScopedPtr must remain tagged { i32, ptr }
-    let spRes = withAlloca(8, p -> ofScoped(Some(p)) + ofScoped(None));
+    // local (Option Ptr) over stack pointer
+    let spRes = withStack(8, p -> ofScoped(Some(p)) + ofScoped(None));
 
     printLn(all12 + "|" + clrS + extS + "|" + zOptS + zOptClr + "|" + zPairS + "|" + zWrapS + "|" + zRevS + "|" + fnRes + "|" + spRes)
 }
@@ -18154,12 +18173,12 @@ if [ "$OOB_RC" -eq 0 ]; then
 fi
 PASS=$((PASS + 1))
 
-# (c) Safe std.bytes.Bytes, std.buf.{bufPushBytes,bufToBytes,bufWithScopedPtr}, sys.fs.{readFileBytes,writeFileBytes,withMmap,mmapReadBytes}
+# (c) Safe std.bytes.Bytes, std.buf.{bufPushBytes,bufToBytes}, sys.fs.{readFileBytes,writeFileBytes,withMmap,mmapReadBytes}
 cat > "$TMP_DIR/t67_bytes_mmap.sdr" << 'EOF'
 use std.str.intToStr
 use std.result.{Ok, Err}
 use std.bytes.{bytesZeroed, bytesLen, bytesGet, bytesSet, bytesSlice, bytesFromString, bytesToString, bytesWithPtr}
-use std.buf.{bufNew, bufPushBytes, bufToBytes, bufWithScopedPtr}
+use std.buf.{bufNew, bufPushBytes, bufToBytes}
 use sys.fs.{writeFileBytes, readFileBytes, withMmap, mmapLen, mmapByteAt, mmapReadBytes, mmapSliceToString}
 use sys.ffi.byteAt
 
@@ -18172,7 +18191,7 @@ def main(): Void = {
     let sb = bufNew();
     bufPushBytes(sb, b);
     let b2 = bufToBytes(sb);
-    let scopedSum = bufWithScopedPtr(sb, (p, n) -> byteAt(p, 0) + byteAt(p, 2) + n);
+    let scopedSum = bytesWithPtr(b2, (p, n) -> byteAt(p, 0) + byteAt(p, 2) + n);
     let bpSum = bytesWithPtr(b2, (p, n) -> byteAt(p, 3) + n);
     let path = "stage3_bytes_test.bin";
     let _ = writeFileBytes(path, b2);
@@ -18198,7 +18217,7 @@ EOF
 assert_eq "stage3_bytes_mmap" "158|37|4083|71834|4|33" "$(cd "$TMP_DIR" && "./t67_bytes_mmap$EXE_EXT")"
 PASS=$((PASS + 1))
 
-# (d) Scoped Mmap & bytesWithPtr & bufWithScopedPtr statically reject escaping handles/pointers/closures
+# (d) Scoped Mmap & bytesWithPtr statically reject escaping handles/pointers/closures
 cat > "$TMP_DIR/t67_mmap_escape_handle.sdr" << 'EOF'
 use sys.fs.withMmap
 def main(): Void = { let _ = withMmap("x", m -> m); () }
@@ -18228,7 +18247,7 @@ use std.bytes.{bytesZeroed, bytesWithPtr}
 def main(): Void = { let _ = bytesWithPtr(bytesZeroed(4), (p, _) -> p); () }
 EOF
 if "$SIDRA_BIN" check "$TMP_DIR/t67_bytes_escape_ptr.sdr" >/dev/null 2>&1; then
-    echo "FAIL [stage3_bytes_escape_ptr]: expected bytesWithPtr to reject escaping ScopedPtr" >&2
+    echo "FAIL [stage3_bytes_escape_ptr]: expected bytesWithPtr to reject escaping local Ptr" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -18322,8 +18341,8 @@ set +e
 T67_MM_CLOSE_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t67_mmap_no_manual_close.sdr" 2>&1)"
 T67_MM_CLOSE_RC=$?
 set -e
-if [ "$T67_MM_CLOSE_RC" -eq 0 ] || ! printf '%s' "$T67_MM_CLOSE_ERR" | grep -q "MmapOwner"; then
-    echo "FAIL [stage3_mmap_no_manual_close]: expected MmapOwner type mismatch, got rc=$T67_MM_CLOSE_RC: $T67_MM_CLOSE_ERR" >&2
+if [ "$T67_MM_CLOSE_RC" -eq 0 ] || ! printf '%s' "$T67_MM_CLOSE_ERR" | grep -qE "MmapOwner|local value cannot escape"; then
+    echo "FAIL [stage3_mmap_no_manual_close]: expected MmapOwner/local rejection, got rc=$T67_MM_CLOSE_RC: $T67_MM_CLOSE_ERR" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -18575,19 +18594,19 @@ if ! grep -q "define internal void @__sidra_main() noinline nounwind" "$TMP_DIR/
 fi
 PASS=$((PASS + 1))
 
-# 71. Stage 5: `sys.ffi.RawPtr` unification (`Ptr`/`ScopedPtr`, `Float32` F32 ops) & slim `std.simd` (no SIMD scalar broadcast) + 3-param `Add`/`Sub`/`Mul`/`Div`
+# 71. Stage 5: `sys.ffi` direct `local Ptr` unification (`Ptr` / `local Ptr`, `Float32` F32 ops) & slim `std.simd` (no SIMD scalar broadcast) + 3-param `Add`/`Sub`/`Mul`/`Div`
 cat > "$TMP_DIR/t71_stage5_rawptr_pos.sdr" << 'EOF'
 use std.str.intToStr
 use std.bytes.{bytesNew, bytesPushByte, bytesToString}
 use sys.ffi.{
-    RawPtr, allocBytes, withStack, withForeign, foreignAlloc,
+    allocBytes, withStack, withForeign, foreignAlloc,
     offset, byteAt, setByte, readI8, readU16Le, readI32Le, readU32Le,
     readI64Le, readF32Le, readF64Le,
     writeU16Le, writeI32Le, writeU32Le, writeI64Le, writeF32Le, writeF64Le,
     copyBytes, copyFromStr
 }
 
-def (RawPtr p) => exerciseRawPtr(buf: p): String = {
+def exerciseRawPtr(buf: local Ptr): String = {
     setByte(buf, 0, 250);
     let i8v = readI8(buf, 0);
     writeU16Le(buf, 2, 51321);
@@ -18653,7 +18672,7 @@ if command -v node >/dev/null 2>&1; then
     "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t71_stage5_rawptr_pos_wgc.wasm" "$TMP_DIR/t71_stage5_rawptr_pos.sdr"
     assert_eq "stage5_rawptr_wasmgc" "$T71_EXP" "$(node "$TMP_DIR/t71_stage5_rawptr_pos_wgc.mjs")"
 fi
-# Over-length copyFromStr must reject on Native, JS, and WasmGC for both Ptr and ScopedPtr (even with embedded NULs)
+# Over-length copyFromStr must reject on Native, JS, and WasmGC for both global Ptr and local Ptr (even with embedded NULs)
 for ov_kind in ptr scoped; do
     if [ "$ov_kind" = "ptr" ]; then
         cat > "$TMP_DIR/t71_copy_overlen_${ov_kind}.sdr" << 'EOF'
@@ -18686,10 +18705,10 @@ EOF
         fi
     fi
 done
-echo "PASS [stage5_copyFromStr_overlen_all_backends]: over-length copyFromStr rejected on Native, JS, and WasmGC for Ptr and ScopedPtr"
+echo "PASS [stage5_copyFromStr_overlen_all_backends]: over-length copyFromStr rejected on Native, JS, and WasmGC for global Ptr and local Ptr"
 PASS=$((PASS + 1))
 
-# Negative checks: ScopedPtr escape via RawPtr.offset rejected; removed sys.ffi duplicates rejected;
+# Negative checks: local Ptr escape via offset rejected; removed sys.ffi duplicates/RawPtr rejected;
 # SIMD scalar broadcast & 1-param Add/Sub/Mul/Div rejected.
 for s5_spec in \
     "rawptr_escape_offset|use sys.ffi.{withStack, offset}
@@ -18705,8 +18724,8 @@ def main(): Void = { let v: F32x8 = iota(); let _ = v + 1.0; () }" \
     "add_arity_1_rejected|data Box(Int)
 instance Add Box { def (+)(a, b) = a }
 def main(): Void = ()" \
-    "internal_scopedPtrCopyFromStr|use sys.ffi.withStack
-def main(): Void = withStack(8, sp -> __scopedPtrCopyFromStr(sp, 0, \"ok\", 2))"; do
+    "removed_RawPtr|use sys.ffi.RawPtr
+def main(): Void = ()"; do
     s5_name="${s5_spec%%|*}"
     s5_src="${s5_spec#*|}"
     printf '%s\n' "$s5_src" > "$TMP_DIR/t71_neg_${s5_name}.sdr"
@@ -18715,18 +18734,18 @@ def main(): Void = withStack(8, sp -> __scopedPtrCopyFromStr(sp, 0, \"ok\", 2))"
         exit 1
     fi
 done
-echo "PASS [stage5_neg_checks]: all 7 Stage 5 RawPtr/SIMD/3-param-Add/internal-intrinsic rejections verified"
+echo "PASS [stage5_neg_checks]: all 7 Stage 5 local-Ptr/SIMD/3-param-Add/removed-API rejections verified"
 PASS=$((PASS + 1))
 
-# `sidra doc sys.ffi` preserves RawPtr method parameter names and `///` doc comments,
-# and `scopedPtr*` deprecation hints mention `sys.ffi.withForeign` for `ForeignPtr` callers.
+# `sidra doc sys.ffi` preserves function parameter names and `///` doc comments,
+# and removed `scopedPtr*` hints mention `sys.ffi.withForeign` for `ForeignPtr` callers.
 T71_DOC="$("$SIDRA_BIN" doc sys.ffi)"
-if ! printf '%s' "$T71_DOC" | grep -q "def copyBytes(dst: p, dstOff: Int, src: p, srcOff: Int, len: Int): Void"; then
-    echo "FAIL [stage5_doc_rawptr_params]: sidra doc sys.ffi lost named RawPtr params:\n$T71_DOC" >&2
+if ! printf '%s' "$T71_DOC" | grep -q "pub def copyBytes(dst: local Ptr, dstOff: Int, src: local Ptr, srcOff: Int, len: Int): Void"; then
+    echo "FAIL [stage5_doc_rawptr_params]: sidra doc sys.ffi lost named copyBytes params:\n$T71_DOC" >&2
     exit 1
 fi
 if ! printf '%s' "$T71_DOC" | grep -q "/// Copy \`len\` bytes from \`src + srcOff\` to \`dst + dstOff\` (no-op when \`len <= 0\`)."; then
-    echo "FAIL [stage5_doc_rawptr_comments]: sidra doc sys.ffi lost RawPtr method doc comments:\n$T71_DOC" >&2
+    echo "FAIL [stage5_doc_rawptr_comments]: sidra doc sys.ffi lost copyBytes doc comments:\n$T71_DOC" >&2
     exit 1
 fi
 # Same-line concept methods and single-line concepts must not inherit preceding doc comments
@@ -18776,7 +18795,7 @@ def main(): Void = {
     ()
 }
 EOF
-T71_DEP="$("$SIDRA_BIN" check "$TMP_DIR/t71_scoped_dep_hint.sdr" 2>&1)"
+T71_DEP="$("$SIDRA_BIN" check "$TMP_DIR/t71_scoped_dep_hint.sdr" 2>&1 || true)"
 if ! printf '%s' "$T71_DEP" | grep -q "sys.ffi.withForeign"; then
     echo "FAIL [stage5_scoped_dep_hint]: expected withForeign guidance in scopedPtrReadI32Le hint:\n$T71_DEP" >&2
     exit 1
@@ -37411,7 +37430,7 @@ echo "PASS [binary_size_opt]: runtime decoupling, native dead-strip/--strip/@llv
 PASS=$((PASS + 1))
 
 # 126. Compiler Core Optimizations: Entry-Block `withStack` Alloca + `llvm.lifetime`, Colliding `cell` Binder Promotion,
-#      Zero-Alloc `withForeign`/`withStack` Lowering, `RawPtr.{fillBytes,zeroBytes}` (`llvm.memset`), & Cross-Module SROA
+#      Zero-Alloc `withForeign`/`withStack` Lowering, `sys.ffi.{fillBytes,zeroBytes}` (`llvm.memset`), & Cross-Module SROA
 T124_DIR="$TMP_DIR/t124_compiler_opt"
 mkdir -p "$T124_DIR"
 "$SIDRA_BIN" check --no-cache tests/compiler_opt_stack_cls_ffi.sdr > "$T124_DIR/check.out" 2>&1
@@ -37419,7 +37438,7 @@ if grep -q "warning\[" "$T124_DIR/check.out"; then
     echo "FAIL [t124_check]: unexpected warnings: $(cat "$T124_DIR/check.out")" >&2
     exit 1
 fi
-# Negative check: internal __ptrFillBytes / __scopedPtrFillBytes must be rejected in user code
+# Negative check: internal __ptrFillBytes must be rejected in user code
 cat > "$T124_DIR/neg_internal_fill.sdr" << 'EOF'
 use sys.ffi.allocBytes
 def main(): Void = { let p = allocBytes(8); __ptrFillBytes(p, 0, 0, 8) }
@@ -37480,7 +37499,7 @@ assert "tlab_alloc" not in f and "gc_alloc" not in f, f"inner-loop local closure
 
 f = get_fn("testFillAndZeroPrimitives")
 assert "@llvm.memset.p0.i64(" in f, f"expected llvm.memset in testFillAndZeroPrimitives:\n{f}"
-assert "__inst_sys$ffi$RawPtr_ScopedPtr_" not in ir, "expected RawPtr ScopedPtr methods to inline cleanly"
+assert "__inst_sys$ffi$RawPtr_" not in ir, "expected no RawPtr dictionary overhead in IR"
 
 f = get_fn("std.bytes.bytesZeroed")
 assert "@llvm.memset.p0.i64(" in f, f"expected llvm.memset in std.bytes.bytesZeroed:\n{f}"
@@ -37576,13 +37595,13 @@ def main(): Void = {
     zeroBytes(p, 6, 2);
     let ok1 = byteAt(p, 3) == 0x55 && byteAt(p, 4) == 0xAB && byteAt(p, 6) == 0 && byteAt(p, 8) == 0xAB;
     let fp = foreignAlloc(16);
-    let ok2 = withForeign(fp, (sp: ScopedPtr) -> {
+    let ok2 = withForeign(fp, (sp: local Ptr) -> {
         fillBytes(sp, 0, 0x22, 16);
         zeroBytes(sp, 4, 4);
         writeI64Le(sp, 8, 98765);
         byteAt(sp, 3) == 0x22 && byteAt(sp, 4) == 0 && readI64Le(sp, 8) == 98765
     });
-    let ok3 = withStack(16, (sp: ScopedPtr) -> {
+    let ok3 = withStack(16, (sp: local Ptr) -> {
         fillBytes(sp, 0, 0x7E, 16);
         zeroBytes(sp, 0, 4);
         byteAt(sp, 0) == 0 && byteAt(sp, 4) == 0x7E
@@ -37611,25 +37630,25 @@ pub def __stackSave(): Int = 902
 pub def __stackAlloca(n: Int): Int = 903 + n
 pub def __stackRestore(p: Int): Void = printLn("USER_RESTORE")
 pub def __stackAllocaConst(n: Int): Int = 904 + n
-pub def __stackEndConst(n: Int, p: ScopedPtr): Void = printLn("USER_END")
+pub def __stackEndConst(n: Int, p: local Ptr): Void = printLn("USER_END")
 
 def checkChoice(k: Int): Result Int String = if (k < 0) Err("neg") else Ok(k)
 
 pub def scopedConstAndEarly(k: Int): Result Int String =
-    withStack(16, (p: ScopedPtr) -> {
+    withStack(16, (p: local Ptr) -> {
         let x = checkChoice(k)?;
         writeI64Le(p, 0, x + 10);
         Ok(readI64Le(p, 0))
     })
 
 pub def scopedDynamic(n: Int): Int =
-    withStack(n, (p: ScopedPtr) -> {
+    withStack(n, (p: local Ptr) -> {
         writeI64Le(p, 0, n + 7);
         readI64Le(p, 0)
     })
 
 pub def scopedForeignCheck(k: Int): Result Int String =
-    withForeign(foreignAlloc(16), (p: ScopedPtr) -> {
+    withForeign(foreignAlloc(16), (p: local Ptr) -> {
         let x = checkChoice(k)?;
         writeI64Le(p, 0, x + 20);
         Ok(readI64Le(p, 0))
@@ -37649,7 +37668,7 @@ def main(): Void = {
     printLn(intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3) + "|" + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(r6) + "|" + intToStr(r7) + "|" + intToStr(u));
     __foreignPtrTouch(fp);
     __stackRestore(0);
-    withStack(8, (p: ScopedPtr) -> __stackEndConst(8, p))
+    withStack(8, (p: local Ptr) -> __stackEndConst(8, p))
 }
 EOF
 "$SIDRA_BIN" --no-project -O0 --no-cache --runtime "$SIDRA_RUNTIME" "$T124_DIR/p1_1_internal_names.sdr" -o "$T124_DIR/p1_1_o0$EXE_EXT"
@@ -37702,7 +37721,7 @@ cat > "$T124_DIR/p1_1_extern.sdr" << 'EOF'
 use sys.ffi.{withForeign, foreignAlloc, withStack}
 use std.str.intToStr
 extern "__foreignPtrTouch" def __foreignPtrTouch(fp: ForeignPtr): Void
-extern "__stackEndConst" def __stackEndConst(n: Int, p: ScopedPtr): Void
+extern "__stackEndConst" def __stackEndConst(n: Int, p: local Ptr): Void
 def main(): Void = {
     let a = withForeign(foreignAlloc(8), (_) -> 11);
     let b = withStack(16, (_) -> 22);
@@ -37726,14 +37745,14 @@ def checkFill(v: Int): Bool = {
     setByte(p, 4, 0xBB);
     fillBytes(p, 1, v, 3);
     let ok1 = byteAt(p, 0) == 0xAA && byteAt(p, 1) == exp && byteAt(p, 2) == exp && byteAt(p, 3) == exp && byteAt(p, 4) == 0xBB;
-    let ok2 = withStack(5, (sp: ScopedPtr) -> {
+    let ok2 = withStack(5, (sp: local Ptr) -> {
         setByte(sp, 0, 0xCC);
         setByte(sp, 4, 0xDD);
         fillBytes(sp, 1, v, 3);
         byteAt(sp, 0) == 0xCC && byteAt(sp, 1) == exp && byteAt(sp, 2) == exp && byteAt(sp, 3) == exp && byteAt(sp, 4) == 0xDD
     });
     let fp = foreignAlloc(5);
-    let ok3 = withForeign(fp, (sp: ScopedPtr) -> {
+    let ok3 = withForeign(fp, (sp: local Ptr) -> {
         setByte(sp, 0, 0xEE);
         setByte(sp, 4, 0x11);
         fillBytes(sp, 1, v, 3);
@@ -37827,7 +37846,7 @@ assert js_sz < 150000, f"P1-4 JS blowup: {js_sz} bytes"
 assert wasm_sz < 20000, f"P1-4 WasmGC blowup: {wasm_sz} bytes"
 PYEOF
 fi
-echo "PASS [compiler_opt_stack_cls_ffi]: -O0 1M stack safety, entry-block withStack + lifetime, colliding cell promotion, zero-alloc withForeign/withStack, RawPtr fillBytes/zeroBytes (llvm.memset), cross-CGU SROA, and Astra R1 P1-1/P1-2/P1-4 regressions verified"
+echo "PASS [compiler_opt_stack_cls_ffi]: -O0 1M stack safety, entry-block withStack + lifetime, colliding cell promotion, zero-alloc withForeign/withStack, sys.ffi fillBytes/zeroBytes (llvm.memset), cross-CGU SROA, and Astra R1 P1-1/P1-2/P1-4 regressions verified"
 PASS=$((PASS + 1))
 
 # 127. Ergonomics: Bidirectional Inference, Syntax Unification, CLI, Mono Depth & Diagnostics (Part 1/2)
@@ -38750,6 +38769,10 @@ PASS=$((PASS + 1))
 
 # 183. Wave 5A: conc.sdr verified kernels, stopped-actor safety (`std.conc` API), saturated deadlines & PAL bounds
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/conc_runtime_w5a.sh
+PASS=$((PASS + 1))
+
+# 184. Wave 2b: Complete removal of legacy `ScopedPtr` / `NoScoped` / `RawPtr` / `withAlloca` / `scopedPtr*`
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/modes_wave2b_drop_scoped.sh
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
