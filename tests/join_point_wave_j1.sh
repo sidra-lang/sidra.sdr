@@ -89,6 +89,7 @@ cmp_out "$TMP_DIR/expected_chk_deep.txt" "$TMP_DIR/out_chk_deep_o2.txt"
 echo "[2/6] Checking LLVM IR has zero legacy __tr_* / \$eff\$wab\$ cells and reporting alloca count..."
 "$SIDRA_BIN" build --no-project --no-cache --contracts=erase -e -o "$TMP_DIR/j1.ll" tests/join_point_j1_e2e.sdr
 "$SIDRA_BIN" build --no-project --no-cache --contracts=check -e -o "$TMP_DIR/j1_chk.ll" "$TMP_DIR/j1_chk_deep.sdr"
+CC="$CC" HOST_CC_TARGET="$HOST_FLAGS" TMP_DIR="$TMP_DIR" sh "$(dirname "$0")/verify_ir.sh" "$TMP_DIR/j1.ll" "$TMP_DIR/j1_chk.ll"
 python3 - "$TMP_DIR/j1.ll" "$TMP_DIR/j1_chk.ll" <<'PY'
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()

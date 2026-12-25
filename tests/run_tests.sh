@@ -38720,5 +38720,9 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/ffi_auto_pin_out_param.sh
 PASS=$((PASS + 1))
 
+# 178. Runtime Makefile switching matrix, symbol uniqueness, CFLAGS_COLD ASan propagation & gcPrintStats buffer check
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/runtime_build_smoke.sh
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

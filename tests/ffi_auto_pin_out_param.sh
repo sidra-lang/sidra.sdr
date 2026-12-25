@@ -464,6 +464,7 @@ EOF
 # Build with SIDRA_JOBS=1 and SIDRA_JOBS=4 and emit IR to verify invariants
 SIDRA_JOBS=1 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -e "$TMP_DIR/pos_ffi.sdr" -o "$TMP_DIR/pos_ffi_j1.ll"
 SIDRA_JOBS=4 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -e "$TMP_DIR/pos_ffi.sdr" -o "$TMP_DIR/pos_ffi_j4.ll"
+CC="$CC" HOST_CC_TARGET="$HOST_CC_TARGET" TMP_DIR="$TMP_DIR" sh "$(dirname "$0")/verify_ir.sh" "$TMP_DIR/pos_ffi_j1.ll" "$TMP_DIR/pos_ffi_j4.ll"
 diff -u "$TMP_DIR/pos_ffi_j1.ll" "$TMP_DIR/pos_ffi_j4.ll"
 echo "PASS [jobs_1_vs_4_ir_identical]"
 PASS=$((PASS + 1))

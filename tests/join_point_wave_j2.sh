@@ -194,6 +194,7 @@ echo "PASS [j2_native_and_eval]"
 
 echo "[2/5] Checking LLVM IR has zero legacy synthetic control cells..."
 "$SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/j2.ll" "$TMP_DIR/j2_multishot.sdr"
+CC="$CC" TMP_DIR="$TMP_DIR" sh "$(dirname "$0")/verify_ir.sh" "$TMP_DIR/j2.ll"
 python3 - "$TMP_DIR/j2.ll" <<'PY'
 import sys
 ir = open(sys.argv[1], encoding="utf-8").read()
@@ -443,6 +444,7 @@ fi
 
 echo "[5/6] Checking join_lint (--contracts=check) on j2_multishot.sdr..."
 "$SIDRA_BIN" build --no-project --no-cache --contracts=check -e -o "$TMP_DIR/j2_chk.ll" "$TMP_DIR/j2_multishot.sdr"
+CC="$CC" TMP_DIR="$TMP_DIR" sh "$(dirname "$0")/verify_ir.sh" "$TMP_DIR/j2_chk.ll"
 echo "PASS [j2_join_lint]"
 
 echo "[6/6] Checking floatJumps linear scaling on 800 sequential break/continue statements..."

@@ -459,6 +459,7 @@ def main(): Void = {
 EOF
 
 "$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/e1_core.ll" "$TMP_DIR/e1_core.sdr"
+CC="$CC" HOST_CC_TARGET="$HOST_CC_TARGET" TMP_DIR="$TMP_DIR" sh "$(dirname "$0")/verify_ir.sh" "$TMP_DIR/e1_core.ll"
 "$PYTHON" - "$TMP_DIR/e1_core.ll" << 'PYEOF'
 import re, sys
 
@@ -565,6 +566,7 @@ def main(): Void = {
 EOF
 
 "$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/e1_fiber.ll" "$TMP_DIR/e1_fiber.sdr"
+CC="$CC" HOST_CC_TARGET="$HOST_CC_TARGET" TMP_DIR="$TMP_DIR" sh "$(dirname "$0")/verify_ir.sh" "$TMP_DIR/e1_fiber.ll"
 "$PYTHON" - "$TMP_DIR/e1_fiber.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
@@ -665,6 +667,7 @@ def main(): Void = {
 EOF
 
 "$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/e1_budget.ll" "$TMP_DIR/e1_budget.sdr"
+CC="$CC" HOST_CC_TARGET="$HOST_CC_TARGET" TMP_DIR="$TMP_DIR" sh "$(dirname "$0")/verify_ir.sh" "$TMP_DIR/e1_budget.ll"
 "$PYTHON" - "$TMP_DIR/e1_budget.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
