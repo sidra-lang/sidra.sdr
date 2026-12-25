@@ -65,7 +65,29 @@ pub data TransErr {
     ErrSaveLeakAtExit,
     ErrDynAllocaLeakInLoop,
     ErrOutOfOrderRestore,
+    ErrUseUninitClosure,
 } : Eq
+
+/// Abstract definite-initialization state for a tracked stack closure `alloca { ptr, { ... } }`.
+/// Forms a height-2 join-semilattice where any uninitialized path dominates merge:
+///   `CiBottom` (0) < `CiUninit` (1) < `CiMaybeUninit` (2)
+///   `CiBottom` (0) < `CiInited` (1) < `CiMaybeUninit` (2)
+pub data ClosureInitState {
+    CiBottom,
+    CiUninit,
+    CiInited,
+    CiMaybeUninit,
+} : Eq
+
+/// Finite height rank (`0..2`) for `ClosureInitState` proving CFG worklist termination.
+pub verified def closureInitRank(s: ClosureInitState): Int
+    ensures r -> r >= 0 && r <= 2
+= exhaustive match s {
+    CiBottom -> 0,
+    CiUninit -> 1,
+    CiInited -> 1,
+    CiMaybeUninit -> 2,
+}
 
 /// Canonical well-formedness invariant for `SlotState`.
 pub verified def slotStateWellFormed(s: SlotState): Bool
@@ -533,3 +555,137 @@ pub verified def worklistEdgeNeedsPropagate(
     ensures r -> (succSeenEpoch < curGuardEpoch ==> r)
     ensures r -> ((!succUnreached && !latticeRankGrew && succSeenEpoch >= curGuardEpoch) ==> !r)
 = succUnreached || latticeRankGrew || succSeenEpoch < curGuardEpoch
+
+// ============================================================================
+// 7. Stack Closure Definite-Initialization Semilattice & Transitions
+// ============================================================================
+
+/// Join two `ClosureInitState` values at a CFG merge point.
+/// Definite initialization requires ALL incoming reachable paths to have initialized
+/// the closure slot (`CiUninit ⊔ CiInited == CiMaybeUninit`).
+pub verified def closureInitJoin(a: ClosureInitState, b: ClosureInitState): ClosureInitState
+    ensures r -> (a == CiBottom ==> r == b)
+        && (b == CiBottom ==> r == a)
+        && (a == b ==> r == a)
+        && ((a == CiMaybeUninit || b == CiMaybeUninit) ==> r == CiMaybeUninit)
+        && ((a == CiUninit && b == CiInited) ==> r == CiMaybeUninit)
+        && ((a == CiInited && b == CiUninit) ==> r == CiMaybeUninit)
+        && closureInitRank(r) >= closureInitRank(a)
+        && closureInitRank(r) >= closureInitRank(b)
+        && (r != a ==> closureInitRank(r) > closureInitRank(a))
+= if (a == CiBottom) b
+  else if (b == CiBottom) a
+  else if (a == b) a
+  else CiMaybeUninit
+
+/// Transition a tracked closure slot on `@llvm.lifetime.start.p0`:
+/// starting a fresh lifetime renders the slot uninitialized until its entry pointer is written.
+pub verified def closureInitOnLifetimeStart(st: ClosureInitState): ClosureInitState
+    ensures r -> (st == CiBottom ==> r == CiBottom)
+        && (st != CiBottom ==> r == CiUninit)
+= if (st == CiBottom) CiBottom else CiUninit
+
+/// Transition a tracked closure slot on `@llvm.lifetime.end.p0`:
+/// ending a slot's lifetime invalidates any prior initialization (`CiUninit`).
+pub verified def closureInitOnLifetimeEnd(st: ClosureInitState): ClosureInitState
+    ensures r -> (st == CiBottom ==> r == CiBottom)
+        && (st != CiBottom ==> r == CiUninit)
+= if (st == CiBottom) CiBottom else CiUninit
+
+/// Transition a tracked closure slot on `@llvm.memset`:
+/// filling offset 0 with repeated bytes (including `i8 0` zero-initialization) clears
+/// any valid entry function pointer, resetting the slot to `CiUninit`.
+pub verified def closureInitOnMemset(st: ClosureInitState, coversEntryPtr: Bool): ClosureInitState
+    ensures r -> (st == CiBottom ==> r == CiBottom)
+        && (st != CiBottom && coversEntryPtr ==> r == CiUninit)
+        && (st != CiBottom && !coversEntryPtr ==> r == st)
+= if (st == CiBottom) CiBottom
+  else if (coversEntryPtr) CiUninit
+  else st
+
+/// Transition a tracked closure slot when its entry-pointer field (offset 0) is validly written.
+pub verified def closureInitOnWrite(st: ClosureInitState): ClosureInitState
+    ensures r -> (st == CiBottom ==> r == CiBottom)
+        && (st != CiBottom ==> r == CiInited)
+= if (st == CiBottom) CiBottom else CiInited
+
+/// Entry-pointer initialization gate for `store` / `baseWriteHelper` targeting offset 0
+/// of a tracked closure slot: only a non-null/non-zero/non-undef/non-poison `ptr` store
+/// or aggregate closure struct store initializes the closure's entry function pointer.
+pub verified def closureStoreInitializesEntryPtr(
+    isPtrStore: Bool,
+    isAggStructStore: Bool,
+    valIsNullZeroOrUndef: Bool
+): Bool
+    ensures r -> (valIsNullZeroOrUndef ==> !r)
+        && ((!isPtrStore && !isAggStructStore) ==> !r)
+        && (r == ((isPtrStore || isAggStructStore) && !valIsNullZeroOrUndef))
+= (isPtrStore || isAggStructStore) && !valIsNullZeroOrUndef
+
+/// Combined state transition for a `store` / `baseWriteHelper` targeting offset 0 of a
+/// tracked closure slot: valid entry-pointer writes transition to `CiInited`, while
+/// invalid writes (`i64 0`, `ptr null`, `{ ptr null, ... }`, `zeroinitializer`) clobber
+/// offset 0 and reset the slot to `CiUninit`.
+pub verified def closureInitOnStore(
+    st: ClosureInitState,
+    isPtrStore: Bool,
+    isAggStructStore: Bool,
+    valIsNullZeroOrUndef: Bool
+): ClosureInitState
+    ensures r -> (st == CiBottom ==> r == CiBottom)
+        && (st != CiBottom && closureStoreInitializesEntryPtr(isPtrStore, isAggStructStore, valIsNullZeroOrUndef) ==> r == CiInited)
+        && (st != CiBottom && !closureStoreInitializesEntryPtr(isPtrStore, isAggStructStore, valIsNullZeroOrUndef) ==> r == CiUninit)
+= if (st == CiBottom) CiBottom
+  else if (closureStoreInitializesEntryPtr(isPtrStore, isAggStructStore, valIsNullZeroOrUndef)) closureInitOnWrite(st)
+  else CiUninit
+
+/// Entry-pointer initialization gate for `@llvm.memcpy` / `@llvm.memmove` targeting
+/// offset 0 of a closure slot: on LP64 the entry `ptr` occupies bytes `0..7`, so
+/// copies with unknown (`< 0`) or `< 8` byte lengths fail closed (`false`).
+pub verified def closureMemcpyInitializesEntryPtr(copyBytes: Int): Bool
+    ensures r -> (copyBytes < 8 ==> !r)
+        && (copyBytes >= 8 ==> r)
+= copyBytes >= 8
+
+/// Combined state transition for `@llvm.memcpy` / `@llvm.memmove` targeting offset 0
+/// of a tracked closure slot.
+pub verified def closureInitOnMemcpy(st: ClosureInitState, copyBytes: Int): ClosureInitState
+    ensures r -> (st == CiBottom ==> r == CiBottom)
+        && (st != CiBottom && closureMemcpyInitializesEntryPtr(copyBytes) ==> r == CiInited)
+        && (st != CiBottom && !closureMemcpyInitializesEntryPtr(copyBytes) ==> r == CiUninit)
+= if (st == CiBottom) CiBottom
+  else if (closureMemcpyInitializesEntryPtr(copyBytes)) closureInitOnWrite(st)
+  else CiUninit
+
+/// Classification gate deciding whether a static `alloca` must be tracked by the
+/// stack-closure definite-initialization checker:
+///   - Only `{ ptr, { ... } }` allocas (`hasClosureShape`) are eligible;
+///   - Non-closure Sidra TBAA evidence (`sidra_adt_field*`, `sidra_cell_*`, etc.) excludes;
+///   - Inside a Sidra-emitted module (`isSidraModule`), requires positive closure evidence
+///     (`launder.invariant.group` or `!tbaa !sidra_cls_field`) so plain C `extern data` /
+///     `local cell` structs with `{ ptr, { ... } }` layout are not misclassified as closures;
+///   - In standalone IR fixtures (`!isSidraModule`), tracks all `{ ptr, { ... } }` allocas.
+pub verified def shouldTrackClosureAlloca(
+    hasClosureShape: Bool,
+    isSidraModule: Bool,
+    hasClsEvidence: Bool,
+    hasNonClsEvidence: Bool
+): Bool
+    ensures r -> (!hasClosureShape ==> !r)
+        && (hasNonClsEvidence ==> !r)
+        && ((isSidraModule && !hasClsEvidence) ==> !r)
+        && (r == (hasClosureShape && !hasNonClsEvidence && (!isSidraModule || hasClsEvidence)))
+= hasClosureShape && !hasNonClsEvidence && (!isSidraModule || hasClsEvidence)
+
+/// Check legality of passing, loading, or escaping a tracked stack closure `alloca`.
+/// Fails closed unless the closure slot is definitely initialized (`CiInited`).
+pub verified def closureInitCheckUse(st: ClosureInitState): TransErr
+    ensures r -> (r == ErrOk <==> st == CiInited)
+        && ((st == CiUninit || st == CiMaybeUninit) ==> r == ErrUseUninitClosure)
+        && (st == CiBottom ==> r == ErrConflictState)
+= exhaustive match st {
+    CiInited -> ErrOk,
+    CiUninit -> ErrUseUninitClosure,
+    CiMaybeUninit -> ErrUseUninitClosure,
+    CiBottom -> ErrConflictState,
+}

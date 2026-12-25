@@ -1318,8 +1318,8 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
         tv_proto_mutants = [
             (
                 "tv_oversized_lifetime_start",
-                "requires !s.exitedClean\n        && markerBytes > 0 && markerBytes <= s.slotBytes",
-                "requires !s.exitedClean\n        && markerBytes > 0",
+                "= if (lifetimeStartSizeValid(markerBytes, s.slotBytes)) TvProtoState {",
+                "= if (markerBytes > 0) TvProtoState {",
             ),
             (
                 "tv_restore_keeps_dyn_live",
@@ -1341,6 +1341,11 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                 "def protocolStep_funcExit(s: TvProtoState): TvProtoState\n    requires !s.exitedClean\n        && (s.staticKind == SkUninit || s.staticKind == SkEnded)",
                 "def protocolStep_funcExit(s: TvProtoState): TvProtoState\n    requires !s.exitedClean",
             ),
+            (
+                "tv_use_uninit_closure",
+                "def protocolStep_closureUse(s: TvProtoState): TvProtoState\n    requires !s.exitedClean && s.staticKind == SkLive\n= match closureInitCheckUse(s.closureInit) {",
+                "def protocolStep_closureUse(s: TvProtoState): TvProtoState\n    requires !s.exitedClean && s.staticKind == SkLive\n= match ErrOk {",
+            ),
         ]
         for mname, old_s, new_s in tv_proto_mutants:
             assert old_s in tv_proto_base, f"TV protocol mutant anchor not found for {mname}"
@@ -1357,6 +1362,137 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
             assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
                 "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
             ), (mname, dm)
+
+        # Cross-file kernel mutation tests: prove `stack_lifetime_tv_protocol.sdr` is
+        # genuinely coupled to the real production kernels in `tools/ir_stack_verify/kernel.sdr`
+        # (breaking any transition/check kernel in `kernel.sdr` must break the protocol proof).
+        tv_kernel_path = repo_root / "tools" / "ir_stack_verify" / "kernel.sdr"
+        tv_kernel_base = tv_kernel_path.read_text(encoding="utf-8")
+        tv_kernel_mutants = [
+            (
+                "tv_kmut_lt_start_size_valid",
+                "pub verified def lifetimeStartSizeValid(markerBytes: Int, slotBytes: Int): Bool\n"
+                "    ensures r -> r == (markerBytes > 0 && slotBytes > 0 && markerBytes <= slotBytes)\n"
+                "        && (markerBytes <= 0 ==> !r)\n"
+                "        && (slotBytes <= 0 ==> !r)\n"
+                "        && (markerBytes > slotBytes ==> !r)\n"
+                "= markerBytes > 0 && slotBytes > 0 && markerBytes <= slotBytes",
+                "pub def lifetimeStartSizeValid(markerBytes: Int, slotBytes: Int): Bool\n"
+                "= markerBytes > 0 && slotBytes > 0",
+            ),
+            (
+                "tv_kmut_lt_start_marks_inited",
+                "pub verified def closureInitOnLifetimeStart(st: ClosureInitState): ClosureInitState\n"
+                "    ensures r -> (st == CiBottom ==> r == CiBottom)\n"
+                "        && (st != CiBottom ==> r == CiUninit)\n"
+                "= if (st == CiBottom) CiBottom else CiUninit",
+                "pub def closureInitOnLifetimeStart(st: ClosureInitState): ClosureInitState\n"
+                "= CiInited",
+            ),
+            (
+                "tv_kmut_lt_end_keeps_inited",
+                "pub verified def closureInitOnLifetimeEnd(st: ClosureInitState): ClosureInitState\n"
+                "    ensures r -> (st == CiBottom ==> r == CiBottom)\n"
+                "        && (st != CiBottom ==> r == CiUninit)\n"
+                "= if (st == CiBottom) CiBottom else CiUninit",
+                "pub def closureInitOnLifetimeEnd(st: ClosureInitState): ClosureInitState\n"
+                "= st",
+            ),
+            (
+                "tv_kmut_memset_keeps_inited",
+                "pub verified def closureInitOnMemset(st: ClosureInitState, coversEntryPtr: Bool): ClosureInitState\n"
+                "    ensures r -> (st == CiBottom ==> r == CiBottom)\n"
+                "        && (st != CiBottom && coversEntryPtr ==> r == CiUninit)\n"
+                "        && (st != CiBottom && !coversEntryPtr ==> r == st)\n"
+                "= if (st == CiBottom) CiBottom\n"
+                "  else if (coversEntryPtr) CiUninit\n"
+                "  else st",
+                "pub def closureInitOnMemset(st: ClosureInitState, coversEntryPtr: Bool): ClosureInitState\n"
+                "= st",
+            ),
+            (
+                "tv_kmut_store_accepts_null",
+                "pub verified def closureStoreInitializesEntryPtr(\n"
+                "    isPtrStore: Bool,\n"
+                "    isAggStructStore: Bool,\n"
+                "    valIsNullZeroOrUndef: Bool\n"
+                "): Bool\n"
+                "    ensures r -> (valIsNullZeroOrUndef ==> !r)\n"
+                "        && ((!isPtrStore && !isAggStructStore) ==> !r)\n"
+                "        && (r == ((isPtrStore || isAggStructStore) && !valIsNullZeroOrUndef))\n"
+                "= (isPtrStore || isAggStructStore) && !valIsNullZeroOrUndef",
+                "pub def closureStoreInitializesEntryPtr(\n"
+                "    isPtrStore: Bool,\n"
+                "    isAggStructStore: Bool,\n"
+                "    valIsNullZeroOrUndef: Bool\n"
+                "): Bool\n"
+                "= isPtrStore || isAggStructStore",
+            ),
+            (
+                "tv_kmut_memcpy_accepts_short",
+                "pub verified def closureMemcpyInitializesEntryPtr(copyBytes: Int): Bool\n"
+                "    ensures r -> (copyBytes < 8 ==> !r)\n"
+                "        && (copyBytes >= 8 ==> r)\n"
+                "= copyBytes >= 8",
+                "pub def closureMemcpyInitializesEntryPtr(copyBytes: Int): Bool\n"
+                "= copyBytes >= 4",
+            ),
+            (
+                "tv_kmut_join_optimistic",
+                "pub verified def closureInitJoin(a: ClosureInitState, b: ClosureInitState): ClosureInitState\n"
+                "    ensures r -> (a == CiBottom ==> r == b)\n"
+                "        && (b == CiBottom ==> r == a)\n"
+                "        && (a == b ==> r == a)\n"
+                "        && ((a == CiMaybeUninit || b == CiMaybeUninit) ==> r == CiMaybeUninit)\n"
+                "        && ((a == CiUninit && b == CiInited) ==> r == CiMaybeUninit)\n"
+                "        && ((a == CiInited && b == CiUninit) ==> r == CiMaybeUninit)\n"
+                "        && closureInitRank(r) >= closureInitRank(a)\n"
+                "        && closureInitRank(r) >= closureInitRank(b)\n"
+                "        && (r != a ==> closureInitRank(r) > closureInitRank(a))\n"
+                "= if (a == CiBottom) b\n"
+                "  else if (b == CiBottom) a\n"
+                "  else if (a == b) a\n"
+                "  else CiMaybeUninit",
+                "pub def closureInitJoin(a: ClosureInitState, b: ClosureInitState): ClosureInitState\n"
+                "= if (a == CiInited || b == CiInited) CiInited else CiUninit",
+            ),
+            (
+                "tv_kmut_check_use_allows_uninit",
+                "pub verified def closureInitCheckUse(st: ClosureInitState): TransErr\n"
+                "    ensures r -> (r == ErrOk <==> st == CiInited)\n"
+                "        && ((st == CiUninit || st == CiMaybeUninit) ==> r == ErrUseUninitClosure)\n"
+                "        && (st == CiBottom ==> r == ErrConflictState)\n"
+                "= exhaustive match st {\n"
+                "    CiInited -> ErrOk,\n"
+                "    CiUninit -> ErrUseUninitClosure,\n"
+                "    CiMaybeUninit -> ErrUseUninitClosure,\n"
+                "    CiBottom -> ErrConflictState,\n"
+                "}",
+                "pub def closureInitCheckUse(st: ClosureInitState): TransErr\n"
+                "= ErrOk",
+            ),
+        ]
+        for kmname, kold, knew in tv_kernel_mutants:
+            assert kold in tv_kernel_base, f"TV kernel mutant anchor not found for {kmname}"
+            km_root = tmp / kmname
+            (km_root / "tools" / "ir_stack_verify").mkdir(parents=True, exist_ok=True)
+            (km_root / "verify").mkdir(parents=True, exist_ok=True)
+            (km_root / "tools" / "ir_stack_verify" / "kernel.sdr").write_text(
+                tv_kernel_base.replace(kold, knew, 1), encoding="utf-8", newline="\n"
+            )
+            km_proto = km_root / "verify" / "stack_lifetime_tv_protocol.sdr"
+            km_proto.write_text(tv_proto_base, encoding="utf-8", newline="\n")
+            rkm = run([
+                sidra, "verify", "--no-project", "--no-cache",
+                "--src-root", str(km_root),
+                "--protocol", "--induction", "--no-vacuity",
+                "--json", "--solver", z3_bin, str(km_proto),
+            ])
+            assert rkm.returncode == 1, f"TV kernel mutant {kmname} unexpectedly passed protocol:\n{rkm.stdout}\n{rkm.stderr}"
+            dkm = json.loads(rkm.stdout)
+            assert dkm["ok"] is False and dkm["obligations"][0]["reason"] in (
+                "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
+            ), (kmname, dkm)
         # Wave 5A freestanding runtime verified kernels (`runtime/src/conc.sdr`)
         conc_path = repo_root / "runtime" / "src" / "conc.sdr"
         conc_rt_root = repo_root / "runtime" / "src"

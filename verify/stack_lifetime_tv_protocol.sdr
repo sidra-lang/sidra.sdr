@@ -1,35 +1,48 @@
 // Unbounded inductive protocol proof for LLVM IR Stack & Lifetime Translation Validation:
 //   sidra verify --protocol --induction --src-root . verify/stack_lifetime_tv_protocol.sdr
 //
-// Models the abstract state machine of `tools/ir_stack_verify/kernel.sdr` (importing its
-// `SlotKind` and `SaveState` lattice enums directly) and proves unboundedly via k-induction
-// (with full non-vacuity reachability verification of every action!) that:
+// Directly executes the real production transition and legality kernels from
+// `tools/ir_stack_verify/kernel.sdr` (`lifetimeStartSizeValid`, `lifetimeEndSizeValid`,
+// `closureInitOnLifetimeStart`, `closureInitOnLifetimeEnd`, `closureInitOnMemset`,
+// `closureInitOnStore`, `closureInitOnMemcpy`, `closureInitCheckUse`, `closureInitJoin`,
+// `saveOnStackSave`, `saveOnStackRestore`, `saveCheckExit`, `saveOnOuterRestore`)
+// and proves unboundedly via k-induction (with full action non-vacuity checking!) that:
 //   1. A static lifetime-managed slot stays well-formed (`SkLive <==> staticLiveSize > 0`),
 //      never exceeds its underlying `alloca` byte width (`staticLiveSize <= slotBytes`),
 //      and every accepted memory/call access observes `SkLive`.
-//   2. Nested `@llvm.stacksave` tokens (`outerSave`, `innerSave`) obey strict LIFO stack
-//      discipline (`innerSave == SpSaved ==> outerSave == SpSaved`): an outer `stackrestore`
-//      cannot cross an active inner `stacksave`.
-//   3. A dynamic `alloca` guarded by a `@llvm.stacksave` token can never remain `SkLive`
-//      once its enclosing `stacksave` has been restored (`dynKind == SkLive ==> outerSave == SpSaved`),
-//      preventing Use-After-Restore (PR #405 R1 P1-1).
-//   4. Normal function exit (`ret`) is accepted only when static slots and both outer/inner
+//   2. A tracked stack closure slot is `CiInited` iff its entry pointer was validly written
+//      since the latest `lifetime.start` / `lifetime.end` / zeroing `memset` / uninit merge /
+//      invalid store / short memcpy, and every `ErrOk` verdict from `closureInitCheckUse`
+//      observes BOTH `SkLive` and a real prior valid write (`wroteSinceStart`).
+//   3. Nested `@llvm.stacksave` tokens (`outerSave`, `innerSave`) obey strict LIFO stack
+//      discipline (`innerSave == SpSaved ==> outerSave == SpSaved`).
+//   4. A dynamic `alloca` guarded by a `@llvm.stacksave` token can never remain `SkLive`
+//      once its enclosing `stacksave` has been restored (`dynKind == SkLive ==> outerSave == SpSaved`).
+//   5. Normal function exit (`ret`) is accepted only when static slots and both outer/inner
 //      `stacksave` tokens are closed (`SkUninit | SkEnded` and `SpUninit | SpRestored`).
 
 use tools.ir_stack_verify.kernel.{
     SlotKind, SkUninit, SkLive, SkEnded,
-    SaveState, SpUninit, SpSaved, SpRestored
+    SaveState, SpUninit, SpSaved, SpRestored,
+    TransErr, ErrOk,
+    ClosureInitState, CiUninit, CiInited,
+    lifetimeStartSizeValid, lifetimeEndSizeValid,
+    closureInitOnLifetimeStart, closureInitOnLifetimeEnd, closureInitOnMemset,
+    closureInitOnStore, closureInitOnMemcpy, closureInitCheckUse, closureInitJoin
 }
 
 data TvProtoState {
     slotBytes: Int,
     staticKind: SlotKind,
     staticLiveSize: Int,
+    closureInit: ClosureInitState,
+    wroteSinceStart: Bool,
     outerSave: SaveState,
     innerSave: SaveState,
     dynKind: SlotKind,
     dynLiveSize: Int,
     staticAccessLive: Bool,
+    closureUseSafe: Bool,
     dynAccessLive: Bool,
     exitedClean: Bool,
 }
@@ -38,30 +51,132 @@ def protocolInit(): TvProtoState = TvProtoState {
     slotBytes: 4,
     staticKind: SkUninit,
     staticLiveSize: 0,
+    closureInit: CiUninit,
+    wroteSinceStart: false,
     outerSave: SpUninit,
     innerSave: SpUninit,
     dynKind: SkUninit,
     dynLiveSize: 0,
     staticAccessLive: true,
+    closureUseSafe: true,
     dynAccessLive: true,
     exitedClean: false,
 }
 
 def protocolStep_lifetimeStart(s: TvProtoState, markerBytes: Int): TvProtoState
     requires !s.exitedClean
-        && markerBytes > 0 && markerBytes <= s.slotBytes
         && (s.staticKind == SkUninit || s.staticKind == SkEnded)
-= TvProtoState {
+= if (lifetimeStartSizeValid(markerBytes, s.slotBytes)) TvProtoState {
     slotBytes: s.slotBytes,
     staticKind: SkLive,
     staticLiveSize: markerBytes,
+    closureInit: closureInitOnLifetimeStart(s.closureInit),
+    wroteSinceStart: false,
     outerSave: s.outerSave,
     innerSave: s.innerSave,
     dynKind: s.dynKind,
     dynLiveSize: s.dynLiveSize,
     staticAccessLive: s.staticAccessLive,
+    closureUseSafe: s.closureUseSafe,
     dynAccessLive: s.dynAccessLive,
     exitedClean: false,
+} else s
+
+def protocolStep_closureInitWrite(s: TvProtoState, isPtrStore: Bool, isAggStructStore: Bool, valIsNullZeroOrUndef: Bool): TvProtoState
+    requires !s.exitedClean && s.staticKind == SkLive
+= {
+    let nxtCi = closureInitOnStore(s.closureInit, isPtrStore, isAggStructStore, valIsNullZeroOrUndef);
+    let validWrite = (isPtrStore || isAggStructStore) && !valIsNullZeroOrUndef;
+    TvProtoState {
+        slotBytes: s.slotBytes,
+        staticKind: s.staticKind,
+        staticLiveSize: s.staticLiveSize,
+        closureInit: nxtCi,
+        wroteSinceStart: validWrite,
+        outerSave: s.outerSave,
+        innerSave: s.innerSave,
+        dynKind: s.dynKind,
+        dynLiveSize: s.dynLiveSize,
+        staticAccessLive: s.staticAccessLive,
+        closureUseSafe: s.closureUseSafe,
+        dynAccessLive: s.dynAccessLive,
+        exitedClean: false,
+    }
+}
+
+def protocolStep_closureInitMemcpy(s: TvProtoState, copyBytes: Int): TvProtoState
+    requires !s.exitedClean && s.staticKind == SkLive
+= TvProtoState {
+    slotBytes: s.slotBytes,
+    staticKind: s.staticKind,
+    staticLiveSize: s.staticLiveSize,
+    closureInit: closureInitOnMemcpy(s.closureInit, copyBytes),
+    wroteSinceStart: copyBytes >= 8,
+    outerSave: s.outerSave,
+    innerSave: s.innerSave,
+    dynKind: s.dynKind,
+    dynLiveSize: s.dynLiveSize,
+    staticAccessLive: s.staticAccessLive,
+    closureUseSafe: s.closureUseSafe,
+    dynAccessLive: s.dynAccessLive,
+    exitedClean: false,
+}
+
+def protocolStep_closureZeroMemset(s: TvProtoState): TvProtoState
+    requires !s.exitedClean && s.staticKind == SkLive
+= TvProtoState {
+    slotBytes: s.slotBytes,
+    staticKind: s.staticKind,
+    staticLiveSize: s.staticLiveSize,
+    closureInit: closureInitOnMemset(s.closureInit, true),
+    wroteSinceStart: false,
+    outerSave: s.outerSave,
+    innerSave: s.innerSave,
+    dynKind: s.dynKind,
+    dynLiveSize: s.dynLiveSize,
+    staticAccessLive: s.staticAccessLive,
+    closureUseSafe: s.closureUseSafe,
+    dynAccessLive: s.dynAccessLive,
+    exitedClean: false,
+}
+
+def protocolStep_closureBranchMergeUninit(s: TvProtoState): TvProtoState
+    requires !s.exitedClean && s.staticKind == SkLive
+= TvProtoState {
+    slotBytes: s.slotBytes,
+    staticKind: s.staticKind,
+    staticLiveSize: s.staticLiveSize,
+    closureInit: closureInitJoin(s.closureInit, CiUninit),
+    wroteSinceStart: false,
+    outerSave: s.outerSave,
+    innerSave: s.innerSave,
+    dynKind: s.dynKind,
+    dynLiveSize: s.dynLiveSize,
+    staticAccessLive: s.staticAccessLive,
+    closureUseSafe: s.closureUseSafe,
+    dynAccessLive: s.dynAccessLive,
+    exitedClean: false,
+}
+
+def protocolStep_closureUse(s: TvProtoState): TvProtoState
+    requires !s.exitedClean && s.staticKind == SkLive
+= match closureInitCheckUse(s.closureInit) {
+    ErrOk -> TvProtoState {
+        slotBytes: s.slotBytes,
+        staticKind: s.staticKind,
+        staticLiveSize: s.staticLiveSize,
+        closureInit: s.closureInit,
+        wroteSinceStart: s.wroteSinceStart,
+        outerSave: s.outerSave,
+        innerSave: s.innerSave,
+        dynKind: s.dynKind,
+        dynLiveSize: s.dynLiveSize,
+        staticAccessLive: s.staticAccessLive,
+        closureUseSafe: s.closureUseSafe && s.staticKind == SkLive && s.wroteSinceStart,
+        dynAccessLive: s.dynAccessLive,
+        exitedClean: false,
+    },
+    _ -> s,
 }
 
 def protocolStep_staticAccess(s: TvProtoState): TvProtoState
@@ -70,11 +185,14 @@ def protocolStep_staticAccess(s: TvProtoState): TvProtoState
     slotBytes: s.slotBytes,
     staticKind: s.staticKind,
     staticLiveSize: s.staticLiveSize,
+    closureInit: s.closureInit,
+    wroteSinceStart: s.wroteSinceStart,
     outerSave: s.outerSave,
     innerSave: s.innerSave,
     dynKind: s.dynKind,
     dynLiveSize: s.dynLiveSize,
     staticAccessLive: s.staticKind == SkLive && s.staticLiveSize > 0 && s.staticLiveSize <= s.slotBytes,
+    closureUseSafe: s.closureUseSafe,
     dynAccessLive: s.dynAccessLive,
     exitedClean: false,
 }
@@ -82,20 +200,21 @@ def protocolStep_staticAccess(s: TvProtoState): TvProtoState
 def protocolStep_lifetimeEnd(s: TvProtoState, endBytes: Int): TvProtoState
     requires !s.exitedClean
         && s.staticKind == SkLive
-        && endBytes == s.staticLiveSize
-        && endBytes > 0 && endBytes <= s.slotBytes
-= TvProtoState {
+= if (lifetimeEndSizeValid(endBytes, s.staticLiveSize, s.slotBytes)) TvProtoState {
     slotBytes: s.slotBytes,
     staticKind: SkEnded,
     staticLiveSize: 0,
+    closureInit: closureInitOnLifetimeEnd(s.closureInit),
+    wroteSinceStart: false,
     outerSave: s.outerSave,
     innerSave: s.innerSave,
     dynKind: s.dynKind,
     dynLiveSize: s.dynLiveSize,
     staticAccessLive: s.staticAccessLive,
+    closureUseSafe: s.closureUseSafe,
     dynAccessLive: s.dynAccessLive,
     exitedClean: false,
-}
+} else s
 
 def protocolStep_outerStackSave(s: TvProtoState): TvProtoState
     requires !s.exitedClean
@@ -105,11 +224,14 @@ def protocolStep_outerStackSave(s: TvProtoState): TvProtoState
     slotBytes: s.slotBytes,
     staticKind: s.staticKind,
     staticLiveSize: s.staticLiveSize,
+    closureInit: s.closureInit,
+    wroteSinceStart: s.wroteSinceStart,
     outerSave: SpSaved,
     innerSave: s.innerSave,
     dynKind: s.dynKind,
     dynLiveSize: s.dynLiveSize,
     staticAccessLive: s.staticAccessLive,
+    closureUseSafe: s.closureUseSafe,
     dynAccessLive: s.dynAccessLive,
     exitedClean: false,
 }
@@ -122,11 +244,14 @@ def protocolStep_innerStackSave(s: TvProtoState): TvProtoState
     slotBytes: s.slotBytes,
     staticKind: s.staticKind,
     staticLiveSize: s.staticLiveSize,
+    closureInit: s.closureInit,
+    wroteSinceStart: s.wroteSinceStart,
     outerSave: s.outerSave,
     innerSave: SpSaved,
     dynKind: s.dynKind,
     dynLiveSize: s.dynLiveSize,
     staticAccessLive: s.staticAccessLive,
+    closureUseSafe: s.closureUseSafe,
     dynAccessLive: s.dynAccessLive,
     exitedClean: false,
 }
@@ -139,11 +264,14 @@ def protocolStep_dynAlloca(s: TvProtoState): TvProtoState
     slotBytes: s.slotBytes,
     staticKind: s.staticKind,
     staticLiveSize: s.staticLiveSize,
+    closureInit: s.closureInit,
+    wroteSinceStart: s.wroteSinceStart,
     outerSave: s.outerSave,
     innerSave: s.innerSave,
     dynKind: SkLive,
     dynLiveSize: 1,
     staticAccessLive: s.staticAccessLive,
+    closureUseSafe: s.closureUseSafe,
     dynAccessLive: s.dynAccessLive,
     exitedClean: false,
 }
@@ -154,11 +282,14 @@ def protocolStep_dynAccess(s: TvProtoState): TvProtoState
     slotBytes: s.slotBytes,
     staticKind: s.staticKind,
     staticLiveSize: s.staticLiveSize,
+    closureInit: s.closureInit,
+    wroteSinceStart: s.wroteSinceStart,
     outerSave: s.outerSave,
     innerSave: s.innerSave,
     dynKind: s.dynKind,
     dynLiveSize: s.dynLiveSize,
     staticAccessLive: s.staticAccessLive,
+    closureUseSafe: s.closureUseSafe,
     dynAccessLive: s.dynKind == SkLive && s.outerSave == SpSaved,
     exitedClean: false,
 }
@@ -169,11 +300,14 @@ def protocolStep_innerStackRestore(s: TvProtoState): TvProtoState
     slotBytes: s.slotBytes,
     staticKind: s.staticKind,
     staticLiveSize: s.staticLiveSize,
+    closureInit: s.closureInit,
+    wroteSinceStart: s.wroteSinceStart,
     outerSave: s.outerSave,
     innerSave: SpRestored,
     dynKind: s.dynKind,
     dynLiveSize: s.dynLiveSize,
     staticAccessLive: s.staticAccessLive,
+    closureUseSafe: s.closureUseSafe,
     dynAccessLive: s.dynAccessLive,
     exitedClean: false,
 }
@@ -186,11 +320,14 @@ def protocolStep_outerStackRestore(s: TvProtoState): TvProtoState
     slotBytes: s.slotBytes,
     staticKind: s.staticKind,
     staticLiveSize: s.staticLiveSize,
+    closureInit: s.closureInit,
+    wroteSinceStart: s.wroteSinceStart,
     outerSave: SpRestored,
     innerSave: s.innerSave,
     dynKind: if (s.dynKind == SkLive) SkEnded else s.dynKind,
     dynLiveSize: 0,
     staticAccessLive: s.staticAccessLive,
+    closureUseSafe: s.closureUseSafe,
     dynAccessLive: s.dynAccessLive,
     exitedClean: false,
 }
@@ -204,11 +341,14 @@ def protocolStep_funcExit(s: TvProtoState): TvProtoState
     slotBytes: s.slotBytes,
     staticKind: s.staticKind,
     staticLiveSize: s.staticLiveSize,
+    closureInit: s.closureInit,
+    wroteSinceStart: s.wroteSinceStart,
     outerSave: s.outerSave,
     innerSave: s.innerSave,
     dynKind: s.dynKind,
     dynLiveSize: s.dynLiveSize,
     staticAccessLive: s.staticAccessLive,
+    closureUseSafe: s.closureUseSafe,
     dynAccessLive: s.dynAccessLive,
     exitedClean: true,
 }
@@ -216,10 +356,13 @@ def protocolStep_funcExit(s: TvProtoState): TvProtoState
 def protocolInvariant(s: TvProtoState): Bool =
     s.slotBytes == 4
     && (if (s.staticKind == SkLive) s.staticLiveSize > 0 && s.staticLiveSize <= s.slotBytes else s.staticLiveSize == 0)
+    && (s.closureInit == CiInited ==> (s.staticKind == SkLive && s.wroteSinceStart))
+    && (s.wroteSinceStart ==> s.staticKind == SkLive)
     && (if (s.dynKind == SkLive) s.dynLiveSize > 0 else s.dynLiveSize == 0)
     && (s.innerSave == SpSaved ==> s.outerSave == SpSaved)
     && (s.dynKind == SkLive ==> s.outerSave == SpSaved)
     && s.staticAccessLive
+    && s.closureUseSafe
     && s.dynAccessLive
     && (s.exitedClean ==> (
         (s.staticKind == SkUninit || s.staticKind == SkEnded)
