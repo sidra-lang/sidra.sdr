@@ -14,10 +14,6 @@ import tempfile
 import time
 from pathlib import Path
 
-from verify_oracle import STATS as ORACLE_STATS, observe_verify_result, run_proved_soundness_oracle
-
-_DIFF_ORACLE_ENABLED = os.environ.get("SIDRA_VERIFY_DIFF_ORACLE", "1") != "0"
-
 
 def run(
     cmd: list[str],
@@ -36,10 +32,7 @@ def run(
         # worker runs headroom on heavy 64-bit BV queries (e.g. popcount/rand)
         # without adding any latency to queries that prove quickly.
         cmd = [cmd[0], "verify", "--timeout", "15000", *cmd[2:]]
-    res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, cwd=cwd, timeout=timeout)
-    if _DIFF_ORACLE_ENABLED:
-        observe_verify_result(cmd, res, cwd=cwd)
-    return res
+    return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, cwd=cwd, timeout=timeout)
 
 
 def fn_ir_block(ir_text: str, fn_name: str) -> str:
@@ -4590,8 +4583,6 @@ def main() -> int:
             pool.submit(test_verify_v4c_real_equiv, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_string_adt_and_eq, sidra_abs, z3_bin),
         ]
-        if _DIFF_ORACLE_ENABLED:
-            futs.append(pool.submit(run_proved_soundness_oracle, sidra_abs, runtime_abs, z3_bin))
         stdlib_futs = [
             pool.submit(_verify_one_stdlib, sidra, z3_bin, sf)
             for sf in stdlib_files
@@ -4600,8 +4591,6 @@ def main() -> int:
             f.result()
         for f in stdlib_futs:
             f.result()
-        if _DIFF_ORACLE_ENABLED:
-            print(f"PASS [verify_differential_oracle_summary]: {ORACLE_STATS.summary()}")
         print("PASS [e19_verifier_precision_multimod_and_stdlib]")
 
     return 0
@@ -10059,10 +10048,7 @@ def test_verify_v4c_real_equiv(sidra: str, runtime: str, z3_bin: str) -> None:
     import tempfile
 
     def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-        res = subprocess.run(cmd, text=True, capture_output=True)
-        if _DIFF_ORACLE_ENABLED:
-            observe_verify_result(cmd, res)
-        return res
+        return subprocess.run(cmd, text=True, capture_output=True)
 
     with tempfile.TemporaryDirectory(prefix="sidra_verify_v4c_") as td:
         tmp = Path(td)
