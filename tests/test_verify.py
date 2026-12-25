@@ -1071,6 +1071,16 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                 repo_root / "src" / "codegen" / "intrinsics.sdr",
                 ["isAtomicOpTyAllowed", "isValidAtomicOrder", "isValidCasFailOrder"],
             ),
+            (
+                repo_root / "src" / "verify" / "solver.sdr",
+                [
+                    "isValidBoundAdtDepth", "adtChildRemainingDepth", "boundAdtMaxRecUnfolds",
+                    "boundAdtCanUnfoldRec", "boundAdtFinalStatus",
+                    "boundAdtMayEmitLeafGuard", "boundAdtResolveChildDepth",
+                    "boundAdtShouldPruneArm", "boundAdtArmIsLive",
+                    "boundAdtReachBudgetFailClosed", "boundAdtCallDecision", "equivHelperIsProved",
+                ],
+            ),
         ]
         total_vk_proved = 0
         for host_path, fn_names in host_kernel_specs:
@@ -4685,6 +4695,7 @@ def main() -> int:
             pool.submit(test_verify_v4c_real_equiv, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_string_adt_and_eq, sidra_abs, z3_bin),
             pool.submit(test_verify_map_newtype_and_string_keys, sidra_abs, runtime_abs, z3_bin),
+            pool.submit(test_verify_bound_adt, sidra_abs, runtime_abs, z3_bin),
         ]
         stdlib_futs = [
             pool.submit(_verify_one_stdlib, sidra, z3_bin, sf)
@@ -11995,6 +12006,678 @@ def main(): Void = ()
         assert any(o["verdict"] == "refuted" for o in d_eq_bad["obligations"]), d_eq_bad
 
     print("PASS [verify_map_newtype_and_string_keys]: transparent Newtype keys, Map String congruence, soundness, and symbol table protocol verified")
+
+
+def test_verify_bound_adt(sidra: str, runtime: str, z3_bin: str) -> None:
+    """Test P1-5: `sidra verify --bound-adt D` bounded recursive ADT counterexample search."""
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_bound_adt_") as td:
+        tmp = Path(td)
+
+        def verify_json(name: str, src: str, extra_args: list[str] | None = None):
+            p = tmp / f"{name}.sdr"
+            p.write_text(src, encoding="utf-8", newline="\n")
+            cmd = [sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin]
+            if extra_args:
+                cmd.extend(extra_args)
+            cmd.append(str(p))
+            r = run(cmd)
+            return r, json.loads(r.stdout), p
+
+        def verify_text(name: str, src: str, extra_args: list[str] | None = None):
+            p = tmp / f"{name}.sdr"
+            p.write_text(src, encoding="utf-8", newline="\n")
+            cmd = [sidra, "verify", "--no-project", "--no-cache", "--solver", z3_bin]
+            if extra_args:
+                cmd.extend(extra_args)
+            cmd.append(str(p))
+            return run(cmd)
+
+        def materialize_ce(expr: str) -> str:
+            import re
+            return re.sub(r"(?<![A-Za-z0-9_])_(?![A-Za-z0-9_])", "0", expr)
+
+        def run_repro(name: str, src_with_main: str):
+            p = tmp / f"{name}.sdr"
+            p.write_text(src_with_main, encoding="utf-8", newline="\n")
+            return run([sidra, "run", "--no-project", "--no-cache", "--contracts=check", "--runtime", runtime, str(p)])
+
+        # 1) CLI validation & TCB guards
+        simple_p = tmp / "cli_simple.sdr"
+        simple_p.write_text("verified def okInt(x: Int): Int\n    ensures r -> r == x\n= x\ndef main(): Void = ()\n", encoding="utf-8", newline="\n")
+        for bad_args in [
+            ["verify", "--bound-adt", "0", str(simple_p)],
+            ["verify", "--bound-adt", "-1", str(simple_p)],
+            ["verify", "--bound-adt", "9", str(simple_p)],
+            ["verify", "--bound-adt", "abc", str(simple_p)],
+            ["verify", "--bound-adt", str(simple_p)],
+            ["verify", "--bound-adt=0", str(simple_p)],
+            ["verify", "--bound-adt", "3", "--verified-opt", str(simple_p)],
+            ["verify", "--bound-adt", "3", "--protocol", str(simple_p)],
+            ["build", "--bound-adt", "3", str(simple_p)],
+        ]:
+            rb = run([sidra, "--no-project", *bad_args])
+            assert rb.returncode != 0, f"Expected CLI error for {bad_args}, got 0: {rb.stdout}\n{rb.stderr}"
+
+        # 2) Non-recursive `Int` function with `--bound-adt 3` stays unbounded `proved`
+        r_nr, d_nr, _ = verify_json("nonrec_int", "verified def idInt(x: Int): Int\n    ensures r -> r == x\n= x\ndef main(): Void = ()\n", ["--bound-adt", "3"])
+        assert r_nr.returncode == 0 and d_nr["ok"] is True, d_nr
+        assert d_nr["bound_adt"] == 3 and d_nr["proved"] >= 1 and d_nr["proved_bounded"] == 0, d_nr
+        assert all(o["verdict"] == "proved" for o in d_nr["obligations"]), d_nr
+
+        # 3) Regular `verified def` on recursive `List Int`:
+        #    - Default (no `--bound-adt`) fails closed (`unknown` or non-proved)
+        #    - `--bound-adt 3` reports strictly `proved_bounded` (JSON + text), never `proved`
+        list_len_src = """
+data MyList {
+    MyNil,
+    MyCons(Int, MyList),
+}
+
+verified def myLen(xs: MyList): Int
+    ensures r -> r >= 0
+= match xs {
+    MyNil -> 0,
+    MyCons(_, rest) -> 1 + myLen(rest),
+}
+
+def main(): Void = ()
+"""
+        r_def, d_def, _ = verify_json("list_len_default", list_len_src)
+        assert r_def.returncode == 1 and d_def["ok"] is False, d_def
+        assert d_def["proved_bounded"] == 0 and d_def["bound_adt"] == 0, d_def
+
+        r_bd, d_bd, _ = verify_json("list_len_bounded", list_len_src, ["--bound-adt", "3"])
+        assert r_bd.returncode == 0 and d_bd["ok"] is True, d_bd
+        assert d_bd["bound_adt"] == 3 and d_bd["proved"] == 0 and d_bd["proved_bounded"] >= 1, d_bd
+        assert all(o["status"] == "proved_bounded" and o["verdict"] == "proved_bounded" and o["reason"] == "bounded_adt_exhaustive" for o in d_bd["obligations"]), d_bd
+        assert d_bd["fn_summaries"][0]["verdict"] == "proved_bounded", d_bd
+        r_bd_txt = verify_text("list_len_bounded_txt", list_len_src, ["--bound-adt", "3"])
+        assert r_bd_txt.returncode == 0 and "BOUNDED" in r_bd_txt.stdout and "proved_bounded" in r_bd_txt.stdout, (r_bd_txt.stdout, r_bd_txt.stderr)
+
+        # 4) `--equiv` on `List Int`: default fails closed; `--bound-adt 3` proves bounded & catches drift (reproduced natively)
+        list_equiv_src = """
+use std.str.intToStr
+
+data MyList {
+    MyNil,
+    MyCons(Int, MyList),
+}
+
+def lenSpec(xs: MyList): Int = match xs {
+    MyNil -> 0,
+    MyCons(_, r) -> 1 + lenSpec(r),
+}
+
+def lenFast(xs: MyList): Int = match xs {
+    MyNil -> 0,
+    MyCons(_, MyCons(_, r)) -> 2 + lenFast(r),
+    MyCons(_, r) -> 1 + lenFast(r),
+}
+
+def lenBuggy(xs: MyList): Int = match xs {
+    MyNil -> 0,
+    MyCons(_, MyCons(_, MyCons(_, r))) -> 2 + lenBuggy(r),
+    MyCons(_, r) -> 1 + lenBuggy(r),
+}
+
+def main(): Void = ()
+"""
+        r_eq_def, d_eq_def, _ = verify_json("list_equiv_default", list_equiv_src, ["--equiv", "lenFast=lenSpec"])
+        assert r_eq_def.returncode == 1 and d_eq_def["ok"] is False and d_eq_def["unknown"] >= 1, d_eq_def
+
+        r_eq_ok, d_eq_ok, _ = verify_json("list_equiv_ok", list_equiv_src, ["--bound-adt", "3", "--equiv", "lenFast=lenSpec"])
+        assert r_eq_ok.returncode == 0 and d_eq_ok["ok"] is True, d_eq_ok
+        assert d_eq_ok["bound_adt"] == 3 and d_eq_ok["proved"] == 0 and d_eq_ok["proved_bounded"] == 1, d_eq_ok
+        assert d_eq_ok["pairs"][0]["verdict"] == "proved_bounded" and d_eq_ok["pairs"][0]["reason"] == "bounded_adt_exhaustive", d_eq_ok
+
+        r_eq_ok_txt = verify_text("list_equiv_ok_txt", list_equiv_src, ["--bound-adt", "3", "--equiv", "lenFast=lenSpec"])
+        assert r_eq_ok_txt.returncode == 0 and "BOUNDED" in r_eq_ok_txt.stdout and "proved_bounded" in r_eq_ok_txt.stdout, (r_eq_ok_txt.stdout, r_eq_ok_txt.stderr)
+
+        # Drift ONLY appears at depth >= 3! At depth 2 `lenBuggy == lenSpec` is `proved_bounded`; at depth 3 it is `refuted`!
+        r_eq_d2, d_eq_d2, _ = verify_json("list_equiv_d2", list_equiv_src, ["--bound-adt", "2", "--equiv", "lenBuggy=lenSpec"])
+        assert r_eq_d2.returncode == 0 and d_eq_d2["ok"] is True and d_eq_d2["proved_bounded"] == 1, d_eq_d2
+
+        r_eq_d3, d_eq_d3, _ = verify_json("list_equiv_d3", list_equiv_src, ["--bound-adt", "3", "--equiv", "lenBuggy=lenSpec"])
+        assert r_eq_d3.returncode == 1 and d_eq_d3["ok"] is False and d_eq_d3["failed"] == 1, d_eq_d3
+        p_d3 = d_eq_d3["pairs"][0]
+        assert p_d3["verdict"] == "refuted" and p_d3["reason"] == "equiv_counterexample", p_d3
+        ce_xs = p_d3["inputs"]["xs"]
+        assert "MyCons" in ce_xs and ce_xs.count("MyCons") >= 3, p_d3
+        # Reproduce exact counterexample natively with `--contracts=check`
+        repro_list_src = list_equiv_src.replace(
+            "def main(): Void = ()",
+            f"def main(): Void = {{\n    let xs = {materialize_ce(ce_xs)};\n    let f = lenBuggy(xs);\n    let s = lenSpec(xs);\n    printLn(intToStr(f) + \"!=\" + intToStr(s));\n    if (f != s) printLn(\"REPRODUCED\")\n}}",
+        )
+        rr_list = run_repro("list_equiv_repro", repro_list_src)
+        assert rr_list.returncode == 0 and "REPRODUCED" in rr_list.stdout, (rr_list.stdout, rr_list.stderr)
+
+        # 5) `--equiv` on recursive AST `Expr`: detects subtle simplification drift & reproduces natively
+        expr_equiv_src = """
+data Expr {
+    Lit(Int),
+    Neg(Expr),
+    Add(Expr, Expr),
+}
+
+def evalExpr(e: Expr): Int = match e {
+    Lit(n) -> n,
+    Neg(x) -> 0 - evalExpr(x),
+    Add(a, b) -> evalExpr(a) + evalExpr(b),
+}
+
+def evalOptOk(e: Expr): Int = match e {
+    Lit(n) -> n,
+    Neg(Neg(x)) -> evalOptOk(x),
+    Neg(x) -> 0 - evalOptOk(x),
+    Add(Lit(0), b) -> evalOptOk(b),
+    Add(a, b) -> evalOptOk(a) + evalOptOk(b),
+}
+
+def evalOptBug(e: Expr): Int = match e {
+    Lit(n) -> n,
+    Neg(Add(a, b)) -> (0 - evalOptBug(a)) + evalOptBug(b),
+    Neg(x) -> 0 - evalOptBug(x),
+    Add(a, b) -> evalOptBug(a) + evalOptBug(b),
+}
+
+def main(): Void = ()
+"""
+        r_ex_ok, d_ex_ok, _ = verify_json("expr_equiv_ok", expr_equiv_src, ["--bound-adt", "2", "--timeout", "60000", "--equiv", "evalOptOk=evalExpr"])
+        assert r_ex_ok.returncode == 0 and d_ex_ok["ok"] is True and d_ex_ok["proved_bounded"] == 1, d_ex_ok
+
+        r_ex_bad, d_ex_bad, _ = verify_json("expr_equiv_bad", expr_equiv_src, ["--bound-adt", "3", "--equiv", "evalOptBug=evalExpr"])
+        assert r_ex_bad.returncode == 1 and d_ex_bad["ok"] is False and d_ex_bad["failed"] == 1, d_ex_bad
+        ce_e = d_ex_bad["pairs"][0]["inputs"]["e"]
+        assert "Neg(" in ce_e and "Add(" in ce_e, d_ex_bad
+        repro_expr_src = expr_equiv_src.replace(
+            "def main(): Void = ()",
+            f"def main(): Void = {{\n    let e = {materialize_ce(ce_e)};\n    if (evalOptBug(e) != evalExpr(e)) printLn(\"REPRODUCED\")\n}}",
+        )
+        rr_expr = run_repro("expr_equiv_repro", repro_expr_src)
+        assert rr_expr.returncode == 0 and "REPRODUCED" in rr_expr.stdout, (rr_expr.stdout, rr_expr.stderr)
+
+        # 6) PR #396-style nested recursive `Type` with `List Type`: catches subtle rule drift at depth 3!
+        ty_equiv_src = """
+data TyList {
+    TyNil,
+    TyCons(Ty, TyList),
+}
+
+data Ty {
+    TyInt,
+    TyVar(Int),
+    TyArr(Ty, Ty),
+    TyApp(Int, TyList),
+}
+
+def matchArgsSpec(xs: TyList, ys: TyList): Bool = match (xs, ys) {
+    (TyNil, TyNil) -> true,
+    (TyCons(x, xr), TyCons(y, yr)) -> matchSpec(x, y) && matchArgsSpec(xr, yr),
+    _ -> false,
+}
+
+def matchSpec(a: Ty, b: Ty): Bool = match (a, b) {
+    (TyInt, TyInt) -> true,
+    (TyVar(i), TyVar(j)) -> i == j,
+    (TyArr(a1, a2), TyArr(b1, b2)) -> matchSpec(a1, b1) && matchSpec(a2, b2),
+    (TyApp(h1, as1), TyApp(h2, as2)) -> h1 == h2 && matchArgsSpec(as1, as2),
+    _ -> false,
+}
+
+def matchArgsFast(xs: TyList, ys: TyList): Bool = match (xs, ys) {
+    (TyNil, TyNil) -> true,
+    (TyCons(x, xr), TyCons(y, yr)) -> matchFast(x, y) && matchArgsFast(xr, yr),
+    _ -> false,
+}
+
+def matchFast(a: Ty, b: Ty): Bool = match (a, b) {
+    (TyInt, TyInt) -> true,
+    (TyVar(i), TyVar(j)) -> i == j,
+    (TyArr(a1, a2), TyArr(b1, b2)) -> matchFast(a1, b1) && matchFast(a2, b2),
+    // Subtle drift: forgets to compare arrow result type inside nested `TyApp`!
+    (TyApp(h1, TyCons(TyArr(p1, _), TyNil)), TyApp(h2, TyCons(TyArr(p2, _), TyNil))) -> h1 == h2 && matchFast(p1, p2),
+    (TyApp(h1, as1), TyApp(h2, as2)) -> h1 == h2 && matchArgsFast(as1, as2),
+    _ -> false,
+}
+
+def main(): Void = ()
+"""
+        r_ty_bad, d_ty_bad, _ = verify_json("type_equiv_bad", ty_equiv_src, ["--bound-adt", "3", "--equiv", "matchFast=matchSpec"])
+        assert r_ty_bad.returncode == 1 and d_ty_bad["ok"] is False and d_ty_bad["failed"] == 1, d_ty_bad
+        p_ty = d_ty_bad["pairs"][0]
+        assert p_ty["verdict"] == "refuted" and p_ty["reason"] == "equiv_counterexample", p_ty
+        ce_a = p_ty["inputs"]["a"]
+        ce_b = p_ty["inputs"]["b"]
+        assert "TyApp(" in ce_a and "TyArr(" in ce_a, p_ty
+        repro_ty_src = ty_equiv_src.replace(
+            "def main(): Void = ()",
+            f"def main(): Void = {{\n    let a = {materialize_ce(ce_a)};\n    let b = {materialize_ce(ce_b)};\n    if (matchFast(a, b) != matchSpec(a, b)) printLn(\"REPRODUCED\")\n}}",
+        )
+        rr_ty = run_repro("type_equiv_repro", repro_ty_src)
+        assert rr_ty.returncode == 0 and "REPRODUCED" in rr_ty.stdout, (rr_ty.stdout, rr_ty.stderr)
+
+        # 7) Returning recursive ADT (`Expr -> Expr`) in `--equiv`
+        expr_ret_src = """
+data Expr {
+    Lit(Int),
+    Neg(Expr),
+    Add(Expr, Expr),
+}
+
+def simpSpec(e: Expr): Expr = match e {
+    Lit(n) -> Lit(n),
+    Neg(x) -> Neg(simpSpec(x)),
+    Add(a, b) -> Add(simpSpec(a), simpSpec(b)),
+}
+
+def simpOk(e: Expr): Expr = match e {
+    Lit(n) -> Lit(n),
+    Neg(x) -> Neg(simpOk(x)),
+    Add(a, b) -> Add(simpOk(a), simpOk(b)),
+}
+
+def simpBug(e: Expr): Expr = match e {
+    Lit(n) -> Lit(n),
+    Neg(Lit(n)) -> Lit(n),
+    Neg(x) -> Neg(simpBug(x)),
+    Add(a, b) -> Add(simpBug(a), simpBug(b)),
+}
+
+def main(): Void = ()
+"""
+        r_er_ok, d_er_ok, _ = verify_json("expr_ret_ok", expr_ret_src, ["--bound-adt", "2", "--equiv", "simpOk=simpSpec"])
+        assert r_er_ok.returncode == 0 and d_er_ok["ok"] is True and d_er_ok["proved_bounded"] == 1, d_er_ok
+
+        r_er_bad, d_er_bad, _ = verify_json("expr_ret_bad", expr_ret_src, ["--bound-adt", "2", "--equiv", "simpBug=simpSpec"])
+        assert r_er_bad.returncode == 1 and d_er_bad["ok"] is False and d_er_bad["failed"] == 1, d_er_bad
+        assert d_er_bad["pairs"][0]["verdict"] == "refuted", d_er_bad
+
+        # 8) Fail-closed negative cases (must return `unknown`, never vacuous `proved_bounded`!)
+        stream_src = """
+data Stream {
+    Stream(Int, Stream),
+}
+
+verified def headStream(s: Stream): Int
+    ensures r -> r > 0
+= match s {
+    Stream(h, _) -> h,
+}
+
+def main(): Void = ()
+"""
+        r_st, d_st, _ = verify_json("stream_uninhabited", stream_src, ["--bound-adt", "3"])
+        assert r_st.returncode == 1 and d_st["ok"] is False and d_st["proved_bounded"] == 0, d_st
+
+        spin_src = """
+data MyList {
+    MyNil,
+    MyCons(Int, MyList),
+}
+
+verified def spin(xs: MyList): Int
+    ensures r -> r >= 0
+= match xs {
+    MyNil -> 0,
+    MyCons(_, _) -> 1 + spin(xs),
+}
+
+def main(): Void = ()
+"""
+        r_sp, d_sp, _ = verify_json("spin_nonterm", spin_src, ["--bound-adt", "3"])
+        assert r_sp.returncode == 1 and d_sp["ok"] is False and d_sp["proved_bounded"] == 0 and d_sp["unknown"] >= 1, d_sp
+
+        nonreg_src = """
+data Bad a {
+    Done,
+    More(Bad (a, a)),
+}
+
+def idBadA(x: Bad Int): Bad Int = match x {
+    Done -> Done,
+    More(y) -> More(y),
+}
+
+def idBadB(x: Bad Int): Bad Int = x
+
+def main(): Void = ()
+"""
+        r_nrg, d_nrg, _ = verify_json("nonreg_adt", nonreg_src, ["--bound-adt", "3", "--equiv", "idBadA=idBadB"])
+        assert r_nrg.returncode == 1 and d_nrg["ok"] is False and d_nrg["proved_bounded"] == 0, d_nrg
+
+        # 9) P1-1 regression: constructed/merged outputs exceeding input height D MUST NOT be clamped to D
+        wrap_cons_src = """
+data MyList {
+    MyNil,
+    MyCons(Int, MyList),
+}
+
+def wrapCons(flag: Bool, xs: MyList): MyList =
+    if (flag) MyCons(0, xs) else xs
+
+def isLen3(xs: MyList): Bool = match xs {
+    MyCons(_, MyCons(_, MyCons(_, MyNil))) -> true,
+    _ -> false,
+}
+
+verified def wrapCanReachLen3(flag: Bool, xs: MyList): Bool
+    ensures r -> !r
+= isLen3(wrapCons(flag, xs))
+
+def wrapConsFast(flag: Bool, xs: MyList): MyList =
+    if (flag) MyCons(0, xs) else xs
+
+def wrapConsBug(flag: Bool, xs: MyList): MyList =
+    if (flag) MyCons(0, MyCons(1, xs)) else xs
+
+def main(): Void = ()
+"""
+        # At bound-adt 2, input xs can be MyCons(_, MyCons(_, MyNil)) (len 2), so wrapCons(true, xs) has len 3!
+        # Must refute `!r`, never silently clamp wrapCons output to depth 2 and fake proved_bounded!
+        r_wc, d_wc, _ = verify_json("p1_1_wrap_cons", wrap_cons_src, ["--bound-adt", "2"])
+        assert r_wc.returncode == 1 and d_wc["ok"] is False and d_wc["failed"] == 1 and d_wc["proved_bounded"] == 0, d_wc
+        r_wce_ok, d_wce_ok, _ = verify_json("p1_1_wrap_equiv_ok", wrap_cons_src, ["--bound-adt", "2", "--equiv", "wrapConsFast=wrapCons"])
+        assert r_wce_ok.returncode == 0 and d_wce_ok["ok"] is True and d_wce_ok["proved_bounded"] == 1, d_wce_ok
+        r_wce_bad, d_wce_bad, _ = verify_json("p1_1_wrap_equiv_bad", wrap_cons_src, ["--bound-adt", "2", "--equiv", "wrapConsBug=wrapCons"])
+        assert r_wce_bad.returncode == 1 and d_wce_bad["ok"] is False and d_wce_bad["failed"] == 1, d_wce_bad
+
+        # Also check Option-wrapped constructed output doesn't clamp inner MyList to D
+        opt_wrap_src = """
+use std.option.{Option, Some, None}
+
+data MyList {
+    MyNil,
+    MyCons(Int, MyList),
+}
+
+def wrapOpt(xs: MyList): Option MyList = Some(MyCons(0, xs))
+
+verified def optWrapNotLen3(xs: MyList): Bool
+    ensures r -> !r
+= match wrapOpt(xs) {
+    None -> false,
+    Some(MyCons(_, MyCons(_, MyCons(_, MyNil)))) -> true,
+    Some(_) -> false,
+}
+
+def main(): Void = ()
+"""
+        r_ow, d_ow, _ = verify_json("p1_1_opt_wrap", opt_wrap_src, ["--bound-adt", "2"])
+        assert r_ow.returncode == 1 and d_ow["ok"] is False and d_ow["failed"] == 1 and d_ow["proved_bounded"] == 0, d_ow
+
+        # 10) P1-2 regression: non-recursive wrappers around uninhabited `Stream` must fail closed
+        opt_stream_src = """
+use std.option.{Option, Some, None}
+
+data Stream {
+    Stream(Int, Stream),
+}
+
+verified def headOpt(o: Option Stream): Int
+    ensures r -> r > 0
+= match o {
+    None -> 1,
+    Some(Stream(h, _)) -> h,
+}
+
+def main(): Void = ()
+"""
+        r_os, d_os, _ = verify_json("p1_2_opt_stream", opt_stream_src, ["--bound-adt", "3"])
+        assert r_os.returncode == 1 and d_os["ok"] is False and d_os["proved_bounded"] == 0, d_os
+
+        box_stream_src = """
+data Stream {
+    Stream(Int, Stream),
+}
+
+data Box {
+    Box(Stream),
+}
+
+verified def headBox(b: Box): Int
+    ensures r -> r > 0
+= match b {
+    Box(Stream(h, _)) -> h,
+}
+
+def main(): Void = ()
+"""
+        r_bs, d_bs, _ = verify_json("p1_2_box_stream", box_stream_src, ["--bound-adt", "3"])
+        assert r_bs.returncode == 1 and d_bs["ok"] is False and d_bs["proved_bounded"] == 0, d_bs
+
+        cell_stream_src = """
+data Stream {
+    Stream(Int, Stream),
+}
+
+def cellA(c: Cell Stream): Int = match cellGet(c) {
+    Stream(h, _) -> h,
+}
+
+def cellB(c: Cell Stream): Int = match cellGet(c) {
+    Stream(h, _) -> h,
+}
+
+def main(): Void = ()
+"""
+        r_cs, d_cs, _ = verify_json("p1_2_cell_stream", cell_stream_src, ["--bound-adt", "3", "--equiv", "cellA=cellB"])
+        assert r_cs.returncode == 1 and d_cs["ok"] is False and d_cs["proved_bounded"] == 0, d_cs
+
+        opt_stream_eq_src = """
+use std.option.{Option, Some, None}
+
+data Stream {
+    Stream(Int, Stream),
+}
+
+def optA(o: Option Stream): Int = match o {
+    None -> 0,
+    Some(Stream(h, _)) -> h,
+}
+
+def optB(o: Option Stream): Int = match o {
+    None -> 0,
+    Some(Stream(h, _)) -> h,
+}
+
+def main(): Void = ()
+"""
+        r_ose, d_ose, _ = verify_json("p1_2_opt_stream_equiv", opt_stream_eq_src, ["--bound-adt", "3", "--equiv", "optA=optB"])
+        assert r_ose.returncode == 1 and d_ose["ok"] is False and d_ose["proved_bounded"] == 0, d_ose
+
+        # 11) P1-3 regression: recursive ADT containing a tuple field `Node((Tree, Tree))`
+        tree_tup_src = """
+data Tree {
+    Leaf,
+    Node((Tree, Tree)),
+}
+
+def sizeSpec(t: Tree): Int = match t {
+    Leaf -> 0,
+    Node((l, r)) -> 1 + sizeSpec(l) + sizeSpec(r),
+}
+
+def sizeFast(t: Tree): Int = match t {
+    Leaf -> 0,
+    Node((Leaf, Leaf)) -> 1,
+    Node((l, r)) -> 1 + sizeFast(l) + sizeFast(r),
+}
+
+def sizeBug(t: Tree): Int = match t {
+    Leaf -> 0,
+    Node((Leaf, Leaf)) -> 2,
+    Node((l, r)) -> 1 + sizeBug(l) + sizeBug(r),
+}
+
+def idTreeA(t: Tree): Tree = match t {
+    Leaf -> Leaf,
+    Node((l, r)) -> Node((idTreeA(l), idTreeA(r))),
+}
+
+def idTreeB(t: Tree): Tree = t
+
+def main(): Void = ()
+"""
+        r_tt_ok, d_tt_ok, _ = verify_json("p1_3_tree_tup_ok", tree_tup_src, ["--bound-adt", "2", "--equiv", "sizeFast=sizeSpec"])
+        assert r_tt_ok.returncode == 0 and d_tt_ok["ok"] is True and d_tt_ok["proved_bounded"] == 1, d_tt_ok
+        r_tt_bad, d_tt_bad, _ = verify_json("p1_3_tree_tup_bad", tree_tup_src, ["--bound-adt", "2", "--equiv", "sizeBug=sizeSpec"])
+        assert r_tt_bad.returncode == 1 and d_tt_bad["ok"] is False and d_tt_bad["failed"] == 1, d_tt_bad
+        ce_t = d_tt_bad["pairs"][0]["inputs"]["t"]
+        assert "Node(" in ce_t and "Leaf" in ce_t, d_tt_bad
+        r_tt_id, d_tt_id, _ = verify_json("p1_3_tree_tup_id", tree_tup_src, ["--bound-adt", "2", "--equiv", "idTreeA=idTreeB"])
+        assert r_tt_id.returncode == 0 and d_tt_id["ok"] is True and d_tt_id["proved_bounded"] == 1, d_tt_id
+
+        # 12) P1-4 regression: nested regular generic ADTs MUST be accepted; non-regular `Option (Bad Int)` rejected
+        nested_reg_src = """
+use std.option.{Option, Some, None}
+
+verified def unwrapOptOpt(o: Option (Option Int)): Int
+    ensures r -> r >= 0
+= match o {
+    Some(Some(x)) if (x >= 0) -> x,
+    _ -> 0,
+}
+
+verified def listListHead(xss: List (List Int)): Int
+    ensures r -> r >= 0
+= match xss {
+    Cons(Cons(x, _), _) if (x >= 0) -> x,
+    _ -> 0,
+}
+
+data Node {
+    NLeaf,
+    NSub(List (List Node)),
+}
+
+verified def nodeDepthNonNeg(n: Node): Int
+    ensures r -> r >= 0
+= match n {
+    NLeaf -> 0,
+    NSub(Nil) -> 1,
+    NSub(Cons(Nil, _)) -> 2,
+    NSub(Cons(Cons(_, _), _)) -> 3,
+}
+
+def main(): Void = ()
+"""
+        r_oo, d_oo, _ = verify_json("p1_4_opt_opt", nested_reg_src, ["--bound-adt", "3", "--fn", "unwrapOptOpt"])
+        assert r_oo.returncode == 0 and d_oo["ok"] is True and d_oo["proved"] >= 1 and d_oo["proved_bounded"] == 0, d_oo
+        r_ll, d_ll, _ = verify_json("p1_4_list_list", nested_reg_src, ["--bound-adt", "2", "--fn", "listListHead"])
+        assert r_ll.returncode == 0 and d_ll["ok"] is True and d_ll["proved_bounded"] >= 1, d_ll
+        r_nd, d_nd, _ = verify_json("p1_4_node_ll", nested_reg_src, ["--bound-adt", "2", "--fn", "nodeDepthNonNeg"])
+        assert r_nd.returncode == 0 and d_nd["ok"] is True and d_nd["proved_bounded"] >= 1, d_nd
+
+        opt_bad_src = """
+use std.option.{Option, Some, None}
+
+data Bad a {
+    Done,
+    More(Bad (a, a)),
+}
+
+def optBadA(o: Option (Bad Int)): Int = match o {
+    None -> 0,
+    Some(Done) -> 1,
+    Some(More(_)) -> 2,
+}
+
+def optBadB(o: Option (Bad Int)): Int = optBadA(o)
+
+def main(): Void = ()
+"""
+        r_ob, d_ob, _ = verify_json("p1_4_opt_bad", opt_bad_src, ["--bound-adt", "2", "--equiv", "optBadA=optBadB"])
+        assert r_ob.returncode == 1 and d_ob["ok"] is False and d_ob["proved_bounded"] == 0, d_ob
+
+        # 13) P1-5 regressions: badVoid circular ensures, quantifier bounded call, equiv helper bounded flag, mixed proved vs proved_bounded
+        bad_void_src = """
+data MyList {
+    MyNil,
+    MyCons(Int, MyList),
+}
+
+verified def badVoid(xs: MyList): Void
+    ensures false
+= match xs {
+    MyNil -> (),
+    MyCons(_, r) -> badVoid(r),
+}
+
+def main(): Void = ()
+"""
+        r_bv, d_bv, _ = verify_json("p1_5_bad_void", bad_void_src, ["--bound-adt", "3"])
+        assert r_bv.returncode == 1 and d_bv["ok"] is False and d_bv["proved_bounded"] == 0, d_bv
+
+        quant_src = """
+data MyList {
+    MyNil,
+    MyCons(Int, MyList),
+}
+
+def myLen(xs: MyList): Int = match xs {
+    MyNil -> 0,
+    MyCons(_, r) -> 1 + myLen(r),
+}
+
+verified def qCheck(xs: MyList): Int
+    ensures forall (k: Int) -> (k >= 0 && k < 2) ==> myLen(xs) >= 0
+= 0
+
+def main(): Void = ()
+"""
+        # Inside `forall`, bounded unfolding must either prove `proved_bounded` or fail closed (`unknown`), never emit unbounded `proved` or fall back to UF.
+        r_q, d_q, _ = verify_json("p1_5_quant", quant_src, ["--bound-adt", "2"])
+        assert d_q["proved"] == 0 and d_q["failed"] == 0 and (d_q["proved_bounded"] >= 1 or d_q["unknown"] >= 1), d_q
+
+        mixed_src = """
+data MyList {
+    MyNil,
+    MyCons(Int, MyList),
+}
+
+verified def idInt(x: Int): Int
+    ensures r -> r == x
+= x
+
+verified def myLen(xs: MyList): Int
+    ensures r -> r >= 0
+= match xs {
+    MyNil -> 0,
+    MyCons(_, r) -> 1 + myLen(r),
+}
+
+def main(): Void = ()
+"""
+        r_mx, d_mx, _ = verify_json("p1_5_mixed", mixed_src, ["--bound-adt", "2"])
+        assert r_mx.returncode == 0 and d_mx["ok"] is True, d_mx
+        assert d_mx["proved"] >= 1 and d_mx["proved_bounded"] >= 1, d_mx
+        mx_by_fn = {s["fn"]: s["verdict"] for s in d_mx["fn_summaries"]}
+        assert mx_by_fn["idInt"] == "proved" and mx_by_fn["myLen"] == "proved_bounded", mx_by_fn
+
+        equiv_helper_src = """
+data MyList {
+    MyNil,
+    MyCons(Int, MyList),
+}
+
+def hLen(xs: MyList): Int
+    ensures r -> r == 999
+= match xs {
+    MyNil -> 0,
+    MyCons(_, r) -> 1 + hLen(r),
+}
+
+def callerFast(xs: MyList): Int = hLen(xs)
+def callerSpec(xs: MyList): Int = 999
+
+def main(): Void = ()
+"""
+        # Helper `hLen` has a false `ensures r == 999` and uses bounded recursion:
+        # `--equiv` must NOT trust `hLen`'s `ensures` and must refute `callerFast=callerSpec`!
+        r_eh, d_eh, _ = verify_json("p1_5_equiv_helper", equiv_helper_src, ["--bound-adt", "2", "--equiv", "callerFast=callerSpec"])
+        assert r_eh.returncode == 1 and d_eh["ok"] is False and d_eh["failed"] == 1, d_eh
+
+    print("PASS [verify_bound_adt]: --bound-adt CLI guards, proved_bounded TCB isolation, List/Expr/Type/Tree equiv + native repro, nested regular generics, wrapCons, and all fail-closed edge cases verified")
 
 
 if __name__ == "__main__":
