@@ -11426,6 +11426,7 @@ def test_verify_map_newtype_and_string_keys(sidra: str, runtime: str, z3_bin: st
         # 2) `Map String Int` positive proofs (literals, >64B literals, concat/slice, conditional eq, branches, incomplete reflexivity)
         str_ok_src = """
 use std.map.{Map, mapNew, mapLen, mapContains, mapGet, mapInsert, mapRemove}
+use std.hash.{Hash, hash}
 use std.option.{Some, None}
 use std.str.intToStr
 
@@ -11493,6 +11494,35 @@ verified def strIncompleteReflexive(x: Int): Bool
     had && rem && mapLen(m) == 0
 }
 
+verified def branchElseDropsKeyCongruence(m: Map String Int, k1: String, c: Bool): Bool
+    requires mapContains(m, k1)
+    ensures r -> r
+= {
+    if (c) { mapInsert(m, k1, 2) } else { () };
+    mapContains(m, k1)
+}
+
+verified def branchThenInsertOnlyCheckAlias(c: Bool, k1: String, k2: String): Bool
+    requires k1 == k2
+    ensures r -> r
+= {
+    let m: Map String Int = mapNew();
+    if (c) { mapInsert(m, k1, 2) } else { () };
+    !c || mapContains(m, k2)
+}
+
+pub data NameP2(String) : Eq
+instance Hash NameP2 { def hash(NameP2(s)) = hash(s) }
+
+verified def nameEqCong(a: NameP2, b: NameP2): Bool
+    requires a == b
+    ensures r -> r
+= {
+    let m: Map NameP2 Int = mapNew();
+    mapInsert(m, a, 9);
+    match mapGet(m, b) { Some(v) -> v == 9, None -> false }
+}
+
 def main(): Void = {
     assert(strLitDistinctAndOverwrite());
     assert(strLongLitExact());
@@ -11501,6 +11531,13 @@ def main(): Void = {
     assert(strBranchInsert(true));
     assert(strBranchInsert(false));
     assert(strIncompleteReflexive(123));
+    let m0: Map String Int = mapNew();
+    mapInsert(m0, "k1", 1);
+    assert(branchElseDropsKeyCongruence(m0, "k1", true));
+    assert(branchElseDropsKeyCongruence(m0, "k1", false));
+    assert(branchThenInsertOnlyCheckAlias(true, "x", "x"));
+    assert(branchThenInsertOnlyCheckAlias(false, "x", "x"));
+    assert(nameEqCong(NameP2("alpha"), NameP2("alpha")));
     printLn("OK")
 }
 """
@@ -11609,6 +11646,84 @@ def main(): Void = ()
         r_bh, d_bh, _ = verify_json("bad_hash_newtype", bad_hash_src)
         assert r_bh.returncode == 1 and d_bh["proved"] == 0, d_bh
 
+        # P1-1 regressions: impure Eq, multi-let impure Hash, and trapping Hash (div-zero / strByteAt) MUST fail closed
+        impure_eq_src = """
+use std.map.{Map, mapNew, mapContains, mapInsert}
+use std.hash.{Hash, hash}
+data ImpureEqId(Int)
+def hits: Cell Int = cell 0
+instance Eq ImpureEqId { def (==)(ImpureEqId(a), ImpureEqId(b)) = { hits <- @hits + 1; a == b } }
+instance Hash ImpureEqId { def hash(ImpureEqId(v)) = hash(v) }
+verified def impureEqNoFalseProof(): Bool
+    ensures r -> r
+= {
+    let m: Map ImpureEqId Int = mapNew();
+    mapInsert(m, ImpureEqId(1), 10);
+    mapContains(m, ImpureEqId(1))
+}
+def main(): Void = ()
+"""
+        r_ie, d_ie, _ = verify_json("impure_eq_newtype", impure_eq_src)
+        assert r_ie.returncode == 1 and d_ie["proved"] == 0, d_ie
+
+        multilet_hash_src = """
+use std.map.{Map, mapNew, mapContains, mapInsert}
+use std.hash.{Hash, hash}
+data MultiLetHashId(Int) : Eq
+def hits: Cell Int = cell 0
+instance Hash MultiLetHashId {
+    def hash(MultiLetHashId(v)) = {
+        let t = { hits <- @hits + 1; hash(v) };
+        let u = t + 1;
+        u
+    }
+}
+verified def multiLetHashNoFalseProof(): Bool
+    ensures r -> r
+= {
+    let m: Map MultiLetHashId Int = mapNew();
+    mapInsert(m, MultiLetHashId(1), 10);
+    mapContains(m, MultiLetHashId(1))
+}
+def main(): Void = ()
+"""
+        r_mlh, d_mlh, _ = verify_json("multilet_hash_newtype", multilet_hash_src)
+        assert r_mlh.returncode == 1 and d_mlh["proved"] == 0, d_mlh
+
+        divzero_hash_src = """
+use std.map.{Map, mapNew, mapContains, mapInsert}
+use std.hash.Hash
+data DivZeroId(Int) : Eq
+instance Hash DivZeroId { def hash(DivZeroId(v)) = 1 / v }
+verified def divZeroHashNoFalseProof(): Bool
+    ensures r -> r
+= {
+    let m: Map DivZeroId Int = mapNew();
+    mapInsert(m, DivZeroId(0), 10);
+    mapContains(m, DivZeroId(0))
+}
+def main(): Void = ()
+"""
+        r_dzh, d_dzh, _ = verify_json("divzero_hash_newtype", divzero_hash_src)
+        assert r_dzh.returncode == 1 and d_dzh["proved"] == 0, d_dzh
+
+        strbyte_hash_src = """
+use std.map.{Map, mapNew, mapContains, mapInsert}
+use std.hash.Hash
+data StrByteHashId(Int) : Eq
+instance Hash StrByteHashId { def hash(StrByteHashId(v)) = strByteAt("x", v) }
+verified def strByteHashNoFalseProof(): Bool
+    ensures r -> r
+= {
+    let m: Map StrByteHashId Int = mapNew();
+    mapInsert(m, StrByteHashId(5), 10);
+    mapContains(m, StrByteHashId(5))
+}
+def main(): Void = ()
+"""
+        r_sbh, d_sbh, _ = verify_json("strbyte_hash_newtype", strbyte_hash_src)
+        assert r_sbh.returncode == 1 and d_sbh["proved"] == 0, d_sbh
+
         # Also verify `sidra check` rejects impure Hash Newtype in `requires`!
         bad_hash_req = tmp / "bad_hash_req.sdr"
         bad_hash_req.write_text(
@@ -11624,6 +11739,72 @@ def main(): Void = ()
         )
         r_bhr = run([sidra, "check", "--no-project", "--no-cache", str(bad_hash_req)])
         assert r_bhr.returncode != 0, (r_bhr.stdout, r_bhr.stderr)
+
+        # P2-2 regression: generalized `instance Hash a` with impure body rejected in `requires`
+        gen_hash_req = tmp / "gen_hash_req.sdr"
+        gen_hash_req.write_text(
+            "use std.map.{Map, mapContains}\n"
+            "use std.hash.Hash\n"
+            "data GenId(Int) : Eq\n"
+            "def hits: Cell Int = cell 0\n"
+            "instance Hash a { def hash(_: a) = { hits <- @hits + 1; 0 } }\n"
+            "verified def f(m: Map GenId Int): Void requires mapContains(m, GenId(1)) = ()\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_ghr = run([sidra, "check", "--no-project", "--no-cache", str(gen_hash_req)])
+        assert r_ghr.returncode != 0, (r_ghr.stdout, r_ghr.stderr)
+
+        # P1-3 regression: cold + warm `.sdri` cache consistency for `std.hash.hashString` in `requires`
+        cache_dir = tmp / "str_hash_cache_proj"
+        (cache_dir / "src").mkdir(parents=True, exist_ok=True)
+        (cache_dir / "sidra.toml").write_text(
+            '[package]\nname = "str_hash_cache_proj"\nversion = "0.1.0"\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        (cache_dir / "src" / "helper.sdr").write_text(
+            "use std.map.{Map, mapContains}\n"
+            "use std.hash.Hash\n"
+            "pub def hasKey(m: Map String Int, k: String): Bool\n"
+            "    requires mapContains(m, k)\n"
+            "= true\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        cache_main = cache_dir / "src" / "main.sdr"
+        cache_main.write_text(
+            "use std.map.{Map, mapNew, mapContains, mapInsert}\n"
+            "use std.hash.Hash\n"
+            "use helper.hasKey\n"
+            "pub def useHasKey(m: Map String Int, k: String): Bool\n"
+            "    requires mapContains(m, k)\n"
+            "= hasKey(m, k)\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        sidra_abs = str(Path(sidra).resolve())
+        r_hc1 = run([sidra_abs, "check"], cwd=cache_dir)
+        assert r_hc1.returncode == 0, (r_hc1.stdout, r_hc1.stderr)
+        # Modify `main.sdr` so `sidra check` rechecks `main` against the warm `.sdri` cache of `std.hash` & `helper`.
+        cache_main.write_text(
+            "use std.map.{Map, mapNew, mapContains, mapInsert}\n"
+            "use std.hash.Hash\n"
+            "use helper.hasKey\n"
+            "pub def useHasKey(m: Map String Int, k: String): Bool\n"
+            "    requires mapContains(m, k)\n"
+            "= hasKey(m, k)\n"
+            "pub def useHasKey2(m: Map String Int, k: String): Bool\n"
+            "    requires mapContains(m, k)\n"
+            "= mapContains(m, k)\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_hc2 = run([sidra_abs, "check"], cwd=cache_dir)
+        assert r_hc2.returncode == 0, (r_hc2.stdout, r_hc2.stderr)
 
         # 5) Symbol table `--protocol --induction` (both valid proof & buggy counterexample)
         symtab_ok_src = """
@@ -11672,6 +11853,20 @@ def main(): Void = ()
         r_stb, d_stb, _ = verify_json("symtab_proto_bug", symtab_bug_src, ["--protocol", "--induction"])
         assert r_stb.returncode == 1 and d_stb["ok"] is False, d_stb
         assert d_stb["obligations"][0]["reason"] == "inductive_step_failed", d_stb
+        assert d_stb.get("protocol_counterexample"), d_stb
+        assert d_stb["obligations"][0].get("protocol_counterexample"), d_stb
+
+        # P1-4 regression: BMC counterexample for `String`-keyed protocol decodes `protocol_counterexample` AND runnable `repro_snippet`
+        r_stb_bmc, d_stb_bmc, _ = verify_json("symtab_proto_bug_bmc", symtab_bug_src, ["--protocol", "--steps", "2"])
+        assert r_stb_bmc.returncode == 1 and d_stb_bmc["ok"] is False, d_stb_bmc
+        assert d_stb_bmc.get("protocol_counterexample"), d_stb_bmc
+        repro_bmc = d_stb_bmc.get("repro_snippet", "")
+        assert repro_bmc and repro_bmc.count('"s0"') >= 2, repro_bmc
+        repro_src = symtab_bug_src.replace("def main(): Void = ()", repro_bmc)
+        repro_file = tmp / "symtab_proto_bug_repro.sdr"
+        repro_file.write_text(repro_src, encoding="utf-8", newline="\n")
+        r_repro = run([sidra, "run", "--no-project", "--no-cache", str(repro_file)])
+        assert r_repro.returncode == 0 and "REPRODUCED:" in r_repro.stdout, (r_repro.stdout, r_repro.stderr)
 
         # 6) Cross-function `--equiv` with `Map String Int` (cross-key congruence linking)
         equiv_src = """
