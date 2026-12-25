@@ -25206,7 +25206,7 @@ use std.str.{intToStr}
 use ast.{emptySpan, TyVar, TyFresh, TyCon, TyTuple, typesEqual}
 use sym.{symTableNew, symIntern, symLookupOrInvalid, symResolve, symCount, symIdRaw, symIdIsValid, symInvalid}
 use infer.unify.{
-    initInferCtx, freshVar, freshModeVar,
+    initInferCtx, freshVar, freshModeVar, freshGlobalModeVar,
     tySubstNew, tySubstWithCap, substGet, substGetSlot, substInsertSlot, substRemove, substLen,
     unifyTypes, overlapUnify
 }
@@ -25225,9 +25225,10 @@ def main(): Void = {
     ctx.unique <- 2000000;
     let fv = freshVar(ctx);
     let fm = freshModeVar(ctx);
+    let fmg = freshGlobalModeVar(ctx);
     ctx.unique <- 2000000000;
     let fv2b = freshVar(ctx);
-    let eqHi = typesEqual(fv, TyVar(".2000001")) && typesEqual(fm, TyVar(".$m2000002")) && typesEqual(fv2b, TyVar(".2000000001"));
+    let eqHi = typesEqual(fv, TyVar(".2000001")) && typesEqual(fm, TyVar(".$m2000002")) && typesEqual(fmg, TyVar(".$mG2000003")) && typesEqual(fv2b, TyVar(".2000000001"));
     let denseSub = tySubstWithCap(8);
     let sparseSub = tySubstNew();
     let occursBad = match (
@@ -25238,15 +25239,17 @@ def main(): Void = {
         _ -> false,
     };
     substInsertSlot(denseSub, 4000002, TyCon("Int"));
-    substInsertSlot(sparseSub, 4000005, TyCon("$Local"));
-    let rdOk = match (substGet(denseSub, ".2000001"), substGet(sparseSub, ".$m2000002")) {
-        (Some(TyCon("Int")), Some(TyCon("$Local"))) -> true,
+    substInsertSlot(sparseSub, 8000009, TyCon("$Local"));
+    substInsertSlot(sparseSub, 8000015, TyCon("$Global"));
+    let rdOk = match (substGet(denseSub, ".2000001"), substGet(sparseSub, ".$m2000002"), substGet(sparseSub, ".$mG2000003")) {
+        (Some(TyCon("Int")), Some(TyCon("$Local")), Some(TyCon("$Global"))) -> true,
         _ -> false,
     };
     substRemove(denseSub, ".2000001");
     substRemove(sparseSub, ".$m2000002");
-    let rmOk = match (substGetSlot(denseSub, 4000002), substGetSlot(sparseSub, 4000005)) {
-        (None, None) -> substLen(denseSub) == 0 && substLen(sparseSub) == 0,
+    substRemove(sparseSub, ".$mG2000003");
+    let rmOk = match (substGetSlot(denseSub, 4000002), substGetSlot(sparseSub, 8000009), substGetSlot(sparseSub, 8000015)) {
+        (None, None, None) -> substLen(denseSub) == 0 && substLen(sparseSub) == 0,
         _ -> false,
     };
     let ovOk = overlapUnify(mapNew(), TyFresh(2), TyVar(".1")) && overlapUnify(mapNew(), TyVar(".1"), TyFresh(2));
@@ -38722,6 +38725,10 @@ PASS=$((PASS + 1))
 
 # 178. Runtime Makefile switching matrix, symbol uniqueness, CFLAGS_COLD ASan propagation & gcPrintStats buffer check
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/runtime_build_smoke.sh
+PASS=$((PASS + 1))
+
+# 179. Wave 2a: Unified 2-axis erased Mode lattice (`Send x local`), contextual `local`, deterministic LLVM stack `alloca`, L3/multi-shot & `verify`
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/modes_send_local_2a.sh
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"

@@ -34,8 +34,9 @@ use ast.{
     VarDecl, Pattern, PatVar, PatWild, PatCtor
 }
 use infer.{VariantInfo, AdtInfo}
+use core.modes.kernel.{localAllocCpsReject, localAllocCpsDowngradeToHeap}
 use core.ir.{
-    TaggedTerm, CoreArm, JoinSpec,
+    ClosureSpec, TaggedTerm, CoreArm, JoinSpec,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock,
     TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmUn,
     TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch, TmMakeData, TmGetTag,
@@ -778,6 +779,11 @@ def lowerHandleL2Run(
 // Single Unified Term Transformer (`transformTerm`)
 // ============================================================================
 
+def termHasStackCleanup(n: TaggedTerm): Bool = match n.tnode {
+    TmApplyDir(cvd, _) if (cvd.vname == "$gs$stackRestore" || cvd.vname == "$gs$stackEndConst") -> true,
+    _ -> anyChild(n, termHasStackCleanup),
+}
+
 def transformTerm(
     ep: EffPassCtx,
     env: EffEnv,
@@ -791,6 +797,14 @@ def transformTerm(
     let stepTy = mkCpsStepTy();
     let trackLocs = modeIsCps(env.eeMode);
     let pushLoc = (nm: String) -> if (trackLocs) Cons(nm, inScopeLocals) else Nil;
+    let downgradeClsForCps = (cls: ClosureSpec, spansCps: Bool) ->
+        if (localAllocCpsDowngradeToHeap(cls.clsLocalAlloc, spansCps, false))
+            ClosureSpec { clsEntry: cls.clsEntry, clsFvs: cls.clsFvs, clsLocalAlloc: false }
+        else cls;
+    let rejectStackAcrossCps = (errSp: Span, isStackRes: Bool, msg: String) ->
+        if (localAllocCpsReject(isStackRes, true, isStackRes)) {
+            setEffErr(ep, errSp, "effect", msg)
+        };
     let isBuiltin = (nm: String, vname: String) ->
         vname == nm && !mapContains(ep.epOrigFns, nm) && !mapContains(ep.epCtx.kExterns, nm);
 
@@ -812,11 +826,15 @@ def transformTerm(
             let isAbCls = mapContains(ep.epAbortClsSet, cls.clsEntry);
             let clsTy = if (isAbCls) eraseAbortClsType(ep, schemeBody(vd.vscm)) else eraseEffType(ep, schemeBody(vd.vscm));
             let nvd = mkVd(vd.vname, clsTy);
+            let safeCls = downgradeClsForCps(cls, trackLocs);
             match (isAbCls, body.tnode) {
-                (true, TmVar(bv)) if (bv == vd.vname) -> ErDirect(mkTm(sp, clsTy, TmMakeCls(nvd, cls, mkVarTm(body.tspan, clsTy, bv))), false),
+                (true, TmVar(bv)) if (bv == vd.vname) -> ErDirect(mkTm(sp, clsTy, TmMakeCls(nvd, safeCls, mkVarTm(body.tspan, clsTy, bv))), false),
                 _ -> match transformTerm(ep, env, body, Some(rawTy), pushLoc(vd.vname)) {
-                    ErDirect(nb, bw) -> ErDirect(mkTm(sp, if (bw) mkEffResTy(erasedTy) else erasedTy, TmMakeCls(nvd, cls, nb)), bw),
-                    ErCps(emitB) -> ErCps(kTm -> mkTm(sp, stepTy, TmMakeCls(nvd, cls, emitB(kTm)))),
+                    ErDirect(nb, bw) -> ErDirect(mkTm(sp, if (bw) mkEffResTy(erasedTy) else erasedTy, TmMakeCls(nvd, safeCls, nb)), bw),
+                    ErCps(emitB) -> {
+                        let safeClsCps = downgradeClsForCps(safeCls, true);
+                        ErCps(kTm -> mkTm(sp, stepTy, TmMakeCls(nvd, safeClsCps, emitB(kTm))))
+                    },
                 },
             }
         },
@@ -824,6 +842,10 @@ def transformTerm(
             let vdRawTy = schemeBody(vd.vscm);
             let isAbSlotInit = mapContains(ep.epAbortSlots, vd.vname) && match val.tnode {
                 TmApplyDir(avd, Nil) -> avd.vname == "$eff$slot_new",
+                _ -> false,
+            };
+            let isLocalStackAllocVal = match val.tnode {
+                TmApplyDir(avd, _) -> avd.vname == "$gs$stackAllocaConst" || avd.vname == "$gs$stackAlloca" || avd.vname == "$gs$stackSave",
                 _ -> false,
             };
             let valRes =
@@ -836,13 +858,19 @@ def transformTerm(
             let vdErasedTy = eraseMaybeAbortSlotTy(ep, vd.vname, vdRawTy);
             match (valRes, bodyRes) {
                 (ErDirect(nval, false), ErDirect(nb, bw)) -> ErDirect(mkLet(sp, vd.vname, vdErasedTy, nval, nb), bw),
-                (ErDirect(nval, false), ErCps(emitB)) -> ErCps(kTm -> mkLet(sp, vd.vname, vdErasedTy, nval, emitB(kTm))),
+                (ErDirect(nval, false), ErCps(emitB)) -> {
+                    rejectStackAcrossCps(val.tspan, isLocalStackAllocVal,
+                        "local stackBytes cannot remain live across a multi-shot ('multi k') effect operation; allocate after the effect operation or use Bytes");
+                    ErCps(kTm -> mkLet(sp, vd.vname, vdErasedTy, nval, emitB(kTm)))
+                },
                 (ErDirect(nval, true), ErDirect(nb, bw)) -> {
                     let pidNm = "$eff$lpid$" + intToStr(epNextId(ep));
                     ErDirect(mkEffMatchRes(sp, mkEffResTy(erasedTy), nval, PatVar(vd.vname, sp), ensureWrapped(ep, nb, bw, erasedTy),
                         pidNm, mkEffAbortTm(ep, sp, mkVarTm(sp, TyCon("Int"), pidNm), erasedTy)), true)
                 },
                 (ErDirect(nval, true), ErCps(emitB)) -> {
+                    rejectStackAcrossCps(val.tspan, isLocalStackAllocVal,
+                        "local stackBytes cannot remain live across a multi-shot ('multi k') effect operation; allocate after the effect operation or use Bytes");
                     let pidNm = "$eff$lpid$" + intToStr(epNextId(ep));
                     ErCps(kTm -> withKVar(ep, sp, kTm, erasedTy, kVar ->
                         mkEffMatchRes(sp, stepTy, nval, PatVar(vd.vname, sp), emitB(kVar),
@@ -1007,11 +1035,27 @@ def transformTerm(
                     Cons(tCleanup, Cons(tBody, Nil)) -> {
                         let bodyRes = transformTerm(ep, env, tBody, Some(rawTy), inScopeLocals);
                         let cleanRes = transformTerm(ep, env, tCleanup, None, inScopeLocals);
+                        match bodyRes {
+                            ErCps(_) ->
+                                rejectStackAcrossCps(sp, termHasStackCleanup(tCleanup),
+                                    "defer-backed local stack/foreign resource cannot remain live across a multi-shot ('multi k') effect operation"),
+                            _ -> (),
+                        };
                         if (termHasFreeJumpEff(tBody, Nil))
                             lowerDeferWithJumpsUnified(ep, sp, bodyRes, cleanRes, erasedTy, inScopeLocals)
                         else
                             lowerDeferUnified(ep, sp, bodyRes, cleanRes, erasedTy, inScopeLocals)
                     },
+                    _ -> ErDirect(mkUnitTm(sp), false),
+                }
+            } else if (vd.vname == "$gs$localCellNew" && localAllocCpsDowngradeToHeap(true, trackLocs, false)) {
+                let paramTys = match schemeBody(vd.vscm) { TyArr(_, _, ps, _) -> ps, _ -> Nil };
+                let heapVd = mkVd("$gs$cellNew", eraseEffType(ep, schemeBody(vd.vscm)));
+                bindEffListRec(ep, sp, transformArgList(ep, env, args, paramTys, inScopeLocals), Nil, erasedTy, inScopeLocals, (nArgs, _) ->
+                    ErDirect(mkTm(sp, erasedTy, TmApplyDir(heapVd, nArgs)), false))
+            } else if (vd.vname == "$gs$localData" && localAllocCpsDowngradeToHeap(true, trackLocs, false)) {
+                match args {
+                    Cons(innerData, Nil) -> transformTerm(ep, env, innerData, expectedRawOpt, inScopeLocals),
                     _ -> ErDirect(mkUnitTm(sp), false),
                 }
             } else if (vd.vname == "$eff$prompt_id") {

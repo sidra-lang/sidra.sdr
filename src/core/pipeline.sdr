@@ -10,7 +10,7 @@ use par_pool.{computeChunkLayout, parMapChunksWithInit}
 use host_ffi.resolveWorkerMaxJobs
 use builtins.{isCFnPtrTypedIntrinsic, isFreestandingMode}
 use ast.{
-    Span, Type, TyVoid, TyArr, VisPublic,
+    Span, Type, TyVoid, TyArr, VisPublic, stripAllModesDeep,
     ScmMono, ScmPoly, ScmPolyConstrained,
     schemeBody, schemeTypeParams, sortUniqueStrings, listContainsStr, patBoundNames,
     LitStr, LitUnit,
@@ -28,6 +28,7 @@ use core.{
     ContractKeep, ContractErase, ContractCheck, parseContractMode,
     CoreProgram, FunDef, GlobalValDef, ExternDef, KCtx, EscapeInfo, withFunBody, defineFn, mkEtaParamsAndArgs, eraseContractsTerm, inlineTinyLeafFns, isEligibleTinyLeafFn, rewriteTermInlineLeaves, runMonomorphizationWorklist, termHasCheckedOp, transLambda, transformForm
 }
+use core.lower.stripSchemeModes
 use core.ir.{Instantiation, MonoReplCtx, isTypeConcrete}
 use core.mono.{rewriteCallsInTermBound, cleanMonoFunDef}
 use core.boundary.{formContainsBoundaryOrTry, lowerFormBoundariesAndTries}
@@ -172,6 +173,7 @@ def newKCtx(
     kLocalDirect: cell Nil,
     kPolyLifted: cell Nil,
     kLocalRenames: cell Nil,
+    kStackRegions: cell Nil,
     kGlobalFns: globalFns,
     kAllFnNames: vecNew(),
     kGlobalValsRev: cell Nil,
@@ -589,7 +591,7 @@ def lowerPolyFnAliasDef(ctx: KCtx, d: Def, f: Form, targetNm: String): Void = ma
         ctx.kGlobalValsRev <- Cons(GlobalValDef {
             gvName: d.ident,
             gvSpan: d.dpos,
-            gvTy: schemeBody(f.ty),
+            gvTy: stripAllModesDeep(schemeBody(f.ty)),
             gvInit: initTerm,
         }, @ctx.kGlobalValsRev)
     },
@@ -673,7 +675,7 @@ def lowerSingleTopDef(ctx: KCtx, d: Def, f0: Form, allowGlobal: Bool): Bool = {
                 ctx.kGlobalValsRev <- Cons(GlobalValDef {
                     gvName: d.ident,
                     gvSpan: d.dpos,
-                    gvTy: schemeBody(f.ty),
+                    gvTy: stripAllModesDeep(schemeBody(f.ty)),
                     gvInit: initTerm,
                 }, @ctx.kGlobalValsRev);
                 true
@@ -975,7 +977,7 @@ def lowerToCorePreOpt(inf: InferOutput, parsedContractMode: ContractMode, replCt
             mapInsert(ctx.kExterns, d.ident, ExternDef {
                 extName: d.ident,
                 extLink: linkName,
-                extTy: schemeBody(scm),
+                extTy: stripAllModesDeep(schemeBody(scm)),
                 extNoAlloc: noAlloc,
                 extIsFnPtr: isFnPtr,
                 extIsStdlib: isStdlibExt,
@@ -1245,14 +1247,17 @@ def checkFormFastScan(
     locals: List String,
     topDirect: Map String Bool,
     extFnPtrs: Map String Bool,
-    errOut: Cell (Option String)
+    errOut: Cell (Option String),
+    hasLocalStack: Cell Bool
 ): Void =
     match @errOut {
         Some(_) -> (),
         None -> match form.node {
+            ExVar(vn) -> if (vn == "$gs$stackBytes") { hasLocalStack <- true },
             ExApply(callee, args) -> {
                 match callee.node {
                     ExVar(directName) -> {
+                        if (directName == "$gs$stackBytes") { hasLocalStack <- true };
                         if (!listContainsStr(locals, directName) && isCFnPtrTypedIntrinsic(directName)) {
                             match args {
                                 Cons(argF, Nil) -> match argF.node {
@@ -1274,12 +1279,12 @@ def checkFormFastScan(
                     },
                     _ -> (),
                 };
-                checkFormFastScan(callee, locals, topDirect, extFnPtrs, errOut);
-                forEach(args, a -> checkFormFastScan(a, locals, topDirect, extFnPtrs, errOut))
+                checkFormFastScan(callee, locals, topDirect, extFnPtrs, errOut, hasLocalStack);
+                forEach(args, a -> checkFormFastScan(a, locals, topDirect, extFnPtrs, errOut, hasLocalStack))
             },
             ExAbs(ps, _, _, bd) -> {
                 let nextLocals = listAppend(listMap(ps, (p: VarDecl) -> p.vname), locals);
-                checkFormFastScan(bd, nextLocals, topDirect, extFnPtrs, errOut)
+                checkFormFastScan(bd, nextLocals, topDirect, extFnPtrs, errOut, hasLocalStack)
             },
             ExLet(vd, val, body) -> {
                 let nextLocals = Cons(vd.vname, locals);
@@ -1287,30 +1292,30 @@ def checkFormFastScan(
                     ExAbs(_, _, _, _) -> nextLocals,
                     _ -> locals,
                 };
-                checkFormFastScan(val, valLocals, topDirect, extFnPtrs, errOut);
-                checkFormFastScan(body, nextLocals, topDirect, extFnPtrs, errOut)
+                checkFormFastScan(val, valLocals, topDirect, extFnPtrs, errOut, hasLocalStack);
+                checkFormFastScan(body, nextLocals, topDirect, extFnPtrs, errOut, hasLocalStack)
             },
             ExContract(fc, bd) -> {
-                forEach(fc.fcRequires, entry -> { let (_, e) = entry; checkFormFastScan(e, locals, topDirect, extFnPtrs, errOut) });
-                forEach(fc.fcDecreases, entry -> { let (_, e) = entry; checkFormFastScan(e, locals, topDirect, extFnPtrs, errOut) });
+                forEach(fc.fcRequires, entry -> { let (_, e) = entry; checkFormFastScan(e, locals, topDirect, extFnPtrs, errOut, hasLocalStack) });
+                forEach(fc.fcDecreases, entry -> { let (_, e) = entry; checkFormFastScan(e, locals, topDirect, extFnPtrs, errOut, hasLocalStack) });
                 forEach(fc.fcEnsures, (ec: EnsuresClause) -> {
                     let eLocals = match ec.ecBind { Some(bn) -> Cons(bn, locals), None -> locals };
-                    checkFormFastScan(ec.ecExpr, eLocals, topDirect, extFnPtrs, errOut)
+                    checkFormFastScan(ec.ecExpr, eLocals, topDirect, extFnPtrs, errOut, hasLocalStack)
                 });
-                checkFormFastScan(bd, locals, topDirect, extFnPtrs, errOut)
+                checkFormFastScan(bd, locals, topDirect, extFnPtrs, errOut, hasLocalStack)
             },
             ExMatch(scrut, arms) -> {
-                checkFormFastScan(scrut, locals, topDirect, extFnPtrs, errOut);
+                checkFormFastScan(scrut, locals, topDirect, extFnPtrs, errOut, hasLocalStack);
                 forEach(arms, (arm: MatchArm) -> {
                     let armLocals = patBoundNames(arm.pat, locals);
                     match arm.guard {
-                        Some(g) -> checkFormFastScan(g, armLocals, topDirect, extFnPtrs, errOut),
+                        Some(g) -> checkFormFastScan(g, armLocals, topDirect, extFnPtrs, errOut, hasLocalStack),
                         None -> (),
                     };
-                    checkFormFastScan(arm.body, armLocals, topDirect, extFnPtrs, errOut)
+                    checkFormFastScan(arm.body, armLocals, topDirect, extFnPtrs, errOut, hasLocalStack)
                 })
             },
-            _ -> eachChild(form, c -> checkFormFastScan(c, locals, topDirect, extFnPtrs, errOut)),
+            _ -> eachChild(form, c -> checkFormFastScan(c, locals, topDirect, extFnPtrs, errOut, hasLocalStack)),
         },
     }
 
@@ -1330,9 +1335,10 @@ pub def lowerToCoreForCheckWithLinted(inf: InferOutput): Result (Map String Bool
         _ -> (),
     });
     let errOut: Cell (Option String) = cell None;
+    let hasLocalStack: Cell Bool = cell false;
     forEach(inf.defs, (d: Def) -> if (!mapContains(inf.skippedDefs, d.ident)) match d.item {
         ItForm(f) -> {
-            checkFormFastScan(f, Nil, topDirect, extFnPtrs, errOut);
+            checkFormFastScan(f, Nil, topDirect, extFnPtrs, errOut, hasLocalStack);
             if (match @errOut { None -> formContainsBoundaryOrTry(f), Some(_) -> false }) {
                 let _ = lowerFormBoundariesAndTries(f, errOut);
                 ()
@@ -1343,7 +1349,14 @@ pub def lowerToCoreForCheckWithLinted(inf: InferOutput): Result (Map String Bool
     let linted = checkEffectTierLintsCollect(inf);
     match @errOut {
         Some(emsg) -> Err(emsg),
-        None -> { checkDeniedLintsRes()?; Ok(linted) },
+        None -> {
+            if (mapLen(inf.effectReg) > 0 && @hasLocalStack) {
+                let _ = lowerToCorePreOpt(inf, ContractErase, None, false)?;
+                ()
+            };
+            checkDeniedLintsRes()?;
+            Ok(linted)
+        },
     }
 }
 
@@ -1546,7 +1559,8 @@ pub def lowerDirtyDefsToCoreIncremental(
             if (!mapContains(globalValSet, d.ident)) {
                 mapInsert(kTopDirect, d.ident, d.ident);
                 if (!mapContains(dirtyIdentSet, d.ident) && !mapContains(kGlobalFns, d.ident)) {
-                    let stubPs = match schemeBody(f.ty) {
+                    let cleanTy = stripSchemeModes(f.ty);
+                    let stubPs = match schemeBody(cleanTy) {
                         TyArr(_, _, pTys, _) -> {
                             let (ps, _) = mkEtaParamsAndArgs(d.dpos, ".p", pTys);
                             ps
@@ -1556,7 +1570,7 @@ pub def lowerDirtyDefsToCoreIncremental(
                     mapInsert(kGlobalFns, d.ident, FunDef {
                         fnName: d.ident,
                         fnSpan: d.dpos,
-                        fnScm: f.ty,
+                        fnScm: cleanTy,
                         fnParams: stubPs,
                         fnFvs: Nil,
                         fnBody: dummyBody,

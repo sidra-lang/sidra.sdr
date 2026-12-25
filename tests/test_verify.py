@@ -1081,6 +1081,22 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                     "boundAdtReachBudgetFailClosed", "boundAdtCallDecision", "equivHelperIsProved",
                 ],
             ),
+            (
+                repo_root / "src" / "ast.sdr",
+                [
+                    "modeWellFormed", "modeLeq", "modeJoin", "modeMeet",
+                    "modeCaptureCombine", "packModeBits",
+                    "depthAllowsFlow", "depthJoin", "depthCanExitScope", "depthCrossesBarrier",
+                ],
+            ),
+            (
+                repo_root / "src" / "core" / "modes" / "kernel.sdr",
+                [
+                    "localAllocAllowsStack", "localAllocCpsReject", "localAllocCpsDowngradeToHeap",
+                    "localAllocConstStackBound", "localAllocAllowsLifetimeMarkers", "localCellLifetimeBytes",
+                    "localAllocAllowsTailCall",
+                ],
+            ),
         ]
         total_vk_proved = 0
         for host_path, fn_names in host_kernel_specs:

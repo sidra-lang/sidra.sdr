@@ -8,10 +8,11 @@ use std.vec.{vecPush}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapLen}
 use std.bytes.{bytesNew, bytesPushStr, bytesToString}
 use std.str.{intToStr, strStartsWith}
+use core.modes.kernel.localAllocConstStackBound
 use ast.{
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
-    tyEffEmpty, isEffEmptyType, composeTypes,
-    Scheme, ScmMono, ScmPoly, ScmPolyConstrained,
+    tyEffEmpty, isEffEmptyType, composeTypes, isModeLocalType, stripAllModesDeep,
+    Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     schemeBody, schemeTypeParams, listContainsStr, sortUniqueStrings, isFnScheme, typesEqual,
     addUniqueStr, ftvOrdered,
     assocLookup, findStrIndex, forEachZip, patBoundNames, patBindsName,
@@ -25,7 +26,7 @@ use ast.{
     FmtKindDefault, FmtKindDebug, FmtKindHexLower, FmtKindHexUpper, FmtKindBin, FmtKindOct, FmtKindDec,
     FmtSpec, InterpPart, IpLit, IpExpr,
     ExLit, ExInterpStr, ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock, ExApply,
-    ExAbs, ExBin, ExUn, ExLet, ExLetElse, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExDefer, ExBoundary, ExExit, ExMatch, ExHandle, ExField, ExTry,
+    ExAbs, ExBin, ExUn, ExLet, ExLetElse, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExDefer, ExBoundary, ExExit, ExMatch, ExHandle, ExField, ExTry, ExLocal,
     ExContract, ExLoopContract, EnsuresClause,
     Span, emptySpan,
     Plate, eachChild, anyChild, mapChildren
@@ -44,7 +45,7 @@ use core.ir.{
     TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch, TmMakeData, TmGetTag,
     FunDef,
     ContractErase, ContractCheck, ContractKeep,
-    KCtx, typeHeadName, adtHeadAndArgs, extractTypeArgs, unrollEffRowCore, mkContractCheckTerm, isSimpleTerm, isUnitLitTerm,
+    StackBytesRegion, KCtx, typeHeadName, adtHeadAndArgs, extractTypeArgs, unrollEffRowCore, mkContractCheckTerm, isSimpleTerm, isUnitLitTerm,
     eachJoinContract, mapJoinContract
 }
 use core.walk.{renamePatVars, substFreeVars}
@@ -52,7 +53,7 @@ use core.dsl.{
     vd, vds, scmArr, scmArr0, tt, tmTy, tmVoid, tmBool, rewrapNode,
     tmUnit, tmBoolLit, tmIntLit, tmVar, tmVarS, tmGlobS,
     tmBoolBin, tmIntBin, tmNot, tmIf, tmIfVoid, tmBlock, tmBlockTy, tmBlockVoid, tmWhile,
-    tmLet, tmLetS, tmLetRevChain, tmDir, tmDirArr, tmDirVoid,
+    tmLet, tmLetS, tmLetRevChain, tmDir, tmDirArr, tmDirVoid, tmClsLocal, tmClsRefLocal,
     tmCls, tmClsRef, arm, tmMatch, tmData,
     tmCellNew, tmCellGet, tmCellSet
 }
@@ -114,12 +115,13 @@ pub def defineFn(ctx: KCtx, name: String, fnSpan: Span, scm: Scheme, params: Lis
         mapInsert(ctx.kFnModOwner, name, ownerMod)
     };
     if (!mapContains(ctx.kGlobalFns, name)) {
+        let stripVd = (vd: VarDecl) -> VarDecl { vname: vd.vname, vscm: stripSchemeModes(vd.vscm) };
         let fd = FunDef {
             fnName: name,
             fnSpan: fnSpan,
-            fnScm: scm,
-            fnParams: params,
-            fnFvs: fvs,
+            fnScm: stripSchemeModes(scm),
+            fnParams: listMap(params, stripVd),
+            fnFvs: listMap(fvs, stripVd),
             fnBody: body,
         };
         mapInsert(ctx.kGlobalFns, name, fd);
@@ -361,13 +363,21 @@ def liftEffOpClosure(
     tm
 }
 
+pub def stripSchemeModes(scm: Scheme): Scheme = match scm {
+    ScmMono(t) -> ScmMono(stripAllModesDeep(t)),
+    ScmPoly(vs, t) -> ScmPoly(vs, stripAllModesDeep(t)),
+    ScmPolyConstrained(vs, cs, t) -> ScmPolyConstrained(vs, cs, stripAllModesDeep(t)),
+    ScmSlot -> ScmSlot,
+}
+
 pub def transLambda(ctx: KCtx, params: List VarDecl, bodyForm: Form, capFv: Bool): (List VarDecl, List VarDecl, TaggedTerm) = {
+    let cleanParams = listMap(params, (p: VarDecl) -> VarDecl { vname: p.vname, vscm: stripSchemeModes(p.vscm) });
     let outerEnv = @ctx.kLocalEnv;
     let paramNames = cell Nil;
     let bodyTerm = withSavedScope(ctx, () -> {
         let innerEnv = cell outerEnv;
         let innerDirect = cell @ctx.kLocalDirect;
-        forEach(params, (vd: VarDecl) -> {
+        forEach(cleanParams, (vd: VarDecl) -> {
             innerEnv <- Cons((vd.vname, vd.vscm), @innerEnv);
             innerDirect <- Cons((vd.vname, ""), @innerDirect);
             paramNames <- Cons(vd.vname, @paramNames)
@@ -376,7 +386,7 @@ pub def transLambda(ctx: KCtx, params: List VarDecl, bodyForm: Form, capFv: Bool
         ctx.kLocalDirect <- @innerDirect;
         ctx.kPolyLifted <- shadowPolyNames(@ctx.kPolyLifted, @paramNames);
         ctx.kLocalRenames <- shadowStrPairs(@ctx.kLocalRenames, @paramNames);
-        transformForm(ctx, bodyForm)
+        withStackBytesRegion(ctx, bodyForm.pos, () -> transformForm(ctx, bodyForm))
     });
 
     let fvs = if (!capFv) Nil else {
@@ -387,12 +397,12 @@ pub def transLambda(ctx: KCtx, params: List VarDecl, bodyForm: Form, capFv: Bool
         let fvDeclsRev = cell Nil;
         forEach(sortedNames, vn -> {
             forEach(assocLookup(outerEnv, vn), scm ->
-                fvDeclsRev <- Cons(VarDecl { vname: vn, vscm: scm }, @fvDeclsRev)
+                fvDeclsRev <- Cons(VarDecl { vname: vn, vscm: stripSchemeModes(scm) }, @fvDeclsRev)
             )
         });
         listRev(@fvDeclsRev)
     };
-    (params, fvs, bodyTerm)
+    (cleanParams, fvs, bodyTerm)
 }
 
 pub def mkEtaParamsAndArgs(sp: Span, argPrefix: String, paramTys: List Type): (List VarDecl, List TaggedTerm) = {
@@ -1623,15 +1633,15 @@ def lowerForExpr(
 ): TaggedTerm = {
     let boolTy = TyCon("Bool");
     let iterTy = schemeBody(iter.ty);
-    let iterTerm = transformForm(ctx, iter);
-    let stopTermOpt = mapOption(stopOpt, sc -> transformForm(ctx, sc));
+    let iterTerm = withStackBytesRegion(ctx, iter.pos, () -> transformForm(ctx, iter));
+    let stopTermOpt = mapOption(stopOpt, sc -> withStackBytesRegion(ctx, sc.pos, () -> transformForm(ctx, sc)));
     let (hasSpec, invs, decs, innerBodyForm) = splitLoopContract(b);
     let (stateTy, elemTy) = match annot {
         Some(ann) -> match schemeBody(ann) { TyTuple(Cons(st, Cons(et, Nil))) -> (st, et), _ -> (TyVoid, TyCon("Int")) },
         None -> (TyVoid, TyCon("Int")),
     };
     let (normPat, patBinds) = normalizeAndCollectPattern(ctx, pat, elemTy);
-    let rawInner = withExtendedLocals(ctx, patBinds, () -> transformForm(ctx, innerBodyForm));
+    let rawInner = withExtendedLocals(ctx, patBinds, () -> withStackBytesRegion(ctx, innerBodyForm.pos, () -> transformForm(ctx, innerBodyForm)));
     let curName = ".for_cur_" + intToStr(kUnique(ctx));
     let curVar = tmVar(sp, stateTy, curName);
     let initCall = tmDirArr(sp, "std.iter.iterInit", [iterTy], stateTy, [iterTerm]);
@@ -1655,7 +1665,11 @@ def transformMatchArmsCore(ctx: KCtx, scrutTy: Type, arms: List MatchArm): List 
     listMap(arms, (a: MatchArm) -> {
         let (normPat, binds) = normalizeAndCollectPattern(ctx, a.pat, scrutTy);
         withExtendedLocals(ctx, binds, () ->
-            CoreArm { caPat: normPat, caGuard: mapOption(a.guard, g -> transformForm(ctx, g)), caBody: transformForm(ctx, a.body) }
+            CoreArm {
+                caPat: normPat,
+                caGuard: mapOption(a.guard, g -> withStackBytesRegion(ctx, g.pos, () -> transformForm(ctx, g))),
+                caBody: withStackBytesRegion(ctx, a.body.pos, () -> transformForm(ctx, a.body)),
+            }
         )
     })
 
@@ -2154,26 +2168,131 @@ def lowerInterpStrExpr(ctx: KCtx, sp: Span, tform: Scheme, parts: List InterpPar
     }
 }
 
+def wrapDeferInCore(ctx: KCtx, sp: Span, tCleanup: TaggedTerm, tBody: TaggedTerm): TaggedTerm = {
+    let bodyTy = schemeBody(tBody.tscm);
+    if (termHasAnyCtrlJump(tBody) || termHasCtrlDefer(tBody))
+        tmDirArr(sp, "$ctrl$defer", [TyVoid, bodyTy], bodyTy, [tCleanup, tBody])
+    else
+        lowerDeferRaw(ctx, sp, tCleanup, tBody)
+}
+
+def lowerLocalStackBytesLet(
+    ctx: KCtx,
+    letSp: Span,
+    valSp: Span,
+    vname: String,
+    nForm: Form,
+    expTerm: TaggedTerm
+): TaggedTerm = {
+    let nTm = transformForm(ctx, nForm);
+    let ptrTy = TyCon("Ptr");
+    let intTy = TyCon("Int");
+    let constNOpt = match nTm.tnode {
+        TmLit(LitInt(n)) if (localAllocConstStackBound(n)) -> Some(n),
+        _ -> None,
+    };
+    match constNOpt {
+        Some(_) -> {
+            let allocTm = tmDirArr(valSp, "$gs$stackAllocaConst", [intTy], ptrTy, [nTm]);
+            let endTm = tmDirArr(valSp, "$gs$stackEndConst", [intTy, ptrTy], TyVoid, [nTm, tmVar(valSp, ptrTy, vname)]);
+            let deferredBody = wrapDeferInCore(ctx, letSp, endTm, expTerm);
+            tt(letSp, expTerm.tscm, TmLet(vds(vname, ScmMono(ptrTy)), allocTm, deferredBody))
+        },
+        None -> {
+            let spName = ".sb_sp_" + intToStr(kUnique(ctx));
+            let saveTm = tmDirArr(valSp, "$gs$stackSave", Nil, ptrTy, Nil);
+            let allocTm = tmDirArr(valSp, "$gs$stackAlloca", [intTy], ptrTy, [nTm]);
+            let restoreTm = tmDirArr(valSp, "$gs$stackRestore", [ptrTy], TyVoid, [tmVar(valSp, ptrTy, spName)]);
+            let deferredBody = wrapDeferInCore(ctx, letSp, restoreTm, expTerm);
+            let innerLet = tt(letSp, expTerm.tscm, TmLet(vds(vname, ScmMono(ptrTy)), allocTm, deferredBody));
+            tt(letSp, expTerm.tscm, TmLet(vds(spName, ScmMono(ptrTy)), saveTm, innerLet))
+        },
+    }
+}
+
+def newStackBytesRegion(): StackBytesRegion = StackBytesRegion {
+    sbrConstsRev: cell Nil,
+    sbrHasDyn: cell false,
+    sbrDynSp: cell emptySpan(),
+}
+
+def wrapStackBytesRegion(ctx: KCtx, sp: Span, reg: StackBytesRegion, bodyTm: TaggedTerm): TaggedTerm = {
+    let ptrTy = TyCon("Ptr");
+    let intTy = TyCon("Int");
+    let withDyn =
+        if (@reg.sbrHasDyn) {
+            let dynSp = @reg.sbrDynSp;
+            let spName = ".sb_sp_" + intToStr(kUnique(ctx));
+            let saveTm = tmDirArr(dynSp, "$gs$stackSave", Nil, ptrTy, Nil);
+            let restoreTm = tmDirArr(dynSp, "$gs$stackRestore", [ptrTy], TyVoid, [tmVar(dynSp, ptrTy, spName)]);
+            let deferredBody = wrapDeferInCore(ctx, sp, restoreTm, bodyTm);
+            tt(sp, bodyTm.tscm, TmLet(vds(spName, ScmMono(ptrTy)), saveTm, deferredBody))
+        } else bodyTm;
+    foldl(@reg.sbrConstsRev, withDyn, (acc, entry) -> {
+        let (cSp, cNm, cN) = entry;
+        let nTm = tt(cSp, ScmMono(intTy), TmLit(LitInt(cN)));
+        let allocTm = tmDirArr(cSp, "$gs$stackAllocaConst", [intTy], ptrTy, [nTm]);
+        let endTm = tmDirArr(cSp, "$gs$stackEndConst", [intTy, ptrTy], TyVoid, [nTm, tmVar(cSp, ptrTy, cNm)]);
+        let deferredBody = wrapDeferInCore(ctx, sp, endTm, acc);
+        tt(sp, acc.tscm, TmLet(vds(cNm, ScmMono(ptrTy)), allocTm, deferredBody))
+    })
+}
+
+def lowerInNewStackRegion(ctx: KCtx, bodyFn: () -> TaggedTerm): (StackBytesRegion, TaggedTerm) = {
+    let reg = newStackBytesRegion();
+    let saved = @ctx.kStackRegions;
+    ctx.kStackRegions <- Cons(reg, saved);
+    let tm = bodyFn();
+    ctx.kStackRegions <- saved;
+    (reg, tm)
+}
+
+def withStackBytesRegion(ctx: KCtx, sp: Span, bodyFn: () -> TaggedTerm): TaggedTerm = {
+    let (reg, tm) = lowerInNewStackRegion(ctx, bodyFn);
+    wrapStackBytesRegion(ctx, sp, reg, tm)
+}
+
+def wrapLocalDataTerm(sp: Span, tm: TaggedTerm): TaggedTerm = match tm.tnode {
+    TmMakeData(_, _, _, _, _) -> {
+        let ty = schemeBody(tm.tscm);
+        tmDirArr(sp, "$gs$localData", [ty], ty, [tm])
+    },
+    _ -> tm,
+}
+
+def unwrapLocalStackBytesArg(arg: Form): Option Form = match arg.node {
+    ExLocal(inner) -> match inner.node {
+        ExApply(calleeF, Cons(nForm, Nil)) if (match calleeF.node { ExVar("$gs$stackBytes") -> true, _ -> false }) -> Some(nForm),
+        _ -> None,
+    },
+    _ -> None,
+}
+
 pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
-    let tform = form.ty;
+    let tform = stripSchemeModes(form.ty);
     match form.node {
         ExLit(l) -> tt(form.pos, tform, TmLit(l)),
         ExInterpStr(parts) -> lowerInterpStrExpr(ctx, form.pos, tform, parts),
         ExTuple(es) -> tt(form.pos, tform, TmTuple(transformFormList(ctx, es))),
-        ExBlock(es) -> tmBlock(form.pos, tform, transformFormList(ctx, es)),
+        ExBlock(es) -> tmBlock(form.pos, tform, listMap(es, e -> withStackBytesRegion(ctx, e.pos, () -> transformForm(ctx, e)))),
         ExUn(op, e) -> tt(form.pos, tform, TmUn(op, transformForm(ctx, e))),
         ExBin(op, l, r) -> tt(form.pos, tform, TmBin(op, transformForm(ctx, l), transformForm(ctx, r))),
-        ExIf(c, t, e) -> tmIf(form.pos, tform, transformForm(ctx, c), transformForm(ctx, t), transformForm(ctx, e)),
+        ExIf(c, t, e) -> tmIf(
+            form.pos, tform,
+            withStackBytesRegion(ctx, c.pos, () -> transformForm(ctx, c)),
+            withStackBytesRegion(ctx, t.pos, () -> transformForm(ctx, t)),
+            withStackBytesRegion(ctx, e.pos, () -> transformForm(ctx, e))
+        ),
         ExWhile(c, b) -> {
-            let tc = transformForm(ctx, c);
+            let tc = withStackBytesRegion(ctx, c.pos, () -> transformForm(ctx, c));
             let (hasSpec, invs, decs, innerBodyForm) = splitLoopContract(b);
-            let rawTb = transformForm(ctx, innerBodyForm);
+            let rawTb = withStackBytesRegion(ctx, innerBodyForm.pos, () -> transformForm(ctx, innerBodyForm));
             lowerWhileJoin(ctx, form.pos, b.pos, tform, tc, rawTb, hasSpec, invs, decs)
         },
         ExBreak -> tmJump(form.pos, tform, "$ctrl$break", Nil),
         ExContinue -> tmJump(form.pos, tform, "$ctrl$cont", Nil),
         ExDefer(cleanup, body) -> {
-            let tCleanup = transformForm(ctx, cleanup);
+            let tCleanup = withStackBytesRegion(ctx, cleanup.pos, () -> transformForm(ctx, cleanup));
             let tBody = transformForm(ctx, body);
             let bodyTy = schemeBody(tBody.tscm);
             if (termHasAnyCtrlJump(tBody) || termHasCtrlDefer(tBody))
@@ -2217,7 +2336,7 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
         ExBoundary(_, effId, isTierB, body) ->
             if (isTierB) lowerUnloweredErr(ctx, form, "boundary", body)
             else {
-                let tBody = transformForm(ctx, body);
+                let tBody = withStackBytesRegion(ctx, body.pos, () -> transformForm(ctx, body));
                 let bndTy = schemeBody(tform);
                 let ph = "$ctrl$exit$" + effId;
                 if (!termHasJumpIn(tBody, [ph])) tBody
@@ -2315,7 +2434,7 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
         },
 
         ExField(base, fieldName) -> {
-            let baseTy = schemeBody(base.ty);
+            let baseTy = stripAllModesDeep(schemeBody(base.ty));
             let (isCell, structTy) = match baseTy {
                 TyComp(TyCon("Cell"), inner) -> (true, inner),
                 _ -> (false, baseTy),
@@ -2384,9 +2503,56 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
             }
         },
 
+        ExLocal(inner) -> {
+            match inner.node {
+                ExApply(calleeF, Cons(nForm, Nil)) if (match calleeF.node { ExVar("$gs$stackBytes") -> true, _ -> false }) ->
+                    match @ctx.kStackRegions {
+                        Cons(reg, _) -> {
+                            let nTm = transformForm(ctx, nForm);
+                            match nTm.tnode {
+                                TmLit(LitInt(n)) if (localAllocConstStackBound(n)) -> {
+                                    let sbNm = ".sb_c_" + intToStr(kUnique(ctx));
+                                    reg.sbrConstsRev <- Cons((inner.pos, sbNm, n), @reg.sbrConstsRev);
+                                    tmVar(form.pos, TyCon("Ptr"), sbNm)
+                                },
+                                _ -> {
+                                    if (!@reg.sbrHasDyn) {
+                                        reg.sbrHasDyn <- true;
+                                        reg.sbrDynSp <- inner.pos
+                                    };
+                                    tmDirArr(inner.pos, "$gs$stackAlloca", [TyCon("Int")], TyCon("Ptr"), [nTm])
+                                },
+                            }
+                        },
+                        Nil -> {
+                            let sbNm = ".sb_val_" + intToStr(kUnique(ctx));
+                            lowerLocalStackBytesLet(ctx, form.pos, inner.pos, sbNm, nForm, tmVar(form.pos, TyCon("Ptr"), sbNm))
+                        },
+                    },
+                ExAbs(ps, _, _, bd) -> {
+                    let tmpFnId = makeClsName(ctx, kFresh(ctx));
+                    let (lps, fvs, lbd) = transLambda(ctx, ps, bd, true);
+                    let (clsName, clsFvs) = defineFn(ctx, tmpFnId, form.pos, tform, lps, fvs, lbd);
+                    tt(form.pos, tform, tmClsRefLocal(form.pos, tform, kFresh(ctx), clsName, clsFvs, true))
+                },
+                _ -> {
+                    let innerTm = transformForm(ctx, inner);
+                    match innerTm.tnode {
+                        TmMakeData(_, _, _, _, _) -> {
+                            let tmpNm = ".ld_" + intToStr(kUnique(ctx));
+                            let wrapped = wrapLocalDataTerm(form.pos, innerTm);
+                            tt(form.pos, tform, TmLet(vds(tmpNm, tform), wrapped, tmVarS(form.pos, tform, tmpNm)))
+                        },
+                        _ -> innerTm,
+                    }
+                },
+            }
+        },
+
         ExLet(vd, val, exp) -> {
             let vname = vd.vname;
-            let scm = vd.vscm;
+            let scm = stripSchemeModes(vd.vscm);
+            let cleanVd = VarDecl { vname: vname, vscm: scm };
             let isPolyAbs = match (schemeTypeParams(scm), val.node) {
                 (Cons(_, _), ExAbs(_, _, _, _)) -> true,
                 _ -> false,
@@ -2445,31 +2611,72 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
                     _ -> transformForm(ctx, exp),
                 }
             } else {
-                match val.node {
-                    ExAbs(ps, _, _, bd) -> {
-                        let clsFnId = makeClsName(ctx, vname);
-                        let (ps1, fv1, bd1) = withDirectBinding(ctx, vname, scm, clsFnId, () -> transLambda(ctx, ps, bd, true));
-                        let (clsName, clsFvs) = match fv1 {
-                            Nil -> defineFn(ctx, clsFnId, val.pos, scm, ps1, Nil, bd1),
-                            _ -> {
-                                let (ps2, fv2, bd2) = withDirectBinding(ctx, vname, scm, "", () -> transLambda(ctx, ps, bd, true));
-                                defineFn(ctx, clsFnId, val.pos, scm, ps2, fv2, bd2)
-                            },
-                        };
-                        let expTarget = match clsFvs { Nil -> clsName, _ -> "" };
-                        let expTerm = withDirectBinding(ctx, vname, scm, expTarget, () -> transformForm(ctx, exp));
-                        tmCls(form.pos, tform, vd, clsName, clsFvs, expTerm)
+                let valLocalAbsOpt = match val.node {
+                    ExLocal(inner) -> match inner.node {
+                        ExAbs(ps, _, _, bd) -> Some((ps, bd, true)),
+                        _ -> None,
                     },
-                    _ -> {
-                        let valTerm = transformForm(ctx, val);
+                    ExAbs(ps, _, _, bd) -> Some((ps, bd, isModeLocalType(schemeBody(val.ty)))),
+                    _ -> None,
+                };
+                match unwrapLocalStackBytesArg(val) {
+                    Some(nForm) -> {
                         let expTerm = withDirectBinding(ctx, vname, scm, "", () -> transformForm(ctx, exp));
-                        tt(form.pos, tform, TmLet(vd, valTerm, expTerm))
+                        lowerLocalStackBytesLet(ctx, form.pos, val.pos, vname, nForm, expTerm)
+                    },
+                    None -> match valLocalAbsOpt {
+                        Some((ps, bd, isLocalCls)) -> {
+                            let clsFnId = makeClsName(ctx, vname);
+                            let (ps1, fv1, bd1) = withDirectBinding(ctx, vname, scm, clsFnId, () -> transLambda(ctx, ps, bd, true));
+                            let (clsName, clsFvs) = match fv1 {
+                                Nil -> defineFn(ctx, clsFnId, val.pos, scm, ps1, Nil, bd1),
+                                _ -> {
+                                    let (ps2, fv2, bd2) = withDirectBinding(ctx, vname, scm, "", () -> transLambda(ctx, ps, bd, true));
+                                    defineFn(ctx, clsFnId, val.pos, scm, ps2, fv2, bd2)
+                                },
+                            };
+                            let expTarget = match clsFvs { Nil -> clsName, _ -> "" };
+                            let expTerm = withDirectBinding(ctx, vname, scm, expTarget, () -> transformForm(ctx, exp));
+                            tmClsLocal(form.pos, tform, cleanVd, clsName, clsFvs, isLocalCls, expTerm)
+                        },
+                        None -> match val.node {
+                            ExLocal(inner) -> {
+                                let (valReg, rawValTerm) = lowerInNewStackRegion(ctx, () -> transformForm(ctx, inner));
+                                let valTerm = wrapLocalDataTerm(val.pos, rawValTerm);
+                                let expTerm = withDirectBinding(ctx, vname, scm, "", () -> transformForm(ctx, exp));
+                                wrapStackBytesRegion(ctx, form.pos, valReg, tt(form.pos, tform, TmLet(cleanVd, valTerm, expTerm)))
+                            },
+                            _ -> {
+                                let (valReg, valTerm) = lowerInNewStackRegion(ctx, () -> transformForm(ctx, val));
+                                let expTerm = withDirectBinding(ctx, vname, scm, "", () -> transformForm(ctx, exp));
+                                wrapStackBytesRegion(ctx, form.pos, valReg, tt(form.pos, tform, TmLet(cleanVd, valTerm, expTerm)))
+                            },
+                        },
                     },
                 }
             }
         },
 
-        ExApply(callee, args) -> {
+        ExApply(callee, args0) -> {
+            let calleeParamTys = match schemeBody(callee.ty) {
+                TyArr(_, _, ps, _) -> ps,
+                _ -> Nil,
+            };
+            let pCur = cell calleeParamTys;
+            let argsRev: Cell (List Form) = cell Nil;
+            forEach(args0, a -> {
+                let ptyOpt = match @pCur {
+                    Cons(p, rest) -> { pCur <- rest; Some(p) },
+                    Nil -> None,
+                };
+                let wantsLocalCls = match (ptyOpt, a.node) {
+                    (Some(pt), ExAbs(_, _, _, _)) -> isModeLocalType(pt),
+                    _ -> false,
+                };
+                if (wantsLocalCls) argsRev <- Cons(Form { pos: a.pos, ty: a.ty, annot: a.annot, node: ExLocal(a) }, @argsRev)
+                else argsRev <- Cons(a, @argsRev)
+            });
+            let args = listRev(@argsRev);
             // 0. Script mode synthetic top-level `?` return wrapper?
             let scriptWrapKind = match callee.node {
                 ExVar("$gs$script_ret_res") -> 1,
@@ -2554,12 +2761,12 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
                                         },
                                         _ -> transformFormList(ctx, args),
                                     };
-                                    tmDir(form.pos, tform, "cFnPtrTyped", callee.ty, argTerms)
+                                    tmDir(form.pos, tform, "cFnPtrTyped", stripSchemeModes(callee.ty), argTerms)
                                 } else if (directName == "$builtin.withForeignPtr") {
-                                    tmDir(form.pos, tform, "withForeignPtr", callee.ty, transformFormList(ctx, args))
+                                    tmDir(form.pos, tform, "withForeignPtr", stripSchemeModes(callee.ty), transformFormList(ctx, args))
                                 } else if (!mapContains(ctx.kGlobalValSet, directName)) {
                                     let target = lookupDirectTarget(ctx, directName) ?? directName;
-                                    tmDir(form.pos, tform, target, callee.ty, transformFormList(ctx, args))
+                                    tmDir(form.pos, tform, target, stripSchemeModes(callee.ty), transformFormList(ctx, args))
                                 } else tt(form.pos, tform, TmApplyCls(transformForm(ctx, callee), transformFormList(ctx, args))),
                             None -> tt(form.pos, tform, TmApplyCls(transformForm(ctx, callee), transformFormList(ctx, args))),
                         },
@@ -2570,8 +2777,10 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
         },
 
         ExMatch(scrut, arms) -> {
-            let scrutTy = schemeBody(scrut.ty);
-            tmMatch(form.pos, tform, transformForm(ctx, scrut), transformMatchArmsCore(ctx, scrutTy, arms))
+            let scrutTy = stripAllModesDeep(schemeBody(scrut.ty));
+            let (scrutReg, scrutTm) = lowerInNewStackRegion(ctx, () -> transformForm(ctx, scrut));
+            let matchTm = tmMatch(form.pos, tform, scrutTm, transformMatchArmsCore(ctx, scrutTy, arms));
+            wrapStackBytesRegion(ctx, form.pos, scrutReg, matchTm)
         },
 
         ExHandle(scrut, valArms, effArms) -> {
@@ -2595,7 +2804,7 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
                 || mapContains(ctx.kGlobalFns, "panic")
                 || mapContains(ctx.kGlobalValSet, "panic");
             let matchResTy = schemeBody(tform);
-            let scrutTy = schemeBody(scrut.ty);
+            let scrutTy = stripAllModesDeep(schemeBody(scrut.ty));
             let thunkTy = TyArr(TyVoid, outerEff, Nil, matchResTy);
             let slotTy = TyComp(TyCon("Cell"), TyComp(TyCon("$EffSlot"), thunkTy));
             let pidVarName = ".eff_pid_" + intToStr(kUnique(ctx));
@@ -3036,7 +3245,8 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
             let tmpFnId = makeClsName(ctx, kFresh(ctx));
             let (lps, fvs, lbd) = transLambda(ctx, ps, bd, true);
             let (clsName, clsFvs) = defineFn(ctx, tmpFnId, form.pos, tform, lps, fvs, lbd);
-            tt(form.pos, tform, tmClsRef(form.pos, tform, kFresh(ctx), clsName, clsFvs))
+            let isLocalCls = isModeLocalType(schemeBody(form.ty));
+            tt(form.pos, tform, tmClsRefLocal(form.pos, tform, kFresh(ctx), clsName, clsFvs, isLocalCls))
         },
     }
 }

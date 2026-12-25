@@ -6,6 +6,7 @@ use std.list.{listRev, listLen}
 use std.map.{mapGet, mapContains, mapInsert}
 use std.bytes.bytesPushStr
 use std.str.{intToStr, strJoin, strStartsWith}
+use core.modes.kernel.{localAllocConstStackBound, localCellLifetimeBytes}
 use ast.{
     Type, TyVoid, TyCon, TyTuple, TyComp, schemeBody,
     LitInt, LitStr, OpAdd, UnNeg,
@@ -27,7 +28,7 @@ use builtins.{
     BiScopedPtrOffset, BiScopedPtrCopyBytes, BiScopedPtrFillBytes, BiScopedPtrCopyFromStr,
     BiGcPin, BiGcDeref, BiGcUnpin, BiGcHandleIsValid, BiGcHandleRaw, BiGcUnboxHandlePtr, BiScopedPtrFromPtr, BiBlackBox,
     BiAssert, BiAssume, BiGcTrim, BiGcSetThresholds, BiGcHeapLiveBytes, BiGcExternalLiveBytes, BiSysArgc, BiSysArgv, BiPanic,
-    BiGsPtrIsNull, BiGsContractFail, BiGsForeignPtrRaw, BiGsForeignPtrTouch, BiGsStackSave, BiGsStackAlloca, BiGsStackRestore, BiGsStackAllocaConst, BiGsStackEndConst,
+    BiGsPtrIsNull, BiGsContractFail, BiGsForeignPtrRaw, BiGsForeignPtrTouch, BiGsStackSave, BiGsStackAlloca, BiGsStackRestore, BiGsStackAllocaConst, BiGsStackEndConst, BiGsLocalCellNew, BiGsLocalData,
     BiSdrRequires, BiSdrEnsures, BiSdrInvariant, BiSdrDecreases, BiSdrMainReportErr,
     BiSimdSplat, BiSimdExtract, BiSimdReplace, BiSimdUnary, BiSimdBin, BiSimdShift, BiSimdTernary, BiSimdCmp, BiSimdReduce, BiSimdPermute, BiSimdConvert, BiSimdCombine, BiSimdLoad, BiSimdStore, BiSimdLoadMasked, BiSimdStoreMasked, BiGcKeepAlive,
     BiConcMVarEmpty, BiConcFiberSpawnScoped, BiConcFiberCancelSwap, BiConcFiberCancelCurrent, BiConcActorCall, BiConcActorSend, BiEffRun, BiEffResume,
@@ -2012,6 +2013,7 @@ pub def tryEmitIntrinsic(
         let cellPtr = match containerSlot(fctx, directLetVar) {
             Some(slot) -> slot,
             None -> if (useStack) {
+                fctx.fcHasAllocaAddr <- true;
                 if (!isFreestandingMode() && !isNoscanElemType(mctx.mcLayout, elemTy)) {
                     emitEntryAllocaZeroedAlign8(fctx, elemLlvm)
                 } else {
@@ -2030,6 +2032,33 @@ pub def tryEmitIntrinsic(
         emitStoreMeta(fctx, elemLlvm, initVal, cellPtr, tbaaCell(mctx, elemTy));
         match buffer { Some(alloc) -> storeOwnerFlag(fctx, cellPtr, alloc.lbReleaseCond), None -> () };
         Some(cellPtr)
+    }, BiGsLocalCellNew -> {
+        let a0 = nthArgTerm(args, 0);
+        let initVal = (hooks.behEmitTerm)(mctx, fctx, a0, locals, false);
+        let elemTy = schemeBody(a0.tscm);
+        let elemLlvm = getValLlvmType(mctx.mcLayout, elemTy);
+        let (rawSz, _) = typeSizeAndAlignFor(mctx.mcLayout, elemTy, mctx.mcPtrSize);
+        let hasScanned = !isNoscanElemType(mctx.mcLayout, elemTy);
+        let hasPairedEnd = match directLetVar { Some(_) -> true, None -> false };
+        let ltBytes = localCellLifetimeBytes(rawSz, hasPairedEnd, hasScanned, isFreestandingMode());
+        let cellPtr = match containerSlot(fctx, directLetVar) {
+            Some(slot) -> slot,
+            None -> {
+                fctx.fcHasAllocaAddr <- true;
+                if (!isFreestandingMode() && hasScanned) {
+                    emitEntryAllocaZeroedAlign8(fctx, elemLlvm)
+                } else {
+                    let p = if (!isFreestandingMode()) emitEntryAllocaAlign8(fctx, elemLlvm)
+                        else emitEntryAlloca(fctx, elemLlvm);
+                    if (ltBytes > 0) emitLifetimeStart(fctx, ltBytes, p);
+                    p
+                }
+            },
+        };
+        emitStoreMeta(fctx, elemLlvm, initVal, cellPtr, tbaaCell(mctx, elemTy));
+        Some(cellPtr)
+    }, BiGsLocalData -> {
+        Some(ea(0))
     }, BiCellGet -> {
         let a0 = nthArgTerm(args, 0);
         let deferredValOpt = match a0.tnode {
@@ -2296,6 +2325,7 @@ pub def tryEmitIntrinsic(
     }, BiGsStackSave -> {
         Some(emitAssign(fctx, "call ptr @llvm.stacksave.p0()"))
     }, BiGsStackAlloca -> {
+        fctx.fcHasAllocaAddr <- true;
         let n64 = ea(0);
         Some(emitAssign(fctx, "alloca i8, i64 " + n64 + ", align 16"))
     }, BiGsStackRestore -> {
@@ -2303,8 +2333,9 @@ pub def tryEmitIntrinsic(
         emitLine(fctx, "call void @llvm.stackrestore.p0(ptr " + savedSp + ")");
         Some("0")
     }, BiGsStackAllocaConst -> {
+        fctx.fcHasAllocaAddr <- true;
         match tryExtractConstInt64InCtx(mctx, nthArgTerm(args, 0)) {
-            Some(n) if (n >= 0 && n <= 4096) -> {
+            Some(n) if (localAllocConstStackBound(n)) -> {
                 let allocSz = if (n == 0) 1 else n;
                 let bufPtr = emitEntryAllocaAlign16(fctx, "[" + intToStr(allocSz) + " x i8]");
                 if (n > 0) emitLifetimeStart(fctx, n, bufPtr);
@@ -2317,7 +2348,7 @@ pub def tryEmitIntrinsic(
         }
     }, BiGsStackEndConst -> {
         match tryExtractConstInt64InCtx(mctx, nthArgTerm(args, 0)) {
-            Some(n) if (n > 0 && n <= 4096) -> {
+            Some(n) if (n > 0 && localAllocConstStackBound(n)) -> {
                 let bufPtr = ea(1);
                 emitLifetimeEnd(fctx, n, bufPtr);
                 Some("0")

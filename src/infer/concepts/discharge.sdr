@@ -8,7 +8,7 @@ use std.map.{Map, mapNew, mapGet, mapInsert, mapRemove, mapContains, mapLen}
 use std.str.{intToStr, strJoin, strStartsWith}
 use ast.{
     Span, emptySpan, Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, isOpaqueCapName,
-    opaqueCapExtraConcepts, isLabelTypeName, isSkolemTypeName, ftvOrdered, listContainsStr,
+    opaqueCapExtraConcepts, isLocalModeName, localModeDepth, depthAllowsFlow, modeMeetConcrete, isGlobalDefaultModeVarName, freshSlotIsGlobalMode, isLabelTypeName, isSkolemTypeName, ftvOrdered, listContainsStr,
     prettySymbolName, prettyType, typesEqual, typeListsEqual, ConstraintSpec, FunDep
 }
 use diag.formatSpanDiagHint
@@ -49,6 +49,108 @@ def opaqueCapSatisfiesAuto(ctx: InferCtx, cn: String, cname: String): Bool =
     cname == "NoScoped"
     || any(opaqueCapExtraConcepts(cn), p -> p == cname || listContainsStr(collectTransitiveAutoSupers(ctx, p), cname))
 
+def dischargeLocalBoundRec(
+    ctx: InferCtx,
+    maxDepth: Int,
+    rawTy: Type,
+    sp: Span,
+    origin: Int,
+    capAdj: Map String (List (Type, Span, List ConceptChainEntry)),
+    chain: List ConceptChainEntry,
+    residual: ResidualBag,
+    visited: Map String Bool,
+    isSendBound: Bool,
+    keepGlobalResidual: Bool
+): Result Void String = {
+    let zt = zonkType(ctx.subst, rawTy);
+    if (typeContainsError(zt)) Ok(())
+    else match zt {
+        TyVoid -> Ok(()),
+        TyCon("$PureCap") -> Ok(()),
+        TyCon("$Global") -> Ok(()),
+        TyCon(cn) if (isOpaqueCapName(cn)) -> Ok(()),
+        TyCon(sn) if (isLocalModeName(sn)) ->
+            if (depthAllowsFlow(localModeDepth(sn), maxDepth)) Ok(())
+            else if (isSendBound) {
+                Err(typeErrNotes(sp, "local value cannot cross a 'Send' boundary (Send => global)", conceptChainToNotes(chain), None))
+            } else if (maxDepth == 0) {
+                Err(typeErrNotes(sp, "local value cannot escape its lexical scope", conceptChainToNotes(chain), None))
+            } else {
+                Err(typeErrNotes(sp, "local value cannot escape its inner lexical scope", conceptChainToNotes(chain), None))
+            },
+        TyComp(TyComp(TyCon("$Mode"), m), inner) -> {
+            dischargeLocalBoundRec(ctx, maxDepth, m, sp, origin, capAdj, chain, residual, visited, isSendBound, keepGlobalResidual)?;
+            dischargeLocalBoundRec(ctx, maxDepth, inner, sp, origin, capAdj, chain, residual, visited, isSendBound, keepGlobalResidual)
+        },
+        TyArr(m, _, _, r) -> {
+            dischargeLocalBoundRec(ctx, maxDepth, m, sp, origin, capAdj, chain, residual, visited, isSendBound, keepGlobalResidual)?;
+            dischargeLocalBoundRec(ctx, maxDepth, r, sp, origin, capAdj, chain, residual, visited, isSendBound, false)
+        },
+        TyTuple(es) -> {
+            for e in es {
+                let _ = dischargeLocalBoundRec(ctx, maxDepth, e, sp, origin, capAdj, chain, residual, visited, isSendBound, false)?;
+            };
+            Ok(())
+        },
+        TyVar(_) -> match capVarKeyOpt(zt) {
+            Some(vname) -> {
+                if (!mapContains(visited, vname)) {
+                    mapInsert(visited, vname, true);
+                    match mapGet(capAdj, vname) {
+                        Some(targets) -> {
+                            for entry in targets {
+                                let (capTy, capSp, capChain) = entry;
+                                let useSp = if (sp.fileId != 0) sp else capSp;
+                                let nextChain = listAppend(capChain, chain);
+                                let _ = dischargeLocalBoundRec(ctx, maxDepth, capTy, useSp, origin, capAdj, nextChain, residual, visited, isSendBound, false)?;
+                            };
+                            Ok(())
+                        },
+                        None -> Ok(()),
+                    }?
+                };
+                if (keepGlobalResidual && maxDepth == 0 && !isGlobalDefaultModeVarName(vname)) {
+                    pushResidualWantedWithChain(residual, "$builtin.Cap", [TyCon("$Global"), zt], sp, origin, chain)
+                };
+                Ok(())
+            },
+            None -> Ok(()),
+        },
+        TyFresh(_) -> match capVarKeyOpt(zt) {
+            Some(vname) -> {
+                if (!mapContains(visited, vname)) {
+                    mapInsert(visited, vname, true);
+                    match mapGet(capAdj, vname) {
+                        Some(targets) -> {
+                            for entry in targets {
+                                let (capTy, capSp, capChain) = entry;
+                                let useSp = if (sp.fileId != 0) sp else capSp;
+                                let nextChain = listAppend(capChain, chain);
+                                let _ = dischargeLocalBoundRec(ctx, maxDepth, capTy, useSp, origin, capAdj, nextChain, residual, visited, isSendBound, false)?;
+                            };
+                            Ok(())
+                        },
+                        None -> Ok(()),
+                    }?
+                };
+                if (keepGlobalResidual && maxDepth == 0 && !isGlobalDefaultModeVarName(vname)) {
+                    pushResidualWantedWithChain(residual, "$builtin.Cap", [TyCon("$Global"), zt], sp, origin, chain)
+                };
+                Ok(())
+            },
+            None -> Ok(()),
+        },
+        TyComp(_, _) -> {
+            let (_, targs) = unrollTyComp(zt, Nil);
+            for ta in targs {
+                let _ = dischargeLocalBoundRec(ctx, maxDepth, ta, sp, origin, capAdj, chain, residual, visited, isSendBound, false)?;
+            };
+            Ok(())
+        },
+        _ -> Ok(()),
+    }
+}
+
 def dischargeCapConstraint(
     ctx: InferCtx,
     cRaw: Type,
@@ -65,7 +167,42 @@ def dischargeCapConstraint(
     if (typeContainsError(zc) || typeContainsError(zt)) Ok(())
     else match zc {
         TyCon("$PureCap") -> Ok(()),
+        TyCon("$Local") -> Ok(()),
+        TyCon(dn) if (isLocalModeName(dn)) ->
+            dischargeLocalBoundRec(ctx, localModeDepth(dn), zt, sp, origin, capAdj, chain, residual, mapNew(), false, false),
+        TyCon("$Global") ->
+            dischargeLocalBoundRec(ctx, 0, zt, sp, origin, capAdj, chain, residual, mapNew(), false, true),
+        TyVar(vn) if (isGlobalDefaultModeVarName(vn)) -> {
+            dischargeLocalBoundRec(ctx, 0, zt, sp, origin, capAdj, chain, residual, mapNew(), false, true)?;
+            match zt {
+                TyCon("$PureCap") -> Ok(()),
+                _ ->
+                    if (typesEqual(zc, zt)) Ok(())
+                    else {
+                        pushResidualWantedWithChain(residual, "$builtin.Cap", [zc, zt], sp, origin, chain);
+                        Ok(())
+                    },
+            }
+        },
+        TyFresh(vs) if (freshSlotIsGlobalMode(vs)) -> {
+            dischargeLocalBoundRec(ctx, 0, zt, sp, origin, capAdj, chain, residual, mapNew(), false, true)?;
+            match zt {
+                TyCon("$PureCap") -> Ok(()),
+                _ ->
+                    if (typesEqual(zc, zt)) Ok(())
+                    else {
+                        pushResidualWantedWithChain(residual, "$builtin.Cap", [zc, zt], sp, origin, chain);
+                        Ok(())
+                    },
+            }
+        },
         TyCon(cn) if (isOpaqueCapName(cn)) -> {
+            let effBound = modeMeetConcrete(zc, TyCon("$Global"));
+            let isSendBound = match effBound {
+                TyCon("$PureCap") -> true,
+                _ -> any(opaqueCapExtraConcepts(cn), p -> p == "Send"),
+            };
+            dischargeLocalBoundRec(ctx, 0, zt, sp, origin, capAdj, chain, residual, mapNew(), isSendBound, false)?;
             let givenClosure = expandGivenClosure(ctx, given);
             forOpaqueCapConcepts(cn, p -> match ctxGetConceptSpec(ctx, p) {
                 Some(pInfo) ->
@@ -306,6 +443,41 @@ def dischargeAutoConceptRec(
                                     TyVar(_) -> dischargeAutoVarCap(env, cinfo, cname, zt, capVarKeyOpt(zt) ?? "", sp, chain, localLowlink),
                                     TyFresh(_) -> dischargeAutoVarCap(env, cinfo, cname, zt, capVarKeyOpt(zt) ?? "", sp, chain, localLowlink),
                                     TyCon("$PureCap") -> Ok(()),
+                                    TyCon("$Global") ->
+                                        if (cname == "NoScoped") Ok(())
+                                        else Err(typeErrNotes(
+                                            sp,
+                                            "Opaque closure capability does not satisfy '" + prettySymbolName(cname) + "'",
+                                            conceptChainToNotes(chain),
+                                            None
+                                        )),
+                                    TyCon(ln) if (isLocalModeName(ln)) ->
+                                        if (cname == "Send") {
+                                            Err(typeErrNotes(
+                                                sp,
+                                                "local value cannot cross a 'Send' boundary (Send => global)",
+                                                conceptChainToNotes(chain),
+                                                None
+                                            ))
+                                        } else if (cname == "NoScoped") {
+                                            Err(typeErrNotes(
+                                                sp,
+                                                "local value cannot escape its lexical scope",
+                                                conceptChainToNotes(chain),
+                                                None
+                                            ))
+                                        } else {
+                                            Err(typeErrNotes(
+                                                sp,
+                                                "local value does not satisfy '" + prettySymbolName(cname) + "'",
+                                                conceptChainToNotes(chain),
+                                                None
+                                            ))
+                                        },
+                                    TyComp(TyComp(TyCon("$Mode"), m), inner) -> {
+                                        dischargeAutoConceptRec(env, cinfo, m, sp, chain, localLowlink)?;
+                                        dischargeAutoConceptRec(env, cinfo, inner, sp, chain, localLowlink)
+                                    },
                                     TyCon(name) if (strStartsWith(name, "$instcap:")) -> {
                                         ctx.mutImpureAutoHitSeq <- @ctx.mutImpureAutoHitSeq + 1;
                                         ctx.deferredInstAutoSeq <- @ctx.deferredInstAutoSeq + 1;

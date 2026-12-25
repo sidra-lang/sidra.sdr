@@ -1,16 +1,23 @@
 /-!
-# Core Sidra: `$Scoped` Capture Mode, Scoped Region Memory Safety (`¬DanglingScopedAccess`),
+# Core Sidra: Unified 2-Axis Erased Mode Lattice (`Contention × Locality`),
+# Lexical Region Depth Soundness, Scoped Region Memory Safety (`¬DanglingScopedAccess`),
 # and `ImmArray` / `parTabulate` Data-Race Freedom
 
 This module provides zero-`sorry` machine-checked Lean 4 proofs for the extensions
-added to `sidra.sdr` (`src/infer.sdr`, `src/codegen.sdr`, `runtime/src/gc_*.sdr`,
-and `runtime/src/conc.sdr`):
+added to `sidra.sdr` (`src/infer.sdr`, `src/infer/unify.sdr`, `src/codegen.sdr`,
+`runtime/src/gc_*.sdr`, and `runtime/src/conc.sdr`):
 
-1. **3-Point Capture-Mode Lattice (`SMode`: `shared <: local <: scoped`)**:
-   - Proves reflexivity, transitivity, antisymmetry of `SModeSub`, and least-upper-bound
-     laws for `modeJoin` (`local ⊔ scoped = scoped`).
+1. **Unified 2-Axis Product Mode Lattice (`Contention × Locality`) & Lexical Region Depth**:
+   - Models Axis 1 (`Contention`: `send ⊑ unshared`) and Axis 2 (`Locality`: `global ⊑ local`)
+     with the coupling invariant `Send ⇒ global` (`ProdMode.WellFormed`), proving reflexivity,
+     transitivity, antisymmetry, join LUB laws, `prodModeJoin_wellFormed`, `send_implies_global`,
+     `not_send_and_local`, and an exact order-isomorphism (`toProdMode_sub_iff`, `toProdMode_join`)
+     with the 3-point mode chain (`SMode`: `shared <: local <: scoped`).
+   - Models lexical region depth bounds (`LocalDepth`: `global ⊑ localAt d1 ⊑ localAt d2` for
+     `d1 ≤ d2`), proving lattice laws plus `local_cannot_escape_global` and
+     `inner_local_cannot_escape_outer`.
    - Proves `isSend_implies_noScoped`: every thread-shareable (`SIsSend`) type satisfies
-     `NoScoped`, so no `ScopedPtr`, `Arena`, or `$Scoped` closure can cross thread boundaries.
+     `NoScoped` (`global`), so no `local` pointer/closure/cell can cross thread boundaries.
    - Proves `immArray_send_iff`: `ImmArray τ` is `Send` iff `τ` is `Send`.
 
 2. **Scoped Region Semantics & `¬DanglingScopedAccess`**:
@@ -77,6 +84,257 @@ theorem modeJoin_right (m1 m2 : SMode) : SModeSub m2 (modeJoin m1 m2) := by
 theorem modeJoin_lub {m1 m2 u : SMode}
     (h1 : SModeSub m1 u) (h2 : SModeSub m2 u) : SModeSub (modeJoin m1 m2) u := by
   cases h1 <;> cases h2 <;> first | exact .refl _ | constructor | (cases ‹SMode› <;> constructor)
+
+/-! ## Part 1b: Explicit 2-Axis Product Mode Lattice (`Contention × Locality`) & Region Depth -/
+
+/-- Axis 1 — Contention (`Send` vs thread-local `!Send`). -/
+inductive Contention where
+  | send     : Contention
+  | unshared : Contention
+  deriving Repr, BEq, DecidableEq
+
+/-- Axis 2 — Locality (`global` heap-safe vs `local` stack/region-bound). -/
+inductive Locality where
+  | global : Locality
+  | local  : Locality
+  deriving Repr, BEq, DecidableEq
+
+/-- Subtyping on Contention: `send ⊑ unshared`. -/
+inductive ContentionSub : Contention → Contention → Prop where
+  | refl (c : Contention) : ContentionSub c c
+  | sendToUnshared : ContentionSub .send .unshared
+
+/-- Subtyping on Locality: `global ⊑ local`. -/
+inductive LocalitySub : Locality → Locality → Prop where
+  | refl (l : Locality) : LocalitySub l l
+  | globalToLocal : LocalitySub .global .local
+
+/-- 2-Axis Product Mode `(C × L)` with coupling invariant `Send ⇒ global`. -/
+structure ProdMode where
+  contention : Contention
+  locality   : Locality
+  deriving Repr, BEq, DecidableEq
+
+/-- Coupling invariant: `Send` values cannot be stack-`local` (`send ⇒ global`). -/
+def ProdMode.WellFormed (m : ProdMode) : Prop :=
+  m.contention = .send → m.locality = .global
+
+/-- Componentwise subtyping on `(C × L)`. -/
+def ProdModeSub (m1 m2 : ProdMode) : Prop :=
+  ContentionSub m1.contention m2.contention ∧ LocalitySub m1.locality m2.locality
+
+def contentionJoin : Contention → Contention → Contention
+  | .send, c => c
+  | .unshared, _ => .unshared
+
+def localityJoin : Locality → Locality → Locality
+  | .global, l => l
+  | .local, _ => .local
+
+/-- Componentwise lattice join on `(C × L)`. -/
+def prodModeJoin (m1 m2 : ProdMode) : ProdMode :=
+  { contention := contentionJoin m1.contention m2.contention
+    locality := localityJoin m1.locality m2.locality }
+
+theorem prodModeSub_refl (m : ProdMode) : ProdModeSub m m :=
+  ⟨.refl _, .refl _⟩
+
+theorem prodModeSub_trans {m1 m2 m3 : ProdMode}
+    (h1 : ProdModeSub m1 m2) (h2 : ProdModeSub m2 m3) : ProdModeSub m1 m3 := by
+  rcases m1 with ⟨c1, l1⟩
+  rcases m2 with ⟨c2, l2⟩
+  rcases m3 with ⟨c3, l3⟩
+  rcases h1 with ⟨hc1, hl1⟩
+  rcases h2 with ⟨hc2, hl2⟩
+  dsimp at hc1 hl1 hc2 hl2
+  refine ⟨?_, ?_⟩
+  · cases hc1 <;> cases hc2 <;> constructor
+  · cases hl1 <;> cases hl2 <;> constructor
+
+theorem prodModeSub_antisymm {m1 m2 : ProdMode}
+    (h1 : ProdModeSub m1 m2) (h2 : ProdModeSub m2 m1) : m1 = m2 := by
+  rcases m1 with ⟨c1, l1⟩
+  rcases m2 with ⟨c2, l2⟩
+  rcases h1 with ⟨hc1, hl1⟩
+  rcases h2 with ⟨hc2, hl2⟩
+  dsimp at hc1 hl1 hc2 hl2
+  have hc : c1 = c2 := by cases hc1 <;> cases hc2 <;> rfl
+  have hl : l1 = l2 := by cases hl1 <;> cases hl2 <;> rfl
+  subst hc; subst hl; rfl
+
+theorem prodModeJoin_left (m1 m2 : ProdMode) : ProdModeSub m1 (prodModeJoin m1 m2) := by
+  rcases m1 with ⟨c1, l1⟩
+  rcases m2 with ⟨c2, l2⟩
+  refine ⟨?_, ?_⟩
+  · cases c1 <;> cases c2 <;> first | exact .refl _ | exact .sendToUnshared
+  · cases l1 <;> cases l2 <;> first | exact .refl _ | exact .globalToLocal
+
+theorem prodModeJoin_right (m1 m2 : ProdMode) : ProdModeSub m2 (prodModeJoin m1 m2) := by
+  rcases m1 with ⟨c1, l1⟩
+  rcases m2 with ⟨c2, l2⟩
+  refine ⟨?_, ?_⟩
+  · cases c1 <;> cases c2 <;> first | exact .refl _ | exact .sendToUnshared
+  · cases l1 <;> cases l2 <;> first | exact .refl _ | exact .globalToLocal
+
+theorem prodModeJoin_lub {m1 m2 u : ProdMode}
+    (h1 : ProdModeSub m1 u) (h2 : ProdModeSub m2 u) : ProdModeSub (prodModeJoin m1 m2) u := by
+  rcases m1 with ⟨c1, l1⟩
+  rcases m2 with ⟨c2, l2⟩
+  rcases u with ⟨cu, lu⟩
+  rcases h1 with ⟨hc1, hl1⟩
+  rcases h2 with ⟨hc2, hl2⟩
+  dsimp [prodModeJoin] at hc1 hl1 hc2 hl2 ⊢
+  refine ⟨?_, ?_⟩
+  · cases c1 <;> cases c2 <;> cases cu <;>
+      first | exact .refl _ | exact .sendToUnshared | (cases hc1; done) | (cases hc2; done)
+  · cases l1 <;> cases l2 <;> cases lu <;>
+      first | exact .refl _ | exact .globalToLocal | (cases hl1; done) | (cases hl2; done)
+
+/-- Joining two well-formed `(C × L)` modes preserves the coupling invariant `Send ⇒ global`. -/
+theorem prodModeJoin_wellFormed {m1 m2 : ProdMode}
+    (h1 : m1.WellFormed) (h2 : m2.WellFormed) : (prodModeJoin m1 m2).WellFormed := by
+  rcases m1 with ⟨c1, l1⟩
+  rcases m2 with ⟨c2, l2⟩
+  intro hsend
+  cases c1 with
+  | unshared => simp [prodModeJoin, contentionJoin] at hsend
+  | send =>
+    cases c2 with
+    | unshared => simp [prodModeJoin, contentionJoin] at hsend
+    | send =>
+      have hl1 : l1 = .global := h1 rfl
+      have hl2 : l2 = .global := h2 rfl
+      subst hl1; subst hl2; rfl
+
+/-- Exact order-embedding of the 3 valid points of `(C × L)` (under `Send ⇒ global`)
+    into `ProdMode`:
+    - `shared ↦ (send, global)`
+    - `local  ↦ (unshared, global)` (thread-local, heap-safe)
+    - `scoped ↦ (unshared, local)`  (thread-local, stack/region-local) -/
+def toProdMode : SMode → ProdMode
+  | .shared => { contention := .send,     locality := .global }
+  | .local  => { contention := .unshared, locality := .global }
+  | .scoped => { contention := .unshared, locality := .local  }
+
+theorem toProdMode_wellFormed (m : SMode) : (toProdMode m).WellFormed := by
+  cases m <;> intro h <;> first | rfl | cases h
+
+theorem toProdMode_sub_iff (m1 m2 : SMode) :
+    SModeSub m1 m2 ↔ ProdModeSub (toProdMode m1) (toProdMode m2) := by
+  constructor
+  · intro h
+    cases h with
+    | refl => exact prodModeSub_refl _
+    | sharedToLocal => exact ⟨.sendToUnshared, .refl .global⟩
+    | localToScoped => exact ⟨.refl .unshared, .globalToLocal⟩
+    | sharedToScoped => exact ⟨.sendToUnshared, .globalToLocal⟩
+  · intro ⟨hc, hl⟩
+    cases m1 <;> cases m2 <;> dsimp [toProdMode] at hc hl <;>
+      first | exact .refl _ | exact .sharedToLocal | exact .localToScoped | exact .sharedToScoped | (cases hc; done) | (cases hl; done)
+
+theorem toProdMode_join (m1 m2 : SMode) :
+    toProdMode (modeJoin m1 m2) = prodModeJoin (toProdMode m1) (toProdMode m2) := by
+  cases m1 <;> cases m2 <;> rfl
+
+/-- Fundamental coupling theorem: any `Send` mode is necessarily `global` (never `local`). -/
+theorem send_implies_global {m : ProdMode} (hwf : m.WellFormed) (hs : m.contention = .send) :
+    m.locality = .global :=
+  hwf hs
+
+/-- No well-formed `(C × L)` mode can simultaneously be `Send` and `local`. -/
+theorem not_send_and_local {m : ProdMode} (hwf : m.WellFormed) :
+    ¬ (m.contention = .send ∧ m.locality = .local) := by
+  intro ⟨hs, hl⟩
+  have hg := hwf hs
+  rw [hg] at hl
+  cases hl
+
+/-- Lexical region depth bound for Axis 2 (Locality), matching `$Global` and `$Local:<d>`
+    in `src/infer/unify.sdr`. Depth `0` is outermost; nested blocks have strictly larger `d`. -/
+inductive LocalDepth where
+  | global  : LocalDepth
+  | localAt : Nat → LocalDepth
+  deriving Repr, BEq, DecidableEq
+
+/-- Depth subtyping: `global ⊑ localAt d`, and `localAt d1 ⊑ localAt d2` iff `d1 ≤ d2`.
+    Outer `local` values may flow into inner blocks, never out to enclosing blocks or `global`. -/
+inductive LocalDepthSub : LocalDepth → LocalDepth → Prop where
+  | globalAny (b : LocalDepth) : LocalDepthSub .global b
+  | depthLe {d1 d2 : Nat} : d1 ≤ d2 → LocalDepthSub (.localAt d1) (.localAt d2)
+
+def depthMax (d1 d2 : Nat) : Nat := if d1 ≤ d2 then d2 else d1
+
+def localDepthJoin : LocalDepth → LocalDepth → LocalDepth
+  | .global, b => b
+  | a, .global => a
+  | .localAt d1, .localAt d2 => .localAt (depthMax d1 d2)
+
+theorem localDepthSub_refl (b : LocalDepth) : LocalDepthSub b b := by
+  cases b with
+  | global => exact .globalAny .global
+  | localAt d => exact .depthLe (by omega)
+
+theorem localDepthSub_trans {b1 b2 b3 : LocalDepth}
+    (h1 : LocalDepthSub b1 b2) (h2 : LocalDepthSub b2 b3) : LocalDepthSub b1 b3 := by
+  cases h1 with
+  | globalAny _ => exact .globalAny b3
+  | depthLe hle1 =>
+    cases h2 with
+    | depthLe hle2 => exact .depthLe (by omega)
+
+theorem localDepthSub_antisymm {b1 b2 : LocalDepth}
+    (h1 : LocalDepthSub b1 b2) (h2 : LocalDepthSub b2 b1) : b1 = b2 := by
+  cases h1 with
+  | globalAny _ =>
+    cases h2 with
+    | globalAny _ => rfl
+  | @depthLe d1 d2 hle1 =>
+    cases h2 with
+    | depthLe hle2 =>
+      have heq : d1 = d2 := by omega
+      exact congrArg LocalDepth.localAt heq
+
+theorem localDepthJoin_left (b1 b2 : LocalDepth) : LocalDepthSub b1 (localDepthJoin b1 b2) := by
+  cases b1 with
+  | global => exact .globalAny _
+  | localAt d1 =>
+    cases b2 with
+    | global => exact .depthLe (by omega)
+    | localAt d2 =>
+      dsimp [localDepthJoin, depthMax]
+      exact .depthLe (by split <;> omega)
+
+theorem localDepthJoin_right (b1 b2 : LocalDepth) : LocalDepthSub b2 (localDepthJoin b1 b2) := by
+  cases b1 with
+  | global => exact localDepthSub_refl b2
+  | localAt d1 =>
+    cases b2 with
+    | global => exact .globalAny _
+    | localAt d2 =>
+      dsimp [localDepthJoin, depthMax]
+      exact .depthLe (by split <;> omega)
+
+theorem localDepthJoin_lub {b1 b2 u : LocalDepth}
+    (h1 : LocalDepthSub b1 u) (h2 : LocalDepthSub b2 u) : LocalDepthSub (localDepthJoin b1 b2) u := by
+  cases h1 with
+  | globalAny _ => exact h2
+  | depthLe hle1 =>
+    cases h2 with
+    | globalAny _ => exact .depthLe hle1
+    | depthLe hle2 =>
+      dsimp [localDepthJoin, depthMax]
+      exact .depthLe (by split <;> omega)
+
+/-- A `local` value at any lexical depth can NEVER escape to `global`. -/
+theorem local_cannot_escape_global (d : Nat) : ¬ LocalDepthSub (.localAt d) .global := by
+  intro h; cases h
+
+/-- A `local` value allocated at inner depth `dInner > dOuter` can NEVER escape to `dOuter`. -/
+theorem inner_local_cannot_escape_outer {dInner dOuter : Nat} (hlt : dOuter < dInner) :
+    ¬ LocalDepthSub (.localAt dInner) (.localAt dOuter) := by
+  intro h
+  cases h with
+  | depthLe hle => omega
 
 /-! ## Part 2: Types (`STy`), `NoScoped`, and `SIsSend` -/
 
