@@ -47,7 +47,7 @@ if [ "$OUT_RADIX" != "ok|-1|-2147483648|4294967295" ]; then
     echo "FAIL [w2a_radix_i32]: unexpected output: $OUT_RADIX" >&2
     exit 1
 fi
-# Check JS & WasmGC parity when node is available
+# Check JS parity when node is available
 if command -v node >/dev/null 2>&1; then
     "$SIDRA_BIN" --no-project --no-cache --target js -o "$TMP_DIR/t_radix_i32.mjs" "$TMP_DIR/t_radix_i32.sdr"
     OUT_JS="$(node "$TMP_DIR/t_radix_i32.mjs")"
@@ -57,13 +57,17 @@ if command -v node >/dev/null 2>&1; then
     fi
 fi
 
-# Out-of-range radix i32 literals & high-bit extern init priority must be rejected
+# Out-of-range radix i32 literals & high-bit extern init priority must be rejected with exact diagnostics
 for bad_lit in "0x100000000i32" "-0x80000001i32" "0o40000000000i32" "0b100000000000000000000000000000000i32"; do
     cat > "$TMP_DIR/t_radix_oob.sdr" << EOF
 def main(): Void = { let _ = ${bad_lit}; () }
 EOF
-    if "$SIDRA_BIN" check --no-project "$TMP_DIR/t_radix_oob.sdr" >/dev/null 2>&1; then
+    if "$SIDRA_BIN" check --no-project "$TMP_DIR/t_radix_oob.sdr" >"$TMP_DIR/oob.out" 2>&1; then
         echo "FAIL [w2a_radix_oob]: expected reject for ${bad_lit}" >&2
+        exit 1
+    fi
+    if ! grep -q "out of 32-bit Int32 range (-2147483648..2147483647)" "$TMP_DIR/oob.out"; then
+        echo "FAIL [w2a_radix_oob_diag]: unexpected diagnostic for ${bad_lit}: $(cat "$TMP_DIR/oob.out")" >&2
         exit 1
     fi
 done
@@ -72,8 +76,12 @@ cat > "$TMP_DIR/t_init_prio_bad.sdr" << 'EOF'
 extern init(0x80000000) def badInit(): Void = ()
 def main(): Void = ()
 EOF
-if "$SIDRA_BIN" check --no-project "$TMP_DIR/t_init_prio_bad.sdr" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check --no-project "$TMP_DIR/t_init_prio_bad.sdr" >"$TMP_DIR/prio.out" 2>&1; then
     echo "FAIL [w2a_init_prio_bad]: expected reject for extern init(0x80000000)" >&2
+    exit 1
+fi
+if ! grep -q "extern init priority '0x80000000' out of 32-bit integer range" "$TMP_DIR/prio.out"; then
+    echo "FAIL [w2a_init_prio_diag]: unexpected diagnostic: $(cat "$TMP_DIR/prio.out")" >&2
     exit 1
 fi
 
@@ -115,6 +123,35 @@ def main(): Void = {
     printLn(intToStr(r))
 }
 EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$TMP_DIR/t_div_neg1_contract.ll" "$TMP_DIR/t_div_neg1_contract.sdr"
+# Confirm both sdiv and srem inside `checkDivNeg1` sit strictly in blocks guarded by `x != INT64_MIN` (never in entry)
+"$PYTHON" - "$TMP_DIR/t_div_neg1_contract.ll" <<'PY'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"define [^\n]*@[^\n]*checkDivNeg1\([^\n]*\n(.*?)\n\}", ir, re.S)
+assert m, "missing checkDivNeg1 definition in LLVM IR"
+body = m.group(1)
+blocks = {}
+cur = None
+for ln in body.splitlines():
+    s = ln.strip()
+    if s.endswith(":"):
+        cur = s[:-1]
+        blocks[cur] = []
+    elif cur is not None:
+        blocks[cur].append(s)
+entry_txt = "\n".join(blocks["entry"])
+assert "icmp ne i64 %arg0, -9223372036854775808" in entry_txt, f"missing INT64_MIN guard in entry:\n{body}"
+assert "sdiv " not in entry_txt and "srem " not in entry_txt, f"sdiv/srem emitted unguarded in entry:\n{body}"
+m_br = re.search(r"br i1 %(\w+),label%(\w+),label%\w+", entry_txt)
+assert m_br, f"missing guard branch in entry:\n{entry_txt}"
+sdiv_blk = m_br.group(2)
+assert any("sdiv i64 %arg0, -1" in ln for ln in blocks[sdiv_blk]), f"sdiv missing from guarded block {sdiv_blk}:\n{body}"
+guard_var = m_br.group(1)
+srem_blks = [nm for nm, lines in blocks.items() if any("srem i64 %arg0, -1" in ln for ln in lines)]
+assert srem_blks, f"missing srem in checkDivNeg1:\n{body}"
+assert any(f"br i1 %{guard_var},label%{srem_blks[0]}," in "\n".join(lines) for lines in blocks.values()), f"srem block {srem_blks[0]} not guarded by %{guard_var}:\n{body}"
+PY
 "$SIDRA_BIN" build --no-project --no-cache --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_div_neg1_contract$EXE_EXT" "$TMP_DIR/t_div_neg1_contract.sdr"
 OUT_DIVC="$("$TMP_DIR/t_div_neg1_contract$EXE_EXT")"
 if [ "$OUT_DIVC" != "-9223372036854775808" ]; then
@@ -130,14 +167,15 @@ use std.option.{Option, Some, None}
 use std.map.{Map, mapNew}
 use ast.{
     emptySpan, ScmMono, Type, TyCon, TyComp,
+    Pattern, PatVar, PatWild, PatTuple, PatCtor, PatStruct,
     VarDecl, LitInt, OpAdd, OpSub, OpLt
 }
 use core.{
-    TaggedTerm, JoinSpec, FunDef, ExternDef,
-    TmLit, TmVar, TmBin, TmLet, TmIf, TmJoin, TmJump, TmApplyDir
+    TaggedTerm, CoreArm, ClosureSpec, JoinSpec, FunDef, ExternDef,
+    TmLit, TmVar, TmBin, TmLet, TmIf, TmJoin, TmJump, TmMatch, TmMakeCls, TmApplyDir
 }
 use core.facts.env.{RefW64, BceWritesList, refConstFact, addVarId, setIdFact, allocFactId}
-use core.facts.loops.factEnterJoin
+use core.facts.loops.{factEnterJoin, isProvablyFiniteJoinLoop}
 use core.facts.{factInitFnState, factBindLet, factApplyCondGuard, factQueryFactAfterEval, factIsSafeContainerIndex}
 
 def sp() = emptySpan()
@@ -260,6 +298,209 @@ def main(): Void = {
     factEnterJoin(st4, js4, entry4);
     factApplyCondGuard(st4, cond4, true, noWrites);
     assertTrue("valid_invar_bce_safe", factIsSafeContainerIndex(Some(st4), tVar("arr", arrTy()), tVar("i", intTy())));
+    // Case 5 (P1-2 Regression): `match -1 { i -> jump(.lp5, [i + 1, n]) }` resets `i` to 0 each iteration.
+    // Removing `TmMatch` arm shadowing MUST fail both `isProvablyFiniteJoinLoop` AND `factEnterJoin`.
+    let entry5 = tJump(".lp5", [tInt(0), tInt(10)]);
+    let st5 = makeState(entry5);
+    let cond5 = tBin(OpLt, tVar("i", intTy()), tVar("n", intTy()), boolTy());
+    let js5 = JoinSpec {
+        jsName: ".lp5",
+        jsParams: [vd("i", intTy()), vd("n", intTy())],
+        jsBody: tm(intTy(), TmIf(
+            cond5,
+            tm(intTy(), TmMatch(
+                tInt(-1),
+                [CoreArm {
+                    caPat: PatVar("i", sp()),
+                    caGuard: None,
+                    caBody: tJump(".lp5", [tBin(OpAdd, tVar("i", intTy()), tInt(1), intTy()), tVar("n", intTy())]),
+                }]
+            )),
+            tVar("i", intTy())
+        )),
+        jsIsRec: true,
+        jsContract: None,
+    };
+    assertTrue("match_shadow_i_not_finite", !isProvablyFiniteJoinLoop(st5, js5));
+    factEnterJoin(st5, js5, entry5);
+    let fi5 = factQueryFactAfterEval(Some(st5), tVar("i", intTy()), intTy(), noWrites);
+    assertTrue("match_shadow_i_unconstrained", match fi5 {
+        Some(f) -> match f.rfMin { Some(m) -> m < 0, None -> true },
+        None -> true,
+    });
+
+    // Case 6: Nested `PatTuple` arm pattern `(i, _)` shadowing `i` must NOT prove finiteness.
+    let entry6 = tJump(".lp6", [tInt(0), tInt(10)]);
+    let st6 = makeState(entry6);
+    let js6 = JoinSpec {
+        jsName: ".lp6",
+        jsParams: [vd("i", intTy()), vd("n", intTy())],
+        jsBody: tm(intTy(), TmIf(
+            tBin(OpLt, tVar("i", intTy()), tVar("n", intTy()), boolTy()),
+            tm(intTy(), TmMatch(
+                tInt(-1),
+                [CoreArm {
+                    caPat: PatTuple([PatVar("i", sp()), PatWild]),
+                    caGuard: None,
+                    caBody: tJump(".lp6", [tBin(OpAdd, tVar("i", intTy()), tInt(1), intTy()), tVar("n", intTy())]),
+                }]
+            )),
+            tVar("i", intTy())
+        )),
+        jsIsRec: true,
+        jsContract: None,
+    };
+    assertTrue("pat_tuple_shadow_i_not_finite", !isProvablyFiniteJoinLoop(st6, js6));
+
+    // Case 7: Nested `PatCtor` arm pattern `Some(n)` shadowing `n` must NOT alias outer `n = 10`.
+    let entry7 = tJump(".lp7", [tInt(0), tVar("n", intTy())]);
+    let st7 = makeState(entry7);
+    let nid7 = allocFactId(st7);
+    st7.ffEnv <- setIdFact(addVarId(@st7.ffEnv, "n", nid7), nid7, refConstFact(RefW64, 10));
+    let js7 = JoinSpec {
+        jsName: ".lp7",
+        jsParams: [vd("i", intTy()), vd("n", intTy())],
+        jsBody: tm(intTy(), TmIf(
+            tBin(OpLt, tVar("i", intTy()), tVar("n", intTy()), boolTy()),
+            tm(intTy(), TmMatch(
+                tInt(0),
+                [CoreArm {
+                    caPat: PatCtor("Some", [PatVar("n", sp())]),
+                    caGuard: None,
+                    caBody: tJump(".lp7", [tBin(OpAdd, tVar("i", intTy()), tInt(2), intTy()), tVar("n", intTy())]),
+                }]
+            )),
+            tVar("i", intTy())
+        )),
+        jsIsRec: true,
+        jsContract: None,
+    };
+    factEnterJoin(st7, js7, entry7);
+    let fi7 = factQueryFactAfterEval(Some(st7), tVar("i", intTy()), intTy(), noWrites);
+    assertTrue("pat_ctor_shadow_n", match fi7 {
+        Some(f) -> match f.rfMin { Some(m) -> m < 0, None -> true },
+        None -> true,
+    });
+
+    // Case 8: Nested `PatStruct` arm pattern `Pair { first: n }` shadowing `n` must NOT alias outer `n = 10`.
+    let entry8 = tJump(".lp8", [tInt(0), tVar("n", intTy())]);
+    let st8 = makeState(entry8);
+    let nid8 = allocFactId(st8);
+    st8.ffEnv <- setIdFact(addVarId(@st8.ffEnv, "n", nid8), nid8, refConstFact(RefW64, 10));
+    let js8 = JoinSpec {
+        jsName: ".lp8",
+        jsParams: [vd("i", intTy()), vd("n", intTy())],
+        jsBody: tm(intTy(), TmIf(
+            tBin(OpLt, tVar("i", intTy()), tVar("n", intTy()), boolTy()),
+            tm(intTy(), TmMatch(
+                tInt(0),
+                [CoreArm {
+                    caPat: PatStruct("Pair", [("first", PatVar("n", sp()), sp(), false)]),
+                    caGuard: None,
+                    caBody: tJump(".lp8", [tBin(OpAdd, tVar("i", intTy()), tInt(2), intTy()), tVar("n", intTy())]),
+                }]
+            )),
+            tVar("i", intTy())
+        )),
+        jsIsRec: true,
+        jsContract: None,
+    };
+    factEnterJoin(st8, js8, entry8);
+    let fi8 = factQueryFactAfterEval(Some(st8), tVar("i", intTy()), intTy(), noWrites);
+    assertTrue("pat_struct_shadow_n", match fi8 {
+        Some(f) -> match f.rfMin { Some(m) -> m < 0, None -> true },
+        None -> true,
+    });
+
+    // Case 9: `TmMakeCls` parameter `n` shadowing outer `n = 10` must NOT alias outer `n = 10`.
+    let entry9 = tJump(".lp9", [tInt(0), tVar("n", intTy())]);
+    let st9 = makeState(entry9);
+    let nid9 = allocFactId(st9);
+    st9.ffEnv <- setIdFact(addVarId(@st9.ffEnv, "n", nid9), nid9, refConstFact(RefW64, 10));
+    let js9 = JoinSpec {
+        jsName: ".lp9",
+        jsParams: [vd("i", intTy()), vd("n", intTy())],
+        jsBody: tm(intTy(), TmIf(
+            tBin(OpLt, tVar("i", intTy()), tVar("n", intTy()), boolTy()),
+            tm(intTy(), TmMakeCls(
+                vd("n", intTy()),
+                ClosureSpec { clsEntry: "cls9", clsFvs: Nil, clsLocalAlloc: false },
+                tJump(".lp9", [tBin(OpAdd, tVar("i", intTy()), tInt(2), intTy()), tVar("n", intTy())])
+            )),
+            tVar("i", intTy())
+        )),
+        jsIsRec: true,
+        jsContract: None,
+    };
+    factEnterJoin(st9, js9, entry9);
+    let fi9 = factQueryFactAfterEval(Some(st9), tVar("i", intTy()), intTy(), noWrites);
+    assertTrue("make_cls_shadow_n", match fi9 {
+        Some(f) -> match f.rfMin { Some(m) -> m < 0, None -> true },
+        None -> true,
+    });
+
+    // Case 10: Nested non-recursive same-name `TmJoin` whose param shadows `n` before jumping to outer `.lp10`.
+    let entry10 = tJump(".lp10", [tInt(0), tVar("n", intTy())]);
+    let st10 = makeState(entry10);
+    let nid10 = allocFactId(st10);
+    st10.ffEnv <- setIdFact(addVarId(@st10.ffEnv, "n", nid10), nid10, refConstFact(RefW64, 10));
+    let innerNonRec = JoinSpec {
+        jsName: ".lp10",
+        jsParams: [vd("n", intTy())],
+        jsBody: tJump(".lp10", [tBin(OpAdd, tVar("i", intTy()), tInt(2), intTy()), tVar("n", intTy())]),
+        jsIsRec: false,
+        jsContract: None,
+    };
+    let js10 = JoinSpec {
+        jsName: ".lp10",
+        jsParams: [vd("i", intTy()), vd("n", intTy())],
+        jsBody: tm(intTy(), TmIf(
+            tBin(OpLt, tVar("i", intTy()), tVar("n", intTy()), boolTy()),
+            tm(intTy(), TmJoin(innerNonRec, tInt(0))),
+            tVar("i", intTy())
+        )),
+        jsIsRec: true,
+        jsContract: None,
+    };
+    factEnterJoin(st10, js10, entry10);
+    let fi10 = factQueryFactAfterEval(Some(st10), tVar("i", intTy()), intTy(), noWrites);
+    assertTrue("nested_nonrec_join_shadow_n", match fi10 {
+        Some(f) -> match f.rfMin { Some(m) -> m < 0, None -> true },
+        None -> true,
+    });
+
+    // Case 11 (Positive): Nested recursive same-name `TmJoin` does NOT capture or poison outer `.lp11` BCE.
+    let entry11 = tJump(".lp11", [tInt(0), tVar("n", intTy())]);
+    let st11 = makeState(entry11);
+    let arrId11 = allocFactId(st11);
+    st11.ffEnv <- addVarId(@st11.ffEnv, "arr", arrId11);
+    factBindLet(st11, "n", intTy(), tArrLen("arr"), noWrites);
+    let innerRec = JoinSpec {
+        jsName: ".lp11",
+        jsParams: [vd("n", intTy())],
+        jsBody: tJump(".lp11", [tInt(999)]),
+        jsIsRec: true,
+        jsContract: None,
+    };
+    let cond11 = tBin(OpLt, tVar("i", intTy()), tVar("n", intTy()), boolTy());
+    let js11 = JoinSpec {
+        jsName: ".lp11",
+        jsParams: [vd("i", intTy()), vd("n", intTy())],
+        jsBody: tm(intTy(), TmIf(
+            cond11,
+            tm(intTy(), TmLet(
+                vd("_", intTy()),
+                tm(intTy(), TmJoin(innerRec, tJump(".lp11", [tInt(1)]))),
+                tJump(".lp11", [tBin(OpAdd, tVar("i", intTy()), tInt(1), intTy()), tVar("n", intTy())])
+            )),
+            tVar("i", intTy())
+        )),
+        jsIsRec: true,
+        jsContract: None,
+    };
+    factEnterJoin(st11, js11, entry11);
+    factApplyCondGuard(st11, cond11, true, noWrites);
+    assertTrue("nested_rec_join_preserves_outer_bce", factIsSafeContainerIndex(Some(st11), tVar("arr", arrTy()), tVar("i", intTy())));
     printLn("PASS [join_shadow_driver]")
 }
 EOF
@@ -372,6 +613,53 @@ RC_OV4=$?
 set -e
 if [ "$RC_OV4" -eq 0 ] || ! grep -q "out of bounds" "$TMP_DIR/ptab_ov.out"; then
     echo "FAIL [w2a_ptab_ov]: expected out of bounds trap, got rc=$RC_OV4: $(cat "$TMP_DIR/ptab_ov.out")" >&2
+    exit 1
+fi
+
+# 24-byte non-power-of-2 tuple `(Int, Int, Int)` stride checks for `arrayNew` and `arrayFreeze`
+# Expected maxLen = (9223372036854775791 - 8) / 24 = 384307168202282324
+cat > "$TMP_DIR/t_arr_tuple24.sdr" << 'EOF'
+use std.str.intToStr
+def makeAndFreeze(n: Int): Int = {
+    let a = arrayNew(n, (1, 2, 3));
+    let b = arrayFreeze(a);
+    immArrayLen(b)
+}
+def main(): Void = {
+    printLn(intToStr(makeAndFreeze(2)))
+}
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$TMP_DIR/t_arr_tuple24.ll" "$TMP_DIR/t_arr_tuple24.sdr"
+"$PYTHON" - "$TMP_DIR/t_arr_tuple24.ll" <<'PY'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+cmp_hits = re.findall(r"icmp ugt i64 [^,\n]+, 384307168202282324", ir)
+assert len(cmp_hits) >= 2, f"expected >=2 `icmp ugt i64 ..., 384307168202282324` checks (arrayNew + arrayFreeze), got {cmp_hits}"
+assert "arr.bad_len" in ir, "missing arr.bad_len guard for 24B tuple arrayNew"
+assert "arr.freeze_ov" in ir, "missing arr.freeze_ov guard for 24B tuple arrayFreeze"
+PY
+"$SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_arr_tuple24$EXE_EXT" "$TMP_DIR/t_arr_tuple24.sdr"
+OUT_T24="$("$TMP_DIR/t_arr_tuple24$EXE_EXT")"
+if [ "$OUT_T24" != "2" ]; then
+    echo "FAIL [w2a_arr_tuple24_ok]: expected 2, got $OUT_T24" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/t_arr_tuple24_ov.sdr" << 'EOF'
+use std.str.intToStr
+def main(): Void = {
+    let huge = 384307168202282325;
+    let a = arrayNew(huge, (1, 2, 3));
+    printLn(intToStr(arrayLen(a)))
+}
+EOF
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_arr_tuple24_ov$EXE_EXT" "$TMP_DIR/t_arr_tuple24_ov.sdr"
+set +e
+"$TMP_DIR/t_arr_tuple24_ov$EXE_EXT" >"$TMP_DIR/arr_t24_ov.out" 2>&1
+RC_OV5=$?
+set -e
+if [ "$RC_OV5" -eq 0 ] || ! grep -q "out of bounds" "$TMP_DIR/arr_t24_ov.out"; then
+    echo "FAIL [w2a_arr_tuple24_ov]: expected out of bounds trap, got rc=$RC_OV5: $(cat "$TMP_DIR/arr_t24_ov.out")" >&2
     exit 1
 fi
 

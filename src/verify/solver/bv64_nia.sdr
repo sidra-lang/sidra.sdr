@@ -1,0 +1,592 @@
+// Bit-Exact 64-Bit `QF_BV` -> `QF_NIA` Fallback Translator (`verify.solver.bv64_nia`)
+//
+// Translates pure bitvector integer SMT-LIB2 queries (zero bitwise/shift/UF/
+// array/float/quantifier operations) into mathematically equivalent `QF_NIA`
+// formulas using exact two's-complement `wrap64`, truncating `tdiv`/`trem`,
+// and `toU64`. Invoked only when Z3 returns `unknown` on a `QF_BV` query
+// (e.g. 64-bit `bvmul` + `bvsdiv` bit-blasting timeouts). Fail-closed: returns
+// `None` on any unsupported token, width mismatch, or non-arithmetic construct.
+
+use std.option.{Option, Some, None}
+use std.list.{listRev}
+use std.str.{intToStr, strStartsWith, strContains}
+use std.bytes.{bytesNew, bytesPushStr, bytesToString}
+
+data Sexp {
+    SxAtom(String),
+    SxList(List Sexp),
+}
+
+def isWs(ch: Int): Bool = ch == 32 || ch == 9 || ch == 10 || ch == 13
+
+def tokenizeSmt(s: String): Option (List String) = {
+    let n = strLen(s);
+    let i = cell 0;
+    let outRev: Cell (List String) = cell Nil;
+    let ok = cell true;
+    while (@ok && @i < n) {
+        let ch = strByteAt(s, @i);
+        if (isWs(ch)) {
+            i <- @i + 1
+        } else if (ch == 59) {
+            while (@i < n && strByteAt(s, @i) != 10) { i <- @i + 1 }
+        } else if (ch == 40) {
+            outRev <- Cons("(", @outRev);
+            i <- @i + 1
+        } else if (ch == 41) {
+            outRev <- Cons(")", @outRev);
+            i <- @i + 1
+        } else if (ch == 34) {
+            ok <- false
+        } else {
+            let start = @i;
+            while (@i < n && !isWs(strByteAt(s, @i)) && strByteAt(s, @i) != 40 && strByteAt(s, @i) != 41 && strByteAt(s, @i) != 59) {
+                i <- @i + 1
+            };
+            outRev <- Cons(strSlice(s, start, @i), @outRev)
+        }
+    };
+    if (@ok) Some(listRev(@outRev)) else None
+}
+
+def parseOneSexp(toks: List String): Option (Sexp, List String) = match toks {
+    Nil -> None,
+    Cons(")", _) -> None,
+    Cons("(", rest) -> {
+        let cur = cell rest;
+        let itemsRev: Cell (List Sexp) = cell Nil;
+        let done = cell false;
+        let ok = cell true;
+        while (@ok && !@done) {
+            match @cur {
+                Nil -> ok <- false,
+                Cons(")", after) -> { cur <- after; done <- true },
+                _ -> match parseOneSexp(@cur) {
+                    Some((sx, after)) -> { itemsRev <- Cons(sx, @itemsRev); cur <- after },
+                    None -> ok <- false,
+                },
+            }
+        };
+        if (@ok) Some((SxList(listRev(@itemsRev)), @cur)) else None
+    },
+    Cons(a, rest) -> Some((SxAtom(a), rest)),
+}
+
+def parseAllSexps(toks: List String): Option (List Sexp) = {
+    let cur = cell toks;
+    let outRev: Cell (List Sexp) = cell Nil;
+    let ok = cell true;
+    while (@ok) {
+        match @cur {
+            Nil -> break,
+            _ -> match parseOneSexp(@cur) {
+                Some((sx, after)) -> { outRev <- Cons(sx, @outRev); cur <- after },
+                None -> ok <- false,
+            },
+        }
+    };
+    if (@ok) Some(listRev(@outRev)) else None
+}
+
+/// Converts a single hexadecimal digit byte to `0..15`, or `-1` if invalid.
+pub verified def bv64HexNibble(ch: Int): Int
+    ensures r ->
+        (r >= 0 && r <= 15)
+        <==> ((ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 70) || (ch >= 97 && ch <= 102))
+= if (ch >= 48 && ch <= 57) ch - 48
+  else if (ch >= 65 && ch <= 70) ch - 55
+  else if (ch >= 97 && ch <= 102) ch - 87
+  else -1
+
+def parseHexBv(s: String): Option (Int64, Int) = {
+    let n = strLen(s);
+    let digits = n - 2;
+    if (!strStartsWith(s, "#x") || digits <= 0 || digits > 16) None
+    else {
+        let bits = digits * 4;
+        let acc = cell 0;
+        let i = cell 2;
+        let ok = cell true;
+        while (@ok && @i < n) {
+            let d = bv64HexNibble(strByteAt(s, @i));
+            if (d < 0) ok <- false
+            else acc <- (@acc << 4) | d;
+            i <- @i + 1
+        };
+        if (@ok) Some((@acc, bits)) else None
+    }
+}
+
+def parseDecPosInt(s: String): Option Int = {
+    let n = strLen(s);
+    if (n == 0 || n > 9) None
+    else {
+        let acc = cell 0;
+        let i = cell 0;
+        let ok = cell true;
+        while (@ok && @i < n) {
+            let ch = strByteAt(s, @i);
+            if (ch < 48 || ch > 57) ok <- false
+            else acc <- @acc * 10 + (ch - 48);
+            i <- @i + 1
+        };
+        if (@ok && @acc > 0 && @acc <= 64) Some(@acc) else None
+    }
+}
+
+def parseDecU64ToSigned(s: String, bits: Int): Option Int64 = {
+    let n = strLen(s);
+    if (n == 0) None
+    else {
+        let acc = cell 0;
+        let i = cell 0;
+        let ok = cell true;
+        let maxDiv10 = 1844674407370955161;
+        while (@ok && @i < n) {
+            let ch = strByteAt(s, @i);
+            if (ch < 48 || ch > 57) ok <- false
+            else {
+                let d = ch - 48;
+                let hi = (@acc ^ ((-9223372036854775807) - 1));
+                let lim = (maxDiv10 ^ ((-9223372036854775807) - 1));
+                if (hi > lim || (@acc == maxDiv10 && d > 5)) ok <- false
+                else acc <- @acc * 10 + d
+            };
+            i <- @i + 1
+        };
+        if (!@ok) None
+        else if (bits == 64) Some(@acc)
+        else {
+            // Non-64-bit literals are kept unsigned in [0, 2^bits - 1] (only equality/ite allowed).
+            let maxUnsigned = (1 << bits) - 1;
+            if (@acc >= 0 && @acc <= maxUnsigned) Some(@acc) else None
+        }
+    }
+}
+
+def renderSignedIntNia(v: Int64): String =
+    if (v >= 0) intToStr(v)
+    else if (v == (-9223372036854775807) - 1) "(- 9223372036854775808)"
+    else "(- " + intToStr(0 - v) + ")"
+
+def parseBvSortBits(sx: Sexp): Option Int = match sx {
+    SxList(Cons(SxAtom("_"), Cons(SxAtom("BitVec"), Cons(SxAtom(bs), Nil)))) -> parseDecPosInt(bs),
+    _ -> None,
+}
+
+def lookupScopeBits(scope: List (String, Int), target: String): Option Int = {
+    let cur = cell scope;
+    let res: Cell (Option Int) = cell None;
+    while (true) {
+        match @cur {
+            Nil -> break,
+            Cons((nm, bits), t) ->
+                if (nm == target) { res <- Some(bits); break }
+                else cur <- t,
+        }
+    };
+    @res
+}
+
+def pow2Int(k: Int): Int64 = 1 << k
+
+def parseConstShiftAmt(sx: Sexp): Option Int = match sx {
+    SxAtom(a) if (strStartsWith(a, "#x")) -> match parseHexBv(a) {
+        Some((v, _)) if (v >= 0 && v < 64) -> Some(v),
+        _ -> None,
+    },
+    SxList(Cons(SxAtom("_"), Cons(SxAtom(bvTok), Cons(SxAtom(bs), Nil)))) if (strStartsWith(bvTok, "bv")) ->
+        match parseDecPosInt(bs) {
+            Some(bits) -> match parseDecU64ToSigned(strSlice(bvTok, 2, strLen(bvTok)), bits) {
+                Some(v) if (v >= 0 && v < 64) -> Some(v),
+                _ -> None,
+            },
+            None -> None,
+        },
+    SxList(Cons(SxAtom("bvand"), Cons(lhs, Cons(rhs, Nil)))) ->
+        match (isMask3f(rhs), parseConstShiftAmt(lhs)) {
+            (true, Some(k)) -> Some(k),
+            _ -> match (isMask3f(lhs), parseConstShiftAmt(rhs)) {
+                (true, Some(k)) -> Some(k),
+                _ -> None,
+            },
+        },
+    _ -> None,
+}
+
+def isMask3f(sx: Sexp): Bool = match sx {
+    SxAtom(a) if (strStartsWith(a, "#x")) -> match parseHexBv(a) {
+        Some((63, 64)) -> true,
+        _ -> false,
+    },
+    SxList(Cons(SxAtom("_"), Cons(SxAtom("bv63"), Cons(SxAtom("64"), Nil)))) -> true,
+    _ -> false,
+}
+
+def isBvI64Min(sx: Sexp): Bool = match sx {
+    SxAtom(a) if (strStartsWith(a, "#x")) -> match parseHexBv(a) {
+        Some((v, 64)) -> v == (-9223372036854775807) - 1,
+        _ -> false,
+    },
+    SxList(Cons(SxAtom("_"), Cons(SxAtom("bv9223372036854775808"), Cons(SxAtom("64"), Nil)))) -> true,
+    SxList(Cons(SxAtom("bvsub"), Cons(SxList(Cons(SxAtom("bvneg"), Cons(SxList(Cons(SxAtom("_"), Cons(SxAtom("bv9223372036854775807"), Cons(SxAtom("64"), Nil)))), Nil))), Cons(SxList(Cons(SxAtom("_"), Cons(SxAtom("bv1"), Cons(SxAtom("64"), Nil)))), Nil)))) -> true,
+    _ -> false,
+}
+
+// Returns `(renderedExpr, sortBits)` where `sortBits == -1` denotes `Bool`
+// and `sortBits in 1..64` denotes `(_ BitVec sortBits)`.
+def renderNiaExpr(sx: Sexp, scope: List (String, Int), fnScope: List (String, (List Int, Int))): Option (String, Int) = match sx {
+    SxAtom(a) ->
+        if (strStartsWith(a, "#x")) match parseHexBv(a) {
+            Some((v, bits)) -> Some((renderSignedIntNia(v), bits)),
+            None -> None,
+        } else if (a == "true" || a == "false") Some((a, -1))
+        else match lookupScopeBits(scope, a) {
+            Some(bits) -> Some((a, bits)),
+            None -> None,
+        },
+    SxList(Cons(SxAtom("_"), Cons(SxAtom(bvTok), Cons(SxAtom(bs), Nil)))) if (strStartsWith(bvTok, "bv")) ->
+        match parseDecPosInt(bs) {
+            Some(bits) -> match parseDecU64ToSigned(strSlice(bvTok, 2, strLen(bvTok)), bits) {
+                Some(v) -> Some((renderSignedIntNia(v), bits)),
+                None -> None,
+            },
+            None -> None,
+        },
+    SxList(Cons(SxAtom("let"), Cons(SxList(binds), Cons(body, Nil)))) -> {
+        let bPartsRev: Cell (List String) = cell Nil;
+        let newScope = cell scope;
+        let ok = cell true;
+        let cur = cell binds;
+        while (@ok) {
+            match @cur {
+                Nil -> break,
+                Cons(SxList(Cons(SxAtom(vnm), Cons(rhs, Nil))), rest) ->
+                    match renderNiaExpr(rhs, scope, fnScope) {
+                        Some((rs, rbits)) -> {
+                            bPartsRev <- Cons("(" + vnm + " " + rs + ")", @bPartsRev);
+                            newScope <- Cons((vnm, rbits), @newScope);
+                            cur <- rest
+                        },
+                        None -> ok <- false,
+                    },
+                _ -> ok <- false,
+            }
+        };
+        if (!@ok) None
+        else match renderNiaExpr(body, @newScope, fnScope) {
+            Some((bs, bbits)) -> {
+                let b = bytesNew();
+                bytesPushStr(b, "(let (");
+                let first = cell true;
+                let bp = cell listRev(@bPartsRev);
+                while (true) {
+                    match @bp {
+                        Nil -> break,
+                        Cons(part, rest) -> {
+                            if (!@first) bytesPushStr(b, " ");
+                            first <- false;
+                            bytesPushStr(b, part);
+                            bp <- rest
+                        },
+                    }
+                };
+                bytesPushStr(b, ") " + bs + ")");
+                Some((bytesToString(b), bbits))
+            },
+            None -> None,
+        }
+    },
+    SxList(Cons(SxAtom("bvlshr"), Cons(lhs, Cons(rhs, Nil)))) ->
+        match (renderNiaExpr(lhs, scope, fnScope), parseConstShiftAmt(rhs)) {
+            (Some((ls, 64)), Some(0)) -> Some((ls, 64)),
+            (Some((ls, 64)), Some(k)) -> Some(("(div (__nia_toU64 " + ls + ") " + (if (k == 63) "9223372036854775808" else intToStr(pow2Int(k))) + ")", 64)),
+            _ -> None,
+        },
+    SxList(Cons(SxAtom("bvxor"), Cons(lhs, Cons(rhs, Nil)))) if (isBvI64Min(rhs)) ->
+        match renderNiaExpr(lhs, scope, fnScope) {
+            Some((ls, 64)) -> Some(("(__nia_wrap64 (+ " + ls + " (- 9223372036854775808)))", 64)),
+            _ -> None,
+        },
+    SxList(Cons(SxAtom("bvxor"), Cons(lhs, Cons(rhs, Nil)))) if (isBvI64Min(lhs)) ->
+        match renderNiaExpr(rhs, scope, fnScope) {
+            Some((rs, 64)) -> Some(("(__nia_wrap64 (+ " + rs + " (- 9223372036854775808)))", 64)),
+            _ -> None,
+        },
+    SxList(Cons(SxAtom(op), args)) -> {
+        let rArgsRev: Cell (List (String, Int)) = cell Nil;
+        let ok = cell true;
+        let cur = cell args;
+        while (@ok) {
+            match @cur {
+                Nil -> break,
+                Cons(a, rest) -> match renderNiaExpr(a, scope, fnScope) {
+                    Some(pair) -> { rArgsRev <- Cons(pair, @rArgsRev); cur <- rest },
+                    None -> ok <- false,
+                },
+            }
+        };
+        if (!@ok) None
+        else {
+            let rArgs = listRev(@rArgsRev);
+            match renderNiaOp(op, rArgs) {
+                Some(res) -> Some(res),
+                None -> renderUfCall(op, rArgs, fnScope),
+            }
+        }
+    },
+    _ -> None,
+}
+
+def renderVariadicBool(op: String, args: List (String, Int)): Option (String, Int) = match args {
+    Nil -> None,
+    _ -> {
+        let b = bytesNew();
+        bytesPushStr(b, "(" + op);
+        let ok = cell true;
+        let cur = cell args;
+        while (@ok) {
+            match @cur {
+                Nil -> break,
+                Cons((s, bits), t) ->
+                    if (bits != -1) ok <- false
+                    else { bytesPushStr(b, " " + s); cur <- t },
+            }
+        };
+        bytesPushStr(b, ")");
+        if (@ok) Some((bytesToString(b), -1)) else None
+    },
+}
+
+def renderDistinct(args: List (String, Int)): Option (String, Int) = match args {
+    Cons((s0, b0), rest) -> {
+        let b = bytesNew();
+        bytesPushStr(b, "(distinct " + s0);
+        let ok = cell true;
+        let cur = cell rest;
+        while (@ok) {
+            match @cur {
+                Nil -> break,
+                Cons((s, bits), t) ->
+                    if (bits != b0) ok <- false
+                    else { bytesPushStr(b, " " + s); cur <- t },
+            }
+        };
+        bytesPushStr(b, ")");
+        if (@ok) Some((bytesToString(b), -1)) else None
+    },
+    _ -> None,
+}
+
+def renderNiaOp(op: String, args: List (String, Int)): Option (String, Int) = match (op, args) {
+    ("bvadd", Cons((a, 64), Cons((b, 64), Nil))) -> Some(("(__nia_wrap64 (+ " + a + " " + b + "))", 64)),
+    ("bvsub", Cons((a, 64), Cons((b, 64), Nil))) -> Some(("(__nia_wrap64 (- " + a + " " + b + "))", 64)),
+    ("bvmul", Cons((a, 64), Cons((b, 64), Nil))) -> Some(("(__nia_wrap64 (* " + a + " " + b + "))", 64)),
+    ("bvneg", Cons((a, 64), Nil)) -> Some(("(__nia_wrap64 (- " + a + "))", 64)),
+    ("bvsdiv", Cons((a, 64), Cons((b, 64), Nil))) -> Some(("(__nia_tdiv " + a + " " + b + ")", 64)),
+    ("bvsrem", Cons((a, 64), Cons((b, 64), Nil))) -> Some(("(__nia_trem " + a + " " + b + ")", 64)),
+    ("bvxor", Cons((a, 64), Cons(("(- 9223372036854775808)", 64), Nil))) -> Some(("(__nia_wrap64 (+ " + a + " (- 9223372036854775808)))", 64)),
+    ("bvxor", Cons(("(- 9223372036854775808)", 64), Cons((a, 64), Nil))) -> Some(("(__nia_wrap64 (+ " + a + " (- 9223372036854775808)))", 64)),
+    ("bvslt", Cons((a, 64), Cons((b, 64), Nil))) -> Some(("(< " + a + " " + b + ")", -1)),
+    ("bvsle", Cons((a, 64), Cons((b, 64), Nil))) -> Some(("(<= " + a + " " + b + ")", -1)),
+    ("bvsgt", Cons((a, 64), Cons((b, 64), Nil))) -> Some(("(> " + a + " " + b + ")", -1)),
+    ("bvsge", Cons((a, 64), Cons((b, 64), Nil))) -> Some(("(>= " + a + " " + b + ")", -1)),
+    ("bvult", Cons((a, 64), Cons((b, 64), Nil))) -> Some(("(< (__nia_toU64 " + a + ") (__nia_toU64 " + b + "))", -1)),
+    ("bvule", Cons((a, 64), Cons((b, 64), Nil))) -> Some(("(<= (__nia_toU64 " + a + ") (__nia_toU64 " + b + "))", -1)),
+    ("bvugt", Cons((a, 64), Cons((b, 64), Nil))) -> Some(("(> (__nia_toU64 " + a + ") (__nia_toU64 " + b + "))", -1)),
+    ("bvuge", Cons((a, 64), Cons((b, 64), Nil))) -> Some(("(>= (__nia_toU64 " + a + ") (__nia_toU64 " + b + "))", -1)),
+    ("bvult", Cons((a, ba), Cons((b, bb), Nil))) if (ba == bb && ba >= 1 && ba < 64) -> Some(("(< " + a + " " + b + ")", -1)),
+    ("bvule", Cons((a, ba), Cons((b, bb), Nil))) if (ba == bb && ba >= 1 && ba < 64) -> Some(("(<= " + a + " " + b + ")", -1)),
+    ("bvugt", Cons((a, ba), Cons((b, bb), Nil))) if (ba == bb && ba >= 1 && ba < 64) -> Some(("(> " + a + " " + b + ")", -1)),
+    ("bvuge", Cons((a, ba), Cons((b, bb), Nil))) if (ba == bb && ba >= 1 && ba < 64) -> Some(("(>= " + a + " " + b + ")", -1)),
+    ("=", Cons((a, ba), Cons((b, bb), Nil))) if (ba == bb) -> Some(("(= " + a + " " + b + ")", -1)),
+    ("not", Cons((a, -1), Nil)) -> Some(("(not " + a + ")", -1)),
+    ("=>", Cons((a, -1), Cons((b, -1), Nil))) -> Some(("(=> " + a + " " + b + ")", -1)),
+    ("xor", Cons((a, -1), Cons((b, -1), Nil))) -> Some(("(xor " + a + " " + b + ")", -1)),
+    ("ite", Cons((c, -1), Cons((t, bt), Cons((e, be), Nil)))) if (bt == be) -> Some(("(ite " + c + " " + t + " " + e + ")", bt)),
+    ("and", _) -> renderVariadicBool("and", args),
+    ("or", _) -> renderVariadicBool("or", args),
+    ("distinct", _) -> renderDistinct(args),
+    _ -> None,
+}
+
+def niaPrelude(): String =
+    "(define-fun __nia_mn64 () Int (- 9223372036854775808))\n"
+    + "(define-fun __nia_mx64 () Int 9223372036854775807)\n"
+    + "(define-fun __nia_m64 () Int 18446744073709551616)\n"
+    + "(define-fun __nia_wrap64 ((x Int)) Int (- (mod (+ x 9223372036854775808) __nia_m64) 9223372036854775808))\n"
+    + "(define-fun __nia_toU64 ((x Int)) Int (ite (< x 0) (+ x __nia_m64) x))\n"
+    + "(define-fun __nia_tdiv ((x Int) (y Int)) Int\n"
+    + "  (ite (= y 0) (ite (>= x 0) (- 1) 1)\n"
+    + "  (ite (and (= x __nia_mn64) (= y (- 1))) __nia_mn64\n"
+    + "  (ite (>= x 0)\n"
+    + "    (ite (> y 0) (div x y) (- (div x (- y))))\n"
+    + "    (ite (> y 0) (- (div (- x) y)) (div (- x) (- y)))))))\n"
+    + "(define-fun __nia_trem ((x Int) (y Int)) Int\n"
+    + "  (ite (= y 0) x\n"
+    + "  (ite (and (= x __nia_mn64) (= y (- 1))) 0\n"
+    + "  (- x (* y (__nia_tdiv x y))))))\n"
+
+def lookupFnSig(fnScope: List (String, (List Int, Int)), target: String): Option (List Int, Int) = {
+    let cur = cell fnScope;
+    let res: Cell (Option (List Int, Int)) = cell None;
+    while (true) {
+        match @cur {
+            Nil -> break,
+            Cons((nm, sig), t) ->
+                if (nm == target) { res <- Some(sig); break }
+                else cur <- t,
+        }
+    };
+    @res
+}
+
+def argBitsMatch(expected: List Int, actual: List (String, Int)): Bool = match (expected, actual) {
+    (Nil, Nil) -> true,
+    (Cons(eb, er), Cons((_, ab), ar)) -> eb == ab && argBitsMatch(er, ar),
+    _ -> false,
+}
+
+def renderUfCall(op: String, args: List (String, Int), fnScope: List (String, (List Int, Int))): Option (String, Int) =
+    match lookupFnSig(fnScope, op) {
+        Some((pBits, rBits)) if (argBitsMatch(pBits, args)) -> {
+            let b = bytesNew();
+            bytesPushStr(b, "(" + op);
+            let cur = cell args;
+            while (true) {
+                match @cur {
+                    Nil -> break,
+                    Cons((s, _), t) -> { bytesPushStr(b, " " + s); cur <- t },
+                }
+            };
+            bytesPushStr(b, ")");
+            Some((bytesToString(b), rBits))
+        },
+        _ -> None,
+    }
+
+def parseSortBitsOrBool(sx: Sexp): Option Int = match parseBvSortBits(sx) {
+    Some(bits) -> Some(bits),
+    None -> match sx { SxAtom("Bool") -> Some(-1), _ -> None },
+}
+
+def renderNiaSort(bits: Int): String = if (bits == -1) "Bool" else "Int"
+
+/// Translates a pure 64-bit arithmetic `QF_BV`/`QF_AUFBV` SMT-LIB2 body into a bit-exact
+/// `QF_NIA` (or `QF_UFNIA` when non-0-ary `declare-fun` appears) body.
+/// Non-64-bit bitvectors (e.g. small enum tags) are permitted only in equality/`ite`/UF args.
+/// Also accepts constant logical right shifts `(bvlshr x K)` and sign-bit flips `(bvxor x i64Min)`.
+/// Returns `None` if any construct outside this fragment appears.
+pub def bv64QueryToNia(body: String): Option (String, String) =
+    if (!strContains(body, "bvmul") && !strContains(body, "bvsdiv") && !strContains(body, "bvsrem")) None
+    else match tokenizeSmt(body) {
+        None -> None,
+        Some(toks) -> match parseAllSexps(toks) {
+            None -> None,
+            Some(forms) -> {
+                let out = bytesNew();
+                bytesPushStr(out, niaPrelude());
+                let scope: Cell (List (String, Int)) = cell Nil;
+                let fnScope: Cell (List (String, (List Int, Int))) = cell Nil;
+                let hasUf = cell false;
+                let ok = cell true;
+                let cur = cell forms;
+                while (@ok) {
+                    match @cur {
+                        Nil -> break,
+                        Cons(SxList(Cons(SxAtom("declare-const"), Cons(SxAtom(nm), Cons(srt, Nil)))), rest) ->
+                            match parseSortBitsOrBool(srt) {
+                                Some(64) -> {
+                                    bytesPushStr(out, "(declare-const " + nm + " Int)\n");
+                                    bytesPushStr(out, "(assert (and (<= __nia_mn64 " + nm + ") (<= " + nm + " __nia_mx64)))\n");
+                                    scope <- Cons((nm, 64), @scope);
+                                    cur <- rest
+                                },
+                                Some(-1) -> {
+                                    bytesPushStr(out, "(declare-const " + nm + " Bool)\n");
+                                    scope <- Cons((nm, -1), @scope);
+                                    cur <- rest
+                                },
+                                Some(bits) -> {
+                                    let maxU = (1 << bits) - 1;
+                                    bytesPushStr(out, "(declare-const " + nm + " Int)\n");
+                                    bytesPushStr(out, "(assert (and (<= 0 " + nm + ") (<= " + nm + " " + intToStr(maxU) + ")))\n");
+                                    scope <- Cons((nm, bits), @scope);
+                                    cur <- rest
+                                },
+                                None -> ok <- false,
+                            },
+                        Cons(SxList(Cons(SxAtom("declare-fun"), Cons(SxAtom(nm), Cons(SxList(Nil), Cons(retSrt, Nil))))), rest) ->
+                            match parseSortBitsOrBool(retSrt) {
+                                Some(64) -> {
+                                    bytesPushStr(out, "(declare-const " + nm + " Int)\n");
+                                    bytesPushStr(out, "(assert (and (<= __nia_mn64 " + nm + ") (<= " + nm + " __nia_mx64)))\n");
+                                    scope <- Cons((nm, 64), @scope);
+                                    cur <- rest
+                                },
+                                Some(-1) -> {
+                                    bytesPushStr(out, "(declare-const " + nm + " Bool)\n");
+                                    scope <- Cons((nm, -1), @scope);
+                                    cur <- rest
+                                },
+                                Some(bits) -> {
+                                    let maxU = (1 << bits) - 1;
+                                    bytesPushStr(out, "(declare-const " + nm + " Int)\n");
+                                    bytesPushStr(out, "(assert (and (<= 0 " + nm + ") (<= " + nm + " " + intToStr(maxU) + ")))\n");
+                                    scope <- Cons((nm, bits), @scope);
+                                    cur <- rest
+                                },
+                                None -> ok <- false,
+                            },
+                        Cons(SxList(Cons(SxAtom("declare-fun"), Cons(SxAtom(nm), Cons(SxList(pSrts), Cons(retSrt, Nil))))), rest) -> {
+                            let pBitsRev: Cell (List Int) = cell Nil;
+                            let ps = cell pSrts;
+                            while (@ok) {
+                                match @ps {
+                                    Nil -> break,
+                                    Cons(psrt, pr) -> match parseSortBitsOrBool(psrt) {
+                                        Some(pb) -> { pBitsRev <- Cons(pb, @pBitsRev); ps <- pr },
+                                        None -> ok <- false,
+                                    },
+                                }
+                            };
+                            match (@ok, parseSortBitsOrBool(retSrt)) {
+                                (true, Some(rBits)) -> {
+                                    let pBits = listRev(@pBitsRev);
+                                    bytesPushStr(out, "(declare-fun " + nm + " (");
+                                    let first = cell true;
+                                    let pcur = cell pBits;
+                                    while (true) {
+                                        match @pcur {
+                                            Nil -> break,
+                                            Cons(pb, pr) -> {
+                                                if (!@first) bytesPushStr(out, " ");
+                                                first <- false;
+                                                bytesPushStr(out, renderNiaSort(pb));
+                                                pcur <- pr
+                                            },
+                                        }
+                                    };
+                                    bytesPushStr(out, ") " + renderNiaSort(rBits) + ")\n");
+                                    fnScope <- Cons((nm, (pBits, rBits)), @fnScope);
+                                    hasUf <- true;
+                                    cur <- rest
+                                },
+                                _ -> ok <- false,
+                            }
+                        },
+                        Cons(SxList(Cons(SxAtom("assert"), Cons(expr, Nil))), rest) ->
+                            match renderNiaExpr(expr, @scope, @fnScope) {
+                                Some((es, -1)) -> {
+                                    bytesPushStr(out, "(assert " + es + ")\n");
+                                    cur <- rest
+                                },
+                                _ -> ok <- false,
+                            },
+                        _ -> ok <- false,
+                    }
+                };
+                if (@ok) Some(((if (@hasUf) "QF_UFNIA" else "QF_NIA"), bytesToString(out))) else None
+            },
+        },
+    }

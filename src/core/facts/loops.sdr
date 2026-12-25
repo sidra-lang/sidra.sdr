@@ -5,12 +5,14 @@ use std.option.{Option, Some, None}
 use std.list.{listRev, listLen, listMap}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys}
 use ast.{
+    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
     VarDecl, schemeBody, listContainsStr, patBoundNames, anyChild, eachChild,
     OpAdd, OpSub, OpAnd, OpLt, OpLe, OpGt, OpGe
 }
 use core.{
     TaggedTerm, CoreArm, JoinSpec, FunDef, ExternDef,
-    TmLit, TmVar, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch,
+    TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmUn,
+    TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch, TmMakeData, TmGetTag,
     isShadowedBuiltin, termMentionsFreeVar
 }
 use core.facts.env.{
@@ -388,53 +390,229 @@ def termHasJumpNamed(tm: TaggedTerm, target: String): Bool = match tm.tnode {
     _ -> anyChild(tm, c -> termHasJumpNamed(c, target)),
 }
 
+/// Structural binder membership check over `ast.Pattern` proved with `--bound-adt 3`.
+/// Covers `PatVar`, `PatTuple`, `PatCtor`, `PatStruct`, `PatWild`, and `PatLit` exhaustively.
+/// Directly called on the production hot path by `shadowScopeContains` for every `TmMatch` arm.
+pub def patBindsTarget(p: Pattern, nm: String): Bool
+    ensures r -> exhaustive match p {
+        PatVar(v, _) -> r <==> (v == nm),
+        PatWild -> !r,
+        PatLit(_) -> !r,
+        PatTuple(ps) -> r <==> patListBindsTarget(ps, nm),
+        PatCtor(_, ps) -> r <==> patListBindsTarget(ps, nm),
+        PatStruct(_, fs) -> r <==> patStructBindsTarget(fs, nm),
+    }
+= exhaustive match p {
+    PatVar(v, _) -> v == nm,
+    PatWild -> false,
+    PatLit(_) -> false,
+    PatTuple(ps) -> patListBindsTarget(ps, nm),
+    PatCtor(_, ps) -> patListBindsTarget(ps, nm),
+    PatStruct(_, fs) -> patStructBindsTarget(fs, nm),
+}
+
+def patListBindsTarget(ps: List Pattern, nm: String): Bool =
+    exhaustive match ps {
+        Nil -> false,
+        Cons(p, rest) -> patBindsTarget(p, nm) || patListBindsTarget(rest, nm),
+    }
+
+def patStructBindsTarget(fs: List (String, Pattern, ast.Span, Bool), nm: String): Bool =
+    exhaustive match fs {
+        Nil -> false,
+        Cons((_, sub, _, _), rest) -> patBindsTarget(sub, nm) || patStructBindsTarget(rest, nm),
+    }
+
+/// Structured lexical scope tracking both identifier binders (`TmLet`/`TmJoin`/`TmMakeCls`)
+/// and `TmMatch` arm patterns (queried directly via `patBindsTarget`).
+data ShadowScope {
+    ssNames: List String,
+    ssPats: List Pattern,
+}
+
+def emptyShadowScope(): ShadowScope = ShadowScope { ssNames: Nil, ssPats: Nil }
+
+def shadowScopePushName(sc: ShadowScope, nm: String): ShadowScope =
+    ShadowScope { ..sc, ssNames: Cons(nm, sc.ssNames) }
+
+def shadowScopePushPat(sc: ShadowScope, pat: Pattern): ShadowScope =
+    ShadowScope { ..sc, ssPats: Cons(pat, sc.ssPats) }
+
+def shadowScopeContains(sc: ShadowScope, nm: String): Bool =
+    listContainsStr(sc.ssNames, nm) || any(sc.ssPats, p -> patBindsTarget(p, nm))
+
+/// Pure 3-phase SSA join parameter environment state machine threaded directly
+/// through `analyzeSsaJoinParams` and inductively verified in
+/// `verify/join_param_phase_protocol.sdr`.
+pub data JoinParamPhase {
+    JppPreShadowing,
+    JppInvarResolving,
+    JppFrozen,
+} : Eq
+
+pub data JoinParamEnvState {
+    jpesPhase: JoinParamPhase,
+    jpesTotal: Int,
+    jpesShadowed: Int,
+    jpesInvarAliases: Int,
+}
+
+pub verified def joinPhaseInit(totalParams: Int): JoinParamEnvState
+    requires totalParams >= 0
+    ensures st ->
+        st.jpesPhase == JppPreShadowing
+        && st.jpesTotal == totalParams
+        && st.jpesShadowed == 0
+        && st.jpesInvarAliases == 0
+= JoinParamEnvState {
+    jpesPhase: JppPreShadowing,
+    jpesTotal: totalParams,
+    jpesShadowed: 0,
+    jpesInvarAliases: 0,
+}
+
+pub verified def joinPhaseShadowOne(st: JoinParamEnvState): JoinParamEnvState
+    requires st.jpesPhase == JppPreShadowing && st.jpesShadowed < st.jpesTotal
+    ensures out ->
+        out.jpesPhase == JppPreShadowing
+        && out.jpesTotal == st.jpesTotal
+        && out.jpesShadowed == st.jpesShadowed + 1
+        && out.jpesInvarAliases == st.jpesInvarAliases
+= JoinParamEnvState { ..st, jpesShadowed: st.jpesShadowed + 1 }
+
+pub verified def joinPhaseFinishShadow(st: JoinParamEnvState): JoinParamEnvState
+    requires st.jpesPhase == JppPreShadowing && st.jpesShadowed == st.jpesTotal && st.jpesInvarAliases == 0
+    ensures out ->
+        out.jpesPhase == JppInvarResolving
+        && out.jpesTotal == st.jpesTotal
+        && out.jpesShadowed == st.jpesTotal
+        && out.jpesInvarAliases == 0
+= JoinParamEnvState { ..st, jpesPhase: JppInvarResolving }
+
+pub verified def joinPhaseCanAliasInvar(
+    st: JoinParamEnvState,
+    uniqueName: Bool,
+    allBackSelf: Bool,
+    allBackUnshadowed: Bool,
+    entryDirect: Bool,
+    hasOuterId: Bool
+): Bool
+    ensures ok ->
+        ok <==> (
+            st.jpesPhase == JppInvarResolving
+            && st.jpesShadowed == st.jpesTotal
+            && st.jpesInvarAliases < st.jpesTotal
+            && uniqueName && allBackSelf && allBackUnshadowed && entryDirect && hasOuterId
+        )
+= st.jpesPhase == JppInvarResolving
+    && st.jpesShadowed == st.jpesTotal
+    && st.jpesInvarAliases < st.jpesTotal
+    && uniqueName && allBackSelf && allBackUnshadowed && entryDirect && hasOuterId
+
+pub verified def joinPhaseRecordAlias(st: JoinParamEnvState): JoinParamEnvState
+    requires st.jpesPhase == JppInvarResolving && st.jpesShadowed == st.jpesTotal && st.jpesInvarAliases < st.jpesTotal
+    ensures out ->
+        out.jpesPhase == JppInvarResolving
+        && out.jpesShadowed == st.jpesTotal
+        && out.jpesInvarAliases == st.jpesInvarAliases + 1
+= JoinParamEnvState { ..st, jpesInvarAliases: st.jpesInvarAliases + 1 }
+
+pub verified def joinPhaseFreeze(st: JoinParamEnvState): JoinParamEnvState
+    requires st.jpesPhase == JppInvarResolving && st.jpesShadowed == st.jpesTotal
+    ensures out ->
+        out.jpesPhase == JppFrozen
+        && out.jpesTotal == st.jpesTotal
+        && out.jpesShadowed == st.jpesTotal
+        && out.jpesInvarAliases == st.jpesInvarAliases
+= JoinParamEnvState { ..st, jpesPhase: JppFrozen }
+
+pub verified def joinPhaseCanInduce(st: JoinParamEnvState, isInvar: Bool, paramIdx: Int): Bool
+    ensures ok ->
+        ok <==> (
+            st.jpesPhase == JppFrozen
+            && st.jpesShadowed == st.jpesTotal
+            && !isInvar
+            && paramIdx >= 0
+            && paramIdx < st.jpesTotal
+        )
+= st.jpesPhase == JppFrozen
+    && st.jpesShadowed == st.jpesTotal
+    && !isInvar
+    && paramIdx >= 0
+    && paramIdx < st.jpesTotal
+
 data CollectedJump {
     cjArgs: List TaggedTerm,
-    cjShadowed: List String,
+    cjScope: ShadowScope,
 }
 
 def collectJumpsNamed(
     tm: TaggedTerm,
     target: String,
-    shadowed: List String,
+    shadowed: ShadowScope,
     outRev: Cell (List CollectedJump),
     cap: Cell Int
 ): Bool =
     if (!consumeBudget(cap)) false
-    else match tm.tnode {
-        TmJump(lbl, args) -> {
-            let okArgs = all(args, a -> collectJumpsNamed(a, target, shadowed, outRev, cap));
-            if (lbl == target) outRev <- Cons(CollectedJump { cjArgs: args, cjShadowed: shadowed }, @outRev);
-            okArgs
-        },
+    else exhaustive match tm.tnode {
+        TmLit(_) -> true,
+        TmVar(_) -> true,
+        TmGlobalVar(_) -> true,
+        TmTuple(es) -> all(es, e -> collectJumpsNamed(e, target, shadowed, outRev, cap)),
+        TmBlock(es) -> all(es, e -> collectJumpsNamed(e, target, shadowed, outRev, cap)),
+        TmMakeCls(param, _, body) ->
+            collectJumpsNamed(body, target, shadowScopePushName(shadowed, param.vname), outRev, cap),
+        TmApplyCls(fnTm, args) ->
+            collectJumpsNamed(fnTm, target, shadowed, outRev, cap)
+            && all(args, a -> collectJumpsNamed(a, target, shadowed, outRev, cap)),
+        TmApplyDir(_, args) ->
+            all(args, a -> collectJumpsNamed(a, target, shadowed, outRev, cap)),
+        TmBin(_, l, r) ->
+            collectJumpsNamed(l, target, shadowed, outRev, cap)
+            && collectJumpsNamed(r, target, shadowed, outRev, cap),
+        TmUn(_, e) ->
+            collectJumpsNamed(e, target, shadowed, outRev, cap),
         TmLet(vd, val, body) ->
             collectJumpsNamed(val, target, shadowed, outRev, cap)
-            && collectJumpsNamed(body, target, Cons(vd.vname, shadowed), outRev, cap),
+            && collectJumpsNamed(body, target, shadowScopePushName(shadowed, vd.vname), outRev, cap),
+        TmIf(c, t, e) ->
+            collectJumpsNamed(c, target, shadowed, outRev, cap)
+            && collectJumpsNamed(t, target, shadowed, outRev, cap)
+            && collectJumpsNamed(e, target, shadowed, outRev, cap),
+        TmWhile(c, b) ->
+            collectJumpsNamed(c, target, shadowed, outRev, cap)
+            && collectJumpsNamed(b, target, shadowed, outRev, cap),
         TmJoin(js, entry) ->
             if (js.jsName == target) {
                 if (js.jsIsRec) true
                 else {
-                    let bodyShadowed = foldl(js.jsParams, shadowed, (acc, p: VarDecl) -> Cons(p.vname, acc));
+                    let bodyShadowed = foldl(js.jsParams, shadowed, (acc, p: VarDecl) -> shadowScopePushName(acc, p.vname));
                     collectJumpsNamed(js.jsBody, target, bodyShadowed, outRev, cap)
                 }
             } else {
-                let bodyShadowed = foldl(js.jsParams, shadowed, (acc, p: VarDecl) -> Cons(p.vname, acc));
+                let bodyShadowed = foldl(js.jsParams, shadowed, (acc, p: VarDecl) -> shadowScopePushName(acc, p.vname));
                 collectJumpsNamed(entry, target, shadowed, outRev, cap)
                 && collectJumpsNamed(js.jsBody, target, bodyShadowed, outRev, cap)
             },
-        TmMakeCls(param, _, body) ->
-            collectJumpsNamed(body, target, Cons(param.vname, shadowed), outRev, cap),
+        TmJump(lbl, args) -> {
+            let okArgs = all(args, a -> collectJumpsNamed(a, target, shadowed, outRev, cap));
+            if (lbl == target) outRev <- Cons(CollectedJump { cjArgs: args, cjScope: shadowed }, @outRev);
+            okArgs
+        },
         TmMatch(scrut, arms) ->
             collectJumpsNamed(scrut, target, shadowed, outRev, cap)
             && all(arms, (arm: CoreArm) -> {
-                let armShadowed = patBoundNames(arm.caPat, shadowed);
+                let armShadowed = shadowScopePushPat(shadowed, arm.caPat);
                 let okGuard = match arm.caGuard {
                     Some(g) -> collectJumpsNamed(g, target, armShadowed, outRev, cap),
                     None -> true,
                 };
                 okGuard && collectJumpsNamed(arm.caBody, target, armShadowed, outRev, cap)
             }),
-        _ -> !anyChild(tm, c -> !collectJumpsNamed(c, target, shadowed, outRev, cap)),
+        TmMakeData(_, _, args, _, _) ->
+            all(args, a -> collectJumpsNamed(a, target, shadowed, outRev, cap)),
+        TmGetTag(e) ->
+            collectJumpsNamed(e, target, shadowed, outRev, cap),
     }
 
 def nthTaggedArg(args: List TaggedTerm, idx: Int): Option TaggedTerm = match args {
@@ -522,8 +700,8 @@ def ssaCondProvesStepSafe(
             })
             || (refWidthEqual(w, RefW64) && (
                 if (step == 1) {
+                    // `addLtOff` always records the corresponding `feLt` edge too.
                     any(e1.feLt, p -> { let (a, _) = p; a == paramId })
-                    || any(e1.feLtOff, t -> { let (a, _, _) = t; a == paramId })
                 } else {
                     any(e1.feLtOff, t -> { let (a, _, k) = t; a == paramId && ssaLtOffStepSafe(step, k) })
                     || any(e1.feLt, p -> {
@@ -565,8 +743,8 @@ def analyzeSsaJoinParams(st: FactFnState, js: JoinSpec, entryBody: TaggedTerm, s
     let nParams = listLen(js.jsParams);
     let entryJumpsRev: Cell (List CollectedJump) = cell Nil;
     let backJumpsRev: Cell (List CollectedJump) = cell Nil;
-    let okEntry = collectJumpsNamed(entryBody, js.jsName, Nil, entryJumpsRev, cell 256);
-    let okBack = if (okEntry) collectJumpsNamed(js.jsBody, js.jsName, Nil, backJumpsRev, cell 256) else false;
+    let okEntry = collectJumpsNamed(entryBody, js.jsName, emptyShadowScope(), entryJumpsRev, cell 256);
+    let okBack = if (okEntry) collectJumpsNamed(js.jsBody, js.jsName, emptyShadowScope(), backJumpsRev, cell 256) else false;
     let entryJumps = listRev(@entryJumpsRev);
     let backJumps = listRev(@backJumpsRev);
     let condGuardOpt = extractJoinCondGuard(js.jsBody, js.jsName, Nil);
@@ -584,65 +762,76 @@ def analyzeSsaJoinParams(st: FactFnState, js: JoinSpec, entryBody: TaggedTerm, s
     // Phase 1: Pre-shadow EVERY join parameter with a fresh unconstrained FactId BEFORE
     // inspecting any induction condition or loop-invariance alias, preventing outer-scope
     // bindings (e.g. outer `n = 10` vs join param `n`) from leaking across parameter positions.
+    let phaseRef = cell joinPhaseInit(nParams);
     let shadowEnvRef = cell (@st.ffEnv);
     forEach(js.jsParams, (vd: VarDecl) -> {
-        shadowEnvRef <- addVarId(@shadowEnvRef, vd.vname, allocFactId(st))
+        shadowEnvRef <- addVarId(@shadowEnvRef, vd.vname, allocFactId(st));
+        if ((@phaseRef).jpesShadowed < (@phaseRef).jpesTotal) {
+            phaseRef <- joinPhaseShadowOne(@phaseRef)
+        }
     });
+    if ((@phaseRef).jpesShadowed == (@phaseRef).jpesTotal && (@phaseRef).jpesInvarAliases == 0) {
+        phaseRef <- joinPhaseFinishShadow(@phaseRef)
+    };
 
     // Phase 2: Re-bind only strictly loop-invariant, uniquely named, unshadowed parameters
     // to their entry outer SSA FactId.
     let invarEnvRef = cell (@shadowEnvRef);
     let invarIdxRev: Cell (List Int) = cell Nil;
-    if (jumpsUsable && entryIsDirectSingle) {
+    if (jumpsUsable && entryIsDirectSingle && (@phaseRef).jpesPhase == JppInvarResolving) {
         let pIdx = cell 0;
         forEach(js.jsParams, (vd: VarDecl) -> {
             let k = @pIdx;
             pIdx <- k + 1;
             let uniqueName = countParamName(js.jsParams, vd.vname) == 1;
-            let isInvar = uniqueName && all(backJumps, bj ->
-                !listContainsStr(bj.cjShadowed, vd.vname)
-                && match nthTaggedArg(bj.cjArgs, k) {
-                    Some(a) -> match a.tnode { TmVar(v) -> v == vd.vname, _ -> false },
-                    None -> false,
-                }
-            );
-            if (isInvar) {
-                match entryJumps {
-                    Cons(ej, Nil) -> match nthTaggedArg(ej.cjArgs, k) {
-                        Some(ea) -> match ea.tnode {
-                            TmVar(outerNm) -> match bceStrMapGet(savedEnv.feVarIds, outerNm) {
-                                Some(outerId) -> {
-                                    invarEnvRef <- addVarId(@invarEnvRef, vd.vname, outerId);
-                                    invarIdxRev <- Cons(k, @invarIdxRev)
-                                },
-                                None -> (),
-                            },
-                            _ -> (),
-                        },
-                        None -> (),
+            let allBackSelf = all(backJumps, bj -> match nthTaggedArg(bj.cjArgs, k) {
+                Some(a) -> match a.tnode { TmVar(v) -> v == vd.vname, _ -> false },
+                None -> false,
+            });
+            let allBackUnshadowed = all(backJumps, bj -> !shadowScopeContains(bj.cjScope, vd.vname));
+            let outerIdOpt = match entryJumps {
+                Cons(ej, Nil) -> match nthTaggedArg(ej.cjArgs, k) {
+                    Some(ea) -> match ea.tnode {
+                        TmVar(outerNm) -> bceStrMapGet(savedEnv.feVarIds, outerNm),
+                        _ -> None,
                     },
-                    _ -> (),
+                    None -> None,
+                },
+                _ -> None,
+            };
+            let hasOuterId = match outerIdOpt { Some(_) -> true, None -> false };
+            if (joinPhaseCanAliasInvar(@phaseRef, uniqueName, allBackSelf, allBackUnshadowed, entryIsDirectSingle, hasOuterId)) {
+                match outerIdOpt {
+                    Some(outerId) -> {
+                        invarEnvRef <- addVarId(@invarEnvRef, vd.vname, outerId);
+                        invarIdxRev <- Cons(k, @invarIdxRev);
+                        phaseRef <- joinPhaseRecordAlias(@phaseRef)
+                    },
+                    None -> (),
                 }
             }
         })
     };
     let invarEnv = @invarEnvRef;
     let invarIdxs = @invarIdxRev;
+    if ((@phaseRef).jpesPhase == JppInvarResolving) {
+        phaseRef <- joinPhaseFreeze(@phaseRef)
+    };
 
     // Phase 3: Analyze monotonic SSA induction variables against the frozen `invarEnv`
     // (strictly order-independent and guaranteed free of unshadowed join parameters).
     let outEnvRef = cell invarEnv;
-    if (jumpsUsable && entryIsDirectSingle) {
+    if (jumpsUsable && entryIsDirectSingle && (@phaseRef).jpesPhase == JppFrozen) {
         let idx = cell 0;
         forEach(js.jsParams, (vd: VarDecl) -> {
             let k = @idx;
             idx <- k + 1;
             let alreadyInvar = any(invarIdxs, ik -> ik == k);
-            if (!alreadyInvar) {
+            if (joinPhaseCanInduce(@phaseRef, alreadyInvar, k)) {
                 forEach(refWidthOfType(schemeBody(vd.vscm)), w -> {
                     let incStepCell = cell 0;
                     let allInc = all(backJumps, bj ->
-                        !listContainsStr(bj.cjShadowed, vd.vname)
+                        !shadowScopeContains(bj.cjScope, vd.vname)
                         && match nthTaggedArg(bj.cjArgs, k) {
                             Some(a) -> match extractSsaStep(a, vd.vname, w, true) {
                                 Some(s) -> { incStepCell <- maxI64(@incStepCell, s); true },
@@ -691,7 +880,7 @@ def analyzeSsaJoinParams(st: FactFnState, js: JoinSpec, entryBody: TaggedTerm, s
                     } else if (refWidthEqual(w, RefW64)) {
                         let decStepCell = cell 0;
                         let allDec = all(backJumps, bj ->
-                            !listContainsStr(bj.cjShadowed, vd.vname)
+                            !shadowScopeContains(bj.cjScope, vd.vname)
                             && match nthTaggedArg(bj.cjArgs, k) {
                                 Some(a) -> match extractSsaStep(a, vd.vname, RefW64, false) {
                                     Some(s) -> { decStepCell <- maxI64(@decStepCell, s); true },
@@ -1200,7 +1389,7 @@ pub def isProvablyFiniteJoinLoopCells(
                 Nil -> isProvablyFiniteCellLoopCore(safeCells, fns, externs, cond, thenTm, Some(js.jsName)),
                 _ -> {
                     let backJumpsRev: Cell (List CollectedJump) = cell Nil;
-                    let okBack = collectJumpsNamed(thenTm, js.jsName, Nil, backJumpsRev, cell 256);
+                    let okBack = collectJumpsNamed(thenTm, js.jsName, emptyShadowScope(), backJumpsRev, cell 256);
                     let backJumps = listRev(@backJumpsRev);
                     let nParams = listLen(js.jsParams);
                     if (!okBack || (match backJumps { Nil -> true, _ -> false }) || !all(backJumps, bj -> listLen(bj.cjArgs) == nParams)) false
@@ -1215,7 +1404,7 @@ pub def isProvablyFiniteJoinLoopCells(
                                 forEach(refWidthOfType(schemeBody(vd.vscm)), w -> {
                                     let sInc = cell 0;
                                     let allInc = all(backJumps, bj ->
-                                        !listContainsStr(bj.cjShadowed, vd.vname)
+                                        !shadowScopeContains(bj.cjScope, vd.vname)
                                         && match nthTaggedArg(bj.cjArgs, k) {
                                             Some(a) -> match extractSsaStep(a, vd.vname, w, true) {
                                                 Some(s) -> { sInc <- maxI64(@sInc, s); true },
@@ -1229,7 +1418,7 @@ pub def isProvablyFiniteJoinLoopCells(
                                     } else {
                                         let sDec = cell 0;
                                         let allDec = all(backJumps, bj ->
-                                            !listContainsStr(bj.cjShadowed, vd.vname)
+                                            !shadowScopeContains(bj.cjScope, vd.vname)
                                             && match nthTaggedArg(bj.cjArgs, k) {
                                                 Some(a) -> match extractSsaStep(a, vd.vname, w, false) {
                                                     Some(s) -> { sDec <- maxI64(@sDec, s); true },
