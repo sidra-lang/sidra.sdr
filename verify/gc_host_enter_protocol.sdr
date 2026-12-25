@@ -1,29 +1,40 @@
-// Unbounded inductive protocol proof for `runtime/src/gc_alloc.sdr` `gcHostEnterImpl`
-// and `rt_gc_host_leave(2)` saved-block linking & STW root visibility:
-//   sidra verify --freestanding --no-project --src-root runtime/src --protocol --steps 7 --induction verify/gc_host_enter_protocol.sdr
+// Unbounded inductive protocol model for `runtime/src/gc_alloc.sdr` `gcHostEnterImpl`
+// and `rt_gc_host_leave(2)` paired with `runtime/src/gc_collect.sdr` `gcCollectLocked`:
+//   sidra verify --no-project --no-cache --protocol --steps 7 --induction verify/gc_host_enter_protocol.sdr
 //
-// Directly imports and invokes the REAL production scalar enums, safety predicates, and
-// invariant predicate from `runtime/src/rt_types.sdr` (zero heap allocation in freestanding
-// runtime): `hostSavedBlocksMutationSafe`, `hostStwRootsComplete`, `hostBlockInvariantHolds`.
+// Self-contained abstract protocol model (no dead verification types injected into
+// `runtime/src/rt_types.sdr`, matching `verify/stack_lifetime_tv_protocol.sdr`).
+// Explicitly separates `stwRequested` (`gStwInProgress == 1`, collector waiting for
+// running mutators to park) from `stwScanning` (all threads parked, `markAllRootsLocked`
+// executing) so `rt_gc_host_leave(2)` popping `saved_blocks` while `stwRequested == true`
+// and `thrState == HtsRunning` is faithfully modeled.
 //
 // Proves unboundedly via 7-induction (with full action non-vacuity checking):
-//   1. At every concurrent STW scan (`stwActive`), all live outer blocking frames are
-//      visible through `saved_blocks` plus the current `safepoint_sp`/`threadRegsPtr`
-//      (`allStwRootsVisible`).
-//   2. `meta.saved_blocks` is never mutated while an STW is active or while the thread
-//      is in `HtsBlocked` without holding `gcLock` (`noSavedBlocksRace`).
+//   1. Whenever `stwScanning` runs, all live outer blocking frames are visible via
+//      `saved_blocks` plus the current `safepoint_sp`/`threadRegsPtr` (`allStwRootsVisible`).
+//   2. `meta.saved_blocks` is never mutated during `stwScanning` or while `HtsBlocked`
+//      without holding `gcLock` (`noSavedBlocksRace`).
 //   3. Supports unbounded nested blocking -> callback -> blocking -> callback re-entry.
 
-use rt_types.{
-    HostThrState, HtsRunning, HtsBlocked,
-    HostBlockPhase, HbpRunning, HbpBlocked, HbpSnapshotted, HbpLockedReady, HbpLinked, HbpLeavingPop,
-    hostSavedBlocksMutationSafe, hostStwRootsComplete, hostBlockInvariantHolds
-}
+data HostThrState {
+    HtsRunning,
+    HtsBlocked,
+} : Eq
+
+data HostBlockPhase {
+    HbpRunning,
+    HbpBlocked,
+    HbpSnapshotted,
+    HbpLockedReady,
+    HbpLinked,
+    HbpLeavingPop,
+} : Eq
 
 data HostBlockState {
     phase: HostBlockPhase,
     thrState: HostThrState,
-    stwActive: Bool,
+    stwRequested: Bool,
+    stwScanning: Bool,
     gcLockHeld: Bool,
     liveOuterFrames: Int,
     savedBlockCount: Int,
@@ -32,10 +43,17 @@ data HostBlockState {
     noSavedBlocksRace: Bool,
 }
 
+def savedBlocksMutationSafe(stwScanning: Bool, gcLockHeld: Bool, thrState: HostThrState): Bool =
+    !stwScanning && (gcLockHeld || thrState == HtsRunning)
+
+def stwRootsComplete(liveOuterFrames: Int, savedBlockCount: Int, regsHoldTopOuter: Bool): Bool =
+    (savedBlockCount + (if (regsHoldTopOuter) 1 else 0)) >= liveOuterFrames
+
 def protocolInit(): HostBlockState = HostBlockState {
     phase: HbpRunning,
     thrState: HtsRunning,
-    stwActive: false,
+    stwRequested: false,
+    stwScanning: false,
     gcLockHeld: false,
     liveOuterFrames: 0,
     savedBlockCount: 0,
@@ -45,12 +63,13 @@ def protocolInit(): HostBlockState = HostBlockState {
 }
 
 def protocolStep_enterBlocking(s: HostBlockState): HostBlockState
-    requires s.phase == HbpRunning && s.thrState == HtsRunning && !s.stwActive && !s.gcLockHeld
+    requires s.phase == HbpRunning && s.thrState == HtsRunning && !s.stwScanning && !s.gcLockHeld
         && s.liveOuterFrames < 9223372036854775807
 = HostBlockState {
     phase: HbpBlocked,
     thrState: HtsBlocked,
-    stwActive: s.stwActive,
+    stwRequested: s.stwRequested,
+    stwScanning: s.stwScanning,
     gcLockHeld: s.gcLockHeld,
     liveOuterFrames: s.liveOuterFrames + 1,
     savedBlockCount: s.savedBlockCount,
@@ -64,7 +83,8 @@ def protocolStep_callbackSnapshot(s: HostBlockState): HostBlockState
 = HostBlockState {
     phase: HbpSnapshotted,
     thrState: s.thrState,
-    stwActive: s.stwActive,
+    stwRequested: s.stwRequested,
+    stwScanning: s.stwScanning,
     gcLockHeld: s.gcLockHeld,
     liveOuterFrames: s.liveOuterFrames,
     savedBlockCount: s.savedBlockCount,
@@ -73,12 +93,15 @@ def protocolStep_callbackSnapshot(s: HostBlockState): HostBlockState
     noSavedBlocksRace: s.noSavedBlocksRace,
 }
 
+// Mirrors `gcLock(); while (@gStwInProgress() != 0i32) stwWaitResumeLocked();`
 def protocolStep_acquireGcLock(s: HostBlockState): HostBlockState
-    requires s.phase == HbpSnapshotted && s.thrState == HtsBlocked && !s.stwActive && !s.gcLockHeld
+    requires s.phase == HbpSnapshotted && s.thrState == HtsBlocked
+        && !s.stwRequested && !s.stwScanning && !s.gcLockHeld
 = HostBlockState {
     phase: HbpLockedReady,
     thrState: s.thrState,
-    stwActive: s.stwActive,
+    stwRequested: s.stwRequested,
+    stwScanning: s.stwScanning,
     gcLockHeld: true,
     liveOuterFrames: s.liveOuterFrames,
     savedBlockCount: s.savedBlockCount,
@@ -88,26 +111,28 @@ def protocolStep_acquireGcLock(s: HostBlockState): HostBlockState
 }
 
 def protocolStep_linkSavedBlock(s: HostBlockState): HostBlockState
-    requires s.phase == HbpLockedReady && s.gcLockHeld && !s.stwActive
+    requires s.phase == HbpLockedReady && s.gcLockHeld && !s.stwRequested && !s.stwScanning
         && s.savedBlockCount < 9223372036854775807
 = HostBlockState {
     phase: HbpLinked,
     thrState: s.thrState,
-    stwActive: s.stwActive,
+    stwRequested: s.stwRequested,
+    stwScanning: s.stwScanning,
     gcLockHeld: s.gcLockHeld,
     liveOuterFrames: s.liveOuterFrames,
     savedBlockCount: s.savedBlockCount + 1,
     regsHoldTopOuter: s.regsHoldTopOuter,
     allStwRootsVisible: s.allStwRootsVisible,
-    noSavedBlocksRace: s.noSavedBlocksRace && hostSavedBlocksMutationSafe(s.stwActive, s.gcLockHeld, s.thrState),
+    noSavedBlocksRace: s.noSavedBlocksRace && savedBlocksMutationSafe(s.stwScanning, s.gcLockHeld, s.thrState),
 }
 
 def protocolStep_finishEnter(s: HostBlockState): HostBlockState
-    requires s.phase == HbpLinked && s.gcLockHeld && !s.stwActive
+    requires s.phase == HbpLinked && s.gcLockHeld && !s.stwRequested && !s.stwScanning
 = HostBlockState {
     phase: HbpRunning,
     thrState: HtsRunning,
-    stwActive: s.stwActive,
+    stwRequested: s.stwRequested,
+    stwScanning: s.stwScanning,
     gcLockHeld: false,
     liveOuterFrames: s.liveOuterFrames,
     savedBlockCount: s.savedBlockCount,
@@ -116,26 +141,32 @@ def protocolStep_finishEnter(s: HostBlockState): HostBlockState
     noSavedBlocksRace: s.noSavedBlocksRace,
 }
 
+// Mirrors `rt_gc_host_leave(2)` popping `meta.saved_blocks` and restoring outer SP/regs
+// while `thrState == HtsRunning` — explicitly allowed even when `stwRequested == true`
+// because STW cannot enter `markAllRootsLocked()` until this thread publishes `HtsBlocked`.
 def protocolStep_callbackLeavePop(s: HostBlockState): HostBlockState
-    requires s.phase == HbpRunning && s.thrState == HtsRunning && s.savedBlockCount > 0 && !s.stwActive && !s.gcLockHeld
+    requires s.phase == HbpRunning && s.thrState == HtsRunning
+        && s.savedBlockCount > 0 && !s.stwScanning && !s.gcLockHeld
 = HostBlockState {
     phase: HbpLeavingPop,
     thrState: s.thrState,
-    stwActive: s.stwActive,
+    stwRequested: s.stwRequested,
+    stwScanning: s.stwScanning,
     gcLockHeld: s.gcLockHeld,
     liveOuterFrames: s.liveOuterFrames,
     savedBlockCount: s.savedBlockCount - 1,
     regsHoldTopOuter: true,
     allStwRootsVisible: s.allStwRootsVisible,
-    noSavedBlocksRace: s.noSavedBlocksRace && hostSavedBlocksMutationSafe(s.stwActive, s.gcLockHeld, s.thrState),
+    noSavedBlocksRace: s.noSavedBlocksRace && savedBlocksMutationSafe(s.stwScanning, s.gcLockHeld, s.thrState),
 }
 
 def protocolStep_callbackLeaveBlocked(s: HostBlockState): HostBlockState
-    requires s.phase == HbpLeavingPop && s.thrState == HtsRunning && !s.stwActive && !s.gcLockHeld
+    requires s.phase == HbpLeavingPop && s.thrState == HtsRunning && !s.stwScanning && !s.gcLockHeld
 = HostBlockState {
     phase: HbpBlocked,
     thrState: HtsBlocked,
-    stwActive: s.stwActive,
+    stwRequested: s.stwRequested,
+    stwScanning: s.stwScanning,
     gcLockHeld: s.gcLockHeld,
     liveOuterFrames: s.liveOuterFrames,
     savedBlockCount: s.savedBlockCount,
@@ -145,11 +176,14 @@ def protocolStep_callbackLeaveBlocked(s: HostBlockState): HostBlockState
 }
 
 def protocolStep_leaveBlockingNormal(s: HostBlockState): HostBlockState
-    requires s.phase == HbpBlocked && s.thrState == HtsBlocked && !s.stwActive && !s.gcLockHeld && s.liveOuterFrames > s.savedBlockCount
+    requires s.phase == HbpBlocked && s.thrState == HtsBlocked
+        && !s.stwRequested && !s.stwScanning && !s.gcLockHeld
+        && s.liveOuterFrames > s.savedBlockCount
 = HostBlockState {
     phase: HbpRunning,
     thrState: HtsRunning,
-    stwActive: s.stwActive,
+    stwRequested: s.stwRequested,
+    stwScanning: s.stwScanning,
     gcLockHeld: s.gcLockHeld,
     liveOuterFrames: s.liveOuterFrames - 1,
     savedBlockCount: s.savedBlockCount,
@@ -158,26 +192,45 @@ def protocolStep_leaveBlockingNormal(s: HostBlockState): HostBlockState
     noSavedBlocksRace: s.noSavedBlocksRace,
 }
 
-def protocolStep_stwBegin(s: HostBlockState): HostBlockState
-    requires !s.stwActive && !s.gcLockHeld && s.thrState == HtsBlocked
+// Collector sets `gStwInProgress = 1` / `gStwRequested = 1` (can occur while thread is HtsRunning).
+def protocolStep_stwBeginRequest(s: HostBlockState): HostBlockState
+    requires !s.stwRequested && !s.stwScanning && !s.gcLockHeld
 = HostBlockState {
     phase: s.phase,
     thrState: s.thrState,
-    stwActive: true,
+    stwRequested: true,
+    stwScanning: false,
     gcLockHeld: s.gcLockHeld,
     liveOuterFrames: s.liveOuterFrames,
     savedBlockCount: s.savedBlockCount,
     regsHoldTopOuter: s.regsHoldTopOuter,
-    allStwRootsVisible: s.allStwRootsVisible && hostStwRootsComplete(s.liveOuterFrames, s.savedBlockCount, s.regsHoldTopOuter),
+    allStwRootsVisible: s.allStwRootsVisible,
+    noSavedBlocksRace: s.noSavedBlocksRace,
+}
+
+// Collector sees all threads parked (`thrState == HtsBlocked`) and enters `markAllRootsLocked`.
+def protocolStep_stwBeginScan(s: HostBlockState): HostBlockState
+    requires s.stwRequested && !s.stwScanning && !s.gcLockHeld && s.thrState == HtsBlocked
+= HostBlockState {
+    phase: s.phase,
+    thrState: s.thrState,
+    stwRequested: true,
+    stwScanning: true,
+    gcLockHeld: s.gcLockHeld,
+    liveOuterFrames: s.liveOuterFrames,
+    savedBlockCount: s.savedBlockCount,
+    regsHoldTopOuter: s.regsHoldTopOuter,
+    allStwRootsVisible: s.allStwRootsVisible && stwRootsComplete(s.liveOuterFrames, s.savedBlockCount, s.regsHoldTopOuter),
     noSavedBlocksRace: s.noSavedBlocksRace,
 }
 
 def protocolStep_stwEnd(s: HostBlockState): HostBlockState
-    requires s.stwActive
+    requires s.stwScanning
 = HostBlockState {
     phase: s.phase,
     thrState: s.thrState,
-    stwActive: false,
+    stwRequested: false,
+    stwScanning: false,
     gcLockHeld: s.gcLockHeld,
     liveOuterFrames: s.liveOuterFrames,
     savedBlockCount: s.savedBlockCount,
@@ -187,8 +240,54 @@ def protocolStep_stwEnd(s: HostBlockState): HostBlockState
 }
 
 def protocolInvariant(s: HostBlockState): Bool =
-    hostBlockInvariantHolds(
-        s.phase, s.thrState, s.stwActive, s.gcLockHeld,
-        s.liveOuterFrames, s.savedBlockCount, s.regsHoldTopOuter,
-        s.allStwRootsVisible, s.noSavedBlocksRace
-    )
+    s.liveOuterFrames >= 0
+    && s.savedBlockCount >= 0
+    && s.allStwRootsVisible
+    && s.noSavedBlocksRace
+    && (s.stwScanning ==> s.stwRequested)
+    && (s.phase == HbpRunning ==> (
+        s.thrState == HtsRunning
+        && !s.gcLockHeld
+        && !s.stwScanning
+        && !s.regsHoldTopOuter
+        && s.savedBlockCount == s.liveOuterFrames
+    ))
+    && (s.phase == HbpBlocked ==> (
+        s.thrState == HtsBlocked
+        && !s.gcLockHeld
+        && s.regsHoldTopOuter
+        && s.liveOuterFrames == s.savedBlockCount + 1
+    ))
+    && (s.phase == HbpSnapshotted ==> (
+        s.thrState == HtsBlocked
+        && !s.gcLockHeld
+        && s.regsHoldTopOuter
+        && s.liveOuterFrames == s.savedBlockCount + 1
+    ))
+    && (s.phase == HbpLockedReady ==> (
+        s.thrState == HtsBlocked
+        && s.gcLockHeld
+        && !s.stwRequested
+        && !s.stwScanning
+        && s.regsHoldTopOuter
+        && s.liveOuterFrames == s.savedBlockCount + 1
+    ))
+    && (s.phase == HbpLinked ==> (
+        s.thrState == HtsBlocked
+        && s.gcLockHeld
+        && !s.stwRequested
+        && !s.stwScanning
+        && s.savedBlockCount == s.liveOuterFrames
+    ))
+    && (s.phase == HbpLeavingPop ==> (
+        s.thrState == HtsRunning
+        && !s.gcLockHeld
+        && !s.stwScanning
+        && s.regsHoldTopOuter
+        && s.liveOuterFrames == s.savedBlockCount + 1
+    ))
+    && (s.stwScanning ==> (
+        !s.gcLockHeld
+        && s.thrState == HtsBlocked
+        && stwRootsComplete(s.liveOuterFrames, s.savedBlockCount, s.regsHoldTopOuter)
+    ))

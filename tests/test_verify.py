@@ -1326,32 +1326,33 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
         ])
         assert r_conc.returncode == 0, f"D1 conc.sdr verify failed:\n{r_conc.stdout}\n{r_conc.stderr}"
         conc_json = json.loads(r_conc.stdout)
-        assert conc_json["ok"] is True and conc_json["failed"] == 0 and conc_json["unknown"] == 0 and conc_json["proved"] >= 32, (
+        assert conc_json["ok"] is True and conc_json["failed"] == 0 and conc_json["unknown"] == 0 and conc_json["proved"] >= 38, (
             f"D1 unexpected conc.sdr summary: {conc_json}"
         )
         total_vk_proved += conc_json["proved"]
 
-        # Wave 5A production-wired inductive protocols + vacuity + mutants
+        # Wave 5A inductive protocols + vacuity + mutants
         w5a_proto_specs = [
             (
                 "conc_actor_lifecycle_protocol",
                 repo_root / "verify" / "conc_actor_lifecycle_protocol.sdr",
                 3,
+                ["--freestanding", "--src-root", str(conc_rt_root)],
                 [
                     (
                         "actor_accept_after_stop",
-                        "def protocolStep_postStopCall(s: ActorLifecycleState): ActorLifecycleState\n    requires s.stopRequested && (s.phase == ApDraining || s.phase == ApStopped)\n        && s.rejectedCalls < 9223372036854775807\n= match actorEnqueueDecision(s.stopRequested) {",
-                        "def protocolStep_postStopCall(s: ActorLifecycleState): ActorLifecycleState\n    requires s.stopRequested && (s.phase == ApDraining || s.phase == ApStopped)\n        && s.rejectedCalls < 9223372036854775807\n= match AeAccept {",
+                        "= match actorEnqueueDecision(s.stopRequested) {\n    // Models `fatalMsg(\"Sidra runtime error: actorCall on stopped actor\\n\")`:",
+                        "= match AeAccept {\n    // Models `fatalMsg(\"Sidra runtime error: actorCall on stopped actor\\n\")`:",
+                    ),
+                    (
+                        "actor_stopped_call_null_box",
+                        "abortedStoppedCalls: s.abortedStoppedCalls + 1,\n        completedNullBox: s.completedNullBox,",
+                        "abortedStoppedCalls: s.abortedStoppedCalls,\n        completedNullBox: s.completedNullBox + 1,",
                     ),
                     (
                         "actor_exit_with_nonempty_queue",
-                        "requires s.threadAlive && actorCanExitThread(s.stopRequested, s.queuedMsgs == 0) && !s.inFlightCall",
+                        "requires s.threadAlive && s.stopRequested && s.queuedMsgs == 0 && !s.inFlightCall",
                         "requires s.threadAlive && s.stopRequested",
-                    ),
-                    (
-                        "actor_stop_before_running_drained",
-                        "def protocolStep_threadExit(s: ActorLifecycleState): ActorLifecycleState\n    requires s.threadAlive && actorCanExitThread(s.stopRequested, s.queuedMsgs == 0) && !s.inFlightCall",
-                        "def protocolStep_threadExit(s: ActorLifecycleState): ActorLifecycleState\n    requires s.threadAlive",
                     ),
                 ],
             ),
@@ -1359,35 +1360,36 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                 "gc_host_enter_protocol",
                 repo_root / "verify" / "gc_host_enter_protocol.sdr",
                 7,
+                [],
                 [
                     (
                         "gc_host_link_without_lock",
-                        "def protocolStep_linkSavedBlock(s: HostBlockState): HostBlockState\n    requires s.phase == HbpLockedReady && s.gcLockHeld && !s.stwActive\n        && s.savedBlockCount < 9223372036854775807",
+                        "def protocolStep_linkSavedBlock(s: HostBlockState): HostBlockState\n    requires s.phase == HbpLockedReady && s.gcLockHeld && !s.stwRequested && !s.stwScanning\n        && s.savedBlockCount < 9223372036854775807",
                         "def protocolStep_linkSavedBlock(s: HostBlockState): HostBlockState\n    requires s.phase == HbpSnapshotted\n        && s.savedBlockCount < 9223372036854775807",
                     ),
                     (
                         "gc_host_finish_without_link",
-                        "def protocolStep_finishEnter(s: HostBlockState): HostBlockState\n    requires s.phase == HbpLinked && s.gcLockHeld && !s.stwActive",
-                        "def protocolStep_finishEnter(s: HostBlockState): HostBlockState\n    requires s.phase == HbpLockedReady && s.gcLockHeld && !s.stwActive",
+                        "def protocolStep_finishEnter(s: HostBlockState): HostBlockState\n    requires s.phase == HbpLinked && s.gcLockHeld && !s.stwRequested && !s.stwScanning",
+                        "def protocolStep_finishEnter(s: HostBlockState): HostBlockState\n    requires s.phase == HbpLockedReady && s.gcLockHeld && !s.stwRequested && !s.stwScanning",
                     ),
                     (
-                        "gc_host_stw_during_leave_pop",
-                        "def protocolStep_stwBegin(s: HostBlockState): HostBlockState\n    requires !s.stwActive && !s.gcLockHeld && s.thrState == HtsBlocked",
-                        "def protocolStep_stwBegin(s: HostBlockState): HostBlockState\n    requires !s.stwActive",
+                        "gc_host_scan_while_running",
+                        "def protocolStep_stwBeginScan(s: HostBlockState): HostBlockState\n    requires s.stwRequested && !s.stwScanning && !s.gcLockHeld && s.thrState == HtsBlocked",
+                        "def protocolStep_stwBeginScan(s: HostBlockState): HostBlockState\n    requires s.stwRequested && !s.stwScanning",
                     ),
                 ],
             ),
         ]
         total_w5a_mutants = 0
-        for p_name, p_path, p_steps, p_mutants in w5a_proto_specs:
+        for p_name, p_path, p_steps, p_extra_cli, p_mutants in w5a_proto_specs:
             assert p_path.exists(), f"Missing {p_path}"
             for extra_flags, expect_vac in [
                 (["--no-vacuity"], False),
                 ([], True),
             ]:
                 r_wp = run([
-                    sidra, "verify", "--freestanding", "--no-project", "--no-cache",
-                    "--src-root", str(conc_rt_root),
+                    sidra, "verify", "--no-project", "--no-cache",
+                    *p_extra_cli,
                     "--protocol", "--steps", str(p_steps), "--induction", *extra_flags,
                     "--json", "--solver", z3_bin, str(p_path),
                 ])
@@ -1402,8 +1404,8 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                 mp = tmp / f"{mname}.sdr"
                 mp.write_text(p_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
                 rm = run([
-                    sidra, "verify", "--freestanding", "--no-project", "--no-cache",
-                    "--src-root", str(conc_rt_root),
+                    sidra, "verify", "--no-project", "--no-cache",
+                    *p_extra_cli,
                     "--protocol", "--steps", str(p_steps), "--induction", "--no-vacuity",
                     "--json", "--solver", z3_bin, str(mp),
                 ])

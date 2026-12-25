@@ -38748,5 +38748,9 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/wasmgc_size_wave3.sh
 PASS=$((PASS + 1))
 
+# 183. Wave 5A: conc.sdr verified kernels, stopped-actor safety (`std.conc` API), saturated deadlines & PAL bounds
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/conc_runtime_w5a.sh
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
