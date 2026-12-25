@@ -195,8 +195,8 @@ import sys
 o0, o2, oz = [open(p, encoding="utf-8").read() for p in sys.argv[1:4]]
 assert len(o2) < len(o0), f"Expected JS -O2 ({len(o2)}) smaller than -O0 ({len(o0)})"
 assert len(oz) <= len(o2), f"Expected JS -Oz ({len(oz)}) <= -O2 ({len(o2)})"
-assert "export function runCheck(" in o2, "export name `runCheck` was not preserved in minified JS"
-assert "export function __sidra_init(" in o2, "export name `__sidra_init` was not preserved"
+assert "as runCheck }" in o2, "export name `runCheck` was not preserved in minified JS"
+assert "export { _e_init as __sidra_init };" in o2, "export name `__sidra_init` was not preserved"
 assert "$f_dupA $v_x // not comment" in o2, "string literal was corrupted by JS minifier"
 assert "Sidra non-exhaustive match failure" in o2
 assert o2.count("Sidra non-exhaustive match failure") == 1, "match failure error should appear once via _sdr_m()"
@@ -496,6 +496,42 @@ EOF
         OUT_E4="$(node --input-type=module -e "import { pathToFileURL } from 'node:url'; const m = await import(pathToFileURL(process.argv[1]).href); console.log(String(m['a'](3n)));" "$MOD_DIR/jusa_${TAG}.mjs")"
         assert_eq "js_export_short_a_${TAG}" "7" "$OUT_E4"
         grep -q 'export declare function a(' "$TMP_DIR/jusa_${TAG}.d.ts" || { echo "FAIL [dts_short_a_${TAG}]" >&2; exit 1; }
+    done
+
+    # 11. Disjoint namespaces & zero-local-binding exports: `\u0061`, `\u{61}`, and 128 exports past `a0`
+    cat > "$TMP_DIR/js_export_esc_ascii.sdr" << 'EOF'
+pub extern "\\u0061" def api(n: Int): Int = n + 1
+EOF
+    cat > "$TMP_DIR/js_export_esc_ascii_brace.sdr" << 'EOF'
+pub extern "\\u{61}" def api(n: Int): Int = n + 1
+EOF
+    "$PYTHON" - "$TMP_DIR/js_wide_exports.sdr" << 'PYEOF'
+import sys
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    for i in range(128):
+        f.write(f"pub def api{i}(n: Int): Int = n + {i}\n")
+PYEOF
+    for mode in "-O0" "-O1" "-O1 --contracts=check" "-O2" "-Oz"; do
+        TAG="$(echo "$mode" | tr -cd '[:alnum:]')"
+        # shellcheck disable=SC2086
+        "$ABS_SIDRA_BIN" build --no-project --no-cache --target js $mode -o "$TMP_DIR/jea_${TAG}.mjs" "$TMP_DIR/js_export_esc_ascii.sdr"
+        node --check "$TMP_DIR/jea_${TAG}.mjs"
+        OUT_EA="$(node --input-type=module -e "import { pathToFileURL } from 'node:url'; const m = await import(pathToFileURL(process.argv[1]).href); console.log(String(m['a'](1n)));" "$MOD_DIR/jea_${TAG}.mjs")"
+        assert_eq "js_export_esc_ascii_${TAG}" "2" "$OUT_EA"
+        grep -Fq 'export declare function \u0061(' "$TMP_DIR/jea_${TAG}.d.ts" || { echo "FAIL [dts_esc_ascii_${TAG}]" >&2; exit 1; }
+
+        # shellcheck disable=SC2086
+        "$ABS_SIDRA_BIN" build --no-project --no-cache --target js $mode -o "$TMP_DIR/jeab_${TAG}.mjs" "$TMP_DIR/js_export_esc_ascii_brace.sdr"
+        node --check "$TMP_DIR/jeab_${TAG}.mjs"
+        OUT_EAB="$(node --input-type=module -e "import { pathToFileURL } from 'node:url'; const m = await import(pathToFileURL(process.argv[1]).href); console.log(String(m['a'](1n)));" "$MOD_DIR/jeab_${TAG}.mjs")"
+        assert_eq "js_export_esc_ascii_brace_${TAG}" "2" "$OUT_EAB"
+        grep -Fq 'export declare function \u{61}(' "$TMP_DIR/jeab_${TAG}.d.ts" || { echo "FAIL [dts_esc_ascii_brace_${TAG}]" >&2; exit 1; }
+
+        # shellcheck disable=SC2086
+        "$ABS_SIDRA_BIN" build --no-project --no-cache --target js $mode -o "$TMP_DIR/jwide_${TAG}.mjs" "$TMP_DIR/js_wide_exports.sdr"
+        node --check "$TMP_DIR/jwide_${TAG}.mjs"
+        OUT_WIDE="$(node --input-type=module -e "import { pathToFileURL } from 'node:url'; const m = await import(pathToFileURL(process.argv[1]).href); const names = Object.keys(m).filter(n => n.startsWith('api')); const bad = []; for (const name of names) { const r = m[name](7n); if (r !== 7n + BigInt(name.slice(3))) bad.push([name, String(r)]); } console.log(names.length + ':' + bad.length);" "$MOD_DIR/jwide_${TAG}.mjs")"
+        assert_eq "js_wide_128_exports_${TAG}" "128:0" "$OUT_WIDE"
     done
 fi
 

@@ -1025,7 +1025,7 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                 repo_root / "src" / "codegen" / "js.sdr",
                 [
                     "jsIsIdentStartByte", "jsIsIdentPartByte",
-                    "jsNeedsSepBetween", "jsShortIdentLen",
+                    "jsNeedsSepBetween", "jsShortIdentLen", "jsShortIdentChar",
                     "jsShouldDedup", "jsCanDedupFn", "jsShouldMinifyIdents",
                     "jsCanRenameIdent", "jsCanUseShortName",
                 ],
