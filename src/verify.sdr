@@ -170,7 +170,8 @@ use verify.solver.{
     EnsClause,
     FnSpec,
     ObResult,
-    ObProved, ObFailed, ObUnknown, obStatusStr, obVerdictStr,
+    ObProved, ObProvedBounded, ObFailed, ObUnknown, obStatusStr, obVerdictStr,
+    boundAdtCanUnfoldRec, boundAdtFinalStatus,
     SymState,
     JoinIncoming,
     JoinVerifyKind,
@@ -266,6 +267,10 @@ use verify.analysis.{
     analyzeCalls,
     scanEffectsInTerm,
     isModeledValueType,
+    isAdtTypeRecursive,
+    isTypeRegularForBounded,
+    typeReachesTypeKey,
+    adtTypeKeyFor,
     smtRepSortForType,
     addTypeRangeInvariants,
     guardImplies,
@@ -348,6 +353,7 @@ def newVerifyCtx(
     timeoutMs: Int,
     checkImplicit: Bool,
     floatModel: FloatModel,
+    boundAdtDepth: Int,
     initErr: Option String
 ): VerifyCtx = {
     let (ctorTags, ctorAdt, ctorFtys, adtCounts, adtTps) = adtMaps;
@@ -370,6 +376,9 @@ def newVerifyCtx(
         vcSolver: session, vcTimeoutMs: if (timeoutMs < 100) 100 else timeoutMs,
         vcCheckImplicit: checkImplicit,
         vcFloatModel: floatModel,
+        vcBoundAdtDepth: boundAdtDepth,
+        vcUsedBoundedAdt: cell false,
+        vcAdtDepths: mapNew(),
         vcStrictEquivCalls: false,
         vcInAutoProbe: false,
         vcAutoSummaries: mapNew(),
@@ -396,6 +405,9 @@ def ctxWithAutoSummaries(ctx: VerifyCtx, autoSums: Map String AutoFnSummary): Ve
     vcActiveInvAdts: ctx.vcActiveInvAdts, vcJoins: ctx.vcJoins, vcLastJumped: ctx.vcLastJumped,
     vcSolver: ctx.vcSolver, vcTimeoutMs: ctx.vcTimeoutMs, vcCheckImplicit: ctx.vcCheckImplicit,
     vcFloatModel: ctx.vcFloatModel,
+    vcBoundAdtDepth: ctx.vcBoundAdtDepth,
+    vcUsedBoundedAdt: ctx.vcUsedBoundedAdt,
+    vcAdtDepths: ctx.vcAdtDepths,
     vcStrictEquivCalls: ctx.vcStrictEquivCalls,
     vcInAutoProbe: ctx.vcInAutoProbe, vcAutoSummaries: autoSums,
     vcNextSym: ctx.vcNextSym, vcSymTypes: ctx.vcSymTypes, vcHideUserVars: ctx.vcHideUserVars, vcPendingObsRev: ctx.vcPendingObsRev,
@@ -433,13 +445,75 @@ def hasIntraParamSlotAlias(slots: List (String, Int)): Bool = match slots {
         || hasIntraParamSlotAlias(rest),
 }
 
+def countStrInList(xs: List String, target: String): Int = {
+    let cnt = cell 0;
+    forEach(xs, s -> if (s == target) cnt <- @cnt + 1);
+    @cnt
+}
+
+def computeCompositeAdtDepth(ctx: VerifyCtx, resTy: Type, fields: List TaggedTerm, vs: List (Option String)): Option Int =
+    if (ctx.vcBoundAdtDepth <= 0 || !isAdtTypeRecursive(ctx, resTy)) None
+    else {
+        let tkey = adtTypeKeyFor(resTy);
+        let hasRec = cell false;
+        let allKnown = cell true;
+        let maxD = cell 0;
+        let fc = cell fields;
+        let vc = cell vs;
+        while (match (@fc, @vc) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+            match (@fc, @vc) {
+                (Cons(ft, rfc), Cons(fvOpt, rvc)) -> {
+                    let fty = schemeBody(ft.tscm);
+                    if (typeReachesTypeKey(ctx, fty, tkey)) {
+                        hasRec <- true;
+                        match fvOpt {
+                            Some(fSym) -> match mapGet(ctx.vcAdtDepths, fSym) {
+                                Some(fd) -> if (fd > @maxD) maxD <- fd,
+                                None -> allKnown <- false,
+                            },
+                            None -> allKnown <- false,
+                        }
+                    };
+                    fc <- rfc;
+                    vc <- rvc
+                },
+                _ -> (),
+            }
+        };
+        if (!@hasRec) Some(0)
+        else if (@allKnown) Some(1 + @maxD)
+        else None
+    }
+
+def computeJoinedAdtDepth(ctx: VerifyCtx, resTy: Type, syms: List String): Option Int =
+    if (ctx.vcBoundAdtDepth <= 0 || !isAdtTypeRecursive(ctx, resTy)) None
+    else match syms {
+        Nil -> None,
+        _ -> {
+            let allKnown = cell true;
+            let maxD = cell 0;
+            forEach(syms, s -> match mapGet(ctx.vcAdtDepths, s) {
+                Some(d) -> if (d > @maxD) maxD <- d,
+                None -> allKnown <- false,
+            });
+            if (@allKnown) Some(@maxD) else None
+        },
+    }
+
 def evalConstructComposite(
     ctx: VerifyCtx, st: SymState, prefix: String, tag: Int,
-    fields: List TaggedTerm, emitObs: Bool
+    resTy: Type, fields: List TaggedTerm, emitObs: Bool
 ): (SymState, Option String) = {
     let (st1, vs) = evalArgs(ctx, st, fields, emitObs, false);
     let sym = freshSym(ctx, prefix);
     let tagBv = bvLitForBits(tag, 32);
+    if (ctx.vcBoundAdtDepth > 0 && isAdtTypeRecursive(ctx, resTy)) {
+        mapInsert(ctx.vcSymTypes, sym, resTy);
+        forEach(computeCompositeAdtDepth(ctx, resTy, fields, vs), d -> {
+            mapInsert(ctx.vcAdtDepths, sym, d);
+            ctx.vcUsedBoundedAdt <- true
+        })
+    };
     let st2 = stWithData(
         st1,
         Cons(SmtDeclConst(sym, SmtBv(32)), st1.stDecls),
@@ -1027,8 +1101,8 @@ def evalTermNode(ctx: VerifyCtx, st: SymState, t: TaggedTerm, emitObs: Bool): (S
                 },
             }
         },
-        TmTuple(es) -> evalConstructComposite(ctx, st, "tup", 0, es, emitObs),
-        TmMakeData(_, tag, fs, _, _) -> evalConstructComposite(ctx, st, "adt", tag, fs, emitObs),
+        TmTuple(es) -> evalConstructComposite(ctx, st, "tup", 0, schemeBody(t.tscm), es, emitObs),
+        TmMakeData(_, tag, fs, _, _) -> evalConstructComposite(ctx, st, "adt", tag, schemeBody(t.tscm), fs, emitObs),
         TmGetTag(e) -> {
             let (st1, ev) = evalTerm(ctx, st, e, emitObs);
             match ev {
@@ -1374,6 +1448,10 @@ def evalIf(
                     } else if (isPureSmtIteType(ctx, resTy)) (stMerged, Some("(ite " + cs + " " + ts + " " + es + ")"))
                     else if (!inQuantifier(ctx) && isModeledValueType(ctx, resTy, Nil)) {
                         let dstSym = freshSym(ctx, "ite_comp");
+                        if (ctx.vcBoundAdtDepth > 0 && isAdtTypeRecursive(ctx, resTy)) {
+                            mapInsert(ctx.vcSymTypes, dstSym, resTy);
+                            forEach(computeJoinedAdtDepth(ctx, resTy, [ts, es]), d -> mapInsert(ctx.vcAdtDepths, dstSym, d))
+                        };
                         let decls0 = Cons(SmtDeclConst(dstSym, SmtBv(32)), stMerged.stDecls);
                         let (decls1, path1c) = addTypeRangeInvariants(ctx, dstSym, resTy, decls0, stMerged.stPath);
                         let stC0 = stWithDeclsAndPath(stMerged, decls1, path1c);
@@ -1471,7 +1549,16 @@ def evalMatch(
             st1.stStrMapKeys
         );
         let armBase = stWithHeapCellsArrs(armBase0, mSt.stDecls, @curCells, @curArrMems, armBase0.stPath, mSt.stUserVars);
+        let patBaseLen = listLen(armBase.stPath);
         let (stPat, patCondOpt) = bindPatternInSym(ctx, armBase, arm.caPat, scrutVal, scrutTy);
+        let patDead = ctx.vcBoundAdtDepth > 0 && patCondOpt == Some("false");
+        if (patDead) {
+            metaSt <- stPat
+        } else {
+        let patAdded = listLen(stPat.stPath) - patBaseLen;
+        if (patAdded > 0) {
+            guardPath <- prependGuardedPrefix(stPat.stPath, patAdded, "true", @guardPath)
+        };
         let stAfterPat = match patCondOpt {
             Some("true") -> stPat,
             Some(pc) -> stWithPath(stPat, pc),
@@ -1561,6 +1648,7 @@ def evalMatch(
             Some(fc) -> prevNegs <- Cons("(not " + fc + ")", @prevNegs),
             None -> hasUnknownPrev <- true,
         }
+        }
     });
 
     let finalMeta = @metaSt;
@@ -1641,6 +1729,11 @@ def evalMatch(
         };
         if (allModeled) {
             let dstSym = freshSym(ctx, "match_comp");
+            let armSyms = listMap(armResults, ((_, _, vOpt)) -> match vOpt { Some(s) -> s, None -> "" });
+            if (ctx.vcBoundAdtDepth > 0 && isAdtTypeRecursive(ctx, resTy)) {
+                mapInsert(ctx.vcSymTypes, dstSym, resTy);
+                forEach(computeJoinedAdtDepth(ctx, resTy, armSyms), d -> mapInsert(ctx.vcAdtDepths, dstSym, d))
+            };
             let decls0 = Cons(SmtDeclConst(dstSym, SmtBv(32)), stOut0.stDecls);
             let (decls1, path1) = addTypeRangeInvariants(ctx, dstSym, resTy, decls0, stOut0.stPath);
             let stMerged0 = foldl(armResults, stWithDeclsAndPath(stOut0, decls1, path1),
@@ -1649,7 +1742,6 @@ def evalMatch(
                     _ -> accSt,
                 }
             );
-            let armSyms = listMap(armResults, ((_, _, vOpt)) -> match vOpt { Some(s) -> s, None -> "" });
             let stMerged = propagateTrustedJoin(ctx, stMerged0, dstSym, armSyms, resTy);
             (stMerged, Some(dstSym))
         } else (stOut0, None)
@@ -3921,14 +4013,26 @@ def evalUserOrUnknownCallDir(
                     && match callee.fsEnsures { Nil -> true, _ -> false }
                     && mapContains(ctx.vcAutoSummaries, nm);
                 let skipUnfoldForAutoSum = ctx.vcInAutoProbe && hasAutoSum;
+                let boundedRecAllowed =
+                    ctx.vcBoundAdtDepth > 0
+                    && !hasMutAlias
+                    && noPassedMut
+                    && hasNoFvs
+                    && !mapContains(ctx.vcFacts.ambient, nm)
+                    && !mapContains(ctx.vcFacts.noUnfold, nm);
                 let canUnfoldStrict =
                     ctx.vcStrictEquivCalls
-                    && !mapContains(ctx.vcBlockedByCycle, nm)
+                    && (!mapContains(ctx.vcBlockedByCycle, nm) || boundedRecAllowed)
                     && !hasMutAlias
                     && noPassedMut
                     && hasNoFvs
                     && !mapContains(ctx.vcFacts.ambient, nm);
-                let canUnfold = (allowPureReflect || canUnfoldStrict) && !skipUnfoldForAutoSum && canExpand(ctx) && !listContainsStr(ctx.vcUnfoldStack, nm);
+                let unfoldStackCnt = countStrInList(ctx.vcUnfoldStack, nm);
+                let recDepthOk = boundAdtCanUnfoldRec(ctx.vcBoundAdtDepth, unfoldStackCnt);
+                let usedBoundedRec =
+                    boundedRecAllowed
+                    && (mapContains(ctx.vcBlockedByCycle, nm) || unfoldStackCnt > 0 || !allowPureReflect);
+                let canUnfold = (allowPureReflect || canUnfoldStrict || boundedRecAllowed) && !skipUnfoldForAutoSum && canExpand(ctx) && recDepthOk;
 
                 // Build optional pure mathematical UF call `(__uf_fn_<lossless> a1 ... ak)` when all params & return
                 // are pure immutable values and body does not read Cell/Array containers.
@@ -4087,6 +4191,7 @@ def evalUserOrUnknownCallDir(
                                     // 1-step definitional unfolding of pure helper body (domain-guarded by `callee.fsRequires`!)
                                     let stdlibUnfoldUnmodeled = cell false;
                                     if (canUnfold) {
+                                        if (usedBoundedRec) ctx.vcUsedBoundedAdt <- true;
                                         ctx.vcUnfoldFuel <- @ctx.vcUnfoldFuel - 1;
                                         let (s0, domOpt) = evalCalleeDomainGuard(@curCallSt);
                                         match domOpt {
@@ -4102,13 +4207,16 @@ def evalUserOrUnknownCallDir(
                                                             forEach(memoKey, key -> mapInsert(ctx.vcUnfoldMemo, key, rsym));
                                                             stWithPath(stUnfRestored, guardImplies(domG, "(= " + rsym + " " + bodyExpr + ")"))
                                                         } else if (isModeledValueType(ctx, retTy, Nil)) {
+                                                            if (ctx.vcBoundAdtDepth > 0 && isAdtTypeRecursive(ctx, retTy)) {
+                                                                forEach(mapGet(ctx.vcAdtDepths, bodyExpr), bd -> mapInsert(ctx.vcAdtDepths, rsym, bd))
+                                                            };
                                                             equateCompositeUnderGuard(ctx, stUnfRestored, domG, rsym, bodyExpr, retTy)
                                                         } else {
-                                                            if (ctx.vcStrictEquivCalls) stdlibUnfoldUnmodeled <- true;
+                                                            if (ctx.vcStrictEquivCalls || usedBoundedRec) stdlibUnfoldUnmodeled <- true;
                                                             stUnfRestored
                                                         },
                                                     None -> {
-                                                        if (ctx.vcStrictEquivCalls
+                                                        if (ctx.vcStrictEquivCalls || usedBoundedRec
                                                             || (isBuiltinStdlibCallee && strStartsWith(nm, "std.math.") && match callee.fsEnsures { Nil -> true, _ -> false })) {
                                                             stdlibUnfoldUnmodeled <- true
                                                         };
@@ -4117,16 +4225,20 @@ def evalUserOrUnknownCallDir(
                                                 }
                                             },
                                         }
-                                    } else if (ctx.vcStrictEquivCalls && !provedGateOk) {
+                                    } else if ((ctx.vcStrictEquivCalls && !provedGateOk) || (usedBoundedRec && !recDepthOk)) {
                                         stdlibUnfoldUnmodeled <- true
                                     };
 
                                     if (@stdlibUnfoldUnmodeled) {
-                                        if (ctx.vcStrictEquivCalls && emitObs) {
+                                        if ((ctx.vcStrictEquivCalls || usedBoundedRec) && emitObs) {
                                             recordUnknown(
                                                 ctx, "unmodeled_callee", sp,
-                                                "helper `" + prettySymbolName(nm) + "` could not be safely unfolded in `--equiv`",
-                                                "unproved or unmodeled callee in `--equiv`"
+                                                if (usedBoundedRec && !recDepthOk)
+                                                    "bounded recursion limit reached unfolding `" + prettySymbolName(nm) + "`"
+                                                else "helper `" + prettySymbolName(nm) + "` could not be safely unfolded in `--equiv`",
+                                                if (usedBoundedRec && !recDepthOk)
+                                                    "bounded recursion limit exceeded"
+                                                else "unproved or unmodeled callee in `--equiv`"
                                             )
                                         };
                                         (@curCallSt, None)
@@ -4135,7 +4247,7 @@ def evalUserOrUnknownCallDir(
                                         // Suppress `ensures` while evaluating a type invariant on a callee whose parameter
                                         // reaches an active invariant ADT to prevent circular self-proofs.
                                         // Under `--equiv` strict mode, NEVER assume `ensures` of an unproved callee.
-                                        let ensList = if (hasMutAlias || calleeReachesActiveInv || (ctx.vcStrictEquivCalls && !provedGateOk)) Nil else callee.fsEnsures;
+                                        let ensList = if (hasMutAlias || calleeReachesActiveInv || usedBoundedRec || (ctx.vcStrictEquivCalls && !provedGateOk)) Nil else callee.fsEnsures;
                                         let needDomGuard =
                                             (!emitObs || ctx.vcInAutoProbe)
                                             && match callee.fsRequires { Nil -> false, _ -> true }
@@ -5108,7 +5220,7 @@ def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
     // arguments and the host stack used by deeply nested optional reflection.
     // The 1 MiB allowance tracks intermediate text, not final solver file
     // size. Required checks still run once optional expansion is exhausted.
-    ctx.vcUnfoldFuel <- 1024;
+    ctx.vcUnfoldFuel <- if (ctx.vcBoundAdtDepth > 0) 4096 else 1024;
     ctx.vcAssumeDepth <- 0;
     ctx.vcExprBytes <- 1048576;
     let decls = cell Nil;
@@ -5246,7 +5358,10 @@ def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
             locSorts <- assocSet(@locSorts, loc, eSort);
             cells <- assocSet(@cells, loc, cSym)
         } else {
-            match smtRepSortForType(ctx, pty) {
+            let paramRecBad = ctx.vcBoundAdtDepth > 0 && (isAdtTypeRecursive(ctx, pty) || !isTypeRegularForBounded(ctx, pty)) && !isModeledValueType(ctx, pty, Nil);
+            if (paramRecBad) {
+                vars <- assocSet(@vars, pvd.vname, SymUnmodeled)
+            } else match smtRepSortForType(ctx, pty) {
                 Some(sort) -> {
                     let pSym = freshSym(ctx, pvd.vname);
                     let decls0 = Cons(SmtDeclConst(pSym, sort), @decls);
@@ -5379,6 +5494,7 @@ pub def verifyCoreProgramWithOptionsJsonSink(
     protocolInduction: Bool,
     protocolCheckVacuity: Bool,
     floatModel: FloatModel,
+    boundAdtDepth: Int,
     equivPairs: List (String, String),
     emitLeanDir: Option String,
     checkLeanLock: Bool
@@ -5387,6 +5503,8 @@ pub def verifyCoreProgramWithOptionsJsonSink(
         checkLeanProofLock(prog, entryFile, scopeDirs, jsonOut)
     } else if (match equivPairs { Cons(_, _) -> true, Nil -> false } && protocolMode) {
         Err("`--equiv` cannot be combined with `--protocol`")
+    } else if (boundAdtDepth > 0 && protocolMode) {
+        Err("`--bound-adt` cannot be combined with `--protocol`")
     } else {
     let pm = newVerifyPathMatcher();
     let hasMarked = scopeHasMarkedVerifiedFn(pm, prog, entryFile, scopeDirs);
@@ -5415,7 +5533,7 @@ pub def verifyCoreProgramWithOptionsJsonSink(
         let blocked = blockedByRecursion(facts, _ -> false);
         let equivCtx = newVerifyCtx(
             prog, specs, adtMaps, callGraph, facts,
-            mapNew(), None, blocked, session, timeoutMs, checkImplicit, floatModel, None
+            mapNew(), None, blocked, session, timeoutMs, checkImplicit, floatModel, boundAdtDepth, None
         );
         runEquivVerify(
             equivCtx, prog, specs, equivPairs, entryFile, jsonOut, jsonSink,
@@ -5435,7 +5553,7 @@ pub def verifyCoreProgramWithOptionsJsonSink(
         let blocked = blockedByRecursion(facts, _ -> false);
         let protoCtx = newVerifyCtx(
             prog, specs, adtMaps, callGraph, facts,
-            mapNew(), None, blocked, session, timeoutMs, checkImplicit, floatModel, None
+            mapNew(), None, blocked, session, timeoutMs, checkImplicit, floatModel, 0, None
         );
         runProtocolVerifyFull(
             protoCtx, specs, listRev(@initSelectedRev), entryFile,
@@ -5484,7 +5602,7 @@ pub def verifyCoreProgramWithOptionsJsonSink(
                     && !mapContains(facts.noUnfold, gnm)) {
                     let preCtx = newVerifyCtx(
                         prog, specs, adtMaps, callGraph, facts,
-                        mapNew(), None, initiallyBlocked, session, timeoutMs, true, floatModel, None
+                        mapNew(), None, initiallyBlocked, session, timeoutMs, true, floatModel, 0, None
                     );
                     verifySingleFn(preCtx, gsp);
                     flushPendingObligations(preCtx);
@@ -5500,12 +5618,13 @@ pub def verifyCoreProgramWithOptionsJsonSink(
     let blockedByCycle = blockedByRecursion(facts, nm -> mapContains(recCandOk, nm));
     let ctx0 = newVerifyCtx(
         prog, specs, adtMaps, callGraph, facts,
-        mapNew(), None, blockedByCycle, session, timeoutMs, checkImplicit, floatModel, @preErr
+        mapNew(), None, blockedByCycle, session, timeoutMs, checkImplicit, floatModel, boundAdtDepth, @preErr
     );
     let userFns = listRev(@userFnsRev);
-    let autoSums = match @preErr {
-        Some(_) -> mapNew(),
-        None -> inferPrivateAutoSummaries(
+    let autoSums = match (@preErr, boundAdtDepth > 0) {
+        (Some(_), _) -> mapNew(),
+        (_, true) -> mapNew(),
+        (None, false) -> inferPrivateAutoSummaries(
             ctx0, prog, listMap(userFns, (sp: FnSpec) -> sp.fsName), evalTerm, evalContractTerm
         ),
     };
@@ -5523,8 +5642,16 @@ pub def verifyCoreProgramWithOptionsJsonSink(
             Some("add a concrete call site or an `Int` instance for its Concept constraints"), Nil
         )
     );
-    eachWhileNoErr(userFns, ctx.vcSolverErr, (sp: FnSpec) -> verifySingleFn(ctx, sp));
-    flushPendingObligations(ctx);
+    eachWhileNoErr(userFns, ctx.vcSolverErr, (sp: FnSpec) -> {
+        if (boundAdtDepth > 0) {
+            ctx.vcUsedBoundedAdt <- false;
+            verifySingleFn(ctx, sp);
+            flushPendingObligations(ctx)
+        } else {
+            verifySingleFn(ctx, sp)
+        }
+    });
+    if (boundAdtDepth <= 0) flushPendingObligations(ctx);
 
     match @ctx.vcSolverErr {
         Some(e) -> Err(e),
@@ -5555,10 +5682,12 @@ pub def verifyCoreProgramWithOptionsJsonSink(
             };
             let leanEmitted = listRev(@leanEmittedRev);
             let provedCnt = cell 0;
+            let provedBoundedCnt = cell 0;
             let failedCnt = cell 0;
             let unknownCnt = cell 0;
             forEach(results, (ob: ObResult) -> match ob.obStatus {
                 ObProved -> provedCnt <- @provedCnt + 1,
+                ObProvedBounded -> provedBoundedCnt <- @provedBoundedCnt + 1,
                 ObFailed -> failedCnt <- @failedCnt + 1,
                 ObUnknown -> unknownCnt <- @unknownCnt + 1,
             });
@@ -5665,6 +5794,7 @@ pub def verifyCoreProgramWithOptionsJsonSink(
 
                 // Per-function summary rollup
                 let fnProved: Map String Int = mapNew();
+                let fnProvedBounded: Map String Int = mapNew();
                 let fnFailed: Map String Int = mapNew();
                 let fnUnknown: Map String Int = mapNew();
                 forEach(results, (ob: ObResult) -> {
@@ -5674,15 +5804,17 @@ pub def verifyCoreProgramWithOptionsJsonSink(
                     };
                     match ob.obStatus {
                         ObProved -> bumpMap(fnProved),
+                        ObProvedBounded -> bumpMap(fnProvedBounded),
                         ObFailed -> bumpMap(fnFailed),
                         ObUnknown -> bumpMap(fnUnknown),
                     }
                 });
                 let mkFnSummary = (fnNm: String, sp: Span) -> {
                     let p = match mapGet(fnProved, fnNm) { Some(c) -> c, None -> 0 };
+                    let b = match mapGet(fnProvedBounded, fnNm) { Some(c) -> c, None -> 0 };
                     let f = match mapGet(fnFailed, fnNm) { Some(c) -> c, None -> 0 };
                     let u = match mapGet(fnUnknown, fnNm) { Some(c) -> c, None -> 0 };
-                    let st = if (f > 0) ObFailed else if (u > 0) ObUnknown else ObProved;
+                    let st = if (f > 0) ObFailed else if (u > 0) ObUnknown else if (b > 0) ObProvedBounded else ObProved;
                     let (ln, col) = diagSpanLineCol(sp);
                     let fpath = match diagGetFile(sp.fileId) { Some(sf) -> sf.sfPath, None -> entryFile };
                     VObj([
@@ -5693,6 +5825,7 @@ pub def verifyCoreProgramWithOptionsJsonSink(
                         ("status", VStr(obStatusStr(st))),
                         ("verdict", VStr(obVerdictStr(st))),
                         ("proved", VInt(p)),
+                        ("proved_bounded", VInt(b)),
                         ("failed", VInt(f)),
                         ("unknown", VInt(u)),
                     ])
@@ -5764,7 +5897,7 @@ pub def verifyCoreProgramWithOptionsJsonSink(
                         },
                         Nil -> (),
                     };
-                    if (ob.obStatus != ObProved) {
+                    if (ob.obStatus != ObProved && ob.obStatus != ObProvedBounded) {
                         match buildSuggestedAction(ob) {
                             Some(act) -> fields <- listAppend(@fields, [("suggested_action", act)]),
                             None -> (),
@@ -5777,8 +5910,10 @@ pub def verifyCoreProgramWithOptionsJsonSink(
                     ("fn_summaries", VArr(fnSummaries)),
                     ("unknown", VInt(@unknownCnt)),
                     ("failed", VInt(@failedCnt)),
+                    ("proved_bounded", VInt(@provedBoundedCnt)),
                     ("proved", VInt(@provedCnt)),
                     ("functions", VInt(totalFnCnt)),
+                    ("bound_adt", VInt(boundAdtDepth)),
                     ("float_model", VStr(floatModelStr(floatModel))),
                     ("file", VStr(entryFile)),
                     ("ok", VBool(okAll)),
@@ -5810,16 +5945,26 @@ pub def verifyCoreProgramWithOptionsJsonSink(
                     printLn(prefix + em.leeLeanFile + " (fn: " + em.leeFn + ", ir_hash: " + em.leeIrHash + ", theorem: " + em.leeTheorem + ")" + suffix)
                 });
                 let fmSuffix = if (floatModel == FmReal) ", float-model=real" else "";
+                let baSuffix = if (boundAdtDepth > 0) ", bound-adt=" + intToStr(boundAdtDepth) else "";
                 if (okAll) {
-                    printLn(
-                        "VERIFIED: " + entryFile
-                        + " (" + intToStr(totalFnCnt) + " functions, "
-                        + intToStr(@provedCnt) + " obligations proved" + fmSuffix + ")"
-                    );
+                    if (@provedBoundedCnt > 0) {
+                        printLn(
+                            "VERIFIED (BOUNDED, depth<=" + intToStr(boundAdtDepth) + "): " + entryFile
+                            + " (" + intToStr(totalFnCnt) + " functions, "
+                            + intToStr(@provedCnt) + " proved, "
+                            + intToStr(@provedBoundedCnt) + " proved_bounded" + fmSuffix + baSuffix + ")"
+                        )
+                    } else {
+                        printLn(
+                            "VERIFIED: " + entryFile
+                            + " (" + intToStr(totalFnCnt) + " functions, "
+                            + intToStr(@provedCnt) + " obligations proved" + fmSuffix + baSuffix + ")"
+                        )
+                    };
                     Ok(0)
                 } else {
                     forEach(results, (ob: ObResult) -> {
-                        if (ob.obStatus != ObProved) {
+                        if (ob.obStatus != ObProved && ob.obStatus != ObProvedBounded) {
                             let diagStr = match ob.obHint {
                                 Some(h) -> formatSpanDiagHint("verify", ob.obSpan, ob.obMsg, h),
                                 None -> formatSpanDiag("verify", ob.obSpan, ob.obMsg),
@@ -5827,11 +5972,12 @@ pub def verifyCoreProgramWithOptionsJsonSink(
                             printLn(diagStr)
                         }
                     });
+                    let pbPart = if (@provedBoundedCnt > 0) ", " + intToStr(@provedBoundedCnt) + " proved_bounded" else "";
                     printLn(
                         "FAILED: " + entryFile
-                        + " (" + intToStr(@provedCnt) + " proved, "
+                        + " (" + intToStr(@provedCnt) + " proved" + pbPart + ", "
                         + intToStr(@failedCnt) + " failed, "
-                        + intToStr(@unknownCnt) + " unknown" + fmSuffix + ")"
+                        + intToStr(@unknownCnt) + " unknown" + fmSuffix + baSuffix + ")"
                     );
                     Ok(1)
                 }
@@ -5860,7 +6006,7 @@ pub def verifyCoreProgramWithOptions(
 ): Result Int String =
     verifyCoreProgramWithOptionsJsonSink(
         prog, entryFile, scopeDirs, jsonOut, None, session, timeoutMs,
-        checkImplicit, fnFilters, verifyAll, protocolMode, protocolSteps, true, false, true, FmIeee, Nil, emitLeanDir, checkLeanLock
+        checkImplicit, fnFilters, verifyAll, protocolMode, protocolSteps, true, false, true, FmIeee, 0, Nil, emitLeanDir, checkLeanLock
     )
 
 pub def verifyCoreProgramWithScopes(
@@ -5987,10 +6133,10 @@ pub def computeVerifiedSafeFns(
     let optAutoSumsCell: Cell (Map String AutoFnSummary) = cell (mapNew());
     let runVerifyOne = (sp: FnSpec) -> {
         let ctx = ctxWithAutoSummaries(
-            // Compiler optimizations (`--verified-opt`) are strictly locked to exact IEEE-754 semantics.
+            // Compiler optimizations (`--verified-opt`) are strictly locked to exact IEEE-754 semantics and unbounded proofs.
             newVerifyCtx(
                 prog, specs, adtMaps, callGraph, facts,
-                aliasRiskCallees, Some(provedMap), @blocked, session, timeoutMs, true, FmIeee, None
+                aliasRiskCallees, Some(provedMap), @blocked, session, timeoutMs, true, FmIeee, 0, None
             ),
             @optAutoSumsCell
         );
@@ -6018,7 +6164,7 @@ pub def computeVerifiedSafeFns(
         None -> {
             let optAutoBaseCtx = newVerifyCtx(
                 prog, specs, adtMaps, callGraph, facts,
-                aliasRiskCallees, Some(provedMap), @blocked, session, timeoutMs, true, FmIeee, None
+                aliasRiskCallees, Some(provedMap), @blocked, session, timeoutMs, true, FmIeee, 0, None
             );
             optAutoSumsCell <- inferPrivateAutoSummaries(
                 optAutoBaseCtx, prog, listMap(allEligible, (sp: FnSpec) -> sp.fsName), evalTerm, evalContractTerm
@@ -6117,7 +6263,7 @@ pub def computeVerifiedSafeFns(
             // OR implicit non-aliasing preconditions on mutable parameters (Iron Law 1 + V2 + W2)
             let aliasCtx = newVerifyCtx(
                 prog, specs, adtMaps, callGraph, facts,
-                aliasRiskCallees, None, @blocked, session, 100, true, FmIeee, None
+                aliasRiskCallees, None, @blocked, session, 100, true, FmIeee, 0, None
             );
             let fnHasImplicitAliasPrecond = (params: List VarDecl) -> {
                 let mutCnt = cell 0;

@@ -77,6 +77,7 @@ pub data FnSpec {
 }
 pub data ObStatus {
     ObProved,
+    ObProvedBounded,
     ObFailed,
     ObUnknown,
 }
@@ -85,15 +86,59 @@ instance Eq ObStatus
 
 pub def obStatusStr(st: ObStatus): String = match st {
     ObProved -> "proved",
+    ObProvedBounded -> "proved_bounded",
     ObFailed -> "failed",
     ObUnknown -> "unknown",
 }
 
 pub def obVerdictStr(st: ObStatus): String = match st {
     ObProved -> "proved",
+    ObProvedBounded -> "proved_bounded",
     ObFailed -> "refuted",
     ObUnknown -> "unknown",
 }
+
+pub verified def isValidBoundAdtDepth(d: Int): Bool
+    ensures r -> r == (d >= 1 && d <= 8)
+= d >= 1 && d <= 8
+
+pub verified def adtChildRemainingDepth(parentDepth: Int, isRecField: Bool): Int
+    requires parentDepth >= 0 && parentDepth <= 16
+    ensures r -> (isRecField ==> (if (parentDepth > 0) r == parentDepth - 1 else r == 0))
+    ensures r -> (!isRecField ==> r == parentDepth)
+    ensures r -> r >= 0 && r <= parentDepth
+= if (isRecField) (if (parentDepth > 0) parentDepth - 1 else 0) else parentDepth
+
+pub verified def boundAdtMaxRecUnfolds(boundDepth: Int): Int
+    requires boundDepth >= 0 && boundDepth <= 16
+    ensures r -> (boundDepth == 0 ==> r == 1)
+    ensures r -> (boundDepth > 0 ==> r == boundDepth + 1)
+    ensures r -> r >= 1 && r <= 17
+= if (boundDepth <= 0) 1 else boundDepth + 1
+
+pub verified def boundAdtCanUnfoldRec(boundDepth: Int, stackCount: Int): Bool
+    requires boundDepth >= 0 && boundDepth <= 16
+    requires stackCount >= 0
+    ensures r -> (boundDepth == 0 ==> r == (stackCount == 0))
+    ensures r -> (r ==> stackCount < boundAdtMaxRecUnfolds(boundDepth))
+= stackCount < boundAdtMaxRecUnfolds(boundDepth)
+
+pub verified def boundAdtFinalStatus(status: ObStatus, usedBounded: Bool): ObStatus
+    ensures r -> ((status == ObProved && usedBounded) ==> r == ObProvedBounded)
+    ensures r -> ((status == ObProved && !usedBounded) ==> r == ObProved)
+    ensures r -> (status == ObFailed ==> r == ObFailed)
+    ensures r -> (status == ObUnknown ==> r == ObUnknown)
+    ensures r -> (usedBounded ==> r != ObProved)
+= match status {
+    ObProved -> if (usedBounded) ObProvedBounded else ObProved,
+    other -> other,
+}
+
+pub verified def boundAdtArmIsLive(hasDepthZero: Bool, isLeafVariant: Bool): Bool
+    ensures r -> ((hasDepthZero && !isLeafVariant) ==> !r)
+    ensures r -> (!hasDepthZero ==> r)
+    ensures r -> (isLeafVariant ==> r)
+= !hasDepthZero || isLeafVariant
 
 pub data ObResult {
     obFn: String,
@@ -282,6 +327,9 @@ pub data VerifyCtx {
     vcTimeoutMs: Int,
     vcCheckImplicit: Bool,
     vcFloatModel: FloatModel,
+    vcBoundAdtDepth: Int,
+    vcUsedBoundedAdt: Cell Bool,
+    vcAdtDepths: Map String Int,
     vcStrictEquivCalls: Bool,
     vcInAutoProbe: Bool,
     vcAutoSummaries: Map String AutoFnSummary,
@@ -342,6 +390,9 @@ def ctxUpdateScope(
     vcLastJumped: ctx.vcLastJumped,
     vcSolver: ctx.vcSolver, vcTimeoutMs: ctx.vcTimeoutMs, vcCheckImplicit: ctx.vcCheckImplicit,
     vcFloatModel: ctx.vcFloatModel,
+    vcBoundAdtDepth: ctx.vcBoundAdtDepth,
+    vcUsedBoundedAdt: ctx.vcUsedBoundedAdt,
+    vcAdtDepths: ctx.vcAdtDepths,
     vcStrictEquivCalls: ctx.vcStrictEquivCalls,
     vcInAutoProbe: ctx.vcInAutoProbe, vcAutoSummaries: ctx.vcAutoSummaries,
     vcNextSym: ctx.vcNextSym, vcSymTypes: ctx.vcSymTypes, vcHideUserVars: ctx.vcHideUserVars, vcPendingObsRev: ctx.vcPendingObsRev,
@@ -369,6 +420,9 @@ pub def ctxHideUserVars(ctx: VerifyCtx): VerifyCtx =
         vcActiveInvAdts: ctx.vcActiveInvAdts, vcJoins: ctx.vcJoins, vcLastJumped: ctx.vcLastJumped,
         vcSolver: ctx.vcSolver, vcTimeoutMs: ctx.vcTimeoutMs, vcCheckImplicit: ctx.vcCheckImplicit,
         vcFloatModel: ctx.vcFloatModel,
+        vcBoundAdtDepth: ctx.vcBoundAdtDepth,
+        vcUsedBoundedAdt: ctx.vcUsedBoundedAdt,
+        vcAdtDepths: ctx.vcAdtDepths,
         vcStrictEquivCalls: ctx.vcStrictEquivCalls,
         vcInAutoProbe: ctx.vcInAutoProbe, vcAutoSummaries: ctx.vcAutoSummaries,
         vcNextSym: ctx.vcNextSym, vcSymTypes: ctx.vcSymTypes, vcHideUserVars: true,
@@ -1686,7 +1740,7 @@ pub def decodeModelValueForType(
         Some(v) -> Some((match mapGet(symTypes, smtSym) { Some(ts) -> ts, None -> "unknown" }, v)),
         None -> None,
     };
-    if (depth > 6) fallbackScalar()
+    if (depth > 8) fallbackScalar()
     else match ty {
         TyTuple(ts) -> {
             let baseSym = sanitizeSmtIdent(smtSym) + "_c0_f";
@@ -1909,6 +1963,7 @@ pub def recordObResult(
 ): Void = {
     let reason = match status {
         ObProved -> "proved",
+        ObProvedBounded -> "bounded_adt_exhaustive",
         ObFailed ->
             if (kind == "aliasing") "mutable_aliasing"
             else if (kind == "decreases") "missing_decreases"
@@ -1932,8 +1987,11 @@ def recordAnswer(ctx: VerifyCtx, po: PendingOb, logic: String, answer: Answer, e
     match answer {
         InvocationError(e) -> ctx.vcSolverErr <- Some(e),
         Unsat -> {
-            publishProof(entry);
-            recordObResultEx(ctx, po.poFn, po.poKind, ObProved, po.poSpan, po.poMsg, None, Nil, Nil, "proved", Some(logic))
+            let usedB = @ctx.vcUsedBoundedAdt;
+            let stOut = boundAdtFinalStatus(ObProved, usedB);
+            if (stOut == ObProved) publishProof(entry);
+            let reason = if (stOut == ObProvedBounded) "bounded_adt_exhaustive" else "proved";
+            recordObResultEx(ctx, po.poFn, po.poKind, stOut, po.poSpan, po.poMsg, None, Nil, Nil, reason, Some(logic))
         },
         Unknown -> recordObResultEx(ctx, po.poFn, po.poKind, ObUnknown, po.poSpan, po.poMsg,
             Some("SMT solver returned unknown or timed out"), Nil, Nil, "solver_unknown_or_timeout", Some(logic)),
@@ -1968,7 +2026,7 @@ pub def flushPendingObligations(ctx: VerifyCtx): Void = {
                 let st = po.poSt;
                 let (logic, body, extra) = pruneObligationSmt(listRev(st.stDecls), listRev(st.stPath), po.poGoal, st.stUserVars);
                 let bin = selectSolver(ctx.vcSolver, logic);
-                let entry = proofEntry(ctx.vcSolver, bin, ctx.vcTimeoutMs, logic, body);
+                let entry = if (ctx.vcBoundAdtDepth > 0) None else proofEntry(ctx.vcSolver, bin, ctx.vcTimeoutMs, logic, body);
                 let hit = hasProof(entry);
                 if (!hit) pending <- Cons(Query {
                     index: @idx, logic: logic, bin: bin, body: body, modelDecls: extra,
