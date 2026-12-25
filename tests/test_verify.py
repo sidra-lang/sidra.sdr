@@ -1130,7 +1130,8 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                     "slotOnLifetimeStart", "slotOnLifetimeEnd",
                     "slotCheckAccess", "slotCheckExit",
                     "dynOnAlloca", "dynOnRestore",
-                    "saveOnStackSave", "saveOnStackRestore", "saveCheckExit",
+                    "saveOnStackSave", "saveOnStackRestore", "saveCheckExit", "saveOnOuterRestore",
+                    "mustAliasValid", "mustAliasWrite", "mustAliasJoin",
                 ],
             ),
         ]
@@ -1268,6 +1269,11 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                 "tv_restore_keeps_dyn_live",
                 "dynKind: if (s.dynKind == SkLive) SkEnded else s.dynKind,\n    dynLiveSize: 0,",
                 "dynKind: s.dynKind,\n    dynLiveSize: s.dynLiveSize,",
+            ),
+            (
+                "tv_non_lifo_outer_restore",
+                "def protocolStep_outerStackRestore(s: TvProtoState): TvProtoState\n    requires !s.exitedClean\n        && s.outerSave == SpSaved\n        && s.innerSave != SpSaved",
+                "def protocolStep_outerStackRestore(s: TvProtoState): TvProtoState\n    requires !s.exitedClean\n        && s.outerSave == SpSaved",
             ),
             (
                 "tv_access_after_end",

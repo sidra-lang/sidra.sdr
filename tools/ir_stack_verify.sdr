@@ -32,17 +32,19 @@ use sys.env.{argCount, argAt}
 use sys.proc.exit
 use ir_stack_verify.kernel.{
     SlotKind, SkBottom, SkUninit, SkLive, SkEnded, SkConflict,
-    SlotState, slotStateEq, slotStateWellFormed, slotBottom, slotUninit, slotEnded, slotConflict,
+    SlotState, slotStateEq, slotStateWellFormed, slotBottom, slotUninit,
     slotStateRank,
     SaveState, SpBottom, SpUninit, SpSaved, SpRestored, SpConflict, saveStateRank,
     TransErr, ErrOk, ErrSizeTooLarge, ErrSizeMismatch, ErrDoubleStart,
     ErrEndWithoutStart, ErrDoubleEnd, ErrUseBeforeStart, ErrUseAfterEnd,
     ErrConflictState, ErrLeakAtExit, ErrRestoreWithoutSave, ErrDoubleRestore,
-    ErrSaveLeakInLoop, ErrSaveLeakAtExit, ErrDynAllocaLeakInLoop,
+    ErrSaveLeakInLoop, ErrSaveLeakAtExit, ErrDynAllocaLeakInLoop, ErrOutOfOrderRestore,
     alignUpLp64, intTypeStoreBytes, intTypeAbiAlign, structFieldNextOffset,
     arrayAllocBytes, slotStateJoin, saveStateJoin,
     slotOnLifetimeStart, slotOnLifetimeEnd, slotCheckAccess, slotCheckExit,
-    dynOnAlloca, dynOnRestore, saveOnStackSave, saveOnStackRestore, saveCheckExit
+    dynOnAlloca, dynOnRestore, saveOnStackSave, saveOnStackRestore,
+    saveCheckExit, saveOnOuterRestore,
+    mustAliasValid, mustAliasWrite, mustAliasJoin
 }
 
 // ============================================================================
@@ -469,11 +471,14 @@ def isCallOrInvoke(s: String): Bool =
     || strStartsWith(s, "invoke ")
 
 // Extract `@callee` symbol name from a direct `call` / `invoke` instruction RHS, if any.
+// Skips parenthesized return attributes / type modifiers (e.g. `dereferenceable(4)`,
+// `align(8)`, `addrspace(1)`) at top level, stopping on indirect `%fn(...)` or inline `asm`.
 def extractCallTarget(rhs: String): Option String = {
     if (!isCallOrInvoke(rhs)) None
     else {
         let n = strLen(rhs);
         let inQuote = cell false;
+        let parenDepth = cell 0;
         let i = cell 0;
         let res: Cell (Option String) = cell None;
         let done = cell false;
@@ -482,15 +487,37 @@ def extractCallTarget(rhs: String): Option String = {
             if (b == 34) {
                 inQuote <- !@inQuote;
                 i <- @i + 1
-            } else if (!@inQuote && b == 40) {
-                // Reached call argument list without seeing `@name` -> indirect call or inline asm
-                done <- true
-            } else if (!@inQuote && b == 64) {
-                let (nm, nxt) = readLlvmIdent(rhs, @i);
-                let p = skipSpaces(rhs, nxt);
-                if (strLen(nm) > 0 && p < n && strByteAt(rhs, p) == 40) {
-                    res <- Some(nm);
+            } else if (!@inQuote) {
+                if (b == 40) {
+                    parenDepth <- @parenDepth + 1;
+                    i <- @i + 1
+                } else if (b == 41) {
+                    if (@parenDepth > 0) parenDepth <- @parenDepth - 1;
+                    i <- @i + 1
+                } else if (@parenDepth == 0 && b == 97 && @i + 3 < n
+                    && strByteAt(rhs, @i + 1) == 115 && strByteAt(rhs, @i + 2) == 109
+                    && (strByteAt(rhs, @i + 3) == 32 || strByteAt(rhs, @i + 3) == 34)
+                    && (@i == 0 || !isIdentChar(strByteAt(rhs, @i - 1)))) {
+                    // Inline `asm` call
                     done <- true
+                } else if (@parenDepth == 0 && b == 37) {
+                    let (nm, nxt) = readLlvmIdent(rhs, @i);
+                    let p = skipSpaces(rhs, nxt);
+                    if (strLen(nm) > 0 && p < n && strByteAt(rhs, p) == 40) {
+                        // Indirect call through `%fn(...)`
+                        done <- true
+                    } else {
+                        i <- if (nxt > @i) nxt else @i + 1
+                    }
+                } else if (@parenDepth == 0 && b == 64) {
+                    let (nm, nxt) = readLlvmIdent(rhs, @i);
+                    let p = skipSpaces(rhs, nxt);
+                    if (strLen(nm) > 0 && p < n && strByteAt(rhs, p) == 40) {
+                        res <- Some(nm);
+                        done <- true
+                    } else {
+                        i <- if (nxt > @i) nxt else @i + 1
+                    }
                 } else {
                     i <- @i + 1
                 }
@@ -501,6 +528,9 @@ def extractCallTarget(rhs: String): Option String = {
         @res
     }
 }
+
+def isVoidRet(ins: String): Bool =
+    ins == "ret void" || strStartsWith(ins, "ret void,") || strStartsWith(ins, "ret void ")
 
 // Extract all branch target label names (`label %foo` / `label%foo`) from a terminator.
 def extractBranchLabels(term: String): Vec String = {
@@ -530,29 +560,36 @@ def extractBranchLabels(term: String): Vec String = {
     out
 }
 
-// Check if a GEP instruction has exclusively literal zero indices (`0`).
+// Check if a GEP instruction has exclusively literal zero indices (`0`),
+// ignoring trailing metadata attachments such as `, !dbg !12`.
 def isZeroOffsetGep(rhs: String): Bool = {
     let parts = splitTopLevelComma(rhs);
     if (vecLen(parts) < 3) false
     else {
         let allZero = cell true;
+        let seenIdx = cell 0;
         let i = cell 2;
         while (@i < vecLen(parts) && @allZero) {
             let p = strTrim(vecAt(parts, @i));
-            // Form: `i32 0` or `i64 0`
-            let sp = findSubstring(p, " ", 0);
-            if (sp < 0) allZero <- false
-            else {
-                let valStr = strTrim(strSlice(p, sp + 1, strLen(p)));
-                if (valStr != "0") allZero <- false
+            if (strStartsWith(p, "!")) {
+                ()
+            } else {
+                seenIdx <- @seenIdx + 1;
+                // Form: `i32 0` or `i64 0`
+                let sp = findSubstring(p, " ", 0);
+                if (sp < 0) allZero <- false
+                else {
+                    let valStr = strTrim(strSlice(p, sp + 1, strLen(p)));
+                    if (valStr != "0") allZero <- false
+                }
             };
             i <- @i + 1
         };
-        @allZero
+        @allZero && @seenIdx > 0
     }
 }
 
-// Parse `alloca <type> [, <intTy> <count>] [, align <N>] [, addrspace(<M>)]`.
+// Parse `alloca <type> [, <intTy> <count>] [, align <N>] [, addrspace(<M>)] [, !<meta> ...]`.
 // Returns `(elemTypeStr, isDynamicCount, constCount)`.
 def parseAllocaSpec(rhs: String): (String, Bool, Int) = {
     let rest0 = strTrim(strSlice(rhs, 6, strLen(rhs)));
@@ -566,7 +603,7 @@ def parseAllocaSpec(rhs: String): (String, Bool, Int) = {
         let i = cell 1;
         while (@i < vecLen(parts)) {
             let p = vecAt(parts, @i);
-            if (strStartsWith(p, "align ") || strStartsWith(p, "addrspace")) {
+            if (strStartsWith(p, "align ") || strStartsWith(p, "addrspace") || strStartsWith(p, "!")) {
                 ()
             } else {
                 // Element count operand: `<intTy> <numOrReg>`
@@ -603,6 +640,7 @@ def errCodeName(e: TransErr): String = match e {
     ErrSaveLeakInLoop -> "stacksave-leak-in-loop",
     ErrSaveLeakAtExit -> "stacksave-leak-at-exit",
     ErrDynAllocaLeakInLoop -> "dynamic-alloca-leak-in-loop",
+    ErrOutOfOrderRestore -> "stackrestore-out-of-order",
 }
 
 def slotStateStr(s: SlotState): String = match s.skKind {
@@ -659,6 +697,114 @@ def getOrCreateIntSet(m: Map String (Vec Int), key: String): Vec Int =
             v
         },
     }
+
+def lookupMustAlias(m: Map String Int, key: String): Int =
+    match mapGet(m, key) {
+        Some(v) if (mustAliasValid(v)) -> v,
+        _ -> -1,
+    }
+
+def joinMustAliasMap(m: Map String Int, key: String, incoming: Int): Bool = {
+    let prev = lookupMustAlias(m, key);
+    let safeIn = if (mustAliasValid(incoming)) incoming else -2;
+    let nxt = mustAliasJoin(prev, safeIn);
+    if (nxt != prev) {
+        mapInsert(m, key, nxt);
+        true
+    } else false
+}
+
+def writeMustAliasSlot(slots: Vec Int, slotIdx: Int, incoming: Int): Bool = {
+    let prev = vecAt(slots, slotIdx);
+    let safePrev = if (mustAliasValid(prev)) prev else -2;
+    let safeIn = if (mustAliasValid(incoming)) incoming else -2;
+    let nxt = mustAliasWrite(safePrev, safeIn);
+    if (nxt != prev) {
+        vecSet(slots, slotIdx, nxt);
+        true
+    } else false
+}
+
+// Extract top-level comma-separated argument strings of a direct `@callee(...)` call.
+def extractCallArgs(ins: String, callee: String): Vec String = {
+    let cPos = findSubstring(ins, callee, 0);
+    if (cPos < 0) vecNew()
+    else {
+        let lp = findSubstring(ins, "(", cPos + strLen(callee));
+        if (lp < 0) vecNew()
+        else {
+            let n = strLen(ins);
+            let depth = cell 1;
+            let inQuote = cell false;
+            let i = cell (lp + 1);
+            let rp = cell -1;
+            while (@i < n && @rp < 0) {
+                let b = strByteAt(ins, @i);
+                if (b == 34) {
+                    inQuote <- !@inQuote
+                } else if (!@inQuote) {
+                    if (b == 40) depth <- @depth + 1
+                    else if (b == 41) {
+                        depth <- @depth - 1;
+                        if (@depth == 0) rp <- @i
+                    }
+                };
+                i <- @i + 1
+            };
+            if (@rp > lp) splitTopLevelComma(strSlice(ins, lp + 1, @rp))
+            else vecNew()
+        }
+    }
+}
+
+// Extract the value-expression portion of each `[ <val>, %lbl ]` arm of a `phi` instruction.
+def extractPhiArmValues(rhs: String): Vec String = {
+    let out: Vec String = vecNew();
+    let n = strLen(rhs);
+    let i = cell 0;
+    while (@i < n) {
+        let lb = findSubstring(rhs, "[", @i);
+        if (lb < 0) {
+            i <- n
+        } else {
+            let depth = cell 1;
+            let inQuote = cell false;
+            let j = cell (lb + 1);
+            let rb = cell -1;
+            while (@j < n && @rb < 0) {
+                let b = strByteAt(rhs, @j);
+                if (b == 34) inQuote <- !@inQuote
+                else if (!@inQuote) {
+                    if (b == 91) depth <- @depth + 1
+                    else if (b == 93) {
+                        depth <- @depth - 1;
+                        if (@depth == 0) rb <- @j
+                    }
+                };
+                j <- @j + 1
+            };
+            if (@rb > lb) {
+                let inner = strSlice(rhs, lb + 1, @rb);
+                let parts = splitTopLevelComma(inner);
+                if (vecLen(parts) >= 1) vecPush(out, vecAt(parts, 0));
+                i <- @rb + 1
+            } else {
+                i <- n
+            }
+        }
+    };
+    out
+}
+
+// Evaluate a single value operand string against a must-alias map:
+// returns the unique ID (`>= 0`) iff the operand is a single SSA reg with ID `>= 0`, else `-2`.
+def evalOperandMustAlias(operandStr: String, m: Map String Int): Int = {
+    let regs = collectSsaRegs(operandStr);
+    if (vecLen(regs) == 1) {
+        let v = lookupMustAlias(m, vecAt(regs, 0));
+        if (v >= 0) v else -2
+    } else -2
+}
 
 // ============================================================================
 // Per-Function CFG Representation & Verification
@@ -722,12 +868,14 @@ def verifyFunction(
     let blocks: Vec BasicBlock = vecNew();
     let blkIdxMap: Map String Int = mapNew();
 
-    // Parse body lines into basic blocks (joining multiline `switch ... [ ... ]`)
+    // Parse body lines into basic blocks (joining multiline `switch ... [ ... ]` and `invoke ... unwind label ...`)
     let curName = cell "";
     let curInsns: Cell (Vec String) = cell vecNew();
     let hasCur = cell false;
     let pendingSwitch = cell "";
     let inSwitch = cell false;
+    let pendingInvoke = cell "";
+    let inInvoke = cell false;
 
     let pos = cell span.fsStart;
     // Skip header line
@@ -753,6 +901,13 @@ def verifyFunction(
                 pendingSwitch <- "";
                 inSwitch <- false
             }
+        } else if (@inInvoke) {
+            pendingInvoke <- @pendingInvoke + " " + line;
+            if (strContains(line, "unwind label")) {
+                vecPush(@curInsns, @pendingInvoke);
+                pendingInvoke <- "";
+                inInvoke <- false
+            }
         } else {
             match parseBlockLabel(line) {
                 Some(lbl) -> {
@@ -772,9 +927,16 @@ def verifyFunction(
                         curInsns <- vecNew();
                         hasCur <- true
                     };
+                    let rhsInvokeCheck = match splitAssign(line) {
+                        Some((_, r)) -> r,
+                        None -> line,
+                    };
                     if (strStartsWith(line, "switch ") && strContains(line, "[") && !strContains(line, "]")) {
                         pendingSwitch <- line;
                         inSwitch <- true
+                    } else if (strStartsWith(rhsInvokeCheck, "invoke ") && !strContains(line, "unwind label")) {
+                        pendingInvoke <- line;
+                        inInvoke <- true
                     } else {
                         vecPush(@curInsns, line)
                     }
@@ -782,6 +944,8 @@ def verifyFunction(
             }
         }
     };
+    if (@inInvoke && strLen(@pendingInvoke) > 0) vecPush(@curInsns, @pendingInvoke);
+    if (@inSwitch && strLen(@pendingSwitch) > 0) vecPush(@curInsns, @pendingSwitch);
     if (@hasCur) {
         vecPush(blocks, BasicBlock { bbName: @curName, bbInsns: @curInsns, bbSuccs: vecNew() })
     };
@@ -889,24 +1053,24 @@ def verifyFunction(
         let totalSlots = nStatic + nDyn;
 
         // Provenance maps:
-        //   - `exactStaticBase`: SSA reg -> unique static alloca index (`>= 0`) or `-2` (ambiguous)
-        //   - `allocaProv`: SSA reg -> set of slot IDs (`0..nStatic-1` static, `nStatic..totalSlots-1` dynamic)
-        //   - `storedProv`: slot ID (`0..totalSlots-1`) -> set of slot IDs whose pointers were stored into that slot
-        //   - `storedExactStatic`: slot ID -> unique static alloca index stored into that spill slot (`-1` none, `-2` ambiguous)
-        //   - `storedSaveProv`: slot ID -> set of `saveIdx` stored into that spill slot (e.g. `-g` debug spill slots)
-        //   - `saveProv`: SSA reg -> set of `saveIdx` (`0..nSaves-1`)
+        //   - `exactStaticBase`: SSA reg -> must-alias singleton (`-1` none, `>= 0` unique static alloca ID, `-2` poisoned)
+        //   - `allocaProv`: SSA reg -> may-alias set of slot IDs (`0..nStatic-1` static, `nStatic..totalSlots-1` dynamic)
+        //   - `storedProv`: slot ID (`0..totalSlots-1`) -> may-alias set of slot IDs whose pointers were stored into that slot
+        //   - `storedExactStatic`: slot ID -> must-alias singleton static alloca ID stored into that spill slot (`mustAliasWrite`)
+        //   - `storedSaveExact`: slot ID -> must-alias singleton `saveIdx` stored into that spill slot (`mustAliasWrite`)
+        //   - `saveExact`: SSA reg -> must-alias singleton `saveIdx` (`-1` none, `>= 0` unique save ID, `-2` poisoned)
         let exactStaticBase: Map String Int = mapNew();
         let allocaProv: Map String (Vec Int) = mapNew();
         let storedProv: Vec (Vec Int) = vecNew();
         let storedExactStatic: Vec Int = vecNew();
-        let storedSaveProv: Vec (Vec Int) = vecNew();
-        let saveProv: Map String (Vec Int) = mapNew();
+        let storedSaveExact: Vec Int = vecNew();
+        let saveExact: Map String Int = mapNew();
 
         let siInit = cell 0;
         while (@siInit < totalSlots) {
             vecPush(storedProv, vecNew());
             vecPush(storedExactStatic, -1);
-            vecPush(storedSaveProv, vecNew());
+            vecPush(storedSaveExact, -1);
             siInit <- @siInit + 1
         };
         let s0 = cell 0;
@@ -927,12 +1091,11 @@ def verifyFunction(
         let sv0 = cell 0;
         while (@sv0 < nSaves) {
             let r = vecAt(saveRegs, @sv0);
-            let sset = getOrCreateIntSet(saveProv, r);
-            vecPush(sset, @sv0);
+            mapInsert(saveExact, r, @sv0);
             sv0 <- @sv0 + 1
         };
 
-        // Fixed-point provenance propagation across GEP / cast / launder / gepHelpers / phi / select / aggregate / alloca store-load
+        // Fixed-point provenance propagation across GEP / cast / launder / gepHelpers / phi / select / aggregate / memcpy / alloca store-load
         let provChanged = cell true;
         while (@provChanged) {
             provChanged <- false;
@@ -943,191 +1106,241 @@ def verifyFunction(
                 while (@ii < vecLen(blk.bbInsns)) {
                     let ins = vecAt(blk.bbInsns, @ii);
                     if (strStartsWith(ins, "store ")) {
-                        // `store <ty> %val, ptr %dst [, ...]` -> propagate `%val` provenance into `storedProv[slot(%dst)]`
+                        // `store <ty> <val>, ptr <dst> [, ...]`
+                        // May-alias propagates `%val` provenance into `storedProv[slot(%dst)]`.
+                        // Must-alias singleton (`storedExactStatic`, `storedSaveExact`) uses verified
+                        // `mustAliasWrite`, poisoning to `-2` on ANY overwrite by `null`/`%arg`/unknown!
                         let body = strSlice(ins, 6, strLen(ins));
                         let parts = splitTopLevelComma(body);
                         if (vecLen(parts) >= 2) {
-                            let valRegs = collectSsaRegs(vecAt(parts, 0));
-                            let dstRegs = collectSsaRegs(vecAt(parts, 1));
-                            let vi = cell 0;
-                            while (@vi < vecLen(valRegs)) {
-                                let vReg = vecAt(valRegs, @vi);
-                                match mapGet(allocaProv, vReg) {
-                                    Some(vProv) if (vecLen(vProv) > 0) -> {
-                                        let di = cell 0;
-                                        while (@di < vecLen(dstRegs)) {
-                                            match mapGet(allocaProv, vecAt(dstRegs, @di)) {
-                                                Some(dProv) -> {
-                                                    let dj = cell 0;
-                                                    while (@dj < vecLen(dProv)) {
-                                                        let dstSlot = vecAt(dProv, @dj);
-                                                        if (mergeIntSet(vecAt(storedProv, dstSlot), vProv)) provChanged <- true;
-                                                        dj <- @dj + 1
-                                                    }
-                                                },
-                                                None -> (),
+                            let valPart = vecAt(parts, 0);
+                            let dstPart = vecAt(parts, 1);
+                            let valRegs = collectSsaRegs(valPart);
+                            let dstRegs = collectSsaRegs(dstPart);
+                            let valExactSt = evalOperandMustAlias(valPart, exactStaticBase);
+                            let valExactSv = evalOperandMustAlias(valPart, saveExact);
+
+                            let di = cell 0;
+                            while (@di < vecLen(dstRegs)) {
+                                match mapGet(allocaProv, vecAt(dstRegs, @di)) {
+                                    Some(dProv) -> {
+                                        let dj = cell 0;
+                                        while (@dj < vecLen(dProv)) {
+                                            let dstSlot = vecAt(dProv, @dj);
+                                            // Always record write in must-alias singleton cells (even for `null`/`%arg`!)
+                                            if (writeMustAliasSlot(storedExactStatic, dstSlot, valExactSt)) provChanged <- true;
+                                            if (writeMustAliasSlot(storedSaveExact, dstSlot, valExactSv)) provChanged <- true;
+                                            // Propagate may-alias provenance sets
+                                            let vi = cell 0;
+                                            while (@vi < vecLen(valRegs)) {
+                                                match mapGet(allocaProv, vecAt(valRegs, @vi)) {
+                                                    Some(vProv) if (vecLen(vProv) > 0) -> {
+                                                        if (mergeIntSet(vecAt(storedProv, dstSlot), vProv)) provChanged <- true
+                                                    },
+                                                    _ -> (),
+                                                };
+                                                vi <- @vi + 1
                                             };
-                                            di <- @di + 1
-                                        }
-                                    },
-                                    _ -> (),
-                                };
-                                match mapGet(exactStaticBase, vReg) {
-                                    Some(vExact) -> {
-                                        let di = cell 0;
-                                        while (@di < vecLen(dstRegs)) {
-                                            match mapGet(exactStaticBase, vecAt(dstRegs, @di)) {
-                                                Some(dstSlot) if (dstSlot >= 0) -> {
-                                                    let prev = vecAt(storedExactStatic, dstSlot);
-                                                    if (prev == -1) {
-                                                        vecSet(storedExactStatic, dstSlot, vExact);
-                                                        provChanged <- true
-                                                    } else if (prev != vExact && prev != -2) {
-                                                        vecSet(storedExactStatic, dstSlot, -2);
-                                                        provChanged <- true
-                                                    }
-                                                },
-                                                _ -> (),
-                                            };
-                                            di <- @di + 1
+                                            dj <- @dj + 1
                                         }
                                     },
                                     None -> (),
                                 };
-                                match mapGet(saveProv, vReg) {
-                                    Some(vSv) if (vecLen(vSv) > 0) -> {
-                                        let di = cell 0;
-                                        while (@di < vecLen(dstRegs)) {
-                                            match mapGet(allocaProv, vecAt(dstRegs, @di)) {
-                                                Some(dProv) -> {
-                                                    let dj = cell 0;
-                                                    while (@dj < vecLen(dProv)) {
-                                                        let dstSlot = vecAt(dProv, @dj);
-                                                        if (mergeIntSet(vecAt(storedSaveProv, dstSlot), vSv)) provChanged <- true;
-                                                        dj <- @dj + 1
-                                                    }
-                                                },
-                                                None -> (),
-                                            };
-                                            di <- @di + 1
-                                        }
-                                    },
-                                    _ -> (),
-                                };
-                                vi <- @vi + 1
+                                di <- @di + 1
                             }
                         }
                     } else {
-                        match splitAssign(ins) {
-                            Some((lhs, rhs)) -> {
-                                if (strStartsWith(rhs, "load ")) {
-                                    let regs = collectSsaRegs(rhs);
-                                    let ri = cell 0;
-                                    while (@ri < vecLen(regs)) {
-                                        let r = vecAt(regs, @ri);
-                                        match mapGet(allocaProv, r) {
-                                            Some(srcSlots) -> {
-                                                let sj = cell 0;
-                                                while (@sj < vecLen(srcSlots)) {
-                                                    let srcSlot = vecAt(srcSlots, @sj);
-                                                    let sp = vecAt(storedProv, srcSlot);
-                                                    if (vecLen(sp) > 0) {
-                                                        let dstSet = getOrCreateIntSet(allocaProv, lhs);
-                                                        if (mergeIntSet(dstSet, sp)) provChanged <- true
+                        let callTgtOpt = extractCallTarget(match splitAssign(ins) { Some((_, r)) -> r, None -> ins });
+                        let handledMemIntr = cell false;
+                        match callTgtOpt {
+                            Some(tgt) if (strStartsWith(tgt, "@llvm.memcpy.") || strStartsWith(tgt, "@llvm.memmove.")) -> {
+                                handledMemIntr <- true;
+                                let cArgs = extractCallArgs(ins, tgt);
+                                if (vecLen(cArgs) >= 2) {
+                                    let dstRegs = collectSsaRegs(vecAt(cArgs, 0));
+                                    let srcRegs = collectSsaRegs(vecAt(cArgs, 1));
+                                    let di = cell 0;
+                                    while (@di < vecLen(dstRegs)) {
+                                        match mapGet(allocaProv, vecAt(dstRegs, @di)) {
+                                            Some(dProv) -> {
+                                                let dj = cell 0;
+                                                while (@dj < vecLen(dProv)) {
+                                                    let dstSlot = vecAt(dProv, @dj);
+                                                    // Raw byte copy invalidates must-alias singleton in destination
+                                                    if (writeMustAliasSlot(storedExactStatic, dstSlot, -2)) provChanged <- true;
+                                                    if (writeMustAliasSlot(storedSaveExact, dstSlot, -2)) provChanged <- true;
+                                                    let si = cell 0;
+                                                    while (@si < vecLen(srcRegs)) {
+                                                        match mapGet(allocaProv, vecAt(srcRegs, @si)) {
+                                                            Some(sProv) -> {
+                                                                let sj = cell 0;
+                                                                while (@sj < vecLen(sProv)) {
+                                                                    let srcSlot = vecAt(sProv, @sj);
+                                                                    if (mergeIntSet(vecAt(storedProv, dstSlot), vecAt(storedProv, srcSlot))) provChanged <- true;
+                                                                    sj <- @sj + 1
+                                                                }
+                                                            },
+                                                            None -> (),
+                                                        };
+                                                        si <- @si + 1
                                                     };
-                                                    let ssv = vecAt(storedSaveProv, srcSlot);
-                                                    if (vecLen(ssv) > 0) {
-                                                        let dstSv = getOrCreateIntSet(saveProv, lhs);
-                                                        if (mergeIntSet(dstSv, ssv)) provChanged <- true
-                                                    };
-                                                    sj <- @sj + 1
+                                                    dj <- @dj + 1
                                                 }
                                             },
                                             None -> (),
                                         };
-                                        match mapGet(exactStaticBase, r) {
-                                            Some(srcSlot) if (srcSlot >= 0) -> {
-                                                let storedEx = vecAt(storedExactStatic, srcSlot);
-                                                if (storedEx != -1) {
-                                                    match mapGet(exactStaticBase, lhs) {
-                                                        None -> {
-                                                            mapInsert(exactStaticBase, lhs, storedEx);
-                                                            provChanged <- true
-                                                        },
-                                                        Some(prevSid) if (prevSid != storedEx && prevSid != -2) -> {
-                                                            mapInsert(exactStaticBase, lhs, -2);
-                                                            provChanged <- true
-                                                        },
-                                                        _ -> (),
-                                                    }
+                                        di <- @di + 1
+                                    }
+                                }
+                            },
+                            Some(tgt) if (strStartsWith(tgt, "@llvm.memset.")) -> {
+                                handledMemIntr <- true;
+                                let cArgs = extractCallArgs(ins, tgt);
+                                if (vecLen(cArgs) >= 1) {
+                                    let dstRegs = collectSsaRegs(vecAt(cArgs, 0));
+                                    let di = cell 0;
+                                    while (@di < vecLen(dstRegs)) {
+                                        match mapGet(allocaProv, vecAt(dstRegs, @di)) {
+                                            Some(dProv) -> {
+                                                let dj = cell 0;
+                                                while (@dj < vecLen(dProv)) {
+                                                    let dstSlot = vecAt(dProv, @dj);
+                                                    if (writeMustAliasSlot(storedExactStatic, dstSlot, -2)) provChanged <- true;
+                                                    if (writeMustAliasSlot(storedSaveExact, dstSlot, -2)) provChanged <- true;
+                                                    dj <- @dj + 1
                                                 }
                                             },
-                                            _ -> (),
+                                            None -> (),
                                         };
-                                        ri <- @ri + 1
+                                        di <- @di + 1
                                     }
-                                } else {
-                                    let isExactPass =
-                                        strStartsWith(rhs, "bitcast ")
-                                        || strStartsWith(rhs, "addrspacecast ")
-                                        || (strStartsWith(rhs, "getelementptr") && isZeroOffsetGep(rhs))
-                                        || (strContains(rhs, "@llvm.launder.invariant.group") || strContains(rhs, "@llvm.strip.invariant.group"));
-                                    let isGeneralPass =
-                                        isExactPass
-                                        || strStartsWith(rhs, "getelementptr")
-                                        || strStartsWith(rhs, "phi ")
-                                        || strStartsWith(rhs, "select ")
-                                        || strStartsWith(rhs, "insertvalue ")
-                                        || strStartsWith(rhs, "extractvalue ")
-                                        || strStartsWith(rhs, "ptrtoint ")
-                                        || strStartsWith(rhs, "inttoptr ")
-                                        || match extractCallTarget(rhs) {
-                                            Some(tgt) -> isPurePassThroughCall(tgt, gepHelpers),
-                                            None -> false,
-                                        };
-                                    if (isGeneralPass) {
+                                }
+                            },
+                            _ -> (),
+                        };
+                        if (!@handledMemIntr) {
+                            match splitAssign(ins) {
+                                Some((lhs, rhs)) -> {
+                                    if (strStartsWith(rhs, "load ")) {
                                         let regs = collectSsaRegs(rhs);
                                         let ri = cell 0;
                                         while (@ri < vecLen(regs)) {
                                             let r = vecAt(regs, @ri);
                                             match mapGet(allocaProv, r) {
-                                                Some(srcSet) if (vecLen(srcSet) > 0) -> {
-                                                    let dstSet = getOrCreateIntSet(allocaProv, lhs);
-                                                    if (mergeIntSet(dstSet, srcSet)) provChanged <- true
+                                                Some(srcSlots) -> {
+                                                    let sj = cell 0;
+                                                    while (@sj < vecLen(srcSlots)) {
+                                                        let srcSlot = vecAt(srcSlots, @sj);
+                                                        let sp = vecAt(storedProv, srcSlot);
+                                                        if (vecLen(sp) > 0) {
+                                                            let dstSet = getOrCreateIntSet(allocaProv, lhs);
+                                                            if (mergeIntSet(dstSet, sp)) provChanged <- true
+                                                        };
+                                                        sj <- @sj + 1
+                                                    };
+                                                    if (vecLen(srcSlots) == 1) {
+                                                        let srcSlot = vecAt(srcSlots, 0);
+                                                        let stEx = vecAt(storedExactStatic, srcSlot);
+                                                        if (stEx != -1 && joinMustAliasMap(exactStaticBase, lhs, stEx)) provChanged <- true;
+                                                        let svEx = vecAt(storedSaveExact, srcSlot);
+                                                        if (svEx != -1 && joinMustAliasMap(saveExact, lhs, svEx)) provChanged <- true
+                                                    } else if (vecLen(srcSlots) > 1) {
+                                                        // Loading from an ambiguous pointer across multiple slots poisons must-alias
+                                                        let anySt = cell false;
+                                                        let anySv = cell false;
+                                                        let ak = cell 0;
+                                                        while (@ak < vecLen(srcSlots)) {
+                                                            let sId = vecAt(srcSlots, @ak);
+                                                            if (vecAt(storedExactStatic, sId) != -1) anySt <- true;
+                                                            if (vecAt(storedSaveExact, sId) != -1) anySv <- true;
+                                                            ak <- @ak + 1
+                                                        };
+                                                        if (@anySt && joinMustAliasMap(exactStaticBase, lhs, -2)) provChanged <- true;
+                                                        if (@anySv && joinMustAliasMap(saveExact, lhs, -2)) provChanged <- true
+                                                    }
                                                 },
-                                                _ -> (),
-                                            };
-                                            match mapGet(saveProv, r) {
-                                                Some(svSet) if (vecLen(svSet) > 0) -> {
-                                                    let dstSv = getOrCreateIntSet(saveProv, lhs);
-                                                    if (mergeIntSet(dstSv, svSet)) provChanged <- true
-                                                },
-                                                _ -> (),
-                                            };
-                                            if (isExactPass) {
-                                                match mapGet(exactStaticBase, r) {
-                                                    Some(baseSid) -> {
-                                                        match mapGet(exactStaticBase, lhs) {
-                                                            None -> {
-                                                                mapInsert(exactStaticBase, lhs, baseSid);
-                                                                provChanged <- true
-                                                            },
-                                                            Some(prevSid) if (prevSid != baseSid && prevSid != -2) -> {
-                                                                mapInsert(exactStaticBase, lhs, -2);
-                                                                provChanged <- true
-                                                            },
-                                                            _ -> (),
-                                                        }
-                                                    },
-                                                    None -> (),
-                                                }
+                                                None -> (),
                                             };
                                             ri <- @ri + 1
                                         }
+                                    } else {
+                                        let isExactPass =
+                                            strStartsWith(rhs, "bitcast ")
+                                            || strStartsWith(rhs, "addrspacecast ")
+                                            || (strStartsWith(rhs, "getelementptr") && isZeroOffsetGep(rhs))
+                                            || (strContains(rhs, "@llvm.launder.invariant.group") || strContains(rhs, "@llvm.strip.invariant.group"));
+                                        let isGeneralPass =
+                                            isExactPass
+                                            || strStartsWith(rhs, "getelementptr")
+                                            || strStartsWith(rhs, "phi ")
+                                            || strStartsWith(rhs, "select ")
+                                            || strStartsWith(rhs, "insertvalue ")
+                                            || strStartsWith(rhs, "extractvalue ")
+                                            || strStartsWith(rhs, "ptrtoint ")
+                                            || strStartsWith(rhs, "inttoptr ")
+                                            || match extractCallTarget(rhs) {
+                                                Some(tgt) -> isPurePassThroughCall(tgt, gepHelpers),
+                                                None -> false,
+                                            };
+                                        if (isGeneralPass) {
+                                            let regs = collectSsaRegs(rhs);
+                                            let ri = cell 0;
+                                            while (@ri < vecLen(regs)) {
+                                                let r = vecAt(regs, @ri);
+                                                match mapGet(allocaProv, r) {
+                                                    Some(srcSet) if (vecLen(srcSet) > 0) -> {
+                                                        let dstSet = getOrCreateIntSet(allocaProv, lhs);
+                                                        if (mergeIntSet(dstSet, srcSet)) provChanged <- true
+                                                    },
+                                                    _ -> (),
+                                                };
+                                                ri <- @ri + 1
+                                            };
+                                            if (isExactPass) {
+                                                let ri2 = cell 0;
+                                                while (@ri2 < vecLen(regs)) {
+                                                    let r = vecAt(regs, @ri2);
+                                                    let ex = lookupMustAlias(exactStaticBase, r);
+                                                    if (ex != -1 && joinMustAliasMap(exactStaticBase, lhs, ex)) provChanged <- true;
+                                                    let sv = lookupMustAlias(saveExact, r);
+                                                    if (sv != -1 && joinMustAliasMap(saveExact, lhs, sv)) provChanged <- true;
+                                                    ri2 <- @ri2 + 1
+                                                }
+                                            } else if (strStartsWith(rhs, "select ")) {
+                                                let sParts = splitTopLevelComma(strSlice(rhs, 7, strLen(rhs)));
+                                                if (vecLen(sParts) >= 3) {
+                                                    let a1 = vecAt(sParts, 1);
+                                                    let a2 = vecAt(sParts, 2);
+                                                    let r1 = evalOperandMustAlias(a1, saveExact);
+                                                    let r2 = evalOperandMustAlias(a2, saveExact);
+                                                    if (r1 >= 0 || r2 >= 0) {
+                                                        let merged = mustAliasJoin(r1, r2);
+                                                        if (joinMustAliasMap(saveExact, lhs, merged)) provChanged <- true
+                                                    }
+                                                }
+                                            } else if (strStartsWith(rhs, "phi ")) {
+                                                let arms = extractPhiArmValues(rhs);
+                                                let hasAnySv = cell false;
+                                                let ai = cell 0;
+                                                while (@ai < vecLen(arms)) {
+                                                    if (evalOperandMustAlias(vecAt(arms, @ai), saveExact) >= 0) hasAnySv <- true;
+                                                    ai <- @ai + 1
+                                                };
+                                                if (@hasAnySv) {
+                                                    let acc = cell -1;
+                                                    let aj = cell 0;
+                                                    while (@aj < vecLen(arms)) {
+                                                        acc <- mustAliasJoin(@acc, evalOperandMustAlias(vecAt(arms, @aj), saveExact));
+                                                        aj <- @aj + 1
+                                                    };
+                                                    if (joinMustAliasMap(saveExact, lhs, @acc)) provChanged <- true
+                                                }
+                                            }
+                                        }
                                     }
-                                }
-                            },
-                            None -> (),
+                                },
+                                None -> (),
+                            }
                         }
                     };
                     ii <- @ii + 1
@@ -1219,6 +1432,14 @@ def verifyFunction(
         while (@dgInit < nDyn) {
             vecPush(dynGuards, vecNew());
             dgInit <- @dgInit + 1
+        };
+
+        // `saveGuards[innerSv]` = list of outer `saveIdx` active when `innerSv` was saved (LIFO discipline)
+        let saveGuards: Vec (Vec Int) = vecNew();
+        let sgInit = cell 0;
+        while (@sgInit < nSaves) {
+            vecPush(saveGuards, vecNew());
+            sgInit <- @sgInit + 1
         };
 
         // Step a single basic block from its entry state; if `reportErrs == true`, emit all violations.
@@ -1313,30 +1534,42 @@ def verifyFunction(
                             if (strLen(spReg) == 0) {
                                 if (reportErrs) recordErr(errors, filePath, fnName, blk.bbName, "malformed-stackrestore", f"malformed stackrestore | {ins}")
                             } else {
-                                match mapGet(saveProv, spReg) {
-                                    Some(svIds) if (vecLen(svIds) == 1) -> {
-                                        let svId = vecAt(svIds, 0);
-                                        let curSv = vecAt(stSv, svId);
-                                        let (err, nxtSv) = saveOnStackRestore(curSv);
-                                        if (reportErrs && err != ErrOk) {
-                                            let svName = vecAt(saveRegs, svId);
-                                            recordErr(errors, filePath, fnName, blk.bbName, errCodeName(err),
-                                                f"stackrestore({spReg} -> {svName}) in state {saveStateStr(curSv)} | {ins}")
+                                let svId = lookupMustAlias(saveExact, spReg);
+                                if (svId >= 0) {
+                                    let curSv = vecAt(stSv, svId);
+                                    let (err, nxtSv) = saveOnStackRestore(curSv);
+                                    let svName = vecAt(saveRegs, svId);
+                                    if (reportErrs && err != ErrOk) {
+                                        recordErr(errors, filePath, fnName, blk.bbName, errCodeName(err),
+                                            f"stackrestore({spReg} -> {svName}) in state {saveStateStr(curSv)} | {ins}")
+                                    };
+                                    vecSet(stSv, svId, nxtSv);
+                                    // Invalidate every dynamic alloca guarded by `svId`
+                                    let d = cell 0;
+                                    while (@d < nDyn) {
+                                        if (vecContainsInt(vecAt(dynGuards, @d), svId)) {
+                                            vecSet(stDy, @d, dynOnRestore(vecAt(stDy, @d)))
                                         };
-                                        vecSet(stSv, svId, nxtSv);
-                                        // Invalidate every dynamic alloca guarded by `svId`
-                                        let d = cell 0;
-                                        while (@d < nDyn) {
-                                            if (vecContainsInt(vecAt(dynGuards, @d), svId)) {
-                                                vecSet(stDy, @d, dynOnRestore(vecAt(stDy, @d)))
+                                        d <- @d + 1
+                                    };
+                                    // Enforce LIFO discipline on nested `stacksave` tokens guarded by `svId`
+                                    let inner = cell 0;
+                                    while (@inner < nSaves) {
+                                        if (vecContainsInt(vecAt(saveGuards, @inner), svId)) {
+                                            let curIn = vecAt(stSv, @inner);
+                                            let (oErr, nxtIn) = saveOnOuterRestore(curIn);
+                                            if (reportErrs && oErr != ErrOk) {
+                                                let innerName = vecAt(saveRegs, @inner);
+                                                recordErr(errors, filePath, fnName, blk.bbName, errCodeName(oErr),
+                                                    f"outer stackrestore({spReg} -> {svName}) crossed active inner stacksave {innerName} in state {saveStateStr(curIn)} | {ins}")
                                             };
-                                            d <- @d + 1
-                                        }
-                                    },
-                                    _ -> {
-                                        if (reportErrs) recordErr(errors, filePath, fnName, blk.bbName, "stackrestore-unknown-save",
-                                            f"stackrestore argument {spReg} does not uniquely resolve to a @llvm.stacksave token | {ins}")
-                                    },
+                                            vecSet(stSv, @inner, nxtIn)
+                                        };
+                                        inner <- @inner + 1
+                                    }
+                                } else {
+                                    if (reportErrs) recordErr(errors, filePath, fnName, blk.bbName, "stackrestore-unknown-save",
+                                        f"stackrestore argument {spReg} does not uniquely resolve to a @llvm.stacksave token | {ins}")
                                 }
                             }
                         },
@@ -1353,6 +1586,21 @@ def verifyFunction(
                                 handled <- true;
                                 match mapGet(saveIdxMap, lhs) {
                                     Some(svId) -> {
+                                        // Record all currently active outer `stacksave` tokens guarding `svId`
+                                        let outer = cell 0;
+                                        while (@outer < nSaves) {
+                                            if (@outer != svId) {
+                                                let oSt = vecAt(stSv, @outer);
+                                                if (oSt == SpSaved || oSt == SpConflict) {
+                                                    let sgVec = vecAt(saveGuards, svId);
+                                                    if (!vecContainsInt(sgVec, @outer)) {
+                                                        vecPush(sgVec, @outer);
+                                                        guardsGrew <- true
+                                                    }
+                                                }
+                                            };
+                                            outer <- @outer + 1
+                                        };
                                         let curSv = vecAt(stSv, svId);
                                         let (err, nxtSv) = saveOnStackSave(curSv);
                                         if (reportErrs && err != ErrOk) {
@@ -1438,7 +1686,7 @@ def verifyFunction(
                             };
                             ri <- @ri + 1
                         }
-                    } else if (ins == "ret void" || strStartsWith(ins, "ret ")) {
+                    } else if (isVoidRet(ins) || strStartsWith(ins, "ret ")) {
                         // All lifetime-managed static slots must be closed on normal exit
                         let li = cell 0;
                         while (@li < nLt) {
@@ -1463,8 +1711,8 @@ def verifyFunction(
                             };
                             si <- @si + 1
                         };
-                        // Returning a pointer derived from any stack alloca is always dangling
-                        if (ins != "ret void") {
+                        // Returning a pointer (or aggregate/ptrtoint) derived from any stack alloca is always dangling
+                        if (!isVoidRet(ins)) {
                             let retRegs = collectSsaRegs(ins);
                             let ri = cell 0;
                             while (@ri < vecLen(retRegs)) {
@@ -1578,48 +1826,116 @@ def verifyFunction(
 // Module-Level Single-Pass Scanner & Driver
 // ============================================================================
 
+// Recognize single-block pure pointer-offset helper functions returning `ptr`
+// (accepts `(ptr %p)` as well as multi-arg `(ptr %p, i64 %off, ...)` where the body
+// performs only `getelementptr`/`bitcast`/`addrspacecast`/`launder`/`strip` and returns
+// a pointer derived from a `ptr` parameter).
 def isSimpleGepHelper(src: String, span: FnSpan): Option String = {
-    if (!strContains(span.fsHeader, "ptr ") && !strContains(span.fsHeader, "ptr@")) None
+    let fnName = extractFnName(span.fsHeader);
+    let fnPos = findSubstring(span.fsHeader, fnName, 0);
+    let prefix = if (fnPos > 0) strSlice(span.fsHeader, 0, fnPos) else "";
+    if (!strContains(prefix, "ptr") || strContains(prefix, "void")) None
     else {
-        let fnName = extractFnName(span.fsHeader);
-        let lparen = findSubstring(span.fsHeader, "(", 0);
-        let rparen = if (lparen >= 0) findSubstring(span.fsHeader, ")", lparen) else -1;
-        if (lparen < 0 || rparen < 0) None
-        else {
-            let params = splitTopLevelComma(strSlice(span.fsHeader, lparen + 1, rparen));
-            if (vecLen(params) != 1 || !strStartsWith(vecAt(params, 0), "ptr")) None
-            else {
-                let pos = cell span.fsStart;
-                match strIndexOfByte(src, 10, @pos) {
-                    Some(nl) -> pos <- nl + 1,
-                    None -> pos <- span.fsEnd,
-                };
-                let ok = cell true;
-                let insCount = cell 0;
-                let sawRetPtr = cell false;
-                while (@pos < span.fsEnd && @ok) {
-                    let nl = match strIndexOfByte(src, 10, @pos) {
-                        Some(idx) if (idx < span.fsEnd) -> idx,
-                        _ -> span.fsEnd,
-                    };
-                    let line = stripComment(strSlice(src, @pos, nl));
-                    pos <- if (nl < span.fsEnd) nl + 1 else span.fsEnd;
-                    if (strLen(line) == 0 || line == "}") {
-                        ()
-                    } else match parseBlockLabel(line) {
-                        Some(_) -> (),
-                        None -> {
-                            insCount <- @insCount + 1;
-                            if (@insCount > 4) ok <- false
-                            else if (strStartsWith(line, "ret ptr")) sawRetPtr <- true
-                            else match splitAssign(line) {
-                                Some((_, rhs)) if (strStartsWith(rhs, "getelementptr") || strStartsWith(rhs, "bitcast ") || strStartsWith(rhs, "addrspacecast ")) -> (),
-                                _ -> ok <- false,
-                            }
-                        },
+        let lparen = if (fnPos >= 0) findSubstring(span.fsHeader, "(", fnPos + strLen(fnName)) else -1;
+        let rparen = cell -1;
+        if (lparen >= 0) {
+            let hn = strLen(span.fsHeader);
+            let pDepth = cell 1;
+            let inQ = cell false;
+            let hi = cell (lparen + 1);
+            while (@hi < hn && @rparen < 0) {
+                let b = strByteAt(span.fsHeader, @hi);
+                if (b == 34) inQ <- !@inQ
+                else if (!@inQ) {
+                    if (b == 40) pDepth <- @pDepth + 1
+                    else if (b == 41) {
+                        pDepth <- @pDepth - 1;
+                        if (@pDepth == 0) rparen <- @hi
                     }
                 };
-                if (@ok && @sawRetPtr) Some(fnName) else None
+                hi <- @hi + 1
+            }
+        };
+        if (lparen < 0 || @rparen < 0) None
+        else {
+            let params = splitTopLevelComma(strSlice(span.fsHeader, lparen + 1, @rparen));
+            if (vecLen(params) == 0) None
+            else {
+                let derived: Map String Bool = mapNew();
+                let ptrParamCount = cell 0;
+                let paramsOk = cell true;
+                let pi = cell 0;
+                while (@pi < vecLen(params) && @paramsOk) {
+                    let p = strTrim(vecAt(params, @pi));
+                    if (strStartsWith(p, "ptr ") || strStartsWith(p, "ptr%") || p == "ptr") {
+                        ptrParamCount <- @ptrParamCount + 1;
+                        let pRegs = collectSsaRegs(p);
+                        if (vecLen(pRegs) >= 1) {
+                            mapInsert(derived, vecAt(pRegs, vecLen(pRegs) - 1), true)
+                        }
+                    } else if (strLen(p) >= 2 && strByteAt(p, 0) == 105 && isDigitByte(strByteAt(p, 1))) {
+                        // Integer index parameter (`i8`/`i16`/`i32`/`i64`)
+                        ()
+                    } else {
+                        paramsOk <- false
+                    };
+                    pi <- @pi + 1
+                };
+                if (!@paramsOk || @ptrParamCount == 0) None
+                else {
+                    let pos = cell span.fsStart;
+                    match strIndexOfByte(src, 10, @pos) {
+                        Some(nl) -> pos <- nl + 1,
+                        None -> pos <- span.fsEnd,
+                    };
+                    let ok = cell true;
+                    let blkCount = cell 0;
+                    let insCount = cell 0;
+                    let sawRetDerived = cell false;
+                    while (@pos < span.fsEnd && @ok) {
+                        let nl = match strIndexOfByte(src, 10, @pos) {
+                            Some(idx) if (idx < span.fsEnd) -> idx,
+                            _ -> span.fsEnd,
+                        };
+                        let line = stripComment(strSlice(src, @pos, nl));
+                        pos <- if (nl < span.fsEnd) nl + 1 else span.fsEnd;
+                        if (strLen(line) == 0 || line == "}") {
+                            ()
+                        } else match parseBlockLabel(line) {
+                            Some(_) -> {
+                                blkCount <- @blkCount + 1;
+                                if (@blkCount > 1) ok <- false
+                            },
+                            None -> {
+                                insCount <- @insCount + 1;
+                                if (@insCount > 6) ok <- false
+                                else if (strStartsWith(line, "ret ptr")) {
+                                    let rRegs = collectSsaRegs(line);
+                                    if (vecLen(rRegs) == 1 && mapContains(derived, vecAt(rRegs, 0))) {
+                                        sawRetDerived <- true
+                                    } else ok <- false
+                                } else match splitAssign(line) {
+                                    Some((lhs, rhs)) if (strStartsWith(rhs, "getelementptr")
+                                        || strStartsWith(rhs, "bitcast ")
+                                        || strStartsWith(rhs, "addrspacecast ")
+                                        || strContains(rhs, "@llvm.launder.invariant.group")
+                                        || strContains(rhs, "@llvm.strip.invariant.group")) -> {
+                                        let regs = collectSsaRegs(rhs);
+                                        let fromPtr = cell false;
+                                        let ri = cell 0;
+                                        while (@ri < vecLen(regs)) {
+                                            if (mapContains(derived, vecAt(regs, @ri))) fromPtr <- true;
+                                            ri <- @ri + 1
+                                        };
+                                        if (@fromPtr) mapInsert(derived, lhs, true)
+                                    },
+                                    _ -> ok <- false,
+                                }
+                            },
+                        }
+                    };
+                    if (@ok && @sawRetDerived) Some(fnName) else None
+                }
             }
         }
     }
@@ -1665,7 +1981,7 @@ def verifyIrFile(filePath: String, quiet: Bool): Bool = {
                     let hdr = stripComment(rawLine);
                     let hasInteresting = cell false;
                     let hasAlloca = cell false;
-                    let hasRetPtr = cell false;
+                    let hasNonVoidRet = cell false;
                     let blkSeen = cell 0;
                     let fnEnd = cell @pos;
                     let foundClose = cell false;
@@ -1685,6 +2001,8 @@ def verifyIrFile(filePath: String, quiet: Bool): Bool = {
                             match parseBlockLabel(blTrim) {
                                 Some(_) -> blkSeen <- @blkSeen + 1,
                                 None -> {
+                                    // Count an anonymous entry block before the first explicit label
+                                    if (@blkSeen == 0) blkSeen <- 1;
                                     if (strContains(blTrim, "@llvm.lifetime.")
                                         || strContains(blTrim, "@llvm.stacksave")
                                         || strContains(blTrim, "@llvm.stackrestore")) {
@@ -1704,8 +2022,8 @@ def verifyIrFile(filePath: String, quiet: Bool): Bool = {
                                             }
                                         }
                                     };
-                                    if (strStartsWith(blTrim, "ret ptr")) {
-                                        hasRetPtr <- true
+                                    if (strStartsWith(blTrim, "ret ") && !isVoidRet(blTrim)) {
+                                        hasNonVoidRet <- true
                                     }
                                 },
                             }
@@ -1717,7 +2035,7 @@ def verifyIrFile(filePath: String, quiet: Bool): Bool = {
                         Some(hName) -> mapInsert(gepHelpers, hName, true),
                         None -> (),
                     };
-                    if (@hasInteresting || (@hasAlloca && @hasRetPtr)) {
+                    if (@hasInteresting || (@hasAlloca && @hasNonVoidRet)) {
                         vecPush(interestingFns, span)
                     }
                 }

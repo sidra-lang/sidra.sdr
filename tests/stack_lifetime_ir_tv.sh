@@ -482,4 +482,284 @@ IR
 verify_ir "$TMP_DIR/neg11_multiline_switch_leak.ll"
 assert_tv_err "neg11_multiline_switch_leak" "$TMP_DIR/neg11_multiline_switch_leak.ll" "@bad_multiline_switch_leak" "lifetime-leak-at-exit"
 
+# ============================================================================
+# 5. Round 1 P1 Regressions (Must-Alias Spill Poisoning, Pre-Filter Superset,
+#    Call Return Attrs & Multi-Arg GEP Helpers, Trailing !dbg Metadata,
+#    Nested stacksave LIFO Discipline, memcpy & Multiline invoke)
+# ============================================================================
+
+# P1-1a: Spill slot overwritten with `null` before `load` + `lifetime.end` must poison must-alias
+cat > "$TMP_DIR/r1_p1_1a_spill_null_lifetime.ll" << 'IR'
+declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) nounwind
+declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) nounwind
+
+define void @bad_spill_null_lifetime(i1 %flag) {
+entry:
+  %buf = alloca [16 x i8], align 8
+  %spill = alloca ptr, align 8
+  call void @llvm.lifetime.start.p0(i64 16, ptr %buf)
+  store ptr %buf, ptr %spill, align 8
+  br i1 %flag, label %clobber, label %done
+clobber:
+  store ptr null, ptr %spill, align 8
+  br label %done
+done:
+  %p = load ptr, ptr %spill, align 8
+  call void @llvm.lifetime.end.p0(i64 16, ptr %p)
+  ret void
+}
+IR
+verify_ir "$TMP_DIR/r1_p1_1a_spill_null_lifetime.ll"
+assert_tv_err "r1_p1_1a_spill_null_lifetime" "$TMP_DIR/r1_p1_1a_spill_null_lifetime.ll" "@bad_spill_null_lifetime" "lifetime-non-alloca"
+
+# P1-1b: Spill slot overwritten with `%arg` before `load` + `stackrestore` must poison must-alias
+cat > "$TMP_DIR/r1_p1_1b_spill_arg_stackrestore.ll" << 'IR'
+declare ptr @llvm.stacksave.p0() nounwind
+declare void @llvm.stackrestore.p0(ptr) nounwind
+
+define void @bad_spill_arg_stackrestore(i64 %n, ptr %arg, i1 %flag) {
+entry:
+  %spill = alloca ptr, align 8
+  %sp = call ptr @llvm.stacksave.p0()
+  %dyn = alloca i8, i64 %n, align 16
+  store ptr %sp, ptr %spill, align 8
+  store i8 1, ptr %dyn, align 1
+  br i1 %flag, label %clobber, label %done
+clobber:
+  store ptr %arg, ptr %spill, align 8
+  br label %done
+done:
+  %sp_loaded = load ptr, ptr %spill, align 8
+  call void @llvm.stackrestore.p0(ptr %sp_loaded)
+  ret void
+}
+IR
+verify_ir "$TMP_DIR/r1_p1_1b_spill_arg_stackrestore.ll"
+assert_tv_err "r1_p1_1b_spill_arg_stackrestore" "$TMP_DIR/r1_p1_1b_spill_arg_stackrestore.ll" "@bad_spill_arg_stackrestore" "stackrestore-unknown-save"
+
+# P1-1c: `select i1 %c, ptr %sp, ptr null` passed to `stackrestore` must poison must-alias
+cat > "$TMP_DIR/r1_p1_1c_select_null_stackrestore.ll" << 'IR'
+declare ptr @llvm.stacksave.p0() nounwind
+declare void @llvm.stackrestore.p0(ptr) nounwind
+
+define void @bad_select_null_stackrestore(i64 %n, i1 %flag) {
+entry:
+  %sp = call ptr @llvm.stacksave.p0()
+  %dyn = alloca i8, i64 %n, align 16
+  store i8 2, ptr %dyn, align 1
+  %chosen = select i1 %flag, ptr %sp, ptr null
+  call void @llvm.stackrestore.p0(ptr %chosen)
+  ret void
+}
+IR
+verify_ir "$TMP_DIR/r1_p1_1c_select_null_stackrestore.ll"
+assert_tv_err "r1_p1_1c_select_null_stackrestore" "$TMP_DIR/r1_p1_1c_select_null_stackrestore.ll" "@bad_select_null_stackrestore" "stackrestore-unknown-save"
+
+# P1-2a: Anonymous entry block (no `entry:` label) followed by loop with static alloca
+cat > "$TMP_DIR/r1_p1_2a_anon_entry_loop_alloca.ll" << 'IR'
+define void @bad_anon_entry_loop_alloca(i1 %cond) {
+  br label %loop
+loop:
+  %slot = alloca i64, align 8
+  store i64 1, ptr %slot, align 8
+  br i1 %cond, label %loop, label %done
+done:
+  ret void
+}
+IR
+verify_ir "$TMP_DIR/r1_p1_2a_anon_entry_loop_alloca.ll"
+assert_tv_err "r1_p1_2a_anon_entry_loop_alloca" "$TMP_DIR/r1_p1_2a_anon_entry_loop_alloca.ll" "@bad_anon_entry_loop_alloca" "conflicting-lifetime-or-stack-state"
+
+# P1-2b: Returning stack alloca pointer wrapped inside aggregate `{ ptr, i64 }`
+cat > "$TMP_DIR/r1_p1_2b_ret_agg_stack_ptr.ll" << 'IR'
+define { ptr, i64 } @bad_ret_agg_stack_ptr() {
+entry:
+  %buf = alloca [16 x i8], align 8
+  %a0 = insertvalue { ptr, i64 } undef, ptr %buf, 0
+  %a1 = insertvalue { ptr, i64 } %a0, i64 16, 1
+  ret { ptr, i64 } %a1
+}
+IR
+verify_ir "$TMP_DIR/r1_p1_2b_ret_agg_stack_ptr.ll"
+assert_tv_err "r1_p1_2b_ret_agg_stack_ptr" "$TMP_DIR/r1_p1_2b_ret_agg_stack_ptr.ll" "@bad_ret_agg_stack_ptr" "return-stack-pointer"
+
+# P1-2c: Returning stack alloca pointer via `ptrtoint`
+cat > "$TMP_DIR/r1_p1_2c_ret_ptrtoint_stack.ll" << 'IR'
+define i64 @bad_ret_ptrtoint_stack() {
+entry:
+  %buf = alloca [16 x i8], align 8
+  %addr = ptrtoint ptr %buf to i64
+  ret i64 %addr
+}
+IR
+verify_ir "$TMP_DIR/r1_p1_2c_ret_ptrtoint_stack.ll"
+assert_tv_err "r1_p1_2c_ret_ptrtoint_stack" "$TMP_DIR/r1_p1_2c_ret_ptrtoint_stack.ll" "@bad_ret_ptrtoint_stack" "return-stack-pointer"
+
+# P1-3a: Direct call with parenthesized return attribute `dereferenceable(4)`
+#   - Positive: `call dereferenceable(4) ptr @llvm.launder.invariant.group.p0(ptr %slot)` is NOT falsely treated as deref
+#   - Negative: `call dereferenceable(4) ptr @ext_read(ptr %slot)` after `lifetime.end` IS caught
+cat > "$TMP_DIR/r1_p1_3a_ret_attr_call_pos.ll" << 'IR'
+declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) nounwind
+declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) nounwind
+declare ptr @llvm.launder.invariant.group.p0(ptr) nounwind
+
+define i32 @ok_ret_attr_launder() {
+entry:
+  %slot = alloca i32, align 4
+  %l = call dereferenceable(4) ptr @llvm.launder.invariant.group.p0(ptr %slot)
+  call void @llvm.lifetime.start.p0(i64 4, ptr %l)
+  store i32 42, ptr %l, align 4
+  %v = load i32, ptr %l, align 4
+  call void @llvm.lifetime.end.p0(i64 4, ptr %l)
+  ret i32 %v
+}
+IR
+verify_ir "$TMP_DIR/r1_p1_3a_ret_attr_call_pos.ll"
+assert_tv_ok "r1_p1_3a_ret_attr_call_pos" "$TMP_DIR/r1_p1_3a_ret_attr_call_pos.ll"
+
+cat > "$TMP_DIR/r1_p1_3a_ret_attr_call_neg.ll" << 'IR'
+declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) nounwind
+declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) nounwind
+declare ptr @ext_read(ptr)
+
+define void @bad_ret_attr_call() {
+entry:
+  %slot = alloca i32, align 4
+  call void @llvm.lifetime.start.p0(i64 4, ptr %slot)
+  store i32 7, ptr %slot, align 4
+  call void @llvm.lifetime.end.p0(i64 4, ptr %slot)
+  %r = call dereferenceable(4) ptr @ext_read(ptr %slot)
+  ret void
+}
+IR
+verify_ir "$TMP_DIR/r1_p1_3a_ret_attr_call_neg.ll"
+assert_tv_err "r1_p1_3a_ret_attr_call_neg" "$TMP_DIR/r1_p1_3a_ret_attr_call_neg.ll" "@bad_ret_attr_call" "use-after-lifetime-end-or-restore"
+
+# P1-3b: Two-argument GEP helper `(ptr %p, i64 %off)` propagates dynamic alloca provenance
+cat > "$TMP_DIR/r1_p1_3b_multiarg_gep_helper_neg.ll" << 'IR'
+declare ptr @llvm.stacksave.p0() nounwind
+declare void @llvm.stackrestore.p0(ptr) nounwind
+
+define internal ptr @gep_offset2(ptr %p, i64 %off) nounwind {
+entry:
+  %q = getelementptr inbounds i8, ptr %p, i64 %off
+  ret ptr %q
+}
+
+define i8 @bad_multiarg_gep_uar(i64 %n) {
+entry:
+  %sp = call ptr @llvm.stacksave.p0()
+  %dyn = alloca i8, i64 %n, align 16
+  %offp = call ptr @gep_offset2(ptr %dyn, i64 4)
+  store i8 9, ptr %offp, align 1
+  call void @llvm.stackrestore.p0(ptr %sp)
+  %v = load i8, ptr %offp, align 1
+  ret i8 %v
+}
+IR
+verify_ir "$TMP_DIR/r1_p1_3b_multiarg_gep_helper_neg.ll"
+assert_tv_err "r1_p1_3b_multiarg_gep_helper_neg" "$TMP_DIR/r1_p1_3b_multiarg_gep_helper_neg.ll" "@bad_multiarg_gep_uar" "use-after-lifetime-end-or-restore"
+
+# P1-4: Trailing `, !dbg !N` metadata on static `alloca` and zero-offset GEP (positive + oversized negative)
+cat > "$TMP_DIR/r1_p1_4_dbg_meta_pos.ll" << 'IR'
+declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) nounwind
+declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) nounwind
+
+define i32 @ok_dbg_meta_alloca_gep() !dbg !3 {
+entry:
+  %slot = alloca { i32, i32 }, align 4, !dbg !5
+  %p0 = getelementptr inbounds { i32, i32 }, ptr %slot, i32 0, i32 0, !dbg !5
+  call void @llvm.lifetime.start.p0(i64 8, ptr %p0), !dbg !5
+  store i32 11, ptr %p0, align 4, !dbg !5
+  %v = load i32, ptr %p0, align 4, !dbg !5
+  call void @llvm.lifetime.end.p0(i64 8, ptr %p0), !dbg !5
+  ret i32 %v, !dbg !5
+}
+
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!2}
+!0 = distinct !DICompileUnit(language: DW_LANG_C, file: !1, isOptimized: false, runtimeVersion: 0, emissionKind: NoDebug)
+!1 = !DIFile(filename: "t.sdr", directory: ".")
+!2 = !{i32 2, !"Debug Info Version", i32 3}
+!3 = distinct !DISubprogram(name: "ok_dbg_meta_alloca_gep", scope: !1, file: !1, line: 1, type: !4, unit: !0)
+!4 = !DISubroutineType(types: !{})
+!5 = !DILocation(line: 2, column: 1, scope: !3)
+IR
+verify_ir "$TMP_DIR/r1_p1_4_dbg_meta_pos.ll"
+assert_tv_ok "r1_p1_4_dbg_meta_pos" "$TMP_DIR/r1_p1_4_dbg_meta_pos.ll"
+
+sed 's/i64 8/i64 16/g' "$TMP_DIR/r1_p1_4_dbg_meta_pos.ll" > "$TMP_DIR/r1_p1_4_dbg_meta_neg.ll"
+verify_ir "$TMP_DIR/r1_p1_4_dbg_meta_neg.ll"
+assert_tv_err "r1_p1_4_dbg_meta_neg" "$TMP_DIR/r1_p1_4_dbg_meta_neg.ll" "@ok_dbg_meta_alloca_gep" "lifetime-size-exceeds-alloca"
+
+# P1-5: Nested `@llvm.stacksave` out-of-order (non-LIFO) restore must be rejected
+cat > "$TMP_DIR/r1_p1_5_nested_stacksave_non_lifo.ll" << 'IR'
+declare ptr @llvm.stacksave.p0() nounwind
+declare void @llvm.stackrestore.p0(ptr) nounwind
+
+define void @bad_nested_stacksave_non_lifo(i64 %n, i64 %m) {
+entry:
+  %sp1 = call ptr @llvm.stacksave.p0()
+  %d1 = alloca i8, i64 %n, align 16
+  store i8 1, ptr %d1, align 1
+  %sp2 = call ptr @llvm.stacksave.p0()
+  %d2 = alloca i8, i64 %m, align 16
+  store i8 2, ptr %d2, align 1
+  call void @llvm.stackrestore.p0(ptr %sp1)
+  call void @llvm.stackrestore.p0(ptr %sp2)
+  ret void
+}
+IR
+verify_ir "$TMP_DIR/r1_p1_5_nested_stacksave_non_lifo.ll"
+assert_tv_err "r1_p1_5_nested_stacksave_non_lifo" "$TMP_DIR/r1_p1_5_nested_stacksave_non_lifo.ll" "@bad_nested_stacksave_non_lifo" "stackrestore-out-of-order"
+
+# Bonus: `@llvm.memcpy` carrying dynamic alloca pointer across stack Buf structs -> Use-After-Restore
+cat > "$TMP_DIR/r1_bonus_memcpy_buf_uar.ll" << 'IR'
+declare ptr @llvm.stacksave.p0() nounwind
+declare void @llvm.stackrestore.p0(ptr) nounwind
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg) nounwind
+
+define i8 @bad_memcpy_buf_uar(i64 %n) {
+entry:
+  %buf1 = alloca { ptr, i64 }, align 8
+  %buf2 = alloca { ptr, i64 }, align 8
+  %sp = call ptr @llvm.stacksave.p0()
+  %dyn = alloca i8, i64 %n, align 16
+  store ptr %dyn, ptr %buf1, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %buf2, ptr align 8 %buf1, i64 16, i1 false)
+  store i8 55, ptr %dyn, align 1
+  call void @llvm.stackrestore.p0(ptr %sp)
+  %reloaded = load ptr, ptr %buf2, align 8
+  %v = load i8, ptr %reloaded, align 1
+  ret i8 %v
+}
+IR
+verify_ir "$TMP_DIR/r1_bonus_memcpy_buf_uar.ll"
+assert_tv_err "r1_bonus_memcpy_buf_uar" "$TMP_DIR/r1_bonus_memcpy_buf_uar.ll" "@bad_memcpy_buf_uar" "use-after-lifetime-end-or-restore"
+
+# Bonus: Multiline `invoke` where unwind path leaks lifetime
+cat > "$TMP_DIR/r1_bonus_multiline_invoke_leak.ll" << 'IR'
+declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) nounwind
+declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) nounwind
+declare void @may_throw(ptr)
+declare i32 @__gxx_personality_v0(...)
+
+define void @bad_multiline_invoke_leak() personality ptr @__gxx_personality_v0 {
+entry:
+  %slot = alloca i32, align 4
+  call void @llvm.lifetime.start.p0(i64 4, ptr %slot)
+  invoke void @may_throw(ptr %slot)
+          to label %normal
+          unwind label %lpad
+normal:
+  call void @llvm.lifetime.end.p0(i64 4, ptr %slot)
+  ret void
+lpad:
+  %lp = landingpad { ptr, i32 } cleanup
+  ret void
+}
+IR
+verify_ir "$TMP_DIR/r1_bonus_multiline_invoke_leak.ll"
+assert_tv_err "r1_bonus_multiline_invoke_leak" "$TMP_DIR/r1_bonus_multiline_invoke_leak.ll" "@bad_multiline_invoke_leak" "lifetime-leak-at-exit"
+
 echo "All LLVM IR stack & lifetime Translation Validation tests passed!"
