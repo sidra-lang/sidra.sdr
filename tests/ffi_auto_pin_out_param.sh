@@ -177,6 +177,7 @@ extern "ffi_inc_cell_i32" def cIncCell(out: Cell Int32, delta: Int32): Void
 extern "ffi_read_foreign" def cReadForeign(p: ForeignPtr): Int32
 extern "ffi_write_foreign" def cWriteForeign(p: ForeignPtr, v: Int32): Void
 extern "ffi_read_foreign" def cReadId(p: FpId): Int32
+extern noalloc "gc_foreign_ptr_get" def cFpRawNoDoubleUnwrap(fp: ForeignPtr): Ptr
 extern "ffi_fill_bytes_blocking" def cFillMyBytes(b: MyBytes, len: Int32, seed: Char): Void
 extern "ffi_inc_cell_i32" def cIncMyOut(out: MyOut, delta: Int32): Void
 extern "ffi_inc_cell_i32" def cIncMyInt32(out: Cell MyInt32, delta: Int32): Void
@@ -323,7 +324,7 @@ def testEscapingAndInlineCell(): Void = {
     mutateHeapCell(escaped);
     if (@escaped != 17i32) panic("bad escaped cell out");
 
-    // ActiveInlineCell inside a >64B boxed heap ADT stored in MutArray
+    // Non-stack heap Cell path via >64B ADT stored in MutArray (tests heap Cell keep-alive pin)
     let hArr = arrayNew(1, makeHeapInline(100i32));
     let hi = arrayGet(hArr, 0);
     mutateHeapInline(hi);
@@ -412,11 +413,36 @@ def testBytesPinAndGcStress(): Void = {
     ()
 }
 
+def growAndReturnLen(b: Bytes): Int32 = {
+    let i = cell 0;
+    while (@i < 1600) {
+        bytesPushByte(b, 0);
+        i <- @i + 1
+    };
+    intToI32(bytesLen(b))
+}
+
+def testBytesGrowArgEvalOrder(): Void = {
+    // P1-3 regression: `b` starts with 32B capacity; arg 2 grows `b` to 1600B.
+    // Codegen MUST load `b.raw` after arg 2 finishes evaluating.
+    let b = bytesNew();
+    cFillBlocking(b, growAndReturnLen(b), intToChar(7));
+    if (bytesLen(b) != 1600) panic("bad grown bytes len");
+    let i = cell 0;
+    while (@i < 1600) {
+        if (bytesGet(b, @i) != ((7 + @i) & 255)) panic("corrupted bytes after arg-eval resize");
+        i <- @i + 1
+    }
+}
+
 def testForeignPtrDirect(): Void = {
     let fp = foreignAlloc(16);
     cWriteForeign(fp, 777i32);
     if (cReadForeign(fp) != 777i32) panic("bad direct ForeignPtr");
     if (cReadId(FpId(fp)) != 777i32) panic("bad transparent ForeignPtr newtype");
+    // P1-1 regression: direct binding to `gc_foreign_ptr_get` must NOT double-unwrap
+    let raw = cFpRawNoDoubleUnwrap(fp);
+    if (cReadPtrI32(raw) != 777i32) panic("bad gc_foreign_ptr_get no double-unwrap");
     sys.ffi.withForeign(fp, p -> {
         writeI32Le(p, 0, 888);
         if (cReadForeign(fp) != 888i32) panic("bad withForeign + direct ForeignPtr")
@@ -429,6 +455,7 @@ def main(): Void = {
     testLoopAndOrder();
     testEscapingAndInlineCell();
     testBytesPinAndGcStress();
+    testBytesGrowArgEvalOrder();
     testForeignPtrDirect();
     printLn("OK")
 }
@@ -478,19 +505,33 @@ for fn_sub in ("testStackCellOut", "testStackOptPtrAndStructs"):
     assert "alloca " in fb, f"{nm} expected stack alloca"
     assert "gc_alloc" not in fb and "tlab_alloc" not in fb, f"{nm} unexpectedly heap-allocated:\n{fb}"
 
-# 4. Direct ForeignPtr unwraps via gc_foreign_ptr_get and emits keep-alive
+# 4. Direct ForeignPtr unwraps via gc_foreign_ptr_get and emits keep-alive;
+#    direct `gc_foreign_ptr_get` extern itself must NOT double-unwrap (P1-1).
 nm_fp, fb_fp = fn_body("testForeignPtrDirect")
 assert "gc_foreign_ptr_get" in fb_fp, f"{nm_fp} missing gc_foreign_ptr_get"
 assert 'asm sideeffect "", "r,~{memory}"' in fb_fp, f"{nm_fp} missing ForeignPtr keep-alive"
+# Count calls to @gc_foreign_ptr_get in testForeignPtrDirect:
+# cWriteForeign (1) + cReadForeign (1) + cReadId (1) + cFpRawNoDoubleUnwrap (1, NOT 2!) + withForeign (1) + cReadForeign (1) = <= 6
+fp_get_calls = re.findall(r'call ptr @gc_foreign_ptr_get\(ptr %[^\s)]+\)', fb_fp)
+for m_dbl in re.finditer(r'(%[^\s=]+)\s*=\s*call ptr @gc_foreign_ptr_get\([^)]*\)\s*\n\s*%[^\s=]+\s*=\s*call ptr @gc_foreign_ptr_get\(ptr \1\)', fb_fp):
+    raise AssertionError(f"double gc_foreign_ptr_get unwrap detected: {m_dbl.group(0)}")
 
-# 5. Heap Cell and ActiveInlineCell passed to extern emit keep-alive pins
+# 5. Heap Cell passed to extern emits keep-alive pins
 nm_hc, fb_hc = fn_body("mutateHeapCell")
 hc_pins = re.findall(r'call void asm sideeffect "", "r,~\{memory\}"\(ptr (%[^\s)]+)\)', fb_hc)
 assert len(hc_pins) >= 1, f"{nm_hc} expected keep-alive pin for heap cell, got {hc_pins}"
 
 nm_in, fb_in = fn_body("mutateHeapInline")
 in_pins = re.findall(r'call void asm sideeffect "", "r,~\{memory\}"\(ptr (%[^\s)]+)\)', fb_in)
-assert len(in_pins) >= 1, f"{nm_in} expected keep-alive pins for inline/heap cell, got {in_pins}"
+assert len(in_pins) >= 1, f"{nm_in} expected keep-alive pins for heap cell, got {in_pins}"
+
+# 6. Two-phase evaluation (P1-3): in testBytesGrowArgEvalOrder, growAndReturnLen MUST run before loading Bytes.raw
+nm_gr, fb_gr = fn_body("testBytesGrowArgEvalOrder")
+idx_grow = fb_gr.find("growAndReturnLen")
+idx_fill = fb_gr.find("ffi_fill_bytes_blocking")
+assert idx_grow != -1 and idx_fill != -1 and idx_grow < idx_fill, f"expected grow before fill in {nm_gr}"
+if "extractvalue" in fb_gr[:idx_grow]:
+    raise AssertionError(f"Bytes.raw extracted before growAndReturnLen finished in {nm_gr}:\n{fb_gr}")
 
 print("PASS [ir_invariants_verified]")
 PY
@@ -608,6 +649,83 @@ extern ptr def cBad(fp: Ptr, p: Cell Bool): Void
 def main(): Void = ()
 EOF
 expect_check_err "neg_extern_ptr_cell_bool" "$TMP_DIR/neg_extern_ptr_cell_bool.sdr" "Cell Bool.*i1"
+
+# P1-4: Simd inside Cell (and extern data containing Simd) violates 16B/32B alignment
+cat > "$TMP_DIR/neg_cell_simd_128.sdr" <<'EOF'
+use std.simd.F32x4
+extern "c_bad" def cBad(p: Cell F32x4): Void
+def main(): Void = ()
+EOF
+expect_check_err "neg_cell_simd_128" "$TMP_DIR/neg_cell_simd_128.sdr" "8-byte alignment.*SIMD"
+
+cat > "$TMP_DIR/neg_cell_simd_256.sdr" <<'EOF'
+use std.simd.I64x4
+extern "c_bad" def cBad(p: Cell I64x4): Void
+def main(): Void = ()
+EOF
+expect_check_err "neg_cell_simd_256" "$TMP_DIR/neg_cell_simd_256.sdr" "8-byte alignment.*SIMD"
+
+# P1-2: pub extern export & sys.ffi.fnPtrTyped reject Bytes, ForeignPtr, and invalid Cell payloads/returns
+cat > "$TMP_DIR/neg_exp_bytes_param.sdr" <<'EOF'
+use std.bytes.Bytes
+pub extern "c_exp" def cExp(b: Bytes): Void = ()
+def main(): Void = ()
+EOF
+expect_check_err "neg_exp_bytes_param" "$TMP_DIR/neg_exp_bytes_param.sdr" "'Bytes' cannot be used as a parameter"
+
+cat > "$TMP_DIR/neg_exp_bytes_ret.sdr" <<'EOF'
+use std.bytes.{Bytes, bytesNew}
+pub extern "c_exp" def cExp(): Bytes = bytesNew()
+def main(): Void = ()
+EOF
+expect_check_err "neg_exp_bytes_ret" "$TMP_DIR/neg_exp_bytes_ret.sdr" "'Bytes' cannot be used as a return type"
+
+cat > "$TMP_DIR/neg_exp_fp_param.sdr" <<'EOF'
+pub extern "c_exp" def cExp(p: ForeignPtr): Void = ()
+def main(): Void = ()
+EOF
+expect_check_err "neg_exp_fp_param" "$TMP_DIR/neg_exp_fp_param.sdr" "'ForeignPtr' cannot be used as a parameter"
+
+cat > "$TMP_DIR/neg_exp_fp_ret.sdr" <<'EOF'
+use sys.ffi.foreignAlloc
+pub extern "c_exp" def cExp(): ForeignPtr = foreignAlloc(8)
+def main(): Void = ()
+EOF
+expect_check_err "neg_exp_fp_ret" "$TMP_DIR/neg_exp_fp_ret.sdr" "'ForeignPtr' cannot be used as a return type"
+
+cat > "$TMP_DIR/neg_exp_cell_bool.sdr" <<'EOF'
+pub extern "c_exp" def cExp(c: Cell Bool): Void = ()
+def main(): Void = ()
+EOF
+expect_check_err "neg_exp_cell_bool" "$TMP_DIR/neg_exp_cell_bool.sdr" "Cell Bool.*i1"
+
+cat > "$TMP_DIR/neg_exp_cell_ret.sdr" <<'EOF'
+pub extern "c_exp" def cExp(): Cell Int32 = cell 0i32
+def main(): Void = ()
+EOF
+expect_check_err "neg_exp_cell_ret" "$TMP_DIR/neg_exp_cell_ret.sdr" "cannot be used as a return type"
+
+cat > "$TMP_DIR/neg_cb_bytes.sdr" <<'EOF'
+use std.bytes.Bytes
+use sys.ffi.fnPtrTyped
+def cb(b: Bytes): Void = ()
+def main(): Void = { let _ = fnPtrTyped(cb); () }
+EOF
+expect_check_err "neg_cb_bytes" "$TMP_DIR/neg_cb_bytes.sdr" "'Bytes' cannot be used as a parameter"
+
+cat > "$TMP_DIR/neg_cb_fp.sdr" <<'EOF'
+use sys.ffi.fnPtrTyped
+def cb(p: ForeignPtr): Void = ()
+def main(): Void = { let _ = fnPtrTyped(cb); () }
+EOF
+expect_check_err "neg_cb_fp" "$TMP_DIR/neg_cb_fp.sdr" "'ForeignPtr' cannot be used as a parameter"
+
+cat > "$TMP_DIR/neg_cb_cell_bool.sdr" <<'EOF'
+use sys.ffi.fnPtrTyped
+def cb(c: Cell Bool): Void = ()
+def main(): Void = { let _ = fnPtrTyped(cb); () }
+EOF
+expect_check_err "neg_cb_cell_bool" "$TMP_DIR/neg_cb_cell_bool.sdr" "Cell Bool.*i1"
 
 # 3. Multi-target rejections: JS & WasmGC
 cat > "$TMP_DIR/target_bytes.sdr" <<'EOF'
