@@ -57,12 +57,12 @@ _CLANG_VER_FLAGS=""
 if [ -n "$OPT_BIN" ]; then
     _SELECTED="opt"
     if [ "${SIDRA_VERIFY_IR_QUIET:-0}" != "1" ]; then
-        echo "[verify_ir] tool=opt path=$OPT_BIN version=$(_first_ver "$OPT_BIN")" >&2
+        echo "[verify_ir] tool=opt path=$OPT_BIN version=$(_first_ver "$OPT_BIN")"
     fi
 elif [ -n "$LLVM_AS_BIN" ]; then
     _SELECTED="llvm-as"
     if [ "${SIDRA_VERIFY_IR_QUIET:-0}" != "1" ]; then
-        echo "[verify_ir] tool=llvm-as path=$LLVM_AS_BIN version=$(_first_ver "$LLVM_AS_BIN")" >&2
+        echo "[verify_ir] tool=llvm-as path=$LLVM_AS_BIN version=$(_first_ver "$LLVM_AS_BIN")"
     fi
 else
     # Self-probe clang fallback against an SSA dominance-violating IR snippet.
@@ -108,7 +108,7 @@ IR
     _SELECTED="clang"
     _CLANG_VER_FLAGS="$_selected_flags"
     if [ "${SIDRA_VERIFY_IR_QUIET:-0}" != "1" ]; then
-        echo "[verify_ir] tool=clang path=$CC flags='${_CLANG_VER_FLAGS:-none}' version=$(_first_ver "$CC") (dominance self-probe ok)" >&2
+        echo "[verify_ir] tool=clang path=$CC flags='${_CLANG_VER_FLAGS:-none}' version=$(_first_ver "$CC") (dominance self-probe ok)"
     fi
 fi
 

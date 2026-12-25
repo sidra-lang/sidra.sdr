@@ -271,7 +271,8 @@ def parse_fn_signature(src: str, fn_name: str) -> tuple[list[tuple[str, str]], s
 
 
 def replace_main(src: str, new_main: str) -> str:
-    """Remove any top-level `def main` definition and append `new_main`."""
+    """Replace any top-level `def main` with blank lines (preserving line numbers
+    for all preceding/following declarations) and append `new_main` at the end."""
     m = re.search(r"(?m)^(?:pub\s+)?def\s+main\s*\(", src)
     if not m:
         return src.rstrip() + "\n\n" + new_main.strip() + "\n"
@@ -279,6 +280,7 @@ def replace_main(src: str, new_main: str) -> str:
     lines = src[start:].splitlines(keepends=True)
     # Walk until the next top-level declaration or EOF.
     end_off = len(src[start:])
+    blank_count = 0
     pos = 0
     for i, line in enumerate(lines):
         if i > 0 and line and not line[0].isspace() and re.match(
@@ -288,11 +290,16 @@ def replace_main(src: str, new_main: str) -> str:
             end_off = pos
             break
         pos += len(line)
-    # Handle single-line `def main(): Void = ...` followed by blank/comment/code safely.
-    before = src[:start].rstrip()
-    after = src[start + end_off :].lstrip()
-    pieces = [p for p in (before, after, new_main.strip()) if p]
-    return "\n\n".join(pieces) + "\n"
+        blank_count += 1
+    before = src[:start]
+    after = src[start + end_off :]
+    # Preserve exact line numbers of everything outside `def main`.
+    if after:
+        rebuilt = before + ("\n" * blank_count) + after
+        return rebuilt.rstrip("\n") + "\n\n" + new_main.strip() + "\n"
+    if not before.endswith("\n"):
+        before += "\n"
+    return before + new_main.strip() + "\n"
 
 
 def _run_harness_eval(sidra_bin: str, source: str, timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
@@ -353,18 +360,38 @@ def _has_explicit_runtime_trap(res: subprocess.CompletedProcess[str]) -> bool:
     )
 
 
+_CONTRACT_ERR_RE = re.compile(
+    r"Contract error:\s*([a-z_]+)\s+violated\s+at\s+<stdin>:(\d+):(\d+)",
+    re.IGNORECASE,
+)
+
+
+def _parse_contract_error(res: subprocess.CompletedProcess[str]) -> tuple[str, int, int] | None:
+    """Extract (kind, line, col) from `Contract error: <kind> violated at <stdin>:<line>:<col>`."""
+    m = _CONTRACT_ERR_RE.search((res.stderr or "") + "\n" + (res.stdout or ""))
+    if not m:
+        return None
+    return m.group(1).lower(), int(m.group(2)), int(m.group(3))
+
+
+def _expected_contract_word(kind: str) -> str | None:
+    if kind in ("requires", "ensures", "assert", "decreases"):
+        return kind
+    if kind in ("invariant_init", "invariant_preserve"):
+        return "invariant"
+    return None
+
+
 def _violation_matches_kind(kind: str, res: subprocess.CompletedProcess[str]) -> bool:
     txt = _combined_output(res)
-    if kind == "requires":
-        return "requires violated" in txt
-    if kind == "ensures":
-        return "ensures violated" in txt
-    if kind == "assert":
-        return ("assert violated" in txt or "assertion failed" in txt) and "requires violated" not in txt
-    if kind == "decreases":
-        return "decreases violated" in txt
-    if kind in ("invariant_init", "invariant_preserve"):
-        return "invariant violated" in txt
+    exp_word = _expected_contract_word(kind)
+    if exp_word is not None:
+        parsed = _parse_contract_error(res)
+        if parsed is not None:
+            return parsed[0] == exp_word
+        if kind == "assert":
+            return "assertion failed" in txt and "requires violated" not in txt
+        return False
     if kind in ("div_zero", "div_by_zero"):
         return (
             "requires violated" not in txt
@@ -383,6 +410,56 @@ def _violation_matches_kind(kind: str, res: subprocess.CompletedProcess[str]) ->
             "requires violated" not in txt
             and any(tok in txt for tok in ("out of bounds", "out of range", "index"))
         )
+    return False
+
+
+def _callee_requires_lines(src: str, ob: dict) -> set[int]:
+    """For a call-site `requires` obligation (`ob["line"]` is the call site, while
+    `sidra eval` reports the callee's `requires` clause line), return the exact
+    1-based line numbers of `requires` clauses inside the named callee."""
+    msg = ob.get("message") or ""
+    m_callee = re.search(r"precondition of `([^`]+)`", msg)
+    if not m_callee:
+        return set()
+    callee = m_callee.group(1).split(".")[-1]
+    lines = src.splitlines()
+    hdr_re = re.compile(rf"^(?:pub\s+)?(?:verified\s+)?def\s+{re.escape(callee)}\s*\(")
+    req_lines: set[int] = set()
+    for i, ln in enumerate(lines):
+        if hdr_re.match(ln):
+            j = i + 1
+            while j < len(lines):
+                s = lines[j].strip()
+                if s.startswith("requires ") or s.startswith("requires("):
+                    req_lines.add(j + 1)
+                elif s.startswith("=") or (lines[j] and not lines[j][0].isspace()):
+                    break
+                j += 1
+    return req_lines
+
+
+def _violation_matches_ob(ob: dict, res: subprocess.CompletedProcess[str], src: str = "") -> bool:
+    """Match runtime trap against the target obligation's kind AND source location."""
+    kind = ob.get("kind", "")
+    if not _violation_matches_kind(kind, res):
+        return False
+    exp_word = _expected_contract_word(kind)
+    if exp_word is None:
+        return True
+    parsed = _parse_contract_error(res)
+    ob_line = ob.get("line")
+    ob_col = ob.get("col")
+    if parsed is None:
+        return ob_line is None
+    _, act_line, act_col = parsed
+    if ob_line is not None and act_line == ob_line and (ob_col is None or act_col == ob_col):
+        return True
+    # Call-site `requires` obligations carry the caller's call-site span in verify JSON,
+    # whereas runtime reports the callee's `requires` clause line.
+    if kind == "requires" and src:
+        callee_reqs = _callee_requires_lines(src, ob)
+        if act_line in callee_reqs:
+            return True
     return False
 
 
@@ -561,22 +638,50 @@ def _fn_body_text(src: str, fn_name: str) -> str:
     return "\n".join(out)
 
 
-def _has_weak_or_missing_loop_invariant(src: str, fn_name: str, ob: dict) -> bool:
-    """Return True only when the obligation is an abstract `"may not hold"` result
-    on a function containing a `while` loop with no invariant or literal `invariant true`."""
-    msg = (ob.get("message") or "").strip()
-    if not msg.endswith("may not hold"):
-        return False
+def _has_trivial_loop_invariant_in_body(src: str, fn_name: str) -> bool:
+    """Return True only when a `while` loop in `fn_name` has the exact literal
+    invariant expression `true` or `(true)` (NOT `true && ...`)."""
     body = _fn_body_text(src, fn_name)
-    if not re.search(r"\bwhile\b", body):
-        return False
+    for m in re.finditer(r"\binvariant\s+([^{;]*?)(?=\bdecreases\b|\{)", body):
+        expr = m.group(1).strip()
+        while expr.startswith("(") and expr.endswith(")"):
+            # Only unwrap if the outer parens wrap the entire expression.
+            depth = 0
+            wraps_all = True
+            for i, ch in enumerate(expr[:-1]):
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        wraps_all = False
+                        break
+            if wraps_all and depth == 1:
+                expr = expr[1:-1].strip()
+            else:
+                break
+        if expr == "true":
+            return True
+    return False
+
+
+def _is_loop_havoc_abstraction(src: str, fn_name: str, data: dict, ob: dict) -> bool:
+    """Structured check for unreplayable loop-havoc abstraction diagnostics.
+
+    1. Obligation itself carries `reason == "missing_loop_invariant"`.
+    2. Another obligation on the exact same function in this verify run carries
+       `reason == "missing_loop_invariant"` (e.g., `loopNoInv`'s postcondition
+       havoced because its loop lacks an invariant).
+    3. Function contains an explicit trivial literal `invariant true` / `invariant (true)`.
+    """
     if ob.get("reason") == "missing_loop_invariant":
         return True
-    if not re.search(r"\binvariant\b", body):
+    if any(
+        o.get("fn") == ob.get("fn") and o.get("reason") == "missing_loop_invariant"
+        for o in (data.get("obligations") or [])
+    ):
         return True
-    if re.search(r"\binvariant\s*\(?\s*true\s*\)?", body):
-        return True
-    return False
+    return _has_trivial_loop_invariant_in_body(src, fn_name)
 
 
 def _replay_standard_obligation(sidra_bin: str, src_path: Path, data: dict, ob: dict) -> None:
@@ -658,27 +763,35 @@ def _replay_standard_obligation(sidra_bin: str, src_path: Path, data: dict, ob: 
             STATS.inc("ce_skipped", "eval_compile_err")
             return
         if res.returncode != 0:
-            if _violation_matches_kind(kind, res):
+            if _violation_matches_ob(ob, res, src=src):
                 STATS.inc("ce_replayed")
                 return
             wrong_kind_err = f"rc={res.returncode} stderr={res.stderr.strip()!r} stdout={res.stdout.strip()!r}"
 
     if wrong_kind_err is not None:
-        # If the same function already has an earlier refuted precondition/safety
-        # obligation in this verifier run, runtime execution legitimately traps on
-        # that earlier failure before reaching a later `ensures` check (e.g.
-        # `_run_shared_calls` `probe(x)` calling `positive(0)` before `ensures false`).
-        if kind == "ensures" and "requires violated" in wrong_kind_err:
-            earlier_req_refuted = any(
-                o is not ob
-                and o.get("fn") == ob.get("fn")
-                and o.get("verdict") == "refuted"
-                and o.get("kind") == "requires"
-                for o in (data.get("obligations") or [])
+        # Only allow masking when the exact runtime `Contract error: requires violated at <line>:<col>`
+        # matches a refuted `requires` obligation on the same function (either at the obligation's
+        # own line:col or at the named callee's `requires` clause line).
+        if kind == "ensures":
+            parsed = _parse_contract_error(
+                subprocess.CompletedProcess([], 1, stdout="", stderr=wrong_kind_err)
             )
-            if earlier_req_refuted:
-                STATS.inc("ce_skipped", "masked_by_earlier_refuted_req")
-                return
+            if parsed is not None and parsed[0] == "requires":
+                _, act_line, act_col = parsed
+                matched_earlier_req = any(
+                    o is not ob
+                    and o.get("fn") == ob.get("fn")
+                    and o.get("verdict") == "refuted"
+                    and o.get("kind") == "requires"
+                    and (
+                        (o.get("line") == act_line and (o.get("col") is None or o.get("col") == act_col))
+                        or act_line in _callee_requires_lines(src, o)
+                    )
+                    for o in (data.get("obligations") or [])
+                )
+                if matched_earlier_req:
+                    STATS.inc("ce_skipped", "masked_by_earlier_refuted_req")
+                    return
         arg_str = ", ".join(args)
         raise AssertionError(
             f"VERIFIER_WRONG_VIOLATION [{kind}]: {src_path.name} :: {fn_short}({arg_str}) failed with non-matching error: {wrong_kind_err}\n"
@@ -687,8 +800,7 @@ def _replay_standard_obligation(sidra_bin: str, src_path: Path, data: dict, ob: 
     if has_nan_arg:
         STATS.inc("ce_skipped", "nan_payload_collapsed")
         return
-    if _has_weak_or_missing_loop_invariant(src, fn_short, ob):
-        # Loops with missing or literal-`true` invariants yield abstract havoc witnesses ("may not hold").
+    if _is_loop_havoc_abstraction(src, fn_short, data, ob):
         STATS.inc("ce_skipped", "loop_havoc_abstraction")
         return
     arg_str = ", ".join(args)
@@ -720,6 +832,10 @@ def observe_verify_result(
     if not isinstance(data, dict):
         return
     sidra_bin = cmd[0]
+    if cwd is not None and not Path(sidra_bin).is_absolute() and ("/" in sidra_bin or "\\" in sidra_bin):
+        cand = Path(cwd) / sidra_bin
+        if cand.exists():
+            sidra_bin = str(cand.resolve())
     mode = data.get("mode", "")
 
     if mode == "protocol":
@@ -1144,5 +1260,120 @@ def main(): Void = ()
         except AssertionError as exc:
             caught_cwd = "VERIFIER_SPURIOUS_REFUTATION" in str(exc)
         assert caught_cwd, "verify_oracle self-test failed to resolve relative path via cwd!"
+
+        # Self-test: `outer.ensures` must NOT accept `inner.ensures` violating on a different line.
+        oi_src = """verified def inner(x: Int): Int
+    ensures r -> r > 10
+= x
+verified def outer(x: Int): Int
+    ensures r -> r > 100
+= inner(x)
+def main(): Void = ()
+"""
+        oi_p = tmp / "oracle_outer_inner.sdr"
+        oi_p.write_text(oi_src, encoding="utf-8", newline="\n")
+        fake_oi = json.dumps({
+            "ok": False,
+            "obligations": [{
+                "fn": "outer",
+                "kind": "ensures",
+                "verdict": "refuted",
+                "line": 5,
+                "col": 5,
+                "counterexample_typed": [{"name": "x", "type": "Int", "value": "0"}],
+            }],
+        })
+        caught_oi = False
+        try:
+            observe_verify_result(
+                [sidra, "verify", "--no-project", "--json", str(oi_p)],
+                subprocess.CompletedProcess([], 1, stdout=fake_oi, stderr=""),
+            )
+        except AssertionError as exc:
+            caught_oi = "VERIFIER_WRONG_VIOLATION" in str(exc)
+        assert caught_oi, "verify_oracle self-test failed to reject inner.ensures masking outer.ensures!"
+
+        # Self-test: `invariant true && @i >= 0 && @i <= 1` must NOT be misclassified as trivial `invariant true`.
+        strong_inv_src = """verified def strongLoop(x: Int): Int
+    ensures r -> r == x
+= {
+    let i = cell 0;
+    while (@i < 1) invariant true && @i >= 0 && @i <= 1 { i <- @i + 1 };
+    x
+}
+def main(): Void = ()
+"""
+        si_p = tmp / "oracle_strong_inv.sdr"
+        si_p.write_text(strong_inv_src, encoding="utf-8", newline="\n")
+        fake_si = json.dumps({
+            "ok": False,
+            "obligations": [{
+                "fn": "strongLoop",
+                "kind": "ensures",
+                "verdict": "refuted",
+                "reason": "counterexample_found",
+                "line": 2,
+                "col": 5,
+                "message": "postcondition of `strongLoop` may not hold",
+                "counterexample_typed": [{"name": "x", "type": "Int", "value": "0"}],
+            }],
+        })
+        caught_si = False
+        try:
+            observe_verify_result(
+                [sidra, "verify", "--no-project", "--json", str(si_p)],
+                subprocess.CompletedProcess([], 1, stdout=fake_si, stderr=""),
+            )
+        except AssertionError as exc:
+            caught_si = "VERIFIER_SPURIOUS_REFUTATION" in str(exc)
+        assert caught_si, "verify_oracle self-test misclassified `invariant true && ...` as trivial `invariant true`!"
+
+        # Self-test: structured `missing_loop_invariant` with non-`may not hold` message must skip cleanly.
+        mli_src = """verified def loopNoInv(n: Int): Int
+    requires n >= 0
+    ensures r -> r == n
+= {
+    let i = cell 0;
+    while (@i < n) decreases n - @i { i <- @i + 1 };
+    @i
+}
+def main(): Void = ()
+"""
+        mli_p = tmp / "oracle_mli.sdr"
+        mli_p.write_text(mli_src, encoding="utf-8", newline="\n")
+        fake_mli = json.dumps({
+            "ok": False,
+            "obligations": [{
+                "fn": "loopNoInv",
+                "kind": "decreases",
+                "verdict": "refuted",
+                "reason": "missing_loop_invariant",
+                "line": 6,
+                "col": 20,
+                "message": "loop `decreases` measure may be negative or may not strictly decrease in `loopNoInv`",
+                "counterexample_typed": [{"name": "n", "type": "Int", "value": "1"}],
+            }],
+        })
+        before_skip = STATS.ce_skipped
+        observe_verify_result(
+            [sidra, "verify", "--no-project", "--json", str(mli_p)],
+            subprocess.CompletedProcess([], 1, stdout=fake_mli, stderr=""),
+        )
+        assert STATS.ce_skipped == before_skip + 1, "missing_loop_invariant must be classified as loop_havoc_abstraction!"
+
+        # Self-test: relative `./<sidra>` executable path resolved against `cwd`.
+        rel_sidra = tmp / "rel_sidra_link"
+        if not rel_sidra.exists():
+            rel_sidra.symlink_to(sidra)
+        caught_rel_bin = False
+        try:
+            observe_verify_result(
+                [f"./{rel_sidra.name}", "verify", "--no-project", "--json", self_p.name],
+                subprocess.CompletedProcess([], 1, stdout=fake_json, stderr=""),
+                cwd=tmp,
+            )
+        except AssertionError as exc:
+            caught_rel_bin = "VERIFIER_SPURIOUS_REFUTATION" in str(exc)
+        assert caught_rel_bin, "verify_oracle self-test failed to resolve relative sidra binary via cwd!"
 
     print(f"PASS [verify_differential_oracle]: {STATS.summary()}")

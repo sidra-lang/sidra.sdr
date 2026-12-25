@@ -95,18 +95,59 @@ EOF
     fi
     if [ "$ASAN_SUPPORTED" = "1" ]; then
         make -C "$ASAN_WORK/runtime" CC="$CC" OUT_DIR="$ASAN_OUT" \
-            CFLAGS='-c -O2 -Wall -fsanitize=address -DSIDRA_TEST_QUOTED="hello world"' \
+            CFLAGS='-c -O2 -Wall -fsanitize=address -DSIDRA_TEST_QUOTED="\"hello world\""' \
             sdr_pal.o sdr_os_fs.o sdr_os_net.o sdr_os_poll.o sdr_os_proc.o >/dev/null
-        "$PYTHON" - "$ASAN_WORK/runtime" <<'PY'
+        "$PYTHON" - "$ASAN_WORK/runtime" "$CC" "$TMP_DIR" <<'PY'
 import pathlib, re, subprocess, sys
 
 rt_dir = pathlib.Path(sys.argv[1])
-for name in ("sdr_pal.o", "sdr_os_fs.o", "sdr_os_net.o", "sdr_os_poll.o", "sdr_os_proc.o"):
+cc = sys.argv[2]
+tmp_dir = pathlib.Path(sys.argv[3])
+objs = ("sdr_pal.o", "sdr_os_fs.o", "sdr_os_net.o", "sdr_os_poll.o", "sdr_os_proc.o")
+for name in objs:
     obj = rt_dir / name
     assert obj.is_file(), f"missing {obj}"
     out = subprocess.check_output(["nm", str(obj)], text=True)
     assert re.search(r"__asan_", out), f"CFLAGS -fsanitize=address did not propagate to {name}"
-print("PASS [rt_cflags_cold_asan_and_quoted_flag_propagation]: all 5 C objects instrumented with ASan")
+
+# Verify via `make -B -n` that BOTH hot (`CFLAGS`) and cold (`CFLAGS_COLD`) compile rules
+# keep `-fsanitize=address` AND verbatim `-DSIDRA_TEST_QUOTED="\"hello world\""`.
+cflag_arg = 'CFLAGS=-c -O2 -Wall -fsanitize=address -DSIDRA_TEST_QUOTED="\\"hello world\\""'
+dry = subprocess.check_output(
+    ["make", "-C", str(rt_dir), "-B", "-n", f"CC={cc}", cflag_arg, *objs],
+    text=True,
+)
+for name in objs:
+    lines = [ln for ln in dry.splitlines() if f"-o {name}" in ln]
+    assert len(lines) == 1, f"expected 1 compile command for {name}, got {lines}"
+    cmd = lines[0]
+    assert "-fsanitize=address" in cmd, f"missing -fsanitize=address in {name} command: {cmd}"
+    assert '-DSIDRA_TEST_QUOTED="\\"hello world\\""' in cmd, (
+        f"quoted macro lost or altered in {name} command: {cmd}"
+    )
+
+# Also compile and run a tiny probe using the exact cold-rule command extracted for `sdr_os_fs.o`.
+cold_cmd = [ln for ln in dry.splitlines() if "-o sdr_os_fs.o" in ln][0]
+probe_c = tmp_dir / "test_cold_quoted_macro.c"
+probe_c.write_text(
+    '#include <stdio.h>\n#include <string.h>\n'
+    '#ifndef SIDRA_TEST_QUOTED\n#error "SIDRA_TEST_QUOTED missing"\n#endif\n'
+    'int main(void) {\n'
+    '  if (strcmp(SIDRA_TEST_QUOTED, "hello world") != 0) return 1;\n'
+    '  puts("PASS [cold_quoted_macro_exec]");\n'
+    '  return 0;\n'
+    '}\n',
+    encoding="utf-8",
+)
+# Replace `-c` + `sdr_os_fs.o` + `sdr_os_fs.c` with compiling+running the probe executable.
+exec_cmd = (
+    cold_cmd.replace("-c ", "")
+    .replace("-o sdr_os_fs.o", f"-o {tmp_dir / 'test_cold_quoted_macro'}")
+    .replace("sdr_os_fs.c", str(probe_c))
+)
+subprocess.run(["sh", "-c", exec_cmd], cwd=str(rt_dir), check=True)
+subprocess.run([str(tmp_dir / "test_cold_quoted_macro")], check=True)
+print("PASS [rt_cflags_cold_asan_and_quoted_flag_propagation]: all 5 C objects instrumented with ASan and keep quoted macro verbatim")
 PY
         PASS=$((PASS + 1))
     else
