@@ -82,6 +82,96 @@ def monStallNs(): Int = 25000000
 def monMaxBatch(): Int32 = 4i32
 def poolDefaultIdleMs(): Int = 30000
 
+// ============================================================================
+// Spec-First Verified Scheduling, Timer, Ring & Actor Lifecycle Kernels
+// ============================================================================
+
+/// Map any signed 64-bit RNG output (including `INT64_MIN`) into `[0, INT64_MAX]`
+/// by clearing only the sign bit (preserving all lower 63 bits).
+pub verified def rngToNonNeg(raw: Int): Int
+    ensures r -> r >= 0
+    ensures r -> raw >= 0 ==> r == raw
+    ensures r -> raw < 0 ==> r == raw - (-9223372036854775807 - 1)
+    ensures r -> raw == (-9223372036854775807 - 1) ==> r == 0
+= raw & 9223372036854775807
+
+/// Overflow-free modular ring index for `base in [0, cap)` and `offset in [0, cap]`.
+pub verified def ringSlotIdx(base: Int, offset: Int, cap: Int): Int
+    requires cap > 0 && base >= 0 && base < cap && offset >= 0 && offset <= cap
+    ensures r -> r >= 0 && r < cap
+    ensures r -> offset == 0 ==> r == base
+    ensures r -> offset == cap ==> r == base
+    ensures r -> offset < cap - base ==> r == base + offset
+    ensures r -> offset >= cap - base ==> r + (cap - offset) == base
+= {
+    let rem = cap - base;
+    if (offset < rem) base + offset else offset - rem
+}
+
+/// Non-negative work-stealing start worker index for any 64-bit RNG value and `n > 0`.
+pub verified def stealStartIdx(rawRng: Int, n: Int): Int
+    requires n > 0
+    ensures r -> r >= 0 && r < n
+    ensures r -> rawRng >= 0 ==> r == rawRng % n
+    ensures r -> rawRng == (-9223372036854775807 - 1) ==> r == 0
+= rngToNonNeg(rawRng) % n
+
+/// Non-negative work-stealing victim index in `[0, n)` for any 64-bit seed (incl. `INT64_MIN`).
+pub verified def stealWorkerIdx(rawRng: Int, n: Int, step: Int): Int
+    requires n > 0 && step >= 0 && step < n
+    ensures r -> r >= 0 && r < n
+    ensures r -> rawRng >= 0 && step == 0 ==> r == rawRng % n
+    ensures r -> rawRng == (-9223372036854775807 - 1) ==> r == step
+    ensures r -> step < n - stealStartIdx(rawRng, n) ==> r == stealStartIdx(rawRng, n) + step
+    ensures r -> step >= n - stealStartIdx(rawRng, n) ==> r + (n - step) == stealStartIdx(rawRng, n)
+= ringSlotIdx(stealStartIdx(rawRng, n), step, n)
+
+/// Saturating millisecond deadline addition; never wraps signed 64-bit timestamps negative.
+pub verified def deadlineAddMsSat(nowNs: Int, ms: Int): Int
+    ensures r -> (nowNs >= 0 && ms <= 0) ==> r == nowNs
+    ensures r -> (nowNs >= 0 && ms > 0) ==> (r >= nowNs && r <= 9223372036854775807)
+    ensures r -> nowNs < 0 ==> (r >= 0 && r <= 9223372036854775807)
+    ensures r -> (nowNs >= 0 && ms > 9223372036854) ==> r == 9223372036854775807
+    ensures r -> (nowNs >= 0 && ms > 0 && ms <= 9223372036854 && ms * 1000000 <= 9223372036854775807 - nowNs) ==> r == nowNs + ms * 1000000
+    ensures r -> (nowNs >= 0 && ms > 0 && ms <= 9223372036854 && ms * 1000000 > 9223372036854775807 - nowNs) ==> r == 9223372036854775807
+= {
+    let base = if (nowNs < 0) 0 else nowNs;
+    if (ms <= 0) base
+    else if (ms > 9223372036854) 9223372036854775807
+    else {
+        let deltaNs = ms * 1000000;
+        if (deltaNs > 9223372036854775807 - base) 9223372036854775807 else base + deltaNs
+    }
+}
+
+/// Overflow-free remaining wait duration in milliseconds clamped to `[0, INT32_MAX]`.
+pub verified def deadlineRemMsClamped(deadlineNs: Int, nowNs: Int): Int32
+    ensures r -> r >= 0i32 && r <= 2147483647i32
+    ensures r -> deadlineNs <= nowNs ==> r == 0i32
+    ensures r -> (deadlineNs >= 0 && nowNs >= 0 && deadlineNs > nowNs) ==> r >= 1i32
+    ensures r -> (deadlineNs >= 0 && nowNs >= 0 && deadlineNs - nowNs > 2147483646000000) ==> r == 2147483647i32
+    ensures r -> (deadlineNs >= 0 && nowNs >= 0 && deadlineNs > nowNs && deadlineNs - nowNs <= 2147483646000000) ==>
+        i32ToInt(r) == (deadlineNs - nowNs + 999999) / 1000000
+= {
+    let d = if (deadlineNs < 0) 0 else deadlineNs;
+    let n = if (nowNs < 0) 0 else nowNs;
+    if (d <= n) 0i32
+    else {
+        let remNs = d - n;
+        if (remNs > 2147483646000000) 2147483647i32
+        else intToI32((remNs + 999999) / 1000000)
+    }
+}
+
+// Actor enqueue decision enum & pure kernel (shared with `verify/conc_actor_lifecycle_protocol.sdr`).
+pub data ActorEnqueueAction {
+    AeAccept,
+    AeRejectStopped,
+}
+
+pub def actorEnqueueDecision(stopRequested: Bool): ActorEnqueueAction =
+    if (stopRequested) AeRejectStopped else AeAccept
+
 def getenvLit(name: String): Option Ptr = {
     let n = strLen(name);
     let buf: Cell Char = __rtAllocaArray(64);
@@ -378,7 +468,7 @@ def testP13OnFastGate(): Void =
 // execute zero GC allocations and zero gc_enter_blocking calls, and complete Stages 1..4 in
 // microseconds with an acyclic dependency order -> zero STW <-> mutex deadlock at Stages 2..4!
 def testP12EnterNoGcPhase(timeoutCode: Int32): Bool = {
-    let deadlineNs = c_time_mono_ns() + 3000000000;
+    let deadlineNs = deadlineAddMsSat(c_time_mono_ns(), 3000);
     let joined = cell false;
     let done = cell false;
     while (!@done && c_time_mono_ns() < deadlineNs) {
@@ -1626,7 +1716,7 @@ def chanGrowLocked(ch: Cell SdrChan): Void = {
             let i = cell 0;
             while (@i < curLen) {
                 let k = @i;
-                let srcIdx = (curHead + k) % oldCap;
+                let srcIdx = ringSlotIdx(curHead, k, oldCap);
                 __rtIndex(nb, k) <- @__rtIndex(oldBuf, srcIdx);
                 i <- k + 1
             };
@@ -1671,7 +1761,7 @@ pub extern "sdr_chan_send" def rt_sdr_chan_send(chanHandle: Ptr, valBox: Option 
         };
         match @ch.buf {
             Some(buf) -> {
-                let tail = (@ch.head + @ch.len) % @ch.buf_cap;
+                let tail = ringSlotIdx(@ch.head, @ch.len, @ch.buf_cap);
                 __rtIndex(buf, tail) <- valBox
             },
             None -> (),
@@ -1728,7 +1818,7 @@ def chanRecvImpl(chanHandle: Ptr, blocking: Bool): Option Ptr = {
             },
             None -> None,
         };
-        ch.head <- (@ch.head + 1) % @ch.buf_cap;
+        ch.head <- ringSlotIdx(@ch.head, 1, @ch.buf_cap);
         ch.len <- @ch.len - 1;
         let wakeSend: Cell (Option (Cell WaitTicket)) = cell None;
         if (@ch.bounded) {
@@ -2261,8 +2351,8 @@ def poolWorkerMain(argOpt: Option Ptr): Option Ptr = match argOpt {
                             Some(workCv) ->
                                 if (@gPoolWorkersTotal() > @gPoolCoreWorkers()) {
                                     let remNs = @gPoolIdleRetireNs() - (nowNs - @idleSinceNs);
-                                    let waitMs64 = if (remNs <= 0) 1 else (remNs + 999999) / 1000000;
-                                    let clampedMs = if (waitMs64 > 5000) 5000i32 else intToI32(waitMs64);
+                                    let waitMs = if (remNs <= 0) 1i32 else deadlineRemMsClamped(remNs, 0);
+                                    let clampedMs = if (waitMs > 5000i32) 5000i32 else waitMs;
                                     condTimedwaitIdleSlotGcSafe(workCv, muPool(), slot, clampedMs)
                                 } else {
                                     condWaitIdleSlotGcSafe(workCv, muPool(), slot)
@@ -2921,7 +3011,7 @@ pub extern "sdr_task_wait_any64" def rt_sdr_task_wait_any64(mutArrPtr: Ptr, coun
             let ni = i32ToInt(n);
             let target = if (c32 < n) c32 else n;
             let hasDeadline = t32 >= 0i32;
-            let deadlineNs = if (hasDeadline) c_time_mono_ns() + i32ToInt(t32) * 1000000 else 0;
+            let deadlineNs = if (hasDeadline) deadlineAddMsSat(c_time_mono_ns(), i32ToInt(t32)) else 0;
 
             c_mutex_lock(muPool());
             let readyNow = cell 0i32;
@@ -3046,7 +3136,7 @@ pub extern "sdr_task_wait_any64" def rt_sdr_task_wait_any64(mutArrPtr: Ptr, coun
             let ni = i32ToInt(n);
             let target = if (c32 < n) c32 else n;
             let hasDeadline = t32 >= 0i32;
-            let deadlineNs = if (hasDeadline) c_time_mono_ns() + i32ToInt(t32) * 1000000 else 0;
+            let deadlineNs = if (hasDeadline) deadlineAddMsSat(c_time_mono_ns(), i32ToInt(t32)) else 0;
 
             let twOpt = @tlsWorkerWait();
             let registerWorkerWait = match twOpt { Some(_) -> !hasDeadline, None -> false };
@@ -3158,12 +3248,10 @@ pub extern "sdr_task_wait_any64" def rt_sdr_task_wait_any64(mutArrPtr: Ptr, coun
                         gPoolHelperRunning() <- @gPoolHelperRunning() + 1i32
                     }
                 } else {
-                    let remNs = deadlineNs - c_time_mono_ns();
-                    if (remNs <= 0) {
+                    let waitMs = deadlineRemMsClamped(deadlineNs, c_time_mono_ns());
+                    if (waitMs == 0i32) {
                         loopDone <- true
                     } else {
-                        let waitMs64 = (remNs + 999999) / 1000000;
-                        let waitMs = if (waitMs64 > 2147483647) 2147483647i32 else intToI32(waitMs64);
                         if (condTimedwaitMsGcSafe(cvWaitAny(), muPool(), waitMs)) {
                             loopDone <- true
                         }
@@ -3391,25 +3479,38 @@ def actorEnqueueMsg(
     handlerCls: Option Ptr,
     replyTask: Option (Cell SdrTask)
 ): Void = {
-    let dummy: Cell ActorMsg = __rtPtrToCell(__rtIntToPtr(0));
-    let msg: Cell ActorMsg = __rtPtrToCell(callocOrAbort(1, __rtSizeOf(dummy), "Sidra runtime error: out of memory allocating actor message\n"));
-    msg.runner <- runner;
-    msg.handler_cls <- handlerCls;
-    msg.reply_task <- replyTask;
-
     c_mutex_lock(@a.mu);
-    match @a.q_tail {
-        None -> {
-            a.q_head <- Some(msg);
-            a.q_tail <- Some(msg)
+    match actorEnqueueDecision(@a.stop_requested) {
+        AeRejectStopped -> {
+            c_mutex_unlock(@a.mu);
+            match replyTask {
+                // `Task r` unboxing (`unboxSidraValue`) requires a valid non-NULL `res_box`
+                // for non-Void return types, and Void must not silently fake success.
+                // Match `scopeSpawn` semantics on finished scopes by aborting cleanly.
+                Some(_) -> fatalMsg("Sidra runtime error: actorCall on stopped actor\n"),
+                None -> (),
+            }
         },
-        Some(tl) -> {
-            tl.next <- Some(msg);
-            a.q_tail <- Some(msg)
+        AeAccept -> {
+            let dummy: Cell ActorMsg = __rtPtrToCell(__rtIntToPtr(0));
+            let msg: Cell ActorMsg = __rtPtrToCell(callocOrAbort(1, __rtSizeOf(dummy), "Sidra runtime error: out of memory allocating actor message\n"));
+            msg.runner <- runner;
+            msg.handler_cls <- handlerCls;
+            msg.reply_task <- replyTask;
+            match @a.q_tail {
+                None -> {
+                    a.q_head <- Some(msg);
+                    a.q_tail <- Some(msg)
+                },
+                Some(tl) -> {
+                    tl.next <- Some(msg);
+                    a.q_tail <- Some(msg)
+                },
+            };
+            c_cond_signal(@a.cv);
+            c_mutex_unlock(@a.mu)
         },
-    };
-    c_cond_signal(@a.cv);
-    c_mutex_unlock(@a.mu)
+    }
 }
 
 pub extern "sdr_actor_call" def rt_sdr_actor_call(
@@ -3525,7 +3626,7 @@ pub extern "sdr_conc_mark_roots" def rt_sdr_conc_mark_roots(): Void = {
                                         let i = cell 0;
                                         while (@i < n) {
                                             let k = @i;
-                                            let idx = (hd + k) % cap;
+                                            let idx = ringSlotIdx(hd, k, cap);
                                             markOptPtr(@__rtIndex(buf, idx), progress);
                                             i <- k + 1
                                         }
@@ -4611,13 +4712,8 @@ def fiberNextTimerTimeoutMs(): Int = {
     let nextNs = __rtAtomicLoad(gTimerNextNs(), ordSeqCst());
     if (nextNs == 0) -1
     else {
-        let nowNs = c_time_mono_ns();
-        let diff = nextNs - nowNs;
-        if (diff <= 0) 0
-        else {
-            let ms = (diff + 999999) / 1000000;
-            if (ms < 1) 1 else if (ms > 60000) 60000 else ms
-        }
+        let ms = i32ToInt(deadlineRemMsClamped(nextNs, c_time_mono_ns()));
+        if (ms > 60000) 60000 else ms
     }
 }
 
@@ -5312,7 +5408,7 @@ def fiberSleepMsWithCancel(f: Cell SdrFiber, ms: Int, cancelOpt: Option (Cell Sd
             wtUnref(wt);
             false
         } else {
-            let dl = c_time_mono_ns() + ms * 1000000;
+            let dl = deadlineAddMsSat(c_time_mono_ns(), ms);
             let dummyN: Cell TimerNode = __rtPtrToCell(__rtIntToPtr(0));
             let node: Cell TimerNode = __rtPtrToCell(callocOrAbort(1, __rtSizeOf(dummyN), "Sidra runtime error: out of memory allocating sleep timer\n"));
             wtRef(wt); // TimerNode owns 1 ref on WaitTicket
@@ -5616,7 +5712,7 @@ def workerNextRand(w: Cell FiberWorker): Int = {
     let x3 = x2 ^ (x2 << 17);
     let res = if (x3 == 0) 88172645463325252 else x3;
     w.rng_state <- res;
-    if (res < 0) 0 - res else res
+    rngToNonNeg(res)
 }
 
 def workerStealFrom(self: Cell FiberWorker, victim: Cell FiberWorker): Option (Cell SdrFiber) =
@@ -5669,13 +5765,13 @@ def workerStealAny(w: Cell FiberWorker): Option (Cell SdrFiber) = {
         None -> None,
         Some(workers) -> {
             let myId = i32ToInt(@w.id);
-            let start = workerNextRand(w) % n;
+            let rngSeed = workerNextRand(w);
             let found: Cell (Option (Cell SdrFiber)) = cell None;
             let round = cell 0;
             while (@round < 2 && match @found { None -> true, Some(_) -> false }) {
                 let i = cell 0;
                 while (@i < n && match @found { None -> true, Some(_) -> false }) {
-                    let idx = (start + @i) % n;
+                    let idx = stealWorkerIdx(rngSeed, n, @i);
                     if (idx != myId) {
                         found <- workerStealFrom(w, __rtIndex(workers, idx))
                     };
@@ -6467,7 +6563,7 @@ def armCancelTimeout(c: Cell SdrCancel, timeoutMs: Int): Void =
         cancelTriggerImpl(c)
     } else {
         c_static_once(onceFiberSched(), __rtFnPtr(fiberSchedInitOnce));
-        let dl = c_time_mono_ns() + timeoutMs * 1000000;
+        let dl = deadlineAddMsSat(c_time_mono_ns(), timeoutMs);
         let dummyN: Cell TimerNode = __rtPtrToCell(__rtIntToPtr(0));
         let tn: Cell TimerNode = __rtPtrToCell(callocOrAbort(1, __rtSizeOf(dummyN), "Sidra runtime error: out of memory allocating cancel timer\n"));
         tn.deadline_ns <- dl;
@@ -6703,7 +6799,7 @@ pub extern "sdr_conc_sleep_ms_cancel" def rt_sdr_conc_sleep_ms_cancel(ms: Int, c
         else match curFiberOpt() {
             Some(f) -> fiberSleepMsWithCancel(f, ms, Some(c)),
             None -> {
-                let deadlineNs = c_time_mono_ns() + ms * 1000000;
+                let deadlineNs = deadlineAddMsSat(c_time_mono_ns(), ms);
                 let done = cell false;
                 let ok = cell true;
                 c_mutex_lock(muFiberCancel());
@@ -6712,12 +6808,10 @@ pub extern "sdr_conc_sleep_ms_cancel" def rt_sdr_conc_sleep_ms_cancel(ms: Int, c
                         ok <- false;
                         done <- true
                     } else {
-                        let remNs = deadlineNs - c_time_mono_ns();
-                        if (remNs <= 0) {
+                        let waitMs = deadlineRemMsClamped(deadlineNs, c_time_mono_ns());
+                        if (waitMs == 0i32) {
                             done <- true
                         } else {
-                            let remMs64 = (remNs + 999999) / 1000000;
-                            let waitMs = if (remMs64 > 2147483647) 2147483647i32 else intToI32(remMs64);
                             let _ = condTimedwaitMsGcSafe(@c.cv, muFiberCancel(), waitMs);
                             ()
                         }
@@ -7069,7 +7163,7 @@ pub extern "sdr_chan_send_cancel" def rt_sdr_chan_send_cancel(
                         };
                         match @ch.buf {
                             Some(buf) -> {
-                                let tail = (@ch.head + @ch.len) % @ch.buf_cap;
+                                let tail = ringSlotIdx(@ch.head, @ch.len, @ch.buf_cap);
                                 __rtIndex(buf, tail) <- valBox
                             },
                             None -> (),
@@ -7146,7 +7240,7 @@ pub extern "sdr_chan_send_cancel" def rt_sdr_chan_send_cancel(
                         };
                         match @ch.buf {
                             Some(buf) -> {
-                                let tail = (@ch.head + @ch.len) % @ch.buf_cap;
+                                let tail = ringSlotIdx(@ch.head, @ch.len, @ch.buf_cap);
                                 __rtIndex(buf, tail) <- valBox
                             },
                             None -> (),
@@ -7205,7 +7299,7 @@ pub extern "sdr_chan_recv_cancel" def rt_sdr_chan_recv_cancel(
                         },
                         None -> None,
                     };
-                    ch.head <- (@ch.head + 1) % @ch.buf_cap;
+                    ch.head <- ringSlotIdx(@ch.head, 1, @ch.buf_cap);
                     ch.len <- @ch.len - 1;
                     outItem <- item;
                     outStatus <- 1i32;
@@ -7299,7 +7393,7 @@ pub extern "sdr_chan_recv_cancel" def rt_sdr_chan_recv_cancel(
                             },
                             None -> None,
                         };
-                        ch.head <- (@ch.head + 1) % @ch.buf_cap;
+                        ch.head <- ringSlotIdx(@ch.head, 1, @ch.buf_cap);
                         ch.len <- @ch.len - 1;
                         outStatus <- 1i32;
                         if (@ch.bounded) {
@@ -7953,13 +8047,11 @@ pub extern "sdr_fiber_notify_wait" def rt_sdr_fiber_notify_wait(evPtr: Ptr, dead
                     res <- 0i32;
                     done <- true
                 } else if (deadlineNs > 0) {
-                    let remNs = deadlineNs - c_time_mono_ns();
-                    if (remNs <= 0) {
+                    let waitMs = deadlineRemMsClamped(deadlineNs, c_time_mono_ns());
+                    if (waitMs == 0i32) {
                         res <- -6i32;
                         done <- true
                     } else {
-                        let remMs64 = (remNs + 999999) / 1000000;
-                        let waitMs = if (remMs64 > 2147483647) 2147483647i32 else intToI32(remMs64);
                         let _ = condTimedwaitMsGcSafe(cv, muFiberCancel(), waitMs);
                         ()
                     }

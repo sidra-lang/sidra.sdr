@@ -1319,7 +1319,114 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
             assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
                 "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
             ), (mname, dm)
-        print(f"PASS [d1_verified_kernels]: {total_vk_proved} obligations proved in-place across {len(host_kernel_specs)} compiler/tool host modules + compiler_invalidation_protocol ({len(proto_mutants)} mutants) + stack_lifetime_tv_protocol ({len(tv_proto_mutants)} mutants), --fn filter verified")
+        # Wave 5A freestanding runtime verified kernels (`runtime/src/conc.sdr`)
+        conc_path = repo_root / "runtime" / "src" / "conc.sdr"
+        conc_rt_root = repo_root / "runtime" / "src"
+        conc_fn_names = [
+            "rngToNonNeg", "ringSlotIdx", "stealStartIdx",
+            "stealWorkerIdx", "deadlineAddMsSat", "deadlineRemMsClamped",
+        ]
+        conc_fn_args: list[str] = []
+        for fn_nm in conc_fn_names:
+            conc_fn_args.extend(["--fn", fn_nm])
+        r_conc = run([
+            sidra, "verify", "--freestanding", "--no-project", "--no-cache",
+            "--src-root", str(conc_rt_root), "--json", "--solver", z3_bin,
+            *conc_fn_args, str(conc_path),
+        ])
+        assert r_conc.returncode == 0, f"D1 conc.sdr verify failed:\n{r_conc.stdout}\n{r_conc.stderr}"
+        conc_json = json.loads(r_conc.stdout)
+        assert conc_json["ok"] is True and conc_json["failed"] == 0 and conc_json["unknown"] == 0 and conc_json["proved"] >= 38, (
+            f"D1 unexpected conc.sdr summary: {conc_json}"
+        )
+        total_vk_proved += conc_json["proved"]
+
+        # Wave 5A inductive protocols + vacuity + mutants
+        w5a_proto_specs = [
+            (
+                "conc_actor_lifecycle_protocol",
+                repo_root / "verify" / "conc_actor_lifecycle_protocol.sdr",
+                3,
+                ["--freestanding", "--src-root", str(conc_rt_root)],
+                [
+                    (
+                        "actor_accept_after_stop",
+                        "= match actorEnqueueDecision(s.stopRequested) {\n    // Models `fatalMsg(\"Sidra runtime error: actorCall on stopped actor\\n\")`:",
+                        "= match AeAccept {\n    // Models `fatalMsg(\"Sidra runtime error: actorCall on stopped actor\\n\")`:",
+                    ),
+                    (
+                        "actor_stopped_call_null_box",
+                        "abortedStoppedCalls: s.abortedStoppedCalls + 1,\n        completedNullBox: s.completedNullBox,",
+                        "abortedStoppedCalls: s.abortedStoppedCalls,\n        completedNullBox: s.completedNullBox + 1,",
+                    ),
+                    (
+                        "actor_exit_with_nonempty_queue",
+                        "requires s.threadAlive && s.stopRequested && s.queuedMsgs == 0 && !s.inFlightCall",
+                        "requires s.threadAlive && s.stopRequested",
+                    ),
+                ],
+            ),
+            (
+                "gc_host_enter_protocol",
+                repo_root / "verify" / "gc_host_enter_protocol.sdr",
+                7,
+                [],
+                [
+                    (
+                        "gc_host_link_without_lock",
+                        "def protocolStep_linkSavedBlock(s: HostBlockState): HostBlockState\n    requires s.phase == HbpLockedReady && s.gcLockHeld && !s.stwRequested && !s.stwScanning\n        && s.savedBlockCount < 9223372036854775807",
+                        "def protocolStep_linkSavedBlock(s: HostBlockState): HostBlockState\n    requires s.phase == HbpSnapshotted\n        && s.savedBlockCount < 9223372036854775807",
+                    ),
+                    (
+                        "gc_host_finish_without_link",
+                        "def protocolStep_finishEnter(s: HostBlockState): HostBlockState\n    requires s.phase == HbpLinked && s.gcLockHeld && !s.stwRequested && !s.stwScanning",
+                        "def protocolStep_finishEnter(s: HostBlockState): HostBlockState\n    requires s.phase == HbpLockedReady && s.gcLockHeld && !s.stwRequested && !s.stwScanning",
+                    ),
+                    (
+                        "gc_host_scan_while_running",
+                        "def protocolStep_stwBeginScan(s: HostBlockState): HostBlockState\n    requires s.stwRequested && !s.stwScanning && !s.gcLockHeld && s.thrState == HtsBlocked",
+                        "def protocolStep_stwBeginScan(s: HostBlockState): HostBlockState\n    requires s.stwRequested && !s.stwScanning",
+                    ),
+                ],
+            ),
+        ]
+        total_w5a_mutants = 0
+        for p_name, p_path, p_steps, p_extra_cli, p_mutants in w5a_proto_specs:
+            assert p_path.exists(), f"Missing {p_path}"
+            for extra_flags, expect_vac in [
+                (["--no-vacuity"], False),
+                ([], True),
+            ]:
+                r_wp = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    *p_extra_cli,
+                    "--protocol", "--steps", str(p_steps), "--induction", *extra_flags,
+                    "--json", "--solver", z3_bin, str(p_path),
+                ])
+                assert r_wp.returncode == 0, f"D1 {p_name} verify failed ({extra_flags}):\n{r_wp.stdout}\n{r_wp.stderr}"
+                wp_json = json.loads(r_wp.stdout)
+                assert wp_json["ok"] is True and wp_json["failed"] == 0 and wp_json["unknown"] == 0, wp_json
+                assert wp_json["obligations"][0]["reason"] == "protocol_proved_inductive", wp_json
+                assert wp_json["vacuity_checked"] is expect_vac and wp_json["vacuous_actions"] == [], wp_json
+            p_base = p_path.read_text(encoding="utf-8")
+            for mname, old_s, new_s in p_mutants:
+                assert old_s in p_base, f"{p_name} mutant anchor not found for {mname}"
+                mp = tmp / f"{mname}.sdr"
+                mp.write_text(p_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+                rm = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    *p_extra_cli,
+                    "--protocol", "--steps", str(p_steps), "--induction", "--no-vacuity",
+                    "--json", "--solver", z3_bin, str(mp),
+                ])
+                assert rm.returncode == 1, f"{p_name} mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+                dm = json.loads(rm.stdout)
+                assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
+                    "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
+                ), (mname, dm)
+                total_w5a_mutants += 1
+
+        print(f"PASS [d1_verified_kernels]: {total_vk_proved} obligations proved in-place across {len(host_kernel_specs) + 1} compiler/tool/runtime host modules + compiler_invalidation_protocol ({len(proto_mutants)} mutants) + stack_lifetime_tv_protocol ({len(tv_proto_mutants)} mutants) + conc_actor_lifecycle_protocol & gc_host_enter_protocol ({total_w5a_mutants} mutants), --fn filter verified")
 
 
 def _run_d3_d4(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
