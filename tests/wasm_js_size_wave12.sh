@@ -381,6 +381,7 @@ EOF
     done
 
     # 7. P1-2: JS minifier preserves explicit `pub extern` names with `$f_`/`$g_`/`$v_` prefixes & matches `.d.ts`
+    MOD_DIR="$(cd "$TMP_DIR" && (pwd -W 2>/dev/null || pwd))"
     cat > "$TMP_DIR/js_export_prefixes.sdr" << 'EOF'
 pub extern "$f_publicApi" def apiF(n: Int): Int = n + 1
 pub extern "$g_publicApi" def apiG(n: Int): Int = n + 2
@@ -389,7 +390,7 @@ EOF
     for opt in 0 1 2 z; do
         "$ABS_SIDRA_BIN" build --no-project --no-cache --target js "-O${opt}" -o "$TMP_DIR/jexp_o${opt}.mjs" "$TMP_DIR/js_export_prefixes.sdr"
         node --check "$TMP_DIR/jexp_o${opt}.mjs"
-        OUT_EXP="$(node --input-type=module -e "const m = await import('file://$TMP_DIR/jexp_o${opt}.mjs'); console.log([m.\$f_publicApi(1n), m.\$g_publicApi(1n), m.\$v_publicApi(1n)].join(','));")"
+        OUT_EXP="$(node --input-type=module -e "import { pathToFileURL } from 'node:url'; const m = await import(pathToFileURL(process.argv[1]).href); console.log([m.\$f_publicApi(1n), m.\$g_publicApi(1n), m.\$v_publicApi(1n)].join(','));" "$MOD_DIR/jexp_o${opt}.mjs")"
         assert_eq "js_export_prefixes_o${opt}" "2,3,4" "$OUT_EXP"
         grep -q 'export declare function \$f_publicApi(' "$TMP_DIR/jexp_o${opt}.d.ts" || { echo "FAIL [dts_f_missing_o${opt}]" >&2; exit 1; }
         grep -q 'export declare function \$g_publicApi(' "$TMP_DIR/jexp_o${opt}.d.ts" || { echo "FAIL [dts_g_missing_o${opt}]" >&2; exit 1; }
@@ -407,7 +408,7 @@ pub def registered(): Int = inspectHandlers(left, right)
 EOF
     for opt in 0 1 2 z; do
         "$ABS_SIDRA_BIN" build --no-project --no-cache --target js "-O${opt}" -o "$TMP_DIR/jhid_o${opt}.mjs" "$TMP_DIR/js_handler_id.sdr"
-        OUT_HID="$(node --input-type=module -e "globalThis.reviewHandlers = (a, b) => { const s = new Set([a, b]); s.delete(a); return BigInt(s.size); }; const {registered} = await import('file://$TMP_DIR/jhid_o${opt}.mjs'); console.log(String(registered()));")"
+        OUT_HID="$(node --input-type=module -e "import { pathToFileURL } from 'node:url'; globalThis.reviewHandlers = (a, b) => { const s = new Set([a, b]); s.delete(a); return BigInt(s.size); }; const {registered} = await import(pathToFileURL(process.argv[1]).href); console.log(String(registered()));" "$MOD_DIR/jhid_o${opt}.mjs")"
         assert_eq "js_handler_identity_o${opt}" "1" "$OUT_HID"
     done
 
@@ -427,7 +428,7 @@ EOF
     for opt in 0 1 2 z; do
         "$ABS_SIDRA_BIN" build --no-project --no-cache --target js "-O${opt}" -o "$TMP_DIR/juni_o${opt}.mjs" "$TMP_DIR/js_export_unicode.sdr"
         node --check "$TMP_DIR/juni_o${opt}.mjs"
-        OUT_U1="$(node --input-type=module -e "const m = await import('file://$TMP_DIR/juni_o${opt}.mjs'); console.log(String(m['\$f_café'](1n)));")"
+        OUT_U1="$(node --input-type=module -e "import { pathToFileURL } from 'node:url'; const m = await import(pathToFileURL(process.argv[1]).href); console.log(String(m['\$f_café'](1n)));" "$MOD_DIR/juni_o${opt}.mjs")"
         assert_eq "js_export_unicode_cafe_o${opt}" "2" "$OUT_U1"
         grep -q 'export declare function \$f_café(' "$TMP_DIR/juni_o${opt}.d.ts" || { echo "FAIL [dts_unicode_cafe_o${opt}]" >&2; exit 1; }
         echo "PASS [dts_unicode_cafe_o${opt}]"
@@ -435,7 +436,7 @@ EOF
 
         "$ABS_SIDRA_BIN" build --no-project --no-cache --target js "-O${opt}" -o "$TMP_DIR/justart_o${opt}.mjs" "$TMP_DIR/js_export_unicode_start.sdr"
         node --check "$TMP_DIR/justart_o${opt}.mjs"
-        OUT_U2="$(node --input-type=module -e "const m = await import('file://$TMP_DIR/justart_o${opt}.mjs'); console.log(String(m['α'](1n)));")"
+        OUT_U2="$(node --input-type=module -e "import { pathToFileURL } from 'node:url'; const m = await import(pathToFileURL(process.argv[1]).href); console.log(String(m['α'](1n)));" "$MOD_DIR/justart_o${opt}.mjs")"
         assert_eq "js_export_unicode_start_o${opt}" "2" "$OUT_U2"
         grep -q 'export declare function α(' "$TMP_DIR/justart_o${opt}.d.ts" || { echo "FAIL [dts_unicode_start_o${opt}]" >&2; exit 1; }
         echo "PASS [dts_unicode_start_o${opt}]"
@@ -446,7 +447,7 @@ EOF
         # shellcheck disable=SC2086
         "$ABS_SIDRA_BIN" build --no-project --no-cache --target js $mode -o "$TMP_DIR/jdu_${TAG}.mjs" "$TMP_DIR/js_export_dedup_unicode.sdr"
         node --check "$TMP_DIR/jdu_${TAG}.mjs"
-        OUT_U3="$(node --input-type=module -e "globalThis.reviewNumber = (n) => n; const m = await import('file://$TMP_DIR/jdu_${TAG}.mjs'); console.log(String(m['α'](1n)));")"
+        OUT_U3="$(node --input-type=module -e "import { pathToFileURL } from 'node:url'; globalThis.reviewNumber = (n) => n; const m = await import(pathToFileURL(process.argv[1]).href); console.log(String(m['α'](1n)));" "$MOD_DIR/jdu_${TAG}.mjs")"
         assert_eq "js_export_dedup_unicode_${TAG}" "8" "$OUT_U3"
     done
 fi
