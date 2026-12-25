@@ -829,4 +829,90 @@ const { pathToFileURL } = require("url");
     assert_eq "wave3_export_identity_${opt}" "7|7|14|distinct=true" "$EXP_OUT"
 done
 
+# 4. Round 2 P1 regression: N vs 2N identical public `pub extern` exports MUST NOT enter
+#    dedup candidate buckets (verify_slots == 0, O(N) scaling instead of O(N^2) bucket scans)
+#    while every export retains a distinct Wasm function index and valid runtime behavior.
+for n_exp in 32 64; do
+    N_SDR="$TMP_DIR/exp_bucket_${n_exp}.sdr"
+    N_WASM="$TMP_DIR/exp_bucket_${n_exp}.wasm"
+    N_LOG="$TMP_DIR/exp_bucket_${n_exp}.log"
+    "$PYTHON" - "$N_SDR" "$n_exp" << 'PY'
+import sys
+from pathlib import Path
+n = int(sys.argv[2])
+lines = [
+    'extern "same_host" def sameHost(x: Int): Int',
+    'def hostPlus(x: Int): Int = sameHost(x) + 1',
+]
+for i in range(n):
+    lines.append(f'pub extern "entry_{i}" def entry{i}(x: Int): Int = hostPlus(x) + 1')
+lines.append('def main(): Void = ()')
+Path(sys.argv[1]).write_text("\n".join(lines) + "\n")
+PY
+    SIDRA_WGC_DEDUP_STATS=1 "$SIDRA_BIN" build --no-project --no-cache --no-main --target wasm-gc -O0 \
+        -o "$N_WASM" "$N_SDR" 2>"$N_LOG"
+    "$PYTHON" - "$N_WASM" "$N_LOG" "$n_exp" << 'PY'
+import re, sys
+from pathlib import Path
+
+data = Path(sys.argv[1]).read_bytes()
+log_txt = Path(sys.argv[2]).read_text()
+n = int(sys.argv[3])
+m = re.search(
+    r"init_fns=(\d+)\s+final_fns=(\d+)\s+merged=(\d+)\s+visits=(\d+)\s+edge_walks=(\d+)\s+slot_updates=(\d+)\s+verify_slots=(\d+)\s+rehash_bytes=(\d+)",
+    log_txt,
+)
+assert m, f"missing dedup stats for N={n}: {log_txt!r}"
+init_fns, final_fns, merged, visits, edge_walks, slot_updates, verify_slots, rehash_bytes = map(int, m.groups())
+assert verify_slots == 0, f"expected verify_slots == 0 for {n} identical exports (O(N), no bucket scan), got {verify_slots} ({log_txt.strip()})"
+assert merged == 0 and final_fns == init_fns, f"unexpected merge among {n} distinct exports: {log_txt.strip()}"
+assert rehash_bytes == 0 and edge_walks == 0 and slot_updates == 0, f"unexpected dedup work for {n} exports: {log_txt.strip()}"
+
+def read_uleb(buf, pos):
+    v = sh = 0
+    while True:
+        b = buf[pos]; pos += 1
+        v |= (b & 0x7F) << sh
+        if (b & 0x80) == 0:
+            return v, pos
+        sh += 7
+
+pos = 8
+secs = {}
+while pos < len(data):
+    sid = data[pos]; pos += 1
+    slen, pos = read_uleb(data, pos)
+    secs[sid] = data[pos:pos+slen]
+    pos += slen
+es = secs[7]
+p = 0
+ne, p = read_uleb(es, p)
+exp_idxs = {}
+for _ in range(ne):
+    nlen, p = read_uleb(es, p)
+    nm = es[p:p+nlen].decode("utf-8"); p += nlen
+    kind = es[p]; p += 1
+    idx, p = read_uleb(es, p)
+    if kind == 0 and nm.startswith("entry_"):
+        exp_idxs[nm] = idx
+assert len(exp_idxs) == n, f"expected {n} entry_* exports, got {len(exp_idxs)}"
+assert len(set(exp_idxs.values())) == n, f"expected {n} distinct function indices, got {len(set(exp_idxs.values()))}"
+PY
+    N_OUT="$(node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const bytes = fs.readFileSync(process.argv[1]);
+  if (!WebAssembly.validate(bytes)) { console.error("INVALID N_EXP WASM"); process.exit(1); }
+  const mod = await import(pathToFileURL(process.argv[2]).href);
+  const inst = await mod.instantiate(bytes, { env: { same_host: (x) => x * 2n } });
+  const last = Number(process.argv[3]) - 1;
+  const f0 = inst.exports["entry_0"];
+  const fn = inst.exports["entry_" + last];
+  console.log(`${f0 !== fn}|${f0(10n)}|${fn(10n)}`);
+})();
+' "$N_WASM" "$TMP_DIR/exp_bucket_${n_exp}.mjs" "$n_exp")"
+    assert_eq "wave3_export_bucket_linear_${n_exp}" "true|22|22" "$N_OUT"
+done
+
 echo "All $PASS WasmGC Wave 3 tests passed!"
