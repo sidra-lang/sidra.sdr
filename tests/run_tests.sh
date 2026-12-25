@@ -38775,5 +38775,9 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/modes_wave2b_drop_scoped.sh
 PASS=$((PASS + 1))
 
+# 185. Spec-First Wave 2A: radix Int32 sign extension, div -1 purity, join param pre-shadowing & array alloc overflow guard
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/spec_first_wave2a_arith.sh
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

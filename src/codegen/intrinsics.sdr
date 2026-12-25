@@ -629,13 +629,72 @@ def emitBoundsTrapIf(
     fctx.fcFreshAllocs <- savedFresh
 }
 
-def emitNonNegLenCheck(
-    mctx: ModEmitCtx, fctx: FnEmitCtx, len64: String, badLabel: String, okLabel: String, allowVerifiedElide: Bool
-): Void =
-    if (!allowVerifiedElide || !fctx.fcVerifiedSafe) {
-        let isNeg = emitAssign(fctx, "icmp slt i64 " + len64 + ", 0");
-        emitBoundsTrapIf(mctx, fctx, isNeg, badLabel, okLabel, len64, "0")
+/// Maximum safe signed allocation size (bytes) for GC-backed arrays.
+/// Leaves headroom below `INT64_MAX` so runtime word round-up and GC header
+/// accounting can never overflow signed or unsigned 64-bit arithmetic.
+verified def arrayMaxAllocBytes(): Int64
+    ensures m -> m == 9223372036854775791 && 8 <= m
+= 9223372036854775791
+
+/// Maximum non-negative element count `len` such that
+/// `headerBytes + len * elemSz <= arrayMaxAllocBytes()` with zero 64-bit signed
+/// or unsigned overflow.
+/// Returns `0` when `elemSz <= 0`, `headerBytes < 0`, or `headerBytes > arrayMaxAllocBytes()`.
+/// Proves exact non-overflow and tight remainder bounds (`0 <= avail - maxLen * elemSz < elemSz`)
+/// across all power-of-2 element sizes `1, 2, 4, 8, 16, 32, 64` as well as general upper bounds
+/// and rejection of `1 << 61` for 8-byte elements.
+verified def arrayMaxSafeLen(elemSz: Int64, headerBytes: Int64): Int64
+    ensures maxLen -> {
+        let cap = arrayMaxAllocBytes();
+        if (elemSz <= 0 || headerBytes < 0 || headerBytes > cap) maxLen == 0
+        else {
+            let avail = cap - headerBytes;
+            0 <= maxLen
+            && maxLen <= avail
+            && (elemSz == 1 ==> (maxLen == avail && headerBytes + maxLen == cap))
+            && (elemSz == 2 ==> (0 <= (maxLen << 1) && (maxLen << 1) <= avail && headerBytes + (maxLen << 1) <= cap && avail - (maxLen << 1) < 2 && maxLen < 4611686018427387904))
+            && (elemSz == 4 ==> (0 <= (maxLen << 2) && (maxLen << 2) <= avail && headerBytes + (maxLen << 2) <= cap && avail - (maxLen << 2) < 4 && maxLen < 2305843009213693952))
+            && (elemSz == 8 ==> (0 <= (maxLen << 3) && (maxLen << 3) <= avail && headerBytes + (maxLen << 3) <= cap && avail - (maxLen << 3) < 8 && maxLen < 1152921504606846976))
+            && (elemSz == 16 ==> (0 <= (maxLen << 4) && (maxLen << 4) <= avail && headerBytes + (maxLen << 4) <= cap && avail - (maxLen << 4) < 16 && maxLen < 576460752303423488))
+            && (elemSz == 32 ==> (0 <= (maxLen << 5) && (maxLen << 5) <= avail && headerBytes + (maxLen << 5) <= cap && avail - (maxLen << 5) < 32 && maxLen < 288230376151711744))
+            && (elemSz == 64 ==> (0 <= (maxLen << 6) && (maxLen << 6) <= avail && headerBytes + (maxLen << 6) <= cap && avail - (maxLen << 6) < 64 && maxLen < 144115188075855872))
+        }
     }
+= if (elemSz <= 0 || headerBytes < 0 || headerBytes > arrayMaxAllocBytes()) 0
+  else {
+      let avail = arrayMaxAllocBytes() - headerBytes;
+      if (elemSz == 1) avail
+      else if (elemSz == 2) avail >> 1
+      else if (elemSz == 4) avail >> 2
+      else if (elemSz == 8) avail >> 3
+      else if (elemSz == 16) avail >> 4
+      else if (elemSz == 32) avail >> 5
+      else if (elemSz == 64) avail >> 6
+      else avail / elemSz
+  }
+
+def emitSafeAllocLenCheck(
+    mctx: ModEmitCtx,
+    fctx: FnEmitCtx,
+    len64: String,
+    elemSz: Int,
+    headerBytes: Int,
+    badLabel: String,
+    okLabel: String,
+    allowVerifiedNonNegElide: Bool
+): Void = {
+    let maxLen = intToStr(arrayMaxSafeLen(elemSz, headerBytes));
+    if (allowVerifiedNonNegElide && fctx.fcVerifiedSafe) {
+        // Non-negativity (`len >= 0`) was statically proved by `sidra verify`,
+        // but 64-bit byte-size overflow (`len > maxLen`) is always guarded.
+        let isOv = emitAssign(fctx, "icmp sgt i64 " + len64 + ", " + maxLen);
+        emitBoundsTrapIf(mctx, fctx, isOv, "arr.len_ov", okLabel, len64, maxLen)
+    } else {
+        // Single unsigned compare catches both `len < 0` and `len > maxLen`.
+        let isBad = emitAssign(fctx, "icmp ugt i64 " + len64 + ", " + maxLen);
+        emitBoundsTrapIf(mctx, fctx, isBad, badLabel, okLabel, len64, maxLen)
+    }
+}
 
 def coerceScalarToSimdElem(fctx: FnEmitCtx, si: SimdInfo, srcVal: String, srcTy: Type): String = {
     let srcLlvm = getValLlvmType(fctx.fcLayout, srcTy);
@@ -1505,7 +1564,7 @@ pub def tryEmitByteAllocation(
         let (rawSz, _) = typeSizeAndAlignFor(mctx.mcLayout, elemTy, mctx.mcPtrSize);
         let elemSz = if (rawSz < 1) 1 else rawSz;
 
-        emitNonNegLenCheck(mctx, fctx, len64, "arr.bad_len", "arr.alloc", true);
+        emitSafeAllocLenCheck(mctx, fctx, len64, elemSz, 8, "arr.bad_len", "arr.alloc", true);
         if (isNoscanElemType(mctx.mcLayout, elemTy) && isAllZeroBitsTerm(mctx.mcLayout, a1)) {
             let dataBytes = emitAssign(fctx, "mul i64 " + len64 + ", " + intToStr(elemSz));
             let totalBytes = emitAssign(fctx, "add i64 8, " + dataBytes);
@@ -1575,7 +1634,7 @@ pub def tryEmitByteAllocation(
         let (rawSz, _) = typeSizeAndAlignFor(mctx.mcLayout, elemTy, mctx.mcPtrSize);
         let elemSz = if (rawSz < 1) 1 else rawSz;
 
-        emitNonNegLenCheck(mctx, fctx, len64, "arr.bad_len", "arr.alloc", true);
+        emitSafeAllocLenCheck(mctx, fctx, len64, elemSz, 8, "arr.bad_len", "arr.alloc", true);
         let dataBytes = emitAssign(fctx, "mul i64 " + len64 + ", " + intToStr(elemSz));
         let totalBytes = emitAssign(fctx, "add i64 8, " + dataBytes);
         let allocFn = if (isNoscanElemType(mctx.mcLayout, elemTy)) "gc_alloc_atomic" else "gc_alloc";
@@ -2195,6 +2254,7 @@ pub def tryEmitIntrinsic(
         let (rawSz, _) = typeSizeAndAlignFor(mctx.mcLayout, elemTy, mctx.mcPtrSize);
         let elemSz = if (rawSz < 1) 1 else rawSz;
         let len64 = emitInvariantLoadMeta(fctx, "i64", srcPtr, tbaaArrLen(mctx), rangeMetaNonNegI64(mctx));
+        emitSafeAllocLenCheck(mctx, fctx, len64, elemSz, 8, "arr.freeze_ov", "arr.freeze_ok", false);
         let dataBytes = emitAssign(fctx, "mul i64 " + len64 + ", " + intToStr(elemSz));
         let totalBytes = emitAssign(fctx, "add i64 8, " + dataBytes);
         let dstPtr =
@@ -2211,7 +2271,7 @@ pub def tryEmitIntrinsic(
         };
         let (rawSz, _) = typeSizeAndAlignFor(mctx.mcLayout, elemTy, mctx.mcPtrSize);
         let elemSz = if (rawSz < 1) 1 else rawSz;
-        emitNonNegLenCheck(mctx, fctx, len64, "ptab.bad_len", "ptab.alloc", false);
+        emitSafeAllocLenCheck(mctx, fctx, len64, elemSz, 8, "ptab.bad_len", "ptab.alloc", false);
         let dataBytes = emitAssign(fctx, "mul i64 " + len64 + ", " + intToStr(elemSz));
         let totalBytes = emitAssign(fctx, "add i64 8, " + dataBytes);
         let arrPtr =
