@@ -1118,6 +1118,21 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                     "localAllocAllowsTailCall",
                 ],
             ),
+            (
+                repo_root / "tools" / "ir_stack_verify" / "kernel.sdr",
+                [
+                    "slotStateEq", "slotStateWellFormed", "slotBottom", "slotUninit",
+                    "slotLive", "slotEnded", "slotConflict", "slotStateRank", "saveStateRank",
+                    "alignUpLp64", "intTypeStoreBytes", "intTypeAbiAlign",
+                    "structFieldNextOffset", "arrayAllocBytes",
+                    "lifetimeStartSizeValid", "lifetimeEndSizeValid",
+                    "slotStateJoin", "saveStateJoin",
+                    "slotOnLifetimeStart", "slotOnLifetimeEnd",
+                    "slotCheckAccess", "slotCheckExit",
+                    "dynOnAlloca", "dynOnRestore",
+                    "saveOnStackSave", "saveOnStackRestore", "saveCheckExit",
+                ],
+            ),
         ]
         total_vk_proved = 0
         for host_path, fn_names in host_kernel_specs:
@@ -1224,7 +1239,63 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
             assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
                 "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
             ), (mname, dm)
-        print(f"PASS [d1_verified_kernels]: {total_vk_proved} obligations proved in-place across {len(host_kernel_specs)} compiler host modules + compiler_invalidation_protocol ({len(proto_mutants)} mutants refuted), --fn filter verified")
+        # Stack & lifetime IR Translation Validation inductive protocol + vacuity + mutants
+        tv_proto_path = repo_root / "verify" / "stack_lifetime_tv_protocol.sdr"
+        assert tv_proto_path.exists(), f"Missing {tv_proto_path}"
+        for extra_flags, expect_vac in [
+            (["--no-vacuity"], False),
+            ([], True),
+        ]:
+            r_tvp = run([
+                sidra, "verify", "--no-project", "--no-cache",
+                "--src-root", str(repo_root),
+                "--protocol", "--induction", *extra_flags,
+                "--json", "--solver", z3_bin, str(tv_proto_path),
+            ])
+            assert r_tvp.returncode == 0, f"D1 stack_lifetime_tv_protocol verify failed ({extra_flags}):\n{r_tvp.stdout}\n{r_tvp.stderr}"
+            tvp_json = json.loads(r_tvp.stdout)
+            assert tvp_json["ok"] is True and tvp_json["failed"] == 0 and tvp_json["unknown"] == 0, tvp_json
+            assert tvp_json["obligations"][0]["reason"] == "protocol_proved_inductive", tvp_json
+            assert tvp_json["vacuity_checked"] is expect_vac and tvp_json["vacuous_actions"] == [], tvp_json
+        tv_proto_base = tv_proto_path.read_text(encoding="utf-8")
+        tv_proto_mutants = [
+            (
+                "tv_oversized_lifetime_start",
+                "requires !s.exitedClean\n        && markerBytes > 0 && markerBytes <= s.slotBytes",
+                "requires !s.exitedClean\n        && markerBytes > 0",
+            ),
+            (
+                "tv_restore_keeps_dyn_live",
+                "dynKind: if (s.dynKind == SkLive) SkEnded else s.dynKind,\n    dynLiveSize: 0,",
+                "dynKind: s.dynKind,\n    dynLiveSize: s.dynLiveSize,",
+            ),
+            (
+                "tv_access_after_end",
+                "def protocolStep_staticAccess(s: TvProtoState): TvProtoState\n    requires !s.exitedClean && s.staticKind == SkLive",
+                "def protocolStep_staticAccess(s: TvProtoState): TvProtoState\n    requires !s.exitedClean && (s.staticKind == SkLive || s.staticKind == SkEnded)",
+            ),
+            (
+                "tv_exit_with_live_slot",
+                "def protocolStep_funcExit(s: TvProtoState): TvProtoState\n    requires !s.exitedClean\n        && (s.staticKind == SkUninit || s.staticKind == SkEnded)",
+                "def protocolStep_funcExit(s: TvProtoState): TvProtoState\n    requires !s.exitedClean",
+            ),
+        ]
+        for mname, old_s, new_s in tv_proto_mutants:
+            assert old_s in tv_proto_base, f"TV protocol mutant anchor not found for {mname}"
+            mp = tmp / f"{mname}.sdr"
+            mp.write_text(tv_proto_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+            rm = run([
+                sidra, "verify", "--no-project", "--no-cache",
+                "--src-root", str(repo_root),
+                "--protocol", "--induction", "--no-vacuity",
+                "--json", "--solver", z3_bin, str(mp),
+            ])
+            assert rm.returncode == 1, f"TV protocol mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+            dm = json.loads(rm.stdout)
+            assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
+                "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
+            ), (mname, dm)
+        print(f"PASS [d1_verified_kernels]: {total_vk_proved} obligations proved in-place across {len(host_kernel_specs)} compiler/tool host modules + compiler_invalidation_protocol ({len(proto_mutants)} mutants) + stack_lifetime_tv_protocol ({len(tv_proto_mutants)} mutants), --fn filter verified")
 
 
 def _run_d3_d4(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:

@@ -1,0 +1,430 @@
+/// Verified Pure Kernels for LLVM IR Stack & Lifetime Translation Validation
+/// (`ir_stack_verify.kernel`).
+///
+/// Single source of truth for:
+///   1. LP64 LLVM type layout & alignment arithmetic (`alignUpLp64`, `intTypeStoreBytes`,
+///      `intTypeAbiAlign`, `structFieldNextOffset`, `arrayAllocBytes`);
+///   2. Exact `@llvm.lifetime.start.p0` / `@llvm.lifetime.end.p0` size bounds;
+///   3. Height-3 finite join-semilattices (`SlotState`, `SaveState`) with proven
+///      commutativity, idempotence, bottom/top laws, and strict rank monotonicity;
+///   4. Deterministic transition & exit/access legality checkers for static
+///      lifetime-managed `alloca` slots, dynamic `alloca` slots, and
+///      `@llvm.stacksave.p0` / `@llvm.stackrestore.p0` regions.
+
+/// Abstract liveness kind for a tracked static lifetime-managed or dynamic `alloca` slot.
+/// Forms a height-3 join-semilattice:
+///   `SkBottom` (0) < `SkUninit` (1) < `SkEnded` (2) < `SkConflict` (3)
+///   `SkBottom` (0) < `SkLive(sz)` (2) < `SkConflict` (3)
+pub data SlotKind {
+    SkBottom,
+    SkUninit,
+    SkLive,
+    SkEnded,
+    SkConflict,
+} : Eq
+
+/// Abstract slot state pairing `SlotKind` with the exact active `lifetime.start` byte size
+/// (`> 0` iff `skKind == SkLive`, `0` otherwise).
+pub data SlotState {
+    skKind: SlotKind,
+    skLiveSize: Int,
+}
+
+/// Pure structural equality for `SlotState` (safe inside SMT specifications).
+pub verified def slotStateEq(a: SlotState, b: SlotState): Bool
+    ensures r -> r == (a.skKind == b.skKind && a.skLiveSize == b.skLiveSize)
+= a.skKind == b.skKind && a.skLiveSize == b.skLiveSize
+
+/// Abstract state for a `@llvm.stacksave.p0` save-point token.
+/// Forms a height-3 join-semilattice:
+///   `SpBottom` (0) < `SpUninit` (1) < `SpRestored` (2) < `SpConflict` (3)
+///   `SpBottom` (0) < `SpSaved` (2) < `SpConflict` (3)
+pub data SaveState {
+    SpBottom,
+    SpUninit,
+    SpSaved,
+    SpRestored,
+    SpConflict,
+} : Eq
+
+/// Structured error codes returned by verified state transitions (consumed directly by host).
+pub data TransErr {
+    ErrOk,
+    ErrSizeTooLarge,
+    ErrSizeMismatch,
+    ErrDoubleStart,
+    ErrEndWithoutStart,
+    ErrDoubleEnd,
+    ErrUseBeforeStart,
+    ErrUseAfterEnd,
+    ErrConflictState,
+    ErrLeakAtExit,
+    ErrRestoreWithoutSave,
+    ErrDoubleRestore,
+    ErrSaveLeakInLoop,
+    ErrSaveLeakAtExit,
+    ErrDynAllocaLeakInLoop,
+} : Eq
+
+/// Canonical well-formedness invariant for `SlotState`.
+pub verified def slotStateWellFormed(s: SlotState): Bool
+    ensures r -> r == (if (s.skKind == SkLive) s.skLiveSize > 0 else s.skLiveSize == 0)
+= if (s.skKind == SkLive) s.skLiveSize > 0 else s.skLiveSize == 0
+
+/// Construct a bottom (unreached) `SlotState`.
+pub verified def slotBottom(): SlotState
+    ensures r -> slotStateWellFormed(r) && r.skKind == SkBottom
+= SlotState { skKind: SkBottom, skLiveSize: 0 }
+
+/// Construct an uninitialized (entry) `SlotState`.
+pub verified def slotUninit(): SlotState
+    ensures r -> slotStateWellFormed(r) && r.skKind == SkUninit
+= SlotState { skKind: SkUninit, skLiveSize: 0 }
+
+/// Construct an active `Live(size)` `SlotState`.
+pub verified def slotLive(sz: Int): SlotState
+    requires sz > 0
+    ensures r -> slotStateWellFormed(r) && r.skKind == SkLive && r.skLiveSize == sz
+= SlotState { skKind: SkLive, skLiveSize: sz }
+
+/// Construct an ended (post-`lifetime.end` / post-`stackrestore`) `SlotState`.
+pub verified def slotEnded(): SlotState
+    ensures r -> slotStateWellFormed(r) && r.skKind == SkEnded
+= SlotState { skKind: SkEnded, skLiveSize: 0 }
+
+/// Construct a conflict (top / inconsistent merge) `SlotState`.
+pub verified def slotConflict(): SlotState
+    ensures r -> slotStateWellFormed(r) && r.skKind == SkConflict
+= SlotState { skKind: SkConflict, skLiveSize: 0 }
+
+/// Finite height rank (`0..3`) proving CFG worklist fixed-point termination.
+pub verified def slotStateRank(s: SlotState): Int
+    ensures r -> r >= 0 && r <= 3
+= match s.skKind {
+    SkBottom -> 0,
+    SkUninit -> 1,
+    SkEnded -> 2,
+    SkLive -> 2,
+    SkConflict -> 3,
+}
+
+/// Finite height rank (`0..3`) for `SaveState` proving CFG worklist termination.
+pub verified def saveStateRank(s: SaveState): Int
+    ensures r -> r >= 0 && r <= 3
+= match s {
+    SpBottom -> 0,
+    SpUninit -> 1,
+    SpRestored -> 2,
+    SpSaved -> 2,
+    SpConflict -> 3,
+}
+
+// ============================================================================
+// 1. LP64 LLVM Type Layout & Alignment Arithmetic
+// ============================================================================
+
+/// Round `offset` up to the next multiple of power-of-two `align` (LP64 struct/alloca layout).
+pub verified def alignUpLp64(offset: Int, align: Int): Int
+    requires offset >= 0 && offset <= 1073741824 && align >= 1 && align <= 65536
+        && (align & (align - 1)) == 0
+    ensures r -> r >= offset && r - offset < align && (r & (align - 1)) == 0
+        && ((offset & (align - 1)) == 0 ==> r == offset)
+= if (align <= 1) offset
+  else (offset + (align - 1)) & ~(align - 1)
+
+/// Minimal byte width storing an LLVM `i<bits>` integer type (`ceil(bits / 8)`).
+pub verified def intTypeStoreBytes(bits: Int): Int
+    requires bits >= 1 && bits <= 1048576
+    ensures r -> r >= 1 && r * 8 >= bits && (r - 1) * 8 < bits
+        && (bits == 1 ==> r == 1)
+        && (bits == 8 ==> r == 1)
+        && (bits == 16 ==> r == 2)
+        && (bits == 32 ==> r == 4)
+        && (bits == 64 ==> r == 8)
+= (bits + 7) / 8
+
+/// LP64 ABI alignment in bytes for an LLVM `i<bits>` integer type.
+pub verified def intTypeAbiAlign(bits: Int): Int
+    requires bits >= 1 && bits <= 1048576
+    ensures r -> (r == 1 || r == 2 || r == 4 || r == 8 || r == 16)
+        && (bits <= 8 ==> r == 1)
+        && (bits > 8 && bits <= 16 ==> r == 2)
+        && (bits > 16 && bits <= 32 ==> r == 4)
+        && (bits > 32 && bits <= 64 ==> r == 8)
+        && (bits > 64 ==> r == 16)
+= if (bits <= 8) 1
+  else if (bits <= 16) 2
+  else if (bits <= 32) 4
+  else if (bits <= 64) 8
+  else 16
+
+/// Advance a struct byte offset past a field of `(fieldSize, fieldAlign)` with LP64 padding.
+pub verified def structFieldNextOffset(curOff: Int, fieldSize: Int, fieldAlign: Int): Int
+    requires curOff >= 0 && curOff <= 536870912
+        && fieldSize >= 0 && fieldSize <= 536870912
+        && fieldAlign >= 1 && fieldAlign <= 65536
+        && (fieldAlign & (fieldAlign - 1)) == 0
+    ensures r -> r >= curOff + fieldSize
+        && ((r - fieldSize) & (fieldAlign - 1)) == 0
+        && (r - fieldSize) >= curOff
+        && (r - fieldSize) - curOff < fieldAlign
+= alignUpLp64(curOff, fieldAlign) + fieldSize
+
+/// Overflow-safe array/alloca total byte size (`elemBytes * count`, or `-1` on overflow/invalid).
+pub verified def arrayAllocBytes(elemBytes: Int, count: Int): Int
+    requires elemBytes >= 0 && count >= 0
+    ensures r -> (r == -1 || (r >= 0 && r <= 1073741824))
+        && (elemBytes == 0 ==> r == 0)
+        && (count == 0 ==> r == 0)
+        && (r >= 0 && elemBytes > 0 && count > 0 ==> (elemBytes <= 1073741824 && count <= 1073741824 && r == elemBytes * count && r >= elemBytes && r >= count))
+= if (elemBytes == 0 || count == 0) 0
+  else if (elemBytes > 1073741824 || count > 1073741824) -1
+  else {
+      let prod = elemBytes * count;
+      if (prod > 1073741824) -1 else prod
+  }
+
+// ============================================================================
+// 2. Exact Lifetime Marker Size Bounds
+// ============================================================================
+
+/// Exact size bound for `@llvm.lifetime.start.p0(i64 markerBytes, ptr %p)`:
+/// requires `0 < markerBytes <= slotBytes` (prevents PR #405 R1 P1-6 oversized markers).
+pub verified def lifetimeStartSizeValid(markerBytes: Int, slotBytes: Int): Bool
+    ensures r -> r == (markerBytes > 0 && slotBytes > 0 && markerBytes <= slotBytes)
+        && (markerBytes <= 0 ==> !r)
+        && (slotBytes <= 0 ==> !r)
+        && (markerBytes > slotBytes ==> !r)
+= markerBytes > 0 && slotBytes > 0 && markerBytes <= slotBytes
+
+/// Exact size bound for `@llvm.lifetime.end.p0(i64 endBytes, ptr %p)`:
+/// must be positive, within `slotBytes`, and strictly equal to the active `liveBytes`.
+pub verified def lifetimeEndSizeValid(endBytes: Int, liveBytes: Int, slotBytes: Int): Bool
+    ensures r -> r == (endBytes > 0 && liveBytes > 0 && slotBytes > 0 && endBytes == liveBytes && endBytes <= slotBytes)
+        && (endBytes != liveBytes ==> !r)
+        && (endBytes > slotBytes ==> !r)
+= endBytes > 0 && liveBytes > 0 && slotBytes > 0 && endBytes == liveBytes && endBytes <= slotBytes
+
+// ============================================================================
+// 3. Finite Semilattice Join Operations (Height 3)
+// ============================================================================
+
+/// Join two `SlotState` values at a CFG merge point.
+/// Enforces:
+///   - `SkBottom` is identity; `SkConflict` is absorbing top;
+///   - `SkUninit ⊔ SkEnded = SkEnded` (both inactive; valid for loop-header re-entry & `ret`);
+///   - `SkLive(s1) ⊔ SkLive(s2) = SkLive(s1)` iff `s1 == s2`, else `SkConflict`;
+///   - `SkLive(_) ⊔ (SkUninit | SkEnded) = SkConflict` (asymmetric liveness across merge!).
+pub verified def slotStateJoin(a: SlotState, b: SlotState): SlotState
+    requires slotStateWellFormed(a) && slotStateWellFormed(b)
+    ensures r -> slotStateWellFormed(r)
+        && (a.skKind == SkBottom ==> slotStateEq(r, b))
+        && (b.skKind == SkBottom ==> slotStateEq(r, a))
+        && (slotStateEq(a, b) ==> slotStateEq(r, a))
+        && ((a.skKind == SkConflict || b.skKind == SkConflict) ==> r.skKind == SkConflict)
+        && ((a.skKind == SkUninit && b.skKind == SkEnded) ==> r.skKind == SkEnded)
+        && ((a.skKind == SkEnded && b.skKind == SkUninit) ==> r.skKind == SkEnded)
+        && ((a.skKind == SkLive && b.skKind == SkLive && a.skLiveSize != b.skLiveSize) ==> r.skKind == SkConflict)
+        && ((a.skKind == SkLive && (b.skKind == SkUninit || b.skKind == SkEnded)) ==> r.skKind == SkConflict)
+        && ((b.skKind == SkLive && (a.skKind == SkUninit || a.skKind == SkEnded)) ==> r.skKind == SkConflict)
+        && slotStateRank(r) >= slotStateRank(a)
+        && slotStateRank(r) >= slotStateRank(b)
+        && (!slotStateEq(r, a) ==> slotStateRank(r) > slotStateRank(a))
+= if (a.skKind == SkBottom) b
+  else if (b.skKind == SkBottom) a
+  else if (slotStateEq(a, b)) a
+  else if (a.skKind == SkConflict || b.skKind == SkConflict) slotConflict()
+  else if ((a.skKind == SkUninit && b.skKind == SkEnded) || (a.skKind == SkEnded && b.skKind == SkUninit)) slotEnded()
+  else slotConflict()
+
+/// Join two `SaveState` values at a CFG merge point.
+/// Mirrors `slotStateJoin`: `SpUninit ⊔ SpRestored = SpRestored`, while `SpSaved` merged
+/// with `SpUninit`/`SpRestored` becomes `SpConflict` (detecting unbalanced `stackrestore`).
+pub verified def saveStateJoin(a: SaveState, b: SaveState): SaveState
+    ensures r -> (a == SpBottom ==> r == b)
+        && (b == SpBottom ==> r == a)
+        && (a == b ==> r == a)
+        && ((a == SpConflict || b == SpConflict) ==> r == SpConflict)
+        && ((a == SpUninit && b == SpRestored) ==> r == SpRestored)
+        && ((a == SpRestored && b == SpUninit) ==> r == SpRestored)
+        && ((a == SpSaved && (b == SpUninit || b == SpRestored)) ==> r == SpConflict)
+        && ((b == SpSaved && (a == SpUninit || a == SpRestored)) ==> r == SpConflict)
+        && saveStateRank(r) >= saveStateRank(a)
+        && saveStateRank(r) >= saveStateRank(b)
+        && (r != a ==> saveStateRank(r) > saveStateRank(a))
+= if (a == SpBottom) b
+  else if (b == SpBottom) a
+  else if (a == b) a
+  else if (a == SpConflict || b == SpConflict) SpConflict
+  else if ((a == SpUninit && b == SpRestored) || (a == SpRestored && b == SpUninit)) SpRestored
+  else SpConflict
+
+// ============================================================================
+// 4. Verified State Transitions & Legality Predicates
+// ============================================================================
+
+/// Transition a lifetime-managed static `alloca` slot on `@llvm.lifetime.start.p0(markerBytes, %p)`.
+pub verified def slotOnLifetimeStart(st: SlotState, markerBytes: Int, slotBytes: Int): (TransErr, SlotState)
+    requires slotStateWellFormed(st)
+    ensures res -> {
+        let (err, nxt) = res;
+        slotStateWellFormed(nxt)
+            && (!lifetimeStartSizeValid(markerBytes, slotBytes) ==> err == ErrSizeTooLarge)
+            && (err == ErrOk ==> (lifetimeStartSizeValid(markerBytes, slotBytes)
+                && (st.skKind == SkUninit || st.skKind == SkEnded)
+                && nxt.skKind == SkLive && nxt.skLiveSize == markerBytes))
+            && (lifetimeStartSizeValid(markerBytes, slotBytes) && st.skKind == SkLive ==> err == ErrDoubleStart)
+            && (lifetimeStartSizeValid(markerBytes, slotBytes) && (st.skKind == SkConflict || st.skKind == SkBottom) ==> err == ErrConflictState)
+    }
+= if (!lifetimeStartSizeValid(markerBytes, slotBytes)) (ErrSizeTooLarge, slotConflict())
+  else match st.skKind {
+      SkUninit -> (ErrOk, slotLive(markerBytes)),
+      SkEnded -> (ErrOk, slotLive(markerBytes)),
+      SkLive -> (ErrDoubleStart, slotConflict()),
+      SkConflict -> (ErrConflictState, slotConflict()),
+      SkBottom -> (ErrConflictState, slotConflict()),
+  }
+
+/// Transition a lifetime-managed static `alloca` slot on `@llvm.lifetime.end.p0(markerBytes, %p)`.
+pub verified def slotOnLifetimeEnd(st: SlotState, markerBytes: Int, slotBytes: Int): (TransErr, SlotState)
+    requires slotStateWellFormed(st)
+    ensures res -> {
+        let (err, nxt) = res;
+        slotStateWellFormed(nxt)
+            && (err == ErrOk ==> (st.skKind == SkLive
+                && lifetimeEndSizeValid(markerBytes, st.skLiveSize, slotBytes)
+                && nxt.skKind == SkEnded))
+            && (st.skKind == SkUninit ==> err == ErrEndWithoutStart)
+            && (st.skKind == SkEnded ==> err == ErrDoubleEnd)
+            && ((st.skKind == SkConflict || st.skKind == SkBottom) ==> err == ErrConflictState)
+            && (st.skKind == SkLive && (markerBytes <= 0 || slotBytes <= 0 || markerBytes > slotBytes) ==> err == ErrSizeTooLarge)
+            && (st.skKind == SkLive && markerBytes > 0 && slotBytes > 0 && markerBytes <= slotBytes && markerBytes != st.skLiveSize ==> err == ErrSizeMismatch)
+    }
+= match st.skKind {
+    SkLive ->
+        if (markerBytes > slotBytes || markerBytes <= 0 || slotBytes <= 0) (ErrSizeTooLarge, slotEnded())
+        else if (!lifetimeEndSizeValid(markerBytes, st.skLiveSize, slotBytes)) (ErrSizeMismatch, slotEnded())
+        else (ErrOk, slotEnded()),
+    SkUninit -> (ErrEndWithoutStart, slotConflict()),
+    SkEnded -> (ErrDoubleEnd, slotConflict()),
+    SkConflict -> (ErrConflictState, slotConflict()),
+    SkBottom -> (ErrConflictState, slotConflict()),
+}
+
+/// Check legality of accessing (load/store/call/atomic) a tracked static or dynamic slot.
+pub verified def slotCheckAccess(st: SlotState): TransErr
+    requires slotStateWellFormed(st)
+    ensures r -> (r == ErrOk <==> st.skKind == SkLive)
+        && (st.skKind == SkUninit ==> r == ErrUseBeforeStart)
+        && (st.skKind == SkEnded ==> r == ErrUseAfterEnd)
+        && ((st.skKind == SkConflict || st.skKind == SkBottom) ==> r == ErrConflictState)
+= match st.skKind {
+    SkLive -> ErrOk,
+    SkUninit -> ErrUseBeforeStart,
+    SkEnded -> ErrUseAfterEnd,
+    SkConflict -> ErrConflictState,
+    SkBottom -> ErrConflictState,
+}
+
+/// Check legality of a normal function exit (`ret`) for a lifetime-managed static slot.
+pub verified def slotCheckExit(st: SlotState): TransErr
+    requires slotStateWellFormed(st)
+    ensures r -> (r == ErrOk <==> (st.skKind == SkUninit || st.skKind == SkEnded))
+        && (st.skKind == SkLive ==> r == ErrLeakAtExit)
+        && ((st.skKind == SkConflict || st.skKind == SkBottom) ==> r == ErrConflictState)
+= match st.skKind {
+    SkUninit -> ErrOk,
+    SkEnded -> ErrOk,
+    SkLive -> ErrLeakAtExit,
+    SkConflict -> ErrConflictState,
+    SkBottom -> ErrConflictState,
+}
+
+/// Transition a dynamic `alloca` slot when the `alloca` instruction executes.
+/// Rejects re-executing a dynamic `alloca` while still `SkLive` or `SkConflict` (loop stack leak).
+pub verified def dynOnAlloca(st: SlotState): (TransErr, SlotState)
+    requires slotStateWellFormed(st)
+    ensures res -> {
+        let (err, nxt) = res;
+        slotStateWellFormed(nxt)
+            && (err == ErrOk <==> (st.skKind == SkUninit || st.skKind == SkEnded))
+            && (err == ErrOk ==> nxt.skKind == SkLive && nxt.skLiveSize == 1)
+            && (st.skKind == SkLive ==> err == ErrDynAllocaLeakInLoop)
+            && ((st.skKind == SkConflict || st.skKind == SkBottom) ==> err == ErrConflictState)
+    }
+= match st.skKind {
+    SkUninit -> (ErrOk, slotLive(1)),
+    SkEnded -> (ErrOk, slotLive(1)),
+    SkLive -> (ErrDynAllocaLeakInLoop, slotConflict()),
+    SkConflict -> (ErrConflictState, slotConflict()),
+    SkBottom -> (ErrConflictState, slotConflict()),
+}
+
+/// Monotone transfer on a dynamic `alloca` slot when an enclosing `@llvm.stacksave.p0`
+/// is restored by `@llvm.stackrestore.p0`: any live/conflicting dynamic allocation under
+/// that save point becomes `SkEnded` (invalidating all subsequent reads/writes).
+pub verified def dynOnRestore(st: SlotState): SlotState
+    requires slotStateWellFormed(st)
+    ensures r -> slotStateWellFormed(r)
+        && (st.skKind == SkBottom ==> r.skKind == SkBottom)
+        && (st.skKind == SkUninit ==> r.skKind == SkUninit)
+        && (st.skKind == SkEnded ==> r.skKind == SkEnded)
+        && (st.skKind == SkLive ==> r.skKind == SkEnded)
+        && (st.skKind == SkConflict ==> r.skKind == SkEnded)
+        && (r.skKind != SkLive)
+= match st.skKind {
+    SkBottom -> slotBottom(),
+    SkUninit -> slotUninit(),
+    SkEnded -> slotEnded(),
+    SkLive -> slotEnded(),
+    SkConflict -> slotEnded(),
+}
+
+/// Transition a `@llvm.stacksave.p0` token on `@llvm.stacksave.p0()`.
+/// Rejects re-entering `stacksave` before restoring the previous save (loop stack leak).
+pub verified def saveOnStackSave(st: SaveState): (TransErr, SaveState)
+    ensures res -> {
+        let (err, nxt) = res;
+        (err == ErrOk <==> (st == SpUninit || st == SpRestored))
+            && (err == ErrOk ==> nxt == SpSaved)
+            && (st == SpSaved ==> err == ErrSaveLeakInLoop)
+            && ((st == SpConflict || st == SpBottom) ==> err == ErrConflictState)
+    }
+= match st {
+    SpUninit -> (ErrOk, SpSaved),
+    SpRestored -> (ErrOk, SpSaved),
+    SpSaved -> (ErrSaveLeakInLoop, SpConflict),
+    SpConflict -> (ErrConflictState, SpConflict),
+    SpBottom -> (ErrConflictState, SpConflict),
+}
+
+/// Transition a `@llvm.stacksave.p0` token on `@llvm.stackrestore.p0(ptr %sp)`.
+pub verified def saveOnStackRestore(st: SaveState): (TransErr, SaveState)
+    ensures res -> {
+        let (err, nxt) = res;
+        (err == ErrOk <==> st == SpSaved)
+            && (err == ErrOk ==> nxt == SpRestored)
+            && (st == SpUninit ==> err == ErrRestoreWithoutSave)
+            && (st == SpRestored ==> err == ErrDoubleRestore)
+            && ((st == SpConflict || st == SpBottom) ==> err == ErrConflictState)
+    }
+= match st {
+    SpSaved -> (ErrOk, SpRestored),
+    SpUninit -> (ErrRestoreWithoutSave, SpConflict),
+    SpRestored -> (ErrDoubleRestore, SpConflict),
+    SpConflict -> (ErrConflictState, SpConflict),
+    SpBottom -> (ErrConflictState, SpConflict),
+}
+
+/// Check legality of a normal function exit (`ret`) for a `@llvm.stacksave.p0` token.
+pub verified def saveCheckExit(st: SaveState): TransErr
+    ensures r -> (r == ErrOk <==> (st == SpUninit || st == SpRestored))
+        && (st == SpSaved ==> r == ErrSaveLeakAtExit)
+        && ((st == SpConflict || st == SpBottom) ==> r == ErrConflictState)
+= match st {
+    SpUninit -> ErrOk,
+    SpRestored -> ErrOk,
+    SpSaved -> ErrSaveLeakAtExit,
+    SpConflict -> ErrConflictState,
+    SpBottom -> ErrConflictState,
+}
