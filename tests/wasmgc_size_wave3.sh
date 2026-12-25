@@ -572,6 +572,51 @@ def read_vt(buf, pos):
         return (b, idx), pos
     return (b,), pos
 
+def read_st(buf, pos):
+    b = buf[pos]
+    if b in (0x78, 0x77):
+        return (b,), pos + 1
+    return read_vt(buf, pos)
+
+def read_type_def(buf, pos):
+    tag = buf[pos]
+    supers = []
+    is_final = True
+    if tag in (0x4F, 0x50):
+        is_final = (tag == 0x4F)
+        pos += 1
+        nsup, pos = read_uleb(buf, pos)
+        for _ in range(nsup):
+            sidx, pos = read_uleb(buf, pos)
+            supers.append(sidx)
+        tag = buf[pos]
+    pos += 1
+    if tag == 0x5E:  # array
+        st, pos = read_st(buf, pos)
+        mut = buf[pos]; pos += 1
+        return ("array", is_final, tuple(supers), (st, mut)), pos
+    if tag == 0x5F:  # struct
+        nf, pos = read_uleb(buf, pos)
+        fields = []
+        for _ in range(nf):
+            st, pos = read_st(buf, pos)
+            mut = buf[pos]; pos += 1
+            fields.append((st, mut))
+        return ("struct", is_final, tuple(supers), tuple(fields)), pos
+    if tag == 0x60:  # func
+        np, pos = read_uleb(buf, pos)
+        params = []
+        for _ in range(np):
+            vt, pos = read_vt(buf, pos)
+            params.append(vt)
+        nr, pos = read_uleb(buf, pos)
+        rets = []
+        for _ in range(nr):
+            vt, pos = read_vt(buf, pos)
+            rets.append(vt)
+        return ("func", is_final, tuple(supers), (tuple(params), tuple(rets))), pos
+    raise AssertionError(f"unexpected type tag 0x{tag:02x}")
+
 def check_wasm_invariants(path):
     data = Path(path).read_bytes()
     pos = 8
@@ -581,7 +626,7 @@ def check_wasm_invariants(path):
         slen, pos = read_uleb(data, pos)
         secs[sid] = data[pos:pos+slen]
         pos += slen
-    # Check Type section: single rec group, preallocated 0..6, erased func types have no duplicate erased sigs
+    # Check Type section: single rec group, exact preallocated core types 0..6, unique func sigs
     ts = secs[1]
     p = 0
     ng, p = read_uleb(ts, p)
@@ -589,6 +634,20 @@ def check_wasm_invariants(path):
     p += 1
     nt, p = read_uleb(ts, p)
     assert nt >= 7, f"expected preallocated core types 0..6, got {nt}"
+    types = []
+    for _ in range(nt):
+        td, p = read_type_def(ts, p)
+        types.append(td)
+    assert p == len(ts), f"{path}: trailing bytes in type section: {p} != {len(ts)}"
+    assert types[0] == ("array", True, (), (((0x78,), 1))), f"slot 0 (String) mismatch: {types[0]}"
+    assert types[1] == ("struct", True, (), ((((0x63, 0), 1), ((0x7F,), 1)))), f"slot 1 (Ptr) mismatch: {types[1]}"
+    assert types[2] == ("struct", True, (), ((((0x7E,), 1),))), f"slot 2 (CellI64) mismatch: {types[2]}"
+    assert types[3] == ("array", True, (), (((0x7E,), 1))), f"slot 3 (ArrI64) mismatch: {types[3]}"
+    assert types[4] == ("struct", False, (), ((((0x7F,), 0),))), f"slot 4 (AdtBase) mismatch: {types[4]}"
+    assert types[5] == ("struct", True, (), ((((0x6E,), 1),))), f"slot 5 (CellAny) mismatch: {types[5]}"
+    assert types[6] == ("array", True, (), (((0x6E,), 1))), f"slot 6 (ArrAny) mismatch: {types[6]}"
+    func_sigs = [td[3] for td in types if td[0] == "func"]
+    assert len(func_sigs) == len(set(func_sigs)), f"{path}: duplicate func signatures in type section"
     # Check Code section: no duplicate local type runs
     cs = secs[10]
     p = 0
@@ -631,12 +690,17 @@ dts = false
 EOF
 
 cat > "$TMP_DIR/host_proj/src/main.sdr" << 'EOF'
+use std.str.intToStr
+
 extern "host_join" def hostJoin(xs: MutArray String): String
 extern "host_echo" def hostEcho(s: String): String
 
 // User-defined shadowing of common names
 data Box { boxVal: String }
 def len(b: Box): Int = strLen(b.boxVal)
+
+pub extern "ext_compute" def extCompute(s: String, n: Int): String =
+    s + ":" + intToStr(n * 2)
 
 pub def runHost(): String = {
     let arr: MutArray String = arrayNew(3, "");
@@ -672,9 +736,97 @@ const { pathToFileURL } = require("url");
       host_echo: (s) => s.toUpperCase(),
     },
   });
-  console.log(mod.runHost());
+  console.log(mod.runHost() + "|" + mod.ext_compute("ok", 21n));
 })();
 ' "$TMP_DIR/host_j4.wasm" "$TMP_DIR/host_j4.mjs")"
-assert_eq "wave3_host_str_array_interop" "alpha+beta+GAMMA" "$HOST_OUT"
+assert_eq "wave3_host_str_array_and_pub_extern" "alpha+beta+GAMMA|ok:42" "$HOST_OUT"
+
+# 3. P1 regression: distinct public exports with identical post-erasure signatures/bodies
+#    MUST retain distinct Wasm function indices & JS function identities across -O0/-O2/-Oz,
+#    while identical internal helpers STILL merge cleanly without collapsing exports.
+cat > "$TMP_DIR/export_identity.sdr" << 'EOF'
+pub extern "ptr_entry" def ptrEntry(p: Ptr): Int = 7
+pub def textEntry(s: String): Int = 7
+
+def internalDupArr(xs: MutArray Int): Int = 7
+def internalDupStr(s: String): Int = 7
+
+pub def callInternals(s: String): Int =
+    internalDupStr(s) + internalDupArr(arrayNew(1, 0))
+
+def main(): Void = ()
+EOF
+
+for opt in O0 O2 Oz; do
+    EXP_LOG="$TMP_DIR/exp_id_${opt}.log"
+    SIDRA_WGC_DEDUP_STATS=1 "$SIDRA_BIN" build --no-project --no-cache --no-main --target wasm-gc "-${opt}" \
+        --export textEntry --export callInternals \
+        -o "$TMP_DIR/exp_id_${opt}.wasm" "$TMP_DIR/export_identity.sdr" 2>"$EXP_LOG"
+
+    "$PYTHON" - "$TMP_DIR/exp_id_${opt}.wasm" "$EXP_LOG" "$opt" << 'PY'
+import re, sys
+from pathlib import Path
+
+data = Path(sys.argv[1]).read_bytes()
+def read_uleb(buf, pos):
+    v = sh = 0
+    while True:
+        b = buf[pos]; pos += 1
+        v |= (b & 0x7F) << sh
+        if (b & 0x80) == 0:
+            return v, pos
+        sh += 7
+
+pos = 8
+secs = {}
+while pos < len(data):
+    sid = data[pos]; pos += 1
+    slen, pos = read_uleb(data, pos)
+    secs[sid] = data[pos:pos+slen]
+    pos += slen
+
+es = secs[7]
+p = 0
+ne, p = read_uleb(es, p)
+exps = {}
+for _ in range(ne):
+    nlen, p = read_uleb(es, p)
+    nm = es[p:p+nlen].decode("utf-8"); p += nlen
+    kind = es[p]; p += 1
+    idx, p = read_uleb(es, p)
+    if kind == 0:
+        exps[nm] = idx
+
+assert "ptr_entry" in exps and "textEntry" in exps, f"missing exports in {exps}"
+assert exps["ptr_entry"] != exps["textEntry"], (
+    f"P1 regression ({sys.argv[3]}): ptr_entry and textEntry merged to same func index {exps}"
+)
+# At -O0, internalDupPtr and internalDupStr are not inlined and must still merge (merged >= 1)
+if sys.argv[3] == "O0":
+    log_txt = Path(sys.argv[2]).read_text()
+    m = re.search(r"merged=(\d+)", log_txt)
+    assert m and int(m.group(1)) >= 1, f"expected internal duplicates to merge at O0, got {log_txt!r}"
+PY
+
+    EXP_OUT="$(node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const bytes = fs.readFileSync(process.argv[1]);
+  if (!WebAssembly.validate(bytes)) { console.error("INVALID EXPORT WASM"); process.exit(1); }
+  const mod = await import(pathToFileURL(process.argv[2]).href);
+  const inst = await mod.instantiate(bytes);
+  if (inst.exports.ptr_entry === inst.exports.textEntry) {
+    console.error("EXPORT IDENTITY COLLAPSED");
+    process.exit(1);
+  }
+  const rPtr = Number(inst.exports.ptr_entry(null));
+  const rTxt = Number(mod.textEntry("hello"));
+  const rInt = Number(mod.callInternals("world"));
+  console.log(`${rPtr}|${rTxt}|${rInt}|distinct=${inst.exports.ptr_entry !== inst.exports.textEntry}`);
+})();
+' "$TMP_DIR/exp_id_${opt}.wasm" "$TMP_DIR/exp_id_${opt}.mjs")"
+    assert_eq "wave3_export_identity_${opt}" "7|7|14|distinct=true" "$EXP_OUT"
+done
 
 echo "All $PASS WasmGC Wave 3 tests passed!"
