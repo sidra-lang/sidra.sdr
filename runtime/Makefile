@@ -4,7 +4,9 @@ ifeq ($(origin CC), default)
 CC := clang
 endif
 CFLAGS = -c -O2 -Wall
+CFLAGS_COLD = $(CFLAGS) -Oz
 IR_CFLAGS = -c -O2 -Wno-override-module -x ir
+IR_CFLAGS_COLD = $(IR_CFLAGS) -Oz
 DEBUG_FLAGS = -D__DEBUG
 SIDRA ?= ../build/sidra2
 RUNTIME_SEED ?= ../bootstrap/stage0_runtime.ll.xz
@@ -56,6 +58,21 @@ sys_fs_sdr.ll: src/sys_fs.sdr src/rt_externs.sdr $(SYS_FS_DEP)
 	else \
 		xz -dc "$(SYS_FS_SEED)" > $@; \
 	fi
+
+gc_verify_sdr.o: gc_verify_sdr.ll
+	$(CC) $(IR_CFLAGS_COLD) -o $@ $<
+
+sys_fs_sdr.o: sys_fs_sdr.ll
+	$(CC) $(IR_CFLAGS_COLD) -o $@ $<
+
+sdr_os_fs.o: sdr_os_fs.c include/*.h
+	$(CC) $(CFLAGS_COLD) -Iinclude -o $@ $<
+
+sdr_os_net.o: sdr_os_net.c include/*.h
+	$(CC) $(CFLAGS_COLD) -Iinclude -o $@ $<
+
+sdr_os_proc.o: sdr_os_proc.c include/*.h
+	$(CC) $(CFLAGS_COLD) -Iinclude -o $@ $<
 
 %.o: %.ll
 	$(CC) $(IR_CFLAGS) -o $@ $<

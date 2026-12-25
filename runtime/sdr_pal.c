@@ -1622,3 +1622,91 @@ __attribute__((noinline)) void *sdr_os_tls_swap_ginit_active(void *next)
     __asm__ volatile("" : "+r"(prev) : "r"(next) : "memory");
     return prev;
 }
+
+#if defined(__clang__)
+__attribute__((cold, noinline, minsize))
+#else
+__attribute__((cold, noinline))
+#endif
+void sdr_os_gc_print_stats(const uint64_t *v, int32_t verbose)
+{
+    char buf[1024];
+    uint64_t stw_h = (v[2] + 5000ULL) / 10000ULL;
+    uint64_t max_h = (v[3] + 5000ULL) / 10000ULL;
+    uint64_t live_h = ((v[4] >> 20) * 100ULL) + (((v[4] & 1048575ULL) * 100ULL + 524288ULL) >> 20);
+    uint64_t ext_h = ((v[5] >> 20) * 100ULL) + (((v[5] & 1048575ULL) * 100ULL + 524288ULL) >> 20);
+
+    sdr_sys_stdio_flush(2);
+    int n = snprintf(
+        buf,
+        sizeof(buf),
+        "[sidra-gc] minor=%llu major=%llu stw_ms=%llu.%02llu max_stw_ms=%llu.%02llu live_mb=%llu.%02llu ext_mb=%llu.%02llu\n",
+        (unsigned long long)v[0],
+        (unsigned long long)v[1],
+        (unsigned long long)(stw_h / 100ULL), (unsigned long long)(stw_h % 100ULL),
+        (unsigned long long)(max_h / 100ULL), (unsigned long long)(max_h % 100ULL),
+        (unsigned long long)(live_h / 100ULL), (unsigned long long)(live_h % 100ULL),
+        (unsigned long long)(ext_h / 100ULL), (unsigned long long)(ext_h % 100ULL)
+    );
+    if (n > 0) {
+        size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
+        if ((size_t)n >= sizeof(buf)) buf[sizeof(buf) - 2] = '\n';
+        (void)sdr_sys_fd_write(2, buf, len);
+    }
+    if (!verbose) return;
+
+    uint64_t ms[12];
+    for (int i = 0; i < 2; i++) ms[i] = (v[6 + i] + 5000ULL) / 10000ULL;
+    for (int i = 0; i < 10; i++) ms[2 + i] = (v[10 + i] + 5000ULL) / 10000ULL;
+    uint64_t nlive_t = ((v[21] >> 20) * 10ULL) + (((v[21] & 1048575ULL) * 10ULL + 524288ULL) >> 20);
+    uint64_t ev_t = ((v[29] >> 20) * 10ULL) + (((v[29] & 1048575ULL) * 10ULL + 524288ULL) >> 20);
+    uint64_t nsl_t = ((v[31] >> 20) * 10ULL) + (((v[31] & 1048575ULL) * 10ULL + 524288ULL) >> 20);
+    uint64_t ptrl_t = ((v[33] >> 20) * 10ULL) + (((v[33] & 1048575ULL) * 10ULL + 524288ULL) >> 20);
+
+    n = snprintf(
+        buf,
+        sizeof(buf),
+        "[sidra-gc-phases] minor_ms=%llu.%02llu major_ms=%llu.%02llu inc_slices=%llu conc_cycles=%llu"
+        " | park=%llu.%02llu clear=%llu.%02llu roots=%llu.%02llu remset=%llu.%02llu"
+        " pmark=%llu.%02llu conc=%llu.%02llu slab=%llu.%02llu nurs=%llu.%02llu"
+        " evac=%llu.%02llu large=%llu.%02llu"
+        " | nurseries=%llu (%llu.%lluMB rec=%llu util=<25%%:%llu,25-75%%:%llu,>75%%:%llu)"
+        " evac(c=%llu recl=%llu obj=%llu %llu.%lluMB)"
+        " slabs(ns=%llu/%llu.%lluMB ptr=%llu/%llu.%lluMB chunks=%llu) large=%llu\n",
+        (unsigned long long)(ms[0] / 100ULL), (unsigned long long)(ms[0] % 100ULL),
+        (unsigned long long)(ms[1] / 100ULL), (unsigned long long)(ms[1] % 100ULL),
+        (unsigned long long)v[8],
+        (unsigned long long)v[9],
+        (unsigned long long)(ms[2] / 100ULL), (unsigned long long)(ms[2] % 100ULL),
+        (unsigned long long)(ms[3] / 100ULL), (unsigned long long)(ms[3] % 100ULL),
+        (unsigned long long)(ms[4] / 100ULL), (unsigned long long)(ms[4] % 100ULL),
+        (unsigned long long)(ms[5] / 100ULL), (unsigned long long)(ms[5] % 100ULL),
+        (unsigned long long)(ms[6] / 100ULL), (unsigned long long)(ms[6] % 100ULL),
+        (unsigned long long)(ms[7] / 100ULL), (unsigned long long)(ms[7] % 100ULL),
+        (unsigned long long)(ms[8] / 100ULL), (unsigned long long)(ms[8] % 100ULL),
+        (unsigned long long)(ms[9] / 100ULL), (unsigned long long)(ms[9] % 100ULL),
+        (unsigned long long)(ms[10] / 100ULL), (unsigned long long)(ms[10] % 100ULL),
+        (unsigned long long)(ms[11] / 100ULL), (unsigned long long)(ms[11] % 100ULL),
+        (unsigned long long)v[20],
+        (unsigned long long)(nlive_t / 10ULL), (unsigned long long)(nlive_t % 10ULL),
+        (unsigned long long)v[22],
+        (unsigned long long)v[23],
+        (unsigned long long)v[24],
+        (unsigned long long)v[25],
+        (unsigned long long)v[26],
+        (unsigned long long)v[27],
+        (unsigned long long)v[28],
+        (unsigned long long)(ev_t / 10ULL), (unsigned long long)(ev_t % 10ULL),
+        (unsigned long long)v[30],
+        (unsigned long long)(nsl_t / 10ULL), (unsigned long long)(nsl_t % 10ULL),
+        (unsigned long long)v[32],
+        (unsigned long long)(ptrl_t / 10ULL), (unsigned long long)(ptrl_t % 10ULL),
+        (unsigned long long)v[34],
+        (unsigned long long)v[35]
+    );
+    if (n > 0) {
+        size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
+        if ((size_t)n >= sizeof(buf)) buf[sizeof(buf) - 2] = '\n';
+        (void)sdr_sys_fd_write(2, buf, len);
+    }
+}

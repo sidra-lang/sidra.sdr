@@ -25,11 +25,12 @@ COMPILER_SRCS            := $(wildcard src/*.sdr src/*/*.sdr src/*/*/*.sdr src/*
 RUNTIME_SRCS             := $(wildcard runtime/src/*.sdr)
 PAL_C_OBJS               := $(BUILD_DIR)/sdr_pal.o $(BUILD_DIR)/sdr_os_fs.o $(BUILD_DIR)/sdr_os_net.o $(BUILD_DIR)/sdr_os_poll.o $(BUILD_DIR)/sdr_os_proc.o
 RUNTIME_SDR_OBJS         := $(BUILD_DIR)/runtime.o $(BUILD_DIR)/conc.o $(BUILD_DIR)/gc_verify.o $(BUILD_DIR)/sys_fs.o
-RUNTIME_SDR_BC_OBJS      := $(BUILD_DIR)/runtime_bc.o $(BUILD_DIR)/conc_bc.o $(BUILD_DIR)/gc_verify_bc.o $(BUILD_DIR)/sys_fs_bc.o
+RUNTIME_SDR_BC_OBJS      := $(BUILD_DIR)/runtime_bc.o $(BUILD_DIR)/conc_bc.o $(BUILD_DIR)/gc_verify.o $(BUILD_DIR)/sys_fs.o
 ENTRY               := src/sidra.sdr
 PREFIX              ?= $(HOME)/.sidra
 XCODE_DEV           ?= /Applications/Xcode.app/Contents/Developer
 IOS_CFLAGS          ?= -O2 -Wall -Wextra -Iruntime/include
+IOS_CFLAGS_COLD      = $(IOS_CFLAGS) -Oz
 
 ifeq ($(OS),Windows_NT)
   HOST_OS      := windows
@@ -75,6 +76,7 @@ META_OS := $(if $(filter darwin,$(HOST_OS)),macos,$(HOST_OS))
 LLVM_NM := $(shell for c in llvm-nm llvm-nm-20 llvm-nm-19 llvm-nm-18; do if command -v $$c >/dev/null 2>&1; then echo $$c; break; fi; done)
 
 CFLAGS ?= $(HOST_TARGET) $(HOST_SECTION_FLAGS) -O2 -Wall -Wextra -Iruntime/include
+CFLAGS_COLD = $(CFLAGS) -Oz
 STAGE0_OPT ?= -O2
 STAGE1_OPT ?= -O2
 
@@ -101,16 +103,16 @@ $(BUILD_DIR)/sdr_pal.o: runtime/sdr_pal.c runtime/include/*.h | $(BUILD_DIR)
 	$(HOST_ENV) $(CC) $(CFLAGS) -c runtime/sdr_pal.c -o $(BUILD_DIR)/sdr_pal.o
 
 $(BUILD_DIR)/sdr_os_fs.o: runtime/sdr_os_fs.c runtime/include/*.h | $(BUILD_DIR)
-	$(HOST_ENV) $(CC) $(CFLAGS) -c runtime/sdr_os_fs.c -o $(BUILD_DIR)/sdr_os_fs.o
+	$(HOST_ENV) $(CC) $(CFLAGS_COLD) -c runtime/sdr_os_fs.c -o $(BUILD_DIR)/sdr_os_fs.o
 
 $(BUILD_DIR)/sdr_os_net.o: runtime/sdr_os_net.c runtime/include/*.h | $(BUILD_DIR)
-	$(HOST_ENV) $(CC) $(CFLAGS) -c runtime/sdr_os_net.c -o $(BUILD_DIR)/sdr_os_net.o
+	$(HOST_ENV) $(CC) $(CFLAGS_COLD) -c runtime/sdr_os_net.c -o $(BUILD_DIR)/sdr_os_net.o
 
 $(BUILD_DIR)/sdr_os_poll.o: runtime/sdr_os_poll.c runtime/include/*.h | $(BUILD_DIR)
 	$(HOST_ENV) $(CC) $(CFLAGS) -c runtime/sdr_os_poll.c -o $(BUILD_DIR)/sdr_os_poll.o
 
 $(BUILD_DIR)/sdr_os_proc.o: runtime/sdr_os_proc.c runtime/include/*.h | $(BUILD_DIR)
-	$(HOST_ENV) $(CC) $(CFLAGS) -c runtime/sdr_os_proc.c -o $(BUILD_DIR)/sdr_os_proc.o
+	$(HOST_ENV) $(CC) $(CFLAGS_COLD) -c runtime/sdr_os_proc.c -o $(BUILD_DIR)/sdr_os_proc.o
 
 $(BUILD_DIR)/stage0_runtime.ll: $(BOOTSTRAP_RUNTIME_SEED) | $(BUILD_DIR)
 	xz -dc $(BOOTSTRAP_RUNTIME_SEED) > $(BUILD_DIR)/stage0_runtime.ll
@@ -158,13 +160,13 @@ $(BUILD_DIR)/gc_verify.ll: $(BUILD_DIR)/sidra1$(EXE_EXT) runtime/src/gc_verify.s
 	$(BUILD_DIR)/sidra1$(EXE_EXT) --freestanding --no-project --src-root runtime/src -e runtime/src/gc_verify.sdr -o $(BUILD_DIR)/gc_verify.ll
 
 $(BUILD_DIR)/gc_verify.o: $(BUILD_DIR)/gc_verify.ll | $(BUILD_DIR)
-	$(HOST_ENV) $(CC) $(HOST_TARGET) $(HOST_SECTION_FLAGS) -O2 -Wno-override-module -x ir -c $(BUILD_DIR)/gc_verify.ll -o $(BUILD_DIR)/gc_verify.o
+	$(HOST_ENV) $(CC) $(HOST_TARGET) $(HOST_SECTION_FLAGS) -Oz -Wno-override-module -x ir -c $(BUILD_DIR)/gc_verify.ll -o $(BUILD_DIR)/gc_verify.o
 
 $(BUILD_DIR)/sys_fs.ll: $(BUILD_DIR)/sidra1$(EXE_EXT) runtime/src/sys_fs.sdr runtime/src/rt_externs.sdr | $(BUILD_DIR)
 	$(BUILD_DIR)/sidra1$(EXE_EXT) --freestanding --no-project --src-root runtime/src -e runtime/src/sys_fs.sdr -o $(BUILD_DIR)/sys_fs.ll
 
 $(BUILD_DIR)/sys_fs.o: $(BUILD_DIR)/sys_fs.ll | $(BUILD_DIR)
-	$(HOST_ENV) $(CC) $(HOST_TARGET) $(HOST_SECTION_FLAGS) -O2 -Wno-override-module -x ir -c $(BUILD_DIR)/sys_fs.ll -o $(BUILD_DIR)/sys_fs.o
+	$(HOST_ENV) $(CC) $(HOST_TARGET) $(HOST_SECTION_FLAGS) -Oz -Wno-override-module -x ir -c $(BUILD_DIR)/sys_fs.ll -o $(BUILD_DIR)/sys_fs.o
 
 $(RUNTIME_LIB): $(RUNTIME_SDR_OBJS) $(PAL_C_OBJS) | $(BUILD_DIR)
 	rm -f $(RUNTIME_LIB)
@@ -176,12 +178,6 @@ $(BUILD_DIR)/runtime_bc.o: $(BUILD_DIR)/runtime.ll | $(BUILD_DIR)
 $(BUILD_DIR)/conc_bc.o: $(BUILD_DIR)/conc.ll | $(BUILD_DIR)
 	$(HOST_ENV) $(CC) $(HOST_TARGET) $(HOST_SECTION_FLAGS) -O2 -flto=thin -Wno-override-module -x ir -c $(BUILD_DIR)/conc.ll -o $(BUILD_DIR)/conc_bc.o
 
-$(BUILD_DIR)/gc_verify_bc.o: $(BUILD_DIR)/gc_verify.ll | $(BUILD_DIR)
-	$(HOST_ENV) $(CC) $(HOST_TARGET) $(HOST_SECTION_FLAGS) -O2 -flto=thin -Wno-override-module -x ir -c $(BUILD_DIR)/gc_verify.ll -o $(BUILD_DIR)/gc_verify_bc.o
-
-$(BUILD_DIR)/sys_fs_bc.o: $(BUILD_DIR)/sys_fs.ll | $(BUILD_DIR)
-	$(HOST_ENV) $(CC) $(HOST_TARGET) $(HOST_SECTION_FLAGS) -O2 -flto=thin -Wno-override-module -x ir -c $(BUILD_DIR)/sys_fs.ll -o $(BUILD_DIR)/sys_fs_bc.o
-
 $(RUNTIME_BC_LIB): $(RUNTIME_SDR_BC_OBJS) $(PAL_C_OBJS) $(RUNTIME_LIB) | $(BUILD_DIR)
 	rm -f $(RUNTIME_BC_LIB) $(RUNTIME_BC_META)
 	$(BC_AR) rcs $(RUNTIME_BC_LIB) $(RUNTIME_SDR_BC_OBJS) $(PAL_C_OBJS)
@@ -192,13 +188,13 @@ runtime-ios: $(RUNTIME_IOS_LIB)
 $(RUNTIME_IOS_LIB): $(BUILD_DIR)/runtime.ll $(BUILD_DIR)/conc.ll $(BUILD_DIR)/gc_verify.ll $(BUILD_DIR)/sys_fs.ll runtime/sdr_pal.c runtime/sdr_os_fs.c runtime/sdr_os_net.c runtime/sdr_os_poll.c runtime/sdr_os_proc.c runtime/include/*.h | $(BUILD_DIR)
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -O2 -Wno-override-module -x ir -c $(BUILD_DIR)/runtime.ll -o $(BUILD_DIR)/ios_runtime.o
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -O2 -Wno-override-module -x ir -c $(BUILD_DIR)/conc.ll -o $(BUILD_DIR)/ios_conc.o
-	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -O2 -Wno-override-module -x ir -c $(BUILD_DIR)/gc_verify.ll -o $(BUILD_DIR)/ios_gc_verify.o
-	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -O2 -Wno-override-module -x ir -c $(BUILD_DIR)/sys_fs.ll -o $(BUILD_DIR)/ios_sys_fs.o
+	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -Oz -Wno-override-module -x ir -c $(BUILD_DIR)/gc_verify.ll -o $(BUILD_DIR)/ios_gc_verify.o
+	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -Oz -Wno-override-module -x ir -c $(BUILD_DIR)/sys_fs.ll -o $(BUILD_DIR)/ios_sys_fs.o
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 $(IOS_CFLAGS) -c runtime/sdr_pal.c -o $(BUILD_DIR)/ios_sdr_pal.o
-	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 $(IOS_CFLAGS) -c runtime/sdr_os_fs.c -o $(BUILD_DIR)/ios_sdr_os_fs.o
-	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 $(IOS_CFLAGS) -c runtime/sdr_os_net.c -o $(BUILD_DIR)/ios_sdr_os_net.o
+	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 $(IOS_CFLAGS_COLD) -c runtime/sdr_os_fs.c -o $(BUILD_DIR)/ios_sdr_os_fs.o
+	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 $(IOS_CFLAGS_COLD) -c runtime/sdr_os_net.c -o $(BUILD_DIR)/ios_sdr_os_net.o
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 $(IOS_CFLAGS) -c runtime/sdr_os_poll.c -o $(BUILD_DIR)/ios_sdr_os_poll.o
-	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 $(IOS_CFLAGS) -c runtime/sdr_os_proc.c -o $(BUILD_DIR)/ios_sdr_os_proc.o
+	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 $(IOS_CFLAGS_COLD) -c runtime/sdr_os_proc.c -o $(BUILD_DIR)/ios_sdr_os_proc.o
 	rm -f $(RUNTIME_IOS_LIB)
 	ar rcs $(RUNTIME_IOS_LIB) $(BUILD_DIR)/ios_runtime.o $(BUILD_DIR)/ios_conc.o $(BUILD_DIR)/ios_gc_verify.o $(BUILD_DIR)/ios_sys_fs.o $(BUILD_DIR)/ios_sdr_pal.o $(BUILD_DIR)/ios_sdr_os_fs.o $(BUILD_DIR)/ios_sdr_os_net.o $(BUILD_DIR)/ios_sdr_os_poll.o $(BUILD_DIR)/ios_sdr_os_proc.o
 
@@ -207,13 +203,13 @@ runtime-ios-sim: $(RUNTIME_IOS_SIM_LIB)
 $(RUNTIME_IOS_SIM_LIB): $(BUILD_DIR)/runtime.ll $(BUILD_DIR)/conc.ll $(BUILD_DIR)/gc_verify.ll $(BUILD_DIR)/sys_fs.ll runtime/sdr_pal.c runtime/sdr_os_fs.c runtime/sdr_os_net.c runtime/sdr_os_poll.c runtime/sdr_os_proc.c runtime/include/*.h | $(BUILD_DIR)
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator -O2 -Wno-override-module -x ir -c $(BUILD_DIR)/runtime.ll -o $(BUILD_DIR)/iossim_runtime.o
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator -O2 -Wno-override-module -x ir -c $(BUILD_DIR)/conc.ll -o $(BUILD_DIR)/iossim_conc.o
-	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator -O2 -Wno-override-module -x ir -c $(BUILD_DIR)/gc_verify.ll -o $(BUILD_DIR)/iossim_gc_verify.o
-	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator -O2 -Wno-override-module -x ir -c $(BUILD_DIR)/sys_fs.ll -o $(BUILD_DIR)/iossim_sys_fs.o
+	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator -Oz -Wno-override-module -x ir -c $(BUILD_DIR)/gc_verify.ll -o $(BUILD_DIR)/iossim_gc_verify.o
+	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator -Oz -Wno-override-module -x ir -c $(BUILD_DIR)/sys_fs.ll -o $(BUILD_DIR)/iossim_sys_fs.o
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator $(IOS_CFLAGS) -c runtime/sdr_pal.c -o $(BUILD_DIR)/iossim_sdr_pal.o
-	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator $(IOS_CFLAGS) -c runtime/sdr_os_fs.c -o $(BUILD_DIR)/iossim_sdr_os_fs.o
-	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator $(IOS_CFLAGS) -c runtime/sdr_os_net.c -o $(BUILD_DIR)/iossim_sdr_os_net.o
+	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator $(IOS_CFLAGS_COLD) -c runtime/sdr_os_fs.c -o $(BUILD_DIR)/iossim_sdr_os_fs.o
+	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator $(IOS_CFLAGS_COLD) -c runtime/sdr_os_net.c -o $(BUILD_DIR)/iossim_sdr_os_net.o
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator $(IOS_CFLAGS) -c runtime/sdr_os_poll.c -o $(BUILD_DIR)/iossim_sdr_os_poll.o
-	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator $(IOS_CFLAGS) -c runtime/sdr_os_proc.c -o $(BUILD_DIR)/iossim_sdr_os_proc.o
+	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator $(IOS_CFLAGS_COLD) -c runtime/sdr_os_proc.c -o $(BUILD_DIR)/iossim_sdr_os_proc.o
 	rm -f $(RUNTIME_IOS_SIM_LIB)
 	ar rcs $(RUNTIME_IOS_SIM_LIB) $(BUILD_DIR)/iossim_runtime.o $(BUILD_DIR)/iossim_conc.o $(BUILD_DIR)/iossim_gc_verify.o $(BUILD_DIR)/iossim_sys_fs.o $(BUILD_DIR)/iossim_sdr_pal.o $(BUILD_DIR)/iossim_sdr_os_fs.o $(BUILD_DIR)/iossim_sdr_os_net.o $(BUILD_DIR)/iossim_sdr_os_poll.o $(BUILD_DIR)/iossim_sdr_os_proc.o
 

@@ -87,7 +87,8 @@ typedef struct {
 
 static INIT_ONCE _wsa_once = INIT_ONCE_STATIC_INIT;
 static SRWLOCK g_win_tab_mu = SRWLOCK_INIT;
-static sdr_win_sock_slot_t *g_win_chunks[SDR_NET_TOK_MAX_CHUNKS];
+static sdr_win_sock_slot_t **g_win_chunks = NULL;
+static uint32_t g_win_chunks_cap = 0;
 static uint32_t g_win_num_chunks = 0;
 static uint32_t g_win_free_head = SDR_WIN_SOCK_FREE_NONE;
 static volatile PVOID _edge_nudge_hook = NULL;
@@ -140,10 +141,21 @@ static int64_t sdr_sock_alloc_fd_full(SOCKET s, WSAEVENT close_ev, WSAEVENT acce
         }
     }
     if (chosen == NULL && g_win_num_chunks < SDR_NET_TOK_MAX_CHUNKS) {
-        sdr_win_sock_slot_t *chunk = (sdr_win_sock_slot_t *)calloc(
-            SDR_NET_TOK_CHUNK_SIZE,
-            sizeof(sdr_win_sock_slot_t)
-        );
+        if (g_win_num_chunks >= g_win_chunks_cap) {
+            uint32_t new_cap = g_win_chunks_cap ? g_win_chunks_cap * 2u : 16u;
+            if (new_cap > SDR_NET_TOK_MAX_CHUNKS) new_cap = SDR_NET_TOK_MAX_CHUNKS;
+            sdr_win_sock_slot_t **new_arr = (sdr_win_sock_slot_t **)realloc(
+                g_win_chunks,
+                (size_t)new_cap * sizeof(sdr_win_sock_slot_t *)
+            );
+            if (new_arr != NULL) {
+                g_win_chunks = new_arr;
+                g_win_chunks_cap = new_cap;
+            }
+        }
+        sdr_win_sock_slot_t *chunk = (g_win_num_chunks < g_win_chunks_cap)
+            ? (sdr_win_sock_slot_t *)calloc(SDR_NET_TOK_CHUNK_SIZE, sizeof(sdr_win_sock_slot_t))
+            : NULL;
         if (chunk != NULL) {
             uint32_t ci = g_win_num_chunks;
             uint32_t base = ci << SDR_NET_TOK_CHUNK_BITS;
@@ -2526,7 +2538,8 @@ typedef struct {
 } sdr_posix_sock_slot_t;
 
 static pthread_mutex_t g_posix_tab_mu = PTHREAD_MUTEX_INITIALIZER;
-static sdr_posix_sock_slot_t *g_posix_chunks[SDR_NET_TOK_MAX_CHUNKS];
+static sdr_posix_sock_slot_t **g_posix_chunks = NULL;
+static uint32_t g_posix_chunks_cap = 0;
 static uint32_t g_posix_num_chunks = 0;
 static uint32_t g_posix_free_head = SDR_POSIX_SOCK_FREE_NONE;
 
@@ -2552,10 +2565,21 @@ static int64_t sdr_posix_sock_alloc(int fd, int wake_r, int wake_w, int is_liste
         }
     }
     if (chosen == NULL && g_posix_num_chunks < SDR_NET_TOK_MAX_CHUNKS) {
-        sdr_posix_sock_slot_t *chunk = (sdr_posix_sock_slot_t *)calloc(
-            SDR_NET_TOK_CHUNK_SIZE,
-            sizeof(sdr_posix_sock_slot_t)
-        );
+        if (g_posix_num_chunks >= g_posix_chunks_cap) {
+            uint32_t new_cap = g_posix_chunks_cap ? g_posix_chunks_cap * 2u : 16u;
+            if (new_cap > SDR_NET_TOK_MAX_CHUNKS) new_cap = SDR_NET_TOK_MAX_CHUNKS;
+            sdr_posix_sock_slot_t **new_arr = (sdr_posix_sock_slot_t **)realloc(
+                g_posix_chunks,
+                (size_t)new_cap * sizeof(sdr_posix_sock_slot_t *)
+            );
+            if (new_arr != NULL) {
+                g_posix_chunks = new_arr;
+                g_posix_chunks_cap = new_cap;
+            }
+        }
+        sdr_posix_sock_slot_t *chunk = (g_posix_num_chunks < g_posix_chunks_cap)
+            ? (sdr_posix_sock_slot_t *)calloc(SDR_NET_TOK_CHUNK_SIZE, sizeof(sdr_posix_sock_slot_t))
+            : NULL;
         if (chunk != NULL) {
             uint32_t ci = g_posix_num_chunks;
             uint32_t base = ci << SDR_NET_TOK_CHUNK_BITS;

@@ -151,19 +151,19 @@ if [ "${PACKAGE_DARWIN_X86_64:-0}" = "1" ] && [ "$OS_NAME" = "darwin" ] && [ "$A
     p1=$!
     MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wno-override-module -x ir -c "$X64_DIR/conc.ll" -o "$X64_DIR/conc.o" &
     p1b=$!
-    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wno-override-module -x ir -c "$X64_DIR/gc_verify.ll" -o "$X64_DIR/gc_verify.o" &
+    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -Oz -Wno-override-module -x ir -c "$X64_DIR/gc_verify.ll" -o "$X64_DIR/gc_verify.o" &
     p1c=$!
-    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wno-override-module -x ir -c "$X64_DIR/sys_fs.ll" -o "$X64_DIR/sys_fs.o" &
+    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -Oz -Wno-override-module -x ir -c "$X64_DIR/sys_fs.ll" -o "$X64_DIR/sys_fs.o" &
     p2=$!
     MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/sdr_pal.c -o "$X64_DIR/sdr_pal.o" &
     p3=$!
-    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/sdr_os_fs.c -o "$X64_DIR/sdr_os_fs.o" &
+    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -Oz -Wall -Wextra -Iruntime/include -c runtime/sdr_os_fs.c -o "$X64_DIR/sdr_os_fs.o" &
     p4=$!
-    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/sdr_os_net.c -o "$X64_DIR/sdr_os_net.o" &
+    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -Oz -Wall -Wextra -Iruntime/include -c runtime/sdr_os_net.c -o "$X64_DIR/sdr_os_net.o" &
     p5=$!
     MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/sdr_os_poll.c -o "$X64_DIR/sdr_os_poll.o" &
     p6=$!
-    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/sdr_os_proc.c -o "$X64_DIR/sdr_os_proc.o" &
+    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -Oz -Wall -Wextra -Iruntime/include -c runtime/sdr_os_proc.c -o "$X64_DIR/sdr_os_proc.o" &
     p7=$!
     wait_rc=0
     for pid in "$p1" "$p1b" "$p1c" "$p2" "$p3" "$p4" "$p5" "$p6" "$p7"; do
