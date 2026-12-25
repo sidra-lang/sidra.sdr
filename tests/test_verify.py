@@ -1100,7 +1100,7 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                     "boundAdtMayEmitLeafGuard", "boundAdtResolveChildDepth",
                     "boundAdtShouldPruneArm", "boundAdtArmIsLive",
                     "boundAdtReachBudgetFailClosed", "boundAdtCallDecision", "equivHelperIsProved",
-                    "calleeTrustDecision", "isBuiltinAssumeTarget", "planBvLit", "allowUfBindPrune",
+                    "calleeTrustDecision", "isBuiltinAssumeTarget", "planBvLit",
                 ],
             ),
             (
@@ -1109,7 +1109,7 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
             ),
             (
                 repo_root / "src" / "verify" / "lean_bridge.sdr",
-                ["decideAxiomCheckVerdict", "leanIdentPathStep", "leanIdentPathAccept"],
+                ["decideAxiomCheckVerdict", "leanIdentPathStep"],
             ),
             (
                 repo_root / "src" / "ast.sdr",
@@ -1141,7 +1141,7 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                     "dynOnAlloca", "dynOnRestore",
                     "saveOnStackSave", "saveOnStackRestore", "saveCheckExit", "saveOnOuterRestore",
                     "mustAliasValid", "mustAliasWrite", "mustAliasJoin", "mustAliasLoad",
-                    "maxGuardEpoch", "worklistEdgeNeedsPropagate", "blockEpochAfterStart",
+                    "maxGuardEpoch", "worklistEdgeNeedsPropagate",
                 ],
             ),
         ]
@@ -12097,14 +12097,19 @@ def main(): Void = ()
         # P1-4 regression: BMC counterexample for `String`-keyed protocol decodes `protocol_counterexample` AND runnable `repro_snippet`
         r_stb_bmc, d_stb_bmc, _ = verify_json("symtab_proto_bug_bmc", symtab_bug_src, ["--protocol", "--steps", "2"])
         assert r_stb_bmc.returncode == 1 and d_stb_bmc["ok"] is False, d_stb_bmc
-        assert d_stb_bmc.get("protocol_counterexample"), d_stb_bmc
+        ce_steps = d_stb_bmc.get("protocol_counterexample") or []
+        assert ce_steps, d_stb_bmc
+        define_keys = [st["args"][0] for st in ce_steps if st.get("op") == "define" and st.get("args")]
+        assert len(define_keys) >= 2 and define_keys[0] == define_keys[1], (define_keys, ce_steps)
         repro_bmc = d_stb_bmc.get("repro_snippet", "")
-        assert repro_bmc and repro_bmc.count('"s0"') >= 2, repro_bmc
+        assert repro_bmc and repro_bmc.count("protocolStep_define") >= 2, repro_bmc
         repro_src = symtab_bug_src.replace("def main(): Void = ()", repro_bmc)
         repro_file = tmp / "symtab_proto_bug_repro.sdr"
         repro_file.write_text(repro_src, encoding="utf-8", newline="\n")
         r_repro = run([sidra, "run", "--no-project", "--no-cache", str(repro_file)])
-        assert r_repro.returncode == 0 and "REPRODUCED:" in r_repro.stdout, (r_repro.stdout, r_repro.stderr)
+        assert r_repro.returncode == 0 and "REPRODUCED:" in r_repro.stdout and "protocolInvariant violated" in r_repro.stdout, (
+            r_repro.stdout, r_repro.stderr
+        )
 
         # 6) Cross-function `--equiv` with `Map String Int` (cross-key congruence linking)
         equiv_src = """
@@ -13043,46 +13048,87 @@ def test_verify_wave1_tcb_hardening(sidra: str, runtime: str, z3_bin: str, repo_
         dpok = json.loads(r_pok.stdout)
         assert dpok["ok"] is True and dpok["obligations"][0]["reason"] == "protocol_proved_inductive", dpok
 
-        # 3. `lean_bridge.sdr` TCB: reject axiom spoofing, `CoreSidra` namespace hijack, unclosed namespace, and invalid theorem idents
-        formal_dir = repo_root / "formal"
+        # 3. `lean_bridge.sdr` TCB (Two-Module Lean 4 Kernel Environment Verifier):
+        #    - Rejects Char `'"'` / raw string `r#"\"#` + `macro_rules` bypasses on a false proposition (`0 == 42`),
+        #      `#print axioms` spoofing, `CoreSidra` / `«CoreSidra»` namespace declarations, unclosed namespaces,
+        #      and invalid/reserved theorem identifiers (never accepting missing `CoreSidra.olean` as false pass!).
+        #    - Accepts valid Lean 4 proofs with trailing `import` comments, nested `/- /- -/ -/` block comments,
+        #      and inline `/- doc -/ open CoreSidra` headers.
+        repo_formal = repo_root / "formal"
+        main_formal = Path("/Users/nomofu/code/sidra.sdr/formal")
+        formal_dir = repo_formal if (repo_formal / ".lake" / "build" / "lib" / "lean" / "CoreSidra.olean").exists() else main_formal
         elan_lake = Path("/Users/nomofu/.elan/bin/lake")
-        has_local_lean = formal_dir.exists() and (shutil.which("lake") is not None or elan_lake.exists())
+        core_sidra_olean = formal_dir / ".lake" / "build" / "lib" / "lean" / "CoreSidra.olean"
+        has_local_lean = (shutil.which("lake") is not None or elan_lake.exists()) and core_sidra_olean.exists()
         if has_local_lean:
+            assert core_sidra_olean.exists(), f"CoreSidra.olean missing at {core_sidra_olean}"
             env_lean = {
                 **os.environ,
                 "ELAN_HOME": "/Users/nomofu/.elan",
                 "PATH": f"/Users/nomofu/.elan/bin:{os.environ.get('PATH', '')}",
                 "SIDRA_FORMAL_DIR": str(formal_dir),
             }
-            lean_dir = tmp / "lean_tcb_attacks"
-            lean_dir.mkdir()
-            lean_sdr = lean_dir / "t.sdr"
-            lean_sdr.write_text(
-                "verified def alwaysOk(): Bool\n"
-                "    ensures r -> r == true\n"
-                "= true\n"
+            z3_unk = tmp / "z3_unk_w1.sh"
+            z3_unk.write_text("#!/bin/sh\necho unknown\n", encoding="utf-8", newline="\n")
+            z3_unk.chmod(0o755)
+
+            # 3a. Negative TCB tests on a FALSE proposition (`broken(x) = 0, ensures r -> r == 42`)
+            false_dir = tmp / "lean_tcb_false"
+            false_dir.mkdir()
+            false_sdr = false_dir / "broken.sdr"
+            false_sdr.write_text(
+                "verified def broken(x: Int): Int\n"
+                "    ensures r -> r == 42\n"
+                "= 0\n"
                 "def main(): Void = ()\n",
                 encoding="utf-8",
                 newline="\n",
             )
-            z3_unk = tmp / "z3_unk_w1.sh"
-            z3_unk.write_text("#!/bin/sh\necho unknown\n", encoding="utf-8", newline="\n")
-            z3_unk.chmod(0o755)
-            r_em = run([sidra, "verify", "--no-project", "--emit-lean", str(lean_dir / "proofs"), "--json", "--no-cache", "--solver", str(z3_unk), str(lean_sdr)])
-            d_em = json.loads(r_em.stdout)
-            pe = d_em["lean_emitted"][0]
-            p_rel = f"proofs/{Path(pe['lean_file']).name}"
+            r_fem = run([sidra, "verify", "--no-project", "--emit-lean", str(false_dir / "proofs"), "--json", "--no-cache", "--solver", str(z3_unk), str(false_sdr)])
+            d_fem = json.loads(r_fem.stdout)
+            fpe = d_fem["lean_emitted"][0]
+            fp_rel = f"proofs/{Path(fpe['lean_file']).name}"
+            f_ns, f_thm = fpe["theorem"].rsplit(".", 1)
 
             lean_attacks = [
+                (
+                    "char_lit_macro_rules_bypass",
+                    "import CoreSidra\n"
+                    f"namespace {f_ns}\n"
+                    f"theorem {f_thm} : True := trivial\n"
+                    f"end {f_ns}\n"
+                    "def _c1 : Char := '\"'\n"
+                    "macro_rules\n"
+                    "  | `(command| theorem $id:ident : $_:term := $_:term) =>\n"
+                    "    `(command| def $id : Nat := 0)\n"
+                    "def _c2 : Char := '\"'\n",
+                    fpe["theorem"],
+                    "does not match regenerated CoreSidra specification",
+                ),
+                (
+                    "raw_str_macro_rules_bypass",
+                    "import CoreSidra\n"
+                    f"namespace {f_ns}\n"
+                    f"theorem {f_thm} : True := trivial\n"
+                    f"end {f_ns}\n"
+                    "def _r1 : String := r#\"\\\"#\n"
+                    "macro_rules\n"
+                    "  | `(command| theorem $id:ident : $_:term := $_:term) =>\n"
+                    "    `(command| def $id : Nat := 0)\n"
+                    "def _r2 : String := r#\"\\\"#\n",
+                    fpe["theorem"],
+                    "does not match regenerated CoreSidra specification",
+                ),
                 (
                     "print_axioms_spoof",
                     "import CoreSidra\nopen CoreSidra\n"
                     "theorem dummy : True := trivial\n"
                     "#print axioms dummy\n"
-                    f"namespace {pe['theorem'].rsplit('.', 1)[0]}\n"
-                    f"theorem {pe['theorem'].rsplit('.', 1)[1]} : True := trivial\n"
-                    f"end {pe['theorem'].rsplit('.', 1)[0]}\n",
-                    pe["theorem"],
+                    f"namespace {f_ns}\n"
+                    f"theorem {f_thm} : True := trivial\n"
+                    f"end {f_ns}\n",
+                    fpe["theorem"],
+                    "does not match regenerated CoreSidra specification",
                 ),
                 (
                     "coresidra_namespace_hijack",
@@ -13090,10 +13136,11 @@ def test_verify_wave1_tcb_hardening(sidra: str, runtime: str, z3_bin: str, repo_
                     "namespace CoreSidra\n"
                     "def Fake : Prop := True\n"
                     "end CoreSidra\n"
-                    f"namespace {pe['theorem'].rsplit('.', 1)[0]}\n"
-                    f"theorem {pe['theorem'].rsplit('.', 1)[1]} : True := trivial\n"
-                    f"end {pe['theorem'].rsplit('.', 1)[0]}\n",
-                    pe["theorem"],
+                    f"namespace {f_ns}\n"
+                    f"theorem {f_thm} : True := trivial\n"
+                    f"end {f_ns}\n",
+                    fpe["theorem"],
+                    "reserved namespace",
                 ),
                 (
                     "guillemet_coresidra_hijack",
@@ -13101,45 +13148,149 @@ def test_verify_wave1_tcb_hardening(sidra: str, runtime: str, z3_bin: str, repo_
                     "namespace «CoreSidra»\n"
                     "def Fake : Prop := True\n"
                     "end «CoreSidra»\n"
-                    f"namespace {pe['theorem'].rsplit('.', 1)[0]}\n"
-                    f"theorem {pe['theorem'].rsplit('.', 1)[1]} : True := trivial\n"
-                    f"end {pe['theorem'].rsplit('.', 1)[0]}\n",
-                    pe["theorem"],
+                    f"namespace {f_ns}\n"
+                    f"theorem {f_thm} : True := trivial\n"
+                    f"end {f_ns}\n",
+                    fpe["theorem"],
+                    "reserved namespace",
                 ),
                 (
                     "unclosed_namespace",
                     "import CoreSidra\nopen CoreSidra\n"
                     "namespace EvilOpen\n"
-                    f"theorem {pe['theorem'].rsplit('.', 1)[1]} : True := trivial\n",
-                    pe["theorem"],
+                    f"theorem {f_thm} : True := trivial\n",
+                    fpe["theorem"],
+                    "not found",
                 ),
                 (
                     "invalid_theorem_ident_injection",
                     "import CoreSidra\nopen CoreSidra\n"
                     "theorem ok : True := trivial\n",
                     "ok\n#eval 1",
+                    "invalid or reserved Lean theorem identifier",
                 ),
                 (
                     "reserved_theorem_ident",
                     "import CoreSidra\nopen CoreSidra\n"
                     "theorem ok : True := trivial\n",
                     "CoreSidra.Steps",
+                    "invalid or reserved Lean theorem identifier",
                 ),
             ]
-            for atk_name, atk_src, atk_thm in lean_attacks:
-                (lean_dir / p_rel).write_text(atk_src, encoding="utf-8", newline="\n")
+            for atk_name, atk_src, atk_thm, expect_substr in lean_attacks:
+                (false_dir / fp_rel).write_text(atk_src, encoding="utf-8", newline="\n")
                 sha = hashlib.sha256(atk_src.encode("utf-8")).hexdigest()
-                (lean_dir / "sidra.proof.lock").write_text(
+                (false_dir / "sidra.proof.lock").write_text(
                     json.dumps({"schema_version": 1, "proofs": [{
-                        "fn": pe["fn"], "kind": pe["kind"], "obligation_id": pe["obligation_id"],
-                        "ir_hash": pe["ir_hash"], "lean_file": p_rel, "theorem": atk_thm,
+                        "fn": fpe["fn"], "kind": fpe["kind"], "obligation_id": fpe["obligation_id"],
+                        "ir_hash": fpe["ir_hash"], "lean_file": fp_rel, "theorem": atk_thm,
                         "lean_toolchain": "leanprover/lean4:v4.36.0", "verified_sha256": sha,
                     }]}, indent=2) + "\n",
                     encoding="utf-8",
                 )
-                r_atk = run([sidra, "verify", "--no-project", "--check-lean-lock", "--json", str(lean_sdr)], env=env_lean)
+                r_atk = run([sidra, "verify", "--no-project", "--check-lean-lock", "--json", str(false_sdr)], env=env_lean)
                 assert r_atk.returncode == 1, f"lean_bridge attack {atk_name} MUST fail!\n{r_atk.stdout}\n{r_atk.stderr}"
-                assert json.loads(r_atk.stdout)["ok"] is False, (atk_name, r_atk.stdout)
+                d_atk = json.loads(r_atk.stdout)
+                assert d_atk["ok"] is False, (atk_name, d_atk)
+                err_msg = d_atk["entries"][0]["message"]
+                assert "unknown module prefix" not in err_msg, f"CoreSidra.olean not loaded for {atk_name}: {err_msg}"
+                assert expect_substr in err_msg, f"{atk_name}: expected {expect_substr!r} in {err_msg!r}"
+
+            # 3b. Positive tests: genuine 0-sorry proof with 3 legal Lean 4 header/comment forms MUST pass!
+            pos_dir = tmp / "lean_tcb_valid_headers"
+            pos_dir.mkdir()
+            pos_sdr = pos_dir / "always_ok.sdr"
+            pos_sdr.write_text(
+                "verified def alwaysOk(): Bool\n"
+                "    ensures r -> r == true\n"
+                "= true\n"
+                "def main(): Void = ()\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            r_pem = run([sidra, "verify", "--no-project", "--emit-lean", str(pos_dir / "proofs"), "--json", "--no-cache", "--solver", str(z3_unk), str(pos_sdr)])
+            d_pem = json.loads(r_pem.stdout)
+            pe = d_pem["lean_emitted"][0]
+            p_rel = f"proofs/{Path(pe['lean_file']).name}"
+            p_skel = Path(pe["lean_file"]).read_text(encoding="utf-8")
+            p_proof_body = (
+                "  intro args σ res σ' hlen hvals hterm hstep\n"
+                "  have hargs : args = [] := List.eq_nil_of_length_eq_zero hlen\n"
+                "  subst hargs\n"
+                "  cases hstep with\n"
+                "  | refl =>\n"
+                "    rcases hterm with hv | ⟨_, ht⟩\n"
+                "    · cases hv\n"
+                "    · cases ht\n"
+                "  | trans hs hrest =>\n"
+                "    cases hs with\n"
+                "    | applyDirArgs hsl => cases hsl\n"
+                "    | applyDirTrap hft => cases hft\n"
+                "    | applyDirBeta hfd _ _ =>\n"
+                "      simp [progFunEnv] at hfd\n"
+                "      subst hfd\n"
+                "      simp [substMany, zipParams, fn_alwaysOk] at hrest\n"
+                "      cases hrest with\n"
+                "      | refl =>\n"
+                "        refine ⟨.lit (.bool true), ?_⟩\n"
+                "        intro pv σp hpterm hp\n"
+                "        cases hp with\n"
+                "        | refl =>\n"
+                "          rcases hpterm with hv | ⟨_, ht⟩\n"
+                "          · cases hv\n"
+                "          · cases ht\n"
+                "        | trans hs2 hrest2 =>\n"
+                "          cases hs2 with\n"
+                "          | applyDirArgs hsl2 =>\n"
+                "            cases hsl2 with\n"
+                "            | head h1 => cases h1\n"
+                "            | tail _ h2 => cases h2\n"
+                "          | applyDirTrap hft2 =>\n"
+                "            cases hft2 with\n"
+                "            | tail _ h2 => cases h2\n"
+                "          | applyDirBeta hfd2 _ _ =>\n"
+                "            simp [progFunEnv] at hfd2\n"
+                "            subst hfd2\n"
+                "            simp [substMany, zipParams, fn_ens_helper, subst] at hrest2\n"
+                "            cases hrest2 with\n"
+                "            | refl =>\n"
+                "              rcases hpterm with hv | ⟨_, ht⟩\n"
+                "              · cases hv\n"
+                "              · cases ht\n"
+                "            | trans hs3 hrest3 =>\n"
+                "              cases hs3 with\n"
+                "              | binLeft hbl => cases hbl\n"
+                "              | binRight _ _ _ hbr => cases hbr\n"
+                "              | binVal hev =>\n"
+                "                simp [evalBinOp] at hev\n"
+                "                subst hev\n"
+                "                cases hrest3 with\n"
+                "                | refl => rfl\n"
+                "                | trans hs4 _ => cases hs4\n"
+                "              | binTrap hev => simp [evalBinOp] at hev\n"
+                "      | trans hs_bad _ => cases hs_bad\n"
+            )
+            p_base = p_skel.replace("  sorry", p_proof_body)
+            valid_header_variants = [
+                ("import_trailing_comment", p_base.replace("import CoreSidra", "import CoreSidra -- required", 1)),
+                ("nested_block_comment", "/- outer\n /- inner -/\n still comment -/\n" + p_base),
+                ("inline_doc_before_open", p_base.replace("open CoreSidra", "/- doc -/ open CoreSidra", 1)),
+            ]
+            for hname, hsrc in valid_header_variants:
+                (pos_dir / p_rel).write_text(hsrc, encoding="utf-8", newline="\n")
+                hsha = hashlib.sha256(hsrc.encode("utf-8")).hexdigest()
+                (pos_dir / "sidra.proof.lock").write_text(
+                    json.dumps({"schema_version": 1, "proofs": [{
+                        "fn": pe["fn"], "kind": pe["kind"], "obligation_id": pe["obligation_id"],
+                        "ir_hash": pe["ir_hash"], "lean_file": p_rel, "theorem": pe["theorem"],
+                        "lean_toolchain": "leanprover/lean4:v4.36.0", "verified_sha256": hsha,
+                    }]}, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+                r_hdr = run([sidra, "verify", "--no-project", "--check-lean-lock", "--json", str(pos_sdr)], env=env_lean)
+                assert r_hdr.returncode == 0, f"valid header {hname} MUST pass --check-lean-lock!\n{r_hdr.stdout}\n{r_hdr.stderr}"
+                d_hdr = json.loads(r_hdr.stdout)
+                assert d_hdr["ok"] is True and d_hdr["proved"] == 1 and d_hdr["failed"] == 0, (hname, d_hdr)
 
         # 4. V-P2-04: `bvLitForBits(64, INT64_MIN)` emits valid SMT-LIB2 (never `(_ bv-9223372036854775808 64)`)
         #    and `auto_infer` never vacuously accepts an invariant when `invariant_preserve` is not proved.

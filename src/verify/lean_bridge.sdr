@@ -22,7 +22,7 @@ use std.path.{pathJoin, pathDirname, isAbsPath}
 use std.sha256.sha256Hex
 use std.codec.{Value, VBool, VInt, VStr, VArr, VObj}
 use json.{parse as jsonParse, stringify as jsonStringify}
-use sys.fs.{fileExists, isDir, mkdirAll, readFile, writeFile, removeFile}
+use sys.fs.{fileExists, isDir, mkdirAll, readFile, writeFile, removeDirAll}
 use sys.proc.{command, cmdCwd, runTimeout, Exited}
 use sys.env.getEnv
 use sys.time.monotonicNanos
@@ -1265,14 +1265,17 @@ pub data LeanIdentStepState {
 
 /// Single-step transition kernel for validating a dotted Lean 4 identifier path
 /// (e.g. `SidraProof.foo_ensures_12345678.foo_ensures_12345678_verified`).
-/// Rejects whitespace, newlines, syntax punctuation, empty segments, leading/trailing/double dots,
-/// and non-ASCII bytes.
+/// Complete biconditional over `[0..255]`: rejects all whitespace, newlines, punctuation
+/// (`;`, `:`, `\`, `(`, `)`, `#`, etc.), empty segments, leading/trailing/double dots,
+/// leading digits, and non-ASCII bytes.
 pub verified def leanIdentPathStep(st: LeanIdentStepState, ch: Int): LeanIdentStepState
     requires ch >= 0 && ch <= 255
     ensures r -> (st == LisInvalid ==> r == LisInvalid)
-    ensures r -> (ch == 46 ==> (if (st == LisInSeg) r == LisSegStart else r == LisInvalid))
-    ensures r -> ((ch < 39 || ch > 122) ==> r == LisInvalid)
-    ensures r -> (st == LisSegStart && (ch >= 48 && ch <= 57) ==> r == LisInvalid)
+    ensures r -> (r == LisSegStart <==> (st == LisInSeg && ch == 46))
+    ensures r -> (r == LisInSeg <==>
+        ((st == LisSegStart && ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95))
+         || (st == LisInSeg && ((ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 || ch == 39))))
+    ensures r -> ((ch == 59 || ch == 58 || ch == 92 || ch == 40 || ch == 41 || ch == 32 || ch == 10 || ch == 35) ==> r == LisInvalid)
 = match st {
     LisInvalid -> LisInvalid,
     LisSegStart ->
@@ -1284,10 +1287,6 @@ pub verified def leanIdentPathStep(st: LeanIdentStepState, ch: Int): LeanIdentSt
         else LisInvalid,
 }
 
-pub verified def leanIdentPathAccept(st: LeanIdentStepState): Bool
-    ensures r -> (r <==> st == LisInSeg)
-= st == LisInSeg
-
 def isValidLeanIdentPath(s: String): Bool = {
     let n = strLen(s);
     if (n == 0) false
@@ -1298,7 +1297,7 @@ def isValidLeanIdentPath(s: String): Bool = {
             st <- leanIdentPathStep(@st, strByteAt(s, @i));
             i <- @i + 1
         };
-        leanIdentPathAccept(@st)
+        @st == LisInSeg
     }
 }
 
@@ -1307,59 +1306,18 @@ def isReservedLeanTheoremPath(thm: String): Bool =
     || strStartsWith(thm, "_root_.")
     || thm == "CoreSidra"
     || strStartsWith(thm, "CoreSidra.")
-    || thm == "__sidra_lock_type_check"
-    || strStartsWith(thm, "__sidra_lock_type_check.")
     || strStartsWith(thm, "__SidraExpected_")
-    || thm == "__SidraUserProofScope"
-    || strStartsWith(thm, "__SidraUserProofScope.")
+    || strStartsWith(thm, "__SidraUserProofMod_")
 
-def isForbiddenLeanTok(tok: String): Bool =
-    tok == "sorry"
-    || tok == "admit"
-    || tok == "axiom"
-    || tok == "run_cmd"
-    || tok == "run_meta"
-    || tok == "elab"
-    || tok == "macro"
-    || tok == "macro_rules"
-    || tok == "syntax"
-    || tok == "implemented_by"
-    || tok == "unsafe"
-    || tok == "opaque"
-    || tok == "__sidra_lock_type_check"
-    || tok == "__SidraUserProofScope"
-    || strStartsWith(tok, "__SidraExpected_")
-
-def isLeanDeclIntroTok(tok: String): Bool =
-    tok == "namespace"
-    || tok == "def"
-    || tok == "abbrev"
-    || tok == "theorem"
-    || tok == "lemma"
-    || tok == "inductive"
-    || tok == "structure"
-    || tok == "class"
-    || tok == "instance"
-    || tok == "constant"
-    || tok == "noncomputable"
-    || tok == "private"
-    || tok == "protected"
-
+/// Fast non-TCB pre-scan used by plain `sidra verify` (which never promotes `unknown` to `proved`)
+/// to flag obvious `sorry`/`admit`/`axiom` lockfiles as `lean4_lockfile_stale`.
+/// The sole soundness TCB for `--check-lean-lock` is the two-module Lean 4 kernel `Environment`
+/// verifier (`verifyLeanFileWithCompiler`), which does not depend on lexical filtering.
 def leanFileHasUnprovedToken(src: String): Option String = {
     let n = strLen(src);
     let i = cell 0;
     let blockDepth = cell 0;
-    let prevTok = cell "";
     let hit = cell None;
-    let checkIdentTok = (tok: String) -> {
-        if (isForbiddenLeanTok(tok)) {
-            hit <- Some(tok)
-        } else if (isLeanDeclIntroTok(@prevTok) && (tok == "CoreSidra" || tok == "_root_")) {
-            hit <- Some(@prevTok + " " + tok)
-        } else {
-            prevTok <- tok
-        }
-    };
     while (@i < n && match @hit { None -> true, Some(_) -> false }) {
         let cur = @i;
         let ch = strByteAt(src, cur);
@@ -1380,51 +1338,39 @@ def leanFileHasUnprovedToken(src: String): Option String = {
         } else if (ch == 47 && cur + 1 < n && strByteAt(src, cur + 1) == 45) {
             blockDepth <- 1;
             i <- cur + 2
-        } else if (ch == 35) {
-            // Lean `#cmd` directives (`#print`, `#eval`, `#check`, etc.)
-            let j = cell (cur + 1);
-            while (@j < n && isLeanIdentByte(strByteAt(src, @j))) { j <- @j + 1 };
-            let cmd = strSlice(src, cur, @j);
-            if (cmd == "#print" || cmd == "#eval" || cmd == "#check" || cmd == "#reduce") {
-                hit <- Some(cmd)
-            } else {
-                prevTok <- cmd
-            };
-            i <- if (@j > cur + 1) @j else cur + 1
         } else if (ch == 194 && cur + 1 < n && strByteAt(src, cur + 1) == 171) {
-            // Lean guillemet-quoted identifier `«...»` (UTF-8 C2 AB .. C2 BB):
-            // inspect inner identifier so `namespace «CoreSidra»` or `«__sidra_lock_type_check»` cannot bypass checks.
             let j = cell (cur + 2);
             while (@j + 1 < n && !(strByteAt(src, @j) == 194 && strByteAt(src, @j + 1) == 187)) {
                 j <- @j + 1
             };
-            let inner = strSlice(src, cur + 2, @j);
-            if (isLeanDeclIntroTok(@prevTok) && (inner == "CoreSidra" || inner == "_root_")) {
-                hit <- Some(@prevTok + " «" + inner + "»")
-            } else if (inner == "__sidra_lock_type_check" || inner == "__SidraUserProofScope" || strStartsWith(inner, "__SidraExpected_")) {
-                hit <- Some("«" + inner + "»")
-            } else {
-                prevTok <- inner
-            };
             i <- if (@j + 1 < n) @j + 2 else n
+        } else if (ch == 39) {
+            // Lean 4 character literal `'c'` or `'\x'`
+            if (cur + 2 < n && strByteAt(src, cur + 1) == 92) {
+                let j = cell (cur + 3);
+                while (@j < n && strByteAt(src, @j) != 39 && strByteAt(src, @j) != 10) { j <- @j + 1 };
+                i <- if (@j < n && strByteAt(src, @j) == 39) @j + 1 else cur + 1
+            } else if (cur + 2 < n && strByteAt(src, cur + 2) == 39) {
+                i <- cur + 3
+            } else {
+                i <- cur + 1
+            }
         } else if (ch == 34) {
             let j = cell (cur + 1);
             while (@j < n && strByteAt(src, @j) != 34) {
                 if (strByteAt(src, @j) == 92 && @j + 1 < n) j <- @j + 2
                 else j <- @j + 1
             };
-            prevTok <- "\"\"";
             i <- @j + 1
         } else if (isLeanIdentByte(ch)) {
             let j = cell (cur + 1);
             while (@j < n && isLeanIdentByte(strByteAt(src, @j))) { j <- @j + 1 };
             let tok = strSlice(src, cur, @j);
-            checkIdentTok(tok);
+            if (tok == "sorry" || tok == "admit" || tok == "axiom") {
+                hit <- Some(tok)
+            };
             i <- @j
         } else {
-            if (ch != 32 && ch != 9 && ch != 10 && ch != 13) {
-                prevTok <- ""
-            };
             i <- cur + 1
         }
     };
@@ -1816,52 +1762,98 @@ def checkAxiomsOutput(thmName: String, output: String): Result Void String = {
     }
 }
 
-def isAllowedLeanImportMod(modName: String): Bool =
-    isValidLeanIdentPath(modName)
-    && (modName == "CoreSidra"
-        || strStartsWith(modName, "CoreSidra.")
-        || modName == "Init"
-        || strStartsWith(modName, "Init.")
-        || modName == "Std"
-        || strStartsWith(modName, "Std."))
+def trustedKernelCheckerSource(): String =
+    "import Lean\n\n"
+    + "open Lean\n\n"
+    + "partial def collectAxiomsDFS (env : Environment) (n : Name) (visited : Std.HashSet Name) (axioms : Array Name) : Std.HashSet Name × Array Name :=\n"
+    + "  if visited.contains n then (visited, axioms)\n"
+    + "  else\n"
+    + "    let visited := visited.insert n\n"
+    + "    match env.find? n with\n"
+    + "    | none => (visited, axioms)\n"
+    + "    | some ci =>\n"
+    + "      match ci with\n"
+    + "      | .axiomInfo _ => (visited, axioms.push n)\n"
+    + "      | .defnInfo v =>\n"
+    + "        let axioms := if v.safety == .safe then axioms else axioms.push `unsafeDef\n"
+    + "        let (visited, axioms) := v.type.getUsedConstants.foldl (init := (visited, axioms)) fun (vis, axs) c => collectAxiomsDFS env c vis axs\n"
+    + "        v.value.getUsedConstants.foldl (init := (visited, axioms)) fun (vis, axs) c => collectAxiomsDFS env c vis axs\n"
+    + "      | .thmInfo v =>\n"
+    + "        let (visited, axioms) := v.type.getUsedConstants.foldl (init := (visited, axioms)) fun (vis, axs) c => collectAxiomsDFS env c vis axs\n"
+    + "        v.value.getUsedConstants.foldl (init := (visited, axioms)) fun (vis, axs) c => collectAxiomsDFS env c vis axs\n"
+    + "      | .opaqueInfo v =>\n"
+    + "        let axioms := if v.isUnsafe then axioms.push `unsafeOpaque else axioms\n"
+    + "        let (visited, axioms) := v.type.getUsedConstants.foldl (init := (visited, axioms)) fun (vis, axs) c => collectAxiomsDFS env c vis axs\n"
+    + "        v.value.getUsedConstants.foldl (init := (visited, axioms)) fun (vis, axs) c => collectAxiomsDFS env c vis axs\n"
+    + "      | .inductInfo v =>\n"
+    + "        v.type.getUsedConstants.foldl (init := (visited, axioms)) fun (vis, axs) c => collectAxiomsDFS env c vis axs\n"
+    + "      | .ctorInfo v =>\n"
+    + "        v.type.getUsedConstants.foldl (init := (visited, axioms)) fun (vis, axs) c => collectAxiomsDFS env c vis axs\n"
+    + "      | .recInfo v =>\n"
+    + "        v.type.getUsedConstants.foldl (init := (visited, axioms)) fun (vis, axs) c => collectAxiomsDFS env c vis axs\n"
+    + "      | .quotInfo v =>\n"
+    + "        v.type.getUsedConstants.foldl (init := (visited, axioms)) fun (vis, axs) c => collectAxiomsDFS env c vis axs\n\n"
+    + "def main (args : List String) : IO Unit := do\n"
+    + "  let [expDir, userDir, expModStr, expPropStr, userModStr, userThmStr] := args\n"
+    + "    | throw <| IO.userError \"usage: checker <expDir> <userDir> <expMod> <expProp> <userMod> <userThm>\"\n"
+    + "  let sp ← searchPathRef.get\n"
+    + "  initSearchPath (← findSysroot) ([System.FilePath.mk expDir, System.FilePath.mk userDir] ++ sp)\n"
+    + "  let expMod := expModStr.toName\n"
+    + "  let userMod := userModStr.toName\n"
+    + "  let expPropName := expPropStr.toName\n"
+    + "  let userThmName := userThmStr.toName\n"
+    + "  let envExp ← importModules #[{ module := expMod }] {} (loadExts := false)\n"
+    + "  let env ← importModules #[{ module := expMod }, { module := userMod }] {} (loadExts := false)\n"
+    + "  let expModSet : Std.HashSet Name := envExp.header.moduleNames.foldl (init := {}) fun s m => s.insert m\n"
+    + "  for idx in [:env.header.moduleNames.size] do\n"
+    + "    let mName := env.header.moduleNames[idx]!\n"
+    + "    if !expModSet.contains mName then\n"
+    + "      let mData := env.header.moduleData[idx]!\n"
+    + "      for cName in mData.constNames do\n"
+    + "        let root := cName.getRoot\n"
+    + "        if root == `CoreSidra || cName.toString.startsWith \"__SidraExpected_\" then\n"
+    + "          throw <| IO.userError s!\"user proof module illegally defines declaration '{cName}' in reserved namespace\"\n"
+    + "  let some userModIdx := env.getModuleIdx? userMod\n"
+    + "    | throw <| IO.userError s!\"user proof module '{userMod}' could not be loaded\"\n"
+    + "  let some thmModIdx := env.getModuleIdxFor? userThmName\n"
+    + "    | throw <| IO.userError s!\"theorem '{userThmName}' not found in user proof module\"\n"
+    + "  if thmModIdx != userModIdx then\n"
+    + "    throw <| IO.userError s!\"theorem '{userThmName}' is not declared in user proof module '{userMod}'\"\n"
+    + "  let some _ := envExp.find? expPropName\n"
+    + "    | throw <| IO.userError s!\"expected specification '{expPropName}' not found\"\n"
+    + "  let some userInfo := env.find? userThmName\n"
+    + "    | throw <| IO.userError s!\"theorem '{userThmName}' not found in kernel environment\"\n"
+    + "  match userInfo with\n"
+    + "  | ConstantInfo.thmInfo tv =>\n"
+    + "    if !tv.levelParams.isEmpty then\n"
+    + "      throw <| IO.userError s!\"theorem '{userThmName}' must not declare universe parameters\"\n"
+    + "    let expConst := Expr.const expPropName []\n"
+    + "    let isEq := match Kernel.isDefEq env {} tv.type expConst with\n"
+    + "      | Except.ok b => b\n"
+    + "      | Except.error _ => false\n"
+    + "    if !isEq then\n"
+    + "      throw <| IO.userError s!\"theorem '{userThmName}' type does not match regenerated CoreSidra specification\"\n"
+    + "    let (_, axioms) := collectAxiomsDFS env userThmName {} #[]\n"
+    + "    if axioms.isEmpty then\n"
+    + "      IO.println s!\"'{userThmName}' does not depend on any axioms\"\n"
+    + "    else\n"
+    + "      let axList := String.intercalate \", \" (axioms.toList.map toString)\n"
+    + "      IO.println s!\"'{userThmName}' depends on axioms: [{axList}]\"\n"
+    + "  | _ =>\n"
+    + "    throw <| IO.userError s!\"'{userThmName}' is not a theorem\"\n"
 
-def splitAndValidateLeanHeader(leanSrc: String): Result (List String, String) String = {
-    let lines = strSplitChar(leanSrc, '\n');
-    let importsRev: Cell (List String) = cell Nil;
-    let bodyLinesRev: Cell (List String) = cell Nil;
-    let inHeader = cell true;
-    let inBlockComment = cell false;
-    let errOpt: Cell (Option String) = cell None;
-    forEach(lines, rawLn -> match @errOpt {
-        Some(_) -> (),
-        None -> {
-            if (!@inHeader) {
-                bodyLinesRev <- Cons(rawLn, @bodyLinesRev)
-            } else {
-                let ln = strTrim(rawLn);
-                if (@inBlockComment) {
-                    if (strContains(ln, "-/")) inBlockComment <- false
-                } else if (strLen(ln) == 0 || strStartsWith(ln, "--")) {
-                    ()
-                } else if (strStartsWith(ln, "/-")) {
-                    if (!strContains(ln, "-/")) inBlockComment <- true
-                } else if (strStartsWith(ln, "import ")) {
-                    let modPart = strTrim(strSlice(ln, 7, strLen(ln)));
-                    if (!isAllowedLeanImportMod(modPart)) {
-                        errOpt <- Some("disallowed Lean import `" + modPart + "` in proof file (only `CoreSidra`, `Init`, `Std` imports are permitted)")
-                    } else if (modPart != "CoreSidra") {
-                        importsRev <- Cons(modPart, @importsRev)
-                    }
-                } else {
-                    inHeader <- false;
-                    bodyLinesRev <- Cons(rawLn, @bodyLinesRev)
-                }
-            }
+def runLeanCmd(lakeRootOpt: Option String, leanArgs: List String): Result (Option (Int, String, String)) String = {
+    let cmd0 = match lakeRootOpt {
+        Some(root) -> cmdCwd(command("lake", listAppend(["env", "lean"], leanArgs)), root),
+        None -> command("lean", leanArgs),
+    };
+    match runTimeout(cmd0, 120000) {
+        Err(e) -> Err(e),
+        Ok(None) -> Ok(None),
+        Ok(Some(out)) -> {
+            let code = match out.status { Exited(c) -> c, _ -> -1 };
+            Ok(Some((code, out.stdout, out.stderr)))
         },
-    });
-    match @errOpt {
-        Some(e) -> Err(e),
-        None -> Ok((listRev(@importsRev), strJoin(listRev(@bodyLinesRev), "\n"))),
     }
 }
 
@@ -1876,10 +1868,11 @@ def verifyLeanFileWithCompiler(
         Err("invalid or reserved Lean theorem identifier `" + entry.lpeTheorem + "` in sidra.proof.lock")
     } else {
         let ros = resolveObligationByLockEntry(prog, entry)?;
-        let (extraImports, userBody) = splitAndValidateLeanHeader(leanSrc)?;
-        let expNs = "_root_.__SidraExpected_" + strSlice(ros.rosObId, 0, 8);
-        let expNsDef = "__SidraExpected_" + strSlice(ros.rosObId, 0, 8);
+        let id8 = strSlice(ros.rosObId, 0, 8);
+        let expNsDef = "__SidraExpected_" + id8;
         let expProp = "expected_spec";
+        let expModName = "__SidraExpectedMod_" + id8;
+        let userModName = "__SidraUserProofMod_" + id8;
         let (_, expBody, _) = renderLeanSpecBody(prog, ros, expNsDef, expProp)?;
 
         let lakeRootOpt = match findLakeRoot(pathDirname(leanPath)) {
@@ -1889,42 +1882,65 @@ def verifyLeanFileWithCompiler(
         verifyLeanToolchainVersion(lakeRootOpt, entry.lpeToolchain)?;
 
         let tmpDir = pathJoin(sidraHomeDir(), "tmp");
-        mkdirAll(tmpDir)?;
-        let checkPath = pathJoin(tmpDir, "sidra_lean_check_" + intToStr(hostGetPid()) + "_" + intToStr(monotonicNanos()) + ".lean");
-        // Elaborate the regenerated CoreSidra specification BEFORE any user proof code so user
-        // definitions/namespaces/macros cannot shadow or hijack `CoreSidra`, wrap user proof code
-        // inside a balanced section, then check both exact theorem type and `#print axioms`.
-        let extraImpSrc = strJoin(listMap(extraImports, im -> "import " + im + "\n"), "");
-        let checkSrc =
-            "import CoreSidra\n"
-            + extraImpSrc
-            + "\nnamespace " + expNsDef + "\nopen CoreSidra\n\n" + expBody + "\nend " + expNsDef + "\n\n"
-            + "section __SidraUserProofScope\n"
-            + userBody
-            + "\nend __SidraUserProofScope\n\n"
-            + "theorem __sidra_lock_type_check : " + expNs + "." + expProp + " := _root_." + entry.lpeTheorem + "\n"
-            + "#print axioms __sidra_lock_type_check\n";
-        writeFile(checkPath, checkSrc)?;
+        let workDir = pathJoin(tmpDir, "sidra_lean_lock_" + intToStr(hostGetPid()) + "_" + intToStr(monotonicNanos()));
+        let userDir = pathJoin(workDir, "u");
+        let expDir = pathJoin(workDir, "e");
+        mkdirAll(userDir)?;
+        mkdirAll(expDir)?;
 
-        let cmd0 = match lakeRootOpt {
-            Some(root) -> cmdCwd(command("lake", ["env", "lean", checkPath]), root),
-            None -> command("lean", [checkPath]),
+        let userLeanPath = pathJoin(userDir, userModName + ".lean");
+        let userOleanPath = pathJoin(userDir, userModName + ".olean");
+        let expLeanPath = pathJoin(expDir, expModName + ".lean");
+        let expOleanPath = pathJoin(expDir, expModName + ".olean");
+        let checkerPath = pathJoin(workDir, "__SidraKernelCheck.lean");
+
+        // Two-module physical isolation (zero single-file concatenation, zero user macro/elaborator leakage):
+        //   1. Compile untrusted user proof verbatim into `u/__SidraUserProofMod_<id8>.olean` (stdout ignored).
+        //   2. Compile trusted regenerated CoreSidra specification into `e/__SidraExpectedMod_<id8>.olean`.
+        //   3. Run trusted kernel `Environment` checker (`loadExts := false`, `Kernel.isDefEq`, direct
+        //      `ConstantInfo` axiom DFS, `CoreSidra` namespace integrity check) and validate output via
+        //      `checkAxiomsOutput` (`decideAxiomCheckVerdict`).
+        let expSrc =
+            "import CoreSidra\n\nnamespace " + expNsDef + "\nopen CoreSidra\n\n" + expBody + "\nend " + expNsDef + "\n";
+
+        let checkResult: Result Void String = {
+            writeFile(userLeanPath, leanSrc)?;
+            match runLeanCmd(lakeRootOpt, ["-R", userDir, "-o", userOleanPath, userLeanPath]) {
+                Err(e) -> Err("failed to run Lean 4 compiler on user proof: " + e),
+                Ok(None) -> Err("Lean 4 verification timed out compiling `" + leanPath + "`"),
+                Ok(Some((uCode, uOut, uErr))) ->
+                    if (uCode != 0) Err("Lean 4 compilation failed for `" + leanPath + "`: " + strTrim(uOut + "\n" + uErr))
+                    else {
+                        writeFile(expLeanPath, expSrc)?;
+                        match runLeanCmd(lakeRootOpt, ["-R", expDir, "-o", expOleanPath, expLeanPath]) {
+                            Err(e) -> Err("failed to compile expected CoreSidra spec in Lean 4: " + e),
+                            Ok(None) -> Err("Lean 4 verification timed out compiling expected spec for `" + leanPath + "`"),
+                            Ok(Some((eCode, eOut, eErr))) ->
+                                if (eCode != 0) Err("Lean 4 failed to compile regenerated spec for `" + leanPath + "`: " + strTrim(eOut + "\n" + eErr))
+                                else {
+                                    writeFile(checkerPath, trustedKernelCheckerSource())?;
+                                    match runLeanCmd(lakeRootOpt, [
+                                        "--run", checkerPath,
+                                        expDir, userDir,
+                                        expModName, expNsDef + "." + expProp,
+                                        userModName, entry.lpeTheorem
+                                    ]) {
+                                        Err(e) -> Err("failed to run Lean 4 kernel checker: " + e),
+                                        Ok(None) -> Err("Lean 4 kernel verification timed out for `" + leanPath + "`"),
+                                        Ok(Some((cCode, cOut, cErr))) -> {
+                                            let combined = cOut + "\n" + cErr;
+                                            if (cCode != 0) Err("Lean 4 kernel check failed for `" + leanPath + "`: " + strTrim(combined))
+                                            else if (strContains(combined, "error:")) Err("Lean 4 reported error: " + strTrim(combined))
+                                            else checkAxiomsOutput(entry.lpeTheorem, combined)
+                                        },
+                                    }
+                                },
+                        }
+                    },
+            }
         };
-        let res = runTimeout(cmd0, 120000);
-        let _ = removeFile(checkPath);
-        match res {
-            Err(e) -> Err("failed to run Lean 4 checker: " + e),
-            Ok(None) -> Err("Lean 4 verification timed out for `" + leanPath + "`"),
-            Ok(Some(out)) -> {
-                let combined = out.stdout + "\n" + out.stderr;
-                match out.status {
-                    Exited(0) ->
-                        if (strContains(combined, "error:")) Err("Lean 4 reported error: " + strTrim(combined))
-                        else checkAxiomsOutput("__sidra_lock_type_check", combined),
-                    _ -> Err("Lean 4 check failed for `" + leanPath + "`: " + strTrim(combined)),
-                }
-            },
-        }
+        let _ = removeDirAll(workDir);
+        checkResult
     }
 }
 
