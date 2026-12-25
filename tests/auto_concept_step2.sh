@@ -3048,7 +3048,7 @@ def decode_sdrbuild_qdeps(path: Path):
     raw = path.read_bytes()
     nl = raw.index(b"\n")
     hdr = raw[:nl].decode("utf-8").split("\t")
-    assert hdr[0] == "#sdrbuild-v5", f"unexpected header: {hdr}"
+    assert hdr[0] == "#sdrbuild-v6", f"unexpected header: {hdr}"
     buf = raw[nl + 1:]
     pos = 0
     def uvar():

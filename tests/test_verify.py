@@ -1043,6 +1043,10 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                 ["nonNativeShouldInline", "nonNativeUsesCompactOpt"],
             ),
             (
+                repo_root / "src" / "infer.sdr",
+                ["checkExhaustiveMatchArm"],
+            ),
+            (
                 repo_root / "src" / "infer" / "concepts" / "derive.sdr",
                 ["deriveEqUseDirectMatch", "deriveEqIsConstTrue", "deriveEqNeedsWildArm"],
             ),
@@ -4936,6 +4940,7 @@ def main() -> int:
             pool.submit(test_verify_map_newtype_and_string_keys, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_bound_adt, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_wave1_tcb_hardening, sidra_abs, runtime_abs, z3_bin, repo_root),
+            pool.submit(test_verify_pdd_hardening, sidra_abs, runtime_abs, repo_root, z3_bin),
         ]
         stdlib_futs = [
             pool.submit(_verify_one_stdlib, sidra, z3_bin, sf)
@@ -13449,6 +13454,341 @@ def test_verify_wave1_tcb_hardening(sidra: str, runtime: str, z3_bin: str, repo_
         assert dvl["ok"] is False, dvl
 
     print("PASS [verify_wave1_tcb_hardening]: --verified-opt modifies/assume TCB, assumeShadowed, --protocol --induction TCB, lean_bridge axiom/namespace isolation, INT64_MIN bvLit & auto_infer non-vacuity verified")
+
+
+def test_verify_pdd_hardening(sidra: str, runtime: str, repo_root: Path, z3_bin: str) -> None:
+    """Test PDD hardening Part A: `exhaustive match`, `ast.Pattern` `--bound-adt 3`, and `ast.Type` `--bound-adt 3`."""
+    with tempfile.TemporaryDirectory(prefix="sidra_pdd_hardening_") as td:
+        tmp = Path(td)
+
+        def write_src(name: str, src: str) -> Path:
+            p = tmp / f"{name}.sdr"
+            p.write_text(src, encoding="utf-8", newline="\n")
+            return p
+
+        # ------------------------------------------------------------------
+        # 1) `exhaustive match`: compile-time catch-all ban, newline hygiene, tuple boundary & formatter
+        # ------------------------------------------------------------------
+        ex_ok_src = """
+data Color {
+    Red,
+    Green(Int),
+    Blue(Int, Int),
+}
+
+def colorScore(c: Color): Int = exhaustive match c {
+    Red -> 0,
+    Green(_) -> 1,
+    Blue(x, _) -> x,
+}
+
+def pairScore(a: Bool, b: Bool): Int = exhaustive match (a, b) {
+    (true, true) -> 3,
+    (true, false) -> 2,
+    (false, true) -> 1,
+    (false, false) -> 0,
+}
+
+def main(): Void = {
+    let exhaustive = colorScore(Blue(7, 9)) + pairScore(true, false);
+    if (exhaustive != 9) panic("unexpected")
+}
+"""
+        ex_ok_p = write_src("ex_ok", ex_ok_src)
+        r_ex_chk = run([sidra, "check", "--no-project", str(ex_ok_p)])
+        assert r_ex_chk.returncode == 0, f"exhaustive match valid failed check:\n{r_ex_chk.stdout}\n{r_ex_chk.stderr}"
+        ex_bin = tmp / "ex_ok_bin"
+        r_ex_bld = run([sidra, "build", "--no-project", "--runtime", runtime, "-o", str(ex_bin), str(ex_ok_p)])
+        assert r_ex_bld.returncode == 0, f"exhaustive match build failed:\n{r_ex_bld.stdout}\n{r_ex_bld.stderr}"
+        r_ex_run = run([str(ex_bin)])
+        assert r_ex_run.returncode == 0, f"exhaustive match run failed:\n{r_ex_run.stdout}\n{r_ex_run.stderr}"
+
+        # Contextual `exhaustive` MUST NOT cross newline into an ordinary `match` on the next line
+        ex_nl_bare = """
+def main(): Void = {
+    let exhaustive = ()
+    exhaustive
+    match true { _ -> () }
+}
+"""
+        r_nl1 = run([sidra, "check", "--no-project", str(write_src("ex_nl_bare", ex_nl_bare))])
+        assert r_nl1.returncode == 0, f"exhaustive bare-id across newline failed:\n{r_nl1.stdout}\n{r_nl1.stderr}"
+
+        ex_nl_let = """
+def f(exhaustive: Int): Int = {
+    let n = exhaustive
+    match true { _ -> n }
+}
+def main(): Void = { let _ = f(1); () }
+"""
+        r_nl2 = run([sidra, "check", "--no-project", str(write_src("ex_nl_let", ex_nl_let))])
+        assert r_nl2.returncode == 0, f"let n = exhaustive across newline failed:\n{r_nl2.stdout}\n{r_nl2.stderr}"
+
+        # Partially explicit tuple arm `(A, _)` is allowed
+        ex_tup_part = """
+data S { A, B }
+def f(x: S, y: S): Int = exhaustive match (x, y) {
+    (A, _) -> 1,
+    (B, _) -> 2,
+}
+def main(): Void = { let _ = f(A, B); () }
+"""
+        r_tp = run([sidra, "check", "--no-project", str(write_src("ex_tup_part", ex_tup_part))])
+        assert r_tp.returncode == 0, f"partially explicit tuple arm failed:\n{r_tp.stdout}\n{r_tp.stderr}"
+
+        # Formatter roundtrip on `exhaustive match`
+        r_fmt1 = run([sidra, "fmt", "--stdout", str(ex_ok_p)])
+        assert r_fmt1.returncode == 0 and "exhaustive match c {" in r_fmt1.stdout, r_fmt1.stdout
+        ex_fmt_p = write_src("ex_fmt_rt", r_fmt1.stdout)
+        r_fmt2 = run([sidra, "fmt", "--stdout", str(ex_fmt_p)])
+        assert r_fmt2.returncode == 0 and r_fmt2.stdout == r_fmt1.stdout, "exhaustive match fmt not idempotent"
+
+        # Negative cases that MUST fail `sidra check`
+        ex_neg_cases = [
+            (
+                "ex_wild_fallback",
+                "data S { A, B, C }\ndef f(s: S): Int = exhaustive match s { A -> 1, _ -> 0 }\n",
+                "Catch-all pattern `_` is forbidden",
+            ),
+            (
+                "ex_wild_redundant",
+                "data S { A, B }\ndef f(s: S): Int = exhaustive match s { A -> 1, B -> 2, _ -> 3 }\n",
+                "Catch-all pattern `_` is forbidden",
+            ),
+            (
+                "ex_var_catchall",
+                "data S { A, B }\ndef f(s: S): Int = exhaustive match s { A -> 1, other -> 2 }\n",
+                "Catch-all pattern `other` is forbidden",
+            ),
+            (
+                "ex_guarded_wild",
+                "data S { A, B }\ndef f(s: S, g: Bool): Int = exhaustive match s { _ if (g) -> 0, A -> 1, B -> 2 }\n",
+                "Catch-all pattern `_` is forbidden",
+            ),
+            (
+                "ex_missing_ctor",
+                "data S { A, B, C }\ndef f(s: S): Int = exhaustive match s { A -> 1, B -> 2 }\n",
+                "Non-exhaustive pattern match; missing case: C",
+            ),
+            (
+                "ex_tuple_all_wild",
+                "data S { A, B }\ndef f(x: S, y: S): Int = exhaustive match (x, y) { (A, A) -> 1, (_, _) -> 0 }\n",
+                "Catch-all pattern all-wildcard tuple pattern is forbidden",
+            ),
+            (
+                "ex_tuple_nested_wild_var",
+                "data S { A, B }\ndef f(x: S, y: S, z: S): Int = exhaustive match (x, (y, z)) { (A, (A, A)) -> 1, (a, (b, _)) -> 0 }\n",
+                "Catch-all pattern all-wildcard tuple pattern is forbidden",
+            ),
+            (
+                "ex_infinite_int",
+                "def f(n: Int): Int = exhaustive match n { 0 -> 1, _ -> 2 }\n",
+                "`exhaustive match` requires a finite ADT",
+            ),
+            (
+                "ex_effect_handler",
+                "effect Ask { def ask(): Int }\ndef f(): Int = exhaustive match 1 { x -> x, effect Ask.ask() -> 0 }\n",
+                "`exhaustive match` is only valid on value pattern matches",
+            ),
+        ]
+        for cname, csrc, expect_sub in ex_neg_cases:
+            cp = write_src(cname, csrc)
+            rc = run([sidra, "check", "--no-project", str(cp)])
+            combined = rc.stdout + rc.stderr
+            assert rc.returncode != 0 and expect_sub in combined, f"{cname}: expected '{expect_sub}', got rc={rc.returncode}:\n{combined}"
+
+        # ------------------------------------------------------------------
+        # 2) `--bound-adt 4` on real compiler `ast.Pattern` classifier (`classifyExhaustivePat`) + mutants
+        #    (depth 4 covers nested `PatTuple(Cons(PatTuple(Cons(PatWild, Nil)), Nil))` non-vacuously!)
+        # ------------------------------------------------------------------
+        r_pat_b = run([
+            sidra, "verify", "--bound-adt", "4", "--json", "--solver", z3_bin,
+            "--fn", "classifyExhaustivePat",
+            "--fn", "isAllWildNestedTuplePat",
+            "--fn", "isAllWildNestedTuplePatList",
+            str(repo_root / "src" / "infer.sdr"),
+        ])
+        assert r_pat_b.returncode == 0, f"ast.Pattern --bound-adt 4 failed:\n{r_pat_b.stdout}\n{r_pat_b.stderr}"
+        d_pat_b = json.loads(r_pat_b.stdout)
+        assert (
+            d_pat_b["ok"] is True
+            and d_pat_b["bound_adt"] == 4
+            and d_pat_b["functions"] == 3
+            and d_pat_b["proved"] == 0
+            and d_pat_b["proved_bounded"] == 5
+            and d_pat_b["failed"] == 0
+            and d_pat_b["unknown"] == 0
+        ), d_pat_b
+
+        base_pat_cls = """
+use ast.{Pattern, PatWild, PatVar, PatLit, PatTuple, PatCtor, PatStruct}
+
+data PatKind {
+    PkWildOrVar,
+    PkAllWildTuple,
+    PkExplicit,
+} : Eq
+
+def isAllWildList(ps: List Pattern): Bool = exhaustive match ps {
+    Nil -> true,
+    Cons(p, rest) -> isAllWild(p) && isAllWildList(rest),
+}
+
+def isAllWild(p: Pattern): Bool = exhaustive match p {
+    PatWild -> true,
+    PatVar(_, _) -> true,
+    PatLit(_) -> false,
+    PatCtor(_, _) -> false,
+    PatStruct(_, _) -> false,
+    PatTuple(ps) -> exhaustive match ps {
+        Nil -> false,
+        Cons(h, t) -> isAllWild(h) && isAllWildList(t),
+    },
+}
+
+def classifyPat(pat: Pattern): PatKind
+    ensures r -> match pat {
+        PatWild -> r == PkWildOrVar,
+        PatVar(_, _) -> r == PkWildOrVar,
+        PatLit(_) -> r == PkExplicit,
+        PatCtor(_, _) -> r == PkExplicit,
+        PatStruct(_, _) -> r == PkExplicit,
+        PatTuple(Cons(PatWild, Cons(PatWild, Nil))) -> r == PkAllWildTuple,
+        PatTuple(Cons(PatTuple(Cons(PatWild, Nil)), Nil)) -> r == PkAllWildTuple,
+        PatTuple(Cons(PatCtor(_, _), _)) -> r == PkExplicit,
+        _ -> true,
+    }
+= exhaustive match pat {
+    PatWild -> PkWildOrVar,
+    PatVar(_, _) -> PkWildOrVar,
+    PatLit(_) -> PkExplicit,
+    PatCtor(_, _) -> PkExplicit,
+    PatStruct(_, _) -> PkExplicit,
+    PatTuple(ps) -> exhaustive match ps {
+        Nil -> PkExplicit,
+        Cons(h, t) -> if (isAllWild(h) && isAllWildList(t)) PkAllWildTuple else PkExplicit,
+    },
+}
+
+def main(): Void = ()
+"""
+        pat_mutants = [
+            (
+                "drop_pat_var",
+                "    PatVar(_, _) -> PkWildOrVar,",
+                "    PatVar(_, _) -> PkExplicit,",
+            ),
+            (
+                "drop_nested_tuple",
+                "    PatTuple(ps) -> exhaustive match ps {\n        Nil -> false,\n        Cons(h, t) -> isAllWild(h) && isAllWildList(t),\n    },",
+                "    PatTuple(_) -> false,",
+            ),
+            (
+                "tuple_always_explicit",
+                "        Cons(h, t) -> if (isAllWild(h) && isAllWildList(t)) PkAllWildTuple else PkExplicit,",
+                "        Cons(_, _) -> PkExplicit,",
+            ),
+        ]
+        for mname, old_s, new_s in pat_mutants:
+            assert old_s in base_pat_cls, mname
+            mp = write_src(f"pat_mut_{mname}", base_pat_cls.replace(old_s, new_s, 1))
+            rm = run([
+                sidra, "verify", "--no-project", "--no-cache",
+                "--src-root", str(repo_root / "src"),
+                "--bound-adt", "4", "--json", "--solver", z3_bin,
+                "--fn", "classifyPat", str(mp),
+            ])
+            assert rm.returncode == 1, f"Pattern mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+            dm = json.loads(rm.stdout)
+            assert dm["ok"] is False and dm["failed"] >= 1, (mname, dm)
+
+        # ------------------------------------------------------------------
+        # 3) `--bound-adt 3` on real compiler recursive `ast.Type` pure traversal (`hasAnyTypeVar`) + mutants
+        # ------------------------------------------------------------------
+        r_ast_b = run([
+            sidra, "verify", "--bound-adt", "3", "--timeout", "20000", "--json", "--solver", z3_bin,
+            "--fn", "hasAnyTypeVar", "--fn", "hasAnyTypeVarList",
+            str(repo_root / "src" / "ast.sdr"),
+        ])
+        assert r_ast_b.returncode == 0, f"ast.Type --bound-adt 3 failed:\n{r_ast_b.stdout}\n{r_ast_b.stderr}"
+        d_ast_b = json.loads(r_ast_b.stdout)
+        assert (
+            d_ast_b["ok"] is True
+            and d_ast_b["bound_adt"] == 3
+            and d_ast_b["functions"] == 2
+            and d_ast_b["proved"] == 0
+            and d_ast_b["proved_bounded"] == 2
+            and d_ast_b["failed"] == 0
+            and d_ast_b["unknown"] == 0
+        ), d_ast_b
+
+        base_type_trav = """
+use ast.{Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp}
+
+def hasVarList(tys: List Type): Bool
+    ensures r -> match tys {
+        Nil -> !r,
+        Cons(t, rest) -> r == (hasVar(t) || hasVarList(rest)),
+    }
+= exhaustive match tys {
+    Nil -> false,
+    Cons(t, rest) -> hasVar(t) || hasVarList(rest),
+}
+
+def hasVar(ty: Type): Bool
+    ensures r -> match ty {
+        TyVoid -> !r,
+        TyCon(_) -> !r,
+        TyVar(_) -> r,
+        TyFresh(_) -> r,
+        TyComp(b, a) -> r == (hasVar(b) || hasVar(a)),
+        TyTuple(es) -> r == hasVarList(es),
+        TyArr(m, eff, ps, ret) -> r == (hasVar(m) || hasVar(eff) || hasVarList(ps) || hasVar(ret)),
+    }
+= exhaustive match ty {
+    TyVoid -> false,
+    TyCon(_) -> false,
+    TyVar(_) -> true,
+    TyFresh(_) -> true,
+    TyComp(b, a) -> hasVar(b) || hasVar(a),
+    TyTuple(es) -> hasVarList(es),
+    TyArr(m, eff, ps, ret) -> hasVar(m) || hasVar(eff) || hasVarList(ps) || hasVar(ret),
+}
+
+def main(): Void = ()
+"""
+        type_mutants = [
+            (
+                "drop_arr_eff",
+                "TyArr(m, eff, ps, ret) -> hasVar(m) || hasVar(eff) || hasVarList(ps) || hasVar(ret),",
+                "TyArr(m, _, ps, ret) -> hasVar(m) || hasVarList(ps) || hasVar(ret),",
+            ),
+            (
+                "drop_tuple",
+                "TyTuple(es) -> hasVarList(es),",
+                "TyTuple(_) -> false,",
+            ),
+            (
+                "drop_comp_arg",
+                "TyComp(b, a) -> hasVar(b) || hasVar(a),",
+                "TyComp(b, _) -> hasVar(b),",
+            ),
+        ]
+        for mname, old_s, new_s in type_mutants:
+            assert old_s in base_type_trav
+            mp = write_src(f"type_mut_{mname}", base_type_trav.replace(old_s, new_s, 1))
+            rm = run([
+                sidra, "verify", "--no-project", "--no-cache",
+                "--src-root", str(repo_root / "src"),
+                "--bound-adt", "3", "--timeout", "20000", "--json", "--solver", z3_bin,
+                "--fn", "hasVar", str(mp),
+            ])
+            assert rm.returncode == 1, f"Type mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+            dm = json.loads(rm.stdout)
+            assert dm["ok"] is False and dm["failed"] >= 1, (mname, dm)
+
+    print("PASS [verify_pdd_hardening]: exhaustive match (check/build/fmt/newline/tuple-boundary/9 negative cases), ast.Pattern --bound-adt 4 (+ 3 mutants), and ast.Type --bound-adt 3 (+ 3 mutants) verified")
+
 
 
 if __name__ == "__main__":
