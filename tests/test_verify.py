@@ -1019,7 +1019,15 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                     "wgcLocalGroupSlot", "wgcMatchArmEmitsBlock", "wgcMatchArmDepthDelta",
                     "wgcMatchArmTrmcLoopDepth", "wgcCanReleaseLocalSlot", "wgcCanEmitBrOnCastFail",
                     "wgcEnumNeedsTagCheck", "wgcCanReorderHotFns",
+                    "wgcIsGcHeapRefKind", "wgcEraseValKind", "wgcNeedsRefCastNull", "wgcNeedsArrayLenCast",
+                    "wgcAdtLayoutKind", "wgcStructNeedsSubHeader", "wgcCanEmitBrOnCastFailErased",
+                    "wgcBrOnCastFailSrcHeapTy", "wgcShouldHoistParamNarrow", "wgcSelectLetLocalKind",
+                    "wgcCanAliasMatchScrutVar", "wgcDedupBucketEligible", "wgcCanMergeIsomorphicFns",
                 ],
+            ),
+            (
+                repo_root / "src" / "codegen" / "dedup.sdr",
+                ["dedupCanScanBucket", "dedupShouldInsertBucket"],
             ),
             (
                 repo_root / "src" / "codegen" / "js.sdr",
