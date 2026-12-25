@@ -760,4 +760,61 @@ EOF
 expect_target_err "js_reject_foreign_ptr" "js" "$TMP_DIR/target_fp.sdr" "JS target does not support C FFI 'ForeignPtr'"
 expect_target_err "wgc_reject_foreign_ptr" "wasm-gc" "$TMP_DIR/target_fp.sdr" "unsupported parameter type in WasmGC host extern"
 
+# 4. Parallel-inference (`listLen(allDefs) >= 64`) frozenCtx parity: SIDRA_JOBS=1 vs SIDRA_JOBS=4
+#    Covers `ctxUnwrapTransparentNewtype` (`MyBytes` export rejection), `ctxIsExtern`
+#    (`fnPtrTyped(cFillBlocking)` allowed), and `ctxGetAdt` (`Cell TestPair` callback allowed).
+"$PYTHON" - "$TMP_DIR/par_pos_ffi.sdr" "$TMP_DIR/par_neg_mybytes_exp.sdr" <<'PY'
+import sys
+
+pad = "\n".join(f"def padFn{i}(x: Int): Int = x + {i}" for i in range(72))
+
+pos = f"""use std.bytes.Bytes
+use sys.ffi.fnPtrTyped
+
+extern "ffi_fill_bytes_blocking" def cFillBlocking(b: Bytes, len: Int32, seed: Char): Void
+extern data TestPair {{ a: Int32, b: Float }}
+
+def cbPair(p: Cell TestPair): Void = ()
+
+{pad}
+
+def main(): Void = {{
+    let _ = fnPtrTyped(cFillBlocking);
+    let _ = fnPtrTyped(cbPair);
+    ()
+}}
+"""
+
+neg = f"""use std.bytes.Bytes
+
+data MyBytes(Bytes)
+
+{pad}
+
+pub extern "c_exp_mybytes" def expMyBytes(b: MyBytes): Void = ()
+
+def main(): Void = ()
+"""
+
+open(sys.argv[1], "w").write(pos)
+open(sys.argv[2], "w").write(neg)
+PY
+
+for j in 1 4; do
+    SIDRA_JOBS="$j" "$ABS_SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/par_pos_ffi.sdr" > "$TMP_DIR/par_pos_j${j}.out" 2>&1
+    echo "PASS [par_pos_ffi_jobs_${j}]"
+    PASS=$((PASS + 1))
+
+    set +e
+    out="$(SIDRA_JOBS="$j" "$ABS_SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/par_neg_mybytes_exp.sdr" 2>&1)"
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -Eq "'Bytes' cannot be used as a parameter"; then
+        echo "FAIL [par_neg_mybytes_exp_jobs_${j}]: expected MyBytes export rejection (rc=$rc): $out" >&2
+        exit 1
+    fi
+    echo "PASS [par_neg_mybytes_exp_jobs_${j}]"
+    PASS=$((PASS + 1))
+done
+
 echo "PASS: all $PASS FFI auto-pin / out-param tests succeeded!"
