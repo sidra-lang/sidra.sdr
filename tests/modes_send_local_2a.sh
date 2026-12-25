@@ -675,4 +675,371 @@ EOF
 assert_eq "sdri_cross_mod_j1" "42" "$("$MOD_PROJ/bin1$EXE_EXT")"
 assert_eq "sdri_cross_mod_j4" "42" "$("$MOD_PROJ/bin4$EXE_EXT")"
 
+# ============================================================================
+# 7. Round 1 Review Regression Suite (P1-1..P1-6 & P2-1..P2-4)
+# ============================================================================
+
+# P1-1: `local stackBytes(n)` in non-direct-let positions (struct init, offset(), tuple, match scrutinee)
+# must stay live until the enclosing lexical region exits (no premature stackrestore / lifetime.end).
+cat > "$TMP_DIR/r1_p1_1_region_hoist.sdr" << 'EOF'
+use sys.ffi.{offset, byteAt, setByte}
+use std.str.intToStr
+
+data Buf { Buf { p: Ptr, len: Int } }
+
+def clobberStack(k: Int): Int = {
+    let tmp = local stackBytes(k);
+    let i = cell 0;
+    while (@i < k) {
+        setByte(tmp, @i, 199);
+        i <- @i + 1
+    };
+    byteAt(tmp, 0)
+}
+
+def testStructBuf(n: Int): Int = {
+    let b = Buf { p: local stackBytes(n), len: n };
+    setByte(b.p, 0, 42);
+    let _ = clobberStack(n + 64);
+    byteAt(b.p, 0)
+}
+
+def testOffsetDirect(n: Int): Int = {
+    let p = offset(local stackBytes(n), 8);
+    setByte(p, 0, 42);
+    let _ = clobberStack(n + 64);
+    byteAt(p, 0)
+}
+
+def testMatchScrut(n: Int): Int = match (local stackBytes(n), 7) {
+    (p, tag) -> {
+        setByte(p, 0, 35);
+        let _ = clobberStack(n + 64);
+        byteAt(p, 0) + tag
+    },
+}
+
+def testDualDynamic(n: Int): Int = {
+    let a = Buf { p: local stackBytes(n), len: n };
+    let b = Buf { p: local stackBytes(n), len: n };
+    setByte(a.p, 0, 19);
+    setByte(b.p, 0, 23);
+    let _ = clobberStack(n + 64);
+    byteAt(a.p, 0) + byteAt(b.p, 0)
+}
+
+def main(): Void = {
+    let n = 32;
+    let r1 = testStructBuf(n);
+    let r2 = testOffsetDirect(n);
+    let r3 = testMatchScrut(n);
+    let r4 = testDualDynamic(n);
+    printLn(intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3) + "|" + intToStr(r4))
+}
+EOF
+"$SIDRA_BIN" build -O2 --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r1_p1_1$EXE_EXT" "$TMP_DIR/r1_p1_1_region_hoist.sdr"
+assert_eq "r1_p1_1_native_o2" "42|42|42|42" "$("$TMP_DIR/r1_p1_1$EXE_EXT")"
+assert_eq "r1_p1_1_interp" "42|42|42|42" "$("$SIDRA_BIN" eval --no-project --no-cache - < "$TMP_DIR/r1_p1_1_region_hoist.sdr")"
+
+# P1-2: `checkTypeNotLocalBeyond` on `TyComp`, return annotation check, and `ExExit` (`boundary`)
+cat > "$TMP_DIR/r1_p1_2_neg_opt_escape.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+def bad(): Option (Int -> Int) = {
+    let c = local cell 10;
+    Some(local (x: Int) -> x + @c)
+}
+def main(): Void = ()
+EOF
+assert_check_err "r1_p1_2_neg_opt_escape" "$TMP_DIR/r1_p1_2_neg_opt_escape.sdr" "local"
+
+cat > "$TMP_DIR/r1_p1_2_neg_list_escape.sdr" << 'EOF'
+def bad(): Void = {
+    let xs = {
+        let c = local cell 10;
+        [local (x: Int) -> x + @c]
+    };
+    let _ = xs;
+    ()
+}
+def main(): Void = ()
+EOF
+assert_check_err "r1_p1_2_neg_list_escape" "$TMP_DIR/r1_p1_2_neg_list_escape.sdr" "local"
+
+cat > "$TMP_DIR/r1_p1_2_neg_ret_annot_opt.sdr" << 'EOF'
+use std.option.{Option, Some}
+def bad(f: Int ->[local] Int): Option (Int ->[local] Int) = Some(f)
+def main(): Void = ()
+EOF
+assert_check_err "r1_p1_2_neg_ret_annot_opt" "$TMP_DIR/r1_p1_2_neg_ret_annot_opt.sdr" "local"
+
+cat > "$TMP_DIR/r1_p1_2_neg_boundary_exit.sdr" << 'EOF'
+def bad(): Void = {
+    let f = boundary done {
+        let c = local cell 10;
+        let g = local (x: Int) -> x + @c;
+        exit done g
+    };
+    let _ = f(1);
+    ()
+}
+def main(): Void = ()
+EOF
+assert_check_err "r1_p1_2_neg_boundary_exit" "$TMP_DIR/r1_p1_2_neg_boundary_exit.sdr" "local"
+
+cat > "$TMP_DIR/r1_p1_2_pos_contravar_and_outer_boundary.sdr" << 'EOF'
+use std.str.intToStr
+def mkRunner(): (Int ->[local] Int) -> Int = f -> f(41)
+def main(): Void = {
+    let c = local cell 1;
+    let f = local (x: Int) -> x + @c;
+    let g = boundary done {
+        if (true) exit done f;
+        f
+    };
+    let run = mkRunner();
+    printLn(intToStr(run(g)))
+}
+EOF
+"$SIDRA_BIN" build -O2 --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r1_p1_2_pos$EXE_EXT" "$TMP_DIR/r1_p1_2_pos_contravar_and_outer_boundary.sdr"
+assert_eq "r1_p1_2_pos_native" "42" "$("$TMP_DIR/r1_p1_2_pos$EXE_EXT")"
+
+# P1-3: L3-Fiber & L3-CPS outer `local` barrier on nested tuples and ADTs
+cat > "$TMP_DIR/r1_p1_3_neg_l3_tuple.sdr" << 'EOF'
+effect Amb { def choose(): Bool }
+def main(): Void = {
+    let c = local cell 10;
+    let pair = (local (x: Int) -> x + @c, 1);
+    let _ = match {
+        let (f, k) = pair;
+        if (Amb.choose()) f(k) else f(k + 1)
+    } {
+        x -> x,
+        effect Amb.choose(), multi k -> resumeWith(k, true) + resumeWith(k, false),
+    };
+    ()
+}
+EOF
+assert_check_err "r1_p1_3_neg_l3_tuple" "$TMP_DIR/r1_p1_3_neg_l3_tuple.sdr" "Layer 3"
+
+cat > "$TMP_DIR/r1_p1_3_neg_l3_adt.sdr" << 'EOF'
+use std.option.{Some, None}
+effect Amb { def choose(): Bool }
+def main(): Void = {
+    let c = local cell 10;
+    let opt = Some(local (x: Int) -> x + @c);
+    let _ = match {
+        match opt {
+            Some(f) -> if (Amb.choose()) f(1) else f(2),
+            None -> 0,
+        }
+    } {
+        x -> x,
+        effect Amb.choose(), multi k -> resumeWith(k, true) + resumeWith(k, false),
+    };
+    ()
+}
+EOF
+assert_check_err "r1_p1_3_neg_l3_adt" "$TMP_DIR/r1_p1_3_neg_l3_adt.sdr" "local"
+
+cat > "$TMP_DIR/r1_p1_3_neg_l3_fiber_tuple.sdr" << 'EOF'
+effect Ask { def ask(): Int }
+def main(): Void = {
+    let c = local cell 10;
+    let pair = (local (x: Int) -> x + @c, 1);
+    let _ = match {
+        let (f, _) = pair;
+        f(Ask.ask())
+    } {
+        x -> x,
+        effect Ask.ask(), k -> resumeWith(k, 5),
+    };
+    ()
+}
+EOF
+assert_check_err "r1_p1_3_neg_l3_fiber_tuple" "$TMP_DIR/r1_p1_3_neg_l3_fiber_tuple.sdr" "Layer 3"
+
+# P1-4: `multi k` CPS downgrade for `ErCps` `TmLet` rhs (`local cell (if (Amb.choose()) ...)`)
+# and nested `Some(local closure)` / `Some(local Adt)` without stack corruption or SIGBUS.
+cat > "$TMP_DIR/r1_p1_4_multi_cps_downgrade.sdr" << 'EOF'
+use std.option.{Some, None}
+use std.str.intToStr
+effect Amb { def choose(): Bool }
+data Pair { Pair { a: Int, b: Int } }
+
+def main(): Void = {
+    let r1 = match {
+        let c = local cell (if (Amb.choose()) 10 else 20);
+        let d = if (Amb.choose()) 1 else 2;
+        c <- @c + d;
+        @c
+    } {
+        x -> x,
+        effect Amb.choose(), multi k -> resumeWith(k, true) + resumeWith(k, false),
+    };
+    let r2 = match {
+        let base = local cell 5;
+        let opt = Some(local (x: Int) -> x + @base);
+        let v = if (Amb.choose()) 10 else 20;
+        base <- @base + 1;
+        match opt {
+            Some(f) -> f(v),
+            None -> 0,
+        }
+    } {
+        x -> x,
+        effect Amb.choose(), multi k -> resumeWith(k, true) + resumeWith(k, false),
+    };
+    let r3 = match {
+        let optP = Some(local Pair { a: 3, b: 4 });
+        let mult = if (Amb.choose()) 2 else 5;
+        match optP {
+            Some(Pair { a, b }) -> (a + b) * mult,
+            None -> 0,
+        }
+    } {
+        x -> x,
+        effect Amb.choose(), multi k -> resumeWith(k, true) + resumeWith(k, false),
+    };
+    printLn(intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3))
+}
+EOF
+"$SIDRA_BIN" build -O2 --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r1_p1_4$EXE_EXT" "$TMP_DIR/r1_p1_4_multi_cps_downgrade.sdr"
+R1_P1_4_NATIVE="$("$TMP_DIR/r1_p1_4$EXE_EXT")"
+R1_P1_4_INTERP="$("$SIDRA_BIN" eval --no-project --no-cache - < "$TMP_DIR/r1_p1_4_multi_cps_downgrade.sdr")"
+assert_eq "r1_p1_4_native_eq_interp" "$R1_P1_4_INTERP" "$R1_P1_4_NATIVE"
+assert_eq "r1_p1_4_expected" "68|43|49" "$R1_P1_4_NATIVE"
+
+# P1-5: Pattern exhaustiveness strips `$Mode` on `local` tuples and `local` ADTs
+cat > "$TMP_DIR/r1_p1_5_exhaust_local.sdr" << 'EOF'
+use sys.ffi.{byteAt, setByte}
+use std.str.intToStr
+data Box { Box { x: Int, y: String } }
+
+def main(): Void = {
+    let pair = (local stackBytes(64), 1);
+    let (p, n) = pair;
+    setByte(p, 0, 40);
+    let b = local Box { x: 1, y: "a" };
+    let v = match b {
+        Box { x, y } -> x + n + byteAt(p, 0),
+    };
+    printLn(intToStr(v))
+}
+EOF
+assert_check_ok "r1_p1_5_check" "$TMP_DIR/r1_p1_5_exhaust_local.sdr"
+"$SIDRA_BIN" build -O2 --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r1_p1_5$EXE_EXT" "$TMP_DIR/r1_p1_5_exhaust_local.sdr"
+assert_eq "r1_p1_5_native" "42" "$("$TMP_DIR/r1_p1_5$EXE_EXT")"
+
+# P1-6: LLVM `local cell` exact `lifetime.start/end` size (`i32` -> 4, `Bool` -> 1) and no unpaired start in arg position
+cat > "$TMP_DIR/r1_p1_6_local_cell_lt.sdr" << 'EOF'
+use std.str.intToStr
+
+pub def bumpLocalCell(c: local (Cell Int), d: Int): Int = {
+    c <- @c + d;
+    @c
+}
+
+pub def testSmallCells(): Int = {
+    let ci = local cell 1i32;
+    let cb = local cell true;
+    ci <- @ci + 40i32;
+    let base = i32ToInt(@ci);
+    if (@cb) base + 1 else base
+}
+
+pub def testArgCell(d: Int): Int = bumpLocalCell(local cell 37, d)
+
+pub def testBoundaryCell(early: Bool): Int = boundary done {
+    let c = local cell 10;
+    c <- @c + 32;
+    if (early) exit done @c;
+    @c + 100
+}
+
+def main(): Void =
+    printLn(intToStr(testSmallCells()) + "|" + intToStr(testArgCell(5)) + "|" + intToStr(testBoundaryCell(true)))
+EOF
+"$SIDRA_BIN" -O0 -e --no-cache -o "$TMP_DIR/r1_p1_6.ll" "$TMP_DIR/r1_p1_6_local_cell_lt.sdr"
+"$PYTHON" - "$TMP_DIR/r1_p1_6.ll" << 'PY'
+import re, sys
+ir = open(sys.argv[1]).read()
+
+def extract_fn(name):
+    m = re.search(rf'define\b[^@]*@[^\s(]*{re.escape(name)}[^\s(]*\([^)]*\)[^{{]*\{{(.*?)^\}}', ir, re.S | re.M)
+    assert m, f"missing function {name}"
+    return m.group(1)
+
+small = extract_fn("testSmallCells")
+assert "alloca i32" in small, f"expected alloca i32 in testSmallCells:\n{small}"
+assert "alloca i1" in small, f"expected alloca i1 in testSmallCells:\n{small}"
+assert "llvm.lifetime.start.p0(i64 4," in small, f"expected i64 4 lifetime.start for i32 cell:\n{small}"
+assert "llvm.lifetime.end.p0(i64 4," in small, f"expected i64 4 lifetime.end for i32 cell:\n{small}"
+assert "llvm.lifetime.start.p0(i64 1," in small, f"expected i64 1 lifetime.start for i1 cell:\n{small}"
+assert "llvm.lifetime.end.p0(i64 1," in small, f"expected i64 1 lifetime.end for i1 cell:\n{small}"
+assert "llvm.lifetime.start.p0(i64 8," not in small, f"unexpected oversized i64 8 lifetime.start in testSmallCells:\n{small}"
+
+arg_fn = extract_fn("testArgCell")
+starts = arg_fn.count("llvm.lifetime.start.p0")
+ends = arg_fn.count("llvm.lifetime.end.p0")
+assert starts == ends, f"unpaired lifetime markers in testArgCell: starts={starts}, ends={ends}\n{arg_fn}"
+
+bnd_fn = extract_fn("testBoundaryCell")
+assert bnd_fn.count("llvm.lifetime.start.p0") >= 1 and bnd_fn.count("llvm.lifetime.end.p0") >= 2, \
+    f"expected paired lifetime.end on both normal and early-exit paths in testBoundaryCell:\n{bnd_fn}"
+print("PASS [r1_p1_6_ir_lifetime_exact_and_paired]")
+PY
+"$SIDRA_BIN" build -O2 --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r1_p1_6$EXE_EXT" "$TMP_DIR/r1_p1_6_local_cell_lt.sdr"
+assert_eq "r1_p1_6_native" "42|42|42" "$("$TMP_DIR/r1_p1_6$EXE_EXT")"
+
+# P2-1: `sidra check` matches `-e`/`build` on `multi k` + `local stackBytes`
+cat > "$TMP_DIR/r1_p2_1_neg_check_multi_sb.sdr" << 'EOF'
+use sys.ffi.{byteAt, setByte}
+effect Amb { def choose(): Bool }
+data Buf { Buf { p: Ptr, len: Int } }
+def main(): Void = {
+    let _ = match {
+        let b = Buf { p: local stackBytes(64), len: 64 };
+        setByte(b.p, 0, 1);
+        let x = if (Amb.choose()) 1 else 2;
+        byteAt(b.p, 0) + x
+    } {
+        x -> x,
+        effect Amb.choose(), multi k -> resumeWith(k, true) + resumeWith(k, false),
+    };
+    ()
+}
+EOF
+assert_check_err "r1_p2_1_check_rejects_multi_sb" "$TMP_DIR/r1_p2_1_neg_check_multi_sb.sdr" "multi k"
+
+cat > "$TMP_DIR/r1_p2_1_pos_check_after_multi_sb.sdr" << 'EOF'
+use sys.ffi.{byteAt, setByte}
+use std.str.intToStr
+effect Amb { def choose(): Bool }
+data Buf { Buf { p: Ptr, len: Int } }
+def main(): Void = {
+    let r = match {
+        let x = if (Amb.choose()) 10 else 20;
+        let b = Buf { p: local stackBytes(64), len: 64 };
+        setByte(b.p, 0, x);
+        byteAt(b.p, 0)
+    } {
+        x -> x,
+        effect Amb.choose(), multi k -> resumeWith(k, true) + resumeWith(k, false),
+    };
+    printLn(intToStr(r))
+}
+EOF
+assert_check_ok "r1_p2_1_check_allows_after_multi_sb" "$TMP_DIR/r1_p2_1_pos_check_after_multi_sb.sdr"
+"$SIDRA_BIN" build -O2 --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r1_p2_1_pos$EXE_EXT" "$TMP_DIR/r1_p2_1_pos_check_after_multi_sb.sdr"
+assert_eq "r1_p2_1_pos_native" "30" "$("$TMP_DIR/r1_p2_1_pos$EXE_EXT")"
+
+# P2-4: `old(f)` rejects `Int ->[local] Int`
+cat > "$TMP_DIR/r1_p2_4_neg_old_local_fn.sdr" << 'EOF'
+pub verified def badOldFn(f: Int ->[local] Int): Int
+    ensures r -> { let _ = old(f); r == 0 }
+= 0
+def main(): Void = ()
+EOF
+assert_check_err "r1_p2_4_neg_old_local_fn" "$TMP_DIR/r1_p2_4_neg_old_local_fn.sdr" "local"
+
 echo "All Wave 2a Send x local mode tests passed!"

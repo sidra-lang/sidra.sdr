@@ -17,7 +17,7 @@ use ast.{
     isModeVarName, isGlobalDefaultModeVarName, isEffVarName, freshSlotIsMode, freshSlotIsGlobalMode, freshSlotName, parseFreshTyVarSlot, parseCArrayLen, validateSimdArgsPartial,
     isOpaqueCapName, mkOpaqueCapType, extractRigDisplayName,
     kLocalModeTopDepth, isLocalModeName, localModeDepth, mkLocalModeAt, isKnownModeConName,
-    depthAllowsFlow, depthCanExitScope,
+    concreteModeToBits, modeWellFormed, modeLeq, depthAllowsFlow, depthCanExitScope, depthCrossesBarrier,
     modeJoinConcrete, isModeLocalType, mkModeType, splitModeType, hasExplicitMode, stripModeType,
     hasAnyTypeVar, materializeFreshVarsInType, materializeFreshVarsInConstraints,
     extractLabelTypeName, extractBoundaryLabelName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, sortUniqueStrings, assocLookup, forEachZip, tryZipForEach, typeToString, prettySymbolName, prettyType, formatEffRowBody, typesEqual,
@@ -1154,6 +1154,7 @@ pub data BoundaryScope {
         bsRetTy: Type,
         bsIsTierB: Bool,
         bsSpan: Span,
+        bsRegionDepth: Int,
     },
 }
 
@@ -2443,11 +2444,18 @@ def bindFreshVar(subst: TySubst, slot: Int, ty: Type, sp: Span): Result Void Str
     if (freshSlotIsMode(slot) && !isValidCapType(z)) {
         Err(typeErr(sp, "Cannot unify closure capability with value type '" + prettyType(normalizeDiagTypeVars(z)) + "'"))
     } else match z {
+        TyCon(ln) if (freshSlotIsGlobalMode(slot) && isLocalModeName(ln) && localModeDepth(ln) > 0) ->
+            Err(typeErr(sp, "local value cannot escape its lexical scope")),
         TyFresh(s2) ->
             if (slot == s2) Ok(())
             else if ((freshSlotIsMode(slot) && !freshSlotIsMode(s2)) || (freshSlotIsGlobalMode(slot) && !freshSlotIsGlobalMode(s2))) { substInsertSlot(subst, s2, TyFresh(slot)); Ok(()) }
             else { substInsertSlot(subst, slot, z); Ok(()) },
-        TyVar(v2) -> if (parseFreshTyVarSlot(v2) == slot) Ok(()) else { substInsertSlot(subst, slot, z); Ok(()) },
+        TyVar(v2) ->
+            if (parseFreshTyVarSlot(v2) == slot) Ok(())
+            else if (freshSlotIsGlobalMode(slot) && !isGlobalDefaultModeVarName(v2) && strLen(v2) > 0 && strByteAt(v2, 0) == 46) {
+                substInsert(subst, v2, TyFresh(slot));
+                Ok(())
+            } else { substInsertSlot(subst, slot, z); Ok(()) },
         _ ->
             if (occursInSlot(slot, z)) {
                 let (nv, nz) = normalizeDiagTypePair(TyFresh(slot), z);
@@ -2464,10 +2472,17 @@ def bindTypeVar(subst: TySubst, v: String, ty: Type, sp: Span): Result Void Stri
     if (isModeVarName(v) && !isValidCapType(z)) {
         Err(typeErr(sp, "Cannot unify closure capability with value type '" + prettyType(normalizeDiagTypeVars(z)) + "'"))
     } else match z {
-        TyVar(v2) -> if (v == v2) Ok(()) else { substInsert(subst, v, z); Ok(()) },
+        TyCon(ln) if (isGlobalDefaultModeVarName(v) && isLocalModeName(ln) && localModeDepth(ln) > 0) ->
+            Err(typeErr(sp, "local value cannot escape its lexical scope")),
+        TyVar(v2) ->
+            if (v == v2) Ok(())
+            else if (isGlobalDefaultModeVarName(v) && !isGlobalDefaultModeVarName(v2) && strLen(v2) > 0 && strByteAt(v2, 0) == 46) {
+                substInsert(subst, v2, TyVar(v));
+                Ok(())
+            } else { substInsert(subst, v, z); Ok(()) },
         TyFresh(s2) ->
             if (parseFreshTyVarSlot(v) == s2) Ok(())
-            else if (isModeVarName(v) && !freshSlotIsMode(s2)) { substInsertSlot(subst, s2, TyVar(v)); Ok(()) }
+            else if ((isModeVarName(v) && !freshSlotIsMode(s2)) || (isGlobalDefaultModeVarName(v) && !freshSlotIsGlobalMode(s2))) { substInsertSlot(subst, s2, TyVar(v)); Ok(()) }
             else { substInsert(subst, v, z); Ok(()) },
         _ ->
             if (occursIn(v, z)) {
@@ -3186,6 +3201,7 @@ def isScalarGlobalTypeRec(ctx: InferCtx, ty0: Type, visiting: Map String Bool, d
                     _ -> false,
                 },
             TyComp(TyComp(TyCon("Simd"), _), _) -> true,
+            TyFresh(slot) -> mapLen(ctx.subst.tsNumLitKind) > 0 && mapContains(ctx.subst.tsNumLitKind, slot),
             _ -> false,
         }
     }
@@ -3219,27 +3235,45 @@ pub def instantiateParamLocalDepth(ty: Type, depth: Int, isPos: Bool): Type =
         _ -> ty,
     }
 
+def checkModeNotLocalBeyond(ctx: InferCtx, m0: Type, maxDepth: Int, sp: Span): Result Void String = {
+    let zm = zonkType(ctx.subst, m0);
+    let bound = if (maxDepth <= 0) TyCon("$Local:0") else mkLocalModeAt(maxDepth);
+    let mDepth = match zm {
+        TyCon(mn) if (isLocalModeName(mn)) -> localModeDepth(mn),
+        _ -> 0,
+    };
+    if (mDepth > 0 && !depthCanExitScope(mDepth, if (maxDepth <= 0) 0 else maxDepth, false)) {
+        if (maxDepth <= 0) Err(typeErr(sp, "local value cannot escape its lexical scope"))
+        else Err(typeErr(sp, "local value cannot escape its inner lexical scope"))
+    } else {
+        flowCap(ctx, bound, zm, 1, sp)
+    }
+}
+
+/// Exhaustively checks all 7 `Type` constructors (no wildcard fallback) that no
+/// `local` value/mode escapes beyond `maxDepth`.
 pub def checkTypeNotLocalBeyond(ctx: InferCtx, ty0: Type, maxDepth: Int, sp: Span): Result Void String = {
     let z = zonkType(ctx.subst, ty0);
-    let bound = if (maxDepth <= 0) TyCon("$Local:0") else mkLocalModeAt(maxDepth);
     match z {
+        TyVoid -> Ok(()),
+        TyVar(vn) -> if (isModeVarName(vn)) checkModeNotLocalBeyond(ctx, z, maxDepth, sp) else Ok(()),
+        TyFresh(slot) -> if (freshSlotIsMode(slot)) checkModeNotLocalBeyond(ctx, z, maxDepth, sp) else Ok(()),
+        TyCon(mn) -> if (isLocalModeName(mn)) checkModeNotLocalBeyond(ctx, z, maxDepth, sp) else Ok(()),
         TyComp(TyComp(TyCon("$Mode"), m), inner) -> {
-            let isScalar = isScalarGlobalType(ctx, inner);
-            let mDepth = match m {
-                TyCon(mn) if (isLocalModeName(mn)) -> localModeDepth(mn),
-                _ -> 0,
-            };
-            if (isScalar) Ok(())
-            else if (mDepth > 0 && !depthCanExitScope(mDepth, if (maxDepth <= 0) 0 else maxDepth, false)) {
-                if (maxDepth <= 0) Err(typeErr(sp, "local value cannot escape its lexical scope"))
-                else Err(typeErr(sp, "local value cannot escape its inner lexical scope"))
-            } else {
-                flowCap(ctx, bound, m, 1, sp)?;
+            if (isScalarGlobalType(ctx, inner)) Ok(())
+            else {
+                checkModeNotLocalBeyond(ctx, m, maxDepth, sp)?;
                 checkTypeNotLocalBeyond(ctx, inner, maxDepth, sp)
             }
         },
+        TyComp(TyComp(TyCon("$EffCons"), _), _) -> Ok(()),
+        TyComp(base, arg) -> {
+            checkTypeNotLocalBeyond(ctx, base, maxDepth, sp)?;
+            if (isModeTypeArg(arg)) checkModeNotLocalBeyond(ctx, arg, maxDepth, sp)
+            else checkTypeNotLocalBeyond(ctx, arg, maxDepth, sp)
+        },
         TyArr(m, _, _, r) -> {
-            flowCap(ctx, bound, m, 1, sp)?;
+            checkModeNotLocalBeyond(ctx, m, maxDepth, sp)?;
             checkTypeNotLocalBeyond(ctx, r, maxDepth, sp)
         },
         TyTuple(es) -> {
@@ -3248,7 +3282,60 @@ pub def checkTypeNotLocalBeyond(ctx: InferCtx, ty0: Type, maxDepth: Int, sp: Spa
             };
             Ok(())
         },
-        _ -> Ok(()),
+    }
+}
+
+def checkL3BarrierMode(ctx: InferCtx, m0: Type, minAllowedDepth: Int, isScalar: Bool, sp: Span, vnm: String): Result Void String = {
+    let zm = zonkType(ctx.subst, m0);
+    let mDepth = match zm {
+        TyCon(mn) if (isLocalModeName(mn)) -> localModeDepth(mn),
+        _ -> 0,
+    };
+    if (depthCrossesBarrier(mDepth, minAllowedDepth, isScalar)) {
+        Err(formatSpanDiagHint(
+            "mode",
+            sp,
+            "local value '" + prettySymbolName(vnm) + "' cannot cross into a Layer 3 effect handler",
+            "Layer 3 effect handlers capture a resumable continuation that may outlive the outer stack frame; copy the data or use a Layer 1/2 handler"
+        ))
+    } else if (isModeTypeArg(zm)) {
+        flowCap(ctx, TyCon("$Global"), zm, 1, sp)
+    } else Ok(())
+}
+
+/// Exhaustively checks all 7 `Type` constructors (no wildcard fallback) that a
+/// captured outer value does not carry any `local` mode across a Layer 3 effect handler barrier.
+pub def checkL3BarrierCapture(ctx: InferCtx, ty0: Type, minAllowedDepth: Int, sp: Span, vnm: String): Result Void String = {
+    let z = zonkType(ctx.subst, ty0);
+    match z {
+        TyVoid -> Ok(()),
+        TyVar(vn) -> if (isModeVarName(vn)) checkL3BarrierMode(ctx, z, minAllowedDepth, false, sp, vnm) else Ok(()),
+        TyFresh(slot) -> if (freshSlotIsMode(slot)) checkL3BarrierMode(ctx, z, minAllowedDepth, false, sp, vnm) else Ok(()),
+        TyCon(mn) -> if (isLocalModeName(mn)) checkL3BarrierMode(ctx, z, minAllowedDepth, false, sp, vnm) else Ok(()),
+        TyComp(TyComp(TyCon("$Mode"), m), inner) -> {
+            let isScalar = isScalarGlobalType(ctx, inner);
+            if (isScalar) Ok(())
+            else {
+                checkL3BarrierMode(ctx, m, minAllowedDepth, false, sp, vnm)?;
+                checkL3BarrierCapture(ctx, inner, minAllowedDepth, sp, vnm)
+            }
+        },
+        TyComp(TyComp(TyCon("$EffCons"), _), _) -> Ok(()),
+        TyComp(base, arg) -> {
+            checkL3BarrierCapture(ctx, base, minAllowedDepth, sp, vnm)?;
+            if (isModeTypeArg(arg)) checkL3BarrierMode(ctx, arg, minAllowedDepth, false, sp, vnm)
+            else checkL3BarrierCapture(ctx, arg, minAllowedDepth, sp, vnm)
+        },
+        TyArr(m, _, _, r) -> {
+            checkL3BarrierMode(ctx, m, minAllowedDepth, false, sp, vnm)?;
+            checkL3BarrierCapture(ctx, r, minAllowedDepth, sp, vnm)
+        },
+        TyTuple(es) -> {
+            for e in es {
+                let _ = checkL3BarrierCapture(ctx, e, minAllowedDepth, sp, vnm)?;
+            };
+            Ok(())
+        },
     }
 }
 
@@ -3292,8 +3379,14 @@ pub def flowCap(ctx: InferCtx, expected0: Type, actual0: Type, dir: Int, sp: Spa
                 TyVar(dn) if (isGlobalDefaultModeVarName(dn)) -> Err(typeErr(sp, "local value cannot escape its lexical scope")),
                 TyFresh(ds) if (freshSlotIsGlobalMode(ds)) -> Err(typeErr(sp, "local value cannot escape its lexical scope")),
                 TyCon(dn) if (isOpaqueCapName(dn)) ->
-                    if (strContains(dn, "Send")) Err(typeErr(sp, "local value cannot cross a 'Send' boundary (Send => global)"))
-                    else Err(typeErr(sp, "local value cannot escape its lexical scope")),
+                    match (concreteModeToBits(src), concreteModeToBits(dst)) {
+                        (Some(sb), Some(db)) if (modeWellFormed(sb) && modeWellFormed(db) && !modeLeq(sb, db)) ->
+                            if (db.mbSend) Err(typeErr(sp, "local value cannot cross a 'Send' boundary (Send => global)"))
+                            else Err(typeErr(sp, "local value cannot escape its lexical scope")),
+                        _ ->
+                            if (strContains(dn, "Send")) Err(typeErr(sp, "local value cannot cross a 'Send' boundary (Send => global)"))
+                            else Err(typeErr(sp, "local value cannot escape its lexical scope")),
+                    },
                 _ ->
                     if (!isValidCapType(dst)) unifyTypes(ctx.subst, zExp, zAct, sp)
                     else {

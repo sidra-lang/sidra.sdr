@@ -20,7 +20,7 @@ use ast.{
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, tyEffEmpty, mkEffCons, isEffEmptyType,
     isModeVarName, isGlobalDefaultModeVarName, isEffVarName, freshSlotIsMode, freshSlotName, parseFreshTyVarSlot, parseCArrayLen, parseSimdShape,
     isOpaqueCapName, mkOpaqueCapType, hasAnyTypeVar, isSkolemTypeName,
-    isLocalModeName, localModeDepth, mkLocalModeAt, modeJoinConcrete, isModeLocalType,
+    isLocalModeName, localModeDepth, mkLocalModeAt, modeJoinConcrete, modeCaptureCombineConcrete, isModeLocalType, typeContainsConcreteLocal,
     mkModeType, splitModeType, hasExplicitMode, stripModeType,
     composeTypes, ftvOrdered, listContainsStr, addUniqueStr, sortUniqueStrings, assocLookup, boundMapIsBound, findStrIndex, forEachZip, tryZipForEach, typeToString, prettySymbolName, prettyType, formatEffRowBody, typesEqual, TyEqPolicy, typesEqualWith, typeListsEqualWith,
     ConstraintSpec,
@@ -2608,7 +2608,7 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                 } else match retAnnOpt {
                     Some(rt) -> {
                         let (ert, negCaps, posCaps) = expandTypeWithModeCollectCaps(ctx, rt, Nil, sp, None)?;
-                        if (isModeLocalType(ert)) {
+                        if (typeContainsConcreteLocal(ert)) {
                             Err(formatSpanDiagHint(
                                 "mode",
                                 sp,
@@ -2774,9 +2774,17 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
             };
             let captures = listRev(@frame.lfCapturesRev);
             let emittedCapTys: Map String Bool = mapNew();
+            let combinedConcreteCap = cell TyCon("$PureCap");
             forEach(captures, entry -> {
                 let (rawVty, csp, vnm) = entry;
                 let vty = zonkType(ctx.subst, rawVty);
+                match splitModeType(vty) {
+                    (Some(vm), _) -> combinedConcreteCap <- modeCaptureCombineConcrete(@combinedConcreteCap, vm),
+                    _ -> match vty {
+                        TyArr(am, _, _, _) -> combinedConcreteCap <- modeCaptureCombineConcrete(@combinedConcreteCap, am),
+                        _ -> (),
+                    },
+                };
                 let tk = typeIdentityKey(vty);
                 if (!mapContains(emittedCapTys, tk)) {
                     mapInsert(emittedCapTys, tk, true);
@@ -2790,6 +2798,9 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                     }, @ctx.wanted)
                 }
             });
+            if (isModeLocalType(@combinedConcreteCap)) {
+                flowCap(ctx, modeVar, @combinedConcreteCap, 1, sp)?
+            };
             let fnTy = TyArr(
                 zonkType(ctx.subst, modeVar),
                 zonkType(ctx.subst, bodyEff),
@@ -4123,16 +4134,17 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                     None -> freshVar(ctx),
                 };
                 let savedScopes = @ctx.boundaryScopes;
+                let savedRegDepth = @ctx.regionDepth;
                 let scope = BoundaryScope {
                     bsLabel: lbl,
                     bsEffId: effId,
                     bsRetTy: retTy,
                     bsIsTierB: isTierB,
                     bsSpan: sp,
+                    bsRegionDepth: savedRegDepth,
                 };
                 ctx.boundaryScopes <- Cons(scope, savedScopes);
                 if (!isTierB) {
-                    let savedRegDepth = @ctx.regionDepth;
                     ctx.regionDepth <- savedRegDepth + 1;
                     let ibRes = inferFormExpected(ctx, env, body, Some(retTy));
                     ctx.regionDepth <- savedRegDepth;
@@ -4183,7 +4195,6 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                     };
                     let outerEff = @ctx.curEffRow;
                     let innerEff = freshEffVar(ctx);
-                    let savedRegDepth = @ctx.regionDepth;
                     ctx.regionDepth <- savedRegDepth + 1;
                     ctx.curEffRow <- innerEff;
                     ctx.inLoop <- false;
@@ -4237,6 +4248,7 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                     },
                 Some(bs) -> {
                     let iv = inferFormExpected(ctx, env, val, Some(bs.bsRetTy))?;
+                    checkTypeNotLocalBeyond(ctx, schemeBody(iv.ty), bs.bsRegionDepth, iv.pos)?;
                     flowTypesWithOrigin(
                         ctx,
                         bs.bsRetTy,
@@ -5033,39 +5045,42 @@ def findMissingPattern(ctx: InferCtx, matrix: List (List Pattern), tys: List Typ
         Nil -> Some("_"),
         _ -> None,
     },
-    Cons(firstTy, restTys) -> match matrix {
-        Nil -> Some("_"),
-        _ ->
-            if (allFirstColWild(matrix)) findMissingPattern(ctx, peelFirstCol(matrix), restTys)
-            else if (match firstTy { TyTuple(_) -> false, _ -> typeContainsError(firstTy) })
-                findMissingPattern(ctx, peelFirstCol(matrix), restTys)
-            else match firstTy {
-                TyVoid ->
-                    match findMissingPattern(ctx, specializeLitMatrix(matrix, LitUnit), restTys) {
-                        Some(_) -> Some("()"),
-                        None -> None,
+    Cons(firstTy0, restTys) -> {
+        let firstTy = stripModeType(firstTy0);
+        match matrix {
+            Nil -> Some("_"),
+            _ ->
+                if (allFirstColWild(matrix)) findMissingPattern(ctx, peelFirstCol(matrix), restTys)
+                else if (match firstTy { TyTuple(_) -> false, _ -> typeContainsError(firstTy) })
+                    findMissingPattern(ctx, peelFirstCol(matrix), restTys)
+                else match firstTy {
+                    TyVoid ->
+                        match findMissingPattern(ctx, specializeLitMatrix(matrix, LitUnit), restTys) {
+                            Some(_) -> Some("()"),
+                            None -> None,
+                        },
+                    TyTuple(elemTys) -> {
+                        let k = listLen(elemTys);
+                        findMissingPattern(ctx, specializeTupleMatrix(matrix, k), listAppend(elemTys, restTys))
                     },
-                TyTuple(elemTys) -> {
-                    let k = listLen(elemTys);
-                    findMissingPattern(ctx, specializeTupleMatrix(matrix, k), listAppend(elemTys, restTys))
-                },
-                TyCon("Bool") -> {
-                    match checkBoolBranch(ctx, matrix, true, restTys) {
-                        Some(w) -> Some(w),
-                        None -> checkBoolBranch(ctx, matrix, false, restTys),
-                    }
-                },
-                _ -> match ctxDecomposeAdtType(ctx, firstTy) {
-                    Some((adtName, typeArgs)) -> match ctxGetAdt(ctx, adtName) {
-                        Some(ainfo) -> {
-                            let sub = buildPairMap(ainfo.typeParams, typeArgs);
-                            checkAdtExhaustive(ctx, matrix, ainfo.variants, sub, restTys)
+                    TyCon("Bool") -> {
+                        match checkBoolBranch(ctx, matrix, true, restTys) {
+                            Some(w) -> Some(w),
+                            None -> checkBoolBranch(ctx, matrix, false, restTys),
+                        }
+                    },
+                    _ -> match ctxDecomposeAdtType(ctx, firstTy) {
+                        Some((adtName, typeArgs)) -> match ctxGetAdt(ctx, adtName) {
+                            Some(ainfo) -> {
+                                let sub = buildPairMap(ainfo.typeParams, typeArgs);
+                                checkAdtExhaustive(ctx, matrix, ainfo.variants, sub, restTys)
+                            },
+                            None -> checkWildFallback(ctx, matrix, restTys),
                         },
                         None -> checkWildFallback(ctx, matrix, restTys),
                     },
-                    None -> checkWildFallback(ctx, matrix, restTys),
                 },
-            },
+        }
     },
 }
 
@@ -5104,7 +5119,8 @@ def isPatternRowUseful(ctx: InferCtx, matrix: List (List Pattern), row: List Pat
         _ -> match (row, tys) {
             (Nil, _) -> false,
             (_, Nil) -> false,
-            (Cons(q0, qRest), Cons(firstTy, restTys)) ->
+            (Cons(q0, qRest), Cons(firstTy0, restTys)) -> {
+                let firstTy = stripModeType(firstTy0);
                 if (match firstTy { TyTuple(_) -> false, _ -> typeContainsError(firstTy) })
                     isPatternRowUseful(ctx, peelFirstCol(matrix), qRest, restTys)
                 else match q0 {
@@ -5184,7 +5200,8 @@ def isPatternRowUseful(ctx: InferCtx, matrix: List (List Pattern), row: List Pat
                             },
                         },
                     _ -> true,
-                },
+                }
+            },
         },
     }
 
@@ -5264,7 +5281,7 @@ def checkExhaustivenessInForm(ctx: InferCtx, f: Form): Result Void String = matc
             };
             checkExhaustivenessInForm(ctx, a.body)
         }?; }; () };
-        let scrutZ = zonkType(ctx.subst, schemeBody(scrut.ty));
+        let scrutZ = stripModeType(zonkType(ctx.subst, schemeBody(scrut.ty)));
         if (!typeHasNonErrorTarget(scrutZ)) Ok(())
         else match findMissingPattern(ctx, listRev(@matrixRev), [scrutZ]) {
             Some(missing) -> match scrut.node {
@@ -5299,7 +5316,7 @@ def checkExhaustivenessInForm(ctx: InferCtx, f: Form): Result Void String = matc
         match arms {
             Nil -> Ok(()),
             _ -> {
-                let scrutZ = zonkType(ctx.subst, schemeBody(scrut.ty));
+                let scrutZ = stripModeType(zonkType(ctx.subst, schemeBody(scrut.ty)));
                 if (!typeHasNonErrorTarget(scrutZ)) Ok(())
                 else match findMissingPattern(ctx, listRev(@matrixRev), [scrutZ]) {
                     Some(missing) -> Err(typeErr(f.pos, "Non-exhaustive pattern match; missing case: " + missing)),
@@ -6048,8 +6065,17 @@ def checkContractExprCtx(
                 )),
                 PmEnsures(ensBind, false) -> match args {
                     Cons(arg0, Nil) -> {
-                        checkOldArgScope(env, entryVars, ensBind, bound, f.pos, arg0)?;
-                        checkContractExprCtx(env, entryVars, PmEnsures(ensBind, true), bound, arg0)
+                        let argZ = zonkType(env.peCtx.subst, schemeBody(arg0.ty));
+                        if (typeContainsConcreteLocal(argZ)) {
+                            Err(formatSpanDiagHint(
+                                "Contract error", f.pos,
+                                "`old(...)` cannot snapshot a non-copyable `local` value of type `" + prettyType(normalizeDiagTypeVars(argZ)) + "`",
+                                "read a copyable scalar field or dereference (`old(@c)`) inside `old(...)` instead"
+                            ))
+                        } else {
+                            checkOldArgScope(env, entryVars, ensBind, bound, f.pos, arg0)?;
+                            checkContractExprCtx(env, entryVars, PmEnsures(ensBind, true), bound, arg0)
+                        }
                     },
                     _ -> Err(formatSpanDiag("Contract error", f.pos, "`old(...)` expects exactly 1 argument")),
                 },
