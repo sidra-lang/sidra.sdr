@@ -449,6 +449,7 @@ def main(): Void = printLn(intToStr(runPureL1()))
 EOF
 
 "$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e "$TMP_DIR/t03_pure_l1_ir.sdr" -o "$TMP_DIR/t03_pure_l1.ll"
+CC="$CC" HOST_CC_TARGET="$HOST_CC_TARGET" TMP_DIR="$TMP_DIR" sh "$(dirname "$0")/verify_ir.sh" "$TMP_DIR/t03_pure_l1.ll"
 if grep -Eq 'EffRes|EffSlot|\$eff\$' "$TMP_DIR/t03_pure_l1.ll"; then
     echo "FAIL [t03_pure_l1_zero_effres]: found EffRes/EffSlot in pure L1 LLVM IR!" >&2
     grep -En 'EffRes|EffSlot|\$eff\$' "$TMP_DIR/t03_pure_l1.ll" | head -n 10 >&2

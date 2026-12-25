@@ -171,7 +171,8 @@ use verify.solver.{
     EnsClause,
     FnSpec,
     ObResult,
-    ObProved, ObFailed, ObUnknown, obStatusStr, obVerdictStr,
+    ObProved, ObProvedBounded, ObFailed, ObUnknown, obStatusStr, obVerdictStr,
+    boundAdtCanUnfoldRec, boundAdtFinalStatus, boundAdtCallDecision,
     SymState,
     JoinIncoming,
     JoinVerifyKind,
@@ -213,8 +214,7 @@ use verify.solver.{
     isMapType,
     mapKeyTypeOf,
     mapValTypeOf,
-    isModeledMapKeySort,
-    encodeMapKeyExpr,
+    mapKeyReprSort,
     isMutableContainerType,
     vecMaxCapBv,
     mapMaxEntriesBv,
@@ -227,6 +227,9 @@ use verify.solver.{
     stAddCompleteStr,
     stWithCompleteStrs,
     unionCompleteStrs,
+    stAddStrLit,
+    stWithStrKeyMeta,
+    unionStrLitVals,
     stWithHeapFrom,
     stWithHeapCellsArrs,
     stWithContainerHeap,
@@ -265,6 +268,12 @@ use verify.analysis.{
     analyzeCalls,
     scanEffectsInTerm,
     isModeledValueType,
+    isAdtTypeRecursive,
+    isTypeRegularForBounded,
+    typeContainsAnyRecOrNonRegularAdt,
+    registerBoundedInputAdtSym,
+    typeReachesTypeKey,
+    adtTypeKeyFor,
     smtRepSortForType,
     addTypeRangeInvariants,
     guardImplies,
@@ -294,6 +303,10 @@ use verify.analysis.{
     newVerifyPathMatcher,
     registerStructFieldUserVars,
     canonStdlibVecMapOp,
+    smtStrEqExtExpr,
+    ctxMapKeyRepr,
+    encodeMapKey,
+    liftBranchStrMapKeys,
     isModeledVecMapAllocOp,
     isModeledVecMapReadOp,
     isModeledVecMapMutOp,
@@ -343,6 +356,7 @@ def newVerifyCtx(
     timeoutMs: Int,
     checkImplicit: Bool,
     floatModel: FloatModel,
+    boundAdtDepth: Int,
     initErr: Option String
 ): VerifyCtx = {
     let (ctorTags, ctorAdt, ctorFtys, adtCounts, adtTps) = adtMaps;
@@ -365,6 +379,9 @@ def newVerifyCtx(
         vcSolver: session, vcTimeoutMs: if (timeoutMs < 100) 100 else timeoutMs,
         vcCheckImplicit: checkImplicit,
         vcFloatModel: floatModel,
+        vcBoundAdtDepth: boundAdtDepth,
+        vcUsedBoundedAdt: cell false,
+        vcAdtDepths: mapNew(),
         vcStrictEquivCalls: false,
         vcInAutoProbe: false,
         vcAutoSummaries: mapNew(),
@@ -391,6 +408,9 @@ def ctxWithAutoSummaries(ctx: VerifyCtx, autoSums: Map String AutoFnSummary): Ve
     vcActiveInvAdts: ctx.vcActiveInvAdts, vcJoins: ctx.vcJoins, vcLastJumped: ctx.vcLastJumped,
     vcSolver: ctx.vcSolver, vcTimeoutMs: ctx.vcTimeoutMs, vcCheckImplicit: ctx.vcCheckImplicit,
     vcFloatModel: ctx.vcFloatModel,
+    vcBoundAdtDepth: ctx.vcBoundAdtDepth,
+    vcUsedBoundedAdt: ctx.vcUsedBoundedAdt,
+    vcAdtDepths: ctx.vcAdtDepths,
     vcStrictEquivCalls: ctx.vcStrictEquivCalls,
     vcInAutoProbe: ctx.vcInAutoProbe, vcAutoSummaries: autoSums,
     vcNextSym: ctx.vcNextSym, vcSymTypes: ctx.vcSymTypes, vcHideUserVars: ctx.vcHideUserVars, vcPendingObsRev: ctx.vcPendingObsRev,
@@ -428,13 +448,104 @@ def hasIntraParamSlotAlias(slots: List (String, Int)): Bool = match slots {
         || hasIntraParamSlotAlias(rest),
 }
 
+def countStrInList(xs: List String, target: String): Int = {
+    let cnt = cell 0;
+    forEach(xs, s -> if (s == target) cnt <- @cnt + 1);
+    @cnt
+}
+
+def computeCompositeAdtDepth(ctx: VerifyCtx, resTy: Type, fields: List TaggedTerm, vs: List (Option String)): Option Int =
+    if (ctx.vcBoundAdtDepth <= 0) None
+    else if (isAdtTypeRecursive(ctx, resTy)) {
+        let tkey = adtTypeKeyFor(resTy);
+        let hasRec = cell false;
+        let allKnown = cell true;
+        let maxD = cell 0;
+        let fc = cell fields;
+        let vc = cell vs;
+        while (match (@fc, @vc) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+            match (@fc, @vc) {
+                (Cons(ft, rfc), Cons(fvOpt, rvc)) -> {
+                    let fty = schemeBody(ft.tscm);
+                    if (typeReachesTypeKey(ctx, fty, tkey)) {
+                        hasRec <- true;
+                        match fvOpt {
+                            Some(fSym) -> match mapGet(ctx.vcAdtDepths, fSym) {
+                                Some(fd) -> if (fd > @maxD) maxD <- fd,
+                                None -> allKnown <- false,
+                            },
+                            None -> allKnown <- false,
+                        }
+                    };
+                    fc <- rfc;
+                    vc <- rvc
+                },
+                _ -> (),
+            }
+        };
+        if (!@hasRec) Some(0)
+        else if (@allKnown) Some(1 + @maxD)
+        else None
+    } else if (typeContainsAnyRecOrNonRegularAdt(ctx, resTy)) {
+        // Transparent wrapper or tuple (e.g. `(Tree, Tree)` or `Option MyList`):
+        // preserve the maximum depth of recursive sub-values without incrementing.
+        let hasChild = cell false;
+        let allKnown = cell true;
+        let maxD = cell 0;
+        let fc = cell fields;
+        let vc = cell vs;
+        while (match (@fc, @vc) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+            match (@fc, @vc) {
+                (Cons(ft, rfc), Cons(fvOpt, rvc)) -> {
+                    let fty = schemeBody(ft.tscm);
+                    if (typeContainsAnyRecOrNonRegularAdt(ctx, fty)) {
+                        hasChild <- true;
+                        match fvOpt {
+                            Some(fSym) -> match mapGet(ctx.vcAdtDepths, fSym) {
+                                Some(fd) -> if (fd > @maxD) maxD <- fd,
+                                None -> allKnown <- false,
+                            },
+                            None -> allKnown <- false,
+                        }
+                    };
+                    fc <- rfc;
+                    vc <- rvc
+                },
+                _ -> (),
+            }
+        };
+        if (@hasChild && @allKnown) Some(@maxD) else None
+    } else None
+
+def computeJoinedAdtDepth(ctx: VerifyCtx, resTy: Type, syms: List String): Option Int =
+    if (ctx.vcBoundAdtDepth <= 0 || !typeContainsAnyRecOrNonRegularAdt(ctx, resTy)) None
+    else match syms {
+        Nil -> None,
+        _ -> {
+            let allKnown = cell true;
+            let maxD = cell 0;
+            forEach(syms, s -> match mapGet(ctx.vcAdtDepths, s) {
+                Some(d) -> if (d > @maxD) maxD <- d,
+                None -> allKnown <- false,
+            });
+            if (@allKnown) Some(@maxD) else None
+        },
+    }
+
 def evalConstructComposite(
     ctx: VerifyCtx, st: SymState, prefix: String, tag: Int,
-    fields: List TaggedTerm, emitObs: Bool
+    resTy: Type, fields: List TaggedTerm, emitObs: Bool
 ): (SymState, Option String) = {
     let (st1, vs) = evalArgs(ctx, st, fields, emitObs, false);
     let sym = freshSym(ctx, prefix);
     let tagBv = bvLitForBits(tag, 32);
+    if (ctx.vcBoundAdtDepth > 0 && typeContainsAnyRecOrNonRegularAdt(ctx, resTy)) {
+        mapInsert(ctx.vcSymTypes, sym, resTy);
+        forEach(computeCompositeAdtDepth(ctx, resTy, fields, vs), d -> {
+            mapInsert(ctx.vcAdtDepths, sym, d);
+            if (isAdtTypeRecursive(ctx, resTy)) ctx.vcUsedBoundedAdt <- true
+        })
+    };
     let st2 = stWithData(
         st1,
         Cons(SmtDeclConst(sym, SmtBv(32)), st1.stDecls),
@@ -859,16 +970,6 @@ def shareScalar(
     _ -> (st, value),
 }
 
-def isEmptyStrLit(t: TaggedTerm): Bool = match t.tnode {
-    TmLit(LitStr(s)) -> strLen(s) == 0,
-    _ -> false,
-}
-
-def hasStrLitLenFact(path: List String, h: String): Bool = {
-    let prefix = "(= ((_ zero_extend 1) (__uf_strLen " + h + ")) (_ bv";
-    any(path, p -> strStartsWith(p, prefix))
-}
-
 def smtStrEqExpr(
     ctx: VerifyCtx,
     st: SymState,
@@ -879,30 +980,12 @@ def smtStrEqExpr(
     isEq: Bool
 ): (SymState, Option String) = {
     let wrapNe = (e: String) -> if (isEq) e else "(not " + e + ")";
-    let emptyL = isEmptyStrLit(l);
-    let emptyR = isEmptyStrLit(r);
-    if (ls == rs) {
-        (st, Some(if (isEq) "true" else "false"))
-    } else if (emptyL || emptyR) {
-        let h = if (emptyL) rs else ls;
-        if (isCompleteStr(st, h) || hasStrLitLenFact(st.stPath, h)) {
-            let eqZero = "(= ((_ zero_extend 1) (__uf_strLen " + h + ")) #x0000000000000000)";
-            (stWithDecls(st, ensureStrLenDecl(st.stDecls)), Some(wrapNe(eqZero)))
-        } else {
-            (st, None)
-        }
-    } else if (!isCompleteStr(st, ls) || !isCompleteStr(st, rs)) {
-        // Sound per-handle over-approximation: when either side lacks complete
-        // byte axioms (e.g. >64B literal, unmodeled callee return like intToStr/strTrim,
-        // f"..." interpolation, or quantifier-body concat/slice), fail closed to
-        // unmodeled_expr rather than emitting extensional equality that could refute.
-        (st, None)
-    } else {
-        let qi = freshSym(ctx, "str_eq_i");
-        let lLen = "((_ zero_extend 1) (__uf_strLen " + ls + "))";
-        let rLen = "((_ zero_extend 1) (__uf_strLen " + rs + "))";
-        let extEq = "(and (= " + lLen + " " + rLen + ") (forall ((" + qi + " (_ BitVec 64))) (=> (and (bvsge " + qi + " #x0000000000000000) (bvslt " + qi + " " + lLen + ")) (= (__uf_strByteAt " + ls + " " + qi + ") (__uf_strByteAt " + rs + " " + qi + ")))))";
-        (stWithDecls(st, ensureStrByteAtDecl(st.stDecls)), Some(wrapNe(extEq)))
+    let (st1, eqOpt) = smtStrEqExtExpr(ctx, st, ls, rs);
+    match eqOpt {
+        Some("true") -> (st1, Some(if (isEq) "true" else "false")),
+        Some("false") -> (st1, Some(if (isEq) "false" else "true")),
+        Some(e) -> (st1, Some(wrapNe(e))),
+        None -> (st1, None),
     }
 }
 
@@ -957,7 +1040,8 @@ def evalTermNode(ctx: VerifyCtx, st: SymState, t: TaggedTerm, emitObs: Bool): (S
             };
             let st1 = stWithDeclsAndPath(st, decls1, @pathAcc);
             let st2 = if (lenN <= 64) stAddCompleteStr(st1, h) else st1;
-            (st2, Some(h))
+            let st3 = stAddStrLit(st2, h, litS);
+            (st3, Some(h))
         },
         TmLit(_) -> (st, None),
         TmVar(v) -> match assocLookup(st.stVars, v) {
@@ -1049,8 +1133,8 @@ def evalTermNode(ctx: VerifyCtx, st: SymState, t: TaggedTerm, emitObs: Bool): (S
                 },
             }
         },
-        TmTuple(es) -> evalConstructComposite(ctx, st, "tup", 0, es, emitObs),
-        TmMakeData(_, tag, fs, _, _) -> evalConstructComposite(ctx, st, "adt", tag, fs, emitObs),
+        TmTuple(es) -> evalConstructComposite(ctx, st, "tup", 0, schemeBody(t.tscm), es, emitObs),
+        TmMakeData(_, tag, fs, _, _) -> evalConstructComposite(ctx, st, "adt", tag, schemeBody(t.tscm), fs, emitObs),
         TmGetTag(e) -> {
             let (st1, ev) = evalTerm(ctx, st, e, emitObs);
             match ev {
@@ -1322,7 +1406,11 @@ def evalIf(
             let (stThenOut, tv) = evalTerm(ctx, stThenIn, th, emitObs);
             let thenJumped = @ctx.vcLastJumped;
             ctx.vcLastJumped <- false;
-            let stElseIn = stWithHeapFrom(stThenOut, st1, st1.stVars, stThenOut.stDecls, Cons(smtNot(cs), st1.stPath));
+            let stElseIn = stWithStrKeyMeta(
+                stWithHeapFrom(stThenOut, st1, st1.stVars, stThenOut.stDecls, Cons(smtNot(cs), st1.stPath)),
+                st1.stStrLitVals,
+                st1.stStrMapKeys
+            );
             let (stElseOut, ev) = evalTerm(ctx, stElseIn, el, emitObs);
             let elseJumped = @ctx.vcLastJumped;
             if (thenJumped && elseJumped) {
@@ -1333,7 +1421,11 @@ def evalIf(
                 (stElseOut, ev)
             } else if (elseJumped) {
                 ctx.vcLastJumped <- false;
-                let stKeep = stWithHeapFrom(stElseOut, stThenOut, st1.stVars, stElseOut.stDecls, stThenOut.stPath);
+                let stKeep = stWithStrKeyMeta(
+                    stWithHeapFrom(stElseOut, stThenOut, st1.stVars, stElseOut.stDecls, stThenOut.stPath),
+                    stThenOut.stStrLitVals,
+                    stThenOut.stStrMapKeys
+                );
                 (stKeep, tv)
             } else {
             ctx.vcLastJumped <- false;
@@ -1360,7 +1452,19 @@ def evalIf(
 
             let stMergedBase = stWithHeapFrom(stElseOut, st1, st1.stVars, stElseOut.stDecls, mergedPath);
             let stMerged0 = stWithHeapCellsArrs(stMergedBase, stElseOut.stDecls, mergedCells, mergedArrs, mergedPath, stElseOut.stUserVars);
-            let stMerged = stWithContainerHeap(stMerged0, stElseOut.stDecls, mergedLens, mergedArrs, mergedDoms, mergedPath);
+            let stMerged1 = stWithContainerHeap(stMerged0, stElseOut.stDecls, mergedLens, mergedArrs, mergedDoms, mergedPath);
+            let stMerged2 = stWithCompleteStrs(stMerged1, unionCompleteStrs(stThenOut.stCompleteStrs, stElseOut.stCompleteStrs));
+            let stMergedLit = stWithStrKeyMeta(
+                stMerged2,
+                unionStrLitVals(stThenOut.stStrLitVals, stElseOut.stStrLitVals),
+                st1.stStrMapKeys
+            );
+            let stMerged = liftBranchStrMapKeys(
+                ctx,
+                stMergedLit,
+                st1.stStrMapKeys,
+                unionCompleteStrs(stThenOut.stStrMapKeys, stElseOut.stStrMapKeys)
+            );
             let isBoolRes = match resTy { TyCon("Bool") -> true, _ -> false };
             match (tv, ev) {
                 (Some(ts), Some(es)) ->
@@ -1376,6 +1480,10 @@ def evalIf(
                     } else if (isPureSmtIteType(ctx, resTy)) (stMerged, Some("(ite " + cs + " " + ts + " " + es + ")"))
                     else if (!inQuantifier(ctx) && isModeledValueType(ctx, resTy, Nil)) {
                         let dstSym = freshSym(ctx, "ite_comp");
+                        if (ctx.vcBoundAdtDepth > 0 && typeContainsAnyRecOrNonRegularAdt(ctx, resTy)) {
+                            mapInsert(ctx.vcSymTypes, dstSym, resTy);
+                            forEach(computeJoinedAdtDepth(ctx, resTy, [ts, es]), d -> mapInsert(ctx.vcAdtDepths, dstSym, d))
+                        };
                         let decls0 = Cons(SmtDeclConst(dstSym, SmtBv(32)), stMerged.stDecls);
                         let (decls1, path1c) = addTypeRangeInvariants(ctx, dstSym, resTy, decls0, stMerged.stPath);
                         let stC0 = stWithDeclsAndPath(stMerged, decls1, path1c);
@@ -1460,13 +1568,29 @@ def evalMatch(
         };
     let armResultsRev: Cell (List (Option String, Option String, Option String)) = cell Nil;
     let liveArmsRev: Cell (List (SymState, Option String, Option String)) = cell Nil;
+    let armCompleteStrs: Cell (List String) = cell st1.stCompleteStrs;
+    let armLitVals: Cell (List (String, String)) = cell st1.stStrLitVals;
+    let armStrKeys: Cell (List String) = cell st1.stStrMapKeys;
     let anyMut = cell false;
 
     forEach(arms, (arm: CoreArm) -> {
         let mSt = @metaSt;
-        let armBase0 = stWithHeapFrom(mSt, st1, st1.stVars, mSt.stDecls, listAppend(@prevNegs, @guardPath));
+        let armBase0 = stWithStrKeyMeta(
+            stWithHeapFrom(mSt, st1, st1.stVars, mSt.stDecls, listAppend(@prevNegs, @guardPath)),
+            st1.stStrLitVals,
+            st1.stStrMapKeys
+        );
         let armBase = stWithHeapCellsArrs(armBase0, mSt.stDecls, @curCells, @curArrMems, armBase0.stPath, mSt.stUserVars);
+        let patBaseLen = listLen(armBase.stPath);
         let (stPat, patCondOpt) = bindPatternInSym(ctx, armBase, arm.caPat, scrutVal, scrutTy);
+        let patDead = ctx.vcBoundAdtDepth > 0 && patCondOpt == Some("false");
+        if (patDead) {
+            metaSt <- stPat
+        } else {
+        let patAdded = listLen(stPat.stPath) - patBaseLen;
+        if (patAdded > 0) {
+            guardPath <- prependGuardedPrefix(stPat.stPath, patAdded, "true", @guardPath)
+        };
         let stAfterPat = match patCondOpt {
             Some("true") -> stPat,
             Some(pc) -> stWithPath(stPat, pc),
@@ -1527,6 +1651,9 @@ def evalMatch(
             metaSt <- stBodyOut;
             if (!armJumped) {
                 liveArmsRev <- Cons((stBodyOut, reachCondOpt, bodyVal), @liveArmsRev);
+                armCompleteStrs <- unionCompleteStrs(@armCompleteStrs, stBodyOut.stCompleteStrs);
+                armLitVals <- unionStrLitVals(@armLitVals, stBodyOut.stStrLitVals);
+                armStrKeys <- unionCompleteStrs(@armStrKeys, stBodyOut.stStrMapKeys);
                 // Propagate branch-local facts (e.g. `let` equalities & callee `ensures`) guarded by arm reach condition
                 let extraCnt = listLen(stBodyOut.stPath) - armPrePathLen;
                 if (extraCnt > 0) {
@@ -1553,6 +1680,7 @@ def evalMatch(
             Some(fc) -> prevNegs <- Cons("(not " + fc + ")", @prevNegs),
             None -> hasUnknownPrev <- true,
         }
+        }
     });
 
     let finalMeta = @metaSt;
@@ -1563,12 +1691,24 @@ def evalMatch(
         },
         Cons((onlySt, _, onlyVal), Nil) -> {
             ctx.vcLastJumped <- false;
-            let stSingle = stWithHeapFrom(finalMeta, onlySt, st1.stVars, finalMeta.stDecls, onlySt.stPath);
+            let stSingle = stWithStrKeyMeta(
+                stWithHeapFrom(finalMeta, onlySt, st1.stVars, finalMeta.stDecls, onlySt.stPath),
+                onlySt.stStrLitVals,
+                onlySt.stStrMapKeys
+            );
             (stSingle, onlyVal)
         },
         _ -> {
     ctx.vcLastJumped <- false;
-    let stBaseOut = stWithHeapFrom(finalMeta, st1, st1.stVars, finalMeta.stDecls, listAppend(@bodyFacts, @guardPath));
+    let stBaseOutLit = stWithStrKeyMeta(
+        stWithCompleteStrs(
+            stWithHeapFrom(finalMeta, st1, st1.stVars, finalMeta.stDecls, listAppend(@bodyFacts, @guardPath)),
+            @armCompleteStrs
+        ),
+        @armLitVals,
+        st1.stStrMapKeys
+    );
+    let stBaseOut = liftBranchStrMapKeys(ctx, stBaseOutLit, st1.stStrMapKeys, @armStrKeys);
     let stOut0 =
         if (@anyMut) havocLocs(ctx, stBaseOut, assocKeysUnique(st1.stCells), assocKeysUnique(st1.stArrMems), "match")
         else stBaseOut;
@@ -1621,6 +1761,11 @@ def evalMatch(
         };
         if (allModeled) {
             let dstSym = freshSym(ctx, "match_comp");
+            let armSyms = listMap(armResults, ((_, _, vOpt)) -> match vOpt { Some(s) -> s, None -> "" });
+            if (ctx.vcBoundAdtDepth > 0 && typeContainsAnyRecOrNonRegularAdt(ctx, resTy)) {
+                mapInsert(ctx.vcSymTypes, dstSym, resTy);
+                forEach(computeJoinedAdtDepth(ctx, resTy, armSyms), d -> mapInsert(ctx.vcAdtDepths, dstSym, d))
+            };
             let decls0 = Cons(SmtDeclConst(dstSym, SmtBv(32)), stOut0.stDecls);
             let (decls1, path1) = addTypeRangeInvariants(ctx, dstSym, resTy, decls0, stOut0.stPath);
             let stMerged0 = foldl(armResults, stWithDeclsAndPath(stOut0, decls1, path1),
@@ -1629,7 +1774,6 @@ def evalMatch(
                     _ -> accSt,
                 }
             );
-            let armSyms = listMap(armResults, ((_, _, vOpt)) -> match vOpt { Some(s) -> s, None -> "" });
             let stMerged = propagateTrustedJoin(ctx, stMerged0, dstSym, armSyms, resTy);
             (stMerged, Some(dstSym))
         } else (stOut0, None)
@@ -1772,12 +1916,15 @@ def allocSymCell(
         stCells: assocSet(st1.stCells, loc, initSym),
         stLocSorts: assocSet(st1.stLocSorts, loc, eSort),
         stArrLens: st1.stArrLens, stArrMems: st1.stArrMems,
-        stVecLocs: st1.stVecLocs, stMapDoms: st1.stMapDoms, stMapKeySorts: st1.stMapKeySorts,
+        stVecLocs: st1.stVecLocs, stMapDoms: st1.stMapDoms,
+        stMapKeySorts: st1.stMapKeySorts, stMapKeyReprs: st1.stMapKeyReprs,
         stDataTags: st1.stDataTags, stDataCtorTags: st1.stDataCtorTags,
         stDataFields: st1.stDataFields,
         stPath: st1.stPath, stUserVars: st1.stUserVars,
         stTrustedOpaque: st1.stTrustedOpaque,
         stCompleteStrs: st1.stCompleteStrs,
+        stStrLitVals: st1.stStrLitVals,
+        stStrMapKeys: st1.stStrMapKeys,
     };
     (st2, loc)
 }
@@ -1953,13 +2100,16 @@ def allocSymArray(
         stLocSorts: assocSet(st2.stLocSorts, loc, eSort),
         stArrLens: assocSet(st2.stArrLens, loc, lenSym),
         stArrMems: assocSet(st2.stArrMems, loc, memExpr),
-        stVecLocs: st2.stVecLocs, stMapDoms: st2.stMapDoms, stMapKeySorts: st2.stMapKeySorts,
+        stVecLocs: st2.stVecLocs, stMapDoms: st2.stMapDoms,
+        stMapKeySorts: st2.stMapKeySorts, stMapKeyReprs: st2.stMapKeyReprs,
         stDataTags: st2.stDataTags, stDataCtorTags: st2.stDataCtorTags,
         stDataFields: st2.stDataFields,
         stPath: Cons("(bvsge " + lenSym + " #x0000000000000000)", st2.stPath),
         stUserVars: st2.stUserVars,
         stTrustedOpaque: st2.stTrustedOpaque,
         stCompleteStrs: st2.stCompleteStrs,
+        stStrLitVals: st2.stStrLitVals,
+        stStrMapKeys: st2.stStrMapKeys,
     };
     (st3, loc)
 }
@@ -2717,11 +2867,14 @@ def allocSymVec(ctx: VerifyCtx, st: SymState, label: String, vecTy: Type): (SymS
         stVecLocs: Cons(loc, st.stVecLocs),
         stMapDoms: st.stMapDoms,
         stMapKeySorts: st.stMapKeySorts,
+        stMapKeyReprs: st.stMapKeyReprs,
         stDataTags: st.stDataTags, stDataCtorTags: st.stDataCtorTags,
         stDataFields: st.stDataFields,
         stPath: st.stPath, stUserVars: st.stUserVars,
         stTrustedOpaque: st.stTrustedOpaque,
         stCompleteStrs: st.stCompleteStrs,
+        stStrLitVals: st.stStrLitVals,
+        stStrMapKeys: st.stStrMapKeys,
     };
     (st1, loc)
 }
@@ -2729,10 +2882,11 @@ def allocSymVec(ctx: VerifyCtx, st: SymState, label: String, vecTy: Type): (SymS
 def allocSymMap(ctx: VerifyCtx, st: SymState, label: String, mapTy: Type): (SymState, String) = {
     let loc = freshLoc(ctx, label);
     let kTy = mapKeyTypeOf(mapTy);
-    let kSortOpt = isModeledMapKeySort(kTy);
+    let kReprOpt = ctxMapKeyRepr(ctx, kTy);
     let vSort = elemSortForContainer(ctx, mapTy);
-    let (decls1, domVal, memVal, keySorts1) = match kSortOpt {
-        Some(kSrt) -> {
+    let (decls1, domVal, memVal, keySorts1, keyReprs1) = match kReprOpt {
+        Some(kRepr) -> {
+            let kSrt = mapKeyReprSort(kRepr);
             let emptyDom = ArrMemKnown(renderSmtTerm(SmtAsConst(kSrt, SmtBool, SmtRaw("false"))));
             let (d1, mv) = match vSort {
                 LocNonScalar -> (st.stDecls, ArrMemNonScalar),
@@ -2741,9 +2895,9 @@ def allocSymMap(ctx: VerifyCtx, st: SymState, label: String, mapTy: Type): (SymS
                     (Cons(SmtDeclConst(vs, SmtArray(kSrt, vSrt)), st.stDecls), ArrMemKnown(vs))
                 },
             };
-            (d1, emptyDom, mv, assocSet(st.stMapKeySorts, loc, kSrt))
+            (d1, emptyDom, mv, assocSet(st.stMapKeySorts, loc, kSrt), assocSet(st.stMapKeyReprs, loc, kRepr))
         },
-        None -> (st.stDecls, ArrMemNonScalar, ArrMemNonScalar, st.stMapKeySorts),
+        None -> (st.stDecls, ArrMemNonScalar, ArrMemNonScalar, st.stMapKeySorts, st.stMapKeyReprs),
     };
     let st1 = SymState {
         stDecls: decls1,
@@ -2755,11 +2909,14 @@ def allocSymMap(ctx: VerifyCtx, st: SymState, label: String, mapTy: Type): (SymS
         stVecLocs: st.stVecLocs,
         stMapDoms: assocSet(st.stMapDoms, loc, domVal),
         stMapKeySorts: keySorts1,
+        stMapKeyReprs: keyReprs1,
         stDataTags: st.stDataTags, stDataCtorTags: st.stDataCtorTags,
         stDataFields: st.stDataFields,
         stPath: st.stPath, stUserVars: st.stUserVars,
         stTrustedOpaque: st.stTrustedOpaque,
         stCompleteStrs: st.stCompleteStrs,
+        stStrLitVals: st.stStrLitVals,
+        stStrMapKeys: st.stStrMapKeys,
     };
     (st1, loc)
 }
@@ -3123,12 +3280,17 @@ def evalVecMapOp(
         },
         "std.map.mapContains" -> match argVals {
             Cons(Some(loc), Cons(Some(kRaw), _)) ->
-                match (assocLookup(st.stMapKeySorts, loc), assocLookup(st.stMapDoms, loc), assocLookup(st.stArrLens, loc)) {
-                    (Some(kSrt), Some(ArrMemKnown(domS)), Some(sizeS)) -> {
-                        let kS = encodeMapKeyExpr(kSrt, kRaw);
-                        let hasK = "(select " + domS + " " + kS + ")";
-                        let domSizeAx = "(=> " + hasK + " (bvsge " + sizeS + " #x0000000000000001))";
-                        (stWithPath(st, domSizeAx), Some(hasK))
+                match (assocLookup(st.stMapKeyReprs, loc), assocLookup(st.stMapDoms, loc), assocLookup(st.stArrLens, loc)) {
+                    (Some(kRepr), Some(ArrMemKnown(domS)), Some(sizeS)) -> {
+                        let (stK, kOpt) = encodeMapKey(ctx, st, kRepr, kRaw);
+                        match kOpt {
+                            Some(kS) -> {
+                                let hasK = "(select " + domS + " " + kS + ")";
+                                let domSizeAx = "(=> " + hasK + " (bvsge " + sizeS + " #x0000000000000001))";
+                                (stWithPath(stK, domSizeAx), Some(hasK))
+                            },
+                            None -> (stK, None),
+                        }
                     },
                     _ -> (st, None),
                 },
@@ -3136,17 +3298,22 @@ def evalVecMapOp(
         },
         "std.map.mapGet" -> match argVals {
             Cons(Some(loc), Cons(Some(kRaw), _)) ->
-                match (assocLookup(st.stMapKeySorts, loc), assocLookup(st.stMapDoms, loc), assocLookup(st.stArrLens, loc)) {
-                    (Some(kSrt), Some(ArrMemKnown(domS)), Some(sizeS)) -> {
-                        let kS = encodeMapKeyExpr(kSrt, kRaw);
-                        let hasK = "(select " + domS + " " + kS + ")";
-                        let domSizeAx = "(=> " + hasK + " (bvsge " + sizeS + " #x0000000000000001))";
-                        let st1 = stWithPath(st, domSizeAx);
-                        let elemOpt = match assocLookup(st1.stArrMems, loc) {
-                            Some(ArrMemKnown(valS)) -> Some("(select " + valS + " " + kS + ")"),
-                            _ -> None,
-                        };
-                        mkOptionResult(ctx, st1, retTy, mapValTy(), hasK, elemOpt)
+                match (assocLookup(st.stMapKeyReprs, loc), assocLookup(st.stMapDoms, loc), assocLookup(st.stArrLens, loc)) {
+                    (Some(kRepr), Some(ArrMemKnown(domS)), Some(sizeS)) -> {
+                        let (stK, kOpt) = encodeMapKey(ctx, st, kRepr, kRaw);
+                        match kOpt {
+                            Some(kS) -> {
+                                let hasK = "(select " + domS + " " + kS + ")";
+                                let domSizeAx = "(=> " + hasK + " (bvsge " + sizeS + " #x0000000000000001))";
+                                let st1 = stWithPath(stK, domSizeAx);
+                                let elemOpt = match assocLookup(st1.stArrMems, loc) {
+                                    Some(ArrMemKnown(valS)) -> Some("(select " + valS + " " + kS + ")"),
+                                    _ -> None,
+                                };
+                                mkOptionResult(ctx, st1, retTy, mapValTy(), hasK, elemOpt)
+                            },
+                            None -> (stK, None),
+                        }
                     },
                     _ -> (st, None),
                 },
@@ -3157,50 +3324,55 @@ def evalVecMapOp(
             let stChk = checkArgInv(stChk0, 2, "Map value write");
             match argVals {
                 Cons(Some(loc), Cons(Some(kRaw), Cons(vOpt, _))) ->
-                    match (assocLookup(stChk.stMapKeySorts, loc), assocLookup(stChk.stMapDoms, loc), assocLookup(stChk.stArrLens, loc)) {
-                        (Some(kSrt), Some(ArrMemKnown(domS)), Some(oldSize)) ->
+                    match (assocLookup(stChk.stMapKeyReprs, loc), assocLookup(stChk.stMapKeySorts, loc), assocLookup(stChk.stMapDoms, loc), assocLookup(stChk.stArrLens, loc)) {
+                        (Some(kRepr), Some(kSrt), Some(ArrMemKnown(domS)), Some(oldSize)) ->
                             if (inQuantifier(ctx)) (havocLocs(ctx, stChk, Nil, [loc], "minsert"), Some("#x00000000"))
                             else {
-                                let kS = encodeMapKeyExpr(kSrt, kRaw);
-                                let hasK = "(select " + domS + " " + kS + ")";
-                                if (emitObs && ctx.vcCheckImplicit) {
-                                    dischargeObligation(
-                                        ctx, stChk, "bounds", sp,
-                                        "mapInsert exceeds maximum capacity 805306368 when inserting a new key in `" + ctx.vcCurFn + "`",
-                                        "(or " + hasK + " (bvslt " + oldSize + " " + mapMaxEntriesBv() + "))",
-                                        None
-                                    )
-                                };
-                                let newSize = freshSym(ctx, "map_size");
-                                let (decls1, nextVals) = match (assocLookup(stChk.stArrMems, loc), vOpt) {
-                                    (Some(ArrMemKnown(valS)), Some(vS)) ->
-                                        (Cons(SmtDeclConst(newSize, SmtBv(64)), stChk.stDecls), ArrMemKnown("(store " + valS + " " + kS + " " + vS + ")")),
-                                    (Some(ArrMemNonScalar), _) ->
-                                        (Cons(SmtDeclConst(newSize, SmtBv(64)), stChk.stDecls), ArrMemNonScalar),
-                                    _ -> {
-                                        let (d0, mv) = freshMapValsForLoc(stChk, loc, kSrt, "minsert_vals");
-                                        (Cons(SmtDeclConst(newSize, SmtBv(64)), d0), mv)
+                                let (stK, kOpt) = encodeMapKey(ctx, stChk, kRepr, kRaw);
+                                match kOpt {
+                                    None -> (havocLocs(ctx, stK, Nil, [loc], "minsert"), Some("#x00000000")),
+                                    Some(kS) -> {
+                                        let hasK = "(select " + domS + " " + kS + ")";
+                                        if (emitObs && ctx.vcCheckImplicit) {
+                                            dischargeObligation(
+                                                ctx, stK, "bounds", sp,
+                                                "mapInsert exceeds maximum capacity 805306368 when inserting a new key in `" + ctx.vcCurFn + "`",
+                                                "(or " + hasK + " (bvslt " + oldSize + " " + mapMaxEntriesBv() + "))",
+                                                None
+                                            )
+                                        };
+                                        let newSize = freshSym(ctx, "map_size");
+                                        let (decls1, nextVals) = match (assocLookup(stK.stArrMems, loc), vOpt) {
+                                            (Some(ArrMemKnown(valS)), Some(vS)) ->
+                                                (Cons(SmtDeclConst(newSize, SmtBv(64)), stK.stDecls), ArrMemKnown("(store " + valS + " " + kS + " " + vS + ")")),
+                                            (Some(ArrMemNonScalar), _) ->
+                                                (Cons(SmtDeclConst(newSize, SmtBv(64)), stK.stDecls), ArrMemNonScalar),
+                                            _ -> {
+                                                let (d0, mv) = freshMapValsForLoc(stK, loc, kSrt, "minsert_vals");
+                                                (Cons(SmtDeclConst(newSize, SmtBv(64)), d0), mv)
+                                            },
+                                        };
+                                        let nextDom = ArrMemKnown("(store " + domS + " " + kS + " true)");
+                                        let path1 = Cons(
+                                            "(= " + newSize + " (ite " + hasK + " " + oldSize + " (bvadd " + oldSize + " #x0000000000000001)))",
+                                            Cons(
+                                                "(and (bvsge " + newSize + " #x0000000000000001) (bvsle " + newSize + " " + mapMaxEntriesBv() + "))",
+                                                Cons(
+                                                    "(=> (not " + hasK + ") (bvslt " + oldSize + " " + mapMaxEntriesBv() + "))",
+                                                    Cons("(=> " + hasK + " (bvsge " + oldSize + " #x0000000000000001))", stK.stPath)
+                                                )
+                                            )
+                                        );
+                                        let stOut = stWithContainerHeap(
+                                            stK, decls1,
+                                            assocSet(stK.stArrLens, loc, newSize),
+                                            assocSet(stK.stArrMems, loc, nextVals),
+                                            assocSet(stK.stMapDoms, loc, nextDom),
+                                            path1
+                                        );
+                                        (stOut, Some("#x00000000"))
                                     },
-                                };
-                                let nextDom = ArrMemKnown("(store " + domS + " " + kS + " true)");
-                                let path1 = Cons(
-                                    "(= " + newSize + " (ite " + hasK + " " + oldSize + " (bvadd " + oldSize + " #x0000000000000001)))",
-                                    Cons(
-                                        "(and (bvsge " + newSize + " #x0000000000000001) (bvsle " + newSize + " " + mapMaxEntriesBv() + "))",
-                                        Cons(
-                                            "(=> (not " + hasK + ") (bvslt " + oldSize + " " + mapMaxEntriesBv() + "))",
-                                            Cons("(=> " + hasK + " (bvsge " + oldSize + " #x0000000000000001))", stChk.stPath)
-                                        )
-                                    )
-                                );
-                                let stOut = stWithContainerHeap(
-                                    stChk, decls1,
-                                    assocSet(stChk.stArrLens, loc, newSize),
-                                    assocSet(stChk.stArrMems, loc, nextVals),
-                                    assocSet(stChk.stMapDoms, loc, nextDom),
-                                    path1
-                                );
-                                (stOut, Some("#x00000000"))
+                                }
                             },
                         _ -> {
                             let hLocs = match assocLookup(stChk.stMapDoms, loc) {
@@ -3222,34 +3394,39 @@ def evalVecMapOp(
         },
         "std.map.mapRemove" -> match argVals {
             Cons(Some(loc), Cons(Some(kRaw), _)) ->
-                match (assocLookup(st.stMapKeySorts, loc), assocLookup(st.stMapDoms, loc), assocLookup(st.stArrLens, loc)) {
-                    (Some(kSrt), Some(ArrMemKnown(domS)), Some(oldSize)) ->
+                match (assocLookup(st.stMapKeyReprs, loc), assocLookup(st.stMapDoms, loc), assocLookup(st.stArrLens, loc)) {
+                    (Some(kRepr), Some(ArrMemKnown(domS)), Some(oldSize)) ->
                         if (inQuantifier(ctx)) (havocLocs(ctx, st, Nil, [loc], "mremove"), None)
                         else {
-                            let kS = encodeMapKeyExpr(kSrt, kRaw);
-                            let hasK = "(select " + domS + " " + kS + ")";
-                            let wasSym = freshSym(ctx, "map_rem");
-                            let newSize = freshSym(ctx, "map_size");
-                            let decls1 = Cons(SmtDeclConst(wasSym, SmtBool), Cons(SmtDeclConst(newSize, SmtBv(64)), st.stDecls));
-                            let nextDom = ArrMemKnown("(store " + domS + " " + kS + " false)");
-                            let path1 = Cons(
-                                "(= " + wasSym + " " + hasK + ")",
-                                Cons(
-                                    "(= " + newSize + " (ite " + wasSym + " (bvsub " + oldSize + " #x0000000000000001) " + oldSize + "))",
-                                    Cons(
-                                        "(and (bvsge " + newSize + " #x0000000000000000) (bvsle " + newSize + " " + mapMaxEntriesBv() + "))",
-                                        Cons("(=> " + hasK + " (bvsge " + oldSize + " #x0000000000000001))", st.stPath)
-                                    )
-                                )
-                            );
-                            let stOut = stWithContainerHeap(
-                                st, decls1,
-                                assocSet(st.stArrLens, loc, newSize),
-                                st.stArrMems,
-                                assocSet(st.stMapDoms, loc, nextDom),
-                                path1
-                            );
-                            (stOut, Some(wasSym))
+                            let (stK, kOpt) = encodeMapKey(ctx, st, kRepr, kRaw);
+                            match kOpt {
+                                None -> (havocLocs(ctx, stK, Nil, [loc], "mremove"), None),
+                                Some(kS) -> {
+                                    let hasK = "(select " + domS + " " + kS + ")";
+                                    let wasSym = freshSym(ctx, "map_rem");
+                                    let newSize = freshSym(ctx, "map_size");
+                                    let decls1 = Cons(SmtDeclConst(wasSym, SmtBool), Cons(SmtDeclConst(newSize, SmtBv(64)), stK.stDecls));
+                                    let nextDom = ArrMemKnown("(store " + domS + " " + kS + " false)");
+                                    let path1 = Cons(
+                                        "(= " + wasSym + " " + hasK + ")",
+                                        Cons(
+                                            "(= " + newSize + " (ite " + wasSym + " (bvsub " + oldSize + " #x0000000000000001) " + oldSize + "))",
+                                            Cons(
+                                                "(and (bvsge " + newSize + " #x0000000000000000) (bvsle " + newSize + " " + mapMaxEntriesBv() + "))",
+                                                Cons("(=> " + hasK + " (bvsge " + oldSize + " #x0000000000000001))", stK.stPath)
+                                            )
+                                        )
+                                    );
+                                    let stOut = stWithContainerHeap(
+                                        stK, decls1,
+                                        assocSet(stK.stArrLens, loc, newSize),
+                                        stK.stArrMems,
+                                        assocSet(stK.stMapDoms, loc, nextDom),
+                                        path1
+                                    );
+                                    (stOut, Some(wasSym))
+                                },
+                            }
                         },
                     _ -> {
                         let hLocs = match assocLookup(st.stMapDoms, loc) {
@@ -3876,14 +4053,26 @@ def evalUserOrUnknownCallDir(
                     && match callee.fsEnsures { Nil -> true, _ -> false }
                     && mapContains(ctx.vcAutoSummaries, nm);
                 let skipUnfoldForAutoSum = ctx.vcInAutoProbe && hasAutoSum;
+                let boundedRecAllowed =
+                    ctx.vcBoundAdtDepth > 0
+                    && !hasMutAlias
+                    && noPassedMut
+                    && hasNoFvs
+                    && !mapContains(ctx.vcFacts.ambient, nm)
+                    && !mapContains(ctx.vcFacts.noUnfold, nm);
                 let canUnfoldStrict =
                     ctx.vcStrictEquivCalls
-                    && !mapContains(ctx.vcBlockedByCycle, nm)
+                    && (!mapContains(ctx.vcBlockedByCycle, nm) || boundedRecAllowed)
                     && !hasMutAlias
                     && noPassedMut
                     && hasNoFvs
                     && !mapContains(ctx.vcFacts.ambient, nm);
-                let canUnfold = (allowPureReflect || canUnfoldStrict) && !skipUnfoldForAutoSum && canExpand(ctx) && !listContainsStr(ctx.vcUnfoldStack, nm);
+                let unfoldStackCnt = countStrInList(ctx.vcUnfoldStack, nm);
+                let recDepthOk = boundAdtCanUnfoldRec(ctx.vcBoundAdtDepth, unfoldStackCnt);
+                let usedBoundedRec =
+                    boundedRecAllowed
+                    && (mapContains(ctx.vcBlockedByCycle, nm) || unfoldStackCnt > 0 || !allowPureReflect);
+                let canUnfold = (allowPureReflect || canUnfoldStrict || boundedRecAllowed) && !skipUnfoldForAutoSum && canExpand(ctx) && recDepthOk;
 
                 // Build optional pure mathematical UF call `(__uf_fn_<lossless> a1 ... ak)` when all params & return
                 // are pure immutable values and body does not read Cell/Array containers.
@@ -3972,29 +4161,38 @@ def evalUserOrUnknownCallDir(
                     match smtRepSortForType(ctx, retTy) {
                         None -> (stAfterMut, None),
                         Some(rsort) -> {
+                            let qDecTry = boundAdtCallDecision(usedBoundedRec, true, ctx.vcStrictEquivCalls, provedGateOk, hasMutAlias, calleeReachesActiveInv);
+                            let qDecFail = boundAdtCallDecision(usedBoundedRec, false, ctx.vcStrictEquivCalls, provedGateOk, hasMutAlias, calleeReachesActiveInv);
                             if (canUnfold && (isPureSmtIteType(ctx, retTy) || isStringType(retTy))) {
+                                if (qDecTry.bcdMarkBounded) ctx.vcUsedBoundedAdt <- true;
                                 ctx.vcUnfoldFuel <- @ctx.vcUnfoldFuel - 1;
                                 let (stDom, domOpt) = evalCalleeDomainGuard(stAfterMut);
                                 let domG = match domOpt { Some(dg) -> dg, None -> "true" };
                                 let (stUnfRestored, unfOpt) = unfoldCalleeOnce(stDom, domG);
                                 match (domOpt, unfOpt) {
                                     (Some("true"), Some(bodyExpr)) -> (stUnfRestored, Some(bodyExpr)),
-                                    (Some(dg), Some(bodyExpr)) -> {
-                                        let (declsUf, ufOpt) = pureUfExprOpt(stUnfRestored.stDecls, rsort);
-                                        let stUf = stWithDecls(stUnfRestored, declsUf);
-                                        match ufOpt {
-                                            Some(ufE) -> (stUf, Some("(ite " + dg + " " + bodyExpr + " " + ufE + ")")),
-                                            None -> (stUf, None),
-                                        }
-                                    },
+                                    (Some(dg), Some(bodyExpr)) ->
+                                        if (qDecFail.bcdFailClosed) {
+                                            (stWithDeclsAndPath(stUnfRestored, stUnfRestored.stDecls, stDom.stPath), None)
+                                        } else {
+                                            let (declsUf, ufOpt) = pureUfExprOpt(stUnfRestored.stDecls, rsort);
+                                            let stUf = stWithDecls(stUnfRestored, declsUf);
+                                            match ufOpt {
+                                                Some(ufE) -> (stUf, Some("(ite " + dg + " " + bodyExpr + " " + ufE + ")")),
+                                                None -> (stUf, None),
+                                            }
+                                        },
                                     _ ->
-                                        if (isBuiltinStdlibCallee && strStartsWith(nm, "std.math.") && match callee.fsEnsures { Nil -> true, _ -> false }) {
+                                        if (qDecFail.bcdFailClosed || (isBuiltinStdlibCallee && strStartsWith(nm, "std.math.") && match callee.fsEnsures { Nil -> true, _ -> false })) {
                                             (stWithDeclsAndPath(stUnfRestored, stUnfRestored.stDecls, stDom.stPath), None)
                                         } else {
                                             let (declsUf, ufOpt) = pureUfExprOpt(stUnfRestored.stDecls, rsort);
                                             (stWithDeclsAndPath(stUnfRestored, declsUf, stDom.stPath), ufOpt)
                                         },
                                 }
+                            } else if (qDecFail.bcdMarkBounded) {
+                                ctx.vcUsedBoundedAdt <- true;
+                                (stAfterMut, None)
                             } else {
                                 let (declsUf, ufOpt) = pureUfExprOpt(stAfterMut.stDecls, rsort);
                                 (stWithDecls(stAfterMut, declsUf), ufOpt)
@@ -4040,13 +4238,16 @@ def evalUserOrUnknownCallDir(
                                     let curCallSt = cell stCallInit;
 
                                     // 1-step definitional unfolding of pure helper body (domain-guarded by `callee.fsRequires`!)
+                                    let decTry = boundAdtCallDecision(usedBoundedRec, true, ctx.vcStrictEquivCalls, provedGateOk, hasMutAlias, calleeReachesActiveInv);
+                                    let decFail = boundAdtCallDecision(usedBoundedRec, false, ctx.vcStrictEquivCalls, provedGateOk, hasMutAlias, calleeReachesActiveInv);
                                     let stdlibUnfoldUnmodeled = cell false;
                                     if (canUnfold) {
+                                        if (decTry.bcdMarkBounded) ctx.vcUsedBoundedAdt <- true;
                                         ctx.vcUnfoldFuel <- @ctx.vcUnfoldFuel - 1;
                                         let (s0, domOpt) = evalCalleeDomainGuard(@curCallSt);
                                         match domOpt {
                                             None -> {
-                                                if (ctx.vcStrictEquivCalls && !provedGateOk) stdlibUnfoldUnmodeled <- true;
+                                                if (decFail.bcdFailClosed && (!provedGateOk || usedBoundedRec)) stdlibUnfoldUnmodeled <- true;
                                                 curCallSt <- s0
                                             },
                                             Some(domG) -> {
@@ -4057,13 +4258,16 @@ def evalUserOrUnknownCallDir(
                                                             forEach(memoKey, key -> mapInsert(ctx.vcUnfoldMemo, key, rsym));
                                                             stWithPath(stUnfRestored, guardImplies(domG, "(= " + rsym + " " + bodyExpr + ")"))
                                                         } else if (isModeledValueType(ctx, retTy, Nil)) {
+                                                            if (ctx.vcBoundAdtDepth > 0 && typeContainsAnyRecOrNonRegularAdt(ctx, retTy)) {
+                                                                forEach(mapGet(ctx.vcAdtDepths, bodyExpr), bd -> mapInsert(ctx.vcAdtDepths, rsym, bd))
+                                                            };
                                                             equateCompositeUnderGuard(ctx, stUnfRestored, domG, rsym, bodyExpr, retTy)
                                                         } else {
-                                                            if (ctx.vcStrictEquivCalls) stdlibUnfoldUnmodeled <- true;
+                                                            if (decFail.bcdFailClosed) stdlibUnfoldUnmodeled <- true;
                                                             stUnfRestored
                                                         },
                                                     None -> {
-                                                        if (ctx.vcStrictEquivCalls
+                                                        if (decFail.bcdFailClosed
                                                             || (isBuiltinStdlibCallee && strStartsWith(nm, "std.math.") && match callee.fsEnsures { Nil -> true, _ -> false })) {
                                                             stdlibUnfoldUnmodeled <- true
                                                         };
@@ -4072,25 +4276,31 @@ def evalUserOrUnknownCallDir(
                                                 }
                                             },
                                         }
-                                    } else if (ctx.vcStrictEquivCalls && !provedGateOk) {
+                                    } else if (decFail.bcdFailClosed) {
                                         stdlibUnfoldUnmodeled <- true
                                     };
 
                                     if (@stdlibUnfoldUnmodeled) {
-                                        if (ctx.vcStrictEquivCalls && emitObs) {
+                                        if ((ctx.vcStrictEquivCalls || decFail.bcdMarkBounded) && emitObs) {
                                             recordUnknown(
                                                 ctx, "unmodeled_callee", sp,
-                                                "helper `" + prettySymbolName(nm) + "` could not be safely unfolded in `--equiv`",
-                                                "unproved or unmodeled callee in `--equiv`"
+                                                if (decFail.bcdMarkBounded && !recDepthOk)
+                                                    "bounded recursion limit reached unfolding `" + prettySymbolName(nm) + "`"
+                                                else if (decFail.bcdMarkBounded)
+                                                    "bounded unfolding budget reached for `" + prettySymbolName(nm) + "`"
+                                                else "helper `" + prettySymbolName(nm) + "` could not be safely unfolded in `--equiv`",
+                                                if (decFail.bcdMarkBounded && !recDepthOk)
+                                                    "bounded recursion limit exceeded"
+                                                else if (decFail.bcdMarkBounded)
+                                                    "bounded unfolding budget exceeded"
+                                                else "unproved or unmodeled callee in `--equiv`"
                                             )
                                         };
                                         (@curCallSt, None)
                                     } else {
                                         // Assume callee `ensures` (with `vcOldState = Some(calleeSt)` for modular `old(...)`!)
-                                        // Suppress `ensures` while evaluating a type invariant on a callee whose parameter
-                                        // reaches an active invariant ADT to prevent circular self-proofs.
-                                        // Under `--equiv` strict mode, NEVER assume `ensures` of an unproved callee.
-                                        let ensList = if (hasMutAlias || calleeReachesActiveInv || (ctx.vcStrictEquivCalls && !provedGateOk)) Nil else callee.fsEnsures;
+                                        // Suppress `ensures` via `boundAdtCallDecision` (single source of truth).
+                                        let ensList = if (decTry.bcdAllowEnsures) callee.fsEnsures else Nil;
                                         let needDomGuard =
                                             (!emitObs || ctx.vcInAutoProbe)
                                             && match callee.fsRequires { Nil -> false, _ -> true }
@@ -4116,17 +4326,19 @@ def evalUserOrUnknownCallDir(
                         },
                         None -> {
                             // Void or unmodeled return type:
-                            // In `--equiv` strict mode, unfold unproved pure Void helpers with `emitObs`
-                            // so internal `assert` / safety obligations and unmodeled bodies are never dropped.
-                            if (ctx.vcStrictEquivCalls && canUnfold) {
+                            // Reuse `boundAdtCallDecision` as single source of truth across Void/unmodeled paths.
+                            let vDecTry = boundAdtCallDecision(usedBoundedRec, true, ctx.vcStrictEquivCalls, provedGateOk, hasMutAlias, calleeReachesActiveInv);
+                            let vDecFail = boundAdtCallDecision(usedBoundedRec, false, ctx.vcStrictEquivCalls, provedGateOk, hasMutAlias, calleeReachesActiveInv);
+                            if ((ctx.vcStrictEquivCalls || vDecTry.bcdMarkBounded) && canUnfold) {
+                                if (vDecTry.bcdMarkBounded) ctx.vcUsedBoundedAdt <- true;
                                 ctx.vcUnfoldFuel <- @ctx.vcUnfoldFuel - 1;
                                 let (s0, domOpt) = evalCalleeDomainGuard(stAfterMut);
                                 match domOpt {
                                     None -> {
                                         if (emitObs) recordUnknown(
                                             ctx, "unmodeled_callee", sp,
-                                            "helper `" + prettySymbolName(nm) + "` precondition could not be modeled in `--equiv`",
-                                            "unmodeled callee precondition in `--equiv`"
+                                            "helper `" + prettySymbolName(nm) + "` precondition could not be modeled",
+                                            "unmodeled callee precondition"
                                         );
                                         (s0, None)
                                     },
@@ -4136,22 +4348,31 @@ def evalUserOrUnknownCallDir(
                                             recordUnknown(
                                                 ctx, "unmodeled_callee", sp,
                                                 "helper `" + prettySymbolName(nm) + "` body contains constructs not modeled by SMT backend",
-                                                "unmodeled callee body in `--equiv`"
+                                                "unmodeled callee body"
                                             )
                                         };
                                         (stUnfOut, None)
                                     },
                                 }
-                            } else if (ctx.vcStrictEquivCalls && !provedGateOk) {
+                            } else if (vDecFail.bcdFailClosed) {
+                                if (vDecFail.bcdMarkBounded) ctx.vcUsedBoundedAdt <- true;
                                 if (emitObs) recordUnknown(
                                     ctx, "unmodeled_callee", sp,
-                                    "unproved helper `" + prettySymbolName(nm) + "` could not be unfolded in `--equiv`",
-                                    "unproved callee could not be unfolded in `--equiv`"
+                                    if (vDecFail.bcdMarkBounded && !recDepthOk)
+                                        "bounded recursion limit reached unfolding `" + prettySymbolName(nm) + "`"
+                                    else if (vDecFail.bcdMarkBounded)
+                                        "bounded unfolding budget reached for `" + prettySymbolName(nm) + "`"
+                                    else "unproved helper `" + prettySymbolName(nm) + "` could not be unfolded in `--equiv`",
+                                    if (vDecFail.bcdMarkBounded && !recDepthOk)
+                                        "bounded recursion limit exceeded"
+                                    else if (vDecFail.bcdMarkBounded)
+                                        "bounded unfolding budget exceeded"
+                                    else "unproved callee could not be unfolded in `--equiv`"
                                 );
                                 (stAfterMut, None)
                             } else {
                                 // Still assume callee `ensures` (domain-guarded when `!emitObs || vcInAutoProbe`)
-                                let ensList = if (hasMutAlias || calleeReachesActiveInv || (ctx.vcStrictEquivCalls && !provedGateOk)) Nil else callee.fsEnsures;
+                                let ensList = if (vDecTry.bcdAllowEnsures) callee.fsEnsures else Nil;
                                 let needDomGuard =
                                     (!emitObs || ctx.vcInAutoProbe)
                                     && match callee.fsRequires { Nil -> false, _ -> true }
@@ -4455,6 +4676,18 @@ def mergeIncomingJoinStates(
                     cur <-
                         if (!inQuantifier(ctx) && !isPureSmtIteType(ctx, vty) && !isStringType(vty) && isModeledValueType(ctx, vty, Nil)) {
                             let dstSym = freshSym(ctx, vd.vname);
+                            if (ctx.vcBoundAdtDepth > 0 && typeContainsAnyRecOrNonRegularAdt(ctx, vty)) {
+                                mapInsert(ctx.vcSymTypes, dstSym, vty);
+                                let argSymsRev: Cell (List String) = cell Nil;
+                                let allHaveArg = cell true;
+                                forEach(pairs, ((_, argOpt)) -> match argOpt {
+                                    Some(as_) -> argSymsRev <- Cons(as_, @argSymsRev),
+                                    None -> allHaveArg <- false,
+                                });
+                                if (@allHaveArg) {
+                                    forEach(computeJoinedAdtDepth(ctx, vty, listRev(@argSymsRev)), d -> mapInsert(ctx.vcAdtDepths, dstSym, d))
+                                }
+                            };
                             let decls0 = Cons(SmtDeclConst(dstSym, SmtBv(32)), (@cur).stDecls);
                             let (decls1, path1) = addTypeRangeInvariants(ctx, dstSym, vty, decls0, (@cur).stPath);
                             let stC0 = stWithDeclsAndPath(@cur, decls1, path1);
@@ -4816,7 +5049,7 @@ def evalJoin(
                         (stJs, jsVal)
                     } else if (jsJumped) {
                         ctx.vcLastJumped <- false;
-                        (stWithHeapFrom(stJs, stEntry, st.stVars, stJs.stDecls, stEntry.stPath), entryVal)
+                        (stWithStrKeyMeta(stWithHeapFrom(stJs, stEntry, st.stVars, stJs.stDecls, stEntry.stPath), stEntry.stStrLitVals, stEntry.stStrMapKeys), entryVal)
                     } else {
                         ctx.vcLastJumped <- false;
                         let baseLen = listLen(st.stPath);
@@ -4841,7 +5074,17 @@ def evalJoin(
                         let stOutBase = stWithHeapFrom(stJs, st, st.stVars, stJs.stDecls, mergedPath);
                         let stOut0 = stWithHeapCellsArrs(stOutBase, stJs.stDecls, mergedCells, mergedArrs, mergedPath, stJs.stUserVars);
                         let stOut1 = stWithContainerHeap(stOut0, stJs.stDecls, mergedLens, mergedArrs, mergedDoms, mergedPath);
-                        let stOut2 = stWithCompleteStrs(stOut1, unionCompleteStrs(stJs.stCompleteStrs, stEntry.stCompleteStrs));
+                        let stOut2Lit = stWithStrKeyMeta(
+                            stWithCompleteStrs(stOut1, unionCompleteStrs(stJs.stCompleteStrs, stEntry.stCompleteStrs)),
+                            unionStrLitVals(stJs.stStrLitVals, stEntry.stStrLitVals),
+                            st.stStrMapKeys
+                        );
+                        let stOut2 = liftBranchStrMapKeys(
+                            ctx,
+                            stOut2Lit,
+                            st.stStrMapKeys,
+                            unionCompleteStrs(stJs.stStrMapKeys, stEntry.stStrMapKeys)
+                        );
                         let stOut = stWithData(
                             stOut2, stJs.stDecls, mergedPath,
                             listAppend(stJs.stDataTags, stEntry.stDataTags),
@@ -4863,6 +5106,10 @@ def evalJoin(
                                 } else if (isPureSmtIteType(ctx, resTy)) (stOut, Some("(ite " + incCond + " " + jsS + " " + enS + ")"))
                                 else if (!inQuantifier(ctx) && isModeledValueType(ctx, resTy, Nil)) {
                                     let dstSym = freshSym(ctx, "join_comp");
+                                    if (ctx.vcBoundAdtDepth > 0 && typeContainsAnyRecOrNonRegularAdt(ctx, resTy)) {
+                                        mapInsert(ctx.vcSymTypes, dstSym, resTy);
+                                        forEach(computeJoinedAdtDepth(ctx, resTy, [jsS, enS]), d -> mapInsert(ctx.vcAdtDepths, dstSym, d))
+                                    };
                                     let decls0 = Cons(SmtDeclConst(dstSym, SmtBv(32)), stOut.stDecls);
                                     let (decls1, path1c) = addTypeRangeInvariants(ctx, dstSym, resTy, decls0, stOut.stPath);
                                     let stC0 = stWithDeclsAndPath(stOut, decls1, path1c);
@@ -5053,7 +5300,7 @@ def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
     // arguments and the host stack used by deeply nested optional reflection.
     // The 1 MiB allowance tracks intermediate text, not final solver file
     // size. Required checks still run once optional expansion is exhausted.
-    ctx.vcUnfoldFuel <- 1024;
+    ctx.vcUnfoldFuel <- if (ctx.vcBoundAdtDepth > 0) 4096 else 1024;
     ctx.vcAssumeDepth <- 0;
     ctx.vcExprBytes <- 1048576;
     let decls = cell Nil;
@@ -5065,6 +5312,7 @@ def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
     let vecLocs = cell Nil;
     let mapDoms = cell Nil;
     let mapKeySorts = cell Nil;
+    let mapKeyReprs = cell Nil;
     let path = cell Nil;
     let uvars = cell Nil;
     let completeStrs: Cell (List String) = cell Nil;
@@ -5119,14 +5367,16 @@ def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
             let loc = freshLoc(ctx, pvd.vname);
             let sizeSym = freshSym(ctx, pvd.vname + "_size");
             let kTy = mapKeyTypeOf(pty);
-            let kSortOpt = isModeledMapKeySort(kTy);
+            let kReprOpt = ctxMapKeyRepr(ctx, kTy);
             let vSort = elemSortForContainer(ctx, pty);
             decls <- Cons(SmtDeclConst(sizeSym, SmtBv(64)), @decls);
-            let (domSym, memSym) = match kSortOpt {
-                Some(kSrt) -> {
+            let (domSym, memSym) = match kReprOpt {
+                Some(kRepr) -> {
+                    let kSrt = mapKeyReprSort(kRepr);
                     let ds = freshSym(ctx, pvd.vname + "_dom");
                     decls <- Cons(SmtDeclConst(ds, SmtArray(kSrt, SmtBool)), @decls);
                     mapKeySorts <- assocSet(@mapKeySorts, loc, kSrt);
+                    mapKeyReprs <- assocSet(@mapKeyReprs, loc, kRepr);
                     let mv = match vSort {
                         LocNonScalar -> ArrMemNonScalar,
                         LocScalar(vSrt) -> {
@@ -5154,10 +5404,13 @@ def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
             let eSort = elemSortForContainer(ctx, pty);
             let cSym = match eSort {
                 LocNonScalar ->
-                    if (!typeContainsMutableRec(ctx, eTy, Nil) && typeContainsAnyOpaqueInv(ctx, eTy, None)) {
+                    if (ctx.vcBoundAdtDepth > 0 && typeContainsAnyRecOrNonRegularAdt(ctx, eTy) && !isModeledValueType(ctx, eTy, Nil)) {
+                        CellUnknownNonScalar
+                    } else if (!typeContainsMutableRec(ctx, eTy, Nil) && typeContainsAnyOpaqueInv(ctx, eTy, None)) {
                         match smtRepSortForType(ctx, eTy) {
                             Some(repSort) -> {
                                 let cs = freshSym(ctx, pvd.vname);
+                                registerBoundedInputAdtSym(ctx, cs, eTy);
                                 let decls0 = Cons(SmtDeclConst(cs, repSort), @decls);
                                 let (decls1, path1) = addTypeRangeInvariants(ctx, cs, eTy, decls0, @path);
                                 decls <- decls1;
@@ -5188,9 +5441,13 @@ def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
             locSorts <- assocSet(@locSorts, loc, eSort);
             cells <- assocSet(@cells, loc, cSym)
         } else {
-            match smtRepSortForType(ctx, pty) {
+            let paramRecBad = ctx.vcBoundAdtDepth > 0 && typeContainsAnyRecOrNonRegularAdt(ctx, pty) && !isModeledValueType(ctx, pty, Nil);
+            if (paramRecBad) {
+                vars <- assocSet(@vars, pvd.vname, SymUnmodeled)
+            } else match smtRepSortForType(ctx, pty) {
                 Some(sort) -> {
                     let pSym = freshSym(ctx, pvd.vname);
+                    registerBoundedInputAdtSym(ctx, pSym, pty);
                     let decls0 = Cons(SmtDeclConst(pSym, sort), @decls);
                     let (decls1, path1) = addTypeRangeInvariants(ctx, pSym, pty, decls0, @path);
                     decls <- decls1;
@@ -5222,6 +5479,7 @@ def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
         stVecLocs: @vecLocs,
         stMapDoms: @mapDoms,
         stMapKeySorts: @mapKeySorts,
+        stMapKeyReprs: @mapKeyReprs,
         stDataTags: Nil,
         stDataCtorTags: Nil,
         stDataFields: Nil,
@@ -5229,6 +5487,8 @@ def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
         stUserVars: @uvars,
         stTrustedOpaque: Nil,
         stCompleteStrs: @completeStrs,
+        stStrLitVals: Nil,
+        stStrMapKeys: Nil,
     };
 
     let decExprOpt = match spec.fsDecreases { Some((_, de)) -> Some(de), None -> None };
@@ -5318,6 +5578,7 @@ pub def verifyCoreProgramWithOptionsJsonSink(
     protocolInduction: Bool,
     protocolCheckVacuity: Bool,
     floatModel: FloatModel,
+    boundAdtDepth: Int,
     equivPairs: List (String, String),
     emitLeanDir: Option String,
     checkLeanLock: Bool
@@ -5326,6 +5587,8 @@ pub def verifyCoreProgramWithOptionsJsonSink(
         checkLeanProofLock(prog, entryFile, scopeDirs, jsonOut)
     } else if (match equivPairs { Cons(_, _) -> true, Nil -> false } && protocolMode) {
         Err("`--equiv` cannot be combined with `--protocol`")
+    } else if (boundAdtDepth > 0 && protocolMode) {
+        Err("`--bound-adt` cannot be combined with `--protocol`")
     } else {
     let pm = newVerifyPathMatcher();
     let hasMarked = scopeHasMarkedVerifiedFn(pm, prog, entryFile, scopeDirs);
@@ -5354,7 +5617,7 @@ pub def verifyCoreProgramWithOptionsJsonSink(
         let blocked = blockedByRecursion(facts, _ -> false);
         let equivCtx = newVerifyCtx(
             prog, specs, adtMaps, callGraph, facts,
-            mapNew(), None, blocked, session, timeoutMs, checkImplicit, floatModel, None
+            mapNew(), None, blocked, session, timeoutMs, checkImplicit, floatModel, boundAdtDepth, None
         );
         runEquivVerify(
             equivCtx, prog, specs, equivPairs, entryFile, jsonOut, jsonSink,
@@ -5374,7 +5637,7 @@ pub def verifyCoreProgramWithOptionsJsonSink(
         let blocked = blockedByRecursion(facts, _ -> false);
         let protoCtx = newVerifyCtx(
             prog, specs, adtMaps, callGraph, facts,
-            mapNew(), None, blocked, session, timeoutMs, checkImplicit, floatModel, None
+            mapNew(), None, blocked, session, timeoutMs, checkImplicit, floatModel, 0, None
         );
         runProtocolVerifyFull(
             protoCtx, specs, listRev(@initSelectedRev), entryFile,
@@ -5423,7 +5686,7 @@ pub def verifyCoreProgramWithOptionsJsonSink(
                     && !mapContains(facts.noUnfold, gnm)) {
                     let preCtx = newVerifyCtx(
                         prog, specs, adtMaps, callGraph, facts,
-                        mapNew(), None, initiallyBlocked, session, timeoutMs, true, floatModel, None
+                        mapNew(), None, initiallyBlocked, session, timeoutMs, true, floatModel, 0, None
                     );
                     verifySingleFn(preCtx, gsp);
                     flushPendingObligations(preCtx);
@@ -5439,12 +5702,13 @@ pub def verifyCoreProgramWithOptionsJsonSink(
     let blockedByCycle = blockedByRecursion(facts, nm -> mapContains(recCandOk, nm));
     let ctx0 = newVerifyCtx(
         prog, specs, adtMaps, callGraph, facts,
-        mapNew(), None, blockedByCycle, session, timeoutMs, checkImplicit, floatModel, @preErr
+        mapNew(), None, blockedByCycle, session, timeoutMs, checkImplicit, floatModel, boundAdtDepth, @preErr
     );
     let userFns = listRev(@userFnsRev);
-    let autoSums = match @preErr {
-        Some(_) -> mapNew(),
-        None -> inferPrivateAutoSummaries(
+    let autoSums = match (@preErr, boundAdtDepth > 0) {
+        (Some(_), _) -> mapNew(),
+        (_, true) -> mapNew(),
+        (None, false) -> inferPrivateAutoSummaries(
             ctx0, prog, listMap(userFns, (sp: FnSpec) -> sp.fsName), evalTerm, evalContractTerm
         ),
     };
@@ -5462,8 +5726,16 @@ pub def verifyCoreProgramWithOptionsJsonSink(
             Some("add a concrete call site or an `Int` instance for its Concept constraints"), Nil
         )
     );
-    eachWhileNoErr(userFns, ctx.vcSolverErr, (sp: FnSpec) -> verifySingleFn(ctx, sp));
-    flushPendingObligations(ctx);
+    eachWhileNoErr(userFns, ctx.vcSolverErr, (sp: FnSpec) -> {
+        if (boundAdtDepth > 0) {
+            ctx.vcUsedBoundedAdt <- false;
+            verifySingleFn(ctx, sp);
+            flushPendingObligations(ctx)
+        } else {
+            verifySingleFn(ctx, sp)
+        }
+    });
+    if (boundAdtDepth <= 0) flushPendingObligations(ctx);
 
     match @ctx.vcSolverErr {
         Some(e) -> Err(e),
@@ -5494,10 +5766,12 @@ pub def verifyCoreProgramWithOptionsJsonSink(
             };
             let leanEmitted = listRev(@leanEmittedRev);
             let provedCnt = cell 0;
+            let provedBoundedCnt = cell 0;
             let failedCnt = cell 0;
             let unknownCnt = cell 0;
             forEach(results, (ob: ObResult) -> match ob.obStatus {
                 ObProved -> provedCnt <- @provedCnt + 1,
+                ObProvedBounded -> provedBoundedCnt <- @provedBoundedCnt + 1,
                 ObFailed -> failedCnt <- @failedCnt + 1,
                 ObUnknown -> unknownCnt <- @unknownCnt + 1,
             });
@@ -5604,6 +5878,7 @@ pub def verifyCoreProgramWithOptionsJsonSink(
 
                 // Per-function summary rollup
                 let fnProved: Map String Int = mapNew();
+                let fnProvedBounded: Map String Int = mapNew();
                 let fnFailed: Map String Int = mapNew();
                 let fnUnknown: Map String Int = mapNew();
                 forEach(results, (ob: ObResult) -> {
@@ -5613,15 +5888,17 @@ pub def verifyCoreProgramWithOptionsJsonSink(
                     };
                     match ob.obStatus {
                         ObProved -> bumpMap(fnProved),
+                        ObProvedBounded -> bumpMap(fnProvedBounded),
                         ObFailed -> bumpMap(fnFailed),
                         ObUnknown -> bumpMap(fnUnknown),
                     }
                 });
                 let mkFnSummary = (fnNm: String, sp: Span) -> {
                     let p = match mapGet(fnProved, fnNm) { Some(c) -> c, None -> 0 };
+                    let b = match mapGet(fnProvedBounded, fnNm) { Some(c) -> c, None -> 0 };
                     let f = match mapGet(fnFailed, fnNm) { Some(c) -> c, None -> 0 };
                     let u = match mapGet(fnUnknown, fnNm) { Some(c) -> c, None -> 0 };
-                    let st = if (f > 0) ObFailed else if (u > 0) ObUnknown else ObProved;
+                    let st = if (f > 0) ObFailed else if (u > 0) ObUnknown else if (b > 0) ObProvedBounded else ObProved;
                     let (ln, col) = diagSpanLineCol(sp);
                     let fpath = match diagGetFile(sp.fileId) { Some(sf) -> sf.sfPath, None -> entryFile };
                     VObj([
@@ -5632,6 +5909,7 @@ pub def verifyCoreProgramWithOptionsJsonSink(
                         ("status", VStr(obStatusStr(st))),
                         ("verdict", VStr(obVerdictStr(st))),
                         ("proved", VInt(p)),
+                        ("proved_bounded", VInt(b)),
                         ("failed", VInt(f)),
                         ("unknown", VInt(u)),
                     ])
@@ -5703,7 +5981,7 @@ pub def verifyCoreProgramWithOptionsJsonSink(
                         },
                         Nil -> (),
                     };
-                    if (ob.obStatus != ObProved) {
+                    if (ob.obStatus != ObProved && ob.obStatus != ObProvedBounded) {
                         match buildSuggestedAction(ob) {
                             Some(act) -> fields <- listAppend(@fields, [("suggested_action", act)]),
                             None -> (),
@@ -5716,8 +5994,10 @@ pub def verifyCoreProgramWithOptionsJsonSink(
                     ("fn_summaries", VArr(fnSummaries)),
                     ("unknown", VInt(@unknownCnt)),
                     ("failed", VInt(@failedCnt)),
+                    ("proved_bounded", VInt(@provedBoundedCnt)),
                     ("proved", VInt(@provedCnt)),
                     ("functions", VInt(totalFnCnt)),
+                    ("bound_adt", VInt(boundAdtDepth)),
                     ("float_model", VStr(floatModelStr(floatModel))),
                     ("file", VStr(entryFile)),
                     ("ok", VBool(okAll)),
@@ -5749,16 +6029,26 @@ pub def verifyCoreProgramWithOptionsJsonSink(
                     printLn(prefix + em.leeLeanFile + " (fn: " + em.leeFn + ", ir_hash: " + em.leeIrHash + ", theorem: " + em.leeTheorem + ")" + suffix)
                 });
                 let fmSuffix = if (floatModel == FmReal) ", float-model=real" else "";
+                let baSuffix = if (boundAdtDepth > 0) ", bound-adt=" + intToStr(boundAdtDepth) else "";
                 if (okAll) {
-                    printLn(
-                        "VERIFIED: " + entryFile
-                        + " (" + intToStr(totalFnCnt) + " functions, "
-                        + intToStr(@provedCnt) + " obligations proved" + fmSuffix + ")"
-                    );
+                    if (@provedBoundedCnt > 0) {
+                        printLn(
+                            "VERIFIED (BOUNDED, depth<=" + intToStr(boundAdtDepth) + "): " + entryFile
+                            + " (" + intToStr(totalFnCnt) + " functions, "
+                            + intToStr(@provedCnt) + " proved, "
+                            + intToStr(@provedBoundedCnt) + " proved_bounded" + fmSuffix + baSuffix + ")"
+                        )
+                    } else {
+                        printLn(
+                            "VERIFIED: " + entryFile
+                            + " (" + intToStr(totalFnCnt) + " functions, "
+                            + intToStr(@provedCnt) + " obligations proved" + fmSuffix + baSuffix + ")"
+                        )
+                    };
                     Ok(0)
                 } else {
                     forEach(results, (ob: ObResult) -> {
-                        if (ob.obStatus != ObProved) {
+                        if (ob.obStatus != ObProved && ob.obStatus != ObProvedBounded) {
                             let diagStr = match ob.obHint {
                                 Some(h) -> formatSpanDiagHint("verify", ob.obSpan, ob.obMsg, h),
                                 None -> formatSpanDiag("verify", ob.obSpan, ob.obMsg),
@@ -5766,11 +6056,12 @@ pub def verifyCoreProgramWithOptionsJsonSink(
                             printLn(diagStr)
                         }
                     });
+                    let pbPart = if (@provedBoundedCnt > 0) ", " + intToStr(@provedBoundedCnt) + " proved_bounded" else "";
                     printLn(
                         "FAILED: " + entryFile
-                        + " (" + intToStr(@provedCnt) + " proved, "
+                        + " (" + intToStr(@provedCnt) + " proved" + pbPart + ", "
                         + intToStr(@failedCnt) + " failed, "
-                        + intToStr(@unknownCnt) + " unknown" + fmSuffix + ")"
+                        + intToStr(@unknownCnt) + " unknown" + fmSuffix + baSuffix + ")"
                     );
                     Ok(1)
                 }
@@ -5799,7 +6090,7 @@ pub def verifyCoreProgramWithOptions(
 ): Result Int String =
     verifyCoreProgramWithOptionsJsonSink(
         prog, entryFile, scopeDirs, jsonOut, None, session, timeoutMs,
-        checkImplicit, fnFilters, verifyAll, protocolMode, protocolSteps, true, false, true, FmIeee, Nil, emitLeanDir, checkLeanLock
+        checkImplicit, fnFilters, verifyAll, protocolMode, protocolSteps, true, false, true, FmIeee, 0, Nil, emitLeanDir, checkLeanLock
     )
 
 pub def verifyCoreProgramWithScopes(
@@ -5926,10 +6217,10 @@ pub def computeVerifiedSafeFns(
     let optAutoSumsCell: Cell (Map String AutoFnSummary) = cell (mapNew());
     let runVerifyOne = (sp: FnSpec) -> {
         let ctx = ctxWithAutoSummaries(
-            // Compiler optimizations (`--verified-opt`) are strictly locked to exact IEEE-754 semantics.
+            // Compiler optimizations (`--verified-opt`) are strictly locked to exact IEEE-754 semantics and unbounded proofs.
             newVerifyCtx(
                 prog, specs, adtMaps, callGraph, facts,
-                aliasRiskCallees, Some(provedMap), @blocked, session, timeoutMs, true, FmIeee, None
+                aliasRiskCallees, Some(provedMap), @blocked, session, timeoutMs, true, FmIeee, 0, None
             ),
             @optAutoSumsCell
         );
@@ -5957,7 +6248,7 @@ pub def computeVerifiedSafeFns(
         None -> {
             let optAutoBaseCtx = newVerifyCtx(
                 prog, specs, adtMaps, callGraph, facts,
-                aliasRiskCallees, Some(provedMap), @blocked, session, timeoutMs, true, FmIeee, None
+                aliasRiskCallees, Some(provedMap), @blocked, session, timeoutMs, true, FmIeee, 0, None
             );
             optAutoSumsCell <- inferPrivateAutoSummaries(
                 optAutoBaseCtx, prog, listMap(allEligible, (sp: FnSpec) -> sp.fsName), evalTerm, evalContractTerm
@@ -6056,7 +6347,7 @@ pub def computeVerifiedSafeFns(
             // OR implicit non-aliasing preconditions on mutable parameters (Iron Law 1 + V2 + W2)
             let aliasCtx = newVerifyCtx(
                 prog, specs, adtMaps, callGraph, facts,
-                aliasRiskCallees, None, @blocked, session, 100, true, FmIeee, None
+                aliasRiskCallees, None, @blocked, session, 100, true, FmIeee, 0, None
             );
             let fnHasImplicitAliasPrecond = (params: List VarDecl) -> {
                 let mutCnt = cell 0;

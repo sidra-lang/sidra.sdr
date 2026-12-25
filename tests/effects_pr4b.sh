@@ -1691,6 +1691,7 @@ def main(): Void = {
 EOF
 
 "$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e "$TMP_DIR/t06a_layer_isolation_ir.sdr" -o "$TMP_DIR/t06a_o2.ll"
+CC="$CC" HOST_CC_TARGET="$HOST_CC_TARGET" TMP_DIR="$TMP_DIR" sh "$(dirname "$0")/verify_ir.sh" "$TMP_DIR/t06a_o2.ll"
 "$PYTHON" - "$TMP_DIR/t06a_o2.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
@@ -2069,6 +2070,7 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 "$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e "$TMP_DIR/t06d_adt_effects_and_r2_regressions.sdr" -o "$TMP_DIR/t06d_o2.ll"
+CC="$CC" HOST_CC_TARGET="$HOST_CC_TARGET" TMP_DIR="$TMP_DIR" sh "$(dirname "$0")/verify_ir.sh" "$TMP_DIR/t06d_o2.ll"
 "$PYTHON" - "$TMP_DIR/t06d_o2.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()

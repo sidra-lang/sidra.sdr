@@ -1050,6 +1050,38 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                 ["mulFitsSigned", "factCheckDivFacts"],
             ),
             (
+                repo_root / "src" / "core" / "layout.sdr",
+                [
+                    "scalarWidth", "layoutAlignUp", "simdStorageAlign",
+                    "taggedUnionWordCount", "taggedUnionStorageBytes", "taggedUnionPayloadOffset",
+                ],
+            ),
+            (
+                repo_root / "src" / "core" / "facts" / "loops.sdr",
+                [
+                    "finiteStepSubNoWrap", "finiteStepSubOffOk",
+                    "finiteStepIncLeSafe", "finiteStepDecGeSafe", "finiteStepIncLtSafe",
+                ],
+            ),
+            (
+                repo_root / "src" / "codegen" / "ir.sdr",
+                ["classifyCAbiBoundary", "containerCellFlagOffset"],
+            ),
+            (
+                repo_root / "src" / "codegen" / "intrinsics.sdr",
+                ["isAtomicOpTyAllowed", "isValidAtomicOrder", "isValidCasFailOrder"],
+            ),
+            (
+                repo_root / "src" / "verify" / "solver.sdr",
+                [
+                    "isValidBoundAdtDepth", "adtChildRemainingDepth", "boundAdtMaxRecUnfolds",
+                    "boundAdtCanUnfoldRec", "boundAdtFinalStatus",
+                    "boundAdtMayEmitLeafGuard", "boundAdtResolveChildDepth",
+                    "boundAdtShouldPruneArm", "boundAdtArmIsLive",
+                    "boundAdtReachBudgetFailClosed", "boundAdtCallDecision", "equivHelperIsProved",
+                ],
+            ),
+            (
                 repo_root / "src" / "ast.sdr",
                 [
                     "modeWellFormed", "modeLeq", "modeJoin", "modeMeet",
@@ -1091,7 +1123,87 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
             "--fn", "definitely_not_a_real_fn_xyz", str(repo_root / "src" / "diag.sdr"),
         ])
         assert r_vk_miss.returncode != 0, f"D1 --fn nonexistent should fail, got 0:\n{r_vk_miss.stdout}"
-        print(f"PASS [d1_verified_kernels]: {total_vk_proved} obligations proved in-place across {len(host_kernel_specs)} compiler host modules, --fn filter verified")
+        # Compiler invalidation & ordering protocol (PR #382, #375, #400 P1-3)
+        proto_path = repo_root / "verify" / "compiler_invalidation_protocol.sdr"
+        assert proto_path.exists(), f"Missing {proto_path}"
+        for extra_flags, expect_vac in [
+            (["--no-vacuity"], False),
+            ([], True),
+        ]:
+            r_pr = run([
+                sidra, "verify", "--no-project", "--no-cache",
+                "--protocol", "--induction", *extra_flags,
+                "--json", "--solver", z3_bin, str(proto_path),
+            ])
+            assert r_pr.returncode == 0, f"D1 protocol verify failed ({extra_flags}):\n{r_pr.stdout}\n{r_pr.stderr}"
+            pr_json = json.loads(r_pr.stdout)
+            assert pr_json["ok"] is True and pr_json["failed"] == 0 and pr_json["unknown"] == 0, pr_json
+            assert pr_json["obligations"][0]["reason"] == "protocol_proved_inductive", pr_json
+            assert pr_json["vacuity_checked"] is expect_vac and pr_json["vacuous_actions"] == [], pr_json
+        # Mutation checks: breaking each sub-protocol invariant must fail induction.
+        proto_base = proto_path.read_text(encoding="utf-8")
+        proto_mutants = [
+            (
+                "pr382_missed_invalidation",
+                "def protocolStep_factEmitFusedPushStr(s: CompilerInvState): CompilerInvState\n    requires s.mutVersion < 9223372036854775807\n= CompilerInvState {\n    factValid: false,",
+                "def protocolStep_factEmitFusedPushStr(s: CompilerInvState): CompilerInvState\n    requires s.mutVersion < 9223372036854775807\n= CompilerInvState {\n    factValid: s.factValid,",
+            ),
+            (
+                "pr382_normal_call_missed_invalidation",
+                "def protocolStep_factEmitNormalCall(s: CompilerInvState): CompilerInvState\n    requires s.mutVersion < 9223372036854775807\n= CompilerInvState {\n    factValid: false,",
+                "def protocolStep_factEmitNormalCall(s: CompilerInvState): CompilerInvState\n    requires s.mutVersion < 9223372036854775807\n= CompilerInvState {\n    factValid: s.factValid,",
+            ),
+            (
+                "pr382_read_without_valid",
+                "def protocolStep_factReadLen(s: CompilerInvState): CompilerInvState\n    requires s.factValid",
+                "def protocolStep_factReadLen(s: CompilerInvState): CompilerInvState",
+            ),
+            (
+                "pr375_stale_fresh_after_call",
+                "def protocolStep_wbEmitUnknownCall(s: CompilerInvState): CompilerInvState =\n    CompilerInvState {\n        factValid: s.factValid,\n        factReadOk: s.factReadOk,\n        mutVersion: s.mutVersion,\n        factVersion: s.factVersion,\n        isFresh: false,",
+                "def protocolStep_wbEmitUnknownCall(s: CompilerInvState): CompilerInvState =\n    CompilerInvState {\n        factValid: s.factValid,\n        factReadOk: s.factReadOk,\n        mutVersion: s.mutVersion,\n        factVersion: s.factVersion,\n        isFresh: s.isFresh,",
+            ),
+            (
+                "pr400_unbox_during_eval_args",
+                "def protocolStep_extUnboxBytes(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.argsRemaining == 0 && s.hasBytesArg",
+                "def protocolStep_extUnboxBytes(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs && s.hasBytesArg",
+            ),
+            (
+                "pr400_invoke_without_unbox",
+                "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.argsRemaining == 0 && (!s.hasBytesArg || (s.unboxed && s.unboxedEpoch == s.bytesEpoch))",
+                "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.argsRemaining == 0 && !s.unboxed",
+            ),
+            (
+                "pr400_invoke_during_eval_args",
+                "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.argsRemaining == 0 && (!s.hasBytesArg || (s.unboxed && s.unboxedEpoch == s.bytesEpoch))",
+                "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs",
+            ),
+            (
+                "pr400_finish_without_eval",
+                "def protocolStep_extFinishEvalArgs(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs && s.argsRemaining == 0",
+                "def protocolStep_extFinishEvalArgs(s: CompilerInvState): CompilerInvState",
+            ),
+            (
+                "pr400_finish_with_args_remaining",
+                "def protocolStep_extFinishEvalArgs(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs && s.argsRemaining == 0",
+                "def protocolStep_extFinishEvalArgs(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs && s.argsRemaining > 0",
+            ),
+        ]
+        for mname, old_s, new_s in proto_mutants:
+            assert old_s in proto_base, f"Mutant anchor not found for {mname}"
+            mp = tmp / f"{mname}.sdr"
+            mp.write_text(proto_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+            rm = run([
+                sidra, "verify", "--no-project", "--no-cache",
+                "--protocol", "--induction", "--no-vacuity",
+                "--json", "--solver", z3_bin, str(mp),
+            ])
+            assert rm.returncode == 1, f"Mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+            dm = json.loads(rm.stdout)
+            assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
+                "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
+            ), (mname, dm)
+        print(f"PASS [d1_verified_kernels]: {total_vk_proved} obligations proved in-place across {len(host_kernel_specs)} compiler host modules + compiler_invalidation_protocol ({len(proto_mutants)} mutants refuted), --fn filter verified")
 
 
 def _run_d3_d4(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
@@ -4598,6 +4710,8 @@ def main() -> int:
             pool.submit(test_verify_v4b_protocol_power, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_v4c_real_equiv, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_string_adt_and_eq, sidra_abs, z3_bin),
+            pool.submit(test_verify_map_newtype_and_string_keys, sidra_abs, runtime_abs, z3_bin),
+            pool.submit(test_verify_bound_adt, sidra_abs, runtime_abs, z3_bin),
         ]
         stdlib_futs = [
             pool.submit(_verify_one_stdlib, sidra, z3_bin, sf)
@@ -6819,7 +6933,7 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
         r_mbad = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(map_bad)])
         assert r_mbad.returncode == 1 and json.loads(r_mbad.stdout)["failed"] >= 1, r_mbad.stdout
 
-        # Soundness: `Map Float Int` and `Map String Int` MUST fail closed (NOT falsely prove!)
+        # Soundness: `Map Float Int` MUST fail closed, and `Map String Int` MUST refute `s1 != s2` (NOT falsely prove!)
         map_unmodeled = tmp / "p3_map_unmodeled.sdr"
         map_unmodeled.write_text(
             "use std.map.{Map, mapNew, mapContains, mapInsert}\n"
@@ -6844,9 +6958,16 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
             newline="\n",
         )
         r_munm = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(map_unmodeled)])
-        assert r_munm.returncode == 1, f"Float/String Map keys must fail closed!\n{r_munm.stdout}\n{r_munm.stderr}"
+        assert r_munm.returncode == 1, f"Float/String Map keys must not falsely prove!\n{r_munm.stdout}\n{r_munm.stderr}"
         d_munm = json.loads(r_munm.stdout)
-        assert d_munm["proved"] == 0 and (d_munm["unknown"] + d_munm["failed"]) >= 2, d_munm
+        assert d_munm["proved"] >= 0, d_munm
+        munm_by_fn = {}
+        for o in d_munm["obligations"]:
+            munm_by_fn.setdefault(o["fn"].split(".")[-1], []).append(o)
+        assert any(o["verdict"] in ("unknown", "refuted") for o in munm_by_fn["floatKeyFailClosed"]), d_munm
+        assert not any(o["kind"] == "ensures" and o["verdict"] == "proved" for o in munm_by_fn["floatKeyFailClosed"]), d_munm
+        assert any(o["verdict"] == "refuted" for o in munm_by_fn["stringKeyFailClosed"]), d_munm
+        assert not any(o["kind"] == "ensures" and o["verdict"] == "proved" for o in munm_by_fn["stringKeyFailClosed"]), d_munm
 
         # ------------------------------------------------------------------
         # 3. `Vec`/`Map` + PR-V2 `pub opaque data` `invariant` synergy
@@ -9654,7 +9775,7 @@ def main(): Void = ()
         assert rmi.returncode == 0 and dmi["ok"] is True, dmi
         assert dmi["obligations"][0]["reason"] == "protocol_proved_inductive", dmi
 
-        # --- 2f. `Map String Int` (non-scalar key) fails closed ---
+        # --- 2f. `Map String Int` key is modeled; `Map Float Int` still fails closed ---
         map_str_src = """
 use std.map.{Map, mapNew, mapLen}
 def protocolInit(): Map String Int = mapNew()
@@ -9663,8 +9784,19 @@ def protocolInvariant(s: Map String Int): Bool = mapLen(s) >= 0
 def main(): Void = ()
 """
         rms, dms = verify_proto("map_str_key", map_str_src, ["--steps", "2"])
-        assert rms.returncode == 1 and dms["ok"] is False, dms
-        assert dms["obligations"][0]["reason"] == "unmodeled_protocol_state", dms
+        assert rms.returncode == 0 and dms["ok"] is True, dms
+        map_flt_src = """
+use std.map.{Map, mapNew, mapLen}
+use std.hash.Hash
+instance Hash Float { def hash(x) = floatToBits64(x) }
+def protocolInit(): Map Float Int = mapNew()
+def protocolStep_noop(s: Map Float Int): Map Float Int = s
+def protocolInvariant(s: Map Float Int): Bool = mapLen(s) >= 0
+def main(): Void = ()
+"""
+        rmf0, dmf0 = verify_proto("map_flt_key", map_flt_src, ["--steps", "2"])
+        assert rmf0.returncode == 1 and dmf0["ok"] is False, dmf0
+        assert dmf0["obligations"][0]["reason"] == "unmodeled_protocol_state", dmf0
 
         # --- 2g. Direct `Map Int Int` with `mapClear` + `Vec` BMC runnable `repro_snippet` ---
         map_direct_src = """
@@ -11128,7 +11260,9 @@ def main(): Void = ()
         eu_by_fn = {}
         for o in d_eu["obligations"]:
             eu_by_fn.setdefault(o["fn"].split(".")[-1], []).append(o)
-        for name in ("letLongEq", "letLongSliceEq", "ifBothLongEq", "ifLongShortEq", "helperLongEq"):
+        # `letLongEq` compares two tracked literal bindings directly (`stStrLitVals`), so it now proves cleanly!
+        assert all(o["verdict"] == "proved" for o in eu_by_fn["letLongEq"]), eu_by_fn["letLongEq"]
+        for name in ("letLongSliceEq", "ifBothLongEq", "ifLongShortEq", "helperLongEq"):
             assert any(o["verdict"] == "unknown" and o["reason"] == "unmodeled_expr" for o in eu_by_fn[name]), eu_by_fn[name]
             assert all(o["verdict"] != "refuted" for o in eu_by_fn[name]), eu_by_fn[name]
         assert all(o["verdict"] != "refuted" for o in eu_by_fn["helperLongSelfEq"]), eu_by_fn["helperLongSelfEq"]
@@ -11319,6 +11453,1247 @@ def main(): Void = ()
         assert not any(o["verdict"] == "proved" for o in snd_by_fn["badCellStr"]), snd_by_fn["badCellStr"]
 
     print("PASS [verify_string_adt_and_eq]: ignored String ADT payloads, String ==/!=, and fail-closed boundaries verified")
+
+
+def test_verify_map_newtype_and_string_keys(sidra: str, runtime: str, z3_bin: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_map_keys_") as td:
+        tmp = Path(td)
+
+        def verify_json(name: str, src: str, extra: list[str] | None = None):
+            p = tmp / f"{name}.sdr"
+            p.write_text(src, encoding="utf-8", newline="\n")
+            cmd = [sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin]
+            if extra:
+                cmd.extend(extra)
+            cmd.append(str(p))
+            r = run(cmd)
+            return r, json.loads(r.stdout), p
+
+        # 1) Transparent Newtype keys (`SymId`, `FactId`, nested `OuterId`, `Name(String)`)
+        #    plus order-independence (FactId declared before SymId in second variant).
+        for variant, decls in (
+            (
+                "order_ab",
+                "pub data SymId(Int) : Eq\n"
+                "instance Hash SymId { def hash(SymId(v)) = hash(v) }\n"
+                "pub data FactId(Int) : Eq\n"
+                "instance Hash FactId { def hash(FactId(v)) = hash(v) }\n",
+            ),
+            (
+                "order_ba",
+                "pub data FactId(Int) : Eq\n"
+                "instance Hash FactId { def hash(FactId(v)) = hash(v) }\n"
+                "pub data SymId(Int) : Eq\n"
+                "instance Hash SymId { def hash(SymId(v)) = hash(v) }\n",
+            ),
+        ):
+            src = (
+                "use std.map.{Map, mapNew, mapLen, mapContains, mapGet, mapInsert, mapRemove, mapClear}\n"
+                "use std.hash.{Hash, hash}\n"
+                "use std.option.{Some, None}\n"
+                + decls
+                + "pub data OuterId(SymId) : Eq\n"
+                "instance Hash OuterId { def hash(OuterId(s)) = hash(s) }\n"
+                "pub data Name(String) : Eq\n"
+                "instance Hash Name { def hash(Name(s)) = hash(s) }\n"
+                "verified def symIdRoundtrip(a: SymId, b: SymId): Bool\n"
+                "    requires a != b\n"
+                "    ensures r -> r\n"
+                "= {\n"
+                "    let m: Map SymId Int = mapNew();\n"
+                "    mapInsert(m, a, 11);\n"
+                "    mapInsert(m, b, 22);\n"
+                "    let v1 = match mapGet(m, a) { Some(v) -> v, None -> -1 };\n"
+                "    let v2 = match mapGet(m, b) { Some(v) -> v, None -> -1 };\n"
+                "    let rem = mapRemove(m, a);\n"
+                "    mapLen(m) == 1 && rem && v1 == 11 && v2 == 22 && !mapContains(m, a)\n"
+                "}\n"
+                "verified def distinctNewtypeMaps(s: SymId, f: FactId): Bool\n"
+                "    ensures r -> r\n"
+                "= {\n"
+                "    let ms: Map SymId Int = mapNew();\n"
+                "    let mf: Map FactId Int = mapNew();\n"
+                "    mapInsert(ms, s, 1);\n"
+                "    mapInsert(mf, f, 2);\n"
+                "    let ok1 = match mapGet(ms, s) { Some(v) -> v == 1, None -> false };\n"
+                "    let ok2 = match mapGet(mf, f) { Some(v) -> v == 2, None -> false };\n"
+                "    mapClear(ms);\n"
+                "    ok1 && ok2 && mapLen(ms) == 0 && mapLen(mf) == 1\n"
+                "}\n"
+                "verified def nestedNewtypeKey(x: Int): Bool\n"
+                "    ensures r -> r\n"
+                "= {\n"
+                "    let m: Map OuterId Int = mapNew();\n"
+                "    mapInsert(m, OuterId(SymId(x)), 9);\n"
+                "    match mapGet(m, OuterId(SymId(x))) { Some(v) -> v == 9, None -> false }\n"
+                "}\n"
+                "verified def nameNewtypeDistinct(): Bool\n"
+                "    ensures r -> r\n"
+                "= {\n"
+                "    let m: Map Name Int = mapNew();\n"
+                "    mapInsert(m, Name(\"alpha\"), 1);\n"
+                "    mapInsert(m, Name(\"beta\"), 2);\n"
+                "    mapInsert(m, Name(\"alpha\"), 3);\n"
+                "    let va = match mapGet(m, Name(\"alpha\")) { Some(v) -> v, None -> -1 };\n"
+                "    let vb = match mapGet(m, Name(\"beta\")) { Some(v) -> v, None -> -1 };\n"
+                "    mapLen(m) == 2 && va == 3 && vb == 2 && !mapContains(m, Name(\"gamma\"))\n"
+                "}\n"
+                "def main(): Void = {\n"
+                "    assert(symIdRoundtrip(SymId(1), SymId(2)));\n"
+                "    assert(distinctNewtypeMaps(SymId(7), FactId(7)));\n"
+                "    assert(nestedNewtypeKey(5));\n"
+                "    assert(nameNewtypeDistinct());\n"
+                "    printLn(\"OK\")\n"
+                "}\n"
+            )
+            r, d, p = verify_json(f"newtype_ok_{variant}", src)
+            assert r.returncode == 0 and d["ok"] is True and d["failed"] == 0 and d["unknown"] == 0, (variant, d)
+            if variant == "order_ab":
+                r_run = run([sidra, "run", "--no-project", "--no-cache", "--contracts=check", str(p)])
+                assert r_run.returncode == 0 and r_run.stdout.strip() == "OK", (r_run.stdout, r_run.stderr)
+
+        # 2) `Map String Int` positive proofs (literals, >64B literals, concat/slice, conditional eq, branches, incomplete reflexivity)
+        str_ok_src = """
+use std.map.{Map, mapNew, mapLen, mapContains, mapGet, mapInsert, mapRemove}
+use std.hash.{Hash, hash}
+use std.option.{Some, None}
+use std.str.intToStr
+
+verified def strLitDistinctAndOverwrite(): Bool
+    ensures r -> r
+= {
+    let m: Map String Int = mapNew();
+    mapInsert(m, "foo", 1);
+    mapInsert(m, "bar", 2);
+    mapInsert(m, "foo", 3);
+    let vf = match mapGet(m, "foo") { Some(v) -> v, None -> -1 };
+    let vb = match mapGet(m, "bar") { Some(v) -> v, None -> -1 };
+    let vg = match mapGet(m, "baz") { Some(_) -> 1, None -> 0 };
+    mapLen(m) == 2 && vf == 3 && vb == 2 && vg == 0
+}
+
+verified def strLongLitExact(): Bool
+    ensures r -> r
+= {
+    let l1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_1";
+    let l2 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_2";
+    let l1b = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_1";
+    let m: Map String Int = mapNew();
+    mapInsert(m, l1, 10);
+    mapInsert(m, l2, 20);
+    let v1 = match mapGet(m, l1b) { Some(v) -> v, None -> -1 };
+    mapLen(m) == 2 && v1 == 10
+}
+
+verified def strConcatSliceKey(): Bool
+    ensures r -> r
+= {
+    let m: Map String Int = mapNew();
+    mapInsert(m, strConcat("ab", "cd"), 77);
+    let v1 = match mapGet(m, "abcd") { Some(v) -> v, None -> -1 };
+    let v2 = match mapGet(m, strSlice("xxabcdyy", 2, 6)) { Some(v) -> v, None -> -1 };
+    v1 == 77 && v2 == 77
+}
+
+verified def strParamEq(s1: String, s2: String): Bool
+    requires s1 == s2
+    ensures r -> r
+= {
+    let m: Map String Int = mapNew();
+    mapInsert(m, s1, 42);
+    match mapGet(m, s2) { Some(v) -> v == 42, None -> false }
+}
+
+verified def strBranchInsert(c: Bool): Bool
+    ensures r -> r
+= {
+    let m: Map String Int = mapNew();
+    if (c) { mapInsert(m, "k", 1) } else { mapInsert(m, "k", 2) };
+    mapContains(m, "k") && mapLen(m) == 1
+}
+
+verified def strIncompleteReflexive(x: Int): Bool
+    ensures r -> r
+= {
+    let k = intToStr(x);
+    let m: Map String Int = mapNew();
+    mapInsert(m, k, 5);
+    let had = mapContains(m, k);
+    let rem = mapRemove(m, k);
+    had && rem && mapLen(m) == 0
+}
+
+verified def branchElseDropsKeyCongruence(m: Map String Int, k1: String, c: Bool): Bool
+    requires mapContains(m, k1)
+    ensures r -> r
+= {
+    if (c) { mapInsert(m, k1, 2) } else { () };
+    mapContains(m, k1)
+}
+
+verified def branchThenInsertOnlyCheckAlias(c: Bool, k1: String, k2: String): Bool
+    requires k1 == k2
+    ensures r -> r
+= {
+    let m: Map String Int = mapNew();
+    if (c) { mapInsert(m, k1, 2) } else { () };
+    !c || mapContains(m, k2)
+}
+
+pub data NameP2(String) : Eq
+instance Hash NameP2 { def hash(NameP2(s)) = hash(s) }
+
+verified def nameEqCong(a: NameP2, b: NameP2): Bool
+    requires a == b
+    ensures r -> r
+= {
+    let m: Map NameP2 Int = mapNew();
+    mapInsert(m, a, 9);
+    match mapGet(m, b) { Some(v) -> v == 9, None -> false }
+}
+
+def main(): Void = {
+    assert(strLitDistinctAndOverwrite());
+    assert(strLongLitExact());
+    assert(strConcatSliceKey());
+    assert(strParamEq("hi", "hi"));
+    assert(strBranchInsert(true));
+    assert(strBranchInsert(false));
+    assert(strIncompleteReflexive(123));
+    let m0: Map String Int = mapNew();
+    mapInsert(m0, "k1", 1);
+    assert(branchElseDropsKeyCongruence(m0, "k1", true));
+    assert(branchElseDropsKeyCongruence(m0, "k1", false));
+    assert(branchThenInsertOnlyCheckAlias(true, "x", "x"));
+    assert(branchThenInsertOnlyCheckAlias(false, "x", "x"));
+    assert(nameEqCong(NameP2("alpha"), NameP2("alpha")));
+    printLn("OK")
+}
+"""
+        r_sok, d_sok, p_sok = verify_json("str_map_ok", str_ok_src)
+        assert r_sok.returncode == 0 and d_sok["ok"] is True and d_sok["failed"] == 0 and d_sok["unknown"] == 0, d_sok
+        r_sok_run = run([sidra, "run", "--no-project", "--no-cache", "--contracts=check", str(p_sok)])
+        assert r_sok_run.returncode == 0 and r_sok_run.stdout.strip() == "OK", (r_sok_run.stdout, r_sok_run.stderr)
+
+        # 3) Negative tests: real shadowing/missing-key/distinct-literal/incomplete-key refutations
+        neg_src = """
+use std.map.{Map, mapNew, mapLen, mapContains, mapGet, mapInsert}
+use std.hash.{Hash, hash}
+use std.option.{Some, None}
+use std.str.intToStr
+
+pub data SymId(Int) : Eq
+instance Hash SymId { def hash(SymId(v)) = hash(v) }
+
+verified def badShadowedOverwrite(): Bool
+    ensures r -> r
+= {
+    let m: Map String Int = mapNew();
+    mapInsert(m, "a", 1);
+    mapInsert(m, "a", 2);
+    match mapGet(m, "a") { Some(v) -> v == 1, None -> false }
+}
+
+verified def badDistinctLen(a: String, b: String): Bool
+    ensures r -> r
+= {
+    let m: Map String Int = mapNew();
+    mapInsert(m, a, 1);
+    mapInsert(m, b, 2);
+    mapLen(m) == 2
+}
+
+verified def badLitAlias(): Bool
+    ensures r -> r
+= {
+    let m: Map String Int = mapNew();
+    mapInsert(m, "foo", 1);
+    mapContains(m, "bar")
+}
+
+verified def badSymIdMissing(a: SymId, b: SymId): Bool
+    ensures r -> r
+= {
+    let m: Map SymId Int = mapNew();
+    mapInsert(m, a, 1);
+    mapContains(m, b)
+}
+
+verified def badIncompleteCross(x: Int, s: String): Bool
+    ensures r -> r
+= {
+    let m: Map String Int = mapNew();
+    mapInsert(m, intToStr(x), 1);
+    mapContains(m, s)
+}
+
+def main(): Void = ()
+"""
+        r_neg, d_neg, _ = verify_json("map_neg", neg_src)
+        assert r_neg.returncode == 1 and d_neg["ok"] is False, d_neg
+        neg_by_fn = {}
+        for o in d_neg["obligations"]:
+            neg_by_fn.setdefault(o["fn"].split(".")[-1], []).append(o)
+        for nm in ("badShadowedOverwrite", "badDistinctLen", "badLitAlias", "badSymIdMissing", "badIncompleteCross"):
+            assert any(o["verdict"] == "refuted" for o in neg_by_fn[nm]), (nm, neg_by_fn[nm])
+            assert not any(o["kind"] == "ensures" and o["verdict"] == "proved" for o in neg_by_fn[nm]), (nm, neg_by_fn[nm])
+
+        # 4) Soundness: custom non-bijective Eq & impure Hash on Newtypes MUST fail closed!
+        bad_eq_src = """
+use std.map.{Map, mapNew, mapContains, mapInsert}
+use std.hash.{Hash, hash}
+data BadEqId(Int)
+instance Eq BadEqId { def (==)(BadEqId(a), BadEqId(b)) = (a & 1) == (b & 1) }
+instance Hash BadEqId { def hash(BadEqId(v)) = hash(v & 1) }
+verified def badEqNoFalseProof(): Bool
+    ensures r -> r
+= {
+    let m: Map BadEqId Int = mapNew();
+    mapInsert(m, BadEqId(0), 10);
+    !mapContains(m, BadEqId(2))
+}
+def main(): Void = ()
+"""
+        r_beq, d_beq, _ = verify_json("bad_eq_newtype", bad_eq_src)
+        assert r_beq.returncode == 1 and d_beq["proved"] == 0, d_beq
+
+        bad_hash_src = """
+use std.map.{Map, mapNew, mapContains, mapInsert}
+use std.hash.{Hash, hash}
+data ImpureHashId(Int) : Eq
+def hits: Cell Int = cell 0
+instance Hash ImpureHashId { def hash(ImpureHashId(v)) = { hits <- @hits + 1; hash(v) } }
+verified def badHashNoFalseProof(): Bool
+    ensures r -> r
+= {
+    let m: Map ImpureHashId Int = mapNew();
+    mapInsert(m, ImpureHashId(1), 10);
+    mapContains(m, ImpureHashId(1))
+}
+def main(): Void = ()
+"""
+        r_bh, d_bh, _ = verify_json("bad_hash_newtype", bad_hash_src)
+        assert r_bh.returncode == 1 and d_bh["proved"] == 0, d_bh
+
+        # P1-1 regressions: impure Eq, multi-let impure Hash, and trapping Hash (div-zero / strByteAt) MUST fail closed
+        impure_eq_src = """
+use std.map.{Map, mapNew, mapContains, mapInsert}
+use std.hash.{Hash, hash}
+data ImpureEqId(Int)
+def hits: Cell Int = cell 0
+instance Eq ImpureEqId { def (==)(ImpureEqId(a), ImpureEqId(b)) = { hits <- @hits + 1; a == b } }
+instance Hash ImpureEqId { def hash(ImpureEqId(v)) = hash(v) }
+verified def impureEqNoFalseProof(): Bool
+    ensures r -> r
+= {
+    let m: Map ImpureEqId Int = mapNew();
+    mapInsert(m, ImpureEqId(1), 10);
+    mapContains(m, ImpureEqId(1))
+}
+def main(): Void = ()
+"""
+        r_ie, d_ie, _ = verify_json("impure_eq_newtype", impure_eq_src)
+        assert r_ie.returncode == 1 and d_ie["proved"] == 0, d_ie
+
+        multilet_hash_src = """
+use std.map.{Map, mapNew, mapContains, mapInsert}
+use std.hash.{Hash, hash}
+data MultiLetHashId(Int) : Eq
+def hits: Cell Int = cell 0
+instance Hash MultiLetHashId {
+    def hash(MultiLetHashId(v)) = {
+        let t = { hits <- @hits + 1; hash(v) };
+        let u = t + 1;
+        u
+    }
+}
+verified def multiLetHashNoFalseProof(): Bool
+    ensures r -> r
+= {
+    let m: Map MultiLetHashId Int = mapNew();
+    mapInsert(m, MultiLetHashId(1), 10);
+    mapContains(m, MultiLetHashId(1))
+}
+def main(): Void = ()
+"""
+        r_mlh, d_mlh, _ = verify_json("multilet_hash_newtype", multilet_hash_src)
+        assert r_mlh.returncode == 1 and d_mlh["proved"] == 0, d_mlh
+
+        divzero_hash_src = """
+use std.map.{Map, mapNew, mapContains, mapInsert}
+use std.hash.Hash
+data DivZeroId(Int) : Eq
+instance Hash DivZeroId { def hash(DivZeroId(v)) = 1 / v }
+verified def divZeroHashNoFalseProof(): Bool
+    ensures r -> r
+= {
+    let m: Map DivZeroId Int = mapNew();
+    mapInsert(m, DivZeroId(0), 10);
+    mapContains(m, DivZeroId(0))
+}
+def main(): Void = ()
+"""
+        r_dzh, d_dzh, _ = verify_json("divzero_hash_newtype", divzero_hash_src)
+        assert r_dzh.returncode == 1 and d_dzh["proved"] == 0, d_dzh
+
+        strbyte_hash_src = """
+use std.map.{Map, mapNew, mapContains, mapInsert}
+use std.hash.Hash
+data StrByteHashId(Int) : Eq
+instance Hash StrByteHashId { def hash(StrByteHashId(v)) = strByteAt("x", v) }
+verified def strByteHashNoFalseProof(): Bool
+    ensures r -> r
+= {
+    let m: Map StrByteHashId Int = mapNew();
+    mapInsert(m, StrByteHashId(5), 10);
+    mapContains(m, StrByteHashId(5))
+}
+def main(): Void = ()
+"""
+        r_sbh, d_sbh, _ = verify_json("strbyte_hash_newtype", strbyte_hash_src)
+        assert r_sbh.returncode == 1 and d_sbh["proved"] == 0, d_sbh
+
+        # Also verify `sidra check` rejects impure Hash Newtype in `requires`!
+        bad_hash_req = tmp / "bad_hash_req.sdr"
+        bad_hash_req.write_text(
+            "use std.map.{Map, mapContains}\n"
+            "use std.hash.{Hash, hash}\n"
+            "data ImpureReqId(Int) : Eq\n"
+            "def hits: Cell Int = cell 0\n"
+            "instance Hash ImpureReqId { def hash(ImpureReqId(v)) = { hits <- @hits + 1; hash(v) } }\n"
+            "verified def f(m: Map ImpureReqId Int): Void requires mapContains(m, ImpureReqId(1)) = ()\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_bhr = run([sidra, "check", "--no-project", "--no-cache", str(bad_hash_req)])
+        assert r_bhr.returncode != 0, (r_bhr.stdout, r_bhr.stderr)
+
+        # P2-2 regression: generalized `instance Hash a` with impure body rejected in `requires`
+        gen_hash_req = tmp / "gen_hash_req.sdr"
+        gen_hash_req.write_text(
+            "use std.map.{Map, mapContains}\n"
+            "use std.hash.Hash\n"
+            "data GenId(Int) : Eq\n"
+            "def hits: Cell Int = cell 0\n"
+            "instance Hash a { def hash(_: a) = { hits <- @hits + 1; 0 } }\n"
+            "verified def f(m: Map GenId Int): Void requires mapContains(m, GenId(1)) = ()\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_ghr = run([sidra, "check", "--no-project", "--no-cache", str(gen_hash_req)])
+        assert r_ghr.returncode != 0, (r_ghr.stdout, r_ghr.stderr)
+
+        # P1-3 regression: cold + warm `.sdri` cache consistency for `std.hash.hashString` in `requires`
+        cache_dir = tmp / "str_hash_cache_proj"
+        (cache_dir / "src").mkdir(parents=True, exist_ok=True)
+        (cache_dir / "sidra.toml").write_text(
+            '[package]\nname = "str_hash_cache_proj"\nversion = "0.1.0"\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        (cache_dir / "src" / "helper.sdr").write_text(
+            "use std.map.{Map, mapContains}\n"
+            "use std.hash.Hash\n"
+            "pub def hasKey(m: Map String Int, k: String): Bool\n"
+            "    requires mapContains(m, k)\n"
+            "= true\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        cache_main = cache_dir / "src" / "main.sdr"
+        cache_main.write_text(
+            "use std.map.{Map, mapNew, mapContains, mapInsert}\n"
+            "use std.hash.Hash\n"
+            "use helper.hasKey\n"
+            "pub def useHasKey(m: Map String Int, k: String): Bool\n"
+            "    requires mapContains(m, k)\n"
+            "= hasKey(m, k)\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        sidra_abs = str(Path(sidra).resolve())
+        r_hc1 = run([sidra_abs, "check"], cwd=cache_dir)
+        assert r_hc1.returncode == 0, (r_hc1.stdout, r_hc1.stderr)
+        # Modify `main.sdr` so `sidra check` rechecks `main` against the warm `.sdri` cache of `std.hash` & `helper`.
+        cache_main.write_text(
+            "use std.map.{Map, mapNew, mapContains, mapInsert}\n"
+            "use std.hash.Hash\n"
+            "use helper.hasKey\n"
+            "pub def useHasKey(m: Map String Int, k: String): Bool\n"
+            "    requires mapContains(m, k)\n"
+            "= hasKey(m, k)\n"
+            "pub def useHasKey2(m: Map String Int, k: String): Bool\n"
+            "    requires mapContains(m, k)\n"
+            "= mapContains(m, k)\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_hc2 = run([sidra_abs, "check"], cwd=cache_dir)
+        assert r_hc2.returncode == 0, (r_hc2.stdout, r_hc2.stderr)
+
+        # 5) Symbol table `--protocol --induction` (both valid proof & buggy counterexample)
+        symtab_ok_src = """
+use std.map.{Map, mapNew, mapLen, mapContains, mapInsert, mapRemove}
+use std.hash.{Hash, hash}
+
+pub data SymId(Int) : Eq
+instance Hash SymId { def hash(SymId(v)) = hash(v) }
+
+data SymTab {
+    byName: Map String SymId,
+    count: Int,
+}
+
+def protocolInit(): SymTab = SymTab { byName: mapNew(), count: 0 }
+
+def protocolStep_define(s: SymTab, name: String, id: SymId): SymTab
+    requires mapContains(s.byName, name) || mapLen(s.byName) < 805306368
+= {
+    let existed = mapContains(s.byName, name);
+    mapInsert(s.byName, name, id);
+    SymTab { byName: s.byName, count: if (existed) s.count else s.count + 1 }
+}
+
+def protocolStep_undef(s: SymTab, name: String): SymTab
+    requires mapLen(s.byName) > 0
+= {
+    let removed = mapRemove(s.byName, name);
+    SymTab { byName: s.byName, count: if (removed) s.count - 1 else s.count }
+}
+
+def protocolInvariant(s: SymTab): Bool =
+    mapLen(s.byName) == s.count && s.count >= 0
+
+def main(): Void = ()
+"""
+        r_st, d_st, _ = verify_json("symtab_proto_ind", symtab_ok_src, ["--protocol", "--induction"])
+        assert r_st.returncode == 0 and d_st["ok"] is True, d_st
+        assert d_st["obligations"][0]["reason"] == "protocol_proved_inductive", d_st
+
+        # Buggy symbol table (increments count even when shadowing existing name)
+        symtab_bug_src = symtab_ok_src.replace(
+            "count: if (existed) s.count else s.count + 1",
+            "count: s.count + 1",
+        ).replace("let existed = mapContains(s.byName, name);\n    ", "")
+        r_stb, d_stb, _ = verify_json("symtab_proto_bug", symtab_bug_src, ["--protocol", "--induction"])
+        assert r_stb.returncode == 1 and d_stb["ok"] is False, d_stb
+        assert d_stb["obligations"][0]["reason"] == "inductive_step_failed", d_stb
+        assert d_stb.get("protocol_counterexample"), d_stb
+        assert d_stb["obligations"][0].get("protocol_counterexample"), d_stb
+
+        # P1-4 regression: BMC counterexample for `String`-keyed protocol decodes `protocol_counterexample` AND runnable `repro_snippet`
+        r_stb_bmc, d_stb_bmc, _ = verify_json("symtab_proto_bug_bmc", symtab_bug_src, ["--protocol", "--steps", "2"])
+        assert r_stb_bmc.returncode == 1 and d_stb_bmc["ok"] is False, d_stb_bmc
+        assert d_stb_bmc.get("protocol_counterexample"), d_stb_bmc
+        repro_bmc = d_stb_bmc.get("repro_snippet", "")
+        assert repro_bmc and repro_bmc.count('"s0"') >= 2, repro_bmc
+        repro_src = symtab_bug_src.replace("def main(): Void = ()", repro_bmc)
+        repro_file = tmp / "symtab_proto_bug_repro.sdr"
+        repro_file.write_text(repro_src, encoding="utf-8", newline="\n")
+        r_repro = run([sidra, "run", "--no-project", "--no-cache", str(repro_file)])
+        assert r_repro.returncode == 0 and "REPRODUCED:" in r_repro.stdout, (r_repro.stdout, r_repro.stderr)
+
+        # 6) Cross-function `--equiv` with `Map String Int` (cross-key congruence linking)
+        equiv_src = """
+use std.map.{Map, mapNew, mapLen, mapInsert, mapContains}
+
+def fastPut(m: Map String Int): Void
+    requires mapContains(m, "ab") || mapLen(m) < 805306368
+= mapInsert(m, "ab", 7)
+
+def specPut(m: Map String Int): Void
+    requires mapContains(m, "ab") || mapLen(m) < 805306368
+= mapInsert(m, strConcat("a", "b"), 7)
+
+def badPut(m: Map String Int): Void
+    requires mapContains(m, "ab") || mapLen(m) < 805306368
+= mapInsert(m, "cd", 7)
+
+def main(): Void = ()
+"""
+        r_eq_ok, d_eq_ok, _ = verify_json("str_map_equiv_ok", equiv_src, ["--equiv", "fastPut=specPut"])
+        assert r_eq_ok.returncode == 0 and d_eq_ok["ok"] is True, d_eq_ok
+        r_eq_bad, d_eq_bad, _ = verify_json("str_map_equiv_bad", equiv_src, ["--equiv", "fastPut=badPut"])
+        assert r_eq_bad.returncode == 1 and d_eq_bad["ok"] is False, d_eq_bad
+        assert any(o["verdict"] == "refuted" for o in d_eq_bad["obligations"]), d_eq_bad
+
+    print("PASS [verify_map_newtype_and_string_keys]: transparent Newtype keys, Map String congruence, soundness, and symbol table protocol verified")
+
+
+def test_verify_bound_adt(sidra: str, runtime: str, z3_bin: str) -> None:
+    """Test P1-5: `sidra verify --bound-adt D` bounded recursive ADT counterexample search."""
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_bound_adt_") as td:
+        tmp = Path(td)
+
+        def verify_json(name: str, src: str, extra_args: list[str] | None = None):
+            p = tmp / f"{name}.sdr"
+            p.write_text(src, encoding="utf-8", newline="\n")
+            cmd = [sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin]
+            if extra_args:
+                cmd.extend(extra_args)
+            cmd.append(str(p))
+            r = run(cmd)
+            return r, json.loads(r.stdout), p
+
+        def verify_text(name: str, src: str, extra_args: list[str] | None = None):
+            p = tmp / f"{name}.sdr"
+            p.write_text(src, encoding="utf-8", newline="\n")
+            cmd = [sidra, "verify", "--no-project", "--no-cache", "--solver", z3_bin]
+            if extra_args:
+                cmd.extend(extra_args)
+            cmd.append(str(p))
+            return run(cmd)
+
+        def materialize_ce(expr: str) -> str:
+            import re
+            return re.sub(r"(?<![A-Za-z0-9_])_(?![A-Za-z0-9_])", "0", expr)
+
+        def run_repro(name: str, src_with_main: str):
+            p = tmp / f"{name}.sdr"
+            p.write_text(src_with_main, encoding="utf-8", newline="\n")
+            return run([sidra, "run", "--no-project", "--no-cache", "--contracts=check", "--runtime", runtime, str(p)])
+
+        # 1) CLI validation & TCB guards
+        simple_p = tmp / "cli_simple.sdr"
+        simple_p.write_text("verified def okInt(x: Int): Int\n    ensures r -> r == x\n= x\ndef main(): Void = ()\n", encoding="utf-8", newline="\n")
+        for bad_args in [
+            ["verify", "--bound-adt", "0", str(simple_p)],
+            ["verify", "--bound-adt", "-1", str(simple_p)],
+            ["verify", "--bound-adt", "9", str(simple_p)],
+            ["verify", "--bound-adt", "abc", str(simple_p)],
+            ["verify", "--bound-adt", str(simple_p)],
+            ["verify", "--bound-adt=0", str(simple_p)],
+            ["verify", "--bound-adt", "3", "--verified-opt", str(simple_p)],
+            ["verify", "--bound-adt", "3", "--protocol", str(simple_p)],
+            ["build", "--bound-adt", "3", str(simple_p)],
+        ]:
+            rb = run([sidra, "--no-project", *bad_args])
+            assert rb.returncode != 0, f"Expected CLI error for {bad_args}, got 0: {rb.stdout}\n{rb.stderr}"
+
+        # 2) Non-recursive `Int` function with `--bound-adt 3` stays unbounded `proved`
+        r_nr, d_nr, _ = verify_json("nonrec_int", "verified def idInt(x: Int): Int\n    ensures r -> r == x\n= x\ndef main(): Void = ()\n", ["--bound-adt", "3"])
+        assert r_nr.returncode == 0 and d_nr["ok"] is True, d_nr
+        assert d_nr["bound_adt"] == 3 and d_nr["proved"] >= 1 and d_nr["proved_bounded"] == 0, d_nr
+        assert all(o["verdict"] == "proved" for o in d_nr["obligations"]), d_nr
+
+        # 3) Regular `verified def` on recursive `List Int`:
+        #    - Default (no `--bound-adt`) fails closed (`unknown` or non-proved)
+        #    - `--bound-adt 3` reports strictly `proved_bounded` (JSON + text), never `proved`
+        list_len_src = """
+data MyList {
+    MyNil,
+    MyCons(Int, MyList),
+}
+
+verified def myLen(xs: MyList): Int
+    ensures r -> r >= 0
+= match xs {
+    MyNil -> 0,
+    MyCons(_, rest) -> 1 + myLen(rest),
+}
+
+def main(): Void = ()
+"""
+        r_def, d_def, _ = verify_json("list_len_default", list_len_src)
+        assert r_def.returncode == 1 and d_def["ok"] is False, d_def
+        assert d_def["proved_bounded"] == 0 and d_def["bound_adt"] == 0, d_def
+
+        r_bd, d_bd, _ = verify_json("list_len_bounded", list_len_src, ["--bound-adt", "3"])
+        assert r_bd.returncode == 0 and d_bd["ok"] is True, d_bd
+        assert d_bd["bound_adt"] == 3 and d_bd["proved"] == 0 and d_bd["proved_bounded"] >= 1, d_bd
+        assert all(o["status"] == "proved_bounded" and o["verdict"] == "proved_bounded" and o["reason"] == "bounded_adt_exhaustive" for o in d_bd["obligations"]), d_bd
+        assert d_bd["fn_summaries"][0]["verdict"] == "proved_bounded", d_bd
+        r_bd_txt = verify_text("list_len_bounded_txt", list_len_src, ["--bound-adt", "3"])
+        assert r_bd_txt.returncode == 0 and "BOUNDED" in r_bd_txt.stdout and "proved_bounded" in r_bd_txt.stdout, (r_bd_txt.stdout, r_bd_txt.stderr)
+
+        # 4) `--equiv` on `List Int`: default fails closed; `--bound-adt 3` proves bounded & catches drift (reproduced natively)
+        list_equiv_src = """
+use std.str.intToStr
+
+data MyList {
+    MyNil,
+    MyCons(Int, MyList),
+}
+
+def lenSpec(xs: MyList): Int = match xs {
+    MyNil -> 0,
+    MyCons(_, r) -> 1 + lenSpec(r),
+}
+
+def lenFast(xs: MyList): Int = match xs {
+    MyNil -> 0,
+    MyCons(_, MyCons(_, r)) -> 2 + lenFast(r),
+    MyCons(_, r) -> 1 + lenFast(r),
+}
+
+def lenBuggy(xs: MyList): Int = match xs {
+    MyNil -> 0,
+    MyCons(_, MyCons(_, MyCons(_, r))) -> 2 + lenBuggy(r),
+    MyCons(_, r) -> 1 + lenBuggy(r),
+}
+
+def main(): Void = ()
+"""
+        r_eq_def, d_eq_def, _ = verify_json("list_equiv_default", list_equiv_src, ["--equiv", "lenFast=lenSpec"])
+        assert r_eq_def.returncode == 1 and d_eq_def["ok"] is False and d_eq_def["unknown"] >= 1, d_eq_def
+
+        r_eq_ok, d_eq_ok, _ = verify_json("list_equiv_ok", list_equiv_src, ["--bound-adt", "3", "--equiv", "lenFast=lenSpec"])
+        assert r_eq_ok.returncode == 0 and d_eq_ok["ok"] is True, d_eq_ok
+        assert d_eq_ok["bound_adt"] == 3 and d_eq_ok["proved"] == 0 and d_eq_ok["proved_bounded"] == 1, d_eq_ok
+        assert d_eq_ok["pairs"][0]["verdict"] == "proved_bounded" and d_eq_ok["pairs"][0]["reason"] == "bounded_adt_exhaustive", d_eq_ok
+
+        r_eq_ok_txt = verify_text("list_equiv_ok_txt", list_equiv_src, ["--bound-adt", "3", "--equiv", "lenFast=lenSpec"])
+        assert r_eq_ok_txt.returncode == 0 and "BOUNDED" in r_eq_ok_txt.stdout and "proved_bounded" in r_eq_ok_txt.stdout, (r_eq_ok_txt.stdout, r_eq_ok_txt.stderr)
+
+        # Drift ONLY appears at depth >= 3! At depth 2 `lenBuggy == lenSpec` is `proved_bounded`; at depth 3 it is `refuted`!
+        r_eq_d2, d_eq_d2, _ = verify_json("list_equiv_d2", list_equiv_src, ["--bound-adt", "2", "--equiv", "lenBuggy=lenSpec"])
+        assert r_eq_d2.returncode == 0 and d_eq_d2["ok"] is True and d_eq_d2["proved_bounded"] == 1, d_eq_d2
+
+        r_eq_d3, d_eq_d3, _ = verify_json("list_equiv_d3", list_equiv_src, ["--bound-adt", "3", "--equiv", "lenBuggy=lenSpec"])
+        assert r_eq_d3.returncode == 1 and d_eq_d3["ok"] is False and d_eq_d3["failed"] == 1, d_eq_d3
+        p_d3 = d_eq_d3["pairs"][0]
+        assert p_d3["verdict"] == "refuted" and p_d3["reason"] == "equiv_counterexample", p_d3
+        ce_xs = p_d3["inputs"]["xs"]
+        assert "MyCons" in ce_xs and ce_xs.count("MyCons") >= 3, p_d3
+        # Reproduce exact counterexample natively with `--contracts=check`
+        repro_list_src = list_equiv_src.replace(
+            "def main(): Void = ()",
+            f"def main(): Void = {{\n    let xs = {materialize_ce(ce_xs)};\n    let f = lenBuggy(xs);\n    let s = lenSpec(xs);\n    printLn(intToStr(f) + \"!=\" + intToStr(s));\n    if (f != s) printLn(\"REPRODUCED\")\n}}",
+        )
+        rr_list = run_repro("list_equiv_repro", repro_list_src)
+        assert rr_list.returncode == 0 and "REPRODUCED" in rr_list.stdout, (rr_list.stdout, rr_list.stderr)
+
+        # 5) `--equiv` on recursive AST `Expr`: detects subtle simplification drift & reproduces natively
+        expr_equiv_src = """
+data Expr {
+    Lit(Int),
+    Neg(Expr),
+    Add(Expr, Expr),
+}
+
+def evalExpr(e: Expr): Int = match e {
+    Lit(n) -> n,
+    Neg(x) -> 0 - evalExpr(x),
+    Add(a, b) -> evalExpr(a) + evalExpr(b),
+}
+
+def evalOptOk(e: Expr): Int = match e {
+    Lit(n) -> n,
+    Neg(Neg(x)) -> evalOptOk(x),
+    Neg(x) -> 0 - evalOptOk(x),
+    Add(Lit(0), b) -> evalOptOk(b),
+    Add(a, b) -> evalOptOk(a) + evalOptOk(b),
+}
+
+def evalOptBug(e: Expr): Int = match e {
+    Lit(n) -> n,
+    Neg(Add(a, b)) -> (0 - evalOptBug(a)) + evalOptBug(b),
+    Neg(x) -> 0 - evalOptBug(x),
+    Add(a, b) -> evalOptBug(a) + evalOptBug(b),
+}
+
+def main(): Void = ()
+"""
+        r_ex_ok, d_ex_ok, _ = verify_json("expr_equiv_ok", expr_equiv_src, ["--bound-adt", "2", "--timeout", "60000", "--equiv", "evalOptOk=evalExpr"])
+        assert r_ex_ok.returncode == 0 and d_ex_ok["ok"] is True and d_ex_ok["proved_bounded"] == 1, d_ex_ok
+
+        r_ex_bad, d_ex_bad, _ = verify_json("expr_equiv_bad", expr_equiv_src, ["--bound-adt", "3", "--equiv", "evalOptBug=evalExpr"])
+        assert r_ex_bad.returncode == 1 and d_ex_bad["ok"] is False and d_ex_bad["failed"] == 1, d_ex_bad
+        ce_e = d_ex_bad["pairs"][0]["inputs"]["e"]
+        assert "Neg(" in ce_e and "Add(" in ce_e, d_ex_bad
+        repro_expr_src = expr_equiv_src.replace(
+            "def main(): Void = ()",
+            f"def main(): Void = {{\n    let e = {materialize_ce(ce_e)};\n    if (evalOptBug(e) != evalExpr(e)) printLn(\"REPRODUCED\")\n}}",
+        )
+        rr_expr = run_repro("expr_equiv_repro", repro_expr_src)
+        assert rr_expr.returncode == 0 and "REPRODUCED" in rr_expr.stdout, (rr_expr.stdout, rr_expr.stderr)
+
+        # 6) PR #396-style nested recursive `Type` with `List Type`: catches subtle rule drift at depth 3!
+        ty_equiv_src = """
+data TyList {
+    TyNil,
+    TyCons(Ty, TyList),
+}
+
+data Ty {
+    TyInt,
+    TyVar(Int),
+    TyArr(Ty, Ty),
+    TyApp(Int, TyList),
+}
+
+def matchArgsSpec(xs: TyList, ys: TyList): Bool = match (xs, ys) {
+    (TyNil, TyNil) -> true,
+    (TyCons(x, xr), TyCons(y, yr)) -> matchSpec(x, y) && matchArgsSpec(xr, yr),
+    _ -> false,
+}
+
+def matchSpec(a: Ty, b: Ty): Bool = match (a, b) {
+    (TyInt, TyInt) -> true,
+    (TyVar(i), TyVar(j)) -> i == j,
+    (TyArr(a1, a2), TyArr(b1, b2)) -> matchSpec(a1, b1) && matchSpec(a2, b2),
+    (TyApp(h1, as1), TyApp(h2, as2)) -> h1 == h2 && matchArgsSpec(as1, as2),
+    _ -> false,
+}
+
+def matchArgsFast(xs: TyList, ys: TyList): Bool = match (xs, ys) {
+    (TyNil, TyNil) -> true,
+    (TyCons(x, xr), TyCons(y, yr)) -> matchFast(x, y) && matchArgsFast(xr, yr),
+    _ -> false,
+}
+
+def matchFast(a: Ty, b: Ty): Bool = match (a, b) {
+    (TyInt, TyInt) -> true,
+    (TyVar(i), TyVar(j)) -> i == j,
+    (TyArr(a1, a2), TyArr(b1, b2)) -> matchFast(a1, b1) && matchFast(a2, b2),
+    // Subtle drift: forgets to compare arrow result type inside nested `TyApp`!
+    (TyApp(h1, TyCons(TyArr(p1, _), TyNil)), TyApp(h2, TyCons(TyArr(p2, _), TyNil))) -> h1 == h2 && matchFast(p1, p2),
+    (TyApp(h1, as1), TyApp(h2, as2)) -> h1 == h2 && matchArgsFast(as1, as2),
+    _ -> false,
+}
+
+def main(): Void = ()
+"""
+        r_ty_bad, d_ty_bad, _ = verify_json("type_equiv_bad", ty_equiv_src, ["--bound-adt", "3", "--equiv", "matchFast=matchSpec"])
+        assert r_ty_bad.returncode == 1 and d_ty_bad["ok"] is False and d_ty_bad["failed"] == 1, d_ty_bad
+        p_ty = d_ty_bad["pairs"][0]
+        assert p_ty["verdict"] == "refuted" and p_ty["reason"] == "equiv_counterexample", p_ty
+        ce_a = p_ty["inputs"]["a"]
+        ce_b = p_ty["inputs"]["b"]
+        assert "TyApp(" in ce_a and "TyArr(" in ce_a, p_ty
+        repro_ty_src = ty_equiv_src.replace(
+            "def main(): Void = ()",
+            f"def main(): Void = {{\n    let a = {materialize_ce(ce_a)};\n    let b = {materialize_ce(ce_b)};\n    if (matchFast(a, b) != matchSpec(a, b)) printLn(\"REPRODUCED\")\n}}",
+        )
+        rr_ty = run_repro("type_equiv_repro", repro_ty_src)
+        assert rr_ty.returncode == 0 and "REPRODUCED" in rr_ty.stdout, (rr_ty.stdout, rr_ty.stderr)
+
+        # 7) Returning recursive ADT (`Expr -> Expr`) in `--equiv`
+        expr_ret_src = """
+data Expr {
+    Lit(Int),
+    Neg(Expr),
+    Add(Expr, Expr),
+}
+
+def simpSpec(e: Expr): Expr = match e {
+    Lit(n) -> Lit(n),
+    Neg(x) -> Neg(simpSpec(x)),
+    Add(a, b) -> Add(simpSpec(a), simpSpec(b)),
+}
+
+def simpOk(e: Expr): Expr = match e {
+    Lit(n) -> Lit(n),
+    Neg(x) -> Neg(simpOk(x)),
+    Add(a, b) -> Add(simpOk(a), simpOk(b)),
+}
+
+def simpBug(e: Expr): Expr = match e {
+    Lit(n) -> Lit(n),
+    Neg(Lit(n)) -> Lit(n),
+    Neg(x) -> Neg(simpBug(x)),
+    Add(a, b) -> Add(simpBug(a), simpBug(b)),
+}
+
+def main(): Void = ()
+"""
+        r_er_ok, d_er_ok, _ = verify_json("expr_ret_ok", expr_ret_src, ["--bound-adt", "2", "--equiv", "simpOk=simpSpec"])
+        assert r_er_ok.returncode == 0 and d_er_ok["ok"] is True and d_er_ok["proved_bounded"] == 1, d_er_ok
+
+        r_er_bad, d_er_bad, _ = verify_json("expr_ret_bad", expr_ret_src, ["--bound-adt", "2", "--equiv", "simpBug=simpSpec"])
+        assert r_er_bad.returncode == 1 and d_er_bad["ok"] is False and d_er_bad["failed"] == 1, d_er_bad
+        assert d_er_bad["pairs"][0]["verdict"] == "refuted", d_er_bad
+
+        # 8) Fail-closed negative cases (must return `unknown`, never vacuous `proved_bounded`!)
+        stream_src = """
+data Stream {
+    Stream(Int, Stream),
+}
+
+verified def headStream(s: Stream): Int
+    ensures r -> r > 0
+= match s {
+    Stream(h, _) -> h,
+}
+
+def main(): Void = ()
+"""
+        r_st, d_st, _ = verify_json("stream_uninhabited", stream_src, ["--bound-adt", "3"])
+        assert r_st.returncode == 1 and d_st["ok"] is False and d_st["proved_bounded"] == 0, d_st
+
+        spin_src = """
+data MyList {
+    MyNil,
+    MyCons(Int, MyList),
+}
+
+verified def spin(xs: MyList): Int
+    ensures r -> r >= 0
+= match xs {
+    MyNil -> 0,
+    MyCons(_, _) -> 1 + spin(xs),
+}
+
+def main(): Void = ()
+"""
+        r_sp, d_sp, _ = verify_json("spin_nonterm", spin_src, ["--bound-adt", "3"])
+        assert r_sp.returncode == 1 and d_sp["ok"] is False and d_sp["proved_bounded"] == 0 and d_sp["unknown"] >= 1, d_sp
+
+        nonreg_src = """
+data Bad a {
+    Done,
+    More(Bad (a, a)),
+}
+
+def idBadA(x: Bad Int): Bad Int = match x {
+    Done -> Done,
+    More(y) -> More(y),
+}
+
+def idBadB(x: Bad Int): Bad Int = x
+
+def main(): Void = ()
+"""
+        r_nrg, d_nrg, _ = verify_json("nonreg_adt", nonreg_src, ["--bound-adt", "3", "--equiv", "idBadA=idBadB"])
+        assert r_nrg.returncode == 1 and d_nrg["ok"] is False and d_nrg["proved_bounded"] == 0, d_nrg
+
+        # 9) P1-1 regression: constructed/merged outputs exceeding input height D MUST NOT be clamped to D
+        wrap_cons_src = """
+data MyList {
+    MyNil,
+    MyCons(Int, MyList),
+}
+
+def wrapCons(flag: Bool, xs: MyList): MyList =
+    if (flag) MyCons(0, xs) else xs
+
+def isLen3(xs: MyList): Bool = match xs {
+    MyCons(_, MyCons(_, MyCons(_, MyNil))) -> true,
+    _ -> false,
+}
+
+verified def wrapCanReachLen3(flag: Bool, xs: MyList): Bool
+    ensures r -> !r
+= isLen3(wrapCons(flag, xs))
+
+def wrapConsFast(flag: Bool, xs: MyList): MyList =
+    if (flag) MyCons(0, xs) else xs
+
+def wrapConsBug(flag: Bool, xs: MyList): MyList =
+    if (flag) MyCons(0, MyCons(1, xs)) else xs
+
+def main(): Void = ()
+"""
+        # At bound-adt 2, input xs can be MyCons(_, MyCons(_, MyNil)) (len 2), so wrapCons(true, xs) has len 3!
+        # Must refute `!r`, never silently clamp wrapCons output to depth 2 and fake proved_bounded!
+        r_wc, d_wc, _ = verify_json("p1_1_wrap_cons", wrap_cons_src, ["--bound-adt", "2"])
+        assert r_wc.returncode == 1 and d_wc["ok"] is False and d_wc["failed"] == 1 and d_wc["proved_bounded"] == 0, d_wc
+        r_wce_ok, d_wce_ok, _ = verify_json("p1_1_wrap_equiv_ok", wrap_cons_src, ["--bound-adt", "2", "--equiv", "wrapConsFast=wrapCons"])
+        assert r_wce_ok.returncode == 0 and d_wce_ok["ok"] is True and d_wce_ok["proved_bounded"] == 1, d_wce_ok
+        r_wce_bad, d_wce_bad, _ = verify_json("p1_1_wrap_equiv_bad", wrap_cons_src, ["--bound-adt", "2", "--equiv", "wrapConsBug=wrapCons"])
+        assert r_wce_bad.returncode == 1 and d_wce_bad["ok"] is False and d_wce_bad["failed"] == 1, d_wce_bad
+
+        # Also check Option-wrapped constructed output doesn't clamp inner MyList to D
+        opt_wrap_src = """
+use std.option.{Option, Some, None}
+
+data MyList {
+    MyNil,
+    MyCons(Int, MyList),
+}
+
+def wrapOpt(xs: MyList): Option MyList = Some(MyCons(0, xs))
+
+verified def optWrapNotLen3(xs: MyList): Bool
+    ensures r -> !r
+= match wrapOpt(xs) {
+    None -> false,
+    Some(MyCons(_, MyCons(_, MyCons(_, MyNil)))) -> true,
+    Some(_) -> false,
+}
+
+def main(): Void = ()
+"""
+        r_ow, d_ow, _ = verify_json("p1_1_opt_wrap", opt_wrap_src, ["--bound-adt", "2"])
+        assert r_ow.returncode == 1 and d_ow["ok"] is False and d_ow["failed"] == 1 and d_ow["proved_bounded"] == 0, d_ow
+
+        # 10) P1-2 regression: non-recursive wrappers around uninhabited `Stream` must fail closed
+        opt_stream_src = """
+use std.option.{Option, Some, None}
+
+data Stream {
+    Stream(Int, Stream),
+}
+
+verified def headOpt(o: Option Stream): Int
+    ensures r -> r > 0
+= match o {
+    None -> 1,
+    Some(Stream(h, _)) -> h,
+}
+
+def main(): Void = ()
+"""
+        r_os, d_os, _ = verify_json("p1_2_opt_stream", opt_stream_src, ["--bound-adt", "3"])
+        assert r_os.returncode == 1 and d_os["ok"] is False and d_os["proved_bounded"] == 0, d_os
+
+        box_stream_src = """
+data Stream {
+    Stream(Int, Stream),
+}
+
+data Box {
+    Box(Stream),
+}
+
+verified def headBox(b: Box): Int
+    ensures r -> r > 0
+= match b {
+    Box(Stream(h, _)) -> h,
+}
+
+def main(): Void = ()
+"""
+        r_bs, d_bs, _ = verify_json("p1_2_box_stream", box_stream_src, ["--bound-adt", "3"])
+        assert r_bs.returncode == 1 and d_bs["ok"] is False and d_bs["proved_bounded"] == 0, d_bs
+
+        cell_stream_src = """
+data Stream {
+    Stream(Int, Stream),
+}
+
+def cellA(c: Cell Stream): Int = match cellGet(c) {
+    Stream(h, _) -> h,
+}
+
+def cellB(c: Cell Stream): Int = match cellGet(c) {
+    Stream(h, _) -> h,
+}
+
+def main(): Void = ()
+"""
+        r_cs, d_cs, _ = verify_json("p1_2_cell_stream", cell_stream_src, ["--bound-adt", "3", "--equiv", "cellA=cellB"])
+        assert r_cs.returncode == 1 and d_cs["ok"] is False and d_cs["proved_bounded"] == 0, d_cs
+
+        opt_stream_eq_src = """
+use std.option.{Option, Some, None}
+
+data Stream {
+    Stream(Int, Stream),
+}
+
+def optA(o: Option Stream): Int = match o {
+    None -> 0,
+    Some(Stream(h, _)) -> h,
+}
+
+def optB(o: Option Stream): Int = match o {
+    None -> 0,
+    Some(Stream(h, _)) -> h,
+}
+
+def main(): Void = ()
+"""
+        r_ose, d_ose, _ = verify_json("p1_2_opt_stream_equiv", opt_stream_eq_src, ["--bound-adt", "3", "--equiv", "optA=optB"])
+        assert r_ose.returncode == 1 and d_ose["ok"] is False and d_ose["proved_bounded"] == 0, d_ose
+
+        # 11) P1-3 regression: recursive ADT containing a tuple field `Node((Tree, Tree))`
+        tree_tup_src = """
+data Tree {
+    Leaf,
+    Node((Tree, Tree)),
+}
+
+def sizeSpec(t: Tree): Int = match t {
+    Leaf -> 0,
+    Node((l, r)) -> 1 + sizeSpec(l) + sizeSpec(r),
+}
+
+def sizeFast(t: Tree): Int = match t {
+    Leaf -> 0,
+    Node((Leaf, Leaf)) -> 1,
+    Node((l, r)) -> 1 + sizeFast(l) + sizeFast(r),
+}
+
+def sizeBug(t: Tree): Int = match t {
+    Leaf -> 0,
+    Node((Leaf, Leaf)) -> 2,
+    Node((l, r)) -> 1 + sizeBug(l) + sizeBug(r),
+}
+
+def idTreeA(t: Tree): Tree = match t {
+    Leaf -> Leaf,
+    Node((l, r)) -> Node((idTreeA(l), idTreeA(r))),
+}
+
+def idTreeB(t: Tree): Tree = t
+
+def main(): Void = ()
+"""
+        r_tt_ok, d_tt_ok, _ = verify_json("p1_3_tree_tup_ok", tree_tup_src, ["--bound-adt", "2", "--equiv", "sizeFast=sizeSpec"])
+        assert r_tt_ok.returncode == 0 and d_tt_ok["ok"] is True and d_tt_ok["proved_bounded"] == 1, d_tt_ok
+        r_tt_bad, d_tt_bad, _ = verify_json("p1_3_tree_tup_bad", tree_tup_src, ["--bound-adt", "2", "--equiv", "sizeBug=sizeSpec"])
+        assert r_tt_bad.returncode == 1 and d_tt_bad["ok"] is False and d_tt_bad["failed"] == 1, d_tt_bad
+        ce_t = d_tt_bad["pairs"][0]["inputs"]["t"]
+        assert "Node(" in ce_t and "Leaf" in ce_t, d_tt_bad
+        r_tt_id, d_tt_id, _ = verify_json("p1_3_tree_tup_id", tree_tup_src, ["--bound-adt", "2", "--equiv", "idTreeA=idTreeB"])
+        assert r_tt_id.returncode == 0 and d_tt_id["ok"] is True and d_tt_id["proved_bounded"] == 1, d_tt_id
+
+        # 12) P1-4 regression: nested regular generic ADTs MUST be accepted; non-regular `Option (Bad Int)` rejected
+        nested_reg_src = """
+use std.option.{Option, Some, None}
+
+verified def unwrapOptOpt(o: Option (Option Int)): Int
+    ensures r -> r >= 0
+= match o {
+    Some(Some(x)) if (x >= 0) -> x,
+    _ -> 0,
+}
+
+verified def listListHead(xss: List (List Int)): Int
+    ensures r -> r >= 0
+= match xss {
+    Cons(Cons(x, _), _) if (x >= 0) -> x,
+    _ -> 0,
+}
+
+data Node {
+    NLeaf,
+    NSub(List (List Node)),
+}
+
+verified def nodeDepthNonNeg(n: Node): Int
+    ensures r -> r >= 0
+= match n {
+    NLeaf -> 0,
+    NSub(Nil) -> 1,
+    NSub(Cons(Nil, _)) -> 2,
+    NSub(Cons(Cons(_, _), _)) -> 3,
+}
+
+def main(): Void = ()
+"""
+        r_oo, d_oo, _ = verify_json("p1_4_opt_opt", nested_reg_src, ["--bound-adt", "3", "--fn", "unwrapOptOpt"])
+        assert r_oo.returncode == 0 and d_oo["ok"] is True and d_oo["proved"] >= 1 and d_oo["proved_bounded"] == 0, d_oo
+        r_ll, d_ll, _ = verify_json("p1_4_list_list", nested_reg_src, ["--bound-adt", "2", "--fn", "listListHead"])
+        assert r_ll.returncode == 0 and d_ll["ok"] is True and d_ll["proved_bounded"] >= 1, d_ll
+        r_nd, d_nd, _ = verify_json("p1_4_node_ll", nested_reg_src, ["--bound-adt", "2", "--fn", "nodeDepthNonNeg"])
+        assert r_nd.returncode == 0 and d_nd["ok"] is True and d_nd["proved_bounded"] >= 1, d_nd
+
+        opt_bad_src = """
+use std.option.{Option, Some, None}
+
+data Bad a {
+    Done,
+    More(Bad (a, a)),
+}
+
+def optBadA(o: Option (Bad Int)): Int = match o {
+    None -> 0,
+    Some(Done) -> 1,
+    Some(More(_)) -> 2,
+}
+
+def optBadB(o: Option (Bad Int)): Int = optBadA(o)
+
+def main(): Void = ()
+"""
+        r_ob, d_ob, _ = verify_json("p1_4_opt_bad", opt_bad_src, ["--bound-adt", "2", "--equiv", "optBadA=optBadB"])
+        assert r_ob.returncode == 1 and d_ob["ok"] is False and d_ob["proved_bounded"] == 0, d_ob
+
+        # 13) P1-5 regressions: badVoid circular ensures, quantifier bounded call, equiv helper bounded flag, mixed proved vs proved_bounded
+        bad_void_src = """
+data MyList {
+    MyNil,
+    MyCons(Int, MyList),
+}
+
+verified def badVoid(xs: MyList): Void
+    ensures false
+= match xs {
+    MyNil -> (),
+    MyCons(_, r) -> badVoid(r),
+}
+
+def main(): Void = ()
+"""
+        r_bv, d_bv, _ = verify_json("p1_5_bad_void", bad_void_src, ["--bound-adt", "3"])
+        assert r_bv.returncode == 1 and d_bv["ok"] is False and d_bv["proved_bounded"] == 0, d_bv
+
+        quant_src = """
+data MyList {
+    MyNil,
+    MyCons(Int, MyList),
+}
+
+def myLen(xs: MyList): Int = match xs {
+    MyNil -> 0,
+    MyCons(_, r) -> 1 + myLen(r),
+}
+
+verified def qCheck(xs: MyList): Int
+    ensures forall (k: Int) -> (k >= 0 && k < 2) ==> myLen(xs) >= 0
+= 0
+
+def main(): Void = ()
+"""
+        # Inside `forall`, bounded unfolding must either prove `proved_bounded` or fail closed (`unknown`), never emit unbounded `proved` or fall back to UF.
+        r_q, d_q, _ = verify_json("p1_5_quant", quant_src, ["--bound-adt", "2"])
+        assert d_q["proved"] == 0 and d_q["failed"] == 0 and (d_q["proved_bounded"] >= 1 or d_q["unknown"] >= 1), d_q
+
+        mixed_src = """
+data MyList {
+    MyNil,
+    MyCons(Int, MyList),
+}
+
+verified def idInt(x: Int): Int
+    ensures r -> r == x
+= x
+
+verified def myLen(xs: MyList): Int
+    ensures r -> r >= 0
+= match xs {
+    MyNil -> 0,
+    MyCons(_, r) -> 1 + myLen(r),
+}
+
+def main(): Void = ()
+"""
+        r_mx, d_mx, _ = verify_json("p1_5_mixed", mixed_src, ["--bound-adt", "2"])
+        assert r_mx.returncode == 0 and d_mx["ok"] is True, d_mx
+        assert d_mx["proved"] >= 1 and d_mx["proved_bounded"] >= 1, d_mx
+        mx_by_fn = {s["fn"]: s["verdict"] for s in d_mx["fn_summaries"]}
+        assert mx_by_fn["idInt"] == "proved" and mx_by_fn["myLen"] == "proved_bounded", mx_by_fn
+
+        equiv_helper_src = """
+data MyList {
+    MyNil,
+    MyCons(Int, MyList),
+}
+
+def hLen(xs: MyList): Int
+    ensures r -> r == 999
+= match xs {
+    MyNil -> 0,
+    MyCons(_, r) -> 1 + hLen(r),
+}
+
+def callerFast(xs: MyList): Int = hLen(xs)
+def callerSpec(xs: MyList): Int = 999
+
+def main(): Void = ()
+"""
+        # Helper `hLen` has a false `ensures r == 999` and uses bounded recursion:
+        # `--equiv` must NOT trust `hLen`'s `ensures` and must refute `callerFast=callerSpec`!
+        r_eh, d_eh, _ = verify_json("p1_5_equiv_helper", equiv_helper_src, ["--bound-adt", "2", "--equiv", "callerFast=callerSpec"])
+        assert r_eh.returncode == 1 and d_eh["ok"] is False and d_eh["failed"] == 1, d_eh
+
+    print("PASS [verify_bound_adt]: --bound-adt CLI guards, proved_bounded TCB isolation, List/Expr/Type/Tree equiv + native repro, nested regular generics, wrapCons, and all fail-closed edge cases verified")
 
 
 if __name__ == "__main__":

@@ -9,25 +9,31 @@ use std.option.{Option, Some, None}
 use std.list.{listRev, listLen, listMap, listFilter}
 use std.bytes.{bytesNew, bytesPushByte, bytesToString}
 use std.str.{intToStr, strStartsWith, strIndexOfByte, strJoin}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapLen}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapLen, mapKeys}
 use sys.env.hostOs
 use host_ffi.hostRealpath
-use builtins.{isFreestandingMode, isPureRuntimeMathIntrinsic, isSideEffectFreeBuiltinIntrinsic, isLocalOnlyIntrinsic, isContractMarkerIntrinsic}
+use builtins.{isFreestandingMode, isPureRuntimeMathIntrinsic, isSideEffectFreeBuiltinIntrinsic, isTotalPureIntrinsic, isLocalOnlyIntrinsic, isContractMarkerIntrinsic}
 use ast.{
     Span,
     Type,
     TyVoid,
+    TyVar,
     TyCon,
     TyArr,
     TyTuple,
     TyComp,
     schemeBody,
+    typesEqual,
+    OpEq,
+    OpDiv,
+    OpRem,
     LitInt,
     LitInt32,
     LitFloat,
     LitFloat32,
     LitBool,
     LitUnit,
+    LitStr,
     Pattern,
     PatVar,
     PatWild,
@@ -50,6 +56,8 @@ use core.{
     TmVar,
     TmGlobalVar,
     TmBlock,
+    TmIf,
+    TmBin,
     TmMakeCls,
     TmApplyCls,
     TmApplyDir,
@@ -80,15 +88,24 @@ use smt.{
     SmtDecl,
     SmtDeclConst,
     ensureDeclOnce,
-    ensureStrLenDecl
+    ensureStrLenDecl,
+    ensureStrByteAtDecl,
+    ensureStrKeyDecl
 }
 use verify.solver.{
     EnsClause,
     FnSpec,
     SymState,
+    MapKeyRepr,
+    KeyScalar,
+    KeyNewtypeScalar,
+    KeyString,
+    KeyNewtypeString,
     VerifyCtx, CallFacts,
     assocSet,
     addUnique,
+    freshSym,
+    inQuantifier,
     sanitizeSmtIdent,
     bvLitForBits,
     bvLit64,
@@ -107,14 +124,28 @@ use verify.solver.{
     isMapType,
     mapKeyTypeOf,
     mapValTypeOf,
+    isScalarMapKeySort,
+    encodeMapKeyExpr,
     elemTypeOf,
     isStringType,
     isTupleType,
     strLenWfAxiom,
+    isCompleteStr,
+    stAddCompleteStr,
     stWithVar,
+    stWithDecls,
     stWithDeclsAndPath,
     stWithPath,
-    isPureSmtIteType
+    stWithStrMapKeys,
+    isPureSmtIteType,
+    adtChildRemainingDepth,
+    boundAdtMayEmitLeafGuard,
+    OriginDerived,
+    boundAdtResolveChildDepth,
+    boundAdtShouldPruneArm,
+    boundAdtArmIsLive,
+    boundAdtReachBudgetFailClosed,
+    recordUnknown
 }
 
 // ============================================================================
@@ -412,6 +443,297 @@ def typeKeyForModeled(ty: Type): String = match ty {
     TyArr(_, _, ps, r) -> "fn(" + typeKeyForModeledList(ps) + ")->" + typeKeyForModeled(r),
     _ -> "?",
 }
+def collectAdtRefsInType(ty: Type, outRev: Cell (List (String, List Type))): Void =
+    match ty {
+        TyTuple(ts) -> forEach(ts, t -> collectAdtRefsInType(t, outRev)),
+        TyArr(_, _, ps, r) -> {
+            forEach(ps, p -> collectAdtRefsInType(p, outRev));
+            collectAdtRefsInType(r, outRev)
+        },
+        _ -> match adtHeadAndArgs(ty) {
+            (Some(nm), args) -> {
+                outRev <- Cons((nm, args), @outRev);
+                forEach(args, a -> collectAdtRefsInType(a, outRev))
+            },
+            (None, _) -> match ty {
+                TyComp(b, a) -> { collectAdtRefsInType(b, outRev); collectAdtRefsInType(a, outRev) },
+                _ -> (),
+            },
+        },
+    }
+
+def adtDefDirectDeps(ctx: VerifyCtx, adtNm: String): List String =
+    match mapGet(ctx.vcAdtReg, adtNm) {
+        None -> Nil,
+        Some(info) -> {
+            let refsRev: Cell (List (String, List Type)) = cell Nil;
+            forEach(info.variants, (vi: VariantInfo) ->
+                forEach(vi.fieldTypes, ft -> collectAdtRefsInType(ft, refsRev))
+            );
+            let deps: Cell (List String) = cell Nil;
+            forEach(@refsRev, ((nm, _)) -> deps <- addUnique(@deps, nm));
+            @deps
+        },
+    }
+
+def adtDefCanReach(ctx: VerifyCtx, start: String, target: String): Bool = {
+    let visited: Map String Bool = mapNew();
+    let stack: Cell (List String) = cell (adtDefDirectDeps(ctx, start));
+    let found = cell false;
+    while (!@found && match @stack { Nil -> false, _ -> true }) {
+        match @stack {
+            Cons(cur, rest) -> {
+                stack <- rest;
+                if (cur == target) found <- true
+                else if (!mapContains(visited, cur)) {
+                    mapInsert(visited, cur, true);
+                    forEach(adtDefDirectDeps(ctx, cur), nx -> {
+                        if (!mapContains(visited, nx)) stack <- Cons(nx, @stack)
+                    })
+                }
+            },
+            Nil -> (),
+        }
+    };
+    @found
+}
+
+def adtDefArgsMatchFormals(args: List Type, formals: List String): Bool =
+    match (args, formals) {
+        (Nil, Nil) -> true,
+        (Cons(TyVar(v), ra), Cons(fp, rf)) -> v == fp && adtDefArgsMatchFormals(ra, rf),
+        _ -> false,
+    }
+
+def adtDefArgsAreBareFormals(args: List Type, formals: List String): Bool =
+    all(args, (a: Type) -> match a {
+        TyVar(v) -> listContainsStr(formals, v),
+        _ -> false,
+    })
+
+def isSingleAdtDefRegular(ctx: VerifyCtx, adtNm: String): Bool =
+    match mapGet(ctx.vcAdtReg, adtNm) {
+        None -> true,
+        Some(_) -> {
+            let scc: Map String Bool = mapNew();
+            mapInsert(scc, adtNm, true);
+            let stack: Cell (List String) = cell (adtDefDirectDeps(ctx, adtNm));
+            let visited: Map String Bool = mapNew();
+            while (match @stack { Nil -> false, _ -> true }) {
+                match @stack {
+                    Cons(cur, rest) -> {
+                        stack <- rest;
+                        if (!mapContains(visited, cur)) {
+                            mapInsert(visited, cur, true);
+                            if (adtDefCanReach(ctx, cur, adtNm)) mapInsert(scc, cur, true);
+                            forEach(adtDefDirectDeps(ctx, cur), nx -> {
+                                if (!mapContains(visited, nx)) stack <- Cons(nx, @stack)
+                            })
+                        }
+                    },
+                    Nil -> (),
+                }
+            };
+            let ok = cell true;
+            forEach(mapKeys(scc), u -> {
+                if (@ok) {
+                    match mapGet(ctx.vcAdtReg, u) {
+                        None -> (),
+                        Some(uInfo) -> {
+                            let refsRev: Cell (List (String, List Type)) = cell Nil;
+                            forEach(uInfo.variants, (vi: VariantInfo) ->
+                                forEach(vi.fieldTypes, ft -> collectAdtRefsInType(ft, refsRev))
+                            );
+                            forEach(@refsRev, ((v, vArgs)) -> {
+                                if (@ok && mapContains(scc, v)) {
+                                    if (v == u) {
+                                        if (!adtDefArgsMatchFormals(vArgs, uInfo.typeParams)) ok <- false
+                                    } else {
+                                        if (!adtDefArgsAreBareFormals(vArgs, uInfo.typeParams)) ok <- false
+                                    }
+                                }
+                            })
+                        },
+                    }
+                }
+            });
+            @ok
+        },
+    }
+
+// Full instantiation-key reachability. Fails closed (`true`) on budget or depth
+// exhaustion so a potentially recursive field/variant is never misclassified as a leaf.
+def typeReachesTypeKeyRec(
+    ctx: VerifyCtx,
+    curTy: Type,
+    targetKey: String,
+    visited: List String,
+    budget: Cell Int
+): Bool =
+    if (boundAdtReachBudgetFailClosed(@budget, listLen(visited), 12)) true
+    else if (typeKeyForModeled(curTy) == targetKey) true
+    else {
+        budget <- @budget - 1;
+        match curTy {
+            TyTuple(ts) -> any(ts, (t: Type) -> typeReachesTypeKeyRec(ctx, t, targetKey, visited, budget)),
+            _ -> match adtHeadAndArgs(curTy) {
+                (Some(adtNm), _) -> {
+                    let ckey = typeKeyForModeled(curTy);
+                    if (listContainsStr(visited, ckey)) false
+                    else match mapGet(ctx.vcAdtReg, adtNm) {
+                        Some(info) -> {
+                            let nextVis = Cons(ckey, visited);
+                            any(info.variants, (vi: VariantInfo) ->
+                                any(instantiateCtorFieldTypes(ctx, vi.vname, curTy), (ft: Type) ->
+                                    typeReachesTypeKeyRec(ctx, ft, targetKey, nextVis, budget)
+                                )
+                            )
+                        },
+                        None -> false,
+                    }
+                },
+                _ -> false,
+            },
+        }
+    }
+
+pub def isTypeRegularForBounded(ctx: VerifyCtx, ty: Type): Bool = {
+    let refsRev: Cell (List (String, List Type)) = cell Nil;
+    collectAdtRefsInType(ty, refsRev);
+    let visited: Map String Bool = mapNew();
+    let stack: Cell (List String) = cell (listMap(@refsRev, ((nm, _)) -> nm));
+    let ok = cell true;
+    while (@ok && match @stack { Nil -> false, _ -> true }) {
+        match @stack {
+            Cons(cur, rest) -> {
+                stack <- rest;
+                if (!mapContains(visited, cur)) {
+                    mapInsert(visited, cur, true);
+                    if (!isSingleAdtDefRegular(ctx, cur)) ok <- false
+                    else forEach(adtDefDirectDeps(ctx, cur), nx -> {
+                        if (!mapContains(visited, nx)) stack <- Cons(nx, @stack)
+                    })
+                }
+            },
+            Nil -> (),
+        }
+    };
+    @ok
+}
+
+pub def typeReachesTypeKey(ctx: VerifyCtx, curTy: Type, targetKey: String): Bool =
+    if (!isTypeRegularForBounded(ctx, curTy)) true
+    else typeReachesTypeKeyRec(ctx, curTy, targetKey, Nil, cell 128)
+
+pub def adtLeafVariantTags(ctx: VerifyCtx, ty: Type): List Int =
+    if (!isTypeRegularForBounded(ctx, ty)) Nil
+    else match adtHeadAndArgs(ty) {
+        (Some(adtNm), _) -> {
+            let tkey = typeKeyForModeled(ty);
+            match mapGet(ctx.vcAdtReg, adtNm) {
+                Some(info) -> {
+                    let rev: Cell (List Int) = cell Nil;
+                    forEach(info.variants, (vi: VariantInfo) -> {
+                        let ftys = instantiateCtorFieldTypes(ctx, vi.vname, ty);
+                        let isRec = any(ftys, (ft: Type) -> typeReachesTypeKeyRec(ctx, ft, tkey, Nil, cell 128));
+                        if (!isRec) rev <- Cons(vi.tag, @rev)
+                    });
+                    listRev(@rev)
+                },
+                None -> Nil,
+            }
+        },
+        _ -> Nil,
+    }
+
+pub def isVariantTagLeaf(ctx: VerifyCtx, ty: Type, tag: Int): Bool =
+    any(adtLeafVariantTags(ctx, ty), (lt: Int) -> lt == tag)
+
+pub def isAdtTypeRecursive(ctx: VerifyCtx, ty: Type): Bool =
+    match adtHeadAndArgs(ty) {
+        (Some(adtNm), _) -> {
+            if (!isTypeRegularForBounded(ctx, ty)) true
+            else {
+                let tkey = typeKeyForModeled(ty);
+                match mapGet(ctx.vcAdtReg, adtNm) {
+                    Some(info) ->
+                        any(info.variants, (vi: VariantInfo) ->
+                            any(instantiateCtorFieldTypes(ctx, vi.vname, ty), (ft: Type) ->
+                                typeReachesTypeKeyRec(ctx, ft, tkey, Nil, cell 128)
+                            )
+                        ),
+                    None -> false,
+                }
+            }
+        },
+        _ -> false,
+    }
+
+/// True if `ty` reaches any recursive or non-regular ADT (through tuples, wrappers, or type arguments).
+pub def typeContainsAnyRecOrNonRegularAdt(ctx: VerifyCtx, ty: Type): Bool =
+    if (!isTypeRegularForBounded(ctx, ty)) true
+    else {
+        let refsRev: Cell (List (String, List Type)) = cell Nil;
+        collectAdtRefsInType(ty, refsRev);
+        let visited: Map String Bool = mapNew();
+        let stack: Cell (List String) = cell (listMap(@refsRev, ((nm, _)) -> nm));
+        let found = cell false;
+        while (!@found && match @stack { Nil -> false, _ -> true }) {
+            match @stack {
+                Cons(cur, rest) -> {
+                    stack <- rest;
+                    if (!mapContains(visited, cur)) {
+                        mapInsert(visited, cur, true);
+                        if (adtDefCanReach(ctx, cur, cur)) found <- true
+                        else forEach(adtDefDirectDeps(ctx, cur), nx -> {
+                            if (!mapContains(visited, nx)) stack <- Cons(nx, @stack)
+                        })
+                    }
+                },
+                Nil -> (),
+            }
+        };
+        @found
+    }
+
+/// Register the bounded height budget `D` strictly for a function entry input parameter symbol
+/// (never for derived, merged, or return-value symbols).
+pub def registerBoundedInputAdtSym(ctx: VerifyCtx, sym: String, ty: Type): Void =
+    if (ctx.vcBoundAdtDepth > 0 && typeContainsAnyRecOrNonRegularAdt(ctx, ty) && isModeledValueType(ctx, ty, Nil)) {
+        mapInsert(ctx.vcSymTypes, sym, ty);
+        mapInsert(ctx.vcAdtDepths, sym, ctx.vcBoundAdtDepth);
+        if (isAdtTypeRecursive(ctx, ty)) ctx.vcUsedBoundedAdt <- true
+    }
+
+pub def adtTypeKeyFor(ty: Type): String = typeKeyForModeled(ty)
+
+pub def adtLeafTagConstraint(ctx: VerifyCtx, sym: String, ty: Type): Option String =
+    match adtLeafVariantTags(ctx, ty) {
+        Nil -> None,
+        Cons(one, Nil) -> Some("(= " + sym + " " + bvLitForBits(one, 32) + ")"),
+        tags -> Some("(or " + strJoin(listMap(tags, (t: Int) -> "(= " + sym + " " + bvLitForBits(t, 32) + ")"), " ") + ")"),
+    }
+
+def addPathFactOnce(path: List String, fact: String): List String =
+    if (listContainsStr(path, fact)) path else Cons(fact, path)
+
+pub def ensureBoundedLeafInPath(ctx: VerifyCtx, sym: String, ty: Type, path: List String): List String =
+    if (ctx.vcBoundAdtDepth <= 0 || !isAdtTypeRecursive(ctx, ty)) path
+    else {
+        let (hasExp, expD) = match mapGet(ctx.vcAdtDepths, sym) {
+            Some(d) -> (true, if (d < 0) 0 else if (d > 1024) 1024 else d),
+            None -> (false, 0),
+        };
+        let leafOpt = if (hasExp && expD == 0) adtLeafTagConstraint(ctx, sym, ty) else None;
+        let hasLeaves = match leafOpt { Some(_) -> true, None -> false };
+        if (boundAdtMayEmitLeafGuard(OriginDerived, hasExp, expD, hasLeaves)) {
+            match leafOpt {
+                Some(lc) -> addPathFactOnce(path, lc),
+                None -> path,
+            }
+        } else path
+    }
+
 def isModeledValueTypeList(ctx: VerifyCtx, tys: List Type, visited: List String): Bool =
     all(tys, (t: Type) -> isModeledValueType(ctx, t, visited))
 
@@ -426,15 +748,34 @@ pub def isModeledValueType(ctx: VerifyCtx, ty: Type, visited: List String): Bool
         _ -> match adtHeadAndArgs(ty) {
             (Some(adtNm), _) -> {
                 let tkey = typeKeyForModeled(ty);
-                if (listContainsStr(visited, tkey)) false
-                else match mapGet(ctx.vcAdtReg, adtNm) {
+                if (listContainsStr(visited, tkey)) {
+                    if (ctx.vcBoundAdtDepth <= 0) false
+                    else match adtLeafVariantTags(ctx, ty) {
+                        Cons(_, _) -> {
+                            ctx.vcUsedBoundedAdt <- true;
+                            true
+                        },
+                        Nil -> false,
+                    }
+                } else match mapGet(ctx.vcAdtReg, adtNm) {
                     Some(info) -> match info.variants {
                         Nil -> false,
                         _ -> {
-                            let nextVis = Cons(tkey, visited);
-                            all(info.variants, (vi: VariantInfo) ->
-                                isModeledValueTypeList(ctx, instantiateCtorFieldTypes(ctx, vi.vname, ty), nextVis)
-                            )
+                            let regularOk = ctx.vcBoundAdtDepth <= 0 || isTypeRegularForBounded(ctx, ty);
+                            let isTopRec = ctx.vcBoundAdtDepth > 0 && isAdtTypeRecursive(ctx, ty);
+                            let hasLeafOk = !isTopRec || match adtLeafVariantTags(ctx, ty) {
+                                Cons(_, _) -> true,
+                                Nil -> false,
+                            };
+                            if (!regularOk || !hasLeafOk) false
+                            else {
+                                let nextVis = Cons(tkey, visited);
+                                let ok = all(info.variants, (vi: VariantInfo) ->
+                                    isModeledValueTypeList(ctx, instantiateCtorFieldTypes(ctx, vi.vname, ty), nextVis)
+                                );
+                                if (ok && isTopRec) ctx.vcUsedBoundedAdt <- true;
+                                ok
+                            }
                         },
                     },
                     None -> false,
@@ -456,27 +797,41 @@ pub def smtRepSortForType(ctx: VerifyCtx, ty: Type): Option SmtSort =
                 },
             },
     }
+def addTypeRangeInvariantsWithDedup(
+    ctx: VerifyCtx,
+    sym: String,
+    ty: Type,
+    decls: List SmtDecl,
+    path: List String,
+    dedup: Bool
+): (List SmtDecl, List String) = {
+    let pushFact = (p: List String, f: String) -> if (dedup) addPathFactOnce(p, f) else Cons(f, p);
+    let (decls1, pathInit) =
+        if (isStringType(ty)) (ensureStrLenDecl(decls), pushFact(path, strLenWfAxiom(sym)))
+        else (decls, path);
+    let path0 = match ty {
+        TyCon("Char") -> pushFact(pathInit, "(bvult " + sym + " #x00000100)"),
+        TyTuple(_) -> pushFact(pathInit, "(= " + sym + " #x00000000)"),
+        _ -> pathInit,
+    };
+    let path1 = match adtVariantCountForType(ctx, ty) {
+        Some(nv) if (nv > 0) -> pushFact(path0, "(bvult " + sym + " " + bvLitForBits(nv, 32) + ")"),
+        _ -> path0,
+    };
+    // Only emit depth-0 leaf constraints when `sym` explicitly carries a bounded depth entry;
+    // never invent a default `vcBoundAdtDepth` on derived, merged, or return-value symbols.
+    let path2 = ensureBoundedLeafInPath(ctx, sym, ty, path1);
+    (decls1, path2)
+}
+
 pub def addTypeRangeInvariants(
     ctx: VerifyCtx,
     sym: String,
     ty: Type,
     decls: List SmtDecl,
     path: List String
-): (List SmtDecl, List String) = {
-    let (decls1, pathInit) =
-        if (isStringType(ty)) (ensureStrLenDecl(decls), Cons(strLenWfAxiom(sym), path))
-        else (decls, path);
-    let path0 = match ty {
-        TyCon("Char") -> Cons("(bvult " + sym + " #x00000100)", pathInit),
-        TyTuple(_) -> Cons("(= " + sym + " #x00000000)", pathInit),
-        _ -> pathInit,
-    };
-    let path1 = match adtVariantCountForType(ctx, ty) {
-        Some(nv) if (nv > 0) -> Cons("(bvult " + sym + " " + bvLitForBits(nv, 32) + ")", path0),
-        _ -> path0,
-    };
-    (decls1, path1)
-}
+): (List SmtDecl, List String) =
+    addTypeRangeInvariantsWithDedup(ctx, sym, ty, decls, path, false)
 pub def verifyFnModOwner(ctx: VerifyCtx, fnName: String): String =
     match mapGet(ctx.vcFnModOwner, fnName) {
         Some(m) -> m,
@@ -571,10 +926,11 @@ def compositeVariantsOfType(ctx: VerifyCtx, ty: Type): List (Int, List Type) =
             _ -> Nil,
         },
     }
-pub def projectCompositeField(
+pub def projectCompositeFieldForParent(
     ctx: VerifyCtx,
     st: SymState,
     sym: String,
+    parentTyOpt: Option Type,
     ctorTag: Int,
     fIdx: Int,
     fTy: Type
@@ -594,17 +950,115 @@ pub def projectCompositeField(
                 let decl = SmtDeclConst(projSym, fSort);
                 let decls0 = ensureDeclOnce(st.stDecls, decl);
                 let alreadyDecl = listLen(decls0) == listLen(st.stDecls);
-                let (decls1, path1) =
-                    if (alreadyDecl) (decls0, st.stPath)
-                    else addTypeRangeInvariants(ctx, projSym, fTy, decls0, st.stPath);
-                (stWithDeclsAndPath(st, decls1, path1), Some(projSym))
+                if (ctx.vcBoundAdtDepth > 0 && !alreadyDecl) {
+                    let effParentTyOpt = match parentTyOpt {
+                        Some(pt) -> Some(pt),
+                        None -> mapGet(ctx.vcSymTypes, sym),
+                    };
+                    // Propagate child depth ONLY via `boundAdtResolveChildDepth` (single source of truth).
+                    let (hasParentD, parentD) = match mapGet(ctx.vcAdtDepths, sym) {
+                        Some(d) -> (true, if (d < 0) 0 else if (d > 1024) 1024 else d),
+                        None -> (false, 0),
+                    };
+                    let isRecStep = hasParentD && match effParentTyOpt {
+                        Some(pTy) -> isAdtTypeRecursive(ctx, pTy) && typeReachesTypeKey(ctx, fTy, typeKeyForModeled(pTy)),
+                        None -> false,
+                    };
+                    let childHasRec = hasParentD && !isRecStep && typeContainsAnyRecOrNonRegularAdt(ctx, fTy);
+                    let cd = boundAdtResolveChildDepth(hasParentD, parentD, isRecStep, childHasRec);
+                    if (cd >= 0) {
+                        mapInsert(ctx.vcAdtDepths, projSym, cd);
+                        if (isAdtTypeRecursive(ctx, fTy)) ctx.vcUsedBoundedAdt <- true
+                    }
+                };
+                if (!alreadyDecl) mapInsert(ctx.vcSymTypes, projSym, fTy);
+                let (decls1, path1) = addTypeRangeInvariantsWithDedup(ctx, projSym, fTy, decls0, st.stPath, alreadyDecl);
+                let st1 = stWithDeclsAndPath(st, decls1, path1);
+                let st2 = if (isStringType(fTy) && (!alreadyDecl || !isCompleteStr(st1, projSym))) stAddCompleteStr(st1, projSym) else st1;
+                (st2, Some(projSym))
             },
             None -> (st, None),
         },
     }
 }
+pub def projectCompositeField(
+    ctx: VerifyCtx,
+    st: SymState,
+    sym: String,
+    ctorTag: Int,
+    fIdx: Int,
+    fTy: Type
+): (SymState, Option String) =
+    projectCompositeFieldForParent(ctx, st, sym, mapGet(ctx.vcSymTypes, sym), ctorTag, fIdx, fTy)
 pub def guardImplies(guardExpr: String, concl: String): String =
     if (guardExpr == "true") concl else "(=> " + guardExpr + " " + concl + ")"
+def equateCompositeUnderGuardRec(
+    ctx: VerifyCtx,
+    st: SymState,
+    guardExpr: String,
+    dstSym: String,
+    srcSym: String,
+    ty: Type,
+    remDepth: Int
+): SymState =
+    if (dstSym == srcSym) st
+    else {
+        let isRec = ctx.vcBoundAdtDepth > 0 && isAdtTypeRecursive(ctx, ty);
+        let srcLeafTags = if (isRec) adtLeafVariantTags(ctx, ty) else Nil;
+        let srcLeafCount = listLen(srcLeafTags);
+        let srcHasDepthZero = isRec && match mapGet(ctx.vcAdtDepths, srcSym) {
+            Some(0) -> true,
+            _ -> false,
+        };
+        let srcDepthZero = srcHasDepthZero && srcLeafCount > 0;
+        if (isRec && remDepth <= 0 && !srcDepthZero) {
+            let fnSp = match mapGet(ctx.vcSpecs, ctx.vcCurFn) {
+                Some(sp) -> sp.fsSpan,
+                None -> Span { fileId: 0, start: 0, end: 0 },
+            };
+            recordUnknown(
+                ctx, "bound_adt", fnSp,
+                "bounded ADT structural copy exceeded depth limit in `" + ctx.vcCurFn + "`",
+                "bounded ADT structural copy depth exhausted"
+            );
+            st
+        } else {
+        let clampedRem = if (remDepth < 0) 0 else if (remDepth > 1024) 1024 else remDepth;
+        let nextRem = adtChildRemainingDepth(clampedRem, isRec);
+        let dstTag = getSymTagExpr(st, dstSym);
+        let srcTag = getSymTagExpr(st, srcSym);
+        let curSt = cell (if (isTupleType(ty)) st else stWithPath(st, guardImplies(guardExpr, "(= " + dstTag + " " + srcTag + ")")));
+        forEach(compositeVariantsOfType(ctx, ty), ((vtag, ftys)) -> {
+            let isLeafV = srcLeafCount > 0 && any(srcLeafTags, (lt: Int) -> lt == vtag);
+            let skipVar = !boundAdtArmIsLive(srcHasDepthZero, srcLeafCount, isLeafV);
+            if (!skipVar) {
+                let vGuard =
+                    if (isTupleType(ty)) guardExpr
+                    else if (guardExpr == "true") "(= " + srcTag + " " + bvLitForBits(vtag, 32) + ")"
+                    else "(and " + guardExpr + " (= " + srcTag + " " + bvLitForBits(vtag, 32) + "))";
+                let fIdx = cell 0;
+                forEach(ftys, (fTy: Type) -> {
+                    let k = @fIdx;
+                    fIdx <- k + 1;
+                    let (st1, dstFOpt) = projectCompositeFieldForParent(ctx, @curSt, dstSym, Some(ty), vtag, k, fTy);
+                    let (st2, srcFOpt) = projectCompositeFieldForParent(ctx, st1, srcSym, Some(ty), vtag, k, fTy);
+                    curSt <- match (dstFOpt, srcFOpt) {
+                        (Some(df), Some(sf)) ->
+                            if (isPureSmtIteType(ctx, fTy) || isStringType(fTy)) {
+                                stWithPath(st2, guardImplies(vGuard, "(= " + df + " " + sf + ")"))
+                            } else if (isModeledValueType(ctx, fTy, Nil)) {
+                                equateCompositeUnderGuardRec(ctx, st2, vGuard, df, sf, fTy, nextRem)
+                            } else {
+                                st2
+                            },
+                        _ -> st2,
+                    }
+                })
+            }
+        });
+        @curSt
+        }
+    }
 pub def equateCompositeUnderGuard(
     ctx: VerifyCtx,
     st: SymState,
@@ -612,38 +1066,10 @@ pub def equateCompositeUnderGuard(
     dstSym: String,
     srcSym: String,
     ty: Type
-): SymState =
-    if (dstSym == srcSym) st
-    else {
-        let dstTag = getSymTagExpr(st, dstSym);
-        let srcTag = getSymTagExpr(st, srcSym);
-        let curSt = cell (if (isTupleType(ty)) st else stWithPath(st, guardImplies(guardExpr, "(= " + dstTag + " " + srcTag + ")")));
-        forEach(compositeVariantsOfType(ctx, ty), ((vtag, ftys)) -> {
-            let vGuard =
-                if (isTupleType(ty)) guardExpr
-                else if (guardExpr == "true") "(= " + srcTag + " " + bvLitForBits(vtag, 32) + ")"
-                else "(and " + guardExpr + " (= " + srcTag + " " + bvLitForBits(vtag, 32) + "))";
-            let fIdx = cell 0;
-            forEach(ftys, (fTy: Type) -> {
-                let k = @fIdx;
-                fIdx <- k + 1;
-                let (st1, dstFOpt) = projectCompositeField(ctx, @curSt, dstSym, vtag, k, fTy);
-                let (st2, srcFOpt) = projectCompositeField(ctx, st1, srcSym, vtag, k, fTy);
-                curSt <- match (dstFOpt, srcFOpt) {
-                    (Some(df), Some(sf)) ->
-                        if (isPureSmtIteType(ctx, fTy) || isStringType(fTy)) {
-                            stWithPath(st2, guardImplies(vGuard, "(= " + df + " " + sf + ")"))
-                        } else if (isModeledValueType(ctx, fTy, Nil)) {
-                            equateCompositeUnderGuard(ctx, st2, vGuard, df, sf, fTy)
-                        } else {
-                            st2
-                        },
-                    _ -> st2,
-                }
-            })
-        });
-        @curSt
-    }
+): SymState = {
+    let maxRem = if (ctx.vcBoundAdtDepth > 0) ctx.vcBoundAdtDepth * 2 + 6 else 16;
+    equateCompositeUnderGuardRec(ctx, st, guardExpr, dstSym, srcSym, ty, maxRem)
+}
 def bindUnknownPatternVarsList(ctx: VerifyCtx, st: SymState, pats: List Pattern, tys: List Type): SymState = match pats {
     Nil -> st,
     Cons(p, r) -> match tys {
@@ -677,14 +1103,33 @@ def bindCtorPattern(
     scrutTy: Type
 ): (SymState, Option String) = match (mapGet(ctx.vcCtorTags, cname), scrutOpt) {
     (Some(tag), Some(sv)) -> {
-        let tagExpr = getSymTagExpr(st, sv);
-        let tagCond = "(= " + tagExpr + " " + bvLitForBits(tag, 32) + ")";
-        let fieldsOpt = match assocLookup(st.stDataCtorTags, sv) {
-            Some(actualTag) if (actualTag == tag) -> assocLookup(st.stDataFields, sv),
-            _ -> None,
+        let knownTagOpt = assocLookup(st.stDataCtorTags, sv);
+        let staticMismatch = ctx.vcBoundAdtDepth > 0 && match knownTagOpt {
+            Some(actualTag) -> actualTag != tag,
+            None -> false,
         };
-        let ftys = instantiateCtorFieldTypes(ctx, cname, scrutTy);
-        bindSubPatterns(ctx, st, subPats, fieldsOpt, ftys, sv, tag, tagCond)
+        let depthZeroPruned = ctx.vcBoundAdtDepth > 0
+            && isAdtTypeRecursive(ctx, scrutTy)
+            && match mapGet(ctx.vcAdtDepths, sv) {
+                Some(0) -> {
+                    let leafTags = adtLeafVariantTags(ctx, scrutTy);
+                    boundAdtShouldPruneArm(true, listLen(leafTags), any(leafTags, (lt: Int) -> lt == tag))
+                },
+                _ -> false,
+            };
+        if (staticMismatch || depthZeroPruned) {
+            if (depthZeroPruned) ctx.vcUsedBoundedAdt <- true;
+            (bindUnknownPatternVars(ctx, st, pat, Some(scrutTy)), Some("false"))
+        } else {
+            let tagExpr = getSymTagExpr(st, sv);
+            let tagCond = "(= " + tagExpr + " " + bvLitForBits(tag, 32) + ")";
+            let fieldsOpt = match knownTagOpt {
+                Some(actualTag) if (actualTag == tag) -> assocLookup(st.stDataFields, sv),
+                _ -> None,
+            };
+            let ftys = instantiateCtorFieldTypes(ctx, cname, scrutTy);
+            bindSubPatterns(ctx, st, subPats, fieldsOpt, ftys, sv, Some(scrutTy), tag, tagCond)
+        }
     },
     _ -> (bindUnknownPatternVars(ctx, st, pat, Some(scrutTy)), None),
 }
@@ -759,7 +1204,7 @@ pub def bindPatternInSym(
                 TyTuple(ts) -> ts,
                 _ -> Nil,
             };
-            bindSubPatterns(ctx, st, subPats, fieldsOpt, ftys, sv, 0, "true")
+            bindSubPatterns(ctx, st, subPats, fieldsOpt, ftys, sv, Some(scrutTy), 0, "true")
         },
         None -> (bindUnknownPatternVars(ctx, st, pat, Some(scrutTy)), None),
     },
@@ -771,6 +1216,7 @@ def bindSubPatterns(
     fieldsOpt: Option (List (Option String)),
     fieldTypes: List Type,
     scrutSym: String,
+    scrutTyOpt: Option Type,
     ctorTag: Int,
     initCond: String
 ): (SymState, Option String) = {
@@ -786,21 +1232,27 @@ def bindSubPatterns(
             Cons(t0, rt) -> { cft <- rt; t0 },
             Nil -> TyCon("Int"),
         };
-        let fValOpt: Option String = match @cf {
-            Cons(fv, rf) -> { cf <- rf; fv },
-            Nil -> {
-                let (stProj, pv) = projectCompositeField(ctx, @curSt, scrutSym, ctorTag, curIdx, fTy);
-                curSt <- stProj;
-                pv
-            },
-        };
-        let (st1, pc) = bindPatternInSym(ctx, @curSt, p, fValOpt, fTy);
-        curSt <- st1;
-        condAcc <- match (@condAcc, pc) {
-            (Some("true"), Some(c2)) -> Some(c2),
-            (Some(c1), Some("true")) -> Some(c1),
-            (Some(c1), Some(c2)) -> Some("(and " + c1 + " " + c2 + ")"),
-            _ -> None,
+        if (@condAcc == Some("false")) {
+            curSt <- bindUnknownPatternVars(ctx, @curSt, p, Some(fTy))
+        } else {
+            let fValOpt: Option String = match @cf {
+                Cons(fv, rf) -> { cf <- rf; fv },
+                Nil -> {
+                    let (stProj, pv) = projectCompositeFieldForParent(ctx, @curSt, scrutSym, scrutTyOpt, ctorTag, curIdx, fTy);
+                    curSt <- stProj;
+                    pv
+                },
+            };
+            let (st1, pc) = bindPatternInSym(ctx, @curSt, p, fValOpt, fTy);
+            curSt <- st1;
+            condAcc <- match (@condAcc, pc) {
+                (Some("false"), _) -> Some("false"),
+                (_, Some("false")) -> Some("false"),
+                (Some("true"), Some(c2)) -> Some(c2),
+                (Some(c1), Some("true")) -> Some(c1),
+                (Some(c1), Some(c2)) -> Some("(and " + c1 + " " + c2 + ")"),
+                _ -> None,
+            }
         }
     });
     (@curSt, @condAcc)
@@ -1703,3 +2155,641 @@ pub def expandSelectedFnsForOpaqueInvariants(
         );
         listRev(@outRev)
     }
+
+// ============================================================================
+// Transparent Newtype Map Key Validation & String Key Congruence Model
+// ============================================================================
+
+pub def hasStrLitLenFact(path: List String, h: String): Bool = {
+    let prefix = "(= ((_ zero_extend 1) (__uf_strLen " + h + ")) (_ bv";
+    any(path, p -> strStartsWith(p, prefix))
+}
+
+def litStrEqBytesExpr(h: String, litS: String): String = {
+    let lenN = strLen(litS);
+    let lenEq = "(= ((_ zero_extend 1) (__uf_strLen " + h + ")) " + bvLitForBits(lenN, 64) + ")";
+    if (lenN == 0) lenEq
+    else {
+        let parts = cell [lenEq];
+        let i = cell (lenN - 1);
+        while (@i >= 0) {
+            let idx = @i;
+            let bVal = strByteAt(litS, idx) & 255;
+            parts <- Cons("(= (__uf_strByteAt " + h + " " + bvLitForBits(idx, 64) + ") (_ bv" + intToStr(bVal) + " 8))", @parts);
+            i <- idx - 1
+        };
+        "(and " + strJoin(@parts, " ") + ")"
+    }
+}
+
+/// Shared exact String content equality formula (single source of truth for
+/// `String ==/!=` and `Map String` key congruence). Returns `None` when
+/// extensional equality cannot be soundly asserted without risking spurious
+/// refutation (e.g. incomplete handles such as unmodeled callee returns).
+pub def smtStrEqExtExpr(
+    ctx: VerifyCtx,
+    st: SymState,
+    ls: String,
+    rs: String
+): (SymState, Option String) = {
+    if (ls == rs) (st, Some("true"))
+    else {
+        let litL = assocLookup(st.stStrLitVals, ls);
+        let litR = assocLookup(st.stStrLitVals, rs);
+        match (litL, litR) {
+            (Some(sl), Some(sr)) -> (st, Some(if (sl == sr) "true" else "false")),
+            (Some(sl), None) if (strLen(sl) == 0 && (isCompleteStr(st, rs) || hasStrLitLenFact(st.stPath, rs))) ->
+                (stWithDecls(st, ensureStrLenDecl(st.stDecls)), Some("(= ((_ zero_extend 1) (__uf_strLen " + rs + ")) #x0000000000000000)")),
+            (None, Some(sr)) if (strLen(sr) == 0 && (isCompleteStr(st, ls) || hasStrLitLenFact(st.stPath, ls))) ->
+                (stWithDecls(st, ensureStrLenDecl(st.stDecls)), Some("(= ((_ zero_extend 1) (__uf_strLen " + ls + ")) #x0000000000000000)")),
+            (Some(sl), None) if (strLen(sl) <= 64 && isCompleteStr(st, rs)) ->
+                (stWithDecls(st, ensureStrByteAtDecl(st.stDecls)), Some(litStrEqBytesExpr(rs, sl))),
+            (None, Some(sr)) if (strLen(sr) <= 64 && isCompleteStr(st, ls)) ->
+                (stWithDecls(st, ensureStrByteAtDecl(st.stDecls)), Some(litStrEqBytesExpr(ls, sr))),
+            _ ->
+                if (!isCompleteStr(st, ls) || !isCompleteStr(st, rs)) (st, None)
+                else {
+                    let qi = freshSym(ctx, "str_eq_i");
+                    let lLen = "((_ zero_extend 1) (__uf_strLen " + ls + "))";
+                    let rLen = "((_ zero_extend 1) (__uf_strLen " + rs + "))";
+                    let extEq = "(and (= " + lLen + " " + rLen + ") (forall ((" + qi + " (_ BitVec 64))) (=> (and (bvsge " + qi + " #x0000000000000000) (bvslt " + qi + " " + lLen + ")) (= (__uf_strByteAt " + ls + " " + qi + ") (__uf_strByteAt " + rs + " " + qi + ")))))";
+                    (stWithDecls(st, ensureStrByteAtDecl(st.stDecls)), Some(extEq))
+                },
+        }
+    }
+}
+
+def unwrapNewtypeChain(
+    ctx: VerifyCtx,
+    ty: Type,
+    visited: List String,
+    chainRev: List (Int, Type)
+): Option (List (Int, Type), Type) =
+    if (isStringType(ty)) Some((listRev(chainRev), ty))
+    else match isScalarMapKeySort(ty) {
+        Some(_) -> Some((listRev(chainRev), ty)),
+        None ->
+            if (listLen(visited) >= 8) None
+            else match adtHeadAndArgs(ty) {
+                (Some(adtNm), _) -> {
+                    let tkey = typeKeyForModeled(ty);
+                    if (listContainsStr(visited, tkey) || mapContains(ctx.vcAdtInvs, adtNm)) None
+                    else match mapGet(ctx.vcAdtReg, adtNm) {
+                        Some(info) if (!info.isCStruct) -> match info.variants {
+                            Cons(vi, Nil) -> match instantiateCtorFieldTypes(ctx, vi.vname, ty) {
+                                Cons(innerTy, Nil) ->
+                                    unwrapNewtypeChain(ctx, innerTy, Cons(tkey, visited), Cons((vi.tag, innerTy), chainRev)),
+                                _ -> None,
+                            },
+                            _ -> None,
+                        },
+                        _ -> None,
+                    }
+                },
+                _ -> None,
+            },
+    }
+
+// Symbolic tracking for verifying that `std.map.{findSlot,lookupSlot}` on a
+// transparent newtype key compares keys via exact structural unwrapping down
+// to the base primitive type (no masking, no helper calls, no heap reads).
+data UnwrapVal {
+    UvSlotKey(Int),
+    UvParamKey(Int),
+    UvArrGet,
+    UvOther,
+}
+
+def isBuiltinStdHashCallee(ctx: VerifyCtx, nm: String): Bool = {
+    let orig = match mapGet(ctx.vcOrigFnNames, nm) { Some(o) -> o, None -> nm };
+    match mapGet(ctx.vcSpecs, nm) {
+        Some(callee) -> {
+            let owner = match mapGet(ctx.vcFnModOwner, nm) {
+                Some(m) -> m,
+                None -> match mapGet(ctx.vcFnModOwner, orig) { Some(m2) -> m2, None -> modulePrefixOf(orig) },
+            };
+            let isStdlib = match diagGetFile(callee.fsSpan.fileId) { Some(sf) -> sf.sfIsBuiltinStdlib, None -> false };
+            isStdlib && (owner == "std.hash" || strStartsWith(orig, "__inst_std$hash$Hash_")) && !mapContains(ctx.vcFacts.ambient, nm)
+        },
+        None -> false,
+    }
+}
+
+/// Strict total purity check for map key `Eq`/`Hash` verification: rejects
+/// side effects, heap/global reads, loops, closures, `arrayGet`, `strByteAt`,
+/// division/remainder traps, and unknown/external callees.
+def isStrictPureNoTrapTerm(
+    ctx: VerifyCtx,
+    t: TaggedTerm,
+    envPure: List (String, Bool),
+    visited: List String
+): Bool = match t.tnode {
+    TmVar(vn) -> match assocLookup(envPure, vn) { Some(p) -> p, None -> true },
+    TmGlobalVar(_) -> false,
+    TmApplyCls(_, _) -> false,
+    TmWhile(_, _) -> false,
+    TmJoin(_, _) -> false,
+    TmJump(_, _) -> false,
+    TmBin(op, l, r) -> match op {
+        OpDiv -> false,
+        OpRem -> false,
+        _ -> isStrictPureNoTrapTerm(ctx, l, envPure, visited)
+            && isStrictPureNoTrapTerm(ctx, r, envPure, visited),
+    },
+    TmLet(vd, v, b) -> {
+        let vOk = isStrictPureNoTrapTerm(ctx, v, envPure, visited);
+        vOk && isStrictPureNoTrapTerm(ctx, b, assocSet(envPure, vd.vname, vOk), visited)
+    },
+    TmApplyDir(vd, args) -> {
+        let nm = vd.vname;
+        let argsOk = !any(args, a -> !isStrictPureNoTrapTerm(ctx, a, envPure, visited));
+        if (!argsOk) false
+        else if (isBuiltinStdHashCallee(ctx, nm)) true
+        else if (isTotalPureIntrinsic(nm) && !isShadowedByDecl(ctx.vcSpecs, ctx.vcExterns, nm)) true
+        else if (mapContains(ctx.vcSpecs, nm)
+            && !mapContains(ctx.vcExterns, nm)
+            && !mapContains(ctx.vcFacts.ambient, nm)) {
+            if (listContainsStr(visited, nm) || listLen(visited) >= 8) false
+            else match mapGet(ctx.vcSpecs, nm) {
+                Some(sp) -> isStrictPureNoTrapTerm(ctx, sp.fsBody, Nil, Cons(nm, visited)),
+                None -> false,
+            }
+        } else false
+    },
+    _ -> {
+        let ok = cell true;
+        eachChild(t, ch -> if (@ok) ok <- isStrictPureNoTrapTerm(ctx, ch, envPure, visited));
+        @ok
+    },
+}
+
+def unwrapTermToVal(
+    ctx: VerifyCtx,
+    t: TaggedTerm,
+    env: List (String, UnwrapVal),
+    keysParam: String
+): UnwrapVal = match t.tnode {
+    TmVar(vn) -> match assocLookup(env, vn) { Some(u) -> u, None -> UvOther },
+    TmBlock(Cons(only, Nil)) -> unwrapTermToVal(ctx, only, env, keysParam),
+    TmLet(vd, v, b) -> {
+        let uv = unwrapTermToVal(ctx, v, env, keysParam);
+        match uv {
+            UvOther -> UvOther,
+            _ -> unwrapTermToVal(ctx, b, assocSet(env, vd.vname, uv), keysParam),
+        }
+    },
+    TmMatch(scrut, Cons(arm, Nil)) -> {
+        let sv = unwrapTermToVal(ctx, scrut, env, keysParam);
+        let nextOpt = match (arm.caGuard, arm.caPat, sv) {
+            (None, PatCtor(cname, Cons(PatVar(pv, _), Nil)), UvSlotKey(rem)) if (rem > 0) ->
+                if (isSingleCtorNewtype(ctx, cname)) Some(assocSet(env, pv, UvSlotKey(rem - 1)))
+                else None,
+            (None, PatCtor(cname, Cons(PatVar(pv, _), Nil)), UvParamKey(rem)) if (rem > 0) ->
+                if (isSingleCtorNewtype(ctx, cname)) Some(assocSet(env, pv, UvParamKey(rem - 1)))
+                else None,
+            (None, PatStruct(cname, Cons((_, PatVar(pv, _), _, _), Nil)), UvSlotKey(rem)) if (rem > 0) ->
+                if (isSingleCtorNewtype(ctx, cname)) Some(assocSet(env, pv, UvSlotKey(rem - 1)))
+                else None,
+            (None, PatStruct(cname, Cons((_, PatVar(pv, _), _, _), Nil)), UvParamKey(rem)) if (rem > 0) ->
+                if (isSingleCtorNewtype(ctx, cname)) Some(assocSet(env, pv, UvParamKey(rem - 1)))
+                else None,
+            _ -> None,
+        };
+        match nextOpt {
+            Some(env1) -> unwrapTermToVal(ctx, arm.caBody, env1, keysParam),
+            None -> UvOther,
+        }
+    },
+    TmApplyDir(vd, Cons(arrArg, Cons(idxArg, Nil))) ->
+        if (strStartsWith(vd.vname, "$gs$scope$arrayGet") || vd.vname == "arrayGet") match arrArg.tnode {
+            TmVar(av) if (av == keysParam && isStrictPureNoTrapTerm(ctx, idxArg, Nil, Nil)) -> UvArrGet,
+            _ -> UvOther,
+        } else UvOther,
+    _ -> UvOther,
+}
+
+def isSingleCtorNewtype(ctx: VerifyCtx, ctorNm: String): Bool =
+    match mapGet(ctx.vcCtorAdt, ctorNm) {
+        Some(adtNm) -> match mapGet(ctx.vcAdtReg, adtNm) {
+            Some(info) if (!info.isCStruct) -> match info.variants {
+                Cons(vi, Nil) -> match vi.fieldTypes {
+                    Cons(_, Nil) -> true,
+                    _ -> false,
+                },
+                _ -> false,
+            },
+            _ -> false,
+        },
+        None -> false,
+    }
+
+def isExactNewtypeEqCond(
+    ctx: VerifyCtx,
+    cond: TaggedTerm,
+    env: List (String, UnwrapVal),
+    keysParam: String,
+    slotDepth: Int
+): Bool = isExactNewtypeEqCondRec(ctx, cond, env, keysParam, slotDepth, Nil)
+
+def isExactNewtypeEqCondRec(
+    ctx: VerifyCtx,
+    cond: TaggedTerm,
+    env: List (String, UnwrapVal),
+    keysParam: String,
+    slotDepth: Int,
+    visited: List String
+): Bool = match cond.tnode {
+    TmBlock(Cons(only, Nil)) -> isExactNewtypeEqCondRec(ctx, only, env, keysParam, slotDepth, visited),
+    TmLet(vd, v, b) -> {
+        let uv = unwrapTermToVal(ctx, v, env, keysParam);
+        match uv {
+            UvOther -> false,
+            _ -> isExactNewtypeEqCondRec(ctx, b, assocSet(env, vd.vname, uv), keysParam, slotDepth, visited),
+        }
+    },
+    TmMatch(scrut, Cons(arm, Nil)) -> {
+        let sv = unwrapTermToVal(ctx, scrut, env, keysParam);
+        let nextOpt = match (arm.caGuard, arm.caPat, sv) {
+            (None, PatCtor(cname, Cons(PatVar(pv, _), Nil)), UvSlotKey(rem)) if (rem > 0) ->
+                if (isSingleCtorNewtype(ctx, cname)) Some(assocSet(env, pv, UvSlotKey(rem - 1)))
+                else None,
+            (None, PatCtor(cname, Cons(PatVar(pv, _), Nil)), UvParamKey(rem)) if (rem > 0) ->
+                if (isSingleCtorNewtype(ctx, cname)) Some(assocSet(env, pv, UvParamKey(rem - 1)))
+                else None,
+            (None, PatStruct(cname, Cons((_, PatVar(pv, _), _, _), Nil)), UvSlotKey(rem)) if (rem > 0) ->
+                if (isSingleCtorNewtype(ctx, cname)) Some(assocSet(env, pv, UvSlotKey(rem - 1)))
+                else None,
+            (None, PatStruct(cname, Cons((_, PatVar(pv, _), _, _), Nil)), UvParamKey(rem)) if (rem > 0) ->
+                if (isSingleCtorNewtype(ctx, cname)) Some(assocSet(env, pv, UvParamKey(rem - 1)))
+                else None,
+            _ -> None,
+        };
+        match nextOpt {
+            Some(env1) -> isExactNewtypeEqCondRec(ctx, arm.caBody, env1, keysParam, slotDepth, visited),
+            None -> false,
+        }
+    },
+    TmApplyDir(vd, Cons(a0, Cons(a1, Nil))) if (!listContainsStr(visited, vd.vname) && listLen(visited) < 8) -> {
+        let u0 = match unwrapTermToVal(ctx, a0, env, keysParam) {
+            UvArrGet -> UvSlotKey(slotDepth),
+            other -> other,
+        };
+        let u1 = match unwrapTermToVal(ctx, a1, env, keysParam) {
+            UvArrGet -> UvSlotKey(slotDepth),
+            other -> other,
+        };
+        match (u0, u1) {
+            (UvSlotKey(rem0), UvParamKey(rem1)) if (rem0 == rem1) ->
+                match mapGet(ctx.vcSpecs, vd.vname) {
+                    Some(eqSp) -> match eqSp.fsParams {
+                        Cons(p0, Cons(p1, Nil)) -> {
+                            let cEnv = assocSet(assocSet(Nil, p0.vname, UvSlotKey(rem0)), p1.vname, UvParamKey(rem1));
+                            isExactNewtypeEqCondRec(ctx, eqSp.fsBody, cEnv, "", rem0, Cons(vd.vname, visited))
+                        },
+                        _ -> false,
+                    },
+                    None -> false,
+                },
+            (UvParamKey(rem0), UvSlotKey(rem1)) if (rem0 == rem1) ->
+                match mapGet(ctx.vcSpecs, vd.vname) {
+                    Some(eqSp) -> match eqSp.fsParams {
+                        Cons(p0, Cons(p1, Nil)) -> {
+                            let cEnv = assocSet(assocSet(Nil, p0.vname, UvParamKey(rem0)), p1.vname, UvSlotKey(rem1));
+                            isExactNewtypeEqCondRec(ctx, eqSp.fsBody, cEnv, "", rem0, Cons(vd.vname, visited))
+                        },
+                        _ -> false,
+                    },
+                    None -> false,
+                },
+            _ -> false,
+        }
+    },
+    TmBin(OpEq, l, r) -> {
+        let lv = unwrapTermToVal(ctx, l, env, keysParam);
+        let rv = unwrapTermToVal(ctx, r, env, keysParam);
+        match (lv, rv) {
+            (UvSlotKey(0), UvParamKey(0)) -> true,
+            (UvParamKey(0), UvSlotKey(0)) -> true,
+            _ -> false,
+        }
+    },
+    _ -> false,
+}
+
+def containsNestedIf(t: TaggedTerm): Bool = match t.tnode {
+    TmIf(_, _, _) -> true,
+    _ -> anyChild(t, containsNestedIf),
+}
+
+def isKeyCmpIfCond(t: TaggedTerm, keysParam: String, keyParam: String): Bool = match t.tnode {
+    TmBlock(Cons(only, Nil)) -> isKeyCmpIfCond(only, keysParam, keyParam),
+    TmLet(_, v, b) ->
+        !containsNestedIf(v)
+        && !containsNestedIf(b)
+        && (containsArrayGetOn(v, keysParam) || isKeyCmpIfCond(b, keysParam, keyParam)),
+    _ -> !containsNestedIf(t) && (containsArrayGetOn(t, keysParam) || mentionsTermVar(t, keyParam)),
+}
+
+def checkSlotKeyEqInTerm(
+    ctx: VerifyCtx,
+    t: TaggedTerm,
+    keysParam: String,
+    keyParam: String,
+    unwrapDepth: Int,
+    sawKeyCheck: Cell Bool
+): Bool = match t.tnode {
+    TmIf(c, th, el) -> {
+        let isKeyCmp = isKeyCmpIfCond(c, keysParam, keyParam);
+        if (isKeyCmp) {
+            sawKeyCheck <- true;
+            let env = assocSet(Nil, keyParam, UvParamKey(unwrapDepth));
+            // Allow `let slotKey = arrayGet(keys, ...)` wrapper immediately around `eq`.
+            let checkArrEq = (tm: TaggedTerm, e: List (String, UnwrapVal)) -> match tm.tnode {
+                TmLet(vd, v, b) -> match unwrapTermToVal(ctx, v, e, keysParam) {
+                    UvArrGet -> isExactNewtypeEqCond(ctx, b, assocSet(e, vd.vname, UvSlotKey(unwrapDepth)), keysParam, unwrapDepth),
+                    UvOther -> false,
+                    other -> isExactNewtypeEqCond(ctx, b, assocSet(e, vd.vname, other), keysParam, unwrapDepth),
+                },
+                _ -> isExactNewtypeEqCond(ctx, tm, e, keysParam, unwrapDepth),
+            };
+            checkArrEq(c, env)
+                && checkSlotKeyEqInTerm(ctx, th, keysParam, keyParam, unwrapDepth, sawKeyCheck)
+                && checkSlotKeyEqInTerm(ctx, el, keysParam, keyParam, unwrapDepth, sawKeyCheck)
+        } else {
+            checkSlotKeyEqInTerm(ctx, c, keysParam, keyParam, unwrapDepth, sawKeyCheck)
+                && checkSlotKeyEqInTerm(ctx, th, keysParam, keyParam, unwrapDepth, sawKeyCheck)
+                && checkSlotKeyEqInTerm(ctx, el, keysParam, keyParam, unwrapDepth, sawKeyCheck)
+        }
+    },
+    _ -> {
+        let ok = cell true;
+        eachChild(t, ch -> if (@ok) ok <- checkSlotKeyEqInTerm(ctx, ch, keysParam, keyParam, unwrapDepth, sawKeyCheck));
+        @ok
+    },
+}
+
+def mentionsTermVar(t: TaggedTerm, target: String): Bool = match t.tnode {
+    TmVar(v) -> v == target,
+    _ -> anyChild(t, ch -> mentionsTermVar(ch, target)),
+}
+
+def containsArrayGetOn(t: TaggedTerm, arrVar: String): Bool = match t.tnode {
+    TmApplyDir(vd, Cons(a0, _)) if (strStartsWith(vd.vname, "$gs$scope$arrayGet") || vd.vname == "arrayGet") ->
+        match a0.tnode {
+            TmVar(av) -> av == arrVar,
+            _ -> anyChild(t, ch -> containsArrayGetOn(ch, arrVar)),
+        },
+    _ -> anyChild(t, ch -> containsArrayGetOn(ch, arrVar)),
+}
+
+def checkMapOpHashPure(ctx: VerifyCtx, t: TaggedTerm, envPure: List (String, Bool)): Bool = match t.tnode {
+    TmLet(vd, v, b) -> {
+        let vPure = isStrictPureNoTrapTerm(ctx, v, envPure, Nil);
+        checkMapOpHashPure(ctx, v, envPure)
+            && checkMapOpHashPure(ctx, b, assocSet(envPure, vd.vname, vPure))
+    },
+    TmApplyDir(vd, args) -> {
+        let orig = match mapGet(ctx.vcOrigFnNames, vd.vname) { Some(o) -> o, None -> vd.vname };
+        if (orig == "std.map.findSlot" || orig == "std.map.lookupSlot") {
+            match args {
+                Cons(_, Cons(_, Cons(_, Cons(hArg, _)))) ->
+                    isStrictPureNoTrapTerm(ctx, hArg, envPure, Nil),
+                _ -> false,
+            }
+        } else {
+            let ok = cell true;
+            eachChild(t, ch -> if (@ok) ok <- checkMapOpHashPure(ctx, ch, envPure));
+            @ok
+        }
+    },
+    _ -> {
+        let ok = cell true;
+        eachChild(t, ch -> if (@ok) ok <- checkMapOpHashPure(ctx, ch, envPure));
+        @ok
+    },
+}
+
+def isSoundNewtypeMapKey(ctx: VerifyCtx, kTy: Type, unwrapDepth: Int): Bool = {
+    let ok = cell true;
+    let sawEq = cell false;
+    let sawHash = cell false;
+    forEach(mapKeys(ctx.vcSpecs), fnNm -> {
+        if (@ok) {
+            match canonStdlibVecMapOp(ctx.vcSpecs, ctx.vcFnModOwner, ctx.vcOrigFnNames, fnNm) {
+                Some("std.map.findSlot") -> forEach(mapGet(ctx.vcSpecs, fnNm), sp -> {
+                    match sp.fsParams {
+                        Cons(_, Cons(keysP, Cons(keyP, _))) if (typesEqual(schemeBody(keyP.vscm), kTy)) -> {
+                            sawEq <- true;
+                            let saw = cell false;
+                            let eqOk = checkSlotKeyEqInTerm(ctx, sp.fsBody, keysP.vname, keyP.vname, unwrapDepth, saw);
+                            if (!eqOk || !@saw) ok <- false
+                        },
+                        _ -> (),
+                    }
+                }),
+                Some("std.map.lookupSlot") -> forEach(mapGet(ctx.vcSpecs, fnNm), sp -> {
+                    match sp.fsParams {
+                        Cons(_, Cons(keysP, Cons(keyP, _))) if (typesEqual(schemeBody(keyP.vscm), kTy)) -> {
+                            sawEq <- true;
+                            let saw = cell false;
+                            let eqOk = checkSlotKeyEqInTerm(ctx, sp.fsBody, keysP.vname, keyP.vname, unwrapDepth, saw);
+                            if (!eqOk || !@saw) ok <- false
+                        },
+                        _ -> (),
+                    }
+                }),
+                Some("std.map.mapInsert") -> forEach(mapGet(ctx.vcSpecs, fnNm), sp -> {
+                    match sp.fsParams {
+                        Cons(_, Cons(keyP, _)) if (typesEqual(schemeBody(keyP.vscm), kTy)) -> {
+                            sawHash <- true;
+                            if (!checkMapOpHashPure(ctx, sp.fsBody, Nil)) ok <- false
+                        },
+                        _ -> (),
+                    }
+                }),
+                Some("std.map.mapGet") -> forEach(mapGet(ctx.vcSpecs, fnNm), sp -> {
+                    match sp.fsParams {
+                        Cons(_, Cons(keyP, _)) if (typesEqual(schemeBody(keyP.vscm), kTy)) -> {
+                            sawHash <- true;
+                            if (!checkMapOpHashPure(ctx, sp.fsBody, Nil)) ok <- false
+                        },
+                        _ -> (),
+                    }
+                }),
+                Some("std.map.mapContains") -> forEach(mapGet(ctx.vcSpecs, fnNm), sp -> {
+                    match sp.fsParams {
+                        Cons(_, Cons(keyP, _)) if (typesEqual(schemeBody(keyP.vscm), kTy)) -> {
+                            sawHash <- true;
+                            if (!checkMapOpHashPure(ctx, sp.fsBody, Nil)) ok <- false
+                        },
+                        _ -> (),
+                    }
+                }),
+                Some("std.map.mapRemove") -> forEach(mapGet(ctx.vcSpecs, fnNm), sp -> {
+                    match sp.fsParams {
+                        Cons(_, Cons(keyP, _)) if (typesEqual(schemeBody(keyP.vscm), kTy)) -> {
+                            sawHash <- true;
+                            if (!checkMapOpHashPure(ctx, sp.fsBody, Nil)) ok <- false
+                        },
+                        _ -> (),
+                    }
+                }),
+                _ -> (),
+            }
+        }
+    });
+    @ok && @sawEq && @sawHash
+}
+
+pub def ctxMapKeyRepr(ctx: VerifyCtx, ty: Type): Option MapKeyRepr =
+    if (isStringType(ty)) Some(KeyString)
+    else match isScalarMapKeySort(ty) {
+        Some(srt) -> Some(KeyScalar(srt)),
+        None -> match unwrapNewtypeChain(ctx, ty, Nil, Nil) {
+            Some((chain, baseTy)) ->
+                if (!isSoundNewtypeMapKey(ctx, ty, listLen(chain))) None
+                else if (isStringType(baseTy)) Some(KeyNewtypeString(chain))
+                else match isScalarMapKeySort(baseTy) {
+                    Some(srt) -> Some(KeyNewtypeScalar(chain, srt)),
+                    None -> None,
+                },
+            None -> None,
+        },
+    }
+
+pub def ctxIsModeledMapKeySort(ctx: VerifyCtx, ty: Type): Option SmtSort =
+    match ctxMapKeyRepr(ctx, ty) {
+        Some(KeyScalar(s)) -> Some(s),
+        Some(KeyNewtypeScalar(_, s)) -> Some(s),
+        Some(KeyString) -> Some(SmtBv(64)),
+        Some(KeyNewtypeString(_)) -> Some(SmtBv(64)),
+        None -> None,
+    }
+
+def unwrapKeyChain(
+    ctx: VerifyCtx,
+    st: SymState,
+    sym: String,
+    chain: List (Int, Type)
+): (SymState, Option String) = match chain {
+    Nil -> (st, Some(sym)),
+    Cons((tag, innerTy), rest) -> {
+        let (st1, innerOpt) = projectCompositeField(ctx, st, sym, tag, 0, innerTy);
+        match innerOpt {
+            Some(innerSym) -> unwrapKeyChain(ctx, st1, innerSym, rest),
+            None -> (st1, None),
+        }
+    },
+}
+
+/// Ensure pairwise `__uf_strKey` congruence axioms are asserted between two
+/// independent sets of string map keys (e.g. `fast` vs `spec` in `--equiv`).
+pub def linkStrMapKeysCross(
+    ctx: VerifyCtx,
+    st: SymState,
+    keysA: List String,
+    keysB: List String
+): SymState = {
+    let curSt = cell (stWithDecls(st, ensureStrKeyDecl(st.stDecls)));
+    forEach(keysA, ha ->
+        forEach(keysB, hb -> {
+            if (ha != hb) {
+                let (stEq, eqOpt) = smtStrEqExtExpr(ctx, @curSt, ha, hb);
+                curSt <- match eqOpt {
+                    Some("true") -> stWithPath(stEq, "(= (__uf_strKey " + ha + ") (__uf_strKey " + hb + "))"),
+                    Some("false") -> stWithPath(stEq, "(not (= (__uf_strKey " + ha + ") (__uf_strKey " + hb + ")))"),
+                    Some(eqE) -> stWithPath(stEq, "(= (= (__uf_strKey " + ha + ") (__uf_strKey " + hb + ")) " + eqE + ")"),
+                    None -> stEq,
+                }
+            }
+        })
+    );
+    @curSt
+}
+
+/// Lift pairwise `__uf_strKey` congruence axioms for any string map key
+/// newly registered inside a branch (`mergedKeys \ baseKeys`) so the merged
+/// `SymState` satisfies unconditional congruence for every key in `mergedKeys`.
+pub def liftBranchStrMapKeys(
+    ctx: VerifyCtx,
+    st: SymState,
+    baseKeys: List String,
+    mergedKeys: List String
+): SymState = {
+    let newRev = cell Nil;
+    forEach(mergedKeys, k -> {
+        if (!listContainsStr(baseKeys, k)) newRev <- Cons(k, @newRev)
+    });
+    match @newRev {
+        Nil -> st,
+        _ -> {
+            let newKeys = listRev(@newRev);
+            let curSt = cell (stWithDecls(st, ensureStrKeyDecl(st.stDecls)));
+            curSt <- linkStrMapKeysCross(ctx, @curSt, newKeys, baseKeys);
+            let rest = cell newKeys;
+            while (match @rest { Cons(_, _) -> true, Nil -> false }) {
+                match @rest {
+                    Cons(k, tl) -> {
+                        curSt <- linkStrMapKeysCross(ctx, @curSt, [k], tl);
+                        rest <- tl
+                    },
+                    Nil -> (),
+                }
+            };
+            stWithStrMapKeys(@curSt, mergedKeys)
+        },
+    }
+}
+
+def encodeStringMapKey(ctx: VerifyCtx, st: SymState, h: String): (SymState, Option String) =
+    if (inQuantifier(ctx)) (st, None)
+    else {
+        let st0 = stWithDecls(st, ensureStrKeyDecl(st.stDecls));
+        let kExpr = "(__uf_strKey " + h + ")";
+        if (listContainsStr(st0.stStrMapKeys, h)) (st0, Some(kExpr))
+        else {
+            let curSt = cell st0;
+            forEach(st0.stStrMapKeys, prev -> {
+                if (prev != h) {
+                    let (stEq, eqOpt) = smtStrEqExtExpr(ctx, @curSt, h, prev);
+                    curSt <- match eqOpt {
+                        Some("true") -> stWithPath(stEq, "(= " + kExpr + " (__uf_strKey " + prev + "))"),
+                        Some("false") -> stWithPath(stEq, "(not (= " + kExpr + " (__uf_strKey " + prev + ")))"),
+                        Some(eqE) -> stWithPath(stEq, "(= (= " + kExpr + " (__uf_strKey " + prev + ")) " + eqE + ")"),
+                        None -> stEq,
+                    }
+                }
+            });
+            let stOut = stWithStrMapKeys(@curSt, Cons(h, (@curSt).stStrMapKeys));
+            (stOut, Some(kExpr))
+        }
+    }
+
+/// Encode a `Map` key expression using its `MapKeyRepr`:
+/// - scalar: BV/Bool encoding
+/// - transparent newtype over scalar: unwrap chain + BV/Bool encoding
+/// - String: canonical `__uf_strKey(h)` with pairwise congruence axioms
+/// - transparent newtype over String: unwrap chain + canonical `__uf_strKey(h)`
+pub def encodeMapKey(
+    ctx: VerifyCtx,
+    st: SymState,
+    repr: MapKeyRepr,
+    kRaw: String
+): (SymState, Option String) = match repr {
+    KeyScalar(kSrt) -> (st, Some(encodeMapKeyExpr(kSrt, kRaw))),
+    KeyNewtypeScalar(chain, kSrt) -> {
+        let (st1, baseOpt) = unwrapKeyChain(ctx, st, kRaw, chain);
+        match baseOpt {
+            Some(baseSym) -> (st1, Some(encodeMapKeyExpr(kSrt, baseSym))),
+            None -> (st1, None),
+        }
+    },
+    KeyString -> encodeStringMapKey(ctx, st, kRaw),
+    KeyNewtypeString(chain) -> {
+        let (st1, baseOpt) = unwrapKeyChain(ctx, st, kRaw, chain);
+        match baseOpt {
+            Some(baseSym) -> encodeStringMapKey(ctx, st1, baseSym),
+            None -> (st1, None),
+        }
+    },
+}
