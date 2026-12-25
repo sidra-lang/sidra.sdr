@@ -410,6 +410,45 @@ EOF
         OUT_HID="$(node --input-type=module -e "globalThis.reviewHandlers = (a, b) => { const s = new Set([a, b]); s.delete(a); return BigInt(s.size); }; const {registered} = await import('file://$TMP_DIR/jhid_o${opt}.mjs'); console.log(String(registered()));")"
         assert_eq "js_handler_identity_o${opt}" "1" "$OUT_HID"
     done
+
+    # 9. Round 2 P1: Unicode `pub extern` names stay intact across dedup (`rewriteJsFnRefs`) & `minifyJsModule`
+    cat > "$TMP_DIR/js_export_unicode.sdr" << 'EOF'
+pub extern "$f_café" def api(n: Int): Int = n + 1
+EOF
+    cat > "$TMP_DIR/js_export_unicode_start.sdr" << 'EOF'
+pub extern "α" def api(n: Int): Int = n + 1
+EOF
+    cat > "$TMP_DIR/js_export_dedup_unicode.sdr" << 'EOF'
+extern "js:globalThis.reviewNumber" def number(n: Int): Int
+def a(n: Int): Int = number(n) + 3
+def b(n: Int): Int = number(n) + 3
+pub extern "α" def api(n: Int): Int = a(n) + b(n)
+EOF
+    for opt in 0 1 2 z; do
+        "$ABS_SIDRA_BIN" build --no-project --no-cache --target js "-O${opt}" -o "$TMP_DIR/juni_o${opt}.mjs" "$TMP_DIR/js_export_unicode.sdr"
+        node --check "$TMP_DIR/juni_o${opt}.mjs"
+        OUT_U1="$(node --input-type=module -e "const m = await import('file://$TMP_DIR/juni_o${opt}.mjs'); console.log(String(m['\$f_café'](1n)));")"
+        assert_eq "js_export_unicode_cafe_o${opt}" "2" "$OUT_U1"
+        grep -q 'export declare function \$f_café(' "$TMP_DIR/juni_o${opt}.d.ts" || { echo "FAIL [dts_unicode_cafe_o${opt}]" >&2; exit 1; }
+        echo "PASS [dts_unicode_cafe_o${opt}]"
+        PASS=$((PASS + 1))
+
+        "$ABS_SIDRA_BIN" build --no-project --no-cache --target js "-O${opt}" -o "$TMP_DIR/justart_o${opt}.mjs" "$TMP_DIR/js_export_unicode_start.sdr"
+        node --check "$TMP_DIR/justart_o${opt}.mjs"
+        OUT_U2="$(node --input-type=module -e "const m = await import('file://$TMP_DIR/justart_o${opt}.mjs'); console.log(String(m['α'](1n)));")"
+        assert_eq "js_export_unicode_start_o${opt}" "2" "$OUT_U2"
+        grep -q 'export declare function α(' "$TMP_DIR/justart_o${opt}.d.ts" || { echo "FAIL [dts_unicode_start_o${opt}]" >&2; exit 1; }
+        echo "PASS [dts_unicode_start_o${opt}]"
+        PASS=$((PASS + 1))
+    done
+    for mode in "-O1" "-O1 --contracts=check" "-O2" "-Oz"; do
+        TAG="$(echo "$mode" | tr -cd '[:alnum:]')"
+        # shellcheck disable=SC2086
+        "$ABS_SIDRA_BIN" build --no-project --no-cache --target js $mode -o "$TMP_DIR/jdu_${TAG}.mjs" "$TMP_DIR/js_export_dedup_unicode.sdr"
+        node --check "$TMP_DIR/jdu_${TAG}.mjs"
+        OUT_U3="$(node --input-type=module -e "globalThis.reviewNumber = (n) => n; const m = await import('file://$TMP_DIR/jdu_${TAG}.mjs'); console.log(String(m['α'](1n)));")"
+        assert_eq "js_export_dedup_unicode_${TAG}" "8" "$OUT_U3"
+    done
 fi
 
 echo "All $PASS wasm_js_size_wave12 checks passed!"
