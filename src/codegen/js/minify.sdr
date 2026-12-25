@@ -80,10 +80,18 @@ pub verified def jsShortIdentLen(idx: Int): Int
     }
 }
 
-/// Decide whether the JS backend runs fixed-point function deduplication.
+/// Decide whether the JS backend enables fixed-point function deduplication pass.
 pub verified def jsShouldDedup(optLevel: String): Bool
     ensures r -> r == (optLevel != "0")
 = optLevel != "0"
+
+/// Strict identity-preserving admission gate for merging a single JS function definition:
+/// only non-exported internal functions whose use sites are exclusively direct calls
+/// may be deduplicated (first-class values passed to JS hosts keep unique object identity).
+pub verified def jsCanDedupFn(optLevel: String, hasValueUse: Bool, isExported: Bool): Bool
+    ensures r -> r == (optLevel != "0" && !hasValueUse && !isExported)
+    ensures r -> (hasValueUse || isExported) ==> !r
+= optLevel != "0" && !hasValueUse && !isExported
 
 /// Decide whether the JS backend enables lexical whitespace/identifier slimming.
 /// Keeps `--contracts=check` and `-O0`/`-O1` readable for diagnostics and coverage.
@@ -93,12 +101,19 @@ pub verified def jsShouldMinifyIdents(optLevel: String, contractMode: String): B
 
 /// Strict export/property/runtime preservation gate for JS identifier renaming:
 /// only internal `$f_*`/`$g_*`/`$v_*`/`$t<digits>`/`$jp_*`/`$trmc_*` identifiers
-/// NOT preceded by `.` may be renamed.
-pub verified def jsCanRenameIdent(tokKind: Int, isPropAccess: Bool, isShortableGlobal: Bool, isShortableLocal: Bool): Bool
-    ensures r -> r == (tokKind == 1 && !isPropAccess && (isShortableGlobal || isShortableLocal))
+/// NOT preceded by `.` and NOT in the explicit exported-name set may be renamed.
+pub verified def jsCanRenameIdent(
+    tokKind: Int,
+    isPropAccess: Bool,
+    isExported: Bool,
+    isShortableGlobal: Bool,
+    isShortableLocal: Bool
+): Bool
+    ensures r -> r == (tokKind == 1 && !isPropAccess && !isExported && (isShortableGlobal || isShortableLocal))
+    ensures r -> isExported ==> !r
     ensures r -> (!isShortableGlobal && !isShortableLocal) ==> !r
     ensures r -> isPropAccess ==> !r
-= tokKind == 1 && !isPropAccess && (isShortableGlobal || isShortableLocal)
+= tokKind == 1 && !isPropAccess && !isExported && (isShortableGlobal || isShortableLocal)
 
 /// Strict collision-free short identifier allocation gate.
 pub verified def jsCanUseShortName(isReservedKw: Bool, inReservedSet: Bool, inExtraSkip: Bool): Bool
@@ -339,18 +354,28 @@ def emitTokens(toks: Vec JsTok): String = {
 // JS Function Deduplication via `codegen.dedup.runDedupWorklist`
 // ============================================================================
 
-/// Deduplicate emitted JS functions `(fnIdent, fnSource)` to a fixed point.
+/// Deduplicate emitted JS functions `(fnIdent, fnSource, canDedup)` to a fixed point.
+/// Functions with `canDedup == false` (exported or having first-class value uses) receive
+/// unique pinned kind keys so their JS object identity and export bindings are never merged.
 /// Returns `(keptFunctions, fnIdentRemap)` where `fnIdentRemap` maps each merged
 /// `$f_*` identifier to its winning representative `$f_*` identifier.
-pub def dedupJsFunctions(fns: Vec (String, String)): (Vec (String, String), Map String String) = {
+pub def dedupJsFunctions(fns: Vec (String, String, Bool)): (Vec (String, String), Map String String) = {
     let n = vecLen(fns);
     let remap: Map String String = mapNew();
-    if (n <= 1) (fns, remap)
-    else {
+    if (n <= 1) {
+        let out: Vec (String, String) = vecNew();
+        let oi = cell 0;
+        while (@oi < n) {
+            let (fnId, src, _) = vecGetOr(fns, @oi, ("", "", false));
+            vecPush(out, (fnId, src));
+            oi <- @oi + 1
+        };
+        (out, remap)
+    } else {
         let fnIdxByIdent: Map String Int = mapNew();
         let i0 = cell 0;
         while (@i0 < n) {
-            let (fnId, _) = vecGetOr(fns, @i0, ("", ""));
+            let (fnId, _, _) = vecGetOr(fns, @i0, ("", "", false));
             mapInsert(fnIdxByIdent, fnId, @i0);
             i0 <- @i0 + 1
         };
@@ -363,15 +388,13 @@ pub def dedupJsFunctions(fns: Vec (String, String)): (Vec (String, String), Map 
         let slotTargets: MutArray (MutArray Int) = arrayNew(n, emptySlots);
         let unknownIds: Map String Int = mapNew();
         let nextUnknown = cell 0;
-        // Reserve 0..999999 as fixed targets (Wait: use fixedBase = n + 1000000? Even simpler:
-        // assign unknown `$f_*` IDs starting at 0, and set fixedBase = 1000000000 so callee
-        // indices are strictly >= fixedBase and never collide with unknown refs.)
         let fixedBase = 1000000000;
 
         let i = cell 0;
         while (@i < n) {
             let idx = @i;
-            let (selfId, src) = vecGetOr(fns, idx, ("", ""));
+            let (selfId, src, canDedup) = vecGetOr(fns, idx, ("", "", false));
+            arraySet(kindKeys, idx, if (canDedup) "call" else "pin:" + intToStr(idx));
             let toks = tokenizeJs(src);
             let nt = vecLen(toks);
             let skelBuf = bytesNew();
@@ -451,16 +474,24 @@ pub def dedupJsFunctions(fns: Vec (String, String)): (Vec (String, String), Map 
             n, fixedBase, kindKeys, skelHashesLo, skelHashesHi, slotTargets,
             (a: Int, b: Int) -> arrayGet(skelStrs, a) == arrayGet(skelStrs, b)
         );
-        if (dedupRes.drMerged == 0) (fns, remap)
-        else {
+        if (dedupRes.drMerged == 0) {
+            let out: Vec (String, String) = vecNew();
+            let oi = cell 0;
+            while (@oi < n) {
+                let (fnId, src, _) = vecGetOr(fns, @oi, ("", "", false));
+                vecPush(out, (fnId, src));
+                oi <- @oi + 1
+            };
+            (out, remap)
+        } else {
             let parent = dedupRes.drParent;
             let j = cell 0;
             while (@j < n) {
                 let idx = @j;
                 let rep = dedupUfFind(parent, idx);
                 if (rep != idx) {
-                    let (oldId, _) = vecGetOr(fns, idx, ("", ""));
-                    let (newId, _) = vecGetOr(fns, rep, ("", ""));
+                    let (oldId, _, _) = vecGetOr(fns, idx, ("", "", false));
+                    let (newId, _, _) = vecGetOr(fns, rep, ("", "", false));
                     mapInsert(remap, oldId, newId)
                 };
                 j <- idx + 1
@@ -470,7 +501,7 @@ pub def dedupJsFunctions(fns: Vec (String, String)): (Vec (String, String), Map 
             while (@k < n) {
                 let idx = @k;
                 if (dedupUfFind(parent, idx) == idx) {
-                    let (fnId, src) = vecGetOr(fns, idx, ("", ""));
+                    let (fnId, src, _) = vecGetOr(fns, idx, ("", "", false));
                     let toks = tokenizeJs(src);
                     let nt = vecLen(toks);
                     let changed = cell false;
@@ -504,8 +535,9 @@ pub def dedupJsFunctions(fns: Vec (String, String)): (Vec (String, String), Map 
     }
 }
 
-/// Rewrite `$f_*` references inside an emitted JS snippet according to `remap`.
-pub def rewriteJsFnRefs(src: String, remap: Map String String): String = {
+/// Rewrite `$f_*` references inside an emitted JS snippet according to `remap`,
+/// preserving any explicit exported identifier in `exportedNames`.
+pub def rewriteJsFnRefs(src: String, remap: Map String String, exportedNames: Map String Bool): String = {
     let toks = tokenizeJs(src);
     let nt = vecLen(toks);
     let outBuf = bytesNew();
@@ -515,8 +547,9 @@ pub def rewriteJsFnRefs(src: String, remap: Map String String): String = {
     while (@ti < nt) {
         let t = vecGetOr(toks, @ti, dummyJsTok());
         let prevText = if (@ti > 0) (vecGetOr(toks, @ti - 1, dummyJsTok())).jtText else "";
+        let isExp = mapContains(exportedNames, t.jtText);
         let txt =
-            if (t.jtKind == 1 && prevText != ".") match mapGet(remap, t.jtText) {
+            if (t.jtKind == 1 && prevText != "." && !isExp) match mapGet(remap, t.jtText) {
                 Some(repId) -> repId,
                 None -> t.jtText,
             } else t.jtText;
@@ -604,15 +637,17 @@ def sortIdentsByCountDesc(names: Vec String, counts: Map String Int): Vec String
 ///   - Strips comments and redundant whitespace (preserving string/template/regex literals).
 ///   - When `mangleIdents` is true, renames internal `$f_*`, `$g_*` (frequency-ordered,
 ///     module-wide) and `$v_*`, `$t<digits>`, `$jp_*`, `$trmc_*` (per top-level function)
-///     to compact short identifiers while strictly preserving all export names, property
-///     names, and JS globals/runtime helpers.
-pub def minifyJsModule(src: String, mangleIdents: Bool): String = {
+///     to compact short identifiers while strictly preserving all names in `exportedNames`,
+///     property names after `.`, and JS globals/runtime helpers.
+pub def minifyJsModule(src: String, mangleIdents: Bool, exportedNames: Map String Bool, exportedNameList: List String): String = {
     let toks = tokenizeJs(src);
     if (!mangleIdents) emitTokens(toks)
     else {
         let n = vecLen(toks);
-        // Pass 1: collect reserved non-mangled identifiers and global (`$f_`, `$g_`) frequencies
+        // Pass 1: seed reserved names with all explicit exports, then collect non-mangled
+        // identifiers and internal global (`$f_`, `$g_`) frequencies.
         let reserved: Map String Bool = mapNew();
+        forEach(exportedNameList, nm -> mapInsert(reserved, nm, true));
         let globCounts: Map String Int = mapNew();
         let globList: Vec String = vecNew();
         let i = cell 0;
@@ -621,7 +656,10 @@ pub def minifyJsModule(src: String, mangleIdents: Bool): String = {
             if (t.jtKind == 1) {
                 let prevText = if (@i > 0) (vecGetOr(toks, @i - 1, dummyJsTok())).jtText else "";
                 if (prevText != ".") {
-                    if (isShortableGlobalIdent(t.jtText)) {
+                    let isExp = mapContains(exportedNames, t.jtText);
+                    if (isExp) {
+                        mapInsert(reserved, t.jtText, true)
+                    } else if (isShortableGlobalIdent(t.jtText)) {
                         match mapGet(globCounts, t.jtText) {
                             Some(c) -> mapInsert(globCounts, t.jtText, c + 1),
                             None -> {
@@ -682,7 +720,7 @@ pub def minifyJsModule(src: String, mangleIdents: Bool): String = {
                             if (@sd > 0) sd <- @sd - 1
                         } else if (st.jtKind == 5 && st.jtText == ";" && !@entered) {
                             scan <- n // statement without block (e.g. `export const foo = ...;`)
-                        } else if (st.jtKind == 1 && isShortableGlobalIdent(st.jtText)) {
+                        } else if (st.jtKind == 1 && !mapContains(exportedNames, st.jtText) && isShortableGlobalIdent(st.jtText)) {
                             match mapGet(globMap, st.jtText) {
                                 Some(gs) -> mapInsert(@localUsedGlobs, gs, true),
                                 None -> (),
@@ -693,10 +731,11 @@ pub def minifyJsModule(src: String, mangleIdents: Bool): String = {
                 }
             };
             let prevText = if (@k > 0) (vecGetOr(toks, @k - 1, dummyJsTok())).jtText else "";
+            let isExp = mapContains(exportedNames, t.jtText);
             let isGlob = isShortableGlobalIdent(t.jtText);
             let isLoc = isShortableLocalIdent(t.jtText);
             let outText =
-                if (jsCanRenameIdent(t.jtKind, prevText == ".", isGlob, isLoc)) {
+                if (jsCanRenameIdent(t.jtKind, prevText == ".", isExp, isGlob, isLoc)) {
                     if (isGlob) {
                         match mapGet(globMap, t.jtText) { Some(s) -> s, None -> t.jtText }
                     } else {

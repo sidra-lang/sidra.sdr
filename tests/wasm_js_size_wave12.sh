@@ -333,6 +333,83 @@ EOF
     grep -q 'function \$f_checkEq(' "$TMP_DIR/chk.mjs" || { echo "FAIL [js_contracts_check_names]" >&2; exit 1; }
     echo "PASS [js_contracts_check_names_preserved]"
     PASS=$((PASS + 1))
+
+    # 6. P1-1: WasmGC TRMC match-arm depth (uncond recursive, uncond base return, guarded arm)
+    cat > "$TMP_DIR/trmc_match_depth.sdr" << 'EOF'
+data Chain { End, Link(Int, Chain) }
+data Flag { Stop, Continue }
+
+def chainLen(c: Chain, acc: Int): Int = match c {
+    End -> acc,
+    Link(_, rest) -> chainLen(rest, acc + 1),
+}
+
+def buildChain(n: Int): Chain =
+    match (if (n <= 0) Stop else Continue) {
+        Stop -> End,
+        _ -> Link(n, buildChain(n - 1)),
+    }
+
+def buildChainGuarded(n: Int, stopNow: Bool): Chain =
+    match (if (n <= 0) Stop else Continue) {
+        Stop if (stopNow) -> End,
+        _ if (n <= 0) -> End,
+        _ -> Link(n, buildChainGuarded(n - 1, stopNow)),
+    }
+
+def buildChainUncondBase(c: Chain): Chain =
+    match c {
+        Link(x, rest) -> Link(x + 10, buildChainUncondBase(rest)),
+        _ -> End,
+    }
+
+def main(): Void = {
+    let a = chainLen(buildChain(4), 0);
+    let b = chainLen(buildChainGuarded(3, true), 0);
+    let d = chainLen(buildChainGuarded(3, false), 0);
+    let e = chainLen(buildChainUncondBase(buildChain(2)), 0);
+    printLn(
+        if (a == 4 && b == 3 && d == 3 && e == 2) "trmc-ok"
+        else "trmc-bad"
+    )
+}
+EOF
+    for opt in 0 2 z; do
+        "$ABS_SIDRA_BIN" build --no-project --no-cache --target wasm-gc "-O${opt}" -o "$TMP_DIR/trmc_o${opt}.wasm" "$TMP_DIR/trmc_match_depth.sdr"
+        node -e 'const fs=require("fs"); if(!WebAssembly.validate(fs.readFileSync(process.argv[1]))){console.error("INVALID WASM:", process.argv[1]); process.exit(1);}' "$TMP_DIR/trmc_o${opt}.wasm"
+        assert_eq "trmc_match_depth_wgc_o${opt}" "trmc-ok" "$(node "$TMP_DIR/trmc_o${opt}.mjs")"
+    done
+
+    # 7. P1-2: JS minifier preserves explicit `pub extern` names with `$f_`/`$g_`/`$v_` prefixes & matches `.d.ts`
+    cat > "$TMP_DIR/js_export_prefixes.sdr" << 'EOF'
+pub extern "$f_publicApi" def apiF(n: Int): Int = n + 1
+pub extern "$g_publicApi" def apiG(n: Int): Int = n + 2
+pub extern "$v_publicApi" def apiV(n: Int): Int = n + 3
+EOF
+    for opt in 0 1 2 z; do
+        "$ABS_SIDRA_BIN" build --no-project --no-cache --target js "-O${opt}" -o "$TMP_DIR/jexp_o${opt}.mjs" "$TMP_DIR/js_export_prefixes.sdr"
+        node --check "$TMP_DIR/jexp_o${opt}.mjs"
+        OUT_EXP="$(node --input-type=module -e "const m = await import('file://$TMP_DIR/jexp_o${opt}.mjs'); console.log([m.\$f_publicApi(1n), m.\$g_publicApi(1n), m.\$v_publicApi(1n)].join(','));")"
+        assert_eq "js_export_prefixes_o${opt}" "2,3,4" "$OUT_EXP"
+        grep -q 'export declare function \$f_publicApi(' "$TMP_DIR/jexp_o${opt}.d.ts" || { echo "FAIL [dts_f_missing_o${opt}]" >&2; exit 1; }
+        grep -q 'export declare function \$g_publicApi(' "$TMP_DIR/jexp_o${opt}.d.ts" || { echo "FAIL [dts_g_missing_o${opt}]" >&2; exit 1; }
+        grep -q 'export declare function \$v_publicApi(' "$TMP_DIR/jexp_o${opt}.d.ts" || { echo "FAIL [dts_v_missing_o${opt}]" >&2; exit 1; }
+        echo "PASS [js_export_prefixes_dts_o${opt}]"
+        PASS=$((PASS + 1))
+    done
+
+    # 8. P1-3: JS dedup preserves distinct JS object identity for first-class callbacks flowing to host
+    cat > "$TMP_DIR/js_handler_id.sdr" << 'EOF'
+extern "js:globalThis.reviewHandlers" def inspectHandlers(f: Int -> Int, g: Int -> Int): Int
+def left(x: Int): Int = x + 1
+def right(y: Int): Int = y + 1
+pub def registered(): Int = inspectHandlers(left, right)
+EOF
+    for opt in 0 1 2 z; do
+        "$ABS_SIDRA_BIN" build --no-project --no-cache --target js "-O${opt}" -o "$TMP_DIR/jhid_o${opt}.mjs" "$TMP_DIR/js_handler_id.sdr"
+        OUT_HID="$(node --input-type=module -e "globalThis.reviewHandlers = (a, b) => { const s = new Set([a, b]); s.delete(a); return BigInt(s.size); }; const {registered} = await import('file://$TMP_DIR/jhid_o${opt}.mjs'); console.log(String(registered()));")"
+        assert_eq "js_handler_identity_o${opt}" "1" "$OUT_HID"
+    done
 fi
 
 echo "All $PASS wasm_js_size_wave12 checks passed!"

@@ -1016,7 +1016,8 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                     "sleb32Done", "sleb32Next", "sleb32Byte", "sleb32Len",
                     "sleb64Done", "sleb64Next", "sleb64Byte", "sleb64Len",
                     "wgcShouldFoldSetGet", "wgcRemapLocalIdx", "wgcDeltaAfterPatch",
-                    "wgcLocalGroupSlot", "wgcCanReleaseLocalSlot", "wgcCanEmitBrOnCastFail",
+                    "wgcLocalGroupSlot", "wgcMatchArmEmitsBlock", "wgcMatchArmDepthDelta",
+                    "wgcMatchArmTrmcLoopDepth", "wgcCanReleaseLocalSlot", "wgcCanEmitBrOnCastFail",
                     "wgcEnumNeedsTagCheck", "wgcCanReorderHotFns",
                 ],
             ),
@@ -1025,7 +1026,7 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                 [
                     "jsIsIdentStartByte", "jsIsIdentPartByte",
                     "jsNeedsSepBetween", "jsShortIdentLen",
-                    "jsShouldDedup", "jsShouldMinifyIdents",
+                    "jsShouldDedup", "jsCanDedupFn", "jsShouldMinifyIdents",
                     "jsCanRenameIdent", "jsCanUseShortName",
                 ],
             ),

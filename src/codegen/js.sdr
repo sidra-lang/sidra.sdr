@@ -49,7 +49,7 @@ use ast.{
     UnOp, UnNot, UnNeg, UnBitNot,
     VarDecl,
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
-    Def, ItForm, ExAbs, isPublicVis
+    Def, ItForm, ExAbs, isPublicVis, eachChild
 }
 use infer.{
     VariantInfo, AdtInfo, findVariantByName, buildPairMap, unwrapTransparentNewtype
@@ -58,7 +58,7 @@ use core.{
     TaggedTerm, CoreArm,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
     TmBin, TmUn, TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch, TmMakeData, TmGetTag,
-    FunDef, ExternDef, CoreProgram,
+    FunDef, ExternDef, GlobalValDef, CoreProgram,
     extractTypeArgs, anyTailTerm, isSimpleTerm
 }
 use codegen.shared.{
@@ -71,7 +71,7 @@ use codegen.trmc.{TrmcCtorStep, TrmcHoleSite, TrmcPlan, analyzeTrmcFunction, try
 use codegen.js.minify.{dedupJsFunctions, rewriteJsFnRefs, minifyJsModule}
 pub use codegen.js.minify.{
     jsIsIdentStartByte, jsIsIdentPartByte, jsNeedsSepBetween, jsShortIdentLen,
-    jsShouldDedup, jsShouldMinifyIdents, jsCanRenameIdent, jsCanUseShortName
+    jsShouldDedup, jsCanDedupFn, jsShouldMinifyIdents, jsCanRenameIdent, jsCanUseShortName
 }
 
 // ============================================================================
@@ -1856,6 +1856,33 @@ def emitJsExportWrapper(prog: CoreProgram, out: Bytes, fnName: String, expName: 
         },
     }
 
+def collectJsValueUseFnsInTerm(coreFns: Map String FunDef, valueUsed: Map String Bool, tm: TaggedTerm): Void = {
+    match tm.tnode {
+        TmVar(vname) ->
+            if (mapContains(coreFns, vname)) mapInsert(valueUsed, vname, true),
+        TmGlobalVar(gname) ->
+            if (mapContains(coreFns, gname)) mapInsert(valueUsed, gname, true),
+        TmMakeCls(_, cls, _) -> {
+            if (mapContains(coreFns, cls.clsEntry)) mapInsert(valueUsed, cls.clsEntry, true);
+            forEach(cls.clsFvs, fv ->
+                if (mapContains(coreFns, fv)) mapInsert(valueUsed, fv, true)
+            )
+        },
+        _ -> (),
+    };
+    eachChild(tm, c -> collectJsValueUseFnsInTerm(coreFns, valueUsed, c))
+}
+
+def collectJsValueUseFns(prog: CoreProgram, reachGlobs: List GlobalValDef, reachFnNames: List String): Map String Bool = {
+    let valueUsed: Map String Bool = mapNew();
+    forEach(reachGlobs, gv -> collectJsValueUseFnsInTerm(prog.coreFns, valueUsed, gv.gvInit));
+    forEach(reachFnNames, fnm -> match mapGet(prog.coreFns, fnm) {
+        Some(fd) -> collectJsValueUseFnsInTerm(prog.coreFns, valueUsed, fd.fnBody),
+        None -> (),
+    });
+    valueUsed
+}
+
 pub def emitProgramJs(prog: CoreProgram, exports: List String, noMain: Bool): Result String String =
     emitProgramJsWithOpt(prog, exports, noMain, "0", false)
 
@@ -1868,6 +1895,35 @@ pub def emitProgramJsWithOpt(
 ): Result String String = {
     let (reachGlobs, reachFnNames) = collectReachableCore(prog, exports);
     let errCell: Cell (Option String) = cell None;
+    let expPairs = collectExportPairs(prog, exports);
+    let hasMain = mapContains(prog.coreFns, "main");
+
+    // Collect explicit exported JS identifier names (never renamed or collided with)
+    // and exported Core function names (never deduplicated/merged).
+    let exportedJsNames: Map String Bool = mapNew();
+    let exportedJsListRev: Cell (List String) = cell Nil;
+    let addExpJsName = (nm: String) -> {
+        if (!mapContains(exportedJsNames, nm)) {
+            mapInsert(exportedJsNames, nm, true);
+            exportedJsListRev <- Cons(nm, @exportedJsListRev)
+        }
+    };
+    addExpJsName("__sidra_init");
+    let exportedCoreFns: Map String Bool = mapNew();
+    forEach(expPairs, ((fnName, expName)) -> {
+        mapInsert(exportedCoreFns, fnName, true);
+        addExpJsName(expName)
+    });
+    if (hasMain) {
+        mapInsert(exportedCoreFns, "main", true);
+        if (!contains(exports, "main")) addExpJsName("main")
+    };
+    let exportedJsList = listRev(@exportedJsListRev);
+
+    // Collect functions appearing as first-class values in Core IR (observable JS identity).
+    let valueUseFns =
+        if (jsShouldDedup(optLevel)) collectJsValueUseFns(prog, reachGlobs, reachFnNames)
+        else mapNew();
 
     // 1. Reachable global value declarations
     let headBuf = bytesNew();
@@ -1876,14 +1932,19 @@ pub def emitProgramJsWithOpt(
     });
     match reachGlobs { Nil -> (), _ -> bytesPushByte(headBuf, 10) };
 
-    // 2. Reachable function definitions (collected per function for fixed-point dedup)
-    let fnEntries: Vec (String, String) = vecNew();
+    // 2. Reachable function definitions (collected per function for identity-safe fixed-point dedup)
+    let fnEntries: Vec (String, String, Bool) = vecNew();
     forEach(reachFnNames, fnm -> {
         match mapGet(prog.coreFns, fnm) {
             Some(fd) -> {
                 let fnBuf = bytesNew();
                 emitJsFunction(prog, fnBuf, errCell, fd);
-                vecPush(fnEntries, (jsFnIdent(fd.fnName), bytesToString(fnBuf)))
+                let canDedup = jsCanDedupFn(
+                    optLevel,
+                    mapContains(valueUseFns, fd.fnName),
+                    mapContains(exportedCoreFns, fd.fnName)
+                );
+                vecPush(fnEntries, (jsFnIdent(fd.fnName), bytesToString(fnBuf), canDedup))
             },
             None -> (),
         }
@@ -1891,7 +1952,17 @@ pub def emitProgramJsWithOpt(
 
     let (keptFns, fnRemap) =
         if (jsShouldDedup(optLevel)) dedupJsFunctions(fnEntries)
-        else (fnEntries, mapNew());
+        else {
+            let plain: Vec (String, String) = vecNew();
+            let pi = cell 0;
+            let nEnt = vecLen(fnEntries);
+            while (@pi < nEnt) {
+                let (fnId, fnCode, _) = vecGetOr(fnEntries, @pi, ("", "", false));
+                vecPush(plain, (fnId, fnCode));
+                pi <- @pi + 1
+            };
+            (plain, mapNew())
+        };
     let hasRemap = vecLen(keptFns) < vecLen(fnEntries);
 
     // 3. Global initialization, exports & optional `main` auto-invocation
@@ -1929,13 +2000,11 @@ pub def emitProgramJsWithOpt(
     };
 
     // 4. Named ES Module exports (with UTF-8 string <-> Uint8Array boundary marshalling)
-    let expPairs = collectExportPairs(prog, exports);
     forEach(expPairs, ((fnName, expName)) -> {
         emitJsExportWrapper(prog, tailBuf, fnName, expName)
     });
 
     // 5. Optional `main` export and auto-invocation
-    let hasMain = mapContains(prog.coreFns, "main");
     if (hasMain) {
         if (!contains(exports, "main")) {
             bytesPushStr(tailBuf, "export const main = " + jsFnIdent("main") + ";\n")
@@ -1980,13 +2049,13 @@ pub def emitProgramJsWithOpt(
                 ki <- @ki + 1
             };
             let tailStr = bytesToString(tailBuf);
-            bytesPushStr(body, if (hasRemap) rewriteJsFnRefs(tailStr, fnRemap) else tailStr);
+            bytesPushStr(body, if (hasRemap) rewriteJsFnRefs(tailStr, fnRemap, exportedJsNames) else tailStr);
             let bodyStr = bytesToString(body);
             let out = bytesNew();
             emitJsRuntimePreludeTreeShaken(out, bodyStr);
             bytesPushStr(out, bodyStr);
             let fullJs = bytesToString(out);
-            if (minifyIdents) Ok(minifyJsModule(fullJs, true))
+            if (minifyIdents) Ok(minifyJsModule(fullJs, true, exportedJsNames, exportedJsList))
             else Ok(fullJs)
         },
     }
