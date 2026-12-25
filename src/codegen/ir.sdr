@@ -53,6 +53,7 @@ use core.layout.{
     isAdtSidraTypeIn, isNoscanElemTypeIn, unwrapTransparentTypeIn,
     unboxedAdtSpecIn, unboxedAdtFieldsIn,
     typeSizeAndAlignIn, structSizeAndAlignIn,
+    taggedUnionWordCount, taggedUnionStorageBytes, taggedUnionPayloadOffset,
     checkCoreProgramLayoutsCollectErrors, validateFreestandingCoreProgramLayouts
 }
 pub use core.layout.{
@@ -1337,23 +1338,18 @@ def getAdtStorageLayout(lc: CodegenLayoutCtx, adtReg: Map String AdtInfo, adtNam
             });
             let mb = @maxBytes;
             let ma = @maxAlign;
-            if (isTaglessSingleCtorAdt(adtReg, adtName)) {
-                let byteSz = if (mb < 8) 8 else mb;
-                if (ma >= 8) {
-                    let words = (byteSz + 7) / 8;
-                    ("[" + intToStr(words) + " x i64]", words * 8, ma)
-                } else {
-                    let words = (byteSz + 3) / 4;
-                    ("[" + intToStr(words) + " x i32]", words * 4, ma)
-                }
+            let tagless = isTaglessSingleCtorAdt(adtReg, adtName);
+            let words = taggedUnionWordCount(tagless, mb, ma);
+            let totalBytes = taggedUnionStorageBytes(tagless, mb, ma);
+            if (tagless) {
+                if (ma >= 8) ("[" + intToStr(words) + " x i64]", totalBytes, ma)
+                else ("[" + intToStr(words) + " x i32]", totalBytes, ma)
             } else if (mb == 0) {
-                ("{ i32 }", 4, 1)
+                ("{ i32 }", totalBytes, 1)
             } else if (ma >= 8) {
-                let words = (mb + 7) / 8;
-                ("{ i32, [" + intToStr(words) + " x i64] }", 8 + words * 8, ma)
+                ("{ i32, [" + intToStr(words) + " x i64] }", totalBytes, ma)
             } else {
-                let words = (mb + 3) / 4;
-                ("{ i32, [" + intToStr(words) + " x i32] }", 4 + words * 4, ma)
+                ("{ i32, [" + intToStr(words) + " x i32] }", totalBytes, ma)
             }
         },
     }
@@ -1365,11 +1361,7 @@ pub def getAdtStorageTypeAndSize(lc: CodegenLayoutCtx, adtReg: Map String AdtInf
 
 def adtStorageWithPayloadOff(lc: CodegenLayoutCtx, adtReg: Map String AdtInfo, adtName: String, typeArgs: List Type, ptrSize: Int): (String, Int, Int) = {
     let (st, sz, ma) = getAdtStorageLayout(lc, adtReg, adtName, typeArgs, ptrSize);
-    let payloadOff =
-        if (isTaglessSingleCtorAdt(adtReg, adtName)) 0
-        else if (sz <= 4) 0
-        else if (ma >= 8) 8
-        else 4;
+    let payloadOff = taggedUnionPayloadOffset(isTaglessSingleCtorAdt(adtReg, adtName), sz, ma);
     (st, sz, payloadOff)
 }
 
@@ -1828,6 +1820,67 @@ pub data CAbiRetMode {
     CAbiRetSret(String, Int),
 }
 
+/// Direction of a C FFI boundary for ABI legality classification.
+pub data CAbiDir {
+    CAbiImport,
+    CAbiExport,
+    CAbiCallback,
+} : Eq
+
+/// Parameter category relevant to C FFI boundary legality.
+pub data CAbiTyKind {
+    CAbiTyScalar,
+    CAbiTyStruct,
+    CAbiTyString,
+    CAbiTyBytes,
+    CAbiTyCell,
+    CAbiTyCArray,
+    CAbiTySimdWide,
+} : Eq
+
+/// Legality & lowering decision for a C FFI boundary parameter.
+pub data CAbiBoundaryDec {
+    CAbiDecDirect,
+    CAbiDecStruct,
+    CAbiDecBorrowedCStr,
+    CAbiDecBorrowedBytesPtr,
+    CAbiDecStackOutCell,
+    CAbiDecSimdWide,
+    CAbiDecReject,
+} : Eq
+
+/// Pure C ABI parameter legality & lowering matrix across Import/Export/Callback.
+/// Ensures Export and Callback never produce Import-only borrowed `Bytes` pointers
+/// or stack out-param `Cell` slots, by-value `CArray` is always rejected, and
+/// wide SIMD vectors stay routed to target-specific vector ABI lowering.
+pub verified def classifyCAbiBoundary(dir: CAbiDir, kind: CAbiTyKind): CAbiBoundaryDec
+    ensures res ->
+        (dir != CAbiImport ==> (res != CAbiDecBorrowedBytesPtr && res != CAbiDecStackOutCell))
+        && (kind == CAbiTyCArray ==> res == CAbiDecReject)
+        && (kind == CAbiTyBytes ==> (
+            (dir == CAbiImport && res == CAbiDecBorrowedBytesPtr)
+            || (dir != CAbiImport && res == CAbiDecReject)
+        ))
+        && (kind == CAbiTyCell ==> (
+            (dir == CAbiImport && res == CAbiDecStackOutCell)
+            || (dir != CAbiImport && res == CAbiDecDirect)
+        ))
+        && (kind == CAbiTySimdWide <==> res == CAbiDecSimdWide)
+        && (kind == CAbiTyString <==> res == CAbiDecBorrowedCStr)
+        && (kind == CAbiTyStruct <==> res == CAbiDecStruct)
+        && (kind == CAbiTyScalar ==> res == CAbiDecDirect)
+= match (dir, kind) {
+    (_, CAbiTyCArray) -> CAbiDecReject,
+    (CAbiImport, CAbiTyBytes) -> CAbiDecBorrowedBytesPtr,
+    (_, CAbiTyBytes) -> CAbiDecReject,
+    (CAbiImport, CAbiTyCell) -> CAbiDecStackOutCell,
+    (_, CAbiTyCell) -> CAbiDecDirect,
+    (_, CAbiTyString) -> CAbiDecBorrowedCStr,
+    (_, CAbiTyStruct) -> CAbiDecStruct,
+    (_, CAbiTySimdWide) -> CAbiDecSimdWide,
+    (_, CAbiTyScalar) -> CAbiDecDirect,
+}
+
 pub def isCStructType(lc: CodegenLayoutCtx, ty: Type): Bool = match ty {
     TyCon(n) -> match mapGet(lc.clcAdtReg, n) {
         Some(ai) -> ai.isCStruct,
@@ -2069,7 +2122,16 @@ def classifyCStructAbi(lc: CodegenLayoutCtx, arch: String, targetOs: String, ptr
     }
 }
 
-pub def classifyCAbiParam(lc: CodegenLayoutCtx, arch: String, targetOs: String, ptrSize: Int, rawTy: Type): CAbiParamMode = {
+def cAbiTyKindOf(lc: CodegenLayoutCtx, ty: Type): CAbiTyKind =
+    if (isFreestandingMode() && match parseCArrayType(ty) { Some(_) -> true, None -> false }) CAbiTyCArray
+    else if (match parseSimdType(ty) { Some(si) if (si.siTotalBytes > 16) -> true, _ -> false }) CAbiTySimdWide
+    else if (match ty { TyCon("std.bytes.Bytes") -> true, _ -> false }) CAbiTyBytes
+    else if (match ty { TyComp(TyCon("Cell"), _) -> true, _ -> false }) CAbiTyCell
+    else if (match ty { TyCon("String") -> true, _ -> false }) CAbiTyString
+    else if (isCStructType(lc, ty)) CAbiTyStruct
+    else CAbiTyScalar
+
+pub def classifyCAbiParam(dir: CAbiDir, lc: CodegenLayoutCtx, arch: String, targetOs: String, ptrSize: Int, rawTy: Type): CAbiParamMode = {
     let ty = unwrapTransparentNewtype(lc.clcAdtReg, rawTy);
     if (isFreestandingMode() && match ty { TyCon("Bool") -> true, _ -> false }) {
         // SysV x86_64: Clang C callees expect 32-bit zero-extended `_Bool` in registers
@@ -2083,30 +2145,41 @@ pub def classifyCAbiParam(lc: CodegenLayoutCtx, arch: String, targetOs: String, 
     } else if (isFreestandingMode() && match ty { TyCon("UInt16") -> true, _ -> false }) {
         if (arch == "x86_64" && targetOs != "windows") CAbiDirect("i32")
         else CAbiDirect("i16")
-    } else if (isFreestandingMode() && match parseCArrayType(ty) { Some(_) -> true, None -> false }) {
-        recordFreestandingError(lc.clcFreestanding, "'CArray' cannot be passed by value across C ABI; pass 'Cell (CArray ...)' or embed inside 'extern data'");
-        CAbiDirect("ptr")
-    } else if (match parseSimdType(ty) { Some(si) if (si.siTotalBytes > 16) -> true, _ -> false }) {
-        let sLlvm = getValLlvmType(lc, ty);
-        let vecBytes = match parseSimdType(ty) { Some(si) -> si.siTotalBytes, None -> 32 };
-        if (arch == "x86_64" && targetOs != "windows") {
-            let vecAln = if (targetOs == "macos" || targetOs == "ios") 16 else vecBytes;
-            CAbiIndirectPtr(sLlvm, vecAln, true)
-        } else if (arch == "arm64") {
-            // AAPCS64 (Darwin & Linux arm64) guarantees 16-byte alignment for >16B vectors
-            // and passes them indirectly via pointer.
-            CAbiIndirectPtr(sLlvm, 16, false)
-        } else {
-            CAbiDirect(sLlvm)
+    } else {
+        let tyKind = cAbiTyKindOf(lc, ty);
+        match classifyCAbiBoundary(dir, tyKind) {
+            CAbiDecReject -> {
+                if (isFreestandingMode() && tyKind == CAbiTyCArray) {
+                    recordFreestandingError(lc.clcFreestanding, "'CArray' cannot be passed by value across C ABI; pass 'Cell (CArray ...)' or embed inside 'extern data'")
+                } else if (isFreestandingMode() && tyKind == CAbiTyBytes) {
+                    recordFreestandingError(lc.clcFreestanding, "'std.bytes.Bytes' cannot be passed across C export/callback boundary")
+                };
+                CAbiDirect("ptr")
+            },
+            CAbiDecSimdWide -> {
+                let sLlvm = getValLlvmType(lc, ty);
+                let vecBytes = match parseSimdType(ty) { Some(si) -> si.siTotalBytes, None -> 32 };
+                if (arch == "x86_64" && targetOs != "windows") {
+                    let vecAln = if (targetOs == "macos" || targetOs == "ios") 16 else vecBytes;
+                    CAbiIndirectPtr(sLlvm, vecAln, true)
+                } else if (arch == "arm64") {
+                    // AAPCS64 (Darwin & Linux arm64) guarantees 16-byte alignment for >16B vectors
+                    // and passes them indirectly via pointer.
+                    CAbiIndirectPtr(sLlvm, 16, false)
+                } else {
+                    CAbiDirect(sLlvm)
+                }
+            },
+            CAbiDecBorrowedBytesPtr -> CAbiDirect("ptr"),
+            CAbiDecStackOutCell -> CAbiDirect("ptr"),
+            CAbiDecBorrowedCStr -> CAbiDirect(getValLlvmType(lc, ty)),
+            CAbiDecStruct -> match classifyCStructAbi(lc, arch, targetOs, ptrSize, ty) {
+                CSADirect(t) -> CAbiDirect(t),
+                CSAPair(t0, t1) -> CAbiPair(t0, t1),
+                CSAIndirect(sLlvm, aln, useByval) -> CAbiIndirectPtr(sLlvm, aln, useByval),
+            },
+            CAbiDecDirect -> CAbiDirect(getValLlvmType(lc, ty)),
         }
-    } else if (match ty { TyCon("std.bytes.Bytes") -> true, _ -> false }) {
-        CAbiDirect("ptr")
-    } else if (!isCStructType(lc, ty)) {
-        CAbiDirect(getValLlvmType(lc, ty))
-    } else match classifyCStructAbi(lc, arch, targetOs, ptrSize, ty) {
-        CSADirect(t) -> CAbiDirect(t),
-        CSAPair(t0, t1) -> CAbiPair(t0, t1),
-        CSAIndirect(sLlvm, aln, useByval) -> CAbiIndirectPtr(sLlvm, aln, useByval),
     }
 }
 
@@ -2165,6 +2238,7 @@ def x64DirectRegUse(t: String): (Int, Int) =
 // fall back wholly to `byval` on the stack when insufficient GPR/SSE registers remain
 // (AMD64 psABI §3.2.3), rather than splitting across register and stack.
 pub def classifyCAbiParams(
+    dir: CAbiDir,
     lc: CodegenLayoutCtx,
     arch: String,
     targetOs: String,
@@ -2177,7 +2251,7 @@ pub def classifyCAbiParams(
     let sseUsed = cell 0;
     let modesRev = cell Nil;
     forEach(paramTys, pt -> {
-        let baseMode = classifyCAbiParam(lc, arch, targetOs, ptrSize, pt);
+        let baseMode = classifyCAbiParam(dir, lc, arch, targetOs, ptrSize, pt);
         let effMode =
             if (!isSysVX64) baseMode
             else match baseMode {
@@ -2220,12 +2294,12 @@ def cAbiDeclParamStrings(lc: CodegenLayoutCtx, arch: String, targetOs: String, p
             "void"
         },
     };
-    let paramModes = cell (classifyCAbiParams(lc, arch, targetOs, ptrSize, retMode, paramTys));
+    let paramModes = cell (classifyCAbiParams(CAbiImport, lc, arch, targetOs, ptrSize, retMode, paramTys));
     forEach(paramTys, pt -> {
         let pExtAttr = cAbiScalarExtAttr(lc, arch, targetOs, pt);
         let pMode = match @paramModes {
             Cons(pm, rest) -> { paramModes <- rest; pm },
-            Nil -> classifyCAbiParam(lc, arch, targetOs, ptrSize, pt),
+            Nil -> classifyCAbiParam(CAbiImport, lc, arch, targetOs, ptrSize, pt),
         };
         match pMode {
             CAbiDirect(lt) -> partsRev <- Cons(if (pExtAttr != "") lt + " " + pExtAttr else lt, @partsRev),
@@ -2340,7 +2414,8 @@ pub def emitCAbiTrampoline(
     let sdrArgValsRev = cell Nil;
     let pIdx = cell 0;
     let fnParamTys = listMap(fd.fnParams, (vd: VarDecl) -> schemeBody(vd.vscm));
-    let paramModes = cell (classifyCAbiParams(lc, mctx.mcTargetArch, mctx.mcTargetOs, mctx.mcPtrSize, retMode, fnParamTys));
+    let dir = if (isExternal) CAbiExport else CAbiCallback;
+    let paramModes = cell (classifyCAbiParams(dir, lc, mctx.mcTargetArch, mctx.mcTargetOs, mctx.mcPtrSize, retMode, fnParamTys));
     forEach(fd.fnParams, (vd: VarDecl) -> {
         let i = @pIdx;
         let pTy = schemeBody(vd.vscm);
@@ -2349,7 +2424,7 @@ pub def emitCAbiTrampoline(
         let pExtAttr = cAbiScalarExtAttr(lc, mctx.mcTargetArch, mctx.mcTargetOs, pTy);
         let pMode = match @paramModes {
             Cons(pm, rest) -> { paramModes <- rest; pm },
-            Nil -> classifyCAbiParam(lc, mctx.mcTargetArch, mctx.mcTargetOs, mctx.mcPtrSize, pTy),
+            Nil -> classifyCAbiParam(dir, lc, mctx.mcTargetArch, mctx.mcTargetOs, mctx.mcPtrSize, pTy),
         };
         let innerVal = match pMode {
             CAbiDirect(cTy) -> {
@@ -2466,13 +2541,13 @@ pub def emitCAbiTrampolineDeclare(
         CAbiRetSret(_, _) -> "void",
     };
     let fnParamTys = listMap(fd.fnParams, (vd: VarDecl) -> schemeBody(vd.vscm));
-    let paramModes = cell (classifyCAbiParams(lc, mctx.mcTargetArch, mctx.mcTargetOs, mctx.mcPtrSize, retMode, fnParamTys));
+    let paramModes = cell (classifyCAbiParams(CAbiCallback, lc, mctx.mcTargetArch, mctx.mcTargetOs, mctx.mcPtrSize, retMode, fnParamTys));
     forEach(fd.fnParams, (vd: VarDecl) -> {
         let pTy = schemeBody(vd.vscm);
         let pExtAttr = cAbiScalarExtAttr(lc, mctx.mcTargetArch, mctx.mcTargetOs, pTy);
         let pMode = match @paramModes {
             Cons(pm, rest) -> { paramModes <- rest; pm },
-            Nil -> classifyCAbiParam(lc, mctx.mcTargetArch, mctx.mcTargetOs, mctx.mcPtrSize, pTy),
+            Nil -> classifyCAbiParam(CAbiCallback, lc, mctx.mcTargetArch, mctx.mcTargetOs, mctx.mcPtrSize, pTy),
         };
         match pMode {
             CAbiDirect(cTy) -> {

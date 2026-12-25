@@ -1049,6 +1049,28 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                 repo_root / "src" / "core" / "facts" / "scalar.sdr",
                 ["mulFitsSigned", "factCheckDivFacts"],
             ),
+            (
+                repo_root / "src" / "core" / "layout.sdr",
+                [
+                    "scalarWidth", "layoutAlignUp", "simdStorageAlign",
+                    "taggedUnionWordCount", "taggedUnionStorageBytes", "taggedUnionPayloadOffset",
+                ],
+            ),
+            (
+                repo_root / "src" / "core" / "facts" / "loops.sdr",
+                [
+                    "finiteStepSubNoWrap", "finiteStepSubOffOk",
+                    "finiteStepIncLeSafe", "finiteStepDecGeSafe", "finiteStepIncLtSafe",
+                ],
+            ),
+            (
+                repo_root / "src" / "codegen" / "ir.sdr",
+                ["classifyCAbiBoundary", "containerCellFlagOffset"],
+            ),
+            (
+                repo_root / "src" / "codegen" / "intrinsics.sdr",
+                ["isAtomicOpTyAllowed", "isValidAtomicOrder", "isValidCasFailOrder"],
+            ),
         ]
         total_vk_proved = 0
         for host_path, fn_names in host_kernel_specs:
@@ -1075,7 +1097,87 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
             "--fn", "definitely_not_a_real_fn_xyz", str(repo_root / "src" / "diag.sdr"),
         ])
         assert r_vk_miss.returncode != 0, f"D1 --fn nonexistent should fail, got 0:\n{r_vk_miss.stdout}"
-        print(f"PASS [d1_verified_kernels]: {total_vk_proved} obligations proved in-place across {len(host_kernel_specs)} compiler host modules, --fn filter verified")
+        # Compiler invalidation & ordering protocol (PR #382, #375, #400 P1-3)
+        proto_path = repo_root / "verify" / "compiler_invalidation_protocol.sdr"
+        assert proto_path.exists(), f"Missing {proto_path}"
+        for extra_flags, expect_vac in [
+            (["--no-vacuity"], False),
+            ([], True),
+        ]:
+            r_pr = run([
+                sidra, "verify", "--no-project", "--no-cache",
+                "--protocol", "--induction", *extra_flags,
+                "--json", "--solver", z3_bin, str(proto_path),
+            ])
+            assert r_pr.returncode == 0, f"D1 protocol verify failed ({extra_flags}):\n{r_pr.stdout}\n{r_pr.stderr}"
+            pr_json = json.loads(r_pr.stdout)
+            assert pr_json["ok"] is True and pr_json["failed"] == 0 and pr_json["unknown"] == 0, pr_json
+            assert pr_json["obligations"][0]["reason"] == "protocol_proved_inductive", pr_json
+            assert pr_json["vacuity_checked"] is expect_vac and pr_json["vacuous_actions"] == [], pr_json
+        # Mutation checks: breaking each sub-protocol invariant must fail induction.
+        proto_base = proto_path.read_text(encoding="utf-8")
+        proto_mutants = [
+            (
+                "pr382_missed_invalidation",
+                "def protocolStep_factEmitFusedPushStr(s: CompilerInvState): CompilerInvState\n    requires s.mutVersion < 9223372036854775807\n= CompilerInvState {\n    factValid: false,",
+                "def protocolStep_factEmitFusedPushStr(s: CompilerInvState): CompilerInvState\n    requires s.mutVersion < 9223372036854775807\n= CompilerInvState {\n    factValid: s.factValid,",
+            ),
+            (
+                "pr382_normal_call_missed_invalidation",
+                "def protocolStep_factEmitNormalCall(s: CompilerInvState): CompilerInvState\n    requires s.mutVersion < 9223372036854775807\n= CompilerInvState {\n    factValid: false,",
+                "def protocolStep_factEmitNormalCall(s: CompilerInvState): CompilerInvState\n    requires s.mutVersion < 9223372036854775807\n= CompilerInvState {\n    factValid: s.factValid,",
+            ),
+            (
+                "pr382_read_without_valid",
+                "def protocolStep_factReadLen(s: CompilerInvState): CompilerInvState\n    requires s.factValid",
+                "def protocolStep_factReadLen(s: CompilerInvState): CompilerInvState",
+            ),
+            (
+                "pr375_stale_fresh_after_call",
+                "def protocolStep_wbEmitUnknownCall(s: CompilerInvState): CompilerInvState =\n    CompilerInvState {\n        factValid: s.factValid,\n        factReadOk: s.factReadOk,\n        mutVersion: s.mutVersion,\n        factVersion: s.factVersion,\n        isFresh: false,",
+                "def protocolStep_wbEmitUnknownCall(s: CompilerInvState): CompilerInvState =\n    CompilerInvState {\n        factValid: s.factValid,\n        factReadOk: s.factReadOk,\n        mutVersion: s.mutVersion,\n        factVersion: s.factVersion,\n        isFresh: s.isFresh,",
+            ),
+            (
+                "pr400_unbox_during_eval_args",
+                "def protocolStep_extUnboxBytes(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.argsRemaining == 0 && s.hasBytesArg",
+                "def protocolStep_extUnboxBytes(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs && s.hasBytesArg",
+            ),
+            (
+                "pr400_invoke_without_unbox",
+                "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.argsRemaining == 0 && (!s.hasBytesArg || (s.unboxed && s.unboxedEpoch == s.bytesEpoch))",
+                "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.argsRemaining == 0 && !s.unboxed",
+            ),
+            (
+                "pr400_invoke_during_eval_args",
+                "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.argsRemaining == 0 && (!s.hasBytesArg || (s.unboxed && s.unboxedEpoch == s.bytesEpoch))",
+                "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs",
+            ),
+            (
+                "pr400_finish_without_eval",
+                "def protocolStep_extFinishEvalArgs(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs && s.argsRemaining == 0",
+                "def protocolStep_extFinishEvalArgs(s: CompilerInvState): CompilerInvState",
+            ),
+            (
+                "pr400_finish_with_args_remaining",
+                "def protocolStep_extFinishEvalArgs(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs && s.argsRemaining == 0",
+                "def protocolStep_extFinishEvalArgs(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs && s.argsRemaining > 0",
+            ),
+        ]
+        for mname, old_s, new_s in proto_mutants:
+            assert old_s in proto_base, f"Mutant anchor not found for {mname}"
+            mp = tmp / f"{mname}.sdr"
+            mp.write_text(proto_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+            rm = run([
+                sidra, "verify", "--no-project", "--no-cache",
+                "--protocol", "--induction", "--no-vacuity",
+                "--json", "--solver", z3_bin, str(mp),
+            ])
+            assert rm.returncode == 1, f"Mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+            dm = json.loads(rm.stdout)
+            assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
+                "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
+            ), (mname, dm)
+        print(f"PASS [d1_verified_kernels]: {total_vk_proved} obligations proved in-place across {len(host_kernel_specs)} compiler host modules + compiler_invalidation_protocol ({len(proto_mutants)} mutants refuted), --fn filter verified")
 
 
 def _run_d3_d4(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
