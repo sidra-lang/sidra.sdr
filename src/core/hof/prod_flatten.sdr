@@ -7,7 +7,7 @@ use std.control.{forEach, any, all}
 use std.option.{Option, Some, None}
 use std.list.{listRev, listLen}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove, mapValues}
-use std.str.{strStartsWith, strContains}
+use std.str.{strStartsWith, strContains, strIndexOfByte}
 use std.vec.{vecLen, vecGet}
 use builtins.isCFnPtrTypedIntrinsic
 use ast.{
@@ -25,7 +25,7 @@ use core.ir.{
     isVarTermNamed, termCallsFn, termMentionsFreeVar
 }
 use core.walk.{leafPatOk, termAndPatNodesBounded, typesEqMod}
-use core.loop_ir.{collectScrutVarsInTerm, markReachFn, drainReachWorklist}
+use core.loop_ir.collectScrutVarsInTerm
 
 pub data ProdFlattenState {
     ProdFlattenState {
@@ -123,12 +123,6 @@ def typeIsGenericOrTuple(ty: Type): Bool = match ty {
     TyCon(adt) -> isStdGenericProdAdt(adt),
     TyComp(base, _) -> typeIsGenericOrTuple(base),
     _ -> false,
-}
-
-def termCallsAnyIn(tm: TaggedTerm, targetSet: Map String Bool): Bool = match tm.tnode {
-    TmApplyDir(vd, args) ->
-        mapContains(targetSet, vd.vname) || any(args, a -> termCallsAnyIn(a, targetSet)),
-    _ -> anyChild(tm, c -> termCallsAnyIn(c, targetSet)),
 }
 
 def termDirectlyProducesProduct(adtCtorCount: Map String Int, tm: TaggedTerm): Bool = match tm.tnode {
@@ -350,19 +344,61 @@ def collectScrutVars(tm: TaggedTerm, out: Map String Bool): Void = {
     eachChild(tm, c -> collectScrutVars(c, out))
 }
 
-def visitProdFnRefs(
-    tm: TaggedTerm,
-    fns: Map String FunDef,
-    onDirect: String -> Void,
-    onEscape: String -> Void
-): Void = {
+data ProdUseCtx {
+    ProdUseCtx {
+        pucFns: Map String FunDef,
+        pucEligible: Map String Bool,
+        pucLive: Map String Bool,
+        pucWl: Cell (List String),
+        pucDirectRefs: Map String Int,
+        pucSoleCaller: Map String String,
+        pucEscaped: Map String Bool,
+        pucCallsEligible: Map String Bool,
+        pucFromGlobal: Cell Bool,
+        pucCurFn: Cell String,
+        pucCurCallsEligible: Cell Bool,
+    },
+}
+
+data ProdUseInfo {
+    ProdUseInfo {
+        puiLive: Map String Bool,
+        puiDirectRefs: Map String Int,
+        puiSoleCaller: Map String String,
+        puiEscaped: Map String Bool,
+        puiCallsEligible: Map String Bool,
+    },
+}
+
+def markProdReachAndUse(ctx: ProdUseCtx, nm: String, isDirect: Bool): Void =
+    if (mapContains(ctx.pucFns, nm)) {
+        if (!mapContains(ctx.pucLive, nm)) {
+            mapInsert(ctx.pucLive, nm, true);
+            ctx.pucWl <- Cons(nm, @ctx.pucWl)
+        };
+        if (@ctx.pucFromGlobal || !isDirect) {
+            mapInsert(ctx.pucEscaped, nm, true)
+        } else {
+            if (nm == @ctx.pucCurFn) {
+                mapInsert(ctx.pucEscaped, nm, true)
+            };
+            if (!@ctx.pucCurCallsEligible && mapContains(ctx.pucEligible, nm)) {
+                ctx.pucCurCallsEligible <- true
+            };
+            let next = (match mapGet(ctx.pucDirectRefs, nm) { Some(n) -> n, None -> 0 }) + 1;
+            mapInsert(ctx.pucDirectRefs, nm, next);
+            if (next == 1) mapInsert(ctx.pucSoleCaller, nm, @ctx.pucCurFn)
+        }
+    }
+
+def scanProdFnRefs(ctx: ProdUseCtx, tm: TaggedTerm): Void = {
     match tm.tnode {
         TmApplyDir(vd, args) -> {
-            if (mapContains(fns, vd.vname)) onDirect(vd.vname);
+            markProdReachAndUse(ctx, vd.vname, true);
             if (isCFnPtrTypedIntrinsic(vd.vname)) {
                 match args {
                     Cons(a0, _) -> match a0.tnode {
-                        TmLit(LitStr(targetFn)) -> if (mapContains(fns, targetFn)) onEscape(targetFn),
+                        TmLit(LitStr(targetFn)) -> markProdReachAndUse(ctx, targetFn, false),
                         _ -> (),
                     },
                     Nil -> (),
@@ -370,108 +406,103 @@ def visitProdFnRefs(
             }
         },
         TmMakeCls(_, cls, _) -> {
-            if (mapContains(fns, cls.clsEntry)) onEscape(cls.clsEntry);
-            forEach(cls.clsFvs, fv -> if (mapContains(fns, fv)) onEscape(fv))
+            markProdReachAndUse(ctx, cls.clsEntry, false);
+            forEach(cls.clsFvs, fv -> markProdReachAndUse(ctx, fv, false))
         },
-        TmVar(v) -> if (mapContains(fns, v)) onEscape(v),
+        TmVar(v) -> markProdReachAndUse(ctx, v, false),
         _ -> (),
     };
-    eachChild(tm, c -> visitProdFnRefs(c, fns, onDirect, onEscape))
-}
-
-def scanProdReachTerm(
-    tm: TaggedTerm,
-    fns: Map String FunDef,
-    live: Map String Bool,
-    liveListRev: Cell (List String),
-    wl: Cell (List String)
-): Void = {
-    let mark = (nm: String) ->
-        if (markReachFn(fns, live, wl, nm)) liveListRev <- Cons(nm, @liveListRev);
-    visitProdFnRefs(tm, fns, mark, mark)
-}
-
-def scanProdUsesInTerm(
-    curFn: String,
-    fromGlobal: Bool,
-    tm: TaggedTerm,
-    fns: Map String FunDef,
-    directRefs: Map String Int,
-    soleCaller: Map String String,
-    escaped: Map String Bool
-): Void = {
-    let onEsc = (nm: String) -> mapInsert(escaped, nm, true);
-    visitProdFnRefs(
-        tm, fns,
-        nm -> {
-            if (fromGlobal) onEsc(nm)
-            else {
-                let next = (match mapGet(directRefs, nm) { Some(n) -> n, None -> 0 }) + 1;
-                mapInsert(directRefs, nm, next);
-                if (next == 1) mapInsert(soleCaller, nm, curFn)
-            }
-        },
-        onEsc
-    )
+    eachChild(tm, c -> scanProdFnRefs(ctx, c))
 }
 
 def fnIsProductWrapper(adtCtorCount: Map String Int, fd: FunDef): Bool =
     termDirectlyProducesProduct(adtCtorCount, fd.fnBody)
     || any(fd.fnParams, (p: VarDecl) -> bodyDestructuresParam(fd.fnBody, p.vname))
 
-def buildProdUseInfo(
+def isProdRootFn(
     ops: ProdFlattenOps,
-    allNames: List String,
-    globals: List GlobalValDef,
-    cExportSet: Map String Bool
-): (Map String Bool, Map String Int, Map String String, Map String Bool) = {
-    let fns = ops.pfoFns;
-    let live: Map String Bool = mapNew();
-    let liveListRev: Cell (List String) = cell Nil;
-    let wl: Cell (List String) = cell Nil;
-    let mark = (nm: String) ->
-        if (markReachFn(fns, live, wl, nm)) liveListRev <- Cons(nm, @liveListRev);
-    forEach(allNames, fnm -> forEach(mapGet(fns, fnm), (fd: FunDef) -> {
-        let isRoot =
-            fnm == "main"
-            || strStartsWith(fnm, "__ctor_")
-            || mapContains(cExportSet, fnm)
-            || mapContains(ops.pfoSkipFns, fnm)
-            || match fd.fnFvs {
-                Cons(_, _) -> false,
-                Nil ->
-                    !strStartsWith(fnm, "__inst_")
-                    && !strContains(fnm, "$icls$")
+    cExportSet: Map String Bool,
+    fnm: String,
+    fd: FunDef
+): Bool =
+    fnm == "main"
+    || strStartsWith(fnm, "__ctor_")
+    || mapContains(cExportSet, fnm)
+    || mapContains(ops.pfoSkipFns, fnm)
+    || match fd.fnFvs {
+        Cons(_, _) -> false,
+        Nil ->
+            !strStartsWith(fnm, "__inst_")
+            && match strIndexOfByte(fnm, 36, 0) {
+                None -> true,
+                Some(_) ->
+                    !strContains(fnm, "$icls$")
                     && !strContains(fnm, "$cprop$")
                     && !strContains(fnm, "$spec$")
                     && !strContains(fnm, "$effspec$")
                     && !strContains(fnm, "$flat$")
                     && !strContains(fnm, "$fus$"),
-            };
-        if (isRoot) mark(fnm)
+            },
+    }
+
+def buildProdUseInfo(
+    ops: ProdFlattenOps,
+    allNames: List String,
+    globals: List GlobalValDef,
+    cExportSet: Map String Bool,
+    eligible: Map String Bool
+): ProdUseInfo = {
+    let fns = ops.pfoFns;
+    let ctx = ProdUseCtx {
+        pucFns: fns,
+        pucEligible: eligible,
+        pucLive: mapNew(),
+        pucWl: cell Nil,
+        pucDirectRefs: mapNew(),
+        pucSoleCaller: mapNew(),
+        pucEscaped: mapNew(),
+        pucCallsEligible: mapNew(),
+        pucFromGlobal: cell false,
+        pucCurFn: cell "",
+        pucCurCallsEligible: cell false,
+    };
+    forEach(allNames, fnm -> forEach(mapGet(fns, fnm), (fd: FunDef) -> {
+        if (isProdRootFn(ops, cExportSet, fnm, fd) && !mapContains(ctx.pucLive, fnm)) {
+            mapInsert(ctx.pucLive, fnm, true);
+            ctx.pucWl <- Cons(fnm, @ctx.pucWl)
+        }
     }));
-    forEach(globals, (gv: GlobalValDef) -> scanProdReachTerm(gv.gvInit, fns, live, liveListRev, wl));
-    drainReachWorklist(fns, wl, body -> scanProdReachTerm(body, fns, live, liveListRev, wl));
-    let directRefs: Map String Int = mapNew();
-    let soleCaller: Map String String = mapNew();
-    let escaped: Map String Bool = mapNew();
-    forEach(listRev(@liveListRev), fnm -> {
-        forEach(mapGet(fns, fnm), (fd: FunDef) -> {
-            if (
-                fnm == "main"
-                || strStartsWith(fnm, "__ctor_")
-                || mapContains(cExportSet, fnm)
-                || mapContains(ops.pfoSkipFns, fnm)
-                || (match fd.fnFvs { Cons(_, _) -> true, Nil -> false })
-                || termCallsFn(fd.fnBody, fnm)
-            ) mapInsert(escaped, fnm, true);
-            scanProdUsesInTerm(fnm, false, fd.fnBody, fns, directRefs, soleCaller, escaped)
-        })
-    });
-    forEach(globals, (gv: GlobalValDef) ->
-        scanProdUsesInTerm("", true, gv.gvInit, fns, directRefs, soleCaller, escaped)
-    );
-    (live, directRefs, soleCaller, escaped)
+    ctx.pucFromGlobal <- true;
+    forEach(globals, (gv: GlobalValDef) -> scanProdFnRefs(ctx, gv.gvInit));
+    ctx.pucFromGlobal <- false;
+    while (match @ctx.pucWl { Nil -> false, _ -> true }) {
+        match @ctx.pucWl {
+            Cons(fnm, rest) -> {
+                ctx.pucWl <- rest;
+                forEach(mapGet(fns, fnm), (fd: FunDef) -> {
+                    if (
+                        fnm == "main"
+                        || strStartsWith(fnm, "__ctor_")
+                        || mapContains(cExportSet, fnm)
+                        || mapContains(ops.pfoSkipFns, fnm)
+                        || (match fd.fnFvs { Cons(_, _) -> true, Nil -> false })
+                    ) mapInsert(ctx.pucEscaped, fnm, true);
+                    ctx.pucCurFn <- fnm;
+                    ctx.pucCurCallsEligible <- false;
+                    scanProdFnRefs(ctx, fd.fnBody);
+                    if (@ctx.pucCurCallsEligible) mapInsert(ctx.pucCallsEligible, fnm, true)
+                })
+            },
+            Nil -> (),
+        }
+    };
+    ProdUseInfo {
+        puiLive: ctx.pucLive,
+        puiDirectRefs: ctx.pucDirectRefs,
+        puiSoleCaller: ctx.pucSoleCaller,
+        puiEscaped: ctx.pucEscaped,
+        puiCallsEligible: ctx.pucCallsEligible,
+    }
 }
 
 pub def flattenSingleUseProducts(
@@ -501,8 +532,13 @@ pub def flattenSingleUseProducts(
         }
     }));
     if (@hasEligible) {
-    let runPhase = (deferWrappers: Bool) -> {
-        let (live, directRefs, soleCaller, escaped) = buildProdUseInfo(ops, allNames, globals, cExportSet);
+    let runPhase = (deferWrappers: Bool, info: ProdUseInfo) -> {
+        let live = info.puiLive;
+        let directRefs = info.puiDirectRefs;
+        let soleCaller = info.puiSoleCaller;
+        let escaped = info.puiEscaped;
+        let callsEligible = info.puiCallsEligible;
+        let phaseChanged = cell false;
         forEach(allNames, fnm -> if (mapContains(live, fnm) && !mapContains(ops.pfoSkipFns, fnm)) {
             forEach(mapGet(ops.pfoFns, fnm), (fd0: FunDef) -> {
                 let deferFn =
@@ -512,7 +548,7 @@ pub def flattenSingleUseProducts(
                     && (match mapGet(soleCaller, fnm) { Some(c) -> c != fnm && mapContains(live, c), None -> false })
                     && ((strStartsWith(fnm, "__inst_") && fnIsProductWrapper(adtCtorCount, fd0))
                         || termDirectlyProducesGenericOrTuple(fd0.fnBody));
-                if (!deferFn && termCallsAnyIn(fd0.fnBody, eligible)) {
+                if (!deferFn && mapContains(callsEligible, fnm)) {
                     let curFd = cell fd0;
                     let budget = cell 4096;
                     let round = cell 0;
@@ -549,6 +585,7 @@ pub def flattenSingleUseProducts(
                                 let nextFd = withFunBody(fd, newBody);
                                 (ops.pfoStoreFn)(nextFd);
                                 curFd <- nextFd;
+                                phaseChanged <- true;
                                 round <- @round + 1
                             },
                             None -> round <- 32,
@@ -556,9 +593,13 @@ pub def flattenSingleUseProducts(
                     }
                 }
             })
-        })
+        });
+        @phaseChanged
     };
-    runPhase(true);
-    runPhase(false)
+    let info1 = buildProdUseInfo(ops, allNames, globals, cExportSet, eligible);
+    let phase1Changed = runPhase(true, info1);
+    let info2 = if (phase1Changed) buildProdUseInfo(ops, allNames, globals, cExportSet, eligible) else info1;
+    let _ = runPhase(false, info2);
+    ()
     }
 }
