@@ -171,7 +171,7 @@ use verify.solver.{
     FnSpec,
     ObResult,
     ObProved, ObProvedBounded, ObFailed, ObUnknown, obStatusStr, obVerdictStr,
-    boundAdtCanUnfoldRec, boundAdtFinalStatus,
+    boundAdtCanUnfoldRec, boundAdtFinalStatus, boundAdtCallDecision,
     SymState,
     JoinIncoming,
     JoinVerifyKind,
@@ -269,6 +269,8 @@ use verify.analysis.{
     isModeledValueType,
     isAdtTypeRecursive,
     isTypeRegularForBounded,
+    typeContainsAnyRecOrNonRegularAdt,
+    registerBoundedInputAdtSym,
     typeReachesTypeKey,
     adtTypeKeyFor,
     smtRepSortForType,
@@ -452,8 +454,8 @@ def countStrInList(xs: List String, target: String): Int = {
 }
 
 def computeCompositeAdtDepth(ctx: VerifyCtx, resTy: Type, fields: List TaggedTerm, vs: List (Option String)): Option Int =
-    if (ctx.vcBoundAdtDepth <= 0 || !isAdtTypeRecursive(ctx, resTy)) None
-    else {
+    if (ctx.vcBoundAdtDepth <= 0) None
+    else if (isAdtTypeRecursive(ctx, resTy)) {
         let tkey = adtTypeKeyFor(resTy);
         let hasRec = cell false;
         let allKnown = cell true;
@@ -483,10 +485,39 @@ def computeCompositeAdtDepth(ctx: VerifyCtx, resTy: Type, fields: List TaggedTer
         if (!@hasRec) Some(0)
         else if (@allKnown) Some(1 + @maxD)
         else None
-    }
+    } else if (typeContainsAnyRecOrNonRegularAdt(ctx, resTy)) {
+        // Transparent wrapper or tuple (e.g. `(Tree, Tree)` or `Option MyList`):
+        // preserve the maximum depth of recursive sub-values without incrementing.
+        let hasChild = cell false;
+        let allKnown = cell true;
+        let maxD = cell 0;
+        let fc = cell fields;
+        let vc = cell vs;
+        while (match (@fc, @vc) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+            match (@fc, @vc) {
+                (Cons(ft, rfc), Cons(fvOpt, rvc)) -> {
+                    let fty = schemeBody(ft.tscm);
+                    if (typeContainsAnyRecOrNonRegularAdt(ctx, fty)) {
+                        hasChild <- true;
+                        match fvOpt {
+                            Some(fSym) -> match mapGet(ctx.vcAdtDepths, fSym) {
+                                Some(fd) -> if (fd > @maxD) maxD <- fd,
+                                None -> allKnown <- false,
+                            },
+                            None -> allKnown <- false,
+                        }
+                    };
+                    fc <- rfc;
+                    vc <- rvc
+                },
+                _ -> (),
+            }
+        };
+        if (@hasChild && @allKnown) Some(@maxD) else None
+    } else None
 
 def computeJoinedAdtDepth(ctx: VerifyCtx, resTy: Type, syms: List String): Option Int =
-    if (ctx.vcBoundAdtDepth <= 0 || !isAdtTypeRecursive(ctx, resTy)) None
+    if (ctx.vcBoundAdtDepth <= 0 || !typeContainsAnyRecOrNonRegularAdt(ctx, resTy)) None
     else match syms {
         Nil -> None,
         _ -> {
@@ -507,11 +538,11 @@ def evalConstructComposite(
     let (st1, vs) = evalArgs(ctx, st, fields, emitObs, false);
     let sym = freshSym(ctx, prefix);
     let tagBv = bvLitForBits(tag, 32);
-    if (ctx.vcBoundAdtDepth > 0 && isAdtTypeRecursive(ctx, resTy)) {
+    if (ctx.vcBoundAdtDepth > 0 && typeContainsAnyRecOrNonRegularAdt(ctx, resTy)) {
         mapInsert(ctx.vcSymTypes, sym, resTy);
         forEach(computeCompositeAdtDepth(ctx, resTy, fields, vs), d -> {
             mapInsert(ctx.vcAdtDepths, sym, d);
-            ctx.vcUsedBoundedAdt <- true
+            if (isAdtTypeRecursive(ctx, resTy)) ctx.vcUsedBoundedAdt <- true
         })
     };
     let st2 = stWithData(
@@ -1448,7 +1479,7 @@ def evalIf(
                     } else if (isPureSmtIteType(ctx, resTy)) (stMerged, Some("(ite " + cs + " " + ts + " " + es + ")"))
                     else if (!inQuantifier(ctx) && isModeledValueType(ctx, resTy, Nil)) {
                         let dstSym = freshSym(ctx, "ite_comp");
-                        if (ctx.vcBoundAdtDepth > 0 && isAdtTypeRecursive(ctx, resTy)) {
+                        if (ctx.vcBoundAdtDepth > 0 && typeContainsAnyRecOrNonRegularAdt(ctx, resTy)) {
                             mapInsert(ctx.vcSymTypes, dstSym, resTy);
                             forEach(computeJoinedAdtDepth(ctx, resTy, [ts, es]), d -> mapInsert(ctx.vcAdtDepths, dstSym, d))
                         };
@@ -1730,7 +1761,7 @@ def evalMatch(
         if (allModeled) {
             let dstSym = freshSym(ctx, "match_comp");
             let armSyms = listMap(armResults, ((_, _, vOpt)) -> match vOpt { Some(s) -> s, None -> "" });
-            if (ctx.vcBoundAdtDepth > 0 && isAdtTypeRecursive(ctx, resTy)) {
+            if (ctx.vcBoundAdtDepth > 0 && typeContainsAnyRecOrNonRegularAdt(ctx, resTy)) {
                 mapInsert(ctx.vcSymTypes, dstSym, resTy);
                 forEach(computeJoinedAdtDepth(ctx, resTy, armSyms), d -> mapInsert(ctx.vcAdtDepths, dstSym, d))
             };
@@ -4121,29 +4152,38 @@ def evalUserOrUnknownCallDir(
                     match smtRepSortForType(ctx, retTy) {
                         None -> (stAfterMut, None),
                         Some(rsort) -> {
+                            let qDecTry = boundAdtCallDecision(usedBoundedRec, true, ctx.vcStrictEquivCalls, provedGateOk, hasMutAlias, calleeReachesActiveInv);
+                            let qDecFail = boundAdtCallDecision(usedBoundedRec, false, ctx.vcStrictEquivCalls, provedGateOk, hasMutAlias, calleeReachesActiveInv);
                             if (canUnfold && (isPureSmtIteType(ctx, retTy) || isStringType(retTy))) {
+                                if (qDecTry.bcdMarkBounded) ctx.vcUsedBoundedAdt <- true;
                                 ctx.vcUnfoldFuel <- @ctx.vcUnfoldFuel - 1;
                                 let (stDom, domOpt) = evalCalleeDomainGuard(stAfterMut);
                                 let domG = match domOpt { Some(dg) -> dg, None -> "true" };
                                 let (stUnfRestored, unfOpt) = unfoldCalleeOnce(stDom, domG);
                                 match (domOpt, unfOpt) {
                                     (Some("true"), Some(bodyExpr)) -> (stUnfRestored, Some(bodyExpr)),
-                                    (Some(dg), Some(bodyExpr)) -> {
-                                        let (declsUf, ufOpt) = pureUfExprOpt(stUnfRestored.stDecls, rsort);
-                                        let stUf = stWithDecls(stUnfRestored, declsUf);
-                                        match ufOpt {
-                                            Some(ufE) -> (stUf, Some("(ite " + dg + " " + bodyExpr + " " + ufE + ")")),
-                                            None -> (stUf, None),
-                                        }
-                                    },
+                                    (Some(dg), Some(bodyExpr)) ->
+                                        if (qDecFail.bcdFailClosed) {
+                                            (stWithDeclsAndPath(stUnfRestored, stUnfRestored.stDecls, stDom.stPath), None)
+                                        } else {
+                                            let (declsUf, ufOpt) = pureUfExprOpt(stUnfRestored.stDecls, rsort);
+                                            let stUf = stWithDecls(stUnfRestored, declsUf);
+                                            match ufOpt {
+                                                Some(ufE) -> (stUf, Some("(ite " + dg + " " + bodyExpr + " " + ufE + ")")),
+                                                None -> (stUf, None),
+                                            }
+                                        },
                                     _ ->
-                                        if (isBuiltinStdlibCallee && strStartsWith(nm, "std.math.") && match callee.fsEnsures { Nil -> true, _ -> false }) {
+                                        if (qDecFail.bcdFailClosed || (isBuiltinStdlibCallee && strStartsWith(nm, "std.math.") && match callee.fsEnsures { Nil -> true, _ -> false })) {
                                             (stWithDeclsAndPath(stUnfRestored, stUnfRestored.stDecls, stDom.stPath), None)
                                         } else {
                                             let (declsUf, ufOpt) = pureUfExprOpt(stUnfRestored.stDecls, rsort);
                                             (stWithDeclsAndPath(stUnfRestored, declsUf, stDom.stPath), ufOpt)
                                         },
                                 }
+                            } else if (qDecFail.bcdMarkBounded) {
+                                ctx.vcUsedBoundedAdt <- true;
+                                (stAfterMut, None)
                             } else {
                                 let (declsUf, ufOpt) = pureUfExprOpt(stAfterMut.stDecls, rsort);
                                 (stWithDecls(stAfterMut, declsUf), ufOpt)
@@ -4189,14 +4229,16 @@ def evalUserOrUnknownCallDir(
                                     let curCallSt = cell stCallInit;
 
                                     // 1-step definitional unfolding of pure helper body (domain-guarded by `callee.fsRequires`!)
+                                    let decTry = boundAdtCallDecision(usedBoundedRec, true, ctx.vcStrictEquivCalls, provedGateOk, hasMutAlias, calleeReachesActiveInv);
+                                    let decFail = boundAdtCallDecision(usedBoundedRec, false, ctx.vcStrictEquivCalls, provedGateOk, hasMutAlias, calleeReachesActiveInv);
                                     let stdlibUnfoldUnmodeled = cell false;
                                     if (canUnfold) {
-                                        if (usedBoundedRec) ctx.vcUsedBoundedAdt <- true;
+                                        if (decTry.bcdMarkBounded) ctx.vcUsedBoundedAdt <- true;
                                         ctx.vcUnfoldFuel <- @ctx.vcUnfoldFuel - 1;
                                         let (s0, domOpt) = evalCalleeDomainGuard(@curCallSt);
                                         match domOpt {
                                             None -> {
-                                                if (ctx.vcStrictEquivCalls && !provedGateOk) stdlibUnfoldUnmodeled <- true;
+                                                if (decFail.bcdFailClosed && (!provedGateOk || usedBoundedRec)) stdlibUnfoldUnmodeled <- true;
                                                 curCallSt <- s0
                                             },
                                             Some(domG) -> {
@@ -4207,16 +4249,16 @@ def evalUserOrUnknownCallDir(
                                                             forEach(memoKey, key -> mapInsert(ctx.vcUnfoldMemo, key, rsym));
                                                             stWithPath(stUnfRestored, guardImplies(domG, "(= " + rsym + " " + bodyExpr + ")"))
                                                         } else if (isModeledValueType(ctx, retTy, Nil)) {
-                                                            if (ctx.vcBoundAdtDepth > 0 && isAdtTypeRecursive(ctx, retTy)) {
+                                                            if (ctx.vcBoundAdtDepth > 0 && typeContainsAnyRecOrNonRegularAdt(ctx, retTy)) {
                                                                 forEach(mapGet(ctx.vcAdtDepths, bodyExpr), bd -> mapInsert(ctx.vcAdtDepths, rsym, bd))
                                                             };
                                                             equateCompositeUnderGuard(ctx, stUnfRestored, domG, rsym, bodyExpr, retTy)
                                                         } else {
-                                                            if (ctx.vcStrictEquivCalls || usedBoundedRec) stdlibUnfoldUnmodeled <- true;
+                                                            if (decFail.bcdFailClosed) stdlibUnfoldUnmodeled <- true;
                                                             stUnfRestored
                                                         },
                                                     None -> {
-                                                        if (ctx.vcStrictEquivCalls || usedBoundedRec
+                                                        if (decFail.bcdFailClosed
                                                             || (isBuiltinStdlibCallee && strStartsWith(nm, "std.math.") && match callee.fsEnsures { Nil -> true, _ -> false })) {
                                                             stdlibUnfoldUnmodeled <- true
                                                         };
@@ -4225,29 +4267,31 @@ def evalUserOrUnknownCallDir(
                                                 }
                                             },
                                         }
-                                    } else if ((ctx.vcStrictEquivCalls && !provedGateOk) || (usedBoundedRec && !recDepthOk)) {
+                                    } else if (decFail.bcdFailClosed) {
                                         stdlibUnfoldUnmodeled <- true
                                     };
 
                                     if (@stdlibUnfoldUnmodeled) {
-                                        if ((ctx.vcStrictEquivCalls || usedBoundedRec) && emitObs) {
+                                        if ((ctx.vcStrictEquivCalls || decFail.bcdMarkBounded) && emitObs) {
                                             recordUnknown(
                                                 ctx, "unmodeled_callee", sp,
-                                                if (usedBoundedRec && !recDepthOk)
+                                                if (decFail.bcdMarkBounded && !recDepthOk)
                                                     "bounded recursion limit reached unfolding `" + prettySymbolName(nm) + "`"
+                                                else if (decFail.bcdMarkBounded)
+                                                    "bounded unfolding budget reached for `" + prettySymbolName(nm) + "`"
                                                 else "helper `" + prettySymbolName(nm) + "` could not be safely unfolded in `--equiv`",
-                                                if (usedBoundedRec && !recDepthOk)
+                                                if (decFail.bcdMarkBounded && !recDepthOk)
                                                     "bounded recursion limit exceeded"
+                                                else if (decFail.bcdMarkBounded)
+                                                    "bounded unfolding budget exceeded"
                                                 else "unproved or unmodeled callee in `--equiv`"
                                             )
                                         };
                                         (@curCallSt, None)
                                     } else {
                                         // Assume callee `ensures` (with `vcOldState = Some(calleeSt)` for modular `old(...)`!)
-                                        // Suppress `ensures` while evaluating a type invariant on a callee whose parameter
-                                        // reaches an active invariant ADT to prevent circular self-proofs.
-                                        // Under `--equiv` strict mode, NEVER assume `ensures` of an unproved callee.
-                                        let ensList = if (hasMutAlias || calleeReachesActiveInv || usedBoundedRec || (ctx.vcStrictEquivCalls && !provedGateOk)) Nil else callee.fsEnsures;
+                                        // Suppress `ensures` via `boundAdtCallDecision` (single source of truth).
+                                        let ensList = if (decTry.bcdAllowEnsures) callee.fsEnsures else Nil;
                                         let needDomGuard =
                                             (!emitObs || ctx.vcInAutoProbe)
                                             && match callee.fsRequires { Nil -> false, _ -> true }
@@ -4273,17 +4317,19 @@ def evalUserOrUnknownCallDir(
                         },
                         None -> {
                             // Void or unmodeled return type:
-                            // In `--equiv` strict mode, unfold unproved pure Void helpers with `emitObs`
-                            // so internal `assert` / safety obligations and unmodeled bodies are never dropped.
-                            if (ctx.vcStrictEquivCalls && canUnfold) {
+                            // Reuse `boundAdtCallDecision` as single source of truth across Void/unmodeled paths.
+                            let vDecTry = boundAdtCallDecision(usedBoundedRec, true, ctx.vcStrictEquivCalls, provedGateOk, hasMutAlias, calleeReachesActiveInv);
+                            let vDecFail = boundAdtCallDecision(usedBoundedRec, false, ctx.vcStrictEquivCalls, provedGateOk, hasMutAlias, calleeReachesActiveInv);
+                            if ((ctx.vcStrictEquivCalls || vDecTry.bcdMarkBounded) && canUnfold) {
+                                if (vDecTry.bcdMarkBounded) ctx.vcUsedBoundedAdt <- true;
                                 ctx.vcUnfoldFuel <- @ctx.vcUnfoldFuel - 1;
                                 let (s0, domOpt) = evalCalleeDomainGuard(stAfterMut);
                                 match domOpt {
                                     None -> {
                                         if (emitObs) recordUnknown(
                                             ctx, "unmodeled_callee", sp,
-                                            "helper `" + prettySymbolName(nm) + "` precondition could not be modeled in `--equiv`",
-                                            "unmodeled callee precondition in `--equiv`"
+                                            "helper `" + prettySymbolName(nm) + "` precondition could not be modeled",
+                                            "unmodeled callee precondition"
                                         );
                                         (s0, None)
                                     },
@@ -4293,22 +4339,31 @@ def evalUserOrUnknownCallDir(
                                             recordUnknown(
                                                 ctx, "unmodeled_callee", sp,
                                                 "helper `" + prettySymbolName(nm) + "` body contains constructs not modeled by SMT backend",
-                                                "unmodeled callee body in `--equiv`"
+                                                "unmodeled callee body"
                                             )
                                         };
                                         (stUnfOut, None)
                                     },
                                 }
-                            } else if (ctx.vcStrictEquivCalls && !provedGateOk) {
+                            } else if (vDecFail.bcdFailClosed) {
+                                if (vDecFail.bcdMarkBounded) ctx.vcUsedBoundedAdt <- true;
                                 if (emitObs) recordUnknown(
                                     ctx, "unmodeled_callee", sp,
-                                    "unproved helper `" + prettySymbolName(nm) + "` could not be unfolded in `--equiv`",
-                                    "unproved callee could not be unfolded in `--equiv`"
+                                    if (vDecFail.bcdMarkBounded && !recDepthOk)
+                                        "bounded recursion limit reached unfolding `" + prettySymbolName(nm) + "`"
+                                    else if (vDecFail.bcdMarkBounded)
+                                        "bounded unfolding budget reached for `" + prettySymbolName(nm) + "`"
+                                    else "unproved helper `" + prettySymbolName(nm) + "` could not be unfolded in `--equiv`",
+                                    if (vDecFail.bcdMarkBounded && !recDepthOk)
+                                        "bounded recursion limit exceeded"
+                                    else if (vDecFail.bcdMarkBounded)
+                                        "bounded unfolding budget exceeded"
+                                    else "unproved callee could not be unfolded in `--equiv`"
                                 );
                                 (stAfterMut, None)
                             } else {
                                 // Still assume callee `ensures` (domain-guarded when `!emitObs || vcInAutoProbe`)
-                                let ensList = if (hasMutAlias || calleeReachesActiveInv || (ctx.vcStrictEquivCalls && !provedGateOk)) Nil else callee.fsEnsures;
+                                let ensList = if (vDecTry.bcdAllowEnsures) callee.fsEnsures else Nil;
                                 let needDomGuard =
                                     (!emitObs || ctx.vcInAutoProbe)
                                     && match callee.fsRequires { Nil -> false, _ -> true }
@@ -4612,6 +4667,18 @@ def mergeIncomingJoinStates(
                     cur <-
                         if (!inQuantifier(ctx) && !isPureSmtIteType(ctx, vty) && !isStringType(vty) && isModeledValueType(ctx, vty, Nil)) {
                             let dstSym = freshSym(ctx, vd.vname);
+                            if (ctx.vcBoundAdtDepth > 0 && typeContainsAnyRecOrNonRegularAdt(ctx, vty)) {
+                                mapInsert(ctx.vcSymTypes, dstSym, vty);
+                                let argSymsRev: Cell (List String) = cell Nil;
+                                let allHaveArg = cell true;
+                                forEach(pairs, ((_, argOpt)) -> match argOpt {
+                                    Some(as_) -> argSymsRev <- Cons(as_, @argSymsRev),
+                                    None -> allHaveArg <- false,
+                                });
+                                if (@allHaveArg) {
+                                    forEach(computeJoinedAdtDepth(ctx, vty, listRev(@argSymsRev)), d -> mapInsert(ctx.vcAdtDepths, dstSym, d))
+                                }
+                            };
                             let decls0 = Cons(SmtDeclConst(dstSym, SmtBv(32)), (@cur).stDecls);
                             let (decls1, path1) = addTypeRangeInvariants(ctx, dstSym, vty, decls0, (@cur).stPath);
                             let stC0 = stWithDeclsAndPath(@cur, decls1, path1);
@@ -5030,6 +5097,10 @@ def evalJoin(
                                 } else if (isPureSmtIteType(ctx, resTy)) (stOut, Some("(ite " + incCond + " " + jsS + " " + enS + ")"))
                                 else if (!inQuantifier(ctx) && isModeledValueType(ctx, resTy, Nil)) {
                                     let dstSym = freshSym(ctx, "join_comp");
+                                    if (ctx.vcBoundAdtDepth > 0 && typeContainsAnyRecOrNonRegularAdt(ctx, resTy)) {
+                                        mapInsert(ctx.vcSymTypes, dstSym, resTy);
+                                        forEach(computeJoinedAdtDepth(ctx, resTy, [jsS, enS]), d -> mapInsert(ctx.vcAdtDepths, dstSym, d))
+                                    };
                                     let decls0 = Cons(SmtDeclConst(dstSym, SmtBv(32)), stOut.stDecls);
                                     let (decls1, path1c) = addTypeRangeInvariants(ctx, dstSym, resTy, decls0, stOut.stPath);
                                     let stC0 = stWithDeclsAndPath(stOut, decls1, path1c);
@@ -5324,10 +5395,13 @@ def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
             let eSort = elemSortForContainer(ctx, pty);
             let cSym = match eSort {
                 LocNonScalar ->
-                    if (!typeContainsMutableRec(ctx, eTy, Nil) && typeContainsAnyOpaqueInv(ctx, eTy, None)) {
+                    if (ctx.vcBoundAdtDepth > 0 && typeContainsAnyRecOrNonRegularAdt(ctx, eTy) && !isModeledValueType(ctx, eTy, Nil)) {
+                        CellUnknownNonScalar
+                    } else if (!typeContainsMutableRec(ctx, eTy, Nil) && typeContainsAnyOpaqueInv(ctx, eTy, None)) {
                         match smtRepSortForType(ctx, eTy) {
                             Some(repSort) -> {
                                 let cs = freshSym(ctx, pvd.vname);
+                                registerBoundedInputAdtSym(ctx, cs, eTy);
                                 let decls0 = Cons(SmtDeclConst(cs, repSort), @decls);
                                 let (decls1, path1) = addTypeRangeInvariants(ctx, cs, eTy, decls0, @path);
                                 decls <- decls1;
@@ -5358,12 +5432,13 @@ def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
             locSorts <- assocSet(@locSorts, loc, eSort);
             cells <- assocSet(@cells, loc, cSym)
         } else {
-            let paramRecBad = ctx.vcBoundAdtDepth > 0 && (isAdtTypeRecursive(ctx, pty) || !isTypeRegularForBounded(ctx, pty)) && !isModeledValueType(ctx, pty, Nil);
+            let paramRecBad = ctx.vcBoundAdtDepth > 0 && typeContainsAnyRecOrNonRegularAdt(ctx, pty) && !isModeledValueType(ctx, pty, Nil);
             if (paramRecBad) {
                 vars <- assocSet(@vars, pvd.vname, SymUnmodeled)
             } else match smtRepSortForType(ctx, pty) {
                 Some(sort) -> {
                     let pSym = freshSym(ctx, pvd.vname);
+                    registerBoundedInputAdtSym(ctx, pSym, pty);
                     let decls0 = Cons(SmtDeclConst(pSym, sort), @decls);
                     let (decls1, path1) = addTypeRangeInvariants(ctx, pSym, pty, decls0, @path);
                     decls <- decls1;

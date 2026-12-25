@@ -17,6 +17,7 @@ use ast.{
     Span,
     Type,
     TyVoid,
+    TyVar,
     TyCon,
     TyArr,
     TyTuple,
@@ -138,7 +139,13 @@ use verify.solver.{
     stWithStrMapKeys,
     isPureSmtIteType,
     adtChildRemainingDepth,
-    boundAdtArmIsLive
+    boundAdtMayEmitLeafGuard,
+    OriginDerived,
+    boundAdtResolveChildDepth,
+    boundAdtShouldPruneArm,
+    boundAdtArmIsLive,
+    boundAdtReachBudgetFailClosed,
+    recordUnknown
 }
 
 // ============================================================================
@@ -436,21 +443,135 @@ def typeKeyForModeled(ty: Type): String = match ty {
     TyArr(_, _, ps, r) -> "fn(" + typeKeyForModeledList(ps) + ")->" + typeKeyForModeled(r),
     _ -> "?",
 }
-def lookupAssocStrPair(xs: List (String, String), k: String): Option String = match xs {
-    Nil -> None,
-    Cons((hk, hv), r) -> if (hk == k) Some(hv) else lookupAssocStrPair(r, k),
+def collectAdtRefsInType(ty: Type, outRev: Cell (List (String, List Type))): Void =
+    match ty {
+        TyTuple(ts) -> forEach(ts, t -> collectAdtRefsInType(t, outRev)),
+        TyArr(_, _, ps, r) -> {
+            forEach(ps, p -> collectAdtRefsInType(p, outRev));
+            collectAdtRefsInType(r, outRev)
+        },
+        _ -> match adtHeadAndArgs(ty) {
+            (Some(nm), args) -> {
+                outRev <- Cons((nm, args), @outRev);
+                forEach(args, a -> collectAdtRefsInType(a, outRev))
+            },
+            (None, _) -> match ty {
+                TyComp(b, a) -> { collectAdtRefsInType(b, outRev); collectAdtRefsInType(a, outRev) },
+                _ -> (),
+            },
+        },
+    }
+
+def adtDefDirectDeps(ctx: VerifyCtx, adtNm: String): List String =
+    match mapGet(ctx.vcAdtReg, adtNm) {
+        None -> Nil,
+        Some(info) -> {
+            let refsRev: Cell (List (String, List Type)) = cell Nil;
+            forEach(info.variants, (vi: VariantInfo) ->
+                forEach(vi.fieldTypes, ft -> collectAdtRefsInType(ft, refsRev))
+            );
+            let deps: Cell (List String) = cell Nil;
+            forEach(@refsRev, ((nm, _)) -> deps <- addUnique(@deps, nm));
+            @deps
+        },
+    }
+
+def adtDefCanReach(ctx: VerifyCtx, start: String, target: String): Bool = {
+    let visited: Map String Bool = mapNew();
+    let stack: Cell (List String) = cell (adtDefDirectDeps(ctx, start));
+    let found = cell false;
+    while (!@found && match @stack { Nil -> false, _ -> true }) {
+        match @stack {
+            Cons(cur, rest) -> {
+                stack <- rest;
+                if (cur == target) found <- true
+                else if (!mapContains(visited, cur)) {
+                    mapInsert(visited, cur, true);
+                    forEach(adtDefDirectDeps(ctx, cur), nx -> {
+                        if (!mapContains(visited, nx)) stack <- Cons(nx, @stack)
+                    })
+                }
+            },
+            Nil -> (),
+        }
+    };
+    @found
 }
 
+def adtDefArgsMatchFormals(args: List Type, formals: List String): Bool =
+    match (args, formals) {
+        (Nil, Nil) -> true,
+        (Cons(TyVar(v), ra), Cons(fp, rf)) -> v == fp && adtDefArgsMatchFormals(ra, rf),
+        _ -> false,
+    }
+
+def adtDefArgsAreBareFormals(args: List Type, formals: List String): Bool =
+    all(args, (a: Type) -> match a {
+        TyVar(v) -> listContainsStr(formals, v),
+        _ -> false,
+    })
+
+def isSingleAdtDefRegular(ctx: VerifyCtx, adtNm: String): Bool =
+    match mapGet(ctx.vcAdtReg, adtNm) {
+        None -> true,
+        Some(_) -> {
+            let scc: Map String Bool = mapNew();
+            mapInsert(scc, adtNm, true);
+            let stack: Cell (List String) = cell (adtDefDirectDeps(ctx, adtNm));
+            let visited: Map String Bool = mapNew();
+            while (match @stack { Nil -> false, _ -> true }) {
+                match @stack {
+                    Cons(cur, rest) -> {
+                        stack <- rest;
+                        if (!mapContains(visited, cur)) {
+                            mapInsert(visited, cur, true);
+                            if (adtDefCanReach(ctx, cur, adtNm)) mapInsert(scc, cur, true);
+                            forEach(adtDefDirectDeps(ctx, cur), nx -> {
+                                if (!mapContains(visited, nx)) stack <- Cons(nx, @stack)
+                            })
+                        }
+                    },
+                    Nil -> (),
+                }
+            };
+            let ok = cell true;
+            forEach(mapKeys(scc), u -> {
+                if (@ok) {
+                    match mapGet(ctx.vcAdtReg, u) {
+                        None -> (),
+                        Some(uInfo) -> {
+                            let refsRev: Cell (List (String, List Type)) = cell Nil;
+                            forEach(uInfo.variants, (vi: VariantInfo) ->
+                                forEach(vi.fieldTypes, ft -> collectAdtRefsInType(ft, refsRev))
+                            );
+                            forEach(@refsRev, ((v, vArgs)) -> {
+                                if (@ok && mapContains(scc, v)) {
+                                    if (v == u) {
+                                        if (!adtDefArgsMatchFormals(vArgs, uInfo.typeParams)) ok <- false
+                                    } else {
+                                        if (!adtDefArgsAreBareFormals(vArgs, uInfo.typeParams)) ok <- false
+                                    }
+                                }
+                            })
+                        },
+                    }
+                }
+            });
+            @ok
+        },
+    }
+
+// Full instantiation-key reachability. Fails closed (`true`) on budget or depth
+// exhaustion so a potentially recursive field/variant is never misclassified as a leaf.
 def typeReachesTypeKeyRec(
     ctx: VerifyCtx,
     curTy: Type,
     targetKey: String,
-    visited: List (String, String),
+    visited: List String,
     budget: Cell Int
 ): Bool =
-    if (@budget <= 0) false
+    if (boundAdtReachBudgetFailClosed(@budget, listLen(visited), 12)) true
     else if (typeKeyForModeled(curTy) == targetKey) true
-    else if (listLen(visited) > 12) false
     else {
         budget <- @budget - 1;
         match curTy {
@@ -458,19 +579,17 @@ def typeReachesTypeKeyRec(
             _ -> match adtHeadAndArgs(curTy) {
                 (Some(adtNm), _) -> {
                     let ckey = typeKeyForModeled(curTy);
-                    match lookupAssocStrPair(visited, adtNm) {
-                        Some(_) -> false,
-                        None -> match mapGet(ctx.vcAdtReg, adtNm) {
-                            Some(info) -> {
-                                let nextVis = Cons((adtNm, ckey), visited);
-                                any(info.variants, (vi: VariantInfo) ->
-                                    any(instantiateCtorFieldTypes(ctx, vi.vname, curTy), (ft: Type) ->
-                                        typeReachesTypeKeyRec(ctx, ft, targetKey, nextVis, budget)
-                                    )
+                    if (listContainsStr(visited, ckey)) false
+                    else match mapGet(ctx.vcAdtReg, adtNm) {
+                        Some(info) -> {
+                            let nextVis = Cons(ckey, visited);
+                            any(info.variants, (vi: VariantInfo) ->
+                                any(instantiateCtorFieldTypes(ctx, vi.vname, curTy), (ft: Type) ->
+                                    typeReachesTypeKeyRec(ctx, ft, targetKey, nextVis, budget)
                                 )
-                            },
-                            None -> false,
+                            )
                         },
+                        None -> false,
                     }
                 },
                 _ -> false,
@@ -478,49 +597,37 @@ def typeReachesTypeKeyRec(
         }
     }
 
-def isTypeNonRegularRec(
-    ctx: VerifyCtx,
-    curTy: Type,
-    visited: List (String, String),
-    budget: Cell Int
-): Bool =
-    if (@budget <= 0) true
-    else if (listLen(visited) > 12) true
-    else {
-        budget <- @budget - 1;
-        match curTy {
-            TyTuple(ts) -> any(ts, (t: Type) -> isTypeNonRegularRec(ctx, t, visited, budget)),
-            _ -> match adtHeadAndArgs(curTy) {
-                (Some(adtNm), _) -> {
-                    let ckey = typeKeyForModeled(curTy);
-                    match lookupAssocStrPair(visited, adtNm) {
-                        Some(prevKey) -> prevKey != ckey,
-                        None -> match mapGet(ctx.vcAdtReg, adtNm) {
-                            Some(info) -> {
-                                let nextVis = Cons((adtNm, ckey), visited);
-                                any(info.variants, (vi: VariantInfo) ->
-                                    any(instantiateCtorFieldTypes(ctx, vi.vname, curTy), (ft: Type) ->
-                                        isTypeNonRegularRec(ctx, ft, nextVis, budget)
-                                    )
-                                )
-                            },
-                            None -> false,
-                        },
-                    }
-                },
-                _ -> false,
+pub def isTypeRegularForBounded(ctx: VerifyCtx, ty: Type): Bool = {
+    let refsRev: Cell (List (String, List Type)) = cell Nil;
+    collectAdtRefsInType(ty, refsRev);
+    let visited: Map String Bool = mapNew();
+    let stack: Cell (List String) = cell (listMap(@refsRev, ((nm, _)) -> nm));
+    let ok = cell true;
+    while (@ok && match @stack { Nil -> false, _ -> true }) {
+        match @stack {
+            Cons(cur, rest) -> {
+                stack <- rest;
+                if (!mapContains(visited, cur)) {
+                    mapInsert(visited, cur, true);
+                    if (!isSingleAdtDefRegular(ctx, cur)) ok <- false
+                    else forEach(adtDefDirectDeps(ctx, cur), nx -> {
+                        if (!mapContains(visited, nx)) stack <- Cons(nx, @stack)
+                    })
+                }
             },
+            Nil -> (),
         }
-    }
-
-pub def isTypeRegularForBounded(ctx: VerifyCtx, ty: Type): Bool =
-    !isTypeNonRegularRec(ctx, ty, Nil, cell 128)
+    };
+    @ok
+}
 
 pub def typeReachesTypeKey(ctx: VerifyCtx, curTy: Type, targetKey: String): Bool =
-    typeReachesTypeKeyRec(ctx, curTy, targetKey, Nil, cell 128)
+    if (!isTypeRegularForBounded(ctx, curTy)) true
+    else typeReachesTypeKeyRec(ctx, curTy, targetKey, Nil, cell 128)
 
 pub def adtLeafVariantTags(ctx: VerifyCtx, ty: Type): List Int =
-    match adtHeadAndArgs(ty) {
+    if (!isTypeRegularForBounded(ctx, ty)) Nil
+    else match adtHeadAndArgs(ty) {
         (Some(adtNm), _) -> {
             let tkey = typeKeyForModeled(ty);
             match mapGet(ctx.vcAdtReg, adtNm) {
@@ -545,18 +652,57 @@ pub def isVariantTagLeaf(ctx: VerifyCtx, ty: Type, tag: Int): Bool =
 pub def isAdtTypeRecursive(ctx: VerifyCtx, ty: Type): Bool =
     match adtHeadAndArgs(ty) {
         (Some(adtNm), _) -> {
-            let tkey = typeKeyForModeled(ty);
-            match mapGet(ctx.vcAdtReg, adtNm) {
-                Some(info) ->
-                    any(info.variants, (vi: VariantInfo) ->
-                        any(instantiateCtorFieldTypes(ctx, vi.vname, ty), (ft: Type) ->
-                            typeReachesTypeKeyRec(ctx, ft, tkey, Nil, cell 128)
-                        )
-                    ),
-                None -> false,
+            if (!isTypeRegularForBounded(ctx, ty)) true
+            else {
+                let tkey = typeKeyForModeled(ty);
+                match mapGet(ctx.vcAdtReg, adtNm) {
+                    Some(info) ->
+                        any(info.variants, (vi: VariantInfo) ->
+                            any(instantiateCtorFieldTypes(ctx, vi.vname, ty), (ft: Type) ->
+                                typeReachesTypeKeyRec(ctx, ft, tkey, Nil, cell 128)
+                            )
+                        ),
+                    None -> false,
+                }
             }
         },
         _ -> false,
+    }
+
+/// True if `ty` reaches any recursive or non-regular ADT (through tuples, wrappers, or type arguments).
+pub def typeContainsAnyRecOrNonRegularAdt(ctx: VerifyCtx, ty: Type): Bool =
+    if (!isTypeRegularForBounded(ctx, ty)) true
+    else {
+        let refsRev: Cell (List (String, List Type)) = cell Nil;
+        collectAdtRefsInType(ty, refsRev);
+        let visited: Map String Bool = mapNew();
+        let stack: Cell (List String) = cell (listMap(@refsRev, ((nm, _)) -> nm));
+        let found = cell false;
+        while (!@found && match @stack { Nil -> false, _ -> true }) {
+            match @stack {
+                Cons(cur, rest) -> {
+                    stack <- rest;
+                    if (!mapContains(visited, cur)) {
+                        mapInsert(visited, cur, true);
+                        if (adtDefCanReach(ctx, cur, cur)) found <- true
+                        else forEach(adtDefDirectDeps(ctx, cur), nx -> {
+                            if (!mapContains(visited, nx)) stack <- Cons(nx, @stack)
+                        })
+                    }
+                },
+                Nil -> (),
+            }
+        };
+        @found
+    }
+
+/// Register the bounded height budget `D` strictly for a function entry input parameter symbol
+/// (never for derived, merged, or return-value symbols).
+pub def registerBoundedInputAdtSym(ctx: VerifyCtx, sym: String, ty: Type): Void =
+    if (ctx.vcBoundAdtDepth > 0 && typeContainsAnyRecOrNonRegularAdt(ctx, ty) && isModeledValueType(ctx, ty, Nil)) {
+        mapInsert(ctx.vcSymTypes, sym, ty);
+        mapInsert(ctx.vcAdtDepths, sym, ctx.vcBoundAdtDepth);
+        if (isAdtTypeRecursive(ctx, ty)) ctx.vcUsedBoundedAdt <- true
     }
 
 pub def adtTypeKeyFor(ty: Type): String = typeKeyForModeled(ty)
@@ -573,12 +719,19 @@ def addPathFactOnce(path: List String, fact: String): List String =
 
 pub def ensureBoundedLeafInPath(ctx: VerifyCtx, sym: String, ty: Type, path: List String): List String =
     if (ctx.vcBoundAdtDepth <= 0 || !isAdtTypeRecursive(ctx, ty)) path
-    else match mapGet(ctx.vcAdtDepths, sym) {
-        Some(0) -> match adtLeafTagConstraint(ctx, sym, ty) {
-            Some(lc) -> addPathFactOnce(path, lc),
-            None -> path,
-        },
-        _ -> path,
+    else {
+        let (hasExp, expD) = match mapGet(ctx.vcAdtDepths, sym) {
+            Some(d) -> (true, if (d < 0) 0 else if (d > 1024) 1024 else d),
+            None -> (false, 0),
+        };
+        let leafOpt = if (hasExp && expD == 0) adtLeafTagConstraint(ctx, sym, ty) else None;
+        let hasLeaves = match leafOpt { Some(_) -> true, None -> false };
+        if (boundAdtMayEmitLeafGuard(OriginDerived, hasExp, expD, hasLeaves)) {
+            match leafOpt {
+                Some(lc) -> addPathFactOnce(path, lc),
+                None -> path,
+            }
+        } else path
     }
 
 def isModeledValueTypeList(ctx: VerifyCtx, tys: List Type, visited: List String): Bool =
@@ -644,36 +797,41 @@ pub def smtRepSortForType(ctx: VerifyCtx, ty: Type): Option SmtSort =
                 },
             },
     }
+def addTypeRangeInvariantsWithDedup(
+    ctx: VerifyCtx,
+    sym: String,
+    ty: Type,
+    decls: List SmtDecl,
+    path: List String,
+    dedup: Bool
+): (List SmtDecl, List String) = {
+    let pushFact = (p: List String, f: String) -> if (dedup) addPathFactOnce(p, f) else Cons(f, p);
+    let (decls1, pathInit) =
+        if (isStringType(ty)) (ensureStrLenDecl(decls), pushFact(path, strLenWfAxiom(sym)))
+        else (decls, path);
+    let path0 = match ty {
+        TyCon("Char") -> pushFact(pathInit, "(bvult " + sym + " #x00000100)"),
+        TyTuple(_) -> pushFact(pathInit, "(= " + sym + " #x00000000)"),
+        _ -> pathInit,
+    };
+    let path1 = match adtVariantCountForType(ctx, ty) {
+        Some(nv) if (nv > 0) -> pushFact(path0, "(bvult " + sym + " " + bvLitForBits(nv, 32) + ")"),
+        _ -> path0,
+    };
+    // Only emit depth-0 leaf constraints when `sym` explicitly carries a bounded depth entry;
+    // never invent a default `vcBoundAdtDepth` on derived, merged, or return-value symbols.
+    let path2 = ensureBoundedLeafInPath(ctx, sym, ty, path1);
+    (decls1, path2)
+}
+
 pub def addTypeRangeInvariants(
     ctx: VerifyCtx,
     sym: String,
     ty: Type,
     decls: List SmtDecl,
     path: List String
-): (List SmtDecl, List String) = {
-    let (decls1, pathInit) =
-        if (isStringType(ty)) (ensureStrLenDecl(decls), Cons(strLenWfAxiom(sym), path))
-        else (decls, path);
-    let path0 = match ty {
-        TyCon("Char") -> Cons("(bvult " + sym + " #x00000100)", pathInit),
-        TyTuple(_) -> Cons("(= " + sym + " #x00000000)", pathInit),
-        _ -> pathInit,
-    };
-    let path1 = match adtVariantCountForType(ctx, ty) {
-        Some(nv) if (nv > 0) -> Cons("(bvult " + sym + " " + bvLitForBits(nv, 32) + ")", path0),
-        _ -> path0,
-    };
-    let path2 =
-        if (ctx.vcBoundAdtDepth > 0 && isAdtTypeRecursive(ctx, ty)) {
-            mapInsert(ctx.vcSymTypes, sym, ty);
-            if (!mapContains(ctx.vcAdtDepths, sym)) {
-                mapInsert(ctx.vcAdtDepths, sym, ctx.vcBoundAdtDepth)
-            };
-            ctx.vcUsedBoundedAdt <- true;
-            ensureBoundedLeafInPath(ctx, sym, ty, path1)
-        } else path1;
-    (decls1, path2)
-}
+): (List SmtDecl, List String) =
+    addTypeRangeInvariantsWithDedup(ctx, sym, ty, decls, path, false)
 pub def verifyFnModOwner(ctx: VerifyCtx, fnName: String): String =
     match mapGet(ctx.vcFnModOwner, fnName) {
         Some(m) -> m,
@@ -797,37 +955,26 @@ pub def projectCompositeFieldForParent(
                         Some(pt) -> Some(pt),
                         None -> mapGet(ctx.vcSymTypes, sym),
                     };
-                    let childDepthOpt = match effParentTyOpt {
-                        Some(pTy) if (isAdtTypeRecursive(ctx, pTy) && typeReachesTypeKey(ctx, fTy, typeKeyForModeled(pTy))) -> {
-                            let parentDepth = match mapGet(ctx.vcAdtDepths, sym) {
-                                Some(d) -> d,
-                                None -> ctx.vcBoundAdtDepth,
-                            };
-                            let clamped = if (parentDepth < 0) 0 else if (parentDepth > 16) 16 else parentDepth;
-                            Some(adtChildRemainingDepth(clamped, true))
-                        },
-                        _ -> if (isAdtTypeRecursive(ctx, fTy)) Some(ctx.vcBoundAdtDepth) else None,
+                    // Propagate child depth ONLY via `boundAdtResolveChildDepth` (single source of truth).
+                    let (hasParentD, parentD) = match mapGet(ctx.vcAdtDepths, sym) {
+                        Some(d) -> (true, if (d < 0) 0 else if (d > 1024) 1024 else d),
+                        None -> (false, 0),
                     };
-                    match childDepthOpt {
-                        Some(cd) -> {
-                            mapInsert(ctx.vcAdtDepths, projSym, cd);
-                            ctx.vcUsedBoundedAdt <- true
-                        },
-                        None -> (),
+                    let isRecStep = hasParentD && match effParentTyOpt {
+                        Some(pTy) -> isAdtTypeRecursive(ctx, pTy) && typeReachesTypeKey(ctx, fTy, typeKeyForModeled(pTy)),
+                        None -> false,
+                    };
+                    let childHasRec = hasParentD && !isRecStep && typeContainsAnyRecOrNonRegularAdt(ctx, fTy);
+                    let cd = boundAdtResolveChildDepth(hasParentD, parentD, isRecStep, childHasRec);
+                    if (cd >= 0) {
+                        mapInsert(ctx.vcAdtDepths, projSym, cd);
+                        if (isAdtTypeRecursive(ctx, fTy)) ctx.vcUsedBoundedAdt <- true
                     }
                 };
                 if (!alreadyDecl) mapInsert(ctx.vcSymTypes, projSym, fTy);
-                let (decls1, path1) =
-                    if (alreadyDecl) {
-                        let p0 = match adtVariantCountForType(ctx, fTy) {
-                            Some(nv) if (nv > 0) -> addPathFactOnce(st.stPath, "(bvult " + projSym + " " + bvLitForBits(nv, 32) + ")"),
-                            _ -> st.stPath,
-                        };
-                        let p1 = ensureBoundedLeafInPath(ctx, projSym, fTy, p0);
-                        (decls0, p1)
-                    } else addTypeRangeInvariants(ctx, projSym, fTy, decls0, st.stPath);
+                let (decls1, path1) = addTypeRangeInvariantsWithDedup(ctx, projSym, fTy, decls0, st.stPath, alreadyDecl);
                 let st1 = stWithDeclsAndPath(st, decls1, path1);
-                let st2 = if (!alreadyDecl && isStringType(fTy)) stAddCompleteStr(st1, projSym) else st1;
+                let st2 = if (isStringType(fTy) && (!alreadyDecl || !isCompleteStr(st1, projSym))) stAddCompleteStr(st1, projSym) else st1;
                 (st2, Some(projSym))
             },
             None -> (st, None),
@@ -855,19 +1002,35 @@ def equateCompositeUnderGuardRec(
     remDepth: Int
 ): SymState =
     if (dstSym == srcSym) st
-    else if (ctx.vcBoundAdtDepth > 0 && isAdtTypeRecursive(ctx, ty) && remDepth <= 0) st
     else {
         let isRec = ctx.vcBoundAdtDepth > 0 && isAdtTypeRecursive(ctx, ty);
-        let srcDepthZero = isRec && match mapGet(ctx.vcAdtDepths, srcSym) {
+        let srcLeafTags = if (isRec) adtLeafVariantTags(ctx, ty) else Nil;
+        let srcLeafCount = listLen(srcLeafTags);
+        let srcHasDepthZero = isRec && match mapGet(ctx.vcAdtDepths, srcSym) {
             Some(0) -> true,
             _ -> false,
         };
-        let nextRem = if (isRec) (if (remDepth > 0) remDepth - 1 else 0) else remDepth;
+        let srcDepthZero = srcHasDepthZero && srcLeafCount > 0;
+        if (isRec && remDepth <= 0 && !srcDepthZero) {
+            let fnSp = match mapGet(ctx.vcSpecs, ctx.vcCurFn) {
+                Some(sp) -> sp.fsSpan,
+                None -> Span { fileId: 0, start: 0, end: 0 },
+            };
+            recordUnknown(
+                ctx, "bound_adt", fnSp,
+                "bounded ADT structural copy exceeded depth limit in `" + ctx.vcCurFn + "`",
+                "bounded ADT structural copy depth exhausted"
+            );
+            st
+        } else {
+        let clampedRem = if (remDepth < 0) 0 else if (remDepth > 1024) 1024 else remDepth;
+        let nextRem = adtChildRemainingDepth(clampedRem, isRec);
         let dstTag = getSymTagExpr(st, dstSym);
         let srcTag = getSymTagExpr(st, srcSym);
         let curSt = cell (if (isTupleType(ty)) st else stWithPath(st, guardImplies(guardExpr, "(= " + dstTag + " " + srcTag + ")")));
         forEach(compositeVariantsOfType(ctx, ty), ((vtag, ftys)) -> {
-            let skipVar = srcDepthZero && !boundAdtArmIsLive(true, isVariantTagLeaf(ctx, ty, vtag));
+            let isLeafV = srcLeafCount > 0 && any(srcLeafTags, (lt: Int) -> lt == vtag);
+            let skipVar = !boundAdtArmIsLive(srcHasDepthZero, srcLeafCount, isLeafV);
             if (!skipVar) {
                 let vGuard =
                     if (isTupleType(ty)) guardExpr
@@ -894,6 +1057,7 @@ def equateCompositeUnderGuardRec(
             }
         });
         @curSt
+        }
     }
 pub def equateCompositeUnderGuard(
     ctx: VerifyCtx,
@@ -947,7 +1111,10 @@ def bindCtorPattern(
         let depthZeroPruned = ctx.vcBoundAdtDepth > 0
             && isAdtTypeRecursive(ctx, scrutTy)
             && match mapGet(ctx.vcAdtDepths, sv) {
-                Some(0) -> !boundAdtArmIsLive(true, isVariantTagLeaf(ctx, scrutTy, tag)),
+                Some(0) -> {
+                    let leafTags = adtLeafVariantTags(ctx, scrutTy);
+                    boundAdtShouldPruneArm(true, listLen(leafTags), any(leafTags, (lt: Int) -> lt == tag))
+                },
                 _ -> false,
             };
         if (staticMismatch || depthZeroPruned) {
