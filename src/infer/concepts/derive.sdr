@@ -10,7 +10,7 @@ use ast.{
     Span, emptySpan, Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, freshSlotName,
     ftvOrdered, listContainsStr, typeToString, prettySymbolName, prettyType, ConstraintSpec, ScmMono,
     ScmSlot, schemeBody, VarDecl, Pattern, PatVar, PatWild, PatTuple, PatCtor, MatchArm, Form, Expr, ExVar, ExLit, LitBool, ExTuple, ExApply, ExBin,
-    ExUn, OpEq, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
+    ExUn, OpEq, OpAnd, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
     UnNeg, UnBitNot, ExAbs, ExLet, ExMatch, MethodImpl, Def
 }
 use infer.unify.{
@@ -21,6 +21,30 @@ use infer.concepts.types.{
     BoundedTypeCmp, CmpEqual, CmpDiff, CmpBudgetExceeded, decomposeAdtType, typesEqualBounded,
     matchInstancePatternEx
 }
+
+/// Decide whether deriving `Eq.(==)` can bypass `std.generic.Sum`/`Ctor`/`Field`
+/// wrappers and synthesize direct structural pattern matching.
+pub verified def deriveEqUseDirectMatch(
+    isEqEqOp: Bool,
+    useProxyRep: Bool,
+    numVariants: Int,
+    paramsAreSelf: Bool
+): Bool
+    requires numVariants >= 0
+    ensures r -> r == (isEqEqOp && !useProxyRep && numVariants > 0 && paramsAreSelf)
+= isEqEqOp && !useProxyRep && numVariants > 0 && paramsAreSelf
+
+/// Decide whether derived `Eq.(==)` folds unconditionally to `true` (single nullary variant).
+pub verified def deriveEqIsConstTrue(numVariants: Int, allPayloadless: Bool): Bool
+    requires numVariants >= 0
+    ensures r -> r == (numVariants == 1 && allPayloadless)
+= numVariants == 1 && allPayloadless
+
+/// Decide whether each arm of derived `Eq.(==)` requires a wildcard mismatch fallback arm.
+pub verified def deriveEqNeedsWildArm(numVariants: Int): Bool
+    requires numVariants >= 1
+    ensures r -> r == (numVariants > 1)
+= numVariants > 1
 
 pub def mkSynthForm(sp: Span, node: Expr): Form =
     Form { pos: sp, ty: ScmSlot, annot: None, node: node }
@@ -543,6 +567,16 @@ pub def synthesizeDerivedMethodImpls(
                             };
                             let useProxyRep = hasProxySelfParam && !hasValueSelfParam && !hasValueSelfRet;
                             let effectiveRepTy = if (useProxyRep) proxyRepTy else repTy;
+                            let paramsAreSelf = match paramTys {
+                                Cons(p0, Cons(p1, Nil)) -> isSelfTypeParam(p0, selfTv) && isSelfTypeParam(p1, selfTv),
+                                _ -> false,
+                            };
+                            let useDirectEq = deriveEqUseDirectMatch(
+                                cname == "Eq" && mname == "$op$eq_eq",
+                                useProxyRep,
+                                listLen(ainfo.variants),
+                                paramsAreSelf
+                            );
                             let pDeclsRev = cell Nil;
                             let callArgsRev = cell Nil;
                             let hasSelfParam = cell false;
@@ -553,7 +587,10 @@ pub def synthesizeDerivedMethodImpls(
                                 pDeclsRev <- Cons(VarDecl { vname: pName, vscm: ScmSlot }, @pDeclsRev);
                                 let pVar = mkSynthForm(sp, ExVar(pName));
                                 let argExpr =
-                                    if (isSelfTypeParam(pt, selfTv)) {
+                                    if (useDirectEq) {
+                                        hasSelfParam <- true;
+                                        pVar
+                                    } else if (isSelfTypeParam(pt, selfTv)) {
                                         hasSelfParam <- true;
                                         buildAdtToRepForm(ainfo, pVar, effectiveRepTy, "$drep_" + intToStr(pIdx), sp)
                                     } else if (isProxyOfSelf(pt, selfTv)) {
@@ -570,29 +607,63 @@ pub def synthesizeDerivedMethodImpls(
                             });
                             let callArgs = listRev(@callArgsRev);
                             let callForm = match callArgs {
-                                Cons(a0, Cons(a1, Nil)) if (cname == "Eq" && mname == "$op$eq_eq") ->
-                                    if (!useProxyRep
-                                        && listLen(ainfo.variants) > 0
-                                        && all(ainfo.variants, (v: VariantInfo) -> listLen(v.fieldTypes) == 0)
-                                        && match paramTys {
-                                            Cons(p0, Cons(p1, Nil)) -> isSelfTypeParam(p0, selfTv) && isSelfTypeParam(p1, selfTv),
-                                            _ -> false,
-                                        }
-                                    ) {
-                                        let armsRev = cell Nil;
+                                Cons(a0, Cons(a1, Nil)) if (useDirectEq) -> {
+                                    let numVars = listLen(ainfo.variants);
+                                    if (deriveEqIsConstTrue(numVars, all(ainfo.variants, (v: VariantInfo) -> listLen(v.fieldTypes) == 0))) {
+                                        mkSynthForm(sp, ExLit(LitBool(true)))
+                                    } else {
+                                        let outerArmsRev = cell Nil;
                                         forEach(ainfo.variants, (v: VariantInfo) -> {
-                                            let armPat = PatTuple([PatCtor(v.vname, Nil), PatCtor(v.vname, Nil)]);
-                                            armsRev <- Cons(MatchArm { pat: armPat, guard: None, body: mkSynthForm(sp, ExLit(LitBool(true))) }, @armsRev)
+                                            let nf = listLen(v.fieldTypes);
+                                            let aPatsRev = cell Nil;
+                                            let bPatsRev = cell Nil;
+                                            let fi = cell 0;
+                                            while (@fi < nf) {
+                                                let k = @fi;
+                                                aPatsRev <- Cons(PatVar("$da" + intToStr(k), emptySpan()), @aPatsRev);
+                                                bPatsRev <- Cons(PatVar("$db" + intToStr(k), emptySpan()), @bPatsRev);
+                                                fi <- k + 1
+                                            };
+                                            let innerBody =
+                                                if (nf == 0) mkSynthForm(sp, ExLit(LitBool(true)))
+                                                else {
+                                                    let acc = cell (mkSynthForm(sp, ExBin(
+                                                        OpEq,
+                                                        mkSynthForm(sp, ExVar("$da0")),
+                                                        mkSynthForm(sp, ExVar("$db0"))
+                                                    )));
+                                                    let ej = cell 1;
+                                                    while (@ej < nf) {
+                                                        let k = @ej;
+                                                        acc <- mkSynthForm(sp, ExBin(
+                                                            OpAnd,
+                                                            @acc,
+                                                            mkSynthForm(sp, ExBin(
+                                                                OpEq,
+                                                                mkSynthForm(sp, ExVar("$da" + intToStr(k))),
+                                                                mkSynthForm(sp, ExVar("$db" + intToStr(k)))
+                                                            ))
+                                                        ));
+                                                        ej <- k + 1
+                                                    };
+                                                    @acc
+                                                };
+                                            let innerPat = PatCtor(v.vname, listRev(@bPatsRev));
+                                            let innerArms =
+                                                if (deriveEqNeedsWildArm(numVars))
+                                                    [
+                                                        MatchArm { pat: innerPat, guard: None, body: innerBody },
+                                                        MatchArm { pat: PatWild, guard: None, body: mkSynthForm(sp, ExLit(LitBool(false))) },
+                                                    ]
+                                                else
+                                                    [MatchArm { pat: innerPat, guard: None, body: innerBody }];
+                                            let outerPat = PatCtor(v.vname, listRev(@aPatsRev));
+                                            let outerBody = mkSynthForm(sp, ExMatch(a1, innerArms));
+                                            outerArmsRev <- Cons(MatchArm { pat: outerPat, guard: None, body: outerBody }, @outerArmsRev)
                                         });
-                                        let allArms =
-                                            if (listLen(ainfo.variants) > 1)
-                                                listRev(Cons(MatchArm { pat: PatWild, guard: None, body: mkSynthForm(sp, ExLit(LitBool(false))) }, @armsRev))
-                                            else listRev(@armsRev);
-                                        mkSynthForm(sp, ExMatch(
-                                            mkSynthForm(sp, ExTuple([mkSynthForm(sp, ExVar("$dp0")), mkSynthForm(sp, ExVar("$dp1"))])),
-                                            allArms
-                                        ))
-                                    } else mkSynthForm(sp, ExBin(OpEq, a0, a1)),
+                                        mkSynthForm(sp, ExMatch(a0, listRev(@outerArmsRev)))
+                                    }
+                                },
                                 Cons(a0, Cons(a1, Nil)) if (cname == "Add" && mname == "$op$plus") ->
                                     mkSynthForm(sp, ExBin(OpAdd, a0, a1)),
                                 Cons(a0, Cons(a1, Nil)) if (cname == "Sub" && mname == "$op$minus") ->

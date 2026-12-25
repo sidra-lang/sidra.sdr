@@ -16,7 +16,7 @@ use std.control.{forEach, any, contains, lookup}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listLen, listMap, listFilter}
-use std.vec.{Vec, vecNew, vecPush}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesPushByte, bytesToString}
 use std.str.{intToStr, strJoin, strStartsWith, strIndexOfByte}
@@ -49,7 +49,7 @@ use ast.{
     UnOp, UnNot, UnNeg, UnBitNot,
     VarDecl,
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
-    Def, ItForm, ExAbs, isPublicVis
+    Def, ItForm, ExAbs, isPublicVis, eachChild
 }
 use infer.{
     VariantInfo, AdtInfo, findVariantByName, buildPairMap, unwrapTransparentNewtype
@@ -58,7 +58,7 @@ use core.{
     TaggedTerm, CoreArm,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
     TmBin, TmUn, TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch, TmMakeData, TmGetTag,
-    FunDef, ExternDef, CoreProgram,
+    FunDef, ExternDef, GlobalValDef, CoreProgram,
     extractTypeArgs, anyTailTerm, isSimpleTerm
 }
 use codegen.shared.{
@@ -68,6 +68,11 @@ use codegen.shared.{
     tsPrimitiveType
 }
 use codegen.trmc.{TrmcCtorStep, TrmcHoleSite, TrmcPlan, analyzeTrmcFunction, tryMatchTrmcDirectCtor, tryMatchTrmcLetCtor}
+use codegen.js.minify.{dedupJsFunctions, rewriteJsFnRefs, minifyJsModule}
+pub use codegen.js.minify.{
+    jsIsIdentStartByte, jsIsIdentPartByte, jsNeedsSepBetween, jsShortIdentLen, jsShortIdentChar,
+    jsShouldDedup, jsCanDedupFn, jsShouldMinifyIdents, jsCanRenameIdent, jsCanUseShortName
+}
 
 // ============================================================================
 // JS Identifier Escaping & String Literal Escaping
@@ -1432,7 +1437,7 @@ def emitJsMatchArms(
         jcDecIndent(ctx);
         jcEmitLine(ctx, "}")
     });
-    jcEmitLine(ctx, "if (!" + matchedVar + ") throw new Error(\"Sidra non-exhaustive match failure\");")
+    jcEmitLine(ctx, "if (!" + matchedVar + ") _sdr_m();")
 }
 
 // ============================================================================
@@ -1476,6 +1481,7 @@ def scanSdrHelperRefs(src: String, seen: Map String Bool): Bool = {
 }
 
 def jsRuntimePreludeEntries(): List (List String, String) = [
+    (["_sdr_m"], "function _sdr_m() { throw new Error(\"Sidra non-exhaustive match failure\"); }\n"),
     (["_sdr_enc"], "const _sdr_enc = new TextEncoder();\n"),
     (["_sdr_dec"], "const _sdr_dec = new TextDecoder(\"utf-8\");\n"),
     (["_sdr_fbuf", "_sdr_fdv"], "const _sdr_fbuf = new ArrayBuffer(8);\nconst _sdr_fdv = new DataView(_sdr_fbuf);\n"),
@@ -1827,9 +1833,15 @@ def wrapJsBoundary(fromJs: Bool, ty: Type, expr: String, depth: Int): String = {
     }
 }
 
-def emitJsExportWrapper(prog: CoreProgram, out: Bytes, fnName: String, expName: String): Void =
+// All export-wrapper local bindings (`_e*`, `_p*`, `_r`, and `wrapJsBoundary`'s
+// `$c*`/`$r*`/`$fn*`/`$rfn*`/`$e*`) start with `_` or `$`, strictly disjoint from
+// minifier short names (proved to start with ASCII `[a-zA-Z]` by `jsShortIdentChar`).
+// `export { _eN as <expName> }` creates zero module-local binding for `<expName>`,
+// so even Unicode-escaped aliases like `\u0061` / `\u{61}` cannot collide with `function a(...)`.
+def emitJsExportWrapper(prog: CoreProgram, out: Bytes, fnName: String, expName: String, targetJsIdent: String, expIdx: Int): Void = {
+    let wName = "_e" + intToStr(expIdx);
     match mapGet(prog.coreFns, fnName) {
-        None -> bytesPushStr(out, "export const " + expName + " = " + jsFnIdent(fnName) + ";\n"),
+        None -> bytesPushStr(out, "const " + wName + " = " + targetJsIdent + ";\nexport { " + wName + " as " + expName + " };\n"),
         Some(fd) -> {
             let (paramTys, retTy) = match schemeBody(fd.fnScm) {
                 TyArr(_, _, ps, rt) -> (ps, rt),
@@ -1840,45 +1852,143 @@ def emitJsExportWrapper(prog: CoreProgram, out: Bytes, fnName: String, expName: 
             let cpt = cell paramTys;
             eachListIndexed(fd.fnParams, (i: Int, pvd: VarDecl) -> {
                 let pty = match @cpt { Cons(t, rt) -> { cpt <- rt; t }, Nil -> schemeBody(pvd.vscm) };
-                let pn = "a" + intToStr(i);
+                let pn = "_p" + intToStr(i);
                 pNamesRev <- Cons(pn, @pNamesRev);
                 pCallsRev <- Cons(wrapJsBoundary(true, pty, pn, 0), @pCallsRev)
             });
-            let callExpr = jsFnIdent(fnName) + "(" + strJoin(listRev(@pCallsRev), ", ") + ")";
-            let retExpr = wrapJsBoundary(false, retTy, "$res", 0);
-            bytesPushStr(out, "export function " + expName + "(" + strJoin(listRev(@pNamesRev), ", ") + ") { const $res = " + callExpr + "; return " + retExpr + "; }\n")
+            let callExpr = targetJsIdent + "(" + strJoin(listRev(@pCallsRev), ", ") + ")";
+            let retExpr = wrapJsBoundary(false, retTy, "_r", 0);
+            bytesPushStr(out, "function " + wName + "(" + strJoin(listRev(@pNamesRev), ", ") + ") { const _r = " + callExpr + "; return " + retExpr + "; }\nexport { " + wName + " as " + expName + " };\n")
         },
     }
+}
 
-pub def emitProgramJs(prog: CoreProgram, exports: List String, noMain: Bool): Result String String = {
+def resolveFinalJsFnIdent(fnName: String, fnRemap: Map String String, finalGlobMap: Map String String): String = {
+    let rawId = jsFnIdent(fnName);
+    let dedupId = match mapGet(fnRemap, rawId) { Some(r) -> r, None -> rawId };
+    match mapGet(finalGlobMap, dedupId) { Some(s) -> s, None -> dedupId }
+}
+
+def collectJsValueUseFnsInTerm(coreFns: Map String FunDef, valueUsed: Map String Bool, tm: TaggedTerm): Void = {
+    match tm.tnode {
+        TmVar(vname) ->
+            if (mapContains(coreFns, vname)) mapInsert(valueUsed, vname, true),
+        TmGlobalVar(gname) ->
+            if (mapContains(coreFns, gname)) mapInsert(valueUsed, gname, true),
+        TmMakeCls(_, cls, _) -> {
+            if (mapContains(coreFns, cls.clsEntry)) mapInsert(valueUsed, cls.clsEntry, true);
+            forEach(cls.clsFvs, fv ->
+                if (mapContains(coreFns, fv)) mapInsert(valueUsed, fv, true)
+            )
+        },
+        _ -> (),
+    };
+    eachChild(tm, c -> collectJsValueUseFnsInTerm(coreFns, valueUsed, c))
+}
+
+def collectJsValueUseFns(prog: CoreProgram, reachGlobs: List GlobalValDef, reachFnNames: List String): Map String Bool = {
+    let valueUsed: Map String Bool = mapNew();
+    forEach(reachGlobs, gv -> collectJsValueUseFnsInTerm(prog.coreFns, valueUsed, gv.gvInit));
+    forEach(reachFnNames, fnm -> match mapGet(prog.coreFns, fnm) {
+        Some(fd) -> collectJsValueUseFnsInTerm(prog.coreFns, valueUsed, fd.fnBody),
+        None -> (),
+    });
+    valueUsed
+}
+
+pub def emitProgramJs(prog: CoreProgram, exports: List String, noMain: Bool): Result String String =
+    emitProgramJsWithOpt(prog, exports, noMain, "0", false)
+
+pub def emitProgramJsWithOpt(
+    prog: CoreProgram,
+    exports: List String,
+    noMain: Bool,
+    optLevel: String,
+    minifyIdents: Bool
+): Result String String = {
     let (reachGlobs, reachFnNames) = collectReachableCore(prog, exports);
-    let body = bytesNew();
     let errCell: Cell (Option String) = cell None;
+    let expPairs = collectExportPairs(prog, exports);
+    let hasMain = mapContains(prog.coreFns, "main");
+
+    // Collect explicit exported JS identifier names (never renamed or collided with)
+    // and exported Core function names (never deduplicated/merged).
+    let exportedJsNames: Map String Bool = mapNew();
+    let exportedJsListRev: Cell (List String) = cell Nil;
+    let addExpJsName = (nm: String) -> {
+        if (!mapContains(exportedJsNames, nm)) {
+            mapInsert(exportedJsNames, nm, true);
+            exportedJsListRev <- Cons(nm, @exportedJsListRev)
+        }
+    };
+    addExpJsName("__sidra_init");
+    let exportedCoreFns: Map String Bool = mapNew();
+    forEach(expPairs, ((fnName, expName)) -> {
+        mapInsert(exportedCoreFns, fnName, true);
+        addExpJsName(expName)
+    });
+    if (hasMain) {
+        mapInsert(exportedCoreFns, "main", true);
+        if (!contains(exports, "main")) addExpJsName("main")
+    };
+    let exportedJsList = listRev(@exportedJsListRev);
+
+    // Collect functions appearing as first-class values in Core IR (observable JS identity).
+    let valueUseFns =
+        if (jsShouldDedup(optLevel)) collectJsValueUseFns(prog, reachGlobs, reachFnNames)
+        else mapNew();
 
     // 1. Reachable global value declarations
+    let headBuf = bytesNew();
     forEach(reachGlobs, gv -> {
-        bytesPushStr(body, "let " + jsGlobalIdent(gv.gvName) + ";\n")
+        bytesPushStr(headBuf, "let " + jsGlobalIdent(gv.gvName) + ";\n")
     });
-    match reachGlobs { Nil -> (), _ -> bytesPushByte(body, 10) };
+    match reachGlobs { Nil -> (), _ -> bytesPushByte(headBuf, 10) };
 
-    // 2. Reachable function definitions
+    // 2. Reachable function definitions (collected per function for identity-safe fixed-point dedup)
+    let fnEntries: Vec (String, String, Bool) = vecNew();
     forEach(reachFnNames, fnm -> {
         match mapGet(prog.coreFns, fnm) {
-            Some(fd) -> emitJsFunction(prog, body, errCell, fd),
+            Some(fd) -> {
+                let fnBuf = bytesNew();
+                emitJsFunction(prog, fnBuf, errCell, fd);
+                let canDedup = jsCanDedupFn(
+                    optLevel,
+                    mapContains(valueUseFns, fd.fnName),
+                    mapContains(exportedCoreFns, fd.fnName)
+                );
+                vecPush(fnEntries, (jsFnIdent(fd.fnName), bytesToString(fnBuf), canDedup))
+            },
             None -> (),
         }
     });
 
-    // 3. Global initialization function
+    let (keptFns, fnRemap) =
+        if (jsShouldDedup(optLevel)) dedupJsFunctions(fnEntries)
+        else {
+            let plain: Vec (String, String) = vecNew();
+            let pi = cell 0;
+            let nEnt = vecLen(fnEntries);
+            while (@pi < nEnt) {
+                let (fnId, fnCode, _) = vecGetOr(fnEntries, @pi, ("", "", false));
+                vecPush(plain, (fnId, fnCode));
+                pi <- @pi + 1
+            };
+            (plain, mapNew())
+        };
+    let hasRemap = vecLen(keptFns) < vecLen(fnEntries);
+
+    // 3. Global initialization, exports & optional `main` auto-invocation
+    let tailBuf = bytesNew();
     let hasInitWork = (match reachGlobs { Nil -> false, _ -> true }) || (match prog.coreCtors { Nil -> false, _ -> true });
     if (hasInitWork) {
-        bytesPushStr(body, "let _sdr_inited = false;\n");
-        bytesPushStr(body, "export function __sidra_init() {\n");
-        bytesPushStr(body, "  if (_sdr_inited) return;\n");
-        bytesPushStr(body, "  _sdr_inited = true;\n");
+        bytesPushStr(tailBuf, "let _sdr_inited = false;\n");
+        bytesPushStr(tailBuf, "function _e_init() {\n");
+        bytesPushStr(tailBuf, "  if (_sdr_inited) return;\n");
+        bytesPushStr(tailBuf, "  _sdr_inited = true;\n");
         let initCtx = JsEmitCtx {
             jcProg: prog,
-            jcBuf: body,
+            jcBuf: tailBuf,
             jcTmpCnt: cell 0,
             jcUsedIdents: mapNew(),
             jcIndent: cell 1,
@@ -1891,64 +2001,98 @@ pub def emitProgramJs(prog: CoreProgram, exports: List String, noMain: Bool): Re
             jcJoins: cell Nil,
         };
         forEach(reachGlobs, gv -> {
-            bytesPushStr(body, "  {\n");
+            bytesPushStr(tailBuf, "  {\n");
             emitJsStmt(initCtx, gv.gvInit, Nil, TgtAssign(jsGlobalIdent(gv.gvName)));
-            bytesPushStr(body, "  }\n")
+            bytesPushStr(tailBuf, "  }\n")
         });
-        emitGlobalCtorsJs(prog, body);
-        bytesPushStr(body, "}\n");
-        bytesPushStr(body, "__sidra_init();\n\n")
+        emitGlobalCtorsJs(prog, tailBuf);
+        bytesPushStr(tailBuf, "}\n");
+        bytesPushStr(tailBuf, "_e_init();\n\n")
     } else {
-        bytesPushStr(body, "export function __sidra_init() {}\n\n")
+        bytesPushStr(tailBuf, "function _e_init() {}\n\n")
     };
 
-    // 4. Named ES Module exports (with UTF-8 string <-> Uint8Array boundary marshalling)
-    let expPairs = collectExportPairs(prog, exports);
-    forEach(expPairs, ((fnName, expName)) -> {
-        emitJsExportWrapper(prog, body, fnName, expName)
-    });
-
-    // 5. Optional `main` export and auto-invocation
-    let hasMain = mapContains(prog.coreFns, "main");
-    if (hasMain) {
-        if (!contains(exports, "main")) {
-            bytesPushStr(body, "export const main = " + jsFnIdent("main") + ";\n")
+    // 4. Structured export footer emitter — kept strictly OUTSIDE `tokenizeJs`,
+    //    `rewriteJsFnRefs`, and `minifyJsModule` so arbitrary user-spelled `pub extern`
+    //    link names (ASCII prefixes, raw UTF-8, `\uXXXX`, `\u{...}`, single-letter names)
+    //    are always emitted verbatim via `export { _eN as <expName> }` with zero local
+    //    binding collisions and `_`-prefixed wrapper bindings disjoint from `[a-zA-Z]*`.
+    let emitExportFooter = (out: Bytes, remap: Map String String, globMap: Map String String) -> {
+        let expIdx = cell 0;
+        forEach(expPairs, ((fnName, expName)) -> {
+            emitJsExportWrapper(prog, out, fnName, expName, resolveFinalJsFnIdent(fnName, remap, globMap), @expIdx);
+            expIdx <- @expIdx + 1
+        });
+        if (hasMain && !contains(exports, "main")) {
+            bytesPushStr(out, "const _e_main = " + resolveFinalJsFnIdent("main", remap, globMap) + ";\nexport { _e_main as main };\n")
         };
-        if (!noMain) {
-            match mapGet(prog.coreFns, "main") {
-                Some(mainFd) -> match schemeBody(mainFd.fnBody.tscm) {
-                    TyCon("Int") -> {
-                        bytesPushStr(body, "const __sdr_rc = " + jsFnIdent("main") + "();\n");
-                        bytesPushStr(body, "if (__sdr_rc !== 0n && typeof process !== 'undefined' && process) process.exitCode = Number(__sdr_rc);\n")
-                    },
-                    TyComp(TyComp(TyCon("std.result.Result"), _), errTy) -> {
-                        bytesPushStr(body, "const __sdr_res = " + jsFnIdent("main") + "();\n");
-                        match errTy {
-                            TyCon("String") ->
-                                bytesPushStr(body, "if (__sdr_res && __sdr_res.$ === 1) { console.error('error: ' + _sdr_toJsStr(__sdr_res._0)); if (typeof process !== 'undefined' && process) process.exitCode = 1; }\n"),
-                            _ ->
-                                bytesPushStr(body, "if (__sdr_res && __sdr_res.$ === 1) { console.error('error: main returned Err'); if (typeof process !== 'undefined' && process) process.exitCode = 1; }\n"),
-                        }
-                    },
-                    TyComp(TyCon("std.option.Option"), _) -> {
-                        bytesPushStr(body, "const __sdr_opt = " + jsFnIdent("main") + "();\n");
-                        bytesPushStr(body, "if (__sdr_opt && __sdr_opt.$ === 0) { console.error('error: main returned None'); if (typeof process !== 'undefined' && process) process.exitCode = 1; }\n")
-                    },
-                    _ -> bytesPushStr(body, jsFnIdent("main") + "();\n"),
+        bytesPushStr(out, "export { _e_init as __sidra_init };\n")
+    };
+
+    // 5. Optional `main` auto-invocation (pure internal ASCII identifiers, safe to optimize)
+    if (hasMain && !noMain) {
+        match mapGet(prog.coreFns, "main") {
+            Some(mainFd) -> match schemeBody(mainFd.fnBody.tscm) {
+                TyCon("Int") -> {
+                    bytesPushStr(tailBuf, "const __sdr_rc = " + jsFnIdent("main") + "();\n");
+                    bytesPushStr(tailBuf, "if (__sdr_rc !== 0n && typeof process !== 'undefined' && process) process.exitCode = Number(__sdr_rc);\n")
                 },
-                None -> bytesPushStr(body, jsFnIdent("main") + "();\n"),
-            }
+                TyComp(TyComp(TyCon("std.result.Result"), _), errTy) -> {
+                    bytesPushStr(tailBuf, "const __sdr_res = " + jsFnIdent("main") + "();\n");
+                    match errTy {
+                        TyCon("String") ->
+                            bytesPushStr(tailBuf, "if (__sdr_res && __sdr_res.$ === 1) { console.error('error: ' + _sdr_toJsStr(__sdr_res._0)); if (typeof process !== 'undefined' && process) process.exitCode = 1; }\n"),
+                        _ ->
+                            bytesPushStr(tailBuf, "if (__sdr_res && __sdr_res.$ === 1) { console.error('error: main returned Err'); if (typeof process !== 'undefined' && process) process.exitCode = 1; }\n"),
+                    }
+                },
+                TyComp(TyCon("std.option.Option"), _) -> {
+                    bytesPushStr(tailBuf, "const __sdr_opt = " + jsFnIdent("main") + "();\n");
+                    bytesPushStr(tailBuf, "if (__sdr_opt && __sdr_opt.$ === 0) { console.error('error: main returned None'); if (typeof process !== 'undefined' && process) process.exitCode = 1; }\n")
+                },
+                _ -> bytesPushStr(tailBuf, jsFnIdent("main") + "();\n"),
+            },
+            None -> bytesPushStr(tailBuf, jsFnIdent("main") + "();\n"),
         }
     };
 
     match @errCell {
         Some(errMsg) -> Err(errMsg),
         None -> {
-            let bodyStr = bytesToString(body);
-            let out = bytesNew();
-            emitJsRuntimePreludeTreeShaken(out, bodyStr);
-            bytesPushStr(out, bodyStr);
-            Ok(bytesToString(out))
+            let internalBody = bytesNew();
+            bytesPushStr(internalBody, bytesToString(headBuf));
+            let nKept = vecLen(keptFns);
+            let ki = cell 0;
+            while (@ki < nKept) {
+                let (_, fnCode) = vecGetOr(keptFns, @ki, ("", ""));
+                bytesPushStr(internalBody, fnCode);
+                ki <- @ki + 1
+            };
+            let tailStr = bytesToString(tailBuf);
+            bytesPushStr(internalBody, if (hasRemap) rewriteJsFnRefs(tailStr, fnRemap, exportedJsNames) else tailStr);
+            let internalBodyStr = bytesToString(internalBody);
+
+            // Probe footer solely to tree-shake any `_sdr_*` boundary helpers it references.
+            let footerProbe = bytesNew();
+            emitExportFooter(footerProbe, fnRemap, mapNew());
+            let footerProbeStr = bytesToString(footerProbe);
+
+            let internalOut = bytesNew();
+            emitJsRuntimePreludeTreeShaken(internalOut, internalBodyStr + footerProbeStr);
+            bytesPushStr(internalOut, internalBodyStr);
+            let internalFullJs = bytesToString(internalOut);
+
+            let (finalInternalJs, finalGlobMap) =
+                if (minifyIdents) minifyJsModule(internalFullJs, true, exportedJsNames, exportedJsList)
+                else (internalFullJs, mapNew());
+
+            let finalOut = bytesNew();
+            bytesPushStr(finalOut, finalInternalJs);
+            if (minifyIdents && strLen(finalInternalJs) > 0 && strLen(footerProbeStr) > 0) {
+                bytesPushByte(finalOut, 10)
+            };
+            emitExportFooter(finalOut, fnRemap, finalGlobMap);
+            Ok(bytesToString(finalOut))
         },
     }
 }

@@ -1015,7 +1015,28 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                     "uleb32Next", "uleb32Byte", "uleb32Len",
                     "sleb32Done", "sleb32Next", "sleb32Byte", "sleb32Len",
                     "sleb64Done", "sleb64Next", "sleb64Byte", "sleb64Len",
+                    "wgcShouldFoldSetGet", "wgcRemapLocalIdx", "wgcDeltaAfterPatch",
+                    "wgcLocalGroupSlot", "wgcMatchArmEmitsBlock", "wgcMatchArmDepthDelta",
+                    "wgcMatchArmTrmcLoopDepth", "wgcCanReleaseLocalSlot", "wgcCanEmitBrOnCastFail",
+                    "wgcEnumNeedsTagCheck", "wgcCanReorderHotFns",
                 ],
+            ),
+            (
+                repo_root / "src" / "codegen" / "js.sdr",
+                [
+                    "jsIsIdentStartByte", "jsIsIdentPartByte",
+                    "jsNeedsSepBetween", "jsShortIdentLen", "jsShortIdentChar",
+                    "jsShouldDedup", "jsCanDedupFn", "jsShouldMinifyIdents",
+                    "jsCanRenameIdent", "jsCanUseShortName",
+                ],
+            ),
+            (
+                repo_root / "src" / "codegen" / "shared.sdr",
+                ["nonNativeShouldInline", "nonNativeUsesCompactOpt"],
+            ),
+            (
+                repo_root / "src" / "infer" / "concepts" / "derive.sdr",
+                ["deriveEqUseDirectMatch", "deriveEqIsConstTrue", "deriveEqNeedsWildArm"],
             ),
             (
                 repo_root / "src" / "core.sdr",
