@@ -1187,6 +1187,26 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                 "= false\n"
                 "def main(): Void = ()\n",
             ),
+            (
+                "cfa_plan_field_edge_conflate_key0",
+                "data CfaFieldDir { CfdLoad, CfdStore } : Eq\n"
+                "data CfaFieldEdgePlan {\n"
+                "    cfpValid: Bool, cfpObjId: Int, cfpFieldKey: Int, cfpPeerNode: Int, cfpDir: CfaFieldDir,\n"
+                "} : Eq\n"
+                "verified def cfaPlanFieldEdge(\n"
+                "    objId: Int, ruleFieldKey: Int, peerNode: Int, dir: CfaFieldDir\n"
+                "): CfaFieldEdgePlan\n"
+                "    ensures r -> (objId < 0 || ruleFieldKey < 0 || peerNode < 0) ==> !r.cfpValid\n"
+                "    ensures r -> (objId >= 0 && ruleFieldKey >= 0 && peerNode >= 0) ==> (\n"
+                "        r.cfpValid && r.cfpObjId == objId && r.cfpFieldKey == ruleFieldKey && r.cfpPeerNode == peerNode && r.cfpDir == dir\n"
+                "    )\n"
+                "= if (objId >= 0 && ruleFieldKey >= 0 && peerNode >= 0) {\n"
+                "    CfaFieldEdgePlan { cfpValid: true, cfpObjId: objId, cfpFieldKey: 1, cfpPeerNode: peerNode, cfpDir: dir }\n"
+                "} else {\n"
+                "    CfaFieldEdgePlan { cfpValid: false, cfpObjId: -1, cfpFieldKey: -1, cfpPeerNode: -1, cfpDir: dir }\n"
+                "}\n"
+                "def main(): Void = ()\n",
+            ),
         ]
         for km_name, km_src in kernel_mutants:
             km_p = tmp / f"km_{km_name}.sdr"
@@ -1444,69 +1464,157 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                 ), (mname, dm)
                 total_w5a_mutants += 1
 
-        # Field-sensitive 0-CFA worklist & projection isolation inductive protocol + vacuity + mutants
-        cfa_proto_path = repo_root / "verify" / "wiring_cfa_protocol.sdr"
-        assert cfa_proto_path.exists(), f"Missing {cfa_proto_path}"
-        for extra_flags, expect_vac in [
-            (["--no-vacuity"], False),
-            ([], True),
-        ]:
-            r_cfap = run([
-                sidra, "verify", "--no-project", "--no-cache",
-                "--src-root", str(repo_root / "src"),
-                "--protocol", "--induction", *extra_flags,
-                "--json", "--solver", z3_bin, str(cfa_proto_path),
-            ])
-            assert r_cfap.returncode == 0, f"D1 wiring_cfa_protocol verify failed ({extra_flags}):\n{r_cfap.stdout}\n{r_cfap.stderr}"
-            cfap_json = json.loads(r_cfap.stdout)
-            assert cfap_json["ok"] is True and cfap_json["failed"] == 0 and cfap_json["unknown"] == 0, cfap_json
-            assert cfap_json["obligations"][0]["reason"] == "protocol_proved_inductive", cfap_json
-            assert cfap_json["vacuity_checked"] is expect_vac and cfap_json["vacuous_actions"] == [], cfap_json
-        cfa_proto_base = cfa_proto_path.read_text(encoding="utf-8")
-        cfa_proto_mutants = [
+        # Field-sensitive 0-CFA worklist & projection isolation inductive protocols + vacuity + mutants
+        cfa_proto_specs = [
             (
-                "cfa_drop_pending_ab_on_seed",
-                "    tokInA: true,\n    tokInB: s.tokInB,\n    tokInC: s.tokInC,\n    pendingAB: cfaEdgeReplayPending(s.edgeAB, true, s.tokInB, s.pendingAB),",
-                "    tokInA: true,\n    tokInB: s.tokInB,\n    tokInC: s.tokInC,\n    pendingAB: s.pendingAB,",
+                "wiring_cfa_protocol",
+                repo_root / "verify" / "wiring_cfa_protocol.sdr",
+                [
+                    (
+                        "cfa_drop_pending_ab_on_seed",
+                        "def protocolStep_seedTokA(s: WiringCfaState): WiringCfaState\n"
+                        "    requires !s.tokInA\n"
+                        "= {\n"
+                        "    let ep = cfaPlanTokEnqueue(if (s.edgeAB) 1 else -1, s.tokInB || s.pendingAB);\n"
+                        "    WiringCfaState {\n"
+                        "        edgeAB: s.edgeAB,\n"
+                        "        edgeBC: s.edgeBC,\n"
+                        "        tokInA: true,\n"
+                        "        tokInB: s.tokInB,\n"
+                        "        tokInC: s.tokInC,\n"
+                        "        pendingAB: s.pendingAB || ep.cepShouldEnqueue,",
+                        "def protocolStep_seedTokA(s: WiringCfaState): WiringCfaState\n"
+                        "    requires !s.tokInA\n"
+                        "= {\n"
+                        "    let ep = cfaPlanTokEnqueue(if (s.edgeAB) 1 else -1, s.tokInB || s.pendingAB);\n"
+                        "    WiringCfaState {\n"
+                        "        edgeAB: s.edgeAB,\n"
+                        "        edgeBC: s.edgeBC,\n"
+                        "        tokInA: true,\n"
+                        "        tokInB: s.tokInB,\n"
+                        "        tokInC: s.tokInC,\n"
+                        "        pendingAB: s.pendingAB,",
+                    ),
+                    (
+                        "cfa_drop_call_dispatch_on_drain_bc",
+                        "def protocolStep_drainBC(s: WiringCfaState): WiringCfaState\n"
+                        "    requires s.pendingBC\n"
+                        "= {\n"
+                        "    let dp = cfaPlanCallDispatch(s.callOnC, s.calleeActivated, false, false, false);\n"
+                        "    WiringCfaState {\n"
+                        "        edgeAB: s.edgeAB,\n"
+                        "        edgeBC: s.edgeBC,\n"
+                        "        tokInA: s.tokInA,\n"
+                        "        tokInB: s.tokInB,\n"
+                        "        tokInC: true,\n"
+                        "        pendingAB: s.pendingAB,\n"
+                        "        pendingBC: false,\n"
+                        "        callOnC: s.callOnC,\n"
+                        "        calleeActivated: s.calleeActivated || dp.cdpActivateCallee,",
+                        "def protocolStep_drainBC(s: WiringCfaState): WiringCfaState\n"
+                        "    requires s.pendingBC\n"
+                        "= {\n"
+                        "    let dp = cfaPlanCallDispatch(s.callOnC, s.calleeActivated, false, false, false);\n"
+                        "    WiringCfaState {\n"
+                        "        edgeAB: s.edgeAB,\n"
+                        "        edgeBC: s.edgeBC,\n"
+                        "        tokInA: s.tokInA,\n"
+                        "        tokInB: s.tokInB,\n"
+                        "        tokInC: true,\n"
+                        "        pendingAB: s.pendingAB,\n"
+                        "        pendingBC: false,\n"
+                        "        callOnC: s.callOnC,\n"
+                        "        calleeActivated: s.calleeActivated,",
+                    ),
+                ],
             ),
             (
-                "cfa_drop_pending_call_on_drain_bc",
-                "    tokInC: true,\n    pendingAB: s.pendingAB,\n    pendingBC: false,\n    callOnC: s.callOnC,\n    calledFn: s.calledFn,\n    pendingCallC: cfaCallReplayPending(s.callOnC, true, s.calledFn, s.pendingCallC),",
-                "    tokInC: true,\n    pendingAB: s.pendingAB,\n    pendingBC: false,\n    callOnC: s.callOnC,\n    calledFn: s.calledFn,\n    pendingCallC: s.pendingCallC,",
-            ),
-            (
-                "cfa_drop_late_load_replay",
-                "    otherInLoaded: s.otherInLoaded || (s.kInField0 && cfaLoadShouldConnect(s.objInTuple, s.loadKey, s.field1Key)),",
-                "    otherInLoaded: s.otherInLoaded,",
-            ),
-            (
-                "cfa_conflate_tuple_field0_into_field1",
-                "    kInLoaded: s.kInLoaded || (s.kInField0 && cfaLoadShouldConnect(s.objInTuple, s.loadKey, s.field0Key)),",
-                "    kInLoaded: s.kInLoaded || s.kInField0,",
+                "wiring_cfa_fields_protocol",
+                repo_root / "verify" / "wiring_cfa_fields_protocol.sdr",
+                [
+                    (
+                        "cfa_drop_tuple_late_load_replay",
+                        "def protocolStep_registerTupleLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
+                        "    requires !s.tupleLoadReg\n"
+                        "= {\n"
+                        "    let plan = cfaPlanFieldEdge(if (s.tupleObjReady) 10 else -1, s.tupleKey1, 20, CfdLoad);",
+                        "def protocolStep_registerTupleLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
+                        "    requires !s.tupleLoadReg\n"
+                        "= {\n"
+                        "    let plan = cfaPlanFieldEdge(-1, s.tupleKey1, 20, CfdLoad);",
+                    ),
+                    (
+                        "cfa_conflate_tuple_field0_into_field1",
+                        "def protocolStep_registerTupleLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
+                        "    requires !s.tupleLoadReg\n"
+                        "= {\n"
+                        "    let plan = cfaPlanFieldEdge(if (s.tupleObjReady) 10 else -1, s.tupleKey1, 20, CfdLoad);",
+                        "def protocolStep_registerTupleLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
+                        "    requires !s.tupleLoadReg\n"
+                        "= {\n"
+                        "    let plan = cfaPlanFieldEdge(if (s.tupleObjReady) 10 else -1, s.tupleKey0, 20, CfdLoad);",
+                    ),
+                    (
+                        "cfa_drop_ctor_late_load_replay",
+                        "def protocolStep_registerCtorLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
+                        "    requires !s.ctorLoadReg\n"
+                        "= {\n"
+                        "    let plan = cfaPlanFieldEdge(if (s.ctorObjReady) 11 else -1, s.ctorKey1, 21, CfdLoad);",
+                        "def protocolStep_registerCtorLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
+                        "    requires !s.ctorLoadReg\n"
+                        "= {\n"
+                        "    let plan = cfaPlanFieldEdge(-1, s.ctorKey1, 21, CfdLoad);",
+                    ),
+                    (
+                        "cfa_conflate_ctor_field0_into_field1",
+                        "def protocolStep_registerCtorLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
+                        "    requires !s.ctorLoadReg\n"
+                        "= {\n"
+                        "    let plan = cfaPlanFieldEdge(if (s.ctorObjReady) 11 else -1, s.ctorKey1, 21, CfdLoad);",
+                        "def protocolStep_registerCtorLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
+                        "    requires !s.ctorLoadReg\n"
+                        "= {\n"
+                        "    let plan = cfaPlanFieldEdge(if (s.ctorObjReady) 11 else -1, s.ctorKey0, 21, CfdLoad);",
+                    ),
+                ],
             ),
         ]
-        # Note: use the exact `otherInField1` line for `cfa_drop_late_load_replay`
-        cfa_proto_mutants[2] = (
-            "cfa_drop_late_load_replay",
-            "    otherInLoaded: s.otherInLoaded || (s.otherInField1 && cfaLoadShouldConnect(s.objInTuple, s.loadKey, s.field1Key)),",
-            "    otherInLoaded: s.otherInLoaded,",
-        )
-        for mname, old_s, new_s in cfa_proto_mutants:
-            assert old_s in cfa_proto_base, f"CFA protocol mutant anchor not found for {mname}"
-            mp = tmp / f"{mname}.sdr"
-            mp.write_text(cfa_proto_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
-            rm = run([
-                sidra, "verify", "--no-project", "--no-cache",
-                "--src-root", str(repo_root / "src"),
-                "--protocol", "--induction", "--no-vacuity",
-                "--json", "--solver", z3_bin, str(mp),
-            ])
-            assert rm.returncode == 1, f"CFA protocol mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-            dm = json.loads(rm.stdout)
-            assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
-                "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
-            ), (mname, dm)
-        print(f"PASS [d1_whole_repo_auto_verify]: {total_vk_proved} obligations proved automatically across src/ ({repo_json['functions']} kernels) + tools/ir_stack_verify ({tv_wired_json['functions']} kernels, 0 orphans) + 3 inductive protocols ({len(proto_mutants) + len(tv_proto_mutants) + len(cfa_proto_mutants)} protocol mutants + {len(kernel_mutants)} kernel-strength mutants)")
+        total_cfa_mutants = 0
+        for c_name, c_path, c_mutants in cfa_proto_specs:
+            assert c_path.exists(), f"Missing {c_path}"
+            for extra_flags, expect_vac in [
+                (["--no-vacuity"], False),
+                ([], True),
+            ]:
+                r_cfap = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root / "src"),
+                    "--protocol", "--induction", *extra_flags,
+                    "--json", "--solver", z3_bin, str(c_path),
+                ])
+                assert r_cfap.returncode == 0, f"D1 {c_name} verify failed ({extra_flags}):\n{r_cfap.stdout}\n{r_cfap.stderr}"
+                cfap_json = json.loads(r_cfap.stdout)
+                assert cfap_json["ok"] is True and cfap_json["failed"] == 0 and cfap_json["unknown"] == 0, cfap_json
+                assert cfap_json["obligations"][0]["reason"] == "protocol_proved_inductive", cfap_json
+                assert cfap_json["vacuity_checked"] is expect_vac and cfap_json["vacuous_actions"] == [], cfap_json
+            c_base = c_path.read_text(encoding="utf-8")
+            for mname, old_s, new_s in c_mutants:
+                assert old_s in c_base, f"{c_name} mutant anchor not found for {mname}"
+                mp = tmp / f"{mname}.sdr"
+                mp.write_text(c_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+                rm = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root / "src"),
+                    "--protocol", "--induction", "--no-vacuity",
+                    "--json", "--solver", z3_bin, str(mp),
+                ])
+                assert rm.returncode == 1, f"{c_name} mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+                dm = json.loads(rm.stdout)
+                assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
+                    "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
+                ), (mname, dm)
+                total_cfa_mutants += 1
+        print(f"PASS [d1_whole_repo_auto_verify]: {total_vk_proved} obligations proved automatically across src/ ({repo_json['functions']} kernels) + tools/ir_stack_verify ({tv_wired_json['functions']} kernels, 0 orphans) + conc.sdr + 6 inductive protocols ({len(proto_mutants) + len(tv_proto_mutants) + total_w5a_mutants + total_cfa_mutants} protocol mutants + {len(kernel_mutants)} kernel-strength mutants)")
 
 
 def _run_d3_d4(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
@@ -14349,6 +14457,44 @@ def main(): Void = ()
         r_cn = run([sidra, "verify", "--no-cache", "--check-wired", "--json", "--solver", z3_bin, "."], cwd=cls_nm_p)
         assert r_cn.returncode == 0, f"worker.closureCaller -> worker.closureKernel misclassified as same-origin:\n{r_cn.stdout}\n{r_cn.stderr}"
         assert json.loads(r_cn.stdout)["orphans"] == 0, r_cn.stdout
+
+        # 8d) External production directory `tools/` containing `tools/main.sdr` preserves `$root.main` entry identity
+        #     AND project package graph (`use pkg.lib.helper`), while still scanning unimported sibling modules (R2 P1-1)
+        tools_p = tmp / "ext_tools_proj"
+        (tools_p / "src").mkdir(parents=True)
+        (tools_p / "tools").mkdir(parents=True)
+        (tools_p / "sidra.toml").write_text('name = "ext_tools_proj"\nversion = "0.1.0"\n', encoding="utf-8")
+        (tools_p / "src" / "lib.sdr").write_text(
+            "pub def helper(x: Int): Int = x + 1\n",
+            encoding="utf-8",
+        )
+        (tools_p / "tools" / "main.sdr").write_text(
+            "use ext_tools_proj.lib.helper\n"
+            "verified def toolK(x: Int): Int\n"
+            "    ensures r -> r == x + 1\n"
+            "= x + 1\n"
+            "def main(): Void = { let _ = helper(toolK(1)); () }\n",
+            encoding="utf-8",
+        )
+        for tools_arg in ("tools", "tools/main.sdr"):
+            r_tl = run([sidra, "verify", "--no-cache", "--check-wired", "--json", "--solver", z3_bin, tools_arg], cwd=tools_p)
+            assert r_tl.returncode == 0, (tools_arg, r_tl.stdout, r_tl.stderr)
+            d_tl = json.loads(r_tl.stdout)
+            assert d_tl["ok"] is True and d_tl["orphans"] == 0 and d_tl["functions"] == 1, (tools_arg, d_tl)
+        # Adding an unimported sibling `tools/unused.sdr` with an orphan kernel must be caught by `tools`
+        # while `tools/main.sdr`'s own `toolK` stays wired via `$root.main`!
+        (tools_p / "tools" / "unused.sdr").write_text(
+            "pub verified def toolOrphan(x: Int): Int\n"
+            "    ensures r -> r == x\n"
+            "= x\n",
+            encoding="utf-8",
+        )
+        r_tl_dir2 = run([sidra, "verify", "--no-cache", "--check-wired", "--json", "--solver", z3_bin, "tools"], cwd=tools_p)
+        assert r_tl_dir2.returncode == 1, (r_tl_dir2.stdout, r_tl_dir2.stderr)
+        d_tl_dir2 = json.loads(r_tl_dir2.stdout)
+        assert [n.rsplit(".", 1)[-1] for n in d_tl_dir2["orphan_kernels"]] == ["toolOrphan"], d_tl_dir2
+        r_tl_file2 = run([sidra, "verify", "--no-cache", "--check-wired", "--json", "--solver", z3_bin, "tools/main.sdr"], cwd=tools_p)
+        assert r_tl_file2.returncode == 0 and json.loads(r_tl_file2.stdout)["orphans"] == 0, r_tl_file2.stdout
 
         # 9) Library mode `--allow-pub-unwired`: unified root & exemption semantics for `sample.sdr` vs `one.sdr` (R2 P1-2)
         #    and attached private kernel in `sample.sdr` must NOT be promoted to root

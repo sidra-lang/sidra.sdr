@@ -42,20 +42,21 @@ use verify.wiring.kernels.{
     WiredVerdict, WiredOrphan,
     WiringVarKind, WvLocal, WvGlobalVal, WvGlobalFn, WvNone,
     AllowUnwiredRes, AurNoMatch, AurUnique, AurAmbiguous,
+    CfaFieldDir, CfdLoad, CfdStore,
+    CfaFieldEdgePlan, CfaTokEnqueuePlan, CfaCallDispatchPlan,
     verifyCheckWiredModeConflict,
     verifyPickLongestRootMatch,
     verifyRelStartForTestCheck,
     verifySegKindsIsTestPath,
     isProdWiringRoot,
     isProdWiringGlobalRoot,
-    isGenuineProdWiringEdge,
     decideVerifiedWiring,
     classifyWiringVarRef,
     classifyAllowUnwiredResolution,
     cfaAdtTypeMayContainFn,
-    cfaEdgeReplayPending,
-    cfaCallReplayPending,
-    cfaLoadShouldConnect,
+    cfaPlanFieldEdge,
+    cfaPlanTokEnqueue,
+    cfaPlanCallDispatch,
     cfaFieldKeyElem,
     cfaFieldKeyTuple,
     cfaFieldKeyCtor
@@ -402,22 +403,15 @@ def cfaTokKey(nodeId: Int, tok: CfaToken): String = match tok {
     TokObj(oid) -> "O:" + intToStr(nodeId) + ":" + intToStr(oid),
 }
 
-def cfaEnqueueTok(st: CfaState, nodeId: Int, tok: CfaToken): Void =
-    if (nodeId >= 0) {
-        let tk = cfaTokKey(nodeId, tok);
-        if (!mapContains(st.cfaTokSeen, tk)) {
-            mapInsert(st.cfaTokSeen, tk, true);
-            st.cfaTokWork <- Cons((nodeId, tok), @st.cfaTokWork)
-        }
+def cfaEnqueueTok(st: CfaState, nodeId: Int, tok: CfaToken): Void = {
+    let tk = cfaTokKey(nodeId, tok);
+    let alreadySeen = if (nodeId >= 0) mapContains(st.cfaTokSeen, tk) else true;
+    let plan = cfaPlanTokEnqueue(nodeId, alreadySeen);
+    if (plan.cepShouldEnqueue) {
+        mapInsert(st.cfaTokSeen, tk, true);
+        st.cfaTokWork <- Cons((plan.cepDstNode, tok), @st.cfaTokWork)
     }
-
-def cfaReplayEdgeTok(st: CfaState, dst: Int, tok: CfaToken): Void =
-    if (dst >= 0) {
-        let dstHas = mapContains(st.cfaTokSeen, cfaTokKey(dst, tok));
-        if (cfaEdgeReplayPending(true, true, dstHas, false)) {
-            cfaEnqueueTok(st, dst, tok)
-        }
-    }
+}
 
 def cfaAddFlow(st: CfaState, src: Int, dst: Int): Void =
     if (src >= 0 && dst >= 0 && src != dst) {
@@ -426,8 +420,18 @@ def cfaAddFlow(st: CfaState, src: Int, dst: Int): Void =
             mapInsert(st.cfaEdgeSeen, ek, true);
             let prev = vecGetOr(st.cfaOutEdges, src, Nil);
             vecSet(st.cfaOutEdges, src, Cons(dst, prev));
-            forEach(vecGetOr(st.cfaFnToks, src, Nil), fnNm -> cfaReplayEdgeTok(st, dst, TokFn(fnNm)));
-            forEach(vecGetOr(st.cfaObjToks, src, Nil), oid -> cfaReplayEdgeTok(st, dst, TokObj(oid)))
+            forEach(vecGetOr(st.cfaFnToks, src, Nil), fnNm -> cfaEnqueueTok(st, dst, TokFn(fnNm)));
+            forEach(vecGetOr(st.cfaObjToks, src, Nil), oid -> cfaEnqueueTok(st, dst, TokObj(oid)))
+        }
+    }
+
+/// Execute a verified `CfaFieldEdgePlan` verbatim without re-selecting object or field keys.
+def cfaExecFieldEdgePlan(st: CfaState, plan: CfaFieldEdgePlan): Void =
+    if (plan.cfpValid) {
+        let slotNode = cfaFieldNode(st, plan.cfpObjId, plan.cfpFieldKey);
+        match plan.cfpDir {
+            CfdLoad -> cfaAddFlow(st, slotNode, plan.cfpPeerNode),
+            CfdStore -> cfaAddFlow(st, plan.cfpPeerNode, slotNode),
         }
     }
 
@@ -437,9 +441,7 @@ def cfaAddLoad(st: CfaState, srcObjNode: Int, fieldKey: Int, dstNode: Int): Void
         let prev = vecGetOr(st.cfaLoads, srcObjNode, Nil);
         vecSet(st.cfaLoads, srcObjNode, Cons(rule, prev));
         forEach(vecGetOr(st.cfaObjToks, srcObjNode, Nil), oid ->
-            if (cfaLoadShouldConnect(true, fieldKey, fieldKey)) {
-                cfaAddFlow(st, cfaFieldNode(st, oid, fieldKey), dstNode)
-            }
+            cfaExecFieldEdgePlan(st, cfaPlanFieldEdge(oid, fieldKey, dstNode, CfdLoad))
         )
     }
 
@@ -449,9 +451,7 @@ def cfaAddStore(st: CfaState, dstObjNode: Int, fieldKey: Int, valNode: Int): Voi
         let prev = vecGetOr(st.cfaStores, dstObjNode, Nil);
         vecSet(st.cfaStores, dstObjNode, Cons(rule, prev));
         forEach(vecGetOr(st.cfaObjToks, dstObjNode, Nil), oid ->
-            if (cfaLoadShouldConnect(true, fieldKey, fieldKey)) {
-                cfaAddFlow(st, valNode, cfaFieldNode(st, oid, fieldKey))
-            }
+            cfaExecFieldEdgePlan(st, cfaPlanFieldEdge(oid, fieldKey, valNode, CfdStore))
         )
     }
 
@@ -460,22 +460,6 @@ def cfaFnOrigOf(st: CfaState, nm: String): String =
         Some(o) -> o,
         None -> nm,
     }
-
-def cfaRecordCallerEdge(st: CfaState, callerFn: String, calleeFn: String): Void = {
-    let callerOrig = cfaFnOrigOf(st, callerFn);
-    let calleeOrig = cfaFnOrigOf(st, calleeFn);
-    let sameOrig = callerOrig == calleeOrig;
-    let callerIsTest = mapContains(st.cfaFnIsTest, callerFn);
-    let callerIsInv = isTypeInvFnName(callerFn);
-    if (isGenuineProdWiringEdge(sameOrig, callerIsTest, callerIsInv)) {
-        let ck = calleeFn + "<-" + callerOrig;
-        if (!mapContains(st.cfaGenuineCallerSeen, ck)) {
-            mapInsert(st.cfaGenuineCallerSeen, ck, true);
-            let prev = match mapGet(st.cfaGenuineCallerCount, calleeFn) { Some(c) -> c, None -> 0 };
-            mapInsert(st.cfaGenuineCallerCount, calleeFn, prev + 1)
-        }
-    }
-}
 
 def cfaActivateFn(st: CfaState, fnNm: String): Void =
     if (mapContains(st.cfaProg.coreFns, fnNm) && !mapContains(st.cfaActivatedFns, fnNm)) {
@@ -529,14 +513,34 @@ def cfaWireCallArgs(st: CfaState, argNodes: List Int, paramNodes: List Int): Voi
     }
 }
 
-def cfaDispatchCallee(st: CfaState, callerFn: String, calleeFn: String, argNodes: List Int, resNode: Int): Void =
-    if (mapContains(st.cfaProg.coreFns, calleeFn)) {
-        cfaRecordCallerEdge(st, callerFn, calleeFn);
-        cfaActivateFn(st, calleeFn);
+def cfaDispatchCallee(st: CfaState, callerFn: String, calleeFn: String, argNodes: List Int, resNode: Int): Void = {
+    let callerOrig = cfaFnOrigOf(st, callerFn);
+    let calleeOrig = cfaFnOrigOf(st, calleeFn);
+    let plan = cfaPlanCallDispatch(
+        mapContains(st.cfaProg.coreFns, calleeFn),
+        mapContains(st.cfaActivatedFns, calleeFn),
+        callerOrig == calleeOrig,
+        mapContains(st.cfaFnIsTest, callerFn),
+        isTypeInvFnName(callerFn)
+    );
+    if (plan.cdpRecordCallerEdge) {
+        let ck = calleeFn + "<-" + callerOrig;
+        if (!mapContains(st.cfaGenuineCallerSeen, ck)) {
+            mapInsert(st.cfaGenuineCallerSeen, ck, true);
+            let prev = match mapGet(st.cfaGenuineCallerCount, calleeFn) { Some(c) -> c, None -> 0 };
+            mapInsert(st.cfaGenuineCallerCount, calleeFn, prev + 1)
+        }
+    };
+    if (plan.cdpActivateCallee) {
+        mapInsert(st.cfaActivatedFns, calleeFn, true);
+        st.cfaFnWork <- Cons(calleeFn, @st.cfaFnWork)
+    };
+    if (plan.cdpValidCallee) {
         let (pNodes, _, retN) = cfaEnsureFnSigNodes(st, calleeFn);
         cfaWireCallArgs(st, argNodes, pNodes);
         cfaAddFlow(st, retN, resNode)
     }
+}
 
 def cfaAddCall(st: CfaState, callerFn: String, calleeNode: Int, argNodes: List Int, resNode: Int): Void =
     if (calleeNode >= 0) {
@@ -544,9 +548,7 @@ def cfaAddCall(st: CfaState, callerFn: String, calleeNode: Int, argNodes: List I
         let prev = vecGetOr(st.cfaCalls, calleeNode, Nil);
         vecSet(st.cfaCalls, calleeNode, Cons(rule, prev));
         forEach(vecGetOr(st.cfaFnToks, calleeNode, Nil), fnNm ->
-            if (cfaCallReplayPending(true, true, false, false)) {
-                cfaDispatchCallee(st, callerFn, fnNm, argNodes, resNode)
-            }
+            cfaDispatchCallee(st, callerFn, fnNm, argNodes, resNode)
         )
     }
 
@@ -1028,26 +1030,20 @@ def cfaPumpWorklists(st: CfaState): Void = {
                         TokFn(fnNm) -> {
                             let prev = vecGetOr(st.cfaFnToks, nodeId, Nil);
                             vecSet(st.cfaFnToks, nodeId, Cons(fnNm, prev));
-                            forEach(vecGetOr(st.cfaOutEdges, nodeId, Nil), dst -> cfaReplayEdgeTok(st, dst, tok));
+                            forEach(vecGetOr(st.cfaOutEdges, nodeId, Nil), dst -> cfaEnqueueTok(st, dst, tok));
                             forEach(vecGetOr(st.cfaCalls, nodeId, Nil), (cr: CfaCallRule) ->
-                                if (cfaCallReplayPending(true, true, false, false)) {
-                                    cfaDispatchCallee(st, cr.ccrCallerFn, fnNm, cr.ccrArgNodes, cr.ccrResNode)
-                                }
+                                cfaDispatchCallee(st, cr.ccrCallerFn, fnNm, cr.ccrArgNodes, cr.ccrResNode)
                             )
                         },
                         TokObj(oid) -> {
                             let prev = vecGetOr(st.cfaObjToks, nodeId, Nil);
                             vecSet(st.cfaObjToks, nodeId, Cons(oid, prev));
-                            forEach(vecGetOr(st.cfaOutEdges, nodeId, Nil), dst -> cfaReplayEdgeTok(st, dst, tok));
+                            forEach(vecGetOr(st.cfaOutEdges, nodeId, Nil), dst -> cfaEnqueueTok(st, dst, tok));
                             forEach(vecGetOr(st.cfaLoads, nodeId, Nil), (lr: CfaLoadRule) ->
-                                if (cfaLoadShouldConnect(true, lr.clrFieldKey, lr.clrFieldKey)) {
-                                    cfaAddFlow(st, cfaFieldNode(st, oid, lr.clrFieldKey), lr.clrDstNode)
-                                }
+                                cfaExecFieldEdgePlan(st, cfaPlanFieldEdge(oid, lr.clrFieldKey, lr.clrDstNode, CfdLoad))
                             );
                             forEach(vecGetOr(st.cfaStores, nodeId, Nil), (sr: CfaStoreRule) ->
-                                if (cfaLoadShouldConnect(true, sr.csrFieldKey, sr.csrFieldKey)) {
-                                    cfaAddFlow(st, sr.csrValNode, cfaFieldNode(st, oid, sr.csrFieldKey))
-                                }
+                                cfaExecFieldEdgePlan(st, cfaPlanFieldEdge(oid, sr.csrFieldKey, sr.csrValNode, CfdStore))
                             )
                         },
                     }
