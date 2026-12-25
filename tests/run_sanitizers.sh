@@ -4,7 +4,7 @@
 # Verifies both `runtime/` C sources AND compiler-emitted LLVM IR (`sidra -e`) under:
 # 1. AddressSanitizer + UndefinedBehaviorSanitizer (`-fsanitize=address,undefined`)
 #    with aggressive generational GC (`SIDRA_GC_HEAP_WORDS=4096`), ForeignPtr cleanups,
-#    ScopedPtr/Arena zero-copy FFI borrows, >4KB large objects, and shadowed Cell write barriers.
+#    local Ptr / stackBytes zero-copy FFI borrows, >4KB large objects, and shadowed Cell write barriers.
 # 2. ThreadSanitizer (`-fsanitize=thread`)
 #    with concurrent `Task` work-helping, `MVar`, bounded/unbounded `Chan`, `!Send` `Actor`,
 #    `parTabulate` pointer-array writes, and high-frequency STW Minor/Major GC collections.
@@ -165,7 +165,7 @@ use sys.ffi.{foreignAlloc, withForeign, withStack, writeI32Le}
 extern "gc_collect_major" def gcCollectMajor(): Void
 extern "gc_trim" def gcTrim(): Void
 extern "gc_set_mem_limit" def gcSetMemLimit(bytes: Int): Void
-extern noalloc "san_sum_i32" def c_sum_i32(p: ScopedPtr, n: Int): Int
+extern noalloc "san_sum_i32" def c_sum_i32(p: local Ptr, n: Int): Int
 
 data Tree {
     Leaf(String),

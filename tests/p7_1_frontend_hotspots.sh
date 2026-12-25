@@ -29,7 +29,7 @@ assert_check_fails() {
     esac
 }
 
-# 1. Nested multi-layer lambda captures (!NoScoped, !Send, shadowing across let/match/for, contract pause, late unification)
+# 1. Nested multi-layer lambda captures (`local`, `!Send`, shadowing across let/match/for, contract pause, late unification)
 cat > "$TMP_DIR/nested_capture_ok.sdr" << 'EOF'
 use std.str.intToStr
 use std.option.{Option, Some, None}
@@ -137,13 +137,13 @@ def main(): Void =
         ()
     })
 EOF
-assert_check_fails "p7_1_neg_scoped_nested_spawn" "$TMP_DIR/neg_scoped_spawn.sdr" "violates superclass 'NoScoped'"
+assert_check_fails "p7_1_neg_scoped_nested_spawn" "$TMP_DIR/neg_scoped_spawn.sdr" "Send"
 
 cat > "$TMP_DIR/neg_late_scoped_unify.sdr" << 'EOF'
 use std.conc.{spawn, await}
 use sys.ffi.{withStack, writeI64Le, readI64Le}
 
-def takeScoped(p: ScopedPtr): Int = readI64Le(p, 0)
+def takeScoped(p: local Ptr): Int = readI64Le(p, 0)
 
 def main(): Void =
     withStack(8, sp -> {
@@ -160,7 +160,7 @@ def main(): Void =
         ()
     })
 EOF
-assert_check_fails "p7_1_neg_late_scoped_unify" "$TMP_DIR/neg_late_scoped_unify.sdr" "violates superclass 'NoScoped'"
+assert_check_fails "p7_1_neg_late_scoped_unify" "$TMP_DIR/neg_late_scoped_unify.sdr" "Send"
 
 cat > "$TMP_DIR/neg_cell_spawn.sdr" << 'EOF'
 use std.conc.{spawn, await}
@@ -201,7 +201,7 @@ cat > "$TMP_DIR/noscoped_main.sdr" << 'EOF'
 use std.str.intToStr
 
 def someTaintedValue: Cell Int = cell 7
-def (NoScoped a) => main(): Void = {
+def (Send a) => main(): Void = {
     someTaintedValue <- 42;
     printLn(intToStr(@someTaintedValue))
 }
@@ -210,7 +210,7 @@ EOF
 "$SIDRA_BIN" --no-project -O2 "$TMP_DIR/noscoped_main.sdr" -o "$TMP_DIR/noscoped_main$EXE_EXT"
 assert_eq "p7_1_noscoped_main_erased_norm" "42" "$("$TMP_DIR/noscoped_main$EXE_EXT")"
 
-# 2. Cross-def $rig_ restoration + Pass 7 baseMap final scheme write-back (forward ref + NoScoped + .sdri warm check)
+# 2. Cross-def $rig_ restoration + Pass 7 baseMap final scheme write-back (forward ref + Send + .sdri warm check)
 cat > "$TMP_DIR/rig_cross_def.sdr" << 'EOF'
 use std.str.intToStr
 
@@ -248,7 +248,7 @@ EOF
 cat > "$TMP_DIR/sdri_base_proj/src/defs.sdr" << 'EOF'
 pub def first = later()
 pub def later() = 1
-pub def (NoScoped a) => gen(y: a): a = y
+pub def (Send a) => gen(y: a): a = y
 EOF
 cat > "$TMP_DIR/sdri_base_proj/src/main.sdr" << 'EOF'
 use std.str.intToStr

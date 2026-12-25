@@ -298,7 +298,8 @@ assert_check_err "neg_send_cell_write_local" "$TMP_DIR/neg_send_cell_write_local
 
 # 2.9 Explicit constrained rigid capability c cannot flow to ->[Send]
 cat > "$TMP_DIR/neg_rigid_cap_to_send.sdr" << 'EOF'
-def (NoScoped c) => bad(f: () ->[c] Int): () ->[Send] Int = f
+pub auto concept Pod a {}
+def (Pod c) => bad(f: () ->[c] Int): () ->[Send] Int = f
 def main(): Void = ()
 EOF
 assert_check_err "neg_rigid_cap_to_send" "$TMP_DIR/neg_rigid_cap_to_send.sdr" "Unsatisfied constraint 'Send'"
@@ -593,7 +594,7 @@ EOF
 assert_check_err "neg_immarray_weak_to_strong" "$TMP_DIR/neg_immarray_weak_to_strong.sdr" "No instance of 'Send'"
 
 # ============================================================================
-# 4. ScopedPtr Escape Rejection through Directional Flow
+# 4. local Ptr Escape Rejection through Directional Flow
 # ============================================================================
 cat > "$TMP_DIR/neg_scoped_if.sdr" << 'EOF'
 use sys.ffi.{withStack, readI64Le}
@@ -601,7 +602,7 @@ def bad(cond: Bool, sendFn: () ->[Send] Int): () -> Int =
     withStack(8, p -> if (cond) sendFn else () -> readI64Le(p, 0))
 def main(): Void = ()
 EOF
-assert_check_err "neg_scoped_if" "$TMP_DIR/neg_scoped_if.sdr" "NoScoped"
+assert_check_err "neg_scoped_if" "$TMP_DIR/neg_scoped_if.sdr" "local"
 
 cat > "$TMP_DIR/neg_scoped_slot.sdr" << 'EOF'
 use sys.ffi.{withStack, readI64Le}
@@ -614,7 +615,7 @@ def bad(): Void = {
 }
 def main(): Void = ()
 EOF
-assert_check_err "neg_scoped_slot" "$TMP_DIR/neg_scoped_slot.sdr" "NoScoped"
+assert_check_err "neg_scoped_slot" "$TMP_DIR/neg_scoped_slot.sdr" "local"
 
 cat > "$TMP_DIR/neg_scoped_modeadt.sdr" << 'EOF'
 use sys.ffi.{withStack, readI64Le}
@@ -623,7 +624,7 @@ def bad(): Handler =
     withStack(8, p -> Handler { run: () -> readI64Le(p, 0), aux: () -> 1 })
 def main(): Void = ()
 EOF
-assert_check_err "neg_scoped_modeadt" "$TMP_DIR/neg_scoped_modeadt.sdr" "NoScoped"
+assert_check_err "neg_scoped_modeadt" "$TMP_DIR/neg_scoped_modeadt.sdr" "local"
 
 # ============================================================================
 # 5. Declaration-Order Independence (forward ADT references in both orders)
@@ -4164,7 +4165,7 @@ PASS=$((PASS + 1))
 fi
 
 if [ "$SIDRA_TEST_PART" = "all" ]; then
-    echo "PASS [auto_concept_step2]: all $PASS checks passed (directional capability flow, ADT variance, strong->weak E2E, weak->strong rejection, invariant containers, contravariance, ScopedPtr escape, decl-order independence, cross-module .sdri, SIDRA_JOBS=1/4 parity & Astra R1/R2/R3/R4/R5/R6/R7/R8 regressions)"
+    echo "PASS [auto_concept_step2]: all $PASS checks passed (directional capability flow, ADT variance, strong->weak E2E, weak->strong rejection, invariant containers, contravariance, local escape, decl-order independence, cross-module .sdri, SIDRA_JOBS=1/4 parity & Astra R1/R2/R3/R4/R5/R6/R7/R8 regressions)"
 else
     echo "PASS [auto_concept_step2 part $SIDRA_TEST_PART/3]: all $PASS checks passed!"
 fi

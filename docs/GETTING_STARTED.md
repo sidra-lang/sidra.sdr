@@ -149,7 +149,7 @@ def parsePair(a: String, b: String): Result Int String = {
 - **Data parallelism**: `parTabulate(n, i -> i * i)` computes an `ImmArray Int` in parallel; the compiler statically verifies that the closure captures no `Cell`/`MutArray` (`$Shared`) and the result type is `Send`.
 - **Actors**: `Actor s` encapsulates `!Send` mutable state `s` behind a sequential mailbox, while `Actor s` itself is `Send`.
 
-### Zero-Copy Scoped FFI (`ForeignPtr` & `ScopedPtr`)
+### Zero-Copy Scoped FFI (`ForeignPtr` & `local Ptr`)
 
 ```sidra
 use sys.ffi.{foreignAlloc, withForeign, setByte, byteAt}
@@ -163,7 +163,7 @@ def readHeader(): Int = {
 }
 ```
 
-The compiler prevents `p: ScopedPtr` or a `!NoScoped` closure from escaping `withForeign`.
+The compiler prevents `p: local Ptr` or a `->[local]` closure capturing it from escaping `withForeign`.
 
 ---
 

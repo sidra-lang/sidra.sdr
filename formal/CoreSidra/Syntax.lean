@@ -65,7 +65,6 @@ inductive Ty where
   | char : Ty
   | str : Ty
   | ptr : Ty
-  | scopedPtr : Ty
   | foreignPtr : Ty
   | atomicInt : Ty
   | tuple : List Ty → Ty

@@ -2035,7 +2035,7 @@ def main() -> int:
             f"expected hover with `(KnownLabel l)` and no `$builtin.` leak, got: {hov_kl}"
         )
 
-        # (aa2) LSP hover on arrow capability constraints (`->[Pod]`, `->[Send, NoScoped]`, `(Pod c) => ... ->[c]`)
+        # (aa2) LSP hover on arrow capability constraints (`->[Pod]`, `->[Send, Pod]`, `(Pod c) => ... ->[c]`)
         #       must preserve capability annotations on both declarations and call sites (PR #229 P2-1).
         aa2_dir = root / "arrow_cap_hover_lsp"
         aa2_dir.mkdir(parents=True)
@@ -2043,7 +2043,7 @@ def main() -> int:
         aa2_src = (
             "pub auto concept Pod a {}\n"
             "pub def run(f: Int ->[Pod] Int): Int = f(1)\n"
-            "pub def runBoth(f: Int ->[Send, NoScoped] Int): Int = f(1)\n"
+            "pub def runBoth(f: Int ->[Send, Pod] Int): Int = f(1)\n"
             "pub def (Pod c) => runPoly(f: Int ->[c] Int): Int = f(1)\n"
             "def main(): Void = { let _ = run(x -> x); let _ = runBoth(x -> x); let _ = runPoly(x -> x); () }\n"
         )
@@ -2070,8 +2070,8 @@ def main() -> int:
             "position": {"line": 2, "character": aa2_lines[2].index("runBoth")},
         })
         hov_both_text = str(((hov_both_decl.get("result") or {}).get("contents") or ""))
-        assert "->[" in hov_both_text and "Send" in hov_both_text and "NoScoped" in hov_both_text, (
-            f"expected `->[Send, NoScoped]` on runBoth hover, got: {hov_both_decl}"
+        assert "->[" in hov_both_text and "Send" in hov_both_text and "Pod" in hov_both_text, (
+            f"expected `->[Send, Pod]` on runBoth hover, got: {hov_both_decl}"
         )
         hov_poly_decl = client.request("textDocument/hover", {
             "textDocument": {"uri": aa2_uri},

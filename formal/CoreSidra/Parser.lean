@@ -144,7 +144,6 @@ private partial def parseTyWithInt32 (int32Ty : Ty) : SExpr → Except String Ty
   | .atom "char" => .ok .char
   | .atom "str" => .ok .str
   | .atom "ptr" => .ok .ptr
-  | .atom "scoped-ptr" => .ok .scopedPtr
   | .atom "foreign-ptr" => .ok .foreignPtr
   | .atom "atomic-int" => .ok .atomicInt
   | .atom "cancel" => .ok .atomicInt

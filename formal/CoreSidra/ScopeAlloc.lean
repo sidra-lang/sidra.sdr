@@ -23,7 +23,7 @@ mutual
 /-- Monomorphic element types that may have GC pointer slots. An ADT's
     exact representation is decided later by native code generation. -/
 def arrayPointerCandidate : Ty → Bool
-  | .void | .bool | .char | .int | .int64 | .float | .float32 | .scopedPtr => false
+  | .void | .bool | .char | .int | .int64 | .float | .float32 => false
   | .tuple fields => arrayPointerFields fields
   | _ => true
 

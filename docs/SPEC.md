@@ -31,8 +31,8 @@
 Sidra is built around five core invariants:
 
 1. **ML Expressiveness with Practical Mutability**: Full Hindley-Milner type inference, algebraic data types (ADTs), exhaustive pattern matching, and open Concepts/Instances, paired with explicit `Cell a` / `MutArray a` mutability and C-style `while` loops.
-2. **Compile-Time Data-Race Freedom & User Auto Concepts**: User-extensible zero-method `auto concept`s with structural coinduction, negative instances (`instance !P T`), and closure capture capability variables `c` with `Cap(c, T)` (`a ->[P] b`) generalize `Send` and `NoScoped` into ordinary prelude declarations, preventing unsynchronized shared mutable state across threads while allowing `Actor s` to encapsulate `!Send` local state safely.
-3. **Zero-Copy Scoped Regions**: `ForeignPtr` and `ScopedPtr` provide deterministic, zero-copy FFI/stack-scratch access whose lifetimes are enforced statically via the prelude `NoScoped` auto concept and `Cap(c, T)` closure capture constraints.
+2. **Compile-Time Data-Race Freedom & User Auto Concepts**: User-extensible zero-method `auto concept`s with structural coinduction, negative instances (`instance !P T`), and closure capture mode variables `c` with `Cap(c, T)` (`a ->[P] b`) generalize `Send` into ordinary prelude declarations (`Send => global`), preventing unsynchronized shared mutable state across threads while allowing `Actor s` to encapsulate `!Send` global state safely.
+3. **Zero-Copy Scoped Regions & Deterministic Stack Allocation**: `ForeignPtr` and erased `local` modes (`local Ptr`, `local stackBytes`, `local cell`, `local[m] T`, `->[local]`) provide deterministic, zero-copy FFI/stack-scratch access whose lexical region lifetimes are enforced statically via the 2-axis mode lattice (`Send × local`) and `Cap(c, T)` closure capture constraints.
 4. **Low-Overhead Generational Runtime + Escape Analysis**: A 2-phase interprocedural escape analyzer promotes non-escaping `Cell`s to the stack; escaping heap objects use a generational bitmap GC (256 KB thread-local nursery + 31 size classes) with exact 40-bit pointer masks.
 5. **Zero-Server Decentralized Packages**: Dependencies are addressed directly by Git URL (or `$SIDRA_INDEX` short names), resolved deterministically with Minimal Version Selection (MVS), and pinned by SHA-256 in `sidra.lock`.
 
@@ -189,7 +189,7 @@ Sidra supports two execution forms:
 - **Scalars**: `Int` (64-bit signed integer; `type Int64 = Int`), `Int32` (32-bit signed C ABI integer), `Float` (IEEE 754 `f64`), `Float32` (`f32`), `Bool`, `Char`, `String`, `Void` (`()`), plus `--freestanding`-only `UInt16` (16-bit unsigned integer).
 - **Prelude ADTs & Containers**: `Option a` (`Some(v)`, `None`), `Result a e` (`Ok(v)`, `Err(e)`), `List a` (`Nil`, `Cons(a, List a)`), `Cell a`, `MutArray a`, `ImmArray a`.
 - **Hardware Vectors**: `Simd n e` (128-bit & 256-bit portable SIMD vectors via `std.simd`).
-- **FFI & Regions**: `Ptr` (strictly non-null; nullable C `void*` uses zero-cost `Option Ptr`), `ForeignPtr`, `ScopedPtr`, `GCHandle a`, `CFnPtr a`.
+- **FFI & Regions**: `Ptr` (strictly non-null; nullable C `void*` uses zero-cost `Option Ptr`; borrowed/stack views use `local Ptr` / `local[m] Ptr`), `ForeignPtr`, `GCHandle a`, `CFnPtr a`.
 - **Concurrency**: `AtomicInt`, `MVar a`, `Chan a`, `Task a`, `Actor s`.
 - **Generic Representation**: `Unit`, `Field l a`, `Ctor l a`, `Datatype l a`, `CStruct l a`, `Proxy a`, `Prod a b`, `Sum a b` (`InL`/`InR`).
 
@@ -257,23 +257,23 @@ Binary/unary operators desugar to open Concepts, allowing user types to overload
 - Arithmetic: 3-parameter functional-dependency `Add a b c | a b -> c` (`+`), `Sub a b c | a b -> c` (`-`), `Mul a b c | a b -> c` (`*`), `Div a b c | a b -> c` (`/`), plus single-parameter `Rem a` (`%`), `Neg a` (`neg`)
 - Bitwise: `BitAnd` (`&`), `BitOr` (`|`), `BitXor` (`^`), `BitNot` (`~`), `Shl` (`<<`), `Shr` (`>>`), `Ushr` (`>>>`)
 - Comparison: `Eq` (`==`), `Ord` (`compare`)
-- Auto Concepts (Prelude): `NoScoped a`, `(NoScoped a) => Send a`
+- Auto Concepts (Prelude): `Send a` (implies `global`: `Send => global`)
 
 ### 6.2.1 User-Defined `auto concept`s
 ```sidra
 pub auto concept Pod a {}
-pub auto concept (NoScoped a) => Send a {}
+pub auto concept Send a {}
 
 instance !Pod String
 instance !Send (Cell a)
-instance (NoScoped s) => Send (Actor s)
+instance Send (Actor s) // Actor state `s` must be global (non-`local`)
 ```
-- `auto` is contextual immediately before `concept`. An `auto concept` must have exactly one type parameter (kind `*` or `Cap`), zero methods, zero functional dependencies, and any superclasses must also be `auto concept`s applied to the same parameter. Built-in prelude concepts (`Send`, `NoScoped`, operator concepts, `Eq`, `Ord`) cannot be redefined in the root module.
-- **Structural coinduction & precedence**: Explicit positive/negative instances are checked first for all concrete types (ADTs, tuples, function types, and `Void`), including superclass obligations under concrete substitution. When no explicit instance matches, types with generic parameters that can unify with a specialized instance of the concept (or its superclasses) retain the obligation until instantiated; otherwise, ADTs (including recursive and mutually recursive ADTs via cycle detection), tuples, and function arrows (`TyArr` via capture capability `c`) satisfy `P` coinductively from their fields/elements/captures.
-- **Given structural entailment & explicit expansion limit**: When a function's `given` constraints include an `auto concept` assumption `P T` mentioning a capability variable `c` with wanted `Cap(c, U)` obligations, the solver evaluates exact substituted and alias-expanded types via level-by-level breadth-first coinductive expansion (respecting explicit positive instance precedence at every instantiated type, resolving all direct capability obligations at each level before expanding ADTs, ordering ADT expansions canonically per level for field/variant-order independence, and skipping fields/ADTs that cannot transitively reach any remaining target variable). Regular recursive and mutually recursive types terminate via exact cycle memoization; if structural entailment exceeds the expansion count, single-term node, or cumulative work budget (whether from a non-regular higher-order/branching recursive type or an oversized type expansion) before all relevant capability variables are discharged, the compiler emits an explicit budget-limit diagnostic naming the specific limit exceeded rather than silently truncating.
-- **Negative instances, safety-critical builtins & orphan rule**: `instance !P T` opts `T` out of `P` (and any sub-concept whose superclass chain includes `P`). Ordinary user `auto concept`s allow both positive (`instance P T`) and negative (`instance !P T`) overrides; safety-critical built-in `auto concept`s (`Send`, `NoScoped`) disallow explicit positive instances outside the bundled stdlib so user code cannot forge thread-safety or scope-escape proofs (only `instance !Send T` / `instance !NoScoped T` opt-outs are permitted). Conflicting positive/negative instances and orphan instances (checked after full type-alias parameter substitution) are rejected at compile time.
-- **Capability kind discipline**: Closure capability variables (`a ->[c] b`) occupy a dedicated `Cap` kind disjoint from value kind `*`; a variable appearing in `->[c]` cannot also be used as a value type.
-- **SemVer boundary on `pub opaque data`**: Non-prelude `auto concept`s declared outside an opaque type's defining module do not inspect private fields unless an explicit `instance P T` is declared. Same-module `auto concept`s and prelude `Send`/`NoScoped` penetrate `pub opaque data`.
+- `auto` is contextual immediately before `concept`. An `auto concept` must have exactly one type parameter (kind `*` or `Mode`), zero methods, zero functional dependencies, and any superclasses must also be `auto concept`s applied to the same parameter. Built-in prelude concepts (`Send`, operator concepts, `Eq`, `Ord`) cannot be redefined in the root module.
+- **Structural coinduction & precedence**: Explicit positive/negative instances are checked first for all concrete types (ADTs, tuples, function types, and `Void`), including superclass obligations under concrete substitution. When no explicit instance matches, types with generic parameters that can unify with a specialized instance of the concept (or its superclasses) retain the obligation until instantiated; otherwise, ADTs (including recursive and mutually recursive ADTs via cycle detection), tuples, and function arrows (`TyArr` via capture mode `c`) satisfy `P` coinductively from their fields/elements/captures.
+- **Given structural entailment & explicit expansion limit**: When a function's `given` constraints include an `auto concept` assumption `P T` mentioning a mode variable `c` with wanted `Cap(c, U)` obligations, the solver evaluates exact substituted and alias-expanded types via level-by-level breadth-first coinductive expansion (respecting explicit positive instance precedence at every instantiated type, resolving all direct capability obligations at each level before expanding ADTs, ordering ADT expansions canonically per level for field/variant-order independence, and skipping fields/ADTs that cannot transitively reach any remaining target variable). Regular recursive and mutually recursive types terminate via exact cycle memoization; if structural entailment exceeds the expansion count, single-term node, or cumulative work budget (whether from a non-regular higher-order/branching recursive type or an oversized type expansion) before all relevant mode variables are discharged, the compiler emits an explicit budget-limit diagnostic naming the specific limit exceeded rather than silently truncating.
+- **Negative instances, safety-critical builtins & orphan rule**: `instance !P T` opts `T` out of `P` (and any sub-concept whose superclass chain includes `P`). Ordinary user `auto concept`s allow both positive (`instance P T`) and negative (`instance !P T`) overrides; the safety-critical built-in `auto concept` (`Send`) disallows explicit positive instances outside the bundled stdlib so user code cannot forge thread-safety proofs (only `instance !Send T` opt-outs are permitted). Conflicting positive/negative instances and orphan instances (checked after full type-alias parameter substitution) are rejected at compile time.
+- **Mode kind discipline**: Closure mode variables (`a ->[c] b`) and mode-polymorphic value annotations (`local[m] T`) occupy a dedicated `Mode` kind disjoint from value kind `*`; a variable appearing in `->[c]` or `local[m]` cannot also be used as a value type.
+- **SemVer boundary on `pub opaque data`**: Non-prelude `auto concept`s declared outside an opaque type's defining module do not inspect private fields unless an explicit `instance P T` is declared. Same-module `auto concept`s and prelude `Send` penetrate `pub opaque data`.
 
 ### 6.3 Generic Deriving (Zero-Keyword)
 Structural `Generic` representations (`Unit`, `Field`, `Ctor`, `Datatype`, `CStruct`, `Prod`, `Sum`, `Proxy`) are synthesized automatically by the compiler. Types can derive Concepts inline with a trailing `: Concept1, mod.Concept2` clause (after `{ ... }` or `(...)`) or via bodyless instances; inline deriving generates `C p` only for `*`-kinded type parameters `p` referenced in the type's fields (skipping unused phantom parameters and non-`*` `KCap`/`KEff`/higher-kinded parameters; write an explicit `instance (C (f a)) => C (T f a)` for higher-kinded premises):
@@ -342,30 +342,30 @@ Escaping heap objects are managed by the pure Sidra `--freestanding` GC runtime 
 - **Exact Pointer Masks**: Every heap object carries an 8-byte header with a 40-bit exact pointer bitmap (`src/codegen.sdr`), preventing scalar values from being misinterpreted as pointers.
 - **Runtime Controls**: `sys.gc.{trim, setThresholds, heapLiveBytes, externalLiveBytes}` (also available via bare prelude builtins `gcTrim()`, `gcSetThresholds(minor, major)`, `gcHeapLiveBytes()`, `gcExternalLiveBytes()`).
 
-### 9.3 Scoped Regions (`ForeignPtr`, `ScopedPtr`)
+### 9.3 Scoped Regions (`ForeignPtr`, `local` Modes & Deterministic Stack Allocation)
 - `Ptr` is strictly non-null (`ptrNull`/`ptrIsNull` do not exist); nullable C pointers use `Option Ptr` with a zero-cost null-pointer niche (`None` = C `NULL`, `Some(p)` = non-null `Ptr`), and integer-to-pointer conversion uses `sys.ffi.ptrFromInt(addr: Int): Option Ptr`.
 - `ForeignPtr` wraps an unmanaged C allocation (`sys.ffi.foreignAlloc`, `sys.ffi.foreignNew`) tracked by GC finalizers and external-memory pressure, or an unowned foreign view without a finalizer (`sys.ffi.foreignBorrowed`).
-- `sys.ffi.withForeign(fp, p -> ...)` borrows a `ScopedPtr` while keeping `fp` alive across the callback; `sys.ffi.RawPtr` unifies memory reads/writes/offsets/copies across both `Ptr` and `ScopedPtr` (`readF32Le` / `writeF32Le` use `Float32`).
-- `sys.ffi.withStack(bytes, p -> ...)` allocates stack-scoped scratch memory.
-- The prelude `NoScoped` auto concept (`instance !NoScoped ScopedPtr`) forbids `ScopedPtr`, values containing `ScopedPtr`, or closures capturing `ScopedPtr` from escaping `withForeign`/`withStack` or being stored in `Cell`/`MutArray`/`GCHandle`.
+- `sys.ffi.withForeign(fp, p -> ...)` borrows a `local Ptr` while keeping `fp` alive across the callback (including normal return, effect abort, and continuation suspension/resumption). All `sys.ffi.*` read/write/copy helpers accept `local Ptr` directly (and global `Ptr` via mode subtyping `global <: local`); `sys.ffi.offset` has mode-polymorphic type `(local[m] Ptr, Int) -> local[m] Ptr` so global pointers stay global and local pointers preserve their lexical depth even when passed as first-class values (`readF32Le` / `writeF32Le` use `Float32`).
+- `local stackBytes(bytes)` and `sys.ffi.withStack(bytes, p -> ...)` allocate deterministic stack-scoped scratch memory (`local Ptr`); `local cell x`, `local Adt { ... }`, and `local x -> ...` allocate non-escaping values within the current lexical region.
+- Lexical region depth tracking (`global <: local:1 <: local:2 <: ...`) statically forbids `local` values, containers holding `local` values, or `->[local]` closures from escaping their lexical scope, crossing a `Send` boundary (`Send => global`), or being stored in heap containers (`Cell`, `MutArray`, `GCHandle`, or `Actor` state).
 
 ---
 
 ## 10. Concurrency & `Send` Safety
 
 ### 10.1 Coinductive `Send` Rules
-`Send` is a prelude `auto concept` with superclass `NoScoped` (`pub auto concept (NoScoped a) => Send a {}`):
-- Scalars (`Int`, `Int32`, `Float`, `Float32`, `Bool`, `Char`, `String`, `Void`, or `--freestanding`-only `UInt16`), `AtomicInt`, `CFnPtr a`, `Simd n e`, and `Actor s` (when `NoScoped s`) satisfy `Send`.
+`Send` is a prelude `auto concept` coupled to the 2-axis erased mode lattice (`Send => global`):
+- Scalars (`Int`, `Int32`, `Float`, `Float32`, `Bool`, `Char`, `String`, `Void`, or `--freestanding`-only `UInt16`), `AtomicInt`, `CFnPtr a`, `Simd n e`, and `Actor s` (when `s` is global / non-`local`) satisfy `Send`.
 - `MVar a`, `Chan a`, `Task a`, `ImmArray a`, tuples, and ADTs satisfy `Send` structurally/coinductively whenever their element/field types satisfy `Send`.
-- A closure `a ->[c] b` satisfies `Send` iff `Send c` holds, which via `Cap(c, T)` requires every captured local binding and accessed top-level global value `T` to satisfy `Send`.
+- A closure `a ->[c] b` satisfies `Send` iff `Send c` holds, which via `Cap(c, T)` requires every captured local binding and accessed top-level global value `T` to satisfy `Send` (and therefore be global).
 
-`Ptr`, `Cell a`, `MutArray a`, `ForeignPtr`, and `ScopedPtr` (via `!NoScoped ScopedPtr`) have negative `Send` instances and are **never `Send`**.
+`Ptr`, `Cell a`, `MutArray a`, `ForeignPtr`, and any `local` value have negative `Send` semantics and are **never `Send`**.
 
 ### 10.2 Concurrency Primitives
 `std.conc` provides the unified concurrency primitives (`std.task`, `std.sync`, and `std.actor` compatibility shims have been removed):
 - **Structured tasks & data parallelism**: `Task a` (`spawn`, `await`, `waitAny`) and `parTabulate(n, i -> f(i)): ImmArray a` (requires `(Send a)` and `Int ->[Send] a`).
 - **Synchronization primitives**: `AtomicInt`, `MVar a`, and `Chan a`.
-- **Actors**: `Actor s` encapsulates arbitrary `!Send` (but `NoScoped`) state `s` on a dedicated sequential mailbox thread. Initializers `() ->[Send] s` and message handlers `s ->[Send] r` require `Send` captures, guaranteeing data-race freedom.
+- **Actors**: `Actor s` encapsulates arbitrary `!Send` (global, non-`local`) state `s` on a dedicated sequential mailbox thread. Initializers `() ->[Send] s` and message handlers `s ->[Send] r` require `Send` captures, guaranteeing data-race freedom.
 - **Pluggable Concurrency Effect (`effect Conc`)**: `std.conc.sim` provides `effect Conc` (`yield`, `sleepMs`, `nowMs`, `isCancelled`, `cancel`, `spawn` with `->[Send]`) with a Layer 1 production handler (`runConc`, directly over `fiberScope` and M:N Fibers without extra stack-segment switching) and a deterministic single-threaded virtual-clock simulator (`runConcSim(seed, body)`, Layer 3 `Resume` + `discontinue`, portable across Native, WasmGC, JS, and `sidra eval`). Both handlers share the same structured concurrency cancellation scope rules: each `Conc.spawn` creates a child cancellation scope linked to its parent (parent cancellation propagates downward to descendants and wakes their timers, while child cancellation affects only that child and its descendants).
 
 ### 10.3 Algebraic Effects & Handlers
@@ -402,9 +402,9 @@ extern init def registerRuntimeClasses(): Void = ()
 - `extern data` enforces C ABI value-struct layout & calling conventions (ARM64 HFA / SysV AMD64 / `sret` / `byval`) across FFI boundaries.
 - `extern init[(priority)] def ...` registers a `() -> Void` static constructor in `@llvm.global_ctors`.
 - `Ptr` is strictly non-null; `Option Ptr` uses a zero-cost `NULL` (`0x0`) pointer niche (`ptr` in LLVM IR / C ABI `void*`, where `None` is `NULL`) so `extern def` C FFI signatures pass and return `Option Ptr` directly.
-- Stable C ABI (`extern` / `pub extern` / `--export`) applies only to C FFI types: primitives, `Ptr`, `Option Ptr`, `ScopedPtr`, `ForeignPtr`, `String`, `GCHandle`, `CFnPtr`, `extern data` value structs, and single-constructor 1-field transparent newtypes over them. Non-`extern data` Sidra ADTs (including sentinel-niched `Option` over GC pointers and unboxed pure nullary enums) and `MutArray`/`ImmArray` use compiler-chosen internal layouts.
+- Stable C ABI (`extern` / `pub extern` / `--export`) applies only to C FFI types: primitives, `Ptr`, `Option Ptr`, `local Ptr`, `ForeignPtr`, `String`, `GCHandle`, `CFnPtr`, `extern data` value structs, and single-constructor 1-field transparent newtypes over them. Non-`extern data` Sidra ADTs (including sentinel-niched `Option` over GC pointers and unboxed pure nullary enums) and `MutArray`/`ImmArray` use compiler-chosen internal layouts.
 - Single-constructor 1-field `data` newtypes (e.g. `data ViewHandle(Ptr)`, `data OSStatus(Int)`) pass transparently across `extern` / `extern ptr` / `extern data` boundaries with zero overhead.
-- `ForeignPtr` parameters in `extern` and regular calls can auto-borrow as `ScopedPtr` with compiler-inserted keep-alives (`NoScoped` prevents escape).
+- `ForeignPtr` parameters in `extern` and regular calls can auto-borrow as `local Ptr` with compiler-inserted keep-alives (lexical `local` mode prevents escape).
 - `sys.gc.{pin, deref, tryDeref, unpin, isValid, raw}` (and bare prelude aliases `gcPin`, `gcDeref`, `gcUnpin`, `gcHandleIsValid`, `gcHandleRaw`) pin GC-managed values across C callbacks via typed `GCHandle a` with generational UAF checks.
 
 ### 11.2 Targets

@@ -203,7 +203,7 @@ verified def (Tag a, GoodWrap a) => pickWrap(x: a): Int
 = tag(x)
 
 concept ActTag a { def atag(x: a): Int }
-instance ActTag (Actor ScopedPtr) { def atag(x: Actor ScopedPtr): Int = 1 }
+instance ActTag (Actor (Int ->[local] Int)) { def atag(x: Actor (Int ->[local] Int)): Int = 1 }
 instance ActTag (Actor (Cell Int)) { def atag(x: Actor (Cell Int)): Int = 2 }
 
 verified def (ActTag a, Send a) => pickActor(x: a): Int
@@ -216,7 +216,7 @@ dump_keep_core "$TMPDIR_TEST/t4_param_cond.sdr" "$TMPDIR_TEST/t4_param_cond.core
 assert_contains "$TMPDIR_TEST/t4_param_cond.core" '(fun "pickWrap_$A$Wrap$B$Bool$E"' "T4 must seed Wrap Bool"
 assert_not_contains "$TMPDIR_TEST/t4_param_cond.core" '(fun "pickWrap_$A$Wrap$B$Int$E"' "T4 must reject !GoodWrap (Wrap Int)"
 assert_contains "$TMPDIR_TEST/t4_param_cond.core" '(fun "pickActor_$A$Actor$B$$A$Cell$B$Int$E$E"' "T4 must seed Send (Actor (Cell Int))"
-assert_not_contains "$TMPDIR_TEST/t4_param_cond.core" '(fun "pickActor_$A$Actor$B$ScopedPtr$E"' "T4 must reject Send (Actor ScopedPtr)"
+assert_not_contains "$TMPDIR_TEST/t4_param_cond.core" '(fun "pickActor_$A$Actor$B$$F$' "T4 must reject Send (Actor (Int ->[local] Int))"
 echo "PASS [T4: parameterized negative & conditional positive auto instances]"
 
 # ---------------------------------------------------------------------------
