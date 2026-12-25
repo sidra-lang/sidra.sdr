@@ -314,6 +314,7 @@ def _is_frontend_error(res: subprocess.CompletedProcess[str]) -> bool:
         or "error[load]" in err
         or "error[exhaust]" in err
         or "error[purity]" in err
+        or "error[contract]" in err
     )
 
 
@@ -325,13 +326,75 @@ def _is_runtime_violation(res: subprocess.CompletedProcess[str]) -> bool:
     return True
 
 
-def _extract_sdr_target(cmd: list[str]) -> tuple[Path | None, bool]:
+def _combined_output(res: subprocess.CompletedProcess[str]) -> str:
+    return ((res.stderr or "") + "\n" + (res.stdout or "")).lower()
+
+
+def _has_explicit_runtime_trap(res: subprocess.CompletedProcess[str]) -> bool:
+    txt = _combined_output(res)
+    return any(
+        tok in txt
+        for tok in (
+            "contract error:",
+            "runtime error:",
+            "assertion failed",
+            "assert violated",
+            "requires violated",
+            "ensures violated",
+            "decreases violated",
+            "invariant violated",
+            "division or remainder by zero",
+            "division by zero",
+            "remainder by zero",
+            "out of bounds",
+            "out of range",
+            "panic",
+        )
+    )
+
+
+def _violation_matches_kind(kind: str, res: subprocess.CompletedProcess[str]) -> bool:
+    txt = _combined_output(res)
+    if kind == "requires":
+        return "requires violated" in txt
+    if kind == "ensures":
+        return "ensures violated" in txt
+    if kind == "assert":
+        return ("assert violated" in txt or "assertion failed" in txt) and "requires violated" not in txt
+    if kind == "decreases":
+        return "decreases violated" in txt
+    if kind in ("invariant_init", "invariant_preserve"):
+        return "invariant violated" in txt
+    if kind in ("div_zero", "div_by_zero"):
+        return (
+            "requires violated" not in txt
+            and any(
+                tok in txt
+                for tok in (
+                    "division or remainder by zero",
+                    "division by zero",
+                    "remainder by zero",
+                    "integer overflow",
+                )
+            )
+        )
+    if kind == "bounds":
+        return (
+            "requires violated" not in txt
+            and any(tok in txt for tok in ("out of bounds", "out of range", "index"))
+        )
+    return False
+
+
+def _extract_sdr_target(cmd: list[str], cwd: str | Path | None = None) -> tuple[Path | None, bool]:
     """Return (single_file_path, is_no_project) for a `sidra verify` command."""
     no_proj = "--no-project" in cmd
     sdr_files = [Path(a) for a in cmd[2:] if a.endswith(".sdr") and not a.startswith("-")]
     if len(sdr_files) != 1:
         return None, no_proj
     p = sdr_files[0]
+    if not p.is_absolute() and cwd is not None:
+        p = Path(cwd) / p
     if not p.is_file():
         return None, no_proj
     return p, no_proj
@@ -357,13 +420,12 @@ def _replay_protocol_repro(sidra_bin: str, src_path: Path, data: dict) -> None:
     if res.returncode == 0 and "NOT_REPRODUCED" not in res.stdout and "REPRODUCED:" in res.stdout:
         STATS.inc("proto_replayed")
         return
-    if res.returncode != 0 and "NOT_REPRODUCED" not in res.stdout:
-        # Runtime panic/contract trap during repro also confirms the witness.
+    if res.returncode != 0 and "NOT_REPRODUCED" not in res.stdout and _has_explicit_runtime_trap(res):
         STATS.inc("proto_replayed")
         return
     raise AssertionError(
         f"VERIFIER_SPURIOUS_REFUTATION [protocol]: repro_snippet failed to reproduce violation on {src_path.name}\n"
-        f"--- repro_snippet ---\n{repro}\n--- stdout ---\n{res.stdout}\n--- stderr ---\n{res.stderr}"
+        f"rc={res.returncode}\n--- repro_snippet ---\n{repro}\n--- stdout ---\n{res.stdout}\n--- stderr ---\n{res.stderr}"
     )
 
 
@@ -447,7 +509,7 @@ def _replay_equiv_pair(sidra_bin: str, src_path: Path, data: dict, pair: dict) -
         return
 
     # `equiv_requires_strengthened` or `equiv_safety_violated`:
-    # spec(args) should succeed and fast(args) should trap.
+    # spec(args) MUST succeed (rc == 0) AND fast(args) MUST fail with the expected trap.
     main_spec = f"def main(): Void = {{ let _ = {spec_name}({arg_str}); () }}"
     main_fast = f"def main(): Void = {{ let _ = {fast_name}({arg_str}); () }}"
     try:
@@ -459,29 +521,61 @@ def _replay_equiv_pair(sidra_bin: str, src_path: Path, data: dict, pair: dict) -
     if _is_frontend_error(rs) or _is_frontend_error(rf):
         STATS.inc("equiv_skipped", "equiv_eval_compile_err")
         return
-    if rs.returncode == 0 and rf.returncode == 0:
-        raise AssertionError(
-            f"VERIFIER_SPURIOUS_REFUTATION [equiv/{reason}]: both {fast_name}({arg_str}) and {spec_name}({arg_str}) exited 0\n"
-            f"pair={pair}"
-        )
+    if reason == "equiv_requires_strengthened":
+        if rs.returncode != 0:
+            raise AssertionError(
+                f"VERIFIER_SPURIOUS_REFUTATION [equiv/{reason}]: spec {spec_name}({arg_str}) failed (expected spec ok, fast fail)\n"
+                f"pair={pair}\nspec_rc={rs.returncode} spec_stderr={rs.stderr}\nfast_rc={rf.returncode} fast_stderr={rf.stderr}"
+            )
+        if rf.returncode == 0 or not _violation_matches_kind("requires", rf):
+            raise AssertionError(
+                f"VERIFIER_SPURIOUS_REFUTATION [equiv/{reason}]: fast {fast_name}({arg_str}) did not violate requires\n"
+                f"pair={pair}\nfast_rc={rf.returncode} fast_stderr={rf.stderr}"
+            )
+    else:
+        # `equiv_safety_violated`: `fast` must genuinely trap on the counterexample input
+        # (even if `spec` also lacks the guard, e.g. `fastDivZero=specDivZero`).
+        if rf.returncode == 0 or not _has_explicit_runtime_trap(rf):
+            raise AssertionError(
+                f"VERIFIER_SPURIOUS_REFUTATION [equiv/{reason}]: fast {fast_name}({arg_str}) did not trap\n"
+                f"pair={pair}\nfast_rc={rf.returncode} fast_stderr={rf.stderr}"
+            )
     STATS.inc("equiv_replayed")
 
 
-def _fn_body_has_while(src: str, fn_name: str) -> bool:
+def _fn_body_text(src: str, fn_name: str) -> str:
     short = fn_name.split(".")[-1]
     m = re.search(rf"(?m)^(?:pub\s+)?(?:verified\s+)?def\s+{re.escape(short)}\s*\(", src)
     if not m:
-        return False
+        return ""
     rest = src[m.start():]
     lines = rest.splitlines()
+    out: list[str] = []
     for i, line in enumerate(lines):
         if i > 0 and line and not line[0].isspace() and re.match(
             r"^(?:pub\s+|verified\s+|opaque\s+)?(?:def|data|concept|instance|effect|type|use|extern)\b",
             line,
         ):
             break
-        if re.search(r"\bwhile\b", line):
-            return True
+        out.append(line)
+    return "\n".join(out)
+
+
+def _has_weak_or_missing_loop_invariant(src: str, fn_name: str, ob: dict) -> bool:
+    """Return True only when the obligation is an abstract `"may not hold"` result
+    on a function containing a `while` loop with no invariant or literal `invariant true`."""
+    msg = (ob.get("message") or "").strip()
+    if not msg.endswith("may not hold"):
+        return False
+    body = _fn_body_text(src, fn_name)
+    if not re.search(r"\bwhile\b", body):
+        return False
+    if ob.get("reason") == "missing_loop_invariant":
+        return True
+    if not re.search(r"\binvariant\b", body):
+        return True
+    if re.search(r"\binvariant\s*\(?\s*true\s*\)?", body):
+        return True
     return False
 
 
@@ -550,6 +644,7 @@ def _replay_standard_obligation(sidra_bin: str, src_path: Path, data: dict, ob: 
                 alt[idx] = f"bits32ToF32(intToI32({bits}))"
         arg_variants.append(alt)
 
+    wrong_kind_err: str | None = None
     for variant in arg_variants:
         arg_str = ", ".join(variant)
         main_code = f"def main(): Void = {{ let _ = {fn_short}({arg_str}); () }}"
@@ -563,14 +658,37 @@ def _replay_standard_obligation(sidra_bin: str, src_path: Path, data: dict, ob: 
             STATS.inc("ce_skipped", "eval_compile_err")
             return
         if res.returncode != 0:
-            STATS.inc("ce_replayed")
-            return
+            if _violation_matches_kind(kind, res):
+                STATS.inc("ce_replayed")
+                return
+            wrong_kind_err = f"rc={res.returncode} stderr={res.stderr.strip()!r} stdout={res.stdout.strip()!r}"
 
+    if wrong_kind_err is not None:
+        # If the same function already has an earlier refuted precondition/safety
+        # obligation in this verifier run, runtime execution legitimately traps on
+        # that earlier failure before reaching a later `ensures` check (e.g.
+        # `_run_shared_calls` `probe(x)` calling `positive(0)` before `ensures false`).
+        if kind == "ensures" and "requires violated" in wrong_kind_err:
+            earlier_req_refuted = any(
+                o is not ob
+                and o.get("fn") == ob.get("fn")
+                and o.get("verdict") == "refuted"
+                and o.get("kind") == "requires"
+                for o in (data.get("obligations") or [])
+            )
+            if earlier_req_refuted:
+                STATS.inc("ce_skipped", "masked_by_earlier_refuted_req")
+                return
+        arg_str = ", ".join(args)
+        raise AssertionError(
+            f"VERIFIER_WRONG_VIOLATION [{kind}]: {src_path.name} :: {fn_short}({arg_str}) failed with non-matching error: {wrong_kind_err}\n"
+            f"obligation={json.dumps(ob, ensure_ascii=False)}"
+        )
     if has_nan_arg:
         STATS.inc("ce_skipped", "nan_payload_collapsed")
         return
-    if _fn_body_has_while(src, fn_short):
-        # Loops with missing/weak invariants yield abstract havoc witnesses ("may not hold").
+    if _has_weak_or_missing_loop_invariant(src, fn_short, ob):
+        # Loops with missing or literal-`true` invariants yield abstract havoc witnesses ("may not hold").
         STATS.inc("ce_skipped", "loop_havoc_abstraction")
         return
     arg_str = ", ".join(args)
@@ -580,7 +698,11 @@ def _replay_standard_obligation(sidra_bin: str, src_path: Path, data: dict, ob: 
     )
 
 
-def observe_verify_result(cmd: list[str], res: subprocess.CompletedProcess[str]) -> None:
+def observe_verify_result(
+    cmd: list[str],
+    res: subprocess.CompletedProcess[str],
+    cwd: str | Path | None = None,
+) -> None:
     """Automatically validate any decodable `refuted` witnesses from a `sidra verify --json` call."""
     if len(cmd) < 2 or cmd[1] != "verify" or "--json" not in cmd:
         return
@@ -588,7 +710,7 @@ def observe_verify_result(cmd: list[str], res: subprocess.CompletedProcess[str])
         return
     if not res.stdout or not res.stdout.strip().startswith("{"):
         return
-    src_path, no_proj = _extract_sdr_target(cmd)
+    src_path, no_proj = _extract_sdr_target(cmd, cwd=cwd)
     if src_path is None or not no_proj:
         return
     try:
@@ -613,6 +735,27 @@ def observe_verify_result(cmd: list[str], res: subprocess.CompletedProcess[str])
     for ob in data.get("obligations", []):
         if ob.get("verdict") == "refuted":
             _replay_standard_obligation(sidra_bin, src_path, data, ob)
+
+
+def _assert_scalar_proved(dv: dict, expected_fns: tuple[str, ...]) -> None:
+    assert dv.get("ok") is True and dv.get("failed") == 0 and dv.get("unknown") == 0, dv
+    obs = dv.get("obligations") or []
+    assert isinstance(obs, list) and len(obs) >= len(expected_fns), (
+        f"expected >= {len(expected_fns)} proved obligations, got {len(obs)}: {dv}"
+    )
+    assert dv.get("proved", 0) >= len(expected_fns), dv
+    for ob in obs:
+        assert ob.get("verdict") == "proved", f"non-proved obligation in scalar oracle: {ob}"
+    summaries = {
+        s.get("fn", "").split(".")[-1]: s
+        for s in (dv.get("fn_summaries") or [])
+    }
+    for fn in expected_fns:
+        s = summaries.get(fn)
+        assert s is not None, f"missing fn_summary for expected proved function '{fn}': {sorted(summaries)}"
+        assert s.get("status") == "proved" and s.get("failed") == 0 and s.get("unknown") == 0 and s.get("proved", 0) >= 1, (
+            f"expected function '{fn}' to have >= 1 proved obligation, got {s}"
+        )
 
 
 def run_proved_soundness_oracle(sidra: str, runtime: str, z3_bin: str) -> None:
@@ -743,7 +886,20 @@ def main(): Void = {
         )
         assert rv.returncode == 0, f"Oracle scalar verify failed:\n{rv.stdout}\n{rv.stderr}"
         dv = json.loads(rv.stdout)
-        assert dv["ok"] is True and dv["failed"] == 0 and dv["unknown"] == 0, dv
+        _assert_scalar_proved(
+            dv,
+            (
+                "concatPrefix",
+                "loopDecreasesParity",
+                "mapInsertLen",
+                "nanSafeMax",
+                "safeAbsClamp",
+                "safeDiv",
+                "safeDiv64NoTrap",
+                "safeI32Add",
+                "vecPushBound",
+            ),
+        )
 
         # Cross-mode check: `sidra eval --contracts=check`
         re_ev = _run_harness_eval(sidra, scalar_src, timeout=30.0)
@@ -804,7 +960,9 @@ def main(): Void = {
         )
         assert r_eq.returncode == 0, f"Oracle equiv verify failed:\n{r_eq.stdout}\n{r_eq.stderr}"
         deq = json.loads(r_eq.stdout)
-        assert deq["ok"] is True and deq["proved"] == 1 and deq["failed"] == 0, deq
+        assert deq["ok"] is True and deq["proved"] == 1 and deq["failed"] == 0 and deq["unknown"] == 0, deq
+        assert len(deq.get("pairs", [])) == 1 and deq["pairs"][0].get("verdict") == "proved", deq
+        assert deq["pairs"][0].get("reason") == "equiv_proved", deq
         r_eq_run = _run_harness_eval(sidra, equiv_src, timeout=30.0)
         assert r_eq_run.returncode == 0 and "ORACLE_EQUIV_OK" in r_eq_run.stdout, (
             f"VERIFIER_UNSOUND_PROOF [equiv]:\nstdout={r_eq_run.stdout}\nstderr={r_eq_run.stderr}"
@@ -852,7 +1010,9 @@ def main(): Void = {
         )
         assert r_pr.returncode == 0, f"Oracle proto verify failed:\n{r_pr.stdout}\n{r_pr.stderr}"
         dpr = json.loads(r_pr.stdout)
-        assert dpr["ok"] is True and dpr["proved"] == 1 and dpr["failed"] == 0, dpr
+        assert dpr["ok"] is True and dpr["proved"] == 1 and dpr["failed"] == 0 and dpr["unknown"] == 0, dpr
+        assert dpr.get("induction") is True and len(dpr.get("obligations", [])) == 1, dpr
+        assert dpr["obligations"][0].get("verdict") == "proved", dpr
         r_pr_run = _run_harness_eval(sidra, proto_src, timeout=30.0)
         assert r_pr_run.returncode == 0 and "ORACLE_PROTO_OK" in r_pr_run.stdout, (
             f"VERIFIER_UNSOUND_PROOF [protocol]:\nstdout={r_pr_run.stdout}\nstderr={r_pr_run.stderr}"
@@ -901,5 +1061,88 @@ def main(): Void = ()
         except AssertionError as exc:
             caught_proto = "VERIFIER_SPURIOUS_REFUTATION" in str(exc)
         assert caught_proto, "verify_oracle self-test failed to detect synthetic spurious protocol repro!"
+
+        # Self-test: wrong-contract-kind (`ensures` witness actually hits `requires violated`) must raise.
+        wrong_src = """verified def posId(x: Int): Int
+    requires x > 0
+    ensures r -> r == x
+= x
+def main(): Void = ()
+"""
+        wrong_p = tmp / "oracle_wrong_kind.sdr"
+        wrong_p.write_text(wrong_src, encoding="utf-8", newline="\n")
+        fake_wrong = json.dumps({
+            "ok": False,
+            "obligations": [{
+                "fn": "posId",
+                "kind": "ensures",
+                "verdict": "refuted",
+                "counterexample_typed": [{"name": "x", "type": "Int", "value": "0"}],
+            }],
+        })
+        caught_wrong = False
+        try:
+            observe_verify_result(
+                [sidra, "verify", "--no-project", "--json", str(wrong_p)],
+                subprocess.CompletedProcess([], 1, stdout=fake_wrong, stderr=""),
+            )
+        except AssertionError as exc:
+            caught_wrong = "VERIFIER_WRONG_VIOLATION" in str(exc)
+        assert caught_wrong, "verify_oracle self-test failed to reject wrong-kind violation (requires vs ensures)!"
+
+        # Self-test: reversed `equiv_requires_strengthened` (spec fails, fast succeeds) must raise.
+        rev_eq_src = """def revSpec(x: Int): Int
+    requires x > 0
+= x
+def revFast(x: Int): Int
+    requires x >= 0
+= x
+def main(): Void = ()
+"""
+        rev_eq_p = tmp / "oracle_rev_equiv.sdr"
+        rev_eq_p.write_text(rev_eq_src, encoding="utf-8", newline="\n")
+        fake_rev_eq = json.dumps({
+            "ok": False,
+            "mode": "equiv",
+            "pairs": [{
+                "fast": "revFast",
+                "spec": "revSpec",
+                "verdict": "refuted",
+                "reason": "equiv_requires_strengthened",
+                "inputs": {"x": "0"},
+            }],
+        })
+        caught_rev = False
+        try:
+            observe_verify_result(
+                [sidra, "verify", "--no-project", "--equiv", "revFast=revSpec", "--json", str(rev_eq_p)],
+                subprocess.CompletedProcess([], 1, stdout=fake_rev_eq, stderr=""),
+            )
+        except AssertionError as exc:
+            caught_rev = "VERIFIER_SPURIOUS_REFUTATION" in str(exc)
+        assert caught_rev, "verify_oracle self-test failed to reject reversed equiv_requires_strengthened!"
+
+        # Self-test: empty proved JSON (`ok=true, proved=0, obligations=[]`) must be rejected.
+        caught_empty = False
+        try:
+            _assert_scalar_proved(
+                {"ok": True, "proved": 0, "failed": 0, "unknown": 0, "obligations": [], "fn_summaries": []},
+                ("safeAbsClamp",),
+            )
+        except AssertionError:
+            caught_empty = True
+        assert caught_empty, "verify_oracle self-test failed to reject empty proved response!"
+
+        # Self-test: relative `.sdr` target resolved via `cwd` must execute and be rejected if spurious.
+        caught_cwd = False
+        try:
+            observe_verify_result(
+                [sidra, "verify", "--no-project", "--json", self_p.name],
+                subprocess.CompletedProcess([], 1, stdout=fake_json, stderr=""),
+                cwd=tmp,
+            )
+        except AssertionError as exc:
+            caught_cwd = "VERIFIER_SPURIOUS_REFUTATION" in str(exc)
+        assert caught_cwd, "verify_oracle self-test failed to resolve relative path via cwd!"
 
     print(f"PASS [verify_differential_oracle]: {STATS.summary()}")

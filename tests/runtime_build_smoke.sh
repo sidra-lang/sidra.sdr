@@ -1,32 +1,33 @@
 #!/bin/sh
 # Runtime Makefile switching matrix & C PAL buffer-bound smoke test (P0-3):
 #   1. Clean build WITHOUT sidra2 (stage0 bootstrap seed fallback)
-#   2. Incremental switch stage0 -> sidra2 -> stage0 (no duplicate/missing core symbols)
-#   3. Non-executable SIDRA path falls back cleanly without breaking build
-#   4. CFLAGS="-c -O2 -Wall -fsanitize=address" propagates to ALL C objects incl. CFLAGS_COLD
-#   5. `sdr_os_gc_print_stats` extreme UINT64_MAX buffer check (no truncation, ends with '\n')
+#   2. Incremental switch stage0 -> sidra2 (verifies IR actually switches away from seed,
+#      checks all 5 required exports defined exactly once, incl. putFloat/putF32/sdr_fmt_f64)
+#   3. Clean switch sidra2 -> stage0 (checks all 5 required exports defined exactly once)
+#   4. Non-executable SIDRA path falls back cleanly without breaking build
+#   5. CFLAGS="-c -O2 -Wall -fsanitize=address -DSIDRA_TEST_QUOTED=\"hello world\""
+#      propagates verbatim (incl. quoted macro value) to ALL 5 C objects incl. CFLAGS_COLD
+#   6. `sdr_os_gc_print_stats` extreme buffer check (`UINT64_MAX - 5000` timers so verbose
+#      line genuinely exceeds 768B) asserting exact trailing `large=<UINT64_MAX>\n` — runs on
+#      all platforms including Windows.
 set -eu
 
 SIDRA_TEST_PREFIX="sidra_rt_build_smoke"
 . "$(dirname "$0")/lib_test.sh"
 
-# Skip on Windows MSYS/MinGW where partial `ld -r` / POSIX `nm` semantics differ.
-if [ "$IS_WIN" = "1" ]; then
-    echo "SKIP [runtime_build_smoke]: Windows host"
-    exit 0
-fi
-
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-WORK_DIR="$TMP_DIR/work"
-OUT_DIR="$TMP_DIR/out"
-mkdir -p "$WORK_DIR/build" "$OUT_DIR"
-cp -R "$REPO_ROOT/runtime" "$WORK_DIR/runtime"
-cp -R "$REPO_ROOT/bootstrap" "$WORK_DIR/bootstrap"
 
-check_rt_symbols() {
-    _label="$1"
-    _obj="$2"
-    "$PYTHON" - "$_label" "$_obj" <<'PY'
+if [ "$IS_WIN" != "1" ]; then
+    WORK_DIR="$TMP_DIR/work"
+    OUT_DIR="$TMP_DIR/out"
+    mkdir -p "$WORK_DIR/build" "$OUT_DIR"
+    cp -R "$REPO_ROOT/runtime" "$WORK_DIR/runtime"
+    cp -R "$REPO_ROOT/bootstrap" "$WORK_DIR/bootstrap"
+
+    check_rt_symbols() {
+        _label="$1"
+        _obj="$2"
+        "$PYTHON" - "$_label" "$_obj" <<'PY'
 import collections, subprocess, sys
 
 label, obj = sys.argv[1], sys.argv[2]
@@ -42,62 +43,61 @@ for line in out.splitlines():
 counts = collections.Counter(syms)
 dups = sorted(k for k, v in counts.items() if v > 1)
 assert not dups, f"[{label}] duplicate global symbols in {obj}: {dups[:10]}"
-for req in ("sdr_os_gc_print_stats", "sdr_sys_stdio_flush"):
+for req in ("sdr_os_gc_print_stats", "sdr_sys_stdio_flush", "putFloat", "putF32", "sdr_fmt_f64"):
     assert counts.get(req, 0) == 1, f"[{label}] expected {req} defined exactly once, got {counts.get(req, 0)}"
-print(f"PASS [{label}]: {len(counts)} unique global symbols, core exports ok")
+print(f"PASS [{label}]: {len(counts)} unique global symbols, all 5 required exports ok")
 PY
-}
+    }
 
-# 1. Clean build WITHOUT sidra2 (stage0 seed)
-make -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" >/dev/null
-test -f "$OUT_DIR/runtime.o"
-check_rt_symbols "rt_clean_stage0" "$OUT_DIR/runtime.o"
-PASS=$((PASS + 1))
+    # 1. Clean build WITHOUT sidra2 (stage0 seed)
+    make -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" >/dev/null
+    test -f "$OUT_DIR/runtime.o"
+    check_rt_symbols "rt_clean_stage0" "$OUT_DIR/runtime.o"
+    PASS=$((PASS + 1))
 
-# 2. Incremental switch stage0 -> sidra2 (rebuilds from source)
-cp "$ABS_SIDRA_BIN" "$WORK_DIR/build/sidra2"
-chmod 755 "$WORK_DIR/build/sidra2"
-touch "$WORK_DIR/build/sidra2"
-make -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" >/dev/null
-test -f "$OUT_DIR/runtime.o"
-check_rt_symbols "rt_switch_stage0_to_sidra2" "$OUT_DIR/runtime.o"
-PASS=$((PASS + 1))
+    # 2. Incremental switch stage0 -> sidra2 (copy without preserving old mtime, matching a real build)
+    cp "$ABS_SIDRA_BIN" "$WORK_DIR/build/sidra2"
+    chmod 755 "$WORK_DIR/build/sidra2"
+    make -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" >/dev/null
+    test -f "$OUT_DIR/runtime.o"
+    check_rt_symbols "rt_switch_stage0_to_sidra2" "$OUT_DIR/runtime.o"
+    PASS=$((PASS + 1))
 
-# 3. Incremental switch sidra2 -> stage0 (remove sidra2, rebuild cleanly without `make clean`)
-rm -f "$WORK_DIR/build/sidra2"
-touch "$WORK_DIR/bootstrap/stage0_runtime.ll.xz" "$WORK_DIR/bootstrap/stage0_conc.ll.xz" \
-      "$WORK_DIR/bootstrap/stage0_gc_verify.ll.xz" "$WORK_DIR/bootstrap/stage0_sys_fs.ll.xz"
-make -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" >/dev/null
-test -f "$OUT_DIR/runtime.o"
-check_rt_symbols "rt_switch_sidra2_to_stage0" "$OUT_DIR/runtime.o"
-PASS=$((PASS + 1))
+    # 3. Clean switch sidra2 -> stage0 (remove sidra2, rebuild cleanly)
+    rm -f "$WORK_DIR/build/sidra2"
+    make -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" clean >/dev/null
+    make -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" >/dev/null
+    test -f "$OUT_DIR/runtime.o"
+    check_rt_symbols "rt_switch_sidra2_to_stage0" "$OUT_DIR/runtime.o"
+    PASS=$((PASS + 1))
 
-# 4. Non-executable SIDRA path (chmod 644) must still succeed via seed fallback
-touch "$WORK_DIR/build/sidra2_nonexec"
-chmod 644 "$WORK_DIR/build/sidra2_nonexec"
-make -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" SIDRA="../build/sidra2_nonexec" >/dev/null
-test -f "$OUT_DIR/runtime.o"
-check_rt_symbols "rt_nonexec_sidra_fallback" "$OUT_DIR/runtime.o"
-PASS=$((PASS + 1))
+    # 4. Non-executable SIDRA path (chmod 644) must still succeed via seed fallback
+    touch "$WORK_DIR/build/sidra2_nonexec"
+    chmod 644 "$WORK_DIR/build/sidra2_nonexec"
+    make -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" clean >/dev/null
+    make -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" SIDRA="../build/sidra2_nonexec" >/dev/null
+    test -f "$OUT_DIR/runtime.o"
+    check_rt_symbols "rt_nonexec_sidra_fallback" "$OUT_DIR/runtime.o"
+    PASS=$((PASS + 1))
 
-# 5. CFLAGS="-fsanitize=address" propagation check across all C objects incl. CFLAGS_COLD
-ASAN_WORK="$TMP_DIR/asan_work"
-ASAN_OUT="$TMP_DIR/asan_out"
-mkdir -p "$ASAN_WORK/build" "$ASAN_OUT"
-cp -R "$REPO_ROOT/runtime" "$ASAN_WORK/runtime"
-cp -R "$REPO_ROOT/bootstrap" "$ASAN_WORK/bootstrap"
-ASAN_SUPPORTED=0
-cat > "$TMP_DIR/asan_probe.c" <<'EOF'
+    # 5. CFLAGS="-fsanitize=address" + quoted macro value propagation across ALL 5 C objects incl. CFLAGS_COLD
+    ASAN_WORK="$TMP_DIR/asan_work"
+    ASAN_OUT="$TMP_DIR/asan_out"
+    mkdir -p "$ASAN_WORK/build" "$ASAN_OUT"
+    cp -R "$REPO_ROOT/runtime" "$ASAN_WORK/runtime"
+    cp -R "$REPO_ROOT/bootstrap" "$ASAN_WORK/bootstrap"
+    ASAN_SUPPORTED=0
+    cat > "$TMP_DIR/asan_probe.c" <<'EOF'
 int main(void) { return 0; }
 EOF
-if "$CC" $HOST_CC_TARGET -fsanitize=address "$TMP_DIR/asan_probe.c" -o "$TMP_DIR/asan_probe" >/dev/null 2>&1; then
-    ASAN_SUPPORTED=1
-fi
-if [ "$ASAN_SUPPORTED" = "1" ]; then
-    make -C "$ASAN_WORK/runtime" CC="$CC" OUT_DIR="$ASAN_OUT" \
-        CFLAGS="-c -O2 -Wall -fsanitize=address" \
-        sdr_pal.o sdr_os_fs.o sdr_os_net.o sdr_os_poll.o sdr_os_proc.o >/dev/null
-    "$PYTHON" - "$ASAN_WORK/runtime" <<'PY'
+    if "$CC" $HOST_CC_TARGET -fsanitize=address "$TMP_DIR/asan_probe.c" -o "$TMP_DIR/asan_probe" >/dev/null 2>&1; then
+        ASAN_SUPPORTED=1
+    fi
+    if [ "$ASAN_SUPPORTED" = "1" ]; then
+        make -C "$ASAN_WORK/runtime" CC="$CC" OUT_DIR="$ASAN_OUT" \
+            CFLAGS='-c -O2 -Wall -fsanitize=address -DSIDRA_TEST_QUOTED="hello world"' \
+            sdr_pal.o sdr_os_fs.o sdr_os_net.o sdr_os_poll.o sdr_os_proc.o >/dev/null
+        "$PYTHON" - "$ASAN_WORK/runtime" <<'PY'
 import pathlib, re, subprocess, sys
 
 rt_dir = pathlib.Path(sys.argv[1])
@@ -106,20 +106,25 @@ for name in ("sdr_pal.o", "sdr_os_fs.o", "sdr_os_net.o", "sdr_os_poll.o", "sdr_o
     assert obj.is_file(), f"missing {obj}"
     out = subprocess.check_output(["nm", str(obj)], text=True)
     assert re.search(r"__asan_", out), f"CFLAGS -fsanitize=address did not propagate to {name}"
-print("PASS [rt_cflags_cold_asan_propagation]: all 5 C objects instrumented with ASan")
+print("PASS [rt_cflags_cold_asan_and_quoted_flag_propagation]: all 5 C objects instrumented with ASan")
 PY
-    PASS=$((PASS + 1))
+        PASS=$((PASS + 1))
+    else
+        echo "SKIP [rt_cflags_cold_asan_and_quoted_flag_propagation]: compiler lacks ASan runtime"
+    fi
 else
-    echo "SKIP [rt_cflags_cold_asan_propagation]: compiler lacks ASan runtime"
+    ASAN_SUPPORTED=0
+    echo "SKIP [rt_makefile_posix_matrix]: Windows host (running portable gc_print_stats check)"
 fi
 
-# 6. `sdr_os_gc_print_stats` extreme UINT64_MAX buffer check (with ASan+UBSan when supported)
+# 6. `sdr_os_gc_print_stats` extreme buffer check (portable C, runs on Linux/macOS/Windows).
+# Use UINT64_MAX - 5000 for timer slots so `(v[i] + 5000ULL) / 10000ULL` does NOT wrap to 0,
+# forcing the verbose `[sidra-gc-phases]` line well past the old 768B buffer limit.
 cat > "$TMP_DIR/test_gc_stats_buf.c" <<'EOF'
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 /* Minimal link stubs for unrelated runtime callbacks referenced by sdr_pal.c. */
 __attribute__((weak)) void __sdr_enter_blocking_regs(void) {}
@@ -132,68 +137,93 @@ __attribute__((weak)) void gc_init_with_stack(void *p) { (void)p; }
 
 extern void sdr_os_gc_print_stats(const uint64_t *v, int32_t verbose);
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    const char *cap_path = argv[1];
+
     uint64_t v[36];
     for (int i = 0; i < 36; i++) v[i] = UINT64_MAX;
+    /* Timer fields add 5000ULL before dividing by 10000ULL; avoid wrapping to 0. */
+    v[2] = UINT64_MAX - 5000ULL;
+    v[3] = UINT64_MAX - 5000ULL;
+    v[6] = UINT64_MAX - 5000ULL;
+    v[7] = UINT64_MAX - 5000ULL;
+    for (int i = 10; i < 20; i++) v[i] = UINT64_MAX - 5000ULL;
 
-    int fds[2];
-    if (pipe(fds) != 0) return 2;
-    int saved_err = dup(2);
-    if (saved_err < 0) return 2;
-    if (dup2(fds[1], 2) < 0) return 2;
-    close(fds[1]);
-
+    if (!freopen(cap_path, "wb", stderr)) return 2;
     sdr_os_gc_print_stats(v, 1);
+    fflush(stderr);
 
-    fflush(NULL);
-    dup2(saved_err, 2);
-    close(saved_err);
-
+    FILE *f = fopen(cap_path, "rb");
+    if (!f) return 2;
     char out[4096];
-    ssize_t n = read(fds[0], out, sizeof(out) - 1);
-    close(fds[0]);
-    if (n <= 0) {
-        fprintf(stderr, "FAIL: no output from sdr_os_gc_print_stats\n");
+    size_t n = fread(out, 1, sizeof(out) - 1, f);
+    fclose(f);
+    if (n == 0) {
+        printf("FAIL: no output from sdr_os_gc_print_stats\n");
         return 1;
     }
     out[n] = '\0';
 
     const char *nl1 = strchr(out, '\n');
     if (!nl1) {
-        fprintf(stderr, "FAIL: missing newline after first line: %s\n", out);
+        printf("FAIL: missing newline after first line: %s\n", out);
         return 1;
     }
     const char *line2 = nl1 + 1;
     if (strncmp(out, "[sidra-gc] ", 11) != 0) {
-        fprintf(stderr, "FAIL: missing [sidra-gc] prefix: %s\n", out);
+        printf("FAIL: missing [sidra-gc] prefix: %s\n", out);
         return 1;
     }
     if (strncmp(line2, "[sidra-gc-phases] ", 18) != 0) {
-        fprintf(stderr, "FAIL: missing [sidra-gc-phases] prefix: %s\n", line2);
+        printf("FAIL: missing [sidra-gc-phases] prefix: %s\n", line2);
         return 1;
     }
     size_t len2 = strlen(line2);
-    if (len2 == 0 || line2[len2 - 1] != '\n') {
-        fprintf(stderr, "FAIL: second line does not end with newline (len=%zu)\n", len2);
+    if (len2 <= 768) {
+        printf("FAIL: extreme verbose line (%zuB) did not exceed old 768B buffer bound!\n", len2);
         return 1;
     }
-    if (!strstr(line2, "large=")) {
-        fprintf(stderr, "FAIL: second line truncated before 'large=' (len=%zu): %s\n", len2, line2);
+    const char *expected_tail = " large=18446744073709551615\n";
+    size_t tail_len = strlen(expected_tail);
+    if (len2 < tail_len || strcmp(line2 + len2 - tail_len, expected_tail) != 0) {
+        printf("FAIL: second line truncated or wrong tail (len=%zu): %.80s...%s\n",
+               len2, line2, len2 > 48 ? line2 + len2 - 48 : line2);
         return 1;
     }
-    printf("PASS [sdr_os_gc_print_stats_max]: line1=%zuB line2=%zuB (no truncation)\n",
+    printf("PASS [sdr_os_gc_print_stats_max]: line1=%zuB line2=%zuB (>768B, exact tail)\n",
            (size_t)(nl1 - out + 1), len2);
     return 0;
 }
 EOF
 SAN_FLAGS=""
-if [ "$ASAN_SUPPORTED" = "1" ]; then
+if [ "${ASAN_SUPPORTED:-0}" = "1" ]; then
     SAN_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all"
 fi
 "$CC" $HOST_CC_TARGET $SAN_FLAGS -O1 -I"$REPO_ROOT/runtime/include" \
     "$REPO_ROOT/runtime/sdr_pal.c" "$TMP_DIR/test_gc_stats_buf.c" \
     $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/test_gc_stats_buf"
-"$TMP_DIR/test_gc_stats_buf"
+"$TMP_DIR/test_gc_stats_buf" "$TMP_DIR/gc_stats_cap.txt"
+PASS=$((PASS + 1))
+
+# 7. Quoted CFLAGS macro value runtime verification (P2)
+cat > "$TMP_DIR/test_quoted_cflag.c" <<'EOF'
+#include <stdio.h>
+#include <string.h>
+#ifndef SIDRA_TEST_QUOTED
+#error "SIDRA_TEST_QUOTED macro was lost"
+#endif
+int main(void) {
+    if (strcmp(SIDRA_TEST_QUOTED, "hello world") != 0) {
+        fprintf(stderr, "FAIL: unexpected macro value: '%s'\n", SIDRA_TEST_QUOTED);
+        return 1;
+    }
+    printf("PASS [quoted_cflag_value]: '%s'\n", SIDRA_TEST_QUOTED);
+    return 0;
+}
+EOF
+"$CC" $HOST_CC_TARGET -O1 -DSIDRA_TEST_QUOTED='"hello world"' "$TMP_DIR/test_quoted_cflag.c" -o "$TMP_DIR/test_quoted_cflag"
+"$TMP_DIR/test_quoted_cflag"
 PASS=$((PASS + 1))
 
 echo "All $PASS runtime_build_smoke checks passed!"

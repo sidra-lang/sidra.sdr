@@ -38,7 +38,7 @@ def run(
         cmd = [cmd[0], "verify", "--timeout", "15000", *cmd[2:]]
     res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, cwd=cwd, timeout=timeout)
     if _DIFF_ORACLE_ENABLED:
-        observe_verify_result(cmd, res)
+        observe_verify_result(cmd, res, cwd=cwd)
     return res
 
 
